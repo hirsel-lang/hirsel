@@ -765,14 +765,149 @@ fn check_class_reopen(
     expect(current.store_id == old.store_id, "waking the renewed seat changed the Store")
 }
 
-fn places_need_of(mut r: Rig) -> operator.PlacesAsk waits {
+fn due_places_ask(mut r: Rig) -> Option[operator.PlacesAsk] waits {
     let n = list.len(r.got)
     link_send(mut r, 1000u64 + n, PlacesNeedAsk(0))
     let reply: operator.Answer = clone(r.got[n].answer)
-    let PlacesNeedAnswer(Some((_, ask, _))) = take reply else {
-        fail("no request to the controller was due")
+    let PlacesNeedAnswer(found) = take reply else {
+        fail("the listener did not answer PlacesNeedAsk")
     }
-    ask
+    match found {
+        Some((_, ask, _)) => Some(clone(ask)),
+        None => None,
+    }
+}
+
+/// The next request to the controller, which confirms every Places record on the way.
+fn places_need_of(mut r: Rig, rnd: Random) -> operator.PlacesAsk waits {
+    while let Some(ask) = due_places_ask(mut r) {
+        let KeepPlaces(..) = ask.action else {
+            return clone(ask)
+        }
+        answer_places_ask(mut r, rnd, ask, PlacesKept)
+    }
+    fail("no request to the controller was due")
+}
+
+/// Every Places record handed to the launcher, as the host that takes the App reads it.
+fn uploaded_places(r: Rig) -> List[(launcher.Attempt, Bytes, PlacesRecord)] {
+    let codec: std.codec.Codec[PlacesRecord] = std.codec.of()
+    let mut out: List[(launcher.Attempt, Bytes, PlacesRecord)] = list.new()
+    for asked in r.asked {
+        if let launcher.PublishAdmission(a, _, raw, _) = asked {
+            if let Ok(take record) = std.codec.decode(codec, raw) {
+                list.push(mut out, (a, clone(raw), take record))
+            }
+        }
+    }
+    out
+}
+
+fn upload_answered(mut r: Rig, at: u64, take why: Option[String]) waits {
+    let uploads = uploaded_places(r)
+    feed(mut r, [launcher.AdmissionPublished(uploads[at].0, digest_of(uploads[at].1), take why)])
+}
+
+fn names_upload(r: Rig, ask: Option[operator.PlacesAsk], at: u64) -> bool {
+    let Some(PlacesAsk(place, action: KeepPlaces(digest, 0), ..)) = ask else {
+        return false
+    }
+    place == 99 && digest == std.sha256.hash(uploaded_places(r)[at].1)
+}
+
+@test
+fn an_app_creates_no_place_before_its_places_are_on_record(
+    c: Clock,
+    rnd: Random,
+) -> Result[(), ()] waits {
+    let mut r = fleet_class_rig(c, rnd)
+    launcher.hold_records(mut r.f)
+    let _ = order_place(mut r, rnd, "hub", 99u64)
+    let root = last(r, "hub")
+    child_opened(mut r, clone(root), 1u64)
+    let frame = place_request(1u8, repos(r).generation, ensure_body("r-1", "seed", 1u8), list.new())
+    expect(
+        option.is_none(frame_answer(mut r, root, take frame)),
+        "an ensure skipped its controller",
+    )
+    expect(
+        list.len(uploaded_places(r)) == 1 && option.is_none(due_places_ask(mut r)),
+        "a creation did not wait for the upload of the App's Places",
+    )
+
+    upload_answered(mut r, 0, Some("the bucket is away"))
+    expect(option.is_none(due_places_ask(mut r)), "a creation went on after a failed upload")
+    let mut now = r.now.mono_ns + 1000000000
+    at_mono(mut r, now)
+    expect(list.len(uploaded_places(r)) == 2, "a failed upload was not tried again")
+    upload_answered(mut r, 1, None)
+    let first = due_places_ask(mut r)
+    expect(names_upload(r, first, 1), "the controller was not told of the uploaded record")
+    answer_places_ask(mut r, rnd, option.unwrap(first), PlacesRefused(PlacesDenied))
+    expect(option.is_none(due_places_ask(mut r)), "a creation went on after a refused record")
+    now += 1000000000
+    at_mono(mut r, now)
+    let second = due_places_ask(mut r)
+    expect(names_upload(r, second, 1), "a refused record was not named again")
+    answer_places_ask(mut r, rnd, option.unwrap(second), PlacesKept)
+    let Some(PlacesAsk(action: HeldPlaces, ..)) = due_places_ask(mut r) else {
+        fail("the creation did not go on once the controller had the record")
+    }
+
+    // What the last process had confirmed says nothing about the changes it did not get to.
+    let mut next = restarted_host(take r)
+    let again = next.now.mono_ns
+    at_mono(mut next, again)
+    expect(list.len(uploaded_places(next)) == 1, "a restarted host did not record its Places")
+    upload_answered(mut next, 0, None)
+    let after = due_places_ask(mut next)
+    expect(names_upload(next, after, 0), "a restarted host did not name its record")
+    unplug(mut next)
+    Ok(())
+}
+
+@test
+fn a_new_template_is_put_on_record(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    let mut r = bucket_rig(c, rnd)
+    stream_host(mut r)
+    add(mut r, "hub", "ci")
+    must(
+        class_approve(mut r.h, "hub", "repos", operator.class_spec(open_class(2))),
+        "approve open class",
+    )
+    must(enroll(mut r.h, 7u64, join_seed()), "enroll Bucket host")
+    let _ = order_place(mut r, rnd, "hub", 99u64)
+    let root = last(r, "hub")
+    child_opened(mut r, clone(root), 1u64)
+    let Some(before) = due_places_ask(mut r) else {
+        fail("the App's first record was not named")
+    }
+    expect(names_upload(r, Some(clone(before)), 0), "the first record is not the uploaded one")
+    answer_places_ask(mut r, rnd, before, PlacesKept)
+    expect(
+        list.len(uploaded_places(r)[0].2.configs[0].1.published) == 0,
+        "the first record names a template nobody published",
+    )
+
+    open_place_ask(mut r, root, 31, open_publish_request("one"))
+    finish_open_publish(mut r, 81, 20)
+    let Some(reply) = open_place_answer(r, root, 31) else {
+        fail("the template was not published")
+    }
+    expect(are_publish_bytes(Some(clone(reply)), 81), "the template was refused")
+    let uploads = uploaded_places(r)
+    expect(list.len(uploads) == 2, "the new template was not recorded")
+    let configs = view uploads[1].2.configs
+    expect(
+        configs[0].0 == "repos"
+            && list.len(configs[0].1.published) == 1
+            && configs[0].1.published[0].selector == list.slice(reply, 9, 41),
+        "the record does not name the template that the App was given",
+    )
+    let named = due_places_ask(mut r)
+    expect(names_upload(r, named, 1), "the controller was not told of the new template")
+    unplug(mut r)
+    Ok(())
 }
 
 fn answer_places_ask(
@@ -811,11 +946,11 @@ fn places_ask_the_controller_with_all_a_birth_starts_from(
         option.is_none(frame_answer(mut r, root, take frame)),
         "a Fleet host created a birth without its controller",
     )
-    let named = places_need_of(mut r)
+    let named = places_need_of(mut r, rnd)
     expect(named.action == HeldPlaces, "the namespace was not asked for first")
     answer_places_ask(mut r, rnd, named, PlacesHeld(11, 1, 5))
 
-    let ask = places_need_of(mut r)
+    let ask = places_need_of(mut r, rnd)
     let mut sent: Bytes = list.new()
     list.fill(mut sent, 65536, 115u8)
     let whole: operator.PlacesAction = EnsurePlace(operator.PlaceCreate(
@@ -893,9 +1028,9 @@ fn a_move_seats_a_created_place_its_host_never_had(c: Clock, rnd: Random) -> Res
         errored(r, early, BusyClass) && !has_group(r, PLACE_R1),
         "a move was taken before the host knew what the birth starts from",
     )
-    let named = places_need_of(mut r)
+    let named = places_need_of(mut r, rnd)
     answer_places_ask(mut r, rnd, named, PlacesHeld(11, 1, 5))
-    let ask = places_need_of(mut r)
+    let ask = places_need_of(mut r, rnd)
     let wanted: operator.PlacesAction = AskPlaceStart(birth)
     expect(
         ask.place == 99 && ask.namespace_generation == 11 && ask.action == wanted,
@@ -909,12 +1044,7 @@ fn a_move_seats_a_created_place_its_host_never_had(c: Clock, rnd: Random) -> Res
         option.is_none(frame_answer(mut r, root, take frame)),
         "an ensure skipped its controller",
     )
-    let n = list.len(r.got)
-    link_send(mut r, 1000u64 + n, PlacesNeedAsk(1))
-    let reply: operator.Answer = clone(r.got[n].answer)
-    let PlacesNeedAnswer(Some((_, during, _))) = take reply else {
-        fail("the ensure asked the controller nothing")
-    }
+    let during = places_need_of(mut r, rnd)
     answer_places_ask(mut r, rnd, during, PlaceEnsured(birth, Some(41)))
     expect(
         answer_since(r, from, root, from + 1) == Some(place_tag(PLACE_BUSY))

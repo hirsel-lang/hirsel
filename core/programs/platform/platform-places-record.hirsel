@@ -1,0 +1,477 @@
+// What another host needs to take an App together with the Places it created: the Places namespace,
+// each configuration with its published templates, and the births that run another template than
+// they were created from. The holder uploads it under its digest and names the digest to the Fleet
+// controller. A host with a bucket creates no Place before the App's newest record is there.
+
+const PLACES_FORMAT: u32 = 1
+
+const RECORD_RETRY_MS: u64 = 1000
+
+/// How long a change that no creation waits for may stay unrecorded, and how often a rollout in
+/// progress is counted again.
+const RECORD_SETTLE_MS: u64 = 5000
+
+type PlacesRecord: codec + send {
+    format: u32,
+    root: String,
+    generation: u64,
+    birth: Inline[u8, 41],
+    configs: List[(String, PlacesRow)],
+    templates: List[(Inline[u8, 41], Bytes)]
+}
+
+/// `behind` counts the births that do not run their configuration's code yet. `covers` is the
+/// change this record was built after.
+type NamedRecord: send {
+    digest: Inline[u8, 32],
+    behind: u64,
+    covers: u64
+}
+
+type RecordStep: send =
+    RecordIdle
+    | RecordWaiting(u64)
+    | RecordUploading(NamedRecord, launcher.Attempt, u64)
+    | RecordAsking(NamedRecord)
+
+/// `changed` numbers the changes to an App's Places. Creations wait until `covered` reaches
+/// `needed`. `kept` is what the controller confirmed for `seat`, the Place and its generation.
+type RecordedPlaces: send {
+    seat: Option[(u64, u64)],
+    changed: u64,
+    needed: u64,
+    covered: u64,
+    uploaded: Option[Inline[u8, 32]],
+    kept: Option[(Inline[u8, 32], u64)],
+    step: RecordStep
+}
+
+type DraftedPlaces {
+    seat: (u64, u64),
+    generation: u64,
+    raw: Bytes,
+    behind: u64
+}
+
+fn keeps_places(h: Host) -> bool {
+    option.is_some(h.node.enrolled) && h.policy.bucket_credential != None
+}
+
+fn new_record(at: u64) -> RecordedPlaces {
+    RecordedPlaces(
+        seat: None,
+        changed: 1u64,
+        needed: 1u64,
+        covered: 0u64,
+        uploaded: None,
+        kept: None,
+        step: RecordWaiting(at),
+    )
+}
+
+fn note_places(mut h: Host, root: String, urgent: bool) {
+    // The first look after a start finds every App.
+    if !h.fleet_places.records_read {
+        return
+    }
+    let now = h.observed_mono_ns
+    let Some(take found) = map.remove(mut h.fleet_places.records, root) else {
+        map.insert(mut h.fleet_places.records, string.from(root), new_record(now))
+        return
+    }
+    let mut held = take found
+    held.changed += 1u64
+    if urgent {
+        held.needed = held.changed
+    }
+    let at = if urgent {
+        now
+    } else {
+        std.clock.deadline_after_ms(now, RECORD_SETTLE_MS)
+    }
+    match view held.step {
+        RecordIdle => {
+            held.step = RecordWaiting(at)
+        },
+        RecordWaiting(due) if at < due => {
+            held.step = RecordWaiting(at)
+        },
+        RecordWaiting(_) | RecordUploading(..) | RecordAsking(_) => (),
+    }
+    map.insert(mut h.fleet_places.records, string.from(root), take held)
+}
+
+/// A change that the next creation needs on record.
+fn places_changed(mut h: Host, root: String) {
+    note_places(mut h, root, true)
+}
+
+/// A change to what a birth runs. Many come together, so they are recorded once they settle.
+fn births_changed(mut h: Host, root: String) {
+    note_places(mut h, root, false)
+}
+
+/// The App and the activation of a birth, on a host that records Places.
+fn birth_release(h: Host, name: String) -> Option[(String, u64)] waits {
+    if !keeps_places(h) {
+        return None
+    }
+    let Ok(Some(g)) = group_row(h, name) else {
+        return None
+    }
+    let config = group_config(g)?
+    Some((string.from(config.root), g.activation))
+}
+
+fn birth_installed(mut h: Host, name: String, before: Option[(String, u64)]) waits {
+    let after = birth_release(h, name)
+    if after != before {
+        if let Some((root, _)) = after {
+            births_changed(mut h, root)
+        }
+    }
+}
+
+/// An App that is seated here, or a birth that arrives with its Store.
+fn places_seated(mut h: Host, name: String, arrives: bool) waits {
+    let Ok(Some(g)) = group_row(h, name) else {
+        return
+    }
+    match group_config(g) {
+        None => places_changed(mut h, name),
+        Some(config) => if arrives {
+            births_changed(mut h, config.root)
+        },
+    }
+}
+
+fn places_recorded(h: Host, root: String) -> bool {
+    if !keeps_places(h) {
+        return true
+    }
+    match map.get(h.fleet_places.records, root) {
+        Some(held) => held.covered >= held.needed,
+        None => false,
+    }
+}
+
+/// Makes sure that a creation which waits for a record has one coming.
+fn want_record(mut h: Host, root: String) {
+    if h.fleet_places.records_read && !map.contains(h.fleet_places.records, root) {
+        places_changed(mut h, root)
+    }
+}
+
+/// What a configuration holds besides the state of this host. A host that takes the App starts its
+/// own counts, and numbers its services above those that come with the births.
+fn recorded_config(c: PlacesRow) -> PlacesRow {
+    let mut row = clone(c)
+    row.held = 0u64
+    row.draining = 0u32
+    row.pools = list.new()
+    row.services = list.new()
+    row.pending = None
+    row.front_serial = 0u64
+    let mut newest = 0u64
+    for i in 0u64 .. list.len(row.published) {
+        let serial = row.published[i].serial
+        row.published[i].used = serial
+        newest = std.order.max(newest, serial)
+    }
+    row.template_clock = newest
+    row
+}
+
+/// `None` when this host does not hold the App, or the App has no Places or is being removed.
+fn draft_places(h: Host, root: String) -> Result[Option[DraftedPlaces], Refused] waits {
+    let reader = st(store.reader(h.db))?
+    let snap = store.snapshot(h.db)
+    let Some(g) = st(store.get(reader, snap, h.t.groups, root))? else {
+        return Ok(None)
+    }
+    if g.generation == 0u64 || group_is_place(g) || option.is_some(g.retiring) {
+        return Ok(None)
+    }
+    let Some(space) = st(store.get(reader, snap, h.t.places.namespaces, g.generation))? else {
+        return Ok(None)
+    }
+    let Some(seat) = st(store.get(reader, snap, h.t.assignments, root))? else {
+        return Ok(None)
+    }
+    if seat.group_incarnation != g.incarnation {
+        return Ok(None)
+    }
+    let mut record = PlacesRecord(
+        format: PLACES_FORMAT,
+        root: string.from(root),
+        generation: g.generation,
+        birth: space.birth,
+        configs: list.new(),
+        templates: list.new(),
+    )
+    let mut behind = 0u64
+    let mut rows = st(store.scan(
+        reader,
+        snap,
+        h.t.place_configs,
+        Included(PlacesId(root: string.from(root), generation: g.generation, param: "")),
+        Unbounded,
+    ))?
+    while let Some((id, c)) = st(store.next(reader, mut rows))? {
+        if id.root != root || id.generation != g.generation {
+            break
+        }
+        list.push(mut record.configs, (string.from(id.param), recorded_config(c)))
+        let mut births = st(store.find(
+            reader,
+            snap,
+            h.t.config_places,
+            Included(clone(id)),
+            Included(clone(id)),
+        ))?
+        while let Some((name, child)) = st(store.next(reader, mut births))? {
+            if option.is_some(child.retiring) {
+                continue
+            }
+            let Some(place) = view child.place else {
+                continue
+            }
+            match view place.code {
+                // The first start is activation 1 and runs the template the birth was created from.
+                PublishedPlace(selector) => if child.activation > 1u64 {
+                    if let Some(birth) = named_birth(name) {
+                        list.push(mut record.templates, (birth, clone(selector)))
+                    }
+                },
+                PinnedPlace(..) => if c.open && child.activation != 0u64 {
+                    if let Some(image) = view c.image {
+                        if image.assembly != child.assembly {
+                            behind += 1u64
+                        }
+                    }
+                },
+            }
+        }
+    }
+    let codec: std.codec.Codec[PlacesRecord] = std.codec.of()
+    let mut raw: Bytes = list.new()
+    std.codec.encode(codec, mut raw, record) ?=> |_| Denied("the Places record is too large")
+    Ok(Some(DraftedPlaces(
+        seat: (seat.place, seat.generation),
+        generation: g.generation,
+        raw: take raw,
+        behind,
+    )))
+}
+
+fn record_attempt(mut h: Host) -> Result[launcher.Attempt, Refused] waits {
+    let made = {
+        let t = view h.t
+        store.run(
+            mut h.db,
+            None,
+            (store.copy_env(t), 0u64),
+            fn(mut tx, env) -> Result[launcher.Attempt, Refused] {
+                fresh_attempt(mut tx, env.0)
+            },
+        )
+    }
+    decided(mut h, take made)
+}
+
+fn look_again(mut held: RecordedPlaces, now: u64) {
+    held.step = RecordWaiting(std.clock.deadline_after_ms(now, RECORD_RETRY_MS))
+}
+
+fn record_covered(mut held: RecordedPlaces, named: NamedRecord, now: u64) {
+    held.kept = Some((named.digest, named.behind))
+    held.covered = named.covers
+    held.step = if held.covered < held.needed {
+        RecordWaiting(now)
+    } else if held.covered < held.changed || named.behind > 0u64 {
+        RecordWaiting(std.clock.deadline_after_ms(now, RECORD_SETTLE_MS))
+    } else {
+        RecordIdle
+    }
+}
+
+fn name_record(
+    mut h: Host,
+    root: String,
+    generation: u64,
+    mut held: RecordedPlaces,
+    named: NamedRecord,
+) {
+    let operation = fresh_operation(h)
+    let deadline = std.clock.deadline_after_ms(h.observed_mono_ns, FLEET_ASK_MS)
+    queue_fleet_ask(
+        mut h,
+        PlacesId(root: string.from(root), generation, param: ""),
+        operation,
+        KeepPlaces(named.digest, named.behind),
+        KeepRecord(string.from(root)),
+        None,
+        deadline,
+    )
+    held.step = RecordAsking(clone(named))
+}
+
+/// Builds the record of one App and takes it as far as it goes in this turn. `false` when this host
+/// has none to keep.
+fn record_step(
+    mut h: Host,
+    root: String,
+    mut held: RecordedPlaces,
+    mut out: List[launcher.Request],
+) -> Result[bool, Refused] waits {
+    let Some(drafted) = draft_places(h, root)? else {
+        return Ok(false)
+    }
+    let now = h.observed_mono_ns
+    if held.seat != Some(drafted.seat) {
+        // The controller may have another host's record by now.
+        held.seat = Some(drafted.seat)
+        held.kept = None
+        held.uploaded = None
+    }
+    if list.len(drafted.raw) + 4096u64 > launcher.MAX_FRAME {
+        // The App still creates Places. It is not on record for a move.
+        held.needed = held.covered
+        held.step = RecordIdle
+        return Ok(true)
+    }
+    let named = NamedRecord(
+        digest: std.sha256.hash(drafted.raw),
+        behind: drafted.behind,
+        covers: held.changed,
+    )
+    if held.kept == Some((named.digest, named.behind)) {
+        record_covered(mut held, named, now)
+        return Ok(true)
+    }
+    if held.uploaded == Some(named.digest) {
+        name_record(mut h, root, drafted.generation, mut held, named)
+        return Ok(true)
+    }
+    let attempt = record_attempt(mut h)?
+    publish_draft(h, attempt, drafted.raw, mut out)?
+    let answer_ms = int.saturating_add(h.policy.admission_ms, RECORD_ANSWER_MS)
+    held.step = RecordUploading(named, attempt, std.clock.deadline_after_ms(now, answer_ms))
+    Ok(true)
+}
+
+fn recorded_roots(h: Host) -> Result[List[String], Refused] waits {
+    let mut roots: List[String] = list.new()
+    let reader = st(store.reader(h.db))?
+    let mut rows = st(store.scan(
+        reader,
+        store.snapshot(h.db),
+        h.t.places.namespaces,
+        Unbounded,
+        Unbounded,
+    ))?
+    while let Some((_, space)) = st(store.next(reader, mut rows))? {
+        list.push(mut roots, string.from(space.root.name))
+    }
+    Ok(take roots)
+}
+
+/// When this step is due without an answer from outside.
+fn record_due(step: RecordStep) -> Option[u64] {
+    match step {
+        RecordIdle | RecordAsking(_) => None,
+        RecordWaiting(at) => Some(at),
+        RecordUploading(_, _, deadline) => Some(deadline),
+    }
+}
+
+fn record_places(mut h: Host, mut out: List[launcher.Request]) waits {
+    if h.failed || !keeps_places(h) {
+        return
+    }
+    let now = h.observed_mono_ns
+    if !h.fleet_places.records_read {
+        let Ok(roots) = recorded_roots(h) else {
+            return
+        }
+        for root in roots {
+            map.insert(mut h.fleet_places.records, string.from(root), new_record(now))
+        }
+        h.fleet_places.records_read = true
+    }
+    let mut due: List[String] = list.new()
+    for (root, held) in h.fleet_places.records {
+        if let Some(at) = record_due(held.step) {
+            if at <= now {
+                list.push(mut due, string.from(root))
+            }
+        }
+    }
+    for root in due {
+        let Some(take found) = map.remove(mut h.fleet_places.records, root) else {
+            continue
+        }
+        let mut held = take found
+        match record_step(mut h, root, mut held, mut out) {
+            Ok(true) => (),
+            Ok(false) => continue,
+            Error(_) => look_again(mut held, now),
+        }
+        map.insert(mut h.fleet_places.records, string.from(root), take held)
+    }
+}
+
+/// Takes the launcher's answer when the upload was a Places record.
+fn places_published(
+    mut h: Host,
+    a: launcher.Attempt,
+    digest: Bytes,
+    why: Option[String],
+) -> bool waits {
+    let mut found: Option[String] = None
+    for (root, held) in h.fleet_places.records {
+        if let RecordUploading(named, attempt, _) = view held.step {
+            if same_attempt(attempt, a) && inline_hash(digest) == Some(named.digest) {
+                found = Some(string.from(root))
+            }
+        }
+    }
+    let Some(root) = found else {
+        return false
+    }
+    let Some(take taken) = map.remove(mut h.fleet_places.records, root) else {
+        return false
+    }
+    let mut held = take taken
+    let now = h.observed_mono_ns
+    if let RecordUploading(take named, _, _) = clone(held.step) {
+        if option.is_some(why) {
+            look_again(mut held, now)
+        } else {
+            held.uploaded = Some(named.digest)
+            match group_row(h, root) {
+                Ok(Some(g)) => name_record(mut h, root, g.generation, mut held, named),
+                Ok(None) | Error(_) => look_again(mut held, now),
+            }
+        }
+    }
+    map.insert(mut h.fleet_places.records, clone(root), take held)
+    true
+}
+
+/// Takes the controller's answer, or `false` when it refused or gave none in time.
+fn record_named(mut h: Host, root: String, kept: bool) {
+    let Some(take found) = map.remove(mut h.fleet_places.records, root) else {
+        return
+    }
+    let mut held = take found
+    let now = h.observed_mono_ns
+    if let RecordAsking(take named) = clone(held.step) {
+        if kept {
+            record_covered(mut held, named, now)
+        } else {
+            look_again(mut held, now)
+        }
+    }
+    map.insert(mut h.fleet_places.records, string.from(root), take held)
+}
