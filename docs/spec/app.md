@@ -144,6 +144,8 @@ app.new("sites", [
 | Two `app.surface` declarations on one configuration | `host serves one surface of a created Place` |
 | `app.host(place, app.Packed)` | `host requires the Process room for a hosted Place` |
 
+A member published with `app.publish` can hold `Dir`, `ReadOnlyDir`, `InstalledDir`, `Net`, `Env`, `Cores`, `Clock`, `Random`, `Stdin`, `Stdout`, `Stderr`, `Process`, `Tasks`, `Args`, `Compiler`, `Seed`, `Telemetry` and `Handover`. Packing the App refuses any other grant and names it: `KEY publishes the member SELECTOR, whose grant Secret a published Place cannot hold`.
+
 A configuration that a hosted Place creates can hold `app.create`, `app.manage` and `app.publish` over another configuration. The host enforces its rights for each birth:
 
 - It can ensure and list, and it has `Remove`, `Upgrade` and `Fork` only where `app.manage` names them. `app.publish` adds staging and publication. Any other operation is denied.
