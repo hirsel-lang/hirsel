@@ -1,5 +1,5 @@
-/// What a host tells the controller of the web names of its Places. The link loses, repeats and
-/// reorders datagrams, so each step names the set it starts from and the set it ends in, and the
+/// What a host tells the controller of its Places: their web names, and the state of its Apps. The
+/// link loses, repeats and reorders datagrams, so each step names the set it starts from and the set it ends in, and the
 /// controller answers with the set it holds. A host sends what changed, and everything again to
 /// a controller that holds another set.
 pub type Mark: codec + key + send {
@@ -7,16 +7,21 @@ pub type Mark: codec + key + send {
     lo: u64
 }
 
+/// The state of an App has an empty name, which no web name has.
+pub type Row: codec + key + send =
+    NameRow(platform.operator.WebName)
+    | AppRow(platform.operator.HeldApp)
+
 pub type Step: codec + key + send {
     base: Mark,
     after: Mark,
-    rows: List[platform.operator.WebName],
+    rows: List[Row],
     gone: List[(u64, String)]
 }
 
 pub type Told {
     mark: Mark,
-    rows: Map[(u64, String), platform.operator.WebName],
+    rows: Map[(u64, String), Row],
 }
 
 /// The host's side: what the controller is known to hold, and the step it has not answered.
@@ -38,6 +43,8 @@ const STEP_BYTES: u64 = 900
 
 const ROW_BYTES: u64 = 32
 
+const APP_BYTES: u64 = 80
+
 fn nothing() -> Told {
     Told(mark: EMPTY, rows: map.new())
 }
@@ -51,8 +58,8 @@ pub fn heard() -> Heard {
 }
 
 /// The mark of a set is the exclusive or of its rows' digests, so a step costs its own rows.
-fn toggled(mark: Mark, row: platform.operator.WebName) -> Mark {
-    let co: std.codec.Codec[platform.operator.WebName] = std.codec.of()
+fn toggled(mark: Mark, row: Row) -> Mark {
+    let co: std.codec.Codec[Row] = std.codec.of()
     let mut raw: Bytes = list.new()
     result.unwrap(std.codec.encode(co, mut raw, row))
     let digest = std.sha256.hash(raw)
@@ -63,10 +70,18 @@ fn toggled(mark: Mark, row: platform.operator.WebName) -> Mark {
     Mark(hi: mark.hi ^ hi, lo: mark.lo ^ lo)
 }
 
-fn put(mut told: Told, row: platform.operator.WebName) {
-    drop_row(mut told, (row.place, clone(row.name)))
+fn key_of(row: Row) -> (u64, String) {
+    match view row {
+        NameRow(named) => (named.place, clone(named.name)),
+        AppRow(app) => (app.place, ""),
+    }
+}
+
+fn put(mut told: Told, row: Row) {
+    let key = key_of(row)
+    drop_row(mut told, key)
     told.mark = toggled(told.mark, row)
-    map.insert(mut told.rows, (row.place, clone(row.name)), clone(row))
+    map.insert(mut told.rows, take key, clone(row))
 }
 
 fn drop_row(mut told: Told, key: (u64, String)) {
@@ -84,20 +99,37 @@ fn applied(mut told: Told, step: Step) {
     }
 }
 
-pub fn told_of(rows: List[platform.operator.WebName]) -> Told {
+pub fn told_of(
+    names: List[platform.operator.WebName],
+    apps: List[platform.operator.HeldApp],
+) -> Told {
     let mut told = nothing()
-    for row in rows {
-        put(mut told, row)
+    for named in names {
+        put(mut told, NameRow(clone(named)))
+    }
+    for app in apps {
+        put(mut told, AppRow(clone(app)))
     }
     take told
 }
 
-fn row_bytes(row: platform.operator.WebName) -> u64 {
-    let reason = match view row.certificate {
-        RefusedRow(why) => string.byte_len(why),
-        Proxied | Installed(_) | Ordering | NeedsAddress | NoIssuer => 0,
+fn row_bytes(row: Row) -> u64 {
+    match view row {
+        NameRow(named) => {
+            let reason = match view named.certificate {
+                RefusedRow(why) => string.byte_len(why),
+                Proxied | Installed(_) | Ordering | NeedsAddress | NoIssuer => 0,
+            }
+            ROW_BYTES + string.byte_len(named.name) + reason
+        },
+        AppRow(app) => {
+            let reason = match view app.failure {
+                Some(why) => string.byte_len(why),
+                None => 0,
+            }
+            APP_BYTES + string.byte_len(app.name) + reason
+        },
     }
-    ROW_BYTES + string.byte_len(row.name) + reason
 }
 
 /// The step to send now: the one still unanswered, or the next part of what changed. With no
@@ -132,7 +164,7 @@ pub fn step(mut t: Teller, wanted: Told) -> Step {
         }
     }
     for row in next.rows {
-        if let Some(old) = map.get(t.held.rows, (row.place, clone(row.name))) {
+        if let Some(old) = map.get(t.held.rows, key_of(row)) {
             next.after = toggled(next.after, old)
         }
         next.after = toggled(next.after, row)
@@ -183,9 +215,9 @@ pub fn hear(mut h: Heard, node: u64, incarnation: u64, step: Step) -> Mark {
 }
 
 /// What the controller's own host says, which it asks without a link.
-pub fn set(mut h: Heard, node: u64, incarnation: u64, rows: List[platform.operator.WebName]) {
+pub fn set(mut h: Heard, node: u64, incarnation: u64, take told: Told) {
     let _ = map.remove(mut h.nodes, node)
-    map.insert(mut h.nodes, node, (incarnation, told_of(rows), true))
+    map.insert(mut h.nodes, node, (incarnation, take told, true))
 }
 
 /// The names that `node` told of `place` in this incarnation.
@@ -195,12 +227,39 @@ pub fn names(h: Heard, node: u64, incarnation: u64, place: u64) -> List[platform
         if at == incarnation {
             for (key, row) in told.rows {
                 if key.0 == place {
-                    list.push(mut out, clone(row))
+                    if let NameRow(named) = view row {
+                        list.push(mut out, clone(named))
+                    }
                 }
             }
         }
     }
     take out
+}
+
+/// What `node` told of the App of `place` in this incarnation.
+pub fn app(h: Heard, node: u64, incarnation: u64, place: u64) -> Option[platform.operator.HeldApp] {
+    let (at, told, _) = map.get(h.nodes, node)?
+    if at != incarnation {
+        return None
+    }
+    let AppRow(app) = map.get(told.rows, (place, ""))? else {
+        return None
+    }
+    Some(clone(app))
+}
+
+/// Each Place of which any host told an App.
+pub fn app_places(h: Heard) -> Map[u64, ()] {
+    let mut found: Map[u64, ()] = map.new()
+    for (_, node) in h.nodes {
+        for (key, row) in node.1.rows {
+            if let AppRow(_) = view row {
+                map.insert(mut found, key.0, ())
+            }
+        }
+    }
+    take found
 }
 
 /// `node` told every name that it has in this incarnation.
@@ -215,8 +274,10 @@ pub fn is_whole(h: Heard, node: u64, incarnation: u64) -> bool {
 pub fn places(h: Heard) -> List[u64] {
     let mut found: Map[u64, ()] = map.new()
     for (_, node) in h.nodes {
-        for (key, _) in node.1.rows {
-            map.insert(mut found, key.0, ())
+        for (key, row) in node.1.rows {
+            if let NameRow(_) = view row {
+                map.insert(mut found, key.0, ())
+            }
         }
     }
     let mut out: List[u64] = list.new()

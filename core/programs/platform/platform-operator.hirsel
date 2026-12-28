@@ -67,6 +67,7 @@ fn classify_ask(body: Bytes) -> Option[ClassifiedAsk] {
             | PrepareStatusAsk(..)
             | DropPreparedAsk(..)
             | UpgradePlaceAsk(..)
+            | HeldAppsAsk(..)
             | StreamGrantAsk(_)
             | NodeAsk
             | AssignAsk(..)
@@ -256,6 +257,13 @@ fn fleet_operator(
         StreamGrantAsk(grant) => {
             let observed = stream_granted(mut h, grant)
             answer_observation(mut h, conn, take observed)
+        },
+        HeldAppsAsk(apps) => {
+            h.held_apps = map.new()
+            for app in apps {
+                map.insert(mut h.held_apps, clone(app.name), clone(app))
+            }
+            answer_observation(mut h, conn, Ok(RegistrationAnswer(None)))
         },
         ReaderPlanAsk(plan, signature) => {
             let observed = accept_readers(mut h, plan, signature, mut out)
@@ -481,6 +489,7 @@ fn fleet_operator(
             | operator.LauncherIncidentAsk
             | operator.PlacementAsk(..)
             | operator.UpgradePlaceAsk(..)
+            | operator.HeldAppsAsk(..)
             | operator.SetOperatorKeyAsk(..)
             | operator.CatalogAttestationAsk
             | operator.BoundsAsk
@@ -810,6 +819,7 @@ fn origin_pin_required(h: Host, ask: operator.Ask) -> Result[bool, DeploymentErr
             | operator.StreamClearAsk(..)
             | operator.PrepareAsk(..)
             | operator.UpgradePlaceAsk(..)
+            | operator.HeldAppsAsk(..)
             | operator.PrepareStatusAsk(..)
             | operator.DropPreparedAsk(..)
             | operator.LinkWaitAsk(..)
@@ -1429,7 +1439,8 @@ fn asked_decoded(
         PrepareAsk(..)
             | PrepareStatusAsk(..)
             | DropPreparedAsk(..)
-            | UpgradePlaceAsk(..) => fleet_operator(mut h, conn, ask, now, mut out),
+            | UpgradePlaceAsk(..)
+            | HeldAppsAsk(..) => fleet_operator(mut h, conn, ask, now, mut out),
         StreamGrantAsk(..) => fleet_operator(mut h, conn, ask, now, mut out),
         RegistrationAsk(_) => fleet_operator(mut h, conn, ask, now, mut out),
         NodeAsk => fleet_operator(mut h, conn, ask, now, mut out),
@@ -2073,6 +2084,38 @@ fn run_failed(v: Vol, generation: Option[u64]) -> bool noalloc {
         && (v.failing || (option.is_some(generation) && v.failed_before_ready == generation))
 }
 
+/// The App's state on this host.
+fn app_health(h: Host, v: Vol, wake: Option[WakeRow], g: GroupRow) -> operator.Health {
+    if !h.binds_sent {
+        return UnknownHealth
+    }
+    if option.is_some(v.class_install) || option.is_some(v.control) {
+        return StartingHealth
+    }
+    let generation = match wake {
+        Some(w) => Some(w.gen),
+        None => None,
+    }
+    match v.run {
+        Some(run) => match run.phase {
+            Ready(
+                _,
+            ) if run.selected.activation == g.activation
+                && run.selected.assembly == g.assembly
+                && option.is_none(g.retiring) => ServingHealth,
+            platform.Requested | platform.Started | platform.Ready(..) => StartingHealth,
+        },
+        None if run_failed(v, generation) => FailedHealth,
+        None => match wake {
+            Some(w) => match w.wake {
+                Clean(_) => ColdHealth,
+                Dirty(_) => UnknownHealth,
+            },
+            None => UnknownHealth,
+        },
+    }
+}
+
 fn workload_row(
     h: Host,
     snap: store.Snapshot,
@@ -2089,29 +2132,10 @@ fn workload_row(
             None => None,
         },
     }
-    let health: operator.Health = if !h.binds_sent {
-        UnknownHealth
-    } else if option.is_some(v.class_install) || option.is_some(v.control) {
-        StartingHealth
-    } else {
-        match v.run {
-            Some(run) => match run.phase {
-                Ready(
-                    _,
-                ) if run.selected.activation == g.activation
-                    && run.selected.assembly == g.assembly
-                    && option.is_none(g.retiring) => ServingHealth,
-                platform.Requested | platform.Started | platform.Ready(..) => StartingHealth,
-            },
-            None if run_failed(v, generation) => FailedHealth,
-            None => match observed_wake {
-                Some(w) => match w.wake {
-                    Clean(_) => ColdHealth,
-                    Dirty(_) => UnknownHealth,
-                },
-                None => UnknownHealth,
-            },
-        }
+    let elsewhere = held_elsewhere(h, name)
+    let shown_generation = match view elsewhere {
+        Some(app) => app.generation,
+        None => generation,
     }
     let mut operation: Option[operator.OperationObservation] = None
     if let Some(d) = st(store.get(reader, snap, h.t.active, name))? {
@@ -2124,27 +2148,44 @@ fn workload_row(
             }
         }
     }
-    let store_id = match g.store_id {
-        Some((hi, lo)) => Some(operator.CatalogStore(hi: hi, lo: lo)),
-        None => None,
+    let store_id: Option[operator.CatalogStore] = match (g.store_id, view elsewhere) {
+        (Some((hi, lo)), _) => Some(operator.CatalogStore(hi: hi, lo: lo)),
+        (None, Some(app)) => app.store_id,
+        (None, None) => None,
     }
     let revision = match st(store.get(reader, snap, h.t.deployment_groups, name))? {
         Some(app) => st(store.get(reader, snap, h.t.deployment_heads, app))?,
         None => None,
     }
-    let failure = if run_failed(v, generation) {
-        let operation_id = match operation {
-            Some(seen) => Some(clone(seen.request)),
-            None => None,
-        }
-        Some(operator.WorkloadFailure(
-            step: "start",
-            reason: clone(v.last),
-            observed_at: h.observed_ms,
-            operation: operation_id,
-        ))
-    } else {
-        None
+    let (
+        health,
+        reason,
+        runs_on,
+    ): (operator.Health, Option[String], Option[u64]) = match view elsewhere {
+        Some(app) => (app.health, clone(app.failure), Some(app.node)),
+        None => {
+            let reason: Option[String] = if run_failed(v, generation) {
+                Some(clone(v.last))
+            } else {
+                None
+            }
+            (app_health(h, v, observed_wake, g), take reason, None)
+        },
+    }
+    let failure = match reason {
+        Some(why) => {
+            let operation_id = match operation {
+                Some(seen) => Some(clone(seen.request)),
+                None => None,
+            }
+            Some(operator.WorkloadFailure(
+                step: "start",
+                reason: clone(why),
+                observed_at: h.observed_ms,
+                operation: operation_id,
+            ))
+        },
+        None => None,
     }
     Ok(operator.Workload(
         group: group_of(name, g.incarnation),
@@ -2152,7 +2193,7 @@ fn workload_row(
         age_ms: 0u64,
         activation: g.activation,
         assembly: clone(g.assembly),
-        generation: generation,
+        generation: shown_generation,
         store_id: store_id,
         health: health,
         operation: take operation,
@@ -2164,6 +2205,7 @@ fn workload_row(
         mailbox_depth: None,
         last_exit: v.last_exit,
         owed: workload_owed(v, h.observed_mono_ns),
+        runs_on,
     ))
 }
 

@@ -667,9 +667,21 @@ deploy. A release of an App that this host serves asks nobody.
   the decision (`decided`), and that record is ordered like any other. The holder applies the
   decision only to the migration that it names and otherwise asks again. A preview over 256 KiB
   is refused.
+- **Status.** Each host tells the controller the state of the Apps it holds, in the datagrams
+  that also carry its web names: activation, health and why an App does not run. The controller
+  tells the Apps of other hosts to its own host's Catalog when something changed, and every ten
+  seconds (`HeldAppsAsk`). It uses only what the App's current holder said in its current
+  incarnation. An App whose holder does not answer has the health Unknown, with that reason.
+  `hirsel status` shows this state and the host.
+- **Members on different hosts.** Each member of a revision settles alone with its own holder's
+  result, as members on one host do: a refused member does not change the others. A member that
+  waits for an App on another host goes on when that App serves the selected activation or is
+  parked at it, and otherwise says which host it waits for and why.
 
 Laws `fleet_upgrade_ends_once_with_what_the_holder_reports`,
 `a_holder_installs_an_ordered_release_over_its_app`,
+`the_catalog_answers_for_an_app_as_the_host_that_runs_it`,
+`the_controller_tells_the_state_of_an_app_only_from_the_host_that_runs_it`,
 `a_holder_waits_for_the_decision_that_its_release_needs`,
 `a_deploy_of_an_app_on_another_host_ends_once_with_its_answer` and
 `a_first_deploy_to_another_host_ends_once_with_its_answer`.

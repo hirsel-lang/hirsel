@@ -398,6 +398,7 @@ fn deployment_intent(
             | operator.StreamClearAsk(..)
             | operator.PrepareAsk(..)
             | operator.UpgradePlaceAsk(..)
+            | operator.HeldAppsAsk(..)
             | operator.PrepareStatusAsk(..)
             | operator.DropPreparedAsk(..)
             | operator.LinkWaitAsk(..)
@@ -830,6 +831,7 @@ fn deployment_new_member(
             | operator.StreamClearAsk(..)
             | operator.PrepareAsk(..)
             | operator.UpgradePlaceAsk(..)
+            | operator.HeldAppsAsk(..)
             | operator.PrepareStatusAsk(..)
             | operator.DropPreparedAsk(..)
             | operator.LinkWaitAsk(..)
@@ -1244,6 +1246,22 @@ fn deployment_live(
     }
 }
 
+fn readiness_elsewhere(
+    app: operator.HeldApp,
+    selected: operator.DeploymentSelection,
+    public: bool,
+) -> operator.DeploymentReadiness {
+    if app.activation != selected.activation {
+        return MemberCold
+    }
+    match app.health {
+        ServingHealth if public => MemberPublicRouteReady,
+        ServingHealth => MemberReady,
+        StartingHealth => MemberStarting,
+        ColdHealth | FailedHealth | UnknownHealth => MemberCold,
+    }
+}
+
 fn deployment_selected(
     h: Host,
     name: String,
@@ -1319,7 +1337,14 @@ fn deployment_satisfies(
     let Some(selection) = deployment_serving(h, root)? else {
         return Ok(false)
     }
-    let state = deployment_live(h, root.name, selection, false)
+    let state: operator.DeploymentReadiness = match held_elsewhere(h, root.name) {
+        // An App that its host parked wakes there with its first call.
+        Some(app) if app.health == ColdHealth && app.activation == selection.activation => {
+            MemberReady
+        },
+        Some(app) => readiness_elsewhere(app, selection, false),
+        None => deployment_live(h, root.name, selection, false),
+    }
     Ok(
         match (edge.condition, state) {
             (DependencyStarted, MemberStarting) => true,
@@ -1487,6 +1512,7 @@ fn deployment_allow(
                         | operator.StreamClearAsk(..)
                         | operator.PrepareAsk(..)
                         | operator.UpgradePlaceAsk(..)
+                        | operator.HeldAppsAsk(..)
                         | operator.PrepareStatusAsk(..)
                         | operator.DropPreparedAsk(..)
                         | operator.LinkWaitAsk(..)
@@ -1572,7 +1598,9 @@ fn deployment_wake_upstream(
         }
         for other in revision.requests {
             let upstream = deployment_member(h, other)?
-            if upstream.name == edge.group && deployment_member_serves(h, other, upstream)? {
+            if upstream.name == edge.group
+                && option.is_none(held_elsewhere(h, upstream.name))
+                && deployment_member_serves(h, other, upstream)? {
                 let _ = wake_cause(mut h, upstream.name, Arrival, now, mut out)
             }
         }
@@ -1604,10 +1632,13 @@ fn deployment_turn_limit(
     let blocked = deployment_blocked(h, revision, member)?
     if list.len(blocked) != 0u64 {
         let v = vol_read(h, blocked[0u64].group)
-        let why = if v.failing || option.is_some(v.failed_before_ready) {
-            ", which does not start: \(v.last)"
-        } else {
-            ""
+        let why = match held_elsewhere(h, blocked[0u64].group) {
+            Some(HeldApp(node, failure: Some(reason), ..)) => " on host \(node): \(reason)",
+            Some(HeldApp(failure: None, ..)) => "",
+            None if v.failing || option.is_some(v.failed_before_ready) => {
+                ", which does not start: \(v.last)"
+            },
+            None => "",
         }
         return Error(DeploymentWait("\(member.name) is waiting for \(blocked[0u64].group)\(why)"))
     }
@@ -1661,7 +1692,10 @@ fn deployment_status(h: Host, digest: Bytes) -> Result[operator.Answer, Deployme
                     Some(g) => list.len(g.fronts) > 0u64,
                     None => false,
                 }
-                deployment_live(h, member.name, s, public)
+                match held_elsewhere(h, member.name) {
+                    Some(app) => readiness_elsewhere(app, s, public),
+                    None => deployment_live(h, member.name, s, public),
+                }
             },
             None => MemberCold,
         }
