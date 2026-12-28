@@ -126,12 +126,25 @@ command with the same token on the installed host preserves the running service
 and its keys. An expired token, or one spent on another host, cannot install
 another host; that refusal removes the pending state. See [Starting the host](launch.md#starting-the-host).
 
+## Start a development Fleet
+
+Run `hirsel fleet dev start` in an empty directory on Linux. It creates
+`.hirsel-fleet` in the working directory. Use `--state DIR` to choose another
+directory and give that same option to later commands. The daemon locks the state
+and each node so two launchers cannot write the same files. It generates separate
+control, worker and restore credentials, opens a shared loopback bucket, and writes
+the node directories. By default it prepares two nodes and picks a free port.
+Use `--nodes N` and `--port PORT` to choose them.
+
+The command returns the daemon's PID, bucket address and node paths once its
+control socket is listening. Another start returns the existing daemon's status.
+`hirsel fleet dev status` reads it and `hirsel fleet dev stop` drains the
+bucket and releases the locks. The state survives a stop.
+
 ## Run a loopback founder
 
-Every `hirsel fleet dev` command needs an explicit private `--state DIR`.
-The installed client refuses `fleet dev start` because that command requires
-an owner for the development daemon. Its bucket alone cannot found a Fleet.
-Run the bucket, controller and Host together under a transient user service.
+To serve Apps on a single host, run the bucket, controller and Host together.
+The development daemon provides storage and node directories only.
 
 This disposable Linux example uses a `dev` kit, a systemd user manager with cgroup
 v2 memory and PID delegation, unprivileged user namespaces, Bubblewrap, Bash,
