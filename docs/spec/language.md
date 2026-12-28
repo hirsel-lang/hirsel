@@ -707,6 +707,16 @@ fn compare[T: readable](before: T, after: T) {
   `buildable`. `structure.items::[T](xs)` borrows a list or fixed array in a
   counted loop with `item.Type` and `item.value`. The array length never
   multiplies the specialized body. Collection alignment belongs to the caller.
+* `structure.list::[T]()` builds `List[E]` and `Bytes`. `b.Type` is `E`,
+  `b.reserve(n)` reserves capacity, `b.push(take item)` appends, and
+  `b.finish()` consumes the builder. `structure.array::[T]()` builds
+  `Inline[E, N]`; `b.Type` is `E`, `b.len` is `N`, `b.push(take item)` returns
+  whether a slot was available, and `b.finish()` returns `Some` only after all
+  `N` slots are filled. `structure.entries::[T](m)` visits `Map[K,V]` in
+  insertion order with borrowed `e.key` and `e.value`. `structure.map::[T]()`
+  builds a map with `b.Key`, `b.Value`, `b.reserve(n)`, `b.insert(take key,
+  take value)`, and `b.finish()`. Builder tokens are scoped to their loop and
+  are consumed by `finish`.
 * `structure.ordered::[T](tag)` and `structure.slots::[T](tag)` select one
   case by zero-based index. An unknown index or inapplicable shape executes
   no body. In the ordered form `s.make(expr)` evaluates `expr` once per field

@@ -179,8 +179,10 @@ The bounds are:
 - `readable` and `buildable` independently admit structural borrowing and
   construction ([LANG-12](language.md#lang-12-generics)). Each implies `inert`.
   Inference requires public transparent data with the same grant for every
-  field, variant payload and collection element. A private type, a resource,
-  a capability or a `Secret` cannot be reached this way. Neither a description
+  field, variant payload and collection element. A private or `pkg` type remains
+  refused unless its owner explicitly declares the requested grant. Explicit
+  grants use the same inertness and field checks as inference. A resource,
+  capability, `Secret` or opaque type without an owner projection cannot be reached this way. Neither a description
   nor a codec supplies either grant. A public opaque type must declare each
   grant explicitly and publish a representation with
   `via R(to: expose, from: admit)`. The hooks must be non-generic so that
