@@ -115,6 +115,8 @@ fn seen(actions: List[Action]) -> String {
                 Placed(..) => "placed",
                 SeatEraseEnded(place, _, _, None) => "erased-\(place)",
                 SeatEraseEnded(place, _, _, Some(why)) => "kept-\(place) (\(why))",
+                StoreDeleted(name) => "deleted-\(name)",
+                PlaceDropped(place, incarnation) => "dropped-\(place)-\(incarnation)",
                 Retired(_) => "retired",
                 Closed(_) => "closed",
                 Bound(_, address, "") => "bound-\(address)",
@@ -495,6 +497,8 @@ fn seen(actions: List[Action]) -> String {
             MeasureWritten(op, group, Some(export)) => "measure-\(op)-\(group)-\(export)",
             MeasureWritten(op, group, None) => "measure-\(op)-\(group)",
             ReadReport(op, group, export, bound) => "read-\(op)-\(group)-\(export)-\(bound)",
+            RemoveDirectory(what) => "remove (\(removal_text(what)))",
+            ForgetPlace(place) => "forget-\(place)",
             HandoverSend(op, fd, frame) => "hand-\(op)-\(fd)-\(frame[6u64])",
             HandoverDrop(fd) => "shut-\(fd)",
             HandoverClose(op) => "unhand-\(op)",
@@ -3050,6 +3054,108 @@ fn a_removal_order_starts_one_erase_and_its_end_is_told() -> Result[(), String] 
     expect(helper_left(mut l, last, Code(0))?, "erased-22")
 }
 
+fn seated(generation: u64, incarnation: u64) -> launcher.Launch {
+    let mut launch = serving(generation, 1, None)
+    launch.place = Some((41, incarnation))
+    let seat = launcher.Seat(
+        endpoint: "http://127.0.0.1:9",
+        aws_region: "r",
+        bucket: "b",
+        prefix: "p/place/41/",
+    )
+    launch.seat = Some((take seat, ""))
+    take launch
+}
+
+@test
+fn a_directory_is_removed_after_its_last_child_and_only_then_told() -> Result[(), String] {
+    let mut l = hosted()
+    let _ = passed(mut l, 1000)
+    let op = running(mut l, serving(1, 0, None))?
+    expect(asked(mut l, DeleteStore("notes")), "")?
+    // Another Store does not wait for this one.
+    expect(asked(mut l, DeleteStore("plans")), "remove (the Store of plans)")?
+    expect(asked(mut l, DeleteStore("plans")), "")?
+    expect(reported(mut l, ProcessExited(op, Code(0), None)), "")?
+    let _ = reported(mut l, StreamClosed(op, true))
+    expect(
+        reported(mut l, DirectoryRemoved(StoreOf("plans"), Ok(()))),
+        "deleted-plans remove (the Store of notes)",
+    )?
+    expect(
+        reported(mut l, DirectoryRemoved(StoreOf("notes"), Error("held"))),
+        "complain (cannot remove the Store of notes yet: held)",
+    )?
+    // The Catalog asks again in its next session, and the retry keeps its time.
+    expect(asked(mut l, DeleteStore("notes")), "")?
+    let due = option.unwrap(next_due(l))
+    expect(passed(mut l, due - 1), "")?
+    expect(passed(mut l, due), "remove (the Store of notes)")?
+    expect(reported(mut l, DirectoryRemoved(StoreOf("notes"), Ok(()))), "deleted-notes")
+}
+
+@test
+fn a_dropped_place_loses_the_directory_its_child_worked_in() -> Result[(), String] {
+    let mut l = hosted()
+    let op = begun(mut l, seated(1, 2))?
+    let _ = reported(mut l, ImageResolved(op, digest(7u8), 5, false, 0))
+    let _ = reported(mut l, JournalOffered(op, 3))
+    let child = launcher.Child(group: group(), role: Serving(1))
+    let mut word: Option[Bytes] = None
+    for action in asked(mut l, JournalDecision(3, take child, None)) {
+        if let Run(_, process) = action {
+            let frame = start_frame(op, process)?
+            let from = CUSTODY_FRAME_BYTES + 65
+            word = Some(clone(list.slice(frame, from, from + 12)))
+        }
+    }
+    assert(word == Some(clone(b"places/41/2\x00")))
+    expect(asked(mut l, DropPlace(41, 2)), "")?
+    expect(asked(mut l, DropPlace(41, 1)), "remove (the directory of Place 41 (seat 1))")?
+    expect(reported(mut l, DirectoryRemoved(PlaceOf(41, 1), Ok(()))), "dropped-41-1")?
+    let _ = reported(mut l, ProcessFailed(op, 7, 0))
+    expect(reported(mut l, DirectoryRemoved(PlaceOf(41, 2), Ok(()))), "forget-41 dropped-41-2")?
+    expect(
+        asked(mut l, DropPlace(41, 0)),
+        "complain (refused to remove the directory of Place 41 (seat 0))",
+    )
+}
+
+fn holds(d: Dir, path: String) -> bool waits {
+    result.is_ok(host.stat(d, path))
+}
+
+@test
+fn a_removal_leaves_a_store_in_use_and_every_other_directory(d: Dir) -> Result[(), String] waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let root = result.unwrap(host.mkdtemp(d, mut name))
+    for path in ["groups/a", "groups/b", "places/41/1/deep", "places/41/2"] {
+        let _ = result.unwrap(std.dir.create_dir_all(root, path))
+    }
+    result.unwrap(std.file.write(root, "groups/a/LOCK", b""))
+    result.unwrap(std.file.write(root, "groups/b/kept", b"b"))
+    let groups = result.unwrap(std.dir.narrow(root, "groups"))
+    let places = result.unwrap(std.dir.narrow(root, "places"))
+
+    let mut reader = result.unwrap(host.open(groups, "a/LOCK", Read))
+    assert(result.unwrap(host.try_lock(mut reader)))
+    assert(result.is_err(remove_store(groups, "a")) && holds(groups, "a/LOCK"))
+    result.unwrap(host.close(take reader))
+    remove_store(groups, "a")?
+    assert(!holds(groups, "a") && holds(groups, "b/kept"))
+    remove_store(groups, "a")?
+
+    remove_place(places, "41", "1")?
+    forget_place(places, 41)
+    assert(!holds(places, "41/1") && holds(places, "41/2"))
+    remove_place(places, "41", "2")?
+    forget_place(places, 41)
+    assert(!holds(places, "41"))
+    remove_place(places, "41", "2")?
+    result.unwrap(host.remove_tree(d, name))
+    Ok(())
+}
+
 @test
 fn a_deploy_without_its_key_never_reaches_the_assembler() -> Result[(), String] {
     let mut l = hosted()
@@ -3755,7 +3861,7 @@ fn a_prepare_moves_its_rows_then_answers_with_its_report() -> Result[(), String]
         launch.place = Some((1, 2))
         let op = begun(mut l, take launch)?
         let started = reported(mut l, ImageResolved(op, digest(7u8), 1048576, packed, 0))
-        expect(started, "run-\(op) measure-\(op)-notes-export-1")?
+        expect(started, "run-\(op) measure-\(op)-places/1/2-export-1")?
         let Run(_, process) = view started[0] else {
             return Error("a Prepare started nothing")
         }
@@ -3780,7 +3886,10 @@ fn a_prepare_moves_its_rows_then_answers_with_its_report() -> Result[(), String]
         expect(rows, "write-\(op)")?
         let _ = reported(mut l, StreamClosed(op, true))
         expect(
-            reported(mut l, ProcessExited(op, Code(0), None)), "read-\(op)-notes-export-1-1048576",
+            reported(
+                mut l,
+                ProcessExited(op, Code(0), None),
+            ), "read-\(op)-places/1/2-export-1-1048576",
         )?
         let ended = reported(mut l, ReportRead(op, Some(b"report")))
         expect(ended, "event ended-0-false")?
@@ -4084,6 +4193,7 @@ fn store_control_refuses_another_store() -> Result[(), String] {
 fn streamed(places: Option[u64]) -> Process {
     Process(
         group: "notes",
+        directory: "notes",
         assembly: list.new(),
         memory: None,
         assets: None,
@@ -4436,6 +4546,8 @@ fn restart_reaches_every_place(draws: List[u64]) -> Result[(), String] {
                     | AnswerPlaces(..)
                     | ClosePlaces(_)
                     | SweepAssets(_)
+                    | RemoveDirectory(_)
+                    | ForgetPlace(_)
                     | HandoverSend(..)
                     | HandoverDrop(_)
                     | HandoverClose(_)

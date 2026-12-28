@@ -798,7 +798,13 @@ no policy file. A policy read this way has no installation root, so it refuses a
 profile ([installed profiles](exec.md#installed-profiles)). Entry names beneath a leaf are bytes, so a child's file whose name is not UTF-8
 is deleted like any other.
 `DeleteStore(name)` removes the leaf and everything beneath it relative to the open
-descriptors, unlinking a link rather than following it. An offline reader of a group's local
+descriptors, unlinking a link rather than following it, and is answered with `StoreDeleted(name)`
+only after that. The launcher deletes no leaf that a child works in: it waits for the last one to
+end. It takes the Store's lock first, so an offline backup finishes before the leaf goes. A
+removal that fails, or that finds the lock held, is reported on stderr and tried again after 30
+seconds. The host asks for no deletion while a Directory fork still reads or fills that Store.
+An installed launcher frees only its host's disk: the objects of a standalone Bucket group stay in the
+bucket. An offline reader of a group's local
 Store (the backup of a cold group) opens the same leaf the same way, by the
 group's name, never by a path the catalog names. A name is never added again while its
 deletion is owed, so no new group starts over data that is being deleted.
@@ -824,15 +830,18 @@ zero. The launch carries `seat: Some(_)` in every mode that opens the Store (ser
 `InstallKind`, and Store control), and the launcher delivers seat rights to every mode that
 carries a seat; a launch whose `P` or `I` is zero, with `place: Some(_)` and no `seat` in a
 Store-opening mode, or with `recording: Some(_)` and `seat: Some(_)` is refused. A standalone
-Bucket group carries `seat` and `place: None`, and keeps its group directory. The launcher opens
-`STATE/places` once at start, derives `STATE/places/<P>/<I>/` from `(P, I)` without following a
-link at either level, and hands it as the launch's working directory in every mode (dedicated,
-packed and Store control). Opening `(P, I)` checks `STATE/places/<P>/`: any non-incarnation
+Bucket group carries `seat` and `place: None`, and keeps its group directory. The working
+directory of a launch that carries `place` is `STATE/places/<P>/<I>/` in every mode (dedicated,
+packed and Store control), and it is opened without following a link at either level. On an
+installed host, `host-run` makes and opens it for each start, from the word `places/<P>/<I>` of
+the start's frame, and only `DropPlace` removes it. The in-process launcher of `hirsel dev` opens
+`STATE/places` once at start and derives the directory itself. There, opening `(P, I)` checks `STATE/places/<P>/`: any non-incarnation
 entry or incarnation above `I` refuses the start; every entry numbered below `I` that no live
 child of this launcher works in is removed relative to the open root (unlinking links without
 following them), and any leaf a live child still works in is removed when that child's exit is
-reaped. `DropPlace(P, I)` removes `STATE/places/<P>/<I>` by the same rule (refusing a live
-leaf, a zero component, a link at `STATE/places/<P>` or an I/O failure with no answer), removes
+reaped. `DropPlace(P, I)` removes `STATE/places/<P>/<I>` by the same rule (refusing a zero component,
+a link at `STATE/places/<P>` or an I/O failure with no answer; the in-process launcher refuses a
+live leaf too, and an installed one waits for its last child), removes
 `STATE/places/<P>` when empty, and answers `PlaceDropped(P, I)` only after the leaf is gone.
 The host owes a drop as a row `(P, I)` of its `place_drops`, written in the transaction that
 ends the leaf's use: the acceptance of a signed move that begins a new tenancy of `P` (a higher
@@ -840,8 +849,7 @@ ends the leaf's use: the acceptance of a signed move that begins a new tenancy o
 assignment and `P`'s inverse row when they still name `P`, owes the seat's `I`. The host sends
 `DropPlace(P, I)` after that commit and again at each launcher session while the row exists,
 through its shared background scheduler, and deletes the row on `PlaceDropped(P, I)`. No launch
-waits on a drop: a returning seat has a new `I`, so it starts in an empty leaf, and its start
-reaps the earlier one if the drop has not.
+waits on a drop: a returning seat has a new `I`, so it starts in an empty leaf.
 At start the launcher takes an exclusive, non-blocking lock on `STATE/launcher.lock` and holds
 it for its whole life; a held lock refuses the start (`another launcher holds this state
 directory`), and the kernel releases it when the owner exits, including on `kill -9`. `hirsel
@@ -5208,7 +5216,8 @@ read it from the same serving record. Fleet's claim protocol is specified in
   one seated Place tenancy, the one a `Launch` carrying `place: Some((place, incarnation))`
   works in. The launcher answers `PlaceDropped(place, incarnation)` (Event 41) once that
   directory is gone, including when it never existed, and answers a failed removal with
-  nothing. The host sends the request again for as long as it owes the drop.
+  nothing. The host sends the request again for as long as it owes the drop. An installed launcher
+also tries a failed removal again itself, after 30 seconds.
 
 **Restarts.** The launcher keeps no decision record, but a live launcher does know its
 children. The host learns them over the control session: `Hello` ends the old session, and

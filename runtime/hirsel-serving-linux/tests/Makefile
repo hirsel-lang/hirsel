@@ -49,9 +49,9 @@ packed-tree:
 	cd $(OUT)
 	pin=$$(sha256sum packed | cut -d' ' -f1)
 	cp packed state/dedicated
-	mkdir -m 700 state/groups
-	mkdir -p state/groups/{A,B/data,C,I}
-	touch state/groups/{A/a,B/data/b,C/a,B/a,I/a}
+	mkdir -m 700 state/groups state/places
+	mkdir -p state/groups/{A,B/data,I} state/places/41/3
+	touch state/groups/{A/a,B/data/b,B/a,I/a} state/places/41/3/a
 	(
 	    cd state
 	    ../make-fixture > keys
@@ -430,13 +430,13 @@ catalog-run:
 	publisher=$$(sha256sum "$$helpers/code_publish" | cut -d' ' -f1)
 	control=$$(sha256sum "$$helpers/store_control" | cut -d' ' -f1)
 	test ! -e objects
-	mkdir -p positional/{assets,catalog,groups}
+	mkdir -p positional/{assets,catalog,groups,places}
 	status=0
 	(cd positional && exec "$$helpers/platform_main" ctl launcher.sock 1073741824 60000 operator.sock \
 	    30000 30000 1048576 1048576 65536 1048576 1 60 60 60 60 100 1000 100 1024 65536 1 60 1073741824 60000 - 1 \
 	    1073741824 "$$compiler" "$$(id -u)" - 8388608 1024 8388608 8388608 64 64 "$$PWD" linux-x86_64 1000 4 0 dedicated) || status=$$?
 	test "$$status" = 64
-	test "$$(find positional | sort | xargs)" = "positional positional/assets positional/catalog positional/groups"
+	test "$$(find positional | sort | xargs)" = "positional positional/assets positional/catalog positional/groups positional/places"
 	HIRSEL_SERVING_PINS="$$pin$$compiler$$worker$$packed$$publisher$$control" "$$helpers/host-run" "$$PWD" dev-launcher "$$helpers/platform_main" "" 21784 >host.log 2>&1 &
 	parent=$$!
 	stop_test_host() {

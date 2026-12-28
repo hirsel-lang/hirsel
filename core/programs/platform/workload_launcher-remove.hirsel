@@ -1,0 +1,218 @@
+// Removes the Store of a retired group and the directory of a dropped Place. An order stays until
+// its directory is gone, and it is answered only then.
+pub type Removal: key + send = StoreOf(String) | PlaceOf(u64, u64)
+
+type OwedRemoval {
+    what: Removal,
+    due: u64,
+    running: bool
+}
+
+const REMOVAL_RETRY_NS: u64 = 30000000000
+
+fn removal_text(what: Removal) -> String {
+    match what {
+        StoreOf(name) => "the Store of \(name)",
+        PlaceOf(place, incarnation) => "the directory of Place \(place) (seat \(incarnation))",
+    }
+}
+
+fn works_in(launch: launcher.Launch, what: Removal) -> bool {
+    match what {
+        StoreOf(name) => launch.group.name == name,
+        PlaceOf(place, incarnation) => launch.place == Some((place, incarnation)),
+    }
+}
+
+fn in_use(l: State, what: Removal) -> bool {
+    for (_, run) in l.runs {
+        if works_in(run.launch, what) {
+            return true
+        }
+    }
+    for (_, launch) in l.waiting {
+        if works_in(launch, what) {
+            return true
+        }
+    }
+    false
+}
+
+fn order_removal(mut l: State, take what: Removal, mut out: List[Action]) {
+    if let PlaceOf(place, incarnation) = what {
+        if place == 0 || incarnation == 0 {
+            list.push(mut out, Complain("refused to remove \(removal_text(what))"))
+            return
+        }
+    }
+    for owed in l.removals {
+        if owed.what == what {
+            return
+        }
+    }
+    list.push(mut l.removals, OwedRemoval(what: take what, due: 0, running: false))
+    start_removals(mut l, mut out)
+}
+
+// One runs at a time. A directory waits for the last child that works in it.
+fn start_removals(mut l: State, mut out: List[Action]) {
+    for owed in l.removals {
+        if owed.running {
+            return
+        }
+    }
+    for i in 0 .. list.len(l.removals) {
+        if l.removals[i].due <= l.now && !in_use(l, l.removals[i].what) {
+            l.removals[i].running = true
+            list.push(mut out, RemoveDirectory(clone(l.removals[i].what)))
+            return
+        }
+    }
+}
+
+fn removal_due(l: State) -> Option[u64] noalloc {
+    let mut next: Option[u64] = None
+    for owed in l.removals {
+        if !owed.running && owed.due > l.now {
+            next = Some(order.min(owed.due, option.unwrap_or(next, owed.due)))
+        }
+    }
+    next
+}
+
+fn removal_ended(
+    mut l: State,
+    what: Removal,
+    take outcome: Result[(), String],
+    mut out: List[Action],
+) {
+    for i in 0 .. list.len(l.removals) {
+        if l.removals[i].what == what {
+            if let Error(why) = outcome {
+                l.removals[i].running = false
+                l.removals[i].due = int.saturating_add(l.now, REMOVAL_RETRY_NS)
+                list.push(mut out, Complain("cannot remove \(removal_text(what)) yet: \(why)"))
+                return
+            }
+            let _ = list.remove(mut l.removals, i)
+            match what {
+                StoreOf(name) => tell(mut out, StoreDeleted(clone(name))),
+                PlaceOf(place, incarnation) => {
+                    if !place_works(l, place) {
+                        list.push(mut out, ForgetPlace(place))
+                    }
+                    tell(mut out, PlaceDropped(place, incarnation))
+                },
+            }
+            return
+        }
+    }
+}
+
+fn place_works(l: State, place: u64) -> bool {
+    for (_, run) in l.runs {
+        if let Some((held, _)) = run.launch.place {
+            if held == place {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// The directory that host-run opens for a start, below the state directory. A group's leaf never
+// holds a separator.
+fn work_directory(launch: launcher.Launch) -> String {
+    match launch.place {
+        Some((place, incarnation)) => "places/\(place)/\(incarnation)",
+        None => option.unwrap(launcher.group_leaf(launch.group.name)),
+    }
+}
+
+fn directory_below(groups: Dir, places: Dir, word: String) -> (Dir, String) {
+    match string.strip_prefix(word, "places/") {
+        Some(rest) => (places, string.from(rest)),
+        None => (groups, clone(word)),
+    }
+}
+
+fn remove_directories(
+    groups: Dir,
+    places: Dir,
+    take from: Receiver[Removal],
+    take to: Sender[Feed],
+) -> () waits {
+    while let Ok(take what) = channel.receive(from) {
+        let outcome = match view what {
+            StoreOf(name) => match launcher.group_leaf(name) {
+                Some(leaf) => remove_store(groups, leaf),
+                // No start could make a directory for such a name.
+                None => Ok(()),
+            },
+            PlaceOf(place, incarnation) => remove_place(places, "\(place)", "\(incarnation)"),
+        }
+        let report = DirectoryRemoved(take what, take outcome)
+        if let Error(_) = channel.send(to, Observed(take report)) {
+            return
+        }
+    }
+}
+
+fn found[T](take outcome: Result[T, IoError], what: String) -> Result[Option[T], String] {
+    match take outcome {
+        Ok(take value) => Ok(Some(take value)),
+        Error(e) => if let NotFound = e {
+            Ok(None)
+        } else {
+            Error(disk_error(what, e))
+        },
+    }
+}
+
+// An offline backup holds the Store's lock while it reads, and so does a writer.
+fn remove_store(groups: Dir, leaf: String) -> Result[(), String] waits {
+    let mut held = found(host.open(groups, "\(leaf)/LOCK", Read), "open its lock")?
+    if let Some(mut lock) = held {
+        if !(host.try_lock(mut lock) ?=> |e| disk_error("lock it", e)) {
+            return Error("another process still uses it")
+        }
+    }
+    remove_leaf(groups, leaf)?
+    host.sync_dir(groups) ?=> |e| disk_error("sync its parent", e)
+    if let Some(take lock) = take held {
+        let _ = host.close(take lock)
+    }
+    Ok(())
+}
+
+fn remove_place(places: Dir, place: String, incarnation: String) -> Result[(), String] waits {
+    let Some(parent) = found(std.dir.narrow(places, place), "open its parent")? else {
+        return Ok(())
+    }
+    remove_leaf(parent, incarnation)?
+    host.sync_dir(parent) ?=> |e| disk_error("sync its parent", e)
+    Ok(())
+}
+
+fn remove_leaf(parent: Dir, name: String) -> Result[(), String] waits {
+    let Some(info) = found(host.stat(parent, name), "inspect it")? else {
+        return Ok(())
+    }
+    let removed = if let Directory = info.kind {
+        host.remove_tree(parent, name)
+    } else {
+        host.remove(parent, name)
+    }
+    let _ = found(take removed, "remove it")?
+    Ok(())
+}
+
+// Nothing starts for this Place between the check and the removal, which the launcher's loop makes.
+fn forget_place(places: Dir, place: u64) waits {
+    let mut left: List[std.dir.Entry] = list.new()
+    if let Ok(()) = std.dir.list(places, mut left, Some("\(place)")) {
+        if list.is_empty(left) {
+            let _ = host.remove_tree(places, "\(place)")
+        }
+    }
+}

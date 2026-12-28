@@ -13,6 +13,7 @@ pub type ChildStream: send =
 
 pub type Process: send {
     group: String,
+    directory: String,
     assembly: Bytes,
     memory: Option[u64],
     // The generation whose release files an installing or serving start reads.
@@ -45,7 +46,10 @@ pub type Action: send =
     | DropJournal(u64)
     | SignalProcess(u64, bool)
     | Write(u64, runner.HostCommand)
-    // Read a finished Prepare's report: the group directory, its export and the bound.
+    | RemoveDirectory(Removal)
+    // Remove the directory of a Place number when it holds no seat's directory.
+    | ForgetPlace(u64)
+    // Read a finished Prepare's report: its working directory, its export and the bound.
     | ReadReport(u64, String, String, u64)
     // Measure how much a Prepare has written: the group directory and its export.
     // The files directly in a directory of the group, or in the group's own.
@@ -84,6 +88,7 @@ pub type Report: send =
     | ReportRead(u64, Option[Bytes])
     // A number that changes whenever the export does, or None when it cannot be read.
     | ExportMeasured(u64, Option[u64])
+    | DirectoryRemoved(Removal, Result[(), String])
     // The pool's limit, 0 when it does not run, the memory it cannot give back, and what one Place
     // costs it beside its allowance.
     | PoolMeasured(u64, u64, u64, u64)
@@ -194,6 +199,7 @@ pub opaque type State {
     // Removal orders that wait, and those that run by the op of their helper.
     erases: List[Erase],
     erasing: Map[u64, RunningErase],
+    removals: List[OwedRemoval],
     // The parts of a fetch's list, until the last one arrives.
     listing: Map[launcher.Attempt, List[launcher.Wanted]],
     // The record of each assembled attempt until its release. The worker reserves it too,
@@ -259,6 +265,7 @@ pub fn initial() -> State {
         fetches: map.new(),
         erases: list.new(),
         erasing: map.new(),
+        removals: list.new(),
         listing: map.new(),
         assembled: map.new(),
         sweep: None,
@@ -712,9 +719,10 @@ fn pump(mut l: State, mut out: List[Action]) {
         let op = fresh_op(mut l)
         let effects = turn(mut l, NextStart(op))
         if !launch_next(mut l, effects, mut out) {
-            return
+            break
         }
     }
+    start_removals(mut l, mut out)
 }
 
 fn take_run(mut l: State, op: u64) -> Option[Run] {
@@ -913,6 +921,7 @@ pub fn process_of(launch: launcher.Launch, n_place: u64, dev: bool) -> Process {
     }
     Process(
         group: option.unwrap(launcher.group_leaf(launch.group.name)),
+        directory: work_directory(launch),
         assembly: image_of(launch),
         memory: launch.memory,
         assets: match launch.mode {
@@ -971,8 +980,8 @@ fn limit_due(l: State) -> u64 noalloc {
 
 fn limit_first_start(l: State, op: u64, mut run: Run, mut out: List[Action]) {
     run.limit = Some(Limit(due: limit_due(l), written: None, measuring: true))
-    let leaf = option.unwrap(launcher.group_leaf(run.launch.group.name))
-    list.push(mut out, MeasureWritten(op, take leaf, None))
+    let directory = work_directory(run.launch)
+    list.push(mut out, MeasureWritten(op, take directory, None))
 }
 
 fn start_limit(l: State, op: u64, mut run: Run, mut out: List[Action]) {
@@ -982,8 +991,8 @@ fn start_limit(l: State, op: u64, mut run: Run, mut out: List[Action]) {
         },
         PrepareMode(_, export, _) => {
             run.limit = Some(Limit(due: limit_due(l), written: None, measuring: true))
-            let leaf = option.unwrap(launcher.group_leaf(run.launch.group.name))
-            list.push(mut out, MeasureWritten(op, take leaf, Some(clone(export))))
+            let directory = work_directory(run.launch)
+            list.push(mut out, MeasureWritten(op, take directory, Some(clone(export))))
         },
         // A Store in a bucket is written where this launcher cannot see it.
         ServingMode(_, serve) => if serve.activation == 0 && option.is_none(run.launch.seat) {
@@ -1074,8 +1083,8 @@ fn limits_passed(mut l: State, mut out: List[Action]) {
             if let Some(mut limit) = run.limit {
                 limit.measuring = true
             }
-            let leaf = option.unwrap(launcher.group_leaf(run.launch.group.name))
-            list.push(mut out, MeasureWritten(op, take leaf, take name))
+            let directory = work_directory(run.launch)
+            list.push(mut out, MeasureWritten(op, take directory, take name))
             put_run(mut l, op, take run)
         } else {
             put_run(mut l, op, take run)
@@ -1604,8 +1613,8 @@ fn settle(mut l: State, op: u64, mut out: List[Action]) {
         PrepareMode(_, export, _),
         true,
     ) = (view run.step, run.prepare, view run.launch.mode, exited_zero(observed)) {
-        let leaf = option.unwrap(launcher.group_leaf(run.launch.group.name))
-        list.push(mut out, ReadReport(op, take leaf, clone(export), run.width))
+        let directory = work_directory(run.launch)
+        list.push(mut out, ReadReport(op, take directory, clone(export), run.width))
         run.prepare = Reporting
         put_run(mut l, op, take run)
         return
@@ -2292,6 +2301,7 @@ fn handle_report(mut l: State, take report: Report, mut out: List[Action]) {
             settle(mut l, op, mut out)
         },
         ExportMeasured(op, written) => export_measured(mut l, op, written, mut out),
+        DirectoryRemoved(what, take outcome) => removal_ended(mut l, what, take outcome, mut out),
         StreamClosed(op, clean) => close_stream(mut l, op, clean, mut out),
         CommandWritten(op) => if let Some(take child) = child_of(l, op) {
             for effect in turn(mut l, Open(op, Delivered(clone(child)))) {
@@ -3426,12 +3436,14 @@ pub fn asked(mut l: State, take request: launcher.Request) -> List[Action] {
             let job = launcher.EraseJob(place, seat: take seat, claim: take claim)
             erase_seat(mut l, Erase(generation, job: take job), mut out)
         },
-        launcher.DeleteStore(..)
-            | launcher.StageAssets(..)
+        DeleteStore(take name) => order_removal(mut l, StoreOf(take name), mut out),
+        DropPlace(place, incarnation) => {
+            order_removal(mut l, PlaceOf(place, incarnation), mut out)
+        },
+        launcher.StageAssets(..)
             | launcher.StageAssetsData(..)
             | launcher.StageAssetsEnd(..)
             | launcher.DropCapture(..)
-            | launcher.DropPlace(..)
             | launcher.RunFork(..)
             | launcher.DevResult(..)
             | launcher.ReapFork(..)
@@ -4429,7 +4441,7 @@ fn start_frame(op: u64, process: Process) -> Result[Bytes, String] {
         std.codec.put_u64(mut body, id)
     }
     push_text(mut body, "\(process.assembly:x)")
-    push_text(mut body, process.group)
+    push_text(mut body, process.directory)
     push_text(
         mut body,
         match process.memory {
@@ -4684,10 +4696,12 @@ fn order_child(mut custody: WriteHalf, frame: Bytes, mut lost: Option[String]) w
     }
 }
 
-// `files` holds release files, and `groups` each group's Store directory.
+// `files` holds release files, `groups` each group's Store directory and `places` the working
+// directory of each seat.
 pub fn serve(
     files: Dir,
     groups: Dir,
+    places: Dir,
     tasks: Tasks,
     c: Clock,
     n: Net,
@@ -4737,6 +4751,16 @@ pub fn serve(
         channel.sender(stage),
         take asset_reads,
         read_catalog,
+    )
+    let (removals, take owed): (Sender[Removal], Receiver[Removal]) = channel.new(1)
+    let removing = task.spawn(
+        tasks,
+        bytes 1048576,
+        groups,
+        places,
+        take owed,
+        channel.sender(to),
+        remove_directories,
     )
     let watching = task.spawn(
         tasks,
@@ -4973,6 +4997,7 @@ pub fn serve(
                 RunHelper(op, program, take order, stream) => {
                     let process = Process(
                         group: "",
+                        directory: "",
                         assembly: list.new(),
                         memory: None,
                         assets: None,
@@ -5131,19 +5156,27 @@ pub fn serve(
                     }
                     map.insert(mut sides, op, take side)
                 },
+                RemoveDirectory(take what) => {
+                    if result.is_err(channel.try_send(removals, take what)) {
+                        lost = Some("its directory removal ended")
+                    }
+                },
+                ForgetPlace(place) => forget_place(places, place),
                 ReadReport(op, group, export, bound) => {
                     let mut raw: Bytes = list.new()
-                    let path = "\(group)/\(export)/TRIGGERS"
-                    let report = match std.file.read_bounded(groups, mut raw, path, bound) {
+                    let (root, below) = directory_below(groups, places, group)
+                    let path = "\(below)/\(export)/TRIGGERS"
+                    let report = match std.file.read_bounded(root, mut raw, path, bound) {
                         Ok(()) => Some(take raw),
                         Error(_) => None,
                     }
                     handle_report(mut l, ReportRead(op, take report), mut next)
                 },
                 MeasureWritten(op, group, export) => {
+                    let (root, below) = directory_below(groups, places, group)
                     let written = match export {
-                        Some(name) => files_size(groups, "\(group)/\(name)"),
-                        None => files_size(groups, group),
+                        Some(name) => files_size(root, "\(below)/\(name)"),
+                        None => files_size(root, below),
                     }
                     handle_report(mut l, ExportMeasured(op, written), mut next)
                 },
@@ -5161,6 +5194,7 @@ pub fn serve(
     let _ = task.cancel_join(take watching)
     let _ = task.cancel_join(take keeping)
     let _ = task.cancel_join(take reading_assets)
+    let _ = task.cancel_join(take removing)
     let why = option.unwrap_or(lost, "no reason was kept")
     let _ = stderr.write(err, "hirsel launcher: stopped: \(why)\n")
     Error(Exit(status: 75))
