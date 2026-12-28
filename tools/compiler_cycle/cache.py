@@ -433,8 +433,9 @@ def build_windows_session(cli: Path, root: Path, runtime: list[str]) -> bytes:
     with _linker_work(root, "windows-session") as work:
         return _linker_step("Windows session build", [
             _rt_build(runtime), "--runtime-build", "--target=linux-x86_64", "--emit=obj",
-            f"{shells}/windows/system_owner.hirsel", f"{shells}/windows/foreign_handles.hirsel",
-            f"{shells}/kernel/base/system_packets.hirsel"], cli=cli, work=work, cwd=root)
+            f"{shells}/windows/system_owner.hirsel", f"{shells}/windows/audio_owner.hirsel",
+            f"{shells}/windows/foreign_handles.hirsel", f"{shells}/kernel/base/system_packets.hirsel",
+            f"{shells}/kernel/base/system_pcm.hirsel"], cli=cli, work=work, cwd=root)
 
 
 def build_launcher_shell(cli: Path, root: Path, runtime: list[str]) -> bytes:
