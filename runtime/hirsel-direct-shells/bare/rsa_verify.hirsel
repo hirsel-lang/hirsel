@@ -1,0 +1,188 @@
+// The verification of public RSA signatures, RFC 8017 sections 8.1.2 and 8.2.2. Nothing here
+// may see a secret.
+const digest_info: Inline[u64, 3] = [0x866009060d303130, 0x501020403650148, 0x200400]
+
+@private_kernel
+fn der_positive(p: u64, end: u64, body: u64) -> u64 noalloc {
+    let mut next = der_field(p, end, 2, body)
+    if next != 0 {
+        let b = rt.load64(body)
+        if b == next || rt.load8(b) >= 128 {
+            next = 0
+        } else if rt.load8(b) == 0 {
+            rt.store64(body, b + 1)
+            if b + 1 == next || rt.load8(b + 1) < 128 {
+                next = 0
+            }
+        }
+    }
+    next
+}
+
+// Writes the modulus address, its byte count and the exponent. Moduli span
+// 2048 to 8192 bits.
+@private_kernel
+fn rsa_key(p: u64, size: u64, out: u64) -> bool noalloc {
+    let body = rt.stack_alloc(8, 8)
+    let end = p + size
+    let mut ok = der_field(p, end, 48, body) == end
+    if ok {
+        let next = der_positive(rt.load64(body), end, body)
+        let m = rt.load64(body)
+        let k = next - m
+        ok = next != 0
+            && k >= 256
+            && k <= 1024
+            && (k != 256 || rt.load8(m) >= 128)
+            && (rt.load8(next - 1) & 1) == 1
+            && der_positive(next, end, body) == end
+        if ok {
+            let at = rt.load64(body)
+            ok = end - at <= 5
+            if ok {
+                let e = number(at, end - at)
+                ok = e >= 3 && e < 0x200000000 && (e & 1) == 1
+                rt.store64(out, m)
+                rt.store64(out + 8, k)
+                rt.store64(out + 16, e)
+            }
+        }
+    }
+    ok
+}
+
+@private_kernel
+fn rsa_pkcs1(em: u64, k: u64, digest: u64, hash: u64) -> bool noalloc {
+    let info = rt.stack_alloc(24, 8)
+    rt.copy(info, rt.global(digest_info), 24)
+    rt.store8(info + 1, 17 + hash)
+    rt.store8(info + 14, (hash >> 4) - 1)
+    rt.store8(info + 18, hash)
+    let stop = k - hash - 20
+    let mut ok = number(em, 2) == 1 && rt.load8(em + stop) == 0
+    let mut i = 2
+    while ok && i + 8 <= stop {
+        ok = rt.load64(em + i) == 0xffffffffffffffff
+        i = i + 8
+    }
+    ok = ok && rt.load64(em + stop - 8) == 0xffffffffffffffff
+    ok && same(em + stop + 1, info, 19) && same(em + k - hash, digest, hash)
+}
+
+// MGF1 uses the message hash and the salt has its length. `bits` is one less
+// than the modulus size.
+@private_kernel
+fn rsa_pss(block: u64, k: u64, bits: u64, digest: u64, hash: u64) -> bool noalloc {
+    let n = (bits + 7) >> 3
+    let em = block + k - n
+    let masked = n - hash - 1
+    let h = em + masked
+    let allowed = 255 >> (8 * n - bits)
+    let mut ok = (n == k || rt.load8(block) == 0)
+        && rt.load8(em) <= allowed
+        && rt.load8(em + n - 1) == 188
+    if ok {
+        let mask = rt.stack_alloc(208, 8)
+        let input = mask + 64
+        let counter = input + 136
+        let mut at = 0
+        let mut round = 0
+        while ok && at < masked {
+            big_endian(counter, 4, round)
+            ok = hash_pair(hash, h, hash, counter, 4, mask)
+            let mut i = 0
+            while i < hash && at < masked {
+                rt.store8(em + at, rt.load8(em + at) ^ rt.load8(mask + i))
+                at = at + 1
+                i = i + 1
+            }
+            round = round + 1
+        }
+        rt.store8(em, rt.load8(em) & allowed)
+        let salt = masked - hash
+        let mut i = 0
+        while ok && i < salt - 1 {
+            ok = rt.load8(em + i) == 0
+            i = i + 1
+        }
+        rt.store64(input, 0)
+        rt.copy(input + 8, digest, hash)
+        rt.copy(input + 8 + hash, em + salt, hash)
+        ok = ok
+            && rt.load8(em + salt - 1) == 1
+            && hash_bytes(hash, input, 8 + 2 * hash, mask)
+            && same(mask, h, hash)
+    }
+    ok
+}
+
+// base^e modulo the modulus m in slot 0 of the arena, for the base in slot 3, at slot 5. A
+// slot has the modulus's width.
+@private_kernel
+fn rsa_public_power(field: u64, e: u64, bits: u64) noalloc {
+    let f = rt.borrow(RsaField, field)
+    let n = 8 * f.limbs
+    let top = rt.load64(f.arena + n - 8)
+    if top >> 63 != 0 {
+        // (2^128 - 1) / top - 2^64
+        let mut left = top ^ 0xffffffffffffffff
+        let mut quotient = 0
+        let mut i = 0
+        while i < 64 {
+            let over = left >> 63
+            left = (left << 1) | 1
+            quotient = quotient << 1
+            if over != 0 || left >= top {
+                left = left - top
+                quotient = quotient | 1
+            }
+            i = i + 1
+        }
+        rt.store64(f.arena + 5 * n, quotient)
+        let raise = [0x0108 | ((4 * n) << 16) | ((3 * n) << 32) | ((5 * n) << 48)]
+        field_run(f.arena, rt.ptr(raise), 0x100000001, f.limbs, f.inverse)
+    } else {
+        rsa_constant(field, 5 * n, bits - 1)
+        rsa_mul(field, 4 * n, 3 * n, 5 * n, 1)
+    }
+    rsa_power(field, 5 * n, 4 * n, e)
+    rsa_mul(field, 5 * n, 5 * n, 3 * n, 1)
+}
+
+@private_kernel
+fn rsa_verify(
+    key: u64,
+    size: u64,
+    pss: bool,
+    digest: u64,
+    hash: u64,
+    sig: u64,
+    len: u64,
+) -> bool noalloc {
+    let parts = rt.stack_alloc(24, 8)
+    let mut ok = rsa_key(key, size, parts) && len == rt.load64(parts + 8)
+    if ok {
+        let modulus = rt.load64(parts)
+        let n = (len + 31) & 0xffffffffffffffe0
+        let field = rt.stack_alloc(bytes[RsaField], 8)
+        let a = rt.stack_alloc(6144, 8)
+        rsa_words(a, n, modulus, len)
+        rsa_words(a + 3 * n, n, sig, len)
+        ok = rsa_minus(a + n, a + 3 * n, a, n) == 1
+        if ok {
+            let mut bits = 8 * len
+            while (rt.load8(modulus) >> (bits - 8 * len + 7)) == 0 {
+                bits = bits - 1
+            }
+            rsa_field(field, a, n)
+            rsa_public_power(field, rt.load64(parts + 16), bits)
+            rsa_bytes(a, len, a + 5 * n)
+            ok = if pss {
+                rsa_pss(a, len, bits - 1, digest, hash)
+            } else {
+                rsa_pkcs1(a, len, digest, hash)
+            }
+        }
+    }
+    ok
+}

@@ -323,6 +323,9 @@ shuffle and increment at 432 and 448. All loads use fixed offsets.
   what the plain instructions after them do elsewhere: a whole P-256 point operation or a division.
   Opcodes 17 to 26, the X25519 ladder, products modulo 2²⁵⁵ − 19, operations on Edwards points and
   sums of P-256 table entries, are only for x86-64 with a nonzero `wide`.
+  Opcodes 27 to 29 are whole P-384 point operations for the same CPUs. There they and opcode 11
+  leave out the division by 2³⁸⁴ when the modulus is the P-384 prime, so its constants are in
+  plain form. Everywhere else they are in Montgomery form.
   A nonzero `wide` lets x86-64 use BMI2, ADX and AVX2. Arm64 ignores it.
 
 ## Memory

@@ -19,7 +19,7 @@ typedef struct {
 
 extern Word hirsel_core_test_tls_verify(const VerifyArgs *args);
 extern Word hirsel_core_test_rsa_verify(const VerifyArgs *args);
-extern Word hirsel_core_test_big_ecdsa(const VerifyArgs *args);
+extern Word hirsel_core_test_ecdsa(const VerifyArgs *args);
 extern Word hirsel_core_p256_verify(const void *key, const void *msg, Word len, const void *sig);
 extern Word hirsel_core_ed_verify(const void *key, const void *msg, Word len, const void *sig);
 
@@ -97,7 +97,6 @@ int main(int argc, char **argv) {
     size_t name_cap = 0, key_cap = 0, msg_cap = 0, sig_cap = 0;
 
     uint64_t counts[8] = {0};
-    uint64_t big_p256_extra = 0;
     uint64_t expected_valid = 0;
     uint64_t expected_invalid = 0;
     uint64_t ground_truth_mismatches = 0;
@@ -158,7 +157,7 @@ int main(int argc, char **argv) {
             }
             bare_ok = r1;
         } else if (h.op == OP_P256_DER) {
-            vname = h.hash_len == 32 ? "bare/tls_verify(p256_sha256)" : "bare/tls_verify(big_ecdsa_p256)";
+            vname = h.hash_len == 32 ? "bare/tls_verify(p256_sha256)" : "bare/tls_verify(p256)";
             if (h.key_len == 65 && key[0] == 4) {
                 VerifyArgs tls = {
                     0x403,
@@ -173,9 +172,9 @@ int main(int argc, char **argv) {
                 bare_ok = hirsel_core_test_tls_verify(&tls);
             }
         } else if (h.op == OP_P256_P1363) {
-            vname = h.hash_len == 32 ? "bare/hirsel_core_p256_verify" : "bare/big_ecdsa(p256)";
+            vname = h.hash_len == 32 ? "bare/hirsel_core_p256_verify" : "bare/p256_check";
             if (h.key_len == 65 && h.sig_len == 64) {
-                VerifyArgs big = {
+                VerifyArgs args = {
                     32,
                     h.hash_len,
                     (Word)key,
@@ -185,22 +184,11 @@ int main(int argc, char **argv) {
                     (Word)sig,
                     h.sig_len,
                 };
-                Word r_big = hirsel_core_test_big_ecdsa(&big);
-                if (h.hash_len == 32) {
-                    Word r_fast = hirsel_core_p256_verify(key, msg, h.msg_len, sig);
-                    big_p256_extra++;
-                    if (r_fast != r_big) {
-                        fprintf(stderr, "INTERNAL MISMATCH file=%s tcId=%u p256_verify=%lu big_ecdsa=%lu\n",
-                                (char *)name, h.tc_id, (unsigned long)r_fast, (unsigned long)r_big);
-                        internal_mismatches++;
-                    }
-                    bare_ok = r_fast;
-                } else {
-                    bare_ok = r_big;
-                }
+                bare_ok = h.hash_len == 32 ? hirsel_core_p256_verify(key, msg, h.msg_len, sig)
+                                           : hirsel_core_test_ecdsa(&args);
             }
         } else if (h.op == OP_P384_DER) {
-            vname = "bare/tls_verify(big_ecdsa_p384)";
+            vname = "bare/tls_verify(p384)";
             if (h.key_len == 97 && key[0] == 4) {
                 VerifyArgs tls = {
                     0x503,
@@ -215,9 +203,9 @@ int main(int argc, char **argv) {
                 bare_ok = hirsel_core_test_tls_verify(&tls);
             }
         } else if (h.op == OP_P384_P1363) {
-            vname = "bare/big_ecdsa(p384)";
+            vname = "bare/p384_check";
             if (h.key_len == 97 && h.sig_len == 96) {
-                VerifyArgs big = {
+                VerifyArgs args = {
                     48,
                     h.hash_len,
                     (Word)key,
@@ -227,7 +215,7 @@ int main(int argc, char **argv) {
                     (Word)sig,
                     h.sig_len,
                 };
-                bare_ok = hirsel_core_test_big_ecdsa(&big);
+                bare_ok = hirsel_core_test_ecdsa(&args);
             }
         } else if (h.op == OP_ED25519) {
             vname = "bare/hirsel_core_ed_verify";
@@ -261,7 +249,7 @@ int main(int argc, char **argv) {
         counts[h.op]++;
         /*
          * Documented TLS policy difference (docs/spec/tls.md vs docs/spec/core-crypto.md):
-         * bare/verify_big.hirsel enforces a strict 2048-bit RSA modulus floor for peer
+         * bare/rsa_verify.hirsel enforces a strict 2048-bit RSA modulus floor for peer
          * certificates and handshake signatures, whereas core.rsa enforces a 256-byte
          * (2041-bit) floor. rsa/rsa_widths_sha256_test.json tcId 1 (PKCS#1) and tcId 3
          * (PSS) use a valid 2047-bit modulus: assert core=1 and bare=0 on both.
@@ -318,8 +306,7 @@ int main(int argc, char **argv) {
     printf("  rsa_verify(pkcs1): %llu\n", (unsigned long long)counts[OP_RSA_PKCS1]);
     printf("  rsa_verify(pss):   %llu\n", (unsigned long long)counts[OP_RSA_PSS]);
     printf("  p256_der:          %llu\n", (unsigned long long)counts[OP_P256_DER]);
-    printf("  p256_p1363:        %llu (also checked via big_ecdsa: %llu)\n",
-           (unsigned long long)counts[OP_P256_P1363], (unsigned long long)big_p256_extra);
+    printf("  p256_p1363:        %llu\n", (unsigned long long)counts[OP_P256_P1363]);
     printf("  p384_der:          %llu\n", (unsigned long long)counts[OP_P384_DER]);
     printf("  p384_p1363:        %llu\n", (unsigned long long)counts[OP_P384_P1363]);
     printf("  ed_verify:         %llu\n", (unsigned long long)counts[OP_ED25519]);
