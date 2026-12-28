@@ -1579,3 +1579,312 @@ fn simultaneous_openings_are_served_or_refused_unrun(
     w3c_close(take rig)
     Ok(())
 }
+
+type LiveLawPlace: send {
+    output: WriteHalf,
+    release: Bytes,
+    offer: PermissionOffer,
+    arg: Bytes,
+    end: u64,
+}
+
+fn live_law_ask(
+    mut place: LiveLawPlace,
+    number: u64,
+    context: PermissionContext,
+    live: bool,
+) waits {
+    let request: FrontRequest = if live {
+        SubscribePermission(clone(context), clone(place.offer), clone(place.arg))
+    } else {
+        InvokePermission(clone(context), clone(place.offer), clone(place.arg))
+    }
+    let mut payload: Bytes = list.new()
+    result
+        .unwrap(std.codec.encode(
+        std.codec.of(),
+        mut payload,
+        FrontDelivery(
+            generation: 1,
+            release: clone(place.release),
+            caller: permission_caller(context),
+            request: take request,
+        ),
+    ))
+    deploy_law_send(mut place.output, HostAppDelivery(([8u8; 16], number), place.end, take payload))
+}
+
+type LiveLawHead {
+    inbox: Receiver[HeadInput],
+    replies: Receiver[HostReply],
+    clock: Clock,
+    cutoff: u64,
+    drain: Option[HeadDrain],
+    asked: u64,
+}
+
+fn live_law_replies(take work: (ReadHalf, Clock, Sender[HostReply])) waits {
+    let (take from, clock, take out) = take work
+    let mut input = take from
+    while let Some(take reply) = deploy_law_receive(mut input, clock) {
+        if let Error(_) = channel.send(out, take reply) {
+            return
+        }
+    }
+}
+
+// Answers what the Place asks its Head until the host hears the next reply.
+fn live_law_next(rig: W3cRig, mut head: LiveLawHead) -> HostReply waits {
+    loop {
+        while let Ok(take item) = channel.try_receive(head.inbox) {
+            if let FrontPrepare(take held) = take item {
+                head.asked += 1
+                let plan = front_prepare(
+                    rig.head.db,
+                    rig.head.r,
+                    rig.head.out,
+                    head.drain,
+                    false,
+                    held,
+                )
+                let _ = channel.send(held.answer, take plan)
+            }
+        }
+        let now = host.mono_ns(head.clock)
+        if now >= head.cutoff {
+            fail("the Place stopped answering")
+        }
+        if let Ok(
+            take reply,
+        ) = channel.receive_until(
+            head.replies,
+            At(head.clock, std.clock.deadline_after_ms(now, 2)),
+        ) {
+            return take reply
+        }
+    }
+}
+
+fn live_law_answer(rig: W3cRig, mut head: LiveLawHead, number: u64) -> Bytes waits {
+    let PlaceCallAnswer((_, got), take raw) = live_law_next(rig, mut head) else {
+        fail("no answer for \(number)")
+    }
+    assert(got == number)
+    take raw
+}
+
+// The next change a live permission hears: its number, version and value.
+fn live_law_change(rig: W3cRig, mut head: LiveLawHead) -> (u64, u64, u32) waits {
+    let reply = live_law_next(rig, mut head)
+    if let PlaceCallAnswer((_, number), raw) = view reply {
+        fail("live permission \(number) ended with \(raw[0])")
+    }
+    let PlacePermissionFrame((_, number), frame) = view reply else {
+        fail("expected a live change")
+    }
+    let (version, value) = live_law_value(frame)
+    (number, version, value)
+}
+
+fn live_law_value(frame: Frame) -> (u64, u32) {
+    let Batch(version, Holder, _, groups, _, _, _, _, _) = view frame else {
+        fail("expected Query batch")
+    }
+    assert(list.len(groups) == 1)
+    let raw = match view groups[0] {
+        Complete(1, data, _, _) | Delta(1, Some(data), _, _, _) => data,
+        runner.Complete(..) | runner.Delta(..) => fail("a change without its value"),
+    }
+    let codec: std.codec.Codec[(u32, store.GrantOrigin)] = std.codec.of()
+    (version, result.unwrap(std.codec.decode(codec, raw)).0)
+}
+
+// Every guest from 1 to `count` hears the value at `version`. An overtaken change may be skipped.
+fn live_law_changes(
+    rig: W3cRig,
+    mut head: LiveLawHead,
+    count: u64,
+    version: u64,
+    value: u32,
+) waits {
+    let mut seen: List[bool] = list.new()
+    for _ in 0u64 .. count {
+        list.push(mut seen, false)
+    }
+    let mut left = count
+    while left != 0 {
+        let (number, at, now) = live_law_change(rig, mut head)
+        assert(number >= 1 && number <= count && !seen[number - 1])
+        assert(at <= version && (now == value) == (at == version))
+        if at == version {
+            seen[number - 1] = true
+            left -= 1
+        }
+    }
+}
+
+// As many live permissions as a Place allows leave it the room to open sessions and answer
+// calls, and each still gets every change. One more is refused before the Head sees it.
+@test
+fn live_permissions_leave_room_for_sessions_and_calls(
+    d: Dir,
+    n: Net,
+    tasks: Tasks,
+    c: Clock,
+    rnd: Random,
+    tel: Telemetry,
+) -> Result[(), store.Error] waits {
+    let allowed = 32u64
+    let mut rig = w3c_rig(tasks, c, rnd, tel)
+    front_law_install(mut rig.head.db, 8)?
+    result.unwrap(permission_law_register(mut rig.head.r))
+    let mut exports = front_exports(rig.head.r.t.exported)
+    let op = option.unwrap(list.pop(mut exports))
+    let offer = PermissionOffer(
+        key: "view",
+        member: "sample",
+        interface: "items",
+        identity: clone(op.identity),
+        kind: Query,
+        recovery: None,
+        args_fp: op.args_fp,
+        result_fp: op.result_fp,
+        args_max: 8,
+        reply_max: DEFAULT_REPLY_MAX,
+        review: "Watch an item",
+    )
+    let (
+        take post,
+        take publishing,
+    ) = result
+        .unwrap(start_publisher(
+        rig.head.db,
+        true,
+        result.unwrap(placed(permission_law_register, 1048576)),
+        arc.share(rig.head.h),
+        result.unwrap(mailbox(64, RowsOnly)),
+        tasks,
+        33554432,
+        None,
+        None,
+    ))
+    rig.head.out = take post
+    let (to, inbox): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(64)
+    let (events, life): (Sender[LifeEvent], Receiver[LifeEvent]) = channel.new(16)
+    let (take controller, take peer) = cold_control_pair(n)
+    let mut fields = standalone_fields(launch_env())
+    fields.generation = 1
+    fields.images = Executable(option.unwrap(digest_inline(trigger_scan_law_bytes(32, 5u8))))
+    let release = serving_executable(fields)
+    let attached = result
+        .unwrap(start_host_control(
+        Some(LifecycleStartup(
+            stream: take controller,
+            scratch: d,
+            read_control: code.describe(read_control),
+        )),
+        tasks,
+        c,
+        65536u64,
+        0u64,
+        result.unwrap(call_funding(list.new())),
+        to,
+        events,
+        list.new(),
+        false,
+    ))
+    let drain = call_law_drain(c, tasks, to, take fields)
+    let (take from, take out) = net.split(take peer)
+    let cutoff = std.clock.deadline_after_ms(host.mono_ns(c), 20000)
+    let end = option.unwrap(lifecycle_origin(c)) + cutoff
+    let mut arg: Bytes = list.new()
+    std.codec.put_u64(mut arg, 7)
+    let mut place = LiveLawPlace(
+        output: take out,
+        release: clone(release),
+        offer: clone(offer),
+        arg: take arg,
+        end,
+    )
+    deploy_law_send(mut place.output, HostStoreAccepted)
+    let StoreAccepted(
+        take ack,
+        false,
+    ) = result.unwrap(channel.receive_until(life, At(c, cutoff))) else {
+        fail("store acceptance")
+    }
+    result.unwrap(channel.send(ack, ()))
+    let (heard, replies): (Sender[HostReply], Receiver[HostReply]) = channel.new(64)
+    let reading = task.spawn(tasks, bytes 4194304u64, (take from, c, take heard), live_law_replies)
+    let mut head = LiveLawHead(
+        inbox: take inbox,
+        replies: take replies,
+        clock: c,
+        cutoff,
+        drain: take drain,
+        asked: 0,
+    )
+
+    let base = store.version(store.snapshot(rig.head.db))
+    let mut extra: Option[PermissionContext] = None
+    for number in 1u64 .. allowed + 2 {
+        let context = front_grant_context(
+            store.StreamId(t: store.keyed_time(rig.head.db), n: number),
+            false,
+            offer,
+        )
+        live_law_ask(mut place, number, context, true)
+        if number <= allowed {
+            assert(live_law_change(rig, mut head) == (number, base, 0))
+        } else {
+            let asked = head.asked
+            assert(live_law_answer(rig, mut head, number) == b"\x0a")
+            assert(head.asked == asked)
+            extra = Some(take context)
+        }
+    }
+    let context = option.unwrap(take extra)
+
+    // A session and a call: beside idle guests, after one change for each of them, and after
+    // two changes at once, where the second overtakes updates still waiting for room.
+    let mut value = 0u32
+    for round in 0u64 .. 3u64 {
+        for _ in 0u64 .. round {
+            value += 1
+            permission_law_change(mut rig, value)?
+        }
+        if round != 0 {
+            live_law_changes(
+                rig,
+                mut head,
+                allowed,
+                store.version(store.snapshot(rig.head.db)),
+                value,
+            )
+        }
+        let at = allowed + 2 + 2 * round
+        crowd_send(mut place.output, release, at, 1, end)
+        assert(live_law_answer(rig, mut head, at)[0] == 0u8)
+        live_law_ask(mut place, at + 1, context, false)
+        assert(live_law_answer(rig, mut head, at + 1)[0] == 0u8)
+    }
+
+    // A guest that leaves makes room for one more, and only one.
+    let now = store.version(store.snapshot(rig.head.db))
+    deploy_law_send(mut place.output, HostCallCancel(([8u8; 16], 1)))
+    assert(live_law_answer(rig, mut head, 1) == b"\x05")
+    host.sleep_until(c, std.clock.deadline_after_ms(host.mono_ns(c), 200))
+    let again = allowed + 8
+    live_law_ask(mut place, again, context, true)
+    assert(live_law_change(rig, mut head) == (again, now, value))
+    live_law_ask(mut place, again + 1, context, true)
+    assert(live_law_answer(rig, mut head, again + 1) == b"\x0a")
+
+    drop(take place)
+    drop(take head)
+    drop(take attached)
+    let _ = task.join(take reading)
+    ordered_law_finish(mut rig, take publishing)
+    w3c_close(take rig)
+    Ok(())
+}

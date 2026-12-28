@@ -3,10 +3,18 @@ type CallNote: send = CallStop | CallFinished
 // One answer the Place owes the host: it waits at the call desk, then runs as its own task.
 type DeskJob: send = DeliveryJob(FrontJob) | RelayJob(CallRelay, u64)
 
-type DeskWork: send {
-    job: DeskJob,
-    // Closes once the job and its payload are gone.
-    ended: Sender[()],
+type DeskWork: send =
+// The channel closes once the job and its payload are gone.
+    DeskStart(Box[DeskJob], Sender[()])
+    | DeskTurn(LiveTurn)
+
+// A live permission has a change to send and asks for the room it gave back.
+type LiveTurn: send {
+    ticket: HubTicket,
+    room: u64,
+    cancelled: Latest[bool],
+    end: u64,
+    granted: Sender[()],
 }
 
 type CallDesk: send {
@@ -29,6 +37,7 @@ type CallFlight {
     cancelled: Latest[bool],
     notice: Sender[CallNote],
     payload: u64,
+    live: bool,
     ended: Receiver[()],
 }
 
@@ -96,99 +105,137 @@ fn desk_job_id(job: DeskJob) -> CallId {
     }
 }
 
-// A live permission keeps its room until its grant ends, so nothing may wait for it.
-fn desk_job_stays(job: DeskJob) -> bool {
-    let DeliveryJob(delivery) = job else {
-        return false
+fn desk_job_live(job: DeskJob) -> Option[HubTicket] {
+    match job {
+        DeliveryJob(delivery) if option.is_some(delivery.live) => Some(delivery.ticket),
+        DeliveryJob(..) | RelayJob(..) => None,
     }
-    let AppDelivery = delivery.origin else {
-        return false
-    }
-    let decoded: Result[
-        FrontDelivery,
-        std.codec.DecodeError,
-    ] = std.codec.decode(std.codec.of(), delivery.payload)
-    let Ok(FrontDelivery(request: SubscribePermission(..), ..)) = decoded else {
-        return false
-    }
-    true
 }
 
-fn run_desk_work(take work: DeskWork) waits {
-    let DeskWork(job: take job, ended: take ended) = take work
-    match take job {
+fn run_desk_work(take work: (Box[DeskJob], Sender[()])) waits {
+    let (take job, take ended) = take work
+    match box.unbox(take job) {
         DeliveryJob(take delivery) => deliver_front_job(take delivery),
         RelayJob(take relay, _) => serve_call_relay(take relay),
     }
     drop(take ended)
 }
 
-fn desk_ended(mut staying: List[(u64, u64)], id: u64) {
-    for i in 0u64 .. list.len(staying) {
-        if staying[i].0 == id {
-            let _ = list.remove(mut staying, i)
+type DeskRun {
+    tasks: TaskSet[()],
+    // The task and ticket of each live permission.
+    live: List[(u64, HubTicket)],
+}
+
+fn desk_ended(mut run: DeskRun, id: u64) {
+    for i in 0u64 .. list.len(run.live) {
+        if run.live[i].0 == id {
+            let _ = list.remove(mut run.live, i)
             return
         }
     }
 }
 
-// Runs the Place's calls and deliveries in arrival order, each in its own grant from the
-// desk's room. The first job that does not fit waits for one that is running to end. It is
-// refused before it starts when it is cancelled, when its deadline passes, or when only a
-// live permission could make room.
-fn serve_call_desk(take desk: CallDesk) waits {
-    let mut running: TaskSet[()] = result.unwrap(task.set(DESK_RUNNING))
-    let mut staying: List[(u64, u64)] = list.new()
-    while let Ok(take arrived) = channel.receive(desk.waiting) {
-        let mut work = take arrived
-        let need = desk_need(work.job)
-        let charged = charged_task(need)
-        let stays = desk_job_stays(work.job)
-        loop {
-            while let Some((id, _)) = task.try_next(mut running) {
-                desk_ended(mut staying, id)
-            }
-            let mut kept = charged
-            for (_, held) in staying {
-                kept = int.saturating_add(kept, held)
-            }
-            let refusal: Option[places.CallError] = if kept > desk.room {
-                Some(Busy)
-            } else {
-                desk_refusal(desk.clock, work.job)
-            }
-            if let Some(why) = refusal {
-                let _ = refuse_call(desk.answer, desk_job_id(work.job), why)
-                break
-            }
-            if task.len(running) < DESK_RUNNING {
-                match task.try_spawn(desk.tasks, bytes need, take work, run_desk_work) {
-                    Ok(take started) => {
-                        let id = task.add(mut running, take started)
-                        if stays {
-                            list.push(mut staying, (id, charged))
-                        }
-                        break
-                    },
-                    Error((_, take refused)) => {
-                        work = take refused
-                    },
-                }
-            }
-            // A finished job's reply holds its bytes until the control writer sends it, which
-            // no task here reports. The same short wait notices a cancellation.
-            let until = std.order.min(
-                desk_job_end(work.job),
-                std.clock.deadline_after_ms(host.mono_ns(desk.clock), 5u64),
-            )
-            match task.next(mut running, At(desk.clock, until)) {
-                Done(id, _) => desk_ended(mut staying, id),
-                Empty => host.sleep_until(desk.clock, until),
-                TimedOut => (),
+fn desk_reap(mut run: DeskRun) {
+    while let Some((id, _)) = task.try_next(mut run.tasks) {
+        desk_ended(mut run, id)
+    }
+}
+
+// Waits for a task to end. A finished job's reply holds its bytes until the control writer
+// sends it, and a live permission gives its room back, which no task here reports. The same
+// short wait notices a cancellation.
+fn desk_wait(mut run: DeskRun, clock: Clock, end: u64) waits {
+    let until = std.order.min(end, std.clock.deadline_after_ms(host.mono_ns(clock), 5u64))
+    match task.next(mut run.tasks, At(clock, until)) {
+        Done(id, _) => desk_ended(mut run, id),
+        Empty => host.sleep_until(clock, until),
+        TimedOut => (),
+    }
+}
+
+fn desk_start(
+    desk: CallDesk,
+    mut run: DeskRun,
+    take job: Box[DeskJob],
+    take ended: Sender[()],
+) waits {
+    let need = desk_need(job)
+    let live = desk_job_live(job)
+    let mut work = (take job, take ended)
+    loop {
+        desk_reap(mut run)
+        let refusal: Option[places.CallError] = if charged_task(need) > desk.room {
+            Some(Busy)
+        } else {
+            desk_refusal(desk.clock, work.0)
+        }
+        if let Some(why) = refusal {
+            let _ = refuse_call(desk.answer, desk_job_id(work.0), why)
+            return
+        }
+        if task.len(run.tasks) - list.len(run.live) < DESK_RUNNING {
+            match task.try_spawn(desk.tasks, bytes need, take work, run_desk_work) {
+                Ok(take started) => {
+                    let id = task.add(mut run.tasks, take started)
+                    if let Some(ticket) = live {
+                        list.push(mut run.live, (id, ticket))
+                    }
+                    return
+                },
+                Error((_, take refused)) => {
+                    work = take refused
+                },
             }
         }
+        desk_wait(mut run, desk.clock, desk_job_end(work.0))
     }
-    while let Done(..) = task.next(mut running, Never) {}
+}
+
+// Dropping the turn refuses it; the permission then ends for its own reason.
+fn desk_turn(desk: CallDesk, mut run: DeskRun, take turn: LiveTurn) waits {
+    loop {
+        desk_reap(mut run)
+        if ticket_cancelled(turn.cancelled) || host.mono_ns(desk.clock) >= turn.end {
+            return
+        }
+        let mut found: Option[u64] = None
+        for i in 0u64 .. list.len(run.live) {
+            if run.live[i].1 == turn.ticket {
+                found = Some(i)
+            }
+        }
+        let Some(at) = found else {
+            return
+        }
+        let mut held = option.unwrap(task.remove(mut run.tasks, run.live[at].0))
+        let widened = task.widen(mut held, bytes turn.room)
+        run.live[at].0 = task.add(mut run.tasks, take held)
+        if let Ok(()) = widened {
+            // try_send-drop-ok: the one slot is empty, and a permission that has ended needs no turn.
+            let _ = channel.try_send(turn.granted, ())
+            return
+        }
+        desk_wait(mut run, desk.clock, turn.end)
+    }
+}
+
+// Runs the Place's calls and deliveries in arrival order, each in its own grant from the
+// desk's room. The first one that does not fit waits for one that is running to end. It is
+// refused before it starts when it is cancelled or its deadline passes. A live permission holds
+// a delivery's room only while it opens or sends a change, and waits its turn for each.
+fn serve_call_desk(take desk: CallDesk) waits {
+    let mut run = DeskRun(
+        tasks: result.unwrap(task.set(DESK_RUNNING + LIVE_PERMISSIONS)),
+        live: list.new(),
+    )
+    while let Ok(take arrived) = channel.receive(desk.waiting) {
+        match take arrived {
+            DeskStart(take job, take ended) => desk_start(desk, mut run, take job, take ended),
+            DeskTurn(take turn) => desk_turn(desk, mut run, take turn),
+        }
+    }
+    while let Done(..) = task.next(mut run.tasks, Never) {}
 }
 
 fn start_call_desk(
@@ -197,10 +244,13 @@ fn start_call_desk(
     answer: Sender[HostOut],
     room: u64,
 ) -> (Sender[DeskWork], Task[()]) {
-    let (desk, waiting): (Sender[DeskWork], Receiver[DeskWork]) = channel.new(DESK_WAITING)
+    let (
+        desk,
+        waiting,
+    ): (Sender[DeskWork], Receiver[DeskWork]) = channel.new(DESK_WAITING + LIVE_PERMISSIONS)
     let serving = task.spawn(
         tasks,
-        bytes room + DESK_OWN_BYTES,
+        bytes room + desk_own_bytes(),
         CallDesk(tasks, clock, answer: channel.sender(answer), waiting: take waiting, room),
         serve_call_desk,
     )
@@ -217,22 +267,39 @@ fn enter_desk(
     payload: u64,
 ) -> Option[places.CallError] {
     reap_calls(mut intake)
+    let live = option.is_some(desk_job_live(job))
     let mut held = payload
+    let mut others = 0u64
     for flight in intake.active {
-        held += flight.payload
+        if flight.live == live {
+            held += flight.payload
+            others += 1u64
+        }
     }
-    if held > DESK_PAYLOAD_BYTES {
+    let full = if live {
+        others >= LIVE_PERMISSIONS || held > LIVE_PAYLOAD_BYTES
+    } else {
+        others >= DESK_WAITING + DESK_RUNNING || held > DESK_PAYLOAD_BYTES
+    }
+    if full {
         return Some(Busy)
     }
     let (mark, ended): (Sender[()], Receiver[()]) = channel.new(1u64)
-    match channel.try_send(intake.desk, DeskWork(job: take job, ended: take mark)) {
+    match channel.try_send(intake.desk, DeskStart(box.new(take job), take mark)) {
         Ok(()) => (),
         Error(Full(..)) => return Some(Busy),
         Error(Closed(..)) => return Some(Unavailable),
     }
     list.push(
         mut intake.active,
-        CallFlight(id, cancelled: take cancelled, notice: take notice, payload, ended: take ended),
+        CallFlight(
+            id,
+            cancelled: take cancelled,
+            notice: take notice,
+            payload,
+            live,
+            ended: take ended,
+        ),
     )
     None
 }
