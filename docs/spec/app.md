@@ -585,8 +585,8 @@ the admission argument.
 Use `places.endpoint(p,
 generation, birth)` on the owning manager to check the current binding.
 `Private` means there is no open service. `Unavailable` means the binding
-could not be verified. A development host may answer `UnavailableReason(text)`
-instead, where the text says why. Only `Bound(origin, publication, activation,
+could not be verified. `UnavailableReason(text)` says why: no installed
+release declares the class, as when a Hub runs outside an installed App. Only `Bound(origin, publication, activation,
 surface)` identifies a usable site. Check the activation and surface before
 use and resolve again after a restart or cutover.
 A publication belongs to the activation of the birth it was opened for, and is
