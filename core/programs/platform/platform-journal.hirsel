@@ -928,6 +928,8 @@ type JournalState {
     fork: Option[ForkOffer],
     drain: Option[(Bytes, u64)],
     clears: List[operator.StreamClearing],
+    /// What the helper is clearing now. Two orders for one stream can give it equal requests.
+    clearing: Option[operator.StreamClearing],
     plan: Option[(String, u64, u64)],
     custody: Option[(String, Bytes)],
     predecessor_needs: Map[u64, (operator.StreamEntry, u64)],
@@ -946,6 +948,7 @@ fn journal_idle() -> JournalState {
         fork: None,
         drain: None,
         clears: list.new(),
+        clearing: None,
         plan: None,
         custody: None,
         predecessor_needs: map.new(),
@@ -1121,11 +1124,14 @@ fn journal_prefix(h: Host, place: u64) -> Option[String] {
     Some(take prefix)
 }
 
+/// Whether the entry's stream is the one this host's helper runs, or None with no helper.
+fn journal_owns_stream(h: Host, entry: operator.StreamEntry) -> Option[bool] {
+    let (root, hi, lo) = view h.journal.plan?
+    Some(root == entry.root && hi == entry.stream_hi && lo == entry.stream_lo)
+}
+
 fn journal_queue_clear(mut h: Host, clearing: operator.StreamClearing) {
     let entry = view clearing.entry
-    if h.journal.plan != Some((string.from(entry.root), entry.stream_hi, entry.stream_lo)) {
-        return
-    }
     for i in 0 .. list.len(h.journal.clears) {
         if h.journal.clears[i].entry == entry {
             h.journal.clears[i] = clone(clearing)
@@ -1135,12 +1141,21 @@ fn journal_queue_clear(mut h: Host, clearing: operator.StreamClearing) {
     list.push(mut h.journal.clears, clone(clearing))
 }
 
-fn journal_next_clear(h: Host) -> Option[(u64, store.StreamClearRequest)] {
-    let seed = pinned_seed(h)?
+fn journal_next_clear(mut h: Host) -> Option[(u64, store.StreamClearRequest)] {
     if list.len(h.journal.clears) == 0 {
         return None
     }
-    let next = view h.journal.clears[0]
+    let next = clone(h.journal.clears[0])
+    let order = journal_clear_order(h, next)?
+    h.journal.clearing = Some(take next)
+    Some(take order)
+}
+
+fn journal_clear_order(
+    h: Host,
+    next: operator.StreamClearing,
+) -> Option[(u64, store.StreamClearRequest)] {
+    let seed = pinned_seed(h)?
     let mut root = string.from(seed.bucket.prefix)
     string.push(mut root, next.entry.root)
     Some((
@@ -1162,11 +1177,22 @@ fn journal_cleared(
     request: store.StreamClearRequest,
     cleared: Option[(u64, u64)],
 ) waits {
-    match journal_next_clear(h) {
+    let Some(take clearing) = replace(mut h.journal.clearing, None) else {
+        return
+    }
+    match journal_clear_order(h, clearing) {
         Some((_, take sent)) if sent == request => (),
         None | Some(..) => return,
     }
-    let clearing = list.remove(mut h.journal.clears, 0)
+    // A clear that began before a newer order for its stream proves nothing for that order.
+    let mut at = 0u64
+    while at < list.len(h.journal.clears) && h.journal.clears[at] != clearing {
+        at += 1
+    }
+    if at == list.len(h.journal.clears) {
+        return
+    }
+    let _ = list.remove(mut h.journal.clears, at)
     if let Some((incarnation, revision)) = cleared {
         if let Error(
             Store(Poisoned(_)),
@@ -1230,6 +1256,7 @@ fn journal_ended(mut h: Host, incarnation: u64, now: u64) {
     }
     h.journal.fork = None
     h.journal.clears = list.new()
+    h.journal.clearing = None
     h.journal.helper.running = false
     if now >= h.journal.helper.started_ns
         && now - h.journal.helper.started_ns >= h.policy.healthy_reset_ns {
@@ -1318,7 +1345,7 @@ fn journal_request(
                     )
                     Idle
                 }
-            } else if let Some((place, take order)) = journal_next_clear(h) {
+            } else if let Some((place, take order)) = journal_next_clear(mut h) {
                 ClearStream(place, take order)
             } else {
                 Idle

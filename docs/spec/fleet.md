@@ -2972,7 +2972,8 @@ The removal consumes P permanently.
   This covers genesis, move attempts that never bind, restarts and replacement
   stream IDs. A claim that
   can write a hold on the predecessor's stream requires that stream to be in P's
-  ledger as well. A retry may reuse a matching grant. A different stream requires
+  ledger as well. So a stream can have several entries: its owner's, the node whose
+  helper runs it, and one for each node P moved to from there. A retry may reuse a matching grant. A different stream requires
   a new grant. No head, callback or successful launch is needed to record exposure.
   The controller retains the union through moves and checkpoints. The transaction
   that records `Removing` closes admission and freezes that union. A grant racing
@@ -3100,9 +3101,30 @@ With Fleet time unavailable at E the entry stays for the next pass.
 The first destructive sweep requires final Fleet authority and proof for every
 frozen stream entry. Once Fleet time is at or past E, the controller sends each
 unproven entry's node a signed clearance request naming the exact prefix, StoreId,
-stream and terminal pair and ORIGIN, and repeats it until a receipt is recorded. It
+stream and terminal pair and ORIGIN, and repeats it until the entry is proven. It
 sends nothing before E. For an entry on its own node it asks that node's catalog
 directly. A proven empty inventory satisfies this step immediately at any move count.
+
+Only a stream's owner can clear it. Every other node with an entry for the stream closes
+instead: its catalog makes P's floor durable, after which it admits P to no stream, and
+signs a `StreamClosing` binding Fleet, the entry and the removal generation. It answers so
+for every stream that is not its helper's own. A node without a running helper does not
+know its own stream yet, so it answers that the entry waits.
+
+- **The clear that counts.** A clearance request carries `after`, a digest of every closing
+  the controller has recorded from the stream's other nodes for this removal, or nothing
+  without any. A receipt proves the owner's entry while its `after` is the current one.
+  Each new closing changes the digest, so the controller asks the owner again, and the
+  owner clears again. The owner's catalog gives no receipt for a clear that its helper
+  began under an earlier request.
+- **An entry of another node** is proven by that node's closing together with the owner's
+  receipt that counts. The receipt's clear began after the closing, so it removed every
+  hold the node could have left in the stream, and no later one can follow.
+- **No waiting in a circle.** A closing needs no clear. After a move there and back each
+  node owns one stream and has an entry for the other's: both close, then both clear.
+
+While the owner is away, its own entry and the entries of the other nodes for its stream
+stay outstanding, and the removal waits for its return.
 
 The first repeat follows after 50 ms, and each later wait is twice the one before, up to
 30 seconds. A new connection to the node starts its waits over, so a holder that returns

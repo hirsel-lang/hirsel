@@ -29,7 +29,11 @@ type HolderEvent: send =
     | Queued
     | Answered(platform.operator.StreamClearReceipt)
     | Lost(platform.operator.StreamClearReceipt)
-    | Cleared(u64, u64)
+    | Recorded(u64, u64)
+    /// Its helper took a clear order at this time.
+    | Began(u64)
+    /// Its catalog signed at this time that the stream is not its own.
+    | Closed(u64)
     | CutShort
 
 type HolderSeat: send {
@@ -120,7 +124,7 @@ fn open_holder_catalog(take seat: HolderSeat) waits {
         match take input {
             Turn(take turn) => {
                 if let JournalAsked(_, StreamCleared(_, Some((inc, revision))), _) = turn {
-                    result.unwrap(channel.send(events, Cleared(inc, revision)))
+                    result.unwrap(channel.send(events, Recorded(inc, revision)))
                 }
                 let _ = platform.step(mut h.catalog, mut h.driver, take turn, seat_now(clock))
             },
@@ -132,7 +136,7 @@ fn open_holder_catalog(take seat: HolderSeat) waits {
                     None
                 }
                 if clearing {
-                    lose_receipt(events, reached, losing, mut answer)
+                    lose_receipt(events, clock, reached, losing, mut answer)
                 }
                 let _ = channel.send(reply, take answer)
             },
@@ -148,7 +152,7 @@ fn open_holder_catalog(take seat: HolderSeat) waits {
                     None
                 }
                 if clearing {
-                    lose_receipt(events, reached, losing, mut answer)
+                    lose_receipt(events, clock, reached, losing, mut answer)
                 }
                 let _ = channel.send(reply, take answer)
             },
@@ -217,28 +221,31 @@ fn asks_to_clear(body: Bytes) -> bool {
 /// Reports a clear request's answer, and drops every signed receipt while `losing`.
 fn lose_receipt(
     events: Sender[HolderEvent],
+    clock: Clock,
     reached: bool,
     losing: bool,
     mut answer: Option[platform.operator.Answer],
 ) waits {
     if losing {
-        if let Some(StreamClearAnswer(Some(receipt))) = answer {
+        if let Some(StreamClearAnswer(Cleared(receipt))) = answer {
             result.unwrap(channel.send(events, Lost(clone(receipt))))
             answer = None
             return
         }
     }
-    note_clear_answer(events, reached, answer)
+    note_clear_answer(events, clock, reached, answer)
 }
 
 fn note_clear_answer(
     events: Sender[HolderEvent],
+    clock: Clock,
     reached: bool,
     answer: Option[platform.operator.Answer],
 ) waits {
     let event: HolderEvent = match answer {
-        Some(StreamClearAnswer(Some(receipt))) => Answered(clone(receipt)),
-        Some(StreamClearAnswer(None)) => Queued,
+        Some(StreamClearAnswer(Cleared(receipt))) => Answered(clone(receipt)),
+        Some(StreamClearAnswer(Waiting)) => Queued,
+        Some(StreamClearAnswer(NotOwn(_))) => Closed(host.mono_ns(clock)),
         None if !reached => Unreached,
         None
             | Some(
@@ -401,6 +408,7 @@ fn read_holder_journal(
     take output: WriteHalf,
     take to: Sender[HolderInput],
     take notes: Sender[HolderEvent],
+    clock: Clock,
     cut: HelperCut,
 ) waits {
     let mut rd = take input
@@ -439,6 +447,9 @@ fn read_holder_journal(
         if (recording && cut == AfterRecord) || (clearing && cut == BeforeClear) {
             hold_helper(mut rd, notes)
             return
+        }
+        if clearing {
+            result.unwrap(channel.send(notes, Began(host.mono_ns(clock))))
         }
         let mut body: Bytes = list.new()
         result.unwrap(std.codec.encode(answers, mut body, answer))
@@ -498,6 +509,7 @@ fn start_holder_helper(
         take output,
         channel.sender(inputs),
         channel.sender(notes),
+        cl.clock,
         cut,
         read_holder_journal,
     )
@@ -525,19 +537,20 @@ fn start_holder_helper(
     (take reader, take helper)
 }
 
-fn start_holder(cl: MoveCluster, node: u64, incarnation: u64) -> Holder waits {
+/// With `enrolled`, the catalog starts pinned to this Fleet; a founder's own is pinned by its deployment.
+fn start_holder(cl: MoveCluster, node: u64, incarnation: u64, enrolled: bool) -> Holder waits {
     let (inputs, received): (Sender[HolderInput], Receiver[HolderInput]) = channel.new(16)
     let (ready, opened): (Sender[Bytes], Receiver[Bytes]) = channel.new(1)
     let (noted, events): (Sender[HolderEvent], Receiver[HolderEvent]) = channel.new(256)
     let at = fleet_bucket(cl.network, cl.port, cl.key)
-    let seed = if node == cl.controller {
-        None
-    } else {
+    let seed = if enrolled {
         Some(platform.operator.Seed(
             controller: list.new(),
             fleet_key: live.fleet_key(cl.deliveries),
             bucket: live.bucket_coords_of(at.bucket),
         ))
+    } else {
+        None
     }
     let catalog = task.spawn(
         cl.tasks,
@@ -599,19 +612,33 @@ fn ask_holder(
 }
 
 /// The holder's link relay, as `link_main` runs it.
-fn relay_clear_orders(mut cl: MoveCluster, mut frames: live.StreamFrames, holder: Holder) waits {
-    for event in cl.c.incoming {
+fn relay_clear_orders(
+    controller: u64,
+    mut worker: TestHost,
+    mut frames: live.StreamFrames,
+    holder: Holder,
+    shut: List[platform.operator.StreamEntry],
+) waits {
+    for event in worker.incoming {
         if let Message(node: from, incarnation: inc, data: wire, ..) = event {
-            if from != cl.controller {
+            if from != controller {
                 continue
             }
             if let Some(
                 StreamClearOrder(clearing, take sig),
             ) = live.stream_frame(mut frames, from, inc, wire) {
-                if let Some(
-                    StreamClearAnswer(Some(take receipt)),
+                if list.contains(shut, clearing.entry) {
+                    continue
+                }
+                let state = if let Some(
+                    StreamClearAnswer(take given),
                 ) = ask_holder(holder, StreamClearAsk(clone(clearing), take sig)) {
-                    live.send_stream(mut cl.c.hub, cl.controller, StreamCleared(take receipt))
+                    Some(take given)
+                } else {
+                    None
+                }
+                if let Some(take reply) = live.stream_clear_reply(clearing, take state) {
+                    live.send_stream(mut worker.hub, controller, take reply)
                 }
             }
         }
@@ -784,6 +811,7 @@ fn retain_streamed_removal(
         store: option.unwrap(detach.store),
         pair: clone(pair),
         origin: store.Origin(epoch: pair.epoch, attempt: detach.auth.attempt, proof: Permit),
+        after: None,
     )
     ClearingRemoval(
         generation,
@@ -795,17 +823,63 @@ fn retain_streamed_removal(
     )
 }
 
-fn check_clearance(cl: MoveCluster, removal: ClearingRemoval, public: Bytes) waits {
-    let Some(saved) = clearance_row(cl, removal.clearing.entry) else {
+fn check_clearance(law: ClearingLaw) waits {
+    let expected = clone(law.removal.clearing)
+    check_owner_clearance(law, take expected, law.holder, law.sid, law.seen)
+    for other in law.others {
+        let mut own = clone(law.removal.clearing)
+        own.entry = moved_entry(law, other.node, other.sid)
+        check_owner_clearance(law, take own, other.holder, other.sid, other.seen)
+    }
+}
+
+/// The clear that counts for a stream began after every other node with an entry for it had
+/// stopped admitting the Place, so no hold can follow it.
+fn check_owner_clearance(
+    law: ClearingLaw,
+    take expected: platform.operator.StreamClearing,
+    holder: Holder,
+    sid: store.host_stream.Id,
+    seen: HolderSeen,
+) waits {
+    let public = view holder.public
+    let Some(saved) = clearance_row(law.cl, expected.entry) else {
         fail("the final erase was designated before the clearance was saved")
     }
     let receipt = view saved.receipt
-    if receipt.clearing != removal.clearing
+    let mut want = take expected
+    let mut began: Option[u64] = None
+    for i in 0 .. list.len(seen.clears) {
+        if seen.clears[i] == (receipt.incarnation, receipt.revision) {
+            began = Some(seen.clears_began[i])
+        }
+    }
+    for entry in law.foreign {
+        if entry.stream_lo != sid.lo {
+            continue
+        }
+        want.after = clone(receipt.clearing.after)
+        let closed = if entry.node == law.removal.clearing.entry.node {
+            law.seen.closed
+        } else {
+            option.unwrap(neighbour_closed(law, entry.node))
+        }
+        match (began, closed) {
+            (Some(start), Some(end)) if start > end => (),
+            (
+                None | Some(_),
+                None | Some(_)
+            ) => fail(
+                "the final erase counts a clear that began while another node could still hold",
+            ),
+        }
+    }
+    if receipt.clearing != want
         || saved.signer != public
         || !ed25519.verify(
             public,
             platform.operator.stream_clear_receipt_message(
-                removal.clearing,
+                want,
                 receipt.incarnation,
                 receipt.revision,
             ),
@@ -821,7 +895,36 @@ type HolderSeen {
     receipts: List[platform.operator.StreamClearReceipt],
     lost: List[platform.operator.StreamClearReceipt],
     clears: List[(u64, u64)],
-    cuts: u64
+    cuts: u64,
+    began: u64,
+    /// When the helper took the order behind each of `clears`.
+    clears_began: List[u64],
+    /// When the catalog first signed that it admits the Place no more.
+    closed: Option[u64]
+}
+
+/// Another host the Place has run on, with its own stream.
+type Neighbour {
+    node: u64,
+    holder: Holder,
+    socket: Option[Task[()]],
+    sid: store.host_stream.Id,
+    session: u64,
+    seen: HolderSeen
+}
+
+fn unseen() -> HolderSeen {
+    HolderSeen(
+        unreached: 0,
+        queued: 0,
+        receipts: list.new(),
+        lost: list.new(),
+        clears: list.new(),
+        cuts: 0,
+        began: 0,
+        clears_began: list.new(),
+        closed: None,
+    )
 }
 
 type ClearingLaw {
@@ -836,7 +939,14 @@ type ClearingLaw {
     session: u64,
     /// Whether requests keep their growing waits, which most laws skip.
     waits: bool,
-    seen: HolderSeen
+    seen: HolderSeen,
+    others: List[Neighbour],
+    /// The link frames of each of `others`.
+    other_frames: List[live.StreamFrames],
+    /// Entries for a stream that is not their node's own.
+    foreign: List[platform.operator.StreamEntry],
+    /// Entries whose clear orders are lost on their way.
+    shut: List[platform.operator.StreamEntry]
 }
 
 fn law_memory(clock: Clock, random: Random) -> store.Db waits {
@@ -895,7 +1005,7 @@ fn clearing_law_on(
         move_step(mut cl, clock, random)
         check_time(clock, started, "workers did not report to the started controller")
     }
-    let holder = start_holder(cl, node, incarnation)
+    let holder = start_holder(cl, node, incarnation, node != cl.controller)
     law_enroll_catalog(mut cl, node, clone(holder.public))
     let socket = if node == cl.controller {
         Some(open_own_socket(cl, holder))
@@ -919,14 +1029,11 @@ fn clearing_law_on(
         sid,
         session: 0,
         waits: false,
-        seen: HolderSeen(
-            unreached: 0,
-            queued: 0,
-            receipts: list.new(),
-            lost: list.new(),
-            clears: list.new(),
-            cuts: 0,
-        ),
+        seen: unseen(),
+        others: list.new(),
+        other_frames: list.new(),
+        foreign: list.new(),
+        shut: list.new(),
     )
 }
 
@@ -952,27 +1059,65 @@ fn clearing_step(mut law: ClearingLaw) waits {
     }
     let (clock, random) = (law.cl.clock, law.cl.random)
     move_step(mut law.cl, clock, random)
-    relay_clear_orders(mut law.cl, mut law.frames, law.holder)
+    relay_clear_orders(law.cl.controller, mut law.cl.c, mut law.frames, law.holder, law.shut)
+    for i in 0 .. list.len(law.others) {
+        if law.others[i].node == 2 {
+            relay_clear_orders(
+                law.cl.controller,
+                mut law.cl.b,
+                mut law.other_frames[i],
+                law.others[i].holder,
+                law.shut,
+            )
+        }
+    }
     note_events(mut law)
     if option.is_some(finish_designation(law.cl)) {
-        check_clearance(law.cl, law.removal, law.holder.public)
+        check_clearance(law)
     }
 }
 
 fn note_events(mut law: ClearingLaw) waits {
-    while let Ok(take event) = channel.try_receive(law.holder.events) {
+    note_seen(mut law.seen, heard(law.holder))
+    for i in 0 .. list.len(law.others) {
+        let events = heard(law.others[i].holder)
+        note_seen(mut law.others[i].seen, take events)
+    }
+}
+
+fn heard(holder: Holder) -> List[HolderEvent] waits {
+    let mut events: List[HolderEvent] = list.new()
+    while let Ok(take event) = channel.try_receive(holder.events) {
+        list.push(mut events, take event)
+    }
+    take events
+}
+
+fn note_seen(mut seen: HolderSeen, take events: List[HolderEvent]) {
+    for take event in events {
         match take event {
             Unreached => {
-                law.seen.unreached += 1
+                seen.unreached += 1
             },
             Queued => {
-                law.seen.queued += 1
+                seen.queued += 1
             },
-            Lost(take receipt) => list.push(mut law.seen.lost, take receipt),
-            Answered(take receipt) => list.push(mut law.seen.receipts, take receipt),
-            Cleared(inc, revision) => list.push(mut law.seen.clears, (inc, revision)),
+            Lost(take receipt) => list.push(mut seen.lost, take receipt),
+            Answered(take receipt) => list.push(mut seen.receipts, take receipt),
+            Recorded(inc, revision) => {
+                list.push(mut seen.clears, (inc, revision))
+                list.push(mut seen.clears_began, seen.began)
+            },
+            Began(at) => {
+                seen.began = at
+            },
+            Closed(at) => {
+                if option.is_none(seen.closed) {
+                    seen.closed = Some(at)
+                }
+            },
             CutShort => {
-                law.seen.cuts += 1
+                seen.cuts += 1
             },
         }
     }
@@ -1055,6 +1200,16 @@ fn await_finish(mut law: ClearingLaw) -> Bytes waits {
     }
 }
 
+fn tell_own_catalog(law: ClearingLaw, take input: HolderInput) waits {
+    for i in 0 .. list.len(law.others) {
+        if law.others[i].node == law.cl.controller {
+            result.unwrap(channel.send(law.others[i].holder.inputs, take input))
+            return
+        }
+    }
+    result.unwrap(channel.send(law.holder.inputs, take input))
+}
+
 /// A final erase ordered from the controller's own host ends there, and its real catalog signs it.
 fn finish_through_own_catalog(mut law: ClearingLaw, final_raw: Bytes) waits {
     if persisted_erase(law.cl).order.node != law.cl.controller {
@@ -1064,7 +1219,7 @@ fn finish_through_own_catalog(mut law: ClearingLaw, final_raw: Bytes) waits {
     let asked = host.mono_ns(clock)
     while saved_phase(law.cl) != Removed {
         let ended = Turn(Got(SeatEraseEnded(2, law.removal.generation, clone(final_raw), None)))
-        result.unwrap(channel.send(law.holder.inputs, take ended))
+        tell_own_catalog(law, take ended)
         clearing_step(mut law)
         check_time(clock, asked, "the controller's own catalog never finished the removal")
     }
@@ -1077,13 +1232,14 @@ fn settle_cleared_removal(
     restarted: bool,
 ) -> Result[(), ()] waits {
     let mut law = take ended
-    check_clearance(law.cl, law.removal, law.holder.public)
+    check_clearance(law)
     let at = place_bucket(law.cl.network, law.cl.port, law.cl.key, 2)
     let mut sweeper = result
         .unwrap(live.place_client(at, law.cl.tasks, law.cl.clock, law.cl.random))
     let sweep = law_retiring_removal(sweeper, law.removal.detach, Some(clone(law.removal.pair)))
     law_finish_erase(mut sweeper, clone(sweep), clone(final_raw))
     finish_through_own_catalog(mut law, final_raw)
+    stop_neighbours(mut law)
     let ClearingLaw(
         cl: take cluster,
         key: take key,
@@ -1544,7 +1700,7 @@ fn restarted_law(
     if option.is_some(finish_designation(law.cl)) {
         fail("the final erase was designated together with its clearance")
     }
-    check_clearance(law.cl, law.removal, law.holder.public)
+    check_clearance(law)
     restart_at(mut law, what)
     let final_raw = await_finish(mut law)
     restart_at(mut law, what)
@@ -1733,4 +1889,394 @@ fn fleet_helper_ends_when_its_stream_can_write_no_more(
     drop(take objects)
     drop(take bucket)
     Ok(())
+}
+
+fn moved_entry(
+    law: ClearingLaw,
+    node: u64,
+    sid: store.host_stream.Id,
+) -> platform.operator.StreamEntry {
+    let mut entry = clone(law.removal.clearing.entry)
+    if node != entry.node {
+        entry.node = node
+        entry.incarnation = if node == CLEAR_CONTROLLER {
+            CLEAR_OWN_CATALOG
+        } else {
+            node + 4
+        }
+    }
+    entry.stream_hi = sid.hi
+    entry.stream_lo = sid.lo
+    take entry
+}
+
+fn neighbour_closed(law: ClearingLaw, node: u64) -> Option[Option[u64]] {
+    for other in law.others {
+        if other.node == node {
+            return Some(other.seen.closed)
+        }
+    }
+    None
+}
+
+fn stop_neighbours(mut law: ClearingLaw) waits {
+    while let Some(take other) = list.pop(mut law.others) {
+        let Neighbour(holder: take holder, socket: take socket, ..) = take other
+        if let Some(take serving) = socket {
+            let _ = task.cancel_join(take serving)
+        }
+        stop_holder(take holder)
+    }
+}
+
+/// Adds a host with its own stream, and its entry for that stream.
+fn add_neighbour(mut law: ClearingLaw, node: u64, lo: u64) waits {
+    let sid = store.host_stream.Id(hi: 9u64, lo)
+    let entry = moved_entry(law, node, sid)
+    let holder = start_holder(law.cl, node, entry.incarnation, true)
+    law_enroll_catalog(mut law.cl, node, clone(holder.public))
+    let socket = if node == law.cl.controller {
+        let serving = open_own_socket(law.cl, holder)
+        law.cl.deliveries.local_catalog_net = Some(law.cl.network)
+        Some(take serving)
+    } else {
+        None
+    }
+    list.push(
+        mut law.others,
+        Neighbour(node, holder: take holder, socket: take socket, sid, session: 0, seen: unseen()),
+    )
+    list.push(mut law.other_frames, live.stream_frames())
+    grant_entry(mut law, entry)
+}
+
+/// Adds an entry for a stream its node read from as the Place moved to it.
+fn add_foreign(mut law: ClearingLaw, node: u64, lo: u64) -> platform.operator.StreamEntry waits {
+    let entry = moved_entry(law, node, store.host_stream.Id(hi: 9u64, lo))
+    grant_entry(mut law, entry)
+    list.push(mut law.foreign, clone(entry))
+    take entry
+}
+
+fn grant_entry(mut law: ClearingLaw, entry: platform.operator.StreamEntry) waits {
+    let ran = result
+        .unwrap(store.run(
+        mut law.cl.db,
+        None,
+        (store.copy_env(law.cl.deliveries.tables.streams), clone(entry)),
+        fn(mut tx, e) -> Result[(), store.Error] {
+            store.put(mut tx, e.0, clone(e.1), 1u64)
+        },
+    ))
+    let Committed(done) = ran else {
+        fail("fixture: the moved Place's entry did not commit")
+    }
+    result.unwrap(store.durable(mut law.cl.db, done.ticket))
+}
+
+fn start_neighbour(mut law: ClearingLaw, at: u64, err: Stderr) waits {
+    law.others[at].session += 1
+    let helper = start_holder_helper(
+        law.cl,
+        law.others[at].holder.inputs,
+        law.others[at].holder.notes,
+        law.others[at].sid,
+        law.others[at].session,
+        err,
+        Uncut,
+    )
+    law.others[at].holder.helper = Some(take helper)
+}
+
+fn restart_host(mut holder: Holder) waits {
+    kill_helper(mut holder)
+    let (reopened, opened): (Sender[Bytes], Receiver[Bytes]) = channel.new(1)
+    result.unwrap(channel.send(holder.inputs, Restart(take reopened)))
+    if result.unwrap(channel.receive(opened)) != holder.public {
+        fail("the restarted catalog lost its signing key")
+    }
+}
+
+fn has_closing(cl: MoveCluster, entry: platform.operator.StreamEntry) -> bool waits {
+    let reader = result.unwrap(store.reader(cl.db))
+    option
+        .is_some(result
+        .unwrap(store.get(
+        reader,
+        store.snapshot(cl.db),
+        cl.deliveries.tables.closed,
+        clone(entry),
+    )))
+}
+
+/// Lets the entry's orders through and waits until its answer is saved.
+fn answer_entry(mut law: ClearingLaw, entry: platform.operator.StreamEntry) waits {
+    let mut still: List[platform.operator.StreamEntry] = list.new()
+    for other in law.shut {
+        if other != entry {
+            list.push(mut still, clone(other))
+        }
+    }
+    law.shut = take still
+    let clock = law.cl.clock
+    let asked = host.mono_ns(clock)
+    while option.is_none(clearance_row(law.cl, entry)) && !has_closing(law.cl, entry) {
+        clearing_step(mut law)
+        check_time(clock, asked, "a host's answer for the moved Place was never saved")
+    }
+}
+
+/// The removal stays open, and its report names one of `left`.
+fn check_unfinished(mut law: ClearingLaw, left: List[platform.operator.StreamEntry]) waits {
+    for _ in 0u64 .. 6 {
+        clearing_step(mut law)
+    }
+    if option.is_some(finish_designation(law.cl)) {
+        fail("the final erase was designated before every host had answered")
+    }
+    let PendingStream(
+        Some(named),
+    ) = operator_ask(mut law.cl, RemovalStream(2, law.removal.generation, None)) else {
+        fail("the removal report names no outstanding stream")
+    }
+    if !list.contains(left, named) {
+        fail("the removal report names a stream that is not outstanding")
+    }
+}
+
+/// Place 2 ran on node 3 and moved to node 2, which was admitted to node 3's stream for that.
+type MovedPlace {
+    law: ClearingLaw,
+    own: platform.operator.StreamEntry,
+    next: platform.operator.StreamEntry,
+    foreign: platform.operator.StreamEntry
+}
+
+fn moved_law(network: Net, clock: Clock, random: Random, tasks: Tasks) -> MovedPlace waits {
+    let mut law = clearing_law(network, clock, random, tasks, 3)
+    add_neighbour(mut law, 2, 253)
+    let foreign = add_foreign(mut law, 2, 254)
+    let own = clone(law.removal.clearing.entry)
+    let next = moved_entry(law, 2, store.host_stream.Id(hi: 9u64, lo: 253u64))
+    law.shut = [clone(own), clone(next), clone(foreign)]
+    MovedPlace(law: take law, own: take own, next: take next, foreign: take foreign)
+}
+
+fn answer_order_law(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    err: Stderr,
+    order: Inline[u64, 3],
+) -> Result[(), ()] waits {
+    let MovedPlace(
+        law: take opened,
+        own: take own,
+        next: take next,
+        foreign: take foreign,
+    ) = moved_law(network, clock, random, tasks)
+    let mut law = take opened
+    start_clearing(mut law, err, Uncut)
+    start_neighbour(mut law, 0, err)
+    let entries: List[platform.operator.StreamEntry] = [take own, take next, take foreign]
+    for i in 0u64 .. 3 {
+        check_unfinished(mut law, entries)
+        answer_entry(mut law, entries[order[i]])
+    }
+    let final_raw = await_finish(mut law)
+    settle_cleared_removal(take law, final_raw, false)
+}
+
+@test
+fn moved_place_is_erased_after_its_host_then_the_next_host_answers(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    err: Stderr,
+) -> Result[(), ()] waits {
+    answer_order_law(network, clock, random, tasks, err, [0, 1, 2])
+}
+
+@test
+fn moved_place_is_erased_after_its_host_then_the_admission_answers(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    err: Stderr,
+) -> Result[(), ()] waits {
+    answer_order_law(network, clock, random, tasks, err, [0, 2, 1])
+}
+
+@test
+fn moved_place_is_erased_after_the_next_host_then_its_host_answers(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    err: Stderr,
+) -> Result[(), ()] waits {
+    answer_order_law(network, clock, random, tasks, err, [1, 0, 2])
+}
+
+@test
+fn moved_place_is_erased_after_the_next_host_then_the_admission_answers(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    err: Stderr,
+) -> Result[(), ()] waits {
+    answer_order_law(network, clock, random, tasks, err, [1, 2, 0])
+}
+
+@test
+fn moved_place_is_erased_after_the_admission_then_its_host_answers(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    err: Stderr,
+) -> Result[(), ()] waits {
+    answer_order_law(network, clock, random, tasks, err, [2, 0, 1])
+}
+
+@test
+fn moved_place_is_erased_after_the_admission_then_the_next_host_answers(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    err: Stderr,
+) -> Result[(), ()] waits {
+    answer_order_law(network, clock, random, tasks, err, [2, 1, 0])
+}
+
+// The clear came before node 2 stopped admitting the Place, so a hold could still follow it.
+@test
+fn moved_place_waits_for_a_clear_after_its_last_admission(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    err: Stderr,
+) -> Result[(), ()] waits {
+    let MovedPlace(
+        law: take opened,
+        own: take own,
+        next: take next,
+        foreign: take foreign,
+    ) = moved_law(network, clock, random, tasks)
+    let mut law = take opened
+    start_clearing(mut law, err, Uncut)
+    start_neighbour(mut law, 0, err)
+    answer_entry(mut law, own)
+    restart_at(mut law, HelperOnly)
+    answer_entry(mut law, next)
+    answer_entry(mut law, foreign)
+    check_unfinished(mut law, [clone(own), clone(foreign)])
+    if list.len(law.seen.clears) != 1 {
+        fail("a stopped helper cleared its stream")
+    }
+    start_clearing(mut law, err, Uncut)
+    let final_raw = await_finish(mut law)
+    settle_cleared_removal(take law, final_raw, false)
+}
+
+@test
+fn moved_place_is_erased_across_restarts(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    err: Stderr,
+) -> Result[(), ()] waits {
+    let MovedPlace(
+        law: take opened,
+        own: take own,
+        next: take next,
+        foreign: take foreign,
+    ) = moved_law(network, clock, random, tasks)
+    let mut law = take opened
+    start_clearing(mut law, err, Uncut)
+    start_neighbour(mut law, 0, err)
+    answer_entry(mut law, own)
+    restart_at(mut law, HolderHost)
+    answer_entry(mut law, foreign)
+    restart_host(mut law.others[0].holder)
+    restart_at(mut law, ControllerOnly)
+    check_unfinished(mut law, [clone(own), clone(next), clone(foreign)])
+    start_clearing(mut law, err, Uncut)
+    start_neighbour(mut law, 0, err)
+    answer_entry(mut law, next)
+    let final_raw = await_finish(mut law)
+    settle_cleared_removal(take law, final_raw, true)
+}
+
+@test
+fn moved_place_waits_for_its_first_host_to_return(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    err: Stderr,
+) -> Result[(), ()] waits {
+    let MovedPlace(
+        law: take opened,
+        own: take own,
+        next: take next,
+        foreign: take foreign,
+    ) = moved_law(network, clock, random, tasks)
+    let mut law = take opened
+    result.unwrap(channel.send(law.holder.inputs, Reach(false)))
+    start_neighbour(mut law, 0, err)
+    answer_entry(mut law, next)
+    answer_entry(mut law, foreign)
+    law.shut = list.new()
+    check_unfinished(mut law, [clone(own), clone(foreign)])
+    start_clearing(mut law, err, Uncut)
+    result.unwrap(channel.send(law.holder.inputs, Reach(true)))
+    let final_raw = await_finish(mut law)
+    settle_cleared_removal(take law, final_raw, false)
+}
+
+@test
+fn place_moved_over_three_hosts_is_erased(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    err: Stderr,
+) -> Result[(), ()] waits {
+    let mut law = clearing_law(network, clock, random, tasks, 3)
+    add_neighbour(mut law, 2, 253)
+    let _ = add_foreign(mut law, 2, 254)
+    add_neighbour(mut law, CLEAR_CONTROLLER, 252)
+    let _ = add_foreign(mut law, CLEAR_CONTROLLER, 253)
+    start_clearing(mut law, err, Uncut)
+    start_neighbour(mut law, 0, err)
+    start_neighbour(mut law, 1, err)
+    let final_raw = await_finish(mut law)
+    settle_cleared_removal(take law, final_raw, false)
+}
+
+// Each host's stream waits for the other host, so neither may wait for the other's clear.
+@test
+fn place_moved_straight_back_is_erased(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    err: Stderr,
+) -> Result[(), ()] waits {
+    let mut law = clearing_law(network, clock, random, tasks, 3)
+    add_neighbour(mut law, 2, 253)
+    let _ = add_foreign(mut law, 2, 254)
+    let _ = add_foreign(mut law, 3, 253)
+    start_clearing(mut law, err, Uncut)
+    start_neighbour(mut law, 0, err)
+    let final_raw = await_finish(mut law)
+    settle_cleared_removal(take law, final_raw, false)
 }

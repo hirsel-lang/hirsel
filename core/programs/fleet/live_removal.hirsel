@@ -378,6 +378,12 @@ pub fn stream_message(
         }
         return Ok(())
     }
+    if let Some(StreamNotOwn(closing, signature)) = decoded {
+        if record_closing(mut db, c.tables, d, from, closing, signature)? {
+            let _ = map.remove(mut c.erase_backoff, closing.entry.place)
+        }
+        return Ok(())
+    }
     if let Some(PlaceAsk(want)) = decoded {
         queue_want(mut d, c, from, incarnation, clone(want))
         return Ok(())
@@ -505,6 +511,7 @@ fn next_unproven_stream(
         Some(pin) => unfounded_pin(removal, pin),
         None => false,
     }
+    let proofs = stream_proofs(reader, snap, d, place)?
     let from = stream_scan_from(place, after)?
     let mut entries = store.scan(reader, snap, d.tables.streams, from, Unbounded) ?=> |_| Storage
     while let Some((entry, granted)) = store.next(reader, mut entries) ?=> |_| Storage {
@@ -512,15 +519,14 @@ fn next_unproven_stream(
             break
         }
         if !unfounded {
-            let expected = match recorded {
-                Some(pin) => stream_clearing(d, removal, pin, entry),
-                None => None,
+            let proven = match recorded {
+                Some(pin) => stream_proven(d, removal, pin, proofs, entry),
+                None => false,
             }
-            let held = store.get(reader, snap, d.tables.cleared, clone(entry)) ?=> |_| Storage
-            match (expected, held) {
-                (Some(want), Some(proof)) if proof.receipt.clearing == want => continue,
-                (None | Some(..), None | Some(..)) => return Ok(Some(clone(entry))),
+            if proven {
+                continue
             }
+            return Ok(Some(clone(entry)))
         }
         let Some(
             proof,
@@ -549,10 +555,105 @@ fn unfounded_pin(removal: Removal, recorded: DetachedHead) -> bool {
     }
 }
 
+/// The saved closings and clearances of one Place, in key order.
+type StreamProofs {
+    closed: List[platform.operator.StreamClosing],
+    cleared: List[platform.operator.StreamClearing]
+}
+
+fn stream_proofs(
+    reader: store.Reader,
+    snap: store.Snapshot,
+    d: Deliveries,
+    place: u64,
+) -> Result[StreamProofs, MoveError] waits {
+    let mut proofs = StreamProofs(closed: list.new(), cleared: list.new())
+    let first = stream_scan_from(place, None)?
+    let mut closings = store.scan(reader, snap, d.tables.closed, first, Unbounded) ?=> |_| Storage
+    while let Some((entry, held)) = store.next(reader, mut closings) ?=> |_| Storage {
+        if entry.place != place {
+            break
+        }
+        list.push(mut proofs.closed, clone(held.closing))
+    }
+    let from = stream_scan_from(place, None)?
+    let mut clears = store.scan(reader, snap, d.tables.cleared, from, Unbounded) ?=> |_| Storage
+    while let Some((entry, held)) = store.next(reader, mut clears) ?=> |_| Storage {
+        if entry.place != place {
+            break
+        }
+        list.push(mut proofs.cleared, clone(held.receipt.clearing))
+    }
+    Ok(take proofs)
+}
+
+fn same_stream(a: platform.operator.StreamEntry, b: platform.operator.StreamEntry) -> bool {
+    a.place == b.place
+        && a.root == b.root
+        && a.stream_hi == b.stream_hi
+        && a.stream_lo == b.stream_lo
+}
+
+/// The digest of every closing another node gave for the entry's stream, or None without one.
+/// It changes with each new closing, so an earlier clear of the stream stops counting.
+fn closed_before(
+    proofs: StreamProofs,
+    removal: Removal,
+    entry: platform.operator.StreamEntry,
+) -> Option[Bytes] {
+    let codec: std.codec.Codec[platform.operator.StreamClosing] = std.codec.of()
+    let mut raw: Bytes = list.new()
+    for closing in proofs.closed {
+        if closing.removal == removal.generation
+            && closing.entry.node != entry.node
+            && same_stream(closing.entry, entry) {
+            result.unwrap(std.codec.encode(codec, mut raw, closing))
+        }
+    }
+    if list.is_empty(raw) {
+        return None
+    }
+    let digest = std.sha256.hash(raw)
+    let mut after: Bytes = list.with_capacity(32)
+    for byte in digest {
+        list.push(mut after, byte)
+    }
+    Some(take after)
+}
+
+/// Whether the entry's own node cleared its stream, or that node closed admission and the
+/// stream's owner cleared it afterwards.
+fn stream_proven(
+    d: Deliveries,
+    removal: Removal,
+    recorded: DetachedHead,
+    proofs: StreamProofs,
+    entry: platform.operator.StreamEntry,
+) -> bool {
+    let mut closed = false
+    for closing in proofs.closed {
+        if closing.entry == entry && closing.removal == removal.generation {
+            closed = true
+        }
+    }
+    for clearing in proofs.cleared {
+        let covers = clearing.entry == entry
+            || (closed && clearing.entry.node != entry.node && same_stream(clearing.entry, entry))
+        if covers
+            && stream_clearing(d, removal, recorded, proofs, clearing.entry)
+                == Some(clone(clearing)) {
+            return true
+        }
+    }
+    false
+}
+
+/// The clear that counts for the entry now.
 fn stream_clearing(
     d: Deliveries,
     removal: Removal,
     recorded: DetachedHead,
+    proofs: StreamProofs,
     entry: platform.operator.StreamEntry,
 ) -> Option[platform.operator.StreamClearing] {
     let Some(pin) = removal_retained(removal) else {
@@ -572,6 +673,7 @@ fn stream_clearing(
         store: id,
         pair: clone(recorded.pair),
         origin: store.Origin(epoch: recorded.pair.epoch, attempt: recorded.attempt, proof: Permit),
+        after: closed_before(proofs, removal, entry),
     ))
 }
 
@@ -671,7 +773,8 @@ fn record_clearance(
     let Some(recorded) = store.get(reader, snap, control.detached, place) ?=> |_| Storage else {
         return Ok(false)
     }
-    if stream_clearing(d, removal, recorded, entry) != Some(clone(receipt.clearing)) {
+    let proofs = stream_proofs(reader, snap, d, place)?
+    if stream_clearing(d, removal, recorded, proofs, entry) != Some(clone(receipt.clearing)) {
         return Ok(false)
     }
     let message = platform.operator.stream_clear_receipt_message(
@@ -728,6 +831,95 @@ fn record_clearance(
     Ok(done.value)
 }
 
+pub type ClosingEvidence: codec + send {
+    closing: platform.operator.StreamClosing,
+    signer: Bytes,
+    signature: Bytes
+}
+
+/// Returns whether the closing is new, which is the only case that is progress.
+fn record_closing(
+    mut db: store.Db,
+    control: ControlTables,
+    d: Deliveries,
+    from: u64,
+    closing: platform.operator.StreamClosing,
+    signature: Bytes,
+) -> Result[bool, MoveError] waits {
+    if closing.entry.node != from || closing.fleet != d.signer.public || list.len(signature) != 64 {
+        return Ok(false)
+    }
+    let ran = store.run(
+        mut db,
+        None,
+        (
+            store.copy_env(control.removals),
+            store.copy_env(d.tables),
+            (clone(closing) : platform.operator.StreamClosing),
+            store.copy_env(signature),
+            platform.operator.stream_closing_message(closing),
+        ),
+        fn(mut tx, e) -> Result[bool, store.Error] {
+            let item = view e.2.entry
+            let Some(pending) = store.fetch(tx, e.0, item.place)? else {
+                return Ok(false)
+            }
+            let StateRetained(..) = view pending.state else {
+                return Ok(false)
+            }
+            if pending.generation != e.2.removal
+                || option.is_none(store.fetch(tx, e.1.streams, clone(item))?) {
+                return Ok(false)
+            }
+            if let Some(held) = store.fetch(tx, e.1.closed, clone(item))? {
+                if held.closing == e.2 {
+                    return Ok(false)
+                }
+            }
+            let Some(key) = store.fetch(tx, e.1.catalog_keys, item.node)? else {
+                return Ok(false)
+            }
+            if !ed25519.verify(key, e.4, e.3) {
+                return Ok(false)
+            }
+            store.put(
+                mut tx,
+                e.1.closed,
+                clone(item),
+                ClosingEvidence(closing: clone(e.2), signer: clone(key), signature: clone(e.3)),
+            )?
+            Ok(true)
+        },
+    )
+        ?=> |_| Storage
+    let Committed(done) = ran else {
+        return Error(Storage)
+    }
+    let _ = store.durable(mut db, done.ticket) ?=> |_| Storage
+    Ok(done.value)
+}
+
+fn closing_of(clearing: platform.operator.StreamClearing) -> platform.operator.StreamClosing {
+    platform.operator.StreamClosing(
+        fleet: clone(clearing.fleet),
+        entry: clone(clearing.entry),
+        removal: clearing.removal,
+    )
+}
+
+/// What a host's link sends the controller for its catalog's answer to a clear order.
+pub fn stream_clear_reply(
+    clearing: platform.operator.StreamClearing,
+    take state: Option[platform.operator.StreamClearState],
+) -> Option[Wire] {
+    match take state {
+        Some(Cleared(take receipt)) => Some(StreamCleared(take receipt)),
+        Some(NotOwn(take signature)) => Some(StreamNotOwn(closing_of(clearing), take signature)),
+        // The controller repeats its order until the helper is done.
+        Some(Waiting) | None => None,
+    }
+}
+
 const CLEAR_WAIT_MAX_NS: u64 = 30000000000
 
 const CLEAR_ASKS_PER_PASS: u64 = 16
@@ -782,9 +974,11 @@ fn ask_own_catalog(
     None
 }
 
-/// A new connection to the holder, or its own catalog's return, starts its wait over.
+/// A new connection to the holder, its own catalog's return, or another node's closing
+/// starts its wait over.
 /// Never stored, so a restarted controller asks every holder at once.
 type ClearAsk {
+    after: Option[Bytes],
     link: Option[quic.ConnectionHandle],
     returns: u64,
     wait_ns: u64,
@@ -882,6 +1076,7 @@ fn request_clearance(
         return Ok(limit)
     }
     let mut room = limit
+    let proofs = stream_proofs(reader, snap, d, place)?
     let from = stream_scan_from(place, from)?
     let mut entries = store.scan(reader, snap, d.tables.streams, from, Unbounded) ?=> |_| Storage
     while room != 0 {
@@ -891,16 +1086,13 @@ fn request_clearance(
         if entry.place != place {
             break
         }
-        let Some(take clearing) = stream_clearing(d, removal, recorded, entry) else {
+        let Some(take clearing) = stream_clearing(d, removal, recorded, proofs, entry) else {
             return Ok(room)
         }
-        if let Some(
-            proof,
-        ) = store.get(reader, snap, d.tables.cleared, clone(entry)) ?=> |_| Storage {
-            if proof.receipt.clearing == clearing {
-                continue
-            }
+        if stream_proven(d, removal, recorded, proofs, entry) {
+            continue
         }
+        let after: Option[Bytes] = clone(clearing.after)
         let node = entry.node
         let local = node == host_links.local_node(hub)
         if local {
@@ -918,7 +1110,7 @@ fn request_clearance(
         }
         let mut wait_ns = ASSIGN_RESEND_NS
         if let Some(asked) = map.get(c.clear_asks, entry) {
-            if asked.link == link && asked.returns == returns {
+            if asked.link == link && asked.returns == returns && asked.after == after {
                 if host.mono_ns(clock) < asked.due_ns {
                     continue
                 }
@@ -937,17 +1129,28 @@ fn request_clearance(
         } else {
             let Some(
                 take answer,
-            ) = ask_own_catalog(mut c, d, clock, StreamClearAsk(take clearing, take sig)) else {
+            ) = ask_own_catalog(mut c, d, clock, StreamClearAsk(clone(clearing), take sig)) else {
                 continue
             }
-            if let StreamClearAnswer(Some(take receipt)) = answer {
-                let _ = record_clearance(mut db, c.tables, d, node, receipt)?
+            if let StreamClearAnswer(take state) = answer {
+                match take state {
+                    Cleared(take receipt) => {
+                        let _ = record_clearance(mut db, c.tables, d, node, receipt)?
+                    },
+                    NotOwn(take signature) => {
+                        let closing = closing_of(clearing)
+                        if record_closing(mut db, c.tables, d, node, closing, signature)? {
+                            let _ = map.remove(mut c.erase_backoff, place)
+                        }
+                    },
+                    Waiting => (),
+                }
             }
         }
         map.insert(
             mut c.clear_asks,
             clone(entry),
-            ClearAsk(link, returns, wait_ns, due_ns: host.mono_ns(clock) + wait_ns),
+            ClearAsk(take after, link, returns, wait_ns, due_ns: host.mono_ns(clock) + wait_ns),
         )
     }
     Ok(room)
