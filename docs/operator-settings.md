@@ -399,7 +399,7 @@ Store binds this `u32` at open. All writers. Defaults to 64. It bounds a Bucket 
 
 ## `store.lock_wait_ms`
 
-Store binds this `u64` at open. Directory. Defaults to zero milliseconds for one attempt. Refuses an unrepresentable monotonic duration. Only acquisition of LOCK grants the writer.
+Store binds this `u64` at open. Directory. Defaults to zero milliseconds for one attempt. A run that a host started defaults to 5,000 milliseconds, because the run before it may still be closing the Store. Refuses an unrepresentable monotonic duration. Only acquisition of LOCK grants the writer.
 
 <a id="store-cache-bytes"></a>
 
