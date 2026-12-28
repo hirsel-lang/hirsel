@@ -1133,7 +1133,7 @@ belongs to the pool, as its Net and Trust do. `Fetch`, `Call`, `upload`, `Client
   exact name comes before a wildcard, and a longer wildcard before a shorter one. The port
   takes no part. The `Tls` and `Connect` rules of `n` bound the ports. With an entry the
   dial is `tls.connect_presenting_profiled` with its chain and key. With none it is
-  `tls.connect_profiled`. Both use the profile supplied when the pool was opened. Inside an
+  `tls.connect_profiled`. Both use the pool profile and depth 8. Presentation requires TLS 1.3 and a certificate request. Inside an
   HTTPS proxy's session they are `tls.connect_over_presenting` and `tls.connect_over`.
   An `http` origin has no handshake and no identity.
 - **Authority.** Selection grants nothing. Every presenting dial passes TLS-1's checks

@@ -1,10 +1,10 @@
 #include "tls_api.h"
 #define TLS(code) (9 | ((Word)(code) << 32))
-enum Case { PUBLIC, HYBRID, BRIDGE, PRIVATE, PLAIN, PRESENT, MISMATCH, GROUP, CIPHER, AUTH, FLAGS,
+enum Case { PUBLIC, HYBRID, BRIDGE, PRIVATE, PLAIN, PRESENT, PRESENT_RESUMED, PRESENT_TLS12, MISMATCH, GROUP, CIPHER, AUTH, FLAGS,
             SHORT, FAILED, BAD_INDEX, BAD_NAME, DUPLICATE, BAD_ROOTS, BAD_PIN, BAD_PORT,
             BAD_HOST, WRONG_NET, NO_TLS, BAD_PROFILE, EXPIRED, SCOPE, EMPTY_CHAIN, END };
 static const Word error[END] = {
-    [MISMATCH]=TLS(11), [GROUP]=TLS(11), [CIPHER]=TLS(11), [AUTH]=TLS(11),
+    [PRESENT_RESUMED]=TLS(11), [PRESENT_TLS12]=TLS(11), [MISMATCH]=TLS(11), [GROUP]=TLS(11), [CIPHER]=TLS(11), [AUTH]=TLS(11),
     [FLAGS]=TLS(11), [SHORT]=TLS(11), [FAILED]=5, [BAD_INDEX]=5,
     [BAD_NAME]=TLS(1), [DUPLICATE]=TLS(2), [BAD_ROOTS]=TLS(3), [BAD_PIN]=1,
     [BAD_PORT]=1, [BAD_HOST]=1, [WRONG_NET]=1, [NO_TLS]=1, [BAD_PROFILE]=TLS(11), [EXPIRED]=6, [SCOPE]=1, [EMPTY_CHAIN]=TLS(7)
@@ -20,7 +20,7 @@ static Buffer text(char *s) { return (Buffer){s, strlen(s), 0}; }
 
 static Word profile(int i) {
     if (i == PLAIN) return 0;
-    if (i == PUBLIC) return 0x100;
+    if (i == PUBLIC || i == PRESENT_RESUMED || i == PRESENT_TLS12) return 0x100;
     if (i == HYBRID) return 0x101;
     if (i == BAD_PROFILE) return 0x103;
     return 0x102;
@@ -44,9 +44,10 @@ static void field(Word ctx, Word call, Word index, char *want, Word n) {
 }
 
 static void secure(Word ctx, Word port, int i) {
-    Word call = next(ctx, port, i == PRESENT ? 30 : 6);
-    assert(word(ctx, call, 5) == (i == PRESENT ? 14 : 0));
-    if (i == PRESENT) {
+    int presenting = i == PRESENT || i == PRESENT_RESUMED || i == PRESENT_TLS12;
+    Word call = next(ctx, port, presenting ? 30 : 6);
+    assert(word(ctx, call, 5) == (presenting ? 14 : 0));
+    if (presenting) {
         field(ctx, call, 4, "\x0a\0\0\0\x30\x08\x30\0\x30\0\x03\x02\0\1", 14);
         assert(!word(ctx, call, 7) && !word(ctx, call, 8));
     }
@@ -66,7 +67,9 @@ static void secure(Word ctx, Word port, int i) {
     if (i == MISMATCH) receipt[0] = 0x101;
     if (i == CIPHER) receipt[3] = 0x1301;
     if (i == AUTH || i == PRIVATE) receipt[4] = 2;
-    if (i == FLAGS) receipt[4] |= 0x100;
+    if (i == FLAGS || i == PRESENT_RESUMED) receipt[4] |= 0x100;
+    if (i == PRESENT_RESUMED || i == PRESENT_TLS12) receipt[2] = 29;
+    if (i == PRESENT_TLS12) { receipt[1] = 0x303; receipt[3] = 0xc02b; }
     Buffer part = {receipt, 3, 0};
     assert(ok(hirsel_core_port_fill(ctx, port, call, &part, 0)) == (i == PLAIN ? 0 : 3));
     part.data = (char *)receipt + 3;
@@ -281,7 +284,7 @@ static void check_verified(Word ctx, Word net, Word listener, Word clock, unsign
             continue;
         }
         assert(r.value == a.value && r.written == 1 && !memcmp(args + 13, peer, sizeof peer));
-        assert(args[8] == (shape ? UINT64_C(0x0002130211ec0304) : 0));
+        assert(args[8] == (shape ? UINT64_C(0x0402130211ec0304) : 0));
         Outcome halves = hirsel_core_net_split(ctx, r.value, 0);
         named(ctx, halves.written, verified[i].staged);
         char *scope[] = {i == NAMED ? "tls_send(192.0.2.7)" : "tls_send(beta.test)", "tls_send(alpha.test)"};
@@ -582,7 +585,7 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
         Word request[16] = {socket, (Word)&name, trust, trust ? (Word)(i == BAD_ROOTS ? &bad : &roots) : 0,
                             (Word)&offers, i != PLAIN, clock, i == EXPIRED ? 10 : 1000, profile(i),
                             99,99,99,99,99,(Word)&chain,key};
-        Outcome r = hirsel_core_host_io(ctx, 220, scope, request, i == PRESENT || i >= SCOPE, 0);
+        Outcome r = hirsel_core_host_io(ctx, 220, scope, request, (i >= PRESENT && i <= PRESENT_TLS12) || i >= SCOPE, 0);
         hirsel_core_secret_drop(ctx, key);
         assert(!r.status && r.error == error[i]);
         if (error[i]) {
@@ -593,6 +596,7 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
             assert(r.value == socket && r.written == (i == PUBLIC ? 0 : 2));
             Word group = i == PUBLIC ? 0x1d : i == HYBRID ? 0x11ec : 0x202;
             Word receipt = 0x304 | group << 16 | (Word)0x1302 << 32 | (trust + 1) << 48;
+            if (i == PRESENT) receipt |= (Word)1 << 58;
             assert(request[9] == (i == PLAIN ? 0 : receipt));
             assert(!memcmp(request + 10, peer, sizeof peer));
             Outcome halves = hirsel_core_net_split(ctx, socket, 0);

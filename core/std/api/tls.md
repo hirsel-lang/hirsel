@@ -14,7 +14,7 @@ To present a client certificate, call `tls.connect_presenting(n, s, name, trust,
 chain, key, alpn, until)` with the chain as DER certificates, leaf first, and a
 `Secret` granted `mtls_client_id(<patterns>)` whose patterns cover `name`, else
 `Denied`. The key takes the kinds `tls.accept` takes and must match the leaf,
-else `Tls(Key)`. Only TLS 1.3 is offered, with no session tickets. A server that
+else `Tls(Key)`. This call offers TLS 1.3, with no session tickets. A server that
 asks for no certificate gives `Tls(Unrequested)`. Success means the certificate
 was sent; a server that refuses it fails your first receive with
 `Tls(Protocol(alert))`.
@@ -68,7 +68,7 @@ handshake. Then call `tls.accept(h, chain, key, alpn, until)` with the chain as
 DER certificates, leaf first, and a `Secret` granted `tls_serve`. It returns the
 halves and the zero-based index into your `alpn` list that the server's
 preference chose, if any. Dropping the `Hello` declines the connection with the
-`unrecognized_name` alert. Only TLS 1.3 is served, with no session tickets.
+`unrecognized_name` alert. This call serves TLS 1.3, with no session tickets.
 The key never leaves the provider: it must be a P-256, Ed25519 or 2048 to 4096
 bit RSA PKCS#8 key matching the leaf, else `Tls(Key)`; a chain that is empty,
 longer than 8 entries, malformed, or over a 65,535-byte Certificate message
@@ -103,8 +103,28 @@ For HTTP/1.1 over TLS, use [the HTTP client](http_client.md).
 
 ## Profiled handshakes
 
-`tls.connect_profiled`, `connect_presenting_profiled`, `accept_profiled` and
-`accept_verified_profiled` take a `tls.TlsProfile` immediately before `until`.
+Pass these settings after `alpn` and before `until`.
+
+| Call | Settings |
+|---|---|
+| `tls.connect_profiled` | `profile, depth` |
+| `tls.connect_presenting_profiled` | `profile, minimum, request, depth` |
+| `tls.accept_profiled` | `profile, minimum, depth` |
+| `tls.accept_verified_profiled` | `profile, minimum, request, depth` |
+
+For the usual presenting client or verifying server pass
+`PublicWeb1, Tls13Only, RequireCertificate, 8`. Select `AllowTls12` only when
+the client certificate may be visible to observers. Both versions require
+authenticated peers and TLS 1.2 uses ECDHE, AEAD and extended master secret.
+`AllowMissing` lets the client continue when the server does not ask or lets
+the server accept an empty list. Check `evidence.client_certificate` on either
+side. An anonymous client gives the server `NoClientCertificate` and `peer: None`.
+A bad proof still fails. These calls always do a full handshake.
+
+`depth: u8` limits both chains to 1 through 16 entries, including the leaf.
+A Certificate message body must fit 65,535 bytes. Unsupported settings give
+`Tls(UnsupportedProfile)`, including nondefault settings on a served Net.
+
 Each route owner supplies the policy on its side. `PublicWeb1` accepts
 interoperable public TLS. `BridgeHybrid1` requires X25519MLKEM768 and
 `BridgeMlKem1024` requires MLKEM1024. Both bridge profiles require a fresh

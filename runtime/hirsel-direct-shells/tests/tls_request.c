@@ -2,6 +2,7 @@
 #define OPENSSL_SUPPRESS_DEPRECATED
 #include <arpa/inet.h>
 #include <assert.h>
+#include <openssl/err.h>
 #include <openssl/rsa.h>
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
@@ -151,7 +152,7 @@ static X509 *path_identity(SSL_CTX *ctx, EVP_PKEY *leaf, EVP_PKEY *root_key, con
         assert(SSL_CTX_add_extra_chain_cert(ctx, reverse ? bridge : ca));
         assert(SSL_CTX_add_extra_chain_cert(ctx, reverse ? ca : bridge));
     } else {
-        int count = !strcmp(shape, "branch") ? 1 : !strcmp(shape, "crowded") ? 6 : !strcmp(shape, "overflow") ? 7 : 0;
+        int count = !strcmp(shape, "branch") ? 1 : !strcmp(shape, "crowded") ? 6 : (!strcmp(shape, "overflow") || !strcmp(shape, "nine")) ? 7 : 0;
         for (int i = 0; i < count; ++i) {
             X509 *dead = issue_named("middle", middle, "other", other, "SHA384", 0, "");
             assert(SSL_CTX_add_extra_chain_cert(ctx, dead));
@@ -173,7 +174,7 @@ static void identity(SSL_CTX *ctx, char **arg) {
     X509 *root = NULL, *cert = NULL;
     if (!strncmp(arg[5], "path-", 5)) cert = path_identity(ctx, leaf, ca, arg[5] + 5, &root);
     else root = issue(NULL, ca, ca, arg[3], pss);
-    if (!strcmp(arg[5], "intermediate")) {
+    if (!strcmp(arg[5], "intermediate") || !strcmp(arg[5], "depth")) {
         EVP_PKEY *middle = key("rsa3072");
         assert(SSL_CTX_add_extra_chain_cert(ctx, issue(NULL, middle, ca, arg[3], pss)));
         ca = middle;
@@ -240,6 +241,8 @@ int main(int argc, char **argv) {
     int refused = strcmp(mode, "none") && strcmp(mode, "intermediate") && strcmp(mode, "long") && strcmp(mode, "renegotiate");
     if (!strcmp(mode, "path-cross") || !strcmp(mode, "path-reordered") ||
         !strcmp(mode, "path-branch") || !strcmp(mode, "path-crowded") || !strcmp(mode, "path-expired-bridge")) refused = 0;
+    int mutual = !strcmp(mode, "mutual") || !strcmp(mode, "intermediate"), skip = !strncmp(mode, "no-request", 10);
+    if (mutual || !strcmp(mode, "no-request") || !strcmp(mode, "path-nine")) refused = 0;
     int legacy = strncmp(argv[1], "TLS_", 4), downgrade = !strcmp(mode, "downgrade");
     SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
     assert(ctx && SSL_CTX_set_min_proto_version(ctx, legacy ? TLS1_2_VERSION : TLS1_3_VERSION));
@@ -248,7 +251,7 @@ int main(int argc, char **argv) {
         assert(downgrade || SSL_CTX_set_max_proto_version(ctx, TLS1_2_VERSION));
         if (!strcmp(mode, "ordinary")) SSL_CTX_set_options(ctx, SSL_OP_NO_EXTENDED_MASTER_SECRET);
     } else assert(SSL_CTX_set_ciphersuites(ctx, argv[1]));
-    assert(SSL_CTX_set1_groups_list(ctx, argv[2]));
+    assert(SSL_CTX_set1_groups_list(ctx, legacy && mutual ? "X25519:P-256" : argv[2]));
     SSL_CTX_set_client_hello_cb(ctx, client_hello, NULL);
     SSL_CTX_set_stateless_cookie_generate_cb(ctx, make_cookie);
     SSL_CTX_set_stateless_cookie_verify_cb(ctx, check_cookie);
@@ -258,7 +261,7 @@ int main(int argc, char **argv) {
         assert(SSL_CTX_use_PrivateKey_file(ctx,"server/alpha.p8",SSL_FILETYPE_ASN1));
     }
     assert(SSL_CTX_load_verify_locations(ctx,"server/ca.pem",NULL));
-    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER | (legacy ? 0 : SSL_VERIFY_FAIL_IF_NO_PEER_CERT), NULL);
+    if (!skip) SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER | (legacy && !mutual ? 0 : SSL_VERIFY_FAIL_IF_NO_PEER_CERT), NULL);
     SSL_CTX_set_alpn_select_cb(ctx, select_http, NULL);
     int listener = socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in addr = {.sin_family=AF_INET,.sin_addr.s_addr=htonl(INADDR_LOOPBACK)};
@@ -285,11 +288,12 @@ int main(int argc, char **argv) {
         assert(accepted != 1);
         return 0;
     }
+    if (accepted != 1) { fprintf(stderr, "%s %s\n", argv[1], mode); ERR_print_errors_fp(stderr); }
     assert(accepted == 1);
     assert(hellos == 1 + retry);
     assert(SSL_get_negotiated_group(s) == group);
     assert(!strcmp(SSL_get_cipher_name(s), argv[1]));
-    assert(SSL_get_verify_result(s) == X509_V_OK && !SSL_get0_peer_certificate(s) == !!legacy);
+    assert(SSL_get_verify_result(s) == X509_V_OK && !SSL_get0_peer_certificate(s) == (skip || (legacy && !mutual)));
     assert(!strcmp(SSL_get_servername(s,TLSEXT_NAMETYPE_host_name),"alpha.test"));
     char buf[64];
     assert(SSL_read(s,buf,sizeof buf) == 4 && !memcmp(buf,"ping",4));

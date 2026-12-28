@@ -695,15 +695,26 @@ fn tls_client_chain(io: u64, ask: u64, leaf: u64) -> u64 noalloc {
     let mut last = leaf
     let mut depth = 0
     let mut detail = 6
-    let mut i = p + 4
-    if s.size < 4 || rt.load8(p) != 0 || number(p + 1, 3) != s.size - 4 {
+    let modern = s.protocol == 0x304
+    let head = if modern {
+        4
+    } else {
+        3
+    }
+    let entry = if modern {
+        5
+    } else {
+        3
+    }
+    let mut i = p + head
+    if s.size < head || number(p, head) != s.size - head {
         detail = 4
-    } else if s.size == 4 {
+    } else if s.size == head {
         detail = 5
     }
     while detail == 6 && i < end {
         detail = 4
-        if end - i >= 5 && depth < 8 {
+        if end - i >= entry && depth < rt.u64(s.chain_depth) {
             let n = number(i, 3)
             let at = if depth == 0 {
                 leaf
@@ -712,8 +723,8 @@ fn tls_client_chain(io: u64, ask: u64, leaf: u64) -> u64 noalloc {
             } else {
                 second
             }
-            if n <= end - i - 5
-                && number(i + 3 + n, 2) <= end - i - 5 - n
+            if n <= end - i - entry
+                && (!modern || number(i + 3 + n, 2) <= end - i - entry - n)
                 && tls_parse_cert(i + 3, n, at) {
                 let cert = rt.borrow_mut(TlsCert, at)
                 cert.depth = depth
@@ -735,7 +746,16 @@ fn tls_client_chain(io: u64, ask: u64, leaf: u64) -> u64 noalloc {
                     }
                 }
                 last = at
-                i = i + 5 + n + number(i + 3 + n, 2)
+                i = i
+                    + entry
+                    + n
+                    + (
+                        if modern {
+                            number(i + 3 + n, 2)
+                        } else {
+                            0
+                        }
+                    )
                 depth = depth + 1
             }
         }
@@ -763,47 +783,21 @@ fn tls_client_chain(io: u64, ask: u64, leaf: u64) -> u64 noalloc {
 
 @private_kernel
 fn tls_refuse_client(io: u64, detail: u64, code: u64) -> bool noalloc {
-    tls_alert(rt.borrow(TlsIo, io).stream, true, code)
+    let stream = rt.borrow(TlsIo, io).stream
+    tls_alert(stream, rt.borrow(TlsStream, stream).protocol == 0x304, code)
     tls_error(io, detail << 8)
 }
 
-// Read the client's Certificate. An oversized one is refused unread.
 @private_kernel
-fn tls_read_client(io: u64) -> bool noalloc {
+fn tls_client_certificate(io: u64, ask: u64, leaf: u64) -> bool noalloc {
     let a = rt.borrow(TlsIo, io)
     let s = rt.borrow_mut(TlsStream, a.stream)
-    let mut ok = tls_transcript_reserve(a.stream, s.used + 4)
-        && tls_pull(io, true, s.transcript + s.used, 4)
-        && rt.load8(s.transcript + s.used) == 11
-    if ok {
-        let n = number(s.transcript + s.used + 1, 3)
-        if n > 65535 {
-            ok = tls_refuse_client(io, 4, 42)
-        } else {
-            ok = tls_transcript_reserve(a.stream, s.used + 4 + n)
-                && tls_pull(io, true, s.transcript + s.used + 4, n)
-            if ok {
-                s.message_offset = s.used + 4
-                s.size = n
-                s.used = s.used + 4 + n
-            }
-        }
-    }
-    ok
-}
-
-@private_kernel
-fn tls_check_client(io: u64, ask: u64) -> bool noalloc {
-    let a = rt.borrow(TlsIo, io)
-    let s = rt.borrow(TlsStream, a.stream)
-    let leaf = rt.stack_alloc(bytes[TlsCert], 8)
-    let cert = rt.borrow(TlsCert, leaf)
-    let context = rt.stack_alloc(152, 8)
-    let mut ok = tls_read_client(io)
+    let mut ok = tls_read_message(io, s.protocol == 0x304) == 11
     if ok {
         let detail = tls_client_chain(io, ask, leaf)
-        if detail != 6 {
-            // RFC 8446 section 6.2.
+        if detail == 6 {
+            s.client_certificate = true
+        } else if detail != 5 || !s.optional_certificate {
             ok = tls_refuse_client(
                 io,
                 detail,
@@ -814,29 +808,54 @@ fn tls_check_client(io: u64, ask: u64) -> bool noalloc {
                 } else if detail == 4 {
                     42
                 } else if detail == 5 {
-                    116
+                    if s.protocol == 0x304 {
+                        116
+                    } else {
+                        40
+                    }
                 } else {
                     45
                 },
             )
         }
     }
-    ok = ok && tls_verify_context(a.stream, false, context) && tls_read_signed(io, true, leaf) == 15
-    if ok
-        && !(
+    ok
+}
+
+@private_kernel
+fn tls_client_proof(io: u64, leaf: u64) -> bool noalloc {
+    let a = rt.borrow(TlsIo, io)
+    let s = rt.borrow(TlsStream, a.stream)
+    let cert = rt.borrow(TlsCert, leaf)
+    let context = rt.stack_alloc(152, 8)
+    let modern = s.protocol == 0x304
+    let used = s.used
+    let mut ok = (!modern || tls_verify_context(a.stream, false, context))
+        && tls_read_signed(io, modern, leaf) == 15
+    if ok {
+        let p = s.transcript + s.message_offset
+        ok = (
             s.size >= 4
-                && tls_scheme_allowed(cert.scheme, number(s.transcript + s.message_offset, 2))
-                && number(s.transcript + s.message_offset + 2, 2) == s.size - 4
+                && tls_scheme_allowed(cert.scheme, number(p, 2))
+                && number(p + 2, 2) == s.size - 4
                 && tls_verify(
                     leaf,
-                    number(s.transcript + s.message_offset, 2),
-                    context,
-                    98 + digest_size(s.suite),
-                    s.transcript + s.message_offset + 4,
+                    number(p, 2),
+                    if modern {
+                        context
+                    } else {
+                        s.transcript
+                    },
+                    if modern {
+                        98 + digest_size(s.suite)
+                    } else {
+                        used
+                    },
+                    p + 4,
                     s.size - 4,
                 )
-        ) {
-        ok = tls_refuse_client(io, 4, 51)
+        )
+            || tls_refuse_client(io, 4, 51)
     }
     ok
 }
@@ -852,7 +871,11 @@ fn tls_verify_client(io: u64, ask: u64, master: u64, used: u64) -> bool noalloc 
     let mut ok = tls_keys(a.stream, master, true, used)
     rt.copy(keys + 1080, read, 1080)
     rt.copy(read, keys, 1080)
-    ok = ok && tls_check_client(io, ask) && tls_finished(io, false)
+    let leaf = rt.stack_alloc(bytes[TlsCert], 8)
+    ok = ok
+        && tls_client_certificate(io, ask, leaf)
+        && (!rt.borrow(TlsStream, a.stream).client_certificate || tls_client_proof(io, leaf))
+        && tls_finished(io, false)
     rt.copy(read, keys + 1080, 1080)
     rt.wipe(keys, 2160)
     ok
@@ -925,6 +948,8 @@ fn tls_negotiate(
     let table = rt.stack_alloc(512, 8)
     let parsed = tls_parse_hello(a.stream, table, false)
     let profile = rt.load64(args + 56)
+    s.chain_depth = rt.u8(tls_depth(profile))
+    s.optional_certificate = (profile & 8) != 0
     s.group = tls_group(profile)
     let versions = rt.load64(table + 344)
     let suites = s.transcript
@@ -960,17 +985,25 @@ fn tls_negotiate(
     } else {
         3
     }
-    if !parsed
-        || versions == 0
-        || number(versions, 2) < 3
-        || rt.load8(versions + 2) + 1 != number(versions, 2)
-        || !tls_contains(versions + 3, rt.load8(versions + 2), 0x304) {
+    let valid_versions = versions != 0
+        && number(versions, 2) >= 3
+        && rt.load8(versions + 2) + 1 == number(versions, 2)
+        && (rt.load8(versions + 2) & 1) == 0
+    let modern = valid_versions && tls_contains(versions + 3, rt.load8(versions + 2), 0x304)
+    let legacy = (profile & 4) != 0
+        && (
+            versions == 0
+                || (valid_versions && tls_contains(versions + 3, rt.load8(versions + 2), 0x303))
+        )
+    if !parsed || (!modern && !legacy) {
         tls_alert(a.stream, false, 70)
         tls_failure(4)
-    } else if scheme == 0 || share == 0 || !tls_vector_has(groups, s.group) || s.suite == 3 {
+    } else if scheme == 0
+        || !tls_vector_has(groups, s.group)
+        || (modern && (share == 0 || s.suite == 3)) {
         tls_alert(a.stream, false, 40)
         tls_failure(
-            if profile != 0 && (share <= 1 || (!aes256 && !public)) {
+            if profile != 0 && modern && (share <= 1 || (!aes256 && !public)) {
                 11
             } else {
                 4
@@ -980,30 +1013,36 @@ fn tls_negotiate(
         tls_alert(a.stream, false, 120)
         tls_failure(4)
     } else {
-        let tickets = rt.stack_alloc(bytes[TlsTickets], 8)
-        rt.zero(tickets, bytes[TlsTickets])
         let chain = rt.load64(args + 8)
-        let peer = if share == 1 {
-            tls_server_retry(io, table)
+        let mut resumed = false
+        let mut ok = false
+        if !modern {
+            ok = tls12_server(io, chain, scheme, scalar, selected, suites, table, ask)
         } else {
-            share
+            let tickets = rt.stack_alloc(bytes[TlsTickets], 8)
+            rt.zero(tickets, bytes[TlsTickets])
+            let peer = if share == 1 {
+                tls_server_retry(io, table)
+            } else {
+                share
+            }
+            ok = peer != 0
+                && (keys == 0 || tls_prepare_tickets(io, tickets, keys, chain, table))
+                && tls_server_flight(io, chain, scheme, scalar, selected, peer, tickets, ask)
+            resumed = rt.borrow(TlsTickets, tickets).choice != 0
+            rt.wipe(tickets, bytes[TlsTickets])
         }
-        let ok = peer != 0
-            && (keys == 0 || tls_prepare_tickets(io, tickets, keys, chain, table))
-            && tls_server_flight(io, chain, scheme, scalar, selected, peer, tickets, ask)
-        let resumed = rt.borrow(TlsTickets, tickets).choice != 0
-        rt.wipe(tickets, bytes[TlsTickets])
         if ok {
             tls_free_handshake(a.stream)
             if profile != 0 {
-                let auth = if ask == 0 {
+                let auth = if !s.client_certificate {
                     3
                 } else {
                     2
                 }
                 rt.store64(args + 64, tls_receipt(a.stream, auth, resumed))
             }
-            if ask != 0 {
+            if s.client_certificate {
                 let v = rt.borrow(TlsVerified, ask)
                 s.peer_verified = true
                 tls_bind_name(a.stream, ask + rt.offset_of(TlsVerified, name), v.size)
@@ -1105,10 +1144,10 @@ fn tls_complete(
         denied()
     } else if check.error != 0 || check.status != 0u8 {
         check
-    } else if tls_chain_size(chain) == 0 {
-        tls_failure(7)
-    } else if profile != 0 && (profile < 0x100 || profile > 0x102) {
+    } else if !tls_policy(profile, stream >> 63 == 0, keys == 0, ask != 0) {
         tls_failure(11)
+    } else if tls_chain_size(chain, tls_depth(profile)) == 0 {
+        tls_failure(7)
     } else {
         let n = tls_offers(rt.load64(args + 24), wire)
         if n > 4096 {

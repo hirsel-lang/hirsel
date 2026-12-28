@@ -99,25 +99,47 @@ static EC_KEY *ec_key(const char *path) {
 }
 
 // A forged identity holds the leaf's public key and signs with another.
-static void present(SSL_CTX *ctx, int port, int forged) {
+static void present(SSL_CTX *ctx, int port, const char *mode, int legacy) {
+    int forged = !strcmp(mode, "forged"), untrusted = !strcmp(mode, "untrusted"), deep = !strcmp(mode, "deep");
+    int required = !strcmp(mode, "required"), no_ems = !strcmp(mode, "no-ems"), minimum = !strcmp(mode, "default-min");
+    if (no_ems) SSL_CTX_set_options(ctx, SSL_OP_NO_EXTENDED_MASTER_SECRET);
+    int version = legacy ? TLS1_2_VERSION : TLS1_3_VERSION;
+    assert(SSL_CTX_set_min_proto_version(ctx, version) && SSL_CTX_set_max_proto_version(ctx, version));
+    assert(SSL_CTX_set_cipher_list(ctx, "ECDHE-ECDSA-AES256-GCM-SHA384") && SSL_CTX_set1_groups_list(ctx, "X25519:P-256"));
     EC_KEY *ec = ec_key("server/beta.p8"), *other = ec_key("server/alpha.p8");
     if (forged) assert(EC_KEY_set_private_key(ec, EC_KEY_get0_private_key(other)));
     EVP_PKEY *key = EVP_PKEY_new();
     assert(key && EVP_PKEY_set1_EC_KEY(key, ec));
-    assert(SSL_CTX_use_certificate_file(ctx, "server/client-singleton.der", SSL_FILETYPE_ASN1) == 1);
-    assert(SSL_CTX_use_PrivateKey(ctx, key) == 1 && SSL_CTX_set1_groups_list(ctx, "X25519"));
+    if (untrusted) {
+        assert(SSL_CTX_use_certificate_file(ctx, "server/alpha.der", SSL_FILETYPE_ASN1));
+        assert(SSL_CTX_use_PrivateKey_file(ctx, "server/alpha.p8", SSL_FILETYPE_ASN1));
+    } else if (strcmp(mode, "empty") && !required) {
+        assert(SSL_CTX_use_certificate_file(ctx, "server/client-singleton.der", SSL_FILETYPE_ASN1));
+        assert(SSL_CTX_use_PrivateKey(ctx, key));
+    }
+    if (deep) {
+        BIO *in = BIO_new_file("server/client-ca.pem", "r");
+        assert(in && SSL_CTX_add_extra_chain_cert(ctx, PEM_read_bio_X509(in, NULL, NULL, NULL)));
+        BIO_free(in);
+    }
     struct sockaddr_in addr = {.sin_family=AF_INET, .sin_addr.s_addr=htonl(INADDR_LOOPBACK), .sin_port=htons(port)};
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     assert(fd >= 0 && !connect(fd, (void *)&addr, sizeof addr));
     SSL *s = SSL_new(ctx);
     assert(s && SSL_set_fd(s, fd) && SSL_set_tlsext_host_name(s, "alpha.test"));
     assert(SSL_set1_host(s, "alpha.test") && !SSL_set_alpn_protos(s, (const unsigned char *)"\010http/1.1", 9));
-    assert(SSL_connect(s) == 1);
+    int connected = SSL_connect(s);
     char buf[8];
-    if (forged) {
-        assert(SSL_read(s, buf, sizeof buf) <= 0);
-        assert(ERR_GET_REASON(ERR_peek_error()) == SSL_AD_REASON_OFFSET + SSL_AD_DECRYPT_ERROR);
+    if (forged || untrusted || deep || required || no_ems || minimum) {
+        if (legacy) assert(connected != 1);
+        else assert(connected == 1 && SSL_read(s, buf, sizeof buf) <= 0);
+        int alert = forged ? SSL_AD_DECRYPT_ERROR : untrusted ? SSL_AD_UNKNOWN_CA : deep ? SSL_AD_BAD_CERTIFICATE :
+                    minimum ? SSL_AD_PROTOCOL_VERSION : SSL_AD_HANDSHAKE_FAILURE;
+        assert(ERR_GET_REASON(ERR_peek_error()) == SSL_AD_REASON_OFFSET + alert);
     } else {
+        if (connected != 1) ERR_print_errors_fp(stderr);
+        assert(connected == 1 && SSL_version(s) == version && !SSL_session_reused(s));
+        assert(!legacy || SSL_get_extms_support(s));
         assert(SSL_write(s, "ping", 4) == 4);
         assert(SSL_read(s, buf, sizeof buf) == 5 && !memcmp(buf, "reply", 5));
     }
@@ -221,7 +243,7 @@ static void fronts(int cached) {
 }
 
 int main(int argc, char **argv) {
-    assert(argc == 2 || argc == 3);
+    assert(argc == 2 || argc == 3 || argc == 4);
     if (!strcmp(argv[1], "fronts")) {
         alarm(120);
         fronts(argc == 2);
@@ -231,8 +253,8 @@ int main(int argc, char **argv) {
     assert(ctx && SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION));
     assert(SSL_CTX_load_verify_locations(ctx, "server/ca.pem", NULL));
     SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
-    if (argc == 3) {
-        present(ctx, atoi(argv[1]), !strcmp(argv[2], "forged"));
+    if (argc == 4) {
+        present(ctx, atoi(argv[1]), argv[2], !strcmp(argv[3], "12"));
         SSL_CTX_free(ctx);
         return 0;
     }

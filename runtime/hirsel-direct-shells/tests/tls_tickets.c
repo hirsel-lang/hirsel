@@ -105,7 +105,7 @@ static void serve(Word ctx, Address a, Word old, Word fresh, int scenario) {
         assert(!r.value && !r.written && hirsel_core_net_split(ctx, a.value, 0).error == 1);
     } else {
         Word resumed = scenario == ROTATE || scenario == NEW_KEY || scenario == READ_ONLY;
-        assert(ok(r) == a.value && r.written == 1 && args[8] >> 56 == resumed);
+        assert(ok(r) == a.value && r.written == 1 && args[8] >> 48 == (3 | resumed << 8));
         Outcome halves = hirsel_core_net_split(ctx, r.value, 0);
         Word read_half = ok(halves);
         Buffer reply = {"accepted",8,0};
@@ -185,7 +185,7 @@ static void resume_case(Word ctx, uint16_t port, const struct ClientCase *t) {
     if (t->late) time_ms += 7200 * 1000;
     Word receipt, digest, socket = ok(hirsel_core_host_connect(ctx, 2, 0,0,0x7f000001, port, 0,0,0,0));
     Outcome halves = hirsel_core_net_split(ctx, ok(secure(ctx, socket, t->variant, &receipt, &digest)), 0);
-    assert(receipt >> 56 == (cached && t->reused));
+    assert(receipt >> 56 == ((cached && t->reused) | (t->variant == PRESENTING ? 4 : 0)));
     Word read_half = ok(halves);
     if (t->variant == OTHER_NAME) {
         Buffer ping = {"ping",4,0};

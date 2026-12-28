@@ -18,7 +18,7 @@ struct TlsCert {
     tbs: u64, size: u64, issuer: u64, issuer_len: u64, subject: u64, subject_len: u64,
     public: u64, public_len: u64, scheme: u64, algorithm: u64, signature: u64, sig_len: u64,
     dates: u64, dates_end: u64, extensions: u64, trusted: u64, depth: u64, client: u64,
-    next: u64, until: u64
+    next: u64, until: u64, checks: u64
 }
 
 @private_kernel
@@ -59,11 +59,24 @@ fn tls_authorized(ctx: u64, secret: u64, name: u64, size: u64) -> bool noalloc {
 }
 
 @private_kernel
-fn tls_chain_size(chain: u64) -> u64 noalloc {
+fn tls_depth(profile: u64) -> u64 noalloc {
+    if profile == 0 { 8 } else { (profile >> 4) - 8 }
+}
+
+@private_kernel
+fn tls_policy(profile: u64, live: bool, minimum: bool, request: bool) -> bool noalloc {
+    profile == 0 || (profile >= 0x90 && profile < 0x190 && (profile & 3) != 3
+        && ((profile & 4) == 0 || (minimum && (profile & 3) == 0))
+        && ((profile & 8) == 0 || request)
+        && (live || (profile >= 0x100 && profile <= 0x102)))
+}
+
+@private_kernel
+fn tls_chain_size(chain: u64, limit: u64) -> u64 noalloc {
     let mut i = 0
     let mut size = 0
     let count = if chain == 0 { 0 } else { rt.load64(chain + 8) }
-    let mut ok = count > 0 && count <= 8
+    let mut ok = count > 0 && count <= limit
     while ok && i < count {
         let cert = rt.load64(rt.load64(chain) + i * 8)
         let n = rt.load64(cert + 8)
@@ -75,7 +88,7 @@ fn tls_chain_size(chain: u64) -> u64 noalloc {
 }
 
 @private_kernel
-fn tls_pack_chain(chain: u64, out: u64, served: bool) -> u64 noalloc {
+fn tls_pack_chain(chain: u64, out: u64, served: bool, legacy: bool) -> u64 noalloc {
     let mut i = 0
     let mut p = out
     while i < rt.load64(chain + 8) {
@@ -88,8 +101,11 @@ fn tls_pack_chain(chain: u64, out: u64, served: bool) -> u64 noalloc {
         } else {
             big_endian(p, 3, n)
             rt.copy(p + 3, rt.load64(cert), n)
-            rt.store16(p + 3 + n, 0)
-            p = p + 5 + n
+            p = p + 3 + n
+            if !legacy {
+                rt.store16(p, 0)
+                p = p + 2
+            }
         }
         i = i + 1
     }
@@ -229,9 +245,16 @@ fn tls_scheme_allowed(kind: u64, scheme: u64) -> bool noalloc {
 // The scheme to sign with among those the peer offers in `list`, or zero.
 @private_kernel
 fn tls_sign_scheme(kind: u64, list: u64) -> u64 noalloc {
+    if list != 0 && number(list, 2) >= 4 && number(list + 2, 2) == number(list, 2) - 2 {
+        tls_choose_signature(kind, list + 4, number(list + 2, 2))
+    } else { 0 }
+}
+
+@private_kernel
+fn tls_choose_signature(kind: u64, p: u64, n: u64) -> u64 noalloc {
     let mut scheme = if kind == 0x804 { 0x806 } else { kind }
-    while scheme > kind && !tls_vector_has(list, scheme) { scheme = scheme - 1 }
-    if tls_vector_has(list, scheme) { scheme } else { 0 }
+    while scheme > kind && !tls_contains(p, n, scheme) { scheme = scheme - 1 }
+    if tls_contains(p, n, scheme) { scheme } else { 0 }
 }
 
 // Certificate signatures may pair any supported hash with either curve.
@@ -290,35 +313,64 @@ fn tls_verify_context(stream: u64, server: bool, out: u64) -> bool noalloc {
 }
 
 @private_kernel
-fn tls_present(io: u64, chain: u64, scheme: u64, scalar: u64) -> bool noalloc {
+fn tls_certificate(io: u64, chain: u64) -> bool noalloc {
     let a = rt.borrow(TlsIo, io)
     let s = rt.borrow(TlsStream, a.stream)
-    let n = tls_chain_size(chain)
-    let mut ok = tls_transcript_reserve(a.stream, s.used + 8 + n + 528)
+    let legacy = s.protocol == 0x303
+    let n = tls_chain_size(chain, rt.u64(s.chain_depth))
+    let mut ok = (chain == 0 || n != 0) && tls_transcript_reserve(a.stream, s.used + 8 + n)
     if ok {
         let p = s.transcript + s.used + 4
-        big_endian(p, 4, n)
-        if n != 0 { let wrote = tls_pack_chain(chain, p + 4, false) }
-        ok = tls_emit(io, 11, true, n + 4)
-    }
-    if ok && scheme != 0 {
-        let context = rt.stack_alloc(152, 8)
-        let len = 98 + digest_size(s.suite)
-        let sig = s.transcript + s.used + 8
-        ok = tls_verify_context(a.stream, s.role != 0, context)
-        let mut width = 64
-        if ok && scheme == 0x403 {
-            let raw = rt.stack_alloc(64, 8)
-            p256_sign(scalar, context, len, raw, true)
-            width = tls_encode_integer(raw + 32, tls_encode_integer(raw, sig + 2)) - sig
-            rt.store8(sig, 48)
-            rt.store8(sig + 1, width - 2)
-        } else if ok && scheme != 0x807 {
-            width = rt.borrow(RsaKey, scalar).size
-            ok = rsa_sign(scalar, scheme, context, len, sig) || tls_error(io, 8)
-        } else if ok { ok = ed_sign(scalar, context, len, sig) }
-        tls_extension(sig - 4, scheme, width)
-        ok = ok && tls_emit(io, 15, true, width + 4)
+        let head = if legacy { 3 } else { 4 }
+        let size = if n == 0 { 0 } else { tls_pack_chain(chain, p + head, false, legacy) }
+        big_endian(p, head, size)
+        ok = tls_emit(io, 11, !legacy, size + head)
     }
     ok
+}
+
+@private_kernel
+fn tls_signature(io: u64, scheme: u64, scalar: u64, context: u64, len: u64, sig: u64) -> u64 noalloc {
+    let mut width = 64
+    if scheme == 0x403 {
+        let raw = rt.stack_alloc(64, 8)
+        p256_sign(scalar, context, len, raw, true)
+        width = tls_encode_integer(raw + 32, tls_encode_integer(raw, sig + 2)) - sig
+        rt.store8(sig, 48)
+        rt.store8(sig + 1, width - 2)
+    } else if scheme == 0x807 {
+        if !ed_sign(scalar, context, len, sig) { width = 0 }
+    } else {
+        width = rt.borrow(RsaKey, scalar).size
+        if !rsa_sign(scalar, scheme, context, len, sig) { width = 0 }
+    }
+    if width == 0 {
+        let failed = tls_error(io, 8)
+    } else {
+        tls_extension(sig - 4, scheme, width)
+    }
+    width
+}
+
+@private_kernel
+fn tls_prove(io: u64, scheme: u64, scalar: u64) -> bool noalloc {
+    let a = rt.borrow(TlsIo, io)
+    let s = rt.borrow(TlsStream, a.stream)
+    let modern = s.protocol == 0x304
+    let context = rt.stack_alloc(152, 8)
+    let mut ok = tls_transcript_reserve(a.stream, s.used + 520)
+        && (!modern || tls_verify_context(a.stream, s.role != 0, context))
+    if ok {
+        let width = tls_signature(io, scheme, scalar,
+            if modern { context } else { s.transcript },
+            if modern { 98 + digest_size(s.suite) } else { s.used },
+            s.transcript + s.used + 8)
+        ok = width != 0 && tls_emit(io, 15, modern, width + 4)
+    }
+    ok
+}
+
+@private_kernel
+fn tls_present(io: u64, chain: u64, scheme: u64, scalar: u64) -> bool noalloc {
+    tls_certificate(io, chain) && (scheme == 0 || tls_prove(io, scheme, scalar))
 }

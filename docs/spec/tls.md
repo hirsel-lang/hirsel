@@ -4,7 +4,7 @@
 
 | Operation | Wire specification |
 | --- | --- |
-| Stream handshake, records and alerts | TLS 1.3, [RFC 8446 §§4–7](https://www.rfc-editor.org/rfc/rfc8446#section-4). The client also accepts TLS 1.2, [RFC 5246 §§5–8](https://www.rfc-editor.org/rfc/rfc5246#section-5). TLS-1 and TLS-9 define the endpoint roles. |
+| Stream handshake, records and alerts | TLS 1.3, [RFC 8446 §§4–7](https://www.rfc-editor.org/rfc/rfc8446#section-4). Both roles support TLS 1.2, [RFC 5246 §§5–8](https://www.rfc-editor.org/rfc/rfc5246#section-5). TLS-1 and TLS-9 define the endpoint roles. |
 | Name, application protocol and channel binding | SNI [RFC 6066 §3](https://www.rfc-editor.org/rfc/rfc6066#section-3), ALPN [RFC 7301 §3](https://www.rfc-editor.org/rfc/rfc7301#section-3) and `tls-server-end-point` [RFC 5929 §4.1](https://www.rfc-editor.org/rfc/rfc5929#section-4.1). |
 | Password authentication | SCRAM exchange, channel binding and grammar [RFC 5802 §§3, 5–7](https://www.rfc-editor.org/rfc/rfc5802#section-3), SHA-256 [RFC 7677 §3](https://www.rfc-editor.org/rfc/rfc7677#section-3) and SASLprep [RFC 4013 §2](https://www.rfc-editor.org/rfc/rfc4013#section-2). TLS-6 specifies the accepted PostgreSQL profile. |
 | Secret MAC, derivation and encryption | HMAC (RFC 2104 §2), JWS HMAC (RFC 7518 §3.2), HKDF (RFC 5869 §2), Argon2id (RFC 9106 §3), ChaCha20-Poly1305 (RFC 8439 §2.8) and AES-GCM (NIST SP 800-38D §§5–8, 2007 edition). |
@@ -36,7 +36,7 @@ These are the defaults for the profile. TLS-7 gives the endpoint override syntax
 | SFrame import base-key length limit | 64 bytes |
 | SFrame KID block bit limit | 16 |
 | SFrame ratchet step limit per call | 65,536 |
-| Server certificate chain entry limit | 8 entries |
+| Certificate chain depth, including the leaf | 8 entries by default, configurable from 1 to 16 |
 
 The native host resolves the three `host.tls` settings once at a run's first TLS use, not when the run opens. A run that never uses TLS does not read them. A malformed value refuses that first open as `Tls(Settings(...))` naming the setting, before any TLS bytes are sent.
 
@@ -71,6 +71,40 @@ pub fn connect(n: Net, take s: Socket, name: String, trust: Trust, alpn: List[St
 ```
 
 `tls.connect` consumes `s` and performs a TLS 1.2 or 1.3 client handshake on it.
+
+**Handshake settings.** The profiled operations take the following arguments after
+`alpn` and before `until`. The unprofiled operations use the defaults.
+
+| Operation | Arguments in order |
+|---|---|
+| `connect_profiled` | `profile, depth` |
+| `connect_presenting_profiled` | `profile, minimum, request, depth` |
+| `accept_profiled` | `profile, minimum, depth` |
+| `accept_verified_profiled` | `profile, minimum, request, depth` |
+
+`profile` is a `tls.TlsProfile`. With `PublicWeb1`, a plain client offers both versions.
+For a presenting client or a server, `tls.MinimumVersion` defaults to `Tls13Only`.
+`AllowTls12` permits TLS 1.2 when TLS 1.3 is unavailable. The two Bridge profiles
+require TLS 1.3. `tls.CertificateRequest` defaults to `RequireCertificate`.
+`AllowMissing` permits an absent request at the client or an empty certificate list at
+the server. Neither setting relaxes verification of a certificate that arrives.
+
+`depth: u8` counts all entries of each local and received list, including the leaf
+and any transmitted root. Trust anchors loaded separately do not count. The provider
+has room for the leaf and 15 other certificates. A Certificate body is at most
+65,535 bytes. Local chains must fit the TLS 1.3 encoding even when offering both
+versions. A received list over either bound fails with `Tls(Certificate(Invalid))`.
+The provider’s path builder checks at most 32 candidate issuers including trust
+anchors for a server chain. Apple system trust evaluates the bounded list with
+network fetches disabled. For an ordered client chain it checks each link once and at most
+32 candidate anchors. Exhaustion without a verified path fails the handshake.
+
+An unsupported setting, including a depth outside 1 through 16 or `AllowTls12` with
+a Bridge profile, gives `Tls(UnsupportedProfile)`. Served and simulated providers
+support the default settings only. On success `tls.PeerEvidence.client_certificate`
+says whether the client sent a certificate, in either role. The client always
+receives the verified server digest. An anonymous client gives the server
+`NoClientCertificate`, `peer: None` and no verified name.
 
 - **Verification name.** `name` is the verification name and also the SNI name. It is a
   DNS name or an IP address literal. A DNS name has 1 to 253 bytes of ASCII labels and is
@@ -109,7 +143,7 @@ pub fn connect(n: Net, take s: Socket, name: String, trust: Trust, alpn: List[St
 - **Peer.** `Handshake.peer` is the observed leaf certificate digest: SHA-256 over
   the DER, split into four big-endian `u64` words. The chain itself is never returned.
 - **Resumption.** The OS provider may resume TLS 1.3 using an in-memory ticket from this
-  run for the same verification name, trust configuration, profile, TLS depth and ordered ALPN offer.
+  run for the same verification name, trust configuration, profile, certificate depth, TLS nesting depth and ordered ALPN offer.
   A run shares one [`host.tls.ticket_cache`](../operator-settings.md#host-tls-ticket-cache)
   byte reservation among its units. Retaining a custom trust bundle, client
   configuration or unused ticket charges the reservation before insertion. Taking a
@@ -258,25 +292,23 @@ handshake as they do for `connect_presenting`.
   `ed25519`, `ecdsa_secp256r1_sha256` or RSA-PSS-RSAE with SHA-512, SHA-384 or SHA-256,
   selected in provider preference order from the `signature_algorithms` of the server's
   CertificateRequest (RFC 8446 §4.3.2).
-- **Version.** Only TLS 1.3 is offered. TLS 1.2 sends the client's certificate in
-  cleartext and signs RSA with PKCS#1 v1.5, and TLS 1.3 does neither. Its client
-  CertificateVerify is signed over a context string of its own (RFC 8446 §4.4.3), so a
-  signature made here is never a server's. A server that answers a TLS 1.3 offer with
-  `protocol_version` gives `Tls(Protocol(70))`.
-- **Resumption.** The handshake offers no ticket and stores none. Every handshake is full
-  and signs with `key`, so the ticket cache never holds a session that stands for a
-  credential, and a ticket from `tls.connect` never carries one. Early data is disabled.
-- **The server's request.** The client holds one credential and presents it or fails. It
-  does not read the request's `certificate_authorities` or `oid_filters` to choose, since
-  it has nothing to choose among; the server's verifier judges what it receives.
-  - A server that sends no CertificateRequest gives `Tls(Unrequested)`. The client
-    verifies the server as `connect` does, then makes one nonblocking attempt to send
-    `close_notify` and closes. No application plaintext is sent or delivered. A credential
-    is never dropped in silence.
-  - A request whose `signature_algorithms` holds no scheme `key` signs gives
-    `Tls(Protocol(0))`, with the same closure. No certificate is sent.
+- **Version.** A presenting client defaults to TLS 1.3. **TLS 1.2 exposes the
+  client's certificate to anyone watching the network.** Both roles require
+  forward-secret ECDHE, AEAD and the extended master secret (RFC 7627). In TLS 1.2
+  CertificateVerify signs all handshake messages with their headers from ClientHello
+  through ClientKeyExchange (RFC 5246 §7.4.8). In TLS 1.3 it signs the client context
+  and transcript hash (RFC 8446 §4.4.3).
+- **Resumption.** A presenting client offers and stores no tickets, even with
+  `AllowMissing`. Early data is disabled.
+- **The server's request.** The client holds one credential. It chooses no alternative
+  from `certificate_authorities` or `oid_filters`. If the server requests a certificate,
+  the client sends the chain and proof. No compatible signature scheme gives
+  `Tls(Protocol(0))`. With no request the client verifies the server and, by default,
+  attempts `close_notify` and closes with `Tls(Unrequested)` before application data.
+  With `AllowMissing` it completes the handshake without using the signing key for a
+  proof and reports `client_certificate: false`.
 - **The server's verdict.** A TLS 1.3 client sends its Finished before the server has read
-  its certificate. So success means the credential was presented, not that it was accepted.
+  its certificate. The presentation bit records transmission. Acceptance may still fail.
   A server that refuses it sends a fatal alert, and the first receive on the stream gives
   `Tls(Protocol(d))` with its code: `certificate_required` (116), `unknown_ca` (48),
   `certificate_expired` (45), `access_denied` (49) or `bad_certificate` (42) from
@@ -291,8 +323,8 @@ These checks run in order before issue, after `connect`'s five or `connect_over`
 Each closes the socket and has no other host effect:
 
 6. No `mtls_client_id` pattern of `key` covers `name`: `Denied`.
-7. `chain` breaks the limits of `tls.accept`'s check 2, including the server certificate
-   chain entry limit and the 65,535-byte Certificate message that `accept_verified` reads:
+7. `chain` breaks the limits of `tls.accept`'s check 2, including the chosen
+   chain depth and the 65,535-byte Certificate message that `accept_verified` reads:
    `Tls(Chain)`.
 
 These results join the tables of `connect` and `connect_over`:
@@ -300,7 +332,7 @@ These results join the tables of `connect` and `connect_over`:
 | case | result |
 |---|---|
 | `key` is not PKCS#8 of a supported kind, its public key is not the leaf's, the leaf does not parse, or an RSA signature fails its check | `Tls(Key)`, before the provider sends any byte |
-| the server sent no CertificateRequest | `Tls(Unrequested)` |
+| the server sent no CertificateRequest and the client requires one | `Tls(Unrequested)` |
 | the server's request names no signature scheme `key` signs | `Tls(Protocol(0))` |
 
 **The use.** `mtls_client_id(<patterns>)` permits `tls.connect_presenting` and
@@ -322,9 +354,10 @@ the key's owner to every server its `Net` reaches that trusts the same issuer.
   `sign(<alg>)`. A key that is both `tls_serve` and `mtls_client_id` is one identity on
   both sides of a connection. No derivation gives a child the use, and `sign_key` and
   `sign_key_from_seed` make no key with it.
-- The holder obtains signatures only over RFC 8446 §4.4.3's client CertificateVerify
-  content, which binds the provider's random and key share and the server's messages. It
-  cannot choose a message. For an RSA key the use adds PSS signatures over that content,
+- The holder obtains client CertificateVerify signatures only over the TLS 1.3
+  client context and transcript hash or the TLS 1.2 handshake transcript through
+  ClientKeyExchange. Both bind the provider's random and key share and the server's
+  messages. The holder cannot choose an arbitrary message. For an RSA key the use adds PSS signatures over that content,
   which `sign(rs256)` cannot make.
 - The `Tls(Key)` verdict and the CertificateVerify sent to the server join TLS-5's list of
   the values computed from a secret's bytes. `Tls(Key)` can reveal whether the supplied
@@ -582,7 +615,7 @@ most once:
 | `tls_send(<patterns>)` | `tls.send_secret` and `secret.scram_sha256` on a stream whose verified name one of the comma-separated TLS-3 patterns covers |
 | `tls_ticket` | Protects TLS 1.3 tickets with one opaque 32-byte fleet key. This use is exclusive. |
 | `tls_psk(sha256)`, `tls_psk(sha384)` | TLS-8 PSK extraction with the named hash, as an exclusive use |
-| `tls_serve` | `tls.accept`, `tls.accept_verified`, and `secret.sign_tls_server_verify` with the secret as the server's private key ([TLS-9](#tls-9-server-handshake)) |
+| `tls_serve` | `tls.accept`, `tls.accept_verified`, their profiled forms, and `secret.sign_tls_server_verify` with the secret as the server's private key ([TLS-9](#tls-9-server-handshake)) |
 | `mac` | the MAC signing and verification sinks below |
 | `verify` | the MAC verification sinks below |
 | `kdf` | `secret.derive_hmac_sha256`, `secret.derive_hkdf_sha256` and `secret.derive_argon2id` with the secret as parent (the derivation sinks, below) |
@@ -598,7 +631,7 @@ most once:
 | `traffic_import(<dir>)` | `schedule.import_traffic`, with the secret as a TLS 1.3 or QUIC traffic secret, making a schedule of direction `<dir>` (TLS-8) |
 | `quic_early_import(<dir>)` | `tls.quic_early_keys`, with the secret as a QUIC 0-RTT client early traffic secret, making a single-direction `Application` schedule of direction `<dir>`, `send` or `receive` (TLS-8) |
 | `sframe_import(<dir>)` | `schedule.import_sframe`, with the secret as an RFC 9605 base key. `<dir>` is `receive`, or `send,<kid>,<bits>`, which names the KIDs the holder may seal (TLS-8, SFrame schedules) |
-| `mtls_client_id(<patterns>)` | `tls.connect_presenting` or `tls.connect_over_presenting` with the secret as the client's private key, to a server one of the patterns covers ([TLS-1](#tls-1-client-handshake), client certificates) |
+| `mtls_client_id(<patterns>)` | `tls.connect_presenting`, `tls.connect_presenting_profiled` or `tls.connect_over_presenting` with the secret as the client's private key, to a server one of the patterns covers ([TLS-1](#tls-1-client-handshake), client certificates) |
 | `store_restore` | `hse1.open` and `hse1.recipient` with the secret as the ML-KEM-1024 key of one recipient of a sealed object ([HSE1](core-crypto.md#hse1-sealed-objects)). This use is exclusive. |
 
 Two more uses, `stdout_plain` and `host_stdin(<role>)`, give the bytes away in plaintext. Only
@@ -2946,9 +2979,12 @@ name the program chooses whether to decline or to serve a default certificate.
   entry's index in `alpn` (RFC 7301 §3.2). Two nonempty lists with no overlap
   produce the `no_application_protocol` alert. If either list is empty the
   result is `None`.
-- **Version and features.** Only TLS 1.3 is offered. A client that offers only TLS 1.2
-  passes `hello` and then fails `accept` with `Tls(Protocol(0))`, after the
-  `protocol_version` alert. `tls.accept_with_tickets` takes the same arguments
+- **Version and features.** The server prefers TLS 1.3. By default a TLS 1.2-only
+  ClientHello passes `hello` and fails acceptance with `Tls(Protocol(0))` after
+  `protocol_version`. With `AllowTls12` the server may select TLS 1.2 under TLS-1's
+  suite and extended master secret requirements. Its ServerHello carries the
+  RFC 8446 §4.1.3 downgrade marker. It permits no renegotiation. Client certificates
+  are visible on the network in TLS 1.2. `tls.accept_with_tickets` takes the same arguments
   as `accept` plus a full `List[tls.TicketKey]` before the deadline. Each row
   holds an opaque `tls_ticket` Secret and its issuance time in Unix milliseconds.
   The server issues stateless tickets with the newest key aged less than 12 hours.
@@ -2959,7 +2995,7 @@ name the program chooses whether to decline or to serve a default certificate.
   snapshot, ordinary `accept`, and `accept_verified` issue no tickets.
   Key logging, stateful session storage and early data (0-RTT) are disabled. Once both
   Finished messages are through, the traffic secrets pass from the handshake to the
-  provider's own TLS 1.3 records, the same records `tls.connect` uses (TLS-2): they
+  provider's own TLS records, the same records `tls.connect` uses (TLS-2): they
   seal into the session's committed-ciphertext slot and send it zero-copy where the
   socket's ring does, and no secret reaches the program or any other process. A server's records pace a new
   connection: the first 64 KiB of application bytes go in records whose wire
@@ -2974,8 +3010,8 @@ Checks before issue. Each sends one nonblocking fatal `internal_error` alert (80
 the connection, and has no other host effect:
 
 1. `key`'s policy does not hold `tls_serve`: `Denied`.
-2. `Tls(Chain)` if `chain` is empty, exceeds the server certificate chain entry
-   limit, or contains an entry other than exactly one DER X.509 `Certificate`
+2. `Tls(Chain)` if `chain` is empty, exceeds the configured certificate chain
+   depth, or contains an entry other than exactly one DER X.509 `Certificate`
    (RFC 5280 §4.1) with no trailing bytes. The same refusal applies when
    `4 + Σ(5 + DER length)` exceeds 65,535 bytes, the largest RFC 8446 §4.4.2
    Certificate message body that `tls.connect` reads. The check
@@ -3011,8 +3047,8 @@ indeterminate key match also gives `Tls(Key)`. A host randomness failure during
 loading or signing ends the run under TLS-8. The parsed key is released on
 success, failure or abort, or, for a provider cache, with its designation.
 There is no erasure guarantee for library-owned parsed keys or stack temporaries.
-`tls_serve` exposes only the handshake outcome to the program and the
-CertificateVerify to the peer. TLS-5 governs rendering and diagnostics.
+`tls_serve` exposes only the handshake outcome to the program. The peer sees the
+TLS 1.3 CertificateVerify or the TLS 1.2 ServerKeyExchange signature. TLS-5 governs rendering and diagnostics.
 
 **Server halves.** `accept` binds no verified name to its stream. On its
 write half `send_secret`, `scram_sha256` and `scram_final_len` give `Denied` before
@@ -3066,12 +3102,12 @@ and 3. Each refuses as `accept`'s checks do:
 4. An `Expected` name fails TLS-1's verification-name parser, including an empty
    name or a wildcard: `Tls(Name)`.
 
-**The handshake.** The server sends a CertificateRequest (RFC 8446 §4.3.2) listing the
+**The handshake.** The server sends a CertificateRequest (RFC 8446 §4.3.2 or RFC 5246 §7.4.4) listing the
 signature schemes the provider verifies. It sends no `certificate_authorities` extension,
 so the handshake does not tell an unauthenticated client which authorities the run
 trusts. A client that holds several certificates chooses by configuration. The client must
 answer with a Certificate message of at most 65,535 bytes, the bound `tls.connect` reads,
-and a CertificateVerify that proves possession of the leaf's key. The provider then checks,
+and, for a nonempty list, a CertificateVerify that proves possession of the leaf's key. The provider then checks,
 in this order:
 
 - **Chain.** The leaf chains to a certificate of `roots` through the certificates the
@@ -3088,18 +3124,20 @@ in this order:
 - **Coverage.** Some `TlsClient` rule of `n` must cover the name together with the socket's
   local port and the digest of `roots`, all in the same rule.
 
-Verification cannot be turned off, and there is no mode that requests a certificate and
-proceeds without one. A server that takes both kinds of client decides from `server_name(h)`
-or the listener's port whether to call `accept` or `accept_verified`. The server issues no
-tickets, so every connection verifies a certificate. It never requests one after the
-handshake (RFC 8446 §4.6.2).
+`RequireCertificate` refuses an empty list. With `AllowMissing` only a well-formed
+empty list permits anonymous completion. The client still sends Finished. A missing
+message, an invalid chain or a failed CertificateVerify fails the handshake. No
+client name or digest is bound on anonymous completion, so secret delivery and
+SCRAM remain denied. A server asking for a certificate never accepts or issues
+tickets in either mode and never requests a certificate after the handshake.
+Ticketed acceptance always reports an anonymous client, including on resumption.
 
 A failure sends a fatal alert chosen under RFC 8446 §6.2 and adds these results to
 `accept`'s table:
 
 | case | result |
 |---|---|
-| the client sent no certificate | `Tls(Certificate(Absent))`, after `certificate_required` |
+| an empty client list under `RequireCertificate` | `Tls(Certificate(Absent))`, after `certificate_required` in TLS 1.3 or `handshake_failure` in TLS 1.2 |
 | the chain does not reach a certificate of `roots` | `Tls(Certificate(UnknownIssuer))` |
 | the leaf or chain is outside its validity at the provider's time | `Tls(Certificate(Expired))` or `Tls(Certificate(NotYetValid))` |
 | a malformed or unacceptable certificate, a bad signature, a disallowed key usage, a bad CertificateVerify or a Certificate message over the bound | `Tls(Certificate(Invalid))` |
@@ -3110,7 +3148,7 @@ refused client learns of the refusal at its first receive. No application plaint
 read from or sent to a client before the certificate checks, CertificateVerify and
 Finished succeed. One per-handshake proof supplies the name and leaf digest to the
 result. The profiled entry point takes the same selector and reports the negotiated
-profile with the verified client's evidence.
+profile and the client's certificate state. TLS 1.2 verifies the client before sending the server Finished.
 
 **The result.** `Handshake.protocol` is the chosen index into `alpn`, as `accept`'s
 `Option[u64]` is. `Handshake.peer` is the SHA-256 of the client's leaf, as in TLS-1. The
@@ -3145,7 +3183,10 @@ certificate. URI and e-mail names, SPIFFE IDs and revocation lists have no core 
 The client side is `tls.connect_presenting` ([TLS-1](#tls-1-client-handshake), client
 certificates).
 
-**Recording, provider and scripted provider.** `accept_verified` is `TLS_ACCEPT` (tag 175).
+**Recording, provider and scripted provider.** Nondefault settings require a live provider.
+The default request policy fixes the presentation bit on success, so no additional
+receipt byte is needed. A resumed result cannot stand for a client certificate.
+`accept_verified` is `TLS_ACCEPT` (tag 175).
 The native `hirsel_core_tls_accept_verified_v2` entry takes the identity mode and
 text carrier after `roots`. The issue records the roots' SHA-256 and, for
 `Expected`, the canonical expected name. A successful delivery records the selected
@@ -3175,9 +3216,10 @@ its own key. So a program that mints its server identity calls
 narrows the key to `tls_serve`, and drops the key that can still sign (TLS-8). For Ed25519
 and P-256 a `sign(<alg>)` holder can already make every signature a TLS 1.3 server makes.
 For RSA it cannot, because `sign(rs256)` is PKCS#1 v1.5 and TLS 1.3 signs with PSS; there
-the pairing adds PSS signatures over the content below and nothing else. In each case a
-`tls_serve` holder obtains signatures only over RFC 8446 §4.4.3's server
-CertificateVerify content; it cannot sign arbitrary messages.
+the pairing adds PSS signatures over the protocol inputs. A `tls_serve` holder can
+sign the TLS 1.3 server CertificateVerify content (RFC 8446 §4.4.3) and, when TLS 1.2
+is enabled, the client and server randoms followed by the ephemeral ECDHE parameters
+(RFC 8422 §5.4). The provider constructs these inputs.
 
 **Server CertificateVerify for QUIC (`secret.sign_tls_server_verify`).**
 
@@ -3380,12 +3422,12 @@ CA signs each client leaf.
   `tls.connect` to an `accept_verified` server gives the server `Certificate(Absent)` and
   the client alert 116. *Oracle:* TLS-1's result tables and RFC 8446 §6.2's alert code.
   No test checks that a chain whose leaf holds another key gives `Tls(Key)`.
-- **`client_certificate_is_never_cleartext`.** It catches a presenting client that accepts
-  TLS 1.2, where the certificate crosses the wire unencrypted, or that offers a ticket. In
-  `tls_live.c`, a TLS 1.2 server gives a presenting client `Tls(Protocol(70))`. In
-  `tls_tickets.c`, a presenting client connects to a name for which a ticket is cached, and
-  the OpenSSL server finds no `pre_shared_key` in its ClientHello. *Oracle:* the OpenSSL
-  servers. No test reads `supported_versions` from the ClientHello.
+- **`client_certificate_policy`.** The OpenSSL peers of `tls_live.c` check the TLS 1.3
+  default and explicit TLS 1.2, the certificate sent in each direction, a missing
+  request, an empty reply, a wrong signing key, an untrusted leaf and two certificates
+  at depth one. The success cases exchange application bytes. `tls_tickets.c` checks
+  that an existing ticket cannot replace a presentation and that resumed anonymous
+  clients remain anonymous.
 - **`mtls_client_id` patterns.** A bare use must not authorize every server, and `narrow`
   and `unwrap` must not widen. By TLS-3's intersection rules, `mtls_client_id` and
   `mtls_client_id(*)` are `Invalid`; `mtls_client_id(*.a.test)` narrowed by

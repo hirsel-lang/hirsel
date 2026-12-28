@@ -1193,18 +1193,18 @@ uses the ordinary outcome status.
 system PEM roots and ignores roots*. Trust 1 uses only the supplied PEM
 and checks its SHA-256 pin. Selection is the one-based index in the
 caller's ALPN list, or zero for no protocol. Profile 0 leaves the receipt
-zero. Profiles 0x100 (PublicWeb1), 0x101 (BridgeHybrid1) and 0x102
-(BridgeMlKem1024) write
-`version | group << 16 | cipher << 32 | auth << 48 | resumed << 56`
+zero. Profiled calls write
+`version | group << 16 | cipher << 32 | auth << 48 | resumed << 56 | client_certificate << 58`
 in word 9 on connect or word 8 on accept. Auth is 1 for System, 2 for
-Roots and 3 for the server. Client words 10 through 13 hold the four
-big-endian words of the SHA-256 digest of the leaf DER. Net errors use
+Roots and 3 when the server has no client certificate. Client words 10
+through 13 or verified server words 13 through 16 hold the four big-endian
+words of the SHA-256 digest of the peer leaf DER when present. Net errors use
 `Outcome.error`, with TLS encoded as `9 | ((failure | detail << 8) << 32)`.
 
 Connect consumes an outbound socket. Hello consumes an accepted TCP
 socket. Both views write borrowed descriptors valid until accept consumes
 the Hello or `hostfile_drop` declines it. Split the successful socket to
-use ordinary plaintext receive and send operations. Only a client with a
+use ordinary plaintext receive and send operations. Only a stream with a
 verified name can send secrets. The registry retains the TLS session
 through split and join and wipes it on final drop.
 
@@ -1226,7 +1226,7 @@ ticket fails the handshake. The server never advertises or accepts early data.
 A live client that presents no certificate keeps the TLS 1.3 tickets it
 receives and offers the newest usable one on a later connect. A ticket is used
 once. It serves only a connect with the same verified name, trust source, exact
-root bundle, profile, TLS depth and ordered ALPN offer. The address and port do not matter.
+root bundle, profile, certificate depth, TLS nesting depth and ordered ALPN offer. The address and port do not matter.
 It expires with its lifetime, after seven days or with the first certificate
 of the verified chain to end. Every offer asks for ephemeral key agreement and
 none carries early data. A server that declines the ticket gets a full
@@ -1240,11 +1240,19 @@ sending. A ticket that does not fit after expired ones are dropped is discarded
 and counted. With `HIRSEL_XSTATS` set, the end of a run that opened the cache
 prints `tls_cache_refused=N` to standard error. Tickets never enter a recording.
 
-The live implementation speaks TLS 1.3. A public client that presents no
-certificate also accepts TLS 1.2 from a server without TLS 1.3: ECDHE with
-AES-GCM or ChaCha20-Poly1305, extended master secret required, full
-handshakes only, no renegotiation, and the RFC 8446 downgrade sentinel
-refused. Bridge profiles, presenting clients and every server stay on TLS 1.3.
+Public handshakes prefer TLS 1.3. Plain clients also offer TLS 1.2.
+Presenting clients and servers allow TLS 1.2 only by explicit choice.
+TLS 1.2 requires ECDHE with AES-GCM or ChaCha20-Poly1305 and extended
+master secret. It uses full handshakes, refuses renegotiation and signs
+the transcript through ClientKeyExchange. Its client certificate is public
+on the wire. Bridge profiles always require TLS 1.3.
+
+The request profile word is zero for unprofiled calls. Otherwise it is
+`128 + 16 * depth + profile` with bit 2 for AllowTls12 and bit 3 for
+AllowMissing. The profile ordinal is 0, 1 or 2. Depth counts the leaf
+and up to 15 more certificates per chain, default 8. Receipt bit 58
+indicates a client certificate in either role. Calls with a client
+credential or a certificate request never resume.
 
 Public clients advertise X25519, P-256
 and P-384, send an X25519 share first and accept one HelloRetryRequest
@@ -1262,7 +1270,7 @@ bits. Leaf-first DER chains may also carry RSA PKCS#1 v1.5 signatures and
 pair any of the three hashes with either curve. Servers and presenting
 clients sign with P-256, Ed25519 or 2048 to 4096-bit RSA keys. Unsupported certificate
 algorithms and unhandled critical extensions fail verification. A presenting
-client must receive a CertificateRequest.
+client requires a CertificateRequest unless AllowMissing permits an unused credential.
 
 On Linux, `Trust.System` reads `/etc/ssl/certs/ca-certificates.crt`. A set
 `SSL_CERT_FILE` replaces that path. An empty or unreadable value supplies no
@@ -1275,16 +1283,17 @@ performs a full handshake so changes to trust settings take effect immediately.
 There is no fallback to a file. `Trust.Roots(b)` uses only the PEM certificates in
 `b` on both platforms.
 
-`accept_verified` requires a client certificate. Identity 0 takes the
+`accept_verified` asks for a client certificate. AllowMissing permits only
+a well-formed empty list to finish anonymously, with no bound name. Identity 0 takes the
 leaf's only DNS or IP name and identity 1 requires `name`. The Net must
-grant `TlsServerClientAuth` for the listener's local port, the exact root
+grant `TlsClient` for the listener's local port, the exact root
 bundle and the certified name. An ungranted port or bundle returns Denied,
 empty roots return MissingTrustRoots, and an invalid expected name returns
 InvalidServerName. The client then receives `internal_error`. The chain is
 checked before the name, and the name before the grant. A refused client
 receives `certificate_required`, `unknown_ca`, `bad_certificate`,
 `certificate_unknown`, `access_denied` or `decrypt_error`. The peer words
-hold the leaf's SHA-256 only on success. An extended key usage on the client's
+hold a digest only for a verified client. An extended key usage on the client's
 root must include `clientAuth`.
 
 On served Net this mode issues Verify (internal op 28). The Net must come from
@@ -1294,7 +1303,8 @@ through 4 are the chain, ALPN, roots and expected name. The provider fills the
 ten receipt bytes when word 6 is nonzero, then the client's name, and replies
 Secured. The name must be canonical, covered by one rule and equal to any
 expected name. A bad name fails the provider and gives the program Reset. A
-bad receipt gives UnsupportedProfile.
+bad receipt gives UnsupportedProfile. Served handshakes reject nondefault
+settings and refuse resumption on a request or presentation.
 
 SCRAM on a verified stream, live or served, checks the secret's `tls_send`
 patterns against the client's name. A `p=` header gives Binding, since a server

@@ -612,7 +612,7 @@ static void client(Word ctx, uint16_t port, Word group) {
     assert(ok(r) == socket && r.written == 2);
     if (scenario != SIGNED) assert(req[10] ==
            (scenario == ED25519 ? UINT64_C(0xb7ad36d7547bea23) : UINT64_C(0x8b3111cfc81c633c)));
-    if (scenario >= PRESENT) assert(((req[9] >> 16) & 0xffff) == group);
+    if (scenario >= PRESENT) assert(((req[9] >> 16) & 0xffff) == group && (req[9] >> 58) == 1);
     else assert(req[9] == receipt(profile(scenario), 2));
     Outcome halves = stay_split(ctx, r.value);
     named(ctx, halves.written, "alpha.test");
@@ -670,15 +670,16 @@ static void openssl_peer(Word ctx, int test, Word group, char **args) {
 
 // `error` is the expected refusal, or zero. Otherwise `suite` and `group` name
 // the session and `limit` is the largest write its record slot can hold.
-static void legacy_peer(Word ctx, char **args, int presenting, Word error, Word suite, Word group, Word limit) {
+static void handshake_peer(Word ctx, char **args, Word policy, Word error, Word suite, Word group, Word limit) {
     int status;
     uint16_t port;
     pid_t pid = start_peer(args, &port);
     Word socket = ok(hirsel_core_host_connect(ctx, 2, 0,0,0x7f000001, port, 0,0,0,0));
     Buffer name = text("alpha.test"), h2 = text("h2"), http = text("http/1.1");
     Buffer *items[] = {&h2, &http}, list = {items, 2, 0};
+    int presenting = policy != 0;
     Word key = presenting ? seal(ctx, private_key, "mtls_client_id(alpha.test)") : 0;
-    Word req[] = {socket, (Word)&name, 0, 0, (Word)&list, 0,0,0, 0x100, 0,0,0,0,0, (Word)&chain, key};
+    Word req[] = {socket, (Word)&name, 0, 0, (Word)&list, 0,0,0, policy ? policy : 0x100, 0,0,0,0,0, (Word)&chain, key};
     Outcome r = hirsel_core_host_io(ctx, 220, 2, req, presenting, 0);
     if (presenting) hirsel_core_secret_drop(ctx, key);
     if (error) {
@@ -686,7 +687,9 @@ static void legacy_peer(Word ctx, char **args, int presenting, Word error, Word 
         assert(r.error == error && !r.value && !req[9]);
     } else {
         assert(ok(r) == socket && r.written == 2);
-        assert(req[9] == (0x303 | group << 16 | suite << 32 | (Word)1 << 48));
+        Word sent = presenting && strcmp(args[8], "no-request");
+        Word version = suite == 0x1302 ? 0x304 : 0x303;
+        assert(req[9] == (version | group << 16 | suite << 32 | (Word)1 << 48 | sent << 58));
         Outcome halves = hirsel_core_net_split(ctx, r.value, 0);
         send_text(ctx, halves.written, "ping");
         if (limit) shared_reply(ctx, ok(halves), halves.written, limit);
@@ -722,32 +725,54 @@ static void check_legacy(Word ctx) {
         args[1] = suites[row].name;
         args[2] = public_groups[i / 6].name;
         memcpy(args + 3, leaves[(row / 2 + i / 6) % 3][row & 1], 2 * sizeof *args);
-        legacy_peer(ctx, args, 0, 0, suites[row].suite, public_groups[i / 6].id, suites[row].limit);
+        handshake_peer(ctx, args, 0, 0, suites[row].suite, public_groups[i / 6].id, suites[row].limit);
     }
     args[2] = "X25519";
+    for (int legacy = 0; legacy <= 1; legacy++) {
+        args[1] = legacy ? suites[0].name : "TLS_AES_256_GCM_SHA384";
+        memcpy(args + 3, leaves[0][0], 2 * sizeof *args);
+        Word suite = legacy ? suites[0].suite : 0x1302;
+        Word limit = legacy ? suites[0].limit : 262186;
+        args[8] = "mutual";
+        handshake_peer(ctx, args, 0x104, 0, suite, 29, limit);
+        args[8] = "no-request";
+        handshake_peer(ctx, args, 0x10c, 0, suite, 29, limit);
+        args[8] = "no-request-strict";
+        handshake_peer(ctx, args, 0x104, TLS(10), 0, 0, 0);
+        args[8] = "leaf";
+        handshake_peer(ctx, args, 0x10c, TLS(4), 0, 0, 0);
+        args[8] = "untrusted";
+        assert(!setenv("SSL_CERT_FILE", "server/ca.pem", 1));
+        handshake_peer(ctx, args, 0x10c, TLS(0), 0, 0, 0);
+        assert(!setenv("SSL_CERT_FILE", "signature-ca.pem", 1));
+        args[8] = "depth";
+        handshake_peer(ctx, args, 0x9c, TLS(1024), 0, 0, 0);
+        args[8] = "intermediate";
+        handshake_peer(ctx, args, 0xac, 0, suite, 29, limit);
+    }
     for (int rsa = 0; rsa < 2; rsa++) {
         args[1] = suites[rsa].name;
         memcpy(args + 3, leaves[0][rsa], 2 * sizeof *args);
         static char *faults[] = {"leaf", "downgrade", "ordinary"};
         for (int i = 0; i < 3; i++) {
             args[8] = faults[i];
-            legacy_peer(ctx, args, 0, TLS(4), 0, 0, 0);
+            handshake_peer(ctx, args, 0, TLS(4), 0, 0, 0);
         }
         args[8] = "chain";
-        legacy_peer(ctx, args, 0, TLS(1024), 0, 0, 0);
+        handshake_peer(ctx, args, 0, TLS(1024), 0, 0, 0);
         args[8] = "presenting";
-        legacy_peer(ctx, args, 1, TLS(4 | 70<<8), 0, 0, 0);
+        handshake_peer(ctx, args, 0x100, TLS(4 | 70<<8), 0, 0, 0);
         args[8] = "renegotiate";
-        legacy_peer(ctx, args, 0, 0, suites[rsa].suite, 29, 0);
+        handshake_peer(ctx, args, 0, 0, suites[rsa].suite, 29, 0);
         args[1] = rsa ? "ECDHE-RSA-AES128-SHA256" : "ECDHE-ECDSA-AES128-SHA256";
         args[8] = "cbc";
-        legacy_peer(ctx, args, 0, TLS(4 | 40<<8), 0, 0, 0);
+        handshake_peer(ctx, args, 0, TLS(4 | 40<<8), 0, 0, 0);
     }
     memcpy(args + 3, leaves[0][0], 2 * sizeof *args);
     for (int i = 0; i < 4; i++) {
         args[1] = i < 2 ? suites[0].name : "TLS_AES_128_GCM_SHA256";
         args[8] = i & 1 ? "group" : "suite";
-        legacy_peer(ctx, args, 0, TLS(4), 0, 0, 0);
+        handshake_peer(ctx, args, 0, TLS(4), 0, 0, 0);
     }
     assert(!unlink("signature-ca.pem"));
 }
@@ -809,6 +834,9 @@ static void check_signatures(Word ctx) {
         bad_peer = paths[i].error;
         openssl_peer(ctx, bad_peer ? BAD_PEER : SIGNED, 29, path_args);
     }
+    path_args[1] = "TLS_AES_256_GCM_SHA384";
+    path_args[8] = "path-nine";
+    handshake_peer(ctx, path_args, 0x110, 0, 0x1302, 29, 262186);
     memcpy(args + 5, issuers[0], sizeof *issuers);
     args[8] = "untrusted";
     char *others[] = {"server/ca.pem", "", NULL};
@@ -822,7 +850,17 @@ static void check_signatures(Word ctx) {
 // tls.accept_verified. The rule covers beta.test and 192.0.2.7 under
 // server/client-ca.pem. Names and digests come from the fixtures.
 enum { WHOLE, ADDRESS_ONLY, OTHER_PORT, PROVIDED, USAGE };
-enum { DIRECT, NONE, OPENSSL, FORGED };
+enum {
+    DIRECT, NONE, OPENSSL, FORGED, NO_CERT, UNTRUSTED_CLIENT, TOO_DEEP,
+    LEGACY, FORGED12, EMPTY12, UNTRUSTED12, TOO_DEEP12, REQUIRED12, NO_EMS, DEFAULT_MIN
+};
+static const struct { const char *mode; Word policy; } peers[] = {
+    [OPENSSL] = {"honest", 0x10c}, [FORGED] = {"forged", 0x108}, [NO_CERT] = {"empty", 0x108},
+    [UNTRUSTED_CLIENT] = {"untrusted", 0x108}, [TOO_DEEP] = {"deep", 0x98},
+    [LEGACY] = {"honest", 0x104}, [FORGED12] = {"forged", 0x10c}, [EMPTY12] = {"empty", 0x10c},
+    [UNTRUSTED12] = {"untrusted", 0x10c}, [TOO_DEEP12] = {"deep", 0x9c},
+    [REQUIRED12] = {"required", 0x104}, [NO_EMS] = {"no-ems", 0x104}, [DEFAULT_MIN] = {"default-min", 0x100}
+};
 static const struct Verified {
     char *leaf, *expected, *bundle;
     int net, peer;
@@ -835,6 +873,17 @@ static const struct Verified {
     {"client-singleton", 0, "client-ca", WHOLE, OPENSSL, 0, 0, UINT64_C(0x9334df7ace134b7a)},
     {"client-usage", 0, "client-usage-ca", USAGE, DIRECT, 0, 0, UINT64_C(0xf7664b3883a654ec)},
     {"client-singleton", 0, "client-ca", WHOLE, FORGED, TLS(4<<8), 51, 0},
+    {0, 0, "client-ca", WHOLE, NO_CERT, 0, 0, 0},
+    {"alpha", 0, "client-ca", WHOLE, UNTRUSTED_CLIENT, TLS(0), 48, 0},
+    {"client-singleton", 0, "client-ca", WHOLE, TOO_DEEP, TLS(4<<8), 42, 0},
+    {"client-singleton", 0, "client-ca", WHOLE, LEGACY, 0, 0, UINT64_C(0x9334df7ace134b7a)},
+    {"client-singleton", 0, "client-ca", WHOLE, FORGED12, TLS(4<<8), 51, 0},
+    {0, 0, "client-ca", WHOLE, EMPTY12, 0, 0, 0},
+    {"alpha", 0, "client-ca", WHOLE, UNTRUSTED12, TLS(0), 48, 0},
+    {"client-singleton", 0, "client-ca", WHOLE, TOO_DEEP12, TLS(4<<8), 42, 0},
+    {0, 0, "client-ca", WHOLE, REQUIRED12, TLS(5<<8), 40, 0},
+    {0, 0, "client-ca", WHOLE, NO_EMS, TLS(4), 40, 0},
+    {0, 0, "client-ca", WHOLE, DEFAULT_MIN, TLS(4), 70, 0},
     {0, 0, "client-ca", WHOLE, NONE, TLS(5<<8), 116, 0},
     {"alpha", "alpha.test", "client-ca", WHOLE, DIRECT, TLS(0), 48, 0},
     {"client-server-eku", 0, "client-ca", WHOLE, DIRECT, TLS(4<<8), 42, 0},
@@ -878,6 +927,8 @@ static uint8_t verify(Word ctx, Word *result, Word *arg) {
     Word key = seal(ctx, file("server/alpha.p8", doc), "tls_serve");
     Word req[] = {h, (Word)&own, key, (Word)&list, 0,0,0, 0x100, 99, client_nets[want->net], (Word)&bundle,
                   want->expected != NULL, (Word)&name, 99,99,99,99};
+    int legacy = want->peer >= LEGACY;
+    if (want->peer >= OPENSSL) req[7] = peers[want->peer].policy;
     Outcome r = hirsel_core_host_io(ctx, 224, 0, req, 5, 0);
     hirsel_core_secret_drop(ctx, key);
     Buffer b;
@@ -889,11 +940,14 @@ static uint8_t verify(Word ctx, Word *result, Word *arg) {
         assert(!r.value && !r.written && !req[8] && !req[14] && !req[15] && !req[16]);
         assert(hirsel_core_net_split(ctx, a.value, 0).error == 1);
     } else {
-        assert(r.value == a.value && r.written == 1 && req[8] == receipt(0x100, 2));
+        Word session = legacy ? 0x303 | (Word)29 << 16 | (Word)0xc02c << 32 : receipt(0x100, 0);
+        Word auth = want->leaf ? (Word)2 << 48 | (Word)1 << 58 : (Word)3 << 48;
+        assert(r.value == a.value && r.written == 1 && req[8] == (session | auth));
+        if (!want->leaf) assert(!req[14] && !req[15] && !req[16]);
         Outcome halves = hirsel_core_net_split(ctx, r.value, 0);
-        named(ctx, halves.written, want->net == ADDRESS_ONLY ? "192.0.2.7" : "beta.test");
+        named(ctx, halves.written, !want->leaf ? "" : want->net == ADDRESS_ONLY ? "192.0.2.7" : "beta.test");
         receive(ctx, ok(halves), "ping");
-        if (!strcmp(want->leaf, "client-multi")) {
+        if (want->leaf && !strcmp(want->leaf, "client-multi")) {
             Buffer first = text("n,,n=user,r=" NONCE), none = {0};
             Buffer last = text("r=" SCRAM_NONCE ",s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096");
             Buffer bound = text("p=tls-server-end-point,,n=user,r=" NONCE);
@@ -909,7 +963,7 @@ static uint8_t verify(Word ctx, Word *result, Word *arg) {
             assert(!ok(hirsel_core_host_io(ctx, 238, pending, NULL, 3, 0)));
             hirsel_core_secret_drop(ctx, other);
             hirsel_core_secret_drop(ctx, good);
-        } else if (!strcmp(want->leaf, "client-reordered") && want->net == WHOLE) {
+        } else if (want->leaf && !strcmp(want->leaf, "client-reordered") && want->net == WHOLE) {
             Buffer wire = text("re");
             Word ids[] = {seal(ctx, text("ply"), "tls_send(alpha.test)"),
                           seal(ctx, text("ply"), "tls_send(beta.test)")};
@@ -988,7 +1042,9 @@ static void check_verified(Word ctx, Word listener, uint16_t port) {
             if (!pid) {
                 char text[8];
                 snprintf(text, sizeof text, "%u", port);
-                execl("./tls_ticket_peer", "./tls_ticket_peer", text, want->peer == FORGED ? "forged" : "honest", (char *)NULL);
+                int legacy = want->peer >= LEGACY;
+                execl("./tls_ticket_peer", "./tls_ticket_peer", text, peers[want->peer].mode,
+                      legacy ? "12" : "13", (char *)NULL);
                 _exit(127);
             }
         }

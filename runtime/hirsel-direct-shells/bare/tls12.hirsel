@@ -265,16 +265,43 @@ fn tls12_reply(io: u64, suite: u64, table: u64) -> bool noalloc {
 }
 
 @private_kernel
-fn tls12_request(p: u64, n: u64) -> bool noalloc {
-    let types = 1 + rt.load8(p)
-    let mut at = types
-    let mut ok = n >= 5 && types > 1 && types + 4 <= n
-    if ok {
-        let len = number(p + types, 2)
-        at = types + 2 + len
-        ok = len != 0 && (len & 1) == 0 && at + 2 <= n && at + 2 + number(p + at, 2) == n
+fn tls12_request(p: u64, n: u64, kind: u64) -> u64 noalloc {
+    let mut scheme = 0
+    if n >= 6 {
+        let types = 1 + rt.load8(p)
+        if types > 1 && types + 4 <= n {
+            let len = number(p + types, 2)
+            let mut at = types + 2 + len
+            let mut ok = len != 0
+                && (len & 1) == 0
+                && at + 2 <= n
+                && at + 2 + number(p + at, 2) == n
+            at = at + 2
+            while ok && at < n {
+                ok = at + 2 <= n && number(p + at, 2) > 0 && at + 2 + number(p + at, 2) <= n
+                if ok {
+                    at = at + 2 + number(p + at, 2)
+                }
+            }
+            if ok && kind == 0 {
+                scheme = 1
+            } else if ok {
+                let required = if kind == 0x804 {
+                    1
+                } else {
+                    64
+                }
+                let mut i = 1
+                while i < types && rt.load8(p + i) != required {
+                    i = i + 1
+                }
+                if i < types {
+                    scheme = tls_choose_signature(kind, p + types + 2, len)
+                }
+            }
+        }
     }
-    ok
+    scheme
 }
 
 // Signature algorithms name only a hash with ECDSA here, so either curve can
@@ -333,83 +360,106 @@ fn tls12_agree(io: u64, peer: u64, public: u64, shared: u64) -> bool noalloc {
     ok
 }
 
-// Send the client's last flight, then take the server's.
+// RFC 7627's session_hash stops at ClientKeyExchange, before CertificateVerify.
 @private_kernel
-fn tls12_finish(io: u64, asked: bool, public: u64, shared: u64, randoms: u64) -> bool noalloc {
-    let a = rt.borrow_mut(TlsIo, io)
+fn tls12_install(stream: u64, shared: u64, randoms: u64, master: u64) -> bool noalloc {
+    let s = rt.borrow(TlsStream, stream)
+    let n = digest_size(s.suite)
+    let hash = rt.stack_alloc(48, 8)
+    let keys = rt.stack_alloc(96, 8)
+    let ok = hash_bytes(n, s.transcript, s.used, hash)
+        && tls12_master(n, shared, group_scalar(tls_group_index(s.group)), hash, 0, 0, master)
+        && tls12_keys(s.suite, master, randoms, randoms + 32, keys)
+    if ok {
+        let client = tls_direction(stream, s.role == 0)
+        let server = tls_direction(stream, s.role != 0)
+        rt.copy(client + 48, keys, 48)
+        rt.copy(server + 48, keys + 48, 48)
+        tls_prepare_key(s.suite, client)
+        tls_prepare_key(s.suite, server)
+    }
+    rt.wipe(keys, 96)
+    ok
+}
+
+@private_kernel
+fn tls12_finished(io: u64, master: u64, send: bool) -> bool noalloc {
+    let a = rt.borrow(TlsIo, io)
     let s = rt.borrow_mut(TlsStream, a.stream)
     let n = digest_size(s.suite)
-    let group = tls_group_index(s.group)
-    let width = group_public(group)
-    let tmp = rt.stack_alloc(256, 8)
-    let hash = tmp + 48
-    let keys = tmp + 96
-    let verify = tmp + 192
-    let mut ok = tls_transcript_reserve(a.stream, s.used + 128)
-    if ok {
-        let first = s.transcript + s.used
-        let mut p = first
-        if asked {
-            // An empty certificate list.
-            rt.store64(p, 0x0300000b)
-            p = p + 7
-        }
-        rt.store8(p, 16)
-        big_endian(p + 1, 3, width + 1)
-        rt.store8(p + 4, width)
-        rt.copy(p + 5, public, width)
-        let size = p + 5 + width - first
-        s.used = s.used + size
-        let read = tls_direction(a.stream, false)
-        let write = tls_direction(a.stream, true)
-        ok = hash_bytes(n, s.transcript, s.used, hash)
-            && tls12_master(n, shared, group_scalar(group), hash, 0, 0, tmp)
-            && tls12_keys(s.suite, tmp, randoms, randoms + 32, keys)
-            && tls12_verify_data(n, tmp, 0, hash, verify + 4)
-        rt.copy(write + 48, keys, 48)
-        rt.copy(read + 48, keys + 48, 48)
-        tls_prepare_key(s.suite, write)
-        tls_prepare_key(s.suite, read)
-        let flight = 5 + size + 6 + tls_overhead(a.stream) + 16
-        if ok && tls_output(a.stream, flight) == 0 {
-            a.error = 13
-            ok = false
-        }
-        if ok {
-            rt.store32(verify, 0x0c000014)
-            rt.copy(first + size, verify, 16)
-            s.used = s.used + 16
-            let out = s.outgoing
-            rt.copy(out + 5, first, size)
-            let hello = tls_frame(a.stream, out, 22, false, size)
-            let change = out + hello
-            rt.store8(change + 5, 1)
-            let last = change + tls_frame(a.stream, change, 20, false, 1)
-            rt.copy(last + tls_head(a.stream, true), verify, 16)
-            let sealed = tls_frame(a.stream, last, 22, true, 16)
-            s.pending = last + sealed - out
-            ok = sealed != 0 && tls_flush(io)
-        }
+    let hash = rt.stack_alloc(48, 8)
+    let verify = rt.stack_alloc(16, 8)
+    let side = if send {
+        s.role
+    } else {
+        1 - s.role
     }
-    ok = ok
-        && tls_read_record(io, false) == 20
-        && s.left == 1
-        && rt.load8(s.start) == 1
+    let mut ok = s.left == 0
         && hash_bytes(n, s.transcript, s.used, hash)
-        && tls12_verify_data(n, tmp, 1, hash, verify)
-    tls_consume(a.stream, s.left)
-    ok = ok
-        && tls_read_message(io, true) == 20
-        && s.left == 0
-        && s.size == 12
-        && equal_tag(verify, s.transcript + s.message_offset, 12)
-    rt.wipe(tmp, 256)
+        && tls12_verify_data(n, master, side, hash, verify)
+    if ok && send {
+        let change = [1u64]
+        ok = tls_transcript_reserve(a.stream, s.used + 16)
+            && tls_queue(io, 20, false, rt.ptr(change), 1)
+        if ok {
+            rt.copy(s.transcript + s.used + 4, verify, 12)
+            ok = tls_emit(io, 20, true, 12) && tls_drain(io)
+        }
+    } else if ok {
+        ok = tls_read_record(io, false) == 20 && s.left == 1 && rt.load8(s.start) == 1
+        tls_consume(a.stream, s.left)
+        ok = ok
+            && tls_read_message(io, true) == 20
+            && s.left == 0
+            && s.size == 12
+            && equal_tag(verify, s.transcript + s.message_offset, 12)
+    }
+    rt.wipe(verify, 16)
+    ok
+}
+
+@private_kernel
+fn tls12_finish(
+    io: u64,
+    asked: bool,
+    chain: u64,
+    scheme: u64,
+    scalar: u64,
+    public: u64,
+    shared: u64,
+    randoms: u64,
+) -> bool noalloc {
+    let a = rt.borrow(TlsIo, io)
+    let s = rt.borrow_mut(TlsStream, a.stream)
+    let width = group_public(tls_group_index(s.group))
+    let master = rt.stack_alloc(48, 8)
+    let mut ok = (!asked || tls_certificate(io, chain))
+        && tls_transcript_reserve(a.stream, s.used + 5 + width)
+    if ok {
+        let p = s.transcript + s.used + 4
+        rt.store8(p, width)
+        rt.copy(p + 1, public, width)
+        s.client_certificate = chain != 0
+        ok = tls_emit(io, 16, false, width + 1)
+            && tls12_install(a.stream, shared, randoms, master)
+            && (chain == 0 || tls_prove(io, scheme, scalar))
+            && tls12_finished(io, master, true)
+            && tls12_finished(io, master, false)
+    }
+    rt.wipe(master, 48)
     ok
 }
 
 // RFC 5246 section 7.3 from the server's Certificate on, always in full.
 @private_kernel
-fn tls12_client(io: u64, request: u64, key: u64, size: u64) -> bool noalloc {
+fn tls12_client(
+    io: u64,
+    request: u64,
+    key: u64,
+    size: u64,
+    kind: u64,
+    scalar: u64,
+) -> bool noalloc {
     let a = rt.borrow(TlsIo, io)
     let s = rt.borrow_mut(TlsStream, a.stream)
     let leaf = rt.stack_alloc(bytes[TlsCert], 8)
@@ -426,22 +476,211 @@ fn tls12_client(io: u64, request: u64, key: u64, size: u64) -> bool noalloc {
         && tls_validate(io, request, key, size, leaf, digest)
         && (cert.scheme == 0x804) == rsa
         && tls12_exchange(io, leaf, randoms, peer)
-    let mut asked = false
     if ok {
         let mut tag = tls_read_message(io, false)
-        asked = tag == 13
-        if asked && tls12_request(s.transcript + s.message_offset, s.size) {
-            tag = tls_read_message(io, false)
+        let asked = tag == 13
+        let mut scheme = 0
+        let mut chain = 0
+        if asked {
+            scheme = tls12_request(s.transcript + s.message_offset, s.size, kind)
+            if scheme != 0 {
+                tag = tls_read_message(io, false)
+                if kind != 0 {
+                    chain = rt.load64(request + 112)
+                }
+            }
         }
-        ok = tag == 14
-            && s.size == 0
-            && s.left == 0
+        ok = tag == 14 && s.size == 0 && s.left == 0
+        if ok && !asked && kind != 0 && !s.optional_certificate {
+            tls_alert(a.stream, false, 0)
+            ok = tls_error(io, 10)
+        }
+        ok = ok
             && tls12_agree(io, peer, public, shared)
-            && tls12_finish(io, asked, public, shared, randoms)
+            && tls12_finish(io, asked, chain, scheme, scalar, public, shared, randoms)
     }
     rt.wipe(shared, 48)
     if ok {
         tls_note_peer(a.stream, request, cert.algorithm, digest)
     }
+    ok
+}
+
+@private_kernel
+fn tls12_select(suites: u64, rsa: bool) -> u64 noalloc {
+    let len = number(suites, 2)
+    let pair = if rsa {
+        0xc030
+    } else {
+        0xc02c
+    }
+    let chacha = if rsa {
+        0xcca8
+    } else {
+        0xcca9
+    }
+    if tls_contains(suites + 2, len, pair) {
+        pair
+    } else if tls_contains(suites + 2, len, pair - 1) {
+        pair - 1
+    } else if tls_contains(suites + 2, len, chacha) {
+        chacha
+    } else {
+        0
+    }
+}
+
+@private_kernel
+fn tls12_renegotiation(suites: u64, end: u64) -> bool noalloc {
+    let n = number(suites, 2)
+    let mut ok = tls_contains(suites + 2, n, 0xff)
+    let mut i = suites + 6 + n
+    while i < end {
+        let size = number(i + 2, 2)
+        if number(i, 2) == 0xff01 {
+            ok = size == 1 && rt.load8(i + 4) == 0
+        }
+        i = i + 4 + size
+    }
+    ok
+}
+
+@private_kernel
+fn tls12_server_hello(io: u64, randoms: u64, selected: u64) -> bool noalloc {
+    let a = rt.borrow(TlsIo, io)
+    let s = rt.borrow(TlsStream, a.stream)
+    let size = if selected == 0 {
+        0
+    } else {
+        rt.load8(selected) + 7
+    }
+    let ok = tls_transcript_reserve(a.stream, s.used + 53 + size) && draw(randoms + 32, 24)
+    if ok {
+        big_endian(randoms + 56, 8, 0x444f574e47524401)
+        let p = s.transcript + s.used + 4
+        rt.store16(p, 0x303)
+        rt.copy(p + 2, randoms + 32, 32)
+        rt.store8(p + 34, 0)
+        big_endian(p + 35, 2, s.tls12_suite)
+        rt.store8(p + 37, 0)
+        big_endian(p + 38, 2, 9 + size)
+        tls_extension(p + 40, 23, 0)
+        tls_extension(p + 44, 0xff01, 1)
+        rt.store8(p + 48, 0)
+        if size != 0 {
+            tls_extension(p + 49, 16, size - 4)
+            big_endian(p + 53, 2, size - 6)
+            rt.copy(p + 55, selected, size - 6)
+        }
+    }
+    ok && tls_emit(io, 2, false, 49 + size)
+}
+
+@private_kernel
+fn tls12_server_exchange(
+    io: u64,
+    randoms: u64,
+    secret: u64,
+    scheme: u64,
+    scalar: u64,
+) -> bool noalloc {
+    let a = rt.borrow(TlsIo, io)
+    let s = rt.borrow(TlsStream, a.stream)
+    let group = tls_group_index(s.group)
+    let n = group_public(group)
+    let data = rt.stack_alloc(168, 8)
+    let mut ok = tls_transcript_reserve(a.stream, s.used + 12 + n + 512)
+    if ok {
+        let p = s.transcript + s.used + 4
+        rt.store8(p, 3)
+        big_endian(p + 1, 2, s.group)
+        rt.store8(p + 3, n)
+        ok = group_key(a.ctx, 4, group, secret, p + 4, a.site)
+        if ok {
+            rt.copy(data, randoms, 64)
+            rt.copy(data + 64, p, 4 + n)
+            let width = tls_signature(io, scheme, scalar, data, 68 + n, p + 8 + n)
+            ok = width != 0 && tls_emit(io, 12, false, 8 + n + width)
+        }
+    }
+    ok
+}
+
+@private_kernel
+fn tls12_request_client(io: u64) -> bool noalloc {
+    let a = rt.borrow(TlsIo, io)
+    let s = rt.borrow(TlsStream, a.stream)
+    let ok = tls_transcript_reserve(a.stream, s.used + 23)
+    if ok {
+        let p = s.transcript + s.used + 4
+        big_endian(p, 5, 0x020140000c)
+        big_endian(p + 5, 6, 0x040305030804)
+        big_endian(p + 11, 6, 0x080708050806)
+        rt.store16(p + 17, 0)
+    }
+    ok && tls_emit(io, 13, false, 19)
+}
+
+@private_kernel
+fn tls12_server(
+    io: u64,
+    chain: u64,
+    scheme: u64,
+    scalar: u64,
+    selected: u64,
+    suites: u64,
+    table: u64,
+    ask: u64,
+) -> bool noalloc {
+    let a = rt.borrow(TlsIo, io)
+    let s = rt.borrow_mut(TlsStream, a.stream)
+    let extended = rt.load64(table + 184)
+    let hello = s.transcript + s.message_offset
+    let suite = tls12_select(suites, scheme >= 0x804 && scheme <= 0x806)
+    let randoms = rt.stack_alloc(64, 8)
+    let secret = rt.stack_alloc(48, 8)
+    let shared = rt.stack_alloc(48, 8)
+    let master = rt.stack_alloc(48, 8)
+    let leaf = rt.stack_alloc(bytes[TlsCert], 8)
+    let mut ok = suite != 0
+        && extended != 0
+        && number(extended, 2) == 0
+        && tls12_renegotiation(suites, hello + s.size)
+    if !ok {
+        tls_alert(a.stream, false, 40)
+    } else {
+        s.protocol = 0x303
+        s.tls12_suite = suite
+        s.suite = tls12_suite(suite)
+        rt.copy(randoms, hello + 2, 32)
+        ok = tls12_server_hello(io, randoms, selected)
+            && tls_certificate(io, chain)
+            && tls12_server_exchange(io, randoms, secret, scheme, scalar)
+            && (ask == 0 || tls12_request_client(io))
+            && tls_transcript_reserve(a.stream, s.used + 4)
+            && tls_emit(io, 14, false, 0)
+            && tls_drain(io)
+            && (ask == 0 || tls_client_certificate(io, ask, leaf))
+        if ok {
+            let group = tls_group_index(s.group)
+            let tag = if s.client_certificate {
+                tls_read_signed(io, false, leaf)
+            } else {
+                tls_read_message(io, false)
+            }
+            let p = s.transcript + s.message_offset
+            ok = tag == 16
+                && s.size == group_public(group) + 1
+                && rt.load8(p) == s.size - 1
+                && group_agree(group, secret, p + 1, shared)
+                && tls12_install(a.stream, shared, randoms, master)
+                && (!s.client_certificate || tls_client_proof(io, leaf))
+                && tls12_finished(io, master, false)
+                && tls12_finished(io, master, true)
+        }
+    }
+    rt.wipe(secret, 48)
+    rt.wipe(shared, 48)
+    rt.wipe(master, 48)
     ok
 }
