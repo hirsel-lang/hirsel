@@ -891,6 +891,221 @@ pub fn pattern_counter(m: source.syntax.Module, p: source.syntax.PatId, guard: b
     )
 }
 
+// A text or byte literal that a match names, as its pattern, and the block its match enters.
+type TextTest: plain {
+    pattern: u32,
+    to: u32
+}
+
+// The longest literal that a match compares in place.
+const INLINE_TEXT: u64 = 64
+
+fn text_literal(c: check.Checked, pattern: u32) -> View[Bytes] in c {
+    check.pooled(c, c.pat_bits[int.widen(pattern)])
+}
+
+// Add the literals of `p` to `tests` in the order they are tried. False when `p` names
+// anything other than text and byte literals.
+fn native_text_tests(
+    m: source.syntax.Module,
+    c: check.Checked,
+    p: source.syntax.PatId,
+    to: u32,
+    mut tests: List[TextTest],
+) -> bool {
+    if let Alt(items: items) = source.syntax.pattern_of(m, p) {
+        for k in check.low(items) .. check.high(items) {
+            if !native_text_tests(m, c, m.pat_fields[k].pattern, to, mut tests) {
+                return false
+            }
+        }
+        return true
+    }
+    let at: u64 = int.widen(p.index)
+    let ty = c.pat_ty[at]
+    if c.pat_kind[at] != patterns.P_VALUE || ty != types.STRING && !octets(c, ty) {
+        return false
+    }
+    ir.push(mut tests, TextTest(pattern: p.index, to: to))
+    true
+}
+
+// How many arms from `first` one dispatch can enter: each names only literals. A guard that
+// refuses goes on to the arm after it, so its arm is the last, unless every refusal goes to
+// the same `fallback`.
+fn native_text_run(
+    m: source.syntax.Module,
+    c: check.Checked,
+    arms: source.syntax.Range,
+    first: u64,
+    fallback: bool,
+) -> u64 {
+    if !map.is_empty(c.coverage) {
+        return 0
+    }
+    let mut unused: List[TextTest] = ir.empty_list()
+    for k in first .. check.high(arms) {
+        if !native_text_tests(m, c, m.arms[k].pattern, 0, mut unused) {
+            return k - first
+        }
+        if m.arms[k].guard != None && !fallback {
+            return k + 1 - first
+        }
+    }
+    check.high(arms) - first
+}
+
+// Go to the block of the key that equals `value`, or else to `other`.
+fn native_select(
+    mut w: Writer,
+    ty: u32,
+    value: u32,
+    ways: List[(u64, u32)],
+    other: u32,
+) -> Result[(), Issue] {
+    if list.len(ways) == 1 {
+        let key = literal(mut w, ty, ways[0].0)?
+        let same = binary(mut w, source.syntax.EQ, ty, value, key)?
+        split(mut w, same, ways[0].1, other)
+        return Ok(())
+    }
+    let mut rows: List[source.closed_ops.SwitchArm] = ir.empty_list()
+    for (key, target) in ways {
+        ir.push(mut rows, source.closed_ops.SwitchArm(value: key, edge: edge_to(target)))
+    }
+    emit_term(mut w, source.closed_ops.Switch(value, take rows, edge_to(other)))
+    Ok(())
+}
+
+// The block for `key`, made at its first use.
+fn native_way(mut w: Writer, mut ways: List[(u64, u32)], key: u64) -> u32 {
+    for (known, target) in ways {
+        if known == key {
+            return target
+        }
+    }
+    let target = block(mut w)
+    ir.push(mut ways, (key, target))
+    target
+}
+
+// Enter the block of the first of `tests` whose literal equals the text `v`, or else `miss`.
+// The length decides which literals can match, so each read is inside the text and an empty
+// text is never read.
+fn native_text_match(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    ty: u32,
+    v: NativeValue,
+    tests: List[TextTest],
+    miss: u32,
+) -> Result[(), Issue] {
+    let Some(layout) = declared(c, ids, ty) else {
+        return Error(Layout(ty))
+    }
+    let base = native_home(mut w, v.id, layout.row)
+    let len = header_word(mut w, base, 1)?
+    let mut ways: List[(u64, u32)] = ir.empty_list()
+    let mut targets: List[u32] = ir.empty_list()
+    for test in tests {
+        let size = list.len(text_literal(c, test.pattern))
+        ir.push(mut targets, native_way(mut w, mut ways, size))
+    }
+    native_select(mut w, types.U64, len, ways, miss)?
+    for (size, target) in ways {
+        let mut same: List[TextTest] = ir.empty_list()
+        for i in 0u64 .. list.len(tests) {
+            if targets[i] == target {
+                ir.push(mut same, tests[i])
+            }
+        }
+        start(mut w, target, 0)
+        if size == 0 {
+            jump(mut w, same[0].to)
+            continue
+        }
+        if size <= INLINE_TEXT {
+            let data = header_word(mut w, base, 0)?
+            native_text_words(c, mut w, data, size, 0, same, miss)?
+            continue
+        }
+        for test in same {
+            let arg = place_arg(base)
+            let found = native_op(
+                c,
+                ids,
+                mut w,
+                NATIVE_TEXT_TEST,
+                test.pattern,
+                types.BOOL,
+                [arg],
+                false,
+            )?
+            let next = block(mut w)
+            split(mut w, found.id, test.to, next)
+            start(mut w, next, 0)
+        }
+        jump(mut w, miss)
+    }
+    Ok(())
+}
+
+// Enter the block of the first of `tests` whose literal equals the `size` bytes at `data`,
+// or else `miss`. All of them agree with those bytes before `at`. The last word of a literal
+// overlaps the one before it when `size` is not a multiple of the width.
+fn native_text_words(
+    c: check.Checked,
+    mut w: Writer,
+    data: u32,
+    size: u64,
+    at: u64,
+    tests: List[TextTest],
+    miss: u32,
+) -> Result[(), Issue] {
+    if at == size {
+        jump(mut w, tests[0].to)
+        return Ok(())
+    }
+    let (width, ty) = if size >= 8 {
+        (8u64, types.U64)
+    } else if size >= 4 {
+        (4u64, types.U32)
+    } else if size >= 2 {
+        (2u64, types.U16)
+    } else {
+        (1u64, types.U8)
+    }
+    let from = order.min(at, size - width)
+    let offset = literal(mut w, types.U64, from)?
+    let place = raw_byte(mut w, data, offset, ty)?
+    let word = read(mut w, place, ty)?
+    let mut ways: List[(u64, u32)] = ir.empty_list()
+    let mut targets: List[u32] = ir.empty_list()
+    for test in tests {
+        let wanted = text_literal(c, test.pattern)
+        let key: u64 = match width {
+            8 => ir.word_le::[u64](wanted, from),
+            4 => int.widen(ir.word_le::[u32](wanted, from)),
+            2 => int.widen(ir.word_le::[u16](wanted, from)),
+            _ => int.widen(wanted[from]),
+        }
+        ir.push(mut targets, native_way(mut w, mut ways, key))
+    }
+    native_select(mut w, ty, word, ways, miss)?
+    for (_, target) in ways {
+        let mut same: List[TextTest] = ir.empty_list()
+        for i in 0u64 .. list.len(tests) {
+            if targets[i] == target {
+                ir.push(mut same, tests[i])
+            }
+        }
+        start(mut w, target, 0)
+        native_text_words(c, mut w, data, size, from + width, same, miss)?
+    }
+    Ok(())
+}
+
 fn native_test(
     m: source.syntax.Module,
     c: check.Checked,
@@ -932,6 +1147,12 @@ fn native_pattern_test(
     let ty = c.pat_ty[int.widen(p.index)]
     if let Alt(items: items) = source.syntax.pattern_of(m, p) {
         let yes = block(mut w)
+        let mut tests: List[TextTest] = ir.empty_list()
+        if map.is_empty(c.coverage) && native_text_tests(m, c, p, yes, mut tests) {
+            native_text_match(c, ids, mut w, ty, v, tests, next)?
+            start(mut w, yes, 0)
+            return Ok(())
+        }
         for k in check.low(items) .. check.high(items) {
             let miss = if k + 1 == check.high(items) {
                 next
@@ -948,10 +1169,8 @@ fn native_pattern_test(
         return Ok(())
     }
     if c.pat_kind[int.widen(p.index)] == patterns.P_VALUE && (ty == types.STRING || octets(c, ty)) {
-        let arg = native_arg(c, ids, mut w, ty, v.id)
-        let same = native_op(c, ids, mut w, NATIVE_TEXT_TEST, p.index, types.BOOL, [arg], false)?
         let yes = block(mut w)
-        split(mut w, same.id, yes, next)
+        native_text_match(c, ids, mut w, ty, v, [TextTest(pattern: p.index, to: yes)], next)?
         start(mut w, yes, 0)
     } else if c.pat_kind[int.widen(p.index)] == patterns.P_RECORD
         || c.pat_kind[int.widen(p.index)] == patterns.P_TAG {
@@ -1820,9 +2039,30 @@ fn native_match(
             c.kind[int.widen(subject.index)] == check.FUNCTION
                 || c.kind[int.widen(subject.index)] == check.LIST_GET
         )
+    // Consecutive arms that name only literals share one dispatch, which enters `entries`.
+    let mut run = check.low(arms)
+    let mut run_end = run
+    let mut run_miss = check.NONE
+    let mut entries: List[u32] = ir.empty_list()
     for k in check.low(arms) .. check.high(arms) {
         let arm = m.arms[k]
         let p = arm.pattern
+        if k >= run_end && !loan && payload == None {
+            let count = native_text_run(m, c, arms, k, fallback != check.NONE)
+            if count > 1 {
+                run = k
+                run_end = k + count
+                ir.truncate(mut entries, 0)
+                for _ in 0u64 .. count {
+                    ir.push(mut entries, block(mut w))
+                }
+                run_miss = if fallback != check.NONE && run_end + 1 == check.high(arms) {
+                    fallback
+                } else {
+                    block(mut w)
+                }
+            }
+        }
         let copied = native_copied(m, c, ids, storage, arm)
         let pattern_ty = c.pat_ty[int.widen(p.index)]
         let through = held && pattern_ty != subject_ty
@@ -1837,7 +2077,11 @@ fn native_match(
         if taking && v.guard == NATIVE_TEMP && !fresh {
             return Error(Expression(x.index))
         }
-        let next = if fallback != check.NONE && k + 2 == check.high(arms) {
+        let next = if k + 1 < run_end {
+            entries[k + 1 - run]
+        } else if k < run_end {
+            run_miss
+        } else if fallback != check.NONE && k + 2 == check.high(arms) {
             fallback
         } else {
             block(mut w)
@@ -1912,7 +2156,16 @@ fn native_match(
             } else {
                 v
             }
-            native_test(m, c, ids, mut w, p, matched, next, x)?
+            if k >= run_end {
+                native_test(m, c, ids, mut w, p, matched, next, x)?
+            } else if k == run {
+                let mut tests: List[TextTest] = ir.empty_list()
+                for j in run .. run_end {
+                    let _ = native_text_tests(m, c, m.arms[j].pattern, entries[j - run], mut tests)
+                }
+                native_text_match(c, ids, mut w, pattern_ty, matched, tests, run_miss)?
+                start(mut w, entries[0], 0)
+            }
             if !list.is_empty(mixed) && arm.guard == None {
                 native_take_mixed(m, c, ids, mut w, p, v.id, mixed, arm.body)?
             } else if !taking || arm.guard != None {
