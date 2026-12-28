@@ -487,11 +487,7 @@ fn regular(
     let cfg = config_of(ctx)
     let path = rt.stack_alloc(4096, 8)
     let st = rt.stack_alloc(160, 8)
-    let named = if op == 0u8 || op == 81u8 {
-        nested_name(name)
-    } else {
-        component_name(name, 0) && rt.load64(name + 8) <= 255
-    }
+    let named = nested_name(name)
     let access = if mode == 7u8 {
         0u8
     } else {
@@ -519,7 +515,14 @@ fn regular(
             if op == 0u8 {
                 open_entry(ctx, base, path, mode, permissions, st, site)
             } else {
-                leaf_open(base, leaf, access, permissions)
+                let parent = pin_parent(base, path, leaf, true)
+                if rt.sys_errno(parent) != 0 {
+                    parent
+                } else {
+                    let opened = leaf_open(parent, leaf, access, permissions)
+                    unpin(base, parent)
+                    opened
+                }
             }
         }
         if op == 0u8 && rt.sys_errno(fd) == 4 {
@@ -654,7 +657,7 @@ pub fn hirsel_core_host_dir_entry(
     site: u64,
 ) -> Outcome noalloc {
     let cfg = config_of(ctx)
-    let path = rt.stack_alloc(256, 8)
+    let path = rt.stack_alloc(4096, 8)
     let buf = rt.stack_alloc(4096, 8)
     let kind = if op == 253u8 || op == 255u8 {
         28
@@ -723,11 +726,8 @@ pub fn hirsel_core_host_dir_entry(
             answer = scoped_operation(ctx, op, id, dir, name, data, site)
         }
     } else if op == 246u8 {
-        if dir != 0
-            && (dir_bits(dir, id) & read_only()) == 0
-            && component_name(name, path)
-            && component_name(data, buf) {
-            answer = exchange_entries(ctx, rt.load64(dir), path, buf, site)
+        if dir != 0 && name != 0 && data != 0 {
+            answer = local_change(ctx, op, id, dir, name, data, site)
         }
     } else if (op == 14u8 || op == 214u8) && name != 0 && data != 0 {
         answer = if dir != 0 {
@@ -797,7 +797,7 @@ pub fn hirsel_core_host_dir_entry(
     } else if op == 90u8 {
         // Here and for op 91, data is the mode itself.
         if dir == 0 {
-            if data <= 511 && component_name(name, 0) {
+            if data <= 511 && nested_name(name) {
                 answer = dir_request(ctx, op, id, name, data, 0u8, site)
             }
         } else if data <= 511 {
@@ -817,35 +817,45 @@ pub fn hirsel_core_host_dir_entry(
                 drop_file(cfg, file)
             }
         }
-    } else if dir == 0 && component_name(name, 0) {
+    } else if dir == 0 && nested_name(name) {
         if (op == 84u8 && data == 0)
             || (op == 83u8 && data != 0)
             || (op == 85u8 && data != 0 && valid_link(data)) {
             answer = dir_request(ctx, op, id, name, data, 0u8, site)
         }
-    } else if dir != 0 && component_name(name, path) {
+    } else if dir != 0 && nested_name(name) {
         let bits = dir_bits(dir, id)
         if op == 84u8 && data == 0 {
             answer = regular(ctx, id, dir, name, 3u8, 511, op, site)
-        } else if op == 85u8 && data != 0 && (bits & (read_only() | 8)) == 8 && valid_link(data) {
-            if c.hirsel_core_test_io_probe(ctx, 85, site) {
-                answer = result(0, 0x500000005, 0)
+        } else if (op == 85u8 && data != 0 && (bits & (read_only() | 8)) == 8 && valid_link(data))
+            || (op == 83u8 && data != 0 && can_inspect(bits, 1)) {
+            let base = rt.load64(dir)
+            let leaf = copy_path_leaf(name, path)
+            let parent = pin_parent(base, path, leaf, true)
+            if rt.sys_errno(parent) != 0 {
+                answer = directory_error(parent)
             } else {
-                // valid_link leaves room for the terminator.
-                rt.copy(buf, rt.load64(data), rt.load64(data + 8))
-                rt.store8(buf + rt.load64(data + 8), 0)
-                answer = io_done(c.hirsel_core_host_symlinkat(buf, rt.load64(dir), path))
-            }
-        } else if op == 83u8 && data != 0 && can_inspect(bits, 1) {
-            let n = c.hirsel_core_host_readlinkat(rt.load64(dir), path, buf, 4096)
-            if rt.sys_errno(n) != 0 {
-                answer = file_error(n)
-            } else if n > link_limit() || n > spare(data) {
-                answer = result(0, 6, 0)
-            } else {
-                rt.copy(tail_ptr(data), buf, n)
-                advance(data, n)
-                answer = result(n, 0, 0)
+                if op == 85u8 {
+                    if c.hirsel_core_test_io_probe(ctx, 85, site) {
+                        answer = result(0, 0x500000005, 0)
+                    } else {
+                        rt.copy(buf, rt.load64(data), rt.load64(data + 8))
+                        rt.store8(buf + rt.load64(data + 8), 0)
+                        answer = io_done(c.hirsel_core_host_symlinkat(buf, parent, leaf))
+                    }
+                } else {
+                    let n = c.hirsel_core_host_readlinkat(parent, leaf, buf, 4096)
+                    if rt.sys_errno(n) != 0 {
+                        answer = file_error(n)
+                    } else if n > link_limit() || n > spare(data) {
+                        answer = result(0, 6, 0)
+                    } else {
+                        rt.copy(tail_ptr(data), buf, n)
+                        advance(data, n)
+                        answer = result(n, 0, 0)
+                    }
+                }
+                unpin(base, parent)
             }
         }
     }
@@ -1162,7 +1172,7 @@ fn stat_kind(buf: u64) -> u8 noalloc {
 fn named_info(ctx: u64, op: u64, base: u64, name: u64, buf: u64, site: u64) -> u64 noalloc {
     let path = rt.stack_alloc(4096, 8)
     let len = nested_leaf(name)
-    if len == 0 || (op == 254 && (len > 1023 || len != rt.load64(name + 8))) {
+    if len == 0 {
         0 - 13
     } else if c.hirsel_core_test_io_probe(ctx, op, site) {
         0 - 5

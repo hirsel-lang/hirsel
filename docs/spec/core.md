@@ -873,18 +873,12 @@ Outcome: success.
   the old and new parent directories when `from` and `to` have different parents) returned
   `Ok(())`. In the simulated host (`std.sim.fs`), a directory rename is recorded as one atomic
   pending name change until its parent directory syncs.
-  `host.rename_dir_bytes(d, from, to)` has the same operation and result as `host.rename_dir`,
-  with `from` and `to` supplied as raw `Bytes` paths. Each is one or more components below
-  `d`, with no empty component, `.`, `..`, NUL or leading `/`; components may contain any
-  other byte, including bytes that are not UTF-8. It never follows a symbolic link, never
-  overwrites, and returns `Exists`, `Denied` or `NotFound` under the same conditions as
-  `rename_dir`. The text and raw-byte forms use the same path validation and confinement.
-  `host.exchange_dir(d, from, to)` atomically swaps the names of two existing sibling
-  directories beneath `d`. Both subtrees stay intact. Neither name disappears during
-  the exchange. The operation requires the same write access and confinement as
-  `host.rename_dir`. The `exchange_dir_component` and `exchange_dir_bytes` forms take
-  two `Component` and two `Bytes` arguments respectively. Each form issues one operation.
-  After a successful exchange, sync the parent directory for durability.
+  `host.rename_dir_raw(d, from, to)` moves a directory between checked byte paths with
+  the same confinement and no-overwrite rules.
+  `host.exchange_dir(d, from, to)` and `host.exchange_dir_raw(d, from, to)` atomically
+  exchange two existing directories beneath `d`. Both subtrees stay intact. Neither name
+  disappears during the exchange. Both parents must be reachable without following links.
+  After a successful exchange, sync both parents for durability.
   `host.executable_relative(d, mut out)` returns the byte length of the running executable's
   path below `d`. It appends the path only when the entire path fits in the spare capacity of
   `out`. The call waits and allocates no storage.
@@ -905,31 +899,34 @@ Outcome: success.
   `host.open_dir(d, p)` returns a `Dir` rooted at the existing directory `p`, with the same
   confinement ([CAP-7](capabilities.md#cap-7-attenuation)). It gives `Denied` when `p` names
   anything other than a directory, without following a final symbolic link.
-  A `host.Component` (`std.dir.Component`) owns a single validated name of 1–1023 bytes,
-  excluding `.`, `..`, slash and NUL. It is not authority and does not identify an inode.
-  The component forms of open, stat, narrow, remove and both renames resolve the exact
-  bytes under the supplied live `Dir`, with the text operations' confinement, read-only
-  rights and link rules. They use the same host operations and tape arguments as a text
-  path of identical bytes. Descend one directory by narrowing or opening a scoped handle.
-  `host.open_regular_at(d, path: Bytes)` (`std.dir.open_regular_at`) opens the regular file at
-  a valid path of raw bytes below `d` as `host.open_regular` opens a `Component`: read-only,
-  with no right beyond `d`, and never opening a special file for data. It follows no symbolic
-  link in any component, even one that stays below `d`, and holds no other handle afterwards.
-  It gives `Denied` when a component is a link, when one before the last is not a directory,
-  or when the last is not a regular file, and `NotFound` when one is absent. A path of 4,096
-  bytes or more gives `Other(36)`, whatever it holds.
-  `host.open_scoped(d, p)` (`std.dir.open_dir`) and `host.open_scoped_component(d, name)`
+  A `host.RawPath` (`std.dir.RawPath`) owns a checked relative path. `host.component(b)`
+  checks one name of 1–1,023 bytes. `host.raw_path(b)` checks a path of 1–4,095 bytes,
+  with names separated by a single slash. Both return `Result[RawPath, NameError]` and
+  reject empty names, `.`, `..` and NUL. A leading or trailing slash is invalid.
+  `host.path_bytes(p)` borrows the exact bytes. `host.path_text(p)` returns a borrowed
+  text view only for valid UTF-8. A host that cannot encode a name without changing its
+  bytes reports `Other(host.PATH_ENCODING)` (92, Darwin EILSEQ). A path conveys no directory rights and pins no inode.
+  Raw forms of open, stat, narrow, entries, remove, remove_tree, mkdir, rename, hard_link,
+  set_times and sync_dir_at use the same host operations, tape arguments, rights and
+  containment as their text forms. Only the text form of sync_dir_at also accepts `""`
+  or `"."` for the grant root. Use `sync_dir` for that directory.
+  `host.open_regular(d, path)` opens a regular file read-only without following a symbolic
+  link in any component. Only the file stays open. It gives `Denied` for a link, a parent
+  that is not a directory or a final entry that is not a regular file, and `NotFound`
+  for a missing component. `read_link`, `create_link`, `create_mode` and `create_executable`
+  accept the same nested paths and refuse parent links. A link target is separate byte data.
+  `host.open_scoped(d, p)` (`std.dir.open_dir`) and `host.open_scoped_raw(d, name)`
   pin an existing directory beneath a live local `Dir`. The resulting `HostDir`
   (`std.dir.ScopedDir`) owns its descriptor and consumes no retained grant slot.
   Drop or `std.dir.close` closes it immediately. `host.open_child` and
-  `host.open_child_component` descend from that descriptor. Each child keeps its
+  `host.open_child_raw` descend from that descriptor. Each child keeps its
   parent's restrictions, without authority to recover the root path. `host.open_regular_in`
   opens one regular file for reading. `host.entries_in` opens an independent listing of
   the handle (`None`) or a directory below it (`Some(p)`). All resolve relative to the
   supplied descriptor and refuse absolute paths, empty components, NUL, `.`, `..` and
   symbolic links. Closing the parent leaves successfully opened children usable.
-  `host.stat_meta` and `host.stat_meta_component` take a `Dir`. `host.stat_in` and
-  `host.stat_component_in` take a `HostDir`. They follow the same path rules but report a
+  `host.stat_meta` and `host.stat_meta_raw` take a `Dir`. `host.stat_in` and
+  `host.stat_in_raw` take a `HostDir`. They follow the same path rules but report a
   final symbolic link itself. `EntryMetadata` carries kind, byte size, allocation in
   512-byte blocks, inode, device and signed modification nanoseconds since the Unix epoch.
   `host.next_entries_meta` appends whole [metadata records](../../core/std/api/dir.md#entry-metadata)
@@ -941,7 +938,7 @@ Outcome: success.
   `PosixMetadata` reports kind, size, signed modification and inode change nanoseconds,
   owner and group IDs (`uid`, `gid` as `u32`), permission and special bits (`mode` as `u16`),
   inode and device (`inode`, `dev` as `u64`) from one stat. `host.posix_metadata_in(d: HostDir,
-  name: Component)` describes one component without following a final link.
+  name: RawPath)` describes the final component without following a final link.
   `host.next_entries_posix_meta(mut h: HostEntries, mut buf: Bytes)` appends whole
   [POSIX records](../../core/std/api/dir.md#posix-entry-metadata) with the same cursor,
   count, EOF and error rules as `host.next_entries_meta`, requiring
@@ -978,7 +975,9 @@ Outcome: success.
   renamed or removed before its issue survives a host crash in that state; names in its
   subdirectories are not covered. `host.sync_dir_at(d, p)` is `host.sync_dir` for the directory
   at `p` beneath `d`, or for `d` itself when `p` is `""` or `"."`. It follows no symbolic link in
-  any component and holds no handle afterwards. It gives `Denied` when a component is a link, is
+  any component and holds no handle afterwards. `host.sync_dir_at_raw(d, p)` supplies the same
+  directory path as a `RawPath`, preserving non-UTF-8 bytes. The text and raw forms have the same
+  containment and cancellation rules. It gives `Denied` when a component is a link, is
   not a directory or escapes `d`, and `NotFound` when one is absent. A failed sync is an **unknown outcome**: which of those
   bytes or names survive a crash is not known, and a later success of the same barrier
   says nothing about them. Each is a cancellation point at its issue only, and the host

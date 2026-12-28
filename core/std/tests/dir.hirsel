@@ -32,11 +32,87 @@ fn byte_component_refusals() {
     let mut large: Bytes = list.new()
     list.fill(mut large, 1023, 92u8)
     let ok = result.unwrap(std.dir.component(clone(large)))
-    assert(std.dir.name_bytes(ok) == large)
+    assert(std.dir.path_bytes(ok) == large)
     list.push(mut large, 92u8)
     let Error(TooLong) = std.dir.component(take large) else {
         fail("unexpected result")
     }
+}
+
+fn same_path(d: Dir, raw: Bytes) waits {
+    if let Some(text) = string.view_utf8(raw) {
+        let accepted = match host.open(d, text, Read) {
+            Ok(take f) => {
+                result.unwrap(host.close(take f))
+                true
+            },
+            Error(NotFound) => true,
+            Error(Denied | Other(36)) => false,
+            Error(Exists | Closed | Other(..) | NoSpace) => fail("unexpected path error"),
+        }
+        assert(result.is_ok(host.raw_path(clone(raw))) == accepted)
+    }
+}
+
+fn path_case(take case: std.prop.Case[Bytes, Dir]) -> Result[(), String] waits {
+    let std.prop.Case(value: take sample, context: d, ..) = take case
+    same_path(d, sample)
+    let mut ascii: Bytes = list.new()
+    let mut leaf = b"x"
+    for b in sample {
+        list.push(mut ascii, b & 127u8)
+        if b != 0 && b != b'/' {
+            list.push(mut leaf, b)
+        }
+    }
+    same_path(d, ascii)
+    let mut raw = b"tree/"
+    list.append(mut raw, leaf)
+    same_path(d, raw)
+    let parent = result.unwrap(host.component(b"tree"))
+    let path = result.unwrap(host.raw_path(clone(raw)))
+    result.unwrap(host.mkdir_raw(d, parent))
+    let mut f = match host.open_raw(d, path, CreateNew) {
+        Ok(take f) => take f,
+        Error(Other(code)) if code == host.PATH_ENCODING => {
+            assert(option.is_none(host.path_text(path)))
+            result.unwrap(host.remove_tree_raw(d, parent))
+            return Ok(())
+        },
+        Error(
+            NotFound | Denied | Exists | Closed | Other(..) | NoSpace,
+        ) => fail("raw create failed"),
+    }
+    result.unwrap(std.file.write_all(mut f, b"raw"))
+    result.unwrap(host.close(take f))
+    let mut names: List[std.dir.ByteEntry] = list.new()
+    result.unwrap(std.dir.list_raw(d, mut names, Some(clone(parent))))
+    assert(list.len(names) == 1 && host.path_bytes(names[0].name) == leaf)
+    let mut walker = std.dir.walk_raw(d, Some(clone(parent)))
+    let Some(take walked) = result.unwrap(std.dir.next_raw(mut walker)) else {
+        fail("missing file")
+    }
+    assert(host.path_bytes(walked.name) == raw)
+    let mut opened = result.unwrap(host.open_regular(d, walked.name))
+    let mut got: Bytes = list.with_capacity(3)
+    assert(result.unwrap(std.file.read_into(mut opened, mut got)) == 3 && got == b"raw")
+    result.unwrap(host.close(take opened))
+    result.unwrap(host.remove_tree_raw(d, parent))
+    Ok(())
+}
+
+@test
+fn raw_paths_match_utf8_text_and_round_trip(d: Dir, tasks: Tasks) -> Result[(), ()] waits {
+    for bad in [b"", b".", b"..", b"/x", b"x/.", b"x/../y", b"x//y", b"x/", b"x\0y"] {
+        same_path(d, bad)
+    }
+    let invalid: List[Bytes] = [[255, 47, 46, 46], [47, 255], [255, 47, 0]]
+    for bad in invalid {
+        assert(result.is_err(host.raw_path(clone(bad))))
+    }
+    let mut config = std.prop.config()
+    config.cases = 64
+    std.prop.check_tasks(tasks, d, config, std.prop.bytes_of(0, 20), path_case)
 }
 
 // Created (0), then Exists (3).
@@ -430,26 +506,24 @@ fn rename_directories(d: Dir) waits {
 }
 
 @test
-fn rename_dir_bytes_rejects_text_path_bad_forms(d: Dir) waits {
-    for (
-        from,
-        to,
-    ) in [
-        (b"", b"x"),
-        (b".", b"x"),
-        (b"..", b"x"),
-        (b"/x", b"y"),
-        (b"x/", b"y"),
-        (b"x//y", b"z"),
-        (b"x\0y", b"z"),
-    ] {
-        let Error(Denied) = host.rename_dir_bytes(d, from, to) else {
+fn rename_dir_raw_rejects_text_path_bad_forms(d: Dir) waits {
+    for bad in [b"", b".", b"..", b"/x", b"x/", b"x//y", b"x\0y"] {
+        let Error(..) = host.raw_path(clone(bad)) else {
             fail("raw rename accepted an invalid path")
         }
     }
-    let Error(NotFound) = host.rename_dir_bytes(d, b"missing", b"moved") else {
+    let from = result.unwrap(host.raw_path(b"missing"))
+    let to = result.unwrap(host.raw_path(b"moved"))
+    let Error(NotFound) = host.rename_dir_raw(d, from, to) else {
         fail("raw rename changed the missing source result")
     }
+    result.unwrap(host.mkdir_raw(d, result.unwrap(host.raw_path(b"stage"))))
+    let from = result.unwrap(host.raw_path(b"stage"))
+    let to = result.unwrap(host.raw_path(b"stage/child"))
+    let Error(Denied) = host.rename_dir_raw(d, from, to) else {
+        fail("raw rename escaped through a child path")
+    }
+    result.unwrap(host.remove_tree_raw(d, result.unwrap(host.raw_path(b"stage"))))
 }
 
 @test
@@ -502,7 +576,12 @@ fn simulated_rename_links_keep_their_targets(tasks: Tasks) waits {
     result.unwrap(std.file.write(d, "target", b"target-bytes"))
     result.unwrap(std.dir.create_dir(d, "raw-source"))
     result.unwrap(std.dir.create_dir(d, "raw-parent"))
-    result.unwrap(host.rename_dir_bytes(d, b"raw-source", b"raw-parent/raw-source"))
+    result
+        .unwrap(host.rename_dir_raw(
+        d,
+        result.unwrap(host.raw_path(b"raw-source")),
+        result.unwrap(host.raw_path(b"raw-parent/raw-source")),
+    ))
     result.unwrap(std.dir.narrow(d, "raw-parent/raw-source"))
     result.unwrap(host.rename(d, "source", "moved"))
     let Error(NotFound) = host.stat(d, "source") else {
@@ -859,12 +938,12 @@ fn scoped_directories_reclaim_and_pin(d: Dir) waits {
         result.unwrap(host.mkdir(d, "\(path)/child"))
         result.unwrap(std.file.write(d, "\(path)/child/value", b"data"))
         let parent = result.unwrap(std.dir.open_child(root, "\(i)"))
-        let inner = result.unwrap(std.dir.open_child_component(parent, child))
+        let inner = result.unwrap(std.dir.open_child_raw(parent, child))
         std.dir.close(take parent)
         let mut f = result.unwrap(std.dir.open_regular_in(inner, file))
         let mut got: Bytes = list.with_capacity(4)
         assert(result.unwrap(host.read(mut f, mut got)) == 4 && got == b"data")
-        assert(result.unwrap(std.dir.stat_component_in(inner, file)).size == 4)
+        assert(result.unwrap(std.dir.stat_in_raw(inner, file)).size == 4)
     }
     let mut path = clone("parents")
     let mut cursor = take root
@@ -891,7 +970,7 @@ fn scoped_directories_refuse_escapes_and_preserve_rights(d: Dir) waits {
     result.unwrap(std.file.write(d, "base/sub/value", b"kept"))
     let restricted = result.unwrap(std.dir.restrict(host.read_only(d), []))
     let base = result
-        .unwrap(std.dir.open_dir_component(restricted, result.unwrap(std.dir.component(b"base"))))
+        .unwrap(std.dir.open_dir_raw(restricted, result.unwrap(std.dir.component(b"base"))))
     for bad in ["", "/", "/etc", ".", "..", "sub/../sub", "./sub", "sub//value", "sub/", "sub\0"] {
         assert(scope_denied(std.dir.open_dir(d, bad)))
         assert(scope_denied(std.dir.open_child(base, bad)))
@@ -910,7 +989,7 @@ fn scoped_directories_refuse_escapes_and_preserve_rights(d: Dir) waits {
     let inner: std.dir.ScopedDir = result.unwrap(std.dir.open_child(base, "sub"))
     let pinned = result.unwrap(std.dir.open_dir(restricted, "base/sub"))
     let value = result.unwrap(std.dir.component(b"value"))
-    let found = result.unwrap(std.dir.stat_component_in(pinned, value))
+    let found = result.unwrap(std.dir.stat_in_raw(pinned, value))
     assert(same_metadata(found, result.unwrap(std.dir.stat_in(base, "sub/value"))))
     assert(same_metadata(found, result.unwrap(std.dir.stat_meta(restricted, "base/sub/value"))))
     let mut f = result
@@ -951,7 +1030,7 @@ fn scoped_directories_match_metadata_batches(d: Dir) waits {
     let base = result.unwrap(std.dir.open_dir(d, "base"))
     let mut h = result.unwrap(std.dir.entries(d, Some("base")))
     let name = result.unwrap(std.dir.component(b"base"))
-    let by_name = result.unwrap(std.dir.stat_meta_component(d, name))
+    let by_name = result.unwrap(std.dir.stat_meta_raw(d, name))
     assert(same_metadata(by_name, result.unwrap(std.dir.stat_meta(d, "base"))))
     let mut sub = result.unwrap(std.dir.entries_in(base, Some("sub")))
     let mut empty: Bytes = list.with_capacity(host.ENTRY_META_RECORD_BYTES)

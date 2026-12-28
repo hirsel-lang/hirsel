@@ -7,28 +7,27 @@ Paths resolve below the supplied Dir capability and cannot leave its tree.
 at issue and delivery. Their source contracts state which host effects remain
 when cancellation arrives at delivery.
 
-## Byte components
+## Raw paths
 
-A `dir.Component` is one owned name, not a path or a handle. `dir.component(take bytes)`
-checks it without consulting a directory: empty names give `Empty`, `.` and `..` give
-`Dot`, and names longer than 1023 bytes give `TooLong`. A slash or NUL gives
-`Separator(offset)` or `Nul(offset)` at the first such byte. POSIX backslash is an ordinary
-byte. There is no decoding or normalization. `dir.name_bytes(c)` borrows the bytes;
-`dir.name_text(c)` borrows them as text only if they are valid UTF-8.
+`dir.component(b)` checks one name of 1–1,023 bytes. `dir.raw_path(b)` checks a relative
+path of 1–4,095 bytes with a single slash between names. Both return
+`Result[RawPath, NameError]` and reject empty names, `.`, `..` and NUL.
+`dir.path_bytes(p)` borrows the exact bytes. `dir.path_text(p)` borrows them as text
+only when they are valid UTF-8. A `RawPath` grants no authority. A name the host cannot
+represent gives `Other(host.PATH_ENCODING)` (92) instead of a replacement name.
 
-`dir.list_components(d, mut out)` lists `d` itself. It appends `ByteEntry { name, kind }`
+`dir.list_raw(d, mut out, at)` lists `d` for `None` or the directory at `Some(path)`.
+It appends `ByteEntry { name, kind }`
 in unsigned byte order, keeping previous entries in place. It checks record counts, kind
 bytes, lengths and names; a malformed record or duplicate name gives `Io(Other(22))`.
-An error leaves `out` unchanged. Use this listing instead of text `list` when names may
-not be UTF-8.
+An error leaves `out` unchanged. Use this listing when names may not be UTF-8. Text `list`
+returns `NotUtf8` without publishing a partial result.
 
-`dir.stat_component(d, c)` reports the entry itself, including a final symbolic link.
-`dir.narrow_component(d, c)` opens an existing directory, never a final link, and retains
-read-only rights. Use the child `Dir` to address another component. `dir.rename_component`
-renames a directory within `d` under the same rules as `host.rename_dir`. `dir.rename_dir_bytes`
-provides the same operation for raw byte paths across parents. Both forms reject empty, `.`
-`..`, NUL and leading-slash components, never follow links, and never overwrite. A name may come
-from any source: each operation resolves it under the supplied live `Dir` when issued.
+`dir.stat_raw(d, c)` reports the entry itself, including a final symbolic link.
+`dir.narrow_raw(d, c)` opens an existing directory, never a final link, and retains
+read-only rights. `dir.create_dir_raw` creates a directory and `dir.remove_all_raw`
+removes a tree. `dir.rename_raw` moves a directory between any two checked paths below
+`d` with the no-link and no-overwrite rules of `host.rename_dir`.
 
 ## Directory views
 
@@ -46,25 +45,21 @@ one directory keep separate rights, even across a rename.
 | Operation | Required extra right | Result |
 |---|---|---|
 | `dir.open_regular(d, name)` | None | A read-only file pinned without following a link or opening a special file for data. |
-| `dir.open_regular_at(d, path)` | None | The same file as `open_regular`, at a `Bytes` path below `d`. |
-| `dir.classify_executable(mut f)` | `host.ClassifyExecutable` on the opening view | Whether any execute bit is set on that same file. A file from `open_regular`, `open_regular_at` or `open_regular_in` qualifies. |
+| `dir.classify_executable(mut f)` | `host.ClassifyExecutable` on the opening view | Whether any execute bit is set on that same file. A file from `open_regular` or `open_regular_in` qualifies. |
 | `dir.read_link(d, name, mut out)` | `host.ReadLinkData` | Appends the entire target and returns its byte count. Insufficient room gives `NoSpace` and leaves `out` unchanged. |
 | `dir.create_executable(d, name)` | `host.CreateExecutable` | A new write-only file with mode 0777 less the process umask. Its owner execute bit is verified on the descriptor. |
 | `dir.create_link(d, name, target)` | `host.CreateLink` | A new symbolic link containing the supplied bytes. |
 | `dir.root(d)` | `host.ReadRoot` | The absolute path that granted `d`, as written. |
 | `dir.posix_metadata(d, path)` | `host.ReadPosixMetadata` | A `PosixMetadata` for the entry at a `String` path below `d`. |
-| `dir.posix_metadata_component(d, name)` | The same two | The same for an entry of `d` itself. |
+| `dir.posix_metadata_raw(d, path)` | `host.ReadPosixMetadata` | The same metadata at a `RawPath` below `d`. |
 | `dir.effective_uid(d)` | `host.ReadEffectiveUid` | The process's effective user ID as a `u32`, to compare with an entry's `uid`. |
 | `file.create_mode(d, name, mode)` | `host.SetMode` | A new file with chosen permission bits, open for writing ([file](file.md)). An execute bit also needs `host.CreateExecutable`. |
 | `dir.cwd_relative(d)` | `host.DiscoverCwd` | The working directory's names below `d`, outermost first, or `[]` when it is `d`. |
 
-Each name is one `Component`. The path of `dir.open_regular_at` is one or more components
-joined by `/`, as raw bytes, so a name need not be UTF-8. No component may be a symbolic link,
-even one that stays below `d`, and only the returned file stays open. A scanner can therefore
-open any number of nested files from one `Dir`, where narrowing to each folder would keep
-every child `Dir` open until the run ends. An invalid path, a link, a folder or a special file
-gives `Denied`, and a missing component gives `NotFound`. A path of 4096 bytes or more gives
-`Other(36)`.
+These calls accept nested paths. No parent may be a symbolic link. `dir.open_regular`
+also refuses a final link, folder or special file with `Denied`. A missing name gives
+`NotFound`. Only the returned file stays open, so a scanner can open many nested files
+without keeping a directory handle for every folder.
 
 Both creates are exclusive and give `Exists` for
 any occupied name. For `create_executable`, a `WriteError` with `written == 1`
@@ -121,10 +116,10 @@ when a copyable, run-owned `Dir` is needed.
 ```
 pub type ScopedDir = HostDir
 pub fn dir.open_dir(d: Dir, p: String) -> Result[HostDir, IoError] waits
-pub fn dir.open_dir_component(d: Dir, name: Component) -> Result[HostDir, IoError] waits
+pub fn dir.open_dir_raw(d: Dir, name: RawPath) -> Result[HostDir, IoError] waits
 pub fn dir.open_child(d: HostDir, p: String) -> Result[HostDir, IoError] waits
-pub fn dir.open_child_component(d: HostDir, name: Component) -> Result[HostDir, IoError] waits
-pub fn dir.open_regular_in(d: HostDir, name: Component) -> Result[HostFile, IoError] waits
+pub fn dir.open_child_raw(d: HostDir, name: RawPath) -> Result[HostDir, IoError] waits
+pub fn dir.open_regular_in(d: HostDir, name: RawPath) -> Result[HostFile, IoError] waits
 pub fn dir.entries_in(d: HostDir, at: Option[String]) -> Result[HostEntries, IoError] waits
 pub fn dir.close(take d: HostDir)
 ```
@@ -211,9 +206,11 @@ pub type Kind = File | Directory | Symlink | Other
 pub fn host.entries(d: Dir, at: Option[String]) -> Result[HostEntries, IoError] waits
 pub fn host.next_entries(mut h: HostEntries, mut buf: Bytes) -> Result[u64, IoError] waits
 pub type Entry: send { name: String, kind: Kind }
+pub type ByteEntry: send { name: RawPath, kind: Kind }
 pub fn dir.entries(d: Dir, at: Option[String]) -> Result[HostEntries, IoError] waits
 pub fn dir.next_entries(mut h: HostEntries, mut buf: Bytes) -> Result[u64, IoError] waits
 pub fn dir.list(d: Dir, mut out: List[Entry], at: Option[String]) -> Result[(), file.Error] waits
+pub fn dir.list_raw(d: Dir, mut out: List[ByteEntry], at: Option[RawPath]) -> Result[(), file.Error] waits
 ```
 
 A listing reads the selected directory. `None` lists the root of `d` and `Some(p)`
@@ -262,9 +259,9 @@ None of these operations waits after issue
 ```
 pub type EntryMetadata { kind: Kind, size: u64, blocks: u64, inode: u64, dev: u64, modified_ns: i64 }
 pub fn dir.stat_meta(d: Dir, p: String) -> Result[EntryMetadata, IoError] waits
-pub fn dir.stat_meta_component(d: Dir, name: Component) -> Result[EntryMetadata, IoError] waits
+pub fn dir.stat_meta_raw(d: Dir, name: RawPath) -> Result[EntryMetadata, IoError] waits
 pub fn dir.stat_in(d: HostDir, p: String) -> Result[EntryMetadata, IoError] waits
-pub fn dir.stat_component_in(d: HostDir, name: Component) -> Result[EntryMetadata, IoError] waits
+pub fn dir.stat_in_raw(d: HostDir, name: RawPath) -> Result[EntryMetadata, IoError] waits
 pub fn dir.next_entries_meta(mut h: HostEntries, mut buf: Bytes) -> Result[u64, IoError] waits
 pub fn dir.entry_meta(buf: Bytes, at: u64) -> EntryMetadata noalloc
 ```
@@ -296,7 +293,7 @@ may have advanced, for instance if a name vanished during the batch.
 ## POSIX entry metadata
 
 ```
-pub fn dir.posix_metadata_in(d: HostDir, name: Component) -> Result[PosixMetadata, IoError] waits
+pub fn dir.posix_metadata_in(d: HostDir, name: RawPath) -> Result[PosixMetadata, IoError] waits
 pub fn dir.next_entries_posix_meta(mut h: HostEntries, mut buf: Bytes) -> Result[u64, IoError] waits
 pub fn dir.entry_posix_meta(buf: Bytes, at: u64) -> PosixMetadata noalloc
 ```
@@ -365,7 +362,11 @@ is never empty.
 ```
 pub opaque type Walker: send
 pub type WalkError { path: String, error: file.Error }
+pub type RawWalkError { path: Option[RawPath], error: file.Error }
 pub fn dir.walk(d: Dir, at: Option[String]) -> Walker
+pub fn dir.next(mut w: Walker) -> Result[Option[Entry], WalkError] waits
+pub fn dir.walk_raw(d: Dir, at: Option[RawPath]) -> Walker
+pub fn dir.next_raw(mut w: Walker) -> Result[Option[ByteEntry], RawWalkError] waits
 pub fn dir.next(mut w: Walker) -> Result[Option[Entry], WalkError] waits
 pub fn dir.skip(mut w: Walker)
 ```
@@ -390,8 +391,8 @@ A walk visits every entry below `at` (or below `d`'s root), depth first and in p
 a directory is returned before its contents. The entries of each directory come sorted
 bytewise by name, as `dir.list` returns them. This is Go's `fs.WalkDir` order: `a`,
 `a/x`, `a.txt`. It is a total order fixed by the tree's names, so it does not depend on the
-host's listing order. `Entry.name` is the path relative to `d`, with `at` as its first
-components, so it can be passed straight to `file.open(d, e.name, ..)`. The starting
+host's listing order. `next` gives a text `Entry`. For `next_raw`, `ByteEntry.name` is the raw path relative to `d`, with `at` as its first
+components, so it can be passed straight to `file.open_raw(d, e.name, ..)`. The starting
 directory itself is not returned.
 
 - **Pull, not callback.** `next` returns one entry per call, like `next_entries`, so the
@@ -406,9 +407,10 @@ directory itself is not returned.
   (A listing's kinds do not follow links, Listing above.) A directory replaced by a link
   between being returned and being listed gives `WalkError(path, Io(Denied))`, because
   `host.entries` does not follow a final link.
-- **Errors.** A directory whose listing fails returns `Error(WalkError(path, e))`, where
-  `path` is that directory's name relative to `d` and `e` is the listing's error,
-  including `NotUtf8` for a name that is not UTF-8. None of its entries is returned, and
+- **Errors.** `next_raw` reports `RawWalkError` with the directory path, or `None` for
+  the grant root. `next` reports `WalkError(path, e)` with a text path and gives
+  `NotUtf8` if any name in the listing cannot be decoded. No entries from a failed
+  listing are returned, and
   the next `next` goes on with its next sibling. So one unreadable directory is reported
   and the rest of the tree is still walked, as with Go's `WalkDir` given a callback that
   returns nil. A failure of the start itself is returned once, and then `next` returns

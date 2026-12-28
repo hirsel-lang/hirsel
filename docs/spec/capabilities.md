@@ -176,7 +176,7 @@ text that the program reads.
 the view gets it. `dir.restrict` keeps it only when listed.
 
 A view with `ReadPosixMetadata` lets `dir.posix_metadata` and
-`dir.posix_metadata_component` read an entry's owner, group, device, inode, permission bits and the time its
+`dir.posix_metadata_raw` read an entry's owner, group, device, inode, permission bits and the time its
 inode last changed. The mode includes execute bits. `ClassifyExecutable` independently allows
 `host.classify_executable`. Neither right implies the other. A directory opened
 below the view inherits each right, and `dir.restrict` keeps only the listed rights. A
