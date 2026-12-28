@@ -145,7 +145,84 @@ fn commit_release(
     Ok(())
 }
 
-/// Makes `record` the Place's current release. An open Prepare starts again for it.
+/// The newest Places record of the App at `place`.
+fn kept_places(
+    c: Control,
+    db: store.Db,
+    place: u64,
+) -> Result[Option[Inline[u8, 32]], MoveError] waits {
+    let reader = store.reader(db) ?=> |_| Storage
+    let named = store.get(reader, store.snapshot(db), c.tables.places_records, place)
+        ?=> |_| Storage
+    Ok(
+        match named {
+            Some(kept) => Some(kept.digest),
+            None => None,
+        },
+    )
+}
+
+/// The created Places of the App at `place` that `node` has or is about to get. A move that ended
+/// early may have left some there.
+fn births_at(
+    c: Control,
+    db: store.Db,
+    place: u64,
+    node: u64,
+) -> Result[List[Inline[u8, 41]], MoveError] waits {
+    let mut held: List[Inline[u8, 41]] = list.new()
+    let mut births = app_births(c, db, place)?
+    std.list.sort_ordered(mut births)
+    for birth in births {
+        let Some(row) = live_place_row(c, db, birth)? else {
+            continue
+        }
+        if row.kernel.incumbent_node != node && !permitted_to(row, node) {
+            continue
+        }
+        if let Some(scope) = view row.scope {
+            if let Some(at) = place_scope_identity(scope) {
+                list.push(mut held, at.birth)
+            }
+        }
+    }
+    Ok(take held)
+}
+
+/// What `node` is asked to make ready for the Place now.
+fn prepare_order(
+    c: Control,
+    db: store.Db,
+    place: u64,
+    node: u64,
+    incarnation: u64,
+    record: Inline[u8, 32],
+    attempt: u64,
+    first: bool,
+) -> Result[platform.operator.PrepareOrder, MoveError] waits {
+    let places = match kept_places(c, db, place)? {
+        Some(
+            newest,
+        ) => Some(platform.operator.PreparePlaces(
+            record: newest,
+            kept: births_at(c, db, place, node)?,
+        )),
+        None => None,
+    }
+    Ok(platform.operator.PrepareOrder(
+        place,
+        node,
+        incarnation,
+        record,
+        attempt,
+        upgrade: false,
+        first,
+        places: take places,
+    ))
+}
+
+/// Makes `record` the Place's current release. An open Prepare starts again when it was asked for
+/// another record or another list of the App's Places.
 pub fn release_record(
     mut c: Control,
     mut db: store.Db,
@@ -154,6 +231,7 @@ pub fn release_record(
     activation: Option[u64],
 ) -> Result[(), MoveError] waits {
     let next = Release(record, activation)
+    let places = kept_places(c, db, place)?
     let row = match release_row(c, db, place)? {
         None => ReleaseRow(
             current: take next,
@@ -166,8 +244,11 @@ pub fn release_record(
         ),
         Some(
             old,
-        ) if old.current.record
-            == record => ReleaseRow(
+        ) if old.current.record == record
+            && prepares_places(
+                old,
+                places,
+            ) => ReleaseRow(
             current: take next,
             previous: clone(old.previous),
             attempt: old.attempt,
@@ -190,17 +271,24 @@ pub fn release_record(
                 order,
             ) => ReleaseRow(
                 current: take next,
-                previous: Some(clone(old.current)),
+                previous: if old.current.record == record {
+                    clone(old.previous)
+                } else {
+                    Some(clone(old.current))
+                },
                 attempt: old.attempt + 1,
-                preparing: Some(platform.operator.PrepareOrder(
-                    place,
-                    node: order.node,
-                    incarnation: order.incarnation,
-                    record,
-                    attempt: old.attempt + 1,
-                    upgrade: false,
-                    first: option.is_some(old.pending),
-                )),
+                preparing: Some(
+                    prepare_order(
+                        c,
+                        db,
+                        place,
+                        order.node,
+                        order.incarnation,
+                        record,
+                        old.attempt + 1,
+                        option.is_some(old.pending),
+                    )?,
+                ),
                 pending: clone(old.pending),
                 refusal: None,
                 upgrade: clone(old.upgrade),
@@ -208,6 +296,22 @@ pub fn release_record(
         },
     }
     commit_release(mut c, mut db, place, row, None)
+}
+
+/// The Places record that the order names.
+fn places_named(order: platform.operator.PrepareOrder) -> Option[Inline[u8, 32]] {
+    match view order.places {
+        Some(places) => Some(places.record),
+        None => None,
+    }
+}
+
+/// Whether the Place's open Prepare, if it has one, was asked for these Places.
+fn prepares_places(row: ReleaseRow, places: Option[Inline[u8, 32]]) -> bool {
+    match view row.preparing {
+        Some(order) => places_named(order) == places,
+        None => true,
+    }
 }
 
 /// Records a first placement's command before asking the target to build it. The command stays
@@ -398,7 +502,9 @@ pub fn prepare_start(
         return Error(TargetUnhealthy)
     }
     if let Some(open) = map.get(c.prepares, place) {
-        if open.order.node == target && open.order.incarnation == incarnation {
+        if open.order.node == target
+            && open.order.incarnation == incarnation
+            && places_named(open.order) == kept_places(c, db, place)? {
             return Ok(open.order.attempt)
         }
     }
@@ -433,15 +539,18 @@ pub fn prepare_start(
         current: clone(row.current),
         previous: clone(row.previous),
         attempt,
-        preparing: Some(platform.operator.PrepareOrder(
-            place,
-            node: target,
-            incarnation,
-            record: row.current.record,
-            attempt,
-            upgrade: false,
-            first: option.is_some(row.pending),
-        )),
+        preparing: Some(
+            prepare_order(
+                c,
+                db,
+                place,
+                target,
+                incarnation,
+                row.current.record,
+                attempt,
+                option.is_some(row.pending),
+            )?,
+        ),
         pending: clone(row.pending),
         refusal: None,
         upgrade: clone(row.upgrade),
@@ -466,6 +575,7 @@ fn prepare_admits(
         return Ok(
             open.order.node == node
                 && open.order.incarnation == incarnation
+                && places_named(open.order) == kept_places(c, db, place)?
                 && open.state == Some(PrepareReady),
         )
     }
@@ -821,6 +931,7 @@ fn drop_step(
         attempt: drop.attempt,
         upgrade: false,
         first: false,
+        places: None,
     )
     let Some(take sig) = sign_bytes(d.signer, platform.operator.drop_prepared_message(order)) else {
         return Error(Storage)

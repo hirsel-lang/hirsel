@@ -532,7 +532,9 @@ move.
 - **The order.** `PrepareOrder` names the Place, the target node and its incarnation, the
   digest of the release's admission record and an attempt. Attempts of a Place only grow.
   The order carries nothing else of the release: the host reads the record from the Fleet
-  bucket and checks it against that digest. The Fleet key signs the order ("The signed order
+  bucket and checks it against that digest. For an App that created Places it also names the
+  digest of the newest Places record the controller keeps, and the births of the App that the
+  host holds already or has a Permit for. The Fleet key signs the order ("The signed order
   names the Place", FLT-10).
 - **`PrepareAsk(order, signature)`** starts the attempt and answers at once with
   `PrepareAnswer(Some(report))`. The report names the order it speaks for and its state:
@@ -577,6 +579,9 @@ move.
   the previous release (record digest and activation), the highest attempt and the open
   Prepare. The open Prepare always names the current release: recording a new release starts
   a new attempt on the same host. The row goes in the transaction that removes the Place.
+- **A newer Places record.** An open Prepare that names an older Places record admits no
+  Permit. The next recording of the release, drain step or recovery step starts a new attempt
+  on the same host with the newest digest.
 - **No Permit before `PrepareReady`.** For a Place with a release row, a move, a co-move of a
   unit and a recovery Permit to a host other than the holder need an open Prepare of the
   current release that this incarnation of the target answered with `PrepareReady`. Without
@@ -614,6 +619,7 @@ move.
 
 Laws `fleet_permit_waits_for_the_prepared_release`,
 `fleet_prepare_outlives_controller_and_target_restarts`,
+`fleet_prepare_starts_again_for_a_newer_list_of_created_places`,
 `fleet_prepare_ends_only_without_progress`,
 `fleet_prepare_moves_on_to_the_controllers_own_host`,
 `fleet_retired_place_drops_its_prepared_copy`,
