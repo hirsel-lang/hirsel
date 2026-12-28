@@ -454,7 +454,14 @@ fn append_birth_routes_in(
         }
         let mut visible = false
         let mut loopback = h.dev_host
-        for service in config.services {
+        let mut services = st(store.find(
+            reader,
+            snap,
+            h.t.unsettled_services,
+            Included(clone(id)),
+            Included(clone(id)),
+        ))?
+        while let Some((_, service)) = st(store.next(reader, mut services))? {
             if service.closed || option.is_none(effective_surface(config, service)) {
                 continue
             }
@@ -1247,21 +1254,9 @@ fn approved_service(
     let snap = store.snapshot(h.db)
     let row = st(store.get(reader, snap, h.t.place_configs, scope.class))?
         ?=> |_| Denied("the Place's class is gone")
-    approved_service_at(h, scope, peer, reader, snap, row, service_index(row, peer.birth), draining)
-}
-
-fn approved_service_at(
-    h: Host,
-    scope: ServiceScope,
-    peer: runner.WirePeer,
-    reader: store.Reader,
-    snap: store.Snapshot,
-    row: PlacesRow,
-    index: Option[u64],
-    draining: bool,
-) -> Result[(BirthService, GroupRow, bool), Refused] waits {
-    let at = index ?=> |_| Denied("the Place is not exposed")
-    let service = view row.services[at]
+    let key = service_key(scope.class, peer.birth)
+    let service = st(store.get(reader, snap, h.t.place_services, key))?
+        ?=> |_| Denied("the Place is not exposed")
     let group = st(store.get(reader, snap, h.t.groups, peer.birth))?
         ?=> |_| Denied("no Place has the requested birth")
     let Some(class) = group_config(group) else {
@@ -1283,7 +1278,7 @@ fn approved_service_at(
     if option.is_some(cut_of(h, peer.birth)) {
         return Error(Denied("a deploy is replacing the Place's release"))
     }
-    Ok((clone(service), take group, wake))
+    Ok((take service, take group, wake))
 }
 
 pub fn front_open_wire(
@@ -1312,13 +1307,12 @@ fn front_reserve(
     let Some(class) = group_config(group) else {
         return Error(Denied("the requested birth is not a created Place"))
     }
-    let row = places_config_row(h, class)? ?=> |_| Denied("the Place's class is gone")
-    let at = service_index(row, peer.birth) ?=> |_| Denied("the Place is not exposed")
+    let held = birth_service(h, class, peer.birth)? ?=> |_| Denied("the Place is not exposed")
     let scope = ServiceScope(
         class: clone(class),
         birth: clone(peer.birth),
-        incarnation: row.services[at].incarnation,
-        publication: row.services[at].publication,
+        incarnation: held.incarnation,
+        publication: held.publication,
     )
     let (service, _, wake) = approved_service_cached(mut h, scope, peer)?
     let generation = match serving_ready(h, peer.birth) {
@@ -1376,63 +1370,6 @@ fn approved_service_key(
     )
 }
 
-// A publication check needs one service, but the Store keeps every service of the
-// class in one row. Share one decoded row across peers at this Catalog version.
-// Volatile changes still invalidate the per-peer decisions, including cutovers.
-type ClassServices {
-    id: PlacesId,
-    row: PlacesRow,
-    by_birth: Map[String, u64],
-}
-
-fn class_services(id: PlacesId, row: PlacesRow, allowance: u64) -> Option[ClassServices] {
-    // All storage retained by the copy and index stays charged to the host. A
-    // class too large for this allowance is served directly from the Store.
-    let saved = isolate(
-        scoped fn() -> Result[ClassServices, Capacity] {
-            bound bytes allowance {
-                let mut by_birth: Map[String, u64] = map.new()
-                for i in 0u64 .. list.len(row.services) {
-                    map.insert(mut by_birth, string.from(row.services[i].birth), i)
-                }
-                ClassServices(id: clone(id), row: clone(row), by_birth: take by_birth)
-            }
-        },
-    )
-    match take saved {
-        Ok(Ok(Ok(take found))) => Some(take found),
-        Ok(Ok(Error(_))) | Error(_) => None,
-        Ok(Error(take causes)) => {
-            for cause in causes {
-                if let Capacity(_) = cause.kind {
-                    return None
-                }
-            }
-            fail_causes(take causes)
-        },
-    }
-}
-
-fn approved_class_service(
-    mut h: Host,
-    scope: ServiceScope,
-    peer: runner.WirePeer,
-) -> Result[(BirthService, GroupRow, bool), Refused] waits {
-    let reader = st(store.reader(h.db))?
-    let snap = store.snapshot(h.db)
-    if let Some(saved) = view h.serving_cache.class_services {
-        if same_places(scope.class, saved.id) {
-            let at = option.copied(map.get(saved.by_birth, peer.birth))
-            return approved_service_at(h, scope, peer, reader, snap, saved.row, at, false)
-        }
-    }
-    h.serving_cache.class_services = None
-    let row = st(store.get(reader, snap, h.t.place_configs, scope.class))?
-        ?=> |_| Denied("the Place's class is gone")
-    h.serving_cache.class_services = class_services(scope.class, row, h.policy.metadata_bytes)
-    approved_service_at(h, scope, peer, reader, snap, row, service_index(row, peer.birth), false)
-}
-
 fn approved_service_cached(
     mut h: Host,
     scope: ServiceScope,
@@ -1443,7 +1380,7 @@ fn approved_service_cached(
     if let Some(found) = map.get(h.serving_cache.approved, key) {
         return clone(found)
     }
-    let result = approved_class_service(mut h, scope, peer)
+    let result = approved_service(h, scope, peer, false)
     if map.len(h.serving_cache.approved) >= 256u64 {
         h.serving_cache.approved = map.new()
     }

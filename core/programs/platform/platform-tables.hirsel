@@ -81,6 +81,11 @@ pub opaque type Tables {
     reservations: store.Table[String, ReservationRow],
     places: PlaceTables,
     place_configs: store.Table[PlacesId, PlacesRow],
+    place_services: store.Table[(PlacesId, String), BirthService],
+    /// By class, the services that still serve, hold a connection or owe an end.
+    unsettled_services: store.Index[PlacesId, (PlacesId, String), BirthService, ()],
+    /// The last number a class gave a publication, a grant or a connection. Absent is zero.
+    place_serials: store.Table[PlacesId, u64],
     place_templates: store.Table[operator.PlaceIdentity, Bytes],
     calls: CallTables,
     place_repairs: store.Table[String, ChildRepair],
@@ -370,7 +375,7 @@ pub fn declare_catalog(mut d: store.Declare, db: store.Db) -> Result[Tables, Ref
         Ok(take table) => take table,
         Error(take e) => return Error(declaration_refused(d, take e)),
     }
-    match declare_tables(mut d, before, take clears) {
+    match declare_tables(mut d, db, before, take clears) {
         Ok(take tables) => Ok(take tables),
         Error(take e) => Error(declaration_refused(d, take e)),
     }
@@ -425,8 +430,107 @@ fn expect_tables(before: store.Snapshot) -> Result[(), store.Error] waits {
     Ok(())
 }
 
+/// Gives each service a row of its own. Earlier releases kept a class's services and its last
+/// number inside the class row, in one of three shapes.
+fn split_place_configs(
+    mut d: store.Declare,
+    db: store.Db,
+    before: store.Snapshot,
+) -> Result[(), store.Error] waits {
+    let into = SplitPlaces(
+        classes: store.seed_target(
+            mut d,
+            "platform.place_classes",
+            places_id_key(),
+            std.codec.of(),
+        )?,
+        services: store.seed_target(
+            mut d,
+            "platform.place_services",
+            service_id_key(),
+            std.codec.of(),
+        )?,
+        serials: store.seed_target(
+            mut d,
+            "platform.place_serials",
+            places_id_key(),
+            std.codec.of_u64(),
+        )?,
+    )
+    let reader = store.reader(db)?
+    let serviced: std.codec.Codec[ServicedPlacesRow] = std.codec.of()
+    let named: std.codec.Codec[NamedPlacesRow] = std.codec.of()
+    if reads_place_configs(reader, before, serviced)? {
+        carry_place_configs(mut d, into, take serviced, split_places_row)
+    } else if reads_place_configs(reader, before, named)? {
+        carry_place_configs(mut d, into, take named, split_named_places_row)
+    } else {
+        carry_place_configs(mut d, into, std.codec.of(), split_former_places_row)
+    }
+}
+
+fn reads_place_configs[V](
+    reader: store.Reader,
+    before: store.Snapshot,
+    shape: std.codec.Codec[V],
+) -> Result[bool, store.Error] waits {
+    if !store.has_table(before, "platform.place_configs")? {
+        return Ok(false)
+    }
+    let found = store.snapshot_rows(
+        reader,
+        before,
+        "platform.place_configs",
+        places_id_key(),
+        shape,
+    )
+    if let Error(Schema(_)) = view found {
+        return Ok(false)
+    }
+    let _ = found?
+    Ok(true)
+}
+
+fn carry_place_configs[V](
+    mut d: store.Declare,
+    into: SplitPlaces,
+    take shape: std.codec.Codec[V],
+    fold: StaticFn[
+        fn(
+            mut store.Seed,
+            mut store.Lookup,
+            SplitPlaces,
+            PlacesId,
+            take V,
+        ) -> Result[(), store.Error],
+    ],
+) -> Result[(), store.Error] {
+    let source = store.former_table(mut d, "platform.place_configs", places_id_key(), take shape)?
+    store.seed_from_former(
+        mut d,
+        "platform.place_classes",
+        source,
+        [store.owns(into.classes), store.owns(into.services), store.owns(into.serials)],
+        store.read_list(0, []),
+        into,
+        fold,
+    )
+}
+
+fn unsettled_service(
+    key: (PlacesId, String),
+    service: BirthService,
+) -> Result[List[PlacesId], Capacity] {
+    if service_settled(service) {
+        Ok([])
+    } else {
+        Ok([clone(key.0)])
+    }
+}
+
 fn declare_tables(
     mut d: store.Declare,
+    db: store.Db,
     before: store.Snapshot,
     take stream_clears: store.Table[operator.StreamEntry, operator.StreamClearReceipt],
 ) -> Result[Tables, store.Error] waits {
@@ -439,8 +543,7 @@ fn declare_tables(
         (),
         restore_deployment_member_row,
     )?
-    store.evolve(mut d, "platform.place_configs", store.read_list(0, []), (), name_places_row)?
-    store.evolve(mut d, "platform.place_configs", store.read_list(0, []), (), restore_places_row)?
+    split_place_configs(mut d, db, before)?
     store.evolve(mut d, "platform.dev_members", store.read_list(0, []), (), restore_dev_member_row)?
     store.evolve(
         mut d,
@@ -529,6 +632,22 @@ fn declare_tables(
     ] {
         store.former(mut d, name)?
     }
+    let service_value: std.codec.Codec[BirthService] = std.codec.of()
+    let mut service_table = store.declare_table_with(
+        mut d,
+        "platform.place_services",
+        service_id_key(),
+        service_value,
+    )?
+    let unsettled_services = store.index(
+        mut d,
+        mut service_table,
+        "unsettled",
+        Many,
+        unsettled_service,
+        places_id_key(),
+    )?
+    let place_services = store.finish(mut d, take service_table)?
     let unrestricted = Some(
         declared(
             mut d,
@@ -962,7 +1081,15 @@ fn declare_tables(
             std.codec.key_of(),
             std.codec.of_bytes(),
         )?,
-        place_configs: declared(mut d, "platform.place_configs", places_id_key(), std.codec.of())?,
+        place_configs: declared(mut d, "platform.place_classes", places_id_key(), std.codec.of())?,
+        place_services: take place_services,
+        unsettled_services: take unsettled_services,
+        place_serials: declared(
+            mut d,
+            "platform.place_serials",
+            places_id_key(),
+            std.codec.of_u64(),
+        )?,
         calls: declare_calls(mut d)?,
         place_repairs: declared(
             mut d,
