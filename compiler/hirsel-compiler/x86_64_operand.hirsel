@@ -46,11 +46,17 @@ const LOW_EXTEND: u64 = 8192
 
 const WIDE_PRODUCT: u64 = 16384
 
+const REPEATED_COMPARE: u64 = 32768
+
 // After immediate folding, later passes can rename or remove these operands.
 // Include the operations float lowering and address fusion can introduce.
 fn patterns(ops: List[machine.Op]) -> u64 {
     let mut found = 0u64
+    let mut compares = 0u64
     for o in view ops {
+        if let machine.Cmp(..) | machine.CmpImm(..) = o {
+            compares += 1
+        }
         found = found
             | match o {
                 machine.Wide(op: machine.UMul) => WIDE_PRODUCT,
@@ -183,6 +189,9 @@ fn patterns(ops: List[machine.Op]) -> u64 {
                     | machine.Define(..) => 0u64,
             }
     }
+    if compares > 1 {
+        found = found | REPEATED_COMPARE
+    }
     found
 }
 
@@ -250,13 +259,15 @@ fn tighten_with(
     if list.is_empty(ins) {
         drop_dead_words(mut p, mut ins, mut scratch, true)
     }
+    if any & REPEATED_COMPARE != 0 {
+        drop_repeated_compares(mut p, kinds)
+    }
     if any & SLOT_READ != 0 {
         read_slots(mut p, mut ins, mut scratch, kinds)
     }
     if any & PACK_OP != 0 {
         forward_pack_scratch(mut p, mut ins, mut scratch)
     }
-    drop_unread_constants(mut p, mut ins, machine.R15, true)
     if any & ZERO_WORD != 0 {
         lift_zeros(mut p, kinds)
         if any & BIT_RESULT != 0 {
@@ -2314,7 +2325,8 @@ fn compact_jumps(mut p: machine.Plan) {
 
 // Whether block `t` starts by adding a register to a sum of two that block `i` made. An access
 // takes two registers, so apart the second addition still folds into it and joined neither does.
-// A sum compared at once asks for a carry and is no address.
+// A sum compared at once asks for a carry and is no address. Nor does a sum join the access once
+// the register it added holds another word.
 fn splits_sum(p: machine.Plan, i: u64, t: u64) -> bool {
     let next = view p.blocks[t].ops
     let mut at = past(next, 0)
@@ -2347,12 +2359,15 @@ fn splits_sum(p: machine.Plan, i: u64, t: u64) -> bool {
     parts = parts | reg_bit(s)
     let ops = view p.blocks[i].ops
     let mut j = list.len(ops)
+    let mut lost = 0u64
     while j > 0 && parts != 0 {
         j -= 1
-        if let machine.Arith(op: machine.Add, dst: w, ..) = ops[j] && parts & reg_bit(w) != 0 {
-            return true
+        if let machine.Arith(op: machine.Add, dst: w, src: x) = ops[j] && parts & reg_bit(w) != 0 {
+            return lost & reg_bit(x) == 0
         }
-        parts = parts & ~reg_effect(p, ops, j).1
+        let (_, writes) = reg_effect(p, ops, j)
+        lost = lost | writes
+        parts = parts & ~writes
     }
     false
 }
@@ -3626,15 +3641,8 @@ fn read_from(reads: List[bool], t: u64) -> bool {
 }
 
 // Whether `r` is read again after op `from` of block `i`, given that for the entry of each
-// block and whether a return reads it.
-fn read_after(
-    p: machine.Plan,
-    reads: List[bool],
-    r: u8,
-    returned: bool,
-    i: u64,
-    from: u64,
-) -> bool {
+// block. A return reads nothing.
+fn read_after(p: machine.Plan, reads: List[bool], r: u8, i: u64, from: u64) -> bool {
     let ops = view p.blocks[i].ops
     let bit = reg_bit(r)
     let mut read = read_from(reads, i + 1)
@@ -3649,14 +3657,9 @@ fn read_after(
         } else if let machine.Branch(to: t, ..) = ops[j] {
             read = read || read_from(reads, t)
         } else if let machine.Ret = ops[j] {
-            read = returned
+            read = false
         } else if let machine.Trap = ops[j] {
             read = false
-        } else if let machine.Call(
-            member.Function(_) | member.Runtime(_),
-            _,
-        ) = ops[j] && r == machine.R15 {
-            continue
         } else {
             let (used, defs) = reg_effect(p, ops, j)
             read = used & bit != 0 || read && defs & bit == 0
@@ -3669,10 +3672,8 @@ fn read_after(
 }
 
 // Remove constants in `r` that nothing reads again, where liveness has to assume a reader. It
-// counts every return as one of r11, for a second result, and every call as one of r15, for
-// the context that contained code keeps there. A constant in r15 shows that this plan keeps
-// none, and then a call only gives the register back.
-fn drop_unread_constants(mut p: machine.Plan, mut ins: List[u64], r: u8, returned: bool) {
+// counts every return as one of r11, for a second result.
+fn drop_unread_constants(mut p: machine.Plan, mut ins: List[u64], r: u8) {
     let mut found: List[(u64, u64)] = []
     for i in 0u64 .. list.len(p.blocks) {
         for j in 0u64 .. list.len(p.blocks[i].ops) {
@@ -3691,14 +3692,14 @@ fn drop_unread_constants(mut p: machine.Plan, mut ins: List[u64], r: u8, returne
         changed = false
         for k in 0u64 .. list.len(reads) {
             let i = list.len(reads) - 1 - k
-            if !reads[i] && read_after(p, reads, r, returned, i, 0) {
+            if !reads[i] && read_after(p, reads, r, i, 0) {
                 reads[i] = true
                 changed = true
             }
         }
     }
     for (i, j) in found {
-        if !read_after(p, reads, r, returned, i, j + 1) {
+        if !read_after(p, reads, r, i, j + 1) {
             p.blocks[i].ops[j] = machine.Term
             list.clear(mut ins)
         }
