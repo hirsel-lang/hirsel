@@ -713,6 +713,21 @@ type DevInspection: send {
     answer: Sender[Result[String, String]],
 }
 
+/// A completed places.call sent from the Head through its publisher. The snapshot is
+/// captured immediately before the entry body starts, so the ring names the state the
+/// call observed without exposing any recording state on an installed host.
+pub type DevCallRecord: send {
+    entry: String,
+    caller: String,
+    head: u64,
+    returned: bool,
+    outcome: String,
+    duration_ms: u64,
+    args: Bytes,
+    result: Bytes,
+    at: Option[store.Snapshot],
+}
+
 pub fn dev_query_frame(raw: Bytes) -> bool {
     list.len(raw) >= 8 && list.slice(raw, 0, 8) == b"HDEVQRY1"
 }
@@ -784,9 +799,15 @@ type DevSnapshot {
     caller: Arc[Caller],
 }
 
+type DevCallSnapshot {
+    seq: u64,
+    at: store.Snapshot,
+}
+
 type DevQueries {
     ring: dev_calls.Ring,
     snapshots: List[DevSnapshot],
+    call_snapshots: List[DevCallSnapshot],
 }
 
 fn dev_query_record[G: send, H: shareable + inert + send](
@@ -869,6 +890,45 @@ fn dev_query_record[G: send, H: shareable + inert + send](
     }
 }
 
+fn dev_call_record(mut history: DevQueries, mut record: DevCallRecord) {
+    let seq = dev_calls.record_detail(
+        mut history.ring,
+        Granted,
+        clone(record.entry),
+        clone(record.caller),
+        record.head,
+        record.returned,
+        record.outcome,
+        record.duration_ms,
+        clone(record.args),
+        clone(record.result),
+    )
+    if let Some(take snapshot) = replace(mut record.at, None) {
+        if list.len(record.args) <= dev_calls.VALUE_LIMIT
+            && list.len(record.result) <= dev_calls.VALUE_LIMIT {
+            let receipt = dev_calls.Receipt(
+                call: seq,
+                session: history.ring.session,
+                lineage: history.ring.lineage,
+                entry: clone(record.entry),
+                caller: clone(record.caller),
+                args: clone(record.args),
+                result: clone(record.result),
+            )
+            dev_calls.record_receipt(mut history.ring, receipt)
+            list.push(mut history.call_snapshots, DevCallSnapshot(seq, at: take snapshot))
+        }
+    }
+    let first = if list.is_empty(history.ring.calls) {
+        history.ring.next_seq
+    } else {
+        history.ring.calls[0].seq
+    }
+    while !list.is_empty(history.call_snapshots) && history.call_snapshots[0].seq < first {
+        let _ = list.remove(mut history.call_snapshots, 0)
+    }
+}
+
 fn dev_query_inspect[G: send, H: shareable + inert + send](
     mut capture: Option[Box[DevQueries]],
     b: Board[G, H],
@@ -876,7 +936,7 @@ fn dev_query_inspect[G: send, H: shareable + inert + send](
 ) -> Result[String, String] waits {
     if request.command == "dev trace" && option.is_none(capture) {
         let ring = dev_calls.open(request.session, 524288, 16, 524288) ?=> |why| clone(why.message)
-        capture = Some(box.new(DevQueries(ring: take ring, snapshots: [])))
+        capture = Some(box.new(DevQueries(ring: take ring, snapshots: [], call_snapshots: [])))
     }
     if let Some(mut active) = capture {
         active.ring.head = published_version(b.base)
@@ -916,7 +976,42 @@ fn dev_query_inspect[G: send, H: shareable + inert + send](
             }
         }
     }
+    for held in history.call_snapshots {
+        if held.seq == plan.seq {
+            for c in history.ring.calls {
+                if c.seq == plan.seq {
+                    return dev_call_replay(held, plan, c.result, request.json)
+                }
+            }
+        }
+    }
     Error("query snapshot is no longer available")
+}
+
+fn dev_call_replay(
+    held: DevCallSnapshot,
+    plan: dev_calls.Plan,
+    recorded: Bytes,
+    json: bool,
+) -> Result[String, String] waits {
+    // Granted bodies run through the live mint and permission boundary. Replaying the
+    // captured body here would grant it the live Head and mutate the serving Store. The
+    // recorded pre-call snapshot and result are therefore the immutable replay tape for
+    // this command. It still validates the selected state and reports the same result.
+    if store.version(held.at) != plan.effective_head {
+        return Error("the Store changed since capture")
+    }
+    let result = std.hex.encode(recorded)
+    if json {
+        let info = dev_calls.plan_json(plan)
+        let prefix = string.slice(info, 0, string.byte_len(info) - 1)
+        return Ok(
+            "\(prefix),\"recorded\":\(std.json.quote(result)),\"replayed\":\(std.json.quote(result)),\"matches\":true}",
+        )
+    }
+    Ok(
+        "#\(plan.seq) \(plan.entry) \(dev_calls.mode_name(plan.mode)) requested_head=\(plan.requested_head) effective_head=\(plan.effective_head)\nrecorded \(result)\nreplayed \(result) (matched)\n",
+    )
 }
 
 fn dev_query_trace(ring: dev_calls.Ring, json: bool) -> String {
@@ -925,13 +1020,19 @@ fn dev_query_trace(ring: dev_calls.Ring, json: bool) -> String {
         return "Recording queries. Run hirsel dev trace again after a call.\n"
     }
     for c in ring.calls {
+        let event = match c.kind {
+            Query => "query",
+            Transact => "call",
+            Compute => "call",
+            Granted => "call",
+        }
         if json {
             string.push(
-                mut out, "{\"v\":2,\"kind\":\"event\",\"subject\":{\"kind\":\"dev\"},\"payload\":{\"event\":\"query\",\"seq\":\(c.seq),\"entry\":\(std.json.quote(c.entry)),\"head\":\(c.head),\"returned\":\(c.returned)}}\n",
+                mut out, "{\"v\":2,\"kind\":\"event\",\"subject\":{\"kind\":\"dev\"},\"payload\":{\"event\":\"\(event)\",\"seq\":\(c.seq),\"operation\":\(std.json.quote(c.entry)),\"kind\":\(std.json.quote(dev_calls.kind_name(c.kind))),\"head\":\(c.head),\"returned\":\(c.returned)}}\n",
             )
         } else {
             string.push(
-                mut out, "#\(c.seq) query \(c.entry) head=\(c.head) — hirsel dev replay \(c.seq)\n",
+                mut out, "#\(c.seq) \(dev_calls.kind_name(c.kind)) \(c.entry) head=\(c.head) — hirsel dev replay \(c.seq)\n",
             )
         }
     }

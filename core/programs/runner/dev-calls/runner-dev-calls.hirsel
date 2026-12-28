@@ -10,7 +10,7 @@ fn magic() -> Bytes {
     b"HDCRING1"
 }
 
-const VERSION: u64 = 1
+const VERSION: u64 = 2
 
 const HEADER_BYTES: u64 = 88
 
@@ -29,8 +29,8 @@ pub const NAME_LIMIT: u64 = 256
 /// The most argument or returned-value bytes a call keeps for replay.
 pub const VALUE_LIMIT: u64 = 65536
 
-// seq, lineage, head, kind, flags, then four length words.
-const CALL_FIXED: u64 = 58
+// seq, lineage, head, duration, kind, flags, then five length words.
+const CALL_FIXED: u64 = 74
 
 // call, session, lineage, then four length words.
 const RECEIPT_FIXED: u64 = 56
@@ -50,11 +50,13 @@ pub type Call {
     seq: u64,
     lineage: u64,
     head: u64,
+    duration_ms: u64,
     kind: CallKind,
     returned: bool,
     state_kept: bool,
     entry: String,
     caller: String,
+    outcome: String,
     args: Option[Bytes],
     result: Bytes,
 }
@@ -148,6 +150,7 @@ fn call_cost(c: Call) -> u64 {
     CALL_FIXED
         + string.byte_len(c.entry)
         + string.byte_len(c.caller)
+        + string.byte_len(c.outcome)
         + args_len
         + list.len(c.result)
 }
@@ -207,6 +210,16 @@ fn reversed[T](take xs: List[T]) -> List[T] {
     out
 }
 
+fn receipt_cost_for(ring: Ring, call: u64) -> u64 {
+    let mut total: u64 = 0
+    for r in ring.receipts {
+        if r.call == call {
+            total += receipt_cost(r)
+        }
+    }
+    total
+}
+
 // Drops the oldest calls (and receipts claiming them) until the ring fits both bounds.
 // The newest call always stays.
 fn evict(mut ring: Ring) {
@@ -215,6 +228,7 @@ fn evict(mut ring: Ring) {
     let mut size = retained_bytes(ring)
     while n - drop > 1 && (n - drop > ring.capacity || size > ring.byte_limit) {
         size -= call_cost(ring.calls[drop])
+        size -= receipt_cost_for(ring, ring.calls[drop].seq)
         drop += 1
     }
     if drop == 0 {
@@ -249,6 +263,28 @@ pub fn record(
     args: Bytes,
     result: Bytes,
 ) -> u64 {
+    let outcome = if returned {
+        "returned"
+    } else {
+        "failed"
+    }
+    record_detail(mut ring, kind, entry, caller, head, returned, outcome, 0, args, result)
+}
+
+/// Records a call with the named outcome and elapsed time. The same value limits as wire
+/// queries apply to the arguments and result, while the operation metadata is always kept.
+pub fn record_detail(
+    mut ring: Ring,
+    kind: CallKind,
+    entry: String,
+    caller: String,
+    head: u64,
+    returned: bool,
+    outcome: String,
+    duration_ms: u64,
+    args: Bytes,
+    result: Bytes,
+) -> u64 {
     let seq = ring.next_seq
     ring.next_seq += 1
     if head > ring.head {
@@ -262,11 +298,13 @@ pub fn record(
             seq,
             lineage: ring.lineage,
             head,
+            duration_ms,
             kind,
             returned: returned && result_kept,
             state_kept: ring.history_bytes != 0,
             entry: clip_name(entry),
             caller: clip_name(caller),
+            outcome: clip_name(outcome),
             args: if args_kept {
                 Some(clone(args))
             } else {
@@ -384,6 +422,7 @@ pub fn encode(ring: Ring) -> Bytes {
         list.put_word_le(mut out, c.seq)
         list.put_word_le(mut out, c.lineage)
         list.put_word_le(mut out, c.head)
+        list.put_word_le(mut out, c.duration_ms)
         list.push(mut out, kind_tag(c.kind))
         let mut flags: u8 = 0
         if c.returned {
@@ -398,6 +437,7 @@ pub fn encode(ring: Ring) -> Bytes {
         list.push(mut out, flags)
         put_text(mut out, c.entry)
         put_text(mut out, c.caller)
+        put_text(mut out, c.outcome)
         match view c.args {
             Some(raw) => put_raw(mut out, raw),
             None => put_raw(mut out, list.new()),
@@ -526,6 +566,9 @@ pub fn decode(take data: Bytes) -> Result[Ring, Refusal] {
         let Some(call_head) = word(mut c) else {
             return Error(corrupt())
         }
+        let Some(duration_ms) = word(mut c) else {
+            return Error(corrupt())
+        }
         let Some(tag) = byte(mut c) else {
             return Error(corrupt())
         }
@@ -558,6 +601,9 @@ pub fn decode(take data: Bytes) -> Result[Ring, Refusal] {
         let Some(caller) = text(mut c) else {
             return Error(corrupt())
         }
+        let Some(outcome) = text(mut c) else {
+            return Error(corrupt())
+        }
         let Some(args) = raw(mut c, VALUE_LIMIT) else {
             return Error(corrupt())
         }
@@ -574,11 +620,13 @@ pub fn decode(take data: Bytes) -> Result[Ring, Refusal] {
                 seq,
                 lineage: call_lineage,
                 head: call_head,
+                duration_ms,
                 kind,
                 returned: (flags & FLAG_RETURNED) != 0u8,
                 state_kept: (flags & FLAG_STATE) != 0u8,
                 entry: take entry,
                 caller: take caller,
+                outcome: take outcome,
                 args: if args_kept {
                     Some(take args)
                 } else {
@@ -726,11 +774,6 @@ pub fn resolve(ring: Ring, selector: Selector, latest: bool) -> Result[Plan, Ref
         ))
     }
     let c = ring.calls[at]
-    if let Granted = c.kind {
-        return Error(refusal(
-            "granted_entry", "call \(seq) is a Granted entry; replay it from its tape",
-        ))
-    }
     if !c.returned {
         return Error(refusal("not_returned", "call \(seq) did not return a value"))
     }

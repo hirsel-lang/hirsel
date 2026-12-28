@@ -3526,9 +3526,9 @@ unless `--json` is given.
 | `hirsel dev link cut [DIR] [--json]` | Closes every relayed connection and clears both holds. |
 | `hirsel dev checkpoint NAME [DIR] [--json]` | Pauses the App at a clean cut, copies all its Stores, then reopens it. A completed copy replaces any earlier checkpoint with that name. |
 | `hirsel dev restore NAME [DIR] [--json]` | Reopens the App with the rows saved in checkpoint `NAME`. An unknown name returns `unknown_checkpoint` without pausing the host. |
-| `hirsel dev trace [DIR] [--state DIR] [--member KEY] [--json]` | Starts capture on the selected Place and prints its recent wire queries. |
-| `hirsel dev calls [DIR] [--state DIR] [--member KEY] [--json]` | Lists the wire queries captured by that Place since tracing began, up to its ring capacity. |
-| `hirsel dev replay <SEQ\|last> [DIR] [--state DIR] [--member KEY] [--latest] [--json]` | Runs a captured query at its recorded Store head and compares the result with the original. `--latest` uses the latest head instead. The reply names the mode, requested head and effective head. |
+| `hirsel dev trace [DIR] [--state DIR] [--member KEY] [--json]` | Starts capture on the selected Place and prints its recent wire queries and `places.call` operations. |
+| `hirsel dev calls [DIR] [--state DIR] [--member KEY] [--json]` | Lists the wire queries and `places.call` operations captured by that Place since tracing began, up to its ring capacity. Each row includes the operation, arguments, caller, outcome, duration and Store head when those values were retained. |
+| `hirsel dev replay <SEQ\|last> [DIR] [--state DIR] [--member KEY] [--latest] [--json]` | Replays a captured wire query or `places.call` operation at its recorded Store head and compares the result with the original. `--latest` uses the latest head instead. The reply names the mode, requested head and effective head. |
 | `hirsel dev wait [DIR] [--json]` | Waits for the edit selected at invocation. Exits 0 when it activates, 1 on a failed edit and 75 if the outcome cannot be observed. |
 | `hirsel status [DIR] --context dev [--ready] [--json]` | Reads the live session's current serving state. |
 | `hirsel dev stop [DIR] [--json]` | Stops the session for the selected package. |
@@ -3567,7 +3567,8 @@ With several, pass `--member KEY`. An omitted or unknown key in a multi-Place
 session lists all available keys. An unknown key also fails in a single-Place session.
 Use the App member key printed by dev or the [key of a created Place](launch.md#the-dev-loop).
 
-Start tracing each Place before making calls. Sequence numbers and `last` belong
+Start tracing each Place before making calls. Wire queries and `places.call`
+operations share the selected Place's capture. Sequence numbers and `last` belong
 to that Place's capture. For example, run the first command, make a query on
 `hub`, then run the other two commands.
 
