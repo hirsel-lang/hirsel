@@ -10,10 +10,13 @@ type RecordedPair {
     deployment: Bytes,
     identity: Option[Bytes],
     templates: List[RecordedTemplate],
+    builds: List[RecordedBuild],
 }
 
 type PrepareStage =
     ReadingRecord(launcher.Attempt, Bytes)
+    | ReadingPlaces(launcher.Attempt, Bytes, AdmissionRecord)
+    | BuildingTemplates(TemplateBuild)
     | PreparingRelease(request: Bytes, pair: RecordedPair)
     | ReleasePrepared(String)
     // An upgrade: the App already runs the release at this activation.
@@ -124,6 +127,7 @@ fn prepare_asked(
         return Ok(prepare_answer(h, order.place))
     }
     if order.record == prior.order.record
+        && order.places == prior.order.places
         && order.first == prior.order.first
         && order.upgrade == prior.order.upgrade
         && prepare_runs(h, prior) {
@@ -271,7 +275,8 @@ fn prepare_answer(h: Host, place: u64) -> operator.Answer waits {
         return PrepareAnswer(None)
     }
     let state: operator.PrepareState = match view p.stage {
-        ReadingRecord(..) => PrepareRunning(FetchingCode, p.count),
+        ReadingRecord(..) | ReadingPlaces(..) => PrepareRunning(FetchingCode, p.count),
+        BuildingTemplates(build) => PrepareRunning(template_step(build.stage), p.count),
         PreparingRelease(request, ..) => release_state(h, p, request),
         ReleasePrepared(name) => if holds_release(h, name, p.order.record) {
             PrepareReady
@@ -355,7 +360,7 @@ fn release_state(h: Host, p: Preparation, request: Bytes) -> operator.PrepareSta
 /// Whether a Prepare still works for this attempt. A failed request leaves its stage in place.
 fn prepare_runs(h: Host, p: Preparation) -> bool waits {
     match view p.stage {
-        ReadingRecord(..) => true,
+        ReadingRecord(..) | ReadingPlaces(..) | BuildingTemplates(_) => true,
         PreparingRelease(request, ..) => match request_row(h, request) {
             Ok(Some(RequestRow(status: Open, ..))) => true,
             Ok(Some(RequestRow(status: Held(..) | Done(..), ..))) | Ok(None) | Error(_) => false,
@@ -437,7 +442,8 @@ fn refuse_release(mut h: Host, request: Bytes, why: operator.PrepareWhy) waits {
 
 fn stop_preparing(mut h: Host, p: Preparation, mut out: List[launcher.Request]) waits {
     match view p.stage {
-        ReadingRecord(a, _) => list.push(mut out, Release(a)),
+        ReadingRecord(a, _) | ReadingPlaces(a, ..) => list.push(mut out, Release(a)),
+        BuildingTemplates(build) => list.push(mut out, Release(build.attempt)),
         PreparingRelease(request, ..) => {
             if let Ok(Some(row)) = request_row(h, request) {
                 let name = view row.group.name
@@ -481,19 +487,8 @@ fn stop_preparing(mut h: Host, p: Preparation, mut out: List[launcher.Request]) 
 fn read_record(mut h: Host, take p: Preparation, mut out: List[launcher.Request]) waits {
     let mut next = take p
     let place = next.order.place
-    let made = {
-        let t = view h.t
-        store.run(
-            mut h.db,
-            None,
-            store.copy_env(t),
-            fn(mut tx, t) -> Result[launcher.Attempt, Refused] {
-                fresh_attempt(mut tx, t)
-            },
-        )
-    }
-    next.stage = match decided(mut h, take made) {
-        Ok(a) => match fetch_record(h, next.order, a) {
+    next.stage = match record_attempt(mut h) {
+        Ok(a) => match prepare_fetch(h, RecordKey(record_bytes(next.order.record)), a) {
             Ok(take asked) => {
                 list.push(mut out, take asked)
                 ReadingRecord(a, list.new())
@@ -506,21 +501,21 @@ fn read_record(mut h: Host, take p: Preparation, mut out: List[launcher.Request]
     map.insert(mut h.preparations, place, take next)
 }
 
-fn fetch_record(
+fn prepare_fetch(
     h: Host,
-    order: operator.PrepareOrder,
+    key: launcher.Wanted,
     a: launcher.Attempt,
 ) -> Result[launcher.Request, operator.PrepareWhy] {
     let Some(prefix) = code_prefix(h, list.new(), None) else {
         return Error(BucketCredentialMissing)
     }
-    let keys: List[launcher.Wanted] = [RecordKey(record_bytes(order.record))]
+    let keys: List[launcher.Wanted] = [clone(key)]
     Ok(FetchCode(a, clone(prefix.seat), take keys, true, h.policy.admission_ms))
 }
 
 fn reading_place(h: Host, a: launcher.Attempt) -> Option[u64] {
     for (place, p) in h.preparations {
-        if let ReadingRecord(reading, _) = view p.stage {
+        if let ReadingRecord(reading, _) | ReadingPlaces(reading, ..) = view p.stage {
             if same_attempt(reading, a) {
                 return Some(place)
             }
@@ -543,15 +538,7 @@ fn record_fetched(
     match said {
         Piece(chunk) => record_piece(mut h, place, chunk, mut out),
         Read => (),
-        Ended => {
-            let Some(p) = preparation_of(h, place) else {
-                return
-            }
-            let ReadingRecord(_, raw) = view p.stage else {
-                return
-            }
-            record_read(mut h, a, raw, now, mut out)
-        },
+        Ended => record_read(mut h, place, a, now, mut out),
         Unfetched(why) => {
             list.push(mut out, Release(a))
             set_prepare_stage(mut h, place, PrepareStopped(unfetched_why(why)))
@@ -564,16 +551,18 @@ fn record_piece(mut h: Host, place: u64, chunk: Bytes, mut out: List[launcher.Re
         return
     }
     let mut next = take p
-    if let ReadingRecord(a, raw) = view next.stage {
-        let reading = a
+    let mut too_large = false
+    if let ReadingRecord(a, mut raw) | ReadingPlaces(a, mut raw, _) = next.stage {
         if list.len(raw) + list.len(chunk) > launcher.MAX_FRAME {
-            list.push(mut out, Release(reading))
-            next.stage = PrepareStopped(RecordInvalid("it is too large"))
+            list.push(mut out, Release(a))
+            too_large = true
         } else {
-            let mut whole = clone(raw)
-            list.append(mut whole, chunk)
-            next.stage = ReadingRecord(reading, take whole)
+            list.append(mut raw, chunk)
+            next.count += 1u64
         }
+    }
+    if too_large {
+        next.stage = PrepareStopped(RecordInvalid("it is too large"))
     }
     map.insert(mut h.preparations, place, take next)
 }
@@ -618,41 +607,58 @@ fn object_name(w: launcher.Wanted) -> String {
 /// Starts the release that a whole record names.
 fn record_read(
     mut h: Host,
+    place: u64,
     a: launcher.Attempt,
-    raw: Bytes,
     now: Now,
     mut out: List[launcher.Request],
 ) waits {
-    let Some(place) = reading_place(h, a) else {
-        return
-    }
     list.push(mut out, Release(a))
     let Some(p) = preparation_of(h, place) else {
         return
     }
-    let stage = match start_release(mut h, p.order, a, raw, now, mut out) {
-        Ok(take stage) => take stage,
+    let stage = match start_release(mut h, p, a, now, mut out) {
+        Ok(take stage) => {
+            if let PreparingRelease(..) = view stage {
+                return
+            }
+            take stage
+        },
         Error(why) => PrepareStopped(why),
-    }
-    if let PreparingRelease(..) = stage {
-        return
     }
     set_prepare_stage(mut h, place, take stage)
 }
 
 fn start_release(
     mut h: Host,
-    order: operator.PrepareOrder,
+    p: Preparation,
     a: launcher.Attempt,
-    raw: Bytes,
     now: Now,
     mut out: List[launcher.Request],
 ) -> Result[PrepareStage, operator.PrepareWhy] waits {
-    let record = match read_admission(raw, record_bytes(order.record)) {
-        Ok((_, take record)) => take record,
-        Error(WrongDigest) => return Error(ObjectDamaged("the admission record")),
-        Error(UnknownFormat) => return Error(RecordInvalid("this host cannot read its format")),
-        Error(WrongKey | WrongSignature) => return Error(RecordInvalid("its signature is wrong")),
+    let order = view p.order
+    let (record, places) = if let ReadingRecord(_, raw) = view p.stage {
+        let record = match read_admission(raw, record_bytes(order.record)) {
+            Ok((_, take record)) => take record,
+            Error(WrongDigest) => return Error(ObjectDamaged("the admission record")),
+            Error(UnknownFormat) => return Error(RecordInvalid("this host cannot read its format")),
+            Error(
+                WrongKey | WrongSignature,
+            ) => return Error(RecordInvalid("its signature is wrong")),
+        }
+        if let Some(named) = view order.places {
+            let next = record_attempt(mut h) ?=> |e| host_refused(refused_text(e))
+            let fetch = prepare_fetch(h, RecordKey(record_bytes(named.record)), next)?
+            list.push(mut out, take fetch)
+            return Ok(ReadingPlaces(next, list.new(), take record))
+        }
+        let absent: Option[PlacesRecord] = None
+        (take record, absent)
+    } else {
+        let ReadingPlaces(_, raw, record) = view p.stage else {
+            return Error(RecordInvalid("no record was requested"))
+        }
+        let named = clone(order.places) ?=> |_| RecordInvalid("no Places record was requested")
+        (clone(record), Some(read_places_record(raw, named.record, record.app.name)?))
     }
     if let Some(why) = host_lacks(h, order, record) {
         return Error(why)
@@ -670,11 +676,12 @@ fn start_release(
         return install_upgrade(mut h, order, record, request, deadline, now, mut out)
     }
     let name = view record.app.name
+    let builds = recorded_builds(places, record.app)?
     let busy = runs_here(h, name)
     let begun = begin_release(mut h, order, record, request, busy, deadline)
         ?=> |e| host_refused(refused_text(e))
     let (g, attempt, replaced) = match begun {
-        AlreadyPrepared => return Ok(ReleasePrepared(string.from(name))),
+        AlreadyPrepared => return build_templates(mut h, name, builds, 0, mut out),
         CannotPrepare(why) => return Error(clone(why)),
         BeganPrepare(g, attempt, replaced) => (g, attempt, replaced),
     }
@@ -690,6 +697,7 @@ fn start_release(
         deployment: clone(record.deployment),
         identity: clone(record.identity),
         templates: clone(record.templates),
+        builds: take builds,
     )
     let stage = PreparingRelease(request: clone(request), pair: take pair)
     set_prepare_stage(mut h, order.place, clone(stage))
@@ -1044,7 +1052,18 @@ fn install_prepared(
         Error(e) => Error(clone(e)),
     }
     match made {
-        Ok(()) => set_prepare_stage(mut h, place, ReleasePrepared(string.from(name))),
+        Ok(()) => {
+            let Some(
+                Preparation(stage: PreparingRelease(pair, ..), ..),
+            ) = preparation_of(h, place) else {
+                return
+            }
+            let stage = match build_templates(mut h, name, pair.builds, 0, mut out) {
+                Ok(take stage) => take stage,
+                Error(why) => PrepareStopped(why),
+            }
+            set_prepare_stage(mut h, place, take stage)
+        },
         Error(e) => refuse_release(mut h, request, host_refused(refused_text(e))),
     }
 }
@@ -1225,7 +1244,7 @@ fn resume_preparing(mut h: Host, interrupted: List[Bytes]) waits {
     let mut again: List[u64] = list.new()
     for (place, p) in h.preparations {
         let lost = match view p.stage {
-            ReadingRecord(..) => true,
+            ReadingRecord(..) | ReadingPlaces(..) | BuildingTemplates(_) => true,
             PreparingRelease(request, ..) => list.contains(interrupted, request),
             ReleasePrepared(_)
                 | ReleaseServing(_)

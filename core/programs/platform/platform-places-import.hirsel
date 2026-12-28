@@ -1,0 +1,269 @@
+type RecordedBuild {
+    class: PlacesId,
+    recipe: Bytes,
+    assembly: Bytes,
+    approvals: launcher.Approvals
+}
+
+type TemplateStage =
+    LookingUpTemplate
+    | FetchingTemplate(Bytes)
+    | SendingTemplate
+    | AssemblingTemplate
+
+type TemplateBuild {
+    group: launcher.Group,
+    attempt: launcher.Attempt,
+    builds: List[RecordedBuild],
+    index: u64,
+    stage: TemplateStage
+}
+
+fn read_places_record(
+    raw: Bytes,
+    digest: Inline[u8, 32],
+    root: String,
+) -> Result[PlacesRecord, operator.PrepareWhy] {
+    if std.sha256.hash(raw) != digest {
+        return Error(ObjectDamaged("the Places record"))
+    }
+    let codec: std.codec.Codec[PlacesRecord] = std.codec.of()
+    let record = std.codec.decode(codec, raw) ?=> |_| RecordInvalid("invalid Places record")
+    if record.format != PLACES_FORMAT || record.root != root || record.generation == 0u64 {
+        return Error(RecordInvalid("the Places record has another format or App"))
+    }
+    Ok(take record)
+}
+
+fn recorded_builds(
+    places: Option[PlacesRecord],
+    app: operator.Registration,
+) -> Result[List[RecordedBuild], operator.PrepareWhy] {
+    let mut builds: List[RecordedBuild] = list.new()
+    let Some(record) = view places else {
+        return Ok(take builds)
+    }
+    let mut seen: Map[(Bytes, Bytes), ()] = map.new()
+    let mut params: Map[String, ()] = map.new()
+    for (param, row) in record.configs {
+        if map.contains(params, param) {
+            return Error(RecordInvalid("two configurations of the same Places parameter"))
+        }
+        map.insert(mut params, clone(param), ())
+        let class = PlacesId(
+            root: clone(app.name),
+            generation: record.generation,
+            param: clone(param),
+        )
+        let mut pairs: List[(Bytes, Bytes)] = list.new()
+        if let Pinned(hash) = view row.line.code {
+            let Some(image) = view row.image else {
+                return Error(RecordInvalid(prepare_words("Places `\(param)` has no image")))
+            }
+            list.push(mut pairs, (clone(hash), clone(image.assembly)))
+        }
+        for item in row.published {
+            if item.asset_bytes != 0 || !list.is_empty(item.asset_roots) {
+                return Error(host_refused(
+                    "Places `\(param)` has template site files that are not in the release bucket",
+                ))
+            }
+            list.push(mut pairs, (clone(item.recipe), clone(item.assembly)))
+        }
+        let line = row_line(param, row)
+        let approvals = class_approvals(
+            line.ceiling,
+            class_room(line, app.tenant, app.name),
+            app.packages,
+            None,
+        )
+        for pair in pairs {
+            if list.len(pair.0) != 32 || list.len(pair.1) != 32 {
+                return Error(RecordInvalid(prepare_words("invalid template of Places `\(param)`")))
+            }
+            if !map.contains(seen, pair) {
+                map.insert(mut seen, clone(pair), ())
+                list.push(
+                    mut builds,
+                    RecordedBuild(
+                        class: clone(class),
+                        recipe: clone(pair.0),
+                        assembly: clone(pair.1),
+                        approvals: clone(approvals),
+                    ),
+                )
+            }
+        }
+    }
+    Ok(take builds)
+}
+
+fn template_step(stage: TemplateStage) -> operator.PrepareStep {
+    match stage {
+        LookingUpTemplate | FetchingTemplate(_) | SendingTemplate => FetchingCode,
+        AssemblingTemplate => Building,
+    }
+}
+
+fn build_templates(
+    mut h: Host,
+    name: String,
+    builds: List[RecordedBuild],
+    index: u64,
+    mut out: List[launcher.Request],
+) -> Result[PrepareStage, operator.PrepareWhy] waits {
+    let Some(item) = list.get(builds, index) else {
+        return Ok(ReleasePrepared(clone(name)))
+    }
+    let incarnation = app_incarnation(h, name) ?=> |e| host_refused(refused_text(e))
+    let group = group_of(name, incarnation ?=> |_| host_refused("the prepared App is gone"))
+    let a = record_attempt(mut h) ?=> |e| host_refused(refused_text(e))
+    list.push(
+        mut out,
+        Admit(
+            clone(group),
+            a,
+            Publication(clone(item.recipe)),
+            clone(item.approvals),
+            int.saturating_add(h.observed_ms, h.policy.admission_ms),
+        ),
+    )
+    Ok(BuildingTemplates(TemplateBuild(
+        group: take group,
+        attempt: a,
+        builds: clone(builds),
+        index,
+        stage: LookingUpTemplate,
+    )))
+}
+
+fn template_event(
+    mut h: Host,
+    a: launcher.Attempt,
+    e: launcher.Event,
+    mut out: List[launcher.Request],
+) -> bool waits {
+    let mut found: Option[u64] = None
+    for (place, p) in h.preparations {
+        if let BuildingTemplates(build) = view p.stage {
+            if same_attempt(build.attempt, a) {
+                found = Some(place)
+                break
+            }
+        }
+    }
+    let Some(place) = found else {
+        return false
+    }
+    let Some(
+        Preparation(stage: BuildingTemplates(take build), ..),
+    ) = preparation_of(h, place) else {
+        return false
+    }
+    let stage = match template_answer(mut h, take build, e, mut out) {
+        Ok(take next) => take next,
+        Error(why) => {
+            list.push(mut out, Release(a))
+            PrepareStopped(why)
+        },
+    }
+    set_prepare_stage(mut h, place, take stage)
+    true
+}
+
+fn template_answer(
+    mut h: Host,
+    take pending: TemplateBuild,
+    e: launcher.Event,
+    mut out: List[launcher.Request],
+) -> Result[PrepareStage, operator.PrepareWhy] waits {
+    let mut build = take pending
+    let a = build.attempt
+    let item = view build.builds[build.index]
+    let param = view item.class.param
+    if let AdmissionFailed(_, why) = view e {
+        if let MissingRecipe(_) = view why {
+            if let LookingUpTemplate = view build.stage {
+                let fetch = prepare_fetch(h, RecipeKey(clone(item.recipe)), a)?
+                list.push(mut out, take fetch)
+                build.stage = FetchingTemplate(list.new())
+                return Ok(BuildingTemplates(take build))
+            }
+        }
+        if let ObjectFailed(fault) = view why {
+            return Error(template_unfetched_why(item.class, fault))
+        }
+        return Error(BuildFailed(prepare_words(
+            "template of Places `\(param)`: \(failure_text(why))",
+        )))
+    }
+    let mut sent = false
+    if let FetchingTemplate(mut raw) = build.stage {
+        if let RecipeFetched(_, said) = view e {
+            match said {
+                Piece(chunk) => {
+                    let limit = template_recipe_limit(h)
+                    if list.len(chunk) > limit || list.len(raw) > limit - list.len(chunk) {
+                        return Error(RecordInvalid(prepare_words(
+                            "template of Places `\(param)` is too large",
+                        )))
+                    }
+                    list.append(mut raw, chunk)
+                },
+                Read => (),
+                Unfetched(why) => return Error(template_unfetched_why(item.class, why)),
+                Ended => {
+                    if store.code_object_hash("recipe", raw) != inline_hash(item.recipe) {
+                        return Error(template_unfetched_why(
+                            item.class,
+                            Damaged(RecipeKey(clone(item.recipe))),
+                        ))
+                    }
+                    let request: launcher.Request = Admit(
+                        clone(build.group),
+                        a,
+                        Attested(clone(item.recipe), clone(raw)),
+                        clone(item.approvals),
+                        18446744073709551615u64,
+                    )
+                    let codec: std.codec.Codec[launcher.Request] = std.codec.of()
+                    let size = std.codec.encoded_len(codec, request)
+                        ?=> |_| RecordInvalid("invalid template recipe")
+                    if size > launcher.MAX_FRAME {
+                        return Error(RecordInvalid("the template exceeds the launcher frame"))
+                    }
+                    list.push(mut out, take request)
+                    sent = true
+                },
+            }
+        }
+    } else if let LookingUpTemplate | SendingTemplate = view build.stage {
+        if let Need(_, keys, done) = view e {
+            let prefix = code_prefix(h, [], None) ?=> |_| BucketCredentialMissing
+            list.push(
+                mut out,
+                FetchCode(a, clone(prefix.seat), clone(keys), done, h.policy.admission_ms),
+            )
+        } else if let Admitted(_, recipe, summary, _) = view e {
+            if recipe != item.recipe {
+                return Error(OtherRelease(prepare_words("another recipe for Places `\(param)`")))
+            }
+            if let Some(why) = unsealed_sources(summary.bindings) {
+                return Error(why)
+            }
+            list.push(mut out, Assemble(a, code_prefix(h, [], None), h.policy.admission_ms))
+            build.stage = AssemblingTemplate
+        }
+    } else if let Assembled(_, assembly, ..) = view e {
+        if assembly != item.assembly {
+            return Error(OtherRelease(prepare_words("another assembly for Places `\(param)`")))
+        }
+        let next = build_templates(mut h, build.group.name, build.builds, build.index + 1, mut out)?
+        list.push(mut out, Release(a))
+        return Ok(take next)
+    }
+    if sent {
+        build.stage = SendingTemplate
+    }
+    Ok(BuildingTemplates(take build))
+}
