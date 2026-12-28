@@ -78,7 +78,9 @@ require or extract a constant argument.
   launch; later mutation of the embedder's input cannot change them.
 - For a platform launch, the launcher supplies the digest through
   the embedded identity path. It checks the SHA-256 of the opened, read-only
-  content-addressed image and executes that same file by descriptor. Replacing
+  content-addressed image and executes that same file by descriptor. A running
+  host does not read an image again for its later starts while the name holds the
+  same file with the same size and change time. Replacing
   the store pathname cannot change the executed image or its digest.
 - An image that cannot be read at launch produces `Unavailable(reason)`.
   Missing source-only or embedded identity has the same representation. It
