@@ -194,7 +194,7 @@ static Word seat(Word ctx, uint8_t mode) {
     return r.value;
 }
 
-static const char *coords[] = {"https://bucket.invalid", "auto", "example", "fleet/", "6a6f62", "1"};
+static const char *coords[] = {"https://bucket.invalid", "auto", "example", "fleet/", "", "1"};
 static int texts;
 static uint8_t controller(Word ctx, Word cfg, Word out) {
     (void)out;
@@ -491,20 +491,16 @@ static void fleet_rights(void) {
     Word input[40] = {1048576, [5]=2, [7]=(Word)params, [8]=2, [9]=(Word)net, [10]=1,
                       [25]=(Word)row, [26]=1};
     static const char worker[] = "{\"AccessKeyId\":\"WK\",\"SecretAccessKey\":\"worker\",\"Token\":\"\",\"Expiration\":\"never\"}";
-    static char job[2050];
-    memset(job, 'a', 2049);
-    const Record job_text = {12, "text", coords[4], 0}, opener = {15, "text", coords[5], 0};
+    const Record opener = {15, "text", coords[5], 0};
     const Record extra[][2] = {
-        {opener, job_text},
-        {job_text, job_text},
+        {opener},
         {opener, opener},
         {{15, "text", "2", 0}},
-        {{12, "text", "", 0}},
-        {{12, "text", job, 0}},
-        {{12, "text", "\xff", 0}},
-        {{12, "wrap", "6a", 0}},
-        {{12, "text", "6a", 3}},
-        {{12, "text", "6a", UINT32_MAX}},
+        {{15, "text", "", 0}},
+        {{15, "wrap", "1", 0}},
+        {{15, "text", "1", 3}},
+        {{15, "text", "1", UINT32_MAX}},
+        {{12, "text", "6a", 0}},
         {{17, "text", "deployment", 0}, {18, "text", "tenant", 0}},
         {{0, "text", "https://other.invalid", 0}},
     };
@@ -520,6 +516,7 @@ static void fleet_rights(void) {
         {key, key, deployment, tenant, checked},
         {key, deployment, tenant},
         {deployment, tenant, checked},
+        {key, deployment, {18, "text", "\xff", 0}, checked},
         {key, deployment, tenant, {19, "text", "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511b", 0}},
         {{16, "mac", (const char *)pkcs8, 0}, deployment, tenant, checked},
         {{SET(1, 5), "wrap", "0123456789abcdef0123456789abcde", 0}},
