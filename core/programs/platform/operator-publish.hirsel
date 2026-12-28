@@ -332,6 +332,28 @@ fn lost(root: RootAsk, why: ExchangeFailure) -> PublishError {
     Client(UnknownOutcome(clone(root.id), why))
 }
 
+/// When a watched request has been quiet long enough to read its saved state, if that is before
+/// `until`.
+fn quiet_end(until: Until) -> Option[Until] {
+    let At(c, deadline) = until else {
+        return None
+    }
+    let end = std.clock.deadline_after_ms(host.mono_ns(c), 1000)
+    if end < deadline {
+        Some(At(c, end))
+    } else {
+        None
+    }
+}
+
+fn passed(end: Option[Until]) -> bool {
+    if let Some(At(c, deadline)) = end {
+        host.mono_ns(c) >= deadline
+    } else {
+        false
+    }
+}
+
 fn settled(take phase: Phase, placing: bool) -> Option[MemberOutcome] {
     match take phase {
         AwaitStorePhase(_) if placing => Some(MemberAwaitPlacement),
@@ -381,20 +403,33 @@ fn follow(
     let mut need: Option[Needed] = None
     let mut watching = false
     loop {
-        // A reattached operator can receive one snapshot, then lose the control stream.
-        // Bound idle observation, leaving object transfers on the caller's full deadline.
-        let by = if watching {
-            match until {
-                At(
-                    c,
-                    deadline,
-                ) => At(c, order.min(deadline, std.clock.deadline_after_ms(host.mono_ns(c), 1000))),
-                Never => Never,
-            }
+        let quiet = if watching {
+            quiet_end(until)
         } else {
-            until
+            None
         }
-        let answer = receive(mut link, client.reply_bytes, by) ?=> |e| lost(root, e)
+        let start = option.unwrap_or(quiet, until)
+        let answer = match receive_from(mut link, client.reply_bytes, start, until) {
+            Ok(take answer) => take answer,
+            Error(take e) => {
+                let idle = if let Unavailable = e {
+                    passed(quiet)
+                } else {
+                    false
+                }
+                if !idle {
+                    return Error(lost(root, e))
+                }
+                // Another operator's connection can end the request without a word here. Keep this
+                // one open: the host drops an admission whose input is due when its owner leaves.
+                let status = operation_status(client, root.id, until)
+                    ?=> |_| lost(root, Unavailable)
+                if let Some(take outcome) = settled(clone(status.phase), placing) {
+                    return Ok(take outcome)
+                }
+                continue
+            },
+        }
         watching = false
         match take answer {
             StateAnswer(d, _, _, _, take phase) if d == root.id => {

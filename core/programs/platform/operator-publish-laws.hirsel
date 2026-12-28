@@ -474,3 +474,86 @@ fn a_publication_outlasts_its_wait_while_the_host_works(tasks: Tasks) -> Result[
     }
     Ok(())
 }
+
+/// Socket 1 saves the plan, socket 2 owns the request, and later sockets read its state. The owner
+/// hears nothing for two seconds between `working` and the installed state.
+fn serve_quiet_host(take incoming: Served[NetOp], take saved: Bytes, take hand: ClockHand) waits {
+    let mut port = take incoming
+    let mut ticks = take hand
+    let working = client_packet(client_frame(publish_state(
+        first_id(),
+        AssemblingPhase(publish_attempt(1)),
+    )))
+    let mut wires: List[Bytes] = [take saved, clone(working)]
+    let mut opened: u64 = 0
+    let mut quiet = true
+    while let Some(take next) = provide.next(mut port) {
+        let mut call = take next
+        let op = provide.net_op(call)
+        let reply: NetReply = if let ConnectUnix(..) = op {
+            opened += 1
+            if opened > list.len(wires) {
+                list.push(mut wires, clone(working))
+            }
+            UnixSocket(opened)
+        } else if let Send(socket: _, prefix, tail) = op {
+            Count(prefix + tail)
+        } else if let Recv(socket, room, max) = op {
+            let at = socket - 1
+            if socket == 2 && quiet && list.is_empty(wires[1]) {
+                quiet = false
+                wires[1] = client_packet(client_frame(publish_installed(first_id())))
+                core.clock.advance_to(mut ticks, 3000000000)
+                Failed(TimedOut)
+            } else {
+                let n = order.min(order.min(room, max), list.len(wires[at]))
+                let _ = provide.fill(mut port, mut call, list.slice(wires[at], 0, n))
+                wires[at] = clone(list.slice(wires[at], n, list.len(wires[at])))
+                Count(n)
+            }
+        } else if let Released(id: 2, part: _) = op {
+            if !list.is_empty(wires[1]) {
+                fail("the publisher left a request whose input the host still wanted")
+            }
+            continue
+        } else if let Released(..) = op {
+            continue
+        } else {
+            fail("unexpected client operation")
+        }
+        // The read whose time ran out is already withdrawn.
+        let _ = provide.reply(mut port, take call, provide.net_reply(reply))
+    }
+}
+
+@test
+fn a_publisher_keeps_its_connection_while_the_host_is_quiet(tasks: Tasks) -> Result[(), ()] waits {
+    let plan = publish_plan([publish_member(first_id(), "api", AttestedBegin(b"R"), list.new())])
+    let catalog = CatalogStore(hi: 15, lo: 22)
+    let saved = client_packet(client_frame(DeploymentSavedAnswer(revision_digest(catalog, plan))))
+    let (network, take port) = provide.net(bytes 65536)
+    let (clock, take hand) = provide.clock(1000000000, 0)
+    let server = task.spawn(tasks, bytes 262144, take port, take saved, take hand, serve_quiet_host)
+    let published = publish_revision(
+        unix_client(network, "state", catalog, 65536),
+        plan,
+        true,
+        scoped fn(_: Operation) -> bool waits {
+            true
+        },
+        scoped fn(w: launcher.Wanted) -> Option[Bytes] waits {
+            publish_object(w)
+        },
+        scoped fn(_: Shown) -> bool waits {
+            false
+        },
+        Once(At(clock, 60000000000)),
+    )
+    let _ = task.cancel_join(take server)
+    let Ok(
+        MemberInstalled(4, b"A"),
+    ) = sole_outcome(PublishRun(published: take published, sent: list.new())) else {
+        fail("the owner's connection carries the installed state")
+    }
+    Ok(())
+}
