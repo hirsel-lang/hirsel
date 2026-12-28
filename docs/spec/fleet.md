@@ -1286,10 +1286,12 @@ can request local founder placement, which also verifies its Catalog attestation
   root. The catalog refuses to approve the stage until a review covers the request. Once a
   review covers it, the next decide runs the Store wait and records the admission.
   Before `hirsel deploy` saves a revision, it asks the controller whether each new member can
-  have its Place. `CheckSeatAsk(request, group, place, node)` takes the route of `PlacementAsk`
-  and gets the same `PlacementAnswer`, but reserves nothing. A Place that serves another group
-  or was removed, a name whose retired Place keeps its Store, a node that is no member and a
-  draining node are final refusals: the deploy exits 1 and nothing is saved. The state can change after this check, so the controller
+  have its Place. `CheckSeatAsk(request, group, place, node, places)` takes the route of `PlacementAsk`
+  and gets the same `PlacementAnswer`, but reserves nothing. `places` counts the first Places
+  that the deploy needs on the node. A Place that serves another group or was removed, a name
+  whose retired Place keeps its Store, a node that is no member, a draining node and a node
+  without room for `places` are final refusals: the deploy exits 1 and nothing is saved. The
+  state can change after this check, so the controller
   checks each placement again.
   `hirsel deploy` then reads the hold itself. It derives the review parent from the member
   request, chooses the controller node unless `--node` names a member and derives the
