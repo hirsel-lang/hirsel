@@ -178,17 +178,17 @@ text that the program reads.
 `--rebind-dir` changes both. No other directory grant has the right, and nothing opened below
 the view gets it. `dir.restrict` keeps it only when listed.
 
-A view with both `ReadPosixMetadata` and `ClassifyExecutable` lets `dir.posix_metadata` and
+A view with `ReadPosixMetadata` lets `dir.posix_metadata` and
 `dir.posix_metadata_component` read an entry's owner, group, device, inode, permission bits and the time its
-inode last changed. With only one of the two they answer `Denied`, because the permission bits
-also tell whether a file is executable. No other directory grant has `ReadPosixMetadata`. A
-directory opened below the view keeps it, and `dir.restrict` keeps it only when listed. A
-served directory needs both rights from `provide.dir_with_rights`.
+inode last changed. The mode includes execute bits. `ClassifyExecutable` independently allows
+`host.classify_executable`. Neither right implies the other. A directory opened
+below the view inherits each right, and `dir.restrict` keeps only the listed rights. A
+served directory needs `ReadPosixMetadata` from `provide.dir_with_rights`.
 `dir.posix_metadata_in` and `dir.next_entries_posix_meta` require live local handles with
-both rights. A scoped directory and a listing inherit only the rights their parent held
+`ReadPosixMetadata`. A scoped directory and a listing inherit only the rights their parent held
 at open. The ordinary `EntryMetadata` never includes mode, uid, gid or change time.
 
-A file opened from such a view remembers that it held both rights, and `file.posix_metadata`
+A file opened from such a view keeps `ReadPosixMetadata`, and `file.posix_metadata`
 then describes that open file, whatever its name says by then. Narrowing the directory
 afterwards doesn't change a file that is already open. Any other file answers `Denied`.
 

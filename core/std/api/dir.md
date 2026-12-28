@@ -52,7 +52,7 @@ one directory keep separate rights, even across a rename.
 | `dir.create_executable(d, name)` | `host.CreateExecutable` | A new write-only file with mode 0777 less the process umask. Its owner execute bit is verified on the descriptor. |
 | `dir.create_link(d, name, target)` | `host.CreateLink` | A new symbolic link containing the supplied bytes. |
 | `dir.root(d)` | `host.ReadRoot` | The absolute path that granted `d`, as written. |
-| `dir.posix_metadata(d, path)` | `host.ReadPosixMetadata` and `host.ClassifyExecutable` | A `PosixMetadata` for the entry at a `String` path below `d`. |
+| `dir.posix_metadata(d, path)` | `host.ReadPosixMetadata` | A `PosixMetadata` for the entry at a `String` path below `d`. |
 | `dir.posix_metadata_component(d, name)` | The same two | The same for an entry of `d` itself. |
 | `dir.effective_uid(d)` | `host.ReadEffectiveUid` | The process's effective user ID as a `u32`, to compare with an entry's `uid`. |
 | `file.create_mode(d, name, mode)` | `host.SetMode` | A new file with chosen permission bits, open for writing ([file](file.md)). An execute bit also needs `host.CreateExecutable`. |
@@ -96,7 +96,7 @@ group. `changed_ns` is the time its inode last changed, which a program can't
 set, so it moves even when a rewrite keeps the size and puts the modification time back. It
 is not the creation time. `mode` holds the permission bits with setuid, setgid and sticky, and
 no file type. A symbolic link is described itself, also when it points nowhere. A link earlier in the path is followed
-while it stays below `d`, as in `dir.stat`. Without both rights the answer is `Denied`, never a
+while it stays below `d`, as in `dir.stat`. Without `ReadPosixMetadata` the answer is `Denied`, never a
 mode with bits left out. A simulated root from `provide.dir` or `sim.fs.mount` holds no rights and
 answers `Denied`; `provide.dir_with_rights` and `sim.fs.mount_with_rights` grant the selected rights
 with deterministic metadata ([simulator](sim/fs.md)). The simulator uses device 1, group
@@ -301,7 +301,7 @@ pub fn dir.next_entries_posix_meta(mut h: HostEntries, mut buf: Bytes) -> Result
 pub fn dir.entry_posix_meta(buf: Bytes, at: u64) -> PosixMetadata noalloc
 ```
 
-The two host calls need both `ReadPosixMetadata` and `ClassifyExecutable` on the
+The two host calls need `ReadPosixMetadata` on the
 directory when the handle or listing was opened. Otherwise they return `Denied`.
 A child or a listing opened from a restricted directory keeps its restrictions.
 Both calls describe a final symlink itself. These operations require a live local handle.

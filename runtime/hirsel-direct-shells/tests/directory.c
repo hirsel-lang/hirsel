@@ -1891,12 +1891,12 @@ static void open_file_metadata(Word ctx, const Word dirs[8]) {
     int held = open("root/g", O_RDWR);
     assert(held >= 0);
     Word files[] = {made, opens(ctx, dir, "g", 0), opens(ctx, dirs[1], "g", 0), opens(ctx, dir | ro, "g", 0),
-                    opens(ctx, ok(hirsel_core_host_dir_restrict(ctx, dir, 66, 0)), "g", 0)};
+                    opens(ctx, dirs[2], "g", 0),
+                    opens(ctx, ok(hirsel_core_host_dir_restrict(ctx, dir, 64, 0)), "g", 0)};
     Word none = ok(hirsel_core_host_dir_restrict(ctx, dir, 0, 0));
-    Word refused[] = {opens(ctx, none, "g", 0), opens(ctx, dirs[2], "g", 0), opens(ctx, dirs[3], "g", 0),
+    Word refused[] = {opens(ctx, none, "g", 0), opens(ctx, dirs[3], "g", 0),
                       opens(ctx, dirs[4], "g", 0), opens(ctx, dirs[5], "g", 0),
-                      opens(ctx, ok(hirsel_core_host_dir_restrict(ctx, dir, 2, 0)), "g", 0),
-                      opens(ctx, ok(hirsel_core_host_dir_restrict(ctx, dir, 64, 0)), "g", 0)};
+                      opens(ctx, ok(hirsel_core_host_dir_restrict(ctx, dir, 2, 0)), "g", 0)};
     assert(write(held, "four", 4) == 4 && !fchmod(held, 04751));
     // Unchanged, then replaced by a file that differs, then with no name at all.
     for (unsigned step = 0; step < 3; ++step) {
@@ -2118,7 +2118,7 @@ static void restricted_metadata(Word ctx, Word root) {
     Buffer a = {"a", 1, 0}, sub = {"sub", 3, 0}, file = {"file", 4, 0};
     int fd = open("root/a/sub/file", O_CREAT | O_EXCL | O_WRONLY, 0600);
     assert(fd >= 0 && !close(fd));
-    Word rights[] = {2, 64};
+    Word rights[] = {2, 0};
     for (unsigned i = 0; i < 2; ++i) {
         Word restricted = ok(hirsel_core_host_dir_restrict(ctx, root, rights[i], 0));
         Word dir = ok(hirsel_core_host_dir_entry(ctx, 247, restricted, &a, NULL, 0));
@@ -2132,6 +2132,20 @@ static void restricted_metadata(Word ctx, Word root) {
         no_posix_listing(ctx, h);
         no_posix_listing(ctx, ok(hirsel_core_host_op(ctx, 44, restricted, &(Buffer){"a/sub", 5, 0}, 0, 0)));
     }
+    Word metadata = ok(hirsel_core_host_dir_restrict(ctx, root, 64, 0));
+    Word nested = ok(hirsel_core_host_dir_entry(ctx, 247, metadata, &(Buffer){"a/sub", 5, 0}, NULL, 0));
+    Word words[7];
+    struct stat expected;
+    assert(!lstat("root/a/sub/file", &expected));
+    ok(hirsel_core_host_dir_entry(ctx, 254, nested, &file, (Buffer *)words, 0));
+    matches(words, expected);
+    Word listing = ok(hirsel_core_host_dir_entry(ctx, 250, nested, NULL, NULL, 0));
+    hirsel_core_hostfile_drop(ctx, nested);
+    char row[1076];
+    Buffer buf = {row, 0, sizeof row};
+    assert(ok(hirsel_core_host_dir_entry(ctx, 255, listing, &buf, NULL, 0)) == 1);
+    assert(buf.len == 57 && !memcmp(row + 53, "file", 4));
+    hirsel_core_hostfile_drop(ctx, listing);
     assert(!unlink("root/a/sub/file"));
 }
 
@@ -2208,6 +2222,10 @@ static uint8_t posix_metadata(Word ctx, Word cfg, Word out) {
     Word dir = dirs[0];
     struct stat before, after;
     Word first = describes(ctx, dir, "f");
+    describes(ctx, dirs[2], "f");
+    Word metadata_file = opens(ctx, dirs[2], "f", 0);
+    denied(hirsel_core_host_dir_entry(ctx, 82, metadata_file, NULL, NULL, 0));
+    ok(hirsel_core_host_op(ctx, 3, metadata_file, NULL, 0, 0));
     describes(ctx, dirs[1], "f");
     describes(ctx, dir | ro, "f");
     describes(ctx, dir, "a");
@@ -2246,18 +2264,17 @@ static uint8_t posix_metadata(Word ctx, Word cfg, Word out) {
 
     denied(described(ctx, dir, "../root", words));
     Word child = ok(hirsel_core_host_op(ctx, 43, dir, &(Buffer){"a", 1, 0}, 0, 0));
-    Word kept = ok(hirsel_core_host_dir_restrict(ctx, dir, 66, 0));
+    Word kept = ok(hirsel_core_host_dir_restrict(ctx, dir, 64, 0));
     describes(ctx, kept, "a/pipe");
     assert(!ok(described(ctx, child, "pipe", words)));
-    Word refused[] = {dirs[2], dirs[3], dirs[4], dirs[5], ok(hirsel_core_host_dir_restrict(ctx, dir, 2, 0)),
-                      ok(hirsel_core_host_dir_restrict(ctx, dir, 64, 0)),
+    Word refused[] = {dirs[3], dirs[4], dirs[5], ok(hirsel_core_host_dir_restrict(ctx, dir, 2, 0)),
                       ok(hirsel_core_host_dir_restrict(ctx, child, 2, 0))};
     for (unsigned i = 0; i < sizeof refused / sizeof *refused; ++i) {
         memset(words, '#', sizeof words);
-        denied(described(ctx, refused[i], i == 6 ? "pipe" : "a", words));
+        denied(described(ctx, refused[i], i == 4 ? "pipe" : "a", words));
         for (unsigned j = 0; j < 7; ++j) assert(words[j] == 0x2323232323232323);
     }
-    denied(hirsel_core_host_dir_restrict(ctx, refused[4], 64, 0));
+    denied(hirsel_core_host_dir_restrict(ctx, refused[3], 64, 0));
     denied(hirsel_core_host_dir_restrict(ctx, dirs[4], 64, 0));
     scoped_metadata(ctx, dir);
     open_file_metadata(ctx, dirs);

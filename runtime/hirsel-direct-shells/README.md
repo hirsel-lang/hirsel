@@ -111,8 +111,8 @@ fails with `Other(38)`.
 | 84 | 4 | Dir | Single component and null data | HostFile open for writing on a new file with mode 0777 less the umask. If that leaves no owner execute bit (0100), the error has `written` 1 |
 | 85 | 8 | Dir | Single component and link target | 0 after creating the symlink |
 | 86 | none | Dir | Relative path (nested segments, `.`, or empty) and null data | 0 after opening beneath `Dir` without following symlinks, calling `fsync` / `F_FULLFSYNC`, and closing the temporary descriptor |
-| 87 | 64 and 2 | Dir | Relative path of one or more components and seven output words | 0 after filling the words from one `fstatat` of the last component that follows no link there: `uid`, with the mode from bit 32 and the kind from bit 48, then size, modification and change times in nanoseconds, inode, device and group ID. The mode is `st_mode & 07777`, and the kind is 0 file, 1 directory, 2 symlink, 3 other |
-| 88 | 64 and 2 | HostFile | Null name and seven output words | 0 after filling the words as op 87 does, from one `fstat` of the open file. The rights are those that its directory held at the open |
+| 87 | 64 | Dir | Relative path of one or more components and seven output words | 0 after filling the words from one `fstatat` of the last component that follows no link there: `uid`, with the mode from bit 32 and the kind from bit 48, then size, modification and change times in nanoseconds, inode, device and group ID. The mode is `st_mode & 07777`, and the kind is 0 file, 1 directory, 2 symlink, 3 other |
+| 88 | 64 | HostFile | Null name and seven output words | 0 after filling the words as op 87 does, from one `fstat` of the open file. The rights are those that its directory held at the open |
 | 89 | 128 | Dir | Null name and null data | The effective user ID, from one `geteuid` |
 | 90 | 256, and 4 for an execute bit | Dir | Single component, and the mode in place of the data pointer | A HostFile open for writing. The creation is exclusive and gives it the mode less the umask |
 | 91 | 256, and 4 for an execute bit | HostFile | Null name, and the mode in place of the data pointer | 0 after `fchmod` and an `fstat` that shows exactly that mode. `Other(5)` if it differs. The rights are those that its directory held at the creation |
@@ -121,8 +121,8 @@ fails with `Other(38)`.
 | 250 | none | HostDir | Optional relative path and null data | Independent HostEntries on the pinned directory or a descendant |
 | 251, 252 | none | Dir, HostDir respectively | Relative path and six output words | 0 after writing kind, size, 512-byte blocks, inode, device and modification nanoseconds without following links |
 | 253 | none | HostEntries | Mutable output buffer and null data | Count of [metadata records](../../core/std/api/dir.md#entry-metadata) from the listing descriptor |
-| 254 | 64 and 2 | HostDir | Single component and seven output words | As for 87 on the pinned directory |
-| 255 | 64 and 2 | HostEntries | Mutable output buffer and null data | Count of [POSIX records](../../core/std/api/dir.md#posix-entry-metadata) under the listing’s opening rights |
+| 254 | 64 | HostDir | Single component and seven output words | As for 87 on the pinned directory |
+| 255 | 64 | HostEntries | Mutable output buffer and null data | Count of [POSIX records](../../core/std/api/dir.md#posix-entry-metadata) under the listing’s opening rights |
 
 Ops 247 through 255 require a live local registry record of the indicated kind.
 Dropping a HostDir removes its record and closes the descriptor. These operations

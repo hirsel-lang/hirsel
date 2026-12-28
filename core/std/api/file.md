@@ -19,9 +19,8 @@ Each operation's `Prefix:` clause names effects that survive error or cancellati
 ([Dir, Metadata](dir.md#metadata)).
 `file.posix_metadata(f)` gives the open file's `PosixMetadata`, including its inode, device, owner,
 group and permission bits ([directory rights](dir.md)). It describes that file even after its name was replaced or
-removed. The `Dir` that opened `f` must have held both `host.ReadPosixMetadata` and
-`host.ClassifyExecutable` at the open. Otherwise, and for any file from another source, the
-answer is `Denied`.
+removed. The `Dir` that opened `f` must have held `host.ReadPosixMetadata` at the open.
+Otherwise, and for any file from another source, the answer is `Denied`.
 
 `file.create_mode(d, name, mode)` creates a regular file and opens it for writing. Its permission
 bits are `mode` less the process umask. Creation is exclusive: any occupied name, also a link

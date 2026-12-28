@@ -926,8 +926,8 @@ Outcome: success.
   [POSIX records](../../core/std/api/dir.md#posix-entry-metadata) with the same cursor,
   count, EOF and error rules as `host.next_entries_meta`, requiring
   `host.ENTRY_POSIX_META_RECORD_BYTES` (1076) spare bytes.
-  Both require live local handles opened with `ReadPosixMetadata` and `ClassifyExecutable`.
-  Either missing right gives `Denied`. A listing opened from a `Dir` or `HostDir` keeps
+  Both require live local handles opened with `ReadPosixMetadata`.
+  A missing right gives `Denied`. A listing opened from a `Dir` or `HostDir` keeps
   its effective rights, including restrictions, even after its parent closes.
   `host.entries(d, at: Option[String])` opens a `HostEntries` listing of `d`'s root for `None`, or
   of the directory at `p` for `Some(p)`, with `host.open_dir`'s confinement and refusals.
