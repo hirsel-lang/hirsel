@@ -168,9 +168,10 @@ fn work_helper(m: source.syntax.Module, f: source.syntax.Function) -> bool {
 
 // FAIL-17 permits small leaves to use the engine reserve. Bound both the
 // incoming words and the whole expression tree, including both branch arms.
-// Only word operations qualify. Calls, loops and work rows keep their MEM-30
+// Word operations, pure noalloc SIMD leaves, and acyclic bounded noalloc
+// helper chains qualify. Loops, recursion, and work rows keep their MEM-30
 // steps, and checked arithmetic still has its ordinary failure edge.
-fn small_task_leaf(m: source.syntax.Module, c: Checked, index: u64) -> bool {
+pkg fn small_leaf_signature(m: source.syntax.Module, c: Checked, index: u64) -> bool {
     if index >= list.len(m.functions)
         || m.functions[index].waits
         || m.functions[index].test
@@ -179,16 +180,51 @@ fn small_task_leaf(m: source.syntax.Module, c: Checked, index: u64) -> bool {
         return false
     }
     let sig = view c.signatures[index]
-    if list.len(sig.params) > 16 || !leaf_word(sig.result) {
+    if list.len(sig.params) > 16 {
+        return false
+    }
+    let allow_simd = m.functions[index].noalloc
+    if !leaf_value_type(c, sig.result, allow_simd) {
         return false
     }
     for k in 0u64 .. list.len(sig.params) {
-        if sig.modes[k] != source.syntax.PLAIN || !leaf_word(sig.params[k]) {
+        if sig.modes[k] != source.syntax.PLAIN || !leaf_value_type(c, sig.params[k], allow_simd) {
             return false
         }
     }
+    true
+}
+
+fn word_only_signature(c: Checked, index: u64) -> bool {
+    let sig = view c.signatures[index]
+    if !leaf_word(sig.result) {
+        return false
+    }
+    for k in 0u64 .. list.len(sig.params) {
+        if !leaf_word(sig.params[k]) {
+            return false
+        }
+    }
+    true
+}
+
+fn small_task_leaf(m: source.syntax.Module, c: Checked, index: u64) -> bool {
+    if !small_leaf_signature(m, c, index) || inline_unread(m, c, index) || runs_check(c, index) {
+        return false
+    }
+    let f = view m.functions[index]
+    let word_only = word_only_signature(c, index)
+    if !word_only && (!f.noalloc || !inline_ordinary(m, c, index)) {
+        return false
+    }
+    let allow_simd = f.noalloc && inline_ordinary(m, c, index)
+    let allow_calls = f.noalloc
+        && inline_ordinary(m, c, index)
+        && !ends_in_return(m, f.body)
+        && inline_own(m, c, index)
     let mut remaining = 64u64
-    leaf_expression(m, c, m.functions[index].body, mut remaining)
+    let mut active: List[u64] = [index]
+    task_leaf_expr(m, c, f.body, mut remaining, allow_calls, allow_simd, mut active)
 }
 
 // Whether the body of `index` runs without a check of the stack. Source builds and recipes ask here.
@@ -200,11 +236,519 @@ pub fn unchecked_leaf(m: source.syntax.Module, c: Checked, index: u64) -> bool {
 // caller, and the count cannot depend on whether it does. A call through a value
 // takes the step where it is made, whichever functions the value can name.
 pkg fn free_call(m: source.syntax.Module, c: Checked, index: u64) -> bool {
-    small_task_leaf(m, c, index) || inline_shape(m, c, index, true) != None
+    small_task_leaf(m, c, index)
+        || inline_shape(m, c, index, true) != None
+        || closed_world_free_call(m, c, index)
+}
+
+fn closed_world_free_call(m: source.syntax.Module, c: Checked, index: u64) -> bool {
+    if index >= list.len(m.functions)
+        || !m.functions[index].noalloc
+        || inline_unread(m, c, index)
+        || !inline_ordinary(m, c, index)
+        || !inline_candidate(m, c, index, false) {
+        return false
+    }
+    let Some((_, _, false)) = inline_shape(m, c, index, false) else {
+        return false
+    }
+    let mut remaining = INLINE_NODES
+    let mut active: List[u64] = [index]
+    free_call_expr_safe(m, c, m.functions[index].body, mut remaining, mut active)
+}
+
+fn free_call_intrinsic_safe(c: Checked, at: u64, args: source.syntax.Range) -> bool {
+    let kind = c.kind[at]
+    kind == LIST_LEN
+        || kind == LIST_IS_EMPTY
+        || kind == WRAPPING
+        || kind == WRAPPING_NEG
+        || kind == SATURATING
+        || kind == UNSIGNED_ABS
+        || kind == ROTATE
+        || kind == MUL_WIDE
+        || kind == ADD_CARRY
+        || kind == SUB_BORROW
+        || kind == SAME_WORDS
+        || kind == PUT_WORD_WITHIN
+        || kind == TRUNCATE
+        || kind == FLOAT_CALL
+        || kind == FLOAT_FROM_INT
+        || kind == COUNT_ONES
+        || kind == LEADING_ZEROS
+        || kind == TRAILING_ZEROS
+        || kind == REVERSE && c.target[at] == 8 && c.types[at] == types.U64
+        || kind == ORDER
+        || kind == RECORD
+        || kind == VARIANT
+        || kind == ASSERT && args.len == 1
+        || kind == PUT_WORD_LE
+        || kind == WORD_LE
+        || kind == WORD_BE
+        || kind == INLINE_WORD
+        || kind == NARROW
+}
+
+fn free_call_expr_safe(
+    m: source.syntax.Module,
+    c: Checked,
+    e: source.syntax.ExprId,
+    mut remaining: u64,
+    mut active: List[u64],
+) -> bool {
+    if remaining == 0 {
+        return false
+    }
+    remaining -= 1
+    let at: u64 = int.widen(e.index)
+    if c.constant[at] {
+        return true
+    }
+    match source.syntax.expr(m, e) {
+        Literal(..) | Name(..) | Unit(..) | SizeOf(..) => true,
+        Unary(operand: x, ..)
+            | Ascribe(value: x, ..)
+            | Moved(operand: x, ..)
+            | Explicit(callee: x, ..)
+            | Try(value: x, ..) => free_call_expr_safe(m, c, x, mut remaining, mut active),
+        Return(value: Some(x), ..) => free_call_expr_safe(m, c, x, mut remaining, mut active),
+        Return(value: None, ..) => true,
+        Binary(left: a, right: b, ..) => {
+            free_call_expr_safe(m, c, a, mut remaining, mut active)
+                && free_call_expr_safe(m, c, b, mut remaining, mut active)
+        }
+        Field(base: b, ..) => free_call_expr_safe(m, c, b, mut remaining, mut active),
+        Index(base: b, index: idx, ..) => {
+            free_call_expr_safe(m, c, b, mut remaining, mut active)
+                && free_call_expr_safe(m, c, idx, mut remaining, mut active)
+        }
+        If(condition: x, yes: y, no: no, ..) => {
+            free_call_expr_safe(m, c, x, mut remaining, mut active)
+                && free_call_expr_safe(m, c, y, mut remaining, mut active)
+                && match no {
+                    Some(n) => free_call_expr_safe(m, c, n, mut remaining, mut active),
+                    None => true,
+                }
+        }
+        Tuple(items: items, ..) | Elements(items: items, ..) => {
+            for i in low(items) .. high(items) {
+                if !free_call_expr_safe(m, c, m.args[i].value, mut remaining, mut active) {
+                    return false
+                }
+            }
+            true
+        }
+        Repeat(value: x, ..) => free_call_expr_safe(m, c, x, mut remaining, mut active),
+        Update(source: b, fields: fs, ..) => {
+            if !free_call_expr_safe(m, c, b, mut remaining, mut active) {
+                return false
+            }
+            for i in low(fs) .. high(fs) {
+                if !free_call_expr_safe(m, c, m.args[i].value, mut remaining, mut active) {
+                    return false
+                }
+            }
+            true
+        }
+        Block(stmts: stmts, tail: tail, label: label, ..) => {
+            if label != NONE {
+                return false
+            }
+            for i in low(stmts) .. high(stmts) {
+                let ok = match m.stmts[i] {
+                    Let(value: v, ..) => free_call_expr_safe(m, c, v, mut remaining, mut active),
+                    Eval(x) => free_call_expr_safe(m, c, x, mut remaining, mut active),
+                    Assign(target: tgt, value: v, ..) => {
+                        free_call_expr_safe(m, c, tgt, mut remaining, mut active)
+                            && free_call_expr_safe(m, c, v, mut remaining, mut active)
+                    }
+                }
+                if !ok {
+                    return false
+                }
+            }
+            match tail {
+                Some(t) => free_call_expr_safe(m, c, t, mut remaining, mut active),
+                None => true,
+            }
+        }
+        Match(subject: s, arms: arms, ..) => {
+            if !free_call_expr_safe(m, c, s, mut remaining, mut active) {
+                return false
+            }
+            for i in low(arms) .. high(arms) {
+                if let Some(g) = m.arms[i].guard {
+                    if !free_call_expr_safe(m, c, g, mut remaining, mut active) {
+                        return false
+                    }
+                }
+                if !free_call_expr_safe(m, c, m.arms[i].body, mut remaining, mut active) {
+                    return false
+                }
+            }
+            true
+        }
+        Call(args: args, ..) => {
+            let kind = c.kind[at]
+            if kind == SIMD_CALL {
+                for i in low(args) .. high(args) {
+                    let v = m.args[i].value
+                    if !free_call_expr_safe(m, c, v, mut remaining, mut active) {
+                        return false
+                    }
+                }
+                return true
+            }
+            if kind == FUNCTION {
+                for i in low(args) .. high(args) {
+                    if !free_call_expr_safe(m, c, m.args[i].value, mut remaining, mut active) {
+                        return false
+                    }
+                }
+                let callee_id: u64 = int.widen(c.target[at])
+                if list.len(active) >= 8
+                    || list.contains(active, callee_id)
+                    || callee_id >= list.len(m.functions)
+                    || !m.functions[callee_id].noalloc
+                    || inline_unread(m, c, callee_id)
+                    || !inline_ordinary(m, c, callee_id)
+                    || !inline_candidate(m, c, callee_id, false) {
+                    return false
+                }
+                ir.push(mut active, callee_id)
+                let ok = free_call_expr_safe(
+                    m,
+                    c,
+                    m.functions[callee_id].body,
+                    mut remaining,
+                    mut active,
+                )
+                let _ = ir.pop(mut active)
+                return ok
+            }
+            if !free_call_intrinsic_safe(c, at, args) {
+                return false
+            }
+            for i in low(args) .. high(args) {
+                if !free_call_expr_safe(m, c, m.args[i].value, mut remaining, mut active) {
+                    return false
+                }
+            }
+            true
+        }
+        source.syntax.Loop(..)
+            | source.syntax.While(..)
+            | source.syntax.For(..)
+            | source.syntax.Interval(..)
+            | source.syntax.Break(..)
+            | source.syntax.Continue(..)
+            | source.syntax.TryMap(..)
+            | source.syntax.Format(..)
+            | source.syntax.Closure(..)
+            | source.syntax.Bound(..)
+            | source.syntax.StepBound(..)
+            | source.syntax.RegionBlock(..)
+            | source.syntax.Unset(..)
+            | source.syntax.Entered(..) => false,
+    }
 }
 
 fn leaf_word(t: u32) -> bool {
     types.is_integer(t) || t == types.BOOL
+}
+
+fn leaf_value_type(c: Checked, t: u32, allow_simd: bool) -> bool {
+    leaf_word(t) || allow_simd && (types.is_float(t) || types.simd_parts(c.tys, t) != None)
+}
+
+fn leaf_word_intrinsic(c: Checked, at: u64, allow_simd: bool) -> bool {
+    let kind = c.kind[at]
+    kind == WRAPPING
+        || kind == WRAPPING_NEG
+        || kind == SATURATING
+        || kind == UNSIGNED_ABS
+        || kind == ROTATE
+        || kind == TRUNCATE
+        || kind == NARROW
+        || kind == COUNT_ONES
+        || kind == LEADING_ZEROS
+        || kind == TRAILING_ZEROS
+        || kind == REVERSE && c.target[at] == 8 && c.types[at] == types.U64
+        || kind == ORDER
+        || allow_simd && (kind == FLOAT_CALL || kind == FLOAT_FROM_INT)
+}
+
+fn task_leaf_expr(
+    m: source.syntax.Module,
+    c: Checked,
+    e: source.syntax.ExprId,
+    mut remaining: u64,
+    allow_calls: bool,
+    allow_simd: bool,
+    mut active: List[u64],
+) -> bool {
+    let at: u64 = int.widen(e.index)
+    let ty = c.types[at]
+    if remaining == 0
+        || !leaf_value_type(c, ty, allow_simd) && ty != types.UNIT && ty != types.NEVER {
+        return false
+    }
+    remaining -= 1
+    if c.constant[at] && leaf_value_type(c, ty, allow_simd) {
+        return true
+    }
+    match source.syntax.expr(m, e) {
+        Name(..) => c.kind[at] == LOCAL && leaf_value_type(c, ty, allow_simd),
+        Literal(..) | SizeOf(..) => leaf_value_type(c, ty, allow_simd),
+        Unit(..) => ty == types.UNIT,
+        Ascribe(value: x, ..) => {
+            leaf_value_type(c, ty, allow_simd)
+                && task_leaf_expr(m, c, x, mut remaining, allow_calls, allow_simd, mut active)
+        }
+        Unary(operand: x, ..) => {
+            leaf_value_type(c, ty, allow_simd)
+                && task_leaf_expr(m, c, x, mut remaining, allow_calls, allow_simd, mut active)
+        }
+        Binary(left: a, right: b, ..) => {
+            leaf_value_type(c, ty, allow_simd)
+                && task_leaf_expr(m, c, a, mut remaining, allow_calls, allow_simd, mut active)
+                && task_leaf_expr(m, c, b, mut remaining, allow_calls, allow_simd, mut active)
+        }
+        Return(value: Some(v), ..) => {
+            leaf_value_type(c, c.types[int.widen(v.index)], allow_simd)
+                && task_leaf_expr(m, c, v, mut remaining, allow_calls, allow_simd, mut active)
+        }
+        If(condition: x, yes: y, no: no, ..) => {
+            c.types[int.widen(x.index)] == types.BOOL
+                && task_leaf_expr(m, c, x, mut remaining, allow_calls, allow_simd, mut active)
+                && task_leaf_expr(m, c, y, mut remaining, allow_calls, allow_simd, mut active)
+                && match no {
+                    Some(n) => {
+                        task_leaf_expr(m, c, n, mut remaining, allow_calls, allow_simd, mut active)
+                    }
+                    None => ty == types.UNIT,
+                }
+        }
+        Block(stmts: stmts, tail: tail, label: label, ..) => {
+            if label != NONE {
+                return false
+            }
+            for i in low(stmts) .. high(stmts) {
+                let ok = match m.stmts[i] {
+                    Let(value: v, ..) => {
+                        leaf_value_type(c, c.types[int.widen(v.index)], allow_simd)
+                            && task_leaf_expr(
+                                m,
+                                c,
+                                v,
+                                mut remaining,
+                                allow_calls,
+                                allow_simd,
+                                mut active,
+                            )
+                    }
+                    Eval(x) => {
+                        task_leaf_expr(m, c, x, mut remaining, allow_calls, allow_simd, mut active)
+                    }
+                    Assign(target: tgt, value: v, ..) => {
+                        let tat: u64 = int.widen(tgt.index)
+                        let local_ok = match source.syntax.expr(m, tgt) {
+                            Name(..) => {
+                                c.kind[tat] == LOCAL && leaf_value_type(c, c.types[tat], allow_simd)
+                            }
+                            source.syntax.Literal(..)
+                                | Unit(..)
+                                | source.syntax.Unary(..)
+                                | source.syntax.Binary(..)
+                                | source.syntax.Call(..)
+                                | source.syntax.Field(..)
+                                | source.syntax.Index(..)
+                                | source.syntax.If(..)
+                                | source.syntax.Block(..)
+                                | source.syntax.Return(..)
+                                | source.syntax.Loop(..)
+                                | source.syntax.While(..)
+                                | source.syntax.For(..)
+                                | source.syntax.Interval(..)
+                                | source.syntax.Break(..)
+                                | source.syntax.Continue(..)
+                                | source.syntax.Try(..)
+                                | source.syntax.TryMap(..)
+                                | source.syntax.Match(..)
+                                | source.syntax.Elements(..)
+                                | source.syntax.Repeat(..)
+                                | source.syntax.Format(..)
+                                | source.syntax.Tuple(..)
+                                | source.syntax.Ascribe(..)
+                                | source.syntax.Moved(..)
+                                | source.syntax.Explicit(..)
+                                | source.syntax.Closure(..)
+                                | source.syntax.Bound(..)
+                                | source.syntax.StepBound(..)
+                                | source.syntax.RegionBlock(..)
+                                | source.syntax.SizeOf(..)
+                                | source.syntax.Unset(..)
+                                | source.syntax.Entered(..)
+                                | source.syntax.Update(..) => false,
+                        }
+                        local_ok
+                            && task_leaf_expr(
+                                m,
+                                c,
+                                v,
+                                mut remaining,
+                                allow_calls,
+                                allow_simd,
+                                mut active,
+                            )
+                    }
+                }
+                if !ok {
+                    return false
+                }
+            }
+            match tail {
+                Some(t) => {
+                    task_leaf_expr(m, c, t, mut remaining, allow_calls, allow_simd, mut active)
+                }
+                None => ty == types.UNIT || ty == types.NEVER,
+            }
+        }
+        Call(args: args, ..) => {
+            if !leaf_value_type(c, ty, allow_simd) {
+                return false
+            }
+            let kind = c.kind[at]
+            if allow_simd && kind == SIMD_CALL {
+                for i in low(args) .. high(args) {
+                    if m.args[i].mode != source.syntax.PLAIN {
+                        return false
+                    }
+                    let v = m.args[i].value
+                    if let Elements(items: items, ..) = source.syntax.expr(m, v) {
+                        for j in low(items) .. high(items) {
+                            if !task_leaf_expr(
+                                m,
+                                c,
+                                m.args[j].value,
+                                mut remaining,
+                                allow_calls,
+                                allow_simd,
+                                mut active,
+                            ) {
+                                return false
+                            }
+                        }
+                    } else if let Repeat(value: x, ..) = source.syntax.expr(m, v) {
+                        if !task_leaf_expr(
+                            m,
+                            c,
+                            x,
+                            mut remaining,
+                            allow_calls,
+                            allow_simd,
+                            mut active,
+                        ) {
+                            return false
+                        }
+                    } else if !task_leaf_expr(
+                        m,
+                        c,
+                        v,
+                        mut remaining,
+                        allow_calls,
+                        allow_simd,
+                        mut active,
+                    ) {
+                        return false
+                    }
+                }
+                return true
+            }
+            if leaf_word_intrinsic(c, at, allow_simd) {
+                for i in low(args) .. high(args) {
+                    if m.args[i].mode != source.syntax.PLAIN
+                        || !task_leaf_expr(
+                            m,
+                            c,
+                            m.args[i].value,
+                            mut remaining,
+                            allow_calls,
+                            allow_simd,
+                            mut active,
+                        ) {
+                        return false
+                    }
+                }
+                return true
+            }
+            if allow_calls && kind == FUNCTION && list.len(active) < 4 {
+                for i in low(args) .. high(args) {
+                    if m.args[i].mode != source.syntax.PLAIN
+                        || !task_leaf_expr(
+                            m,
+                            c,
+                            m.args[i].value,
+                            mut remaining,
+                            allow_calls,
+                            allow_simd,
+                            mut active,
+                        ) {
+                        return false
+                    }
+                }
+                let callee_id: u64 = int.widen(c.target[at])
+                if list.contains(active, callee_id)
+                    || !small_leaf_signature(m, c, callee_id)
+                    || !m.functions[callee_id].noalloc
+                    || inline_unread(m, c, callee_id)
+                    || runs_check(c, callee_id)
+                    || !inline_ordinary(m, c, callee_id)
+                    || ends_in_return(m, m.functions[callee_id].body)
+                    || !inline_own(m, c, callee_id) {
+                    return false
+                }
+                ir.push(mut active, callee_id)
+                let ok = task_leaf_expr(
+                    m,
+                    c,
+                    m.functions[callee_id].body,
+                    mut remaining,
+                    true,
+                    allow_simd,
+                    mut active,
+                )
+                let _ = ir.pop(mut active)
+                return ok
+            }
+            false
+        }
+        source.syntax.Field(..)
+            | source.syntax.Index(..)
+            | source.syntax.Return(value: None, ..)
+            | source.syntax.Loop(..)
+            | source.syntax.While(..)
+            | source.syntax.For(..)
+            | source.syntax.Interval(..)
+            | source.syntax.Break(..)
+            | source.syntax.Continue(..)
+            | source.syntax.Try(..)
+            | source.syntax.TryMap(..)
+            | source.syntax.Match(..)
+            | source.syntax.Elements(..)
+            | source.syntax.Repeat(..)
+            | source.syntax.Format(..)
+            | source.syntax.Tuple(..)
+            | source.syntax.Moved(..)
+            | source.syntax.Explicit(..)
+            | source.syntax.Closure(..)
+            | source.syntax.Bound(..)
+            | source.syntax.StepBound(..)
+            | source.syntax.RegionBlock(..)
+            | source.syntax.Unset(..)
+            | source.syntax.Entered(..)
+            | source.syntax.Update(..) => false,
+    }
 }
 
 pub fn leaf_expression(

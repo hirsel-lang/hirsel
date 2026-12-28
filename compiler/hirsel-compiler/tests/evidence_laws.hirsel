@@ -534,3 +534,410 @@ fn evidence_placed_refuses_unreachable_and_preserves_ordinary_image() -> Result[
     assert(bare.status == 64)
     Ok(())
 }
+
+@test
+fn closed_world_noalloc_task_leaves_drop_entry_overhead_while_cycles_and_loops_keep_guards() -> Result[
+    (),
+    (),
+] {
+    let src =
+        #|fn turn(x: u64, y: u64) -> u64 noalloc {
+        #|    if x & 7 == 0 {
+        #|        return int.wrapping_add(x >> 3, y)
+        #|    }
+        #|    return int.wrapping_add(x ^ y, 5)
+        #|}
+        #|fn inner(x: u64) -> u64 noalloc {
+        #|    int.wrapping_add(x ^ 7, 3)
+        #|}
+        #|fn mid(x: u64, y: u64) -> u64 noalloc {
+        #|    int.wrapping_add(inner(x), y)
+        #|}
+        #|fn outer(x: u64, y: u64) -> u64 noalloc {
+        #|    mid(x, y) ^ 11
+        #|}
+        #|fn rec_self(x: u64) -> u64 noalloc {
+        #|    if x == 0 { 0 } else { int.wrapping_add(rec_self(x - 1), 1) }
+        #|}
+        #|fn mut_a(x: u64) -> u64 noalloc {
+        #|    if x == 0 { 1 } else { mut_b(x - 1) }
+        #|}
+        #|fn mut_b(x: u64) -> u64 noalloc {
+        #|    if x == 0 { 2 } else { mut_a(x - 1) }
+        #|}
+        #|fn looped(n: u64) -> u64 noalloc {
+        #|    let mut s = 0u64
+        #|    for i in 0u64 .. n {
+        #|        s = int.wrapping_add(s, i)
+        #|    }
+        #|    s
+        #|}
+        #|pub fn main(t: Tasks) -> Result[(), Exit] waits {
+        #|    let _ = t
+        #|    let _ = turn(8, 3) + outer(5, 7) + rec_self(2) + mut_a(2) + looped(3)
+        #|    Ok(())
+        #|}
+        #|
+    let (m, c, bodies) = wf_lower(src)
+    assert(check.task_root(c))
+    for name in ["turn", "inner", "mid", "outer"] {
+        let id = wf_fn_index(m, name)
+        assert(check.unchecked_leaf(m, c, id), name)
+        assert(check.free_call(m, c, id), name)
+        let b = view bodies[id]
+        assert(!calls_runtime(b, "task_stack_check"), name)
+        assert(count_task_ticks(b) == 0, name)
+    }
+    assert(lf_omits(lf_body(src, wf_fn_index(m, "turn"))))
+    for name in ["rec_self", "mut_a", "mut_b", "looped"] {
+        let id = wf_fn_index(m, name)
+        assert(!check.unchecked_leaf(m, c, id), name)
+        assert(!check.free_call(m, c, id), name)
+        let b = view bodies[id]
+        assert(calls_runtime(b, "task_stack_check"), name)
+        assert(count_task_ticks(b) >= 1, name)
+    }
+    Ok(())
+}
+
+@test
+fn bounded_helper_chains_and_short_copies_respect_step_budgets() -> Result[(), ()] {
+    let src =
+        #|fn inner(x: u64) -> u64 noalloc {
+        #|    int.wrapping_add(x ^ 7, 3)
+        #|}
+        #|fn outer(x: u64, y: u64) -> u64 noalloc {
+        #|    int.wrapping_add(inner(x), y)
+        #|}
+        #|fn turn(x: u64, y: u64) -> u64 noalloc {
+        #|    if x & 7 == 0 {
+        #|        return int.wrapping_add(x >> 3, y)
+        #|    }
+        #|    return int.wrapping_add(x ^ y, 5)
+        #|}
+        #|fn run_chain(n: u64) -> u64 {
+        #|    let mut x = 1u64
+        #|    for i in 0u64 .. n {
+        #|        x = outer(turn(x, i), i)
+        #|    }
+        #|    x
+        #|}
+        #|fn bounded_copy(n: u64) -> u64 {
+        #|    let mut row: Bytes = list.with_capacity(128)
+        #|    for i in 0u64 .. 128 {
+        #|        list.push(mut row, int.narrow(i))
+        #|    }
+        #|    for i in 0u64 .. n {
+        #|        let start = (i & 1) * 64
+        #|        let width = 32 + (i & 31)
+        #|        list.copy_within(mut row, start, 64 - start, width)
+        #|    }
+        #|    int.widen(row[0])
+        #|}
+        #|fn main(_: Tasks) -> u64 waits {
+        #|    let tight_chain = bound steps 5 { run_chain(100) }
+        #|    let ok_chain = bound steps 500 { run_chain(10) }
+        #|    let tight_copy = bound steps 10 { bounded_copy(20) }
+        #|    let ok_copy = bound steps 5000 { bounded_copy(10) }
+        #|    let mut mask = 0u64
+        #|    if result.is_err(tight_chain) { mask |= 1 }
+        #|    if result.is_ok(ok_chain) { mask |= 2 }
+        #|    if result.is_err(tight_copy) { mask |= 4 }
+        #|    if result.is_ok(ok_copy) { mask |= 8 }
+        #|    mask
+        #|}
+        #|
+    let (m, c, bodies) = wf_lower(src)
+    let copy_body = view bodies[wf_fn_index(m, "bounded_copy")]
+    let mut shifts = 0u64
+    for inst in copy_body.insts {
+        if let ir.Binary(op: ir.Shr, ..) = inst {
+            shifts += 1
+        }
+    }
+    assert(shifts == 0, "expected bounded copy_within work_quanta shift to fold away")
+    let ran = stopped_after(1000000, c, bodies)
+    assert(ran.result == Some([15u64]) && ran.leaked == 0)
+    Ok(())
+}
+
+fn tasks_reuse_build(
+    text: String,
+    omit_frames: bool,
+    take saved_check: check.Checkpoint,
+    take members: native.Members,
+    take lowering: native.Lowering,
+) -> ReuseOutcome {
+    let mut m = read_single(text)
+    let mut entry = resumed_entry(m, 16777216)
+    entry.streams = check.grant_of(check.GrantTasks)
+    let mut input = check.checkpoint_input(m, Some(clone(entry)))
+    input.build = Some([
+        if omit_frames {
+            1u32
+        } else {
+            2u32
+        }; 8
+    ])
+    let mut next_check = check.no_checkpoint()
+    let mut count = 0u64
+    let mut stats = compile_stats.check_stats(false)
+    let mut c = {
+        let mut prior_check = take saved_check
+        match check.check_checkpoint_observed(
+            mut prior_check,
+            mut next_check,
+            take input,
+            mut m,
+            Some(entry),
+            false,
+            mut count,
+            mut stats,
+        ) {
+            Ok(take checked) => take checked,
+            Error(why) => fail("tasks_reuse_build check failed: \(why[0].message)"),
+        }
+    }
+    let mut code = native.encoded_incremental(
+        code.describe(encode_body_key),
+        code.describe(decode_body_key),
+        take members,
+    )
+    code.omit_frames = omit_frames
+    native.resume_lowering(mut code, c, take lowering)
+    if let Error(why) = native.standalone_link(mut code, m, c, entry_grants(c)) {
+        fail("tasks_reuse_build link failed: \(why)")
+    }
+    let lowered = code.inputs.lowered
+    let replayed = code.inputs.replayed
+    let mut replayed_by_name: Map[String, bool] = map.new()
+    let mut reused_by_name: Map[String, bool] = map.new()
+    for i in 0u64 .. list.len(m.functions) {
+        let id: u32 = ir.narrow(i)
+        if let Some(slot) = map.get(code.inputs.index, id) {
+            let name = check.token_text(m, m.functions[i].name)
+            map.insert(
+                mut replayed_by_name,
+                clone(name),
+                native.input_replayed(code.inputs.rows[slot]),
+            )
+            map.insert(mut reused_by_name, take name, native.input_reused(code.inputs.rows[slot]))
+        }
+    }
+    let next_members = native.checkpoint(code)
+    let next_lowering = native.take_lowering(mut code)
+    let compiled = list.len(code.inputs.rows) - code.inputs.reused
+    let decoded = code.inputs.decoded_rows
+    ReuseOutcome(
+        rechecked: count,
+        compiled,
+        link: native.take_checked_link(take code),
+        lowered,
+        replayed,
+        decoded,
+        replayed_by_name: take replayed_by_name,
+        reused_by_name: take reused_by_name,
+        checkpoint: take next_check,
+        members: take next_members,
+        lowering: take next_lowering,
+    )
+}
+
+fn tasks_clean_link(text: String, omit_frames: bool) -> layout.Link {
+    let mut m = read_single(text)
+    let mut entry = resumed_entry(m, 16777216)
+    entry.streams = check.grant_of(check.GrantTasks)
+    let mut input = check.checkpoint_input(m, Some(clone(entry)))
+    input.build = Some([
+        if omit_frames {
+            1u32
+        } else {
+            2u32
+        }; 8
+    ])
+    let mut c = {
+        let mut prior_check = check.no_checkpoint()
+        let mut next_check = check.no_checkpoint()
+        let mut count = 0u64
+        let mut stats = compile_stats.check_stats(false)
+        match check.check_checkpoint_observed(
+            mut prior_check,
+            mut next_check,
+            take input,
+            mut m,
+            Some(entry),
+            false,
+            mut count,
+            mut stats,
+        ) {
+            Ok(take checked) => take checked,
+            Error(why) => fail("tasks_clean_link check failed: \(why[0].message)"),
+        }
+    }
+    let mut code = native.one_shot()
+    code.omit_frames = omit_frames
+    if let Error(why) = native.standalone_link(mut code, m, c, entry_grants(c)) {
+        fail("tasks_clean_link link failed: \(why)")
+    }
+    native.take_checked_link(take code)
+}
+
+@test
+fn editing_noalloc_leaf_callee_invalidates_caller_lowering_key_and_warm_build() -> Result[(), ()] {
+    let base_src =
+        #|fn leaf(x: u64) -> u64 noalloc {
+        #|    int.wrapping_add(x ^ 7, 3)
+        #|}
+        #|fn caller(x: u64) -> u64 noalloc {
+        #|    int.wrapping_add(leaf(x), 1)
+        #|}
+        #|fn caller_wrap(x: u64) -> u64 {
+        #|    return int.wrapping_add(caller(x), 2)
+        #|}
+        #|fn ret_leaf(x: u64) -> u64 noalloc {
+        #|    if x & 1 == 0 { return int.wrapping_add(x, 2) }
+        #|    return int.wrapping_add(x, 5)
+        #|}
+        #|fn apply(f: fn(u64) -> u64, x: u64) -> u64 {
+        #|    return f(x)
+        #|}
+        #|pub fn main(_: Tasks) -> Result[(), Exit] waits {
+        #|    let acc = bound steps 500 {
+        #|        let mut s = caller_wrap(9)
+        #|        for i in 0u64 .. 4 {
+        #|            let f: fn(u64) -> u64 = if i & 1 == 0 { caller } else { ret_leaf }
+        #|            s = int.wrapping_add(s, apply(f, i))
+        #|        }
+        #|        s
+        #|    }
+        #|    match acc {
+        #|        Ok(v) => if v == 0 { Ok(()) } else { Ok(()) },
+        #|        Error(_) => Error(Exit(status: 1)),
+        #|    }
+        #|}
+        #|
+    let looped_src =
+        #|fn leaf(x: u64) -> u64 noalloc {
+        #|    let mut s = x
+        #|    for i in 0u64 .. 3 {
+        #|        s = int.wrapping_add(s, i)
+        #|    }
+        #|    s
+        #|}
+        #|fn caller(x: u64) -> u64 noalloc {
+        #|    int.wrapping_add(leaf(x), 1)
+        #|}
+        #|fn caller_wrap(x: u64) -> u64 {
+        #|    return int.wrapping_add(caller(x), 2)
+        #|}
+        #|fn ret_leaf(x: u64) -> u64 noalloc {
+        #|    let mut s = x
+        #|    for i in 0u64 .. 3 {
+        #|        s = int.wrapping_add(s, i)
+        #|    }
+        #|    return s
+        #|}
+        #|fn apply(f: fn(u64) -> u64, x: u64) -> u64 {
+        #|    return f(x)
+        #|}
+        #|pub fn main(_: Tasks) -> Result[(), Exit] waits {
+        #|    let acc = bound steps 500 {
+        #|        let mut s = caller_wrap(9)
+        #|        for i in 0u64 .. 4 {
+        #|            let f: fn(u64) -> u64 = if i & 1 == 0 { caller } else { ret_leaf }
+        #|            s = int.wrapping_add(s, apply(f, i))
+        #|        }
+        #|        s
+        #|    }
+        #|    match acc {
+        #|        Ok(v) => if v == 0 { Ok(()) } else { Ok(()) },
+        #|        Error(_) => Error(Exit(status: 1)),
+        #|    }
+        #|}
+        #|
+    let mut m0 = read_single(base_src)
+    let Ok(c0) = check.check(mut m0) else {
+        fail("base check")
+    }
+    let p0 = lower.program(m0, c0)
+    let mut idx0 = check.lowering_index(m0, c0, p0.held_takes, true, false)
+    let caller0 = wf_fn_index(m0, "caller")
+    let ret0 = wf_fn_index(m0, "ret_leaf")
+    assert(check.unchecked_leaf(m0, c0, caller0))
+    assert(check.free_call(m0, c0, caller0))
+    assert(check.unchecked_leaf(m0, c0, ret0))
+    assert(check.free_call(m0, c0, ret0))
+    let Some(
+        key0,
+    ) = check.lowering_body_key(
+        m0,
+        c0,
+        mut idx0,
+        caller0,
+        p0.header_counts,
+        p0.view_ptrs,
+        p0.inline_loans,
+        p0.recursive,
+        p0.verifier_units,
+    ) else {
+        fail("caller key0")
+    }
+
+    let mut m1 = read_single(looped_src)
+    let Ok(c1) = check.check(mut m1) else {
+        fail("looped check")
+    }
+    let p1 = lower.program(m1, c1)
+    let mut idx1 = check.lowering_index(m1, c1, p1.held_takes, true, false)
+    let caller1 = wf_fn_index(m1, "caller")
+    let leaf1 = wf_fn_index(m1, "leaf")
+    let ret1 = wf_fn_index(m1, "ret_leaf")
+    assert(!check.unchecked_leaf(m1, c1, caller1))
+    assert(!check.unchecked_leaf(m1, c1, leaf1))
+    assert(!check.free_call(m1, c1, leaf1))
+    assert(!check.unchecked_leaf(m1, c1, ret1))
+    assert(!check.free_call(m1, c1, ret1))
+    let Some(
+        key1,
+    ) = check.lowering_body_key(
+        m1,
+        c1,
+        mut idx1,
+        caller1,
+        p1.header_counts,
+        p1.view_ptrs,
+        p1.inline_loans,
+        p1.recursive,
+        p1.verifier_units,
+    ) else {
+        fail("caller key1")
+    }
+    assert(key0 != key1, "caller lowering key must change when leaf callee loses leaf status")
+
+    // Verify warm incremental standalone build matches a fresh cold build byte-for-byte
+    // when both a direct noalloc leaf callee and an indirect return-leaf change.
+    let ReuseOutcome(
+        checkpoint: take cp,
+        members: take mems,
+        lowering: take low,
+        ..,
+    ) = tasks_reuse_build(
+        base_src,
+        true,
+        check.no_checkpoint(),
+        native.empty_members(),
+        native.no_lowering(),
+    )
+    let mut second = tasks_reuse_build(looped_src, true, take cp, take mems, take low)
+    assert_reused_state("looped_leaf", second.reused_by_name, "caller_wrap", false)
+    assert_reused_state("looped_leaf", second.reused_by_name, "ret_leaf", false)
+    let kept = layout.retained(second.link)
+    second.link.members = []
+    let fresh = tasks_clean_link(looped_src, true)
+    assert(second.link.plan == fresh.plan)
+    assert(second.link.starts == fresh.starts)
+    assert(second.link.cells == fresh.cells)
+    assert(second.link.image == fresh.image)
+    assert(kept == layout.retained(fresh))
+    Ok(())
+}

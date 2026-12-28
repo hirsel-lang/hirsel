@@ -269,13 +269,230 @@ fn free_call_step(m: source.syntax.Module, c: check.Checked, mut l: Lower, targe
     return
 }
 
+fn quanta_of(n: u64, shift: u64) -> u64 {
+    if n == 0 {
+        0
+    } else {
+        ((n - 1) >> shift) + 1
+    }
+}
+
+fn bit_cover(mask: u64) -> u64 {
+    if mask == 0 {
+        0
+    } else {
+        int.U64_MAX >> int.widen::[u32, u64](int.leading_zeros(mask))
+    }
+}
+
+fn inst_defines(inst: ir.Inst, v: ir.ValueId) -> bool {
+    match inst {
+        ir.Const(result: r, ..)
+            | ir.Literal(result: r, ..)
+            | ir.Binary(result: r, ..)
+            | ir.Compare(result: r, ..)
+            | ir.Read(result: r, ..)
+            | ir.Locate(result: r, ..) => r == v,
+        ir.Place(..) | ir.Store(..) | ir.Drop(..) | ir.Tick(..) | ir.Call(..) => false,
+    }
+}
+
+fn find_value_def(l: Lower, v: ir.ValueId) -> Option[ir.Inst] {
+    if let Some(cur) = l.cur {
+        let idx: u64 = int.widen(cur)
+        if idx < list.len(l.drafts) {
+            let insts = view l.drafts[idx].insts
+            let mut k = list.len(insts)
+            while k != 0 {
+                k -= 1
+                if inst_defines(insts[k], v) {
+                    return Some(insts[k])
+                }
+            }
+        }
+    }
+    let mut b = list.len(l.drafts)
+    let mut scanned = 0u64
+    while b != 0 && scanned < 64 {
+        b -= 1
+        if l.cur == Some(ir.narrow(b)) {
+            continue
+        }
+        scanned += 1
+        let insts = view l.drafts[b].insts
+        let mut k = list.len(insts)
+        while k != 0 {
+            k -= 1
+            if inst_defines(insts[k], v) {
+                return Some(insts[k])
+            }
+        }
+    }
+    None
+}
+
+fn value_bounds(l: Lower, v: ir.ValueId, depth: u64) -> (u64, u64) {
+    if let Some(n) = const_value(l, v) {
+        return (n, n)
+    }
+    if depth == 0 {
+        return (0, int.U64_MAX)
+    }
+    let Some(inst) = find_value_def(l, v) else {
+        return (0, int.U64_MAX)
+    }
+    match inst {
+        ir.Const(bits: n, ..) => (n, n),
+        ir.Compare(..) => (0, 1),
+        ir.Binary(op: op, ty: ty, left: a, right: b, ..) => {
+            let wide_any = ty == ir.U64 || ty == ir.I64
+            let wide_unsigned = ty == ir.U64
+            if !wide_any {
+                return match ty {
+                    ir.U8 => (0, 0xFFu64),
+                    ir.U16 => (0, 0xFFFFu64),
+                    ir.U32 => (0, 0xFFFFFFFFu64),
+                    ir.I8 | ir.I16 | ir.I32 | ir.I64 | ir.U64 => (0, int.U64_MAX),
+                }
+            }
+            let (la, ha) = value_bounds(l, a, depth - 1)
+            let (lb, hb) = value_bounds(l, b, depth - 1)
+            match op {
+                ir.BitAnd => if la == ha && lb == hb {
+                    (la & lb, la & lb)
+                } else {
+                    (
+                        0,
+                        if ha < hb {
+                            ha
+                        } else {
+                            hb
+                        },
+                    )
+                },
+                ir.BitOr => (
+                    if la > lb {
+                        la
+                    } else {
+                        lb
+                    },
+                    bit_cover(ha | hb),
+                ),
+                ir.BitXor => (0, bit_cover(ha | hb)),
+                ir.Add => if ha <= int.U64_MAX - hb {
+                    (la + lb, ha + hb)
+                } else {
+                    (0, int.U64_MAX)
+                },
+                ir.Sub => if la >= hb {
+                    (la - hb, ha - lb)
+                } else {
+                    (0, int.U64_MAX)
+                },
+                ir.Mul => if hb == 0 {
+                    (0, 0)
+                } else if ha <= int.U64_MAX / hb {
+                    (la * lb, ha * hb)
+                } else {
+                    (0, int.U64_MAX)
+                },
+                ir.Shl => if lb == hb && lb < 64 && ha <= (int.U64_MAX >> lb) {
+                    (la << lb, ha << lb)
+                } else {
+                    (0, int.U64_MAX)
+                },
+                ir.Shr => if wide_unsigned && hb < 64 {
+                    (la >> hb, ha >> lb)
+                } else {
+                    (0, int.U64_MAX)
+                },
+                ir.Div => if wide_unsigned && lb > 0 {
+                    (la / hb, ha / lb)
+                } else {
+                    (0, int.U64_MAX)
+                },
+                ir.Rem => if wide_unsigned && lb > 0 {
+                    let rem_hi = hb - 1
+                    (
+                        0,
+                        if ha < rem_hi {
+                            ha
+                        } else {
+                            rem_hi
+                        },
+                    )
+                } else {
+                    (0, int.U64_MAX)
+                },
+                ir.Min => if wide_unsigned {
+                    (
+                        if la < lb {
+                            la
+                        } else {
+                            lb
+                        },
+                        if ha < hb {
+                            ha
+                        } else {
+                            hb
+                        },
+                    )
+                } else {
+                    (0, int.U64_MAX)
+                },
+                ir.Max => if wide_unsigned {
+                    (
+                        if la > lb {
+                            la
+                        } else {
+                            lb
+                        },
+                        if ha > hb {
+                            ha
+                        } else {
+                            hb
+                        },
+                    )
+                } else {
+                    (0, int.U64_MAX)
+                },
+            }
+        }
+        ir.Literal(..)
+            | ir.Place(..)
+            | ir.Read(..)
+            | ir.Locate(..)
+            | ir.Store(..)
+            | ir.Drop(..)
+            | ir.Tick(..)
+            | ir.Call(..) => (0, int.U64_MAX),
+    }
+}
+
 fn work_quanta(mut l: Lower, units: ir.ValueId, shift: u64) -> ir.ValueId {
     if shift == 0 {
         return units
     }
     let stride = 1u64 << shift
     if let Some(n) = const_value(l, units) {
-        return constant(mut l, int.div_ceil(n, stride))
+        return constant(mut l, quanta_of(n, shift))
+    }
+    let (lo, hi) = value_bounds(l, units, 8)
+    let q_lo = quanta_of(lo, shift)
+    let q_hi = quanta_of(hi, shift)
+    if q_lo == q_hi {
+        return constant(mut l, q_lo)
+    }
+    if hi <= stride {
+        let zero = constant(mut l, 0)
+        return compare(mut l, ir.Ne, types.U64, units, zero)
+    }
+    if lo >= 1 {
+        let one = constant(mut l, 1)
+        let last = wrap(mut l, ir.Sub, units, one)
+        let bits = constant(mut l, shift)
+        let complete = unchecked_shift(mut l, ir.Shr, types.U64, last, bits)
+        return wrap(mut l, ir.Add, complete, one)
     }
     let quantum = constant(mut l, stride)
     let small = compare(mut l, ir.Le, types.U64, units, quantum)
@@ -298,6 +515,21 @@ fn work_quanta(mut l: Lower, units: ir.ValueId, shift: u64) -> ir.ValueId {
     params_of(l, done)[0]
 }
 
+fn bounded_work_units(mut l: Lower, units: ir.ValueId, shift: u64) -> ir.ValueId {
+    if const_value(l, units) != None {
+        return units
+    }
+    let bits = shift & 63
+    if bits == 0 {
+        return units
+    }
+    let (lo, hi) = value_bounds(l, units, 8)
+    if quanta_of(lo, bits) == quanta_of(hi, bits) {
+        return constant(mut l, lo)
+    }
+    units
+}
+
 fn element_work(mut l: Lower, n: ir.ValueId, width: u64, shift: u64, call_step: u64) {
     let units = if width == 1 {
         n
@@ -305,13 +537,15 @@ fn element_work(mut l: Lower, n: ir.ValueId, width: u64, shift: u64, call_step: 
         let logical = constant(mut l, width)
         binary_op(mut l, ir.Mul, types.U64, n, logical)
     }
-    task_work(mut l, units, shift, call_step)
+    let settled = bounded_work_units(mut l, units, shift)
+    task_work(mut l, settled, shift, call_step)
 }
 
 // The work of copying `n` bytes of text.
 fn text_copy_work(mut l: Lower, n: ir.ValueId) {
     if metered(l) {
-        task_work(mut l, n, 12, 0)
+        let settled = bounded_work_units(mut l, n, 12)
+        task_work(mut l, settled, 12, 0)
     }
     return
 }
@@ -351,6 +585,18 @@ fn short_work(mut l: Lower, units: ir.ValueId, shift: u64) {
         }
         task_work(mut l, units, shift, 0)
         return
+    }
+    if shift > 0 && shift < 64 {
+        let (lo, hi) = value_bounds(l, units, 8)
+        if hi == 0 {
+            return
+        }
+        if lo >= 1 && hi <= 1u64 << shift {
+            let covered = replace(mut l.verifier_work, false)
+            task_tick(mut l)
+            l.verifier_work = covered
+            return
+        }
     }
     let one = constant(mut l, 1)
     let quantum = constant(mut l, 1 << shift)
