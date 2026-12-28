@@ -1,0 +1,222 @@
+// A composable sparse-to-dense index for integer keys.
+// Pages are allocated lazily in a Map keyed by page number. Each page has 256
+// dense-index slots and a live count. Dense keys and values stay packed and use
+// swap-remove, so lookup, replacement, removal and iteration never allocate.
+pub opaque type SparseSet[T] {
+    page_index: Map[u64, u64],
+    pages: List[Page],
+    dense_keys: List[u64],
+    dense_values: List[T]
+}
+
+type Page {
+    slots: List[u64],
+    live: u64
+}
+
+const PAGE_BITS: u64 = 8
+
+const PAGE: u64 = 256
+
+fn page_for(id: u64) -> u64 noalloc {
+    id >> int.truncate(PAGE_BITS)
+}
+
+fn page_offset(id: u64) -> u64 noalloc {
+    id & (PAGE - 1)
+}
+
+fn new_page() -> Result[Page, Capacity] {
+    let mut slots: List[u64] = list.new()
+    list.try_reserve(mut slots, PAGE)?
+    list.fill(mut slots, PAGE, 0u64)
+    Ok(Page(slots: take slots, live: 0))
+}
+
+fn dense_index[T](s: SparseSet[T], id: u64) -> Option[u64] noalloc {
+    let p = page_for(id)
+    let off = page_offset(id)
+    match map.get(s.page_index, p) {
+        Some(page_no) => {
+            let mark = s.pages[page_no].slots[off]
+            if mark == 0 {
+                None
+            } else {
+                Some(mark - 1)
+            }
+        },
+        None => None,
+    }
+}
+
+fn mark_page[T](mut s: SparseSet[T], id: u64, index: u64) noalloc {
+    let p = page_for(id)
+    let off = page_offset(id)
+    if let Some(page_no) = map.get(s.page_index, p) {
+        s.pages[page_no].slots[off] = index + 1
+    }
+}
+
+/// An empty sparse set. No storage is allocated.
+pub fn new[T]() -> SparseSet[T] noalloc {
+    SparseSet(
+        page_index: map.new(),
+        pages: list.new(),
+        dense_keys: list.new(),
+        dense_values: list.new(),
+    )
+}
+
+/// An empty set reserving room for n dense entries.
+pub fn with_capacity[T](n: u64) -> SparseSet[T] {
+    result.unwrap(try_with_capacity(n))
+}
+
+/// Fallible dense-entry reservation. No sparse pages are allocated until insertion.
+pub fn try_with_capacity[T](n: u64) -> Result[SparseSet[T], Capacity] {
+    let mut keys: List[u64] = list.new()
+    list.try_reserve(mut keys, n)?
+    let mut values: List[T] = list.new()
+    list.try_reserve(mut values, n)?
+    Ok(SparseSet(
+        page_index: map.new(),
+        pages: list.new(),
+        dense_keys: take keys,
+        dense_values: take values,
+    ))
+}
+
+/// Number of entries. Cost O(1), no allocation.
+pub fn len[T](s: SparseSet[T]) -> u64 noalloc {
+    list.len(s.dense_keys)
+}
+
+/// Whether the set has no entries. Cost O(1), no allocation.
+pub fn is_empty[T](s: SparseSet[T]) -> bool noalloc {
+    len(s) == 0
+}
+
+/// Whether id is present. Cost O(1), no allocation.
+pub fn contains[T](s: SparseSet[T], id: u64) -> bool noalloc {
+    option.is_some(dense_index(s, id))
+}
+
+/// The packed dense index of id, or None. Cost O(1), no allocation.
+pub fn index_of[T](s: SparseSet[T], id: u64) -> Option[u64] noalloc {
+    dense_index(s, id)
+}
+
+/// A view of id's value, or None. View is anchored to s. Cost O(1), no allocation.
+pub fn get[T](s: SparseSet[T], id: u64) -> Option[View[T]] in s noalloc {
+    let i = dense_index(s, id)?
+    list.get(s.dense_values, i)
+}
+
+/// Lends id's value to f when present. Cost O(1), no allocation.
+pub fn get_mut[T, R](mut s: SparseSet[T], id: u64, f: scoped fn(mut T) -> R) -> Option[R] {
+    let i = dense_index(s, id)?
+    Some(f(mut s.dense_values[i]))
+}
+
+/// Inserts or replaces id. Existing values keep their packed slot and are returned.
+pub fn insert[T](mut s: SparseSet[T], id: u64, take value: T) -> Option[T] {
+    result.unwrap(try_insert(mut s, id, take value))
+}
+
+/// Fallible insert. A new page and dense slot are admitted before either is published.
+pub fn try_insert[T](mut s: SparseSet[T], id: u64, take value: T) -> Result[Option[T], Capacity] {
+    if let Some(i) = dense_index(s, id) {
+        let old = list.set(mut s.dense_values, i, take value)
+        return Ok(Some(take old))
+    }
+
+    list.try_reserve(mut s.dense_keys, 1)?
+    list.try_reserve(mut s.dense_values, 1)?
+    let p = page_for(id)
+    if !map.contains(s.page_index, p) {
+        list.try_reserve(mut s.pages, 1)?
+        map.try_reserve(mut s.page_index, 1)?
+        let page = new_page()?
+        let page_no = list.len(s.pages)
+        list.push(mut s.pages, take page)
+        map.insert(mut s.page_index, p, page_no)
+    }
+    let i = list.len(s.dense_keys)
+    list.push(mut s.dense_keys, id)
+    list.push(mut s.dense_values, take value)
+    let page_no = option.unwrap(map.get(s.page_index, p))
+    let off = page_offset(id)
+    s.pages[page_no].slots[off] = i + 1
+    s.pages[page_no].live += 1
+    Ok(None)
+}
+
+/// Removes id and returns its value. Dense packing is preserved with swap-remove.
+pub fn remove[T: noalloc_drop](mut s: SparseSet[T], id: u64) -> Option[T] noalloc {
+    let i = dense_index(s, id)?
+    let last = list.len(s.dense_keys) - 1
+    let moved = if i == last {
+        None
+    } else {
+        Some(s.dense_keys[last])
+    }
+
+    let _ = list.swap_remove(mut s.dense_keys, i)
+    let p = page_for(id)
+    let off = page_offset(id)
+    if let Some(page_no) = map.get(s.page_index, p) {
+        s.pages[page_no].slots[off] = 0
+        s.pages[page_no].live -= 1
+    }
+    if let Some(other) = moved {
+        mark_page(mut s, other, i)
+    }
+    Some(list.swap_remove(mut s.dense_values, i))
+}
+
+/// Drops all values while retaining dense and page storage. Cost O(entries + pages), no allocation.
+pub fn clear[T: noalloc_drop](mut s: SparseSet[T]) noalloc {
+    list.clear(mut s.dense_keys)
+    list.clear(mut s.dense_values)
+    for i in 0 .. list.len(s.pages) {
+        list.fill_slice(mut s.pages[i].slots, 0, list.len(s.pages[i].slots), 0u64)
+        s.pages[i].live = 0
+    }
+}
+
+/// A zero-copy view of packed keys.
+pub fn ids[T](s: SparseSet[T]) -> View[List[u64]] in s noalloc {
+    view s.dense_keys
+}
+
+/// A zero-copy view of packed values.
+pub fn values[T](s: SparseSet[T]) -> View[List[T]] in s noalloc {
+    view s.dense_values
+}
+
+/// The packed key at i, or None when i is outside the dense range.
+pub fn key_at[T](s: SparseSet[T], i: u64) -> Option[u64] noalloc {
+    if i < list.len(s.dense_keys) {
+        Some(s.dense_keys[i])
+    } else {
+        None
+    }
+}
+
+/// A view of the packed value at i, or None.
+pub fn value_at[T](s: SparseSet[T], i: u64) -> Option[View[T]] in s noalloc {
+    list.get(s.dense_values, i)
+}
+
+/// Lends the packed value at i to f, or returns None. Cost O(1), no allocation.
+pub fn value_at_mut[T, R](mut s: SparseSet[T], i: u64, f: scoped fn(mut T) -> R) -> Option[R] {
+    if i >= list.len(s.dense_values) {
+        return None
+    }
+    Some(f(mut s.dense_values[i]))
+}
+
+/// Lends the packed values to a scoped callback.
+pub fn values_mut[T, R](mut s: SparseSet[T], f: scoped fn(mut List[T]) -> R) -> R {
+    f(mut s.dense_values)
+}

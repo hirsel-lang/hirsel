@@ -1,0 +1,296 @@
+// A dynamically sized hierarchical bitset. Level 0 stores leaf words. Each
+// higher level stores one summary bit for every non-zero word below it. The
+// hierarchy grows only as far as the highest inserted bit and is kept compact.
+pub opaque type HiBitSet: shareable + send {
+    levels: List[List[u64]],
+    count: u64
+}
+
+const WORD: u64 = 64
+
+const ALL: u64 = 0xffffffffffffffffu64
+
+fn words_for(n: u64) -> u64 noalloc {
+    if n == 0 {
+        0
+    } else {
+        (n - 1) / WORD + 1
+    }
+}
+
+fn mask(bit: u64) -> u64 noalloc {
+    1u64 << int.truncate(bit & 63)
+}
+
+fn rebuild_summary(mut s: HiBitSet, level: u64) noalloc {
+    let children = list.len(s.levels[level - 1])
+    for child in 0 .. children {
+        if s.levels[level - 1][child] != 0 {
+            let word = child / WORD
+            s.levels[level][word] = s.levels[level][word] | mask(child)
+        }
+    }
+}
+
+fn ensure_levels(mut s: HiBitSet, need: u64) -> Result[(), Capacity] {
+    let want = words_for(need)
+    if list.len(s.levels) == 0 {
+        let mut leaf: List[u64] = list.new()
+        list.try_reserve(mut leaf, want)?
+        list.fill(mut leaf, want, 0u64)
+        list.push(mut s.levels, take leaf)
+    } else {
+        let have = list.len(s.levels[0])
+        if want > have {
+            list.try_reserve(mut s.levels[0], want - have)?
+            list.fill(mut s.levels[0], want - have, 0u64)
+        }
+    }
+
+    let mut child_words = list.len(s.levels[0])
+    let mut level = 1u64
+    while child_words > 1 {
+        let want_summary = words_for(child_words)
+        if list.len(s.levels) <= level {
+            let mut summary: List[u64] = list.new()
+            list.try_reserve(mut summary, want_summary)?
+            list.fill(mut summary, want_summary, 0u64)
+            list.push(mut s.levels, take summary)
+            rebuild_summary(mut s, level)
+        } else {
+            let have = list.len(s.levels[level])
+            if want_summary > have {
+                list.try_reserve(mut s.levels[level], want_summary - have)?
+                list.fill(mut s.levels[level], want_summary - have, 0u64)
+            }
+        }
+        child_words = want_summary
+        level += 1
+    }
+    Ok(())
+}
+
+/// Finds a non-zero word in level at or after from_word using its parent summary.
+fn next_nonzero_word(s: HiBitSet, level: u64, from_word: u64) -> Option[u64] noalloc {
+    let n = list.len(s.levels[level])
+    if from_word >= n {
+        return None
+    }
+    if level + 1 >= list.len(s.levels) {
+        let mut i = from_word
+        while i < n {
+            if s.levels[level][i] != 0 {
+                return Some(i)
+            }
+            i += 1
+        }
+        return None
+    }
+
+    let first_parent = from_word / WORD
+    let mut parent = next_nonzero_word(s, level + 1, first_parent)
+    while let Some(p) = parent {
+        let mut bits = s.levels[level + 1][p]
+        if p == first_parent {
+            bits = bits & (ALL << int.truncate(from_word & 63))
+        }
+        if bits != 0 {
+            return Some(p * WORD + int.widen(int.trailing_zeros(bits)))
+        }
+        parent = next_nonzero_word(s, level + 1, p + 1)
+    }
+    None
+}
+
+fn set_summaries(mut s: HiBitSet, mut child: u64) noalloc {
+    let mut level = 1u64
+    while level < list.len(s.levels) {
+        let word = child / WORD
+        let bit = mask(child)
+        s.levels[level][word] = s.levels[level][word] | bit
+        child = word
+        level += 1
+    }
+}
+
+fn clear_summaries(mut s: HiBitSet, mut child: u64) noalloc {
+    let mut level = 1u64
+    while level < list.len(s.levels) {
+        let word = child / WORD
+        let bit = mask(child)
+        let old = s.levels[level][word]
+        let next = old & (bit ^ ALL)
+        if old == next {
+            return
+        }
+        s.levels[level][word] = next
+        if next != 0 {
+            return
+        }
+        child = word
+        level += 1
+    }
+}
+
+/// An empty bitset with no allocated words.
+pub fn new() -> HiBitSet noalloc {
+    HiBitSet(levels: list.new(), count: 0)
+}
+
+/// An empty bitset with storage for bits positions below bits.
+pub fn with_capacity(bits: u64) -> HiBitSet {
+    result.unwrap(try_with_capacity(bits))
+}
+
+/// Fallible capacity reservation for bit positions below bits.
+pub fn try_with_capacity(bits: u64) -> Result[HiBitSet, Capacity] {
+    let mut s = HiBitSet(levels: list.new(), count: 0)
+    ensure_levels(mut s, bits)?
+    Ok(take s)
+}
+
+/// Number of set bits. Cost O(1), no allocation.
+pub fn len(s: HiBitSet) -> u64 noalloc {
+    s.count
+}
+
+/// Whether no bits are set. Cost O(1), no allocation.
+pub fn is_empty(s: HiBitSet) -> bool noalloc {
+    s.count == 0
+}
+
+/// Whether bit is set. Cost O(1), no allocation.
+pub fn contains(s: HiBitSet, bit: u64) -> bool noalloc {
+    let word = bit / WORD
+    if list.len(s.levels) == 0 || word >= list.len(s.levels[0]) {
+        return false
+    }
+    s.levels[0][word] & mask(bit) != 0
+}
+
+/// Sets bit and returns whether it was newly set.
+pub fn insert(mut s: HiBitSet, bit: u64) -> bool {
+    result.unwrap(try_insert(mut s, bit))
+}
+
+/// Fallible insert that grows the hierarchy only when bit is new.
+pub fn try_insert(mut s: HiBitSet, bit: u64) -> Result[bool, Capacity] {
+    if contains(s, bit) {
+        return Ok(false)
+    }
+    ensure_levels(mut s, bit + 1)?
+    let mut word = bit / WORD
+    s.levels[0][word] = s.levels[0][word] | mask(bit)
+    set_summaries(mut s, mut word)
+    s.count += 1
+    Ok(true)
+}
+
+/// Clears bit and returns whether it was previously set. Cost O(1), no allocation.
+pub fn remove(mut s: HiBitSet, bit: u64) -> bool noalloc {
+    if !contains(s, bit) {
+        return false
+    }
+    let mut word = bit / WORD
+    s.levels[0][word] = s.levels[0][word] & (mask(bit) ^ ALL)
+    s.count -= 1
+    if s.levels[0][word] == 0 {
+        clear_summaries(mut s, mut word)
+    }
+    true
+}
+
+/// Clears all bits while retaining allocated hierarchy storage.
+pub fn clear(mut s: HiBitSet) noalloc {
+    for i in 0 .. list.len(s.levels) {
+        list.fill_slice(mut s.levels[i], 0, list.len(s.levels[i]), 0u64)
+    }
+    s.count = 0
+}
+
+/// Returns the first set bit at or after from, or None. Cost is proportional to
+/// hierarchy height plus the number of non-zero summary words visited.
+pub fn next_set(s: HiBitSet, from: u64) -> Option[u64] noalloc {
+    if s.count == 0 || list.len(s.levels) == 0 {
+        return None
+    }
+    let first_word = from / WORD
+    let word = next_nonzero_word(s, 0, first_word)?
+    let mut bits = s.levels[0][word]
+    if word == first_word {
+        bits = bits & (ALL << int.truncate(from & 63))
+    }
+    if bits == 0 {
+        return next_set(s, (word + 1) * WORD)
+    }
+    Some(word * WORD + int.widen(int.trailing_zeros(bits)))
+}
+
+/// Returns the first bit common to a and b at or after from, without a temporary set.
+pub fn next_common_2(a: HiBitSet, b: HiBitSet, from: u64) -> Option[u64] noalloc {
+    let mut at = from
+    loop {
+        let x = next_set(a, at)?
+        let y = next_set(b, at)?
+        if x == y {
+            return Some(x)
+        }
+        at = if x > y {
+            x
+        } else {
+            y
+        }
+    }
+}
+
+/// Returns the first bit common to a, b and c at or after from.
+pub fn next_common_3(a: HiBitSet, b: HiBitSet, c: HiBitSet, from: u64) -> Option[u64] noalloc {
+    let mut at = from
+    loop {
+        let x = next_set(a, at)?
+        let y = next_set(b, at)?
+        let z = next_set(c, at)?
+        if x == y && y == z {
+            return Some(x)
+        }
+        let high = if x > y {
+            x
+        } else {
+            y
+        }
+        at = if high > z {
+            high
+        } else {
+            z
+        }
+    }
+}
+
+/// Adds every bit in other to s.
+pub fn union_with(mut s: HiBitSet, other: HiBitSet) {
+    let mut at = 0u64
+    while let Some(bit) = next_set(other, at) {
+        insert(mut s, bit)
+        at = bit + 1
+    }
+}
+
+/// Keeps only bits also present in other. Cost is proportional to current bits.
+pub fn intersect_with(mut s: HiBitSet, other: HiBitSet) noalloc {
+    let mut at = 0u64
+    while let Some(bit) = next_set(s, at) {
+        if !contains(other, bit) {
+            let _ = remove(mut s, bit)
+        }
+        at = bit + 1
+    }
+}
+
+/// Removes every bit present in other.
+pub fn difference_with(mut s: HiBitSet, other: HiBitSet) noalloc {
+    let mut at = 0u64
+    while let Some(bit) = next_set(other, at) {
+        let _ = remove(mut s, bit)
+        at = bit + 1
+    }
+}

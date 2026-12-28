@@ -54,10 +54,10 @@ in [logical charges](../../docs/spec/budgets.md#mem-24-logical-charges). A compa
 preserves every element in unspecified order, and Capacity leaves the list unchanged.
 The Deque ring is a List of `Option` slots,
 and the Heap sifts over one List. Their modules are in `core/core`, with no
-std copies or re-exports. `string.make_ascii_upper` and `string.make_ascii_lower` are core too, written over the carrier without a second UTF-8 pass; std no longer defines them, and callers keep the same names. Modules that are std's alone (`omap`, `set`, `bitset`, `pool`, `tally`, `dir`,
+std copies or re-exports. `string.make_ascii_upper` and `string.make_ascii_lower` are core too, written over the carrier without a second UTF-8 pass; std no longer defines them, and callers keep the same names. Modules that are std's alone (`omap`, `set`, `bitset`, `hi_bitset`, `sparse_set`, `pool`, `tally`, `dir`,
 `file`, and the rest with blank `Extends` in [API-INDEX.md](API-INDEX.md)) are reached from another
 package through the package name: `std.omap.Map[K, V]`, `std.set.Set[u64]`, `std.bitset.BitSet`,
-`std.pool.Pool[T]`, `std.file.read(d, mut out, p)`, `std.file.Error`. Variants are
+`std.pool.Pool[T]`, `std.sparse_set.SparseSet[T]`, `std.hi_bitset.HiBitSet`, `std.file.read(d, mut out, p)`, `std.file.Error`. Variants are
 written bare (`Held(f)`, `NotUtf8`).
 
 **Argon2.** Core supplies `argon2.id` and `argon2.derive` for raw tags.
