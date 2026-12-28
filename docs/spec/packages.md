@@ -1843,7 +1843,10 @@ a member never drifts from the shared binding by accident.
    fetch, including nested Git sources. Refusal preserves all manifests and the
    lock. `add` never writes selections. Equal aliases, packages, roots and sources
    give `unchanged`; a submitting command still repairs a missing or stale lock.
-   A plan stops before publication.
+   When the importing member still uses an unbound package name, `add` checks
+   its declared dependencies and their authority ceilings independently. The
+   missing binding can be added next. An error in the added package or a missing
+   export of a bound package still refuses the edit. A plan stops before publication.
 8. Recheck the target manifests against the captured bytes and file identities.
    Refuse any difference as `changed while hirsel add ran`.
 9. Commit one manifest atomically and durably: sync the replacement file, rename
