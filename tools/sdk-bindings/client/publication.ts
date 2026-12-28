@@ -37,6 +37,6 @@ export interface Publications {
   observe(listener: (unit: Publication) => void): () => void;
 }
 
-// `stored` settles when a transact call's intent is durable in the client's storage.
+// `stored` settles on a durable transact submission and is absent on memory-only calls.
 export type PendingCall<T> = Promise<T> & {readonly intent: bigint; readonly domainError?: () => boolean;
   readonly stored?: Promise<void>};

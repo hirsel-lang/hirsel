@@ -162,7 +162,7 @@ nothing of it, for one of these reasons:
 | `overlap` | An edit overlaps or starts where another edit of the same fix does, or overlaps a fix already taken in this round. |
 | `introduced` | The check of its round's candidate files introduced a diagnostic. Nothing of the round was written. |
 | `inconclusive` | The check of its round's candidate files could not say what they mean. Nothing of the round was written. |
-| `rounds` | Five rounds have already applied fixes. |
+| `rounds` | The run has reached its configured round limit. |
 
 A run of the applier proceeds in rounds. A round takes the diagnostics of the
 current check in order of module, span and rule and resolves every fix it does
@@ -200,9 +200,10 @@ Once only deferred fixes can apply, they go into one round together. Without
 round's candidate files. A fix refused for `overlap` with another fix of the
 round is offered again by the next round, against the new text. The next round
 starts from the check of the candidate files the last round published. The run
-ends at a fixed point, when a round applies nothing. At most five rounds apply
-fixes. A sixth round reports what is left, and refuses with `rounds` any fix
-it would have applied.
+ends at a fixed point, when a round applies nothing. By default up to five rounds
+apply fixes. `--max-rounds N` chooses any positive u64 limit for both writes
+and dry runs. At the limit one more check reports what is left and refuses
+with `rounds` any fix it would have applied.
 
 When a run wrote files, its last check is made of the files on disk after the
 last write, so its diagnostics describe the files as the run left them. If

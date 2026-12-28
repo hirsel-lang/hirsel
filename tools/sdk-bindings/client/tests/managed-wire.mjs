@@ -20,12 +20,13 @@ async function drain() { for (let i = 0; i < 8; ++i) await tick(); }
 const editOther = {...edit, identity: bytes(13)};
 const readOther = {...read, identity: bytes(14)};
 
-async function tab(t, storage, managed = true, wants = [edit, read]) {
+async function tab(t, storage, managed = true, wants = [edit, read], options = {}) {
   const links = [], units = [];
   const client = await sdk.Client.open({
     managed, url: 'wss://service.invalid/', storage, wants,
     kinds: wants.map(want => want.recovery.tag === 'Some' ? 'transact' : 'query'),
     stubs: wants.map((_, slot) => ({key: ['add', 'read', 'subtract', 'summary'][slot], args: {decode: raw => raw}})),
+    ...options,
     onPublication: unit => units.push(unit),
     socket(_url, protocols) {
       const sent = [];
@@ -106,6 +107,8 @@ test('anonymous held image survives reopen, managed reads require a fresh Comple
   await drain();
   assert.deepEqual(signal.value(), {tag: 'Ready', value: bytes(55)});
   assert.equal(feed.current().tag, 'Ready');
+  assert.ok(client.kept);
+  assert.equal((await client.pin(query, 4096)).tag, 'Unsupported');
   await client.withdraw(query);
   assert.equal(query.value().tag, 'Ended');
   assert.equal(signal.value().tag, 'Ended');
@@ -134,6 +137,53 @@ test('a managed open names the explicit frame option it refuses', async () => {
   {code: 'ManagedFrameGiven', message: /managed open .* remove the `frame` option/});
 });
 
+test('a managed query pins the admitted image without rebinding the installation', async t => {
+  const storage = new sdk.NodeStorage(join(sdk.dir, 'managed-images'), {codeBytesMax: 4096});
+  const code = bytes(1, 2, 3);
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', code));
+  const release = [{ref: {name: 'app.js', digest, bytes: code.length}, bytes: code}];
+  const {client, link} = await tab(t, storage, true, [edit, read], {offline: {release}});
+  const query = client.subscribe(read, bytes(4));
+  await link.welcome(alice, [1, 0]);
+  await t.waitFor(() => assert.ok(link.sent.some(frame => frame.tag === 'Subscribe')));
+  link.image(55);
+  await t.waitFor(() => assert.equal(query.value().tag, 'Ready'));
+  const pin = await client.pin(query, 4096);
+  assert.equal(pin.tag, 'Ready');
+  assert.equal((await storage.read()).caller, null);
+  const [[key]] = await storage.kept.headers();
+  await client.kept.setOffline(alice, 'allow');
+  const open = async () => client.kept.open(key, alice, release.map(a => a.ref), await storage.read());
+  const saved = await open();
+  assert.equal(saved.tag, 'Saved');
+  assert.deepEqual(saved.snapshot.value, bytes(55));
+  await client.withdraw(query);
+  assert.deepEqual(await open(), {tag: 'Refused', reason: 'Revoked'});
+});
+
+test('managed admission supports Rooms, events and HTTP with the caller’s fetch policy', async t => {
+  const events = {...read, identity: bytes(20)}, room = {...read, identity: bytes(21)};
+  const requests = [];
+  const {client, link} = await tab(t, new sdk.MemoryStorage(), true, [edit, events, room], {
+    kinds: ['transact', 'event', 'room'],
+    http: {url: 'https://service.invalid/hirsel', redirect: 'follow', headers: {Authorization: 'Bearer supplied'},
+      fetch: async (url, init) => {
+        requests.push([url.pathname, init.redirect, init.headers.get('Authorization')]);
+        return new Response('ok', {headers: {'Idempotent-Outcome': 'committed'}});
+      }},
+  });
+  await link.welcome(alice);
+  const event = client.subscribeEvent(events, bytes(), raw => raw);
+  const membership = client.room(room, bytes(), {}, {}, {});
+  await t.waitFor(() => assert.equal(link.sent.filter(frame => frame.tag === 'Subscribe').length, 2));
+  assert.equal(membership.peers().size, 0);
+  const result = await client.callHttp(edit, {path: '/.hirsel/op/update', body: '1'});
+  assert.equal(result.tag, 'Returned');
+  assert.deepEqual(requests, [['/.hirsel/op/update', 'follow', 'Bearer supplied']]);
+  event.unsubscribe();
+  membership.leave();
+});
+
 test('a fresh call can be allowed independently of prior recovery', async t => {
   const storage = new sdk.MemoryStorage();
   const first = await tab(t, storage);
@@ -149,7 +199,6 @@ test('a fresh call can be allowed independently of prior recovery', async t => {
   await view.link.welcome(alice, [1, 0]);
   await assert.rejects(view.submit(14), {code: 'CallDenied'});
   assert.throws(() => view.client.latest({t: 1n, n: 1n}), {code: 'RecoveryDenied'});
-  assert.throws(() => view.client.subscribe(edit, bytes()), {code: 'SubscriptionDenied'});
   assert.deepEqual(view.client.pending('arguments'), []);
   assert.deepEqual(view.link.claims(), []);
   assert.deepEqual(view.link.calls(), []);
@@ -266,7 +315,7 @@ test('partial durable prefix recovers only the committed request and retains the
   writer.link.onclose({code: 1006});
   assert.deepEqual(await Promise.all([a, b]), [{tag: 'LocallyUnknown'}, {tag: 'LocallyUnknown'}]);
   await writer.client.close();
-  const next = await tab(t, storage);
+  const next = await tab(t, storage, true, undefined, {retain: 'transport-errors'});
   next.link.prefix = {tag: 'Some', value: 0n};
   await next.link.welcome(alice);
   assert.deepEqual(next.link.calls().map(row => row.position), [0n]);
@@ -276,7 +325,7 @@ test('partial durable prefix recovers only the committed request and retains the
   assert.deepEqual(next.client.pending('arguments').map(p => [p.arguments, p.phase]),
     [[bytes(2), {tag: 'Retained', value: {tag: 'LocallyUnknown'}}]]);
   await next.client.close();
-  const owner = await tab(t, storage);
+  const owner = await tab(t, storage, true, undefined, {retain: 'transport-errors'});
   await owner.link.welcome(alice);
   assert.deepEqual(owner.link.claims(), []);
   assert.deepEqual(owner.client.pending().map(p => p.phase.tag), ['Retained']);
@@ -302,7 +351,7 @@ test('disk reopen without evidence of a decision never reissues the first positi
   assert.deepEqual(other.link.claims(), []);
   await other.client.close();
 
-  const original = await tab(t, new sdk.NodeStorage(dir));
+  const original = await tab(t, new sdk.NodeStorage(dir), true, undefined, {retain: 'transport-errors'});
   assert.deepEqual(original.client.pending('arguments'), []);
   await original.link.welcome(alice);
   await t.waitFor(() => assert.ok(original.client.pending()[0]?.phase.tag === 'Retained'));
@@ -399,7 +448,7 @@ test('independent once queues refill in held order while other heads remain outs
 
 test('refill keeps colliding live and retained intents distinct across withdrawal and ack', async t => {
   const storage = new sdk.MemoryStorage();
-  const {client, link, submit} = await tab(t, storage, false, [edit]);
+  const {client, link, submit} = await tab(t, storage, false, [edit], {retain: 'all'});
   await link.welcome(alice);
   const calls = Array.from({length: 65}, (_, i) => submit(i));
   const stop = new AbortController();

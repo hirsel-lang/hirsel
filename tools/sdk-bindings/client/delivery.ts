@@ -5,7 +5,7 @@ import type {Refusal} from './protocol/frame.js';
 // `position` is the opaque HTTP B-13 position of a committed write or a holder read.
 export interface HttpReply { status: number; body: string; applicationError: boolean; committed: boolean; replayed: boolean; position?: string }
 export interface HttpAttempt extends HttpReply { refusal?: string; at?: bigint; retention?: bigint }
-export interface HttpOptions { url: string; fetch?: typeof fetch }
+export interface HttpOptions { url: string; fetch?: typeof fetch; redirect?: RequestRedirect; headers?: HeadersInit }
 
 export function placeHttpPrefix(place: URL): string {
   if (place.pathname === '/place' || place.pathname.startsWith('/place/')) {
@@ -16,9 +16,9 @@ export function placeHttpPrefix(place: URL): string {
   return '/';
 }
 
-export function assertPlaceHttpDestination(place: URL, destination: URL): void {
+export function assertPlaceHttpDestination(place: URL, destination: URL, crossOrigin = false): void {
   const prefix = placeHttpPrefix(place);
-  if (destination.origin !== place.origin || destination.protocol !== place.protocol ||
+  if ((!crossOrigin && destination.origin !== place.origin) || destination.protocol !== place.protocol ||
       destination.username || destination.password || /%2f|%5c/i.test(destination.pathname) ||
       !destination.pathname.startsWith(prefix) || placeHttpPrefix(destination) !== prefix) {
     throw new ClientError('InvalidPlaceOrigin');
@@ -57,7 +57,7 @@ export async function bootedRelease(socket: string, http?: HttpOptions): Promise
     }
   }
   const url = resolvePlaceHttpUrl(endpoint.href, '/hirsel/status');
-  const response = await (http?.fetch ?? globalThis.fetch)(url, {cache: 'no-store', redirect: 'error'});
+  const response = await (http?.fetch ?? globalThis.fetch)(url, {cache: 'no-store', redirect: http?.redirect ?? 'error'});
   if (!response.ok) return;
   const status = await response.json();
   if (valid(status?.deployment)) return status.deployment;
@@ -93,7 +93,7 @@ export function setHttpContentType(headers: Headers, request: HttpRequest): void
 export async function sendHttp(options: HttpOptions, credential: Uint8Array | undefined, request: HttpRequest,
   id: StreamId, p: bigint, caller: Caller, signal: AbortSignal): Promise<HttpAttempt> {
   const url = resolvePlaceHttpUrl(options.url, request.path);
-  const headers = new Headers();
+  const headers = new Headers(options.headers);
   const auth = authorization(credential);
   if (auth !== undefined) headers.set('Authorization', auth);
   setHttpContentType(headers, request);
@@ -102,7 +102,7 @@ export async function sendHttp(options: HttpOptions, credential: Uint8Array | un
   headers.set('Hirsel-Expected-Caller', btoa(String.fromCharCode(caller.issuer, caller.subject.length, ...caller.subject)));
   const send = options.fetch ?? globalThis.fetch;
   const result = await send(url, {
-    method: 'POST', headers, body: request.body, redirect: 'error', signal,
+    method: 'POST', headers, body: request.body, redirect: options.redirect ?? 'error', signal,
   });
   const marker = /^([a-z_]+);key=(.+)$/.exec(result.headers.get('Hirsel-Refused') ?? '');
   return {status: result.status, body: await result.text(),

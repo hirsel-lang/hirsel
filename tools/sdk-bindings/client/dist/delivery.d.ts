@@ -17,9 +17,11 @@ export interface HttpAttempt extends HttpReply {
 export interface HttpOptions {
     url: string;
     fetch?: typeof fetch;
+    redirect?: RequestRedirect;
+    headers?: HeadersInit;
 }
 export declare function placeHttpPrefix(place: URL): string;
-export declare function assertPlaceHttpDestination(place: URL, destination: URL): void;
+export declare function assertPlaceHttpDestination(place: URL, destination: URL, crossOrigin?: boolean): void;
 export declare function resolvePlaceHttpUrl(endpoint: string, path: string): URL;
 export declare function bootedRelease(socket: string, http?: HttpOptions): Promise<string | undefined>;
 export declare class ReleaseObserver {

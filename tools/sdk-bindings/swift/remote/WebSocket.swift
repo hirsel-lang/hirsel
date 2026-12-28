@@ -9,10 +9,12 @@ public enum SessionError: Error, Sendable {
 }
 
 private final class SocketEvents: NSObject, URLSessionWebSocketDelegate, Sendable {
+    let followRedirects: Bool
     let opened: @Sendable (String?) -> Void
     let completed: @Sendable (UInt32) -> Void
 
-    init(opened: @escaping @Sendable (String?) -> Void, completed: @escaping @Sendable (UInt32) -> Void) {
+    init(followRedirects: Bool, opened: @escaping @Sendable (String?) -> Void, completed: @escaping @Sendable (UInt32) -> Void) {
+        self.followRedirects = followRedirects
         self.opened = opened
         self.completed = completed
     }
@@ -29,7 +31,7 @@ private final class SocketEvents: NSObject, URLSessionWebSocketDelegate, Sendabl
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
                     completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
-        completionHandler(nil)
+        completionHandler(followRedirects ? request : nil)
     }
 }
 
@@ -51,7 +53,7 @@ public struct RoomPlayout<State: WireValue>: Sendable {
     public func sample(_ peer: UInt32, nowUs: UInt64) async throws -> RoomSample<State>? {
         guard let raw = await remote.roomSample(handle, id: id, peer: peer, nowUs: nowUs) else { return nil }
         return try RoomSample(before: codec.decode(raw.before), after: codec.decode(raw.after), fraction: raw.fraction,
-                             pastUs: raw.pastUs)
+                             pastUs: raw.pastUs, stale: raw.stale)
     }
 }
 
@@ -75,7 +77,7 @@ private final class WebSocketTransport: FrameTransport {
     private let socket: URLSessionWebSocketTask
     private let events: SocketEvents
 
-    init(url: URL, token: Data?, opened: @escaping @Sendable (String?) -> Void, failed: @escaping @Sendable (UInt32) -> Void) throws {
+    init(url: URL, token: Data?, followRedirects: Bool, opened: @escaping @Sendable (String?) -> Void, failed: @escaping @Sendable (UInt32) -> Void) throws {
         var request = URLRequest(url: url)
         request.setValue(subprotocolName + ", " + neutralSubprotocolName, forHTTPHeaderField: "Sec-WebSocket-Protocol")
         // The credential rides the upgrade (RUNNER-SPEC "Upgrade credential"). A token that
@@ -87,7 +89,7 @@ private final class WebSocketTransport: FrameTransport {
             }
             request.setValue("Bearer " + text, forHTTPHeaderField: "Authorization")
         }
-        events = SocketEvents(opened: opened, completed: failed)
+        events = SocketEvents(followRedirects: followRedirects, opened: opened, completed: failed)
         session = URLSession(configuration: .ephemeral, delegate: events, delegateQueue: nil)
         socket = session.webSocketTask(with: request)
     }
@@ -232,11 +234,11 @@ public actor RemoteSession {
     package func installTap(_ hook: @escaping @Sendable (StepInput, StepOutput) -> Void) { tapHook = hook }
 #endif
 
-    public init(url: URL, place: PlaceConfiguration,
+    public init(url: URL, place: PlaceConfiguration, followRedirects: Bool = false,
                 credential: @escaping @Sendable () async throws -> Data? = { nil }) throws {
         guard url.scheme == "ws" || url.scheme == "wss" else { throw SessionError.unsupportedURL }
         self.init(place: place, credential: credential) { token, opened, failed in
-            try WebSocketTransport(url: url, token: token, opened: opened, failed: failed)
+            try WebSocketTransport(url: url, token: token, followRedirects: followRedirects, opened: opened, failed: failed)
         }
     }
 
@@ -280,10 +282,11 @@ public actor RemoteSession {
     }
 
     public func playout<A, V, S, M>(_ handle: UInt32, _ binding: RoomBinding<A, V, S, M>,
-                                    rate: UInt32, minDelayUs: UInt32,
+                                    rate: UInt32, minDelayUs: UInt32, maxDelayUs: UInt32 = 250_000, history: Int = 64,
                                     tick: @escaping @Sendable (S) -> UInt32) throws -> RoomPlayout<S> {
         let id = UUID()
-        try state.playout(handle, want: binding.query.want, rate: rate, minDelayUs: minDelayUs, id: id) {
+        try state.playout(handle, want: binding.query.want, rate: rate, minDelayUs: minDelayUs,
+                          maxDelayUs: maxDelayUs, history: history, id: id) {
             tick(try binding.state.decode($0))
         }
         return RoomPlayout(remote: self, handle: handle, id: id, codec: binding.state)

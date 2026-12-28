@@ -62,7 +62,7 @@ const connection = {
 };
 await assert.rejects(openPlace('/hirsel'), {code: 'CredentialNeeded'});
 await assert.rejects(openPlace('/hirsel', {credential: 'missing'}), {code: 'CredentialNeeded'});
-await assert.rejects(openPlace('/hirsel', {profile: 'dev'}), {code: 'InvalidPlaceOrigin'});
+await assert.rejects(openPlace('http://place.test/hirsel', {credential: 'anonymous', crossOrigin: true}), {code: 'InvalidPlaceOrigin'});
 let http;
 const auth = async () => new TextEncoder().encode('Bearer example');
 const requests = [];
@@ -152,15 +152,25 @@ Client.open = async ({credential, http: endpoint}) => {
 const anonymous = await openPlace(placePath, {credential: 'anonymous', http: httpOptions});
 try {
   await http.fetch(http.url);
-  await assert.rejects(http.fetch(http.url, {headers: {Authorization: 'Bearer example'}}),
-    {code: 'CredentialNeeded'});
+  await http.fetch(http.url, {headers: {Authorization: 'Bearer example'}});
   await assert.rejects(http.fetch('https://other.test/hirsel'), {code: 'InvalidPlaceOrigin'});
   assert.deepEqual(requests, [
     [httpOptions.url, 'same-origin', 'omit', 'error', 'Bearer example'],
     [httpOptions.url, 'same-origin', 'omit', 'error', null],
+    [httpOptions.url, 'same-origin', 'omit', 'error', 'Bearer example'],
   ]);
 } finally {
   await anonymous.close();
+}
+
+for (const [origin, options] of [['http://play.local', {profile: 'dev'}],
+  ['http://192.168.8.2:4000', {allowInsecure: true}], ['https://other.test', {}]]) {
+  const url = origin + '/hirsel';
+  const remote = await openPlace(url, {...options, crossOrigin: true, credential: 'anonymous',
+    http: {url, fetch: fetchPlace, redirect: 'follow'}});
+  await http.fetch(url);
+  assert.deepEqual(requests.at(-1), [url, 'cors', 'omit', 'follow', null]);
+  await remote.close();
 }
 
 Client.open = async () => assert.fail('an invalid endpoint must be rejected before connecting');

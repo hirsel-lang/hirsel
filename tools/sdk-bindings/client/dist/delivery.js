@@ -16,7 +16,7 @@ import { decimalU64, streamHex } from './persistence.js';
  * @typedef {HttpReply & { refusal?: string; at?: bigint; retention?: bigint }} HttpAttempt
  */
 /**
- * @typedef {{ url: string; fetch?: typeof fetch }} HttpOptions
+ * @typedef {{ url: string; fetch?: typeof fetch; redirect?: RequestRedirect; headers?: HeadersInit }} HttpOptions
  */
 /**
  * @param {URL} place
@@ -36,9 +36,9 @@ export function placeHttpPrefix(place) {
  * @param {URL} destination
  * @returns {void}
  */
-export function assertPlaceHttpDestination(place, destination) {
+export function assertPlaceHttpDestination(place, destination, crossOrigin = false) {
     const prefix = placeHttpPrefix(place);
-    if (destination.origin !== place.origin || destination.protocol !== place.protocol ||
+    if ((!crossOrigin && destination.origin !== place.origin) || destination.protocol !== place.protocol ||
         destination.username || destination.password || /%2f|%5c/i.test(destination.pathname) ||
         !destination.pathname.startsWith(prefix) || placeHttpPrefix(destination) !== prefix) {
         throw new ClientError('InvalidPlaceOrigin');
@@ -101,7 +101,7 @@ export async function bootedRelease(socket, http) {
         }
     }
     const url = resolvePlaceHttpUrl(endpoint.href, '/hirsel/status');
-    const response = await (http?.fetch ?? globalThis.fetch)(url, { cache: 'no-store', redirect: 'error' });
+    const response = await (http?.fetch ?? globalThis.fetch)(url, { cache: 'no-store', redirect: http?.redirect ?? 'error' });
     if (!response.ok)
         return;
     const status = await response.json();
@@ -169,7 +169,7 @@ export function setHttpContentType(headers, request) {
  */
 export async function sendHttp(options, credential, request, id, p, caller, signal) {
     const url = resolvePlaceHttpUrl(options.url, request.path);
-    const headers = new Headers();
+    const headers = new Headers(options.headers);
     const auth = authorization(credential);
     if (auth !== undefined)
         headers.set('Authorization', auth);
@@ -179,7 +179,7 @@ export async function sendHttp(options, credential, request, id, p, caller, sign
     headers.set('Hirsel-Expected-Caller', btoa(String.fromCharCode(caller.issuer, caller.subject.length, ...caller.subject)));
     const send = options.fetch ?? globalThis.fetch;
     const result = await send(url, {
-        method: 'POST', headers, body: request.body, redirect: 'error', signal,
+        method: 'POST', headers, body: request.body, redirect: options.redirect ?? 'error', signal,
     });
     const marker = /^([a-z_]+);key=(.+)$/.exec(result.headers.get('Hirsel-Refused') ?? '');
     return { status: result.status, body: await result.text(),

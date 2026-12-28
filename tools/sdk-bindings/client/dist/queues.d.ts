@@ -1,6 +1,7 @@
 import { Fifo } from './fifo.js';
 import { Deadlines } from './deadlines.js';
 import { type Clock } from './browser.js';
+import { type Options } from './client-api.js';
 import type { KernelEvent, Transition } from './kernel.js';
 import { type Binding, type QueuedCall, type Waiter } from './lanes.js';
 import type { Outcome } from './outcome.js';
@@ -146,6 +147,7 @@ interface Host {
     readonly ageMs: number;
     caller(): Caller | null;
     managedScope(): string | undefined;
+    readonly retain: NonNullable<Options['retain']>;
     bindingFor(want: Want): Binding | undefined;
     returnedError?: (want: Want, bytes: Uint8Array) => boolean;
     locked<T>(fn: () => T | Promise<T>): T | Promise<T>;

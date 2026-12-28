@@ -365,7 +365,7 @@ export function callDemandInto(out, pending, lanes, local, queue) {
     if (local.size)
         for (const call of local.values()) {
             calls++;
-            bytes += localItemBytes(call.args, pending.frameMax);
+            bytes += callSize(call, pending.frameMax);
         }
     if (queue.size)
         for (const call of queue) {
@@ -403,7 +403,7 @@ export function callDemand(pending, lanes, local, queue) {
         }
     for (const call of local) {
         calls++;
-        bytes += localItemBytes(call.args, pending.frameMax);
+        bytes += callSize(call, pending.frameMax);
     }
     for (const call of queue) {
         if (calls >= callsMax)
@@ -472,7 +472,7 @@ export class CallSelection {
                 break;
             count++;
             bytes += size;
-            (unrecovered(call.want) ? this.local : this.stored).push(call);
+            (call.binding?.kind === 'transact' || unrecovered(call.want) ? this.local : this.stored).push(call);
         }
     }
     // A lane without a pending call for each stored call, while there are any.
@@ -773,6 +773,11 @@ export function settledRecord({ lane, advance, retire }) {
  * @type {ReadonlySet<string>}
  */
 const headRefusals = new Set(['RequestMismatch', 'HistoryUnavailable', 'StreamFuture']);
+// LocalStart IDs are u64. A memory-only StreamStart uses its own disjoint key until the first reply.
+export const transientKey = (/**
+ * @param {StreamId} stream
+ */
+(stream) => ~((stream.t << 64n) | stream.n));
 /**
  * @param {LeasedStreams} lanes
  * @param {ReadonlyMap<bigint, QueuedCall>} local
@@ -788,8 +793,15 @@ export function inspectOutcomes(lanes, local, done, replies) {
     try {
         for (const [index, row] of done.entries()) {
             const lane = owner(lanes, row);
-            if (!lane)
+            if (!lane) {
+                const call = row.p === 0n && local.get(transientKey(row.stream));
+                if (call) {
+                    order.set(call.intent, index);
+                    if (row.outcome.tag === 'Returned')
+                        call.validate?.(row.outcome.value);
+                }
                 continue;
+            }
             if (row.outcome.tag === 'InDoubt' || (row.outcome.tag === 'Refused' && headRefusals.has(row.outcome.value.tag)))
                 return;
             order.set(lane.call?.intent ?? (/**

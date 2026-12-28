@@ -34,14 +34,12 @@
  */
 /**
  * @template S
- * @typedef {{ tick(state: S): number | bigint; rate: number; minDelayUs: number }} RoomPlayout
+ * @typedef {{ tick(state: S): number | bigint; rate: number; minDelayUs: number; maxDelayUs?: number; history?: number }} RoomPlayout
  */
 /**
  * @template S
  * @typedef {{ readonly before: S; readonly after: S; readonly fraction: number; readonly pastUs: number; readonly stale: boolean }} RoomSample
  */
-const history = 64;
-const maxDelayUs = 250_000;
 /**
  * @template S
  * @typedef {{tick: number; mediaUs: number; state: S}} Timed
@@ -54,14 +52,15 @@ const maxDelayUs = 250_000;
  * @param {readonly number[]} transits
  * @param {readonly Timed<unknown>[]} states
  * @param {number} minDelayUs
+ * @param {number} maxDelayUs
  * @returns {number}
  */
-function delayUs(transits, states, minDelayUs) {
+function originUs(transits, states, minDelayUs, maxDelayUs) {
     const sorted = [...transits].sort((a, b) => a - b);
     const spread = sorted[Math.ceil(sorted.length * 0.95) - 1] - sorted[0];
     const gaps = states.slice(1).map((s, i) => s.mediaUs - states[i].mediaUs).sort((a, b) => a - b);
     const interval = gaps.length ? gaps[Math.ceil(gaps.length / 2) - 1] : 0;
-    return Math.min(maxDelayUs, Math.max(minDelayUs, (Math.floor(spread / 1000) + 1) * 1000 + interval));
+    return sorted[0] + Math.min(maxDelayUs, Math.max(minDelayUs, (Math.floor(spread / 1000) + 1) * 1000 + interval));
 }
 // One encoded value and its single decode, shared by peers() and the playout.
 /**
@@ -148,27 +147,26 @@ class PeerPlayout {
     pending;
     // Throws when the pending state does not decode or its tick is not a u32; it stays pending.
     /**
-     * @param {RoomPlayout<S>} arg0
+     * @param {Required<RoomPlayout<S>>} options
      * @returns {void}
      */
-    take({ tick, rate, minDelayUs }) {
+    take(options) {
         if (!this.pending)
             return;
-        const state = this.pending.encoded.get(), at = Number(tick(state));
+        const state = this.pending.encoded.get(), at = Number(options.tick(state));
         if (!Number.isInteger(at) || at < 0 || at > 0xffff_ffff)
             throw new RangeError('room playout tick must be a u32');
-        this.observe(at, state, this.pending.arrivalUs, rate, minDelayUs);
+        this.observe(at, state, this.pending.arrivalUs, options);
         this.pending = undefined;
     }
     /**
      * @param {number} tick
      * @param {S} state
      * @param {number} arrivalUs
-     * @param {number} rate
-     * @param {number} minDelayUs
+     * @param {Required<RoomPlayout<S>>} arg3
      * @returns {void}
      */
-    observe(tick, state, arrivalUs, rate, minDelayUs) {
+    observe(tick, state, arrivalUs, { rate, minDelayUs, maxDelayUs, history }) {
         if (this.states.length && tick < this.states[0].tick) {
             this.states = [];
             this.transits = [];
@@ -192,14 +190,15 @@ class PeerPlayout {
         this.transits.push(arrivalUs - mediaUs);
         if (this.transits.length > history)
             this.transits.shift();
-        this.originUs = Math.min(...this.transits) + delayUs(this.transits, this.states, minDelayUs);
+        this.originUs = originUs(this.transits, this.states, minDelayUs, maxDelayUs);
     }
     // The clock runs on through a dry spell, so a gap never adds its length to the delay.
     /**
      * @param {number} nowUs
+     * @param {number} maxDelayUs
      * @returns {RoomSample<S>}
      */
-    sample(nowUs) {
+    sample(nowUs, maxDelayUs) {
         const now = Math.max(nowUs, this.cursor?.now ?? nowUs);
         let at = now - this.originUs;
         if (this.cursor) {
@@ -239,7 +238,7 @@ export class RoomPlayouts {
      */
     (new Map()));
     /**
-     * @type {RoomPlayout<S>}
+     * @type {Required<RoomPlayout<S>>}
      */
     options;
     /**
@@ -248,12 +247,13 @@ export class RoomPlayouts {
      */
     constructor(decode, options) {
         this.decode = decode;
-        const { rate, minDelayUs } = options;
+        const { rate, minDelayUs, maxDelayUs = 250_000, history = 64 } = options;
         if (!Number.isInteger(rate) || rate < 1 || rate > 1_000_000 ||
+            !Number.isSafeInteger(history) || history < 1 || !Number.isSafeInteger(maxDelayUs) ||
             !Number.isInteger(minDelayUs) || minDelayUs < 0 || minDelayUs > maxDelayUs) {
-            throw new RangeError('room playout requires 1..1000000 ticks/s and 0..250000 us minimum delay');
+            throw new RangeError('room playout requires 1..1000000 ticks/s, positive history and 0 <= minDelayUs <= maxDelayUs');
         }
-        this.options = { ...options };
+        this.options = { ...options, maxDelayUs, history };
     }
     // Keeps `encoded` as the peer's newest state and decodes nothing; `sample` decodes it once.
     // A state replaced before any sample is never decoded and never observed. The bytes are
@@ -299,7 +299,7 @@ export class RoomPlayouts {
         if (!track)
             return;
         track.take(this.options);
-        return track.sample(nowUs);
+        return track.sample(nowUs, this.options.maxDelayUs);
     }
     /**
      * @param {PeerId} peer

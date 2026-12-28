@@ -53,7 +53,7 @@ export { Malformed } from './protocol/codec.js';
 /**
  * @import {Binding, Completion, Lane, QueuedCall, Waiter} from './lanes.js'
  */
-import { callStarts, callDemandInto, deadlineRefused, expired, indexBindings, owner, pendingFor, loadLanes, mintStream, needsRemint, watchWaiter, readInstallation, recoverLanes, refused, rejectLaneCall, settledRecord, collectAnswers, CallSelection, TypedCall } from './lanes.js';
+import { callStarts, callDemandInto, deadlineRefused, expired, indexBindings, owner, pendingFor, transientKey, loadLanes, mintStream, needsRemint, watchWaiter, readInstallation, recoverLanes, refused, rejectLaneCall, settledRecord, collectAnswers, CallSelection, TypedCall } from './lanes.js';
 import { Session } from './session.js';
 /**
  * @import {HttpAttempt, HttpReply} from './delivery.js'
@@ -93,6 +93,10 @@ export class Client extends Session {
      * @returns {Promise<Client>}
      */
     static async open(options) {
+        if (options.durable !== undefined && typeof options.durable !== 'boolean')
+            throw new ClientError('InvalidDurability');
+        if (options.retain !== undefined && !['none', 'transport-errors', 'all'].includes(options.retain))
+            throw new ClientError('InvalidRetention');
         if (options.managed !== undefined && typeof options.managed !== 'boolean')
             throw new ClientError('InvalidAdmission');
         if (options.managed && options.frame)
@@ -609,8 +613,6 @@ export class Client extends Session {
      * @param {Parameters<typeof subscribeHttp> extends [unknown, ...infer Rest] ? Rest : never} args
      */
     httpSubscribe(...args) {
-        if (this.managed)
-            throw new ClientError('CallDenied');
         return subscribeHttp(this, ...args);
     }
     /** @internal Used by generated Subscribe bindings to share session recovery. */
@@ -618,8 +620,6 @@ export class Client extends Session {
      * @param {AbortSignal} signal
      */
     httpSubscribeCredential(signal) {
-        if (this.managed)
-            throw new ClientError('CallDenied');
         return this.httpAuthority.credential(signal);
     }
     /**
@@ -658,14 +658,18 @@ export class Client extends Session {
         }
         else
             intent = this.mintIntent();
-        if (this.managed && (http || !this.canCall()))
+        if (!this.canCall())
             return (/**
              * @type {typeof refused<R>}
              */
             (refused))(intent, new ClientError('CallDenied'));
         const binding = http ? undefined : this.bindingFor(want);
-        // A transact call is a stored intent: it is accepted with or without a transport.
-        const stored = binding?.kind === 'transact';
+        if (options?.durable !== undefined && typeof options.durable !== 'boolean')
+            return (/**
+             * @type {typeof refused<R>}
+             */
+            (refused))(intent, new ClientError('InvalidDurability'));
+        const stored = binding?.kind === 'transact' && (options?.durable ?? this.options.durable ?? true);
         if (stored && options?.queue !== undefined && (typeof key !== 'string' || key === '' || (key.length > 21 && (key.length > 64 || textEncoder.encode(key).length > 64))))
             throw new RangeError('SDK call option queue must be a string of 1 through 64 UTF-8 bytes');
         if (signal?.aborted)
@@ -1200,17 +1204,31 @@ export class Client extends Session {
                 this.publications.record({ call, fate: { intent: call.intent, outcome: deadlineRefused } });
                 continue;
             }
-            if (this.nextLocal === maxU64) {
+            const item = { slot: (/**
+                 * @type {Binding}
+                 */
+                (call.binding)).slot, deadline_ms: Math.min(defaultDeadline, remaining), arg: call.args, trace: (/**
+                 * @type {const}
+                 */
+                ({ tag: 'None' })) };
+            if (!(/**
+             * @type {Binding}
+             */
+            (call.binding)).once) {
+                const stream = mintStream(this.keyed.now());
+                this.local.set(transientKey(stream), call);
+                calls.push({ stream, p: 0n, ...item });
+            }
+            else if (this.nextLocal === maxU64) {
                 this.publications.reject(call, new ClientError('CallIdExhausted'));
                 continue;
             }
-            const id = ++this.nextLocal;
-            this.local.set(id, call);
+            else {
+                const id = ++this.nextLocal;
+                this.local.set(id, call);
+                local.push({ id, ...item });
+            }
             updates.push({ intent: call.intent, phase: { tag: 'Sent', value: 0n } });
-            local.push({ id, slot: (/**
-                 * @type {Binding}
-                 */
-                (call.binding)).slot, deadline_ms: Math.min(defaultDeadline, remaining), arg: call.args, trace: { tag: 'None' } });
         }
         if (updates.length)
             this.reduce({ tag: 'IntentPhases', updates });
@@ -1472,8 +1490,14 @@ export class Client extends Session {
         await this.completeCalls(complete);
         for (const row of rows) {
             const lane = owner(this.streams, row);
-            if (!lane)
+            if (!lane) {
+                if (row.p === 0n && this.local.size) {
+                    const outcome = row.outcome;
+                    await this.finishLocal(transientKey(row.stream), outcome.tag === 'Abandoned' || outcome.tag === 'InDoubt'
+                        ? { tag: 'LocallyUnknown' } : outcome, deliveryVersion);
+                }
                 continue;
+            }
             const { outcome } = row;
             if (outcome.tag === 'Abandoned')
                 await this.retryPending(lane, false);
@@ -1573,8 +1597,6 @@ export class Client extends Session {
      * @returns {Subscription<V, Slots, Keys>}
      */
     subscribe(want, args, decode, feed) {
-        if (this.managed && this.bindingFor(want)?.kind !== 'query')
-            throw new ClientError('SubscriptionDenied');
         const { handle, sub, fresh } = this.subscriptions.open(want, args, decode);
         if (feed)
             this.feeds.attach(handle, feed);
@@ -1594,8 +1616,6 @@ export class Client extends Session {
      * @returns {Subscription<V, Slots, Keys>}
      */
     subscribeEvent(want, topic, payload, codec) {
-        if (this.managed)
-            throw new ClientError('SubscriptionDenied');
         if (this.bindingFor(want)?.kind !== 'event')
             throw new ClientError('UnknownEvent');
         return this.subscriptions.subscribe(want, topic, codec, payload);
@@ -1614,8 +1634,6 @@ export class Client extends Session {
      * @returns {LiveRoom<S, M, V, Slots, Keys>}
      */
     room(want, args, handlers, decode, live) {
-        if (this.managed)
-            throw new ClientError('SubscriptionDenied');
         return this.subscriptions.room(want, args, handlers, decode, live);
     }
     /**

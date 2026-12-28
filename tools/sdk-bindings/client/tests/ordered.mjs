@@ -116,11 +116,11 @@ test('memory ledger isolates colliding queues, replacement slots and retained re
 });
 
 const none = {tag: 'None'};
-async function openOrdered(t, wants, credit, settings, clock, storage = new sdk.MemoryStorage()) {
+async function openOrdered(t, wants, credit, settings, clock, storage = new sdk.MemoryStorage(), options = {}) {
   const calls = [], windows = [];
   let emit, handle = 0n;
   const client = await sdk.Client.open({
-    storage, settings, clock, url: 'wss://service.invalid/', wants, kinds: wants.map(() => 'transact'),
+    ...options, storage, settings, clock, url: 'wss://service.invalid/', wants, kinds: wants.map(() => 'transact'),
     socket() {
       const link = {close() {}, bufferedAmount: 0, send(raw) {
         const frame = Frame.decode(raw);
@@ -149,6 +149,69 @@ async function openOrdered(t, wants, credit, settings, clock, storage = new sdk.
   return {client, storage, calls, windows, emit};
 }
 
+test('settling errors, failures and local refusals returns capacity without acknowledgement', async t => {
+  const {client, storage, calls, emit} = await openOrdered(t, [want], 2, {'client.queue.intents_max': 1});
+  const submit = options => client.call(want, bytes(5), () => ({tag: 'Error'}), options);
+  assert.equal((await submit({deadlineMs: 0})).tag, 'Refused');
+  for (const outcome of [{tag: 'Returned', value: bytes(5)}, {tag: 'Failed', value: {tag: 'Gone'}}]) {
+    const call = submit();
+    await t.waitFor(() => assert.equal(calls.length, outcome.tag === 'Returned' ? 1 : 2));
+    const {handle, epoch, position, send_id} = calls.at(-1);
+    const reply = {handle, epoch, position, send_id, result: {tag: 'Decided', value: outcome}};
+    emit({tag: 'Batch', values: [position + 1n, {tag: 'Holder'}, 0n, [], [], [], [reply], none, none]});
+    assert.equal((await call).tag, outcome.tag);
+    assert.deepEqual(client.pending(), []);
+    assert.deepEqual((await storage.read()).queue, {});
+    await assert.rejects(client.acknowledge(call.intent), {code: 'NotRetained'});
+  }
+});
+
+for (const durable of [true, false]) test('per-call durability overrides client default ' + durable, async t => {
+  const once = {...want, identity: bytes(2), recovery: {tag: 'Some', value: {tag: 'Unrecovered'}}};
+  const {client, storage, calls, emit} = await openOrdered(t, [want, once], 8, undefined, undefined, undefined, {durable});
+  const submit = (entry, n, options) => client.call(entry, bytes(n), raw => raw[0], options);
+  const a = submit(want, 1, durable ? {durable: false} : undefined);
+  const b = submit(once, 2, {durable: false});
+  await t.waitFor(() => assert.equal(calls.length, 2));
+  assert.deepEqual(calls.map(c => c.tag), ['StreamStart', 'LocalStart']);
+  assert.deepEqual(client.pending().map(row => row.phase.tag), ['Sent', 'Sent']);
+  assert.equal(a.stored, undefined);
+  assert.equal(b.stored, undefined);
+  assert.deepEqual((await storage.read()).queue, {});
+  const [{stream, p}, {id}] = calls;
+  assert.equal(p, 0n);
+  const outcome = n => ({tag: 'Returned', value: bytes(n)});
+  emit({tag: 'Batch', values: [1n, {tag: 'Holder'}, 0n, [], [{stream, p, outcome: outcome(1)}],
+    [{id, outcome: outcome(2)}], [], none, none]});
+  assert.deepEqual(await Promise.all([a, b]), [1, 2].map(value => ({tag: 'Returned', value})));
+  assert.deepEqual(client.pending(), []);
+  const c = submit(want, 3, durable ? undefined : {durable: true});
+  await t.waitFor(() => assert.equal(calls.length, 3));
+  assert.equal(calls[2].tag, 'NumberedStart');
+  assert.deepEqual(Object.values((await storage.read()).queue).map(row => row.intent), [c.intent]);
+  const {handle, epoch, position, send_id} = calls[2];
+  const reply = {handle, epoch, position, send_id, result: {tag: 'Decided', value: outcome(3)}};
+  emit({tag: 'Batch', values: [2n, {tag: 'Holder'}, 0n, [], [], [], [reply], none, none]});
+  assert.deepEqual(await c, {tag: 'Returned', value: 3});
+});
+
+test('playout uses the selected history, delay ceiling and stale horizon', async () => {
+  const {RoomPlayouts} = await import(`${sdk.dir}/room.js`);
+  const config = {tick: n => n, rate: 1000, minDelayUs: 300000};
+  const make = options => new RoomPlayouts(raw => raw[0], {...config, ...options});
+  assert.throws(() => make({}), RangeError);
+  assert.throws(() => make({history: 0, maxDelayUs: 500000}), RangeError);
+  for (const history of [2, 70]) {
+    const player = make({history, maxDelayUs: 500000});
+    for (let i = 0; i < 70; ++i) {
+      player.observe(1, bytes(i), i * 1000);
+      assert.equal(player.sample(1, i * 1000).before, Math.max(0, i - history + 1));
+    }
+    assert.equal(player.sample(1, 869000).stale, false);
+    assert.equal(player.sample(1, 869001).stale, true);
+  }
+});
+
 test('a saved request whose form media lost its type or its body is refused as corrupt', async () => {
   const state = sdk.fresh(1n), id = {t: 1n, n: 2n}, lane = sdk.streamHex(id);
   const http = {path: '/.hirsel/op/form', body: 'name=a%2Bb', contentType: 'application/x-www-form-urlencoded'};
@@ -170,7 +233,7 @@ test('a saved scalar quota stays intact until acknowledged while another intent 
   state.queue[key] = structuredClone(old);
   state.queue[sdk.queueKey(5n, 1n)] = {...old, order: 1n, intent: 9n, args: bytes(31), retained: undefined};
   await storage.write(sdk.decodeState(sdk.encodeState(state)));
-  const first = await openOrdered(t, [want], 8, undefined, undefined, storage);
+  const first = await openOrdered(t, [want], 8, undefined, undefined, storage, {retain: 'all'});
   const reason = {tag: 'Retained', value: {tag: 'LocalRefusal', value: 'SavedRefusalSchema'}};
   await t.waitFor(() => assert.deepEqual(first.calls.map(c => c.arg[0]), [31]));
   assert.deepEqual(first.client.pending()[0].phase, reason);
@@ -180,7 +243,7 @@ test('a saved scalar quota stays intact until acknowledged while another intent 
   await t.waitFor(() => assert.deepEqual(first.client.pending().map(row => row.phase), [reason]));
   assert.deepEqual((await storage.read()).queue[key], old);
   await first.client.close();
-  const second = await openOrdered(t, [want], 8, undefined, undefined, storage);
+  const second = await openOrdered(t, [want], 8, undefined, undefined, storage, {retain: 'all'});
   assert.deepEqual(second.client.pending().map(row => row.phase), [reason]);
   assert.deepEqual((await storage.read()).queue[key], old);
   await second.client.acknowledge(7n);
@@ -190,7 +253,7 @@ test('a saved scalar quota stays intact until acknowledged while another intent 
 
 test('stored count and bytes refill on success but stay charged for a retained error until acknowledgement', async t => {
   const {client, storage, calls, emit} = await openOrdered(t, [want], 8,
-    {'client.queue.intents_max': 2, 'client.queue.bytes_max': 3});
+    {'client.queue.intents_max': 2, 'client.queue.bytes_max': 3}, undefined, undefined, {retain: 'all'});
   const submit = arg => client.call(want, arg, raw => raw[0] === 1 ? {tag: 'Error'} : raw[0]);
   const arg = bytes(1, 2), first = submit(arg);
   arg.fill(99);
@@ -337,7 +400,7 @@ test(`scarce credit gives each waiting ${recovery} queue its turn and reports th
 
 test('revoking a busy once queue retains the unknown outcome and sends only the successor', async t => {
   const once = {...want, identity: bytes(2), recovery: {tag: 'Some', value: {tag: 'Unrecovered'}}};
-  const {client, storage, calls, emit} = await openOrdered(t, [once], 2);
+  const {client, storage, calls, emit} = await openOrdered(t, [once], 2, undefined, undefined, undefined, {retain: 'transport-errors'});
   const submit = n => client.call(once, bytes(n), raw => raw[0], {queue: 'same'});
   const head = submit(1), next = submit(2);
   await t.waitFor(() => assert.equal(calls.length, 1));
@@ -455,7 +518,7 @@ test('adjacent settlement publishes each unit before its own receipt, even when 
 });
 
 test('a suspended issue preserves its batch across a new submission and presents mixed receipts in order', async t => {
-  const {client, storage, calls, emit} = await openOrdered(t, [want], 8);
+  const {client, storage, calls, emit} = await openOrdered(t, [want], 8, undefined, undefined, undefined, {retain: 'all'});
   const patch = storage.patch.bind(storage), issues = [], seen = [];
   let release;
   storage.patch = async (scope, streams, edits) => {
@@ -1018,7 +1081,7 @@ test('default-age sweep expires waiting intents in order, re-arms for later inte
     handle, epoch, position, send_id, result: {tag: 'Decided', value: {tag: 'Returned', value: arg}},
   }], none, none]});
   assert.deepEqual(await dispatched, {tag: 'Returned', value: 1});
-  assert.equal(Object.keys((await storage.read()).queue).length, 2);
+  assert.deepEqual((await storage.read()).queue, {});
 });
 
 test('Claim phase transitions cover blocked, retired, stale Revoked and managed unconfirmed cursor flush', async () => {

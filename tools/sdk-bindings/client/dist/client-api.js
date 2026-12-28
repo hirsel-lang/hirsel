@@ -66,7 +66,7 @@ const clientFields = (/**
  * @type {const}
  */
 ({
-    // Milliseconds sent in the u32 wire deadline and the default time a compute, granted, query, room or event call can wait when submitted before Ready. A transact call is stored, takes no default deadline and is bounded by `client.queue.age_ms`. A local timeout after possible execution reports LocallyUnknown.
+    // Milliseconds sent in the u32 wire deadline and the default time a compute, granted, query, room or event call can wait when submitted before Ready. A durable transact call is stored, takes no default deadline and is bounded by `client.queue.age_ms`. A local timeout after possible execution reports LocallyUnknown.
     'client.call.deadline_ms': [30000, 4294967295],
     // Milliseconds between checks while an unsent Set waits for the socket.
     'host.sdk.room_check_ms': [16, 2147483647],
@@ -114,7 +114,7 @@ export function resolveSettings(settings = {}) {
         imagesBytes: resolve('client.images.bytes_max') };
 }
 /**
- * @typedef {{ managed?: boolean; settings?: ClientSettings; open?: Open; crashDurable?: boolean; url: string; storage: Storage; frame?: Codec<Frame>; wants: Want[]; kinds: readonly EntryKind[]; identity?: Identity; stubs?: readonly Stub[]; credential?: (reason: CredentialReason) => Promise<Uint8Array | undefined>; http?: HttpOptions; socket?: (url: string, protocols: string[]) => Socket; clock?: Clock; onPublication?: (unit: Publication) => void; onQueueCapacity?: (stream: string, position: bigint, requestBytes: bigint, replyBytes: bigint) => void; onRelease?: (booted: string, serving: string) => void; returnedError?: (want: Want, bytes: Uint8Array) => boolean; feeds?: FeedOptions; offline?: {readonly release: readonly Artifact[]} }} Options
+ * @typedef {{ managed?: boolean; durable?: boolean; retain?: 'none' | 'transport-errors' | 'all'; settings?: ClientSettings; open?: Open; crashDurable?: boolean; url: string; storage: Storage; frame?: Codec<Frame>; wants: Want[]; kinds: readonly EntryKind[]; identity?: Identity; stubs?: readonly Stub[]; credential?: (reason: CredentialReason) => Promise<Uint8Array | undefined>; http?: HttpOptions; socket?: (url: string, protocols: string[]) => Socket; clock?: Clock; onPublication?: (unit: Publication) => void; onQueueCapacity?: (stream: string, position: bigint, requestBytes: bigint, replyBytes: bigint) => void; onRelease?: (booted: string, serving: string) => void; returnedError?: (want: Want, bytes: Uint8Array) => boolean; feeds?: FeedOptions; offline?: {readonly release: readonly Artifact[]} }} Options
  */
 /**
  * @extends {Error}

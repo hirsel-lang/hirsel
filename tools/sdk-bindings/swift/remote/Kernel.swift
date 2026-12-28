@@ -263,11 +263,12 @@ public struct ClientState: Sendable {
     }
 
     package mutating func playout(_ handle: UInt32, want: Want, rate: UInt32, minDelayUs: UInt32,
-                                  id: UUID, tick: @escaping @Sendable (Data) throws -> UInt32) throws {
+                                  maxDelayUs: UInt32, history: Int, id: UUID, tick: @escaping @Sendable (Data) throws -> UInt32) throws {
         guard let index = subscriptions.firstIndex(where: { $0.handle == handle }),
               place.entries[subscriptions[index].entry].want == want,
               place.entries[subscriptions[index].entry].kind == .room else { throw HirselCodecError.invalidTag }
-        subscriptions[index].playback = try RoomPlayback(rate: rate, minDelayUs: minDelayUs, id: id, tick: tick)
+        subscriptions[index].playback = try RoomPlayback(rate: rate, minDelayUs: minDelayUs, maxDelayUs: maxDelayUs,
+                                                         history: history, id: id, tick: tick)
     }
 
     package mutating func roomSample(_ handle: UInt32, id: UUID, peer: UInt32, nowUs: UInt64) -> RoomSample<Data>? {

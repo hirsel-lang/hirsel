@@ -25,6 +25,8 @@ export interface RoomPlayout<S> {
     tick(state: S): number | bigint;
     rate: number;
     minDelayUs: number;
+    maxDelayUs?: number;
+    history?: number;
 }
 export interface RoomSample<S> {
     readonly before: S;

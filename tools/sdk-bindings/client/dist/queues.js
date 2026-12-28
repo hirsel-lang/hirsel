@@ -4,6 +4,9 @@ import { Deadlines } from './deadlines.js';
  * @import {Clock} from './browser.js'
  */
 import { defaultClock } from './browser.js';
+/**
+ * @import {Options} from './client-api.js'
+ */
 import { ClientError } from './client-api.js';
 /**
  * @import {KernelEvent, Transition} from './kernel.js'
@@ -360,7 +363,7 @@ export function idle(claim) {
     deadline: number, arg: Uint8Array, once: boolean, cursors: readonly SettledCursor[], cursorCount: number) => void; retry(ms: number, fn: () => void): void; fail(): Promise<void>; fence(): Promise<void>; capacity(stream: string, p: bigint, request: bigint, reply: bigint): void; recovered(items: readonly Item[]): boolean; resubscribe(): Promise<void>; undecided(queue: bigint): void }} OrderedHost
  */
 /**
- * @typedef {{ readonly storage: Storage; readonly scope: InstallationScope; readonly clock: Clock; readonly ageMs: number; caller(): Caller | null; managedScope(): string | undefined; bindingFor(want: Want): Binding | undefined; returnedError?: (want: Want, bytes: Uint8Array) => boolean; locked<T>(fn: () => T | Promise<T>): T | Promise<T>; patch(streams: StreamEdits, queue: QueueEdits): true | Promise<boolean>; admitMemory(records: readonly Stored[], slots: (MemorySlot | undefined)[], count?: number): true | undefined; admitMemoryLocked(records: readonly Stored[], slots: (MemorySlot | undefined)[], count: number): true | undefined; admitMemoryOneLocked(record: Stored): MemorySlot | undefined; noteSent?(intent: bigint, position: bigint, row?: PendingIntent): void; notePreparing?(intent: bigint, row?: PendingIntent): void; reduce(event: KernelEvent): Transition; record(delivery: {fate: Fate; call?: Waiter}): void; recordOrdered(call: Waiter, intent: bigint, outcome: Outcome<Uint8Array>, deliveryVersion: bigint, position?: bigint): void; withdrawn(): void; enqueue(fn: () => void | Promise<void>): Promise<void>; enqueueVoid(fn: () => void | Promise<void>): void; idle(): boolean; timeout(call: QueuedCall): Promise<void>; pump(): void; issue(): void; leaseLost(): Promise<void> }} Host
+ * @typedef {{ readonly storage: Storage; readonly scope: InstallationScope; readonly clock: Clock; readonly ageMs: number; caller(): Caller | null; managedScope(): string | undefined; readonly retain: NonNullable<Options['retain']>; bindingFor(want: Want): Binding | undefined; returnedError?: (want: Want, bytes: Uint8Array) => boolean; locked<T>(fn: () => T | Promise<T>): T | Promise<T>; patch(streams: StreamEdits, queue: QueueEdits): true | Promise<boolean>; admitMemory(records: readonly Stored[], slots: (MemorySlot | undefined)[], count?: number): true | undefined; admitMemoryLocked(records: readonly Stored[], slots: (MemorySlot | undefined)[], count: number): true | undefined; admitMemoryOneLocked(record: Stored): MemorySlot | undefined; noteSent?(intent: bigint, position: bigint, row?: PendingIntent): void; notePreparing?(intent: bigint, row?: PendingIntent): void; reduce(event: KernelEvent): Transition; record(delivery: {fate: Fate; call?: Waiter}): void; recordOrdered(call: Waiter, intent: bigint, outcome: Outcome<Uint8Array>, deliveryVersion: bigint, position?: bigint): void; withdrawn(): void; enqueue(fn: () => void | Promise<void>): Promise<void>; enqueueVoid(fn: () => void | Promise<void>): void; idle(): boolean; timeout(call: QueuedCall): Promise<void>; pump(): void; issue(): void; leaseLost(): Promise<void> }} Host
  */
 const silent = () => { };
 const storedNow = Promise.resolve();
@@ -405,22 +408,19 @@ function fateOutcome(retained) {
 }
 // A local refusal reads as the wire refusal nearest to it, and `localRefusal` names it.
 /**
- * @param {Stored} record
+ * @param {bigint} intent
+ * @param {NonNullable<Stored['retained']>} arg1
  * @returns {Fate}
  */
-function fateOf(record) {
-    const { outcome, deliveryVersion } = (/**
-     * @type {{ readonly outcome: RetainedOutcome; readonly deliveryVersion?: bigint; }}
-     */
-    (record.retained));
+function fateOf(intent, { outcome, deliveryVersion }) {
     if (outcome.tag !== 'LocalRefusal')
-        return { intent: record.intent, outcome, ...(deliveryVersion !== undefined && { deliveryVersion }) };
+        return { intent, outcome, ...(deliveryVersion !== undefined && { deliveryVersion }) };
     /**
      * @type {Outcome<Uint8Array>}
      */
     const visible = outcome.value === 'Deadline' || outcome.value === 'QueueAge' ? deadlineRefused
         : { tag: 'Refused', value: { tag: outcome.value === 'NoEntry' ? 'NoEntry' : 'Overloaded' } };
-    return { intent: record.intent, outcome: visible, localRefusal: outcome.value };
+    return { intent, outcome: visible, localRefusal: outcome.value };
 }
 export class Queues {
     host;
@@ -1048,7 +1048,7 @@ export class Queues {
                 groups.set(record.queue, [record]);
         }
         /**
-         * @type {Record<string, Stored>}
+         * @type {Record<string, Stored | null>}
          */
         const edits = {};
         /**
@@ -1082,9 +1082,15 @@ export class Queues {
             for (let record of records) {
                 const key = queueKey(token, record.order);
                 if (incompatibleQuota(record.retained?.outcome) || incompatibleQuota(record.delivery?.outcome)) {
-                    // Keep the original in storage until the application acknowledges the intent.
                     record = { ...record, delivery: undefined, retained: { outcome: refusal('SavedRefusalSchema') } };
-                    fates.push(fateOf(record));
+                    fates.push(fateOf(record.intent, (/**
+                     * @type {{ readonly outcome: RetainedOutcome; readonly deliveryVersion?: bigint; }}
+                     */
+                    (record.retained))));
+                    if (this.host.retain !== 'all') {
+                        edits[key] = null;
+                        continue;
+                    }
                 }
                 else if (record.caller === null && caller !== null)
                     record = edits[key] = { ...record, caller };
@@ -1107,6 +1113,10 @@ export class Queues {
                     this.schedule(item);
                 }
                 restore.push(this.pendingIntent(item));
+            }
+            if (!queue.records) {
+                this.removeHeld(queue);
+                await lease.release();
             }
         }
         return { edits, restore, fates };
@@ -1422,6 +1432,8 @@ export class Queues {
     retainedFailure(item, outcome, deliveryVersion) {
         if (item.record.retained || outcome.tag === 'Abandoned' || outcome.tag === 'InDoubt')
             return undefined;
+        if (this.host.retain === 'none' || (this.host.retain === 'transport-errors' && outcome.tag !== 'LocallyUnknown'))
+            return null;
         const success = outcome.tag === 'Returned' && !this.returnedError(item, outcome.value);
         return success ? null : { outcome, ...(deliveryVersion !== undefined && { deliveryVersion }) };
     }
@@ -1515,14 +1527,9 @@ export class Queues {
             return;
         for (const [item, outcome] of settled) {
             this.applySettlement(item, edits);
-            /**
-             * @type {Fate}
-             */
-            const fate = item.record.retained ? fateOf(item.record)
-                : { intent: item.record.intent, outcome: (/**
-                     * @type {Outcome<Uint8Array>}
-                     */
-                    (outcome)) };
+            if (outcome.tag === 'Abandoned' || outcome.tag === 'InDoubt')
+                continue;
+            const fate = fateOf(item.record.intent, { outcome });
             this.host.record({ call: item.call, fate });
         }
         this.host.pump();
@@ -1567,7 +1574,7 @@ export class Queues {
      */
     move(caller) {
         /**
-         * @type {Record<string, Stored>}
+         * @type {Record<string, Stored | null>}
          */
         const edits = {};
         /**
@@ -1587,8 +1594,9 @@ export class Queues {
             }
             else {
                 this.settleItem(edits, item, unknown);
-                const record = edits[item.key] = { ...edits[item.key], caller };
-                updated.push([item, record]);
+                const held = edits[item.key];
+                if (held)
+                    edits[item.key] = { ...held, caller };
                 ended.push(item);
             }
         }

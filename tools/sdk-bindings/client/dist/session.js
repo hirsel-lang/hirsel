@@ -348,8 +348,6 @@ export class Session {
      * @returns {KeptImages}
      */
     get kept() {
-        if (this.managed)
-            throw new ClientError('OfflineDenied');
         return this.snapshots.kept;
     }
     /**
@@ -372,8 +370,6 @@ export class Session {
      * @returns {Promise<PinResult>}
      */
     pin(handle, maxBytes) {
-        if (this.managed)
-            return Promise.resolve({ tag: 'Refused', reason: 'OfflineDenied' });
         const sub = this.subscriptions.held(handle);
         if (!sub)
             return Promise.resolve({ tag: 'Refused', reason: 'Released' });
@@ -387,10 +383,8 @@ export class Session {
      */
     withdraw(handle) {
         const sub = this.subscriptions.held(handle);
-        if (this.managed && sub) {
+        if (this.managed && sub)
             this.endInterest(sub, 'Revoked');
-            return Promise.resolve();
-        }
         return sub ? this.snapshots.withdraw(sub) : Promise.resolve();
     }
     /** Binds `caller` now, online or offline, without waiting for a Welcome: every subscription ends,
@@ -496,7 +490,7 @@ export class Session {
         this.clock = options.clock ?? defaultClock;
         this.keyed = new KeyedTime(this.clock);
         this.queues = new Queues({ storage: options.storage, scope: { installation: state.installation, generation: state.generation },
-            managedScope: () => this.managedScope, clock: this.clock, ageMs: settings.queueAgeMs, caller: () => this.caller, bindingFor, returnedError: options.returnedError,
+            managedScope: () => this.managedScope, retain: options.retain ?? 'none', clock: this.clock, ageMs: settings.queueAgeMs, caller: () => this.caller, bindingFor, returnedError: options.returnedError,
             locked: fn => this.installationLock(fn), patch: (streams, queue) => this.patchStorage(streams, queue),
             admitMemory: (records, slots, count) => this.admitMemory(records, slots, count),
             admitMemoryLocked: (records, slots, count) => this.admitMemoryLocked(records, slots, count),
@@ -541,7 +535,7 @@ export class Session {
             retry: (ms, fn) => this.clock.set(fn, ms), fail: () => this.incompatible(1008),
         }, nativeCodec);
         this.httpAuthority = new HttpAuthority(() => this.state, () => credential(this.phase), options.credential !== undefined, (cause, retried) => this.run({ tag: retried ? 'Unbound' : 'CredentialLost', cause }), work => this.enqueue(work));
-        this.snapshots = new Snapshots(options.storage, settings.imagesBytes, () => this.caller, sub => !this.managed && bindingFor(sub.want)?.kind === 'query', () => ({ caller: this.caller, generation: this.generation }), { release: options.offline?.release ?? [], basis: () => this.basis() });
+        this.snapshots = new Snapshots(options.storage, settings.imagesBytes, () => this.caller, sub => bindingFor(sub.want)?.kind === 'query', () => ({ caller: this.caller, generation: this.generation, admission: this.authority }), { managed: this.managed, release: options.offline?.release ?? [], basis: () => this.basis() });
         this.kernel = opened;
         this.subscriptions = this.makeSubscriptions();
         this.publications = new PublicationDriver(this.subscriptions, {
@@ -568,7 +562,7 @@ export class Session {
             pump: () => this.schedulePump(),
             queueOf: handle => this.ordered.queueOf(handle),
             published: subs => this.snapshots.published(subs),
-            suspend: () => this.managed ? completed : this.snapshots.kept.suspend(this.caller),
+            suspend: () => this.snapshots.kept.suspend(this.caller),
         });
         if (options.onPublication)
             this.publications.observe(options.onPublication);
@@ -832,7 +826,7 @@ export class Session {
                 return true;
             } : undefined,
             invalid: () => this.incompatible(1007, epoch),
-            settle: frames => retired() ? undefined : this.publications.receiveAdjacent(frames, epoch),
+            settle: frames => retired() ? undefined : this.publications.receiveAdjacent(frames, epoch, this.local.size > 0),
         });
         const probe = this.probe = new LinkProbe(this.clock, this.frameCodec, bytes => socket.send(bytes));
         let open = true;

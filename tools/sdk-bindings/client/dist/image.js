@@ -48,7 +48,7 @@ import { normalizeSpans, slotKey } from './cover.js';
  * @typedef {{ value(bytes: Uint8Array): V; slot(position: number): keyof Slots; row(row: SlotRow): Slots[keyof Slots]; key<S extends keyof Slots>(slot: S, value: Keys[S]): Uint8Array; encodeValue?(value: V): Uint8Array; encodeRow?<S extends keyof Slots>(slot: S, key: Uint8Array, row: Slots[S]): {raw: Uint8Array; decoded: Slots[S]}; keyPrefixBytes?: number }} SubscriptionCodec
  */
 /**
- * @typedef {{ deadlineMs?: number; signal?: AbortSignal; queue?: string }} CallOptions
+ * @typedef {{ durable?: boolean; deadlineMs?: number; signal?: AbortSignal; queue?: string }} CallOptions
  */
 /**
  * @typedef {ImageState & { want: Want; args: Uint8Array; wireId?: number; handle: number; active: boolean; codec: SubscriptionCodec<unknown, ImageSlots, ImageSlots>; event?: EventFeed; restorable?: boolean; proof?: Proof; due?: boolean; cover?: ReadonlyMap<number, Cover> }} Sub

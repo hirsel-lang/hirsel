@@ -242,7 +242,7 @@ export class PublicationDriver {
     this.session.pump();
   }
 
-  receiveAdjacent(frames: readonly BatchFrame[], epoch: number): void | Promise<void> {
+  receiveAdjacent(frames: readonly BatchFrame[], epoch: number, hasLocal = false): void | Promise<void> {
     const phase = this.session.phase();
     if (phase.epoch !== epoch || frames.length === 0) return;
     if (phase.tag !== 'Ready') return this.receiveAdjacentNotReady(frames, epoch);
@@ -282,6 +282,7 @@ export class PublicationDriver {
       if (ok instanceof Promise) return this.waitAdjacent(ok, frames, count, prior, epoch);
       return this.finishAdjacent(frames, count, prior, epoch, ok);
     }
+    if (hasLocal) return this.receiveAdjacentFallback(frames, frames.length, phase.version, epoch);
     return this.receiveAdjacentLegacy(frames, phase, epoch);
   }
 

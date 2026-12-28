@@ -48,7 +48,9 @@ Run `hirsel sdk swift-remote <program> --output RemotePlace` with a native Place
 already-built executable. The command reads Describe and generates a SwiftPM library named for
 the output directory. It writes a sibling source package named `hirsel-client-<source hash>`.
 Generate both bindings into the same parent directory to share one kernel. Vendor the directories
-together to preserve the resolved dependency graph.
+together to preserve the resolved dependency graph. Choose a module name distinct
+from Foundation and the sibling targets HirselCore, HirselLive, HirselObservable,
+HirselTap and HirselCoreTests. Other names starting with Hirsel are allowed.
 
 Import the generated Place library for the binding and its typed codecs. Import `HirselLive`
 for a URLSession WebSocket session, or `HirselObservable` for a session publication with per-handle
@@ -92,10 +94,16 @@ It refuses an in-flight intent with `NotRetained` and an absent ID with
 Run `hirsel sdk rust-remote <program> --output remote_place` with a native Place or its
 already-built executable. The command reads Describe and generates a Cargo library named for
 the output directory. The name starts with a letter, holds letters, digits, `-` and `_`, and does
-not start with `hirsel`. The command writes a sibling source crate named
+not collide with the sibling crate `hirsel-client` (module `hirsel_client`).
+Other names starting with `hirsel` are allowed. The command writes a sibling source crate named
 `hirsel-client-<source hash>`, the kernel, which has no dependency. Generate both bindings into
 the same parent directory to share one kernel. Vendor the directories together to preserve the
 resolved dependency graph.
+
+By default, the Rust client releases settled queue entries. Set
+`driver.state_mut().failure_retention` to `FailureRetention::TransportErrors`
+or `FailureRetention::All` to keep selected failures until acknowledgement.
+The Hirsel SDK client exposes the same choice through `kernel.retain_failures`.
 
 The Place crate exports `configuration()` and one binding per entry under
 `place::modules::<module>::entries::<entry>`: a `CallBinding`, `QueryBinding`, `EventBinding` or
@@ -165,7 +173,7 @@ own dictionary. The TypeScript declarations describe the same tree. Compute,
 granted and transact entries appear under `call`; queries and events appear
 under `subscribe` and `subscribeDecoded`; rooms appear under `room`.
 
-For a same-origin browser connection, `openPlace(path, options)` in `place.js`
+For a browser connection, `openPlace(path, options)` in `place.js`
 returns every namespace from `bind` together with `http`, `state`, `observe`,
 `observeState`, `observeIntents`, `decodeIntent`, `reconnect`, `lastCloseCode`,
 `whenReady` and `close`. Under the
@@ -181,21 +189,21 @@ intents for [L3 reconciliation](#l3-reconciliation), and refuses a list of
 another length with `InvalidBindings`. A client opened without `stubs` decodes no
 stored intent, so each of its intents shows only as pending.
 
-The production profile is the default. It requires an HTTPS page and endpoints
-on the same origin. Supply a `credential` factory for the token used by
-WebSocket upgrades, subscriptions and calls, or pass `credential: 'anonymous'`
-to omit the client credential. Anonymous upgrades offer no bearer subprotocol.
-The browser controls any cookies on the upgrade, and the Place decides how to
-bind the Caller. For anonymous HTTP requests, the client omits browser
-credentials and refuses a supplied `Authorization` header. HTTP bindings stay
-on the page's origin and refuse redirects in both modes.
+The production profile defaults to HTTPS and WSS on the page's origin.
+Set `crossOrigin: true` to use another origin for the Place, socket or HTTP
+endpoint. Browser CORS and mixed-content rules still apply. Set
+`allowInsecure: true` to permit HTTP and WS. The `dev` profile defaults this
+option to true, including for LAN addresses and local DNS names.
+The HTTP endpoint keeps the Place path prefix. Set `http.redirect` to
+`'follow'` or `'manual'` to override the default `'error'` for Fetch requests.
+Swift remote sessions accept `followRedirects: true` for WebSocket upgrades.
 
-The explicit `{profile: 'dev'}` profile accepts HTTP or HTTPS on loopback
-(`localhost`, IPv4 127/8, or IPv6 ::1). The page and endpoint must have the same
-origin, including the port. This follows the launcher's
-[Browser origin](launch.md#browser-origin) rule for loopback development.
-The dev client can use an anonymous session or the same credential source as production.
-The Place still decides which credentials it accepts.
+Supply a `credential` factory for the token used by WebSocket upgrades,
+subscriptions and calls, or pass `credential: 'anonymous'` to omit the client
+credential. The dev profile also accepts an omitted credential. Anonymous
+upgrades offer no bearer subprotocol. The browser controls upgrade cookies.
+Anonymous HTTP requests omit browser credentials and preserve caller-supplied
+`Authorization` headers. The Place decides which credentials it accepts.
 
 An entry's **export key** is the pair `(module components, entry name)`. Start
 with definition identity `D`, which ends at the first `[` or `(` in the
@@ -231,7 +239,8 @@ Before Ready, a call's deadline starts at submission. It uses the call's
 `deadlineMs` or [the client default](../operator-settings.md#client-call-deadline-ms).
 A call that expires before it can dispatch resolves with `Refused(Deadline)`.
 Under the [offline queue](#offline-queue) the client default applies to compute,
-granted, query, room and event calls only, and a transact call waits in storage.
+granted, query, room, event and transient transact calls. A durable transact
+call waits in storage.
 
 ### Subscriptions
 
@@ -430,11 +439,12 @@ new membership.
 Call `room.playout({tick: s => s.tick, rate, minDelayUs})` on the TypeScript
 subscription before the first state to sample. The selector reads an application
 tick in the u32 range. The rate is an integer from 1 through 1,000,000 ticks per
-second. The application chooses a minimum delay from 0 through 250,000 µs.
-The delay already covers one publication interval, so the minimum only sets a
-floor.
+second. Optional `maxDelayUs` defaults to 250,000 µs and `history` defaults
+to 64. Use a positive integer history and whole microseconds with
+`0 <= minDelayUs <= maxDelayUs`. The delay already covers one publication
+interval, so the minimum only sets a floor.
 
-Each peer keeps its 64 highest distinct ticks in ascending order. A duplicate
+Each peer keeps its `history` highest distinct ticks in ascending order. A duplicate
 replaces the state at that tick. A late tick inside the retained range is
 inserted in order. A tick below the oldest starts a fresh timeline, including
 a new delay estimate. When an insertion exceeds the bound, the lowest tick
@@ -442,18 +452,18 @@ drops out. Only a new highest tick contributes a clock observation.
 
 For each observation, media time is `floor(tick × 1,000,000 / rate)` µs.
 Transit is local monotonic arrival time minus media time. The offset is the
-least of the last 64 observed transits. Subtract that offset from each transit
+least of the last `history` observed transits. Subtract that offset from each transit
 and take the nearest-rank 95th percentile. The jitter is the upper edge of its
 millisecond bucket, `(floor(percentile / 1000) + 1) × 1000` µs. The interval
 is the lower median of the media-time gaps between consecutive retained states,
 or 0 with a single state. Interpolating at a media time needs the next state,
 which arrives up to one interval later than the current one, so the delay is
-jitter plus interval, clamped to the application's minimum and 250,000 µs.
+jitter plus interval, clamped to the application's minimum and maximum delays.
 WebRTC NetEq does the same: its buffered span adds the newest packet's duration
 to the arrival-delay quantile it targets. Each observation recomputes the delay
-after the retained states are trimmed. Hirsel's jitter estimator lives in
-the Runner package's `playout` module (`core/programs/runner/playout.hirsel`,
-used by `runner.room_client`). It needs only arrivals and ticks.
+after the retained states are trimmed. The Hirsel SDK client uses
+`DEFAULT_PLAYOUT_BOUNDS` for `playout`. Pass `PlayoutBounds(max_delay_us: delay, history: count)`
+to `playout_with_bounds` to change them.
 
 `room.sample(peer, nowUs)` uses the same monotonic microsecond clock as
 arrival. In the browser, pass `Math.floor(performance.now() * 1000)`, or use
@@ -480,8 +490,8 @@ time divided by their separation. At an exact tick or before the first state,
 both fields hold that state and the fraction is zero. Past the newest state,
 both fields hold the newest state, the fraction is zero, and `pastUs` is the
 media time by which the clock leads it, so the application can extrapolate.
-`pastUs` is 0 otherwise. The extrapolation horizon is the 250,000 µs delay
-ceiling: `stale` is true exactly when `pastUs` exceeds it. An empty timeline
+`pastUs` is 0 otherwise. The extrapolation horizon is `maxDelayUs`.
+The sample is `stale` exactly when `pastUs` exceeds it. An empty timeline
 yields no sample. The application interpolates the returned states.
 
 Enabling playout starts empty. Reconfiguring it clears every timeline.
@@ -491,12 +501,15 @@ shown again and forgets absent peers at the snapshot. A new incarnation, full ro
 `Denied`, unsubscribe or session loss clears all timelines on the subscription.
 The configuration survives a new membership on the same subscription.
 
+In Rust, `ClientState::playout` uses the defaults. Pass
+`PlayoutBounds { max_delay_us, history }` to `playout_with_bounds` to override them.
 In Hirsel use `runner.room_client.playout(mut room, rate, min_delay_us, tick)`
 and `runner.room_client.sample(mut room, peer, now_us)`, with
 `host.mono_ns(clock) / 1000`. The Hirsel `Sample` names the field `past_us`.
 In Swift,
 `try await remote.playout(handle, binding, rate: rate, minDelayUs: delay, tick: { $0.tick })`
-attaches to the existing subscription. Call `try await playout.sample(peer, nowUs: now)`
+attaches to the existing subscription. Optional `maxDelayUs` and `history`
+use the same defaults. Call `try await playout.sample(peer, nowUs: now)`
 with `DispatchTime.now().uptimeNanoseconds / 1000`. The embedded Swift
 `Room` exposes `playout(rate:minDelayUs:tick:)` and `sample(_:nowUs:)` directly.
 
@@ -919,8 +932,9 @@ admission of the session that just became ready. In every other state it reads
 `undefined`. A call refused with `ClientError('CallDenied')`, submitted before admission
 or under `Subscribe` mode, was never queued: the client stored, listed and sent nothing
 for it, and no later session submits it, including one admitted with `Call` mode.
-To run the work, submit it again after a `Call` admission. The optional `socket` and
-`clock` override the platform drivers. `onPublication` and `client.observe`
+To run the work, submit it again after a `Call` admission. Managed clients
+can use Rooms, event and query subscriptions, HTTP bindings and offline pins.
+The optional `socket` and `clock` override the platform drivers. `onPublication` and `client.observe`
 read the same ordered stream. A recovered call's Fate arrives there like any
 other. `client.observeState` reports each connection state with the latest
 peer Close code. The plain build has no diagnostic, timing or recovery
@@ -1186,15 +1200,15 @@ that is gone when it opens, not while it runs.*
 section gives its TypeScript surface.
 
 **Submission.** `api.call.modules.<module>.entries.<name>(args, options?)` of a transact entry
-writes the intent to storage and then returns its `PendingCall`. It is accepted
-in every connection state after `whenOpen()`, with or without a transport, and
-it is dispatched when the Place next names its Caller in a Welcome. There is
-no option that makes a transact call durable or exempts one. The options are:
+writes the intent to storage by default. Ordinary clients can submit after
+`whenOpen()` even without a transport. Dispatch waits for a Welcome naming
+the Caller. Managed clients require a live `Call` admission.
 
 | Option | Meaning |
 | --- | --- |
-| `queue` | A string of 1 through 64 UTF-8 bytes naming the queue. The default is the client's one default queue. The Place decides calls of one queue in submission order. A contiguous recovered prefix can be in flight together. Calls of different queues are independent. Any other value throws `RangeError`. |
-| `deadlineMs` | Milliseconds from submission. An intent not dispatched by then ends with the local refusal `Deadline`, and its promise resolves `Refused(Deadline)`. With no `deadlineMs` a transact call has no deadline, and [`client.queue.age_ms`](../operator-settings.md#client-queue-age-ms) bounds its wait. |
+| `durable` | Defaults to the client's `durable` option, which defaults to `true`. With `false`, the call waits in memory, uses the client default deadline and has no persistent queue, replay or retained outcome. |
+| `queue` | For a durable intent, a string of 1 through 64 UTF-8 bytes naming the queue. The default is the client's one default queue. The Place decides calls of one queue in submission order. A contiguous recovered prefix can be in flight together. Calls of different queues are independent. Any other value throws `RangeError`. |
+| `deadlineMs` | Milliseconds from submission. An intent not dispatched by then ends with the local refusal `Deadline`, and its promise resolves `Refused(Deadline)`. With no `deadlineMs` a durable transact call has no deadline, and [`client.queue.age_ms`](../operator-settings.md#client-queue-age-ms) bounds its wait. |
 | `signal` | Aborting it before dispatch withdraws the intent: the client deletes it from storage and retains nothing. After dispatch it detaches the caller only, and the Fate is still published. |
 
 `ClientError('CallQueueFull')` refuses a call that would pass
@@ -1205,14 +1219,18 @@ the application acknowledges them. A compute, granted, query, room or event
 call is never stored. It keeps the in-memory queue, the parallel dispatch and
 the [client default deadline](../operator-settings.md#client-call-deadline-ms).
 
-**Outcome.** While the page that submitted an intent lives, its promise
-resolves as for any call. After a reload the promise is gone, and the outcome
+**Outcome.** A call returns a `PendingCall`. Its optional `stored` promise
+resolves when a durable submission reaches storage. A transient call has no
+`stored` promise and a reload loses it. After a reload a durable intent's outcome
 arrives as a Fate under the same `intent` on `client.observe`. When a Welcome
 names another Caller, the promises of the previous Caller's intents reject with
-`ClientError('CallerChanged')` and the intents stay stored. An intent whose
-Fate is anything but a returned `Ok` stays in storage with its argument bytes
-until `await client.acknowledge(intent)`, which rejects with
-`ClientError('NotRetained')` for any other intent. `client.pending()` lists
+`ClientError('CallerChanged')` and the intents stay stored. By default
+(`retain: 'none'`), settlement releases the intent and its capacity.
+Choose `retain: 'transport-errors'` on the client to keep `LocallyUnknown`
+outcomes, or `'all'` to keep all failures, including local refusals and returned
+`Error` values. A retained failure keeps its argument bytes until
+`await client.acknowledge(intent)`, which rejects with `ClientError('NotRetained')`
+for any other intent. `client.pending()` lists
 the session Caller's intents in every connection state: each has `intent`,
 `queue`, `order`, `entry` and `phase`, and `client.pending('arguments')` adds
 the argument bytes. The phase is `Queued`, `Preparing`, `Persisted`, `Sent` or

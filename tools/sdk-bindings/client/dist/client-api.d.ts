@@ -55,6 +55,10 @@ export declare function resolveSettings(settings?: ClientSettings): BoundSetting
 export interface Options {
     /** Require managed Wire admission before using private data or submitting calls. */
     managed?: boolean;
+    /** Store transact intents by default. Per-call durable takes precedence. */
+    durable?: boolean;
+    /** Keep settled failures for acknowledgement. Defaults to none. */
+    retain?: 'none' | 'transport-errors' | 'all';
     settings?: ClientSettings;
     open?: Open;
     crashDurable?: boolean;

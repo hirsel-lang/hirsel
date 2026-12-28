@@ -1112,7 +1112,7 @@ export function step(state, input, callKey) {
                 }
                 case 'Call': {
                     const [intent, entry, args, , queue] = command.values;
-                    // A transact entry's call carries the 128-bit token of its queue and is stored. Any other
+                    // A durable transact call carries the 128-bit token of its queue and is stored. Any other
                     // call carries none.
                     if (state.order === maxU64 || (queue.byteLength !== 0 && queue.byteLength !== 16))
                         return result(state, [], [], none, some({ tag: 'Malformed' }));

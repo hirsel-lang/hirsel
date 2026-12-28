@@ -166,6 +166,18 @@ private final class Dials: @unchecked Sendable {
 }
 
 final class StateMachineTests: XCTestCase {
+    func testPlayoutUsesConfiguredHistoryAndHorizon() throws {
+        var playback = try RoomPlayback(rate: 1000, minDelayUs: 300_000, maxDelayUs: 400_000, history: 2, id: UUID()) { _ in 0 }
+        for tick in 1...3 {
+            playback.observe(1, tick: UInt32(tick), state: Data([UInt8(tick)]), arrivalUs: UInt64(100_000 + tick * 1000))
+        }
+        XCTAssertEqual(playback.sample(1, at: 103_000)?.before, Data([2]))
+        XCTAssertEqual(playback.sample(1, at: 803_000)?.stale, false)
+        XCTAssertEqual(playback.sample(1, at: 803_001)?.stale, true)
+        XCTAssertThrowsError(try RoomPlayback(rate: 1, minDelayUs: 1, maxDelayUs: 0, history: 1, id: UUID()) { _ in 0 })
+        XCTAssertThrowsError(try RoomPlayback(rate: 1, minDelayUs: 0, maxDelayUs: 0, history: 0, id: UUID()) { _ in 0 })
+    }
+
     private let recoveredWant = Want(identity: Data([1]), args_fp: 0, result_fp: 0, recovery: .recovered)
     private let unrecoveredWant = Want(identity: Data([2]), args_fp: 0, result_fp: 0, recovery: .unrecovered)
     private let grantedWant = Want(identity: Data([3]), args_fp: 0, result_fp: 0, recovery: nil)

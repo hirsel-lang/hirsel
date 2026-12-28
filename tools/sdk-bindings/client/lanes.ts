@@ -156,7 +156,7 @@ export function callDemandInto(out: WindowWant, pending: PendingLanes, lanes: Re
     const row = lane.record.pending;
     if (row && !row.http && !row.inflight) { head = callItemBytes(row.args, pending.frameMax); break; }
   }
-  if (local.size) for (const call of local.values()) { calls++; bytes += localItemBytes(call.args, pending.frameMax); }
+  if (local.size) for (const call of local.values()) { calls++; bytes += callSize(call, pending.frameMax); }
   if (queue.size) for (const call of queue) {
     if (calls >= callsMax) break;
     if (call.http) continue;
@@ -177,7 +177,7 @@ export function callDemand(pending: PendingLanes, lanes: Iterable<Lane>, local: 
     const row = lane.record.pending;
     if (row && !row.http && !row.inflight) { head = callItemBytes(row.args, pending.frameMax); break; }
   }
-  for (const call of local) { calls++; bytes += localItemBytes(call.args, pending.frameMax); }
+  for (const call of local) { calls++; bytes += callSize(call, pending.frameMax); }
   for (const call of queue) {
     if (calls >= callsMax) break;
     if (call.http) continue;
@@ -220,7 +220,7 @@ export class CallSelection {
           size > window.itemMax || (count > 0 && bytes + size + callHeader > window.frameMax)) break;
       count++;
       bytes += size;
-      (unrecovered(call.want) ? this.local : this.stored).push(call);
+      (call.binding?.kind === 'transact' || unrecovered(call.want) ? this.local : this.stored).push(call);
     }
   }
 
@@ -385,13 +385,23 @@ export function settledRecord({lane, advance, retire}: Completion): StreamRecord
 // admits (RUNNER-SPEC §1.3 "Positions"), so a peer that sends one breaks the protocol.
 const headRefusals: ReadonlySet<string> = new Set(['RequestMismatch', 'HistoryUnavailable', 'StreamFuture']);
 
+// LocalStart IDs are u64. A memory-only StreamStart uses its own disjoint key until the first reply.
+export const transientKey = (stream: StreamId) => ~((stream.t << 64n) | stream.n);
+
 export function inspectOutcomes(lanes: LeasedStreams, local: ReadonlyMap<bigint, QueuedCall>,
   done: readonly Done[], replies: readonly LocalDone[]): ReadonlyMap<bigint, number> | undefined {
   const order = new Map<bigint, number>();
   try {
     for (const [index, row] of done.entries()) {
       const lane = owner(lanes, row);
-      if (!lane) continue;
+      if (!lane) {
+        const call = row.p === 0n && local.get(transientKey(row.stream));
+        if (call) {
+          order.set(call.intent, index);
+          if (row.outcome.tag === 'Returned') call.validate?.(row.outcome.value);
+        }
+        continue;
+      }
       if (row.outcome.tag === 'InDoubt' || (row.outcome.tag === 'Refused' && headRefusals.has(row.outcome.value.tag))) return;
       order.set(lane.call?.intent ?? lane.record.pending!.intent, index);
       if (row.outcome.tag === 'Returned') lane.call?.validate?.(row.outcome.value);

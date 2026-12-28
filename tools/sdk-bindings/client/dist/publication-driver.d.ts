@@ -78,7 +78,7 @@ export declare class PublicationDriver {
     private readonly publishAdjacentDirect;
     private readonly publishAdjacentUnit;
     private finishAdjacent;
-    receiveAdjacent(frames: readonly BatchFrame[], epoch: number): void | Promise<void>;
+    receiveAdjacent(frames: readonly BatchFrame[], epoch: number, hasLocal?: boolean): void | Promise<void>;
     private waitAdjacent;
     private receiveAdjacentNotReady;
     private receiveAdjacentFallback;

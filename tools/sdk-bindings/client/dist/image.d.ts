@@ -58,6 +58,7 @@ export interface SubscriptionCodec<V, Slots extends object, Keys extends Record<
     keyPrefixBytes?: number;
 }
 export interface CallOptions {
+    durable?: boolean;
     deadlineMs?: number;
     signal?: AbortSignal;
     queue?: string;

@@ -1,7 +1,7 @@
 import {empty, Fifo, KeyTable} from './fifo.js';
 import {Deadlines} from './deadlines.js';
 import {defaultClock, type Clock} from './browser.js';
-import {ClientError} from './client-api.js';
+import {ClientError, type Options} from './client-api.js';
 import type {KernelEvent, Transition} from './kernel.js';
 import {deadlineRefused, unrecovered, type Binding, type QueuedCall, type Waiter} from './lanes.js';
 import type {Outcome} from './outcome.js';
@@ -205,6 +205,7 @@ interface Host {
   readonly storage: Storage; readonly scope: InstallationScope; readonly clock: Clock; readonly ageMs: number;
   caller(): Caller | null;
   managedScope(): string | undefined;
+  readonly retain: NonNullable<Options['retain']>;
   bindingFor(want: Want): Binding | undefined;
   returnedError?: (want: Want, bytes: Uint8Array) => boolean;
   // Runs under the installation lock.
@@ -256,12 +257,11 @@ function fateOutcome(retained: NonNullable<Stored['retained']>): FateOutcome {
     : {tag: 'LocalRefusal', value: outcome.tag};
 }
 // A local refusal reads as the wire refusal nearest to it, and `localRefusal` names it.
-function fateOf(record: Stored): Fate {
-  const {outcome, deliveryVersion} = record.retained!;
-  if (outcome.tag !== 'LocalRefusal') return {intent: record.intent, outcome, ...(deliveryVersion !== undefined && {deliveryVersion})};
+function fateOf(intent: bigint, {outcome, deliveryVersion}: NonNullable<Stored['retained']>): Fate {
+  if (outcome.tag !== 'LocalRefusal') return {intent, outcome, ...(deliveryVersion !== undefined && {deliveryVersion})};
   const visible: Outcome<Uint8Array> = outcome.value === 'Deadline' || outcome.value === 'QueueAge' ? deadlineRefused
     : {tag: 'Refused', value: {tag: outcome.value === 'NoEntry' ? 'NoEntry' : 'Overloaded'}};
-  return {intent: record.intent, outcome: visible, localRefusal: outcome.value};
+  return {intent, outcome: visible, localRefusal: outcome.value};
 }
 
 export class Queues {
@@ -623,7 +623,7 @@ export class Queues {
       const group = groups.get(record.queue);
       if (group) group.push(record); else groups.set(record.queue, [record]);
     }
-    const edits: Record<string, Stored> = {}, restore: PendingIntent[] = [], fates: Fate[] = [];
+    const edits: Record<string, Stored | null> = {}, restore: PendingIntent[] = [], fates: Fate[] = [];
     for (const [token, records] of groups) {
       if ([...this.held].some(queue => queue.token === token)) continue;
       if (scope !== undefined && records.some(record => !this.host.bindingFor(record.want))) continue;
@@ -638,9 +638,9 @@ export class Queues {
       for (let record of records) {
         const key = queueKey(token, record.order);
         if (incompatibleQuota(record.retained?.outcome) || incompatibleQuota(record.delivery?.outcome)) {
-          // Keep the original in storage until the application acknowledges the intent.
           record = {...record, delivery: undefined, retained: {outcome: refusal('SavedRefusalSchema')}};
-          fates.push(fateOf(record));
+          fates.push(fateOf(record.intent, record.retained!));
+          if (this.host.retain !== 'all') { edits[key] = null; continue; }
         } else if (record.caller === null && caller !== null) record = edits[key] = {...record, caller};
         const binding = this.host.bindingFor(record.want);
         const call: QueuedCall = {want: record.want, args: record.args, intent: record.intent, order: record.order,
@@ -654,6 +654,7 @@ export class Queues {
         if (record.delivery || !record.retained) { queue.items.add(item); this.tally(queue); this.schedule(item); }
         restore.push(this.pendingIntent(item));
       }
+      if (!queue.records) { this.removeHeld(queue); await lease.release(); }
     }
     return {edits, restore, fates};
   }
@@ -824,6 +825,7 @@ export class Queues {
   retainedFailure(item: Item, outcome: Outcome<Uint8Array> | RetainedOutcome,
     deliveryVersion?: bigint): {readonly outcome: RetainedOutcome; readonly deliveryVersion?: bigint} | null | undefined {
     if (item.record.retained || outcome.tag === 'Abandoned' || outcome.tag === 'InDoubt') return undefined;
+    if (this.host.retain === 'none' || (this.host.retain === 'transport-errors' && outcome.tag !== 'LocallyUnknown')) return null;
     const success = outcome.tag === 'Returned' && !this.returnedError(item, outcome.value);
     return success ? null : {outcome, ...(deliveryVersion !== undefined && {deliveryVersion})};
   }
@@ -871,8 +873,8 @@ export class Queues {
     if (settled.length === 0 || !await this.host.locked(() => this.host.patch({}, edits))) return;
     for (const [item, outcome] of settled) {
       this.applySettlement(item, edits);
-      const fate: Fate = item.record.retained ? fateOf(item.record)
-        : {intent: item.record.intent, outcome: outcome as Outcome<Uint8Array>};
+      if (outcome.tag === 'Abandoned' || outcome.tag === 'InDoubt') continue;
+      const fate = fateOf(item.record.intent, {outcome});
       this.host.record({call: item.call, fate});
     }
     this.host.pump();
@@ -896,7 +898,7 @@ export class Queues {
   // One anonymous Caller replaced another: each waiting intent moves to the new Caller and
   // each dispatched, unsettled intent ends LocallyUnknown.
   move(caller: Caller): Settlement {
-    const edits: Record<string, Stored> = {}, ended: Item[] = [], updated: Array<[Item, Stored]> = [];
+    const edits: Record<string, Stored | null> = {}, ended: Item[] = [], updated: Array<[Item, Stored]> = [];
     for (const item of this.allIntents()) {
       if (heldForSchema(item.record)) continue;
       if (item.record.retained || this.waiting(item) || !item.durable) {
@@ -904,8 +906,8 @@ export class Queues {
         updated.push([item, record]);
       } else {
         this.settleItem(edits, item, unknown);
-        const record = edits[item.key] = {...edits[item.key], caller};
-        updated.push([item, record]);
+        const held = edits[item.key];
+        if (held) edits[item.key] = {...held, caller};
         ended.push(item);
       }
     }

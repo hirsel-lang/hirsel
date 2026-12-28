@@ -7,6 +7,7 @@ import {decodeSnapshot, encodeSnapshot, imageKey, sameCaller, type Caller, type 
 // session's images stand at, or undefined while no published version is current.
 export interface Offline {
   readonly release: readonly Artifact[];
+  readonly managed: boolean;
   basis(): Basis | undefined;
 }
 export interface Found { snapshot: Snapshot; cover?: ReadonlyMap<number, Cover>; valid: () => boolean }
@@ -133,7 +134,8 @@ export class Snapshots {
       // A restored image is already the stored one.
       if (!caller || !sub.active || !sub.image || sub.restored) continue;
       const pinned = this.pins.get(sub), staged = pinned && this.stage(sub, pinned.maxBytes);
-      const snapshot = take(sub.image);
+      if (this.offline.managed && !staged) continue;
+      const snapshot = this.offline.managed ? undefined : take(sub.image);
       const key = await this.key(sub, caller);
       // A snapshot is not part of any settlement: a failed write leaves the handle unstored.
       if (snapshot) await this.storage.putImage(key, encodeSnapshot(key, snapshot), this.bytesMax).catch(() => {});

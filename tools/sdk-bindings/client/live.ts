@@ -33,7 +33,7 @@ import type {Outcome} from './outcome.js';
 export type {Done, Entry, Fault, Frame, Group, Part, Refusal, Room, RoomUpdate, Row as SlotRow, Want} from './protocol/frame.js';
 export {Malformed, type Option, type Codec} from './protocol/codec.js';
 export type {Outcome, SubscriptionEnd} from './outcome.js';
-import {callStarts, callDemandInto, deadlineRefused, expired, indexBindings, owner, pendingFor, loadLanes, mintStream, needsRemint, watchWaiter, readInstallation,
+import {callStarts, callDemandInto, deadlineRefused, expired, indexBindings, owner, pendingFor, transientKey, loadLanes, mintStream, needsRemint, watchWaiter, readInstallation,
   recoverLanes, refused, rejectLaneCall, settledRecord, collectAnswers, CallSelection, TypedCall, type Binding, type Completion, type Lane, type QueuedCall, type Waiter} from './lanes.js';
 import {Session} from './session.js';
 import {credentialUsable, httpVerdict, recordHttpRefusal, sendHttp, type HttpAttempt, type HttpReply} from './delivery.js';
@@ -50,6 +50,8 @@ export class Client extends Session implements EventTransport {
   private readonly scratchWant: WindowWant = {calls: 0, byte_count: 0n, head_bytes: 0};
   readonly feeds: LocalFeeds = localFeeds(this, this.options.feeds); // attached only by `subscribe` with a `FeedSpec`
   static async open(options: Options): Promise<Client> {
+    if (options.durable !== undefined && typeof options.durable !== 'boolean') throw new ClientError('InvalidDurability');
+    if (options.retain !== undefined && !['none', 'transport-errors', 'all'].includes(options.retain)) throw new ClientError('InvalidRetention');
     if (options.managed !== undefined && typeof options.managed !== 'boolean') throw new ClientError('InvalidAdmission');
     if (options.managed && options.frame) throw new ClientError('ManagedFrameGiven',
       'ManagedFrameGiven: a managed open uses the managed wire frame codec; remove the `frame` option');
@@ -372,13 +374,11 @@ export class Client extends Session implements EventTransport {
   }
   /** @internal Used by generated Subscribe bindings. */
   httpSubscribe(...args: Parameters<typeof subscribeHttp> extends [unknown, ...infer Rest] ? Rest : never) {
-    if (this.managed) throw new ClientError('CallDenied');
     return subscribeHttp(this, ...args);
   }
 
   /** @internal Used by generated Subscribe bindings to share session recovery. */
   httpSubscribeCredential(signal: AbortSignal) {
-    if (this.managed) throw new ClientError('CallDenied');
     return this.httpAuthority.credential(signal);
   }
 
@@ -396,10 +396,10 @@ export class Client extends Session implements EventTransport {
       intent = this.intentPrefix | BigInt(seq);
       slotHint = seq & 63;
     } else intent = this.mintIntent();
-    if (this.managed && (http || !this.canCall())) return refused<R>(intent, new ClientError('CallDenied'));
+    if (!this.canCall()) return refused<R>(intent, new ClientError('CallDenied'));
     const binding = http ? undefined : this.bindingFor(want);
-    // A transact call is a stored intent: it is accepted with or without a transport.
-    const stored = binding?.kind === 'transact';
+    if (options?.durable !== undefined && typeof options.durable !== 'boolean') return refused<R>(intent, new ClientError('InvalidDurability'));
+    const stored = binding?.kind === 'transact' && (options?.durable ?? this.options.durable ?? true);
     if (stored && options?.queue !== undefined && (typeof key !== 'string' || key === '' || (key.length > 21 && (key.length > 64 || textEncoder.encode(key).length > 64))))
       throw new RangeError('SDK call option queue must be a string of 1 through 64 UTF-8 bytes');
     if (signal?.aborted) return refused<R>(intent, signal.reason);
@@ -683,14 +683,20 @@ export class Client extends Session implements EventTransport {
         this.publications.record({call, fate: {intent: call.intent, outcome: deadlineRefused}});
         continue;
       }
-      if (this.nextLocal === maxU64) {
+      const item = {slot: call.binding!.slot, deadline_ms: Math.min(defaultDeadline, remaining), arg: call.args, trace: {tag: 'None'} as const};
+      if (!call.binding!.once) {
+        const stream = mintStream(this.keyed.now());
+        this.local.set(transientKey(stream), call);
+        calls.push({stream, p: 0n, ...item});
+      } else if (this.nextLocal === maxU64) {
         this.publications.reject(call, new ClientError('CallIdExhausted'));
         continue;
+      } else {
+        const id = ++this.nextLocal;
+        this.local.set(id, call);
+        local.push({id, ...item});
       }
-      const id = ++this.nextLocal;
-      this.local.set(id, call);
       updates.push({intent: call.intent, phase: {tag: 'Sent', value: 0n}});
-      local.push({id, slot: call.binding!.slot, deadline_ms: Math.min(defaultDeadline, remaining), arg: call.args, trace: {tag: 'None'}});
     }
     if (updates.length) this.reduce({tag: 'IntentPhases', updates});
     for (const frame of this.window.frames(callStarts(calls, local), room => this.ordered.cursors(room, false))) {
@@ -817,7 +823,14 @@ export class Client extends Session implements EventTransport {
     await this.completeCalls(complete);
     for (const row of rows) {
       const lane = owner(this.streams, row);
-      if (!lane) continue;
+      if (!lane) {
+        if (row.p === 0n && this.local.size) {
+          const outcome = row.outcome;
+          await this.finishLocal(transientKey(row.stream), outcome.tag === 'Abandoned' || outcome.tag === 'InDoubt'
+            ? {tag: 'LocallyUnknown'} : outcome, deliveryVersion);
+        }
+        continue;
+      }
       const {outcome} = row;
       if (outcome.tag === 'Abandoned') await this.retryPending(lane, false);
       else if (outcome.tag === 'Refused') {
@@ -873,7 +886,6 @@ export class Client extends Session implements EventTransport {
   subscribe(want: Want, args: Uint8Array): Subscription;
   subscribe<V, Slots extends object, Keys extends Record<keyof Slots, unknown>>(want: Want, args: Uint8Array, decode: SubscriptionCodec<V, Slots, Keys>, feed?: FeedSpec): Subscription<V, Slots, Keys>;
   subscribe<V, Slots extends object, Keys extends Record<keyof Slots, unknown>>(want: Want, args: Uint8Array, decode?: SubscriptionCodec<V, Slots, Keys>, feed?: FeedSpec): Subscription<V, Slots, Keys> {
-    if (this.managed && this.bindingFor(want)?.kind !== 'query') throw new ClientError('SubscriptionDenied');
     const {handle, sub, fresh} = this.subscriptions.open(want, args, decode);
     if (feed) this.feeds.attach(handle, feed);
     if (fresh) this.restoreImage(sub);
@@ -881,13 +893,11 @@ export class Client extends Session implements EventTransport {
   }
   subscribeEvent<P, V, Slots extends object, Keys extends Record<keyof Slots, unknown>>(want: Want, topic: Uint8Array,
     payload: DecodePayload<P>, codec?: SubscriptionCodec<V, Slots, Keys>): Subscription<V, Slots, Keys> {
-    if (this.managed) throw new ClientError('SubscriptionDenied');
     if (this.bindingFor(want)?.kind !== 'event') throw new ClientError('UnknownEvent');
     return this.subscriptions.subscribe(want, topic, codec, payload);
   }
   room<S, M, V, Slots extends object, Keys extends Record<keyof Slots, unknown>>(want: Want, args: Uint8Array,
     handlers: RoomHandlers<S, M>, decode: SubscriptionCodec<V, Slots, Keys>, live: RoomCodec<S, M>): LiveRoom<S, M, V, Slots, Keys> {
-    if (this.managed) throw new ClientError('SubscriptionDenied');
     return this.subscriptions.room(want, args, handlers, decode, live);
   }
   protected roomFrame(frame: Frame): void {

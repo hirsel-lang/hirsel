@@ -210,7 +210,8 @@ export function subscribeHttp(client, options, binding, request, codecs, bookmar
         throw error;
       }
       const attempt = AbortSignal.any([signal, credential.signal]);
-      const headers = new Headers({Accept: 'text/event-stream'});
+      const headers = new Headers(options.headers);
+      headers.set('Accept', 'text/event-stream');
       if (credential.authorization !== undefined) headers.set('Authorization', credential.authorization);
       // B-13 takes Freshness on Query entries only; Event streams carry no positions.
       let sent = binding.event ? [] : bookmark.sent();
@@ -246,7 +247,7 @@ export function subscribeHttp(client, options, binding, request, codecs, bookmar
       async function consume() {
         let response;
         try {
-          response = await fetcher(url, {method: binding.method, headers, redirect: 'error', signal: attempt});
+          response = await fetcher(url, {method: binding.method, headers, redirect: options.redirect ?? 'error', signal: attempt});
         } catch {
           return {tag: 'Lost'};
         }

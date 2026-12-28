@@ -390,7 +390,7 @@ export class PublicationDriver {
      * @param {number} epoch
      * @returns {void | Promise<void>}
      */
-    receiveAdjacent(frames, epoch) {
+    receiveAdjacent(frames, epoch, hasLocal = false) {
         const phase = this.session.phase();
         if (phase.epoch !== epoch || frames.length === 0)
             return;
@@ -439,6 +439,8 @@ export class PublicationDriver {
                 return this.waitAdjacent(ok, frames, count, prior, epoch);
             return this.finishAdjacent(frames, count, prior, epoch, ok);
         }
+        if (hasLocal)
+            return this.receiveAdjacentFallback(frames, frames.length, phase.version, epoch);
         return this.receiveAdjacentLegacy(frames, phase, epoch);
     }
     /**

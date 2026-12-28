@@ -41,7 +41,7 @@ export interface SubscriptionCodec<V, Slots extends object,
 }
 // These options affect one call, from submission until the caller detaches.
 // `queue` names the queue of a transact call, 1 through 64 UTF-8 bytes. Without it the call joins the client's default queue.
-export interface CallOptions { deadlineMs?: number; signal?: AbortSignal; queue?: string }
+export interface CallOptions { durable?: boolean; deadlineMs?: number; signal?: AbortSignal; queue?: string }
 export interface Sub extends ImageState {
   want: Want; args: Uint8Array; wireId?: number; handle: number; active: boolean;
   codec: SubscriptionCodec<unknown, ImageSlots, ImageSlots>;
