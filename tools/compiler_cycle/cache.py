@@ -771,8 +771,12 @@ def _program_builder(cli: Path, top: Path, root: Path, scratch: Path) -> Path:
     if text.count(entry) != 1:
         raise Refused(f"expected one {entry} in the programs manifest")
     manifest.write_text(text.replace(entry, f"{entry}, grants: Some({grants})"))
-    proc = subprocess.run([cli, "build", "programs", "--frozen", "--grant", "Exec=host",
-                           "--set", "build.root_limit=2147483648", "-o", "builder"], cwd=scratch, capture_output=True, text=True)
+    argv = [cli, "build", "programs", "--frozen", "--grant", "Exec=host",
+            "--set", "build.root_limit=2147483648", "-o", "builder"]
+    proc = subprocess.run(argv, cwd=scratch, capture_output=True, text=True)
+    # `cli` is the previous kit. One older than 953bb3881d8 builds only the grants it is told to approve.
+    if proc.returncode and (asked := re.search(r"--approve (sha256:[0-9a-f]{64})", proc.stderr)):
+        proc = subprocess.run([*argv, "--approve", asked[1]], cwd=scratch, capture_output=True, text=True)
     if proc.returncode:
         raise Refused(f"cannot build the program builder: {proc.stderr.strip()}")
     return scratch / "builder"
