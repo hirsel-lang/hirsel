@@ -56,7 +56,9 @@ type TaggedPlan {
     read_insts: List[u64],
     store_places: List[u64],
     store_insts: List[u64],
-    err_reads: List[(u32, u32)]
+    err_reads: List[(u32, u32)],
+    // Another call returns through some of the same temporary slots.
+    shared: bool
 }
 
 type CandidateResult =
@@ -182,7 +184,36 @@ type ForwardLog {
     trace: bool,
     site: ForwardSite,
     place: u32,
+    // The slots whose word is read back only to be stored elsewhere.
+    copied: List[bool],
     notes: List[DecisionNote]
+}
+
+fn copied_slots(b: ir.Body, info: BodyInfo) -> List[bool] {
+    let mut copied: List[bool] = ir.empty_list()
+    ir.fill(mut copied, list.len(info.slot_places), false)
+    for inst in b.insts {
+        if let ir.Read(result: v, address: a) = inst {
+            if let Some(s) = addr_slot(b, a) {
+                if info.val_store[ir.value_name(v)] != NO_INDEX {
+                    copied[int.widen(s)] = true
+                }
+            }
+        }
+    }
+    copied
+}
+
+// Whether forwarding a result of `width` words at `base` could save a copy.
+fn copies_result(log: ForwardLog, base: u32, width: u64) -> bool {
+    let hi: u64 = int.widen(base)
+    let mut n = 0u64
+    for j in 0u64 .. least(width, hi + 1) {
+        if log.copied[hi - j] {
+            n += 1
+        }
+    }
+    n >= least(width, 2)
 }
 
 fn note_forward(mut log: ForwardLog, why: Option[ForwardMiss], reason: String) {
@@ -260,8 +291,12 @@ pkg fn forward_choices_groups(
         trace: control.trace,
         site: ForwardSite(body: body, call: check.NONE, pass: 0),
         place: 0,
+        copied: ir.empty_list(),
         notes: replace(mut notes, []),
     )
+    if !list.is_empty(slot_results) && drop_unread_slots(mut b, out, mut slot_groups) {
+        ir.validate(b, ir.After)?
+    }
     if list.is_empty(b.calls) {
         if out != check.NONE
             && !list.is_empty(slot_groups)
@@ -296,6 +331,133 @@ pkg fn forward_choices_groups(
     }
     notes = replace(mut log.notes, [])
     Ok(())
+}
+
+// Remove the slot groups that only whole-word stores name and that hold a word also stored in
+// the result. The word staged there counts as used again, which hides that its one real use is
+// a copy.
+fn drop_unread_slots(mut b: ir.Body, out: u32, mut groups: List[(u32, u32)]) -> bool {
+    if out == check.NONE
+        || list.is_empty(groups)
+        || !list.is_empty(b.slot_words)
+        || b.packed.len != 0 {
+        return false
+    }
+    for row in b.addresses {
+        if let ir.StackBase = row.base {
+            return false
+        }
+    }
+    let exposed = exposed_slots(b)
+    let ns = list.len(exposed)
+    let mut low: List[u64] = ir.empty_list()
+    ir.fill(mut low, ns, 0)
+    for (start, width) in groups {
+        let lo: u64 = int.widen(start)
+        for i in lo .. least(ns, lo + int.widen(width)) {
+            low[i] = lo
+        }
+    }
+    let mut copied: List[bool] = ir.empty_list()
+    ir.fill(mut copied, ns, false)
+    let mut kept: List[bool] = ir.empty_list()
+    ir.fill(mut kept, ns, false)
+    for inst in b.insts {
+        if let ir.Read(address: a, ..) = inst {
+            if let Some(s) = addr_slot(b, a) {
+                kept[int.widen(s)] = true
+            }
+        }
+    }
+    let mut given: List[bool] = ir.empty_list()
+    ir.fill(mut given, ir.names(b), false)
+    for inst in b.insts {
+        if let ir.Store(address: a, value: v) = inst {
+            if addr_uses_out(b, a, out) {
+                given[ir.value_name(v)] = true
+            }
+        }
+    }
+    for inst in b.insts {
+        if let ir.Store(address: a, value: v) = inst {
+            if given[ir.value_name(v)] {
+                if let Some(s) = addr_slot(b, a) {
+                    copied[int.widen(s)] = true
+                }
+            }
+        }
+    }
+    // An exposed slot reaches the lower slots of its group, or of the frame without one.
+    let mut floor = ns
+    let mut at = ns
+    while at != 0 {
+        at -= 1
+        if exposed[at] {
+            floor = least(floor, low[at])
+        }
+        kept[at] = kept[at] || at >= floor
+    }
+    let mut ranges: List[(u64, u64)] = ir.empty_list()
+    for (start, width) in groups {
+        let lo: u64 = int.widen(start)
+        let end = lo + int.widen(width)
+        if end > ns {
+            continue
+        }
+        let mut unread = true
+        let mut any = false
+        for i in lo .. end {
+            unread = unread && !kept[i]
+            any = any || copied[i]
+        }
+        if unread && any {
+            ir.push(mut ranges, (lo, end - 1))
+        }
+    }
+    if list.is_empty(ranges) {
+        return false
+    }
+    let mut dead: List[bool] = ir.empty_list()
+    ir.fill(mut dead, ns, false)
+    for (lo, hi) in ranges {
+        for i in lo .. hi + 1 {
+            dead[i] = true
+        }
+    }
+    let mut insts: List[ir.Inst] = ir.empty_list()
+    let mut origins: List[ir.Origin] = ir.empty_list()
+    for t in 0u64 .. list.len(b.blocks) {
+        let start: u32 = ir.narrow(list.len(insts))
+        let blk = b.blocks[t]
+        for k in int.widen(blk.insts.start) .. ir.end(blk.insts) {
+            if let ir.Place(address: a, ..) | ir.Store(address: a, ..) = b.insts[k] {
+                if let Some(s) = addr_slot(b, a) {
+                    if dead[int.widen(s)] {
+                        continue
+                    }
+                }
+            }
+            ir.push(mut insts, b.insts[k])
+            if !list.is_empty(b.origins) {
+                ir.push(mut origins, b.origins[k])
+            }
+        }
+        b.blocks[t]
+            .insts = ir.Range(start: start, len: ir.narrow(list.len(insts) - int.widen(start)))
+    }
+    b.insts = take insts
+    b.origins = take origins
+    let mut drop_param_blk: List[List[u64]] = ir.empty_list()
+    for _ in 0u64 .. list.len(b.blocks) {
+        ir.push(mut drop_param_blk, ir.empty_list())
+    }
+    let mut drop_edge_arg: List[List[u64]] = ir.empty_list()
+    for _ in 0u64 .. list.len(b.edges) {
+        ir.push(mut drop_edge_arg, ir.empty_list())
+    }
+    let _ = compact_body(mut b, ranges, drop_param_blk, drop_edge_arg)
+    shift_slot_groups(mut groups, ranges)
+    true
 }
 
 fn forward_choice(
@@ -1752,6 +1914,7 @@ fn try_tagged_branch(
     ) {
         return None
     }
+    let mut shared = false
     for j in 0u64 .. width {
         let sid: u64 = tmp_hi - j
         let want: u64 = if j == 0 {
@@ -1759,9 +1922,7 @@ fn try_tagged_branch(
         } else {
             1 + err_slot_uses[j]
         }
-        if info.slot_places[sid] != want {
-            return None
-        }
+        shared = shared || info.slot_places[sid] != want
     }
     let mut walk_blks: List[u64] = [blk_id, ok_blk]
     for eb in err_blks {
@@ -1769,6 +1930,28 @@ fn try_tagged_branch(
     }
     if !fail_paths_safe(b, info, out, DstOut(offset: offset), width, walk_blks, mut walk) {
         return None
+    }
+    if shared {
+        for m in k + 1 .. ir.end(b.blocks[blk_id].insts) {
+            if m != tag_read && inst_touches_dst_slot(b, info, m, tmp_lo, tmp_hi) {
+                return None
+            }
+        }
+        for m in ok_start .. ok_end {
+            if !is_in_list(read_insts, m) && inst_touches_dst_slot(b, info, m, tmp_lo, tmp_hi) {
+                return None
+            }
+        }
+        for u in err_blks {
+            if !leaves_temporary(b, info, u, tmp_lo, tmp_hi, err_reads) {
+                return None
+            }
+        }
+        for u in walk.touched {
+            if !leaves_temporary(b, info, u, tmp_lo, tmp_hi, []) {
+                return None
+            }
+        }
     }
     Some(TaggedPlan(
         call_blk: blk_id,
@@ -1790,7 +1973,35 @@ fn try_tagged_branch(
         store_places: take store_places,
         store_insts: take store_insts,
         err_reads: take err_reads,
+        shared: shared,
     ))
+}
+
+// Whether block `u` uses the slots only through the addresses of `reads`.
+fn leaves_temporary(
+    b: ir.Body,
+    info: BodyInfo,
+    u: u64,
+    lo: u64,
+    hi: u64,
+    reads: List[(u32, u32)],
+) -> bool {
+    for m in int.widen(b.blocks[u].insts.start) .. ir.end(b.blocks[u].insts) {
+        if !inst_touches_dst_slot(b, info, m, lo, hi) {
+            continue
+        }
+        let ir.Read(address: a, ..) = b.insts[m] else {
+            return false
+        }
+        let mut known = false
+        for (id, _) in reads {
+            known = known || id == a.id
+        }
+        if !known {
+            return false
+        }
+    }
+    !term_touches_dst_slot(b, info, u, lo, hi)
 }
 
 fn try_tagged_candidate(
@@ -1994,6 +2205,10 @@ fn try_candidate(
             ) {
                 return TaggedForward(take plan)
             }
+        }
+        // The caller reads the result where the call left it.
+        if log.trace && !copies_result(log, base_slot, width) {
+            return NoPlan(Some(ShortReload))
         }
         return refuse_forward(mut log, Some(ShortReload), "reload_too_short")
     }
@@ -2349,7 +2564,6 @@ fn try_candidate(
 fn tagged_plan_conflicts(
     plan: TaggedPlan,
     claimed_inst: List[bool],
-    claimed_slot: List[bool],
     claimed_blk: List[bool],
     out_ranges: List[(u64, u64, u64)],
 ) -> bool {
@@ -2368,11 +2582,6 @@ fn tagged_plan_conflicts(
             || claimed_inst[plan.read_insts[j]]
             || claimed_inst[plan.store_places[j]]
             || claimed_inst[plan.store_insts[j]] {
-            return true
-        }
-    }
-    for j in 0u64 .. plan.words {
-        if claimed_slot[int.widen(plan.temp_base) - j] {
             return true
         }
     }
@@ -2396,7 +2605,6 @@ fn tagged_plan_conflicts(
 fn claim_tagged_plan(
     plan: TaggedPlan,
     mut claimed_inst: List[bool],
-    mut claimed_slot: List[bool],
     mut claimed_blk: List[bool],
     mut out_ranges: List[(u64, u64, u64)],
 ) {
@@ -2414,9 +2622,6 @@ fn claim_tagged_plan(
         claimed_inst[plan.store_places[j]] = true
         claimed_inst[plan.store_insts[j]] = true
     }
-    for j in 0u64 .. plan.words {
-        claimed_slot[int.widen(plan.temp_base) - j] = true
-    }
     claimed_blk[plan.call_blk] = true
     claimed_blk[plan.ok_blk] = true
     if !list.is_empty(plan.err_reads) {
@@ -2424,6 +2629,26 @@ fn claim_tagged_plan(
     }
     let lo: u64 = int.widen(plan.offset)
     ir.push(mut out_ranges, (plan.ok_blk, lo, lo + plan.words))
+}
+
+// Whether a kept instruction places the slots, or `gone` already removes one of them.
+fn still_placed(b: ir.Body, deleted: List[bool], gone: List[(u64, u64)], lo: u64, hi: u64) -> bool {
+    for (from, to) in gone {
+        if from <= hi && lo <= to {
+            return true
+        }
+    }
+    for k in 0u64 .. list.len(b.insts) {
+        if let ir.Place(address: a, ..) = b.insts[k] && !deleted[k] {
+            if let Some(s) = addr_slot(b, a) {
+                let at: u64 = int.widen(s)
+                if at >= lo && at <= hi {
+                    return true
+                }
+            }
+        }
+    }
+    false
 }
 
 fn apply_tagged_plans(
@@ -2445,8 +2670,6 @@ fn apply_tagged_plans(
     let mut elim_ranges: List[(u64, u64)] = ir.empty_list()
     for p in 0u64 .. list.len(plans) {
         let plan = view plans[p]
-        let tmp_hi: u64 = int.widen(plan.temp_base)
-        ir.push(mut elim_ranges, (tmp_hi + 1 - plan.words, tmp_hi))
         let out_step: u32 = ir.narrow(list.len(b.steps))
         ir.push(mut b.steps, ir.Field(plan.offset))
         b.addresses[
@@ -2487,6 +2710,13 @@ fn apply_tagged_plans(
             deleted[plan.read_insts[j]] = true
             deleted[plan.store_places[j]] = true
             deleted[plan.store_insts[j]] = true
+        }
+    }
+    for plan in view plans {
+        let hi: u64 = int.widen(plan.temp_base)
+        let lo = hi + 1 - plan.words
+        if !plan.shared || !still_placed(b, deleted, elim_ranges, lo, hi) {
+            ir.push(mut elim_ranges, (lo, hi))
         }
     }
     let mut new_insts: List[ir.Inst] = ir.empty_list()
@@ -3806,6 +4036,9 @@ fn forward_pass(
     mut slot_groups: List[(u32, u32)],
 ) -> Result[bool, ir.Invalid] {
     let info = analyze(b, out, slot_groups)
+    if log.trace {
+        log.copied = copied_slots(b, info)
+    }
     let ni = list.len(b.insts)
     let ns = list.len(info.slot_places)
     let nb = list.len(b.blocks)
@@ -3908,23 +4141,11 @@ fn forward_pass(
                 let outcome = if is_isolated(control.isolate, site) {
                     note_forward(mut log, Some(Isolated), "isolated")
                     Missed(Isolated)
-                } else if tagged_plan_conflicts(
-                    tplan,
-                    claimed_inst,
-                    claimed_slot,
-                    claimed_blk,
-                    out_ranges,
-                ) {
+                } else if tagged_plan_conflicts(tplan, claimed_inst, claimed_blk, out_ranges) {
                     note_forward(mut log, Some(Conflicting), "changed_during_pass")
                     Missed(Conflicting)
                 } else {
-                    claim_tagged_plan(
-                        tplan,
-                        mut claimed_inst,
-                        mut claimed_slot,
-                        mut claimed_blk,
-                        mut out_ranges,
-                    )
+                    claim_tagged_plan(tplan, mut claimed_inst, mut claimed_blk, mut out_ranges)
                     ir.push(mut tagged_plans, take tplan)
                     Applied
                 }

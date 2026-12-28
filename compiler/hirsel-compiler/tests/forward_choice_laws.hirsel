@@ -676,26 +676,33 @@ fn two_word_headers_forward_and_reject_alias_escape_and_partial_writes() {
 
 @test
 fn forward_decisions_reach_the_lowering_report_only_while_tracing() {
-    let mut m = result.unwrap(check.read(string.into_bytes(fc_source()), 1048576))
+    // `turned` copies its result in another order. `wrap_local` reads it where it lies.
+    let turned =
+        #|fn turned(x: u64, y: u64, z: u64) -> Wide {
+        #|    let w = produce(x, y, z)
+        #|    Wide(a: w.c, b: w.a, c: w.b)
+        #|}
+        #|
+    let mut m = result.unwrap(check.read(string.into_bytes("\(fc_source())\(turned)"), 1048576))
     let Ok(take c) = check.check(mut m) else {
         fail("forwarding example refused")
     }
     for trace in [false, true] {
         let mut p = lower.program(m, c)
         p.forward = lower.ForwardControl(trace: trace, isolate: [])
-        let f = wf_fn_index(m, "wrap_local")
-        let Ok(_) = lower.core(m, c, int.narrow(f), mut p) else {
-            fail("forwarding example did not lower")
-        }
-        let mut found = false
-        for d in p.decisions {
-            if d.decision_id == "forward.reload_too_short" {
-                assert(d.kind == "direct_forward" && d.pass == "forward")
-                assert(string.contains(d.evidence_json, "\"pass\":1"))
-                found = true
+        for (name, copies) in [("wrap_local", false), ("turned", true)] {
+            let start = list.len(p.decisions)
+            let Ok(_) = lower.core(m, c, int.narrow(wf_fn_index(m, name)), mut p) else {
+                fail("forwarding example did not lower")
             }
+            let mut found = false
+            for i in start .. list.len(p.decisions) {
+                found = found
+                    || p.decisions[i].kind == "direct_forward"
+                        && string.contains(p.decisions[i].evidence_json, "\"call\":")
+            }
+            assert(found == (trace && copies), name)
         }
-        assert(found == trace)
     }
 }
 
@@ -1585,5 +1592,204 @@ fn long_and_nested_text_patterns_keep_source_order() {
         let text = rn_bytes_at(mut vm, string.as_bytes(name))
         let row = rn_alloc_words(mut vm, [text, n])
         assert(rn_body(mut vm, nested, 0, [row]) == Some([want]), "\(name), \(n)")
+    }
+}
+
+// Two calls return through one temporary, each on its own path to the return.
+fn fc_shared_rewrap_source() -> String {
+    #|fn span(s: Bytes, mut p: u64, colon: bool) -> Result[(u64, u64, u64), ()] noalloc {
+    #|    if colon && p == 999999 {
+    #|        return span(s, mut p, !colon)
+    #|    }
+    #|    if p == 77 {
+    #|        return Error(())
+    #|    }
+    #|    p = int.wrapping_add(p, 1)
+    #|    Ok((p, list.len(s), if colon { 5 } else { 3 }))
+    #|}
+    #|fn open(s: Bytes, mut p: u64, d: u64) -> Result[(bool, u64, u64, u64, u64), ()] noalloc {
+    #|    let c = if p < list.len(s) { s[p] } else { s[0] }
+    #|    if c == 123 {
+    #|        if d == 64 {
+    #|            return Error(())
+    #|        }
+    #|        p = int.wrapping_add(p, 1)
+    #|        let (ks, ke, kt) = span(s, mut p, true)?
+    #|        return Ok((true, int.wrapping_add(d, 1), ks, ke, kt))
+    #|    }
+    #|    if c == 34 {
+    #|        let (ks, ke, kt) = span(s, mut p, false)?
+    #|        return Ok((false, d, ks, ke, kt))
+    #|    }
+    #|    Error(())
+    #|}
+    #|fn sum(s: Bytes, at: u64, d: u64) -> u64 {
+    #|    let mut p = at
+    #|    match open(s, mut p, d) {
+    #|        Ok((flag, d, a, b, c)) => {
+    #|            (if flag { 1000u64 } else { 0u64 }) + 100 * d + 10 * a + b + c + p
+    #|        }
+    #|        Error(()) => 7,
+    #|    }
+    #|}
+    #|fn main() -> i64 {
+    #|    let quote: Bytes = [34, 1]
+    #|    let brace: Bytes = [123, 1]
+    #|    let other: Bytes = [5, 1]
+    #|    int.narrow(
+    #|        sum(quote, 0, 4)
+    #|            + 10000 * sum(brace, 0, 4)
+    #|            + 100000000 * sum(quote, 77, 4)
+    #|            + 1000000000 * sum(brace, 76, 4)
+    #|            + 10000000000 * sum(brace, 0, 64)
+    #|            + 100000000000 * sum(other, 0, 4),
+    #|    )
+    #|}
+    #|
+}
+
+@test
+fn calls_that_share_a_temporary_each_forward_into_the_output() {
+    let (m, c, bodies, remarks) = fc_lower(fc_shared_rewrap_source(), fc_trace())
+    let open = wf_fn_index(m, "open")
+    let mut applied = 0u64
+    for r in fc_in(remarks, open) {
+        if r.outcome == lower.Applied {
+            applied += 1
+        }
+    }
+    let body = view bodies[open]
+    assert(ir.validate(body, ir.After) == Ok(()))
+    assert(applied == 2 && wf_stats(body).0 == 0, graph.print(body))
+    let got = rn_start(c, bodies)
+    // The quote gives d=4, a=1, b=2, c=3, p=1: 416. The brace gives d=5, a=2, b=2, c=5, p=2,
+    // and its flag: 1529. Every error gives 7.
+    assert(got.result == Some([777715290416]) && got.out == "" && got.leaked == 0)
+}
+
+// Two calls share s2, s1 and s0. Each case makes one of them unsafe or useless to forward.
+fn fc_shared_graph() -> String {
+    #|graph v1
+    #|values 13
+    #|addr a0 = s2
+    #|addr a1 = s2
+    #|addr a2 = s1
+    #|addr a3 = s0
+    #|addr a4 = v0 field 0
+    #|addr a5 = v0 field 1
+    #|addr a6 = v0 field 2
+    #|addr a7 = v0 field 0
+    #|addr a8 = v0 field 1
+    #|addr a9 = v0 field 2
+    #|addr a10 = s2
+    #|addr a11 = s2
+    #|addr a12 = s1
+    #|addr a13 = s1
+    #|addr a14 = v2 field 0
+    #|b0(v0, v1, v2):
+    #|  branch v1, b1, b4
+    #|b1:
+    #|  address a0
+    #|  call f0 (&a0) fail b6
+    #|  address a1
+    #|  v3 = read a1
+    #|  branch v3, b3, b2
+    #|b2:
+    #|  address a2
+    #|  v4 = read a2
+    #|  address a3
+    #|  v5 = read a3
+    #|  v6 = const 0
+    #|  address a4
+    #|  store a4, v6
+    #|  address a5
+    #|  store a5, v4
+    #|  address a6
+    #|  store a6, v5
+    #|  return
+    #|b3:
+    #|  v7 = const 1
+    #|  address a7
+    #|  store a7, v7
+    #|  address a8
+    #|  store a8, v7
+    #|  address a9
+    #|  store a9, v7
+    #|  return
+    #|b4:
+    #|  address a10
+    #|  call f0 (&a10) fail b5
+    #|  address a11
+    #|  v8 = read a11
+    #|  branch v8, b3, b7
+    #|b5:
+    #|  propagate
+    #|b6:
+    #|  propagate
+    #|b7:
+    #|  address a12
+    #|  v9 = read a12
+    #|  jump b3
+    #|
+}
+
+@test
+fn a_shared_temporary_stays_while_code_after_the_call_still_uses_it() {
+    let base = fc_shared_graph()
+    let after = "call f0 (&a0) fail b6\n"
+    for (
+        name,
+        text,
+        moves,
+    ) in [
+        ("private to the call", clone(base), true),
+        (
+            "a failure block reads it",
+            swap(
+                base,
+                "b6:\n  propagate",
+                "b6:\n  address a13\n  v10 = read a13\n  address a14\n  store a14, v10\n  propagate",
+            ),
+            false,
+        ),
+        (
+            "a store replaces a returned word",
+            swap(base, after, "\(after)  address a13\n  store a13, v2\n"),
+            false,
+        ),
+        (
+            "a pointer to it escapes",
+            swap(
+                base,
+                after, "\(after)  address a13\n  v11 = locate a13\n  address a14\n  store a14, v11\n",
+            ),
+            false,
+        ),
+    ] {
+        let mut b = rv_finish(load(text))
+        let before = clone(b)
+        let mut remarks: List[lower.ForwardRemark] = []
+        let mut notes: List[lower.DecisionNote] = []
+        let mut groups: List[(u32, u32)] = [(0, 3)]
+        assert(
+            lower.forward_choices_groups(
+                mut b,
+                0,
+                [(0, 3), (1, 3)],
+                13,
+                fc_trace(),
+                mut remarks,
+                mut notes,
+                mut groups,
+            )
+                == Ok(()),
+        )
+        assert(ir.validate(b, ir.After) == Ok(()))
+        if moves {
+            // The other call still returns through all three slots.
+            assert(wf_stats(b) == (3, 3, 4), "\(name)\n\(graph.print(b))")
+        } else {
+            assert(b == before, "\(name)\n\(graph.print(b))")
+        }
     }
 }
