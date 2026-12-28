@@ -1875,6 +1875,180 @@ fn apply_direct(
     ))
 }
 
+fn path_unshared(mut page: Page, slot: u64, path: DirectPath, lvl: u64) -> bool {
+    match page.kids[slot] {
+        HotPage(mut kid) => arc.with_unique(
+            mut kid,
+            scoped fn(mut child: Page) -> bool {
+                lvl >= int.widen(path.depth)
+                    || path_unshared(mut child, int.widen(path.slots[lvl]), path, lvl + 1)
+            },
+        )
+            == Some(true),
+        ColdPage(_) => false,
+    }
+}
+
+fn overwrite_edge(mut page: Page, slot: u64, path: DirectPath, lvl: u64, value: Bytes) -> bool {
+    let written = match page.kids[slot] {
+        HotPage(mut kid) => arc.with_unique(
+            mut kid,
+            scoped fn(mut child: Page) -> bool {
+                if lvl >= int.widen(path.depth) {
+                    page_inline.write_fixed_bytes(
+                        mut child.image.raw,
+                        int.widen(path.leaf_offset),
+                        value,
+                    )
+                } else if !overwrite_edge(
+                    mut child,
+                    int.widen(path.slots[lvl]),
+                    path,
+                    lvl + 1,
+                    value,
+                ) {
+                    return false
+                }
+                list.set_word_le(mut child.image.raw, 8, path.stamps[lvl])
+                true
+            },
+        ),
+        ColdPage(_) => None,
+    }
+    if written != Some(true) {
+        return false
+    }
+    refresh_patch_edge(mut page, slot, path.stamps[lvl])
+    true
+}
+
+// The second branch is proven unshared before the first is written, so a
+// refusal leaves both untouched.
+fn overwrite_fork(
+    mut page: Page,
+    left: u64,
+    right: u64,
+    direct: DirectPlan,
+    lvl: u64,
+    first: Bytes,
+    second: Bytes,
+) -> bool {
+    path_unshared(mut page, right, direct.second, lvl)
+        && overwrite_edge(mut page, left, direct.first, lvl, first)
+        && overwrite_edge(mut page, right, direct.second, lvl, second)
+}
+
+fn overwrite_pair_edge(
+    mut page: Page,
+    slot: u64,
+    direct: DirectPlan,
+    lvl: u64,
+    first: Bytes,
+    second: Bytes,
+) -> bool {
+    let written = match page.kids[slot] {
+        HotPage(mut kid) => arc.with_unique(
+            mut kid,
+            scoped fn(mut child: Page) -> bool {
+                let fork: u64 = int.widen(direct.fork_level)
+                if fork == int.widen(direct.first.depth) && lvl == fork {
+                    page_inline.write_fixed_bytes(
+                        mut child.image.raw,
+                        int.widen(direct.first.leaf_offset),
+                        first,
+                    )
+                    page_inline.write_fixed_bytes(
+                        mut child.image.raw,
+                        int.widen(direct.second.leaf_offset),
+                        second,
+                    )
+                } else {
+                    let left: u64 = int.widen(direct.first.slots[lvl])
+                    let done = if lvl < fork {
+                        overwrite_pair_edge(mut child, left, direct, lvl + 1, first, second)
+                    } else {
+                        let right: u64 = int.widen(direct.second.slots[lvl])
+                        overwrite_fork(mut child, left, right, direct, lvl + 1, first, second)
+                    }
+                    if !done {
+                        return false
+                    }
+                }
+                list.set_word_le(mut child.image.raw, 8, direct.first.stamps[lvl])
+                true
+            },
+        ),
+        ColdPage(_) => None,
+    }
+    if written != Some(true) {
+        return false
+    }
+    refresh_patch_edge(mut page, slot, direct.first.stamps[lvl])
+    true
+}
+
+/// Apply a stamped direct plan in one walk when no other holder shares a page
+/// it edits. Otherwise return false with every page untouched.
+pkg fn overwrite_unshared(
+    mut root: Arc[Page],
+    plan: InlinePlan,
+    first: Bytes,
+    second: Bytes,
+) -> bool {
+    let Direct(direct) = view plan.writes else {
+        return false
+    }
+    if direct.map_stamp == 0 {
+        return false
+    }
+    arc.with_unique(
+        mut root,
+        scoped fn(mut map_page: Page) -> bool {
+            let left: u64 = int.widen(direct.first.map_slot)
+            let done = if direct.count == 1u8 {
+                overwrite_edge(mut map_page, left, direct.first, 0, first)
+            } else if direct.same_collection {
+                overwrite_pair_edge(mut map_page, left, direct, 0, first, second)
+            } else {
+                let right: u64 = int.widen(direct.second.map_slot)
+                overwrite_fork(mut map_page, left, right, direct, 0, first, second)
+            }
+            if done {
+                list.set_word_le(mut map_page.image.raw, 8, direct.map_stamp)
+            }
+            done
+        },
+    )
+        == Some(true)
+}
+
+/// Pages a direct plan edits, counting shared ancestors once.
+pkg fn direct_pages(plan: InlinePlan) -> u64 noalloc {
+    let Direct(direct) = view plan.writes else {
+        return 0
+    }
+    let first: u64 = 2 + int.widen(direct.first.depth)
+    if direct.count == 1u8 {
+        return first
+    }
+    let second: u64 = 1 + int.widen(direct.second.depth)
+    if direct.same_collection {
+        first + second - 1 - int.widen(direct.fork_level)
+    } else {
+        first + second
+    }
+}
+
+/// Blank a pooled plan. A direct plan writes only its edits and first stamp.
+pkg fn clear_inline_plan(mut plan: InlinePlan) {
+    if let Direct(_) = view plan.writes {
+        plan.writes = NoWrites
+        plan.stamps[0u64] = 0
+    } else {
+        plan = inline_plan(0)
+    }
+}
+
 pkg fn apply_inline_plan(
     mut root: Arc[Page],
     plan: InlinePlan,

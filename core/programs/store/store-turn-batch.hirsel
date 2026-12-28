@@ -1017,6 +1017,207 @@ fn stage_turn_frame(mut db: Db, frame: Option[format.DraftFrame]) -> Result[(), 
     Ok(())
 }
 
+fn turn_streams_admitted(mut db: Db, mut ran: RanDraft, rows: u64) -> bool {
+    let need = match view db.turn_batch {
+        BatchActive(active) => {
+            let held = list.len(active.streams.stream_edits)
+            if held == 0u64 {
+                0u64
+            } else {
+                int.saturating_add(
+                    4096u64 + int.widen(active.stream_copy_bound),
+                    (held + rows) * 256u64,
+                )
+            }
+        },
+        BatchIdle(_) => return false,
+    }
+    if need != 0u64
+        && result.is_err(
+            bound bytes need {
+                ()
+            },
+        ) {
+        return false
+    }
+    if rows == 0u64 {
+        return true
+    }
+    if result.is_err(prepare_stream_cache_commit(mut db, mut ran)) {
+        return false
+    }
+    if let BatchActive(mut active) = db.turn_batch {
+        return result.is_ok(reserve_turn_stream_edits(mut active.streams, rows))
+    }
+    false
+}
+
+// The frame bytes this draft adds to the staged group. None sends the draft to
+// `admit_draft_for_commit`, which alone refuses or settles a commit.
+fn turn_frame_admitted(db: Db, ran: RanDraft) -> Option[u64] {
+    let DiskDb(state) = view db.mode else {
+        return if option.is_none(ran.draft.frame) {
+            Some(0u64)
+        } else {
+            None
+        }
+    }
+    let Some(InGroup(size)) = view ran.draft.frame else {
+        return None
+    }
+    if !dir_batch_staging_active(db) {
+        return None
+    }
+    let staged = dir_batch_staged_bytes(db)
+    let queue = queue_accounting(state)
+    let limit = txn.available_journal(state.options.journal_limit, db.call_streams.keyed_credit)
+    if queue.inflight + staged > db.limits.frame - size
+        || option.is_some(txn.journal_refusal(queue.uncovered + staged, size, limit)) {
+        return None
+    }
+    Some(size)
+}
+
+type TurnCommit {
+    ticket: Ticket,
+    window_slot: Option[u64]
+}
+
+// Commits same-width overwrites in one page walk when no snapshot shares an
+// edited page. None leaves the head, the pages and the draft's rows as they were.
+fn commit_unshared_in_turn(mut db: Db, mut ran: RanDraft) -> Option[TurnCommit] {
+    if !turn_batch_active(db)
+        || option.is_some(ran.draft.tiered)
+        || option.is_some(ran.draft.keyed)
+        || option.is_some(ran.draft.freed)
+        || has_lazy_checkpoint(db)
+        || over_bound(db, ran) {
+        return None
+    }
+    let size = turn_frame_admitted(db, ran)?
+    let stream_rows = pages.data_row_count(ran.draft.stream_ops)
+    let deferred = txn.streams_deferred(ran.draft.pages)
+    if deferred {
+        if !turn_streams_admitted(mut db, mut ran, stream_rows) {
+            return None
+        }
+    } else if stream_rows != 0u64 {
+        return None
+    }
+    let InlineRan(plan) = view ran.draft.pages else {
+        return None
+    }
+    if !pages.edit_inline_collection(
+        mut db.holders,
+        0u64,
+        scoped fn(mut tree: pages.PageTree) -> bool {
+            txn.overwrite_unshared(mut tree, plan.data, ran.draft.ops, ran.draft.order)
+        },
+    ) {
+        return None
+    }
+    if prof.enabled() {
+        prof_turn_overwrite(db, ran, page_layout.direct_pages(plan.data), stream_rows)
+    }
+    let window_slot = match view ran.draft.window_commit {
+        Some(wc) => Some(wc.slot),
+        None => None,
+    }
+    if stream_rows != 0u64 {
+        let wc = replace(mut ran.draft.window_commit, None)
+        apply_stream_cache_commit(
+            mut db,
+            take wc,
+            ran.draft.stream_ops,
+            mut ran.draft.stream_callers,
+        )
+        if let BatchActive(mut active) = db.turn_batch {
+            coalesce_turn_stream_edits(mut active.streams, mut ran.draft.stream_ops)
+        }
+    }
+    db.accounting.resident = ran.draft.live
+    pages.advance_head(mut db.holders, 0u64, ran.info.at)
+    db.accounting.changes += 1
+    if ran.draft.exact {
+        db.accounting.settled = db.accounting.changes
+    }
+    let sequence = if let DiskDb(mut state) = db.mode {
+        advance_frame_offset(mut state, size)
+        db.frame_seq += 1
+        db.frame_seq
+    } else {
+        db.accounting.changes
+    }
+    let _ = defer_turn_follower(mut db)
+    if prof.enabled() {
+        prof.link(
+            types.PROF_ENTITY_COMMIT,
+            sequence,
+            prof.ENTITY_BATCH,
+            prof.value(db.writer_scratch.serial) + 1u64,
+        )
+    }
+    let head = view pages.holder_heads(db.holders)[0u64]
+    Some(TurnCommit(
+        ticket: Ticket(
+            store: db.store,
+            open: open_token(db),
+            mark: Journal(sequence, head.id, head.head),
+        ),
+        window_slot: window_slot,
+    ))
+}
+
+fn prof_turn_overwrite(db: Db, ran: RanDraft, edited: u64, stream_rows: u64) {
+    let version = ran.info.id.version
+    let rows = pages.data_row_count(ran.draft.ops) + stream_rows
+    for edge in [prof.EDGE_BEGIN, prof.EDGE_END] {
+        prof.mark(
+            types.PROF_STAGE_STORE_ADMIT,
+            edge,
+            types.PROF_ENTITY_COMMIT,
+            version,
+            rows,
+            ran.draft.live,
+            if edge == prof.EDGE_BEGIN {
+                prof.REASON_NONE
+            } else {
+                prof.REASON_COMMIT
+            },
+        )
+    }
+    types.prof_inline_reservation(version, edited, 0u64, 0u64)
+}
+
+fn stamp_window_reply(mut db: Db, ticket: Ticket, window_slot: Option[u64]) {
+    let Some(index) = window_slot else {
+        return
+    }
+    let Journal(sequence, 0, version) = ticket.mark else {
+        fail("store: ordered commit missing journal mark")
+    }
+    if let Some(mut live) = db.call_streams.slots[index] {
+        txn.stamp_last_reply(mut live.entry_charges, sequence, version)
+    }
+}
+
+fn ordered_turn_committed(
+    db: Db,
+    ticket: Ticket,
+    take value: Result[Bytes, ServeReply],
+) -> TurnOrderedResult {
+    let version = main_commit_version(db)
+    match take value {
+        Ok(take output) => TurnCommitted(Receipt(ticket: ticket, reply: take output), version),
+        Error(
+            KeptReply(take output),
+        ) => TurnKept(Receipt(ticket: ticket, reply: take output), version),
+        Error(
+            store.StoreFailure(..) | store.BodyStop(..),
+        ) => fail("store: staged ordered reply was lost"),
+    }
+}
+
 fn finish_ordered_in_turn_inner(
     mut db: Db,
     take accepted: Ran[Bytes, ServeReply],
@@ -1032,6 +1233,14 @@ fn finish_ordered_in_turn_inner(
             return Ok(TurnCommitted(Receipt(ticket: ticket, reply: take reply), version))
         },
         RanCommit(take v, take d) => (take v, take d),
+    }
+    if let Some(committed) = commit_unshared_in_turn(mut db, mut draft) {
+        let frame = replace(mut draft.draft.frame, None)
+        recycle_ran_draft(mut db, take draft)
+        stamp_window_reply(mut db, committed.ticket, committed.window_slot)
+        remember_inline_turn(mut db, true)
+        serve_after(stage_turn_frame(mut db, frame))?
+        return Ok(ordered_turn_committed(db, committed.ticket, take value))
     }
     let mut reserves = empty_inline_reserves()
     let mut publication = NoSnapshot
@@ -1067,32 +1276,10 @@ fn finish_ordered_in_turn_inner(
                 take room,
             )
             recycle_ran_draft(mut db, take draft)
-            if let Some(index) = committed.window_slot {
-                let Journal(sequence, 0, version) = committed.ticket.mark else {
-                    fail("store: ordered commit missing journal mark")
-                }
-                if let Some(mut live) = db.call_streams.slots[index] {
-                    txn.stamp_last_reply(mut live.entry_charges, sequence, version)
-                }
-            }
+            stamp_window_reply(mut db, committed.ticket, committed.window_slot)
             remember_inline_turn(mut db, committed.inline_pages)
             serve_after(deliver_commit_handoff(mut db, take pending, HandoffTurnBatch))?
-            let version = main_commit_version(db)
-            match take value {
-                Ok(
-                    take output,
-                ) => Ok(TurnCommitted(
-                    Receipt(ticket: committed.ticket, reply: take output),
-                    version,
-                )),
-                Error(
-                    KeptReply(take output),
-                ) => Ok(TurnKept(Receipt(ticket: committed.ticket, reply: take output), version)),
-                Ok(..)
-                    | Error(
-                        store.KeptReply(..) | store.StoreFailure(..) | store.BodyStop(..),
-                    ) => fail("store: staged ordered reply was lost"),
-            }
+            Ok(ordered_turn_committed(db, committed.ticket, take value))
         },
     }
 }
@@ -1440,6 +1627,15 @@ fn finish_draft_in_turn[R, A](
     take accepted: RanDraft,
 ) -> Result[Outcome[R, A], Error] waits {
     let mut draft = take accepted
+    if let Some(committed) = commit_unshared_in_turn(mut db, mut draft) {
+        let frame = replace(mut draft.draft.frame, None)
+        let info = draft.info
+        let reads = replace(mut draft.reads, None)
+        recycle_ran_draft(mut db, take draft)
+        remember_inline_turn(mut db, true)
+        stage_turn_frame(mut db, frame)?
+        return Ok(committed_outcome(take value, committed.ticket, info, take reads))
+    }
     let mut reserves = empty_inline_reserves()
     let mut publication = NoSnapshot
     match admit_draft_for_commit(mut db, 0u64, mut draft, mut reserves, mut publication) {
