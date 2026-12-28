@@ -1741,8 +1741,10 @@ The build and SDK commands use the same checked exports, including the package's
 `compute_exports` when no `--entry` options are given, state type, codecs and
 fixed memory profile. The generator publishes the directory after
 all files have been produced. The directory contains `compute.wasm`, `index.js`,
-`codec.js`, `index.d.ts`, `codec.d.ts` and `modules.json`. A package
-with a directional grant open also includes `packet.js`. For freestanding Wasm
+`codec.js`, `index.d.ts`, `codec.d.ts`, `artifact.js`, `artifact.d.ts` and
+`modules.json`. The separate `artifact.js` exports `digest`, the lowercase
+SHA-256 hex string of this exact `compute.wasm`. A package with a directional
+grant open also includes `packet.js`. For freestanding Wasm
 exports, `--package NAME` also emits `package.json` with the package name and ES
 module exports. The compiler generates the entry-specific companion from the
 module descriptor and uses the shared SEM-10 JavaScript codec.
@@ -1750,18 +1752,43 @@ TypeScript signatures label arguments with their source names in call order.
 Names reserved by TypeScript or the generated `limits` argument gain a `$`
 prefix. Unnamed arguments use `$arg` followed by their zero-based position.
 
-`load(source)` accepts a byte array, array buffer or successful Response and
-returns a promise for one binding. A Response is compiled with
-`WebAssembly.compileStreaming`, so it must be served as `application/wasm`;
-bytes are compiled with `WebAssembly.compile`. It verifies the complete
-module's SHA-256 digest and the canonical JSON descriptor digest before
-instantiation. The
-`hirsel.compute.v2` custom section maps each dense entry ID to its path, code
+One binding loads any approved revision of its interface. For two revisions of
+one interface, `index.js`, `codec.js` and `codec.d.ts` are byte-identical.
+`index.d.ts` can differ only in argument labels, taken from the source that
+generated that binding. Parameters are positional.
+
+`load(source, {digest, crypto})` returns a promise for one binding. The caller
+must supply the approved SHA-256 digest as 64 lowercase hex digits. When
+shipping the binding and module together, the caller can import `digest` from
+`./artifact.js`. Otherwise the caller supplies the approved digest for the
+chosen revision. The binding never takes that digest from the Wasm module.
+
+The source is a byte array, array buffer or successful Response. The loader
+takes a snapshot, compares its SHA-256 with `digest`, then compiles those same
+bytes with `WebAssembly.compile`. It refuses imports and requires exactly one
+`hirsel.compute.v2` section. It compares the interface digest computed from
+that section with the digest in the binding and checks the exact
+[ABI v2](#compute-call-abi-v2) exports, including function signatures and fixed
+memory limits. Only then does it instantiate. Each refusal identifies the
+failed check and runs no module code.
+
+The interface digest is SHA-256 of RFC 8785 canonical JSON. The object contains
+`abi`, `cleanupBytes`, `entries`, `mapKey`, `maxBytes`, `maxDepth`, `maxNodes`,
+`maxSteps`, `memoryPages`, `stackBytes`, `state` and `wireBytes`. Here `state`
+is a boolean indicating whether the module has a state type. Each entry keeps
+`argumentsFingerprint`, `id`, `packetGrants`, `parameters`, `path`, `result`,
+`resultFingerprint` and `role`, in entry order. Schemas include record field
+and variant names. Code revisions, argument labels, private definitions and
+source sites do not enter the digest.
+
+The `hirsel.compute.v2` custom section maps each dense entry ID to its path, code
 revision, role, parameter and result schemas, SEM-10 storage and schema fingerprints.
 It records the physical profile and wire and traversal limits. The
 `definitions` array stores qualified definition paths. A nonzero diagnostic
 site ID indexes `sites` starting at one. Each site gives the zero-based
-definition index and its source byte offset. The descriptor's `state` field
+definition index and its source byte offset. For a nonzero site, a failure
+cause gets its `definition` and `offset` from the verified module's tables.
+The descriptor's `state` field
 holds the qualified path of the artifact's state type, or `null` for an
 artifact with none. Each entry's `role` is `call`, `open`, `step` or `view`
 ([export roles](cli.md#compute-export-roles)). The state never crosses the
@@ -1772,18 +1799,13 @@ returns the SEM-10 encoding of a `Result[(), E]`.
 A directional grant open has `packetGrants: true`. Its `parameters` omit the two
 host-supplied secrets.
 
-`load` checks the exact
-[compute call ABI v2](#compute-call-abi-v2) exports for the descriptor. It refuses a module with an import and a
-module with no `hirsel.compute.v2` section or more than one. An artifact of
-any other compute ABI is refused in the same way, with no conversion.
-
 An artifact that reaches Map hashing
 sets `mapKey`. Before each call entry of that artifact, and before each open,
 the binding obtains a fresh 128-bit key from Web Crypto and supplies it to
 `hc_begin`. A step or view supplies zero and runs under its machine's key. The key is
 engine state and affects neither the result nor the language's byte or step
 accounting. An embedder can pass its own Web Crypto provider to
-`load(source, {crypto})`.
+`load(source, {digest, crypto})`. Without `crypto` it uses `globalThis.crypto`.
 
 `binding.call.modules.<module>.entries.<name>(...arguments, {bytes, steps})` accepts unsigned
 64-bit budgets as bigint. It takes a bounded snapshot of the arguments and
@@ -1876,7 +1898,8 @@ the same call succeeds on a later task once the background instance is ready.
 
 ```ts
 import {load} from './index.js';
-const compute = await load(fetch('/compute.wasm'));          // compiles once
+import {digest} from './artifact.js';
+const compute = await load(await fetch('/compute.wasm'), {digest});
 
 const opened = compute.open.modules.doc.entries.restore(image, limits);      // Outcome<Result<Machine, Corrupt>>
 const doc = opened.value.value;

@@ -4,13 +4,15 @@ import {PerformanceObserver, performance} from 'node:perf_hooks';
 import v8 from 'node:v8';
 import vm from 'node:vm';
 import {load} from './reservation-sdk/index.js';
+import {digest} from './reservation-sdk/artifact.js';
 import {load as loadOracle} from './reservation-oracle/index.js';
+import {digest as oracleDigest} from './reservation-oracle/artifact.js';
 import {makeCodec} from './reservation-sdk/codec.js';
 const wasm = await readFile(new URL('./reservation.wasm', import.meta.url));
 const module = new WebAssembly.Module(wasm);
 assert.deepEqual(WebAssembly.Module.imports(module), []);
-const binding = await load(wasm);
-const oracle = await loadOracle(await readFile(new URL('./reservation-oracle/compute.wasm', import.meta.url)));
+const binding = await load(wasm, {digest});
+const oracle = await loadOracle(await readFile(new URL('./reservation-oracle/compute.wasm', import.meta.url)), {digest: oracleDigest});
 const limits = {bytes: 1_000_000n, steps: 10_000_000n};
 const octets = text => new TextEncoder().encode(text);
 const terms = {

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {load} from './argon2-sdk/index.js';
+import {digest} from './argon2-sdk/artifact.js';
 const guests = [];
 const {instantiate} = WebAssembly;
 WebAssembly.instantiate = async (...args) => {
@@ -8,7 +9,7 @@ WebAssembly.instantiate = async (...args) => {
     guests.push(made);
     return made;
 };
-const binding = await load(await readFile(new URL('./argon2.wasm', import.meta.url)));
+const binding = await load(await readFile(new URL('./argon2.wasm', import.meta.url)), {digest});
 const {tags, squeezed} = binding.call.modules.argon.entries;
 const KIB = 1024n, ample = {bytes: 1n << 40n, steps: 1n << 40n};
 const text = s => new TextEncoder().encode(s), of = (n, byte) => new Uint8Array(n).fill(byte);

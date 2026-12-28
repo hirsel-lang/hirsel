@@ -2,12 +2,13 @@ import assert from 'node:assert/strict';
 import {webcrypto} from 'node:crypto';
 import {readFile, writeFile} from 'node:fs/promises';
 import {load} from './wide-sdk/index.js';
+import {digest} from './wide-sdk/artifact.js';
 const wasm = await readFile(new URL('./wide-sdk/compute.wasm', import.meta.url));
 const {descriptor} = JSON.parse(new TextDecoder().decode(
     WebAssembly.Module.customSections(new WebAssembly.Module(wasm), 'hirsel.compute.v2')[0]));
 assert.equal(descriptor.wireBytes, 4194304);
 assert.equal(descriptor.maxNodes, 4194304);
-const binding = await load(wasm, {crypto: webcrypto});
+const binding = await load(wasm, {digest, crypto: webcrypto});
 const limits = {bytes: 8_000_000n, steps: 10_000_000n};
 const payload = new Uint8Array(1_500_000);
 for (let i = 0; i < payload.length; i++) payload[i] = (i * 31 + 7) & 0xff;

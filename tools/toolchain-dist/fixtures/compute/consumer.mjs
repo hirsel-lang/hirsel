@@ -1,13 +1,20 @@
 import assert from 'node:assert/strict';
-import {webcrypto} from 'node:crypto';
+import {createHash, webcrypto} from 'node:crypto';
 import {readFile, writeFile} from 'node:fs/promises';
 import {load} from './sdk/index.js';
 import {makeCodec} from './sdk/codec.js';
-import {load as renamed} from './renamed/index.js';
+import {digest} from './sdk/artifact.js';
+import {digest as renamedDigest} from './renamed/artifact.js';
+import {digest as nextDigest} from './next/artifact.js';
+import {digest as mapDigest} from './map-free/artifact.js';
 import {load as mapFree} from './map-free/index.js';
 const bytes = await readFile(new URL('./sdk/compute.wasm', import.meta.url));
 const changed = await readFile(new URL('./renamed/compute.wasm', import.meta.url));
-const binding = await load(bytes, {crypto: webcrypto}), other = await renamed(changed, {crypto: webcrypto});
+const supplied = Uint8Array.from(bytes);
+const loading = load(supplied, {digest, crypto: webcrypto});
+supplied.fill(0);
+const binding = await loading;
+const other = await load(changed, {digest: renamedDigest, crypto: webcrypto});
 const descriptor = bytes => JSON.parse(new TextDecoder().decode(
     WebAssembly.Module.customSections(new WebAssembly.Module(bytes), 'hirsel.compute.v2')[0])).descriptor;
 const limits = {bytes: 1_000_000n, steps: 10_000_000n};
@@ -16,6 +23,62 @@ assert.equal(descriptor(withoutMap).mapKey, false);
 assert.equal(descriptor(bytes).mapKey, true);
 assert.equal(descriptor(bytes).wireBytes, 1048576);
 assert.equal(descriptor(bytes).maxNodes, 1048576);
+const sha = data => createHash('sha256').update(data).digest('hex');
+const nextBytes = await readFile(new URL('./next/compute.wasm', import.meta.url));
+assert.equal(digest, sha(bytes));
+assert.equal(nextDigest, sha(nextBytes));
+assert.notEqual(digest, nextDigest);
+const next = await load(new Response(nextBytes), {digest: nextDigest, crypto: webcrypto});
+for (const [sdk, binary, answer, helper] of [[binding, bytes, 41, 'first'], [next, nextBytes, 42, 'second']]) {
+    const {leaf, ratio} = sdk.call.modules.labels.modules.apply.entries;
+    assert.deepEqual(leaf(limits), {tag: 'Returned', value: answer});
+    const {causes: [cause]} = ratio(0, limits);
+    assert.equal(cause.kind, 'Division');
+    assert.equal(cause.definition, 'app.example/compute_dx@1/labels/apply/' + helper);
+    assert.equal(cause.offset, descriptor(binary).sites[cause.site - 1][1]);
+    const {batch} = sdk.call.modules.ledger.entries;
+    for (const [limit, kind] of [['steps', 'OutOfTime'], ['bytes', 'Capacity']]) {
+        const failed = batch([Uint8Array.of(7)], {...limits, [limit]: 0n});
+        assert.equal(failed.tag, 'Failed');
+        assert.equal(failed.causes[0].kind, kind);
+    }
+}
+const {instantiate} = WebAssembly;
+let instances = 0;
+WebAssembly.instantiate = (...args) => { instances++; return instantiate(...args); };
+try {
+    const options = {digest, crypto: webcrypto};
+    await assert.rejects(load(bytes), /compute digest required/);
+    const flipped = Buffer.from(bytes);
+    flipped[0] ^= 1;
+    await assert.rejects(load(flipped, options), /artifact digest mismatch/);
+    await assert.rejects(load(nextBytes, options), /artifact digest mismatch/);
+    for (const name of ['result-type', 'entry-path', 'wire-limit', 'map-free']) {
+        const {digest} = await import('./' + name + '/artifact.js');
+        const binary = await readFile(new URL('./' + name + '/compute.wasm', import.meta.url));
+        assert.equal(digest, sha(binary));
+        await assert.rejects(load(binary, {digest, crypto: webcrypto}), /interface digest mismatch/);
+    }
+    const empty = bytes.subarray(0, 8);
+    const imported = Buffer.concat([empty, Buffer.from([2,8,1,1,109,1,110,2,0,1])]);
+    const repeated = Buffer.concat([bytes, Buffer.from('\x00\x12\x11hirsel.compute.v2')]);
+    const wrongExport = Buffer.from(bytes);
+    wrongExport.write('hc_bad', bytes.indexOf('hc_run'));
+    const wrongSignature = Buffer.from(bytes);
+    const index = name => bytes.indexOf(name) + name.length + 1;
+    const at = index('hc_control'), end = index('hc_detail');
+    // Exchange export indices without changing either function's body.
+    assert.ok(bytes[at] < 128 && bytes[end] < 128);
+    [wrongSignature[at], wrongSignature[end]] = [bytes[end], bytes[at]];
+    for (const [binary, reason] of [[imported, /imports forbidden/], [empty, /missing compute descriptor/],
+        [repeated, /repeated compute descriptor/], [wrongExport, /invalid compute ABI exports/],
+        [wrongSignature, /invalid compute ABI exports/]]) {
+        await assert.rejects(load(binary, {digest: sha(binary), crypto: webcrypto}), reason);
+    }
+    assert.equal(instances, 0);
+} finally {
+    WebAssembly.instantiate = instantiate;
+}
 let keyDraws = 0;
 const crypto = {
     subtle: webcrypto.subtle,
@@ -24,8 +87,8 @@ const crypto = {
         return webcrypto.getRandomValues(key);
     },
 };
-const keyless = await mapFree(withoutMap, {crypto});
-const keyed = await load(bytes, {crypto});
+const keyless = await mapFree(withoutMap, {digest: mapDigest, crypto});
+const keyed = await load(bytes, {digest, crypto});
 const revision = new Uint8Array(8);
 for (let i = 0; i < 2; i++) {
     assert.equal(keyless.rawInto.modules.ledger.entries.map_revision(revision, new Uint8Array(0), limits), 8);
@@ -118,3 +181,4 @@ const declarations = await readFile(new URL('./sdk/index.d.ts', import.meta.url)
 assert.match(declarations, /\[shard: Arg\d+_0, debit: Arg\d+_1, credit: Arg\d+_2, \$limits: Arg\d+_3, \$class: Arg\d+_4, limits: Limits\]/);
 const renamedDeclarations = await readFile(new URL('./renamed/index.d.ts', import.meta.url), 'utf8');
 assert.match(renamedDeclarations, /lane_: Arg/);
+console.log('Compute binding returned 41 and 42. Argument renaming, revision sites, caps and pre-instantiation refusals passed.');

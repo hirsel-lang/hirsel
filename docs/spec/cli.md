@@ -1407,7 +1407,10 @@ takes stateless scalar call exports (immutable `u64` parameters and a `u64`
 result) only, and a package that names a state type is refused there with
 `a native compute library does not support stateful exports`.
 `hirsel sdk ts` builds the same Wasm32 module and writes its
-[TypeScript bindings](sdk.md#freestanding-compute-bindings).
+[TypeScript bindings](sdk.md#freestanding-compute-bindings). The bindings
+accept any revision of that interface when the caller provides its exact
+SHA-256 digest. The generated `artifact.js` exports the digest of the module
+written alongside it.
 `sdk swift --product compute` refuses to generate Compute bindings.
 
 With a Wasm32 build, `--json` writes a size report to standard output. The

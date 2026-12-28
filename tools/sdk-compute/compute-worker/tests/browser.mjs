@@ -18,7 +18,8 @@ if (typeof document === 'undefined') {
 
 async function runWorker(id) {
     const {load} = await import('/sdk/index.js');
-    const binding = await load(await fetch('/sdk/compute.wasm'));
+    const {digest} = await import('/sdk/artifact.js');
+    const binding = await load(await fetch('/sdk/compute.wasm'), {digest});
     const limits = {bytes: 4n * 1024n * 1024n, steps: 100000n};
     const epochs = {worker: clockEpoch(id), unrelated: clockEpoch(id + '-other')};
     const entropy = [];
@@ -153,8 +154,9 @@ async function runWorker(id) {
 // Chrome refuses a synchronous instance of a module over 8 MB on the main
 // thread, so the binding must make its instances asynchronously.
 async function runLarge() {
-    const {load} = await import('/large/index.js');
-    const binding = await load(await fetch('/large/compute.wasm'));
+    const {load} = await import('/sdk/index.js');
+    const {digest} = await import('/large/artifact.js');
+    const binding = await load(await fetch('/large/compute.wasm'), {digest});
     const limits = {bytes: 4n * 1024n * 1024n, steps: 100000n};
     const start = () => binding.open.modules.session.entries.start(crypto.getRandomValues(new Uint8Array(16)), limits);
     const machine = value(start());

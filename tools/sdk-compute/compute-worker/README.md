@@ -1,7 +1,8 @@
 # Browser compute worker
 
 Serve `index.mjs` as an app asset. Import the app's generated compute SDK
-`index.js` in the dedicated worker and await its digest-checked `load` before
+`index.js` in the dedicated worker and await `load(source, {digest})` with the approved
+SHA-256 hex string before
 calling `openComputeWorker`. Pass a synchronous `open(time, entropy)` that calls
 the selected typed open entry with explicit `bigint` limits. The worker takes
 ownership of the returned machine. When an entry returns a domain `Result`,
@@ -54,7 +55,7 @@ if shutdown throws. A later `receive()` reports `closed`.
 ## Run the Chrome law
 
 Set `sdk` to an SDK generated from `tests/fixture` with stateful Compute support.
-It must contain `index.js`, `codec.js` and `compute.wasm`. The current standalone
+It must contain `index.js`, `codec.js`, `artifact.js` and `compute.wasm`. The current standalone
 compiler cannot generate this stateful SDK. A scalar SDK cannot exercise the worker.
 
 From the repository root, use the matching sandboxed Chrome for Testing pair.
