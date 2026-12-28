@@ -41,8 +41,8 @@ cd "$INSTALL"
 bin/hirsel-perf '--hirsel-exec=exec.policy git,systemctl,ssh,boat,tar,compiler-cycle,toolchain,elf-census,store-stage,rustc,make,pick-box' mine
 ```
 
-The `pick-box` profile runs `tools/pick-box` with `--drain-reserve BOX MINUTES OWNER`
-or `--release BOX`. Its image is `/usr/bin/bash`, and its `data` directory is the
+The `pick-box` profile runs `tools/pick-box --drain-reserve BOX MINUTES OWNER`
+or `tools/pick-box --release BOX`. Its image is `/usr/bin/bash`, and its `data` directory is the
 `/path/to/briefs` of the build.
 
 The command admits the canonical portfolio from `tools/perf/mine/portfolio.hdata`,
@@ -163,7 +163,7 @@ evidence builds separately from clean warm no-ops.
 share, or its instruction share when no cycles were counted. The leverage sums, over the
 apps a vein is in, its cycle share there times `max(0, 1 - 1 / ratio)`, where `ratio` is how
 far Hirsel is behind that app's external peer. A run against the base kit is a regression
-check and never counts as a peer. A sweep compares two kits only when `--kit` and `--base` name
+check and never counts as a peer. A sweep compares two kits only when `--kit`<!-- doc-ref: external --> and `--base` name
 different paths. Otherwise each classic row runs beside its external peer. The peer of `compiler`
 is the `rustc` or `cc` build of `speedtest` that Hirsel is furthest behind.
 
