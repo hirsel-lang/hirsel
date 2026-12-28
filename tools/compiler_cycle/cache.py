@@ -628,6 +628,9 @@ def stage_shell_kit(dest: Path, *, root: Path = ROOT, seed: Path, reuse: Path | 
     again, whose compiler must then link the same shells once more."""
     if unlisted := _unlisted_inputs(root):
         raise Refused(f"kit-inputs.json lacks what the kit is staged from: {', '.join(unlisted)}")
+    # runtime/tests/Makefile needs them, but only once the compiler is built.
+    if missing := [tool for tool in ("make", "cc") if shutil.which(tool) is None]:
+        raise Refused(f"staging a kit needs {' and '.join(missing)} on PATH")
     remote = {} if remote_client is None else {"remote_client": remote_client}
     cli = dest / "hirsel"
     guess = None

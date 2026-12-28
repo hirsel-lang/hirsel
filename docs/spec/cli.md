@@ -2763,8 +2763,8 @@ own `Secret` grants name. A variable that is unset, or whose name starts `HIRSEL
 ends the program with its ordinary refusal of that source.
 
 `Exec=host` is a `--grant` for `hirsel build` alone ([EXEC-10](exec.md#exec-10-a-host-command-runs-a-program-the-user-chose)).
-`run`, `dev`, `test` and `deploy` refuse it. `run` starts a program that declares `HostExec` only
-once its operator [allowed that run](#approving-what-an-app-asks-for).
+`run`, `dev`, `test` and `deploy` refuse it. `run` starts a program that declares `HostExec`
+without it, and asks first only [with `--review`](#approving-what-an-app-asks-for).
 A `Disclose` rule ([SECRET-7](secret.md#secret-7-plaintext-delivery)) is no `--grant`: the
 manifest alone declares it, and every command refuses a typed one by name.
 
