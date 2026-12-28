@@ -481,9 +481,8 @@ the empty reliable-reset parameter (QUIC-5). A nonempty value gives `TRANSPORT_P
 Use `read_cid_settings` and `bind_cids` to configure the endpoint at open.
 [`place.quic.cid_len`](https://github.com/hirsel-lang/quic/blob/e6d37e8668e9e0b5617c3eb643ddbfdb1c4499b2/admission.hirsel#L5) selects the length of
 its local CIDs. Octets 1 and 2 hold the big-endian NET-16 routing member. Each member
-owns its connections in its own unit. The endpoint uses neither encrypted load-balancer
-CIDs nor multipath. The client's
-first Initial uses a separately drawn eight-byte destination CID (RFC 9000 §7.2).
+owns its connections in its own unit. The endpoint never encrypts CIDs for a load
+balancer. The client's first Initial uses a separately drawn eight-byte destination CID (RFC 9000 §7.2).
 [`place.quic.active_cids`](https://github.com/hirsel-lang/quic/blob/e6d37e8668e9e0b5617c3eb643ddbfdb1c4499b2/connection.hirsel#L351) sets both the
 advertised limit and the local issuance target. Each end issues up to the smaller of
 its target and the peer's limit after handshake confirmation. The closed retirement
@@ -538,8 +537,16 @@ state and the base MTU, and stays where it is if no answer comes in time. The se
 validates the client's address from the second socket as well. It moves after that answer and
 a non-probing packet that the client sent to the second address.
 
+Multipath (draft-ietf-quic-multipath) is off by default. [`set_multipath`](https://github.com/hirsel-lang/quic/blob/e6d37e8668e9e0b5617c3eb643ddbfdb1c4499b2/paths.hirsel#L1609)
+offers it on later connections with at most `max_paths` open paths, path 0 included. A
+connection uses it only when the peer offers it too. Each path has its own CIDs, so the call
+refuses with `CidSetting(ActiveCids)` when `active_cids` is above eight, and with `Config`
+above 256 paths. Only the client opens paths, after the handshake is confirmed.
+`open_path` returns `Path(NoConnectionId)` until the peer has sent a CID for the path and
+acknowledged one of the client's. A path carries stream data only after PATH_RESPONSE.
+
 A Retry token encodes `type ‖ salt ‖ sealed`, with type octet `0x01` and a fresh
-16-byte salt from `Random`. An Initial with any other token type counts as tokenless.
+16-byte salt from `Random`. An address token has type `0x03`. An Initial with any other type counts as tokenless.
 The server derives a 32-byte key with HKDF-SHA256 from `token_key`, the salt and
 `"hirsel quic token" ‖ type`. It seals the original DCID followed by the issue time
 with ChaCha20-Poly1305 and a zero nonce. The AAD is `type ‖ salt ‖ address ‖ Retry SCID`.
@@ -552,8 +559,18 @@ it opens. Use `read_retry_settings` and `bind_retry` to configure them through a
 typed `quic.RetrySettings` document. Members that validate the same tokens use
 the same lifetime and token key.
 
-The server never sends NEW_TOKEN. A client accepts a valid NEW_TOKEN frame, acknowledges
-the packet carrying it and discards the token (RFC 9000 §§8.1.3 and 19.7).
+Address tokens let a returning client skip Retry (RFC 9000 §8.1.3). They are off by
+default. [`set_address_token_life`](https://github.com/hirsel-lang/quic/blob/e6d37e8668e9e0b5617c3eb643ddbfdb1c4499b2/endpoint.hirsel#L1015) turns them on with a lifetime,
+and zero refuses with `Config`. The server then sends one NEW_TOKEN after each handshake.
+It is sealed like a Retry token but holds only the issue time, and its AAD is
+`type ‖ salt ‖ IP`, so the client may return from another port. The server accepts it from
+that IP for the lifetime and does not track reuse. An invalid or expired one counts as
+tokenless. Members sharing `token_key` must also share a time origin.
+
+The client keeps the newest token for its server address and name. `take_address_token`
+returns it and `connect_with_address_token` presents it. The call refuses a token issued for
+another address or name. A server that receives NEW_TOKEN closes with `PROTOCOL_VIOLATION`
+(§19.7).
 
 For a tokenless Initial eligible for Retry under QUIC-2, `Always` sends Retry,
 `Never` skips it and `Above(n)` sends it while at least `n` handshakes are in progress.
