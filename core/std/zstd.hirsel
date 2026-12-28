@@ -46,8 +46,9 @@ pub opaque type Dictionary {
     state: DictionaryState
 }
 
+// Huffman weights, or normalized FSE counts plus one: 0 is a count of -1, 1 an absent symbol.
 pkg type Weights {
-    values: Inline[u64, 256],
+    values: Inline[u16, 256],
     len: u64
 }
 
@@ -56,7 +57,7 @@ pkg fn empty_weights() -> Weights noalloc {
 }
 
 fn weight_push(mut weights: Weights, n: u64) noalloc {
-    weights.values[weights.len] = n
+    weights.values[weights.len] = int.truncate(n)
     weights.len += 1
 }
 
@@ -121,24 +122,21 @@ fn section(data: Bytes, mut c: Cursor, n: u64) -> Result[u64, ZstdError] noalloc
     Ok(start)
 }
 
-// Forward normalized-count headers use a low-aligned 64-bit reservoir.
-fn forward(data: Bytes, mut b: Bits, n: u64) -> Result[u64, ZstdError] noalloc {
-    if n > list.len(data) * 8 - b.pos {
-        return Error(Truncated())
+// The bits of data from bit `at` up, at least 57 of them, zero past the end.
+fn bits_from(data: Bytes, at: u64) -> u64 noalloc {
+    let byte = at >> 3
+    let have = int.wrapping_sub(list.len(data), byte)
+    if have >= 8 {
+        let w: u64 = list.word_le(data, byte)
+        return w >> (at & 7)
     }
-    if b.valid < n {
-        while b.valid <= 56 && b.loaded < list.len(data) {
-            let byte: u64 = int.widen(data[b.loaded])
-            b.buffer = b.buffer | (byte << b.valid)
-            b.loaded += 1
-            b.valid += 8
-        }
+    let mut w = 0u64
+    let mut i = have
+    while i != 0 {
+        i = int.wrapping_sub(i, 1)
+        w = (w << 8) | int.widen(data[int.wrapping_add(byte, i)])
     }
-    let value = b.buffer & ((1u64 << n) - 1)
-    b.buffer = b.buffer >> n
-    b.valid -= n
-    b.pos += n
-    Ok(value)
+    w >> (at & 7)
 }
 
 fn reverse(data: Bytes) -> Result[Reverse, ZstdError] noalloc {
@@ -216,6 +214,94 @@ fn fse_value(which: u64, sym: u64) -> u64 noalloc {
     }
 }
 
+// The symbols of a table by spread order, one count after another, eight at a time.
+type Spread {
+    laid: Inline[u8, 528],
+    // Table position p holds the symbol at (p * back) mod size.
+    back: u64
+}
+
+// Adapted from ZSTD_buildFSETable_body in Zstandard's
+// lib/decompress/zstd_decompress_block.c: laying the symbols down in order and
+// then spreading them has no loop whose length depends on a count.
+fn spread_symbols(
+    values: View[Weights],
+    accuracy: u64,
+    mut next: Inline[u16, 256],
+    low_state: u64,
+    mut s: Spread,
+) -> Result[(), ZstdError] noalloc {
+    let size = 1u64 << accuracy
+    let last = int.wrapping_sub(size, 1)
+    let count = values.len
+    let mut lows: Inline[u8, 64] = [0; 64]
+    let mut low = 0u64
+    let mut at = 0u64
+    let mut symbol = 0u64
+    while symbol < count {
+        let v: u64 = int.widen(values.values[symbol & 255])
+        if v == 0 {
+            lows[low & 63] = int.truncate(symbol)
+            low = int.wrapping_add(low, 1)
+            next[symbol & 255] = int.truncate(low_state)
+        } else {
+            let states = int.wrapping_sub(v, 1)
+            next[
+                symbol & 255
+            ] = int.truncate(int.wrapping_add(int.wrapping_sub(low_state, 1), states))
+            if states > int.wrapping_sub(size, at) {
+                return Error(Corrupt())
+            }
+            let eight = int.wrapping_mul(symbol, 0x0101010101010101u64)
+            inline.set_word_le(mut s.laid, at, eight)
+            let mut i = 8u64
+            while i < states {
+                inline.set_word_le(mut s.laid, int.wrapping_add(at, i), eight)
+                i = int.wrapping_add(i, 8)
+            }
+            at = int.wrapping_add(at, states)
+        }
+        symbol = int.wrapping_add(symbol, 1)
+    }
+    if int.wrapping_add(at, low) != size {
+        return Error(Corrupt())
+    }
+    let step = int.wrapping_add(int.wrapping_add(size >> 1, size >> 3), 3)
+    if low == 0 {
+        // The inverse of the odd step modulo a power of two: every round doubles its bits.
+        let mut back = step
+        for _ in 0u64 .. 3 {
+            back = int.wrapping_mul(back, int.wrapping_sub(2, int.wrapping_mul(step, back)))
+        }
+        s.back = back
+        return Ok(())
+    }
+    let laid = s.laid
+    let mut position = 0u64
+    let mut from = 0u64
+    let mut i = 0u64
+    while i < size {
+        s.laid[position & 511] = laid[from & 511]
+        from = int.wrapping_add(
+            from,
+            if position < at {
+                1
+            } else {
+                0
+            },
+        )
+        position = int.wrapping_add(position, step) & last
+        i = int.wrapping_add(i, 1)
+    }
+    i = 0
+    while i < low {
+        s.laid[int.wrapping_sub(last, i) & 511] = lows[i & 63]
+        i = int.wrapping_add(i, 1)
+    }
+    s.back = 1
+    Ok(())
+}
+
 // Count first: a table a later block may repeat is replaced only by a whole one.
 fn build_fse_seq(
     values: View[Weights],
@@ -223,71 +309,17 @@ fn build_fse_seq(
     which: u64,
     mut table: Fse,
 ) -> Result[(), ZstdError] noalloc {
-    let size = 1u64 << accuracy
-    let last = int.wrapping_sub(size, 1)
-    let count = values.len
-    let mut symbols: Inline[u8, 512] = [0; 512]
     // A symbol of frequency n visits states n through 2*n - 1. Bias its counter
     // by twice the table size so each accuracy indexes a disjoint range.
-    let mut next: Inline[u64, 64] = [0; 64]
-    let mut total: u64 = 0
-    let mut high = size
-    let mut symbol: u64 = 0
-    while symbol < count {
-        let v = values.values[symbol]
-        if v == 0 {
-            if high == 0 {
-                return Error(Corrupt())
-            }
-            high = int.wrapping_sub(high, 1)
-            symbols[high & 511] = int.truncate(symbol)
-            next[symbol] = (size << 1) | 1
-            total = int.saturating_add(total, 1)
-        } else {
-            let states = int.wrapping_sub(v, 1)
-            next[symbol] = int.wrapping_add(size << 1, states)
-            total = int.saturating_add(total, states)
-        }
-        symbol = int.wrapping_add(symbol, 1)
-    }
-    if total != size {
-        return Error(Corrupt())
-    }
-    let step = int.wrapping_add(int.wrapping_add(size >> 1, size >> 3), 3)
-    let mut position: u64 = 0
-    symbol = 0
-    if high == size {
-        while symbol < count {
-            let mut left = values.values[symbol]
-            let sym_u8: u8 = int.truncate(symbol)
-            while left > 1 {
-                symbols[position & 511] = sym_u8
-                position = int.wrapping_add(position, step) & last
-                left = int.wrapping_sub(left, 1)
-            }
-            symbol = int.wrapping_add(symbol, 1)
-        }
-    } else {
-        while symbol < count {
-            let mut left = values.values[symbol]
-            let sym_u8: u8 = int.truncate(symbol)
-            while left > 1 {
-                symbols[position & 511] = sym_u8
-                position = int.wrapping_add(position, step) & last
-                while position >= high {
-                    position = int.wrapping_add(position, step) & last
-                }
-                left = int.wrapping_sub(left, 1)
-            }
-            symbol = int.wrapping_add(symbol, 1)
-        }
-    }
+    let mut next: Inline[u16, 256] = [0; 256]
+    let mut s = Spread(laid: [0; 528], back: 1)
+    spread_symbols(values, accuracy, mut next, int.wrapping_add(2u64 << accuracy, 1), mut s)?
     if which == 0 {
-        fill_fse_seq(view LL_FSE_VAL, view symbols, accuracy, mut next, mut table)
+        fill_fse_seq(view LL_FSE_VAL, view s, accuracy, mut next, mut table)
     } else if which == 1 {
-        fill_fse_seq(view OF_FSE_VAL, view symbols, accuracy, mut next, mut table)
+        fill_fse_seq(view OF_FSE_VAL, view s, accuracy, mut next, mut table)
     } else {
-        fill_fse_seq(view ML_FSE_VAL, view symbols, accuracy, mut next, mut table)
+        fill_fse_seq(view ML_FSE_VAL, view s, accuracy, mut next, mut table)
     }
     table.log = accuracy
     table.present = true
@@ -296,117 +328,105 @@ fn build_fse_seq(
 
 fn fill_fse_seq(
     vals: View[Inline[u64, 64]],
-    symbols: View[Inline[u8, 512]],
+    s: View[Spread],
     accuracy: u64,
-    mut next: Inline[u64, 64],
+    mut next: Inline[u16, 256],
     mut table: Fse,
 ) noalloc {
     let size = 1u64 << accuracy
+    let last = int.wrapping_sub(size, 1) & 511
+    let back = s.back
     let transitions = view FSE_TRANSITIONS
+    let mut from = 0u64
     let mut i: u64 = 0
     while i < size {
-        let sym: u64 = int.widen(symbols[i & 511]) & 63
-        let state = next[sym]
-        next[sym] = int.wrapping_add(state, 1)
-        table.entries[i & 511] = vals[sym] | transitions[state & 2047]
-        i = int.wrapping_add(i, 1)
-    }
-}
-
-fn build_fse_weights(
-    values: View[Weights],
-    accuracy: u64,
-    mut table: Fse,
-) -> Result[(), ZstdError] noalloc {
-    let size = 1u64 << accuracy
-    let mask_pos = int.wrapping_sub(size, 1)
-    let mut symbols: Inline[u8, 64] = [0; 64]
-    let mut high = size
-    let mut next: Inline[u8, 256] = [0; 256]
-    let mut symbol: u64 = 0
-    let mut total: u64 = 0
-    let count = values.len
-    while symbol < count {
-        let v = values.values[symbol]
-        if v == 0 {
-            if high == 0 {
-                return Error(Corrupt())
-            }
-            high = int.wrapping_sub(high, 1)
-            symbols[high] = int.truncate(symbol)
-            next[symbol] = 1
-            total = int.wrapping_add(total, 1)
-        } else if v > 1 {
-            let p = int.wrapping_sub(v, 1)
-            if p > size {
-                return Error(Corrupt())
-            }
-            next[symbol] = int.truncate(p)
-            total = int.wrapping_add(total, p)
-        }
-        symbol = int.wrapping_add(symbol, 1)
-    }
-    if total != size {
-        return Error(Corrupt())
-    }
-    let step = int.wrapping_add(int.wrapping_add(size >> 1, size >> 3), 3)
-    let mut position: u64 = 0
-    symbol = 0
-    while symbol < count {
-        let v = values.values[symbol]
-        if v > 1 {
-            let sym_u8: u8 = int.truncate(symbol)
-            let mut i: u64 = 0
-            let cnt = int.wrapping_sub(v, 1)
-            while i < cnt {
-                symbols[position] = sym_u8
-                position = int.wrapping_add(position, step) & mask_pos
-                while position >= high {
-                    position = int.wrapping_add(position, step) & mask_pos
-                }
-                i = int.wrapping_add(i, 1)
-            }
-        }
-        symbol = int.wrapping_add(symbol, 1)
-    }
-    if position != 0 {
-        return Error(Corrupt())
-    }
-    let mut i: u64 = 0
-    while i < size {
-        let sym: u64 = int.widen(symbols[i])
+        let sym: u64 = int.widen(s.laid[from & last])
+        from = int.wrapping_add(from, back)
         let state: u64 = int.widen(next[sym])
         next[sym] = int.truncate(int.wrapping_add(state, 1))
-        let bits = int.wrapping_sub(
-            accuracy,
-            int.wrapping_sub(63u64, int.widen(int.leading_zeros(state))),
-        )
-        let fse_mask = int.wrapping_sub(1u64 << bits, 1)
-        let base = int.wrapping_sub(state << bits, size)
-        table.entries[i] = sym | (bits << 23) | (fse_mask << 27) | (base << 55)
+        table.entries[i & 511] = vals[sym & 63] | transitions[state & 2047]
         i = int.wrapping_add(i, 1)
     }
-    table.log = accuracy
-    table.present = true
-    Ok(())
 }
 
-// Normalized counts plus one (0 = -1, 1 = absent). A single positive count
-// filling the table is valid. Finish checking before replacing a live table.
-fn build_fse_kind(
-    values: View[Weights],
-    accuracy: u64,
-    which: u64,
-    mut table: Fse,
-) -> Result[(), ZstdError] noalloc {
-    if which == 3 {
-        build_fse_weights(values, accuracy, mut table)
-    } else {
-        build_fse_seq(values, accuracy, which, mut table)
+// Adapted from FSE_readNCount_body in Zstandard's lib/common/entropy_common.c.
+fn read_counts(
+    data: Bytes,
+    mut c: Cursor,
+    max_symbols: u64,
+    max_log: u64,
+    mut values: Weights,
+) -> Result[u64, ZstdError] noalloc {
+    let chunk = list.slice(data, c.pos, list.len(data))
+    let bits = list.len(chunk) << 3
+    if bits == 0 {
+        return Error(Truncated())
     }
+    let accuracy = (bits_from(chunk, 0) & 15) + 5
+    if accuracy > max_log {
+        return Error(Corrupt())
+    }
+    let mut at = 4u64
+    let mut left = 1u64 << accuracy
+    let mut len = 0u64
+    while left > 0 {
+        if len >= max_symbols {
+            return Error(Corrupt())
+        }
+        let top = log2(int.wrapping_add(left, 1))
+        let half = 1u64 << top
+        let cutoff = int.wrapping_sub(int.wrapping_sub(half << 1, 2), left)
+        let w = bits_from(chunk, at)
+        let mut value = w & int.wrapping_sub(half, 1)
+        at = int.wrapping_add(at, top)
+        if value >= cutoff {
+            value = w & int.wrapping_sub(half << 1, 1)
+            if value >= half {
+                value = int.wrapping_sub(value, cutoff)
+            }
+            at = int.wrapping_add(at, 1)
+        }
+        if at > bits {
+            return Error(Truncated())
+        }
+        let probability = if value == 0 {
+            1u64
+        } else {
+            int.wrapping_sub(value, 1)
+        }
+        if probability > left {
+            return Error(Corrupt())
+        }
+        left = int.wrapping_sub(left, probability)
+        values.values[len & 255] = int.truncate(value)
+        len = int.wrapping_add(len, 1)
+        if value == 1 {
+            while true {
+                let run = bits_from(chunk, at) & 3
+                at = int.wrapping_add(at, 2)
+                if at > bits {
+                    return Error(Truncated())
+                }
+                if run > int.wrapping_sub(max_symbols, len) {
+                    return Error(Corrupt())
+                }
+                let mut i: u64 = 0
+                while i < run {
+                    values.values[int.wrapping_add(len, i) & 255] = 1
+                    i = int.wrapping_add(i, 1)
+                }
+                len = int.wrapping_add(len, run)
+                if run < 3 {
+                    break
+                }
+            }
+        }
+    }
+    values.len = len
+    c.pos += (at + 7) >> 3
+    Ok(accuracy)
 }
 
-// Zig Table.decode: variable-width probabilities, zero runs, then byte align.
 fn read_fse(
     data: Bytes,
     mut c: Cursor,
@@ -415,109 +435,114 @@ fn read_fse(
     which: u64,
     mut table: Fse,
 ) -> Result[(), ZstdError] noalloc {
-    let chunk = list.slice(data, c.pos, list.len(data))
-    let mut b = Bits(pos: 0, loaded: 0, buffer: 0, valid: 0)
-    let accuracy = forward(chunk, mut b, 4)? + 5
-    if accuracy > max_log {
-        return Error(Corrupt())
-    }
-    let size = 1u64 << accuracy
-    let mut total: u64 = 0
     let mut values = empty_weights()
-    while total < size {
-        if values.len >= max_symbols {
-            return Error(Corrupt())
-        }
-        let remaining = size - total + 1
-        let width = log2(remaining) + 1
-        let small = forward(chunk, mut b, width - 1)?
-        let cutoff = (1u64 << width) - 1 - remaining
-        let mut value = small
-        if small >= cutoff {
-            value += forward(chunk, mut b, 1)? << (width - 1)
-            if value >= 1u64 << (width - 1) {
-                value -= cutoff
-            }
-        }
-        let probability = if value == 0 {
-            1u64
-        } else {
-            value - 1
-        }
-        if probability > size - total {
-            return Error(Corrupt())
-        }
-        total += probability
-        weight_push(mut values, value)
-        if value == 1 {
-            while true {
-                let count = forward(chunk, mut b, 2)?
-                if count > max_symbols - values.len {
-                    return Error(Corrupt())
-                }
-                let mut i: u64 = 0
-                while i < count {
-                    weight_push(mut values, 1)
-                    i += 1
-                }
-                if count < 3 {
-                    break
-                }
-            }
-        }
-    }
-    c.pos += (b.pos + 7) / 8
-    build_fse_kind(view values, accuracy, which, mut table)
+    let accuracy = read_counts(data, mut c, max_symbols, max_log, mut values)?
+    build_fse_seq(view values, accuracy, which, mut table)
 }
 
-// Zig HuffmanTree.assignWeights: two interleaved FSE states. A state update
-// that crosses the bitstream end emits the other state's final symbol too.
+// Bits `at - 64` to `at - 1` of data, zero below its start. The top 57 are those before `at`.
+fn bits_before(data: Bytes, at: u64) -> u64 noalloc {
+    let end = (at + 7) >> 3
+    let spare = (end << 3) - at
+    if end >= 8 {
+        let w: u64 = list.word_le(data, int.wrapping_sub(end, 8))
+        return w << spare
+    }
+    let mut w = 0u64
+    let mut i = 0u64
+    while i < end {
+        w = (w >> 8) | (int.widen(data[i]) << 56)
+        i = int.wrapping_add(i, 1)
+    }
+    w << spare
+}
+
+// Two interleaved FSE states over a table of at most 64. A state update that crosses
+// the start of the stream emits the other state's final symbol too. `build_huffman`
+// refuses the symbols that are no weight.
 fn fse_weights(data: Bytes, mut weights: Weights) -> Result[(), ZstdError] noalloc {
     let mut c = Cursor(pos: 0)
-    let mut decoding_table = empty_fse()
-    read_fse(data, mut c, 256, 6, 3, mut decoding_table)?
+    let mut counts = empty_weights()
+    let accuracy = read_counts(data, mut c, 256, 6, mut counts)?
+    let mut next: Inline[u16, 256] = [0; 256]
+    let mut s = Spread(laid: [0; 528], back: 1)
+    spread_symbols(view counts, accuracy, mut next, 1, mut s)?
+    let size = 1u64 << accuracy
+    // Symbol, then the bits the next state reads from 8 up and its base from 16 up.
+    let mut table: Inline[u32, 64] = [0; 64]
+    let mut from = 0u64
+    let mut i = 0u64
+    while i < size {
+        let sym: u64 = int.widen(s.laid[from & int.wrapping_sub(size, 1) & 511])
+        from = int.wrapping_add(from, s.back)
+        let state: u64 = int.widen(next[sym])
+        next[sym] = int.truncate(int.wrapping_add(state, 1))
+        let n = int.wrapping_sub(accuracy, log2(state))
+        table[i & 63] = int.truncate(sym | (n << 8) | (int.wrapping_sub(state << n, size) << 16))
+        i = int.wrapping_add(i, 1)
+    }
     let stream = list.slice(data, c.pos, list.len(data))
-    let mut b = reverse(stream)?
-    let mut state = backward(stream, mut b, decoding_table.log)?
-    let mut other = backward(stream, mut b, decoding_table.log)?
-    while weights.len < 255 {
-        let entry = decoding_table.entries[state]
-        if entry & 255 > 11 {
-            return Error(Corrupt())
-        }
-        weight_push(mut weights, entry & 255)
-        let bits = (entry >> 23) & 15
-        if bits > b.left {
-            let last = decoding_table.entries[other] & 255
-            if last > 11 || weights.len >= 255 {
+    let len = list.len(stream)
+    if len == 0 || stream[len - 1] == 0 {
+        return Error(Corrupt())
+    }
+    let mut left = (len - 1) * 8 + log2(int.widen(stream[len - 1]))
+    if left < 2 * accuracy {
+        return Error(Corrupt())
+    }
+    let start = bits_before(stream, left)
+    let mut state = start >> int.wrapping_sub(64, accuracy)
+    let mut other = (start << accuracy) >> int.wrapping_sub(64, accuracy)
+    left -= 2 * accuracy
+    let mut n = 0u64
+    while true {
+        let mut w = bits_before(stream, left)
+        for _ in 0u64 .. 8 {
+            if n >= 255 {
                 return Error(Corrupt())
             }
-            weight_push(mut weights, last)
-            return Ok(())
+            let entry: u64 = int.widen(table[state & 63])
+            weights.values[n & 255] = int.truncate(entry & 255)
+            n = int.wrapping_add(n, 1)
+            let bits = (entry >> 8) & 255
+            if bits > left {
+                if n >= 255 {
+                    return Error(Corrupt())
+                }
+                let last: u64 = int.widen(table[other & 63])
+                weights.values[n & 255] = int.truncate(last & 255)
+                weights.len = int.wrapping_add(n, 1)
+                return Ok(())
+            }
+            state = other
+            other = int.wrapping_add(entry >> 16, (w >> 1) >> (int.wrapping_sub(63, bits) & 63))
+            w = w << (bits & 63)
+            left = int.wrapping_sub(left, bits)
         }
-        let next = (entry >> 55) | backward(stream, mut b, bits)?
-        state = other
-        other = next
     }
     Error(Corrupt())
 }
 
-// Zig HuffmanTree.build, with the RFC's exact power-of-two remainder check.
-// Weight ordering puts the longest codes first; each fills 2^(weight-1)
-// contiguous lookup entries. Table entries carry the consumed code length.
-// The tree is built in place after every check, so a refusal leaves it unchanged.
+// Adapted from HUF_readDTableX1_wksp in Zstandard's lib/decompress/huf_decompress.c.
+// A code of weight w fills 2^(w-1) contiguous entries of a tree of its own height, and
+// all codes of one weight take the same number of stores. Entries carry the consumed
+// length. The tree is built in place after every check, so a refusal leaves it unchanged.
 fn build_huffman(mut weights: Weights, mut tree: Huffman) -> Result[(), ZstdError] noalloc {
-    let mut total: u64 = 0
+    let mut count: Inline[u64, 16] = [0; 16]
+    let mut seen: u64 = 0
     let mut i: u64 = 0
     while i < weights.len {
-        let w = weights.values[i]
-        if w > 11 {
-            return Error(Corrupt())
-        }
-        if w > 0 {
-            total = int.wrapping_add(total, 1u64 << int.wrapping_sub(w, 1))
-        }
+        let w: u64 = int.widen(weights.values[i & 255])
+        seen = seen | int.wrapping_add(w, 4)
+        count[w & 15] = int.wrapping_add(count[w & 15], 1)
         i = int.wrapping_add(i, 1)
+    }
+    if seen > 15 {
+        return Error(Corrupt())
+    }
+    let mut total: u64 = 0
+    for w in 1u64 .. 12 {
+        total = int.wrapping_add(total, count[w & 15] << int.wrapping_sub(w, 1))
     }
     if total == 0 || total >= 2048 {
         return Error(Corrupt())
@@ -527,57 +552,51 @@ fn build_huffman(mut weights: Weights, mut tree: Huffman) -> Result[(), ZstdErro
     if remainder & (remainder - 1) != 0 {
         return Error(Corrupt())
     }
-    weight_push(mut weights, log2(remainder) + 1)
-    let mut count: Inline[u64, 12] = [0; 12]
-    i = 0
-    while i < weights.len {
-        let w = weights.values[i]
-        count[w] = int.wrapping_add(count[w], 1)
-        i = int.wrapping_add(i, 1)
-    }
+    let rest = log2(remainder) + 1
+    weight_push(mut weights, rest)
+    count[rest & 15] = int.wrapping_add(count[rest & 15], 1)
     if count[1] < 2 || count[1] % 2 != 0 {
         return Error(Corrupt())
     }
-    // Symbols of one weight are contiguous in ascending order, lighter weights
-    // first, so each weight's first entry is the span of all lighter ones.
-    let mut next: Inline[u64, 12] = [0; 12]
-    let spare = int.wrapping_sub(11, accuracy)
-    let mut weight: u64 = 1
+    // Symbols of one weight are contiguous in ascending order, lighter weights first.
+    let mut rank: Inline[u64, 16] = [0; 16]
     let mut at: u64 = 0
-    while weight <= accuracy {
-        next[weight] = at
-        at = int.wrapping_add(
-            at,
-            count[weight] << int.wrapping_add(spare, int.wrapping_sub(weight, 1)),
-        )
-        weight = int.wrapping_add(weight, 1)
+    for w in 0u64 .. 12 {
+        rank[w & 15] = at
+        at = int.wrapping_add(at, count[w & 15])
     }
-    let acc1 = int.wrapping_add(accuracy, 1)
+    let mut symbols: Inline[u8, 256] = [0; 256]
     i = 0
     while i < weights.len {
-        let w = weights.values[i]
-        if w > 0 {
-            let n = 1u64 << int.wrapping_add(spare, int.wrapping_sub(w, 1))
-            let first = next[w]
-            let e64 = (i << 8) | int.wrapping_sub(acc1, w)
-            let mut pos = first << 1
-            let stop = int.wrapping_add(first, n) << 1
-            if n >= 4 {
-                let rep4 = int.wrapping_mul(e64, 0x0001000100010001u64)
-                while pos < stop {
-                    inline.set_word_le(mut tree.x1, pos, rep4)
-                    pos = int.wrapping_add(pos, 8)
-                }
-            } else {
-                let entry: u16 = int.truncate(e64)
-                while pos < stop {
-                    inline.set_word_le(mut tree.x1, pos, entry)
-                    pos = int.wrapping_add(pos, 2)
-                }
-            }
-            next[w] = int.wrapping_add(first, n)
-        }
+        let w: u64 = int.widen(weights.values[i & 255]) & 15
+        let r = rank[w]
+        symbols[r & 255] = int.truncate(i)
+        rank[w] = int.wrapping_add(r, 1)
         i = int.wrapping_add(i, 1)
+    }
+    let mut s = count[0]
+    let mut pos: u64 = 0
+    let mut weight: u64 = 1
+    while weight <= accuracy {
+        let span = 1u64 << (int.wrapping_sub(int.wrapping_add(weight, 11), accuracy) & 63)
+        let used = int.wrapping_sub(int.wrapping_add(accuracy, 1), weight)
+        let stop = int.wrapping_add(s, count[weight & 15])
+        while s < stop {
+            let symbol: u64 = int.widen(symbols[s & 255])
+            let four = int.wrapping_mul((symbol << 8) | used, 0x0001000100010001u64)
+            // At most 256 codes share the 4096 bytes, so the last fills 16 or more.
+            inline.set_word_le(mut tree.x1, pos, four)
+            inline.set_word_le(mut tree.x1, int.wrapping_add(pos, 8), four)
+            let mut k = 16u64
+            while k < span {
+                inline.set_word_le(mut tree.x1, int.wrapping_add(pos, k), four)
+                inline.set_word_le(mut tree.x1, int.wrapping_add(pos, int.wrapping_add(k, 8)), four)
+                k = int.wrapping_add(k, 16)
+            }
+            pos = int.wrapping_add(pos, span)
+            s = int.wrapping_add(s, 1)
+        }
+        weight = int.wrapping_add(weight, 1)
     }
     tree.log = accuracy
     Ok(())
@@ -596,16 +615,13 @@ fn read_huffman(data: Bytes, mut c: Cursor, mut tree: Huffman) -> Result[(), Zst
     let start_bytes = section(data, mut c, (n + 1) / 2)?
     let chunk = list.slice(data, start_bytes, c.pos)
     let mut i: u64 = 0
-    while i < n {
-        let byte: u64 = int.widen(chunk[i / 2])
-        let w = if i % 2 == 0 {
-            byte >> 4
-        } else {
-            byte & 15
-        }
-        weight_push(mut weights, w)
-        i += 1
+    for pair in chunk {
+        let byte: u64 = int.widen(pair)
+        weights.values[i & 255] = int.truncate(byte >> 4)
+        weights.values[int.wrapping_add(i, 1) & 255] = int.truncate(byte & 15)
+        i = int.wrapping_add(i, 2)
     }
+    weights.len = n
     build_huffman(mut weights, mut tree)
 }
 
