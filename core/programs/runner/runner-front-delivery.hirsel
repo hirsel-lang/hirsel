@@ -351,6 +351,8 @@ type FrontJob: send {
     clock: Clock,
     tasks: Tasks,
     cancelled: Latest[bool],
+    // True once the Head has a request of this delivery. The desk no longer ends it then.
+    submitted: Latest[bool],
     end: u64,
     payload: Bytes,
     // The desk, where a live permission asks for its next turn. No other delivery has it.
@@ -364,6 +366,7 @@ fn front_submit(
     let (port, replies): (Sender[WireEvent], Receiver[WireEvent]) = channel.new(1u64)
     let mut items: List[HeadIn] = list.new()
     list.push(mut items, take req)
+    latest.publish(job.submitted, arc.new(true))
     channel.try_send(
         job.head,
         RunRequests(Requests(to: Some(wire_port(take port)), items: take items)),
@@ -386,7 +389,6 @@ fn front_submit(
 fn prepare_delivery(
     job: FrontJob,
     delivery: FrontDelivery,
-    guard: Option[View[Latest[Option[DrainWindow]]]],
 ) -> Result[FrontPlan, places.CallError] waits {
     match (job.origin, view delivery.request) {
         (AppDelivery, InvokePermission(..)) | (AppDelivery, SubscribePermission(..)) => (),
@@ -413,40 +415,27 @@ fn prepare_delivery(
         ))),
     )
         ?=> |_| Busy
-    let made = delivery_receive(job, inbox, guard, None)?
+    let made = delivery_receive(job, inbox)?
     take made
 }
 
+// Waits for what `inbox` brings or for the job's end. The inbox closes when the other side is
+// gone. The desk ends the task when the delivery is withdrawn and, for a live permission, when
+// the Place drains.
 fn delivery_receive[T: send](
     job: FrontJob,
     inbox: Receiver[T],
-    guard: Option[View[Latest[Option[DrainWindow]]]],
-    visible: Option[View[Latest[RoundAt]]],
 ) -> Result[T, places.CallError] waits {
-    loop {
-        if let Some(window) = guard {
-            if option.is_some(drain_window(latest.read(window))) {
-                return Error(Unavailable)
-            }
-        }
-        if let Some(round) = visible {
-            if latest.read(round).at == ROUND_HALTED {
-                return Error(Unavailable)
-            }
-        }
-        if ticket_cancelled(job.cancelled) {
-            return Error(Unavailable)
-        }
-        let now = host.mono_ns(job.clock)
-        if now >= job.end {
-            return Error(Deadline)
-        }
-        let until = order.min(job.end, std.clock.deadline_after_ms(now, 25))
-        match channel.receive_until(inbox, At(job.clock, until)) {
-            Ok(take received) => return Ok(take received),
-            Error(_) if host.mono_ns(job.clock) < until => return Error(Unavailable),
-            Error(..) => (),
-        }
+    if ticket_cancelled(job.cancelled) {
+        return Error(Unavailable)
+    }
+    if host.mono_ns(job.clock) >= job.end {
+        return Error(Deadline)
+    }
+    match channel.receive_until(inbox, At(job.clock, job.end)) {
+        Ok(take received) => Ok(take received),
+        Error(_) if host.mono_ns(job.clock) >= job.end => Error(Deadline),
+        Error(..) => Error(Unavailable),
     }
 }
 
@@ -461,7 +450,7 @@ fn withdrawn_unrun(job: FrontJob, outcome: Outcome) -> bool {
 
 fn front_answer(job: FrontJob) -> Result[FrontResult, places.CallError] waits {
     let delivery: FrontDelivery = std.codec.decode(std.codec.of(), job.payload) ?=> |_| Malformed
-    let plan = prepare_delivery(job, delivery, None)?
+    let plan = prepare_delivery(job, delivery)?
     let now = host.mono_ns(job.clock)
     if ticket_cancelled(job.cancelled) {
         return Error(Unavailable)
@@ -568,18 +557,12 @@ fn front_answer(job: FrontJob) -> Result[FrontResult, places.CallError] waits {
                 }
             }
             let mut stream = open_read(job, read)?
-            let guard = match view read.permission {
-                Some(bound) => Some(view bound.window),
-                None => None,
-            }
-            let (version, take groups) = next_batch(job, mut stream, guard)?
+            let (version, take groups) = next_batch(job, mut stream)?
             if !groups[0].complete || !batch_current(stream, version) {
                 return Error(Denied)
             }
             if let Some(bound) = view read.permission {
-                if !permission_stands(job, delivery, bound) {
-                    return Error(Denied)
-                }
+                permission_stands(job, delivery, bound)?
             }
             Ok(Answer(read_batch(read.sub, version, take groups)))
         },
@@ -632,14 +615,9 @@ fn open_read(job: FrontJob, read: FrontRead) -> Result[ReadStream, places.CallEr
 fn next_batch(
     job: FrontJob,
     mut stream: ReadStream,
-    guard: Option[View[Latest[Option[DrainWindow]]]],
 ) -> Result[(u64, List[OwedGroup]), places.CallError] waits {
     loop {
-        let visible = match view stream.owner.round {
-            Some(round) => Some(round),
-            None => None,
-        }
-        let WireEvent(e: take notice) = delivery_receive(job, stream.owner.from, guard, visible)?
+        let WireEvent(e: take notice) = delivery_receive(job, stream.owner.from)?
         let frame = match take notice {
             JoinReady => {
                 http_admitted(mut stream.owner) ?=> |_| Busy
@@ -721,16 +699,24 @@ fn read_batch(sub: u32, version: u64, take groups: List[OwedGroup]) -> Frame {
     )
 }
 
-fn permission_stands(job: FrontJob, delivery: FrontDelivery, bound: Box[PermissionRead]) -> bool {
+fn permission_stands(
+    job: FrontJob,
+    delivery: FrontDelivery,
+    bound: Box[PermissionRead],
+) -> Result[(), places.CallError] {
+    if ticket_cancelled(job.cancelled) || option.is_some(drain_window(latest.read(bound.window))) {
+        return Error(Unavailable)
+    }
     let allowed = if let InvokePermission(context, offer, args)
         | SubscribePermission(context, offer, args) = view delivery.request {
         permission_allowed(bound.check, context, offer, args)
     } else {
         false
     }
-    allowed
-        && !ticket_cancelled(job.cancelled)
-        && option.is_none(drain_window(latest.read(bound.window)))
+    if !allowed {
+        return Error(Denied)
+    }
+    Ok(())
 }
 
 // Whether the request opens a live permission, read without decoding the rest.
@@ -767,33 +753,27 @@ fn live_rest(job: FrontJob) -> Result[(), places.CallError] waits {
     Ok(())
 }
 
-fn live_turn(
-    job: FrontJob,
-    desk: Sender[DeskWork],
-    window: Latest[Option[DrainWindow]],
-) -> Result[(), places.CallError] waits {
+fn live_turn(job: FrontJob, desk: Sender[DeskWork]) -> Result[(), places.CallError] waits {
     let (granted, turn): (Sender[()], Receiver[()]) = channel.new(1u64)
     channel.send(
         desk,
         DeskTurn(LiveTurn(
             ticket: job.ticket,
             room: live_turn_bytes(list.len(job.payload)),
-            cancelled: latest.handle(job.cancelled),
             end: job.end,
             granted: take granted,
         )),
     )
         ?=> |_| Unavailable
-    delivery_receive(job, turn, Some(view window), None)
+    delivery_receive(job, turn)
 }
 
 fn live_read(
     job: FrontJob,
-    window: Latest[Option[DrainWindow]],
     activation: Option[u64],
 ) -> Result[(FrontDelivery, FrontRead), places.CallError] waits {
     let delivery: FrontDelivery = std.codec.decode(std.codec.of(), job.payload) ?=> |_| Malformed
-    let ReadView(take read) = prepare_delivery(job, delivery, Some(view window))? else {
+    let ReadView(take read) = prepare_delivery(job, delivery)? else {
         return Error(Denied)
     }
     let Some(bound) = view read.permission else {
@@ -825,8 +805,8 @@ fn watch_permission(
     loop {
         if option.is_none(asked) {
             live_rest(job)?
-            live_turn(job, desk, window)?
-            asked = Some(live_read(job, window, activation)?)
+            live_turn(job, desk)?
+            asked = Some(live_read(job, activation)?)
         }
         let mut stream = match view asked {
             Some(first) => open_read(job, first.1)?,
@@ -837,9 +817,9 @@ fn watch_permission(
             if !first {
                 live_rest(job)?
             }
-            let (version, take groups) = next_batch(job, mut stream, Some(view window))?
+            let (version, take groups) = next_batch(job, mut stream)?
             if !first {
-                live_turn(job, desk, window)?
+                live_turn(job, desk)?
             }
             if first && !groups[0].complete {
                 return Error(Denied)
@@ -850,14 +830,12 @@ fn watch_permission(
             }
             let current = match take held {
                 Some(take opening) => take opening,
-                None => live_read(job, window, activation)?,
+                None => live_read(job, activation)?,
             }
             let Some(bound) = view current.1.permission else {
                 return Error(Denied)
             }
-            if !permission_stands(job, current.0, bound) {
-                return Error(Denied)
-            }
+            permission_stands(job, current.0, bound)?
             let batch = read_batch(current.1.sub, version, take groups)
             if !permission_frame(job, window, stream, version, take batch)? {
                 break
@@ -907,7 +885,11 @@ fn permission_frame(
         ))),
     )
         ?=> |_| Unavailable
-    delivery_receive(job, ack, Some(view window), Some(view round))
+    let sent = delivery_receive(job, ack)?
+    if !sent && latest.read(round).at == ROUND_HALTED {
+        return Error(Unavailable)
+    }
+    Ok(sent)
 }
 
 fn deliver_front_job(take job: FrontJob) waits {
@@ -951,10 +933,11 @@ fn start_delivery(
         return refuse_call(answer, Ticketed(ticket), TooLarge)
     }
     let live = match origin {
-        AppDelivery if asks_live(payload) => Some(channel.sender(intake.desk)),
+        AppDelivery if asks_live(payload) => Some(channel.sender(intake.desk.to)),
         AppDelivery | runner.IngressDelivery(..) => None,
     }
     let cancelled = latest.new(arc.new(false))
+    let submitted = latest.new(arc.new(false))
     let (notice, _): (Sender[CallNote], Receiver[CallNote]) = channel.new(1u64)
     let job = FrontJob(
         origin,
@@ -964,6 +947,7 @@ fn start_delivery(
         clock,
         tasks,
         cancelled: latest.handle(cancelled),
+        submitted: take submitted,
         end: cutoff,
         live,
         payload: take payload,

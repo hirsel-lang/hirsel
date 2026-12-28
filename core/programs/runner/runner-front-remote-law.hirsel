@@ -867,7 +867,7 @@ fn front_deadlines_follow_the_host_cutoff(
     assert(call_law_answer(mut input, c, (session, 6u64)) == b"\x14")
     assert(deadline_law_quiet(inbox, c))
 
-    // A cancelled delivery answers Unavailable once and writes nothing.
+    // A cancelled delivery answers Unavailable once, without waiting for the Head, and writes nothing.
     deploy_law_send(
         mut output,
         HostAppDelivery(
@@ -880,12 +880,9 @@ fn front_deadlines_follow_the_host_cutoff(
         fail("expected private preparation")
     }
     deploy_law_send(mut output, HostCallCancel((session, 8u64)))
-    let barrier: HubTicket = (session, 9u64)
-    deploy_law_send(mut output, HostFrontDelivery(0, barrier, origin + long, list.new()))
-    assert(call_law_answer(mut input, c, barrier) == b"\x0a")
-    let plan = front_prepare(rig.head.db, rig.head.r, rig.head.out, drain, false, cancelled)
-    result.unwrap(channel.send(cancelled.answer, take plan))
     assert(call_law_answer(mut input, c, (session, 8u64)) == b"\x05")
+    let plan = front_prepare(rig.head.db, rig.head.r, rig.head.out, drain, false, cancelled)
+    let _ = channel.send(cancelled.answer, take plan)
     assert(deadline_law_quiet(inbox, c))
     for item in 2u64 .. 5u64 {
         assert(store.get(read, store.snapshot(rig.head.db), rig.head.h.data, item)? == None)
@@ -1887,4 +1884,279 @@ fn live_permissions_leave_room_for_sessions_and_calls(
     ordered_law_finish(mut rig, take publishing)
     w3c_close(take rig)
     Ok(())
+}
+
+type IdleLaw {
+    time: Clock,
+    hand: ClockHand,
+    inbox: Receiver[HeadInput],
+    answers: Receiver[HostOut],
+    drain: Option[HeadDrain],
+    frames: List[(u64, u32)],
+    ended: List[(u64, u8)],
+}
+
+// Answers the Head and the control writer until every task waits, and gives the next timer.
+fn idle_law_settle(rig: W3cRig, mut law: IdleLaw) -> Option[u64] waits {
+    loop {
+        let due = clock.idle(mut law.hand)
+        let mut moved = false
+        while let Ok(take item) = channel.try_receive(law.inbox) {
+            moved = true
+            if let FrontPrepare(take held) = take item {
+                let plan = front_prepare(
+                    rig.head.db,
+                    rig.head.r,
+                    rig.head.out,
+                    law.drain,
+                    false,
+                    held,
+                )
+                let _ = channel.send(held.answer, take plan)
+            }
+        }
+        while let Ok(take out) = channel.try_receive(law.answers) {
+            moved = true
+            match take out {
+                GuardedFrame(take held) => {
+                    let PermissionWrite(frame: take raw, done: take done, ..) = box.unbox(take held)
+                    let codec: std.codec.Codec[HostReply] = std.codec.of()
+                    let Ok(
+                        PlacePermissionFrame((_, number), frame),
+                    ) = std.codec.decode_at(codec, raw, 4) else {
+                        fail("expected a live change")
+                    }
+                    list.push(mut law.frames, (number, live_law_value(frame).1))
+                    drop(take raw)
+                    result.unwrap(channel.send(done, true))
+                },
+                Reply(PlaceCallAnswer((_, number), raw)) => {
+                    list.push(mut law.ended, (number, raw[0]))
+                },
+                runner.Reply(..) | runner.Last(..) => fail("unexpected control reply"),
+            }
+        }
+        if !moved {
+            return due
+        }
+    }
+}
+
+// Lets the permissions take their turns for the shared delivery room and give it back.
+fn idle_law_rest(rig: W3cRig, mut law: IdleLaw) waits {
+    let until = std.clock.deadline_after_ms(host.mono_ns(law.time), 1000)
+    while let Some(due) = idle_law_settle(rig, mut law) {
+        if due > until {
+            return
+        }
+        clock.advance_to(mut law.hand, due)
+    }
+}
+
+fn idle_law_all(seen: List[(u64, u8)], first: u64, count: u64, why: u8) -> bool {
+    let mut left = count
+    for number in first .. first + count {
+        for row in seen {
+            if row == (number, why) {
+                left -= 1
+            }
+        }
+    }
+    left == 0 && list.len(seen) == count
+}
+
+fn idle_permission_round(
+    tasks: Tasks,
+    c: Clock,
+    rnd: Random,
+    tel: Telemetry,
+    drained: bool,
+) -> Result[(), store.Error] waits {
+    let allowed = 32u64
+    let (time, take hand) = provide.clock(1000u64, host.wall_ms(c))
+    let mut rig = w3c_rig(tasks, time, rnd, tel)
+    front_law_install(mut rig.head.db, 8)?
+    result.unwrap(permission_law_register(mut rig.head.r))
+    let mut exports = front_exports(rig.head.r.t.exported)
+    let op = option.unwrap(list.pop(mut exports))
+    let offer = PermissionOffer(
+        key: "view",
+        member: "sample",
+        interface: "items",
+        identity: clone(op.identity),
+        kind: Query,
+        recovery: None,
+        args_fp: op.args_fp,
+        result_fp: op.result_fp,
+        args_max: 8,
+        reply_max: DEFAULT_REPLY_MAX,
+        review: "Watch an item",
+    )
+    let (
+        take post,
+        take publishing,
+    ) = result
+        .unwrap(start_publisher(
+        rig.head.db,
+        true,
+        result.unwrap(placed(permission_law_register, 1048576)),
+        arc.share(rig.head.h),
+        result.unwrap(mailbox(64, RowsOnly)),
+        tasks,
+        33554432,
+        None,
+        None,
+    ))
+    rig.head.out = take post
+    let (to, inbox): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(64)
+    let (answer, answers): (Sender[HostOut], Receiver[HostOut]) = channel.new(64)
+    let mut fields = standalone_fields(launch_env())
+    fields.generation = 1
+    fields.images = Executable(option.unwrap(digest_inline(trigger_scan_law_bytes(32, 5u8))))
+    let release = serving_executable(fields)
+    let drain = call_law_drain(time, tasks, to, take fields)
+    let funds = result.unwrap(call_funding(list.new()))
+    let (take desk, take waiting) = call_desk()
+    let serving = start_call_desk(tasks, time, answer, funds.room, desk, take waiting)
+    let mut intake = CallIntake(
+        session: None,
+        previous: None,
+        last: 0,
+        called: 0,
+        active: [],
+        desk: take desk,
+    )
+    let mut law = IdleLaw(
+        time,
+        hand: take hand,
+        inbox: take inbox,
+        answers: take answers,
+        drain: take drain,
+        frames: [],
+        ended: [],
+    )
+    let mut arg: Bytes = list.new()
+    std.codec.put_u64(mut arg, 7)
+    let end = std.clock.deadline_after_ms(host.mono_ns(time), 600000)
+    let early = std.clock.deadline_after_ms(host.mono_ns(time), 300000)
+    for number in 1u64 .. allowed + 1 {
+        let context = front_grant_context(
+            store.StreamId(t: store.keyed_time(rig.head.db), n: number),
+            false,
+            offer,
+        )
+        let mut payload: Bytes = list.new()
+        result
+            .unwrap(std.codec.encode(
+            std.codec.of(),
+            mut payload,
+            FrontDelivery(
+                generation: 1,
+                release: clone(release),
+                caller: permission_caller(context),
+                request: SubscribePermission(clone(context), clone(offer), clone(arg)),
+            ),
+        ))
+        let ticket: HubTicket = ([8u8; 16], number)
+        let cancelled = latest.new(arc.new(false))
+        let (notice, _): (Sender[CallNote], Receiver[CallNote]) = channel.new(1u64)
+        let size = list.len(payload)
+        let job = FrontJob(
+            origin: AppDelivery,
+            ticket,
+            head: channel.sender(to),
+            answer: channel.sender(answer),
+            clock: time,
+            tasks,
+            cancelled: latest.handle(cancelled),
+            submitted: latest.new(arc.new(false)),
+            end: if number == 2 {
+                early
+            } else {
+                end
+            },
+            live: Some(channel.sender(intake.desk.to)),
+            payload: take payload,
+        )
+        assert(option
+            .is_none(enter_desk(
+            mut intake,
+            DeliveryJob(take job),
+            Ticketed(ticket),
+            take cancelled,
+            take notice,
+            size,
+        )))
+        idle_law_rest(rig, mut law)
+    }
+    assert(list.len(law.frames) == allowed && list.len(law.ended) == 0)
+
+    let minute = std.clock.deadline_after_ms(host.mono_ns(time), 60000)
+    let mut wakes = 0u64
+    while let Some(due) = idle_law_settle(rig, mut law) {
+        if due > minute {
+            break
+        }
+        wakes += 1
+        clock.advance_to(mut law.hand, due)
+    }
+    if wakes > allowed {
+        fail("\(allowed) idle live permissions woke the Place \(wakes) times in a minute")
+    }
+    clock.advance_to(mut law.hand, minute)
+
+    list.clear(mut law.frames)
+    permission_law_change(mut rig, 5)?
+    let _ = idle_law_settle(rig, mut law)
+    assert(host.mono_ns(time) == minute && list.len(law.frames) != 0)
+    idle_law_rest(rig, mut law)
+    assert(list.len(law.frames) == allowed)
+    for row in law.frames {
+        assert(row.1 == 5)
+    }
+
+    let now = host.mono_ns(time)
+    cancel_call(intake, Ticketed(([8u8; 16], 1)))
+    let _ = idle_law_settle(rig, mut law)
+    assert(host.mono_ns(time) == now && idle_law_all(law.ended, 1, 1, 5u8))
+
+    list.clear(mut law.ended)
+    clock.advance_to(mut law.hand, early - 1)
+    let _ = idle_law_settle(rig, mut law)
+    assert(list.len(law.ended) == 0)
+    clock.advance_to(mut law.hand, early)
+    let _ = idle_law_settle(rig, mut law)
+    assert(idle_law_all(law.ended, 2, 1, 20u8))
+
+    list.clear(mut law.ended)
+    if drained {
+        drain_desk(intake.desk)
+    } else {
+        result.unwrap(send_input(rig.head.out, Halt))
+    }
+    let _ = idle_law_settle(rig, mut law)
+    assert(host.mono_ns(time) == early && idle_law_all(law.ended, 3, allowed - 2, 5u8))
+
+    result.unwrap(channel.send(intake.desk.to, DeskClose))
+    result.unwrap(task.join(take serving))
+    if drained {
+        ordered_law_finish(mut rig, take publishing)
+    } else {
+        let _ = task.join(take publishing)
+    }
+    w3c_close(take rig)
+    Ok(())
+}
+
+// An idle live permission wakes nobody until a commit, its withdrawal, its end, a drain or the
+// Publisher's end concerns it, and each of those reaches it at once.
+@test
+fn idle_live_permissions_sleep_until_something_concerns_them(
+    tasks: Tasks,
+    c: Clock,
+    rnd: Random,
+    tel: Telemetry,
+) -> Result[(), store.Error] waits {
+    idle_permission_round(tasks, c, rnd, tel, true)?
+    idle_permission_round(tasks, c, rnd, tel, false)
 }
