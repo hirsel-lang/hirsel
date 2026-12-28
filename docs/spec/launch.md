@@ -1666,9 +1666,10 @@ A more specific site route takes precedence.
 
 For an App, dev starts one development host beside itself and publishes the selected
 Places to it as one release. Dev starts each selected `app.host_program` as a separate
-process and holds its HTTP listener across edits and restarts. An edit rebuilds the
-affected programs and republishes any changed Places. A failed check or a refused release is reported and the last release keeps
-serving. `--no-reload` publishes once, and exits 1 when that release does not serve.
+process and holds its HTTP listener across edits and restarts. A selected program that creates
+or manages Places runs on the development host instead, with the review and the class builds of a
+deploy. An edit rebuilds the affected programs and republishes any changed Places. A failed check
+or a refused release is reported and the last release keeps serving. `--no-reload` publishes once, and exits 1 when that release does not serve.
 HUP, INT, QUIT and TERM stop the host. When it stops cleanly, dev exits 0. With a foreground
 program the signals go to that program, and dev stops the host and exits with its status when it
 ends.
