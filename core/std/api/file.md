@@ -99,7 +99,7 @@ Neither moves the file's position.
 - **Replay.** Issue: the handle's ordinal, `at`, and the spare capacity or the canonical
   bytes. Delivery: the bytes read, or the committed count. Neither waits after issue, and
   each is a cancellation point at issue only. A write cancelled at delivery leaves its
-  bytes written. Durability is still `host.sync`'s alone
+  bytes written. Durability is still `host.sync`'s alone (`host.write_behind` only paces writeback)
   ([core](../../../docs/spec/core.md#contracts-the-signatures-do-not-state)).
 
 ## File locks

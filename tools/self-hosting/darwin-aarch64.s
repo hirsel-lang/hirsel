@@ -3379,6 +3379,22 @@
     mov x0, #-13
     finish
 
+// file_write_behind(handle, at, len) checks the handle and range. macOS has no call that starts
+// writeback of a range, and file_sync reports every error.
+.section .text.file_write_behind,"ax"
+    tbz x0, #33, .Lbehind_denied
+    adds x9, x1, x2
+    b.cs .Lbehind_range
+    b.mi .Lbehind_range
+    mov x0, #0
+    finish
+.Lbehind_range:
+    mov x0, #-27
+    finish
+.Lbehind_denied:
+    mov x0, #-13
+    finish
+
 // The grant pool is followed by offsets of its pointer fields. Rebase
 // only those fields against this image's region before sealing it.
 // An Exec start also requires the approval as argv[1]. It then sets mask bit

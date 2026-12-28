@@ -164,6 +164,10 @@ static void lowered_operations(HirselCoreContext *ctx, word rw, word ro) {
             r = hirsel_core_host_dir_entry(ctx,op,file,(void *)2,(void *)3,0);
             shut = opened(ctx,ro,"from",0);
             assert(io_err(hirsel_core_host_dir_entry(ctx,op,shut,NULL,(void *)1,0).error, 2, 0));
+        } else if (!second && op == 178) {
+            r = hirsel_core_host_dir_entry(ctx,op,file,(void *)2,(void *)3,0);
+            shut = opened(ctx,ro,"from",0);
+            assert(io_err(hirsel_core_host_dir_entry(ctx,op,shut,NULL,(void *)1,0).error, 2, 0));
         } else if (!second && (op == 14 || op == 214)) {
             assert(io_err(hirsel_core_host_dir_entry(ctx,op,ro,&from,&to,0).error, 2, 0));
             r = hirsel_core_host_dir_entry(ctx,op,rw,&from,&to,0);
@@ -228,6 +232,8 @@ static void positioned_files(HirselCoreContext *ctx, word rw) {
     assert(!hirsel_core_host_dir_entry(ctx,173,file,(void *)6,(void *)5000,0).error.tag);
     assert(!stat("scope/at",&st) && st.st_size == 5006);
     assert(io_err(hirsel_core_host_dir_entry(ctx,173,file,(void *)INT64_MAX,(void *)1,0).error, 5, EFBIG));
+    assert(io_err(hirsel_core_host_dir_entry(ctx,178,file,(void *)INT64_MAX,(void *)1,0).error, 5, EFBIG));
+    assert(!hirsel_core_host_dir_entry(ctx,178,file,(void *)4096,(void *)910,0).error.tag);
     closed(ctx,file);
     assert(io_err(hirsel_core_host_at(ctx,38,file,0,&text,0).error, 2, 0));
     // An append handle has no positioned access either way.

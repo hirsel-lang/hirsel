@@ -11,6 +11,8 @@
 #include <stdlib.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/vfs.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -50,11 +52,12 @@ extern void hirsel_core_client_drop(Word, Word);
 extern uint8_t hirsel_core_inbox_drop(Word, Word);
 extern Word __real_hirsel_core_host_sync(Word);
 extern Word __real_hirsel_core_host_fdatasync(Word);
+extern Word __real_hirsel_core_host_write_behind(Word, Word, Word);
 extern bool __real_hirsel_core_test_io_probe(Word, Word, Word);
 extern int __real_pthread_create(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
 extern int __real_pthread_join(pthread_t, void **);
 
-enum { HELPERS = 8, NEAR = 64 };
+enum { HELPERS = 8, NEAR = 64, LOST = 777, PIECE = 1 << 16 };
 enum { TIMER, SOCKET, HELPER, READY, STOP, WAKERS };
 static const Layout words = {{8, 8, 8, 0}, {8, 8, 8, 0}};
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -93,7 +96,7 @@ static void await_sibling(void) {
     assert(atomic_load(&woke));
 }
 
-static Word blocked(Word fd, bool data) {
+static void block(Word fd) {
     struct stat before, after;
     assert(!fstat(fd, &before));
     pthread_mutex_lock(&lock);
@@ -110,18 +113,46 @@ static Word blocked(Word fd, bool data) {
     if (caller) await_sibling();
     assert(!fstat(fd, &after));
     assert(before.st_dev == after.st_dev && before.st_ino == after.st_ino);
-    return data ? __real_hirsel_core_host_fdatasync(fd) : __real_hirsel_core_host_sync(fd);
 }
 
-Word __wrap_hirsel_core_host_sync(Word fd) { return blocked(fd, false); }
-Word __wrap_hirsel_core_host_fdatasync(Word fd) { return blocked(fd, true); }
+Word __wrap_hirsel_core_host_sync(Word fd) {
+    block(fd);
+    return __real_hirsel_core_host_sync(fd);
+}
+
+Word __wrap_hirsel_core_host_fdatasync(Word fd) {
+    block(fd);
+    return __real_hirsel_core_host_fdatasync(fd);
+}
+
+// A range of length `LOST` has a writeback error.
+Word __wrap_hirsel_core_host_write_behind(Word fd, Word at, Word len) {
+    block(fd);
+    return len == LOST ? (Word)-EIO : __real_hirsel_core_host_write_behind(fd, at, len);
+}
+
+static Outcome write_behind(Word ctx, Word f, Word at, Word len) {
+    return hirsel_core_host_dir_entry(ctx, 178, f, (Buffer *)at, (Buffer *)len, 71);
+}
+
+static uint8_t lose_one(Word ctx, Word *out, Word *id) {
+    if (*id == 3) {
+        Word range[] = {4096, LOST};
+        Outcome r = hirsel_core_host_op(ctx, 178, raw | 1ull << 33, (Buffer *)range, 8, 71);
+        assert(!r.status && !r.error && r.value == (Word)-EIO);
+    } else {
+        Outcome r = write_behind(ctx, file, 4096, LOST);
+        assert(!r.status && r.error == ((Word)EIO << 32 | 5));
+    }
+    *out = 42;
+    return 0;
+}
 
 static uint8_t sync_one(Word ctx, Word *out, Word *id) {
     Buffer dot = {".", 1, 0};
     Outcome r;
     if (*id == 1) r = hirsel_core_host_op(ctx, 17, dir, NULL, 0, 71);
     else if (*id == 2) r = hirsel_core_host_dir_entry(ctx, 86, dir, &dot, NULL, 71);
-    else if (*id == 3) r = hirsel_core_host_op(ctx, 16, raw, NULL, 8, 71);
     else {
         if (*id == HELPERS) queued = true;
         r = hirsel_core_host_op(ctx, 16, file, NULL, 0, 71);
@@ -267,7 +298,9 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
     assert(calls == 1);
     hold = true;
     Word tasks[HELPERS];
-    for (unsigned i = 0; i < HELPERS; ++i) tasks[i] = unit(ctx, sync_one, i);
+    for (unsigned i = 0; i < HELPERS; ++i) {
+        tasks[i] = unit(ctx, i == 3 || i == 4 ? lose_one : sync_one, i);
+    }
     pthread_mutex_lock(&lock);
     while (inside < HELPERS) pthread_cond_wait(&changed, &lock);
     pthread_mutex_unlock(&lock);
@@ -284,7 +317,10 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
     Join j = hirsel_core_join(ctx, s.task, &result, 0);
     assert(!j.status && j.kind == 2 && j.causes && ((Word *)j.causes)[3] == 71);
     hirsel_core_causes_drop(j.causes);
+    // An issued call still returns its error to a cancelled task.
     hirsel_core_cancel(ctx, tasks[0]);
+    hirsel_core_cancel(ctx, tasks[3]);
+    hirsel_core_cancel(ctx, tasks[4]);
     assert(!hirsel_core_host_op(ctx, 3, file, NULL, 0, 0).error);
     assert(!close(raw));
     int replacement[16];
@@ -305,6 +341,69 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
     return 0;
 }
 
+typedef struct { uint64_t cached, dirty, writing, evicted, recent; } Pages;
+
+static Pages pages(int fd, Word at, Word len) {
+    struct { uint64_t at, len; } range = {at, len};
+    Pages p;
+    assert(!syscall(451, fd, &range, &p, 0));
+    assert(p.cached == len / 4096);
+    return p;
+}
+
+// The kernel's own page counts say which bytes a call wrote and waited for.
+static uint8_t ranges(Word ctx, Word cfg, Word out) {
+    static char piece[PIECE];
+    static const struct { Word at, len, written, dirty; } cases[] = {
+        {2 * PIECE, PIECE, 2, 3},
+        {2 * PIECE, 0, 2, 2},
+        {0, PIECE, 0, 1},
+        {0, 0, 0, 0},
+    };
+    struct statfs fs;
+    (void)out;
+    open_log(ctx, cfg);
+    int fd = open("log", O_RDWR);
+    assert(fd >= 0 && !fstatfs(fd, &fs));
+    for (unsigned i = 0; i < sizeof cases / sizeof *cases; ++i) {
+        Word done = cases[i].written * PIECE, from = cases[i].dirty * PIECE;
+        bool untouched = false;
+        // The kernel may write the rest by itself, but not on every attempt.
+        for (unsigned attempt = 0; !untouched && attempt < 100; ++attempt) {
+            for (Word k = 0; k < 4; ++k) assert(pwrite(fd, piece, PIECE, k * PIECE) == PIECE);
+            Outcome r = write_behind(ctx, file, cases[i].at, cases[i].len);
+            assert(!r.status && !r.error);
+            if (fs.f_type == 0x01021994) break; // tmpfs has no writeback.
+            if (done) {
+                Pages p = pages(fd, 0, done);
+                assert(!p.dirty && !p.writing);
+            }
+            if (cases[i].len) assert(!pages(fd, cases[i].at, cases[i].len).dirty);
+            untouched = pages(fd, from, 4 * PIECE - from).dirty == (4 * PIECE - from) / 4096;
+        }
+        assert(untouched || fs.f_type == 0x01021994);
+    }
+    static const struct { Word at, len, error; } edges[] = {
+        {INT64_MAX, 0, 0},
+        {INT64_MAX - 1, 1, 0},
+        {INT64_MAX, 1, (Word)EFBIG << 32 | 5},
+        {1, INT64_MAX, (Word)EFBIG << 32 | 5},
+        {UINT64_MAX, 2, (Word)EFBIG << 32 | 5},
+        {2, UINT64_MAX, (Word)EFBIG << 32 | 5},
+    };
+    for (unsigned i = 0; i < sizeof edges / sizeof *edges; ++i) {
+        assert(write_behind(ctx, file, edges[i].at, edges[i].len).error == edges[i].error);
+    }
+    assert(!hirsel_core_host_op(ctx, 3, file, NULL, 0, 0).error);
+    Buffer name = {"log", 3, 0};
+    Outcome reader = hirsel_core_host_op(ctx, 0, dir, &name, 0, 0);
+    assert(!reader.status && !reader.error);
+    assert(write_behind(ctx, reader.value, 0, 1).error == 2);
+    assert(!hirsel_core_host_op(ctx, 3, reader.value, NULL, 0, 0).error);
+    assert(!close(fd));
+    return 0;
+}
+
 int main(void) {
     alarm(30);
     char tmp[] = "sync-pool-XXXXXX";
@@ -319,6 +418,7 @@ int main(void) {
         assert(!hirsel_core_os_run(input, 0, exercise));
         assert(created >= width + HELPERS && created == joined && !inside);
     }
+    assert(!hirsel_core_os_run(input, 0, ranges));
     created = joined = 0;
     assert(!hirsel_core_os_run(input, 0, quiet));
     assert(created == joined);
@@ -329,5 +429,5 @@ int main(void) {
     }
     assert(!close(wire[0]) && !close(wire[1]));
     assert(!unlink("log") && !chdir("..") && !rmdir(tmp));
-    puts("Sync saturation, sibling progress, inline sync, cancellation, descriptor lifetime and drain passed");
+    puts("Writeback ranges and errors, sync saturation, sibling progress, inline sync, cancellation, descriptor lifetime and drain passed");
 }

@@ -941,7 +941,17 @@ Outcome: success.
   and `host.write`'s partial results. `read_at` needs a readable handle and `write_at` a
   writable one that is not `Append`, or they give `Denied` with no host effect
   ([dir](../../core/std/api/dir.md), [file](../../core/std/api/file.md)).
-  `host.sync(mut f)` and `host.sync_dir(d)` are the two sync barriers. `host.sync(f)` returns `Ok(())` once every byte of `f`'s file written
+  `host.write_behind(mut f, at, len)` paces writeback and is **not** a barrier: it starts
+  writing the cached bytes of `[at, at + len)` to the device, then waits until those of
+  `[0, at)` are written. It makes no byte durable, writes no metadata and flushes no device
+  cache, so `host.sync` is still required. `len` 0 only waits, `at` 0 only starts, and a range
+  that ends past 2^63 - 1 fails with `Other(27)` and no effect. It needs what a write needs:
+  a file not open for writing gives `Denied`. Any host error is returned. After one, bytes of
+  the file may be lost and the file must be discarded: a host reports a writeback error to an
+  open file once, so a later `host.sync` can succeed over the loss. A host without the call
+  (macOS, Windows, a Linux kernel that lacks it) does nothing after those checks, and
+  `host.sync` then reports every error. Cancelled before the host starts it, it has no effect;
+  after that its result is returned. `host.sync(mut f)` and `host.sync_dir(d)` are the two sync barriers. `host.sync(f)` returns `Ok(())` once every byte of `f`'s file written
   before its issue, through any handle, survives a host crash, with the file's length and
   whatever else reading those bytes back needs; it makes no name durable. `host.sync_dir(d)`
   returns `Ok(())` once every name in the directory `d` is rooted at that was created,

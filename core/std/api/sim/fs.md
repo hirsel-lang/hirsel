@@ -52,7 +52,8 @@ operations, excluding release notices. `Eio` refuses the operation.
 `SyncUnknown` reports EIO and uses the plan to decide whether the barrier
 took effect. `WritebackError` on a nonempty buffered write leaves its new
 bytes readable in cache and ineligible for persistence. The next `host.sync`
-on each handle that was open at the fault reports EIO once. Handles opened
+or `host.write_behind` with a nonzero offset on each handle that was open at the fault
+reports EIO once, so a sync after a failed `host.write_behind` can succeed over the loss. Handles opened
 later start with the error already observed. A clean retry can persist other
 writes while the stranded bytes remain readable until a power cut. Rewrite
 the range and sync to make its new bytes survive a cut. Closing releases the

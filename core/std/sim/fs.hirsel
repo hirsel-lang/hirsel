@@ -1190,6 +1190,24 @@ fn zero_chunks(
     }
 }
 
+// Whether the file has a writeback error that this handle has not reported. A wait for
+// writeback or a sync reports it once.
+fn reports_writeback(fs: Fs, mut session: Session, id: u64) -> bool {
+    let file = file_handle(session, id)
+    let generation = fs.nodes[file.node].writeback_error
+    if file.seen_writeback == generation {
+        return false
+    }
+    let _ = map.update(
+        mut session.files,
+        id,
+        scoped fn(mut f: OpenFile) {
+            f.seen_writeback = generation
+        },
+    )
+    true
+}
+
 // A refused write on a Durable or Direct handle still reached the disk.
 // Returns its range, or an empty one when nothing was written.
 fn refused_write(
@@ -1250,7 +1268,8 @@ fn refused_write(
             | FilePosixMetadata(..)
             | EffectiveUid(..)
             | CreateMode(..)
-            | SetMode(..) => return (0, 0)
+            | SetMode(..)
+            | WriteBehind(..) => return (0, 0)
     }
     let f = file_handle(session, id)
     if f.durable {
@@ -2012,7 +2031,8 @@ fn request(
                 | FilePosixMetadata(..)
                 | EffectiveUid(..)
                 | CreateMode(..)
-                | SetMode(..) => Failed(error),
+                | SetMode(..)
+                | WriteBehind(..) => Failed(error),
         }
         let _ = answer(mut s, take c, reply)
         return
@@ -2061,7 +2081,8 @@ fn request(
                     | FilePosixMetadata(..)
                     | EffectiveUid(..)
                     | CreateMode(..)
-                    | SetMode(..) => None,
+                    | SetMode(..)
+                    | WriteBehind(..) => None,
             },
             sim.world.Eio
                 | sim.world.SyncUnknown
@@ -2113,14 +2134,15 @@ fn request(
             | FilePosixMetadata(..)
             | EffectiveUid(..)
             | CreateMode(..)
-            | SetMode(..) => false
+            | SetMode(..)
+            | WriteBehind(..) => false
     }
     if io_fault(fault) && !barrier {
         let node = match op {
             Write(file: id, ..) => file_handle(session, id).node,
             WriteAt(file: id, ..) | ZeroAt(file: id, ..) => file_handle(session, id).node,
             Read(file: id, ..) => file_handle(session, id).node,
-            ReadAt(file: id, ..) => file_handle(session, id).node,
+            ReadAt(file: id, ..) | WriteBehind(file: id, ..) => file_handle(session, id).node,
             Close(file: id) => file_handle(session, id).node,
             Open(..)
                 | OpenDir(..)
@@ -2198,7 +2220,8 @@ fn request(
                 | FilePosixMetadata(..)
                 | EffectiveUid(..)
                 | CreateMode(..)
-                | SetMode(..) => Failed(Other(5))
+                | SetMode(..)
+                | WriteBehind(..) => Failed(Other(5))
         }
         if !answer(mut s, take c, r) {
             undelivered(mut fs, mut session, node, "refused")
@@ -2409,15 +2432,7 @@ fn request(
         },
         Sync(file: id) => {
             let file = file_handle(session, id)
-            let generation = fs.nodes[file.node].writeback_error
-            let fault: Option[sim.world.Fault] = if file.seen_writeback < generation {
-                let _ = map.update(
-                    mut session.files,
-                    id,
-                    scoped fn(mut f: OpenFile) {
-                        f.seen_writeback = generation
-                    },
-                )
+            let fault: Option[sim.world.Fault] = if reports_writeback(fs, mut session, id) {
                 Some(WritebackError)
             } else {
                 fault
@@ -2544,6 +2559,19 @@ fn request(
                     mut s,
                     take c,
                 )
+            }
+        },
+        WriteBehind(file: id, at: at, len: len) => {
+            let file = file_handle(session, id)
+            if !file.writable {
+                refuse(mut s, take c, Denied)
+            } else if len > 9223372036854775807 || at > 9223372036854775807 - len {
+                refuse(mut s, take c, Other(27))
+            } else if at != 0 && reports_writeback(fs, mut session, id) {
+                // The stranded bytes stay lost, and a later sync does not report them.
+                refuse(mut s, take c, Other(5))
+            } else {
+                let _ = answer(mut s, take c, Done)
             }
         },
         Close(file: id) => {

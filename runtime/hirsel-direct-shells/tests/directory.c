@@ -246,6 +246,7 @@ static uint8_t position_server(Word ctx, Word *result, Word *input) {
     reply(ctx, port, request(ctx, port, 13, 74, far_at, 4), 0, 0, 0, 0);
     reply(ctx, port, request(ctx, port, 24, 74, far_at, 4097), 0, 0, 0, 0);
     reply(ctx, port, request(ctx, port, 24, 74, 0, 0), 1, 5, 5, 0);
+    reply(ctx, port, request(ctx, port, 38, 74, far_at, 4097), 1, 5, 5, 5);
     reply(ctx, port, request(ctx, port, 18, 74, 0, 0), 0, 0, 0, 0);
     reply(ctx, port, request(ctx, port, 0, 0, 3, 2), 6, 75, 0, 0);
     reply(ctx, port, request(ctx, port, 18, 75, 0, 0), 0, 0, 0, 0);
@@ -282,6 +283,8 @@ static void served_positions(Word ctx) {
     assert(file_at(ctx, 173, file, INT64_MAX, 1).error == (5 | (27UL << 32)));
     assert(!ok(file_at(ctx, 173, file, far_at, 4097)));
     assert(file_at(ctx, 173, file, 0, 0).error == (5 | (5UL << 32)));
+    assert(file_at(ctx, 178, file, INT64_MAX, 1).error == (5 | (27UL << 32)));
+    assert(file_at(ctx, 178, file, far_at, 4097).error == (5 | (5UL << 32)));
     ok(hirsel_core_host_op(ctx, 3, file, NULL, 0, 0));
     gone(ctx, file_at(ctx, 173, file, 0, 1));
     file = ok(hirsel_core_host_op(ctx, 0, dir, &name, 2, 0));

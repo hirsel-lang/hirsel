@@ -4387,6 +4387,52 @@
     mov x0, #-13
     finish
 
+// file_write_behind(handle, at, len) starts writing [at, at + len) to the device, then waits for
+// [0, at). It skips an empty range, since a zero length means the rest of the file. ENOSYS is
+// ignored only if a call that cannot report a file's error also returns it.
+.section .text.file_write_behind,"ax"
+    tbz x0, #33, .Lbehind_denied
+    adds x9, x1, x2
+    b.cs .Lbehind_range
+    b.mi .Lbehind_range
+    mov w9, w0
+    mov x10, x1
+    mov x8, #84
+    cbz x2, .Lbehind_wait
+    mov w0, w9
+    mov x3, #2 // SYNC_FILE_RANGE_WRITE
+    svc #0
+    tbnz x0, #63, .Lbehind_error
+.Lbehind_wait:
+    mov x0, #0
+    cbz x10, .Lbehind_done
+    mov w0, w9
+    mov x1, #0
+    mov x2, x10
+    mov x3, #7 // SYNC_FILE_RANGE_WAIT_BEFORE | WRITE | WAIT_AFTER
+    svc #0
+    tbnz x0, #63, .Lbehind_error
+.Lbehind_done:
+    finish
+.Lbehind_error:
+    cmn x0, #38
+    b.ne .Lbehind_done
+    mov w0, w9
+    mov x1, #0
+    mov x2, #1
+    mov x3, #0
+    svc #0
+    cmn x0, #38
+    mov x9, #-38
+    csel x0, xzr, x9, eq
+    finish
+.Lbehind_range:
+    mov x0, #-27
+    finish
+.Lbehind_denied:
+    mov x0, #-13
+    finish
+
 // openat(x0, x1) for a directory descriptor: O_PATH | O_DIRECTORY | O_CLOEXEC and \extra.
 .macro create_open extra=0
     mov x2, #0x280000

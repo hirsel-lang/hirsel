@@ -661,7 +661,7 @@ from one, and a crash ends it where it falls. The store is the one durability co
 commit to a disk store survives any crash once `store.durable` has returned for it
 ([store](../../core/std/api/store.md)), and nothing else promises that work survives a
 crash. `host.sync` and `host.sync_dir` are the host barriers beneath it
-([core](core.md#contracts-the-signatures-do-not-state)). A program whose work must survive
+([core](core.md#contracts-the-signatures-do-not-state)); `host.write_behind` is not one. A program whose work must survive
 a crash without repeating an outside effect wraps each such effect in the store's step
 library, which commits a started row before the effect and its result before the result is
 used ([runner](../../core/std/api/runner.md#store-triggers)).

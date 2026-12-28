@@ -73,7 +73,9 @@ void hirsel_core_ready(uint64_t token);
 HirselCoreHostOutcome hirsel_core_host_op(HirselCoreContext *, uint8_t op, uint64_t handle, HirselCoreBuffer *operand, uint8_t mode, uint64_t site);
 /* Live only. 14 Rename and 214 RenameDir take two paths of one or more components.
    214 follows no link in them and refuses an existing target. 173 ZeroAt takes an open
-   file, a byte offset in place of name and a length in place of data.
+   file, a byte offset in place of name and a length in place of data. 178 WriteBehind
+   takes the same operands, starts writeback of that range, waits for the bytes before
+   it, and makes nothing durable.
    81 OpenRegular, 82 ClassifyExecutable, 83 ReadLink,
    84 CreateExecutable, 85 CreateLink. Name is one component, NULL for 82. For 81 it is a
    path of one or more components, none of which may be a symlink.

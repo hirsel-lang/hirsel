@@ -77,7 +77,8 @@ renameatx_np publication. Use a private 0700 directory, verify the clone
 and its permissions, and keep it through reap. Sync, fsync and fdatasync
 all issue F_FULLFSYNC. Flush the staged file before publication and the
 directory afterwards. A directory flush error leaves visibility committed.
-The fcntl export accepts integer operands. The preadv2/pwritev2 forms
+write_behind does nothing and returns zero, so fsync reports every
+writeback error. The fcntl export accepts integer operands. The preadv2/pwritev2 forms
 require zero flags and an explicit offset. The rt_sigprocmask form uses
 operations 0/1/2, eight-byte masks and Darwin signal numbers.
 

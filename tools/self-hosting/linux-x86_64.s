@@ -5160,6 +5160,59 @@
     mov rax, -13
     finish
 
+# file_write_behind(handle, at, len) starts writing [at, at + len) to the device, then waits for
+# [0, at). It skips an empty range, since a zero length means the rest of the file. ENOSYS is
+# ignored only if a call that cannot report a file's error also returns it.
+.section .text.file_write_behind,"ax"
+    mov rax, 0x200000000
+    test rdi, rax
+    jz .Lbehind_denied
+    mov r8, rsi
+    add rsi, rdx
+    jc .Lbehind_range
+    js .Lbehind_range
+    mov rsi, r8
+    mov edi, edi
+    test rdx, rdx
+    jz .Lbehind_wait
+    mov r10d, 2  # SYNC_FILE_RANGE_WRITE
+    mov eax, 277
+    syscall
+    test rax, rax
+    js .Lbehind_error
+.Lbehind_wait:
+    xor eax, eax
+    test r8, r8
+    jz .Lbehind_done
+    xor esi, esi
+    mov rdx, r8
+    mov r10d, 7  # SYNC_FILE_RANGE_WAIT_BEFORE | WRITE | WAIT_AFTER
+    mov eax, 277
+    syscall
+    test rax, rax
+    js .Lbehind_error
+.Lbehind_done:
+    finish
+.Lbehind_error:
+    cmp rax, -38
+    jne .Lbehind_done
+    xor esi, esi
+    mov edx, 1
+    xor r10d, r10d
+    mov eax, 277
+    syscall
+    cmp rax, -38
+    mov eax, 0
+    je .Lbehind_done
+    mov rax, -38
+    finish
+.Lbehind_range:
+    mov rax, -27
+    finish
+.Lbehind_denied:
+    mov rax, -13
+    finish
+
 .section .text.wall_ms,"ax"
     sub rsp, 16
     xor edi, edi
