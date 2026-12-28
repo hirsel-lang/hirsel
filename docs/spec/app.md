@@ -456,7 +456,7 @@ The holder keeps serving through earlier failures and refusals. The host asks fo
 
 Only the latest saved plan decides which removals to start, including after a restart. Once the Catalog records a Fleet retirement request, it repeats that same request until the controller gives a final answer. A replacement plan must wait for that answer. If the replacement fails after retirement, the failure names both members. The host keeps the retired member's Store. Use `hirsel rollback` to bring it back with its data.
 
-`hirsel deploy` can return while a member is still draining. The host finishes removals on its own, including after a restart. The installation reports `settled: false` until the groups are gone. Their names stay with the installation.
+An update or rollback succeeds once the members that it leaves out have ended. The command waits for them up to 15 seconds, or as long as `--wait` allows. A member that is still draining then has the state `retiring`, and the command exits 75. If a removal was refused, the member has the state `failed` with the reason, and the command exits 1. The host finishes removals on its own, including after a restart. The installation reports `settled: false` until the groups are gone. Their names stay with the installation.
 
 An update can add, remove and change the sites of an installed member. The old sites serve until the member's new release is installed. A failed update keeps them, and a rollback restores those of its release. A name that another App uses refuses the whole update before anything changes. To move a site between two members that both stay in the App, remove it in one update and add it in a later one.
 

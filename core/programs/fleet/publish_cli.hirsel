@@ -12,6 +12,9 @@ const PLACES_MOVE_MS: u64 = 15000
 
 const PLACES_POLL_MS: u64 = 250
 
+/// How long a finished update waits for the members it leaves out to end.
+const REMOVALS_MS: u64 = 15000
+
 /// How many created Places one member's report shows.
 const PLACES_SHOWN: u64 = 8
 
@@ -3144,8 +3147,118 @@ fn serving_revision(
     }
 }
 
-/// Deploys `plan` and prints one line per member. Status 0 means every member runs this release.
+/// The members that this update leaves out and that have not ended, one line each. Waits as long as
+/// the caller asked, or else a bounded time.
+fn leaving_members(
+    catalog: platform.operator.CatalogStore,
+    plan: platform.operator.DeploymentPlan,
+    send: scoped fn(platform.operator.Ask) -> Option[platform.operator.Answer] waits,
+    patience: platform.operator.Patience,
+) -> (String, u8) waits {
+    let Some(install) = view plan.installation else {
+        return ("", 0)
+    }
+    if option.is_none(plan.previous) || option.is_some(install.attachment) {
+        return ("", 0)
+    }
+    let revision = platform.operator.revision_digest(catalog, plan)
+    let until: Until = match patience {
+        WhileWorking(clock, _) => within(clock, REMOVALS_MS),
+        Once(asked) => asked,
+    }
+    loop {
+        let answer = send(InstallationAsk(clone(install.tenant), clone(install.alias)))
+        let mut out = ""
+        let mut status = 0u8
+        let line = scoped fn(name: String, state: String, why: String) -> String {
+            format_outcome(
+                name,
+                state,
+                Some(clone(why)),
+                None,
+                catalog,
+                std.hex.encode(revision),
+                None,
+                None,
+            )
+        }
+        if let Some(InstallationAnswer(Some(receipt))) = view answer {
+            if receipt.revision != revision {
+                return ("", 0)
+            }
+            for holding in receipt.resources.holdings {
+                if list.any(
+                    install.members,
+                    scoped fn(member: String) -> bool {
+                        holding.name == "\(plan.name)-\(member)"
+                    },
+                ) {
+                    continue
+                }
+                match view receipt.removal_failure {
+                    Some(why) if string.contains(why, " \(holding.name): ") => {
+                        string.push(mut out, line(holding.name, "failed", why))
+                        status = 1
+                    },
+                    Some(_) | None => {
+                        string.push(
+                            mut out,
+                            line(
+                                holding.name,
+                                "retiring",
+                                "the host is still removing this member and finishes on its own",
+                            ),
+                        )
+                        if status == 0 {
+                            status = HELD
+                        }
+                    },
+                }
+            }
+        } else {
+            string.push(
+                mut out,
+                line(
+                    install.alias,
+                    "unknown",
+                    "the host did not report whether the members left out have ended",
+                ),
+            )
+            status = UNAVAILABLE
+        }
+        if status == 0 || status == 1 || result.is_err(next_observation(until)) {
+            return (take out, status)
+        }
+        if let Never = until {
+            return (take out, status)
+        }
+    }
+}
+
+/// Deploys `plan` and prints one line per member. Status 0 means that every member runs this release
+/// and that the members it leaves out have ended.
 fn deploy_release(
+    client: platform.operator.OperatorClient,
+    catalog: platform.operator.CatalogStore,
+    release: Release,
+    plan: platform.operator.DeploymentPlan,
+    consent: Consent,
+    send: scoped fn(platform.operator.Ask) -> Option[platform.operator.Answer] waits,
+    patience: platform.operator.Patience,
+) -> Result[(String, u8), PublishRefusal] waits {
+    let (
+        mut lines,
+        status,
+    ) = deploy_members(client, catalog, release, plan, consent, send, patience)?
+    if status != 0 {
+        return Ok((take lines, status))
+    }
+    let (leaving, left) = leaving_members(catalog, plan, send, patience)
+    string.push(mut lines, leaving)
+    Ok((take lines, left))
+}
+
+fn deploy_members(
     client: platform.operator.OperatorClient,
     catalog: platform.operator.CatalogStore,
     release: Release,
