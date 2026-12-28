@@ -5397,11 +5397,11 @@ verified image descriptor at entry. A serving child receives its private control
 and connected Front stream (7). HTTP and SSE reach its router through host ingress. A dedicated
 raw protocol service may receive a separate listener under its declared network grants.
 
-The Linux service uses managed lifecycle. The development launcher tracks direct children.
+A Linux service uses a delegated cgroup v2 subtree when it can create one with
+the memory controller. With `host.require_cgroups=1`, startup fails before
+binding public sockets or opening stores if delegation is unavailable.
 
-- Managed lifecycle requires a delegated cgroup v2 subtree and fails startup before
-  opening stores or binding sockets if one cannot be opened (no cgroup2 mount or cgroup v2
-  membership, membership outside every cgroup2 root, or a non-delegated cgroup directory).
+- With delegation, each process tree has its own memory account.
   The launcher uses a subtree keyed by its state directory, found through
   `/proc/self/mountinfo`: the cgroup2 mount whose root holds the `0::` path of
   `/proc/self/cgroup`, joined with that path less the root, so a relocated or namespaced
@@ -5409,16 +5409,20 @@ The Linux service uses managed lifecycle. The development launcher tracks direct
   `hirsel-launcher`. Its marked delegated parent holds the state-keyed workload directory.
   A launcher alone in a group that carries systemd's `user.delegate` mark moves itself to
   that subgroup, so `Delegate=yes` is enough. The launcher enables the available memory and
-  pids controllers for this subtree. It never moves another process. Where the group holds
-  one, carries no mark or lacks a controller, children start without it: a memory limit
-  refuses its workload and compiler calls answer `Unavailable`. These delegations still
-  manage child lifetimes. Each child is born in its own cgroup with a pidfd. After the leader exits,
+  pids controllers for this subtree. It never moves another process. A missing
+  pids controller can leave compiler calls unavailable. Each child is born in its own cgroup with a pidfd. After the leader exits,
   the launcher requests `cgroup.kill` and reads `cgroup.events`. If the cgroup is still
   populated, epoll waits for a population change. The launcher reports `Ended` after
   observing `populated 0`, reaping any adopted descendants and removing the cgroup. An
   explicit kill targets the whole cgroup.
-- Direct-child tracking creates and recovers no cgroups. The pidfd tracks and reaps the direct child; its descendants can
-  outlive it and can keep inherited descriptors open.
+- Without delegation, the service logs one warning and reports it in `hirsel status`.
+  The launcher tracks leaders with pidfds and starts each child in a new session.
+  It stops the child's process group while it still owns the leader's PID and
+  reaps adopted children. Descendants that leave the group can survive and there
+  is no cgroup inventory to recover after a launcher crash. Cgroup memory, CPU
+  and swap limits, packed worker memory accounting and OOM reports are unavailable.
+  The process CPU clock and application deadlines still work. Linux development
+  launches use the same process group cleanup.
 
 **macOS** (macOS slice S12). macOS has no cgroups, so the launcher
 tracks direct children. It starts each child with
@@ -5995,9 +5999,7 @@ child of any group; `child_mode_authority`, for descriptors and the control sock
 `collect_reservation_handoff`; and L46 (RUNNER-SPEC §14.3), where a child's end samples
 its listener before the watch resumes. The delegated `cgroup_lifecycle` law checks
 that a successor recovers the predecessor's cgroup inventory and that an ordinary child's
-grandchild PID is gone by `Ended`, and `law_managed_lifecycle_fails_without_delegation`
-checks that managed startup fails startup without a delegatable cgroup v2 subtree
-instead of falling back silently. The platform host suite
+grandchild PID is gone by `Ended`. The platform host suite
 (`platform_laws.hirsel`) also covers `collect_reservation_handoff`'s host half,
 admit-after-collect, store-identity enforcement, and drift-retry pause recovery.
 

@@ -84,6 +84,17 @@ Accepts a `u64` in milliseconds from 1 through 18446744073709. Defaults to 30000
 
 Makes an idle Place eligible for passivation. Pending durable wake obligations still govern wakeup.
 
+<a id="host-require-cgroups"></a>
+
+## `host.require_cgroups`
+
+Accepts `0` (the default) or `1`. With `1` a Linux host refuses to start
+without a writable cgroup v2 delegation with memory control. With `0` the
+host can start without cgroups. In that case the startup log and `hirsel status`
+report that cgroup memory and CPU limits are not enforced. Swap limits, packed
+worker memory accounting and OOM reports are unavailable. Shutdown uses
+process groups, so descendants that leave their group can survive.
+
 <a id="host-guest-max-ms"></a>
 
 ## `host.guest_max_ms`

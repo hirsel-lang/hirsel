@@ -708,7 +708,9 @@ deploy. A release of an App that this host serves asks nobody.
   tells the Apps of other hosts to its own host's Catalog when something changed, and every ten
   seconds (`HeldAppsAsk`). It uses only what the App's current holder said in its current
   incarnation. An App whose holder does not answer has the health Unknown, with that reason.
-  `hirsel status` shows this state and the host.
+  `hirsel status --group NAME` shows this state and the host. On Linux, both
+  this command and `hirsel status` report when the selected host runs without
+  [cgroup limits](../launch-settings.md#host-require-cgroups).
 - **Members on different hosts.** Each member of a revision settles alone with its own holder's
   result, as members on one host do: a refused member does not change the others. A member that
   waits for an App on another host goes on when that App serves the selected activation or is

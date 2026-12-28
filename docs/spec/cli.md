@@ -105,8 +105,10 @@ The service account owns the local operator socket in the state directory.
 
 `hirsel host run [--state DIR] [--ports HTTP[,HTTPS[,QUIC]]]` adopts the
 named systemd sockets when activation metadata is present. Otherwise it binds
-the public ports directly on IPv4 and IPv6. It requires a delegated cgroup v2
-subtree in either mode.
+the public ports directly on IPv4 and IPv6. On Linux the launcher uses a
+writable cgroup v2 delegation when available. Without one it logs a warning
+once and shows it in `hirsel status`. Set `host.require_cgroups=1` to refuse
+startup without delegation. See [host settings](../launch-settings.md#host-require-cgroups).
 `--settings FILE` reads a `host_v1.Host` document, and `--set NAME=NUMBER` wins over
 the file. `host.bucket.cred` takes text, and only `sealed:fleet_bucket`.
 `host.edge.tls` takes `host` or `proxy`. A setting the
@@ -848,6 +850,10 @@ command compares the two. `local_copy` is `same` when they agree and `none` when
 that differs exits 75 and names the field, and a copy that is damaged or not private to
 the user exits 75 and names the record. Neither shows the host's plan or its digest. An unknown ID, another host and
 a missing or unusable answer exit as for `op get`.
+
+`hirsel status` shows the host. A Linux host running without a delegated cgroup
+includes the warning once in text and as `result.warning` in JSON. A group
+status includes the same warning.
 
 `hirsel status --group NAME[@INCARNATION]`, `ps` and `host show` read the same host's
 groups and node ledger ([Workloads](cli-tools.md#workloads)). They change nothing and start
