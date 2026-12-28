@@ -311,7 +311,26 @@ fn write_launcher(
     let mut w = take output
     let codec: std.codec.Codec[launcher.Request] = std.codec.of()
     let mut body: Bytes = list.with_capacity(launcher.SESSION_MAX)
-    while let Ok(take req) = channel.receive(rx) {
+    let mut written = 0u64
+    loop {
+        let next = if written == 0u64 {
+            result.ok(channel.receive(rx))
+        } else {
+            match channel.try_receive(rx) {
+                Ok(take req) => Some(take req),
+                Error(Empty) => {
+                    if let Error(_) = channel.send(to, LauncherWrote(written)) {
+                        return
+                    }
+                    written = 0
+                    continue
+                },
+                Error(Closed) => None,
+            }
+        }
+        let Some(take req) = take next else {
+            return
+        }
         list.clear(mut body)
         std.codec.put_u32(mut body, launcher.SESSION_VERSION)
         if result.is_err(std.codec.encode_bounded(codec, mut body, req, launcher.MAX_FRAME))
@@ -319,6 +338,7 @@ fn write_launcher(
             let _ = channel.send(to, Lost)
             return
         }
+        written += 1
     }
 }
 
@@ -352,20 +372,45 @@ fn listen_private(n: Net, err: Stderr, name: String) -> Result[UnixListener, Exi
     }
 }
 
-fn queue_launcher(to: Sender[launcher.Request], take r: launcher.Request) -> bool waits {
-    result.is_ok(channel.send(to, take r))
+const LAUNCHER_ROOM: u64 = 512u64
+
+// The requests for the launcher. The Catalog's loop reads the launcher's events, and the launcher
+// stops reading requests while its events wait. So the loop never waits for the launcher's
+// writer: a request that finds no room in the writer's channel stays here.
+type Outbox {
+    to: Sender[launcher.Request],
+    room: u64,
+    // In reverse order.
+    ready: List[launcher.Request],
+    incoming: List[launcher.Request],
 }
 
-fn queue_all(
-    to: Sender[launcher.Request],
-    take reqs: List[launcher.Request],
-    initial: bool,
-) -> bool waits {
-    let mut ok = initial
+fn outbox(take to: Sender[launcher.Request]) -> Outbox {
+    Outbox(to: take to, room: LAUNCHER_ROOM, ready: list.new(), incoming: list.new())
+}
+
+fn post(mut o: Outbox, take reqs: List[launcher.Request]) -> bool waits {
     for take req in reqs {
-        ok = ok && queue_launcher(to, take req)
+        list.push(mut o.incoming, take req)
     }
-    ok
+    post_waiting(mut o)
+}
+
+fn post_waiting(mut o: Outbox) -> bool waits {
+    while o.room != 0u64 {
+        if list.len(o.ready) == 0u64 {
+            o.ready = replace(mut o.incoming, list.new())
+            list.reverse(mut o.ready)
+        }
+        let Some(take req) = list.pop(mut o.ready) else {
+            return true
+        }
+        if let Error(_) = channel.send(o.to, take req) {
+            return false
+        }
+        o.room -= 1
+    }
+    true
 }
 
 fn joining(i: platform.Input) -> bool {
@@ -384,6 +429,7 @@ fn joining(i: platform.Input) -> bool {
             | platform.HungUp(..)
             | platform.Flushed(..)
             | platform.Wrote(..)
+            | platform.LauncherWrote(..)
             | platform.LinkAsked(..)
             | platform.WireJoined(..)
             | platform.OperatorPairAsked(..)
@@ -816,7 +862,8 @@ fn serve_catalog(
     let (
         launcher_tx,
         launcher_rx,
-    ): (Sender[launcher.Request], Receiver[launcher.Request]) = channel.new(512u64)
+    ): (Sender[launcher.Request], Receiver[launcher.Request]) = channel.new(LAUNCHER_ROOM)
+    let mut requests = outbox(take launcher_tx)
     let writing_launcher = launcher_writer(tasks, take output, take launcher_rx, channel.sender(to))
     let reading = task.spawn(tasks, bytes 33554432u64, take input, channel.sender(to), read_events)
     let link_listener = listen_private(n, err, LINK_SOCKET)?
@@ -875,10 +922,7 @@ fn serve_catalog(
         None => None,
     }
     let mut driving = platform.driver(tasks, c, take to)
-    let mut sent = true
-    for take req in hello {
-        sent = sent && queue_launcher(launcher_tx, take req)
-    }
+    let mut sent = post(mut requests, take hello)
     platform.settle(mut driving, mut h)
     while sent {
         let Ok(take received) = channel.receive(from) else {
@@ -894,6 +938,10 @@ fn serve_catalog(
             }
             let _ = stderr.write(err, take line)
             break
+        } else if let LauncherWrote(count) = view received {
+            requests.room += count
+            sent = post_waiting(mut requests)
+            continue
         } else if let WireJoined(..) = view received {
             let WireJoined(conn, take key, take frames) = take received else {
                 break
@@ -930,7 +978,7 @@ fn serve_catalog(
                     if let Some(take w) = take writer {
                         let _ = task.cancel_join(take w)
                     }
-                    sent = queue_all(launcher_tx, platform.detach(mut h, conn), sent)
+                    sent = post(mut requests, platform.detach(mut h, conn))
                     continue
                 }
                 send_pending(mut h, mut open, c)
@@ -1041,6 +1089,7 @@ fn serve_catalog(
                     | platform.HungUp(..)
                     | platform.Flushed(..)
                     | platform.Wrote(..)
+                    | platform.LauncherWrote(..)
                     | platform.LinkAsked(..)
                     | platform.WireJoined(..)
                     | platform.OperatorPairAsked(..)
@@ -1137,6 +1186,7 @@ fn serve_catalog(
                 | platform.Joined(..)
                 | platform.Asked(..)
                 | platform.Wrote(..)
+                | platform.LauncherWrote(..)
                 | platform.LinkJoined(..)
                 | platform.LinkAsked(..)
                 | platform.WireJoined(..)
@@ -1245,6 +1295,7 @@ fn serve_catalog(
                 | platform.HungUp(..)
                 | platform.Flushed(..)
                 | platform.Wrote(..)
+                | platform.LauncherWrote(..)
                 | platform.LinkJoined(..)
                 | platform.LinkAsked(..)
                 | platform.WireJoined(..)
@@ -1289,9 +1340,7 @@ fn serve_catalog(
             },
             None => (),
         }
-        for take req in reqs {
-            sent = sent && queue_launcher(launcher_tx, take req)
-        }
+        sent = post(mut requests, take reqs) && sent
         if reconciled {
             if let Some(take op_listener) = replace(mut operator_listener, None) {
                 accepting = Some(task.spawn(
@@ -1320,9 +1369,8 @@ fn serve_catalog(
                 ))
             }
         }
-        for take req in answer(mut h, mut conns, c, platform.reply_limit_of(policy)) {
-            sent = sent && queue_launcher(launcher_tx, take req)
-        }
+        sent = post(mut requests, answer(mut h, mut conns, c, platform.reply_limit_of(policy)))
+            && sent
         if let Some(take line) = platform.bucket_log_line(mut h, host.mono_ns(c)) {
             let _ = stderr.write(err, take line)
         }
