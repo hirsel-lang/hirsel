@@ -1,0 +1,729 @@
+// ML-KEM polynomials and four Keccak permutations on AVX2.
+//
+// A polynomial is 256 u16s below q = 3329, in the order FIPS 203 gives them, before and
+// after every routine here. Products are Montgomery products with R = 2^16. The offsets
+// below are those of kem_table in runtime/hirsel-rt-tls/pq/mlkem_poly.hirsel, whose first
+// 256 bytes are 17^BitRev7(i) * R mod q.
+const kem_forward: u64 = 256
+
+const kem_backward: u64 = 352
+
+const kem_rotate8: u64 = 448
+
+const kem_triples: u64 = 480
+
+const kem_accepted: u64 = 496
+
+const kem_signs: u64 = 624
+
+const rsi: u8 = 6
+
+const vpmullw: u32 = 0x11d5
+
+const vpmulhw: u32 = 0x11e5
+
+const vpmulhuw: u32 = 0x11e4
+
+const vpmulhrsw: u32 = 0x120b
+
+const vpmaddwd: u32 = 0x11f5
+
+const vpaddb: u32 = 0x11fc
+
+const vpaddw: u32 = 0x11fd
+
+const vpaddq: u32 = 0x11d4
+
+const vpsubb: u32 = 0x11f8
+
+const vpsubw: u32 = 0x11f9
+
+const vpsubd: u32 = 0x11fa
+
+const vpminuw: u32 = 0x123a
+
+const vpcmpgtw: u32 = 0x1165
+
+const vpand: u32 = 0x11db
+
+const vpandn: u32 = 0x11df
+
+const vpor: u32 = 0x11eb
+
+const vpsignw: u32 = 0x1209
+
+const vpsllw: u32 = 0x11f1
+
+const vpblendw: u32 = 0x130e
+
+const vpacksswb: u32 = 0x1163
+
+const vpunpcklbw: u32 = 0x1160
+
+const vpunpckhbw: u32 = 0x1168
+
+const vpunpckldq: u32 = 0x1162
+
+const vpunpckhdq: u32 = 0x116a
+
+const vpunpcklqdq: u32 = 0x116c
+
+const vpunpckhqdq: u32 = 0x116d
+
+const vshufps: u32 = 0x01c6
+
+const vperm2i128: u32 = 0x1346
+
+const vinserti128: u32 = 0x1338
+
+const vextracti128: u32 = 0x1339
+
+const vpmovzxbw: u32 = 0x1230
+
+const vpbroadcastw: u32 = 0x1279
+
+const vpbroadcastd: u32 = 0x1258
+
+const vpbroadcastq: u32 = 0x1259
+
+const vmovd: u32 = 0x116e
+
+const vmovq_load: u32 = 0x217e
+
+const vmovq_store: u32 = 0x11d6
+
+const vmovhps_load: u32 = 0x0116
+
+const vmovhps_store: u32 = 0x0117
+
+fn vex_imm(mut code: Bytes, form: u32, reg: u8, first: u8, second: u8, imm: u8) {
+    vex_reg(mut code, true, form, reg, first, second)
+    list.push(mut code, imm)
+}
+
+// Shift groups name the operation in the register field and the destination in VEX.vvvv.
+fn vex_shift(mut code: Bytes, form: u32, operation: u8, to: u8, from: u8, count: u8) {
+    vex_imm(mut code, form, operation, to, from, count)
+}
+
+fn shift_words_left(mut code: Bytes, to: u8, from: u8, count: u8) {
+    vex_shift(mut code, 0x1171, 6, to, from, count)
+}
+
+fn shift_words_right(mut code: Bytes, to: u8, from: u8, count: u8) {
+    vex_shift(mut code, 0x1171, 2, to, from, count)
+}
+
+fn vector_load(mut code: Bytes, to: u8, base: u8, offset: u64) {
+    vex_mem(mut code, true, vload, to, 0, base, offset)
+}
+
+fn vector_store(mut code: Bytes, from: u8, base: u8, offset: u64) {
+    vex_mem(mut code, true, vstore, from, 0, base, offset)
+}
+
+// form reg,[base+offset+rax*2^scale]
+fn vex_indexed(mut code: Bytes, form: u32, reg: u8, base: u8, scale: u8, offset: u64) {
+    vex(mut code, true, form, reg, 0, false)
+    list.push(mut code, 0x84 + reg % 8 * 8)
+    list.push(mut code, scale * 64 + base)
+    list.put_word_le(mut code, int.narrow::[u64, u32](offset))
+}
+
+// Clobbers eax.
+fn splat(mut code: Bytes, to: u8, value: u32) {
+    list.push(mut code, 0xb8) // mov eax,value
+    list.put_word_le(mut code, value)
+    vex_reg(mut code, false, vmovd, to, 0, 0)
+    vex_reg(mut code, true, vpbroadcastd, to, 0, to)
+}
+
+fn splat_words(mut code: Bytes, to: u8, value: u32) {
+    splat(mut code, to, value * 0x10001)
+}
+
+// ymm8 = q, ymm9 = 1/q mod R
+fn kem_modulus(mut code: Bytes) {
+    splat_words(mut code, 8, 3329)
+    splat_words(mut code, 9, 62209)
+}
+
+// to = to * factor / R, where scaled = factor/q mod R. Clobbers ymm12.
+fn kem_multiply(mut code: Bytes, to: u8, from: u8, factor: u8, scaled: u8) {
+    vex_reg(mut code, true, vpmullw, 12, from, scaled)
+    vex_reg(mut code, true, vpmulhw, to, from, factor)
+    vex_reg(mut code, true, vpmulhw, 12, 12, 8)
+    vex_reg(mut code, true, vpsubw, to, to, 12)
+}
+
+// (x, y) = (x + zy, x - zy) with z in ymm10 and z/q in ymm11. Clobbers ymm12 and ymm13.
+fn kem_butterfly(mut code: Bytes, x: u8, y: u8) {
+    kem_multiply(mut code, 13, y, 10, 11)
+    vex_reg(mut code, true, vpsubw, y, x, 13)
+    vex_reg(mut code, true, vpaddw, x, x, 13)
+}
+
+// (x, y) = (x + y, z(y - x))
+fn kem_unbutterfly(mut code: Bytes, x: u8, y: u8) {
+    vex_reg(mut code, true, vpsubw, 13, y, x)
+    vex_reg(mut code, true, vpaddw, x, x, y)
+    kem_multiply(mut code, y, 13, 10, 11)
+}
+
+fn kem_scaled(mut code: Bytes) {
+    vex_reg(mut code, true, vpmullw, 11, 10, 9)
+}
+
+fn kem_root(mut code: Bytes, k: u64) {
+    vex_mem(mut code, true, vpbroadcastw, 10, 0, rsi, 2 * k)
+    kem_scaled(mut code)
+}
+
+// Any i16 to its residue in 0..=q. ymm14 = 20159. Clobbers ymm12.
+fn kem_settle(mut code: Bytes, x: u8) {
+    vex_reg(mut code, true, vpmulhw, 12, x, 14)
+    vex_shift(mut code, 0x1171, 4, 12, 12, 10) // vpsraw
+    vex_reg(mut code, true, vpmullw, 12, 12, 8)
+    vex_reg(mut code, true, vpsubw, x, x, 12)
+}
+
+// The other of x and x -+ q is at least 2^15 as a u16. Clobbers ymm12.
+fn kem_fold(mut code: Bytes, x: u8, negative: bool) {
+    let form = if negative {
+        vpaddw
+    } else {
+        vpsubw
+    }
+    vex_reg(mut code, true, form, 12, x, 8)
+    vex_reg(mut code, true, vpminuw, x, x, 12)
+}
+
+fn kem_eight(mut code: Bytes, form: u32) {
+    for i in 0u8 .. 8u8 {
+        vex_mem(mut code, true, form, i, 0, rdi, 64 * int.widen::[u8, u64](i))
+    }
+}
+
+// Add to rdi and step eax or ecx, then repeat while the step leaves it nonzero.
+fn kem_again(mut code: Bytes, step: Bytes, top: u64) {
+    list.append(mut code, step)
+    branch_back(mut code, jne, top)
+}
+
+fn kem_pair(mut code: Bytes, form: u32, low: u8, high: u8) {
+    vex_imm(mut code, form, 2, 0, 1, low)
+    vex_imm(mut code, form, 1, 0, 1, high)
+    vex_reg(mut code, true, vload, 0, 0, 2)
+}
+
+fn kem_interleave(mut code: Bytes, low: u32, high: u32) {
+    vex_reg(mut code, true, low, 2, 0, 1)
+    vex_reg(mut code, true, high, 1, 0, 1)
+    vex_reg(mut code, true, vload, 0, 0, 2)
+}
+
+// The roots of one layer for the 32 coefficients in ymm0 and ymm1. rax = 2 * block.
+fn kem_roots_for(mut code: Bytes, form: u32, scale: u8, masks: u64) {
+    vex_indexed(mut code, form, 10, rsi, scale, 16 << int.widen::[u8, u64](scale))
+    if masks != 0 {
+        vex_mem(mut code, true, vpshufb, 10, 10, rsi, masks)
+    }
+    kem_scaled(mut code)
+}
+
+// kem_ntt(a, table)
+fn x86_kem_ntt(mut code: Bytes) {
+    kem_modulus(mut code)
+    splat_words(mut code, 14, 20159)
+    list.append(mut code, b"\xb9\x02\x00\x00\x00") // mov ecx,2
+    let top = list.len(code)
+    kem_eight(mut code, vload)
+    let mut k: u64 = 1
+    let mut width = 4u8
+    while width != 0 {
+        let mut start = 0u8
+        while start < 8 {
+            kem_root(mut code, k)
+            for i in start .. start + width {
+                kem_butterfly(mut code, i, i + width)
+            }
+            k = k + 1
+            start = start + 2 * width
+        }
+        width = width / 2
+    }
+    kem_eight(mut code, vstore)
+    kem_again(mut code, b"\x48\x83\xc7\x20\xff\xc9", top) // add rdi,32, dec ecx
+    list.append(mut code, b"\x48\x83\xef\x40\x31\xc0") // sub rdi,64, xor eax,eax
+    let pairs = list.len(code)
+    vector_load(mut code, 0, rdi, 0)
+    vector_load(mut code, 1, rdi, 32)
+    kem_roots_for(mut code, vpbroadcastw, 0, 0)
+    kem_butterfly(mut code, 0, 1)
+    kem_pair(mut code, vperm2i128, 0x20, 0x31)
+    kem_roots_for(mut code, vpbroadcastd, 1, kem_forward)
+    kem_butterfly(mut code, 0, 1)
+    kem_interleave(mut code, vpunpcklqdq, vpunpckhqdq)
+    kem_roots_for(mut code, vpbroadcastq, 2, kem_forward + 32)
+    kem_butterfly(mut code, 0, 1)
+    kem_pair(mut code, vshufps, 0x88, 0xdd)
+    kem_roots_for(mut code, vbroadcasti128, 3, kem_forward + 64)
+    kem_butterfly(mut code, 0, 1)
+    kem_interleave(mut code, vpunpckldq, vpunpckhdq)
+    kem_interleave(mut code, vpunpcklqdq, vpunpckhqdq)
+    kem_pair(mut code, vperm2i128, 0x20, 0x31)
+    for i in 0u8 .. 2u8 {
+        kem_settle(mut code, i)
+        kem_fold(mut code, i, false)
+        vector_store(mut code, i, rdi, 32 * int.widen::[u8, u64](i))
+    }
+    kem_again(
+        mut code,
+        b"\x48\x83\xc7\x40\x83\xc0\x02\x83\xf8\x10",
+        pairs,
+    ) // add rdi,64, add eax,2, cmp eax,16
+    list.append(mut code, b"\xc5\xf8\x77")
+}
+
+// kem_inverse(a, table), with the division by 128.
+fn x86_kem_inverse(mut code: Bytes) {
+    kem_modulus(mut code)
+    splat_words(mut code, 14, 20159)
+    list.append(mut code, b"\xb8\x0e\x00\x00\x00") // mov eax,14
+    let pairs = list.len(code)
+    vector_load(mut code, 0, rdi, 0)
+    vector_load(mut code, 1, rdi, 32)
+    kem_pair(mut code, vperm2i128, 0x20, 0x31)
+    kem_interleave(mut code, vpunpcklqdq, vpunpckhqdq)
+    kem_pair(mut code, vshufps, 0x88, 0xdd)
+    kem_roots_for(mut code, vbroadcasti128, 3, kem_backward + 64)
+    kem_unbutterfly(mut code, 0, 1)
+    kem_interleave(mut code, vpunpckldq, vpunpckhdq)
+    kem_roots_for(mut code, vpbroadcastq, 2, kem_backward + 32)
+    kem_unbutterfly(mut code, 0, 1)
+    kem_interleave(mut code, vpunpcklqdq, vpunpckhqdq)
+    kem_roots_for(mut code, vpbroadcastd, 1, kem_backward)
+    kem_unbutterfly(mut code, 0, 1)
+    kem_settle(mut code, 0)
+    kem_pair(mut code, vperm2i128, 0x20, 0x31)
+    kem_roots_for(mut code, vpbroadcastw, 0, 0)
+    kem_unbutterfly(mut code, 0, 1)
+    vector_store(mut code, 0, rdi, 0)
+    vector_store(mut code, 1, rdi, 32)
+    list.append(mut code, b"\x48\x83\xc7\x40\x83\xe8\x02") // add rdi,64, sub eax,2
+    branch_back(mut code, jae, pairs)
+    list.append(
+        mut code,
+        b"\x48\x81\xef\x00\x02\x00\x00\xb9\x02\x00\x00\x00",
+    ) // sub rdi,512, mov ecx,2
+    let top = list.len(code)
+    kem_eight(mut code, vload)
+    let mut k: u64 = 7
+    for start in [0u8, 2u8, 4u8, 6u8] {
+        kem_root(mut code, k)
+        kem_unbutterfly(mut code, start, start + 1)
+        k = k - 1
+    }
+    for start in [0u8, 4u8] {
+        kem_root(mut code, k)
+        kem_unbutterfly(mut code, start, start + 2)
+        kem_unbutterfly(mut code, start + 1, start + 3)
+        k = k - 1
+    }
+    kem_settle(mut code, 0)
+    kem_settle(mut code, 4)
+    splat_words(mut code, 10, 3063) // 17^64 * R / 128
+    kem_scaled(mut code)
+    for i in 0u8 .. 4u8 {
+        kem_unbutterfly(mut code, i, i + 4)
+    }
+    splat_words(mut code, 10, 512) // R / 128
+    kem_scaled(mut code)
+    for i in 0u8 .. 4u8 {
+        kem_multiply(mut code, i, i, 10, 11)
+    }
+    for i in 0u8 .. 8u8 {
+        kem_fold(mut code, i, true)
+    }
+    kem_eight(mut code, vstore)
+    kem_again(mut code, b"\x48\x83\xc7\x20\xff\xc9", top) // add rdi,32, dec ecx
+    list.append(mut code, b"\xc5\xf8\x77")
+}
+
+// kem_prepare(out, b, table). For each pair (b0, b1) with product modulus X^2 - g, out holds
+// (b0, b1 g) R and, 512 bytes on, (b1, b0) R: the two rows that a pair of a factor meets.
+fn x86_kem_prepare(mut code: Bytes) {
+    kem_modulus(mut code)
+    splat_words(mut code, 6, 1353) // R^2
+    vex_reg(mut code, true, vpmullw, 7, 6, 9)
+    vex_mem(mut code, true, vpbroadcastq, 5, 0, rdx, kem_signs)
+    list.append(mut code, b"\x31\xc0") // xor eax,eax
+    let top = list.len(code)
+    vector_load(mut code, 0, rsi, 0)
+    kem_multiply(mut code, 0, 0, 6, 7)
+    vex_indexed(mut code, vpbroadcastq, 10, rdx, 3, 128)
+    vex_mem(mut code, true, vpshufb, 10, 10, rdx, kem_forward + 32)
+    vex_reg(mut code, true, vpsignw, 10, 10, 5)
+    kem_scaled(mut code)
+    kem_multiply(mut code, 1, 0, 10, 11)
+    vex_imm(mut code, vpblendw, 1, 0, 1, 0xaa)
+    vector_store(mut code, 1, rdi, 0)
+    vex_imm(mut code, 0x3170, 0, 0, 0, 0xb1) // vpshuflw
+    vex_imm(mut code, 0x2170, 0, 0, 0, 0xb1) // vpshufhw
+    vector_store(mut code, 0, rdi, 512)
+    // add rdi,32, add rsi,32, inc eax, cmp eax,16
+    kem_again(mut code, b"\x48\x83\xc7\x20\x48\x83\xc6\x20\xff\xc0\x83\xf8\x10", top)
+    list.append(mut code, b"\xc5\xf8\x77")
+}
+
+// kem_dot(out, row, prepared, k): the sum of k products, k = 3 or 4, reduced once.
+fn x86_kem_dot(mut code: Bytes) {
+    splat(mut code, 6, 3329)
+    splat(mut code, 7, 62209)
+    splat_words(mut code, 8, 3329)
+    list.append(mut code, b"\xb8\x10\x00\x00\x00") // mov eax,16
+    let top = list.len(code)
+    let mut skip: u64 = 0
+    for j in 0u64 .. 4u64 {
+        if j == 3 {
+            list.append(mut code, b"\x83\xf9\x03") // cmp ecx,3
+            skip = branch(mut code, je)
+        }
+        let to = if j == 0 {
+            0u8
+        } else {
+            2
+        }
+        vector_load(mut code, 4, rsi, 512 * j)
+        vex_mem(mut code, true, vpmaddwd, to, 4, rdx, 1024 * j)
+        vex_mem(mut code, true, vpmaddwd, to + 1, 4, rdx, 1024 * j + 512)
+        if j != 0 {
+            vex_reg(mut code, true, vpaddd, 0, 0, 2)
+            vex_reg(mut code, true, vpaddd, 1, 1, 3)
+        }
+    }
+    patch_forward(mut code, skip)
+    for i in 0u8 .. 2u8 {
+        vex_reg(mut code, true, vpmullw, 2, i, 7)
+        vex_reg(mut code, true, vpmaddwd, 2, 2, 6)
+        vex_reg(mut code, true, vpsubd, i, i, 2)
+    }
+    vex_shift(mut code, 0x1172, 2, 0, 0, 16) // vpsrld
+    vex_imm(mut code, vpblendw, 0, 0, 1, 0xaa)
+    kem_fold(mut code, 0, true)
+    vector_store(mut code, 0, rdi, 0)
+    // add rdi,32, add rsi,32, add rdx,32, dec eax
+    kem_again(mut code, b"\x48\x83\xc7\x20\x48\x83\xc6\x20\x48\x83\xc2\x20\xff\xc8", top)
+    list.append(mut code, b"\xc5\xf8\x77")
+}
+
+// kem_add(a, b) and kem_subtract(a, b)
+fn x86_kem_sum(mut code: Bytes, subtract: bool) {
+    let form = if subtract {
+        vpsubw
+    } else {
+        vpaddw
+    }
+    splat_words(mut code, 8, 3329)
+    list.append(mut code, b"\xb8\x10\x00\x00\x00") // mov eax,16
+    let top = list.len(code)
+    vector_load(mut code, 0, rdi, 0)
+    vex_mem(mut code, true, form, 0, 0, rsi, 0)
+    kem_fold(mut code, 0, subtract)
+    vector_store(mut code, 0, rdi, 0)
+    kem_again(
+        mut code,
+        b"\x48\x83\xc7\x20\x48\x83\xc6\x20\xff\xc8",
+        top,
+    ) // add rdi,32, add rsi,32, dec eax
+    list.append(mut code, b"\xc5\xf8\x77")
+}
+
+// kem_compress(a, bits, factor), factor = floor(2^(bits+13)/q). The quotient from the high
+// product is at most one too small, which its remainder shows.
+fn x86_kem_compress(mut code: Bytes) {
+    list.append(mut code, b"\xc5\xf9\x6e\xce\xc5\xf9\x6e\xd2") // vmovd xmm1,esi, vmovd xmm2,edx
+    vex_reg(mut code, true, vpbroadcastw, 2, 0, 2)
+    splat_words(mut code, 8, 3329)
+    splat_words(mut code, 3, 1664)
+    splat_words(mut code, 4, 3328)
+    vex_reg(mut code, true, vpcmpgtw, 6, 6, 6)
+    vex_reg(mut code, true, vpcmpgtw, 5, 8, 6) // all ones, less one after the shift
+    vex_reg(mut code, true, vpsllw, 6, 5, 1)
+    list.append(mut code, b"\xb8\x10\x00\x00\x00") // mov eax,16
+    let top = list.len(code)
+    vector_load(mut code, 0, rdi, 0)
+    vex_reg(mut code, true, vpsllw, 7, 0, 1)
+    vex_reg(mut code, true, vpaddw, 7, 7, 3)
+    shift_words_left(mut code, 0, 0, 3)
+    vex_reg(mut code, true, vpmulhuw, 0, 0, 2)
+    vex_reg(mut code, true, vpmullw, 9, 0, 8)
+    vex_reg(mut code, true, vpsubw, 7, 7, 9)
+    vex_reg(mut code, true, vpcmpgtw, 7, 7, 4)
+    vex_reg(mut code, true, vpsubw, 0, 0, 7)
+    vex_reg(mut code, true, vpandn, 0, 6, 0)
+    vector_store(mut code, 0, rdi, 0)
+    kem_again(mut code, b"\x48\x83\xc7\x20\xff\xc8", top) // add rdi,32, dec eax
+    list.append(mut code, b"\xc5\xf8\x77")
+}
+
+// kem_decompress(a, 15 - bits)
+fn x86_kem_decompress(mut code: Bytes) {
+    list.append(mut code, b"\xc5\xf9\x6e\xce") // vmovd xmm1,esi
+    splat_words(mut code, 8, 3329)
+    list.append(mut code, b"\xb8\x10\x00\x00\x00") // mov eax,16
+    let top = list.len(code)
+    vector_load(mut code, 0, rdi, 0)
+    vex_reg(mut code, true, vpsllw, 0, 0, 1)
+    vex_reg(mut code, true, vpmulhrsw, 0, 0, 8)
+    vector_store(mut code, 0, rdi, 0)
+    kem_again(mut code, b"\x48\x83\xc7\x20\xff\xc8", top) // add rdi,32, dec eax
+    list.append(mut code, b"\xc5\xf8\x77")
+}
+
+// kem_binomial(a, bytes): 128 bytes to 256 differences of two bit pairs.
+fn x86_kem_binomial(mut code: Bytes) {
+    splat(mut code, 4, 0x55555555)
+    splat(mut code, 5, 0x33333333)
+    splat(mut code, 6, 0x0f0f0f0f)
+    splat_words(mut code, 7, 3326)
+    splat_words(mut code, 8, 3329)
+    list.append(mut code, b"\xb9\x04\x00\x00\x00") // mov ecx,4
+    let top = list.len(code)
+    vector_load(mut code, 0, rsi, 0)
+    shift_words_right(mut code, 1, 0, 1)
+    vex_reg(mut code, true, vpand, 0, 0, 4)
+    vex_reg(mut code, true, vpand, 1, 1, 4)
+    vex_reg(mut code, true, vpaddb, 0, 0, 1)
+    shift_words_right(mut code, 1, 0, 2)
+    vex_reg(mut code, true, vpand, 0, 0, 5)
+    vex_reg(mut code, true, vpand, 1, 1, 5)
+    vex_reg(mut code, true, vpaddb, 0, 0, 5)
+    vex_reg(mut code, true, vpsubb, 0, 0, 1)
+    shift_words_right(mut code, 1, 0, 4)
+    vex_reg(mut code, true, vpand, 0, 0, 6)
+    vex_reg(mut code, true, vpand, 1, 1, 6)
+    vex_reg(mut code, true, vpunpcklbw, 2, 0, 1)
+    vex_reg(mut code, true, vpunpckhbw, 3, 0, 1)
+    for i in 0u8 .. 4u8 {
+        let from = 2 + i % 2
+        if i < 2 {
+            vex_reg(mut code, true, vpmovzxbw, 0, 0, from)
+        } else {
+            vex_imm(mut code, vextracti128, from, 0, 0, 1)
+            vex_reg(mut code, true, vpmovzxbw, 0, 0, 0)
+        }
+        vex_reg(mut code, true, vpaddw, 0, 0, 7)
+        kem_fold(mut code, 0, false)
+        vector_store(mut code, 0, rdi, 32 * int.widen::[u8, u64](i))
+    }
+    kem_again(
+        mut code,
+        b"\x48\x83\xc6\x20\x48\x83\xef\x80\xff\xc9",
+        top,
+    ) // add rsi,32, sub rdi,-128, dec ecx
+    list.append(mut code, b"\xc5\xf8\x77")
+}
+
+// kem_sample(a, n, block, table): append the 12-bit values below q from 168 public bytes to
+// the n that a holds. Returns the new count and, from bit 32, the bytes read. It stops at
+// 248 or more, so that no store passes the end.
+fn x86_kem_sample(mut code: Bytes) {
+    splat_words(mut code, 4, 3329)
+    splat_words(mut code, 5, 4095)
+    vex_reg(mut code, true, vpxor, 6, 6, 6)
+    list.append(mut code, b"\x45\x31\xc0") // xor r8d,r8d
+    let top = list.len(code)
+    list.append(mut code, b"\x81\xfe\xf8\x00\x00\x00") // cmp esi,248
+    let full = branch(mut code, jae)
+    list.append(mut code, b"\x41\x81\xf8\xa8\x00\x00\x00") // cmp r8d,168
+    let read = branch(mut code, jae)
+    list.append(mut code, b"\xc4\xa1\x7a\x6f\x04\x02") // vmovdqu xmm0,[rdx+r8]
+    vex_mem(mut code, false, vpshufb, 0, 0, rcx, kem_triples)
+    vex_reg(mut code, false, 0x1171, 2, 1, 0) // vpsrlw xmm1,xmm0,4
+    list.push(mut code, 4)
+    vex_reg(mut code, false, vpblendw, 0, 0, 1)
+    list.push(mut code, 0xaa)
+    vex_reg(mut code, false, vpand, 0, 0, 5)
+    vex_reg(mut code, false, vpcmpgtw, 1, 4, 0)
+    vex_reg(mut code, false, vpacksswb, 1, 1, 6)
+    vex_reg(mut code, false, 0x11d7, 0, 0, 1) // vpmovmskb eax,xmm1
+    for half in 0u8 .. 2u8 {
+        if half == 0 {
+            list.append(mut code, b"\x41\x89\xc1\x41\x83\xe1\x0f") // mov r9d,eax, and r9d,15
+        } else {
+            vex_reg(mut code, false, vpunpckhqdq, 0, 0, 0)
+            list.append(mut code, b"\x41\x89\xc1\x41\xc1\xe9\x04") // mov r9d,eax, shr r9d,4
+        }
+        list.append(mut code, b"\xc4\xa1\x7a\x7e\x94\xc9") // vmovq xmm2,[rcx+r9*8+accepted]
+        list.put_word_le(mut code, int.narrow::[u64, u32](kem_accepted))
+        vex_reg(mut code, false, vpshufb, 3, 0, 2)
+        list.append(mut code, b"\xc5\xf9\xd6\x1c\x77") // vmovq [rdi+rsi*2],xmm3
+        list.append(mut code, b"\xf3\x45\x0f\xb8\xc9\x44\x01\xce") // popcnt r9d,r9d, add esi,r9d
+    }
+    list.append(mut code, b"\x41\x83\xc0\x0c\xe9") // add r8d,12, jmp
+    list.put_word_le(mut code, -int.narrow::[u64, i32](list.len(code) + 4 - top))
+    patch_forward(mut code, full)
+    patch_forward(mut code, read)
+    list.append(mut code, b"\xc5\xf8\x77")
+    list.append(
+        mut code,
+        b"\x4c\x89\xc0\x48\xc1\xe0\x20\x48\x09\xf0",
+    ) // mov rax,r8, shl rax,32, or rax,rsi
+}
+
+fn keccak_rotations() -> List[u8] {
+    [0, 1, 62, 28, 27, 36, 44, 6, 55, 20, 3, 10, 43, 25, 39, 41, 45, 15, 21, 8, 18, 2, 61, 56, 14]
+}
+
+// Transpose four rows of ymm0..3 through ymm4..7.
+fn keccak_transpose(mut code: Bytes) {
+    for i in [0u8, 2u8] {
+        vex_reg(mut code, true, vpunpcklqdq, 4 + i, i, i + 1)
+        vex_reg(mut code, true, vpunpckhqdq, 5 + i, i, i + 1)
+    }
+    for i in [0u8, 1u8] {
+        vex_imm(mut code, vperm2i128, i, 4 + i, 6 + i, 0x20)
+        vex_imm(mut code, vperm2i128, 2 + i, 4 + i, 6 + i, 0x31)
+    }
+}
+
+// The last word of each state at rdi, as one vector at rsi + 768 or back.
+fn keccak_last(mut code: Bytes, back: bool) {
+    if back {
+        vector_load(mut code, 0, rsi, 768)
+        vex_imm(mut code, vextracti128, 0, 0, 1, 1)
+    }
+    for i in 0u8 .. 2u8 {
+        let at = 192 + 400 * int.widen::[u8, u64](i)
+        if back {
+            vex_mem(mut code, false, vmovq_store, i, 0, rdi, at)
+            vex_mem(mut code, false, vmovhps_store, i, 0, rdi, at + 200)
+        } else {
+            vex_mem(mut code, false, vmovq_load, i, 0, rdi, at)
+            vex_mem(mut code, false, vmovhps_load, i, i, rdi, at + 200)
+        }
+    }
+    if !back {
+        vex_imm(mut code, vinserti128, 0, 0, 1, 1)
+        vector_store(mut code, 0, rsi, 768)
+    }
+}
+
+// keccak4(states, scratch, constants, table): Keccak-f[1600] on four states of 200 bytes.
+// The scratch holds two copies of them with equal lanes side by side, 1600 bytes.
+fn x86_keccak4(mut code: Bytes) {
+    for group in 0u64 .. 6u64 {
+        for i in 0u8 .. 4u8 {
+            vector_load(mut code, i, rdi, 32 * group + 200 * int.widen::[u8, u64](i))
+        }
+        keccak_transpose(mut code)
+        for i in 0u8 .. 4u8 {
+            vector_store(mut code, i, rsi, 128 * group + 32 * int.widen::[u8, u64](i))
+        }
+    }
+    keccak_last(mut code, false)
+    vex_mem(mut code, true, vbroadcasti128, 14, 0, rcx, kem_rotate8)
+    vex_mem(mut code, true, vbroadcasti128, 15, 0, rcx, kem_rotate8 + 16)
+    // lea rcx,[rsi+800], mov eax,24
+    list.append(mut code, b"\x48\x8d\x8e\x20\x03\x00\x00\xb8\x18\x00\x00\x00")
+    let top = list.len(code)
+    // ymm0..4 = column parities, ymm5..9 = what each column takes.
+    for x in 0u8 .. 5u8 {
+        vector_load(mut code, x, rsi, 32 * int.widen::[u8, u64](x))
+        for y in 1u64 .. 5u64 {
+            vex_mem(mut code, true, vpxor, x, x, rsi, 32 * (int.widen::[u8, u64](x) + 5 * y))
+        }
+    }
+    for x in 0u8 .. 5u8 {
+        let next = (x + 1) % 5
+        vex_reg(mut code, true, vpaddq, 10, next, next)
+        vex_shift(mut code, 0x1173, 2, 5 + x, next, 63) // vpsrlq
+        vex_reg(mut code, true, vpor, 5 + x, 5 + x, 10)
+        vex_reg(mut code, true, vpxor, 5 + x, 5 + x, (x + 4) % 5)
+    }
+    let rotations = keccak_rotations()
+    for y in 0u8 .. 5u8 {
+        for x in 0u8 .. 5u8 {
+            let column = (x + 3 * y) % 5
+            let from = int.widen::[u8, u64](column + 5 * x)
+            vex_mem(mut code, true, vpxor, x, 5 + column, rsi, 32 * from)
+            let turn = rotations[from]
+            if turn == 8 {
+                vex_reg(mut code, true, vpshufb, x, x, 14)
+            } else if turn == 56 {
+                vex_reg(mut code, true, vpshufb, x, x, 15)
+            } else if turn != 0 {
+                vex_shift(mut code, 0x1173, 6, 10, x, turn) // vpsllq
+                vex_shift(mut code, 0x1173, 2, x, x, 64 - turn)
+                vex_reg(mut code, true, vpor, x, x, 10)
+            }
+        }
+        for x in 0u8 .. 5u8 {
+            vex_reg(mut code, true, vpandn, 10, (x + 1) % 5, (x + 2) % 5)
+            vex_reg(mut code, true, vpxor, 10, 10, x)
+            if x + y == 0 {
+                vex_mem(mut code, true, vpbroadcastq, 11, 0, rdx, 0)
+                vex_reg(mut code, true, vpxor, 10, 10, 11)
+            }
+            vector_store(mut code, 10, rcx, 32 * int.widen::[u8, u64](x + 5 * y))
+        }
+    }
+    // xchg rsi,rcx, add rdx,8, dec eax
+    kem_again(mut code, b"\x48\x87\xce\x48\x83\xc2\x08\xff\xc8", top)
+    for group in 0u64 .. 6u64 {
+        for i in 0u8 .. 4u8 {
+            vector_load(mut code, i, rsi, 128 * group + 32 * int.widen::[u8, u64](i))
+        }
+        keccak_transpose(mut code)
+        for i in 0u8 .. 4u8 {
+            vector_store(mut code, i, rdi, 32 * group + 200 * int.widen::[u8, u64](i))
+        }
+    }
+    keccak_last(mut code, true)
+    list.append(mut code, b"\xc5\xf8\x77")
+}
+
+// The arity of each routine here, which both targets accept.
+fn kem_intrinsic(name: String) -> Option[u64] {
+    if name == "kem_ntt"
+        || name == "kem_inverse"
+        || name == "kem_add"
+        || name == "kem_subtract"
+        || name == "kem_decompress"
+        || name == "kem_binomial" {
+        Some(2)
+    } else if name == "kem_prepare" || name == "kem_compress" {
+        Some(3)
+    } else if name == "kem_dot" || name == "kem_sample" || name == "keccak4" {
+        Some(4)
+    } else {
+        None
+    }
+}
+
+fn x86_kem(mut code: Bytes, name: String) -> Kind {
+    if name == "kem_ntt" {
+        x86_kem_ntt(mut code)
+    } else if name == "kem_inverse" {
+        x86_kem_inverse(mut code)
+    } else if name == "kem_add" || name == "kem_subtract" {
+        x86_kem_sum(mut code, name == "kem_subtract")
+    } else if name == "kem_decompress" {
+        x86_kem_decompress(mut code)
+    } else if name == "kem_binomial" {
+        x86_kem_binomial(mut code)
+    } else if name == "kem_prepare" {
+        x86_kem_prepare(mut code)
+    } else if name == "kem_compress" {
+        x86_kem_compress(mut code)
+    } else if name == "kem_dot" {
+        x86_kem_dot(mut code)
+    } else if name == "kem_sample" {
+        x86_kem_sample(mut code)
+        return Word
+    } else {
+        x86_keccak4(mut code)
+    }
+    Void
+}

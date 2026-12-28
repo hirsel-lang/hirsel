@@ -73,6 +73,8 @@ extern fn hirsel_core_mldsa65_verify_ctx(pk: u64, msg: u64, n: u64, ctx: u64, le
 extern fn hirsel_core_mlkem768_keygen(seed: u64, ek: u64, dk: u64) noalloc
 extern fn hirsel_core_mlkem768_encaps(ek: u64, m: u64, cipher: u64, key: u64) -> u64 noalloc
 extern fn hirsel_core_mlkem768_decaps(dk: u64, cipher: u64, key: u64) -> u64 noalloc
+extern fn hirsel_core_mlkem_offer(seed: u64, ek: u64, dk: u64, k: u64) noalloc
+extern fn hirsel_core_mlkem_accept(dk: u64, cipher: u64, key: u64, k: u64) -> u64 noalloc
 extern fn hirsel_core_mlkem1024_keygen(seed: u64, ek: u64, dk: u64) noalloc
 extern fn hirsel_core_mlkem1024_encaps(ek: u64, m: u64, cipher: u64, key: u64) -> u64 noalloc
 extern fn hirsel_core_mlkem1024_decaps(dk: u64, cipher: u64, key: u64) -> u64 noalloc
