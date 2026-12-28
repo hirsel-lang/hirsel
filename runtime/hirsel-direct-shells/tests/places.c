@@ -67,6 +67,8 @@ extern void hirsel_core_limit_exit(Word);
 extern void hirsel_core_free(void *, Word);
 extern Spawn hirsel_core_spawn(Word, Word, Word, Word *, Body, Layout, Word);
 extern Join hirsel_core_join(Word, Word, Word *, Word);
+extern void hirsel_core_cancel(Word, Word);
+extern void hirsel_core_causes_drop(Word);
 extern bool hirsel_core_direct_yield(Word);
 extern Outcome hirsel_core_places_call(Word, Word, const Bytes *, uint32_t, uint32_t, Bytes *, Word);
 extern Word hirsel_core_place_request(Word, Word, Word, const void *, Word, void *);
@@ -358,6 +360,50 @@ static Word success(unsigned char *a, unsigned char op) {
     return n;
 }
 
+static Word pending(Word ctx) {
+    Outcome r = hirsel_core_host_io(ctx, 231, 0, 0, 3, 0);
+    assert(!r.status && !r.error);
+    return r.value;
+}
+
+static uint8_t publish(Word ctx, Word *result, Word *input) {
+    unsigned char ask[128] = {0}, response[128];
+    Bytes request = {ask, question(ask, 5), 0}, output = {response, 0, sizeof response};
+    Outcome r = hirsel_core_places_manage(ctx, *input, &request, &output, 0);
+    assert(!r.error);
+    *result = r.value;
+    return r.status;
+}
+
+static uint8_t waiting_publications(Word ctx, Word cfg, Word out) {
+    (void)out;
+    Word root = hirsel_core_entry_grant(cfg, 17, 0), value = 0;
+    Value w = {8, 8, 8, 0};
+    unsigned char frame[128], reply[128] = {0};
+    assert(!pending(ctx));
+    Spawn first = hirsel_core_spawn(ctx, 10, 65536, &root, publish, (Layout){w, w}, 0);
+    assert(first.task && !first.status && hirsel_core_direct_yield(ctx));
+    request(frame, 43);
+    assert(frame[0] == 5 && pending(ctx) == 1);
+    Spawn next = hirsel_core_spawn(ctx, 10, 65536, &root, publish, (Layout){w, w}, 0);
+    assert(next.task && !next.status && hirsel_core_direct_yield(ctx));
+    silent();
+    assert(pending(ctx) == 2);
+    hirsel_core_cancel(ctx, first.task);
+    Join cancelled = hirsel_core_join(ctx, first.task, &value, 0);
+    assert(!cancelled.status && cancelled.kind == 2 && cancelled.causes);
+    hirsel_core_causes_drop(cancelled.causes);
+    assert(pending(ctx) == 1);
+    answer(reply, success(reply, 5));
+    assert(hirsel_core_direct_yield(ctx));
+    request(frame, 43);
+    assert(frame[0] == 5 && pending(ctx) == 1);
+    assert(!shutdown(channel[1], SHUT_WR));
+    Join failed = hirsel_core_join(ctx, next.task, &value, 0);
+    assert(!failed.status && !failed.kind && value == 25 && !pending(ctx));
+    return 0;
+}
+
 static uint8_t lost(Word ctx, Word cfg, Word out) {
     (void)out;
     unsigned char ask[128] = {0}, body[128] = {0}, response[128], frame[160], op = losses[loss.row].op;
@@ -378,6 +424,7 @@ static uint8_t lost(Word ctx, Word cfg, Word out) {
         fprintf(stderr, "operation %u, point %u: %lu, not %lu\n", op, loss.point, (unsigned long)tag, (unsigned long)want);
         abort();
     }
+    assert(!pending(ctx));
     assert(output.len == (loss.point == ANSWERED ? replied - 1 : 0));
     if (loss.point != UNSENT) {
         request(frame, op == 21 ? n : n + 25);
@@ -752,6 +799,11 @@ int main(void) {
     params[1] = 0;
     input[8] = 1;
     Word call_input[40] = {[0] = 1048576, [5] = 1 << 17, [7] = (Word)params, [8] = 1};
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, channel));
+    snprintf(fd, sizeof fd, "%d:7", channel[0]);
+    assert(!setenv("HIRSEL_PLACES", fd, 1));
+    assert(!hirsel_core_os_run(call_input, 0, waiting_publications));
+    assert(!close(channel[1]));
     assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, channel));
     snprintf(fd, sizeof fd, "%d:7", channel[0]);
     assert(!setenv("HIRSEL_PLACES", fd, 1));
