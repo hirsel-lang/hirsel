@@ -1,0 +1,264 @@
+type Query {
+    source: u64,
+    target: u64,
+    cost: u64,
+}
+
+type Input {
+    n: u64,
+    // The width of a grid. Without one, each query has a table of estimates.
+    width: u64,
+    graph: graph.Graph,
+    queries: List[Query],
+    rest: List[List[u64]],
+}
+
+type Window {
+    rounds: u64,
+    fifo: Option[(String, String)],
+}
+
+fn start(d: Dir, clock: Clock, w: Window) -> Result[u64, String] waits {
+    toggle(d, w.fifo, "enable\n")?
+    Ok(host.mono_ns(clock))
+}
+
+fn stop(d: Dir, clock: Clock, w: Window, begin: u64) -> Result[u64, String] waits {
+    let elapsed = host.mono_ns(clock) - begin
+    toggle(d, w.fifo, "disable\n")?
+    Ok(elapsed)
+}
+
+const SEED: u64 = 14695981039346656037
+
+fn mix(digest: u64, x: u64) -> u64 noalloc {
+    int.wrapping_mul(digest ^ x, 1099511628211)
+}
+
+fn word(raw: Bytes, mut at: u64) -> u64 {
+    let x = list.word_le::[u32](raw, at)
+    at += 4
+    int.widen(x)
+}
+
+fn read_input(d: Dir, path: String) -> Result[Input, String] waits {
+    let mut raw: Bytes = list.new()
+    std.file.read_bounded(d, mut raw, path, 200000000) ?=> |_| string.from("cannot read the graph")
+    let mut at = 0u64
+    let n = word(raw, mut at)
+    let direction: graph.Direction = if word(raw, mut at) == 1 {
+        Undirected
+    } else {
+        Directed
+    }
+    let width = word(raw, mut at)
+    let m = word(raw, mut at)
+    let count = word(raw, mut at)
+    let mut edges: List[graph.Edge] = list.with_capacity(m)
+    for _ in 0 .. m {
+        let from = word(raw, mut at)
+        let to = word(raw, mut at)
+        list.push(mut edges, graph.Edge(from, to, weight: word(raw, mut at)))
+    }
+    let limits = graph.Limits(max_vertices: n, max_arcs: 2 * m)
+    let Ok(take g) = graph.build(n, direction, edges, limits) else {
+        return Error("invalid graph")
+    }
+    let mut queries: List[Query] = list.with_capacity(count)
+    for _ in 0 .. count {
+        let source = word(raw, mut at)
+        let target = word(raw, mut at)
+        let low = word(raw, mut at)
+        list.push(mut queries, Query(source, target, cost: low | word(raw, mut at) << 32))
+    }
+    let mut rest: List[List[u64]] = list.new()
+    if width == 0 {
+        for _ in 0 .. count {
+            let mut table: List[u64] = list.with_capacity(n)
+            for _ in 0 .. n {
+                list.push(mut table, word(raw, mut at))
+            }
+            list.push(mut rest, take table)
+        }
+    }
+    if at != list.len(raw) {
+        return Error("trailing input")
+    }
+    Ok(Input(n, width, graph: take g, queries: take queries, rest: take rest))
+}
+
+fn estimate(input: Input, i: u64) -> graph.Estimate in input noalloc {
+    if input.width == 0 {
+        return Table(list.slice(input.rest[i], 0, input.n))
+    }
+    Manhattan(input.width)
+}
+
+/// Every step is an arc and the cheapest arcs add up to the cost.
+fn valid(g: graph.Graph, q: Query, route: List[u64]) -> bool {
+    let length = list.len(route)
+    if length == 0 || route[0] != q.source || route[length - 1] != q.target {
+        return false
+    }
+    let mut sum = 0u64
+    for k in 1 .. length {
+        let Ok(row) = graph.neighbors(g, route[k - 1]) else {
+            return false
+        }
+        let mut least: Option[u64] = None
+        for i in 0 .. list.len(row.to) {
+            if int.widen(row.to[i]) == route[k] {
+                least = Some(order.min(row.weight[i], option.unwrap_or(least, row.weight[i])))
+            }
+        }
+        let Some(weight) = least else {
+            return false
+        }
+        sum += weight
+    }
+    sum == q.cost
+}
+
+// All of an answer.
+fn whole(digest: u64, cost: u64, route: List[u64]) -> u64 {
+    let mut sum = mix(mix(digest, cost), list.len(route))
+    for v in route {
+        sum = mix(sum, v)
+    }
+    sum
+}
+
+// Enough of an answer to notice another one at next to no cost.
+fn brief(digest: u64, cost: u64, route: List[u64]) -> u64 noalloc {
+    let length = list.len(route)
+    mix(mix(mix(digest, cost), length), route[length / 2])
+}
+
+fn astar_cost(input: Input, i: u64, mut s: graph.AStarScratch) -> u64 noalloc {
+    let q = input.queries[i]
+    match graph.astar(input.graph, q.source, q.target, estimate(input, i), mut s) {
+        Ok(Some(cost)) => cost,
+        Ok(None) => fail("no route"),
+        Error(_) => fail("refused"),
+    }
+}
+
+fn both_cost(g: graph.TwoWay, q: Query, mut s: graph.BidirScratch) -> u64 noalloc {
+    match graph.bidirectional(g, q.source, q.target, mut s) {
+        Ok(Some(cost)) => cost,
+        Ok(None) => fail("no route"),
+        Error(_) => fail("refused"),
+    }
+}
+
+type Measured {
+    digest: u64,
+    ns: u64,
+}
+
+fn run_astar(input: Input, w: Window, d: Dir, clock: Clock) -> Result[Measured, String] waits {
+    let mut s = graph.astar_scratch(input.n)
+    let count = list.len(input.queries)
+    let mut digest = SEED
+    let mut expected = SEED
+    for i in 0 .. count {
+        let cost = astar_cost(input, i, mut s)
+        let q = input.queries[i]
+        if cost != q.cost || !valid(input.graph, q, graph.astar_path(s)) {
+            return Error("wrong route")
+        }
+        digest = whole(digest, cost, graph.astar_path(s))
+        expected = brief(expected, cost, graph.astar_path(s))
+    }
+    let mut same = true
+    let begin = start(d, clock, w)?
+    for _ in 0 .. w.rounds {
+        let mut found = SEED
+        for i in 0 .. count {
+            let cost = astar_cost(input, i, mut s)
+            found = brief(found, cost, graph.astar_path(s))
+        }
+        same = same && found == expected
+    }
+    let ns = stop(d, clock, w, begin)?
+    if !same {
+        return Error("a round differs")
+    }
+    Ok(Measured(digest, ns))
+}
+
+fn run_both(take input: Input, w: Window, d: Dir, clock: Clock) -> Result[Measured, String] waits {
+    let Input(n, graph: take one, queries: take queries, ..) = take input
+    let g = graph.two_way(take one)
+    let mut s = graph.bidir_scratch(n)
+    let mut digest = SEED
+    let mut expected = SEED
+    for q in queries {
+        let cost = both_cost(g, q, mut s)
+        if cost != q.cost || !valid(graph.one_way(g), q, graph.bidir_path(s)) {
+            return Error("wrong route")
+        }
+        digest = whole(digest, cost, graph.bidir_path(s))
+        expected = brief(expected, cost, graph.bidir_path(s))
+    }
+    let mut same = true
+    let begin = start(d, clock, w)?
+    for _ in 0 .. w.rounds {
+        let mut found = SEED
+        for q in queries {
+            let cost = both_cost(g, q, mut s)
+            found = brief(found, cost, graph.bidir_path(s))
+        }
+        same = same && found == expected
+    }
+    let ns = stop(d, clock, w, begin)?
+    if !same {
+        return Error("a round differs")
+    }
+    Ok(Measured(digest, ns))
+}
+
+fn benchmark(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let (
+        Some(mode),
+        Some(path),
+        Some(text),
+    ) = (args.get(argv, 0), args.get(argv, 1), args.get(argv, 2)) else {
+        return Error("usage: MODE INPUT ROUNDS [--perf-fifo CONTROL ANSWER]")
+    }
+    let rounds: u64 = int.parse(text) ?=> |_| string.from("invalid rounds")
+    if rounds == 0 {
+        return Error("invalid rounds")
+    }
+    let mut fifo: Option[(String, String)] = None
+    if let (
+        Some("--perf-fifo"),
+        Some(ctl),
+        Some(ack),
+    ) = (args.get(argv, 3), args.get(argv, 4), args.get(argv, 5)) {
+        fifo = perf_fifo_ready(d, Some((clone(ctl), clone(ack))))
+    }
+    let w = Window(rounds, fifo: take fifo)
+    let input = read_input(d, path)?
+    let units = rounds * list.len(input.queries)
+    let found = if mode == "astar" {
+        run_astar(input, w, d, clock)?
+    } else if mode == "bidirectional" {
+        run_both(take input, w, d, clock)?
+    } else {
+        return Error("unknown mode")
+    }
+    stdout.write(
+        out, "{\"rounds\":\(rounds),\"units\":\(units),\"digest\":\"\(found.digest:016x)\",\"kernel_ns\":\(found.ns)}\n",
+    )
+        ?=> |_| string.from("stdout")
+    Ok(())
+}
+
+pub fn main(argv: Args, d: Dir, c: Clock, out: Stdout) -> Result[(), Exit] waits {
+    if let Error(why) = benchmark(argv, d, c, out) {
+        stdout.write(out, "\(why)\n") ?=> |_| Exit(status: 1)
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}
