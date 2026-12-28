@@ -133,7 +133,9 @@ of steps. `ct.sealed(bytes)` fills the returned `Secret[Bytes]`. Its argument mu
 `kernel(acme/vault@1/tokens.seal_tag)`. The owner of a secret names the right in
 `secret.seal` or in the grant. `secret.narrow` removes a right and never adds one. A returned
 secret has the rights in `uses`, and each of them must be a right of every secret that
-the function read. No list in the compiler or in core approves a function.
+the function read. As in `secret.seal`, a returned secret longer than the `<max>` of a
+`redact(<max>)` in `uses` gives `Invalid`. No list in the compiler or in core approves a
+function.
 
 **Call.** A call has the type `Result[R, SecretError]`, where `R` is the declared result. The
 runtime checks the recording, the image's table, each secret and its rights, the sizes, the
@@ -169,6 +171,8 @@ Laws:
   different payloads;
 - a header or body that could show a payload is refused, and the refusal names the rule;
 - a secret whose uses name one `secret fn` is refused by another;
+- a returned secret holds `redact(<max>)` exactly when it has at most `<max>` bytes, and a
+  redactor then hides all of it;
 - a call with the wrong length, layout or holder, without stack room or under a recording
   reaches no body ([protected.c](../../runtime/hirsel-direct-shells/tests/protected.c));
 - no key operation of the runtime leaves a secret in a freed block or dead stack frame, on
