@@ -137,9 +137,8 @@ The bytes to authorize are
 manifest `description`, or empty when it has none ([packages §2](packages.md#2-hirselhdata)).
 `license` is the released package's own manifest
 [declared license](packages.md#declared-license) as written, or null when it has none, which
-means unknown. The signer and the registry each check it with the same SPDX grammar and pinned
-list. The registry refuses the intent on a malformed value and records an accepted one in the
-release entry after `description`; readers show it with the release and treat null as unknown.
+means unknown. The signer includes the UTF-8 string verbatim in the intent. The registry
+records it after `description` in the release entry. Readers show it with the release.
 `enrollment` is the initial grant set when the
 publish enrolls the scope, otherwise null. An `enroll` commits the scope-bind entry alone. A
 publish that carries enrollment commits the same scope-bind entry, followed by its release, in

@@ -346,16 +346,12 @@ Both modes read no manifest or lock. Section 8 specifies their lock flag refusal
 
 ### Declared license
 
-`license: Some("MIT OR Apache-2.0")` declares the package's license as one SPDX license
-expression (SPDX 3.0 Annex B): license ids from SPDX License List 3.29.0 with an optional
-`+`, `LicenseRef-` and `DocumentRef-…:LicenseRef-` references, `WITH` an exception id from
-that list or an `AdditionRef-` reference, `AND`, `OR` and parentheses, with `NONE` and
-`NOASSERTION` combining only through `AND`. Ids, references and operators match without
-regard to ASCII case, and each operator has whitespace on both sides. An omitted or `None`
-license is unknown, never a default. Package checking refuses any other text at the value,
-naming the field `license` and the reason, so `check`, `build`, `test` and `publish` all
-refuse it. The license stays outside C: a license-only edit changes neither P nor any
-build, image or cache key. Registry publication carries it
+`license` holds opaque UTF-8 text. Authors can write `Some("Proprietary")`,
+`Some("MIT OR Apache-2.0")` or their own terms. Hirsel preserves the string without
+interpreting it. Omission or `None` means unknown. An empty string is distinct from `None`.
+
+The license stays outside C. A license-only edit changes neither P nor any build,
+image or cache key. Registry publication carries the declared text unchanged
 ([registry intents](registry.md#intents)).
 
 ## 3. Finding the workspace
