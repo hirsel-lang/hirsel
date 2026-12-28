@@ -377,6 +377,8 @@ During an update, a member keeps serving its earlier revision, with the permissi
 for that revision, until its own update takes over. `update` then names the later revision. If the
 update of a member fails, its earlier revision goes on serving and `update` holds the reason. If that earlier revision stops later, `revision` still names it and `detail` gives its own reason. A member
 whose code the update does not change belongs to the new revision as soon as it is saved.
+A host that does not own the installation gets a release only when the member's code changes, so there
+such a member names the revision of its own last release.
 Listing opens no session. If the selected member is `Cold`, listing asks the
 host to wake it, with the members it depends on. The host answers when the
 state changes, so a member that cannot start is reported at once and stays

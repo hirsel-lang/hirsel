@@ -1288,8 +1288,8 @@ can request local founder placement, which also verifies its Catalog attestation
   Before `hirsel deploy` saves a revision, it asks the controller whether each new member can
   have its Place. `CheckSeatAsk(request, group, place, node)` takes the route of `PlacementAsk`
   and gets the same `PlacementAnswer`, but reserves nothing. A Place that serves another group
-  or was removed, a node that is no member and a draining node are final refusals: the deploy
-  exits 1 and nothing is saved. The state can change after this check, so the controller
+  or was removed, a name whose retired Place keeps its Store, a node that is no member and a
+  draining node are final refusals: the deploy exits 1 and nothing is saved. The state can change after this check, so the controller
   checks each placement again.
   `hirsel deploy` then reads the hold itself. It derives the review parent from the member
   request, chooses the controller node unless `--node` names a member and derives the
