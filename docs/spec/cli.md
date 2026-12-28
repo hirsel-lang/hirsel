@@ -2655,6 +2655,9 @@ manifest that declares grants is refused.
 `hirsel test` never asks. A test uses the grants that its manifest declares, except that
 `Foreign` needs a `--grant` on the command line. A `--grant 'Exec=...'` may narrow a declared `Exec`
 grant ([EXEC-1](exec.md#exec-1-an-exec-grant-confers-what-its-programs-can-do-and-hirsel-does-not-confine-them)).
+A test program gets no variable of its caller except those that the `Environment` sources of its
+own `Secret` grants name. A variable that is unset, or whose name starts `HIRSEL_` or `LISTEN_`,
+ends the program with its ordinary refusal of that source.
 
 `Exec=host` is a `--grant` for `hirsel build` alone ([EXEC-10](exec.md#exec-10-a-host-command-runs-a-program-the-user-chose)).
 `run`, `dev`, `test` and `deploy` refuse it. `run` starts a program that declares `HostExec` only

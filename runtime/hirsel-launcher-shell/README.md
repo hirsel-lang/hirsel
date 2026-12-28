@@ -296,6 +296,13 @@ cwd. The launcher requires the directory's owner and mode 0700, connects to its 
 and checks the peer's user. The test gets the stream as `HIRSEL_PLACES=<fd>:1`. This control
 joins any other. Darwin refuses both.
 
+## A test's variables
+
+The test control `HIRSEL_TEST_ENV=<name>,<name>` names the caller's variables that the test's own
+`env:` secret sources read. The launcher copies those entries from its own environment into the
+test's, so no argument holds a value. It skips a name that is unset or starts `HIRSEL_` or
+`LISTEN_`, and the test program then refuses that source by name.
+
 ## `hirsel run` sessions
 
 `hirsel run` prefixes its launch with one argument of one byte, which never enters guest
