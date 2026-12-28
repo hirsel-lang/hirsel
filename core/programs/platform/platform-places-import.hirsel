@@ -275,17 +275,34 @@ fn import_places(
     t: Tables,
     mut g: GroupRow,
     record: PlacesRecord,
+    prior: List[FormerBirth],
 ) -> Result[(), Refused] {
     let name = view record.root
     let generation = record.generation
     if g.generation != 0 && g.generation != generation {
         return Error(Denied("the App has another Places namespace"))
     }
-    if let Some(mut space) = st(store.fetch(tx, t.places.namespaces, generation))? {
-        if space.root.name != name || g.generation != generation {
+    let old = root_places(tx, t, name, generation)?
+    if let Some(previous) = st(store.fetch(tx, t.places.namespaces, generation))? {
+        if previous.root.name != name {
             return Error(Denied("another App has the Places namespace"))
         }
-        clear_imported_classes(mut tx, t, name, g)?
+        for local in prior {
+            if !local.kept {
+                remove_former_group(mut tx, t, local)?
+            }
+        }
+        if previous.root.incarnation != g.incarnation {
+            st(drop_place_calls(mut tx, t, previous.birth, name, Some(previous.root.incarnation)))?
+        }
+        clear_imported_templates(mut tx, t, generation, false)?
+        for (id, row) in root_places(tx, t, name, generation)? {
+            template_release_bytes(mut tx, t, id, previous.tenant, row.published)?
+            let _ = st(store.delete(mut tx, t.place_configs, id))?
+        }
+        forget_former_births(mut tx, t, generation, prior)?
+        g.generation = generation
+        let mut space = st(store.fetch(tx, t.places.namespaces, generation))? ?=> |_| Unknown
         space.root = group_of(name, g.incarnation)
         space.tenant = clone(g.tenant)
         space.birth = record.birth
@@ -305,16 +322,34 @@ fn import_places(
     for (param, c) in record.configs {
         let id = PlacesId(root: clone(name), generation, param: clone(param))
         let mut row = recorded_config(c)
+        for (key, previous) in old {
+            if key.param == param {
+                row.front_serial = previous.front_serial
+            }
+        }
         if let Some(mut image) = row.image {
             image.selection.revision = fresh_attempt(mut tx, t)?
         }
         for item in row.published {
             let usage = usage_of(tx, t, g.tenant)?
             charge_template(mut tx, t, g.tenant, take usage, item)?
+            if let Some(birth) = item.publisher {
+                let publisher = place_identity(generation, birth)
+                if option.is_some(st(store.fetch(tx, t.places.records, publisher))?) {
+                    published(charge_places(
+                        mut tx,
+                        t,
+                        id,
+                        row,
+                        item.publisher,
+                        template_cost(item)?,
+                    ))?
+                }
+            }
         }
         st(store.put(mut tx, t.place_configs, id, row))?
     }
-    Ok(())
+    restore_kept_births(mut tx, t, generation, name, prior, old)
 }
 
 /// Publishers arrive after the namespace. Only then can we follow the delegation chain.
@@ -335,7 +370,12 @@ fn charge_publisher(
     Ok(())
 }
 
-fn clear_imported_templates(mut tx: store.Tx, t: Tables, generation: u64) -> Result[(), Refused] {
+fn clear_imported_templates(
+    mut tx: store.Tx,
+    t: Tables,
+    generation: u64,
+    retained: bool,
+) -> Result[(), Refused] {
     let mut keys: List[operator.PlaceIdentity] = list.new()
     {
         let mut rows = store.range(
@@ -353,7 +393,238 @@ fn clear_imported_templates(mut tx: store.Tx, t: Tables, generation: u64) -> Res
         }
     }
     for at in keys {
-        let _ = st(store.delete(mut tx, t.place_templates, at))?
+        if !retained || option.is_none(st(store.fetch(tx, t.places.records, at))?) {
+            let _ = st(store.delete(mut tx, t.place_templates, at))?
+        }
+    }
+    Ok(())
+}
+
+/// A return keeps the births the controller still seats here and the chain of
+/// creators whose accounts those births use. Include retiring and retired rows,
+/// which the live class index does not enumerate.
+type FormerBirth {
+    birth: Inline[u8, 41],
+    record: PlaceRecord,
+    group: Option[GroupRow],
+    kept: bool
+}
+
+fn former_births(
+    h: Host,
+    order: operator.PrepareOrder,
+    record: Option[PlacesRecord],
+) -> Result[List[FormerBirth], operator.PrepareWhy] waits {
+    let (Some(named), Some(places)) = (view order.places, view record) else {
+        return Ok([])
+    }
+    let prior = local_births(h, named, places) ?=> |e| host_refused(refused_text(e))
+    for local in prior {
+        if !local.kept && runs_here(h, operator.birth_text(local.birth)) {
+            return Error(RunsHere)
+        }
+    }
+    Ok(take prior)
+}
+
+fn local_births(
+    h: Host,
+    named: operator.PreparePlaces,
+    places: PlacesRecord,
+) -> Result[List[FormerBirth], Refused] waits {
+    let reader = st(store.reader(h.db))?
+    let snap = store.snapshot(h.db)
+    let generation = places.generation
+    let Some(space) = st(store.get(reader, snap, h.t.places.namespaces, generation))? else {
+        return Ok([])
+    }
+    if space.root.name != places.root {
+        return Error(Denied("another App has the Places namespace"))
+    }
+    let mut kept: Map[Inline[u8, 41], ()] = map.new()
+    for birth in named.kept {
+        let mut next = Some(birth)
+        while let Some(at) = next {
+            if map.contains(kept, at) {
+                break
+            }
+            map.insert(mut kept, at, ())
+            let Some(
+                row,
+            ) = st(store.get(
+                reader,
+                snap,
+                h.t.places.records,
+                place_identity(generation, at),
+            ))? else {
+                break
+            }
+            next = row.creator
+        }
+    }
+    let mut prior: List[FormerBirth] = list.new()
+    let mut rows = st(store.scan(
+        reader,
+        snap,
+        h.t.places.records,
+        Included(place_identity(generation, [0u8; 41])),
+        Unbounded,
+    ))?
+    while let Some((at, row)) = st(store.next(reader, mut rows))? {
+        if at.namespace_generation != generation {
+            break
+        }
+        let group = st(store.get(reader, snap, h.t.groups, operator.birth_text(at.birth)))?
+        if let Some(g) = view group {
+            let config = group_config(g) ?=> |_| Denied("another group has the birth's name")
+            if config.generation != generation
+                || config.root != places.root
+                || config.param != row.param {
+                return Error(Denied("another class has the birth's name"))
+            }
+        }
+        list.push(
+            mut prior,
+            FormerBirth(
+                birth: at.birth,
+                record: clone(row),
+                group: take group,
+                kept: map.contains(kept, at.birth),
+            ),
+        )
+    }
+    Ok(take prior)
+}
+
+/// A live deposed group still pays for its dirty wake and its group. A retiring
+/// one has already returned the group charge and is counted in draining instead.
+fn remove_former_group(mut tx: store.Tx, t: Tables, local: FormerBirth) -> Result[(), Refused] {
+    let name = operator.birth_text(local.birth)
+    if let Some(g) = view local.group {
+        let retiring = option.is_some(g.retiring)
+        if !retiring {
+            if let Some(WakeRow(wake: Dirty(gen), ..)) = st(store.fetch(tx, t.wake, name))? {
+                let _ = mark_clean(mut tx, t, name, gen, None)?
+            }
+        }
+        drop_rows(mut tx, t, name, g, retiring, Keep)?
+    }
+    if let Some(held) = st(store.fetch(tx, t.assignments, name))? {
+        leave_seat(mut tx, t, name, held)?
+    }
+    drop_place_request(mut tx, t, name)?
+    st(drop_place_calls(mut tx, t, local.birth, name, None))
+}
+
+fn forget_former_births(
+    mut tx: store.Tx,
+    t: Tables,
+    generation: u64,
+    prior: List[FormerBirth],
+) -> Result[(), Refused] {
+    let mut kept: Map[Inline[u8, 41], ()] = map.new()
+    for local in prior {
+        if local.kept {
+            map.insert(mut kept, local.birth, ())
+            continue
+        }
+        let at = place_identity(generation, local.birth)
+        let key = (generation, clone(local.record.param), clone(local.record.key))
+        if st(store.fetch(tx, t.places.keys, key))? == Some(local.birth) {
+            let _ = st(store.delete(mut tx, t.places.keys, key))?
+        }
+        let _ = st(store.delete(mut tx, t.places.records, at))?
+    }
+    let mut receipts: List[(u64, Inline[u8, 16])] = list.new()
+    {
+        let mut rows = store.range(
+            tx,
+            t.places.receipts,
+            Included((generation, [0u8; 16])),
+            Unbounded,
+        )
+            ?=> |e| Store(take e)
+        while let Some((key, receipt)) = st(store.next_in(tx, mut rows))? {
+            if key.0 != generation {
+                break
+            }
+            if !map.contains(kept, receipt.birth) {
+                list.push(mut receipts, key)
+            }
+        }
+    }
+    for key in receipts {
+        let _ = st(store.delete(mut tx, t.places.receipts, key))?
+    }
+    // Reconstruct spend from the retained records and the incoming list of publishers.
+    let mut spend: List[(operator.PlaceIdentity, String)] = list.new()
+    {
+        let mut rows = store.range(
+            tx,
+            t.places.spend,
+            Included((place_identity(generation, [0u8; 41]), "")),
+            Unbounded,
+        )
+            ?=> |e| Store(take e)
+        while let Some((key, _)) = st(store.next_in(tx, mut rows))? {
+            if key.0.namespace_generation != generation {
+                break
+            }
+            list.push(mut spend, clone(key))
+        }
+    }
+    for key in spend {
+        let _ = st(store.delete(mut tx, t.places.spend, key))?
+    }
+    Ok(())
+}
+
+fn restore_kept_births(
+    mut tx: store.Tx,
+    t: Tables,
+    generation: u64,
+    name: String,
+    prior: List[FormerBirth],
+    old: List[(PlacesId, PlacesRow)],
+) -> Result[(), Refused] {
+    for local in prior {
+        if !local.kept {
+            continue
+        }
+        let id = PlacesId(root: clone(name), generation, param: clone(local.record.param))
+        if local.record.state == PlaceLive || option.is_some(local.group) {
+            let mut row = st(store.fetch(tx, t.place_configs, id))?
+                ?=> |_| Denied("a kept birth has no class in the Places record")
+            if local.record.state == PlaceLive {
+                row.held += 1
+                let cost = SpendEdit(births: 1, templates: 0, retained: local.record.retained)
+                published(charge_places(mut tx, t, id, row, local.record.creator, cost))?
+                if let Some(g) = view local.group {
+                    if let Some(room) = view g.room {
+                        hold_partition(mut row, room)
+                            ?=> |_| Denied("the class cannot hold the kept birth's pool")
+                    }
+                    if let Some(selector) = group_template(g) {
+                        st(store.put(
+                            mut tx,
+                            t.place_templates,
+                            place_identity(generation, local.birth),
+                            selector,
+                        ))?
+                    }
+                }
+                for (key, previous) in old {
+                    if key.param == id.param {
+                        if let Some(i) = service_index(previous, operator.birth_text(local.birth)) {
+                            list.push(mut row.services, clone(previous.services[i]))
+                        }
+                    }
+                }
+            } else {
+                row.draining += 1
+            }
+            st(store.put(mut tx, t.place_configs, id, row))?
+        }
     }
     Ok(())
 }
