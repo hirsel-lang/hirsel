@@ -596,7 +596,7 @@ fn streamed(
     store: self_host.BuildCache,
     take slot: PublicationSlot,
     take wire: GenerationWire,
-    alone: bool,
+    ready: bool,
     breaks: u64,
 ) -> (SaveState, List[Bytes]) waits {
     let mut timed = compile_stats.sections(false)
@@ -606,14 +606,13 @@ fn streamed(
         store,
         take slot,
         take wire,
-        alone,
         mut timed,
         scoped fn(ticket: Bytes) -> SaveState waits {
             notice = clone(ticket)
             SaveQueued
         },
         scoped fn() -> bool waits {
-            true
+            ready
         },
         scoped fn(piece: Bytes) -> bool waits {
             if list.len(pieces) == breaks {
@@ -685,7 +684,7 @@ fn publish_ready(
     let Some(take slot) = reserve_publication(store, stamp, identity(name), Some(key(name)))? else {
         return Error("no free slot")
     }
-    let (sent, stream) = streamed(store, take slot, (None, take ready), false, UNBROKEN)
+    let (sent, stream) = streamed(store, take slot, (None, take ready), true, UNBROKEN)
     if sent != SaveQueued {
         return Error("the generation of \(name) was not sent")
     }
@@ -3266,7 +3265,7 @@ fn slow_publication_has_bounded_slots_truthful_receipts_and_no_partial_hits(
         wire.1.row.identity = key(name)
         give_output(store, mut wire.1, key(name), data)?
         let slot = option.unwrap(reserve_publication(store, i, key(name), Some(key(name)))?)
-        let (sent, take mut stream) = streamed(store, take slot, take wire, false, UNBROKEN)
+        let (sent, take mut stream) = streamed(store, take slot, take wire, true, UNBROKEN)
         assert(sent == SaveQueued && list.len(stream) > 2)
         list.push(mut tickets, ticket_of(stream))
         list.push(mut streams, take stream)
@@ -4021,7 +4020,6 @@ fn a_generation_keeps_its_slot_until_its_publisher_has_all_of_it(
             store,
             take slot,
             generation_fixture(data)?,
-            false,
             mut timed,
             scoped fn(notice: Bytes) -> SaveState waits {
                 let codec: std.codec.Codec[PublicationTicket] = std.codec.of()
@@ -4083,7 +4081,7 @@ fn a_generation_on_its_way_is_in_no_file_and_is_saved_once(
         let slot = option.unwrap(reserve_publication(store, i, key("mine"), None)?)
         let (_, mut build) = generation_fixture(mixed(40 + i, n))?
         build.row.identity = key("own-\(i)")
-        let (sent, stream) = streamed(store, take slot, (None, take build), false, UNBROKEN)
+        let (sent, stream) = streamed(store, take slot, (None, take build), true, UNBROKEN)
         assert(sent == SaveQueued)
         let mut total = 0u64
         for piece in stream {
@@ -4117,7 +4115,7 @@ fn a_generation_on_its_way_is_in_no_file_and_is_saved_once(
 
 // A build or its publisher can die, or the socket break, before each piece of a generation.
 @test
-fn a_generation_that_breaks_off_changes_nothing_and_frees_its_slot(
+fn a_generation_that_breaks_off_is_saved_by_its_build_or_not_at_all(
     tasks: Tasks,
 ) -> Result[(), String] waits {
     let (time, take hand) = provide.clock(0, 0)
@@ -4138,7 +4136,7 @@ fn a_generation_that_breaks_off_changes_nothing_and_frees_its_slot(
         stamp += PUBLICATION_SLOTS
         let slot = option.unwrap(reserve_publication(store, stamp, key("mine"), None)?)
         assert(slot.number == 0)
-        let (sent, stream) = streamed(store, take slot, generation_fixture(data)?, false, UNBROKEN)
+        let (sent, stream) = streamed(store, take slot, generation_fixture(data)?, true, UNBROKEN)
         assert(sent == SaveQueued)
         count = list.len(stream)
         let mut heard: List[Bytes] = clone(list.slice(stream, 0, cut))
@@ -4149,20 +4147,60 @@ fn a_generation_that_breaks_off_changes_nothing_and_frees_its_slot(
         cut += 1
     }
     assert(count > 3)
-    for breaks in 0u64 .. count - 1 {
+    assert(result.unwrap(self_host.read_regular_bounded(disk, history, 8388608)) == before)
+    // The publisher goes away after each piece in turn, and then is busy from the start.
+    for breaks in 0u64 .. count {
         stamp += PUBLICATION_SLOTS
         let slot = option.unwrap(reserve_publication(store, stamp, key("mine"), None)?)
         assert(slot.number == 0)
-        let (sent, _) = streamed(store, take slot, generation_fixture(data)?, false, breaks)
-        assert(sent == SaveDropped("cannot send build generation page"))
+        let data = mixed(30 + breaks, 2 * GENERATION_CHUNK + 1)
+        let ready = breaks < count - 1
+        let (sent, _) = streamed(store, take slot, generation_fixture(data)?, ready, breaks)
+        assert(sent == SaveCommitted)
+        let rows = revisions(store, identity("a1"), 0, mut timed)
+        assert(read_pages(store, rows[0].members) == Some(take data) && answered(store, "c1")?)
     }
-    assert(result.unwrap(self_host.read_regular_bounded(disk, history, 8388608)) == before)
-    assert(answered(store, "c1")?)
-    let slot = option.unwrap(reserve_publication(store, stamp + 8, key("mine"), None)?)
-    let (sent, _) = streamed(store, take slot, generation_fixture(data)?, true, 1)
+    drop(take hand)
+    let _ = server
+    Ok(())
+}
+
+@test
+fn a_build_that_finds_the_queue_full_saves_itself_in_its_turn(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let (time, take hand) = provide.clock(0, 0)
+    let (
+        disk,
+        take server,
+    ) = std.sim.fs.mount(tasks, time, std.sim.fs.new(), 1048576, bytes 33554432)
+    let store = opened(disk, 9)?
+    let mut timed = compile_stats.sections(false)
+    for i in 0u64 .. PUBLICATION_SLOTS {
+        let mut slot = place_publication(store, i, key("other-\(i)"), None)?
+        write_publication_record(mut slot)?
+    }
+    let data = mixed(41, GENERATION_CHUNK + 1)
+    let mut wire = generation_fixture(data)?
+    let own = clone(wire.1.row.identity)
+    let place = place_publication(store, 20, own, None)?
+    let (sent, stream) = streamed(store, take place, take wire, true, UNBROKEN)
+    assert(sent == SaveCommitted && list.len(stream) == 1 && list.is_empty(stream[0]))
+    let rows = revisions(store, own, 0, mut timed)
+    assert(read_pages(store, rows[0].members) == Some(clone(data)))
+    for i in 0u64 .. PUBLICATION_SLOTS {
+        assert(option.is_some(claim_publication(store, (i, i, 0))))
+    }
+    // A build that started later is saved already, so the one without a slot does not lead.
+    let place = place_publication(store, 21, own, None)?
+    let mut later = option.unwrap(reserve_publication(store, QUEUE_NS + 30, own, None)?)
+    let newer = mixed(43, GENERATION_CHUNK + 1)
+    let (sent, _) = streamed(store, take later, generation_fixture(newer)?, false, UNBROKEN)
     assert(sent == SaveCommitted)
-    let rows = revisions(store, identity("a1"), 0, mut timed)
-    assert(read_pages(store, rows[0].members) == Some(take data) && answered(store, "c1")?)
+    let (sent, _) = streamed(store, take place, generation_fixture(data)?, true, UNBROKEN)
+    assert(sent == SaveCommitted)
+    let rows = revisions(store, own, 0, mut timed)
+    assert(read_pages(store, rows[0].members) == Some(take newer))
     drop(take hand)
     let _ = server
     Ok(())
