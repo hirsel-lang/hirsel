@@ -1,27 +1,29 @@
-// The kernel's root user owns the root of every proc filesystem. In a user
-// namespace whose root is somebody else, that owner shows as another number.
-// Only the root of a proc filesystem holds `self/uid_map`, so nothing mounted
-// over /proc can stand in for it.
+// The kernel's root user owns the root of every proc filesystem, so its owner is
+// the number that stands for that user in this user namespace. Only the root of
+// a proc filesystem holds `self/uid_map`, so nothing mounted over /proc can
+// stand in for it.
 @private_kernel
-fn check_root() noalloc {
+fn find_root() noalloc {
     let buf = rt.stack_alloc(256, 8)
     let proc = rt.syscall(257, 0 - 100, rt.global(say_proc), 0x280000, 0)
-    need(
-        rt.sys_errno(proc) == 0 && rt.syscall(138, proc, buf) == 0 && rt.load64(buf) == 0x9fa0,
-        121,
-        rt.global(off_proc),
-    )
-    rt.store64(buf, 0x280000)
-    rt.store64(buf + 8, 0)
-    rt.store64(buf + 16, 3)
-    let map = rt.syscall(437, proc, rt.global(say_map), buf, 24)
-    need(
-        rt.sys_errno(map) == 0 && rt.syscall(3, map) == 0 && rt.syscall(5, proc, buf) == 0,
-        121,
-        rt.global(off_proc),
-    )
-    need(rt.load32(buf + 28 - 4 * rt.linux_arm64()) == 0, 121, rt.global(off_root))
-    let closed = rt.syscall(3, proc)
+    if rt.sys_errno(proc) == 0 {
+        if rt.syscall(138, proc, buf) == 0 && rt.load64(buf) == 0x9fa0 {
+            rt.store64(buf, 0x280000)
+            rt.store64(buf + 8, 0)
+            rt.store64(buf + 16, 3)
+            let map = rt.syscall(437, proc, rt.global(say_map), buf, 24)
+            if rt.sys_errno(map) == 0 && rt.syscall(3, map) == 0 && rt.syscall(5, proc, buf) == 0 {
+                rt.store64(rt.global(root_owner), rt.load32(buf + 28 - 4 * rt.linux_arm64()) + 1)
+            }
+        }
+        let closed = rt.syscall(3, proc)
+    }
+}
+
+// Root of the host, or of this user namespace.
+@private_kernel
+fn is_root(owner: u64) -> bool noalloc {
+    owner == 0 || owner + 1 == rt.load64(rt.global(root_owner))
 }
 
 // `name` is a library, or 0 for the helper.
@@ -67,7 +69,7 @@ fn declared(p: u64, name: u64) -> bool noalloc {
     let mut found = false
     while !found && i != 0 {
         i = i - 1
-        found = same(rt.load64(p + rt.offset_of(Plan, paths) + 8 * i), name)
+        found = same(rt.load64(p + rt.offset_of(Plan, names) + 8 * i), name)
     }
     found
 }
@@ -76,11 +78,10 @@ fn declared(p: u64, name: u64) -> bool noalloc {
 fn system_option(p: u64, name: u64) noalloc {
     let plan = rt.borrow_mut(Plan, p)
     need(plan.verify == 0, 120, rt.global(bad_verify))
-    need(plan.reads == 0, 120, rt.global(bad_mix))
     need(plain_name(name), 120, rt.global(bad_system))
     need(!declared(p, name), 120, rt.global(bad_repeat))
     need(plan.system < 32, 120, rt.global(bad_systems))
-    rt.store64(p + rt.offset_of(Plan, paths) + 8 * plan.system, name)
+    rt.store64(p + rt.offset_of(Plan, names) + 8 * plan.system, name)
     plan.system = plan.system + 1
 }
 
@@ -128,13 +129,11 @@ fn system_folder(i: u64) -> u64 noalloc {
 @private_kernel
 fn system_kind(fd: u64, name: u64) -> u64 noalloc {
     let buf = rt.stack_alloc(256, 8)
-    need_object(rt.sys_errno(fd) == 0 && rt.syscall(138, fd, buf) == 0, name, rt.global(lib_open))
-    need_object(rt.load64(buf) != 0x65735546, name, rt.global(lib_fuse))
-    need_object(rt.syscall(5, fd, buf) == 0, name, rt.global(lib_open))
+    need_object(rt.sys_errno(fd) == 0 && rt.syscall(5, fd, buf) == 0, name, rt.global(lib_open))
     let mode = rt.load32(buf + 24 - 8 * rt.linux_arm64())
     let kind = mode & 0xf000
     need_object(
-        rt.load32(buf + 28 - 4 * rt.linux_arm64()) == 0 && (kind == 0xa000 || (mode & 18) == 0),
+        is_root(rt.load32(buf + 28 - 4 * rt.linux_arm64())) && (kind == 0xa000 || (mode & 18) == 0),
         name,
         if kind == 0x8000 {
             rt.global(lib_owner)
@@ -295,8 +294,10 @@ fn dynamic_name(fd: u64, strings: u64, value: u64, needed: u64) -> bool noalloc 
     good
 }
 
-// Each library that this file needs must be declared, and nothing in it may
-// send the loader anywhere else. `name` is a library, or 0 for the helper.
+// Without read paths, a library that is not declared could never load, so it is
+// named here. With them the loader may find it there, and only there. The same
+// holds for the search path of a file, which opens nothing by itself. `name` is
+// a library, or 0 for the helper.
 @private_kernel
 fn check_needs(p: u64, fd: u64, name: u64) noalloc {
     let head = rt.stack_alloc(64, 8)
@@ -338,9 +339,7 @@ fn check_needs(p: u64, fd: u64, name: u64) noalloc {
                 at = size
             } else if pass == 0 {
                 need_object(
-                    tag != 15
-                        && tag != 29
-                        && tag != 0x7ffffffd
+                    tag != 0x7ffffffd
                         && tag != 0x7fffffff
                         && (tag < 0x6ffffefa || tag > 0x6ffffefc),
                     name,
@@ -357,7 +356,7 @@ fn check_needs(p: u64, fd: u64, name: u64) noalloc {
                 )
                 if tag == 14 {
                     named = named || same(needed, name)
-                } else {
+                } else if rt.borrow(Plan, p).reads == 0 {
                     need_object(plain_name(needed), name, rt.global(no_plain))
                     if !declared(p, needed) && !same(needed, loader_name()) {
                         let line = rt.stack_alloc(128, 8)
@@ -386,12 +385,12 @@ fn grant_system(p: u64, rules: u64, fd: u64, name: u64, rights: u64) noalloc {
 
 @private_kernel
 fn system_rules(p: u64, rules: u64, image: u64) noalloc {
-    check_root()
+    need(rt.load64(rt.global(root_owner)) != 0, 121, rt.global(off_proc))
     check_needs(p, image, 0)
     grant_system(p, rules, open_system(loader_folder(), loader_name()), loader_name(), 5)
     let mut i = 0
     while i < rt.borrow(Plan, p).system {
-        let name = rt.load64(p + rt.offset_of(Plan, paths) + 8 * i)
+        let name = rt.load64(p + rt.offset_of(Plan, names) + 8 * i)
         let mut fd = 0
         let mut folder = 0
         while fd == 0 && folder < 6 {

@@ -7,7 +7,7 @@
 #include <unistd.h>
 
 // The library that the `folders` checks install, and a helper that prints every library the
-// loader mapped for it, then each argument that it can still load or open.
+// loader mapped for it, then each argument that it can still load or open, or open to write.
 #ifdef LIBRARY
 int held(void) { return getpid(); }
 #else
@@ -22,8 +22,10 @@ static int show(struct dl_phdr_info *info, size_t n, void *none) {
 int main(int argc, char **argv) {
     if (held() != getpid()) return 98;
     dl_iterate_phdr(show, NULL);
-    for (int i = 1; i < argc; ++i)
+    for (int i = 1; i < argc; ++i) {
         if (dlopen(argv[i], RTLD_NOW) || open(argv[i], O_RDONLY) >= 0) printf("reached %s\n", argv[i]);
+        if (open(argv[i], O_WRONLY) >= 0) printf("writes %s\n", argv[i]);
+    }
     return 0;
 }
 #endif

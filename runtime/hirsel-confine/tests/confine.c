@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <linux/filter.h>
 #include <linux/fs.h>
+#include <linux/fuse.h>
 #include <linux/landlock.h>
 #include <linux/seccomp.h>
 #include <netinet/in.h>
@@ -19,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/ptrace.h>
 #include <sys/resource.h>
@@ -368,8 +370,6 @@ static void usage(void) {
         {"plain library name", {"run", "--system="}}, {"plain library name", {"run", "--system=.."}},
         {"plain library name", {"run", "--system=/usr/lib/libc.so.6"}},
         {"twice", {"run", "--system=libc.so.6", "--system=libc.so.6"}},
-        {"combined", {"run", "--system=libc.so.6", "--read=/usr"}},
-        {"combined", {"run", "--read=/usr", "--system=libc.so.6"}},
         {"only with run", {"verify", "--system=libc.so.6"}},
     };
     for (unsigned i = 0; i < COUNT(rows); ++i) {
@@ -664,9 +664,6 @@ static Words system_words(const char *program) {
     return w;
 }
 
-// Root of the new user namespace is nobody that the kernel knows as root.
-static void other_root(void) { if (unshare(CLONE_NEWUSER)) _exit(126); }
-
 // The loader takes the last dynamic table and reads it to its null entry.
 static void dynamics(void) {
     static uint64_t words[1 << 19];
@@ -695,10 +692,24 @@ static void dynamics(void) {
     refused("open dynamic table", system_words(local("dynamic")), NULL, 122, "libraries it needs");
 }
 
+// The secret is readable exactly when it is declared, next to a system library.
+static void system_reads(void) {
+    char declared[2200];
+    snprintf(declared, sizeof declared, "--read=%s", local("secret"));
+    for (int i = 0; i < 2; ++i) {
+        Words w = plain(NULL);
+        push(&w, "--system=libc.so.6"); push(&w, i ? declared : "--read=/etc/group");
+        push(&w, "--"); push(&w, helper);
+        push(&w, "read"); push(&w, "0"); push(&w, "0"); push(&w, helper);
+        launch(&w, NULL, "", 0);
+        if (result.code != (i ? 0 : 99) || strcmp(result.out, i ? "hidden" : "")) complain("system and read");
+    }
+}
+
 static void system_host(void) {
     reports(system_words(helper));
+    system_reads();
     dynamics();
-    refused("another root", system_words(helper), other_root, 121, "another user");
     lost = SYS_fstatfs;
     match_arg0 = false;
     lost_arg0 = 0;
@@ -735,7 +746,6 @@ static void library_directory(void) { assert(!unlink(held) && !mkdir(held, 0755)
 static void library_text(void) { store(held, "INPUT(libother.so.1)\n", 21); }
 static void library_other(void) { place("held-other", held); }
 static void library_needs(void) { place("held-needs", held); }
-static void library_steers(void) { place("held-steers", held); }
 static void loader_missing(void) { assert(!rename(LOADER_PATH, "/loader")); }
 
 static void planted_cache(void) { assert(!system("ldconfig /planted")); }
@@ -788,6 +798,203 @@ static void loads(void) {
     }
 }
 
+static bool shows(const char *line) {
+    size_t n = strlen(line);
+    for (const char *at = result.out; (at = strstr(at, line)); ++at)
+        if ((at == result.out || at[-1] == '\n') && at[n] == '\n') return true;
+    return false;
+}
+
+// Runs `program` with the libraries of `system`, the paths of `reads` and one path to try.
+static Words declares(char *const *system, char *const *reads, const char *program, const char *tries) {
+    static char words[8][128];
+    static unsigned next;
+    Words w = plain(NULL);
+    for (; *system; ++system) {
+        char *word = words[next++ % 8];
+        snprintf(word, sizeof *words, "--system=%s", *system);
+        push(&w, word);
+    }
+    for (; *reads; ++reads) {
+        char *word = words[next++ % 8];
+        snprintf(word, sizeof *words, "--read=%s", *reads);
+        push(&w, word);
+    }
+    push(&w, "--"); push(&w, program); push(&w, tries);
+    return w;
+}
+
+static char *libc_only[] = {"libc.so.6", NULL}, *both[] = {"libc.so.6", HELD, NULL};
+static char *nothing[] = {NULL}, *planted[] = {"/planted", NULL};
+
+// A search path in a file opens nothing by itself: what it names has to be declared.
+static void search_paths(void) {
+    char *program = local("steers"), *other = "reached /planted/libother.so.1";
+    place("loaded-steers", "steers");
+    Words alone = {0}, w = declares(both, nothing, program, "/planted/libother.so.1");
+    push(&alone, program); push(&alone, "/planted/libother.so.1");
+    launch(&alone, NULL, "", 0);
+    if (result.code || !shows("/planted/" HELD) || !shows(other)) complain("search path alone");
+    launch(&w, NULL, "", 0);
+    if (result.code || !shows(held) || strstr(result.out, "planted")) complain("search path without a read path");
+    w = declares(both, planted, program, "/planted/libother.so.1");
+    launch(&w, NULL, "", 0);
+    if (result.code || !shows("/planted/" HELD) || !shows(other)) complain("search path with a read path");
+    w = declares(libc_only, planted, program, "/etc/passwd");
+    launch(&w, NULL, "", 0);
+    if (result.code || !shows("/planted/" HELD) || strstr(result.out, "reached")) complain("library from a read path");
+    refused("undeclared library", declares(libc_only, nothing, program, "/etc/passwd"), NULL, 122, "needs " HELD);
+    place("held-steers", held);
+    w = declares(both, nothing, helper, "/etc/passwd");
+    launch(&w, NULL, "", 0);
+    if (result.code || !shows(held) || strstr(result.out, "reached")) complain("library with a search path");
+    restore();
+}
+
+static void map_to(pid_t pid, const char *file, const char *map) {
+    char path[64];
+    snprintf(path, sizeof path, "/proc/%d/%s", pid, file);
+    int fd = open(path, O_WRONLY);
+    if (fd < 0 || write(fd, map, strlen(map)) != (ssize_t)strlen(map)) _exit(125);
+    close(fd);
+}
+
+// Becomes root of a new user namespace, which is user 1000 outside it. The real root has no
+// number there, and user 1001 is user 1.
+static void other_root(void) {
+    int made[2], status;
+    char byte = 0;
+    if (pipe2(made, O_CLOEXEC)) _exit(125);
+    pid_t pid = getpid(), mapper = fork();
+    if (!mapper) {
+        if (read(made[0], &byte, 1) != 1) _exit(125);
+        map_to(pid, "gid_map", "0 1000 2\n");
+        map_to(pid, "uid_map", "0 1000 2\n");
+        _exit(0);
+    }
+    if (mapper < 0 || unshare(CLONE_NEWUSER) || write(made[1], &byte, 1) != 1) _exit(125);
+    if (waitpid(mapper, &status, 0) != mapper || status) _exit(125);
+    if (setresgid(0, 0, 0) || setresuid(0, 0, 0)) _exit(125);
+}
+
+static void library_second(void) { assert(!chown(held, 1001, 0)); }
+
+// `/mine` is open to user 1000, and `/sealed` only to a root that kept its capabilities.
+static void namespace_root(void) {
+    static char *paths[] = {"/mine", "/sealed"};
+    static const struct { char *what, *cause; void (*change)(void); } rows[] = {
+        {"namespace library of another user", HELD " can be changed by", library_second},
+        {"namespace library open to its group", HELD " can be changed by", library_group},
+    };
+    for (unsigned i = 0; i < COUNT(paths); ++i) {
+        char *declared[] = {paths[i], NULL}, line[64];
+        store(paths[i], "mine", 4);
+        assert(!chown(paths[i], 1000, 1000) && !chmod(paths[i], i ? 0 : 0600));
+        snprintf(line, sizeof line, "reached %s", paths[i]);
+        Words w = {0};
+        push(&w, helper); push(&w, paths[i]);
+        launch(&w, other_root, "", 0);
+        if (result.code || !shows(line)) complain("namespace root alone");
+        w = declares(both, nothing, helper, paths[i]);
+        launch(&w, other_root, "", 0);
+        if (result.code || !shows(held) || strstr(result.out, "reached")) complain("namespace root, undeclared");
+        w = declares(both, declared, helper, paths[i]);
+        launch(&w, other_root, "", 0);
+        if (result.code || !shows(held) || shows(line) != (i == 0)) complain("namespace root, declared");
+    }
+    for (unsigned i = 0; i < COUNT(rows); ++i) {
+        rows[i].change();
+        refused(rows[i].what, system_words(helper), other_root, 122, rows[i].cause);
+        restore();
+    }
+}
+
+static void say(int fd, uint64_t to, int error, const void *data, size_t n) {
+    static char out[1 << 18];
+    struct fuse_out_header head = {sizeof head + n, error, to};
+    assert(n <= sizeof out - sizeof head);
+    memcpy(out, &head, sizeof head);
+    if (n) memcpy(out + sizeof head, data, n);
+    ssize_t sent = write(fd, out, head.len);
+    (void)sent;
+}
+
+// Serves one directory that holds one library, and says that `owner` owns both.
+static void serve(int fd, uid_t owner) {
+    static char data[1 << 22], in[1 << 18];
+    int from = open("/planted/" HELD, O_RDONLY);
+    ssize_t size = read(from, data, sizeof data), n;
+    assert(size > 0 && size < (ssize_t)sizeof data);
+    while ((n = read(fd, in, sizeof in)) > 0 || errno == EINTR || errno == ENOENT) {
+        if (n <= 0) continue;
+        struct fuse_in_header *head = (void *)in;
+        void *body = head + 1;
+        bool file = head->nodeid == 2 || head->opcode == FUSE_LOOKUP;
+        struct fuse_attr attr = {.ino = file ? 2 : 1, .size = file ? size : 0, .blocks = 8, .nlink = 1,
+            .mode = file ? S_IFREG|0755 : S_IFDIR|0755, .uid = owner, .blksize = 4096};
+        struct fuse_init_out init = {.major = FUSE_KERNEL_VERSION, .minor = 31, .max_readahead = 1 << 16, .max_write = 4096};
+        struct fuse_entry_out entry = {.nodeid = 2, .generation = 1, .attr = attr};
+        struct fuse_attr_out stat = {.attr = attr};
+        struct fuse_open_out opened = {0};
+        struct fuse_statfs_out space = {.st = {.bsize = 4096, .namelen = 255}};
+        struct fuse_read_in *wanted = body;
+        switch (head->opcode) {
+        case FUSE_INIT: say(fd, head->unique, 0, &init, sizeof init); break;
+        case FUSE_LOOKUP:
+            if (strcmp(body, HELD)) say(fd, head->unique, -ENOENT, NULL, 0);
+            else say(fd, head->unique, 0, &entry, sizeof entry);
+            break;
+        case FUSE_STATFS: say(fd, head->unique, 0, &space, sizeof space); break;
+        case FUSE_GETATTR: say(fd, head->unique, 0, &stat, sizeof stat); break;
+        case FUSE_OPEN: case FUSE_OPENDIR: say(fd, head->unique, 0, &opened, sizeof opened); break;
+        case FUSE_READ: {
+            size_t at = wanted->offset < (size_t)size ? wanted->offset : (size_t)size, left = size - at;
+            say(fd, head->unique, 0, data + at, left < wanted->size ? left : wanted->size);
+            break;
+        }
+        case FUSE_FORGET: case FUSE_BATCH_FORGET: case FUSE_INTERRUPT: break;
+        case FUSE_RELEASE: case FUSE_FLUSH: case FUSE_RELEASEDIR: say(fd, head->unique, 0, NULL, 0); break;
+        default: say(fd, head->unique, -ENOSYS, NULL, 0);
+        }
+    }
+    _exit(0);
+}
+
+// The device is out of reach unless it is declared, and a library may lie on a FUSE file system
+// whose server says that root owns it.
+static void fuse(void) {
+    char *device[] = {"/dev/fuse", NULL};
+    Words w = {0};
+    push(&w, helper); push(&w, *device);
+    launch(&w, NULL, "", 0);
+    if (result.code || !shows("reached /dev/fuse") || !shows("writes /dev/fuse")) complain("FUSE device alone");
+    w = declares(both, nothing, helper, *device);
+    launch(&w, NULL, "", 0);
+    if (result.code || strstr(result.out, "/dev/fuse")) complain("FUSE device, undeclared");
+    w = declares(both, device, helper, *device);
+    launch(&w, NULL, "", 0);
+    if (result.code || !shows("reached /dev/fuse") || strstr(result.out, "writes")) complain("FUSE device, declared");
+    assert(!mkdir("/fused", 0755));
+    for (uid_t owner = 0; owner <= 1000; owner += 1000) {
+        char how[128];
+        int fd = open(*device, O_RDWR|O_CLOEXEC), status;
+        assert(fd >= 0);
+        snprintf(how, sizeof how, "fd=%d,rootmode=40000,user_id=0,group_id=0,allow_other", fd);
+        assert(!mount("held", "/fused", "fuse", MS_NOSUID|MS_NODEV, how));
+        pid_t server = fork();
+        assert(server >= 0);
+        if (!server) serve(fd, owner);
+        close(fd);
+        link_to("/fused/" HELD);
+        w = declares(both, nothing, helper, "/etc/passwd");
+        launch(&w, NULL, "", 0);
+        if (owner ? result.code != 122 || result.n || !refusal_line(122, HELD " is reached through")
+                  : result.code || !shows(held) || strstr(result.out, "reached")) complain("library on FUSE");
+        assert(!umount2("/fused", MNT_DETACH) && !kill(server, SIGKILL) && waitpid(server, &status, 0) == server);
+        restore();
+    }
+}
+
 static void system_folders(char *directory) {
     static const struct { char *what, *cause; void (*change)(void); } rows[] = {
         {"library of another user", HELD " can be changed by", library_owner},
@@ -806,11 +1013,9 @@ static void system_folders(char *directory) {
         {"text", HELD " is not the library of that name", library_text},
         {"library of another name", HELD " is not the library of that name", library_other},
         {"library that needs more", HELD " needs libm.so.6, which --system does not name", library_needs},
-        {"library with a path", HELD " has a library search path", library_steers},
         {"missing loader", LOADER " is not in the system folders", loader_missing},
     }, helpers[] = {
         {"loaded-needs", "helper: needs libm.so.6, which --system does not name", NULL},
-        {"loaded-steers", "helper: has a library search path", NULL},
         {"loaded-path", "helper: needs a library by path", NULL},
         {"harness-static", "standard glibc loader", NULL},
     };
@@ -836,6 +1041,9 @@ static void system_folders(char *directory) {
         place(helpers[i].what, "other");
         refused(helpers[i].what, system_words(local("other")), NULL, 122, helpers[i].cause);
     }
+    search_paths();
+    namespace_root();
+    fuse();
     loads();
 }
 
