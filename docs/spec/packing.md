@@ -1273,7 +1273,8 @@ long as some other worker goes on taking turns. A worker never starts a Unit's t
 a ready Unit sits where only that worker can reach it. Two cases wait for the computing
 Unit's turn to end: a Unit it woke itself during that turn, and a Unit whose timer or
 socket readiness arrives through that worker's own poller. A pool in which every worker
-runs such a Unit serves nothing else until one of them ends.
+runs such a Unit serves nothing else until one of them ends. How soon a stopped execution's
+computing Unit ends is stated in [launch.md](launch.md#the-launcher).
 
 **Which rows can stop.** Loaded code reaches the runtime only through the import rows
 (PACK-2). A row of class `pure` or `metered` needs no capability, so a module that holds

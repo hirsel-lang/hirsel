@@ -365,6 +365,63 @@ static B apart_unit_body(W ctx, W *out, W *in) {
     return 0;
 }
 
+// One step the way compiled code pays it: from the window, and only below zero from the kernel.
+static B pay_one(W ctx, W site) {
+    return (int64_t)--((W *)ctx)[2] < 0 && hirsel_core_step_out(ctx, site);
+}
+
+static _Atomic B *stop_byte(W ctx) {
+    return (_Atomic B *)(ctx + 177);
+}
+
+// MEM-30 for a packed run: its windows are short, and a limit still ends at its last step.
+static void packed_step_tests(W ctx) {
+    static const W limits[] = {65535, 65536, 65537, 200000};
+    atomic_store(stop_byte(ctx), 1);
+    for (W i = 0; i < 8; i++) {
+        W limit = limits[i / 2], outer[6] = {0}, inner[7] = {0};
+        assert(hirsel_core_step_enter(ctx, (W)outer, 1 << 20));
+        assert(i % 2 ? hirsel_core_step_enter_at(ctx, (W)inner, limit, UINT64_MAX)
+                     : hirsel_core_step_enter(ctx, (W)inner, limit));
+        for (W paid = 0; paid < limit; paid++) {
+            assert(((W *)ctx)[2] <= 65536 && !pay_one(ctx, 90));
+        }
+        assert(hirsel_core_step_remaining(ctx) == 0 && pay_one(ctx, 91));
+        StepCatch sc = hirsel_core_step_catch(ctx);
+        assert(sc.caught && sc.site == 91);
+        assert(hirsel_core_step_remaining(ctx) == (1 << 20) - (i % 2 ? 0 : limit));
+        hirsel_core_step_leave(ctx);
+    }
+    atomic_store(stop_byte(ctx), 0);
+}
+
+// A host's stop ends the run within one window, in cleanup too, and no step limit catches it.
+static void packed_stop_tests(void) {
+    for (W i = 0; i < 4; i++) {
+        W ctx = hirsel_core_context_new(1048576), limit[7] = {0}, small[7] = {0}, paid = 0;
+        hirsel_core_task_bind(ctx);
+        W owned = resource(ctx);
+        atomic_store(stop_byte(ctx), 1);
+        if (i % 2) hirsel_core_finalizer_begin(ctx, owned);
+        assert(hirsel_core_step_enter_at(ctx, (W)limit, 1ULL << 40, UINT64_MAX));
+        atomic_store(stop_byte(ctx), 2);
+        if (i < 2) {
+            while (!pay_one(ctx, 92)) assert(++paid <= 65536);
+            assert(hirsel_core_step_remaining(ctx) == (1ULL << 40) - paid);
+        } else {
+            // Entering a limit refills the window, which must not outrun the stop.
+            for (;; hirsel_core_step_leave(ctx)) {
+                assert(hirsel_core_step_enter_at(ctx, (W)small, 8, UINT64_MAX));
+                if (pay_one(ctx, 92)) break;
+                assert(++paid <= 65536);
+            }
+        }
+        assert(!hirsel_core_step_catch(ctx).caught);
+        assert(hirsel_core_work_steps(ctx, 1 << 20, 0, 0, 93));
+        hirsel_core_context_free(ctx);
+    }
+}
+
 static B apart_scope_body(W ctx, W cfg, B *out) {
     (void)cfg;
     (void)out;
@@ -567,6 +624,7 @@ static B apart_scope_body(W ctx, W cfg, B *out) {
         hirsel_core_step_leave(ctx);
     }
 
+    packed_step_tests(ctx);
     return 0;
 }
 
@@ -574,6 +632,7 @@ static void apart_scope_tests(void) {
     W tasks[2] = {9, 0};
     W input[64] = {1 << 24, [5] = 1 << 9, [7] = (W)tasks, [8] = 1, [280 / 8] = 1};
     assert(!hirsel_core_os_run_with_sources(input, 0, 0, apart_scope_body));
+    packed_stop_tests();
 }
 
 static void concurrency_tests(void) {

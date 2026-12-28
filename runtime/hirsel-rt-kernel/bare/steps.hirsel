@@ -36,6 +36,41 @@ fn apart_tail() -> u64 noalloc {
     0x4000000000000000
 }
 
+// The host of a packed run sets its root's stop byte: 0 for a run with its own process, 1
+// for a packed run and 2 once the host ends it. Every task and unit of the run reads it, and
+// only where a window is refilled. Cleanup hides cancellation but not this.
+@private_kernel
+fn stop_state(ctx: u64) -> u64 noalloc {
+    rt.atomic_load8(rt.borrow(Context, ctx).root + rt.offset_of(Context, stop_flag), Acquire)
+}
+
+@private_kernel
+fn stopped(ctx: u64, site: u64) -> bool noalloc {
+    let ended = stop_state(ctx) == 2
+    if ended {
+        hirsel_core_raise_builtin(ctx, 5u8, site)
+    }
+    ended
+}
+
+// What to draw of the `n` steps at hand. A packed run takes at most one ordinary window at a
+// time and leaves the rest in step_tail, so its turn points stay where they are.
+@private_kernel
+fn step_span(ctx: u64, n: u64) -> u64 noalloc {
+    if n <= 65536 {
+        n
+    } else {
+        let state = stop_state(ctx)
+        if state == 0 {
+            n
+        } else if state == 1 {
+            65536
+        } else {
+            0
+        }
+    }
+}
+
 @private_kernel
 fn is_apart(b: u64) -> bool noalloc {
     b != 0 && (rt.borrow(StepAccount, b).id & apart_flag()) != 0
@@ -104,11 +139,14 @@ fn draw_steps(ctx: u64) noalloc {
     let b = cx.step_account
     let tail = cx.step_tail
     let left = available_steps(b)
-    let n = if left > tail {
-        tail
-    } else {
-        left
-    }
+    let n = step_span(
+        ctx,
+        if left > tail {
+            tail
+        } else {
+            left
+        },
+    )
     if b != 0 {
         let current = rt.borrow_mut(StepAccount, b)
         current.balance = current.balance - n
@@ -211,10 +249,17 @@ fn enter_apart(ctx: u64, slot: u64, grant: u64) noalloc {
     flush_steps(ctx)
     let cx = rt.borrow_mut(Context, ctx)
     let cap = apart_tail()
-    let drawn = if grant > cap {
-        cap
+    let drawn = if stop_state(ctx) == 2 {
+        0
     } else {
-        grant
+        step_span(
+            ctx,
+            if grant > cap {
+                cap
+            } else {
+                grant
+            },
+        )
     }
     init_account(slot, cx.step_account, grant, drawn, 0, apart_flag() | step_dest_id())
     let apart = rt.borrow_mut(ApartStepAccount, slot)
@@ -240,11 +285,14 @@ fn enter_bound(ctx: u64, slot: u64, requested: u64) -> bool noalloc {
             outer.balance = outer.balance + window - requested
         }
         let tail = cx.step_tail + window
-        let drawn = if requested > tail {
-            tail
-        } else {
-            requested
-        }
+        let drawn = step_span(
+            ctx,
+            if requested > tail {
+                tail
+            } else {
+                requested
+            },
+        )
         init_account(slot, parent, requested, drawn, 0, step_dest_id())
         cx.step_account = slot
         cx.step_tail = tail - drawn
@@ -323,20 +371,24 @@ pub fn hirsel_core_step_out(ctx: u64, site: u64) -> u8 noalloc {
     let cx = rt.borrow_mut(Context, ctx)
     let unpaid = 0 - cx.step_window
     cx.step_window = 0
-    if cx.step_tail == 0 {
-        if in_apart(cx.step_account) {
-            cx.step_tail = apart_tail()
-        } else {
-            step_checkpoint(ctx)
-        }
-    }
-    draw_steps(ctx)
-    let window = cx.step_window
-    if unpaid > window {
-        exhausted(ctx, site)
+    if stopped(ctx, site) {
+        1u8
     } else {
-        cx.step_window = window - unpaid
-        0u8
+        if cx.step_tail == 0 {
+            if in_apart(cx.step_account) {
+                cx.step_tail = apart_tail()
+            } else {
+                step_checkpoint(ctx)
+            }
+        }
+        draw_steps(ctx)
+        let window = cx.step_window
+        if unpaid > window {
+            exhausted(ctx, site)
+        } else {
+            cx.step_window = window - unpaid
+            0u8
+        }
     }
 }
 
@@ -370,7 +422,9 @@ fn pay_row(ctx: u64, cost: u64, site: u64) -> u8 noalloc {
     flush_steps(ctx)
     let cx = rt.borrow(Context, ctx)
     let b = cx.step_account
-    if cost > available_steps(b) {
+    if stopped(ctx, site) {
+        1u8
+    } else if cost > available_steps(b) {
         exhausted(ctx, site)
     } else {
         if b != 0 {

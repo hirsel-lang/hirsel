@@ -4741,6 +4741,18 @@ or replacement. A forced end supplies no clean report. Other Places in the pool 
 their routes, Store handles and executions. A pool process
 loss ends each of its live children without a clean report.
 
+**A run stop reaches a computing Place.** After `Kill`, each task of the execution takes at
+most 65,536 more steps ([MEM-30](budgets.md#mem-30-step-bounds)) and then ends `Cancelled`,
+whatever step bounds are current and also in cleanup, which other cancellation leaves alone.
+The stop charges no step that was not taken. Cleanup that waits is not interrupted: it
+continues when its wait ends. One runtime call that copies or hashes bytes completes before
+the stop is seen, because half a result could leave the program's state wrong. The Place's memory
+limit bounds its length. With 1.6 GB, which fills the default Place `build.root_limit`, on a
+loaded 2 GHz x86-64 server core, a copy or fill took up to 0.5 s, CRC-32 0.3 s, XXH3 0.5 s,
+SHA-1 1.4 s, SHA-256 1.8 s and SHA-512 6.9 s. The time grows with the size. Memory does not
+bound the calls that repeat a hash by a count, `argon2.id` by its `passes` and
+`secret.scram_sha256` by its iterations: a stop waits for the whole call.
+
 For a seated Place, a deploy, a fixed-template rollout and a Published upgrade
 all use a cold cut. OLD drops its stream from the Head when it closes, so a journal
 slot bound for NEW before that would be refused. The Catalog records the candidate in
