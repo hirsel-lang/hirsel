@@ -1,3 +1,4 @@
+extern fn hirsel_core_hostfile_drop(ctx: u64, handle: u64) noalloc
 extern fn hirsel_core_host_op(ctx: u64, op: u8, id: u64, buf: u64, mode: u8, site: u64) -> Reply noalloc
 extern fn hirsel_core_host_listen(ctx: u64, net: u64, family: u8, hi: u64, lo: u64, port: u16, backlog: u16, site: u64) -> AddressReply noalloc
 extern fn hirsel_core_telemetry_emit(name: u32, data: u64, len: u64) noalloc
