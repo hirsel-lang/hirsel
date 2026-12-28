@@ -466,7 +466,7 @@ static void fork_rights(void) {
         if (test == CHECKPOINT) at = append(wire, at, (Record){16, "sign(ed25519)", (const char *)pkcs8, 0});
         for (int i = 0; test == JOURNAL && i < 3; ++i)
             at = append(wire, at, (Record){(const Word[]){10, 11, 13}[i], "fd", text[2 + i], 0});
-        Word input[40] = {1048576, [1]=(Word)flag, [2]=test != NO_WAKE};
+        Word input[40] = {1048576, [1]=(Word)flag, [2]=test != NO_WAKE, [28]=test == NO_WAKE};
         if (test == ENTRY) {
             input[7] = (Word)params;
             input[8] = 1;
