@@ -15,4 +15,4 @@ for os in linux darwin; do
         sed 's/hirsel_core_//g'
     echo '    ]'
     echo '}'
-done
+done | "${HIRSEL:-hirsel}" fmt --stdin

@@ -682,7 +682,7 @@ deploy. A release of an App that this host serves asks nobody.
 - **The waiting request.** Once the new holder has claimed the Store, the controller answers
   `UpgradeServing(node, activation)` for a committed change or `UpgradeRefused` naming the host
   lost before cutover. A late report from the former holder cannot change that result.
-- **Decisions.** When the holder's release needs an operator, for example for a migration that
+- **Operator choices.** When the holder's release needs an operator, for example for a migration that
   drops a table, the holder's request is held and its report is `PrepareHeld(preview)`. The
   controller ends that upgrade as undecided and answers `UpgradeHeld(node, preview)`. The Catalog
   then holds its own request and shows that preview. An approval builds a new record that carries
