@@ -146,7 +146,9 @@ app.new("sites", [
 | Two `app.surface` declarations on one configuration | `host serves one surface of a created Place` |
 | `app.host(place, app.Packed)` | `host requires the Process room for a hosted Place` |
 
-A child class can grant a vault secret or credential to bundled code, a member named by `app.publication` or code the hub publishes while running. The package manifest and `app.grants` use the same grant declarations. For example, a configuration without a package can declare both bindings.
+A child class can grant the same authority to bundled code, a member named by `app.publication` or code the hub publishes while running. The package or `app.grants` sets the ceiling. The host checks the built program against the bindings the operator approved, including each `Env` name, each `Exec` profile under its policy and each `Foreign` interface. A publication carries its manifest and pinned foreign files. The publisher can omit rights or ask for fewer names or profiles. A different policy, extra profile or undeclared interface is refused.
+
+The package manifest and `app.grants` use the same vault grant declarations. For example, a configuration without a package can declare both bindings.
 
 ```hirsel
 app.grants(site, [
