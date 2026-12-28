@@ -1,0 +1,187 @@
+const RN_REGION_COPIES: u64 = RN_CONTEXT + 288
+
+const RN_REGION_CLOSES: u64 = RN_CONTEXT + 296
+
+// Give each result its own checked block with a private link. Freeing the
+// interior pointer as a list, losing a link or closing twice fails the run.
+fn rn_region(mut vm: RnVm, b: ir.Body, r: ir.Range, args: List[u64]) -> Option[Option[List[u64]]] {
+    if ir.spelled(b, r, "task_region_slot_alloc") {
+        let slot = args[0]
+        assert(slot >= vm.sp && slot < RN_STACK)
+        let n = args[1]
+        assert(n >= 40 && args[2] == (n - 32 + 7) / 8 * 8 && args[3] == 0)
+        let held = rn_load(vm, slot)
+        let Some(blocks) = rn_charged(mut vm, n + 8, args[2]) else {
+            return Some(None)
+        }
+        let p = blocks[0]
+        rn_store(mut vm, p, held)
+        rn_store(mut vm, slot, p)
+        let copies = rn_load(vm, RN_REGION_COPIES)
+        rn_store(mut vm, RN_REGION_COPIES, copies + 1)
+        return Some(Some([p + 8]))
+    }
+    if !ir.spelled(b, r, "task_region_close") {
+        return None
+    }
+    let closes = rn_load(vm, RN_REGION_CLOSES)
+    rn_store(mut vm, RN_REGION_CLOSES, closes + 1)
+    let mut p = args[0]
+    while p != 0 {
+        let h = p + 8
+        let n = rn_load(vm, h + 32)
+        assert(rn_load(vm, h) == h + 32 && rn_load(vm, h + 8) == n + 8)
+        assert(rn_load(vm, h + 16) == n + 8 && rn_load(vm, h + 24) == 0)
+        let next = rn_load(vm, p)
+        rn_free(mut vm, p)
+        p = next
+    }
+    Some(Some([]))
+}
+
+fn region_run(
+    c: check.Checked,
+    bodies: List[ir.Body],
+    room: u64,
+    copies: u64,
+    ordinary: bool,
+) -> Option[List[u64]] {
+    let entry: u64 = int.widen(option.unwrap(c.entry))
+    let mut vm = rn_vm()
+    vm.freed = Some([])
+    rn_statics(mut vm, c)
+    rn_store(mut vm, native.LIMIT, RN_NONE - room)
+    let mut args: List[u64] = []
+    list.fill(mut args, int.widen(bodies[entry].blocks[0].params.len), 0)
+    let result = rn_resource_entry(mut vm, bodies, entry, args)
+    assert(rn_load(vm, RN_REGION_COPIES) == copies)
+    assert(rn_load(vm, RN_REGION_CLOSES) == 1)
+    assert(map.len(vm.live) == 0 && rn_load(vm, native.LIMIT) == RN_NONE - room)
+    let freed = option.unwrap(replace(mut vm.freed, None))
+    assert(list.is_empty(freed) == !ordinary)
+    result
+}
+
+@test
+fn native_region_closes_once_on_success_and_each_budget_refusal() {
+    let src =
+        #|fn keep(r: Region, s: String) -> Text in r { text.copy_in(r, s) }
+        #|pub fn main(_: Tasks) -> u64 waits {
+        #|    region r {
+        #|        let a = keep(r, "")
+        #|        let b = keep(r, "ábc")
+        #|        let c = keep(r, "123456789")
+        #|        if text.as_string(b) == "ábc" && text.as_string(c) == "123456789" {
+        #|            text.len(a) + text.len(b) + text.len(c)
+        #|        } else { 0 }
+        #|    }
+        #|}
+        #|
+    let (c, bodies) = rn_lowered(src)
+    for (room, copies) in [(7u64, 0u64), (23u64, 1u64), (47u64, 2u64)] {
+        assert(region_run(c, bodies, room, copies, false) == None)
+    }
+    assert(region_run(c, bodies, 48, 3, false) == Some([13u64]))
+}
+
+@test
+fn native_region_keeps_ordinary_buffers_separate_across_unwind() {
+    let src =
+        #|pub fn main(_: Tasks) -> u64 waits {
+        #|    region r {
+        #|        let first = text.copy_in(r, "first")
+        #|        let mut b: SpanBuilder[u64, in r] = span.with_capacity(r, 1)
+        #|        for i in 0u64 .. 9 { span.push(mut b, i) }
+        #|        let held = span.finish(take b)
+        #|        let last = text.copy_in(r, "last")
+        #|        text.len(first) + span.len(held) + text.len(last)
+        #|    }
+        #|}
+        #|
+    let (c, bodies) = rn_lowered(src)
+    assert(region_run(c, bodies, 4096, 2, true) == Some([18u64]))
+    assert(region_run(c, bodies, 16, 1, true) == None)
+}
+
+@test
+fn native_region_release_links_the_allocator_and_close() -> Result[(), ()] {
+    let source =
+        #|pub fn main(_: Tasks) -> Result[(), Exit] waits {
+        #|    region r {
+        #|        let t = text.copy_in(r, "hello")
+        #|        if text.as_string(t) != "hello" { return Error(Exit(status: 1)) }
+        #|    }
+        #|    Ok(())
+        #|}
+        #|
+    let (m, c) = st_check_source(source)?
+    let grants: List[native.Grant] = [option.unwrap(native.grant("Tasks"))]
+    let pe = standalone.compile_win64_standalone(m, c, grants) ?=> |_| ()
+    assert(standalone.pe32_plus_header_valid(pe))
+    for target in [member.X86_64Linux, member.Aarch64Linux, member.Aarch64Darwin] {
+        let mut s = native.session()
+        s.omit_frames = true
+        if let Error(why) = native.shell_target(mut s, m, c, grants, target, false) {
+            fail(why)
+        }
+        let Some(link) = native.checked_link(s) else {
+            return Error(())
+        }
+        let sites = native.task_imports(link, false) ?=> |_| ()
+        let mut names: List[String] = []
+        for (_, name) in sites {
+            list.push(mut names, clone(name))
+        }
+        assert(list.contains(names, "hirsel_core_region_slot_alloc"))
+        assert(list.contains(names, "hirsel_core_region_close"))
+        assert(list.contains(names, "hirsel_core_raise_capacity"))
+    }
+    Ok(())
+}
+
+@test
+fn native_region_refills_preserve_old_text_and_refund_the_payer() {
+    let rng = provide.random(73)
+    let mut raw: Bytes = list.with_capacity(2050)
+    host.random(rng, mut raw)
+    let large = audit_hex(raw)
+    assert(string.byte_len(large) == 4100)
+    let ok = bound bytes 6168 {
+        for _ in 0u64 .. 3 {
+            region r {
+                let first = text.copy_in(r, "remember")
+                let empty = bound bytes 8 {
+                    text.len(text.copy_in(r, ""))
+                }
+                for _ in 0u64 .. 127 {
+                    let t = text.copy_in(r, "refill")
+                    assert(text.as_string(t) == "refill")
+                }
+                let last = text.copy_in(r, large)
+                assert(text.as_string(first) == "remember" && result.unwrap(empty) == 0)
+                assert(text.as_string(last) == large)
+            }
+        }
+    }
+    assert(result.is_ok(ok))
+    let Ok(Error(causes)) = isolate(
+        fn() {
+            let _ = bound bytes 23 {
+                region r {
+                    let _ = text.copy_in(r, "")
+                    let _ = text.copy_in(r, "over")
+                }
+            }
+        },
+    ) else {
+        fail("missing region capacity refusal")
+    }
+    let mut seen = 0u64
+    for cause in causes {
+        if let Capacity(c) = cause.kind {
+            assert(c.requested == 16 && c.available == 15)
+            seen += 1
+        }
+    }
+    assert(seen == 1)
+}

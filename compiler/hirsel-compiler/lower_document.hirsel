@@ -184,19 +184,76 @@ fn compact_get(
     params_of(l, done)
 }
 
-// A region owns whole lists, including their backing storage. The task runtime
-// keeps the storage charge on the header and only map allocations have a prefix.
+fn task_region(l: Lower) -> bool {
+    l.program.tasks && l.program.addressing != NamedRoom
+}
+
+// Keep the runtime slot and the optional list of individually owned buffers
+// together in the declaring frame. A Region argument lends this pair by address.
+fn open_arena(mut l: Lower) -> ir.ValueId {
+    if !task_region(l) {
+        return one(runtime0(mut l, "list_new", 1, true))
+    }
+    let arena = scratch_words(mut l, 2)
+    let zero = constant(mut l, 0)
+    store_word(mut l, arena, 0, zero)
+    store_word(mut l, arena, 1, zero)
+    arena
+}
+
+fn arena_lists(mut l: Lower, arena: ir.ValueId) -> ir.ValueId {
+    if !task_region(l) {
+        return arena
+    }
+    let held = read_word(mut l, arena, 1)
+    let zero = constant(mut l, 0)
+    let empty = compare(mut l, ir.Eq, types.U64, held, zero)
+    let create = block(mut l, 0)
+    let done = block(mut l, 1)
+    let yes = edge(mut l, create, [])
+    let no = edge(mut l, done, [held])
+    close(mut l, ir.Branch(condition: empty, yes: yes, no: no))
+    l.cur = Some(create)
+    let lists = one(runtime0(mut l, "list_new", 1, true))
+    store_word(mut l, arena, 1, lists)
+    jump1(mut l, done, lists)
+    l.cur = Some(done)
+    params_of(l, done)[0]
+}
+
 fn arena_list(mut l: Lower, arena: ir.ValueId) -> ir.ValueId {
+    let lists = arena_lists(mut l, arena)
     let pointers = ListLayout(stride: 8, logical: 0)
     let count = constant(mut l, 1)
-    let _ = reserve_room(mut l, arena, pointers, count)
+    let _ = reserve_room(mut l, lists, pointers, count)
     let header = one(runtime0(mut l, "list_new", 1, true))
-    let slot = reserve(mut l, arena, pointers, count)
+    let slot = reserve(mut l, lists, pointers, count)
     store_word(mut l, slot, 0, header)
     header
 }
 
-fn release_arena(mut l: Lower, ptr: ir.ValueId) {
+fn release_arena(mut l: Lower, arena: ir.ValueId) {
+    if !task_region(l) {
+        release_arena_lists(mut l, arena)
+        return
+    }
+    let zero = constant(mut l, 0)
+    let lists = read_word(mut l, arena, 1)
+    let present = compare(mut l, ir.Ne, types.U64, lists, zero)
+    let release = block(mut l, 0)
+    let done = block(mut l, 0)
+    branch(mut l, present, release, done)
+    l.cur = Some(release)
+    release_arena_lists(mut l, lists)
+    store_word(mut l, arena, 1, zero)
+    jump0(mut l, done)
+    l.cur = Some(done)
+    let handle = read_word(mut l, arena, 0)
+    let _ = runtime1(mut l, "task_region_close", handle, 0, false)
+    store_word(mut l, arena, 0, zero)
+}
+
+fn release_arena_lists(mut l: Lower, ptr: ir.ValueId) {
     let n = read_word(mut l, ptr, 1)
     let data = read_word(mut l, ptr, 0)
     let head = block(mut l, 1)
@@ -672,9 +729,36 @@ fn copy_text_in_region(mut l: Lower, arena: ir.ValueId, s: ir.ValueId) -> List[i
     let slen = read_word(mut l, s, 1)
     text_copy_work(mut l, slen)
     let eight = constant(mut l, 8)
-    let size = binary_op(mut l, ir.Add, types.U64, slen, eight)
-    let hdr = arena_list(mut l, arena)
-    let data = extend_list(mut l, hdr, packed_list(1), size, 0)
+    let (hdr, data) = if task_region(l) {
+        let size = wrap(mut l, ir.Add, slen, eight)
+        let header = constant(mut l, 32)
+        let physical = wrap(mut l, ir.Add, size, header)
+        let seven = constant(mut l, 7)
+        let padded = wrap(mut l, ir.Add, size, seven)
+        let mask = constant(mut l, 0xfffffffffffffff8)
+        let charge = wrap(mut l, ir.BitAnd, padded, mask)
+        let limit = constant(mut l, int.U64_MAX - 47)
+        let overflow = compare(mut l, ir.Gt, types.U64, slen, limit)
+        let ptr = one(runtime(
+            mut l,
+            "task_region_slot_alloc",
+            [arena, physical, charge, overflow],
+            1,
+            true,
+        ))
+        let payload = wrap(mut l, ir.Add, ptr, header)
+        let zero = constant(mut l, 0)
+        store_word(mut l, ptr, 0, payload)
+        store_word(mut l, ptr, 1, size)
+        store_word(mut l, ptr, 2, size)
+        store_word(mut l, ptr, 3, zero)
+        (ptr, payload)
+    } else {
+        let size = binary_op(mut l, ir.Add, types.U64, slen, eight)
+        let ptr = arena_list(mut l, arena)
+        let payload = extend_list(mut l, ptr, packed_list(1), size, 0)
+        (ptr, payload)
+    }
     store_word(mut l, data, 0, slen)
     let body = wrap(mut l, ir.Add, data, eight)
     let _ = runtime3(mut l, "move_bytes", body, src, slen, 0, false)
