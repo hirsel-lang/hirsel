@@ -15,6 +15,8 @@ const PLACES_POLL_MS: u64 = 250
 /// How long a finished update waits for the members it leaves out to end.
 const REMOVALS_MS: u64 = 15000
 
+const SEAT_CHECK_MS: u64 = 15000
+
 /// How many created Places one member's report shows.
 const PLACES_SHOWN: u64 = 8
 
@@ -2093,6 +2095,7 @@ fn saved_plan(
                         | platform.operator.HolderNeedAsk
                         | platform.operator.HolderToldAsk(..)
                         | platform.operator.UpgradePlaceAsk(..)
+                        | platform.operator.CheckSeatAsk(..)
                         | platform.operator.HeldAppsAsk(..)
                         | platform.operator.PrepareStatusAsk(..)
                         | platform.operator.DropPreparedAsk(..)
@@ -2762,13 +2765,22 @@ fn outcome_line(
     revision: String,
     request: Option[Bytes],
     member: platform.operator.PublishedMember,
+    changed: bool,
     settled: Settled,
     places: Option[PlacesSeen],
 ) -> (String, u8) {
     let mut waiting: Option[Waiting] = None
     let (state, why, status): (String, Option[String], u8) = match member.outcome {
         Ok(MemberInstalled(..)) => ("installed", None, 0),
-        Ok(MemberUnchanged(..)) => ("unchanged", None, 0),
+        Ok(MemberUnchanged(..)) => (
+            if changed {
+                "installed"
+            } else {
+                "unchanged"
+            },
+            None,
+            0,
+        ),
         Ok(MemberRetired) => ("retired", None, 0),
         Ok(
             MemberAwaitPlacement,
@@ -2913,10 +2925,11 @@ fn selected_state(
 /// The members of a release that the host already runs, with the exit status. A known failure
 /// decides the status before an unknown state does. An installation repeats its saved plan. For
 /// any other release the host did not save `plan`, so the current revision is the one that `plan`
-/// follows, if the client knows it.
+/// follows, if the client knows it. The members in `changed` got this release from this command.
 fn unchanged_output(
     catalog: platform.operator.CatalogStore,
     plan: platform.operator.DeploymentPlan,
+    changed: Map[String, ()],
     send: scoped fn(platform.operator.Ask) -> Option[platform.operator.Answer] waits,
     patience: platform.operator.Patience,
 ) -> (String, u8) waits {
@@ -2931,7 +2944,12 @@ fn unchanged_output(
     let mut status = 0u8
     for root in plan.roots {
         if let Some((name, req)) = root_identity(root.begin) {
-            let (state, why, ran) = selected_state(name, send)
+            let (found, why, ran) = selected_state(name, send)
+            let state = if found == "unchanged" && map.contains(changed, name) {
+                "installed"
+            } else {
+                take found
+            }
             let places = if state == "unknown" {
                 None
             } else {
@@ -2991,6 +3009,102 @@ fn check_app_home(
     Ok(())
 }
 
+/// Refuses a deploy whose first placement cannot work before the host saves its revision. The
+/// controller checks each placement again, because its state can change in between.
+fn check_seats(
+    client: platform.operator.OperatorClient,
+    release: Release,
+    plan: platform.operator.DeploymentPlan,
+    host: platform.operator.Node,
+    patience: platform.operator.Patience,
+) -> Result[(), PublishRefusal] waits {
+    let Some(local) = host.enrolled else {
+        return Ok(())
+    }
+    let until: Until = match patience {
+        WhileWorking(clock, _) => within(clock, SEAT_CHECK_MS),
+        Once(asked) => asked,
+    }
+    let status = platform.operator.revision_status(client, CurrentRevision(clone(plan.name)), until)
+    let mut members: List[platform.operator.DeploymentReceipt] = list.new()
+    match take status {
+        Ok(take found) => {
+            members = clone(found.members)
+        },
+        Error(e) => {
+            let Refusal(UnknownRequestClass, _) = view e else {
+                return Error(client_refusal(e))
+            }
+        },
+    }
+    let home = list.find(
+        members,
+        scoped fn(member: platform.operator.DeploymentReceipt) -> bool {
+            option.is_some(member.node)
+        },
+    )
+    let node = match release.node {
+        Some(asked) => asked,
+        None => match home {
+            Some(member) => option.unwrap_or(member.node, local),
+            None => local,
+        },
+    }
+    for root in plan.roots {
+        let Some(RegisterAsk(request, spec, ..)) = platform.operator.decode_ask(root.begin) else {
+            continue
+        }
+        if list.any(
+            members,
+            scoped fn(member: platform.operator.DeploymentReceipt) -> bool {
+                member.name == spec.name && option.is_some(member.node)
+            },
+        ) {
+            continue
+        }
+        if let Some(why) = joined_refusal("deploy", host) {
+            return Error((1, clone(why)))
+        }
+        let seat = platform.operator.SeatCheck(
+            request: clone(request),
+            group: clone(spec.name),
+            place: release.place,
+            node,
+        )
+        loop {
+            let Error(e) = platform.operator.check_seat(client, seat, until) else {
+                break
+            }
+            // A key that may not place Apps can still save a release for someone who may.
+            if let Refusal(DeniedClass, _) = view e {
+                break
+            }
+            let why = if let Refusal(BusyClass, busy) = view e {
+                clone(busy)
+            } else if let Exchange(Unavailable) = view e {
+                "the host does not answer"
+            } else {
+                return Error(client_refusal(e))
+            }
+            next_observation(until)
+                ?=> |_| (75u8, "\(why). Nothing was saved; repeat the same deploy")
+        }
+    }
+    Ok(())
+}
+
+/// Ends a held registration that cannot get its Place, so that another deploy can run.
+fn refuse_registration(
+    request: Bytes,
+    send: scoped fn(platform.operator.Ask) -> Option[platform.operator.Answer] waits,
+) waits {
+    if let Some(
+        PlanAnswer(plan, digest),
+    ) = send(PlanAsk(clone(request))) && plan.request == request {
+        let _ = send(DecideAsk(clone(request), clone(digest), Refuse))
+    }
+}
+
 // Bind the seat to the member request. A retry of the same review is idempotent.
 fn review_registration(
     client: platform.operator.OperatorClient,
@@ -2999,13 +3113,11 @@ fn review_registration(
     revision: Bytes,
     request: Bytes,
     held: platform.operator.RegistrationHold,
+    send: scoped fn(platform.operator.Ask) -> Option[platform.operator.Answer] waits,
     patience: platform.operator.Patience,
 ) -> Result[(), PublishRefusal] waits {
     let until = platform.operator.wait_end(patience)
     let host = platform.operator.node_status(client, until) ?=> |e| client_refusal(e)
-    if let Some(why) = joined_refusal("deploy", host) {
-        return Error((1, clone(why)))
-    }
     let Some(seed) = view host.seed else {
         return Error((1, "the host has no Fleet seed"))
     }
@@ -3021,10 +3133,20 @@ fn review_registration(
     let hash = std.sha256.hash(tag)
     let parent = clone(bytebuf.view_inline(hash, 0, 16))
     let place = option.unwrap_or(release.place, platform.operator.place_number(parent))
-    let (
-        review,
-        _,
-    ) = local_review(catalog, seed.fleet_key, parent, request, held, host.assignments, place, node)?
+    let made = local_review(
+        catalog,
+        seed.fleet_key,
+        parent,
+        request,
+        held,
+        host.assignments,
+        place,
+        node,
+    )
+    if let Error(_) = made {
+        refuse_registration(request, send)
+    }
+    let (review, _) = made?
     platform.operator.submit_review(client, review, until) ?=> |e| client_refusal(e)
     Ok(())
 }
@@ -3290,16 +3412,20 @@ fn deploy_members(
     let object = scoped fn(wanted: platform.launcher.Wanted) -> Option[Bytes] waits {
         release_object(release, wanted)
     }
+    let mut given = clone(consent)
     // Only a host in a Fleet waits for a reviewed seat. Any other host places its Apps itself.
     let placing = if consent == Dev {
         false
     } else {
         let node = platform.operator.node_status(client, platform.operator.wait_end(patience))
             ?=> |e| client_refusal(e)
+        if given == Deploy || option.is_some(release.node) || option.is_some(release.place) {
+            check_seats(client, release, plan, node, patience)?
+        }
         option.is_some(node.enrolled)
     }
+    let mut changed: Map[String, ()] = map.new()
     let mut decided: Map[Bytes, String] = map.new()
-    let mut given = clone(consent)
     loop {
         let published = platform.operator.publish_revision(
             client,
@@ -3316,6 +3442,13 @@ fn deploy_members(
             patience,
         )
             ?=> |e| client_refusal(e)
+        for member in published.members {
+            if let Ok(
+                MemberInstalled(..) | MemberHeld(..) | MemberAwaitPlacement,
+            ) = member.outcome {
+                map.insert(mut changed, clone(member.name), ())
+            }
+        }
         match view published.saved {
             AlreadyInstalled(..) => {
                 if given == Deploy {
@@ -3326,9 +3459,11 @@ fn deploy_members(
                         patience,
                     )?
                 }
-                return Ok(unchanged_output(catalog, plan, send, patience))
+                return Ok(unchanged_output(catalog, plan, changed, send, patience))
             },
-            AlreadySelected(..) => return Ok(unchanged_output(catalog, plan, send, patience)),
+            AlreadySelected(
+                ..,
+            ) => return Ok(unchanged_output(catalog, plan, changed, send, patience)),
             Revision(_) => (),
         }
         let mut settled: Settled = Unsettled
@@ -3351,6 +3486,7 @@ fn deploy_members(
                                 revision,
                                 request,
                                 held,
+                                send,
                                 patience,
                             )?
                         }
@@ -3396,7 +3532,11 @@ fn deploy_members(
                 )
                     | Error(_) => None,
             }
-            let (line, code) = outcome_line(catalog, revision_hex, req, member, settled, places)
+            let ours = map.contains(changed, member.name)
+            let (
+                line,
+                code,
+            ) = outcome_line(catalog, revision_hex, req, member, ours, settled, places)
             string.push(mut out, line)
             if code != 0 && status != 1 {
                 status = code
@@ -3528,6 +3668,7 @@ fn root_identity(begin: Bytes) -> Option[(String, Bytes)] {
                     | platform.operator.HolderNeedAsk
                     | platform.operator.HolderToldAsk(..)
                     | platform.operator.UpgradePlaceAsk(..)
+                    | platform.operator.CheckSeatAsk(..)
                     | platform.operator.HeldAppsAsk(..)
                     | platform.operator.PrepareStatusAsk(..)
                     | platform.operator.DropPreparedAsk(..)

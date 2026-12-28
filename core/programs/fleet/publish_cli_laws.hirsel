@@ -284,6 +284,7 @@ fn settle_held(
                     | platform.operator.HolderNeedAsk
                     | platform.operator.HolderToldAsk(..)
                     | platform.operator.UpgradePlaceAsk(..)
+                    | platform.operator.CheckSeatAsk(..)
                     | platform.operator.HeldAppsAsk(..)
                     | platform.operator.PrepareStatusAsk(..)
                     | platform.operator.DropPreparedAsk(..)
@@ -307,6 +308,7 @@ fn settle_held(
         std.hex.encode([9u8; 32]),
         Some(clone(plan.request)),
         platform.operator.PublishedMember(name: "web", outcome: Ok(MemberHeld(clone(plan.facts)))),
+        false,
         settled,
         None,
     )
@@ -882,6 +884,7 @@ fn model_answer(h: ModelHost, ask: platform.operator.Ask) -> Option[platform.ope
             | platform.operator.HolderNeedAsk
             | platform.operator.HolderToldAsk(..)
             | platform.operator.UpgradePlaceAsk(..)
+            | platform.operator.CheckSeatAsk(..)
             | platform.operator.HeldAppsAsk(..)
             | platform.operator.PrepareStatusAsk(..)
             | platform.operator.DropPreparedAsk(..)
@@ -1049,6 +1052,7 @@ fn model_save(
                         | platform.operator.HolderNeedAsk
                         | platform.operator.HolderToldAsk(..)
                         | platform.operator.UpgradePlaceAsk(..)
+                        | platform.operator.CheckSeatAsk(..)
                         | platform.operator.HeldAppsAsk(..)
                         | platform.operator.PrepareStatusAsk(..)
                         | platform.operator.DropPreparedAsk(..)
@@ -1216,6 +1220,7 @@ fn a_client_that_comes_back_rejoins_the_open_revision_or_follows_a_finished_one(
                                 ) = unchanged_output(
                                     catalog,
                                     again,
+                                    map.new(),
                                     scoped fn(
                                         ask: platform.operator.Ask,
                                     ) -> Option[platform.operator.Answer] waits {
@@ -2426,6 +2431,7 @@ fn a_host_lost_during_a_publication_leaves_its_member_unknown() {
                 platform.operator.Unavailable,
             ))),
         ),
+        false,
         Unsettled,
         None,
     )
@@ -2575,4 +2581,236 @@ fn source_releases_bind_exec_for_registration_and_update() {
         }
         assert(update == ["tools/run.hdata fmt,check"])
     }
+}
+
+type DeployHost: send {
+    // Which Place and node the controller refuses for good.
+    refused: Option[(Option[u64], u64, platform.operator.Class)],
+    root: Bytes,
+    saved: Sender[Bytes],
+}
+
+/// A host of a Fleet with one deployment. It holds each new member once and installs it when it is
+/// approved, so after the last approval the whole release is there already.
+fn serve_deploy_host(take incoming: Served[NetOp], take host: DeployHost) waits {
+    let mut port = take incoming
+    let mut opened = 0u64
+    let mut heard: Map[u64, Bytes] = map.new()
+    let mut owed: Map[u64, Bytes] = map.new()
+    let mut held: Map[Bytes, ()] = map.new()
+    while let Some(take next) = provide.next(mut port) {
+        let mut call = take next
+        let op = provide.net_op(call)
+        let reply: NetReply = if let ConnectUnix(..) = op {
+            opened += 1
+            map.insert(mut heard, opened, list.new())
+            map.insert(mut owed, opened, list.new())
+            UnixSocket(opened)
+        } else if let Send(socket, prefix, tail) = op {
+            let mut said = option.unwrap(map.remove(mut heard, socket))
+            let mut packet: Bytes = list.with_capacity(prefix + tail)
+            provide.payload(call, 1, mut packet)
+            provide.payload(call, 2, mut packet)
+            list.append(mut said, packet)
+            if list.len(said) > 4 {
+                if let Some(
+                    PinnedAsk(_, _, inner),
+                ) = platform.operator.decode_ask(clone(list.slice(said, 4, list.len(said)))) {
+                    let ask = option.unwrap(platform.operator.decode_ask(inner))
+                    let answer = deploy_host_answer(host, mut held, ask)
+                    let body = option
+                        .unwrap(platform.operator.encode_answer(
+                        answer,
+                        platform.operator.MAX_FRAME,
+                    ))
+                    let mut wire: Bytes = list.new()
+                    std.codec.put_u32(mut wire, int.narrow(list.len(body)))
+                    list.append(mut wire, body)
+                    map.insert(mut owed, socket, take wire)
+                    said = list.new()
+                }
+            }
+            map.insert(mut heard, socket, take said)
+            Count(prefix + tail)
+        } else if let Recv(socket, room, max) = op {
+            let rest = option.unwrap(map.remove(mut owed, socket))
+            let n = order.min(order.min(room, max), list.len(rest))
+            let _ = provide.fill(mut port, mut call, list.slice(rest, 0, n))
+            map.insert(mut owed, socket, clone(list.slice(rest, n, list.len(rest))))
+            Count(n)
+        } else if let Released(..) = op {
+            continue
+        } else {
+            fail("unexpected client operation")
+        }
+        let _ = provide.reply(mut port, take call, provide.net_reply(reply))
+    }
+}
+
+fn deploy_host_answer(
+    host: DeployHost,
+    mut held: Map[Bytes, ()],
+    ask: platform.operator.Ask,
+) -> platform.operator.Answer waits {
+    if let NodeAsk = ask {
+        return NodeAnswer(law_node(Some(1), None))
+    }
+    if let DeploymentSaveAsk(plan) = ask {
+        if map.len(held) == list.len(plan.roots) {
+            return AlreadyAtAnswer(list.new(), clone(host.root))
+        }
+        let digest = platform.operator.revision_digest(
+            platform.operator.CatalogStore(hi: 11, lo: 37),
+            plan,
+        )
+        let _ = channel.send(host.saved, clone(digest))
+        return DeploymentSavedAnswer(take digest)
+    }
+    if let CheckSeatAsk(seat) = ask {
+        if let Some(
+            (place, node, class),
+        ) = view host.refused && place == seat.place && node == seat.node {
+            return PlacementAnswer(clone(seat.request), PlacementDenied(clone(class), "never"))
+        }
+        return PlacementAnswer(clone(seat.request), PlacementAccepted(seat.node, 6))
+    }
+    if let RegisterAsk(id, spec, ..) = ask {
+        let phase: platform.operator.Phase = if map.contains(held, id) {
+            InstalledPhase(1, [5u8; 32], platform.operator.no_report())
+        } else {
+            map.insert(mut held, clone(id), ())
+            AwaitDecision(clone(held_plan([], []).facts))
+        }
+        return StateAnswer(
+            clone(id),
+            Uid(1),
+            platform.launcher.Group(name: clone(spec.name), incarnation: 1),
+            SourceInput([]),
+            take phase,
+        )
+    }
+    ErrorAnswer(UnknownRequestClass, "unknown deployment revision")
+}
+
+/// The answer of `hirsel deploy` for a new App on such a host, and how often it saved a release.
+fn deploy_to_host(
+    tasks: Tasks,
+    place: Option[u64],
+    node: u64,
+    refused: Option[(Option[u64], u64, platform.operator.Class)],
+) -> (Result[(String, u8), PublishRefusal], u64) waits {
+    let catalog = platform.operator.CatalogStore(hi: 11, lo: 37)
+    let mut release = installing_release(
+        b"one",
+        installation_input(INSTALL_LAW_ID, INSTALL_LAW_EVIDENCE),
+    )
+    release.node = Some(node)
+    release.place = place
+    let mut model = ModelHost(groups: map.new(), plans: map.new(), members: map.new(), head: None)
+    for name in ["web", "api"] {
+        map.insert(mut model.groups, clone(name), empty_subject(name))
+    }
+    let (
+        _,
+        plan,
+        _,
+    ) = result
+        .unwrap(planned_installation(
+        catalog,
+        release,
+        None,
+        None,
+        "deploy",
+        scoped fn(ask: platform.operator.Ask) -> Option[platform.operator.Answer] waits {
+            if let BoundsAsk = ask {
+                return Some(BoundsAnswer(platform.operator.Bounds(
+                    require_approval: false,
+                    recipe_bytes: 4096,
+                    target: "x86_64-unknown-linux-gnu",
+                )))
+            }
+            if let InstallationAsk(..) = ask {
+                return Some(InstallationAnswer(None))
+            }
+            model_answer(model, ask)
+        },
+    ))
+    let (network, take port) = provide.net(bytes 1048576)
+    let (saved, saves): (Sender[Bytes], Receiver[Bytes]) = channel.new(16)
+    let Some(install) = view plan.installation else {
+        fail("the release has no installation")
+    }
+    let root = clone(install.root)
+    let server = task.spawn(
+        tasks,
+        bytes 4194304,
+        take port,
+        DeployHost(refused: clone(refused), root: take root, saved: take saved),
+        serve_deploy_host,
+    )
+    let answer = deploy_members(
+        platform.operator.unix_client(network, "state", catalog, 1048576),
+        catalog,
+        release,
+        plan,
+        Blanket,
+        scoped fn(ask: platform.operator.Ask) -> Option[platform.operator.Answer] waits {
+            if let PlanAsk(request) = ask {
+                let mut waiting = held_plan([], [])
+                waiting.request = clone(request)
+                let digest = platform.operator.deploy_plan_digest(waiting)
+                Some(PlanAnswer(take waiting, take digest))
+            } else if let DeploymentDecideAsk(revision, _) = ask {
+                Some(DeploymentStatusAnswer(clone(revision), true, []))
+            } else if let WorkloadAsk(name, None) = ask {
+                Some(model_workload(name, None, []))
+            } else {
+                None
+            }
+        },
+        scoped fn(_: String) waits {},
+        Once(Never),
+    )
+    let _ = task.cancel_join(take server)
+    let mut count = 0u64
+    while let Ok(_) = channel.try_receive(saves) {
+        count += 1
+    }
+    (take answer, count)
+}
+
+/// oracle: docs/spec/fleet.md, "Installing an App on a host". A saved release that can never get
+/// its Place holds up every later deploy of the host.
+@test
+fn a_deploy_that_can_never_be_placed_saves_nothing(tasks: Tasks) waits {
+    let used: (Option[u64], u64, platform.operator.Class) = (Some(41), 1, ConflictClass)
+    let absent: (Option[u64], u64, platform.operator.Class) = (None, 9, InvalidClass)
+    for refused in [used, absent] {
+        let (answer, saves) = deploy_to_host(tasks, refused.0, refused.1, Some(clone(refused)))
+        let Error((1, _)) = answer else {
+            fail("the deploy did not end with the refusal")
+        }
+        assert(saves == 0)
+    }
+}
+
+/// oracle: docs/spec/cli.md, `deploy`: a member that this command installed is not reported as one
+/// that was there before, however many answers of the host the command needed.
+@test
+fn a_deploy_reports_what_it_installed_itself(tasks: Tasks) waits {
+    let (answer, _) = deploy_to_host(tasks, Some(41), 1, None)
+    let (lines, 0) = result.unwrap(answer) else {
+        fail("the deploy did not finish")
+    }
+    let mut rows = 0u64
+    let mut rest = take lines
+    while let Some((line, more)) = string.split_once(rest, "\n") {
+        region r {
+            let row = result.unwrap(std.json.parse(r, line))
+            assert(result.unwrap(std.json.text_field(row, "state")) == "installed")
+        }
+        rows += 1
+        rest = clone(more)
+    }
+    assert(rows == 2)
 }

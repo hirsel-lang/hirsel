@@ -1285,17 +1285,23 @@ can request local founder placement, which also verifies its Catalog attestation
   of its digest and the request's assets) and the command the catalog would stamp for the
   root. The catalog refuses to approve the stage until a review covers the request. Once a
   review covers it, the next decide runs the Store wait and records the admission.
-  `hirsel deploy` reads this hold itself. It derives the review parent from the member
+  Before `hirsel deploy` saves a revision, it asks the controller whether each new member can
+  have its Place. `CheckSeatAsk(request, group, place, node)` takes the route of `PlacementAsk`
+  and gets the same `PlacementAnswer`, but reserves nothing. A Place that serves another group
+  or was removed, a node that is no member and a draining node are final refusals: the deploy
+  exits 1 and nothing is saved. The state can change after this check, so the controller
+  checks each placement again.
+  `hirsel deploy` then reads the hold itself. It derives the review parent from the member
   request, chooses the controller node unless `--node` names a member and derives the
-  Place number from the parent unless `--place` supplies one. It submits the review,
+  Place number from the parent unless `--place` supplies one. If it cannot build that review,
+  it refuses the held registration, so that another deploy can run. Otherwise it submits the review,
   approves the registration and sends the reviewed placement. On reconnect the
   catalog reconstructs the pending placement from the saved review and group stamps
   in the deployment receipt. Replays undergo the same command and principal checks.
   A manual seat saved before an upgrade can still be submitted with
   `hirsel fleet place --request-id ID`. A missing review is reported to the operator.
   For manual placement, `hirsel fleet review --group G --registration OP --place P --node N` reads that hold,
-  asks the controller for its members and for Place P, and refuses a node that is no member
-  or is draining and a Place that any host serves. N may be any other member, also one that
+  sends the controller the same `CheckSeatAsk` for Place P and node N, and stops at a refusal. N may be any other member, also one that
   never had the App. The command
   builds the one-child, one-seat review whose parent is a fresh request ID, saves the seat
   next to the operation receipt and sends the pinned `ReviewPlacementAsk`. The operator

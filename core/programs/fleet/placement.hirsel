@@ -148,9 +148,7 @@ fn placement_target(
             if leaving == Some(nodes[0]) {
                 return Error(TargetFull)
             }
-            let Some(m) = host_links.member(hub, nodes[0]) else {
-                return Error(TargetNotServing)
-            }
+            let m = named_host(hub, nodes[0])?
             let free = placement_capacity(c, hub, m, demand, cores, places)?
             return pinned_target(c, hub, m, free, plan)
         }
@@ -219,7 +217,11 @@ fn placement_target(
                     | live.StartMissing(..)
                     | live.PlacesBehind(..)
                     | live.PlacesTooLarge
-                    | live.AppElsewhere(..),
+                    | live.AppElsewhere(..)
+                    | live.HostUnknown(..)
+                    | live.HostDraining(..)
+                    | live.PlaceTaken(..)
+                    | live.PlaceRemoved(..),
             ) => (),
         }
     }
@@ -274,6 +276,83 @@ fn admission_record_inline(raw: Bytes) -> Inline[u8, 32] {
     take digest
 }
 
+/// The host that an operator named, if it takes new Places.
+fn named_host(
+    hub: host_links.HostLinks,
+    node: u64,
+) -> Result[fleet_kernel.roster.Member, MoveError] {
+    let Some(m) = host_links.member(hub, node) else {
+        return Error(HostUnknown(node))
+    }
+    match m.status {
+        Serving => Ok(m),
+        Draining => Error(HostDraining(node)),
+        Invited | Revoked => Error(HostUnknown(node)),
+    }
+}
+
+fn place_taken(c: Control, place: u64) -> MoveError {
+    let Some(Hot(held)) = map.get(c.places, place) else {
+        return Busy
+    }
+    let group = match view held.delivery {
+        Some(hd) => clone(hd.row.order.group),
+        None => match view held.row.scope {
+            Some(scope) => match platform.operator.decode_horizon_scope(scope) {
+                Some(HorizonGroupScope(take name, _)) => take name,
+                None => "",
+            },
+            None => "",
+        },
+    }
+    PlaceTaken(place, take group, held.row.kernel.incumbent_node)
+}
+
+/// Whether a first placement of `seat.group` could go to this Place and host. Nothing is reserved,
+/// so the placement itself is checked again. A Place that the group already has is no obstacle.
+pub fn check_seat(
+    mut c: Control,
+    d: Deliveries,
+    db: store.Db,
+    hub: host_links.HostLinks,
+    seat: platform.operator.SeatCheck,
+) -> Result[(u64, u64), MoveError] waits {
+    if let Some(place) = seat.place {
+        let reader = store.reader(db) ?=> |_| Storage
+        let snap = store.snapshot(db)
+        if option.is_some(store.get(reader, snap, c.tables.removals, place) ?=> |_| Storage) {
+            return Error(PlaceRemoved(place))
+        }
+        if option.is_some(store.get(reader, snap, c.tables.fork_holds, place) ?=> |_| Storage) {
+            return Error(Busy)
+        }
+        if load_place(mut c, d, db, place)? {
+            let taken = place_taken(c, place)
+            if let PlaceTaken(_, group, node) = view taken && group == seat.group {
+                let m = named_host(hub, node)?
+                return Ok((node, placement_incarnation(c, m)))
+            }
+            return Error(take taken)
+        }
+    }
+    let m = named_host(hub, seat.node)?
+    Ok((m.node, placement_incarnation(c, m)))
+}
+
+pub fn check_seat_command(
+    mut c: Control,
+    d: Deliveries,
+    db: store.Db,
+    hub: host_links.HostLinks,
+    seat: platform.operator.SeatCheck,
+) -> Result[platform.operator.PlacementResult, MoveError] waits {
+    let verdict = check_seat(mut c, d, db, hub, seat)
+    if let Error(Storage) = verdict {
+        return Error(Storage)
+    }
+    Ok(placement_result(verdict))
+}
+
 fn plan_placement(
     mut c: Control,
     mut d: Deliveries,
@@ -305,7 +384,7 @@ fn plan_placement(
     if let Some(
         _,
     ) = store.get(reader, store.snapshot(db), c.tables.removals, command.place) ?=> |_| Storage {
-        return Error(Busy)
+        return Error(PlaceRemoved(command.place))
     }
     if option.is_some(
         store.get(reader, store.snapshot(db), c.tables.fork_holds, command.place) ?=> |_| Storage,
@@ -377,7 +456,7 @@ fn plan_placement(
         return Ok(PlacementEdit(row: take row, others: take others, delivery: None, target))
     }
     if exists {
-        return Error(Busy)
+        return Error(place_taken(c, command.place))
     }
     let demand = effective_net_allowances(command.net_allowances)
     if demand.busy_poll_us > 0x7fffffffu32 {
@@ -973,11 +1052,17 @@ fn is_temporary_placement_refusal(e: MoveError) -> bool noalloc {
             | RecordMissing
             | SlotsShort(..)
             | StartMissing(..)
-            | AppElsewhere(..) => false,
+            | AppElsewhere(..)
+            | HostUnknown(..)
+            | HostDraining(..)
+            | PlaceTaken(..)
+            | PlaceRemoved(..) => false,
     }
 }
 
-fn placement_result(verdict: Result[(u64, u64), MoveError]) -> platform.operator.PlacementResult {
+pub fn placement_result(
+    verdict: Result[(u64, u64), MoveError],
+) -> platform.operator.PlacementResult {
     let result: platform.operator.PlacementResult = match verdict {
         Ok((node, incarnation)) => PlacementAccepted(node, incarnation),
         Error(UnknownPlace) => PlacementDenied(InvalidClass, "UnknownPlace"),
@@ -1007,6 +1092,24 @@ fn placement_result(verdict: Result[(u64, u64), MoveError]) -> platform.operator
         Error(
             AppElsewhere(app, node),
         ) => PlacementDenied(ConflictClass, platform.operator.app_elsewhere_words(app, node)),
+        Error(
+            HostUnknown(node),
+        ) => PlacementDenied(InvalidClass, "node \(node) is not a member of this Fleet"),
+        Error(
+            HostDraining(node),
+        ) => PlacementDenied(
+            ConflictClass, "node \(node) is draining; end the drain or choose another node",
+        ),
+        Error(
+            PlaceTaken(place, group, node),
+        ) => PlacementDenied(
+            ConflictClass, "Place \(place) already serves group \(group) on node \(node); choose a free number with --place",
+        ),
+        Error(
+            PlaceRemoved(place),
+        ) => PlacementDenied(
+            ConflictClass, "Place \(place) was removed and its number is not used again; choose a free number with --place",
+        ),
         Error(CoreAllowance) => PlacementDenied(FullClass, "CoreAllowance"),
         Error(NetAllowance) => PlacementDenied(FullClass, "NetAllowance"),
         Error(NetCapability) => PlacementDenied(InvalidClass, "NetCapability"),
@@ -1257,7 +1360,11 @@ fn want_decision(
                     | live.PlacesBehind(..)
                     | live.PlacesTooLarge
                     | live.HostUnhealthy(..)
-                    | live.AppElsewhere(..),
+                    | live.AppElsewhere(..)
+                    | live.HostUnknown(..)
+                    | live.HostDraining(..)
+                    | live.PlaceTaken(..)
+                    | live.PlaceRemoved(..),
             ) => return Ok(Some(Refused(NetCapabilityRefused))),
         }
     }
@@ -1372,7 +1479,11 @@ fn want_commit(
                 | live.PlacesBehind(..)
                 | live.PlacesTooLarge
                 | live.HostUnhealthy(..)
-                | live.AppElsewhere(..),
+                | live.AppElsewhere(..)
+                | live.HostUnknown(..)
+                | live.HostDraining(..)
+                | live.PlaceTaken(..)
+                | live.PlaceRemoved(..),
         ) => return Ok(None),
     }
     // Its host asks again. A Place that started now would miss the App's move.
