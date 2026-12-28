@@ -11,7 +11,16 @@ pub type Emission {
     json: bool,
     report: compiler_flags_core.Report,
     counts: Option[driver_call.Counts],
+    // The directory and path that `--metrics` names. The file holds the time that writing the
+    // image took, so whoever writes the image writes it.
+    metrics: Option[(Dir, String)],
     release: bool
+}
+
+/// What deriving the workspace lock says, and how long acquiring packages for it took.
+pub type Locked {
+    note: String,
+    acquired_ns: u64,
 }
 
 // The package's suite reads `driver_plan.hirsel` but not this file or the driver's own modules.
@@ -22,6 +31,8 @@ pub type Planned {
     standard: bool,
     // What each round asked for, with the length of the capture that decided it.
     rounds: List[(u64, check.CapturePlan)],
+    // How long fetching the packages that the store lacked took.
+    acquired_ns: u64,
 }
 
 pub type FrozenTests {
@@ -315,6 +326,7 @@ fn round(
     sources: bool,
     mut diagnostic: Option[diagnostic.Diagnostic],
     mut files: List[String],
+    mut acquired_ns: u64,
 ) -> Result[bool, render.Output] waits {
     let size = list.len(capture)
     let plan = match planned_round(earlier, list.len(rounds), capture) {
@@ -378,7 +390,7 @@ fn round(
     // Validate every explicit locator before resolving any store key, even
     // when another archive or the local store also contains its pinned head.
     if !list.is_empty(plan.git) {
-        dep_edit_cli.require_git(d, e, packages.store, packages.offline, plan.git)
+        acquired_ns += dep_edit_cli.require_git(d, e, packages.store, packages.offline, plan.git)
             ?=> |why| render.Output(status: 1, out: "", err: "hirsel: \(why)\n")
         store_dir = Some(open_package_store(packages.store)?)
     }
@@ -591,6 +603,7 @@ fn capture_from(
     }
     let mut rounds: List[(u64, check.CapturePlan)] = []
     let mut hashes: check.SourceHashes = map.new()
+    let mut acquired_ns = 0u64
     record(mut capture, "hirsel.hdata", root)
     admitted(capture, 0, release)?
     let mut from = list.len(capture)
@@ -613,6 +626,7 @@ fn capture_from(
             false,
             mut diagnostic,
             mut files,
+            mut acquired_ns,
         )?
         admitted(capture, from, release)?
         from = list.len(capture)
@@ -632,10 +646,17 @@ fn capture_from(
         true,
         mut diagnostic,
         mut files,
+        mut acquired_ns,
     )?
     admitted(capture, from, release)?
     let needed = standard || check.needs_std_source(capture)
-    Ok(Planned(hashes: take hashes, capture: take capture, standard: needed, rounds: take rounds))
+    Ok(Planned(
+        hashes: take hashes,
+        capture: take capture,
+        standard: needed,
+        rounds: take rounds,
+        acquired_ns,
+    ))
 }
 
 fn plan(
@@ -773,15 +794,25 @@ fn counts_result_json(
     )
 }
 
-/// The output of a build whose image was written to `path`.
+/// Where a build with `opts` writes its measurements.
+pub fn metrics_file(cwd: Dir, opts: compiler_flags_core.PackageBuild) -> Option[(Dir, String)] {
+    let path = clone(opts.metrics)?
+    Some((cwd, take path))
+}
+
+/// The output of a build whose image was written to `path`, once its measurements are written.
 pub fn build_saved(
     path: String,
     image: Bytes,
     take notes: String,
     json: bool,
     report: compiler_flags_core.Report,
+    metrics: Option[(Dir, String)],
     take counts: Option[driver_call.Counts],
-) -> render.Output {
+) -> render.Output waits {
+    if let Error(why) = driver_call.build_metrics(metrics, report, counts) {
+        return package_error("build", "execute", 65, why, json)
+    }
     match take counts {
         Some(take c) => if json {
             let mut out = json_build_ok(clone(path), image, c, report)
@@ -1103,7 +1134,13 @@ fn compile_from(
         match driver_call.read_corpus(cwd, path, driver_call.Definition(entry)) {
             Ok((take input, take capture)) => {
                 corpus = Some(take input)
-                Planned(hashes: map.new(), capture: take capture, standard: false, rounds: [])
+                Planned(
+                    hashes: map.new(),
+                    capture: take capture,
+                    standard: false,
+                    rounds: [],
+                    acquired_ns: 0,
+                )
             },
             Error(
                 why,
@@ -1326,7 +1363,7 @@ fn compile_planned(
     )
     prepared_run.end_compile("write")
     if let Build(cwd, _, opts) = view goal {
-        let measured = match driver_call.traced(cwd, opts, take outcome) {
+        let measured = match driver_call.traced(cwd, opts, planned.acquired_ns, take outcome) {
             Ok(take o) => take o,
             Error(why) => return Shown(package_error("build", "execute", 65, why, pkg_json)),
         }
@@ -1358,6 +1395,7 @@ fn compile_planned(
                 let keep = pkg_json
                     || opts.report.phases
                     || opts.report.frames
+                    || opts.metrics != None
                     || option.is_some(view counts.debug)
                     || option.is_some(view counts.assembly)
                 Emitted(Emission(
@@ -1371,6 +1409,7 @@ fn compile_planned(
                     } else {
                         None
                     },
+                    metrics: metrics_file(cwd, opts),
                     release: compiler_flags_core.native_is_release(opts.native),
                 ))
             },
@@ -1405,6 +1444,7 @@ fn compile_planned(
             report.report,
             report.trace,
             report.metrics,
+            report.acquired_ns + planned.acquired_ns,
             take outcome,
         ) {
             Ok(take o) => take o,
@@ -1704,6 +1744,8 @@ fn workspace(
     if let Check(..) = view goal {
         seen = Some(map.new())
     }
+    // The first member accounts for what the workspace acquired.
+    let mut asked = clone(goal)
     for name in names {
         string.push(mut out, "== \(name)\n")
         let mut reference: Option[check_revision.Reference] = None
@@ -1712,7 +1754,7 @@ fn workspace(
             t,
             named,
             name,
-            goal,
+            asked,
             mut cache,
             mut reference,
             mut seen,
@@ -1734,6 +1776,7 @@ fn workspace(
             },
             Handed(_) => failed("unexpected workspace handoff for \(name)"),
         }
+        asked = acquired(take asked, 0)
         string.push(mut out, one.out)
         string.push(mut err, one.err)
         if one.status != 0 {
@@ -1808,6 +1851,7 @@ pub fn check_member_for_publish(
                 request: None,
                 write_cache: true,
                 refreshed: false,
+                acquired_ns: 0,
                 cwd: d,
                 metrics: None,
                 report: compiler_flags_core.Report(phases: false, frames: false, profile: false),

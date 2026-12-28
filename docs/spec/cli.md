@@ -2118,6 +2118,7 @@ monotonic nanoseconds and in this order:
 
 | Phase | The time spent |
 | --- | --- |
+| `packages` | Resolving registry versions and fetching the packages that the package store lacked, before the compiler starts. |
 | `restore` | Waiting for another build of the same program, then looking for a finished executable or component. |
 | `parse` | Reading and parsing the sources. |
 | `check` | Checking them, with the read of the saved revision. |
@@ -2126,12 +2127,13 @@ monotonic nanoseconds and in this order:
 | `codegen` | Native selection and encoding together, which parallel workers interleave. |
 | `lower_codegen` | Both of the above, for a build that interleaved them. `--report-frames`, `--prof-markers` and one-worker builds do. |
 | `link` | Placement and the finished image. |
-| `save` | Saving the revision, with any upload to the remote cache. |
+| `save` | Saving the revision, with any upload to the remote cache, and writing the executable. |
 | `report` | Making the frame census and the debug file. |
 
 A phase the build did not enter, or could not measure because its clock is unbound, is left
-out. A build that restored its executable reports the single phase `artifact_hit`. One that
-replayed its saved component parses nothing.
+out. `packages` is left out when nothing was resolved or fetched, as with `--offline`. A build
+that restored its executable reports `artifact_hit` as its only compiler phase. One that replayed
+its saved component parses nothing.
 
 The same flag reports the work inside those phases, in monotonic nanoseconds: `probe`
 (planning known call results, or replaying the saved plan), `discover` (reading the saved
@@ -2541,7 +2543,8 @@ can add names, and a reader should keep a row whose name it does not know.
 
 `--metrics FILE` on `hirsel check`, `hirsel build` or `hirsel test` writes the same measurements
 to FILE as one JSON object, whose members are `phases`, `stages` and `invalidation`, and does
-not change what the command prints. The object of a build or test also has `cache`, that of a
+not change what the command prints. With `--report-phases` too, the file and the report hold the
+same numbers in the same order. The object of a build or test also has `cache`, that of a
 build also `work`, `passes` and `counters` when measured, and that of a test `total`, `plan_digest`
 and `programs`. A restored executable has no pass measurements. With `--self-profile` each object
 also has `profile`. A refused check or build has empty `phases`. A test run writes FILE when its tests have run, whether they passed or not. One

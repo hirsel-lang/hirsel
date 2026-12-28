@@ -597,19 +597,19 @@ fn next_cycle(
     enabled: bool,
     now: u64,
     commit: bool,
-) -> (Cycle, Result[String, render.Output]) waits {
+) -> (Cycle, Result[driver.Locked, render.Output]) waits {
     let mut before: Option[Cycle] = None
     if let Some(take previous) = replace(mut current, None) {
         let mut kept = take previous
         if enabled && replay(d, driver.requested_package(commands, inner), mut kept, now) {
-            return (take kept, Ok(""))
+            return (take kept, Ok(driver.Locked(note: "", acquired_ns: 0)))
         }
         before = Some(take kept)
     }
     let committed = if commit {
         driver.commit_lock(d, launcher, commands, inner)
     } else {
-        Ok("")
+        Ok(driver.Locked(note: "", acquired_ns: 0))
     }
     let operand = driver.requested_package(commands, inner)
     let named = named_dir(d, operand)
@@ -665,7 +665,15 @@ pub fn simple(commands: List[table.Command], request: parse.Request) -> bool {
     for opt in request.options {
         let flag = table.option_name(command, opt.option)
         if list.contains(
-            ["--offline", "--frozen", "--locked", "--package-store", "--json", "--report-phases"],
+            [
+                "--offline",
+                "--frozen",
+                "--locked",
+                "--package-store",
+                "--json",
+                "--report-phases",
+                "--metrics",
+            ],
             flag,
         ) {
             continue
@@ -732,13 +740,25 @@ fn compile_local(
     mut state: driver_call.ResidentCompiler,
     mut cycle: Cycle,
     refreshed: bool,
+    acquired_ns: u64,
 ) -> Option[driver.Served] waits {
     if cycle.replan || !simple(commands, request) {
         return None
     }
     let root = cycle.inputs.root
     if let Some(mut item) = cycle.inputs.selected {
-        return compile_item(d, t, launcher, commands, request, mut state, root, mut item, refreshed)
+        return compile_item(
+            d,
+            t,
+            launcher,
+            commands,
+            request,
+            mut state,
+            root,
+            mut item,
+            refreshed,
+            acquired_ns,
+        )
     }
     None
 }
@@ -753,6 +773,7 @@ fn compile_item(
     root: Dir,
     mut item: Selection,
     refreshed: bool,
+    acquired_ns: u64,
 ) -> Option[driver.Served] waits {
     let path = driver.member(request)?
     let name = view item.member
@@ -767,7 +788,10 @@ fn compile_item(
             check.test_credential_flag(spec)
         },
     )?
-    let observe = parse.has_option(commands, request, "--report-phases")
+    // The plan outlives this request, and what it fetched belongs to this one alone.
+    let planned_ns = replace(mut item.planned.acquired_ns, 0)
+    let goal = driver.acquired(take goal, acquired_ns + planned_ns)
+    let observe = driver.goal_observes(goal)
     let json = parse.has_option(commands, request, "--json")
     let target = match view goal {
         Check(_, _, _) => driver_call.CheckMember(None, None, None, []),
@@ -841,15 +865,12 @@ fn compile_item(
             return Some(driver.Shown(render.Output(status, out: take out, err: take err)))
         }
     }
-    if result.is_err(prepared_run.start_recorded(
+    if result
+        .is_err(prepared_run.start_recorded(
         named,
         name,
         item.planned.capture,
-        if observe {
-            Some((false, false))
-        } else {
-            None
-        },
+        driver.recorded(goal),
     )) {
         return None
     }
@@ -872,7 +893,7 @@ fn compile_item(
     )
     prepared_run.end_compile("write")
     if let Build(_, _, opts) = view goal {
-        let measured = result.ok(driver_call.traced(d, opts, take answer))?
+        let measured = result.ok(driver_call.traced(d, opts, 0, take answer))?
         let driver_call.Accepted(take counts, take image) = take measured else {
             return None
         }
@@ -899,6 +920,7 @@ fn compile_item(
             } else {
                 None
             },
+            metrics: driver.metrics_file(d, opts),
             release: compiler_flags_core.native_is_release(opts.native),
         )))
     }
@@ -926,7 +948,7 @@ fn local_tests(
         || compiler_flags_core.reads_tests(opts.mode) {
         return None
     }
-    let mut observed = prepared_run.observe_tests(opts.report, false, false)
+    let mut observed = prepared_run.observe_tests(opts.report, false, opts.metrics != None)
     let named = named_launcher(d, launcher, root, path, name)?
     let revision = std.sha256.hex(capture)
     let (
@@ -1025,7 +1047,7 @@ fn cycle_request(
     inner: parse.Request,
     mut state: driver_call.ResidentCompiler,
     mut cycle: Cycle,
-    refreshed: bool,
+    locked: driver.Locked,
     mut fixtures: List[prepared_run.HeldFixture],
     programs: scoped fn(
         parse.Request,
@@ -1042,10 +1064,20 @@ fn cycle_request(
     }
     if let Some(
         take served,
-    ) = compile_local(d, t, launcher, commands, named, mut state, mut cycle, refreshed) {
+    ) = compile_local(
+        d,
+        t,
+        launcher,
+        commands,
+        named,
+        mut state,
+        mut cycle,
+        !string.is_empty(locked.note),
+        locked.acquired_ns,
+    ) {
         return take served
     }
-    driver.serve(d, t, launcher, commands, named, mut fixtures)
+    driver.serve_after(d, t, launcher, commands, named, locked.acquired_ns, mut fixtures)
 }
 
 pub fn serve(
@@ -1121,8 +1153,8 @@ pub fn serve(
         let mut note = ""
         let action = match take committed {
             Error(take refused) => driver.Shown(take refused),
-            Ok(take text) => {
-                note = take text
+            Ok(locked) => {
+                note = clone(locked.note)
                 cycle_request(
                     d,
                     t,
@@ -1131,7 +1163,7 @@ pub fn serve(
                     inner,
                     mut state,
                     mut cycle,
-                    !string.is_empty(note),
+                    locked,
                     mut fixtures,
                     programs,
                 )
@@ -1398,7 +1430,7 @@ fn with_note(take served: driver.Served, note: String) -> driver.Served {
     take next
 }
 
-type PeerWire = (String, String, u8, bool, String, List[String], String)
+type PeerWire = (String, String, u8, bool, u64, String, List[String], String)
 
 type PeerRequest {
     words: List[String],
@@ -1407,6 +1439,8 @@ type PeerRequest {
     path: String,
     kind: u8,
     refreshed: bool,
+    // What acquiring packages took before the resident was asked.
+    acquired_ns: u64,
     stage: String,
 }
 
@@ -1501,6 +1535,7 @@ fn peer_answer(
             mut peer.state,
             mut cycle,
             ask.refreshed,
+            ask.acquired_ns,
         )
         if option.is_some(view local) {
             take local
@@ -1508,7 +1543,15 @@ fn peer_answer(
             let mut fixtures: List[prepared_run.HeldFixture] = []
             let driver.Shown(
                 take shown,
-            ) = driver.serve(d, t, launcher, commands, request, mut fixtures) else {
+            ) = driver.serve_after(
+                d,
+                t,
+                launcher,
+                commands,
+                request,
+                ask.acquired_ns,
+                mut fixtures,
+            ) else {
                 return None
             }
             Some(driver.Shown(take shown))
@@ -1538,6 +1581,7 @@ fn peer_answer(
                 path: take output,
                 json: json,
                 counts: take counts,
+                metrics: take metrics,
                 ..,
             ) = take emission
             let (take parent, take leaf) = compiler_flags_core.split_parent_leaf(ask.stage)?
@@ -1556,14 +1600,18 @@ fn peer_answer(
                     return None
                 }
             }
-            let mut timed = compile_stats.sections(report.phases)
+            let observe = match view counts {
+                Some(c) => !list.is_empty(c.stages),
+                None => false,
+            }
+            let mut timed = compile_stats.sections(observe)
             compile_stats.enter(mut timed)
             let target = output_directory(d, parent)?
             let name = result.ok(host.component(string.into_bytes(take leaf)))?
             if result.is_err(dir_view.write_executable(target, name, image)) {
                 return None
             }
-            let measured = if report.phases {
+            let measured = if observe {
                 driver_call.image_written(take counts, mut timed, list.len(image))
             } else {
                 take counts
@@ -1575,7 +1623,19 @@ fn peer_answer(
                 },
                 None => [],
             }
-            let shown = driver.build_saved(output, image, take notes, json, report, take measured)
+            let shown = driver.build_saved(
+                output,
+                image,
+                take notes,
+                json,
+                report,
+                metrics,
+                take measured,
+            )
+            if shown.status != 0 {
+                let _ = host.remove(d, ask.stage)
+                return None
+            }
             driver_call.retain_image(mut peer.state, take image)
             Display(shown.status, clone(shown.out), clone(shown.err), take debug)
         },
@@ -1614,7 +1674,16 @@ fn respond(
     }
     let codec: std.codec.Codec[PeerWire] = std.codec.of()
     let Ok(
-        (take identity, take path, kind, refreshed, take stage, take words, take binding),
+        (
+            take identity,
+            take path,
+            kind,
+            refreshed,
+            acquired_ns,
+            take stage,
+            take words,
+            take binding,
+        ),
     ) = std.codec.decode(codec, data) else {
         return Some(false)
     }
@@ -1623,6 +1692,7 @@ fn respond(
         path: take path,
         kind,
         refreshed,
+        acquired_ns,
         stage: take stage,
         words: take words,
         settings: take binding,
@@ -1755,6 +1825,7 @@ fn send_request(ask: PeerRequest) -> bool waits {
             clone(ask.path),
             ask.kind,
             ask.refreshed,
+            ask.acquired_ns,
             clone(ask.stage),
             clone(ask.words),
             clone(ask.settings),
@@ -1819,6 +1890,7 @@ fn settle_peer(key: String, path: String, seconds: u64) -> String waits {
         path: clone(path),
         kind: SETTLED,
         refreshed: false,
+        acquired_ns: 0,
         stage: "",
     )
     let mut said: Option[Bytes] = None
@@ -1894,8 +1966,8 @@ pub fn connected(
     }
     let words = request_words(commands, original)
     let binding = settings(commands, request, words)?
-    let note = match driver.commit_lock(d, launcher, commands, request) {
-        Ok(take text) => take text,
+    let locked = match driver.commit_lock(d, launcher, commands, request) {
+        Ok(take made) => take made,
         Error(take refusal) => return Some(driver.Shown(take refusal)),
     }
     let mut reserved = false
@@ -1917,13 +1989,14 @@ pub fn connected(
             key: clone(key),
             path: clone(path),
             kind,
-            refreshed: !string.is_empty(note),
+            refreshed: !string.is_empty(locked.note),
+            acquired_ns: locked.acquired_ns,
             stage: take stage,
         )
         let answer = query_peer(d, launcher, goal, ask)
         generation_platform.resident_disconnect()
         if let Some(take served) = take answer {
-            let mut notes = take note
+            let mut notes = clone(locked.note)
             if let (
                 Build(..),
                 driver.Shown(shown),
@@ -1935,9 +2008,17 @@ pub fn connected(
             return Some(with_note(take served, notes))
         }
     }
-    if string.is_empty(note) {
+    if string.is_empty(locked.note) && locked.acquired_ns == 0 {
         return None
     }
-    let fallback = driver.serve(d, t, launcher, commands, request, mut fixtures)
-    Some(with_note(take fallback, note))
+    let fallback = driver.serve_after(
+        d,
+        t,
+        launcher,
+        commands,
+        request,
+        locked.acquired_ns,
+        mut fixtures,
+    )
+    Some(with_note(take fallback, locked.note))
 }
