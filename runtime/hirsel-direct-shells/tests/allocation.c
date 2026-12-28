@@ -1926,6 +1926,70 @@ static void verify_one_block_lists(void) {
 }
 #endif
 
+// FAIL-16: an isolation takes 32 bytes from the open limit. Leaving it returns them, and causes it
+// catches keep them until they are dropped, even past the limit. Each level catches its own causes.
+static void verify_isolations(Context *ctx) {
+    enum { DEPTH = 3, COST = 32 };
+    uint64_t records[DEPTH][4];
+    const uint64_t room = hirsel_core_frame_admit(ctx, UINT64_MAX, false).capacity.available;
+    for (unsigned fails = 0; fails < 1u << DEPTH; ++fails) {
+        // A caller's frame holds what ran there before.
+        memset(records, 0xa5, sizeof records);
+        for (uint64_t i = 0; i < DEPTH; ++i) {
+            assert(hirsel_core_isolate_enter(ctx, records[i]).entered);
+            assert_room(ctx, room - COST * (i + 1));
+            if (fails >> i & 1) hirsel_core_raise_builtin(ctx, 1, 10 * i + 1);
+        }
+        for (uint64_t i = DEPTH; i-- > 0;) {
+            if (fails >> i & 1) {
+                hirsel_core_raise_builtin(ctx, 1, 10 * i + 2);
+                HirselCoreIsolateCatch caught = hirsel_core_isolate_catch(ctx);
+                const HirselCoreCauseCell *second = hirsel_core_cause_next(caught.causes);
+                assert(!caught.status && second && !hirsel_core_cause_next(second));
+                assert(((const uint64_t *)hirsel_core_cause_value(caught.causes))[3] == 10 * i + 1);
+                assert(((const uint64_t *)hirsel_core_cause_value(second))[3] == 10 * i + 2);
+                assert_room(ctx, room - COST * (i + 1));
+                hirsel_core_causes_drop(caught.causes);
+            } else {
+                hirsel_core_isolate_leave(ctx);
+            }
+            assert_room(ctx, room - COST * i);
+        }
+        assert(!hirsel_core_causes_take(ctx));
+    }
+    // Causes that already hold a charge leave the next level's to be returned.
+    assert(hirsel_core_isolate_enter(ctx, records[0]).entered);
+    assert(hirsel_core_isolate_enter(ctx, records[1]).entered);
+    hirsel_core_raise_builtin(ctx, 1, 7);
+    HirselCoreCauseCell *again = hirsel_core_isolate_catch(ctx).causes;
+    hirsel_core_fail_causes(ctx, again);
+    assert(hirsel_core_isolate_catch(ctx).causes == again);
+    assert_room(ctx, room - COST);
+    hirsel_core_causes_drop(again);
+    assert_room(ctx, room);
+    for (uint64_t limit = COST - 1; limit <= COST; ++limit) {
+        // The limit holds one isolation, and then one byte too few or just enough for another.
+        assert(hirsel_core_limit_enter(ctx, COST + limit).pointer);
+        assert(hirsel_core_isolate_enter(ctx, records[0]).entered);
+        HirselCoreIsolateEnter inner = hirsel_core_isolate_enter(ctx, records[1]);
+        assert(inner.entered == (limit == COST));
+        if (inner.entered) {
+            assert_room(ctx, 0);
+            hirsel_core_isolate_leave(ctx);
+        } else {
+            assert(inner.available == limit);
+        }
+        assert_room(ctx, limit);
+        hirsel_core_raise_builtin(ctx, 1, 7);
+        HirselCoreIsolateCatch caught = hirsel_core_isolate_catch(ctx);
+        assert(!caught.status && caught.causes && !hirsel_core_cause_next(caught.causes));
+        hirsel_core_limit_exit(ctx);
+        assert_room(ctx, room - COST);
+        hirsel_core_causes_drop(caught.causes);
+        assert_room(ctx, room);
+    }
+}
+
 static uint8_t blocks_in_a_run(Context *ctx, const HirselCoreProcessConfig *config, HirselCoreMainResult *out) {
     assert(config && out);
     observed = false;
@@ -1934,6 +1998,7 @@ static uint8_t blocks_in_a_run(Context *ctx, const HirselCoreProcessConfig *conf
     Allocation probe = hirsel_core_frame_admit(ctx, (1UL << 20) + 1, false);
     assert(!probe.pointer);
     verify_free_small_miss(ctx, probe.capacity.available, SHORT_PATH);
+    verify_isolations(ctx);
 #ifdef __x86_64__
     verify_one_block_lists();
     hirsel_core_task_bind(ctx);
@@ -2014,6 +2079,7 @@ int main(int argc, char **argv) {
     assert(!hirsel_core_os_run_with_sources(&input, NULL, NULL, counts_leave_payload_lines));
     Context *ctx = hirsel_core_context_new(4096);
     hirsel_core_task_bind(ctx);
+    verify_isolations(ctx);
     void *last = allocate(ctx);
 #ifdef __x86_64__
     mark_block(last);

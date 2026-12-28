@@ -458,6 +458,7 @@
     CHECK
 
 .section .text.task_isolate_enter
+    mov x1, x0
     mov x0, x28
     CALL
     and w0, w0, #255

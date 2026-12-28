@@ -49,10 +49,9 @@ pub fn hirsel_core_causes_take(ctx: u64) -> u64 noalloc {
 // at causes, or 0.
 @private_kernel
 fn set_causes(ctx: u64, head: u64) noalloc {
-    let cx = rt.borrow_mut(DirectContext, ctx)
-    cx.causes = head
-    cx.causes_tail = 0
-    cx.causes_sited = 0
+    rt.store64(ctx + rt.offset_of(DirectContext, causes), head)
+    rt.store64(ctx + rt.offset_of(DirectContext, causes_tail), 0)
+    rt.store64(ctx + rt.offset_of(DirectContext, causes_sited), 0)
 }
 
 // The link that ends the chain. Each link is passed once, however many causes are added.
@@ -300,22 +299,29 @@ pub fn hirsel_core_reserve_refill(ctx: u64, p: u64) -> Pair noalloc {
     )
 }
 
+// Opens a paid record: the running causes, the record around it and the stack limit move into
+// `p` until reserve_leave puts them back.
+@private_kernel
+fn open_record(ctx: u64, p: u64) noalloc {
+    rt.store64(p + 8, rt.load64(ctx + rt.offset_of(DirectContext, causes)))
+    set_causes(ctx, 0)
+    // The low bit of the saved, aligned parent marks a finalizer cell set aside here.
+    let state = rt.load64(ctx + rt.offset_of(DirectContext, finalizer_state))
+    let mut parent = rt.load64(ctx + rt.offset_of(DirectContext, reserve))
+    if state != 0 && rt.load64(state + 32) != 0 {
+        rt.store64(state + 32, 0)
+        parent = parent | 1
+    }
+    rt.store64(p + 16, parent)
+    rt.store64(p + 24, rt.load64(ctx + rt.offset_of(DirectContext, stack_limit)))
+    rt.store64(ctx + rt.offset_of(DirectContext, reserve), p)
+}
+
 @private_kernel
 pub fn hirsel_core_reserve_enter(ctx: u64, p: u64) -> Pair noalloc {
     let mut ok = 0
     if rt.load64(p) != 0 {
-        let cx = rt.borrow_mut(DirectContext, ctx)
-        rt.store64(p + 8, hirsel_core_causes_take(ctx))
-        // The low bit of the saved, aligned parent marks a finalizer cell set aside here.
-        let state = cx.finalizer_state
-        let mut parent = cx.reserve
-        if state != 0 && rt.load64(state + 32) != 0 {
-            rt.store64(state + 32, 0)
-            parent = parent | 1
-        }
-        rt.store64(p + 16, parent)
-        rt.store64(p + 24, cx.stack_limit)
-        cx.reserve = p
+        open_record(ctx, p)
         ok = 1
     }
     Pair(first: ok, second: 0)
@@ -323,14 +329,13 @@ pub fn hirsel_core_reserve_enter(ctx: u64, p: u64) -> Pair noalloc {
 
 @private_kernel
 pub fn hirsel_core_reserve_leave(ctx: u64, p: u64) noalloc {
-    let cx = rt.borrow_mut(DirectContext, ctx)
     let parent = rt.load64(p + 16)
     if (parent & 1) != 0 {
-        rt.store64(cx.finalizer_state + 32, 32)
+        rt.store64(rt.load64(ctx + rt.offset_of(DirectContext, finalizer_state)) + 32, 32)
     }
-    cx.reserve = parent & 0xfffffffffffffffe
+    rt.store64(ctx + rt.offset_of(DirectContext, reserve), parent & 0xfffffffffffffffe)
     set_causes(ctx, rt.load64(p + 8))
-    cx.stack_limit = rt.load64(p + 24)
+    rt.store64(ctx + rt.offset_of(DirectContext, stack_limit), rt.load64(p + 24))
 }
 
 @private_kernel
@@ -341,48 +346,26 @@ pub fn hirsel_core_reserve_drop(ctx: u64, p: u64) noalloc {
     discard(p)
 }
 
+// `p` is the record's four words in the caller's frame. Leaving or catching closes it.
 @private_kernel
-pub fn hirsel_core_isolate_enter(ctx: u64) -> IsolateEnter noalloc {
-    let inline_p = ctx + rt.offset_of(DirectContext, isolate_reserve)
-    let p = if rt.load64(inline_p) == 0 {
-        inline_p
-    } else {
-        hirsel_core_reserve_new(ctx)
+pub fn hirsel_core_isolate_enter(ctx: u64, p: u64) -> IsolateEnter noalloc {
+    let mut room = 0
+    rt.store64(p, take_charge(ctx, 32))
+    if rt.load64(p) == 0 {
+        room = hirsel_core_reserve_refill(ctx, p).second
     }
-    let payer = take_charge(ctx, 32)
-    rt.store64(p, payer)
-    let r = if payer != 0 {
-        Pair(first: 1, second: 0)
-    } else {
-        hirsel_core_reserve_refill(ctx, p)
+    let entered = rt.load64(p) != 0
+    if entered {
+        open_record(ctx, p)
     }
-    if r.first != 0 {
-        let entered = hirsel_core_reserve_enter(ctx, p)
-        IsolateEnter(entered: entered.first != 0, available: entered.second)
-    } else {
-        isolate_drop(ctx, p)
-        IsolateEnter(entered: false, available: r.second)
-    }
-}
-
-// The outermost isolation of a task keeps its record in the context, which is free while its
-// first word is 0. A nested one has a block.
-@private_kernel
-fn isolate_drop(ctx: u64, p: u64) noalloc {
-    if p == ctx + rt.offset_of(DirectContext, isolate_reserve) {
-        let payer = rt.load64(p)
-        rt.store64(p, 0)
-        hirsel_core_refund(payer, 32)
-    } else {
-        hirsel_core_reserve_drop(ctx, p)
-    }
+    IsolateEnter(entered: entered, available: room)
 }
 
 @private_kernel
 pub fn hirsel_core_isolate_leave(ctx: u64) noalloc {
-    let p = rt.borrow(DirectContext, ctx).reserve
+    let p = rt.load64(ctx + rt.offset_of(DirectContext, reserve))
     hirsel_core_reserve_leave(ctx, p)
-    isolate_drop(ctx, p)
+    credit_running(ctx, rt.load64(p), 32)
 }
 
 @private_kernel
@@ -411,7 +394,11 @@ pub fn hirsel_core_reserve_catch(ctx: u64, p: u64) -> IsolateCatch noalloc {
 pub fn hirsel_core_isolate_catch(ctx: u64) -> IsolateCatch noalloc {
     let p = rt.borrow(DirectContext, ctx).reserve
     let result = hirsel_core_reserve_catch(ctx, p)
-    isolate_drop(ctx, p)
+    // Caught causes may have taken the charge over.
+    let payer = rt.load64(p)
+    if payer != 0 {
+        credit_running(ctx, payer, 32)
+    }
     result
 }
 

@@ -201,7 +201,7 @@ static void serving(void) {
 
 typedef struct { bool entered; W available; } Isolate;
 typedef struct { W causes; B status; } Caught;
-extern Isolate hirsel_core_isolate_enter(W);
+extern Isolate hirsel_core_isolate_enter(W,W *);
 extern Caught hirsel_core_isolate_catch(W);
 extern void hirsel_core_raise_builtin(W,B,W), hirsel_core_causes_drop(W);
 extern W hirsel_core_cause_next(W);
@@ -215,12 +215,12 @@ static void caught(W ctx,W first,W last) {
 // FAIL-10: causes keep the order they were raised in. A catch inside takes only its own, and
 // the causes raised after it follow those raised before it.
 static void causes(void) {
-    W ctx = hirsel_core_context_new(65536);
+    W ctx = hirsel_core_context_new(65536), outer[4], inner[4];
     hirsel_core_task_bind(ctx);
-    assert(hirsel_core_isolate_enter(ctx).entered);
+    assert(hirsel_core_isolate_enter(ctx,outer).entered);
     for (W site = 1; site < 5; site++) {
         hirsel_core_raise_builtin(ctx,1,site);
-        assert(hirsel_core_isolate_enter(ctx).entered);
+        assert(hirsel_core_isolate_enter(ctx,inner).entered);
         hirsel_core_raise_builtin(ctx,1,10);
         hirsel_core_raise_builtin(ctx,1,11);
         caught(ctx,10,11);
@@ -245,9 +245,9 @@ static void failed(W ctx,W site) {
 // FAIL-2: a failure in a core function has the site of the call that reached it. The drops that
 // the failure causes have calls of their own, whose sites differ.
 static void reached(void) {
-    W ctx = hirsel_core_context_new(1048576), all[4];
+    W ctx = hirsel_core_context_new(1048576), all[4], outer[4], inner[4];
     hirsel_core_task_bind(ctx);
-    assert(hirsel_core_isolate_enter(ctx).entered);
+    assert(hirsel_core_isolate_enter(ctx,outer).entered);
     for (W i = 0; i < 4; i++) all[i] = resource(ctx);
     failed(ctx,1);
     hirsel_core_raise_builtin(ctx,1,0);
@@ -256,7 +256,7 @@ static void reached(void) {
     hirsel_core_raise_builtin(ctx,1,0);
     hirsel_core_finalizer_begin(ctx,all[1]);
     hirsel_core_finalizer_begin(ctx,all[2]);
-    assert(hirsel_core_isolate_enter(ctx).entered);
+    assert(hirsel_core_isolate_enter(ctx,inner).entered);
     failed(ctx,20);
     caught(ctx,20,20);
     failed(ctx,5);

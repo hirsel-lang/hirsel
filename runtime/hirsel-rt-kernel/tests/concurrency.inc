@@ -496,17 +496,17 @@ static B apart_scope_body(W ctx, W cfg, B *out) {
     }
 
     {
-        W outer[6] = {0}, apart1[7] = {0}, apart2[7] = {0};
+        W outer[6] = {0}, apart1[7] = {0}, apart2[7] = {0}, record[4];
         assert(hirsel_core_step_enter(ctx, (W)outer, 100));
         assert(hirsel_core_step_enter_at(ctx, (W)apart1, 50, UINT64_MAX));
-        assert(hirsel_core_isolate_enter(ctx).entered);
+        assert(hirsel_core_isolate_enter(ctx, record).entered);
         hirsel_core_raise_builtin(ctx, 1, 61);
         Caught c = hirsel_core_isolate_catch(ctx);
         assert(!c.status && c.causes && hirsel_core_cause_value(c.causes)[3] == 61);
         hirsel_core_causes_drop(c.causes);
         assert(hirsel_core_step_remaining(ctx) == 50);
 
-        assert(hirsel_core_isolate_enter(ctx).entered);
+        assert(hirsel_core_isolate_enter(ctx, record).entered);
         assert(hirsel_core_step_enter_at(ctx, (W)apart2, 5, UINT64_MAX));
         assert(hirsel_core_work_steps(ctx, 6, 0, 0, 77) == 1);
         hirsel_core_step_leave(ctx);
@@ -515,7 +515,7 @@ static B apart_scope_body(W ctx, W cfg, B *out) {
         hirsel_core_causes_drop(c.causes);
         assert(hirsel_core_step_remaining(ctx) == 50);
 
-        assert(hirsel_core_isolate_enter(ctx).entered);
+        assert(hirsel_core_isolate_enter(ctx, record).entered);
         assert(hirsel_core_work_steps(ctx, 51, 0, 0, 62) == 1);
         c = hirsel_core_isolate_catch(ctx);
         assert(c.status == 1 && !c.causes);

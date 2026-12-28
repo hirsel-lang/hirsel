@@ -524,6 +524,7 @@
     STATUS_CALL
 
 .section .text.task_isolate_enter
+    mov rsi, rdi
     mov rdi, r14
     sub rsp, 8
     IMPORT
