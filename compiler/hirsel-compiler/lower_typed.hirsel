@@ -946,6 +946,78 @@ fn typed_load_row(
     Ok(())
 }
 
+fn typed_repack(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    place: TypedPlace,
+) -> Result[(), String] {
+    let mut part = place
+    let Some(held) = part.row else {
+        return Ok(())
+    }
+    let (Some(home), Some(row)) = (held.home, data_schema.list_packing(m, c, held.ty)) else {
+        return Error("missing packed row")
+    }
+    part.base = home
+    part.packed = types.NO_TYPE
+    part.handle = None
+    // Only the fields this place names, as another place can hold a copy of the
+    // same row with a write of its own.
+    let (first, count): (u64, u64) = match held.span {
+        Some((off, n)) => {
+            part.at = off
+            (int.widen(held.first + off), int.widen(n))
+        },
+        None => (int.widen(held.first + part.at), typed_width(m, c, part.ty)),
+    }
+    let values = typed_words(mut l, part, count)
+    for k in 0u64 .. list.len(values) {
+        let v = real(mut l, values[k])
+        let to = lane_at(mut l, held.ptr, row.lanes[first + k], 0)
+        emit(mut l, ir.Store(address: to, value: v))
+    }
+    Ok(())
+}
+
+// Whether the instructions immediately following `at` in `cur` already repack `id`.
+fn typed_repack_follows(cur: source.closed_ops.TypedBlock, at: u64, id: u32) -> bool {
+    let mut k = at + 1
+    while k < list.len(cur.insts) {
+        if let Call(
+            PrimitiveCall(code, _),
+            _,
+            args,
+            _,
+            _,
+        ) = cur.insts[k] && code == closed.NATIVE_REPACK {
+            if !list.is_empty(args) && args[0].id == id {
+                return true
+            }
+            k += 1
+            continue
+        }
+        break
+    }
+    false
+}
+
+fn same_typed_row(a: TypedPlace, b: TypedPlace) -> bool {
+    match (a.row, b.row) {
+        (
+            Some(x),
+            Some(y),
+        ) => x.ptr == y.ptr
+            && x.ty == y.ty
+            && x.first == y.first
+            && x.span == y.span
+            && x.home == y.home
+            && a.at == b.at
+            && a.ty == b.ty,
+        (Some(_), None) | (None, Some(_)) | (None, None) => false,
+    }
+}
+
 fn typed_view_anchor(
     m: source.syntax.Module,
     c: check.Checked,
@@ -982,6 +1054,8 @@ fn typed_call(
     m: source.syntax.Module,
     c: check.Checked,
     mut l: Lower,
+    cur: source.closed_ops.TypedBlock,
+    at_inst: u64,
     target: u32,
     variant: Option[u8],
     snapshot: bool,
@@ -1003,6 +1077,7 @@ fn typed_call(
     let mut values: List[List[ir.ValueId]] = ir.empty_list()
     let mut indirect: List[bool] = ir.empty_list()
     let mut copies: List[(ir.AddressId, ir.AddressId)] = ir.empty_list()
+    let mut repacks: List[u32] = ir.empty_list()
     let split = !list.is_empty(results) && n == 2
     let mut j = if split
         || list.is_empty(results) && sig.result != types.UNIT && sig.result != types.NEVER {
@@ -1032,6 +1107,11 @@ fn typed_call(
                 return Error("missing typed argument place")
             }
             let p = places[k]
+            if sig.modes[i] == source.syntax.MUT
+                && option.is_some(p.row)
+                && !typed_repack_follows(cur, at_inst, arg.id) {
+                ir.push(mut repacks, arg.id)
+            }
             let home = if p.packed != types.NO_TYPE {
                 let a = typed_address(mut l, p)
                 let slot = slots_for(mut l, 1)
@@ -1214,6 +1294,9 @@ fn typed_call(
         let v = load(mut l, tmp)
         emit(mut l, ir.Store(address: a, value: v))
     }
+    for id in repacks {
+        typed_repack(m, c, mut l, places[int.widen(id)])?
+    }
     if split {
         let p = places[int.widen(args[0].id)]
         vs[int.widen(results[0])] = out[0]
@@ -1223,6 +1306,13 @@ fn typed_call(
         store_aggregate(mut l, p.base, int.widen(p.at), out)
     } else if !list.is_empty(results) {
         vs[int.widen(results[0])] = one(out)
+    }
+    if destination {
+        let dst_id = args[0].id
+        let p = places[int.widen(dst_id)]
+        if option.is_some(p.row) && !typed_repack_follows(cur, at_inst, dst_id) {
+            typed_repack(m, c, mut l, p)?
+        }
     }
     Ok(())
 }
@@ -1266,6 +1356,8 @@ fn typed_memory(
     c: check.Checked,
     mut l: Lower,
     native: closed.NativeBody,
+    cur: source.closed_ops.TypedBlock,
+    at_inst: u64,
     inst: source.closed_ops.Inst,
     site: u32,
     snapshot: bool,
@@ -1388,7 +1480,9 @@ fn typed_memory(
             }
         },
         Call(PrimitiveCall(code, modes), site, args, _, _) if code == closed.NATIVE_COMPOUND => {
-            let p = typed_home(mut l, places[int.widen(args[0].id)])
+            let dst_id = args[0].id
+            let target = places[int.widen(dst_id)]
+            let p = typed_home(mut l, target)
             let rhs = args[1]
             let values = if rhs.is_place {
                 let q = places[int.widen(rhs.id)]
@@ -1397,6 +1491,9 @@ fn typed_memory(
                 [vs[int.widen(rhs.id)]]
             }
             compound(mut l, c, p, c.types[int.widen(site)], modes[0], values)
+            if option.is_some(target.row) && !typed_repack_follows(cur, at_inst, dst_id) {
+                typed_repack(m, c, mut l, target)?
+            }
         },
         Call(PrimitiveCall(code, modes), _, args, _, _) if code == closed.NATIVE_KEEP_HEADERS => {
             let dst = places[int.widen(args[0].id)]
@@ -1551,6 +1648,16 @@ fn typed_memory(
                 }
                 store_aggregate(mut l, a.base, int.widen(a.at), x)
             }
+            if option.is_some(a.row) && !typed_repack_follows(cur, at_inst, dst) {
+                typed_repack(m, c, mut l, a)?
+            }
+            if let Exchange(..) = inst {
+                if option.is_some(b.row)
+                    && !typed_repack_follows(cur, at_inst, src)
+                    && !same_typed_row(a, b) {
+                    typed_repack(m, c, mut l, b)?
+                }
+            }
             if let Copy(_, _, _, 1, false) = inst {
                 if holds_secret(m, c, mut l, b.ty) {
                     let old = typed_pointer(mut l, b)
@@ -1561,6 +1668,9 @@ fn typed_memory(
         TagWrite(at, tag) => {
             let p = places[int.widen(at)]
             typed_tag(m, c, mut l, p, tag)
+            if option.is_some(p.row) && !typed_repack_follows(cur, at_inst, at) {
+                typed_repack(m, c, mut l, p)?
+            }
         },
         Drop(at, _, _) => {
             let p = places[int.widen(at)]
@@ -1598,13 +1708,17 @@ fn typed_memory(
         },
         Call(PrimitiveCall(code, _), expr, args, _, _) if code == closed.NATIVE_CLONE => {
             let src = places[int.widen(args[0].id)]
-            let dst = places[int.widen(args[1].id)]
+            let dst_id = args[1].id
+            let dst = places[int.widen(dst_id)]
             let ty = dst.ty
             let width = words(m, c, ty)
             let values = typed_words(mut l, src, width)
             let e = source.syntax.ExprId(index: expr)
             let out = copy_out(m, c, mut l, e, ty, values)?
             store_aggregate(mut l, dst.base, int.widen(dst.at), out)
+            if option.is_some(dst.row) && !typed_repack_follows(cur, at_inst, dst_id) {
+                typed_repack(m, c, mut l, dst)?
+            }
         },
         Call(PrimitiveCall(code, _), expr, args, _, _) if code == closed.NATIVE_ASSERT_VALUES => {
             let e = source.syntax.ExprId(index: expr)
@@ -1647,33 +1761,7 @@ fn typed_memory(
             release(m, c, mut l, backing)
         },
         Call(PrimitiveCall(code, _), _, args, _, _) if code == closed.NATIVE_REPACK => {
-            let mut part = places[int.widen(args[0].id)]
-            if let Some(held) = part.row {
-                let (
-                    Some(home),
-                    Some(row),
-                ) = (held.home, data_schema.list_packing(m, c, held.ty)) else {
-                    return Error("missing packed row")
-                }
-                part.base = home
-                part.packed = types.NO_TYPE
-                part.handle = None
-                // Only the fields this place names, as another place can hold a copy of the
-                // same row with a write of its own.
-                let (first, count): (u64, u64) = match held.span {
-                    Some((off, n)) => {
-                        part.at = off
-                        (int.widen(held.first + off), int.widen(n))
-                    },
-                    None => (int.widen(held.first + part.at), typed_width(m, c, part.ty)),
-                }
-                let values = typed_words(mut l, part, count)
-                for k in 0u64 .. list.len(values) {
-                    let v = real(mut l, values[k])
-                    let to = lane_at(mut l, held.ptr, row.lanes[first + k], 0)
-                    emit(mut l, ir.Store(address: to, value: v))
-                }
-            }
+            typed_repack(m, c, mut l, places[int.widen(args[0].id)])?
         },
         Call(
             PrimitiveCall(code, _),
@@ -1779,6 +1867,8 @@ fn typed_memory(
                 m,
                 c,
                 mut l,
+                cur,
+                at_inst,
                 target,
                 variant,
                 snapshot,
@@ -3784,6 +3874,15 @@ fn project_typed(
                     } else {
                         let a = typed_address(mut l, p)
                         emit(mut l, ir.Store(address: a, value: vs[int.widen(x)]))
+                        if option.is_some(p.row) && !typed_repack_follows(b, j, id) {
+                            let Some(module) = m else {
+                                return Error("missing native module")
+                            }
+                            let Some(checked) = c else {
+                                return Error("missing native types")
+                            }
+                            typed_repack(module, checked, mut l, p)?
+                        }
                     }
                 },
                 source.closed_ops.Const(..)
@@ -3901,6 +4000,8 @@ fn project_typed(
                             checked,
                             mut l,
                             native,
+                            b,
+                            j,
                             inst,
                             if fragment {
                                 check.NONE
