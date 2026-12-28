@@ -1574,14 +1574,16 @@ fn ready_turns(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     }
     let mut names: List[u64] = ir.empty_list()
     let uses = word_uses(b, mut names)
-    let arms = select_arms(b)
     let defs = sum_defs(b)
+    let arms = select_arms(b, defs)
     let loops = loop_groups(b, f, true, None)
     let mut steps: List[LateStep] = ir.empty_list()
+    let mut tests: List[(u64, u64)] = ir.empty_list()
     let mut lifted: List[u64] = ir.empty_list()
     let mut homes: List[u64] = ir.empty_list()
     for q in view loops {
         let u = turn_defs(b, q, None)
+        exit_select_tests(b, f, q, u, uses, mut tests)
         let before = arms_home(b, f, q)
         let mut held: u64 = 0
         for t in q.blocks {
@@ -1603,7 +1605,7 @@ fn ready_turns(b: ir.Body, mut known: Known) -> Option[ir.Body] {
             }
         }
     }
-    if list.is_empty(steps) && list.is_empty(lifted) {
+    if list.is_empty(steps) && list.is_empty(lifted) && list.is_empty(tests) {
         return None
     }
     let keep_origins = list.len(b.origins) == list.len(b.insts)
@@ -1615,6 +1617,18 @@ fn ready_turns(b: ir.Body, mut known: Known) -> Option[ir.Body] {
         let mut same = true
         for i in int.widen(span.start) .. ir.end(span) {
             let mut stays = !listed_in(lifted, i)
+            for (test, at) in tests {
+                if test == i {
+                    stays = false
+                }
+                if at == i {
+                    same = false
+                    ir.push(mut out, b.insts[test])
+                    if keep_origins {
+                        ir.push(mut origins, b.origins[test])
+                    }
+                }
+            }
             for s in steps {
                 if s.inner == i {
                     stays = false
@@ -1656,18 +1670,55 @@ fn ready_turns(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     Some(keep_reached(w, reached_blocks(w)))
 }
 
-// How often a select takes each word as one of its arms.
-fn select_arms(b: ir.Body) -> List[u64] {
+// Clamping may leave the old limit comparison in the head solely for an exit select.
+// Move it beside that select so the machine can use its flags.
+fn exit_select_tests(
+    b: ir.Body,
+    f: PrFlow,
+    q: Turning,
+    u: Turned,
+    uses: List[u64],
+    mut tests: List[(u64, u64)],
+) {
+    for t in f.succs[q.head] {
+        if q.inside[t] || f.exc[t] {
+            continue
+        }
+        let r = b.blocks[t].insts
+        for i in int.widen(r.start) .. ir.end(r) {
+            let ir.Call(call: c) = b.insts[i] else {
+                continue
+            }
+            if !machine.inline_select(b, i) {
+                continue
+            }
+            let v = pk_arg(b, b.calls[int.widen(c.id)], 0)
+            let k = u.def[v]
+            if uses[v] == 1 && room_inside(b, q.head, k) {
+                if let ir.Compare(..) = b.insts[k] && !list.contains(tests, (k, i)) {
+                    ir.push(mut tests, (k, i))
+                }
+            }
+        }
+    }
+}
+
+// A select of zero and one can use the flags directly if its constants stay with it.
+fn select_arms(b: ir.Body, defs: List[u64]) -> List[u64] {
     let mut arms: List[u64] = ir.empty_list()
     ir.fill(mut arms, ir.names(b), 0)
     for k in 0u64 .. list.len(b.insts) {
         if let ir.Call(call: c) = b.insts[k] && machine.inline_select(b, k) {
-            let args = b.calls[int.widen(c.id)].args
-            for j in int.widen(args.start) + 1 .. ir.end(args) {
-                if let ir.ByValue(v) = b.args[j] {
-                    arms[ir.value_name(v)] += 1
-                }
+            let row = b.calls[int.widen(c.id)]
+            let yes = pk_arg(b, row, 1)
+            let no = pk_arg(b, row, 2)
+            let left = word_const(b, defs, value_of(yes))
+            let right = word_const(b, defs, value_of(no))
+            if let (Some(0), Some(1)) | (Some(1), Some(0)) = (left, right) {
+                continue
             }
+            arms[yes] += 1
+            arms[no] += 1
         }
     }
     arms
@@ -5185,13 +5236,19 @@ fn ordered(op: ir.CompareOp, l: u64, r: u64, fails: bool) -> Option[(u64, u64, b
     }
 }
 
-// Whether a copy of the loop can leave it anywhere but at the head: nothing outside reads
-// what the loop computes unless it comes from the head.
+// Only the head's ordinary exit goes through the original loop. A failed instruction in
+// the copied head still reaches the original cleanup, which must not read a renamed value.
 fn leaves_alone(b: ir.Body, f: PrFlow, q: Turning, u: Turned) -> bool {
     let n = list.len(b.blocks)
     let mut seen: List[bool] = ir.empty_list()
     ir.fill(mut seen, n, false)
     let mut pending: List[u64] = ir.empty_list()
+    let head = b.blocks[q.head].insts
+    for i in int.widen(head.start) .. ir.end(head) {
+        if let Some(to) = ir.fail_of(b, b.insts[i]) {
+            ir.push(mut pending, int.widen(to.id))
+        }
+    }
     for t in q.blocks {
         for x in f.succs[t] {
             if !q.inside[x] && t != q.head {
@@ -5200,17 +5257,12 @@ fn leaves_alone(b: ir.Body, f: PrFlow, q: Turning, u: Turned) -> bool {
         }
     }
     let mut uses: List[u64] = ir.empty_list()
-    let mut defs: List[u64] = ir.empty_list()
     while let Some(t) = ir.pop(mut pending) {
         if q.inside[t] || seen[t] {
             continue
         }
         seen[t] = true
-        ir.clear(mut uses)
-        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
-            ir.operands(b, b.insts[i], mut uses, mut defs)
-        }
-        ir.terminator_uses(b, t, mut uses)
+        block_uses(b, t, mut uses)
         for x in uses {
             if u.within[x] {
                 return false
