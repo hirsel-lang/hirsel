@@ -2160,31 +2160,17 @@ pkg fn relay_bytes(c: Connection, span: http1.Span) -> View[Bytes] in c noalloc 
     list.slice(c.wire.input, span.start, span.end)
 }
 
-/// `size` payload bytes of a relayed body in the wire buffer, and whether the body ended cleanly
-/// after them. `span` holds them, with the framing between its chunks if it has several. The
-/// first chunk has `first` bytes.
+/// Payload of a relayed body in the wire buffer, and whether the body ended cleanly after it.
 pkg type RelayBlock: key {
-    span: http1.Span,
-    first: u64,
-    size: u64,
+    payload: http1.Span,
     last: bool
 }
 
-pkg fn no_block() -> RelayBlock noalloc {
-    RelayBlock(span: http1.Span(start: 0, end: 0), first: 0, size: 0, last: false)
-}
-
-// CRLF, sixteen digits and CRLF: the longest framing between two chunks.
-const CHUNK_GAP_MAX: u64 = 20
-
-/// Takes what was received of the body as one block, possibly empty. With `chunks` each payload
-/// stays where it is, as a chunk of its own, and the relay's framing overwrites upstream's
-/// between them. Without, each payload moves down to the one before it. A framing error after
-/// some payload waits for the next call.
-pkg fn relay_ready(mut c: Connection, chunks: bool) -> Result[RelayBlock, Error] noalloc {
-    let mut span = http1.Span(start: c.wire.at, end: c.wire.at)
-    let mut first = 0u64
-    let mut total = 0u64
+/// Takes what was received of the body as one block, possibly empty. Each payload moves down to
+/// the one before it, over the chunk framing between them. A framing error after some payload
+/// waits for the next call.
+pkg fn relay_ready(mut c: Connection) -> Result[RelayBlock, Error] noalloc {
+    let mut payload = http1.Span(start: c.wire.at, end: c.wire.at)
     loop {
         let from = c.wire.at
         let input = list.slice(c.wire.input, from, list.len(c.wire.input))
@@ -2196,53 +2182,38 @@ pkg fn relay_ready(mut c: Connection, chunks: bool) -> Result[RelayBlock, Error]
             return Error(State)
         }
         match step {
-            Data(data) => {
-                let start = from + data.start
-                let size = data.end - data.start
-                if total == 0 {
-                    span = http1.Span(start, end: start + size)
-                    first = size
+            Data(span) => {
+                let start = from + span.start
+                let size = span.end - span.start
+                if payload.start == payload.end {
+                    payload = http1.Span(start, end: start + size)
                 } else {
-                    let gap = if chunks {
-                        order.min(start - span.end, CHUNK_GAP_MAX)
-                    } else {
-                        0
-                    }
-                    let to = span.end + gap
-                    if to != start {
-                        list.copy_within(mut c.wire.input, start, to, size)
-                    }
-                    if chunks {
-                        http_writer.put_chunk_gap(mut c.wire.input, span.end, to, size)
-                    } else {
-                        first += size
-                    }
-                    span.end = to + size
+                    list.copy_within(mut c.wire.input, start, payload.end, size)
+                    payload.end += size
                 }
-                total += size
             },
-            Done => return Ok(RelayBlock(span, first, size: total, last: true)),
-            More => return Ok(RelayBlock(span, first, size: total, last: false)),
-            Failed(e) => return if total == 0 {
+            Done => return Ok(RelayBlock(payload, last: true)),
+            More => return Ok(RelayBlock(payload, last: false)),
+            Failed(e) => return if payload.start == payload.end {
                 Error(framing_error(e))
             } else {
-                Ok(RelayBlock(span, first, size: total, last: false))
+                Ok(RelayBlock(payload, last: false))
             },
         }
     }
 }
 
-/// Ends the last chunk of a non-empty span with its CRLF, and with `last` the body with the last
-/// chunk too. Returns the span with that ending.
-pkg fn relay_frame(mut c: Connection, span: http1.Span, last: bool) -> http1.Span {
+/// Ends the chunk that a non-empty `block` becomes with its CRLF, and a finished body with the
+/// last chunk too. Returns the payload with that ending.
+pkg fn relay_frame(mut c: Connection, block: RelayBlock) -> http1.Span {
     let ending = string.as_bytes(
-        if last {
+        if block.last {
             "\r\n0\r\n\r\n"
         } else {
             "\r\n"
         },
     )
-    let mut payload = span
+    let mut payload = block.payload
     let mut end = payload.end + list.len(ending)
     if end <= c.wire.at {
         list.copy_from_slice(mut c.wire.input, payload.end, ending)
@@ -2269,15 +2240,10 @@ pkg fn relay_frame(mut c: Connection, span: http1.Span, last: bool) -> http1.Spa
 
 /// Waits for the next block of a relayed reply's body, each receive for at most `idle_ms` and
 /// until the relay lifetime `end`. Only the block that ends the body can be empty.
-pkg fn relay_next(
-    mut c: Connection,
-    chunks: bool,
-    idle_ms: u64,
-    end: u64,
-) -> Result[RelayBlock, Error] waits {
+pkg fn relay_next(mut c: Connection, idle_ms: u64, end: u64) -> Result[RelayBlock, Error] waits {
     loop {
-        let block = relay_ready(mut c, chunks)?
-        if block.last || block.size != 0 {
+        let block = relay_ready(mut c)?
+        if block.last || block.payload.start != block.payload.end {
             return Ok(block)
         }
         if c.wire.eof {
