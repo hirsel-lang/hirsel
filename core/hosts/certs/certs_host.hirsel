@@ -9,6 +9,7 @@ const EXCHANGES: u64 = 4u64
 const CARRIER_BYTES: u64 = 33554432u64
 
 type Carry: send {
+    directory: String,
     line: certs.Line,
     tasks: Tasks,
     ca: Receiver[certs.Exchange],
@@ -19,6 +20,7 @@ type Carry: send {
 
 fn carry(take c: Carry) waits {
     let Carry(
+        directory: take directory,
         line: take line,
         tasks: tasks,
         ca: take ca,
@@ -26,7 +28,7 @@ fn carry(take c: Carry) waits {
         halt: take halt,
         ended: take ended,
     ) = take c
-    certs.carrier(take line, tasks, take ca, take dns)
+    certs.carrier(directory, take line, tasks, take ca, take dns)
     let _ = channel.send(ended, ())
     let _ = channel.send(halt, ())
 }
@@ -85,32 +87,38 @@ fn decode_dns_grants(encoded: String) -> Result[List[runner.DnsGrantSpec], Exit]
     Ok(std.codec.decode(codec, raw) ?=> |_| usage)
 }
 
-fn launch_config(a: Args) -> Result[(certs.Config, List[runner.DnsGrantSpec]), Exit] {
-    let usage = Exit(status: 64u8)
-    let mut config = certs.defaults()
-    let mut grants: Option[List[runner.DnsGrantSpec]] = None
-    for i in 0u64 .. args.len(a) {
-        let arg = option.unwrap(args.get(a, i))
-        if let Some(directory) = std.string.strip_prefix(arg, "--certs-directory=") {
-            config.directory = string.from(directory)
-        } else if let Some(contact) = std.string.strip_prefix(arg, "--certs-contact=") {
-            config.contact = Some(string.from(contact))
-        } else if arg == "--certs-terms-agreed" {
-            config.terms_agreed = true
-        } else if let Some(encoded) = std.string.strip_prefix(arg, "--certs-dns-grants=") {
-            if let Some(_) = view grants {
-                return Error(usage)
-            }
-            grants = Some(decode_dns_grants(string.from(encoded))?)
+fn dns_key(
+    dir: Dir,
+    path: String,
+    policy: String,
+    index: u64,
+) -> Result[Secret[Bytes], DnsGrantError] waits {
+    let field = "dns.\(index).file"
+    let data = read_setting(dir, path, field, 65536u64) ?=> InvalidSpec
+    let mut end = list.len(data)
+    if end > 0 && data[end - 1] == 10u8 {
+        end -= 1u64
+    }
+    if end > 0 && data[end - 1] == 13u8 {
+        end -= 1u64
+    }
+    if end == 0 {
+        return Error(InvalidSpec("host.certs.\(field)"))
+    }
+    for i in 0u64 .. end {
+        if data[i] <= 32u8 || data[i] >= 127u8 {
+            return Error(InvalidSpec("host.certs.\(field)"))
         }
     }
-    let Some(take found) = take grants else {
-        return Error(usage)
-    }
-    Ok((take config, take found))
+    Ok(
+        secret.seal(clone(list.slice(data, 0, end)), policy)
+            ?=> |_| InvalidSpec("host.certs.\(field)"),
+    )
 }
 
 fn grants_of(
+    dir: Dir,
+    options: DnsOptions,
     take specs: List[runner.DnsGrantSpec],
     rights: List[runner.SecretRight],
     resolve_r53: scoped fn(u64) -> Option[std.cred.Credentials] waits,
@@ -130,28 +138,55 @@ fn grants_of(
             }
         }
         list.push(mut seen, string.from(name))
+        let mut refresh: Option[Cred] = None
+        let index = label & 0xffffffffu64
         let api: certs.DnsApi = match take provider {
             Cloudflare(take zone_id) => {
-                let Some(take held) = runner.dns_right(rights, label) else {
-                    return Error(MissingCredential(take name, label))
+                let endpoint = dns_cloudflare.endpoint(options.cloudflare)
+                    ?=> |_| InvalidSpec("host.certs.cloudflare_api")
+                let held = match map.get(options.files, label) {
+                    Some(
+                        file,
+                    ) => dns_key(dir, file.0, dns_cloudflare.token_policy(endpoint), index)?,
+                    None => runner.dns_right(rights, label)
+                        ?=> |_| MissingCredential(clone(name), label),
                 }
                 if zone_id == "" {
                     return Error(InvalidSpec(string.from("empty Cloudflare zone_id")))
                 }
                 Cloudflare(dns_cloudflare.Provider(
+                    endpoint: take endpoint,
                     zone_id: take zone_id,
                     token: take held,
                     ttl: TTL,
                 ))
             },
             Route53(take hosted_zone) => {
-                let Some(take credentials) = resolve_r53(label) else {
-                    return Error(MissingCredential(take name, label))
+                let credentials = match map.get(options.files, label) {
+                    Some(
+                        file,
+                    ) => std.cred.from_secret(
+                        clone(file.1),
+                        dns_key(dir, file.0, "kdf", index)?,
+                        "",
+                    ),
+                    None => {
+                        let found = resolve_r53(label) ?=> |_| MissingCredential(clone(name), label)
+                        if found.expires_ns != 18446744073709551615u64 {
+                            refresh = runner.dns_cred(label)
+                            if let None = refresh {
+                                return Error(MissingCredential(take name, label))
+                            }
+                        }
+                        take found
+                    },
                 }
                 if hosted_zone == "" || credentials.access_key_id == "" {
                     return Error(InvalidSpec(string.from("incomplete Route 53 coordinates")))
                 }
                 Route53(dns_route53.Provider(
+                    endpoint: dns_route53.endpoint(options.route53)
+                        ?=> |_| InvalidSpec("host.certs.route53_api"),
                     hosted_zone: take hosted_zone,
                     credentials: take credentials,
                     ttl: TTL,
@@ -159,10 +194,12 @@ fn grants_of(
                 ))
             },
         }
-        list.push(
-            mut grants,
-            certs.txt_grant(name, certs.txt_provider(take api, channel.sender(carrier), clock)),
-        )
+        let provider = certs.txt_provider(take api, channel.sender(carrier), clock)
+        let granted = match refresh {
+            Some(source) => certs.renewable(take provider, source),
+            None => take provider,
+        }
+        list.push(mut grants, certs.txt_grant(name, take granted))
     }
     Ok(take grants)
 }
@@ -363,20 +400,30 @@ fn serve(
             )?
             made.place = code.describe(place)
             made.schema = code.describe(schema)
-            let mut configured: Option[
-                ReadyServing,
-            ] = Some(serving_ready(take made, c, random, a, to_ca, to_dns, errors)?)
+            let (
+                take prepared,
+                take trust,
+            ) = match serving_ready(take made, directory, c, random, a, to_ca, to_dns) {
+                Ok(take ready) => take ready,
+                Error(why) => {
+                    let _ = stderr.write(errors, "certs_host: \(why)\n")
+                    return Error(Usage(Exit(status: 78u8)))
+                },
+            }
+            let ca_directory = clone(prepared.inputs.seed.config.directory)
+            let mut configured: Option[ReadyServing] = Some(take prepared)
             let Some(take held) = replace(mut ends, None) else {
                 return Error(Usage(Exit(status: 70u8)))
             }
             let (halt, halting): (Sender[()], Receiver[()]) = channel.new(2u64)
             let (lost, losing): (Sender[()], Receiver[()]) = channel.new(1u64)
             let Ends(ca: take ca, dns: take dns) = take held
-            let line = certs.Line(net: n, clock: c, trust: System, wait_ms: WAIT_MS)
+            let line = certs.Line(net: n, clock: c, trust: take trust, wait_ms: WAIT_MS)
             let carrying = task.spawn(
                 tasks,
                 bytes CARRIER_BYTES,
                 Carry(
+                    directory: take ca_directory,
                     line: take line,
                     tasks: tasks,
                     ca: take ca,
@@ -419,19 +466,36 @@ fn serve(
 
 fn serving_ready(
     take made: runner.PlaceSetup[certs.Grants, certs.Tables, ()],
+    directory: Dir,
     c: Clock,
     random: Random,
     a: Args,
     to_ca: Sender[certs.Exchange],
     to_dns: Sender[certs.DnsExchange],
-    errors: Stderr,
-) -> Result[ReadyServing, runner.MainError] waits {
+) -> Result[(ReadyServing, Trust), String] waits {
     let rights = runner.secret_rights()
     let keks = kek_of(rights)
-    if list.len(keks) == 0u64 {
-        return Error(Usage(Exit(status: 78u8)))
+    if list.is_empty(keks) {
+        return Error("host.edge.kek")
     }
-    let (take config, take specs) = launch_config(a) ?=> Usage
+    let (take options, take specs) = launch_config(a)?
+    let mut opts = take options
+    let config = policy(mut opts)?
+    let trust = ca_trust(directory, mut opts, config.directory)?
+    let kid = map.remove(mut opts, "eab_kid")
+    let file = map.remove(mut opts, "eab_key_file")
+    let binding = if kid == None && file == None {
+        None
+    } else {
+        let id = kid ?=> |_| "host.certs.eab_kid"
+        let path = file ?=> |_| "host.certs.eab_key_file"
+        Some(certs.binding(id, read_setting(directory, path, "eab_key_file", 65536u64)?)?)
+    }
+    let supplied = supplied_pairs(directory, mut opts, keks, random, host.wall_ms(c))?
+    let endpoints = dns_options(mut opts, specs)?
+    for (name, _) in opts {
+        return Error("host.certs.\(name)")
+    }
     let resolve_r53 = scoped fn(label: u64) -> Option[std.cred.Credentials] waits {
         let cred = runner.dns_cred(label)?
         let until = std.clock.deadline_after_ms(host.mono_ns(c), 5000u64)
@@ -440,14 +504,11 @@ fn serving_ready(
             Error(_) => None,
         }
     }
-    let dns = match grants_of(take specs, rights, resolve_r53, to_dns, c) {
-        Ok(take dns) => take dns,
-        Error(take problem) => {
-            let _ = stderr.write(errors, dns_grant_error_text(problem))
-            return Error(Usage(Exit(status: 78u8)))
-        },
-    }
+    let dns = grants_of(directory, endpoints, take specs, rights, resolve_r53, to_dns, c)
+        ?=> |problem| "host.certs.dns \(dns_grant_error_text(problem))"
     let seed = certs.Seed(
+        supplied: take supplied,
+        binding: take binding,
         carrier: channel.sender(to_ca),
         dns: take dns,
         keks: take keks,
@@ -455,5 +516,8 @@ fn serving_ready(
         clock: c,
         config: take config,
     )
-    Ok(ReadyServing(base: installed_base(take made), inputs: ServingInputs(seed: take seed)))
+    Ok((
+        ReadyServing(base: installed_base(take made), inputs: ServingInputs(seed: take seed)),
+        take trust,
+    ))
 }

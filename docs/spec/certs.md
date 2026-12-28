@@ -5,9 +5,9 @@ host's ingress serves ([Launch H1](launch.md#the-front-terminates-public-tls)). 
 registered as `fleet@1` is: on one host it uses that host's Store, and in a Fleet it is
 Bucket-backed on `objects@1` ([FLT-9](fleet.md#flt-9-the-edge-place-certs1-and-the-edge-kek)).
 
-ACME (RFC 8555) is the only source of a served certificate. The directory is any RFC 8555
-directory, and there is no imported certificate: an operator with a private or offline
-deployment points the directory at their own ACME CA. The protocol itself (JWS, the
+For each declared name, an exact `host.certs.supply` entry selects an operator
+certificate. Every other name uses the configured RFC 8555 ACME directory.
+The protocol itself (JWS, the
 directory, the order steps, renewal information) is the library `acme`, a pure step
 function over an order value with no state of its own. `certs@1` owns every row, every
 decision to send, and every time.
@@ -30,7 +30,7 @@ pub type Deferred: codec + send { by: Budget, until_ms: u64 }
 pub type State: codec + send = Absent | Valid | Renewing(u32, u64) | Held(Deferred) | Expired
 
 pub type DnsApi: send = Route53(dns_route53.Provider) | Cloudflare(dns_cloudflare.Provider)
-pub type DnsProvider: send { api: DnsApi, carrier: Sender[DnsExchange], clock: Clock }
+pub opaque type DnsProvider: send { refresh: Option[Cred], api: DnsApi, carrier: Sender[DnsExchange], clock: Clock }
 pub type DnsError: codec + send = Declined(u16, String) | Garbled | Crowded | Unsigned | Unanswered
     | Unreached | Overdue | Ungranted
 pub fn present(p: DnsProvider, name: String, value: String, until: Until) -> Result[(), DnsError] waits
@@ -40,7 +40,7 @@ pub fn lookup(p: DnsProvider, name: String, value: String, until: Until) -> Resu
 pub type Carried: codec + send = Replied(Reply) | Unsent | Doubt
 pub type Line: send { net: Net, clock: Clock, trust: Trust, wait_ms: u64 }
 pub const REPLY_MAX: u64 = 1048576
-pub fn carrier(take line: Line, tasks: Tasks, take ca: Receiver[Exchange], take dns: Receiver[DnsExchange]) waits
+pub fn carrier(directory: String, take line: Line, tasks: Tasks, take ca: Receiver[Exchange], take dns: Receiver[DnsExchange]) waits
 ```
 
 ### CERT-1: Tables
@@ -49,7 +49,7 @@ pub fn carrier(take line: Line, tasks: Tasks, take ca: Receiver[Exchange], take 
 |---|---|---|
 | `account` | directory URL, account URL, contact, the account key as a `wrap` blob, `kek_gen` | one row per directory; the key is ES256 |
 | `names` | name → its `Challenge` and the group that owns it | the holder derives these rows from committed `groups.front.names` over the edge feed |
-| `certs` | `{ name, chain, key_wrap, kek_gen, not_before, not_after, renew_at, ari }` | one row per name; `renew_at` is a named `At(T)` alarm |
+| `certs` | `{ name, issuer, chain, key_wrap, kek_gen, not_before, not_after, renew_at, ari }` | one row per name. `issuer` is the ACME directory or `None` for a supplied pair |
 | `orders` | the order's step, its URLs, the new key as a `wrap` blob, `attempt`, `retry_at`, and whether it carries `replaces` | at most one live order per name |
 | `challenges` | `Http01(token)` → key authorisation, or `TlsAlpn01(name)` → the 32-byte digest | present only while an authorisation is pending |
 | `budget` | per `Budget` key, the commit times of the counted events inside its window | read before an order starts (CERT-3) |
@@ -64,8 +64,9 @@ pub fn carrier(take line: Line, tasks: Tasks, take ca: Receiver[Exchange], take 
 - **The holder owns the projection.** The ingress sends the declared names from the
   whole [routes table](launch.md#the-edge-feed) to the `certs@1` holder. In its own
   Store transaction the holder replaces that catalog's declarations and records the
-  applied catalog position. Replaying a position or delivering an older one changes
-  nothing. An unchanged name keeps its order and alarms. A change of owner or
+  applied catalog position. Replaying a position or delivering an older one leaves the
+  declarations unchanged. A replay may reconcile new operator pairs. An unchanged
+  ACME name keeps its order and alarms. A change of owner or
   challenge retires work for the old declaration. When a name leaves, the holder
   deletes its `names`, `certs`, `orders` and `challenges` rows together. A name that an
   update took from a group leaves only when the host stops retaining the
@@ -83,17 +84,33 @@ pub fn carrier(take line: Line, tasks: Tasks, take ca: Receiver[Exchange], take 
   Other names keep issuing, and a certificate already installed stays in the set. Adding the missing
   zone rechecks the declaration and makes it eligible without another catalog write.
 - **IP identifiers.** An IPv4 or IPv6 front name uses the ACME `ip` identifier and
-  an `iPAddress` subject alternative name in the CSR. The order requests
+  an `iPAddress` subject alternative name in the CSR. The `letsencrypt` preset requests
   `profile: "shortlived"` and requires that profile in the directory's
-  `meta.profiles` before it orders. HTTP-01 and TLS-ALPN-01 are valid for IP names.
+  `meta.profiles` before it orders. Without that preset an IP order omits the profile. HTTP-01 and TLS-ALPN-01 are valid for IP names.
   An IP declaration with DNS-01 returns `ChallengeForIp`. TLS-ALPN-01 validators
   send the reverse IP name in SNI and receive a challenge certificate with the
   binary IP address in its SAN (RFC 8738).
 - **The account.** The first order creates the account from
   `place.certs.directory`, `place.certs.contact` and `place.certs.terms_agreed`. The
   last two have no default. Without both, `certs@1` creates no account, starts no order,
-  and every name's state is `Absent` with the missing setting named in status. The
+  and the state of a name awaiting first issuance is `Absent` with the missing setting named in status. The
   operator supplies them once, at host setup.
+
+- **Operator pairs.** At startup the helper reads each named leaf-first PEM chain
+  and unencrypted PKCS#8 DER key. It checks validity and runs the Front installation
+  proof (CERT-5) before admitting the pair. P-256 and Ed25519 keys can sign that
+  proof. Unsupported key types, mismatched keys, wrong names and expired pairs
+  refuse startup before any replacement. A catalog reconciliation, including a
+  repeated position on restart, writes the chain and the key wrapped under the
+  current edge KEK together. It retires prior orders, challenges and renewal alarms
+  for that name. Already scheduled runs check the source before contacting the CA.
+  A supplied pair needs no ACME account, DNS challenge, order budget or ARI.
+  Status reports the expiry and no renewal time. Removing the supply entry returns
+  the name to ACME and retains the installed pair until replacement.
+- **External accounts.** With `host.certs.eab_kid` and `host.certs.eab_key_file`,
+  `newAccount` carries the RFC 8555 §7.3.4 HS256 binding of the public JWK to
+  the new-account endpoint and key id. Lookup requests omit it. The MAC key stays outside
+  arguments, orders, logs and the Store.
 
 ### CERT-2: One sender: commit before send
 
@@ -133,7 +150,7 @@ records that the order does not carry `replaces`.
 
 ### CERT-3: Renewal time and budget
 
-**When a certificate renews.** `renew_at` is drawn once and stored, so a restart or a
+**When an ACME certificate renews.** `renew_at` is drawn once and stored, so a restart or a
 takeover neither moves it nor redraws it:
 
 - When the CA offers renewal information (RFC 9773), `renew_at` is a uniformly random
@@ -156,25 +173,31 @@ the transaction that records the failure. The delay starts at
 `Retry-After` is a floor under it. The row is durable, so a restart or a takeover resumes
 the schedule and cannot reset it.
 
-**The budget.** Before an order starts, and before a challenge is marked ready,
+**The budget.** The `letsencrypt` preset applies by default to the production
+and staging Let's Encrypt v2 directories. Other directories default to `none`.
+`host.certs.budget.preset` selects either preset explicitly. Each limit can be
+disabled independently with `enabled: Some(false)` or replaced with a count and
+positive window in seconds. Disabled limits record no events. Directory-specific
+buckets keep issuers separate. Failure backoff and `Retry-After` always apply.
+
+Before an order starts, and before a challenge is marked ready,
 `certs@1` reads the budget in the same transaction that would commit `Started`. A budget
 is a count of events in a trailing window. At its limit the step does not start: the
 order's state is `Held(Deferred { by, until_ms })`, where `until_ms` is when the oldest
 counted event leaves the window, and that time is the row's next alarm. Nothing is
 dropped and no answer is changed: a held order runs when its window opens.
 
-| budget | key | counts | default | the CA limit it stays under |
+| budget | key | counts | `letsencrypt` preset | reference CA limit |
 |---|---|---|---|---|
 | `Orders` | the account | new orders without `replaces` | 150 in 3 hours | 300 new orders per account per 3 hours |
 | `Domain` | the registered domain | new orders without `replaces` | 25 in 7 days | 50 new certificates per registered domain per 7 days |
 | `NameSet` | the name | new orders without `replaces` | 2 in 7 days | 5 new certificates per exact set of identifiers per 7 days |
 | `Failures` | the name | failed validations, with or without `replaces` | 3 in 1 hour | 5 authorization failures per identifier per account per hour |
 
-- The defaults are half of each Let's Encrypt limit or less, taken from
+- The preset values are half of each Let's Encrypt limit or less, taken from
   [Let's Encrypt's rate limits](https://letsencrypt.org/docs/rate-limits/). The limits
   are the operator's settings `place.certs.budget.orders`, `.domain`, `.name_set` and
-  `.failures`, each a count and a window. A deployment that uses another CA sets them
-  for that CA.
+  `.failures`, each a count and a window.
 - That page exempts a renewal the CA's renewal information coordinates from every limit,
   when the order's `replaces` names a certificate that has not been replaced before. An
   order that carries `replaces` is therefore not counted against `Orders`, `Domain` or
@@ -365,8 +388,13 @@ response came back.**
 
 `certs.carrier` serves both of the Place's outbound channels: the CA's `Exchange` and
 the DNS providers' `DnsExchange`.
-Each request is one HTTPS exchange on a new connection over `std.http_client`.
-The server is verified under the `Line`'s `trust`.
+Each request opens a new connection over `std.http_client`. HTTPS directories
+require verified HTTPS for every subsequent URL, including polling and ARI.
+An explicit HTTP directory permits cleartext only at its host and effective port.
+The carrier follows no redirects and never retries a failed TLS exchange in
+cleartext. CA trust defaults to system roots. An operator PEM bundle and its
+SHA-256 pin replace those roots only for CA requests. DNS requests always use
+verified HTTPS with system trust.
 The whole exchange, from the connect to the last body byte, must end within the `Line`'s
 `wait_ms`.
 The CA's `Fetch` is sent as `GET`, `Probe` as `HEAD`, and `Submit` as `POST`.
@@ -390,7 +418,7 @@ Each request gets one of three answers:
 | answer | when |
 |---|---|
 | `Replied(Reply)` | a whole response was read |
-| `Unsent` | no byte of the request was written: the URL is not `https`, the name did not resolve, or no address connected and completed the TLS handshake |
+| `Unsent` | no byte of the request was written: the URL violates the transport policy, the name did not resolve, or no address connected and completed the TLS handshake |
 | `Doubt` | a byte of the request was written and no whole response was read: a write or read error, `wait_ms` passing, a truncated response, or a body past `REPLY_MAX` |
 
 An `Unsent` CA request fails its attempt with the cause `unsent`.
@@ -420,27 +448,30 @@ it does any group's serving child.
   the entry that serves.
 - **What the entry receives.** `main` takes no parameter for a key or a credential. An
   entry grant binds one source to one parameter, and the lists below have the length the
-  operator's settings give them. The launcher reads the sources on the host at every
-  start of the child and passes them as secret rights
-  ([Launch H1](launch.md#the-edge-feed)):
+  operator's settings give them. At child start the launcher passes the named
+  rights and file references ([Launch H1](launch.md#the-edge-feed)).
 
   | what | source | arrives as | becomes |
   |---|---|---|---|
   | each generation of the edge KEK, a `Secret[Bytes]` with use `wrap` | `host.edge.kek` | a secret right of set 1, numbered by generation | `Seed.keks` |
-  | each DNS provider credential | `host.certs.dns` | a secret right named by a label in the grant list: set 2 for a Cloudflare token, set 6 for a Route 53 key pair (key id and secret key) | `Seed.dns`, under the entry name a `dns` row names |
+  | each DNS provider credential | `host.certs.dns` | set 2 for a sealed Cloudflare token, set 6 for a Route 53 credential or metadata source, or a file reference for either provider | `Seed.dns`, under the entry name a `dns` row names |
   | each DNS provider entry's name and zone | `host.certs.dns` | a codec-encoded list of named grants with explicit secret-right labels | the same `Seed.dns` entry |
   | ACME directory URL, account contact and terms acceptance | `host.certs.directory`, `host.certs.contact` and `host.certs.terms_agreed` | arguments of the child | `Seed.config` |
-  | a `Net` that covers the CA directory and each provider's API, and the trust roots | the helper's Net grant: any address and port, with TLS under the host's own trust roots, because the operator names the CA | the helper's Net grant | the carrier's `Line` |
+  | a `Net` that covers the CA directory and each provider's API, and the trust roots | system trust, plus an optional set 9 CA root pin | the helper's Net grant | the carrier's `Line` |
+  | operator pairs and external account binding | `host.certs.supply`, `host.certs.eab_kid` and `host.certs.eab_key_file` | names and file references | `Seed.supplied` and `Seed.binding` |
   | the Store's directory | the helper's Dir grant | the helper's Dir grant | the Place's backing |
 
-  A Cloudflare credential is the API token and may only be sent to
-  `api.cloudflare.com`. A Route 53 credential is the entry's key id and secret access key,
-  held as a `Cred` whose secret may only derive a signing key; no argument names the key
-  id. Every credential is a sealed name: a settings file that names one from a file or from
-  cloud metadata is refused. A KEK source or a configured DNS credential
-  that is missing, unreadable, or malformed refuses the child's start with an explicit
-  diagnostic naming the entry and cause; hosts with no `host.certs.dns` entries are
-  unaffected.
+  `host.certs.cloudflare_api` defaults to `https://api.cloudflare.com/client/v4`.
+  A Cloudflare token has `tls_send` authority for that configured host alone.
+  `host.certs.route53_api` defaults to `https://route53.amazonaws.com/2013-04-01`.
+  SigV4 signs the configured authority and path for both records and polling.
+  Both APIs require HTTPS and reject user information, queries and fragments.
+  `Sealed` credentials arrive through the launcher. `File` reads a relative path
+  under the helper's directory at startup. `Route53Metadata` receives a set 6
+  platform `Cred` for IMDSv2 and fetches temporary credentials again before signing.
+  Missing or malformed sources refuse startup with the setting name.
+  Set 9 carries the configured CA root digest to the TLS grant check. The helper
+  checks the same digest and parses the bundle before starting.
   The catalog host's own entry takes none of these. The ingress takes the KEK
   generations alone.
 - **The supervisor.** The entry spawns two tasks: `certs.carrier` over the `Line`
@@ -468,19 +499,26 @@ it does any group's serving child.
 | `place.certs.terms_agreed` | Place | none; required before any order |
 | `place.certs.retry_initial_s` | Place | 60 |
 | `place.certs.retry_max_s` | Place | 21,600 |
+| `place.certs.budget.preset` | Place | `letsencrypt` for the two Let's Encrypt v2 directories, `none` for others |
 | `place.certs.budget.orders` | Place | 150 in 10,800 s |
 | `place.certs.budget.domain` | Place | 25 in 604,800 s |
 | `place.certs.budget.name_set` | Place | 2 in 604,800 s |
 | `place.certs.budget.failures` | Place | 3 in 3,600 s |
 | `place.certs.dns_wait_s` | Place | 600 |
 | `host.edge.kek` | Host | none; a list of distinct u32 generation numbers provisioned under the host seal. With none, the host holds no `certs@1` |
-| `host.certs.directory` | Host | Let's Encrypt production. Set an HTTPS directory URL to use staging or another CA. |
+| `host.certs.directory` | Host | Let's Encrypt production. Set an explicit HTTP or HTTPS directory to use another CA. |
+| `host.certs.supply` | Host | no supplied pairs |
+| `host.certs.roots_file`, `roots_sha256` | Host | system roots |
+| `host.certs.eab_kid`, `eab_key_file` | Host | no external account binding |
+| `host.certs.budget.preset` and the four limits | Host | CERT-3 |
+| `host.certs.retry_initial_s`, `retry_max_s` | Host | 60 and 21,600 seconds |
+| `host.certs.cloudflare_api`, `route53_api` | Host | CERT-9 |
 | `host.certs.contact` | Host | none; required before any order |
 | `host.certs.terms_agreed` | Host | false; must be true before any order |
-| `host.certs.dns` | Host | none; a list of `DnsEntry(name, provider)` with distinct names. Use `Cloudflare(zone_id, token)` or `Route53(hosted_zone, access_key_id, secret_key)` with a credential binding |
+| `host.certs.dns` | Host | none; a list of `DnsEntry(name, provider)` with distinct names. Use `Cloudflare(zone_id, token)` or `Route53(hosted_zone, access_key_id, secret_key)` with a credential binding, or `Route53Metadata(hosted_zone)` |
 
 `certs.read_config` decodes the `place.certs` object into `certs.Config`. An absent
-field takes the default above, and a budget is `{ count, window_s }`.
+field takes the default above, and each limit supports an explicit on/off choice.
 For the built-in helper, set `certs: Some(CertSettings(contact:
 Some("mailto:operator@example.org"), terms_agreed: Some(true)))` in the operator's
 `/etc/hirsel/host.hdata` `Host` record. The catalog supplies the names for which the helper

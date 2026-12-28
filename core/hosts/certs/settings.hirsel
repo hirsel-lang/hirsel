@@ -1,0 +1,183 @@
+type DnsOptions {
+    cloudflare: String,
+    route53: String,
+    files: Map[u64, (String, String)],
+}
+
+fn default_apis() -> DnsOptions {
+    DnsOptions(cloudflare: dns_cloudflare.BASE, route53: dns_route53.BASE, files: map.new())
+}
+
+fn number(mut opts: Map[String, String], name: String) -> Result[Option[u64], String] {
+    let Some(value) = map.remove(mut opts, name) else {
+        return Ok(None)
+    }
+    let n: u64 = int.parse(value) ?=> |_| "host.certs.\(name)"
+    Ok(Some(n))
+}
+
+fn limit(
+    mut opts: Map[String, String],
+    name: String,
+) -> Result[Option[certs.LimitSetting], String] {
+    let prefix = "budget.\(name)"
+    let count = number(mut opts, "\(prefix).count")?
+    let window = number(mut opts, "\(prefix).window_s")?
+    let enabled = match map.remove(mut opts, "\(prefix).enabled") {
+        Some("true") => Some(true),
+        Some("false") => Some(false),
+        Some(_) => return Error("host.certs.\(prefix).enabled"),
+        None => None,
+    }
+    if enabled == None && count == None && window == None {
+        return Ok(None)
+    }
+    if enabled == Some(false) {
+        if count != None || window != None {
+            return Error("host.certs.\(prefix).enabled")
+        }
+        return Ok(Some(certs.LimitSetting(enabled, count: 0u64, window_s: 0u64)))
+    }
+    let n = count ?=> |_| "host.certs.\(prefix).count"
+    let seconds = window ?=> |_| "host.certs.\(prefix).window_s"
+    Ok(Some(certs.LimitSetting(enabled, count: n, window_s: seconds)))
+}
+
+fn policy(mut opts: Map[String, String]) -> Result[certs.Config, String] {
+    let budget = certs.BudgetSettings(
+        preset: map.remove(mut opts, "budget.preset"),
+        orders: limit(mut opts, "orders")?,
+        domain: limit(mut opts, "domain")?,
+        name_set: limit(mut opts, "name_set")?,
+        failures: limit(mut opts, "failures")?,
+    )
+    certs
+        .resolve(certs.Settings(
+        directory: map.remove(mut opts, "directory"),
+        contact: map.remove(mut opts, "contact"),
+        terms_agreed: Some(map.remove(mut opts, "terms_agreed") == Some("true")),
+        retry_initial_s: number(mut opts, "retry_initial_s")?,
+        retry_max_s: number(mut opts, "retry_max_s")?,
+        budget: Some(take budget),
+    ))
+}
+
+fn read_setting(dir: Dir, path: String, field: String, bound: u64) -> Result[Bytes, String] waits {
+    let mut data: Bytes = list.new()
+    let _ = std.file.read_bounded(dir, mut data, path, bound) ?=> |_| "host.certs.\(field)"
+    if list.is_empty(data) {
+        return Error("host.certs.\(field)")
+    }
+    Ok(take data)
+}
+
+fn ca_trust(
+    dir: Dir,
+    mut opts: Map[String, String],
+    directory: String,
+) -> Result[Trust, String] waits {
+    let file = map.remove(mut opts, "roots_file")
+    let digest = map.remove(mut opts, "roots_sha256")
+    if file == None && digest == None {
+        return Ok(System)
+    }
+    let path = file ?=> |_| "host.certs.roots_file"
+    let pin = digest ?=> |_| "host.certs.roots_sha256"
+    if !std.string.starts_with(directory, "https://") {
+        return Error("host.certs.roots_file")
+    }
+    let pem = read_setting(dir, path, "roots_file", 4194304u64)?
+    if std.digest.sha256_hex(pem) != pin {
+        return Error("host.certs.roots_sha256")
+    }
+    let roots = std.x509_key.anchors_from_pem(pem) ?=> |_| "host.certs.roots_file"
+    if std.x509_key.anchor_count(roots) == 0u64 {
+        return Error("host.certs.roots_file")
+    }
+    Ok(Roots(take pem))
+}
+
+fn supplied_pairs(
+    dir: Dir,
+    mut opts: Map[String, String],
+    keks: List[certs.Kek],
+    r: Random,
+    now: u64,
+) -> Result[List[certs.Supplied], String] waits {
+    let mut pairs: List[certs.Supplied] = list.new()
+    loop {
+        let prefix = "supply.\(list.len(pairs))"
+        let Some(name) = map.remove(mut opts, "\(prefix).name") else {
+            break
+        }
+        if name == "" || certs.provided(pairs, name) {
+            return Error("host.certs.\(prefix).name")
+        }
+        let chain_path = map.remove(mut opts, "\(prefix).chain_file")
+            ?=> |_| "host.certs.\(prefix).chain_file"
+        let key_path = map.remove(mut opts, "\(prefix).key_file")
+            ?=> |_| "host.certs.\(prefix).key_file"
+        let chain = read_setting(dir, chain_path, "\(prefix).chain_file", 262144u64)?
+        let key = read_setting(dir, key_path, "\(prefix).key_file", 65536u64)?
+        let pair = certs.supply_pkcs8(name, take chain, take key, keks, r, now)
+            ?=> |why| "host.certs.\(prefix) \(why)"
+        list.push(mut pairs, take pair)
+    }
+    Ok(take pairs)
+}
+
+fn dns_options(
+    mut opts: Map[String, String],
+    specs: List[runner.DnsGrantSpec],
+) -> Result[DnsOptions, String] {
+    let mut options = default_apis()
+    if let Some(take url) = map.remove(mut opts, "cloudflare_api") {
+        let _ = dns_cloudflare.endpoint(url) ?=> |_| "host.certs.cloudflare_api"
+        options.cloudflare = take url
+    }
+    if let Some(take url) = map.remove(mut opts, "route53_api") {
+        let _ = dns_route53.endpoint(url) ?=> |_| "host.certs.route53_api"
+        options.route53 = take url
+    }
+    for spec in specs {
+        let n = spec.label & 0xffffffffu64
+        if let Some(take path) = map.remove(mut opts, "dns.\(n).file") {
+            let id = match spec.provider {
+                Cloudflare(_) => "",
+                Route53(
+                    _,
+                ) => map.remove(mut opts, "dns.\(n).id")
+                    ?=> |_| "host.certs.dns.\(n).access_key_id",
+            }
+            map.insert(mut options.files, spec.label, (take path, take id))
+        }
+    }
+    Ok(take options)
+}
+
+fn launch_config(a: Args) -> Result[(Map[String, String], List[runner.DnsGrantSpec]), String] {
+    let mut opts: Map[String, String] = map.new()
+    let mut grants: Option[List[runner.DnsGrantSpec]] = None
+    for i in 0u64 .. args.len(a) {
+        let arg = option.unwrap(args.get(a, i))
+        if let Some(encoded) = std.string.strip_prefix(arg, "--certs-dns-grants=") {
+            if let Some(_) = view grants {
+                return Error("host.certs.dns")
+            }
+            grants = Some(decode_dns_grants(string.from(encoded)) ?=> |_| "host.certs.dns")
+            continue
+        }
+        let Some(raw) = std.string.strip_prefix(arg, "--certs-option=") else {
+            continue
+        }
+        let (key, value) = string.split_once(raw, "=") ?=> |_| "host.certs"
+        if value == "" || map.contains(opts, key) {
+            return Error("host.certs.\(key)")
+        }
+        map.insert(mut opts, string.from(key), string.from(value))
+    }
+    let Some(take found) = take grants else {
+        return Error("host.certs.dns")
+    }
+    Ok((take opts, take found))
+}

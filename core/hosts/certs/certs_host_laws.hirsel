@@ -19,7 +19,58 @@ fn aborting_carrier(take ready: Sender[()], take halt: Sender[()], take ended: S
 }
 
 @test
-fn dns_grants_refuse_missing_and_invalid_credentials(c: Clock) -> Result[(), String] waits {
+fn certificate_settings_and_defaults() -> Result[(), String] {
+    // The operator's existing contact and agreement are the only options.
+    let mut opts: Map[String, String] = map.new()
+    map.insert(mut opts, "contact", "mailto:ops@example.org")
+    map.insert(mut opts, "terms_agreed", "true")
+    let cfg = policy(mut opts)?
+    let specs: List[runner.DnsGrantSpec] = []
+    let apis = dns_options(mut opts, specs)?
+    assert(cfg.directory == "https://acme-v02.api.letsencrypt.org/directory")
+    assert(cfg.terms_agreed && cfg.contact == Some("mailto:ops@example.org"))
+    assert(cfg.orders.active && cfg.orders.count == 150 && cfg.orders.window_ms == 10800000)
+    assert(cfg.domain.active && cfg.domain.count == 25 && cfg.domain.window_ms == 604800000)
+    assert(cfg.name_set.active && cfg.name_set.count == 2 && cfg.name_set.window_ms == 604800000)
+    assert(cfg.failures.active && cfg.failures.count == 3 && cfg.failures.window_ms == 3600000)
+    assert(apis.cloudflare == "https://api.cloudflare.com/client/v4")
+    assert(apis.route53 == "https://route53.amazonaws.com/2013-04-01")
+    map.insert(mut opts, "directory", "http://ca.example/dir")
+    map.insert(mut opts, "budget.orders.count", "500")
+    map.insert(mut opts, "budget.orders.window_s", "30")
+    let custom = policy(mut opts)?
+    assert(custom.orders.active && custom.orders.count == 500 && custom.orders.window_ms == 30000)
+    assert(!custom.domain.active && !custom.name_set.active && !custom.failures.active)
+    assert(certs.ip_profile(custom) == None)
+    map.insert(mut opts, "budget.preset", "letsencrypt")
+    map.insert(mut opts, "budget.name_set.enabled", "false")
+    let changed = policy(mut opts)?
+    assert(changed.failures.active && !changed.name_set.active)
+    for (
+        field,
+        value,
+    ) in [("directory", "file:///test"), ("retry_initial_s", "0"), ("budget.preset", "absent")] {
+        map.insert(mut opts, clone(field), clone(value))
+        let Error(name) = policy(mut opts) else {
+            return Error("accepted \(field)")
+        }
+        assert(name == "host.certs.\(field)")
+    }
+    for field in ["cloudflare_api", "route53_api"] {
+        map.insert(mut opts, clone(field), "http://api.example")
+        let Error(name) = dns_options(mut opts, specs) else {
+            return Error("accepted \(field)")
+        }
+        assert(name == "host.certs.\(field)")
+    }
+    Ok(())
+}
+
+@test
+fn dns_grants_refuse_missing_and_invalid_credentials(
+    c: Clock,
+    dir: Dir,
+) -> Result[(), String] waits {
     let (
         to_dns,
         _from_dns,
@@ -29,7 +80,15 @@ fn dns_grants_refuse_missing_and_invalid_credentials(c: Clock) -> Result[(), Str
         None
     }
     let empty_specs: List[runner.DnsGrantSpec] = list.new()
-    let http_only = grants_of(take empty_specs, empty_rights, no_r53, to_dns, c)
+    let http_only = grants_of(
+        dir,
+        default_apis(),
+        take empty_specs,
+        empty_rights,
+        no_r53,
+        to_dns,
+        c,
+    )
     let http_ok = match take http_only {
         Ok(take grants) => list.len(grants) == 0u64,
         Error(_) => false,
@@ -48,7 +107,7 @@ fn dns_grants_refuse_missing_and_invalid_credentials(c: Clock) -> Result[(), Str
             provider: Cloudflare(string.from("zone-123")),
         ),
     )
-    let cf_missing = grants_of(take cf_specs, empty_rights, no_r53, to_dns, c)
+    let cf_missing = grants_of(dir, default_apis(), take cf_specs, empty_rights, no_r53, to_dns, c)
     let cf_refused = if let Error(MissingCredential(take name, label)) = take cf_missing {
         let line = dns_grant_error_text(MissingCredential(string.from(name), label))
         name == "cloudflare" && label == cf_label && std.string.contains(line, "cloudflare")
@@ -75,7 +134,15 @@ fn dns_grants_refuse_missing_and_invalid_credentials(c: Clock) -> Result[(), Str
             provider: Route53(string.from("ZHOSTED")),
         ),
     )
-    let r53_missing = grants_of(take r53_specs, wrong_rights, no_r53, to_dns, c)
+    let r53_missing = grants_of(
+        dir,
+        default_apis(),
+        take r53_specs,
+        wrong_rights,
+        no_r53,
+        to_dns,
+        c,
+    )
     let r53_refused = if let Error(MissingCredential(take name, label)) = take r53_missing {
         name == "aws" && label == r53_label
     } else {
@@ -115,7 +182,34 @@ fn dns_grants_refuse_missing_and_invalid_credentials(c: Clock) -> Result[(), Str
             provider: Route53(string.from("ZHOSTED")),
         ),
     )
-    let valid_res = grants_of(take valid_specs, valid_rights, granted_r53, to_dns, c)
+    let mut tmp = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let files = result.unwrap(std.dir.create_temp(dir, mut tmp))
+    result.unwrap(std.file.write(files, "fake-token", b"test-token\r\n"))
+    result.unwrap(std.file.write(files, "fake-secret", b"test-secret"))
+    let mut opts: Map[String, String] = map.new()
+    map.insert(mut opts, "cloudflare_api", "https://dns.test/v4")
+    map.insert(mut opts, "dns.0.file", "fake-token")
+    map.insert(mut opts, "dns.1.file", "fake-secret")
+    map.insert(mut opts, "dns.1.id", "TEST")
+    let apis = dns_options(mut opts, valid_specs)?
+    let file_grants = grants_of(files, apis, clone(valid_specs), empty_rights, no_r53, to_dns, c)
+    result.unwrap(std.file.write(files, "fake-token", b"fake\nanother-line"))
+    let bad_file = grants_of(files, apis, clone(valid_specs), empty_rights, no_r53, to_dns, c)
+    result.unwrap(std.dir.remove_all(dir, tmp))
+    assert(result.is_ok(file_grants))
+    let Error(InvalidSpec(problem)) = take bad_file else {
+        return Error("accepted split token")
+    }
+    assert(problem == "host.certs.dns.0.file")
+    let valid_res = grants_of(
+        dir,
+        default_apis(),
+        take valid_specs,
+        valid_rights,
+        granted_r53,
+        to_dns,
+        c,
+    )
     let valid_ok = match take valid_res {
         Ok(take grants) => list.len(grants) == 2u64,
         Error(_) => false,
@@ -144,7 +238,15 @@ fn dns_grants_refuse_missing_and_invalid_credentials(c: Clock) -> Result[(), Str
         let r53_secret = result.unwrap(secret.seal(clone(b"r53-test-secret"), "kdf"))
         Some(std.cred.from_secret(string.from(""), take r53_secret, ""))
     }
-    let keyless_res = grants_of(take keyless_specs, empty_rights, keyless_r53, to_dns, c)
+    let keyless_res = grants_of(
+        dir,
+        default_apis(),
+        take keyless_specs,
+        empty_rights,
+        keyless_r53,
+        to_dns,
+        c,
+    )
     let keyless_refused = if let Error(InvalidSpec(_)) = take keyless_res {
         true
     } else {
@@ -163,7 +265,7 @@ fn dns_grants_refuse_missing_and_invalid_credentials(c: Clock) -> Result[(), Str
             provider: Cloudflare(string.from("")),
         ),
     )
-    let bad_res = grants_of(take bad_specs, valid_rights, no_r53, to_dns, c)
+    let bad_res = grants_of(dir, default_apis(), take bad_specs, valid_rights, no_r53, to_dns, c)
     let bad_refused = if let Error(InvalidSpec(_)) = take bad_res {
         true
     } else {
@@ -182,7 +284,7 @@ fn dns_grants_refuse_missing_and_invalid_credentials(c: Clock) -> Result[(), Str
             provider: Cloudflare(string.from("zone-figments")),
         ),
     )
-    let fig_res = grants_of(take fig_specs, valid_rights, no_r53, to_dns, c)
+    let fig_res = grants_of(dir, default_apis(), take fig_specs, valid_rights, no_r53, to_dns, c)
     let fig_ok = match take fig_res {
         Ok(take grants) => list.len(grants) == 1u64 && certs.DEFAULT_DNS_ZONE == "*",
         Error(_) => false,

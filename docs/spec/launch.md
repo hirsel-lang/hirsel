@@ -6418,13 +6418,12 @@ operator's settings decide. A secret right can.
   before the pack host reports the start.
   Sets 4 and 5 bind sealed Secret and Cred parameters respectively. Their numbers count
   parameters within each kind.
-  Set 6 is a DNS provider key pair (Route 53), numbered as set 2 is: the policy is `kdf`
-  and the bytes are one credential document (`AccessKeyId`, `SecretAccessKey`, an empty
-  `Token` and `Expiration` `never`), so neither the key id nor the secret key is in an
-  argument. The runtime holds each as a sealed `Cred` that only the Runner's private
-  `runner.dns_cred(label)` gives out; `runner.secret_rights()` cannot see set 6. A
-  launcher refuses a key id or secret key that holds a quote or backslash. Only a
-  dedicated process takes set 6: a packed Start that carries one is refused.
+  Set 6 carries a Route 53 credential, numbered as set 2 is. The policy is `kdf`.
+  A sealed pair carries a credential document (`AccessKeyId`, `SecretAccessKey`, an
+  empty `Token` and `Expiration` `never`). A metadata source carries `imds` to select
+  the platform's renewable IMDSv2 source. The runtime exposes the `Cred` only through
+  `runner.dns_cred(label)`. The launcher refuses a sealed key id or secret key that
+  holds a quote or backslash. Only a dedicated process takes set 6.
   Set 7 is a bucket helper's object store key pairs (`bucket_tool`, `bucket_open`,
   `code_publish`):
   number 0 reads a Place's objects and number 1 writes the Bucket. Each is a `kdf`
@@ -6435,6 +6434,9 @@ operator's settings decide. A secret right can.
   Set 8 carries an App's sealed values to the development host, numbered from 0. Its text
   is the sealed name in place of a policy. The host gives each Place only the names that
   Place's own entry grants bind, as sets 4 and 5. No program takes set 8.
+  Set 9, number 0 with policy `roots`, carries the 32-byte SHA-256 digest of the
+  certificate helper's CA bundle. The runtime checks it at the base Net grant.
+  Child scopes retain their own trust and address restrictions.
 - **Taken once.** A running process takes no new right. The launcher reads the sources
   again at the next start of that process.
 
@@ -6599,10 +6601,11 @@ rights of set 1. A running process takes no new generation.
 installed helper `certs_host` as the serving child of the group `certs@1`
 ([CERT-9](certs.md#cert-9-the-host-starts-certs1)). The launcher resolves that group's
 assembly to the helper instead of a code store, runs it in the group's directory,
-whose `certs` holds its Store, and at each start passes the KEK generations, the credential of each
-`host.certs.dns` entry as a secret right of set 2 (a Cloudflare token) or set 6 (a Route 53
-key pair). A single argument contains a codec-encoded list of provider coordinates (zone
-id or hosted zone, never a key id), entry names and the corresponding secret-right labels.
+whose `certs` holds its Store, and passes the KEK generations at each start.
+The helper receives sealed DNS credentials and metadata sources in sets 2 and 6.
+One argument contains the codec-encoded provider coordinates, names and labels.
+Separate arguments give public settings including file paths and the access key
+id for a Route 53 key read from a file. The helper opens the files itself.
 The catalog host holds the generation numbers, the provider coordinates and the public
 settings that make up the helper's arguments. No secret passes through it.
 

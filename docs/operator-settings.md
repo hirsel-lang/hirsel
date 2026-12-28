@@ -1489,3 +1489,40 @@ The workload launcher uses 30000. The host refuses an override by name because n
 ## `host.wake.waiters`
 
 The launcher binds this `u64` at host start. Defaults to 64. Accepts 1 through 4096; anything else refuses the start. The exchanges the Front holds for one key whose Place is not yet registered, while the host wakes it. The next exchange for that key is answered at once with 503 and `Retry-After: 1`; the wake itself is not affected.
+
+## Certificate service
+
+Set `certs: Some(CertSettings(...))` in the host record. File names are relative to
+the certificate helper's `certs/` directory. Changes take effect at child start.
+`host.edge.kek` must name at least one provisioned wrapping key.
+
+| Field under `host.certs` | Default and use |
+|---|---|
+| `supply` | Empty. Each `SuppliedCertificate(name, chain_file, key_file)` selects a leaf-first PEM chain and unencrypted PKCS#8 DER key for one declared name. P-256 and Ed25519 work. Invalid pairs leave the old row intact. Removing the entry resumes ACME. |
+| `directory` | `https://acme-v02.api.letsencrypt.org/directory`. Explicit HTTP confines all CA requests to that cleartext origin. |
+| `roots_file`, `roots_sha256` | System trust. Set both to the CA PEM file and its 64 lowercase hex SHA-256 digits. DNS continues to use system trust. |
+| `contact`, `terms_agreed` | No contact and no agreement. Set a contact URI and accept terms before ordering. |
+| `eab_kid`, `eab_key_file` | Absent. Supply both the external account id and a file of raw HS256 key bytes, at least 32 bytes. |
+| `budget.preset` | `letsencrypt` for production and staging, `none` elsewhere. The former selects the shortlived profile for IP orders. |
+| `budget.orders`, `domain`, `name_set`, `failures` | The preset allows 150 in 10,800 seconds, 25 and 2 in 604,800 seconds, and 3 in 3,600 seconds respectively. Set `CertLimit(enabled: Some(false))` to disable a limit or set `count` and `window_s` to replace it. |
+| `retry_initial_s`, `retry_max_s` | 60 and 21,600 seconds. Retries honor backoff and Retry-After with every preset. |
+| `cloudflare_api` | `https://api.cloudflare.com/client/v4`. The token can be sent only to the configured host. |
+| `route53_api` | `https://route53.amazonaws.com/2013-04-01`. Include the version path in overrides. Both DNS bases require verified HTTPS. |
+| `dns` | Empty. Use `Cloudflare(zone_id, token)` or `Route53(hosted_zone, access_key_id, secret_key)` with `Sealed("name")` or `File("path")`. Files contain a single token or secret access key. `Route53Metadata(hosted_zone)` uses the platform's renewable IMDSv2 credentials. |
+
+A private CA can issue for one name while another uses a supplied chain.
+
+```hirsel unbuilt
+certs: Some(CertSettings(
+    directory: Some("https://ca.example/directory"),
+    contact: Some("mailto:ops@example.org"),
+    terms_agreed: Some(true),
+    supply: Some([SuppliedCertificate(
+        name: "internal.example.org",
+        chain_file: "internal.pem",
+        key_file: "internal.der",
+    )]),
+))
+```
+
+See [Certs](spec/certs.md) for proof, rotation and failure behavior.
