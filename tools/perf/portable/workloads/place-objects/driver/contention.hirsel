@@ -1,0 +1,139 @@
+type Lane: send {
+    index: u64,
+    group: u64,
+    want: Expected,
+    session: Session,
+}
+
+type Sequence: send {
+    times: Samples,
+    group: u64,
+    counts: List[u64],
+    result: Result[(), String],
+}
+
+fn contend(
+    c: Clock,
+    start: u64,
+    rounds: u64,
+    mut lane: Lane,
+    mut times: Samples,
+    mut counts: List[u64],
+) -> Result[(), String] waits {
+    host.sleep_until(c, start)
+    let mut last = lane.want.count
+    for i in 0 .. rounds {
+        let request = 1000 + lane.index * rounds + i
+        let sent = host.mono_ns(c)
+        issue(mut lane.session, c, contract.main.Request(key: lane.want.key, request, size: 0))?
+        times.sent += 1
+        let response = answer(mut lane.session, c)?
+        let end = host.mono_ns(c)
+        if response.before < last {
+            return Error("caller \(lane.index) went backwards")
+        }
+        lane.want.count = response.before
+        checked(response, lane.want, request)?
+        last = response.count
+        list.push(mut counts, last)
+        record(
+            mut times,
+            if i == 0 {
+                start
+            } else {
+                sent
+            },
+            sent,
+            end,
+            0,
+            0,
+        )
+        credit(mut lane.session, c)?
+    }
+    Ok(())
+}
+
+fn caller(c: Clock, start: u64, rounds: u64, take input: Lane) -> Sequence waits {
+    let mut lane = take input
+    let mut times = samples("", rounds)
+    let mut counts: List[u64] = []
+    let result = contend(c, start, rounds, mut lane, mut times, mut counts)
+    Sequence(times: take times, group: lane.group, counts: take counts, result: take result)
+}
+
+fn contention(
+    ctx: Context,
+    keys: List[Expected],
+    offset: u64,
+    groups: u64,
+    callers: u64,
+    mut row: Samples,
+) -> Result[(), String] waits {
+    let api = client(ctx.n, ctx.c, ctx.random)
+    let rounds = row.planned / callers
+    let mut lanes: List[Lane] = []
+    for i in 0 .. callers {
+        let group = i % groups
+        let want = view keys[offset + group]
+        let session = connect(api, want.key)
+            ?=> |why| {
+                row.refused += rounds
+                why
+            }
+        if session.birth != want.birth {
+            return Error("wrong contended Place")
+        }
+        row.opened += rounds
+        list.push(mut lanes, Lane(index: i, group, want: clone(want), session: take session))
+    }
+    let start = std.clock.deadline_after_ms(host.mono_ns(ctx.c), 30)
+    let sequences = std.task.map(
+        callers,
+        take lanes,
+        fn(take lane) {
+            task.spawn(ctx.t, bytes 8388608, ctx.c, start, rounds, take lane, caller)
+        },
+    )
+    for lane in sequences {
+        merge(mut row, lane.times)
+        if let Error(why) = lane.result {
+            row.errors += 1
+            let _ = stderr.write(ctx.err, "\(why)\n")
+        }
+    }
+    if row.errors > 0 {
+        return Error("one or more callers failed")
+    }
+    for g in 0 .. groups {
+        let mut counts: List[u64] = []
+        for lane in sequences {
+            if lane.group == g {
+                list.append(mut counts, lane.counts)
+            }
+        }
+        std.list.sort(
+            mut counts,
+            fn(a: u64, b: u64) -> Order {
+                std.order.cmp(a, b)
+            },
+        )
+        let mut expected = clone(keys[offset + g])
+        if list.len(counts) != row.planned / groups {
+            return Error("wrong caller count")
+        }
+        for current in counts {
+            expected.count += 1
+            if current != expected.count {
+                return Error("gap or duplicate for key \(expected.key)")
+            }
+        }
+        let mut s = connect(api, expected.key)?
+        if s.birth != expected.birth {
+            return Error("contention check changed birth")
+        }
+        issue(mut s, ctx.c, contract.main.Request(key: expected.key, request: 0, size: 0))?
+        checked(answer(mut s, ctx.c)?, expected, 0)?
+        credit(mut s, ctx.c)?
+    }
+    Ok(())
+}

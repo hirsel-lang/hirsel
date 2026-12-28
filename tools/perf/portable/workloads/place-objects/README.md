@@ -33,3 +33,10 @@ The last interval includes Wire transfer and decoding. The driver reports
 nearest-rank percentiles. A missing admission, incorrect answer or more than
 1% incomplete or over five seconds in a case fails the row. The top-level
 create and wake percentiles describe the 1 KiB case.
+
+For contention the driver opens eight callers on small and 32 on full. Each
+sends eight writes. The first call of each caller shares a scheduled start.
+One pass targets the same key and another splits callers evenly over four other
+keys. Replies must advance each caller's count in request order. The combined
+answers for a key must be a permutation of the exact range of expected counts.
+A fresh session reads each final value.

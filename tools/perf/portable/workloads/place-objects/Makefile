@@ -116,9 +116,9 @@ inside:
 	    : >host.log
 	    (echo $$BASHPID >"$$p/host/cgroup.procs"
 	     exec "$(HIRSEL)" host run --state "$(WORK)/state" --ports 18880 \
-	         --set host.edge.tls=proxy --set host.idle_ms=2000 --set host.metadata_bytes=33554432) >>host.log 2>&1 &
+	         --set host.edge.tls=proxy --set host.idle_ms=5000 --set host.metadata_bytes=33554432) >>host.log 2>&1 &
 	    launcher=$$!
-	    timeout 20 python3 -c 'import ctypes,os
+	    timeout 90 python3 -c 'import ctypes,os
 	lib = ctypes.CDLL(None)
 	fd = lib.inotify_init()
 	assert lib.inotify_add_watch(fd, b"state", 0x180) >= 0
@@ -126,8 +126,8 @@ inside:
 	}
 	trap 'tail -c 1200 host.log >&2' ERR
 	start
-	"$(HIRSEL)" login "$(WORK)/state" --local >/dev/null
 	if [[ "$(ROW)" == stage ]]; then
+	    "$(HIRSEL)" login "$(WORK)/state" --local >/dev/null
 	    for stage in {1..5}; do
 	        rc=0
 	        (cd "$(BUILD)/src" && "$(HIRSEL)" deploy app.hirsel --code-store code \
@@ -144,6 +144,7 @@ inside:
 	    "$(HIRSEL)" status --group hub --ready --json >hub-status
 	    exit 0
 	fi
+	"$(HIRSEL)" login "$(WORK)/state" --local >/dev/null
 	kit=$$(sha256sum "$(HIRSEL)" | cut -d' ' -f1)
 	load=$$(cut -d' ' -f1 /proc/loadavg)
 	coproc DRIVER { "$(BUILD)/drive" "$(ROW)" "$(COMMIT)" "$$kit" "$$(hostname)" "$$load"; }
