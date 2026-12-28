@@ -151,14 +151,36 @@ fn indexed_edge_routes(version: u64, take items: Arc[List[EdgeRoute]]) -> Arc[Ed
     arc.new(EdgeRoutes(version, items: take items, exact: take exact, wild: take wild))
 }
 
+// What HTTP/3 offers now: the field value and the names, lower case, that have a QUIC identity.
+type EdgeH3Offer: shareable + send {
+    value: Bytes,
+    names: Map[String, ()],
+}
+
+// One connection's server name against the Edge's current offer, exact or by its wildcard.
 pub opaque type EdgeAltSvc: send {
-    value: Latest[Option[Bytes]],
+    offer: Latest[Option[EdgeH3Offer]],
+    name: String,
+    wildcard: Option[String],
 }
 
 pub fn edge_alt_svc_value(s: Option[EdgeAltSvc]) -> Option[Bytes] {
-    match s {
-        Some(held) => clone(latest.read(held.value)),
-        None => None,
+    let Some(held) = s else {
+        return None
+    }
+    let current = latest.read(held.offer)
+    let Some(offer) = view current else {
+        return None
+    }
+    let covered = map.contains(offer.names, held.name)
+        || match view held.wildcard {
+            Some(wildcard) => map.contains(offer.names, wildcard),
+            None => false,
+        }
+    if covered {
+        Some(clone(offer.value))
+    } else {
+        None
     }
 }
 
@@ -175,9 +197,12 @@ pub opaque type Edge: send {
     certs: std.https.Server,
     routes: Latest[EdgeRoutes],
     tickets: Latest[List[EdgeTicket]],
-    h3_alt_svc: Latest[Option[Bytes]],
+    h3_offer: Latest[Option[EdgeH3Offer]],
     h3_ready: Option[Sender[()]],
     h3_refusals: Option[Sender[IngressEvent]],
+    // Wakes an idle HTTP/3 task after certificates, tickets or routes change.
+    h3_changed: Sender[()],
+    h3_changes: Option[Receiver[()]],
 }
 
 pub fn edge_tickets(e: Edge) -> List[EdgeTicket] {
@@ -207,8 +232,14 @@ pub fn edge_accept(
     std.https.accept_with_tickets(take hello, e.certs, alpn, keys, until)
 }
 
-fn edge_alt_svc_handle(e: Edge) -> EdgeAltSvc {
-    EdgeAltSvc(value: latest.handle(e.h3_alt_svc))
+fn edge_alt_svc_handle(e: Edge, server_name: String) -> EdgeAltSvc {
+    let mut name = string.from(server_name)
+    string.make_ascii_lower(mut name)
+    let wildcard = match std.string.split_once(name, ".") {
+        Some((_, parent)) => Some("*.\(parent)"),
+        None => None,
+    }
+    EdgeAltSvc(offer: latest.handle(e.h3_offer), name: take name, wildcard: take wildcard)
 }
 
 pub fn edge_h3_startup(take edge: Edge) -> (Edge, Receiver[()]) {
@@ -218,9 +249,14 @@ pub fn edge_h3_startup(take edge: Edge) -> (Edge, Receiver[()]) {
     (take serving, take ready)
 }
 
-fn set_edge_h3_alt_svc(e: Edge, take val: Option[Bytes]) {
-    let active = option.is_some(val)
-    latest.publish(e.h3_alt_svc, arc.new(take val))
+fn wake_edge_h3(e: Edge) {
+    // wake-only: a pending wake already wakes the receiver
+    let _ = channel.try_send(e.h3_changed, ())
+}
+
+fn set_edge_h3_offer(e: Edge, take offer: Option[EdgeH3Offer]) {
+    let active = option.is_some(offer)
+    latest.publish(e.h3_offer, arc.new(take offer))
     if active {
         if let Some(to) = view e.h3_ready {
             // try_send-drop-ok: the single startup notification is already buffered or abandoned.
@@ -414,7 +450,8 @@ fn start_handed_edge(
 pub fn front_edge(take certs: std.https.Server) -> Edge {
     let empty: List[EdgeRoute] = list.new()
     let no_tickets: List[EdgeTicket] = list.new()
-    let no_alt: Option[Bytes] = None
+    let no_offer: Option[EdgeH3Offer] = None
+    let (h3_changed, h3_changes): (Sender[()], Receiver[()]) = channel.new(1u64)
     Edge(
         supervised: false,
         tls: Host,
@@ -423,7 +460,9 @@ pub fn front_edge(take certs: std.https.Server) -> Edge {
         tickets: latest.new(arc.new(take no_tickets)),
         h3_ready: None,
         h3_refusals: None,
-        h3_alt_svc: latest.new(arc.new(take no_alt)),
+        h3_changed: take h3_changed,
+        h3_changes: Some(take h3_changes),
+        h3_offer: latest.new(arc.new(take no_offer)),
     )
 }
 
@@ -446,6 +485,8 @@ pub fn share_edge(e: Edge) -> Edge {
             Some(to) => Some(channel.sender(to)),
             None => None,
         },
-        h3_alt_svc: latest.handle(e.h3_alt_svc),
+        h3_changed: channel.sender(e.h3_changed),
+        h3_changes: None,
+        h3_offer: latest.handle(e.h3_offer),
     )
 }

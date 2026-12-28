@@ -319,7 +319,11 @@ proves it under [TLS-10](tls.md#tls-10-rotation):
 
 QUIC accepts P-256 and Ed25519. An RSA replacement removes the previous
 QUIC identity for that name and reports `h3 unsupported leaf key` in
-`EdgeRowsRefused`. The TLS identity remains available.
+`EdgeRowsRefused`. The report is made once and stands until the name has a supported key.
+The TLS identity remains available, and its responses carry no
+[`Alt-Svc`](http.md#b-15-edge-front-http3-alt-svc-priorities-and-goaway-drain). QUIC
+identities are installed again only when certificates or routes change, or when an
+installation failed for another reason, which is retried with backoff.
 
 After the three checks, the ingress publishes a new certificate set with `latest.publish`. The served key is
 the same blob unwrapped with the single use `tls_serve`; the key that signed the probe is

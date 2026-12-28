@@ -44,6 +44,8 @@ const H3_UDP_IO_BYTES: u64 = 524288u64
 
 const H3_STOP_WATCH_BYTES: u64 = 4096u64
 
+const H3_CHANGE_WATCH_BYTES: u64 = 4096u64
+
 pub fn edge_h3_limits() -> EdgeH3Limits {
     EdgeH3Limits(
         connections_max: 4096u32,
@@ -123,13 +125,14 @@ fn h3_charge(limits: EdgeH3Limits, recv_backing: u64) -> Option[u64] {
     let conn_total = int.checked_mul(conns, per_conn)?
     let io_task = charge.task(bytes[()], H3_UDP_IO_BYTES)?
     let stop_task = charge.task(bytes[()], H3_STOP_WATCH_BYTES)?
+    let change_task = charge.task(bytes[()], H3_CHANGE_WATCH_BYTES)?
     let inbox_bytes = charge.channel(bytes[H3FrontInbox], limits.inbox_cap)?
     // One lane for each open stream and as many for streams of closed connections.
     let lanes = int.checked_mul(2u64, h3_stream_slots(limits))?
     let waiting = front_lanes_charge(lanes, int.checked_mul(FRONT_WAITING_PER_LEG, lanes)?)?
     let base = 6291456u64
     let mut total = base
-    for term in [conn_total, io_task, stop_task, inbox_bytes, waiting] {
+    for term in [conn_total, io_task, stop_task, change_task, inbox_bytes, waiting] {
         total = int.checked_add(total, term)?
     }
     Some(total)
@@ -180,6 +183,7 @@ type H3FrontInbox: send =
     | H3LegClosed(u32, u64, MuxLegEnd)
     | H3WorkDone(u32, u64)
     | H3PlaceFound(u64, u32, u64, u64, PlaceAnswer)
+    | H3EdgeChanged
     | H3Stop(u64)
 
 type H3Socket: send {
@@ -294,6 +298,14 @@ fn h3_forward_stop(take stop_rx: Receiver[u64], take inbox: Sender[H3FrontInbox]
     }
 }
 
+fn h3_forward_changes(take changes: Receiver[()], take inbox: Sender[H3FrontInbox]) waits {
+    while let Ok(()) = channel.receive(changes) {
+        if let Error(_) = channel.send(inbox, H3EdgeChanged) {
+            return
+        }
+    }
+}
+
 fn h3_build_http1_request(
     req: h3.message.Request,
     end_stream: bool,
@@ -404,7 +416,6 @@ type H3EarlyEvents {
 type H3SyncFault {
     versions: (u64, u64),
     tickets: Arc[List[EdgeTicket]],
-    refused: List[String],
     delay_ns: u64,
     retry_at: u64,
 }
@@ -421,7 +432,11 @@ type H3FrontMachine {
     synced_versions: Option[(u64, u64)],
     synced_tickets: Arc[List[EdgeTicket]],
     installed_sni: List[String],
+    alt_svc: Option[Bytes],
     sync_fault: Option[H3SyncFault],
+    // Names whose key QUIC cannot sign with. Only new certificates or routes change that.
+    unsupported: List[EdgeRowRefused],
+    reported: List[EdgeRowRefused],
     unreported: Option[List[EdgeRowRefused]],
     next_serial: u64,
     inbox: Sender[H3FrontInbox],
@@ -549,8 +564,13 @@ fn h3_sync_edge(mut m: H3FrontMachine) {
     let versions = (std.https.version(m.edge.certs), routes.version)
     let tickets_due = !edge_tickets_equal(m.synced_tickets, rows)
     let names_due = m.synced_versions != Some(versions)
+    if !tickets_due && !names_due && option.is_none(m.sync_fault) {
+        h3_report_refusals(mut m)
+        return
+    }
+    let mut delay_ns = EDGE_RETRY_FIRST_NS
+    let mut refused: List[EdgeRowRefused] = list.new()
     if tickets_due || names_due {
-        let mut delay_ns = EDGE_RETRY_FIRST_NS
         if let Some(fault) = view m.sync_fault {
             if fault.versions == versions && edge_tickets_equal(fault.tickets, rows) {
                 if host.mono_ns(m.clock) < fault.retry_at {
@@ -560,7 +580,6 @@ fn h3_sync_edge(mut m: H3FrontMachine) {
                 delay_ns = order.min(fault.delay_ns * 2u64, EDGE_RETRY_MAX_NS)
             }
         }
-        let mut refused: List[EdgeRowRefused] = list.new()
         if tickets_due {
             if h3_sync_tickets(mut m, rows) {
                 m.synced_tickets = arc.share(rows)
@@ -570,44 +589,66 @@ fn h3_sync_edge(mut m: H3FrontMachine) {
         }
         if names_due {
             let (failed, unsupported) = h3_sync_names(mut m, routes)
-            for name in unsupported {
-                list.push(mut refused, h3_refused(name, versions.0, "h3 unsupported leaf key"))
-            }
-            if list.is_empty(failed) && list.is_empty(unsupported) {
+            h3_keep_unsupported(mut m, unsupported, versions.0)
+            h3_publish_offer(m)
+            if list.is_empty(failed) {
                 m.synced_versions = Some(versions)
             }
             for name in failed {
                 list.push(mut refused, h3_refused(name, versions.0, "h3 identity"))
             }
         }
-        if !list.is_empty(refused) {
-            let mut names: List[String] = list.with_capacity(list.len(refused))
-            for row in refused {
-                list.push(mut names, string.from(row.name))
-            }
-            let known = match view m.sync_fault {
-                Some(fault) => fault.versions == versions && fault.refused == names,
-                None => false,
-            }
-            m
-                .sync_fault = Some(H3SyncFault(
-                versions,
-                tickets: take rows,
-                refused: take names,
-                delay_ns,
-                retry_at: int.saturating_add(host.mono_ns(m.clock), delay_ns),
-            ))
-            if !known {
-                m.unreported = Some(take refused)
-            }
-            h3_report_refusals(mut m)
-            return
-        }
     }
-    if option.is_some(replace(mut m.sync_fault, None)) {
-        m.unreported = Some(list.new())
+    m.sync_fault = if list.is_empty(refused) {
+        None
+    } else {
+        Some(H3SyncFault(
+            versions,
+            tickets: take rows,
+            delay_ns,
+            retry_at: int.saturating_add(host.mono_ns(m.clock), delay_ns),
+        ))
+    }
+    for row in m.unsupported {
+        list.push(mut refused, clone(row))
+    }
+    if !edge_refusals_equal(refused, m.reported) {
+        m.reported = clone(refused)
+        m.unreported = Some(take refused)
     }
     h3_report_refusals(mut m)
+}
+
+// A name that stays unsupported keeps the version it was first refused at, so an unrelated
+// renewal does not report it again.
+fn h3_keep_unsupported(mut m: H3FrontMachine, names: List[String], version: u64) {
+    let mut next: List[EdgeRowRefused] = list.with_capacity(list.len(names))
+    for name in names {
+        let mut since = version
+        for held in m.unsupported {
+            if held.name == name {
+                since = held.version
+            }
+        }
+        list.push(mut next, h3_refused(name, since, "h3 unsupported leaf key"))
+    }
+    m.unsupported = take next
+}
+
+fn h3_publish_offer(m: H3FrontMachine) {
+    let Some(value) = view m.alt_svc else {
+        return
+    }
+    let mut names: Map[String, ()] = map.new()
+    for name in m.installed_sni {
+        map.insert(mut names, string.from(name), ())
+    }
+    set_edge_h3_offer(m.edge, Some(EdgeH3Offer(value: clone(value), names: take names)))
+}
+
+fn h3_withdraw_offer(mut m: H3FrontMachine) {
+    m.alt_svc = None
+    set_edge_h3_offer(m.edge, None)
 }
 
 fn h3_report_refusals(mut m: H3FrontMachine) {
@@ -1662,7 +1703,7 @@ fn h3_begin_stop(mut m: H3FrontMachine, deadline: u64) {
     }
     m.stopping = true
     m.stop_deadline = Some(deadline)
-    set_edge_h3_alt_svc(m.edge, None)
+    h3_withdraw_offer(mut m)
     let now = host.mono_ns(m.clock)
     let budget = if deadline > now {
         deadline - now
@@ -1891,6 +1932,8 @@ fn h3_on_command(mut m: H3FrontMachine, take cmd: H3FrontInbox) -> bool waits {
             }
             true
         },
+        // Every turn syncs the Edge before it does anything else.
+        H3EdgeChanged => true,
         H3Stop(deadline) => {
             h3_begin_stop(mut m, deadline)
             true
@@ -2101,7 +2144,10 @@ fn h3_front_machine(
         synced_tickets: arc.new(list.new()),
         synced_versions: None,
         installed_sni: list.new(),
+        alt_svc: None,
         sync_fault: None,
+        unsupported: list.new(),
+        reported: list.new(),
         unreported: None,
         next_serial: 0u64,
         inbox: channel.sender(inbox),
@@ -2119,7 +2165,7 @@ fn h3_front_machine(
 
 pub fn serve_edge_h3(
     take socket: UdpSocket,
-    e: Edge,
+    take edge: Edge,
     directory: FrontDirectory,
     limits: EdgeH3Limits,
     take stop: Option[Receiver[u64]],
@@ -2130,6 +2176,7 @@ pub fn serve_edge_h3(
     if let Error(_) = quote_edge_h3(limits) {
         return
     }
+    let mut e = take edge
     let Ok(local_addr) = host.udp_local_addr(socket) else {
         return
     }
@@ -2220,6 +2267,21 @@ pub fn serve_edge_h3(
         },
         None => None,
     }
+    let change_task: Option[Task[()]] = match replace(mut e.h3_changes, None) {
+        Some(
+            take changes,
+        ) => match task.try_spawn(
+            tasks,
+            bytes H3_CHANGE_WATCH_BYTES,
+            take changes,
+            channel.sender(inbox_tx),
+            h3_forward_changes,
+        ) {
+            Ok(take t) => Some(take t),
+            Error(_) => None,
+        },
+        None => None,
+    }
     let mut m = h3_front_machine(
         e,
         front_routing(directory, 0u64, None, HolderRoute),
@@ -2229,7 +2291,8 @@ pub fn serve_edge_h3(
         clock,
     )
     h3_sync_edge(mut m)
-    set_edge_h3_alt_svc(m.edge, Some(format_h3_alt_svc(local_addr.port)))
+    m.alt_svc = Some(format_h3_alt_svc(local_addr.port))
+    h3_publish_offer(m)
     loop {
         h3_sync_edge(mut m)
         if !h3_on_time(mut m) {
@@ -2314,7 +2377,7 @@ pub fn serve_edge_h3(
             Error(Closed) => break,
         }
     }
-    set_edge_h3_alt_svc(m.edge, None)
+    h3_withdraw_offer(mut m)
     for (_, conn) in m.conns {
         quic.close(mut m.ep, conn.handle, h3.wire.H3_NO_ERROR, b"")
     }
@@ -2326,6 +2389,9 @@ pub fn serve_edge_h3(
     let _ = task.cancel_join(take io_task)
     if let Some(take st) = take stop_task {
         let _ = task.cancel_join(take st)
+    }
+    if let Some(take ct) = take change_task {
+        let _ = task.cancel_join(take ct)
     }
     drop(take inbox_rx)
     lanes_flush_closing(mut m.lanes)

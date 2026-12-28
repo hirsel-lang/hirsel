@@ -2317,8 +2317,11 @@ Front directory as HTTP/1.1 and HTTP/2:
   below the configured concurrency cap.
 - **`Alt-Svc` advertisement:** while HTTP/3 is active on the Edge Front, final HTTP/1.1
   and HTTP/2 responses on TCP 443 carry `Alt-Svc: h3=":<port>"; ma=86400` unless the
-  response already carries an `Alt-Svc` field. When HTTP/3 is absent or draining under
-  `Stop(D)`, and on plain port 80, `Alt-Svc` is omitted.
+  response already carries an `Alt-Svc` field. The connection's TLS server name must have a
+  QUIC identity, its own or its wildcard's, so a name whose only certificate has an RSA key
+  is never advertised. A certificate or route change updates the advertisement on open
+  connections. When HTTP/3 is absent or draining under `Stop(D)`, and on plain port 80,
+  `Alt-Svc` is omitted.
 - **RFC 9218 priorities:** HTTP/2 and HTTP/3 apply the same route urgency defaults
   (document `u=1`, script/style/wasm `u=2`, calls `u=3`, SSE `u=3, i`, images/fonts/media
   `u=5, i`), overridden by a request's `Priority` field. On HTTP/3, an early
