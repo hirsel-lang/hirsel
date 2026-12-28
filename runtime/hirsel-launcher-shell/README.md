@@ -638,7 +638,7 @@ Custody frames in both directions have a 32-byte little-endian header:
 | 4 exited | `a` is 0 for an exit code, 1 for a signal, 2 when unconfirmed. `b` is the value and, in the high half, the OOM kill count, all ones when unknown. |
 | 5 ingress notice | Body is one ingress control record. |
 
-Failure 10 names one check. host-run makes 1 to 7 and the pool worker makes the others.
+Failure 10 names one check. host-run makes 1 to 7 and 17. The pool worker makes the others.
 
 | Check | What refused the Place |
 |---|---|
@@ -658,6 +658,7 @@ Failure 10 names one check. host-run makes 1 to 7 and the pool worker makes the 
 | 14 | The memory for each instance differs. The value is what the image needs, in bytes. |
 | 15 | The run ended before it confirmed the start. |
 | 16 | A root Prepare cannot open its export or read its arguments. |
+| 17 | The image is quarantined, or the host could not check its marker (errno in the value). |
 
 A start with a stream first opens another `custody.sock` connection and
 writes the 8-byte operation number. Host-run checks its peer the same way.

@@ -259,6 +259,72 @@ fn node_pool(node: u64) -> u64 noalloc {
     }
 }
 
+const quarantine_key: Inline[u64, 3] = [0x616c702e74736f68, 0x726175712e736563, 0x3d656e69746e61]
+
+// "quarantine-" followed by the lowercase image digest, in the host state directory.
+const quarantine_prefix: Inline[u64, 2] = [0x69746e6172617571, 0x2d656e]
+
+@private_kernel
+fn quarantine_name(path: u64, image: u64) noalloc {
+    let n = length(rt.global(quarantine_prefix))
+    rt.copy(path, rt.global(quarantine_prefix), n)
+    hex_text(path + n, image, 32)
+}
+
+@private_kernel
+fn quarantine_check(s: u64, image: u64) -> u64 noalloc {
+    let path = rt.stack_alloc(80, 8)
+    let stat = rt.stack_alloc(bytes[ServingStat], 8)
+    quarantine_name(path, image)
+    let status = if serving_number(s, rt.global(quarantine_key), 1) == 0 {
+        0 - 2
+    } else {
+        os_stat_name(rt.borrow(ServingSession, s).dir, path, stat)
+    }
+    if status == 0 - 2 {
+        0
+    } else {
+        pool_refused(17, 0 - status)
+    }
+}
+
+@private_kernel
+fn quarantine_image(s: u64, image: u64) -> bool noalloc {
+    let path = rt.stack_alloc(80, 8)
+    let dir = rt.borrow(ServingSession, s).dir
+    let mut ok = true
+    if serving_number(s, rt.global(quarantine_key), 1) != 0 {
+        quarantine_name(path, image)
+        let fd = os_create_marker(dir, path)
+        ok = fd == 0 - 17
+        if !bad(fd) {
+            ok = os_sync(fd) == 0 && os_sync(dir) == 0
+            close_fd(fd)
+        }
+    }
+    ok
+}
+
+// A worker exit has no slot id. Only attribute a code fault if every live
+// slot runs the same image. Never quarantine a neighbour on a worker kill.
+@private_kernel
+fn quarantine_worker_fault(s: u64, first: u64, exit: u64) -> bool noalloc {
+    let reason = rt.borrow(CustodyExit, exit).reason
+    let status = rt.borrow(CustodyExit, exit).status & 0xffffffff
+    let fault = (reason == 0 && status == 102)
+        || (reason == 1 && (status == 4 || status == 5 || status == 7 || status == 8 || status == 11))
+    let mut ok = true
+    if first != 0 && fault {
+        let image = first + rt.offset_of(PackedSlot, image)
+        let mut next = rt.borrow(PackedSlot, first).next
+        while next != 0 && equal(next + rt.offset_of(PackedSlot, image), image, 32) {
+            next = rt.borrow(PackedSlot, next).next
+        }
+        ok = next != 0 || quarantine_image(s, image)
+    }
+    ok
+}
+
 @private_kernel
 fn end_pool(s: u64, node: u64, report: bool) -> bool noalloc {
     let pool = node_pool(node)
@@ -268,6 +334,9 @@ fn end_pool(s: u64, node: u64, report: bool) -> bool noalloc {
         kill_node(s, node)
     }
     let mut ok = end_node(s, node, out)
+    if report && ok {
+        ok = quarantine_worker_fault(s, rt.borrow(PackedPool, pool).slots, out)
+    }
     while rt.borrow(PackedPool, pool).slots != 0 {
         let op = rt.borrow(PackedSlot, rt.borrow(PackedPool, pool).slots).op
         drop_slot(pool + rt.offset_of(PackedPool, slots))
@@ -305,8 +374,13 @@ fn pool_event(s: u64, node: u64) -> bool noalloc {
     } else {
         let op = rt.borrow(PackedExit, data).op
         let link = slot_link(pool, op)
-        let ok = rt.load64(link) != 0
+        let slot = rt.load64(link)
+        let status = rt.borrow(PackedExit, data).status
+        let mut ok = slot != 0
         if ok {
+            if rt.borrow(PackedExit, data).reason == 0 && (status == 101 || status == 102) {
+                ok = quarantine_image(s, slot + rt.offset_of(PackedSlot, image))
+            }
             drop_slot(link)
             if rt.borrow(PackedPool, pool).slots == 0 {
                 let worker = rt.borrow_mut(PackedPool, pool)
@@ -493,6 +567,8 @@ fn packed_start(
     let args = find(key, 0) + 1
     let block = rt.stack_alloc(bytes[CheckedPlan], 8)
     let identity = record + rt.offset_of(AssemblyRecord, identity)
+    let image = record + rt.offset_of(AssemblyRecord, image)
+    let refused = quarantine_check(s, image)
     let mut node = join_pool(s, key, limit)
     let existing = if node == 0 {
         0
@@ -502,6 +578,8 @@ fn packed_start(
     let cached = existing != 0 && equal(existing + rt.offset_of(PackedPool, identity), identity, 64)
     let mut code = if key == args - 1 || (counts & 0xffffffff) == 0 {
         pool_refused(1, 0)
+    } else if refused != 0 {
+        refused
     } else if cached {
         rt.copy(block, existing + rt.offset_of(PackedPool, plan), bytes[CheckedPlan])
         0
@@ -615,6 +693,7 @@ fn packed_start(
                                 rt.borrow(PackedPool, pool).slots,
                             )
                             rt.store64(slot + rt.offset_of(PackedSlot, op), op)
+                            rt.copy(slot + rt.offset_of(PackedSlot, image), image, 32)
                             rt.store64(
                                 slot + rt.offset_of(PackedSlot, front),
                                 rt.u64(rt.borrow(ServingPair, front).first),

@@ -1045,7 +1045,15 @@ classes. The concrete host binds row addresses when it loads the module.
    status 102. In an embedded loader pool the execution stops with the run stop `Code`
    ([FAIL-15](failure.md#fail-15-run-stops)): the pool stops and the process goes on. The
    report names the module digest, text offset and span name, and the digest is
-   **quarantined**: this host refuses to load it again (`Quarantined`). The handler
+   **quarantined** by default. This host refuses to load it again (`Quarantined`).
+   In a serving pool a failed slot (status 101 or 102) identifies its own image. A whole
+   worker code fault can identify an image only when all live slots have the same digest.
+   An ordered kill does not quarantine them. The serving host records the digest in its
+   state directory and checks it even on a cached plan. An operator can
+   [lift quarantine or disable it](../launch-settings.md#host-places-quarantine).
+   Neither operation waives the digest, format or binding checks.
+
+   The handler
    resolves the PC and records the first such fault on the execution; the quarantine and
    the span name, which is read from the module by digest, are the reporter's work outside
    the handler, after the pool has stopped. The reporter goes by the recorded digest and

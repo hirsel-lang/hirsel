@@ -276,6 +276,19 @@ Accepts a `u64` from 0 through 127. Defaults to 79. Add the bits for the classes
 
 A zero mask allows only modules with no imports. Each row still needs a host implementation and the applicable grants and installation authority. Fleet node status shows the configured mask under `settings`.
 
+<a id="host-places-quarantine"></a>
+
+## `host.places.quarantine`
+
+Accepts 0 or 1. Defaults to 1. A packed Place failure or code fault blocks the same
+image on this host until the operator lifts quarantine. Run
+`pack-check unquarantine IMAGE_DIGEST` from the host state directory, using the
+64 hexadecimal digits after `quarantine-` in the marker name. The command removes
+that one marker and syncs the directory. Another fault can quarantine the image again.
+
+Setting this to 0 ignores existing markers and stops recording new ones. Returning to 1
+restores any remaining blocks. The host checks image integrity and format in both modes.
+
 <a id="host-places-pack-processes"></a>
 
 ## `host.places.pack_processes`

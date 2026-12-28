@@ -155,6 +155,18 @@ packed: serving-layout-guard
 	(
 	    cd $(OUT)
 	    ./laws
+	    (
+	        cd state
+	        image=$$(printf '%064d' 0)
+	        touch "quarantine-other"
+	        ../laws 3
+	        ../pack-check unquarantine "$$image"
+	        test -f quarantine-other
+	        ../laws 3
+	        test -f "quarantine-$$image"
+	        ../pack-check unquarantine "$$image"
+	        rm quarantine-other
+	    )
 	    ./laws 2 | ./seat-rights
 	    ./plan ./pack-worker
 	    # Only an ancestor of the worker may open its memory, so this shell opens it.
