@@ -3582,7 +3582,12 @@ templates. Changing any of the approved facts holds for a new decision, so that 
 operator can review the exact plan. An approval
 binds the values in the ceiling, including each network rule and each named Secret or
 Cred binding with its source and uses. The same inclusion check requires the class
-ceiling to contain the template's verified grants. A `Dir`, `Secret`, `Cred`, `Foreign`,
+ceiling to contain the template's verified grants. A `Connect`, `Listen`, `UdpBind` or
+`UdpSend` rule is contained when one approved rule of the same kind covers its addresses and
+ports, and it is `public` where that rule is; any other network rule has to equal an approved
+one. An `Env` name is contained when it equals an approved name or matches an approved
+pattern. The refusal names each rule or variable outside the ceiling
+(`Net=Connect 0.0.0.0/0 443-443`, `Env=HOME`). A `Dir`, `Secret`, `Cred`, `Foreign`,
 `Places` or `Ref` parameter the template's recipe binds to no value is outside every valued
 ceiling, and the refusal names it (`Secret:tls`). A child receives the selected
 template's bindings. An assignment can only narrow those bindings.
