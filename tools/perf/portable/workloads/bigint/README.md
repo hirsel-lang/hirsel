@@ -1,6 +1,6 @@
 # Big integer arithmetic
 
-This workload compares the public `hirsel.ai/bigint` package at commit `5aba32b37420cdb5dfaccdf901fccc2414a4306f` with libtommath v1.3.0 at commit `95d80fd8229d05dd6cb4ec88bc8d4f5377ff00ef`. The package archive is pinned by SHA-256 in `hirsel/hirsel.hdata` and is built from that commit. The native peer uses `gcc -O3 -DNDEBUG -march=x86-64-v3`. The Hirsel program targets `x86-64-v3`, matching the native peer. Both run on one thread.
+This workload compares the public `hirsel.ai/bigint` package at commit `7d0e36d7c11076c30e03f74c4b4e95e40677bb01` with libtommath v1.3.0 at commit `95d80fd8229d05dd6cb4ec88bc8d4f5377ff00ef`. The package archive is pinned by SHA-256 in `hirsel/hirsel.hdata` and is built from that commit. The native peer uses `gcc -O3 -DNDEBUG -march=x86-64-v3`. The Hirsel program targets `x86-64-v3`, matching the native peer. Both run on one thread.
 
 ## Correctness
 
