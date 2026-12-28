@@ -23,6 +23,7 @@ type FleetWork: send =
     | FindPlace(Bytes)
     | TakeStart(Inline[u8, 41])
     | KeepRecord(String, Option[u64])
+    | EndClass(u64)
 
 type FleetAsk: send {
     id: PlacesId,
@@ -640,6 +641,9 @@ fn places_need(mut h: Host, after: u64, now: Now) -> Result[operator.Answer, Ref
         Some(seed) => clone(seed.fleet_key),
         None => return Ok(PlacesNeedAnswer(None)),
     }
+    if after == 0u64 {
+        ask_class_ends(mut h)?
+    }
     let mut from = ask_from_cursor(after)
     while let Some(next) = following_ask(h, from)? {
         from = Some(next.sequence)
@@ -798,7 +802,25 @@ fn places_answered(
                     | operator.PlacesUnknown,
             ) => match sequence {
             Durable(seq) => retirement_answered(mut h, seq, answer, mut out)?,
-            Volatile(seq) => fleet_ask_answered(mut h, seq, option.is_some(under), answer, mut out),
+            Volatile(seq) => {
+                let ending = match map.get(h.fleet_places.asks, seq) {
+                    Some(held) => match view held.work {
+                        EndClass(revision) => Some((clone(held.id), revision)),
+                        MakePlace(_)
+                            | MakeFork(_)
+                            | ReadPage(..)
+                            | FindPlace(_)
+                            | TakeStart(_)
+                            | KeepRecord(..) => None,
+                    },
+                    None => None,
+                }
+                if let Some((id, revision)) = ending {
+                    class_end_answered(mut h, seq, id, revision, answer)?
+                } else {
+                    fleet_ask_answered(mut h, seq, option.is_some(under), answer, mut out)
+                }
+            },
         },
     }
     node_view(mut h)
@@ -860,6 +882,117 @@ fn retirement_settled(mut tx: store.Tx, t: Tables, sequence: u64) -> Result[(), 
     }
     record.state = PlaceRetired
     st(store.put(mut tx, t.places.records, at, record))
+}
+
+/// Asks after each dropped class that is empty here whether the controller still holds a Place
+/// of it. One may follow its App here, and needs its class to be taken in.
+fn ask_class_ends(mut h: Host) -> Result[(), Refused] waits {
+    let mut open: Map[Bytes, u64] = map.new()
+    for (sequence, held) in h.fleet_places.asks {
+        if let EndClass(_) = view held.work {
+            map.insert(mut open, plan_bytes(held.id), sequence)
+        }
+    }
+    let mut fresh: List[(PlacesId, u64)] = list.new()
+    let reader = st(store.reader(h.db))?
+    let mut rows = st(store.find(
+        reader,
+        store.snapshot(h.db),
+        h.t.emptied_classes,
+        Unbounded,
+        Unbounded,
+    ))?
+    while let Some((id, row)) = st(store.next(reader, mut rows))? {
+        if option.is_none(map.remove(mut open, plan_bytes(id))) {
+            list.push(mut fresh, (clone(id), row.retirement_revision))
+        }
+    }
+    for (_, sequence) in open {
+        let _ = map.remove(mut h.fleet_places.sent, Volatile(sequence))
+        let _ = map.remove(mut h.fleet_places.asks, sequence)
+    }
+    for (id, revision) in fresh {
+        let Ok(take prefix) = fleet_place_key(id.param, list.new()) else {
+            continue
+        }
+        let operation = fresh_operation(h)
+        queue_fleet_ask(
+            mut h,
+            id,
+            operation,
+            ListPlaces(take prefix, None, PLACES_PAGE),
+            EndClass(revision),
+            None,
+            0xffffffffffffffffu64,
+        )
+    }
+    Ok(())
+}
+
+/// Whether the controller holds no Place of a class that could still come here. A birth without
+/// a number was never created, and its class creates no more.
+fn none_follow(answer: operator.PlacesResult) -> bool {
+    match answer {
+        PlacesPage(_, entries, next) => {
+            option.is_none(next)
+                && !list.any(
+                    entries,
+                    fn(entry: operator.PlaceEntry) -> bool {
+                        option.is_some(entry.place)
+                    },
+                )
+        },
+        PlacesRefused(why) => why == PlacesUnknown,
+        operator.PlaceEnsured(..)
+            | operator.PlaceGone(..)
+            | operator.PlaceEnded(..)
+            | operator.PlaceInspected(..)
+            | operator.PlacesDelegated(..)
+            | operator.PlacesWithdrawn(..)
+            | operator.PlacesHeld(..)
+            | operator.PlacesPending
+            | operator.PlaceStartHeld(..)
+            | operator.PlacesKept => false,
+    }
+}
+
+/// Drops the class once nothing of it can follow. Until then the ask stays and goes out again.
+fn class_end_answered(
+    mut h: Host,
+    sequence: u64,
+    id: PlacesId,
+    revision: u64,
+    answer: operator.PlacesResult,
+) -> Result[(), Refused] waits {
+    if !none_follow(answer) {
+        return Ok(())
+    }
+    let made = {
+        let t = view h.t
+        store.run(
+            mut h.db,
+            None,
+            (store.copy_env(id), revision, store.copy_env(t)),
+            fn(mut tx, env) -> Result[(), Refused] {
+                let Some(row) = st(store.fetch(tx, env.2.place_configs, env.0))? else {
+                    return Ok(())
+                }
+                if row.open
+                    || row.held != 0u64
+                    || row.draining != 0u32
+                    || row.retirement_revision != env.1 {
+                    return Ok(())
+                }
+                end_class(mut tx, env.2, env.0, row)
+            },
+        )
+    }
+    let r = decided(mut h, take made)
+    turned_result(mut h, take r)?
+    let _ = map.remove(mut h.fleet_places.sent, Volatile(sequence))
+    let _ = map.remove(mut h.fleet_places.asks, sequence)
+    places_changed(mut h, id.root)
+    Ok(())
 }
 
 fn fleet_ask_answered(
@@ -1056,7 +1189,8 @@ fn fleet_decided(
                 | ReadPage(..)
                 | FindPlace(_)
                 | TakeStart(_)
-                | KeepRecord(..),
+                | KeepRecord(..)
+                | EndClass(_),
             operator.PlaceEnsured(..)
                 | operator.PlaceGone(..)
                 | operator.PlaceEnded(..)

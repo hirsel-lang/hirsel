@@ -600,6 +600,9 @@ move.
   the births named by the order and refuses to discard a running birth. It checks each
   template's assembly before answering `PrepareReady`. A first placement can create a new
   namespace.
+- **Places that follow later.** The App's created Places may reach its host after an update that
+  drops their class is approved there. The host keeps the dropped class, closed, until it holds
+  no Place of it and the controller lists none, so a late Place is taken in like the others.
 - **Planned moves.** Once the target is ready the controller asks the holder to settle the
   App's Places for that attempt. The holder saves the order, lets cutovers finish and waits
   to start further changes. Calls to running Places continue. The holder uploads its last

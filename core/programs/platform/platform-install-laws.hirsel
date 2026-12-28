@@ -3926,14 +3926,57 @@ fn an_app_updated_at_another_host_answers_after_its_return(
     Ok(())
 }
 
-/// Starts a created Place that arrives with its App from another host.
-fn arriving_birth(
-    mut r: Rig,
-    rnd: Random,
+type ComingPlace: send {
     name: String,
     key: Bytes,
-    place: u64,
-) -> Option[String] waits {
+    place: u64
+}
+
+/// The next request to the controller for a start. A list names the Places in `coming`, which are
+/// the ones that the controller still holds under this App, and a retirement is recorded.
+fn start_need(
+    mut r: Rig,
+    rnd: Random,
+    coming: List[ComingPlace],
+) -> Option[operator.PlacesAsk] waits {
+    while let Some(ask) = due_places_ask(mut r) {
+        let answer: operator.PlacesResult = match view ask.action {
+            AskPlaceStart(_) => return Some(clone(ask)),
+            KeepPlaces(..) => PlacesKept,
+            RetirePlace(_, birth) => PlaceEnded(birth, EraseNothing),
+            ListPlaces(prefix, _, _) => {
+                let mut page: List[operator.PlaceEntry] = list.new()
+                for at in coming {
+                    if list.starts_with(at.key, prefix) {
+                        list.push(
+                            mut page,
+                            operator.PlaceEntry(
+                                key: clone(at.key),
+                                birth: option.unwrap(named_birth(at.name)),
+                                room: PackedRoom,
+                                seed_digest: std.sha256.hash(b"seed"),
+                                place: Some(at.place),
+                                retired: None,
+                            ),
+                        )
+                    }
+                }
+                PlacesPage(1, take page, None)
+            },
+            EnsurePlace(..)
+                | InspectPlace(..)
+                | DelegatePlaces(..)
+                | WithdrawPlaces(_)
+                | HeldPlaces => fail("the host asked the controller for something else"),
+        }
+        answer_places_ask(mut r, rnd, ask, answer)
+    }
+    None
+}
+
+/// Starts the first of the created Places that arrive with their App from another host.
+fn arriving_birth(mut r: Rig, rnd: Random, coming: List[ComingPlace]) -> Option[String] waits {
+    let ComingPlace(name, key, place) = clone(coming[0])
     let birth = option.unwrap(named_birth(name))
     let scope = operator.place_identity_scope(place_identity(11, birth))
     let order = Assignment(
@@ -3956,9 +3999,11 @@ fn arriving_birth(
         take sig,
     )
     let _ = link_answer(mut r, clone(move))
-    let ask = places_need_of(mut r, rnd)
+    let Some(ask) = start_need(mut r, rnd, coming) else {
+        fail("the host did not ask what the moved birth starts from")
+    }
     let start: operator.PlacesAction = AskPlaceStart(birth)
-    expect(ask.action == start, "the host did not ask what the moved birth starts from")
+    expect(ask.action == start, "the host asked what another birth starts from")
     answer_places_ask(
         mut r,
         rnd,
@@ -3976,6 +4021,45 @@ fn arriving_birth(
     None
 }
 
+fn created_places_arrive(mut r: Rig, rnd: Random, coming: List[ComingPlace]) waits {
+    for i in 0u64 .. list.len(coming) {
+        let left = clone(list.slice(coming, i, list.len(coming)))
+        if let Some(why) = arriving_birth(mut r, rnd, left) {
+            fail("a created Place was refused after the return: \(why)")
+        }
+        let at = view coming[i]
+        expect(
+            must(group_place(r.h, at.name), "seat") == Some(at.place)
+                && list.len(serving_launches(r, at.name)) == 1u64,
+            "a created Place did not start again with its App",
+        )
+    }
+}
+
+/// The App dropped `notes` while its Places were still on their way here. Each of them is taken
+/// in, also after an earlier one was retired, and the class ends once none is left.
+fn dropped_class_ends(mut r: Rig, rnd: Random, class: PlacesId) waits {
+    let later = ComingPlace(
+        name: operator.birth_text(operator.fresh_birth(rnd)),
+        key: b"\x05notesr-4",
+        place: 44u64,
+    )
+    place_must(retire_child_in(mut r, class, PLACE_R2), "retire a Place of the dropped class")
+    let child = last(r, PLACE_R2)
+    finish(mut r, child, Code(0i32), None)
+    created_places_arrive(mut r, rnd, [clone(later)])
+    place_must(retire_child_in(mut r, class, later.name), "retire the last Place of the class")
+    let child = last(r, later.name)
+    finish(mut r, child, Code(0i32), None)
+    r.now = Now(wall_ms: r.now.wall_ms, mono_ns: r.now.mono_ns + FLEET_RETRY_MOST_NS)
+    feed(mut r, list.new())
+    expect(option.is_none(start_need(mut r, rnd, list.new())), "a start was asked for nothing")
+    expect(
+        option.is_none(must(places_config_row(r.h, class), "read the dropped class")),
+        "a dropped class stayed after the controller held none of its Places",
+    )
+}
+
 fn approve_review(mut r: Rig, conn: u64, id: Bytes) waits {
     let Some(AwaitDecision(facts)) = phase_on(r, conn) else {
         fail("the update shows no review")
@@ -3990,8 +4074,9 @@ fn approve_review(mut r: Rig, conn: u64, id: Bytes) waits {
     }
 }
 
-/// `reviewed` says that the operator already approved the update's classes when the App left.
-fn app_returns_during_update(c: Clock, rnd: Random, reviewed: bool) waits {
+/// `reviewed` says that the operator already approved the update's classes when the App left, and
+/// `late` that its created Places arrive only after the update serves.
+fn app_returns_during_update(c: Clock, rnd: Random, reviewed: bool, late: bool) waits {
     let (mut r, original, first) = recorded_installation(c, rnd)
     let api = "\(original.name)-api"
     let db = "\(original.name)-db"
@@ -4092,19 +4177,14 @@ fn app_returns_during_update(c: Clock, rnd: Random, reviewed: bool) waits {
         ),
         "hold the App's namespace",
     )
-    for (
-        name,
-        key,
-        place,
-    ) in [(PLACE_R1, b"\x05reposr-1", 41u64), (PLACE_R2, b"\x05notesr-2", 42u64)] {
-        if let Some(why) = arriving_birth(mut r, rnd, name, key, place) {
-            fail("a created Place was refused after the return: \(why)")
-        }
-        expect(
-            must(group_place(r.h, name), "seat") == Some(place)
-                && list.len(serving_launches(r, name)) == 1u64,
-            "a created Place did not start again with its App",
-        )
+    let coming: List[
+        ComingPlace,
+    ] = [
+        ComingPlace(name: clone(PLACE_R1), key: b"\x05reposr-1", place: 41),
+        ComingPlace(name: clone(PLACE_R2), key: b"\x05notesr-2", place: 42),
+    ]
+    if !late {
+        created_places_arrive(mut r, rnd, coming)
     }
 
     // The same review still approves the update, and the update then serves.
@@ -4122,6 +4202,14 @@ fn app_returns_during_update(c: Clock, rnd: Random, reviewed: bool) waits {
         fail("the approved update does not serve")
     }
     expect(page.scope.revision == second, "the App does not serve the approved update")
+    if late {
+        created_places_arrive(mut r, rnd, coming)
+        dropped_class_ends(
+            mut r,
+            rnd,
+            PlacesId(root: clone(api), generation: places.generation, param: "notes"),
+        )
+    }
 
     // The App's root now runs a program that no revision of the installation names.
     let changed = store.run(
@@ -4136,7 +4224,11 @@ fn app_returns_during_update(c: Clock, rnd: Random, reviewed: bool) waits {
     )
     must(decided(mut r.h, take changed), "change the root's program")
     must(synced(mut r.h), "sync the root's program")
-    let refused = arriving_birth(mut r, rnd, PLACE_R3, b"\x05reposr-3", 43)
+    let refused = arriving_birth(
+        mut r,
+        rnd,
+        [ComingPlace(name: clone(PLACE_R3), key: b"\x05reposr-3", place: 43)],
+    )
     expect(
         refused == Some("no release of this installation is the one that the App runs on this host")
             && !has_group(r, PLACE_R3),
@@ -4146,11 +4238,12 @@ fn app_returns_during_update(c: Clock, rnd: Random, reviewed: bool) waits {
 }
 
 /// An update that nobody approved changes nothing for the App that runs, even when the App leaves
-/// the host and returns. Its approval then still counts.
+/// the host and returns. Its approval then still counts, and also covers the created Places that
+/// arrive after the update serves, those of a class that the update dropped included.
 @test
 fn an_app_returns_with_its_places_while_an_update_waits(c: Clock, rnd: Random) waits {
-    for reviewed in [false, true] {
-        app_returns_during_update(c, rnd, reviewed)
+    for (reviewed, late) in [(false, false), (true, false), (false, true)] {
+        app_returns_during_update(c, rnd, reviewed, late)
     }
 }
 

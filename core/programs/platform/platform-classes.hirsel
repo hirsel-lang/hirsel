@@ -48,7 +48,8 @@ type PlacesRow: codec + send {
     /// Live births, including accepted forks that are not seated yet.
     held: u64,
     /// `false` once the root's operator dropped the line. Its live Places keep
-    /// running, and the row goes with the last of them.
+    /// running, and the row goes with the last of them. In a Fleet that is the last
+    /// the controller holds, as some may still be following their App here.
     open: bool,
     pools: List[(runner.Partition, u64)],
     slot: u32,
@@ -720,6 +721,22 @@ fn config_groups(h: Host, id: PlacesId) -> Result[List[(String, GroupRow)], Refu
     Ok(take out)
 }
 
+/// Whether the controller may still send Places of this root here.
+fn places_may_follow(tx: store.Tx, t: Tables, id: PlacesId) -> Result[bool, Refused] {
+    let Some(root) = st(store.fetch(tx, t.groups, id.root))? else {
+        return Ok(false)
+    }
+    if root.generation != id.generation || option.is_some(root.retiring) {
+        return Ok(false)
+    }
+    Ok(
+        match st(store.fetch(tx, t.assignments, id.root))? {
+            Some(seat) => seat.group_incarnation == root.incarnation,
+            None => false,
+        },
+    )
+}
+
 /// Saves a configuration, or drops it when it is closed and owes nothing.
 fn settle_config(
     mut tx: store.Tx,
@@ -730,6 +747,13 @@ fn settle_config(
     if row.open || row.held != 0u64 || row.draining != 0u32 {
         return st(store.put(mut tx, t.place_configs, id, row))
     }
+    if places_may_follow(tx, t, id)? {
+        return st(store.put(mut tx, t.place_configs, id, row))
+    }
+    end_class(mut tx, t, id, row)
+}
+
+fn end_class(mut tx: store.Tx, t: Tables, id: PlacesId, row: PlacesRow) -> Result[(), Refused] {
     let space = st(store.fetch(tx, t.places.namespaces, id.generation))? ?=> |_| Unknown
     template_release_bytes(mut tx, t, id, space.tenant, row.published)?
     drop_class(mut tx, t, id)
@@ -742,7 +766,7 @@ fn child_drained(mut tx: store.Tx, t: Tables, id: PlacesId) -> Result[(), Refuse
 }
 
 /// Withdraws a root's authority to create through one parameter, or through all
-/// of them. Live Places stay until someone removes them.
+/// of them as the root itself goes. Live Places stay until someone removes them.
 fn close_places(
     mut tx: store.Tx,
     t: Tables,
@@ -752,6 +776,11 @@ fn close_places(
 ) -> Result[u64, Refused] {
     let mut closed = 0u64
     for (id, found) in root_places(tx, t, root, generation)? {
+        let unheld = found.held == 0u64 && found.draining == 0u32
+        if !found.open && option.is_none(only) && unheld {
+            end_class(mut tx, t, id, found)?
+            continue
+        }
         if !found.open || (option.is_some(only) && only != Some(string.from(id.param))) {
             continue
         }
@@ -771,7 +800,11 @@ fn close_places(
         c.open = false
         c.pending = None
         c.retirement_revision = int.checked_add(c.retirement_revision, 1u64) ?=> |_| Busy(0u64)
-        settle_config(mut tx, t, id, take c)?
+        if option.is_none(only) && unheld {
+            end_class(mut tx, t, id, c)?
+        } else {
+            settle_config(mut tx, t, id, take c)?
+        }
         closed += 1u64
     }
     Ok(closed)
