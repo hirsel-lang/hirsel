@@ -1862,6 +1862,13 @@ Both refuse the options that measure, order or instrument the compile of an exec
 
 ### Workspace commands
 
+For a package in D, `hirsel check D`, `hirsel build D` and `hirsel test D` accept
+`--workspace-root DIR`. The [workspace search](packages.md#3-finding-the-workspace) includes
+DIR and stops there, both when choosing the lock and when reading the package. DIR must be D
+or a directory above it. For example, `hirsel test copy/site --workspace-root copy --frozen`
+can use a workspace in `copy` without reading a manifest above the copy. The option refuses
+`--workspace`, `--remote`, `--inputs` and `--recipe`.
+
 `hirsel check --workspace [DIR]`, `hirsel build --workspace [DIR]` and
 `hirsel test --all --workspace [DIR]` run the
 request across the workspace whose root manifest is in DIR, the

@@ -1104,10 +1104,10 @@ The toolchain ships a built-in `Global` route to `https://pkg.hirsel.ai` with th
 legal keys and the deployed quorum; today that is `Preview`, the single-operator signed-log
 wipeable preview (quorum 0). A user `Global` row replaces it, and longer user prefixes win over
 it. A `Witnessed` route requires two independent witness pins.
-`hirsel build --emit recipe --code-store DIR` keeps its executable recipe meaning. A tool that
-builds a private copy of a package adds `--workspace-root DIR`, so that the build
-[looks for a workspace](packages.md#3-finding-the-workspace) no higher than the copy. The option
-refuses `--workspace`, `--inputs`, `--recipe`, `--remote` and an App file.
+`hirsel build --emit recipe --code-store DIR` keeps its executable recipe meaning. When publishing
+a source tree, the host passes [`--workspace-root DIR`](cli.md#workspace-commands) to `build`,
+`check` and `test`. DIR is the root of the submitted tree, even when the package is a member
+below that root. None of the three commands looks for a workspace above the tree.
 Scopes, grants, proofs and the wire are specified in [the registry protocol](registry.md).
 
 ### Commands
