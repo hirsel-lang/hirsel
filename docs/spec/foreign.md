@@ -426,10 +426,13 @@ The Windows names are for System modules only. No archive has a Windows row:
 | `x86_64-pc-windows-msvc` | `user32` | `USER32.dll` | windows, messages, raw input, displays and the clipboard |
 | | `shcore` | `SHCORE.dll` | the DPI of a monitor |
 | | `vulkan` | `vulkan-1.dll` | the Vulkan loader's two `vkGet*ProcAddr` lookups |
+| | `ole32` | `ole32.dll` | audio endpoints and streams |
+| | `avrt` | `AVRT.dll` | the priority of an audio thread |
 
 The Windows base list is `KERNEL32.dll`. A graphics driver installs `vulkan-1.dll`, so the
 image never imports it. The session loads it from the system directory at `vkCreateInstance`,
-which fails without it, and the program runs on.
+which fails without it, and the program runs on. The session loads `AVRT.dll` the same way,
+and a stream runs at normal priority without it.
 
 A framework's library is `/System/Library/Frameworks/NAME.framework/Versions/V/NAME`, with
 the version letter its list records. The Darwin floor is the target's floor

@@ -51,7 +51,7 @@ in that slot. Other slots may still be in flight.
 Each kit carries both JSON files beside the maps in `toolchain/linux`,
 `toolchain/targets/aarch64-apple-darwin/system` and
 `toolchain/targets/x86_64-pc-windows-msvc/system`. The Windows directory also holds
-`session.o`, the window and Vulkan session every Windows program with System calls links.
+`session.o`, the window, Vulkan and WASAPI session every Windows program with System calls links.
 `tools/compiler-cycle` builds it from `runtime/hirsel-direct-shells/windows`. Each directory's
 `lists.sha256` binds both files into the existing foreign input identity.
 Run `python3 -B tools/native-toolchain/link_kit.py --check-system-abi` to
