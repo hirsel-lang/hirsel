@@ -72,7 +72,7 @@ Beneath requires O_RESOLVE_BENEATH and adds O_NOFOLLOW_ANY for links=0.
 It repeats an EINVAL up to 64 times, because macOS 26 returns it while a
 rename replaces a link on the path.
 Use validated NUL-terminated leaf names with a pinned directory for
-fclonefileat, mkdirat, readlinkat, symlinkat, unlinkat and exclusive
+fclonefileat, mkdirat, readlinkat, symlinkat, set_times, unlinkat and exclusive
 renameatx_np publication. Use a private 0700 directory, verify the clone
 and its permissions, and keep it through reap. Sync, fsync and fdatasync
 all issue F_FULLFSYNC. Flush the staged file before publication and the

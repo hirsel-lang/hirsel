@@ -887,6 +887,14 @@ Outcome: success.
   `host.executable_relative(d, mut out)` returns the byte length of the running executable's
   path below `d`. It appends the path only when the entire path fits in the spare capacity of
   `out`. The call waits and allocates no storage.
+  `host.set_times(d, path, access, modified)` updates a regular file through a writable
+  directory. A missing file gives `NotFound` and a final symlink is refused. Each
+  `FileTime` is `Leave` to preserve the value, `Now` for the kernel's current
+  time, or `Exact(ns)` for signed nanoseconds since the Unix epoch. `(Now, Now)`
+  lets a writer renew the file even when the writer does not own it. An explicit
+  timestamp or a change to just one time requires ownership or equivalent privilege.
+  The filesystem can round to its supported precision. Windows returns `Other(38)`
+  on a writable directory and `Denied` on a read-only one.
   `host.open_dir(d, p)` returns a `Dir` rooted at the existing directory `p`, with the same
   confinement ([CAP-7](capabilities.md#cap-7-attenuation)). It gives `Denied` when `p` names
   anything other than a directory, without following a final symbolic link.

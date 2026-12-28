@@ -2686,6 +2686,81 @@
     syscall
     finish rbx
 
+# Resolve the parent under the grant and inspect the leaf without following it.
+.macro existing_leaf denied, done
+    mov rbx, rsp
+    mov r8, rdx
+    parent_open 200, 208, \done
+    mov edi, eax
+    mov rsi, [rbp-208]
+    lea rdx, [rbp-192]
+    mov r10d, 0x100
+    mov eax, 262
+    syscall
+    test rax, rax
+    js \done
+    mov ecx, [rbp-168]
+    and ecx, 0xf000
+    cmp ecx, 0x8000
+    jne \denied
+.endm
+
+.section .text.dir_set_times,"ax"
+    keep rbx
+    push rbp
+    mov rbp, rsp
+    sub rsp, 4352
+    mov r9, rdi
+    mov QWORD PTR [rbp-200], -1
+    mov [rbp-216], rdx
+    mov rax, 0x100000000
+    and rax, r9
+    jnz .Ltimes_denied
+    beneath_path .Ltimes_denied, .Ltimes_long
+    existing_leaf .Ltimes_denied, .Ltimes_done
+    mov rsi, [rbp-216]
+    lea rdi, [rbp-64]
+    mov ecx, 1000000000
+.Ltimes_next:
+    mov rdx, [rsi]
+    cmp rdx, 2
+    je .Ltimes_exact
+    add rdx, 1073741822
+    xor eax, eax
+    jmp .Ltimes_put
+.Ltimes_exact:
+    mov rax, [rsi+8]
+    cqo
+    idiv rcx
+    test rdx, rdx
+    jns .Ltimes_put
+    sub rax, 1
+    add rdx, rcx
+.Ltimes_put:
+    mov [rdi], rax
+    mov [rdi+8], rdx
+    add rsi, 16
+    add rdi, 16
+    lea rax, [rbp-32]
+    cmp rdi, rax
+    jne .Ltimes_next
+    mov rdi, [rbp-200]
+    mov rsi, [rbp-208]
+    lea rdx, [rbp-64]
+    mov r10d, 0x100
+    mov eax, 280
+    syscall
+    jmp .Ltimes_done
+.Ltimes_long:
+    mov rax, -36
+    jmp .Ltimes_done
+.Ltimes_denied:
+    mov rax, -13
+.Ltimes_done:
+    parent_close 200
+    leave
+    finish rbx
+
 # dir_rename_file(dir, from, to) renames a regular file within a writable Dir, replacing a
 # regular file at the destination. Both parents open beneath the Dir; neither leaf is followed.
 .section .text.dir_rename_file,"ax"

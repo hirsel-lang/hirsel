@@ -156,6 +156,17 @@ static void lowered_operations(HirselCoreContext *ctx, word rw, word ro) {
     assert(hirsel_core_host_at(ctx,38,patch,1,&text,0).written == 2);
     closed(ctx,patch);
     holds("scope/from","cXYtents",8);
+    word times[] = {2, (word)-1, 2, 1234567890987654321ULL};
+    assert(io_err(hirsel_core_host_dir_entry(ctx,92,ro,&from,(void *)times,0).error, 2, 0));
+    assert(!hirsel_core_host_dir_entry(ctx,92,rw,&from,(void *)times,0).error.tag);
+    struct stat timed;
+    assert(!stat("scope/from",&timed) && timed.st_atim.tv_sec == -1 && timed.st_atim.tv_nsec == 999999999);
+    assert(timed.st_mtim.tv_sec == 1234567890 && timed.st_mtim.tv_nsec == 987654321);
+    times[0] = 0;
+    times[2] = 1;
+    assert(!hirsel_core_host_dir_entry(ctx,92,rw,&from,(void *)times,0).error.tag);
+    assert(!stat("scope/from",&timed) && timed.st_atim.tv_sec == -1 && timed.st_atim.tv_nsec == 999999999);
+    assert(timed.st_mtim.tv_sec > 1234567890);
     for (size_t i=0;i<sizeof entry + sizeof at;i++) {
         bool second = i >= sizeof entry;
         byte op = second ? at[i - sizeof entry] : entry[i];
@@ -183,6 +194,9 @@ static void lowered_operations(HirselCoreContext *ctx, word rw, word ro) {
             assert(io_err(hirsel_core_host_dir_entry(ctx,op,ro,&from,&to,0).error, 2, 0));
             r = hirsel_core_host_dir_entry(ctx,op,rw,&from,&to,0);
             assert(access("scope/from",F_OK) && !rename("scope/to","scope/from"));
+        } else if (!second && op == 92) {
+            // Checked above.
+            r.status = 0;
         } else if (!second && op == 82) {
             r = hirsel_core_host_dir_entry(ctx,op,file,NULL,NULL,0);
         } else if (!second && op == 81) {
