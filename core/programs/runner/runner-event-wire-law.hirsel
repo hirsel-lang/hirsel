@@ -1197,3 +1197,187 @@ fn event_session_parks_with_a_call_owed(
     event_session_parked_with_a_call(tasks, clock, random, sink, true)?
     event_session_parked_with_a_call(tasks, clock, random, sink, false)
 }
+
+/// When a cross-unit Join is refused synchronously because the Publisher inbox is full,
+/// `wire_owner_join` settles the join immediately. The row must still release every held
+/// read credit, emit each Overloaded `Ended` refusal, and become quiet once sent — both
+/// for a lone Subscribe and for pipelined Subscribes waiting in `deferred`.
+@test
+fn cross_pub_full_join_releases_credit_and_flushes_refusal(
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+) -> Result[(), String] waits {
+    let config = wire_defaults(1048576u64, std.http_origin.native_origin())
+    let (to, _events): (Sender[ServeInput], Receiver[ServeInput]) = channel.new(8u64)
+    let (out, writes): (Sender[FrontOut], Receiver[FrontOut]) = channel.new(16u64)
+    let (head, _heads): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(1u64)
+    let (
+        pub_client,
+        _pub_inbox,
+    ): (core.Client[CrossPubIn], Inbox[CrossPubIn]) = result.unwrap(conn.new(1u64, bytes 4096u64))
+    // Fill the 1-slot cross-unit Publisher inbox so every Join fails with Full.
+    result.unwrap(conn.try_send(pub_client, CrossPubLeft(0u64)))
+    let rounds = latest.new(arc.new(std.http.ReleaseRound(at: 0u64)))
+    let cross_pub: PublisherPost = CrossPubPost(
+        conn.client(pub_client),
+        latest.handle(rounds),
+        1u64,
+    )
+    let reg = result.unwrap(placed(subs_place, 1048576u64))
+    let mut service: WireSession[
+        (),
+    ] = wire_service_seed(random, no_wire(), head, clock, tasks, config, string.new())
+    wire_law_open(mut service, law_caller(1u64))
+    wire_know(mut service, reg, query_key(q1))
+    service.seat.reply_bounds = one_reply_bound(DEFAULT_REPLY_MAX)
+    let window = operator.call_window(operator.defaults())
+    let allocate = allocate_event_wire(take reg, config.n_service, 0u64, None)
+    let mut shared = result
+        .unwrap(wire_shared(
+        tasks,
+        config,
+        clock,
+        wire_connection_pool_bytes(config, window),
+        1u64,
+        window,
+        to,
+        wire_ops(),
+        take allocate,
+    ))
+    let (take upgraded, _peer, _) = event_law_dial(clock, config, 1u64, false)
+    let std.wsock.Upgraded(
+        source,
+        credential: take offered,
+        timers,
+        pending: take pending,
+        ..,
+    ) = take upgraded
+    let owner = WireOwner(
+        source,
+        credential: take offered,
+        timers,
+        pending: take pending,
+        service: box.new(take service),
+        publisher: take cross_pub,
+        config,
+        reclaim_ns: 0u64,
+        clock,
+        tasks,
+        managed: None,
+        port: front_row_port(1u64, out, 0u64),
+        to: row_port(1u64, to),
+        read_window: SESSION_OUTPUT_C,
+    )
+    let mut row = result.unwrap(wire_row_open(take owner, 1u64, false, mut shared))
+    row.work.state.retained.cross_unit = true
+    row.work.state.opening.hello_deadline = None
+    row.transport.phase = TransportOpen
+    row.turn.opening.hello_at = None
+    row.turn.opening.lease = None
+    // First test a lone Subscribe with read_have == 0 and empty deferred queue.
+    row.transport.read_have = 0u64
+    row.transport.read_lent = 0u64
+    let at = host.mono_ns(clock)
+    deque.push_back(
+        mut row.turn.intake.mail,
+        wire_event(Input(Subscribe(0u32, 0u32, no_arg(), None, None, None), at, deque.new(), None)),
+    )
+    let mut effects: Deque[ServeInput] = deque.new()
+    let Waiting = wire_row_run(mut row, mut shared, mut effects) else {
+        return Error("wire_row_run did not settle after lone full cross-unit join")
+    }
+    if row.turn.deferred.held_credit != 0u64
+        || row.transport.read_have != 1u64
+        || row.transport.read_lent != 1u64 {
+        return Error("lone full cross-unit join did not restore its held read credit")
+    }
+    let mut lone_units = 0u64
+    let mut lone_credits = 0u64
+    while let Ok(raw) = channel.try_receive(writes) {
+        if let Unit(1u64, _, _) = raw {
+            lone_units += 1u64
+        } else if let Credit(1u64, n) = raw {
+            lone_credits += n
+        }
+    }
+    if lone_units != 1u64 || lone_credits != 1u64 {
+        return Error(
+            "lone full cross-unit join emitted units=\(lone_units) credits=\(lone_credits)",
+        )
+    }
+    deque.push_back(mut row.turn.intake.mail, wire_event(Sent))
+    let Waiting = wire_row_run(mut row, mut shared, mut effects) else {
+        return Error("wire_row_run did not settle after lone Sent")
+    }
+    if !row_is_quiet(row) {
+        return Error("wire row did not become quiet after lone full-join refusal")
+    }
+    // Next exhaust read credits as if Front delivered 3 pipelined Subscribe frames.
+    row.transport.read_have = 0u64
+    row.transport.read_lent = 0u64
+    for sub in 1u32 .. 4u32 {
+        deque.push_back(
+            mut row.turn.intake.mail,
+            wire_event(Input(
+                Subscribe(sub, 0u32, no_arg(), None, None, None),
+                at,
+                deque.new(),
+                None,
+            )),
+        )
+    }
+    let Waiting = wire_row_run(mut row, mut shared, mut effects) else {
+        return Error("wire_row_run did not settle after full cross-unit joins")
+    }
+    if row.turn.deferred.held_credit != 0u64 {
+        return Error("held read credit stayed stuck at \(row.turn.deferred.held_credit)")
+    }
+    if row.transport.read_have != 3u64 || row.transport.read_lent != 3u64 {
+        return Error(
+            "expected 3 read credits restored and lent, got have=\(row.transport.read_have) lent=\(row.transport.read_lent)",
+        )
+    }
+    let mut units = 0u64
+    let mut credits = 0u64
+    for _ in 0u64 .. 3u64 {
+        while let Ok(raw) = channel.try_receive(writes) {
+            if let Unit(1u64, _, _) = raw {
+                units += 1u64
+            } else if let Credit(1u64, n) = raw {
+                credits += n
+            }
+        }
+        if units < 3u64 {
+            deque.push_back(mut row.turn.intake.mail, wire_event(Sent))
+            let Waiting = wire_row_run(mut row, mut shared, mut effects) else {
+                return Error("wire_row_run did not settle while flushing Overloaded Ended")
+            }
+        }
+    }
+    while let Ok(raw) = channel.try_receive(writes) {
+        if let Unit(1u64, _, _) = raw {
+            units += 1u64
+        } else if let Credit(1u64, n) = raw {
+            credits += n
+        }
+    }
+    // Deliver final Sent for the 3rd Unit so write returns to WriteOpen.
+    deque.push_back(mut row.turn.intake.mail, wire_event(Sent))
+    let Waiting = wire_row_run(mut row, mut shared, mut effects) else {
+        return Error("wire_row_run did not settle after final Sent")
+    }
+    if units != 3u64 {
+        return Error("expected 3 Overloaded Ended frames, got \(units)")
+    }
+    if credits != 3u64 {
+        return Error("expected 3 Front read credits granted, got \(credits)")
+    }
+    if !row_is_quiet(row) {
+        return Error("wire row did not become quiet after flushing full-join refusals")
+    }
+    let _ = wire_row_end(take row, shared.ops.finish)
+    let WireShared(relay: take relay, ..) = take shared
+    let _ = task.cancel_join(take relay)
+    Ok(())
+}
