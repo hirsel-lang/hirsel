@@ -5,7 +5,7 @@ this checkout with the shared kit and the frozen package store.
 
 ```sh
 HIRSEL=/path/to/hirsel-self-host/hirsel
-WORKSPACE=/path/to/workspace
+WORKSPACE=/workspace
 PERF_SITE=/path/to/hirsel-perf-site
 INSTALL=/path/to/hirsel-perf-native
 STAGE=/path/to/staged-hirsel-perf-native
@@ -27,7 +27,7 @@ not admit fails before the service sees it.
 
 ```sh
 (cd "$STAGE" && bin/hirsel-perf "$POLICY" mine \
-  --workloads public_crypto,audio_pcm --out /path/to/scratch/mine)
+  --workloads public_crypto,audio_pcm --out "$WORKSPACE/notes/scratch/mine")
 ```
 
 When that exits 0 and `systemctl --user is-active hirsel-perf-mine.service`
@@ -56,8 +56,11 @@ is `cold` when no workload lit it and none was lost.
 program by Hirsel, `rustc` and `cc`. Each builds it five times, one job at a time on one
 core, and Hirsel starts each build from an empty cache of its own.
 
-The miner reads the portfolio under its first `--dir` grant, so a checkout elsewhere needs
-its `tools/perf/mine` copied to `$WORKSPACE/tools/perf/mine` when the portfolio changes.
+For an absolute `--out`, grant its first path component as the first `--dir`.
+For example, `/workspace/notes/hirsel-perf-snapshots/mine` requires `/workspace`.
+The miner creates `notes/…` under that grant and passes the absolute path to
+`tar`. A deeper grant puts the stage in the wrong directory. `--plan` skips staging.
+Copy `tools/perf/mine` to `$WORKSPACE/tools/perf/mine` when the portfolio changes.
 
 An `entry` of `hirsel-public-benchmarks/<suite>/workload.json` names a portable workload kept in
 the `hirsel-public-benchmarks` repository beside this one. The miner stages those suites from
