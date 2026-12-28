@@ -9,7 +9,7 @@ typedef struct { int active, head, size, queue[MAX_CALLERS]; } Window;
 static Window window[MAX_TARGETS];
 static Slot caller[MAX_CALLERS], target[MAX_TARGETS];
 static u64 latency[MAX_CALLERS * CALLS], *plan, image[4];
-static int callers, targets, counter;
+static int callers, targets, counter, image_fd = -1;
 static u64 serial, refused, digest;
 
 static void send_bytes(int fd, const void *buf, size_t n) {
@@ -56,7 +56,7 @@ static void launch(Pool *pool, Slot *s) {
         "--hirsel-n-place=1048576\0--hirsel-activation=1\0HIRSEL_CONTROL_FD=4\0HIRSEL_PLACES=8:1";
     int pair[4][2];
     for (int i = 0; i < 4; i++) CHECK(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair[i]));
-    int fds[] = {pair[0][1], pair[1][1], open(".", O_DIRECTORY | O_CLOEXEC), pair[2][1], pair[3][1]};
+    int fds[] = {pair[0][1], pair[1][1], open(".", O_DIRECTORY | O_CLOEXEC), pair[2][1], image_fd, pair[3][1]};
     u64 order[] = {++pool->slots, 0, plan[1], sizeof words, 5 | (2ull << 32), 1, 0};
     struct iovec part = {order, sizeof order};
     union { struct cmsghdr align; char data[CMSG_SPACE(sizeof fds)]; } control = {0};
@@ -68,7 +68,7 @@ static void launch(Pool *pool, Slot *s) {
     c->cmsg_len = CMSG_LEN(sizeof fds);
     memcpy(CMSG_DATA(c), fds, sizeof fds);
     CHECK(sendmsg(pool->fd, &msg, MSG_NOSIGNAL) == sizeof order);
-    for (int i = 0; i < 5; i++) close(fds[i]);
+    for (int i = 0; i < 6; i++) if (i != 4) close(fds[i]);
     int fd = pair[0][0];
     send_bytes(fd, plan + 2, plan[1]);
     send_bytes(fd, image, sizeof image);
@@ -233,6 +233,11 @@ int main(int argc, char **argv) {
     fd = open("image", O_RDONLY | O_CLOEXEC);
     CHECK(read(fd, image, sizeof image) == sizeof image);
     close(fd);
+    char img_path[128] = "objects/images/";
+    const unsigned char *img_bytes = (const unsigned char *)image;
+    for (int i = 0; i < 32; i++) sprintf(img_path + 15 + i * 2, "%02x", img_bytes[i]);
+    image_fd = open(img_path, O_RDONLY | O_CLOEXEC);
+    CHECK(image_fd >= 0);
     struct perf_event_attr a = {.type = PERF_TYPE_HARDWARE, .size = sizeof a,
         .config = PERF_COUNT_HW_INSTRUCTIONS, .exclude_kernel = 1, .exclude_hv = 1, .inherit = 1};
     counter = syscall(SYS_perf_event_open, &a, 0, -1, -1, PERF_FLAG_FD_CLOEXEC);

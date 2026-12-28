@@ -172,7 +172,7 @@ END {
     print "@private_kernel"
     print "pub fn hirsel_core_pack_plan_kept(plan: u64) -> u64 noalloc { let h = rt.borrow(PlanHead, plan); plan_kept_size(bytes[PlanHead], h.grants, h.bindings, h.imports, h.fixups) }"
     print "@private_kernel"
-    print "pub fn hirsel_core_pack_plan_fits(head: u64, n: u64, slots: u64) -> bool noalloc { let h = rt.borrow(PlanHead, head); plan_fits(n, bytes[PlanHead], h.grants, h.bindings, h.imports, h.fixups, h.text, h.data, slots) }"
+    print "pub fn hirsel_core_pack_plan_fits(head: u64, n: u64, slots: u64, inline_text: bool) -> bool noalloc { let h = rt.borrow(PlanHead, head); plan_fits(n, bytes[PlanHead], h.grants, h.bindings, h.imports, h.fixups, h.text, h.data, slots, inline_text) }"
     print "const pack_rows: Inline[u64, " n "] = ["
     for (i = 0; i < n; i++) print rows[i] ","
     print "]\n@private_kernel\npub fn hirsel_core_pack_rows() -> u64 noalloc { rt.global(pack_rows) }"

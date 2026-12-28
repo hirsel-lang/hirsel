@@ -50,7 +50,7 @@ reaches that the host image does not already hold, laid out and resolved as far 
 be without knowing a load address. It is a cache artifact. It can always be rebuilt from
 the release's CoreIR, and it is never an interchange format.
 
-The format revision is 3, the last byte of `magic`. A writer emits revision 3 and a reader
+The format revision is 4, the last byte of `magic`. A writer emits revision 4 and a reader
 refuses every other revision. The `v2` in digest domains such as `hirsel.mod.v2` and
 `hirsel.mod-key.v2` is part of a fixed label, not the format revision.
 
@@ -66,7 +66,7 @@ two modules share.
 
 | offset | bytes | field | meaning |
 |---:|---:|---|---|
-| 0 | 8 | `magic` | `HIRMOD` `00` `03` |
+| 0 | 8 | `magic` | `HIRMOD` `00` `04` |
 | 8 | 4 | `target` | index of the target in the toolchain's target list |
 | 12 | 1 | `backend` | `0` Cranelift, `1` LLVM, `2` direct |
 | 13 | 1 | `density` | `0` edit, `1` packed: how the linker sized cell tables and section capacities |
@@ -149,7 +149,12 @@ host compares tables to find the bytes two modules share.
 
 ### Sections
 
-Packed, sections follow the block table immediately with no gaps other than zero padding to 8
+Packed, `text` starts at the target's text alignment after the block table (4 KiB on
+x86-64 Linux, 64 KiB on ARM64 Linux, 16 KiB on ARM64 Darwin/iOS) with zero padding in
+the gap before `text`; its stored bytes are pre-relocated against base `0` with `data`
+starting at its target-aligned padded length, and its tail up to that padded length is
+filled with architecture trap instructions (`0xcc` on x86-64, `0xd4200000` little-endian
+on ARM64). Every later section follows with no gaps other than zero padding to 8
 bytes, and partitions of `text_fixups`, `data_fixups`, `spans` and `names` follow one another
 in partition order. At edit density, the gap between the block table and `text` is zero padded
 so `text` starts at the power of two at least twice the end of the block table, and every
@@ -179,7 +184,7 @@ Every gap, empty slot and tail byte must be zero, and the last section ends the 
 | 8 | `cfi` | no | call frame information for final text offsets (PACK-9) |
 | 9 | `sites` | no | the release's source position table |
 
-Loaded data is read-only once published. Revision 3 has no writable data: a build that
+Loaded data is read-only once published. Revision 4 has no writable data: a build that
 needs it (coverage counters) is not loadable and the `Compiler` refuses it as `Unsupported`.
 
 **Layout.** The linker places every code section and data object as a cell keyed by its

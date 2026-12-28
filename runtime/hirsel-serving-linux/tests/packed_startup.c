@@ -137,7 +137,14 @@ int main(int argc, char **argv) {
 
     int channel[2], life[2], front[2];
     int scratch = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    char image_path[128];
+    int image_path_len = snprintf(image_path, sizeof image_path, "objects/images/%s", argv[3]);
+    if (image_path_len <= 0 || (size_t)image_path_len >= sizeof image_path) {
+        die("image path overflow");
+    }
+    int image_fd = open(image_path, O_RDONLY | O_CLOEXEC);
     if (scratch < 0
+        || image_fd < 0
         || socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, channel) != 0
         || socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, life) != 0
         || socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, front) != 0) {
@@ -147,7 +154,7 @@ int main(int argc, char **argv) {
     set_timeouts(life[0]);
     set_timeouts(front[0]);
 
-    const int fds[] = {channel[1], life[1], scratch, front[1]};
+    const int fds[] = {channel[1], life[1], scratch, front[1], image_fd};
     uint64_t order[7] = {
         68,
         0,
@@ -180,6 +187,7 @@ int main(int argc, char **argv) {
     close(life[1]);
     close(front[1]);
     close(scratch);
+    close(image_fd);
 
     if (send_all(channel[0], file + 16, (size_t)plan_size) != 0
         || send_all(channel[0], image, sizeof image) != 0

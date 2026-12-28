@@ -109,18 +109,20 @@ def run(mode, plan):
         else:
             assert struct.unpack_from("<QQ", plan) == (1048576, len(plan)-16)
             plan = plan[16:]
-            assert struct.unpack_from("<Q", plan, 16)[0] == 2 and plan[144:146] == bytes([2, 18])
+            assert struct.unpack_from("<Q", plan, 24)[0] == 2 and plan[208:210] == bytes([2, 18])
             pool, worker = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
             pid = spawn("../../pack-worker", [], {}, [(worker, 3)])
             worker.close()
             channel, slot = socket.socketpair()
             scratch = os.open(".", os.O_DIRECTORY)
-            fds = array.array("i", [slot.fileno(), control.fileno(), scratch, front.fileno(), places.fileno()])
+            image_fd = os.open(base / store / "images" / image, os.O_RDONLY)
+            fds = array.array("i", [slot.fileno(), control.fileno(), scratch, front.fileno(), image_fd, places.fileno()])
             words = ["caller", *args, *(k+"="+v for k, v in env.items())]
             raw = b"".join(w.encode()+b"\0" for w in words)
             counts = len(args) + 1 + (len(env) << 32)
             msg = struct.pack("<7Q", 1, 0, len(plan), len(raw), counts, 1, 0)
             pool.sendmsg([msg], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, fds)])
+            os.close(image_fd)
             os.close(scratch)
             slot.close()
             places.close()

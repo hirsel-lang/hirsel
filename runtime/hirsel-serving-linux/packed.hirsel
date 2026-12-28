@@ -1,3 +1,48 @@
+@private_kernel
+fn pool_check_bad_start() -> u64 noalloc {
+    1
+}
+
+@private_kernel
+fn pool_check_checker_open() -> u64 noalloc {
+    2
+}
+
+@private_kernel
+fn pool_check_checker_start() -> u64 noalloc {
+    3
+}
+
+@private_kernel
+fn pool_check_checker_timeout() -> u64 noalloc {
+    4
+}
+
+@private_kernel
+fn pool_check_no_resources() -> u64 noalloc {
+    5
+}
+
+@private_kernel
+fn pool_check_worker_start() -> u64 noalloc {
+    6
+}
+
+@private_kernel
+fn pool_check_worker_load() -> u64 noalloc {
+    7
+}
+
+@private_kernel
+fn pool_check_image_open() -> u64 noalloc {
+    18
+}
+
+@private_kernel
+fn pool_check_image_changed() -> u64 noalloc {
+    19
+}
+
 const pack_check: Inline[u64, 2] = [0x6568632d6b636170, 0x6b63]
 
 const pack_worker: Inline[u64, 2] = [0x726f772d6b636170, 0x72656b]
@@ -56,9 +101,35 @@ fn check_finished(child: u64, limit: u64, wait: u64, spent: u64) -> bool noalloc
 }
 
 @private_kernel
-fn packed_check_status(accepted: bool, load: bool) -> u64 noalloc {
+fn retire_probe(child: u64, root: u64, exit_status: u64) -> bool noalloc {
+    let pidfd = rt.u64(rt.borrow(ServingChild, child).pidfd)
+    let status = rt.stack_alloc(bytes[ServingSignal], 8)
+    let mut ok = true
+    rt.store64(exit_status, 0 - 1)
+    if !wait_event(pidfd, 1, 3000) {
+        let killed = child_signal(child, 9)
+        ok = false
+    }
+    ok = child_group_stop(child, root) && ok
+    let rc = child_reap(child, status, 1)
+    let exited = ok
+        && rc == 0
+        && rt.u64(rt.borrow(ServingSignal, status).pid) == rt.borrow(ServingChild, child).pid
+        && rt.u64(rt.borrow(ServingSignal, status).code) == 1
+    if exited {
+        rt.store64(exit_status, rt.u64(rt.borrow(ServingSignal, status).status))
+    }
+    ok = exited && rt.u64(rt.borrow(ServingSignal, status).status) == 0
+    close_fd(pidfd)
+    child_group_end(child, root, ok)
+}
+
+@private_kernel
+fn packed_check_status(accepted: bool, exit_status: u64, load: bool) -> u64 noalloc {
     if accepted {
         0
+    } else if load && exit_status == 2 {
+        3
     } else if load {
         11
     } else {
@@ -102,9 +173,9 @@ fn packed_check(s: u64, record: u64, out: u64, load: bool) -> u64 noalloc {
     rt.store16(leaf + bytes[Inline[u64, 2]], 103)
     let image = packed_image(rt.global(pack_check))
     let fd = os_private_file(rt.global(pack_check))
-    let mut code = pool_refused(2, 0)
+    let mut code = pool_refused(pool_check_checker_open(), 0)
     if !bad(image) && !bad(fd) {
-        code = pool_refused(3, 0)
+        code = pool_refused(pool_check_checker_start(), 0)
         hex_text(names, record + rt.offset_of(AssemblyRecord, recipe), 32)
         hex_text(
             names + rt.offset_of(PackedNames, image),
@@ -143,13 +214,18 @@ fn packed_check(s: u64, record: u64, out: u64, load: bool) -> u64 noalloc {
             table,
         ) {
             let spent = rt.stack_alloc(8, 8)
+            let exit_status = rt.stack_alloc(8, 8)
             if check_finished(child, 5000, 30000, spent) {
-                let clean = retire(child, root, true)
-                code = packed_check_status(clean && seal_plan(fd, out, load), load)
+                let clean = retire_probe(child, root, exit_status)
+                code = packed_check_status(
+                    clean && seal_plan(fd, out, load),
+                    rt.load64(exit_status),
+                    load,
+                )
             } else {
                 let killed = child_signal(child, 9)
                 let clean = retire(child, root, true)
-                code = pool_refused(4, rt.load64(spent))
+                code = pool_refused(pool_check_checker_timeout(), rt.load64(spent))
             }
         }
     }
@@ -170,7 +246,7 @@ fn seal_plan(fd: u64, out: u64, load: bool) -> bool noalloc {
         && plan.allowance != 0
         && (
             if load {
-                plan.size >= 160 && plan.size <= 0x20000000
+                plan.size >= 208 && plan.size <= 0x20000000
             } else {
                 plan.size == 0
             }
@@ -355,6 +431,10 @@ fn end_pool(s: u64, node: u64, report: bool) -> bool noalloc {
     if cached.fd != 0 {
         close_fd(cached.fd)
     }
+    let image_fd = rt.borrow(PackedPool, pool).image_fd
+    if image_fd != 0 {
+        close_fd(image_fd)
+    }
     let worker = rt.borrow(PackedPool, pool)
     let size = bytes[PackedPool] + worker.key_size + worker.limit_size
     let freed = os_unmap(pool, size)
@@ -416,9 +496,9 @@ fn find_pool(s: u64, key: u64) -> u64 noalloc {
     found
 }
 
-// Answer a pool's memory limit and its use. A worker reads the whole image of each start before it
-// shares the code, one start at a time, so the use includes one more image. The limit is 0 for a
-// pool that does not run, and all ones for one that has no limit here.
+// Answer a pool's memory limit and its use. On Linux the worker maps code straight from the
+// image file, so `plan.size` holds only the plan metadata and data section read for one start.
+// The limit is 0 for a pool that does not run, and all ones for one that has no limit here.
 @private_kernel
 fn pool_measure(s: u64, op: u64, body: u64, n: u64) -> bool noalloc {
     if length(body) + 1 != n {
@@ -474,14 +554,14 @@ fn new_pool(s: u64, key: u64, limit: u64, refusal: u64) -> u64 noalloc {
     let n = length(key)
     let m = length(limit)
     let mut found = 0
-    rt.store64(refusal, pool_refused(5, 0))
+    rt.store64(refusal, pool_refused(pool_check_no_resources(), 0))
     if grow_nodes(s) {
         let image = packed_image(rt.global(pack_worker))
         let pair = rt.stack_alloc(bytes[ServingPair], 8)
         let table = rt.stack_alloc(bytes[ServingDescriptors], 8)
         let args = [rt.global(pack_worker), 0]
         if bad(image) {
-            rt.store64(refusal, pool_refused(6, 2))
+            rt.store64(refusal, pool_refused(pool_check_worker_start(), 2))
         }
         if !bad(image) && os_message_pair(pair) == 0 {
             let pool = mapped(bytes[PackedPool] + n + m)
@@ -490,6 +570,7 @@ fn new_pool(s: u64, key: u64, limit: u64, refusal: u64) -> u64 noalloc {
                 worker.channel = rt.u64(rt.borrow(ServingPair, pair).first)
                 worker.key_size = n
                 worker.limit_size = m
+                worker.image_fd = 0
                 rt.copy(pool + bytes[PackedPool], key, n)
                 rt.copy(pool + bytes[PackedPool] + n, limit, m)
                 rt.zero(table, bytes[ServingDescriptors])
@@ -518,7 +599,7 @@ fn new_pool(s: u64, key: u64, limit: u64, refusal: u64) -> u64 noalloc {
                     if err == no_memory_limit() {
                         start_code(err)
                     } else {
-                        pool_refused(6, err)
+                        pool_refused(pool_check_worker_start(), err)
                     },
                 )
                 if session.count != before {
@@ -566,25 +647,108 @@ fn packed_start(
     let key = find(assets, 0) + 1
     let args = find(key, 0) + 1
     let block = rt.stack_alloc(bytes[CheckedPlan], 8)
+    rt.zero(block, bytes[CheckedPlan])
     let identity = record + rt.offset_of(AssemblyRecord, identity)
     let image = record + rt.offset_of(AssemblyRecord, image)
     let refused = quarantine_check(s, image)
+    let image_name = rt.stack_alloc(72, 8)
+    let held_stat = rt.stack_alloc(bytes[ServingStat], 8)
     let mut node = join_pool(s, key, limit)
     let existing = if node == 0 {
         0
     } else {
         node_pool(node)
     }
-    let cached = existing != 0 && equal(existing + rt.offset_of(PackedPool, identity), identity, 64)
+    let need_image = os_worker_image_fd()
+    let cached = existing != 0
+        && equal(existing + rt.offset_of(PackedPool, identity), identity, 64)
+        && (!need_image || rt.borrow(PackedPool, existing).image_fd != 0)
+    let mut image_fd = 0 - 1
+    let mut keep_image = false
     let mut code = if key == args - 1 || (counts & 0xffffffff) == 0 {
-        pool_refused(1, 0)
+        pool_refused(pool_check_bad_start(), 0)
     } else if refused != 0 {
         refused
     } else if cached {
         rt.copy(block, existing + rt.offset_of(PackedPool, plan), bytes[CheckedPlan])
-        0
-    } else {
+        if need_image {
+            image_fd = os_duplicate(rt.borrow(PackedPool, existing).image_fd, 3)
+            if bad(image_fd) {
+                pool_refused(pool_check_no_resources(), 0)
+            } else {
+                0
+            }
+        } else {
+            0
+        }
+    } else if !need_image {
         packed_check(s, record, block, true)
+    } else {
+        let dir = rt.borrow(ServingSession, s).dir
+        hex_text(image_name, record + rt.offset_of(AssemblyRecord, image), 32)
+        let mut attempt = 0
+        let mut trying = true
+        let mut result = 0
+        while attempt < 2 && trying {
+            image_fd = object_fd(dir, rt.global(image_dir), image_name)
+            if bad(image_fd) {
+                result = pool_refused(pool_check_image_open(), rt.sys_errno(image_fd))
+                trying = false
+            } else {
+                let st_rc = os_stat(image_fd, held_stat)
+                if st_rc != 0 {
+                    close_fd(image_fd)
+                    image_fd = 0 - 1
+                    result = pool_refused(pool_check_image_open(), rt.sys_errno(st_rc))
+                    trying = false
+                } else {
+                    result = packed_check(s, record, block, true)
+                    if result == 0 {
+                        if object_same_file(dir, rt.global(image_dir), image_name, held_stat) {
+                            trying = false
+                        } else {
+                            close_fd(image_fd)
+                            image_fd = 0 - 1
+                            let plan_fd = rt.borrow(CheckedPlan, block).fd
+                            if plan_fd != 0 {
+                                close_fd(plan_fd)
+                                let plan_mut = rt.borrow_mut(CheckedPlan, block)
+                                plan_mut.fd = 0
+                            }
+                            if attempt == 0 {
+                                attempt = 1
+                            } else {
+                                result = pool_refused(pool_check_image_changed(), 0)
+                                trying = false
+                            }
+                        }
+                    } else if result == 3 {
+                        let same = object_same_file(
+                            dir,
+                            rt.global(image_dir),
+                            image_name,
+                            held_stat,
+                        )
+                        close_fd(image_fd)
+                        image_fd = 0 - 1
+                        if same {
+                            let removed = object_remove(dir, rt.global(image_dir), image_name)
+                            trying = false
+                        } else if attempt == 0 {
+                            attempt = 1
+                        } else {
+                            result = pool_refused(pool_check_image_changed(), 0)
+                            trying = false
+                        }
+                    } else {
+                        close_fd(image_fd)
+                        image_fd = 0 - 1
+                        trying = false
+                    }
+                }
+            }
+        }
+        result
     }
     if code == 0 {
         let slot = mapped(bytes[PackedSlot])
@@ -593,7 +757,7 @@ fn packed_start(
         let buf = rt.stack_alloc(bytes[ServingMessage], 8)
         let checked = rt.borrow(CheckedPlan, block)
         let size = checked.size
-        code = pool_refused(5, 0)
+        code = pool_refused(pool_check_no_resources(), 0)
         if !bad(slot) && os_stream_pair(front) == 0 {
             if os_stream_pair(transport) == 0 {
                 if node == 0 {
@@ -602,7 +766,7 @@ fn packed_start(
                     code = rt.load64(refusal)
                 }
                 if node != 0 {
-                    code = pool_refused(7, 0)
+                    code = pool_refused(pool_check_worker_load(), 0)
                     let pool = node_pool(node)
                     let flags = (
                         if places != 0 {
@@ -637,9 +801,13 @@ fn packed_start(
                     rt.store32(fds + bytes[u32] * 2, cwd)
                     rt.store32(fds + bytes[u32] * 3, rt.u64(rt.borrow(ServingPair, front).second))
                     let mut count = 4
-                    if places != 0 {
-                        rt.store32(fds + bytes[u32] * 4, places)
+                    if need_image {
+                        rt.store32(fds + bytes[u32] * 4, image_fd)
                         count = 5
+                    }
+                    if places != 0 {
+                        rt.store32(fds + count * 4, places)
+                        count = count + 1
                     }
                     if tree != 0 {
                         rt.store32(fds + count * 4, tree)
@@ -683,9 +851,8 @@ fn packed_start(
                         && (seat_len == 0 || send_all(channel, seat, seat_len))
                         && receive_all(channel, ack, 8) {
                         code = rt.load64(ack)
-                        // The factory may run only after both sides agree on this slot.
                         if code == 0 && !send_all(channel, ack, 8) {
-                            code = pool_refused(7, 0)
+                            code = pool_refused(pool_check_worker_load(), 0)
                         }
                         if code == 0 {
                             rt.store64(
@@ -709,6 +876,14 @@ fn packed_start(
                                 }
                                 rt.copy(held, block, bytes[CheckedPlan])
                                 rt.copy(pool + rt.offset_of(PackedPool, identity), identity, 64)
+                                if need_image {
+                                    let old_image = worker.image_fd
+                                    if old_image != 0 {
+                                        close_fd(old_image)
+                                    }
+                                    worker.image_fd = image_fd
+                                    keep_image = true
+                                }
                             }
                         }
                     }
@@ -731,9 +906,12 @@ fn packed_start(
         if code != 0 && !bad(slot) {
             let freed = os_unmap(slot, bytes[PackedSlot])
         }
-        if code != 0 && !cached {
+        if code != 0 && !cached && checked.fd != 0 {
             close_fd(checked.fd)
         }
+    }
+    if !keep_image && !bad(image_fd) {
+        close_fd(image_fd)
     }
     code
 }

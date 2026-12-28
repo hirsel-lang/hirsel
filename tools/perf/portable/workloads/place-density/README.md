@@ -80,8 +80,9 @@ before the next
 admission would exceed the limit. The calculation uses memory.current less
 active_file and inactive_file, one additional checked launch image and the
 child's 1 MiB allowance. The image length comes from the launcher's pack-check
-descriptor. The first two words give the allowance and image size. The version
-1 plan header separates shared text from private data and the retained plan.
+descriptor. The first two words give the allowance and plan size. The version
+2 plan header records the shared text length mapped from the image file
+separately from the private data and retained plan carried in the descriptor.
 `regions.txt` groups the largest active worker's mappings by backing, mode and
 size. Its per-mapping PSS figures lose more precision to rounding than the
 rollup used for the fits. The independent 4 GiB class supplies

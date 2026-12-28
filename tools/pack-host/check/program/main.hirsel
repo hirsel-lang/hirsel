@@ -273,32 +273,39 @@ fn descriptor(m: mod.mod_format.Image, text: u32) -> Result[u64, String] {
     Error("missing registration accessor")
 }
 
-fn load(root: Dir, hash: Digest, serving: Serving, mask: u64) -> Result[Bytes, String] waits {
+type CheckFailure = CorruptImage(String) | Other(String)
+
+fn load(root: Dir, hash: Digest, serving: Serving, mask: u64) -> Result[Bytes, CheckFailure] waits {
     let launch = view serving.launch
-    let raw = read(root, "images", hash, 268435456)?
-    let m = mod.mod_format.read_checked(raw, hash)?
+    let raw = read(root, "images", hash, 268435456) ?=> |e| Other(e)
+    if list.starts_with(raw, b"HIRMOD\0\x03") {
+        return Error(CorruptImage("packed image uses retired format v3; deploy the App again"))
+    }
+    let m = mod.mod_format.read_checked(raw, hash) ?=> |e| CorruptImage(e)
     let mac = target.os == Macos
+    let arm64 = target.arch == Aarch64
     let (machine, triple) = if mac {
         (mod.mod_format.Aarch64Darwin, "aarch64-apple-darwin")
-    } else if target.arch == Aarch64 {
+    } else if arm64 {
         (mod.mod_format.Aarch64Linux, "aarch64-unknown-linux-gnu")
     } else {
         (mod.mod_format.X86_64Linux, "x86_64-unknown-linux-gnu")
     }
+    let max_text_align = mod.mod_format.text_align(machine)
     if m.header.target != machine
         || launch.target != triple
         || !mod.mod_format.is_packed(m.header.codegen)
         || m.header.coreir != serving.root
         || m.header.policy != 0
         || m.header.abi != mod.mod_format.abi()
-        || mod.mod_format.align_bytes(m.header.text_align) > 4096
+        || int.widen(mod.mod_format.align_bytes(m.header.text_align)) > max_text_align
         || mod.mod_format.align_bytes(m.header.data_align) > 4096 {
-        return Error("wrong serving module ABI")
+        return Error(Other("wrong serving module ABI"))
     }
-    mod.native_host.check_imports(m.imports, mask)?
-    served(m.imports)?
-    let Some((table, _)) = mod.mod_format.bindings(m)? else {
-        return Error("no activation table")
+    mod.native_host.check_imports(m.imports, mask) ?=> |e| Other(e)
+    served(m.imports) ?=> |e| Other(e)
+    let Some((table, _)) = mod.mod_format.bindings(m) ?=> |e| Other(e) else {
+        return Error(Other("no activation table"))
     }
     let mut activate: Option[u32] = None
     for span in m.spans {
@@ -311,35 +318,43 @@ fn load(root: Dir, hash: Digest, serving: Serving, mask: u64) -> Result[Bytes, S
     for e in m.entries {
         if e.role == mod.mod_format.ServingFactory {
             factory = Some(e.text)
-            let d = mod.mod_format.descriptor(m, e)?
+            let d = mod.mod_format.descriptor(m, e) ?=> |e| Other(e)
             if d.name != serving.factory || d.revision != Some(serving.revision) {
-                return Error("assembly factory does not match recipe")
+                return Error(Other("assembly factory does not match recipe"))
             }
         } else if e.role == mod.mod_format.Prepare {
             prepare = Some(e.text)
             let pin = view serving.prepare
-            let d = mod.mod_format.descriptor(m, e)?
+            let d = mod.mod_format.descriptor(m, e) ?=> |e| Other(e)
             if e.identity != pin.member
                 || e.signature != pin.signature
                 || e.waits != pin.waits
                 || d.name != pin.name
                 || d.revision != Some(pin.revision) {
-                return Error("assembly Prepare does not match recipe")
+                return Error(Other("assembly Prepare does not match recipe"))
             }
         }
     }
     let Some(start) = factory else {
-        return Error("missing serving factory")
+        return Error(Other("missing serving factory"))
     }
     let Some(preparing) = prepare else {
-        return Error("missing root Prepare")
+        return Error(Other("missing root Prepare"))
     }
     let Some(bind) = activate else {
-        return Error("missing activation")
+        return Error(Other("missing activation"))
     }
     let text = list.len(m.text)
     let data = list.len(m.data)
-    let offset = data_offset(text, mac)
+    let offset = data_offset(text, mac, arm64)
+    let (
+        text_file_offset,
+        text_len,
+        text_padded,
+    ) = mod.mod_format.text_layout(raw) ?=> |e| CorruptImage(e)
+    if text_len != text || text_padded != offset {
+        return Error(CorruptImage("packed image text layout does not match target page size"))
+    }
     let mut sites: List[u32] = []
     for fix in m.data_fixups {
         if fix.kind != mod.mod_format.Rel64Text {
@@ -357,7 +372,11 @@ fn load(root: Dir, hash: Digest, serving: Serving, mask: u64) -> Result[Bytes, S
         offset,
         m.text_fixups,
         m.data_fixups,
-    )?
+    )
+        ?=> |e| Other(e)
+    if relocated.text != m.text {
+        return Error(CorruptImage("packed image text is not relocated for its target"))
+    }
     let head = PlanHead(
         version: plan_format_version(),
         root_limit: launch.root_limit,
@@ -371,41 +390,57 @@ fn load(root: Dir, hash: Digest, serving: Serving, mask: u64) -> Result[Bytes, S
         factory: int.widen(start),
         table_size: int.widen(table.size),
         table_align: int.widen(table.align),
-        fact: descriptor(m, table.fact)?,
-        release: descriptor(m, table.release)?,
+        fact: descriptor(m, table.fact) ?=> |e| Other(e),
+        release: descriptor(m, table.release) ?=> |e| Other(e),
         prepare: int.widen(preparing),
         revision: serving.revision,
         bindings: list.len(serving.bindings),
+        text_file_offset,
+        text_padded,
+        image: hash,
     )
-    encode_plan(head, grants, serving.bindings, m.imports, sites, relocated.text, relocated.data)
+    Ok(
+        encode_plan(
+            head,
+            grants,
+            serving.bindings,
+            m.imports,
+            sites,
+            relocated.text,
+            relocated.data,
+            mac,
+        )
+            ?=> |e| Other(e),
+    )
 }
 
-fn check(a: Args, root: Dir) -> Result[Bytes, String] waits {
+fn check(a: Args, root: Dir) -> Result[Bytes, CheckFailure] waits {
     if args.get(a, 0) == Some("unquarantine") {
-        let digest = std.hex.decode_fixed32(args.get(a, 1) ?=> |_| "missing image digest")
-            ?=> |_| "invalid image digest"
+        let digest = std.hex.decode_fixed32(args.get(a, 1) ?=> |_| Other("missing image digest"))
+            ?=> |_| Other("invalid image digest")
         if option.is_some(args.get(a, 2)) {
-            return Error("expected one image digest")
+            return Error(Other("expected one image digest"))
         }
         let name = "quarantine-\(std.hex.encode(inline.as_list(digest)))"
-        host.remove(root, name) ?=> |_| "cannot remove \(name)"
-        host.sync_dir(root) ?=> |_| "cannot sync the state directory"
+        host.remove(root, name) ?=> |_| Other("cannot remove \(name)")
+        host.sync_dir(root) ?=> |_| Other("cannot sync the state directory")
         return Ok([])
     }
-    let recipe = std.hex.decode_fixed32(args.get(a, 0) ?=> |_| "missing recipe")
-        ?=> |_| "invalid recipe"
+    let recipe = std.hex.decode_fixed32(args.get(a, 0) ?=> |_| Other("missing recipe"))
+        ?=> |_| Other("invalid recipe")
     let mut bounds: Bytes = []
-    let word = args.get(a, 1) ?=> |_| "missing bounds"
+    let word = args.get(a, 1) ?=> |_| Other("missing bounds")
     if !std.hex.decode(mut bounds, string.as_bytes(word)) || list.len(bounds) != 16 {
-        return Error("invalid bounds")
+        return Error(Other("invalid bounds"))
     }
-    let serving = release(root, recipe, list.word_le(bounds, 0), list.word_le(bounds, 8))?
+    let serving = release(root, recipe, list.word_le(bounds, 0), list.word_le(bounds, 8))
+        ?=> |e| Other(e)
     let mut reply: Bytes = []
     list.put_word_le(mut reply, serving.launch.n_place)
     if let Some(name) = args.get(a, 2) {
-        let image = std.hex.decode_fixed32(name) ?=> |_| "invalid digest"
+        let image = std.hex.decode_fixed32(name) ?=> |_| Other("invalid digest")
         let mask: u64 = match args.get(a, 3) {
-            Some(raw) => int.parse(raw) ?=> |_| "invalid host.places.import_mask",
+            Some(raw) => int.parse(raw) ?=> |_| Other("invalid host.places.import_mask"),
             None => 79,
         }
         let plan = load(root, image, serving, mask)?
@@ -423,7 +458,11 @@ pub fn main(a: Args, out: Stdout, err: Stderr, root: Dir) -> Result[(), Exit] wa
             stdout.write_bytes(out, reply) ?=> |_| Exit(status: 1)
             Ok(())
         },
-        Error(why) => {
+        Error(CorruptImage(why)) => {
+            let _ = stderr.write(err, "pack-check: \(why)\n")
+            Error(Exit(status: 2))
+        },
+        Error(Other(why)) => {
             let _ = stderr.write(err, "pack-check: \(why)\n")
             Error(Exit(status: 1))
         },

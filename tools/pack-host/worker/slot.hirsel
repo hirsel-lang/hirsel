@@ -8,7 +8,7 @@ extern fn hirsel_core_pack_rows() -> u64 noalloc
 extern fn hirsel_core_pack_row_count() -> u64 noalloc
 extern fn hirsel_core_pack_memory_open() -> bool noalloc
 extern fn hirsel_core_pack_memory_image(n: u64, mapped: bool) noalloc
-extern fn hirsel_core_pack_data_offset(text: u64, mac: bool) -> u64 noalloc
+extern fn hirsel_core_pack_data_offset(text: u64, mac: bool, arm64: bool) -> u64 noalloc
 extern fn hirsel_core_pack_plan_head_size() -> u64 noalloc
 extern fn hirsel_core_pack_plan_format_version() -> u64 noalloc
 extern fn hirsel_core_pack_plan_version(plan: u64) -> u64 noalloc
@@ -28,12 +28,15 @@ extern fn hirsel_core_pack_plan_release(plan: u64) -> u64 noalloc
 extern fn hirsel_core_pack_plan_prepare(plan: u64) -> u64 noalloc
 extern fn hirsel_core_pack_plan_revision(plan: u64) -> u64 noalloc
 extern fn hirsel_core_pack_plan_bindings(plan: u64) -> u64 noalloc
+extern fn hirsel_core_pack_plan_text_file_offset(plan: u64) -> u64 noalloc
+extern fn hirsel_core_pack_plan_text_padded(plan: u64) -> u64 noalloc
+extern fn hirsel_core_pack_plan_image(plan: u64) -> u64 noalloc
 extern fn hirsel_core_pack_plan_grants_ptr(plan: u64) -> u64 noalloc
 extern fn hirsel_core_pack_plan_bindings_ptr(plan: u64) -> u64 noalloc
 extern fn hirsel_core_pack_plan_imports_ptr(plan: u64) -> u64 noalloc
 extern fn hirsel_core_pack_plan_fixups_ptr(plan: u64) -> u64 noalloc
 extern fn hirsel_core_pack_plan_kept(plan: u64) -> u64 noalloc
-extern fn hirsel_core_pack_plan_fits(head: u64, n: u64, slots: u64) -> bool noalloc
+extern fn hirsel_core_pack_plan_fits(head: u64, n: u64, slots: u64, inline_text: bool) -> bool noalloc
 extern fn hirsel_core_pack_memory_row(name: u64, len: u64, used: u64) noalloc
 extern fn hirsel_core_pack_memory_begin() -> bool noalloc
 extern fn hirsel_core_pack_memory_place(ctx: u64) -> u64 noalloc
@@ -207,43 +210,21 @@ fn pack_skip(channel: u64, size: u64) -> u64 noalloc {
     }
 }
 
-// Maps the text from the slot's file, or from the file of a running Place that has the
-// same text.
-@private_kernel
-fn pack_text(host: u64, p: u64) -> bool noalloc {
-    let slot = rt.borrow_mut(PackedSlot, p)
-    let size = slot.text_size
-    let mut ok = pack_text_map(slot.text, size, slot.text_file)
-    let mut q = rt.borrow(PackHost, host).head
-    while ok && q != 0 {
-        let peer = rt.borrow(PackedSlot, q)
-        q = peer.next
-        if peer.text_file != 0
-            && peer.text_size == size
-            && pack_same(peer.text, slot.text, size) {
-            let file = pack_pin(peer.text_file)
-            let closed = c.hirsel_core_host_close(slot.text_file)
-            slot.text_file = file
-            ok = rt.sys_errno(file) == 0 && pack_text_map(slot.text, size, file)
-            q = 0
-        }
-    }
-    ok
-}
-
-// Reads the image that follows the plan's lists into a mapping of its own. The checker
-// relocates against a zero base. Only absolute pointers need the worker's mapping address.
-// Text is never writable while executable.
 @private_kernel
 fn pack_map(host: u64, p: u64, nt: u64, nd: u64) -> u64 noalloc {
     let slot = rt.borrow_mut(PackedSlot, p)
     let plan = slot.plan
-    let offset = c.hirsel_core_pack_data_offset(nt, pack_mac())
+    let offset = c.hirsel_core_pack_data_offset(nt, pack_mac(), pack_arm64())
     let size = offset + nd
     let base = pack_pages(size)
     let mut code = pack_refused(8, 0)
     if rt.sys_errno(base) != 0 {
-        code = pack_skip(slot.channel, nt + nd)
+        let skip = if pack_mac() {
+            nt + nd
+        } else {
+            nd
+        }
+        code = pack_skip(slot.channel, skip)
     } else {
         slot.text = base
         slot.data = base + offset
@@ -252,10 +233,25 @@ fn pack_map(host: u64, p: u64, nt: u64, nd: u64) -> u64 noalloc {
         let totals = rt.borrow_mut(PackHost, host)
         totals.images = totals.images + size
         c_void.hirsel_core_pack_memory_image(size, true)
-        if pack_text_read(slot.channel, base, nt, p + rt.offset_of(PackedSlot, text_file))
-            && pack_read(slot.channel, slot.data, nd) {
-            let mut ok = slot.text_file == 0
-                || (rt.sys_errno(slot.text_file) == 0 && pack_text(host, p))
+        let text_ok = if pack_mac() {
+            pack_read(slot.channel, base, nt)
+        } else {
+            true
+        }
+        if text_ok && pack_read(slot.channel, slot.data, nd) {
+            let mut ok = if pack_mac() {
+                true
+            } else {
+                let mapped = pack_text_map(
+                    base,
+                    c.hirsel_core_pack_plan_text_padded(plan),
+                    slot.text_file,
+                    c.hirsel_core_pack_plan_text_file_offset(plan),
+                )
+                let closed = c.hirsel_core_host_close(slot.text_file)
+                slot.text_file = 0
+                mapped
+            }
             let ni = c.hirsel_core_pack_plan_imports(plan)
             let nf = c.hirsel_core_pack_plan_fixups(plan)
             let imports = c.hirsel_core_pack_plan_imports_ptr(plan)
@@ -284,8 +280,6 @@ fn pack_map(host: u64, p: u64, nt: u64, nd: u64) -> u64 noalloc {
             ok = ok && pack_seal(base, offset, slot.data, nd)
             code = if ok {
                 0
-            } else if rt.sys_errno(slot.text_file) != 0 {
-                pack_refused(9, 0)
             } else {
                 11
             }
@@ -294,8 +288,6 @@ fn pack_map(host: u64, p: u64, nt: u64, nd: u64) -> u64 noalloc {
     code
 }
 
-// Reads the plan from the channel and maps its image. Answers 0 or a refusal, which is
-// check 8 if the channel ended first.
 const pack_version_error: Inline[
     u64,
     5,
@@ -321,7 +313,26 @@ fn pack_load(host: u64, p: u64) -> u64 noalloc {
         } else {
             let nt = c.hirsel_core_pack_plan_text(head)
             let nd = c.hirsel_core_pack_plan_data(head)
-            let fits = c.hirsel_core_pack_plan_fits(head, n, pack_slots())
+            let mapped_ok = if pack_mac() {
+                true
+            } else {
+                let text_file_offset = c.hirsel_core_pack_plan_text_file_offset(head)
+                let text_padded = c.hirsel_core_pack_plan_text_padded(head)
+                let page = pack_page_size()
+                let mask = page - 1
+                let file_size = pack_file_size(slot.text_file)
+                rt.sys_errno(file_size) == 0
+                    && text_padded != 0
+                    && nt <= text_padded
+                    && (text_padded & mask) == 0
+                    && text_padded - nt < page
+                    && (text_file_offset & mask) == 0
+                    && text_file_offset <= file_size
+                    && text_padded <= file_size - text_file_offset
+                    && nd <= (0 - 1) - text_padded
+            }
+            let fits = c.hirsel_core_pack_plan_fits(head, n, pack_slots(), pack_mac())
+                && mapped_ok
                 && c.hirsel_core_pack_plan_activate(head) < nt
                 && c.hirsel_core_pack_plan_factory(head) < nt
                 && c.hirsel_core_pack_plan_prepare(head) < nt

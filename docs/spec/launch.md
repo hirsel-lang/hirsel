@@ -4726,9 +4726,9 @@ Place of an empty pool starts at once. For any other, the launcher asks host-run
 limit and use, and the start goes ahead when `use + allowances + asked` is at most the limit.
 `asked` is the Place's memory allowance (`n_place`), and `allowances` is that of the pool's starts
 which have not reported `PlaceOpened`. `use` is what the kernel can't take back, `memory.current`
-without the file pages of `memory.stat`, and the size of one image. A worker reads the whole image of
-a start before it shares the code with the pool's other Places. It reads one at a time, so one image
-covers every start. Held starts go in the order they arrived. The launcher asks again when a Place of
+without the file pages of `memory.stat`, plus the plan and data of one start (on Linux code text
+is mapped straight from the image file as file pages and is not copied into the pool). Held starts
+go in the order they arrived. The launcher asks again when a Place of
 the pool opens or ends or another start arrives, never on a timer. A held start
 stays `Starting`: its callers wait until their own deadline, as for any start in the launcher's
 queue. The launcher writes one line that names the pool and `Memory(limit, use, asked)`.
@@ -4758,7 +4758,29 @@ applies the [grant isolation rules](../../core/core/launch_grant.hirsel) to the
 verified Serve entry and its launch plan to select the artifact. Admission reports that decision to the deploy preview, including
 the reason for a dedicated process. A recorded execution uses a dedicated process.
 A packed Place uses the Front for TCP listening and holds only per-execution grants.
-On Linux, the running Places of one worker that have the same text map one sealed copy of it.
+On Linux, pooled Places map their relocated code straight from the checked image file
+in `objects/images/<digest>` with read-only `MAP_SHARED` (`r-xs`), so the kernel shares
+one copy of the code across every Place of that image and can drop idle code pages under
+memory pressure. Images are published by atomic rename into `objects/images/<digest>`
+and are never written in place. On a cold start the launcher opens the image read-only
+before running `pack-check`, checks that the name still holds the same device and inode
+after `pack-check` accepts (retrying once, then refusing with check 19 if the name
+changed), passes that descriptor to the pool worker at index 4 (before `places`, `tree`
+and `seat`), and keeps it on `PackedPool` so warm starts duplicate it without reopening
+the file. If `pack-check` refuses the image itself (corrupt bytes, digest mismatch,
+unrelocated text or retired format v3) and the name still holds the same inode, the
+launcher unlinks the file so the next deploy publishes a clean copy; I/O read errors and
+other refusals keep the file. A running Place and warm starts keep their open inode even
+if the collector unlinks or replaces the name, and a worker taken over by a restarted
+host keeps its mappings. Because the pool worker maps code straight from the state
+directory, packed Apps require the state directory to sit on a filesystem that allows
+execution (not mounted `noexec`); mounting it `noexec` refuses pooled starts when `mmap`
+denies `PROT_EXEC`. On ARM64 Linux the image aligns the start and padded
+length of its text section to 64 KiB so it works on both 4 KiB and 64 KiB kernels: this
+adds up to 128 KiB on disk per image (about 64 KiB on average) and up to 64 KiB of
+virtual address space per Place with zero private RSS (untouched trap-padded tail pages
+are not faulted on 4 KiB kernels). On macOS the launcher omits descriptor 4 and the plan
+stream continues to carry the relocated text bytes.
 For every group, admission refuses a directory grant exposing launcher state or the
 operator listener, and a Unix grant naming a private state endpoint or that listener.
 Relative paths resolve in the assigned work directory. Startup checks the opened

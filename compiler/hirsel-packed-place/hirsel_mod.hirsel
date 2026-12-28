@@ -309,6 +309,7 @@ type Part {
 
 type Geometry {
     edit: bool,
+    text_align: u64,
     text: u64,
     data: u64,
     imports: Part,
@@ -357,6 +358,18 @@ fn pow2(n: u64) -> u64 {
 
 fn blocks_of(n: u64) -> u64 {
     (n + BLOCK - 1) / BLOCK
+}
+
+fn round_to(n: u64, align: u64) -> u64 {
+    (n + align - 1) / align * align
+}
+
+pub fn text_align(target: Target) -> u64 {
+    match target {
+        X86_64Linux => 4096,
+        Aarch64Linux => 65536,
+        Aarch64Darwin | Aarch64Ios | Aarch64IosSim => 16384,
+    }
 }
 
 fn record_bytes(id: u64) -> u64 {
@@ -557,7 +570,7 @@ fn layout(edit: bool, id: u64, ps: List[Part]) -> Layout {
 // quantized: a power of two up to 2 MiB, then 2 MiB steps.
 fn section_len(g: Geometry, id: u64) -> u64 {
     if id == TEXT {
-        return g.text
+        return round_to(g.text, g.text_align)
     }
     if id == DATA {
         return g.data
@@ -609,6 +622,7 @@ fn placed(g: Geometry) -> Placed {
     } else {
         table_end
     }
+    at = round_to(at, g.text_align)
     let mut start: List[u64] = list.new()
     for id in 0 .. SECTIONS {
         list.push(mut start, at)
@@ -655,7 +669,7 @@ fn front_bytes(h: Header, g: Geometry, blocks: u64) -> Bytes {
     let mut out: Bytes = list.new()
     list.append(mut out, b"HIRMOD")
     list.push(mut out, 0u8)
-    list.push(mut out, 3u8)
+    list.push(mut out, 4u8)
     list.put_word_le(mut out, target_code(h.target))
     list.push(mut out, backend)
     list.push(mut out, density)
@@ -898,6 +912,7 @@ fn plan(m: Image) -> Result[Geometry, String] {
     let sp = partition(starts, pt)?
     let mut g = Geometry(
         edit: edit,
+        text_align: text_align(m.header.target),
         text: text,
         data: data,
         imports: part(edit, IMPORTS, bounded(list.len(m.imports), "imports")?),
@@ -1075,13 +1090,138 @@ fn flat(mut out: Bytes, f: Placed, id: u64, b: Bytes) -> Result[(), String] {
     zeros_to(mut out, f.start[id] + round8(f.len[id]))
 }
 
+fn trap_byte(target: Target, at: u64) -> u8 {
+    match target {
+        X86_64Linux => 0xcc,
+        Aarch64Linux | Aarch64Darwin | Aarch64Ios | Aarch64IosSim => match at & 3 {
+            0 | 1 => 0,
+            2 => 0x20,
+            _ => 0xd4,
+        },
+    }
+}
+
+fn reloc_delta(to: u64, base: u64, bound: u64) -> Result[u32, String] {
+    if (to >= base && to - base >= bound) || (to < base && base - to > bound) {
+        return Error("relocation out of range")
+    }
+    Ok(int.truncate(int.wrapping_sub(to, base)))
+}
+
+fn reloc_arm(kind: TextFixupKind, old: u32, pc: u64, to: u64) -> Result[u32, String] {
+    if pc % 4 != 0 {
+        return Error("unaligned instruction")
+    }
+    let low: u32 = int.narrow(to & 4095)
+    match kind {
+        PageData => {
+            if old & 0x9f000000 == 0x90000000 {
+                let pages = reloc_delta(to >> 12, pc >> 12, 1048576)? & 0x1fffff
+                return Ok((old & 0x9f00001f) | ((pages & 3) << 29) | ((pages >> 2) << 5))
+            }
+            Error("instruction form")
+        },
+        Low12AddData => {
+            if old & 0x7fc00000 == 0x11000000 {
+                return Ok((old & 0xffc003ff) | (low << 10))
+            }
+            Error("instruction form")
+        },
+        Low12LoadData => {
+            if old & 0x3b000000 == 0x39000000 {
+                let mut scale = old >> 30
+                if old & 0x04800000 == 0x04800000 {
+                    if scale != 0 {
+                        return Error("vector scale")
+                    }
+                    scale = 4
+                }
+                if low & ((1u32 << scale) - 1) != 0 {
+                    return Error("load alignment")
+                }
+                return Ok((old & 0xffc003ff) | ((low >> scale) << 10))
+            }
+            Error("instruction form")
+        },
+        Rel32Data(_) => Error("instruction form"),
+    }
+}
+
+fn relocate_packed_text(
+    target: Target,
+    mut out: Bytes,
+    base: u64,
+    text_len: u64,
+    d: u64,
+    data_len: u64,
+    tf: List[TextFixup],
+) -> Result[(), String] {
+    let mut free: u64 = 0
+    for f in tf {
+        let p: u64 = int.widen(f.site)
+        if p < free || f.addend > data_len {
+            return Error("text fixup extent")
+        }
+        let to = d + f.addend
+        let value = match target {
+            X86_64Linux => {
+                let Rel32Data(bias) = f.kind else {
+                    return Error("rel32")
+                }
+                free = p + rel32_bias_u64(bias)
+                if free > text_len {
+                    return Error("text fixup site")
+                }
+                if p == 0 || out[base + p - 1] & 0xc7 != 5 {
+                    return Error("RIP relative form")
+                }
+                reloc_delta(to, p + rel32_bias_u64(bias), 2147483648)?
+            },
+            Aarch64Linux | Aarch64Darwin | Aarch64Ios | Aarch64IosSim => {
+                if p % 4 != 0 {
+                    return Error("arm fixup")
+                }
+                free = p + 4
+                if free > text_len {
+                    return Error("text fixup site")
+                }
+                reloc_arm(f.kind, list.word_le(out, base + p), p, to)?
+            },
+        }
+        list.set_word_le(mut out, base + p, value)
+    }
+    Ok(())
+}
+
+fn flat_text(mut out: Bytes, f: Placed, target: Target, b: Bytes) -> Result[(), String] {
+    zeros_to(mut out, f.start[TEXT])?
+    list.append(mut out, b)
+    let mut at = list.len(b)
+    while at < f.len[TEXT] {
+        list.push(mut out, trap_byte(target, at))
+        at += 1
+    }
+    Ok(())
+}
+
 /// Lay `m` out as a module and return its bytes and module digest.
 pub fn encode(m: Image) -> Result[Written, String] {
     let g = plan(m)?
     let f = placed(g)
     let mut out = front_bytes(m.header, g, f.blocks)
     list.reserve(mut out, f.end - list.len(out))
-    flat(mut out, f, TEXT, m.text)?
+    flat_text(mut out, f, m.header.target, m.text)?
+    if is_packed(m.header.codegen) {
+        relocate_packed_text(
+            m.header.target,
+            mut out,
+            f.start[TEXT],
+            g.text,
+            f.len[TEXT],
+            g.data,
+            m.text_fixups,
+        )?
+    }
     write_tail(take out, m, g, f)
 }
 
@@ -1099,7 +1239,23 @@ pkg fn encode_owned(take image: Image) -> Result[Written, String] {
     list.copy_within(mut out, 0, start, g.text)
     list.fill_slice(mut out, 0, start, 0u8)
     list.copy_from_slice(mut out, 0, head)
-    zeros_to(mut out, start + round8(g.text))?
+    zeros_to(mut out, start + g.text)?
+    let mut at = g.text
+    while at < f.len[TEXT] {
+        list.push(mut out, trap_byte(m.header.target, at))
+        at += 1
+    }
+    if is_packed(m.header.codegen) {
+        relocate_packed_text(
+            m.header.target,
+            mut out,
+            start,
+            g.text,
+            f.len[TEXT],
+            g.data,
+            m.text_fixups,
+        )?
+    }
     write_tail(take out, m, g, f)
 }
 
@@ -1178,7 +1334,7 @@ fn bytes_at(raw: Bytes, lo: u64, hi: u64) -> Bytes {
 }
 
 fn read_header(raw: Bytes) -> Result[Header, String] {
-    if list.len(raw) < HEADER || list.slice(raw, 0, 6) != b"HIRMOD" || raw[6] != 0 || raw[7] != 3 {
+    if list.len(raw) < HEADER || list.slice(raw, 0, 6) != b"HIRMOD" || raw[6] != 0 || raw[7] != 4 {
         return Error("not a module")
     }
     if raw[14] != 0 || raw[15] != 0 {
@@ -1215,13 +1371,20 @@ fn read_part(raw: Bytes, mut at: u64, end: u64, edit: bool, id: u64) -> Result[P
 }
 
 // The geometry in raw[at, end): every capacity the one its count and density give.
-fn read_geometry(raw: Bytes, start: u64, end: u64, edit: bool) -> Result[Geometry, String] {
+fn read_geometry(
+    raw: Bytes,
+    start: u64,
+    end: u64,
+    edit: bool,
+    text_align: u64,
+) -> Result[Geometry, String] {
     if start + 8 > end {
         return Error("geometry is short")
     }
     let mut at = start + 8
     let mut g = Geometry(
         edit: edit,
+        text_align: text_align,
         text: word32(raw, start),
         data: word32(raw, start + 4),
         imports: read_part(raw, mut at, end, edit, IMPORTS)?,
@@ -1271,7 +1434,13 @@ fn front_of_size(raw: Bytes, size: u64) -> Result[Front, String] {
     if end > list.len(raw) {
         return Error("geometry runs past the file")
     }
-    let geometry = read_geometry(raw, HEADER, end, is_edit(header.codegen))?
+    let geometry = read_geometry(
+        raw,
+        HEADER,
+        end,
+        is_edit(header.codegen),
+        text_align(header.target),
+    )?
     let file = placed(geometry)
     if file.front != end || file.blocks != word32(raw, 132) {
         return Error("block count is not the one the geometry gives")
@@ -1283,11 +1452,23 @@ fn front_of_size(raw: Bytes, size: u64) -> Result[Front, String] {
 }
 
 // The module digest of bytes whose front, gap and blocks all check.
-fn checked(raw: Bytes, f: Placed) -> Result[Inline[u8, 32], String] {
+fn checked(raw: Bytes, f: Placed, g: Geometry, target: Target) -> Result[Inline[u8, 32], String] {
+    let align = text_align(target)
+    if (f.start[TEXT] & (align - 1)) != 0
+        || (f.len[TEXT] & (align - 1)) != 0
+        || g.text > f.len[TEXT]
+        || f.len[TEXT] - g.text >= align {
+        return Error("text layout is not target aligned")
+    }
     let table_end = f.front + DIGEST * f.blocks
     for i in table_end .. f.start[TEXT] {
         if raw[i] != 0 {
             return Error("the gap after the block table is not zero")
+        }
+    }
+    for i in g.text .. f.len[TEXT] {
+        if raw[f.start[TEXT] + i] != trap_byte(target, i) {
+            return Error("text padding is not the target trap pattern")
         }
     }
     if table(raw, f) != list.slice(raw, f.front, table_end) {
@@ -1300,7 +1481,7 @@ fn checked(raw: Bytes, f: Placed) -> Result[Inline[u8, 32], String] {
 /// which names no module.
 pub fn digest(raw: Bytes) -> Inline[u8, 32] {
     let verified = match read_front(raw) {
-        Ok(front) => checked(raw, front.file),
+        Ok(front) => checked(raw, front.file, front.geometry, front.header.target),
         Error(why) => Error(why),
     }
     match verified {
@@ -1311,6 +1492,12 @@ pub fn digest(raw: Bytes) -> Inline[u8, 32] {
             std.sha256.finish(s)
         },
     }
+}
+
+pub fn text_layout(raw: Bytes) -> Result[(u64, u64, u64), String] {
+    let front = read_front(raw)?
+    checked(raw, front.file, front.geometry, front.header.target)?
+    Ok((front.file.start[TEXT], front.geometry.text, front.file.len[TEXT]))
 }
 
 fn read_text_fixups(
@@ -1360,7 +1547,7 @@ fn read_data_fixups(raw: Bytes, g: Geometry, f: Placed) -> Result[List[DataFixup
 /// The image a well-formed module holds; `encode` gives its bytes back.
 pub fn read(raw: Bytes) -> Result[Image, String] {
     let front = read_front(raw)?
-    checked(raw, front.file)?
+    checked(raw, front.file, front.geometry, front.header.target)?
     let g = view front.geometry
     let f = view front.file
     let text_fixups = read_text_fixups(raw, g, f, front.header.target)?

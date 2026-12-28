@@ -168,6 +168,46 @@ packed: serving-layout-guard
 	        rm quarantine-other
 	    )
 	    ./laws 2 | ./seat-rights
+	    race=$$(mktemp -d race-XXXXXXXX)
+	    mkdir -p "$$race/state/objects/images"
+	    cp laws "$$race/laws"
+	    cc -std=c11 -O1 -Wall -Wextra -Werror -x c - -o "$$race/pack-check" <<'RACE_C'
+	    #include <stdint.h>
+	    #include <stdio.h>
+	    static int put(const char *path, const char *text) {
+	        FILE *f = fopen(path, "wb");
+	        if (!f) return -1;
+	        int ok = fputs(text, f) >= 0 && fclose(f) == 0;
+	        return ok ? 0 : -1;
+	    }
+	    static void replace(const char *img, const char *text) {
+	        if (put("objects/images/.tmp", text) == 0) rename("objects/images/.tmp", img);
+	    }
+	    static void emit_plan(void) {
+	        uint64_t hdr[2] = {1, 208};
+	        uint8_t body[208] = {0};
+	        if (fwrite(hdr, sizeof hdr, 1, stdout) != 1 || fwrite(body, sizeof body, 1, stdout) != 1) return;
+	        fflush(stdout);
+	    }
+	    int main(int argc, char **argv) {
+	        if (argc < 4) return 1;
+	        FILE *f = fopen("mode", "rb");
+	        if (!f) return 1;
+	        int mode = fgetc(f);
+	        fclose(f);
+	        char img[256];
+	        snprintf(img, sizeof img, "objects/images/%s", argv[3]);
+	        if (mode == '1') return 2;
+	        if (mode == '2') return 1;
+	        if (mode == '3') { replace(img, "fresh-good"); return 2; }
+	        if (mode == '4') { replace(img, "fresh-accept"); emit_plan(); return 0; }
+	        if (mode == '5') { put("mode", "1"); replace(img, "replaced-once"); emit_plan(); return 0; }
+	        return 1;
+	    }
+	RACE_C
+	    chmod 500 "$$race/laws" "$$race/pack-check"
+	    (cd "$$race/state" && ../laws 4)
+	    rm -rf "$$race"
 	    ./plan ./pack-worker
 	    # Only an ancestor of the worker may open its memory, so this shell opens it.
 	    place_keys() {
@@ -175,6 +215,9 @@ packed: serving-layout-guard
 	        ./map-keys < "/proc/$$1/maps" 3<&"$$memory" | od -An -v -tx8 -w32 | sort > "$$2.keys"
 	        exec {memory}<&-
 	    }
+	    read -r _ _ plain_key _ < state/keys
+	    plain_rec=$$(od -An -v -tx1 "state/objects/assemblies/$$plain_key" | tr -d ' \n')
+	    plain_img=$${plain_rec:128:64}
 	    pin=$$(sha256sum packed | cut -d' ' -f1)
 	    coproc TEST { exec env HIRSEL_SERVING_PINS="$$pin$$pin$$pin$$pin$$pin$$pin" ./host-run "$$PWD/state" dev-launcher "$$PWD/packed" test 21782 2>&1; }
 	    parent=$$TEST_PID
@@ -192,9 +235,30 @@ packed: serving-layout-guard
 	            kill -KILL "$$pid" ;;
 	        K[0-9]*)
 	            place_keys "$${line:1}" before
-	            # Two Places of one image run now. Both map one file as their text.
-	            test "$$(awk '$$2 == "r-xs" { n++; seen[$$5] = 1 } END { print n + 0, length(seen) }' "/proc/$${line:1}/maps")" = '2 1'
+	            # Two Places of distinct images run now. Each maps its own objects/images file.
+	            test "$$(awk '$$2 == "r-xs" { all++; if ($$6 ~ /\/objects\/images\/[0-9a-f]{64}$$/) { n++; seen[$$5] = 1 } } END { print all + 0, n + 0, length(seen) }' "/proc/$${line:1}/maps")" = '2 2 2'
 	            touch state/keys-read ;;
+	        S[0-9]*)
+	            # Two Places of one image run now. Both map the same objects/images inode.
+	            test "$$(awk '$$2 == "r-xs" { all++; if ($$6 ~ /\/objects\/images\/[0-9a-f]{64}$$/) { n++; seen[$$5] = 1 } } END { print all + 0, n + 0, length(seen) }' "/proc/$${line:1}/maps")" = '2 2 1'
+	            img=$$(awk '$$2 == "r-xs" { print $$6; exit }' "/proc/$${line:1}/maps")
+	            rm -f "$$img"
+	            printf 'replaced-garbage' > "$$img"
+	            touch state/shared-read ;;
+	        C1)
+	            chmod 0000 "state/objects/images/$$plain_img"
+	            touch state/step-1 ;;
+	        C2)
+	            test -f "state/objects/images/$$plain_img"
+	            chmod 0600 "state/objects/images/$$plain_img"
+	            cp "state/objects/images/$$plain_img" state/plain.bak
+	            printf '\0' | dd of="state/objects/images/$$plain_img" bs=1 conv=notrunc status=none
+	            touch state/step-2 ;;
+	        C3)
+	            test ! -e "state/objects/images/$$plain_img"
+	            cp state/plain.bak state/objects/images/.repub
+	            mv state/objects/images/.repub "state/objects/images/$$plain_img"
+	            touch state/step-3 ;;
 	        P5)
 	            passed=1
 	            test "$$(ps -o comm= -p "$$parent")" = host-run

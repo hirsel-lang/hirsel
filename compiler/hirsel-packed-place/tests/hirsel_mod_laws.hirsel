@@ -42,36 +42,211 @@ fn word(raw: Bytes, at: u64) -> u64 {
     int.widen(w)
 }
 
-const GOLDEN_DIGEST: String = "1c56dbf13dccc7840708f278c492731df6f9575df7aa9946a0f929585a25c711"
+fn spec_framed_part(mut s: std.sha256.Sha256, b: Bytes, lo: u64, hi: u64) {
+    let mut n: Inline[u8, 8] = [0; 8]
+    inline.set_word_le(mut n, 0, hi - lo)
+    std.sha256.add(mut s, inline.as_list(n), 0, 8)
+    std.sha256.add(mut s, b, lo, hi)
+}
 
-const GOLDEN_KEY: String = "40d78b3365149d2f97c8b1ff0e14325290e0e0ff588af28b122237840c21cfd2"
+fn spec_malformed_digest(raw: Bytes) -> Inline[u8, 32] {
+    let mut s = std.sha256.start()
+    spec_framed_part(mut s, b"hirsel.mod.v2.malformed", 0, 23)
+    spec_framed_part(mut s, raw, 0, list.len(raw))
+    std.sha256.finish(s)
+}
 
-const TAMPERED_DIGEST: String = "b377bdf9bb1a3b16272c1a1f669cbff977dbaf3c31915bd8033b0bcfc2e829c4"
+fn spec_block_digest(id: u64, index: u64, offset: u64, raw: Bytes, len: u64) -> Inline[u8, 32] {
+    let mut head: Inline[u8, 20] = [0; 20]
+    let section: u32 = int.narrow(id)
+    let i: u32 = int.narrow(index)
+    let n: u32 = int.narrow(len)
+    inline.set_word_le(mut head, 0, section)
+    inline.set_word_le(mut head, 4, i)
+    inline.set_word_le(mut head, 8, offset)
+    inline.set_word_le(mut head, 16, n)
+    let fields = inline.as_list(head)
+    let mut s = std.sha256.start()
+    spec_framed_part(mut s, b"hirsel.mod.v2.block", 0, 19)
+    spec_framed_part(mut s, fields, 0, 4)
+    spec_framed_part(mut s, fields, 4, 8)
+    spec_framed_part(mut s, fields, 8, 16)
+    spec_framed_part(mut s, fields, 16, 20)
+    spec_framed_part(mut s, raw, offset, offset + len)
+    std.sha256.finish(s)
+}
 
-const TEXT_START: u64 = 464
+fn spec_merkle_root(leaves: List[Inline[u8, 32]]) -> Inline[u8, 32] {
+    let mut level = clone(leaves)
+    let mut n = list.len(level)
+    while n > 1 {
+        for j in 0u64 .. n / 2 {
+            let mut s = std.sha256.start()
+            spec_framed_part(mut s, b"hirsel.mod.v2.node", 0, 18)
+            spec_framed_part(mut s, inline.as_list(level[2 * j]), 0, 32)
+            spec_framed_part(mut s, inline.as_list(level[2 * j + 1]), 0, 32)
+            level[j] = std.sha256.finish(s)
+        }
+        if n % 2 != 0 {
+            level[n / 2] = level[n - 1]
+        }
+        n = (n + 1) / 2
+    }
+    level[0]
+}
 
 @test
-fn the_rust_packed_module_reads_and_writes_back_byte_for_byte() {
+fn version_3_module_is_refused() {
     let raw = unhex(golden.golden_hex())
-    assert(hirsel_mod.digest(raw) == hash(GOLDEN_DIGEST))
-    let m = match hirsel_mod.read(raw) {
-        Ok(take m) => take m,
-        Error(why) => fail(take why),
+    assert(list.slice(raw, 0, 6) == b"HIRMOD" && raw[6] == 0 && raw[7] == 3)
+    let Error("not a module") = hirsel_mod.read(raw) else {
+        fail("the superseded v3 module version was accepted")
     }
-    assert(hirsel_mod.key(m.header) == hash(GOLDEN_KEY))
-    let w = match hirsel_mod.encode(m) {
-        Ok(take w) => take w,
-        Error(why) => fail(take why),
+    assert(hirsel_mod.digest(raw) == spec_malformed_digest(raw))
+}
+
+@test
+fn version_4_packed_module_layout_padding_relocation_and_digest_match_spec() {
+    let slots = hirsel_mod.slot_bytes()
+    let x86_text: Bytes = [0x8bu8, 0x05, 0, 0, 0, 0, 0xc3]
+    let x86 = hirsel_mod.Image(
+        header: hirsel_mod.Header(
+            target: hirsel_mod.X86_64Linux,
+            codegen: hirsel_mod.DirectPacked,
+            policy: 0,
+            abi: hirsel_mod.abi(),
+            compiler: filled_hash(0x21),
+            coreir: filled_hash(0x22),
+            text_align: result.unwrap(hirsel_mod.align(4096)),
+            data_align: hirsel_mod.align_64(),
+        ),
+        text: clone(x86_text),
+        data: list.filled(slots + 16, 0u8),
+        imports: [3u32],
+        text_fixups: [
+            hirsel_mod.TextFixup(site: 2, kind: hirsel_mod.Rel32Data(hirsel_mod.Bias4), addend: 24),
+        ],
+        data_fixups: [],
+        entries: [
+            hirsel_mod.Entry(
+                identity: filled_hash(0x23),
+                signature: filled_hash(0x24),
+                text: 0,
+                descriptor: None,
+                waits: false,
+                role: hirsel_mod.Callable,
+            ),
+        ],
+        spans: [hirsel_mod.NamedSpan(start: 0, length: 7, name: b"f")],
+        cfi: [],
+        sites: [],
+    )
+    let w = result.unwrap(hirsel_mod.encode(clone(x86)))
+    assert(list.slice(w.raw, 0, 6) == b"HIRMOD" && w.raw[6] == 0 && w.raw[7] == 4)
+    assert(word(w.raw, 8) == 0 && w.raw[12] == 2 && w.raw[13] == 1)
+    assert(word(w.raw, 120) == 4096 && word(w.raw, 124) == 64)
+    let glen = word(w.raw, 128)
+    let blocks = word(w.raw, 132)
+    let front = 136 + glen
+    let table_end = front + 32 * blocks
+    let text_start = (table_end + 4095) / 4096 * 4096
+    let text_padded = 4096u64
+    assert(result.unwrap(hirsel_mod.text_layout(w.raw)) == (text_start, 7u64, text_padded))
+    for i in table_end .. text_start {
+        assert(w.raw[i] == 0)
     }
-    assert(w.raw == raw)
-    assert(w.digest == hash(GOLDEN_DIGEST))
+    let want_rel32: u32 = int.narrow(text_padded + 24 - (2 + 4))
+    assert(list.word_le::[u32](w.raw, text_start + 2) == want_rel32)
+    for i in 7u64 .. text_padded {
+        assert(w.raw[text_start + i] == 0xcc)
+    }
+    let section_lens: List[u64] = [text_padded, slots + 16, 4, 16, 0, 80, 12, 1, 0, 0]
+    let mut leaves: List[Inline[u8, 32]] = []
+    let mut cursor = text_start
+    for id in 0u64 .. 10 {
+        let rounded = (section_lens[id] + 7) / 8 * 8
+        if rounded > 0 {
+            let leaf = spec_block_digest(id, 0, cursor, w.raw, rounded)
+            let table_at = front + 32 * list.len(leaves)
+            assert(list.slice(w.raw, table_at, table_at + 32) == inline.as_list(leaf))
+            list.push(mut leaves, leaf)
+        }
+        cursor += rounded
+    }
+    assert(cursor == list.len(w.raw) && list.len(leaves) == blocks)
+    let root = spec_merkle_root(leaves)
+    let mut ms = std.sha256.start()
+    spec_framed_part(mut ms, b"hirsel.mod.v2", 0, 13)
+    spec_framed_part(mut ms, w.raw, 0, front)
+    spec_framed_part(mut ms, inline.as_list(root), 0, 32)
+    assert(std.sha256.finish(ms) == w.digest)
+    assert(hirsel_mod.digest(w.raw) == w.digest)
+    let back = result.unwrap(hirsel_mod.read(w.raw))
+    let again = result.unwrap(hirsel_mod.encode(back))
+    assert(again.raw == w.raw && again.digest == w.digest)
+
+    let mut bad_gap = clone(w.raw)
+    bad_gap[table_end] = 1
+    let Error("the gap after the block table is not zero") = hirsel_mod.read(bad_gap) else {
+        fail("non-zero gap byte was accepted")
+    }
+    assert(hirsel_mod.digest(bad_gap) == spec_malformed_digest(bad_gap))
+
+    let mut bad_pad = clone(w.raw)
+    bad_pad[text_start + 7] = 0x90
+    let Error("text padding is not the target trap pattern") = hirsel_mod.read(bad_pad) else {
+        fail("non-trap text padding byte was accepted")
+    }
+    assert(hirsel_mod.digest(bad_pad) == spec_malformed_digest(bad_pad))
+
+    let mut arm_text: Bytes = list.filled(16, 0u8)
+    list.set_word_le(mut arm_text, 0, 0x90000000u32)
+    list.set_word_le(mut arm_text, 4, 0x91000000u32)
+    list.set_word_le(mut arm_text, 8, 0xf9400000u32)
+    list.set_word_le(mut arm_text, 12, 0xd65f03c0u32)
+    for (
+        target,
+        align,
+    ) in [(hirsel_mod.Aarch64Linux, 65536u64), (hirsel_mod.Aarch64Darwin, 16384u64)] {
+        let mut arm = clone(x86)
+        arm.header.target = target
+        arm.header.text_align = result.unwrap(hirsel_mod.align(int.narrow(align)))
+        arm.text = clone(arm_text)
+        arm.spans = [hirsel_mod.NamedSpan(start: 0, length: 16, name: b"f")]
+        arm
+            .text_fixups = [
+            hirsel_mod.TextFixup(site: 0, kind: hirsel_mod.PageData, addend: 24),
+            hirsel_mod.TextFixup(site: 4, kind: hirsel_mod.Low12AddData, addend: 24),
+            hirsel_mod.TextFixup(site: 8, kind: hirsel_mod.Low12LoadData, addend: 24),
+        ]
+        let aw = result.unwrap(hirsel_mod.encode(arm))
+        let (a_start, a_len, a_padded) = result.unwrap(hirsel_mod.text_layout(aw.raw))
+        assert(a_start == align && a_len == 16 && a_padded == align)
+        let pages: u32 = int.narrow((align + 24) >> 12)
+        let want_adrp: u32 = 0x90000000u32 | ((pages & 3) << 29) | ((pages >> 2) << 5)
+        let want_add: u32 = 0x91000000u32 | (24u32 << 10)
+        let want_ldr: u32 = 0xf9400000u32 | ((24u32 >> 3) << 10)
+        assert(list.word_le::[u32](aw.raw, a_start) == want_adrp)
+        assert(list.word_le::[u32](aw.raw, a_start + 4) == want_add)
+        assert(list.word_le::[u32](aw.raw, a_start + 8) == want_ldr)
+        let mut off = 16u64
+        while off < a_padded {
+            assert(list.word_le::[u32](aw.raw, a_start + off) == 0xd4200000u32)
+            off += 4
+        }
+        let aback = result.unwrap(hirsel_mod.read(aw.raw))
+        let aagain = result.unwrap(hirsel_mod.encode(aback))
+        assert(aagain.raw == aw.raw && aagain.digest == aw.digest)
+    }
 }
 
 @test
 fn a_block_that_disagrees_with_its_table_digests_as_malformed() {
-    let mut raw = unhex(golden.golden_hex())
-    raw[TEXT_START] = raw[TEXT_START] ^ 1
-    assert(hirsel_mod.digest(raw) == hash(TAMPERED_DIGEST))
+    let w = result.unwrap(hirsel_mod.encode(edit_image()))
+    let (text, _, _) = result.unwrap(hirsel_mod.text_layout(clone(w.raw)))
+    let mut raw = clone(w.raw)
+    raw[text] = raw[text] ^ 1
+    assert(hirsel_mod.digest(raw) == spec_malformed_digest(raw))
     let Error(_) = hirsel_mod.read(raw) else {
         fail("a tampered module reads")
     }
@@ -92,12 +267,19 @@ fn data_fixup(site: u64) -> hirsel_mod.DataFixup {
 // A native image over two text bands, each with 65 fixups: past the 128-record
 // primary capacity at edit density, so both enter the 256-record overflow table.
 fn edit_image() -> hirsel_mod.Image {
+    let mut text = list.filled(66060, 0xccu8)
     let mut text_fixups: List[hirsel_mod.TextFixup] = list.new()
     for i in 0 .. 65u64 {
-        list.push(mut text_fixups, text_fixup(8 * i))
+        let at = 8 * i
+        text[at] = 0x8bu8
+        text[at + 1] = 0x05u8
+        list.push(mut text_fixups, text_fixup(at + 2))
     }
     for i in 0 .. 65u64 {
-        list.push(mut text_fixups, text_fixup(65536 + 8 * i))
+        let at = 65536 + 8 * i
+        text[at] = 0x8bu8
+        text[at + 1] = 0x05u8
+        list.push(mut text_fixups, text_fixup(at + 2))
     }
     hirsel_mod.Image(
         header: hirsel_mod.Header(
@@ -107,10 +289,12 @@ fn edit_image() -> hirsel_mod.Image {
             abi: filled_hash(1),
             compiler: filled_hash(2),
             coreir: filled_hash(3),
-            text_align: hirsel_mod.align_64(),
+            text_align: result
+                .unwrap(hirsel_mod
+                .align(int.narrow(hirsel_mod.text_align(hirsel_mod.X86_64Linux)))),
             data_align: hirsel_mod.align_64(),
         ),
-        text: list.filled(65636, 0xccu8),
+        text: take text,
         data: list.filled(EDIT_DATA, 0u8),
         imports: [3u32],
         text_fixups: text_fixups,
@@ -138,7 +322,7 @@ const EDIT_DATA: u64 = 8 * rows.COUNT + 8
 // 65636 (rounds to 65640), then come the data, imports of 32 and text fixups. They use 4096 primary bytes, then a 4-slot table of 4096-byte slots at
 // 4096; homes 1 and 2 put band 0 at 8192 and band 1 at 12288, and the 20480 used bytes
 // round to 32768. Then data fixups 1024, entries 1024, spans 8192, names 8192.
-const FIXUPS_AT: u64 = 2048 + 65640 + EDIT_DATA + 32
+const FIXUPS_AT: u64 = 4096 + 69632 + EDIT_DATA + 32
 
 const SPANS_AT: u64 = FIXUPS_AT + 32768 + 1024 + 1024
 
@@ -155,15 +339,15 @@ fn each_density_lays_out_and_admits_only_its_own_tables() {
     }
     assert(list.len(w.raw) == EDIT_LEN)
     assert(w.raw[13] == 0)
-    assert(w.raw[2048] == 0xcc && w.raw[2047] == 0)
+    assert(w.raw[4096] == 0x8b && w.raw[4095] == 0)
     for i in 0 .. 4096u64 {
         if w.raw[FIXUPS_AT + i] != 0 {
             fail("a primary slot of an overflowed partition is not zero")
         }
     }
-    assert(word(w.raw, FIXUPS_AT + 8192 + 16) == 8)
-    assert(word(w.raw, FIXUPS_AT + 12288) == 65536)
-    assert(word(w.raw, FIXUPS_AT + 12288 + 16) == 65544)
+    assert(word(w.raw, FIXUPS_AT + 8192 + 16) == 10)
+    assert(word(w.raw, FIXUPS_AT + 12288) == 65538)
+    assert(word(w.raw, FIXUPS_AT + 12288 + 16) == 65546)
     assert(word(w.raw, SPANS_AT + 4) == 16 && word(w.raw, SPANS_AT + 8) == 1)
     assert(w.raw[NAMES_AT] == 0x66)
     assert(hirsel_mod.digest(w.raw) == w.digest)
@@ -200,21 +384,20 @@ fn each_density_lays_out_and_admits_only_its_own_tables() {
         Ok(take packed) => take packed,
         Error(why) => fail(take why),
     }
-    assert(list.len(packed.raw) == PACKED_LEN && packed.raw[PACKED_TEXT_AT] == 0xcc)
-    assert(word(packed.raw, PACKED_FIXUPS_AT + 65 * 16) == 65536)
+    assert(list.len(packed.raw) == PACKED_LEN && packed.raw[PACKED_TEXT_AT] == 0x8b)
+    assert(word(packed.raw, PACKED_FIXUPS_AT + 65 * 16) == 65538)
+    assert(list.word_le::[u32](packed.raw, PACKED_TEXT_AT + 2) == int.narrow(69632u64 - 6))
     let read = match hirsel_mod.read(packed.raw) {
         Ok(take read) => take read,
         Error(why) => fail(take why),
     }
-    assert(read.text == m.text && read.spans == m.spans && list.len(read.text_fixups) == 130)
+    assert(read.spans == m.spans && list.len(read.text_fixups) == 130)
+    assert(result.unwrap(hirsel_mod.encode(read)).raw == packed.raw)
 }
 
-// Packed, `cfi` and `sites` are empty, so 9 blocks end the table at 520 and text starts
-// there. Text rounds to 65640 bytes; then the data, imports 8, text fixups 130 * 16,
-// data fixups 16, entries 80, spans 16 and names 8.
-const PACKED_TEXT_AT: u64 = 520
+const PACKED_TEXT_AT: u64 = 4096
 
-const PACKED_FIXUPS_AT: u64 = 520 + 65640 + EDIT_DATA + 8
+const PACKED_FIXUPS_AT: u64 = PACKED_TEXT_AT + 69632 + EDIT_DATA + 8
 
 const PACKED_LEN: u64 = PACKED_FIXUPS_AT + 130 * 16 + 16 + 80 + 16 + 8
 
@@ -634,6 +817,11 @@ fn typed_module_contract_enforces_fixup_kinds_alignments_targets_and_isa() {
     }
 
     // Cross-ISA text fixups are refused on encode; matching ISAs roundtrip all kinds byte-exact.
+    let mut x86_text = list.filled(64, 0x90u8)
+    x86_text[2] = 0x8bu8
+    x86_text[3] = 0x05u8
+    x86_text[10] = 0x8bu8
+    x86_text[11] = 0x05u8
     let mut x86 = hirsel_mod.Image(
         header: hirsel_mod.Header(
             target: hirsel_mod.X86_64Linux,
@@ -642,10 +830,12 @@ fn typed_module_contract_enforces_fixup_kinds_alignments_targets_and_isa() {
             abi: hirsel_mod.abi(),
             compiler: filled_hash(2),
             coreir: filled_hash(3),
-            text_align: hirsel_mod.align_64(),
+            text_align: result
+                .unwrap(hirsel_mod
+                .align(int.narrow(hirsel_mod.text_align(hirsel_mod.X86_64Linux)))),
             data_align: hirsel_mod.align_64(),
         ),
-        text: list.filled(64, 0x90u8),
+        text: take x86_text,
         data: list.filled(hirsel_mod.slot_bytes() + 32, 0u8),
         imports: [],
         text_fixups: [
@@ -685,6 +875,15 @@ fn typed_module_contract_enforces_fixup_kinds_alignments_targets_and_isa() {
 
     let mut arm = clone(x86)
     arm.header.target = hirsel_mod.Aarch64Linux
+    arm
+        .header
+        .text_align = result
+        .unwrap(hirsel_mod.align(int.narrow(hirsel_mod.text_align(hirsel_mod.Aarch64Linux))))
+    let mut arm_text = list.filled(64, 0u8)
+    list.set_word_le(mut arm_text, 0, 0x90000000u32)
+    list.set_word_le(mut arm_text, 4, 0x91000000u32)
+    list.set_word_le(mut arm_text, 8, 0xf9400000u32)
+    arm.text = take arm_text
     arm
         .text_fixups = [
         hirsel_mod.TextFixup(site: 0, kind: hirsel_mod.PageData, addend: 0),

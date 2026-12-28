@@ -44,11 +44,15 @@ launch-laws:
 	read -r _ _ key _ < keys; \
 	record=$$(od -An -v -tx1 "objects/assemblies/$$key" | tr -d ' \n'); \
 	recipe=$${record:0:64}; image=$${record:128:64}; bounds=$${record:256:32}; \
-	read -r missing mismatch wrong unprepared program body program_bounds < cases; \
+	read -r missing mismatch wrong unprepared unrelocated v3 program body program_bounds < cases; \
+	refuse_status() { \
+	    local want=$$1 why=$$2; shift 2; \
+	    if ../pack-check "$$@" >plan 2>refusal; then return 1; else test $$? = "$$want"; fi; \
+	    test ! -s plan; grep -Fq "pack-check: $$why" refusal; \
+	}; \
 	refuse() { \
 	    local why=$$1; shift; \
-	    if ../pack-check "$$@" >plan 2>refusal; then return 1; else test $$? = 1; fi; \
-	    test ! -s plan; grep -Fq "pack-check: $$why" refusal; \
+	    refuse_status 1 "$$why" "$$@"; \
 	}; \
 	corrupt() { \
 	    cp "$$1" original; printf '\0' | dd of="$$1" bs=1 conv=notrunc status=none; \
@@ -63,6 +67,15 @@ launch-laws:
 	refuse 'assembly factory does not match recipe' "$$recipe" "$$bounds" "$$mismatch"; \
 	refuse 'assembly factory does not match recipe' "$$recipe" "$$bounds" "$$wrong"; \
 	refuse 'assembly Prepare does not match recipe' "$$recipe" "$$bounds" "$$unprepared"; \
+	refuse_status 2 'module identity or layout' "$$recipe" "$$bounds" "$$unrelocated"; \
+	refuse_status 2 'packed image uses retired format v3; deploy the App again' "$$recipe" "$$bounds" "$$v3"; \
+	cp "objects/images/$$image" original; printf '\0' | dd of="objects/images/$$image" bs=1 conv=notrunc status=none; \
+	refuse_status 2 'not a module' "$$recipe" "$$bounds" "$$image"; \
+	mv original "objects/images/$$image"; \
+	chmod 0000 "objects/images/$$image"; \
+	refuse_status 1 "cannot read objects/images/$$image" "$$recipe" "$$bounds" "$$image"; \
+	test -f "objects/images/$$image"; \
+	chmod 0600 "objects/images/$$image"; \
 	refuse 'not a serving Place' "$$program" "$$program_bounds" "$$image"; \
 	corrupt "objects/bodies/$$body" 'object hash'; \
 	corrupt "objects/recipes/$$recipe" 'Hash('
