@@ -73,8 +73,31 @@ fn h1_set_credit(mut group: EdgeTransportLoop, id: u64, credit: u64) {
     }
 }
 
-// The serial of a protected connection, and the Close code when the ingress itself ended
-// its session.
+fn tell_launcher(mut group: EdgeTransportLoop, kind: u8, id: u64, serial: u64, take body: Bytes) {
+    deque.push_back(mut group.notices, FrontNotice(kind, id, serial, body: take body))
+}
+
+// A connection that ended after its notice was queued has only its receipt to tell.
+fn front_next_notice(mut group: EdgeTransportLoop) -> Option[FrontNotice] {
+    while let Some(take notice) = deque.pop_front(mut group.notices) {
+        if notice.kind == INGRESS_STOPPED || map.contains(group.clients.connections, notice.id) {
+            return Some(take notice)
+        }
+    }
+    None
+}
+
+// Reads on once the launcher took enough of the notices that stopped the last round.
+fn front_resume_reading(mut group: EdgeTransportLoop) waits {
+    if group.input.held && deque.len(group.notices) < FRONT_NOTICES_MAX {
+        group.input.held = false
+        let mut dest = ThroughLanes
+        let _ = front_shared_ready(mut group, mut dest)
+    }
+}
+
+// The serial of a protected connection. When the ingress itself ended its session, also the
+// Close code, and for a message that is too big the limit it passed.
 fn h1_protected_end(group: EdgeTransportLoop, id: u64) -> Option[(u64, Bytes)] {
     let Some(conn) = map.get(group.clients.h1_readers, id) else {
         return None
@@ -83,6 +106,9 @@ fn h1_protected_end(group: EdgeTransportLoop, id: u64) -> Option[(u64, Bytes)] {
     match view conn.phase {
         H1ProtectedHead(serial, _, Closing(Some(code))) => {
             std.codec.put_u16(mut why, code)
+            if code == CLOSE_TOO_BIG {
+                std.codec.put_u64(mut why, protected_hello_max(group.limits.frame))
+            }
             Some((serial, take why))
         },
         H1Browser(serial, ..)
@@ -105,10 +131,7 @@ fn h1_finish(mut group: EdgeTransportLoop, id: u64, mut dest: FrontDestination) 
             let ended = h1_protected_end(group, id)
             let _ = remove_front_transport(mut group, id, true)
             if let Some((serial, take why)) = take ended {
-                list.push(
-                    mut group.clients.stopped,
-                    ProtectedStop(connection: id, serial, why: take why),
-                )
+                tell_launcher(mut group, INGRESS_STOPPED, id, serial, take why)
             }
             true
         },
@@ -421,14 +444,7 @@ fn h1_step_head(
                     }
                     conn.buffered = list.new()
                     conn.legs = 1u64
-                    if let Error(
-                        _,
-                    ) = channel.try_send(
-                        group.events,
-                        H1Protected(INGRESS_OPENING, id, 1u64, take data),
-                    ) {
-                        return h1_refuse(mut group, id, take conn, 503u16, true, mut dest)
-                    }
+                    tell_launcher(mut group, INGRESS_OPENING, id, 1u64, take data)
                     map.insert(mut group.clients.h1_readers, id, take conn)
                     return true
                 }
@@ -1481,18 +1497,10 @@ fn h1_on_shared_piece(
                     },
                     Message(take frame) => {
                         conn.buffered = clone(list.slice(piece, cursor, list.len(piece)))
-                        if let Ok(
-                            (),
-                        ) = channel.try_send(
-                            group.events,
-                            H1Protected(INGRESS_HELLO, id, serial, take frame),
-                        ) {
-                            conn.phase = H1ProtectedHead(serial, expiry, step)
-                            map.insert(mut group.clients.h1_readers, id, take conn)
-                            return true
-                        }
-                        refused = 1013u16
-                        break
+                        tell_launcher(mut group, INGRESS_HELLO, id, serial, take frame)
+                        conn.phase = H1ProtectedHead(serial, expiry, step)
+                        map.insert(mut group.clients.h1_readers, id, take conn)
+                        return true
                     },
                     std.websocket.Closed(control) => {
                         // RFC 6455 section 5.5.1: answer with the code the client sent.
@@ -1859,7 +1867,7 @@ fn h1_cut_protected(mut group: EdgeTransportLoop, id: u64, serial: u64) waits {
     let stopped = front_abort_origin(mut group, id)
     let _ = remove_front_transport(mut group, id, false)
     if stopped {
-        list.push(mut group.clients.stopped, ProtectedStop(connection: id, serial, why: take why))
+        tell_launcher(mut group, INGRESS_STOPPED, id, serial, take why)
     }
 }
 
@@ -1880,6 +1888,9 @@ fn h1_protected_closing(mut group: EdgeTransportLoop, id: u64, why: Option[u16])
     }
     map.insert(mut group.clients.h1_readers, id, take conn)
 }
+
+/// A message passed the listener's size limit (RFC 6455 section 7.4.1).
+const CLOSE_TOO_BIG: u16 = 1009
 
 /// The host has no room. Before the 101 it becomes the HTTP answer 503.
 const CLOSE_NO_ROOM: u16 = 1013

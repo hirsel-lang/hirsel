@@ -464,6 +464,7 @@ fn ingress_site(e: Edge, h2: Option[IngressH2], raw: Bytes) -> bool {
 type IngressEvent: send =
     IngressOrder(Bytes)
     | IngressLost
+    | IngressWritten
     | IngressEnded(u64, bool)
     | IngressWithdrew(u64)
     | IngressRoom(u64, u64)
@@ -553,12 +554,58 @@ fn run_ingress_link(take job: IngressLink) waits {
     let _ = channel.send(events, IngressLinked(ticket, take answer))
 }
 
-fn ingress_linked(mut output: WriteHalf, ticket: u64, answer: Bytes) -> bool waits {
+fn ingress_linked(mut output: IngressOutput, ticket: u64, answer: Bytes) -> bool waits {
     let mut body: Bytes = list.with_capacity(9u64 + list.len(answer))
     std.codec.put_u8(mut body, INGRESS_LINKED)
     std.codec.put_u64(mut body, ticket)
     list.append(mut body, answer)
-    send_frame(mut output, body, INGRESS_FRAME, Never)
+    send_ingress_frame(mut output, take body, INGRESS_FRAME)
+}
+
+// The loop never waits on the launcher's socket: the launcher may itself be waiting for the
+// loop to take an order. Half of the frames here are for notices, the rest for answers.
+const INGRESS_FRAMES: u64 = 2 * FRONT_NOTICES_MAX
+
+type IngressOutput {
+    frames: Sender[Bytes],
+    sent: u64,
+    // How many of them the writer put on the socket.
+    written: Latest[u64],
+}
+
+fn ingress_unwritten(output: IngressOutput) -> u64 noalloc {
+    let written: u64 = latest.read(output.written)
+    output.sent - written
+}
+
+fn send_ingress_frame(mut output: IngressOutput, take body: Bytes, maximum: u64) -> bool waits {
+    if list.len(body) > maximum {
+        return false
+    }
+    output.sent += 1u64
+    result.is_ok(channel.send(output.frames, take body))
+}
+
+fn write_ingress_frames(
+    take sink: WriteHalf,
+    take frames: Receiver[Bytes],
+    take told: Latest[u64],
+    take events: Sender[IngressEvent],
+) waits {
+    let mut output = take sink
+    let mut written = 0u64
+    while let Ok(take frame) = channel.receive(frames) {
+        if !send_frame(mut output, frame, list.len(frame), Never) {
+            let _ = channel.send(events, IngressLost)
+            return
+        }
+        written += 1u64
+        latest.publish(told, arc.new(written))
+        if channel.depth(frames) == 0u64 {
+            // wake-only: a full queue wakes the loop too, and it reads the count on every turn.
+            let _ = channel.try_send(events, IngressWritten)
+        }
+    }
 }
 
 fn read_ingress_orders(take source: ReadHalf, take events: Sender[IngressEvent]) waits {
@@ -658,11 +705,11 @@ fn run_ingress_withdrawal(take job: IngressWithdrawal) waits {
     let _ = channel.send(events, IngressWithdrew(transfer))
 }
 
-fn ingress_notice(mut output: WriteHalf, kind: u8, transfer: u64) -> bool waits {
+fn ingress_notice(mut output: IngressOutput, kind: u8, transfer: u64) -> bool waits {
     let mut body: Bytes = list.with_capacity(9u64)
     std.codec.put_u8(mut body, kind)
     std.codec.put_u64(mut body, transfer)
-    send_frame(mut output, body, INGRESS_FRAME, Never)
+    send_ingress_frame(mut output, take body, INGRESS_FRAME)
 }
 
 fn ingress_mailbox_slots(sockets_max: u64) -> u64 noalloc {
@@ -922,12 +969,22 @@ fn start_ingress_h2(
     ))
 }
 
+fn send_front_notice(mut output: IngressOutput, notice: FrontNotice) -> bool waits {
+    let mut frame: Bytes = list.with_capacity(17u64 + list.len(notice.body))
+    std.codec.put_u8(mut frame, notice.kind)
+    std.codec.put_u64(mut frame, notice.id)
+    std.codec.put_u64(mut frame, notice.serial)
+    list.append(mut frame, notice.body)
+    send_ingress_frame(mut output, take frame, INGRESS_MAX_FRAME + 58u64)
+}
+
 fn on_ingress_h2(mut edge: IngressH2, take ev: FrontEvent) waits {
     let mut dest = ThroughLanes
     let _ = on_front_transport(mut edge.group, take ev, mut dest)
 }
 
 fn front_transport_deadline(mut group: EdgeTransportLoop) -> u64 waits {
+    front_resume_reading(mut group)
     let mut dest = ThroughLanes
     h2_group_pump(mut group, mut dest)
     let _ = front_writer_pump(mut group, mut dest)
@@ -945,34 +1002,23 @@ fn front_transport_deadline(mut group: EdgeTransportLoop) -> u64 waits {
     )
 }
 
-fn send_protected_notice(
-    mut output: WriteHalf,
-    kind: u8,
-    connection: u64,
-    serial: u64,
-    data: Bytes,
-) -> bool waits {
-    let mut body: Bytes = list.with_capacity(17u64 + list.len(data))
-    std.codec.put_u8(mut body, kind)
-    std.codec.put_u64(mut body, connection)
-    std.codec.put_u64(mut body, serial)
-    list.append(mut body, data)
-    send_frame(mut output, body, INGRESS_MAX_FRAME + 58u64, Never)
-}
-
-fn send_protected_stops(mut output: WriteHalf, mut group: EdgeTransportLoop) -> bool waits {
-    for stop in replace(mut group.clients.stopped, list.new()) {
-        if !send_protected_notice(
-            mut output,
-            INGRESS_STOPPED,
-            stop.connection,
-            stop.serial,
-            stop.why,
-        ) {
-            return false
+// One turn of the listener group: hands on what the launcher has room for, and reads clients
+// again as places come free. `None` means the link ended.
+fn front_turn(mut group: EdgeTransportLoop, mut output: IngressOutput) -> Option[u64] waits {
+    loop {
+        let next = front_transport_deadline(mut group)
+        while ingress_unwritten(output) < FRONT_NOTICES_MAX {
+            let Some(take notice) = front_next_notice(mut group) else {
+                break
+            }
+            if !send_front_notice(mut output, notice) {
+                return None
+            }
+        }
+        if !group.input.held || deque.len(group.notices) >= FRONT_NOTICES_MAX {
+            return Some(next)
         }
     }
-    true
 }
 
 fn drain_ingress_h2(take edge: IngressH2, from: Receiver[IngressEvent], deadline: u64) waits {
@@ -980,6 +1026,12 @@ fn drain_ingress_h2(take edge: IngressH2, from: Receiver[IngressEvent], deadline
     let clock = h2.group.clock
     while (h2_conn_count(h2.group) > 0u64 || map.len(h2.group.clients.connections) > 0u64)
         && host.mono_ns(clock) < deadline {
+        // The launcher is gone, so nobody waits for these notices.
+        h2.group.notices = deque.new()
+        while h2.group.input.held {
+            front_resume_reading(mut h2.group)
+            h2.group.notices = deque.new()
+        }
         let next = order.min(front_transport_deadline(mut h2.group), deadline)
         match channel.receive_until(from, At(clock, next)) {
             Ok(IngressH2Event(take ev)) => on_ingress_h2(mut h2, take ev),
@@ -990,6 +1042,7 @@ fn drain_ingress_h2(take edge: IngressH2, from: Receiver[IngressEvent], deadline
             Ok(
                 runner.IngressOrder(..)
                     | runner.IngressLost
+                    | runner.IngressWritten
                     | runner.IngressEnded(..)
                     | runner.IngressWithdrew(..)
                     | runner.IngressRoom(..)
@@ -1282,7 +1335,7 @@ fn publish_ingress_routes(
     }
 }
 
-fn send_site_status(mut output: WriteHalf, named: u64, ready: bool) -> bool waits {
+fn send_site_status(mut output: IngressOutput, named: u64, ready: bool) -> bool waits {
     let mut answer: Bytes = list.new()
     std.codec.put_u8(mut answer, INGRESS_SITE)
     std.codec.put_u64(mut answer, named)
@@ -1294,10 +1347,10 @@ fn send_site_status(mut output: WriteHalf, named: u64, ready: bool) -> bool wait
             0u8
         },
     )
-    send_frame(mut output, answer, INGRESS_SITE_MAX, Never)
+    send_ingress_frame(mut output, take answer, INGRESS_SITE_MAX)
 }
 
-fn refuse_ingress_command(mut output: WriteHalf, raw: Bytes) -> bool waits {
+fn refuse_ingress_command(mut output: IngressOutput, raw: Bytes) -> bool waits {
     let mut at = 0u64
     let Ok(tag) = std.codec.take_u8(raw, mut at) else {
         return false
@@ -1319,7 +1372,7 @@ fn refuse_ingress_command(mut output: WriteHalf, raw: Bytes) -> bool waits {
 
 fn apply_ingress_command(
     mut state: IngressSupervisor,
-    mut output: WriteHalf,
+    mut output: IngressOutput,
     take frame: IngressFrame,
     directory: FrontDirectory,
     to: Sender[IngressEvent],
@@ -1358,7 +1411,7 @@ fn apply_ingress_command(
                     std.codec.put_u64(mut body, named)
                     std.codec.put_u64(mut body, cap.requested)
                     std.codec.put_u64(mut body, cap.available)
-                    send_frame(mut output, body, INGRESS_FRAME, Never)
+                    send_ingress_frame(mut output, take body, INGRESS_FRAME)
                 },
             }
         },
@@ -1592,7 +1645,19 @@ fn supervise_ingress_loop(
     tls: EdgeTls,
 ) -> Result[(), StartError] waits {
     let (take source, take sink) = net.split(take session)
-    let mut output = take sink
+    let (frames, unsent): (Sender[Bytes], Receiver[Bytes]) = channel.new(INGRESS_FRAMES)
+    let written = latest.new(arc.new(0u64))
+    let writer_written = latest.handle(written)
+    let mut output = IngressOutput(frames: take frames, sent: 0u64, written: take written)
+    let _writing = task.spawn(
+        tasks,
+        bytes 1048576u64,
+        take sink,
+        take unsent,
+        take writer_written,
+        channel.sender(to),
+        write_ingress_frames,
+    )
     let _reading = task.spawn(
         tasks,
         bytes 1048576u64,
@@ -1688,7 +1753,7 @@ fn supervise_ingress_loop(
             list.push(mut served, (string.new(), EDGE_NEVER))
         }
         for (name, end) in served {
-            if !send_frame(mut output, certified_frame(name, end), INGRESS_MAX_FRAME, Never) {
+            if !send_ingress_frame(mut output, certified_frame(name, end), INGRESS_MAX_FRAME) {
                 return Ok(())
             }
         }
@@ -1740,13 +1805,11 @@ fn supervise_ingress_loop(
             }
         }
         let next = match state.h2 {
-            Some(mut h2) => front_transport_deadline(mut h2.group),
+            Some(mut h2) => match front_turn(mut h2.group, mut output) {
+                Some(at) => at,
+                None => break,
+            },
             None => FRONT_NEVER_NS,
-        }
-        if let Some(mut h2) = state.h2 {
-            if !send_protected_stops(mut output, mut h2.group) {
-                break
-            }
         }
         let arrived = if next == FRONT_NEVER_NS {
             match channel.receive(from) {
@@ -1762,6 +1825,7 @@ fn supervise_ingress_loop(
         }
         let (kind, transfer) = match take arrived {
             IngressLost => break,
+            IngressWritten => continue,
             IngressRowsReady => {
                 rows_ready = true
                 continue
@@ -1770,11 +1834,10 @@ fn supervise_ingress_loop(
                 let mut sent = true
                 for (name, end) in changed {
                     sent = sent
-                        && send_frame(
+                        && send_ingress_frame(
                             mut output,
                             certified_frame(name, end),
                             INGRESS_MAX_FRAME,
-                            Never,
                         )
                 }
                 if !sent {
@@ -1785,7 +1848,7 @@ fn supervise_ingress_loop(
             IngressRowsRefused(take refused) => {
                 state.rows_refused = take refused
                 let frame = edge_refusals_frame(state.rows_refused, state.h3_refused)
-                if !send_frame(mut output, frame, EDGE_SNAPSHOT_MAX, Never) {
+                if !send_ingress_frame(mut output, take frame, EDGE_SNAPSHOT_MAX) {
                     break
                 }
                 continue
@@ -1793,7 +1856,7 @@ fn supervise_ingress_loop(
             IngressH3Refused(take refused) => {
                 state.h3_refused = take refused
                 let frame = edge_refusals_frame(state.rows_refused, state.h3_refused)
-                if !send_frame(mut output, frame, EDGE_SNAPSHOT_MAX, Never) {
+                if !send_ingress_frame(mut output, take frame, EDGE_SNAPSHOT_MAX) {
                     break
                 }
                 continue
@@ -1819,20 +1882,7 @@ fn supervise_ingress_loop(
                 continue
             },
             IngressH2Event(take ev) => {
-                if let H1Protected(..) = view ev {
-                    let H1Protected(kind, id, serial, take data) = take ev else {
-                        fail("unreachable")
-                    }
-                    let Some(transport) = view state.h2 else {
-                        continue
-                    }
-                    if !map.contains(transport.group.clients.connections, id) {
-                        continue
-                    }
-                    if !send_protected_notice(mut output, kind, id, serial, data) {
-                        break
-                    }
-                } else if let Some(mut h2) = state.h2 {
+                if let Some(mut h2) = state.h2 {
                     on_ingress_h2(mut h2, take ev)
                 }
                 continue
@@ -1851,7 +1901,7 @@ fn supervise_ingress_loop(
                 std.codec.put_u8(mut body, INGRESS_SOUGHT)
                 std.codec.put_u64(mut body, ticket)
                 list.append(mut body, key)
-                if !send_frame(mut output, body, INGRESS_FRAME, Never) {
+                if !send_ingress_frame(mut output, take body, INGRESS_FRAME) {
                     break
                 }
                 continue

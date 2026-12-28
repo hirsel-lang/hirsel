@@ -1607,18 +1607,14 @@ fn protected_law_socket(
 
 fn protected_law_frame(
     mut group: EdgeTransportLoop,
-    inbox: Receiver[FrontEvent],
     noted: Receiver[u64],
     id: u64,
     until: Until,
 ) -> Bytes waits {
     loop {
-        if let Ok(take event) = channel.try_receive(inbox) {
-            let H1Protected(tag, socket, serial, take frame) = take event else {
-                fail("unexpected protected event")
-            }
-            assert(tag == INGRESS_HELLO && socket == id && serial == 1u64)
-            return take frame
+        if let Some(take notice) = front_next_notice(mut group) {
+            assert(notice.kind == INGRESS_HELLO && notice.id == id && notice.serial == 1u64)
+            return clone(notice.body)
         }
         let _ = result.unwrap(channel.receive_until(noted, until))
         let mut dest = ThroughLanes
@@ -1641,12 +1637,17 @@ fn protected_law_ended(
         assert(front_shared_ready(mut group, mut dest))
         let mut dest = ThroughLanes
         assert(front_writer_pump(mut group, mut dest))
-        if let Some(take stop) = list.pop(mut group.clients.stopped) {
-            break take stop
+        if let Some(take notice) = front_next_notice(mut group) {
+            break take notice
         }
         let _ = result.unwrap(channel.receive_until(noted, until))
     }
-    assert(receipt.connection == id && receipt.serial == 1u64 && receipt.why == why)
+    assert(
+        receipt.kind == INGRESS_STOPPED
+            && receipt.id == id
+            && receipt.serial == 1u64
+            && receipt.body == why,
+    )
     let mut got: Bytes = list.with_capacity(16u64)
     assert(read_exact(mut peer, mut got, list.len(sent), until) && got == sent)
     list.clear(mut got)
@@ -1672,6 +1673,79 @@ fn protected_law_reads(mut group: EdgeTransportLoop, mut peer: ReadHalf, sent: B
     assert(got == sent)
 }
 
+// The notices for the launcher are bounded: at the bound no client is read, and one place
+// lets one more message in.
+@test
+fn a_full_notice_list_stops_reading(n: Net, clock: Clock, tasks: Tasks) -> Result[(), ()] waits {
+    let until = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 5000u64))
+    let (notes, noted): (Sender[u64], Receiver[u64]) = channel.new(16u64)
+    let shared = result.unwrap(host.shared_receive(notes, 0u64))
+    let (events, inbox): (Sender[FrontEvent], Receiver[FrontEvent]) = channel.new(16u64)
+    let mut group = edge_transport_loop(
+        tasks,
+        clock,
+        std.http.defaults(),
+        GroupLimits(
+            generation: 1u64,
+            frame: 4096u64,
+            reader_bytes: 4096u64,
+            writer_bytes: 4096u64,
+            scratch: 0u64,
+
+            wire_wants_max: 64u64,
+            calls_max: 256u32,
+        ),
+        result.unwrap(std.router.published_index(list.new())),
+        None,
+        Some(take shared),
+        take events,
+    )
+    let mut peers: List[(ReadHalf, WriteHalf)] = list.new()
+    for id in 1u64 .. FRONT_NOTICES_MAX + 2u64 {
+        list.push(mut peers, protected_law_socket(mut group, n, id, until))
+        h1_output_protected(mut group, id, 1u64, host.wall_ms(clock) + 5000u64, b"\x82\x02ok")
+        let mut one = b"\x82\x81\x00\x00\x00\x00"
+        list.push(mut one, (int.truncate(id) : u8))
+        let _ = result.unwrap(std.net.send_all(mut peers[id - 1u64].1, one, b"", until))
+    }
+    while !group.input.held {
+        // A round that took its share wakes the group through its own events.
+        if result.is_err(channel.try_receive(inbox)) {
+            let _ = result.unwrap(channel.receive_until(noted, until))
+        }
+        let mut dest = ThroughLanes
+        assert(front_shared_ready(mut group, mut dest))
+    }
+    assert(deque.len(group.notices) == FRONT_NOTICES_MAX)
+    front_resume_reading(mut group)
+    assert(group.input.held && deque.len(group.notices) == FRONT_NOTICES_MAX)
+    // The host keeps a session's Place awake until it hears of the end, so the bound never
+    // drops an end. The message of the ended session goes nowhere.
+    let ended = option.unwrap(deque.front(group.notices)).id
+    h1_cut_protected(mut group, ended, 1u64)
+    assert(deque.len(group.notices) == FRONT_NOTICES_MAX + 1u64)
+    let mut told: Map[u64, u64] = map.new()
+    for round in 0u64 .. FRONT_NOTICES_MAX + 1u64 {
+        let notice = option.unwrap(front_next_notice(mut group))
+        assert(!map.contains(told, notice.id))
+        if notice.id == ended {
+            assert(notice.kind == INGRESS_STOPPED && notice.serial == 1u64)
+        } else {
+            assert(notice.kind == INGRESS_HELLO)
+            assert(notice.body == [(int.truncate(notice.id) : u8)])
+        }
+        map.insert(mut told, notice.id, round)
+        front_resume_reading(mut group)
+        while round == 0u64 && deque.len(group.notices) < FRONT_NOTICES_MAX {
+            let _ = result.unwrap(channel.receive_until(noted, until))
+            let mut dest = ThroughLanes
+            assert(front_shared_ready(mut group, mut dest))
+        }
+    }
+    assert(option.is_none(front_next_notice(mut group)))
+    Ok(())
+}
+
 @test
 fn protected_origin_cuts_one_tcp_writer(
     n: Net,
@@ -1681,7 +1755,7 @@ fn protected_origin_cuts_one_tcp_writer(
     let until = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 5000u64))
     let (notes, noted): (Sender[u64], Receiver[u64]) = channel.new(16u64)
     let shared = result.unwrap(host.shared_receive(notes, 0u64))
-    let (events, inbox): (Sender[FrontEvent], Receiver[FrontEvent]) = channel.new(16u64)
+    let (events, _inbox): (Sender[FrontEvent], Receiver[FrontEvent]) = channel.new(16u64)
     let mut cfg = std.http.defaults()
     cfg.sockets_max = 2u64
     let mut group = edge_transport_loop(
@@ -1722,22 +1796,20 @@ fn protected_origin_cuts_one_tcp_writer(
     assert(read_exact(mut bob, mut second, 4u64, until) && second == data)
     let two = b"\x82\x81\x01\x02\x03\x04@\x82\x81\x01\x02\x03\x04C"
     let _ = result.unwrap(std.net.send_all(mut alice_out, two, b"", until))
-    assert(protected_law_frame(mut group, inbox, noted, 1u64, until) == b"A")
+    assert(protected_law_frame(mut group, noted, 1u64, until) == b"A")
     let mut dest = ThroughLanes
     assert(front_shared_ready(mut group, mut dest))
-    assert(result.is_err(channel.try_receive(inbox)))
+    assert(option.is_none(front_next_notice(mut group)))
     h1_output_protected(mut group, 1u64, 1u64, expiry, clone(data))
-    assert(protected_law_frame(mut group, inbox, noted, 1u64, until) == b"B")
+    assert(protected_law_frame(mut group, noted, 1u64, until) == b"B")
     // This queued response must be discarded by the hard cut.
     h1_cut_protected(mut group, 1u64, 1u64)
-    let Some(cut) = list.pop(mut group.clients.stopped) else {
-        fail("no physical stop")
-    }
-    assert(cut.connection == 1u64 && cut.serial == 1u64)
+    let stopped = option.unwrap(front_next_notice(mut group))
+    assert(stopped.kind == INGRESS_STOPPED && stopped.id == 1u64 && stopped.serial == 1u64)
     list.clear(mut first)
     assert(result.unwrap(host.recv_bounded(mut alice, mut first, 4u64, until)) == 0u64)
     let _ = result.unwrap(std.net.send_all(mut bob_out, b"\x82\x81\x01\x02\x03\x04C", b"", until))
-    assert(protected_law_frame(mut group, inbox, noted, 2u64, until) == b"B")
+    assert(protected_law_frame(mut group, noted, 2u64, until) == b"B")
     h1_output_protected(mut group, 2u64, 1u64, expiry, clone(data))
     let mut dest = ThroughLanes
     assert(front_writer_pump(mut group, mut dest))
@@ -1761,7 +1833,7 @@ fn protected_origin_cuts_one_tcp_writer(
         b"",
         until,
     ))
-    assert(protected_law_frame(mut group, inbox, noted, 2u64, until) == b"AB")
+    assert(protected_law_frame(mut group, noted, 2u64, until) == b"AB")
     h1_output_protected(mut group, 2u64, 1u64, expiry, clone(data))
     protected_law_reads(mut group, mut bob, b"\x8a\x01A\x82\x02ok")
     // RFC 6455 section 5.5.1: the client's Close is answered with a Close of the same code,
@@ -1780,7 +1852,7 @@ fn protected_origin_cuts_one_tcp_writer(
     list.clear(mut second)
     assert(read_exact(mut carol, mut second, 4u64, until) && second == data)
     let _ = result.unwrap(std.net.send_all(mut carol_out, b"\x82\x81\x01\x02\x03\x04C", b"", until))
-    assert(protected_law_frame(mut group, inbox, noted, 3u64, until) == b"B")
+    assert(protected_law_frame(mut group, noted, 3u64, until) == b"B")
     h1_output_protected(mut group, 3u64, 1u64, expiry, clone(data))
     h1_close_protected(mut group, 3u64, 1u64, 4401u16, false)
     protected_law_ended(mut group, noted, 3u64, mut carol, b"\x88\x02\x11\x31", b"", until)
@@ -1820,27 +1892,6 @@ fn protected_origin_cuts_one_tcp_writer(
         map.insert(mut group.clients.h1_readers, id, take unopened)
         h1_close_protected(mut group, id, 1u64, code, false)
         protected_law_ended(mut group, noted, id, mut dave, want, b"", until)
-    }
-    // Sessions that end while the ingress has no room for one more event: the host keeps a
-    // session's Place awake until it hears of the end, so it hears of each.
-    let (take host_end, take ingress_end) = cold_control_pair(n)
-    let (take told, _) = net.split(take host_end)
-    let (_, take telling) = net.split(take ingress_end)
-    let mut notices = take told
-    let mut output = take telling
-    for id in 8u64 .. 11 {
-        let _ = protected_law_socket(mut group, n, id, until)
-    }
-    while let Ok(()) = channel.try_send(group.events, LinkRoom) {}
-    for id in 8u64 .. 11 {
-        h1_cut_protected(mut group, id, 1u64)
-    }
-    assert(send_protected_stops(mut output, mut group))
-    for id in 8u64 .. 11 {
-        let mut want: Bytes = [INGRESS_STOPPED]
-        std.codec.put_u64(mut want, id)
-        std.codec.put_u64(mut want, 1u64)
-        assert(read_frame(mut notices, INGRESS_MAX_FRAME, until) == Some(take want))
     }
     Ok(())
 }
@@ -1956,7 +2007,6 @@ fn reactor_drain(take inbox: Receiver[FrontEvent]) -> u64 waits {
                 | runner.H1LegProbe(..)
                 | runner.H1GuardVerdict(..)
                 | runner.H1PlaceFound(..)
-                | runner.H1Protected(..)
                 | runner.H1LegDone(..)
                 | runner.WriteLegReady(..)
                 | runner.RelayedRowPiece(..)
