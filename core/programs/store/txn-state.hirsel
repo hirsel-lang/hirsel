@@ -128,7 +128,7 @@ pkg opaque type TxOwned {
     local_cache: Option[core.Cell[TxLocalCache]],
     // The streams section's ops (§1.8). `extra_bytes` is that section with
     // its 5-byte head, when it has ops, plus the CALL section's bytes.
-    stream_ops: pages.DataOps,
+    stream_ops: Option[Box[pages.DataOps]],
     window_commit: Option[WindowCommit],
     keyed: Option[Box[format.KeyedDraft]],
     // Layers beneath `ops`, oldest first. The last `own` are this Tx's own
@@ -149,6 +149,24 @@ pkg opaque type TxOwned {
 
 pkg fn draft_record_bytes() -> u64 {
     option.unwrap(charge.boxed(bytes[TxOwned]))
+}
+
+fn stream_ops_empty(ops: pages.DataOps) -> bool {
+    pages.data_row_count(ops.rows) == 0
+        && option.is_none(ops.rows.rest)
+        && option.is_none(ops.rows.arena)
+        && map.is_empty(ops.slots)
+        && map.is_empty(ops.fingerprints)
+        && map.is_empty(ops.cells)
+        && map.is_empty(ops.logs)
+}
+
+fn stream_ops_box(take ops: pages.DataOps) -> Option[Box[pages.DataOps]] {
+    if stream_ops_empty(ops) {
+        None
+    } else {
+        Some(box.new(take ops))
+    }
 }
 
 // The layer and row name the next staged op. Replacements of consumed
@@ -415,7 +433,7 @@ pkg type Drafted[R, E] {
     cell_priors: Map[u32, u32],
     tiered_writes: Option[Box[TieredWrites]],
     view_tree: Option[TxView],
-    stream_ops: pages.DataOps,
+    stream_ops: Option[Box[pages.DataOps]],
     window_commit: Option[WindowCommit],
     extra_bytes: u64,
     counts: TxStageCounts,
@@ -441,7 +459,7 @@ pkg fn drafted_tx[Event: inert + shareable + send, R, E](
         cell_priors: take cell_priors,
         tiered_writes: take tiered_writes,
         local_cache: take local_cache,
-        stream_ops: take stream_ops,
+        stream_ops: take stream_ops_box,
         window_commit: take window_commit,
         extra_bytes: extra_bytes,
         counts: counts,
@@ -474,7 +492,7 @@ pkg fn drafted_tx[Event: inert + shareable + send, R, E](
         cell_priors: take cell_priors,
         tiered_writes: take tiered_writes,
         view_tree: take cached,
-        stream_ops: take stream_ops,
+        stream_ops: take stream_ops_box,
         window_commit: take window_commit,
         extra_bytes: extra_bytes,
         counts: counts,
@@ -487,9 +505,13 @@ pkg fn drafted_tx[Event: inert + shareable + send, R, E](
 // to copy. When it overruns, restore this overlay once the work is dropped.
 pkg fn freeze[Event: inert + shareable + send](mut tx: TxState[Event]) {
     tx.owned.append = map.new()
+    let stream_ops = match replace(mut tx.owned.stream_ops, None) {
+        Some(take boxed) => box.unbox(take boxed),
+        None => pages.empty_ops(),
+    }
     let layer = pages.Staged(
         ops: replace(mut tx.owned.ops, pages.empty_ops()),
-        stream_ops: replace(mut tx.owned.stream_ops, pages.empty_ops()),
+        stream_ops: take stream_ops,
     )
     list.push(mut tx.owned.below, arc.new(take layer))
     tx.owned.own += 1
@@ -502,7 +524,7 @@ pkg fn restore_frozen[Event: inert + shareable + send](mut tx: TxState[Event]) {
     match arc.try_unwrap(take top) {
         Ok(pages.Staged(ops: take ops, stream_ops: take stream_ops)) => {
             tx.owned.ops = take ops
-            tx.owned.stream_ops = take stream_ops
+            tx.owned.stream_ops = stream_ops_box(take stream_ops)
             tx.owned.own -= 1
         },
         Error(take shared) => list.push(mut tx.owned.below, take shared),
@@ -539,15 +561,13 @@ fn fold_own[Event: inert + shareable + send](mut tx: TxState[Event]) {
         fold_ops(mut streams, tx.owned.below, true, None, take so)
     }
     fold_ops(mut data, tx.owned.below, false, None, replace(mut tx.owned.ops, pages.empty_ops()))
-    fold_ops(
-        mut streams,
-        tx.owned.below,
-        true,
-        None,
-        replace(mut tx.owned.stream_ops, pages.empty_ops()),
-    )
+    let current_stream_ops = match replace(mut tx.owned.stream_ops, None) {
+        Some(take boxed) => box.unbox(take boxed),
+        None => pages.empty_ops(),
+    }
+    fold_ops(mut streams, tx.owned.below, true, None, take current_stream_ops)
     tx.owned.ops = take data
-    tx.owned.stream_ops = take streams
+    tx.owned.stream_ops = stream_ops_box(take streams)
 }
 
 // Stages `newer`'s rows over `ops` in their first-write order.
@@ -675,7 +695,7 @@ pkg fn install[Event: inert + shareable + send, R, E](
         cell_priors: take cell_priors,
         tiered_writes: take tiered_writes,
         view_tree: take cached,
-        stream_ops: take stream_ops,
+        stream_ops: take stream_ops_boxed,
         window_commit: take window_commit,
         extra_bytes: extra_bytes,
         counts: counts,
@@ -684,10 +704,19 @@ pkg fn install[Event: inert + shareable + send, R, E](
     fold_own(mut tx)
     tx.owned.ids = ids
     merge_tx_abort(mut tx.owned.abort, take abort)
-    let had_streams = pages.data_row_count(tx.owned.stream_ops.rows) != 0u64
+    let stream_ops = match take stream_ops_boxed {
+        Some(take boxed) => box.unbox(take boxed),
+        None => pages.empty_ops(),
+    }
+    let mut current_stream_ops = match replace(mut tx.owned.stream_ops, None) {
+        Some(take boxed) => box.unbox(take boxed),
+        None => pages.empty_ops(),
+    }
+    let had_streams = pages.data_row_count(current_stream_ops.rows) != 0u64
         || list.len(tx.owned.below) != 0u64
     let added_streams = pages.data_row_count(stream_ops.rows) != 0u64
-    fold_ops(mut tx.owned.stream_ops, tx.owned.below, true, None, take stream_ops)
+    fold_ops(mut current_stream_ops, tx.owned.below, true, None, take stream_ops)
+    tx.owned.stream_ops = stream_ops_box(take current_stream_ops)
     if added_streams {
         tx.owned.window_commit = if !had_streams {
             take window_commit
@@ -2249,7 +2278,7 @@ fn new_owned(start: TxStart, own_cache: bool) -> Box[TxOwned] {
         } else {
             None
         },
-        stream_ops: pages.empty_ops(),
+        stream_ops: None,
         window_commit: None,
         keyed: None,
         extra_bytes: 0,
@@ -2294,7 +2323,11 @@ pkg fn release_empty_tx[Event: inert + shareable + send](take tx: TxState[Event]
 pkg fn release_empty_owned(slot: core.Cell[TxLocalCache], take empty: Box[TxOwned]) {
     if empty.own != 0
         || list.capacity(empty.below) != 0
-        || empty.ops.rows.count_word | empty.stream_ops.rows.count_word != 0
+        || empty.ops.rows.count_word != 0
+        || match view empty.stream_ops {
+            Some(ops) => !stream_ops_empty(ops),
+            None => false,
+        }
         || match view empty.keyed {
             Some(_) => true,
             None => false,
@@ -2313,13 +2346,18 @@ pkg fn release_empty_owned(slot: core.Cell[TxLocalCache], take empty: Box[TxOwne
         }
         || !map.is_empty(empty.cell_priors)
         || option.is_some(empty.ops.rows.rest)
-        || option.is_some(empty.stream_ops.rows.rest)
+        || match view empty.stream_ops {
+            Some(ops) => option.is_some(ops.rows.rest),
+            None => false,
+        }
         || empty.counts.cell_rows != 0
         || empty.counts.trim_rows != 0
         || !map.is_empty(empty.ops.slots)
         || !map.is_empty(empty.ops.fingerprints)
-        || !map.is_empty(empty.stream_ops.slots)
-        || !map.is_empty(empty.stream_ops.fingerprints)
+        || match view empty.stream_ops {
+            Some(ops) => !map.is_empty(ops.slots) || !map.is_empty(ops.fingerprints),
+            None => false,
+        }
         || !map.is_empty(empty.ops.cells)
         || !map.is_empty(empty.ops.logs)
         || list.len(pages.data_rows_arena(empty.ops.rows)) != 0 {
@@ -2327,6 +2365,7 @@ pkg fn release_empty_owned(slot: core.Cell[TxLocalCache], take empty: Box[TxOwne
         return
     }
     let mut owned = take empty
+    owned.stream_ops = None
     owned.base_collection = None
     owned.wrote = false
     owned.counts = ZERO_STAGE_COUNTS
@@ -2456,10 +2495,9 @@ fn fork_owned[Event: inert + shareable + send](tx: TxState[Event]) -> TxOwned {
             .new(TxLocalCache(
             scratch: view_scratch(share_tx_view(tx_local_cache(tx))),
             catalog: EMPTY_CATALOG_CACHE,
-            row0: EMPTY_HOT_ROW,
-            row1: EMPTY_HOT_ROW,
+            rows: None,
         ))),
-        stream_ops: pages.empty_ops(),
+        stream_ops: None,
         window_commit: None,
         keyed: None,
         extra_bytes: tx.owned.extra_bytes,
