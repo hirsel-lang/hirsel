@@ -135,12 +135,56 @@ pub fn hirsel_core_posted_publisher_drop(ctx: u64, root: u64) noalloc {
     hirsel_core_posted_reader_drop(ctx, root)
 }
 
+// A Latest root is its handle count, an unused word, the node and its drop recipe.
+// The node's word also counts, in its top 16 bits, the reads since the node came in, so a
+// read finds the node and takes its share in one step. Those shares are paid for in advance:
+// the node's own count holds one per read that the word can count, and gets back the unused
+// ones when the node leaves.
+@private_kernel
+fn latest_reads() -> u64 noalloc { 1 << 16 }
+
+@private_kernel
+fn latest_node(word: u64) -> u64 noalloc { word & 0xffffffffffff }
+
+@private_kernel
+fn latest_lend(node: u64) noalloc {
+    if node >> 48 != 0 { stop(102) }
+    let _ = rt.atomic_fetch_add64(node, latest_reads(), Relaxed)
+}
+
+// Leaves the root's own share, which the caller releases.
+@private_kernel
+fn latest_settle(word: u64) -> u64 noalloc {
+    let node = latest_node(word)
+    let _ = rt.atomic_fetch_sub64(node, latest_reads() - (word >> 48), Relaxed)
+    node
+}
+
+// Moves half of the reads that the word can count to the node, before the word runs out.
+// Only a reader with a share calls it. Each one that finds the word half full does, so the
+// other half would take that many threads between their read and this call.
+@private_kernel
+fn latest_carry(root: u64, node: u64) noalloc {
+    let half = latest_reads() / 2
+    let lent = rt.atomic_fetch_add64(node, half, Relaxed)
+    let mut word = rt.atomic_load64(root + 16, Relaxed)
+    let mut moved = false
+    while !moved && latest_node(word) == node && word >> 48 >= half {
+        let seen = rt.atomic_cas64(root + 16, word, word - (half << 48), AcqRel)
+        moved = seen == word
+        word = seen
+    }
+    if !moved {
+        let _ = rt.atomic_fetch_sub64(node, half, Relaxed)
+    }
+}
+
 @private_kernel
 pub fn hirsel_core_latest_new(ctx: u64, node: u64, recipe: u64) -> LatestNew noalloc {
     let r = hirsel_core_alloc(ctx, 0, 32, 8, 32, false, 0u8)
     if r.ptr != 0 {
+        latest_lend(node)
         rt.store64(r.ptr, 1)
-        rt.store64(r.ptr + 8, 0)
         rt.store64(r.ptr + 16, node)
         rt.store64(r.ptr + 24, recipe)
     }
@@ -153,24 +197,28 @@ pub fn hirsel_core_latest_handle(root: u64) -> u64 noalloc { hirsel_core_shared_
 @private_kernel
 pub fn hirsel_core_latest_publish(ctx: u64, root: u64, node: u64) noalloc {
     let old = rt.stack_alloc(8, 8)
-    lock(root + 8)
-    rt.store64(old, rt.load64(root + 16))
-    rt.store64(root + 16, node)
-    unlock(root + 8)
+    latest_lend(node)
+    rt.store64(old, latest_settle(rt.atomic_exchange64(root + 16, node, AcqRel)))
     if cleanup(ctx, root + 24, old) { stop(102) }
 }
 
 @private_kernel
 pub fn hirsel_core_latest_read(root: u64) -> u64 noalloc {
-    lock(root + 8)
-    let node = hirsel_core_shared_share(rt.load64(root + 16))
-    unlock(root + 8)
-    node
+    let word = rt.atomic_fetch_add64(root + 16, 1 << 48, Acquire)
+    if word >> 63 != 0 { latest_carry(root, latest_node(word)) }
+    latest_node(word)
+}
+
+// The last handle is gone, so nothing reads or publishes any more.
+@private_kernel
+fn latest_close(root: u64) noalloc {
+    rt.store64(root + 16, latest_settle(rt.load64(root + 16)))
 }
 
 @private_kernel
 pub fn hirsel_core_latest_drop(ctx: u64, root: u64) noalloc {
     if hirsel_core_arc_decrement_for_replay(root) {
+        latest_close(root)
         if cleanup(ctx, root + 24, root + 16) { stop(102) }
         hirsel_core_free(root, 32)
     }
