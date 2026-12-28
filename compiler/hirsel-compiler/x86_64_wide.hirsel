@@ -939,16 +939,110 @@ fn wide_lanes(w: WideLoop, h: u64, depth: u64) -> bool {
     false
 }
 
+fn wide_ones_regs(p: machine.Plan, w: WideLoop) -> u64 {
+    let mut ones = 0u64
+    for o in view p.blocks[w.before].ops {
+        if let machine.Pack(op: machine.PackOnes, dst: d, ..) = o && d >= 16 {
+            ones = ones | reg_bit(d - 16)
+        } else if let machine.MovePack(
+            dst: machine.Reg(d),
+            src: machine.Reg(s),
+        ) = o && d >= 16 && s >= 16 {
+            if ones & reg_bit(s - 16) != 0 {
+                ones = ones | reg_bit(d - 16)
+            } else {
+                ones = ones & ~reg_bit(d - 16)
+            }
+        } else {
+            let (_, defs) = op_effect(0, [o], 0)
+            ones = ones & ~(defs >> 16)
+        }
+    }
+    for b in view w.blocks {
+        for o in view p.blocks[b].ops {
+            let (_, defs) = op_effect(0, [o], 0)
+            ones = ones & ~(defs >> 16)
+        }
+    }
+    ones
+}
+
+fn wide_is_ones(w: WideLoop, h: u64, ones: u64) -> bool {
+    match w.halves[h] {
+        OpHalf(machine.PackOnes, ..) => true,
+        HeadReg(r) => ones & reg_bit(r) != 0,
+        HeadSlot(..)
+            | MemHalf(..)
+            | MemWord(..)
+            | SpiltHalf(..)
+            | SplatWord(..)
+            | SplatLow(..)
+            | OpHalf(..)
+            | PickHalf(..) => false,
+    }
+}
+
+fn wide_not(w: WideLoop, h: u64, ones: u64) -> Option[u64] {
+    match w.halves[h] {
+        OpHalf(machine.PackXor, _, x, y) => {
+            if wide_is_ones(w, y, ones) {
+                Some(x)
+            } else if wide_is_ones(w, x, ones) {
+                Some(y)
+            } else {
+                None
+            }
+        }
+        OpHalf(machine.PackAndNot, _, x, y) => {
+            if wide_is_ones(w, y, ones) {
+                Some(x)
+            } else {
+                None
+            }
+        }
+        HeadReg(..)
+            | HeadSlot(..)
+            | MemHalf(..)
+            | MemWord(..)
+            | SpiltHalf(..)
+            | SplatWord(..)
+            | SplatLow(..)
+            | OpHalf(..)
+            | PickHalf(..) => None,
+    }
+}
+
 // The choice between two halves that `x | y` makes when `op` is that: one masked, the other by the mask's inverse.
-fn wide_choice(w: WideLoop, op: machine.PackOp, x: u64, y: u64) -> Option[WideHalf] {
+fn wide_choice(w: WideLoop, op: machine.PackOp, x: u64, y: u64, ones: u64) -> Option[WideHalf] {
     if op != machine.PackOr {
         return None
     }
     for (some, rest) in [(x, y), (y, x)] {
-        let (
-            OpHalf(machine.PackAnd, _, a, b),
-            OpHalf(machine.PackAndNot, _, m, no),
-        ) = (w.halves[some], w.halves[rest]) else {
+        let OpHalf(machine.PackAnd, _, a, b) = w.halves[some] else {
+            continue
+        }
+        let inv: Option[(u64, u64)] = match w.halves[rest] {
+            OpHalf(machine.PackAndNot, _, m, no) => Some((m, no)),
+            OpHalf(machine.PackAnd, _, p, q) => {
+                if let Some(m) = wide_not(w, p, ones) {
+                    Some((m, q))
+                } else if let Some(m) = wide_not(w, q, ones) {
+                    Some((m, p))
+                } else {
+                    None
+                }
+            }
+            HeadReg(..)
+                | HeadSlot(..)
+                | MemHalf(..)
+                | MemWord(..)
+                | SpiltHalf(..)
+                | SplatWord(..)
+                | SplatLow(..)
+                | OpHalf(..)
+                | PickHalf(..) => None,
+        }
+        let Some((m, no)) = inv else {
             continue
         }
         let yes = if a == m {
@@ -1027,7 +1121,9 @@ fn wide_through(
     let mut cur = x
     if cur.base < 16 && cur.index == machine.NO_REG {
         if let Some((from, base, index)) = made[int.widen(cur.base)] {
-            if wide_age(ages, from.base) == base && wide_age(ages, from.index) == index {
+            if from.base != machine.NO_REG
+                && wide_age(ages, from.base) == base
+                && wide_age(ages, from.index) == index {
                 if let Some(
                     offset,
                 ) = int.try_narrow::[i64, i32](
@@ -1045,7 +1141,7 @@ fn wide_through(
         return cur
     }
     if cur.index < 16 {
-        if let Some((from, base, _)) = made[int.widen(cur.index)] {
+        if let Some((from, base, index)) = made[int.widen(cur.index)] {
             if from.base < 16
                 && from.base != machine.RSP
                 && from.index == machine.NO_REG
@@ -1062,11 +1158,28 @@ fn wide_through(
                         offset: offset,
                     )
                 }
+            } else if cur.shift == 0
+                && from.base == machine.NO_REG
+                && from.index < 16
+                && from.index != machine.RSP
+                && wide_age(ages, from.index) == index {
+                if let Some(
+                    offset,
+                ) = int.try_narrow::[i64, i32](
+                    int.widen::[i32, i64](cur.offset) + int.widen::[i32, i64](from.offset),
+                ) {
+                    cur = machine.Sum(
+                        base: cur.base,
+                        index: from.index,
+                        shift: from.shift,
+                        offset: offset,
+                    )
+                }
             }
         }
     }
     if cur.base < 16 && cur.index != machine.NO_REG {
-        if let Some((from, base, _)) = made[int.widen(cur.base)] {
+        if let Some((from, base, index)) = made[int.widen(cur.base)] {
             if from.base < 16
                 && from.index == machine.NO_REG
                 && from.shift == 0
@@ -1080,6 +1193,24 @@ fn wide_through(
                         base: from.base,
                         index: cur.index,
                         shift: cur.shift,
+                        offset: offset,
+                    )
+                }
+            } else if cur.shift == 0
+                && cur.index < 16
+                && from.base == machine.NO_REG
+                && from.index < 16
+                && from.index != machine.RSP
+                && wide_age(ages, from.index) == index {
+                if let Some(
+                    offset,
+                ) = int.try_narrow::[i64, i32](
+                    int.widen::[i32, i64](cur.offset) + int.widen::[i32, i64](from.offset),
+                ) {
+                    cur = machine.Sum(
+                        base: cur.index,
+                        index: from.index,
+                        shift: from.shift,
                         offset: offset,
                     )
                 }
@@ -1271,7 +1402,7 @@ fn wide_owes(mut w: WideLoop, slots: Map[u64, u64], mut out: List[(u64, u64)]) {
 }
 
 // Follow every half around the loop once. `private` holds the slots nothing else reads.
-fn wide_flow(mut w: WideLoop, private: Map[u64, bool]) -> Option[()] {
+fn wide_flow(mut w: WideLoop, private: Map[u64, bool], ones: u64) -> Option[()] {
     let mut regs: List[u64] = []
     for r in 0u8 .. 16 {
         list.push(mut regs, wide_half(mut w, HeadReg(r), 0))
@@ -1515,7 +1646,7 @@ fn wide_flow(mut w: WideLoop, private: Map[u64, bool]) -> Option[()] {
                 }
                 if op == machine.PackOr && x == y {
                     x
-                } else if let Some(h) = wide_choice(w, op, x, y) {
+                } else if let Some(h) = wide_choice(w, op, x, y, ones) {
                     wide_half(mut w, h, e)
                 } else {
                     wide_half(mut w, OpHalf(op, count, x, y), e)
@@ -1533,8 +1664,70 @@ fn wide_flow(mut w: WideLoop, private: Map[u64, bool]) -> Option[()] {
                 }
             }
         }
-        let resolved = if let machine.Address(at: x, ..) = o {
-            Some(wide_through(x, made, ages))
+        let next_made: Option[
+            (u8, machine.Sum, u64, u64),
+        ] = if let machine.Address(dst: d, at: x) = o && d < 16 {
+            let y = wide_through(x, made, ages)
+            if y.base != machine.NO_REG && !touches(y, d) {
+                Some((d, y, wide_age(ages, y.base), wide_age(ages, y.index)))
+            } else {
+                None
+            }
+        } else if let machine.Move(
+            dst: machine.Reg(d),
+            src: machine.Reg(s),
+        ) = o && d < 16 && s < 16 && d != s {
+            if let Some(
+                (from, b, idx),
+            ) = made[
+                int.widen(s)
+            ] && wide_age(ages, from.base) == b
+                && wide_age(ages, from.index) == idx
+                && !touches(from, d) {
+                Some((d, from, b, idx))
+            } else {
+                Some((
+                    d,
+                    machine.Sum(base: s, index: machine.NO_REG, shift: 0, offset: 0),
+                    wide_age(ages, s),
+                    0,
+                ))
+            }
+        } else if let machine.ShiftImm(
+            op: machine.ShiftLeft,
+            dst: d,
+            count: k,
+        ) = o && d < 16 && k >= 1 && k <= 3 {
+            if let Some(
+                (from, b, _),
+            ) = made[
+                int.widen(d)
+            ] && from.base < 16
+                && from.base != machine.RSP
+                && from.base != d
+                && from.index == machine.NO_REG
+                && from.shift == 0
+                && wide_age(ages, from.base) == b {
+                if let Some(
+                    off,
+                ) = int.try_narrow::[i64, i32](int.widen::[i32, i64](from.offset) << int.widen(k)) {
+                    Some((
+                        d,
+                        machine.Sum(
+                            base: machine.NO_REG,
+                            index: from.base,
+                            shift: ir.narrow(k),
+                            offset: off,
+                        ),
+                        0,
+                        b,
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
         } else {
             None
         }
@@ -1544,8 +1737,8 @@ fn wide_flow(mut w: WideLoop, private: Map[u64, bool]) -> Option[()] {
                 made[int.widen(r)] = None
             }
         }
-        if let (machine.Address(dst: d, ..), Some(y)) = (o, resolved) && !touches(y, d) {
-            made[int.widen(d)] = Some((y, wide_age(ages, y.base), wide_age(ages, y.index)))
+        if let Some((d, y, b, idx)) = next_made {
+            made[int.widen(d)] = Some((y, b, idx))
         }
         if let machine.Move(dst: machine.Slot(_), ..) = o {
             mem += 1
@@ -3450,7 +3643,46 @@ fn wide_body(
             }
         }
         let (at, event) = view w.events[e]
-        for k in starts[e] .. starts[e + 1] {
+        let mut k = starts[e]
+        while k < starts[e + 1] {
+            if !w.single && k + 1 < starts[e + 1] {
+                if let (WideDrain(i), WideDrain(j)) = (items[k], items[k + 1]) {
+                    if let (WideSave(x, _), WideSave(z, _)) = (w.sinks[i].1, w.sinks[j].1) {
+                        let (s1, side1) = w.drains[i]
+                        let (s2, side2) = w.drains[j]
+                        let r1 = w.steps[s1].reg
+                        let r2 = w.steps[s2].reg
+                        if adjacent_halves(x, z) {
+                            if r1 == r2 && side1 == 0 && side2 == 1 {
+                                ymm_memory(mut a, 1, 0x7F, r1, 0x7E, x)?
+                            } else if side1 == 0 && side2 == 0 {
+                                vex_rr(mut a, 5, 3, false, 0x38, 0, r1, r2, Some(1))?
+                                ymm_memory(mut a, 1, 0x7F, 0, 0x7E, x)?
+                            } else {
+                                let imm: u8 = side1 | ((2 + side2) << 4)
+                                vex_rr(mut a, 5, 3, false, 0x46, 0, r1, r2, Some(imm))?
+                                ymm_memory(mut a, 1, 0x7F, 0, 0x7E, x)?
+                            }
+                            k += 2
+                            continue
+                        }
+                        if adjacent_halves(z, x) {
+                            if r1 == r2 && side2 == 0 && side1 == 1 {
+                                ymm_memory(mut a, 1, 0x7F, r1, 0x7E, z)?
+                            } else if side2 == 0 && side1 == 0 {
+                                vex_rr(mut a, 5, 3, false, 0x38, 0, r2, r1, Some(1))?
+                                ymm_memory(mut a, 1, 0x7F, 0, 0x7E, z)?
+                            } else {
+                                let imm: u8 = side2 | ((2 + side1) << 4)
+                                vex_rr(mut a, 5, 3, false, 0x46, 0, r2, r1, Some(imm))?
+                                ymm_memory(mut a, 1, 0x7F, 0, 0x7E, z)?
+                            }
+                            k += 2
+                            continue
+                        }
+                    }
+                }
+            }
             match items[k] {
                 WideMake(i) => {
                     let mut later = false
@@ -3482,6 +3714,7 @@ fn wide_body(
                 }
                 WideGo(_) => {}
             }
+            k += 1
         }
         match event {
             WideRun(o) => if let Some(r) = wide_tested(w, e) {
@@ -3729,8 +3962,70 @@ fn wide_names(o: machine.Op, s: u64) -> bool {
     wide_row(o) == Some(s)
 }
 
-// Find `Address` events whose destination is no longer read by any remaining scalar op, wide step,
-// wide sink, or exit once `wide_through` has folded derived addresses into loads and stores.
+// Whether CPU flags written at event `from` are overwritten before any remaining event reads them.
+fn wide_flags_dead_after(w: WideLoop, from: u64) -> bool {
+    let n = list.len(w.events)
+    for step in 1u64 .. n {
+        let e = (from + step) % n
+        if list.contains(w.skip, e) {
+            continue
+        }
+        for (at_e, sink) in view w.sinks {
+            if at_e == e {
+                if let WideAny(..) = sink {
+                    return true
+                }
+            }
+        }
+        match view w.events[e].1 {
+            WideLeave(..) => return false,
+            WidePay(_) => return true,
+            WideRun(o) => {
+                if wide_tested(w, e) != None {
+                    return true
+                }
+                if wide_vector(o) || wide_joins(w, e) {
+                    continue
+                }
+                if let machine.Select(..) | machine.SetBit(..) | machine.Branch(..) = o {
+                    return false
+                }
+                if let machine.Arith(..)
+                    | machine.ArithImm(..)
+                    | machine.Shift(..)
+                    | machine.ShiftImm(..)
+                    | machine.ArithSlot(..)
+                    | machine.Cmp(..)
+                    | machine.CmpImm(..)
+                    | machine.CmpSlot(..)
+                    | machine.CmpSlotImm(..)
+                    | machine.Test(..)
+                    | machine.BitCount(..)
+                    | machine.TestBit(..)
+                    | machine.FloatFlags(..) = o {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+fn wide_shift_sum(x: machine.Sum, d: u8, delta: i64) -> Option[machine.Sum] {
+    let mut add = 0i64
+    if x.base == d {
+        add += delta
+    }
+    if x.index == d {
+        add += delta << int.widen(x.shift)
+    }
+    let off = int.try_narrow::[i64, i32](int.widen::[i32, i64](x.offset) + add)?
+    Some(machine.Sum(base: x.base, index: x.index, shift: x.shift, offset: off))
+}
+
+// Find `Address`, `Move`, and flag-dead `ShiftImm` events whose destination is no longer read by
+// any remaining scalar op, wide step, wide sink, or exit once `wide_through` has folded derived
+// addresses into loads and stores.
 fn wide_dead_addrs(p: machine.Plan, mut w: WideLoop, ins: List[u64]) {
     let n = list.len(w.events)
     let mut item_used: List[u64] = []
@@ -3798,7 +4093,80 @@ fn wide_dead_addrs(p: machine.Plan, mut w: WideLoop, ins: List[u64]) {
                 WideRun(o) => if let Some(r) = wide_tested(w, e) {
                     live = live | reg_bit(r)
                 } else if !wide_vector(o) && !wide_joins(w, e) {
-                    if let machine.Address(dst: d, ..) = o && d < 16 && live & reg_bit(d) == 0 {
+                    let dead = match o {
+                        machine.Address(dst: d, ..) if d < 16 && live & reg_bit(d) == 0 => true,
+                        machine.Move(
+                            dst: machine.Reg(d),
+                            src: machine.Reg(s),
+                        ) if d < 16 && s < 16 && live & reg_bit(d) == 0 => true,
+                        machine.ShiftImm(
+                            dst: d,
+                            ..,
+                        ) if d < 16
+                            && live & reg_bit(d) == 0
+                            && wide_flags_dead_after(w, e) => true,
+                        machine.Enter(..)
+                            | machine.Move(..)
+                            | machine.Imm(..)
+                            | machine.Literal(..)
+                            | machine.Status(..)
+                            | machine.KeepStatus
+                            | machine.Site(..)
+                            | machine.TaskSite(..)
+                            | machine.Lea(..)
+                            | machine.Field(..)
+                            | machine.Arith(..)
+                            | machine.ArithImm(..)
+                            | machine.BitCount(..)
+                            | machine.Prefetch(..)
+                            | machine.Wide(..)
+                            | machine.Shift(..)
+                            | machine.ShiftImm(..)
+                            | machine.Float(..)
+                            | machine.CanonFloat(..)
+                            | machine.FloatAt(..)
+                            | machine.FloatFlags(..)
+                            | machine.Pack(..)
+                            | machine.MovePack(..)
+                            | machine.LoadPack(..)
+                            | machine.StorePack(..)
+                            | machine.Cmp(..)
+                            | machine.CmpImm(..)
+                            | machine.CmpLiteral(..)
+                            | machine.TestBit(..)
+                            | machine.Select(..)
+                            | machine.SetBit(..)
+                            | machine.Address(..)
+                            | machine.LoadAt(..)
+                            | machine.StoreAt(..)
+                            | machine.Extend(..)
+                            | machine.ArithSlot(..)
+                            | machine.CmpSlot(..)
+                            | machine.CmpSlotImm(..)
+                            | machine.Load(..)
+                            | machine.Store(..)
+                            | machine.LoadNarrow(..)
+                            | machine.StoreNarrow(..)
+                            | machine.Charge
+                            | machine.StepOut(..)
+                            | machine.TaskGuard(..)
+                            | machine.Call(..)
+                            | machine.Count(..)
+                            | machine.Invoke
+                            | machine.SymbolAddress(..)
+                            | machine.FrameAddress(..)
+                            | machine.TaskEntry(..)
+                            | machine.Test(..)
+                            | machine.Branch(..)
+                            | machine.Jump(..)
+                            | machine.Ret
+                            | machine.Trap
+                            | machine.Origin(..)
+                            | machine.Term
+                            | machine.Expect(..)
+                            | machine.Define(..) => false,
+                    }
+                    if dead {
                         if pass == 1 {
                             list.push(mut w.skip, e)
                         }
@@ -3810,6 +4178,234 @@ fn wide_dead_addrs(p: machine.Plan, mut w: WideLoop, ins: List[u64]) {
             }
             live = live | (item_used[e] & 0xFFFFu64)
         }
+    }
+}
+
+// Fold an in-place `add/sub reg, imm` into the displacements of downstream memory accesses when
+// nothing else reads `reg` or its flags before `reg` is overwritten (or the loop exits).
+fn wide_fold_adds(p: machine.Plan, mut w: WideLoop, ins: List[u64]) {
+    let n = list.len(w.events)
+    for e_add in 0u64 .. n {
+        if list.contains(w.skip, e_add) {
+            continue
+        }
+        let WideRun(machine.ArithImm(op: aop, dst: d, imm: imm)) = w.events[e_add].1 else {
+            continue
+        }
+        if aop != machine.Add && aop != machine.Sub
+            || d >= 16
+            || d == machine.RSP
+            || d == machine.RBP {
+            continue
+        }
+        if !wide_flags_dead_after(w, e_add) {
+            continue
+        }
+        let delta: i64 = if aop == machine.Add {
+            int.widen(imm)
+        } else {
+            -int.widen(imm)
+        }
+        let mut ok = true
+        let mut overwritten = false
+        let mut limit = n
+        for e in e_add + 1 .. n {
+            for step in view w.steps {
+                if step.at != e {
+                    continue
+                }
+                match step.op {
+                    WideLoad(x) | WideTwice(x) | WideBroadcast(_, x) => {
+                        if touches(x, d) && wide_shift_sum(x, d, delta) == None {
+                            ok = false
+                        }
+                    }
+                    WideApart(x, z) => {
+                        if touches(x, d) && wide_shift_sum(x, d, delta) == None
+                            || touches(z, d) && wide_shift_sum(z, d, delta) == None {
+                            ok = false
+                        }
+                    }
+                    WideSplat(_, g) => if g == d {
+                        ok = false
+                    },
+                    WideHead(..)
+                        | WideSlots(..)
+                        | WideSpread(..)
+                        | WidePack(..)
+                        | WideSwap
+                        | WidePick
+                        | WideBest(..) => {}
+                }
+            }
+            for (at_e, sink) in view w.sinks {
+                if at_e != e {
+                    continue
+                }
+                if let WideStore(x, _, _) | WideSave(x, _) = sink {
+                    if touches(x, d) && wide_shift_sum(x, d, delta) == None {
+                        ok = false
+                    }
+                }
+            }
+            if !ok {
+                break
+            }
+            match view w.events[e].1 {
+                WidePay(_) => {
+                    ok = false
+                    break
+                }
+                WideLeave(_, to, tail) => {
+                    let mut out = ins[to] & 0xFFFFu64
+                    let mut k = list.len(tail)
+                    while k != 0 {
+                        k -= 1
+                        let (used, defs) = op_effect(p.status, [tail[k]], 0)
+                        out = (out & ~defs | used) & 0xFFFFu64
+                    }
+                    if out & reg_bit(d) != 0 {
+                        ok = false
+                        break
+                    }
+                }
+                WideRun(o) => {
+                    if let Some(r) = wide_tested(w, e) {
+                        if r == d {
+                            ok = false
+                            break
+                        }
+                    } else if list.contains(w.skip, e) || wide_vector(o) || wide_joins(w, e) {
+                        continue
+                    } else if let machine.LoadAt(dst: dst, at: x, ..) = o && touches(x, d) {
+                        if wide_shift_sum(x, d, delta) == None {
+                            ok = false
+                            break
+                        }
+                        if dst == d {
+                            overwritten = true
+                            limit = e + 1
+                            break
+                        }
+                    } else if let machine.StoreAt(
+                        src: src,
+                        at: x,
+                        ..,
+                    ) = o && src != d && touches(x, d) {
+                        if wide_shift_sum(x, d, delta) == None {
+                            ok = false
+                            break
+                        }
+                    } else {
+                        let (used, defs) = op_effect(p.status, [o], 0)
+                        if used & reg_bit(d) != 0 {
+                            ok = false
+                            break
+                        }
+                        if defs & reg_bit(d) != 0 {
+                            overwritten = true
+                            limit = e + 1
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        if !ok || !overwritten && ins[w.entry] & reg_bit(d) != 0 {
+            continue
+        }
+        for i in 0u64 .. list.len(w.steps) {
+            let e = w.steps[i].at
+            if e <= e_add || e >= limit {
+                continue
+            }
+            match w.steps[i].op {
+                WideLoad(x) => if touches(x, d) {
+                    if let Some(nx) = wide_shift_sum(x, d, delta) {
+                        w.steps[i].op = WideLoad(nx)
+                    }
+                },
+                WideTwice(x) => if touches(x, d) {
+                    if let Some(nx) = wide_shift_sum(x, d, delta) {
+                        w.steps[i].op = WideTwice(nx)
+                    }
+                },
+                WideBroadcast(op, x) => if touches(x, d) {
+                    if let Some(nx) = wide_shift_sum(x, d, delta) {
+                        w.steps[i].op = WideBroadcast(op, nx)
+                    }
+                },
+                WideApart(x, z) => {
+                    let nx = if touches(x, d) {
+                        option.unwrap(wide_shift_sum(x, d, delta))
+                    } else {
+                        x
+                    }
+                    let nz = if touches(z, d) {
+                        option.unwrap(wide_shift_sum(z, d, delta))
+                    } else {
+                        z
+                    }
+                    w.steps[i].op = WideApart(nx, nz)
+                }
+                WideHead(..)
+                    | WideSlots(..)
+                    | WideSplat(..)
+                    | WideSpread(..)
+                    | WidePack(..)
+                    | WideSwap
+                    | WidePick
+                    | WideBest(..) => {}
+            }
+        }
+        for i in 0u64 .. list.len(w.sinks) {
+            let (e, sink) = w.sinks[i]
+            if e <= e_add || e >= limit {
+                continue
+            }
+            match sink {
+                WideStore(x, l, h) => if touches(x, d) {
+                    if let Some(nx) = wide_shift_sum(x, d, delta) {
+                        w.sinks[i] = (e, WideStore(nx, l, h))
+                    }
+                },
+                WideSave(x, h) => if touches(x, d) {
+                    if let Some(nx) = wide_shift_sum(x, d, delta) {
+                        w.sinks[i] = (e, WideSave(nx, h))
+                    }
+                },
+                WideKeep(..) | WideMask(..) | WideAny(..) => {}
+            }
+        }
+        for e in e_add + 1 .. limit {
+            if list.contains(w.skip, e) {
+                continue
+            }
+            match w.events[e].1 {
+                WideRun(machine.LoadAt(dst: dst, at: x, width: width, signed: signed)) => {
+                    if touches(x, d) {
+                        if let Some(nx) = wide_shift_sum(x, d, delta) {
+                            w.events[e]
+                                .1 = WideRun(machine.LoadAt(
+                                dst: dst,
+                                at: nx,
+                                width: width,
+                                signed: signed,
+                            ))
+                        }
+                    }
+                }
+                WideRun(machine.StoreAt(src: src, at: x, width: width)) => {
+                    if touches(x, d) {
+                        if let Some(nx) = wide_shift_sum(x, d, delta) {
+                            w.events[e].1 = WideRun(machine.StoreAt(src: src, at: nx, width: width))
+                        }
+                    }
+                }
+                WideRun(..) | WideLeave(..) | WidePay(..) => {}
+            }
+        }
+        list.push(mut w.skip, e_add)
     }
 }
 
@@ -3858,6 +4454,7 @@ fn wide_plan(
             WidePay(_) => list.push(mut lives, live_at(p, ins, mut tail, at.block, at.op) >> 16),
         }
     }
+    let ones = wide_ones_regs(p, w)
     let mut fitted: Option[WideLoop] = None
     let mut barred: List[u64] = []
     let mut spilt: List[u64] = []
@@ -3866,7 +4463,7 @@ fn wide_plan(
         let mut trial = clone(w)
         wide_hold(mut trial, rows, sink)
         trial.spilt = clone(spilt)
-        let crowded = if wide_flow(mut trial, private) == None {
+        let crowded = if wide_flow(mut trial, private, ones) == None {
             None
         } else {
             match wide_solve(take trial, lives) {
@@ -3921,6 +4518,7 @@ fn wide_plan(
         }
     }
     wide_dead_addrs(p, mut w, ins)
+    wide_fold_adds(p, mut w, ins)
     let mut trial = assembler(p.frame, Cached, false)
     let Some(cost) = wide_body(mut trial, p, w, 0, None)? else {
         return Ok(None)

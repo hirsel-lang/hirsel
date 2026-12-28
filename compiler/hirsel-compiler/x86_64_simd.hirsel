@@ -1627,6 +1627,11 @@ type YmmOp =
     // A register beside a frame slot, with the register's half low or high.
     | JoinLow(u8, u64)
     | JoinHigh(u64, u8)
+    // A register beside a 16-byte memory read, with the register's half low or high.
+    | JoinReadLow(u8, machine.Sum)
+    | JoinReadHigh(machine.Sum, u8)
+    // Two non-adjacent 16-byte memory reads paired into one wide register.
+    | LoadApart(machine.Sum, machine.Sum)
     | KeepWord(u8, machine.Sum)
     // Half of a pair, 0 the low one, stored to its frame slot.
     | KeepSlot(u64, u8)
@@ -1637,6 +1642,17 @@ type YmmOp =
     | ComputePair(machine.PackOp, Option[u64])
     | RotateBytes(u8)
     | DotBytes
+
+type FrameInfo {
+    isolated: bool,
+    outside_any: bool,
+    reads: List[(i64, i64)],
+    loops: bool,
+}
+
+fn no_frame_info() -> FrameInfo {
+    FrameInfo(isolated: false, outside_any: true, reads: [], loops: true)
+}
 
 type YmmStep {
     op: YmmOp,
@@ -1654,6 +1670,7 @@ type YmmPlan {
     pinned: u64,
     groups: List[u64],
     shuffle: bool,
+    apart_reads: bool,
     exits: List[(machine.Loc, u64, u8)],
     // The constants the region leaves in word registers.
     words: List[(u8, u64)],
@@ -1955,13 +1972,35 @@ fn pair_halves(mut y: YmmPlan, lo: u64, hi: u64, depth: u64) -> Option[u64] {
         (ConstHalf(op, r, bits), ConstHalf(other, _, same)) if op == other && bits == same => {
             ymm_step(mut y, ConstPair(op, r, bits), NO_YMM, NO_YMM)
         }
-        (
-            ReadHalf(x, a),
-            ReadHalf(z, b)
-        ) if a == list.len(y.groups) && a == b && adjacent_halves(x, z) => {
-            ymm_step(mut y, LoadPair(x), NO_YMM, NO_YMM)
+        (IncomingHalf(l), ReadHalf(z, b)) if y.apart_reads && b == list.len(y.groups) => {
+            y.pinned = y.pinned | reg_bit(l)
+            ymm_step(mut y, JoinReadLow(l, z), NO_YMM, NO_YMM)
+        }
+        (ReadHalf(x, a), IncomingHalf(h)) if y.apart_reads && a == list.len(y.groups) => {
+            y.pinned = y.pinned | reg_bit(h)
+            ymm_step(mut y, JoinReadHigh(x, h), NO_YMM, NO_YMM)
+        }
+        (SlotHalf(l), ReadHalf(z, b)) if y.apart_reads && b == list.len(y.groups) => {
+            let x = pack_slot(l)?
+            ymm_step(mut y, LoadApart(x, z), NO_YMM, NO_YMM)
+        }
+        (ReadHalf(x, a), SlotHalf(h)) if y.apart_reads && a == list.len(y.groups) => {
+            let z = pack_slot(h)?
+            ymm_step(mut y, LoadApart(x, z), NO_YMM, NO_YMM)
+        }
+        (ReadHalf(x, a), ReadHalf(z, b)) if a == list.len(y.groups) && a == b => {
+            if adjacent_halves(x, z) {
+                ymm_step(mut y, LoadPair(x), NO_YMM, NO_YMM)
+            } else if !y.apart_reads || adjacent_halves(z, x) {
+                return None
+            } else {
+                ymm_step(mut y, LoadApart(x, z), NO_YMM, NO_YMM)
+            }
         }
         (ComputeHalf(op, n, a, b), ComputeHalf(other, m, c, d)) if op == other && n == m => {
+            if lo != hi && ir.map_get(y.pairs, (hi, lo)) != None {
+                return None
+            }
             if let (
                 Some((x, u)),
                 Some((z, v)),
@@ -2131,6 +2170,9 @@ fn ymm_scratch(steps: List[YmmStep]) -> u64 {
                 | x86_64.JoinSlots(..)
                 | x86_64.JoinLow(..)
                 | x86_64.JoinHigh(..)
+                | x86_64.JoinReadLow(..)
+                | x86_64.JoinReadHigh(..)
+                | x86_64.LoadApart(..)
                 | x86_64.KeepWord(..)
                 | x86_64.KeepSlot(..)
                 | x86_64.LoadPair(..)
@@ -2264,7 +2306,7 @@ fn ymm_scratch(steps: List[YmmStep]) -> u64 {
 fn incoming_reads(op: YmmOp) -> u64 {
     if let JoinHalves(l, h) = op {
         reg_bit(l) | reg_bit(h)
-    } else if let JoinLow(x, _) | JoinHigh(_, x) = op {
+    } else if let JoinLow(x, _) | JoinHigh(_, x) | JoinReadLow(x, _) | JoinReadHigh(_, x) = op {
         reg_bit(x)
     } else if let SplatPair(_, x) = op && x >= 16 {
         reg_bit(x - 16)
@@ -2273,7 +2315,70 @@ fn incoming_reads(op: YmmOp) -> u64 {
     }
 }
 
-fn color_ymm(mut y: YmmPlan, live: u64) -> bool {
+fn frame_read_overlaps(reads: List[(i64, i64)], off: i32) -> bool {
+    let start: i64 = int.widen(off)
+    let end = start + 32
+    for (a, b) in view reads {
+        if a < end && start < b {
+            return true
+        }
+    }
+    false
+}
+
+fn step_reads_frame_off(op: YmmOp, off: i32) -> bool {
+    let start: i64 = int.widen(off)
+    let end = start + 32
+    match op {
+        JoinSlots(a, b) => {
+            let Some(xa) = pack_slot(a) else {
+                return true
+            }
+            let Some(xb) = pack_slot(b) else {
+                return true
+            }
+            let sa: i64 = int.widen(xa.offset)
+            let sb: i64 = int.widen(xb.offset)
+            sa < end && start < sa + 16 || sb < end && start < sb + 16
+        }
+        JoinLow(_, a) | JoinHigh(a, _) => {
+            let Some(xa) = pack_slot(a) else {
+                return true
+            }
+            let sa: i64 = int.widen(xa.offset)
+            sa < end && start < sa + 16
+        }
+        JoinReadLow(_, x) | JoinReadHigh(x, _) => {
+            if frame_pair(x) {
+                let sx: i64 = int.widen(x.offset)
+                sx < end && start < sx + 16
+            } else {
+                false
+            }
+        }
+        LoadApart(x, z) => {
+            let fx = frame_pair(x)
+                && int.widen::[i32, i64](x.offset) < end
+                && start < int.widen::[i32, i64](x.offset) + 16
+            let fz = frame_pair(z)
+                && int.widen::[i32, i64](z.offset) < end
+                && start < int.widen::[i32, i64](z.offset) + 16
+            fx || fz
+        }
+        x86_64.JoinHalves(..)
+            | x86_64.KeepWord(..)
+            | x86_64.KeepSlot(..)
+            | x86_64.LoadPair(..)
+            | x86_64.SplatPair(..)
+            | x86_64.ConstPair(..)
+            | x86_64.StorePair(..)
+            | x86_64.ComputePair(..)
+            | x86_64.RotateBytes(..)
+            | x86_64.DotBytes => false,
+    }
+}
+
+fn color_ymm(mut y: YmmPlan, live: u64, info: FrameInfo) -> bool {
     let scratch = ymm_scratch(y.steps)
     let busy = (live >> 16) | y.pinned
     if scratch & busy != 0 {
@@ -2294,6 +2399,8 @@ fn color_ymm(mut y: YmmPlan, live: u64) -> bool {
     let mut cache: Inline[u64, 16] = [NO_YMM; 16]
     let mut next: List[u64] = []
     let mut pending: Map[i32, u64] = map.new()
+    let mut written_before: Map[i32, bool] = map.new()
+    let mut read_before_write: Map[i32, bool] = map.new()
     let coalesced = list.len(y.groups) > 1
     if coalesced {
         let mut reads: Map[i32, u64] = map.new()
@@ -2302,17 +2409,44 @@ fn color_ymm(mut y: YmmPlan, live: u64) -> bool {
         ir.fill(mut next, k, NO_YMM)
         while k != 0 {
             k -= 1
-            if let Some(x) = pair_address(y.steps[k].op) {
-                if !frame_pair(x) || align != None && align != Some(x.offset & 31) {
-                    return false
+            match y.steps[k].op {
+                LoadPair(x) | StorePair(x) => {
+                    if frame_pair(x) {
+                        if align != None && align != Some(x.offset & 31) {
+                            return false
+                        }
+                        align = Some(x.offset & 31)
+                        next[k] = option.unwrap_or(ir.map_get(reads, x.offset), NO_YMM)
+                        if let LoadPair(_) = y.steps[k].op {
+                            ir.map_insert(mut reads, x.offset, k)
+                        } else {
+                            ir.map_insert(mut reads, x.offset, NO_YMM)
+                        }
+                    } else if !info.isolated {
+                        return false
+                    }
                 }
-                align = Some(x.offset & 31)
-                next[k] = option.unwrap_or(ir.map_get(reads, x.offset), NO_YMM)
-                if let LoadPair(_) = y.steps[k].op {
-                    ir.map_insert(mut reads, x.offset, k)
-                } else {
-                    ir.map_insert(mut reads, x.offset, NO_YMM)
+                JoinReadLow(_, x) | JoinReadHigh(x, _) => {
+                    if frame_pair(x) || !info.isolated {
+                        return false
+                    }
                 }
+                LoadApart(x, z) => {
+                    if frame_pair(x) || frame_pair(z) || !info.isolated {
+                        return false
+                    }
+                }
+                x86_64.JoinHalves(..)
+                    | x86_64.JoinSlots(..)
+                    | x86_64.JoinLow(..)
+                    | x86_64.JoinHigh(..)
+                    | x86_64.KeepWord(..)
+                    | x86_64.KeepSlot(..)
+                    | x86_64.SplatPair(..)
+                    | x86_64.ConstPair(..)
+                    | x86_64.ComputePair(..)
+                    | x86_64.RotateBytes(..)
+                    | x86_64.DotBytes => {}
             }
         }
     }
@@ -2329,7 +2463,7 @@ fn color_ymm(mut y: YmmPlan, live: u64) -> bool {
         if r != NO_YMM && y.steps[r].last == i && y.steps[r].reg != machine.NO_REG {
             free = free | reg_bit(y.steps[r].reg)
         }
-        if let Some(x) = pair_address(y.steps[i].op) && coalesced {
+        if let Some(x) = pair_address(y.steps[i].op) && coalesced && frame_pair(x) {
             let mut hit = NO_YMM
             for reg in 0u64 .. 16 {
                 if cache[reg] != NO_YMM && pair_address(y.steps[cache[reg]].op) == Some(x) {
@@ -2339,12 +2473,16 @@ fn color_ymm(mut y: YmmPlan, live: u64) -> bool {
                 }
             }
             if let StorePair(_) = y.steps[i].op {
+                ir.map_insert(mut written_before, x.offset, true)
                 if let Some(prev) = ir.map_get(pending, x.offset) && prev != NO_YMM {
                     y.steps[prev].emit = false
                 }
                 ir.map_insert(mut pending, x.offset, i)
                 cache[int.widen(y.steps[l].reg)] = i
                 continue
+            }
+            if !map.contains(written_before, x.offset) {
+                ir.map_insert(mut read_before_write, x.offset, true)
             }
             if hit != NO_YMM && free & (1u64 << hit) != 0 {
                 cache[hit] = i
@@ -2370,10 +2508,32 @@ fn color_ymm(mut y: YmmPlan, live: u64) -> bool {
         let reg = choose_ymm(free, cache, next)
         y.steps[i].reg = reg
         cache[int.widen(reg)] = NO_YMM
-        if let LoadPair(_) = y.steps[i].op && coalesced {
+        if let LoadPair(x) = y.steps[i].op && coalesced && frame_pair(x) {
             cache[int.widen(reg)] = i
         }
         free = free & ~reg_bit(reg)
+    }
+    // A frame pair that is defined inside the region before any read and never read outside it
+    // needs no final store when every in-region reload was served from registers.
+    if coalesced && info.isolated && !info.outside_any {
+        for (off, prev) in view pending {
+            if prev == NO_YMM || frame_read_overlaps(info.reads, off) {
+                continue
+            }
+            if map.contains(read_before_write, off) {
+                continue
+            }
+            let mut other_read = false
+            for step in view y.steps {
+                if step_reads_frame_off(step.op, off) {
+                    other_read = true
+                    break
+                }
+            }
+            if !other_read {
+                y.steps[prev].emit = false
+            }
+        }
     }
     true
 }
@@ -2532,6 +2692,25 @@ fn ymm_body(mut a: Asm, at: At, y: YmmPlan, test: bool) -> Result[List[YmmMend],
                 ymm_beside(mut a, at, d, x, s, 1)?
                 vex_rr(mut a, 5, 3, true, 0x00, d, 0, d, Some(0x4E))?
             }
+            JoinReadLow(x, z) => {
+                ymm_memory(mut a, 3, 0x38, d, 5 | ((~x & 15) << 3), z)?
+                byte(mut a, 1)?
+            }
+            JoinReadHigh(x, z) => {
+                if d != z {
+                    ymm_memory(mut a, 1, 0x6F, d, 0x7A, x)?
+                    vex_rr(mut a, 5, 3, false, 0x38, d, d, z, Some(1))?
+                } else {
+                    ymm_memory(mut a, 3, 0x38, d, 5 | ((~z & 15) << 3), x)?
+                    byte(mut a, 1)?
+                    vex_rr(mut a, 5, 3, true, 0x00, d, 0, d, Some(0x4E))?
+                }
+            }
+            LoadApart(x, z) => {
+                ymm_memory(mut a, 1, 0x6F, d, 0x7A, x)?
+                ymm_memory(mut a, 3, 0x38, d, 5 | ((~d & 15) << 3), z)?
+                byte(mut a, 1)?
+            }
             SplatPair(op, x) => pack_insns_v3(mut a, at, op, None, d + 16, x, x, 4)?,
             ConstPair(op, x, bits) => {
                 mov_imm(mut a, bits > 0xFFFFFFFF, x, bits)?
@@ -2640,7 +2819,8 @@ fn repeated_pairs(y: YmmPlan) -> bool {
                 return false
             }
             match (a.op, b.op) {
-                (LoadPair(_), LoadPair(_)) | (StorePair(_), StorePair(_)) => {}
+                (LoadPair(xa), LoadPair(xb))
+                    | (StorePair(xa), StorePair(xb)) if frame_pair(xa) && frame_pair(xb) => {}
                 (ComputePair(op, n), ComputePair(other, m)) if op == other && n == m => {}
                 (RotateBytes(u), RotateBytes(v)) if u == v => {}
                 (
@@ -2648,6 +2828,9 @@ fn repeated_pairs(y: YmmPlan) -> bool {
                         | x86_64.JoinSlots(..)
                         | x86_64.JoinLow(..)
                         | x86_64.JoinHigh(..)
+                        | x86_64.JoinReadLow(..)
+                        | x86_64.JoinReadHigh(..)
+                        | x86_64.LoadApart(..)
                         | x86_64.KeepWord(..)
                         | x86_64.KeepSlot(..)
                         | x86_64.LoadPair(..)
@@ -2661,6 +2844,9 @@ fn repeated_pairs(y: YmmPlan) -> bool {
                         | x86_64.JoinSlots(..)
                         | x86_64.JoinLow(..)
                         | x86_64.JoinHigh(..)
+                        | x86_64.JoinReadLow(..)
+                        | x86_64.JoinReadHigh(..)
+                        | x86_64.LoadApart(..)
                         | x86_64.KeepWord(..)
                         | x86_64.KeepSlot(..)
                         | x86_64.LoadPair(..)
@@ -2689,10 +2875,11 @@ fn repeated_sse2(mut a: Asm, at: At, y: YmmPlan, live: u64) -> Result[bool, Enco
         pinned: 0x8003,
         groups: [],
         shuffle: false,
+        apart_reads: false,
         exits: [],
         words: [],
     )
-    if !color_ymm(mut kernel, live) {
+    if !color_ymm(mut kernel, live, no_frame_info()) {
         return Ok(false)
     }
     let saves = reg_bit(machine.RAX) | reg_bit(machine.RCX) | reg_bit(machine.R10)
@@ -2743,6 +2930,9 @@ fn repeated_sse2(mut a: Asm, at: At, y: YmmPlan, live: u64) -> Result[bool, Enco
                     | x86_64.JoinSlots(..)
                     | x86_64.JoinLow(..)
                     | x86_64.JoinHigh(..)
+                    | x86_64.JoinReadLow(..)
+                    | x86_64.JoinReadHigh(..)
+                    | x86_64.LoadApart(..)
                     | x86_64.KeepWord(..)
                     | x86_64.KeepSlot(..)
                     | x86_64.SplatPair(..)
@@ -2902,7 +3092,11 @@ fn early_keeps(mut y: YmmPlan) {
         let mut after = step
         for k in step + 1 .. list.len(y.steps) {
             let reads = match y.steps[k].op {
-                LoadPair(_) | KeepWord(..) => true,
+                LoadPair(_)
+                    | LoadApart(..)
+                    | JoinReadLow(..)
+                    | JoinReadHigh(..)
+                    | KeepWord(..) => true,
                 JoinSlots(a, b) => pack_slots_overlap(a, s) || pack_slots_overlap(b, s),
                 JoinLow(_, a) | JoinHigh(a, _) => pack_slots_overlap(a, s),
                 x86_64.JoinHalves(..)
@@ -2975,7 +3169,7 @@ fn lean_order(mut y: YmmPlan, live: u64) {
         }
     }
     for k in 0u64 .. n {
-        if let LoadPair(_) | JoinSlots(..) = y.steps[k].op && y.steps[k].last != k {
+        if let LoadPair(_) | LoadApart(..) | JoinSlots(..) = y.steps[k].op && y.steps[k].last != k {
             continue
         }
         for x in [y.steps[k].left, y.steps[k].right, k] {
@@ -2988,12 +3182,12 @@ fn lean_order(mut y: YmmPlan, live: u64) {
     order_steps(mut y, order, [])
 }
 
-fn settle_ymm(mut y: YmmPlan, live: u64) -> bool {
+fn settle_ymm(mut y: YmmPlan, live: u64, info: FrameInfo) -> bool {
     early_keeps(mut y)
     for (_, step, _) in view y.exits {
         y.steps[step].last = list.len(y.steps)
     }
-    color_ymm(mut y, live)
+    color_ymm(mut y, live, info)
 }
 
 fn pair_wanted(mut y: YmmPlan, wants: List[(machine.Loc, u64)], i: u64) -> Option[()] {
@@ -3077,14 +3271,14 @@ fn finish_group(
     }
     ir.push(mut y.groups, list.len(y.steps))
     if more {
-        // Rebase register-forwarded halves on their last store. The frame
+        // Rebase register-forwarded halves on their last frame store. The frame
         // partition is checked for the entire region before allocation.
         let mut seen: Map[machine.Sum, bool] = map.new()
         let mut k = list.len(stores)
         while k != 0 {
             k -= 1
             let (x, value) = stores[k]
-            if map.contains(seen, x) {
+            if !frame_pair(x) || map.contains(seen, x) {
                 continue
             }
             ir.map_insert(mut seen, x, true)
@@ -3144,6 +3338,44 @@ fn word_join(mut y: YmmPlan, l: u64, r: u64, mut loads: Map[machine.Sum, u64]) -
     }
 }
 
+// Resolve a memory address through tracked region-local frame base registers.
+fn resolve_frame_sum(x: machine.Sum, frame_base: Inline[Option[i32], 16]) -> Option[machine.Sum] {
+    if x.base < 16 {
+        if let Some(disp) = frame_base[int.widen(x.base)] {
+            if x.index != machine.NO_REG {
+                return None
+            }
+            let off = int.try_narrow::[i64, i32](
+                int.widen::[i32, i64](disp) + int.widen::[i32, i64](x.offset),
+            )?
+            return Some(machine.Sum(
+                base: machine.RBP,
+                index: machine.NO_REG,
+                shift: 0,
+                offset: off,
+            ))
+        }
+    }
+    if x.index < 16 && frame_base[int.widen(x.index)] != None {
+        return None
+    }
+    Some(x)
+}
+
+fn frame_written_since(writes: List[(i32, u64)], off: i32, group: u64) -> bool {
+    let start: i64 = int.widen(off)
+    let end = start + 16
+    for (w, g) in view writes {
+        if g > group {
+            let ws: i64 = int.widen(w)
+            if ws < end && start < ws + 16 {
+                return true
+            }
+        }
+    }
+    false
+}
+
 // A slot filled before a region can be read at any point of the region when
 // nothing inside it writes any of the slot's bytes.
 fn slot_unwritten(raw: List[machine.Op], s: u64) -> bool {
@@ -3151,17 +3383,34 @@ fn slot_unwritten(raw: List[machine.Op], s: u64) -> bool {
         return false
     }
     let start: i64 = int.widen(z.offset)
+    let mut frame_base: Inline[Option[i32], 16] = [None; 16]
     for o in view raw {
+        if let machine.Lea(dst: d, slot: off) = o && d < 16 {
+            let Some(disp) = slot_disp(off) else {
+                return false
+            }
+            frame_base[int.widen(d)] = Some(int.truncate(disp))
+            continue
+        }
+        if let machine.Address(dst: d, at: x) = o && d < 16 && frame_pair(x) {
+            frame_base[int.widen(d)] = Some(x.offset)
+            continue
+        }
         if let machine.MovePack(
             dst: machine.Slot(t),
             ..,
         ) = o && s != t && pack_slots_overlap(s, t) {
             return false
         }
-        if let machine.StoreAt(at: x, width: w, ..) = o && x.base == machine.RBP {
-            let at: i64 = int.widen(x.offset)
-            if x.index != machine.NO_REG || at < start + 16 && start < at + int.widen(w) {
+        if let machine.StoreAt(at: raw_x, width: w, ..) = o {
+            let Some(x) = resolve_frame_sum(raw_x, frame_base) else {
                 return false
+            }
+            if x.base == machine.RBP {
+                let at: i64 = int.widen(x.offset)
+                if x.index != machine.NO_REG || at < start + 16 && start < at + int.widen(w) {
+                    return false
+                }
             }
         }
     }
@@ -3181,6 +3430,7 @@ fn ymm_schedule(
     keeps: List[u64],
     shuffle: bool,
     words: bool,
+    info: FrameInfo,
 ) -> Option[YmmPlan] {
     let mut y = YmmPlan(
         halves: [],
@@ -3189,16 +3439,25 @@ fn ymm_schedule(
         pinned: 0,
         groups: [],
         shuffle: shuffle,
+        apart_reads: !info.loops,
         exits: [],
         words: [],
     )
     // A constant is made again wherever a pair needs it, so nothing else may read its register.
     let mut made = 0u64
+    let mut frame_regs = 0u64
     for o in view raw {
         if let machine.Imm(dst: d, ..) = o {
             made = made | reg_bit(d)
+        } else if let machine.Lea(dst: d, ..) | machine.Address(dst: d, ..) = o && d < 16 {
+            frame_regs = frame_regs | reg_bit(d)
         }
     }
+    if frame_regs & (live | made) != 0 {
+        return None
+    }
+    let mut frame_base: Inline[Option[i32], 16] = [None; 16]
+    let mut frame_writes: List[(i32, u64)] = []
     let mut bits: Inline[Option[u64], 16] = [None; 16]
     // Vector registers that hold a constant's word, which only a splat may read.
     let mut scalars = 0u64
@@ -3406,7 +3665,7 @@ fn ymm_schedule(
                             | machine.PackMaxU8
                             | machine.PackMaxU16
                             | machine.PackMaxU32,
-                        count: _,
+                        count: None | Some(..),
                         dst: _,
                         left: _,
                         right: _,
@@ -3468,22 +3727,72 @@ fn ymm_schedule(
             scalars = held & ~defs
         }
         match o {
+            machine.Lea(
+                dst: d,
+                slot: off,
+            ) if !words && d < 16 && d != machine.RSP && d != machine.RBP => {
+                frame_base[int.widen(d)] = Some(int.truncate(slot_disp(off)?))
+            }
+            machine.Address(
+                dst: d,
+                at: x,
+            ) if !words && d < 16 && d != machine.RSP && d != machine.RBP && frame_pair(x) => {
+                frame_base[int.widen(d)] = Some(x.offset)
+            }
             machine.LoadAt(at: x, ..)
                 | machine.StoreAt(at: x, ..) if sum_regs(x) & made != 0 => return None,
             machine.Imm(dst: d, bits: n) => {
                 bits[int.widen(d)] = Some(n)
             }
-            machine.LoadAt(dst: d, at: x, ..) => {
+            machine.LoadAt(dst: d, at: raw_x, width: w, ..) => {
+                let x = resolve_frame_sum(raw_x, frame_base)?
                 if !list.is_empty(stores) {
                     finish_group(mut y, mut regs, stores, true, 0, [])?
+                    let grp = list.len(y.groups)
+                    for (sx, _) in view stores {
+                        if frame_pair(sx) {
+                            ir.push(mut frame_writes, (sx.offset, grp))
+                        }
+                    }
                     list.clear(mut stores)
                 }
                 regs[int.widen(d)] = list.len(y.halves)
                 written = written | reg_bit(d)
-                ir.push(mut y.halves, ReadHalf(x, list.len(y.groups)))
+                if !words && w == 8 {
+                    if d < 16 || !frame_pair(x) {
+                        return None
+                    }
+                    ir.push(mut y.halves, ReadWord(x))
+                } else {
+                    ir.push(mut y.halves, ReadHalf(x, list.len(y.groups)))
+                }
             }
-            machine.StoreAt(src: s, at: x, ..) => {
+            machine.StoreAt(src: s, at: raw_x, ..) => {
+                let x = resolve_frame_sum(raw_x, frame_base)?
                 ir.push(mut stores, (x, regs[int.widen(s)]))
+            }
+            machine.Move(
+                dst: machine.Reg(d),
+                src: machine.Reg(s),
+            ) if !words && d >= 16 && s >= 16 => {
+                regs[int.widen(d)] = regs[int.widen(s)]
+                written = written | reg_bit(d)
+            }
+            machine.Move(dst: machine.Reg(d), src: machine.Slot(off)) if !words && d >= 16 => {
+                let z = pack_slot(off)?
+                if !list.is_empty(stores) {
+                    finish_group(mut y, mut regs, stores, true, 0, [])?
+                    let grp = list.len(y.groups)
+                    for (sx, _) in view stores {
+                        if frame_pair(sx) {
+                            ir.push(mut frame_writes, (sx.offset, grp))
+                        }
+                    }
+                    list.clear(mut stores)
+                }
+                regs[int.widen(d)] = list.len(y.halves)
+                written = written | reg_bit(d)
+                ir.push(mut y.halves, ReadWord(z))
             }
             machine.MovePack(dst: machine.Reg(d), src: machine.Reg(s)) => {
                 regs[int.widen(d)] = regs[int.widen(s)]
@@ -3509,8 +3818,50 @@ fn ymm_schedule(
                 written = written | reg_bit(d)
             }
             machine.Pack(op: op, count: n, dst: d, left: l, right: r) => {
+                if !words && op == machine.PackLow && n == None && d >= 16 && l >= 16 {
+                    let v = regs[int.widen(l)]
+                    regs[int.widen(d)] = list.len(y.halves)
+                    written = written | reg_bit(d)
+                    ir.push(mut y.halves, ExtractWord(v, false))
+                    continue
+                }
+                if !words && op == machine.PackJoin && n == None && d >= 16 && l >= 16 && r >= 16 {
+                    if !list.is_empty(stores) {
+                        return None
+                    }
+                    let left_half = match y.halves[regs[int.widen(l)]] {
+                        ExtractWord(v, false) => y.halves[v],
+                        x86_64.IncomingHalf(..)
+                            | x86_64.SlotHalf(..)
+                            | x86_64.ReadHalf(..)
+                            | x86_64.ReadWord(..)
+                            | x86_64.ExtractWord(..)
+                            | x86_64.SplatHalf(..)
+                            | x86_64.ConstHalf(..)
+                            | x86_64.ComputeHalf(..) => y.halves[regs[int.widen(l)]],
+                    }
+                    let (
+                        ReadHalf(x, g),
+                        ReadWord(z),
+                    ) = (left_half, y.halves[regs[int.widen(r)]]) else {
+                        return None
+                    }
+                    if !frame_pair(x)
+                        || !frame_pair(z)
+                        || int.widen::[i32, i64](x.offset) + 8 != int.widen::[i32, i64](z.offset)
+                        || frame_written_since(frame_writes, x.offset, g) {
+                        return None
+                    }
+                    regs[int.widen(d)] = list.len(y.halves)
+                    written = written | reg_bit(d)
+                    ir.push(mut y.halves, ReadHalf(x, list.len(y.groups)))
+                    continue
+                }
                 let (inputs, words) = machine.pack_inputs(op)
                 if inputs == 0 && words == 1 {
+                    if l < 16 && frame_regs & reg_bit(l) != 0 {
+                        return None
+                    }
                     let constant: Option[(u8, u64)] = if held & reg_bit(l) != 0 {
                         Some((sources[int.widen(l - 16)], words_of[int.widen(l - 16)]))
                     } else if l < 16 && made & reg_bit(l) != 0 {
@@ -3638,14 +3989,14 @@ fn ymm_schedule(
         }
     }
     let mut lean = ir.dup(y)
-    if settle_ymm(mut y, live) {
+    if settle_ymm(mut y, live, info) {
         return Some(take y)
     }
     if list.len(lean.groups) != 1 {
         return None
     }
     lean_order(mut lean, live)
-    if !settle_ymm(mut lean, live) {
+    if !settle_ymm(mut lean, live, info) {
         return None
     }
     Some(take lean)
@@ -4246,6 +4597,471 @@ fn turns(p: machine.Plan, i: u64) -> bool {
     false
 }
 
+fn feeds_pack_join(ops: List[machine.Op], from: u64, reg: u8) -> bool {
+    let mut cur = reg
+    let limit = if from + 10 < list.len(ops) {
+        from + 10
+    } else {
+        list.len(ops)
+    }
+    for k in from .. limit {
+        match ops[k] {
+            machine.Origin(..) | machine.Term | machine.Expect(..) | machine.Define(..) => continue,
+            machine.MovePack(dst: machine.Reg(d), src: machine.Reg(s))
+                | machine.Move(dst: machine.Reg(d), src: machine.Reg(s)) if d >= 16 && s >= 16 => {
+                if s == cur {
+                    cur = d
+                } else if d == cur {
+                    return false
+                }
+            }
+            machine.Pack(
+                op: machine.PackJoin,
+                count: None,
+                dst: d,
+                left: l,
+                right: r,
+            ) if d >= 16 && l >= 16 && r >= 16 => return r == cur,
+            machine.Enter(..)
+                | machine.Move(..)
+                | machine.Imm(..)
+                | machine.Literal(..)
+                | machine.Status(..)
+                | machine.KeepStatus
+                | machine.Site(..)
+                | machine.TaskSite(..)
+                | machine.Lea(..)
+                | machine.Field(..)
+                | machine.Arith(..)
+                | machine.ArithImm(..)
+                | machine.BitCount(..)
+                | machine.Prefetch(..)
+                | machine.Wide(..)
+                | machine.Shift(..)
+                | machine.ShiftImm(..)
+                | machine.Float(..)
+                | machine.CanonFloat(..)
+                | machine.FloatAt(..)
+                | machine.FloatFlags(..)
+                | machine.Pack(..)
+                | machine.MovePack(..)
+                | machine.LoadPack(..)
+                | machine.StorePack(..)
+                | machine.Cmp(..)
+                | machine.CmpImm(..)
+                | machine.CmpLiteral(..)
+                | machine.TestBit(..)
+                | machine.Select(..)
+                | machine.SetBit(..)
+                | machine.Address(..)
+                | machine.LoadAt(..)
+                | machine.StoreAt(..)
+                | machine.Extend(..)
+                | machine.ArithSlot(..)
+                | machine.CmpSlot(..)
+                | machine.CmpSlotImm(..)
+                | machine.Load(..)
+                | machine.Store(..)
+                | machine.LoadNarrow(..)
+                | machine.StoreNarrow(..)
+                | machine.Charge
+                | machine.StepOut(..)
+                | machine.TaskGuard(..)
+                | machine.Call(..)
+                | machine.Count(..)
+                | machine.Invoke
+                | machine.SymbolAddress(..)
+                | machine.FrameAddress(..)
+                | machine.TaskEntry(..)
+                | machine.Test(..)
+                | machine.Branch(..)
+                | machine.Jump(..)
+                | machine.Ret
+                | machine.Trap => return false,
+        }
+    }
+    false
+}
+
+// Whether an `r10` frame address outside the region is consumed solely by a single adjacent
+// frame load or store (`Some(Some(width))` for a load, `Some(None)` for a store, `None` otherwise).
+fn r10_frame_access(ops: List[machine.Op], from: u64) -> Option[Option[u8]] {
+    for m in from .. list.len(ops) {
+        match ops[m] {
+            machine.Origin(..) | machine.Term | machine.Expect(..) | machine.Define(..) => continue,
+            machine.Store(src: s) if s != machine.R10 => return Some(None),
+            machine.StorePack(..) => return Some(None),
+            machine.Load(..) => return Some(Some(8)),
+            machine.LoadPack(..) => return Some(Some(16)),
+            machine.Move(dst: machine.Reg(d), src: machine.Reg(s))
+                | machine.MovePack(dst: machine.Reg(d), src: machine.Reg(s)) => {
+                if d == machine.R10 || s == machine.R10 {
+                    return None
+                }
+            }
+            machine.Move(dst: machine.Reg(d), src: machine.Slot(_))
+                | machine.MovePack(dst: machine.Reg(d), src: machine.Slot(_))
+                | machine.Imm(dst: d, ..) => {
+                if d == machine.R10 {
+                    return None
+                }
+            }
+            machine.Enter(..)
+                | machine.Move(..)
+                | machine.Imm(..)
+                | machine.Literal(..)
+                | machine.Status(..)
+                | machine.KeepStatus
+                | machine.Site(..)
+                | machine.TaskSite(..)
+                | machine.Lea(..)
+                | machine.Field(..)
+                | machine.Arith(..)
+                | machine.ArithImm(..)
+                | machine.BitCount(..)
+                | machine.Prefetch(..)
+                | machine.Wide(..)
+                | machine.Shift(..)
+                | machine.ShiftImm(..)
+                | machine.Float(..)
+                | machine.CanonFloat(..)
+                | machine.FloatAt(..)
+                | machine.FloatFlags(..)
+                | machine.Pack(..)
+                | machine.MovePack(..)
+                | machine.Cmp(..)
+                | machine.CmpImm(..)
+                | machine.CmpLiteral(..)
+                | machine.TestBit(..)
+                | machine.Select(..)
+                | machine.SetBit(..)
+                | machine.Address(..)
+                | machine.LoadAt(..)
+                | machine.StoreAt(..)
+                | machine.Extend(..)
+                | machine.ArithSlot(..)
+                | machine.CmpSlot(..)
+                | machine.CmpSlotImm(..)
+                | machine.Store(..)
+                | machine.LoadNarrow(..)
+                | machine.StoreNarrow(..)
+                | machine.Charge
+                | machine.StepOut(..)
+                | machine.TaskGuard(..)
+                | machine.Call(..)
+                | machine.Count(..)
+                | machine.Invoke
+                | machine.SymbolAddress(..)
+                | machine.FrameAddress(..)
+                | machine.TaskEntry(..)
+                | machine.Test(..)
+                | machine.Branch(..)
+                | machine.Jump(..)
+                | machine.Ret
+                | machine.Trap => return None,
+        }
+    }
+    None
+}
+
+// An 8-byte frame load into an XMM register that feeds a subsequent `PackJoin`.
+fn ymm_join_word(
+    ops: List[machine.Op],
+    j: u64,
+    frame_base: Inline[Option[i32], 16],
+) -> Option[(u8, machine.Sum, u64)] {
+    match ops[j] {
+        machine.Move(dst: machine.Reg(d), src: machine.Slot(off)) if d >= 16 => {
+            Some((d, pack_slot(off)?, j + 1))
+        }
+        machine.LoadAt(dst: d, at: raw_x, width: 8, ..) if d >= 16 => {
+            let x = resolve_frame_sum(raw_x, frame_base)?
+            if !frame_pair(x) {
+                return None
+            }
+            Some((d, x, j + 1))
+        }
+        machine.Lea(dst: d, slot: off) if d == machine.R10 => {
+            let k = past_reloads(ops, j + 1)
+            if k >= list.len(ops) {
+                return None
+            }
+            let machine.Load(dst: dst) = ops[k] else {
+                return None
+            }
+            if dst < 16 {
+                return None
+            }
+            Some((dst, pack_slot(off)?, k + 1))
+        }
+        machine.Enter(..)
+            | machine.Move(..)
+            | machine.Imm(..)
+            | machine.Literal(..)
+            | machine.Status(..)
+            | machine.KeepStatus
+            | machine.Site(..)
+            | machine.TaskSite(..)
+            | machine.Lea(..)
+            | machine.Field(..)
+            | machine.Arith(..)
+            | machine.ArithImm(..)
+            | machine.BitCount(..)
+            | machine.Prefetch(..)
+            | machine.Wide(..)
+            | machine.Shift(..)
+            | machine.ShiftImm(..)
+            | machine.Float(..)
+            | machine.CanonFloat(..)
+            | machine.FloatAt(..)
+            | machine.FloatFlags(..)
+            | machine.Pack(..)
+            | machine.MovePack(..)
+            | machine.LoadPack(..)
+            | machine.StorePack(..)
+            | machine.Cmp(..)
+            | machine.CmpImm(..)
+            | machine.CmpLiteral(..)
+            | machine.TestBit(..)
+            | machine.Select(..)
+            | machine.SetBit(..)
+            | machine.Address(..)
+            | machine.LoadAt(..)
+            | machine.StoreAt(..)
+            | machine.Extend(..)
+            | machine.ArithSlot(..)
+            | machine.CmpSlot(..)
+            | machine.CmpSlotImm(..)
+            | machine.Load(..)
+            | machine.Store(..)
+            | machine.LoadNarrow(..)
+            | machine.StoreNarrow(..)
+            | machine.Charge
+            | machine.StepOut(..)
+            | machine.TaskGuard(..)
+            | machine.Call(..)
+            | machine.Count(..)
+            | machine.Invoke
+            | machine.SymbolAddress(..)
+            | machine.FrameAddress(..)
+            | machine.TaskEntry(..)
+            | machine.Test(..)
+            | machine.Branch(..)
+            | machine.Jump(..)
+            | machine.Ret
+            | machine.Trap
+            | machine.Origin(..)
+            | machine.Term
+            | machine.Expect(..)
+            | machine.Define(..) => None,
+    }
+}
+
+// Whether no frame pointer escapes outside [first, end) and which frame byte ranges are read
+// outside [first, end).
+fn frame_pair_facts(p: machine.Plan, block: u64, first: u64, end: u64, loops: bool) -> FrameInfo {
+    let mut isolated = true
+    let mut outside_any = false
+    let mut reads: List[(i64, i64)] = []
+    for b in 0u64 .. list.len(p.blocks) {
+        let ops = view p.blocks[b].ops
+        for k in 0u64 .. list.len(ops) {
+            let inside = b == block && k >= first && k < end
+            match ops[k] {
+                machine.Lea(dst: d, slot: off) => {
+                    if !inside {
+                        if d == machine.R10 {
+                            if let Some(read_w) = r10_frame_access(ops, k + 1) {
+                                if let Some(w) = read_w {
+                                    if let Some(x) = pack_slot(off) {
+                                        let at: i64 = int.widen(x.offset)
+                                        ir.push(mut reads, (at, at + int.widen(w)))
+                                    } else {
+                                        outside_any = true
+                                    }
+                                }
+                            } else {
+                                isolated = false
+                            }
+                        } else {
+                            isolated = false
+                        }
+                    } else if d >= 16 || d == machine.RBP || d == machine.RSP {
+                        isolated = false
+                    }
+                }
+                machine.Address(dst: d, at: x) => {
+                    if x.base == machine.RBP
+                        || x.index == machine.RBP
+                        || x.base == machine.RSP
+                        || x.index == machine.RSP {
+                        if !inside
+                            || d >= 16
+                            || d == machine.RBP
+                            || d == machine.RSP
+                            || !frame_pair(x) {
+                            isolated = false
+                        }
+                    }
+                }
+                machine.FrameAddress(..) => {
+                    isolated = false
+                }
+                machine.Field(base: base, ..) => {
+                    if base == machine.RBP || base == machine.RSP {
+                        isolated = false
+                    }
+                }
+                machine.Move(src: machine.Reg(s), ..) => {
+                    if s == machine.RBP || s == machine.RSP {
+                        isolated = false
+                    }
+                }
+                machine.Arith(dst: d, src: s, ..) => {
+                    if d == machine.RBP
+                        || d == machine.RSP
+                        || s == machine.RBP
+                        || s == machine.RSP {
+                        isolated = false
+                    }
+                }
+                machine.ArithImm(dst: d, ..) => {
+                    if d == machine.RBP || d == machine.RSP {
+                        isolated = false
+                    }
+                }
+                machine.Select(dst: d, src: s, ..) => {
+                    if d == machine.RBP
+                        || d == machine.RSP
+                        || s == machine.RBP
+                        || s == machine.RSP {
+                        isolated = false
+                    }
+                }
+                machine.Shift(dst: d, ..) => {
+                    if d == machine.RBP || d == machine.RSP {
+                        isolated = false
+                    }
+                }
+                machine.ShiftImm(dst: d, ..) => {
+                    if d == machine.RBP || d == machine.RSP {
+                        isolated = false
+                    }
+                }
+                machine.Extend(src: s, ..) => {
+                    if s == machine.RBP || s == machine.RSP {
+                        isolated = false
+                    }
+                }
+                machine.LoadAt(at: x, width: w, ..) => {
+                    if !inside
+                        && (
+                            x.base == machine.RBP
+                                || x.base == machine.RSP
+                                || x.index == machine.RBP
+                                || x.index == machine.RSP
+                        ) {
+                        if frame_pair(x) {
+                            let s: i64 = int.widen(x.offset)
+                            ir.push(mut reads, (s, s + int.widen(w)))
+                        } else {
+                            outside_any = true
+                        }
+                    }
+                }
+                machine.FloatAt(at: x, ..) => {
+                    if !inside
+                        && (
+                            x.base == machine.RBP
+                                || x.base == machine.RSP
+                                || x.index == machine.RBP
+                                || x.index == machine.RSP
+                        ) {
+                        if frame_pair(x) {
+                            let s: i64 = int.widen(x.offset)
+                            ir.push(mut reads, (s, s + 8))
+                        } else {
+                            outside_any = true
+                        }
+                    }
+                }
+                machine.MovePack(src: machine.Slot(s), ..) => {
+                    if !inside {
+                        if let Some(x) = pack_slot(s) {
+                            let at: i64 = int.widen(x.offset)
+                            ir.push(mut reads, (at, at + 16))
+                        } else {
+                            outside_any = true
+                        }
+                    }
+                }
+                machine.Move(src: machine.Slot(s), ..)
+                    | machine.ArithSlot(slot: s, ..)
+                    | machine.CmpSlot(slot: s, ..)
+                    | machine.CmpSlotImm(slot: s, ..) => {
+                    if !inside {
+                        if let Some(x) = pack_slot(s) {
+                            let at: i64 = int.widen(x.offset)
+                            ir.push(mut reads, (at, at + 8))
+                        } else {
+                            outside_any = true
+                        }
+                    }
+                }
+                machine.Enter(..)
+                    | machine.Move(dst: machine.Reg(..) | machine.Slot(..), src: machine.Slot(..))
+                    | machine.Imm(..)
+                    | machine.Literal(..)
+                    | machine.Status(..)
+                    | machine.KeepStatus
+                    | machine.Site(..)
+                    | machine.TaskSite(..)
+                    | machine.BitCount(..)
+                    | machine.Prefetch(..)
+                    | machine.Wide(..)
+                    | machine.Float(..)
+                    | machine.CanonFloat(..)
+                    | machine.FloatFlags(..)
+                    | machine.Pack(..)
+                    | machine.MovePack(
+                        dst: machine.Reg(..) | machine.Slot(..),
+                        src: machine.Reg(..),
+                    )
+                    | machine.LoadPack(..)
+                    | machine.StorePack(..)
+                    | machine.Cmp(..)
+                    | machine.CmpImm(..)
+                    | machine.CmpLiteral(..)
+                    | machine.TestBit(..)
+                    | machine.SetBit(..)
+                    | machine.StoreAt(..)
+                    | machine.Load(..)
+                    | machine.Store(..)
+                    | machine.LoadNarrow(..)
+                    | machine.StoreNarrow(..)
+                    | machine.Charge
+                    | machine.StepOut(..)
+                    | machine.TaskGuard(..)
+                    | machine.Call(..)
+                    | machine.Count(..)
+                    | machine.Invoke
+                    | machine.SymbolAddress(..)
+                    | machine.TaskEntry(..)
+                    | machine.Test(..)
+                    | machine.Branch(..)
+                    | machine.Jump(..)
+                    | machine.Ret
+                    | machine.Trap
+                    | machine.Origin(..)
+                    | machine.Term
+                    | machine.Expect(..)
+                    | machine.Define(..) => {}
+            }
+        }
+    }
+    FrameInfo(isolated: isolated, outside_any: outside_any, reads: take reads, loops: loops)
+}
+
 fn scan_ymm(
     p: machine.Plan,
     i: u64,
@@ -4256,7 +5072,8 @@ fn scan_ymm(
     mut runs: List[YmmRun],
 ) -> Result[(), EncodeFault] {
     let ops = view p.blocks[i].ops
-    let clear = if turns(p, i) {
+    let loops = turns(p, i)
+    let clear = if loops {
         YMM_TURN
     } else {
         YMM_CLEAR
@@ -4265,6 +5082,8 @@ fn scan_ymm(
     let mut j = 0u64
     // Before `plain` a region ends at a constant, since the one that went on past it had to split.
     let mut plain = 0u64
+    // Before `plain_mixed` a region avoids mixed frame-reload/Lea extensions that failed to schedule.
+    let mut plain_mixed = 0u64
     while j < list.len(ops) {
         if silent(ops[j]) {
             j += 1
@@ -4277,6 +5096,12 @@ fn scan_ymm(
         let mut constant = false
         let mut made = 0u64
         let mut consts = false
+        let mut pending_mixed = false
+        let mut mixed = false
+        let mut join_word = false
+        let mut frame_base: Inline[Option[i32], 16] = [None; 16]
+        let mut frame_regs = 0u64
+        let mut r10_lea = false
         let mut raw: List[machine.Op] = []
         let mut stores = 0u64
         let mut packed = 0u64
@@ -4285,6 +5110,9 @@ fn scan_ymm(
         let mut shuffle = true
         while j < list.len(ops) {
             if let Some((o, next)) = ymm_access(ops, j, words) {
+                if let machine.Lea(dst: d, ..) = ops[j] && d == machine.R10 {
+                    r10_lea = true
+                }
                 if words {
                     if let machine.LoadAt(width: 16, at: x, ..)
                         | machine.StoreAt(width: 16, at: x, ..) = o && frame_pair(x) {
@@ -4294,12 +5122,26 @@ fn scan_ymm(
                         break
                     }
                 }
-                if let machine.StoreAt(at: x, width: 16, ..) = o {
+                if let machine.StoreAt(at: raw_x, width: 16, ..) = o {
+                    let Some(x) = resolve_frame_sum(raw_x, frame_base) else {
+                        break
+                    }
                     frame = frame && frame_pair(x)
                     stores += 1
-                } else if let machine.LoadAt(at: x, ..) = o {
-                    if stores != 0 && (stores % 2 != 0 || !frame || !frame_pair(x)) {
+                } else if let machine.LoadAt(at: raw_x, ..) = o {
+                    let Some(x) = resolve_frame_sum(raw_x, frame_base) else {
                         break
+                    }
+                    if stores != 0 {
+                        if stores % 2 != 0 || !frame_pair(x) {
+                            break
+                        }
+                        if !frame {
+                            if j < plain_mixed {
+                                break
+                            }
+                            mixed = true
+                        }
                     }
                     frame = frame && frame_pair(x)
                 }
@@ -4311,12 +5153,71 @@ fn scan_ymm(
                 ir.push(mut raw, o)
                 j = next
                 consts = consts || constant
+                mixed = mixed || pending_mixed
                 end = j
                 kept = list.len(raw)
                 continue
             }
+            if !words && j >= plain_mixed && stores != 0 && stores % 2 == 0 {
+                if let Some(
+                    (d, x, next),
+                ) = ymm_join_word(ops, j, frame_base) && feeds_pack_join(ops, next, d) {
+                    if let machine.Lea(dst: ld, ..) = ops[j] && ld == machine.R10 {
+                        r10_lea = true
+                    }
+                    for k in j + 1 .. next {
+                        if let machine.MovePack(..) = ops[k] {
+                            ir.push(mut raw, ops[k])
+                        }
+                    }
+                    ir.push(mut raw, machine.LoadAt(dst: d, at: x, width: 8, signed: false))
+                    j = next
+                    consts = consts || constant
+                    mixed = true
+                    join_word = true
+                    end = j
+                    kept = list.len(raw)
+                    continue
+                }
+            }
             match ops[j] {
                 machine.Origin(..) | machine.Term | machine.Expect(..) | machine.Define(..) => {
+                    j += 1
+                    continue
+                }
+                machine.Lea(
+                    dst: d,
+                    slot: off,
+                ) if !words
+                    && j >= plain_mixed
+                    && d < 16
+                    && d != machine.RBP
+                    && d != machine.RSP
+                    && made & reg_bit(d) == 0 => {
+                    let Some(disp) = slot_disp(off) else {
+                        break
+                    }
+                    frame_base[int.widen(d)] = Some(int.truncate(disp))
+                    frame_regs = frame_regs | reg_bit(d)
+                    pending_mixed = true
+                    ir.push(mut raw, ops[j])
+                    j += 1
+                    continue
+                }
+                machine.Address(
+                    dst: d,
+                    at: x,
+                ) if !words
+                    && j >= plain_mixed
+                    && d < 16
+                    && d != machine.RBP
+                    && d != machine.RSP
+                    && made & reg_bit(d) == 0
+                    && frame_pair(x) => {
+                    frame_base[int.widen(d)] = Some(x.offset)
+                    frame_regs = frame_regs | reg_bit(d)
+                    pending_mixed = true
+                    ir.push(mut raw, ops[j])
                     j += 1
                     continue
                 }
@@ -4324,7 +5225,24 @@ fn scan_ymm(
                     spills = true
                 }
                 machine.MovePack(..) => {}
-                machine.Imm(dst: d, ..) if !words && j >= plain => {
+                machine.Move(
+                    dst: machine.Reg(d),
+                    src: machine.Reg(s),
+                ) if !words && d >= 16 && s >= 16 => {}
+                machine.Move(
+                    dst: machine.Reg(d),
+                    src: machine.Slot(off),
+                ) if !words
+                    && j >= plain_mixed
+                    && d >= 16
+                    && stores != 0
+                    && stores % 2 == 0
+                    && slot_disp(off) != None
+                    && feeds_pack_join(ops, j + 1, d) => {
+                    mixed = true
+                    join_word = true
+                }
+                machine.Imm(dst: d, ..) if !words && j >= plain && frame_regs & reg_bit(d) == 0 => {
                     shuffle = shuffle && d != machine.RAX && d != machine.RSP
                     constant = true
                     made = made | reg_bit(d)
@@ -4340,6 +5258,27 @@ fn scan_ymm(
                     j += 1
                     continue
                 }
+                machine.Pack(
+                    op: machine.PackLow,
+                    count: None,
+                    dst: d,
+                    left: l,
+                    ..,
+                ) if !words
+                    && j >= plain_mixed
+                    && stores != 0
+                    && stores % 2 == 0
+                    && d >= 16
+                    && l >= 16 => {
+                    pending_mixed = true
+                }
+                machine.Pack(
+                    op: machine.PackJoin,
+                    count: None,
+                    dst: d,
+                    left: l,
+                    right: r,
+                ) if !words && join_word && d >= 16 && l >= 16 && r >= 16 => {}
                 machine.Pack(
                     op: machine.PackLow | machine.PackHigh | machine.PackJoin,
                     ..,
@@ -4484,7 +5423,7 @@ fn scan_ymm(
                             | machine.PackMaxU8
                             | machine.PackMaxU16
                             | machine.PackMaxU32,
-                        count: _,
+                        count: None | Some(..),
                         dst: _,
                         left: _,
                         right: _,
@@ -4530,6 +5469,7 @@ fn scan_ymm(
             ir.push(mut raw, ops[j])
             j += 1
             consts = consts || constant
+            mixed = mixed || pending_mixed
             end = j
             kept = list.len(raw)
         }
@@ -4549,8 +5489,16 @@ fn scan_ymm(
                     find_live_ins(p, mut ins, mut scratch)
                 }
                 let live = live_at(p, ins, mut tail, i, end)
+                let mut info = if !words && stores > 2 {
+                    frame_pair_facts(p, i, first, end, loops)
+                } else {
+                    no_frame_info()
+                }
+                if r10_lea && live & reg_bit(machine.R10) != 0 {
+                    info.isolated = false
+                }
                 let turned = frame && shuffle && stores > 2
-                if let Some(take y) = ymm_schedule(raw, live, keeps, turned, words) {
+                if let Some(take y) = ymm_schedule(raw, live, keeps, turned, words, info) {
                     let at = At(block: i, op: first)
                     run = ymm_code(p, at, y, raw, v3, end, live, test, clear)?
                 }
@@ -4558,7 +5506,10 @@ fn scan_ymm(
         }
         if let Some(take run) = run {
             ir.push(mut runs, take run)
-        } else if consts {
+        } else if mixed && end > plain_mixed {
+            j = first
+            plain_mixed = end
+        } else if consts && end > plain {
             j = first
             plain = end
         }
