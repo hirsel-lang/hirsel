@@ -63,8 +63,10 @@ typedef struct HirselCoreContext HirselCoreContext;
 /* MEM-30. StepEnter false leaves the current bound unchanged. StepCatch closes
    its bound and refunds/catches only a chain of that bound's OutOfTime causes.
    bound is the caller frame's slot for the scope's record, live until its
-   leave or catch: HIRSEL_CORE_BOUND_SLOT_BYTES, aligned to _ALIGN. */
+   leave or catch: HIRSEL_CORE_BOUND_SLOT_BYTES, aligned to _ALIGN, or
+   HIRSEL_CORE_APART_SLOT_BYTES when site is UINT64_MAX (scope apart). */
 #define HIRSEL_CORE_BOUND_SLOT_BYTES 48
+#define HIRSEL_CORE_APART_SLOT_BYTES 56
 #define HIRSEL_CORE_BOUND_SLOT_ALIGN 8
 bool hirsel_core_step_enter(HirselCoreContext *, void *bound, uint64_t steps);
 bool hirsel_core_step_enter_at(HirselCoreContext *, void *bound, uint64_t steps,

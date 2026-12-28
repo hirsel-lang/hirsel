@@ -8,6 +8,20 @@ extern void hirsel_core_free(W,W), hirsel_core_refunds_drain(W);
 extern void hirsel_core_share(W,bool);
 extern W hirsel_core_shared_share(W);
 extern B hirsel_core_work_steps(W,W,W,W,W);
+typedef struct { bool caught; W site; } StepCatch;
+typedef struct { Value input, result; } TaskLayout;
+typedef struct { W task, available; B status; } TaskSpawn;
+typedef struct { bool transferred; B status; } Transfer;
+extern bool hirsel_core_step_enter(W,W,W);
+extern bool hirsel_core_step_enter_at(W,W,W,W);
+extern void hirsel_core_step_leave(W);
+extern W hirsel_core_step_remaining(W);
+extern B hirsel_core_step_out(W,W);
+extern StepCatch hirsel_core_step_catch(W);
+extern void hirsel_core_isolate_leave(W);
+extern TaskSpawn hirsel_core_spawn(W,W,W,void *,UnitBody,TaskLayout,W);
+extern Transfer hirsel_core_send(W,W,void *,W);
+extern Transfer hirsel_core_receive(W,W,void *,W);
 typedef struct { W sender, receiver, available; B status; } Channel;
 typedef struct { B kind, status; } Receive;
 extern Channel hirsel_core_channel_new(W,W,Value,W);
@@ -308,8 +322,263 @@ static void slab_shelving_stress(void) {
     }
 }
 
+static atomic_uint apart_sibling_ran;
+
+static B apart_sibling_task(W ctx, W *out, W *in) {
+    (void)ctx;
+    (void)in;
+    atomic_fetch_add(&apart_sibling_ran, 1);
+    *out = 1;
+    return 0;
+}
+
+static B apart_echo_task(W ctx, W *out, W *in) {
+    W rx = in[0], tx = in[1], v = 0;
+    Transfer r = hirsel_core_receive(ctx, rx, &v, 0);
+    assert(r.transferred && !r.status && v == 123);
+    v = 456;
+    Transfer s = hirsel_core_send(ctx, tx, &v, 0);
+    assert(s.transferred && !s.status);
+    hirsel_core_sender_drop(tx);
+    assert(!hirsel_core_receiver_drop(ctx, rx));
+    *out = 7;
+    return 0;
+}
+
+static B apart_spend_task(W ctx, W *out, W *in) {
+    W rx = in[0];
+    if (rx) {
+        W v = 0;
+        Transfer r = hirsel_core_receive(ctx, rx, &v, 0);
+        assert(r.transferred && !r.status);
+        assert(!hirsel_core_receiver_drop(ctx, rx));
+    }
+    assert(!hirsel_core_work_steps(ctx, 100, 0, 0, 81));
+    *out = 9;
+    return 0;
+}
+
+static B apart_unit_body(W ctx, W *out, W *in) {
+    (void)in;
+    assert(!hirsel_core_work_steps(ctx, 50, 0, 0, 82));
+    *out = 11;
+    return 0;
+}
+
+static B apart_scope_body(W ctx, W cfg, B *out) {
+    (void)cfg;
+    (void)out;
+    static const Value word = {8, 8, 8, 0};
+    static const Value pair = {16, 8, 16, 0};
+    TaskLayout word_layout = {word, word};
+    TaskLayout pair_layout = {pair, word};
+
+    {
+        W outer[6] = {0}, apart[7] = {0};
+        assert(hirsel_core_step_enter(ctx, (W)outer, 11));
+        assert(hirsel_core_step_enter_at(ctx, (W)apart, 158432593792ULL, UINT64_MAX));
+        assert(hirsel_core_step_remaining(ctx) == 158432593792ULL);
+        assert(!hirsel_core_work_steps(ctx, 100, 0, 0, 40));
+        assert(hirsel_core_step_remaining(ctx) == 158432593692ULL);
+        hirsel_core_step_leave(ctx);
+        assert(hirsel_core_step_remaining(ctx) == 11);
+        StepCatch sc = hirsel_core_step_catch(ctx);
+        assert(!sc.caught);
+    }
+
+    {
+        W outer[6] = {0}, apart[7] = {0};
+        assert(hirsel_core_step_enter(ctx, (W)outer, 11));
+        assert(hirsel_core_step_enter_at(ctx, (W)apart, 5, UINT64_MAX));
+        assert(hirsel_core_work_steps(ctx, 6, 0, 0, 41) == 1);
+        StepCatch sc = hirsel_core_step_catch(ctx);
+        assert(sc.caught && sc.site == 41);
+        assert(hirsel_core_step_remaining(ctx) == 11);
+        hirsel_core_step_leave(ctx);
+    }
+
+    {
+        W outer[6] = {0}, apart[7] = {0};
+        assert(hirsel_core_step_enter(ctx, (W)outer, 20));
+        assert(hirsel_core_step_enter_at(ctx, (W)apart, 3, UINT64_MAX));
+        ((W *)ctx)[2] = (W)-1;
+        assert(hirsel_core_step_out(ctx, 42) == 1);
+        StepCatch sc = hirsel_core_step_catch(ctx);
+        assert(sc.caught && sc.site == 42);
+        assert(hirsel_core_step_remaining(ctx) == 20);
+        hirsel_core_step_leave(ctx);
+    }
+
+    {
+        W outer[6] = {0}, apart[7] = {0}, inner[6] = {0};
+        assert(hirsel_core_step_enter(ctx, (W)outer, 100));
+        assert(hirsel_core_step_enter_at(ctx, (W)apart, 0x4000000000000005ULL, UINT64_MAX));
+        assert(hirsel_core_step_remaining(ctx) == 0x4000000000000005ULL);
+        assert(((int64_t)((W *)ctx)[2]) > 0 && ((W *)ctx)[2] <= 0x4000000000000000ULL);
+        ((W *)ctx)[2] = (W)-1;
+        assert(hirsel_core_step_out(ctx, 51) == 0);
+        assert(hirsel_core_step_remaining(ctx) == 4);
+        assert(((W *)ctx)[2] == 4);
+        hirsel_core_step_leave(ctx);
+        assert(hirsel_core_step_remaining(ctx) == 100);
+        hirsel_core_step_leave(ctx);
+
+        assert(hirsel_core_step_enter(ctx, (W)outer, 100));
+        assert(hirsel_core_step_enter_at(ctx, (W)apart, UINT64_MAX, UINT64_MAX));
+        assert(hirsel_core_step_remaining(ctx) == UINT64_MAX);
+        assert(((W *)ctx)[2] == 0x4000000000000000ULL);
+        assert(hirsel_core_work_steps(ctx, 0x4000000000000001ULL, 0, 0, 52) == 0);
+        assert(hirsel_core_step_remaining(ctx) == UINT64_MAX - 0x4000000000000001ULL);
+        assert(((int64_t)((W *)ctx)[2]) > 0 && ((W *)ctx)[2] <= 0x4000000000000000ULL);
+        assert(hirsel_core_step_enter(ctx, (W)inner, 0x4000000000000005ULL));
+        assert(((int64_t)((W *)ctx)[2]) > 0 && ((W *)ctx)[2] <= 0x4000000000000000ULL);
+        hirsel_core_step_leave(ctx);
+        hirsel_core_step_leave(ctx);
+        assert(hirsel_core_step_remaining(ctx) == 100);
+        hirsel_core_step_leave(ctx);
+    }
+
+    {
+        W outer[6] = {0}, apart1[7] = {0}, apart2[7] = {0};
+        assert(hirsel_core_step_enter(ctx, (W)outer, 100));
+        assert(hirsel_core_step_enter_at(ctx, (W)apart1, 50, UINT64_MAX));
+        assert(hirsel_core_isolate_enter(ctx).entered);
+        hirsel_core_raise_builtin(ctx, 1, 61);
+        Caught c = hirsel_core_isolate_catch(ctx);
+        assert(!c.status && c.causes && hirsel_core_cause_value(c.causes)[3] == 61);
+        hirsel_core_causes_drop(c.causes);
+        assert(hirsel_core_step_remaining(ctx) == 50);
+
+        assert(hirsel_core_isolate_enter(ctx).entered);
+        assert(hirsel_core_step_enter_at(ctx, (W)apart2, 5, UINT64_MAX));
+        assert(hirsel_core_work_steps(ctx, 6, 0, 0, 77) == 1);
+        hirsel_core_step_leave(ctx);
+        c = hirsel_core_isolate_catch(ctx);
+        assert(!c.status && c.causes && hirsel_core_cause_value(c.causes)[3] == 77);
+        hirsel_core_causes_drop(c.causes);
+        assert(hirsel_core_step_remaining(ctx) == 50);
+
+        assert(hirsel_core_isolate_enter(ctx).entered);
+        assert(hirsel_core_work_steps(ctx, 51, 0, 0, 62) == 1);
+        c = hirsel_core_isolate_catch(ctx);
+        assert(c.status == 1 && !c.causes);
+        StepCatch sc = hirsel_core_step_catch(ctx);
+        assert(sc.caught && sc.site == 62);
+        assert(hirsel_core_step_remaining(ctx) == 100);
+        hirsel_core_step_leave(ctx);
+    }
+
+    {
+        W outer[6] = {0}, apart[7] = {0};
+        atomic_store(&apart_sibling_ran, 0);
+        W zero = 0;
+        TaskSpawn sib = hirsel_core_spawn(ctx, 10, 65536, &zero, apart_sibling_task, word_layout, 0);
+        assert(sib.task && !sib.status);
+        Channel req = hirsel_core_channel_new(ctx, 1, word, 0);
+        Channel rep = hirsel_core_channel_new(ctx, 1, word, 0);
+        assert(!req.status && !rep.status);
+        W chans[2] = {req.receiver, rep.sender};
+        TaskSpawn echo = hirsel_core_spawn(ctx, 10, 65536, chans, apart_echo_task, pair_layout, 0);
+        assert(echo.task && !echo.status);
+
+        assert(hirsel_core_step_enter(ctx, (W)outer, 100000));
+        W w_before = ((W *)ctx)[2];
+        assert(hirsel_core_step_enter_at(ctx, (W)apart, 200000, UINT64_MAX));
+        assert(!hirsel_core_work_steps(ctx, 150000, 0, 0, 70));
+        assert(atomic_load(&apart_sibling_ran) == 0);
+        W msg = 123, got = 0;
+        Transfer s = hirsel_core_send(ctx, req.sender, &msg, 0);
+        assert(s.transferred && !s.status);
+        Transfer r = hirsel_core_receive(ctx, rep.receiver, &got, 0);
+        assert(r.transferred && !r.status && got == 456);
+        assert(hirsel_core_step_remaining(ctx) == 50000);
+        hirsel_core_step_leave(ctx);
+        assert(hirsel_core_step_remaining(ctx) == 100000);
+        assert(((W *)ctx)[2] == w_before);
+        hirsel_core_step_leave(ctx);
+
+        hirsel_core_sender_drop(req.sender);
+        assert(!hirsel_core_receiver_drop(ctx, rep.receiver));
+        W res = 0;
+        Join j1 = hirsel_core_join(ctx, sib.task, &res, 0);
+        assert(!j1.status && !j1.kind && res == 1);
+        Join j2 = hirsel_core_join(ctx, echo.task, &res, 0);
+        assert(!j2.status && !j2.kind && res == 7);
+    }
+
+    {
+        W outer[6] = {0}, apart[7] = {0};
+        assert(hirsel_core_step_enter(ctx, (W)outer, 1000));
+        assert(!hirsel_core_work_steps(ctx, 100, 0, 0, 80));
+        W w_before = ((W *)ctx)[2];
+        assert(hirsel_core_step_enter_at(ctx, (W)apart, 500, UINT64_MAX));
+        W zero = 0;
+        TaskSpawn child = hirsel_core_spawn(ctx, 10, 65536, &zero, apart_spend_task, word_layout, 0);
+        assert(child.task && !child.status);
+        W res = 0;
+        Join j = hirsel_core_join(ctx, child.task, &res, 0);
+        assert(!j.status && !j.kind && res == 9);
+        assert(hirsel_core_step_remaining(ctx) == 400);
+        hirsel_core_step_leave(ctx);
+        assert(hirsel_core_step_remaining(ctx) == 900);
+        assert(((W *)ctx)[2] == w_before);
+        hirsel_core_step_leave(ctx);
+    }
+
+    {
+        W outer[6] = {0}, apart[7] = {0};
+        Channel gate = hirsel_core_channel_new(ctx, 1, word, 0);
+        assert(!gate.status);
+        assert(hirsel_core_step_enter(ctx, (W)outer, 1000));
+        W w_before = ((W *)ctx)[2];
+        assert(hirsel_core_step_enter_at(ctx, (W)apart, 500, UINT64_MAX));
+        TaskSpawn child = hirsel_core_spawn(ctx, 10, 65536, &gate.receiver, apart_spend_task, word_layout, 0);
+        assert(child.task && !child.status);
+        hirsel_core_step_leave(ctx);
+        assert(hirsel_core_step_remaining(ctx) == 1000);
+        assert(((W *)ctx)[2] == w_before);
+        W go = 1;
+        Transfer s = hirsel_core_send(ctx, gate.sender, &go, 0);
+        assert(s.transferred && !s.status);
+        W res = 0;
+        Join j = hirsel_core_join(ctx, child.task, &res, 0);
+        assert(!j.status && !j.kind && res == 9);
+        assert(hirsel_core_step_remaining(ctx) == 1000);
+        hirsel_core_sender_drop(gate.sender);
+        hirsel_core_step_leave(ctx);
+    }
+
+    {
+        W outer[6] = {0}, apart[7] = {0};
+        assert(hirsel_core_step_enter(ctx, (W)outer, 1000));
+        W w_before = ((W *)ctx)[2];
+        assert(hirsel_core_step_enter_at(ctx, (W)apart, 500, UINT64_MAX));
+        Unit unit = {.bridge = apart_unit_body, .input = word, .result = word, .inputs = {8}, .outputs = {8}};
+        W arg = 1;
+        UnitSpawn u = hirsel_core_spawn_unit(ctx, 10, 65536, &arg, &unit, 0);
+        assert(u.task && !u.status);
+        W res = 0;
+        Join j = hirsel_core_join(ctx, u.task, &res, 0);
+        assert(!j.status && !j.kind && res == 11);
+        assert(hirsel_core_step_remaining(ctx) == 450);
+        hirsel_core_step_leave(ctx);
+        assert(hirsel_core_step_remaining(ctx) == 1000);
+        assert(((W *)ctx)[2] == w_before);
+        hirsel_core_step_leave(ctx);
+    }
+
+    return 0;
+}
+
+static void apart_scope_tests(void) {
+    W tasks[2] = {9, 0};
+    W input[64] = {1 << 24, [5] = 1 << 9, [7] = (W)tasks, [8] = 1, [280 / 8] = 1};
+    assert(!hirsel_core_os_run_with_sources(input, 0, 0, apart_scope_body));
+}
+
 static void concurrency_tests(void) {
     alarm(60);
+    apart_scope_tests();
     share_saturation();
     slab_returns();
     slab_shelving_stress();
