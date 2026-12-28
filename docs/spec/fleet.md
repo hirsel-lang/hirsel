@@ -579,9 +579,24 @@ move.
   the previous release (record digest and activation), the highest attempt and the open
   Prepare. The open Prepare always names the current release: recording a new release starts
   a new attempt on the same host. The row goes in the transaction that removes the Place.
-- **A newer Places record.** An open Prepare that names an older Places record admits no
-  Permit. The next recording of the release, drain step or recovery step starts a new attempt
-  on the same host with the newest digest.
+- **An App with Places.** A move to another host needs the App's recorded namespace. The
+  target checks the Places record against the signed digest and the App name. Before changing
+  its Catalog it refuses a class with template site files by name, including a closed class
+  with live births. It imports the namespace, configurations and selected templates, keeps
+  the births named by the order and refuses to discard a running birth. It checks each
+  template's assembly before answering `PrepareReady`. A first placement can create a new
+  namespace.
+- **Planned moves.** Once the target is ready the controller asks the holder to settle the
+  App's Places for that attempt. The holder saves the order, lets cutovers finish and waits
+  to start further changes. Calls to running Places continue. The holder uploads its last
+  record and names the attempt in `KeepPlaces`. A drain waits for that answer. A record too
+  large to keep or births behind their current template stop a planned move with
+  `PlacesTooLarge` or `PlacesBehind`. A signed withdrawal lets the holder resume changes.
+- **Before a Permit.** The controller checks both the newest digest and the list of births
+  the target holds or has a Permit for. A change to either starts another Prepare, even when
+  the release is unchanged. The earlier ready answer and settlement cannot admit that move.
+  Recovery after loss of the holder uses the last record the controller kept and waits only
+  for the target. Each birth starts with its recorded selection when one exists.
 - **No Permit before `PrepareReady`.** For a Place with a release row, a move, a co-move of a
   unit and a recovery Permit to a host other than the holder need an open Prepare of the
   current release that this incarnation of the target answered with `PrepareReady`. Without
@@ -665,8 +680,7 @@ deploy. A release of an App that this host serves asks nobody.
   Place and has opened its Store, and then asks the holder once. A failed first start ends the
   deploy with the holder's reason, as it does on this host.
 - **Moves.** While the holder answers, a move, a co-move and a Prepare of the App are refused
-  as `UpgradeOpen`. An upgrade is refused while another host prepares to take the App. Recovery
-  cannot move an App with created Places.
+  as `UpgradeOpen`. An upgrade is refused while another host prepares to take the App.
 - **Loss of the holder.** Before ordering a change of release the controller saves the Store's
   current activation in the signed order. Only that upgrade can commit the next activation.
   When the holder is suspect or stops answering during a drain, the controller reads the same
