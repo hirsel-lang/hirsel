@@ -165,7 +165,7 @@ pub type ShapeHooks {
     key_codec: Option[u32],
 }
 
-pub fn empty_hooks() -> ShapeHooks {
+pub fn empty_hooks() -> ShapeHooks noalloc {
     ShapeHooks(drop: None, clone: None, codec: None, key_codec: None)
 }
 
@@ -228,6 +228,150 @@ pub type TypeRow {
     presentation: Option[u64],
     // What decoding the row charged.
     cost: u64,
+}
+
+// A pack row has no hooks. Its grant follows the three empty hook bytes.
+// Only admission keeps the fixed parts for closure hashes and layout checks.
+pub type PackedTypeRow {
+    wire: TypeWire,
+    field_ranges: Span,
+    held_at: u64,
+    hook_at: u64,
+    cost: u64,
+    layout_cost: u64,
+    is_variant: bool,
+    inline: bool,
+    presentation: bool,
+}
+
+pub type PackedTables {
+    types: List[PackedTypeRow],
+    links: List[Reference],
+    fields: List[Span],
+    known: Arc[List[TypeFixed]],
+    cases: List[Span],
+    first_case: List[u64],
+}
+
+fn packed_links_of(t: PackedTables, row: PackedTypeRow) -> View[List[Reference]] in t noalloc {
+    list.slice(t.links, row.wire.refs.start, row.wire.refs.end)
+}
+
+fn packed_tables(take t: Tables) -> PackedTables {
+    let n = list.len(t.types)
+    let mut types: List[PackedTypeRow] = list.with_capacity(n)
+    for r in t.types {
+        list.push(
+            mut types,
+            PackedTypeRow(
+                wire: clone(r.wire),
+                field_ranges: clone(r.field_ranges),
+                held_at: r.held_at,
+                hook_at: r.hook_at,
+                cost: r.cost,
+                layout_cost: r.layout_cost,
+                is_variant: r.is_variant,
+                inline: r.inline,
+                presentation: option.is_some(r.presentation),
+            ),
+        )
+    }
+    // The wire gives a count for each row, but no totals for its fields
+    // and links. Keep only the occupied spans once all rows are checked.
+    let mut links: List[Reference] = list.with_capacity(list.len(t.links))
+    list.append(mut links, t.links)
+    let mut fields: List[Span] = list.with_capacity(list.len(t.fields))
+    list.append(mut fields, t.fields)
+    let Tables(known: take known, ..) = take t
+    PackedTables(
+        types: take types,
+        links: take links,
+        fields: take fields,
+        known: take known,
+        cases: [],
+        first_case: [],
+    )
+}
+
+fn packed_fixed(
+    raw: Bytes,
+    first: u64,
+    pool: PackedTables,
+    id: u64,
+) -> Result[TypeFixed, AdmissionError] {
+    let mut start = first
+    let len = count(raw, mut start)?
+    let Some(name) = string.view_utf8(list.slice(raw, start, start + len)) else {
+        return Error(Malformed("invalid UTF-8"))
+    }
+    let cases = list.slice(pool.cases, pool.first_case[id], pool.first_case[id + 1])
+    Ok(TypeFixed(name: string.from(name), cases: clone(cases), layout_costs: [], form: None))
+}
+
+// Pool placement uses the same layout walk as a body. The links and fields
+// move back into the pack once the walk finishes.
+fn placement_tables(mut p: PackedTables, take own: List[TypeFixed]) -> Tables {
+    let mut rows: List[TypeRow] = list.with_capacity(list.len(p.types))
+    for i in 0u64 .. list.len(p.types) {
+        let r = view p.types[i]
+        list.push(
+            mut rows,
+            TypeRow(
+                wire: clone(r.wire),
+                encoding: Span(start: 0, end: 0),
+                fixed: i,
+                layout_cost: r.layout_cost,
+                is_variant: r.is_variant,
+                inline: r.inline,
+                field_ranges: clone(r.field_ranges),
+                held_at: r.held_at,
+                hook_at: r.hook_at,
+                hooks: empty_hooks(),
+                grant_at: r.hook_at + 3,
+                presentation: if r.presentation {
+                    Some(r.hook_at + 11)
+                } else {
+                    None
+                },
+                cost: r.cost,
+            ),
+        )
+    }
+    Tables(
+        types: take rows,
+        shapes: [],
+        signatures: [],
+        pointees: [],
+        instances: [],
+        links: replace(mut p.links, []),
+        fields: replace(mut p.fields, []),
+        known: arc.share(p.known),
+        own: take own,
+        encodings: [],
+    )
+}
+
+fn finish_placement(mut p: PackedTables, take t: Tables) {
+    let Tables(links: take links, fields: take fields, ..) = take t
+    p.links = take links
+    p.fields = take fields
+    if !list.is_empty(p.first_case) {
+        return ()
+    }
+    let mut n = 0u64
+    for i in 0u64 .. list.len(p.known) {
+        let fixed = view p.known[i]
+        n += list.len(fixed.cases)
+    }
+    p.cases = list.with_capacity(n)
+    p.first_case = list.with_capacity(list.len(p.known) + 1)
+    for i in 0u64 .. list.len(p.known) {
+        let fixed = view p.known[i]
+        list.push(mut p.first_case, list.len(p.cases))
+        list.append(mut p.cases, fixed.cases)
+    }
+    list.push(mut p.first_case, n)
+    p.known = arc.new([])
 }
 
 pub type ShapeTable {
@@ -966,13 +1110,14 @@ fn pooled_shape_row(
     raw: Bytes,
     mut at: u64,
     mut t: ShapeTable,
-    pool: Tables,
-    p: TypeRow,
+    pool: PackedTables,
+    id: u64,
 ) -> Result[(), AdmissionError] {
+    let p = view pool.types[id]
     let first = at
     let link = list.len(t.links)
     let field = list.len(t.fields)
-    let from = links_of(pool, p)
+    let from = packed_links_of(pool, p)
     let mut was = p.wire.start
     for link in from {
         let start = at + (link.start - was)
@@ -983,7 +1128,7 @@ fn pooled_shape_row(
     }
     let now = list.slice(t.links, link, list.len(t.links))
     let mut m = Moved(was: p.wire.start, now: first, link: 0)
-    for f in fields_of(pool, p) {
+    for f in list.slice(pool.fields, p.field_ranges.start, p.field_ranges.end) {
         let start = moved_to(mut m, from, now, f.start)
         let end = moved_to(mut m, from, now, f.end)
         list.push(mut t.fields, Span(start: start, end: end))
@@ -993,13 +1138,18 @@ fn pooled_shape_row(
     at = hook_at
     let hooks = shape_hooks(raw, mut at)?
     let grant_at = at
-    at += p.wire.end - p.grant_at
+    at += 9
+    let mut fixed = id
+    if !list.is_empty(pool.first_case) {
+        fixed = list.len(t.own)
+        list.push(mut t.own, packed_fixed(raw, first, pool, id)?)
+    }
     list.push(
         mut t.rows,
         TypeRow(
             wire: TypeWire(start: first, end: at, refs: Span(start: link, end: list.len(t.links))),
             encoding: Span(start: 0, end: 0),
-            fixed: p.fixed,
+            fixed: fixed,
             layout_cost: p.layout_cost,
             is_variant: p.is_variant,
             inline: p.inline,
@@ -1024,7 +1174,7 @@ pub fn row_codes(raw: Bytes, row: TypeRow, d: Debit) -> Result[List[Encoding], A
     Ok(option.unwrap_or(replace(mut r.encoding, None), []))
 }
 
-fn pooled_room(mut t: ShapeTable, pool: Tables, ids: List[u32]) {
+fn pooled_room(mut t: ShapeTable, pool: PackedTables, ids: List[u32]) {
     let (mut links, mut fields) = (0u64, 0u64)
     for id in ids {
         let p = view pool.types[int.widen(id)]
@@ -1043,19 +1193,22 @@ fn pooled_shape_rows(
     mut at: u64,
     mut d: Debit,
     mut r: RowRead,
-    pool: Tables,
+    pool: PackedTables,
     ids: List[u32],
 ) -> Result[ShapeTable, AdmissionError] {
     let n = vector(raw, mut at, d, 2)?
     let mut out = shape_table(n)
     out.known = Some(arc.share(pool.known))
     pooled_room(mut out, pool, ids)
+    if !list.is_empty(pool.first_case) {
+        out.own = list.with_capacity(n)
+    }
     for i in 0u64 .. n {
         let p = view pool.types[int.widen(ids[i])]
-        if p.wire.end - p.grant_at == 9
+        if p.wire.end - p.hook_at == 12
             && int.saturating_mul(p.cost, 2) <= d.limits.decoded_bytes - d.decoded {
             d.decoded += p.cost
-            pooled_shape_row(raw, mut at, mut out, pool, p)?
+            pooled_shape_row(raw, mut at, mut out, pool, int.widen(ids[i]))?
         } else {
             next_row(mut r, at)
             let into = shape_row(raw, mut at, mut d, mut r, true)?
@@ -1282,7 +1435,18 @@ fn shape_rows(
     packed: bool,
 ) -> Result[ShapeTable, AdmissionError] {
     let n = vector(raw, mut at, d, 2)?
-    let mut out = shape_table(0)
+    let room = if packed {
+        order.min(
+            n,
+            order.min((list.len(raw) - at) / 17, (d.limits.decoded_bytes - d.decoded) / 184),
+        )
+    } else {
+        0u64
+    }
+    let mut out = shape_table(room)
+    if packed {
+        out.own = list.with_capacity(room)
+    }
     for i in 0u64 .. n {
         next_row(mut r, at)
         let into = shape_row(raw, mut at, mut d, mut r, true)?
