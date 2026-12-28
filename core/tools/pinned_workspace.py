@@ -17,7 +17,7 @@ REALTIME = ROOT / 'core/programs/realtime_cohort'
 
 # Store content omits tests, vectors and runners. These commits supply them, subject to
 # reproducing the cohort's library roots with the same v7 bindings as core/vendor.
-REALTIME_SOURCE = ('https://github.com/hirsel-lang/realtime', '595fc0120ac3a9c0003a1e8c954ffab97cc8d732')
+REALTIME_SOURCE = ('https://github.com/hirsel-lang/realtime', '904f4a6c8becc75d2ecd5660a5f82f3fd91d6a25')
 QUIC_SOURCE = ('https://github.com/hirsel-lang/quic', '2a1c18ad73ed821e94b0aad2bf4de8981226ce2e')
 
 
@@ -151,8 +151,8 @@ def stage_members(pinset, stage, revision, members, compiler, *, fetch=False, en
         source = work / 'source'
         checkout_revision(source, url, rev, env=env)
         if (url, rev) == REALTIME_SOURCE:
-            # The pinned workspace supplies the laws as well as the vendored source.
-            patch = Path(__file__).with_name('realtime-quic.patch').resolve()
+            # The patch moves the source and its laws to this checkout's quic and std.
+            patch = Path(__file__).with_name('realtime.patch').resolve()
             subprocess.run(['git', '-C', source, 'apply', patch], check=True, env=env)
         store_manifests(pinset, source, members, compiler)
         check_members(source, members, compiler)

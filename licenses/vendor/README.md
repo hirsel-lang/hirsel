@@ -22,7 +22,7 @@ is pinned separately in the lock files.
 | mime | [mime](https://github.com/hirsel-lang/mime/tree/275ca476b547d4a657f09f3e46d0e15fdf40dbd0) |
 | parquet | [parquet](https://github.com/hirsel-lang/parquet/tree/71ea2ff0265343feeb082c98fd4a319d38a96486) |
 | quic | [quic](https://github.com/hirsel-lang/quic/tree/2a1c18ad73ed821e94b0aad2bf4de8981226ce2e) |
-| dtls, media_bits, media_container, media_record, moq, rtp, rtp_jitter, sframe, srtp, stun_ice, turn, webrtc_sfu, webtransport | [realtime](https://github.com/hirsel-lang/realtime/tree/595fc0120ac3a9c0003a1e8c954ffab97cc8d732) |
+| dtls, media_bits, media_container, media_record, moq, rtp, rtp_jitter, sframe, srtp, stun_ice, turn, webrtc_sfu, webtransport | [realtime](https://github.com/hirsel-lang/realtime/tree/904f4a6c8becc75d2ecd5660a5f82f3fd91d6a25) |
 | s3 | [s3](https://github.com/hirsel-lang/s3/tree/f9e348aff1e7aeecf62a65928083c06c124c654c) |
 
 The Git notice covers the library’s checked SHA-1 implementation. The

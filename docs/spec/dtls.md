@@ -56,6 +56,7 @@ pub type Config {
     suites: List[schedule.Suite12],
     groups: List[secret.Group],
     srtp: List[schedule.SrtpProfile],
+    srtp_required: bool,
     mtu: u16,
     start_rto_ns: u64,
     max_rto_ns: u64,
@@ -110,6 +111,7 @@ pub fn config_for(transport: Transport) -> Config
 pub fn identity(take key: Secret[Bytes], take chain: List[Bytes], r: Random) -> Result[Identity, DtlsError]
 pub fn share_identity(i: Identity) -> Identity
 pub fn fingerprint(i: Identity, h: HashFunc) -> Fingerprint
+pub fn fingerprint_digest_len(hash: HashFunc) -> u64
 pub fn fingerprint_text(f: Fingerprint, mut out: Bytes) -> u64
 pub fn parse_fingerprint(text: Bytes) -> Result[Fingerprint, DtlsError]
 pub fn negotiate_setup(offer: Setup, answer: Setup) -> Result[schedule.Side, DtlsError]
@@ -123,7 +125,9 @@ pub fn client(take id: Identity, c: Config, peer: Addr) -> Result[Endpoint, Dtls
 pub fn server(take id: Identity, c: Config, peer: Addr, a: Admission) -> Result[Endpoint, DtlsError]
 pub fn expect(mut e: Endpoint, take fingerprints: List[Fingerprint]) -> Result[(), DtlsError]
 pub fn receive(mut e: Endpoint, now: u64, r: Random, datagram: Bytes, mut data: Bytes) -> Result[u64, DtlsError]
+pub fn receive_packets(mut e: Endpoint, now: u64, r: Random, datagram: Bytes, mut packets: List[Bytes]) -> Result[u64, DtlsError]
 pub fn poll(mut e: Endpoint, now: u64, r: Random, mut out: Bytes) -> Result[Poll, DtlsError]
+pub fn packet_limit(e: Endpoint) -> u64
 pub fn send(mut e: Endpoint, data: Bytes, mut out: Bytes) -> Result[u64, DtlsError]
 pub fn close(mut e: Endpoint, mut out: Bytes) -> Result[u64, DtlsError]
 pub fn state(e: Endpoint) -> State
@@ -145,16 +149,17 @@ or the SFU peer profile. The caller supplies the three SRTP stream limits to eac
 | `suites` | AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305 | Nonempty preference list from DTLS-1 |
 | `groups` | X25519, P-256 | Nonempty preference list from DTLS-1 |
 | `srtp` | AEAD AES-128-GCM, AEAD AES-256-GCM, AES-CM/HMAC-SHA1-80 | Preference list from SRTP-1. Empty disables the extension. |
+| `srtp_required` | `true` | With a nonempty `srtp`, refuse a peer that does not negotiate a profile. When `false`, connect without SRTP if the peer offers or selects none. `srtp_profile` then returns `None`. |
 | Transcript budget | 3 × `max_message` | Package policy, in bytes including canonical handshake headers |
 | `send_streams`, `receive_streams`, `ended_streams` | Explicit | Maximum live send SSRCs, live receive SSRCs and retained receive SSRCs respectively |
 
-The Place binds [`place.dtls.transport.mtu`](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/dtls/endpoint.hirsel#L5),
-[`place.dtls.transport.start_rto_ns`](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/dtls/endpoint.hirsel#L6),
-[`place.dtls.transport.max_rto_ns`](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/dtls/endpoint.hirsel#L7),
-[`place.dtls.transport.retries`](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/dtls/endpoint.hirsel#L8),
-[`place.dtls.transport.handshake_ns`](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/dtls/endpoint.hirsel#L9),
-[`place.dtls.transport.max_message`](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/dtls/endpoint.hirsel#L10)
-and [`place.dtls.transport.max_ahead`](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/dtls/endpoint.hirsel#L11).
+The Place binds [`place.dtls.transport.mtu`](https://github.com/hirsel-lang/realtime/blob/904f4a6c8becc75d2ecd5660a5f82f3fd91d6a25/dtls/endpoint.hirsel#L6),
+[`place.dtls.transport.start_rto_ns`](https://github.com/hirsel-lang/realtime/blob/904f4a6c8becc75d2ecd5660a5f82f3fd91d6a25/dtls/endpoint.hirsel#L7),
+[`place.dtls.transport.max_rto_ns`](https://github.com/hirsel-lang/realtime/blob/904f4a6c8becc75d2ecd5660a5f82f3fd91d6a25/dtls/endpoint.hirsel#L8),
+[`place.dtls.transport.retries`](https://github.com/hirsel-lang/realtime/blob/904f4a6c8becc75d2ecd5660a5f82f3fd91d6a25/dtls/endpoint.hirsel#L9),
+[`place.dtls.transport.handshake_ns`](https://github.com/hirsel-lang/realtime/blob/904f4a6c8becc75d2ecd5660a5f82f3fd91d6a25/dtls/endpoint.hirsel#L10),
+[`place.dtls.transport.max_message`](https://github.com/hirsel-lang/realtime/blob/904f4a6c8becc75d2ecd5660a5f82f3fd91d6a25/dtls/endpoint.hirsel#L11)
+and [`place.dtls.transport.max_ahead`](https://github.com/hirsel-lang/realtime/blob/904f4a6c8becc75d2ecd5660a5f82f3fd91d6a25/dtls/endpoint.hirsel#L12).
 
 Construction returns `Config` for empty suite or group preferences or duplicates
 in any preference list. An out-of-range transport field returns `TransportProfile`
@@ -167,6 +172,8 @@ nanoseconds for `now`. A time earlier than the endpoint's last call returns
 - `receive` takes one complete datagram from the peer, processes its records
   in wire order and appends delivered plaintext to `data`. It returns the
   number of bytes appended. Handshake progress can queue a flight for `poll`.
+- `receive_packets` does the same but appends each application record as its
+  own entry of `packets`, for protocols that carry one packet per record.
 - `poll` starts the client's first flight. `Send(n)` appends one datagram of
   at most `mtu` bytes. Insufficient spare returns `Capacity` before issue
   and keeps the datagram queued. While handshaking, `poll` checks the
@@ -178,6 +185,8 @@ nanoseconds for `now`. A time earlier than the endpoint's last call returns
 - `send` requires `Connected` or returns `NotConnected` while handshaking.
   It seals application data in epoch 1, splits at `mtu`, appends the
   datagrams to `out` and returns the byte count.
+- `packet_limit` is the most plaintext `send` puts in a single record and
+  datagram. It is zero until the endpoint connects.
 
 The transition to `Connected` occurs once, after the peer's handshake
 signature and Finished verify and its leaf matches a pin (DTLS-7).
@@ -225,7 +234,7 @@ The bound on held ciphertext fragment bytes is this maximum size times
 `max_ahead`. Records in any other epoch count as `stale_epoch`.
 
 For epoch 1, the build sets the window with
-[`place.dtls.replay_width`](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/dtls/records.hirsel#L2).
+[`place.dtls.replay_width`](https://github.com/hirsel-lang/realtime/blob/904f4a6c8becc75d2ecd5660a5f82f3fd91d6a25/dtls/records.hirsel#L2).
 A record below the DTLS replay window or already marked in it
 counts as `replayed` before opening. The endpoint marks an authenticated
 record even if it discards the contents, except for application data
@@ -250,7 +259,7 @@ connectivity check authenticated under the peer's credentials. For every
 unproven address, call `admit` before constructing an endpoint. It requires
 no identity, randomness or per-address state.
 
-At startup the listener resolves [`host.dtls.cookie_age`](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/dtls/admit.hirsel#L21).
+At startup the listener resolves [`host.dtls.cookie_age`](https://github.com/hirsel-lang/realtime/blob/904f4a6c8becc75d2ecd5660a5f82f3fd91d6a25/dtls/admit.hirsel#L23).
 At each Place activation, call `bind_cookie` with the Place's handshake deadline.
 It refuses with `HandshakeDeadline` unless the guaranteed cookie lifetime covers that
 deadline. Pass the resulting policy to both the stateless gate and the server endpoint.
@@ -272,7 +281,7 @@ record and message sequence numbers and continues from them.
 
 The cookie is HMAC-SHA256 over the big-endian u64 bucket, address family,
 address, big-endian port and client random, in that order. The bucket is
-`now` divided by [`host.dtls.cookie_bucket_ns`](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/dtls/admit.hirsel#L8).
+`now` divided by [`host.dtls.cookie_bucket_ns`](https://github.com/hirsel-lang/realtime/blob/904f4a6c8becc75d2ecd5660a5f82f3fd91d6a25/dtls/admit.hirsel#L10).
 The verifier uses constant-time digest equality
 over the buckets allowed by the cookie age policy, excluding negative
 buckets. Rotating the key for both `admit` and `server` invalidates cookies
@@ -300,9 +309,11 @@ carry 0xFEFD. HelloVerifyRequest carries 0xFEFF as recommended by RFC 6347
 The server selects the first shared entry in each of its configured
 nonempty preference lists. ServerHello carries the selected suite, EMS, empty
 `renegotiation_info`, uncompressed point format and, when negotiated,
-one SRTP profile with an empty MKI. If the client offered SRTP it requires
-the server to select a profile. RFC 5764 §4.1.1 permits the server to
-decline, but that would leave the client without media keys.
+one SRTP profile with an empty MKI. RFC 5764 §4.1.1 permits the server to
+decline SRTP, which leaves both sides without media keys. An endpoint with
+`srtp_required` refuses that outcome: the client when its offer goes
+unanswered, the server when it shares no profile with the client. An endpoint
+without it connects. Certificate and pin checks are the same in both cases.
 
 #### Required messages
 
@@ -380,7 +391,7 @@ selections under alert 47. RFC 5246 §7.4.1.4 prescribes alert 110.
 | Alert | Condition |
 |---|---|
 | `unexpected_message` (10) | A message out of the required order, including a skipped ServerKeyExchange or CertificateVerify, or Finished in epoch 0 |
-| `handshake_failure` (40) | No shared suite, group or required SRTP profile, an unanswered SRTP offer, missing EMS, no 0x0403 in the peer's signature algorithms or CertificateRequest, or transcript budget exceeded |
+| `handshake_failure` (40) | No shared suite or group, no negotiated SRTP profile when `srtp_required`, missing EMS, no 0x0403 in the peer's signature algorithms or CertificateRequest, or transcript budget exceeded |
 | `bad_certificate` (42) | Missing or empty peer certificate, unsupported leaf key, or pin mismatch |
 | `illegal_parameter` (47) | Malformed or contradictory message, nonempty MKI, empty or odd-length SRTP profile vector, an unoffered selection or extension, invalid peer point, or fragment inconsistency or size violation |
 | `decrypt_error` (51) | Handshake signature or Finished verification failed |
@@ -573,7 +584,7 @@ On an established stream, `protect_rtp`, `protect_rtp_into`,
 ### SRTP-4: Receiving, ROC estimation and replay
 
 Each receiving SSRC has separate RTP and SRTCP replay windows of the built
-[`srtp.replay_width`](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/srtp/replay.hirsel#L4).
+[`srtp.replay_width`](https://github.com/hirsel-lang/realtime/blob/904f4a6c8becc75d2ecd5660a5f82f3fd91d6a25/srtp/replay.hirsel#L4).
 Without an explicit start the first RTP
 estimate uses ROC zero and the packet's sequence number. An unknown SSRC
 claims a live slot only after authentication. If `receive_streams` is
@@ -640,9 +651,9 @@ a new session.
 
 ## Build laws
 
-- [DTLS law declarations](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/dtls/hirsel.hdata)
-- [DTLS loss and retransmission laws](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/dtls/loss_laws.hirsel)
-- [DTLS OpenSSL and dimpl interoperability runner](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/dtls/interop.py)
-- [SRTP laws](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/srtp/laws.hirsel)
-- [SRTP packet vectors](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/srtp/vectors.hirsel)
+- [DTLS law declarations](https://github.com/hirsel-lang/realtime/blob/904f4a6c8becc75d2ecd5660a5f82f3fd91d6a25/dtls/hirsel.hdata)
+- [DTLS loss and retransmission laws](https://github.com/hirsel-lang/realtime/blob/904f4a6c8becc75d2ecd5660a5f82f3fd91d6a25/dtls/loss_laws.hirsel)
+- [DTLS OpenSSL and dimpl interoperability runner](https://github.com/hirsel-lang/realtime/blob/904f4a6c8becc75d2ecd5660a5f82f3fd91d6a25/dtls/interop.py)
+- [SRTP laws](https://github.com/hirsel-lang/realtime/blob/904f4a6c8becc75d2ecd5660a5f82f3fd91d6a25/srtp/laws.hirsel)
+- [SRTP packet vectors](https://github.com/hirsel-lang/realtime/blob/904f4a6c8becc75d2ecd5660a5f82f3fd91d6a25/srtp/vectors.hirsel)
 - [SRTP allocation row](../../tools/perf/suites/network.hirsel) (`network/srtp`)
