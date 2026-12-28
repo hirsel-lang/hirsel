@@ -168,6 +168,30 @@ static uint8_t queue_entry(Word ctx, Word cfg, Word out) {
     return 0;
 }
 
+static uint8_t end_by_entry(Word ctx, Word cfg, Word out) {
+    (void)out;
+    Word process = hirsel_core_entry_grant(cfg, 8, 0);
+    assert(process == 9);
+    Outcome held = hirsel_core_host_io(ctx, 29, process, 0, 0, 3);
+    assert(!held.status && !held.error && held.value);
+    int sig = first;
+    assert(!raise(sig));
+    Outcome got = hirsel_core_host_io(ctx, 30, held.value, 0, 0, 4);
+    assert(!got.status && !got.error && got.value == (sig == SIGINT ? 0 : sig == SIGTERM ? 1 : sig == SIGHUP ? 2 : 3));
+    hirsel_core_host_io(ctx, 31, held.value, got.value, 0, 5);
+    return 1;
+}
+
+static uint8_t ignored_end_by_entry(Word ctx, Word cfg, Word out) {
+    (void)out;
+    Word process = hirsel_core_entry_grant(cfg, 8, 0);
+    assert(process == 9);
+    Outcome held = hirsel_core_host_io(ctx, 29, process, 0, 0, 9);
+    assert(!held.status && !held.error && held.value);
+    hirsel_core_host_io(ctx, 31, held.value, 0, 0, 10);
+    return 1;
+}
+
 static uint8_t queued_second_stop_entry(Word ctx, Word cfg, Word out) {
     (void)out;
     Word process = hirsel_core_entry_grant(cfg, 8, 0);
@@ -769,6 +793,20 @@ int main(void) {
         int status;
         assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
     }
+    {
+        pid_t pid = fork();
+        assert(pid >= 0);
+        if (!pid) {
+            struct sigaction ign = {.sa_handler = SIG_IGN};
+            assert(!sigaction(SIGINT, &ign, NULL));
+            Word p_params[][2] = {{8, 0}, {9, 0}};
+            Word p_input[40] = {1048576, [5] = (1UL << 8) | (1UL << 9), [7] = (Word)p_params, [8] = 2};
+            hirsel_core_os_run(p_input, 0, ignored_end_by_entry);
+            _exit(1);
+        }
+        int status;
+        assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 128 + SIGINT);
+    }
     struct sigaction prior = {.sa_handler = prior_stop};
     assert(!sigaction(SIGINT, &prior, NULL) && !sigaction(SIGTERM, &prior, NULL));
     static const Word ops[10] = {[3] = (Word)add};
@@ -797,6 +835,19 @@ int main(void) {
         Word end_params[][2] = {{8, 0}, {9, 0}};
         Word end_input[40] = {1048576, [5] = (1UL << 8) | (1UL << 9), [7] = (Word)end_params, [8] = 2};
         assert(!hirsel_core_os_run(end_input, 0, queue_entry));
+        int signals[] = {SIGINT, SIGTERM, SIGHUP, SIGQUIT};
+        for (unsigned i = 0; i < 4; i++) {
+            pid_t pid = fork();
+            assert(pid >= 0);
+            if (!pid) {
+                first = signals[i];
+                hirsel_core_os_run(end_input, 0, end_by_entry);
+                _exit(1);
+            }
+            int status;
+            assert(waitpid(pid, &status, 0) == pid && WIFSIGNALED(status));
+            assert(WTERMSIG(status) == signals[i]);
+        }
         int ready[2];
         assert(!pipe(ready));
         pid_t pid = fork();

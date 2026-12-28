@@ -92,4 +92,20 @@ A `provide.process()` trigger queues `Interrupt` even before the first
 subscription. Calling `process.trigger(mut trigger)` after a read queues
 another interrupt. Dropping the trigger alone sends nothing.
 
+### Ending by the received signal
+
+After cleanup a standalone program can call
+`host.end_by(take stops, signal) -> Never noalloc`. This consumes the live
+subscription. On Linux and macOS it restores the signal's default action,
+unblocks it and sends it to the process. A parent using `waitpid` observes
+death by that signal. For Quit the runtime first sets the core file size
+limit to zero. Closing the process's supervisor connections releases
+owned child groups as on ordinary exit.
+
+PID 1, an ignored signal or a signal reserved for reload uses the exit
+status 128 plus the signal number. Windows uses this status for every
+variant. The statuses are 130 for Interrupt, 143 for Terminate, 129 for
+HangUp and 131 for Quit. A virtual subscription raises `Bounds`. A packed
+recipe cannot end its host process and refuses the call before launch.
+
 [API overview](../API.md). [Core provider signatures](../../core/host.hirsel).

@@ -400,6 +400,13 @@ On Windows Ctrl-C, console close and Ctrl-Break supply `Interrupt`,
 `Terminate` and `Quit` respectively. Console close allows only the Windows
 grace period for cleanup. There is no Windows event for `HangUp`.
 
+`host.end_by(take stops, signal) -> Never` consumes a live subscription.
+After application cleanup it restores the default disposition, unblocks
+the signal and sends it to the process. For SIGQUIT it first lowers both
+core size limits to zero. PID 1, an ignored or reserved signal and Windows
+exit with status 128 plus the POSIX signal number. A virtual subscription
+raises `Bounds`. Recipes refuse this call before launch.
+
 `places.ensure`, `places.ensure_from`, `places.remove` and `places.list` are provider
 operations of a `Places` grant. Forking through `ensure_from` additionally requires
 [explicit class approval](launch.md#ensure_from); it confers no Store or backup grant. Their provider is the platform host that granted the class, reached

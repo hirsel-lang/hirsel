@@ -1832,6 +1832,10 @@ lowest bit first. A wake is issued only when a bit becomes pending.
 discards the queue, restores the dispositions and closes the wake pair
 after any handler still using it has returned.
 
+Op 31 consumes a live subscription. Its operand is the same signal index
+as op 30 returns. It restores the default disposition and unblocks and
+sends the signal to the process. A virtual subscription raises Bounds.
+
 The global ELF function `hirsel_core_provide_process` marks support for
 `hirsel_core_host_io(ctx, 228, 0, 0, 0, site)`. Success returns a Process in
 `value` and its StopTrigger in `written`. The current limit pays 448 bytes.
