@@ -579,6 +579,13 @@ move.
   removed or saved, and while a birth that the order does not keep still ends. The controller
   stores no refusal, sends the order again as usual, and the host prepares the release once the
   copy has ended.
+- **An update whose end the host has not heard.** An App's own Catalog orders its update at the
+  host that runs the App. Until that Catalog has heard how the update ended, it answers a Prepare
+  of the updated release with `PrepareRefused(UpdateUnsettled)` and prepares nothing. This is the
+  only refusal that keeps the Prepare open: the controller stores none, the Place's status names
+  the wait, and the host goes on with the same attempt once it has recorded the end. The time limit
+  below starts again with each such answer. A release that the Catalog never ordered is refused for
+  good.
 - **Repeats.** The host answers a repeated order with that attempt's present state. An order
   with a higher attempt replaces the one before it. An order whose attempt is below the highest
   one this incarnation has seen for the Place, in a `PrepareAsk` or a `DropPreparedAsk`, changes
@@ -679,7 +686,8 @@ Laws `fleet_permit_waits_for_the_prepared_release`,
 `fleet_first_placement_assigns_only_the_prepared_release`,
 `fleet_refused_first_placement_is_prepared_again_on_the_same_request`,
 `fleet_drain_waits_for_the_controllers_own_host_to_prepare`,
-`fleet_drain_prepares_the_release_that_the_holder_registered` and
+`fleet_drain_prepares_the_release_that_the_holder_registered`,
+`fleet_drain_goes_on_once_the_other_host_heard_the_updates_end` and
 `fleet_drain_moves_a_hard_unit_only_when_every_member_is_prepared`.
 
 ### Updating an App on another host
