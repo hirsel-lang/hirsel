@@ -417,7 +417,7 @@ pub opaque type PlaceKey: codec + key + send
 pub opaque type Ref[A: codec, R: codec]: send
 pub type CallStart: codec + send = RunningOnly | Wake
 pub type Right: key + send = Call | Wake | Delegate
-pub type CallError: codec + send = Denied | Gone | Busy | Deadline | TooLarge | Malformed | Unavailable | Failed | InDoubt | DelegationDepth
+pub type CallError: codec + send = Denied | Gone | Busy | Deadline | TooLarge | Malformed | Unavailable | Failed | InDoubt | DelegationDepth | HostFull | TenantFull
 pub type Room: codec + key + send = Process | Packed
 pub type Intent: codec + send { generation: u64, operation: Inline[u8, 16] }
 pub type Reach: codec + send { place: PlaceKey, base: String }

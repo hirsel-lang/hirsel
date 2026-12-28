@@ -1059,7 +1059,8 @@ seconds. Zero timeout returns Deadline. Requests share the link sequence and
 its eight outstanding slots. Cancellation keeps the slot and the credits
 until an answer. A timeout or disconnect after the whole request was sent
 returns InDoubt. Call statuses are the link codes above except Public, plus
-22 Malformed, 23 Failed, 24 InDoubt and 25 DelegationDepth.
+22 Malformed, 23 Failed, 24 InDoubt, 25 DelegationDepth, 26 HostFull and
+27 TenantFull.
 
 Frames on `HIRSEL_PLACES` are a u64 length and that many bytes. Integers are
 little-endian and unpadded. Requests start with a u8 opcode, u64 id, u64

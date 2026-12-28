@@ -622,7 +622,7 @@ The existing platform_main product grants are
 ```
 
 The control session accepts only that child's
-PID and UID. The catalog funds eight Places unless `host.metadata_bytes` says
+PID and UID. The host runs 64 Places at once unless `host.places.running` says
 otherwise, and takes the platform defaults for every setting it is not given. It provides revision save, update, review, decisions, status and
 permission queries.
 

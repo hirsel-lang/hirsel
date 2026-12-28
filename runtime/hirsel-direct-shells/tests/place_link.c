@@ -593,7 +593,7 @@ static uint8_t calls(Word ctx, Word cfg, Word ignored) {
     called(id, 1, 5, 10000, 0);
     answered(ctx, a, ++id, 1, 5, 1);
 
-    for (int *p = (int[]){5,10,20,21,22,23,24,3,4,0}; *p; ++p) {
+    for (int *p = (int[]){5,10,20,21,22,23,24,25,26,27,3,4,0}; *p; ++p) {
         call_reply(++id, *p, NULL, 0);
         assert(tag(call(ctx, a, 1, 1000, &out)) == (Word)*p && !out.len);
         called(id, 1, 5, 1000, 1);

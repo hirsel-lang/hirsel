@@ -119,7 +119,7 @@ inside:
 	    : >host.log
 	    (echo $$BASHPID >"$$host_group/cgroup.procs"
 	     exec "$(HIRSEL)" host run --state "$(WORK)/state" --ports 18880 \
-	         --set host.edge.tls=proxy --set host.idle_ms=5000 --set host.metadata_bytes=33554432) >>host.log 2>&1 &
+	         --set host.edge.tls=proxy --set host.idle_ms=5000 --set host.places.running=8192) >>host.log 2>&1 &
 	    launcher=$$!
 	    timeout 90 python3 -c 'import ctypes,os
 	lib = ctypes.CDLL(None)

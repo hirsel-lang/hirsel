@@ -35,7 +35,7 @@ owed and null when the group is not serving and so reports none; plain `status` 
 `hirsel host show [--context NAME|/FILE] [--json]` reads the selected host's Fleet node
 ledger (RUNNER-SPEC §14.12): its enrolled node ID, pinned Fleet key and bucket
 coordinates, its incarnation,
-`metadata_bytes`, the bytes it offers for Place records at 4096 bytes each, how many Places are
+`running_places`, the most Places it runs at once, how many Places are
 live and how many are reserved for incoming moves, each reservation, and each group's last assignment. An assignment is
 `current` when this
 incarnation took it. On a Fleet-streamed host it also lists `stream_owed`, the

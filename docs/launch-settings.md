@@ -68,14 +68,6 @@ Accepts a `u64` in milliseconds from 1 through 18446744073709. Defaults to 30000
 
 Bounds manifest fetches, connections and calls for `hirsel call` and `hirsel mcp`. A timeout after a possible send leaves the remote outcome unknown.
 
-<a id="host-metadata-bytes"></a>
-
-## `host.metadata_bytes`
-
-Accepts a `u64` in bytes from 4096 through 18446744073709551615. Defaults to 32768 bytes for a host the launcher starts and 4096 bytes for a host started with the `catalog` command. A program that opens a Catalog itself must give it.
-
-Funds the host Catalog's Place records at 4096 bytes each, so the Catalog holds the quotient of this value and 4096 Places. Refuses a value below 4096 and a reopen whose value cannot fund the Catalog's existing sessions.
-
 <a id="host-idle-ms"></a>
 
 ## `host.idle_ms`
@@ -256,6 +248,14 @@ Schedules a collection after reconciliation. Roots and live reservations govern 
 Accepts a `u64` in seconds from 1 through 18446744073. Defaults to 86400 seconds.
 
 Protects recently published code objects during collection. Reachable or reserved objects remain protected at any age.
+
+<a id="host-places-running"></a>
+
+## `host.places.running`
+
+Accepts a `u64` from 1 through 10000. Defaults to 64.
+
+Bounds how many Places the host runs at once. A sleeping Place is not counted, so a host can hold more Places than it runs. A room reserved for a Place that moves in is counted. At the bound the host refuses to start another Place with `the host runs at most N Places at once (host.places.running=N)`; the Places that run stay up, and a Place that is due to wake waits until one of them sleeps. Refuses a reopen below the number of Places the Catalog has running.
 
 <a id="host-places-delegation-depth"></a>
 

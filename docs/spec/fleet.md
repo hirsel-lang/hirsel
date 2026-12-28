@@ -1281,7 +1281,7 @@ can request local founder placement, which also verifies its Catalog attestation
   `host.fleet.listen` set. `STATE/fleet` holds the host's link identity `key.der`
   (PKCS#8 P-256) and `cert.der`, whose SPKI pin the controller enrolled. The endpoint joins
   the roster under the node number and incarnation the host started it with and asks
-  the host on `STATE/fleet-link.sock`. Every second it reports the host's `metadata_bytes`, which it rereads with `NodeAsk` once a
+  the host on `STATE/fleet-link.sock`. Every second it reports 4096 bytes for each of the host's `running_places`, which it rereads with `NodeAsk` once a
   second, to the controller as the bytes the host offers for Place records, with progress 0. The endpoint
   holds no Fleet key and decides nothing: it passes each order and its signature to the
   host as `AssignAsk` (RUNNER-SPEC §14.12) and returns the host's answer. The host's
@@ -2443,10 +2443,13 @@ pin time, the retained charge lasts through stream clearance and verified `Remov
   another room, or seated at another number that has no `removals` row is `Taken`; a node that is not a `Serving` member at the
   want's incarnation is `NotServing`; a Fleet bucket that keeps no versions is
   `Unprotected`; a node whose `fleet.host_request_counts` has reached
-  `fleet.place.host_max`, or whose `fleet.host_retained_counts` has reached
-  `fleet.place.host_retained_max`, is `Full`. A refusal is `PlaceRefusal { request, why,
-  signature }`, signed by the Fleet key, and records nothing, so a want refused `Full`
-  is issued once the cap allows it. A repeat sends the grant and the Order again while
+  `fleet.place.host_max` is `HostPlaces(fleet.place.host_max)`, and one whose
+  `fleet.host_retained_counts` has reached `fleet.place.host_retained_max` is
+  `RetainedPlaces(fleet.place.host_retained_max)`. These two counts include a Place that
+  sleeps; `host.places.running` on the host does not. A node that lacks another resource is
+  `Full`. A refusal is `PlaceRefusal { request, why,
+  signature }`, signed by the Fleet key, and records nothing, so a want refused for
+  room is issued once the limit allows it. A repeat sends the grant and the Order again while
   the delivery is unanswered, and nothing once the host has answered.
 - **Issued, in one transaction.** The registry record's Place number, checked again as
   live; the Place row and the delivery of its Order to the
@@ -2640,7 +2643,7 @@ or `Net`. Repeating a start of
 the same live child consumes no second slot. A failed transfer or launch returns the
 unused slot. A helper admission refusal, including `Full(Slots(c))` or `Full(Pins(c))`,
 refuses the streamed start before the child opens the Store. A host's stream has slots
-for 64 awake Places and one more for the janitor. A Place that goes idle frees its slot.
+for `host.places.running` awake Places and one more for the janitor. A Place that goes idle frees its slot.
 
 `runner.operate` consumes the right when it opens the seat's backing with
 `store.streamed`. The open presents the seat's move envelope, including the empty
@@ -2890,7 +2893,7 @@ the recorded generation and changes nothing.
 
 **A refusal.** A refusal is counted only if it verifies under the Fleet key and its
 request is the Place's `Asking` request. `Taken` spends the number: the next attempt is
-taken, or the row is `Spent`. `Full`, `NotServing` and `Unprotected` keep the request.
+taken, or the row is `Spent`. `Full`, `HostPlaces`, `RetainedPlaces`, `NotServing` and `Unprotected` keep the request.
 Either way the due entry is deleted and the refusal counts as a failed start of the
 Place, with the reason `Fleet refused a Place for NAME: WHY`, under the host's start
 backoff. When the backoff passes the host asks again in place of a retried launch.
@@ -3293,7 +3296,7 @@ The catalog host starts the link endpoint through the launcher, as it starts `ce
   bucket right.
 - **What it does.** It joins the roster under the node and incarnation it was started with, passes each order to the host as `AssignAsk`,
   `MoveAsk` or `RemoveAsk` and returns the host's answer to an assignment, repeats its
-  last answer to a resent order, and reports the host's `metadata_bytes`, which it reads with
+  last answer to a resent order, and reports 4096 bytes for each of the host's `running_places`, which it reads with
   `NodeAsk` once a second, every second. The host verifies every order.
 - **Registration.** The helper sends the catalog's due rows first: each due want
   (`PlaceNeedAsk`), then each due registration row (`RegistrationDueAsk`), sent back to back as

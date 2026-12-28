@@ -2412,7 +2412,7 @@ tables of that store:
 - `place_*`: the approved Place classes, and per Place its generation and birth, key, seed
   digest, creator and operation receipts ("Place classes" below);
 
-- `config`: the host's `host.metadata_bytes` and its other bounds.
+- `config`: the host's `host.places.running` and its other bounds.
 
 The host does routing, quotas, wake scheduling and deploy orchestration. It decides which
 group runs, when it starts and stops, which recipe a deploy installs, and which objects are
@@ -2420,7 +2420,7 @@ still roots. It does not compile, assemble or spawn. It asks the launcher for th
 over the launcher's control socket.
 
 **Bounded workers.** "10,000 listeners" means 10,000 groups that are durably registered and
-wakeable. It does not mean 10,000 processes. At most `host.metadata_bytes / 4096` groups are live at once
+wakeable. It does not mean 10,000 processes. At most `host.places.running` groups are live at once
 (RUNNER-SPEC §14.2). A group that is not live costs a catalog row, a wake row and one
 listening socket that the launcher holds.
 
@@ -2442,7 +2442,7 @@ address from the host's routing table. The host never proxies bytes.
 
 **Running the host.** The launcher starts the host as its first group. Its granted `Dir`
 is its store. Its arguments are the Unix root label, the path to the launcher's control
-socket, `host.metadata_bytes`, `host.idle_ms`, and the operator socket's path. The host opens its catalog,
+socket, `host.places.running`, `host.idle_ms`, and the operator socket's path. The host opens its catalog,
 connects, sends `Hello`, and then runs one loop over one queue. A reader task posts each
 launcher event into the queue in stream order, beside the host's two alarms: one absolute
 wall-time alarm on the earliest due time (RUNNER-SPEC §14.3) or source upload deadline,
@@ -2597,7 +2597,7 @@ A runner host with `builder.hdata` in place of `verdict.hdata` is a build
 runner instead; see [Remote build runner](../remote-build-runner.md).
 
 The launcher reads optional overrides from `/etc/hirsel/host.hdata` (type `host_v1.Host`).
-The [launch settings](../launch-settings.md) specify bounds including `host.metadata_bytes`
+The [launch settings](../launch-settings.md) specify bounds including `host.places.running`
 and `host.idle_ms`. Reopening a catalog refuses a live-group limit below its durable Dirty count.
 The host pages its group catalog by [`host.operator.workload_page`](../launch-settings.md#host-operator-workload-page).
 It retains [`host.operator.event_retention`](../launch-settings.md#host-operator-event-retention) lifecycle events
@@ -4195,7 +4195,7 @@ has activation zero until its first start. `places.inspect` answers the same bir
 
 A cold child has no process, Unit, socket or timer and is in no pack host. The number of
 registered children is bounded by the class bound, the tenant quota and catalog storage,
-and not by `host.metadata_bytes`, which bounds live groups (RUNNER-SPEC §14.2). A live child is an
+and not by `host.places.running`, which bounds live groups (RUNNER-SPEC §14.2). A live child is an
 ordinary group of its executor.
 
 #### `remove`

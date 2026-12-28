@@ -206,7 +206,7 @@ type Usage: codec + send {
 }
 
 type LiveLimits: codec + send {
-    metadata_bytes: u64,
+    running_places: u64,
     idle_ms: u64
 }
 
@@ -229,7 +229,14 @@ pub type Timers: send {
 
 pub type Queued: send {
     name: String,
-    since: u64
+    since: u64,
+    short: Option[Short]
+}
+
+/// A start that found no room: the App the Place belongs to and the limit it met.
+pub type Short: send {
+    app: String,
+    limit: Limit
 }
 
 pub type Failing: send {
@@ -242,7 +249,7 @@ pub type Failing: send {
 pub type Status: send {
     limits: operator.HostLimits,
     dirty: u64,
-    metadata_bytes: u64,
+    running_places: u64,
     probes: u64,
     due_wakes: u64,
     arrival_wakes: u64,
@@ -844,14 +851,18 @@ fn dequeue(mut h: Host, name: String) {
 }
 
 fn enqueue(mut h: Host, name: String, since: u64) {
-    let mut at = since
+    enqueue_for(mut h, name, since, None)
+}
+
+fn enqueue_for(mut h: Host, name: String, since: u64, take short: Option[Short]) {
     if let Some(i) = queued_at(h, name) {
-        if h.queue[i].since <= at {
+        if h.queue[i].since <= since {
+            h.queue[i].short = take short
             return
         }
     }
     dequeue(mut h, name)
-    list.push(mut h.queue, Queued(name: string.from(name), since: at))
+    list.push(mut h.queue, Queued(name: string.from(name), since, short: take short))
     list.sort_stable(
         mut h.queue,
         scoped fn(a: Queued, b: Queued) -> Order {
@@ -862,6 +873,34 @@ fn enqueue(mut h: Host, name: String, since: u64) {
             }
         },
     )
+}
+
+fn short_of(h: Host, name: String) -> Option[Limit] {
+    let i = queued_at(h, name)?
+    match view h.queue[i].short {
+        Some(short) => Some(clone(short.limit)),
+        None => None,
+    }
+}
+
+/// What an App says while Places of it wait for room on this host.
+fn short_text(h: Host, app: String) -> Option[String] {
+    let mut waiting = 0u64
+    let mut first: Option[String] = None
+    for q in h.queue {
+        if let Some(short) = view q.short {
+            if short.app == app {
+                waiting += 1
+                if option.is_none(first) {
+                    first = Some(limit_text(short.limit))
+                }
+            }
+        }
+    }
+    match take first {
+        Some(why) => Some("\(waiting) waiting to start: \(why)"),
+        None => None,
+    }
 }
 
 fn usage_of(tx: store.Tx, t: Tables, tenant: String) -> Result[Usage, Refused] {
@@ -921,11 +960,8 @@ fn mark_dirty(
     }
     let mut meta = meta_of(tx, t)?
     let c = config_of(tx, t)?
-    if !funds_records(
-        c.metadata_bytes,
-        int.saturating_add(int.saturating_add(meta.dirty, reserved_except(tx, t, name)?), 1),
-    ) {
-        return Error(Full(MetadataBytes(c.metadata_bytes)))
+    if int.saturating_add(meta.dirty, reserved_except(tx, t, name)?) >= c.running_places {
+        return Error(Full(RunningPlaces(c.running_places)))
     }
     let mut u = usage_of(tx, t, g.tenant)?
     if let Some(q) = quota_of(tx, t, g.tenant)? {
@@ -1406,17 +1442,17 @@ fn wake_registered(
             let Full(take limit) = take e else {
                 fail("unreachable Full")
             }
-            match cause {
-                Operator => Error(Full(take limit)),
-                Due(at) => {
-                    enqueue(mut h, name, at);
-                    Ok(())
-                },
-                Arrival => {
-                    enqueue(mut h, name, now.wall_ms);
-                    Ok(())
-                },
+            let since = match cause {
+                Operator => return Error(Full(take limit)),
+                Due(at) => at,
+                Arrival => now.wall_ms,
             }
+            let app = match group_config(g) {
+                Some(class) => clone(class.root),
+                None => string.from(name),
+            }
+            enqueue_for(mut h, name, since, Some(Short(app: take app, limit: take limit)))
+            Ok(())
         } else {
             Error(take e)
         },
@@ -2288,22 +2324,22 @@ fn wake_turn(mut h: Host, name: String, now: Now) -> Result[List[launcher.Reques
     Ok(take out)
 }
 
-pub fn set_metadata_bytes(
+pub fn set_running_places(
     mut h: Host,
     n: u64,
     now: Now,
 ) -> Result[List[launcher.Request], Refused] waits {
-    let r = set_metadata_bytes_turn(mut h, n, now)
+    let r = set_running_places_turn(mut h, n, now)
     turned_result(mut h, take r)
 }
 
-fn set_metadata_bytes_turn(
+fn set_running_places_turn(
     mut h: Host,
     n: u64,
     now: Now,
 ) -> Result[List[launcher.Request], Refused] waits {
-    if n < fleet_resources.vector.PLACE_METADATA_BYTES {
-        return Error(Missing("metadata_bytes"))
+    if n == 0 || n > MAX_RUNNING_PLACES {
+        return Error(Missing("host.places.running"))
     }
     let made = {
         let t = view h.t
@@ -2316,11 +2352,11 @@ fn set_metadata_bytes_turn(
                     meta_of(tx, call_env.1)?.dirty,
                     reserved_except(tx, call_env.1, "")?,
                 )
-                if !funds_records(call_env.0, held) {
+                if held > call_env.0 {
                     return Error(Busy(held))
                 }
                 let mut c = config_of(tx, call_env.1)?
-                c.metadata_bytes = call_env.0
+                c.running_places = call_env.0
                 st(store.put(mut tx, call_env.1.config, 0u64, c))
             },
         )
