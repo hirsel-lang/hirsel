@@ -2768,8 +2768,364 @@ fn copies_before_step(p: machine.Plan, mut ops: List[machine.Op]) {
     ops[k - 1] = moved
 }
 
-fn fuse_select_flags(mut p: machine.Plan, mut ins: List[u64], kinds: List[u64]) {
-    join_trailing_sums(mut p, mut ins, kinds)
+// How far past a comparison its next test is looked for.
+const RETEST_REACH: u64 = 32
+
+// Arithmetic on words in registers, which can run any earlier its inputs are ready.
+fn word_step(ops: List[machine.Op], j: u64) -> bool {
+    if let machine.Imm(..)
+        | machine.Arith(..)
+        | machine.ArithImm(..)
+        | machine.ShiftImm(..)
+        | machine.Extend(..)
+        | machine.Address(..) = ops[j] {
+        true
+    } else {
+        word_move(ops, j) != None
+    }
+}
+
+// The comparison whose flags `SetBit` op `j` reads.
+fn compared_at(ops: List[machine.Op], j: u64) -> Option[u64] {
+    let mut k = j
+    while k > 0 {
+        k -= 1
+        if clobbers_flags(ops[k]) {
+            return if let machine.Cmp(..)
+                | machine.CmpImm(..)
+                | machine.CmpLiteral(..)
+                | machine.CmpSlot(..)
+                | machine.CmpSlotImm(..)
+                | machine.Test(..)
+                | machine.FloatFlags(..) = ops[k] {
+                Some(k)
+            } else {
+                None
+            }
+        }
+    }
+    None
+}
+
+// The test, at `from` or later, of a register in `held`, when every op before it that spoils
+// the flags is a step nothing asks for its own.
+fn next_retest(p: machine.Plan, ops: List[machine.Op], from: u64, first: u64) -> Option[u64] {
+    let mut held = first
+    for k in from .. list.len(ops) {
+        if k == from + RETEST_REACH {
+            break
+        }
+        if let machine.Test(r) | machine.CmpImm(left: r, imm: 0) = ops[k] {
+            if r < 16 && held & reg_bit(r) != 0 {
+                return Some(k)
+            }
+        }
+        if let machine.Branch(..) = ops[k] {
+            break
+        }
+        if clobbers_flags(ops[k]) && (!word_step(ops, k) || !flags_dead(ops, k)) {
+            break
+        }
+        if let Some((to, s)) = word_move(ops, k) && held & reg_bit(s) != 0 {
+            held = held | reg_bit(to)
+        } else {
+            held = held & ~writes_of(p, ops, k)
+        }
+        if held == 0 {
+            break
+        }
+    }
+    None
+}
+
+fn other_register(r: u8, from: u8, to: u8) -> u8 {
+    if r == from {
+        to
+    } else {
+        r
+    }
+}
+
+// Op `o` with register `to` in every place that names `from`, for the ops a word is made and used
+// by.
+fn in_register(o: machine.Op, from: u8, to: u8) -> Option[machine.Op] {
+    if let machine.Move(dst: machine.Reg(d), src: machine.Reg(s)) = o {
+        Some(machine.Move(
+            dst: machine.Reg(other_register(d, from, to)),
+            src: machine.Reg(other_register(s, from, to)),
+        ))
+    } else if let machine.Move(dst: machine.Slot(d), src: machine.Reg(s)) = o {
+        Some(machine.Move(dst: machine.Slot(d), src: machine.Reg(other_register(s, from, to))))
+    } else if let machine.Imm(dst: d, bits: n) = o {
+        Some(machine.Imm(dst: other_register(d, from, to), bits: n))
+    } else if let machine.Arith(op: op, dst: d, src: s) = o {
+        Some(machine.Arith(
+            op: op,
+            dst: other_register(d, from, to),
+            src: other_register(s, from, to),
+        ))
+    } else if let machine.ArithImm(op: op, dst: d, imm: n) = o {
+        Some(machine.ArithImm(op: op, dst: other_register(d, from, to), imm: n))
+    } else if let machine.ShiftImm(op: op, dst: d, count: n) = o {
+        Some(machine.ShiftImm(op: op, dst: other_register(d, from, to), count: n))
+    } else if let machine.Extend(dst: d, src: s, width: w, signed: g) = o {
+        Some(machine.Extend(
+            dst: other_register(d, from, to),
+            src: other_register(s, from, to),
+            width: w,
+            signed: g,
+        ))
+    } else if let machine.Select(cond: c, dst: d, src: s) = o {
+        Some(machine.Select(
+            cond: c,
+            dst: other_register(d, from, to),
+            src: other_register(s, from, to),
+        ))
+    } else if let machine.Cmp(left: l, right: r) = o {
+        Some(machine.Cmp(left: other_register(l, from, to), right: other_register(r, from, to)))
+    } else if let machine.CmpImm(left: l, imm: n) = o {
+        Some(machine.CmpImm(left: other_register(l, from, to), imm: n))
+    } else {
+        None
+    }
+}
+
+// Put the word op `made` of block `i` makes in a register nothing holds or changes from op `at` to
+// its last use, when every use is a step `in_register` knows. `out` is what is live after `ops`.
+fn own_register(
+    p: machine.Plan,
+    ins: List[u64],
+    mut ops: List[machine.Op],
+    out: u64,
+    at: u64,
+    made: u64,
+) {
+    let word = writes_of(p, ops, made)
+    let from: u8 = ir.narrow(int.trailing_zeros(word))
+    if word != reg_bit(from) || from >= 16 {
+        return
+    }
+    let mut lives: List[u64] = list.with_capacity(list.len(ops) - at + 1)
+    ir.push(mut lives, out)
+    let mut k = list.len(ops)
+    while k > at {
+        k -= 1
+        let live = lives[list.len(lives) - 1]
+        ir.push(mut lives, live_before(p, ins, ops, k, live))
+    }
+    let mut used = reg_bit(machine.R10) | reg_bit(machine.R11)
+    let mut end = at
+    loop {
+        let live = lives[list.len(ops) - end]
+        used = used | live
+        if end > made && live & word == 0 {
+            break
+        }
+        if end == list.len(ops) {
+            return
+        }
+        if !silent(ops[end]) {
+            if leaves_registers(ops[end]) {
+                return
+            }
+            if let machine.Branch(..) | machine.Jump(..) | machine.Ret | machine.Trap = ops[end] {
+                return
+            }
+            let (reads, _) = reg_effect(p, ops, end)
+            let writes = writes_of(p, ops, end)
+            used = used | reads | writes
+            if end >= made
+                && (reads | writes) & word != 0
+                && option.is_none(in_register(ops[end], from, from)) {
+                return
+            }
+        }
+        end += 1
+    }
+    let Some(to) = free_reg(used) else {
+        return
+    }
+    for k in made .. end {
+        if !silent(ops[k]) {
+            ops[k] = option.unwrap_or(in_register(ops[k], from, to), ops[k])
+        }
+    }
+}
+
+// Give each word the steps between ops `from` and `test` make, or are fed, a register of its own
+// when an op they are to pass, back to op `at`, uses the one it is in.
+fn part_steps(
+    p: machine.Plan,
+    ins: List[u64],
+    mut ops: List[machine.Op],
+    out: u64,
+    at: u64,
+    from: u64,
+    test: u64,
+) {
+    let mut need = 0u64
+    let mut moved: List[u64] = []
+    let mut m = test
+    while m > at {
+        m -= 1
+        if silent(ops[m]) {
+            continue
+        }
+        let (reads, _) = reg_effect(p, ops, m)
+        let writes = writes_of(p, ops, m)
+        if m >= from && clobbers_flags(ops[m]) || writes & need != 0 {
+            if !word_step(ops, m) {
+                return
+            }
+            need = need & ~writes | reads
+            ir.push(mut moved, m)
+        }
+    }
+    for n in 0u64 .. list.len(moved) {
+        let made = moved[n]
+        let (reads, _) = reg_effect(p, ops, made)
+        let word = writes_of(p, ops, made)
+        if reads & word != 0 {
+            continue
+        }
+        let mut next = n + 1
+        for k in 0u64 .. made - at {
+            let m = made - 1 - k
+            if next < list.len(moved) && moved[next] == m {
+                next += 1
+                continue
+            }
+            if silent(ops[m]) {
+                continue
+            }
+            let (r, _) = reg_effect(p, ops, m)
+            if (r | writes_of(p, ops, m)) & word != 0 {
+                own_register(p, ins, mut ops, out, at, made)
+                break
+            }
+        }
+    }
+}
+
+// The answer of `SetBit` op `j` is tested again when a step at `from` has spoiled the flags it
+// came from. Run the steps up to that test ahead of the comparison, with the moves that feed
+// them, and let the test's readers ask the comparison. A step stays behind any op that makes
+// what it reads, reads what it changes or changes the same word, and then nothing moves.
+// Returns how many ops at `from` or later moved, and how many past op `j`, which moves that far.
+fn steps_before_compare(
+    p: machine.Plan,
+    mut ops: List[machine.Op],
+    j: u64,
+    from: u64,
+    held: u64,
+    cond: machine.Cond,
+) -> Option[(u64, u64)] {
+    let test = next_retest(p, ops, from, held)?
+    let at = compared_at(ops, j)?
+    let mut moved: List[u64] = []
+    let mut reads = 0u64
+    let mut writes = 0u64
+    let mut m = test
+    while m > at {
+        m -= 1
+        if silent(ops[m]) {
+            continue
+        }
+        let (r, _) = reg_effect(p, ops, m)
+        let w = writes_of(p, ops, m)
+        let spoils = m >= from && clobbers_flags(ops[m])
+        if spoils || r & writes != 0 || w & (reads | writes) != 0 {
+            if !word_step(ops, m) {
+                return None
+            }
+            reads = reads | r
+            writes = writes | w
+            ir.push(mut moved, m)
+        }
+    }
+    if !rewrite_bool_flags(mut ops, test, cond) {
+        return None
+    }
+    ops[test] = machine.Term
+    let mut to = at
+    let mut late = 0u64
+    let mut past = 0u64
+    let mut n = list.len(moved)
+    while n > 0 {
+        n -= 1
+        let mut k = moved[n]
+        if k >= from {
+            late += 1
+        }
+        if k > j {
+            past += 1
+        }
+        let step = ops[k]
+        while k > to {
+            ops[k] = ops[k - 1]
+            k -= 1
+        }
+        ops[to] = step
+        to += 1
+    }
+    Some((late, past))
+}
+
+// Whether op `k` takes the difference of the two words `SetBit` op `j` compared, in place, and so
+// leaves the same flags.
+fn compares_again(p: machine.Plan, ops: List[machine.Op], j: u64, k: u64) -> bool {
+    let machine.Arith(op: machine.Sub, dst: d, src: s) = ops[k] else {
+        return false
+    }
+    let Some(at) = compared_at(ops, j) else {
+        return false
+    }
+    let machine.Cmp(left: l, right: r) = ops[at] else {
+        return false
+    }
+    if l != d || r != s {
+        return false
+    }
+    for m in at + 1 .. k {
+        if writes_of(p, ops, m) & (reg_bit(d) | reg_bit(s)) != 0 {
+            return false
+        }
+    }
+    true
+}
+
+// A comparison right after the difference of the same two words, taken in a copy, has its flags
+// already.
+fn drop_known_compares(mut ops: List[machine.Op]) -> bool {
+    let mut found = false
+    for j in 0u64 .. list.len(ops) {
+        let machine.Cmp(left: l, right: r) = ops[j] else {
+            continue
+        }
+        let Some(sub) = preceding_op(ops, j) else {
+            continue
+        }
+        let machine.Arith(op: machine.Sub, dst: d, src: s) = ops[sub] else {
+            continue
+        }
+        let Some(from) = preceding_op(ops, sub) else {
+            continue
+        }
+        if s == r && d != r && d != l && word_move(ops, from) == Some((d, l)) {
+            ops[j] = machine.Term
+            found = true
+        }
+    }
+    found
+}
+
+fn fuse_select_flags(
+    mut p: machine.Plan,
+    mut ins: List[u64],
+    mut scratch: BackendScratch,
+    kinds: List[u64],
+) {
+    let mut changed = false
     for i in 0u64 .. list.len(p.blocks) {
         if kinds[i] & BIT_RESULT == 0 {
             continue
@@ -2786,7 +3142,10 @@ fn fuse_select_flags(mut p: machine.Plan, mut ins: List[u64], kinds: List[u64]) 
             }
             let mut held = reg_bit(d)
             let mut slot: Option[u64] = None
-            for k in j + 1 .. list.len(ops) {
+            let mut made = j
+            let mut k = j
+            while k + 1 < list.len(ops) {
+                k += 1
                 let o = ops[k]
                 let hit = match o {
                     machine.Test(r) | machine.CmpImm(left: r, imm: 0) => {
@@ -2861,8 +3220,27 @@ fn fuse_select_flags(mut p: machine.Plan, mut ins: List[u64], kinds: List[u64]) 
                     }
                     break
                 }
-                if clobbers_flags(o) {
-                    break
+                if clobbers_flags(o) && !compares_again(p, ops, made, k) {
+                    if let (
+                        Some(test),
+                        Some(at),
+                    ) = (next_retest(p, ops, k, held), compared_at(ops, made)) {
+                        if list.is_empty(ins) {
+                            p.blocks[i].ops = take ops
+                            find_live_ins(p, mut ins, mut scratch)
+                            ops = replace(mut p.blocks[i].ops, [])
+                        }
+                        part_steps(p, ins, mut ops, entry_live(ins, i + 1), at, k, test)
+                    }
+                    let Some(
+                        (late, past),
+                    ) = steps_before_compare(p, mut ops, made, k, held, cond) else {
+                        break
+                    }
+                    made += past
+                    dropped = true
+                    k += late - 1
+                    continue
                 }
                 match o {
                     machine.Branch(..) => break,
@@ -2970,11 +3348,17 @@ fn fuse_select_flags(mut p: machine.Plan, mut ins: List[u64], kinds: List[u64]) 
                 }
             }
         }
+        if drop_known_compares(mut ops) {
+            dropped = true
+        }
         if dropped {
             remove_terms(mut ops)
-            list.clear(mut ins)
+            changed = true
         }
         p.blocks[i].ops = take ops
+    }
+    if changed {
+        list.clear(mut ins)
     }
 }
 
