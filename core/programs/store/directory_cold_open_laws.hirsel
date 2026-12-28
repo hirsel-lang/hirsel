@@ -3447,7 +3447,9 @@ type RawModelQueue {
 
 type RawModel {
     queues: List[RawModelQueue],
-    rows: List[bool],
+    // Stored `prior` (0 = absent, value_len + 1 = present) for collections 1 and 2.
+    rows: List[u32],
+    rows2: List[u32],
     draws: u64
 }
 
@@ -3838,10 +3840,23 @@ fn raw_case_payload(
         list.push(mut out, 0u8)
         list.put_word_le(mut out, (int.truncate(puts) : u32))
         for i in 0 .. puts {
+            let use_second = (version + i) % 7 == 0
+            let cid: u32 = if use_second {
+                2u32
+            } else {
+                1u32
+            }
             let row = (version * 3 + i) % list.len(model.rows)
-            let present = model.rows[row]
-            // A row every fifth version is deleted, if it is there.
-            let drop_row = present && version % 5 == 0
+            let stored_prior = if use_second {
+                model.rows2[row]
+            } else {
+                model.rows[row]
+            }
+            let present = stored_prior != 0
+            // Delete on every third version when present, or put an out-of-line
+            // blob (> inline) on every fourth version, to stress inline/blob
+            // overwrites and insert->overwrite->delete->reinsert sequences.
+            let drop_row = present && (version % 3 == 0)
             list.push(
                 mut out,
                 if drop_row {
@@ -3850,21 +3865,29 @@ fn raw_case_payload(
                     1u8
                 },
             )
-            raw_case_blob(mut out, result.unwrap(catalog.logical_key(1, types.key_word(row))))
-            let mut prior: u32 = if present {
-                9
-            } else {
-                0
-            }
+            raw_case_blob(mut out, result.unwrap(catalog.logical_key(cid, types.key_word(row))))
+            let mut prior: u32 = stored_prior
             if rule == Some(12) && !broken {
                 prior += 1
                 broken = true
             }
             list.put_word_le(mut out, prior)
-            if !drop_row {
+            let next_prior: u32 = if drop_row {
+                0u32
+            } else if (version + i) % 4 == 0 {
+                let mut big: Bytes = list.with_capacity(1536)
+                list.fill(mut big, 1536, int.truncate((version + i) & 255))
+                raw_case_blob(mut out, big)
+                1537u32
+            } else {
                 raw_case_blob(mut out, types.key_word(version * 10 + i))
+                9u32
             }
-            model.rows[row] = !drop_row
+            if use_second {
+                model.rows2[row] = next_prior
+            } else {
+                model.rows[row] = next_prior
+            }
         }
     }
     if streamed {
@@ -3930,6 +3953,13 @@ fn raw_case_initial() -> pager.JournalReplay {
         1,
         mut replay.next_node,
     ))
+    result
+        .unwrap(catalog.define_store_collection(
+        mut replay.state.tips[0].roots.collections,
+        2,
+        1,
+        mut replay.next_node,
+    ))
     take replay
 }
 
@@ -3952,7 +3982,7 @@ fn raw_case_reference(mut replay: pager.JournalReplay, payload: Bytes) -> Result
 }
 
 fn check_raw_case(c: RawReplayCase) -> Result[(), String] {
-    let mut model = RawModel(queues: list.new(), rows: [false; 16], draws: 0)
+    let mut model = RawModel(queues: list.new(), rows: [0u32; 16], rows2: [0u32; 16], draws: 0)
     for q in 0 .. RAW_CASE_QUEUES {
         list.push(mut model.queues, raw_case_queue(q))
     }
@@ -3995,71 +4025,94 @@ fn check_raw_case(c: RawReplayCase) -> Result[(), String] {
     let mut op_cursor = 0u64
     let mut byte_cursor = 0u64
     let mut turn = 0u64
+    let mut rewound = false
     while at < size limit 4 * (list.len(ends) + 1) {
-        let mut hi = order.max(at + 16, ends[frames])
-        if turn < list.len(c.cuts) {
-            hi += c.cuts[turn]
-        } else {
-            hi = size
-        }
-        turn += 1
-        let stop = txn.journal_apply_raw_chunk_over(
-            "j-1",
-            ctx,
-            list.slice(image, at, order.min(hi, size)),
-            at,
-            size,
-            72,
-            size,
-            true,
-            true,
-            mut fast,
-            mut at,
-            mut accepted,
-            mut frames,
-            mut op_cursor,
-            mut byte_cursor,
-            roots,
-            binding,
-            zstd,
-            held,
-            scoped fn(
-                _ptr: page_layout.PagePtr,
-            ) -> Result[Arc[page_layout.Page], page_layout.Error] {
-                Error(MalformedPage)
-            },
-        )
-        let Ok(take kind) = take stop else {
-            return Error(string.from("raw replay failed outside a frame"))
-        }
-        while applied < frames forever {
-            if stop_at == Some(applied) {
-                return Error(string.from("raw replay accepted a broken frame"))
+        let mut done = false
+        if !rewound {
+            let mut hi = order.max(at + 16, ends[frames])
+            if turn < list.len(c.cuts) {
+                hi += c.cuts[turn]
+            } else {
+                hi = size
             }
-            if result.is_err(raw_case_reference(mut reference, payloads[applied])) {
-                return Error(string.from("raw replay accepted a frame the reference refuses"))
+            turn += 1
+            let stop = txn.journal_apply_raw_chunk_over(
+                "j-1",
+                ctx,
+                list.slice(image, at, order.min(hi, size)),
+                at,
+                size,
+                72,
+                size,
+                true,
+                true,
+                mut fast,
+                mut at,
+                mut accepted,
+                mut frames,
+                mut op_cursor,
+                mut byte_cursor,
+                roots,
+                binding,
+                zstd,
+                held,
+                scoped fn(
+                    _ptr: page_layout.PagePtr,
+                ) -> Result[Arc[page_layout.Page], page_layout.Error] {
+                    Error(MalformedPage)
+                },
+            )
+            let Ok(take kind) = take stop else {
+                return Error(string.from("raw replay failed outside a frame"))
             }
-            applied += 1
-        }
-        let done = if let ChunkDone = kind {
-            true
-        } else {
-            false
-        }
-        if done && c.held && at < size {
-            continue
-        }
-        if result.is_err(txn.flush_raw_windows(mut fast, roots, held)) {
-            return Error(string.from("the accepted windows did not flush"))
-        }
-        if op_cursor == 0 && !raw_case_same(fast, reference) {
-            return Error(string.from("state diverged after frame \(frames)"))
-        }
-        if done {
-            continue
-        }
-        if quick[frames] {
-            return Error(string.from("raw replay left frame \(frames) to the decoded path"))
+            done = if let ChunkDone = kind {
+                true
+            } else {
+                false
+            }
+            if done && c.held && at < size {
+                continue
+            }
+            match txn.flush_raw_windows(mut fast, roots, held) {
+                Ok(OverlayFlushed) => {
+                    while applied < frames forever {
+                        if stop_at == Some(applied) {
+                            return Error(string.from("raw replay accepted a broken frame"))
+                        }
+                        if result.is_err(raw_case_reference(mut reference, payloads[applied])) {
+                            return Error(string.from(
+                                "raw replay accepted a frame the reference refuses",
+                            ))
+                        }
+                        applied += 1
+                    }
+                    if op_cursor == 0 && !raw_case_same(fast, reference) {
+                        return Error(string.from("state diverged after frame \(frames)"))
+                    }
+                    if done {
+                        continue
+                    }
+                    if quick[frames] {
+                        return Error(string.from(
+                            "raw replay left frame \(frames) to the decoded path",
+                        ))
+                    }
+                },
+                Ok(OverlayRewound(base)) => {
+                    if option.is_none(stop_at) {
+                        return Error(string.from("raw replay rewound a valid case"))
+                    }
+                    at = base.at
+                    accepted = base.accepted
+                    frames = base.frames
+                    op_cursor = base.op_cursor
+                    byte_cursor = base.byte_cursor
+                    rewound = true
+                },
+                Error(_) => {
+                    return Error(string.from("the accepted windows did not flush"))
+                },
+            }
         }
         let slow = raw_case_reference(mut reference, payloads[frames])
         if result.is_err(slow) != (stop_at == Some(frames)) {
@@ -4259,6 +4312,173 @@ fn queue_tail_over_cold_rows_replays_once(
     }
     if logical_waist_state(mut reopened)?.digest != live.digest {
         fail("the reopened rows are not the committed rows")
+    }
+    close(take reopened)
+}
+
+// Stresses the coalesced table replay overlay over cold pages with:
+// multi-commit overwrites, insert->overwrite->delete->reinsert cycles,
+// net absent->put->delete->absent no-ops, out-of-line blobs (> inline),
+// multi-collection commits, cold-page deletes triggering sibling rebalance,
+// 2-section (data=0, stream=1) commits, and a torn journal tail.
+@test
+fn table_overlay_cold_miss_blobs_and_torn_tail_equivalence(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let dir = disk_test_directory(d)
+    let mut options = csim_publication_options()
+    options.pack_bytes = 262144
+    options.checkpoint_bytes = 8388608
+    options.journal_limit = 16777216
+    options.resident_limit = 67108864
+    options.group_commits = 64
+    let mut db = open_funded(tasks, dir, c, r, options)?
+    let mut decl = declare(db, Migrate)?
+    let d1 = declare_table_with(mut decl, "primary", std.codec.key_u64(), std.codec.of_bytes())?
+    let d2 = declare_table_with(mut decl, "secondary", std.codec.key_u64(), std.codec.of_bytes())?
+    let t1 = finish(mut decl, take d1)?
+    let t2 = finish(mut decl, take d2)?
+    let _ = seal(mut db, take decl)?
+    let base_rows = 1024u64
+    let mut first = 0u64
+    while first < base_rows forever {
+        let end = order.min(base_rows, first + 128)
+        let done = run(
+            mut db,
+            None,
+            (copy_env(t1), copy_env(t2), first, end),
+            fn(mut tx, env) -> Result[(), Error] {
+                for k in env.2 .. env.3 {
+                    put(mut tx, env.0, k, cold_open_value(k))?
+                    if k % 4 == 0 {
+                        put(mut tx, env.1, k, cold_open_value(k + 5000))?
+                    }
+                }
+                Ok(())
+            },
+        )?
+        let Committed(_) = done else {
+            fail("seed batch failed")
+        }
+        first = end
+    }
+    checkpoint(mut db)?
+    let (_, cp_record) = read_page_manifest_file(dir)?
+    let cp_first_live = cp_record.first_live
+
+    // 1. Multi-commit overwrites, inline <-> out-of-line blob transitions,
+    //    insert->overwrite->delete->reinsert, net no-ops, cold-page deletes,
+    //    and multi-collection commits over cold rows.
+    for step in 0u64 .. 256u64 {
+        let done = run(
+            mut db,
+            None,
+            (copy_env(t1), copy_env(t2), step),
+            fn(mut tx, env) -> Result[(), Error] {
+                let s = env.2
+                // Hot cold-key overwrite alternating inline & out-of-line blobs.
+                let hk = s % 32
+                if s % 4 == 0 {
+                    put(mut tx, env.0, hk, cold_open_raw_blob_value(hk, s + 1))?
+                } else {
+                    put(mut tx, env.0, hk, cold_open_raw_tail_value(hk, s + 1))?
+                }
+                // Explicit insert -> overwrite (blob) -> delete -> reinsert cycle.
+                let cyc = 20000 + (s % 16)
+                let phase = (s / 16) % 4
+                if phase == 0 {
+                    put(mut tx, env.0, cyc, cold_open_raw_tail_value(cyc, s + 1))?
+                } else if phase == 1 {
+                    put(mut tx, env.0, cyc, cold_open_raw_blob_value(cyc, s + 1))?
+                } else if phase == 2 {
+                    let _ = delete(mut tx, env.0, cyc)?
+                } else {
+                    put(mut tx, env.0, cyc, cold_open_raw_tail_value(cyc, s + 100))?
+                }
+                // Net absent -> put -> delete -> absent no-op across two commits.
+                let noop_k = 30000 + s / 2
+                if s % 2 == 0 {
+                    put(mut tx, env.0, noop_k, cold_open_raw_tail_value(noop_k, 1))?
+                } else {
+                    let _ = delete(mut tx, env.0, noop_k)?
+                }
+                // Cold-page deletes across the middle range to trigger sibling rebalance.
+                let dk = 256 + s * 2
+                let _ = delete(mut tx, env.0, dk)?
+                // Multi-collection commit touching t2 alongside t1.
+                if s % 3 == 0 {
+                    let k2 = (s % 64) * 4
+                    if s % 6 == 0 {
+                        put(mut tx, env.1, k2, cold_open_raw_blob_value(k2, s + 7))?
+                    } else {
+                        let _ = delete(mut tx, env.1, k2)?
+                    }
+                }
+                Ok(())
+            },
+        )?
+        let Committed(_) = done else {
+            fail("table overlay stress commit \(step) failed")
+        }
+    }
+
+    // 2. Interleaved 2-section (data=0, stream=1) commits touching cold rows.
+    queue_tail(mut db, t1, base_rows, 3, 2, 3, 96, 16)?
+
+    let expected_head = version(snapshot(db))
+    let expected_logical = accounts(db).logical
+    let oracle_waist = logical_waist_state(mut db)?
+    let oracle_streams = pages.share_page_tree(pages.holder_heads(db.holders)[0].roots.streams)
+    close_without_cut(take db)?
+    let (_, after_record) = read_page_manifest_file(dir)?
+    if after_record.first_live != cp_first_live {
+        fail("table overlay stress fixture unexpectedly cut a checkpoint")
+    }
+
+    // 3. Append a torn frame tail to the active journal segment.
+    let seg_path = manifest.journal_path(cp_first_live, "")?
+    let mut seg_file = manifest.disk_io(host.open(dir, seg_path, ReadWrite))?
+    let seg_size = manifest.disk_io(host.stat_file(mut seg_file))?.size
+    let mut torn: Bytes = list.new()
+    list.put_word_le(mut torn, 0x0011u16)
+    list.put_word_le(mut torn, 0u16)
+    list.put_word_le(mut torn, 4096u32)
+    list.put_word_le(mut torn, 0xdeadbeefu64)
+    list.fill(mut torn, 19, 0xabu8)
+    result.unwrap(host.write_at(mut seg_file, seg_size, torn))
+    manifest.disk_io(host.close(take seg_file))?
+
+    // 4. Cold reopen and verify exact equivalence against the live oracle.
+    options.create = false
+    let mut reopened = open_funded(tasks, dir, c, r, options)?
+    if !has_lazy_checkpoint(reopened) {
+        fail("table overlay stress reopen did not stay lazy")
+    }
+    if version(snapshot(reopened)) != expected_head {
+        fail("table overlay stress reopen head mismatch")
+    }
+    if accounts(reopened).logical != expected_logical {
+        fail("table overlay stress reopen logical account mismatch")
+    }
+    let replayed_streams = view pages.holder_heads(reopened.holders)[0].roots.streams
+    if !replay_law_same_rows(oracle_streams.root, replayed_streams.root, false) {
+        fail("table overlay stress reopen streams diverged")
+    }
+    let rd = reader(reopened)?
+    let snap = snapshot(reopened)
+    // Verify absent net no-op key, deleted cold key, and reinserted cycle key.
+    if get(rd, snap, t1, 30000)? != None
+        || get(rd, snap, t1, 256)? != None
+        || get(rd, snap, t1, 20000)? == None {
+        fail("table overlay stress reopen returned wrong row")
+    }
+    let lazy_waist = logical_waist_state(mut reopened)?
+    if lazy_waist.digest != oracle_waist.digest
+        || lazy_waist.total_rows != oracle_waist.total_rows {
+        fail("table overlay stress reopen logical waist diverged from oracle")
     }
     close(take reopened)
 }

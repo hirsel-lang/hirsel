@@ -1,6 +1,8 @@
 pkg type RawChunkStop = ChunkDone | NeedFallback | ChunkFault(store.Error)
 
-type RawChunkProgress {
+pkg type RawOverlayFlush = OverlayFlushed | OverlayRewound(RawChunkProgress)
+
+pkg type RawChunkProgress {
     at: u64,
     accepted: u64,
     frames: u64,
@@ -197,222 +199,1296 @@ fn next_raw_commit(
     Error(ChunkDone)
 }
 
-fn raw_table_target(tree: pages.PageTree, raw: Bytes, start: u64) -> Option[u32] {
-    if start > list.len(raw)
-        || list.len(raw) - start < 9
-        || (raw[start] != 1u8 && raw[start] != 2u8)
-        || (list.word_le(raw, start + 1) : u32) < 4 {
-        return None
+// Compact or flush buffered table arenas once their footprint reaches 12.5 MiB
+// or their op count reaches 128K, keeping peak isolate memory (including
+// reusable compaction ping-pong buffers) well below the 64 MiB cap while
+// avoiding extra compactions on single-pass 16 MiB journals.
+const TABLE_OVERLAY_FLUSH_BYTES: u64 = 13107200
+
+const TABLE_OVERLAY_FLUSH_OPS: u64 = 131072
+
+const TABLE_OP_BYTES: u64 = 32
+
+type TableBufferedOp {
+    key_head: u64,
+    key_lo: u32,
+    key_len: u16,
+    is_put: bool,
+    val_lo: u32,
+    val_len: u32,
+    prior: u32,
+    new_prior: u32
+}
+
+type TableMergedRow {
+    base_prior: u32,
+    op_idx: u32
+}
+
+type TableOverlayCollection {
+    cid: u32,
+    key_arena: Bytes,
+    val_arena: Bytes,
+    ops: List[TableBufferedOp],
+    merged: List[TableMergedRow],
+    sorted_prefix: u64,
+    prepared: bool,
+    warmed: u64,
+    applied: bool,
+    bytes: u64
+}
+
+type TableStagedOp {
+    coll_slot: u64,
+    key_lo: u64,
+    key_hi: u64,
+    prior: u32,
+    is_put: bool,
+    val_lo: u64,
+    val_hi: u64,
+    new_prior: u32
+}
+
+type TableOverlay {
+    coll_slots: Map[u32, u64],
+    collections: List[TableOverlayCollection],
+    staged: List[TableStagedOp],
+    sort_src: List[(u64, u64)],
+    sort_dst: List[(u64, u64)],
+    compact_keys: Bytes,
+    compact_vals: Bytes,
+    compact_ops: List[TableBufferedOp],
+    base: Option[RawChunkProgress],
+    rollback_root: Option[Arc[page_layout.Page]],
+    rollback_next_node: u64,
+    bytes: u64,
+    op_count: u64,
+    flushing: bool,
+    rewound_until: u64
+}
+
+type TableDraftResult = TableDraftOk | TableDraftFallback | TableDraftFault(store.Error)
+
+type TableFlushResult = TableFlushOk | TableFlushRewind | TableFlushFault(store.Error)
+
+fn table_overlay() -> TableOverlay {
+    TableOverlay(
+        coll_slots: map.new(),
+        collections: list.new(),
+        staged: list.new(),
+        sort_src: list.new(),
+        sort_dst: list.new(),
+        compact_keys: list.new(),
+        compact_vals: list.new(),
+        compact_ops: list.new(),
+        base: None,
+        rollback_root: None,
+        rollback_next_node: 0,
+        bytes: 0,
+        op_count: 0,
+        flushing: false,
+        rewound_until: 0,
+    )
+}
+
+fn release_table_scratch(mut tables: TableOverlay) {
+    tables.sort_src = list.new()
+    tables.sort_dst = list.new()
+    tables.compact_keys = list.new()
+    tables.compact_vals = list.new()
+    tables.compact_ops = list.new()
+}
+
+fn table_overlay_changed(tables: TableOverlay) -> bool {
+    if tables.flushing {
+        return true
     }
-    let Some(
-        descriptor,
-    ) = page_layout.lookup(tree.root, list.slice(raw, start + 5, start + 9)) else {
-        return None
+    for coll in tables.collections {
+        if !list.is_empty(coll.ops) {
+            return true
+        }
+    }
+    false
+}
+
+fn key_head_be(key: Bytes) -> u64 noalloc {
+    let n = list.len(key)
+    if n >= 8 {
+        return list.word_be(key, 0)
+    }
+    let mut word = 0u64
+    for i in 0 .. n {
+        word = word | (int.widen(key[i]) << (56 - i * 8))
+    }
+    word
+}
+
+fn op_key_same(keys: Bytes, a: TableBufferedOp, b: TableBufferedOp) -> bool noalloc {
+    if a.key_head != b.key_head || a.key_len != b.key_len {
+        return false
+    }
+    if a.key_len <= 8 {
+        return true
+    }
+    let a_lo: u64 = int.widen(a.key_lo)
+    let b_lo: u64 = int.widen(b.key_lo)
+    let len: u64 = int.widen(a.key_len)
+    list.slice(keys, a_lo + 8, a_lo + len) == list.slice(keys, b_lo + 8, b_lo + len)
+}
+
+fn op_key_compare(keys: Bytes, a: TableBufferedOp, b: TableBufferedOp) -> Order noalloc {
+    if a.key_head < b.key_head {
+        return Less
+    }
+    if a.key_head > b.key_head {
+        return Greater
+    }
+    if a.key_len == 8 && b.key_len == 8 {
+        return Equal
+    }
+    let a_lo: u64 = int.widen(a.key_lo)
+    let b_lo: u64 = int.widen(b.key_lo)
+    list.compare_bytes(
+        list.slice(keys, a_lo, a_lo + int.widen(a.key_len)),
+        list.slice(keys, b_lo, b_lo + int.widen(b.key_len)),
+    )
+}
+
+fn resolve_table_collection_meta(
+    collections_root: Arc[page_layout.Page],
+    cid_bytes: Bytes,
+    cid: u32,
+    mut tables: TableOverlay,
+    mut cached_cid: u32,
+    mut cached_coll_slot: u64,
+    mut cached_cid_valid: bool,
+) -> bool {
+    if cached_cid_valid && cached_cid == cid {
+        return true
+    }
+    let Some((_, descriptor)) = page_layout.collection_slot(collections_root, cid_bytes) else {
+        return false
     }
     let (kind, tiered, _) = pager.journal_collection_descriptor(descriptor)
     if kind == LogCollection || kind == CellCollection || option.is_some(tiered) {
-        return None
+        return false
     }
-    Some(list.word_be(raw, start + 5))
+    let slot = match map.get(tables.coll_slots, cid) {
+        Some(existing) => existing,
+        None => {
+            let next_slot = list.len(tables.collections)
+            list.push(
+                mut tables.collections,
+                TableOverlayCollection(
+                    cid,
+                    key_arena: list.new(),
+                    val_arena: list.new(),
+                    ops: list.new(),
+                    merged: list.new(),
+                    sorted_prefix: 0,
+                    prepared: false,
+                    warmed: 0,
+                    applied: false,
+                    bytes: 0,
+                ),
+            )
+            map.insert(mut tables.coll_slots, cid, next_slot)
+            next_slot
+        },
+    }
+    cached_cid = cid
+    cached_coll_slot = slot
+    cached_cid_valid = true
+    true
 }
 
-fn apply_raw_table_run(
+fn draft_table_frame(
     file: String,
-    context: format.DiskContext,
-    chunk: Bytes,
-    chunk_base: u64,
-    file_size: u64,
-    durable_end: u64,
-    stop: u64,
-    verify_checksum: bool,
-    mut binding: Bytes,
-    mut zstd: manifest.JournalZstdScratch,
-    first: RawCommit,
-    active_br: u32,
-    txn_limit: u64,
+    raw: Bytes,
+    start: u64,
+    data_end: u64,
+    data_count: u64,
     value_limit: u64,
-    inline: u64,
+    collections_root: Arc[page_layout.Page],
+    mut tables: TableOverlay,
+    mut cached_cid: u32,
+    mut cached_coll_slot: u64,
+    mut cached_cid_valid: bool,
+) -> TableDraftResult {
+    list.clear(mut tables.staged)
+    let mut cur_at = start
+    for _ in 0 .. data_count {
+        let op_at = cur_at
+        let kind = match format.disk_number(file, raw, mut cur_at, 1) {
+            Ok(v) => v,
+            Error(take problem) => return TableDraftFault(take problem),
+        }
+        if kind == 3 || kind == 4 {
+            return TableDraftFallback
+        }
+        if kind != 1 && kind != 2 {
+            return TableDraftFault(format.disk_fault(file, op_at, Malformed))
+        }
+        let (key_lo, key_hi) = match format.skip_disk_blob(file, raw, mut cur_at, 4096) {
+            Ok(pair) => pair,
+            Error(take problem) => return TableDraftFault(take problem),
+        }
+        if key_hi - key_lo < 4 {
+            return TableDraftFault(format.disk_fault(file, 0, Malformed))
+        }
+        let prior_u64 = match format.disk_number(file, raw, mut cur_at, 4) {
+            Ok(v) => v,
+            Error(take problem) => return TableDraftFault(take problem),
+        }
+        if prior_u64 > types.FORMAT_VALUE_MAX + 1 {
+            return TableDraftFault(format.disk_fault(file, op_at, Malformed))
+        }
+        let prior: u32 = int.truncate(prior_u64)
+        let (val_lo, val_hi, new_prior) = if kind == 1 {
+            let (
+                vlo,
+                vhi,
+            ) = match format.skip_disk_blob(file, raw, mut cur_at, types.FORMAT_VALUE_MAX) {
+                Ok(pair) => pair,
+                Error(take problem) => return TableDraftFault(take problem),
+            }
+            if vhi - vlo > value_limit {
+                return TableDraftFault(format.disk_fault(file, 0, Malformed))
+            }
+            (vlo, vhi, (int.truncate(1 + (vhi - vlo)) : u32))
+        } else {
+            (0u64, 0u64, 0u32)
+        }
+        let cid: u32 = list.word_be(raw, key_lo)
+        if !resolve_table_collection_meta(
+            collections_root,
+            list.slice(raw, key_lo, key_lo + 4),
+            cid,
+            mut tables,
+            mut cached_cid,
+            mut cached_coll_slot,
+            mut cached_cid_valid,
+        ) {
+            return TableDraftFallback
+        }
+        list.push(
+            mut tables.staged,
+            TableStagedOp(
+                coll_slot: cached_coll_slot,
+                key_lo: key_lo + 4,
+                key_hi,
+                prior,
+                is_put: kind == 1,
+                val_lo,
+                val_hi,
+                new_prior,
+            ),
+        )
+    }
+    if cur_at != data_end {
+        return TableDraftFault(format.disk_fault(file, cur_at, Malformed))
+    }
+    TableDraftOk
+}
+
+fn append_table_op(
+    mut coll: TableOverlayCollection,
+    raw: Bytes,
+    key_lo: u64,
+    key_hi: u64,
+    prior: u32,
+    is_put: bool,
+    val_lo: u64,
+    val_hi: u64,
+    new_prior: u32,
+) -> u64 {
+    let suffix = list.slice(raw, key_lo, key_hi)
+    let k_len_u64 = key_hi - key_lo
+    let k_lo: u32 = int.truncate(list.len(coll.key_arena))
+    list.append(mut coll.key_arena, suffix)
+    let v_lo: u32 = int.truncate(list.len(coll.val_arena))
+    let v_len_u64 = if is_put {
+        list.append(mut coll.val_arena, list.slice(raw, val_lo, val_hi))
+        val_hi - val_lo
+    } else {
+        0u64
+    }
+    list.push(
+        mut coll.ops,
+        TableBufferedOp(
+            key_head: key_head_be(suffix),
+            key_lo: k_lo,
+            key_len: int.truncate(k_len_u64),
+            is_put,
+            val_lo: v_lo,
+            val_len: int.truncate(v_len_u64),
+            prior,
+            new_prior,
+        ),
+    )
+    let added = TABLE_OP_BYTES + k_len_u64 + v_len_u64
+    coll.bytes += added
+    added
+}
+
+type DataOnlyResult = DataOnlyOk | DataOnlyMultiColl | DataOnlyFallback | DataOnlyFault(store.Error)
+
+fn append_data_only_into_coll(
+    file: String,
+    raw: Bytes,
+    mut cur_at: u64,
+    data_end: u64,
+    remaining: u64,
+    value_limit: u64,
     target_cid: u32,
-    mut coll_root: Arc[page_layout.Page],
-    mut next_stamp: u64,
-    mut p: RawChunkProgress,
-    mut stop_kind: RawChunkStop,
+    mut coll: TableOverlayCollection,
+    mut added_bytes: u64,
+) -> DataOnlyResult {
+    for _ in 0 .. remaining {
+        let op_at = cur_at
+        let kind = match format.disk_number(file, raw, mut cur_at, 1) {
+            Ok(v) => v,
+            Error(take problem) => return DataOnlyFault(take problem),
+        }
+        if kind == 3 || kind == 4 {
+            return DataOnlyFallback
+        }
+        if kind != 1 && kind != 2 {
+            return DataOnlyFault(format.disk_fault(file, op_at, Malformed))
+        }
+        let (key_lo, key_hi) = match format.skip_disk_blob(file, raw, mut cur_at, 4096) {
+            Ok(pair) => pair,
+            Error(take problem) => return DataOnlyFault(take problem),
+        }
+        if key_hi - key_lo < 4 {
+            return DataOnlyFault(format.disk_fault(file, 0, Malformed))
+        }
+        let prior_u64 = match format.disk_number(file, raw, mut cur_at, 4) {
+            Ok(v) => v,
+            Error(take problem) => return DataOnlyFault(take problem),
+        }
+        if prior_u64 > types.FORMAT_VALUE_MAX + 1 {
+            return DataOnlyFault(format.disk_fault(file, op_at, Malformed))
+        }
+        let prior: u32 = int.truncate(prior_u64)
+        let (val_lo, val_hi, new_prior) = if kind == 1 {
+            let (
+                vlo,
+                vhi,
+            ) = match format.skip_disk_blob(file, raw, mut cur_at, types.FORMAT_VALUE_MAX) {
+                Ok(pair) => pair,
+                Error(take problem) => return DataOnlyFault(take problem),
+            }
+            if vhi - vlo > value_limit {
+                return DataOnlyFault(format.disk_fault(file, 0, Malformed))
+            }
+            (vlo, vhi, (int.truncate(1 + (vhi - vlo)) : u32))
+        } else {
+            (0u64, 0u64, 0u32)
+        }
+        let cid: u32 = list.word_be(raw, key_lo)
+        if cid != target_cid {
+            return DataOnlyMultiColl
+        }
+        added_bytes += append_table_op(
+            mut coll,
+            raw,
+            key_lo + 4,
+            key_hi,
+            prior,
+            kind == 1,
+            val_lo,
+            val_hi,
+            new_prior,
+        )
+    }
+    if cur_at != data_end {
+        return DataOnlyFault(format.disk_fault(file, cur_at, Malformed))
+    }
+    DataOnlyOk
+}
+
+fn rollback_coll_ops(
+    mut coll: TableOverlayCollection,
+    ops_len: u64,
+    keys_len: u64,
+    vals_len: u64,
+    saved_bytes: u64,
+) {
+    list.truncate(mut coll.ops, ops_len)
+    list.truncate(mut coll.key_arena, keys_len)
+    list.truncate(mut coll.val_arena, vals_len)
+    if ops_len < coll.sorted_prefix {
+        coll.sorted_prefix = ops_len
+    }
+    coll.bytes = saved_bytes
+}
+
+fn draft_accept_data_only_frame(
+    file: String,
+    raw: Bytes,
+    start: u64,
+    data_end: u64,
+    data_count: u64,
+    value_limit: u64,
+    collections_root: Arc[page_layout.Page],
+    p: RawChunkProgress,
+    mut tables: TableOverlay,
+    mut cached_cid: u32,
+    mut cached_coll_slot: u64,
+    mut cached_cid_valid: bool,
+) -> DataOnlyResult {
+    let mut cur_at = start
+    let op_at = cur_at
+    let kind = match format.disk_number(file, raw, mut cur_at, 1) {
+        Ok(v) => v,
+        Error(take problem) => return DataOnlyFault(take problem),
+    }
+    if kind == 3 || kind == 4 {
+        return DataOnlyFallback
+    }
+    if kind != 1 && kind != 2 {
+        return DataOnlyFault(format.disk_fault(file, op_at, Malformed))
+    }
+    let (key_lo, key_hi) = match format.skip_disk_blob(file, raw, mut cur_at, 4096) {
+        Ok(pair) => pair,
+        Error(take problem) => return DataOnlyFault(take problem),
+    }
+    if key_hi - key_lo < 4 {
+        return DataOnlyFault(format.disk_fault(file, 0, Malformed))
+    }
+    let prior_u64 = match format.disk_number(file, raw, mut cur_at, 4) {
+        Ok(v) => v,
+        Error(take problem) => return DataOnlyFault(take problem),
+    }
+    if prior_u64 > types.FORMAT_VALUE_MAX + 1 {
+        return DataOnlyFault(format.disk_fault(file, op_at, Malformed))
+    }
+    let prior: u32 = int.truncate(prior_u64)
+    let (val_lo, val_hi, new_prior) = if kind == 1 {
+        let (
+            vlo,
+            vhi,
+        ) = match format.skip_disk_blob(file, raw, mut cur_at, types.FORMAT_VALUE_MAX) {
+            Ok(pair) => pair,
+            Error(take problem) => return DataOnlyFault(take problem),
+        }
+        if vhi - vlo > value_limit {
+            return DataOnlyFault(format.disk_fault(file, 0, Malformed))
+        }
+        (vlo, vhi, (int.truncate(1 + (vhi - vlo)) : u32))
+    } else {
+        (0u64, 0u64, 0u32)
+    }
+    if data_count == 1 && cur_at != data_end {
+        return DataOnlyFault(format.disk_fault(file, cur_at, Malformed))
+    }
+    let cid: u32 = list.word_be(raw, key_lo)
+    if !resolve_table_collection_meta(
+        collections_root,
+        list.slice(raw, key_lo, key_lo + 4),
+        cid,
+        mut tables,
+        mut cached_cid,
+        mut cached_coll_slot,
+        mut cached_cid_valid,
+    ) {
+        return DataOnlyFallback
+    }
+    let slot = cached_coll_slot
+    if data_count == 1 {
+        if option.is_none(tables.base) {
+            tables.base = Some(p)
+        }
+        let added = append_table_op(
+            mut tables.collections[slot],
+            raw,
+            key_lo + 4,
+            key_hi,
+            prior,
+            kind == 1,
+            val_lo,
+            val_hi,
+            new_prior,
+        )
+        tables.bytes += added
+        tables.op_count += 1
+        return DataOnlyOk
+    }
+    let saved_ops = list.len(tables.collections[slot].ops)
+    let saved_keys = list.len(tables.collections[slot].key_arena)
+    let saved_vals = list.len(tables.collections[slot].val_arena)
+    let saved_bytes = tables.collections[slot].bytes
+    let mut added_bytes = append_table_op(
+        mut tables.collections[slot],
+        raw,
+        key_lo + 4,
+        key_hi,
+        prior,
+        kind == 1,
+        val_lo,
+        val_hi,
+        new_prior,
+    )
+    let rest = append_data_only_into_coll(
+        file,
+        raw,
+        mut cur_at,
+        data_end,
+        data_count - 1,
+        value_limit,
+        cid,
+        mut tables.collections[slot],
+        mut added_bytes,
+    )
+    match take rest {
+        DataOnlyOk => {
+            if option.is_none(tables.base) {
+                tables.base = Some(p)
+            }
+            tables.bytes += added_bytes
+            tables.op_count += data_count
+            DataOnlyOk
+        },
+        DataOnlyMultiColl => {
+            rollback_coll_ops(
+                mut tables.collections[slot],
+                saved_ops,
+                saved_keys,
+                saved_vals,
+                saved_bytes,
+            )
+            DataOnlyMultiColl
+        },
+        DataOnlyFallback => {
+            rollback_coll_ops(
+                mut tables.collections[slot],
+                saved_ops,
+                saved_keys,
+                saved_vals,
+                saved_bytes,
+            )
+            DataOnlyFallback
+        },
+        DataOnlyFault(take problem) => {
+            rollback_coll_ops(
+                mut tables.collections[slot],
+                saved_ops,
+                saved_keys,
+                saved_vals,
+                saved_bytes,
+            )
+            DataOnlyFault(take problem)
+        },
+    }
+}
+
+fn accept_table_frame(raw: Bytes, mut tables: TableOverlay) {
+    for i in 0 .. list.len(tables.staged) {
+        let op = tables.staged[i]
+        let added = append_table_op(
+            mut tables.collections[op.coll_slot],
+            raw,
+            op.key_lo,
+            op.key_hi,
+            op.prior,
+            op.is_put,
+            op.val_lo,
+            op.val_hi,
+            op.new_prior,
+        )
+        tables.bytes += added
+        tables.op_count += 1
+    }
+    list.clear(mut tables.staged)
+}
+
+fn sort_key_head_tie_run(
+    coll: TableOverlayCollection,
+    mut order_list: List[(u64, u64)],
+    lo: u64,
+    hi: u64,
+) {
+    let mut sub: List[(u64, u64)] = list.with_capacity(hi - lo)
+    for i in lo .. hi {
+        list.push(mut sub, order_list[i])
+    }
+    let ops_view = view coll.ops
+    let keys_view = view coll.key_arena
+    list.sort(
+        mut sub,
+        scoped fn(a: (u64, u64), b: (u64, u64)) -> Order {
+            let oa = view ops_view[a.1]
+            let ob = view ops_view[b.1]
+            let a_lo: u64 = int.widen(oa.key_lo)
+            let b_lo: u64 = int.widen(ob.key_lo)
+            let cmp = list.compare_bytes(
+                list.slice(keys_view, a_lo, a_lo + int.widen(oa.key_len)),
+                list.slice(keys_view, b_lo, b_lo + int.widen(ob.key_len)),
+            )
+            if cmp != Equal {
+                return cmp
+            }
+            order.compare(a.1, b.1)
+        },
+    )
+    for i in 0 .. list.len(sub) {
+        order_list[lo + i] = sub[i]
+    }
+}
+
+fn prepare_table_collection(
+    mut coll: TableOverlayCollection,
+    mut sort_src: List[(u64, u64)],
+    mut sort_dst: List[(u64, u64)],
+) -> bool {
+    if coll.prepared || list.is_empty(coll.ops) {
+        coll.prepared = true
+        return true
+    }
+    let n = list.len(coll.ops)
+    let prefix = coll.sorted_prefix
+    list.clear(mut coll.merged)
+    if prefix == n {
+        for i in 0 .. n {
+            list.push(
+                mut coll.merged,
+                TableMergedRow(base_prior: coll.ops[i].prior, op_idx: int.truncate(i)),
+            )
+        }
+        coll.prepared = true
+        coll.warmed = 0
+        coll.applied = false
+        return true
+    }
+    if n == 1 {
+        list.push(mut coll.merged, TableMergedRow(base_prior: coll.ops[0u64].prior, op_idx: 0u32))
+        coll.prepared = true
+        coll.warmed = 0
+        coll.applied = false
+        return true
+    }
+    let delta = n - prefix
+    list.clear(mut sort_src)
+    let first_head = coll.ops[prefix].key_head
+    let mut prev_head = first_head
+    let mut xor_mask = 0u64
+    let mut already_sorted = true
+    let mut all_len_8 = coll.ops[prefix].key_len == 8
+    list.push(mut sort_src, (first_head, prefix))
+    for idx in prefix + 1 .. n {
+        let op = view coll.ops[idx]
+        let h = op.key_head
+        if h < prev_head {
+            already_sorted = false
+        }
+        prev_head = h
+        xor_mask = xor_mask | (h ^ first_head)
+        if op.key_len != 8 {
+            all_len_8 = false
+        }
+        list.push(mut sort_src, (h, idx))
+    }
+    if delta > 1 && !already_sorted && xor_mask != 0 {
+        list.clear(mut sort_dst)
+        list.fill(mut sort_dst, delta, (0u64, 0u64))
+        for b in 0u64 .. 8u64 {
+            let shift = b * 8
+            if ((xor_mask >> shift) & 255) == 0 {
+                continue
+            }
+            let mut counts: Inline[u64, 256] = [0u64; 256]
+            for i in 0 .. delta {
+                let bucket = (sort_src[i].0 >> shift) & 255
+                counts[bucket] += 1
+            }
+            let mut off = 0u64
+            for k in 0u64 .. 256u64 {
+                let c = counts[k]
+                counts[k] = off
+                off += c
+            }
+            for i in 0 .. delta {
+                let item = sort_src[i]
+                let bucket = (item.0 >> shift) & 255
+                let pos = counts[bucket]
+                counts[bucket] = pos + 1
+                sort_dst[pos] = item
+            }
+            let tmp = replace(mut sort_src, list.new())
+            sort_src = replace(mut sort_dst, list.new())
+            sort_dst = take tmp
+        }
+    }
+    if delta > 1 && !all_len_8 {
+        let mut r = 0u64
+        while r < delta limit delta {
+            let head = sort_src[r].0
+            let mut end = r + 1
+            let mut need_tie = coll.ops[sort_src[r].1].key_len != 8
+            while end < delta && sort_src[end].0 == head limit delta - r {
+                if coll.ops[sort_src[end].1].key_len != 8 {
+                    need_tie = true
+                }
+                end += 1
+            }
+            if need_tie && end - r > 1 {
+                sort_key_head_tie_run(coll, mut sort_src, r, end)
+            }
+            r = end
+        }
+    }
+    if prefix == 0 {
+        let mut run_first = sort_src[0u64].1
+        let mut run_last = run_first
+        let mut run_base = coll.ops[run_first].prior
+        let mut run_cur = coll.ops[run_first].new_prior
+        for pos in 1 .. delta {
+            let idx = sort_src[pos].1
+            let op = coll.ops[idx]
+            if op_key_same(coll.key_arena, coll.ops[run_first], op) {
+                if op.prior != run_cur {
+                    return false
+                }
+                run_cur = op.new_prior
+                run_last = idx
+            } else {
+                list.push(
+                    mut coll.merged,
+                    TableMergedRow(base_prior: run_base, op_idx: int.truncate(run_last)),
+                )
+                run_first = idx
+                run_last = idx
+                run_base = op.prior
+                run_cur = op.new_prior
+            }
+        }
+        list.push(
+            mut coll.merged,
+            TableMergedRow(base_prior: run_base, op_idx: int.truncate(run_last)),
+        )
+    } else {
+        let mut pi = 0u64
+        let mut si = 0u64
+        while pi < prefix || si < delta limit prefix + delta {
+            if si >= delta {
+                list.push(
+                    mut coll.merged,
+                    TableMergedRow(base_prior: coll.ops[pi].prior, op_idx: int.truncate(pi)),
+                )
+                pi += 1
+                continue
+            }
+            let s_first = sort_src[si].1
+            let mut s_last = s_first
+            let s_base = coll.ops[s_first].prior
+            let mut s_cur = coll.ops[s_first].new_prior
+            let mut s_end = si + 1
+            while s_end < delta limit delta - si {
+                let idx = sort_src[s_end].1
+                let op = coll.ops[idx]
+                if !op_key_same(coll.key_arena, coll.ops[s_first], op) {
+                    break
+                }
+                if op.prior != s_cur {
+                    return false
+                }
+                s_cur = op.new_prior
+                s_last = idx
+                s_end += 1
+            }
+            while pi < prefix limit prefix - pi {
+                let cmp = op_key_compare(coll.key_arena, coll.ops[pi], coll.ops[s_first])
+                if cmp == Less {
+                    list.push(
+                        mut coll.merged,
+                        TableMergedRow(base_prior: coll.ops[pi].prior, op_idx: int.truncate(pi)),
+                    )
+                    pi += 1
+                } else if cmp == Equal {
+                    if s_base != coll.ops[pi].new_prior {
+                        return false
+                    }
+                    list.push(
+                        mut coll.merged,
+                        TableMergedRow(
+                            base_prior: coll.ops[pi].prior,
+                            op_idx: int.truncate(s_last),
+                        ),
+                    )
+                    pi += 1
+                    si = s_end
+                    break
+                } else {
+                    list.push(
+                        mut coll.merged,
+                        TableMergedRow(base_prior: s_base, op_idx: int.truncate(s_last)),
+                    )
+                    si = s_end
+                    break
+                }
+            }
+            if si != s_end {
+                list.push(
+                    mut coll.merged,
+                    TableMergedRow(base_prior: s_base, op_idx: int.truncate(s_last)),
+                )
+                si = s_end
+            }
+        }
+    }
+    coll.prepared = true
+    coll.warmed = 0
+    coll.applied = false
+    true
+}
+
+fn compact_table_collection(
+    mut coll: TableOverlayCollection,
+    mut compact_keys: Bytes,
+    mut compact_vals: Bytes,
+    mut compact_ops: List[TableBufferedOp],
+) -> (u64, u64) {
+    let m = list.len(coll.merged)
+    if m == 0 {
+        clear_table_collection(mut coll)
+        return (0u64, 0u64)
+    }
+    list.clear(mut compact_keys)
+    list.clear(mut compact_vals)
+    list.clear(mut compact_ops)
+    for i in 0 .. m {
+        let row = coll.merged[i]
+        let op = coll.ops[int.widen(row.op_idx)]
+        let k_lo_old: u64 = int.widen(op.key_lo)
+        let k_len_u64: u64 = int.widen(op.key_len)
+        let k_lo: u32 = int.truncate(list.len(compact_keys))
+        list.append(mut compact_keys, list.slice(coll.key_arena, k_lo_old, k_lo_old + k_len_u64))
+        let v_lo: u32 = int.truncate(list.len(compact_vals))
+        if op.is_put {
+            let v_lo_old: u64 = int.widen(op.val_lo)
+            let v_len_u64: u64 = int.widen(op.val_len)
+            list.append(
+                mut compact_vals,
+                list.slice(coll.val_arena, v_lo_old, v_lo_old + v_len_u64),
+            )
+        }
+        list.push(
+            mut compact_ops,
+            TableBufferedOp(
+                key_head: op.key_head,
+                key_lo: k_lo,
+                key_len: op.key_len,
+                is_put: op.is_put,
+                val_lo: v_lo,
+                val_len: op.val_len,
+                prior: row.base_prior,
+                new_prior: op.new_prior,
+            ),
+        )
+    }
+    let k_bytes = list.len(compact_keys)
+    let v_bytes = list.len(compact_vals)
+    let old_keys = replace(mut coll.key_arena, list.new())
+    coll.key_arena = replace(mut compact_keys, list.new())
+    compact_keys = take old_keys
+    list.clear(mut compact_keys)
+    let old_vals = replace(mut coll.val_arena, list.new())
+    coll.val_arena = replace(mut compact_vals, list.new())
+    compact_vals = take old_vals
+    list.clear(mut compact_vals)
+    let old_ops = replace(mut coll.ops, list.new())
+    coll.ops = replace(mut compact_ops, list.new())
+    compact_ops = take old_ops
+    list.clear(mut compact_ops)
+    list.clear(mut coll.merged)
+    coll.sorted_prefix = m
+    coll.prepared = false
+    coll.warmed = 0
+    coll.applied = false
+    let new_bytes = m * TABLE_OP_BYTES + k_bytes + v_bytes
+    coll.bytes = new_bytes
+    (m, new_bytes)
+}
+
+type TableCompactResult = Compacted | NeedFlush | CompactRewind
+
+fn try_compact_table_overlay(mut tables: TableOverlay) -> TableCompactResult {
+    let coll_count = list.len(tables.collections)
+    let mut merged_ops = 0u64
+    let mut merged_bytes = 0u64
+    for i in 0 .. coll_count {
+        if list.is_empty(tables.collections[i].ops) || tables.collections[i].applied {
+            continue
+        }
+        if !prepare_table_collection(
+            mut tables.collections[i],
+            mut tables.sort_src,
+            mut tables.sort_dst,
+        ) {
+            return CompactRewind
+        }
+        let m = list.len(tables.collections[i].merged)
+        merged_ops += m
+        for j in 0 .. m {
+            let op = view tables.collections[i].ops[
+                int.widen(tables.collections[i].merged[j].op_idx)
+            ]
+            merged_bytes += TABLE_OP_BYTES + int.widen(op.key_len) + int.widen(op.val_len)
+        }
+    }
+    if merged_ops * 3 <= tables.op_count * 2
+        && merged_ops * 3 <= TABLE_OVERLAY_FLUSH_OPS * 2
+        && merged_bytes * 3 <= TABLE_OVERLAY_FLUSH_BYTES * 2 {
+        let mut total_ops = 0u64
+        let mut total_bytes = 0u64
+        for i in 0 .. coll_count {
+            if list.is_empty(tables.collections[i].ops) || tables.collections[i].applied {
+                continue
+            }
+            let (
+                ops_i,
+                bytes_i,
+            ) = compact_table_collection(
+                mut tables.collections[i],
+                mut tables.compact_keys,
+                mut tables.compact_vals,
+                mut tables.compact_ops,
+            )
+            total_ops += ops_i
+            total_bytes += bytes_i
+        }
+        tables.op_count = total_ops
+        tables.bytes = total_bytes
+        return Compacted
+    }
+    NeedFlush
+}
+
+fn merged_lower_bound(coll: TableOverlayCollection, lo: u64, hi: u64, sep: Bytes) -> u64 noalloc {
+    let mut a = lo
+    let mut b = hi
+    while a < b limit hi - lo {
+        let mid = a + (b - a) / 2
+        let op = view coll.ops[int.widen(coll.merged[mid].op_idx)]
+        let k_lo: u64 = int.widen(op.key_lo)
+        let k = list.slice(coll.key_arena, k_lo, k_lo + int.widen(op.key_len))
+        if list.compare_bytes(k, sep) == Less {
+            a = mid + 1
+        } else {
+            b = mid
+        }
+    }
+    a
+}
+
+fn warm_batch_pages(
+    page: Arc[page_layout.Page],
+    coll: TableOverlayCollection,
+    lo: u64,
+    hi: u64,
+    mut warmed: u64,
+    mut sep: Bytes,
+    collect_missed: bool,
+    mut missed_ptrs: List[page_layout.PagePtr],
     load: scoped[view] fn(page_layout.PagePtr) -> Result[Arc[page_layout.Page], page_layout.Error],
 ) -> Result[(), page_layout.Error] {
-    let empty_collection = page_layout.empty(0, 0, Collection)
-    let mut frame = first
-    while p.at < stop limit stop {
-        let raw = match frame.payload {
-            ChunkSlice(lo, hi) => list.slice(chunk, lo, hi),
-            ChunkZstd => list.slice(zstd.out, 0, list.len(zstd.out)),
+    if hi <= warmed || lo >= hi {
+        return Ok(())
+    }
+    let img = page_layout.image_of(page)
+    let lvl = page_layout.level(img)
+    if lvl == 0 {
+        if list.is_empty(missed_ptrs) {
+            warmed = hi
         }
-        let op_count = frame.data_count
-        let mut cur_at = frame.start
-        let mut cur_op = p.op_cursor
-        let mut switched = false
-        while cur_op < op_count limit op_count {
-            let saved_at = cur_at
-            let kind = match format.disk_number(file, raw, mut cur_at, 1) {
-                Ok(v) => v,
-                Error(take problem) => {
-                    stop_kind = ChunkFault(take problem)
-                    switched = true
-                    break
-                },
-            }
-            if kind != 1 && kind != 2 {
-                cur_at = saved_at
-                switched = true
-                break
-            }
-            let (key_lo, key_hi) = match format.skip_disk_blob(file, raw, mut cur_at, 4096) {
-                Ok(pair) => pair,
-                Error(take problem) => {
-                    stop_kind = ChunkFault(take problem)
-                    switched = true
-                    break
-                },
-            }
-            if key_hi - key_lo < 4 {
-                stop_kind = ChunkFault(format.disk_fault(file, 0, Malformed))
-                switched = true
-                break
-            }
-            let op_cid: u32 = list.word_be(raw, key_lo)
-            if op_cid != target_cid {
-                cur_at = saved_at
-                switched = true
-                break
-            }
-            let prior_u64 = match format.disk_number(file, raw, mut cur_at, 4) {
-                Ok(v) => v,
-                Error(take problem) => {
-                    stop_kind = ChunkFault(take problem)
-                    switched = true
-                    break
-                },
-            }
-            if prior_u64 > types.FORMAT_VALUE_MAX + 1 {
-                stop_kind = ChunkFault(format.disk_fault(file, saved_at, Malformed))
-                switched = true
-                break
-            }
-            let prior: u32 = int.truncate(prior_u64)
-            let (val_lo, val_hi) = if kind == 1 {
-                let (
-                    vlo,
-                    vhi,
-                ) = match format.skip_disk_blob(file, raw, mut cur_at, types.FORMAT_VALUE_MAX) {
-                    Ok(pair) => pair,
-                    Error(take problem) => {
-                        stop_kind = ChunkFault(take problem)
-                        switched = true
-                        break
+        return Ok(())
+    }
+    let start = order.max(lo, warmed)
+    let n = page_layout.count(img)
+    let mut cur = start
+    while cur < hi limit hi - start {
+        let cur_op = view coll.ops[int.widen(coll.merged[cur].op_idx)]
+        let k_lo: u64 = int.widen(cur_op.key_lo)
+        let cur_key = list.slice(coll.key_arena, k_lo, k_lo + int.widen(cur_op.key_len))
+        let slot = option.unwrap(page_layout.descend(img, cur_key))
+        let child_hi = if slot + 1 == n {
+            hi
+        } else {
+            list.clear(mut sep)
+            assert(page_layout.key_at(mut sep, img, slot + 1))
+            merged_lower_bound(coll, cur + 1, hi, sep)
+        }
+        match option.unwrap(page_layout.child_slot(page, slot)) {
+            HotPage(kid) => {
+                if lvl > 1 {
+                    let _ = warm_batch_pages(
+                        kid,
+                        coll,
+                        cur,
+                        child_hi,
+                        mut warmed,
+                        mut sep,
+                        collect_missed,
+                        mut missed_ptrs,
+                        load,
+                    )?
+                } else if list.is_empty(missed_ptrs) {
+                    warmed = child_hi
+                }
+            },
+            ColdPage(ptr) => {
+                match load(ptr) {
+                    Ok(opened) => {
+                        let oimg = page_layout.image_of(opened)
+                        if page_layout.key_domain(oimg) != Collection
+                            || page_layout.stamp(oimg) != ptr.stamp {
+                            return Error(MalformedPage)
+                        }
+                        if lvl > 1 {
+                            let _ = warm_batch_pages(
+                                opened,
+                                coll,
+                                cur,
+                                child_hi,
+                                mut warmed,
+                                mut sep,
+                                collect_missed,
+                                mut missed_ptrs,
+                                load,
+                            )?
+                        } else if list.is_empty(missed_ptrs) {
+                            warmed = child_hi
+                        }
+                    },
+                    Error(problem) => {
+                        if !collect_missed {
+                            return Error(problem)
+                        }
+                        list.push(mut missed_ptrs, ptr)
                     },
                 }
-                if vhi - vlo > value_limit {
-                    stop_kind = ChunkFault(format.disk_fault(file, 0, Malformed))
-                    switched = true
-                    break
-                }
-                (vlo, vhi)
-            } else {
-                (0u64, 0u64)
-            }
-            let suffix = list.slice(raw, key_lo + 4, key_hi)
-            let saved_stamp = next_stamp
-            let res = if kind == 1 {
-                page_layout.insert_checked_resolved(
-                    mut coll_root,
-                    suffix,
-                    list.slice(raw, val_lo, val_hi),
-                    None,
-                    inline,
-                    0,
-                    false,
-                    Some(prior),
-                    mut next_stamp,
-                    load,
-                )
-            } else {
-                match page_layout.remove_checked_resolved(
-                    mut coll_root,
-                    suffix,
-                    empty_collection,
-                    0,
-                    Some(prior),
-                    mut next_stamp,
-                    load,
-                ) {
-                    Ok(_) => Ok(()),
-                    Error(e) => Error(e),
-                }
-            }
-            match res {
-                Ok(()) => {
-                    cur_op += 1
-                    p.next_node = next_stamp - 1
-                },
-                Error(problem) => {
-                    if let MalformedPage = problem {
-                        next_stamp = saved_stamp
-                        cur_at = saved_at
-                        stop_kind = ChunkFault(format.disk_fault(file, 0, Malformed))
-                        switched = true
-                        break
-                    } else {
-                        next_stamp = saved_stamp
-                        cur_at = saved_at
-                        stop_kind = ChunkFault(pages.page_error(problem))
-                        switched = true
-                        break
-                    }
-                },
-            }
-        }
-        p.op_cursor = cur_op
-        p.byte_cursor = cur_at
-        if switched {
-            break
-        }
-        if cur_at != list.len(raw) {
-            stop_kind = ChunkFault(format.disk_fault(file, cur_at, Malformed))
-            break
-        }
-        accept_raw_commit(mut p, frame)
-        frame = match next_raw_commit(
-            file,
-            context,
-            chunk,
-            chunk_base,
-            file_size,
-            durable_end,
-            stop,
-            verify_checksum,
-            mut binding,
-            mut zstd,
-            active_br,
-            txn_limit,
-            mut p,
-        ) {
-            Ok(next) => next,
-            Error(take reason) => {
-                stop_kind = take reason
-                break
             },
         }
-        if option.is_some(frame.streams) {
-            break
-        }
+        cur = child_hi
     }
     Ok(())
 }
 
+fn visit_table_overlay_row(
+    coll: TableOverlayCollection,
+    slot: u64,
+    visit: scoped fn(page_layout.SourceEdit) -> Result[(), page_layout.Error],
+) -> Result[(), page_layout.Error] {
+    let row = view coll.merged[slot]
+    let op = view coll.ops[int.widen(row.op_idx)]
+    let k_lo: u64 = int.widen(op.key_lo)
+    let value: Option[(View[Bytes], Option[View[Arc[Bytes]]])] = if op.is_put {
+        let v_lo: u64 = int.widen(op.val_lo)
+        Some((list.slice(coll.val_arena, v_lo, v_lo + int.widen(op.val_len)), None))
+    } else {
+        None
+    }
+    visit(page_layout.SourceEdit(
+        key: list.slice(coll.key_arena, k_lo, k_lo + int.widen(op.key_len)),
+        value: value,
+        prior: Some(row.base_prior),
+    ))
+}
+
+fn clear_table_collection(mut coll: TableOverlayCollection) {
+    list.clear(mut coll.key_arena)
+    list.clear(mut coll.val_arena)
+    list.clear(mut coll.ops)
+    list.clear(mut coll.merged)
+    coll.sorted_prefix = 0
+    coll.prepared = false
+    coll.warmed = 0
+    coll.applied = false
+    coll.bytes = 0
+}
+
+fn rollback_table_flush(
+    mut tables: TableOverlay,
+    mut collections: pages.PageTree,
+    mut next_node: u64,
+) {
+    if let Some(take saved_root) = replace(mut tables.rollback_root, None) {
+        collections.root = take saved_root
+        next_node = tables.rollback_next_node
+    }
+}
+
+fn flush_table_overlay(
+    file: String,
+    mut tables: TableOverlay,
+    mut collections: pages.PageTree,
+    mut next_node: u64,
+    collect_missed: bool,
+    mut missed_ptrs: List[page_layout.PagePtr],
+    load: scoped[view] fn(page_layout.PagePtr) -> Result[Arc[page_layout.Page], page_layout.Error],
+) -> TableFlushResult {
+    let coll_count = list.len(tables.collections)
+    for i in 0 .. coll_count {
+        if list.is_empty(tables.collections[i].ops) || tables.collections[i].applied {
+            continue
+        }
+        if !prepare_table_collection(
+            mut tables.collections[i],
+            mut tables.sort_src,
+            mut tables.sort_dst,
+        ) {
+            rollback_table_flush(mut tables, mut collections, mut next_node)
+            return TableFlushRewind
+        }
+    }
+    release_table_scratch(mut tables)
+    let mut sep: Bytes = list.new()
+    for i in 0 .. coll_count {
+        if list.is_empty(tables.collections[i].ops) || tables.collections[i].applied {
+            continue
+        }
+        let batch_len = list.len(tables.collections[i].merged)
+        if tables.collections[i].warmed >= batch_len {
+            continue
+        }
+        let cid_key = match catalog.prefix(tables.collections[i].cid) {
+            Ok(take k) => take k,
+            Error(take problem) => return TableFlushFault(take problem),
+        }
+        let Some((edge, _)) = page_layout.collection_slot(collections.root, cid_key) else {
+            rollback_table_flush(mut tables, mut collections, mut next_node)
+            return TableFlushRewind
+        }
+        let coll_root = match edge {
+            HotPage(page) => arc.share(page),
+            ColdPage(ptr) => {
+                match load(ptr) {
+                    Ok(take opened) => {
+                        let oimg = page_layout.image_of(opened)
+                        if page_layout.key_domain(oimg) != Collection
+                            || page_layout.stamp(oimg) != ptr.stamp {
+                            return TableFlushFault(format.disk_fault(file, 0, Malformed))
+                        }
+                        take opened
+                    },
+                    Error(problem) => {
+                        if collect_missed {
+                            list.push(mut missed_ptrs, ptr)
+                            continue
+                        }
+                        if let MalformedPage = problem {
+                            return TableFlushFault(format.disk_fault(file, 0, Malformed))
+                        }
+                        return TableFlushFault(pages.page_error(problem))
+                    },
+                }
+            },
+        }
+        let mut warmed = tables.collections[i].warmed
+        let warm = warm_batch_pages(
+            coll_root,
+            tables.collections[i],
+            0,
+            batch_len,
+            mut warmed,
+            mut sep,
+            collect_missed,
+            mut missed_ptrs,
+            load,
+        )
+        tables.collections[i].warmed = warmed
+        if let Error(problem) = warm {
+            if let MalformedPage = problem {
+                return TableFlushFault(format.disk_fault(file, 0, Malformed))
+            }
+            return TableFlushFault(pages.page_error(problem))
+        }
+    }
+    if !list.is_empty(missed_ptrs) {
+        return TableFlushFault(format.disk_fault(file, 0, Malformed))
+    }
+    if option.is_none(tables.rollback_root) {
+        tables.rollback_root = Some(arc.share(collections.root))
+        tables.rollback_next_node = next_node
+    }
+    let load_failed = cell.new(false)
+    let tracked_load = scoped fn(
+        ptr: page_layout.PagePtr,
+    ) -> Result[Arc[page_layout.Page], page_layout.Error] {
+        let res = load(ptr)
+        if result.is_err(res) {
+            cell.set(load_failed, true)
+        }
+        res
+    }
+    for i in 0 .. coll_count {
+        if list.is_empty(tables.collections[i].ops) || tables.collections[i].applied {
+            continue
+        }
+        let batch_len = list.len(tables.collections[i].merged)
+        if batch_len == 0 {
+            tables.bytes -= tables.collections[i].bytes
+            clear_table_collection(mut tables.collections[i])
+            tables.collections[i].applied = true
+            continue
+        }
+        let cid_key = match catalog.prefix(tables.collections[i].cid) {
+            Ok(take k) => take k,
+            Error(take problem) => return TableFlushFault(take problem),
+        }
+        let mut stamp = match catalog.stamp_after(next_node) {
+            Ok(s) => s,
+            Error(take problem) => return TableFlushFault(take problem),
+        }
+        cell.set(load_failed, false)
+        let applied = pages.apply_collection_batch_resolved(
+            mut collections,
+            cid_key,
+            tables.collections[i],
+            visit_table_overlay_row,
+            0,
+            batch_len,
+            0,
+            mut stamp,
+            tracked_load,
+        )
+        match applied {
+            Ok(()) => {
+                next_node = order.max(next_node, stamp - 1)
+                tables.bytes -= tables.collections[i].bytes
+                clear_table_collection(mut tables.collections[i])
+                tables.collections[i].applied = true
+            },
+            Error(problem) => {
+                if let MalformedPage = problem {
+                    if !cell.get(load_failed) {
+                        rollback_table_flush(mut tables, mut collections, mut next_node)
+                        return TableFlushRewind
+                    }
+                    return TableFlushFault(format.disk_fault(file, 0, Malformed))
+                }
+                return TableFlushFault(pages.page_error(problem))
+            },
+        }
+    }
+    for i in 0 .. coll_count {
+        tables.collections[i].applied = false
+    }
+    tables.rollback_root = None
+    tables.rollback_next_node = 0
+    tables.bytes = 0
+    tables.op_count = 0
+    tables.flushing = false
+    tables.base = None
+    TableFlushOk
+}
+
 /// Applies the complete COMMIT frames resident in `chunk` inside one
-/// `disk_allocation` isolate. Data rows reach the collections tree at once.
-/// Queue window edits stay in `overlay_slot`, which spans chunks, and reach the
-/// streams tree through flush_raw_windows. Until then the streams tree is
-/// behind the accepted frames. `op_cursor` and `byte_cursor` count data ops only.
+/// `disk_allocation` isolate. Plain Table/Index data rows and queue window
+/// edits are coalesced in `overlay_slot` across chunks and flushed in sorted
+/// batch order through `flush_raw_overlay`. Until flushed, the trees are behind
+/// the accepted frames. `op_cursor` and `byte_cursor` count data ops only.
 pkg fn journal_apply_raw_chunk_over(
     file: String,
     context: format.DiskContext,
@@ -479,8 +1555,60 @@ pkg fn journal_apply_raw_chunk_over(
             let mut p = cell.get(progress_cell)
             let mut stop_kind = ChunkDone
             let is_coll_map = pages.tree_domain(owned_roots.collections) == CollectionMap
-            let inline = owned_roots.collections.inline
-            while p.at < stop limit stop {
+            let mut cached_cid = 0u32
+            let mut cached_coll_slot = 0u64
+            let mut cached_cid_valid = false
+            let mut ready = true
+            if overlay.tables.rewound_until != 0 {
+                if p.at < overlay.tables.rewound_until {
+                    stop_kind = NeedFallback
+                    ready = false
+                } else {
+                    overlay.tables.rewound_until = 0
+                }
+            }
+            if ready && overlay.tables.flushing {
+                let mut no_missed: List[page_layout.PagePtr] = list.new()
+                match flush_table_overlay(
+                    file,
+                    mut overlay.tables,
+                    mut owned_roots.collections,
+                    mut p.next_node,
+                    false,
+                    mut no_missed,
+                    load,
+                ) {
+                    TableFlushOk => {
+                        if overlay_changed(overlay) {
+                            if let Error(
+                                take problem,
+                            ) = flush_window_overlay(
+                                mut overlay,
+                                mut owned_roots.streams,
+                                mut p.next_node,
+                            ) {
+                                stop_kind = ChunkFault(take problem)
+                                ready = false
+                            }
+                        }
+                    },
+                    TableFlushRewind => {
+                        let failed_at = p.at
+                        if let Some(base) = overlay.tables.base {
+                            p = base
+                        }
+                        overlay = window_overlay()
+                        overlay.tables.rewound_until = failed_at
+                        stop_kind = NeedFallback
+                        ready = false
+                    },
+                    TableFlushFault(take problem) => {
+                        stop_kind = ChunkFault(take problem)
+                        ready = false
+                    },
+                }
+            }
+            while ready && p.at < stop limit stop {
                 let frame = match next_raw_commit(
                     file,
                     context,
@@ -506,89 +1634,208 @@ pkg fn journal_apply_raw_chunk_over(
                     ChunkSlice(lo, hi) => list.slice(chunk, lo, hi),
                     ChunkZstd => list.slice(zstd.out, 0, list.len(zstd.out)),
                 }
-                let plain_target_cid = if is_coll_map && option.is_none(frame.streams) {
-                    raw_table_target(owned_roots.collections, raw, frame.start)
-                } else {
-                    None
-                }
-                // Fast run: hold the active Table collection's root open across all
-                // consecutive commits/ops targeting the same collection in this chunk!
-                if let Some(target_cid) = plain_target_cid {
-                    let cid_key = match catalog.prefix(target_cid) {
-                        Ok(take k) => take k,
-                        Error(take problem) => {
-                            stop_kind = ChunkFault(take problem)
-                            break
-                        },
-                    }
-                    let mut next_stamp = match catalog.stamp_after(p.next_node) {
-                        Ok(s) => s,
-                        Error(take problem) => {
-                            stop_kind = ChunkFault(take problem)
-                            break
-                        },
-                    }
-                    let edited = page_layout.edit_collection_resolved(
-                        mut owned_roots.collections.root,
-                        cid_key,
-                        0,
-                        mut next_stamp,
-                        scoped fn(
-                            mut coll_root: Arc[page_layout.Page],
-                            mut stamps: u64,
-                        ) -> Result[(), page_layout.Error] {
-                            apply_raw_table_run(
-                                file,
-                                context,
-                                chunk,
-                                chunk_base,
-                                file_size,
-                                durable_end,
-                                stop,
-                                verify_checksum,
-                                mut binding,
-                                mut zstd,
-                                frame,
-                                active_br,
-                                txn_limit,
-                                value_limit,
-                                inline,
-                                target_cid,
-                                mut coll_root,
-                                mut stamps,
-                                mut p,
-                                mut stop_kind,
-                                load,
-                            )
-                        },
-                        load,
-                    )
-                    p.next_node = order.max(p.next_node, next_stamp - 1)
-                    match edited {
-                        Ok(()) => {
-                            match view stop_kind {
-                                ChunkDone => {
-                                    if p.at >= stop
-                                        || p.at < chunk_base
-                                        || p.at - chunk_base + 16 > chunk_len {
-                                        break
+                if is_coll_map && p.op_cursor == 0 {
+                    if option.is_none(frame.streams) && frame.data_count != 0 {
+                        match draft_accept_data_only_frame(
+                            file,
+                            raw,
+                            frame.start,
+                            frame.data_end,
+                            frame.data_count,
+                            value_limit,
+                            owned_roots.collections.root,
+                            p,
+                            mut overlay.tables,
+                            mut cached_cid,
+                            mut cached_coll_slot,
+                            mut cached_cid_valid,
+                        ) {
+                            DataOnlyOk => {
+                                accept_raw_commit(mut p, frame)
+                                if overlay.tables.bytes >= TABLE_OVERLAY_FLUSH_BYTES
+                                    || overlay.tables.op_count >= TABLE_OVERLAY_FLUSH_OPS {
+                                    cached_cid_valid = false
+                                    match try_compact_table_overlay(mut overlay.tables) {
+                                        Compacted => (),
+                                        CompactRewind => {
+                                            let failed_at = p.at
+                                            if let Some(base) = overlay.tables.base {
+                                                p = base
+                                            }
+                                            overlay = window_overlay()
+                                            overlay.tables.rewound_until = failed_at
+                                            stop_kind = NeedFallback
+                                            break
+                                        },
+                                        NeedFlush => {
+                                            overlay.tables.flushing = true
+                                            let mut no_missed: List[
+                                                page_layout.PagePtr,
+                                            ] = list.new()
+                                            match flush_table_overlay(
+                                                file,
+                                                mut overlay.tables,
+                                                mut owned_roots.collections,
+                                                mut p.next_node,
+                                                false,
+                                                mut no_missed,
+                                                load,
+                                            ) {
+                                                TableFlushOk => {
+                                                    if overlay_changed(overlay) {
+                                                        if let Error(
+                                                            take problem,
+                                                        ) = flush_window_overlay(
+                                                            mut overlay,
+                                                            mut owned_roots.streams,
+                                                            mut p.next_node,
+                                                        ) {
+                                                            stop_kind = ChunkFault(take problem)
+                                                            break
+                                                        }
+                                                    }
+                                                },
+                                                TableFlushRewind => {
+                                                    let failed_at = p.at
+                                                    if let Some(base) = overlay.tables.base {
+                                                        p = base
+                                                    }
+                                                    overlay = window_overlay()
+                                                    overlay.tables.rewound_until = failed_at
+                                                    stop_kind = NeedFallback
+                                                    break
+                                                },
+                                                TableFlushFault(take problem) => {
+                                                    stop_kind = ChunkFault(take problem)
+                                                    break
+                                                },
+                                            }
+                                        },
                                     }
-                                    continue
-                                },
-                                NeedFallback => break,
-                                ChunkFault(_) => break,
+                                }
+                                continue
+                            },
+                            DataOnlyMultiColl => (),
+                            DataOnlyFallback => {
+                                stop_kind = NeedFallback
+                                break
+                            },
+                            DataOnlyFault(take problem) => {
+                                stop_kind = ChunkFault(take problem)
+                                break
+                            },
+                        }
+                    }
+                    let data_draft = draft_table_frame(
+                        file,
+                        raw,
+                        frame.start,
+                        frame.data_end,
+                        frame.data_count,
+                        value_limit,
+                        owned_roots.collections.root,
+                        mut overlay.tables,
+                        mut cached_cid,
+                        mut cached_coll_slot,
+                        mut cached_cid_valid,
+                    )
+                    match take data_draft {
+                        TableDraftOk => {
+                            if let Some((count, start)) = frame.streams {
+                                if !draft_window_frame(
+                                    file,
+                                    raw,
+                                    start,
+                                    count,
+                                    owned_roots.streams,
+                                    mut overlay,
+                                ) {
+                                    stop_kind = NeedFallback
+                                    break
+                                }
                             }
+                            if option.is_none(overlay.tables.base) {
+                                overlay.tables.base = Some(p)
+                            }
+                            accept_table_frame(raw, mut overlay.tables)
+                            if option.is_some(frame.streams) {
+                                accept_window_frame(raw, mut overlay)
+                            }
+                            accept_raw_commit(mut p, frame)
+                            if overlay.tables.bytes >= TABLE_OVERLAY_FLUSH_BYTES
+                                || overlay.tables.op_count >= TABLE_OVERLAY_FLUSH_OPS {
+                                cached_cid_valid = false
+                                match try_compact_table_overlay(mut overlay.tables) {
+                                    Compacted => (),
+                                    CompactRewind => {
+                                        let failed_at = p.at
+                                        if let Some(base) = overlay.tables.base {
+                                            p = base
+                                        }
+                                        overlay = window_overlay()
+                                        overlay.tables.rewound_until = failed_at
+                                        stop_kind = NeedFallback
+                                        break
+                                    },
+                                    NeedFlush => {
+                                        overlay.tables.flushing = true
+                                        let mut no_missed: List[page_layout.PagePtr] = list.new()
+                                        match flush_table_overlay(
+                                            file,
+                                            mut overlay.tables,
+                                            mut owned_roots.collections,
+                                            mut p.next_node,
+                                            false,
+                                            mut no_missed,
+                                            load,
+                                        ) {
+                                            TableFlushOk => {
+                                                if overlay_changed(overlay) {
+                                                    if let Error(
+                                                        take problem,
+                                                    ) = flush_window_overlay(
+                                                        mut overlay,
+                                                        mut owned_roots.streams,
+                                                        mut p.next_node,
+                                                    ) {
+                                                        stop_kind = ChunkFault(take problem)
+                                                        break
+                                                    }
+                                                }
+                                            },
+                                            TableFlushRewind => {
+                                                let failed_at = p.at
+                                                if let Some(base) = overlay.tables.base {
+                                                    p = base
+                                                }
+                                                overlay = window_overlay()
+                                                overlay.tables.rewound_until = failed_at
+                                                stop_kind = NeedFallback
+                                                break
+                                            },
+                                            TableFlushFault(take problem) => {
+                                                stop_kind = ChunkFault(take problem)
+                                                break
+                                            },
+                                        }
+                                    },
+                                }
+                            }
+                            continue
                         },
-                        Error(problem) => {
-                            if let MalformedPage = problem {
-                                stop_kind = ChunkFault(format.disk_fault(file, 0, Malformed))
-                                break
-                            } else {
-                                stop_kind = ChunkFault(pages.page_error(problem))
-                                break
-                            }
+                        TableDraftFallback => {
+                            stop_kind = NeedFallback
+                            break
+                        },
+                        TableDraftFault(take problem) => {
+                            stop_kind = ChunkFault(take problem)
+                            break
                         },
                     }
+                }
+                if is_coll_map {
+                    stop_kind = NeedFallback
+                    break
                 }
                 if let Some((count, start)) = frame.streams {
                     if !draft_window_frame(
@@ -663,41 +1910,120 @@ pkg fn journal_apply_raw_chunk_over(
     applied
 }
 
-/// Writes the queue windows held in `overlay_slot` to the first tip's streams tree.
-pkg fn flush_raw_windows(
+/// Writes the buffered table rows and queue windows held in `overlay_slot`
+/// to the first tip's trees. When `missed_slot` is provided, cold-page misses
+/// discovered during page warming are batched into `missed_slot` so the caller
+/// can load all missing pages in one pass before retrying.
+pkg fn flush_raw_overlay_collecting(
+    file: String,
     mut replay: pager.JournalReplay,
     roots_slot: core.Cell[Option[pages.Roots]],
     overlay_slot: core.Cell[Option[WindowOverlay]],
-) -> Result[(), store.Error] {
+    collect: bool,
+    missed_slot: core.Cell[Option[List[page_layout.PagePtr]]],
+    load: scoped[view] fn(page_layout.PagePtr) -> Result[Arc[page_layout.Page], page_layout.Error],
+) -> Result[RawOverlayFlush, store.Error] {
     let Some(take pending) = cell.replace(overlay_slot, None) else {
-        return Ok(())
+        return Ok(OverlayFlushed)
     }
     if !overlay_changed(pending) {
-        return Ok(())
+        if pending.tables.rewound_until != 0 {
+            let _ = cell.replace(overlay_slot, Some(take pending))
+        }
+        return Ok(OverlayFlushed)
     }
     let _ = cell.replace(overlay_slot, Some(take pending))
     let taken = replace(mut replay.state.tips[0].roots, pages.empty_roots())
     let _ = cell.replace(roots_slot, Some(take taken))
     let stamps = cell.new(replay.next_node)
     let flushed = manifest.disk_allocation(
-        scoped fn() -> Result[(), store.Error] {
+        scoped fn() -> Result[RawOverlayFlush, store.Error] {
             let mut roots = option.unwrap(cell.replace(roots_slot, None))
             let mut overlay = option.unwrap(cell.replace(overlay_slot, None))
             let mut next_node = cell.get(stamps)
+            let mut missed_ptrs: List[page_layout.PagePtr] = list.new()
+            if table_overlay_changed(overlay.tables) {
+                match flush_table_overlay(
+                    file,
+                    mut overlay.tables,
+                    mut roots.collections,
+                    mut next_node,
+                    collect,
+                    mut missed_ptrs,
+                    load,
+                ) {
+                    TableFlushOk => (),
+                    TableFlushRewind => {
+                        let base = option.unwrap(overlay.tables.base)
+                        let _ = cell.replace(roots_slot, Some(take roots))
+                        return Ok(OverlayRewound(base))
+                    },
+                    TableFlushFault(take problem) => {
+                        let _ = cell.replace(roots_slot, Some(take roots))
+                        let _ = cell.replace(overlay_slot, Some(take overlay))
+                        if collect && !list.is_empty(missed_ptrs) {
+                            let _ = cell.replace(missed_slot, Some(take missed_ptrs))
+                        }
+                        cell.set(stamps, next_node)
+                        return Error(take problem)
+                    },
+                }
+            }
             let done = flush_window_overlay(mut overlay, mut roots.streams, mut next_node)
             let _ = cell.replace(roots_slot, Some(take roots))
             cell.set(stamps, next_node)
-            done
+            match done {
+                Ok(()) => Ok(OverlayFlushed),
+                Error(take problem) => Error(take problem),
+            }
         },
     )
     if let Some(take restored) = cell.replace(roots_slot, None) {
         replay.state.tips[0].roots = take restored
     }
+    if let Ok(OverlayRewound(base)) = flushed {
+        replay.next_node = base.next_node
+        replay.state.tips[0].head = base.head
+        replay.state.tips[0].at = base.wall
+        return Ok(OverlayRewound(base))
+    }
     replay.next_node = cell.get(stamps)
     flushed
 }
 
-/// journal_apply_raw_chunk_over for one chunk, with its windows flushed.
+/// Writes the buffered table rows and queue windows held in `overlay_slot`
+/// to the first tip's trees. On a cold-page miss during table flush, preserves
+/// the remaining unflushed collections and windows in `overlay_slot` for retry.
+pkg fn flush_raw_overlay(
+    file: String,
+    mut replay: pager.JournalReplay,
+    roots_slot: core.Cell[Option[pages.Roots]],
+    overlay_slot: core.Cell[Option[WindowOverlay]],
+    load: scoped[view] fn(page_layout.PagePtr) -> Result[Arc[page_layout.Page], page_layout.Error],
+) -> Result[RawOverlayFlush, store.Error] {
+    let unused_missed: core.Cell[Option[List[page_layout.PagePtr]]] = cell.new(None)
+    flush_raw_overlay_collecting(
+        file,
+        mut replay,
+        roots_slot,
+        overlay_slot,
+        false,
+        unused_missed,
+        load,
+    )
+}
+
+/// Writes the buffered table rows and queue windows held in `overlay_slot` to
+/// the first tip's trees when every page is resident.
+pkg fn flush_raw_windows(
+    mut replay: pager.JournalReplay,
+    roots_slot: core.Cell[Option[pages.Roots]],
+    overlay_slot: core.Cell[Option[WindowOverlay]],
+) -> Result[RawOverlayFlush, store.Error] {
+    flush_raw_overlay("", mut replay, roots_slot, overlay_slot, resident_replay_load)
+}
+
+/// journal_apply_raw_chunk_over for one chunk, with its tables and windows flushed.
 pkg fn journal_apply_raw_chunk_in_place(
     file: String,
     context: format.DiskContext,
@@ -741,7 +2067,16 @@ pkg fn journal_apply_raw_chunk_in_place(
         zstd_slot,
         overlay_slot,
         load,
-    )
-    flush_raw_windows(mut replay, roots_slot, overlay_slot)?
-    applied
+    )?
+    if let OverlayRewound(
+        base,
+    ) = flush_raw_overlay(file, mut replay, roots_slot, overlay_slot, load)? {
+        at = base.at
+        accepted = base.accepted
+        frames = base.frames
+        op_cursor = base.op_cursor
+        byte_cursor = base.byte_cursor
+        return Ok(NeedFallback)
+    }
+    Ok(take applied)
 }

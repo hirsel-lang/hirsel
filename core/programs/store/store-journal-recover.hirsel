@@ -994,6 +994,60 @@ fn end_at_torn_tail(
     Error(take problem)
 }
 
+fn flush_raw_overlays(
+    path: String,
+    mut state: RecoverAcc,
+) -> Result[txn.RawOverlayFlush, Error] waits {
+    let missed_batch: core.Cell[Option[List[page_layout.PagePtr]]] = cell.new(None)
+    let collect = option.is_some(state.source)
+    loop forever {
+        let loaded_pages = view state.loaded_pages
+        let missed = view state.missed
+        let flushed = txn.flush_raw_overlay_collecting(
+            path,
+            mut state.replay,
+            state.roots_slot,
+            state.overlay_slot,
+            collect,
+            missed_batch,
+            scoped fn(
+                ptr: page_layout.PagePtr,
+            ) -> Result[Arc[page_layout.Page], page_layout.Error] {
+                lazy_resolve_page(loaded_pages, missed, ptr)
+            },
+        )
+        match take flushed {
+            Ok(outcome) => return Ok(outcome),
+            Error(take problem) => {
+                if let Some(mut ptrs) = cell.replace(missed_batch, None) {
+                    let _ = cell.replace(state.missed, None)
+                    if let Some(mut source) = state.source {
+                        if list.len(ptrs) > 1 {
+                            list.sort(
+                                mut ptrs,
+                                scoped fn(a: page_layout.PagePtr, b: page_layout.PagePtr) -> Order {
+                                    if a.pack != b.pack {
+                                        return order.compare(a.pack, b.pack)
+                                    }
+                                    order.compare(a.offset, b.offset)
+                                },
+                            )
+                        }
+                        for ptr in ptrs {
+                            let _ = lazy_load_page_cached(mut source, mut state.loaded_pages, ptr)?
+                        }
+                        continue
+                    }
+                    return Error(take problem)
+                }
+                if !load_missed_page(mut state)? {
+                    return Error(take problem)
+                }
+            },
+        }
+    }
+}
+
 // A single pass also verifies each frame and collects the introduced direct
 // blobs. Otherwise the prefix selection has already done both.
 fn recover_directory_segment(
@@ -1032,139 +1086,163 @@ fn recover_directory_segment(
     let mut accepted = 0u64
     let mut op_cursor = 0u64
     let mut byte_cursor = 0u64
-    while at < stop limit stop {
-        if !state.replay.immutable {
-            let has_chunk = match format.journal_input_contiguous(mut input, path, at, 16) {
-                Ok(pos) => option.is_some(pos),
-                Error(take problem) => {
-                    end_at_torn_tail(take problem, final_item, at, durable_end)?
-                    break
-                },
-            }
-            if has_chunk {
-                let loaded_pages = view state.loaded_pages
-                let missed = view state.missed
-                let chunk_stop = txn.journal_apply_raw_chunk_over(
-                    path,
-                    header.context,
-                    format.journal_input_chunk(input),
-                    format.journal_input_base(input),
-                    file_size,
-                    durable_end,
-                    stop,
-                    single_pass,
-                    true,
-                    mut state.replay,
-                    mut at,
-                    mut accepted,
-                    mut state.frames,
-                    mut op_cursor,
-                    mut byte_cursor,
-                    state.roots_slot,
-                    state.binding_slot,
-                    state.zstd_slot,
-                    state.overlay_slot,
-                    scoped fn(
-                        ptr: page_layout.PagePtr,
-                    ) -> Result[Arc[page_layout.Page], page_layout.Error] {
-                        lazy_resolve_page(loaded_pages, missed, ptr)
+    let mut raw_fast = true
+    for _ in 0u64 .. 2u64 {
+        while at < stop limit stop {
+            if raw_fast && !state.replay.immutable {
+                let has_chunk = match format.journal_input_contiguous(mut input, path, at, 16) {
+                    Ok(pos) => option.is_some(pos),
+                    Error(take problem) => {
+                        end_at_torn_tail(take problem, final_item, at, durable_end)?
+                        break
                     },
-                )?
-                match take chunk_stop {
-                    ChunkDone => {
-                        if at >= stop {
-                            break
-                        }
-                        let refill = next_chunk_width(input, path, at, file_size)
-                        let width = match take refill {
-                            Ok(found) => found,
-                            Error(take problem) => {
-                                end_at_torn_tail(take problem, final_item, at, durable_end)?
-                                break
-                            },
-                        }
-                        if let Some(need) = width {
-                            if let Error(
-                                take problem,
-                            ) = format.journal_input_contiguous(mut input, path, at, need) {
-                                end_at_torn_tail(take problem, final_item, at, durable_end)?
+                }
+                if has_chunk {
+                    let before_at = at
+                    let loaded_pages = view state.loaded_pages
+                    let missed = view state.missed
+                    let chunk_stop = txn.journal_apply_raw_chunk_over(
+                        path,
+                        header.context,
+                        format.journal_input_chunk(input),
+                        format.journal_input_base(input),
+                        file_size,
+                        durable_end,
+                        stop,
+                        single_pass,
+                        true,
+                        mut state.replay,
+                        mut at,
+                        mut accepted,
+                        mut state.frames,
+                        mut op_cursor,
+                        mut byte_cursor,
+                        state.roots_slot,
+                        state.binding_slot,
+                        state.zstd_slot,
+                        state.overlay_slot,
+                        scoped fn(
+                            ptr: page_layout.PagePtr,
+                        ) -> Result[Arc[page_layout.Page], page_layout.Error] {
+                            lazy_resolve_page(loaded_pages, missed, ptr)
+                        },
+                    )?
+                    if at < before_at {
+                        raw_fast = false
+                    }
+                    match take chunk_stop {
+                        ChunkDone => {
+                            if at >= stop {
                                 break
                             }
-                            continue
-                        }
-                    },
-                    NeedFallback => (),
-                    // Without a missed page the decoded path meets the same
-                    // fault and tells a torn tail from damage.
-                    ChunkFault(_) => {
-                        if load_missed_page(mut state)? {
-                            continue
-                        }
-                    },
+                            let refill = next_chunk_width(input, path, at, file_size)
+                            let width = match take refill {
+                                Ok(found) => found,
+                                Error(take problem) => {
+                                    end_at_torn_tail(take problem, final_item, at, durable_end)?
+                                    break
+                                },
+                            }
+                            if let Some(need) = width {
+                                if let Error(
+                                    take problem,
+                                ) = format.journal_input_contiguous(mut input, path, at, need) {
+                                    end_at_torn_tail(take problem, final_item, at, durable_end)?
+                                    break
+                                }
+                                continue
+                            }
+                        },
+                        NeedFallback => (),
+                        // Without a missed page the decoded path meets the same
+                        // fault and tells a torn tail from damage.
+                        ChunkFault(_) => {
+                            if load_missed_page(mut state)? {
+                                continue
+                            }
+                        },
+                    }
                 }
             }
-        }
-        txn.flush_raw_windows(mut state.replay, state.roots_slot, state.overlay_slot)?
-        let mut frame_end = at
-        let mut consumer_err: Option[Error] = None
-        let mut resume_op = op_cursor
-        let mut zstd = match cell.replace(state.zstd_slot, None) {
-            Some(take z) => take z,
-            None => manifest.journal_zstd_scratch(),
-        }
-        let step = manifest.journal_with_frame_zstd(
-            mut input,
-            path,
-            header.context,
-            at,
-            single_pass && op_cursor == 0,
-            mut zstd,
-            scoped fn(
-                kind: u16,
-                end: u64,
-                has_payload: bool,
-                raw: Bytes,
-            ) -> Result[(), Error] waits {
-                if at < durable_end && end > durable_end {
-                    return Error(format.disk_fault(path, at, Truncated))
-                }
-                if has_payload {
-                    if let Error(
-                        take problem,
-                    ) = recover_directory_event(
-                        d,
-                        id,
-                        path,
-                        kind,
-                        raw,
-                        single_pass,
-                        mut state,
-                        mut introduced,
-                        mut resume_op,
-                    ) {
-                        consumer_err = Some(take problem)
-                        return Ok(())
+            if let OverlayRewound(base) = flush_raw_overlays(path, mut state)? {
+                at = base.at
+                accepted = base.accepted
+                state.frames = base.frames
+                op_cursor = base.op_cursor
+                byte_cursor = base.byte_cursor
+                raw_fast = false
+            }
+            let mut frame_end = at
+            let mut consumer_err: Option[Error] = None
+            let mut resume_op = op_cursor
+            let mut zstd = match cell.replace(state.zstd_slot, None) {
+                Some(take z) => take z,
+                None => manifest.journal_zstd_scratch(),
+            }
+            let step = manifest.journal_with_frame_zstd(
+                mut input,
+                path,
+                header.context,
+                at,
+                single_pass && op_cursor == 0,
+                mut zstd,
+                scoped fn(
+                    kind: u16,
+                    end: u64,
+                    has_payload: bool,
+                    raw: Bytes,
+                ) -> Result[(), Error] waits {
+                    if at < durable_end && end > durable_end {
+                        return Error(format.disk_fault(path, at, Truncated))
                     }
-                    accepted += end - at
-                }
-                frame_end = end
-                Ok(())
+                    if has_payload {
+                        if let Error(
+                            take problem,
+                        ) = recover_directory_event(
+                            d,
+                            id,
+                            path,
+                            kind,
+                            raw,
+                            single_pass,
+                            mut state,
+                            mut introduced,
+                            mut resume_op,
+                        ) {
+                            consumer_err = Some(take problem)
+                            return Ok(())
+                        }
+                        accepted += end - at
+                    }
+                    frame_end = end
+                    Ok(())
+                },
+            )
+            let _ = cell.replace(state.zstd_slot, Some(take zstd))
+            if let Error(take problem) = take step {
+                end_at_torn_tail(take problem, final_item, at, durable_end)?
+                break
+            }
+            // A frame that decodes but does not apply is never a torn tail.
+            if let Some(take problem) = take consumer_err {
+                return Error(take problem)
+            }
+            at = frame_end
+            op_cursor = 0u64
+            byte_cursor = 0u64
+        }
+        match flush_raw_overlays(path, mut state)? {
+            OverlayFlushed => break,
+            OverlayRewound(base) => {
+                at = base.at
+                accepted = base.accepted
+                state.frames = base.frames
+                op_cursor = base.op_cursor
+                byte_cursor = base.byte_cursor
+                raw_fast = false
             },
-        )
-        let _ = cell.replace(state.zstd_slot, Some(take zstd))
-        if let Error(take problem) = take step {
-            end_at_torn_tail(take problem, final_item, at, durable_end)?
-            break
         }
-        // A frame that decodes but does not apply is never a torn tail.
-        if let Some(take problem) = take consumer_err {
-            return Error(take problem)
-        }
-        at = frame_end
-        op_cursor = 0u64
-        byte_cursor = 0u64
     }
-    txn.flush_raw_windows(mut state.replay, state.roots_slot, state.overlay_slot)?
     Ok((at, accepted))
 }
 
