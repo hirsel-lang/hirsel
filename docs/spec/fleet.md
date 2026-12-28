@@ -3088,6 +3088,8 @@ signature domain. Fleet verifies the signer and current designation, records the
 receipt and independently GETs the exact terminal head after the sweep. The
 settlement commit checks that the verified designation is still current. A 404,
 malformed head, wrong binding or ambiguous read leaves the removal pending.
+So does a head recorded under other bucket coordinates than the controller's, and the
+controller reports that as a failed erase.
 After restart Fleet can repeat the read. A directory completion cannot settle
 a Bucket job.
 
