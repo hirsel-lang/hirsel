@@ -861,6 +861,78 @@ fn closure_name(m: source.syntax.Module, c: check.Checked, k: u64) -> String {
     take suffix
 }
 
+type CensusJob {
+    k: u64,
+    sym: member.Symbol,
+    cs: u64,
+    frame: u64,
+}
+
+fn put_par_u64(mut out: Bytes, v: u64) {
+    ir.put_word_le(mut out, v)
+}
+
+fn get_par_u64(buf: Bytes, mut at: u64) -> u64 {
+    let v = ir.word_le::[u64](buf, at)
+    at += 8
+    v
+}
+
+fn put_par_str(mut out: Bytes, s: String) {
+    put_par_u64(mut out, string.byte_len(s))
+    ir.put_bytes(mut out, string.as_bytes(s))
+}
+
+fn get_par_str(buf: Bytes, mut at: u64) -> String {
+    let len = get_par_u64(buf, mut at)
+    let raw = clone(ir.slice_list(buf, at, at + len))
+    at += len
+    match string.from_utf8(take raw) {
+        Ok(take s) => take s,
+        Error(_) => ir.empty_text(),
+    }
+}
+
+fn census_row(
+    m: source.syntax.Module,
+    c: check.Checked,
+    s: native.Session,
+    link: layout.Link,
+    image: Bytes,
+    placed: Option[u64],
+    runtime: List[String],
+    sources: Map[lower.ForwardSite, evidence.ForwardSource],
+    job: CensusJob,
+    mut sel_scratch: direct.SelectionScratch,
+) -> Result[(String, u64, String), String] {
+    let mem = view link.members[job.k]
+    let name = census_name(m, c, s, runtime, job.sym)
+    let mut moves = ir.empty_text()
+    if let member.Function(id) = job.sym {
+        if let Some(base) = placed {
+            if let Some(slot) = ir.map_get(s.inputs.index, id) {
+                let sec = mem.sections[job.cs]
+                let b = native.input_body(s.inputs.rows[slot])
+                moves = evidence.fast_traffic_json(
+                    b,
+                    mem,
+                    image,
+                    base + link.starts[job.k] + sec.start,
+                    sec.len,
+                    body_names(m, c, clone(name), mem),
+                    mut sel_scratch,
+                )?
+            }
+        }
+        if let Some(report) = view s.inputs.forwarding {
+            if let Some(rows) = map.get(report.rows, id) {
+                evidence.fast_push_forwarding_json(mut moves, rows, sources)
+            }
+        }
+    }
+    Ok((take name, job.frame, take moves))
+}
+
 /// The fixed frame each linked function reserves below its saved frame pointer,
 /// largest first and then by name: a selected function's planned frame, which the
 /// The plan check proves its emitted prologue reserves, or a hand-written routine's
@@ -892,24 +964,24 @@ pub fn frame_census(
         placed = Some(offset + size - layout.image_len(link))
     }
     let runtime = direct.runtime_names()
-    for k in 0u64 .. list.len(link.members) {
-        let mem = view link.members[k]
-        let Some(cs) = member.code_section(mem) else {
-            continue
-        }
-        let mut whole: Option[member.Symbol] = None
-        let mut count = 0u64
-        for d in mem.defs {
-            if d.role == member.Code
-                && d.section == cs
-                && d.offset == 0
-                && d.extent == mem.sections[cs].len {
-                whole = Some(d.symbol)
-                count += 1
+    if !report_moves {
+        for k in 0u64 .. list.len(link.members) {
+            let mem = view link.members[k]
+            let Some(cs) = member.code_section(mem) else {
+                continue
             }
-        }
-        if let Some(sym) = whole {
-            if count == 1 {
+            let mut whole: Option[member.Symbol] = None
+            let mut count = 0u64
+            for d in mem.defs {
+                if d.role == member.Code
+                    && d.section == cs
+                    && d.offset == 0
+                    && d.extent == mem.sections[cs].len {
+                    whole = Some(d.symbol)
+                    count += 1
+                }
+            }
+            if let Some(sym) = whole && count == 1 {
                 let frame = if mem.exec.frame != 0 {
                     mem.exec.frame
                 } else {
@@ -921,29 +993,151 @@ pub fn frame_census(
                         arm_deepest(code, mem.exec)
                     }
                 }
-                let mut moves = ir.empty_text()
-                if let member.Function(id) = sym && report_moves {
-                    if let Some(base) = placed {
-                        if let Some(slot) = ir.map_get(s.inputs.index, id) {
-                            let sec = mem.sections[cs]
-                            let b = native.input_body(s.inputs.rows[slot])
-                            moves = evidence.traffic_json(
-                                b,
-                                mem,
-                                image,
-                                base + link.starts[k] + sec.start,
-                                sec.len,
-                                body_names(m, c, census_name(m, c, s, runtime, sym), mem),
-                            )?
+                ir.push(mut out, (census_name(m, c, s, runtime, sym), frame, ir.empty_text()))
+            }
+        }
+    } else {
+        let mut jobs: List[CensusJob] = ir.empty_list()
+        let mut costs: List[u64] = ir.empty_list()
+        for k in 0u64 .. list.len(link.members) {
+            let mem = view link.members[k]
+            let Some(cs) = member.code_section(mem) else {
+                continue
+            }
+            let mut whole: Option[member.Symbol] = None
+            let mut count = 0u64
+            for d in mem.defs {
+                if d.role == member.Code
+                    && d.section == cs
+                    && d.offset == 0
+                    && d.extent == mem.sections[cs].len {
+                    whole = Some(d.symbol)
+                    count += 1
+                }
+            }
+            if let Some(sym) = whole && count == 1 {
+                let frame = if mem.exec.frame != 0 {
+                    mem.exec.frame
+                } else {
+                    let sec = mem.sections[cs]
+                    let code = ir.slice_list(mem.bytes, sec.start, sec.start + sec.len)
+                    if mem.header.target == member.X86_64Linux {
+                        prologue_frame(code, mem.exec.entry)
+                    } else {
+                        arm_deepest(code, mem.exec)
+                    }
+                }
+                let cost = if let member.Function(id) = sym && option.is_some(placed) {
+                    if let Some(slot) = ir.map_get(s.inputs.index, id) {
+                        list.len(native.input_body(s.inputs.rows[slot]).insts)
+                            + list.len(mem.exec.insns)
+                            + 1
+                    } else {
+                        1u64
+                    }
+                } else {
+                    1u64
+                }
+                ir.push(mut jobs, CensusJob(k: k, sym: sym, cs: cs, frame: frame))
+                ir.push(mut costs, cost)
+            }
+        }
+        let n = list.len(jobs)
+        let workers = if n >= 4 && option.is_some(placed) {
+            native.par_width(n, None)
+        } else {
+            1u64
+        }
+        let mut ran_par = false
+        if workers > 1 {
+            let owner = native.balance(costs, workers)
+            if let Some(take parts) = native.par_map(
+                workers,
+                scoped fn(w: u64) -> Bytes {
+                    let mut sel_scratch = direct.selection_scratch()
+                    let mut buf: Bytes = [0u8]
+                    for idx in 0u64 .. n {
+                        if owner[idx] != w {
+                            continue
+                        }
+                        match census_row(
+                            m,
+                            c,
+                            s,
+                            link,
+                            image,
+                            placed,
+                            runtime,
+                            sources,
+                            jobs[idx],
+                            mut sel_scratch,
+                        ) {
+                            Ok((take name, frame, take moves)) => {
+                                put_par_str(mut buf, name)
+                                put_par_u64(mut buf, frame)
+                                put_par_str(mut buf, moves)
+                            }
+                            Error(take msg) => {
+                                let mut err_buf: Bytes = [1u8]
+                                put_par_u64(mut err_buf, idx)
+                                put_par_str(mut err_buf, msg)
+                                return take err_buf
+                            }
                         }
                     }
-                    if let Some(report) = view s.inputs.forwarding {
-                        if let Some(rows) = map.get(report.rows, id) {
-                            evidence.push_forwarding_json(mut moves, rows, sources)
+                    take buf
+                },
+            ) {
+                let mut first_err: Option[(u64, String)] = None
+                for part in view parts {
+                    if !list.is_empty(part) && part[0] == 1u8 {
+                        let mut pos = 1u64
+                        let idx = get_par_u64(part, mut pos)
+                        let msg = get_par_str(part, mut pos)
+                        let earlier = match view first_err {
+                            Some((best, _)) => idx < best,
+                            None => true,
+                        }
+                        if earlier {
+                            first_err = Some((idx, take msg))
                         }
                     }
                 }
-                ir.push(mut out, (census_name(m, c, s, runtime, sym), frame, take moves))
+                if let Some((_, take msg)) = take first_err {
+                    return Error(take msg)
+                }
+                let mut at: List[u64] = ir.empty_list()
+                ir.fill(mut at, workers, 1u64)
+                list.reserve(mut out, n)
+                for idx in 0u64 .. n {
+                    let w = owner[idx]
+                    let name = get_par_str(parts[w], mut at[w])
+                    let frame = get_par_u64(parts[w], mut at[w])
+                    let moves = get_par_str(parts[w], mut at[w])
+                    ir.push(mut out, (take name, frame, take moves))
+                }
+                ran_par = true
+            }
+        }
+        if !ran_par {
+            let mut sel_scratch = direct.selection_scratch()
+            list.reserve(mut out, n)
+            for idx in 0u64 .. n {
+                ir.push(
+                    mut out,
+                    census_row(
+                        m,
+                        c,
+                        s,
+                        link,
+                        image,
+                        placed,
+                        runtime,
+                        sources,
+                        jobs[idx],
+                        mut sel_scratch,
+                    )?,
+                )
             }
         }
     }
@@ -960,9 +1154,993 @@ pub fn frame_census(
     Ok(take out)
 }
 
+fn fast_add_row(mut r: CostRows, take head: String, take tail: String, count: u64) {
+    let next = list.len(r.rows)
+    let mut key = string.with_capacity(string.byte_len(head) + string.byte_len(tail) + 1)
+    ir.put_text(mut key, head)
+    ir.put_text(mut key, "\n")
+    ir.put_text(mut key, tail)
+    let slot = map.update_or_insert(
+        mut r.index,
+        take key,
+        next,
+        fn(mut existing: u64) -> u64 {
+            existing
+        },
+    )
+    if slot < next {
+        r.rows[slot].1 += count
+        return
+    }
+    ir.push(mut r.rows, (take head, count, take tail))
+}
+
+fn fast_inline_path(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut r: CostRows,
+    code: member.CodeSource,
+    place: u32,
+    mut inline_cache: Map[u64, List[evidence.ForwardSource]],
+) -> List[evidence.ForwardSource] {
+    if list.is_empty(code.inlined) {
+        return ir.empty_list()
+    }
+    let site: u64 = int.widen(place)
+    let row = site >> ir.INLINE_SITE
+    if row == 0 {
+        return ir.empty_list()
+    }
+    if let Some(have) = map.get(inline_cache, row) {
+        return clone(have)
+    }
+    let built = inline_path(m, c, mut r, code, place)
+    map.insert(mut inline_cache, row, clone(built))
+    take built
+}
+
+fn fast_placed_site(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut r: CostRows,
+    code: member.CodeSource,
+    ranges: Map[u32, List[(u64, u64)]],
+    site: evidence.CostSite,
+    mut inline_cache: Map[u64, List[evidence.ForwardSource]],
+) -> PlacedSite {
+    let mut out = PlacedSite(offset: None, call: None, text: evidence.cost_text())
+    if let Some(have) = map.get(ranges, site.place) {
+        out.text.emitted = clone(have)
+    }
+    if site.known_until != 0 && code.base != 0 {
+        out.text.known_until = placed_expression(m, c, mut r, code, site.known_until)
+    }
+    if !list.is_empty(code.inlined) {
+        out.text.inlined_at = fast_inline_path(m, c, mut r, code, site.place, mut inline_cache)
+    }
+    if site.place == 0 || code.base == 0 {
+        return out
+    }
+    let (offset, base, row) = site_offset(m, c, mut r.sources, code, site.place)
+    let Some(at) = offset else {
+        return out
+    }
+    let Some(i) = based_definition(c, base) else {
+        return out
+    }
+    let (from, call, shown) = match map.get(r.places, i) {
+        Some(found) => resolve_body_place(m, found, at, site.kind, site.mechanism),
+        None => {
+            let built = body_places(m, c, i)
+            let resolved = resolve_body_place(m, built, at, site.kind, site.mechanism)
+            map.insert(mut r.places, i, take built)
+            resolved
+        }
+    }
+    out.offset = Some(from)
+    out.call = call
+    if let Some(index) = shown {
+        out.text.expression = Some(excerpt(m, index))
+    }
+    if row != 0 && i < list.len(c.signatures) {
+        out.text.body = Some(
+            if i < list.len(m.functions) {
+                definition_name(m, i)
+            } else {
+                closure_name(m, c, i - list.len(m.functions))
+            },
+        )
+    }
+    out
+}
+
+fn fast_refuse(
+    m: source.syntax.Module,
+    c: check.Checked,
+    s: native.Session,
+    mut r: CostRows,
+    mut row: evidence.CostSite,
+    mut at: PlacedSite,
+    id: u32,
+    callee: u32,
+    decisions: List[lower.DecisionNote],
+    inline_dec_index: Map[u32, u64],
+) {
+    at.text.callee = callee_name(m, c, s, callee)
+    let (why, blocker) = match map.get(r.refusals, callee) {
+        Some((found_why, found_blocker)) => (clone(found_why), found_blocker),
+        None => {
+            let computed = check.inline_refusal(m, c, int.widen(callee))
+            let pair = (clone(computed.0), computed.1)
+            map.insert(mut r.refusals, callee, take computed)
+            take pair
+        }
+    }
+    if !string.is_empty(why) {
+        row.reason = take why
+    } else if int.widen(id) < list.len(m.functions)
+        && !check.embeds_calls(m, m.functions[int.widen(id)]) {
+        row.reason = "caller_keeps_its_calls"
+    } else {
+        row.reason = "caller_limit"
+    }
+    if let Some(index) = blocker {
+        let offset = source.syntax.expr_span(m, source.syntax.ExprId(index: index)).start
+        let stop = evidence.placed_source(m, mut r.lines, "", callee, offset)
+        at.text.refused_at = Some((stop, excerpt(m, index)))
+    }
+    if let Some(idx) = ir.map_get(inline_dec_index, row.place) {
+        let d = view decisions[idx]
+        row.reason = ir.dup(d.reason)
+        row
+            .decision = Some(evidence.DecisionMeta(
+            pass: ir.dup(d.pass),
+            reason_kind: lower.reason_kind_word(d.reason_kind),
+            decision_evidence: ir.dup(d.evidence_json),
+            upside_insns: d.insns,
+            upside_spills: d.spills,
+            upside_calls: d.calls,
+            next_step: ir.dup(d.next_step),
+            decision_id: ir.dup(d.decision_id),
+        ))
+        return
+    }
+    let (rk, dec_id, step) = match row.reason {
+        "callee_too_large"
+            | "callee_too_large_with_its_calls" => (
+            "profitability",
+            "inline.body_too_large",
+            "reduce callee size or add post-simplify small-body IR inliner",
+        ),
+        "recursive_callee" => (
+            "safety_limit",
+            "inline.depth_limit",
+            "break recursion or peel base case before inlining",
+        ),
+        "caller_keeps_its_calls" => (
+            "safety_limit",
+            "inline.caller_keeps_calls",
+            "enable call embedding on caller body",
+        ),
+        "caller_limit" => (
+            "profitability",
+            "inline.rows_cap",
+            "split caller or widen INLINE_ROWS budget",
+        ),
+        "unsupported_expression" => match blocker {
+            Some(index) => match source.syntax.expr(m, source.syntax.ExprId(index: index)) {
+                Loop(..)
+                    | While(..)
+                    | For(
+                        ..,
+                    ) => (
+                    "unsupported",
+                    "inline.body_has_loop",
+                    "allow bounded loop-bearing callees in post-lower IR inliner",
+                ),
+                Call(
+                    ..,
+                ) => (
+                    "unsupported",
+                    "inline.body_has_call",
+                    "allow non-recursive call-bearing callees in post-lower IR inliner",
+                ),
+                source.syntax.Literal(..)
+                    | source.syntax.Name(..)
+                    | Unit(..)
+                    | source.syntax.Unary(..)
+                    | source.syntax.Binary(..)
+                    | source.syntax.Field(..)
+                    | source.syntax.Index(..)
+                    | source.syntax.If(..)
+                    | source.syntax.Block(..)
+                    | source.syntax.Return(..)
+                    | source.syntax.Interval(..)
+                    | source.syntax.Break(..)
+                    | source.syntax.Continue(..)
+                    | source.syntax.Try(..)
+                    | source.syntax.TryMap(..)
+                    | source.syntax.Match(..)
+                    | source.syntax.Elements(..)
+                    | source.syntax.Repeat(..)
+                    | source.syntax.Format(..)
+                    | source.syntax.Tuple(..)
+                    | source.syntax.Ascribe(..)
+                    | source.syntax.Moved(..)
+                    | source.syntax.Explicit(..)
+                    | source.syntax.Closure(..)
+                    | source.syntax.Bound(..)
+                    | source.syntax.StepBound(..)
+                    | source.syntax.RegionBlock(..)
+                    | source.syntax.SizeOf(..)
+                    | source.syntax.Unset(..)
+                    | source.syntax.Entered(..)
+                    | source.syntax.Update(
+                        ..,
+                    ) => (
+                    "unsupported",
+                    "inline.callee_not_leaf",
+                    "simplify callee expression shape to allow inlining",
+                ),
+            },
+            None => (
+                "unsupported",
+                "inline.callee_not_leaf",
+                "simplify callee expression shape to allow inlining",
+            ),
+        },
+        _ => (
+            "unsupported",
+            "inline.callee_not_leaf",
+            "simplify callee signature or body to allow inlining",
+        ),
+    }
+    row
+        .decision = Some(evidence.DecisionMeta(
+        pass: "inline",
+        reason_kind: ir.dup(rk),
+        decision_evidence: lower.evidence_kv_str("reason", row.reason),
+        upside_insns: 6,
+        upside_spills: 0,
+        upside_calls: 1,
+        next_step: ir.dup(step),
+        decision_id: ir.dup(dec_id),
+    ))
+}
+
+fn fast_expression_rows(
+    m: source.syntax.Module,
+    c: check.Checked,
+    s: native.Session,
+    mut a: evidence.Analysis,
+    mut r: CostRows,
+    results: Map[u32, u64],
+    src: evidence.ForwardSource,
+    id: u32,
+    take b: ir.Body,
+    notes: lower.Notes,
+    decisions: List[lower.DecisionNote],
+    refused: Map[u32, lower.ForwardMiss],
+    code: member.CodeSource,
+    mut ranges: Map[u32, List[(u64, u64)]],
+    mut ranges_ready: bool,
+    placed: Option[(u64, u64)],
+    target: String,
+    mut inline_cache: Map[u64, List[evidence.ForwardSource]],
+) {
+    let mut sites = evidence.cost_sites(mut a, s, results, take b, notes, refused)
+    if list.is_empty(sites) {
+        return
+    }
+    if !ranges_ready {
+        ranges_ready = true
+        if let Some((start, len)) = placed {
+            ranges = emitted_ranges(code.rows, start, len)
+        }
+    }
+    let mut inline_dec_index: Map[u32, u64] = map.new()
+    for i in 0u64 .. list.len(decisions) {
+        let d = view decisions[i]
+        if d.kind == "direct_inlining" && !ir.map_contains(inline_dec_index, d.place) {
+            ir.map_insert(mut inline_dec_index, d.place, i)
+        }
+    }
+    let mut chosen_seen: Map[(u32, u32), bool] = map.new()
+    let mut chosen: Map[u32, u64] = map.new()
+    for site in sites {
+        if site.kind == evidence.InliningCost {
+            if let Some(callee) = site.target {
+                let pair = (site.place, callee)
+                if !ir.map_contains(chosen_seen, pair) {
+                    ir.map_insert(mut chosen_seen, pair, true)
+                    map.update_or_insert(
+                        mut chosen,
+                        site.place,
+                        0u64,
+                        fn(mut count: u64) {
+                            count += 1
+                        },
+                    )
+                }
+            }
+        }
+    }
+    let mut told: Map[u32, bool] = map.new()
+    for i in 0u64 .. list.len(sites) {
+        let mut at = fast_placed_site(m, c, mut r, code, ranges, sites[i], mut inline_cache)
+        if sites[i].kind == evidence.InliningCost {
+            let Some(callee) = sites[i].target else {
+                continue
+            }
+            let choices = match ir.map_get(chosen, sites[i].place) {
+                Some(count) => count,
+                None => 1u64,
+            }
+            sites[i].outcome = "missed"
+            let through_value = if choices > 1 {
+                match at.call {
+                    Some(index) => c.kind[int.widen(index)] == check.CALL_VALUE,
+                    None => false,
+                }
+            } else {
+                false
+            }
+            if through_value {
+                if ir.map_contains(told, sites[i].place) {
+                    continue
+                }
+                ir.map_insert(mut told, sites[i].place, true)
+                sites[i].kind = evidence.SpecializationCost
+                sites[i].mechanism = "switch_over_targets"
+                sites[i].reason = "several_targets"
+                at.text.targets = Some(choices)
+                sites[i]
+                    .decision = Some(evidence.DecisionMeta(
+                    pass: "inline",
+                    reason_kind: "profitability",
+                    decision_evidence: lower.evidence_cap("targets", choices, 1),
+                    upside_insns: 4,
+                    upside_spills: 0,
+                    upside_calls: 1,
+                    next_step: "monomorphize or specialize call site over concrete target",
+                    decision_id: "inline.several_targets",
+                ))
+            } else {
+                fast_refuse(
+                    m,
+                    c,
+                    s,
+                    mut r,
+                    mut sites[i],
+                    mut at,
+                    id,
+                    callee,
+                    decisions,
+                    inline_dec_index,
+                )
+            }
+        } else if sites[i].kind == evidence.SpecializationCost {
+            sites[i].outcome = "missed"
+            sites[i].reason = if sites[i].mechanism == "shared_dispatcher" {
+                "too_many_targets"
+            } else {
+                "target_unknown_until_run"
+            }
+            sites[i]
+                .decision = Some(evidence.DecisionMeta(
+                pass: "inline",
+                reason_kind: if sites[i].reason == "too_many_targets" {
+                    "profitability"
+                } else {
+                    "unavailable_data"
+                },
+                decision_evidence: lower.evidence_detail(sites[i].reason),
+                upside_insns: 6,
+                upside_spills: 0,
+                upside_calls: 1,
+                next_step: "narrow callable dispatch targets or devirtualize call",
+                decision_id: ir.cat2("inline.", sites[i].reason),
+            ))
+        } else if let Some(callee) = sites[i].target {
+            at.text.callee = callee_name(m, c, s, callee)
+            at.text.callee_package = other_package(m, c, at.offset, callee)
+        }
+        let place = match at.offset {
+            Some(
+                offset,
+            ) => evidence.placed_source_with_instance(
+                m,
+                mut r.lines,
+                src.def_path,
+                src.instance,
+                offset,
+            ),
+            None => clone(src),
+        }
+        let (take head, take tail) = evidence.cost_row(place, sites[i], at.text, target)
+        fast_add_row(mut r, take head, take tail, 1)
+    }
+}
+
+fn fast_decision_rows(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut r: CostRows,
+    src: evidence.ForwardSource,
+    decisions: List[lower.DecisionNote],
+    code: member.CodeSource,
+    mut ranges: Map[u32, List[(u64, u64)]],
+    mut ranges_ready: bool,
+    placed: Option[(u64, u64)],
+    target: String,
+    mut inline_cache: Map[u64, List[evidence.ForwardSource]],
+) {
+    if list.is_empty(decisions) {
+        return
+    }
+    for d in decisions {
+        if !ranges_ready {
+            ranges_ready = true
+            if let Some((start, len)) = placed {
+                ranges = emitted_ranges(code.rows, start, len)
+            }
+        }
+        let site = evidence.decision_site(d)
+        let at = fast_placed_site(m, c, mut r, code, ranges, site, mut inline_cache)
+        let place = match at.offset {
+            Some(
+                offset,
+            ) => evidence.placed_source_with_instance(
+                m,
+                mut r.lines,
+                src.def_path,
+                src.instance,
+                offset,
+            ),
+            None => clone(src),
+        }
+        let (take head, take tail) = evidence.cost_row(place, site, at.text, target)
+        fast_add_row(mut r, take head, take tail, 1)
+    }
+}
+
+fn fast_move_rows(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut r: CostRows,
+    src: evidence.ForwardSource,
+    moves: List[evidence.MoveSite],
+    code: member.CodeSource,
+    start: u64,
+    target: String,
+    mut inline_cache: Map[u64, List[evidence.ForwardSource]],
+) {
+    if list.is_empty(moves) {
+        return
+    }
+    let empty_ranges: Map[u32, List[(u64, u64)]] = map.new()
+    for move in moves {
+        let mut at = fast_placed_site(m, c, mut r, code, empty_ranges, move.site, mut inline_cache)
+        for (first, end) in move.code {
+            ir.push(mut at.text.emitted, (start + first, start + end))
+        }
+        let place = match at.offset {
+            Some(
+                offset,
+            ) => evidence.placed_source_with_instance(
+                m,
+                mut r.lines,
+                src.def_path,
+                src.instance,
+                offset,
+            ),
+            None => clone(src),
+        }
+        let (take head, take tail) = evidence.cost_row(place, move.site, at.text, target)
+        fast_add_row(mut r, take head, take tail, move.count)
+    }
+}
+
+type RemarkJob {
+    k: u64,
+    cs: u64,
+    id: u32,
+    slot: u64,
+    extent: u64,
+    src: evidence.ForwardSource,
+}
+
+fn remark_job_rows(
+    m: source.syntax.Module,
+    c: check.Checked,
+    s: native.Session,
+    link: layout.Link,
+    image: Bytes,
+    placed: Option[(u64, u64)],
+    forwards: Map[lower.ForwardSite, evidence.ForwardSource],
+    results: Map[u32, u64],
+    job: RemarkJob,
+    mut a: evidence.Analysis,
+    mut r: CostRows,
+    mut enc_scratch: x86_64.BackendScratch,
+    no_forwarding: List[lower.ForwardRemark],
+) -> Result[(List[String], List[(String, u64, String)]), String] {
+    let mem = view link.members[job.k]
+    let input = view s.inputs.rows[job.slot]
+    let b = native.input_body(input)
+    let sec = mem.sections[job.cs]
+    let at = link.starts[job.k] + sec.start
+    let want_traffic = option.is_some(placed)
+        && job.extent == sec.len
+        && mem.header.target == member.X86_64Linux
+    let file_offset = match placed {
+        Some((base, _)) => Some(base + at),
+        None => None,
+    }
+    let target = if member.is_arm64(mem.header.target) {
+        "aarch64"
+    } else {
+        "x86_64"
+    }
+    let evidence.BodyReport(
+        compiled: take compiled,
+        notes: take notes,
+        traffic: take traffic,
+        moves: take moves,
+        backend_decisions: take backend_decisions,
+    ) = evidence.body_report_bundle(
+        b,
+        mem,
+        image,
+        file_offset,
+        want_traffic,
+        target,
+        s.x86_v3,
+        mut enc_scratch,
+    )?
+    let body_placed = match placed {
+        Some((_, address)) => Some((address + at, sec.len)),
+        None => None,
+    }
+    let mut refused: Map[u32, lower.ForwardMiss] = map.new()
+    let mut lower_decisions: List[lower.DecisionNote] = ir.empty_list()
+    if let Some(report) = view s.inputs.forwarding {
+        if let Some(found) = map.get(report.decisions, job.id) {
+            lower_decisions = ir.dup(found)
+        }
+    }
+    let mut rows: List[String] = ir.empty_list()
+    let mut defined_rows = false
+    if let Some(report) = view s.inputs.forwarding {
+        if let Some(found) = map.get(report.rows, job.id) {
+            evidence.definition_rows(
+                mut rows,
+                job.src,
+                compiled,
+                target,
+                s.x86_v3,
+                list.len(mem.exec.insns),
+                list.len(mem.exec.calls),
+                traffic,
+                found,
+                forwards,
+            )
+            if !list.is_empty(found) {
+                refused = evidence.refused_builds(b, found)
+            }
+            defined_rows = true
+        }
+    }
+    if !defined_rows {
+        evidence.definition_rows(
+            mut rows,
+            job.src,
+            compiled,
+            target,
+            s.x86_v3,
+            list.len(mem.exec.insns),
+            list.len(mem.exec.calls),
+            traffic,
+            no_forwarding,
+            forwards,
+        )
+    }
+    let mut body_ranges: Map[u32, List[(u64, u64)]] = map.new()
+    let mut body_ranges_ready = option.is_none(body_placed)
+    let mut inline_cache: Map[u64, List[evidence.ForwardSource]] = map.new()
+    fast_expression_rows(
+        m,
+        c,
+        s,
+        mut a,
+        mut r,
+        results,
+        job.src,
+        job.id,
+        take compiled,
+        notes,
+        lower_decisions,
+        refused,
+        mem.exec.source,
+        mut body_ranges,
+        mut body_ranges_ready,
+        body_placed,
+        target,
+        mut inline_cache,
+    )
+    if let Some(report) = view s.inputs.forwarding {
+        if let Some(found) = map.get(report.decisions, job.id) {
+            fast_decision_rows(
+                m,
+                c,
+                mut r,
+                job.src,
+                found,
+                mem.exec.source,
+                mut body_ranges,
+                mut body_ranges_ready,
+                body_placed,
+                target,
+                mut inline_cache,
+            )
+        }
+        if let Some(found) = map.get(report.bounds_decisions, job.id) {
+            fast_decision_rows(
+                m,
+                c,
+                mut r,
+                job.src,
+                found,
+                mem.exec.source,
+                mut body_ranges,
+                mut body_ranges_ready,
+                body_placed,
+                target,
+                mut inline_cache,
+            )
+        }
+    }
+    fast_decision_rows(
+        m,
+        c,
+        mut r,
+        job.src,
+        notes.decisions,
+        mem.exec.source,
+        mut body_ranges,
+        mut body_ranges_ready,
+        body_placed,
+        target,
+        mut inline_cache,
+    )
+    fast_decision_rows(
+        m,
+        c,
+        mut r,
+        job.src,
+        backend_decisions,
+        mem.exec.source,
+        mut body_ranges,
+        mut body_ranges_ready,
+        body_placed,
+        target,
+        mut inline_cache,
+    )
+    if let Some((_, address)) = placed {
+        fast_move_rows(
+            m,
+            c,
+            mut r,
+            job.src,
+            moves,
+            mem.exec.source,
+            address + at,
+            target,
+            mut inline_cache,
+        )
+    }
+    let cost_rows = replace(mut r.rows, ir.empty_list())
+    r.index = map.new()
+    Ok((take rows, take cost_rows))
+}
+
+type FastRemarks =
+    RemarkSlices(
+        parts: List[Bytes],
+        def_spans: List[(u64, u64, u64)],
+        cost_spans: List[(u64, u64, u64)],
+    )
+    | RemarkPageList(pages: List[String])
+
+fn patch_par_u64(mut out: Bytes, at: u64, v: u64) {
+    for bi in 0u64 .. 8 {
+        out[at + bi] = ir.narrow::[u64, u8]((v >> (bi * 8)) & 255)
+    }
+}
+
+fn put_par_u64_ascii(mut out: Bytes, v: u64) {
+    if v == 0 {
+        ir.push(mut out, b'0')
+        return
+    }
+    let mut digits: Inline[u8, 20] = [0u8; 20]
+    let mut n = 0u64
+    let mut x = v
+    while x > 0 {
+        digits[n] = ir.narrow::[u64, u8](48 + (x % 10))
+        x /= 10
+        n += 1
+    }
+    while n > 0 {
+        n -= 1
+        ir.push(mut out, digits[n])
+    }
+}
+
+fn fast_source_remarks(
+    m: source.syntax.Module,
+    c: check.Checked,
+    s: native.Session,
+    image: Bytes,
+    mut work: lower.Passes,
+) -> Result[FastRemarks, String] {
+    let mut at_clock = native.clock_ns()
+    let mut spent = 0u64
+    let mut definitions = evidence.remark_pages()
+    let mut costs_pages = evidence.remark_pages()
+    let Some(link) = native.checked_link(s) else {
+        return Ok(RemarkPageList(pages: evidence.remarks_array(take definitions, take costs_pages)))
+    }
+    let forwards = evidence.forward_sources(m, c, s)?
+    let mut placed: Option[(u64, u64)] = None
+    if !list.is_empty(image) {
+        let (offset, size, address) = evidence.placed_text(image)?
+        if size < list.len(link.image) {
+            return Error("placed text is shorter than the checked link")
+        }
+        let before = size - list.len(link.image)
+        placed = Some((offset + before, address + before))
+    }
+    let results = memory_results(m, c, s)
+    let generated = check.generated_files(m)
+    let mut indexed: List[check.FileLines] = ir.empty_list()
+    let mut jobs: List[RemarkJob] = ir.empty_list()
+    let mut job_costs: List[u64] = ir.empty_list()
+    for k in 0u64 .. list.len(link.members) {
+        let mem = view link.members[k]
+        let Some(cs) = member.code_section(mem) else {
+            continue
+        }
+        for d in mem.defs {
+            if d.role != member.Code || d.section != cs || d.offset != 0 {
+                continue
+            }
+            let member.Function(id) = d.symbol else {
+                continue
+            }
+            let Some(slot) = ir.map_get(s.inputs.index, id) else {
+                continue
+            }
+            let input = view s.inputs.rows[slot]
+            let Some(src) = declared(m, c, mut indexed, id, native.input_definition(input)) else {
+                continue
+            }
+            let cost = list.len(native.input_body(input).insts) + list.len(mem.exec.insns) + 1
+            ir.push(
+                mut jobs,
+                RemarkJob(k: k, cs: cs, id: id, slot: slot, extent: d.extent, src: take src),
+            )
+            ir.push(mut job_costs, cost)
+        }
+    }
+    let n = list.len(jobs)
+    let workers = if n >= 2 {
+        native.par_width(n, None)
+    } else {
+        1u64
+    }
+    if workers > 1 {
+        for i in 0u64 .. list.len(generated) {
+            if !generated[i] && m.units[i].len != 0 {
+                let _ = check.line_column(m, mut indexed, ir.narrow(m.units[i].start))
+            }
+        }
+        let owner = native.balance(job_costs, workers)
+        if let Some(take parts) = native.par_map(
+            workers,
+            scoped fn(w: u64) -> Bytes {
+                let mut a = evidence.analysis()
+                let mut enc_scratch = x86_64.backend_scratch()
+                let mut sources = unit_sources(generated)
+                sources.lines = ir.dup(indexed)
+                let mut r = CostRows(
+                    sources: take sources,
+                    lines: ir.dup(indexed),
+                    places: map.new(),
+                    refusals: map.new(),
+                    rows: [],
+                    index: map.new(),
+                )
+                let no_forwarding: List[lower.ForwardRemark] = ir.empty_list()
+                let mut buf: Bytes = [0u8]
+                put_par_u64(mut buf, 0u64)
+                for j in 0u64 .. n {
+                    if owner[j] != w {
+                        continue
+                    }
+                    match remark_job_rows(
+                        m,
+                        c,
+                        s,
+                        link,
+                        image,
+                        placed,
+                        forwards,
+                        results,
+                        jobs[j],
+                        mut a,
+                        mut r,
+                        mut enc_scratch,
+                        no_forwarding,
+                    ) {
+                        Ok((take d_rows, take c_rows)) => {
+                            let def_len_at = list.len(buf)
+                            put_par_u64(mut buf, 0u64)
+                            let def_start = list.len(buf)
+                            for di in 0u64 .. list.len(d_rows) {
+                                if di > 0 {
+                                    ir.push(mut buf, b',')
+                                }
+                                list.append(mut buf, string.as_bytes(d_rows[di]))
+                            }
+                            patch_par_u64(mut buf, def_len_at, list.len(buf) - def_start)
+                            let cost_len_at = list.len(buf)
+                            put_par_u64(mut buf, 0u64)
+                            let cost_start = list.len(buf)
+                            for ci in 0u64 .. list.len(c_rows) {
+                                if ci > 0 {
+                                    ir.push(mut buf, b',')
+                                }
+                                let (head, count, tail) = view c_rows[ci]
+                                list.append(mut buf, string.as_bytes(head))
+                                put_par_u64_ascii(mut buf, count)
+                                list.append(mut buf, string.as_bytes(tail))
+                            }
+                            patch_par_u64(mut buf, cost_len_at, list.len(buf) - cost_start)
+                        }
+                        Error(take msg) => {
+                            let mut err_buf: Bytes = [1u8]
+                            put_par_u64(mut err_buf, j)
+                            put_par_str(mut err_buf, msg)
+                            return take err_buf
+                        }
+                    }
+                }
+                let used = evidence.analysis_used(a)
+                patch_par_u64(mut buf, 1u64, used)
+                take buf
+            },
+        ) {
+            let mut first_err: Option[(u64, String)] = None
+            let mut total_used = 0u64
+            for part in view parts {
+                if !list.is_empty(part) && part[0] == 1u8 {
+                    let mut pos = 1u64
+                    let j = get_par_u64(part, mut pos)
+                    let msg = get_par_str(part, mut pos)
+                    let earlier = match view first_err {
+                        Some((best, _)) => j < best,
+                        None => true,
+                    }
+                    if earlier {
+                        first_err = Some((j, take msg))
+                    }
+                } else if list.len(part) >= 9 {
+                    let mut pos = 1u64
+                    total_used += get_par_u64(part, mut pos)
+                }
+            }
+            if let Some((_, take msg)) = take first_err {
+                return Error(take msg)
+            }
+            if total_used >= 400000000 {
+                return Ok(RemarkPageList(pages: source_remarks(m, c, s, image, mut work)?))
+            }
+            let mut cursor: List[u64] = ir.empty_list()
+            ir.fill(mut cursor, workers, 9u64)
+            let mut def_spans: List[(u64, u64, u64)] = list.with_capacity(n)
+            let mut cost_spans: List[(u64, u64, u64)] = list.with_capacity(n)
+            for j in 0u64 .. n {
+                let w = owner[j]
+                let d_len = get_par_u64(parts[w], mut cursor[w])
+                let d_start = cursor[w]
+                cursor[w] = d_start + d_len
+                if d_len > 0 {
+                    ir.push(mut def_spans, (w, d_start, d_start + d_len))
+                }
+                let c_len = get_par_u64(parts[w], mut cursor[w])
+                let c_start = cursor[w]
+                cursor[w] = c_start + c_len
+                if c_len > 0 {
+                    ir.push(mut cost_spans, (w, c_start, c_start + c_len))
+                }
+            }
+            native.lap(mut at_clock, mut spent)
+            lower.pass_attributed(mut work, n, 0, spent)
+            return Ok(RemarkSlices(
+                parts: take parts,
+                def_spans: take def_spans,
+                cost_spans: take cost_spans,
+            ))
+        }
+    }
+    let mut a = evidence.analysis()
+    let mut enc_scratch = x86_64.backend_scratch()
+    let mut sources = unit_sources(generated)
+    sources.lines = ir.dup(indexed)
+    let mut r = CostRows(
+        sources: take sources,
+        lines: take indexed,
+        places: map.new(),
+        refusals: map.new(),
+        rows: [],
+        index: map.new(),
+    )
+    let no_forwarding: List[lower.ForwardRemark] = ir.empty_list()
+    let mut limited = 0u64
+    for j in 0u64 .. n {
+        let (
+            take d_rows,
+            take c_rows,
+        ) = remark_job_rows(
+            m,
+            c,
+            s,
+            link,
+            image,
+            placed,
+            forwards,
+            results,
+            jobs[j],
+            mut a,
+            mut r,
+            mut enc_scratch,
+            no_forwarding,
+        )?
+        for row in view d_rows {
+            evidence.add_remark(mut definitions, row, "", "")
+        }
+        for (head, count, tail) in view c_rows {
+            evidence.add_remark_count(mut costs_pages, head, count, tail)
+        }
+        if evidence.exhausted(a) {
+            worklog.alarm("attribution.budget")
+            limited += 1
+        }
+    }
+    native.lap(mut at_clock, mut spent)
+    lower.pass_attributed(mut work, n, limited, spent)
+    Ok(RemarkPageList(pages: evidence.remarks_array(take definitions, take costs_pages)))
+}
+
 /// Static native optimization remarks as a 9-tuple JSON array, matching the
 /// `.debug_hirsel_remarks` payload without requiring ELF loading.
 pub fn remarks_json(
+    m: source.syntax.Module,
+    c: check.Checked,
+    s: native.Session,
+    image: Bytes,
+) -> Result[Bytes, String] {
+    let mut work = lower.no_passes()
+    match fast_source_remarks(m, c, s, image, mut work)? {
+        RemarkSlices(parts: parts, def_spans: def_spans, cost_spans: cost_spans) => {
+            Ok(evidence.remarks_json_slices(parts, def_spans, cost_spans))
+        }
+        RemarkPageList(pages: take pages) => Ok(evidence.remarks_json(take pages)),
+    }
+}
+
+pkg fn remarks_json_reference(
     m: source.syntax.Module,
     c: check.Checked,
     s: native.Session,
@@ -990,8 +2168,12 @@ pub fn remarks_sidecar(
         || image[3] != b'F' {
         return Ok(None)
     }
-    let pages = source_remarks(m, c, s, image, mut work)?
-    Ok(Some(evidence.detached_debug(image, take pages)?))
+    match fast_source_remarks(m, c, s, image, mut work)? {
+        RemarkSlices(parts: parts, def_spans: def_spans, cost_spans: cost_spans) => {
+            Ok(Some(evidence.detached_debug_slices(image, parts, def_spans, cost_spans)?))
+        }
+        RemarkPageList(pages: take pages) => Ok(Some(evidence.detached_debug(image, take pages)?)),
+    }
 }
 
 type DebugSources {

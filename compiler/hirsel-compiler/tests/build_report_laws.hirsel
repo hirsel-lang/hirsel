@@ -2193,3 +2193,168 @@ fn detailed_pass_rows_partition_selection_and_optimization() -> Result[(), ()] {
     }
     Ok(())
 }
+
+const BR_EQUIV_SOURCE: String =
+    #|fn leaf_mix(x: u64) -> u64 {
+    #|    (x * 3 + 7) ^ (x >> 2)
+    #|}
+    #|
+    #|fn generic_fold[T: integer](xs: List[T], init: T) -> T {
+    #|    let mut acc = init
+    #|    for i in 0u64 .. list.len(xs) {
+    #|        acc = acc + xs[i]
+    #|    }
+    #|    acc
+    #|}
+    #|
+    #|fn looped_spills(xs: List[u64], n: u64) -> u64 {
+    #|    let mut a = leaf_mix(n)
+    #|    let mut b = leaf_mix(a + 1)
+    #|    let mut c = leaf_mix(b + 2)
+    #|    let mut d = leaf_mix(c + 3)
+    #|    let mut sum = 0u64
+    #|    for i in 0u64 .. n {
+    #|        let v = xs[i % list.len(xs)]
+    #|        a = leaf_mix(a + v)
+    #|        b = leaf_mix(b + a)
+    #|        c = leaf_mix(c + b)
+    #|        d = leaf_mix(d + c)
+    #|        sum += a ^ b ^ c ^ d
+    #|    }
+    #|    sum + generic_fold(xs, 0u64)
+    #|}
+    #|
+    #|pub fn main() -> Result[(), Exit] {
+    #|    let xs: List[u64] = [1, 2, 3, 4]
+    #|    let ys: List[u32] = [5, 6, 7]
+    #|    let _ = looped_spills(xs, 4) + int.widen(generic_fold(ys, 0u32))
+    #|    Ok(())
+    #|}
+    #|
+
+@test
+fn fast_traffic_and_remarks_match_reference_paths() -> Result[(), ()] {
+    for v3 in [false, true] {
+        let mut s = native.session()
+        s.x86_v3 = v3
+        let (image, m, c) = br_compile(mut s, BR_EQUIV_SOURCE)?
+        let Some(link) = native.checked_link(s) else {
+            return Error(())
+        }
+        let Ok((off, size, _)) = evidence.placed_text(image) else {
+            return Error(())
+        }
+        assert(size >= layout.image_len(link))
+        let base = off + size - layout.image_len(link)
+        let mut sel_scratch = direct.selection_scratch()
+        for k in 0u64 .. list.len(link.members) {
+            let mem = view link.members[k]
+            let Some(cs) = member.code_section(mem) else {
+                continue
+            }
+            for d in mem.defs {
+                if d.role != member.Code || d.section != cs || d.offset != 0 {
+                    continue
+                }
+                let member.Function(id) = d.symbol else {
+                    continue
+                }
+                let Some(slot) = ir.map_get(s.inputs.index, id) else {
+                    continue
+                }
+                if d.extent != mem.sections[cs].len {
+                    continue
+                }
+                let sec = mem.sections[cs]
+                let b = native.input_body(s.inputs.rows[slot])
+                let start = base + link.starts[k] + sec.start
+                let expected = result
+                    .unwrap(evidence.traffic_json(b, mem, image, start, sec.len, []))
+                let actual = result
+                    .unwrap(evidence.fast_traffic_json(
+                    b,
+                    mem,
+                    image,
+                    start,
+                    sec.len,
+                    [],
+                    mut sel_scratch,
+                ))
+                assert(actual == expected)
+            }
+        }
+        let fast_json = result.unwrap(standalone.remarks_json(m, c, s, image))
+        let ref_json = result.unwrap(standalone.remarks_json_reference(m, c, s, image))
+        assert(fast_json == ref_json)
+        let reqs = standalone.generic_requests(m, c, s)
+        assert(reqs.requests >= 2 && reqs.checks >= 2)
+        let json_text = standalone.requests_json(reqs)
+        region g {
+            let doc = result.unwrap(std.json.parse(g, json_text))
+            assert(
+                std.json.as_u64(option.unwrap(std.json.field(doc, "requests")))
+                    == Some(reqs.requests),
+            )
+            assert(
+                std.json.as_u64(option.unwrap(std.json.field(doc, "checks"))) == Some(reqs.checks),
+            )
+        }
+        let text = standalone.requests_text(reqs)
+        assert(string.contains(text, "generics requests=\(reqs.requests) checks=\(reqs.checks)"))
+    }
+    Ok(())
+}
+
+@test
+fn report_census_requests_and_remarks_scale_across_many_functions() -> Result[(), ()] {
+    let mut src = string.with_capacity(8192)
+    string.push(
+        mut src,
+        #|fn g_add[T: integer](a: T, b: T) -> T {
+        #|    a + b
+        #|}
+        #|
+        ,
+    )
+    let count = 32u64
+    for i in 0u64 .. count {
+        string.push(
+            mut src, "fn f\(i)(x: u64) -> u64 {\n    if x > 1000 {\n        return f\(i)(x - 1) + 1\n    }\n    let mut s = g_add(x, \(i + 1)u64)\n    for k in 0u64 .. 4 {\n        s = g_add(s, k + \(i)u64)\n    }\n    s\n}\n",
+        )
+    }
+    string.push(mut src, "pub fn main() -> Result[(), Exit] {\n    let mut total = 0u64\n")
+    for i in 0u64 .. count {
+        string.push(mut src, "    total += f\(i)(\(i)u64)\n")
+    }
+    string.push(mut src, "    let _ = total\n    Ok(())\n}\n")
+    let mut s = native.session()
+    let (image, m, c) = br_compile(mut s, src)?
+    let Ok(census) = standalone.frame_census(m, c, s, image, true) else {
+        return Error(())
+    }
+    let Ok(plain) = standalone.frame_census(m, c, s, [], false) else {
+        return Error(())
+    }
+    assert(list.len(census) == list.len(plain) && list.len(census) >= count)
+    for i in 0u64 .. list.len(census) {
+        assert(census[i].0 == plain[i].0 && census[i].1 == plain[i].1)
+        if i > 0 {
+            assert(census[i - 1].1 >= census[i].1)
+        }
+    }
+    let reqs = standalone.generic_requests(m, c, s)
+    assert(reqs.requests >= count * 2)
+    assert(reqs.checks >= 1)
+    let fast_json = result.unwrap(standalone.remarks_json(m, c, s, image))
+    let ref_json = result.unwrap(standalone.remarks_json_reference(m, c, s, image))
+    assert(fast_json == ref_json)
+    let mut work = lower.no_passes()
+    let Some((_, dbg)) = result.unwrap(standalone.remarks_sidecar(m, c, s, image, mut work)) else {
+        return Error(())
+    }
+    let Some((_, off, size)) = sd_section(dbg, ".debug_hirsel_remarks") else {
+        return Error(())
+    }
+    assert(list.slice(dbg, off, off + size) == fast_json)
+    Ok(())
+}
