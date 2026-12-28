@@ -90,6 +90,8 @@ for target in "${targets[@]}"; do
         LIBSYSTEM_TBD=$sdk "${runtime[@]}" launcher runtime "$work/rt-build" "$target" "$work/shells"
         install -m400 "$work/shells/$target" "$t/launcher-shell"
     fi
+    # A build for Windows on any host places the same object and checks the same lists.
+    cp -Rf "$work/toolchain/targets/x86_64-pc-windows-msvc" "$t/targets/"
     if [[ $target == darwin-arm64 ]]; then
         # Tasks programs link the Sim shell and Exec programs the Exec shell with
         # its loader archive.

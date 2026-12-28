@@ -129,6 +129,7 @@ if [[ ${1:-} == --cross ]]; then
     tools=$dest/toolchain
     mkdir -p "$tools/targets"
     mv "$stage/toolchain/targets/$triple" "$tools/targets/"
+    cp -R "$stage/toolchain/targets/x86_64-pc-windows-msvc" "$tools/targets/"
     install -m400 "$out/toolchain/"{shell,descriptor,empty-shell,empty-shell.descriptor,tasks-shell,*.capture,*.sha256} "$tools/"
     install -m400 "$out/shells/darwin-arm64" "$tools/launcher-shell"
     cp -R "$out/toolchain/"{core,libexec,linux,lsp} "$tools/"

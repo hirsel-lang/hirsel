@@ -290,7 +290,8 @@ def _runtime_driver(root: Path, cli: Path, work: Path) -> list[str]:
 def stage_hirsel(target: Path, *, root: Path, seed: Path, tasks_shell: bytes | None = None,
                  launcher_shell: bytes | None = None, exec_runtime: tuple[bytes, bytes] | None = None,
                  recording_shell: bytes | None = None, memory_shell: bytes | None = None,
-                 observing_shell: bytes | None = None, remote_client: bytes | None = None) -> dict:
+                 observing_shell: bytes | None = None, windows_session: bytes | None = None,
+                 remote_client: bytes | None = None) -> dict:
     out_rel = str(target.resolve().relative_to(root.resolve()))
     cmd = [str(seed), "self-host", "stage", "--out", out_rel, "--no-refresh-units"]
     with ExitStack() as staging:
@@ -311,6 +312,8 @@ def stage_hirsel(target: Path, *, root: Path, seed: Path, tasks_shell: bytes | N
             cmd.extend(["--memory-shell", local(memory_shell)])
         if observing_shell is not None:
             cmd.extend(["--observing-shell", local(observing_shell)])
+        if windows_session is not None:
+            cmd.extend(["--windows-session", local(windows_session)])
         if recording_shell is not None:
             cmd.extend(["--recording-shell", local(recording_shell), sha256_bytes(recording_shell)])
         if remote_client is not None:
@@ -326,6 +329,8 @@ def stage_hirsel(target: Path, *, root: Path, seed: Path, tasks_shell: bytes | N
         raise Refused("staged memory-shell digest mismatch")
     if observing_shell is not None and _variant_shell(target, "observing") != observing_shell:
         raise Refused("staged observing-shell digest mismatch")
+    if windows_session is not None and _held_windows_session(target).get("windows_session") != windows_session:
+        raise Refused("staged Windows session digest mismatch")
     if recording_shell is not None and _variant_shell(target, "recording") != recording_shell:
         raise Refused("staged recording-shell digest mismatch")
     if tasks_shell is not None:
@@ -422,6 +427,16 @@ def build_variant_shell(cli: Path, root: Path, runtime: list[str], variant: str)
         return _direct_shell(cli, root, runtime, work, variant, "x86_64", f"--{variant}")
 
 
+def build_windows_session(cli: Path, root: Path, runtime: list[str]) -> bytes:
+    """Compile the code behind the System bindings of Windows programs. A build places it in the program."""
+    shells = "runtime/hirsel-direct-shells"
+    with _linker_work(root, "windows-session") as work:
+        return _linker_step("Windows session build", [
+            _rt_build(runtime), "--runtime-build", "--target=linux-x86_64", "--emit=obj",
+            f"{shells}/windows/system_owner.hirsel", f"{shells}/windows/foreign_handles.hirsel",
+            f"{shells}/kernel/base/system_packets.hirsel"], cli=cli, work=work, cwd=root)
+
+
 def build_launcher_shell(cli: Path, root: Path, runtime: list[str]) -> bytes:
     """Link the Linux x86-64 launcher shell from this checkout's runtime with `cli`."""
     with _linker_work(root, "launcher-shell") as work:
@@ -444,6 +459,17 @@ def _variant_shell(kit: Path, variant: str) -> bytes:
     if record.get(f"{variant}_shell_digest") != sha256_bytes(data):
         raise Refused(f"{kit} {variant}-shell digest mismatch")
     return data
+
+
+def _held_windows_session(kit: Path) -> Shells:
+    """The code behind the System bindings of Windows programs that `kit` holds. An older kit has none."""
+    path = kit / "toolchain/targets/x86_64-pc-windows-msvc/system/session.o"
+    if not path.exists():
+        return {}
+    data = _read_regular_nofollow(path, max_bytes=16 << 20)
+    if json.loads(_read_regular_nofollow(kit / "record.json")).get("windows_session_digest") != sha256_bytes(data):
+        raise Refused(f"{kit} Windows session digest mismatch")
+    return {"windows_session": data}
 
 
 def _tree_files(root: Path, trees: tuple[str, ...]) -> Iterator[tuple[bytes, bytes]]:
@@ -476,7 +502,7 @@ def _held_shells(kit: Path) -> Shells | None:
             return None
         return {"launcher_shell": shell("launcher"), "tasks_shell": shell("tasks"), "exec_runtime": exec_runtime,
                 "recording_shell": shell("recording"), "memory_shell": shell("memory"),
-                "observing_shell": shell("observing")}
+                "observing_shell": shell("observing"), **_held_windows_session(kit)}
     except Refused:
         return None
 
@@ -541,8 +567,8 @@ def link_shells(cli: Path, root: Path = ROOT) -> Shells:
     asked = key()
     if (held := _recall("linked-shells", asked)) is not None:
         kept = {name: data for name, (_, data) in held.items()}
-        return {**{name: kept[name] for name in kept if name.endswith("_shell")},
-                "exec_runtime": (kept["exec"], kept["exec_helper"])}
+        exec_runtime = kept.pop("exec"), kept.pop("exec_helper")
+        return {**kept, "exec_runtime": exec_runtime}
     shells = _link_every_shell(cli, root)
     # An edit during the link could have reached only some of the shells.
     if key() == asked:
@@ -559,9 +585,11 @@ def _link_every_shell(cli: Path, root: Path) -> Shells:
         direct = pool.submit(build_direct_shells, cli, root, runtime)
         recording, memory, observing = (pool.submit(build_variant_shell, cli, root, runtime, variant)
                                         for variant in ("recording", "memory", "profile"))
+        session = pool.submit(build_windows_session, cli, root, runtime)
         tasks, exec_runtime = direct.result()
         return {"launcher_shell": launcher.result(), "tasks_shell": tasks, "recording_shell": recording.result(),
-                "memory_shell": memory.result(), "observing_shell": observing.result(), "exec_runtime": exec_runtime}
+                "memory_shell": memory.result(), "observing_shell": observing.result(), "exec_runtime": exec_runtime,
+                "windows_session": session.result()}
 
 
 def _link_shells_with_seed(seed: Path, root: Path) -> Shells:
@@ -636,9 +664,13 @@ def stage_shell_kit(dest: Path, *, root: Path = ROOT, seed: Path, reuse: Path | 
 def _pins_known_to(seed: Path, shells: Shells) -> Shells:
     """Those of `shells` that the `self-host stage` of `seed` can take. An older one lacks the variants."""
     record = seed.parent / "record.json"
-    if record.is_file() and "observing_shell_digest" in json.loads(_read_regular_nofollow(record)):
-        return shells
-    return {name: shells[name] for name in ("launcher_shell", "tasks_shell", "exec_runtime")}
+    pins = json.loads(_read_regular_nofollow(record)) if record.is_file() else {}
+    known = {"launcher_shell", "tasks_shell", "exec_runtime"}
+    if "observing_shell_digest" in pins:
+        known |= {"recording_shell", "memory_shell", "observing_shell"}
+    if "windows_session_digest" in pins:
+        known.add("windows_session")
+    return {name: data for name, data in shells.items() if name in known}
 
 
 # What the programs of a kit are built from beside KIT_TREES.
