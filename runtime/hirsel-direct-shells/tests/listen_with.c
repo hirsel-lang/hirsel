@@ -465,14 +465,18 @@ static uint8_t adopted(Word ctx, Word cfg, Word out) {
     Word args[10] = {0, 0, loopback, other, 128, 1};
     refuse(ctx, child, args, 0, 1);
     args[3] = 0;
+    // Activation must preserve the parent's smaller buffer and report both sizes.
+    Word actual = get(3, SOL_SOCKET, SO_RCVBUF);
     args[6] = 1 << 28;
-    refuse(ctx, 2, args, 0, 13);
-
-    args[6] = 0;
+    assert(actual < args[6]);
     args[7] = 16384UL << 32;
     unsigned before = calls;
     Word listener = ok(hirsel_core_host_io(ctx, 245, 2, args, 0, 0));
     assert(listener && args[2] == loopback && args[3] == (Word)inherited && calls == before);
+    Word options[6] = {0};
+    ok(hirsel_core_host_io(ctx, 246, listener, options, 10, 0));
+    assert(options[1] == (args[6] | (actual << 32)));
+    assert(get(3, SOL_SOCKET, SO_RCVBUF) == (int)actual);
     struct tcp_info info;
     socklen_t len = sizeof(info);
     // QEMU user emulation returns only the first word, without the backlog.

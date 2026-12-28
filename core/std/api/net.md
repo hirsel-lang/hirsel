@@ -47,6 +47,10 @@ server that wants write pacing passes `notsent_lowat` in `host.listen_with`, and
 caller-visible option comes from `TcpOptions` and `host.tcp_set_option`
 ([NET-1](../../../docs/spec/net.md#net-1-socket-operation-declarations),
 [NET-1a](../../../docs/spec/net.md#net-1a-socket-option-allowance-timestamp-and-info-contract)).
+Linux listeners and UDP binds can opt into load distribution with `reuse_port: true`.
+Set `cork: true` to hold partial TCP segments and use `Cork(false)` to flush them.
+Read the requested and actual socket buffer sizes with `net.tcp_options`,
+`net.listener_options` or `net.udp_options`. The kernel may grant less than requested.
 UDP options and single-socket group ownership are specified separately in
 [NET-16](../../../docs/spec/net.md#net-16-udp-groups).
 

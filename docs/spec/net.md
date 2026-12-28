@@ -17,7 +17,7 @@ address ([SEM-10](semantics.md#sem-10-codecs)); sockets and every other net reso
 Core declares `host.connect`, `host.connect_with`, `host.listen`, `host.listen_with`,
 `host.tcp_set_option`, `host.tcp_quick_ack`, `host.accept`, `host.recv_bounded`,
 `host.recv_stamped`, `host.recv_ready`, `host.send_pair` and `host.send_file`, alongside `net.tcp_defaults`,
-`net.tcp_options`, `net.info`, `net.read_info` and `net.write_info`. Each I/O and query
+`net.tcp_options`, `net.listener_options`, `net.udp_options`, `net.info`, `net.read_info` and `net.write_info`. Each I/O and query
 operation is `waits`. Run `hirsel inspect --core --interface` for their full signatures.
 
 ```hirsel signatures core/host
@@ -38,6 +38,8 @@ pub fn send_file(mut w: WriteHalf, head: Bytes, mut source: HostFile, at: u64, l
 ```hirsel signatures core/net
 pub fn tcp_defaults() -> TcpOptions noalloc
 pub fn tcp_options(s: Socket) -> Result[TcpEffectiveOptions, NetError] waits noalloc
+pub fn listener_options(l: Listener) -> Result[TcpEffectiveOptions, NetError] waits noalloc
+pub fn udp_options(s: UdpSocket) -> Result[UdpEffectiveOptions, NetError] waits noalloc
 pub fn info(s: Socket) -> Result[TcpInfo, NetError] waits noalloc
 pub fn read_info(r: ReadHalf) -> Result[TcpInfo, NetError] waits noalloc
 pub fn write_info(w: WriteHalf) -> Result[TcpInfo, NetError] waits noalloc
@@ -157,9 +159,11 @@ pub type TcpOptions {
     recv_bytes: u32,
     send_bytes: u32,
     busy_poll_us: u32,
-    stamps: Option[Stamps]
+    stamps: Option[Stamps],
+    reuse_port: bool,
+    cork: bool
 }
-pub type TcpOptionUpdate: codec + key = Nodelay(bool) | QuickAck | Keepalive(Option[TcpKeepalive]) | UserTimeoutMs(u32) | NotsentLowat(u32)
+pub type TcpOptionUpdate: codec + key = Nodelay(bool) | QuickAck | Keepalive(Option[TcpKeepalive]) | UserTimeoutMs(u32) | NotsentLowat(u32) | Cork(bool)
 pub type TcpEffectiveOptions: codec + key {
     nodelay: bool,
     quick_ack_supported: bool,
@@ -171,13 +175,15 @@ pub type TcpEffectiveOptions: codec + key {
     send_bytes_requested: u32,
     send_bytes_actual: u32,
     busy_poll_us: u32,
-    stamps: Option[TimestampConfig]
+    stamps: Option[TimestampConfig],
+    reuse_port: bool,
+    cork: bool
 }
 ```
 
 `net.tcp_defaults()` returns `TcpOptions` with `nodelay: true`, `quick_ack: false`,
 `keepalive: None`, `user_timeout_ms: 0`, `notsent_lowat: 0`, `recv_bytes: 0`,
-`send_bytes: 0`, `busy_poll_us: 0`, and `stamps: None`. Servers that want low-latency
+`send_bytes: 0`, `busy_poll_us: 0`, `stamps: None`, `reuse_port: false`, and `cork: false`. Servers that want low-latency
 write pacing (such as Runner HTTP/TLS fronts) explicitly pass `notsent_lowat: 16384` in
 `host.listen_with` rather than relying on a hidden handshake side effect.
 
@@ -188,22 +194,22 @@ write pacing (such as Runner HTTP/TLS fronts) explicitly pass `notsent_lowat: 16
   options; they are validated against allowances, `SocketCeiling`, and OS support on every
   provider identically.
 - **Creation-only vs. live updates.** Buffer sizes (`recv_bytes`, `send_bytes`),
-  `busy_poll_us`, and `stamps` are creation-only (so RFC 7323 window scaling, kernel-byte
+  `busy_poll_us`, `reuse_port`, and `stamps` are creation-only (so RFC 7323 window scaling, kernel-byte
   allowances, and `OPT_ID` byte cursors stay consistent from SYN/SYN-ACK). `host.tcp_set_option`
   applies single-field atomic live updates (`Nodelay`, `QuickAck`, `Keepalive`,
-  `UserTimeoutMs`, `NotsentLowat`) on an already-connected plain TCP socket, and
+  `UserTimeoutMs`, `NotsentLowat`, `Cork`) on an already-connected plain TCP socket, and
   `host.tcp_quick_ack` re-arms one-shot `TCP_QUICKACK` on a split `ReadHalf` without
   rejoining. `net.tcp_options(s)` returns exact `getsockopt` readback in `TcpEffectiveOptions`.
 
-**Canonical refusal matrix (validate before issue; refuse, never clamp).**
+**Canonical refusal matrix.**
 
 | Failure cause | Exact `NetError` | Side effects |
 |---|---|---|
 | Invalid scalar option (`> i32::MAX`, zero keepalive field, empty `TimestampMask`, `tx_hw` with `Software`, `tx_ack` on UDP, `recv_stamped` on unstamped socket) | `Other(22)` (`EINVAL`) | Checked before issue; zero descriptor created, zero allowance reserved. |
 | Disallowed by narrowed `Net` grant (`Rule::SocketCeiling`) | `Denied` | Checked before issue; counted as capability denial; zero host effect. |
 | Active tape recording on any non-default P3 option, live update, readback, stamped I/O, or `net.info` (`G-134`) | `Other(net.RECORDING_UNSUPPORTED)` | Checked before issue; zero descriptor created, zero host I/O; tape format stays untouched. |
-| Exceeds `host.tcp.kernel_bytes` / `host.udp.kernel_bytes`, `host.net.busy_poll_us` (default `0`), `host.net.hw_timestamps` (default `false`), kernel ceiling clamp (`SO_RCVBUF`/`SO_SNDBUF` readback `< 2 × req` on Linux or `< req` on Darwin, `SO_BUSY_POLL` short readback or `EPERM`), or FD exhaustion | `Exhausted` | Descriptor closed and any partial reservation refunded atomically before returning. |
-| Unsupported on host OS/kernel/NIC or socket kind (`quick_ack`, `user_timeout_ms`, `busy_poll_us`, TCP `stamps` on Darwin; `Hardware` PHC absent; `net.info` on Unix stream / Exec pipe; TLS on a stamped socket) | `Other(net.OPTION_UNSUPPORTED)` | Descriptor closed (for open ops) or socket left unchanged (for live ops). |
+| Exceeds `host.tcp.kernel_bytes` / `host.udp.kernel_bytes`, `host.net.busy_poll_us` (default `0`), `host.net.hw_timestamps` (default `false`), `SO_BUSY_POLL` short readback or `EPERM`, or FD exhaustion | `Exhausted` | Descriptor closed and any partial reservation refunded atomically before returning. |
+| Unsupported on host OS/kernel/NIC or socket kind (`quick_ack`, `user_timeout_ms`, `busy_poll_us`, TCP `stamps` on Darwin; `Hardware` PHC absent; `net.info` on Unix stream / Exec pipe, unsupported port sharing or corking) | `Other(net.OPTION_UNSUPPORTED)` | Descriptor closed (for open ops) or socket left unchanged (for live ops). |
 
 **Host allowances and lifecycle.**
 
@@ -221,28 +227,45 @@ write pacing (such as Runner HTTP/TLS fronts) explicitly pass `notsent_lowat: 16
   `--hirsel-set=host.udp.kernel_bytes=<bytes>`<!-- doc-ref: external -->. The document holds an approved
   allowance: the option may lower it, and one above it refuses the launch, as does an invalid
   value or document.
-- `SO_RCVBUF` and `SO_SNDBUF` are read back via
-  `getsockopt` and refused with `Exhausted` if clamped below `2 × requested` on Linux or
-  `requested` on Darwin.
+- A kernel clamp on `SO_RCVBUF` or `SO_SNDBUF` is a successful request.
+  `net.tcp_options`, `net.listener_options` and `net.udp_options` report the original request
+  (zero for the host default) alongside the current `getsockopt` value. Linux applies
+  `net.core.rmem_max` and `net.core.wmem_max` before doubling the nominal bytes for bookkeeping.
+  The reported value includes this doubling and any kernel minimum. macOS reports its
+  granted size directly. A failed system call remains an error.
 - [`host.net.busy_poll_us`](../operator-settings.md#host-net-busy-poll-us) defaults to `0`
-  (accepts `0..=50_000`; values above `50_000` refuse startup). Any request with
-  `busy_poll_us > host.net.busy_poll_us` returns `Exhausted`.
+  and accepts the signed socket option range `0..=2_147_483_647`. A request above the
+  configured limit returns `Exhausted`. Linux sets and checks `SO_BUSY_POLL`.
 - [`host.net.hw_timestamps`](../operator-settings.md#host-net-hw-timestamps) defaults to
   `false`. When `false`, any `TimestampDomain::Hardware` request returns `Exhausted`.
+  Both settings come from the network settings document. Even when enabled, a provider
+  without a verified hardware clock returns `Other(net.OPTION_UNSUPPORTED)`.
 - **Listener inheritance and crossing.** A `Listener` stores its `TcpOptions` (and any
   `Stamps` clock binding) and applies them to every accepted socket, taking a separate
   `TcpKernelCharge` per accepted connection. Inherited `LISTEN_FDS` ([NET-6](#net-6-network-rules))
-  verifies existing buffer readback satisfies any nonzero requested sizes before adopting the
-  descriptor. Crossing a plain `Socket` or `Listener` between units transfers its options,
+  reads the listener’s existing buffer sizes without resizing it. Smaller buffers are valid. Crossing a plain `Socket` or `Listener` between units transfers its options,
   timestamp binding, and `TcpKernelCharge` in O(1); the charge is refunded once when the final
   owner closes the socket.
 
-**Explicit keep-outs.** `SO_REUSEPORT` is excluded from both `TcpOptions` and `UdpOptions`
-because it breaks endpoint exclusivity across same-UID processes; Hirsel achieves multi-core
-scaling via cross-unit `Listener`/`Socket` transfer (`CrossedSocket`) and zero-downtime
-restarts via launcher-brokered `LISTEN_FDS` ([NET-6](#net-6-network-rules)). `TCP_CORK` is
-excluded because it introduces hidden 200 ms cross-call kernel stall state; callers use
-vectored `host.send_pair(prefix, tail)` and explicit `nodelay: false`.
+**Port sharing and TCP corking.** Both options default to false. Both count as TCP
+tuning on a TCP socket. Support is explicit on each provider.
+
+- Linux applies `SO_REUSEPORT` before binding a listener, UDP socket or UDP group with
+  `reuse_port: true`. Port zero selects a permitted port as usual. Another socket of the
+  same effective user may bind that endpoint with the same option. Linux distributes
+  incoming connections or UDP flows among those sockets. An inherited descriptor 3 must
+  already have the option enabled when requested. A plain outgoing `connect_with` or
+  unbound `udp_open` cannot request port sharing.
+- Linux `cork: true` enables `TCP_CORK` on a connection or a listener's accepted sockets.
+  `Cork(true)` holds partial segments across writes, even with `nodelay: true`.
+  `Cork(false)` clears the cork and pushes pending output immediately. While the cork
+  stays set, Linux can still push buffered bytes when the caller sets `Nodelay(true)`
+  or when the hold reaches about 200 ms.
+- macOS returns `Other(net.OPTION_UNSUPPORTED)` for these requests. Its `SO_REUSEPORT`
+  lacks the Linux load distribution guarantee. Its documented `TCP_NOPUSH` can hold
+  output until the send buffer fills or the socket closes, with no guaranteed flush on
+  clearing it. The Windows host and `std.sim` also report these options as unsupported.
+  Providers without listener or UDP readback return the same error for those queries.
 
 **`Clock`-gated RX/TX kernel timestamps.**
 
@@ -274,9 +297,16 @@ downgraded:
   overflow drops newest and increments `host.shared_tx_stamps_dropped`), and checks
   `SO_ERROR` only after draining so healthy errqueue traffic never triggers a spurious socket
   reset. On Darwin, TCP timestamps return `Other(net.OPTION_UNSUPPORTED)` honestly.
-- **TLS interaction.** `tls.connect` and `tls.accept*` refuse any `Socket` opened with
-  `stamps: Some(_)` with `Other(net.OPTION_UNSUPPORTED)` ([TLS-1](tls.md#tls-1-client-handshake),
-  [TLS-9](tls.md#tls-9-server-handshake)).
+- **TLS interaction.** Stamped sockets support `tls.connect`, `tls.hello`, `tls.accept`
+  and their presenting, verified, ticket and profiled forms. `recv_stamped` and
+  `shared_take_stamped` return the TCP receive stamp of the read completing the encrypted
+  record. A read may span records and a record may span reads. The stamp is `Coalesced`
+  and is retained for every piece of that record, or `Unavailable` if absent. EOF has no
+  stamp. It measures ciphertext arrival, never plaintext delivery. The record decoder
+  receives only stream bytes. Ancillary messages are separate, pending TX completions
+  drain separately before waiting, and ordinary TLS writes request no TX completions.
+  Peer verification follows [TLS-1](tls.md#tls-1-client-handshake) and
+  [TLS-9](tls.md#tls-9-server-handshake).
 
 **Portable TCP transport metrics (`net.info`).**
 
@@ -339,7 +369,7 @@ and requires no `Clock` capability (only relative durations and counters).
 **`G-134` tape fail-closed gate.** Plain `host.connect`, `host.listen`, and
 `connect_with`/`listen_with` with `opts == net.tcp_defaults()` continue to record and replay
 identically. Every non-default `TcpOptions` open, `tcp_set_option`, `tcp_quick_ack`,
-`net.tcp_options`, `recv_stamped`, `shared_take_stamped`, `shared_send_stamped`,
+`net.tcp_options`, `net.listener_options`, `net.udp_options`, UDP port sharing, `recv_stamped`, `shared_take_stamped`, `shared_send_stamped`,
 `shared_tx_stamp`, `net.info`, `net.read_info`, `net.write_info`, and `host.shared_info`
 checks active recording before issue and returns `Error(Other(net.RECORDING_UNSUPPORTED))`
 without creating a descriptor, charging an allowance, or mutating the tape. This covers
@@ -1189,7 +1219,14 @@ a replay and a served Net make the same checks.
 ```hirsel core
 pub opaque resource type UdpSocket
 pub type Steer = Hash | Quic
-pub type UdpOptions = UdpOptions(slots: u32, slot_bytes: u32, recv_bytes: u32, send_bytes: u32, busy_poll_us: u32, stamps: Option[Stamps])
+pub type UdpOptions = UdpOptions(slots: u32, slot_bytes: u32, recv_bytes: u32, send_bytes: u32, busy_poll_us: u32, stamps: Option[Stamps], reuse_port: bool)
+pub type UdpEffectiveOptions: codec + key {
+    recv_bytes_requested: u32,
+    recv_bytes_actual: u32,
+    send_bytes_requested: u32,
+    send_bytes_actual: u32,
+    reuse_port: bool
+}
 pub type UdpPacket = UdpPacket(peer: Addr, at: u64, len: u64, truncated: bool, ecn: u8, stamp: Option[RxStamp])
 pub type UdpTx = UdpTx(to: Addr, at: u64, len: u64, ecn: u8, dscp: u8)
 
@@ -1244,15 +1281,10 @@ and `slot_bytes` a multiple of 8 from 1,536 to 65,792. `recv_bytes` and `send_by
 the socket's kernel receive and send buffer sizes in bytes (`0` keeps the host's default;
 values above `2^31 − 1` are invalid). Invalid option values return `Other(22)` (`EINVAL`)
 before issue. Every option has an effect on every provider; there is no option a host may
-ignore. On the host, each explicit buffer size is bounded by the process's `host.udp.kernel_bytes`
-allowance (Host allowance below) and by the kernel's ceiling: a request over either bound is
-refused with `Exhausted`, never silently clamped. On Linux, `SO_RCVBUF` and `SO_SNDBUF` double
-the requested size in the kernel to account for per-datagram bookkeeping (`socket(7)`), and the
-kernel silently clamps requests above `net.core.rmem_max` or `net.core.wmem_max` before
-doubling; the host reads each option back and refuses creation with `Exhausted` if the granted
-size is below `2 × requested`. On macOS, `SO_RCVBUF` and `SO_SNDBUF` are not doubled, and the
-host likewise reads each option back and refuses creation with `Exhausted` if `setsockopt`
-fails or the granted size is below `requested`.
+ignore. A request over the process's `host.udp.kernel_bytes` allowance returns `Exhausted`.
+A kernel clamp succeeds. `net.udp_options` reports requested and actual receive and send
+sizes as defined in [NET-1a](#net-1a-socket-option-allowance-timestamp-and-info-contract).
+Every group member reads the same socket. `net.udp_defaults()` disables port sharing.
 
 **Datagram sizes.** A datagram payload is at most 65,507 bytes on IPv4 and 65,527 on IPv6,
 the largest a UDP header's length field and the IP header allow without jumbograms. A send
@@ -1395,10 +1427,10 @@ with exactly these named exceptions, which `std.sim.udp` models in the same way:
 Apart from these, every datagram the host takes from the kernel is delivered once, in the
 kernel's order. The host never drops one to make room.
 
-**Groups and steering.** A group is one kernel socket bound without `SO_REUSEPORT`, so no
-other socket, of this run or of any process of the same user, can share its endpoint (the
-kernel admits a same-user socket only when both set the option, `udp.c:157-159`). The host
-owns all dispatch. Its **intake**, the group's own pool of `slots` slots and the kernel
+**Groups and steering.** A group binds one kernel socket. By default the group has
+exclusive use of the endpoint. With `reuse_port: true`, the kernel selects a socket first.
+The host then steers datagrams received on the group's socket among its members.
+Its **intake**, the group's own pool of `slots` slots and the kernel
 socket, lives on the poller of the slot where `udp_bind_group` ran, for the group's whole
 life. The intake splits every record into its datagrams first and steers each one alone, so
 two connections on one address and port tuple can reach two members. It copies each datagram

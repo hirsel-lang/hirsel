@@ -2,7 +2,11 @@
 const socket_allowances: Inline[u64, 3] = [0, 0, 0]
 
 // One more than each bound allowance, TCP then UDP.
-const socket_limits: Inline[u64, 2] = [0, 0]
+const socket_limits: Inline[u64, 4] = [0, 0, 0, 0]
+
+const settings_busy: Inline[u64, 2] = [0x6c6f705f79737562, 0x73755f6c]
+
+const settings_hardware: Inline[u64, 2] = [0x73656d69745f7768, 0x73706d6174]
 
 const settings_kernel_bytes: Inline[u64, 2] = [0x625f6c656e72656b, 0x73657479]
 
@@ -109,9 +113,16 @@ fn bind_allowance(section: u64, given: u64, slot: u64) -> bool noalloc {
 @private_kernel
 fn network_controls(settings: u64) -> bool noalloc {
     let limits = rt.global(socket_limits)
-    let ok = bind_allowance(rt.global(settings_tcp), rt.load64(settings + 24), limits)
+    let busy = settings_load(rt.global(settings_busy), 12, 0, 0x7fffffff, 0)
+    let hardware = settings_load(rt.global(settings_hardware), 13, 0, 1, 0)
+    let ok = busy.error == 0
+        && hardware.error == 0
+        && bind_allowance(rt.global(settings_tcp), rt.load64(settings + 24), limits)
         && bind_allowance(rt.global(settings_udp), rt.load64(settings + 32), limits + 8)
-    if !ok {
+    if ok {
+        rt.atomic_store64(limits + 16, busy.value, Release)
+        rt.atomic_store64(limits + 24, hardware.value, Release)
+    } else {
         let reported = launch_write(2, rt.global(network_refused), 38)
     }
     ok
@@ -206,16 +217,43 @@ fn release_buffers(udp: bool, charge: u64) noalloc {
 }
 
 @private_kernel
-fn buffer_holds(fd: u64, name: u64, size: u64) -> u64 noalloc {
-    let p = rt.stack_alloc(8, 8)
-    let error = socket_read(fd, socket_level(), name, p)
-    let least = if apple() {
-        size
-    } else {
-        2 * size
-    }
-    if error == 0 && rt.load32(p) < least {
+fn tuning_limit(busy: u64, hardware: bool) -> u64 noalloc {
+    let limits = rt.global(socket_limits)
+    if busy > rt.atomic_load64(limits + 16, Acquire)
+        || (hardware && rt.atomic_load64(limits + 24, Acquire) == 0) {
         13
+    } else if hardware {
+        0x4000000200000008
+    } else {
+        0
+    }
+}
+
+@private_kernel
+fn apply_busy_poll(fd: u64, busy: u64) -> u64 noalloc {
+    let p = rt.stack_alloc(8, 8)
+    let mut error = 0
+    if busy != 0 {
+        error = tcp_set(fd, 1, 46, busy)
+        if error == 0 {
+            error = socket_read(fd, 1, 46, p)
+            if error == 0 && rt.load32(p) < busy {
+                error = 13
+            }
+        } else if error == net_error(1).error {
+            error = 13
+        }
+    }
+    error
+}
+
+@private_kernel
+fn read_buffers(fd: u64, requested: u64, dst: u64) -> u64 noalloc {
+    rt.store32(dst, requested)
+    rt.store32(dst + 8, requested >> 32)
+    let error = socket_read(fd, socket_level(), buffer_option(false), dst + 4)
+    if error == 0 {
+        socket_read(fd, socket_level(), buffer_option(true), dst + 12)
     } else {
         error
     }
@@ -230,9 +268,7 @@ fn apply_buffers(fd: u64, opts: u64) -> u64 noalloc {
         if size != 0 {
             let name = buffer_option(i == 1)
             error = tcp_set(fd, socket_level(), name, size)
-            if error == 0 {
-                error = buffer_holds(fd, name, size)
-            }
+
         }
         i = i + 1
     }

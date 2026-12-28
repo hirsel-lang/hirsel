@@ -3673,7 +3673,7 @@ without affinity.
 
 A Place or Place class may declare `NetAllowances { tcp_kernel_bytes: u64,
 udp_kernel_bytes: u64, busy_poll_us: u32, hw_timestamps: bool }` (default all-zero/false,
-bounded by `busy_poll_us <= 50_000`).
+bounded by the signed socket option range `busy_poll_us <= 2_147_483_647`).
 
 - **Room isolation.** Declaring `busy_poll_us > 0` or `hw_timestamps == true` forces
   `Room::Process` and causes deploy preview to refuse an explicit `Room::Pool(name)` or

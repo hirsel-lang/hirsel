@@ -1047,7 +1047,7 @@ can request local founder placement, which also verifies its Catalog attestation
   Laws `fleet_core_allowances_require_process`, `fleet_core_allowances_batch_move_restart`,
   `fleet_core_allowances_upgrade` and `fleet_core_allowances_drain`.
 - **Network allowances and capabilities.** Because [NET-1a](net.md#net-1a-socket-option-allowance-timestamp-and-info-contract)
-  refuses rather than clamps socket options and allowances, a Place or Place class may
+  charges nominal buffer requests even when the kernel grants less, a Place or Place class may
   declare `NetAllowances { tcp_kernel_bytes: u64, udp_kernel_bytes: u64, busy_poll_us: u32,
   hw_timestamps: bool }` (persisted on the Fleet Place row; default all-zero/false preserves
   backwards compatibility). Each host Place worker's volatile incarnation report (`MoveReport`)

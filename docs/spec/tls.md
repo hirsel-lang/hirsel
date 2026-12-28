@@ -134,10 +134,10 @@ pub fn connect(n: Net, take s: Socket, name: String, trust: Trust, alpn: List[St
 - **STARTTLS.** `s` may be a socket that `net.join` rebuilt after a plaintext exchange
   ([NET-7](net.md#net-7-owned-connections)). The handshake treats it as it treats any
   socket from `host.connect`.
-- **Stamped sockets.** A socket with `Stamps` configured (`stamps: Some(_)`,
-  [NET-1a](net.md#net-1a-socket-option-allowance-timestamp-and-info-contract))
-  cannot be upgraded to TLS; `tls.connect` and `tls.connect_presenting` refuse it with
-  `Other(net.OPTION_UNSUPPORTED)` before any handshake bytes are sent.
+- **Stamped sockets.** `tls.connect` and its presenting and profiled forms preserve
+  timestamping. Stamps refer to TCP bytes carrying records, as defined in
+  [NET-1a](net.md#net-1a-socket-option-allowance-timestamp-and-info-contract).
+  Ancillary messages and TX completions never enter the handshake byte stream.
 
 The following checks run in order, before issue. Each refuses with no host effect.
 
@@ -2981,10 +2981,10 @@ the connection, and has no other host effect:
    Certificate message body that `tls.connect` reads. The check
    examines only the outer structure and verifies no signature.
 3. `alpn` breaks TLS-1's limits: `Tls(Alpn)`.
-4. `s` was opened with kernel timestamping (`stamps: Some(_)`): `Other(net.OPTION_UNSUPPORTED)`
-   (TLS ciphertext record boundaries do not map 1:1 to plaintext reads or TCP segments, so
-   both `tls.connect` and `tls.accept*` refuse stamped sockets rather than silently dropping
-   or misattributing stamps).
+
+`tls.hello`, `accept` and their verified, profiled and ticket forms preserve TCP
+timestamps under [NET-1a](net.md#net-1a-socket-option-allowance-timestamp-and-info-contract).
+The handshake and certificate checks apply unchanged.
 
 When the provider is asked to perform the handshake, these failures are possible:
 

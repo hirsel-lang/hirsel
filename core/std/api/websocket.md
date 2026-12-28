@@ -187,7 +187,7 @@ One `deadline` covers lookup, TCP, TLS and the opening.
 They apply before TLS or the opening sends a byte, and `connect` passes `net.tcp_defaults()`.
 `notsent_lowat` bounds the data the kernel holds unsent, which keeps queued frames short on a slow or lossy path.
 An option the grant, host or a tape recording refuses is `Network` with the cause that [NET-1a](../../../docs/spec/net.md#net-1a-socket-option-allowance-timestamp-and-info-contract) names.
-`wss` refuses `stamps`.
+On `wss`, socket timestamps describe the encrypted TCP bytes.
 
 `Config.max_payload` bounds each frame and each reassembled message.
 It must be a power of two of at least 128, so every control frame fits.

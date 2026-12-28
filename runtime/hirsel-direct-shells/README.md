@@ -765,6 +765,8 @@ pointers. TLS keys are borrowed Secret designations.
 | 246 | 6 | host.recv_stamped | buf*, max, until, clock, deadline, RxStampAbi pointer | bytes read | bytes appended |
 | 246 | 7 | host.connect_with | address, 0, five option words, stamp clock, until, clock, deadline | Socket | 0 |
 | 246 | 8 | host.listen_with | writable address, backlog, five option words, stamp clock | Listener | 0 |
+| 246 | 9 | net.udp_options | writable UdpEffectiveOptionsAbi[3] | 0 | 0 |
+| 246 | 10 | net.listener_options | writable TcpEffectiveOptionsAbi[6] | 0 | 0 |
 | 247 | 0 | host.open_datagram | null | UnixDatagram | 0 |
 | 247 | 1 | host.bind_datagram | root*, path* | UnixDatagram | 0 |
 | 247 | 2 | host.connect_datagram | root*, path* | 0 | 0 |
@@ -811,8 +813,8 @@ address block or denied authority returns 1. Invalid option scalars return
 `Other(22)` (`0x1600000008`). Stamps, unsupported socket options and
 Darwin quick ACK, user timeout or busy polling return
 `Other(net.OPTION_UNSUPPORTED)` (`0x4000000200000008`). Linux has
-the default zero busy-poll allowance. Exceeding it or receiving less than
-the requested kernel buffer returns `Exhausted` (13). A failed option
+a default zero busy-poll allowance. Exceeding it returns `Exhausted` (13).
+A kernel buffer clamp succeeds and readback reports the actual value. A failed option
 closes the newly opened descriptor, leaving an existing listener usable.
 
 ### TCP and datagrams
@@ -826,18 +828,20 @@ u64 words. Brackets give word counts. Pass `[0, 0, 0]` for Never and
 blocks stay unchanged on refusal.
 
 Op 246 takes a Socket in modes 0, 1 and 3, ReadHalf in 2, 4 and 6,
-WriteHalf in 5 and Net in 7 and 8. Modes 7 and 8 start with the ten
+WriteHalf in 5, Net in 7 and 8, UdpSocket in 9 and Listener in 10. Modes 7 and 8 start with the ten
 words of op 245. Set the backlog to zero for connect. Only listen writes
 the bound address back. The eleventh word is a Clock handle when stamps
 are present and zero otherwise. The flags word retains bits 0–3 above
 and adds bits 4–9 in order for hardware domain, rx, tx_sched, tx_sw,
-tx_hw and tx_ack. Live Linux rejects hardware stamps with Exhausted.
+tx_hw and tx_ack. Bits 12 and 13 are reuse_port and cork. Live Linux requires
+the hardware allowance and a provider with a hardware clock for hardware stamps.
 Use op 246 mode 8 for stamped listeners. Op 245 lacks a stamp clock.
 Under a recording provider, ops 245 and 246 on a live Net accept only default
 listen and connect options. Other calls return code 0x40000003 without a host call.
-UDP open and bind return the same code for a busy poll or timestamps.
+UDP open and bind return the same code for a busy poll, port sharing or timestamps.
 
-Mode 0 writes six words. Each pair packs the first u32 low.
+Modes 0 and 10 write six words. Each pair packs the first u32 low.
+Mode 9 writes the two buffer pairs in order followed by a reuse_port boolean.
 
 | Word | Effective options |
 |---|---|
@@ -858,6 +862,7 @@ Mode 1 uses the NetOp 33 selectors. Zero every unused argument.
 | 3 | Keepalive on | idle_s | interval_s | count |
 | 4 | UserTimeoutMs | milliseconds | 0 | 0 |
 | 5 | NotsentLowat | bytes | 0 | 0 |
+| 6 | Cork | 0 or 1 | 0 | 0 |
 
 Modes 3–5 write the same 104 bytes as shared_info. Mode 6 writes the
 same two words as shared_take_stamped, `[present | domain << 8 |
@@ -883,8 +888,8 @@ scalar arguments are u64.
 
 UDP options occupy four words. Pack slots and slot_bytes, recv_bytes and
 send_bytes, busy_poll_us and stamp flags as low/high u32 pairs, followed
-by the stamp clock. Live explicit buffer requests reserve the nominal
-sizes and verify kernel readback before publishing any handle. The live
+by the stamp clock. Bit 2 of the UDP flags enables reuse_port. Live explicit
+buffer requests reserve the nominal sizes. Mode 9 reads the granted sizes. The live
 group binds once and appends member handles in index order for Hash (0)
 or Quic (1). The address result carries the assigned port. Try-receive
 returns packet count in value and appended bytes in written, both zero

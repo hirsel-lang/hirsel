@@ -195,6 +195,100 @@ fn wire_net_info_loopback(n: Net, _c: Clock, _tasks: Tasks) waits {
 }
 
 @test
+fn reuse_port_dispatches_and_uncork_delivers_one_write(n: Net, c: Clock) waits {
+    let any = Addr(ip: V4(127, 0, 0, 1), port: 0)
+    let mut opts = net.tcp_defaults()
+    assert(!opts.reuse_port && !opts.cork)
+    opts.reuse_port = true
+    opts.recv_bytes = 16777216
+    let (take first, address) = result.unwrap(host.listen_with(n, any, 16, opts))
+    let (take second, same) = result.unwrap(host.listen_with(n, address, 16, opts))
+    assert(address.port != 0 && address == same)
+    let mut left = take first
+    let mut right = take second
+    let effective = result.unwrap(net.listener_options(left))
+    assert(effective.reuse_port && effective.recv_bytes_requested == 16777216)
+    let mut routed_left = false
+    let mut routed_right = false
+    let until = At(c, host.mono_ns(c) + 5000000000)
+    for i in 0u64 .. 64 {
+        let client = result.unwrap(host.connect(n, address, until))
+        let local = result.unwrap(net.local_addr(client))
+        let (take accepted, peer) = match host.accept(mut left, At(c, 0)) {
+            Ok(take pair) => {
+                routed_left = true
+                take pair
+            },
+            Error(TimedOut) => {
+                routed_right = true
+                result.unwrap(host.accept(mut right, until))
+            },
+            Error(
+                Denied
+                    | Refused
+                    | Unreachable
+                    | InUse
+                    | Reset
+                    | Aborted
+                    | Other(..)
+                    | Tls(..)
+                    | BoundNotListening(..)
+                    | Oversize(..)
+                    | Exhausted
+                    | NoSpace,
+            ) => fail("accept failed"),
+        }
+        assert(peer == local)
+        if i == 0 {
+            let child = result.unwrap(net.tcp_options(accepted))
+            assert(child.recv_bytes_requested == 16777216)
+            assert(child.recv_bytes_actual == effective.recv_bytes_actual)
+            let mut socket = take client
+            result.unwrap(host.tcp_set_option(mut socket, Cork(true)))
+            let held = result.unwrap(net.tcp_options(socket))
+            assert(held.cork && held.nodelay)
+            let (take r, take writer) = net.split(take socket)
+            let (take reader, take w) = net.split(take accepted)
+            let mut out = take writer
+            let mut input = take reader
+            let mut buf: Bytes = list.with_capacity(12)
+            assert(result.unwrap(host.send_pair(mut out, b"head", b"", until)) == 4)
+            assert(result.unwrap(host.send_pair(mut out, b"body", b"", until)) == 4)
+            let Error(TimedOut) = host.recv_bounded(mut input, mut buf, 12, At(c, 0)) else {
+                fail("cork leaked a partial segment")
+            }
+            assert(result.unwrap(net.write_info(out)).unsent_bytes == Some(8u32))
+            let mut joined = result.unwrap(net.join(take r, take out))
+            result.unwrap(host.tcp_set_option(mut joined, Cork(false)))
+            assert(!result.unwrap(net.tcp_options(joined)).cork)
+            assert(result.unwrap(host.recv_bounded(mut input, mut buf, 12, until)) == 8)
+            assert(buf == b"headbody")
+            let _ = take w
+        }
+        if routed_left && routed_right {
+            break
+        }
+    }
+    assert(routed_left && routed_right)
+    let udp = UdpOptions(
+        slots: 2,
+        slot_bytes: 1536,
+        recv_bytes: 16777216,
+        send_bytes: 8192,
+        busy_poll_us: 0,
+        stamps: None,
+        reuse_port: true,
+    )
+    let (take a, bound) = result.unwrap(host.udp_bind(n, any, udp))
+    let (take b, shared) = result.unwrap(host.udp_bind(n, bound, udp))
+    let buffers = result.unwrap(net.udp_options(a))
+    assert(bound == shared && buffers.reuse_port && buffers == result.unwrap(net.udp_options(b)))
+    assert(buffers.recv_bytes_requested == 16777216 && buffers.recv_bytes_actual != 0)
+    assert(buffers.recv_bytes_actual == effective.recv_bytes_actual)
+    assert(buffers.send_bytes_requested == 8192 && buffers.send_bytes_actual == 16384)
+}
+
+@test
 fn p3_tcp_options_loopback(n: Net, _c: Clock, _tasks: Tasks) waits {
     let listener_opts = TcpOptions(
         nodelay: false,
@@ -206,6 +300,8 @@ fn p3_tcp_options_loopback(n: Net, _c: Clock, _tasks: Tasks) waits {
         send_bytes: 0,
         busy_poll_us: 0,
         stamps: None,
+        reuse_port: false,
+        cork: false,
     )
     let (
         listener0,
@@ -286,6 +382,8 @@ fn p3_tcp_options_loopback(n: Net, _c: Clock, _tasks: Tasks) waits {
         send_bytes: 0,
         busy_poll_us: 10,
         stamps: None,
+        reuse_port: false,
+        cork: false,
     )
     let busy_refused = if let Error(
         Exhausted,
@@ -371,6 +469,8 @@ fn p3_tcp_stamps_loopback(n: Net, c: Clock, _tasks: Tasks) waits {
                 tx_ack: false,
             ),
         )),
+        reuse_port: false,
+        cork: false,
     )
     let hw_refused = if let Error(
         Exhausted,
@@ -430,6 +530,8 @@ fn p3_tcp_stamps_loopback(n: Net, c: Clock, _tasks: Tasks) waits {
             domain: Software,
             mask: TimestampMask(rx: true, tx_sched: true, tx_sw: true, tx_hw: false, tx_ack: true),
         )),
+        reuse_port: false,
+        cork: false,
     )
     let (
         l0,
@@ -693,6 +795,7 @@ fn p3_udp_stamps_loopback(n: Net, c: Clock, _tasks: Tasks) waits {
                 tx_ack: true,
             ),
         )),
+        reuse_port: false,
     )
     let tx_ack_refused = if let Error(Other(22)) = host.udp_open(n, false, bad_tx_ack) {
         true
@@ -711,6 +814,7 @@ fn p3_udp_stamps_loopback(n: Net, c: Clock, _tasks: Tasks) waits {
         send_bytes: 0,
         busy_poll_us: 10,
         stamps: None,
+        reuse_port: false,
     )
     let busy_refused = if let Error(Exhausted) = host.udp_open(n, false, busy_opts) {
         true
@@ -739,6 +843,7 @@ fn p3_udp_stamps_loopback(n: Net, c: Clock, _tasks: Tasks) waits {
                 tx_ack: false,
             ),
         )),
+        reuse_port: false,
     )
     let hw_refused = if let Error(
         Exhausted,
@@ -769,6 +874,7 @@ fn p3_udp_stamps_loopback(n: Net, c: Clock, _tasks: Tasks) waits {
                 tx_ack: false,
             ),
         )),
+        reuse_port: false,
     )
     let mut strict_rules: List[Rule] = list.new()
     list.push(

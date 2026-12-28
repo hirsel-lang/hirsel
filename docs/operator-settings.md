@@ -1014,7 +1014,7 @@ Net binds this `PollOrder` when creating the reactor. Rotating starts with a wai
 
 ## `host.net.busy_poll_us`
 
-Net binds this `u32` when creating the reactor. Defaults to 0 microseconds. Accepts 0 through 50,000; values above 50,000 refuse startup. Any socket request with `busy_poll_us` above this ceiling returns Exhausted.
+Net binds this `u32` when creating the reactor. Defaults to 0 microseconds. The operator can allow up to 2,147,483,647 microseconds, the largest signed socket option value. Any socket request with `busy_poll_us` above this ceiling returns Exhausted.
 
 <a id="host-net-hw-timestamps"></a>
 
