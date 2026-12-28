@@ -48,7 +48,9 @@ stages portable workloads, dispatches measurements to the unreserved boxes in
 `/path/to/hirsel-perf-snapshots/mine/coverage.json` with schema
 `hirsel.perf.coverage/1`. An axis is `unmeasured` when the sweep ran a workload for it
 and got no samples; `unmeasured` on the axis lists each such workload and why. An axis
-is `cold` when no workload lit it and none was lost.
+is `cold` when no workload lit it and none was lost. Each discovery queue reports its
+full count and previews up to 32 findings. If the summary would reach 250 KB, it keeps
+axis scores and counts and omits the previews and per-workload lists.
 
 `executed_arm64` is covered when the ARM64 build of a mirrored workload ran under
 `qemu-aarch64` on its box and gave the x86-64 answer. The run is no timing.
@@ -109,13 +111,18 @@ Each workload receipt records `inputs.kit_sha`, `inputs.workload_source_sha` and
 `inputs.peer_sha`. A sweep reuses a verified pair for up to a day when all three match,
 subject to the shorter product schedules above. Missing inputs, a failed pair or
 `mine --force` require another measurement. A hit keeps the original host, time, samples
-and findings. The miner rebuilds the index, scores and snapshots from the entire selection.
+and findings. With a single shared kit revision the miner checks portable receipts before
+assigning boxes. During a kit rollout it checks against the selected host's revision.
+The miner rebuilds the index, scores and snapshots from the entire selection.
 
 The longest waiting portable row goes to the emptiest eligible measurement box, breaking
 ties by load per CPU. The miner prefers the PMU boxes for timings and the least loaded
 eligible general box with the same kit for preparation. It streams the prepared tree
 between them, rechecking reservations and kit revisions. A single eligible host can do both.
-Product rows run on general boxes. Cycles count when the load that the runner recorded
+A reservation or failed timing lock returns the affected row to the queue. A retry shares
+the row's original deadline. When no eligible host answers, the queue waits one second
+between probes and retries up to four times. Product rows run on general boxes.
+Cycles count when the load that the runner recorded
 before and after the row is at most 1. Only profiling and measurement hold
 `portable-run.lock`. A workload with
 `needs_idle_box` has its box to itself among the portable rows. A row may work for twice its
@@ -127,7 +134,7 @@ up.
 A classic row reads its sources and data from `~/.cache/hirsel-bench-peers` on the least
 loaded box that holds them. The miner keeps a copy in `inputs/` beside the receipts and
 refreshes it by content. The build and measurement boxes can both use this copy. When
-every holder is reserved or away, the miner measures the kept copy again. If there is no
+every holder is reserved or away, the miner uses the kept copy and its content stamp. If there is no
 copy either, the row's receipt names the missing inputs. For compiler timing, the build
 itself is the measured operation and stays on the measurement box.
 
@@ -135,7 +142,9 @@ itself is the measured operation and stays on the measurement box.
 function claims, follow under "Everything else" with their split by code and their top
 functions. `mine/whole_stack.md` keeps a row or a reason for every vein baseline. When a
 sweep loses a workload's evidence, its rows keep their last figures, flagged with the kit
-those came from.
+those came from. `VEINS-detail.md` holds the individual findings, workload evidence and
+any sections that would take the main report to 150 KB. Board C labels instrumented
+evidence builds separately from clean warm no-ops.
 
 `Priority` is `0.35 * share + 0.65 * bench gap leverage`. The share is the vein's cycle
 share, or its instruction share when no cycles were counted. The leverage sums, over the
@@ -143,7 +152,9 @@ apps a vein is in, its cycle share there times `max(0, 1 - 1 / ratio)`, where `r
 far Hirsel is behind that app's external peer. A run against the base kit is a regression
 check and never counts as a peer.
 
-A portable workload takes its ratio from its own paired run. A classic suite takes it from
+The live portfolio lists paired cycle ratios by clean portable row. Its workload bench
+names the worst clean row. A function's gap and leverage use only the row that supplied
+its profile. A contaminated profile has no paired ratio. A classic suite takes its ratio from
 the newest live receipt for that suite, from the row of the case the miner profiles;
 `tools/perf/model/bench.hirsel` holds the map and the rule. A bench loses weight as it ages,
 when it measured another kit and when its receipt is unqualified. `VEINS.md` prints each one

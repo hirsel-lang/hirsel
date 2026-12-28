@@ -62,6 +62,14 @@ fn crowd(running: List[Ran], host: String) -> (u64, bool) {
     (n, alone)
 }
 
+fn idle_loads(hosts: List[String]) -> Map[String, u64] {
+    let mut out: Map[String, u64] = map.new()
+    for host in hosts {
+        map.insert(mut out, clone(host), 0u64)
+    }
+    out
+}
+
 /// Runs a queue on a virtual clock and returns each row's box and end, in the order they ended.
 /// Box `lost` is reserved as soon as a row that started on it at or after `at` looks.
 fn swept(rows: List[fanout.QueuedRow], lost: String, at: u64) -> (List[Ran], List[String]) {
@@ -70,22 +78,13 @@ fn swept(rows: List[fanout.QueuedRow], lost: String, at: u64) -> (List[Ran], Lis
     let mut ended: List[Ran] = []
     let mut dropped: List[String] = []
     let mut now = 0u64
-    let mut left = false
+    let mut loads = idle_loads(["a", "b"])
     loop {
-        for id in fanout.stranded(mut q) {
-            list.push(mut dropped, clone(id))
-        }
-        while let Some(s) = fanout.start_next(mut q, map.new()) {
+        while let Some(s) = fanout.start_next(mut q, loads) {
             assert(list.contains(s.row.hosts, s.host))
             if s.host == lost && now >= at {
-                assert(!left, "\(s.row.id) was offered a lost box")
-                left = true
-                if !fanout.leave_box(mut q, s.row.id) {
-                    list.push(mut dropped, clone(s.row.id))
-                }
-                for id in fanout.stranded(mut q) {
-                    list.push(mut dropped, clone(id))
-                }
+                assert(option.is_some(map.remove(mut loads, lost)))
+                assert(fanout.retry_box(mut q, s.row.id, 0))
                 continue
             }
             let (n, alone) = crowd(running, s.host)
@@ -98,12 +97,17 @@ fn swept(rows: List[fanout.QueuedRow], lost: String, at: u64) -> (List[Ran], Lis
         // No box with room sits beside a waiting row that it accepts.
         for w in q.waiting {
             for host in w.hosts {
+                if !map.contains(loads, host) {
+                    continue
+                }
                 let (n, alone) = crowd(running, host)
                 assert(n == 2 || alone || w.alone && n > 0)
             }
         }
         if list.is_empty(running) {
-            assert(list.is_empty(q.waiting))
+            for waiting in q.waiting {
+                list.push(mut dropped, clone(waiting.id))
+            }
             return (ended, dropped)
         }
         let mut first = 0u64
@@ -147,7 +151,7 @@ fn the_longest_waiting_row_starts_first_on_the_emptiest_box() {
         queued("idle", 20, true, both),
     ])
     let mut got: List[(String, String)] = []
-    while let Some(s) = fanout.start_next(mut q, map.new()) {
+    while let Some(s) = fanout.start_next(mut q, idle_loads(both)) {
         list.push(mut got, (clone(s.row.id), clone(s.host)))
     }
     assert(got == [("long", "a"), ("middle", "b"), ("short", "a")])
@@ -165,9 +169,9 @@ fn a_row_starts_on_the_least_loaded_box_and_waits_for_a_quiet_one() {
         (List[(String, u64)], List[String]),
     ] = [
         ([("a", 1622), ("b", 400), ("c", 30)], ["c", "b", "c", "b", "a"]),
-        ([("b", 999), ("c", 1000)], ["b", "b", "a"]),
+        ([("b", 999), ("c", 1000)], ["b", "b"]),
         ([("a", 3000), ("b", 2000), ("c", 1000)], ["c", "b", "a", "c", "b", "a"]),
-        ([], ["a", "b", "c", "a", "b", "c"]),
+        ([], []),
     ]
     for (loads, expected) in cases {
         let mut seen: Map[String, u64] = map.new()
@@ -204,11 +208,36 @@ fn a_box_reserved_during_a_sweep_passes_its_rows_on() {
     // A row already running elsewhere does not come back to it either.
     let all: List[String] = ["a", "b", "c"]
     let mut q = fanout.row_queue([queued("x", 9, true, all), queued("y", 8, true, all)])
-    assert(option.unwrap(fanout.start_next(mut q, map.new())).host == "a")
-    assert(option.unwrap(fanout.start_next(mut q, map.new())).host == "b")
-    assert(fanout.leave_box(mut q, "x") && fanout.leave_box(mut q, "y"))
-    assert(option.unwrap(fanout.start_next(mut q, map.new())).host == "c")
-    assert(fanout.start_next(mut q, map.new()) == None)
+    let loads = idle_loads(all)
+    assert(option.unwrap(fanout.start_next(mut q, loads)).host == "a")
+    assert(option.unwrap(fanout.start_next(mut q, loads)).host == "b")
+    assert(fanout.retry_box(mut q, "x", 0) && fanout.retry_box(mut q, "y", 0))
+    let open = idle_loads(["c"])
+    assert(option.unwrap(fanout.start_next(mut q, open)).host == "c")
+    assert(fanout.start_next(mut q, open) == None)
+}
+
+@test
+fn a_whole_wave_waits_for_reservations_without_losing_its_boxes() {
+    let mut rows: List[fanout.QueuedRow] = []
+    for i in 0u64 .. 25u64 {
+        list.push(mut rows, queued("row-\(i)", i, true, ["a", "b"]))
+    }
+    let mut q = fanout.row_queue(rows)
+    for _ in 0u64 .. fanout.MAX_TRANSIENT_RETRIES {
+        assert(fanout.start_next(mut q, map.new()) == None)
+        assert(list.len(q.waiting) == 25)
+    }
+    let first = option.unwrap(fanout.start_next(mut q, idle_loads(["a"])))
+    assert(first.host == "a" && fanout.retry_box(mut q, first.row.id, 0))
+    let mut ended: List[String] = []
+    while let Some(next) = fanout.start_next(mut q, idle_loads(["b"])) {
+        assert(next.host == "b" && !list.contains(ended, next.row.id))
+        assert(!fanout.retry_box(mut q, next.row.id, fanout.MAX_TRANSIENT_RETRIES))
+        assert(option.is_some(fanout.end_row(mut q, next.row.id)))
+        list.push(mut ended, clone(next.row.id))
+    }
+    assert(list.len(ended) == 25 && list.is_empty(q.waiting) && list.is_empty(q.running))
 }
 
 fn serve(take port: Served[ExecOp], take hand: ClockHand) -> bool waits {

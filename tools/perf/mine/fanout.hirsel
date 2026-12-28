@@ -1,3 +1,6 @@
+pub const ALL_RESERVED: String =
+    "no unreserved pool hosts available (all candidates reserved in pick-box.reserved; route to a reusable large Boat VM)"
+
 pub const DEFAULT_WALL_BUDGET_S: u64 = 90u64
 
 pub fn default_pool_hosts() -> List[String] {
@@ -202,9 +205,7 @@ pub fn plan_fanout(
         }
     }
     if list.is_empty(available) {
-        return Error(
-            "no unreserved pool hosts available (all candidates reserved in pick-box.reserved; route to a reusable large Boat VM)",
-        )
+        return Error(ALL_RESERVED)
     }
     let eff_concurrency = if req.max_concurrency == 0u64 {
         list.len(available)
@@ -273,6 +274,12 @@ pub fn plan_fanout(
 /// How many rows one box carries at once. One builds while the other holds the timing lock.
 pub const ROWS_PER_BOX: u64 = 2u64
 
+/// A reservation or a shared timing lock can clear shortly after a sweep probes it. Keep a
+/// portable row in the wave for a few fresh probes before treating the box as failed.
+pub const MAX_TRANSIENT_RETRIES: u64 = 4u64
+
+pub const RETRY_WAIT_NS: u64 = 1000000000u64
+
 /// A portable row and the boxes that can still run it. A row that is `alone` shares its box
 /// with no other row.
 pub type QueuedRow: key {
@@ -336,13 +343,6 @@ fn room(q: RowQueue, row: QueuedRow, host: String) -> Option[u64] {
 /// The one-minute load per CPU, in thousandths, from which a box is busy.
 pub const BUSY_LOAD: u64 = 1000u64
 
-fn load_of(loads: Map[String, u64], host: String) -> u64 {
-    match map.get(loads, host) {
-        Some(load) => load,
-        None => int.U64_MAX,
-    }
-}
-
 /// Starts the longest waiting row that some box has room for, on the emptiest such box and the
 /// least loaded of those. `loads` has each box's load per CPU in thousandths, and a box that did
 /// not answer has none. A row waits for a box that is not busy when it accepts one.
@@ -350,13 +350,18 @@ pub fn start_next(mut q: RowQueue, loads: Map[String, u64]) -> Option[StartedRow
     for i in 0u64 .. list.len(q.waiting) {
         let mut quiet = false
         for host in q.waiting[i].hosts {
-            quiet = quiet || load_of(loads, host) < BUSY_LOAD
+            if let Some(load) = map.get(loads, host) {
+                quiet = quiet || load < BUSY_LOAD
+            }
         }
         let mut best: Option[String] = None
         let mut fewest = ROWS_PER_BOX
         let mut least = int.U64_MAX
         for host in q.waiting[i].hosts {
-            let load = load_of(loads, host)
+            let Some(load) = map.get(loads, host) else {
+                // Missing means reserved or unreachable in this probe. Never start there.
+                continue
+            }
             if quiet && load >= BUSY_LOAD {
                 continue
             }
@@ -387,51 +392,19 @@ pub fn end_row(mut q: RowQueue, id: String) -> Option[StartedRow] {
     None
 }
 
-fn without(hosts: List[String], gone: String) -> List[String] {
-    let mut out: List[String] = []
-    for h in hosts {
-        if h != gone {
-            list.push(mut out, clone(h))
-        }
+/// Requeues a row after a transient reservation, lock or transport failure. The host remains a
+/// candidate for the next fresh load probe, so another box is not permanently discarded.
+pub fn retry_box(mut q: RowQueue, id: String, attempts: u64) -> bool {
+    if attempts >= MAX_TRANSIENT_RETRIES {
+        return false
     }
-    out
-}
-
-/// Takes the box of a running row out of the sweep and queues the row again. False when no
-/// other box can run it; the row has then ended.
-pub fn leave_box(mut q: RowQueue, id: String) -> bool {
     let Some(take ended) = end_row(mut q, id) else {
         return false
     }
-    for i in 0u64 .. list.len(q.waiting) {
-        q.waiting[i].hosts = without(q.waiting[i].hosts, ended.host)
-    }
-    for i in 0u64 .. list.len(q.running) {
-        q.running[i].row.hosts = without(q.running[i].row.hosts, ended.host)
-    }
-    let mut row = clone(ended.row)
-    row.hosts = without(row.hosts, ended.host)
-    if list.is_empty(row.hosts) {
-        return false
-    }
+    let row = clone(ended.row)
     list.push(mut q.waiting, take row)
     list.sort(mut q.waiting, longer_first)
     true
-}
-
-/// Removes the waiting rows that no box can run any more.
-pub fn stranded(mut q: RowQueue) -> List[String] {
-    let mut out: List[String] = []
-    let mut kept: List[QueuedRow] = []
-    for row in q.waiting {
-        if list.is_empty(row.hosts) {
-            list.push(mut out, clone(row.id))
-        } else {
-            list.push(mut kept, clone(row))
-        }
-    }
-    q.waiting = take kept
-    out
 }
 
 pub type HostRun: codec + send {

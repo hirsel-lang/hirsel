@@ -16,6 +16,13 @@ fn empty_or_failed_reports_preserve_a_populated_snapshot() {
 }
 
 @test
+fn http_fixture_does_not_carry_the_removed_approval_flag() {
+    let command = option.unwrap(commands.fixture_build("http"))
+    assert(command == "server")
+    assert(!string.contains(command, "--approve"))
+}
+
+@test
 fn portable_rows_keep_the_root_packages_in_the_perf_workspace(
     root: Dir,
 ) -> Result[(), String] waits {
@@ -461,10 +468,19 @@ fn a_portable_peer_ratio_pairs_rounds_and_needs_enough_of_them() {
     // The box slows down in the last three rounds. Every round still costs twice the peer.
     let cycles: List[f64] = [20.0, 20.0, 60.0, 80.0, 100.0]
     let peer: List[f64] = [10.0, 10.0, 30.0, 40.0, 50.0]
-    let Some(e) = commands.paired_rounds(cycles, peer, cycles, peer) else {
+    let instructions: List[f64] = [10.0, 10.0, 30.0, 40.0, 50.0]
+    let peer_instructions: List[f64] = [10.0, 10.0, 30.0, 40.0, 50.0]
+    let Some(e) = commands.paired_rounds(cycles, peer, instructions, peer_instructions) else {
         fail("five paired rounds gave no ratio")
     }
-    assert(e.rounds == 5 && float.eq(e.cycles_low, 2.0) && float.eq(e.cycles_high, 2.0))
+    assert(
+        e.rounds == 5
+            && float.eq(e.cycles_low, 2.0)
+            && float.eq(e.cycles_high, 2.0)
+            && float.eq(e.cycles_ratio, 2.0)
+            && float.eq(e.instructions_ratio, 1.0)
+            && !float.eq(e.instructions_ratio, e.cycles_ratio),
+    )
     let few: List[f64] = [1.0, 1.0, 1.0]
     assert(option.is_none(commands.paired_rounds(few, few, few, few)))
     assert(option.is_none(commands.paired_rounds(cycles, peer, few, few)))
@@ -489,7 +505,7 @@ fn a_marked_build_response_fills_both_boards() {
     let Ok(take report) = model.compile_speed.parse_report(files[1].1) else {
         fail("the saved phases were refused")
     }
-    assert(report.project == "json")
+    assert(report.project == "json" && report.edit_kind == model.compile_speed.Evidence)
     let ranked = model.compile_speed.rank([take report])
     assert(string.contains(model.compile_speed.render_markdown(ranked), "| json |"))
 }
@@ -819,6 +835,27 @@ fn table_pair(name: String, ns: u64) -> String {
     "\(table_row(name, "rust", 99, "a", false)),\(table_row(name, "hirsel", ns, "a", false))"
 }
 
+fn sparse_arm(name: String, engine: String, cycles: u64, instructions: u64, after: f64) -> String {
+    let c = "{\"name\":\"cycles_per_op\",\"value\":\(cycles),\"samples\":[\(cycles),\(cycles),\(cycles),\(cycles),\(cycles)]}"
+    let i = "{\"name\":\"instructions_per_op\",\"value\":\(instructions),\"samples\":[\(instructions),\(instructions),\(instructions),\(instructions),\(instructions)]}"
+    "{\"row\":\"sparse/\(name)\",\"engine\":\"\(engine)\",\"workload_sha256\":\"a\",\"status\":\"ok\",\"load1\":0.25,\"load1_after\":\(after),\"metrics\":[\(c),\(i)]}"
+}
+
+fn sparse_pair(name: String, cycles: u64, after: f64) -> String {
+    "\(sparse_arm(name, "rust", 100, 100, 0.3)),\(sparse_arm(name, "hirsel", cycles, 137, after))"
+}
+
+fn profiled(
+    w: mine.manifest.Workload,
+    rows: String,
+    name: String,
+) -> Result[commands.MineReceipt, String] {
+    let top =
+        "{\"exit_class\":\"ok\",\"result\":{\"quality\":{\"samples_total\":2400},\"result\":{\"coverage\":{\"total\":{\"samples\":2400,\"period\":800}},\"rows\":[{\"function\":\"sparse/step\",\"self_total\":800}]}}}"
+    let raw = "KIT_SHA \(NEW_KIT)\nPORTABLE_PROFILE_JSON_BEGIN\n{\"row\":\"sparse/\(name)\",\"cycles\":\(top)}\nPORTABLE_PROFILE_JSON_END\n{\"schema\":\"hirsel.perf.result/3\",\"rows\":[\(rows)]}\n"
+    commands.portable_receipt(w, raw, "box", "cpu", 3, 41650, 1)
+}
+
 fn table_receipt(w: mine.manifest.Workload, rows: String) -> Result[commands.MineReceipt, String] {
     let raw = "KIT_SHA \(NEW_KIT)\n{\"schema\":\"hirsel.perf.result/3\",\"rows\":[\(rows)]}\n"
     commands.portable_receipt(w, raw, "box", "cpu", 3, 41650, 1)
@@ -858,6 +895,105 @@ fn cycles_are_judged_by_the_load_around_the_row(root: Dir) -> Result[(), String]
         assert((timing.cycles_qualification == commands.LoadContaminated) == (peak > 1000))
     }
     Ok(())
+}
+
+@test
+fn worst_clean_cycles_and_profiled_row_stay_distinct_in_both_reports(
+    root: Dir,
+) -> Result[(), String] waits {
+    let w = workload(mine.manifest.load_portfolio(root)?, "sparse")
+    let triangles = sparse_pair("small-kron-triangles", 160, 0.3)
+    let bfs = sparse_pair("small-uniform-bfs", 150, 0.4)
+    let dense = sparse_pair("large-uniform-dense", 300, 2.0)
+    for (
+        rows,
+        profile,
+    ) in [
+        ("\(bfs),\(dense),\(triangles)", "small-uniform-bfs"),
+        ("\(triangles),\(bfs),\(dense)", "large-uniform-dense"),
+    ] {
+        let r = profiled(w, rows, profile)?
+        let Some(t) = r.timing else {
+            return Error("missing paired portable timing")
+        }
+        assert(
+            t.cycles_qualification == commands.Qualified && t.load1_milli == 300 && t.rounds == 5,
+        )
+        assert(float.eq(t.median_cycle_ratio, 1.6) && float.eq(t.median_insn_ratio, 1.37))
+        assert(list.len(r.findings) == 1 && string.contains(r.findings[0].site_id, profile))
+        if profile == "large-uniform-dense" {
+            assert(option.is_none(r.findings[0].paired))
+        } else {
+            let Some(p) = r.findings[0].paired else {
+                return Error("missing clean profile pair")
+            }
+            assert(float.eq(p.cycles_ratio, 1.5))
+        }
+        let benches = commands.peer_benches([clone(r)], ["sparse"], [], NEW_KIT, 2)
+        let m = result.unwrap(clone(benches[0].found))
+        assert(m.row == "sparse/small-kron-triangles" && float.eq(m.ratio, 1.6))
+        let (md, json, _, detail) = commands.mine_markdown([r], benches)
+        assert(string.contains(md, "worst clean row sparse/small-kron-triangles"))
+        assert(
+            string.contains(md, "small-uniform-bfs 1.50x")
+                && string.contains(md, "small-kron-triangles 1.60x"),
+        )
+        assert(!string.contains(md, "1.37x") && !string.contains(md, "3.00x"))
+        assert(
+            !string.contains(md, "exclusive samples")
+                && string.contains(detail, "exclusive samples"),
+        )
+        assert(string.contains(json, "\"hirsel_vs_peer\":1.6"))
+        assert(string.contains(json, "\"paired\":null") == (profile == "large-uniform-dense"))
+    }
+    Ok(())
+}
+
+@test
+fn contaminated_receipts_withhold_even_a_previously_saved_pair(
+    root: Dir,
+) -> Result[(), String] waits {
+    let w = workload(mine.manifest.load_portfolio(root)?, "sparse")
+    let dirty = profiled(w, sparse_pair("dense", 100, 2.0), "dense")?
+    let Some(t) = dirty.timing else {
+        return Error("missing load verdict")
+    }
+    assert(
+        t.cycles_qualification == commands.LoadContaminated
+            && option.is_none(dirty.findings[0].paired),
+    )
+    let mut legacy = profiled(w, sparse_pair("dense", 137, 0.2), "dense")?
+    let mut stale = clone(t)
+    stale.median_cycle_ratio = 1.37
+    legacy.timing = Some(take stale)
+    legacy.case_name = "portable"
+    for r in [dirty, legacy] {
+        let benches = commands.peer_benches([clone(r)], ["sparse"], [], NEW_KIT, 2)
+        assert(result.is_err(benches[0].found))
+        let (md, json, _, detail) = commands.mine_markdown([clone(r)], benches)
+        assert(string.contains(md, "LoadContaminated · withheld"))
+        assert(!string.contains(md, "1.37") && !string.contains(md, "0.0000 ·"))
+        assert(!string.contains(json, "hirsel_vs_peer") && string.contains(json, "\"paired\":null"))
+        assert(string.contains(detail, "peer gap unknown"))
+    }
+    Ok(())
+}
+
+@test
+fn large_snapshot_sections_move_whole_to_the_companion() {
+    let mut large = ""
+    for i in 0u64 .. 25000u64 {
+        string.push(mut large, "finding \(i)\n")
+    }
+    let (
+        main,
+        extra,
+    ) = commands.snapshot_sections(
+        ["# Optimization veins\n", clone(large), "## Board B\n"],
+        "## Evidence\n",
+    )
+    assert(string.byte_len(main) < 150000 && string.contains(main, "## Board B"))
+    assert(!string.contains(main, "finding ") && string.contains(extra, large))
 }
 
 @test
@@ -1591,6 +1727,39 @@ fn table_inputs(
         fail("missing workload identities")
     }
     commands.SweepInputs(kit_sha: NEW_KIT, workload_source_sha: clone(own), peer_sha: clone(rival))
+}
+
+@test
+fn cache_hits_do_not_need_a_timing_box_or_a_stable_directory_walk(
+    root: Dir,
+) -> Result[(), String] waits {
+    let w = workload(mine.manifest.load_portfolio(root)?, "shared_table")
+    let mut files: List[
+        host.bundle.Found,
+    ] = [
+        staged_file("shared-table/workload.json", "setup"),
+        staged_file("shared-table/main.hirsel", "src"),
+        staged_file("shared-table/peer.rs", "peer"),
+        staged_file("shared-table/other.hirsel", "lib"),
+    ]
+    let old = commands.portable_digests(files, [clone(w)])
+    let key = option.unwrap(commands.portable_key([NEW_KIT], old, w.id))
+    let mut row = table_receipt(w, table_pair("read-1c", 30))?
+    row.inputs = Some(clone(key))
+    let raw = model.measurement.json(row)
+    list.reverse(mut files)
+    let mut unrelated = staged_file("other", "changed")
+    unrelated.path = "runner/model/tests/test.hirsel"
+    list.push(mut files, take unrelated)
+    let hashes = commands.portable_digests(files, [clone(w)])
+    let choices: List[List[String]] = [[NEW_KIT], [NEW_KIT, NEW_KIT]]
+    for kits in choices {
+        let current = option.unwrap(commands.portable_key(kits, hashes, w.id))
+        assert(option.is_some(commands.cached_receipt(raw, w.id, current, 3601, false)))
+    }
+    assert(option.is_none(commands.portable_key([], hashes, w.id)))
+    assert(option.is_none(commands.portable_key([NEW_KIT, OLD_KIT], hashes, w.id)))
+    Ok(())
 }
 
 @test
