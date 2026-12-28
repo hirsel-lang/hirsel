@@ -735,6 +735,8 @@ pub opaque type Connection: send {
     secure: bool,
     // The transport reports a cut stream as an error and never as its end (TLS-2).
     authenticated_end: bool,
+    // The stream can be TLS, whose failed send may have delivered every record but its last.
+    records: bool,
 }
 
 fn connect_error(e: NetError) -> Error noalloc {
@@ -815,11 +817,77 @@ fn unguarded() -> Option[()] waits {
     Some(())
 }
 
+// RFC 8446 section 5.1: the most plaintext one record holds.
+const RECORD_BYTES: u64 = 16384
+
+// How a request's first body bytes leave with its head: in the head's buffer, as the second
+// part of its send, the same with a chunk's CRLF still to come, or not at all.
+type Join: key = Copied | Paired | PairedChunk | Apart
+
+// The runtime places secrets in one buffer, so only copied bytes can go with a protected head.
+fn join_first(mut encoding: Bytes, data: Bytes, chunked: bool, protected: bool) -> Join {
+    let size = list.len(data)
+    if size == 0 {
+        return Copied
+    }
+    let room = list.capacity(encoding) - list.len(encoding)
+    if !chunked {
+        if !protected {
+            return Paired
+        }
+        return if http_writer.append_chunk_data(mut encoding, data) {
+            Copied
+        } else {
+            Apart
+        }
+    }
+    if room < http_writer.CHUNK_PREFIX_BYTES {
+        return Apart
+    }
+    if size <= room - http_writer.CHUNK_PREFIX_BYTES
+        && room - http_writer.CHUNK_PREFIX_BYTES - size >= 2 {
+        let start = list.len(encoding)
+        http_writer.append_chunk_prefix(mut encoding, size)
+        if http_writer.append_chunk_data(mut encoding, data) {
+            let _ = http_writer.close_chunk(mut encoding)
+            return Copied
+        }
+        list.truncate(mut encoding, start)
+    }
+    if protected {
+        return Apart
+    }
+    http_writer.append_chunk_prefix(mut encoding, size)
+    PairedChunk
+}
+
+fn plain_segment(body: Option[View[List[Segment]]], at: u64) -> View[Bytes] in body noalloc {
+    if let Some(segments) = body {
+        if at < list.len(segments) {
+            if let Plain(data) = segments[at] {
+                return list.slice(data, 0, list.len(data))
+            }
+        }
+    }
+    b""
+}
+
+fn leading_segment(body: Option[View[List[Segment]]]) -> u64 noalloc {
+    let mut at = 0u64
+    if let Some(segments) = body {
+        while at < list.len(segments) && list.len(plain_segment(body, at)) == 0 {
+            at += 1
+        }
+    }
+    at
+}
+
+/// Sends the encoded head and `data` after it. One call takes both, up to one TLS record: a
+/// send that fails there delivered nothing the peer can read, and a plain one sent nothing.
 fn send_head[G](
     mut c: Connection,
     secrets: List[Secret[Bytes]],
-    body: Option[View[List[Segment]]],
-    encoded: http_request.EncodedHead,
+    data: Bytes,
     marks: List[u64],
     mut writer: WriteHalf,
     take guard: G,
@@ -829,7 +897,7 @@ fn send_head[G](
         return Error(Deadline)
     }
     let until = At(c.clock, c.deadline)
-    if encoded.secrets != 0 {
+    if list.len(secrets) != 0 {
         let sent = if c.secure {
             tls.send_secret(mut writer, c.encoding, secrets, marks, until)
         } else {
@@ -845,35 +913,44 @@ fn send_head[G](
                 return write_result(Error(f.cause))
             },
         }
-    } else {
-        let first = host.send_pair(mut writer, c.encoding, empty, until)
-        let _ = take guard
-        match first {
-            Ok(0) => return Error(Write(Reset)),
-            Ok(n) => {
-                c.head_committed = true
-                if n < list.len(c.encoding) {
-                    send(
-                        mut writer,
-                        list.slice(c.encoding, n, list.len(c.encoding)),
-                        empty,
-                        c.clock,
-                        c.deadline,
-                    )?
-                } else {
-                    write_result(net.confirm_sent(mut writer, until))?
-                }
-            },
-            Error(e) => return write_result(Error(e)),
-        }
+        return send(mut writer, empty, data, c.clock, c.deadline)
     }
-    if encoded.plain_body {
-        if let Some(segments) = body {
-            for segment in segments {
-                if let Plain(data) = segment {
-                    send(mut writer, empty, data, c.clock, c.deadline)?
-                }
+    let head = list.len(c.encoding)
+    let size = list.len(data)
+    let part = if c.records {
+        order.min(size, int.saturating_sub(RECORD_BYTES, head))
+    } else {
+        size
+    }
+    let first = host.send_pair(mut writer, c.encoding, list.slice(data, 0, part), until)
+    let _ = take guard
+    match first {
+        Ok(0) => Error(Write(Reset)),
+        Ok(n) => {
+            c.head_committed = true
+            if n < head {
+                send(mut writer, list.slice(c.encoding, n, head), data, c.clock, c.deadline)
+            } else if n - head < size {
+                send(mut writer, empty, list.slice(data, n - head, size), c.clock, c.deadline)
+            } else {
+                write_result(net.confirm_sent(mut writer, until))
             }
+        },
+        Error(e) => write_result(Error(e)),
+    }
+}
+
+// Sends the rest of a `Segments` body after its first `from` segments.
+fn send_rest(
+    mut writer: WriteHalf,
+    body: Option[View[List[Segment]]],
+    from: u64,
+    clock: Clock,
+    deadline: u64,
+) -> Result[(), Error] waits {
+    if let Some(segments) = body {
+        for at in from .. list.len(segments) {
+            send(mut writer, string.as_bytes(""), plain_segment(body, at), clock, deadline)?
         }
     }
     Ok(())
@@ -943,7 +1020,7 @@ pub fn open(
     deadline_ns: u64,
 ) -> Result[Connection, Error] waits {
     let socket = connect_socket(n, address, clock, deadline_ns)?
-    attach_socket(take socket, authority, clock, deadline_ns)
+    attach_socket(take socket, authority, clock, deadline_ns, false)
 }
 
 fn http11() -> List[String] {
@@ -970,6 +1047,7 @@ pub fn open_relay(
         authority,
         clock,
         deadline_ns,
+        false,
         false,
         false,
         http1.HEAD_MAX,
@@ -1037,6 +1115,7 @@ pub fn attach(
         deadline_ns,
         false,
         false,
+        true,
     )?
     start(mut c, req, deadline_ns)?
     Ok(take c)
@@ -1050,6 +1129,7 @@ fn idle_connection(
     deadline_ns: u64,
     secure: bool,
     authenticated_end: bool,
+    records: bool,
 ) -> Result[Connection, Error] {
     buffered_connection(
         take input,
@@ -1059,6 +1139,7 @@ fn idle_connection(
         deadline_ns,
         secure,
         authenticated_end,
+        records,
         request_limits().head_max,
     )
 }
@@ -1071,6 +1152,7 @@ fn buffered_connection(
     deadline_ns: u64,
     secure: bool,
     authenticated_end: bool,
+    records: bool,
     input_bytes: u64,
 ) -> Result[Connection, Error] {
     let stored = string.from(authority)
@@ -1092,6 +1174,7 @@ fn buffered_connection(
         response_committed: false,
         secure,
         authenticated_end,
+        records,
     ))
 }
 
@@ -1121,6 +1204,39 @@ pub fn start(mut c: Connection, req: Request, deadline_ns: u64) -> Result[(), Er
     start_guarded(mut c, req, false, deadline_ns, unguarded)
 }
 
+/// `start`, then `write(data)`, in one send where both fit. It suits a body whose first bytes are
+/// at hand; a body still to be read starts with `start`. Bytes past a `Fixed` length, or any with
+/// a `Segments` body, are `InvalidRequest` and send nothing. After any other error, once
+/// `request_started` is true, `finish_request` returns the final response if the server sent one,
+/// or that error.
+pub fn start_with(
+    mut c: Connection,
+    req: Request,
+    data: Bytes,
+    deadline_ns: u64,
+) -> Result[(), Error] waits {
+    let joined = start_parts(
+        mut c,
+        None,
+        req.method,
+        req.target,
+        req.headers,
+        request_upload(req),
+        request_segments(req),
+        data,
+        request_trailer_plan(req),
+        false,
+        false,
+        deadline_ns,
+        unguarded,
+    )?
+    if joined {
+        Ok(())
+    } else {
+        write(mut c, data)
+    }
+}
+
 /// `start` for a request whose head asks for `100 (Continue)` before its body
 /// (RFC 9110 §10.1.1). The body is `Fixed(n)` with n > 0 or `Chunked`; any other is
 /// `InvalidRequest`. Follow it with `await_continue`.
@@ -1139,7 +1255,7 @@ fn start_guarded[G](
     deadline_ns: u64,
     acquire: scoped[view] fn() -> Option[G] waits,
 ) -> Result[(), Error] waits {
-    start_parts(
+    let _ = start_parts(
         mut c,
         None,
         req.method,
@@ -1147,12 +1263,14 @@ fn start_guarded[G](
         req.headers,
         request_upload(req),
         request_segments(req),
+        b"",
         request_trailer_plan(req),
         false,
         expect,
         deadline_ns,
         acquire,
-    )
+    )?
+    Ok(())
 }
 
 /// What the server said before an `Expect: 100-continue` body.
@@ -1253,7 +1371,7 @@ fn start_fetch_guarded[G](
                 || method == "OPTIONS"
                 || method == "TRACE"
         )
-    start_parts(
+    let _ = start_parts(
         mut c,
         Some(view authority),
         method,
@@ -1261,14 +1379,17 @@ fn start_fetch_guarded[G](
         headers,
         Whole,
         Some(view segments),
+        b"",
         None,
         unframed,
         false,
         deadline_ns,
         acquire,
-    )
+    )?
+    Ok(())
 }
 
+// Says whether `first`, the start of a body the caller streams, went with the head.
 fn start_parts[G](
     mut c: Connection,
     authority: Option[View[String]],
@@ -1277,12 +1398,13 @@ fn start_parts[G](
     headers: List[Header],
     mode: http_request.Upload,
     body: Option[View[List[Segment]]],
+    first: Bytes,
     trailers: Option[View[http.TrailerPlan]],
     unframed: bool,
     expect: bool,
     deadline_ns: u64,
     acquire: scoped[view] fn() -> Option[G] waits,
-) -> Result[(), Error] waits {
+) -> Result[bool, Error] waits {
     let accepts_trailers = if let Idle(idle) = c.state {
         idle.accepts_trailers
     } else {
@@ -1292,6 +1414,14 @@ fn start_parts[G](
     c.response_committed = has_buffered(c.wire)
     c.deadline = deadline_ns
     check_deadline(mut c)?
+    let size = list.len(first)
+    if size != 0 {
+        match mode {
+            Remaining(n) if size <= n => {},
+            Chunks => {},
+            Remaining(_) | Whole => return Error(InvalidRequest),
+        }
+    }
     let mut marks: List[u64] = list.new()
     let encoded = {
         let host_name = match authority {
@@ -1333,10 +1463,56 @@ fn start_parts[G](
     }
     forget_response(mut c.heads)
     let mut writer = take idle_writer
-    send_head(mut c, secrets, body, encoded, marks, mut writer, take guard)?
-    check_deadline(mut c)?
+    let protected = encoded.secrets != 0
+    let lead = leading_segment(body)
+    let join = if encoded.plain_body {
+        join_first(mut c.encoding, plain_segment(body, lead), false, protected)
+    } else {
+        join_first(mut c.encoding, first, mode == Chunks, protected)
+    }
+    let mut sent = if encoded.plain_body {
+        let paired = if join == Copied {
+            0
+        } else {
+            list.len(plain_segment(body, lead))
+        }
+        let data = list.slice(plain_segment(body, lead), 0, paired)
+        send_head(mut c, secrets, data, marks, mut writer, take guard)
+    } else {
+        let paired = if join == Paired || join == PairedChunk {
+            size
+        } else {
+            0
+        }
+        send_head(mut c, secrets, list.slice(first, 0, paired), marks, mut writer, take guard)
+    }
+    if let Ok(()) = sent {
+        sent = if encoded.plain_body {
+            send_rest(mut writer, body, lead + 1, c.clock, c.deadline)
+        } else if join == PairedChunk {
+            send(mut writer, b"\r\n", b"", c.clock, c.deadline)
+        } else {
+            Ok(())
+        }
+    }
+    if let Ok(()) = sent {
+        sent = check_deadline(mut c)
+    }
+    if let Error(e) = sent {
+        if size != 0 && c.head_committed {
+            c.state = Cut(CutState(head_request: method == "HEAD", cause: e))
+        }
+        return Error(e)
+    }
+    let joined = join != Apart
     let upload_body: UploadBody = match mode {
-        Remaining(n) => UploadFixed(n),
+        Remaining(n) => UploadFixed(
+            if joined {
+                n - size
+            } else {
+                n
+            },
+        ),
         Chunks => UploadChunked(take paid),
         Whole => SentWhole,
     }
@@ -1348,7 +1524,7 @@ fn start_parts[G](
         connect: method == "CONNECT",
     )
     c.state = Upload(take uploading)
-    Ok(())
+    Ok(joined)
 }
 
 /// Whether the last start committed request bytes, or may have when a

@@ -42,7 +42,14 @@ name are explicit. Both transports return the same `Connection`.
 return an idle connection before sending a request. `open_presenting` is `open_tls`
 that presents `chain` and proves `key` (`tls.connect_presenting_profiled`).
 `start(mut connection, request, deadline_ns)` writes another request on a
-reusable connection. `start_continue` writes the same head with
+reusable connection. `start_with(mut connection, request, bytes, deadline_ns)` is
+`start` followed by `write(bytes)`, with the head and the first body bytes in one send
+where both fit. Bytes past a `Fixed` length, or any with a `Segments` body, are
+`InvalidRequest` and send nothing. After another error, `finish_request` returns the
+final response if `request_started` is true and the server sent one. `start` sends the
+first plain segment of a `Segments` body with the head in the same way. On a stream
+that may be TLS the first send holds at most one record, so a failed send can't hide
+that the server read an earlier one. `start_continue` writes the same head with
 `Expect: 100-continue` for a `Fixed(n)` body with n > 0 or a chunked one, and
 refuses any other body with `InvalidRequest`. `await_continue(mut connection,
 wait_ns)` then waits up to `wait_ns`, inside the connection's deadline, and

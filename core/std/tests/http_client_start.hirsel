@@ -1,0 +1,374 @@
+// A request whose first body bytes leave with its head, over a network that cuts every send short.
+
+// The connection takes at most `room` bytes of its first send. A failing one takes nothing more
+// and answers 413; any other takes the rest and answers 200.
+type Cut: key + send {
+    room: u64,
+    fails: bool
+}
+
+type Seen: send {
+    // The bytes the client offered in its first send.
+    offered: u64,
+    sent: Bytes
+}
+
+fn drive(take world: std.sim.world.World) waits {
+    let mut driver = take world
+    std.sim.world.run(mut driver)
+}
+
+fn serve_cut(take port: Served[NetOp], take cuts: List[Cut]) -> List[Seen] waits {
+    let mut served = take port
+    let mut seen: List[Seen] = list.new()
+    let mut answered: List[bool] = list.new()
+    while let Some(take call) = provide.next(mut served) {
+        let mut c = take call
+        let reply: NetReply = match provide.net_op(c) {
+            Connect(addr, ..) => {
+                list.push(mut seen, Seen(offered: 0, sent: list.new()))
+                list.push(mut answered, false)
+                Socket(list.len(seen), addr)
+            },
+            Handshake(..) => {
+                // The facts of a TLS 1.3 handshake that the PublicWeb1 profile accepts.
+                let facts = b"\x00\x01\x04\x03\x1d\x00\x02\x13\x01\x00"
+                assert(provide.fill(mut served, mut c, facts) == list.len(facts))
+                Secured(Handshake(protocol: None, peer: (0, 0, 0, 0)))
+            },
+            Send(socket: id, prefix, tail) => {
+                let at = id - 1
+                let size = prefix + tail
+                let first = seen[at].offered == 0
+                if size == 0 {
+                    Count(0)
+                } else if cuts[at].fails && (!first || cuts[at].room == 0) {
+                    Failed(Reset)
+                } else {
+                    let mut data: Bytes = list.with_capacity(size)
+                    if prefix > 0 {
+                        provide.payload(c, 1, mut data)
+                    }
+                    if tail > 0 {
+                        provide.payload(c, 2, mut data)
+                    }
+                    let took = if first {
+                        seen[at].offered = size
+                        std.order.min(size, cuts[at].room)
+                    } else {
+                        size
+                    }
+                    list.append(mut seen[at].sent, list.slice(data, 0, took))
+                    Count(took)
+                }
+            },
+            Recv(socket: id, ..) => {
+                let at = id - 1
+                if answered[at] {
+                    Count(0)
+                } else {
+                    answered[at] = true
+                    let answer = if cuts[at].fails {
+                        b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\n\r\n"
+                    } else {
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+                    }
+                    Count(provide.fill(mut served, mut c, answer))
+                }
+            },
+            Released(..) | Ready(..) => Done,
+            Resolve(..)
+                | Listen(..)
+                | Accept(..)
+                | SendSecret(..)
+                | ConnectUnix(..)
+                | ListenUnix(..)
+                | AcceptUnix(..)
+                | OpenDatagram
+                | BindDatagram(..)
+                | ConnectDatagram(..)
+                | SendDatagram(..)
+                | SendTo(..)
+                | RecvDatagram(..)
+                | LocalAddr(..)
+                | PeerAddr(..)
+                | UdpOpen(..)
+                | UdpBind(..)
+                | UdpRecv(..)
+                | UdpSend(..)
+                | UdpLocal(..)
+                | Hello(..)
+                | Serve(..)
+                | Verify(..)
+                | UdpTryRecv(..)
+                | Present(..)
+                | ConnectWith(..)
+                | ListenWith(..)
+                | TcpSetOption(..)
+                | TcpQuickAck(..)
+                | TcpOptions(..)
+                | TcpInfo(..)
+                | RecvStamped(..)
+                | SendStamped(..) => Failed(Refused),
+        }
+        let _ = provide.reply(mut served, take c, provide.net_reply(reply))
+    }
+    seen
+}
+
+type Shape: key = WholeFixed | PartFixed | SmallChunk | LargeChunk | Parts
+
+type Upload: send {
+    body: std.http_client.RequestBody,
+    first: Bytes,
+    later: Bytes,
+    // What starting the request puts on the wire, and where its first body bytes end there.
+    started: Bytes,
+    joined: u64,
+    // What ends the body after `later`.
+    end: Bytes
+}
+
+fn head(framing: Bytes) -> Bytes {
+    let mut wire = b"POST /p HTTP/1.1\r\nHost: example.test\r\n"
+    list.append(mut wire, framing)
+    list.append(mut wire, b"\r\n\r\n")
+    wire
+}
+
+// The wire is written out by hand from RFC 9112 sections 6.2 and 7.1.
+fn upload(shape: Shape) -> Upload {
+    match shape {
+        WholeFixed => {
+            let mut started = head(b"Content-Length: 5")
+            list.append(mut started, b"hello")
+            let joined = list.len(started)
+            Upload(body: Fixed(5), first: b"hello", later: b"", started, joined, end: b"")
+        },
+        PartFixed => {
+            let mut started = head(b"Content-Length: 8")
+            list.append(mut started, b"hello")
+            let joined = list.len(started)
+            Upload(body: Fixed(8), first: b"hello", later: b"abc", started, joined, end: b"")
+        },
+        SmallChunk => {
+            let mut started = head(b"Transfer-Encoding: chunked")
+            list.append(mut started, b"b\r\nhello world\r\n")
+            let joined = list.len(started) - 2
+            Upload(
+                body: Chunked,
+                first: b"hello world",
+                later: b"",
+                started,
+                joined,
+                end: b"0\r\n\r\n",
+            )
+        },
+        LargeChunk => {
+            let mut first: Bytes = list.new()
+            list.fill(mut first, 20000, b'z')
+            let mut started = head(b"Transfer-Encoding: chunked")
+            list.append(mut started, b"4e20\r\n")
+            list.append(mut started, first)
+            let joined = list.len(started)
+            list.append(mut started, b"\r\n")
+            Upload(body: Chunked, first, later: b"", started, joined, end: b"0\r\n\r\n")
+        },
+        Parts => {
+            let mut started = head(b"Content-Length: 5")
+            list.append(mut started, b"abcde")
+            let joined = list.len(started) - 3
+            Upload(
+                body: Segments([Plain(b""), Plain(b"ab"), Plain(b""), Plain(b"cde")]),
+                first: b"",
+                later: b"",
+                started,
+                joined,
+                end: b"",
+            )
+        },
+    }
+}
+
+// Every cut of a short start, and those beside each boundary of a long one.
+fn cut_points(shape: Shape) -> List[u64] {
+    let sent = upload(shape)
+    let total = list.len(sent.started)
+    let mut cuts: List[u64] = list.new()
+    let head_end = list.len(head(b"Transfer-Encoding: chunked"))
+    for at in 0u64 ..= total {
+        if total < 1000 || at < 2 || at >= head_end - 1 && at <= head_end + 7 || at + 4 > total {
+            list.push(mut cuts, at)
+        }
+    }
+    cuts
+}
+
+fn failed_start(joined: Result[(), std.http_client.Error]) -> bool {
+    if let Error(Write(Reset)) = joined {
+        true
+    } else {
+        false
+    }
+}
+
+fn run_cuts(n: Net, c: Clock, shape: Shape, cuts: List[Cut]) waits {
+    let end = std.clock.deadline_after_ms(host.mono_ns(c), 5000)
+    for cut in cuts {
+        let sent = upload(shape)
+        let Upload(body: take body, first: take first, later: take later, ..) = take sent
+        let req = std.http_client.Request(
+            method: "POST",
+            target: "/p",
+            headers: list.new(),
+            body: take body,
+        )
+        let mut conn = result
+            .unwrap(std.http_client.open(n, std.net.localhost(80), "example.test", c, end))
+        let outcome = if shape == Parts {
+            std.http_client.start(mut conn, req, end)
+        } else {
+            std.http_client.start_with(mut conn, req, first, end)
+        }
+        if cut.fails {
+            assert(failed_start(outcome))
+            // HTTP-18: a request may be sent again only while this is false.
+            assert(std.http_client.request_started(conn) == (cut.room != 0))
+            if cut.room != 0 && shape != Parts {
+                result.unwrap(std.http_client.finish_request(mut conn, 64))
+                assert(std.http_client.status(std.http_client.head(conn)) == 413)
+                assert(!std.http_client.reusable(conn))
+            }
+        } else {
+            result.unwrap(outcome)
+            if list.len(later) != 0 {
+                result.unwrap(std.http_client.write(mut conn, later))
+            }
+            result.unwrap(std.http_client.finish_request(mut conn, 64))
+            assert(std.http_client.status(std.http_client.head(conn)) == 200)
+        }
+    }
+}
+
+// A partial send at any byte continues from that byte, and a failure there leaves exactly those
+// bytes sent, says whether the server can have seen the request, and still reads an early reply.
+@test
+fn a_start_cut_at_any_byte_sends_the_request_once(tasks: Tasks) waits {
+    for shape in [WholeFixed, PartFixed, SmallChunk, LargeChunk, Parts] {
+        let want = upload(shape)
+        let mut whole = clone(want.started)
+        list.append(mut whole, want.later)
+        list.append(mut whole, want.end)
+        let mut cuts: List[Cut] = list.new()
+        for at in cut_points(shape) {
+            if at < list.len(want.started) {
+                list.push(mut cuts, Cut(room: at, fails: true))
+            }
+            if at != 0 {
+                list.push(mut cuts, Cut(room: at, fails: false))
+            }
+        }
+        let (take world, c) = std.sim.world.new(1, 0, 0)
+        let (n, take port) = provide.net(bytes 131072)
+        let driver = task.spawn(tasks, bytes 65536, take world, drive)
+        let provider = task.spawn(tasks, bytes 8388608, take port, clone(cuts), serve_cut)
+        run_cuts(n, c, shape, cuts)
+        let seen = result.unwrap(task.join(take provider))
+        result.unwrap(task.join(take driver))
+        assert(list.len(seen) == list.len(cuts))
+        for i in 0u64 .. list.len(cuts) {
+            if cuts[i].fails {
+                let took = std.order.min(cuts[i].room, seen[i].offered)
+                assert(seen[i].sent == list.slice(want.started, 0, took))
+            } else {
+                assert(seen[i].sent == whole)
+            }
+            // The head never waits for a send of its own (Nagle, delayed ACK).
+            assert(cuts[i].room == 0 || seen[i].offered >= want.joined)
+        }
+    }
+}
+
+fn post_large(n: Net, c: Clock, body: Bytes) waits {
+    let end = std.clock.deadline_after_ms(host.mono_ns(c), 5000)
+    let req = std.http_client.Request(
+        method: "POST",
+        target: "/p",
+        headers: list.new(),
+        body: Fixed(list.len(body)),
+    )
+    let mut conn = result
+        .unwrap(std.http_client.open_tls(
+        n,
+        std.net.localhost(443),
+        "example.test",
+        "example.test",
+        System,
+        PublicWeb1,
+        c,
+        end,
+    ))
+    result.unwrap(std.http_client.start_with(mut conn, req, body, end))
+    result.unwrap(std.http_client.finish_request(mut conn, 64))
+    assert(std.http_client.status(std.http_client.head(conn)) == 200)
+}
+
+// A send that spans TLS records can fail after the peer read the first of them, and the error does
+// not say so. One record holds 2^14 bytes (RFC 8446 section 5.1), so a first send within that
+// either reached the peer whole or left it nothing to act on.
+@test
+fn a_tls_start_offers_one_record_first(tasks: Tasks) waits {
+    let mut body: Bytes = list.new()
+    list.fill(mut body, 65536, b'z')
+    let mut wire = head(b"Content-Length: 65536")
+    list.append(mut wire, body)
+    let (take world, c) = std.sim.world.new(1, 0, 0)
+    let (n, take port) = provide.net(bytes 131072)
+    let driver = task.spawn(tasks, bytes 65536, take world, drive)
+    let provider = task.spawn(
+        tasks,
+        bytes 1048576,
+        take port,
+        [Cut(room: 65536, fails: false)],
+        serve_cut,
+    )
+    post_large(n, c, body)
+    let seen = result.unwrap(task.join(take provider))
+    result.unwrap(task.join(take driver))
+    assert(seen[0].offered <= 16384 && seen[0].sent == wire)
+}
+
+fn start_refused(n: Net, c: Clock) waits {
+    let end = std.clock.deadline_after_ms(host.mono_ns(c), 5000)
+    let mut conn = result
+        .unwrap(std.http_client.open(n, std.net.localhost(80), "example.test", c, end))
+    let short = std.http_client.Request(
+        method: "POST",
+        target: "/p",
+        headers: list.new(),
+        body: Fixed(4),
+    )
+    let Error(InvalidRequest) = std.http_client.start_with(mut conn, short, b"hello", end) else {
+        fail("a body past its length was sent")
+    }
+    assert(!std.http_client.request_started(conn))
+}
+
+// RFC 9112 section 6.2: bytes past Content-Length would be read as the next request.
+@test
+fn a_start_with_more_than_its_length_sends_nothing(tasks: Tasks) waits {
+    let (take world, c) = std.sim.world.new(1, 0, 0)
+    let (n, take port) = provide.net(bytes 65536)
+    let driver = task.spawn(tasks, bytes 65536, take world, drive)
+    let provider = task.spawn(
+        tasks,
+        bytes 131072,
+        take port,
+        [Cut(room: 65536, fails: false)],
+        serve_cut,
+    )
+    start_refused(n, c)
+    let seen = result.unwrap(task.join(take provider))
+    result.unwrap(task.join(take driver))
+    assert(list.is_empty(seen[0].sent))
+}
