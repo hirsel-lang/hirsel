@@ -2244,9 +2244,10 @@ executable from disk shows no remote row. `reason` says why a tier missed:
 | `unanswered` | The remote build service gave no executable. |
 | `untrusted` | No builder is trusted, so this build only uploads. |
 
-A build that may not be restored whole does not ask for its executable. Its row has null `hits`
-and `misses`, and `reason` names what rules it out: `writes evidence`, `reports frames`,
-`keeps profile markers`, `links outside the compiler`, `has no build request`,
+A build with `--emit-evidence` or `--report-frames` is restored whole with its reports, which are
+saved with its executable. A build that may not be restored whole does not ask for its executable.
+Its row has null `hits` and `misses`, and `reason` names what rules it out: `keeps profile markers`
+for `--prof-markers` without either report, `links outside the compiler`, `has no build request`,
 `binds an Exec policy`, `has grants the build refuses` or `has inputs too large for a key`. A program that
 links foreign libraries is restored like any other. Its key holds each library's pin, symbol
 prefix and system libraries, and the build reads every library to compare it with its pin before
