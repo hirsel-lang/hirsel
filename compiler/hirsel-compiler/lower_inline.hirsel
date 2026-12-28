@@ -1065,6 +1065,10 @@ fn profitable_inline(
         }
         return false
     }
+    if cell_lend(m, mut l.program, target) {
+        return lent_callback_known(c, mut l, values[2], indirect[2])
+            || refuse_inline(mut l, "cell_callback_not_known")
+    }
     if pending_receiver(c, l, target) != None {
         return true
     }
@@ -2493,6 +2497,9 @@ fn embeds(m: source.syntax.Module, c: check.Checked, mut l: Lower, target: u64) 
     if is_view_ptr(mut l.program, target) {
         return refuse_inline(mut l, "callee_view_ptr_helper")
     }
+    if cell_lend(m, mut l.program, target) {
+        return !l.verifier_work && !l.probe || refuse_inline(mut l, "cell_callback_steps_uncharged")
+    }
     let Some(fails) = embeddable(m, c, mut l.program, target) else {
         let vector = vector_helper(m, c, mut l, target)
         if vector == Ok(())
@@ -2708,6 +2715,109 @@ fn embedded_with_env(
     result
 }
 
+// Whether `f` is `cell.with`, whose body only lends the payload to its callback.
+fn cell_lend(m: source.syntax.Module, mut p: Program, f: u64) -> bool {
+    if f >= list.len(m.functions) {
+        return false
+    }
+    let d = declared(m, mut p, f)
+    d.declaration && check.bound_cell(m, int.widen(d.unit)) && check.spelled(m, d.name, "with")
+}
+
+// Whether the callback of a call being priced is known. Its pair of words is the last argument,
+// so where it goes by address, that address was just taken.
+fn lent_callback_known(
+    c: check.Checked,
+    mut l: Lower,
+    values: List[ir.ValueId],
+    indirect: bool,
+) -> bool {
+    let mut home = Place(local: 0, at: None, offset: 0, packed: types.NO_TYPE)
+    if indirect {
+        let Some(b) = l.cur else {
+            return false
+        }
+        let code = view l.drafts[int.widen(b)].insts
+        if list.is_empty(code) {
+            return false
+        }
+        let ir.Locate(result: at, ..) = code[list.len(code) - 1] else {
+            return false
+        }
+        home.at = Some(at)
+    }
+    !list.is_empty(callback_functions(c, mut l, 2, values, home, indirect))
+}
+
+// `cell.with` in its caller: the callback runs on the payload where the cell keeps it, and takes
+// its argument from the home the caller gave it. A callback that turns out not to be named here
+// leaves the call as written.
+fn lend_payload(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    target: u64,
+    values: List[List[ir.ValueId]],
+    places: List[Place],
+    indirect: List[bool],
+) -> Result[List[ir.ValueId], String] {
+    let sig = signature_of(c, mut l.program, target)
+    let callee = if indirect[2] {
+        let mut ws: List[ir.ValueId] = ir.empty_list()
+        for j in 0u64 .. 2 {
+            let a = spot(mut l, places[2], j)
+            ir.push(mut ws, load(mut l, a))
+        }
+        take ws
+    } else {
+        reals(mut l, values[2])
+    }
+    if known_callee_literal(c, mut l, callee[0]) == None {
+        let n = words(m, c, sig.result)
+        let (base, held) = if n > 2 {
+            (slots_for(mut l, n), 0u64)
+        } else {
+            (check.NONE, n)
+        }
+        let out = call_dispatch_target(
+            m,
+            c,
+            mut l,
+            target,
+            [],
+            values,
+            places,
+            indirect,
+            base,
+            held,
+        )?
+        if n <= 2 {
+            return Ok(out)
+        }
+        let mut loaded: List[ir.ValueId] = ir.empty_list()
+        for j in 0u64 .. n {
+            let a = slot_address(mut l, base - ir.narrow(j))
+            ir.push(mut loaded, load(mut l, a))
+        }
+        return Ok(take loaded)
+    }
+    let payload = Place(local: 0, at: Some(values[0][0]), offset: 0, packed: types.NO_TYPE)
+    let core = replace(mut l.core_body, false)
+    let out = dispatch_value(
+        m,
+        c,
+        mut l,
+        sig.result,
+        sig.params[2],
+        callee,
+        [ir.empty_list(), ir.dup(values[1])],
+        [payload, places[1]],
+        [true, indirect[1]],
+    )
+    l.core_body = core
+    out
+}
+
 // The slot an argument's address was taken from, just before its call.
 fn located_slot(l: Lower, at: ir.ValueId) -> Option[u32] {
     let code = view l.drafts[int.widen(l.cur?)].insts
@@ -2813,6 +2923,9 @@ fn embed_body(
     places: List[Place],
     indirect: List[bool],
 ) -> Result[List[ir.ValueId], String] {
+    if cell_lend(m, mut l.program, target) {
+        return lend_payload(m, c, mut l, target, values, places, indirect)
+    }
     let started = if c.stats.enabled && !l.program.inlining {
         l.program.inlining = true
         native.clock_ns()
