@@ -60,6 +60,9 @@ package through the package name: `std.omap.Map[K, V]`, `std.set.Set[u64]`, `std
 `std.pool.Pool[T]`, `std.sparse_set.SparseSet[T]`, `std.hi_bitset.HiBitSet`, `std.file.read(d, mut out, p)`, `std.file.Error`. Variants are
 written bare (`Held(f)`, `NotUtf8`).
 
+Use [`std.range_alloc`](api/range_alloc.md) to partition an address space into
+aligned ranges. Keep each allocation handle until the range can be reused.
+
 **Argon2.** Core supplies `argon2.id` and `argon2.derive` for raw tags.
 The [PHC module](api/argon2.md) supplies `hash`, `verify` and `verify_with_limits`
 for canonical Argon2id v19. Use `hash_with_options` and `verify_with_options` with

@@ -150,6 +150,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | `jpeg` | Baseline and progressive JPEG to RGBA against libjpeg-turbo with and without SIMD |
 | [`deep-parser`](workloads/deep-parser/README.md) | Full parses and reparses with `hirsel.ai/hgrep` against tree-sitter, plus region and packed storage for parsed identifiers |
 | [`allocator-churn`](workloads/allocator-churn/README.md) | Allocating, growing and freeing owned buffers with up to 256, 4,096 and 65,536 of them alive, against mimalloc |
+| [`range-alloc`](workloads/range-alloc/README.md) | Aligned buffer, staging and texture ranges retired after three frames, against Rust BTreeMap |
 | [`alloc-stress`](workloads/alloc-stress/README.md) | Allocating, handing over and freeing small blocks on one and four cores, against C and Rust with glibc's allocator |
 | [`archive-compress`](workloads/archive-compress/README.md) | Writing and reading a ustar archive of 10,000 files, and zstd and gzip both ways, against C, libzstd and zlib |
 | [`llama2`](workloads/llama2/README.md) | Text generation with a small Llama 2 decoder in FP32 and Q8, with the same logits as llama2.c |

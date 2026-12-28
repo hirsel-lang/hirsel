@@ -1,0 +1,498 @@
+/// An address space and its fixed pool of live ranges and gaps.
+pub opaque type RangeAlloc {
+    owner: Unique,
+    epoch: u64,
+    nodes: List[Node],
+    root: u64,
+    tail: u64,
+    spare: u64,
+    fresh: u64,
+    remaining: u64,
+    capacity: u64,
+    used: u64,
+}
+
+/// A plain key identifying one lease, including its original coordinates.
+pub opaque type Allocation: key {
+    owner: Unique,
+    epoch: u64,
+    index: u64,
+    generation: Unique,
+    offset: u64,
+    size: u64,
+}
+
+/// Every refusal leaves the allocator unchanged.
+pub type Error: key =
+    ZeroSize
+    | InvalidAlignment
+    | Overflow
+    | OutOfSpace
+    | NodeLimit
+    | WrongAllocator
+    | DoubleFree
+    | InvalidGrowth
+
+type Node {
+    offset: u64,
+    size: u64,
+    prev_addr: u64,
+    next_addr: u64,
+    generation: Unique,
+    live: bool,
+    left: u64,
+    right: u64,
+    height: u64,
+    fit: Inline[u64, 64],
+}
+
+/// Reserve metadata for 1,024 concurrent allocations. Raises on refused admission.
+pub fn new(capacity: u64) -> RangeAlloc {
+    result.unwrap(try_new(capacity))
+}
+
+/// Like new, returning a refused admission as Capacity.
+pub fn try_new(capacity: u64) -> Result[RangeAlloc, Capacity] {
+    try_with_max_allocations(capacity, 1024)
+}
+
+/// Reserve space for n live ranges and up to n + 1 gaps. Raises on refused admission.
+pub fn with_max_allocations(capacity: u64, max_allocations: u64) -> RangeAlloc {
+    result.unwrap(try_with_max_allocations(capacity, max_allocations))
+}
+
+/// Like with_max_allocations, returning Capacity for an unrepresentable or refused pool.
+pub fn try_with_max_allocations(
+    capacity: u64,
+    max_allocations: u64,
+) -> Result[RangeAlloc, Capacity] {
+    let count = int.saturating_mul(int.saturating_add(max_allocations, 1u64), 2u64)
+    if charge.seq(bytes[Node], count) == None {
+        return Error(Capacity(requested: 0xffffffffffffffff, available: 0))
+    }
+    let mut nodes: List[Node] = list.new()
+    list.try_reserve(mut nodes, count)?
+    let owner = unique.new()
+    list.fill(
+        mut nodes,
+        count,
+        Node(
+            offset: 0,
+            size: 0,
+            prev_addr: 0,
+            next_addr: 0,
+            generation: owner,
+            live: false,
+            left: 0,
+            right: 0,
+            height: 0,
+            fit: [0; 64],
+        ),
+    )
+    let mut a = RangeAlloc(
+        owner,
+        epoch: 0,
+        nodes: take nodes,
+        root: 0,
+        tail: 0,
+        spare: 0,
+        fresh: 0,
+        remaining: 0,
+        capacity,
+        used: 0,
+    )
+    reset(mut a)
+    Ok(take a)
+}
+
+/// Total extent, including live ranges.
+pub fn capacity(a: RangeAlloc) -> u64 noalloc {
+    a.capacity
+}
+
+/// Sum of exact live sizes. Padding remains available.
+pub fn used(a: RangeAlloc) -> u64 noalloc {
+    a.used
+}
+
+/// Sum of all gaps, which may be discontiguous.
+pub fn available(a: RangeAlloc) -> u64 noalloc {
+    a.capacity - a.used
+}
+
+/// Length of the largest gap before alignment, or zero. Cost O(1).
+pub fn largest_free(a: RangeAlloc) -> u64 noalloc {
+    a.nodes[a.root].fit[0]
+}
+
+/// Original start coordinate, even after retirement.
+pub fn offset(alloc: Allocation) -> u64 noalloc {
+    alloc.offset
+}
+
+/// Exact requested length, even after retirement.
+pub fn size(alloc: Allocation) -> u64 noalloc {
+    alloc.size
+}
+
+fn padding(start: u64, align: u64) -> u64 noalloc {
+    int.wrapping_sub(0u64, start) & (align - 1)
+}
+
+// Slot zero is the empty subtree. fit[k] is the maximum usable suffix for
+// alignment 2^k. A raw maximum alone can make first fit visit every gap.
+// A change can affect only a prefix of the 64 maxima. Return its new
+// upper bound, or zero when neither the height nor any maximum changed.
+fn pull(mut nodes: List[Node], i: u64, limit: u64) -> u64 noalloc {
+    let l = nodes[i].left
+    let r = nodes[i].right
+    let height = 1 + order.max(nodes[l].height, nodes[r].height)
+    let mut changed = 0u64
+    if height != nodes[i].height {
+        nodes[i].height = height
+        changed = 1
+    }
+    let distance = int.wrapping_sub(0u64, nodes[i].offset)
+    let length = nodes[i].size
+    for k in 0u64 .. limit {
+        let own = int.saturating_sub(length, distance & ((1u64 << k) - 1))
+        let left = nodes[l].fit[k]
+        let right = nodes[r].fit[k]
+        let child = if left > right {
+            left
+        } else {
+            right
+        }
+        let best = if own > child {
+            own
+        } else {
+            child
+        }
+        if nodes[i].fit[k] != best {
+            nodes[i].fit[k] = best
+            changed = k + 1
+        } else if best == 0 {
+            break
+        }
+    }
+    changed
+}
+
+fn rotate_left(mut nodes: List[Node], i: u64) -> u64 noalloc {
+    let j = nodes[i].right
+    nodes[i].right = nodes[j].left
+    nodes[j].left = i
+    let _ = pull(mut nodes, i, 64)
+    let _ = pull(mut nodes, j, 64)
+    j
+}
+
+fn rotate_right(mut nodes: List[Node], i: u64) -> u64 noalloc {
+    let j = nodes[i].left
+    nodes[i].left = nodes[j].right
+    nodes[j].right = i
+    let _ = pull(mut nodes, i, 64)
+    let _ = pull(mut nodes, j, 64)
+    j
+}
+
+// Tree edits return the replacement root and the prefix its parent must refresh.
+fn balance(mut nodes: List[Node], i: u64, limit: u64) -> (u64, u64) noalloc {
+    if limit == 0 {
+        return (i, 0)
+    }
+    let l = nodes[i].left
+    let r = nodes[i].right
+    if nodes[l].height > nodes[r].height + 1 {
+        if nodes[nodes[l].right].height > nodes[nodes[l].left].height {
+            let child = rotate_left(mut nodes, l)
+            nodes[i].left = child
+        }
+        return (rotate_right(mut nodes, i), 64)
+    }
+    if nodes[r].height > nodes[l].height + 1 {
+        if nodes[nodes[r].left].height > nodes[nodes[r].right].height {
+            let child = rotate_right(mut nodes, r)
+            nodes[i].right = child
+        }
+        return (rotate_left(mut nodes, i), 64)
+    }
+    (i, pull(mut nodes, i, limit))
+}
+
+// A gap can change bounds without crossing another gap. Keep its tree
+// position and, on a two-sided split, insert the new right gap in the same walk.
+fn index_gap(mut nodes: List[Node], i: u64, gap: u64, extra: u64) -> (u64, u64) noalloc {
+    if i == 0 {
+        nodes[gap].left = 0
+        nodes[gap].right = 0
+        let _ = pull(mut nodes, gap, 64)
+        return (gap, 64)
+    }
+    if i == gap {
+        if extra != 0 {
+            let (r, _) = index_gap(mut nodes, nodes[i].right, extra, 0)
+            nodes[i].right = r
+        }
+        return balance(mut nodes, i, 64)
+    }
+    if nodes[gap].offset < nodes[i].offset {
+        let (l, limit) = index_gap(mut nodes, nodes[i].left, gap, extra)
+        nodes[i].left = l
+        return balance(mut nodes, i, limit)
+    }
+    let (r, limit) = index_gap(mut nodes, nodes[i].right, gap, extra)
+    nodes[i].right = r
+    balance(mut nodes, i, limit)
+}
+
+fn remove(mut nodes: List[Node], i: u64, gap: u64) -> (u64, u64) noalloc {
+    let l = nodes[i].left
+    let r = nodes[i].right
+    if i == gap {
+        if l == 0 {
+            return (r, 64)
+        }
+        if r == 0 {
+            return (l, 64)
+        }
+        let mut successor = r
+        while nodes[successor].left != 0 {
+            successor = nodes[successor].left
+        }
+        let (rest, _) = remove(mut nodes, r, successor)
+        nodes[successor].left = l
+        nodes[successor].right = rest
+        let (root, _) = balance(mut nodes, successor, 64)
+        return (root, 64)
+    }
+    if nodes[gap].offset < nodes[i].offset {
+        let (child, limit) = remove(mut nodes, l, gap)
+        nodes[i].left = child
+        return balance(mut nodes, i, limit)
+    }
+    let (child, limit) = remove(mut nodes, r, gap)
+    nodes[i].right = child
+    balance(mut nodes, i, limit)
+}
+
+fn first_fit(a: RangeAlloc, size: u64, align: u64) -> Result[u64, Error] noalloc {
+    let k: u64 = int.widen(int.trailing_zeros(align))
+    let mut i = a.root
+    if a.nodes[i].fit[k] < size {
+        if i != 0 {
+            // The last gap has the largest aligned start, so it alone witnesses overflow.
+            while a.nodes[i].right != 0 {
+                i = a.nodes[i].right
+            }
+            let start = a.nodes[i].offset
+            let Some(aligned) = int.checked_add(start, padding(start, align)) else {
+                return Error(Overflow)
+            }
+            if int.checked_add(aligned, size) == None {
+                return Error(Overflow)
+            }
+        }
+        return Error(OutOfSpace)
+    }
+    loop {
+        let l = a.nodes[i].left
+        if a.nodes[l].fit[k] >= size {
+            i = l
+        } else if int.saturating_sub(a.nodes[i].size, padding(a.nodes[i].offset, align)) >= size {
+            return Ok(i)
+        } else {
+            i = a.nodes[i].right
+        }
+    }
+}
+
+fn claim(mut a: RangeAlloc) -> u64 noalloc {
+    a.remaining -= 1
+    if a.spare == 0 {
+        let at = a.fresh
+        a.fresh += 1
+        return at
+    }
+    let at = a.spare
+    a.spare = a.nodes[at].next_addr
+    at
+}
+
+fn recycle(mut a: RangeAlloc, i: u64) noalloc {
+    a.nodes[i].next_addr = a.spare
+    a.spare = i
+    a.remaining += 1
+}
+
+fn link(mut a: RangeAlloc, i: u64, start: u64, length: u64, prev: u64, next: u64) noalloc {
+    a.nodes[i].offset = start
+    a.nodes[i].size = length
+    a.nodes[i].prev_addr = prev
+    a.nodes[i].next_addr = next
+    if prev != 0 {
+        a.nodes[prev].next_addr = i
+    }
+    if next != 0 {
+        a.nodes[next].prev_addr = i
+    } else {
+        a.tail = i
+    }
+}
+
+fn append_gap(mut a: RangeAlloc, length: u64) noalloc {
+    let i = claim(mut a)
+    link(mut a, i, a.capacity - length, length, a.tail, 0)
+    a.nodes[i].live = false
+    a.root = index_gap(mut a.nodes, a.root, i, 0).0
+}
+
+/// Reserve the lowest aligned exact fit. ZeroSize precedes InvalidAlignment.
+/// Overflow, OutOfSpace and NodeLimit all precede any split. Cost O(log(gaps + 1)).
+pub fn alloc(mut a: RangeAlloc, size: u64, align: u64) -> Result[Allocation, Error] noalloc {
+    if size == 0 {
+        return Error(ZeroSize)
+    }
+    if align == 0 || (align & (align - 1)) != 0 {
+        return Error(InvalidAlignment)
+    }
+    let gap = first_fit(a, size, align)?
+    let base = a.nodes[gap].offset
+    let leading = padding(base, align)
+    let trailing = a.nodes[gap].size - leading - size
+    let split = leading != 0 && trailing != 0
+    let exact = leading == 0 && trailing == 0
+    if (!exact && a.remaining == 0) || (split && a.remaining < 2) {
+        return Error(NodeLimit)
+    }
+    let start = base + leading
+    let i = if exact {
+        a.root = remove(mut a.nodes, a.root, gap).0
+        gap
+    } else {
+        let live = claim(mut a)
+        let prev = a.nodes[gap].prev_addr
+        let next = a.nodes[gap].next_addr
+        let mut extra = 0u64
+        if leading == 0 {
+            a.nodes[gap].offset = start + size
+            a.nodes[gap].size = trailing
+            link(mut a, live, start, size, prev, gap)
+        } else {
+            a.nodes[gap].size = leading
+            link(mut a, live, start, size, gap, next)
+            if split {
+                extra = claim(mut a)
+                link(mut a, extra, start + size, trailing, live, next)
+                a.nodes[extra].live = false
+            }
+        }
+        a.root = index_gap(mut a.nodes, a.root, gap, extra).0
+        live
+    }
+    a.nodes[i].live = true
+    a.used += size
+    Ok(Allocation(
+        owner: a.owner,
+        epoch: a.epoch,
+        index: i,
+        generation: a.nodes[i].generation,
+        offset: start,
+        size,
+    ))
+}
+
+/// Validate the handle, then return its range and merge both adjacent gaps.
+/// WrongAllocator identifies a foreign handle. DoubleFree includes stale epochs.
+pub fn free(mut a: RangeAlloc, alloc: Allocation) -> Result[(), Error] noalloc {
+    if alloc.owner != a.owner {
+        return Error(WrongAllocator)
+    }
+    let i = alloc.index
+    if alloc.epoch != a.epoch
+        || i == 0
+        || i >= a.fresh
+        || !a.nodes[i].live
+        || a.nodes[i].generation != alloc.generation {
+        return Error(DoubleFree)
+    }
+    a.used -= a.nodes[i].size
+    a.nodes[i].live = false
+    a.nodes[i].generation = unique.new()
+    let prev = a.nodes[i].prev_addr
+    let next = a.nodes[i].next_addr
+    let left = prev != 0 && !a.nodes[prev].live
+    let right = next != 0 && !a.nodes[next].live
+    let mut gap = i
+    if left || right {
+        let first = if left {
+            prev
+        } else {
+            i
+        }
+        let last = if right {
+            next
+        } else {
+            i
+        }
+        let start = a.nodes[first].offset
+        let end = a.nodes[last].offset + a.nodes[last].size
+        let before = a.nodes[first].prev_addr
+        let after = a.nodes[last].next_addr
+        gap = if left {
+            prev
+        } else {
+            next
+        }
+        if left && right {
+            a.root = remove(mut a.nodes, a.root, next).0
+            recycle(mut a, next)
+        }
+        link(mut a, gap, start, end - start, before, after)
+        recycle(mut a, i)
+    }
+    a.root = index_gap(mut a.nodes, a.root, gap, 0).0
+    Ok(())
+}
+
+/// Invalidate all handles and retain the pool and capacity. Cost O(1).
+pub fn reset(mut a: RangeAlloc) noalloc {
+    if a.epoch == 0xffffffffffffffff {
+        a.owner = unique.new()
+        a.epoch = 0
+    }
+    a.epoch += 1
+    a.root = 0
+    a.tail = 0
+    a.spare = 0
+    a.fresh = 1
+    a.remaining = list.len(a.nodes) - 1
+    a.used = 0
+    if a.capacity != 0 {
+        append_gap(mut a, a.capacity)
+    }
+}
+
+/// Extend the address space without moving live ranges. Shrinking returns
+/// InvalidGrowth. Appending a gap can return NodeLimit. Equal capacity is a no-op.
+pub fn grow(mut a: RangeAlloc, new_capacity: u64) -> Result[(), Error] noalloc {
+    if new_capacity < a.capacity {
+        return Error(InvalidGrowth)
+    }
+    if new_capacity == a.capacity {
+        return Ok(())
+    }
+    let delta = new_capacity - a.capacity
+    if a.tail != 0 && !a.nodes[a.tail].live {
+        a.capacity = new_capacity
+        a.nodes[a.tail].size += delta
+        a.root = index_gap(mut a.nodes, a.root, a.tail, 0).0
+    } else {
+        if a.remaining == 0 {
+            return Error(NodeLimit)
+        }
+        a.capacity = new_capacity
+        append_gap(mut a, delta)
+    }
+    Ok(())
+}
