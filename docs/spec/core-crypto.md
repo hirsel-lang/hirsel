@@ -360,14 +360,14 @@ working memory and appends nothing ([Launch](launch.md)).
 pure computation: it passes no replay point and replay computes it again. The tag is the same
 on every CPU (SEM-8). Argon2id's first half pass addresses memory independently of the
 password, and the rest addresses it by the data, as RFC 9106 §3.4 designs; no further
-constant-time property is required or claimed. Wasm32 computes the tag in Hirsel over an
-erased private buffer, into a window of `out` it reserves once every refusal has been
-decided. The native pooled and opaque-secret paths share the native runtime's own kernel,
+constant-time property is required or claimed. Wasm32 computes the tag with `derive`,
+into a window of `out` it reserves once every refusal has been decided.
+The native pooled and opaque-secret paths share the native runtime's own kernel,
 and the hosted evaluator runs a copy of core's kernel. Each works over the admitted blocks.
 
 The explicit `derive` call runs the shared Hirsel kernel synchronously. It charges the
-same rounded block work. Native calls also pay for the workspace resource and ordinary
-Hirsel execution. Its drop clears the block buffer. The simple native `id` call retains
+same rounded block work. All targets also pay for the workspace resource and ordinary
+Hirsel execution. Dropping the workspace clears the block buffer. The simple native `id` call retains
 the pooled path and its charge above.
 
 **Std.** `std.argon2` is library code over the kernel. Its `PhcError` has three cases,
