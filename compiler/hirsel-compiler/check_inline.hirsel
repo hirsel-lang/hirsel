@@ -20,6 +20,8 @@ type InlineBudget {
     active: List[u64],
     /// Shallowest index in `active` reached by a cycle inside the current call, or `NO_CYCLE`.
     cycle_depth: u64,
+    /// The functions this judgement asked about, whether or not it took them.
+    judged: List[u64],
     /// The expression being judged, which is the one that refused once a judgement fails.
     at: u32,
 }
@@ -79,6 +81,7 @@ fn inline_budget(own: Option[u64], steps: bool, lent: bool) -> InlineBudget {
         current: 0,
         active: ir.empty_list(),
         cycle_depth: NO_CYCLE,
+        judged: ir.empty_list(),
         at: NONE,
     )
 }
@@ -97,6 +100,23 @@ pkg fn inline_shape(
     } else {
         None
     }
+}
+
+// Whether the body of `id`, which can stand in its callers, takes the turns of a loop. The answer
+// comes from the signatures of the functions in `judged` and from what bodies they have.
+pkg fn inline_loops_reading(
+    m: source.syntax.Module,
+    c: Checked,
+    id: u64,
+    mut judged: List[u64],
+) -> bool {
+    let mut budget = inline_budget(None, false, true)
+    ir.push(mut budget.active, id)
+    ir.push(mut budget.judged, id)
+    let stands = inline_alone(m, c, id, false, true) && inline_function(m, c, id, mut budget)
+    let InlineBudget(looped: looped, judged: take asked, ..) = take budget
+    judged = take asked
+    !stands || looped
 }
 
 // Whether `unit` is in the root package of a flat list of units. That package has no id, and a
@@ -154,9 +174,9 @@ fn inline_function(m: source.syntax.Module, c: Checked, id: u64, mut budget: Inl
             let written = list.contains(lit.writes, cap)
             let mut cap_words = INLINE_WORDS
             let ok = if written {
-                inline_place(m, c, ct)
+                inline_place(m, c, ct) || budget.lent && inline_kept(m, c, ct)
             } else {
-                inline_viewed(m, c, ct, mut cap_words) || inline_place(m, c, ct)
+                inline_seen(m, c, ct, budget.lent, mut cap_words) || inline_place(m, c, ct)
             }
             if !ok {
                 return false
@@ -305,9 +325,9 @@ pkg fn inline_refusal(m: source.syntax.Module, c: Checked, id: u64) -> (String, 
             let written = list.contains(lit.writes, cap)
             let mut cap_words = INLINE_WORDS
             let ok = if written {
-                inline_place(m, c, ct)
+                inline_place(m, c, ct) || inline_kept(m, c, ct)
             } else {
-                inline_viewed(m, c, ct, mut cap_words) || inline_place(m, c, ct)
+                inline_seen(m, c, ct, true, mut cap_words) || inline_place(m, c, ct)
             }
             if !ok {
                 return ("capture_type", None)
@@ -835,14 +855,129 @@ fn inline_sum(m: source.syntax.Module, c: Checked, t: u32, viewed: bool, mut wor
     true
 }
 
-// A result leaves as words: a value, or an option of a view into an argument.
+// A result leaves as words: a value, an option of a view into an argument or, where `lent` allows
+// it, what a body can keep.
 fn inline_result(m: source.syntax.Module, c: Checked, t: u32, lent: bool, mut words: u64) -> bool {
+    let room = words
     if int.widen(t) >= types.FIRST_COMPOSITE {
         if let types.OptionViewOf(payload: p, tuple_views: false) = c.tys[int.widen(t)] {
-            return inline_viewed(m, c, p, mut words)
+            if inline_viewed(m, c, p, mut words) {
+                return true
+            }
+            words = room
+            return lent && inline_carried(m, c, t, mut words)
         }
     }
-    inline_held(m, c, t, lent, mut words) || lent && inline_list(m, c, t)
+    if inline_held(m, c, t, lent, mut words) || lent && inline_list(m, c, t) {
+        return true
+    }
+    if !lent {
+        return false
+    }
+    words = room
+    inline_carried(m, c, t, mut words)
+}
+
+// Whether a body can keep a `t` and give it away in the words that are left.
+fn inline_carried(m: source.syntax.Module, c: Checked, t: u32, mut words: u64) -> bool {
+    if !inline_kept(m, c, t) {
+        return false
+    }
+    let n = types.words(m, c.tys, c.field_ty, t)
+    if n > words {
+        words = 0
+        return false
+    }
+    words -= n
+    true
+}
+
+// Whether a `t` that a body keeps fits beside its other words.
+fn inline_roomy(m: source.syntax.Module, c: Checked, t: u32) -> bool {
+    let mut words = INLINE_WORDS
+    inline_carried(m, c, t, mut words)
+}
+
+// Whether a body can keep a `t` that something has to release. A plain value is copied, not moved,
+// and `compact_record_helper` prices the bodies that write a plain choice.
+fn inline_owner(m: source.syntax.Module, c: Checked, t: u32) -> bool {
+    inline_kept(m, c, t) && !types.plain(m, c.tys, c.field_ty, t)
+}
+
+// What a lent body can name, move and give away: owned data, views, and the tuples, sums and
+// records of them. The typed body drops what it still owns wherever it leaves. A finalizer, a
+// callback or a handle to a task or channel stays with its call.
+fn inline_kept(m: source.syntax.Module, c: Checked, t: u32) -> bool {
+    if int.widen(t) < types.FIRST_COMPOSITE {
+        let mut words = 1u64
+        return t == types.STRING || inline_value(m, c, t, mut words)
+    }
+    match c.tys[int.widen(t)] {
+        types.ListOf(..)
+            | types.MapOf(..)
+            | types.ColumnsOf(..)
+            | types.BoxOf(..)
+            | types.ArcOf(..)
+            | types.RcOf(..)
+            | types.FrozenBuffer
+            | types.StaticFnOf(..) => true,
+        types.OptionViewOf(payload: p, ..) => inline_lent(m, c, p),
+        types.InlineOf(element: el, ..) => inline_kept(m, c, el),
+        types.RecordOf(r) => {
+            let row = view m.records[int.widen(r)]
+            if row.is_resource || row.finalizer != None {
+                return false
+            }
+            for i in low(row.fields) .. high(row.fields) {
+                if !inline_kept(m, c, c.field_ty[i]) {
+                    return false
+                }
+            }
+            true
+        }
+        types.TupleOf(..) => {
+            for item in types.items(c.tys, t) {
+                if !inline_kept(m, c, item) {
+                    return false
+                }
+            }
+            true
+        }
+        types.SumOf(..) | types.OptionOf(..) | types.ResultOf(..) => {
+            for tag in 0u32 .. types.tags(m, c.tys, t) {
+                for p in types.payload(m, c.tys, c.field_ty, t, tag) {
+                    if !inline_kept(m, c, p) {
+                        return false
+                    }
+                }
+            }
+            true
+        }
+        types.Fixed
+            | types.Formal(..)
+            | types.Applied(..)
+            | types.SecretOf(..)
+            | types.ServedOf(..)
+            | types.CallOf(..)
+            | types.CodeOf(..)
+            | types.ViewParamOf(..)
+            | types.SenderOf(..)
+            | types.ReceiverOf(..)
+            | types.SharedOf(..)
+            | types.RegionParam
+            | types.Stream(..)
+            | types.CompactRef(..)
+            | types.CellOf(..)
+            | types.ClientOf(..)
+            | types.InboxOf(..)
+            | types.TaskOf(..)
+            | types.TaskSetOf(..)
+            | types.LatestOf(..)
+            | types.PublisherOf(..)
+            | types.ReaderOf(..)
+            | types.SimdOf(..)
+            | types.CallableOf(..) => false,
+    }
 }
 
 // Whether `t` is a list of plain elements or an option of one, which a lent body may take, keep,
@@ -855,8 +990,8 @@ fn inline_list(m: source.syntax.Module, c: Checked, t: u32) -> bool {
     }
 }
 
-// Whether `x` names a whole list the body holds.
-fn inline_whole_list(
+// Whether `x` names a whole value the body holds and can move.
+fn inline_whole(
     m: source.syntax.Module,
     c: Checked,
     x: source.syntax.ExprId,
@@ -864,29 +999,26 @@ fn inline_whole_list(
 ) -> bool {
     let at: u64 = int.widen(x.index)
     if let Name(..) = source.syntax.expr(m, x) {
-        budget.lent && c.kind[at] == LOCAL && inline_list(m, c, c.types[at])
+        budget.lent && c.kind[at] == LOCAL && inline_owner(m, c, c.types[at])
     } else {
         false
     }
 }
 
-// Whether `x` hands over a list for the body to keep: a moved local, or what a call or `replace`
-// gave. A view of a list the body was lent is not one.
-fn inline_given_list(
+// Whether `x` hands over a value for the body to keep: a moved local, or what a call or `replace`
+// gave. A view of what the body was lent is not one.
+fn inline_given(
     m: source.syntax.Module,
     c: Checked,
     x: source.syntax.ExprId,
     budget: InlineBudget,
 ) -> bool {
     let at: u64 = int.widen(x.index)
-    if !budget.lent || !inline_list(m, c, c.types[at]) {
-        return false
-    }
     if let Try(value: from, ..) = source.syntax.expr(m, x) {
-        return inline_given_list(m, c, from, budget)
+        return inline_given(m, c, from, budget)
     }
     if let Moved(mode: mode, operand: from, ..) = source.syntax.expr(m, x) {
-        return mode == source.syntax.TAKE && inline_whole_list(m, c, from, budget)
+        return mode == source.syntax.TAKE && inline_whole(m, c, from, budget)
     }
     if let Call(..) = source.syntax.expr(m, x) {
         if c.kind[at] == REPLACE {
@@ -902,6 +1034,21 @@ fn inline_given_list(
         }
     }
     false
+}
+
+// Whether `x` names a whole list the body holds.
+fn inline_whole_list(
+    m: source.syntax.Module,
+    c: Checked,
+    x: source.syntax.ExprId,
+    budget: InlineBudget,
+) -> bool {
+    let at: u64 = int.widen(x.index)
+    if let Name(..) = source.syntax.expr(m, x) {
+        budget.lent && c.kind[at] == LOCAL && inline_list(m, c, c.types[at])
+    } else {
+        false
+    }
 }
 
 // Whether `sig` takes parameter `k` as a copy that nothing has to release.
@@ -996,7 +1143,7 @@ fn inline_pattern(
                 || name > 0
                     && spelled(m, name - 1, "take")
                     && budget.lent
-                    && inline_list(m, c, c.pat_ty[at])
+                    && inline_roomy(m, c, c.pat_ty[at])
                 || !mutable
                     && !(name > 0 && spelled(m, name - 1, "take"))
                     && inline_seen(m, c, c.pat_ty[at], budget.lent, mut words)
@@ -1114,7 +1261,7 @@ fn inline_expr(
             let allowed = if mode == source.syntax.VIEW {
                 inline_seen(m, c, ty, budget.lent, mut words)
             } else if mode == source.syntax.TAKE {
-                inline_whole_list(m, c, x, budget)
+                inline_whole(m, c, x, budget)
             } else {
                 !budget.steps
                     && mode == source.syntax.COPY
@@ -1193,12 +1340,15 @@ fn inline_expr(
         }
         Tuple(items: items, ..) => {
             let mut words = INLINE_WORDS
-            if !inline_held(m, c, ty, budget.lent, mut words) {
+            if !inline_result(m, c, ty, budget.lent, mut words) {
                 return false
             }
             for i in low(items) .. high(items) {
-                if m.args[i].mode != source.syntax.PLAIN
-                    || !inline_expr(m, c, m.args[i].value, mut budget) {
+                let mode = m.args[i].mode
+                let plain = mode == source.syntax.PLAIN
+                    || budget.lent && mode == source.syntax.VIEW
+                    || mode == source.syntax.TAKE && inline_whole(m, c, m.args[i].value, budget)
+                if !plain || !inline_expr(m, c, m.args[i].value, mut budget) {
                     return false
                 }
             }
@@ -1431,7 +1581,10 @@ fn inline_stmt(m: source.syntax.Module, c: Checked, s: u64, mut budget: InlineBu
             !spelled(m, n, "_")
                 && (
                     inline_held(m, c, c.local_ty[int.widen(c.binds[s])], budget.lent, mut words)
-                        || inline_given_list(m, c, x, budget)
+                        || budget.lent
+                            && (!mutable || inline_given(m, c, x, budget))
+                            && c.kind[int.widen(x.index)] != SAME_WORDS
+                            && inline_roomy(m, c, c.local_ty[int.widen(c.binds[s])])
                         || !mutable && budget.lent && inline_borrow(m, c, x)
                         || types.simd_parts(c.tys, c.types[int.widen(x.index)]) != None
                         || budget.steps
@@ -1478,7 +1631,10 @@ fn inline_path(
             ..,
         ) if is_list(c, c.types[int.widen(b.index)])
             || is_inline(c, c.types[int.widen(b.index)]) => (b, Some(i)),
-        Name(..) if written => return c.kind[at] == LOCAL && inline_place(m, c, c.types[at]),
+        Name(
+            ..,
+        ) if written => return c.kind[at] == LOCAL
+            && (inline_place(m, c, c.types[at]) || budget.lent && inline_owner(m, c, c.types[at])),
         source.syntax.Literal(..)
             | source.syntax.Name(..)
             | Unit(..)
@@ -1586,7 +1742,7 @@ fn inline_call(
                     || kind == UNWRAP_OR
                     || kind == PREFETCH
             )
-        || kind == REPLACE && budget.lent && inline_list(m, c, c.types[at])
+        || kind == REPLACE && budget.lent && inline_roomy(m, c, c.types[at])
         || kind == LIST_CLEAR && inline_whole_list(m, c, arg(m, args, 0).value, budget)
         || kind == SAME_WORDS
         || kind == PUT_WORD_WITHIN
@@ -1677,7 +1833,7 @@ fn inline_call(
                 || budget.lent
                     && a.mode == source.syntax.TAKE
                     && types.plain(m, c.tys, c.field_ty, c.types[int.widen(a.value.index)])
-                || a.mode == source.syntax.TAKE && inline_whole_list(m, c, a.value, budget)
+                || a.mode == source.syntax.TAKE && inline_whole(m, c, a.value, budget)
             whole && inline_expr(m, c, a.value, mut budget)
         }
         if !ok {
@@ -1708,6 +1864,7 @@ fn inline_call(
             return false
         }
     }
+    ir.push(mut budget.judged, id)
     let depth = list.len(budget.active)
     let saved_left = budget.left
     let saved_looped = budget.looped

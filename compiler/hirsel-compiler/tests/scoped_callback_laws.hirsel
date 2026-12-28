@@ -2278,3 +2278,114 @@ fn prepared_step_contract() -> Result[(), ()] {
     }
     Ok(())
 }
+
+// What a helper gives back, borrowed or owned, is what its call gives: the same words, steps and
+// releases wherever the run stops. A view outlives the turn of the loop that made it.
+@test
+fn an_inlined_body_gives_its_caller_views_and_owned_parts() {
+    let decls =
+        #|type Page { rows: List[List[u64]], names: List[String], spare: Option[String], count: u64 }
+        #|type Named { name: String, rows: List[u64], at: u64 }
+        #|scoped type Seen = Rows(View[List[u64]], u64) | Gone(u64)
+        #|fn dup(s: String) -> String { return clone(s) }
+        #|fn row(p: Page, i: u64) -> List[u64] { return clone(p.rows[i]) }
+        #|fn page(n: u64) -> Page {
+        #|    Page(rows: [[n, 2], [n + 2, 4, 5]], names: [clone("ab"), clone("cde")], spare: Some(clone("spare")), count: 7)
+        #|}
+        #|
+    for (
+        helper,
+        use,
+        want,
+    ) in [
+        (
+            "fn pick(p: Page, i: u64) -> Option[(View[List[u64]], View[String], u64)] in p {\n    if i > 1 { return None }\n    let rows = view p.rows[i]\n    BACK Some((rows, view p.names[i], i + p.count))\n}\n",
+            "    let mut last: View[List[u64]] in p = view p.rows[0]\n    for i in 0u64 .. 3 {\n        total = total * 10 + list.len(last)\n        if let Some((rows, name, at)) = pick(p, i) {\n            total = total * 100 + rows[1] * 10 + string.byte_len(name) + at\n            last = rows\n        }\n    }\n    total = total * 10 + last[0]\n",
+            // 2, 20 + 2 + 7, 2, 40 + 3 + 8, 3, then the first of the row kept from the turn before.
+            2292513u64 * 10 + 3,
+        ),
+        (
+            "fn pick(p: Page, i: u64) -> Option[Seen] in p {\n    if i > 2 { return None }\n    BACK Some(if i < 2 { Rows(view p.rows[i], i) } else { Gone(p.count) })\n}\n",
+            "    for i in 0u64 .. 4 {\n        total = total * 10 + match pick(p, i) {\n            Some(Rows(rows, at)) => rows[at] + 1,\n            Some(Gone(n)) => n,\n            None => 9,\n        }\n    }\n",
+            2579u64,
+        ),
+        (
+            "fn pick(p: Page, i: u64) -> Result[View[List[u64]], String] in p {\n    if i > 1 { return Error(dup(p.names[i - 2])) }\n    BACK Ok(view p.rows[i])\n}\n",
+            "    for i in 0u64 .. 4 {\n        total = total * 10 + match pick(p, i) {\n            Ok(rows) => list.len(rows),\n            Error(name) => string.byte_len(name) + 4,\n        }\n    }\n",
+            2367u64,
+        ),
+        (
+            "fn pick(p: Page, i: u64) -> Result[Named, String] {\n    let name = dup(p.names[i % 2])\n    if i > 1 { return Error(take name) }\n    let rows = row(p, i)\n    BACK Ok(Named(name: take name, rows: take rows, at: i))\n}\n",
+            "    for i in 0u64 .. 4 {\n        total = total * 10 + match pick(p, i) {\n            Ok(take got) => list.len(got.rows) + string.byte_len(got.name) + got.at,\n            Error(take name) => string.byte_len(name) + 5,\n        }\n    }\n",
+            4778u64,
+        ),
+        (
+            "fn pick(mut p: Page, i: u64) -> Option[String] {\n    let old = replace(mut p.spare, None)\n    if i == 1 { return None }\n    p.count += i\n    BACK take old\n}\n",
+            "    for i in 0u64 .. 3 {\n        let got = pick(mut p, i)\n        total = total * 10 + match got { Some(s) => string.byte_len(s), None => 1 }\n        if i == 1 { p.spare = Some(clone(\"xy\")) }\n    }\n    total = total * 10 + p.count\n",
+            // The spare, none and none kept, "xy", then 7 + 0 + 2.
+            5129u64,
+        ),
+    ] {
+        let text = "\(decls)\(helper)fn probe(n: u64) -> u64 {\n    let mut p = page(n)\n    let mut total = 0u64\n\(use)    total\n}\n"
+        stands_as_its_call_would(text, "pick", want)
+    }
+}
+
+// A callback reads and writes what it captures where the caller keeps it, whatever that owns. Its twin builds a list, which keeps the call.
+@test
+fn an_inlined_callback_reads_the_owners_it_captures() {
+    let text =
+        #|scoped type Asked { of: scoped fn(u64) -> u64 }
+        #|fn apply(x: u64, a: Asked) -> u64 { (a.of)(x) + 1 }
+        #|fn probe(n: u64) -> u64 {
+        #|    let mut ids: Map[u64, u64] = map.new()
+        #|    map.insert(mut ids, 1, 4)
+        #|    let mut spare: Option[String] = Some(clone("spare"))
+        #|    let row: (List[u64], String) = ([n, 6], clone("abc"))
+        #|    let mut seen = 0u64
+        #|    let mut got = 0u64
+        #|    for i in 0u64 .. 3 {
+        #|        got = got * 10 + apply(i, Asked(of: scoped fn(k: u64) -> u64 {
+        #|            KEEP let name = view row.1
+        #|            seen += row.0[k % 2] + 3 + map.len(ids)
+        #|            let held = replace(mut spare, None)
+        #|            if k > n { return 8 }
+        #|            if k == 1 { string.byte_len(name) } else { match held { Some(s) => string.byte_len(s), None => 0 } }
+        #|        }))
+        #|    }
+        #|    drop(take row)
+        #|    got * 100 + seen
+        #|}
+        #|fn main(_: Tasks) -> u64 waits { probe(1) }
+        #|
+    let mut counts: List[u64] = []
+    for keep in ["", "let _none: List[u64] = []\n"] {
+        let (mut m, mut c, bodies) = wf_lower(swap(text, "KEEP ", keep))
+        let body = view bodies[wf_fn_index(m, "probe")]
+        let mut calls = 0u64
+        for call in body.calls {
+            if let ir.Direct(id) = call.callee {
+                let k: u64 = int.widen(id)
+                if k >= list.len(m.functions) && k < list.len(m.functions) + list.len(c.lifted) {
+                    calls += 1
+                }
+            }
+        }
+        assert((calls == 0) == (keep == ""), "\(keep): \(calls) calls")
+        wf_verify_direct(body)
+        assert(lower.unlisted_reads(mut m, mut c) == "")
+        let mut steps = 1u64
+        loop {
+            let ran = stopped_after(steps, c, bodies)
+            assert(ran.leaked == 0, "\(keep): \(ran.leaked) left at step \(steps)")
+            if let Some(ws) = ran.result {
+                // "spare", "abc" and 8, each with 1, then the rows 1, 6 and 1 and three times 3 + 1.
+                assert(ws == [64920u64], "\(keep): \(ws[0])")
+                break
+            }
+            steps += 1
+        }
+        list.push(mut counts, steps)
+    }
+    assert(counts[0] == counts[1], "\(counts[0]) steps for \(counts[1])")
+}

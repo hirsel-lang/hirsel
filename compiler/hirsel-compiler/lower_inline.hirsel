@@ -1091,6 +1091,95 @@ fn fits_inline_body(
     list.len(nodes.exprs) <= exprs && list.len(nodes.stmts) <= stmts
 }
 
+// Whether the call written at `pos` is what the body `e` gives back.
+fn gives_back(m: source.syntax.Module, e: source.syntax.ExprId, pos: u32, last: bool) -> bool {
+    if !span_contains(m, e, pos) {
+        return false
+    }
+    match source.syntax.expr(m, e) {
+        Call(..) => last && source.syntax.expr_span(m, e).start == pos,
+        Return(value: v, ..) => match v {
+            Some(x) => gives_back(m, x, pos, true),
+            None => false,
+        },
+        Entered(body: x, ..) | RegionBlock(body: x, ..) => gives_back(m, x, pos, last),
+        If(yes: y, no: n, ..) => gives_back(m, y, pos, last)
+            || match n {
+                Some(o) => gives_back(m, o, pos, last),
+                None => false,
+            },
+        Match(arms: r, ..) => {
+            for i in check.low(r) .. check.high(r) {
+                if gives_back(m, m.arms[i].body, pos, last) {
+                    return true
+                }
+            }
+            false
+        }
+        Block(stmts: r, tail: tl, ..) => {
+            for i in check.low(r) .. check.high(r) {
+                match m.stmts[i] {
+                    Let(value: v, ..) | Eval(v) | Assign(value: v, ..) => {
+                        if gives_back(m, v, pos, false) {
+                            return true
+                        }
+                    }
+                }
+            }
+            match tl {
+                Some(x) => gives_back(m, x, pos, last),
+                None => false,
+            }
+        }
+        Loop(body: b, ..) | While(body: b, ..) | For(body: b, ..) => gives_back(m, b, pos, false),
+        Literal(..)
+            | Name(..)
+            | Unit(..)
+            | Continue(..)
+            | Break(..)
+            | SizeOf(..)
+            | Unset(..)
+            | Closure(..)
+            | Unary(..)
+            | Try(..)
+            | TryMap(..)
+            | Moved(..)
+            | Field(..)
+            | Repeat(..)
+            | Ascribe(..)
+            | Explicit(..)
+            | Binary(..)
+            | Index(..)
+            | Interval(..)
+            | Bound(..)
+            | StepBound(..)
+            | Update(..)
+            | Elements(..)
+            | Format(..)
+            | Tuple(..) => false,
+    }
+}
+
+// A call writes a wide owned result where it goes, so a body that only gives the result on
+// never holds it. A body standing in that call's place would hand over its words to store again.
+fn passes_result_on(m: source.syntax.Module, c: check.Checked, mut l: Lower, target: u64) -> bool {
+    let t = signature_of(c, mut l.program, target).result
+    if l.at <= l.inline_row
+        || !indirect_result(mut l, ir.narrow(target), words(m, c, t))
+        || !needs_drop(m, c, mut l, t) {
+        return false
+    }
+    let caller = if list.is_empty(l.exits) {
+        l.law_caller
+    } else {
+        l.exits[list.len(l.exits) - 1].target
+    }
+    let Some(body) = caller_body(m, c, caller) else {
+        return false
+    }
+    gives_back(m, body, l.program.source_start + (l.at - l.inline_row - 1), true)
+}
+
 fn profitable_inline(
     m: source.syntax.Module,
     c: check.Checked,
@@ -1117,6 +1206,9 @@ fn profitable_inline(
     }
     if pending_receiver(c, l, target) != None {
         return true
+    }
+    if passes_result_on(m, c, mut l, target) {
+        return refuse_inline(mut l, "result_passed_on")
     }
     let facts = leaf_facts(m, c, mut l.program, target)
     let record = record_helper_signature(m, c, target)
@@ -2661,10 +2753,23 @@ fn embeds(m: source.syntax.Module, c: check.Checked, mut l: Lower, target: u64) 
 // Whether the step a call of `f` takes can be taken where its body stands instead. Beside the
 // turns of a loop the call costs little, so a body with one stays out of line.
 fn step_in_place(m: source.syntax.Module, c: check.Checked, mut p: Program, f: u64) -> bool {
-    let Some((_, _, false)) = check.inline_shape(m, c, f, false) else {
+    if p.component_headers != None || !ordinary_helper(m, f) || !ordinary_entry_step(m, mut p, f) {
         return false
     }
-    p.component_headers == None && ordinary_helper(m, f) && ordinary_entry_step(m, mut p, f)
+    // Only a small body without a loop has a cost here, so most bodies are not read again.
+    if leaf_facts(m, c, mut p, f) / LEAF_COST != 0 {
+        return true
+    }
+    let mut judged: List[u64] = ir.empty_list()
+    let looped = check.inline_loops_reading(m, c, f, mut judged)
+    for id in judged {
+        note(mut p, SIGNATURE, id)
+        if id >= list.len(m.functions)
+            || !check.signature_only(m.functions[id]) && !check.inline_unread(m, c, id) {
+            note(mut p, EMBEDDED, id)
+        }
+    }
+    !looped
 }
 
 fn ordinary_entry_step(m: source.syntax.Module, mut p: Program, f: u64) -> bool {
