@@ -180,9 +180,9 @@ pub const WHOLE_STACK_V1_SCHEMA: String = "whole_stack_v1"
 
 pub const WHOLE_STACK_V1_PATH: String = "whole_stack_v1.json"
 
-pub type WholeStackImportClass: key = Pure | Metered | Task | Provider
+pub type WholeStackImportClass: key + codec = Pure | Metered | Task | Provider
 
-pub type WholeStackIrCounts: key {
+pub type WholeStackIrCounts: key + codec {
     calls: u64,
     drops: u64,
     ticks: u64,
@@ -192,10 +192,39 @@ pub type WholeStackIrCounts: key {
     branches: u64
 }
 
-pub type WholeStackHomes: key {
+pub type WholeStackHomes: key + codec {
     saves: u64,
     loads: u64,
     unhoused: u64
+}
+
+pub type WholeStackBodyFacts: key + codec {
+    body_steps: u64,
+    ir_counts: WholeStackIrCounts,
+    homes: WholeStackHomes,
+    runtime_import_classes: List[WholeStackImportClass],
+    remarks: List[String]
+}
+
+pub type WholeStackCache: codec {
+    entries: Map[Digest, WholeStackBodyFacts]
+}
+
+pub fn empty_whole_stack_cache() -> WholeStackCache {
+    WholeStackCache(entries: map.new())
+}
+
+pub fn load_whole_stack_cache(mut s: Session, take cache: WholeStackCache) {
+    s.whole_stack_cache = take cache
+    s.whole_stack_dirty = false
+}
+
+pub fn whole_stack_cache(s: Session) -> View[WholeStackCache] in s {
+    view s.whole_stack_cache
+}
+
+pub fn whole_stack_cache_dirty(s: Session) -> bool {
+    s.whole_stack_dirty
 }
 
 pub type WholeStackRow: key {
@@ -236,8 +265,8 @@ fn whole_stack_import_name(value: WholeStackImportClass) -> String {
     }
 }
 
-fn whole_stack_row_json(row: WholeStackRow) -> String {
-    let mut out = "{\"schema\":\"whole_stack_v1\""
+fn put_whole_stack_row_json(mut out: String, row: WholeStackRow) {
+    ir.put_text(mut out, "{\"schema\":\"whole_stack_v1\"")
     ir.put_text(mut out, ",\"compiler_revision\":")
     ir.json_quoted(mut out, row.compiler_revision)
     ir.put_text(mut out, ",\"target_cpu\":")
@@ -334,6 +363,11 @@ fn whole_stack_row_json(row: WholeStackRow) -> String {
     ir.put_text(mut out, ",\"queue_ns\":")
     ir.put_text(mut out, whole_stack_opt_u64(row.queue_ns))
     ir.put_text(mut out, "}")
+}
+
+fn whole_stack_row_json(row: WholeStackRow) -> String {
+    let mut out = string.with_capacity(512)
+    put_whole_stack_row_json(mut out, row)
     take out
 }
 
@@ -341,12 +375,13 @@ fn whole_stack_row_json(row: WholeStackRow) -> String {
 /// order. The serializer itself has no map iteration, timestamps or pointers,
 /// so equal rows always produce equal bytes.
 pub fn whole_stack_v1_json(rows: List[WholeStackRow]) -> String {
-    let mut out = "{\"schema\":\"whole_stack_v1\",\"rows\":["
+    let mut out = string.with_capacity(list.len(rows) * 640 + 64)
+    ir.put_text(mut out, "{\"schema\":\"whole_stack_v1\",\"rows\":[")
     for i in 0u64 .. list.len(rows) {
         if i > 0 {
             ir.put_text(mut out, ",")
         }
-        ir.put_text(mut out, whole_stack_row_json(rows[i]))
+        put_whole_stack_row_json(mut out, rows[i])
     }
     ir.put_text(mut out, "]}")
     take out
@@ -556,6 +591,351 @@ fn whole_stack_grants(m: source.syntax.Module, c: check.Checked, id: u64) -> Lis
     take out
 }
 
+fn whole_stack_zero_clock() -> u64 {
+    0
+}
+
+fn whole_stack_body_facts(
+    b: ir.Body,
+    arm: bool,
+    providers: List[(String, u64)],
+) -> Result[WholeStackBodyFacts, String] {
+    let (counts, steps) = whole_stack_counts(b)
+    let imports = whole_stack_imports(b, providers)
+    let mut work = lower.no_passes()
+    let rewritten = lower.compiled_body(b, mut work, whole_stack_zero_clock)
+        ?=> lower.rewrite_diagnostic
+    let mut notes: List[lower.DecisionNote] = ir.empty_list()
+    let homes = match view rewritten {
+        Some(w) => whole_stack_homes(w, arm, mut notes)?,
+        None => whole_stack_homes(b, arm, mut notes)?,
+    }
+    Ok(WholeStackBodyFacts(
+        body_steps: steps,
+        ir_counts: counts,
+        homes: homes,
+        runtime_import_classes: take imports,
+        remarks: whole_stack_remarks(notes),
+    ))
+}
+
+fn whole_stack_import_tag(c: WholeStackImportClass) -> u8 {
+    match c {
+        Pure => 0u8,
+        Metered => 1u8,
+        Task => 2u8,
+        Provider => 3u8,
+    }
+}
+
+fn whole_stack_import_of(tag: u8) -> Option[WholeStackImportClass] {
+    if tag == 0u8 {
+        Some(Pure)
+    } else if tag == 1u8 {
+        Some(Metered)
+    } else if tag == 2u8 {
+        Some(Task)
+    } else if tag == 3u8 {
+        Some(Provider)
+    } else {
+        None
+    }
+}
+
+fn put_whole_stack_facts(mut out: Bytes, idx: u64, facts: WholeStackBodyFacts) {
+    ir.put_byte(mut out, 1u8)
+    ir.put_word_le(mut out, idx)
+    ir.put_word_le(mut out, facts.body_steps)
+    ir.put_word_le(mut out, facts.ir_counts.calls)
+    ir.put_word_le(mut out, facts.ir_counts.drops)
+    ir.put_word_le(mut out, facts.ir_counts.ticks)
+    ir.put_word_le(mut out, facts.ir_counts.places)
+    ir.put_word_le(mut out, facts.ir_counts.reads)
+    ir.put_word_le(mut out, facts.ir_counts.stores)
+    ir.put_word_le(mut out, facts.ir_counts.branches)
+    ir.put_word_le(mut out, facts.homes.saves)
+    ir.put_word_le(mut out, facts.homes.loads)
+    ir.put_word_le(mut out, facts.homes.unhoused)
+    ir.put_word_le(mut out, list.len(facts.runtime_import_classes))
+    for c in facts.runtime_import_classes {
+        ir.put_byte(mut out, whole_stack_import_tag(c))
+    }
+    ir.put_word_le(mut out, list.len(facts.remarks))
+    for r in facts.remarks {
+        let raw = string.as_bytes(r)
+        ir.put_word_le(mut out, list.len(raw))
+        ir.put_bytes(mut out, raw)
+    }
+}
+
+fn put_whole_stack_error(mut out: Bytes, msg: String) {
+    ir.put_byte(mut out, 0u8)
+    let raw = string.as_bytes(msg)
+    ir.put_word_le(mut out, list.len(raw))
+    ir.put_bytes(mut out, raw)
+}
+
+fn take_whole_stack_word(data: Bytes, mut at: u64) -> Option[u64] {
+    if at > list.len(data) || list.len(data) - at < 8 {
+        return None
+    }
+    let v: u64 = ir.word_le(data, at)
+    at += 8
+    Some(v)
+}
+
+fn take_whole_stack_string(data: Bytes, mut at: u64) -> Option[String] {
+    let n = take_whole_stack_word(data, mut at)?
+    if n > list.len(data) - at {
+        return None
+    }
+    let s = string.view_utf8(ir.slice_list(data, at, at + n))?
+    at += n
+    Some(ir.dup(s))
+}
+
+fn take_whole_stack_facts(data: Bytes, mut at: u64) -> Option[(u64, WholeStackBodyFacts)] {
+    let idx = take_whole_stack_word(data, mut at)?
+    let steps = take_whole_stack_word(data, mut at)?
+    let calls = take_whole_stack_word(data, mut at)?
+    let drops = take_whole_stack_word(data, mut at)?
+    let ticks = take_whole_stack_word(data, mut at)?
+    let places = take_whole_stack_word(data, mut at)?
+    let reads = take_whole_stack_word(data, mut at)?
+    let stores = take_whole_stack_word(data, mut at)?
+    let branches = take_whole_stack_word(data, mut at)?
+    let saves = take_whole_stack_word(data, mut at)?
+    let loads = take_whole_stack_word(data, mut at)?
+    let unhoused = take_whole_stack_word(data, mut at)?
+    let icount = take_whole_stack_word(data, mut at)?
+    if icount > list.len(data) - at {
+        return None
+    }
+    let mut imports: List[WholeStackImportClass] = list.with_capacity(icount)
+    for _ in 0u64 .. icount {
+        let cls = whole_stack_import_of(data[at])?
+        at += 1
+        ir.push(mut imports, cls)
+    }
+    let rcount = take_whole_stack_word(data, mut at)?
+    let mut remarks: List[String] = list.with_capacity(rcount)
+    for _ in 0u64 .. rcount {
+        let text = take_whole_stack_string(data, mut at)?
+        ir.push(mut remarks, take text)
+    }
+    Some((
+        idx,
+        WholeStackBodyFacts(
+            body_steps: steps,
+            ir_counts: WholeStackIrCounts(
+                calls: calls,
+                drops: drops,
+                ticks: ticks,
+                places: places,
+                reads: reads,
+                stores: stores,
+                branches: branches,
+            ),
+            homes: WholeStackHomes(saves: saves, loads: loads, unhoused: unhoused),
+            runtime_import_classes: take imports,
+            remarks: take remarks,
+        ),
+    ))
+}
+
+fn empty_whole_stack_facts() -> WholeStackBodyFacts {
+    WholeStackBodyFacts(
+        body_steps: 0,
+        ir_counts: WholeStackIrCounts(
+            calls: 0,
+            drops: 0,
+            ticks: 0,
+            places: 0,
+            reads: 0,
+            stores: 0,
+            branches: 0,
+        ),
+        homes: WholeStackHomes(saves: 0, loads: 0, unhoused: 0),
+        runtime_import_classes: ir.empty_list(),
+        remarks: ir.empty_list(),
+    )
+}
+
+fn compute_whole_stack_facts(
+    s: Session,
+    jobs: List[(u64, bool)],
+    providers: List[(String, u64)],
+) -> Result[List[WholeStackBodyFacts], String] {
+    let n = list.len(jobs)
+    if n == 0 {
+        return Ok(ir.empty_list())
+    }
+    let workers = par_width(n, Some(worker_count(n)))
+    if let Some(parts) = par_map(
+        workers,
+        scoped fn(w: u64) -> Bytes {
+            let mut buf: Bytes = list.with_capacity(((n / workers) + 1) * 128)
+            let mut k = w
+            while k < n {
+                let (slot, arm) = jobs[k]
+                let b = input_body(s.inputs.rows[slot])
+                match whole_stack_body_facts(b, arm, providers) {
+                    Ok(take facts) => put_whole_stack_facts(mut buf, k, facts),
+                    Error(why) => {
+                        put_whole_stack_error(mut buf, why)
+                        return take buf
+                    },
+                }
+                k += workers
+            }
+            take buf
+        },
+    ) {
+        let mut out: List[WholeStackBodyFacts] = list.with_capacity(n)
+        for _ in 0u64 .. n {
+            ir.push(mut out, empty_whole_stack_facts())
+        }
+        let mut filled = 0u64
+        for part in parts {
+            let mut at = 0u64
+            while at < list.len(part) {
+                let tag = part[at]
+                at += 1
+                if tag == 0u8 {
+                    let Some(why) = take_whole_stack_string(part, mut at) else {
+                        return Error("whole-stack rows: worker reported malformed error")
+                    }
+                    return Error(why)
+                }
+                if tag != 1u8 {
+                    return Error("whole-stack rows: malformed worker output")
+                }
+                let Some((idx, take facts)) = take_whole_stack_facts(part, mut at) else {
+                    return Error("whole-stack rows: truncated worker output")
+                }
+                if idx >= n {
+                    return Error("whole-stack rows: out-of-range worker output")
+                }
+                out[idx] = take facts
+                filled += 1
+            }
+        }
+        if filled != n {
+            return Error("whole-stack rows: incomplete worker output")
+        }
+        return Ok(take out)
+    }
+    let mut out: List[WholeStackBodyFacts] = list.with_capacity(n)
+    for (slot, arm) in jobs {
+        let b = input_body(s.inputs.rows[slot])
+        ir.push(mut out, whole_stack_body_facts(b, arm, providers)?)
+    }
+    Ok(take out)
+}
+
+fn compute_body_digests(link: layout.Link, sites: List[(u64, u64)]) -> List[Digest] {
+    let n = list.len(sites)
+    if n == 0 {
+        return ir.empty_list()
+    }
+    let workers = par_width(n / 64, None)
+    if let Some(parts) = par_map(
+        workers,
+        scoped fn(w: u64) -> Bytes {
+            let start = n * w / workers
+            let end = n * (w + 1) / workers
+            let mut buf: Bytes = list.with_capacity((end - start) * 32)
+            for k in start .. end {
+                let (slot, cs) = sites[k]
+                let item = view link.members[slot + 1]
+                let sec = item.sections[cs]
+                let code = ir.slice_list(item.bytes, sec.start, sec.start + sec.len)
+                append_digest(mut buf, check.digest_bytes(code))
+            }
+            take buf
+        },
+    ) {
+        let mut out: List[Digest] = list.with_capacity(n)
+        for part in parts {
+            let mut at = 0u64
+            while at + 32 <= list.len(part) {
+                ir.push(mut out, digest_at(part, at))
+                at += 32
+            }
+        }
+        if list.len(out) == n {
+            return take out
+        }
+    }
+    let mut out: List[Digest] = list.with_capacity(n)
+    for (slot, cs) in sites {
+        let item = view link.members[slot + 1]
+        let sec = item.sections[cs]
+        let code = ir.slice_list(item.bytes, sec.start, sec.start + sec.len)
+        ir.push(mut out, check.digest_bytes(code))
+    }
+    take out
+}
+
+/// Computes any missing `WholeStackBodyFacts` for `s` in parallel and prunes the session's
+/// cache to the active bodies of this link so `whole_stack_rows` can reuse them directly.
+pub fn warm_whole_stack_cache(mut s: Session) -> Result[(), String] {
+    if !s.retain_ir {
+        return Error("whole-stack rows need a session that keeps its bodies")
+    }
+    let Some(link) = checked_link(s) else {
+        return Error("whole-stack rows need a checked link")
+    }
+    let mut active_keys: List[Digest] = ir.empty_list()
+    let mut miss_keys: List[Digest] = ir.empty_list()
+    let mut miss_jobs: List[(u64, bool)] = ir.empty_list()
+    let mut queued: Map[Digest, bool] = map.new()
+    for slot in 0u64 .. list.len(s.inputs.rows) {
+        if slot + 1 >= list.len(link.members) {
+            return Error("whole-stack rows: a compiled member is missing from the link")
+        }
+        let item = view link.members[slot + 1]
+        let member.Function(number) = item.header.origin else {
+            continue
+        }
+        let Some(_) = member.code_section(item) else {
+            continue
+        }
+        let row = view s.inputs.rows[slot]
+        let b = input_body(row)
+        if list.is_empty(b.blocks) {
+            return Error("whole-stack rows: a body was not kept")
+        }
+        let Some((digest, _)) = map.get(s.inputs.slots, number) else {
+            continue
+        }
+        ir.push(mut active_keys, digest)
+        if !map.contains(s.whole_stack_cache.entries, digest) && !map.contains(queued, digest) {
+            ir.map_insert(mut queued, digest, true)
+            ir.push(mut miss_keys, digest)
+            ir.push(mut miss_jobs, (slot, member.is_arm64(item.header.target)))
+        }
+    }
+    let providers = direct.provider_ops()
+    let computed = compute_whole_stack_facts(s, miss_jobs, providers)?
+    let mut next_entries: Map[Digest, WholeStackBodyFacts] = map.new()
+    for k in 0u64 .. list.len(miss_keys) {
+        ir.map_insert(mut next_entries, miss_keys[k], ir.dup(computed[k]))
+    }
+    for key in active_keys {
+        if !map.contains(next_entries, key) {
+            if let Some(found) = map.get(s.whole_stack_cache.entries, key) {
+                ir.map_insert(mut next_entries, key, ir.dup(found))
+            }
+        }
+    }
+    let changed = !list.is_empty(miss_keys)
+        || map.len(next_entries) != map.len(s.whole_stack_cache.entries)
+    s.whole_stack_cache.entries = take next_entries
+    s.whole_stack_dirty = changed
+    Ok(())
+}
+
 /// A row for each function of the checked link, in function then body digest order. It selects
 /// each body's code again, so only a build that asks for the rows should call it. `s` must have
 /// kept its bodies.
@@ -573,7 +953,10 @@ pub fn whole_stack_rows(
     }
     let providers = direct.provider_ops()
     let declared = list.len(m.functions)
-    let mut out: List[WholeStackRow] = ir.empty_list()
+    let mut active: List[(u64, u32, u64, Option[Digest])] = ir.empty_list()
+    let mut sites: List[(u64, u64)] = ir.empty_list()
+    let mut miss_pos: List[u64] = ir.empty_list()
+    let mut miss_jobs: List[(u64, bool)] = ir.empty_list()
     for slot in 0u64 .. list.len(s.inputs.rows) {
         if slot + 1 >= list.len(link.members) {
             return Error("whole-stack rows: a compiled member is missing from the link")
@@ -585,25 +968,60 @@ pub fn whole_stack_rows(
         let Some(cs) = member.code_section(item) else {
             continue
         }
-        let id: u64 = int.widen(number)
         let row = view s.inputs.rows[slot]
         let b = input_body(row)
         if list.is_empty(b.blocks) {
             return Error("whole-stack rows: a body was not kept")
         }
-        let (counts, steps) = whole_stack_counts(b)
-        let (take compiled, _) = evidence.compiled_body(b)?
-        let mut notes: List[lower.DecisionNote] = ir.empty_list()
-        let homes = whole_stack_homes(compiled, member.is_arm64(item.header.target), mut notes)?
+        let key = match map.get(s.inputs.slots, number) {
+            Some((digest, _)) => Some(digest),
+            None => None,
+        }
+        let hit = match key {
+            Some(d) => map.contains(s.whole_stack_cache.entries, d),
+            None => false,
+        }
+        let pos = list.len(active)
+        ir.push(mut active, (slot, number, cs, key))
+        ir.push(mut sites, (slot, cs))
+        if !hit {
+            ir.push(mut miss_pos, pos)
+            ir.push(mut miss_jobs, (slot, member.is_arm64(item.header.target)))
+        }
+    }
+    let computed = compute_whole_stack_facts(s, miss_jobs, providers)?
+    let mut miss_at: Map[u64, u64] = map.new()
+    for k in 0u64 .. list.len(miss_pos) {
+        ir.map_insert(mut miss_at, miss_pos[k], k)
+    }
+    let digests = compute_body_digests(link, sites)
+    let mut out: List[WholeStackRow] = list.with_capacity(list.len(active))
+    for k in 0u64 .. list.len(active) {
+        let (slot, number, cs, key) = active[k]
+        let item = view link.members[slot + 1]
+        let id: u64 = int.widen(number)
+        let row = view s.inputs.rows[slot]
         let sec = item.sections[cs]
-        let code = ir.slice_list(item.bytes, sec.start, sec.start + sec.len)
+        let WholeStackBodyFacts(
+            body_steps: body_steps,
+            ir_counts: ir_counts,
+            homes: homes,
+            runtime_import_classes: take runtime_import_classes,
+            remarks: take remarks,
+        ) = match key {
+            Some(d) => match map.get(s.whole_stack_cache.entries, d) {
+                Some(cached) => ir.dup(cached),
+                None => ir.dup(computed[option.unwrap(map.get(miss_at, k))]),
+            },
+            None => ir.dup(computed[option.unwrap(map.get(miss_at, k))]),
+        }
         ir.push(
             mut out,
             WholeStackRow(
                 compiler_revision: ir.dup(build.compiler_revision),
                 target_cpu: ir.dup(build.target_cpu),
                 runtime_abi_revision: ir.dup(build.runtime_abi_revision),
-                body_digest: digest_text(check.digest_bytes(code)),
+                body_digest: digest_text(digests[k]),
                 function: whole_stack_name(m, id, input_definition(row)),
                 grants: whole_stack_grants(m, c, id),
                 noalloc: id < declared && m.functions[id].noalloc,
@@ -612,15 +1030,15 @@ pub fn whole_stack_rows(
                 } else {
                     0
                 },
-                body_steps: steps,
+                body_steps: body_steps,
                 free_call: id < list.len(c.signatures) && check.free_call(m, c, id),
                 small_task_leaf: id < declared && check.unchecked_leaf(m, c, id),
-                ir_counts: counts,
+                ir_counts: ir_counts,
                 frame_bytes: item.exec.frame,
                 homes: homes,
-                runtime_import_classes: whole_stack_imports(b, providers),
+                runtime_import_classes: take runtime_import_classes,
                 code_bytes: sec.len,
-                remarks: whole_stack_remarks(notes),
+                remarks: take remarks,
                 worker_work_ns: None,
                 queue_ns: None,
             ),
@@ -1148,7 +1566,9 @@ pub type Session {
     marks: Marks,
     spans: Spans,
     link_ends: List[(String, u64)],
-    store_reason: Option[ReuseReason]
+    store_reason: Option[ReuseReason],
+    whole_stack_cache: WholeStackCache,
+    whole_stack_dirty: bool
 }
 
 pub fn set_write_cache(mut s: Session, allow: bool) {
@@ -1292,6 +1712,8 @@ pub fn session() -> Session {
         spans: no_spans(),
         link_ends: [],
         store_reason: None,
+        whole_stack_cache: empty_whole_stack_cache(),
+        whole_stack_dirty: false,
     )
 }
 

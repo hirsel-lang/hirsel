@@ -414,17 +414,95 @@ fn add_string(mut table: Bytes, s: String) -> Result[u32, Fault] {
 }
 
 fn sort_named_data(mut items: List[NamedData]) {
-    let n = list.len(items)
-    for i in 1u64 .. n {
-        let cur = ir.dup(items[i])
-        let mut j = i
-        while j > 0 && items[j - 1].offset > cur.offset {
-            let prev = ir.dup(items[j - 1])
-            items[j] = take prev
-            j -= 1
-        }
-        items[j] = take cur
+    list.sort_stable(
+        mut items,
+        fn(a: NamedData, b: NamedData) -> Order {
+            order.compare(a.offset, b.offset)
+        },
+    )
+}
+
+type SiteTracker {
+    max_end: u64,
+    indexed: bool,
+    buckets: Map[u64, u8]
+}
+
+fn site_tracker() -> SiteTracker {
+    SiteTracker(max_end: 0, indexed: false, buckets: map.new())
+}
+
+fn site_masks(start: u64, width: u64) -> (u64, u8, u8) {
+    let b0 = start >> 3
+    let rem: u16 = int.truncate(start & 7u64)
+    let full: u16 = if width == 8 {
+        0x00FFu16
+    } else {
+        0x000Fu16
     }
+    let shifted: u16 = full << rem
+    let m0: u8 = int.truncate(shifted & 0x00FFu16)
+    let m1: u8 = int.truncate(shifted >> 8)
+    (b0, m0, m1)
+}
+
+fn site_tracker_mark(mut t: SiteTracker, start: u64, width: u64) -> bool {
+    let (b0, m0, m1) = site_masks(start, width)
+    let cur0 = option.unwrap_or(ir.map_get(t.buckets, b0), 0u8)
+    if (cur0 & m0) != 0u8 {
+        return false
+    }
+    if m1 != 0u8 {
+        let cur1 = option.unwrap_or(ir.map_get(t.buckets, b0 + 1), 0u8)
+        if (cur1 & m1) != 0u8 {
+            return false
+        }
+        ir.map_insert(mut t.buckets, b0 + 1, cur1 | m1)
+    }
+    ir.map_insert(mut t.buckets, b0, cur0 | m0)
+    true
+}
+
+fn site_tracker_add_range(mut t: SiteTracker, existing: List[ByteRange], field: ByteRange) -> bool {
+    let Some(end) = range_end(field) else {
+        return false
+    }
+    if !t.indexed && field.start >= t.max_end {
+        t.max_end = end
+        return true
+    }
+    if !t.indexed {
+        t.indexed = true
+        for prev in existing {
+            let _ = site_tracker_mark(mut t, prev.start, prev.len)
+        }
+    }
+    let ok = site_tracker_mark(mut t, field.start, field.len)
+    if ok && end > t.max_end {
+        t.max_end = end
+    }
+    ok
+}
+
+fn site_tracker_add_word(mut t: SiteTracker, existing: List[u64], site: u64) -> bool {
+    let Some(end) = int.checked_add(site, 8) else {
+        return false
+    }
+    if !t.indexed && site >= t.max_end {
+        t.max_end = end
+        return true
+    }
+    if !t.indexed {
+        t.indexed = true
+        for prev in existing {
+            let _ = site_tracker_mark(mut t, prev, 8)
+        }
+    }
+    let ok = site_tracker_mark(mut t, site, 8)
+    if ok && end > t.max_end {
+        t.max_end = end
+    }
+    ok
 }
 
 /// Place the linked image `link` and the frame `prog` on the pinned shell and verify the result.
@@ -1017,12 +1095,19 @@ fn fill_shell(
         }
     }
 
-    let mut added_sites: List[ByteRange] = ir.empty_list()
+    let mut added_sites: List[
+        ByteRange,
+    ] = list.with_capacity(list.len(prefix.words) + list.len(prog.data_relocs))
+    let mut site_index = site_tracker()
     // Delta sites participate in overlap checks, but have no loader addend.
-    let mut added_addends: List[Option[u64]] = ir.empty_list()
+    let mut added_addends: List[
+        Option[u64],
+    ] = list.with_capacity(list.len(prefix.words) + list.len(prog.data_relocs))
     for i in 0u64 .. list.len(prefix.words) {
         let site = 8 * i
-        ir.push(mut added_sites, ByteRange(start: d + site, len: 8))
+        let field = ByteRange(start: d + site, len: 8)
+        let _ = site_tracker_add_range(mut site_index, added_sites, field)
+        ir.push(mut added_sites, field)
         ir.push(mut added_addends, Some(prefix.words[i]))
         set_u64_le(mut out, data_file + site, prefix.words[i])
     }
@@ -1081,10 +1166,8 @@ fn fill_shell(
         }
         let vaddr = d + site_off
         let field = ByteRange(start: vaddr, len: width)
-        for prev in added_sites {
-            if range_overlaps(prev, field) {
-                return Error(RelocInvalid(index: i))
-            }
+        if !site_tracker_add_range(mut site_index, added_sites, field) {
+            return Error(RelocInvalid(index: i))
         }
         ir.push(mut added_sites, field)
         if let RelPc32(addend: a, ..) = view prog.data_relocs[i] {
@@ -1982,7 +2065,8 @@ fn verify_image(
                 return Error(VerifyRelocation(row: r))
             }
         }
-        let mut seen_sites: List[u64] = ir.empty_list()
+        let mut seen_sites: List[u64] = list.with_capacity(added)
+        let mut seen_index = site_tracker()
         let word_rows = list.len(prefix.words)
         for r in 0u64 .. added {
             let at = ro_off + (lead + r) * RELA_SIZE
@@ -1994,10 +2078,8 @@ fn verify_image(
             if info != relative || !inside {
                 return Error(VerifyRelocation(row: lead + r))
             }
-            for s in 0u64 .. list.len(seen_sites) {
-                if range_overlaps(ByteRange(start: seen_sites[s], len: 8), write) {
-                    return Error(VerifyRelocation(row: lead + r))
-                }
+            if !site_tracker_add_word(mut seen_index, seen_sites, site) {
+                return Error(VerifyRelocation(row: lead + r))
             }
             ir.push(mut seen_sites, site)
             if typed_binding {
