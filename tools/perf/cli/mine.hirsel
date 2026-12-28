@@ -424,6 +424,8 @@ pub type MineReceipt: codec {
     host: String,
     case_name: String,
     recorded: u64,
+    inputs: Option[SweepInputs],
+    builder: String,
     status: String,
     diagnostics: List[String],
     candidate: Option[model.mine.WorkloadReceipt],
@@ -442,6 +444,8 @@ fn empty_receipt(id: String, box: String, now: u64) -> MineReceipt {
         host: clone(box),
         case_name: "",
         recorded: now,
+        inputs: None,
+        builder: "",
         status: "unavailable",
         diagnostics: [],
         candidate: None,
@@ -652,16 +656,14 @@ fn product_receipt(d: Dir, id: String, raw: String, now: u64) -> Result[MineRece
         Ok(a) => {
             r.host = clone(a.host)
             r.recorded = a.at
-            let key = std
-                .sha256
-                .hex(string.as_bytes("\(id) \(a.host) \(a.definition) \(a.setting)"))
-            let file = "\(id)-\(key).prior.json"
+            let key = product_prefix(id, a)
+            let file = "\(key).prior.json"
             let peer = if suite == "actor-churn" {
                 model.places.current(raw, id, "workerd")
             } else {
                 let last = read_text(d, file, PORTABLE_OUTPUT_MAX)?
                 let mut older = clone(last)
-                let previous = "\(id)-\(key).previous.json"
+                let previous = "\(key).previous.json"
                 if let Some(v) = last {
                     if let Ok(b) = model.places.current(v, id, "hirsel") {
                         if b.commit == a.commit && b.kit == a.kit {
@@ -1062,8 +1064,13 @@ fn publish_mine(
     }
     let mut s = "mine · \(list.len(rows)) receipts, \(n) ranked veins under \(path)\n"
     for row in rows {
+        let placement = if row.builder != "" && row.builder != row.host {
+            "\(row.builder) → \(row.host)"
+        } else {
+            clone(row.host)
+        }
         string.push(
-            mut s, "\(row.id) \(row.host) \(row.status) · \(row.profile_samples) peak samples\n",
+            mut s, "\(row.id) \(placement) \(row.status) · \(row.profile_samples) peak samples\n",
         )
         for msg in row.diagnostics {
             string.push(mut s, "  \(mine_cell(msg))\n")
@@ -1663,7 +1670,7 @@ fn portable_archive(
     env: RuntimeEnv,
     path: String,
     workloads: List[mine.manifest.Workload],
-) -> Result[(String, Option[String]), Fail] waits {
+) -> Result[(String, Option[String], Map[String, (String, String)]), Fail] waits {
     let rel = data_path(env.data, path)?
     let stage = "\(rel)/\(STAGE)\(env.now)"
     let mut held: List[std.dir.Entry] = list.new()
@@ -1699,7 +1706,7 @@ fn stage_archive(
     root_prefix: String,
     stage: String,
     workloads: List[mine.manifest.Workload],
-) -> Result[(String, Option[String]), Fail] waits {
+) -> Result[(String, Option[String], Map[String, (String, String)]), Fail] waits {
     let source = "\(rel)/portable-source.tar.gz"
     let archive = "\(rel)/portable.tar.gz"
     let abs_stage = "\(root_prefix)\(stage)"
@@ -1754,13 +1761,17 @@ fn stage_archive(
         Ok(_) => None,
         Error(e) => Some("benchmark suites not staged: \(fail_text(e))"),
     }
+    let keys = match host.bundle.scan(subdir(env.data, stage)?) {
+        Ok(files) => portable_digests(files, workloads),
+        Error(_) => map.new(),
+    }
     let commit = option.unwrap_or(clone(env.head), "0000000000000000000000000000000000000000")
     put(
         subdir(env.data, stage)?,
         "bundle.json", "{\"commit\":\"\(commit)\",\"landed_at\":\(env.now),\"toolchain\":\"shared-kit\"}\n",
     )?
     let _ = exec(env, TAR, ["-czf", clone(abs_archive), "-C", clone(abs_stage), "."], "", 1200u64)?
-    Ok((archive, unstaged))
+    Ok((archive, unstaged, take keys))
 }
 
 /// The `git archive` that lays the sibling suites of these workloads below `workloads/`.
@@ -1895,19 +1906,15 @@ const ROW_TIMED_OUT: String = "PORTABLE_ROW_TIMED_OUT "
 
 const LOCK_BUSY: String = "PORTABLE_LOCK_BUSY"
 
-// The body is a raw block, which takes no \(..) holes. The values arrive as shell variables.
-// Measuring clears the work directory, so the profile is printed before it. Only the profile
-// and the measurement hold the box's timing lock, so other rows can build beside them. No
-// child inherits the lock, so a server left behind cannot keep it. The time limit is enforced
-// here because a closed connection does not stop this script.
-pub fn portable_script(
+// Preparation and measurement share the row's budget. Only the latter holds the timing lock.
+pub fn portable_scripts(
     path_prefix: String,
     root: String,
     kit_hint: String,
     row_id: String,
     budget: RowBudget,
-) -> String {
-    let body =
+) -> (String, String) {
+    let common =
         #|set -eu
         #|export PATH="$path_prefix:$PATH"
         #|rust=$(ls -d "$HOME"/.rustup/toolchains/[0-9]*/bin 2>/dev/null | sort -V | tail -1)
@@ -1915,9 +1922,6 @@ pub fn portable_script(
         #|exec 2>&1
         #|mkdir -p "$HOME/.cache/hirsel-scratch"
         #|trap 'rm -rf -- "$d"' EXIT
-        #|rm -rf -- "$d"
-        #|mkdir -p "$d/toolchain"
-        #|tar -xzf - -C "$d"
         #|left=$limit
         #|own() {
         #|  phase=$1
@@ -1935,49 +1939,34 @@ pub fn portable_script(
         #|  fi
         #|  return "$status"
         #|}
-        #|kit_dir=""
-        #|kit_rev=""
         #|if test -d "$kit_hint"; then kit_dir="$kit_hint"; else kit_dir="$(dirname "$kit_hint")"; fi
-        #|if test -r "$kit_dir/revision"; then kit_rev="$(head -1 "$kit_dir/revision")"; fi
-        #|if ! printf '%s\n' "$kit_rev" | grep -Eq '^[0-9a-fA-F]{40}$'; then kit_rev=""; fi
-        #|if test -n "$kit_rev"; then
-        #|  for candidate in "$HOME/.cache/hirsel/self-host" "$HOME/.cache/hirsel"/self-host-* "$HOME/.cache/hirsel"/kits/*; do
-        #|    test -r "$candidate/revision" || continue
-        #|    test -x "$candidate/hirsel" || continue
-        #|    test "$(head -1 "$candidate/revision")" = "$kit_rev" || continue
-        #|    kit_dir="$candidate"
-        #|    break
-        #|  done
-        #|fi
-        #|if ! test -x "$kit_dir/hirsel"; then kit_dir="$HOME/.cache/hirsel/self-host"; fi
         #|h="$kit_dir/hirsel"
-        #|kit_rev="$(head -1 "$kit_dir/revision" 2>/dev/null || true)"
-        #|printf 'KIT_SHA %s\n' "$kit_rev"
+        #|test -x "$h"
+        #|kit_rev=$(head -1 "$kit_dir/revision")
+        #|test -n "$kit_rev"
+        #|runner=("$d/portable" "--hirsel-exec=runner/portable/exec.policy shell" "$d" "$PATH" "$HOME")
+    let prepare =
+        #|rm -rf -- "$d"
+        #|mkdir -p "$d/toolchain"
+        #|tar -xzf - -C "$d"
+        #|test -z "$expected" || test "$kit_rev" = "$expected"
         #|ln -sf "$h" "$d/toolchain/hirsel"
         #|ln -sfn "$kit_dir/toolchain" "$d/toolchain/toolchain"
         #|cd "$d"
         #|own lock "$h" lock runner/portable --package-store runner/vendor
+        #|own build "$h" build runner/portable --frozen --release --package-store runner/vendor --dir / --grant Args --grant Tasks --grant Clock --grant Stdout --grant Stderr --grant 'Exec=runner/portable/exec.policy shell' -o "$d/portable"
         #|case "$row_id" in
         #|  actor-churn/*|cold-deploy/*|place-objects/*|place-density/*|fleet-deploy/*)
         #|    test -n "$kit_rev"
         #|    kit_sha=$(sha256sum "$h" | cut -d' ' -f1)
-        #|    name=$(printf '%s' "$row_id" | cut -d/ -f1)
-        #|    roots="runner/portable/workloads/$name"
-        #|    case "$name" in
-        #|      actor-churn|cold-deploy) roots="workloads/$name workloads/actor-churn workloads/tools" ;;
-        #|    esac
-        #|    test -f "runner/portable/workloads/$name/workload.json" || test -f "workloads/$name/workload.json" || { echo "absent workload $row_id in staged sources"; exit 1; }
-        #|    set -o pipefail
-        #|    stamp=$( { printf '%s\n' "$kit_rev" "$kit_sha" "$row_id"; hostname; grep Cpus_allowed_list /proc/self/status; find $roots runner/portable/*.hirsel runner/model/*.hirsel runner/host/*.hirsel -type f -print0 | LC_ALL=C sort -zu | xargs -0 sha256sum; } | sha256sum | cut -d' ' -f1)
-        #|    printf 'PRODUCT_INPUT %s\n' "$stamp"
-        #|    if test "$stamp" = "$last_product"; then echo PRODUCT_UNCHANGED; exit 0; fi
+        #|    printf 'KIT_SHA %s\n' "$kit_rev"
         #|    if test "$row_id" = fleet-deploy/full; then
         #|      test -n "$fleet_peer" || { echo 'absent second unreserved Fleet host'; exit 1; }
         #|      printf '%s\n' "$fleet_peer" > fleet-peer
         #|    fi
         #|    printf '{"commit":"%s","landed_at":%s,"toolchain":"%s"}\n' "$kit_rev" "$(date +%s)" "$kit_sha" > bundle.json
         #|    rc=0
-        #|    own measure "$h" run runner/portable --frozen --release --package-store runner/vendor --dir / --grant Tasks --grant Clock --grant Stdout --grant Stderr --grant 'Exec=runner/portable/exec.policy shell' -- "$d" "$PATH" "$HOME" --rows "$row_id" || rc=$?
+        #|    own measure "${runner[@]}" --rows "$row_id" || rc=$?
         #|    test "$kit_sha" = "$(sha256sum "$h" | cut -d' ' -f1)" || exit 1
         #|    f=$(find "$d/results" -type f -name result.json | sort | tail -1)
         #|    test -n "$f" || exit 1
@@ -1986,7 +1975,16 @@ pub fn portable_script(
         #|    printf '\nPORTABLE_RESULT_JSON_END\n'
         #|    exit "$rc" ;;
         #|esac
-        #|own prepare "$h" run runner/portable --frozen --release --package-store runner/vendor --dir / --grant Tasks --grant Clock --grant Stdout --grant Stderr --grant 'Exec=runner/portable/exec.policy shell' -- "$d" "$PATH" "$HOME" --phase prepare --emit-evidence --rows "$row_id"
+        #|own prepare "${runner[@]}" --phase prepare --emit-evidence --rows "$row_id"
+        #|test "$kit_rev" = "$(head -1 "$kit_dir/revision")"
+        #|printf '%s\n' "$kit_rev" > prepared-kit
+        #|printf '%s\n' "$left" > budget
+        #|trap - EXIT
+    let measure =
+        #|cd "$d"
+        #|test "$kit_rev" = "$(head -1 prepared-kit)"
+        #|printf 'KIT_SHA %s\n' "$kit_rev"
+        #|read -r left < budget
         #|w=$(find "$d/work/runs" -type f -name whole_stack.json | sort | head -1 || true)
         #|if test -n "$w"; then
         #|  printf 'PORTABLE_WHOLE_STACK_JSON_BEGIN\n'
@@ -1998,21 +1996,22 @@ pub fn portable_script(
         #|  printf 'PORTABLE_LOCK_BUSY\n'
         #|  exit 75
         #|fi
-        #|own profile "$h" run runner/portable --frozen --release --package-store runner/vendor --dir / --grant Tasks --grant Clock --grant Stdout --grant Stderr --grant 'Exec=runner/portable/exec.policy shell' -- "$d" "$PATH" "$HOME" --phase profile --profile-bin "$h" --rows "$row_id" || printf 'PORTABLE_PROFILE_FAILED\n'
+        #|own profile "${runner[@]}" --phase profile --profile-bin "$h" --rows "$row_id" || printf 'PORTABLE_PROFILE_FAILED\n'
         #|p=$(find "$d/work/runs" -type f -name profile.json | sort | head -1 || true)
         #|if test -n "$p"; then
         #|  printf 'PORTABLE_PROFILE_JSON_BEGIN\n'
         #|  cat "$p"
         #|  printf '\nPORTABLE_PROFILE_JSON_END\n'
         #|fi
-        #|own measure "$h" run runner/portable --frozen --release --package-store runner/vendor --dir / --grant Tasks --grant Clock --grant Stdout --grant Stderr --grant 'Exec=runner/portable/exec.policy shell' -- "$d" "$PATH" "$HOME" --phase measure --rows "$row_id"
+        #|own measure "${runner[@]}" --phase measure --rows "$row_id"
         #|flock -u 9
         #|f=$(find "$d/results" -type f -name result.json | sort | tail -1)
         #|test -n "$f"
         #|printf 'PORTABLE_RESULT_JSON_BEGIN\n'
         #|cat "$f"
         #|printf '\nPORTABLE_RESULT_JSON_END\n'
-    "path_prefix=\"\(path_prefix)\"\nd=\"\(root)\"\nkit_hint=\(kit_hint)\nrow_id=\(row_id)\nlimit=\(budget.limit_s)\nlock_wait=\(budget.lock_wait_s)\n\(body)"
+    let prefix = "path_prefix=\"\(path_prefix)\"\nd=\"\(root)\"\nkit_hint=\(kit_hint)\nrow_id=\(row_id)\nlimit=\(budget.limit_s)\nlock_wait=\(budget.lock_wait_s)\n\(common)\n"
+    ("\(prefix)\(prepare)", "\(prefix)\(measure)")
 }
 
 // While a closed shared SSH connection is replaced, new sessions fail for a few seconds.
@@ -2023,8 +2022,7 @@ pub type PortableEnd: key = Finished(String) | Refused(String) | Busy(String) | 
 
 /// Reads what a portable attempt printed. A dropped `ssh` exits with 255.
 pub fn portable_end(text: String, termination: Termination, budget: RowBudget) -> PortableEnd {
-    if string.contains(text, "PORTABLE_RESULT_JSON_BEGIN")
-        || string.contains(text, "\nPRODUCT_UNCHANGED\n") {
+    if string.contains(text, "PORTABLE_RESULT_JSON_BEGIN") {
         return Finished(clone(text))
     }
     if let Some(at) = string.find(text, 0u64, ROW_TIMED_OUT) {
@@ -2104,33 +2102,87 @@ fn portable_stream(
         ?=> |e| "cannot resolve portable archive: \(fail_text(e))"
     let mut body = std.file.open(env.data, archive_path, Read)
         ?=> |e| "cannot open portable archive: \(host.durable.io_text(e))"
-    let mut last = ""
-    if model.places.product(model.places.suite_of(j.id)) {
-        if let Ok(d) = mine_dir(env.data, j.out, false) {
-            if let Some(old) = previous_product(d, j.id) {
-                if old.host == j.box && !mine.driver.due(j.id, old.recorded, env.now, false) {
-                    if let Ok(stamp) = need_text(d, "\(j.id).input", 256) {
-                        if model.measurement.digest(Some(clone(stamp))) {
-                            last = clone(stamp)
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let script = portable_script(
+    let (
+        prepare,
+        measure,
+    ) = portable_scripts(
         portable_path_prefix(), "$HOME/.cache/hirsel-scratch/\(scratch)",
         kit_word(remote_home_path(j.kit)),
         portable_row_id(j.id),
         j.budget,
     )
-    let cmd = "last_product=\(last)\nfleet_peer=\(j.fleet_peer)\n\(script)"
-    transport.stream(
+    let expected = match j.key {
+        Some(inputs) => clone(inputs.kit_sha),
+        None => "",
+    }
+    let cmd = "expected=\(kit_word(expected))\nfleet_peer=\(kit_word(j.fleet_peer))\n\(prepare)"
+    let prepared = transport.stream(
         env.e,
         env.c,
-        portable_spec(j.box, cmd, PORTABLE_OUTPUT_MAX),
+        portable_spec(j.builder, cmd, PORTABLE_OUTPUT_MAX),
         mut body,
         PORTABLE_OUTPUT_MAX,
+        deadline,
+    )?
+    let Exited(0) = prepared.termination else {
+        return Ok(take prepared)
+    }
+    if model.places.product(model.places.suite_of(j.id)) {
+        return Ok(take prepared)
+    }
+    if let Error(why) = transfer_prepared(env, j, scratch, deadline) {
+        clear_remote(env, j.builder, scratch)
+        clear_remote(env, j.box, scratch)
+        return Error(clone(why))
+    }
+    if j.builder != j.box {
+        clear_remote(env, j.builder, scratch)
+    }
+    transport.capture(
+        env.e,
+        env.c,
+        portable_spec(j.box, measure, PORTABLE_OUTPUT_MAX),
+        PORTABLE_OUTPUT_MAX,
+        deadline,
+    )
+}
+
+fn clear_remote(env: RuntimeEnv, box: String, scratch: String) waits {
+    let _ = on_box(env, box, "rm -rf -- \"$HOME/.cache/hirsel-scratch/\(scratch)\"", 15)
+}
+
+fn reserved_now(env: RuntimeEnv) -> Result[List[String], String] waits {
+    let text = need_text(env.briefs, "tools/pick-box.reserved", 1048576)
+        ?=> |_| "could not recheck host reservations"
+    Ok(mine
+        .fanout
+        .active_reserved_hosts(mine.fanout.parse_reservations(
+        text,
+        core.host.wall_ms(env.c) / 1000,
+    )))
+}
+
+fn transfer_prepared(
+    env: RuntimeEnv,
+    j: MineJob,
+    scratch: String,
+    deadline: u64,
+) -> Result[(), String] waits {
+    let active = reserved_now(env)?
+    if list.contains(active, j.box) || list.contains(active, j.builder) {
+        return Error("host reserved after preparation")
+    }
+    if j.builder == j.box {
+        return Ok(())
+    }
+    let dir = "\"$HOME/.cache/hirsel-scratch/\(scratch)\""
+    let send = "set -eu\ncd \(dir)\ntar -cf - ."
+    let receive = "set -eu\nmkdir -p \(dir)\ntar -xf - -C \(dir)"
+    transport.relay(
+        env.e,
+        env.c,
+        portable_spec(j.builder, send, 0),
+        portable_spec(j.box, receive, 0),
         deadline,
     )
 }
@@ -2155,31 +2207,48 @@ pub fn parse_load(raw: String) -> Option[(u64, u64)] {
 }
 
 /// Reads the load of every box once. A box that does not answer is left out.
-fn read_loads(env: RuntimeEnv, mut machines: Map[String, Machine]) -> Map[String, u64] waits {
+fn read_loads(
+    env: RuntimeEnv,
+    mut machines: Map[String, Machine],
+    kit: String,
+) -> Result[Map[String, u64], Fail] waits {
+    let reserved = reserved_now(env) ?=> |why| Unavailable(clone(why))
     let probe =
         #|awk -v n="$(nproc)" '{printf "%.0f %d\n",$1*1000,n}' /proc/loadavg
+    let cmd = "\(probe)\nh=\(kit_word(remote_home_path(kit)))\nif test -d \"$h\"; then h=$h/hirsel; fi\ntest -x \"$h\" && head -1 \"$(dirname \"$h\")/revision\""
     let mut boxes: List[String] = []
     for (box, _) in machines {
-        list.push(mut boxes, clone(box))
+        if !list.contains(reserved, box) {
+            list.push(mut boxes, clone(box))
+        }
     }
     let mut loads: Map[String, u64] = map.new()
     for box in boxes {
-        let Ok(raw) = on_box(env, box, probe, 5) else {
+        let Ok(raw) = on_box(env, box, cmd, 5) else {
             continue
         }
-        if let Some((load, per_cpu)) = parse_load(raw) {
+        let Some((reading, sha)) = string.split_once(string.trim(raw), "\n") else {
+            continue
+        }
+        if !revision(sha) {
+            continue
+        }
+        if let Some((load, per_cpu)) = parse_load(reading) {
             if let Some(take found) = map.remove(mut machines, box) {
                 let mut m = take found
                 m.load = load
+                m.kit_sha = clone(sha)
                 map.put(mut machines, clone(box), take m)
             }
             map.put(mut loads, clone(box), per_cpu)
         }
     }
-    loads
+    Ok(take loads)
 }
 
 type Machine {
+    kit_sha: String,
+    base_sha: String,
     model: String,
     topo: mine.pcore.Topology,
     inputs: List[String],
@@ -2188,7 +2257,13 @@ type Machine {
 }
 
 // `wanted` are the inputs to look for below `PEERS`.
-fn cabinet(env: RuntimeEnv, box: String, wanted: List[String]) -> Result[Machine, Fail] waits {
+fn cabinet(
+    env: RuntimeEnv,
+    box: String,
+    wanted: List[String],
+    kit: String,
+    base: String,
+) -> Result[Machine, Fail] waits {
     let topology =
         #|set -eu
         #|awk -F': ' '/model name/{print $2; exit}' /proc/cpuinfo
@@ -2204,12 +2279,24 @@ fn cabinet(env: RuntimeEnv, box: String, wanted: List[String]) -> Result[Machine
         #|for r in "$HOME"/.rustup/toolchains/1.99.*/bin/rustc; do if test -x "$r"; then echo "input rust-1.99"; fi; done
         #|if test "$(taskset -c 0,2,4,6,8,10,12,14 nproc)" = 8; then echo "input eight-cores"; fi
         #|for r in "$HOME"/.rustup/toolchains/1.98.1-*/bin/rustc; do if test -x "$r"; then echo "input rust-1.98.1"; fi; done
-    let probe = "\(topology)\ncd \"\(PEERS)\" || exit 0\nfor n in \(input_words(wanted)); do if ls -d -- $n >/dev/null 2>&1; then echo \"input $n\"; fi; done"
+    let revisions =
+        #|for label in kit base; do
+        #|  h=$kit
+        #|  if test "$label" = base; then h=$base; fi
+        #|  if test -d "$h"; then h=$h/hirsel; fi
+        #|  if test -x "$h"; then
+        #|    revision=$(head -1 "$(dirname "$h")/revision" 2>/dev/null || sha256sum "$h" | cut -d' ' -f1)
+        #|    echo "$label $revision"
+        #|  fi
+        #|done
+    let probe = "\(topology)\nkit=\(kit_word(remote_home_path(kit)))\nbase=\(kit_word(remote_home_path(base)))\n\(revisions)\ncd \"\(PEERS)\" || exit 0\nfor n in \(input_words(wanted)); do if ls -d -- $n >/dev/null 2>&1; then echo \"input $n\"; fi; done"
     let raw = on_box(env, box, probe, 15)?
     let xs = split_mine(string.trim(raw), "\n")
     if list.len(xs) < 5 {
         return Error(Unavailable("incomplete CPU topology on \(box)"))
     }
+    let mut kit_sha = ""
+    let mut base_sha = ""
     let mut files: List[mine.pcore.SysfsCpuFile] = []
     let mut inputs: List[String] = []
     let mut busy: List[u64] = []
@@ -2227,6 +2314,12 @@ fn cabinet(env: RuntimeEnv, box: String, wanted: List[String]) -> Result[Machine
                     thread_siblings_list: clone(f[4]),
                 ),
             )
+        }
+        if list.len(f) == 2 && f[0] == "kit" && revision(f[1]) {
+            kit_sha = clone(f[1])
+        }
+        if list.len(f) == 2 && f[0] == "base" && revision(f[1]) {
+            base_sha = clone(f[1])
         }
         if list.len(f) == 2 && f[0] == "input" {
             list.push(mut inputs, clone(f[1]))
@@ -2251,6 +2344,8 @@ fn cabinet(env: RuntimeEnv, box: String, wanted: List[String]) -> Result[Machine
     )
     let topo = mine.pcore.parse_topology(snap) ?=> |why| Unavailable(clone(why))
     Ok(Machine(
+        kit_sha: take kit_sha,
+        base_sha: take base_sha,
         model: clone(xs[0]),
         topo: take topo,
         inputs: take inputs,
@@ -2450,21 +2545,25 @@ fn kept_stamp(d: Dir, name: String) -> Option[String] waits {
 /// Prints the stamp and a tar of a box's inputs, or nothing when `have` is their stamp.
 pub fn keep_script(inputs: List[String], have: String) -> String {
     let body =
-        #|stamp=$(find -L "$@" -type f -printf '%p %s %T@\n' | sort | sha256sum | cut -d' ' -f1)
+        #|stamp=$(find -L "$@" -type f -print0 | sort -zu | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)
         #|if test "$stamp" != "$have"; then
         #|  printf '%s\n' "$stamp"
         #|  tar -chzf - -- "$@"
         #|fi
-    "set -eu\nexport LC_ALL=C\ncd \"\(PEERS)\"\nhave=\(kit_word(have))\nset --\nfor n in \(input_words(inputs)); do set -- \"$@\" \"$(ls -td -- $n | head -1)\"; done\n\(body)"
+    "set -euo pipefail\nexport LC_ALL=C\ncd \"\(PEERS)\"\nhave=\(kit_word(have))\nset --\nfor n in \(input_words(inputs)); do set -- \"$@\" \"$(ls -td -- $n | head -1)\"; done\n\(body)"
 }
 
 // Keeps a copy of what the row's box holds, unless the last one is of the same files.
-fn keep_inputs(env: RuntimeEnv, j: MineJob) -> Result[(), String] waits {
-    let d = kept_inputs(env, j.out) ?=> |e| fail_text(e)
-    let name = kept_name(j.id, j.compare)
+fn keep_inputs(
+    env: RuntimeEnv,
+    box: String,
+    inputs: List[String],
+    d: Dir,
+    name: String,
+) -> Result[(), String] waits {
     let have = option.unwrap_or(kept_stamp(d, name), "")
     let part = "\(name).part"
-    let received = receive_copy(env, j, keep_script(j.inputs, have), d, part)
+    let received = receive_copy(env, box, keep_script(inputs, have), d, part)
     match received {
         Ok(true) => core.host.rename(d, part, name) ?=> |e| host.durable.io_text(e),
         Ok(false) | Error(_) => {
@@ -2478,7 +2577,7 @@ fn keep_inputs(env: RuntimeEnv, j: MineJob) -> Result[(), String] waits {
 // Whether the box had anything to send.
 fn receive_copy(
     env: RuntimeEnv,
-    j: MineJob,
+    box: String,
     cmd: String,
     d: Dir,
     part: String,
@@ -2490,13 +2589,13 @@ fn receive_copy(
     ) = transport.receive(
         env.e,
         env.c,
-        portable_spec(j.box, cmd, 0),
+        portable_spec(box, cmd, 0),
         mut f,
         core.host.mono_ns(env.c) + 180 * 1000000000u64,
     )?
     match termination {
         Exited(0) => (),
-        Exited(..) | Signalled(..) => return Error("the script failed on \(j.box)"),
+        Exited(..) | Signalled(..) => return Error("the script failed on \(box)"),
     }
     core.host.sync(mut f) ?=> |e| host.durable.io_text(e)
     Ok(printed > 0)
@@ -2516,6 +2615,8 @@ fn mine_axis(a: model.vocab.Axis) -> model.vocab.Axis {
 
 type MineJob: send {
     box: String,
+    builder: String,
+    key: Option[SweepInputs],
     id: String,
     cpu: u64,
     cpu_model: String,
@@ -2526,9 +2627,6 @@ type MineJob: send {
     base: String,
     compare: bool,
     budget: RowBudget,
-    // What a classic row reads below `PEERS`, or below its scratch directory when `staged`.
-    inputs: List[String],
-    staged: bool,
     rounds: u64,
     mirror: bool,
     portable: bool,
@@ -2538,15 +2636,11 @@ type MineJob: send {
 }
 
 fn job_prefix(j: MineJob, f: Fixture) -> String {
-    let inputs = if j.staged {
-        "$d/inputs"
-    } else {
-        PEERS
-    }
     let head =
         #|set -eu
+        #|revision() { head -1 "$(dirname "$1")/revision" 2>/dev/null || sha256sum "$1" | cut -d' ' -f1; }
         #|export LC_ALL=C HIRSEL_CACHE_DIR="$HOME/.cache/hirsel" HIRSEL_MAX_JOBS=4
-    "\(head)\nd=$HOME/.cache/hirsel-scratch/\(j.scratch)\np=\(inputs)\nsrc=$(ls -td -- \"$p\"/\(f.root) | head -1)\nh=\(kit_word(remote_home_path(j.kit)))\na=\(kit_word(remote_home_path(j.base)))\nif test -d \"$h\"; then h=$h/hirsel; fi\nif test -d \"$a\"; then a=$a/hirsel; fi\n"
+    "\(head)\nd=$HOME/.cache/hirsel-scratch/\(j.scratch)\np=$d/inputs\nsrc=$(ls -td -- \"$p\"/\(f.root) | head -1)\nh=\(kit_word(remote_home_path(j.kit)))\na=\(kit_word(remote_home_path(j.base)))\nif test -d \"$h\"; then h=$h/hirsel; fi\nif test -d \"$a\"; then a=$a/hirsel; fi\n"
 }
 
 // `listening` waits for the server on $port, so no request meets a program that is still starting.
@@ -2561,6 +2655,41 @@ const LISTENING: String =
     #|  echo "no server listened on port $port" >&2
     #|  return 1
     #|}
+
+fn classic_build(j: MineJob, f: Fixture) -> String {
+    let mut s = job_prefix(j, f)
+    string.push(mut s, "mkdir -p \"$d\"/plain \"$d\"/marked \"$d\"/base\ncd \"$src\"\n")
+    let use_base = j.compare || f.peer == ""
+    string.push(mut s, "revision \"$h\" > \"$d/prepared-kit\"\n")
+    if use_base {
+        string.push(mut s, "revision \"$a\" > \"$d/prepared-base\"\n")
+    }
+    if j.id != "compiler" {
+        string.push(mut s, "\"$h\" build \(f.build) --release -o \"$d/plain/app\" >&2\n")
+        if use_base {
+            if j.kit == j.base {
+                string.push(mut s, "cp \"$d/plain/app\" \"$d/base/app\"\n")
+            } else {
+                string.push(mut s, "\"$a\" build \(f.build) --release -o \"$d/base/app\" >&2\n")
+            }
+        }
+    }
+    take s
+}
+
+fn classic_evidence(j: MineJob, f: Fixture) -> String {
+    let mut s = job_prefix(j, f)
+    // The store benchmark has `core.prof` guards, so markers give it other code than the timed image.
+    let twin = if j.id == "store_keynote2" {
+        "--report-frames"
+    } else {
+        "--prof-markers"
+    }
+    string.push(
+        mut s, "cd \"$src\"\n\"$h\" build \(f.build) --release \(twin) --emit-evidence --report-phases --json -o \"$d/marked/app\" > \"$d/evidence.json\" || { head -c 700 \"$d/evidence.json\" >&2; exit 1; }\ncd \"$d\"\n",
+    )
+    take s
+}
 
 fn measure_cmd(j: MineJob, f: Fixture) -> String {
     let pin = join_mine(pin_command(j.cpu, []).argv, " ")
@@ -2582,11 +2711,16 @@ fn measure_cmd(j: MineJob, f: Fixture) -> String {
         #|mkdir -p "$HOME/.cache/hirsel-scratch"
         #|exec 9>"$HOME/.cache/hirsel-scratch/portable-run.lock"
         #|flock 9
-        #|mkdir -p "$d"/plain "$d"/marked "$d"/base
         #|cd "$src"
         #|test -x "$h" || { echo "missing kit $h" >&2; exit 1; }
-        #|head -1 "$(dirname "$h")/revision" 2>/dev/null || sha256sum "$h" | cut -d' ' -f1
-        #|head -1 "$(dirname "$a")/revision" 2>/dev/null || sha256sum "$a" | cut -d' ' -f1
+        #|test "$(revision "$h")" = "$(head -1 "$d/prepared-kit")"
+        #|cat "$d/prepared-kit"
+        #|if test -f "$d/prepared-base"; then
+        #|  test "$(revision "$a")" = "$(head -1 "$d/prepared-base")"
+        #|  cat "$d/prepared-base"
+        #|else
+        #|  echo external
+        #|fi
         #|find . -type f \( -name '*.hirsel' -o -name hirsel.hdata -o -name hirsel.lock \) -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1
         ,
     )
@@ -2598,16 +2732,6 @@ fn measure_cmd(j: MineJob, f: Fixture) -> String {
         )
     }
     let use_base = j.compare || f.peer == ""
-    if j.id != "compiler" {
-        string.push(mut s, "\"$h\" build \(f.build) --release -o \"$d/plain/app\" >&2\n")
-        if use_base {
-            if j.kit == j.base {
-                string.push(mut s, "cp \"$d/plain/app\" \"$d/base/app\"\n")
-            } else {
-                string.push(mut s, "\"$a\" build \(f.build) --release -o \"$d/base/app\" >&2\n")
-            }
-        }
-    }
     string.push(mut s, "cd \"$d\"\n")
     string.push(mut s, set_up(j.id))
     if j.id == "http" {
@@ -3004,6 +3128,11 @@ fn timed_receipt(
     now: u64,
 ) -> Result[MineReceipt, String] {
     let (ids, a, b, pairs, t, probe) = parse_timed_parts(j.id, raw, j.rounds, j.cpu, j.load)?
+    if let Some(inputs) = j.key {
+        if ids[0] != inputs.kit_sha || (j.compare || f.peer == "") && ids[1] != inputs.peer_sha {
+            return Error("kit changed after planning")
+        }
+    }
     let mut r = empty_receipt(j.id, j.box, now)
     r.case_name = clone(f.name)
     r.rounds = take pairs
@@ -3165,17 +3294,9 @@ fn costs_samples_shell_helper() -> String {
 
 fn profile_cmd(j: MineJob, f: Fixture) -> String {
     let pin = join_mine(pin_command(j.cpu, []).argv, " ")
-    // The store benchmark has `core.prof` guards, so markers give it other code than the timed image.
-    let twin = if j.id == "store_keynote2" {
-        "--report-frames"
-    } else {
-        "--prof-markers"
-    }
     let retry_timeout = classic_profile_retry_timeout_s(j.budget.limit_s)
     let mut s = job_prefix(j, f)
-    string.push(
-        mut s, "cd \"$src\"\n\"$h\" build \(f.build) --release \(twin) --emit-evidence --report-phases --json -o \"$d/marked/app\" > \"$d/evidence.json\" || { head -c 700 \"$d/evidence.json\" >&2; exit 1; }\ncd \"$d\"\n",
-    )
+    string.push(mut s, "cd \"$d\"\n")
     string.push(
         mut s,
         #|if readelf -WS marked/app | grep -q '\.debug_hirsel_remarks'; then
@@ -4329,13 +4450,13 @@ fn remote_run(take env: RuntimeEnv, take j: MineJob) -> RemoteRun waits {
         elsewhere: false,
         issues: [],
     )
-    let Ok(text) = need_text(env.briefs, "tools/pick-box.reserved", 1048576) else {
+    let Ok(active) = reserved_now(env) else {
         list.push(mut r.issues, "could not recheck host reservations")
         return take r
     }
-    let active = mine.fanout.parse_reservations(text, core.host.wall_ms(env.c) / 1000)
-    if list.contains(mine.fanout.active_reserved_hosts(active), j.box)
-        || list.contains(mine.fanout.active_reserved_hosts(active), j.fleet_peer) {
+    if list.contains(active, j.box)
+        || list.contains(active, j.builder)
+        || list.contains(active, j.fleet_peer) {
         r.elsewhere = true
         list.push(mut r.issues, "host reserved after planning")
         return take r
@@ -4357,17 +4478,29 @@ fn remote_run(take env: RuntimeEnv, take j: MineJob) -> RemoteRun waits {
         list.push(mut r.issues, "No staged benchmark command for \(j.id)")
         return take r
     }
-    if j.staged {
-        if let Error(why) = stage_inputs(env, j) {
-            list.push(mut r.issues, "inputs: \(why)")
-            return take r
+    let mut prep = clone(j)
+    prep.box = clone(j.builder)
+    if let Error(why) = stage_inputs(env, prep) {
+        list.push(mut r.issues, "inputs: \(why)")
+        return take r
+    }
+    if let Error(e) = on_box(env, j.builder, classic_build(j, f), j.budget.limit_s) {
+        list.push(mut r.issues, "build: \(fail_text(e))")
+        return take r
+    }
+    let mut marked = false
+    if j.id != "compiler" {
+        match on_box(env, j.builder, classic_evidence(j, f), 180) {
+            Ok(_) => {
+                marked = true
+            },
+            Error(e) => list.push(mut r.issues, "evidence build: \(fail_text(e))"),
         }
-        list.push(
-            mut r.issues,
-            "No available box holds its inputs. It ran on the copy that an earlier sweep kept.",
-        )
-    } else if let Error(why) = keep_inputs(env, j) {
-        list.push(mut r.issues, "cannot keep a copy of its inputs: \(why)")
+    }
+    let deadline = core.host.mono_ns(env.c) + 180 * 1000000000u64
+    if let Error(why) = transfer_prepared(env, j, j.scratch, deadline) {
+        list.push(mut r.issues, clone(why))
+        return take r
     }
     match on_box(env, j.box, measure_cmd(j, f), j.budget.limit_s) {
         Ok(take raw) => {
@@ -4397,7 +4530,7 @@ fn remote_run(take env: RuntimeEnv, take j: MineJob) -> RemoteRun waits {
             },
             Error(why) => list.push(mut r.issues, "compile peer: \(why)"),
         }
-    } else {
+    } else if marked {
         match on_box(env, j.box, profile_cmd(j, f), 180) {
             Ok(_) => {
                 r.profile = true
@@ -4406,11 +4539,11 @@ fn remote_run(take env: RuntimeEnv, take j: MineJob) -> RemoteRun waits {
         }
     }
     if j.mirror {
-        match arm64_shell(env, j, f) {
-            Ok(()) => match on_box(env, j.box, arm64_cmd(j, f), 300) {
+        match arm64_shell(env, prep, f) {
+            Ok(()) => match on_box(env, j.builder, arm64_cmd(j, f), 300) {
                 Ok(_) => {
                     r.arm = true
-                    match on_box(env, j.box, arm64_run_cmd(j, f), 30) {
+                    match on_box(env, j.builder, arm64_run_cmd(j, f), 30) {
                         Ok(take output) => {
                             r.arm_run = Some(take output)
                         },
@@ -4422,7 +4555,7 @@ fn remote_run(take env: RuntimeEnv, take j: MineJob) -> RemoteRun waits {
             Error(why) => list.push(mut r.issues, "ARM64: \(why)"),
         }
         match mine.cross_isa.wasm_entry(j.id) {
-            Some(entry) => match on_box(env, j.box, wasm32_cmd(j, f, entry), 420) {
+            Some(entry) => match on_box(env, j.builder, wasm32_cmd(j, f, entry), 420) {
                 Ok(take output) => {
                     r.wasm = Some(take output)
                 },
@@ -4684,7 +4817,9 @@ fn analyze_mine(
         }
     }
     if remote.arm {
-        fetch_arm_census(env, j, mut b, mut r)
+        let mut prep = clone(j)
+        prep.box = clone(j.builder)
+        fetch_arm_census(env, prep, mut b, mut r)
     }
     if let Some(output) = remote.arm_run {
         arm64_answer(output, mut b, mut r)
@@ -4749,15 +4884,6 @@ fn analyze_mine(
     Ok(())
 }
 
-fn previous_product(d: Dir, id: String) -> Option[MineReceipt] waits {
-    let raw = result.ok(need_text(d, "\(id).json", PORTABLE_OUTPUT_MAX))?
-    let old: MineReceipt = result.ok(model.measurement.decode(raw))?
-    if old.id != id || old.case_name != model.places.selection(id) {
-        return None
-    }
-    Some(take old)
-}
-
 fn finish_mine(
     env: RuntimeEnv,
     d: Dir,
@@ -4786,22 +4912,11 @@ fn finish_mine(
         ) = on_box(env, j.box, "rm -rf -- \"$HOME/.cache/hirsel-scratch/\(j.scratch)\"", 15) {
             list.push(mut r.diagnostics, "scratch cleanup: \(fail_text(e))")
         }
+        if j.builder != j.box {
+            clear_remote(env, j.builder, j.scratch)
+        }
     } else if model.places.product(w.family) {
-        if string.contains(remote.portable_raw, "\nPRODUCT_UNCHANGED\n") {
-            if let Some(old) = previous_product(d, j.id) {
-                return clone(old)
-            }
-        }
         let raw = option.unwrap_or(mine_portable_result_json(remote.portable_raw), "{}")
-        for line in split_mine(remote.portable_raw, "\n") {
-            if let Some(token) = string.strip_prefix(line, "PRODUCT_INPUT ") {
-                if model.measurement.digest(Some(string.from(token))) {
-                    if let Error(e) = put(d, "\(j.id).input", string.from(token)) {
-                        list.push(mut r.diagnostics, fail_text(e))
-                    }
-                }
-            }
-        }
         match product_receipt(d, j.id, raw, env.now) {
             Ok(take product) => {
                 r = take product
@@ -4826,6 +4941,8 @@ fn finish_mine(
             Error(e) => list.push(mut r.diagnostics, "whole-stack rows: \(e)"),
         }
     }
+    r.inputs = sweep_inputs(d, j.id, j.key)
+    r.builder = clone(j.builder)
     for msg in remote.issues {
         list.push(mut r.diagnostics, clone(msg))
     }
@@ -4935,6 +5052,64 @@ pub fn place(
     }
 }
 
+fn pmu_host(name: String) -> bool {
+    list.contains(["bazelbox-04", "bazelbox-05", "box-3", "box-4"], name)
+}
+
+pub fn measurement_hosts(eligible: List[String], product: bool) -> List[String] {
+    let mut preferred: List[String] = []
+    for box in eligible {
+        if pmu_host(box) != product {
+            list.push(mut preferred, clone(box))
+        }
+    }
+    if list.is_empty(preferred) {
+        clone(eligible)
+    } else {
+        take preferred
+    }
+}
+
+pub fn build_host(measurement: String, eligible: List[String], loads: Map[String, u64]) -> String {
+    let mut best = clone(measurement)
+    let mut least = int.U64_MAX
+    for name in eligible {
+        if name == measurement || pmu_host(name) {
+            continue
+        }
+        if let Some(load) = map.get(loads, name) {
+            if load < least {
+                least = load
+                best = clone(name)
+            }
+        }
+    }
+    take best
+}
+
+fn builder_for(
+    w: mine.manifest.Workload,
+    target: String,
+    machines: Map[String, Machine],
+    loads: Map[String, u64],
+) -> String {
+    if model.places.product(w.family) || w.id == "compiler" {
+        return clone(target)
+    }
+    let Some(m) = map.get(machines, target) else {
+        return clone(target)
+    }
+    let mut builders: List[String] = []
+    for (box, b) in machines {
+        if b.kit_sha == m.kit_sha
+            && (portable_workload(w) || b.base_sha == m.base_sha)
+            && has_tools(b.inputs, w) {
+            list.push(mut builders, clone(box))
+        }
+    }
+    build_host(target, builders, loads)
+}
+
 /// Each portable workload with the boxes that accept it, in the order the boxes were named.
 fn portable_rows(
     workloads: List[mine.manifest.Workload],
@@ -4947,7 +5122,7 @@ fn portable_rows(
         let mut open: List[String] = []
         for host in hosts {
             if let Some(m) = map.get(machines, host) {
-                if accepts(m.inputs, w, compare) {
+                if m.kit_sha != "" && accepts(m.inputs, w, compare) {
                     list.push(mut open, clone(host))
                 }
             }
@@ -4958,7 +5133,7 @@ fn portable_rows(
                 id: clone(w.id),
                 estimated_wall_s: w.estimated_wall_s,
                 alone: w.needs_idle_box || model.places.product(w.family),
-                hosts: take open,
+                hosts: measurement_hosts(open, model.places.product(w.family)),
             ),
         )
     }
@@ -4985,6 +5160,7 @@ fn sweep(
     live: Option[Dir],
     compare: bool,
     plan_only: bool,
+    force: bool,
 ) -> Result[Report, Fail] waits {
     if plan_only {
         return Ok(said(mine.driver.render_sweep_plan(planned)))
@@ -5000,7 +5176,7 @@ fn sweep(
         }
     }
     for box in planned.fanout.available_hosts {
-        match cabinet(env, box, wanted) {
+        match cabinet(env, box, wanted, planned.fanout.kit_path, planned.fanout.base_kit) {
             Ok(take m) => map.put(mut machines, clone(box), take m),
             Error(e) => string.push(mut info, "\(box) topology unavailable: \(fail_text(e))\n"),
         }
@@ -5013,25 +5189,23 @@ fn sweep(
     let run_id = core.host.mono_ns(env.c)
     let d = mine_dir(env.data, path, true)?
     let mut rows: List[MineReceipt] = []
+    let mut reused = 0u64
     let mut portable_selected: List[mine.manifest.Workload] = []
     for w in planned.selected_workloads {
         if portable_workload(w) {
-            if model.places.product(w.family) {
-                if let Some(old) = previous_product(d, w.id) {
-                    if !mine.driver.due(w.id, old.recorded, env.now, true) {
-                        list.push(mut rows, clone(old))
-                        continue
-                    }
-                }
-            }
             list.push(mut portable_selected, clone(w))
         }
     }
     let (
         portable_archive_path,
         unstaged,
-    ): (String, Option[String]) = if list.is_empty(portable_selected) {
-        ("", None)
+        digests,
+    ): (
+        String,
+        Option[String],
+        Map[String, (String, String)],
+    ) = if list.is_empty(portable_selected) {
+        ("", None, map.new())
     } else {
         portable_archive(env, path, portable_selected)?
     }
@@ -5042,7 +5216,11 @@ fn sweep(
             continue
         }
         let mut boxes: List[OpenBox] = []
+        let reserved = reserved_now(env) ?=> |why| Unavailable(clone(why))
         for box in planned.fanout.available_hosts {
+            if list.contains(reserved, box) {
+                continue
+            }
             if let Some(m) = map.get(machines, box) {
                 let taken = match map.get(used, box) {
                     Some(cpus) => list.len(cpus),
@@ -5062,7 +5240,7 @@ fn sweep(
         }
         let inputs = workload_inputs(w, compare)
         let kept = option.is_some(kept_stamp(kept_dir, kept_name(w.id, compare)))
-        let (target, staged) = match place(w, compare, a.host, boxes, kept) {
+        let (holder, staged) = match place(w, compare, a.host, boxes, kept) {
             Holder(name) => (clone(name), false),
             Staged(name) => (clone(name), true),
             Nowhere => {
@@ -5075,9 +5253,48 @@ fn sweep(
                 continue
             },
         }
+        let name = kept_name(w.id, compare)
+        if !staged {
+            if let Error(why) = keep_inputs(env, holder, inputs, kept_dir, name) {
+                let mut row = empty_receipt(w.id, holder, env.now)
+                list.push(mut row.diagnostics, "cannot stage current inputs: \(why)")
+                save_row(d, mut rows, take row)?
+                continue
+            }
+        }
+        let mut eligible: List[String] = []
+        let mut loads: Map[String, u64] = map.new()
+        for b in boxes {
+            if let Some(machine) = map.get(machines, b.name) {
+                if machine.kit_sha != "" {
+                    list.push(mut eligible, clone(b.name))
+                }
+            }
+            map.put(mut loads, clone(b.name), (b.load + b.taken * 1000) / order.max(b.cpus, 1))
+        }
+        let targets = measurement_hosts(eligible, false)
+        let Some(target) = emptiest(
+            boxes,
+            a.host,
+            scoped fn(b: OpenBox) -> bool {
+                list.contains(targets, b.name)
+            },
+        ) else {
+            let mut row = empty_receipt(w.id, "", env.now)
+            list.push(mut row.diagnostics, "no available box holds the requested kit")
+            save_row(d, mut rows, take row)?
+            continue
+        }
         let Some(m) = map.get(machines, target) else {
             return Error(Unavailable("no topology for \(target)"))
         }
+        let key = classic_inputs(env, w, compare, holder, m, kept_stamp(kept_dir, name), staged)
+        if let Some(take old) = reuse(d, w.id, key, env.now, force || staged) {
+            list.push(mut rows, take old)
+            reused += 1
+            continue
+        }
+        let builder = builder_for(w, target, machines, loads)
         let mut busy = clone(m.busy)
         let mut assigned: List[u64] = []
         if let Some(cpus) = map.get(used, target) {
@@ -5123,8 +5340,8 @@ fn sweep(
                 base: clone(planned.fanout.base_kit),
                 compare: compare,
                 budget: row_budget(w, planned.selected_workloads),
-                inputs: inputs,
-                staged: staged,
+                key: take key,
+                builder: take builder,
                 rounds: MIN_INTERLEAVED_ROUNDS,
                 mirror: w.cross_isa_mirror,
                 portable: false,
@@ -5161,11 +5378,30 @@ fn sweep(
         let loads: Map[String, u64] = if list.is_empty(queue.waiting) {
             map.new()
         } else {
-            read_loads(env, mut machines)
+            read_loads(env, mut machines, planned.fanout.kit_path)?
         }
         while let Some(next) = mine.fanout.start_next(mut queue, loads) {
             let Some(m) = map.get(machines, next.host) else {
                 return Error(Unavailable("no topology for \(next.host)"))
+            }
+            let w = work_case(planned, next.row.id)?
+            let key: Option[SweepInputs] = match map.get(digests, w.id) {
+                Some(
+                    (source, peer),
+                ) => Some(SweepInputs(
+                    kit_sha: clone(m.kit_sha),
+                    workload_source_sha: clone(source),
+                    peer_sha: clone(peer),
+                )),
+                None => None,
+            }
+            if let Some(
+                take old,
+            ) = reuse(d, w.id, key, env.now, force || !map.contains(loads, next.host)) {
+                let _ = mine.fanout.end_row(mut queue, w.id)
+                list.push(mut rows, take old)
+                reused += 1
+                continue
             }
             let core = mine.pcore.select_pcore(m.topo, m.busy) ?=> |why| Unavailable(clone(why))
             let job = MineJob(
@@ -5179,15 +5415,15 @@ fn sweep(
                 kit: clone(planned.fanout.kit_path),
                 base: clone(planned.fanout.base_kit),
                 compare: compare,
-                budget: row_budget(work_case(planned, next.row.id)?, planned.selected_workloads),
-                inputs: [],
-                staged: false,
+                budget: row_budget(w, planned.selected_workloads),
+                key: take key,
+                builder: builder_for(w, next.host, machines, loads),
                 rounds: MIN_INTERLEAVED_ROUNDS,
                 mirror: false,
                 portable: true,
                 portable_archive: clone(portable_archive_path),
                 fleet_peer: if next.row.id == "fleet-deploy-full" {
-                    mine.driver.companion(next.host, next.row.hosts)
+                    mine.driver.companion(next.host, planned.fanout.available_hosts)
                 } else {
                     ""
                 },
@@ -5224,5 +5460,7 @@ fn sweep(
         list.push(mut ids, clone(row.id))
     }
     put(d, "index.json", model.measurement.json(ids))?
-    publish_mine(env, path, d, live, rows)
+    let mut report = publish_mine(env, path, d, live, rows)?
+    string.push(mut report.text, "Reused \(reused) of \(list.len(rows)) workload receipts.\n")
+    Ok(take report)
 }

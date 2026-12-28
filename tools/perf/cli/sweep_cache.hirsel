@@ -1,0 +1,237 @@
+pub type SweepInputs: codec + key + send {
+    kit_sha: String,
+    workload_source_sha: String,
+    peer_sha: String,
+}
+
+fn revision(s: String) -> bool {
+    is_hex_revision(s) && s != "0000000000000000000000000000000000000000"
+        || model.measurement.digest(Some(clone(s)))
+}
+
+pub fn cached_receipt(
+    raw: String,
+    id: String,
+    current: SweepInputs,
+    now: u64,
+    force: bool,
+) -> Option[MineReceipt] {
+    if force
+        || !revision(current.kit_sha)
+        || !model.measurement.digest(Some(clone(current.workload_source_sha)))
+        || !revision(current.peer_sha) {
+        return None
+    }
+    let row: MineReceipt = result.ok(model.measurement.decode(raw))?
+    if row.id != id
+        || row.inputs != Some(clone(current))
+        || row.recorded == 0
+        || row.recorded > now
+        || now - row.recorded > model.bench.DAY_S {
+        return None
+    }
+    if model.places.product(model.places.suite_of(id)) {
+        if row.status != "paired"
+            || row.case_name != model.places.selection(id)
+            || mine.driver.due(id, row.recorded, now, false) {
+            return None
+        }
+    } else {
+        let Some(a) = row.candidate else {
+            return None
+        }
+        let Some(b) = row.reference else {
+            return None
+        }
+        if row.status != "measured"
+            || a.workload_id != id
+            || a.kit_sha != current.kit_sha
+            || model.mine.pair_gate(a, b) != model.mine.DigestMatched
+            || list.is_empty(row.rounds)
+            || option.is_none(row.timing) {
+            return None
+        }
+    }
+    Some(take row)
+}
+
+fn product_prefix(id: String, a: model.places.Arm) -> String {
+    let identity = std.sha256.hex(string.as_bytes("\(id) \(a.host) \(a.definition) \(a.setting)"))
+    "\(id)-\(identity)"
+}
+
+// A product's peer can be a previous deployment, outside the staged source tree.
+fn sweep_inputs(d: Dir, id: String, key: Option[SweepInputs]) -> Option[SweepInputs] waits {
+    let mut current = key?
+    if model.places.product(model.places.suite_of(id)) {
+        let raw = result.ok(need_text(d, "\(id).result.json", PORTABLE_OUTPUT_MAX))?
+        let a = result.ok(model.places.current(raw, id, "hirsel"))?
+        if a.commit != current.kit_sha {
+            return None
+        }
+        let prior = id != "actor-churn"
+        let peer = if prior {
+            let path = "\(product_prefix(id, a)).previous.json"
+            let previous = result.ok(need_text(d, path, PORTABLE_OUTPUT_MAX))?
+            result.ok(model.places.current(previous, id, "hirsel"))?
+        } else {
+            result.ok(model.places.current(raw, id, "workerd"))?
+        }
+        let _ = result.ok(model.places.matched(a, peer, prior))?
+        let live = result.ok(need_text(d, "live/\(id).json", PORTABLE_OUTPUT_MAX))?
+        current
+            .peer_sha = model.identity.fingerprint(
+            "deployment",
+            [
+                clone(current.peer_sha),
+                clone(peer.commit),
+                clone(peer.kit),
+                clone(peer.evidence),
+                take live,
+            ],
+        )
+    }
+    Some(take current)
+}
+
+fn reuse(
+    d: Dir,
+    id: String,
+    key: Option[SweepInputs],
+    now: u64,
+    force: bool,
+) -> Option[MineReceipt] waits {
+    if force {
+        return None
+    }
+    let current = sweep_inputs(d, id, key)?
+    let raw = result.ok(need_text(d, "\(id).json", 67108864))?
+    cached_receipt(raw, id, current, now, force)
+}
+
+// Hash the actual git archives before removing the stage. Neither the sweep clock nor
+// the generated workspace member list belongs to a workload's identity.
+pub fn portable_digests(
+    files: List[host.bundle.Found],
+    workloads: List[mine.manifest.Workload],
+) -> Map[String, (String, String)] {
+    let mut shared: List[String] = []
+    let mut by_root: Map[String, List[(String, String)]] = map.new()
+    for file in files {
+        let FileNode(_, hash) = file.node else {
+            continue
+        }
+        let path = view file.path
+        if path == "runner/hirsel.hdata" || path == "bundle.json" {
+            continue
+        }
+        let mut grouped = false
+        for prefix in ["runner/portable/workloads/", "workloads/"] {
+            if let Some(rest) = string.strip_prefix(path, prefix) {
+                if let Some((name, _)) = string.split_once(rest, "/") {
+                    let root = "\(prefix)\(name)"
+                    let mut items = option.unwrap_or(map.remove(mut by_root, root), [])
+                    list.push(mut items, (clone(path), clone(hash)))
+                    map.put(mut by_root, take root, take items)
+                    grouped = true
+                }
+            }
+        }
+        if !grouped {
+            list.push(mut shared, clone(path))
+            list.push(mut shared, clone(hash))
+        }
+    }
+    let runner = model.identity.fingerprint("runner", shared)
+    let mut out: Map[String, (String, String)] = map.new()
+    for w in workloads {
+        let mut roots: List[String] = []
+        if let Some(suite) = mine.manifest.sibling_suite(w) {
+            list.push(mut roots, "workloads/\(suite)")
+            list.push(mut roots, "workloads/tools")
+            if suite == "cold-deploy" {
+                list.push(mut roots, "workloads/actor-churn")
+            }
+        } else if let Some(dir) = string.strip_suffix(w.entry, "/workload.json") {
+            let Some(name) = string.strip_prefix(dir, "tools/perf/") else {
+                continue
+            }
+            list.push(mut roots, "runner/\(name)")
+        } else {
+            continue
+        }
+        let mut source: List[String] = [clone(runner), model.measurement.json(w)]
+        let mut peer: List[String] = [clone(w.peer_build_cmd), model.measurement.json(w.peer_modes)]
+        let mut manifest = false
+        for root in roots {
+            if let Some(items) = map.get(by_root, root) {
+                for (path, hash) in items {
+                    manifest = manifest || path == "\(roots[0])/workload.json"
+                    if string.ends_with(path, ".hirsel")
+                        || string.ends_with(path, ".hdata")
+                        || string.ends_with(path, ".hpkg")
+                        || string.ends_with(path, "hirsel.lock") {
+                        list.push(mut source, clone(path))
+                        list.push(mut source, clone(hash))
+                    } else {
+                        list.push(mut peer, clone(path))
+                        list.push(mut peer, clone(hash))
+                    }
+                }
+            }
+        }
+        if manifest {
+            map.put(
+                mut out,
+                clone(w.id),
+                (
+                    model.identity.fingerprint("workload", source),
+                    model.identity.fingerprint("peer", peer),
+                ),
+            )
+        }
+    }
+    take out
+}
+
+fn classic_inputs(
+    env: RuntimeEnv,
+    w: mine.manifest.Workload,
+    compare: bool,
+    holder: String,
+    m: Machine,
+    stamp: Option[String],
+    staged: bool,
+) -> Option[SweepInputs] waits {
+    let f = fixture(w.id)?
+    let source = stamp?
+    if !model.measurement.digest(Some(clone(source))) {
+        return None
+    }
+    let peer = if compare || f.peer == "" {
+        clone(m.base_sha)
+    } else {
+        if staged {
+            return None
+        }
+        let (image, _) = string.split_once(f.peer, " ")?
+        let cmd = "set -eo pipefail\np=\(PEERS)\nsha256sum \"\(image)\" | cut -d' ' -f1"
+        let raw = result.ok(on_box(env, holder, cmd, 15))?
+        string.from(string.trim(raw))
+    }
+    Some(SweepInputs(
+        kit_sha: clone(m.kit_sha),
+        workload_source_sha: model.identity.fingerprint(
+            "classic",
+            [
+                clone(source),
+                model.measurement.json(w),
+                clone(f.build),
+                clone(f.timed),
+                clone(f.profile),
+                set_up(w.id),
+            ],
+        ),
+        peer_sha: take peer,
+    ))
+}

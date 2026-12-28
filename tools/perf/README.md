@@ -105,24 +105,31 @@ The warm restart of the deployment under test is only its recovery check.
 
 ## Dispatch and scoring
 
-A portable row gets its box when it starts: the longest waiting row goes to the emptiest box that
-accepts it, and to the least loaded of those. The miner reads every box's one-minute load once
-before it hands out rows. A box with a load of 1 or more per CPU, or one that does not answer,
-gets a row only when every box that accepts the row is like that. Cycles count when the load that
-the runner recorded before and after the row is at most 1. A box carries two rows, one building
-while the other holds `portable-run.lock` for its profile and measurement. A workload with
+Each workload receipt records `inputs.kit_sha`, `inputs.workload_source_sha` and
+`inputs.peer_sha`. A sweep reuses a verified pair for up to a day when all three match,
+subject to the shorter product schedules above. Missing inputs, a failed pair or
+`mine --force` require another measurement. A hit keeps the original host, time, samples
+and findings. The miner rebuilds the index, scores and snapshots from the entire selection.
+
+The longest waiting portable row goes to the emptiest eligible measurement box, breaking
+ties by load per CPU. The miner prefers the PMU boxes for timings and the least loaded
+eligible general box with the same kit for preparation. It streams the prepared tree
+between them, rechecking reservations and kit revisions. A single eligible host can do both.
+Product rows run on general boxes. Cycles count when the load that the runner recorded
+before and after the row is at most 1. Only profiling and measurement hold
+`portable-run.lock`. A workload with
 `needs_idle_box` has its box to itself among the portable rows. A row may work for twice its
 `estimated_wall_s`, from 480 s up to an hour, and is then recorded as `timed out after 1200s` (its
 own limit) with the phase it was in. Its wait for the lock does not count, and may last as long as
 the longest row of the sweep. A classic row's measurement gets twice its estimate too, from 240 s
 up.
 
-A classic row reads its sources and data from `~/.cache/hirsel-bench-peers` on its box, and no two
-boxes hold the same ones. It goes to the box that holds all of them and has the least load per
-CPU, counting the rows already placed there. The miner keeps a copy of them in `inputs/` beside
-the receipts, and refreshes it when they change. When every holder is reserved or away, the row
-runs on another box from that copy. When there is no copy either, the row's receipt names the
-inputs that no available box holds.
+A classic row reads its sources and data from `~/.cache/hirsel-bench-peers` on the least
+loaded box that holds them. The miner keeps a copy in `inputs/` beside the receipts and
+refreshes it by content. The build and measurement boxes can both use this copy. When
+every holder is reserved or away, the miner measures the kept copy again. If there is no
+copy either, the row's receipt names the missing inputs. For compiler timing, the build
+itself is the measured operation and stays on the measurement box.
 
 `VEINS.md` ranks named veins. The functions below each app's hottest, and samples no
 function claims, follow under "Everything else" with their split by code and their top
