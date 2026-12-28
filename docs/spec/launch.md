@@ -3995,9 +3995,9 @@ the host ends a session that already began, it sends one of these codes:
 | 1002 | The client's bytes are no valid frame, or the frame is not one that a relayed session takes |
 | 1003 | A WebSocket message that is not binary |
 | 1008 | The session's permission does not cover the client's operation |
-| 1011 | The Place's answer does not fit the session |
+| 1011 | The Place's answer does not fit the session, or the Place ended one of its open views |
 | 1012 | The Place or its publication stopped |
-| 1013 | The host has no room for the client's next frame. Before the session begins, no room to start the Place, or the opening passed its deadline and ran nothing. Before the 101 the answer is then HTTP 503 with `Retry-After` |
+| 1013 | The host has no room for the client's next frame, or more than 256 KiB of changes wait for a client that does not read. Before the session begins, no room to start the Place, or the opening passed its deadline and ran nothing. Before the 101 the answer is then HTTP 503 with `Retry-After` |
 | 4401 | The permission expired, was withdrawn or was not renewed. The client opens again with its credential, and the Hub decides anew |
 
 An opening that meets a limit of the host is answered before its 101, with `503`,
@@ -4016,11 +4016,21 @@ each opening it refused, at most one line for each cause in 10 seconds. A sessio
 client closed is not logged.
 
 **Ping and Pong on a published origin.** The host answers a client's Ping frame with a Pong
-frame that carries the same data (RFC 6455 §5.5.2). It reads no frame of the client while an
-operation of the client waits for its answer, so a Ping sent in that time is answered after it.
+frame that carries the same data (RFC 6455 §5.5.2). It reads no frame of the client while a
+request of the client waits for its answer, so a Ping sent in that time is answered after it.
 At most one Pong waits behind the output before it: a later Ping replaces its data, as RFC 6455
 §5.5.3 permits. The host ignores a Pong. Neither frame reaches the Place, renews the permission
 or counts as an operation.
+
+**Open views on a published origin.** A subscription is answered with its first value, and then
+stays open until the client unsubscribes, the session ends or the permission is withdrawn. A
+change is sent when the Place commits it. It waits for no frame of the client, and the client
+may send its next request meanwhile. Changes that follow each other quickly may arrive as one,
+and the last value always arrives. The host checks the session's permission for each change, and
+the Place checks the client's access to the view. When the Place withdraws that access, the
+view alone ends with `NotAllowed`. When the Place stops or takes a new release, the session
+ends with 1011 or 1012: the client opens again, subscribes again and gets the whole value. A
+Place holds at most 256 open views and live permissions together.
 
 **An open session keeps its Place awake.** A session on a published origin counts for the idle
 stop of its Place as a session on the Place's own listener does (RUNNER-SPEC §14.4). It counts

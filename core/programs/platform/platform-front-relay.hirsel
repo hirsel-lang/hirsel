@@ -18,7 +18,8 @@ type FrontRelay {
     browser: Option[BrowserRead],
     credential: Option[Bytes],
     stage: FrontStage,
-    subscription: Option[FrontSubscription],
+    // The open views, by the number the client gave each. The Place bounds how many it runs.
+    views: Map[u32, FrontSubscription],
     credit: runner.CallCredit,
     // The epoch of each queue this connection claimed. Its handle is its index.
     queues: List[u64],
@@ -49,6 +50,8 @@ type FrontStep =
     | ReceivedHello(Bytes)
     | AdmittedFront
     | InputFront(Bytes)
+    // The Place ended a view that was open.
+    | LostView(FrontView, Bytes)
     | ExpiredFront
 
 fn observed_front(
@@ -177,7 +180,7 @@ fn relay_open(
             browser: take browser,
             credential: take credential,
             stage: ReservingFront,
-            subscription: None,
+            views: map.new(),
             credit: front_credit(0u64, 0u64),
             queues: list.new(),
             renew_at: 0u64,
@@ -449,6 +452,9 @@ fn relay_advance(
             return Error(Unknown)
         }
     }
+    if let LostView(viewer, reply) = view step {
+        return Error(Denied(place_answer_failure(AwaitView(clone(viewer)), reply)))
+    }
     let prior_stage = replace(mut flight.stage, ClosingFront)
     clear_front_ticket(mut h, prior_stage)
     match (take prior_stage, take step) {
@@ -599,13 +605,24 @@ fn relay_advance(
                 | platform.ReceivedHello(..)
                 | platform.AdmittedFront
                 | platform.InputFront(..)
+                | platform.LostView(..)
                 | platform.ExpiredFront
         ) => return Error(Denied("the launcher's event does not fit the opening's stage")),
     }
     Ok(())
 }
 
-fn cancel_front_wait(mut h: Host, flight: FrontRelay, mut out: List[launcher.Request]) {
+// Stops every open view, so the Place gives their room back.
+fn cancel_front_views(mut h: Host, mut flight: FrontRelay, mut out: List[launcher.Request]) {
+    for (_, held) in flight.views {
+        let _ = map.remove(mut h.front_relay_tickets, held.ticket)
+        list.push(mut out, Command(front_holder(flight.open), HostCallCancel(held.ticket)))
+    }
+    flight.views = map.new()
+}
+
+fn cancel_front_wait(mut h: Host, mut flight: FrontRelay, mut out: List[launcher.Request]) {
+    cancel_front_views(mut h, mut flight, mut out)
     clear_front_ticket(mut h, flight.stage)
     match view flight.stage {
         WaitingFront(ticket, _) => {
@@ -614,13 +631,8 @@ fn cancel_front_wait(mut h: Host, flight: FrontRelay, mut out: List[launcher.Req
         ConsultingFront(ticket) => {
             list.push(mut out, Command(clone(flight.open.issuer), HostCallCancel(ticket)))
         },
-        ServingFront => if let Some(subscription) = flight.subscription {
-            list.push(
-                mut out,
-                Command(front_holder(flight.open), HostCallCancel(subscription.ticket)),
-            )
-        },
-        platform.ReservingFront
+        platform.ServingFront
+            | platform.ReservingFront
             | platform.AwaitingHub
             | platform.WakingFront
             | platform.ReadingAsset
@@ -783,7 +795,7 @@ fn cancel_front_owners(
         let was_opening = front_is_opening(flight)
         let now_ns = h.observed_mono_ns
         let _ = note_flight_end(mut h, flight, "the publication or its Place ended", now_ns)
-        cancel_front_wait(mut h, flight, mut out)
+        cancel_front_wait(mut h, mut flight, mut out)
         flight.stage = ClosingFront
         flight.credential = None
         flight.resume = None
@@ -859,7 +871,7 @@ fn relay_step(
     let mut expired = false
     if let ExpiredFront = view step {
         expired = true
-        cancel_front_wait(mut h, flight, mut out)
+        cancel_front_wait(mut h, mut flight, mut out)
     }
     // The ingress answers 503 to an opening that ends with this code before its 101.
     let mut close: Option[u16] = if front_opening_retries(h, flight, step) {
@@ -880,7 +892,7 @@ fn relay_step(
             note_session_end(mut h, flight, reason, now.mono_ns)
             close = Some(code)
         }
-        clear_front_ticket(mut h, flight.stage)
+        cancel_front_wait(mut h, mut flight, mut out)
         flight.stage = ClosingFront
         flight.credential = None
         flight.resume = None
@@ -1142,7 +1154,7 @@ fn relay_event(
                 let before = front_keeps(flight)
                 let was_opening = front_is_opening(flight)
                 if note_flight_end(mut h, flight, why, now.mono_ns) {
-                    cancel_front_wait(mut h, flight, mut out)
+                    cancel_front_wait(mut h, mut flight, mut out)
                     flight.stage = ClosingFront
                 }
                 let after = front_keeps(flight)
@@ -1156,7 +1168,8 @@ fn relay_event(
             }
         },
         FrontReleased(id) => {
-            if let Some(take flight) = map.remove(mut h.front_relays, id) {
+            if let Some(take held) = map.remove(mut h.front_relays, id) {
+                let mut flight = take held
                 let was_opening = front_is_opening(flight)
                 if let Some(until) = front_opening_step(flight) {
                     note_flight_refusal(
@@ -1166,7 +1179,7 @@ fn relay_event(
                     )
                 }
                 kept_awake_changed(mut h, front_keeps(flight), None, mut out)
-                cancel_front_wait(mut h, flight, mut out)
+                cancel_front_wait(mut h, mut flight, mut out)
                 front_untrack(mut h, id, clone(flight.open), option.is_some(flight.browser))
                 let FrontRelay(open: take open, ..) = take flight
                 let _ = front_released(mut h, take open)

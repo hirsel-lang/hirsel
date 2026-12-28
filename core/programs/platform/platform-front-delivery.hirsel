@@ -21,9 +21,14 @@ fn deliver_front(
     if expiry <= now.wall_ms {
         return Error(Denied("the Hub's decision expired"))
     }
-    let remaining = std.order.min(10000u64, expiry - now.wall_ms)
-    let end = int.checked_add(origin, std.clock.deadline_after_ms(now.mono_ns, remaining))
-        ?=> |_| Denied("the decision's deadline does not fit the clock")
+    // A view lives until it is cancelled: the client ends it, or this host ends its session.
+    let end = if let AwaitView(_) = view held {
+        int.U64_MAX
+    } else {
+        let remaining = std.order.min(10000u64, expiry - now.wall_ms)
+        int.checked_add(origin, std.clock.deadline_after_ms(now.mono_ns, remaining))
+            ?=> |_| Denied("the decision's deadline does not fit the clock")
+    }
     let payload = plan_bytes(runner.FrontDelivery(
         generation: ask.generation,
         release: clone(ask.peer.release),
@@ -66,9 +71,35 @@ fn relay_output(
     }
     list.push(
         mut out,
-        OutputFront(proof.challenge.peer.connection, front_expiry(flight.open), take data),
+        OutputFront(
+            proof.challenge.peer.connection,
+            front_expiry(flight.open),
+            Answering(take data),
+        ),
     )
     flight.stage = ServingFront
+    Ok(())
+}
+
+// Sends a frame the client did not ask for now. The session's stage and its read turn stay.
+fn relay_push(
+    flight: FrontRelay,
+    take frame: runner.Frame,
+    mut out: List[launcher.Request],
+) -> Result[(), Refused] {
+    let Some(proof) = front_proof(flight.open) else {
+        return Error(Unknown)
+    }
+    let mut output: Bytes = list.new()
+    front_binary(mut output, plan_bytes(frame))?
+    list.push(
+        mut out,
+        OutputFront(
+            proof.challenge.peer.connection,
+            front_expiry(flight.open),
+            Pushing(take output),
+        ),
+    )
     Ok(())
 }
 
@@ -157,6 +188,9 @@ fn relay_input(
         let Ok(viewer) = front_view_checked(flight.open, frame) else {
             return relay_frame(mut flight, Ended(sub, Refused(NotAllowed)), mut out)
         }
+        if map.contains(flight.views, sub) {
+            return Error(Unknown)
+        }
         let item = front_managed_export(flight.open, slot) ?=> |_| Unknown
         let request: runner.FrontRequest = ReadSlot(take item, sub, clone(arg))
         return deliver_front(mut h, mut flight, take request, AwaitView(take viewer), now, mut out)
@@ -168,15 +202,13 @@ fn relay_input(
         }
         return relay_frame(mut flight, Pong(nonce), mut out)
     }
-    if let Unsubscribe(_) = view frame {
+    if let Unsubscribe(sub) = view frame {
         if !runner.wire_input_allowed(proof.rights, frame) {
             return Error(Denied("operation outside Wire permission"))
         }
-        if let Some(subscription) = replace(mut flight.subscription, None) {
-            list.push(
-                mut out,
-                Command(front_holder(flight.open), HostCallCancel(subscription.ticket)),
-            )
+        if let Some(held) = map.remove(mut flight.views, sub) {
+            let _ = map.remove(mut h.front_relay_tickets, held.ticket)
+            list.push(mut out, Command(front_holder(flight.open), HostCallCancel(held.ticket)))
         }
         // The ingress reads the next frame only after some output, and a client
         // ignores a WebSocket Pong it did not ask for.
@@ -419,20 +451,6 @@ fn relay_answer(
             }
             relay_output(mut flight, take output, mut out)
         },
-        (AwaitView(viewer), Answer(take frame)) => {
-            {
-                let Batch(_, Holder, _, groups, done, local, queues, None, None) = view frame else {
-                    return Error(Unknown)
-                }
-                if list.len(groups) != 1u64
-                    || list.len(done) + list.len(local) + list.len(queues) != 0u64 {
-                    return Error(Unknown)
-                }
-                front_view_output_checked(flight.open, viewer, groups[0u64])?
-            }
-            flight.subscription = Some(FrontSubscription(ticket: ticket, viewer))
-            relay_frame(mut flight, take frame, mut out)
-        },
         (AwaitLocal(take items, i, take prior), Answer(frame)) => {
             if i >= list.len(items) || !front_call_item_allowed(flight.open, items[i]) {
                 return Error(Denied("operation outside Wire permission"))
@@ -461,23 +479,34 @@ fn relay_answer(
             front_binary(mut output, plan_bytes(answered))?
             relay_batch(mut h, mut flight, take items, i + 1u64, 0u64, take output, now, mut out)
         },
+        // A view answers with frames, and a final answer to one says that it ended.
         (AwaitSlots, Answer(..) | WritePaused)
+            | (AwaitView(..), Answer(..))
             | (AwaitView(..) | AwaitLocal(..), Slots(..) | WritePaused) => Error(Unknown),
     }
 }
 
-fn front_live_ticket(h: Host, target: launcher.Child, ticket: runner.HubTicket) -> Option[u64] {
-    for (id, flight) in h.front_relays {
-        if let Some(subscription) = flight.subscription {
-            if subscription.ticket == ticket
-                && launcher.same_child(front_holder(flight.open), target) {
-                return Some(id)
-            }
+// The session and the open view that a ticket of this run of the Place belongs to.
+fn front_live_ticket(
+    h: Host,
+    target: launcher.Child,
+    ticket: runner.HubTicket,
+) -> Option[(u64, u32)] {
+    let id = map.get(h.front_relay_tickets, ticket)?
+    let flight = map.get(h.front_relays, id)?
+    if !launcher.same_child(front_holder(flight.open), target) {
+        return None
+    }
+    for (sub, held) in flight.views {
+        if held.ticket == ticket {
+            return Some((id, sub))
         }
     }
     None
 }
 
+// Sends one frame of a view to its client. The first one answers the Subscribe; every later one
+// is a push.
 fn front_frame_received(
     mut h: Host,
     target: launcher.Child,
@@ -485,72 +514,90 @@ fn front_frame_received(
     take frame: runner.Frame,
     now: Now,
     mut out: List[launcher.Request],
+) waits {
+    let (id, opened) = if let Some((id, sub)) = front_live_ticket(h, target, ticket) {
+        (id, Some(sub))
+    } else if let Some(id) = front_ticket(h, target, ticket) {
+        (id, None)
+    } else {
+        return
+    }
+    let Some(take held) = map.remove(mut h.front_relays, id) else {
+        return
+    }
+    let mut flight = take held
+    let sent = relay_view_frame(mut h, mut flight, ticket, opened, take frame, now, mut out)
+    map.insert(mut h.front_relays, id, take flight)
+    if result.is_err(sent) {
+        relay_step(mut h, id, ExpiredFront, now, mut out)
+    }
+}
+
+fn relay_view_frame(
+    mut h: Host,
+    mut flight: FrontRelay,
+    ticket: runner.HubTicket,
+    opened: Option[u32],
+    take frame: runner.Frame,
+    now: Now,
+    mut out: List[launcher.Request],
 ) -> Result[(), Refused] waits {
-    let id = match front_ticket(h, target, ticket) {
-        Some(id) => id,
-        None => front_live_ticket(h, target, ticket) ?=> |_| Unknown,
-    }
-    let Some(take flight) = map.remove(mut h.front_relays, id) else {
-        return Error(Unknown)
-    }
-    let mut flight = take flight
-    let restore = fn(mut h: Host, id: u64, take flight: FrontRelay) {
-        map.insert(mut h.front_relays, id, take flight)
-    }
-    let Batch(_, Holder, _, groups, done, local, queues, None, None) = view frame else {
-        restore(mut h, id, take flight)
-        return Error(Unknown)
-    }
-    if list.len(groups) != 1u64 || list.len(done) + list.len(local) + list.len(queues) != 0u64 {
-        restore(mut h, id, take flight)
-        return Error(Unknown)
-    }
-    let viewer: FrontView = match view flight.stage {
-        WaitingFront(expected, AwaitView(viewer)) if expected == ticket => {
-            let held = clone(viewer)
-            flight.subscription = Some(FrontSubscription(ticket: ticket, viewer: held))
-            held
+    front_dispatch_cached(mut h, flight.open, None, now.wall_ms)?
+    let viewer: FrontView = match opened {
+        Some(sub) => match map.get(flight.views, sub) {
+            Some(held) => clone(held.viewer),
+            None => return Error(Unknown),
         },
-        ServingFront => match view flight.subscription {
-            Some(subscription) => clone(subscription.viewer),
-            None => {
-                restore(mut h, id, take flight)
-                return Error(Unknown)
-            },
-        },
-        platform.ReservingFront
-            | platform.AwaitingHub
-            | platform.ConsultingFront(..)
-            | platform.WakingFront
-            | platform.ReadingAsset
-            | platform.WritingAsset
-            | platform.ClassifyingFront
-            | platform.UpgradingFront
-            | platform.AttachingFront(..)
-            | platform.WaitingFront(
-                _,
-                platform.AwaitSlots | platform.AwaitView(..) | platform.AwaitLocal(..),
-            )
-            | platform.ClosingFront => {
-            restore(mut h, id, take flight)
+        None => if let WaitingFront(_, AwaitView(viewer)) = view flight.stage {
+            clone(viewer)
+        } else {
             return Error(Unknown)
         },
     }
-    if let Error(take why) = front_dispatch_cached(mut h, flight.open, None, now.wall_ms) {
-        restore(mut h, id, take flight)
-        return Error(take why)
+    {
+        let Batch(_, Holder, _, groups, done, local, queues, None, None) = view frame else {
+            return Error(Unknown)
+        }
+        if list.len(groups) != 1u64 || list.len(done) + list.len(local) + list.len(queues) != 0u64 {
+            return Error(Unknown)
+        }
+        front_view_output_checked(flight.open, viewer, groups[0u64])?
     }
-    if let Error(take why) = front_view_output_checked(flight.open, viewer, groups[0u64]) {
-        restore(mut h, id, take flight)
-        return Error(take why)
+    if option.is_some(opened) {
+        return relay_push(flight, take frame, mut out)
     }
-    if let Error(take why) = relay_frame(mut flight, take frame, mut out) {
-        restore(mut h, id, take flight)
-        return Error(take why)
+    map.insert(mut flight.views, viewer.subscription, FrontSubscription(ticket, viewer))
+    relay_frame(mut flight, take frame, mut out)
+}
+
+// The Place ended an open view. A view it no longer permits ends alone. After any other cause
+// the session ends, so the client opens again and gets the whole value.
+fn front_view_lost(
+    mut h: Host,
+    target: launcher.Child,
+    ticket: runner.HubTicket,
+    reply: Bytes,
+    now: Now,
+    mut out: List[launcher.Request],
+) waits {
+    let Some((id, sub)) = front_live_ticket(h, target, ticket) else {
+        return
     }
+    let Some(take taken) = map.remove(mut h.front_relays, id) else {
+        return
+    }
+    let mut flight = take taken
     let _ = map.remove(mut h.front_relay_tickets, ticket)
+    let gone = map.remove(mut flight.views, sub)
+    let denied = list.len(reply) == 1u64 && reply[0u64] == 4u8
+    let told = denied && result.is_ok(relay_push(flight, Ended(sub, Refused(NotAllowed)), mut out))
     map.insert(mut h.front_relays, id, take flight)
-    Ok(())
+    if told {
+        return
+    }
+    if let Some(take held) = gone {
+        relay_step(mut h, id, LostView(held.viewer, clone(reply)), now, mut out)
+    }
 }
 
 // The synchronized End intent is only the first step. On End or a retry,
