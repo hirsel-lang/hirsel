@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <termios.h>
@@ -484,6 +485,15 @@ static uint8_t reaped_chld(Word ctx, Word cfg, Word out) {
 
 static void started(void) {}
 static void launcher(void) { assert(!setenv("HIRSEL_PLACES", "3", 1)); }
+static const char *served_name;
+// The descriptor is one that a launcher could hand over, so nothing else refuses the start.
+static void served(void) {
+    int pair[2];
+    char value[16];
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+    snprintf(value, sizeof value, "%d", pair[0]);
+    assert(!setenv(served_name, value, 1));
+}
 static void managed(void) { assert(!setenv("HIRSEL_HOST_PID", "1", 1)); }
 static void closed_stdin(void) { assert(!close(0)); }
 static void closed_stdout(void) { assert(!close(1)); }
@@ -709,6 +719,15 @@ int main(int argc, char **argv) {
     assert(!*startup(started, isolated, 0));
     refused(launcher, "not started: Exec=host runs only as a standalone executable, outside a launcher\n");
     refused(managed, "not started: Exec=host runs only as a standalone executable, outside a launcher\n");
+    const char *names[] = {
+        "HIRSEL_RESOLVER_INSTANCE", "HIRSEL_COMPILER", "HIRSEL_PLACES", "HIRSEL_STORE",
+        "HIRSEL_ASSETS", "HIRSEL_SECRET_RIGHTS", "HIRSEL_CONTROL_FD", "HIRSEL_HOST_PID",
+        "HIRSEL_INGRESS", "HIRSEL_JOURNAL", "HIRSEL_FLEET_UDP", "HIRSEL_FLEET_STREAM",
+    };
+    for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
+        served_name = names[i];
+        refused(served, "not started: Exec=host runs only as a standalone executable, outside a launcher\n");
+    }
     launches_nothing(closed_stdin);
     launches_nothing(closed_stdout);
     launches_nothing(closed_stderr);
