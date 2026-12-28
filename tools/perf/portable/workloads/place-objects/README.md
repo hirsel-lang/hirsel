@@ -4,7 +4,7 @@ Use a Linux machine with cgroup v2, user systemd with delegation, bubblewrap,
 GNU Make, Python 3, procps and a kit with host-run and platform_main.
 From the repository root run
 
-```
+```sh
 make -s -C tools/perf/portable/workloads/place-objects prepare
 make -s -C tools/perf/portable/workloads/place-objects small
 make -s -C tools/perf/portable/workloads/place-objects full

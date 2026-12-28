@@ -3595,7 +3595,7 @@ A view whose declared `bytes` allowance A exceeds the publisher's staging bound 
 
 ### A throwaway session for a test
 
-Give each test its own directory. `hirsel dev APP --state DIR --listen 127.0.0.1:0 --json -- ARGS...`
+Give each test its own directory. `hirsel dev ./app --state DIR --listen 127.0.0.1:0 --json -- ARGS...`
 uses `DIR/.hirsel-session` as its Fleet state directory. It creates the directory
 if needed. A second directory can run the same App at the same time. Reusing the
 first directory after stopping resumes its Stores and Catalog. Keep the same

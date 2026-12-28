@@ -8,7 +8,7 @@ It measures the journal alone: no transaction, encoding or publication runs. A r
 
 The entry is not part of the shipped package. In a scratch copy of `core/programs/store`, `core/programs/claim_rule` and `core/vendor`, add `("journal_bench.hirsel", "journal_bench")` to the store's `sources` and write a workspace with `members: ["claim_rule", "store"]`. Then:
 
-```
+```sh
 hirsel lock . --offline --package-store vendor
 hirsel build store --entry store@1/journal_bench/main --release --dir DIR \
   --grant Clock --grant Tasks --grant Stdout --grant Args \

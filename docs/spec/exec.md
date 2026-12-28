@@ -126,7 +126,7 @@ again when the file changed. A profile with `pin_policy: true` adds a check of t
   the recipe identity. A restart or a cached assembly uses that same policy. Describe
   and Preview run without the grant.
 - An executable that `hirsel build` wrote and that a user starts directly takes
-  `--hirsel-exec=FILE NAME[,NAME]` as its first argument.
+  `--hirsel-exec=FILE NAME[,NAME]`<!-- doc-ref: external --> as its first argument.
 
 The digest binds the policy's contents, including each image's and each label's *path*. It
 does not identify the file or directory found at that path, or an image's interpreter and
@@ -304,7 +304,7 @@ selects a helper by that name. The runtime applies these rules at every start, a
 returns `Denied` when one of them refuses it:
 
 - Every argument reaches the helper unchanged. A bundled helper has no program options of its own,
-  so an argument that starts with `--hirsel-` is an ordinary one. What it may use and its rights
+  so an argument that starts with `--hirsel-`<!-- doc-ref: external --> is an ordinary one. What it may use and its rights
   travel separately from its arguments.
 - Each variable is one that the helper declares, is given once, and does not start with
   `HIRSEL_`, `LISTEN_`, `LD_` or `DYLD_`. The build refuses a declaration of such a name. The helper

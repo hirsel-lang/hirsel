@@ -139,7 +139,9 @@ rolled kit revision. A LangArena change entry looks like this.
   their expiry, retry and deterministic failure rules.
 - Read `plan.rows` for dispatch and checkpoint the corresponding returned
   `jobs` with that plan's ticket and timestamp. Save the tested `repo_sha`
-  and `compiler_digest` on new live receipts when applicable. A target with
+  and `compiler_digest` on new live receipts when applicable.
+  Name `target`, or `arch` and `os`, on the inputs and receipts of any
+  machine other than x86-64 Linux. A host name alone means x86-64 Linux. A target with
   `waiting: true` names a landed change still missing from the kit. It can
   put a gap on hold without triggering a run on the old compiler.
 

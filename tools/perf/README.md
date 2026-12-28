@@ -86,7 +86,7 @@ The regular sweep takes the small row for each built-in workload. Use its `-full
 ID to select the longer run. A missing driver or second host produces an explicit refusal.
 The Fleet driver gets the other unreserved host name in `{bundle}/fleet-peer` and must verify
 two-machine service. The full churn producer supplies a new receipt for each peer under
-`--bench-dir` using the same schedule, host, resources and durability. It owns the kill drill.
+`--bench-dir`<!-- doc-ref: external --> using the same schedule, host, resources and durability. It owns the kill drill.
 
 Each driver reports planned, opened, admission errors, sent, unsent, acknowledged, late and
 errors. An error or missing reply already counts among the unacknowledged writes. Late

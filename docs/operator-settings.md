@@ -1512,7 +1512,7 @@ the certificate helper's `certs/` directory. Changes take effect at child start.
 
 A private CA can issue for one name while another uses a supplied chain.
 
-```hirsel unbuilt
+```hdata
 certs: Some(CertSettings(
     directory: Some("https://ca.example/directory"),
     contact: Some("mailto:ops@example.org"),
