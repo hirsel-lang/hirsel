@@ -443,3 +443,40 @@ Separate callee probes counted calls to `alloc_small` and `free_small`.
 Removing the birth check let an invalid caller pass preparation in the
 contention law. Restoring it passed that law, the Front policy, binding
 replacement and post-mint checks on `79d4c1f7ecd` plus `25c02e01cf4`.
+
+## Sharing the stamped source within one attempt
+
+At `2a0f6d1c84d`, `copy_call_control` cloned the two strings in
+`CallSource` four times. The relay copies the control for the body and
+preparation (runner-place-relay.hirsel 244 and 293). Each of the two
+permission requests copies it once more (runner-place-call.hirsel 211).
+Admission now wraps the source in one Arc for that attempt. All four
+copies share it. The Head still consults the live registry on every turn.
+Cancellation flags, deadlines, channels and outstanding marks keep their
+original scope.
+
+With the same kit `156903db9dc` and guest baseline, plans `ec12e8c6e054`
+and `691d681c898a` checked 245,760 calls in all. Digests matched, no
+calls were refused and every pair used fewer instructions. All-process
+ranges were below 0.12% of the respective medians. The last three rows
+come from separate callee probes.
+
+| Per checked call | 1→1 before | 1→1 after | 16→4 before | 16→4 after |
+|---|---:|---:|---:|---:|
+| Callee instruction median | 161,696 | 157,596 | 159,448 | 155,404 |
+| **Inherited instruction median** | **170,612** | **166,512** | **168,427** | **164,385** |
+| Small allocations | 51.00 | 44.00 | 51.72 | 44.78 |
+| Small frees | 38.00 | 31.00 | 38.72 | 31.78 |
+| Reference increments (`share`) | 71.00 | 74.99 | 70.95 | 74.95 |
+
+Substituting the first caller's birth in every control copy failed the
+contention law at the second caller's birth assertion. Restoring the
+attempt's source passed all four focused laws. The test kit
+`79d4c1f7ecd` plus `25c02e01cf4` lacks the newer Front `reuse_port`
+option. The laws used Runner and dependencies from `cfa383625ce` with
+the current call, entry, relay and call-law files overlaid.
+
+The two remaining argument copies at relay lines 244 and 294 warrant a
+separate count. Preparation and the body may outlive their respective
+waits, so both need ownership for as long as they use the bytes. A timed
+comparison still needs a qualifying host.
