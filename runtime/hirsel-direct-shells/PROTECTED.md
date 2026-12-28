@@ -87,8 +87,9 @@ A `secret fn` counts its own steps and writes them to `len` of the empty witness
 shell charges them before it publishes. They follow only public sizes. Before the entry runs,
 the shell refuses a call whose stack depth would pass the task's stack limit.
 
-The compiler places 16 marker bytes, `secret fn table3`, after the table's two words, and then
-the names in row order. `hirsel inspect --binary` finds the table by them.
+The names follow the table's two words in row order. The compiler also writes the right and code
+SHA-256 of each linked `secret fn` to the ELF note section `.note.hirsel.secret-fns`, which
+`hirsel inspect --binary` reads through the ELF section headers.
 
 ## Rights
 
