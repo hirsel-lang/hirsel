@@ -341,9 +341,17 @@ carries no reserved tables, schema numbers or index state, and Hirsel has no
 
 ## Selecting installed App permissions
 
-Use `hirsel call --instance NAME --tenant ID --member KEY --list` with
-the owner's operator context. An optional `--context NAME` selects a
-different pinned host. Add `--json` for the whole page:
+Use the owner's operator context to call a member or expose its entries to
+an MCP client. An optional `--context NAME` selects a different pinned host.
+
+```sh
+hirsel call --instance work --tenant test --member api -- main/deposit --arg 7
+hirsel mcp --instance work --tenant test --member api
+hirsel mcp --instance work --tenant test --member api --allow main/deposit
+```
+
+Use `hirsel call --instance NAME --tenant ID --member KEY --list` to see the
+entries. Add `--json` for the whole page.
 
 | `result` field | Meaning |
 |---|---|
@@ -353,16 +361,16 @@ different pinned host. Add `--json` for the whole page:
 | `settled` | Whether every member of this revision serves. |
 | `state` | What the host says about the member now. See below. |
 | `active` | The member's `birth`, `activation`, `generation` and `offers` digest, and the `revision` that it serves, or null before it serves. |
-| `permissions` | Each reviewed offer: `key`, `interface`, `identity`, `kind`, `recovery`, `review` and `selection`. |
+| `permissions` | Each reviewed offer: `key`, `interface`, `identity`, `kind`, `recovery`, `review` and the readable `entry`. |
 
 `state` has a `tag`:
 
 | `tag` | Meaning |
 |---|---|
-| `Serving` | The member runs. `active` and every `selection` are set. |
+| `Serving` | The member runs. `active` is set. |
 | `Stopped` | The host does not start it. `workload` names what holds it back, `detail` says why, and `reason` is `Parked`, `Retiring`, `Unfinished`, `Failed` or `Refused`. |
 
-`selection` is null unless the member serves. An unknown installation or member exits 1, and
+An unknown installation or member exits 1, and
 an installation that changed during the read exits 75.
 During an update, a member keeps serving its earlier revision, with the permissions approved
 for that revision, until its own update takes over. `active.revision` then differs from
@@ -372,43 +380,36 @@ Listing opens no session. If the selected member is `Cold`, listing asks the
 host to wake it, with the members it depends on. The host answers when the
 state changes, so a member that cannot start is reported at once and stays
 stopped. A member that is still starting after 30 seconds exits 75. `hirsel status`
-wakes nothing. The text form prints each entry as ENTRY takes it, with its permission
-key and selection below. Select the complete `selection` string for one reviewed offer. A
-permission key alone can name multiple operations.
+wakes nothing.
 
-```sh
-hirsel call --instance work --tenant test --member api --allow "$SELECTION" -- main/double --arg 7
-hirsel mcp --instance work --tenant test --member api --allow "$SELECTION"
-```
+Name an entry by its path, such as `main/deposit`. When two offers share
+a path, use the displayed `KEY/INTERFACE/PATH` to select one. The CLI
+resolves the name against the serving member and binds the exact key,
+interface and callable identity to its activation. It checks the authenticated
+schemas before sending arguments. Opening a session wakes a `Cold` member
+the same way `--list` does. Entry flags are those of `hirsel call --url`.
+Installed commands take no URL or Place credential.
 
-The selection binds the exact authority, scope, key, interface and exported
-identity. A session starts empty. The CLI approves only the supplied set,
-checks the authenticated schemas and uses the same grant for issue and
-dispatch. Without `--allow`, installed MCP exposes no tools or resources.
-Repeat `--allow` for distinct entries. Installed queries return one complete
-image without subscriptions. A new activation or generation needs a fresh
-listing and review. Installed calls do not take a URL or Place credential.
-
-ENTRY must be the entry that the selection approves, and its flags are those of
-`hirsel call --url`. Opening the session wakes a `Cold` member the same way
-`--list` does. A selection from before the member's latest start is refused.
 The App decides each call with the check that it registers by `runner.on_permission`.
 Without that check, or when it returns false, the App refuses the call and runs nothing.
 
 A query sends no recorded request and runs again each time. For every other
 entry the call prints its 16-byte operation ID on stderr and saves the exact
 intent privately before it is sent. If the reply is lost, repeat the command
-with `--request-id HEX` while its session lasts. The host then returns the
+with `--request-id HEX` using the same operator context. The host then returns the
 outcome of a recovered transaction and does not apply it again. An entry without
 recovery is not sent a second time. A call that was given `--request-id` also
 saves its answer, and repeating it prints that answer. A changed intent or
-an expired session refuses. The direct call ends its session after a reply.
+a session whose binding has changed is refused. The direct call ends its session after a reply.
 
-`hirsel mcp --instance` opens one session when it starts and ends it when its input ends.
-Each transaction is a new request. Tool names, input schemas and results are those of
-`hirsel mcp --url`, and queries are resources. A refused call is a tool error whose
-`reason` says why. Both sessions expire after five minutes and do not renew approval
-automatically.
+`hirsel mcp --instance` opens one session and ends it when its input ends.
+It exposes all callable offers by default. Repeat `--allow ENTRY` to expose
+only the named entries. Unknown or repeated names are refused. Each transaction
+is a new request. Tool names, input schemas and results are those of
+`hirsel mcp --url`. Queries are resources and return one complete image per
+read. A refused call is a tool error whose `reason` says why. The session has
+no fixed time limit. The host checks the operator and the live permission on
+each use. Restart MCP to discover a replacement activation or a changed offer.
 
 ## Driving a Place from an agent
 

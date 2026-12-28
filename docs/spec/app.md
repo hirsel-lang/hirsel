@@ -677,24 +677,18 @@ Other live approvals remain independent.
 For private same-pack calls, `places.wire(p, net, reach, SamePack, 65536u64)`
 requires both the scoped Places grant and a Net grant for the issued base.
 Use only a `Linked` result for this route. Stop on `Public` or refusal.
-An owner can separately select a reviewed operation on an installed
-member through the operator connection.
+An owner can call an installed member through the operator connection.
 
 ```sh
-hirsel call --tenant test --instance notes --member api --list
-hirsel call --tenant test --instance notes --member api --allow "$SELECTION" -- main/double --arg 7
-hirsel mcp --tenant test --instance notes --member api --allow "$SELECTION"
+hirsel call --tenant test --instance notes --member api -- main/double --arg 7
+hirsel mcp --tenant test --instance notes --member api --allow main/double
 ```
 
-Choose the exact `selection` returned for the displayed entry. Listing
-does not grant consent. Consent covers one member, key, interface and
-callable identity. Another key for the same entry can have different
-application limits. Sharing a key across entries or members grants no
-additional access. MCP accepts at most one selection per entry.
-A changed installation, birth, activation or offer requires a fresh selection.
-So does each new start of the Place, after a restart or a wake. `--list` and opening a session
-wake a `Cold` Place. A Place that is parked, retired or failed stays stopped, and `--list`
-then reports the reason and a null `selection` for each permission.
+The [installed commands](cli.md#selecting-installed-app-permissions) resolve
+each entry on the serving member. Permission covers one member, key,
+interface and callable identity. Another key for the same entry can have
+different application limits. Sharing a key across entries or members
+grants no additional access.
 
 For a hosted Place, `AppHostedCaller.install_id` names the installation
 that owns the **caller** (A). Supply its physical Place name and current
@@ -707,20 +701,8 @@ another installation B on the same host that the same operator owns.
 under A can use one approved entry in B without gaining access to B's other
 offers. A paired caller remains limited to its paired installation.
 
-`hirsel call` does not implement `--hosted-caller` yet. It refuses the flag and approves
-nothing. This is the command it is reserved for.
-
-With operator context and host socket services, the five-minute hosted
-consent command takes the caller's Place and birth and one target selection.
-
-```sh
-hirsel call --tenant test --instance notes --member api --allow "$SELECTION" --hosted-caller "$PLACE@$BIRTH"
-```
-
-The command reads back consent and prints the caller and expiry. It takes
-no entry arguments. Only the serving Place can issue and dispatch under
-this session. To recover a lost consent reply, repeat the same selection
-and caller with the original `--request-id`.
+Hosted callers use the operator API. The CLI refuses `--hosted-caller`.
+Only the serving Place can issue and dispatch under its hosted session.
 
 The host checks the caller's revision, birth, activation and serving
 generation and the target's current owner and exact offer on each use,
@@ -798,17 +780,10 @@ Published class and the same recovered transaction the owner selects on
 the running manager. The transaction is the application's own interface
 for accepting work. The CLI has no generic manager RPC.
 
-```sh
-hirsel call --instance site --tenant test --member hub --list
-hirsel deploy child.hpkg --as notes --set deploy.tenant.hub=test \
-  --set deploy.attach.hub.items=site,01,create \
-  --set "deploy.manager=$SELECTION" --plan --plan-out child.json
-hirsel op decide @child.json --json
-```
-
-Choose the complete selection shown for the intended manager operation.
-The attachment value gives the manager alias, a fresh nonempty child key
-in lowercase hex and the action. Review the existing manager's revision,
+Use `hirsel call --instance site --tenant test --member hub --list` to
+identify the operation. The operator API binds the manager's exact offer
+to the attachment, together with the manager alias, a fresh nonempty child
+key and the action. Review the existing manager's revision,
 birth, activation, Store, class policy and ceiling, the selected operation,
 the child release, tree, assets and permissions. This saves no new roots,
 service recipes, sites or manager grants. Each child starts a separate

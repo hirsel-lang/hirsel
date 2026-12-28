@@ -22,11 +22,10 @@ one dedicated Place and creates none.
 
 ## Reading a receipt
 
-The caller issues one write at a time with a distinct ID. It requests a
-permission selection before the first send and refreshes it after a refusal.
-Before the first admission there is no selection to write with. These attempts
-are counted as `before_admission`. Later attempts to open a closed session count
-as unsent. An answer must carry the requested number and an allowed version.
+The caller issues one write at a time with a distinct ID. It names
+the entry directly. The operation ID on stderr marks a write ready for delivery.
+Attempts that cannot open the member before the first admission count as
+`before_admission`. Later refusals before delivery count as unsent. An answer must carry the requested number and an allowed version.
 Each case reads back every acknowledged ID for that installation in blocks of
 128. A second execution appends the value again and is visible in the readback.
 A failed readback invalidates the case even when both mismatch counts are zero.
