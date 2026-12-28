@@ -185,7 +185,7 @@ static uint8_t unbound(Word ctx, Word cfg, Word out) {
 // is lost: 24 or 25 for a change that may have happened, 5 for a read.
 static const struct { unsigned char op, lost; } losses[] = {
     {1,24}, {2,24}, {3,5}, {5,25}, {6,25}, {7,25}, {8,25}, {14,24}, {15,5},
-    {16,24}, {17,24}, {18,24}, {19,24}, {20,24}, {21,24}
+    {16,24}, {17,24}, {18,24}, {19,24}, {20,24}, {21,24}, {26,24}
 };
 
 static void management(Word ctx, Places *root, Places *a, Places *empty) {
