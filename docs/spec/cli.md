@@ -277,7 +277,7 @@ echo 'Transient service stopped'
 
 ## Calling Place entries
 
-`hirsel call [SERVER] --url URL [--set cli.call_timeout_ms=MS] -- ENTRY [--FLAG VALUE...]`
+`hirsel call [SERVER] --url URL [--origin ORIGIN] [--set cli.call_timeout_ms=MS] -- ENTRY [--FLAG VALUE...]`
 calls or reads an entry using the Place's codec schemas. With SERVER, the
 command runs the built executable once to describe itself, as `hirsel sdk` does. When
 that Describe carries a launch digest, the Place at the URL must publish the same one; a
@@ -317,6 +317,13 @@ escaped: controls and bidirectional overrides print as `\u{..}` in text and
 a malformed one with `invalid_reply`. An unknown NAME exits 1 with
 `invalid_name`. SERVER may also be a manifest file, or `-` for a manifest on
 standard input, which is described offline without network access.
+
+For a Wire surface that lists allowed origins, pass one of them with
+`--origin ORIGIN`, for example `--origin https://app.example`. Both `call`
+and `mcp` send this canonical HTTPS origin in the WebSocket upgrade request
+on each connection, including reconnects. They omit the Origin header by
+default. The option requires `--url` and is refused with `--instance` or
+`call --list`, which opens no Wire session.
 
 `--credential-env VAR` passes the hex-encoded credential in VAR to the
 Place's existing credential binding. A query prints its complete image and
@@ -420,7 +427,7 @@ each use. Restart MCP to discover a replacement activation or a changed offer.
 
 ## Driving a Place from an agent
 
-`hirsel mcp --url URL --credential-env VAR [--allow ENTRY...] [--set cli.call_timeout_ms=MS]`
+`hirsel mcp --url URL --credential-env VAR [--origin ORIGIN] [--allow ENTRY...] [--set cli.call_timeout_ms=MS]`
 serves one running Place to an agent as an MCP server on stdin and stdout.
 It reads the published SDK manifest the way `hirsel call` does. The process
 is one Drive session that holds only the credential in VAR. It never acts as

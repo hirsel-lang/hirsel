@@ -162,7 +162,8 @@ as usual. The identity words are `[device, inode, byte_length, 5]`.
 | 1 | Raw pin-verified ELF bytes, up to 256 MiB, in the usual target-directory position |
 | 2 | `place-client` (child argv[0]) |
 | 3–9 | Mode, WebSocket URL, credential variable name or empty, decimal timeout in ms, TLS profile, stream hex or empty, local manifest digest hex or empty |
-| 10 onward | Remaining command arguments |
+| 10 | Canonical HTTPS Origin or empty |
+| 11 onward | Remaining command arguments |
 
 Terminate every string with exactly one NUL. Spec 1 is binary. The launcher
 compares it with the open owner-only 0500 file and checks the installed
