@@ -218,7 +218,8 @@ fn placement_target(
                     | live.SlotsShort(..)
                     | live.StartMissing(..)
                     | live.PlacesBehind(..)
-                    | live.PlacesTooLarge,
+                    | live.PlacesTooLarge
+                    | live.AppElsewhere(..),
             ) => (),
         }
     }
@@ -273,15 +274,6 @@ fn admission_record_inline(raw: Bytes) -> Inline[u8, 32] {
     take digest
 }
 
-// A reviewed root seat carries the registration's stamp. An operator-supplied
-// affinity on a direct placement stays under the operator's control.
-fn reviewed_endpoint(command: platform.operator.Placement) -> bool {
-    if let Some(edge) = view command.affinity {
-        return edge.kind == RequireSameHost && option.is_some(command.review)
-    }
-    false
-}
-
 fn plan_placement(
     mut c: Control,
     mut d: Deliveries,
@@ -303,6 +295,11 @@ fn plan_placement(
     }
     if string.byte_len(command.group) == 0 || string.byte_len(command.group) > GROUP_BYTES {
         return Error(GroupName)
+    }
+    if let Some(app) = view command.app {
+        if string.byte_len(app) == 0 || string.byte_len(app) > GROUP_BYTES {
+            return Error(InvalidRequest)
+        }
     }
     let reader = store.reader(db) ?=> |_| Storage
     if let Some(
@@ -340,14 +337,7 @@ fn plan_placement(
                 != platform.operator.dedicated(current.core_allowances) {
             return Error(PlacementConflict)
         }
-        let moving = if let Some(take unit) = endpoint_unit(c, db, command.place)? {
-            take unit
-        } else {
-            let mut family = app_births(c, db, command.place)?
-            list.push(mut family, command.place)
-            std.list.sort_ordered(mut family)
-            take family
-        }
+        let moving = app_family(c, db, current)?
         let (preferred, required) = resolve_move_affinity(c, db, command.place, current, moving)?
         let (demand, cores) = unit_demand_for(c, db, moving)? ?=> |_| NetAllowance
         let target = placement_target(
@@ -404,10 +394,7 @@ fn plan_placement(
         Some(HorizonGroupScope(name, inc)) if name == command.group && inc != 0u64 => (),
         None | Some(platform.operator.HorizonGroupScope(..)) => return Error(InvalidRequest),
     }
-    let (
-        preferred,
-        required,
-    ) = resolve_new_placement_affinity(c, db, command.place, command.room, command.affinity)?
+    let (preferred, required) = resolve_new_placement_affinity(c, db, command)?
     let target = placement_target(
         mut c,
         hub,
@@ -440,7 +427,7 @@ fn plan_placement(
             clone(command.net_allowances),
             clone(command.core_allowances),
         )?
-        row.endpoint_owns_affinity = reviewed_endpoint(command)
+        row.app = clone(command.app)
         let _ = prepare_first(
             mut c,
             mut db,
@@ -470,7 +457,7 @@ fn plan_placement(
         clone(command.core_allowances),
         None,
     )?
-    row.endpoint_owns_affinity = reviewed_endpoint(command)
+    row.app = clone(command.app)
     Ok(PlacementEdit(row: take row, others: list.new(), delivery: Some(take sent), target))
 }
 
@@ -520,6 +507,20 @@ fn turn_names(turn: PlaceTurn, place: u64) -> bool noalloc {
                 if other.0 == place {
                     return true
                 }
+            }
+        }
+    }
+    false
+}
+
+fn turn_has_app(turn: PlaceTurn, app: Option[String]) -> bool {
+    if option.is_none(app) {
+        return false
+    }
+    for p in turn.placed {
+        if let Some(edit) = view p.edit {
+            if edit.row.app == app {
+                return true
             }
         }
     }
@@ -901,6 +902,7 @@ pub fn round_command[R](
     // A move takes the App's created Places along, so those of this round have to be live first.
     if turn_names(round.turn, command.place)
         || anchor_staged
+        || turn_has_app(round.turn, command.app)
         || (command.move_existing && turn_staged(round.turn)) {
         out = round_close(mut c, mut d, mut db, mut hub, clock, mut round)?
     }
@@ -969,7 +971,8 @@ fn is_temporary_placement_refusal(e: MoveError) -> bool noalloc {
             | NetCapability
             | RecordMissing
             | SlotsShort(..)
-            | StartMissing(..) => false,
+            | StartMissing(..)
+            | AppElsewhere(..) => false,
     }
 }
 
@@ -1000,6 +1003,9 @@ fn placement_result(verdict: Result[(u64, u64), MoveError]) -> platform.operator
         Error(MoveSetting(name)) => PlacementDenied(InvalidClass, clone(name)),
         Error(AffinityIncompatible) => PlacementDenied(InvalidClass, "AffinityIncompatible"),
         Error(AffinitySplit) => PlacementDenied(ConflictClass, "AffinitySplit"),
+        Error(
+            AppElsewhere(app, node),
+        ) => PlacementDenied(ConflictClass, platform.operator.app_elsewhere_words(app, node)),
         Error(CoreAllowance) => PlacementDenied(FullClass, "CoreAllowance"),
         Error(NetAllowance) => PlacementDenied(FullClass, "NetAllowance"),
         Error(NetCapability) => PlacementDenied(InvalidClass, "NetCapability"),
@@ -1249,7 +1255,8 @@ fn want_decision(
                     | live.StartMissing(..)
                     | live.PlacesBehind(..)
                     | live.PlacesTooLarge
-                    | live.HostUnhealthy(..),
+                    | live.HostUnhealthy(..)
+                    | live.AppElsewhere(..),
             ) => return Ok(Some(Refused(NetCapabilityRefused))),
         }
     }
@@ -1363,7 +1370,8 @@ fn want_commit(
                 | live.StartMissing(..)
                 | live.PlacesBehind(..)
                 | live.PlacesTooLarge
-                | live.HostUnhealthy(..),
+                | live.HostUnhealthy(..)
+                | live.AppElsewhere(..),
         ) => return Ok(None),
     }
     // Its host asks again. A Place that started now would miss the App's move.

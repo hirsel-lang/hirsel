@@ -731,10 +731,10 @@ retirement only for the host that runs the App.
   `hirsel status --group NAME` shows this state and the host. On Linux, both
   this command and `hirsel status` report when the selected host runs without
   [cgroup limits](../launch-settings.md#host-require-cgroups).
-- **Members on different hosts.** Each member of a revision settles alone with its own holder's
-  result, as members on one host do: a refused member does not change the others. A member that
-  waits for an App on another host goes on when that App serves the selected activation or is
-  parked at it, and otherwise says which host it waits for and why.
+- **Several members.** Each member of a revision settles alone with the result that the App's host
+  gives it: a refused member does not change the others. A member that waits for another goes on
+  when that one serves the selected activation or is parked at it, and otherwise says which host it
+  waits for and why.
 - **Retiring.** An operator retires an App with `hirsel host retire` on the first host or on the
   host that runs the App. An installed App is retired the same way, unless its installation has an
   open update of it. The Catalog asks the controller to retire a Fleet App even when the App runs
@@ -1067,6 +1067,15 @@ can request local founder placement, which also verifies its Catalog attestation
     (`SlotsShort(n)`), any other shortfall is `TargetFull`, and a drain leaves the unit
     whole on its host. Moving a separated Place onto its anchor's current host
     preserves co-location and succeeds.
+  - *Members of an App.* An App lives on one host and moves whole. Its live members are one hard
+    unit without any declared edge. The Catalog stamps the App into each member's `Placement` and
+    names it again in each registration. A first placement of a member goes to the host of its
+    siblings. A command that allows only other hosts is refused as `AppElsewhere(app, node)`, and
+    the Catalog refuses a review for another host before it saves it. `hirsel deploy --node N`
+    refuses another host than the App's before it saves the revision. Each refusal names the App,
+    its host and the command that moves the whole App. A new member that does not fit on the App's
+    host is refused for that reason, and the App does not move by itself. `fleet place` with
+    `move_existing: true` moves all members, and a drain keeps them together.
   - *Created Places.* An App and its live created Places are one hard unit without any declared
     edge. The controller finds them by the App's Places namespace. `fleet place` with
     `move_existing: true` moves the App with all its created Places, and a move of only some of
@@ -1087,6 +1096,9 @@ can request local founder placement, which also verifies its Catalog attestation
   Laws `fleet_affinity_rejects_impossible_same_pack_host`,
   `fleet_move_vetoes_splitting_hard_affinity_pair_before_cut`,
   `fleet_co_move_and_drain_keep_hard_affinity_pair_colocated`,
+  `fleet_keeps_every_member_of_an_app_on_one_host`,
+  `a_registration_joins_a_place_to_its_app_and_releases_it`,
+  `a_review_that_splits_an_app_is_refused_before_it_is_saved`,
   `fleet_moves_an_app_and_its_created_places_together_or_not_at_all`,
   `created_places_join_the_unit_of_their_own_app`,
   `fleet_brings_a_created_place_that_an_ended_move_left_behind_to_its_app`,

@@ -585,25 +585,8 @@ fn deployment_listeners(
     Ok(())
 }
 
-// Hard affinity also holds during drains. A class and its registrar always share a host.
-fn placement_root(anchors: Map[String, String], name: String) -> String {
-    let mut root = clone(name)
-    for _ in 0u64 .. map.len(anchors) {
-        let Some(next) = map.get(anchors, root) else {
-            break
-        }
-        root = clone(next)
-    }
-    take root
-}
-
 fn check_endpoints(
-    app: String,
-    movable: bool,
-    nodes: Map[String, u64],
     providers: Map[String, (String, String)],
-    anchors: Map[String, String],
-    owner: String,
     consumer: String,
     args: Option[List[operator.EndpointArgument]],
 ) -> Result[(), DeploymentError] {
@@ -630,23 +613,6 @@ fn check_endpoints(
             || (!a.stream && http == "") {
             return Error(DeploymentInvalid("\(why) does not match the provider listener"))
         }
-        if movable && placement_root(anchors, owner) != placement_root(anchors, a.provider) {
-            return Error(DeploymentInvalid(
-                "\(why) needs a provider that stays on the same Fleet host",
-            ))
-        }
-        if let (Some(here), Some(there)) = (map.get(nodes, owner), map.get(nodes, a.provider)) {
-            if here == 0 || there == 0 {
-                return Error(DeploymentInvalid(
-                    "App \(app) \(why) cannot verify that both members share a host",
-                ))
-            }
-            if here != there {
-                return Error(DeploymentInvalid(
-                    "App \(app) \(why) needs both members on one host. Move \(owner) from node \(here) to node \(there) first. hirsel fleet drain \(here) --state DIR --wait moves everything on node \(here). Check the destination before retrying",
-                ))
-            }
-        }
     }
     Ok(())
 }
@@ -654,7 +620,6 @@ fn check_endpoints(
 /// Check the listeners and the tenant quota of the members this revision creates.
 fn deployment_validate_new(
     h: Host,
-    app: String,
     roots: List[operator.DeploymentMember],
     early: List[String],
 ) -> Result[(), DeploymentError] waits {
@@ -670,59 +635,23 @@ fn deployment_validate_new(
             deployment_listeners(mut listeners, name, g.listen, g.stream_listen)?
         }
     }
-    let movable = option.is_some(fleet_bucket(h)) && option.is_some(h.placement)
     let mut providers: Map[String, (String, String)] = map.new()
-    let mut anchors: Map[String, String] = map.new()
-    let mut nodes: Map[String, u64] = map.new()
     for root in roots {
         if !root.job {
-            let (_, _, spec, create) = deployment_intent(root)?
-            if movable && !create {
-                let node = if let Some(held) = held_elsewhere(h, spec.name) {
-                    held.node
-                } else if option.is_some(
-                    group_place(h, spec.name) ?=> |e| DeploymentStore(take e),
-                ) {
-                    option.unwrap_or(enrolled(h), 0)
-                } else {
-                    0u64
-                }
-                map.insert(mut nodes, clone(spec.name), node)
-            }
+            let (_, _, spec, _) = deployment_intent(root)?
             map.insert(
                 mut providers,
                 clone(spec.name),
                 (clone(spec.listen), clone(spec.stream_listen)),
             )
-            if let Some(edge) = view spec.affinity && affinity_is_hard(edge.kind) {
-                map.insert(mut anchors, clone(spec.name), clone(edge.anchor))
-            }
         }
     }
     let mut tenants: Map[String, u64] = map.new()
     for root in roots {
         let (_, subject, spec, create) = deployment_intent(root)?
-        check_endpoints(
-            app,
-            movable,
-            nodes,
-            providers,
-            anchors,
-            spec.name,
-            spec.name,
-            spec.endpoint_args,
-        )?
+        check_endpoints(providers, spec.name, spec.endpoint_args)?
         for c in spec.classes {
-            check_endpoints(
-                app,
-                movable,
-                nodes,
-                providers,
-                anchors,
-                spec.name,
-                c.param,
-                c.endpoint_args,
-            )?
+            check_endpoints(providers, c.param, c.endpoint_args)?
         }
         if !create || option.is_some(group_row(h, subject.name) ?=> |e| DeploymentStore(take e)) {
             continue
@@ -818,7 +747,6 @@ fn deployment_new_member(
     subject: operator.Precondition,
     spec: operator.Registration,
     create: bool,
-    earlier: Map[String, ()],
     installation: Option[InstallState],
 ) -> Result[DeploymentMemberRow, DeploymentError] waits {
     let saved = operator.decode_ask(root.begin) ?=> |_| DeploymentInvalid("invalid root intent")
@@ -871,19 +799,7 @@ fn deployment_new_member(
             if !create {
                 return Error(DeploymentConflict("unknown member \(subject.name)"))
             }
-            // An earlier member of this very revision may not have registered yet.
-            // Registration always checks the real anchor before creating the group.
-            let check = if let Some(
-                edge,
-            ) = view spec
-                .affinity && edge.kind == RequireSameHost
-                && edge.anchor != spec.name
-                && map.contains(earlier, edge.anchor) {
-                registration_limits(h, spec)
-            } else {
-                registration_policy_refusal(h, spec)
-            }
-            if let Some((kind, take why)) = take check {
+            if let Some((kind, take why)) = registration_policy_refusal(h, spec) {
                 return Error(DeploymentRegistration(kind, take why))
             }
             DeploymentTarget(selection: None, recipe: list.new(), assets: None, generation: None)
@@ -1359,7 +1275,6 @@ fn deployment_record(
                 subject,
                 spec,
                 create,
-                names,
                 installation,
             )?,
         }
@@ -1386,7 +1301,7 @@ fn deployment_record(
     }
     let early = install_early(h, revision, roots)?
     let leaving = transfer_holders(early)
-    deployment_validate_new(h, plan.name, plan.roots, leaving)?
+    deployment_validate_new(h, plan.roots, leaving)?
     let made = {
         let t = view h.t
         store.run(
@@ -2016,6 +1931,7 @@ fn deployment_status(h: Host, digest: Bytes) -> Result[operator.Answer, Deployme
                 blocked: take blocked,
                 job: clone(member.job_result),
                 dispatch_failure: clone(member.dispatch_failure),
+                node: member_node(h, id, member.name) ?=> |e| DeploymentStore(take e),
             ),
         )
     }

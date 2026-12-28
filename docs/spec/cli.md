@@ -947,7 +947,8 @@ allowed template.
 For a manual placement of a Fleet root held at `registration`, run
 `hirsel fleet review --group NAME --registration OP --place P --node N` and keep its
 `request_id`. Choose a free place number: the review refuses one that any host already
-serves, because an approved registration cannot be reviewed again. Approve the checked registration with `hirsel op decide OP --approve DIGEST`
+serves, because an approved registration cannot be reviewed again. The review also refuses a
+node other than the one that the App's other members live on. Approve the checked registration with `hirsel op decide OP --approve DIGEST`
 without `--revision`. This admission returns when the group needs its seat. Send it with
 `hirsel fleet place --request-id ID`, then use `hirsel op get OP --wait` to follow the
 installation. The catalog refuses approval until the review covers the registration.
@@ -1086,9 +1087,11 @@ hirsel deploy notes.hpkg --as personal --request-id 00112233445566778899aabbccdd
 This command plans, submits, approves and waits for the App to serve. The selected
 operator credential authorizes the deployment. There is no terminal question. The
 host checks the actual grants, dependencies and placement before activation. For a
-new Fleet root the default destination is the controller node. Use `--node N` to
-choose another member, and `--place P` to assign a specific number to a single
-root. Otherwise the number follows from the request.
+new Fleet App the default destination is the controller node. Use `--node N` to
+choose another node, and `--place P` to assign a specific number to a single
+root. Otherwise the number follows from the request. All members of an App live on
+one node: a new member of a deployed App goes there by default, and `--node` with
+another node is refused before anything changes.
 
 Set `host.operator.require_approval=1` on the host that controls deployments to
 hold a deployment for an explicit decision. The default is 0. A held plan exits

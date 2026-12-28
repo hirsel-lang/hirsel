@@ -26,6 +26,7 @@ fn affinity_room_compatible(
 // so a move of either endpoint sees cold dependents without scanning `fleet.places`.
 fn charge_affinity(mut c: Control, row: PlaceRow, up: bool) {
     charge_birth(mut c, row, up)
+    charge_app(mut c, row, up)
     let Some(edge) = view row.affinity else {
         return
     }
@@ -83,6 +84,65 @@ fn charge_birth(mut c: Control, row: PlaceRow, up: bool) {
     if map.len(births) > 0u64 {
         map.insert(mut c.births, generation, take births)
     }
+}
+
+/// Keeps the live members of each App, so that one member finds the others by lookup.
+fn charge_app(mut c: Control, row: PlaceRow, up: bool) {
+    let Some(app) = view row.app else {
+        return
+    }
+    let mut members = match map.remove(mut c.apps, app) {
+        Some(take held) => take held,
+        None => map.new(),
+    }
+    if up {
+        map.insert(mut members, row.kernel.place_id, ())
+    } else {
+        let _ = map.remove(mut members, row.kernel.place_id)
+    }
+    if map.len(members) > 0u64 {
+        map.insert(mut c.apps, clone(app), take members)
+    }
+}
+
+/// The other live members of an App.
+fn app_siblings(
+    c: Control,
+    db: store.Db,
+    app: Option[String],
+    place: u64,
+) -> Result[List[PlaceRow], MoveError] waits {
+    let mut found: List[PlaceRow] = list.new()
+    let Some(name) = view app else {
+        return Ok(take found)
+    }
+    let Some(members) = map.get(c.apps, name) else {
+        return Ok(take found)
+    }
+    for (member, _) in members {
+        if member != place {
+            if let Some(take row) = live_place_row(c, db, member)? {
+                list.push(mut found, take row)
+            }
+        }
+    }
+    Ok(take found)
+}
+
+/// The Places of a whole App: each member and the Places it created.
+fn app_family(c: Control, db: store.Db, row: PlaceRow) -> Result[List[u64], MoveError] waits {
+    let place = row.kernel.place_id
+    let mut family = app_births(c, db, place)?
+    list.push(mut family, place)
+    for sibling in app_siblings(c, db, row.app, place)? {
+        let member = sibling.kernel.place_id
+        for birth in app_births(c, db, member)? {
+            list.push(mut family, birth)
+        }
+        list.push(mut family, member)
+    }
+    std.list.sort_ordered(mut family)
+    Ok(take family)
 }
 
 /// The App that a created Place belongs to, while that App is live. The two always share a host.
@@ -186,12 +246,24 @@ fn preferred_anchor_node(
 fn resolve_new_placement_affinity(
     c: Control,
     db: store.Db,
-    place: u64,
-    room: runner.ResolvedRoom,
-    affinity: Option[platform.operator.PlaceAffinity],
+    command: platform.operator.Placement,
 ) -> Result[(Option[u64], Option[u64]), MoveError] waits {
-    let Some(edge) = affinity else {
-        return Ok((None, None))
+    let place = command.place
+    let room = view command.room
+    let mut home: Option[u64] = None
+    for sibling in app_siblings(c, db, command.app, place)? {
+        if list.len(sibling.kernel.open_permits) != 0u64 {
+            return Error(Busy)
+        }
+        home = Some(sibling.kernel.incumbent_node)
+    }
+    if let (Some(app), Some(node), Some(nodes)) = (view command.app, home, view command.allowed) {
+        if !std.list.contains(nodes, node) {
+            return Error(AppElsewhere(clone(app), node))
+        }
+    }
+    let Some(edge) = view command.affinity else {
+        return Ok((None, home))
     }
     if edge.anchor == 0u64 || edge.anchor == place {
         return Error(AffinityIncompatible)
@@ -204,8 +276,8 @@ fn resolve_new_placement_affinity(
     let anchor_row = live_place_row(c, db, edge.anchor)?
     if !is_hard_affinity(edge.kind) {
         return match anchor_row {
-            Some(a) => Ok((Some(a.kernel.incumbent_node), None)),
-            None => Ok((None, None)),
+            Some(a) => Ok((Some(a.kernel.incumbent_node), home)),
+            None => Ok((None, home)),
         }
     }
     let Some(a) = anchor_row else {
@@ -217,7 +289,11 @@ fn resolve_new_placement_affinity(
     if list.len(a.kernel.open_permits) != 0u64 {
         return Error(Busy)
     }
-    Ok((None, Some(a.kernel.incumbent_node)))
+    let node = a.kernel.incumbent_node
+    if option.unwrap_or(home, node) != node {
+        return Error(AffinitySplit)
+    }
+    Ok((None, Some(node)))
 }
 
 fn partner_at_target(partner: PlaceRow, target: u64) -> bool {
@@ -256,6 +332,12 @@ fn check_move_affinity(
             if !partner_at_target(birth_row, target) {
                 return Error(AffinitySplit)
             }
+        }
+    }
+    for sibling in app_siblings(c, db, row.app, place)? {
+        if !map.contains(co_moving, sibling.kernel.place_id)
+            && !partner_at_target(sibling, target) {
+            return Error(AffinitySplit)
         }
     }
     if let Some(edge) = view row.affinity {
@@ -326,15 +408,17 @@ fn resolve_move_affinity(
             if !affinity_room_compatible(edge.kind, clone(row.room), clone(anchor_row.room)) {
                 return Error(AffinityIncompatible)
             }
-            let anchor_node = anchor_row.kernel.incumbent_node
-            if anchor_node == row.kernel.incumbent_node
-                && list.len(anchor_row.kernel.open_permits) == 0u64 {
-                return Error(AffinitySplit)
-            }
-            if list.len(anchor_row.kernel.open_permits) != 0u64 {
-                required = Some(anchor_row.kernel.open_permits[0].target_node)
-            } else {
-                required = Some(anchor_node)
+            if !std.list.contains(co_moving, edge.anchor) {
+                let anchor_node = anchor_row.kernel.incumbent_node
+                if anchor_node == row.kernel.incumbent_node
+                    && list.len(anchor_row.kernel.open_permits) == 0u64 {
+                    return Error(AffinitySplit)
+                }
+                if list.len(anchor_row.kernel.open_permits) != 0u64 {
+                    required = Some(anchor_row.kernel.open_permits[0].target_node)
+                } else {
+                    required = Some(anchor_node)
+                }
             }
         } else if let Some(anchor_row) = live_place_row(c, db, edge.anchor)? {
             preferred = Some(anchor_row.kernel.incumbent_node)
@@ -426,8 +510,8 @@ fn join_unit(
     Ok(())
 }
 
-/// Every live Place that has to move together with `seed`: partners by hard affinity, and an App
-/// with the Places it created.
+/// Every live Place that has to move together with `seed`: partners by hard affinity, the members
+/// of an App, and the Places they created.
 pub fn hard_unit_places(c: Control, db: store.Db, seed: u64) -> Result[List[u64], MoveError] waits {
     let mut unit: List[u64] = list.new()
     let mut seen: Map[u64, ()] = map.new()
@@ -448,6 +532,9 @@ pub fn hard_unit_places(c: Control, db: store.Db, seed: u64) -> Result[List[u64]
             if let Some(app) = birth_app(c, db, row)? {
                 join_unit(c, db, mut unit, mut seen, app.kernel.place_id)?
             }
+            for sibling in app_siblings(c, db, row.app, cur)? {
+                join_unit(c, db, mut unit, mut seen, sibling.kernel.place_id)?
+            }
         }
         for birth in app_births(c, db, cur)? {
             join_unit(c, db, mut unit, mut seen, birth)?
@@ -455,22 +542,6 @@ pub fn hard_unit_places(c: Control, db: store.Db, seed: u64) -> Result[List[u64]
     }
     std.list.sort_ordered(mut unit)
     Ok(take unit)
-}
-
-// A manual affinity still vetoes a request for only one Place. A member of an App
-// connected by endpoint arguments instead names the App's whole placement unit.
-fn endpoint_unit(
-    c: Control,
-    db: store.Db,
-    seed: u64,
-) -> Result[Option[List[u64]], MoveError] waits {
-    let unit = hard_unit_places(c, db, seed)?
-    for member in unit {
-        if let Some(row) = live_place_row(c, db, member)? && row.endpoint_owns_affinity {
-            return Ok(Some(clone(unit)))
-        }
-    }
-    Ok(None)
 }
 
 /// A refusal of the App also rules out sending a birth to that host. Keep the primary

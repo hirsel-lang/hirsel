@@ -53,7 +53,6 @@ type ReleaseMember {
     withheld: List[(u32, String)],
     args: List[String],
     endpoint_args: Option[List[platform.operator.EndpointArgument]],
-    affinity: Option[platform.operator.GroupAffinity],
     record_retention_s: Option[u64],
     pitr_days: Option[u32],
     fronts: List[platform.operator.Front],
@@ -747,7 +746,6 @@ fn release_member(x: std.json.Json, take packages: List[Bytes]) -> Result[Releas
         withheld: take withheld,
         args: take args,
         endpoint_args: parse_endpoint_args(x)?,
-        affinity: None,
         record_retention_s,
         pitr_days,
         fronts: take fronts,
@@ -904,59 +902,6 @@ fn release_installation(x: std.json.Json) -> Result[ReleaseInstallation, String]
     ))
 }
 
-// Use a star for each connected component, never an affinity cycle. The first
-// member is the anchor and can register before the other providers exist.
-fn join_endpoints(
-    mut components: List[u64],
-    index: Map[String, u64],
-    owner: u64,
-    args: Option[List[platform.operator.EndpointArgument]],
-) {
-    let Some(refs) = view args else {
-        return
-    }
-    for a in refs {
-        let Some(peer) = map.get(index, a.provider) else {
-            continue
-        }
-        if !platform.operator.local_endpoint(a) || components[owner] == components[peer] {
-            continue
-        }
-        let first = order.min(components[owner], components[peer])
-        let last = order.max(components[owner], components[peer])
-        for j in 0u64 .. list.len(components) {
-            if components[j] == last {
-                components[j] = first
-            }
-        }
-    }
-}
-
-fn endpoint_affinities(mut members: List[ReleaseMember]) {
-    let mut index: Map[String, u64] = map.new()
-    let mut components: List[u64] = []
-    for i in 0u64 .. list.len(members) {
-        map.insert(mut index, clone(members[i].name), i)
-        list.push(mut components, i)
-    }
-    for i in 0u64 .. list.len(members) {
-        join_endpoints(mut components, index, i, members[i].endpoint_args)
-        for c in members[i].classes {
-            join_endpoints(mut components, index, i, c.endpoint_args)
-        }
-    }
-    for i in 0u64 .. list.len(members) {
-        if components[i] != i {
-            let anchor = clone(members[components[i]].name)
-            members[i]
-                .affinity = Some(platform.operator.GroupAffinity(
-                kind: RequireSameHost,
-                anchor: take anchor,
-            ))
-        }
-    }
-}
-
 fn read_release(raw: Bytes) -> Result[Release, String] {
     let invalid = "invalid release input"
     let mut at = 0u64
@@ -1041,7 +986,6 @@ fn read_release(raw: Bytes) -> Result[Release, String] {
             None => None,
             Some(row) => Some(release_installation(row)?),
         }
-        endpoint_affinities(mut members)
         Ok(Release(
             request: None,
             node: None,
@@ -1434,7 +1378,7 @@ fn release_registration(
         desired: string.into_bytes(take desired),
         assets: release_assets(member, asset_digests),
         pitr_days: member.pitr_days,
-        affinity: clone(member.affinity),
+        affinity: None,
         net_allowances: clone(member.net_allowances),
         core_allowances: clone(member.core_allowances),
         stream_listen: clone(member.stream_listen),
@@ -3006,11 +2950,49 @@ fn unchanged_output(
     (take out, status)
 }
 
+/// The host that the App of this revision lives on. An App without a placed member has none.
+fn app_home(
+    client: platform.operator.OperatorClient,
+    revision: platform.operator.RevisionName,
+    until: Until,
+) -> Result[Option[u64], PublishRefusal] waits {
+    let status = platform.operator.revision_status(client, revision, until)
+    if let Error(Refusal(UnknownRequestClass, _)) = view status {
+        return Ok(None)
+    }
+    let found = status ?=> |e| client_refusal(e)
+    for member in found.members {
+        if let Some(node) = member.node {
+            return Ok(Some(node))
+        }
+    }
+    Ok(None)
+}
+
+/// Refuses `--node` for another host than the App's before the deploy changes anything.
+fn check_app_home(
+    client: platform.operator.OperatorClient,
+    plan: platform.operator.DeploymentPlan,
+    node: u64,
+    until: Until,
+) -> Result[(), PublishRefusal] waits {
+    let home = app_home(client, CurrentRevision(clone(plan.name)), until)?
+    if let Some(there) = home && there != node {
+        let app = match view plan.installation {
+            Some(installed) => clone(installed.alias),
+            None => clone(plan.name),
+        }
+        return Error((1, platform.operator.app_elsewhere_words(app, there)))
+    }
+    Ok(())
+}
+
 // Bind the seat to the member request. A retry of the same review is idempotent.
 fn review_registration(
     client: platform.operator.OperatorClient,
     catalog: platform.operator.CatalogStore,
     release: Release,
+    revision: Bytes,
     request: Bytes,
     held: platform.operator.RegistrationHold,
     patience: platform.operator.Patience,
@@ -3026,7 +3008,10 @@ fn review_registration(
     let Some(local) = host.enrolled else {
         return Error((1, "the host has no Fleet node"))
     }
-    let node = option.unwrap_or(release.node, local)
+    let node = match release.node {
+        Some(asked) => asked,
+        None => option.unwrap_or(app_home(client, RevisionDigest(clone(revision)), until)?, local),
+    }
     let mut tag = b"hirsel.deploy.seat.v1"
     list.append(mut tag, request)
     let hash = std.sha256.hash(tag)
@@ -3169,6 +3154,9 @@ fn deploy_release(
     send: scoped fn(platform.operator.Ask) -> Option[platform.operator.Answer] waits,
     patience: platform.operator.Patience,
 ) -> Result[(String, u8), PublishRefusal] waits {
+    if let Some(node) = release.node {
+        check_app_home(client, plan, node, platform.operator.wait_end(patience))?
+    }
     let revision_hex = std.hex.encode(platform.operator.revision_digest(catalog, plan))
     let object = scoped fn(wanted: platform.launcher.Wanted) -> Option[Bytes] waits {
         release_object(release, wanted)
@@ -3218,7 +3206,15 @@ fn deploy_release(
                     let request = option.unwrap(member_request(plan, last.name))
                     if given == Deploy {
                         if let RegistrationStage(held) = view facts.stage {
-                            review_registration(client, catalog, release, request, held, patience)?
+                            review_registration(
+                                client,
+                                catalog,
+                                release,
+                                revision,
+                                request,
+                                held,
+                                patience,
+                            )?
                         }
                     }
                     settled = settle_member(revision, last.name, request, given, send)
