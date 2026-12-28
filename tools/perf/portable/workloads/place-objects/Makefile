@@ -16,22 +16,22 @@ SOURCE := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
 export HIRSEL BUILD SOURCE
 export HIRSEL_MAX_JOBS := 8
 
-.PHONY: prepare recipes deploy driver stage small full inside
+.PHONY: prepare recipes recipe-hub recipe-object deploy driver stage small full inside
 prepare:
 	@umask 077
 	mkdir -p "$(BUILD)/src"
 	cp -R "$(SOURCE)"{hub,object,contract,driver,app.hirsel,hirsel.hdata} "$(BUILD)/src/"
 	cd "$(BUILD)/src"
 	"$(HIRSEL)" lock . --offline
-	$(MAKE) -sf "$(SOURCE)Makefile" -j2 deploy driver
+	$(MAKE) -sf "$(SOURCE)Makefile" -j3 deploy driver
 
 deploy: recipes
 	$(MAKE) -sf "$(SOURCE)Makefile" stage
 
-recipes:
-	@for pkg in hub object; do
-	    "$(HIRSEL)" build "$$pkg" --frozen --release --emit recipe --code-store code >"$(BUILD)/$$pkg.hash"
-	done
+recipes: recipe-hub recipe-object
+
+recipe-hub recipe-object: recipe-%:
+	@"$(HIRSEL)" build "$*" --frozen --release --emit recipe --code-store code >"$(BUILD)/$*.hash"
 
 driver:
 	@"$(HIRSEL)" build driver --release --frozen --grant Args --grant Tasks --grant Clock --grant Random \

@@ -29,18 +29,20 @@ respectively and another two keys of 1 MiB.
 
 The crash-retry case kills the selected Place while its first write is in
 flight, reconnects with the same request identity and checks the durable
-answer table prevented a second mutation. The alarms case schedules durable
+answer table prevented a second mutation. The App keeps that table itself: a
+session on a published origin does not take the Runner's recovered stream calls. The alarms case schedules durable
 trigger entries, restarts the isolated host before they are due, and checks
 the Store transition is stable across repeated reads. It reports the largest
 observed lateness in milliseconds. Burst-wake evicts a cohort and sends its
 first calls together. Every answer is checked against the stored counter and
-payload digest. Its receipt includes refusal counts and the largest running
-cohort.
+payload digest.
 
 All times are nanoseconds. The case totals split the caller's elapsed time
 between obtaining the route, opening the session and completing the transaction.
 The last interval includes Wire transfer and decoding. The driver reports
-nearest-rank percentiles. A missing admission, incorrect answer or more than
+nearest-rank percentiles. Each case also has `wall_ns`, from its first planned
+call to its last answer, so objects per second are `acknowledged` over it. A
+failed row still prints its cases. A missing admission, incorrect answer or more than
 1% incomplete or over five seconds in a case fails the row. The top-level
 create and wake percentiles describe the 1 KiB case.
 
