@@ -410,7 +410,7 @@ fn win_task_functions(mut functions: List[Win64DirectFunction]) -> Result[(), St
 // Fiber records begin with the IR context (STEP_WORD lives at +16). Suspended
 // fibers keep their wait arguments on their own stacks or in these records.
 // Only the running fiber is absent from the FIFO, except during dispatch.
-const TASK_REC_BYTES: u64 = 192
+const TASK_REC_BYTES: u64 = 208
 
 const T_FIBER: i64 = 0
 
@@ -472,6 +472,16 @@ const T_CLOCK: i64 = 168
 const T_UNIT_NEXT: i64 = 176
 
 const T_UNIT_LINK: i64 = 184
+
+// The step word holds the steps that a task may take before the runtime acts: what its turn or
+// its step bound has left, whichever is less (MEM-30). These are what each has beyond the word.
+const T_TURN_REST: i64 = 192
+
+const T_BOUND_REST: i64 = 200
+
+const TURN_STEPS: u64 = 65536
+
+const NO_STEP_BOUND: u64 = 0x4000000000000000
 
 const T_READY: i32 = 0
 
@@ -1050,7 +1060,7 @@ fn win_task_spawn() -> Result[Win64DirectFunction, String] {
     net_branch_zero(mut a, machine.RAX, CC_E, refused)
     net_mov(mut a, machine.R12, machine.RAX)
     net_store(mut a, machine.R12, T_BODY, machine.R15)
-    net_store_imm(mut a, machine.R12, T_STEPS, 0x4000000000000000)
+    task_steps_open(mut a, machine.R12)
     net_load(mut a, machine.RAX, machine.R13, 32)
     net_store(mut a, machine.R12, T_SIZE, machine.RAX)
     net_load(mut a, machine.RAX, machine.R13, 56)
@@ -1798,14 +1808,81 @@ fn win_task_isolate_end(caught: bool) -> Result[Win64DirectFunction, String] {
     net_finish(take a, "task_isolate_end")
 }
 
+fn net_add_mem(mut a: NetCode, dst: u8, base: u8, offset: i64) {
+    ir.push(mut a.code, win64_rex(true, dst, 0, base))
+    ir.push(mut a.code, 0x03u8)
+    emit_modrm_mem(mut a.code, dst, base, offset)
+}
+
+fn task_bound_left(mut a: NetCode, dst: u8, fiber: u8) {
+    net_load(mut a, dst, fiber, T_STEPS)
+    net_add_mem(mut a, dst, fiber, T_BOUND_REST)
+}
+
+// Stores the `left` steps of a bound and the `turn` steps of a turn, and spends both registers.
+fn task_steps_store(mut a: NetCode, fiber: u8, left: u8, turn: u8) {
+    let bounded = net_label(mut a)
+    let done = net_label(mut a)
+    net_branch_rr(mut a, left, turn, CC_BE, bounded)
+    net_store(mut a, fiber, T_STEPS, turn)
+    net_op(mut a, OP_SUB, left, turn)
+    net_store(mut a, fiber, T_BOUND_REST, left)
+    net_imm(mut a, turn, 0)
+    net_store(mut a, fiber, T_TURN_REST, turn)
+    net_jump(mut a, done)
+    net_place(mut a, bounded)
+    net_store(mut a, fiber, T_STEPS, left)
+    net_op(mut a, OP_SUB, turn, left)
+    net_store(mut a, fiber, T_TURN_REST, turn)
+    net_imm(mut a, left, 0)
+    net_store(mut a, fiber, T_BOUND_REST, left)
+    net_place(mut a, done)
+}
+
+// Changes the bound that a task runs under. Its turn goes on.
+fn task_bound_set(mut a: NetCode, fiber: u8, left: u8, scratch: u8) {
+    net_load(mut a, scratch, fiber, T_STEPS)
+    net_add_mem(mut a, scratch, fiber, T_TURN_REST)
+    task_steps_store(mut a, fiber, left, scratch)
+}
+
+fn task_steps_open(mut a: NetCode, fiber: u8) {
+    net_store_imm(mut a, fiber, T_STEPS, TURN_STEPS)
+    net_store_imm(mut a, fiber, T_BOUND_REST, NO_STEP_BOUND)
+}
+
+// Takes RAX steps, with a turn point at each end of a turn that they reach.
 fn task_pay(mut a: NetCode) {
+    let slow = net_label(mut a)
     let exhausted = net_label(mut a)
     let paid = net_label(mut a)
     task_current(mut a, machine.R10)
     net_load(mut a, machine.R11, machine.R10, T_STEPS)
-    net_branch_rr(mut a, machine.R11, machine.RAX, CC_B, exhausted)
+    net_branch_rr(mut a, machine.R11, machine.RAX, CC_BE, slow)
     net_op(mut a, OP_SUB, machine.R11, machine.RAX)
     net_store(mut a, machine.R10, T_STEPS, machine.R11)
+    net_jump(mut a, paid)
+    net_place(mut a, slow)
+    net_load(mut a, machine.RDX, machine.R10, T_STEPS)
+    net_add_mem(mut a, machine.RDX, machine.R10, T_TURN_REST)
+    net_add_mem(mut a, machine.R11, machine.R10, T_BOUND_REST)
+    net_branch_rr(mut a, machine.R11, machine.RAX, CC_B, exhausted)
+    net_op(mut a, OP_SUB, machine.R11, machine.RAX)
+    net_mov(mut a, machine.RBX, machine.RAX)
+    let last = net_label(mut a)
+    let turn = net_here(mut a)
+    net_branch_rr(mut a, machine.RBX, machine.RDX, CC_B, last)
+    net_op(mut a, OP_SUB, machine.RBX, machine.RDX)
+    net_imm(mut a, machine.RDX, TURN_STEPS)
+    task_steps_store(mut a, machine.R10, machine.R11, machine.RDX)
+    net_call(mut a, FN_TASK_DIRECT_YIELD)
+    task_current(mut a, machine.R10)
+    task_bound_left(mut a, machine.R11, machine.R10)
+    net_imm(mut a, machine.RDX, TURN_STEPS)
+    net_jump(mut a, turn)
+    net_place(mut a, last)
+    net_op(mut a, OP_SUB, machine.RDX, machine.RBX)
+    task_steps_store(mut a, machine.R10, machine.R11, machine.RDX)
     net_jump(mut a, paid)
     net_place(mut a, exhausted)
     net_load(mut a, machine.R8, machine.R10, T_ACCOUNT)
@@ -1822,15 +1899,14 @@ fn task_pay(mut a: NetCode) {
 }
 
 fn win_task_tick() -> Result[Win64DirectFunction, String] {
-    let mut a = net_begin([], 0, 4)?
+    let mut a = net_begin([machine.RBX], 0, 4)?
     net_imm(mut a, machine.RAX, 1)
     task_pay(mut a)
-    net_call(mut a, FN_TASK_DIRECT_YIELD)
     net_finish(take a, "task_tick")
 }
 
 fn win_task_work_steps() -> Result[Win64DirectFunction, String] {
-    let mut a = net_begin([], 0, 4)?
+    let mut a = net_begin([machine.RBX], 0, 4)?
     let weight = net_label(mut a)
     let fits = net_label(mut a)
     net_mov(mut a, machine.RAX, machine.RCX)
@@ -1856,11 +1932,11 @@ fn task_step_sync(mut a: NetCode, fiber: u8, save: bool) {
     net_load(mut a, machine.R10, fiber, T_ACCOUNT)
     net_branch_zero(mut a, machine.R10, CC_E, done)
     if save {
-        net_load(mut a, machine.R11, fiber, T_STEPS)
+        task_bound_left(mut a, machine.R11, fiber)
         net_store(mut a, machine.R10, 8, machine.R11)
     } else {
         net_load(mut a, machine.R11, machine.R10, 8)
-        net_store(mut a, fiber, T_STEPS, machine.R11)
+        task_bound_set(mut a, fiber, machine.R11, machine.R10)
     }
     net_place(mut a, done)
 }
@@ -1907,7 +1983,7 @@ fn win_task_step_enter(clamped: bool) -> Result[Win64DirectFunction, String] {
     net_load(mut a, machine.R14, machine.R12, T_ACCOUNT)
     net_mov(mut a, machine.R13, machine.RDX)
     net_branch_zero(mut a, machine.R14, CC_E, admitted)
-    net_load(mut a, machine.R11, machine.R12, T_STEPS)
+    task_bound_left(mut a, machine.R11, machine.R12)
     if clamped {
         net_at_most(mut a, machine.R13, machine.R11)
     } else {
@@ -1920,7 +1996,7 @@ fn win_task_step_enter(clamped: bool) -> Result[Win64DirectFunction, String] {
     net_branch_zero(mut a, machine.RAX, CC_E, done)
     let root = net_label(mut a)
     net_branch_zero(mut a, machine.R14, CC_E, root)
-    net_load(mut a, machine.R11, machine.R12, T_STEPS)
+    task_bound_left(mut a, machine.R11, machine.R12)
     net_op(mut a, OP_SUB, machine.R11, machine.R13)
     net_store(mut a, machine.R14, 8, machine.R11)
     net_place(mut a, root)
@@ -1935,7 +2011,8 @@ fn win_task_step_enter(clamped: bool) -> Result[Win64DirectFunction, String] {
     emit_add_imm32(mut a.code, machine.R11, 1)
     net_store(mut a, machine.RAX, 32, machine.R11)
     net_store(mut a, machine.R12, T_ACCOUNT, machine.RAX)
-    net_store(mut a, machine.R12, T_STEPS, machine.R13)
+    net_mov(mut a, machine.R11, machine.R13)
+    task_bound_set(mut a, machine.R12, machine.R11, machine.R10)
     if clamped {
         net_mov(mut a, machine.RAX, machine.R13)
     } else {
@@ -1952,7 +2029,7 @@ fn win_task_step_remaining() -> Result[Win64DirectFunction, String] {
     net_imm(mut a, machine.RAX, 0xffffffffffffffff)
     net_load(mut a, machine.R11, machine.R10, T_ACCOUNT)
     net_branch_zero(mut a, machine.R11, CC_E, done)
-    net_load(mut a, machine.RAX, machine.R10, T_STEPS)
+    task_bound_left(mut a, machine.RAX, machine.R10)
     net_place(mut a, done)
     net_finish(take a, "task_step_remaining")
 }
@@ -1989,7 +2066,8 @@ fn win_task_step_leave(caught: bool) -> Result[Win64DirectFunction, String] {
     task_step_retain(mut a, machine.R10)
     net_store(mut a, machine.R12, T_ACCOUNT, machine.R10)
     net_call(mut a, FN_TASK_STEP_RELEASE)
-    net_store_imm(mut a, machine.R12, T_STEPS, 0x4000000000000000)
+    net_imm(mut a, machine.R11, NO_STEP_BOUND)
+    task_bound_set(mut a, machine.R12, machine.R11, machine.R10)
     task_step_sync(mut a, machine.R12, false)
     if caught {
         net_mov(mut a, machine.RAX, machine.R13)
@@ -2993,7 +3071,7 @@ fn win_unit_spawn() -> Result[Win64DirectFunction, String] {
     net_call(mut a, FN_TASK_PAYER)
     net_branch_zero(mut a, machine.RAX, CC_E, release)
     net_store(mut a, machine.RSI, T_PAYER, machine.RAX)
-    net_store_imm(mut a, machine.RSI, T_STEPS, 0x4000000000000000)
+    task_steps_open(mut a, machine.RSI)
     task_current(mut a, machine.RBX)
     net_load(mut a, machine.RAX, machine.RBX, T_ACCOUNT)
     let pack = net_label(mut a)
@@ -3026,12 +3104,13 @@ fn win_unit_spawn() -> Result[Win64DirectFunction, String] {
     net_store(mut a, machine.RDI, 0, machine.R10)
     net_load(mut a, machine.RAX, machine.R10, 32)
     net_store(mut a, machine.RDI, 32, machine.RAX)
-    net_load(mut a, machine.RAX, machine.RBX, T_STEPS)
+    task_bound_left(mut a, machine.RAX, machine.RBX)
     net_mov(mut a, machine.R11, machine.RAX)
     emit_shr_imm8(mut a.code, machine.RAX, 1)
     net_op(mut a, OP_SUB, machine.R11, machine.RAX)
-    net_store(mut a, machine.RBX, T_STEPS, machine.R11)
-    net_store(mut a, machine.RSI, T_STEPS, machine.RAX)
+    task_bound_set(mut a, machine.RBX, machine.R11, machine.R10)
+    net_mov(mut a, machine.R11, machine.RAX)
+    task_bound_set(mut a, machine.RSI, machine.R11, machine.R10)
     net_store(mut a, machine.RDI, 8, machine.RAX)
     net_store(mut a, machine.RDI, 16, machine.RAX)
     net_store_imm(mut a, machine.RDI, 24, 1)

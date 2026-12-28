@@ -2000,7 +2000,7 @@ static WIN void task_finish(unsigned status) {
                checks, switches, waits, peeks, retired, issued, deleted, fibers);
         exit(0);
     }
-    CHECK(fibers == 14 && deleted == fibers);
+    CHECK(fibers == 20 && deleted == fibers);
     CHECK(live_blocks + 2 == startup_blocks);
     CHECK(sleeps == 7 && ticks == 126000001);
     printf("Win64 Tasks: %u checks, %u switches, %u sleeps, %u/%u fibers deleted\n",
