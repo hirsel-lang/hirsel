@@ -149,8 +149,6 @@ The command refuses these with a message and gives no report:
   `--coverage`;
 - a `--target` other than the host;
 - a test that takes `Exec` or links foreign code;
-- selected tests of one package that have different grants or root limits in the manifest's
-  `tests.runs`. Run each group on its own.
 
 ## Compare two runs
 

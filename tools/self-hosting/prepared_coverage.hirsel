@@ -260,6 +260,7 @@ fn configure(mut input: check.MemberInput, opts: PlanOptions) -> Result[(), Prep
 fn covered_image(
     launcher: Launcher,
     run: driver.FrozenTests,
+    names: List[String],
     opts: driver.TestOptions,
     mut profile: coverage.Profile,
     mut keys: List[String],
@@ -270,11 +271,11 @@ fn covered_image(
         return Error(Compile("incompatible coverage launch plan"))
     }
     configure(mut input, plan_options(opts))?
-    if list.is_empty(run.names) || (run.cases && !list.is_empty(input.cases.refusals)) {
+    if list.is_empty(names) || (run.cases && !list.is_empty(input.cases.refusals)) {
         return Error(CheckFailed("coverage requires executable tests"))
     }
     let mut m = read_target(naming(launcher, run.sites), input, shell)?
-    let entry = check.prepare_selected_tests(input, mut m, run.names, [])
+    let entry = check.prepare_selected_tests(input, mut m, clone(names), [])
         ?=> |why| CheckFailed(clone(why.1))
     let streams = entry.streams
     worker_grant(streams, opts.native) ?=> |why| CheckFailed(clone(why))
@@ -289,11 +290,13 @@ fn covered_image(
         refuse_live_grants(m, c, [])?
     }
     c.seeded_test = seeded_run(opts)
-    let grants = test_grants(launcher, m, mut c, input, run.directory, run.names[0], opts)?
+    let grants = test_grants(launcher, m, mut c, input, run.directory, names[0], opts)?
     if lower.host_exec(c) || !list.is_empty(input.foreign) {
-        return Error(CheckFailed("coverage requires tests without Exec or foreign code"))
+        return Error(CheckFailed(
+            "coverage requires tests without Exec or foreign code: \(names[0])",
+        ))
     }
-    let rights = sealed_rights(launcher, m, c, input, run.directory, run.location, run.names[0])?
+    let rights = sealed_rights(launcher, m, c, input, run.directory, run.location, names[0])?
     keys = coverage_sites(m, mut c, input.selected, mut profile) ?=> |why| Compile(clone(why))
     let (
         take active,
@@ -336,7 +339,7 @@ fn covered_image(
         audit_err: launcher.err,
         capture: standalone.sha256_bytes(run.capture),
         streams,
-        invocation: Tests(clone(run.names), [], clone(opts)),
+        invocation: Tests(clone(names), [], clone(opts)),
         workspace: sources(launcher),
         tests: shared_space(sources(launcher)),
         argv: [argument(run.member) ?=> prepare_exec],
@@ -353,7 +356,7 @@ fn covered_image(
         places: places_launch(launcher, test_places(m, c)?),
         flight: [],
         sites: take sites,
-        turns: shared_turns(m, c, run.names, grants),
+        turns: shared_turns(m, c, names, grants),
         stage: None,
     ) {
         Ok(take p) => Ok(take p),
@@ -394,81 +397,83 @@ pub fn cover(
     let mut rows: List[evaluator.test_report.TestResult] = []
     let mut state = new_progress(0)
     for run in spec.runs {
-        if !list.is_empty(run.names) {
-            let policy = map.get(run.groups, run.names[0])
-            for name in run.names {
-                if map.get(run.groups, name) != policy {
-                    return Error("coverage requires a single launch policy per member")
+        let batches = prepared_run.test_batches(clone(run.names), run.groups, false)
+        for batch in batches {
+            let mut keys: List[String] = []
+            start_compile(launcher, run.member, run.capture, 1)?
+            let image = covered_image(
+                launcher,
+                clone(run),
+                clone(batch),
+                opts,
+                mut profile,
+                mut keys,
+            )
+            generation_platform.end_compile("test")
+            let mut prepared = match take image {
+                Ok(take p) => take p,
+                Error(CheckFailed(take why)) | Error(Compile(take why)) => return Error(take why),
+                Error(OverLimit(take why)) => return Ok(PastLimit(take why)),
+                Error(
+                    Refused | TestRefused(..) | NoTests(..) | Failed(..),
+                ) => return Error("could not prepare coverage tests"),
+            }
+            let never = scoped fn() -> bool waits {
+                false
+            }
+            let Some(
+                mut results,
+            ) = run_suite_inner(
+                mut prepared,
+                batch,
+                mut state,
+                spec.jobs,
+                spec.timeout_secs,
+                false,
+                never,
+            )
+                ?=> |_| "cannot execute coverage tests" else {
+                return Error("coverage interrupted")
+            }
+            for i in 0u64 .. list.len(results) {
+                if evaluator.test_report.skipped(results[i]) {
+                    continue
                 }
-            }
-        }
-        let mut keys: List[String] = []
-        start_compile(launcher, run.member, run.capture, 1)?
-        let image = covered_image(launcher, run, opts, mut profile, mut keys)
-        generation_platform.end_compile("test")
-        let mut prepared = match take image {
-            Ok(take p) => take p,
-            Error(CheckFailed(take why)) | Error(Compile(take why)) => return Error(take why),
-            Error(OverLimit(take why)) => return Ok(PastLimit(take why)),
-            Error(
-                Refused | TestRefused(..) | NoTests(..) | Failed(..),
-            ) => return Error("could not prepare coverage tests"),
-        }
-        let never = scoped fn() -> bool waits {
-            false
-        }
-        let Some(
-            mut results,
-        ) = run_suite_inner(
-            mut prepared,
-            run.names,
-            mut state,
-            spec.jobs,
-            spec.timeout_secs,
-            false,
-            never,
-        )
-            ?=> |_| "cannot execute coverage tests" else {
-            return Error("coverage interrupted")
-        }
-        for i in 0u64 .. list.len(results) {
-            if evaluator.test_report.skipped(results[i]) {
-                continue
-            }
-            let hits: Option[List[u64]] = if let Executed(run) = view results[i].kind {
-                if let Reached(reach) = view run.coverage {
-                    Some(clone(reach.sites))
+                let hits: Option[List[u64]] = if let Executed(run) = view results[i].kind {
+                    if let Reached(reach) = view run.coverage {
+                        Some(clone(reach.sites))
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
-            } else {
-                None
-            }
-            coverage.record(
-                mut profile,
-                keys,
-                results[i].name,
-                results[i].seed,
-                evaluator.test_report.succeeded(results[i]),
-                clone(hits),
-            )?
-            if let Executed(mut run) = results[i].kind {
-                if let Some(sites) = view hits {
-                    let (functions, arms) = coverage.reached(keys, sites)
-                    run
-                        .coverage = Reached(evaluator.test_report.Reach(
-                        sites: [],
-                        functions,
-                        arms,
-                        only: 0,
-                    ))
-                } else if run.coverage == NoCoverage {
-                    run.coverage = CoverageLost(None)
+                coverage.record(
+                    mut profile,
+                    keys,
+                    results[i].name,
+                    results[i].seed,
+                    evaluator.test_report.succeeded(results[i]),
+                    clone(hits),
+                )?
+                if let Executed(mut run) = results[i].kind {
+                    if let Some(sites) = view hits {
+                        let (functions, arms) = coverage.reached(keys, sites)
+                        run
+                            .coverage = Reached(evaluator.test_report.Reach(
+                            sites: [],
+                            functions,
+                            arms,
+                            only: 0,
+                        ))
+                    } else if run.coverage == NoCoverage {
+                        run.coverage = CoverageLost(None)
+                    }
                 }
             }
-        }
-        for take row in results {
-            list.push(mut rows, take row)
+            for take row in results {
+                list.push(mut rows, take row)
+            }
         }
     }
     let alone = coverage.only(profile)
