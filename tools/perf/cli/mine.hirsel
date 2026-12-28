@@ -798,23 +798,55 @@ fn receipt_digest(r: model.mine.WorkloadReceipt) -> Option[String] {
     }
 }
 
-fn strict_rank_rows(rows: List[MineReceipt]) -> List[model.mine.RankRow] {
+/// Verifies that `model.mine.pair_gate` accepts a matched `(candidate, reference)` pair and
+/// genuinely rejects both a perturbed digest and a cleared digest on `candidate`.
+/// Returns the diagnostic note only when all three checks hold.
+pub fn verify_negative_oracle(
+    candidate: model.mine.WorkloadReceipt,
+    reference: model.mine.WorkloadReceipt,
+) -> Option[String] {
+    if model.mine.pair_gate(candidate, reference) != model.mine.DigestMatched {
+        return None
+    }
+    let mut perturbed = clone(candidate)
+    if let Some(d) = clone(perturbed.output_digest) {
+        perturbed.output_digest = Some("\(d)-perturbed")
+    }
+    if let Some(d) = clone(perturbed.state_digest) {
+        perturbed.state_digest = Some("\(d)-perturbed")
+    }
+    if model.mine.pair_gate(perturbed, reference) != model.mine.DigestMismatch {
+        return None
+    }
+    let mut cleared = clone(candidate)
+    cleared.output_digest = None
+    cleared.state_digest = None
+    if model.mine.pair_gate(cleared, reference) != model.mine.MissingDigest {
+        return None
+    }
+    Some("negative-oracle: perturbation rejection verified")
+}
+
+pub fn strict_rank_rows(rows: List[MineReceipt]) -> List[model.mine.RankRow] {
     let mut out: List[model.mine.RankRow] = list.new()
     for row in rows {
         let mut checked_output = false
         let mut pinned_peer = false
+        let mut negative_oracle = false
         if let (Some(candidate), Some(reference)) = (clone(row.candidate), clone(row.reference)) {
             checked_output = model.mine.pair_gate(candidate, reference) == model.mine.DigestMatched
             pinned_peer = string.trim(reference.peer_name) != ""
                 && reference.peer_name != model.mine.BASE_KIT
-        }
-        let mut negative_oracle = false
-        for diagnostic in row.diagnostics {
-            let text = string.from(string.trim(diagnostic))
-            if string.contains(text, "negative-oracle")
-                || string.contains(text, "negative oracle")
-                || string.contains(text, "perturbation rejection") {
-                negative_oracle = true
+            if checked_output {
+                for diagnostic in row.diagnostics {
+                    let text = string.from(string.trim(diagnostic))
+                    if string.contains(text, "negative-oracle")
+                        || string.contains(text, "negative oracle")
+                        || string.contains(text, "perturbation rejection") {
+                        negative_oracle = option
+                            .is_some(verify_negative_oracle(candidate, reference))
+                    }
+                }
             }
         }
         let consumer_impact = option.is_some(row.candidate)
@@ -827,7 +859,7 @@ fn strict_rank_rows(rows: List[MineReceipt]) -> List[model.mine.RankRow] {
         let mut load_contaminated = false
         if let Some(timing) = row.timing {
             score = timing.median_cycle_ratio
-            hirsel_wins = score <= 1.0
+            hirsel_wins = score > 0.0 && score <= 1.0 && timing.cycles_qualification == Qualified
             crossover = string.contains(timing.reason, "sign-varying")
                 || string.contains(timing.reason, "crossover")
             uncertainty = timing.cycles_qualification != Qualified || timing.relative_mad > 0.0
@@ -2518,7 +2550,15 @@ fn on_box(env: RuntimeEnv, box: String, cmd: String, seconds: u64) -> Result[Str
     exec(env, SSH, ssh_args(box, cmd), "", seconds)
 }
 
-/// The one-minute load of a box, and that load per CPU, both in thousandths.
+/// Instantaneous CPU load probe from `/proc/stat` over 0.5s, formatted as
+/// `<busy_milli_cpus> <nproc>` for `parse_load`. Avoids stale 1-minute `/proc/loadavg`
+/// tails keeping an already-idle box blocked after a prior build finishes.
+pub const INSTANT_LOAD_PROBE: String =
+    #|stat_cpu() { awk '$1 == "cpu" { b = $2 + $3 + $4 + $7 + $8 + $9; print b, b + $5 + $6 }' /proc/stat; }
+    #|n=$(nproc); s1=$(stat_cpu); sleep 0.5; s2=$(stat_cpu)
+    #|echo "$s1 $s2 $n" | awk '{ dt = $4 - $2; db = $3 - $1; busy = (dt > 0 ? db * $5 * 1000 / dt : $5 * 1000); printf "%.0f %d\n", busy, $5 }'
+
+/// Parses `<load_milli_cpus> <nproc>` into `(total_load_milli, per_cpu_load_milli)`.
 pub fn parse_load(raw: String) -> Option[(u64, u64)] {
     let Some((load, cpus)) = string.split_once(string.trim(raw), " ") else {
         return None
@@ -2533,16 +2573,14 @@ pub fn parse_load(raw: String) -> Option[(u64, u64)] {
     }
 }
 
-/// Reads the load of every box once. A box that does not answer is left out.
+/// Reads the instantaneous CPU load of every box once. A box that does not answer is left out.
 fn read_loads(
     env: RuntimeEnv,
     mut machines: Map[String, Machine],
     kit: String,
 ) -> Result[Map[String, u64], Fail] waits {
     let reserved = reserved_now(env) ?=> |why| Unavailable(clone(why))
-    let probe =
-        #|awk -v n="$(nproc)" '{printf "%.0f %d\n",$1*1000,n}' /proc/loadavg
-    let cmd = "\(probe)\nh=\(kit_word(remote_home_path(kit)))\nif test -d \"$h\"; then h=$h/hirsel; fi\ntest -x \"$h\" && h=$(readlink -f \"$h\") && head -1 \"$(dirname \"$h\")/revision\" && echo \"$h\""
+    let cmd = "\(INSTANT_LOAD_PROBE)\nh=\(kit_word(remote_home_path(kit)))\nif test -d \"$h\"; then h=$h/hirsel; fi\ntest -x \"$h\" && h=$(readlink -f \"$h\") && head -1 \"$(dirname \"$h\")/revision\" && echo \"$h\""
     let mut boxes: List[String] = []
     for (box, _) in machines {
         if !list.contains(reserved, box) {
@@ -2551,7 +2589,7 @@ fn read_loads(
     }
     let mut loads: Map[String, u64] = map.new()
     for box in boxes {
-        let Ok(raw) = on_box(env, box, cmd, 5) else {
+        let Ok(raw) = on_box(env, box, cmd, 10) else {
             continue
         }
         let words = split_mine(string.trim(raw), "\n")
@@ -2996,13 +3034,38 @@ fn job_prefix(j: MineJob, f: Fixture) -> String {
     "\(head)\nd=$HOME/.cache/hirsel-scratch/\(j.scratch)\np=$d/inputs\nsrc=$(ls -td -- \"$p\"/\(f.root) | head -1)\nh=\(kit_word(remote_home_path(j.kit)))\na=\(kit_word(remote_home_path(j.base)))\nif test -d \"$h\"; then h=$h/hirsel; fi\nif test -d \"$a\"; then a=$a/hirsel; fi\n"
 }
 
-// `listening` waits for the server on $port, so no request meets a program that is still starting.
-const LISTENING: String =
+/// Exclusive host lock shared by `measure_cmd`, `profile_cmd`, and `portable_run` so classic
+/// profiling never overlaps with another `hirsel prof exec` (mlock `EPERM`) or timed run.
+pub const PROFILE_LOCK: String =
+    #|mkdir -p "$HOME/.cache/hirsel-scratch"
+    #|exec 9>"$HOME/.cache/hirsel-scratch/portable-run.lock"
+    #|flock 9
+
+// `pick_port` skips already-bound ports and `listening` waits for the server on $port while
+// failing fast if the server/profiler process exits early.
+pub const LISTENING: String =
     #|test -p nap || mkfifo nap
     #|exec 8<>nap
+    #|pick_port() {
+    #|  local base="$1" p i
+    #|  for i in {0..63}; do
+    #|    p=$((base + i))
+    #|    if ! (: 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null; then
+    #|      port=$p
+    #|      return 0
+    #|    fi
+    #|  done
+    #|  echo "no free port near $base" >&2
+    #|  return 1
+    #|}
     #|listening() {
+    #|  local pid="${1:-}"
     #|  for _ in {1..500}; do
     #|    if (: 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then return 0; fi
+    #|    if test -n "$pid" && ! kill -0 "$pid" 2>/dev/null; then
+    #|      echo "server/profiler pid $pid exited before listening on port $port" >&2
+    #|      return 1
+    #|    fi
     #|    read -rt 0.02 -u 8 || true
     #|  done
     #|  echo "no server listened on port $port" >&2
@@ -3148,7 +3211,7 @@ fn measure_cmd(j: MineJob, f: Fixture) -> String {
             )
         } else if j.id == "http" {
             string.push(
-                mut s, "port=$((port+1))\n\(perf) sh -c 'echo $$ >\"$0\"; exec \"$@\"' pid \(target) >/dev/null & srv=$!\nlistening\ncurl -fsS --max-time 10 \"http://localhost:$port/plaintext?[1-16]\" >answer\ncurl -fsS --max-time 30 \"http://localhost:$port/plaintext?[1-40000]\" >/dev/null\nkill \"$(cat pid)\"\nwait \"$srv\" || true\n",
+                mut s, "pick_port $((port+1))\n\(perf) sh -c 'echo $$ >\"$0\"; exec \"$@\"' pid \(target) >/dev/null 9>&- & srv=$!\nlistening \"$srv\"\ncurl -fsS --max-time 10 \"http://127.0.0.1:$port/plaintext?[1-16]\" >answer\ncurl -fsS --max-time 30 \"http://127.0.0.1:$port/plaintext?[1-40000]\" >/dev/null\nkill \"$(cat pid)\" 2>/dev/null || true\nwait \"$srv\" || true\n",
             )
         } else {
             string.push(mut s, "\(perf) \(target) >answer\n")
@@ -3522,6 +3585,11 @@ fn timed_receipt(
     } else {
         "digest mismatch"
     }
+    if t.digests_matched {
+        if let Some(note) = verify_negative_oracle(checked.receipt, reference) {
+            list.push(mut r.diagnostics, take note)
+        }
+    }
     if !j.compare && f.peer == "" {
         list.push(
             mut r
@@ -3651,7 +3719,7 @@ fn profile_cmd(j: MineJob, f: Fixture) -> String {
     let pin = join_mine(pin_command(j.cpu, []).argv, " ")
     let retry_timeout = classic_profile_retry_timeout_s(j.budget.limit_s)
     let mut s = job_prefix(j, f)
-    string.push(mut s, "cd \"$d\"\n")
+    string.push(mut s, "\(PROFILE_LOCK)\ncd \"$d\"\n")
     string.push(
         mut s,
         #|if readelf -WS marked/app | grep -q '\.debug_hirsel_remarks'; then
@@ -3680,12 +3748,12 @@ fn profile_cmd(j: MineJob, f: Fixture) -> String {
     }
     if j.id == "http" {
         string.push(
-            mut s, "port=$((41000+$$%8000))\n\(LISTENING)\n\(pin) \"$h\" prof exec ./plain/app --debug marked --source-root \"$src\" --out run.hprof --set host.prof.cpu_hz=$hz -- $port 512 60000 >&2 & profiler=$!\nlistening\nsrv=$(ss -Hltnp \"sport = :$port\" | grep -o 'pid=[0-9]*' | head -1 | cut -d= -f2)\ntest \"$(readlink \"/proc/$srv/exe\")\" = \"$(realpath plain/app)\"\ncurl -fsS --max-time 10 \"http://localhost:$port/plaintext?[1-320000]\" >/dev/null\nkill \"$srv\"\nwait \"$profiler\" || test -s run.hprof\n",
+            mut s, "\(LISTENING)\npick_port $((41000+$$%8000))\n\(pin) \"$h\" prof exec ./plain/app --debug marked --source-root \"$src\" --out run.hprof --set host.prof.cpu_hz=$hz -- $port 512 60000 >&2 9>&- & profiler=$!\nlistening \"$profiler\"\nsrv=$(ss -Hltnp \"sport = :$port\" | grep -o 'pid=[0-9]*' | head -1 | cut -d= -f2)\ntest -n \"$srv\" && test \"$(readlink \"/proc/$srv/exe\")\" = \"$(realpath plain/app)\"\ncurl -fsS --max-time 10 \"http://127.0.0.1:$port/plaintext?[1-320000]\" >/dev/null\nkill \"$srv\" 2>/dev/null || true\nwait \"$profiler\" || test -s run.hprof\n",
         )
         string.push(mut s, prof_extract_script("run.hprof", "costs.json", "top.json"))
         let scaled_reqs = option.unwrap_or(classic_scaled_profile("http", "", 2u64), "640000")
         string.push(
-            mut s, "s1=$(costs_samples costs.json)\nif test \"$s1\" -lt \(CLASSIC_SAMPLE_FLOOR); then\n  rm -f run2.hprof costs2.json top2.json\n  port=$((41000+($$+17)%8000))\n  timeout -k 5 \(retry_timeout) \(pin) \"$h\" prof exec ./plain/app --debug marked --source-root \"$src\" --out run2.hprof --set host.prof.cpu_hz=$hz_hi -- $port 512 60000 >&2 & profiler=$!\n  if listening; then\n    srv=$(ss -Hltnp \"sport = :$port\" | grep -o 'pid=[0-9]*' | head -1 | cut -d= -f2)\n    curl -fsS --max-time 25 \"http://localhost:$port/plaintext?[1-\(scaled_reqs)]\" >/dev/null || true\n    kill \"$srv\" 2>/dev/null || true\n    wait \"$profiler\" || true\n    if test -s run2.hprof; then\n      \(prof_extract_script("run2.hprof", "costs2.json", "top2.json"))\n      s2=$(costs_samples costs2.json)\n      if test \"$s2\" -gt \"$s1\" && top_ranked top2.json; then mv -f costs2.json costs.json && mv -f top2.json top.json; fi\n    fi\n  else\n    kill \"$profiler\" 2>/dev/null || true\n    wait \"$profiler\" || true\n  fi\nfi\n",
+            mut s, "s1=$(costs_samples costs.json)\nif test \"$s1\" -lt \(CLASSIC_SAMPLE_FLOOR); then\n  rm -f run2.hprof costs2.json top2.json\n  pick_port $((41000+($$+17)%8000))\n  timeout -k 5 \(retry_timeout) \(pin) \"$h\" prof exec ./plain/app --debug marked --source-root \"$src\" --out run2.hprof --set host.prof.cpu_hz=$hz_hi -- $port 512 60000 >&2 9>&- & profiler=$!\n  if listening \"$profiler\"; then\n    srv=$(ss -Hltnp \"sport = :$port\" | grep -o 'pid=[0-9]*' | head -1 | cut -d= -f2)\n    curl -fsS --max-time 25 \"http://127.0.0.1:$port/plaintext?[1-\(scaled_reqs)]\" >/dev/null || true\n    if test -n \"$srv\"; then kill \"$srv\" 2>/dev/null || true; fi\n    wait \"$profiler\" || true\n    if test -s run2.hprof; then\n      \(prof_extract_script("run2.hprof", "costs2.json", "top2.json"))\n      s2=$(costs_samples costs2.json)\n      if test \"$s2\" -gt \"$s1\" && top_ranked top2.json; then mv -f costs2.json costs.json && mv -f top2.json top.json; fi\n    fi\n  else\n    kill \"$profiler\" 2>/dev/null || true\n    wait \"$profiler\" || true\n  fi\nfi\n",
         )
     } else {
         string.push(
@@ -4767,6 +4835,11 @@ pub fn portable_receipt(
     let mut r = empty_receipt(w.id, box, now)
     r.case_name = PORTABLE_CASE
     r.status = "measured"
+    if digests_matched {
+        if let Some(note) = verify_negative_oracle(candidate_receipt, reference_receipt) {
+            list.push(mut r.diagnostics, take note)
+        }
+    }
     r.candidate = Some(take candidate_receipt)
     r.reference = Some(take reference_receipt)
     let mut pairs: Map[String, model.mine.PairedEstimate] = map.new()
@@ -4974,7 +5047,7 @@ fn time_classic(
             Error(why) => list.push(mut r.issues, "compile peer: \(why)"),
         }
     } else if marked {
-        match on_box(env, j.box, profile_cmd(j, f), 180) {
+        match on_box(env, j.box, profile_cmd(j, f), order.max(300u64, j.budget.limit_s)) {
             Ok(_) => {
                 r.profile = true
             },
@@ -6037,6 +6110,7 @@ fn sweep(
     let mut transient_retries: Map[String, u64] = map.new()
     let mut starvation_probes = 0u64
     let mut load_wait_probes = 0u64
+    let mut relaxed_dispatch = false
     let mut queue = mine.fanout.row_queue(waiting)
     let mut cooling = ""
     let mut reserved_since: Map[String, u64] = map.new()
@@ -6072,7 +6146,15 @@ fn sweep(
             }
             refresh_waiting(mut queue, planned, fresh, machines, pmu_hosts, awaited, compare)?
         }
-        while let Some(next) = mine.fanout.start_next(mut queue, loads) {
+        loop {
+            let picked = if relaxed_dispatch {
+                mine.fanout.start_next_relaxed(mut queue, loads)
+            } else {
+                mine.fanout.start_next(mut queue, loads)
+            }
+            let Some(next) = picked else {
+                break
+            }
             starvation_probes = 0u64
             load_wait_probes = 0u64
             let Some(m) = map.get(machines, next.host) else {
@@ -6122,6 +6204,7 @@ fn sweep(
             start(env, mut pending, job)
             inflight += 1u64
         }
+        relaxed_dispatch = false
         if list.len(rows) == list.len(planned.selected_workloads) {
             break
         }
@@ -6130,32 +6213,17 @@ fn sweep(
             continue
         }
         if inflight == 0u64 && !list.is_empty(queue.waiting) {
-            let mut quiet = false
-            for (_, load) in loads {
-                if load < mine.fanout.BUSY_LOAD {
-                    quiet = true
-                    break
-                }
-            }
-            if !quiet && map.len(loads) > 0u64 {
+            if mine.fanout.has_busy_candidate(queue.waiting, loads) {
                 load_wait_probes += 1u64
                 if load_wait_probes <= mine.fanout.MAX_LOAD_WAIT_PROBES {
                     std.clock.sleep_ns(env.c, mine.fanout.RETRY_WAIT_NS)
                     continue
                 }
-                let abandoned = clone(queue.waiting)
-                queue.waiting = []
-                for waiting in abandoned {
-                    let mut row = empty_receipt(waiting.id, "", env.now)
-                    list.push(
-                        mut row.diagnostics,
-                        "no candidate box stayed below the load ceiling after bounded probes",
-                    )
-                    save_row(d, mut rows, take row)?
-                }
-                if list.len(rows) == list.len(planned.selected_workloads) {
-                    break
-                }
+                // After bounded probes for a quiet candidate box, fall back to dispatching onto
+                // the least-loaded answering candidate box rather than dropping coverage rows;
+                // the box's own timing window and `others_milli` gate still guard cycle quality.
+                load_wait_probes = 0u64
+                relaxed_dispatch = true
                 continue
             }
             // `read_loads` deliberately omits reserved or unreachable hosts. Give those hosts a
