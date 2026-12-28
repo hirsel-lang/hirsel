@@ -1535,9 +1535,231 @@ fn split_tests(b: ir.Body, mut known: Known) -> Option[ir.Body] {
         None => grouped_bounds(b, mut known),
     }
     if option.is_some(view grouped) {
-        return take grouped
+        done = take grouped
+    }
+    let ready = match view done {
+        Some(w) => ready_turns(w, mut known),
+        None => ready_turns(b, mut known),
+    }
+    if option.is_some(view ready) {
+        return take ready
     }
     done
+}
+
+// The constants a small loop keeps in registers for its selects.
+const READY_ARMS: u64 = 2
+
+// The sum at `at`, `carried + (fixed + late)`, whose inner sum is at `inner`.
+type LateStep: plain {
+    at: u64,
+    inner: u64,
+    carried: ir.ValueId,
+    fixed: ir.ValueId,
+    step: ir.ValueId,
+    late: ir.ValueId
+}
+
+// Has less left to do on each turn of an innermost loop. No machine selects an immediate, so a
+// constant that only selects read is made before a small loop that calls nothing. In
+// `carried + (fixed + late)` the head's word is ready as the turn starts and `late` is not, so
+// `fixed` joins the head's word. Neither sum has a check and words wrap, so the total is the same.
+// This follows every proof of a range, since those read the sums as written.
+fn ready_turns(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    if b.packed.len != 0 || !know_flow(b, mut known) || !looping(known) || !single_words(b) {
+        return None
+    }
+    let Some(f) = view known.flow else {
+        return None
+    }
+    let mut names: List[u64] = ir.empty_list()
+    let uses = word_uses(b, mut names)
+    let arms = select_arms(b)
+    let defs = sum_defs(b)
+    let loops = loop_groups(b, f, true, None)
+    let mut steps: List[LateStep] = ir.empty_list()
+    let mut lifted: List[u64] = ir.empty_list()
+    let mut homes: List[u64] = ir.empty_list()
+    for q in view loops {
+        let u = turn_defs(b, q, None)
+        let before = arms_home(b, f, q)
+        let mut held: u64 = 0
+        for t in q.blocks {
+            for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+                if let Some(s) = late_step(b, q, u, defs, uses, i) {
+                    ir.push(mut steps, s)
+                }
+                if let ir.Const(result: r, ..) = b.insts[i] {
+                    let v = ir.value_name(r)
+                    if before != PR_NONE
+                        && held < READY_ARMS
+                        && arms[v] != 0
+                        && arms[v] == uses[v] {
+                        ir.push(mut lifted, i)
+                        ir.push(mut homes, before)
+                        held += 1
+                    }
+                }
+            }
+        }
+    }
+    if list.is_empty(steps) && list.is_empty(lifted) {
+        return None
+    }
+    let keep_origins = list.len(b.origins) == list.len(b.insts)
+    let mut w = ir.dup(b)
+    for t in 0u64 .. list.len(b.blocks) {
+        let span = b.blocks[t].insts
+        let mut out: List[ir.Inst] = ir.empty_list()
+        let mut origins: List[ir.Origin] = ir.empty_list()
+        let mut same = true
+        for i in int.widen(span.start) .. ir.end(span) {
+            let mut stays = !listed_in(lifted, i)
+            for s in steps {
+                if s.inner == i {
+                    stays = false
+                }
+                if s.at == i {
+                    stays = false
+                    let total = value_of(word_result(b, b.insts[i]))
+                    ir.push(mut out, word_op(ir.Add, s.step, s.carried, s.fixed))
+                    ir.push(mut out, word_op(ir.Add, total, s.step, s.late))
+                    if keep_origins {
+                        ir.push(mut origins, b.origins[s.inner])
+                        ir.push(mut origins, b.origins[i])
+                    }
+                }
+            }
+            if stays {
+                ir.push(mut out, b.insts[i])
+                if keep_origins {
+                    ir.push(mut origins, b.origins[i])
+                }
+            } else {
+                same = false
+            }
+        }
+        for k in 0u64 .. list.len(lifted) {
+            if homes[k] == t {
+                same = false
+                ir.push(mut out, b.insts[lifted[k]])
+                if keep_origins {
+                    ir.push(mut origins, b.origins[lifted[k]])
+                }
+            }
+        }
+        if !same {
+            set_block_insts(mut w, t, out, origins)
+        }
+    }
+    // Leaves out the instructions the rewritten blocks no longer hold.
+    Some(keep_reached(w, reached_blocks(w)))
+}
+
+// How often a select takes each word as one of its arms.
+fn select_arms(b: ir.Body) -> List[u64] {
+    let mut arms: List[u64] = ir.empty_list()
+    ir.fill(mut arms, ir.names(b), 0)
+    for k in 0u64 .. list.len(b.insts) {
+        if let ir.Call(call: c) = b.insts[k] && machine.inline_select(b, k) {
+            let args = b.calls[int.widen(c.id)].args
+            for j in int.widen(args.start) + 1 .. ir.end(args) {
+                if let ir.ByValue(v) = b.args[j] {
+                    arms[ir.value_name(v)] += 1
+                }
+            }
+        }
+    }
+    arms
+}
+
+// The block that jumps into a loop small enough to keep a register for a constant, or PR_NONE.
+// A call or a tick would have the loop save what it keeps.
+fn arms_home(b: ir.Body, f: PrFlow, q: Turning) -> u64 {
+    if list.len(q.into) != 1 || loop_size(b, q) > LOOP_INSTS {
+        return PR_NONE
+    }
+    let before = f.src[q.into[0]]
+    let ir.Jump(_) = b.blocks[before].term else {
+        return PR_NONE
+    }
+    for t in q.blocks {
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            if let ir.Call(call: c) = b.insts[i] {
+                if !machine.inline_select(b, i)
+                    && pr_pure_call(b, i, b.calls[int.widen(c.id)]) == PR_NONE {
+                    return PR_NONE
+                }
+            }
+            if is_tick(b, i) {
+                return PR_NONE
+            }
+        }
+    }
+    before
+}
+
+fn late_step(
+    b: ir.Body,
+    q: Turning,
+    u: Turned,
+    defs: List[u64],
+    uses: List[u64],
+    i: u64,
+) -> Option[LateStep] {
+    let Some(outer) = wrapping_sum(b, i) else {
+        return None
+    }
+    for (carried, step) in [(outer.left, outer.right), (outer.right, outer.left)] {
+        let inner = u.def[ir.value_name(step)]
+        if inner == PR_NONE || uses[ir.value_name(step)] != 1 || !headed(b, q, carried) {
+            continue
+        }
+        let Some(sum) = wrapping_sum(b, inner) else {
+            continue
+        }
+        for (fixed, late) in [(sum.left, sum.right), (sum.right, sum.left)] {
+            if word_const(b, defs, fixed) != None
+                && word_const(b, defs, late) == None
+                && u.def[ir.value_name(late)] != PR_NONE {
+                return Some(LateStep(
+                    at: i,
+                    inner: inner,
+                    carried: carried,
+                    fixed: fixed,
+                    step: step,
+                    late: late,
+                ))
+            }
+        }
+    }
+    None
+}
+
+// The operands of a sum of two whole words that has no check.
+fn wrapping_sum(b: ir.Body, i: u64) -> Option[Operands] {
+    if let ir.Binary(
+        op: ir.Add,
+        ty: ir.I64 | ir.U64,
+        left: l,
+        right: r,
+        fail: None,
+        ..,
+    ) = b.insts[i] {
+        return Some(Operands(left: l, right: r))
+    }
+    None
+}
+
+// Whether the head of a loop takes `v` as a parameter.
+fn headed(b: ir.Body, q: Turning, v: ir.ValueId) -> bool {
+    let params = b.blocks[q.head].params
+    for i in int.widen(params.start) .. ir.end(params) {
+        if b.pool[i] == v {
+            return true
+        }
+    }
+    false
 }
 
 // A loop that picks one of its arms by the same word on every turn picks once: its first
