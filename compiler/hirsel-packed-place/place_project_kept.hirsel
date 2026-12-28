@@ -28,6 +28,8 @@ pkg type Kept {
     old: Bytes,
     spans: Map[KeptKey, (u64, u64)],
     out: Bytes,
+    offset: u64,
+    used: List[(u64, u64)],
     written: Map[KeptKey, bool],
     fresh: bool,
     // The record of each generated function the walk has met.
@@ -79,14 +81,14 @@ pkg fn open_kept(toolchain: Hash, target: String, take old: Bytes) -> Kept {
         map.insert(mut spans, key, (from, to))
         at = to
     }
-    let mut out: Bytes = list.with_capacity(list.len(data))
-    list.fill(mut out, KEPT_HEAD, 0u8)
     Kept(
         toolchain: toolchain,
         target: clone(target),
         old: take data,
         spans: take spans,
-        out: take out,
+        out: [],
+        offset: KEPT_HEAD,
+        used: [],
         written: map.new(),
         fresh: false,
         generated: map.new(),
@@ -114,29 +116,75 @@ fn kept_record(data: Bytes, at: u64) -> Option[(KeptKey, u64, u64)] {
     Some(((data[at], key), from, to))
 }
 
-// The store for the next pack: what this one used, then what else fits. Empty when the store
-// it was opened from holds everything already.
-fn kept_bytes(take results: Kept) -> Bytes {
-    let mut kept = take results
-    if !kept.fresh {
-        return []
+const KEPT_PIECE: u64 = 1048576
+
+fn write_kept(
+    mut offset: u64,
+    mut piece: Bytes,
+    mut digest: std.sha256.Sha256,
+    save: scoped fn(u64, Bytes) waits,
+) waits {
+    let n = list.len(piece)
+    let mut at = 0u64
+    while at < n {
+        let end = std.order.min(n, at + KEPT_PIECE)
+        std.sha256.add(mut digest, piece, at, end)
+        save(offset, list.slice(piece, at, end))
+        offset += end - at
+        at = end
     }
-    let old = replace(mut kept.old, [])
-    let mut at = KEPT_HEAD
-    while let Some((key, from, to)) = kept_record(old, at) {
-        if !map.contains(kept.written, key) {
-            kept_append(mut kept, key, list.slice(old, from, to))
+    piece = []
+}
+
+fn finish_kept(
+    take results: Kept,
+    mut digest: std.sha256.Sha256,
+    save: scoped fn(u64, Bytes) waits,
+) waits {
+    let Kept(
+        toolchain,
+        old: take old,
+        written: take written,
+        used: take used,
+        out: take out,
+        offset,
+        fresh,
+        ..,
+    ) = take results
+    if !fresh {
+        return
+    }
+    let mut at = offset
+    let mut piece = take out
+    for (start, end) in used {
+        if at + list.len(piece) + end - start <= KEPT_LIMIT {
+            list.append(mut piece, list.slice(old, start, end))
+            if list.len(piece) >= KEPT_PIECE {
+                write_kept(mut at, mut piece, mut digest, save)
+            }
         }
-        at = to
     }
-    let digest = std.sha256.hash(list.slice(kept.out, KEPT_HEAD, list.len(kept.out)))
-    list.copy_from_slice(mut kept.out, 0, wide(kept.toolchain))
-    list.copy_from_slice(mut kept.out, 32, wide(digest))
-    replace(mut kept.out, [])
+    let mut i = KEPT_HEAD
+    while let Some((key, _, end)) = kept_record(old, i) {
+        if !map.contains(written, key) && at + list.len(piece) + end - i <= KEPT_LIMIT {
+            list.append(mut piece, list.slice(old, i, end))
+            if list.len(piece) >= KEPT_PIECE {
+                write_kept(mut at, mut piece, mut digest, save)
+            }
+        }
+        i = end
+    }
+    write_kept(mut at, mut piece, mut digest, save)
+    if at == KEPT_HEAD {
+        return
+    }
+    let mut header = wide(toolchain)
+    list.append(mut header, wide(std.sha256.finish(digest)))
+    save(0, header)
 }
 
 fn kept_append(mut kept: Kept, key: KeptKey, content: Bytes) {
-    if list.len(kept.out) + list.len(content) + 37 > KEPT_LIMIT {
+    if kept.offset + list.len(kept.out) + list.len(content) + 37 > KEPT_LIMIT {
         return
     }
     let Some(len): Option[u32] = int.try_narrow(list.len(content)) else {
@@ -167,8 +215,8 @@ fn kept_again(mut kept: Kept, key: KeptKey) {
     let Some((from, to)) = option.copied(map.get(kept.spans, key)) else {
         return
     }
-    let content = clone(list.slice(kept.old, from, to))
-    kept_append(mut kept, key, content)
+    map.insert(mut kept.written, key, true)
+    list.push(mut kept.used, (from - 37, to))
 }
 
 fn keep_new(mut kept: Kept, key: KeptKey, content: Bytes) {
