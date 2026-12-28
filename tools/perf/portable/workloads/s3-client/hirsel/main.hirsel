@@ -1,0 +1,511 @@
+//! The S3 client's side of the comparison. See ../README.md.
+
+const USAGE: String = "give ROW SIZE OPS PORT CA [DIR]"
+
+const REGION: String = "us-east-1"
+
+const ACCESS_KEY: String = "LOOPBACKEXAMPLE00000"
+
+const SPAN: u64 = 65536
+
+const PART: u64 = 5242880
+
+const RANGES: u64 = 16
+
+const PARTS: u64 = 8
+
+const SLOTS: u64 = 8
+
+type Row {
+    kind: String,
+    size: u64,
+    client: s3.Client,
+    keys: List[String],
+    objects: Bytes,
+    bodies: List[Bytes],
+    spare: List[Bytes],
+    entries: List[s3.Entry],
+    text: String
+}
+
+type Signing {
+    clock: Clock,
+    signer: aws_sigv4.Signer,
+    fields: List[std.http_client.Header],
+    values: List[Bytes],
+    scratch: Bytes
+}
+
+/// Every object of `size` bytes is a window of this buffer.
+fn pattern(size: u64) -> Bytes {
+    let mut x = size
+    let mut out: Bytes = list.with_capacity(size + 4096)
+    for _ in 0u64 .. size + 4096 {
+        x = int.wrapping_add(int.wrapping_mul(x, 6364136223846793005), 1442695040888963407)
+        list.push(mut out, int.truncate(x >> 56))
+    }
+    out
+}
+
+fn window(objects: Bytes, size: u64, i: u64) -> View[Bytes] in objects noalloc {
+    let from = i % 64 * 61
+    list.slice(objects, from, from + size)
+}
+
+fn copied(from: Bytes) -> Bytes {
+    let mut out: Bytes = list.with_capacity(list.len(from))
+    list.append(mut out, from)
+    out
+}
+
+fn derive(
+    key: Secret[Bytes],
+    prefix: Bytes,
+    data: Bytes,
+    uses: String,
+) -> Result[Secret[Bytes], SecretError] {
+    secret.derive_hmac_sha256(key, prefix, data, uses)
+}
+
+fn share(key: Secret[Bytes]) -> Secret[Bytes] noalloc {
+    secret.share(key)
+}
+
+fn hmac(key: Secret[Bytes], data: Bytes) -> Result[Inline[u8, 32], MacError] noalloc {
+    secret.hmac_sha256(key, data)
+}
+
+fn field(mut s: Signing, name: String, take value: Bytes) {
+    list.push(
+        mut s.fields,
+        std.http_client.Header(name: string.from(name), value: Public(take value)),
+    )
+}
+
+/// A cleared buffer from an earlier request.
+fn buffer(mut s: Signing) -> Bytes {
+    let mut out = match list.pop(mut s.values) {
+        Some(take used) => take used,
+        None => list.with_capacity(256),
+    }
+    list.clear(mut out)
+    out
+}
+
+/// Signs one GET as the client does, and leaves its fields in `s.fields`.
+fn sign(mut s: Signing, uri: String) -> Result[(), String] {
+    while let Some(take used) = list.pop(mut s.fields) {
+        if let std.http_client.Header(value: Public(take value), ..) = take used {
+            list.push(mut s.values, take value)
+        }
+    }
+    let now = host.wall_ms(s.clock)
+    aws_sigv4.refresh(mut s.signer, now) ?=> |_| "the signing key is unavailable"
+    let mut date = buffer(mut s)
+    aws_sigv4.write_date(mut date, now) ?=> |_| "the date is invalid"
+    let mut authority = buffer(mut s)
+    list.append(mut authority, b"127.0.0.1:9000")
+    field(mut s, "host", take authority)
+    let mut payload = buffer(mut s)
+    list.append(mut payload, b"UNSIGNED-PAYLOAD")
+    field(mut s, "x-amz-content-sha256", take payload)
+    field(mut s, "x-amz-date", take date)
+    let request = aws_sigv4.Request(
+        method: "GET",
+        uri: string.from(uri),
+        query: string.new(),
+        headers: replace(mut s.fields, list.new()),
+        payload: Tls,
+    )
+    let mut authorization = buffer(mut s)
+    aws_sigv4.authorize(
+        aws_sigv4.share_keys(s.signer),
+        mut authorization,
+        mut s.scratch,
+        now,
+        now,
+        ACCESS_KEY,
+        request,
+    )
+        ?=> |_| "the request was not signed"
+    let aws_sigv4.Request(headers: take fields, ..) = take request
+    s.fields = take fields
+    field(mut s, "authorization", take authorization)
+    Ok(())
+}
+
+fn error(what: String, e: s3.Error) -> String {
+    "\(what): \(s3.error_text(e))"
+}
+
+fn check(want: Bytes, got: Bytes, whole: bool) -> Result[(), String] {
+    let n = list.len(want)
+    if list.len(got) != n {
+        return Error("a body has \(list.len(got)) of \(n) bytes")
+    }
+    let from = if whole {
+        0
+    } else {
+        n - 8
+    }
+    if list.slice(got, from, n) != list.slice(want, from, n) {
+        return Error("a body differs")
+    }
+    Ok(())
+}
+
+fn empty(mut r: Row, size: u64) -> Bytes {
+    let mut out = match list.pop(mut r.spare) {
+        Some(take used) => take used,
+        None => list.with_capacity(size),
+    }
+    list.clear(mut out)
+    out
+}
+
+/// One operation, and what it adds to the row's digest.
+fn once(mut r: Row, i: u64, whole: bool) -> Result[u64, String] waits {
+    let slot = i % SLOTS
+    let mut into = empty(mut r, r.size)
+    let deadline = s3.deadline_after_ms(r.client, 30000)
+    let mut sum = 0u64
+    if r.kind == "get" || r.kind == "new" {
+        let (done, got) = s3.fetch(mut r.client, r.keys[slot], take into, deadline)
+        let _ = done ?=> |e| error("fetch", e)
+        check(window(r.objects, r.size, slot), got, whole)?
+        sum = list.len(got)
+        list.push(mut r.spare, take got)
+    } else if r.kind == "put" {
+        let body = list.set(mut r.bodies, slot, take into)
+        let (done, back) = s3.store(mut r.client, r.keys[slot], take body, deadline)
+        let _ = done ?=> |e| error("store", e)
+        list.push(mut r.spare, list.set(mut r.bodies, slot, take back))
+        sum = r.size
+    } else if r.kind == "list" {
+        list.push(mut r.spare, take into)
+        list.clear(mut r.entries)
+        let page = s3.list(mut r.client, mut r.entries, "list/", "", 1000, deadline)
+            ?=> |e| error("list", e)
+        if page.truncated {
+            return Error("the page is truncated")
+        }
+        for e in r.entries {
+            string.clear(mut r.text)
+            s3.push_key(mut r.text, e.key)
+            sum += e.size + string.byte_len(r.text)
+        }
+    } else if r.kind == "create" {
+        list.push(mut r.spare, take into)
+        let _ = s3.upload(mut r.client, r.keys[slot], Overwrite, deadline)
+            ?=> |e| error("create", e)
+        sum = 1
+    } else if r.kind == "ranges" {
+        let step = r.size / RANGES
+        let mut asked: List[s3.GetRange] = list.with_capacity(RANGES)
+        list.push(mut r.spare, take into)
+        for k in 0u64 .. RANGES {
+            let lo = k * step
+            list.push(
+                mut asked,
+                s3.GetRange(
+                    key: clone(r.keys[slot]),
+                    lo,
+                    hi: lo + SPAN,
+                    revision: Latest,
+                    buffer: empty(mut r, SPAN),
+                    deadline,
+                ),
+            )
+        }
+        let done = s3.fetch_ranges(mut r.client, take asked, RANGES)
+        let mut k = 0u64
+        for take (outcome, got) in take done {
+            let _ = outcome ?=> |e| error("range", e)
+            let lo = k * step
+            check(list.slice(window(r.objects, r.size, slot), lo, lo + SPAN), got, whole)?
+            sum += list.len(got)
+            list.push(mut r.spare, take got)
+            k += 1
+        }
+    } else if r.kind == "upload" {
+        list.push(mut r.spare, take into)
+        let mut u = s3.upload(mut r.client, r.keys[slot], Overwrite, deadline)
+            ?=> |e| error("create", e)
+        let (
+            sent,
+            back,
+        ) = s3.parts(mut r.client, mut u, replace(mut r.bodies, list.new()), deadline)
+        r.bodies = take back
+        sent ?=> |e| error("parts", e)
+        let _ = s3.complete(mut r.client, take u, deadline) ?=> |e| error("complete", e)
+        sum = PARTS * PART
+    } else {
+        return Error("unknown row \(r.kind)")
+    }
+    Ok(sum)
+}
+
+/// The server's counts since the last call.
+fn counts(mut r: Row) -> Result[String, String] waits {
+    let deadline = s3.deadline_after_ms(r.client, 30000)
+    let (done, got) = s3.fetch(mut r.client, "stats", list.with_capacity(4096), deadline)
+    let _ = done ?=> |e| error("stats", e)
+    Ok(string.from_utf8(take got) ?=> |_| "the counts are not text")
+}
+
+/// Asks perf to start or stop counting and waits until it has.
+fn toggle(d: Dir, dir: String, command: String) -> Result[(), String] waits {
+    let mut ctl = std.file.open(d, "\(dir)/perf.ctl", Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    let mut ack = std.file.open(d, "\(dir)/perf.ack", Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+fn number(a: Args, i: u64) -> Result[u64, String] {
+    let Some(text) = args.get(a, i) else {
+        return Error(USAGE)
+    }
+    Ok(int.parse_uint(text, 10) ?=> |_| "\(text) is not a number")
+}
+
+fn keys(kind: String, size: u64) -> List[String] {
+    let mut out: List[String] = list.new()
+    for i in 0u64 .. SLOTS {
+        list.push(
+            mut out,
+            if kind == "sign" {
+                "/bench/get/\(size)/\(i)"
+            } else if kind == "create" {
+                "made/\(i)"
+            } else if kind == "upload" {
+                "up/\(size)/\(i)"
+            } else if kind == "ranges" {
+                "get/\(size)/\(i)"
+            } else {
+                "\(kind)/\(size)/\(i)"
+            },
+        )
+    }
+    out
+}
+
+fn lanes(kind: String) -> u64 noalloc {
+    if kind == "ranges" {
+        RANGES + 2
+    } else if kind == "upload" {
+        PARTS + 2
+    } else {
+        1
+    }
+}
+
+type Timed {
+    clock: Clock,
+    files: Dir,
+    dir: Option[String],
+    since: u64
+}
+
+fn begin(mut t: Timed) -> Result[(), String] waits {
+    if let Some(at) = t.dir {
+        toggle(t.files, at, "enable\n")?
+    }
+    t.since = host.mono_ns(t.clock)
+    Ok(())
+}
+
+fn end(t: Timed) -> Result[u64, String] waits {
+    let ns = host.mono_ns(t.clock) - t.since
+    if let Some(at) = t.dir {
+        toggle(t.files, at, "disable\n")?
+    }
+    Ok(ns)
+}
+
+fn line(ops: u64, ns: u64, digest: u64, server: String) -> String {
+    "{\"units\":\(ops),\"kernel_ns\":\(ns),\"digest\":\(digest),\"server\":\(server)}\n"
+}
+
+fn sign_row(a: Args, mut t: Timed, root: Secret[Bytes]) -> Result[String, String] waits {
+    let ops = number(a, 2)?
+    let uris = keys("sign", number(a, 1)?)
+    let signer = aws_sigv4.open(
+        host.wall_ms(t.clock),
+        secret.share(root),
+        string.from(REGION),
+        "s3",
+        aws_sigv4.KeyOps(derive: derive, share: share, hmac: hmac),
+    )
+        ?=> |_| "the signing key was not derived"
+    let mut s = Signing(
+        clock: t.clock,
+        signer: take signer,
+        fields: list.new(),
+        values: list.new(),
+        scratch: list.with_capacity(4096),
+    )
+    for i in 0u64 .. 200u64 {
+        sign(mut s, uris[i % SLOTS])?
+    }
+    begin(mut t)?
+    for i in 0u64 .. ops {
+        sign(mut s, uris[i % SLOTS])?
+    }
+    let ns = end(t)?
+    sign(mut s, uris[0])?
+    let mut fields = string.new()
+    for f in s.fields {
+        if let Public(value) = f.value {
+            if fields != "" {
+                string.push_char(mut fields, ',')
+            }
+            let Some(text) = string.view_utf8(value) else {
+                return Error("a signed field is not text")
+            }
+            string.push(mut fields, "\"\(f.name)\":\"\(text)\"")
+        }
+    }
+    Ok(line(ops, ns, ops, "{\(fields)}"))
+}
+
+fn wire_row(
+    a: Args,
+    mut t: Timed,
+    take kind: String,
+    n: Net,
+    tasks: Tasks,
+    random: Random,
+    root: Secret[Bytes],
+) -> Result[String, String] waits {
+    let size = number(a, 1)?
+    let ops = number(a, 2)?
+    let port = number(a, 3)?
+    let mut trust: s3.Trust = System
+    let mut scheme = "http"
+    if let Some(ca) = args.get(a, 4) {
+        if ca != "-" {
+            let mut roots: Bytes = list.new()
+            let read = std.file.read_bounded(t.files, mut roots, ca, 65536)
+            let _ = read ?=> |_| "cannot read the roots"
+            trust = Roots(take roots)
+            scheme = "https"
+        }
+    }
+    let client = s3.start(
+        n,
+        tasks,
+        s3.Bucket(
+            endpoint: "\(scheme)://127.0.0.1:\(port)",
+            aws_region: string.from(REGION),
+            bucket: "bench",
+            prefix: string.new(),
+            style: Path,
+        ),
+        cred.from_secret(string.from(ACCESS_KEY), secret.share(root), string.new()),
+        None,
+        take trust,
+        t.clock,
+        random,
+        s3.LaneConfig(requested_lanes: lanes(kind), lane_bytes: 4194304),
+        std.clock.deadline_after_ms(host.mono_ns(t.clock), 30000),
+    )
+        ?=> |e| error("start", e)
+    let objects = pattern(size)
+    let mut bodies: List[Bytes] = list.new()
+    if kind == "put" || kind == "upload" {
+        for i in 0u64 .. SLOTS {
+            list.push(mut bodies, copied(window(objects, size, i)))
+        }
+    }
+    let warm = if size > SPAN || kind == "list" {
+        8u64
+    } else {
+        200u64
+    }
+    let mut r = Row(
+        keys: keys(kind, size),
+        kind: take kind,
+        size,
+        client: take client,
+        objects: take objects,
+        bodies: take bodies,
+        spare: list.new(),
+        entries: list.new(),
+        text: string.new(),
+    )
+    for i in 0u64 .. warm {
+        let _ = once(mut r, i, true)?
+    }
+    let _ = counts(mut r)?
+    begin(mut t)?
+    let mut digest = 0u64
+    for i in 0u64 .. ops {
+        digest += once(mut r, i, false)?
+    }
+    let ns = end(t)?
+    let server = counts(mut r)?
+    for i in 0u64 .. SLOTS {
+        let _ = once(mut r, i, true)?
+    }
+    Ok(line(ops, ns, digest, server))
+}
+
+fn run(
+    a: Args,
+    d: Dir,
+    n: Net,
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    root: Secret[Bytes],
+) -> Result[String, String] waits {
+    let Some(first) = args.get(a, 0) else {
+        return Error(USAGE)
+    }
+    let kind = string.from(first)
+    let mut dir: Option[String] = None
+    if let Some(at) = args.get(a, 5) {
+        dir = Some(string.from(at))
+    }
+    let mut t = Timed(clock, files: d, dir: take dir, since: 0)
+    if kind == "sign" {
+        sign_row(a, mut t, root)
+    } else {
+        wire_row(a, mut t, take kind, n, tasks, random, root)
+    }
+}
+
+pub fn main(
+    a: Args,
+    d: Dir,
+    n: Net,
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    root: Secret[Bytes],
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    match run(a, d, n, tasks, clock, random, root) {
+        Ok(text) => {
+            let _ = stdout.write(out, text)
+            Ok(())
+        },
+        Error(why) => {
+            let _ = stderr.write(err, "\(why)\n")
+            Error(Exit(status: 1))
+        },
+    }
+}

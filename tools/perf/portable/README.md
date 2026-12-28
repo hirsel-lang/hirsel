@@ -157,6 +157,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | [`resp-kv`](workloads/resp-kv/README.md) | A key-value server for a subset of RESP with one and with 16 commands to a batch, against C |
 | [`ws-fanout`](workloads/ws-fanout/README.md) | WebSocket messages from one publisher to 50 and 500 subscribers, against C |
 | [`dns`](workloads/dns/README.md) | An authoritative DNS server over UDP with `hirsel.ai/dns`, against C |
+| [`s3-client`](workloads/s3-client/README.md) | Signing, listing, puts, gets, ranges, a multipart upload and TLS with `hirsel.ai/s3`, against `object_store` and `aws-sdk-s3` |
 | [`proxy-stream`](workloads/proxy-stream/README.md) | A reverse proxy that streams 64 KiB and 1 MiB bodies, against C |
 | [`wal-commit`](workloads/wal-commit/README.md) | A write-ahead log that syncs one record, or one from each of 16 writers, before it wakes them, against C |
 | [`blake3-streaming`](workloads/blake3-streaming/README.md) | BLAKE3 of whole, chunked and short inputs, and long outputs, against its C implementation |
