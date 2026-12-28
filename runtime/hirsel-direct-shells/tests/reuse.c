@@ -355,10 +355,25 @@ static uint8_t read_silent(Context *ctx, void *result, void *input) {
     return 0;
 }
 
+static void *use_block(Context *ctx) {
+    enum { Size = 3000000 };
+    unsigned char *p = hirsel_core_alloc(ctx, NULL, Size, 16, 0, false, 0).pointer;
+    assert(p);
+    memset(p, 0x5a, Size);
+    hirsel_core_free(p, 0);
+    return p - (Word)p % (Word)sysconf(_SC_PAGESIZE);
+}
+
+static bool mapped(void *p) {
+    unsigned char page;
+    return !mincore(p, 1, &page);
+}
+
 // A stack parked in a deep call stays warm for the next one, until the
 // process has been idle for a second. It stays mapped after that. A task
 // that waits on a quiet descriptor does not make the process busy, and keeps
-// only the pages of its live frames after 16 seconds.
+// only the pages of its live frames after 16 seconds. A block over 2 MiB that
+// was used twice is kept as long, then unmapped.
 static void idle_stack(Context *ctx, bool wired) {
     Word cross[] = {8, 0, 0}, value = 0;
     HirselCoreTask *reader = NULL;
@@ -370,10 +385,14 @@ static void idle_stack(Context *ctx, bool wired) {
     assert(c.sender && !c.status);
     Word end = join(ctx, spawn(ctx, park_deep, 0));
     assert(resident(end) >= 16 && (!wired || resident(silent_end) >= 16));
+    use_block(ctx);
+    void *block = use_block(ctx);
+    assert(mapped(block));
     if (wired && __real_hirsel_core_host_clock_gettime) ahead = 15;
     Word until = nanos(CLOCK_MONOTONIC) + ahead * 1000000000 + 1500000000;
     assert(hirsel_core_conn_receive_until(ctx, c.receiver, &value, 1, 0, until, 0).kind == 3);
     assert(resident(end) <= 4 && (!wired || resident(silent_end) <= (ahead ? 4 : 32)));
+    assert(!mapped(block));
     ahead = 0;
     hirsel_core_client_drop(ctx, c.sender);
     assert(!hirsel_core_inbox_drop(ctx, c.receiver));
@@ -1171,7 +1190,7 @@ int main(int argc, char **argv) {
         assert(waitpid(pid, &status, 0) == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV);
     }
     HirselCoreEntryRequirement grants[] = {{.kind = 2}, {.kind = 12}};
-    HirselCoreOsConfig input = {.root_limit = 1UL << 20, .grant_mask = 1UL << 2 | 1UL << 12,
+    HirselCoreOsConfig input = {.root_limit = 32UL << 20, .grant_mask = 1UL << 2 | 1UL << 12,
                                 .parameters = grants, .parameters_len = 2};
     assert(!hirsel_core_os_run_with_sources(&input, NULL, NULL, exercise));
     HirselCoreOsConfig parent = {.root_limit = 32UL << 20};

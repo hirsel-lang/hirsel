@@ -1358,10 +1358,12 @@ int main(void) {
     Word params[] = {9, 0, 23, 0};
     Word input[40] = {1 << 22, [5]=(1 << 9) | (1 << 23), [7]=(Word)params, [8]=2, [35]=2, [38]=2};
     sum_tags(input);
-    // A mapping of its own, then the largest and smallest adoptable slab blocks.
-    const Word sizes[] = {65536, 4096, 520};
+    // Two mappings, the first of a size the run may reuse, then the largest and smallest
+    // adoptable slab blocks.
+    const Word sizes[] = {3000000, 65536, 4096, 520};
     for (unsigned i = 0; i < sizeof sizes / sizeof *sizes; ++i) {
         N = sizes[i];
+        input[0] = N < 1 << 20 ? 1 << 22 : 1 << 24;
         assert(!hirsel_core_os_run(input, 0, crossing));
     }
     assert(!hirsel_core_os_run(input, 0, exclusions));

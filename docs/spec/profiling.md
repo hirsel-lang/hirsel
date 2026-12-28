@@ -942,7 +942,7 @@ bytes unless stated:
 | `retained_bytes` | The part of `live_bytes` allocated since the previous point. If that interval's work has ended, this is what it left behind |
 | `allocations`, `allocated_bytes`, `frees`, `freed_bytes` | Churn since the start, as counts and bytes |
 | `region_slack_bytes` | Unassigned tails of region chunks |
-| `allocator_slack_bytes` | Held for live blocks beyond their requested sizes: headers, rounding and free slots |
+| `allocator_slack_bytes` | Held for live blocks beyond their requested sizes: headers, rounding, free slots and the unused end of a reused mapping |
 | `caches` | A list of `name`, `owner` (`runtime` or `program`), `bytes` and `cap_bytes`, which is absent if there is no cap |
 | `held_bytes` | Address space the runtime has mapped and not returned |
 | `unattributed_bytes` | The rest of `held_bytes`: stacks in use, task contexts and the runtime's own tables |
@@ -972,6 +972,12 @@ A program that gives a task nearly all of a large root limit reports a
 `peak_charged_bytes` near that limit, however little the task allocates. That
 peak says how much of the root limit was taken. For the memory that blocks used,
 read `peak_live_bytes`.
+
+The `free_pages` cache includes freed blocks over 2 MiB. A run keeps no more bytes of
+them than it has freed and then asked for again, and at most 96 MiB or an eighth of
+its root limit, whichever is less. So a block that is used once is not kept. After a
+second in which the run kept no further block, a worker with nothing to do unmaps
+them all.
 
 A program without `Tasks` counts less, and its report leaves out what it does not
 count. It has `charged_bytes`, `region_slack_bytes`, `resident_bytes`, the

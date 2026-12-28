@@ -5,10 +5,12 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -1500,10 +1502,170 @@ static void verify_slab_reuse(void) {
     verify_against_live_blocks();
 }
 
+#if defined __x86_64__ && !defined NO_EMITTERS
+// A run keeps freed blocks over 2 MiB up to the bytes it freed and then asked for again, and
+// never over an eighth of its limit.
+enum { EXTENT_PAGE = 4096, LARGE_CAP = 8 << 20 };
+
+// A block that fills a mapping of `extent` bytes. Its header takes 48 and its alignment 16.
+static unsigned char *map_block(Context *ctx, size_t extent) {
+    size_t n = extent - 64;
+    unsigned char *p = hirsel_core_alloc(ctx, NULL, n, 16, 0, false, 0).pointer;
+    assert(p && !p[0] && !memcmp(p, p + 1, n - 1));
+    mark_block(p);
+    return p;
+}
+
+static bool kept_when_freed(unsigned char *p, size_t extent) {
+    memset(p, 0xa5, extent - 64);
+    hirsel_core_free(p, 0);
+    return block_held(p);
+}
+
+static void verify_large_block_bounds(void) {
+    const size_t mib = 1 << 20;
+    Context *ctx = block_context(8UL * LARGE_CAP);
+    hirsel_core_task_bind(ctx);
+    for (int round = 0; round < 3; ++round) {
+        size_t over = LARGE_CAP + EXTENT_PAGE;
+        assert(!kept_when_freed(map_block(ctx, over), over));
+    }
+    assert(!kept_when_freed(map_block(ctx, LARGE_CAP), LARGE_CAP));
+    unsigned char *most = map_block(ctx, LARGE_CAP);
+    assert(kept_when_freed(most, LARGE_CAP));
+    // The cap has room for one of the two.
+    unsigned char *six = map_block(ctx, 6 * mib);
+    assert(six == most);
+    assert(kept_when_freed(six, 6 * mib));
+    unsigned char *four = map_block(ctx, 4 * mib);
+    assert(four != most);
+    assert(kept_when_freed(four, 4 * mib) && !block_held(most));
+    // At most a third of a reused block goes unused.
+    six = map_block(ctx, 6 * mib);
+    assert(kept_when_freed(six, 6 * mib) && !block_held(four));
+    four = map_block(ctx, 4 * mib - EXTENT_PAGE);
+    assert(four != six);
+    hirsel_core_free(four, 0);
+    six = map_block(ctx, 6 * mib);
+    assert(kept_when_freed(six, 6 * mib));
+    assert(map_block(ctx, 4 * mib) == six);
+    hirsel_core_free(six, 0);
+    // A list writes all of its block, so a reused one is not cleared for it.
+    assert(hirsel_core_alloc_dirty(ctx, NULL, 6 * mib - 64, 16, 0, false, 0).pointer == six);
+    assert(kept_when_freed(six, 6 * mib));
+
+    enum { LIVE = 4, STEPS = 80 };
+    struct Mapped { unsigned char *p; size_t extent; } live[LIVE] = {{0}}, freed[STEPS];
+    size_t frees = 0;
+    uint64_t seed = 88172645463325252;
+    for (size_t step = 0; step < STEPS; ++step) {
+        seed ^= seed << 13, seed ^= seed >> 7, seed ^= seed << 17;
+        size_t i = seed % LIVE;
+        if (live[i].p) {
+            memset(live[i].p, 0xa5, live[i].extent - 64);
+            hirsel_core_free(live[i].p, 0);
+            freed[frees++] = live[i];
+        }
+        live[i].extent = 2 * mib + (1 + seed / LIVE % 1200) * EXTENT_PAGE;
+        live[i].p = map_block(ctx, live[i].extent);
+        size_t kept = 0;
+        for (size_t f = 0; f < frees; ++f) {
+            bool counted = false;
+            for (size_t k = 0; k < LIVE; ++k) counted |= live[k].p == freed[f].p;
+            for (size_t k = f + 1; k < frees; ++k) counted |= freed[k].p == freed[f].p;
+            if (!counted && block_held(freed[f].p)) kept += freed[f].extent;
+        }
+        assert(kept <= LARGE_CAP);
+    }
+    for (size_t i = 0; i < LIVE; ++i) if (live[i].p) hirsel_core_free(live[i].p, 0);
+    hirsel_core_context_free(ctx);
+    for (size_t f = 0; f < frees; ++f) assert(!block_held(freed[f].p));
+}
+
+// Four threads free each other's blocks through one run's cache. No two hold one block.
+enum { MAPPED = 30, ROOT = 344 };
+static Context *swap_run, *swappers[WORKERS];
+static unsigned char *_Atomic mailbox[WORKERS];
+static unsigned char *swapped[WORKERS][MAPPED];
+
+static void *swap_blocks(void *arg) {
+    size_t id = (uintptr_t)arg;
+    Context *own = swappers[id];
+    hirsel_core_task_bind(own);
+    for (size_t i = 0; i < MAPPED; ++i) {
+        size_t n = (2UL << 20) + (1 + (id * 31 + i * 17) % 300) * EXTENT_PAGE - 64;
+        unsigned char *p = map_block(own, n + 64);
+        swapped[id][i] = p;
+        memset(p, (int)(id * MAPPED + i) % 255 + 1, n);
+        unsigned char *old = atomic_exchange(&mailbox[(id + i) % WORKERS], p);
+        if (old) {
+            assert(old[0] && !memcmp(old, old + 1, (2UL << 20) - 1));
+            hirsel_core_free(old, 0);
+        }
+    }
+    return NULL;
+}
+
+static void verify_large_blocks_across_threads(void) {
+    pthread_t threads[WORKERS];
+    swap_run = block_context(256UL << 20);
+    for (size_t i = 0; i < WORKERS; ++i) {
+        swappers[i] = block_context(1UL << 20);
+        *(Context **)((char *)swappers[i] + ROOT) = swap_run;
+        assert(!pthread_create(&threads[i], NULL, swap_blocks, (void *)i));
+    }
+    for (size_t i = 0; i < WORKERS; ++i) {
+        assert(!pthread_join(threads[i], NULL));
+        *(Context **)((char *)swappers[i] + ROOT) = swappers[i];
+        hirsel_core_context_free(swappers[i]);
+    }
+    hirsel_core_task_bind(swap_run);
+    for (size_t i = 0; i < WORKERS; ++i) hirsel_core_free(mailbox[i], 0);
+    size_t kept = 0;
+    for (size_t i = 0; i < WORKERS; ++i) kept += block_held(atomic_exchange(&mailbox[i], NULL));
+    assert(kept);
+    hirsel_core_context_free(swap_run);
+    for (size_t i = 0; i < WORKERS * MAPPED; ++i)
+        assert(!block_held(swapped[i / MAPPED][i % MAPPED]));
+}
+
+// The system refuses a mapping that fits once the kept block is given back.
+static void verify_refused_mapping_is_retried(void) {
+#if defined __SANITIZE_ADDRESS__ || defined __SANITIZE_THREAD__
+    puts("the sanitizer needs mappings of its own, refused mapping not run");
+#else
+    pid_t child = fork();
+    int status;
+    assert(child >= 0);
+    if (!child) {
+        const size_t mib = 1 << 20;
+        Context *ctx = block_context(512 * mib);
+        hirsel_core_task_bind(ctx);
+        assert(!kept_when_freed(map_block(ctx, 48 * mib), 48 * mib));
+        unsigned char *kept = map_block(ctx, 48 * mib);
+        assert(kept_when_freed(kept, 48 * mib));
+        FILE *statm = fopen("/proc/self/statm", "r");
+        unsigned long pages;
+        assert(statm && fscanf(statm, "%lu", &pages) == 1 && !fclose(statm));
+        struct rlimit limit = {pages * EXTENT_PAGE + 16 * mib, RLIM_INFINITY};
+        assert(!setrlimit(RLIMIT_AS, &limit));
+        assert(hirsel_core_alloc(ctx, NULL, 56 * mib, 16, 0, false, 0).pointer);
+        _exit(0);
+    }
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+#endif
+}
+#endif
+
 static void verify_blocks(void) {
     verify_extended_bins_and_slabs();
 #ifndef NO_EMITTERS
     verify_class_edges();
+#endif
+#if defined __x86_64__ && !defined NO_EMITTERS
+    verify_large_block_bounds();
+    verify_large_blocks_across_threads();
+    verify_refused_mapping_is_retried();
 #endif
     verify_new_blocks_are_zero();
     verify_slab_reuse();

@@ -238,6 +238,7 @@ static uint8_t points(Word ctx, Word config, uint8_t *out) {
     Word large = allocate(ctx, 3000000);
     point("large", 3);
     hirsel_core_free(large, 3000000);
+    hirsel_core_free(allocate(ctx, 3000000), 3000000);
     hirsel_core_free(kept, 32);
     point("freed", 4);
     fill_batch(ctx);

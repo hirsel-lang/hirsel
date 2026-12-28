@@ -32,13 +32,31 @@ type TaskStackCache {
     lent: u64
 }
 
+// What a run knows of its freed blocks over 2 MiB, oldest first. A row is a
+// mapping and its extent. A row without a mapping remembers a block that was
+// given back. If a request finds such a row, keeping the block would have paid,
+// and `proven` grows by its extent.
+//
+// `kept` never exceeds `proven`, so a block that is used once is never kept, and
+// `proven` never exceeds `cap`. `leaving` counts the bytes on their way out.
+type LargeBlocks {
+    state: CacheState,
+    kept: u64,
+    proven: u64,
+    cap: u64,
+    leaving: u64,
+    padding: Inline[u64, 2],
+    rows: Inline[u64, 128]
+}
+
 type RootPageCaches {
     small: Inline[ArrayPageBin, 2],
     slabs: SlabPageCache,
     large: Inline[ArrayPageBin, 7],
     tasks: TaskStackCache,
     contained: Inline[ArrayPageBin, 2],
-    calls: CallStackCache
+    calls: CallStackCache,
+    blocks: LargeBlocks
 }
 
 // The run-wide counters of the root context, past the end of a child context.
@@ -76,6 +94,11 @@ fn task_stack_cache(root: u64) -> u64 noalloc {
 @private_kernel
 fn call_stack_cache(root: u64) -> u64 noalloc {
     root_caches(root) + rt.offset_of(RootPageCaches, calls)
+}
+
+@private_kernel
+fn large_blocks(root: u64) -> u64 noalloc {
+    root_caches(root) + rt.offset_of(RootPageCaches, blocks)
 }
 
 // Indices follow the memory report's 14 rows.
@@ -434,6 +457,10 @@ fn drain_mappings(root: u64) noalloc {
         }
         i = i + 1
     }
+    let mut more = true
+    while more {
+        more = give_back_block(root)
+    }
     let stacks = rt.borrow_mut(TaskStackCache, task_stack_cache(root))
     let mut dirty = stacks.dirty_head
     stacks.dirty_head = 0
@@ -479,32 +506,276 @@ fn slab_owner(ctx: u64) -> u64 noalloc {
 
 @private_kernel
 fn acquire_pages(root: u64, n: u64, dirty: u64) -> u64 noalloc {
-    if n > page_bin_size(9) {
-        pages(n)
+    let i = page_class(n)
+    let p = if root == 0 {
+        0
+    } else if i <= 5 {
+        take_page(root, i)
     } else {
-        let i = page_class(n)
-        let p = if root == 0 {
-            0
-        } else if i <= 5 {
-            take_page(root, i)
-        } else {
-            take_mapping(root, i)
-        }
-        if p == 0 {
-            pages(page_bin_size(i))
-        } else {
-            let mut end = n
-            if i == 9 && dirty == 0 {
-                let page = guard_size()
-                if cold_page(p + 262144) && reset_stack(p + page, n - page) {
-                    end = page
-                }
+        take_mapping(root, i)
+    }
+    if p == 0 {
+        pages(page_bin_size(i))
+    } else {
+        let mut end = n
+        if i == 9 && dirty == 0 {
+            let page = guard_size()
+            if cold_page(p + 262144) && reset_stack(p + page, n - page) {
+                end = page
             }
-            if dirty < end {
-                rt.zero(p + dirty, end - dirty)
-            }
-            p
         }
+        if dirty < end {
+            rt.zero(p + dirty, end - dirty)
+        }
+        p
+    }
+}
+
+// Pages for n bytes, and the size to release them with. A kept block can be
+// larger than the request, so over the last bin that size is the true extent.
+@private_kernel
+fn acquire_extent(root: u64, n: u64, dirty: u64) -> Pair noalloc {
+    if n <= page_bin_size(9) {
+        Pair(first: acquire_pages(root, n, dirty), second: n)
+    } else {
+        let block = if root == 0 {
+            Pair(first: 0, second: 0)
+        } else {
+            take_block(root, n)
+        }
+        if block.first == 0 {
+            let extent = aligned(n, guard_size())
+            Pair(first: pages(extent), second: extent)
+        } else {
+            if dirty < n {
+                clear_block(block.first + dirty, block.first + n)
+            }
+            block
+        }
+    }
+}
+
+@private_kernel
+fn block_row(blocks: u64, i: u64) -> u64 noalloc {
+    blocks + rt.offset_of(LargeBlocks, rows) + i * 16
+}
+
+@private_kernel
+fn remove_row(blocks: u64, i: u64) noalloc {
+    let b = rt.borrow_mut(LargeBlocks, blocks)
+    let last = b.state.count - 1
+    let mut at = i
+    while at < last {
+        rt.copy(block_row(blocks, at), block_row(blocks, at + 1), 16)
+        at = at + 1
+    }
+    b.state.count = last
+}
+
+// The oldest row that has a mapping, or has none, or the count.
+@private_kernel
+fn oldest_row(blocks: u64, mapped: bool) -> u64 noalloc {
+    let count = rt.borrow(CacheState, blocks).count
+    let mut i = 0
+    while i < count && (rt.load64(block_row(blocks, i)) != 0) != mapped {
+        i = i + 1
+    }
+    i
+}
+
+// The row that fits n bytes best without wasting over a third of the block, or
+// the count. Of equal ones the newest, whose pages are most likely in a cache.
+@private_kernel
+fn fitting_row(blocks: u64, n: u64, mapped: bool) -> u64 noalloc {
+    let count = rt.borrow(CacheState, blocks).count
+    let mut found = count
+    let mut best = n + (n >> 1)
+    let mut i = 0
+    while i < count {
+        let row = block_row(blocks, i)
+        let extent = rt.load64(row + 8)
+        if extent >= n && extent <= best && (rt.load64(row) != 0) == mapped {
+            found = i
+            best = extent
+        }
+        i = i + 1
+    }
+    found
+}
+
+@private_kernel
+fn take_block(root: u64, n: u64) -> Pair noalloc {
+    let blocks = large_blocks(root)
+    let b = rt.borrow_mut(LargeBlocks, blocks)
+    let mut p = 0
+    let mut extent = 0
+    lock(blocks)
+    let count = b.state.count
+    let mut i = fitting_row(blocks, n, true)
+    if i != count {
+        p = rt.load64(block_row(blocks, i))
+        extent = rt.load64(block_row(blocks, i) + 8)
+        b.kept = b.kept - extent
+    } else {
+        i = fitting_row(blocks, n, false)
+        if i != count {
+            let proven = b.proven + rt.load64(block_row(blocks, i) + 8)
+            b.proven = if proven < b.cap {
+                proven
+            } else {
+                b.cap
+            }
+        }
+    }
+    if i != count {
+        remove_row(blocks, i)
+    }
+    unlock(blocks)
+    Pair(first: p, second: extent)
+}
+
+// Clears a reused block. Where the last user left pages untouched, dropping the
+// range costs less than writing it and keeps those pages out of memory.
+@private_kernel
+fn clear_block(start: u64, end: u64) noalloc {
+    let page = guard_size()
+    let mut at = start
+    while at < end {
+        let edge = (at & (0 - 2097152)) + 2097152
+        let next = if edge < end {
+            edge
+        } else {
+            end
+        }
+        let first = aligned(at, page)
+        let last = next & (0 - page)
+        if first < last
+            && cold_page(first + (((last - first) >> 1) & (0 - page)))
+            && reset_stack(first, last - first) {
+            rt.zero(at, first - at)
+            rt.zero(last, next - last)
+        } else {
+            rt.zero(at, next - at)
+        }
+        at = next
+    }
+}
+
+@private_kernel
+fn unmap_leaving(blocks: u64, p: u64, extent: u64) noalloc {
+    unmap(p, extent)
+    let left = rt.atomic_fetch_add64(
+        blocks + rt.offset_of(LargeBlocks, leaving),
+        0 - extent,
+        Release,
+    )
+}
+
+// Each turn either settles the block or makes room by unmapping the oldest one
+// outside the lock.
+@private_kernel
+fn release_block_pages(root: u64, p: u64, extent: u64) noalloc {
+    let blocks = large_blocks(root)
+    let b = rt.borrow_mut(LargeBlocks, blocks)
+    let leaving = blocks + rt.offset_of(LargeBlocks, leaving)
+    let mut settled = extent > b.cap
+    let mut kept = false
+    if settled {
+        unmap(p, extent)
+    }
+    while !settled {
+        let mut gone = p
+        let mut size = extent
+        lock(blocks)
+        if extent <= b.proven && b.kept + extent > b.proven {
+            let row = block_row(blocks, oldest_row(blocks, true))
+            gone = rt.load64(row)
+            size = rt.load64(row + 8)
+            rt.store64(row, 0)
+            b.kept = b.kept - size
+        } else {
+            settled = true
+            kept = extent <= b.proven
+            let mapping = if kept {
+                gone = 0
+                b.kept = b.kept + extent
+                p
+            } else {
+                0
+            }
+            // The cap holds fewer blocks than there are rows, so a full table
+            // has a row without a mapping.
+            if b.state.count == 64 {
+                remove_row(blocks, oldest_row(blocks, false))
+            }
+            let row = block_row(blocks, b.state.count)
+            rt.store64(row, mapping)
+            rt.store64(row + 8, extent)
+            b.state.count = b.state.count + 1
+        }
+        if gone != 0 {
+            let before = rt.atomic_fetch_add64(leaving, size, Relaxed)
+        }
+        unlock(blocks)
+        if gone != 0 {
+            unmap_leaving(blocks, gone, size)
+        }
+    }
+    if kept {
+        rt.atomic_store64(deep_stacks(task_stack_cache(root)), host_nanos(1) | 1, Release)
+    }
+}
+
+// Unmaps the oldest kept block. With none left it forgets what was proven, so
+// the next blocks have to pay again before one is kept.
+@private_kernel
+fn give_back_block(root: u64) -> bool noalloc {
+    let blocks = large_blocks(root)
+    let b = rt.borrow_mut(LargeBlocks, blocks)
+    let mut p = 0
+    let mut extent = 0
+    lock(blocks)
+    let i = oldest_row(blocks, true)
+    if i == b.state.count {
+        b.state.count = 0
+        b.proven = 0
+    } else {
+        p = rt.load64(block_row(blocks, i))
+        extent = rt.load64(block_row(blocks, i) + 8)
+        b.kept = b.kept - extent
+        remove_row(blocks, i)
+        let before = rt.atomic_fetch_add64(
+            blocks + rt.offset_of(LargeBlocks, leaving),
+            extent,
+            Relaxed,
+        )
+    }
+    unlock(blocks)
+    if p != 0 {
+        unmap_leaving(blocks, p, extent)
+    }
+    p != 0
+}
+
+// The system refused a mapping. True if it is worth asking again, because this
+// run gave blocks back or another of its workers is doing so.
+@private_kernel
+fn reclaim_blocks() -> bool noalloc {
+    let root = bound_root()
+    if root == 0 {
+        false
+    } else {
+        let mut freed = false
+        while give_back_block(root) {
+            freed = true
+        }
+        if !freed
+            && rt.atomic_load64(large_blocks(root) + rt.offset_of(LargeBlocks, leaving), Acquire)
+                != 0 {
+            yield_worker()
+            freed = true
+        }
+        freed
     }
 }
 
@@ -523,10 +794,14 @@ fn page_extent(n: u64) -> u64 noalloc {
 
 @private_kernel
 fn release_pages(p: u64, n: u64) noalloc {
+    let root = bound_root()
     if n > page_bin_size(9) {
-        unmap(p, n)
+        if root == 0 {
+            unmap(p, n)
+        } else {
+            release_block_pages(root, p, n)
+        }
     } else {
-        let root = bound_root()
         let i = page_class(n)
         let kept = if root == 0 {
             false
