@@ -234,6 +234,7 @@ pkg fn drift_stop[Event: inert + shareable + send](
         Some(take all) => take all,
         None => list.new(),
     }
+    tx.owned.plain = false
     tx.owned.abort = IndexAborted(box.new(Drifted(clone(name), take evidence)))
     Drift(take name)
 }
@@ -328,7 +329,7 @@ fn new_inline_charge[Event: inert + shareable + send](
     mut tx: TxState[Event],
     key: Bytes,
     bulk: bool,
-) -> Result[(u64, u64, Option[u32], Option[head_directory.Location]), store.Error] {
+) -> Result[(u64, u64, Option[u32], page_layout.PointPlace), store.Error] {
     if bulk {
         cache_collection(mut tx, key)?
         let ascending = pages.rows_ascending(tx.owned.ops.rows)
@@ -344,12 +345,12 @@ fn new_inline_charge[Event: inert + shareable + send](
                                 && beyond_right_edge(mut held, list.slice(key, 4, list.len(key)))
                         )
                 ) {
-                return Ok((0u64, map_height + depth + 1, Some(0u32), None))
+                return Ok((0u64, map_height + depth + 1, Some(0u32), page_layout.EMPTY_POINT_PLACE))
             }
         }
     }
     if let Some(height) = append_height(mut tx, key) {
-        return Ok((0u64, height, Some(0u32), None))
+        return Ok((0u64, height, Some(0u32), page_layout.EMPTY_POINT_PLACE))
     }
     charge_at(mut tx, key, None)
 }
@@ -373,6 +374,114 @@ fn save_new_inline[Event: inert + shareable + send](
     slot
 }
 
+// A put of the width the row already has, to a row this call read, in a draft with no layer
+// or index to consult: everything but the encoding is known before a byte is written.
+type HotPut: plain {
+    place: page_layout.PointPlace,
+    stamp: u64,
+    resident: u64,
+    frame: Option[u64],
+    ids: u64,
+    start: u64,
+    prior: u32,
+    slot: u64,
+    descends: bool
+}
+
+fn hot_put[Event: inert + shareable + send](
+    tx: TxState[Event],
+    key: Bytes,
+    size: u64,
+) -> Option[HotPut] {
+    let rows = view tx.owned.ops.rows
+    // Its flags sit above any count this lane takes.
+    let count = rows.count_word
+    let arena = view rows.arena?
+    let start = list.len(arena)
+    if count >= 2
+        || !tx.owned.plain
+        || !list.is_empty(tx.owned.below)
+        || !map.is_empty(tx.owned.append)
+        || size > tx.owned.limits.value
+        || size > list.capacity(arena) - start {
+        return None
+    }
+    let row = hot_row(tx, page_layout.stamp(page_layout.image_of(tx.base.collections.root)), key)?
+    if row.place.value == 0 || int.widen(row.prior) != 1 + size {
+        return None
+    }
+    let mut descends = false
+    if count == 1 {
+        match list.compare_bytes(pages.data_row(rows, 0).key, key) {
+            Equal => return None,
+            Greater => {
+                descends = true
+            },
+            Less => (),
+        }
+    }
+    let frame = match tx.owned.frame_bytes {
+        Some(current) => {
+            let after = int.saturating_add(current, 13 + list.len(key) + size)
+            if int.saturating_add(after, tx.owned.extra_bytes) - 16
+                > types.transaction_limit(tx.owned.limits) {
+                return None
+            }
+            Some(after)
+        },
+        None => None,
+    }
+    let ids = int.checked_add(tx.owned.ids, 6 * (int.widen(row.place.level) + 2) + 2)?
+    let charge = entry_len(list.len(key), size)
+    Some(HotPut(
+        place: row.place,
+        stamp: row.stamp,
+        resident: if tx.owned.retain_old {
+            int.saturating_add(tx.owned.resident, charge)
+        } else {
+            order.max(tx.owned.resident, charge)
+        },
+        frame: frame,
+        ids: ids,
+        start: start,
+        prior: row.prior,
+        slot: count,
+        descends: descends,
+    ))
+}
+
+fn finish_hot_put[Event: inert + shareable + send](
+    mut tx: TxState[Event],
+    take key: Bytes,
+    size: u64,
+    put: HotPut,
+    tail: bool,
+) {
+    let slot = put.slot
+    tx.owned.ops.rows.first[
+        slot
+    ] = Some(format.DataOp(
+        key: take key,
+        value: Some(format.PageSpan(int.truncate(put.start), int.truncate(size))),
+        trim: None,
+        prior: Some(put.prior),
+    ))
+    tx.owned.ops.rows.places[slot] = put.place
+    tx.owned.ops.rows.placed = put.stamp
+    tx.owned.ops.rows.count_word = if put.descends {
+        (slot + 1) | pages.DATA_ROWS_UNORDERED
+    } else {
+        slot + 1
+    }
+    if tail {
+        tx.owned.frame_tail = tx.owned.counts.rows
+    }
+    tx.owned.counts.rows += 1
+    tx.owned.resident = put.resident
+    tx.owned.frame_bytes = put.frame
+    tx.owned.wrote = true
+}
+
 pkg fn put_typed[Event: inert + shareable + send, V](
     mut tx: TxState[Event],
     registry: indexes.IndexRows,
@@ -388,6 +497,18 @@ pkg fn put_typed[Event: inert + shareable + send, V](
     let size = types.SCHEMA_PREFIX_BYTES + (std.codec.encoded_len(codec, v) ?=> |_| Limit(Value))
     let inline_limit = tx_collections_inline(tx)
     if option.is_none(bound_records) && size <= inline_limit {
+        if let Some(put) = hot_put(tx, p, size) {
+            hold_ids(mut tx, put.ids)
+            if let Some(mut arena) = tx.owned.ops.rows.arena {
+                list.put_word_le(mut arena, schema)
+                if let Error(_) = std.codec.encode(codec, mut arena, v) {
+                    list.truncate(mut arena, put.start)
+                    return Error(Limit(Value))
+                }
+            }
+            finish_hot_put(mut tx, take p, size, put, tail)
+            return Ok(())
+        }
         let frame = put_frame_len(tx, p, size, tx.owned.frame_bytes)?
         // Frame pricing already looked through every layer. Only an absent
         // edit grows the frame by the entire encoded put.
@@ -577,6 +698,7 @@ pkg fn put_encoded[Event: inert + shareable + send](
         preflight_index_edits(tx, edits, p)?
         if let Some(index_id) = replace(mut edits.duplicate, Ok(None))? {
             let name = indexes.find_index_name(tx_roots(tx).catalog, id, index_id)?
+            tx.owned.plain = false
             tx.owned.abort = IndexAborted(box.new(Duplicate(clone(name))))
             return Error(Conflict(take name))
         }

@@ -546,7 +546,9 @@ pkg type Prepared {
     exact: bool,
     admits_data: bool,
     admits_rows: bool,
-    disposition: PreparedDisposition
+    disposition: PreparedDisposition,
+    // Sealed with its page plan, by `seal_placed`.
+    placed: bool
 }
 
 pkg type PreparedPool = core.Cell[Option[Box[Prepared]]]
@@ -574,6 +576,7 @@ fn vacant_prepared() -> Prepared {
         admits_data: false,
         admits_rows: false,
         disposition: PrepareCommit,
+        placed: false,
     )
 }
 
@@ -711,10 +714,113 @@ fn move_prepared_rows(mut dst: pages.DataRows, mut src: pages.DataRows) {
         dst.arena = replace(mut src.arena, None)
         dst.count_word = src.count_word
         dst.first = replace(mut src.first, [None, None])
-        dst.paths = src.paths
+        dst.places = src.places
+        dst.placed = src.placed
         src.count_word = 0
-        src.paths = [None, None]
+        pages.clear_row_places(mut src)
     }
+}
+
+// Only an inline value of its base row's width: what `hot_put` stages.
+fn placed_row(rows: pages.DataRows, slot: u64) -> bool noalloc {
+    let Some(row) = view rows.first[slot] else {
+        return false
+    }
+    let Some(PageSpan(_, width)) = view row.value else {
+        return false
+    }
+    rows.places[slot].value != 0 && row.prior == Some(1 + width) && option.is_none(row.trim)
+}
+
+/// Seal and plan a draft of nothing but overwrites whose places this call's reads proved. None
+/// leaves the draft to `seal_prepared`, which also refuses a plan over the memory bound.
+pkg fn seal_placed(
+    mut owned: TxOwned,
+    base: pages.Roots,
+    track: core.Cell[TxTrack],
+    pool: PreparedPool,
+) -> Option[Box[Prepared]] {
+    let rows = view owned.ops.rows
+    let swap = !pages.rows_ascending(rows)
+    let count = if swap {
+        rows.count_word ^ pages.DATA_ROWS_UNORDERED
+    } else {
+        rows.count_word
+    }
+    if rows.placed == 0
+        || rows.placed != page_layout.stamp(page_layout.image_of(base.collections.root))
+        || count > 2
+        || owned.stream_ops.rows.count_word != 0
+        || option.is_some(view base.collections.replay)
+        || !owned.plain
+        || owned.own != 0
+        || match view owned.abort {
+            NoAbort => false,
+            RefusedBody(_) | IndexAborted(_) => true,
+        }
+        || option.is_some(view owned.keyed)
+        || option.is_some(view owned.window_commit)
+        || !map.is_empty(owned.ops.logs)
+        || !map.is_empty(owned.ops.cells)
+        || prof.enabled()
+        || !placed_row(rows, 0)
+        || (count == 2 && !placed_row(rows, 1)) {
+        return None
+    }
+    let mut draft = cell.replace(pool, None)?
+    if !is_inline_ran(draft.pages) {
+        draft.pages = InlineRan(empty_inline_draft())
+    }
+    let (left, right): (page_layout.PointPlace, Option[page_layout.PointPlace]) = if count == 1 {
+        (rows.places[0], None)
+    } else if swap {
+        (rows.places[1], Some(rows.places[0]))
+    } else {
+        (rows.places[0], Some(rows.places[1]))
+    }
+    let first_stamp = owned.private_from
+    let mut next = first_stamp
+    let mut charge = 0u64
+    let mut planned = false
+    if let InlineRan(mut out) = draft.pages {
+        planned = page_layout.plan_placed_overwrite(
+            mut out.data,
+            base.collections.root,
+            left,
+            right,
+            mut charge,
+        )
+            && result.is_ok(page_layout.stamp_inline_plan(mut out.data, mut next))
+            && result.is_ok(
+                bound bytes charge {
+                    ()
+                },
+            )
+        if !planned {
+            page_layout.clear_inline_plan(mut out.data)
+        }
+    }
+    if !planned {
+        cell.set(pool, Some(take draft))
+        return None
+    }
+    tx_track_raise_issued(track, next - 1)
+    draft.tiered = None
+    draft.live = owned.resident
+    move_prepared_rows(mut draft.ops, mut owned.ops.rows)
+    draft.order = if swap {
+        ReversePair
+    } else {
+        InOrder
+    }
+    draft.base_stamp = draft.ops.placed
+    draft.frame_tail = owned.frame_tail
+    draft.first_stamp = first_stamp
+    draft.admits_data = true
+    draft.admits_rows = true
+    draft.disposition = PrepareCommit
+    draft.placed = true
+    Some(take draft)
 }
 
 pkg fn seal_prepared[Event: inert + shareable + send](
@@ -936,6 +1042,18 @@ pkg fn overwrite_unshared(
     if count == 0 || count > 2 {
         return false
     }
+    if rows.placed != 0 {
+        // `seal_placed` orders a draft no other way.
+        let left = if let ReversePair = order {
+            count - 1
+        } else {
+            0
+        }
+        let right = count - 1 - left
+        if let (Some(first), Some(second)) = (placed_value(rows, left), placed_value(rows, right)) {
+            return page_layout.overwrite_unshared(mut tree.root, plan, first, second)
+        }
+    }
     let Some(first) = pages.data_row_value_bytes(rows, pager.ordered_slot(order, 0)) else {
         return false
     }
@@ -945,53 +1063,118 @@ pkg fn overwrite_unshared(
     page_layout.overwrite_unshared(mut tree.root, plan, first, second)
 }
 
+/// The size of the commit frame `stage_placed_rows` completes: the 37 bytes before its
+/// sections, the data section's head, and each row's tag, prior, two lengths and bytes.
+pkg fn placed_frame_bytes(rows: pages.DataRows) -> u64 noalloc {
+    let mut size = 42u64
+    for slot in 0 .. pages.data_row_count(rows) {
+        if let Some(row) = view rows.first[slot] {
+            size += 13 + list.len(row.key) + int.widen(option.unwrap(row.prior)) - 1
+        }
+    }
+    size
+}
+
+/// The section count and data section of a placed draft, in key order.
+pkg fn stage_placed_rows(mut out: Bytes, rows: pages.DataRows) {
+    let count = pages.data_row_count(rows)
+    list.push(mut out, 1u8)
+    list.push(mut out, 0u8)
+    let written: u32 = int.truncate(count)
+    list.put_word_le(mut out, written)
+    let swap = !pages.rows_ascending(rows)
+    for i in 0 .. count {
+        let slot = if swap {
+            count - 1 - i
+        } else {
+            i
+        }
+        let Some(row) = view rows.first[slot] else {
+            fail("store: a placed draft lost a row")
+        }
+        let Some(value) = placed_value(rows, slot) else {
+            fail("store: a placed draft lost a value")
+        }
+        list.push(mut out, 1u8)
+        let key_len: u32 = int.truncate(list.len(row.key))
+        list.put_word_le(mut out, key_len)
+        list.append(mut out, row.key)
+        list.put_word_le(mut out, option.unwrap(row.prior))
+        let width: u32 = int.truncate(list.len(value))
+        list.put_word_le(mut out, width)
+        list.append(mut out, value)
+    }
+}
+
+// The key the frame's tail keeps stays with the frame.
+fn retire_key(warm: WriterWarm, mut rows: pages.DataRows, slot: u64, tail: u64) {
+    let Some(format.DataOp(key: take key, ..)) = replace(mut rows.first[slot], None) else {
+        return ()
+    }
+    if tail != slot {
+        recycle_key_buf(warm, take key)
+    }
+}
+
+fn placed_value(rows: pages.DataRows, slot: u64) -> Option[View[Bytes]] in rows noalloc {
+    let Some(row) = view rows.first[slot] else {
+        return None
+    }
+    let Some(PageSpan(start, width)) = view row.value else {
+        return None
+    }
+    let Some(arena) = view rows.arena else {
+        return None
+    }
+    let from: u64 = int.widen(start)
+    Some(list.slice(arena, from, from + int.widen(width)))
+}
+
 pkg fn recycle_prepared(
     pool: PreparedPool,
     cache: core.Cell[TxLocalCache],
-    warm: core.Cell[WriterWarm],
+    warm: WriterWarm,
     take prepared_box: Box[Prepared],
 ) {
     let mut draft = take prepared_box
     recycle_row_arena(cache, mut draft.ops)
     let tail_slot = draft.frame_tail
     if pages.data_row_count(draft.ops) <= 2u64 {
-        if let Some(take op0) = replace(mut draft.ops.first[0u64], None) {
-            let format.DataOp(key: take key0, ..) = take op0
-            if tail_slot != 0u64 {
-                recycle_key_buf(warm, take key0)
-            }
-        }
-        if let Some(take op1) = replace(mut draft.ops.first[1u64], None) {
-            let format.DataOp(key: take key1, ..) = take op1
-            if tail_slot != 1u64 {
-                recycle_key_buf(warm, take key1)
-            }
-        }
+        retire_key(warm, mut draft.ops, 0, tail_slot)
+        retire_key(warm, mut draft.ops, 1, tail_slot)
+        // Rows moving in bring their own places.
         draft.ops.count_word = 0u64
-        draft.ops.paths = [None, None]
+        draft.ops.placed = 0
         draft.ops.arena = None
         draft.ops.rest = None
     } else {
         draft.ops = pages.new_data_rows()
     }
-    if draft.stream_ops.count_word != 0u64 || option.is_some(draft.stream_ops.arena) {
-        draft.stream_ops = pages.new_data_rows()
-    }
-    if let InlineRan(mut plan) = draft.pages {
-        page_layout.clear_inline_plan(mut plan.data)
-        plan.streams = NoStreams
+    if draft.placed {
+        draft.placed = false
+        if let InlineRan(mut plan) = draft.pages {
+            page_layout.clear_inline_plan(mut plan.data)
+        }
     } else {
-        draft.pages = NoRanPages
+        if draft.stream_ops.count_word != 0u64 || option.is_some(draft.stream_ops.arena) {
+            draft.stream_ops = pages.new_data_rows()
+        }
+        if let InlineRan(mut plan) = draft.pages {
+            page_layout.clear_inline_plan(mut plan.data)
+            plan.streams = NoStreams
+        } else {
+            draft.pages = NoRanPages
+        }
+        draft.tiered_plan = None
+        draft.window_commit = None
+        draft.stream_callers = None
+        draft.keyed = None
+        draft.freed = None
     }
-    draft.tiered_plan = None
     draft.frame = None
     draft.order = InOrder
-    draft.window_commit = None
-    draft.stream_callers = None
-    draft.keyed = None
     draft.directory = KeepDirectory
     draft.keep_slots = false
-    draft.freed = None
     draft.exact = false
     draft.admits_rows = false
     cell.set(pool, Some(take draft))
@@ -1031,6 +1214,9 @@ pkg fn prepare_metered_pages(
     defer_streams: bool,
     stream_copy_bound: u64,
 ) -> Result[(), store.Error] {
+    if prepared.placed {
+        return Ok(())
+    }
     if pages.data_row_count(prepared.ops) == 0 && pages.data_row_count(prepared.stream_ops) == 0 {
         if let None = prepared.keyed {
             return Ok(())

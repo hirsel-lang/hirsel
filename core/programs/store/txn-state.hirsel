@@ -127,7 +127,10 @@ pkg opaque type TxOwned {
     own: u32,
     retain_old: bool,
     overlay: bool,
-    wrote: bool
+    wrote: bool,
+    // A writer call that still reads its head's own pages, all resident: no captured state, no
+    // Tiered attempt, no root of its own and no index stop.
+    plain: bool
 }
 
 pkg fn draft_record_bytes() -> u64 {
@@ -151,23 +154,15 @@ pkg type TxViewDirty: shareable + send {
 }
 
 fn invalidate_row_paths[Event: inert + shareable + send](mut tx: TxState[Event]) {
-    cell.with(
-        tx_local_cache(tx),
-        (),
-        fn(mut local: TxLocalCache, take _unit: ()) {
-            local.path.stamp = 0u64
-            local.path.next = 0u8
-            local.path.e0.row = None
-            local.path.e1.row = None
-        },
-    )
-    tx.owned.ops.rows.paths = [None, None]
+    forget_rows(tx)
+    pages.clear_row_places(mut tx.owned.ops.rows)
 }
 
 fn invalidate_tx_roots_cache[Event: inert + shareable + send](mut tx: TxState[Event]) {
+    tx.owned.plain = false
     tx.owned.base_collection = None
     tx.owned.append = map.new()
-    tx.owned.ops.rows.paths = [None, None]
+    invalidate_row_paths(mut tx)
     cell.with(
         tx_local_cache(tx),
         (),
@@ -175,10 +170,6 @@ fn invalidate_tx_roots_cache[Event: inert + shareable + send](mut tx: TxState[Ev
             local.catalog.stamp = 0u64
             local.catalog.count = 0u8
             local.catalog.next = 0u8
-            local.path.stamp = 0u64
-            local.path.next = 0u8
-            local.path.e0.row = None
-            local.path.e1.row = None
         },
     )
 }
@@ -871,7 +862,7 @@ fn finish_apply_put[Event: inert + shareable + send](
     old_charge: u64,
     charge: u64,
     prior: Option[u32],
-    path: Option[head_directory.Location],
+    place: page_layout.PointPlace,
     slot_order: u64,
     replaced: Option[u64],
     tail: bool,
@@ -886,12 +877,12 @@ fn finish_apply_put[Event: inert + shareable + send](
     if same_width_inline {
         let slot = pages.data_row_count(tx.owned.ops.rows) - 1
         if slot < 2 {
-            tx.owned.ops.rows.paths[slot] = path
+            tx.owned.ops.rows.places[slot] = place
         }
     } else if pages.data_row_count(tx.owned.ops.rows) > 2 && list.is_empty(tx.owned.below) {
         // Only the two inline slots can export a path. Cached base priors
         // still describe the immutable root, and staged keys win first.
-        tx.owned.ops.rows.paths = [None, None]
+        pages.clear_row_places(mut tx.owned.ops.rows)
     } else {
         invalidate_row_paths(mut tx)
     }
@@ -927,8 +918,8 @@ pkg fn apply_put[Event: inert + shareable + send](
         height,
         prior,
         path,
-    ): (u64, u64, Option[u32], Option[head_directory.Location]) = match append {
-        Some(height) => (0u64, height, Some(0u32), None),
+    ): (u64, u64, Option[u32], page_layout.PointPlace) = match append {
+        Some(height) => (0u64, height, Some(0u32), page_layout.EMPTY_POINT_PLACE),
         None => charge_at(mut tx, p, slot)?,
     }
     let _ = reserve_ids(mut tx, height)?
@@ -1270,9 +1261,9 @@ fn advance_append(
 fn put_charge[Event: inert + shareable + send](
     mut tx: TxState[Event],
     key: Bytes,
-) -> Result[(u64, u64, Option[u32], Option[head_directory.Location]), store.Error] {
+) -> Result[(u64, u64, Option[u32], page_layout.PointPlace), store.Error] {
     if let Some(height) = append_height(mut tx, key) {
-        return Ok((0u64, height, Some(0u32), None))
+        return Ok((0u64, height, Some(0u32), page_layout.EMPTY_POINT_PLACE))
     }
     let slot = pages.op_slot(tx.owned.ops, key)
     charge_at(mut tx, key, slot)
@@ -1284,7 +1275,7 @@ fn indexed_charge[Event: inert + shareable + send](
     tx: TxState[Event],
     map_height: u64,
     key: Bytes,
-) -> Option[(u64, u64, Option[u32], Option[head_directory.Location])] {
+) -> Option[(u64, u64, Option[u32], page_layout.PointPlace)] {
     if option.is_some(tx.attempt)
         || option.is_some(tx.owned.roots)
         || option.is_some(tx.owned.base_collection)
@@ -1309,27 +1300,28 @@ fn indexed_charge[Event: inert + shareable + send](
     } else {
         capture.stored_row_charge(list.len(key), int.widen(stored - 1))
     }
-    let height = map_height + int.widen(page_layout.level(page_layout.image_of(root))) + 1
-    Some((price, height, Some(stored), Some(place)))
+    let level = page_layout.level(page_layout.image_of(root))
+    let height = map_height + int.widen(level) + 1
+    Some((price, height, Some(stored), page_layout.searched_place(place.path, level)))
 }
 
 fn charge_at[Event: inert + shareable + send](
     mut tx: TxState[Event],
     key: Bytes,
     slot: Option[u64],
-) -> Result[(u64, u64, Option[u32], Option[head_directory.Location]), store.Error] {
+) -> Result[(u64, u64, Option[u32], page_layout.PointPlace), store.Error] {
     if option.is_none(tx.shared) {
         if let Some((stamp, map_height)) = tx_collections_resident_info(tx) {
             if option.is_none(slot) && list.is_empty(tx.owned.below) {
-                if let Some(hit) = exchange_row_path(tx, stamp, key, None) {
+                if let Some(hit) = hot_row(tx, stamp, key) {
                     let stored = hit.prior
                     let price = if tx.owned.retain_old || stored == 0 {
                         0u64
                     } else {
                         capture.stored_row_charge(list.len(key), int.widen(stored - 1))
                     }
-                    let height = map_height + int.widen(hit.child_depth) + 1
-                    return Ok((price, height, Some(stored), Some(hit.path)))
+                    let height = map_height + int.widen(hit.place.level) + 1
+                    return Ok((price, height, Some(stored), hit.place))
                 }
                 if let Some(known) = indexed_charge(tx, map_height, key) {
                     return Ok(known)
@@ -1344,7 +1336,7 @@ fn charge_at[Event: inert + shareable + send](
         let collections = tx_collections(tx)
         if pager.tiered_data_key(collections, key) {
             let height = transaction_write_height(tx, key)?
-            return Ok((0u64, height, None, None))
+            return Ok((0u64, height, None, page_layout.EMPTY_POINT_PLACE))
         }
         if let Some(checkpoint) = view collections.checkpoint {
             let id: u32 = list.word_be(key, 0)
@@ -1358,7 +1350,7 @@ fn charge_at[Event: inert + shareable + send](
             let root_level = pager.checkpoint_pinned_root_level(attempt, tx.pins, checkpoint, edge)?
             let height = tree_height(collections) + int.widen(root_level) + 1
             if tx.owned.retain_old && !journal_prior {
-                return Ok((0u64, height, None, None))
+                return Ok((0u64, height, None, page_layout.EMPTY_POINT_PLACE))
             }
             let (old, prior): (u64, Option[u32]) = match staged_at(tx, key, slot) {
                 Some(op) => (
@@ -1395,7 +1387,7 @@ fn charge_at[Event: inert + shareable + send](
                     )
                 },
             }
-            return Ok((old, height, prior, None))
+            return Ok((old, height, prior, page_layout.EMPTY_POINT_PLACE))
         }
     }
     cache_collection(mut tx, key)?
@@ -1407,7 +1399,7 @@ fn charge_at[Event: inert + shareable + send](
     }
     let journal_prior = kind != CellCollection && kind != LogCollection
     if tx.owned.retain_old && !journal_prior {
-        return Ok((0u64, height, None, None))
+        return Ok((0u64, height, None, page_layout.EMPTY_POINT_PLACE))
     }
     let staged_price: Option[(u64, Option[u32])] = match staged_at(tx, key, slot) {
         Some(op) => Some((
@@ -1424,7 +1416,7 @@ fn charge_at[Event: inert + shareable + send](
         None => None,
     }
     if let Some((old, prior)) = staged_price {
-        return Ok((old, height, prior, None))
+        return Ok((old, height, prior, page_layout.EMPTY_POINT_PLACE))
     }
     let inner = list.slice(key, 4, list.len(key))
     let Some(take held0) = replace(mut tx.owned.base_collection, None) else {
@@ -1432,7 +1424,7 @@ fn charge_at[Event: inert + shareable + send](
     }
     if kind == TableCollection && page_layout.count(page_layout.image_of(held0.root)) == 0 {
         tx.owned.base_collection = Some(take held0)
-        return Ok((0u64, height, Some(0u32), None))
+        return Ok((0u64, height, Some(0u32), page_layout.EMPTY_POINT_PLACE))
     }
     let mut held_col = take held0
     let mut cached_stored: Option[u32] = None
@@ -1461,8 +1453,8 @@ fn charge_at[Event: inert + shareable + send](
         }
         held_col.cursor = Some(take cur)
     }
-    let (stored, route): (u32, Option[head_directory.Location]) = match cached_stored {
-        Some(width) => (width, None),
+    let (stored, route): (u32, page_layout.PointPlace) = match cached_stored {
+        Some(width) => (width, page_layout.EMPTY_POINT_PLACE),
         None => {
             let use_point = (kind == TableCollection || kind == IndexCollection)
                 && option.is_none(tx.attempt)
@@ -1515,13 +1507,16 @@ fn charge_at[Event: inert + shareable + send](
                     let hint = if (kind == TableCollection || kind == IndexCollection)
                         && option.is_none(tx.attempt)
                         && option.is_none(tx.owned.roots) {
-                        Some(path)
+                        page_layout.searched_place(
+                            path.path,
+                            page_layout.level(page_layout.image_of(held_col.root)),
+                        )
                     } else {
-                        None
+                        page_layout.EMPTY_POINT_PLACE
                     }
                     (width, hint)
                 },
-                None => (0u32, None),
+                None => (0u32, page_layout.EMPTY_POINT_PLACE),
             }
         },
     }
@@ -1539,7 +1534,7 @@ fn charge_at[Event: inert + shareable + send](
     let inline_path = if kind == TableCollection || kind == IndexCollection {
         route
     } else {
-        None
+        page_layout.EMPTY_POINT_PLACE
     }
     Ok((old, height, prior, inline_path))
 }
@@ -1621,7 +1616,7 @@ pkg fn delete_refund[Event: inert + shareable + send](
         if option.is_none(collections.checkpoint) {
             if let None = staged_op(tx, key) {
                 let stamp = pages.tree_stamp(collections)
-                if let Some(hit) = exchange_row_path(tx, stamp, key, None) {
+                if let Some(hit) = hot_row(tx, stamp, key) {
                     let stored = hit.prior
                     let charge = if tx.owned.retain_old {
                         0u64
@@ -1918,23 +1913,22 @@ pkg fn reserve_ids[Event: inert + shareable + send](
     let Some(end) = int.checked_add(tx.owned.ids, 6 * height + 2) else {
         return Error(Limit(Ids))
     }
+    let first = tx.owned.ids + 1
+    hold_ids(mut tx, end)
+    Ok(first)
+}
+
+fn hold_ids[Event: inert + shareable + send](mut tx: TxState[Event], end: u64) {
     let track = if let TrackedCache(t) | WriterCache(_, t, _) = tx.cache {
         t
     } else {
         fail("store: reserving ids outside a writer")
     }
-    cell.with(
-        track,
-        end,
-        fn(mut state: TxTrack, take candidate: u64) {
-            if candidate > state.issued {
-                state.issued = candidate
-            }
-        },
-    )
-    let first = tx.owned.ids + 1
+    let held = cell.get(track)
+    if end > held.issued {
+        cell.set(track, TxTrack(issued: end, observed_info: held.observed_info))
+    }
     tx.owned.ids = end
-    Ok(first)
 }
 
 pkg fn note_read[Event: inert + shareable + send](
@@ -1954,7 +1948,23 @@ pkg fn fetch_logical[Event: inert + shareable + send](
     take key: Bytes,
     point_event: fn(take Bytes) -> Event,
 ) -> Result[Option[View[Bytes]], store.Error] in tx {
-    if let Some(staged) = staged_row(tx, key) {
+    let mut probed: Option[Option[page_inline.RowPath]] = None
+    if tx.owned.plain
+        && option.is_none(tx.reads)
+        && tx.owned.ops.rows.count_word == 0
+        && list.is_empty(tx.owned.below) {
+        if let WriterCache(_, _, warm) = tx.cache {
+            match writer_row(tx, warm, key) {
+                Ok(found) => {
+                    recycle_key_buf(warm, take key)
+                    return Ok(found)
+                },
+                Error(asked) => {
+                    probed = asked
+                },
+            }
+        }
+    } else if let Some(staged) = staged_row(tx, key) {
         if let Some(reads) = tx.reads {
             read.note(reads, point_event(take key))
         } else {
@@ -1962,7 +1972,11 @@ pkg fn fetch_logical[Event: inert + shareable + send](
         }
         return Ok(staged)
     }
-    let found = fetch_base(tx, key)?
+    let found = if option.is_some(probed) {
+        general_value(tx, key, probed)?
+    } else {
+        fetch_base(tx, key)?
+    }
     if let Some(reads) = tx.reads {
         read.note(reads, point_event(take key))
     } else {
@@ -1998,11 +2012,7 @@ pkg scoped type ReaderBindings {
 pkg scoped type TxCache =
     OwnCache
     | TrackedCache(View[core.Cell[TxTrack]])
-    | WriterCache(
-        View[core.Cell[TxLocalCache]],
-        View[core.Cell[TxTrack]],
-        View[core.Cell[WriterWarm]],
-    )
+    | WriterCache(View[core.Cell[TxLocalCache]], View[core.Cell[TxTrack]], View[WriterWarm])
     | SnapshotCache(View[Latest[catalog.ReaderCache]], View[Arc[catalog.ReaderCache]])
 
 fn cache_track(cache: TxCache) -> Option[View[core.Cell[TxTrack]]] in cache noalloc {
@@ -2045,7 +2055,7 @@ fn initial_frame(journaled: bool) -> (Option[u64], u64) {
 
 pkg fn reserve_turn_draft(
     cache: core.Cell[TxLocalCache],
-    warm: core.Cell[WriterWarm],
+    warm: WriterWarm,
     start: TxStart,
     limit: u64,
 ) -> u64 {
@@ -2129,7 +2139,7 @@ pkg fn ready_row_arena(cache: core.Cell[TxLocalCache]) {
     )
 }
 
-fn drop_turn_draft(cache: core.Cell[TxLocalCache], warm: core.Cell[WriterWarm]) {
+fn drop_turn_draft(cache: core.Cell[TxLocalCache], warm: WriterWarm) {
     clear_tx_cache(cache, false)
     drop_recycled_keys(warm)
 }
@@ -2161,6 +2171,7 @@ pkg fn begin_resident_owned[Event: inert + shareable + send](
             owned.frame_tail = frame_tail
             owned.frame_bytes = frame_bytes
             owned.limits = start.limits
+            owned.plain = plain_scope(scope)
             return take owned
         }
     }
@@ -2176,7 +2187,20 @@ pkg fn begin_owned[Event: inert + shareable + send](
     } else {
         false
     }
-    new_owned(start, own_cache)
+    let mut owned = new_owned(start, own_cache)
+    owned.plain = plain_scope(scope)
+    take owned
+}
+
+fn plain_scope[Event: inert + shareable + send](scope: TxViews[Event]) -> bool {
+    if let WriterCache(_, _, _) = scope.cache {
+        option.is_none(scope.shared)
+            && option.is_none(view scope.attempt)
+            && option.is_none(view scope.base.catalog.checkpoint)
+            && option.is_none(view scope.base.collections.checkpoint)
+    } else {
+        false
+    }
 }
 
 pkg fn begin_tx[Event: inert + shareable + send](
@@ -2218,6 +2242,7 @@ fn new_owned(start: TxStart, own_cache: bool) -> Box[TxOwned] {
         below: list.new(),
         own: 0,
         counts: ZERO_STAGE_COUNTS,
+        plain: false,
     ))
 }
 
@@ -2247,10 +2272,14 @@ pkg fn release_empty_tx[Event: inert + shareable + send](take tx: TxState[Event]
     let WriterCache(slot, _, _) = cache else {
         return
     }
+    release_empty_owned(slot, take empty)
+}
+
+/// `release_empty_tx` for a record no Tx holds. It leaves the slot spare or vacant.
+pkg fn release_empty_owned(slot: core.Cell[TxLocalCache], take empty: Box[TxOwned]) {
     if empty.own != 0
         || list.capacity(empty.below) != 0
-        || pages.data_row_count(empty.ops.rows) != 0
-        || pages.data_row_count(empty.stream_ops.rows) != 0
+        || empty.ops.rows.count_word | empty.stream_ops.rows.count_word != 0
         || match view empty.keyed {
             Some(_) => true,
             None => false,
@@ -2279,6 +2308,7 @@ pkg fn release_empty_tx[Event: inert + shareable + send](take tx: TxState[Event]
         || !map.is_empty(empty.ops.cells)
         || !map.is_empty(empty.ops.logs)
         || list.len(pages.data_rows_arena(empty.ops.rows)) != 0 {
+        clear_tx_cache(slot, true)
         return
     }
     let mut owned = take empty
@@ -2409,7 +2439,8 @@ fn fork_owned[Event: inert + shareable + send](tx: TxState[Event]) -> TxOwned {
             .new(TxLocalCache(
             scratch: view_scratch(share_tx_view(tx_local_cache(tx))),
             catalog: EMPTY_CATALOG_CACHE,
-            path: EMPTY_PATH_CACHE,
+            row0: EMPTY_HOT_ROW,
+            row1: EMPTY_HOT_ROW,
         ))),
         stream_ops: pages.empty_ops(),
         window_commit: None,
@@ -2418,6 +2449,7 @@ fn fork_owned[Event: inert + shareable + send](tx: TxState[Event]) -> TxOwned {
         below: clone(tx.owned.below),
         own: 0,
         counts: tx.owned.counts,
+        plain: false,
     )
 }
 

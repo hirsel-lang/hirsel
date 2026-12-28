@@ -111,11 +111,94 @@ pkg fn resident_table_fetch_with[Event: inert + shareable + send, R](
     }
 }
 
+// The writer's read of an inline row in the call's own base: one probe and one descent. The
+// place it proves serves the put of the same key and its page plan. An error leaves the row to
+// the general read, with what the point index said when it was asked.
+fn writer_row[Event: inert + shareable + send](
+    tx: TxState[Event],
+    warm: WriterWarm,
+    key: Bytes,
+) -> Result[Option[View[Bytes]], Option[Option[page_inline.RowPath]]] in tx {
+    let n = list.len(key)
+    if !tx.owned.plain || n < 4 || n > 4 + POINT_INDEX_KEY_MAX {
+        return Error(None)
+    }
+    let root = view tx.base.collections.root
+    let stamp = page_layout.stamp(page_layout.image_of(root))
+    let collection: u32 = list.word_be(key, 0)
+    let held = cell.get(warm.rows)
+    let known = stamp != 0 && held.stamp == stamp && held.collection == collection
+    let mut shared = held.top
+    let (top, slot) = if known {
+        page_layout.known_rows(root, int.widen(held.slot)) ?=> None
+    } else {
+        page_layout.resident_rows(root, key, int.widen(held.slot)) ?=> None
+    }
+    if !known {
+        shared = page_layout.placed_top(top)
+        cell.set(
+            warm.rows,
+            HotRows(stamp: stamp, collection: collection, slot: int.truncate(slot), top: shared),
+        )
+    }
+    let inner = list.slice(key, 4, n)
+    let hash = point_hash(collection, inner)
+    let hint = point_probe(warm.point, hash)
+    match page_layout.resident_point(
+        top,
+        slot,
+        shared,
+        inner,
+        option.unwrap_or(hint, page_inline.EMPTY_ROW_PATH),
+    ) {
+        Ok(Some((value, place))) => {
+            if hint != Some(place.path) {
+                point_learn(warm.point, hash, place.path)
+            }
+            remember_writer_row(
+                warm,
+                TxHotRow(
+                    stamp: stamp,
+                    words: short_words(key),
+                    place: place,
+                    prior: int.truncate(1 + list.len(value)),
+                    len: int.truncate(n),
+                ),
+            )
+            Ok(Some(value))
+        },
+        Ok(None) => {
+            if option.is_some(hint) {
+                point_learn(warm.point, hash, page_inline.EMPTY_ROW_PATH)
+            }
+            Ok(None)
+        },
+        Error(_) => Error(Some(hint)),
+    }
+}
+
 fn fetch_base[Event: inert + shareable + send](
     tx: TxState[Event],
     key: Bytes,
 ) -> Result[Option[View[Bytes]], store.Error] in tx {
-    match base_row(tx, key, true)? {
+    let mut probed: Option[Option[page_inline.RowPath]] = None
+    if let WriterCache(_, _, warm) = tx.cache {
+        match writer_row(tx, warm, key) {
+            Ok(found) => return Ok(found),
+            Error(asked) => {
+                probed = asked
+            },
+        }
+    }
+    general_value(tx, key, probed)
+}
+
+fn general_value[Event: inert + shareable + send](
+    tx: TxState[Event],
+    key: Bytes,
+    probed: Option[Option[page_inline.RowPath]],
+) -> Result[Option[View[Bytes]], store.Error] in tx {
+    match general_row(tx, key, true, probed)? {
         Some(Some(value)) => Ok(Some(value)),
         Some(None) => fail("store: a value read left its body unread"),
         None => Ok(None),
@@ -129,7 +212,7 @@ pkg fn base_present[Event: inert + shareable + send](
     tx: TxState[Event],
     key: Bytes,
 ) -> Result[bool, store.Error] {
-    Ok(option.is_some(base_row(tx, key, false)?))
+    Ok(option.is_some(general_row(tx, key, false, None)?))
 }
 
 fn found_value(found: Option[View[Bytes]]) -> Option[Option[View[Bytes]]] in found {
@@ -141,10 +224,11 @@ fn found_value(found: Option[View[Bytes]]) -> Option[Option[View[Bytes]]] in fou
 
 // The committed row for key: None when absent, else its value, or None in place of the value
 // when `body` is false and the value is an external body left unread.
-fn base_row[Event: inert + shareable + send](
+fn general_row[Event: inert + shareable + send](
     tx: TxState[Event],
     key: Bytes,
     body: bool,
+    probed: Option[Option[page_inline.RowPath]],
 ) -> Result[Option[Option[View[Bytes]]], store.Error] in tx {
     if list.len(key) < 4 {
         return Ok(None)
@@ -292,11 +376,13 @@ fn base_row[Event: inert + shareable + send](
     }
     // The writer already has a cross-call hint. Keep its two local slots for
     // fetch -> put, without probing both caches on every read.
-    let hint = if use_point {
+    let hint = if let Some(known) = probed {
+        known
+    } else if use_point {
         point_index_probe(tx, table_id, inner)
     } else {
-        match peek_row_path(tx, stamp, key) {
-            Some(row) => Some(row.path.path),
+        match hot_row(tx, stamp, key) {
+            Some(row) => Some(row.place.path),
             None => None,
         }
     }
@@ -304,12 +390,13 @@ fn base_row[Event: inert + shareable + send](
     if let Some(path) = hint {
         if let Some(data) = page_layout.resident_hint(root, inner, path) {
             if use_point && remember {
-                let row = TxRowPath(
-                    prior: int.truncate(1 + list.len(data)),
-                    path: head_directory.Location(path),
-                    child_depth: page_layout.level(page_layout.image_of(root)),
+                remember_row(
+                    tx,
+                    stamp,
+                    key,
+                    page_layout.searched_place(path, page_layout.level(page_layout.image_of(root))),
+                    int.truncate(1 + list.len(data)),
                 )
-                let _ = exchange_row_path(tx, stamp, key, Some(row))
             }
             return Ok(Some(Some(data)))
         }
@@ -338,12 +425,16 @@ fn base_row[Event: inert + shareable + send](
         Some(ResidentValue(data)) => {
             if remember {
                 let prior: u32 = int.truncate(1 + list.len(data))
-                let row = TxRowPath(
-                    prior: prior,
-                    path: location,
-                    child_depth: page_layout.level(page_layout.image_of(root)),
+                remember_row(
+                    tx,
+                    stamp,
+                    key,
+                    page_layout.searched_place(
+                        location.path,
+                        page_layout.level(page_layout.image_of(root)),
+                    ),
+                    prior,
                 )
-                let _ = exchange_row_path(tx, stamp, key, Some(row))
             }
             Ok(Some(Some(data)))
         },
@@ -359,12 +450,16 @@ fn base_row[Event: inert + shareable + send](
             pager.tiered_seek(attempt, SeekOperation)
             if remember {
                 let prior = page_layout.slot_prior(page_layout.image_of(leaf), slot)
-                let row = TxRowPath(
-                    prior: prior,
-                    path: location,
-                    child_depth: page_layout.level(page_layout.image_of(root)),
+                remember_row(
+                    tx,
+                    stamp,
+                    key,
+                    page_layout.searched_place(
+                        location.path,
+                        page_layout.level(page_layout.image_of(root)),
+                    ),
+                    prior,
                 )
-                let _ = exchange_row_path(tx, stamp, key, Some(row))
             }
             Ok(Some(Some(view resident)))
         },

@@ -1,7 +1,7 @@
 type OrderedScratch {
     track: core.Cell[txn.TxTrack],
     cache: core.Cell[txn.TxLocalCache],
-    warm: core.Cell[txn.WriterWarm],
+    warm: txn.WriterWarm,
     prepared: txn.PreparedPool
 }
 
@@ -135,21 +135,33 @@ fn dir_batch_staged_bytes(db: Db) -> u64 noalloc {
 }
 
 fn turn_captures_tiered(mut db: Db) -> bool {
-    let prior = match db.turn_batch {
-        BatchActive(mut active) => replace(mut active.resident, None),
-        BatchIdle(_) => None,
-    }
-    if let Some(known) = prior {
-        let roots = view pages.holder_heads(db.holders)[0].roots
-        if option.is_none(pages.holder_bases(db.holders))
-            && option.is_none(roots.collections.checkpoint)
-            && pages.tree_stamp(roots.collections) == known.root
-            && pages.tree_stamp(roots.catalog) == known.catalog
-            && txn.tree_generation(roots.collections) == known.generation {
-            return false
+    if let BatchActive(mut active) = db.turn_batch {
+        if let Some(known) = view active.resident {
+            let roots = view pages.holder_heads(db.holders)[0].roots
+            if pages.tree_stamp(roots.collections) == known.root
+                && option.is_none(pages.holder_bases(db.holders))
+                && option.is_none(roots.collections.checkpoint)
+                && pages.tree_stamp(roots.catalog) == known.catalog
+                && txn.tree_generation(roots.collections) == known.generation {
+                return false
+            }
+            active.resident = None
         }
     }
     call_captures_tiered(db, 0)
+}
+
+// An overwrite in place changes only the collection tree's stamp in what the turn remembers.
+fn carry_inline_turn(mut db: Db, from: u64, to: u64) -> bool {
+    if let BatchActive(mut active) = db.turn_batch {
+        if let Some(mut known) = active.resident {
+            if known.root == from && to != 0 {
+                known.root = to
+                return true
+            }
+        }
+    }
+    false
 }
 
 // Inline edits preserve collection residency. Only carry that fact to the
@@ -1080,7 +1092,8 @@ fn turn_frame_admitted(db: Db, ran: RanDraft) -> Option[u64] {
 
 type TurnCommit {
     ticket: Ticket,
-    window_slot: Option[u64]
+    window_slot: Option[u64],
+    remembered: bool
 }
 
 // Commits same-width overwrites in one page walk when no snapshot shares an
@@ -1135,6 +1148,15 @@ fn commit_unshared_in_turn(mut db: Db, mut ran: RanDraft) -> Option[TurnCommit] 
             coalesce_turn_stream_edits(mut active.streams, mut ran.draft.stream_ops)
         }
     }
+    let mut remembered = false
+    if ran.draft.placed {
+        let from = ran.draft.base_stamp
+        let to = pages.tree_stamp(pages.holder_heads(db.holders)[0].roots.collections)
+        if let Some(scratch) = view db.writer_scratch.scratch {
+            txn.carry_hot_rows(scratch.warm, from, to)
+        }
+        remembered = carry_inline_turn(mut db, from, to)
+    }
     db.accounting.resident = ran.draft.live
     pages.advance_head(mut db.holders, 0u64, ran.info.at)
     db.accounting.changes += 1
@@ -1165,6 +1187,7 @@ fn commit_unshared_in_turn(mut db: Db, mut ran: RanDraft) -> Option[TurnCommit] 
             mark: Journal(sequence, head.id, head.head),
         ),
         window_slot: window_slot,
+        remembered: remembered,
     ))
 }
 
@@ -1621,6 +1644,67 @@ pub fn serve_ordered_in_turn(
     }
 }
 
+type PlacedFrame {
+    prepared: Box[txn.Prepared],
+    ci: CallInfo,
+    start: u64,
+    size: u64,
+    group_limit: u64,
+    single_hint: bool
+}
+
+// `frame_draft` for a draft of placed overwrites, which has one data section and holds every
+// prior. A frame the open group has no room for, or one large enough to compress, goes there.
+fn frame_placed(
+    db: Db,
+    base: pages.PageTree,
+    ci: CallInfo,
+    take prepared: Box[txn.Prepared],
+) -> Result[Box[txn.Prepared], Capacity] {
+    let DiskDb(state) = view db.mode else {
+        return Ok(take prepared)
+    }
+    if let DirJournal(directory) = view state.backend {
+        let (start, available) = directory_commit_room(db, directory)
+        let size = txn.placed_frame_bytes(prepared.ops)
+        if size <= available && size <= db.limits.frame && size < format.COMMIT_ZSTD1_MIN_BYTES {
+            let group = journal.draft_group(directory)
+            return cell.with(
+                journal.group_buffer(group),
+                PlacedFrame(
+                    prepared: take prepared,
+                    ci,
+                    start,
+                    size,
+                    group_limit: journal.group_limit(group),
+                    single_hint: journal.group_single_hint(group),
+                ),
+                stage_placed_frame,
+            )
+        }
+    }
+    frame_draft(db, base, ci, false, take prepared)
+}
+
+fn stage_placed_frame(
+    mut active: Bytes,
+    take input: PlacedFrame,
+) -> Result[Box[txn.Prepared], Capacity] {
+    let PlacedFrame(prepared: take held, ci, start, size, group_limit, single_hint) = take input
+    let mut draft = take held
+    list.truncate(mut active, start)
+    pager.reserve_group_frame_hint(mut active, size, group_limit, single_hint)?
+    list.put_word_le(mut active, 0x00010011u64 | ((size - 16) << 32))
+    list.put_word_le(mut active, 0u64)
+    list.put_word_le(mut active, ci.id.branch)
+    list.put_word_le(mut active, ci.id.version)
+    list.put_word_le(mut active, ci.at)
+    txn.stage_placed_rows(mut active, draft.ops)
+    assert(list.len(active) == start + size)
+    draft.frame = Some(InGroup(size))
+    Ok(take draft)
+}
+
 fn finish_draft_in_turn[R, A](
     mut db: Db,
     take value: Result[R, A],
@@ -1632,7 +1716,9 @@ fn finish_draft_in_turn[R, A](
         let info = draft.info
         let reads = replace(mut draft.reads, None)
         recycle_ran_draft(mut db, take draft)
-        remember_inline_turn(mut db, true)
+        if !committed.remembered {
+            remember_inline_turn(mut db, true)
+        }
         stage_turn_frame(mut db, frame)?
         return Ok(committed_outcome(take value, committed.ticket, info, take reads))
     }
@@ -1724,15 +1810,19 @@ fn run_draft_in_turn_once[R, A](
             ) {
                 CheckedDraft(Prepared(take value, take draft)) => {
                     let mut prepared = take draft
-                    match prepare_writer_pages(db, head.roots, track, None, no_pins, mut prepared) {
-                        Ok(
-                            (),
-                        ) => match frame_draft(
-                            db,
-                            head.roots.collections,
-                            ci,
-                            false,
-                            take prepared,
+                    let placed = prepared.placed
+                    let paged = if placed {
+                        Ok(())
+                    } else {
+                        prepare_writer_pages(db, head.roots, track, None, no_pins, mut prepared)
+                    }
+                    match take paged {
+                        Ok(()) => match (
+                            if placed {
+                                frame_placed(db, head.roots.collections, ci, take prepared)
+                            } else {
+                                frame_draft(db, head.roots.collections, ci, false, take prepared)
+                            }
                         ) {
                             Ok(take framed) => Prepared(take value, take framed),
                             Error(problem) => RolledBack(Refused(Allocation(problem))),
@@ -1752,7 +1842,15 @@ fn run_draft_in_turn_once[R, A](
             (take finished, txn.tx_track_issued(track))
         }
         let ran = run_attempt_steps(steps, perform)
-        txn.reset_tx_local_cache(local_cache)
+        // A placed draft released its state, and with it the cache.
+        let placed = if let (Ok(Ok(Ok((Prepared(_, draft), _)))), _) = view ran {
+            draft.placed
+        } else {
+            false
+        }
+        if !placed {
+            txn.reset_tx_local_cache(local_cache)
+        }
         take ran
     }
     match take caught {
@@ -1770,11 +1868,19 @@ fn run_draft_in_turn_once[R, A](
             }
             match take result {
                 Prepared(take outcome, take prepared) => {
+                    let info = CallInfo(id: ci.id, at: ci.at, seed: ci.seed, trace: None)
+                    if prepared.placed {
+                        return finish_draft_in_turn(
+                            mut db,
+                            take outcome,
+                            txn.RanDraft(draft: take prepared, info: info, reads: None),
+                        )
+                    }
                     let accepted: Ran[
                         R,
                         A,
                     ] = txn.prepared_into_ran(
-                        CallInfo(id: ci.id, at: ci.at, seed: ci.seed, trace: None),
+                        info,
                         take outcome,
                         take prepared,
                         None,

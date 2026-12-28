@@ -1895,7 +1895,11 @@ fn tx_start(db: Db) -> txn.TxStart {
         store: StoreId(hi: db.store.hi, lo: db.store.lo),
         ids: pages.holder_next_node(db.holders),
         resident: db.accounting.resident,
-        retain_old: retaining(db),
+        retain_old: (
+            list.len(pages.holder_heads(db.holders)) > 1
+                || !list.is_empty(pages.holder_pins(db.holders))
+        )
+            && retaining(db),
         journaled: is_disk(db),
         limits: StoreLimits(frame: db.limits.frame, value: db.limits.value, meta: db.limits.meta),
         overlay: is_overlay(db),
@@ -2004,48 +2008,64 @@ fn execute_draft[R, A](
         None => None,
     }
     let finished: Finished[R, A] = {
-        let scope = txn.TxViews(
-            // The resident writer needs the exact leaf and update path on a hit.
-            // A directory probe would still require the same tree descent.
-            bank: if skip_untouched {
-                None
-            } else {
-                Some(view bank)
-            },
-            base: view base,
-            bases: view bases,
-            shared: None,
-            reads: reads,
-            cache: match scratch {
-                Some(s) => WriterCache(view s.cache, view track, view s.warm),
-                None => TrackedCache(view track),
-            },
-            attempt: view attempt,
-            pins: match view checkpoint {
-                Some(held) => LayeredPins(view pins, view held),
-                None => SinglePins(view pins),
-            },
-        )
         let writes = write_index_service(registry)
         let mut draft = BodyDraft(
             grant: None,
-            scope: scope,
-            owned: Some(
-                if reuse {
-                    txn.begin_resident_owned(scope, start)
+            scope: txn.TxViews(
+                // The resident writer needs the exact leaf and update path on a hit.
+                // A directory probe would still require the same tree descent.
+                bank: if skip_untouched {
+                    None
                 } else {
-                    txn.begin_owned(scope, start)
+                    Some(view bank)
+                },
+                base: view base,
+                bases: view bases,
+                shared: None,
+                reads: reads,
+                cache: match scratch {
+                    Some(s) => WriterCache(view s.cache, view track, view s.warm),
+                    None => TrackedCache(view track),
+                },
+                attempt: view attempt,
+                pins: match view checkpoint {
+                    Some(held) => LayeredPins(view pins, view held),
+                    None => SinglePins(view pins),
                 },
             ),
+            owned: None,
             store_id: start.store,
             info: ci,
             sink: None,
             has_bank: !skip_untouched,
             overlay: start.overlay,
         )
+        draft.owned = Some(
+            if reuse {
+                txn.begin_resident_owned(draft.scope, start)
+            } else {
+                txn.begin_owned(draft.scope, start)
+            },
+        )
         let outcome = body(mut draft, writes)
-        if let Some(take held) = replace(mut draft.owned, None) {
-            let mut state = txn.bind_tx_owned(scope, draft.store_id, draft.has_bank, take held)
+        if let Some(take ended) = replace(mut draft.owned, None) {
+            let mut held = take ended
+            if reuse && result.is_ok(outcome) {
+                if let Some(lent) = scratch {
+                    if let Some(
+                        take prepared,
+                    ) = txn.seal_placed(mut held, base, track, lent.prepared) {
+                        txn.release_empty_owned(lent.cache, take held)
+                        return CheckedDraft(Prepared(take outcome, take prepared))
+                    }
+                }
+            }
+            let mut state = txn.bind_tx_owned(
+                draft.scope,
+                draft.store_id,
+                draft.has_bank,
+                take held,
+            )
             if skip_untouched && result.is_ok(outcome) && txn.can_skip_body(state) {
                 let Ok(take value) = take outcome else {
                     fail("store: skipped a failed call")

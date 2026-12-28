@@ -188,6 +188,235 @@ pkg fn collection_slot(
     Some((view root.kids[slot], raw_inline_value(raw, cell)?))
 }
 
+/// Where a row of a Memory Table or Index sits: its collection-map slot, the level of that
+/// collection's root, the path below it, and the offset of its inline value in the leaf.
+/// A zero offset leaves the row to an ordinary search from the path. `known` is false for a
+/// row no read placed. A placed value also has what planning an overwrite asks of its pages:
+/// each one's copy charge in eight-byte units, root first, and whether two overwrites below
+/// that root may share one plan.
+pkg type PointPlace: plain {
+    path: page_inline.RowPath,
+    charges: Inline[u16, 4],
+    map_slot: u16,
+    value: u16,
+    level: u8,
+    known: bool,
+    pairs: bool
+}
+
+pkg const EMPTY_POINT_PLACE: PointPlace = PointPlace(
+    path: page_inline.EMPTY_ROW_PATH,
+    charges: [0u16; 4],
+    map_slot: 0u16,
+    value: 0u16,
+    level: 0u8,
+    known: false,
+    pairs: false,
+)
+
+pkg fn searched_place(path: page_inline.RowPath, level: u8) -> PointPlace noalloc {
+    PointPlace(
+        path: path,
+        charges: [0u16; 4],
+        map_slot: 0u16,
+        value: 0u16,
+        level: level,
+        known: true,
+        pairs: false,
+    )
+}
+
+// Add one page of a descent to its place. False leaves the row unplaced.
+fn place_page(mut place: PointPlace, page: Page, depth: u64, sibling: bool) -> bool noalloc {
+    let units = direct_copy_units(page)
+    if page.loose || depth >= 4 || units > 65535 {
+        return false
+    }
+    place.charges[depth] = int.truncate(units)
+    if sibling && !direct_sibling_ok(page) {
+        place.pairs = false
+    }
+    true
+}
+
+/// The hot root of the Memory Table or Index that `key` belongs to, in a single-leaf
+/// collection map, and its map slot. `guess` is a candidate only.
+pkg fn resident_rows(
+    root: Arc[Page],
+    key: Bytes,
+    guess: u64,
+) -> Option[(View[Arc[Page]], u64)] in root noalloc {
+    let raw = view root.image.raw
+    let fields: u64 = list.word_le(raw, 0)
+    if root.image.domain != CollectionMap || fields & 255 != 0 {
+        return None
+    }
+    let collection = list.slice(key, 0, 4)
+    let mut slot = guess
+    let mut cell = page_inline.matched_cell(raw, guess, collection)
+    if cell == 0 {
+        let (at, hit) = search_slots(raw, collection, fields)
+        if !hit {
+            return None
+        }
+        slot = at
+        cell = raw_cell_offset(raw, at)
+    }
+    // Descriptor bytes 52 and 53: a Table or an Index, resident in Memory.
+    let kind: u16 = list.word_le(raw, cell + 55)
+    if raw[cell] != 0 || (kind != 1 && kind != 2) {
+        return None
+    }
+    let Some(HotPage(top)) = list.get(root.kids, slot) else {
+        return None
+    }
+    Some((top, slot))
+}
+
+/// What every row placed below one collection root shares: the root's copy charge in
+/// eight-byte units, zero if none can be placed there, and whether its pages let two
+/// overwrites share a plan. An overwrite in place changes neither.
+pkg type PlacedTop: plain {
+    units: u16,
+    pairs: bool
+}
+
+pkg fn placed_top(top: Page) -> PlacedTop noalloc {
+    let units = direct_copy_units(top)
+    PlacedTop(
+        units: if top.loose || units > 65535 {
+            0
+        } else {
+            int.truncate(units)
+        },
+        pairs: level(top.image) != 2 || list.len(top.kids) <= 1 || direct_kids_branch(top),
+    )
+}
+
+/// What `resident_rows` found at `slot` of this same root.
+pkg fn known_rows(root: Arc[Page], slot: u64) -> Option[(View[Arc[Page]], u64)] in root noalloc {
+    let Some(HotPage(top)) = list.get(root.kids, slot) else {
+        return None
+    }
+    Some((top, slot))
+}
+
+/// Read one row below a collection root in a single descent. The pages prove `hint`; a wrong
+/// one costs a search. An error leaves the row to the general read: its value is external or
+/// its path is too deep to carry.
+pkg fn resident_point(
+    top: Arc[Page],
+    slot: u64,
+    shared: PlacedTop,
+    inner: Bytes,
+    hint: page_inline.RowPath,
+) -> Result[Option[(View[Bytes], PointPlace)], ()] in top noalloc {
+    let mut page = view top
+    let mut rem = hint
+    let mut found = 0u64
+    let mut place = searched_place(hint, top.image.raw[0])
+    place.map_slot = int.truncate(slot)
+    place.charges[0u64] = shared.units
+    place.pairs = shared.pairs
+    let mut depth = 0u64
+    let mut sibling = false
+    let mut placed = shared.units != 0
+    while !page_inline.row_path_empty(rem) limit 4 {
+        let (at, next) = page_inline.row_path_step(rem)
+        rem = next
+        placed = (depth == 0 || place_page(mut place, page, depth, sibling)) && placed
+        if page_inline.row_path_empty(next) {
+            found = page_inline.matched_cell(page.image.raw, at, inner)
+            break
+        }
+        let Some(HotPage(kid)) = list.get(page.kids, at) else {
+            break
+        }
+        sibling = list.len(page.kids) > 1
+        page = kid
+        depth += 1
+    }
+    if found == 0 {
+        place.pairs = shared.pairs
+        placed = shared.units != 0
+        let Some((leaf, at)) = walk_cell(top, inner, mut place, mut placed) else {
+            return Ok(None)
+        }
+        page = leaf
+        found = at
+    }
+    let leaf = view page.image.raw
+    if leaf[found] != 0 || page_inline.row_path_empty(place.path) {
+        return Error(())
+    }
+    let width: u16 = list.word_le(leaf, found + 1)
+    let start = found + 3
+    if placed {
+        place.value = int.truncate(start)
+    }
+    Ok(Some((list.slice(leaf, start, start + int.widen(width)), place)))
+}
+
+fn walk_cell(
+    root: Arc[Page],
+    key: Bytes,
+    mut place: PointPlace,
+    mut placed: bool,
+) -> Option[(View[Arc[Page]], u64)] in root noalloc {
+    let mut page = view root
+    let mut route = 0u64
+    let mut shift = 0u64
+    let mut sibling = false
+    let width = list.len(key)
+    let short = width == 8 || width == 4
+    let whole = if short {
+        short_key(key, width)
+    } else {
+        0
+    }
+    loop forever {
+        let raw = view page.image.raw
+        let fields: u64 = list.word_le(raw, 0)
+        let p = (fields >> 32) & 65535
+        let position = if short && p < width && list.len(page.heads) >= 2 {
+            indexed_short(raw, page.heads, key, whole, fields, p, width)
+        } else {
+            indexed_position(raw, page.heads, key, fields)
+        }
+        let at = position & 65535
+        let hit = position > 65535
+        placed = (shift == 0 || place_page(mut place, page, shift >> 4, sibling)) && placed
+        if fields & 255 == 0 {
+            if !hit {
+                return None
+            }
+            place.path = if shift > 48 {
+                page_inline.EMPTY_ROW_PATH
+            } else {
+                page_inline.row_path(route | (1u64 << shift), at)
+            }
+            return Some((page, position >> 16))
+        }
+        if at == 0 {
+            return None
+        }
+        let child = if hit {
+            at
+        } else {
+            at - 1
+        }
+        let Some(HotPage(next)) = list.get(page.kids, child) else {
+            return None
+        }
+        if shift <= 48 {
+            route |= (child + 1) << shift
+        }
+        sibling = list.len(page.kids) > 1
+        page = next
+        shift += 16
+    }
+}
+
 pkg fn collection_residency(
     root: Arc[Page],
     key: Bytes,
@@ -435,36 +664,39 @@ fn matched_position(slot: u64, cell: u64) -> u64 noalloc {
     (cell << 16) | slot
 }
 
+// The bytes of a four or eight byte key, first byte highest.
+fn short_key(key: Bytes, width: u64) -> u64 noalloc {
+    if width == 4 {
+        let id: u32 = list.word_be(key, 0)
+        return (int.widen(id) : u64) << 32
+    }
+    list.word_be(key, 0)
+}
+
+// `whole` is `short_key(key, width)`.
 fn indexed_short(
     raw: Bytes,
     heads: List[u64],
     key: Bytes,
+    whole: u64,
     fields: u64,
     p: u64,
     width: u64,
 ) -> u64 noalloc {
     let n = list.len(heads)
     let first = first_key_slot(int.truncate(fields))
-    let whole: u64 = if width == 4 {
-        let id: u32 = list.word_be(key, 0)
-        (int.widen(id) : u64) << 32
-    } else {
-        list.word_be(key, 0)
-    }
     if p != 0 {
-        let shift = 64 - p * 8
+        let shift = int.wrapping_sub(64, p << 3)
         let stored: u64 = list.word_be(raw, HEADER + p - 8)
-        let prefix = stored << shift
-        let needle = (whole >> shift) << shift
-        if prefix != needle {
-            return if prefix < needle {
+        if (stored ^ (whole >> shift)) << shift != 0 {
+            return if stored << shift < (whole >> shift) << shift {
                 n
             } else {
                 first
             }
         }
     }
-    let wanted = whole << (8 * p)
+    let wanted = whole << (p << 3)
     let tail = width - p
     if first == 0 && n > 1 && tail <= 5 {
         let base: u64 = list.word_be(raw, HEADER + p + 2)
@@ -607,7 +839,7 @@ fn indexed_position(raw: Bytes, heads: List[u64], key: Bytes, fields: u64) -> u6
         return slot
     }
     if (width == 8 || width == 4) && p < width && n >= 2 {
-        return indexed_short(raw, heads, key, fields, p, width)
+        return indexed_short(raw, heads, key, short_key(key, width), fields, p, width)
     }
     let first = first_key_slot(int.truncate(fields))
     if p != 0 {
