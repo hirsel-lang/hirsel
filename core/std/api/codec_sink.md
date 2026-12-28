@@ -7,7 +7,5 @@ return `CountOverflow(n)` if the count exceeds the wire width.
 
 An encoder can forward its sink to a checked helper or to a component codec
 through `codec.emit_with`. Only the codec implementation constructs sinks.
-The generated encoder for a fixed record may supply its size as a reservation
-hint. A refused hint leaves subsequent writes to admit their own storage.
 
 [Value codec contract](codec.md)
