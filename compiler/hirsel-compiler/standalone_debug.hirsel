@@ -861,6 +861,25 @@ fn closure_name(m: source.syntax.Module, c: check.Checked, k: u64) -> String {
     take suffix
 }
 
+/// What one pass over the bodies of a link finds for the reports beside the remarks.
+pub type BodyReports {
+    // Which of the reports to find rows for.
+    for_census: bool,
+    for_facts: bool,
+    // By function, the traffic members of its census row.
+    moves: Map[u32, String],
+    // By the body's row in the session.
+    facts: Map[u64, native.WholeStackBodyFacts],
+}
+
+pub fn body_reports(for_census: bool, for_facts: bool) -> BodyReports {
+    BodyReports(for_census: for_census, for_facts: for_facts, moves: map.new(), facts: map.new())
+}
+
+pub fn no_body_reports() -> BodyReports {
+    body_reports(false, false)
+}
+
 type CensusJob {
     k: u64,
     sym: member.Symbol,
@@ -902,6 +921,7 @@ fn census_row(
     placed: Option[u64],
     runtime: List[String],
     sources: Map[lower.ForwardSite, evidence.ForwardSource],
+    known: Map[u32, String],
     job: CensusJob,
     mut sel_scratch: direct.SelectionScratch,
 ) -> Result[(String, u64, String), String] {
@@ -909,7 +929,9 @@ fn census_row(
     let name = census_name(m, c, s, runtime, job.sym)
     let mut moves = ir.empty_text()
     if let member.Function(id) = job.sym {
-        if let Some(base) = placed {
+        if let Some(found) = map.get(known, id) {
+            moves = clone(found)
+        } else if let Some(base) = placed {
             if let Some(slot) = ir.map_get(s.inputs.index, id) {
                 let sec = mem.sections[job.cs]
                 let b = native.input_body(s.inputs.rows[slot])
@@ -943,6 +965,18 @@ pub fn frame_census(
     s: native.Session,
     image: Bytes,
     report_moves: bool,
+) -> Result[List[(String, u64, String)], String] {
+    frame_census_with(m, c, s, image, report_moves, no_body_reports())
+}
+
+/// `frame_census`, given what `remarks_sidecar` found on the way for the same image.
+pub fn frame_census_with(
+    m: source.syntax.Module,
+    c: check.Checked,
+    s: native.Session,
+    image: Bytes,
+    report_moves: bool,
+    found: BodyReports,
 ) -> Result[List[(String, u64, String)], String] {
     let mut out: List[(String, u64, String)] = ir.empty_list()
     let Some(link) = native.checked_link(s) else {
@@ -1027,7 +1061,9 @@ pub fn frame_census(
                         arm_deepest(code, mem.exec)
                     }
                 }
-                let cost = if let member.Function(id) = sym && option.is_some(placed) {
+                let cost = if let member.Function(
+                    id,
+                ) = sym && option.is_some(placed) && !map.contains(found.moves, id) {
                     if let Some(slot) = ir.map_get(s.inputs.index, id) {
                         list.len(native.input_body(s.inputs.rows[slot]).insts)
                             + list.len(mem.exec.insns)
@@ -1069,6 +1105,7 @@ pub fn frame_census(
                             placed,
                             runtime,
                             sources,
+                            found.moves,
                             jobs[idx],
                             mut sel_scratch,
                         ) {
@@ -1134,6 +1171,7 @@ pub fn frame_census(
                         placed,
                         runtime,
                         sources,
+                        found.moves,
                         jobs[idx],
                         mut sel_scratch,
                     )?,
@@ -1641,6 +1679,20 @@ fn fast_move_rows(
     }
 }
 
+type RemarkRows {
+    definitions: List[String],
+    costs: List[(String, u64, String)],
+    census: Option[String],
+    facts: Option[native.WholeStackBodyFacts],
+}
+
+// What each body's pass finds beside its remarks: the names for a census row, and the
+// provider operations for the whole-stack facts.
+type RemarkWants {
+    census: Option[List[String]],
+    facts: Option[List[(String, u64)]],
+}
+
 type RemarkJob {
     k: u64,
     cs: u64,
@@ -1664,7 +1716,8 @@ fn remark_job_rows(
     mut r: CostRows,
     mut enc_scratch: x86_64.BackendScratch,
     no_forwarding: List[lower.ForwardRemark],
-) -> Result[(List[String], List[(String, u64, String)]), String] {
+    wants: RemarkWants,
+) -> Result[RemarkRows, String] {
     let mem = view link.members[job.k]
     let input = view s.inputs.rows[job.slot]
     let b = native.input_body(input)
@@ -1688,6 +1741,8 @@ fn remark_job_rows(
         traffic: take traffic,
         moves: take moves,
         backend_decisions: take backend_decisions,
+        census: take census,
+        facts: take facts,
     ) = evidence.body_report_bundle(
         b,
         mem,
@@ -1696,6 +1751,14 @@ fn remark_job_rows(
         want_traffic,
         target,
         s.x86_v3,
+        match view wants.census {
+            Some(runtime) => {
+                let own = census_name(m, c, s, runtime, member.Function(job.id))
+                Some(body_names(m, c, take own, mem))
+            },
+            None => None,
+        },
+        view wants.facts,
         mut enc_scratch,
     )?
     let body_placed = match placed {
@@ -1841,7 +1904,12 @@ fn remark_job_rows(
     }
     let cost_rows = replace(mut r.rows, ir.empty_list())
     r.index = map.new()
-    Ok((take rows, take cost_rows))
+    Ok(RemarkRows(
+        definitions: take rows,
+        costs: take cost_rows,
+        census: take census,
+        facts: take facts,
+    ))
 }
 
 type FastRemarks =
@@ -1882,6 +1950,7 @@ fn fast_source_remarks(
     c: check.Checked,
     s: native.Session,
     image: Bytes,
+    mut found: BodyReports,
     mut work: lower.Passes,
 ) -> Result[FastRemarks, String] {
     let mut at_clock = native.clock_ns()
@@ -1934,6 +2003,18 @@ fn fast_source_remarks(
         }
     }
     let n = list.len(jobs)
+    let wants = RemarkWants(
+        census: if found.for_census {
+            Some(direct.runtime_names())
+        } else {
+            None
+        },
+        facts: if found.for_facts {
+            Some(direct.provider_ops())
+        } else {
+            None
+        },
+    )
     let workers = if n >= 2 {
         native.par_width(n, None)
     } else {
@@ -1982,8 +2063,16 @@ fn fast_source_remarks(
                         mut r,
                         mut enc_scratch,
                         no_forwarding,
+                        wants,
                     ) {
-                        Ok((take d_rows, take c_rows)) => {
+                        Ok(
+                            RemarkRows(
+                                definitions: take d_rows,
+                                costs: take c_rows,
+                                census: census,
+                                facts: facts,
+                            ),
+                        ) => {
                             let def_len_at = list.len(buf)
                             put_par_u64(mut buf, 0u64)
                             let def_start = list.len(buf)
@@ -2007,6 +2096,19 @@ fn fast_source_remarks(
                                 list.append(mut buf, string.as_bytes(tail))
                             }
                             patch_par_u64(mut buf, cost_len_at, list.len(buf) - cost_start)
+                            match view census {
+                                Some(text) => {
+                                    ir.push(mut buf, 1u8)
+                                    put_par_str(mut buf, text)
+                                }
+                                None => ir.push(mut buf, 0u8),
+                            }
+                            match view facts {
+                                Some(row) => {
+                                    native.put_whole_stack_facts(mut buf, jobs[j].slot, row)
+                                }
+                                None => ir.push(mut buf, 0u8),
+                            }
                         }
                         Error(take msg) => {
                             let mut err_buf: Bytes = [1u8]
@@ -2043,9 +2145,6 @@ fn fast_source_remarks(
             if let Some((_, take msg)) = take first_err {
                 return Error(take msg)
             }
-            if total_used >= 400000000 {
-                return Ok(RemarkPageList(pages: source_remarks(m, c, s, image, mut work)?))
-            }
             let mut cursor: List[u64] = ir.empty_list()
             ir.fill(mut cursor, workers, 9u64)
             let mut def_spans: List[(u64, u64, u64)] = list.with_capacity(n)
@@ -2064,6 +2163,25 @@ fn fast_source_remarks(
                 if c_len > 0 {
                     ir.push(mut cost_spans, (w, c_start, c_start + c_len))
                 }
+                let has_census = parts[w][cursor[w]] == 1u8
+                cursor[w] += 1
+                if has_census {
+                    let text = get_par_str(parts[w], mut cursor[w])
+                    ir.map_insert(mut found.moves, jobs[j].id, take text)
+                }
+                let has_facts = parts[w][cursor[w]] == 1u8
+                cursor[w] += 1
+                if has_facts {
+                    let Some(
+                        (slot, take row),
+                    ) = native.take_whole_stack_facts(parts[w], mut cursor[w]) else {
+                        return Error("a report worker sent truncated facts")
+                    }
+                    ir.map_insert(mut found.facts, slot, take row)
+                }
+            }
+            if total_used >= 400000000 {
+                return Ok(RemarkPageList(pages: source_remarks(m, c, s, image, mut work)?))
             }
             native.lap(mut at_clock, mut spent)
             lower.pass_attributed(mut work, n, 0, spent)
@@ -2089,9 +2207,11 @@ fn fast_source_remarks(
     let no_forwarding: List[lower.ForwardRemark] = ir.empty_list()
     let mut limited = 0u64
     for j in 0u64 .. n {
-        let (
-            take d_rows,
-            take c_rows,
+        let RemarkRows(
+            definitions: take d_rows,
+            costs: take c_rows,
+            census: take census,
+            facts: take facts,
         ) = remark_job_rows(
             m,
             c,
@@ -2106,7 +2226,14 @@ fn fast_source_remarks(
             mut r,
             mut enc_scratch,
             no_forwarding,
+            wants,
         )?
+        if let Some(take text) = take census {
+            ir.map_insert(mut found.moves, jobs[j].id, take text)
+        }
+        if let Some(take row) = take facts {
+            ir.map_insert(mut found.facts, jobs[j].slot, take row)
+        }
         for row in view d_rows {
             evidence.add_remark(mut definitions, row, "", "")
         }
@@ -2132,7 +2259,8 @@ pub fn remarks_json(
     image: Bytes,
 ) -> Result[Bytes, String] {
     let mut work = lower.no_passes()
-    match fast_source_remarks(m, c, s, image, mut work)? {
+    let mut found = no_body_reports()
+    match fast_source_remarks(m, c, s, image, mut found, mut work)? {
         RemarkSlices(parts: parts, def_spans: def_spans, cost_spans: cost_spans) => {
             Ok(evidence.remarks_json_slices(parts, def_spans, cost_spans))
         }
@@ -2161,6 +2289,20 @@ pub fn remarks_sidecar(
     image: Bytes,
     mut work: lower.Passes,
 ) -> Result[Option[(String, Bytes)], String] {
+    let mut found = no_body_reports()
+    remarks_sidecar_with(m, c, s, image, mut found, mut work)
+}
+
+/// `remarks_sidecar`, which compiles each body again to explain it. `found` gets the rows it asks
+/// for, so no other report has to do the same.
+pub fn remarks_sidecar_with(
+    m: source.syntax.Module,
+    c: check.Checked,
+    s: native.Session,
+    image: Bytes,
+    mut found: BodyReports,
+    mut work: lower.Passes,
+) -> Result[Option[(String, Bytes)], String] {
     if list.len(image) < 4
         || image[0] != 0x7fu8
         || image[1] != b'E'
@@ -2168,7 +2310,7 @@ pub fn remarks_sidecar(
         || image[3] != b'F' {
         return Ok(None)
     }
-    match fast_source_remarks(m, c, s, image, mut work)? {
+    match fast_source_remarks(m, c, s, image, mut found, mut work)? {
         RemarkSlices(parts: parts, def_spans: def_spans, cost_spans: cost_spans) => {
             Ok(Some(evidence.detached_debug_slices(image, parts, def_spans, cost_spans)?))
         }
