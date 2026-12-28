@@ -5,7 +5,7 @@ cache := $(HOME)/.cache/hirsel-bench-peers/odiff
 scenes := hd uhd ui edges quiet noisy alpha ignore layout
 files := ui noisy uhd
 
-.PHONY: all binaries verify
+.PHONY: all binaries inputs verify
 all: binaries verify
 
 binaries: peer corpus water.rgba
@@ -43,17 +43,24 @@ water.rgba: peer
 corpus: $(root)corpus.c
 	gcc -std=c17 -O3 -Wall -Wextra -Werror $< -o $@
 
-verify: binaries
+inputs: binaries
+	@set -eu; for scene in $(scenes); do \
+	    for flags in 0 1 4 5; do ./corpus $$scene $$flags > $$scene-$$flags.in; done; \
+	done
+	@set -eu; for scene in $(files); do \
+	    ./hirsel prepare $$scene-1.in 1 $$scene; \
+	    ./corpus $$scene 130 > $$scene-png.cfg; ./corpus $$scene 194 > $$scene-jpg.cfg; \
+	done
+
+verify: inputs
 	@set -eu; for scene in $(scenes); do \
 	    for flags in 0 1 4 5; do \
-	        pair=$$scene-$$flags.in; ./corpus $$scene $$flags > $$pair; \
+	        pair=$$scene-$$flags.in; \
 	        ./peer batch $$pair 1 zig.answer; ./hirsel batch $$pair 1 hirsel.answer; \
 	        cmp zig.answer hirsel.answer; \
 	    done; \
 	done
 	@set -eu; for scene in $(files); do \
-	    ./hirsel prepare $$scene-1.in 1 $$scene; \
-	    ./corpus $$scene 130 > $$scene-png.cfg; ./corpus $$scene 194 > $$scene-jpg.cfg; \
 	    for ext in png jpg; do \
 	        for mode in serial parallel; do \
 	            ./peer $$mode $$scene-$$ext.cfg 1 absent absent check.png $$scene-a.$$ext $$scene-b.$$ext > zig.result; \

@@ -1,11 +1,10 @@
 # Image comparison
 
 `bash hirsel-perf/run --rows odiff` measures
-[image_diff](https://github.com/hirsel-lang/codecs/tree/63e68889c9e20aad1fb282e1b3bacef1b833d1a2/image_diff)
-and [image_core](https://github.com/hirsel-lang/codecs/tree/849415eaf3ffc70cd7651cdc8a0d63bfab8b8c80/image_core)
+[image_diff and image_core](https://github.com/hirsel-lang/codecs/tree/96d090a08978f32a91d257300ffdbc84f0b8afbf)
 against [odiff](https://github.com/dmtrKovalenko/odiff/tree/1fccc46a5d7672df967971b98b3aae47cb0bd67a).
 Use `--rows odiff/edges-aa-mask` for one row. The independent workspace
-pins both packages independently of the JPEG workload.
+keeps both image packages at the same revision.
 
 ## Setup
 
@@ -53,23 +52,28 @@ output initialization and painting. Hirsel reuses the caller's output
 storage. Zig uses the normal allocation behavior of `diff.diff`, which
 calls `diff.compare` after the layout check.
 
-Each file job reads both files, decodes them, compares, draws over a copy
-and encodes a level-one PNG. The peer calls `saveImageWithFormat` with a
-Linux memory file as its sink. Its separate `encodePngAlloc` API would
-bypass band selection. Serial jobs use one CPU on both sides. Zig's
-Linux CPU count follows affinity, so the upstream PNG band selector falls
-back to one encoder. Parallel jobs allow concurrent decode and the peer's
-band encoder. The JPEG threshold is zero to select the accurate DCT.
-The jobs compare the decoded input digests and decode each output PNG
-back to RGBA. PNG byte lengths and phase times are reported separately.
-Writing to disk, output verification and hashing are outside the measured interval.
+Each file job reads both files, decodes them, compares, draws over a
+copy and encodes a PNG. Hirsel encodes as the `image_diff` command does,
+with unfiltered rows at level two. The peer writes unfiltered rows at
+level one. It calls `saveImageWithFormat` with a Linux memory file as
+its sink, because its separate `encodePngAlloc` API would bypass band
+selection. The PNG inputs have adaptively filtered rows. Serial jobs use
+one CPU on both sides. Zig's Linux CPU count follows affinity, so the
+upstream PNG band selector falls back to one encoder. Parallel jobs
+allow concurrent decode and the peer's band encoder. The JPEG threshold
+is zero to select the accurate DCT. The jobs compare the decoded input
+digests and decode each output PNG back to RGBA. PNG byte lengths and
+phase times are reported separately. Writing to disk, output
+verification and hashing are outside the measured interval.
 
-Setup compares binary answers for every kernel row and checks both input
-and result digests for every file row before sampling. The pinned answers
-cover result kind, count, exact binary64 percentage, ordered lines and
-columns, and all RGBA bytes. For more differential checks, generate
-independent batches in the setup directory. The generator accepts a
-nonzero seed and a pair count.
+Every sample of every row checks the digest of its answer against the
+pinned one, and file rows also check the digests of both decoded inputs.
+The pinned answers cover result kind, count, exact binary64 percentage,
+ordered lines and columns, and all RGBA bytes. In the setup directory,
+`make -f .../odiff/Makefile verify` compares the complete answers of
+both sides, for looking into a digest that differs. For more
+differential checks, generate independent batches there. The generator
+accepts a nonzero seed and a pair count.
 
 ```sh
 ./corpus 716261949 20000 > pairs
