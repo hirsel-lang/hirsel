@@ -127,11 +127,14 @@ A reservation or failed timing lock returns the affected row to the queue, up to
 and each attempt has the row's whole time limit. When no eligible host answers, the queue waits one second
 between probes and retries up to four times. Product rows run on general boxes.
 
-Every other row waits up to 35 minutes for a reserved PMU box that fits it when no other PMU box
+Every other row waits up to 20 minutes for a reserved PMU box that fits it when no other PMU box
 that fits it is open. While a row is timed on a PMU box, the miner holds the box in `tools/pick-box.reserved` under
 an owner that starts with `hirsel-perf-mine:`, so no other work starts there. The hold covers one row
-and lasts at most 30 minutes. It starts after preparation. The row waits up to an hour while someone
-else holds the box, then up to 10 minutes for the work already on it to end. A saved receipt whose
+and lasts at most 30 minutes. It starts after preparation. A box carries up to four rows: one is timed
+while the others are prepared elsewhere or wait, up to an hour, for their turn. A row waits up to 20
+minutes while someone else holds the box, then up to 10 minutes until the programs on it use at most
+1 CPU. `pick-box` holds two boxes at most. A box it will not hold is timed without a hold, after a wait
+of up to 2 minutes. A saved receipt whose
 cycles were withheld for load is measured again when a PMU box is open.
 
 Cycles count when programs other than the row used at most 1 CPU, on average, while it ran. The
