@@ -15,6 +15,10 @@ belongs to the caller and uses no implicit global or thread state.
 
 ## Seeding
 
+- `std.rand.derive(seed, tag)` returns a reproducible `u64` without allocating or
+  consuming a draw. Give each stream a stable numeric tag. For example,
+  `std.rand.new(std.rand.derive(seed, 7), 0)` always starts the same stream
+  regardless of the order in which you create the other streams.
 - A store call can use `std.rand.new(info.seed, 0)` with its `CallInfo.seed`.
   Each call gets a different seed and replay uses that same seed. Tests and other
   reproducible callers can supply their own constant or derived words.
@@ -30,6 +34,18 @@ A signed range `[lo, lo + size)` is `lo + int.truncate(std.rand.below(mut g, siz
 when the size and the range fit `i64`. A list choice is
 `list.get(xs, std.rand.below(mut g, list.len(xs)))`. A Bernoulli trial is
 `std.rand.below(mut g, n) < k` for probability `k/n`.
+
+## Seed derivation
+
+`pub fn derive(seed: u64, tag: u64) -> u64 noalloc` returns the first SplitMix64
+word from `seed ^ tag`. Add `0x9e3779b97f4a7c15` to that value to get `z`, then
+set `z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9` and
+`z = (z ^ (z >> 27)) * 0x94d049bb133111eb`. The result is `z ^ (z >> 31)`.
+All arithmetic wraps modulo 2^64. For example, `derive(0, 0)` gives
+`0xe220a8397b1dcdaf`.
+
+With either argument fixed, distinct values of the other give distinct words.
+Pairs with the same XOR give the same word. Use stable tags within one seed.
 
 ## Stream compatibility
 
