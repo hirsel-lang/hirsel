@@ -809,6 +809,266 @@ fn x86_cleanup_drops_the_last_loop_use_but_keeps_live_exit_values() {
 }
 
 @test
+fn x86_successor_uses_reach_peepholes_across_branches_jumps_and_fallthrough() {
+    for r in [machine.RCX, machine.R8, machine.R9, machine.R10, machine.RSI, machine.RDX] {
+        for live in [0u8, 1u8, 2u8] {
+            for mask in [128i32, -256i32] {
+                let mut p = predicate_arms(
+                    [br_move(r, machine.RDI), machine.ArithImm(op: machine.And, dst: r, imm: mask)],
+                    r,
+                    live,
+                )
+                let exit = replace(mut p.blocks[2].ops, [machine.Term])
+                list.push(
+                    mut p.blocks,
+                    machine.MBlock(kind: machine.Exit, ops: [machine.Jump(to: 4)]),
+                )
+                list.push(mut p.blocks, machine.MBlock(kind: machine.Exit, ops: take exit))
+                let code = code_of(encoded(p, 0, 0))
+                let mut tested = false
+                for insn in decoded(code) {
+                    tested = tested || insn.opcode == 0xF7
+                }
+                assert(tested == (live == 0))
+                let mut q = clone(p)
+                x86_64.tighten(mut q)
+                let tight = code_of(encoded(q, 0, 0))
+                for x in [0u64, 128u64, 256u64, 0x8000000000000081u64, int.U64_MAX] {
+                    let want = x86_run(p, [x, 0]).0
+                    assert(word_result(code, x, 0) == want)
+                    assert(word_result(tight, x, 0) == want)
+                }
+            }
+        }
+    }
+    for r in machine.XMM0 .. machine.XMM15 + 1 {
+        let mut p = word_sequence([br_move(machine.RAX, r)])
+        p.blocks[0].ops = [machine.Term]
+        list.insert(mut p.blocks, 1, machine.MBlock(kind: machine.Exit, ops: []))
+        p.body[0] = 2
+        let ins = x86_64.live_ins(p)
+        for bits in ins {
+            assert(bits & (1u64 << int.widen(r)) != 0)
+        }
+    }
+}
+
+@test
+fn x86_narrow_stores_after_a_transfer_cannot_change_its_result() {
+    for returns in [false, true] {
+        let mut p = word_sequence([
+            br_move(machine.RAX, machine.RDI),
+            machine.ArithImm(op: machine.And, dst: machine.RAX, imm: 255),
+            if returns {
+                machine.Ret
+            } else {
+                machine.Jump(to: 2)
+            },
+            machine.StoreAt(
+                src: machine.RAX,
+                at: machine.Sum(base: machine.RSI, index: machine.NO_REG, shift: 0, offset: 0),
+                width: 1,
+            ),
+            machine.Imm(dst: machine.RAX, bits: 0),
+        ])
+        list.push(mut p.blocks, machine.MBlock(kind: machine.Exit, ops: [machine.Ret]))
+        assert(x86_run(p, [0x1234, 0]).0 == 0x34)
+        x86_64.tighten(mut p)
+        assert(x86_run(p, [0x1234, 0]).0 == 0x34)
+    }
+}
+
+@test
+fn x86_flag_branches_preserve_the_boolean_and_temporary_on_either_edge() {
+    let b = rv_finish(load(
+        "graph v1\nvalues 3\nb0(v0, v1):\n  v2 = eq v0, v1\n  branch v2, b1, b2\nb1:\n  return v0\nb2:\n  return v1\n",
+    ))
+    let (take p, _, take live) = result.unwrap(direct.native_selection(b))
+    let block = p.body[0]
+    let ops = view p.blocks[block].ops
+    let n = list.len(ops)
+    let machine.Test(d) = ops[n - 3] else {
+        fail("missing comparison result")
+    }
+    let machine.Branch(to: yes, ..) = ops[n - 2] else {
+        fail("missing taken edge")
+    }
+    let machine.Jump(to: no) = ops[n - 1] else {
+        fail("missing other edge")
+    }
+    let mut scratch = x86_64.backend_scratch()
+    let mut folded = clone(p)
+    x86_64.fold_flag_branches(b, live, mut folded, mut scratch)
+    assert(list.len(folded.blocks[block].ops) < n)
+    for r in [d, machine.R10] {
+        for edge in [yes, no] {
+            let mut q = clone(p)
+            q.blocks[edge]
+                .ops = [
+                br_move(machine.RAX, r),
+                machine.Imm(dst: machine.RDX, bits: 0),
+                machine.Ret,
+            ]
+            let args: List[u64] = [
+                77,
+                if edge == yes {
+                    77
+                } else {
+                    23
+                },
+            ]
+            let want = x86_run(q, args)
+            assert(
+                want.0
+                    == if r == machine.R10 || edge == yes {
+                        1u64
+                    } else {
+                        0u64
+                    },
+            )
+            x86_64.fold_flag_branches(b, live, mut q, mut scratch)
+            assert(x86_run(q, args) == want)
+        }
+    }
+}
+
+@test
+fn x86_v3_shifts_use_the_original_word_and_count_and_keep_live_counts() {
+    let b = rv_finish(load("graph v1\nvalues 2\nb0(v0, v1):\n  return v0\n"))
+    let (_, _, take live) = result.unwrap(direct.native_selection(b))
+    for (
+        op,
+        prefix,
+    ) in [(machine.ShiftLeft, 0xC9u8), (machine.ShiftRight, 0xCBu8), (machine.ShiftArith, 0xCAu8)] {
+        let p = word_sequence([
+            br_move(machine.R8, machine.RDI),
+            br_move(machine.RCX, machine.RSI),
+            machine.Shift(op: op, dst: machine.R8),
+            br_move(machine.RAX, machine.R8),
+        ])
+        let base = code_of(result.unwrap(x86_64.encode_target(b, live, clone(p), 0, false)))
+        let fast = code_of(result.unwrap(x86_64.encode_target(b, live, clone(p), 0, true)))
+        assert(result.is_ok(direct_check.decode(fast)))
+        assert(xf_has_bytes(fast, [0xC4, 0xE2, prefix, 0xF7, 0xC7]))
+        assert(!has_bytes(fast, b"\x48\x89\xf1"))
+        for count in [0u64, 1u64, 31u64, 63u64, 64u64, 129u64] {
+            let x = 0x8000000000000001u64
+            assert(word_result(base, x, count) == x86_run(p, [x, count]).0)
+        }
+        let q = predicate_arms(
+            [
+                br_move(machine.RCX, machine.RSI),
+                machine.Shift(op: op, dst: machine.RDI),
+                machine.Test(machine.RDI),
+            ],
+            machine.RCX,
+            2,
+        )
+        let kept = code_of(result.unwrap(x86_64.encode_target(b, live, take q, 0, true)))
+        assert(has_bytes(kept, b"\x48\x89\xf1"))
+    }
+}
+
+@test
+fn x86_extracted_bits_are_already_booleans_but_their_comparison_flags_can_escape() {
+    for n in [62u8, 63u8] {
+        for branch in [false, true] {
+            let body: List[
+                machine.Op,
+            ] = [
+                br_move(machine.RAX, machine.RDI),
+                machine.ShiftImm(op: machine.ShiftRight, dst: machine.RAX, count: n),
+                machine.CmpImm(left: machine.RAX, imm: 1),
+                machine.Imm(dst: machine.RAX, bits: 0),
+                machine.SetBit(dst: machine.RAX, cond: machine.Equal),
+            ]
+            let mut p = if branch {
+                predicate_arms(take body, machine.RAX, 1)
+            } else {
+                word_sequence(take body)
+            }
+            let original = clone(p)
+            x86_64.tighten(mut p)
+            let code = code_of(encoded(p, 0, 0))
+            let mut compared = false
+            for o in view p.blocks[1].ops {
+                if let machine.CmpImm(..) = o {
+                    compared = true
+                }
+            }
+            assert(compared == (n == 62 || branch))
+            for x in [0u64, 1u64 << 62, 1u64 << 63, int.U64_MAX] {
+                let want = x86_run(original, [x, 0]).0
+                assert(word_result(code, x, 0) == want)
+            }
+        }
+    }
+}
+
+@test
+fn x86_v3_rotations_fold_the_copy_into_a_distinct_destination() {
+    let b = rv_finish(load("graph v1\nvalues 1\nb0(v0):\n  return v0\n"))
+    let (_, _, take live) = result.unwrap(direct.native_selection(b))
+    for n in [1u8, 5u8, 11u8, 63u8] {
+        let p = word_sequence([
+            br_move(machine.RAX, machine.RDI),
+            machine.ShiftImm(op: machine.ShiftLeft, dst: machine.RAX, count: n),
+            machine.ShiftImm(op: machine.ShiftRight, dst: machine.RDI, count: 64 - n),
+            machine.Arith(op: machine.Or, dst: machine.RAX, src: machine.RDI),
+        ])
+        let fast = code_of(result.unwrap(x86_64.encode_target(b, live, clone(p), 0, true)))
+        assert(result.is_ok(direct_check.decode(fast)))
+        assert(xf_has_bytes(fast, [0xC4, 0xE3, 0xFB, 0xF0, 0xC7, 64 - n]))
+        let base = code_of(result.unwrap(x86_64.encode_target(b, live, clone(p), 0, false)))
+        for x in [0u64, 1u64, 0x8000000000000081u64, int.U64_MAX] {
+            assert(word_result(base, x, 0) == int.rotate_left(x, int.widen(n)))
+        }
+    }
+}
+
+@test
+fn x86_entry_vector_constants_load_once_before_the_loop() {
+    let b = compiled_packed_body(
+        #|type Row = Simd[u8, 16]
+        #|fn f(mut x: Row, turns: u64) noalloc {
+        #|    let a: Row = simd.from([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+        #|    let b: Row = simd.from([17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32])
+        #|    for _ in 0u64 .. turns { x = simd.wrapping_add(x ^ a, b) }
+        #|}
+        #|
+        ,
+    )
+    let (take plan, _, _) = result.unwrap(direct.native_selection(b))
+    let mut guarded = clone(plan)
+    x86_64.sink_bank_consts(b, true, mut guarded)
+    assert(list.len(guarded.blocks[0].ops) == list.len(plan.blocks[0].ops))
+    let mut reentered = clone(plan)
+    list.push(mut reentered.blocks, machine.MBlock(kind: machine.Exit, ops: [machine.Jump(to: 1)]))
+    x86_64.sink_bank_consts(b, false, mut reentered)
+    assert(list.len(reentered.blocks[0].ops) == list.len(plan.blocks[0].ops))
+    let (m, _) = encoded_body(clone(b))
+    for item in [m, encoded_v3(b)] {
+        let mut data: Bytes = []
+        for section in view item.sections {
+            if section.role == member.Data {
+                for i in section.start .. section.start + section.len {
+                    list.push(mut data, item.bytes[i])
+                }
+            }
+        }
+        assert(list.len(data) == 32)
+        for start in [1u8, 17u8] {
+            let mut row: Bytes = []
+            for k in 0u8 .. 16 {
+                list.push(mut row, start + k)
+            }
+            assert(xf_has_bytes(data, row))
+            assert(!xf_has_bytes(code_of(item), row))
+        }
+    }
+}
+
+@test
 fn x86_live_addresses_cross_markers_and_are_consumed_exactly_once() {
     let mut scratch = x86_64.backend_scratch()
     let mut ins: List[u64] = []

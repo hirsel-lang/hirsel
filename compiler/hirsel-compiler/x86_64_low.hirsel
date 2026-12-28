@@ -378,7 +378,21 @@ type Turn {
     dead: u64,
 }
 
-fn rotate_op(mut a: Asm, t: Turn) -> Result[(), EncodeFault] {
+fn rotate_op(mut a: Asm, t: Turn, v3: bool) -> Result[(), EncodeFault] {
+    if v3 && t.src != t.dst {
+        start(mut a)
+        byte(mut a, 0xC4)?
+        byte(mut a, 0xE3 ^ ((t.dst & 8) << 4) ^ ((t.src & 8) << 2))?
+        let (prefix, width) = if t.wide {
+            (0xFBu8, 64u8)
+        } else {
+            (0x7Bu8, 32u8)
+        }
+        byte(mut a, prefix)?
+        byte(mut a, 0xF0)?
+        byte(mut a, modrm(3, t.dst, t.src))?
+        return byte(mut a, width - t.count)
+    }
     if t.src != t.dst {
         low_op(mut a, [0x89], t.src, t.dst, t.wide, false)?
     }
@@ -2388,6 +2402,62 @@ pkg fn sink_bank_consts(b: ir.Body, guarded: bool, mut p: machine.Plan) {
         j += 1
     }
     p.blocks[0].ops = take kept
+    if !guarded
+        && !list.is_empty(p.body)
+        && p.body[0] == 1
+        && leaves_for(p.blocks[0].ops) == Some(1) {
+        join_entry_constants(mut p)
+    }
+}
+
+// Keep the prologue and its jump intact. On the unique edge to the first
+// body block the lifted suffix can stand beside the joins that consume it.
+fn join_entry_constants(mut p: machine.Plan) {
+    let entry = view p.blocks[0].ops
+    let end = list.len(entry) - 1
+    let mut first = end
+    while first >= 3 {
+        let machine.Imm(dst: t, ..) = entry[first - 3] else {
+            break
+        }
+        let machine.Move(dst: machine.Reg(x), src: machine.Reg(r)) = entry[first - 2] else {
+            break
+        }
+        let machine.Define(loc: machine.Reg(d), ..) = entry[first - 1] else {
+            break
+        }
+        if t != machine.R11 || r != t || x < 16 || x != d {
+            break
+        }
+        first -= 3
+    }
+    if first == end {
+        return
+    }
+    for k in 0u64 .. list.len(p.blocks[1].ops) {
+        let o = p.blocks[1].ops[k]
+        if silent(o) {
+            continue
+        }
+        if let machine.Imm(..) = o {
+            continue
+        }
+        let machine.Pack(op: machine.PackJoin, ..) = o else {
+            return
+        }
+        if arrivals(p)[1] != 1 {
+            return
+        }
+        let mut ops: List[machine.Op] = []
+        for j in first .. end {
+            list.push(mut ops, entry[j])
+        }
+        ir.extend(mut ops, replace(mut p.blocks[1].ops, []))
+        p.blocks[1].ops = take ops
+        list.truncate(mut p.blocks[0].ops, first)
+        list.push(mut p.blocks[0].ops, machine.Jump(to: 1))
+        return
+    }
 }
 
 fn live_past_shift(ops: List[machine.Op], end: u64) -> bool {
@@ -3690,7 +3760,14 @@ pkg fn bmi_inputs(mut ops: List[machine.Op]) {
 // The words in held can differ only above bit five. Copies and wrapping
 // addition/subtraction preserve this relation, and a final mask restores
 // the whole word. A carry, overflow or other flag reader needs the full inputs.
-fn shift_only_use(p: machine.Plan, ins: List[u64], i: u64, j: u64, r: u8) -> bool {
+fn shift_only_use(
+    p: machine.Plan,
+    ins: List[u64],
+    mut tail: LiveTail,
+    i: u64,
+    j: u64,
+    r: u8,
+) -> bool {
     let ops = view p.blocks[i].ops
     let count = reg_bit(machine.RCX)
     let mut held = reg_bit(r)
@@ -3698,16 +3775,13 @@ fn shift_only_use(p: machine.Plan, ins: List[u64], i: u64, j: u64, r: u8) -> boo
     for k in j + 1 .. list.len(ops) {
         let (used, _) = reg_effect(p, ops, k)
         let o = ops[k]
-        if let machine.Branch(to: t, ..) | machine.Jump(to: t) | machine.TaskGuard(to: t, ..) = o {
+        if let machine.Branch(to: t, ..) | machine.TaskGuard(to: t, ..) = o {
             if entry_live(ins, t) & held != 0 {
                 return false
             }
         }
-        if let machine.Jump(..) | machine.Trap = o {
-            return shifts
-        }
-        if let machine.Ret = o {
-            return shifts && RETURNED & held == 0
+        if ends_path(o) {
+            return shifts && live_at(p, ins, mut tail, i, k) & held == 0
         }
         if used & held != 0 {
             if let machine.Shift(dst: d, ..) = o && used & held == count && d != machine.RCX {
@@ -3737,7 +3811,7 @@ fn shift_only_use(p: machine.Plan, ins: List[u64], i: u64, j: u64, r: u8) -> boo
             return shifts
         }
     }
-    shifts && i + 1 < list.len(p.blocks) && entry_live(ins, i + 1) & held == 0
+    shifts && live_at(p, ins, mut tail, i, list.len(ops)) & held == 0
 }
 
 // 64-bit x86-64 variable shifts already mask CL mod 64, so drop `and r, 63` feeding only shifts.
@@ -3763,7 +3837,7 @@ fn elide_shift_mask(
             if list.is_empty(ins) {
                 solve_live(p, mut ins, mut scratch, true)
             }
-            if flags_dead(p.blocks[i].ops, j) && shift_only_use(p, ins, i, j, r) {
+            if flags_dead(p.blocks[i].ops, j) && shift_only_use(p, ins, mut scratch.tail, i, j, r) {
                 p.blocks[i].ops[j] = machine.Term
                 dropped = true
             }
@@ -3846,10 +3920,10 @@ fn low_source(p: machine.Plan, ops: List[machine.Op], j: u64, s: u8) -> Option[(
             }
             return Some((k, from))
         }
-        if let machine.Branch(..)
-            | machine.Jump(..)
-            | machine.TaskGuard(..)
-            | machine.Call(..) = o {
+        if may_leave(o) {
+            return None
+        }
+        if let machine.Call(..) = o {
             return None
         }
         let (used, _) = reg_effect(p, ops, k)
@@ -3956,6 +4030,9 @@ fn elide_narrow_store_extend(
             while k > 0 {
                 k -= 1
                 let o = p.blocks[i].ops[k]
+                if ends_path(o) {
+                    break
+                }
                 let (used, _) = reg_effect(p, p.blocks[i].ops, k)
                 let defs = writes_of(p, p.blocks[i].ops, k)
                 if defs & reg_bit(d) == 0 {
@@ -4614,7 +4691,7 @@ fn elide_sext32(
             break
         }
         if writes_of(p, ops, k) & bit != 0 {
-            return true
+            return dead_word(p, mut ins, mut scratch, i, end, d)
         }
     }
     if let Some(

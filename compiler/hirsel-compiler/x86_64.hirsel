@@ -1499,22 +1499,15 @@ fn u64_float_bounds(p: machine.Plan, at: At) -> bool {
     low && high
 }
 
-// The physical bound register must be dead after a short conversion before its
-// defining load can be elided. This includes the live-in set of every successor.
-pkg fn bound_elision_is_sound(
-    p: machine.Plan,
-    ins: List[u64],
-    i: u64,
-    conversion: u64,
-    bound: u8,
-) -> bool {
-    let mut tail = no_live_tail()
-    live_at(p, ins, mut tail, i, conversion + 1) & reg_bit(bound) == 0
-}
-
 // Whether the word at `j` is a bound that only a conversion to u64 takes, which compares
 // with its own.
-fn unread_bound(p: machine.Plan, ins: List[u64], i: u64, j: u64) -> bool {
+pkg fn unread_bound(
+    p: machine.Plan,
+    mut ins: List[u64],
+    mut scratch: BackendScratch,
+    i: u64,
+    j: u64,
+) -> bool {
     let ops = view p.blocks[i].ops
     let machine.Imm(dst: d, bits: bits) = ops[j] else {
         return false
@@ -1527,15 +1520,7 @@ fn unread_bound(p: machine.Plan, ins: List[u64], i: u64, j: u64) -> bool {
             if !u64_float_bounds(p, At(block: i, op: k)) {
                 return false
             }
-            // The bound is a physical register value. It may be omitted only
-            // when the register is dead after the conversion, including all
-            // successor blocks. The old local scan missed live-out uses.
-            let sound = bound_elision_is_sound(p, ins, i, k, d)
-            if !sound {
-                return false
-            }
-            assert(bound_elision_is_sound(p, ins, i, k, d))
-            return true
+            return dead_word(p, mut ins, mut scratch, i, k + 1, d)
         }
         if silent(ops[k]) {
             continue
@@ -3040,6 +3025,17 @@ fn prefer_mul(ops: List[machine.Op], b: Bmi) -> bool {
 }
 
 fn bmi(ops: List[machine.Op], j: u64) -> Option[Bmi] {
+    if let Some((d, s)) = word_move(ops, j) && d != machine.RCX {
+        let next = past(ops, j + 1)
+        if let Some(shift) = bmi_shift(ops, next) && shift.dst == d {
+            let mut t = shift
+            t.src = s
+            if t.other == d {
+                t.other = s
+            }
+            return Some(t)
+        }
+    }
     if let machine.Imm(bits: 0, ..)
         | machine.Address(..)
         | machine.Move(dst: machine.Reg(_), src: machine.Reg(_)) = ops[j] {
@@ -5015,15 +5011,17 @@ fn encode_entry_with(
             }
             let load = run_start(o)
             if load && frame == None && field == None && j < pops {
-                if let Some((d, end)) = dead_load(blk.ops, j, pops) {
-                    if d == machine.R10 {
-                        held = None
+                if let Some((d, end)) = load_at(blk.ops, j) {
+                    if end <= pops && dead_word(p, mut ins, mut scratch, i, end, d) {
+                        if d == machine.R10 {
+                            held = None
+                        }
+                        copied = None
+                        resume = end
+                        zero = None
+                        zero_regs = 0
+                        continue
                     }
-                    copied = None
-                    resume = end
-                    zero = None
-                    zero_regs = 0
-                    continue
                 }
             }
             if let machine.StepOut(slot: slot, stack: stack, site: site) = o {
@@ -5215,6 +5213,17 @@ fn encode_entry_with(
                                 t.other = machine.RAX
                                 t.end = j + 1
                             }
+                            if let Count = t.input {
+                                let next = past(blk.ops, t.end)
+                                if let Some((to, from)) = word_move(blk.ops, next) {
+                                    if next < table_at
+                                        && from == t.dst
+                                        && dead_word(p, mut ins, mut scratch, i, next + 1, from) {
+                                        t.dst = to
+                                        t.end = next + 1
+                                    }
+                                }
+                            }
                             bmi_op(mut a, t)?
                             held = None
                             copied = None
@@ -5223,6 +5232,24 @@ fn encode_entry_with(
                             zero = None
                             zero_regs = 0
                             continue
+                        }
+                    }
+                }
+                if let Some((d, s)) = word_move(blk.ops, j) && d != s {
+                    let k = past(blk.ops, j + 1)
+                    if k < table_at {
+                        if let machine.ArithImm(op: machine.And, dst: r, imm: mask) = blk.ops[k] {
+                            if r == d && dead_word(p, mut ins, mut scratch, i, k + 1, d) {
+                                low_op(mut a, [0xF7], 0, s, true, false)?
+                                le32(mut a, int.truncate(mask))?
+                                held = None
+                                copied = None
+                                stored = None
+                                resume = k + 1
+                                zero = None
+                                zero_regs = 0
+                                continue
+                            }
                         }
                     }
                 }
@@ -5267,7 +5294,7 @@ fn encode_entry_with(
                             }
                             if t.dead == 0
                                 || live_at(p, ins, mut scratch.tail, i, t.end) & t.dead == 0 {
-                                rotate_op(mut a, t)?
+                                rotate_op(mut a, t, v3)?
                                 held = None
                                 copied = None
                                 resume = t.end
@@ -5401,18 +5428,13 @@ fn encode_entry_with(
                         continue
                     }
                 }
-                if let machine.Imm(..) = o {
-                    if list.is_empty(ins) {
-                        find_live_ins(p, mut ins, mut scratch)
-                    }
-                    if unread_bound(p, ins, i, j) {
-                        held = None
-                        copied = None
-                        stored = None
-                        zero = None
-                        zero_regs = 0
-                        continue
-                    }
+                if unread_bound(p, mut ins, mut scratch, i, j) {
+                    held = None
+                    copied = None
+                    stored = None
+                    zero = None
+                    zero_regs = 0
+                    continue
                 }
                 if let machine.Imm(..) | machine.LoadAt(..) = o && j != input_at {
                     if let Some(
