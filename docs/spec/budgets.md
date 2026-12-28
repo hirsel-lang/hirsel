@@ -802,11 +802,22 @@ written in the program, not set by this rule. So no constant's value depends on 
 budget's numbers. Increasing allowances preserves every previously admitted value and step count;
 it can expose a later failure. Host resource exhaustion is not a language refusal.
 
+**The compiler's own limits.** Two things a run makes are not logical charges, so the compiler
+bounds them itself, at the same size on every host:
+- **Static output**, 134,217,728 bytes for each constant: eight for each part of its value, a part
+  of size zero included, and the length of each `String` and `FrozenBytes`. Reading another
+  constant's bytes charges a run nothing, and the value counts them each time it holds them. The
+  whole value is counted before any buffer is copied.
+- **Scratch**, 1,073,741,824 bytes of live call frames for each run, taking every call at the largest
+  frame of the functions the run can reach.
+
+A constant past one is refused with the limit, its size and what reached it: the type of the part,
+or the function with that frame. These are limits of the implementation, not of the language, so
+another compiler may admit the constant, and no scope in the initialiser sees them.
+
 **The size of a static value.** Each `String` and `FrozenBytes` in a computed constant
 (LANG-20) holds bytes the initializer admitted under the defining package's byte
-allowance. There is no separate 64 MiB value cap. A host that cannot represent or store
-an admitted result reports an implementation limit, not a language refusal.
-Once stored, the value is static: a read admits only what the literal with the same bytes
+allowance. Once stored, the value is static: a read admits only what the literal with the same bytes
 admits ([core](core.md)), and the run's charge for building it ends with the run.
 
 ```hirsel

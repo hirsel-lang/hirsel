@@ -1203,21 +1203,20 @@ the chain of calls. Its arguments are not evaluated first, so an argument that w
 change the refusal. When another core function reaches one in its own body, the refusal names the
 core function that code outside core called. That can depend on the input: `hashbank.draft` is
 refused for more rows than a small bank holds.
-Every function that makes a vector, an `Arc`, an `Rc`, a `Cell` or a `Log` is listed, so a computed
-constant never holds one and no constant runs a function that takes one. A manifest constant may
-hold a vector (**Vectors in constants**, below).
+Every function that makes an `Arc`, an `Rc`, a `Cell` or a `Log` is listed, so a computed constant
+never holds one and no constant runs a function that takes one. A run may compute with vectors, but
+its value holds none: only a manifest constant may hold a vector (**Vectors in constants**, below).
 
-These expressions refuse a constant too: a `region` block; a named function used as a value; a
-closure that writes what it captures; and a `match` on a string or byte string literal. So does
-building a resource: a constant runs no finalizer, so reaching the constructor of a resource type
-refuses it, wherever the constructor is, and the refusal names the type and the chain of calls.
+These expressions refuse a constant too: a `region` block, and a `match` on a string or byte string
+literal. So does building a resource: a constant runs no finalizer, so reaching the constructor of
+a resource type refuses it, wherever the constructor is, and the refusal names the type and the
+chain of calls.
 
 The functions, by module:
 
 - `arc`: `new`;
 - `argon2`: `id`;
 - `box`: `new`, `unbox`;
-- `bytebuf`: `within`;
 - `cell`: `new`, `into_inner`;
 - `clock`: `advance_common`;
 - `code`: `identity`, `callable`, `share`, `hold`, `prepare`;
@@ -1229,13 +1228,13 @@ The functions, by module:
 - `hashbank`: `draft`, `seal`, `patch`;
 - `host`: `component`;
 - `inline`: `lanes`;
-- `list`: `lanes`;
+- `list`: `lanes`, `put_lanes`;
 - `log`: `new`;
 - `mldsa65`: `verify`;
 - `mlkem`: `public_from_bytes`;
 - `p256`: `verify`, `verify_der`, `verify_der_sha384`, `verify_der_sha512`;
 - `p384`: `verify`, `verify_der`, `verify_der_sha256`, `verify_der_sha512`;
-- `places`: `link_bytes`;
+- `places`: `link_bytes`, `pending_calls`;
 - `posted`: `new`;
 - `prof`: `enabled`, `word`, `mark`, `link`, `unit_state`, `count`, `memory_point`, `memory_cache`;
 - `rc`: `new`;
@@ -1243,7 +1242,7 @@ The functions, by module:
   `verify_pss_sha384`, `verify_pss_sha512`;
 - `runtime`: `measured_steps`;
 - `shared`: `new`;
-- `simd`: `splat`, `from`;
+- `simd`: `madd_saturating_u8_i8`, `sad_u8`;
 - `task`: `set`, `give_back`;
 - `telemetry`: `dim`.
 
@@ -1296,16 +1295,16 @@ type and value that literals construct, by content, length, capacity, charge or 
 Reading a constant allocates nothing. `K[i]`, for a constant `K` that is an `Inline` array and
 any index, selects its element in read-only storage: it neither rebuilds nor copies the
 array, and neither does a field of that element.
-[MEM-34](budgets.md#mem-34-constant-budgets) defines admission under the defining package’s byte allowance; there is no independent static-value cap.
+[MEM-34](budgets.md#mem-34-constant-budgets) defines admission under the defining package’s byte allowance; the compiler's limit on the static output of one constant is there too.
 A `String`'s bytes are UTF-8 because the run built a `String`.
 
 **Refusal.** An initialiser that reaches a refused body does not run. The checker
 reports the body's refusal without adding a second refusal for the initialiser.
 A computed constant is refused when its run fails
 ([FAIL-2](failure.md#fail-2-causes)), reaches a function on the closed list or a foreign
-function, or exceeds its budget or its package's (MEM-34). The refusal names the constant, the cause (a
-failure's primary cause with its message, the closed-list or foreign function, or the budget
-that ran out), and the chain of calls from the initialiser to the site, innermost first. The
+function, or exceeds its budget, its package's or a limit of the compiler (MEM-34). The refusal names
+the constant, the cause (a failure's primary cause with its message, the closed-list or foreign
+function, or the budget or limit it reached), and the chain of calls from the initialiser to the site, innermost first. The
 primary site is the constant's name, or the `const` of an assertion. The secondary sites are
 the expression or loop `limit` the run stopped at, `stopped_here`, then each call around it, `called_here`, and
 each read of a constant whose own run it was, `read_here`. A failure or a spent budget inside a

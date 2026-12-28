@@ -7,6 +7,10 @@ pub type ConstantAnswer =
     Value(words: List[u64], buffers: List[Bytes])
     // The value holds a part with no words.
     | Wordless
+    // The type of the part that took the value past STATIC_OUTPUT.
+    | Oversized(u32)
+    // Its live calls reached SCRATCH at the largest frame of its bodies, of this size and function.
+    | Crowded(frame: u64, name: String)
     | Halted(source.closed_vm.Refusal)
     // Its first cause: the kind, text and budget.
     | Failed(kind: u8, text: String, budget: u64)
@@ -20,13 +24,36 @@ pub type ConstantEnd {
     steps: u64,
 }
 
-// The value's words, and the parts a walk of it visits.
-const MAX_CONSTANT_WORDS: u64 = 16777216
+/// The bytes of static output one constant may give: eight for each part of its value, empty ones
+/// included, and the length of each string and frozen buffer.
+pub const STATIC_OUTPUT: u64 = 134217728
+
+/// The bytes of frames one run may hold live. Its frames are not logical charges (MEM-24), so its
+/// `bytes` do not bound them.
+pub const SCRATCH: u64 = 1073741824
 
 pub opaque type ConstantImage {
     ends: List[bool],
     paths: List[String],
     index: IndexFacts,
+    // The bodies of recent runs, the oldest at `next` once there are SHARED_RUNS.
+    shared: List[SharedBodies],
+    next: u64,
+}
+
+const SHARED_RUNS: u64 = 8
+
+// The lowered bodies one run called. They name functions, layouts and statics by row, so they hold
+// for a run with the same rows whose reads of constants find the same values.
+type SharedBodies {
+    header: Bytes,
+    members: List[u32],
+    adapters: List[(u32, u32)],
+    lifted: List[u32],
+    finalizers: List[(u32, u32, u64)],
+    stopped: List[u32],
+    target: u64,
+    bodies: List[source.closed_ops.TypedBody],
 }
 
 /// Prepare the module before appending any temporary, non-generic initializer entry.
@@ -35,6 +62,8 @@ pub fn constant_image(m: source.syntax.Module, take paths: List[String]) -> Cons
         ends: pack_export.item_ends(m),
         paths: take paths,
         index: image_facts(m, map.new()),
+        shared: ir.empty_list(),
+        next: 0,
     )
 }
 
@@ -65,13 +94,85 @@ fn constant_session(
     graph_session(m, c, image.index, take graph, image.paths, entry, [0u8; 32], ConstantRun)
 }
 
-/// Run the initializer appended to the module of `image`, stopping at reads of `stopped`.
+// The program of `session`, with every body but its entry's from an earlier run where one holds.
+fn shared_program(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut image: ConstantImage,
+    mut session: TypedSession,
+    target: u64,
+) -> Result[source.closed_ops.TypedProgram, Issue] {
+    let mut stopped: List[u32] = ir.empty_list()
+    for (k, _) in session.ids.stopped {
+        ir.push(mut stopped, k)
+    }
+    list.sort(mut stopped, order.compare)
+    let mut bodies: List[source.closed_ops.TypedBody] = ir.empty_list()
+    ir.push(mut bodies, settled_body(m, c, mut session, 0)?)
+    let mut found = false
+    for known in image.shared {
+        if known.target == target
+            && known.header == session.header
+            && known.members == session.graph.members
+            && known.adapters == session.graph.adapters
+            && known.lifted == session.graph.lifted
+            && known.finalizers == session.graph.finalizers
+            && known.stopped == stopped {
+            for body in known.bodies {
+                ir.push(mut bodies, clone(body))
+            }
+            found = true
+            break
+        }
+    }
+    if !found {
+        let mut called: List[source.closed_ops.TypedBody] = ir.empty_list()
+        for i in 1u64 .. list.len(session.bodies) {
+            let body = settled_body(m, c, mut session, i)?
+            ir.push(mut called, clone(body))
+            ir.push(mut bodies, take body)
+        }
+        if !list.is_empty(called) {
+            let row = SharedBodies(
+                header: ir.dup(session.header),
+                members: ir.dup(session.graph.members),
+                adapters: ir.dup(session.graph.adapters),
+                lifted: ir.dup(session.graph.lifted),
+                finalizers: ir.dup(session.graph.finalizers),
+                stopped: take stopped,
+                target: target,
+                bodies: take called,
+            )
+            if list.len(image.shared) < SHARED_RUNS {
+                ir.push(mut image.shared, take row)
+            } else {
+                image.shared[image.next] = take row
+                image.next = (image.next + 1) % SHARED_RUNS
+            }
+        }
+    }
+    Ok(source.closed_ops.TypedProgram(
+        entry: 0,
+        meta: replace(mut session.header, ir.empty_list()),
+        layouts: ir.empty_list(),
+        drops: ir.empty_list(),
+        signatures: ir.empty_list(),
+        statics: ir.empty_list(),
+        descriptors: ir.empty_list(),
+        bodies: take bodies,
+        names: replace(mut session.names, ir.empty_list()),
+    ))
+}
+
+/// Run the initializer appended to the module of `image`, stopping at reads of `stopped`. `target`
+/// numbers the target its constants are read for.
 pub fn run_constant(
     m: source.syntax.Module,
     c: check.Checked,
-    image: ConstantImage,
+    mut image: ConstantImage,
     entry: u32,
     stopped: Map[u32, ()],
+    target: u64,
     steps: u64,
     cap: u64,
     activations: u64,
@@ -83,16 +184,35 @@ pub fn run_constant(
         int.widen(row)
     ] = check.BodySteps(entry: true, caller: false, turns: true, probe: false)
     session.ids.stopped = ir.dup(stopped)
-    let program = session_program(m, c, mut session)?
-    let mut run = source.closed_vm.evaluate_constant(take program, steps, cap, activations)
+    let program = shared_program(m, c, mut image, mut session, target)?
+    let mut frame = 0u64
+    let mut largest = 0u64
+    for i in 0u64 .. list.len(program.bodies) {
+        if program.bodies[i].frame_bytes > frame {
+            frame = program.bodies[i].frame_bytes
+            largest = i
+        }
+    }
+    let name = ir.dup(program.names[largest])
+    let room = if frame == 0 {
+        activations
+    } else {
+        SCRATCH / frame
+    }
+    let mut run = source.closed_vm.evaluate_constant(
+        take program,
+        steps,
+        cap,
+        order.min(activations, room),
+    )
     let trail = replace(mut run.trail, ir.empty_list())
     let spent = run.spent
     let answer = match replace(mut run.outcome, Error(source.closed_vm.Workspace)) {
         Ok((take prepared, take v)) => {
             let mut v = take v
             let mut words: List[u64] = ir.empty_list()
-            let mut buffers: List[Bytes] = ir.empty_list()
-            let mut visits = MAX_CONSTANT_WORDS
+            let mut held: List[source.closed_vm.Cell] = ir.empty_list()
+            let mut room = STATIC_OUTPUT
             let at = v.root
             let t = c.signatures[int.widen(entry)].result
             match value_words(
@@ -103,17 +223,18 @@ pub fn run_constant(
                 mut v,
                 at,
                 t,
-                mut visits,
+                mut room,
                 mut words,
-                mut buffers,
+                mut held,
             ) {
-                Ok(_) => Value(words: take words, buffers: take buffers),
-                Error(Some(r)) => Halted(r),
-                Error(None) => Wordless,
+                Ok(_) => stored_value(v, held, take words),
+                Error(take why) => take why,
             }
         },
         Error(r) => if let Some(x) = run.refused {
             Unrun(x)
+        } else if r == source.closed_vm.Activations && room < activations {
+            Crowded(frame: frame, name: take name)
         } else if r != source.closed_vm.Failed {
             Halted(r)
         } else if let Some((kind, text, budget)) = view run.cause {
@@ -136,9 +257,26 @@ fn checked_bits(t: u32, bits: u64) -> u64 {
     int.truncate(x >> by)
 }
 
-// The words of the value of type `t` at `at`, in the order `types.stored_leaves` reads them. The
-// error is None for a part with no words. A repeat shares its element, so each part, empty ones
-// included, spends one of `visits`.
+// The value of `words`, whose buffers are at `held` in the run's storage.
+fn stored_value(
+    v: source.closed_vm.Value,
+    held: List[source.closed_vm.Cell],
+    take words: List[u64],
+) -> ConstantAnswer {
+    let mut buffers: List[Bytes] = ir.empty_list()
+    for at in held {
+        match source.closed_vm.value_bytes(v, at) {
+            Ok(take data) => ir.push(mut buffers, take data),
+            Error(r) => return Halted(r),
+        }
+    }
+    Value(words: take words, buffers: take buffers)
+}
+
+// The words of the value of type `t` at `at`, in the order `types.stored_leaves` reads them, and
+// where its buffers are, or how the run ends without them. Each part takes its bytes from `room`
+// and no buffer is copied: reading a constant's buffer charges the run nothing, so its bytes do not
+// bound them.
 fn value_words(
     m: source.syntax.Module,
     c: check.Checked,
@@ -147,21 +285,25 @@ fn value_words(
     mut v: source.closed_vm.Value,
     at: source.closed_vm.Cell,
     t: u32,
-    mut visits: u64,
+    mut room: u64,
     mut words: List[u64],
-    mut buffers: List[Bytes],
-) -> Result[(), Option[source.closed_vm.Refusal]] {
-    if visits == 0 {
-        return Error(Some(source.closed_vm.Workspace))
+    mut held: List[source.closed_vm.Cell],
+) -> Result[(), ConstantAnswer] {
+    if room < 8 {
+        return Error(Oversized(t))
     }
-    visits -= 1
+    room -= 8
     if empty_type(t) {
         return Ok(())
     }
     if types.static_buffer(c.tys, t) {
-        let data = source.closed_vm.value_bytes(v, at) ?=> |r| Some(r)
-        ir.push(mut words, list.len(buffers))
-        ir.push(mut buffers, take data)
+        let n = source.closed_vm.value_len(v, at) ?=> |r| Halted(r)
+        if n > room {
+            return Error(Oversized(t))
+        }
+        room -= n
+        ir.push(mut words, list.len(held))
+        ir.push(mut held, at)
         return Ok(())
     }
     if let Ok(_) = pack_export.scalar(t) {
@@ -172,38 +314,27 @@ fn value_words(
         } else {
             types.width(t) / 8
         }
-        let bits = source.closed_vm.value_bits(v, at, size) ?=> |r| Some(r)
+        let bits = source.closed_vm.value_bits(v, at, size) ?=> |r| Halted(r)
         ir.push(mut words, checked_bits(t, bits))
         return Ok(())
     }
     let Some(layout) = declared(c, ids, t) else {
-        return Error(None)
+        return Error(Wordless)
     }
     let row: u64 = int.widen(layout.row)
     if let Some((item, n)) = types.inline_parts(c.tys, t) {
         for i in 0u64 .. n {
-            let child = source.closed_vm.value_item(prepared, v, at, row, i) ?=> |r| Some(r)
-            value_words(
-                m,
-                c,
-                ids,
-                prepared,
-                mut v,
-                child,
-                item,
-                mut visits,
-                mut words,
-                mut buffers,
-            )?
+            let child = source.closed_vm.value_item(prepared, v, at, row, i) ?=> |r| Halted(r)
+            value_words(m, c, ids, prepared, mut v, child, item, mut room, mut words, mut held)?
         }
         return Ok(())
     }
     let mut arm = 0u32
     if !types.is_product(c.tys, t) && t != types.EXIT && t != types.CAPACITY {
         if case_count(m, c, t) == 0 {
-            return Error(None)
+            return Error(Wordless)
         }
-        let case = source.closed_vm.value_tag(prepared, mut v, at, row) ?=> |r| Some(r)
+        let case = source.closed_vm.value_tag(prepared, mut v, at, row) ?=> |r| Halted(r)
         arm = ir.narrow(case)
         ir.push(mut words, case)
     }
@@ -213,19 +344,8 @@ fn value_words(
             continue
         }
         let child = source.closed_vm.value_field(prepared, at, row, int.widen(arm), k)
-            ?=> |r| Some(r)
-        value_words(
-            m,
-            c,
-            ids,
-            prepared,
-            mut v,
-            child,
-            fields[k],
-            mut visits,
-            mut words,
-            mut buffers,
-        )?
+            ?=> |r| Halted(r)
+        value_words(m, c, ids, prepared, mut v, child, fields[k], mut room, mut words, mut held)?
     }
     Ok(())
 }
@@ -247,12 +367,14 @@ fn reference_expression(
     }
     let lowered = if option.is_some(ir.map_get(ids.refused, x.index))
         || read && option.is_some(ir.map_get(ids.stopped, c.target[at]))
-        || unready(m, c, ids, w, x) {
+        || unready(m, c, ids, x) {
         refused_value(c, ids, mut w, x, output)
     } else if barred(m, c, x) {
         barred_value(m, c, ids, mut w, x, output)
     } else if read && empty_type(c.types[at]) {
         return Ok(check.NONE)
+    } else if let Some(args) = shuffled(m, c, x) {
+        shuffle_call(m, c, ids, mut w, x, args)
     } else {
         expression_to_body(m, c, ids, mut w, x, output)
     }
@@ -268,6 +390,28 @@ fn reference_expression(
                 | closed.Unbound(..)
                 | closed.Host(..),
         ) => Error(Refused(x.index)),
+    }
+}
+
+// The operands of a `simd.shuffle`, whose literal indices are part of the operation.
+fn shuffled(
+    m: source.syntax.Module,
+    c: check.Checked,
+    x: source.syntax.ExprId,
+) -> Option[source.syntax.Range] {
+    if !own_call(m, c, x) {
+        return None
+    }
+    let Call(callee: f, args: args, ..) = source.syntax.expr(m, x) else {
+        return None
+    }
+    let Some((q, op)) = check.intrinsic_member(m, f) else {
+        return None
+    }
+    if check.token_text(m, q) == "simd" && check.token_text(m, op) == "shuffle" {
+        Some(args)
+    } else {
+        None
     }
 }
 
@@ -289,34 +433,16 @@ fn own_call(m: source.syntax.Module, c: check.Checked, x: source.syntax.ExprId) 
     }
 }
 
-// The core operations LANG-20 lists that have a lowering here all the same: code descriptors, and
-// the vectors a computed constant never holds but a core body may use. The lowering itself refuses
-// the others.
-fn unrun(home: String, name: String, core_body: bool) -> bool {
-    match home {
-        "code" => name == "callable" || name == "export_row",
-        "simd" => !core_body && (name == "splat" || name == "from"),
-        _ => false,
-    }
-}
-
 // Whether `x` is one of the forms LANG-20 refuses, or calls a listed operation, whose arguments
 // never run.
 fn unready(
     m: source.syntax.Module,
     c: check.Checked,
     ids: Indices,
-    w: Writer,
     x: source.syntax.ExprId,
 ) -> bool {
     let at: u64 = int.widen(x.index)
     let kind = c.kind[at]
-    if kind == check.FUNCTION_VALUE {
-        return true
-    }
-    if kind == check.CLOSURE {
-        return !list.is_empty(c.lifted[int.widen(c.target[at])].writes)
-    }
     let f = match source.syntax.expr(m, x) {
         Call(callee: f, ..) => f,
         RegionBlock(..) => return true,
@@ -362,7 +488,11 @@ fn unready(
         return function_row(ids, c.target[at]) == check.NONE
     }
     match check.intrinsic_member(m, f) {
-        Some((q, op)) => unrun(check.token_text(m, q), check.token_text(m, op), w.core_body),
+        // Code descriptors have a lowering here all the same. The lowering refuses the others.
+        Some((q, op)) => {
+            let name = check.token_text(m, op)
+            check.token_text(m, q) == "code" && (name == "callable" || name == "export_row")
+        },
         None => false,
     }
 }
