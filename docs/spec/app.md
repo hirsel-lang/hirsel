@@ -4,6 +4,9 @@
 
 `app.hirsel` is the single authoring form for multi-program development, packaging, sites, and hosted releases. A simple standalone CLI or Place requires no `app.hirsel`.
 
+The [Place and App design proposal](place-app-boundary.md) describes the intended
+boundary between a Place's request handlers and an App's publication declarations.
+
 ## APP-1: One value in ordinary Hirsel
 
 An optional root `app.hirsel` defines one zero-argument, non-waiting, capability-free function `pub fn compose() -> app.App`. Its return value answers what to run, what to build, what to connect, and what to deploy.
