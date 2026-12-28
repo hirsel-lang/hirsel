@@ -1535,7 +1535,7 @@ provider, the host and `std.sim.udp` compute it with the same function:
   source address in network order (4 or 16 bytes) and the source port (2 bytes,
   big-endian), and `fnv1a64` is 64-bit FNV-1a (offset `0xcbf29ce484222325`, prime
   `0x100000001b3`, each byte XORed then multiplied, modulo 2^64). One source endpoint
-  always reaches one member. [Steering laws](https://github.com/hirsel-lang/quic/blob/2a1c18ad73ed821e94b0aad2bf4de8981226ce2e/steer_laws.hirsel).
+  always reaches one member. [Steering laws](https://github.com/hirsel-lang/quic/blob/eff1495de0e14fb9f822251b9592859f47ebd9ff/steer_laws.hirsel).
 - `Quic` reads only QUIC's version-independent header (RFC 8999 §5), so it treats v1, v2
   and every other version alike. A server using it issues every connection ID in this
   format: one first octet the server chooses (QUIC-LB keeps it for config rotation), then

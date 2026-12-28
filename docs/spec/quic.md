@@ -196,6 +196,7 @@ pub fn set_identity(mut e: Endpoint, alpn: String, take id: Option[handshake.Ide
 pub fn set_sni_identity(mut e: Endpoint, alpn: String, name: String, take id: Option[
     handshake.Identity]) -> Result[(), QuicError]
 pub fn set_client_trust(mut e: Endpoint, alpn: String, take trust: Option[handshake.Trust]) -> Result[(), QuicError]
+pub fn set_trust_roots(mut e: Endpoint, take name: String, take roots: Option[handshake.TrustRoots])
 pub fn server_name(e: Endpoint, id: ConnectionHandle) -> Option[String]
 pub fn selected_alpn(e: Endpoint, id: ConnectionHandle) -> Option[String]
 pub fn peer_evidence(e: Endpoint, id: ConnectionHandle) -> Option[handshake.PeerEvidence]
@@ -215,11 +216,9 @@ current path MTU. After `Connected`, each change to it is reported once as `Data
 ```hirsel signatures quic/handshake
 pub type Identity: send = Identity(chain: List[Bytes], key: Secret[Bytes], alg: SignAlg)
 pub type Pin: send = Spki(Inline[u8, 32]) | Cert(Inline[u8, 32])
-pub type TrustRoots: send {
-    der: List[Bytes],
-    now_ms: u64
-}
-pub type Trust: send = Pins(List[Pin]) | Roots(TrustRoots) | RootsAndPins(TrustRoots, List[Pin])
+pub opaque type TrustRoots: send
+pub fn trust_roots(clock: Clock, der: List[Bytes]) -> Result[TrustRoots, Error]
+pub type Trust: send = Pins(List[Pin]) | Roots(String) | RootsAndPins(String, List[Pin])
 pub type CertificateLimits: key + send {
     entries: u64,
     der_bytes: u64,
@@ -254,13 +253,13 @@ receive slot can hold a coalesced datagram and does not determine this ceiling.
 After handshake confirmation and path validation, `poll` may send one probe at a time,
 subject to pacing and congestion credit for its full size. The probe is a padded 1-RTT
 PING. The first probe tests the ceiling. An ACK raises the validated size.
-[`place.quic.pmtu_probes`](https://github.com/hirsel-lang/quic/blob/2a1c18ad73ed821e94b0aad2bf4de8981226ce2e/mtu.hirsel#L17)
+[`place.quic.pmtu_probes`](https://github.com/hirsel-lang/quic/blob/eff1495de0e14fb9f822251b9592859f47ebd9ff/mtu.hirsel#L17)
 losses at a size rule out that size and larger ones. Subsequent probes bisect the
 remaining interval to byte precision. Probe loss neither reduces the congestion window
 nor starts a persistent congestion period (RFC 9000 §14.4).
 
 Below the ceiling, a converged search reports a wake after
-[`place.quic.reprobe_ns`](https://github.com/hirsel-lang/quic/blob/2a1c18ad73ed821e94b0aad2bf4de8981226ce2e/mtu.hirsel#L18) through `poll`. Expiry
+[`place.quic.reprobe_ns`](https://github.com/hirsel-lang/quic/blob/eff1495de0e14fb9f822251b9592859f47ebd9ff/mtu.hirsel#L18) through `poll`. Expiry
 reopens the search above the validated size. At the ceiling the timer stops. A new peer IP
 address or persistent congestion above the base returns the MTU to base and restarts
 discovery. A change of port alone keeps the validated size. Frame space is the validated size less the header and AEAD tag. For 1-RTT,
@@ -305,15 +304,15 @@ Each holder keeps its backing alive and pays the charge in QUIC-9.
 `priority` sets stream priority. Streams and DATAGRAMs compete on
 `(urgency, order, then_high, then, turn)`, lexicographically lowest first. Urgency
 ranges from 0 to 7 and `then_high` from 0 to 1. An invalid value returns `Config`.
-[`place.quic.stream_tie_order`](https://github.com/hirsel-lang/quic/blob/2a1c18ad73ed821e94b0aad2bf4de8981226ce2e/mtu.hirsel#L16)
+[`place.quic.stream_tie_order`](https://github.com/hirsel-lang/quic/blob/eff1495de0e14fb9f822251b9592859f47ebd9ff/mtu.hirsel#L16)
 selects how streams tied on every priority field share the current packet.
 [MOQ-5](moq.md) defines the MoQ mapping.
 
 `Acked` means every send-side byte and the FIN have been acknowledged (RFC 9000 §3.1).
 `received` gives the largest received offset, including unread data. `set_identity`
-and `set_client_trust` replace the identity and client trust policy of the QUIC-3 listener
-profile that serves `alpn`, for connections that select it afterwards. They return
-`Config` when no profile serves `alpn`. `peer_params` exposes the
+replaces the identity of the QUIC-3 listener profile that serves `alpn`, for connections
+that select it afterwards. `set_client_trust` replaces that profile's client trust policy.
+Both return `Config` when no profile serves `alpn`. `peer_params` exposes the
 peer's parameters once received. `pto_ns` gives the current PTO (RFC 9002 §6.2.1).
 
 ## QUIC-2: Packets and frames
@@ -373,8 +372,8 @@ A server configured with `enable_tickets` and ticket keys issues session tickets
 The client moves a ticket from `take_session_ticket` into `connect_resuming` and
 opts in explicitly to sending 0-RTT data. A ticket binds the negotiated protocol,
 available from `handshake.session_alpn`. The client checks that it still offers
-that protocol and rechecks the saved peer proof under the supplied trust policy,
-including the current time and name for a rooted path. The server selects ALPN
+that protocol and rechecks the saved peer proof under the supplied trust policy.
+For a rooted path that covers the name, the installed roots and the UTC time at the dial. The server selects ALPN
 again. A different choice requires a full handshake and rejects the early data
 (RFC 9001 §4.6.1 and RFC 8446 §4.2.10). The issuing endpoint accepts early data
 at most once per ticket within the replay window. `Readable` keeps `early_data`
@@ -406,15 +405,28 @@ checks CertificateVerify and Finished before accepting the peer.
 - `Pins(pins)` requires one matching SHA-256 pin. `Cert` covers the leaf DER and
   `Spki` covers its DER SubjectPublicKeyInfo. Reissuing a certificate with the
   same key preserves the latter pin. An empty set admits nobody.
-- `Roots(roots)` requires a path to one of the caller's DER trust anchors at
-  `roots.now_ms` (UTC Unix milliseconds). The shared `std.x509_key.verify_chain`
+- `Roots(name)` requires a path to one of the trust anchors the endpoint holds
+  under `name`, valid at the UTC time of the check. The shared `std.x509_key.verify_chain`
   verifier checks signatures, validity, CA and path length constraints, name
   constraints, key usage and server authentication usage. Unknown critical
   extensions fail. The reference identity is the `name` supplied to `connect`.
   RFC 9525 requires a matching DNS or IP subjectAltName. A wildcard covers only
   the complete leftmost DNS label. An IP reference sends no SNI.
-- `RootsAndPins(roots, pins)` requires both proofs. Roots and the pins in this
-  combined policy must be nonempty.
+- `RootsAndPins(name, pins)` requires both proofs, and `pins` must be nonempty.
+
+`trust_roots(clock, der)` parses DER trust anchors once. An empty list or an unusable
+anchor gives `BadCertificate`. `set_trust_roots(mut e, name, Some(roots))` installs or
+replaces them for every connection of the endpoint, and `None` removes them. With no roots
+under a policy's name, a dial returns `Config` and a listener admits no client.
+
+`trust_roots` reads `clock`'s UTC and monotonic time together. Each check takes that UTC
+time plus the monotonic time that has passed at the endpoint's `now`, so `now` must come
+from the same clock. A `now` before the reading counts as the reading, and the sum stops at
+the largest `u64`. A later correction of the system's UTC time takes effect when the
+caller builds and installs the roots again.
+`host.mono_ns` stops while the machine sleeps, so after a sleep the checks run behind UTC
+by that long. A program that can sleep should build and install its roots again on waking
+(compare `host.boot_ns`).
 
 A listener with `client_trust: None` permits anonymous clients. With
 `Some(trust)` it requires a client certificate and applies the selected
@@ -441,7 +453,12 @@ The server checks profiles in listener order and IDs within each profile in
 server order. It selects the first ID the client offered (RFC 7301 §3.2).
 Only the selected profile supplies transport parameters, receive windows,
 certificate limits, client trust and server identities. Changes made through
-any ID of that profile apply to the entire profile for future handshakes.
+any ID of that profile apply to the entire profile. A changed identity serves future
+handshakes. The server decides a client flight by the client trust and roots in force
+when it arrives. A handshake that sent no CertificateRequest fails with
+`certificate_required` if the profile now requires a certificate. One whose policy
+was withdrawn after the request fails with `bad_certificate`. An accepted certificate
+is not checked again.
 `selected_alpn` returns the selection on the server before even the first
 early stream event. The client sees the confirmed choice at `Connected`.
 That event carries the same ID in `alpn` on both peers.
@@ -462,12 +479,12 @@ the empty reliable-reset parameter (QUIC-5). A nonempty value gives `TRANSPORT_P
 ## QUIC-4: Connections, CIDs and address validation
 
 Use `read_cid_settings` and `bind_cids` to configure the endpoint at open.
-[`place.quic.cid_len`](https://github.com/hirsel-lang/quic/blob/2a1c18ad73ed821e94b0aad2bf4de8981226ce2e/admission.hirsel#L5) selects the length of
+[`place.quic.cid_len`](https://github.com/hirsel-lang/quic/blob/eff1495de0e14fb9f822251b9592859f47ebd9ff/admission.hirsel#L5) selects the length of
 its local CIDs. Octets 1 and 2 hold the big-endian NET-16 routing member. Each member
 owns its connections in its own unit. The endpoint uses neither encrypted load-balancer
 CIDs nor multipath. The client's
 first Initial uses a separately drawn eight-byte destination CID (RFC 9000 §7.2).
-[`place.quic.active_cids`](https://github.com/hirsel-lang/quic/blob/2a1c18ad73ed821e94b0aad2bf4de8981226ce2e/connection.hirsel#L348) sets both the
+[`place.quic.active_cids`](https://github.com/hirsel-lang/quic/blob/eff1495de0e14fb9f822251b9592859f47ebd9ff/connection.hirsel#L350) sets both the
 advertised limit and the local issuance target. Each end issues up to the smaller of
 its target and the peer's limit after handshake confirmation. The closed retirement
 allowance is twice the validated local limit, as recommended by RFC 9000 §5.1.2.
@@ -513,9 +530,9 @@ The server derives a 32-byte key with HKDF-SHA256 from `token_key`, the salt and
 with ChaCha20-Poly1305 and a zero nonce. The AAD is `type ‖ salt ‖ address ‖ Retry SCID`.
 The server checks the binding using the presenting Initial's source IP and port and its
 DCID. A failed binding or an age past
-[`place.quic.retry_life`](https://github.com/hirsel-lang/quic/blob/2a1c18ad73ed821e94b0aad2bf4de8981226ce2e/connection.hirsel#L15) invalidates
+[`place.quic.retry_life`](https://github.com/hirsel-lang/quic/blob/eff1495de0e14fb9f822251b9592859f47ebd9ff/connection.hirsel#L15) invalidates
 the token. The endpoint binds that lifetime and
-[`place.quic.retry_policy`](https://github.com/hirsel-lang/quic/blob/2a1c18ad73ed821e94b0aad2bf4de8981226ce2e/connection.hirsel#L19) when
+[`place.quic.retry_policy`](https://github.com/hirsel-lang/quic/blob/eff1495de0e14fb9f822251b9592859f47ebd9ff/connection.hirsel#L19) when
 it opens. Use `read_retry_settings` and `bind_retry` to configure them through a
 typed `quic.RetrySettings` document. Members that validate the same tokens use
 the same lifetime and token key.
@@ -544,7 +561,7 @@ Receive credit bounds buffered bytes by `initial_max_stream_data` per stream and
 `initial_max_data` per connection. Application reads advance credit, at the credit
 update threshold. Unread data that a peer reset discards also returns its connection
 credit. A frame that would exceed
-[`place.quic.max_gaps`](https://github.com/hirsel-lang/quic/blob/2a1c18ad73ed821e94b0aad2bf4de8981226ce2e/admission.hirsel#L61) disjoint out-of-order ranges is
+[`place.quic.max_gaps`](https://github.com/hirsel-lang/quic/blob/eff1495de0e14fb9f822251b9592859f47ebd9ff/admission.hirsel#L61) disjoint out-of-order ranges is
 dropped without an ACK, so the sender can retransmit.
 
 `send_bytes` bounds queued and unacknowledged data across the connection's streams. The
@@ -585,12 +602,12 @@ sends at most 10 packets at once (RFC 9002 §7.7): a new or idle one, one on a l
 or a path that has met congestion, and BBRv2. The congestion window bounds every burst.
 
 Initial and Handshake acknowledge immediately. Application
-[`ack_every`](https://github.com/hirsel-lang/quic/blob/2a1c18ad73ed821e94b0aad2bf4de8981226ce2e/connection.hirsel#L25) (default 1) sets how many
+[`ack_every`](https://github.com/hirsel-lang/quic/blob/eff1495de0e14fb9f822251b9592859f47ebd9ff/connection.hirsel#L25) (default 1) sets how many
 ack-eliciting packets make an ACK due at the next `poll` (RFC 9000 §§13.2.1–13.2.2).
-The endpoint advertises its local [`max_ack_delay`](https://github.com/hirsel-lang/quic/blob/2a1c18ad73ed821e94b0aad2bf4de8981226ce2e/connection.hirsel#L26)
+The endpoint advertises its local [`max_ack_delay`](https://github.com/hirsel-lang/quic/blob/eff1495de0e14fb9f822251b9592859f47ebd9ff/connection.hirsel#L26)
 and schedules a wake for the first packet's deadline. Reordering and CE can make an
 ACK immediate. It forgets the oldest received range when a new one would exceed
-[`place.quic.ack_ranges`](https://github.com/hirsel-lang/quic/blob/2a1c18ad73ed821e94b0aad2bf4de8981226ce2e/connection.hirsel#L27) and bounds the ranges
+[`place.quic.ack_ranges`](https://github.com/hirsel-lang/quic/blob/eff1495de0e14fb9f822251b9592859f47ebd9ff/connection.hirsel#L27) and bounds the ranges
 it advertises by the same limit (RFC 9000 §13.2.3). NET-16 supplies received ECN marks. ACK_ECN
 validates the path under RFC 9000 §13.4.2. A validated CE increase elicits the loss
 response at most once per RTT. The endpoint does not implement L4S.
@@ -620,7 +637,7 @@ Its frame size is one type byte plus the length varint plus `framed_len`. Exceed
 the peer's limit or the frame space of one empty 1-RTT packet (QUIC-1) gives
 `TooLarge(n)` with `n = framed_len` and sends nothing. Exceeding `send_bytes` gives
 `Limit`. The first poll sets the datagram deadline from
-[`place.quic.datagram_expiry`](https://github.com/hirsel-lang/quic/blob/2a1c18ad73ed821e94b0aad2bf4de8981226ce2e/mtu.hirsel#L15).
+[`place.quic.datagram_expiry`](https://github.com/hirsel-lang/quic/blob/eff1495de0e14fb9f822251b9592859f47ebd9ff/mtu.hirsel#L15).
 An expired datagram still uncommitted to UDP is dropped and counted as
 `DatagramLate`. QUIC-9 defines its charge.
 
@@ -774,8 +791,8 @@ without debiting the new grant.
 
 ## Laws
 
-- [QUIC law declarations](https://github.com/hirsel-lang/quic/blob/2a1c18ad73ed821e94b0aad2bf4de8981226ce2e/hirsel.hdata)
-- [QUIC interoperability runner](https://github.com/hirsel-lang/quic/blob/2a1c18ad73ed821e94b0aad2bf4de8981226ce2e/interop.py)
+- [QUIC law declarations](https://github.com/hirsel-lang/quic/blob/eff1495de0e14fb9f822251b9592859f47ebd9ff/hirsel.hdata)
+- [QUIC interoperability runner](https://github.com/hirsel-lang/quic/blob/eff1495de0e14fb9f822251b9592859f47ebd9ff/interop.py)
 - Release gate (QUIC-10): `release_gate_holds_stream_packets` in
-  [the stream laws](https://github.com/hirsel-lang/quic/blob/2a1c18ad73ed821e94b0aad2bf4de8981226ce2e/stream_laws.hirsel) holds new and
+  [the stream laws](https://github.com/hirsel-lang/quic/blob/eff1495de0e14fb9f822251b9592859f47ebd9ff/stream_laws.hirsel) holds new and
   retransmitted stream data behind a closed gate and bounds each release by its grant.
