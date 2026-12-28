@@ -73,6 +73,8 @@ pub type Outcome {
     landed_at: Option[u64],
     measured_at: Option[u64],
     config_epoch: u64,
+    /// Reference implementation metadata copied from the arm manifest into each result row.
+    reference: Option[workload.Reference],
     /// The one-minute load average as the row started.
     load1: Option[f64],
     /// The one-minute load average as the row finished.
@@ -1199,51 +1201,101 @@ pub fn judge(
     }
 }
 
-/// One engine's series of sizes and how far its worst point lies from a straight line.
+/// One engine's series of sizes and its best deterministic growth shape. `sizes` and `values`
+/// retain every measured point, including points where this engine lost to a peer.
 pub type Growth {
     workload: String,
     engine: String,
     series: String,
     metric: String,
     points: u64,
-    /// The largest distance from the least-squares line, in percent of the largest value.
+    shape: String,
+    intercept: f64,
+    coefficient: f64,
+    /// Kept as the coefficient name used by older result readers.
     slope: f64,
+    /// The largest distance from the fitted shape, in percent of the largest value.
     off_pct: f64,
-    linear: bool
+    linear: bool,
+    sizes: List[u64],
+    values: List[f64]
 }
 
-/// The share of the largest value a point may lie off the line. Doubling sizes put n log n
-/// within 1% of a line, n^1.5 6% and n^2 12% away from one.
+/// The share of the largest value a point may lie off a fitted growth shape.
 const LINEAR: f64 = 0.05
 
-/// The largest distance of `ys` from their least-squares line over `xs`, as a share of the
-/// largest y.
-fn fit(xs: List[f64], ys: List[f64]) -> (f64, f64) {
+/// Growth bases considered by the portable fitting report, in deterministic tie-break order.
+pub fn scale_shapes() -> List[String] {
+    ["constant", "log_n", "n", "n_log_n"]
+}
+
+fn shape_basis(shape: String, n: f64) -> f64 {
+    match shape {
+        "constant" => 1.0,
+        "log_n" => float.ln(n),
+        "n" => n,
+        "n_log_n" => n * float.ln(n),
+        _ => 0.0,
+    }
+}
+
+/// Fits `intercept + coefficient * shape(n)` and returns the coefficient, intercept and worst
+/// residual as a share of the largest observed value. Constant has no singular normal equation.
+fn fit_shape(shape: String, xs: List[f64], ys: List[f64]) -> (f64, f64, f64) {
     let n: f64 = float.from_int(list.len(xs))
     let mut sx = 0.0f64
     let mut sy = 0.0f64
-    let mut top = 0.0f64
+    let mut scale = 0.0f64
     for i in 0u64 .. list.len(xs) {
-        sx += xs[i]
+        sx += shape_basis(shape, xs[i])
         sy += ys[i]
-        if ys[i] > top {
-            top = ys[i]
+        let magnitude = float.abs(ys[i])
+        if magnitude > scale {
+            scale = magnitude
         }
+    }
+    if float.eq(scale, 0.0) {
+        scale = 1.0
+    }
+    let mean_x = sx / n
+    let mean_y = sy / n
+    if shape == "constant" {
+        let mut worst = 0.0f64
+        for y in ys {
+            let off = float.abs(y - mean_y)
+            if off > worst {
+                worst = off
+            }
+        }
+        return (0.0, mean_y, worst / scale)
     }
     let mut sxy = 0.0f64
     let mut sxx = 0.0f64
     for i in 0u64 .. list.len(xs) {
-        sxy += (xs[i] - sx / n) * (ys[i] - sy / n)
-        sxx += (xs[i] - sx / n) * (xs[i] - sx / n)
+        let x = shape_basis(shape, xs[i])
+        sxy += (x - mean_x) * (ys[i] - mean_y)
+        sxx += (x - mean_x) * (x - mean_x)
     }
+    if float.eq(sxx, 0.0) {
+        return (0.0, mean_y, 1.0)
+    }
+    let coefficient = sxy / sxx
+    let intercept = mean_y - coefficient * mean_x
     let mut worst = 0.0f64
     for i in 0u64 .. list.len(xs) {
-        let off = float.abs(ys[i] - sy / n - sxy / sxx * (xs[i] - sx / n))
+        let expected = intercept + coefficient * shape_basis(shape, xs[i])
+        let off = float.abs(ys[i] - expected)
         if off > worst {
             worst = off
         }
     }
-    (sxy / sxx, worst / top)
+    (coefficient, intercept, worst / scale)
+}
+
+fn shape_better(off: f64, best: f64) -> bool {
+    // Keep the declaration order as the deterministic tie breaker. This makes a constant series
+    // report `constant` even though every nonconstant basis can fit it with a zero coefficient.
+    off < best - 0.000000000001
 }
 
 /// Every series with at least four measured sizes, by its deciding count.
@@ -1262,6 +1314,8 @@ pub fn growth(outcomes: List[Outcome]) -> List[Growth] {
         let mut xs: List[f64] = list.new()
         let mut ys: List[f64] = list.new()
         let mut metric = string.new()
+        let mut sizes: List[u64] = list.new()
+        let mut values: List[f64] = list.new()
         for p in outcomes {
             let Some(t) = p.scale else {
                 continue
@@ -1273,6 +1327,8 @@ pub fn growth(outcomes: List[Outcome]) -> List[Growth] {
                 if v.decides {
                     list.push(mut xs, float.from_int(t.n))
                     list.push(mut ys, v.value)
+                    list.push(mut sizes, t.n)
+                    list.push(mut values, v.value)
                     metric = clone(v.name)
                 }
             }
@@ -1280,7 +1336,19 @@ pub fn growth(outcomes: List[Outcome]) -> List[Growth] {
         if list.len(xs) < 4 {
             continue
         }
-        let (slope, off) = fit(xs, ys)
+        let mut shape = string.from("constant")
+        let mut coefficient = 0.0f64
+        let mut intercept = 0.0f64
+        let mut off = 1.0f64
+        for candidate in scale_shapes() {
+            let (c, b, distance) = fit_shape(candidate, xs, ys)
+            if shape_better(distance, off) {
+                shape = string.from(candidate)
+                coefficient = c
+                intercept = b
+                off = distance
+            }
+        }
         list.push(
             mut out,
             Growth(
@@ -1289,11 +1357,168 @@ pub fn growth(outcomes: List[Outcome]) -> List[Growth] {
                 series: clone(s.series),
                 metric: metric,
                 points: list.len(xs),
-                slope: slope,
+                shape: shape,
+                intercept: intercept,
+                coefficient: coefficient,
+                slope: coefficient,
                 off_pct: off * 100.0,
                 linear: off <= LINEAR,
+                sizes: sizes,
+                values: values,
             ),
         )
+    }
+    out
+}
+
+/// A change in the observed winner between two retained sizes. The transition is reported at the
+/// first size where the new winner is measured, so a curve never hides a slower point.
+pub type Crossover {
+    workload: String,
+    series: String,
+    metric: String,
+    from_engine: String,
+    to_engine: String,
+    at_n: u64,
+    from_value: f64,
+    to_value: f64
+}
+
+fn growth_points(
+    outcomes: List[Outcome],
+    workload: String,
+    engine: String,
+    series: String,
+) -> List[(u64, f64, String, bool)] {
+    let mut out: List[(u64, f64, String, bool)] = list.new()
+    for o in outcomes {
+        if o.workload != workload || o.engine != engine {
+            continue
+        }
+        let Some(s) = o.scale else {
+            continue
+        }
+        if s.series != series {
+            continue
+        }
+        for v in o.values {
+            if v.decides {
+                list.push(mut out, (s.n, v.value, clone(v.name), v.higher))
+            }
+        }
+    }
+    list.sort(mut out, by_size_point)
+    out
+}
+
+fn by_size_point(a: (u64, f64, String, bool), b: (u64, f64, String, bool)) -> Order {
+    order.compare(a.0, b.0)
+}
+
+fn wins(value: f64, other: f64, higher: bool) -> Option[bool] {
+    if float.eq(value, other) {
+        return None
+    }
+    Some(
+        if higher {
+            value > other
+        } else {
+            value < other
+        },
+    )
+}
+
+/// Reports every observed transition where one engine overtakes another at a common size. The
+/// engine pair is sorted lexicographically, so repeated reports are stable across runs.
+pub fn crossovers(outcomes: List[Outcome]) -> List[Crossover] {
+    let mut engines: List[String] = list.new()
+    let mut series: List[(String, String)] = list.new()
+    for o in outcomes {
+        if !list.contains(engines, o.engine) {
+            list.push(mut engines, clone(o.engine))
+        }
+        let Some(s) = o.scale else {
+            continue
+        }
+        let key = (clone(o.workload), clone(s.series))
+        if !list.contains(series, key) {
+            list.push(mut series, take key)
+        }
+    }
+    list.sort(
+        mut engines,
+        fn(a: String, b: String) -> Order {
+            order.compare(a, b)
+        },
+    )
+    list.sort(
+        mut series,
+        fn(a: (String, String), b: (String, String)) -> Order {
+            let first = order.compare(a.0, b.0)
+            if first == Equal {
+                order.compare(a.1, b.1)
+            } else {
+                first
+            }
+        },
+    )
+    let mut out: List[Crossover] = list.new()
+    if list.len(engines) < 2 {
+        return out
+    }
+    for (workload, name) in series {
+        for left in 0u64 .. list.len(engines) {
+            for right in left + 1u64 .. list.len(engines) {
+                let a = growth_points(outcomes, workload, engines[left], name)
+                let b = growth_points(outcomes, workload, engines[right], name)
+                let mut ia = 0u64
+                let mut ib = 0u64
+                let mut previous: Option[bool] = None
+                let mut previous_a = 0.0f64
+                let mut previous_b = 0.0f64
+                while ia < list.len(a) && ib < list.len(b) {
+                    if a[ia].0 < b[ib].0 {
+                        ia += 1
+                        continue
+                    }
+                    if b[ib].0 < a[ia].0 {
+                        ib += 1
+                        continue
+                    }
+                    let (n, av, metric, higher) = a[ia]
+                    let (_, bv, _, _) = b[ib]
+                    if let Some(winner) = wins(av, bv, higher) {
+                        if let Some(was) = previous {
+                            if winner != was {
+                                let (from_engine, to_engine, from_value, to_value) = if was {
+                                    (engines[left], engines[right], previous_a, previous_b)
+                                } else {
+                                    (engines[right], engines[left], previous_b, previous_a)
+                                }
+                                list.push(
+                                    mut out,
+                                    Crossover(
+                                        workload: clone(workload),
+                                        series: clone(name),
+                                        metric: clone(metric),
+                                        from_engine: clone(from_engine),
+                                        to_engine: clone(to_engine),
+                                        at_n: n,
+                                        from_value: from_value,
+                                        to_value: to_value,
+                                    ),
+                                )
+                            }
+                        }
+                        previous = Some(winner)
+                        previous_a = av
+                        previous_b = bv
+                    }
+                    ia += 1
+                    ib += 1
+                }
+            }
+        }
     }
     out
 }
@@ -1437,6 +1662,23 @@ pub fn result_json(r: Report) -> String {
             std.json.builder_field_u64(mut b, "measured_at", t)
         }
         std.json.builder_field_u64(mut b, "config_epoch", o.config_epoch)
+        if let Some(reference) = o.reference {
+            std.json.builder_key(mut b, "reference")
+            std.json.begin_object(mut b)
+            std.json.builder_field_str(mut b, "implementation", reference.implementation)
+            std.json.builder_field_str(mut b, "version", reference.version)
+            std.json.builder_field_str(mut b, "config", reference.config)
+            std.json.builder_field_str(mut b, "api_contract", reference.api_contract)
+            std.json.builder_key(mut b, "input_sizes")
+            std.json.begin_array(mut b)
+            for size in reference.input_sizes {
+                std.json.builder_string(mut b, size)
+            }
+            std.json.end_array(mut b)
+            std.json.builder_field_str(mut b, "update_query_mix", reference.update_query_mix)
+            std.json.builder_field_str(mut b, "oracle_equality", reference.oracle_equality)
+            std.json.end_object(mut b)
+        }
         if let Some(x) = o.load1 {
             std.json.builder_field_f64(mut b, "load1", x)
         }
@@ -1583,9 +1825,38 @@ pub fn result_json(r: Report) -> String {
         std.json.builder_field_str(mut b, "engine", g.engine)
         std.json.builder_field_str(mut b, "metric", g.metric)
         std.json.builder_field_u64(mut b, "points", g.points)
+        std.json.builder_field_str(mut b, "shape", g.shape)
+        std.json.builder_field_f64(mut b, "intercept", g.intercept)
+        std.json.builder_field_f64(mut b, "coefficient", g.coefficient)
         std.json.builder_field_f64(mut b, "instructions_per_unit", g.slope)
         std.json.builder_field_f64(mut b, "off_line_pct", g.off_pct)
         std.json.builder_field_bool(mut b, "linear", g.linear)
+        std.json.builder_key(mut b, "sizes")
+        std.json.begin_array(mut b)
+        for n in g.sizes {
+            std.json.builder_u64(mut b, n)
+        }
+        std.json.end_array(mut b)
+        std.json.builder_key(mut b, "values")
+        std.json.begin_array(mut b)
+        for value in g.values {
+            std.json.builder_f64(mut b, value)
+        }
+        std.json.end_array(mut b)
+        std.json.end_object(mut b)
+    }
+    std.json.end_array(mut b)
+    std.json.builder_key(mut b, "crossovers")
+    std.json.begin_array(mut b)
+    for c in crossovers(r.outcomes) {
+        std.json.begin_object(mut b)
+        std.json.builder_field_str(mut b, "series", "\(c.workload)/\(c.series)")
+        std.json.builder_field_str(mut b, "metric", c.metric)
+        std.json.builder_field_str(mut b, "from_engine", c.from_engine)
+        std.json.builder_field_str(mut b, "to_engine", c.to_engine)
+        std.json.builder_field_u64(mut b, "at_n", c.at_n)
+        std.json.builder_field_f64(mut b, "from_value", c.from_value)
+        std.json.builder_field_f64(mut b, "to_value", c.to_value)
         std.json.end_object(mut b)
     }
     std.json.end_array(mut b)
@@ -2076,16 +2347,28 @@ pub fn report_text(r: Report) -> String {
     if !list.is_empty(series) {
         string.push(
             mut out,
-            "\n| Series | Engine | Metric | Sizes | Instructions per unit | Farthest from a line | Growth |\n|---|---|---|---:|---:|---:|---|\n",
+            "\n| Series | Engine | Metric | Retained sizes | Shape | Coefficient | Farthest from fit | Growth |\n|---|---|---|---:|---|---:|---:|---|\n",
         )
         for g in series {
             let shape = if g.linear {
-                "linear"
+                g.shape
             } else {
-                "NOT LINEAR"
+                "NOT FIT"
             }
             string.push(
-                mut out, "| \(g.workload)/\(g.series) | \(g.engine) | \(g.metric) | \(g.points) | \(fixed(g.slope, 1)) | \(fixed(g.off_pct, 1))% | \(shape) |\n",
+                mut out, "| \(g.workload)/\(g.series) | \(g.engine) | \(g.metric) | \(g.points) | \(shape) | \(fixed(g.coefficient, 3)) | \(fixed(g.off_pct, 2))% | retained all points |\n",
+            )
+        }
+    }
+    let crossings = crossovers(r.outcomes)
+    if !list.is_empty(crossings) {
+        string.push(
+            mut out,
+            "\n| Series | Metric | From | To | First winning N | From value | To value |\n|---|---|---|---|---:|---:|---:|\n",
+        )
+        for c in crossings {
+            string.push(
+                mut out, "| \(c.workload)/\(c.series) | \(c.metric) | \(c.from_engine) | \(c.to_engine) | \(c.at_n) | \(fixed(c.from_value, 2)) | \(fixed(c.to_value, 2)) |\n",
             )
         }
     }

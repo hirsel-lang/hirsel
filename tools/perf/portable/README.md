@@ -178,6 +178,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | [`vector-ann`](workloads/vector-ann/README.md) | IVF-RaBitQ, bitset filters, exact scan, index build and compaction against USearch |
 | [`hybrid-search`](workloads/hybrid-search/README.md) | BM25 and vector search in one Store transaction, fused by reciprocal rank, against Tantivy and USearch |
 | [`graph`](workloads/graph/README.md) | Graph construction, paths, components and topological order from `hirsel.ai/graph` on tiny, uniform and Kronecker graphs |
+| [`nav-field`](workloads/nav-field/README.md) | Full navigation-field rebuild versus incremental repair over 4k/16k/65k/262k nodes, edits and queries, with counters, p100 steps, RSS and crossovers |
 | [`sparse`](workloads/sparse/README.md) | CSR matrix products, PageRank, direction-switching BFS, sorted intersections and graph construction on uniform and Kronecker graphs |
 | `wasm-interp` | Scalar WebAssembly execution and translation of the same modules with Hirsel and wasm3 |
 | [Audio PCM](workloads/audio-pcm/) | Resampling, biquads and PCM16 conversion with the `audio_pcm` package against SciPy's loops in C, built for AVX2 and for SSE2 |
