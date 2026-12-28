@@ -14,7 +14,8 @@
    Entries takes an optional path (path_len 0 means the grant root).
    Positioned requests carry an eight-byte little-endian
    offset in path and the original open mode in mode.
-   Open modes: Read 0, Write 1, Append 2, CreateNew 3, ReadWrite 4. */
+   Open modes: Read 0, Write 1, Append 2, CreateNew 3, ReadWrite 4,
+   Durable 5, Direct 6, ReadDevice 7, WriteExisting 8. */
 typedef struct { uint8_t tag; uint32_t code; } HirselCoreIoError;
 /* IoError: 0 success, 1 NotFound, 2 Denied, 3 Exists, 4 Closed, 5 Other(code).
    Network outcomes use 1 Denied, 2 Refused, 3 Unreachable, 4 InUse, 5 Reset,

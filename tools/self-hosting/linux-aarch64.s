@@ -1799,6 +1799,8 @@
     cmp x9, #7
     b.eq .Ldevice
     cbnz x10, .Ldenied
+    cmp x9, #11
+    b.eq .Lexisting
     mov x12, #438
     cmp x9, #1
     b.eq .Lwrite
@@ -1819,6 +1821,9 @@
     b .Lpath
 .Lexclusive:
     add x11, x11, #0xc1
+    b .Lpath
+.Lexisting:
+    add x11, x11, #1
     b .Lpath
 .Lboth:
     add x11, x11, #0x42
@@ -1898,7 +1903,8 @@
     b.eq .Lrights
     cmp x9, #7
     b.eq .Lnamed
-    b.hi .Lopen
+    cmp x9, #9
+    b.eq .Lopen
     // Only the open must not wait for the peer of a named pipe.
     mov x13, x0
     mov x1, #4                      // F_SETFL

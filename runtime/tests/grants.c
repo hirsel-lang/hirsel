@@ -145,6 +145,17 @@ static void lowered_operations(HirselCoreContext *ctx, word rw, word ro) {
     HirselCoreBuffer from = BUFFER("from"), to = BUFFER("to"), text = BUFFER("XY");
     byte bytes[8];
     put("scope/spare","");
+    HirselCoreBuffer missing = BUFFER("absent");
+    assert(io_err(hirsel_core_host_op(ctx,0,rw,&missing,8,0).error, 1, ENOENT));
+    assert(access("scope/absent",F_OK) && errno == ENOENT);
+    put("scope/from","contents");
+    assert(io_err(hirsel_core_host_op(ctx,0,ro,&from,8,0).error, 2, 0));
+    word patch = opened(ctx,rw,"from",8);
+    HirselCoreBuffer readback = {bytes,0,sizeof bytes};
+    assert(io_err(hirsel_core_host_at(ctx,37,patch,0,&readback,0).error, 2, 0));
+    assert(hirsel_core_host_at(ctx,38,patch,1,&text,0).written == 2);
+    closed(ctx,patch);
+    holds("scope/from","cXYtents",8);
     for (size_t i=0;i<sizeof entry + sizeof at;i++) {
         bool second = i >= sizeof entry;
         byte op = second ? at[i - sizeof entry] : entry[i];
@@ -496,7 +507,7 @@ static byte root(HirselCoreContext *ctx, const HirselCoreProcessConfig *cfg, Hir
         assert(!hirsel_core_host_op(ctx,3,file,NULL,0,0).error.tag);
     }
     assert(io_err(hirsel_core_host_op(ctx,0,g[8],&fresh,7,0).error, 5, 0x40000001u));
-    assert(io_err(hirsel_core_host_op(ctx,0,g[2],&fresh,8,0).error, 2, 0));
+    assert(io_err(hirsel_core_host_op(ctx,0,g[2],&fresh,9,0).error, 2, 0));
     assert(!unlink("scope/fresh"));
     assert(hirsel_core_host_op(ctx,0,g[8],&fresh,7,0).error.tag == 1);
     HirselCoreStatOutcome stat = hirsel_core_host_stat(ctx,46,g[2],&path,0,0);
@@ -565,7 +576,7 @@ static byte root(HirselCoreContext *ctx, const HirselCoreProcessConfig *cfg, Hir
     file = hirsel_core_host_op(ctx,0,g[8],&link,0,0).value;
     assert(file && !hirsel_core_host_op(ctx,3,file,NULL,0,0).error.tag);
     assert(io_err(hirsel_core_host_op(ctx,0,g[8],&link,7,0).error,5,0x40000001u));
-    for (byte mode = 0; mode <= 7; mode++)
+    for (byte mode = 0; mode <= 8; mode++)
         assert(hirsel_core_host_op(ctx,0,g[2],&leaving,mode,0).error.tag == (mode == 3 ? 3 : 2));
     assert(hirsel_core_host_op(ctx,0,g[2],&dangling,0,0).error.tag == 1);
     assert(hirsel_core_host_op(ctx,0,g[2],&dangling,3,0).error.tag == 3);

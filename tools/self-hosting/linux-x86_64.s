@@ -174,6 +174,8 @@
     je .Ldevice
     test r9, r9
     jnz .Ldenied
+    cmp r8, 11
+    je .Lexisting
     mov QWORD PTR [rbp-16], 438     # 0666, subject to umask
     cmp r8, 1
     je .Lwrite
@@ -194,6 +196,9 @@
     jmp .Lpath
 .Lexclusive:
     or r11d, 0xc1
+    jmp .Lpath
+.Lexisting:
+    or r11d, 1
     jmp .Lpath
 .Lboth:
     or r11d, 0x42
@@ -220,7 +225,8 @@
     je .Lchild
     cmp r8, 7
     je .Lnamed
-    ja .Lopened
+    cmp r8, 9
+    je .Lopened
     # Only the open must not wait for the peer of a named pipe.
     mov rdi, rax
     mov rdx, [rbp-24]

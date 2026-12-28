@@ -1686,6 +1686,8 @@
     cmp x20, #7
     b.eq .Ldo_device
     cbnz x21, .Ldo_denied
+    cmp x20, #11
+    b.eq .Ldo_existing
     mov x23, #438                   // 0666
     cmp x20, #1
     b.eq .Ldo_write
@@ -1705,6 +1707,9 @@
     b .Ldo_path
 .Ldo_excl:
     add w22, w22, #0xa01            // O_WRONLY | O_CREAT | O_EXCL
+    b .Ldo_path
+.Ldo_existing:
+    add w22, w22, #1
     b .Ldo_path
 .Ldo_both:
     add w22, w22, #0x202            // O_RDWR | O_CREAT
@@ -1765,7 +1770,8 @@
     b.eq .Ldo_rights
     cmp x20, #7
     b.eq .Ldo_named
-    b.hi .Ldo_open
+    cmp x20, #9
+    b.eq .Ldo_open
     // Only the open must not wait for the peer of a named pipe.
     mov w19, w0
     and w9, w22, #0xfffffffb
@@ -1780,6 +1786,8 @@
     cmp x20, #9
     b.eq .Ldo_rights
     mov x21, #0x200000000
+    cmp x20, #11
+    b.eq .Ldo_rights
     cmp x20, #2
     b.ne .Lnot_append
     orr x21, x21, #0x400000000

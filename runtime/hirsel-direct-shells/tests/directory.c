@@ -426,8 +426,15 @@ static void local_durable(Word ctx, Word dir) {
         assert(buf.len == 4 && !memcmp(block, "dddd", 4));
         ok(hirsel_core_host_op(ctx, 3, file, NULL, 0, 0));
     }
-    assert(hirsel_core_host_op(ctx, 0, dir, &name, 8, 0).error == 2);
+    assert(hirsel_core_host_op(ctx, 0, dir, &name, 9, 0).error == 2);
+    assert(hirsel_core_host_op(ctx, 0, dir | (1UL << 62), &name, 8, 0).error == 2);
+    Word patch = ok(hirsel_core_host_op(ctx, 0, dir, &name, 8, 0));
+    Buffer payload = {"xy", 2, 0};
+    assert(file_at(ctx, 38, patch, 4097, (Word)&payload).written == 2);
+    ok(hirsel_core_host_op(ctx, 3, patch, NULL, 0, 0));
+    assert(pread(fd, block, 4, 4096) == 4 && !memcmp(block, "dxyd", 4));
     assert(!unlink(path) && !close(fd));
+    assert(hirsel_core_host_op(ctx, 0, dir, &name, 8, 0).error == 1);
     assert(hirsel_core_host_op(ctx, 0, dir, &name, 7, 0).error == 1);
 }
 
