@@ -2465,13 +2465,65 @@ pub fn validate_dev_target(parsed: DevParsed, is_app: bool) -> Result[(), render
     Ok(())
 }
 
+// exchange_dir would require the provider registry for the entire launcher.
+// The App lock protects these descriptor-relative, no-replace renames.
+fn recover_copy(parent: Dir, leaf: String) -> Result[(), String] waits {
+    let old = ".dev-copy-\(leaf)"
+    match std.dir.stat(parent, old) {
+        Error(NotFound) => return Ok(()),
+        Ok(Stat(kind: Directory, ..)) => {},
+        Ok(Stat(kind: File | Symlink | Other, ..))
+            | Error(
+                Denied | Exists | Closed | Other(..) | NoSpace,
+            ) => return Error("cannot check \(old)"),
+    }
+    match std.dir.stat(parent, leaf) {
+        Error(NotFound) => host.rename_dir(parent, old, leaf) ?=> |_| "cannot recover \(leaf)",
+        Ok(Stat(kind: Directory, ..)) => {
+            let mut archive = string.with_capacity(10 + host.TEMP_NAME_SPARE_BYTES)
+            string.push(mut archive, ".dev-copy-")
+            let _ = std.dir.create_temp(parent, mut archive)
+                ?=> |_| "cannot reserve the previous copy"
+            host.rename_dir(parent, old, "\(archive)/previous") ?=> |_| "cannot retire \(old)"
+        },
+        Ok(Stat(kind: File | Symlink | Other, ..))
+            | Error(
+                Denied | Exists | Closed | Other(..) | NoSpace,
+            ) => return Error("cannot check \(leaf)"),
+    }
+    Ok(())
+}
+
+pub fn recover_dev_stores(root: Dir) -> Result[(), String] waits {
+    recover_copy(root, "groups")
+}
+
+fn publish_copy(parent: Dir, temp: String, leaf: String) -> Result[(), String] waits {
+    let old = ".dev-copy-\(leaf)"
+    if result.is_ok(std.dir.stat(parent, leaf)) {
+        host.rename_dir(parent, leaf, old) ?=> |_| "cannot pause \(leaf)"
+    }
+    if result.is_err(host.rename_dir(parent, temp, leaf)) {
+        recover_copy(parent, leaf)?
+        return Error("cannot publish \(leaf)")
+    }
+    let _ = host.rename_dir(parent, old, temp)
+    Ok(())
+}
+
 pub fn dev_checkpoint_path(root: Dir, name: String, restore: bool) -> Result[String, String] waits {
     if !std.path.is_name(name) {
         return Error("a checkpoint name must be one path component")
     }
     let digest = std.sha256.hash(string.as_bytes(name))
-    let path = "checkpoints/\(std.hex.encode(bytebuf.view_inline(digest, 0, 32)))"
-    match std.dir.stat(root, path) {
+    let leaf = std.hex.encode(bytebuf.view_inline(digest, 0, 32))
+    let path = "checkpoints/\(leaf)"
+    let check = if let Error(NotFound) = std.dir.stat(root, path) {
+        "checkpoints/.dev-copy-\(leaf)"
+    } else {
+        clone(path)
+    }
+    match std.dir.stat(root, check) {
         Error(NotFound) => if restore {
             Error("unknown_checkpoint")
         } else {
@@ -2479,7 +2531,7 @@ pub fn dev_checkpoint_path(root: Dir, name: String, restore: bool) -> Result[Str
         },
         Ok(Stat(kind: Directory, ..)) => {
             let mut found = ""
-            if result.is_err(std.file.read_string_bounded(root, mut found, "\(path)/name", 65536))
+            if result.is_err(std.file.read_string_bounded(root, mut found, "\(check)/name", 65536))
                 || found != name {
                 return Error("unrecognized dev checkpoint")
             }
@@ -2496,6 +2548,9 @@ pub fn dev_checkpoint_path(root: Dir, name: String, restore: bool) -> Result[Str
 /// its bindings and sealed values, stays where it is. Only a complete copy changes names.
 pub fn dev_checkpoint(root: Dir, name: String, restore: bool) -> Result[(), String] waits {
     let path = dev_checkpoint_path(root, name, restore)?
+    if let Ok(parent) = std.dir.narrow(root, "checkpoints") {
+        recover_copy(parent, std.path.name(path))?
+    }
     let from = if restore {
         "\(path)/groups"
     } else {
@@ -2527,15 +2582,10 @@ pub fn dev_checkpoint(root: Dir, name: String, restore: bool) -> Result[(), Stri
     let limits = std.dir.CopyLimits(entries: 1048576, bytes: 18446744073709551615)
     let _ = std.dir.copy_tree(source, output, limits, mut scratch) ?=> |_| "cannot copy dev Stores"
     if restore {
-        host.exchange_dir(root, temp, "groups") ?=> |_| "cannot replace dev Stores"
+        publish_copy(root, temp, "groups")?
     } else {
         std.file.replace(staged, "name", string.as_bytes(name)) ?=> |_| "cannot mark the checkpoint"
-        let leaf = std.path.name(path)
-        if result.is_ok(std.dir.stat(parent, leaf)) {
-            host.exchange_dir(parent, temp, leaf) ?=> |_| "cannot replace the dev checkpoint"
-        } else {
-            host.rename_dir(parent, temp, leaf) ?=> |_| "cannot publish the dev checkpoint"
-        }
+        publish_copy(parent, temp, std.path.name(path))?
     }
     Ok(())
 }

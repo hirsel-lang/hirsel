@@ -3598,8 +3598,10 @@ Use `hirsel dev checkpoint NAME DIR --json` to save a known data set, then
 `hirsel dev restore NAME DIR --json` to return to it. The running supervisor
 stops its host, takes the App lock, and copies only `groups/`. It leaves the
 Catalog, sealed values, objects and addresses in place. The checkpoint under
-`checkpoints/` is named by the SHA-256 digest of `NAME`. Restore exchanges
-the live Stores with a complete copy. Both operations wait for the host to
+`checkpoints/` is named by the SHA-256 digest of `NAME`. Restore moves the
+live Stores aside and installs a complete copy. If interrupted between
+renames, dev recovers the previous Stores before it starts a host.
+Both operations wait for the host to
 serve again. Superseded copies remain in `.dev-copy-*` directories.
 After stop succeeds the runner can remove its test directory.
 
