@@ -66,12 +66,14 @@ type Turned {
 
 // `from + scale * count + offset`, with `from` a value the loop leaves alone or PR_NONE. Where
 // `cursor` names a parameter of the head, `scale` counts turns instead, on top of what that
-// parameter starts with.
+// parameter starts with. `loose` marks a line that counts part of the index as the greatest
+// word it could be, which the loop may never reach.
 type Line: plain {
     from: u64,
     cursor: u64,
     scale: u64,
-    offset: u64
+    offset: u64,
+    loose: bool
 }
 
 // Parameter `at` of a loop's head, `word`, that every way back raises by `step`.
@@ -4696,7 +4698,7 @@ fn split_or_close(
             owned = Some(ir.dup(b))
         }
         if let Some(mut w) = owned {
-            let entry = split_loop(b, f, s, bounds, q, u, c, steps, mut w, mut notes)
+            let entry = split_loop(b, f, s, bounds, q, u, c, steps, false, mut w, mut notes)
             if entry != PR_NONE {
                 any = true
                 ir.push(mut starts, (q.head, entry))
@@ -5025,7 +5027,13 @@ type Front {
     each: u64,
     counter: u64,
     settle: u64,
-    origin: ir.Origin
+    origin: ir.Origin,
+    // Whether to leave the tests that only a loose line would settle to the copy, and how many
+    // such tests were settled otherwise.
+    exact: bool,
+    guessed: u64,
+    // Whether the first turn has changed memory by now.
+    wrote: bool
 }
 
 // Gives the block the tests start in, or PR_NONE when the loop stays as it was.
@@ -5038,11 +5046,12 @@ fn split_loop(
     u: Turned,
     c: Counted,
     steps: Option[TurnSteps],
+    exact: bool,
     mut w: ir.Body,
     mut notes: Option[Asker],
 ) -> u64 {
     let from = body_sizes(w)
-    let entry = try_split(b, f, s, bounds, q, u, c, steps, mut w, mut notes)
+    let entry = try_split(b, f, s, bounds, q, u, c, steps, exact, mut w, mut notes)
     if entry != PR_NONE {
         return entry
     }
@@ -5095,6 +5104,9 @@ fn fresh_front(b: ir.Body, q: Turning) -> Front {
         } else {
             b.origins[int.widen(head.insts.start)]
         },
+        exact: false,
+        guessed: 0,
+        wrote: false,
     )
     ir.fill(mut g.moved, int.widen(b.values), PR_NONE)
     g
@@ -5146,13 +5158,16 @@ fn try_split(
     u: Turned,
     c: Counted,
     steps: Option[TurnSteps],
+    exact: bool,
     mut w: ir.Body,
     mut notes: Option[Asker],
 ) -> u64 {
+    let first_edge = list.len(w.edges)
     let mut settled: List[Option[bool]] = ir.empty_list()
     ir.fill(mut settled, list.len(b.insts), None)
     let head = b.blocks[q.head]
     let mut g = fresh_front(b, q)
+    g.exact = exact
     g.rising = rising_words(b, s, q, c)
     if list.len(q.into) == 1 {
         let known = reached(b, f, s, f.src[q.into[0]], mut g.held)
@@ -5200,7 +5215,11 @@ fn try_split(
         if !certain {
             break
         }
-        let Some(e) = sure_edge(b, u, settled, t) else {
+        let mut next = sure_edge(b, u, settled, t)
+        if next == None && exact {
+            next = tried_edge(b, s, q, u, c, t, settled, mut g, mut w)
+        }
+        let Some(e) = next else {
             break
         }
         t = int.widen(b.edges[e].target.id)
@@ -5219,7 +5238,12 @@ fn try_split(
             }
         }
     }
-    if let Some((stream, work)) = lane_work(b, s, bounds, q, u, c, g, walked, settled, t) {
+    let lanes = if exact {
+        None
+    } else {
+        lane_work(b, s, bounds, q, u, c, g, walked, settled, t)
+    }
+    if let Some((stream, work)) = lanes {
         test_due(b, s, u, c, mut g, mut w)
         vector_prefix(b, s, u, c, stream, work, mut g, mut w)
         if option.is_some(view notes) {
@@ -5275,17 +5299,27 @@ fn try_split(
             FixedStep(step) => {
                 owe(
                     mut g,
-                    Line(from: PR_NONE, cursor: PR_NONE, scale: 1, offset: step + c.lead),
+                    Line(
+                        from: PR_NONE,
+                        cursor: PR_NONE,
+                        scale: 1,
+                        offset: step + c.lead,
+                        loose: false,
+                    ),
                     PR_NONE,
                 )
             }
             InvariantStep(step_val) => {
-                owe(mut g, Line(from: step_val, cursor: PR_NONE, scale: 1, offset: c.lead), PR_NONE)
+                owe(
+                    mut g,
+                    Line(from: step_val, cursor: PR_NONE, scale: 1, offset: c.lead, loose: false),
+                    PR_NONE,
+                )
             }
         }
     }
     test_due(b, s, u, c, mut g, mut w)
-    if t != q.head || !wide_moves(b, s, q, u, c, walked, mut g, mut w, mut notes) {
+    if exact || t != q.head || !wide_moves(b, s, q, u, c, walked, mut g, mut w, mut notes) {
         if option.is_some(view notes) {
             note_lane_miss(b, q, u, lane_refusal(b, q, u, c, settled, t), mut notes)
         }
@@ -5293,6 +5327,7 @@ fn try_split(
         let into = fresh_edge(mut w, list.len(w.blocks) + 1, params)
         close_block(mut w, mut g, ir.Jump(into))
     }
+    let last_edge = list.len(w.edges)
     let names = match view ways {
         Some((body, turning)) => copy_loop(body, turning, u, c, g, settled, mut w),
         None => copy_loop(b, q, u, c, g, settled, mut w),
@@ -5300,6 +5335,18 @@ fn try_split(
     if let Some(mut n) = notes {
         let ask = n.copied
         ask(b, s, q, u, c, g, settled, names, mut n.notes)
+    }
+    // A list shorter than a loose line refuses every test with it. Try again with exact ones.
+    if b.task_base == 0 && !exact && g.guessed != 0 && saved > g.guessed {
+        let mut none: Option[Asker] = None
+        let second = split_loop(b, f, s, bounds, q, u, c, steps, true, mut w, mut none)
+        if second != PR_NONE {
+            for e in first_edge .. last_edge {
+                if int.widen(w.edges[e].target.id) == q.head {
+                    w.edges[e].target = ir.BlockId(id: ir.narrow(second))
+                }
+            }
+        }
     }
     for e in q.into {
         w.edges[e].target = ir.BlockId(id: ir.narrow(entry))
@@ -6087,7 +6134,13 @@ fn line_of(
         bounds,
     ) = view s
         .bounds && option.is_none(line) && v < list.len(bounds.top) && bounds.top[v] <= LOOP_REACH {
-        return Some(Line(from: PR_NONE, cursor: PR_NONE, scale: 0, offset: bounds.top[v]))
+        return Some(Line(
+            from: PR_NONE,
+            cursor: PR_NONE,
+            scale: 0,
+            offset: bounds.top[v],
+            loose: true,
+        ))
     }
     line
 }
@@ -6102,7 +6155,7 @@ fn counted_line(
     depth: u64,
 ) -> Option[Line] {
     if let InvariantStep(step_val) = c.step && v == step_val {
-        return Some(Line(from: step_val, cursor: PR_NONE, scale: 0, offset: 0))
+        return Some(Line(from: step_val, cursor: PR_NONE, scale: 0, offset: 0, loose: false))
     }
     let root = s.root[v]
     let offset = s.offset[v]
@@ -6110,17 +6163,29 @@ fn counted_line(
         return None
     }
     if root == PR_NONE {
-        return Some(Line(from: PR_NONE, cursor: PR_NONE, scale: 0, offset: offset))
+        return Some(Line(from: PR_NONE, cursor: PR_NONE, scale: 0, offset: offset, loose: false))
     }
     if root == c.count {
-        return Some(Line(from: PR_NONE, cursor: PR_NONE, scale: 1, offset: offset))
+        return Some(Line(from: PR_NONE, cursor: PR_NONE, scale: 1, offset: offset, loose: false))
     }
     if steady(b, s, u, g, root, LOOP_DEPTH) {
-        return Some(Line(from: front_name(u, g, root), cursor: PR_NONE, scale: 0, offset: offset))
+        return Some(Line(
+            from: front_name(u, g, root),
+            cursor: PR_NONE,
+            scale: 0,
+            offset: offset,
+            loose: false,
+        ))
     }
     for x in g.rising {
         if x.word == root {
-            return Some(Line(from: PR_NONE, cursor: x.at, scale: x.step, offset: offset))
+            return Some(Line(
+                from: PR_NONE,
+                cursor: x.at,
+                scale: x.step,
+                offset: offset,
+                loose: false,
+            ))
         }
     }
     if depth == 0 || u.def[root] == PR_NONE {
@@ -6135,6 +6200,7 @@ fn counted_line(
     let p = line_of(b, s, u, c, g, ir.value_name(l), depth - 1)?
     let r = line_of(b, s, u, c, g, ir.value_name(x), depth - 1)?
     let mut line = p
+    line.loose = p.loose || r.loose
     let counts = p.cursor == PR_NONE && r.cursor == PR_NONE
     match op {
         // A line has one scale, over turns or over the count.
@@ -6184,6 +6250,202 @@ fn counted_line(
     Some(line)
 }
 
+// Whether `line` says no more of an index than the greatest word it could be on any turn.
+fn guesses(line: Line, limit: u64) -> bool {
+    line.loose && line.scale == 0 && line.cursor == PR_NONE && limit != PR_NONE
+}
+
+// The way the first turn takes from block `t`, tested here, where a test left to every turn
+// decides it.
+fn tried_edge(
+    b: ir.Body,
+    s: Sums,
+    q: Turning,
+    u: Turned,
+    c: Counted,
+    t: u64,
+    settled: List[Option[bool]],
+    mut g: Front,
+    mut w: ir.Body,
+) -> Option[u64] {
+    let ir.Branch(condition: v, yes: y, no: n) = b.blocks[t].term else {
+        return None
+    }
+    let yes: u64 = int.widen(y.id)
+    let no: u64 = int.widen(n.id)
+    let stays = q.inside[int.widen(b.edges[yes].target.id)]
+    if stays == q.inside[int.widen(b.edges[no].target.id)] || u.def[ir.value_name(v)] == PR_NONE {
+        return None
+    }
+    let (line, limit, _, _) = bound_of(b, s, u, c, g, u.def[ir.value_name(v)])?
+    if !guesses(line, limit) {
+        return None
+    }
+    // The first turn reads only what the tests before this one let it.
+    test_due(b, s, u, c, mut g, mut w)
+    let mut holds = first_word(b, s, q, u, settled, ir.value_name(v), LOOP_DEPTH, mut g, mut w)?
+    if !stays {
+        let one = front_constant(mut w, mut g, 1)
+        holds = front_word(mut w, mut g, ir.BitXor, holds, one)
+    }
+    front_test(mut w, mut g, holds)
+    if stays {
+        Some(yes)
+    } else {
+        Some(no)
+    }
+}
+
+// Computes `v` as the first turn does, from what that turn runs for certain before it stores.
+fn first_word(
+    b: ir.Body,
+    s: Sums,
+    q: Turning,
+    u: Turned,
+    settled: List[Option[bool]],
+    v: u64,
+    depth: u64,
+    mut g: Front,
+    mut w: ir.Body,
+) -> Option[u64] {
+    if v >= list.len(g.moved) || !u.within[v] {
+        return Some(v)
+    }
+    if g.moved[v] != PR_NONE {
+        return Some(g.moved[v])
+    }
+    if s.root[v] == PR_NONE {
+        return Some(front_constant(mut w, mut g, s.offset[v]))
+    }
+    let k = pr_param_index(b, q.head, value_of(v))
+    if k != PR_NONE {
+        return Some(ir.value_name(g.params[k]))
+    }
+    let i = u.def[v]
+    if depth == 0 || i == PR_NONE {
+        return None
+    }
+    match b.insts[i] {
+        ir.Binary(
+            op: op,
+            left: l,
+            right: x,
+            fail: fail,
+            ..,
+        ) if op != ir.Div && op != ir.Rem && (fail == None || settled[i] != None) => {
+            let left = first_word(b, s, q, u, settled, ir.value_name(l), depth - 1, mut g, mut w)?
+            let right = first_word(b, s, q, u, settled, ir.value_name(x), depth - 1, mut g, mut w)?
+            let r = fresh_value(mut w)
+            let plain = if fail == None {
+                b.insts[i]
+            } else {
+                unchecked(b.insts[i])
+            }
+            let ir.Binary(ty: ty, ..) = plain else {
+                return None
+            }
+            ir.push(
+                mut g.insts,
+                ir.Binary(
+                    op: op,
+                    ty: ty,
+                    result: r,
+                    left: value_of(left),
+                    right: value_of(right),
+                    fail: None,
+                ),
+            )
+            Some(ir.value_name(r))
+        }
+        ir.Compare(op: op, ty: ty, left: l, right: x, ..) => {
+            let left = first_word(b, s, q, u, settled, ir.value_name(l), depth - 1, mut g, mut w)?
+            let right = first_word(b, s, q, u, settled, ir.value_name(x), depth - 1, mut g, mut w)?
+            let r = fresh_value(mut w)
+            ir.push(
+                mut g.insts,
+                ir.Compare(op: op, ty: ty, result: r, left: value_of(left), right: value_of(right)),
+            )
+            Some(ir.value_name(r))
+        }
+        ir.Read(address: a, ..) if !g.wrote => {
+            let at = first_place(b, s, q, u, settled, a, depth - 1, mut g, mut w)?
+            let r = fresh_value(mut w)
+            ir.push(mut g.insts, ir.Read(result: r, address: at))
+            Some(ir.value_name(r))
+        }
+        ir.Const(..)
+            | ir.Literal(..)
+            | ir.Binary(op: _, ty: _, result: _, left: _, right: _, fail: None | Some(..))
+            | ir.Place(..)
+            | ir.Read(..)
+            | ir.Locate(..)
+            | ir.Store(..)
+            | ir.Drop(..)
+            | ir.Tick(..)
+            | ir.Call(..) => None,
+    }
+}
+
+// Address `a` of the first turn, placed here.
+fn first_place(
+    b: ir.Body,
+    s: Sums,
+    q: Turning,
+    u: Turned,
+    settled: List[Option[bool]],
+    a: ir.AddressId,
+    depth: u64,
+    mut g: Front,
+    mut w: ir.Body,
+) -> Option[ir.AddressId] {
+    for t in q.blocks {
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            if let ir.Place(address: x, fail: Some(_)) = b.insts[i] && x == a {
+                return None
+            }
+        }
+    }
+    let row = b.addresses[int.widen(a.id)]
+    let ir.ValueBase(from) = row.base else {
+        return None
+    }
+    let base = first_word(b, s, q, u, settled, ir.value_name(from), depth, mut g, mut w)?
+    let mut steps: List[ir.Step] = ir.empty_list()
+    for i in int.widen(row.steps.start) .. ir.end(row.steps) {
+        let step = b.steps[i]
+        let next = match step {
+            ir.Index(v) => {
+                let at = first_word(b, s, q, u, settled, ir.value_name(v), depth, mut g, mut w)?
+                ir.Index(value_of(at))
+            }
+            ir.Element(v) => {
+                let at = first_word(b, s, q, u, settled, ir.value_name(v), depth, mut g, mut w)?
+                ir.Element(value_of(at))
+            }
+            ir.Byte(v) => {
+                let at = first_word(b, s, q, u, settled, ir.value_name(v), depth, mut g, mut w)?
+                ir.Byte(value_of(at))
+            }
+            ir.Field(..) | ir.Lane(..) | ir.Deref => step,
+        }
+        ir.push(mut steps, next)
+    }
+    let start = list.len(w.steps)
+    for step in steps {
+        ir.push(mut w.steps, step)
+    }
+    let at = ir.AddressId(id: ir.narrow(list.len(w.addresses)))
+    ir.push(
+        mut w.addresses,
+        ir.AddressRow(
+            base: ir.ValueBase(value_of(base)),
+            steps: pk_range(start, list.len(w.steps)),
+        ),
+    )
+    ir.push(mut g.insts, ir.Place(address: at, fail: None))
+    Some(at)
+}
+
 // The bound that makes comparison or subtraction `i` come out one way, and which.
 fn bound_of(
     b: ir.Body,
@@ -6205,7 +6467,7 @@ fn bound_of(
             && s.offset[sub] > 0
             && s.offset[sub] <= LOOP_REACH {
             return Some((
-                Line(from: PR_NONE, cursor: PR_NONE, scale: 0, offset: 0),
+                Line(from: PR_NONE, cursor: PR_NONE, scale: 0, offset: 0, loose: false),
                 PR_NONE,
                 true,
                 s.offset[sub],
@@ -6517,6 +6779,12 @@ fn lead(
                 return true
             }
             if let Some((line, limit, holds, floor)) = bound_of(b, s, u, c, g, i) {
+                if guesses(line, limit) {
+                    if g.exact {
+                        return true
+                    }
+                    g.guessed += 1
+                }
                 owe(mut g, line, limit)
                 if floor > g.floor {
                     g.floor = floor
@@ -6532,6 +6800,12 @@ fn lead(
             if op == ir.Sub {
                 let Some((line, limit, _, floor)) = bound_of(b, s, u, c, g, i) else {
                     return false
+                }
+                if guesses(line, limit) {
+                    if g.exact {
+                        return false
+                    }
+                    g.guessed += 1
                 }
                 if line.scale != 0 || line.from != PR_NONE || line.offset != 0 {
                     owe(mut g, line, limit)
@@ -6552,7 +6826,10 @@ fn lead(
             settled[i] = Some(true)
             true
         }
-        ir.Store(..) => true,
+        ir.Store(..) => {
+            g.wrote = true
+            true
+        }
         // The copy ends before a tick that may do anything.
         ir.Call(..) if is_tick(b, i) => true,
         ir.Const(..)
@@ -6565,7 +6842,12 @@ fn lead(
             | ir.Store(..)
             | ir.Drop(..)
             | ir.Tick(..)
-            | ir.Call(..) => ir.fail_of(b, b.insts[i]) == None,
+            | ir.Call(..) => {
+            if let ir.Drop(..) | ir.Call(..) = b.insts[i] {
+                g.wrote = true
+            }
+            ir.fail_of(b, b.insts[i]) == None
+        }
     }
 }
 
