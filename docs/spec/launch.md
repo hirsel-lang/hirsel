@@ -1967,13 +1967,8 @@ Rules:
     closes new connections promptly. It forwards to the member again only after serving
     proof. An existing session that sent a call closes on upstream loss, even when the
     same release returns.
-11. **Fresh.** `--fresh` creates `stores/<G+1>/` with its marker, writes `stores/current` and
-    starts there. It deletes nothing at start. A later start removes an old generation only if
-    all of these hold: it is under `.hirsel-dev/stores/`; it was opened with `O_NOFOLLOW` and is
-    not a symlink; it carries the marker; it is not `stores/current`; its `LOCK` can be taken
-    without blocking, so no writer holds it; and it overlaps no source, SDK or compiler
-    directory. Removal never deletes a held `LOCK` inode, which would let a second opener lock a
-    new inode beside a live writer. A `--state` directory is never removed.
+11. **Fresh.** `--fresh` retires the verified directory while holding its lock
+    and starts an empty generation. See [the state layout](cli.md#a-throwaway-session-for-a-test).
 12. **Stop.** Each Place and each compiler worker leads a separate process group.
     Both watch the supervisor for process death. SIGINT, SIGQUIT, SIGHUP,
     SIGTERM or a stop request to the dev supervisor ends the session. Each worker uses

@@ -3571,6 +3571,14 @@ Pass the same `DIR` to `hirsel status DIR --context dev --ready --json`,
 A token needs one selected local issuer. Keep the token out of test logs.
 After stop succeeds the runner can remove its test directory.
 
+`--fresh` starts with empty Stores and an empty Catalog, including sealed
+values. It applies to the selected state directory, with or without `--state`.
+Under the App directory lock, dev checks the workspace, App and directory
+identities of the state and Catalog against the markers written at creation.
+It refuses a live session or an unverified directory. It moves the entire
+previous state to a unique sibling `.hirsel-previous-*/state` before creating
+the new one. It leaves all earlier generations and other files in place.
+
 The [`place.n_place`](../launch-settings.md#place-n-place) setting binds at session start. The session uses this allowance for describe, install and
 serve. The local Catalog assigns the Place a streamed Store on `local_bucket`, with
 `objects-cache=0`. A Directory Store from an earlier toolchain is refused. A Place that
