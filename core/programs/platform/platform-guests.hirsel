@@ -100,9 +100,10 @@ fn guest_reader(
     let Key(_) = principal else {
         return Error(app_denied())
     }
-    let Some((offer, _, _)) = app_offer(h, selection)? else {
+    let Some((checked, index, _, _)) = app_scoped_offer(h, selection, None, NoMember)? else {
         return Error(app_denied())
     }
+    let offer = view checked.offers[index]
     if offer.kind != Query {
         return Error(app_denied())
     }
@@ -161,12 +162,13 @@ fn guest_expired(h: Host, guest: GuestSession) -> bool {
 fn guest_offer(
     h: Host,
     guest: GuestSession,
+    must_run: MustRun,
 ) -> Result[(runner.PermissionProjection, u64, Bytes, String), DeploymentError] waits {
     if guest_expired(h, guest) || deployment_get(h, h.t.operator_keys, guest.key)? != Some(true) {
         return Error(app_denied())
     }
     if let Some(site) = view guest.site {
-        match site_login(h, guest.selection, guest.offer, site, site.origins)? {
+        match site_login(h, guest.selection, guest.offer, site, site.origins, must_run)? {
             LoginAt(
                 selection,
                 now,
@@ -177,7 +179,7 @@ fn guest_offer(
             LoginEnded => return Error(app_denied()),
         }
     }
-    let Some(take target) = app_checked_offer(h, guest.selection)? else {
+    let Some(take target) = app_scoped_offer(h, guest.selection, None, must_run)? else {
         return Error(
             if app_gap(h, guest.selection, None)? == AppPaused {
                 DeploymentMoved(operator.APP_PAUSED)
@@ -200,12 +202,19 @@ fn retire_guests(mut h: Host) waits {
     for (id, guest) in h.guests {
         let mut gone = guest_expired(h, guest)
         if !gone && !h.serving_cache.guests_checked {
-            let offered = guest_offer(h, guest)
+            let offered = guest_offer(h, guest, NoMember)
             if let Error(DeploymentMoved(_)) = offered {
                 if let Some(site) = view guest.site {
                     if let Ok(
                         LoginAt(take selection, take now),
-                    ) = site_login(h, guest.selection, guest.offer, site, site.origins) {
+                    ) = site_login(
+                        h,
+                        guest.selection,
+                        guest.offer,
+                        site,
+                        site.origins,
+                        RootMember,
+                    ) {
                         list.push(mut moved, (clone(id), take selection, take now))
                     }
                 }
@@ -253,10 +262,10 @@ fn guest_issue_request(
     }
     let grant = clone(guest.grant)
     let selection = clone(guest.selection)
-    let found = guest_offer(h, guest)
+    let found = guest_offer(h, guest, NoMember)
     if let Error(DeploymentMoved(_)) = view found {
         let unsent = app_operation_unsent(mut h, grant, operation)?
-        return Error(app_gap_error(mut h, selection, None, !unsent))
+        return Error(app_gap_error(h, selection, None, !unsent))
     }
     let guest = guest_owned(h, principal, handle) ?=> |_| app_denied()
     let (checked, index, _, _) = found?
@@ -308,8 +317,8 @@ fn guest_dispatch(
     }
     let selection = clone(guest.selection)
     let grant = clone(guest.grant)
-    let found = guest_offer(h, guest)
-    if let Error(DeploymentMoved(_)) = view found {
+    let known = guest_offer(h, guest, NoMember)
+    if let Error(DeploymentMoved(_)) = view known {
         let unsent = match operation {
             GuestWrite(id) => {
                 let bound = app_bound_request(h, id, grant, selection, GUEST_SINCE, args)?
@@ -317,11 +326,11 @@ fn guest_dispatch(
             },
             GuestPull | GuestWatch => true,
         }
-        return Error(app_gap_error(mut h, selection, None, !unsent))
+        return Error(app_gap_error(h, selection, None, !unsent))
     }
     let guest = guest_owned(h, principal, handle) ?=> |_| app_denied()
-    let target = found?
-    let offer = view target.0.offers[target.1]
+    let (checked, index, _, _) = known?
+    let offer = view checked.offers[index]
     let deadline = guest.deadline
     let binding = match operation {
         GuestWrite(id) if guest_can_write(guest, offer) => {
@@ -340,23 +349,16 @@ fn guest_dispatch(
             | platform.GuestWatch
             | platform.GuestWrite(..) => return Error(app_denied()),
     }
-    app_deliver(
-        mut h,
-        grant,
-        deadline,
-        if let GuestWatch = operation {
-            GuestSubscribe
-        } else {
-            GuestInvoke
-        },
-        conn,
-        None,
-        selection,
-        take target,
-        binding,
-        args,
-        mut out,
-    )
+    let kind = if let GuestWatch = operation {
+        GuestSubscribe
+    } else {
+        GuestInvoke
+    }
+    let call = app_accept(h, grant, deadline, kind, conn, None, selection, offer, binding, args)?
+    match app_scoped_offer(h, selection, None, RootMember)? {
+        Some(take target) => app_send(mut h, take call, take target, mut out),
+        None => app_queue(mut h, take call),
+    }
 }
 
 // A subscription owns its operator connection. Other connections using the
@@ -380,11 +382,10 @@ fn guest_unsubscribe(
     let _ = guest_owned(h, principal, handle) ?=> |_| app_denied()
     let ticket = guest_subscription(h, conn) ?=> |_| app_denied()
     let call = map.get(h.calls.apps, ticket) ?=> |_| app_denied()
-    if call.grant != handle.id {
+    if call.grant.grant != handle.id {
         return Error(app_denied())
     }
-    list.push(mut out, Command(clone(call.target), HostCallCancel(ticket)))
-    let _ = map.remove(mut h.calls.apps, ticket)
+    let _ = app_drop(mut h, ticket, mut out)
     Ok(AppGuestUnsubscribedAnswer)
 }
 
@@ -398,13 +399,15 @@ fn guest_frame_received(
     let Some(call) = map.get(h.calls.apps, ticket) else {
         return
     }
-    if call.kind != GuestSubscribe || !launcher.same_child(child, call.target) {
+    let Sent(target) = view call.stage else {
+        return
+    }
+    if call.kind != GuestSubscribe || !launcher.same_child(child, target) {
         return
     }
     let conn = call.conn
     if !app_pending_current(h, call) {
-        let _ = map.remove(mut h.calls.apps, ticket)
-        list.push(mut out, Command(clone(child), HostCallCancel(ticket)))
+        let _ = app_drop(mut h, ticket, mut out)
         deployment_refuse(mut h, conn, app_denied())
         return
     }
@@ -419,7 +422,7 @@ pub fn guest_can_emit(h: Host, conn: u64, now: Now) -> bool waits {
     let Some(call) = map.get(h.calls.apps, ticket) else {
         return false
     }
-    let Some(guest) = map.get(h.guests, call.grant) else {
+    let Some(guest) = map.get(h.guests, call.grant.grant) else {
         return false
     }
     now.wall_ms < guest.grant.until_ms

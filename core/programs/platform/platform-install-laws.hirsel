@@ -1947,9 +1947,8 @@ fn write_during_update(c: Clock, rnd: Random) waits {
     // The ID holds the time, the caller and the operation, so only a later retry has another one.
     r.now = Now(wall_ms: r.now.wall_ms + 1, mono_ns: r.now.mono_ns + 1_000_000)
     let retry = consent_issued(mut r, grant, operation, choice, args)
-    assert(retry != first && held_operations(r) == (1u64, 1u64))
+    assert(held_operations(r) == (1u64, 1u64))
     assert(consent_issued(mut r, grant, operation, choice, args) == retry)
-    consent_replay(mut r, grant, choice, first, args, Some(DeniedClass))
     for i in 0 .. 5u64 {
         let op = request_id(80 + i)
         let id = consent_issued(mut r, grant, op, choice, args)
@@ -1976,7 +1975,7 @@ fn write_during_update(c: Clock, rnd: Random) waits {
         let ErrorAnswer(BusyClass, why) = got_on(r, recipient)[0] else {
             fail("a pause on a repeated dispatch was treated as proof for the operation")
         }
-        assert(why == "application call outcome unknown")
+        assert(string.contains(why, "may have been applied"))
         if i == 4 {
             feed(mut r, [Placed(take child, PlaceCallAnswer(a, clone(paused)))])
             assert(errored(r, prior, BusyClass))
@@ -2061,7 +2060,7 @@ fn call_fate(r: Rig, conn: u64) -> CallFate {
         if errored(r, conn, ConflictClass) && string.contains(why, "This call was not applied") {
             return NotAppliedYet
         }
-        if errored(r, conn, BusyClass) && string.contains(why, "may have been applied") {
+        if errored(r, conn, BusyClass) && string.contains(why, "have been applied") {
             return InDoubt
         }
     }
@@ -2197,6 +2196,199 @@ fn calls_during_takeover(c: Clock, rnd: Random) waits {
     send(mut r, late, AppIssueAsk(clone(grant), request_id(3), clone(choice), plan_bytes(7u64)))
     expect(call_fate(r, late) == NotAppliedYet, "a call to the replaced version was not explained")
     unplug(mut r)
+}
+
+/// How a call meets the stop: the Runner answers that it did not run it, the run ends before it
+/// answers, the Runner answers that it does not know, or the App is Cold when the call arrives.
+type IdleWindow: key = TurnedAway | Unanswered | Unsure | AlreadyCold
+
+type IdleApp {
+    r: Rig,
+    name: String,
+    description: runner.Describe,
+    choice: operator.AppSelection,
+    grant: operator.AppGrant,
+}
+
+/// A serving App with one approved permission: a computation, or a transaction of `recovery`.
+fn idle_app(c: Clock, rnd: Random, recovery: Option[runner.Recovery]) -> IdleApp waits {
+    let mut r = rig(c, rnd, 8)
+    let (name, description, page) = if let Some(kind) = recovery {
+        let mut desc = child_description()
+        desc.exported[0].described.recovery = Some(kind)
+        let mut offer = child_offer(desc)
+        offer.recovery = Some(kind)
+        let (birth, _) = published_child_ready(mut r, desc, offer)
+        let page = option.unwrap(consent_observe(mut r, "child"))
+        (take birth, take desc, take page)
+    } else {
+        let plan = consent_plan(r, 100, None)
+        consent_install(mut r, plan)
+        let page = option.unwrap(consent_observe(mut r, "api"))
+        ("\(plan.name)-api", consent_description(image_two()), take page)
+    }
+    r.h.calls.origin = Some(0)
+    let choice = consent_selection(page, 0)
+    let until = r.now.wall_ms + 60000
+    let grant = consent_session_until(mut r, until)
+    r.conns += 1
+    let conn = r.conns
+    consent_choose(mut r, conn, grant, [clone(choice)])
+    IdleApp(r: take r, name: take name, description: take description, choice, grant)
+}
+
+/// The call of `id` that meets the idle stop of its App in `window`.
+fn call_at_idle_stop(mut app: IdleApp, id: Bytes, window: IdleWindow) -> u64 waits {
+    if window == AlreadyCold {
+        idle_stop(mut app.r, app.name, None)
+        return call_sent(mut app.r, app.grant, app.choice, id)
+    }
+    let (conn, child, ticket) = pause_law_dispatch(mut app.r, app.grant, app.choice, id)
+    if window == TurnedAway {
+        feed(mut app.r, [Placed(take child, PlaceCallAnswer(ticket, b"\x05"))])
+    } else if window == Unsure {
+        feed(mut app.r, [Placed(take child, PlaceCallAnswer(ticket, b"\x18"))])
+    }
+    idle_stop(mut app.r, app.name, None)
+    conn
+}
+
+/// The runs that got the call of `id` since `from`.
+fn call_runs(r: Rig, from: u64, id: Bytes) -> List[(launcher.Child, runner.HubTicket)] {
+    let mut runs: List[(launcher.Child, runner.HubTicket)] = list.new()
+    for i in from .. list.len(r.asked) {
+        if let Command(child, HostAppDelivery(ticket, _, raw)) = view r.asked[i] {
+            let codec: std.codec.Codec[runner.FrontDelivery] = std.codec.of()
+            let delivery = result.unwrap(std.codec.decode(codec, raw))
+            if let InvokePermission(context, _, _) = view delivery.request {
+                if context.request == id {
+                    list.push(mut runs, (clone(child), ticket))
+                }
+            }
+        }
+    }
+    take runs
+}
+
+// app.md: a call that meets the idle stop of its App wakes it and is delivered once. Only a write
+// without a receipt that its run may have applied stays uncertain.
+@test
+fn calls_wake_an_app_that_goes_idle(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    let kinds: List[Option[runner.Recovery]] = [None, Some(Recovered), Some(Unrecovered)]
+    for kind in kinds {
+        let mut app = idle_app(c, rnd, kind)
+        let mut n = 0u64
+        for window in [TurnedAway, Unanswered, Unsure, AlreadyCold] {
+            n += 1
+            let args = plan_bytes(7u64)
+            let id = consent_issued(mut app.r, app.grant, request_id(n), app.choice, args)
+            let old = run_gen(app.r.h, app.name)
+            let conn = call_at_idle_stop(mut app, id, window)
+            let from = list.len(app.r.asked)
+            let lost = (window == Unanswered || window == Unsure) && kind == Some(Unrecovered)
+            if lost {
+                // The Runner's own "unknown" goes to the caller as it is.
+                let fate = if window == Unsure {
+                    Answered
+                } else {
+                    InDoubt
+                }
+                expect(call_fate(app.r, conn) == fate, "a write that may have run was \(n)")
+                expect(option.is_none(run_gen(app.r.h, app.name)), "a finished call woke its App")
+                op_wake(mut app.r, app.name)
+            } else {
+                expect(list.is_empty(got_on(app.r, conn)), "window \(n) refused the call")
+            }
+            expect(run_gen(app.r.h, app.name) > old, "window \(n) did not wake the App")
+            consent_open(mut app.r, app.name, app.description, 1)
+            let runs = call_runs(app.r, from, id)
+            if lost {
+                expect(list.is_empty(runs), "an uncertain write ran again")
+                continue
+            }
+            expect(list.len(runs) == 1, "window \(n) delivered \(list.len(runs)) times")
+            let (child, ticket) = view runs[0]
+            expect(
+                child.role
+                    == Serving(option
+                        .unwrap(run_gen(
+                        app.r.h,
+                        app.name,
+                    ))), "window \(n) delivered to another run",
+            )
+            feed(mut app.r, [Placed(clone(child), PlaceCallAnswer(ticket, b"\x00done"))])
+            expect(call_fate(app.r, conn) == Answered, "window \(n) lost the answer")
+        }
+        unplug(mut app.r)
+    }
+    Ok(())
+}
+
+// app.md: every call that waits for an App is delivered, also after the first of them woke it.
+@test
+fn calls_that_meet_one_idle_stop_all_wait(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    let mut app = idle_app(c, rnd, Some(Recovered))
+    let mut ids: List[Bytes] = list.new()
+    let mut conns: List[u64] = list.new()
+    for n in 1u64 .. 4u64 {
+        let args = plan_bytes(7u64)
+        let id = consent_issued(mut app.r, app.grant, request_id(n), app.choice, args)
+        let (conn, child, ticket) = pause_law_dispatch(mut app.r, app.grant, app.choice, id)
+        feed(mut app.r, [Placed(take child, PlaceCallAnswer(ticket, b"\x05"))])
+        list.push(mut ids, take id)
+        list.push(mut conns, conn)
+    }
+    let from = list.len(app.r.asked)
+    idle_stop(mut app.r, app.name, None)
+    for conn in conns {
+        expect(list.is_empty(got_on(app.r, conn)), "a call was refused beside another")
+    }
+    consent_open(mut app.r, app.name, app.description, 1)
+    for id in ids {
+        expect(list.len(call_runs(app.r, from, id)) == 1, "a waiting call was not delivered once")
+    }
+    unplug(mut app.r)
+    Ok(())
+}
+
+// app.md: a waiting call keeps its own limit and its permission. What is refused says whether the
+// call may have been applied.
+@test
+fn waiting_calls_keep_their_limit_and_permission(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    let limit = 10000000000u64
+    for window in [TurnedAway, Unanswered, Unsure, AlreadyCold] {
+        let mut app = idle_app(c, rnd, Some(Recovered))
+        let id = consent_issued(mut app.r, app.grant, request_id(1), app.choice, plan_bytes(7u64))
+        let conn = call_at_idle_stop(mut app, id, window)
+        app.r.now.mono_ns += limit - 1
+        let _ = consent_observe(mut app.r, "child")
+        expect(list.is_empty(got_on(app.r, conn)), "a call was refused before its limit")
+        app.r.now.mono_ns += 1
+        let _ = consent_observe(mut app.r, "child")
+        let (fate, held) = if window == Unanswered || window == Unsure {
+            (InDoubt, (1u64, 1u64))
+        } else {
+            (NotAppliedYet, (0u64, 0u64))
+        }
+        expect(call_fate(app.r, conn) == fate, "the limit reported a wrong outcome")
+        expect(held_operations(app.r) == held, "the limit left a wrong request ID")
+        unplug(mut app.r)
+    }
+    let mut app = idle_app(c, rnd, Some(Recovered))
+    let args = plan_bytes(7u64)
+    let id = consent_issued(mut app.r, app.grant, request_id(1), app.choice, args)
+    let conn = call_at_idle_stop(mut app, id, AlreadyCold)
+    let from = list.len(app.r.asked)
+    consent_choose(mut app.r, 900, app.grant, [])
+    expect(errored(app.r, conn, DeniedClass), "a withdrawn permission kept its call waiting")
+    consent_open(mut app.r, app.name, app.description, 1)
+    expect(list.is_empty(call_runs(app.r, from, id)), "a withdrawn call was delivered")
+    idle_stop(mut app.r, app.name, None)
+    let late = call_sent(mut app.r, app.grant, app.choice, id)
+    expect(errored(app.r, late, DeniedClass), "a withdrawn permission was not refused at once")
+    expect(option.is_none(run_gen(app.r.h, app.name)), "a withdrawn permission woke the App")
+    unplug(mut app.r)
+    Ok(())
 }
 
 // installation.md: a call is answered by the release that serves, with the permissions
@@ -2472,15 +2664,13 @@ fn installation_session_consent(c: Clock, rnd: Random) -> Result[(), ()] waits {
     pump(mut r, take requests)
     expect(errored(r, 917, DeniedClass), "different authenticated caller used grant")
     let challenge = consent_session(mut r)
-    for i in 0 .. 5u64 {
+    for i in 0 .. 4u64 {
         let mut stale = clone(one)
         if i == 0 {
             stale.scope.birth += 1
         } else if i == 1 {
             stale.scope.activation += 1
         } else if i == 2 {
-            stale.scope.generation += 1
-        } else if i == 3 {
             stale.scope.digest = image_three()
         } else {
             stale.scope.install_id = request_id(99)

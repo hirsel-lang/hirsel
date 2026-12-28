@@ -749,7 +749,7 @@ Hosted callers use the operator API. The CLI refuses `--hosted-caller`.
 Only the serving Place can issue and dispatch under its hosted session.
 
 The host checks the caller's revision, birth, activation and serving
-generation and the target's current owner and exact offer on each use,
+generation and the target's current owner, release and exact offer on each use,
 including request recovery. Removing the selection or ending the session
 withdraws consent. Replacing, retiring or transferring either installation,
 replacing the caller or target birth, or cutting over either activation
@@ -799,8 +799,8 @@ During an update the serving release answers calls until takeover, including
 calls it accepted before. The host reports “This call was not applied” in two
 cases. In both it releases the operation and request together first.
 
-- The App is changing versions or is not running, and the host never sent this
-  request to it.
+- The App is changing versions, or it cannot run now, and no run of it took this
+  request.
 - The serving Runner stopped a transaction at the write pause before
   submitting it, and the host witnessed its issuance and only dispatch.
 
@@ -811,8 +811,21 @@ competing dispatch or restart leaves the original binding in place. A pause on
 a later attempt cannot settle an earlier one. A hosted caller receives
 `platform.hosted.NotApplied`.
 
-These refusals never mean missing permission. A member or Hub that went idle
-does not stop calls to the members that need it: the host wakes it.
+These refusals never mean missing permission.
+
+An App that goes idle keeps its consent and refuses no call. The host holds a
+call that arrives while the App is Cold or stopping, wakes the App and delivers
+the call to the new run. The call's own limit and the bounded queue of sent calls
+apply while it waits. A Runner that is stopping answers that it did not run a
+call, and the host then holds that call too. A member or Hub that went idle does
+not stop calls to the members that need it either. A call whose permission was
+withdrawn is refused at once and wakes nothing.
+
+If a run ends without answering a call it was sent, or answers that it does not know the outcome:
+
+- The host sends a query, a compute entry or a recovered transaction to the next run.
+  The App's receipt keeps a recovered transaction from applying twice.
+- The host reports that any other call may have been applied.
 
 A call that has no answer ten seconds after dispatch, or when its session ends,
 ran out of time. The host reports this as a busy refusal, never as missing
