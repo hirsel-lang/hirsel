@@ -903,13 +903,14 @@ followed by `finish_request` with no write. `write_segments` on `Fixed` gives
 `Plain(bytes)` sends the given bytes. `Sealed(secret, Raw)` emits secret bytes only at the
 sink. `Sealed(secret, Form)` form-encodes a value using the URL serializer (§5.2). The
 caller supplies the names, separators, encoded plain values and Content-Type. A protected
-header or body segment requires TLS-5 authority for the verified name. A denial or a
-protected segment on plain TCP gives `Write(Denied)` before any bytes of that operation
-reach the wire. A refused start or segmented write makes the connection unusable.
+header or body segment requires the matching TLS-5 transport use. `tls_send(name)`
+authorizes a verified TLS stream, while the exclusive `tcp_send` use authorizes plain TCP.
+A denial gives `Write(Denied)` before any bytes of that operation reach the wire. A refused
+start or segmented write makes the connection unusable.
 
 For `Segments`, the length is the sum of all encoded segment lengths. Without a secret the
 client writes it and sends from caller storage over any stream. With a secret, one
-`tls.send_secret` covers head, protected headers and body. Its kind 2 mark covers the whole
+`tls.send_secret` or `tcp.send_secret` covers the head, protected headers and body. Its kind 2 mark covers the whole
 body, including a trailing secret. For chunked writes a kind 3 mark covers the chunk data. A
 chunk with no nonempty plain contribution gives `InvalidRequest` before sending: the secret
 may encode to zero bytes, which would end the body.

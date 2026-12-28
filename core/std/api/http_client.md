@@ -65,7 +65,8 @@ connection is never reusable, and a close-delimited body on plain TCP ends in
 `PrematureEof` because a reset can look like its end. For `ChunkedTrailers(plan)`,
 `finish_request_trailers(mut connection, fields, body_max)` instead writes the
 validated terminal block, followed by the same final-head read. With a trailer plan,
-TLS can carry protected headers and sealed chunks. Connection must remain public
+TLS and plain TCP can carry protected headers and sealed chunks when the caller's
+secret has the matching exclusive `tls_send` or `tcp_send` use. Connection must remain public
 so its nominated field names can be checked against the plan. If a terminal field is invalid
 after the head was sent, the connection closes without a zero chunk. The duplex
 relay does not upload declared trailers.
@@ -138,12 +139,13 @@ preserves the next message's bytes. The connection-level operations above leave 
 redirects, decoding and pooling to callers. [Fetch](#fetch) below adds them in one
 call. Cookies stay with callers.
 
-The writer sends a request with protected fields or protected body segments
-as one [`tls.send_secret`](tls.md) message, so the runtime writes the
+The writer sends a request with protected fields or protected body segments as one
+`tls.send_secret` message on TLS or one `tcp.send_secret` message on plain TCP, so the runtime writes the
 `Content-Length` or chunk size that counts the secrets. Every secret must cover
-the stream's name before any byte is sent; otherwise, and on plain TCP, the
-request gives `Write(Denied)` with nothing sent. Secret bytes go directly to the TLS
-provider. The byte encoder `encode_request(mut out, authority, req, fields_max)` and
+the stream's name before any byte is sent; otherwise the request gives `Write(Denied)`
+with nothing sent. Plain-TCP authorization is the explicit `tcp_send` use, and TLS
+authorization remains name-scoped `tls_send(...)`. Secret bytes go directly to the
+selected transport provider. The byte encoder `encode_request(mut out, authority, req, fields_max)` and
 `preflight` can only produce public heads. An all-plain `Segments` body follows the
 head from caller storage.
 

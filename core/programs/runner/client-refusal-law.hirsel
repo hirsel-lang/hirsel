@@ -140,6 +140,138 @@ fn sealed_issue(seed: Secret[Bytes]) -> Option[credential.Issued] {
     Some(credential.Issued(token: Sealed(secret.share(seed)), serial: 1u64))
 }
 
+type TcpSealedPeer: send {
+    listener: Listener,
+    clock: Clock,
+    seen: Sender[Option[Bytes]]
+}
+
+fn tcp_sealed_peer(take job: TcpSealedPeer) waits {
+    let TcpSealedPeer(listener: take listener, clock, seen: take seen) = take job
+    let config = std.wsock.defaults(std.http_origin.native_origin())
+    let pool = result.unwrap(std.wsock.pending(config))
+    let mut listening = take listener
+    let (take socket, remote) = result.unwrap(host.accept(mut listening, Never))
+    let std.wsock.Upgraded(
+        credential: take credential,
+        reader: take input,
+        writer: take writer,
+        pending: take opening,
+        ..,
+    ) = result
+        .unwrap(std.wsock.server(
+        take socket,
+        option.unwrap(result.unwrap(std.wsock.acquire(pool))),
+        remote.ip,
+        config,
+        clock,
+        host.mono_ns(clock),
+    ))
+    let _ = channel.send(seen, take credential)
+    std.wsock.hello_accepted(take opening)
+    let mut r = take input
+    let mut w = take writer
+    let mut out = result.unwrap(std.wsock.outbound(Server, config, None))
+    let Hello(..) = result.unwrap(wire_client.receive(mut r, mut w, mut out, clock, Never)) else {
+        fail("expected Hello over plain TCP")
+    }
+    let grant = runner.CallCredit(
+        calls: 1u64,
+        byte_count: 4096u64,
+        share_calls: 1u32,
+        share_bytes: 4096u64,
+    )
+    event_client_send(
+        mut w,
+        mut out,
+        clock,
+        Welcome(
+            store.Caller(issuer: 2u8, subject: b"tcp"),
+            1u64,
+            grant,
+            65536u32,
+            65536u64,
+            b"",
+            "tcp",
+            1048576u64,
+            1u64,
+            10000u64,
+            store.StoreId(hi: 0u64, lo: 0u64),
+            0u32,
+            runner.QueueLimits(item_bytes: 4096u32, positions: 64u32, retained_bytes: 16777216u64),
+        ),
+    )
+    event_client_send(mut w, mut out, clock, Placed(Ready(0u32)))
+    loop {
+        if let Call(
+            items,
+            _,
+        ) = result.unwrap(wire_client.receive(mut r, mut w, mut out, clock, Never)) {
+            let StreamStart(_, item) = view items[0u64] else {
+                fail("expected plain TCP call")
+            }
+            let mut done: List[runner.Done] = list.new()
+            list.push(
+                mut done,
+                runner.Done(stream: item.stream, p: item.p, outcome: Returned(clone(item.arg))),
+            )
+            event_client_send(mut w, mut out, clock, reply_batch(take done, list.new()))
+            return
+        }
+    }
+}
+
+@test
+fn sealed_token_rides_authorized_tcp(
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+) -> Result[(), ()] waits {
+    let sealed = result.unwrap(secret.seal(clone(b"sealed-tcp-token"), "tcp_send"))
+    let (
+        handle,
+        take owner,
+    ) = result
+        .unwrap(credential.source(tasks, worker_cost(CredentialSource), take sealed, sealed_issue))
+    let (entry, keys) = start_entry()
+    let socket = std.wsock.defaults(std.http_origin.native_origin())
+    let (take listener, address) = result.unwrap(host.listen(net, std.net.localhost(0u16), 1u16))
+    let (seen_out, seen): (Sender[Option[Bytes]], Receiver[Option[Bytes]]) = channel.new(1u64)
+    let peer = task.spawn(
+        tasks,
+        bytes 2097152u64,
+        TcpSealedPeer(listener: take listener, clock, seen: seen_out),
+        tcp_sealed_peer,
+    )
+    let mut c = result
+        .unwrap(client_at(
+        tasks,
+        worker_cost(SocketWorkers),
+        net,
+        clock,
+        random,
+        keys,
+        socket,
+        address,
+        b"127.0.0.1",
+        credential.shared(handle),
+        None,
+        5000u64,
+    ))
+    if result.unwrap(channel.receive(seen)) != Some(b"Bearer sealed-tcp-token") {
+        fail("the Tcp route did not carry its authorized Sealed token")
+    }
+    if let Ok(Replied(answer: Returned(5u8), ..)) = call(mut c, entry, 5u8, 5000u32) {
+        close(take c)
+    } else {
+        fail("the call over the authorized Tcp route did not return its argument")
+    }
+    result.unwrap(task.join(take peer))
+    let _ = task.cancel_join(take owner)
+    Ok(())
+}
+
 fn iroh_pin() -> Bytes {
     clone(b"0123456789abcdef0123456789abcdef")
 }
@@ -190,7 +322,7 @@ fn iroh_open_pins_target_and_stops_on_denial(
 }
 
 @test
-fn sealed_token_rides_tls_only(
+fn sealed_token_selects_transport(
     clock: Clock,
     random: Random,
     tasks: Tasks,
@@ -223,7 +355,7 @@ fn sealed_token_rides_tls_only(
         None,
         5000u64,
     ) {
-        Error(SealedOffTls) => (),
+        Error(client.Closed) => (),
         Ok(..)
             | Error(
                 client.Deadline(..)
@@ -251,10 +383,33 @@ fn sealed_token_rides_tls_only(
                     | client.Behind(..)
                     | client.BookmarkReset
                     | client.SealedOffTls,
-            ) => fail("a Sealed token on a Tcp route was not refused as SealedOffTls"),
+            ) => fail("a tls_send-only Sealed token on a Tcp route did not fail cleanly"),
     }
-    if let Ok(_) = host.accept(mut plain_listener, tls_until(clock, 300u64)) {
-        fail("a Sealed token on a Tcp route connected before it was refused")
+    let (
+        take connected,
+        _,
+    ) = result.unwrap(host.accept(mut plain_listener, tls_until(clock, 300u64)))
+    let (take input, _) = std.net.split(take connected)
+    let mut input = take input
+    let mut wire: Bytes = list.with_capacity(128)
+    match host.recv_bounded(mut input, mut wire, 128, tls_until(clock, 300u64)) {
+        Ok(0) => (),
+        Error(
+            Denied
+                | Refused
+                | Unreachable
+                | InUse
+                | Reset
+                | TimedOut
+                | Aborted
+                | Other(..)
+                | Tls(..)
+                | BoundNotListening(..)
+                | Oversize(..)
+                | Exhausted
+                | NoSpace,
+        ) => (),
+        Ok(_) => fail("a tls_send-only Sealed token wrote plaintext TCP bytes"),
     }
     let (dialer, dials) = result.unwrap(std.wsock.dials(1u64))
     let local: wire_client.Route = InProcess(std.wsock.copy_dialer(dialer))

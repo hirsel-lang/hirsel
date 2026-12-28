@@ -1071,8 +1071,12 @@ and the Place binds it on the new connection. A client sends it as the upgrade's
 `Authorization: Bearer`, so it is a nonempty HTTP field value; the browser SDK sends
 the same bytes as a `hirsel.bearer.` subprotocol entry. In Hirsel, pass `Anonymous`,
 a `Provider`, or `runner.credential.shared(handle)`. A source issues
-`Issued(token, serial)`: `Clear(Bytes)` goes on any route, `Sealed(Secret[Bytes])` only on a
-`Tls` route, and a new token has a new `serial`. A `Provider` closure cannot capture a
+`Issued(token, serial)`: `Clear(Bytes)` goes on any route. `Sealed(Secret[Bytes])` goes on
+`Tls` through `tls.send_secret`, or on `Tcp` through `tcp.send_secret` when its exclusive
+`tcp_send` use is present. A token scoped only to `tls_send(...)` is denied before any
+plain byte. InProcess and link routes still refuse sealed tokens because they cannot
+accept one without exposing raw bytes to the in-process run. A new token has a new `serial`.
+A `Provider` closure cannot capture a
 `Secret` (LANG-14), so a `Sealed` token comes from `runner.credential.source`, whose
 seed holds it. To share one refresh
 across sockets, create the handle with `runner.credential.source` and keep its

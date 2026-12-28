@@ -4,6 +4,11 @@ type Peer: send {
     deadline: u64
 }
 
+fn sealed_head_done(b: Bytes) -> bool noalloc {
+    let n = list.len(b)
+    n >= 4 && list.slice(b, n - 4, n) == b"\r\n\r\n"
+}
+
 fn peer(take job: Peer) -> Result[(), String] waits {
     let Peer(listener: take listener, clock, deadline) = take job
     let mut listening = take listener
@@ -74,6 +79,44 @@ fn peer(take job: Peer) -> Result[(), String] waits {
     if wire != b"\x88\x82\x09\x0a\x0b\x0c\x0a\xe2" {
         return Error("wrong Close bytes on the wire")
     }
+    Ok(())
+}
+
+type SealedPeer: send {
+    listener: Listener,
+    clock: Clock,
+    deadline: u64
+}
+
+fn sealed_peer(take job: SealedPeer) -> Result[(), String] waits {
+    let SealedPeer(listener: take listener, clock, deadline) = take job
+    let mut listening = take listener
+    let (take stream, _) = std.result.unwrap(host.accept(mut listening, At(clock, deadline)))
+    let (take read, take write) = net.split(take stream)
+    let mut input = take read
+    let mut output = take write
+    let mut request: Bytes = list.with_capacity(1024)
+    while !sealed_head_done(request) {
+        if std.result.unwrap(host.recv_bounded(mut input, mut request, 1024, At(clock, deadline)))
+            == 0 {
+            return Error("EOF during sealed opening")
+        }
+    }
+    if !string.contains(
+        string.from_utf8(take request) ?=> |_| "",
+        "Authorization: Bearer plain-token",
+    ) {
+        return Error("plain sealed token was not sent")
+    }
+    std
+        .result
+        .unwrap(std.http.write_wire(
+        mut output,
+        b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+        b"",
+        clock,
+        deadline,
+    ))
     Ok(())
 }
 
@@ -154,13 +197,69 @@ fn sealed_opening_on_plain_half_denied(n: Net, c: Clock) -> Result[(), ()] waits
     ))
     let denied = if let Error(
         Network(Denied),
-    ) = std.websocket.open_sealed(take input, take output, take opening, take token, c, deadline) {
+    ) = std.websocket.open_sealed(
+        take input,
+        take output,
+        take opening,
+        take token,
+        false,
+        c,
+        deadline,
+    ) {
         true
     } else {
         false
     }
     let _ = take listener
     assert(denied)
+    Ok(())
+}
+
+@test
+fn sealed_opening_on_plain_half_uses_tcp_send(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let deadline = std.clock.deadline_after_ms(host.mono_ns(c), 5000)
+    let (take listener, address) = std.result.unwrap(host.listen(n, net.localhost(0), 1))
+    let job = task.spawn(
+        tasks,
+        bytes 131072,
+        SealedPeer(listener: take listener, clock: c, deadline),
+        sealed_peer,
+    )
+    let stream = std.result.unwrap(host.connect(n, address, At(c, deadline)))
+    let (take input, take output) = net.split(take stream)
+    let token = std.result.unwrap(secret.seal(string.into_bytes("plain-token"), "tcp_send"))
+    let opening = std
+        .result
+        .unwrap(std.websocket.offer_sealed(
+        "example.com",
+        "/feed",
+        list.new(),
+        list.new(),
+        b"the sample nonce",
+    ))
+    let opened = std.websocket.open_sealed(
+        take input,
+        take output,
+        take opening,
+        take token,
+        false,
+        c,
+        deadline,
+    )
+    if let Error(_) = take opened {
+        fail("tcp_send did not authorize a plain sealed opening")
+    }
+    match task.join(take job) {
+        Ok(take result) => match take result {
+            Ok(()) => (),
+            Error(_) => fail("plain sealed peer failed"),
+        },
+        Error(_) => fail("plain sealed peer did not join"),
+    }
     Ok(())
 }
 
