@@ -565,8 +565,13 @@ commands only use admitted local state or the explicit offline archive import.
 
 Updater transport policy is configurable with `HIRSEL_UPDATE_ALLOWED_HOSTS`,
 `HIRSEL_UPDATE_ALLOWED_PORTS` and `HIRSEL_UPDATE_REDIRECTS`. The first two are
-comma-separated host names and decimal ports. An empty value keeps today's
-release hosts and port 443. Redirects are enabled by default and accept `on`,
+comma-separated host names and decimal ports. Each list replaces its defaults.
+An empty value uses port 443 or the release hosts `pkg.hirsel.ai`, `github.com`,
+`release-assets.githubusercontent.com` and `objects.githubusercontent.com`.
+The managed launcher also uses `hirsel.ai` for the catalog, `dl.hirsel.ai` for
+rolling archives and `api.github.com` for attestation. For a mirror on port
+8443 include the catalog host and port 443 alongside the mirror host and port.
+Redirects are enabled by default and accept `on`,
 `true` or `1`, or disable with `off`, `false` or `0`. These settings choose
 where the updater may connect. Every release record and downloaded archive is
 still authenticated by the embedded signing keys and the signed SHA-256 digest.
