@@ -119,6 +119,8 @@ fn seen(actions: List[Action]) -> String {
                 PlaceDropped(place, incarnation) => "dropped-\(place)-\(incarnation)",
                 Retired(_) => "retired",
                 Closed(_) => "closed",
+                ForkRan(a, generation, raw) => "ran-\(a.lo)-\(generation)-\(list.len(raw))",
+                ForkReaped(_, _, a, generation) => "reaped-\(a.lo)-\(generation)",
                 Bound(_, address, "") => "bound-\(address)",
                 Bound(_, address, stream) => "bound-\(address)+\(stream)",
                 BindFailed(..) => "bind-failed",
@@ -333,12 +335,10 @@ fn seen(actions: List[Action]) -> String {
                     | launcher.WorkloadsSampled(..)
                     | launcher.CollectFailed(..)
                     | launcher.PlaceDropped(..)
-                    | launcher.ForkRan(..)
                     | launcher.DevRegister(..)
                     | launcher.DevLaunch(..)
                     | launcher.DevAccept(..)
                     | launcher.DevEdit(..)
-                    | launcher.ForkReaped(..)
                     | launcher.ForkPointRead(..)
                     | launcher.BucketForkFounded(..)
                     | launcher.PlacesCancelled(..)
@@ -474,7 +474,6 @@ fn seen(actions: List[Action]) -> String {
                     | runner.HostSettleForFork(..)
                     | runner.HostCaptureForkDirectory(..)
                     | runner.HostCallCancel(..)
-                    | runner.HostFenceForkCapture(..)
                     | runner.HostEventMeta(..)
                     | runner.HostExecutionReceipt(..)
                     | runner.HostExecutionPin(..)
@@ -498,6 +497,10 @@ fn seen(actions: List[Action]) -> String {
             MeasureWritten(op, group, None) => "measure-\(op)-\(group)",
             ReadReport(op, group, export, bound) => "read-\(op)-\(group)-\(export)-\(bound)",
             RemoveDirectory(what) => "remove (\(removal_text(what)))",
+            Write(op, HostFenceForkCapture(..)) => "fence-\(op)",
+            KeepFork(_, PlaceFork(..)) => "place-fork",
+            KeepFork(_, PublishFork(_)) => "publish-fork",
+            KeepFork(_, RemoveFork(..)) => "remove-fork",
             ForgetPlace(place) => "forget-\(place)",
             HandoverSend(op, fd, frame) => "hand-\(op)-\(fd)-\(frame[6u64])",
             HandoverDrop(fd) => "shut-\(fd)",
@@ -3156,6 +3159,206 @@ fn a_removal_leaves_a_store_in_use_and_every_other_directory(d: Dir) -> Result[(
     Ok(())
 }
 
+fn fork_attempt(n: u64) -> launcher.Attempt {
+    launcher.Attempt(hi: 0, lo: n)
+}
+
+fn fork_target(n: u64) -> launcher.Group {
+    launcher.Group(name: "notes-fork-\(n)", incarnation: n)
+}
+
+fn fork_plan() -> store.ForkRestorePlan {
+    let boundary = places.CutBoundary(
+        source_kind: 1,
+        base_ordinal: 4,
+        base_digest: 5,
+        unit: 6,
+        epoch: 1,
+        unit_digest: 7,
+        frame_end: 8,
+    )
+    let point = store.RestorePoint(
+        token: store.RestoreToken(
+            parent: store.StoreId(hi: 1, lo: 2),
+            capture_attempt: [0u8; 16],
+            boundary: take boundary,
+        ),
+        branch: 0,
+        version: 1,
+        at: 1,
+        main_version: 1,
+        main_at: 1,
+        activation: 1,
+        binding: [0u8; 32],
+        generation: [0u8; 32],
+        recipe: [0u8; 32],
+        base_manifest_digest: [0u8; 48],
+    )
+    store.ForkRestorePlan(point: take point, child: store.StoreId(hi: 3, lo: 4), attempt: [0u8; 16])
+}
+
+// The Catalog's order for the last step of fork `n`.
+fn fork_order(n: u64, generation: u64) -> launcher.Request {
+    let codec: std.codec.Codec[runner.DirectoryForkJob] = std.codec.of()
+    let job = runner.DirectoryForkJob(
+        generation,
+        resident: 1,
+        capture: 1,
+        reseal: 1,
+        step: RecoverFork(fork_plan()),
+    )
+    let mut raw: Bytes = list.new()
+    result.unwrap(std.codec.encode(codec, mut raw, job))
+    RunFork(group(), fork_target(n), fork_attempt(n), generation, take raw)
+}
+
+fn fork_ready(n: u64) -> Report {
+    ForkPlaced(fork_attempt(n), Ok((".forks/\(n)/work", ".forks/\(n)/store")))
+}
+
+@test
+fn two_forks_run_at_once_and_every_end_is_told() -> Result[(), String] {
+    let mut l = hosted()
+    expect(asked(mut l, fork_order(1, 1)), "place-fork")?
+    expect(asked(mut l, fork_order(1, 1)), "")?
+    expect(asked(mut l, fork_order(2, 1)), "place-fork")?
+    expect(asked(mut l, fork_order(3, 1)), "")?
+    expect(asked(mut l, fork_order(3, 1)), "")?
+    // A later order for a fork that waits replaces it, and the earlier one is answered.
+    expect(asked(mut l, fork_order(3, 2)), "ran-3-1-0")?
+
+    let one = helped(reported(mut l, fork_ready(1)))?
+    expect(reported(mut l, ProcessStarted(one)), "")?
+    expect(asked(mut l, fork_order(1, 1)), "")?
+    expect(
+        helper_left(mut l, one, Signal(9))?,
+        "complain (the fork of notes-fork-1 from notes did not run: directory_fork ended by signal 9) ran-1-1-0 place-fork",
+    )?
+    expect(
+        reported(mut l, ForkPlaced(fork_attempt(2), Error("its capture is gone"))),
+        "complain (the fork of notes-fork-2 from notes did not run: its capture is gone) ran-2-1-0",
+    )?
+
+    // The Store has its name before the Catalog hears that it is whole.
+    let three = helped(reported(mut l, fork_ready(3)))?
+    let codec: std.codec.Codec[runner.DirectoryForkAnswer] = std.codec.of()
+    let answer = runner.DirectoryForkAnswer(generation: 2, outcome: ForkVerified(fork_plan(), b""))
+    let mut raw: Bytes = list.new()
+    result.unwrap(std.codec.encode(codec, mut raw, answer))
+    expect(reported(mut l, ChildAnswered(three, clone(raw))), "")?
+    expect(helper_left(mut l, three, Code(0))?, "publish-fork")?
+    expect(asked(mut l, fork_order(3, 2)), "")?
+    expect(reported(mut l, ForkKept(fork_attempt(3), Ok(()))), "ran-3-2-\(list.len(raw))")?
+
+    // A failed fork can be ordered again, and an empty answer is a failure.
+    expect(asked(mut l, fork_order(1, 1)), "place-fork")?
+    let again = helped(reported(mut l, fork_ready(1)))?
+    expect(
+        helper_left(mut l, again, Code(0))?,
+        "complain (the fork of notes-fork-1 from notes did not run: directory_fork gave no answer) ran-1-1-0",
+    )
+}
+
+fn fork_reap(n: u64, fenced: bool, discard: bool) -> launcher.Request {
+    let holder = launcher.Child(group: group(), role: Serving(1))
+    ReapFork(take holder, fork_target(n), fork_attempt(n), 1, 1, 2, fenced, discard)
+}
+
+@test
+fn a_fork_is_reaped_after_its_helper_and_a_fence_of_its_holder() -> Result[(), String] {
+    let mut l = hosted()
+    let holder = running(mut l, serving(1, 0, None))?
+    expect(asked(mut l, fork_order(1, 1)), "place-fork")?
+    let op = helped(reported(mut l, fork_ready(1)))?
+    expect(asked(mut l, fork_reap(1, true, true)), "")?
+    let _ = helper_left(mut l, op, Signal(9))?
+
+    expect(asked(mut l, fork_reap(1, false, true)), "fence-\(holder)")?
+    expect(asked(mut l, fork_reap(1, true, true)), "remove-fork")?
+    expect(asked(mut l, fork_reap(1, true, true)), "")?
+    expect(asked(mut l, fork_order(1, 1)), "")?
+    expect(
+        reported(mut l, ForkKept(fork_attempt(1), Error("held"))),
+        "complain (cannot remove the files of the fork notes-fork-1 yet: held)",
+    )?
+    expect(asked(mut l, fork_reap(1, true, true)), "remove-fork")?
+    expect(reported(mut l, ForkKept(fork_attempt(1), Ok(()))), "reaped-1-1")?
+
+    // An order that names the source as its target removes nothing.
+    let holding = launcher.Child(group: group(), role: Serving(1))
+    let wrong = launcher.ReapFork(take holding, group(), fork_attempt(2), 1, 1, 2, true, true)
+    expect(
+        asked(mut l, take wrong),
+        "complain (refused to remove the files of the fork notes: a child works there)",
+    )?
+    // A holder that has ended writes no capture.
+    expect(reported(mut l, ProcessExited(holder, Code(0), None)), "")?
+    let _ = reported(mut l, StreamClosed(holder, true))
+    expect(asked(mut l, fork_reap(3, false, false)), "remove-fork")
+}
+
+fn text_at(d: Dir, path: String) -> String waits {
+    let mut text = ""
+    let _ = std.file.read_string(d, mut text, path)
+    take text
+}
+
+@test
+fn a_fork_on_disk_leaves_every_other_store_and_resumes_after_a_cut(
+    d: Dir,
+) -> Result[(), String] waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let root = result.unwrap(host.mkdtemp(d, mut name))
+    let untouched = scoped fn() waits {
+        assert(text_at(root, "notes/rows") == "source" && text_at(root, "other/rows") == "other")
+    }
+    for path in ["notes/backup-fork-aa", "notes/backup-fork-bb", "other"] {
+        let _ = result.unwrap(std.dir.create_dir_all(root, path))
+    }
+    result.unwrap(std.file.write(root, "notes/rows", b"source"))
+    result.unwrap(std.file.write(root, "notes/backup-fork-aa/rows", b"source"))
+    result.unwrap(std.file.write(root, "other/rows", b"other"))
+
+    assert(result.is_err(place_fork(root, "cc", "notes", "child", SelectPoint)))
+    // A selection that was cut short leaves its files, and the next one starts empty.
+    for _ in 0 .. 2u64 {
+        let (capture, work) = place_fork(root, "aa", "notes", "child", SelectPoint)?
+        assert(text_at(root, "\(capture)/rows") == "source")
+        assert(!holds(root, "\(work)/part"))
+        result.unwrap(std.file.write(root, "\(work)/part", b"part"))
+    }
+    // What a founded Store holds is kept until it is whole, below no Store's name.
+    let (_, founded) = place_fork(root, "aa", "notes", "child", FoundChild)?
+    result.unwrap(std.file.write(root, "\(founded)/rows", b"child"))
+    for step in [FoundChild, RecoverChild] {
+        let (_, next) = place_fork(root, "aa", "notes", "child", step)?
+        assert(text_at(root, "\(next)/rows") == "child" && !holds(root, "child"))
+    }
+    // The answer can be lost after the rename, and then every step finds the Store at its name.
+    for _ in 0 .. 2u64 {
+        publish_fork(root, "aa", "child")?
+        assert(text_at(root, "child/rows") == "child")
+        let (_, next) = place_fork(root, "aa", "notes", "child", RecoverChild)?
+        assert(next == "child")
+    }
+    untouched()
+
+    result.unwrap(std.file.write(root, "child/rows", b"changed"))
+    for _ in 0 .. 2u64 {
+        remove_fork(root, "aa", "notes", None)?
+        assert(text_at(root, "child/rows") == "changed" && !holds(root, "\(FORKS)/aa"))
+        assert(!holds(root, "notes/backup-fork-aa") && holds(root, "notes/backup-fork-bb"))
+        untouched()
+    }
+    for _ in 0 .. 2u64 {
+        remove_fork(root, "aa", "notes", Some("child"))?
+        assert(!holds(root, "child") && holds(root, "notes/backup-fork-bb"))
+        untouched()
+    }
+    result.unwrap(host.remove_tree(d, name))
+    Ok(())
+}
+
 @test
 fn a_deploy_without_its_key_never_reaches_the_assembler() -> Result[(), String] {
     let mut l = hosted()
@@ -4547,6 +4750,7 @@ fn restart_reaches_every_place(draws: List[u64]) -> Result[(), String] {
                     | ClosePlaces(_)
                     | SweepAssets(_)
                     | RemoveDirectory(_)
+                    | KeepFork(..)
                     | ForgetPlace(_)
                     | HandoverSend(..)
                     | HandoverDrop(_)

@@ -1,0 +1,394 @@
+// Runs directory_fork for each fork of a Store on this host's disk, and removes what an ended fork
+// left. The Catalog keeps every job and debt and repeats its order until it is answered, so a step
+// that fails here is reported and nothing is kept for it.
+type Fork: send {
+    source: launcher.Group,
+    target: launcher.Group,
+    attempt: launcher.Attempt,
+    generation: u64,
+    step: ForkStep,
+    job: Bytes
+}
+
+pub type ForkStep: send = SelectPoint | FoundChild | RecoverChild
+
+type ForkStage = PlacingFork | HelpingFork(Helper, Bytes) | PublishingFork(Bytes)
+
+type RunningFork {
+    order: Fork,
+    stage: ForkStage
+}
+
+type ForkReap: send {
+    holder: launcher.Child,
+    target: launcher.Group,
+    attempt: launcher.Attempt,
+    generation: u64,
+    discard: bool
+}
+
+pub type ForkFiles: send =
+// Make the helper's directories: the leaves of the source and the target.
+    PlaceFork(String, String, ForkStep)
+    // Give a founded Store its group's leaf.
+    | PublishFork(String)
+    // Remove the capture below the source's leaf, the private files, and the target's leaf if any.
+    | RemoveFork(String, Option[String])
+
+const FORKS_AT_ONCE: u64 = 2
+
+const FORK_ANSWER_BYTES: u64 = launcher.MAX_FRAME - 64
+
+// No group has this leaf, because group_leaf writes a dot as =2e.
+const FORKS: String = ".forks"
+
+fn fork_key(attempt: launcher.Attempt) -> String {
+    let raw = launcher.attempt_bytes(attempt)
+    "\(raw:x)"
+}
+
+fn fork_ended(order: Fork, take answer: Bytes, mut out: List[Action]) {
+    tell(mut out, ForkRan(order.attempt, order.generation, take answer))
+}
+
+// An answer that is no answer. The Catalog orders the same step again.
+fn fork_failed(order: Fork, why: String, mut out: List[Action]) {
+    let names = "\(order.target.name) from \(order.source.name)"
+    list.push(mut out, Complain("the fork of \(names) did not run: \(why)"))
+    fork_ended(order, b"", mut out)
+}
+
+fn run_fork(
+    mut l: State,
+    take source: launcher.Group,
+    take target: launcher.Group,
+    attempt: launcher.Attempt,
+    generation: u64,
+    take job: Bytes,
+    mut out: List[Action],
+) {
+    if map.contains(l.forks, attempt) || map.contains(l.reaps, attempt) {
+        return
+    }
+    let codec: std.codec.Codec[runner.DirectoryForkJob] = std.codec.of()
+    let decoded = std.codec.decode(codec, job)
+    let step = match view decoded {
+        Ok(asked) => match view asked.step {
+            SelectFork(..) => SelectPoint,
+            FoundFork(_) => FoundChild,
+            RecoverFork(_) => RecoverChild,
+        },
+        Error(_) => SelectPoint,
+    }
+    let order = Fork(
+        source: take source,
+        target: take target,
+        attempt,
+        generation,
+        step,
+        job: take job,
+    )
+    if result.is_err(decoded) {
+        fork_failed(order, "its job does not decode", mut out)
+        return
+    }
+    if order.source.name == order.target.name {
+        fork_failed(order, "it would replace its own source", mut out)
+        return
+    }
+    let mut waiting: List[Fork] = list.new()
+    for take held in replace(mut l.fork_orders, list.new()) {
+        if held.attempt != attempt {
+            list.push(mut waiting, take held)
+        } else if held.generation == generation {
+            list.push(mut waiting, take held)
+            l.fork_orders = take waiting
+            return
+        } else {
+            fork_ended(held, b"", mut out)
+        }
+    }
+    list.push(mut waiting, take order)
+    l.fork_orders = take waiting
+    start_forks(mut l, mut out)
+}
+
+fn start_forks(mut l: State, mut out: List[Action]) {
+    let mut waiting: List[Fork] = list.new()
+    for take order in replace(mut l.fork_orders, list.new()) {
+        if map.len(l.forks) >= FORKS_AT_ONCE {
+            list.push(mut waiting, take order)
+            continue
+        }
+        let (
+            Some(take source),
+            Some(take target),
+        ) = (launcher.group_leaf(order.source.name), launcher.group_leaf(order.target.name)) else {
+            fork_failed(order, "no directory can have its name", mut out)
+            continue
+        }
+        let files = PlaceFork(take source, take target, order.step)
+        list.push(mut out, KeepFork(order.attempt, take files))
+        map.insert(mut l.forks, order.attempt, RunningFork(order: take order, stage: PlacingFork))
+    }
+    l.fork_orders = take waiting
+}
+
+// The directories of a fork's helper are ready, below `groups`: its capture and its target.
+fn fork_placed(
+    mut l: State,
+    attempt: launcher.Attempt,
+    take outcome: Result[(String, String), String],
+    mut out: List[Action],
+) {
+    let Some(take held) = map.remove(mut l.forks, attempt) else {
+        return
+    }
+    let mut run = take held
+    match take outcome {
+        Ok((take capture, take target)) => {
+            let program = DirectoryFork(take capture, take target)
+            let answers = AnswerOnly(FORK_ANSWER_BYTES)
+            let job = clone(run.order.job)
+            let helper = run_program(mut l, take program, take job, take answers, mut out)
+            run.stage = HelpingFork(take helper, b"")
+            map.insert(mut l.forks, attempt, take run)
+        },
+        Error(why) => {
+            fork_failed(run.order, why, mut out)
+            start_forks(mut l, mut out)
+        },
+    }
+}
+
+fn fork_of(l: State, op: u64) -> Option[launcher.Attempt] {
+    for (attempt, run) in l.forks {
+        if let HelpingFork(helper, _) = view run.stage {
+            if helper.op == op {
+                return Some(attempt)
+            }
+        }
+    }
+    None
+}
+
+fn fork_report(mut l: State, op: u64, report: Report, mut out: List[Action]) -> bool {
+    let Some(attempt) = fork_of(l, op) else {
+        return false
+    }
+    let RunningFork(order, stage) = option.unwrap(map.remove(mut l.forks, attempt))
+    let HelpingFork(take started, take said) = take stage else {
+        return false
+    }
+    let mut helper = take started
+    let mut answer = take said
+    let ended = if let ChildAnswered(_, raw) = report {
+        answer = clone(raw)
+        None
+    } else {
+        helper_said(mut helper, report, mut out)
+    }
+    let Some(status) = ended else {
+        let stage = HelpingFork(take helper, take answer)
+        map.insert(mut l.forks, attempt, RunningFork(order, stage: take stage))
+        return true
+    }
+    let codec: std.codec.Codec[runner.DirectoryForkAnswer] = std.codec.of()
+    if !exited_zero(status) {
+        fork_failed(order, helper_refusal(helper, status), mut out)
+    } else {
+        match std.codec.decode(codec, answer) {
+            Ok(decoded) => if let ForkVerified(..) = view decoded.outcome {
+                let leaf = option.unwrap(launcher.group_leaf(order.target.name))
+                list.push(mut out, KeepFork(attempt, PublishFork(take leaf)))
+                let stage = PublishingFork(take answer)
+                map.insert(mut l.forks, attempt, RunningFork(order, stage: take stage))
+                return true
+            } else {
+                fork_ended(order, take answer, mut out)
+            },
+            Error(_) => fork_failed(order, "directory_fork gave no answer", mut out),
+        }
+    }
+    start_forks(mut l, mut out)
+    true
+}
+
+// The files of `attempt` are published or removed.
+fn fork_kept(
+    mut l: State,
+    attempt: launcher.Attempt,
+    take outcome: Result[(), String],
+    mut out: List[Action],
+) {
+    if let Some(take run) = map.remove(mut l.forks, attempt) {
+        let RunningFork(order, stage) = take run
+        match (take stage, take outcome) {
+            (PublishingFork(take answer), Ok(())) => fork_ended(order, take answer, mut out),
+            (_, Error(why)) => fork_failed(order, why, mut out),
+            (PlacingFork | HelpingFork(..), Ok(())) => {
+                fork_failed(order, "its files were kept too early", mut out)
+            },
+        }
+        start_forks(mut l, mut out)
+        return
+    }
+    let Some(reap) = map.remove(mut l.reaps, attempt) else {
+        return
+    }
+    match outcome {
+        Ok(
+            (),
+        ) => tell(
+            mut out,
+            ForkReaped(Some(clone(reap.holder)), clone(reap.target), reap.attempt, reap.generation),
+        ),
+        Error(why) => {
+            let what = "the files of the fork \(reap.target.name)"
+            list.push(mut out, Complain("cannot remove \(what) yet: \(why)"))
+        },
+    }
+}
+
+// Removes an attempt's files once its helper has ended and its holder can write no capture. Until
+// then the order does nothing, or fences the holder, and the Catalog repeats it.
+fn reap_fork(
+    mut l: State,
+    take reap: ForkReap,
+    store: (u64, u64),
+    fenced: bool,
+    mut out: List[Action],
+) {
+    let attempt = reap.attempt
+    if map.contains(l.reaps, attempt) {
+        return
+    }
+    let mut waiting: List[Fork] = list.new()
+    for take held in replace(mut l.fork_orders, list.new()) {
+        if held.attempt == attempt {
+            fork_ended(held, b"", mut out)
+        } else {
+            list.push(mut waiting, take held)
+        }
+    }
+    l.fork_orders = take waiting
+    if map.contains(l.forks, attempt) {
+        return
+    }
+    if !fenced && alive(l, reap.holder) {
+        if let Some(op) = endpoint(l, reap.holder) {
+            let (hi, lo) = store
+            let fence = runner.HostFenceForkCapture(hi, lo, launcher.attempt_bytes(attempt))
+            list.push(mut out, Write(op, take fence))
+        }
+        return
+    }
+    let same = reap.holder.group.name == reap.target.name
+    if same || reap.discard && in_use(l, StoreOf(clone(reap.target.name))) {
+        let what = "the files of the fork \(reap.target.name)"
+        list.push(mut out, Complain("refused to remove \(what): a child works there"))
+        return
+    }
+    let source = option.unwrap_or(launcher.group_leaf(reap.holder.group.name), "")
+    let target = if reap.discard {
+        launcher.group_leaf(reap.target.name)
+    } else {
+        None
+    }
+    list.push(mut out, KeepFork(attempt, RemoveFork(take source, take target)))
+    map.insert(mut l.reaps, attempt, take reap)
+}
+
+fn keep_forks(
+    groups: Dir,
+    take from: Receiver[(launcher.Attempt, ForkFiles)],
+    take to: Sender[Feed],
+) -> () waits {
+    while let Ok((attempt, files)) = channel.receive(from) {
+        let key = fork_key(attempt)
+        let report = match files {
+            PlaceFork(source, target, step) => {
+                ForkPlaced(attempt, place_fork(groups, key, source, target, step))
+            },
+            PublishFork(target) => ForkKept(attempt, publish_fork(groups, key, target)),
+            RemoveFork(source, target) => {
+                ForkKept(attempt, remove_fork(groups, key, source, target))
+            },
+        }
+        if let Error(_) = channel.send(to, Observed(take report)) {
+            return
+        }
+    }
+}
+
+fn capture_leaf(key: String, source: String) -> String {
+    "\(source)/backup-fork-\(key)"
+}
+
+// A new Store is built below FORKS, so nothing can serve one that is not whole. The capture stays
+// where its holder wrote it.
+fn place_fork(
+    groups: Dir,
+    key: String,
+    source: String,
+    target: String,
+    step: ForkStep,
+) -> Result[(String, String), String] waits {
+    let home = "\(FORKS)/\(key)"
+    std.dir.create_dir_all(groups, home) ?=> |e| disk_error("make its directory", e)
+    let work = "\(home)/work"
+    let capture = match step {
+        SelectPoint | FoundChild => {
+            let made = capture_leaf(key, source)
+            if option.is_none(found(host.stat(groups, made), "inspect its capture")?) {
+                return Error("its capture is gone")
+            }
+            take made
+        },
+        RecoverChild => clone(work),
+    }
+    let child = if let SelectPoint = step {
+        clone(work)
+    } else if option.is_some(found(host.stat(groups, target), "inspect its Store")?) {
+        clone(target)
+    } else {
+        "\(home)/store"
+    }
+    // A selection that was cut short leaves files here, and the next one needs it empty.
+    remove_leaf(groups, work)?
+    for leaf in [work, clone(child)] {
+        let _ = std.dir.create_dir_all(groups, leaf) ?=> |e| disk_error("make its directory", e)
+    }
+    Ok((take capture, take child))
+}
+
+fn publish_fork(groups: Dir, key: String, target: String) -> Result[(), String] waits {
+    if option.is_none(found(host.stat(groups, target), "inspect its Store")?) {
+        host.rename_dir(groups, "\(FORKS)/\(key)/store", target)
+            ?=> |e| disk_error("move its Store", e)
+    }
+    host.sync_dir(groups) ?=> |e| disk_error("sync its parent", e)
+    Ok(())
+}
+
+fn remove_fork(
+    groups: Dir,
+    key: String,
+    source: String,
+    target: Option[String],
+) -> Result[(), String] waits {
+    if let Some(leaf) = target {
+        remove_store(groups, leaf)?
+    }
+    let home = "\(FORKS)/\(key)"
+    remove_store(groups, "\(home)/store")?
+    remove_leaf(groups, home)?
+    if let Some(forks) = found(std.dir.narrow(groups, FORKS), "open its parent")? {
+        host.sync_dir(forks) ?=> |e| disk_error("sync its parent", e)
+    }
+    if let Some(held) = found(std.dir.narrow(groups, source), "open its source")? {
+        remove_leaf(held, "backup-fork-\(key)")?
+        host.sync_dir(held) ?=> |e| disk_error("sync its source", e)
+    }
+    Ok(())
+}

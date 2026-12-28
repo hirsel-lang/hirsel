@@ -586,6 +586,12 @@ removed Place. host-run checks the installed file against its pin and passes the
 value the start is refused. The launcher receives neither the value nor a pipe, and
 nor does any other child.
 
+The third program it can ask for is `directory_fork`, which copies one Store's
+captured directory into the directory of a fork. The request names those two
+directories below `groups`. host-run opens them without following a link and passes
+the first as descriptor 8, which the program may only read, and the second as
+descriptor 9. This program gets no bucket value, no pipe and no network.
+
 SETTINGS is `NAME=VALUE` rows separated by `;`, or empty. For a host joined to a Fleet
 (`hirsel host run --joined`) the CLI adds `host.fleet.listen=IP:PORT` and
 `host.bucket.cred=sealed:fleet_bucket` from the enrollment. host-run passes SETTINGS on unread. The
@@ -595,8 +601,8 @@ setting on stderr and exits 64.
 Select only the fixed control and operator socket names under STATE. The
 launcher supplies `HIRSEL_SERVING_PINS` from the kit. It concatenates the hex
 digests of platform_main, the compiler, assembly-worker, packed-place,
-code_publish, store_control, fleet_janitor, certs_host, fleet_link and store_erase in that
-order. A digest of zeros stands for one of the last four that the kit lacks. The Catalog
+code_publish, store_control, directory_fork, fleet_janitor, certs_host, fleet_link and
+store_erase in that order. A digest of zeros stands for one of the last four that the kit lacks. The Catalog
 publishes only as that compiler.
 
 Under the state lock, host-run checks the pinned executable and starts it with

@@ -47,6 +47,7 @@ pub type Action: send =
     | SignalProcess(u64, bool)
     | Write(u64, runner.HostCommand)
     | RemoveDirectory(Removal)
+    | KeepFork(launcher.Attempt, ForkFiles)
     // Remove the directory of a Place number when it holds no seat's directory.
     | ForgetPlace(u64)
     // Read a finished Prepare's report: its working directory, its export and the bound.
@@ -89,6 +90,9 @@ pub type Report: send =
     // A number that changes whenever the export does, or None when it cannot be read.
     | ExportMeasured(u64, Option[u64])
     | DirectoryRemoved(Removal, Result[(), String])
+    // The directories for a fork's helper: its capture and its target, below `groups`.
+    | ForkPlaced(launcher.Attempt, Result[(String, String), String])
+    | ForkKept(launcher.Attempt, Result[(), String])
     // The pool's limit, 0 when it does not run, the memory it cannot give back, and what one Place
     // costs it beside its allowance.
     | PoolMeasured(u64, u64, u64, u64)
@@ -200,6 +204,10 @@ pub opaque type State {
     erases: List[Erase],
     erasing: Map[u64, RunningErase],
     removals: List[OwedRemoval],
+    // Fork steps that wait, those that run, and the removals of what ended forks left.
+    fork_orders: List[Fork],
+    forks: Map[launcher.Attempt, RunningFork],
+    reaps: Map[launcher.Attempt, ForkReap],
     // The parts of a fetch's list, until the last one arrives.
     listing: Map[launcher.Attempt, List[launcher.Wanted]],
     // The record of each assembled attempt until its release. The worker reserves it too,
@@ -266,6 +274,9 @@ pub fn initial() -> State {
         erases: list.new(),
         erasing: map.new(),
         removals: list.new(),
+        fork_orders: list.new(),
+        forks: map.new(),
+        reaps: map.new(),
         listing: map.new(),
         assembled: map.new(),
         sweep: None,
@@ -1865,6 +1876,10 @@ fn command(
             } else if let HostAppDelivery(ticket, _, _) = command {
                 // Nothing was sent, which a call may rely on.
                 tell(mut out, Placed(clone(c), PlaceCallAnswer(ticket, b"\x05")))
+            } else if let HostCaptureForkDirectory(_, _, attempt, _) = view command {
+                // The Catalog waits for this answer and no other.
+                let why = runner.fork_refused_reply(Unavailable)
+                tell(mut out, Placed(take c, PlaceForkRefused(clone(attempt), take why)))
             } else {
                 refused_command(mut out, c, "the child has no live endpoint")
             },
@@ -2305,6 +2320,8 @@ fn handle_report(mut l: State, take report: Report, mut out: List[Action]) {
         },
         ExportMeasured(op, written) => export_measured(mut l, op, written, mut out),
         DirectoryRemoved(what, take outcome) => removal_ended(mut l, what, take outcome, mut out),
+        ForkPlaced(attempt, take outcome) => fork_placed(mut l, attempt, take outcome, mut out),
+        ForkKept(attempt, take outcome) => fork_kept(mut l, attempt, take outcome, mut out),
         StreamClosed(op, clean) => close_stream(mut l, op, clean, mut out),
         CommandWritten(op) => if let Some(take child) = child_of(l, op) {
             for effect in turn(mut l, Open(op, Delivered(clone(child)))) {
@@ -3440,6 +3457,19 @@ pub fn asked(mut l: State, take request: launcher.Request) -> List[Action] {
             erase_seat(mut l, Erase(generation, job: take job), mut out)
         },
         DeleteStore(take name) => order_removal(mut l, StoreOf(take name), mut out),
+        RunFork(take source, take target, attempt, generation, take job) => {
+            run_fork(mut l, take source, take target, attempt, generation, take job, mut out)
+        },
+        ReapFork(take holder, take target, attempt, generation, hi, lo, fenced, discard) => {
+            let reap = ForkReap(
+                holder: take holder,
+                target: take target,
+                attempt,
+                generation,
+                discard,
+            )
+            reap_fork(mut l, take reap, (hi, lo), fenced, mut out)
+        },
         DropPlace(place, incarnation) => {
             order_removal(mut l, PlaceOf(place, incarnation), mut out)
         },
@@ -3447,9 +3477,7 @@ pub fn asked(mut l: State, take request: launcher.Request) -> List[Action] {
             | launcher.StageAssetsData(..)
             | launcher.StageAssetsEnd(..)
             | launcher.DropCapture(..)
-            | launcher.RunFork(..)
             | launcher.DevResult(..)
-            | launcher.ReapFork(..)
             | launcher.ReadForkPoint(..)
             | launcher.DrainForkReader(..)
             | launcher.FoundBucketFork(..)
@@ -4765,6 +4793,21 @@ pub fn serve(
         channel.sender(to),
         remove_directories,
     )
+    let (
+        fork_files,
+        take fork_work,
+    ): (
+        Sender[(launcher.Attempt, ForkFiles)],
+        Receiver[(launcher.Attempt, ForkFiles)],
+    ) = channel.new(64)
+    let keeping_forks = task.spawn(
+        tasks,
+        bytes 1048576,
+        groups,
+        take fork_work,
+        channel.sender(to),
+        keep_forks,
+    )
     let watching = task.spawn(
         tasks,
         bytes 1048576,
@@ -5016,7 +5059,12 @@ pub fn serve(
                     match open_child(tasks, n, op, process, to, stage) {
                         Opened(take side) => {
                             map.insert(mut sides, op, take side)
-                            let frame = custody_frame(11, op, helper_number(program), 0, [])
+                            let mut body: Bytes = list.new()
+                            if let DirectoryFork(capture, target) = view program {
+                                push_text(mut body, capture)
+                                push_text(mut body, target)
+                            }
+                            let frame = custody_frame(11, op, helper_number(program), 0, body)
                             order_child(mut custody, frame, mut lost)
                         },
                         NoRoom => {
@@ -5164,6 +5212,17 @@ pub fn serve(
                         lost = Some("its directory removal ended")
                     }
                 },
+                KeepFork(attempt, take files) => {
+                    if let Error(_) = channel.try_send(fork_files, (attempt, clone(files))) {
+                        let busy = "too many forks change their files"
+                        let report = if let PlaceFork(..) = files {
+                            ForkPlaced(attempt, Error(busy))
+                        } else {
+                            ForkKept(attempt, Error(busy))
+                        }
+                        handle_report(mut l, take report, mut next)
+                    }
+                },
                 ForgetPlace(place) => forget_place(places, place),
                 ReadReport(op, group, export, bound) => {
                     let mut raw: Bytes = list.new()
@@ -5198,6 +5257,7 @@ pub fn serve(
     let _ = task.cancel_join(take keeping)
     let _ = task.cancel_join(take reading_assets)
     let _ = task.cancel_join(take removing)
+    let _ = task.cancel_join(take keeping_forks)
     let why = option.unwrap_or(lost, "no reason was kept")
     let _ = stderr.write(err, "hirsel launcher: stopped: \(why)\n")
     Error(Exit(status: 75))
