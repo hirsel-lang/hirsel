@@ -3044,7 +3044,14 @@ fn order_when(b: ir.Body, defs: List[u64], c: ir.ValueId, holds: bool) -> Option
         (ir.Gt, true) | (ir.Le, false) => Some(Order(low: y, high: x, strict: true)),
         (ir.Le, true) | (ir.Gt, false) => Some(Order(low: x, high: y, strict: false)),
         (ir.Ge, true) | (ir.Lt, false) => Some(Order(low: y, high: x, strict: false)),
-        (ir.Eq, true) | (ir.Eq, false) | (ir.Ne, true) | (ir.Ne, false) => None,
+        (ir.Ne, true) | (ir.Eq, false) => if bits_made(b, defs, y) == Some(0) {
+            Some(Order(low: y, high: x, strict: true))
+        } else if bits_made(b, defs, x) == Some(0) {
+            Some(Order(low: x, high: y, strict: true))
+        } else {
+            None
+        },
+        (ir.Eq, true) | (ir.Ne, false) => None,
     }
 }
 
@@ -3262,32 +3269,119 @@ fn word_between(
     let mut under = o.high
     let mut less = step_over(o.strict)
     if o.low != x {
-        let Some(low) = bits_made(b, q.defs, o.low) else {
+        let Some(from) = rest_of(b, f, q, o.high, x, t, mut claims, mut left) else {
             return false
         }
-        if q.defs[o.high] == PR_NONE {
-            return false
-        }
-        let ir.Binary(
-            op: ir.Sub,
-            ty: ir.U64,
-            left: l,
-            right: r,
-            fail: Some(_),
-            ..,
-        ) = b.insts[q.defs[o.high]] else {
-            return false
-        }
-        if ir.value_name(r) != x {
-            return false
-        }
-        under = ir.value_name(l)
-        less = added(low, less)
+        under = from
+        less = added(floor_at(b, f, q, o.low, t), less)
     }
     if under == x {
         return false
     }
     has_room(b, f, q, under, whole, int.saturating_sub(room, less), t, mut claims, mut left)
+}
+
+// The word that `v` is what is left of past `x`, when the subtraction cannot have wrapped.
+fn rest_of(
+    b: ir.Body,
+    f: PrFlow,
+    q: RoomFacts,
+    v: u64,
+    x: u64,
+    t: u64,
+    mut claims: List[RoomClaim],
+    mut left: u64,
+) -> Option[u64] {
+    if q.defs[v] == PR_NONE {
+        return None
+    }
+    let ir.Binary(
+        op: ir.Sub,
+        ty: ir.U64 | ir.I64,
+        left: l,
+        right: r,
+        ..,
+    ) = b.insts[q.defs[v]] else {
+        return None
+    }
+    let from = ir.value_name(l)
+    if ir.value_name(r) != x || from == x {
+        return None
+    }
+    if failed_below(b, q.defs[v]) || has_room(b, f, q, x, from, 0, t, mut claims, mut left) {
+        Some(from)
+    } else {
+        None
+    }
+}
+
+// Whether instruction `k` fails when its unsigned answer does not fit a word.
+fn failed_below(b: ir.Body, k: u64) -> bool {
+    if let ir.Binary(ty: ir.U64, fail: Some(_), ..) = b.insts[k] {
+        true
+    } else {
+        false
+    }
+}
+
+// The word `x + y` is known to stay within, and how far below it, by a test of `y` against what
+// is left of that word past `x`. The sum has not wrapped then.
+fn sum_within(
+    b: ir.Body,
+    f: PrFlow,
+    q: RoomFacts,
+    x: u64,
+    y: u64,
+    t: u64,
+    mut claims: List[RoomClaim],
+    mut left: u64,
+) -> Option[(u64, u64)] {
+    let mut d = t
+    for _ in 0u64 .. ROOM_STEPS {
+        if let Some(o) = entry_order(b, f, q.defs, d) && o.low == y {
+            if let Some(from) = rest_of(b, f, q, o.high, x, t, mut claims, mut left) {
+                return Some((from, step_over(o.strict)))
+            }
+        }
+        if d == 0 || q.dom[d * 2] == PR_NONE {
+            break
+        }
+        d = q.dom[d * 2] / 2
+    }
+    None
+}
+
+// The least `x` can be, by tests of it or of the words it is the sum of.
+fn least_made(
+    b: ir.Body,
+    f: PrFlow,
+    q: RoomFacts,
+    x: u64,
+    t: u64,
+    mut claims: List[RoomClaim],
+    mut left: u64,
+) -> u64 {
+    let least = floor_at(b, f, q, x, t)
+    if q.defs[x] == PR_NONE {
+        return least
+    }
+    let ir.Binary(
+        op: ir.Add,
+        ty: ir.U64 | ir.I64,
+        left: l,
+        right: r,
+        ..,
+    ) = b.insts[q.defs[x]] else {
+        return least
+    }
+    let (u, v) = (ir.value_name(l), ir.value_name(r))
+    if failed_below(b, q.defs[x])
+        || sum_within(b, f, q, u, v, t, mut claims, mut left) != None
+        || sum_within(b, f, q, v, u, t, mut claims, mut left) != None {
+        more(least, added(floor_at(b, f, q, u, t), floor_at(b, f, q, v, t)))
+    } else {
+        least
+    }
 }
 
 // The pairs `(lo, hi)` for which `v` lies halfway from `lo` to `hi` whenever `lo <= hi`.
@@ -3403,13 +3497,32 @@ fn made_room(
                         return true
                     }
                 }
+                if let Some(
+                    (from, less),
+                ) = sum_within(b, f, q, base, step, t, mut claims, mut left) {
+                    let rest = int.saturating_sub(room, less)
+                    if has_room(b, f, q, from, whole, rest, t, mut claims, mut left) {
+                        return true
+                    }
+                }
             }
             false
         }
-        ir.Binary(op: ir.Sub, ..) => match less_than(b, f, q, x, whole, t) {
-            Some(less) => less >= room,
-            None => false,
-        },
+        ir.Binary(op: ir.Sub, ty: ir.U64 | ir.I64, left: l, right: r, ..) => {
+            if let Some(less) = less_than(b, f, q, x, whole, t) {
+                return less >= room
+            }
+            let Some(less) = bits_made(b, q.defs, ir.value_name(r)) else {
+                return false
+            }
+            let from = ir.value_name(l)
+            if !failed_below(b, q.defs[x])
+                && least_made(b, f, q, from, t, mut claims, mut left) < less {
+                return false
+            }
+            let rest = int.saturating_sub(room, less)
+            has_room(b, f, q, from, whole, rest, t, mut claims, mut left)
+        }
         ir.Call(call: c) => {
             let row = b.calls[int.widen(c.id)]
             let ir.Runtime(r) = row.callee else {
