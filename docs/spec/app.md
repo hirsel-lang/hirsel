@@ -643,6 +643,11 @@ below the Wire path goes through the same admission as a connection to that path
 Hub sees the Wire path and the same `DirectWire` audience, Origin and credential. Its
 decision applies only to that read. The running Place describes the entries the decision
 allows. The subsequent upgrade needs its own decision.
+A page on a listed Origin can `fetch` the manifest with an `Authorization` header. It reads
+the catalog, or the status of a refusal: 403 for a credential the Hub refuses, and 503 with
+`Retry-After` while the Hub is away or the Place sleeps and the surface does not wake it.
+A page on another Origin reads nothing. This covers the manifest only: the App's routes and
+assets keep their own rules.
 
 For a bound BrowserAssets surface, the installation owner uses a
 key-authenticated operator connection and a live session with consent

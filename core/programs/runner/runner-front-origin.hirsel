@@ -246,7 +246,7 @@ fn protected_opening(input: Bytes, head: std.http1.Head) -> Result[(WirePath, u6
         let _ = std.websocket.upgrade_credential(input, head)?
         let _ = std.http_origin.canonical_origin(input, view head) ?=> |_| 403u16
         DirectWire
-    } else if manifest_request(input, head) {
+    } else if option.is_some(manifest_ask(input, head)) {
         let _ = std.websocket.upgrade_credential(input, head)?
         Http
     } else {
@@ -296,27 +296,62 @@ fn protected_opening(input: Bytes, head: std.http1.Head) -> Result[(WirePath, u6
     Ok((carrier, end))
 }
 
-fn manifest_request(input: Bytes, head: std.http1.Head) -> bool {
+// What a page of another site asks of a manifest: the catalog, or whether it may ask for it.
+type ManifestAsk = ReadManifest | PreflightManifest
+
+fn manifest_ask(input: Bytes, head: std.http1.Head) -> Option[ManifestAsk] {
     let target = list.slice(input, head.target.start, head.target.end)
-    if list.slice(input, head.method.start, head.method.end) != b"GET"
+    let method = list.slice(input, head.method.start, head.method.end)
+    let preflight = method == b"OPTIONS"
+    if !preflight && method != b"GET"
         || !std.list.ends_with(target, b"/manifest.json")
         || !std.edge_claim.canonical_path(target)
         || option.is_none(std.http_origin.canonical_origin(input, view head)) {
-        return false
+        return None
     }
+    let mut wants_get = false
     for i in 0u64 .. head.count {
         let f = head.fields[i]
         let name = list.slice(input, f.name.start, f.name.end)
+        let value = list.slice(input, f.value.start, f.value.end)
         if std.http1.equal_ascii(name, b"upgrade")
             || std.http1.equal_ascii(name, b"sec-websocket-protocol")
             || std.http1.equal_ascii(name, b"service-worker")
+            || std.http1.equal_ascii(name, b"connection") && std.http1.contains(value, b"upgrade")
+            // The site's own pages read assets with their cookie.
             || std.http1.equal_ascii(name, b"sec-fetch-site")
-            || std.http1.equal_ascii(name, b"connection")
-                && std.http1.contains(list.slice(input, f.value.start, f.value.end), b"upgrade") {
-            return false
+                && value != b"cross-site"
+                && value != b"same-site"
+            || preflight && std.http1.equal_ascii(name, b"authorization") {
+            return None
+        }
+        if preflight && std.http1.equal_ascii(name, b"access-control-request-method") {
+            if wants_get || value != b"GET" {
+                return None
+            }
+            wants_get = true
         }
     }
-    true
+    if !preflight {
+        Some(ReadManifest)
+    } else if wants_get {
+        Some(PreflightManifest)
+    } else {
+        None
+    }
+}
+
+/// Whether a protected opening's head reads a manifest.
+pub fn reads_manifest(raw: Bytes) -> bool {
+    let mut head = std.http1.head()
+    if std.http1.request(raw, mut head) != Complete {
+        return false
+    }
+    if let Some(ReadManifest) = manifest_ask(raw, head) {
+        true
+    } else {
+        false
+    }
 }
 
 fn browser_secret(value: Bytes) -> bool noalloc {
@@ -388,6 +423,12 @@ pub type BrowserResponse: codec + send =
     | AssetDocument(String, Bytes)
     | AssetMetadata(String, u64)
     | BrowserUnavailable
+    // The Origin of a manifest preflight is listed.
+    | PreflightAllowed
+
+// What a connection waits for: an answer of the site, or one that a page of the named Origin,
+// which the host checks, may read.
+type BrowserAsk = SiteAsk(BrowserMethod) | PageAsk(ManifestAsk, Bytes)
 
 fn browser_packet[T: codec](value: T) -> Result[Bytes, u16] {
     let c: std.codec.Codec[T] = std.codec.of()
@@ -585,12 +626,85 @@ pub fn render_browser_response(method: BrowserMethod, data: Bytes) -> Result[Byt
         runner.HandoffDocument(..)
             | runner.AssetDocument(..)
             | runner.AssetMetadata(..)
-            | BrowserUnavailable => return Error(400u16),
+            | runner.BrowserUnavailable
+            | runner.PreflightAllowed => return Error(400u16),
     }
     if list.len(reply) > INGRESS_MAX_FRAME {
         return Error(413u16)
     }
     Ok(take reply)
+}
+
+fn render_browser_answer(ask: BrowserAsk, data: Bytes) -> Result[Bytes, u16] {
+    match view ask {
+        SiteAsk(method) => render_browser_response(method, data),
+        PageAsk(manifest, origin) => {
+            if list.len(data) > INGRESS_MAX_FRAME {
+                return Error(413u16)
+            }
+            let c: std.codec.Codec[BrowserResponse] = std.codec.of()
+            let response = std.codec.decode(c, data) ?=> |_| 400u16
+            match (manifest, view response) {
+                (
+                    ReadManifest,
+                    AssetDocument(media, body),
+                ) => browser_document(media, list.len(body), Some(clone(origin)), body),
+                (PreflightManifest, PreflightAllowed) => Ok(manifest_preflight(origin)),
+                (
+                    runner.ReadManifest | runner.PreflightManifest,
+                    runner.HandoffDocument(..)
+                        | runner.AssetDocument(..)
+                        | runner.AssetMetadata(..)
+                        | runner.BrowserUnavailable
+                        | runner.PreflightAllowed,
+                ) => Error(400u16),
+            }
+        },
+    }
+}
+
+// The answer to an exchange that the host ends with a Close code, or None to cut it. Only the
+// full host ends one before the Origin is checked, so only that answer names no Origin.
+fn browser_refusal(ask: BrowserAsk, code: u16) -> Option[Bytes] {
+    match view ask {
+        SiteAsk(AssetGet | AssetHead) => if option.is_some(h1_opening_refusal(code)) {
+            Some(browser_unavailable())
+        } else {
+            None
+        },
+        SiteAsk(HandoffPost) => None,
+        PageAsk(_, _) if code == CLOSE_OPENINGS_FULL => Some(browser_unavailable()),
+        PageAsk(PreflightManifest, _) => None,
+        PageAsk(ReadManifest, origin) => {
+            let mut reply: Bytes = match code {
+                1008u16 | 4401u16 => b"HTTP/1.1 403 Forbidden",
+                1011u16 => b"HTTP/1.1 500 Internal Server Error",
+                1012u16 | 1013u16 => b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1",
+                _ => return None,
+            }
+            list.append(mut reply, b"\r\nContent-Length: 0")
+            page_origin(mut reply, origin)
+            browser_finish(mut reply)
+            Some(take reply)
+        },
+    }
+}
+
+fn page_origin(mut reply: Bytes, origin: Bytes) {
+    list.append(mut reply, b"\r\nAccess-Control-Allow-Origin: ")
+    list.append(mut reply, origin)
+    list.append(mut reply, b"\r\nVary: Origin")
+}
+
+fn manifest_preflight(origin: Bytes) -> Bytes {
+    let mut reply: Bytes = b"HTTP/1.1 204 No Content"
+    page_origin(mut reply, origin)
+    list.append(
+        mut reply,
+        b"\r\nAccess-Control-Allow-Methods: GET\r\nAccess-Control-Allow-Headers: Authorization\r\nAccess-Control-Max-Age: 60",
+    )
+    browser_finish(mut reply)
+    take reply
 }
 
 fn browser_finish(mut reply: Bytes) {
@@ -633,6 +747,15 @@ fn browser_redirect(prefix: String, session: Bytes) -> Result[Bytes, u16] {
 }
 
 fn browser_response(media: String, length: u64, body: Bytes) -> Result[Bytes, u16] {
+    browser_document(media, length, None, body)
+}
+
+fn browser_document(
+    media: String,
+    length: u64,
+    page: Option[Bytes],
+    body: Bytes,
+) -> Result[Bytes, u16] {
     let _ = std.media_type.parse(string.as_bytes(media)) ?=> |_| 400u16
     if !std.http1.valid_field(b"Content-Type", string.as_bytes(media)) {
         return Error(400u16)
@@ -640,6 +763,9 @@ fn browser_response(media: String, length: u64, body: Bytes) -> Result[Bytes, u1
     let mut reply: Bytes = b"HTTP/1.1 200 OK\r\nContent-Type: "
     list.append(mut reply, string.as_bytes(media))
     list.append(mut reply, string.as_bytes("\r\nContent-Length: \(length)"))
+    if let Some(origin) = page {
+        page_origin(mut reply, origin)
+    }
     browser_finish(mut reply)
     if list.len(reply) + list.len(body) > INGRESS_MAX_FRAME {
         return Error(413u16)
