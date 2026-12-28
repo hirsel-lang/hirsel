@@ -1,0 +1,213 @@
+// MEM-25, MEM-30: a failure that leaves a bound closes it. Every operation that can fail stands in
+// the block of every nesting of bounds, in a function of its own: a call would unwind through its
+// caller, and an owner in the same function gives the operation a cleanup edge that it may lack
+// alone. So each pair runs with owners and without.
+
+const PRELUDE: String =
+    #|resource type Counted {
+    #|    log: Sender[u64],
+    #|} drop(h) {
+    #|    result.unwrap(channel.try_send(h.log, 1))
+    #|}
+    #|
+    #|fn freed(drops: Receiver[u64], owners: u64) -> bool {
+    #|    let mut n = 0u64
+    #|    while result.is_ok(channel.try_receive(drops)) { n += 1 }
+    #|    n == owners
+    #|}
+    #|
+    #|fn caught(take r: Result[Result[u64, Causes], Capacity]) -> Causes {
+    #|    match take r {
+    #|        Ok(Error(causes)) => causes,
+    #|        Ok(Ok(_)) => fail("returned"),
+    #|        Error(_) => fail("refused"),
+    #|    }
+    #|}
+    #|
+    #|fn same_place(a: Causes, b: Causes) -> bool {
+    #|    let mut sites: List[Site] = []
+    #|    for c in a { list.push(mut sites, c.site) }
+    #|    for c in b { list.push(mut sites, c.site) }
+    #|    list.len(sites) == 2 && sites[0] == sites[1]
+    #|}
+    #|
+    #|// The enclosing bounds hold what they were given, less the little the cell used: a grant
+    #|// that was not returned leaves less, and one returned twice leaves more.
+    #|fn checked(cell: u64, owners: u64, x: u64, xs: List[u64]) -> Causes {
+    #|    let (log, drops): (Sender[u64], Receiver[u64]) = channel.new(8)
+    #|    let ran = bound bytes 1000000 {
+    #|        bound steps 1000000 {
+    #|            let first = caught(attempt(cell, x, xs, log))
+    #|            assert(freed(drops, owners), "owners after the first failure")
+    #|            let second = caught(attempt(cell, x, xs, log))
+    #|            assert(freed(drops, owners), "owners after the second failure")
+    #|            assert(same_place(first, second), "places")
+    #|            assert(result.is_ok(bound steps 999000 { x }), "steps lost")
+    #|            assert(result.is_err(bound steps 1000001 { x }), "steps gained")
+    #|            assert(result.is_ok(bound bytes 990000 { x }), "bytes lost")
+    #|            assert(result.is_err(bound bytes 1000001 { x }), "bytes gained")
+    #|            second
+    #|        }
+    #|    }
+    #|    result.unwrap(result.unwrap(take ran))
+    #|}
+    #|
+    #|pub fn main(argv: Args, _: Tasks) -> Result[(), Exit] waits {
+    #|    let cell: u64 = result.unwrap(int.parse(option.unwrap(args.get(argv, 0))))
+    #|    let owners: u64 = result.unwrap(int.parse(option.unwrap(args.get(argv, 1))))
+    #|    let ended: Result[(), JoinError] = Error(Failed(checked(cell, owners, 1, [1])))
+    #|    result.unwrap(take ended)
+    #|    Ok(())
+    #|}
+    #|
+
+// With `x` 1 and `xs` [1]. The cause is FAIL-2's for that operation.
+fn failures() -> List[(String, String)] {
+    [
+        ("x + int.U64_MAX", "Overflow"),
+        ("x << (x + 63)", "Overflow"),
+        ("{ let n: u8 = int.narrow(x + 255); let wide: u64 = int.widen(n); wide }", "Overflow"),
+        (
+            "{ let n: i64 = int.truncate(x); if -(int.I64_MIN + n - 1) == 0 { 1 } else { 0 } }",
+            "Overflow",
+        ),
+        ("7 / (x - 1)", "Division"),
+        ("xs[x]", "Bounds"),
+        ("list.len(list.slice(xs, x, x + 1))", "Bounds"),
+        ("{ assert(x == 0); 0 }", "Fail(\"assert\")"),
+        ("if x == 1 { fail(\"stopped\") } else { 0 }", "Fail(\"stopped\")"),
+        ("option.unwrap(if x == 1 { None } else { Some(x) })", "Unwrap"),
+        ("{ let big: List[u64] = list.with_capacity(x << 40); list.len(big) }", "Capacity("),
+    ]
+}
+
+// `OUT` is where the outer owner is made, and `IN` the inner one and then the operation.
+fn nestings() -> List[(String, String)] {
+    let inside = [
+        ("steps", "bound steps 100000 {\nIN\n}"),
+        ("steps in steps", "bound steps 100000 {\nbound steps 50000 {\nIN\n}\n}"),
+        ("bytes", "bound bytes 100000 {\nIN\n}"),
+        ("steps in bytes", "bound bytes 100000 {\nbound steps 100000 {\nIN\n}\n}"),
+        ("bytes in steps", "bound steps 100000 {\nbound bytes 100000 {\nIN\n}\n}"),
+    ]
+    let mut all: List[(String, String)] = []
+    for (name, block) in inside {
+        list.push(
+            mut all,
+            ("\(name) in isolate", "isolate(fn() -> u64 {\nOUT\nlet _ = \(block)\n0\n})"),
+        )
+    }
+    for kind in ["steps", "bytes"] {
+        list.push(
+            mut all,
+            (
+                "isolate in \(kind)", "OUT\nmatch (bound \(kind) 100000 {\nisolate(fn() -> u64 {\nIN\n})\n}) {\nOk(r) => r,\nError(_) => fail(\"unfunded\"),\n}",
+            ),
+        )
+    }
+    list.push(
+        mut all,
+        (
+            "measured steps",
+            "OUT\nlet (r, left) = runtime.measured_steps(100000, fn() -> u64 {\nIN\n})\nassert(left >= 99000 && left <= 100000, \"unused grant\")\nmatch take r {\nOk(Ok(Ok(n))) => Ok(Ok(n)),\nOk(Ok(Error(_))) => fail(\"out of time\"),\nOk(Error(causes)) => Ok(Error(causes)),\nError(c) => Error(c),\n}",
+        ),
+    )
+    all
+}
+
+type Cell {
+    name: String,
+    owners: u64,
+    cause: String,
+    line: u64,
+}
+
+fn line_after(text: String) -> u64 {
+    let mut n = 1u64
+    for b in string.as_bytes(text) {
+        if b == 10 {
+            n += 1
+        }
+    }
+    n
+}
+
+fn failing_cells() -> (String, List[Cell]) {
+    let head =
+        "(x: u64, xs: List[u64], log: Sender[u64]) -> Result[Result[u64, Causes], Capacity] {\n"
+    let mut body = clone(PRELUDE)
+    let mut arms = string.new()
+    let mut cells: List[Cell] = []
+    for (nesting, block) in nestings() {
+        for (operation, cause) in failures() {
+            for owners in [0u64, 2u64] {
+                let n = list.len(cells)
+                string.push(mut body, "fn cell_\(n)\(head)")
+                let owner = if owners == 0 {
+                    ""
+                } else {
+                    "let _owner = Counted(log: channel.sender(log))\n"
+                }
+                let (open, rest) = option.unwrap(string.split_once(block, "OUT\n"))
+                let (middle, close) = option.unwrap(string.split_once(rest, "IN\n"))
+                string.push(mut body, "\(open)\(owner)\(middle)\(owner)")
+                let line = line_after(body)
+                string.push(mut body, "\(operation)\n\(close)\n}\n")
+                string.push(mut arms, "\(n) => cell_\(n)(x, xs, log),\n")
+                list.push(
+                    mut cells,
+                    Cell(
+                        name: "\(operation) in \(nesting), \(owners) owners",
+                        owners: owners,
+                        cause: clone(cause),
+                        line: line,
+                    ),
+                )
+            }
+        }
+    }
+    string.push(
+        mut body, "fn attempt(cell: u64, \(option.unwrap(string.strip_prefix(head, "(")))match cell {\n\(arms)_ => fail(\"cell\"),\n}\n}\n",
+    )
+    (take body, take cells)
+}
+
+fn failed_bounds(h: Host, mode: String) waits {
+    let w = view h.work
+    let exe = "\(w)/\(mode)-failed-bounds"
+    let package = "\(exe)-package"
+    let (body, cells) = failing_cells()
+    result.unwrap(std.dir.create_dir(h.root, package))
+    put(h, "\(package)/hirsel.hdata", load(h, "\(KERNEL)/tests/programs/hirsel.hdata"))
+    put(h, "\(package)/main.hirsel", string.as_bytes(body))
+    let mut build: List[String] = [clone(h.cli), "build", clone(package), "-o", clone(exe)]
+    if mode == "release" {
+        list.push(mut build, "--release")
+    }
+    append_args(mut build, ["--grant", "Tasks"])
+    run(h, build)
+    let mut wrong = 0u64
+    let mut n = 0u64
+    for cell in cells {
+        let status = invoke(
+            h,
+            "",
+            [(2, ">\(exe).stderr")],
+            "",
+            "",
+            [clone(exe), "\(n)", "\(cell.owners)"],
+        )
+        let said = text(h, "\(exe).stderr")
+        if status != 101
+            || !string.contains(said, "\n\(cell.cause)")
+            || !string.contains(said, " at main.hirsel:\(cell.line):") {
+            wrong += 1
+            note(h, "\(cell.name) exited \(status): \(said)")
+        }
+        n += 1
+    }
+    if wrong != 0 {
+        fail("\(wrong) of \(n) failures left a bound wrong")
+    }
+    note(h, "\(mode) failed bounds: \(n)")
+}
