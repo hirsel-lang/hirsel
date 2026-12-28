@@ -432,6 +432,37 @@ fn edge_law_admit(
     length: u64,
     upgrade: bool,
 ) -> Result[EdgeRequestPolicy, u16] waits {
+    let (
+        take policy,
+        _,
+    ) = edge_law_forward(
+        binding,
+        routing,
+        clock,
+        protocol,
+        name,
+        method,
+        target,
+        length,
+        upgrade,
+        [],
+    )?
+    Ok(take policy)
+}
+
+/// Admits a request and returns the head that its Place receives.
+fn edge_law_forward(
+    binding: EdgeBinding,
+    routing: Option[FrontRouting],
+    clock: Clock,
+    protocol: u64,
+    name: String,
+    method: String,
+    target: String,
+    length: u64,
+    upgrade: bool,
+    extra: List[(String, String)],
+) -> Result[(EdgeRequestPolicy, Bytes), u16] waits {
     let peer = Addr(ip: V4(10, 0, 0, int.narrow(protocol)), port: 4321)
     if protocol == 1 {
         let mut raw = "\(method) \(target) HTTP/1.1\r\nHost: \(name)\r\nContent-Length: \(length)\r\n"
@@ -441,18 +472,27 @@ fn edge_law_admit(
                 "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
             )
         }
+        for (k, v) in extra {
+            string.push(mut raw, "\(k): \(v)\r\n")
+        }
         string.push(mut raw, "\r\n")
         let mut head = std.http1.head()
         assert(std.http1.request(string.as_bytes(raw), mut head) == Complete)
-        return edge_request_policy(binding, string.as_bytes(raw), head, peer, clock, routing)
+        let policy = edge_request_policy(binding, string.as_bytes(raw), head, peer, clock, routing)?
+        return edge_law_filtered(take policy, clone(string.as_bytes(raw)), head)
     }
-    let fields = [
+    let mut fields: List[
+        (String, String),
+    ] = [
         (":method", clone(method)),
         (":scheme", "https"),
         (":authority", clone(name)),
         (":path", clone(target)),
         ("content-length", "\(length)"),
     ]
+    for field in extra {
+        list.push(mut fields, clone(field))
+    }
     let parsed = if protocol == 2 {
         let mut block = result.unwrap(h2.hpack.fields(4096, 32))
         for (k, v) in fields {
@@ -466,7 +506,21 @@ fn edge_law_admit(
         }
         h3_build_http1_request(result.unwrap(h3.message.request(block)), length == 0)?
     }
-    front_mux_select_request(binding, peer, clock, routing, parsed)
+    let policy = front_mux_select_request(binding, peer, clock, routing, parsed)?
+    edge_law_filtered(take policy, clone(parsed.http1_head), parsed.fields)
+}
+
+fn edge_law_filtered(
+    take policy: EdgeRequestPolicy,
+    take raw: Bytes,
+    head: std.http1.Head,
+) -> Result[(EdgeRequestPolicy, Bytes), u16] {
+    let mut sent = take raw
+    let held = Some(take policy)
+    if front_filter_request_opt(mut sent, head, held, true) == HeadRefused {
+        return Error(400u16)
+    }
+    Ok((option.unwrap(take held), take sent))
 }
 
 fn edge_keyed_path_case(
@@ -507,6 +561,7 @@ fn edge_keyed_path_case(
     allow.methods = [clone(method)]
     allow.allow_query = false
     allow.body_max = Some(cap)
+    allow.trusted_peer = Some(EdgePeer(cidrs: ["10.0.0.0/8"], header: "x-files-ip"))
     allow.rate = Some(EdgeRate(requests: 1, window_ms: 1000, burst: 0, clients_max: 8))
     let mut deeper = edge_default_policy()
     deeper.prefix = Some("\(limited)/deep")
@@ -516,6 +571,7 @@ fn edge_keyed_path_case(
     closed.exposure = Private
     let mut late = edge_default_policy()
     late.prefix = Some("/late")
+    late.trusted_peer = Some(EdgePeer(cidrs: ["10.0.0.0/8"], header: "x-late-ip"))
     let mut early = clone(late)
     early.exposure = Private
     let before: List[
@@ -525,7 +581,9 @@ fn edge_keyed_path_case(
         edge_law_http_row(key, "private.test", [take early]),
         edge_law_http_row(key, "gone.test", edge_default_routes()),
     ]
-    let gateway = edge_law_http_row(entry, host_name, edge_default_routes())
+    let mut fallback = edge_default_policy()
+    fallback.trusted_peer = Some(EdgePeer(cidrs: ["10.0.0.0/8"], header: "x-site-ip"))
+    let gateway = edge_law_http_row(entry, host_name, [take fallback])
     let mut rows: List[
         EdgeFeedRow,
     ] = [
@@ -664,6 +722,57 @@ fn edge_keyed_path_case(
         )
         if let Error(_) = bare {
             return Error("a group without a public front inherited another group's policy")
+        }
+        // The Place learns the client from the Front alone, whichever policy names the header.
+        for (
+            name,
+            path,
+            upgrade,
+            trusted,
+        ) in [
+            (clone(host_name), "\(base)/", false, ["x-site-ip", "x-late-ip", "x-files-ip"]),
+            (clone(host_name), "\(base)/late", false, ["x-late-ip", "x-files-ip", "x-site-ip"]),
+            (
+                clone(host_name), "\(base)/manifest.json",
+                false,
+                ["x-files-ip", "x-site-ip", "x-late-ip"],
+            ),
+            (
+                clone(host_name), "\(base)/late/socket",
+                protocol == 1,
+                ["x-site-ip", "x-files-ip", "x-late-ip"],
+            ),
+            ("private.test", "/late", false, ["x-late-ip", "x-files-ip", "x-late-ip"]),
+            (clone(host_name), "/place/bare/", false, ["x-site-ip", "x-site-ip", "x-site-ip"]),
+        ] {
+            let mut extra: List[(String, String)] = [("x-kept", "yes")]
+            for i in 0u64 .. 3u64 {
+                if i == 0 || trusted[i] != trusted[0] {
+                    list.push(mut extra, (clone(trusted[i]), "203.0.113.9"))
+                }
+            }
+            let (
+                take policy,
+                sent,
+            ) = edge_law_forward(
+                current,
+                routing,
+                clock,
+                protocol,
+                name,
+                "GET",
+                path,
+                0,
+                upgrade,
+                extra,
+            )
+                ?=> |status| "H\(protocol) \(name)\(path) with a client address got \(status)"
+            if edge_law_has(sent, b"203.0.113.9") || !edge_law_has(sent, b"x-kept: yes") {
+                return Error("H\(protocol) \(name)\(path) passed on a client's own address header")
+            }
+            if policy.peer.ip != V4(203, 0, 113, 9) {
+                return Error("H\(protocol) \(name)\(path) lost the address its Front chose")
+            }
         }
         // A proxy keeps one connection for many hosts, so each request follows the table in force.
         for (

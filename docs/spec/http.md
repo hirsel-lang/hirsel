@@ -2280,7 +2280,9 @@ header. The Front accepts one literal IP in that header only from a listed
 transport peer. A missing header leaves the socket peer as the client.
 Repeated or malformed claims from a trusted peer receive 400. The Place
 receives the selected address separately from the request fields. The Front
-removes the configured identity header and common forwarded-address headers.
+removes common forwarded-address headers and every identity header that the
+dialed site or any site of the destination group configures, whichever path or
+key selected the Place.
 
 Rate admission is shared across transports for each group, path binding and
 client IP. The configured rate repays one request's debt per
