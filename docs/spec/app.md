@@ -580,6 +580,10 @@ and the old publication is never used. A waiting page whose login has ended, or 
 permission the new release changed, receives that answer at once, and the other pages
 keep waiting. A Hub withdrawal or a removed Place ends the site immediately.
 
+When an update of the App replaces its Hub, a page that the old Hub had not admitted
+yet waits for the new one, if the Place keeps its run. A page that the host gives up
+while the App or the Place changes receives HTTP 503 with `Retry-After`.
+
 After an upgrade of the birth its publication admits nobody and `places.endpoint`
 answers `Unavailable`.
 Call `places.expose` again to reopen the site. If the manager also holds End, this
