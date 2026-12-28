@@ -20,9 +20,8 @@ export HIRSEL_MAX_JOBS := 8
 prepare:
 	@umask 077
 	mkdir -p "$(BUILD)/src"
-	cp -R "$(SOURCE)"{hub,object,contract,driver,app.hirsel,hirsel.hdata} "$(BUILD)/src/"
+	cp -R "$(SOURCE)"{hub,object,contract,driver,app.hirsel,hirsel.hdata,hirsel.lock} "$(BUILD)/src/"
 	cd "$(BUILD)/src"
-	"$(HIRSEL)" lock . --offline
 	$(MAKE) -sf "$(SOURCE)Makefile" -j3 deploy driver
 
 deploy: recipes
