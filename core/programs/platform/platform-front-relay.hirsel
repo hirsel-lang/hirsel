@@ -26,7 +26,7 @@ type FrontRelay {
     // The epoch of each queue this connection claimed. Its handle is its index.
     queues: List[u64],
     renew_at: u64,
-    resume: Option[(u64, runner.Frame)],
+    resume: Option[(u64, Option[runner.Frame])],
 }
 
 type FrontSubscription {
@@ -53,6 +53,7 @@ type FrontStep =
     | ReceivedHello(Bytes)
     | AdmittedFront
     | InputFront(Bytes)
+    | RenewFront
     // The Place ended a view that was open.
     | LostView(FrontView, Bytes)
     | ExpiredFront
@@ -294,7 +295,9 @@ fn ask_hub(
             return Error(Denied("the Hub is not serving"))
         }
         if let Some((_, take frame)) = replace(mut flight.resume, None) {
-            return relay_input(mut h, mut flight, take frame, now, mut out)
+            if let Some(take frame) = frame {
+                return relay_input(mut h, mut flight, take frame, now, mut out)
+            }
         }
         flight.stage = AwaitingHub
         map.insert(mut h.front_consults, id, ())
@@ -351,10 +354,21 @@ fn consult_front(
         if export.entry.name == slot && runner.front_consult_entry(export.entry) {
             let ticket = next_call_ticket(mut h)
                 ?=> |_| Denied("the host has no launcher session for calls")
-            let payload = plan_bytes(runner.FrontConsult(
+            let installed = front_installed(h, flight.open)?
+            let held = match front_proof(flight.open) {
+                Some(proof) => Some(runner.front_held(proof)),
+                None => None,
+            }
+            let consult = runner.FrontConsult(
                 challenge: clone(challenge),
                 credential: clone(flight.credential),
-            ))
+                held: take held,
+                offers: runner.front_offers(installed),
+            )
+            let payload = plan_bytes(consult)
+            if list.len(payload) > 65536u64 {
+                return Error(Denied("the child's Front offerings exceed the consultation limit"))
+            }
             flight.stage = ConsultingFront(ticket)
             flight.open.issuer = clone(issuer)
             map.insert(mut h.front_relay_tickets, ticket, challenge.peer.connection)
@@ -406,15 +420,15 @@ fn admit_front(
         store.Caller(issuer: 1u8, subject: take subject)
     }
     let permitted = if option.is_some(flight.browser) {
-        []
+        runner.FrontIdentities([])
     } else {
-        front_installed(h, flight.open)?
+        runner.FrontEverything
     }
     let decision = runner.WireDecision(
         challenge: clone(flight.open.challenge),
-        instance: flight.open.scope.publication,
         caller: take caller,
         rights,
+        grant: runner.FrontOwnGrant,
         expires_ms: flight.open.challenge.deadline_ms,
         permitted: take permitted,
     )
@@ -441,7 +455,14 @@ fn relay_decided(
                     return Error(Denied("the wake would start another Place"))
                 }
                 started = true
-                list.push(mut out, WakeFront(id, decision.instance, clone(launch)))
+                list.push(
+                    mut out,
+                    WakeFront(
+                        id,
+                        runner.front_grant_instance(decision.challenge, decision.grant),
+                        clone(launch),
+                    ),
+                )
             } else {
                 list.push(mut out, clone(request))
             }
@@ -502,6 +523,7 @@ fn relay_advance(
     let prior_stage = replace(mut flight.stage, ClosingFront)
     clear_front_ticket(mut h, prior_stage)
     match (take prior_stage, take step) {
+        (AwaitingExpose, RenewFront) => return Error(Unknown),
         (AwaitingExpose, LostView(viewer, reply)) => {
             return Error(Denied(place_answer_failure(AwaitView(clone(viewer)), reply)))
         },
@@ -597,10 +619,19 @@ fn relay_advance(
                     now.wall_ms,
                     int.saturating_sub(decision.expires_ms, now.wall_ms) / 2u64,
                 )
-                return relay_input(mut h, mut flight, take frame, now, mut out)
+                if let Some(take frame) = frame {
+                    return relay_input(mut h, mut flight, take frame, now, mut out)
+                }
+                flight.stage = ServingFront
+                return Ok(())
             }
-            if option.is_some(flight.browser) && list.len(decision.permitted) != 0 {
-                return Error(Denied("asset admission cannot select guest operations"))
+            if option.is_some(flight.browser) {
+                match view decision.permitted {
+                    runner.FrontIdentities(ids) if list.len(ids) == 0u64 => {},
+                    runner.FrontEverything | runner.FrontIdentities(_) => {
+                        return Error(Denied("asset admission cannot select guest operations"))
+                    },
+                }
             }
             let orders = front_decide(mut h, mut flight.open, source, slot, decision, now)?
             relay_decided(h, id, mut flight, decision, orders, now, mut out)?
@@ -642,6 +673,15 @@ fn relay_advance(
             front_dispatch_cached(mut h, flight.open, None, now.wall_ms)?
             deliver_front(mut h, mut flight, take request, AwaitSlots, now, mut out)?
         },
+        (ServingFront, RenewFront) => {
+            let deadline = int.checked_add(now.wall_ms, h.policy.admission_ms)
+                ?=> |_| Denied("the renewal deadline does not fit the clock")
+            let ByHub(_) = flight.open.admission else {
+                return Error(Denied("only a Hub admission renews a live session"))
+            }
+            flight.resume = Some((deadline, None))
+            ask_hub(mut h, id, mut flight, now, mut out)?
+        },
         (WaitingFront(expected, take held), ConsultedFront(source, ticket, reply)) => {
             if ticket != expected || !launcher.same_child(source, front_holder(flight.open)) {
                 return Error(Denied("the answer came from another run of the Place"))
@@ -677,7 +717,7 @@ fn relay_advance(
                     flight.renew_at = now.wall_ms + (deadline - now.wall_ms) / 2u64
                     return relay_input(mut h, mut flight, take frame, now, mut out)
                 }
-                flight.resume = Some((deadline, take frame))
+                flight.resume = Some((deadline, Some(take frame)))
                 return ask_hub(mut h, id, mut flight, now, mut out)
             } else {
                 relay_input(mut h, mut flight, take frame, now, mut out)?
@@ -707,6 +747,7 @@ fn relay_advance(
                 | platform.ReceivedHello(..)
                 | platform.AdmittedFront
                 | platform.InputFront(..)
+                | platform.RenewFront
                 | platform.LostView(..)
                 | platform.ExpiredFront
         ) => return Error(Denied("the launcher's event does not fit the opening's stage")),
@@ -785,7 +826,19 @@ fn front_due_live(h: Host, id: u64, at: u64) -> bool {
     if let ClosingFront = view flight.stage {
         return false
     }
-    front_expiry(flight.open) == at
+    front_expiry(flight.open) == at || front_renew_live(flight, at)
+}
+
+fn front_renew_live(flight: FrontRelay, at: u64) -> bool {
+    if flight.renew_at >= front_expiry(flight.open) {
+        return false
+    }
+    if let ServingFront = view flight.stage {
+        if let ByHub(_) = view flight.open.admission {
+            return flight.renew_at == at
+        }
+    }
+    false
 }
 
 // The pump must not wake for a released or renewed session's old deadline.
@@ -808,6 +861,9 @@ fn front_due_compact(mut h: Host) {
             continue
         }
         heap.push(mut due, (front_expiry(flight.open), id))
+        if front_renew_live(flight, flight.renew_at) {
+            heap.push(mut due, (flight.renew_at, id))
+        }
     }
     h.front_due = take due
 }
@@ -1046,6 +1102,9 @@ fn relay_step(
         if deadline != next {
             heap.push(mut h.front_due, (next, id))
         }
+        if front_renew_live(flight, flight.renew_at) {
+            heap.push(mut h.front_due, (flight.renew_at, id))
+        }
         deadline != next
     }
     map.insert(mut h.front_relays, id, take flight)
@@ -1130,6 +1189,9 @@ fn refresh_front_ceilings(mut h: Host) -> Result[(), Refused] waits {
         if let Some(mut flight) = map.remove(mut h.front_relays, id) {
             flight.open.drain_until = until
             heap.push(mut h.front_due, (front_expiry(flight.open), id))
+            if front_renew_live(flight, flight.renew_at) {
+                heap.push(mut h.front_due, (flight.renew_at, id))
+            }
             map.insert(mut h.front_relays, id, take flight)
         }
     }
@@ -1154,7 +1216,11 @@ fn drive_front_wakes(mut h: Host, mut out: List[launcher.Request]) waits {
         }
         let _ = heap.pop(mut h.front_due)
         if front_due_live(h, id, at) {
-            list.push(mut due, (id, ExpiredFront))
+            let step = match map.get(h.front_relays, id) {
+                Some(flight) if front_renew_live(flight, at) => RenewFront,
+                Some(_) | None => ExpiredFront,
+            }
+            list.push(mut due, (id, take step))
         }
     }
     for (id, _) in h.front_openings {
@@ -1381,21 +1447,45 @@ fn front_selection(
     h: Host,
     open: FrontOpen,
     decision: runner.WireDecision,
-) -> Result[runner.WireDecision, Refused] waits {
+) -> Result[runner.WireProof, Refused] waits {
     let installed = front_installed(h, open)?
-    if list.len(decision.permitted) > list.len(installed)
-        || list.len(plan_bytes(decision)) > 65536u64 {
+    if list.len(plan_bytes(decision)) > 65536u64 {
         return Error(Denied("operation selection exceeds release or exchange limit"))
     }
-    let mut selected = clone(decision)
-    selected.permitted = list.new()
-    for i in 0u64 .. list.len(decision.permitted) {
-        let item = view decision.permitted[i]
-        for j in 0u64 .. i {
-            if item.identity == decision.permitted[j].identity {
-                return Error(Denied("duplicate operation identity"))
+    let mut offered: List[runner.FrontExport] = list.new()
+    match view decision.permitted {
+        runner.FrontEverything => {
+            offered = clone(installed)
+        },
+        runner.FrontIdentities(ids) => {
+            if list.len(ids) > list.len(installed) {
+                return Error(Denied("the Hub selected more operations than the child offered"))
             }
-        }
+            for i in 0u64 .. list.len(ids) {
+                let identity = view ids[i]
+                for j in 0u64 .. i {
+                    if identity == ids[j] {
+                        return Error(Denied("duplicate operation identity"))
+                    }
+                }
+                let mut found: Option[runner.FrontExport] = None
+                for export in installed {
+                    if export.identity == identity {
+                        if option.is_some(found) {
+                            return Error(Denied("the child offered a duplicate operation identity"))
+                        }
+                        found = Some(clone(export))
+                    }
+                }
+                let Some(take export) = found else {
+                    return Error(Denied("the Hub selected an identity the child did not offer"))
+                }
+                list.push(mut offered, take export)
+            }
+        },
+    }
+    let mut selected: List[runner.FrontExport] = list.new()
+    for item in offered {
         if item.kind != Query && (item.kind != Transact || decision.rights == Subscribe) {
             continue
         }
@@ -1404,24 +1494,12 @@ fn front_selection(
                 continue
             }
         }
-        let mut found = false
-        for export in installed {
-            if export.identity == item.identity {
-                if found || export != item {
-                    found = false
-                    break
-                }
-                found = true
-            }
-        }
-        if found {
-            list.push(mut selected.permitted, clone(item))
-        }
+        list.push(mut selected, clone(item))
     }
-    Ok(take selected)
+    Ok(runner.wire_proof(decision, take selected))
 }
 
-fn front_slots(proof: runner.WireDecision, wants: List[runner.Want]) -> List[Option[u64]] {
+fn front_slots(proof: runner.WireProof, wants: List[runner.Want]) -> List[Option[u64]] {
     let mut slots: List[Option[u64]] = list.with_capacity(list.len(wants))
     for want in wants {
         let mut held: Option[u64] = None
@@ -1521,19 +1599,14 @@ fn front_placed(
     front_placed_checked(mut open, answer)
 }
 
-fn front_has_slot(
-    open: FrontOpen,
-    proof: runner.WireDecision,
-    slot: u32,
-    kind: runner.Kind,
-) -> bool {
+fn front_has_slot(open: FrontOpen, proof: runner.WireProof, slot: u32, kind: runner.Kind) -> bool {
     let Some(item) = front_managed_export(open, slot) else {
         return false
     }
     item.kind == kind && list.contains(proof.permitted, item)
 }
 
-fn front_selected_input(open: FrontOpen, proof: runner.WireDecision, frame: runner.Frame) -> bool {
+fn front_selected_input(open: FrontOpen, proof: runner.WireProof, frame: runner.Frame) -> bool {
     if open.admission == ChildManaged {
         return true
     }

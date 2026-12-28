@@ -538,15 +538,21 @@ explicit choices.
 * `ByHub(name)` opts into a decision from the manager's `runner.place_entry`
   with the surface's name. List the entry in the startup plan's `calls` with
   `runner.triggers.place_entry` and supply the `call` mint in `StartupLive`.
-  The handler receives `G`, a `store.Reader` and `store.Snapshot` for the
-  manager's Store, the stamped `places.PlaceKey` and `take runner.FrontConsult`.
-  It can read the manager's rows at the post-mint permission check. Return
-  an error if a read fails.
-  Each `runner.FrontConsult` must receive a `runner.WireDecision` whose
-  instance and rights match a live `places.grant` for that publication.
+  Each `runner.FrontConsult` carries the installed child's offered identities
+  and kinds for the challenged release. Its `held` field is empty on the first
+  question and carries the host's earlier caller, rights, grant and chosen
+  identities after wake or on renewal. The handler returns a
+  `runner.WireDecision` with `FrontEverything` or `FrontIdentities` containing
+  identities from that list. A decision may use `FrontOwnGrant` for the
+  publication's own grant or `FrontNamedGrant` for a live grant issued by the
+  manager. The host resolves the choice against its installed rows and refuses
+  an identity the child did not offer. Its proof keeps those full rows, while
+  `rights` still narrows query and transaction use.
   The host asks again after wake with the same credential, and during use
-  with `credential: None`. A missing entry, a refusal or a stale decision
-  closes the connection. The host never falls back to declared access.
+  with `credential: None`. A renewal cannot add an entry that its earlier
+  proof did not allow. A missing entry, a refusal, an unknown identity or a
+  stale decision closes the connection. The host never falls back to declared
+  access.
 
 The optional `runner.on_front_policy` handles grant ends. By default an end
 completes when the host has recorded every physical close. With a handler
@@ -584,10 +590,6 @@ and the old publication is never used. A waiting page whose login has ended, or 
 permission the new release changed, receives that answer at once, and the other pages
 keep waiting. A Hub withdrawal or a removed Place ends the site immediately.
 
-When an update of the App replaces its Hub, a page that the old Hub had not admitted
-yet waits for the new one, if the Place keeps its run. A page that the host gives up
-while the App or the Place changes receives HTTP 503 with `Retry-After`.
-
 After an upgrade of the birth its publication admits nobody and `places.endpoint`
 answers `Unavailable`.
 Call `places.expose` again to reopen the site. If the manager also holds End, this
@@ -607,12 +609,7 @@ For either admission mode the author chooses the Wire permission.
 no saved positions. The relay executes `runner.transact_unrecovered` entries
 and reports missing history for a queue it cannot resume. A subscription
 reads its view once and gets no later rows.
-A WireOnly surface cannot serve browser assets. A bodyless GET of
-`manifest.json` below the Wire path goes through the same admission as
-a connection to that path. The Hub sees the Wire path and the same
-`DirectWire` audience, Origin and credential. Its decision applies only
-to that read. The running Place describes the entries the decision allows.
-The subsequent upgrade needs its own decision.
+A WireOnly surface cannot serve browser assets.
 
 For a bound BrowserAssets surface, the installation owner uses a
 key-authenticated operator connection and a live session with consent

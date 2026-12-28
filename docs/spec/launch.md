@@ -285,6 +285,19 @@ type ReleaseIdentity: codec + send { revision: Bytes, n_place: u64, exported: Li
 type ReleaseManifest: codec + send { describe: Describe, release: Bytes, grants: List[String], root_limit: u64, recipe: Bytes }
 ```
 
+A `ByHub` Front entry receives `runner.FrontConsult` with the challenge,
+credential, optional host-held decision and the installed child's `FrontOffer`
+rows. Each offer contains its operation identity and kind. The Hub answers with
+`runner.WireDecision` and its `permitted` choice is `FrontEverything` or
+`FrontIdentities` with a list of offered identities. Its `grant` is either
+`FrontOwnGrant` for the publication's own grant or `FrontNamedGrant` for a
+manager-issued live grant. The host resolves the choice against the installed
+`FrontExport` rows and refuses an identity that is absent. It keeps the resolved
+rows in the host proof. A renewal is checked against the earlier proof, so
+`FrontEverything` cannot widen an existing session. Listening sessions renew
+on the host timer before expiry and stop when the Hub refuses or misses the
+renewal.
+
 `revision` is the launch's entry revision, empty when it is unavailable. A `Describe`'s
 **identity digest** is SHA-256 over `u8 18 ‖ "hirsel.identity.v1" ‖` the value codec's bytes of
 `ReleaseIdentity { revision, n_place, exported, bindings }` followed by the
