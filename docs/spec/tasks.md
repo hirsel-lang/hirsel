@@ -47,10 +47,10 @@ type Ask: cross { n: u64, reply: Client[u64] }
 type Req: cross = Read(u64, String, Client[String]) | Stats(Client[u64])
 ```
 ```hirsel
-type Fan: cross = Out(Sender[u64]) | Done               // refused: OWN-4, Sender is not cross
+type Fan: cross = Out(Sender[u64]) | Done               // refused: CONC-2, Sender is not cross
 ```
 ```hirsel
-type Hello: cross { back: Inbox[u64] }                 // refused: OWN-4, Inbox is not cross
+type Hello: cross { back: Inbox[u64] }                 // refused: CONC-2, Inbox is not cross
 ```
 ```hirsel
 type Node: shareable { label: String }
@@ -614,7 +614,7 @@ fn run() -> Result[u64, Wire] waits {
   loop {
     match flow.next(mut f, s) {
       Item(key: _, from: _, x: x) => { sum += x },
-      Dropped(key: _, from: _) | End | Stalled => break,
+      Dropped(from: _, at: _) | End | Stalled => break,
     }
   }
   match flow.finish(take f) { Ok(()) | Error(_) => () }

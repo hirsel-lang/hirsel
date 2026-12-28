@@ -549,11 +549,11 @@ fn other(c: bool) -> u64 { let o = if c { None } else { Some(1u64) }; option.unw
 ```
 ```hirsel
 fn pick(c: bool) -> u64 { let o = if c { None } else { None }; 0 }
-                                                          // refused: LANG-11, at the first None: T is open
+                                                          // refused: LANG-12, at the first None: T is open
 ```
 ```hirsel
 fn pick(c: bool) -> Option[u64] { let o = None; if c { o } else { Some(1u64) } }
-                                                          // refused: LANG-11, at o: no later statement fixes T
+                                                          // refused: LANG-12, at o: no later statement fixes T
 ```
 ```hirsel
 type N = Num(i64)
@@ -725,13 +725,15 @@ fn sized(bytes n: u64) -> u64 { n }
 fn f() -> u64 { let h: fn(u64) -> u64 = sized; h(7) }     // refused: LANG-13, at sized: bytes differs
 ```
 ```hirsel
-fn run(take f: own[shareable] fn() -> u64) -> u64 { f() }   // refused: LANG-5, at shareable
+fn run(take f: own[shareable] fn() -> u64) -> u64 { f() }   // refused: LANG-13, at shareable
 ```
 ```hirsel
-fn apply(f: fn(u64) -> scoped fn(u64) -> u64, a: u64) -> u64 { let g = f(a); g(1) } // refused: OWN-20, the result names no anchor
+fn apply(f: fn(u64) -> scoped fn(u64) -> u64, a: u64) -> u64 { let g = f(a); g(1) }
+                                                          // refused: OWN-20, the result names no anchor
 ```
 ```hirsel
-fn keep(take s: String) -> fn() -> u64 { fn() -> u64 { string.byte_len(s) } } // refused: LANG-14, captures s
+fn keep(take s: String) -> fn() -> u64 { fn() -> u64 { string.byte_len(s) } }
+                                                          // refused: LANG-13, captures s
 ```
 ```hirsel
 type T { name: String }
@@ -1013,7 +1015,7 @@ fn read_some(mut input: Option[HostFile], mut buf: Bytes) -> Result[u64, IoError
 }
 ```
 ```hirsel
-fn whole(mut s: String) { match s { mut t => {} } }      // refused: OWN-15, a mut binding is a payload
+fn whole(mut s: String) { match s { mut t => {} } }      // refused: LANG-17, a mut binding is a payload
 ```
 ```hirsel
 fn unpack(take o: Option[String]) { let Some(mut s) = o else { return } }  // refused: LANG-17, `o` isn't taken
@@ -1508,7 +1510,7 @@ fn bits(x: u8) -> u8 { x & ~8 }
 fn f(a: bool, b: bool) -> bool { a + b }                  // refused: LANG-21, + on bool
 ```
 ```hirsel
-fn f(x: u8, y: u16) -> u16 { x + y }                      // refused: LANG-11, mixed widths
+fn f(x: u8, y: u16) -> u16 { x + y }                      // refused: LANG-21, mixed widths
 ```
 ```hirsel
 fn first(s: String) -> u8 { s[0] }          // refused: LANG-21, use string.as_bytes or string.next_scalar
