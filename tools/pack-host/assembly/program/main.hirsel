@@ -143,7 +143,7 @@ fn receive(
     ctx: Context,
     mut a: Admissions,
     mut uploads: Transfers,
-    input: Stdin,
+    read: scoped fn(mut Bytes, Until) -> Result[u64, stdin.StdinError] waits,
     output: Stdout,
     take raw: Bytes,
     count: u64,
@@ -153,7 +153,7 @@ fn receive(
     while list.len(raw) < count {
         let mut part: Bytes = list.with_capacity(order.min(65536u64, count - list.len(raw)))
         let until = expire(ctx, mut a, mut uploads, output)?
-        match stdin.read(input, mut part, until) {
+        match read(mut part, until) {
             Error(TimedOut) => continue,
             Error(Aborted | Other(..) | NoSpace) | Ok(0) => return Error(Exit(status: 65)),
             Ok(_) => list.append(mut raw, part),
@@ -162,26 +162,53 @@ fn receive(
     Ok(take raw)
 }
 
+// Keep verification work across the steps of a deploy. A Place launch from an installed
+// template uses the image directly and doesn't need any of this worker's caches.
+const KEEP_SEEN_NS: u64 = 5000000000
+
 fn next_request(
     ctx: Context,
     mut a: Admissions,
     mut seen: Seen,
     mut uploads: Transfers,
-    input: Stdin,
+    read: scoped fn(mut Bytes, Until) -> Result[u64, stdin.StdinError] waits,
     output: Stdout,
+    take start: Bytes,
 ) -> Result[platform.launcher.Request, Exit] waits {
-    let start = save_until_input(ctx, mut seen, input)
-    let head = receive(ctx, mut a, mut uploads, input, output, take start, 4)?
+    let mut start = take start
+    // Time only the wait for the first byte. On timeout the same stream stays open, so a
+    // request queued while dropping the cache is the next one read by receive.
+    if list.is_empty(start)
+        && !seen.asleep
+        && map.len(a.workers) == 0
+        && map.len(uploads.rows) == 0 {
+        let due = int.saturating_add(host.mono_ns(ctx.clock), KEEP_SEEN_NS)
+        match read(mut start, At(ctx.clock, due)) {
+            Error(TimedOut) => {
+                seen = nothing_seen()
+                seen.asleep = true
+            },
+            Error(Aborted | Other(..) | NoSpace) | Ok(0) => return Error(Exit(status: 65)),
+            Ok(_) => (),
+        }
+    }
+    let head = receive(ctx, mut a, mut uploads, read, output, take start, 4)?
     let mut at = 0u64
     let size: u64 = int.widen(std.codec.take_u32(head, mut at) ?=> |_| Exit(status: 65))
     if size > platform.launcher.SESSION_MAX {
         return Error(Exit(status: 65))
     }
-    let body = receive(ctx, mut a, mut uploads, input, output, [], size)?
+    let body = receive(ctx, mut a, mut uploads, read, output, [], size)?
     let codec: std.codec.Codec[platform.launcher.Request] = std.codec.of()
     let request = platform.launcher.decode_session(codec, body) ?=> |_| Exit(status: 65)
     if !allowed(request) {
         return Error(Exit(status: 65))
+    }
+    // Periodic collection doesn't need to read the saved bodies back.
+    if seen.asleep {
+        if let Admit(..) | Start(_) = view request {
+            seen = recalled_seen(ctx)
+        }
     }
     Ok(take request)
 }
@@ -427,6 +454,7 @@ const CHECKED_BYTES: u64 = 67108864
 
 // What this worker verified, so that the steps of one deploy do not verify a recipe again.
 type Seen {
+    asleep: bool,
     bodies: admission.publication.CheckedBodies,
     // The release of the running deploy, until something compiles: the compiler needs the memory.
     held: Option[packed.admit_serving.Release],
@@ -469,6 +497,7 @@ fn saved_link(before: Hash, record: Bytes) -> Hash {
 
 fn nothing_seen() -> Seen {
     Seen(
+        asleep: false,
         bodies: admission.publication.checked_bodies_within(CHECKED_BYTES),
         held: None,
         served: map.new(),
@@ -558,7 +587,16 @@ fn serve(ctx: Context, input: Stdin, output: Stdout) -> Result[(), Exit] waits {
     let mut s = session()
     let mut seen = recalled_seen(ctx)
     let mut uploads = Transfers(rows: map.new())
-    while let Ok(take request) = next_request(ctx, mut a, mut seen, mut uploads, input, output) {
+    let read = scoped fn(mut buf: Bytes, until: Until) -> Result[u64, stdin.StdinError] waits {
+        stdin.read(input, mut buf, until)
+    }
+    loop {
+        let start = save_until_input(ctx, mut seen, input)
+        let Ok(
+            take request,
+        ) = next_request(ctx, mut a, mut seen, mut uploads, read, output, take start) else {
+            break
+        }
         for event in perform(
             ctx,
             mut s,
