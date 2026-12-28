@@ -176,6 +176,19 @@ The bounds are:
   `via` or not: each actual field must hold nothing (OWN-2), including after substituting
   type arguments, and a `via` type whose field holds anything is refused at that field. So
   decoding never builds authority, and a body may rely on `inert` for `T: codec`.
+- `readable` and `buildable` independently admit structural borrowing and
+  construction ([LANG-12](language.md#lang-12-generics)). Each implies `inert`.
+  Inference requires public transparent data with the same grant for every
+  field, variant payload and collection element. A private type, a resource,
+  a capability or a `Secret` cannot be reached this way. Neither a description
+  nor a codec supplies either grant. A public opaque type must declare each
+  grant explicitly and publish a representation with
+  `via R(to: expose, from: admit)`. The hooks must be non-generic so that
+  the owner publishes a closed representation. The ordinary projection and validation signatures of
+  [SEM-10](semantics.md#sem-10-codecs) apply. The representation must itself
+  admit the requested operation. The projection lends the representation and
+  construction always calls the owner's validator. Structural grants can use
+  these hooks without declaring a codec.
 - `inert`: exactly the types whose holds set (OWN-2) is empty: no resource, capability,
   scoped value, region reference, opaque owner or raw handle at any depth. It is computed from the
   summary, like `plain`, and independent of it: `List[u64]` is inert and not plain, and a
@@ -1442,6 +1455,14 @@ after a failure ([FAIL-7](failure.md#fail-7-one-owner-per-survivor)).
 | T1.8 | `build_in`, `build_stream_in` | width check, then `chg(n)` (commit), then the writer runs once | `Error(Overflow())` or failure `Capacity` before the writer runs; the writer's `Error` | nothing allocated before commit; after it the `n` bytes stay charged until close and nothing is published |
 | T1.9 | `finish_trim(take b)` | region value L; `ref(round8(n) − round8(used))` at the allocation's record | cannot fail | |
 | T1.10 | `seq.index_in(r, s)` | `chg` (commit), then the table | failure `Capacity` | nothing allocated; the source unchanged; prop |
+| T1.11 | ordered structural construction | typed locals in declaration order, then one T1.1 constructor or owner conversion | evaluation stops or validation fails | cleanup drops each initialized local still owned by the scope exactly once |
+| T1.12 | keyed structural construction | one `Option` per field of the chosen case, then T1.11 on completion | duplicate leaves the slot untouched, missing field or validation error gives `None` | each filled slot or moved temporary has one owner until moved or dropped |
+
+No result exists before completion. Slot payloads, occupancy tags, temporaries
+and cleanup flags count toward ordinary frame storage. The usual stack limits,
+`noalloc`, `bound` and budget rules apply to every expression and owner call.
+A return, `?` or failure including `Capacity` runs the existing scope cleanup.
+Empty slots have no payload to drop.
 
 **T2 Bindings and views**
 

@@ -665,6 +665,62 @@ type Swap[A, B] { kids: List[Swap[B, A]] }               // two instances: Swap[
 type Nest[T] = Leaf(T) | Deeper(List[Nest[(T, T)]])      // refused: LANG-12, at Deeper's payload: Nest[(T, T)] grows
 ```
 
+#### Structural iteration
+
+A generic function can inspect a type parameter with the `readable` bound and
+construct it with `buildable` ([OWN-4](ownership.md#own-4-bounds)). The following
+forms use ordinary `for` syntax. The binder names a token only in that body.
+A token cannot be passed, stored, returned or captured. The checker validates
+the body with a fresh member type under the declared structural bounds, even
+when no call requests an instance. A closed instance uses direct projections,
+calls, patterns and constructors. A recursive call shares the instance already
+requested for its type arguments.
+
+```hirsel
+fn visit[F: readable](a: F, b: F) {}
+fn compare[T: readable](before: T, after: T) {
+    for f in structure.fields::[T]() {
+        visit::[f.Type](f.get(before), f.get(after))
+    }
+}
+```
+
+* `structure.fields::[T]()` visits a record or tuple in declaration order.
+  Either bound admits metadata. `f.index` is a zero-based `u32`, `f.name` the
+  declared name or the empty string for a positional member, `f.wire` the wire
+  name or `f.name`, and `f.has_default` says whether the declaration supplies
+  a default. Only `readable` admits `f.get(x)`. Each named subject must have type
+  `T`. Every projection in the iteration borrows the same member type `f.Type`
+  under the ordinary view rules. A projection grants no mutation.
+* `structure.cases::[T](x)` visits the active variant. Its token `v` has
+  `name`, `wire` and `index`, and `for f in v.fields() { ... }` visits its
+  payload. `structure.pair::[T](x, y, { ... })` takes the block argument on
+  different tags. Equal tags enter the body once, with projections aligned
+  on the two inspected subjects. Each subject's tag is inspected once.
+  `Option` has cases `None`, `Some` and `Result` has `Ok`, `Error`, in that
+  order. A product has one unnamed case at index zero. An opaque grant exposes
+  one unnamed case with `v.is_opaque` true and one positional representation
+  field. All other cases have `v.is_opaque` false.
+* `structure.scalar::[T, S]()` visits exactly when `T` is the specified integer,
+  float, `bool`, `char` or `String` type `S`. The token borrows `s.get(x)` as
+  `S` under `readable` and yields `s.make(value)` of type `T` from an `S` under
+  `buildable`. `structure.items::[T](xs)` borrows a list or fixed array in a
+  counted loop with `item.Type` and `item.value`. The array length never
+  multiplies the specialized body. Collection alignment belongs to the caller.
+* `structure.ordered::[T](tag)` and `structure.slots::[T](tag)` select one
+  case by zero-based index. An unknown index or inapplicable shape executes
+  no body. In the ordered form `s.make(expr)` evaluates `expr` once per field
+  in declaration order with `s.Type` and the field metadata in scope.
+  In the keyed form the caller may visit `s.fields()` repeatedly, compare
+  keys or indices, and call `f.put(expr)` on the selected field. A full slot
+  reports `f.filled`. Two unconditional puts in the same block are refused.
+  A dynamic duplicate returns `false` before evaluating its operand. A
+  successful put returns `true`. The caller supplies defaults
+  by filling the remaining slots. `s.finish()` consumes the slots. Both
+  `finish` and ordered `make` yield `Option[T]`. Missing fields or a refused
+  owner conversion give `None`. See [T1](ownership.md#own-26-the-transition-table)
+  for cleanup.
+
 ### LANG-13: Callables
 
 A callable type has one of three kinds, written in the type:

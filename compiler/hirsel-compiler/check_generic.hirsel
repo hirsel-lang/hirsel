@@ -11,7 +11,7 @@ const MOST_INSTANCES: u64 = 65536
 const RECURSIVE_CHANGES: u64 = 12
 
 const BOUNDS: String =
-    " packed streamable noalloc_drop plain key codec send cross shareable inert ordered integer float byte_array "
+    " packed streamable noalloc_drop plain key codec send cross shareable inert readable buildable ordered integer float byte_array "
 
 /// A generic function or type used at the type arguments `Instances.args[start ..
 /// start + len]`: its copy `index`, or NONE until the copy is made. `at` is a token of
@@ -340,7 +340,11 @@ fn requested(c: Ctx) -> bool {
 }
 
 // Copy every requested instance into `m`.
-fn instantiate(mut m: source.syntax.Module, mut g: Instances) -> Result[(), Refusal] {
+fn instantiate(
+    mut m: source.syntax.Module,
+    mut g: Instances,
+    tys: List[types.TypeRow],
+) -> Result[(), Refusal] {
     let n = list.len(g.rows)
     ir.push(mut g.batches, ir.narrow(n))
     for i in g.materialized .. n {
@@ -358,7 +362,14 @@ fn instantiate(mut m: source.syntax.Module, mut g: Instances) -> Result[(), Refu
         }
         let t: u64 = int.widen(x.template)
         let k = if x.kind == GENERIC_FUNCTION {
-            source.syntax.copy_function(mut m, t)
+            let index = source.syntax.copy_function(mut m, t)
+            if let Some(body) = ir.map_get(m.templates, x.template) {
+                let start: u64 = int.widen(x.start)
+                let args = ir.dup(ir.slice_list(g.args, start, start + int.widen(x.len)))
+                let expanded = expand_structure(mut m, t, body, tys, args)?
+                m.functions[int.widen(index)].body = expanded
+            }
+            index
         } else if x.kind == GENERIC_RECORD {
             source.syntax.copy_record(mut m, t)
         } else {
@@ -986,6 +997,9 @@ fn scoped_argument(m: source.syntax.Module, at: u32) -> Refusal {
 fn has_bound(m: source.syntax.Module, mut c: Ctx, t: u32, b: String, mut seen: List[u32]) -> bool {
     if c.item.collecting {
         ir.push(mut c.item.outside, decl_node(READ_TYPE, t))
+    }
+    if b == "readable" || b == "buildable" {
+        return structural_access(m, mut c, t, b, mut seen)
     }
     let mut cycled = false
     has_bound_rec(m, mut c, t, b, bound_bit(b), mut seen, mut cycled)
@@ -2786,4 +2800,433 @@ fn template_expr(
     }
     ir.truncate(mut locals, mark)
     Ok(())
+}
+
+// Structural bounds follow public declarations. Open bodies use fresh member formals.
+// An instance starts from the original body so every closed member uses its own type.
+fn data_scalar(t: u32) -> bool {
+    types.is_integer(t)
+        || types.is_float(t)
+        || t == types.BOOL
+        || t == types.CHAR
+        || t == types.STRING
+}
+
+fn structural_access(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    t: u32,
+    grant: String,
+    mut seen: List[u32],
+) -> bool {
+    if let types.Formal(index: i, bounds: extra) = c.tys[int.widen(t)] {
+        return formal_bound(m, i, extra, grant)
+    }
+    if list.is_empty(seen) {
+        let mut path: List[u32] = []
+        if !has_bound(m, mut c, t, "inert", mut path) {
+            return false
+        }
+    }
+    for k in seen {
+        if k == t {
+            return true
+        }
+    }
+    ir.push(mut seen, t)
+    let mut groups: List[source.syntax.Range] = []
+    let mut wire: Option[(u32, source.syntax.CodecVia)] = None
+    let row = c.tys[int.widen(t)]
+    if let types.RecordOf(r) = row {
+        let d = m.records[int.widen(r)]
+        if d.visibility != source.syntax.PUBLIC
+            || d.is_resource
+            || d.is_scoped
+            || d.compact != NONE {
+            return false
+        }
+        if d.sealed {
+            let Some(v) = d.via else {
+                return false
+            }
+            if !declares(m, d.bounds, grant) {
+                return false
+            }
+            wire = Some((d.unit, v))
+        } else {
+            ir.push(mut groups, d.fields)
+        }
+    } else if let types.SumOf(s) = row {
+        let d = m.sums[int.widen(s)]
+        if d.visibility != source.syntax.PUBLIC || d.is_scoped || d.compact != NONE {
+            return false
+        }
+        if d.sealed {
+            let Some(v) = d.via else {
+                return false
+            }
+            if !declares(m, d.bounds, grant) {
+                return false
+            }
+            wire = Some((d.unit, v))
+        } else {
+            for j in low(d.variants) .. high(d.variants) {
+                ir.push(mut groups, m.variants[j].fields)
+            }
+        }
+    } else if let types.TupleOf(..) = row {
+        for x in types.items(c.tys, t) {
+            if !structural_access(m, mut c, x, grant, mut seen) {
+                return false
+            }
+        }
+    } else if let types.InlineOf(element: item, ..)
+        | types.BoxOf(item)
+        | types.ListOf(item)
+        | types.OptionOf(item) = row {
+        return structural_access(m, mut c, item, grant, mut seen)
+    } else if let types.MapOf(k: k, v: v) | types.ResultOf(ok: k, err: v) = row {
+        return structural_access(m, mut c, k, grant, mut seen)
+            && structural_access(m, mut c, v, grant, mut seen)
+    } else {
+        return t == types.UNIT || data_scalar(t) || row == types.FrozenBuffer
+    }
+    if let Some((u, v)) = wire {
+        let Some(f) = function_in(m, u, v.to) else {
+            return false
+        }
+        let Some(g) = function_in(m, u, v.from) else {
+            return false
+        }
+        if m.functions[int.widen(f)].generics.len != 0
+            || m.functions[int.widen(g)].generics.len != 0 {
+            return false
+        }
+        if int.widen::[u32, u64](f) >= list.len(c.signatures) {
+            return false
+        }
+        let repr = c.signatures[int.widen(f)].result
+        return repr != types.NO_TYPE && structural_access(m, mut c, repr, grant, mut seen)
+    }
+    for fs in groups {
+        for j in low(fs) .. high(fs) {
+            if !structural_access(m, mut c, c.field_ty[j], grant, mut seen) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn member_type(m: source.syntax.Module, mut c: Ctx, part: source.syntax.MemberType) -> u32 {
+    match part {
+        AbstractMember(
+            i,
+        ) => intern(mut c, types.Formal(index: i, bounds: source.syntax.Range(start: 0, len: 0))),
+        AbstractList(i) => {
+            let item = member_type(m, mut c, AbstractMember(i))
+            list_of(mut c, item)
+        },
+        SequenceItem(root) => {
+            let ty = option.unwrap(type_parameter(m, c, root))
+            let types.ListOf(item) | types.InlineOf(element: item, ..) = c.tys[int.widen(ty)] else {
+                fail("missing sequence element")
+            }
+            traced_type(mut c, item)
+        },
+        DeclaredMember(i) => traced_type(mut c, c.field_ty[int.widen(i)]),
+        TupleMember(root: root, index: i) => {
+            let ty = option.unwrap(type_parameter(m, c, root))
+            let items = types.items(c.tys, ty)
+            traced_type(mut c, items[int.widen(i)])
+        },
+        SumMember(root: root, tag: tag) => {
+            let ty = option.unwrap(type_parameter(m, c, root))
+            let t = if let types.OptionOf(item) = c.tys[int.widen(ty)] {
+                item
+            } else if let types.ResultOf(ok: a, err: b) = c.tys[int.widen(ty)] {
+                if tag == 0 {
+                    a
+                } else {
+                    b
+                }
+            } else {
+                fail("missing sum payload")
+            }
+            traced_type(mut c, t)
+        },
+        ConcreteMember(t) => traced_type(mut c, t),
+        RepresentedMember(i) => {
+            trace_callee(mut c, int.widen(i))
+            c.signatures[int.widen(i)].result
+        },
+    }
+}
+
+fn structural_constructor(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    e: source.syntax.ExprId,
+    n: u32,
+    root: u32,
+    tag: u32,
+    args: source.syntax.Range,
+) -> Result[u32, Refusal] {
+    let Some(t) = type_parameter(m, c, root) else {
+        return Error(refuse(m, root, "LANG-12", "construction needs a type parameter"))
+    }
+    if let types.RecordOf(r) = c.tys[int.widen(t)] {
+        return record_value(m, mut c, e, r, n, args, t)
+    }
+    if let types.SumOf(..) | types.OptionOf(..) | types.ResultOf(..) = c.tys[int.widen(t)] {
+        let name = if let types.SumOf(s) = c.tys[int.widen(t)] {
+            m.variants[low(m.sums[int.widen(s)].variants) + int.widen(tag)].name
+        } else {
+            n
+        }
+        let Some(got) = patterns.variant(m, mut c, e, None, name, args, t)? else {
+            return Error(refuse(m, n, "LANG-12", "unknown structural variant"))
+        }
+        return Ok(got)
+    }
+    if let types.Formal(..) = c.tys[int.widen(t)] {
+        let _ = plain_arg(m, mut c, args, 0, types.NO_TYPE)?
+        c.item.kind[int.widen(e.index)] = VARIANT
+        c.item.target[int.widen(e.index)] = 0
+        return Ok(t)
+    }
+    Error(refuse(m, n, "LANG-12", "expected a record or sum"))
+}
+
+fn prepare_structures(mut m: source.syntax.Module) -> Result[(), Refusal] {
+    for i in 0u64 .. list.len(m.functions) {
+        let def = m.functions[i]
+        if def.body.index == source.syntax.NO_BODY || def.generics.len == 0 {
+            continue
+        }
+        let span = source.syntax.expr_span(m, def.body)
+        let start: u64 = int.widen(span.start)
+        let end = start + int.widen(span.len)
+        let mut j = int.widen::[u32, u64](def.name)
+        while j < list.len(m.tokens) {
+            let at = source.lex.span_of(m.tokens[j])
+            if int.widen::[u32, u64](at.start) >= end {
+                break
+            }
+            if at.len == 9 && source.lex.spelled(m.source, at, "structure") {
+                break
+            }
+            j += 1
+        }
+        if j == list.len(m.tokens)
+            || int.widen::[u32, u64](source.lex.span_of(m.tokens[j]).start) >= end {
+            continue
+        }
+        let expanded = expand_structure(mut m, i, def.body, [], [])?
+        if expanded != def.body {
+            ir.map_insert(mut m.templates, ir.narrow(i), def.body)
+            m.functions[i].body = expanded
+        }
+    }
+    Ok(())
+}
+
+fn structure_op(
+    m: source.syntax.Module,
+    it: source.syntax.ExprId,
+) -> Option[(WalkKind, source.syntax.Range, source.syntax.Range)] {
+    let Call(callee: c, args: a, ..) = source.syntax.expr(m, it) else {
+        return None
+    }
+    let Explicit(callee: f, types: ts, ..) = source.syntax.expr(m, c) else {
+        return None
+    }
+    let Field(base: base, name: op) = source.syntax.expr(m, f) else {
+        return None
+    }
+    let Name(token: n) = source.syntax.expr(m, base) else {
+        return None
+    }
+    if !spelled(m, n, "structure") {
+        return None
+    }
+    let kind = match token_text(m, op) {
+        "fields" => Fields,
+        "cases" => Cases,
+        "pair" => PairCases,
+        "slots" => Slots,
+        "ordered" => OrderedFields,
+        "scalar" => ScalarCase,
+        "items" => SequenceItems,
+        _ => return None,
+    }
+    Some((kind, ts, a))
+}
+
+fn expand_structure(
+    mut m: source.syntax.Module,
+    i: u64,
+    body: source.syntax.ExprId,
+    tys: List[types.TypeRow],
+    args: List[u32],
+) -> Result[source.syntax.ExprId, Refusal] {
+    let def = m.functions[i]
+    let mut replacements: Map[u32, source.syntax.ExprId] = map.new()
+    let ids = expressions(m, body)
+    let mut j = 0u64
+    while j < list.len(ids) {
+        let id = source.syntax.ExprId(index: ids[j])
+        j += 1
+        let For(
+            pattern: p,
+            iter: it,
+            body: b,
+            token: t,
+            label: l,
+        ) = source.syntax.expr(m, id) else {
+            continue
+        }
+        let Some((kind, ts, values)) = structure_op(m, it) else {
+            continue
+        }
+        let Bind(name: n, mutable: false) = source.syntax.pattern_of(m, p) else {
+            return Error(refuse(m, t, "LANG-12", "a structural token needs an immutable name"))
+        }
+        let count: u32 = match kind {
+            Fields | ScalarCase => 0,
+            Cases | Slots | OrderedFields | SequenceItems => 1,
+            PairCases => 3,
+        }
+        if l != NONE
+            || values.len != count
+            || ts.len
+                != (
+                    if kind == ScalarCase {
+                        2u32
+                    } else {
+                        1u32
+                    }
+                ) {
+            return Error(refuse(m, t, "LANG-12", "wrong structural iteration arguments"))
+        }
+        let root = type_token(m, m.type_args[low(ts)])
+        let mut g = low(def.generics)
+        while g < high(def.generics) && !same_name(m, root, m.generics[g].name) {
+            g += 1
+        }
+        if g == high(def.generics) {
+            return Error(refuse(
+                m,
+                root,
+                "LANG-12",
+                "a structural iteration names a type parameter",
+            ))
+        }
+        let Named(args: empty, ..) = source.syntax.type_expr_of(m, m.type_args[low(ts)]) else {
+            return Error(refuse(m, root, "LANG-12", "expected a type parameter"))
+        }
+        if empty.len != 0 {
+            return Error(refuse(m, root, "LANG-12", "expected a bare type parameter"))
+        }
+        let bounds = m.generics[g].bounds
+        let read = declares(m, bounds, "readable")
+        let build = declares(m, bounds, "buildable")
+        if !build && (kind == Slots || kind == OrderedFields) {
+            return Error(refuse(m, t, "LANG-12", "scoped slots require buildable"))
+        }
+        if !read && (!build || kind == Cases || kind == PairCases || kind == SequenceItems) {
+            return Error(refuse(m, t, "LANG-12", "structural inspection requires readable"))
+        }
+        let mut w = Walk(
+            kind: kind,
+            root: root,
+            token: t,
+            binder: n,
+            tag: 0,
+            name: NONE,
+            wire: NONE,
+            fields: [],
+            field: NONE,
+            index: NONE,
+            left: NONE,
+            right: NONE,
+            to: NONE,
+            from: NONE,
+            scalar: NONE,
+            start: m.exprs.len,
+            putting: false,
+            builtin: DeclaredCases,
+            tuple: false,
+            open: list.is_empty(args),
+            read: read,
+            build: build,
+        )
+        if kind == Fields {
+            w.field = n
+            w.binder = NONE
+        } else if kind == ScalarCase {
+            let id = m.type_args[low(ts) + 1]
+            let a = type_token(m, id)
+            let span = source.lex.span_of(source.syntax.token(m, a))
+            let st = option.unwrap_or(
+                types.fixed_type(m.source, int.widen(span.start), int.widen(span.len)),
+                types.NO_TYPE,
+            )
+            if !data_scalar(st) {
+                return Error(refuse(m, a, "LANG-12", "expected a scalar type"))
+            }
+            w.scalar = st
+        } else if kind == Slots || kind == OrderedFields {
+            let tag = m.args[low(values)]
+            if tag.label != NONE || tag.mode != source.syntax.PLAIN {
+                return Error(refuse(m, t, "LANG-12", "construction expects an unsigned case index"))
+            }
+        } else if kind == Cases || kind == PairCases || kind == SequenceItems {
+            for k in low(values) .. high(values) {
+                let v = m.args[k]
+                if v.mode != source.syntax.PLAIN || v.label != NONE {
+                    return Error(refuse(m, t, "LANG-12", "case inspection borrows named values"))
+                }
+                if k == low(values) + 2 {
+                    let Block(..) = source.syntax.expr(m, v.value) else {
+                        return Error(refuse(
+                            m,
+                            t,
+                            "LANG-12",
+                            "paired inspection needs a case-change block",
+                        ))
+                    }
+                } else {
+                    let Name(token: x) = source.syntax.expr(m, v.value) else {
+                        return Error(refuse(
+                            m,
+                            t,
+                            "LANG-12",
+                            "case inspection borrows named values",
+                        ))
+                    }
+                    if k == low(values) {
+                        w.left = x
+                    } else {
+                        w.right = x
+                    }
+                }
+            }
+        }
+        let ty = if w.open {
+            types.NO_TYPE
+        } else {
+            args[g - low(def.generics)]
+        }
+        let made = walk_instance(mut m, mut w, b, values, tys, ty, g)?
+        if option.is_some(map.remove(mut m.expansions, NONE)) || m.exprs.len - w.start > 1048576 {
+            return Error(resource_limit(m, t, "structural expansion exceeds the source limit"))
+        }
+        ir.map_insert(mut replacements, id.index, made)
+        j += list.len(expressions(m, id)) - 1
+    }
+    if map.is_empty(replacements) {
+        return Ok(body)
+    }
+    Ok(source.syntax.substituted_copy(mut m, body, take replacements))
 }
