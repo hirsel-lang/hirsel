@@ -1,8 +1,9 @@
 // Prepare the Store and std.omap bench binaries the perf ledger's store rows measure. Run from
 // the repository root with hirsel under an Exec policy (see README.md):
 //
-//   store_bench memory|disk|read|omap --host ABSOLUTE_DIR [--profile dev|release]...
+//   store_bench memory|disk|read|omap|head-turn --host ABSOLUTE_DIR [--profile dev|release]...
 //       [--runtime ARCHIVE] [--store-source FILE] [--benchmarks DIR]
+//       [--kit HIRSEL --source-rev REV]
 //
 // Each arm copies its sources into target/store-bench/ARM as a small locked workspace (the store
 // arms with core/vendor as the package store), builds `hirsel-<profile>` there with the bench
@@ -242,7 +243,11 @@ fn stage_kit(root: Dir, work: Dir, arm: String) -> Result[(), String] waits {
 }
 
 fn digest(h: Host, path: String) -> Result[String, String] waits {
-    let mut f = std.file.open(h.root, path, Read) ?=> |_| "cannot read \(path)"
+    digest_in(h.root, path)
+}
+
+fn digest_in(dir: Dir, path: String) -> Result[String, String] waits {
+    let mut f = std.file.open(dir, path, Read) ?=> |_| "cannot read \(path)"
     let mut sum = std.sha256.start()
     let mut chunk: Bytes = list.with_capacity(65536)
     while true {
@@ -257,7 +262,128 @@ fn digest(h: Host, path: String) -> Result[String, String] waits {
     Ok(std.sha256.hex_of(std.sha256.finish(sum)))
 }
 
+fn kit_identity(h: Host, r: Request, dir: String) -> Result[(String, String), String] waits {
+    let kit = option.unwrap_or(clone(r.kit), "")
+    let path = string.slice(kit, 1, string.byte_len(kit))
+    let sha = digest_in(h.files, path)?
+    let (code, out, _) = launch(h, dir, ["version", "--json"])?
+    if code != 0 {
+        return Error("hirsel version failed")
+    }
+    let rev = region x {
+        let doc = std.json.parse(x, out) ?=> |_| "invalid hirsel version output"
+        option.unwrap_or(text_at(doc, "/result/commit"), "")
+    }
+    let Some(beside) = string.strip_suffix(path, "/hirsel") else {
+        return Error("--kit must end in /hirsel")
+    }
+    let mut recorded = ""
+    std.file.read_string(h.files, mut recorded, "\(beside)/revision")
+        ?=> |_| "cannot read the revision beside --kit"
+    if !is_hex(rev, 40) || string.trim(recorded) != rev {
+        return Error("--kit is not the hirsel that the Exec policy runs")
+    }
+    Ok((take sha, take rev))
+}
+
+fn read_part(mut file: HostFile, at: u64, size: u64) -> Result[Bytes, String] waits {
+    let mut out: Bytes = list.with_capacity(size)
+    while list.len(out) < size {
+        let mut chunk: Bytes = list.with_capacity(size - list.len(out))
+        let n = std.file.read_at(mut file, at + list.len(out), mut chunk)
+            ?=> |_| "cannot read the executable"
+        if n == 0 {
+            break
+        }
+        list.append(mut out, chunk)
+    }
+    list.truncate(mut out, size)
+    Ok(take out)
+}
+
+fn debug_file(h: Host, built: String) -> Result[String, String] waits {
+    let mut file = std.file.open(h.root, built, Read) ?=> |_| "cannot read \(built)"
+    let Some((from, length)) = section_table(read_part(mut file, 0, 64)?) else {
+        return Error("\(built) is not a 64-bit ELF executable")
+    }
+    for (at, size) in note_spans(read_part(mut file, from, length)?) {
+        if size > 65536 {
+            continue
+        }
+        if let Some(below) = debug_path(read_part(mut file, at, size)?) {
+            return Ok(below)
+        }
+    }
+    Error("\(built) has no build ID")
+}
+
+// Builds the runner and Store images of tools/perf/head-turn/cases with detached DWARF, checks
+// each against its build receipt, and leaves build.json and image.json beside it.
+fn prepare_head_turn(h: Host, r: Request) -> Result[(), String] waits {
+    for name in head_turn_images() {
+        let work = "\(WORK)/head-turn/\(name)"
+        let dir = "head-turn-\(name)"
+        if !exists(h, work) {
+            return Error("\(work) is missing; create it and name it in the Exec policy (README.md)")
+        }
+        for old in ["store", "claim_rule", "runner", "vendor"] {
+            let _ = std.dir.remove_all(h.root, "\(work)/\(old)")
+        }
+        for old in ["hirsel.hdata", "hirsel.lock", "image.json", "build.json"] {
+            let _ = std.file.remove(h.root, "\(work)/\(old)")
+        }
+        let dest = std.dir.narrow(h.root, work) ?=> |_| "cannot open \(work)"
+        for member in members("head-turn/\(name)") {
+            copy_dir(h.root, "core/programs/\(member)", dest, member)?
+        }
+        copy_dir(h.root, "core/vendor", dest, "vendor")?
+        write(h, "\(work)/hirsel.hdata", workspace("head-turn/\(name)"))?
+        let manifest = "\(work)/\(name)/hirsel.hdata"
+        let edited = disk_manifest(read(h, manifest)?)?
+        std.file.remove(h.root, manifest) ?=> |_| "cannot replace \(manifest)"
+        write(h, manifest, edited)?
+        let (kit_sha, kit_rev) = kit_identity(h, r, dir)?
+        hirsel(h, dir, lock_args("head-turn"))?
+        let (code, receipt, noise) = launch(h, dir, head_turn_args(r, name))?
+        if code != 0 {
+            return Error(
+                "the \(name) image did not build:\n\(string.trim(noise))\n\(string.trim(receipt))",
+            )
+        }
+        write(h, "\(work)/build.json", receipt)?
+        let built = "\(work)/hirsel-release"
+        let sha = digest(h, built)?
+        if built_identity(receipt)? != sha {
+            return Error("\(built) is not the executable its build receipt names")
+        }
+        let below = debug_file(h, built)?
+        let image = Image(
+            schema: "hirsel-head-turn-image/v1",
+            name: clone(name),
+            image: "hirsel-release",
+            debug: clone(below),
+            kit_sha256: take kit_sha,
+            kit_rev: take kit_rev,
+            source_rev: option.unwrap_or(clone(r.source_rev), ""),
+            image_sha256: take sha,
+            debug_sha256: digest(h, "\(work)/\(below)")?,
+        )
+        write(h, "\(work)/image.json", image_json(image)?)?
+        say(h, "prepared head-turn/\(name) release \(built) sha256:\(image.image_sha256)")?
+        say(h, "  kit_sha256 \(image.kit_sha256)")?
+        say(h, "  kit_rev \(image.kit_rev)")?
+        say(h, "  source_rev \(image.source_rev)")?
+        say(h, "  image_sha256 \(image.image_sha256)")?
+        say(h, "  debug_sha256 \(image.debug_sha256)")?
+        say(h, "  receipt \(work)/image.json")?
+    }
+    Ok(())
+}
+
 fn prepare(h: Host, r: Request) -> Result[(), String] waits {
+    if r.arm == "head-turn" {
+        return prepare_head_turn(h, r)
+    }
     let work = "\(WORK)/\(r.arm)"
     if !exists(h, work) {
         return Error("\(work) is missing; create it and name it in the Exec policy (README.md)")

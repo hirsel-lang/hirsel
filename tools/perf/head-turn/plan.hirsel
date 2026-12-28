@@ -1,0 +1,687 @@
+// The pure half of a run: the command line, the rows of `cases`, the order of the cells, and the
+// exact perf, prof, Place and driver commands.
+
+pub const USAGE: String =
+    #|usage: head-turn plan|run matrix --a DIR [--b DIR [--c DIR]] --cases FILE --cpus LIST --hirsel FILE --out DIR
+    #|           [--modes LIST] [--blocks N] [--cooldown S] [--noise DIR] [--negative-control] [--profile] [--probe]
+    #|       head-turn plan|run place --a DIR [--b DIR [--c DIR]] --store DIR --cpus LIST
+    #|           --client-cpus LIST --hirsel FILE --out DIR [--modes LIST] [--blocks N] [--cooldown S]
+    #|           [--seconds S] [--warmup S] [--port N] [--noise DIR] [--negative-control] [--profile] [--probe]
+    #|       head-turn identify --image FILE --debug FILE --kit FILE --source-rev REV --out FILE
+    #|       head-turn receipt FILE...
+    #|       head-turn compare --a FILES --b FILES [--c FILES] [--noise FILE] --out PREFIX
+    #|       head-turn mine --receipt FILE [--against FILE] [--limit N] --out PREFIX
+    #|Every path is absolute. LIST and FILES are comma-separated.
+
+fn switches() -> List[String] {
+    ["--negative-control", "--profile", "--probe"]
+}
+
+fn valued() -> List[String] {
+    [
+        "--a",
+        "--b",
+        "--c",
+        "--cases",
+        "--cpus",
+        "--client-cpus",
+        "--hirsel",
+        "--out",
+        "--modes",
+        "--blocks",
+        "--cooldown",
+        "--noise",
+        "--store",
+        "--seconds",
+        "--warmup",
+        "--port",
+        "--image",
+        "--debug",
+        "--kit",
+        "--source-rev",
+        "--receipt",
+        "--against",
+        "--limit",
+    ]
+}
+
+pub type Options {
+    words: List[String],
+    flags: List[(String, String)]
+}
+
+pub fn options(argv: List[String]) -> Result[Options, String] {
+    let mut out = Options(words: [], flags: [])
+    let mut i = 0u64
+    while i < list.len(argv) {
+        let word = clone(argv[i])
+        i += 1
+        if !string.starts_with(word, "--") {
+            list.push(mut out.words, take word)
+            continue
+        }
+        if value(out, word) != None {
+            return Error("\(word) given twice")
+        }
+        if list.contains(switches(), word) {
+            list.push(mut out.flags, (take word, "yes"))
+            continue
+        }
+        if !list.contains(valued(), word) {
+            return Error("unknown option \(word)\n\(USAGE)")
+        }
+        if i >= list.len(argv) {
+            return Error("\(word) needs a value")
+        }
+        list.push(mut out.flags, (take word, clone(argv[i])))
+        i += 1
+    }
+    Ok(take out)
+}
+
+pub fn value(o: Options, name: String) -> Option[String] {
+    for (flag, x) in o.flags {
+        if flag == name {
+            return Some(clone(x))
+        }
+    }
+    None
+}
+
+pub fn required(o: Options, name: String) -> Result[String, String] {
+    match value(o, name) {
+        Some(x) => Ok(x),
+        None => Error("\(name) is required"),
+    }
+}
+
+/// An absolute path, without its leading slash: a path below the `/` grant.
+pub fn below_root(path: String) -> Result[String, String] {
+    match string.strip_prefix(path, "/") {
+        Some(rest) if !string.is_empty(rest) => Ok(string.from(rest)),
+        Some(_) | None => Error("\(path) is not an absolute path"),
+    }
+}
+
+pub fn commas(s: String) -> List[String] {
+    let mut out: List[String] = []
+    let mut at = 0u64
+    while let Some((part, next)) = string.next_split(s, at, ",") {
+        at = next
+        if !string.is_empty(part) {
+            list.push(mut out, string.from(part))
+        }
+    }
+    out
+}
+
+fn natural(o: Options, name: String, default: u64) -> Result[u64, String] {
+    match value(o, name) {
+        Some(x) => Ok(int.parse_uint(x, 10) ?=> |_| "\(name) needs a whole number"),
+        None => Ok(default),
+    }
+}
+
+/// One line of `cases`: a mode, the calls per turn and the turns of the shorter run.
+pub type Case: key {
+    mode: String,
+    width: u64,
+    rounds: u64
+}
+
+pub fn cases(text: String) -> Result[List[Case], String] {
+    let mut out: List[Case] = []
+    let mut at = 0u64
+    let mut number = 0u64
+    while let Some((line, next)) = string.next_line(text, at) {
+        at = next
+        number += 1
+        if string.is_empty(string.trim(line)) {
+            continue
+        }
+        let words = string.split(line, " ")
+        let (
+            Some(mode),
+            Some(width),
+            Some(rounds),
+            None,
+        ) = (
+            string.piece(words, 0),
+            string.piece(words, 1),
+            string.piece(words, 2),
+            string.piece(words, 3),
+        ) else {
+            return Error("cases line \(number) is not MODE WIDTH ROUNDS")
+        }
+        let (Ok(w), Ok(r)) = (int.parse_uint(width, 10), int.parse_uint(rounds, 10)) else {
+            return Error("cases line \(number) is not MODE WIDTH ROUNDS")
+        }
+        if !list.contains(receipt.modes(), mode) || w == 0 || r == 0 {
+            return Error("cases line \(number) has an unknown mode or a zero")
+        }
+        let row = Case(mode: string.from(mode), width: w, rounds: r)
+        for old in out {
+            if old.mode == row.mode && old.width == row.width {
+                return Error("cases line \(number) repeats \(mode) \(w)")
+            }
+        }
+        list.push(mut out, take row)
+    }
+    if list.is_empty(out) {
+        return Error("no cases")
+    }
+    Ok(take out)
+}
+
+/// The image that serves a mode: `store_bench head-turn` builds `runner` and `store`.
+pub fn image_of(mode: String) -> String {
+    if string.starts_with(mode, "send-once") || string.starts_with(mode, "recovered") {
+        "runner"
+    } else {
+        "store"
+    }
+}
+
+/// One process of a run. `name` is the arm and its visit, such as A1; `profiled` cells follow
+/// every plain one, so no profiler disturbs a paired measurement.
+pub type Cell: key {
+    arm: String,
+    name: String,
+    profiled: bool
+}
+
+/// The cells of one mode and width: `blocks` palindromes over the arms (A B B A, or A B C C B A),
+/// so each arm has the same mean position and a linear drift cancels. Profiled cells come last.
+pub fn schedule(arms: u64, blocks: u64, profile: bool) -> Result[List[Cell], String] {
+    if arms == 0 || arms > 3 || blocks == 0 {
+        return Error("a run has one to three arms and at least one block")
+    }
+    let names: List[String] = ["A", "B", "C"]
+    let mut visits: List[u64] = [0, 0, 0]
+    let mut out: List[Cell] = []
+    for _ in 0 .. blocks {
+        for i in 0 .. arms * 2 {
+            let arm = if i < arms {
+                i
+            } else {
+                arms * 2 - 1 - i
+            }
+            visits[arm] += 1
+            list.push(
+                mut out,
+                Cell(arm: clone(names[arm]), name: "\(names[arm])\(visits[arm])", profiled: false),
+            )
+        }
+    }
+    if profile {
+        for arm in 0 .. arms {
+            list.push(mut out, Cell(arm: clone(names[arm]), name: "\(names[arm])p", profiled: true))
+        }
+    }
+    Ok(take out)
+}
+
+pub type Workflow: key = Matrix | Matched
+
+pub type Run {
+    workflow: Workflow,
+    arms: List[String],
+    cases: Option[String],
+    modes: List[String],
+    blocks: u64,
+    cooldown_s: u64,
+    cpus: List[u64],
+    client_cpus: List[u64],
+    hirsel: String,
+    out: String,
+    store: String,
+    seconds: u64,
+    warmup_s: u64,
+    port: u64,
+    noise: Option[String],
+    negative_control: bool,
+    profile: bool,
+    probe: bool
+}
+
+fn cpu_list(o: Options, name: String) -> Result[List[u64], String] {
+    let text = required(o, name)?
+    match perf_host.machine.parse_cpulist("\(text)\n") {
+        Some(xs) if !list.is_empty(xs) => Ok(xs),
+        Some(_) | None => Error("\(name) is not a CPU list: \(text)"),
+    }
+}
+
+pub fn run(o: Options) -> Result[Run, String] {
+    if list.len(o.words) != 2 {
+        return Error(USAGE)
+    }
+    let workflow: Workflow = match o.words[1] {
+        "matrix" => Matrix,
+        "place" => Matched,
+        _ => return Error(USAGE),
+    }
+    let place = workflow == Matched
+    let negative = value(o, "--negative-control") != None
+    let mut arms: List[String] = [required(o, "--a")?]
+    if negative {
+        if value(o, "--b") != None || value(o, "--c") != None {
+            return Error("--negative-control measures --a against itself")
+        }
+        list.push(mut arms, required(o, "--a")?)
+    } else if let Some(take b) = value(o, "--b") {
+        list.push(mut arms, take b)
+        if let Some(take c) = value(o, "--c") {
+            list.push(mut arms, take c)
+        }
+    } else if value(o, "--c") != None {
+        return Error("--c needs --b")
+    }
+    let modes = commas(option.unwrap_or(value(o, "--modes"), ""))
+    for m in modes {
+        if !list.contains(receipt.modes(), m) || (place && m != "send-once" && m != "recovered") {
+            return Error("unknown mode \(m)")
+        }
+    }
+    let cpus = cpu_list(o, "--cpus")?
+    let client_cpus: List[u64] = if place {
+        cpu_list(o, "--client-cpus")?
+    } else {
+        []
+    }
+    if place && list.len(cpus) != receipt.PLACE_CORES {
+        return Error("a Place runs on 4 physical P-cores")
+    }
+    let cooldown = natural(o, "--cooldown", 10)?
+    if cooldown == 0 {
+        return Error("every cell needs a cooldown")
+    }
+    let r = Run(
+        workflow: workflow,
+        arms: take arms,
+        cases: if place {
+            None
+        } else {
+            Some(required(o, "--cases")?)
+        },
+        modes: take modes,
+        blocks: natural(o, "--blocks", 1)?,
+        cooldown_s: cooldown,
+        cpus: take cpus,
+        client_cpus: take client_cpus,
+        hirsel: required(o, "--hirsel")?,
+        out: required(o, "--out")?,
+        store: if place {
+            required(o, "--store")?
+        } else {
+            ""
+        },
+        seconds: natural(o, "--seconds", 60)?,
+        warmup_s: natural(o, "--warmup", 10)?,
+        port: natural(o, "--port", 4110)?,
+        noise: value(o, "--noise"),
+        negative_control: negative,
+        profile: value(o, "--profile") != None,
+        probe: value(o, "--probe") != None,
+    )
+    if r.port == 0 || r.port > 65535 || r.seconds < 5 || r.warmup_s == 0 {
+        return Error("a Place needs a port, a warm-up and at least 5 measured seconds")
+    }
+    if place && r.profile && r.seconds < 15 {
+        return Error("a profiled Place needs at least 15 measured seconds")
+    }
+    for path in [clone(r.hirsel), clone(r.out)] {
+        let _ = below_root(path)?
+    }
+    let _ = schedule(list.len(r.arms), r.blocks, r.profile)?
+    Ok(take r)
+}
+
+/// The rows a run measures, one group of cells each. A Place has one row per mode.
+pub fn rows(r: Run, text: String) -> Result[List[Case], String] {
+    if r.workflow == Matched {
+        let mut out: List[Case] = []
+        for m in ["send-once", "recovered"] {
+            if list.is_empty(r.modes) || list.contains(r.modes, m) {
+                list.push(mut out, Case(mode: string.from(m), width: 0, rounds: 0))
+            }
+        }
+        return Ok(out)
+    }
+    let mut out: List[Case] = []
+    for c in cases(text)? {
+        if list.is_empty(r.modes) || list.contains(r.modes, c.mode) {
+            list.push(mut out, clone(c))
+        }
+    }
+    if list.is_empty(out) {
+        return Error("no case has these modes")
+    }
+    Ok(take out)
+}
+
+pub fn cpus_text(xs: List[u64]) -> String {
+    let mut words: List[String] = []
+    for x in xs {
+        list.push(mut words, "\(x)")
+    }
+    let mut out = ""
+    string.join(mut out, words, ",")
+    out
+}
+
+/// The user events every cell counts, in the order the parser returns them.
+pub fn cell_events() -> List[String] {
+    [
+        "instructions:u",
+        "cycles:u",
+        "branches:u",
+        "branch-misses:u",
+        "cache-misses:u",
+        "minor-faults",
+        "major-faults",
+        "duration_time",
+    ]
+}
+
+/// perf reads a child's CPU time itself. Attached to a process it cannot, so a Place takes its
+/// CPU time from its cgroup.
+pub fn child_events() -> List[String] {
+    ["user_time", "system_time"]
+}
+
+fn words(mut out: List[String], more: List[String]) {
+    for x in more {
+        list.push(mut out, clone(x))
+    }
+}
+
+fn stat(out: String, child: bool) -> List[String] {
+    let mut events = ""
+    string.join(mut events, cell_events(), ",")
+    if child {
+        for e in child_events() {
+            string.push(mut events, ",\(e)")
+        }
+    }
+    ["stat", "--no-big-num", "-x", ";", "-o", clone(out), "-e", take events]
+}
+
+fn workload(image: String, c: Case, rounds: u64) -> List[String] {
+    [clone(image), clone(c.mode), "\(c.width)", "\(rounds)"]
+}
+
+/// `taskset` with one counted matrix process: `perf stat` and GNU time around the image.
+pub fn matrix_args(
+    r: Run,
+    image: String,
+    c: Case,
+    rounds: u64,
+    out: String,
+    time: String,
+) -> List[String] {
+    let mut args: List[String] = ["-c", cpus_text(r.cpus), "perf"]
+    words(mut args, stat(out, true))
+    words(mut args, ["--", "/usr/bin/time", "-f", "%M %U %S %e", "-o", clone(time)])
+    words(mut args, workload(image, c, rounds))
+    args
+}
+
+/// `taskset` with the bare image, for a profiler to attach to.
+pub fn bare_args(r: Run, image: String, c: Case, rounds: u64) -> List[String] {
+    let mut args: List[String] = ["-c", cpus_text(r.cpus)]
+    words(mut args, workload(image, c, rounds))
+    args
+}
+
+/// `perf` counting a running Place for the measured window.
+pub fn place_stat_args(pid: u64, seconds: u64, out: String) -> List[String] {
+    let mut args = stat(out, false)
+    words(mut args, ["-p", "\(pid)", "--timeout", "\(seconds * 1000)"])
+    args
+}
+
+/// `perf record` of a running Place for the measured window, kernel frames included. It samples
+/// the CPU clock, which leaves the hardware counters to `place_stat_args`.
+pub fn place_record_args(pid: u64, seconds: u64, out: String) -> List[String] {
+    [
+        "record",
+        "-q",
+        "-e",
+        "cpu-clock",
+        "-F",
+        "99",
+        "-g",
+        "-o",
+        clone(out),
+        "-p", "\(pid)",
+        "--",
+        "/usr/bin/sleep", "\(seconds)",
+    ]
+}
+
+/// `taskset` with `perf record` of one matrix process after its setup.
+pub fn matrix_record_args(
+    r: Run,
+    image: String,
+    c: Case,
+    rounds: u64,
+    delay_ms: u64,
+    out: String,
+) -> List[String] {
+    let mut args: List[String] = ["-c", cpus_text(r.cpus), "perf"]
+    words(
+        mut args,
+        ["record", "-q", "-F", "199", "-g", "-D", "\(delay_ms)", "-o", clone(out), "--"],
+    )
+    words(mut args, workload(image, c, rounds))
+    args
+}
+
+/// `hirsel prof exec` of one matrix process that counts every allocation.
+pub fn memory_args(
+    image: String,
+    debug: String,
+    c: Case,
+    rounds: u64,
+    out: String,
+) -> List[String] {
+    let mut args: List[
+        String,
+    ] = [
+        "prof",
+        "exec",
+        clone(image),
+        "--mem=exact",
+        "--no-cpu",
+        "--debug",
+        clone(debug),
+        "--out",
+        clone(out),
+        "--",
+    ]
+    words(mut args, [clone(c.mode), "\(c.width)", "\(rounds)"])
+    args
+}
+
+pub fn allocations_args(archive: String) -> List[String] {
+    ["prof", "peak-mem", clone(archive), "--limit", "1024", "--json"]
+}
+
+/// `hirsel prof attach` to a warm process for `seconds`, after `delay` of them. A Place also takes
+/// a capture with the kernel's frames, so the difference of the two is the kernel's part.
+pub fn prof_attach_args(
+    pid: u64,
+    debug: String,
+    delay: u64,
+    seconds: u64,
+    kernel: bool,
+    out: String,
+) -> List[String] {
+    let mut args: List[
+        String,
+    ] = [
+        "prof",
+        "attach", "\(pid)",
+        "--delay", "\(delay)",
+        "--duration", "\(seconds)",
+        "--debug",
+        clone(debug),
+        "--out",
+        clone(out),
+        "--set",
+        "host.prof.cpu_hz=199",
+        "--pmu",
+    ]
+    if kernel {
+        words(mut args, ["cycles", "--kernel"])
+    } else {
+        list.push(mut args, "cycles,instructions")
+    }
+    args
+}
+
+/// The queries of a finished capture, each with the file that keeps its JSON.
+pub fn queries(hprof: String) -> List[(String, List[String])] {
+    let top = fn(by: String, event: String, archive: String) -> List[String] {
+        [
+            "prof",
+            "top",
+            clone(archive),
+            "--by",
+            clone(by),
+            "--group",
+            "def_path",
+            "--event",
+            clone(event),
+            "--limit",
+            "1024",
+            "--json",
+        ]
+    }
+    let whole = fn(command: String, archive: String) -> List[String] {
+        ["prof", clone(command), clone(archive), "--json"]
+    }
+    [
+        ("prof_top.json", top("self", "cycles", hprof)),
+        ("prof_top_inclusive.json", top("inclusive", "cycles", hprof)),
+        ("prof_top_instructions.json", top("self", "instructions", hprof)),
+        ("prof_costs.json", ["prof", "costs", clone(hprof), "--limit", "200", "--json"]),
+        ("prof_stages.json", whole("stages", hprof)),
+        ("prof_units.json", whole("units", hprof)),
+        ("prof_losses.json", whole("losses", hprof)),
+    ]
+}
+
+/// The inclusive ranking alone, which is all a Place needs of its kernel capture.
+pub fn inclusive_args(hprof: String) -> List[String] {
+    let (_, args) = clone(queries(hprof)[1])
+    args
+}
+
+/// `prof diff` of two arms, per transaction.
+pub fn diff_args(base: String, base_n: u64, head: String, head_n: u64) -> List[String] {
+    [
+        "prof",
+        "diff",
+        clone(base),
+        clone(head),
+        "--by",
+        "self",
+        "--group",
+        "def_path",
+        "--work-units-base", "\(base_n):tx",
+        "--work-units-head", "\(head_n):tx",
+        "--json",
+    ]
+}
+
+/// `callers` or `callees` of one function.
+pub fn graph_args(side: String, hprof: String, def_path: String) -> List[String] {
+    ["prof", clone(side), clone(hprof), clone(def_path), "--depth", "5", "--limit", "40", "--json"]
+}
+
+pub fn annotate_args(hprof: String, def_path: String, debug: String) -> List[String] {
+    ["prof", "annotate", clone(hprof), clone(def_path), "--code", "--debug", clone(debug), "--json"]
+}
+
+/// The Place in its own scope, so its cgroup counts it alone. `systemd-run --scope`, `env` and
+/// `taskset` each become their command, so the child process is the Place itself. It keeps its
+/// Store in `store` below its working directory.
+pub fn place_args(r: Run, unit: String, image: String) -> List[String] {
+    [
+        "--user",
+        "--scope",
+        "--quiet",
+        "--collect", "--unit=\(unit)",
+        "-p", "AllowedCPUs=\(cpus_text(r.cpus))",
+        "-p",
+        "MemoryMax=2G",
+        "-p",
+        "MemorySwapMax=0",
+        "/usr/bin/env", "--chdir=\(r.store)",
+        "/usr/bin/taskset",
+        "-c",
+        cpus_text(r.cpus),
+        clone(image),
+        "--hirsel-n-place=1048576",
+        "--listen", "127.0.0.1:\(r.port)",
+    ]
+}
+
+/// `taskset` with the native driver's `seed`, `run` or `verify`.
+pub fn driver_args(
+    r: Run,
+    driver: String,
+    command: String,
+    mode: String,
+    dir: String,
+) -> List[String] {
+    let mut out: List[
+        String,
+    ] = [
+        "-c",
+        cpus_text(r.client_cpus),
+        clone(driver),
+        clone(command),
+        "--arm",
+        clone(mode),
+        "--url", "ws://127.0.0.1:\(r.port)/hirsel",
+    ]
+    if command == "run" {
+        words(
+            mut out,
+            [
+                "--clients", "\(receipt.CLIENTS)",
+                "--depth", "\(receipt.DEPTH)",
+                "--seconds", "\(r.seconds)",
+                "--warmup", "\(r.warmup_s)",
+                "--gate", "\(dir)/start-ms",
+                "--out", "\(dir)/driver-0.json",
+                "--oracle",
+            ],
+        )
+    }
+    out
+}
+
+/// The run as text, one cell a line, in the order it happens.
+pub fn show(r: Run, rows: List[Case]) -> Result[String, String] {
+    let mut out = ""
+    for c in rows {
+        for cell in schedule(list.len(r.arms), r.blocks, r.profile)? {
+            let row = if r.workflow == Matched {
+                "\(c.mode) 32x40 warmup=\(r.warmup_s)s measured=\(r.seconds)s reopen=SIGKILL"
+            } else {
+                "\(c.mode) width=\(c.width) turns=\(c.rounds),\(c.rounds * 2)"
+            }
+            let profiled = if cell.profiled {
+                " profiled"
+            } else {
+                ""
+            }
+            string.push(mut out, "cooldown=\(r.cooldown_s)s \(cell.name) \(row)\(profiled)\n")
+        }
+    }
+    Ok(take out)
+}

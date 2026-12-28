@@ -1,0 +1,364 @@
+// What a run does to the machine: files, child processes and the checks before each cell.
+
+type Host {
+    files: Dir,
+    exec: HostExec,
+    clock: Clock
+}
+
+fn now(h: Host) -> u64 {
+    core.host.mono_ns(h.clock)
+}
+
+fn after(h: Host, ns: u64) -> Until {
+    At(h.clock, int.saturating_add(now(h), ns))
+}
+
+const SECOND: u64 = 1000000000
+
+fn pause(h: Host, ns: u64) waits {
+    core.host.sleep_until(h.clock, int.saturating_add(now(h), ns))
+}
+
+fn read(h: Host, path: String) -> Result[String, String] waits {
+    let mut out = ""
+    std.file.read_string(h.files, mut out, plan.below_root(path)?) ?=> |_| "cannot read \(path)"
+    Ok(take out)
+}
+
+fn or_empty(r: Result[String, String]) -> String {
+    match r {
+        Ok(s) => clone(s),
+        Error(_) => "",
+    }
+}
+
+fn write(h: Host, path: String, text: String) -> Result[(), String] waits {
+    let mut f = std.file.open(h.files, plan.below_root(path)?, Write)
+        ?=> |_| "cannot create \(path)"
+    std.file.write_all(mut f, string.as_bytes(text)) ?=> |_| "cannot write \(path)"
+    std.file.close(take f) ?=> |_| "cannot close \(path)"
+    Ok(())
+}
+
+fn exists(h: Host, path: String) -> bool waits {
+    match plan.below_root(path) {
+        Ok(p) => result.is_ok(std.dir.stat(h.files, p)),
+        Error(_) => false,
+    }
+}
+
+/// Creates a directory that must not exist yet, so a run never mixes with an earlier one.
+fn fresh_dir(h: Host, path: String) -> Result[(), String] waits {
+    if exists(h, path) {
+        return Error("\(path) already exists")
+    }
+    let _ = std.dir.create_dir_all(h.files, plan.below_root(path)?) ?=> |_| "cannot create \(path)"
+    Ok(())
+}
+
+fn digest(h: Host, path: String) -> Result[String, String] waits {
+    let mut f = std.file.open(h.files, plan.below_root(path)?, Read) ?=> |_| "cannot read \(path)"
+    let mut sum = std.sha256.start()
+    let mut chunk: Bytes = list.with_capacity(65536)
+    while true {
+        list.clear(mut chunk)
+        let n = std.file.read_into(mut f, mut chunk) ?=> |_| "cannot read \(path)"
+        if n == 0 {
+            break
+        }
+        std.sha256.add(mut sum, chunk, 0, list.len(chunk))
+    }
+    Ok(std.sha256.hex_of(std.sha256.finish(sum)))
+}
+
+/// Starts a command with its output in `log`, its errors in `log.err` and its process number in
+/// `log.pid`. The child leads its own process group, which ends with the returned Proc. `exec`
+/// keeps the command as the child itself.
+fn spawn(h: Host, log: String, program: String, args: List[String]) -> Result[Proc, String] waits {
+    let mut argv: List[Bytes] = [clone(string.as_bytes(log)), clone(string.as_bytes(program))]
+    for a in args {
+        list.push(mut argv, clone(string.as_bytes(a)))
+    }
+    let command = HostCommand(
+        args: take argv,
+        inherit_env: true,
+        set: [("LC_ALL", b"C")],
+        remove: [],
+        cwd: "",
+        stdin: Null,
+        stdout: Null,
+        stderr: Inherited,
+        foreground: false,
+    )
+    let Spawned(
+        take child,
+        _,
+        _,
+        _,
+    ) = exec.host_shell(h.exec, "echo $$ >\"$0.pid\" && exec \"$@\" >\"$0\" 2>\"$0.err\"", command)
+        ?=> |_| "cannot start \(program)"
+    Ok(take child)
+}
+
+/// The last lines of a child's errors.
+fn complaint(h: Host, log: String) -> String waits {
+    let text = or_empty(read(h, "\(log).err"))
+    let mut lines: List[String] = []
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(text, at) {
+        at = next
+        if !string.is_empty(string.trim(line)) {
+            list.push(mut lines, string.from(line))
+        }
+    }
+    let mut out = ""
+    let from = int.saturating_sub(list.len(lines), 6)
+    for i in from .. list.len(lines) {
+        string.push(mut out, "\n  \(lines[i])")
+    }
+    out
+}
+
+fn finish(
+    h: Host,
+    mut p: Proc,
+    what: String,
+    log: String,
+    seconds: u64,
+) -> Result[(), String] waits {
+    match exec.wait(mut p, after(h, seconds * SECOND)) {
+        Ok(Exited(0)) => Ok(()),
+        Ok(Exited(n)) => Error("\(what) exited \(n): \(complaint(h, log))"),
+        Ok(Signalled(n)) => Error("\(what) ended by signal \(n): \(complaint(h, log))"),
+        Error(_) => Error("\(what) did not finish in \(seconds) s"),
+    }
+}
+
+fn run(
+    h: Host,
+    log: String,
+    program: String,
+    args: List[String],
+    seconds: u64,
+) -> Result[(), String] waits {
+    let mut p = spawn(h, log, program, args)?
+    finish(h, mut p, program, log, seconds)
+}
+
+/// Runs commands of one program that do not depend on each other, four at a time, each with its
+/// own log. Gives how each ended. Nothing is measured while they run.
+fn together(
+    h: Host,
+    program: String,
+    jobs: List[(String, List[String])],
+    seconds: u64,
+) -> Result[List[Result[(), String]], String] waits {
+    let mut out: List[Result[(), String]] = []
+    let mut at = 0u64
+    while at < list.len(jobs) {
+        let end = order.min(at + 4, list.len(jobs))
+        let mut running: List[Proc] = []
+        for i in at .. end {
+            list.push(mut running, spawn(h, jobs[i].0, program, jobs[i].1)?)
+        }
+        for i in 0 .. list.len(running) {
+            list.push(mut out, finish(h, mut running[i], program, jobs[at + i].0, seconds))
+        }
+        at = end
+    }
+    Ok(take out)
+}
+
+type Clocks {
+    min_mhz: f64,
+    max_mhz: f64
+}
+
+fn cpu_file(h: Host, cpu: u64, name: String) -> Result[String, String] waits {
+    let text = read(h, "/sys/devices/system/cpu/cpu\(cpu)/\(name)")?
+    Ok(string.from(string.trim(text)))
+}
+
+fn see_clocks(h: Host, cpus: List[u64], mut seen: Clocks) waits {
+    for cpu in cpus {
+        if let Ok(
+            khz,
+        ) = int.parse_uint(or_empty(cpu_file(h, cpu, "cpufreq/scaling_cur_freq")), 10) {
+            let mhz: f64 = float.from_int(khz) / 1000.0
+            if mhz < seen.min_mhz || !(seen.min_mhz > 0.0) {
+                seen.min_mhz = mhz
+            }
+            if mhz > seen.max_mhz {
+                seen.max_mhz = mhz
+            }
+        }
+    }
+}
+
+/// Waits for a measured child while sampling the clocks of its CPUs.
+fn watch(
+    h: Host,
+    mut p: Proc,
+    cpus: List[u64],
+    what: String,
+    log: String,
+    seconds: u64,
+) -> Result[Clocks, String] waits {
+    let mut seen = Clocks(min_mhz: 0.0, max_mhz: 0.0)
+    let until = int.saturating_add(now(h), seconds * SECOND)
+    while true {
+        see_clocks(h, cpus, mut seen)
+        match exec.wait(mut p, after(h, SECOND / 10)) {
+            Ok(Exited(0)) => return Ok(take seen),
+            Ok(Exited(n)) => return Error("\(what) exited \(n): \(complaint(h, log))"),
+            Ok(Signalled(n)) => return Error("\(what) ended by signal \(n): \(complaint(h, log))"),
+            Error(TimedOut) => {},
+            Error(Denied | Aborted | Other(..)) => return Error("cannot wait for \(what)"),
+        }
+        if now(h) > until {
+            return Error("\(what) did not finish in \(seconds) s")
+        }
+    }
+    Ok(take seen)
+}
+
+/// The state of the host at the start of one cell.
+type Start {
+    governor: String,
+    load1: f64
+}
+
+/// Refuses CPUs that share a physical core, or that are not P-cores on a hybrid machine.
+fn check_cores(h: Host, cpus: List[u64]) -> Result[(), String] waits {
+    let mut fast: Option[List[u64]] = None
+    if exists(h, "/sys/devices/cpu_core/cpus") {
+        fast = perf_host.machine.parse_cpulist(read(h, "/sys/devices/cpu_core/cpus")?)
+    }
+    let mut cores: List[String] = []
+    for cpu in cpus {
+        if let Some(xs) = fast && !list.contains(xs, cpu) {
+            return Error("CPU \(cpu) is not a P-core")
+        }
+        let core = cpu_file(h, cpu, "topology/thread_siblings_list")?
+        if list.contains(cores, core) {
+            return Error("CPU \(cpu) shares a physical core with another CPU of the set")
+        }
+        list.push(mut cores, take core)
+    }
+    Ok(())
+}
+
+/// Cools the host down, then reads what the receipt must say about it. A cell starts only on a
+/// quiet host with a fixed clock. `probe` starts it anyway, and its receipt is then not valid.
+fn start_cell(h: Host, r: plan.Run) -> Result[Start, String] waits {
+    pause(h, r.cooldown_s * SECOND)
+    let mut cpus = clone(r.cpus)
+    for cpu in r.client_cpus {
+        list.push(mut cpus, cpu)
+    }
+    let mut governor = ""
+    for cpu in cpus {
+        let one = cpu_file(h, cpu, "cpufreq/scaling_governor")?
+        if string.is_empty(governor) {
+            governor = take one
+        } else if governor != one {
+            governor = "mixed"
+        }
+    }
+    let load = read(h, "/proc/loadavg")?
+    let Some((first, _)) = string.split_once(load, " ") else {
+        return Error("cannot read the load average")
+    }
+    let load1 = std.float.parse64(first) ?=> |_| "cannot read the load average"
+    if !r.probe {
+        if governor != receipt.GOVERNOR {
+            return Error("the CPU governor is \(governor), not \(receipt.GOVERNOR)")
+        }
+        if load1 >= 1.0 {
+            return Error("the host is not quiet: load \(receipt.fixed(load1, 2))")
+        }
+    }
+    Ok(Start(governor: take governor, load1: load1))
+}
+
+/// Every raw file below `dir`, with its digest. The receipt itself is not one.
+fn artifacts(h: Host, dir: String) -> Result[List[receipt.Artifact], String] waits {
+    let root = std.dir.narrow(h.files, plan.below_root(dir)?) ?=> |_| "cannot open \(dir)"
+    let mut paths: List[String] = []
+    let mut walker = std.dir.walk(root, None)
+    while true {
+        let step = std.dir.next(mut walker) ?=> |_| "cannot list \(dir)"
+        match take step {
+            Some(take entry) => {
+                let plain = match entry.kind {
+                    File => true,
+                    Directory | Symlink | Other => false,
+                }
+                if plain
+                    && !string.starts_with(entry.name, "receipt.")
+                    && !string.ends_with(entry.name, ".pid") {
+                    list.push(mut paths, clone(entry.name))
+                }
+            },
+            None => break,
+        }
+    }
+    list.sort(
+        mut paths,
+        fn(a: String, b: String) -> Order {
+            order.compare(a, b)
+        },
+    )
+    let mut out: List[receipt.Artifact] = []
+    for p in paths {
+        list.push(mut out, receipt.Artifact(path: clone(p), sha256: digest(h, "\(dir)/\(p)")?))
+    }
+    Ok(take out)
+}
+
+/// An image with its identity, as `store_bench head-turn` and `head-turn identify` write it.
+/// `image` and `debug` start at the directory of `image.json`.
+type Image: codec {
+    schema: String,
+    name: String,
+    image: String,
+    debug: String,
+    kit_sha256: String,
+    kit_rev: String,
+    source_rev: String,
+    image_sha256: String,
+    debug_sha256: String
+}
+
+const IMAGE_SCHEMA: String = "hirsel-head-turn-image/v1"
+
+fn image_format() -> Result[std.json.Format[Image], String] {
+    Ok(std.json.interop(RejectUnknown) ?=> |_| "image receipts have no JSON format")
+}
+
+/// Reads `dir/image.json` with both paths made absolute, after checking that the two files still
+/// are the ones it names.
+fn open_image(h: Host, dir: String) -> Result[Image, String] waits {
+    let raw = read(h, "\(dir)/image.json")?
+    let found = std.json.from_string_in_scope(image_format()?, raw)
+        ?=> |_| "\(dir)/image.json is not an image receipt"
+    let mut image = clone(found)
+    if image.schema != IMAGE_SCHEMA {
+        return Error("\(dir)/image.json has an unknown schema")
+    }
+    image.image = "\(dir)/\(image.image)"
+    image.debug = "\(dir)/\(image.debug)"
+    if digest(h, image.image)? != image.image_sha256 {
+        return Error("\(image.image) changed since its receipt")
+    }
+    if digest(h, image.debug)? != image.debug_sha256 {
+        return Error("\(image.debug) changed since its receipt")
+    }
+    Ok(take image)
+}
+
+fn print(out: Stdout, text: String) -> Result[(), String] waits {
+    stdout.write(out, "\(text)\n") ?=> |_| "cannot write to standard output"
+    Ok(())
+}

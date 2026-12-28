@@ -3,20 +3,23 @@
 // `hirsel lock` and `hirsel build` lines, and the omap resource-bound refusal oracle.
 
 pub const USAGE: String =
-    "usage: store_bench memory|disk|read|omap --host ABSOLUTE_DIR [--profile dev|release]... [--runtime ARCHIVE] [--store-source FILE] [--benchmarks DIR]"
+    "usage: store_bench memory|disk|read|omap|head-turn --host ABSOLUTE_DIR [--profile dev|release]... [--runtime ARCHIVE] [--store-source FILE] [--benchmarks DIR] [--kit HIRSEL --source-rev REV]"
 
 /// One preparation: an arm (`memory` R1-R3, `disk` R4-R8, `read` the read workloads, `omap`
-/// std.omap), the profiles to build in dev-then-release order, the absolute directory grant
+/// std.omap, `head-turn` the ordered Head turn workloads), the profiles to build in dev-then-release order, the absolute directory grant
 /// baked into each binary, an omap runtime archive, a disk or read allocation-counting runtime
 /// (built as `hirsel-<profile>-allocations`), and a memory store.hirsel replacement (relative to the
-/// repository root).
+/// repository root). A head-turn preparation also names the hirsel image that builds it and the
+/// commit of the checkout, for its receipt.
 pub type Request {
     arm: String,
     profiles: List[String],
     host: String,
     runtime: Option[String],
     store_source: Option[String],
-    benchmarks: Option[String]
+    benchmarks: Option[String],
+    kit: Option[String],
+    source_rev: Option[String]
 }
 
 pub fn parse(words: List[String]) -> Result[Request, String] {
@@ -24,7 +27,7 @@ pub fn parse(words: List[String]) -> Result[Request, String] {
         return Error(USAGE)
     }
     let arm = clone(words[0])
-    if arm != "memory" && arm != "disk" && arm != "read" && arm != "omap" {
+    if arm != "memory" && arm != "disk" && arm != "read" && arm != "omap" && arm != "head-turn" {
         return Error("unknown arm \(arm); \(USAGE)")
     }
     let mut chosen: List[String] = []
@@ -32,6 +35,8 @@ pub fn parse(words: List[String]) -> Result[Request, String] {
     let mut runtime: Option[String] = None
     let mut store_source: Option[String] = None
     let mut benchmarks: Option[String] = None
+    let mut kit: Option[String] = None
+    let mut source_rev: Option[String] = None
     let mut i: u64 = 1
     while i < list.len(words) {
         let flag = clone(words[i])
@@ -43,6 +48,9 @@ pub fn parse(words: List[String]) -> Result[Request, String] {
         if flag == "--profile" {
             if value != "dev" && value != "release" {
                 return Error("unknown profile \(value)")
+            }
+            if arm == "head-turn" && value != "release" {
+                return Error("head-turn builds only the release profile")
             }
             if list.contains(chosen, value) {
                 return Error("profile \(value) given twice")
@@ -57,7 +65,7 @@ pub fn parse(words: List[String]) -> Result[Request, String] {
             }
             host = Some(take value)
         } else if flag == "--runtime" {
-            if arm == "memory" {
+            if arm == "memory" || arm == "head-turn" {
                 return Error("--runtime applies only to omap, disk and read")
             }
             if option.is_some(runtime) {
@@ -69,6 +77,16 @@ pub fn parse(words: List[String]) -> Result[Request, String] {
                 return Error("--benchmarks takes one directory for omap")
             }
             benchmarks = Some(take value)
+        } else if flag == "--kit" {
+            if arm != "head-turn" || !string.starts_with(value, "/") || kit != None {
+                return Error("--kit takes one absolute hirsel path for head-turn")
+            }
+            kit = Some(take value)
+        } else if flag == "--source-rev" {
+            if arm != "head-turn" || !is_hex(value, 40) || source_rev != None {
+                return Error("--source-rev takes one full commit for head-turn")
+            }
+            source_rev = Some(take value)
         } else if flag == "--store-source" {
             if arm != "memory" {
                 return Error("--store-source applies only to memory")
@@ -84,9 +102,13 @@ pub fn parse(words: List[String]) -> Result[Request, String] {
     let Some(take dir) = take host else {
         return Error("--host is required")
     }
+    if arm == "head-turn" && (kit == None || source_rev == None) {
+        return Error("head-turn needs --kit and --source-rev")
+    }
     let mut profiles: List[String] = []
     for p in ["dev", "release"] {
-        if list.is_empty(chosen) || list.contains(chosen, p) {
+        if list.contains(chosen, p)
+            || (list.is_empty(chosen) && (arm != "head-turn" || p == "release")) {
             list.push(mut profiles, string.from(p))
         }
     }
@@ -97,7 +119,22 @@ pub fn parse(words: List[String]) -> Result[Request, String] {
         runtime: take runtime,
         store_source: take store_source,
         benchmarks: take benchmarks,
+        kit: take kit,
+        source_rev: take source_rev,
     ))
+}
+
+/// Whether s is n lowercase hex digits.
+pub fn is_hex(s: String, n: u64) -> bool {
+    if string.byte_len(s) != n {
+        return false
+    }
+    for b in string.as_bytes(s) {
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) {
+            return false
+        }
+    }
+    true
 }
 
 // Host paths become component-only names below the read-only filesystem grant.
@@ -130,10 +167,15 @@ fn omap_dir(flag: Option[String], cwd: String) -> Result[String, String] {
     Ok(take path)
 }
 
-/// The workspace members of an arm's work directory.
+/// The workspace members of an arm's work directory. The head-turn arm has one work directory
+/// per image, `head-turn/runner` and `head-turn/store`, because each turns its own test sources
+/// into ordinary ones.
 pub fn members(arm: String) -> List[String] {
     if arm == "omap" {
         return ["omap", "refused"]
+    }
+    if arm == "head-turn/runner" {
+        return ["claim_rule", "store", "runner"]
     }
     ["claim_rule", "store"]
 }
@@ -155,21 +197,45 @@ pub fn single(name: String) -> String {
 
 const SOURCES: String = "\n    sources: [\n"
 
-const TESTS: String = "\n    tests: Some(Tests(\n        sources: [\n"
+const DEPENDENCIES: String = "\n    dependencies: [\n"
+
+const TESTS: String = "\n    tests: Some(Tests(\n"
+
+const TEST_SOURCES: String = "\n        sources: [\n"
+
+const TEST_DEPENDENCIES: String = "\n        dependencies: Some([\n"
 
 const TESTS_END: String = "\n    )),"
 
-/// The store manifest with rows inserted at the head of its top-level source list.
-fn with_rows(manifest: String, rows: String) -> Result[String, String] {
-    let Some(at) = string.find(manifest, 0, SOURCES) else {
+fn cut(s: String, lo: u64, hi: u64) -> Result[String, String] {
+    Ok(string.from_utf8(clone(list.slice(string.as_bytes(s), lo, hi))) ?=> |_| "invalid manifest")
+}
+
+/// The manifest with rows inserted at the head of the top-level list that opens with `list`.
+fn insert(manifest: String, opening: String, rows: String) -> Result[String, String] {
+    let Some(at) = string.find(manifest, 0, opening) else {
         return Error("store manifest has no top-level source list")
     }
-    let cut = at + string.byte_len(SOURCES)
-    let raw = string.as_bytes(manifest)
-    let head = string.from_utf8(clone(list.slice(raw, 0, cut))) ?=> |_| "invalid manifest"
-    let tail = string.from_utf8(clone(list.slice(raw, cut, list.len(raw))))
-        ?=> |_| "invalid manifest"
+    let split = at + string.byte_len(opening)
+    let head = cut(manifest, 0, split)?
+    let tail = cut(manifest, split, string.byte_len(manifest))?
     Ok("\(head)\(rows)\(tail)")
+}
+
+fn with_rows(manifest: String, rows: String) -> Result[String, String] {
+    insert(manifest, SOURCES, rows)
+}
+
+/// The rows of the list in block that opens with `opening` and closes with `closing`.
+fn rows_of(block: String, opening: String, closing: String) -> Result[Option[String], String] {
+    let Some(at) = string.find(block, 0, opening) else {
+        return Ok(None)
+    }
+    let first = at + string.byte_len(opening)
+    let Some(close) = string.find(block, first - 1, closing) else {
+        return Error("store manifest test source list is not closed")
+    }
+    Ok(Some(cut(block, first, close + 1)?))
 }
 
 /// The memory arm's manifest: bench.hirsel joins the package as module bench.
@@ -180,26 +246,26 @@ pub fn memory_manifest(manifest: String) -> Result[String, String] {
     with_rows(manifest, "        (\"bench.hirsel\", \"bench\"),\n")
 }
 
-/// The disk arm's manifest: the test sources the disk bench calls become ordinary sources and
-/// the tests block is dropped.
+/// A manifest whose test sources, and any dependencies only they have, are ordinary ones, so
+/// `hirsel build` reaches an entry among them. The tests block is dropped.
 pub fn disk_manifest(manifest: String) -> Result[String, String] {
     let Some(start) = string.find(manifest, 0, TESTS) else {
         return Error("store manifest has no test source list")
     }
-    let first = start + string.byte_len(TESTS)
-    let Some(close) = string.find(manifest, first - 1, "\n        ],\n") else {
-        return Error("store manifest test source list is not closed")
-    }
     let Some(end) = string.find(manifest, start, TESTS_END) else {
         return Error("store manifest tests block is not closed")
     }
-    let raw = string.as_bytes(manifest)
-    let rows = string.from_utf8(clone(list.slice(raw, first, close + 1))) ?=> |_| "invalid manifest"
-    let head = string.from_utf8(clone(list.slice(raw, 0, start))) ?=> |_| "invalid manifest"
-    let tail = string
-        .from_utf8(clone(list.slice(raw, end + string.byte_len(TESTS_END), list.len(raw))))
-        ?=> |_| "invalid manifest"
-    with_rows("\(head)\(tail)", rows)
+    let block = cut(manifest, start, end)?
+    let Some(rows) = rows_of(block, TEST_SOURCES, "\n        ],\n")? else {
+        return Error("store manifest has no test source list")
+    }
+    let head = cut(manifest, 0, start)?
+    let tail = cut(manifest, end + string.byte_len(TESTS_END), string.byte_len(manifest))?
+    let sources = with_rows("\(head)\(tail)", rows)?
+    match rows_of(block, TEST_DEPENDENCIES, "\n        ]),\n")? {
+        Some(extra) => insert(sources, DEPENDENCIES, extra),
+        None => Ok(take sources),
+    }
 }
 
 /// The disk and read arms' store module: the bench source appended to store.hirsel, so it
@@ -326,6 +392,154 @@ pub fn build_args(r: Request, profile: String) -> List[String] {
         }
     }
     take out
+}
+
+/// The images of the head-turn arm. Each also names its package.
+pub fn head_turn_images() -> List[String] {
+    ["runner", "store"]
+}
+
+/// `hirsel build` for one head-turn image, run in `head-turn/IMAGE`; it writes `hirsel-release`
+/// and its detached DWARF below `.build-id` there.
+pub fn head_turn_args(r: Request, image: String) -> List[String] {
+    let runner = image == "runner"
+    let mut out: List[
+        String,
+    ] = [
+        "build",
+        clone(image),
+        "--package-store",
+        "vendor",
+        "--frozen",
+        "--release",
+        "--report-frames",
+        "--json",
+        "--entry",
+        if runner {
+            "runner@1/runner/ordered_turn_main"
+        } else {
+            "store@1/store/turn_transfer_main"
+        },
+        "--dir",
+        clone(r.host),
+    ]
+    for grant in ["Clock", "Random", "Tasks", "Telemetry", "Stdout"] {
+        if runner || grant != "Telemetry" {
+            list.push(mut out, "--grant")
+            list.push(mut out, clone(grant))
+        }
+    }
+    for word in [
+        "--set",
+        if runner {
+            "build.root_limit=536870912"
+        } else {
+            "build.root_limit=1610612736"
+        },
+        "-o",
+        "hirsel-release",
+    ] {
+        list.push(mut out, clone(word))
+    }
+    take out
+}
+
+/// The string at a JSON pointer, or None.
+pub fn text_at(doc: std.json.Json, path: String) -> Option[String] {
+    let Some(x) = std.json.pointer(doc, path) else {
+        return None
+    }
+    let Some(s) = std.json.as_text(x) else {
+        return None
+    }
+    Some(string.from(s))
+}
+
+/// The sha256 of the executable a successful `hirsel build --release --json` receipt names.
+pub fn built_identity(raw: String) -> Result[String, String] {
+    region r {
+        let doc = std.json.parse(r, raw) ?=> |_| "invalid build receipt"
+        if text_at(doc, "/command") != Some("build")
+            || text_at(doc, "/exit_class") != Some("ok")
+            || text_at(doc, "/result/native/plan/profile") != Some("release") {
+            return Error("expected a successful release build receipt")
+        }
+        match text_at(doc, "/result/native/identity") {
+            Some(id) if is_hex(id, 64) => Ok(id),
+            None | Some(..) => Error("the build receipt names no executable digest"),
+        }
+    }
+}
+
+fn little_endian(raw: Bytes, at: u64, size: u64) -> u64 {
+    let mut out = 0u64
+    for i in 0 .. size {
+        let b: u64 = int.widen(raw[at + i])
+        out |= b << 8 * i
+    }
+    out
+}
+
+/// The offset and size of the section table of a 64-bit ELF file, from its header.
+pub fn section_table(header: Bytes) -> Option[(u64, u64)] {
+    if list.len(header) < 64
+        || !list.starts_with(header, b"\x7fELF\x02\x01")
+        || little_endian(header, 58, 2) != 64 {
+        return None
+    }
+    Some((little_endian(header, 40, 8), little_endian(header, 60, 2) * 64))
+}
+
+/// The offset and size of every note section in a section table. The linker puts notes at the end
+/// of the file and need not give them a segment.
+pub fn note_spans(table: Bytes) -> List[(u64, u64)] {
+    let mut out: List[(u64, u64)] = []
+    for i in 0 .. list.len(table) / 64 {
+        let at = i * 64
+        if little_endian(table, at + 4, 4) == 7 {
+            list.push(mut out, (little_endian(table, at + 24, 8), little_endian(table, at + 32, 8)))
+        }
+    }
+    out
+}
+
+/// Where `hirsel build` puts the detached DWARF of the executable with this note section, from
+/// the GNU build ID in it.
+pub fn debug_path(head: Bytes) -> Option[String] {
+    let note = b"\x04\x00\x00\x00\x14\x00\x00\x00\x03\x00\x00\x00GNU\x00"
+    let size = list.len(note)
+    let mut at = 0u64
+    while at + size + 20 <= list.len(head) {
+        if list.slice(head, at, at + size) == note {
+            let id = std.hex.encode(list.slice(head, at + size, at + size + 20))
+            return Some(".build-id/\(string.slice(id, 0, 2))/\(string.slice(id, 2, 40)).debug")
+        }
+        at += 4
+    }
+    None
+}
+
+/// What one head-turn image is, as `tools/perf/head-turn` reads it from `image.json`. Both
+/// paths start at the directory that holds it.
+pub type Image: codec {
+    schema: String,
+    name: String,
+    image: String,
+    debug: String,
+    kit_sha256: String,
+    kit_rev: String,
+    source_rev: String,
+    image_sha256: String,
+    debug_sha256: String
+}
+
+pub fn image_json(i: Image) -> Result[String, String] {
+    let format: std.json.Format[
+        Image,
+    ] = std.json.interop(RejectUnknown) ?=> |_| "image receipt has no JSON format"
+    let mut out = ""
+    std.json.push_typed(mut out, format, i) ?=> |_| "cannot encode the image receipt"
+    Ok(take out)
 }
 
 /// `hirsel check` on the omap resource-bound fixture.

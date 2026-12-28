@@ -8,6 +8,7 @@ store_bench memory --host DIR [--profile dev|release]... [--store-source FILE]
 store_bench disk   --host DIR [--profile dev|release]... [--runtime ARCHIVE]
 store_bench read   --host DIR [--profile dev|release]... [--runtime ARCHIVE]
 store_bench omap   --host DIR [--profile dev|release]... [--runtime ARCHIVE] [--benchmarks DIR]
+store_bench head-turn --host DIR --kit HIRSEL --source-rev REV
 ```
 
 - `memory` builds R1-R3 from `core/programs/store` plus `bench.hirsel` (entry
@@ -47,6 +48,15 @@ store_bench omap   --host DIR [--profile dev|release]... [--runtime ARCHIVE] [--
 - `omap` builds `bench/programs/omap` (entry `local/omap_bench@1/main/main`) after checking
   that `resource_refused.hirsel` is refused under LANG-12. The checkout comes from
   `--benchmarks DIR`, then `../hirsel-benchmarks`. Relative paths start at the repository root. The read-only filesystem grant supplies both files.
+- `head-turn` builds the two release images that `tools/perf/head-turn` measures:
+  `head-turn/runner` (entry `runner@1/runner/ordered_turn_main`, the `send-once` and `recovered`
+  modes) and `head-turn/store` (entry `store@1/store/turn_transfer_main`, the `transfer` and
+  `transfer-journal` modes). Each package's test sources become ordinary sources of a copy, and
+  each image keeps its detached DWARF below `.build-id`. The arm checks the executable against
+  its build receipt, then prints `kit_sha256`, `kit_rev`, `source_rev`, `image_sha256` and
+  `debug_sha256` and writes them to `image.json`. `build.json` is the receipt that
+  `tools/perf/hotspots` reads. `--kit` names the hirsel image of the Exec policy, and
+  `--source-rev` the full commit of the checkout, which the arm cannot see in an exported tree.
 
 `DIR` is the absolute directory grant the binaries are built with; mount the same directory on
 the target. Each arm works in `target/store-bench/ARM`, a locked workspace (the Store arms use a
@@ -70,9 +80,10 @@ compiler image and one directory per arm:
 store_bench() {
     local i
     i=$HOME/.cache/hirsel/self-host/hirsel
-    mkdir -p target/store-bench/memory target/store-bench/disk target/store-bench/read target/store-bench/omap
-    printf 'exec_v1.Policy(profiles: [("hirsel", Profile(image: "%s", argv0: "hirsel", args: [[Rest]], env: [("PATH", Fixed("/usr/bin:/bin")), ("HOME", Fixed("%s")), ("HIRSEL_MEMORY_LIMIT", Fixed("2G"))], dirs: [("memory", "%s/target/store-bench/memory"), ("disk", "%s/target/store-bench/disk"), ("read", "%s/target/store-bench/read"), ("omap", "%s/target/store-bench/omap")]))])\n' \
-        "$i" "$HOME" "$PWD" "$PWD" "$PWD" "$PWD" > target/store-bench.exec.hdata
+    mkdir -p target/store-bench/memory target/store-bench/disk target/store-bench/read target/store-bench/omap \
+        target/store-bench/head-turn/runner target/store-bench/head-turn/store
+    printf 'exec_v1.Policy(profiles: [("hirsel", Profile(image: "%s", argv0: "hirsel", args: [[Rest]], env: [("PATH", Fixed("/usr/bin:/bin")), ("HOME", Fixed("%s")), ("HIRSEL_MEMORY_LIMIT", Fixed("8G"))], dirs: [("memory", "%s/target/store-bench/memory"), ("disk", "%s/target/store-bench/disk"), ("read", "%s/target/store-bench/read"), ("omap", "%s/target/store-bench/omap"), ("head-turn-runner", "%s/target/store-bench/head-turn/runner"), ("head-turn-store", "%s/target/store-bench/head-turn/store")]))])\n' \
+        "$i" "$HOME" "$PWD" "$PWD" "$PWD" "$PWD" "$PWD" "$PWD" > target/store-bench.exec.hdata
     "$i" build core/tools/store_bench --grant Stdin --grant Stdout --grant Stderr \
         --grant Env=PWD --grant ReadOnlyDir=/ \
         --grant "Exec=target/store-bench.exec.hdata hirsel" --dir . -o target/store-bench/prepare
@@ -82,6 +93,8 @@ store_bench() {
 store_bench memory --profile release --host "$PWD/target/store-bench/host"
 store_bench read --profile release --host /tmp/store-bench-host
 store_bench omap --profile dev --host "$PWD/target/store-bench/host" --benchmarks ../hirsel-benchmarks
+store_bench head-turn --host /tmp --kit "$HOME/.cache/hirsel/self-host/hirsel" \
+    --source-rev "$(git rev-parse HEAD)"
 ```
 
 Run `hirsel test core/tools/store_bench --all --grant Fs` from the repository root so the fixture grant

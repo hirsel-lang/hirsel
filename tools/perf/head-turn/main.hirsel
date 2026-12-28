@@ -1,0 +1,360 @@
+// The head-turn command. See README.md.
+
+fn load(h: Host, path: String) -> Result[receipt.Receipt, String] waits {
+    receipt.decode(read(h, path)?)
+}
+
+fn directory(path: String) -> String {
+    match string.rsplit_once(path, "/") {
+        Some((dir, _)) => string.from(dir),
+        None => ".",
+    }
+}
+
+/// Reads a cell's receipt after checking that every raw file still is the one it lists.
+fn checked(h: Host, path: String) -> Result[receipt.Receipt, String] waits {
+    let r = load(h, path)?
+    for a in r.artifacts {
+        if digest(h, "\(directory(path))/\(a.path)")? != a.sha256 {
+            return Error("\(a.path) changed since its receipt")
+        }
+    }
+    Ok(take r)
+}
+
+fn evidence(h: Host, path: String) -> Result[mine.Evidence, String] waits {
+    let r = checked(h, path)?
+    if !r.profiled {
+        return Error("\(path) has no profile")
+    }
+    let dir = directory(path)
+    let allocations = if r.workflow == "matrix" {
+        Some(
+            mine.allocated(
+                read(h, "\(dir)/prof_allocations_short.json")?,
+                read(h, "\(dir)/prof_allocations_long.json")?,
+                r.transactions,
+            )?,
+        )
+    } else {
+        None
+    }
+    Ok(mine.Evidence(
+        cell: take r,
+        cycles: mine.top(read(h, "\(dir)/prof_top.json")?)?,
+        instructions: mine.top(read(h, "\(dir)/prof_top_instructions.json")?)?,
+        allocations: take allocations,
+        missed: mine.missed(read(h, "\(dir)/prof_costs.json")?)?,
+        graph: mine.decode_graph(read(h, "\(dir)/prof_callgraph.json")?)?,
+    ))
+}
+
+fn arm_of(h: Host, paths: List[String]) -> Result[compare.Arm, String] waits {
+    let mut out = compare.Arm(receipts: [], costs: [])
+    for path in paths {
+        let r = checked(h, path)?
+        if r.profiled && r.valid {
+            out.costs = mine.buckets(evidence(h, path)?)?
+        }
+        list.push(mut out.receipts, take r)
+    }
+    Ok(take out)
+}
+
+fn row_name(c: plan.Case) -> String {
+    if c.width == 0 {
+        "\(c.mode)-place"
+    } else {
+        "\(c.mode)-\(c.width)"
+    }
+}
+
+/// The negative control of a row in an earlier run's directory.
+fn control_of(
+    h: Host,
+    r: plan.Run,
+    row: plan.Case,
+) -> Result[Option[compare.Comparison], String] waits {
+    match r.noise {
+        Some(dir) => Ok(Some(compare.decode(read(h, "\(dir)/\(row_name(row))/comparison.json")?)?)),
+        None => Ok(None),
+    }
+}
+
+fn noise_of(c: Option[compare.Comparison]) -> Option[f64] {
+    match c {
+        Some(x) => match compare.delta(x, "tps") {
+            Some(d) => d.noise_pct,
+            None => None,
+        },
+        None => None,
+    }
+}
+
+fn read_run(h: Host, o: plan.Options) -> Result[(plan.Run, List[plan.Case]), String] waits {
+    let r = plan.run(o)?
+    let text = match r.cases {
+        Some(path) => read(h, path)?,
+        None => "",
+    }
+    let rows = plan.rows(r, text)?
+    Ok((take r, take rows))
+}
+
+fn measure(h: Host, out: Stdout, o: plan.Options) -> Result[(), String] waits {
+    let (r, rows) = read_run(h, o)?
+    check_cores(h, r.cpus)?
+    check_cores(h, r.client_cpus)?
+    for cpu in r.client_cpus {
+        if list.contains(r.cpus, cpu) {
+            return Error("CPU \(cpu) is in both CPU sets")
+        }
+    }
+    let host = string.from(string.trim(read(h, "/proc/sys/kernel/hostname")?))
+    fresh_dir(h, r.out)?
+    for row in rows {
+        measure_row(h, out, r, row, host)?
+    }
+    Ok(())
+}
+
+fn measure_row(
+    h: Host,
+    out: Stdout,
+    r: plan.Run,
+    row: plan.Case,
+    host: String,
+) -> Result[(), String] waits {
+    let mut images: List[Image] = []
+    for dir in r.arms {
+        let of = if r.workflow == Matched {
+            clone(row.mode)
+        } else {
+            plan.image_of(row.mode)
+        }
+        list.push(mut images, open_image(h, "\(dir)/\(of)")?)
+    }
+    let control = control_of(h, r, row)?
+    let base = "\(r.out)/\(row_name(row))"
+    let names: List[String] = ["A", "B", "C"]
+    let mut paths: List[List[String]] = [[], [], []]
+    let mut speeds: List[List[f64]] = [[], [], []]
+    let mut all_valid = true
+    for one in plan.schedule(list.len(r.arms), r.blocks, r.profile)? {
+        let mut arm = 0u64
+        for i in 0 .. list.len(names) {
+            if names[i] == one.arm {
+                arm = i
+            }
+        }
+        let p = Place(
+            row: clone(row),
+            cell: clone(one),
+            image: clone(images[arm]),
+            dir: "\(base)/\(one.name)",
+            host: clone(host),
+            plain_tps: if list.is_empty(speeds[arm]) {
+                None
+            } else {
+                Some(model.stats.median_avg_f64(speeds[arm]))
+            },
+            noise_pct: noise_of(control),
+        )
+        let done = if r.workflow == Matched {
+            place_cell(h, r, p)?
+        } else {
+            matrix_cell(h, r, p)?
+        }
+        if !one.profiled {
+            list.push(mut speeds[arm], done.tps)
+        }
+        let mut verdict = "valid"
+        if !done.valid {
+            all_valid = false
+            verdict = "NOT VALID: "
+            string.join(mut verdict, done.refusals, "; ")
+        }
+        print(
+            out, "\(row_name(row)) \(one.name) tps=\(receipt.fixed(done.tps, 1)) instructions/tx=\(receipt.fixed(done.instructions_per_tx, 1)) \(verdict)",
+        )?
+        list.push(mut paths[arm], "\(p.dir)/receipt.json")
+    }
+    if r.profile && list.len(r.arms) > 1 {
+        diff_arms(h, r, base, names)?
+    }
+    if list.len(r.arms) == 1 || !all_valid {
+        return print(out, "\(row_name(row)) has no comparison")
+    }
+    let mut arms: List[compare.Arm] = []
+    for i in 0 .. list.len(r.arms) {
+        list.push(mut arms, arm_of(h, paths[i])?)
+    }
+    let c = compare.compare(arms, control)?
+    if r.negative_control {
+        for own in paths {
+            for path in own {
+                let mut known = load(h, path)?
+                known.no_change_noise_pct = noise_of(Some(clone(c)))
+                put_receipt(h, directory(path), known)?
+            }
+        }
+    }
+    put_comparison(h, "\(base)/comparison", c)?
+    print(out, compare.markdown(c))
+}
+
+fn profiled_transactions(h: Host, dir: String) -> Result[u64, String] waits {
+    let known = load(h, "\(dir)/receipt.json")?
+    let top = mine.top(read(h, "\(dir)/prof_top.json")?)?
+    Ok(cell.whole(top.counted / known.cycles_per_tx))
+}
+
+/// `prof diff` of each later arm's profile against A's, per transaction.
+fn diff_arms(h: Host, r: plan.Run, base: String, names: List[String]) -> Result[(), String] waits {
+    let first = "\(base)/Ap"
+    for i in 1 .. list.len(r.arms) {
+        let other = "\(base)/\(names[i])p"
+        let args = plan.diff_args(
+            "\(first)/cell.hprof",
+            profiled_transactions(h, first)?, "\(other)/cell.hprof",
+            profiled_transactions(h, other)?,
+        )
+        run(h, "\(base)/prof_diff_\(names[i]).json", r.hirsel, args, 60)?
+    }
+    Ok(())
+}
+
+fn put_comparison(h: Host, prefix: String, c: compare.Comparison) -> Result[(), String] waits {
+    write(h, "\(prefix).json", compare.encode(c)?)?
+    write(h, "\(prefix).md", compare.markdown(c))
+}
+
+fn identify(h: Host, out: Stdout, o: plan.Options) -> Result[(), String] waits {
+    let (image, debug) = (plan.required(o, "--image")?, plan.required(o, "--debug")?)
+    let kit = plan.required(o, "--kit")?
+    let to = plan.required(o, "--out")?
+    let dir = directory(to)
+    let inside = fn(path: String) -> Result[String, String] {
+        match string.strip_prefix(path, "\(dir)/") {
+            Some(rest) => Ok(string.from(rest)),
+            None => Error("\(path) is not below \(dir)"),
+        }
+    }
+    let made = Image(
+        schema: IMAGE_SCHEMA,
+        name: "place",
+        image: inside(image)?,
+        debug: inside(debug)?,
+        kit_sha256: digest(h, kit)?,
+        kit_rev: string.from(string.trim(read(h, "\(directory(kit))/revision")?)),
+        source_rev: plan.required(o, "--source-rev")?,
+        image_sha256: digest(h, image)?,
+        debug_sha256: digest(h, debug)?,
+    )
+    if !receipt.is_hex(made.kit_rev, 40) || !receipt.is_hex(made.source_rev, 40) {
+        return Error("a revision is not a full commit hash")
+    }
+    if !string.ends_with(to, "/image.json") {
+        return Error("--out must be an image.json")
+    }
+    let mut raw = ""
+    std.json.push_typed(mut raw, image_format()?, made) ?=> |_| "cannot encode the image receipt"
+    write(h, to, raw)?
+    print(out, raw)
+}
+
+fn compared(h: Host, out: Stdout, o: plan.Options) -> Result[(), String] waits {
+    let mut arms: List[
+        compare.Arm,
+    ] = [
+        arm_of(h, plan.commas(plan.required(o, "--a")?))?,
+        arm_of(h, plan.commas(plan.required(o, "--b")?))?,
+    ]
+    if let Some(c) = plan.value(o, "--c") {
+        list.push(mut arms, arm_of(h, plan.commas(c))?)
+    }
+    let control = match plan.value(o, "--noise") {
+        Some(path) => Some(compare.decode(read(h, path)?)?),
+        None => None,
+    }
+    let c = compare.compare(arms, control)?
+    put_comparison(h, plan.required(o, "--out")?, c)?
+    print(out, compare.markdown(c))
+}
+
+fn mined(h: Host, out: Stdout, o: plan.Options) -> Result[(), String] waits {
+    let found = evidence(h, plan.required(o, "--receipt")?)?
+    let base = match plan.value(o, "--against") {
+        Some(path) => Some(evidence(h, path)?),
+        None => None,
+    }
+    let limit = match plan.value(o, "--limit") {
+        Some(n) => int.parse_uint(n, 10) ?=> |_| "--limit needs a whole number",
+        None => 20,
+    }
+    let report = mine.report(found, base, limit)?
+    let prefix = plan.required(o, "--out")?
+    write(h, "\(prefix).json", mine.encode(report)?)?
+    write(h, "\(prefix).md", mine.markdown(report))?
+    print(out, mine.markdown(report))
+}
+
+fn command(h: Host, out: Stdout, argv: List[String]) -> Result[(), String] waits {
+    let o = plan.options(argv)?
+    if list.is_empty(o.words) {
+        return Error(plan.USAGE)
+    }
+    match o.words[0] {
+        "plan" => {
+            let (r, rows) = read_run(h, o)?
+            print(out, string.from(string.trim(plan.show(r, rows)?)))
+        },
+        "run" => measure(h, out, o),
+        "identify" => identify(h, out, o),
+        "receipt" => {
+            if list.len(o.words) < 2 {
+                return Error(plan.USAGE)
+            }
+            let mut bad = 0u64
+            for i in 1 .. list.len(o.words) {
+                let r = checked(h, o.words[i])?
+                print(out, receipt.markdown(r))?
+                if !r.valid {
+                    bad += 1
+                }
+            }
+            if bad > 0 {
+                Error("\(bad) receipts are not valid")
+            } else {
+                Ok(())
+            }
+        },
+        "compare" => compared(h, out, o),
+        "mine" => mined(h, out, o),
+        _ => Error(plan.USAGE),
+    }
+}
+
+pub fn main(
+    argv: Args,
+    files: Dir,
+    clock: Clock,
+    shell: HostExec,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    let mut words: List[String] = []
+    for i in 0 .. args.len(argv) {
+        if let Some(word) = args.get(argv, i) {
+            list.push(mut words, string.from(word))
+        }
+    }
+    let h = Host(files: files, exec: shell, clock: clock)
+    match command(h, out, words) {
+        Ok(()) => Ok(()),
+        Error(why) => {
+            let _ = stderr.write(err, "head-turn: \(why)\n")
+            Error(Exit(status: 65))
+        },
+    }
+}

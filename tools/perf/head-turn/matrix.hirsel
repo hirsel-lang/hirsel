@@ -1,0 +1,262 @@
+// One cell of the width matrix, and the profile every kind of cell shares.
+
+/// What a cell belongs to.
+type Place {
+    row: plan.Case,
+    cell: plan.Cell,
+    image: Image,
+    dir: String,
+    host: String,
+    plain_tps: Option[f64],
+    noise_pct: Option[f64]
+}
+
+/// The seconds of a matrix profile, and how long its process runs past its setup. The rest is for
+/// the profiler to start and stop while the process is still in its turns.
+const WINDOW_S: u64 = 5
+
+const PROFILED_RUN_S: u64 = 15
+
+const RECORD_S: u64 = 3
+
+fn begun(r: plan.Run, workflow: String, p: Place, start: Start) -> receipt.Receipt {
+    let mut out = cell.blank(workflow, p.row.mode)
+    out.arm = clone(p.cell.arm)
+    out.cell = clone(p.cell.name)
+    out.host = clone(p.host)
+    out.governor = clone(start.governor)
+    out.start_load1 = start.load1
+    out.cooldown_s = float.from_int(r.cooldown_s)
+    out.cpu_set = clone(r.cpus)
+    out.client_cpu_set = clone(r.client_cpus)
+    out.kit_sha256 = clone(p.image.kit_sha256)
+    out.kit_rev = clone(p.image.kit_rev)
+    out.source_rev = clone(p.image.source_rev)
+    out.image_sha256 = clone(p.image.image_sha256)
+    out.debug_sha256 = clone(p.image.debug_sha256)
+    out.is_negative_control = r.negative_control
+    out.profiled = p.cell.profiled
+    out.no_change_noise_pct = p.noise_pct
+    out
+}
+
+fn put_receipt(h: Host, dir: String, r: receipt.Receipt) -> Result[(), String] waits {
+    let done = receipt.sealed(clone(r))
+    write(h, "\(dir)/receipt.json", receipt.encode(done)?)?
+    write(h, "\(dir)/receipt.md", receipt.markdown(done))
+}
+
+fn keep_clocks(mut out: receipt.Receipt, seen: Clocks) {
+    out.observed_freq_mhz_min = seen.min_mhz
+    out.observed_freq_mhz_max = seen.max_mhz
+}
+
+/// Counts one matrix process. Its three raw files are the output, perf's and GNU time's.
+fn count(
+    h: Host,
+    r: plan.Run,
+    p: Place,
+    rounds: u64,
+    out: String,
+    stat: String,
+    time: String,
+) -> Result[(cell.Counted, Clocks), String] waits {
+    let log = "\(p.dir)/\(out)"
+    let args = plan.matrix_args(
+        r,
+        p.image.image,
+        p.row,
+        rounds, "\(p.dir)/\(stat)", "\(p.dir)/\(time)",
+    )
+    let mut child = spawn(h, log, "taskset", args)?
+    let seen = watch(h, mut child, r.cpus, "the workload", log, 600)?
+    let counted = cell.counted(
+        read(h, log)?,
+        read(h, "\(p.dir)/\(stat)")?,
+        read(h, "\(p.dir)/\(time)")?,
+        p.row,
+        rounds,
+    )?
+    Ok((take counted, take seen))
+}
+
+fn matrix_cell(h: Host, r: plan.Run, p: Place) -> Result[receipt.Receipt, String] waits {
+    let start = start_cell(h, r)?
+    fresh_dir(h, p.dir)?
+    let mut out = begun(r, "matrix", p, start)
+    let rounds = p.row.rounds
+    let (short, _) = count(h, r, p, rounds, "short.out", "short.stat", "short.time")?
+    let (long, seen) = count(h, r, p, rounds * 2, "cell.out", "perf.stat", "cell.time")?
+    keep_clocks(mut out, seen)
+    cell.matrix(mut out, p.row, short, long)?
+    if p.cell.profiled {
+        profile_matrix(h, r, p, short, long, mut out)?
+    }
+    out.artifacts = artifacts(h, p.dir)?
+    put_receipt(h, p.dir, out)?
+    Ok(receipt.sealed(take out))
+}
+
+/// The process number of a child that `spawn` started.
+fn pid_of(h: Host, log: String) -> Result[u64, String] waits {
+    let until = int.saturating_add(now(h), 5 * SECOND)
+    while now(h) < until {
+        if let Ok(n) = int.parse_uint(string.trim(or_empty(read(h, "\(log).pid"))), 10) {
+            return Ok(n)
+        }
+        pause(h, SECOND / 200)
+    }
+    Error("the child of \(log) did not start")
+}
+
+fn still_runs(h: Host, mut p: Proc, what: String) -> Result[(), String] waits {
+    match exec.wait(mut p, after(h, 0)) {
+        Error(TimedOut) => Ok(()),
+        Ok(Exited(_) | Signalled(_)) | Error(Denied | Aborted | Other(..)) => {
+            Error("\(what) ended too early")
+        },
+    }
+}
+
+/// Profiles a warm matrix process, then records it once with perf and counts its allocations.
+/// Each has its own process, so none disturbs another.
+fn profile_matrix(
+    h: Host,
+    r: plan.Run,
+    p: Place,
+    short: cell.Counted,
+    long: cell.Counted,
+    mut out: receipt.Receipt,
+) -> Result[(), String] waits {
+    let setup_ms = float.from_int(1000) * cell.setup_ns(short, long) / 1.0e9
+    let delay_ms = 300 + cell.whole(setup_ms)
+    let rounds = cell.rounds_for(short, long, p.row.rounds, PROFILED_RUN_S)
+    let log = "\(p.dir)/profiled.out"
+    let hprof = "\(p.dir)/cell.hprof"
+    let mut child = spawn(h, log, "taskset", plan.bare_args(r, p.image.image, p.row, rounds))?
+    let pid = pid_of(h, log)?
+    pause(h, delay_ms * 1000000)
+    run(
+        h, "\(p.dir)/attach.log",
+        r.hirsel,
+        plan.prof_attach_args(pid, p.image.debug, 0, WINDOW_S, false, hprof),
+        60,
+    )?
+    still_runs(h, mut child, "the profiled workload")?
+    finish(h, mut child, "the profiled workload", log, 120)?
+    let line = cell.workload(read(h, log)?, p.row, rounds)?
+    let head: f64 = float.from_int(line.head_ns) / float.from_int(line.calls)
+    out.tps = 1.0e9 / head
+    out.head_wall_ns_per_tx = Some(head)
+    if let Some(plain) = p.plain_tps {
+        out
+            .profiling_overhead_pct = Some(cell.overhead_pct(
+            plain,
+            out.tps,
+            float.from_int(WINDOW_S),
+            float.from_int(line.head_ns) / 1.0e9,
+        ))
+    }
+    let recorded = cell.rounds_for(short, long, p.row.rounds, RECORD_S)
+    run(
+        h, "\(p.dir)/record.log",
+        "taskset",
+        plan.matrix_record_args(r, p.image.image, p.row, recorded, delay_ms, "\(p.dir)/perf.data"),
+        120,
+    )?
+    let mut captures: List[(String, List[String])] = []
+    let mut answers: List[(String, List[String])] = []
+    for (name, n) in [("short", p.row.rounds), ("long", p.row.rounds * 2)] {
+        let archive = "\(p.dir)/memory_\(name).hprof"
+        list.push(
+            mut captures,
+            (
+                "\(p.dir)/memory_\(name).log",
+                plan.memory_args(p.image.image, p.image.debug, p.row, n, archive),
+            ),
+        )
+        list.push(
+            mut answers,
+            ("\(p.dir)/prof_allocations_\(name).json", plan.allocations_args(archive)),
+        )
+    }
+    for jobs in [take captures, take answers] {
+        for ended in together(h, r.hirsel, jobs, 120)? {
+            clone(ended)?
+        }
+    }
+    ask(h, r, p, hprof)?
+    keep_profile(h, p.dir, mut out)
+}
+
+fn keep_profile(h: Host, dir: String, mut out: receipt.Receipt) -> Result[(), String] waits {
+    let top = mine.top(read(h, "\(dir)/prof_top.json")?)?
+    out.profile_image_sha256 = Some(clone(top.image_sha256))
+    out.profile_debug_sha256 = Some(clone(top.debug_sha256))
+    out.profile_ranking = Some(clone(top.ranking))
+    Ok(())
+}
+
+/// Answers every query of a finished capture beside it, then the callers, callees and annotation
+/// of its most expensive functions. A query that a capture cannot answer keeps prof's reason; the
+/// ranking and the costs must answer.
+fn ask(h: Host, r: plan.Run, p: Place, hprof: String) -> Result[(), String] waits {
+    let mut questions: List[(String, List[String])] = []
+    for (name, args) in plan.queries(hprof) {
+        list.push(mut questions, ("\(p.dir)/\(name)", clone(args)))
+    }
+    let asked = together(h, r.hirsel, questions, 120)?
+    for i in 0 .. list.len(questions) {
+        let name = questions[i].0
+        if string.contains(name, "/prof_top") || string.ends_with(name, "/prof_costs.json") {
+            clone(asked[i])?
+        }
+    }
+    let top = mine.top(read(h, "\(p.dir)/prof_top.json")?)?
+    let names = mine.focus(top, 8)
+    fresh_dir(h, "\(p.dir)/annotations")?
+    fresh_dir(h, "\(p.dir)/graph")?
+    let mut graphs: List[(String, List[String])] = []
+    let mut pages: List[(String, List[String])] = []
+    for i in 0 .. list.len(names) {
+        for side in ["callers", "callees"] {
+            list.push(
+                mut graphs,
+                ("\(p.dir)/graph/\(i + 1).\(side).json", plan.graph_args(side, hprof, names[i])),
+            )
+        }
+        list.push(
+            mut pages,
+            (
+                "\(p.dir)/annotations/\(i + 1).json",
+                plan.annotate_args(hprof, names[i], p.image.debug),
+            ),
+        )
+    }
+    for ended in together(h, r.hirsel, graphs, 120)? {
+        clone(ended)?
+    }
+    let shown = together(h, r.hirsel, pages, 120)?
+    let mut functions: List[mine.Graph] = []
+    for i in 0 .. list.len(names) {
+        let page = pages[i].0
+        if result.is_err(shown[i]) {
+            std.file.remove(h.files, plan.below_root(page)?) ?=> |_| "cannot remove \(page)"
+        }
+        list.push(
+            mut functions,
+            mine.Graph(
+                def_path: clone(names[i]),
+                callers: mine.neighbours(read(h, graphs[2 * i].0)?, 5)?,
+                callees: mine.neighbours(read(h, graphs[2 * i + 1].0)?, 5)?,
+                annotation: if result.is_ok(shown[i]) {
+                    Some("annotations/\(i + 1).json")
+                } else {
+                    None
+                },
+            ),
+        )
+    }
+    let graph = mine.Callgraph(schema: mine.CALLGRAPH_SCHEMA, functions: take functions)
+    write(h, "\(p.dir)/prof_callgraph.json", mine.encode_graph(graph)?)
+}

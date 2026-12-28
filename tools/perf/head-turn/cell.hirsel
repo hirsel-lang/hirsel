@@ -1,0 +1,519 @@
+// From the raw outputs of one cell to the numbers of its receipt.
+
+/// A receipt of one cell with nothing measured yet. It is not valid until every field is filled.
+pub fn blank(workflow: String, mode: String) -> receipt.Receipt {
+    receipt.Receipt(
+        schema: receipt.SCHEMA,
+        workflow: clone(workflow),
+        mode: clone(mode),
+        arm: "",
+        cell: "",
+        host: "",
+        width: None,
+        clients: None,
+        depth: None,
+        transactions: 0,
+        tps: 0.0,
+        mean_ms: None,
+        p95_ms: None,
+        p99_ms: None,
+        p99_over_mean: None,
+        head_wall_ns_per_tx: None,
+        serve_wall_ns_per_tx: None,
+        head_user_cpu_us_per_tx: None,
+        head_kernel_cpu_us_per_tx: None,
+        serve_user_cpu_us_per_tx: None,
+        serve_kernel_cpu_us_per_tx: None,
+        user_cpu_us_per_tx: 0.0,
+        kernel_cpu_us_per_tx: 0.0,
+        instructions_per_tx: 0.0,
+        cycles_per_tx: 0.0,
+        ipc: 0.0,
+        branches_per_tx: 0.0,
+        branch_misses_per_tx: 0.0,
+        cache_misses_per_tx: 0.0,
+        faults_minor: 0,
+        faults_major: 0,
+        rss_kib: 0,
+        governor: "",
+        observed_freq_mhz_min: 0.0,
+        observed_freq_mhz_max: 0.0,
+        cpu_set: [],
+        client_cpu_set: [],
+        kit_sha256: "",
+        kit_rev: "",
+        source_rev: "",
+        image_sha256: "",
+        debug_sha256: "",
+        warmup_boundary: receipt.Warmup(warmup_s: 0.0, measured_s: 0.0, warmup_excluded: false),
+        cooldown_s: 0.0,
+        start_load1: -1.0,
+        oracle_passed: false,
+        oracle_sha256: None,
+        sigkill_reopen_passed: None,
+        sigkill_reopen_ms: None,
+        durable_prefix_passed: None,
+        is_negative_control: false,
+        profiled: false,
+        profile_image_sha256: None,
+        profile_debug_sha256: None,
+        profile_ranking: None,
+        profiling_overhead_pct: None,
+        no_change_noise_pct: None,
+        artifacts: [],
+        valid: false,
+        refusals: [],
+    )
+}
+
+/// The line a matrix image prints once its own checks passed.
+pub type Line: key {
+    calls: u64,
+    head_ns: u64
+}
+
+fn after(words: String, name: String) -> Option[u64] {
+    let mut at = 0u64
+    while let Some((word, next)) = string.next_split(words, at, " ") {
+        at = next
+        if let Some(rest) = string.strip_prefix(word, name) {
+            return match int.parse_uint(rest, 10) {
+                Ok(n) => Some(n),
+                Error(_) => None,
+            }
+        }
+    }
+    None
+}
+
+/// Reads that line, refused unless it is of this row and has every call.
+pub fn workload(raw: String, c: plan.Case, rounds: u64) -> Result[Line, String] {
+    let line = string.trim(raw)
+    if !string.starts_with(line, "\(c.mode) width=\(c.width) ") {
+        return Error("the workload did not finish \(c.mode) \(c.width)")
+    }
+    let (Some(calls), Some(head)) = (after(line, "calls="), after(line, "head_ns=")) else {
+        return Error("the workload printed no calls or no head_ns")
+    }
+    if calls != c.width * rounds || head == 0 {
+        return Error("the workload made \(calls) calls, not \(c.width * rounds)")
+    }
+    Ok(Line(calls: calls, head_ns: head))
+}
+
+/// The counters of one process or of one window, in `plan.cell_events` order.
+pub type Counters: key {
+    instructions: u64,
+    cycles: u64,
+    branches: u64,
+    branch_misses: u64,
+    cache_misses: u64,
+    minor: u64,
+    major: u64,
+    duration_ns: u64,
+    user_ns: u64,
+    system_ns: u64
+}
+
+/// Reads one `perf stat -x ';'` file. Only a counted child has its own CPU time there.
+pub fn counters(raw: String, child: bool) -> Result[Counters, String] {
+    let mut wanted = plan.cell_events()
+    if child {
+        for e in plan.child_events() {
+            list.push(mut wanted, clone(e))
+        }
+    }
+    let found = perf_host.counters.parse_either(raw, wanted)
+        ?=> |e| perf_host.counters.count_error_text(e)
+    let at = fn(i: u64) -> u64 {
+        found[i].value
+    }
+    Ok(Counters(
+        instructions: at(0),
+        cycles: at(1),
+        branches: at(2),
+        branch_misses: at(3),
+        cache_misses: at(4),
+        minor: at(5),
+        major: at(6),
+        duration_ns: at(7),
+        user_ns: if child {
+            at(8)
+        } else {
+            0
+        },
+        system_ns: if child {
+            at(9)
+        } else {
+            0
+        },
+    ))
+}
+
+/// One counted matrix process.
+pub type Counted {
+    line: Line,
+    counters: Counters,
+    rss_kib: u64
+}
+
+pub fn counted(
+    out: String,
+    stat: String,
+    time: String,
+    c: plan.Case,
+    rounds: u64,
+) -> Result[Counted, String] {
+    let usage = perf_host.resources.parse_time(time) ?=> |_| "GNU time wrote no usage"
+    if usage.note != Plain {
+        return Error("the workload did not exit normally")
+    }
+    Ok(Counted(
+        line: workload(out, c, rounds)?,
+        counters: counters(stat, true)?,
+        rss_kib: usage.rss_bytes / 1024,
+    ))
+}
+
+/// x without its fraction, or 0 when it is not a count.
+pub fn whole(x: f64) -> u64 {
+    let n: Result[u64, FloatError] = float.to_int(x)
+    result.unwrap_or(n, 0)
+}
+
+fn less(long: u64, short: u64) -> f64 {
+    float.from_int(int.saturating_sub(long, short))
+}
+
+/// The setup both lengths share, in nanoseconds: what the shorter run has beyond its calls.
+pub fn setup_ns(short: Counted, long: Counted) -> f64 {
+    let step = less(long.counters.duration_ns, short.counters.duration_ns)
+    let calls = less(long.line.calls, short.line.calls)
+    let own = step / calls * float.from_int(short.line.calls)
+    let setup = float.from_int(short.counters.duration_ns) - own
+    if setup > 0.0 {
+        setup
+    } else {
+        0.0
+    }
+}
+
+fn per_tx(mut r: receipt.Receipt, x: Counters, n: f64) {
+    let of = fn(v: u64) -> f64 {
+        float.from_int(v) / n
+    }
+    r.instructions_per_tx = of(x.instructions)
+    r.cycles_per_tx = of(x.cycles)
+    r.ipc = float.from_int(x.instructions) / float.from_int(x.cycles)
+    r.branches_per_tx = of(x.branches)
+    r.branch_misses_per_tx = of(x.branch_misses)
+    r.cache_misses_per_tx = of(x.cache_misses)
+    r.faults_minor = x.minor
+    r.faults_major = x.major
+}
+
+/// Fills in a matrix cell from the same row at two lengths. The two processes share their setup,
+/// so what the longer one has more of is the cost of its extra calls.
+pub fn matrix(
+    mut r: receipt.Receipt,
+    c: plan.Case,
+    short: Counted,
+    long: Counted,
+) -> Result[(), String] {
+    let (x, y) = (short.counters, long.counters)
+    if long.line.calls <= short.line.calls
+        || long.line.head_ns <= short.line.head_ns
+        || y.instructions <= x.instructions
+        || y.cycles <= x.cycles
+        || y.duration_ns <= x.duration_ns
+        || cpu_ns(y) <= cpu_ns(x) {
+        return Error("the longer run did not cost more than the shorter one")
+    }
+    let step = Counters(
+        instructions: y.instructions - x.instructions,
+        cycles: y.cycles - x.cycles,
+        branches: int.saturating_sub(y.branches, x.branches),
+        branch_misses: int.saturating_sub(y.branch_misses, x.branch_misses),
+        cache_misses: int.saturating_sub(y.cache_misses, x.cache_misses),
+        minor: int.saturating_sub(y.minor, x.minor),
+        major: int.saturating_sub(y.major, x.major),
+        duration_ns: y.duration_ns - x.duration_ns,
+        user_ns: int.saturating_sub(y.user_ns, x.user_ns),
+        system_ns: int.saturating_sub(y.system_ns, x.system_ns),
+    )
+    let n = less(long.line.calls, short.line.calls)
+    let head = less(long.line.head_ns, short.line.head_ns)
+    r.width = Some(c.width)
+    r.transactions = long.line.calls - short.line.calls
+    r.tps = n / head * 1.0e9
+    r.head_wall_ns_per_tx = Some(head / n)
+    per_tx(mut r, step, n)
+    r.user_cpu_us_per_tx = float.from_int(step.user_ns) / 1000.0 / n
+    r.kernel_cpu_us_per_tx = float.from_int(step.system_ns) / 1000.0 / n
+    r.rss_kib = long.rss_kib
+    r.oracle_passed = true
+    r
+        .warmup_boundary = receipt.Warmup(
+        warmup_s: setup_ns(short, long) / 1.0e9,
+        measured_s: float.from_int(step.duration_ns) / 1.0e9,
+        warmup_excluded: true,
+    )
+    Ok(())
+}
+
+fn cpu_ns(x: Counters) -> u64 {
+    x.user_ns + x.system_ns
+}
+
+/// The turns of a run that lasts at least `seconds` past its setup. Turns are sized by their CPU
+/// time, which a busy host does not stretch as it does their duration.
+pub fn rounds_for(short: Counted, long: Counted, rounds: u64, seconds: u64) -> u64 {
+    let step = less(cpu_ns(long.counters), cpu_ns(short.counters))
+    let more = float.from_int(seconds) * 1.0e9 / step * float.from_int(rounds)
+    order.max(whole(more), rounds)
+}
+
+/// The slowdown of a profiled run in percent. The profiler watched `window_s` of the `run_s`
+/// seconds that `profiled` covers, so the slowdown inside the window is larger by that ratio.
+pub fn overhead_pct(plain: f64, profiled: f64, window_s: f64, run_s: f64) -> f64 {
+    let scale = if window_s > 0.0 && window_s < run_s {
+        run_s / window_s
+    } else {
+        1.0
+    }
+    (plain / profiled - 1.0) * 100.0 * scale
+}
+
+/// The whole account table, as the native driver reports it. `checksum` covers the balance and
+/// version of every account.
+pub type Totals: key {
+    count: String,
+    sum: String,
+    min: String,
+    changed: String,
+    checksum: String
+}
+
+/// The totals in the last line that a driver `seed` (`seeded`) or `verify` (`verified`) printed.
+pub fn totals(raw: String, command: String) -> Result[Totals, String] {
+    let mut last = ""
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(raw, at) {
+        at = next
+        if string.starts_with(string.trim(line), "{") {
+            last = string.from(line)
+        }
+    }
+    region g {
+        let doc = std.json.parse(g, last) ?=> |_| "the driver printed no totals"
+        let base = "/\(command)/totals"
+        Ok(Totals(
+            count: fields.need(fields.text(doc, "\(base)/count"), "account count")?,
+            sum: fields.need(fields.text(doc, "\(base)/sum"), "balance sum")?,
+            min: fields.need(fields.text(doc, "\(base)/min"), "least balance")?,
+            changed: fields.need(fields.text(doc, "\(base)/changed"), "changed count")?,
+            checksum: fields.need(fields.text(doc, "\(base)/checksum"), "checksum")?,
+        ))
+    }
+}
+
+/// Whether t has every account, the money that was seeded and no debt.
+pub fn conserved(t: Totals) -> bool {
+    let money = receipt.ACCOUNTS * INITIAL
+    t.count == "\(receipt.ACCOUNTS)"
+        && t.sum == "\(money)"
+        && result.is_ok(int.parse_uint(t.min, 10))
+}
+
+const INITIAL: u64 = 1000000000
+
+/// The checksum of the accounts after exactly the acknowledged transfers. The driver keeps one
+/// little-endian f64 change per account, and the table digests each account's number (u32) and
+/// balance (u64), little-endian.
+pub fn acknowledged(changes: Bytes) -> Result[String, String] {
+    if list.len(changes) != receipt.ACCOUNTS * 8 {
+        return Error("the driver kept \(list.len(changes)) bytes of changes")
+    }
+    let mut sum = std.sha256.start()
+    let mut row: Bytes = list.with_capacity(12)
+    for account in 0 .. receipt.ACCOUNTS {
+        let mut bits = 0u64
+        for i in 0u64 .. 8 {
+            bits = bits | (int.widen(changes[account * 8 + i]) << 8 * i)
+        }
+        let balance = float.from_int(INITIAL) + float.from_bits64(bits)
+        if balance < 0.0 {
+            return Error("account \(account) is in debt")
+        }
+        let units = whole(balance)
+        list.clear(mut row)
+        for i in 0u64 .. 4 {
+            list.push(mut row, int.truncate(account >> 8 * i))
+        }
+        for i in 0u64 .. 8 {
+            list.push(mut row, int.truncate(units >> 8 * i))
+        }
+        std.sha256.add(mut sum, row, 0, list.len(row))
+    }
+    Ok(std.sha256.hex_of(std.sha256.finish(sum)))
+}
+
+/// What the driver measured in its window.
+pub type Driven {
+    tps: f64,
+    mean_ms: f64,
+    p95_ms: f64,
+    p99_ms: f64,
+    completed: u64
+}
+
+/// Reads the driver's result. It refuses a run with a failed call, or one whose calls did not all
+/// go over the wire as the mode says: `NumberedStart` for recovered and `OnceStart` for send-once.
+pub fn driven(raw: String, mode: String) -> Result[Driven, String] {
+    let start = if mode == "recovered" {
+        "NumberedStart"
+    } else {
+        "OnceStart"
+    }
+    region g {
+        let doc = std.json.parse(g, raw) ?=> |_| "the driver wrote no JSON"
+        if member_count(std.json.pointer(doc, "/result/failures")) != Some(0)
+            || member_count(std.json.pointer(doc, "/result/warmup_failures")) != Some(0) {
+            return Error("the driver had a failed call")
+        }
+        if fields.natural(doc, "/result/failed") != Some(0)
+            || fields.natural(doc, "/wire/failures_not_retained") != Some(0) {
+            return Error("the driver lost a call")
+        }
+        if fields.natural(doc, "/max_inflight_per_worker") != Some(receipt.DEPTH)
+            || fields.natural(doc, "/wire/dials") != Some(receipt.CLIENTS) {
+            return Error("the driver did not run 32 clients at depth 40")
+        }
+        let submitted = fields.need(fields.natural(doc, "/wire/submitted"), "submitted calls")?
+        let sent = option.unwrap_or(fields.natural(doc, "/wire/starts/\(start)"), 0)
+        if member_count(std.json.pointer(doc, "/wire/starts")) != Some(1) || sent == 0 {
+            return Error("\(mode) did not start every call with \(start)")
+        }
+        if mode == "send-once" && sent != submitted {
+            return Error("\(mode) started \(sent) of \(submitted) calls")
+        }
+        Ok(Driven(
+            tps: fields.need(fields.number(doc, "/result/tps"), "rate")?,
+            mean_ms: fields.need(fields.number(doc, "/result/mean_ms"), "mean")?,
+            p95_ms: fields.need(fields.number(doc, "/result/p95_ms"), "p95")?,
+            p99_ms: fields.need(fields.number(doc, "/result/p99_ms"), "p99")?,
+            completed: fields.need(fields.natural(doc, "/result/completed_total"), "total")?,
+        ))
+    }
+}
+
+fn member_count(x: Option[View[std.json.Json]]) -> Option[u64] {
+    let Some(Obj(ms)) = x else {
+        return None
+    }
+    Some(seq.len(ms))
+}
+
+/// The evidence of one Place cell. `window` counts the Place alone inside the measured seconds and
+/// opened `late_s` after they began. `user_us` and `system_us` are its cgroup's over `cpu_s`.
+/// `reopened` is after the SIGKILL.
+pub type Served {
+    driven: Driven,
+    window: Counters,
+    late_s: f64,
+    cpu_s: f64,
+    user_us: u64,
+    system_us: u64,
+    rss_kib: u64,
+    seeded: Totals,
+    verified: Totals,
+    reopened: Totals,
+    acknowledged: String,
+    reopen_ms: f64
+}
+
+/// Fills in a Place cell. The driver warms up before its measured seconds, so counters that open
+/// and close inside those hold no warm-up.
+pub fn place(mut r: receipt.Receipt, s: Served, warmup_s: u64, seconds: u64) -> Result[(), String] {
+    let window_s: f64 = float.from_int(s.window.duration_ns) / 1.0e9
+    let n = s.driven.tps * window_s
+    let cpu_n = s.driven.tps * s.cpu_s
+    if !(n > 0.0) || !(cpu_n > 0.0) || s.window.cycles == 0 {
+        return Error("nothing was measured")
+    }
+    r.clients = Some(receipt.CLIENTS)
+    r.depth = Some(receipt.DEPTH)
+    r.transactions = whole(s.driven.tps * float.from_int(seconds))
+    r.tps = s.driven.tps
+    r.mean_ms = Some(s.driven.mean_ms)
+    r.p95_ms = Some(s.driven.p95_ms)
+    r.p99_ms = Some(s.driven.p99_ms)
+    r.p99_over_mean = Some(s.driven.p99_ms / s.driven.mean_ms)
+    per_tx(mut r, s.window, n)
+    r.user_cpu_us_per_tx = float.from_int(s.user_us) / cpu_n
+    r.kernel_cpu_us_per_tx = float.from_int(s.system_us) / cpu_n
+    r.rss_kib = s.rss_kib
+    r
+        .oracle_passed = conserved(s.seeded)
+        && s.seeded.changed == "0"
+        && conserved(s.verified)
+        && s.verified.changed != "0"
+        && s.verified.checksum == s.acknowledged
+    r.oracle_sha256 = Some(clone(s.verified.checksum))
+    r.sigkill_reopen_passed = Some(s.reopened == s.verified)
+    r.sigkill_reopen_ms = Some(s.reopen_ms)
+    r.durable_prefix_passed = Some(s.reopened.checksum == s.acknowledged)
+    r
+        .warmup_boundary = receipt.Warmup(
+        warmup_s: float.from_int(warmup_s),
+        measured_s: window_s,
+        warmup_excluded: warmup_s > 0
+            && s.late_s >= 0.0
+            && s.late_s + window_s <= float.from_int(seconds),
+    )
+    Ok(())
+}
+
+fn half(
+    r: receipt.Receipt,
+    user: mine.Profile,
+    both: mine.Profile,
+    roots: List[String],
+    name: String,
+) -> Result[(f64, f64), String] {
+    let (Some(a), Some(b)) = (mine.share_of(user, roots), mine.share_of(both, roots)) else {
+        return Error("the profile has no sample below \(name)")
+    }
+    mine.side(a, b, r.user_cpu_us_per_tx, r.kernel_cpu_us_per_tx)
+}
+
+/// Head and Serve of a Place cell from its two captures.
+pub fn split(mut r: receipt.Receipt, user: mine.Profile, both: mine.Profile) -> Result[(), String] {
+    let (head_user, head_kernel) = half(r, user, both, mine.head_roots(), "Head")?
+    let (serve_user, serve_kernel) = half(r, user, both, mine.serve_roots(), "Serve")?
+    r.head_user_cpu_us_per_tx = Some(head_user)
+    r.head_kernel_cpu_us_per_tx = Some(head_kernel)
+    r.serve_user_cpu_us_per_tx = Some(serve_user)
+    r.serve_kernel_cpu_us_per_tx = Some(serve_kernel)
+    r.head_wall_ns_per_tx = Some((head_user + head_kernel) * 1000.0)
+    r.serve_wall_ns_per_tx = Some((serve_user + serve_kernel) * 1000.0)
+    Ok(())
+}
+
+/// Whether `/proc/net/tcp` has a socket listening on 127.0.0.1 at port.
+pub fn listening(table: String, port: u64) -> bool {
+    let digits = "0123456789ABCDEF"
+    let mut address = "0100007F:"
+    for i in 0u64 .. 4 {
+        let nibble = port >> 12 - 4 * i & 15
+        string.push(mut address, string.slice(digits, nibble, nibble + 1))
+    }
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(table, at) {
+        at = next
+        if string.contains(line, ": \(address) 00000000:0000 0A ") {
+            return true
+        }
+    }
+    false
+}

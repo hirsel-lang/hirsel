@@ -1,0 +1,401 @@
+// Two or three arms of one row against each other. An arm is the median of its cells. A change
+// counts only when it is larger than what the same image shows against itself.
+
+pub const SCHEMA: String = "hirsel-head-turn-comparison/v1"
+
+/// The per-transaction cost of one bucket or counter, from a profile or from perf.
+pub type Cost: codec {
+    name: String,
+    per_tx: f64
+}
+
+/// One arm: its receipts, and the bucket costs of its profiled cell when it has one.
+pub type Arm {
+    receipts: List[receipt.Receipt],
+    costs: List[Cost]
+}
+
+/// `noise_pct` is the larger of the negative control's change and the spread of any arm's own
+/// cells. Without a negative control nothing clears.
+pub type Delta: codec {
+    metric: String,
+    higher_is_better: bool,
+    a: f64,
+    b: f64,
+    c: Option[f64],
+    b_change: f64,
+    b_pct: Option[f64],
+    c_change: Option[f64],
+    c_pct: Option[f64],
+    noise_pct: Option[f64],
+    b_clears_noise: bool,
+    c_clears_noise: Option[bool]
+}
+
+pub type Comparison: codec {
+    schema: String,
+    workflow: String,
+    mode: String,
+    width: Option[u64],
+    is_negative_control: bool,
+    cells_a: List[String],
+    cells_b: List[String],
+    cells_c: List[String],
+    image_a: String,
+    image_b: String,
+    image_c: Option[String],
+    deltas: List[Delta]
+}
+
+/// The change from a to b as a percentage of a, or None when a is zero.
+pub fn percent(a: f64, b: f64) -> Option[f64] {
+    if float.eq(a, 0.0) {
+        None
+    } else {
+        Some((b - a) / a * 100.0)
+    }
+}
+
+fn magnitude(x: f64) -> f64 {
+    if x < 0.0 {
+        0.0 - x
+    } else {
+        x
+    }
+}
+
+fn order_max(a: f64, b: f64) -> f64 {
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+type Metric {
+    name: String,
+    higher: bool,
+    values: List[List[f64]]
+}
+
+fn measures(r: receipt.Receipt) -> List[(String, bool, Option[f64])] {
+    [
+        ("tps", true, Some(r.tps)),
+        ("mean_ms", false, r.mean_ms),
+        ("p95_ms", false, r.p95_ms),
+        ("p99_ms", false, r.p99_ms),
+        ("p99_over_mean", false, r.p99_over_mean),
+        ("head_wall_ns_per_tx", false, r.head_wall_ns_per_tx),
+        ("serve_wall_ns_per_tx", false, r.serve_wall_ns_per_tx),
+        ("head_user_cpu_us_per_tx", false, r.head_user_cpu_us_per_tx),
+        ("head_kernel_cpu_us_per_tx", false, r.head_kernel_cpu_us_per_tx),
+        ("serve_user_cpu_us_per_tx", false, r.serve_user_cpu_us_per_tx),
+        ("serve_kernel_cpu_us_per_tx", false, r.serve_kernel_cpu_us_per_tx),
+        ("user_cpu_us_per_tx", false, Some(r.user_cpu_us_per_tx)),
+        ("kernel_cpu_us_per_tx", false, Some(r.kernel_cpu_us_per_tx)),
+        ("instructions", false, Some(r.instructions_per_tx)),
+        ("cycles", false, Some(r.cycles_per_tx)),
+        ("branches", false, Some(r.branches_per_tx)),
+        ("branch_misses", false, Some(r.branch_misses_per_tx)),
+        ("cache_misses", false, Some(r.cache_misses_per_tx)),
+        ("rss_kib", false, Some(float.from_int(r.rss_kib))),
+        ("sigkill_reopen_ms", false, r.sigkill_reopen_ms),
+    ]
+}
+
+/// A plain cell measures speed and counters. Only the profiled cell can separate Head from Serve
+/// in a Place, so those come from it.
+fn from_profile(name: String, r: receipt.Receipt) -> bool {
+    r.workflow == "place"
+        && (string.starts_with(name, "head_") || string.starts_with(name, "serve_"))
+}
+
+fn same_row(a: receipt.Receipt, b: receipt.Receipt) -> Result[(), String] {
+    let checks: List[
+        (bool, String),
+    ] = [
+        (a.workflow == b.workflow, "workflows"),
+        (a.mode == b.mode, "modes"),
+        (a.width == b.width, "widths"),
+        (a.host == b.host, "hosts"),
+        (a.cpu_set == b.cpu_set && a.client_cpu_set == b.client_cpu_set, "CPU sets"),
+        (a.is_negative_control == b.is_negative_control, "negative-control flags"),
+    ]
+    for (ok, what) in checks {
+        if !ok {
+            return Error("cells \(a.cell) and \(b.cell) have different \(what)")
+        }
+    }
+    Ok(())
+}
+
+fn image(arm: Arm) -> String {
+    clone(arm.receipts[0].image_sha256)
+}
+
+/// Compares two or three arms of one mode and width. `control` is the comparison of an A-against-A
+/// run of the same row.
+pub fn compare(arms: List[Arm], control: Option[Comparison]) -> Result[Comparison, String] {
+    if list.len(arms) < 2 || list.len(arms) > 3 {
+        return Error("a comparison has two or three arms")
+    }
+    let mut cells: List[List[String]] = []
+    for arm in arms {
+        if list.is_empty(arm.receipts) {
+            return Error("an arm has no receipts")
+        }
+        let mut names: List[String] = []
+        let mut plain = 0u64
+        for r in arm.receipts {
+            let why = receipt.refusals(r)
+            if !list.is_empty(why) {
+                return Error("cell \(r.cell) is not valid: \(why[0])")
+            }
+            same_row(arms[0].receipts[0], r)?
+            if r.image_sha256 != image(arm) || r.kit_sha256 != arm.receipts[0].kit_sha256 {
+                return Error("arm cells \(arm.receipts[0].cell) and \(r.cell) are different images")
+            }
+            if !r.profiled {
+                plain += 1
+            }
+            list.push(mut names, clone(r.cell))
+        }
+        if plain == 0 {
+            return Error("an arm has only profiled cells, which time the profiler too")
+        }
+        list.push(mut cells, take names)
+    }
+    let first = view arms[0].receipts[0]
+    let negative = first.is_negative_control
+    if negative != (list.len(arms) == 2 && image(arms[0]) == image(arms[1])) {
+        return Error("exactly a negative control compares an image with itself")
+    }
+    if let Some(n) = control {
+        if !n.is_negative_control
+            || n.workflow != first.workflow
+            || n.mode != first.mode
+            || n.width != first.width {
+            return Error("the noise comparison is not a negative control of this row")
+        }
+    }
+    let mut metrics: List[Metric] = []
+    for (name, higher, _) in measures(first) {
+        let mut values: List[List[f64]] = []
+        for arm in arms {
+            let mut xs: List[f64] = []
+            for r in arm.receipts {
+                if r.profiled != from_profile(name, r) {
+                    continue
+                }
+                for (other, _, x) in measures(r) {
+                    if let Some(v) = x && other == name {
+                        list.push(mut xs, v)
+                    }
+                }
+            }
+            list.push(mut values, take xs)
+        }
+        list.push(mut metrics, Metric(name: clone(name), higher: higher, values: take values))
+    }
+    for cost in arms[0].costs {
+        let mut values: List[List[f64]] = []
+        for arm in arms {
+            let mut xs: List[f64] = []
+            for x in arm.costs {
+                if x.name == cost.name {
+                    list.push(mut xs, x.per_tx)
+                }
+            }
+            list.push(mut values, take xs)
+        }
+        list.push(mut metrics, Metric(name: clone(cost.name), higher: false, values: take values))
+    }
+    let mut deltas: List[Delta] = []
+    for m in metrics {
+        let mut medians: List[f64] = []
+        let mut spread: f64 = 0.0
+        for xs in m.values {
+            if list.is_empty(xs) {
+                break
+            }
+            let mid = model.stats.median_avg_f64(xs)
+            for x in xs {
+                let away = magnitude(option.unwrap_or(percent(mid, x), 0.0))
+                spread = order_max(spread, away)
+            }
+            list.push(mut medians, mid)
+        }
+        if list.len(medians) != list.len(arms) {
+            continue
+        }
+        let a = medians[0]
+        let b = medians[1]
+        let c = if list.len(arms) == 3 {
+            Some(medians[2])
+        } else {
+            None
+        }
+        let b_pct = percent(a, b)
+        let floor = if negative {
+            Some(order_max(spread, magnitude(option.unwrap_or(b_pct, 0.0))))
+        } else {
+            noise(control, m.name, spread)
+        }
+        let c_pct = match c {
+            Some(x) => percent(a, x),
+            None => None,
+        }
+        list.push(
+            mut deltas,
+            Delta(
+                metric: clone(m.name),
+                higher_is_better: m.higher,
+                a: a,
+                b: b,
+                c: c,
+                b_change: b - a,
+                b_pct: b_pct,
+                c_change: match c {
+                    Some(x) => Some(x - a),
+                    None => None,
+                },
+                c_pct: c_pct,
+                noise_pct: floor,
+                b_clears_noise: clears(b_pct, floor),
+                c_clears_noise: match c {
+                    Some(_) => Some(clears(c_pct, floor)),
+                    None => None,
+                },
+            ),
+        )
+    }
+    Ok(Comparison(
+        schema: SCHEMA,
+        workflow: clone(first.workflow),
+        mode: clone(first.mode),
+        width: first.width,
+        is_negative_control: negative,
+        cells_a: clone(cells[0]),
+        cells_b: clone(cells[1]),
+        cells_c: if list.len(cells) == 3 {
+            clone(cells[2])
+        } else {
+            []
+        },
+        image_a: image(arms[0]),
+        image_b: image(arms[1]),
+        image_c: if list.len(arms) == 3 {
+            Some(image(arms[2]))
+        } else {
+            None
+        },
+        deltas: take deltas,
+    ))
+}
+
+/// The noise floor of a metric, or None without a negative control that measured it.
+fn noise(control: Option[Comparison], metric: String, spread: f64) -> Option[f64] {
+    let Some(n) = control else {
+        return None
+    }
+    for d in n.deltas {
+        if d.metric == metric {
+            return Some(order_max(spread, option.unwrap_or(d.noise_pct, 0.0)))
+        }
+    }
+    None
+}
+
+fn clears(change: Option[f64], floor: Option[f64]) -> bool {
+    match (change, floor) {
+        (Some(x), Some(n)) => magnitude(x) > n,
+        (Some(_) | None, Some(_) | None) => false,
+    }
+}
+
+fn format() -> Result[std.json.Format[Comparison], String] {
+    Ok(std.json.interop(RejectUnknown) ?=> |_| "comparisons have no JSON format")
+}
+
+pub fn encode(c: Comparison) -> Result[String, String] {
+    let mut out = ""
+    std.json.push_typed(mut out, format()?, c) ?=> |_| "cannot encode the comparison"
+    Ok(take out)
+}
+
+pub fn decode(raw: String) -> Result[Comparison, String] {
+    let c = std.json.from_string_in_scope(format()?, raw) ?=> |_| "not a head-turn comparison"
+    if c.schema != SCHEMA {
+        return Error("not a head-turn comparison")
+    }
+    Ok(clone(c))
+}
+
+/// The change of one metric in B, or None when the comparison does not have it.
+pub fn delta(c: Comparison, metric: String) -> Option[Delta] {
+    for d in c.deltas {
+        if d.metric == metric {
+            return Some(clone(d))
+        }
+    }
+    None
+}
+
+fn call(d: Delta, pct: Option[f64], clears: bool) -> String {
+    let Some(x) = pct else {
+        return "no baseline"
+    }
+    if option.is_none(d.noise_pct) {
+        return "no control"
+    }
+    if !clears {
+        return "within noise"
+    }
+    if (x > 0.0) == d.higher_is_better {
+        "better"
+    } else {
+        "worse"
+    }
+}
+
+pub fn markdown(c: Comparison) -> String {
+    let title = match c.width {
+        Some(w) => "\(c.mode) width \(w)",
+        None => "\(c.mode) Place",
+    }
+    let mut out = "# \(title)\n\n"
+    if c.is_negative_control {
+        string.push(mut out, "Negative control: one image against itself.\n\n")
+    }
+    let mut a = ""
+    string.join(mut a, c.cells_a, ", ")
+    let mut b = ""
+    string.join(mut b, c.cells_b, ", ")
+    string.push(mut out, "- A: \(a), image \(c.image_a)\n- B: \(b), image \(c.image_b)\n")
+    if let Some(image) = c.image_c {
+        let mut names = ""
+        string.join(mut names, c.cells_c, ", ")
+        string.push(mut out, "- C: \(names), image \(image)\n")
+    }
+    let three = option.is_some(c.image_c)
+    string.push(
+        mut out,
+        if three {
+            "\n| Per transaction | A | B | B % | B | C | C % | C | Noise % |\n| --- | ---: | ---: | ---: | --- | ---: | ---: | --- | ---: |\n"
+        } else {
+            "\n| Per transaction | A | B | B % | B | Noise % |\n| --- | ---: | ---: | ---: | --- | ---: |\n"
+        },
+    )
+    for d in c.deltas {
+        string.push(
+            mut out, "| \(d.metric) | \(receipt.fixed(d.a, 3)) | \(receipt.fixed(d.b, 3)) | \(receipt.or_dash(d.b_pct, 2)) | \(call(d, d.b_pct, d.b_clears_noise)) |",
+        )
+        if three {
+            string.push(
+                mut out, " \(receipt.or_dash(d.c, 3)) | \(receipt.or_dash(d.c_pct, 2)) | \(call(d, d.c_pct, d.c_clears_noise == Some(true))) |",
+            )
+        }
+        string.push(mut out, " \(receipt.or_dash(d.noise_pct, 2)) |\n")
+    }
+    take out
+}

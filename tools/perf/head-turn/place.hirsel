@@ -1,0 +1,210 @@
+// One cell of the matched Place workflow: seed, warm up, measure, check every account, kill the
+// Place and check them again.
+
+fn await_listener(h: Host, port: u64, mut place: Proc, log: String) -> Result[u64, String] waits {
+    let until = int.saturating_add(now(h), 30 * SECOND)
+    while now(h) < until {
+        if cell.listening(read(h, "/proc/net/tcp")?, port) {
+            return Ok(now(h))
+        }
+        if result.is_err(still_runs(h, mut place, "the Place")) {
+            return Error("the Place ended before it listened: \(complaint(h, log))")
+        }
+        pause(h, SECOND / 500)
+    }
+    Error("the Place did not listen in 30 s")
+}
+
+/// The driver beside the image. Both are built for one mode of one revision.
+fn driver_of(p: Place) -> String {
+    "\(directory(p.image.image))/driver"
+}
+
+fn drive(
+    h: Host,
+    r: plan.Run,
+    p: Place,
+    command: String,
+    name: String,
+) -> Result[cell.Totals, String] waits {
+    let log = "\(p.dir)/\(name).log"
+    run(h, log, "taskset", plan.driver_args(r, driver_of(p), command, p.row.mode, p.dir), 120)?
+    cell.totals(
+        read(h, log)?,
+        if command == "seed" {
+            "seeded"
+        } else {
+            "verified"
+        },
+    )
+}
+
+fn cpu_of(h: Host, scope: String) -> Result[perf_host.resources.Cpu, String] waits {
+    let raw = read(h, "/sys/fs/cgroup\(scope)/cpu.stat")?
+    let usage = perf_host.resources.parse_cpu(raw) ?=> |e| perf_host.resources.cgroup_error_text(e)
+    Ok(usage)
+}
+
+/// The cgroup of the Place, refused unless it is the scope this cell started.
+fn scope_of(h: Host, pid: u64, unit: String) -> Result[String, String] waits {
+    let raw = read(h, "/proc/\(pid)/cgroup")?
+    match string.strip_prefix(string.trim(raw), "0::") {
+        Some(path) if string.ends_with(path, "/\(unit).scope") => Ok(string.from(path)),
+        Some(_) | None => Error("the Place is not alone in its scope"),
+    }
+}
+
+fn peak_kib(h: Host, pid: u64) -> Result[u64, String] waits {
+    let raw = read(h, "/proc/\(pid)/status")?
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(raw, at) {
+        at = next
+        if let Some(rest) = string.strip_prefix(line, "VmHWM:") {
+            let Some(n) = string.strip_suffix(string.trim(rest), " kB") else {
+                break
+            }
+            return Ok(int.parse_uint(string.trim(n), 10) ?=> |_| "cannot read the peak size")
+        }
+    }
+    Error("cannot read the peak size")
+}
+
+/// Runs one Place cell. The Store directory is new for the cell, and removed once it passed.
+fn place_cell(h: Host, r: plan.Run, p: Place) -> Result[receipt.Receipt, String] waits {
+    let start = start_cell(h, r)?
+    fresh_dir(h, p.dir)?
+    fresh_dir(h, "\(r.store)/store")?
+    let mut out = begun(r, "place", p, start)
+    write(h, "\(p.dir)/driver.sha256", "\(digest(h, driver_of(p))?)\n")?
+    let unit = "head-turn-\(now(h))"
+    let log = "\(p.dir)/place.log"
+    let mut place = spawn(h, log, "systemd-run", plan.place_args(r, unit, p.image.image))?
+    let _ = await_listener(h, r.port, mut place, log)?
+    let pid = pid_of(h, log)?
+    let scope = scope_of(h, pid, unit)?
+    let seeded = drive(h, r, p, "seed", "seed")?
+    let load = "\(p.dir)/driver.log"
+    let mut driver = spawn(
+        h,
+        load,
+        "taskset",
+        plan.driver_args(r, driver_of(p), "run", p.row.mode, p.dir),
+    )?
+    let until = int.saturating_add(now(h), (r.warmup_s + 60) * SECOND)
+    while !exists(h, "\(p.dir)/driver-0.json.ready") {
+        still_runs(h, mut place, "the Place")?
+        still_runs(h, mut driver, "the driver")?
+        if now(h) > until {
+            return Error("the driver did not finish its warm-up: \(complaint(h, load))")
+        }
+        pause(h, SECOND / 50)
+    }
+    let begin_ms = core.host.wall_ms(h.clock) + 1500
+    let here = std.dir.narrow(h.files, plan.below_root(p.dir)?) ?=> |_| "cannot open \(p.dir)"
+    std.file.replace(here, "start-ms", string.as_bytes("\(begin_ms)"))
+        ?=> |_| "cannot open the driver's gate"
+    core.host.sleep_until_wall(h.clock, begin_ms)
+
+    let stat_log = "\(p.dir)/stat.log"
+    let mut stat = spawn(
+        h,
+        stat_log,
+        "perf",
+        plan.place_stat_args(pid, r.seconds - 2, "\(p.dir)/perf.stat"),
+    )?
+    let late_s: f64 = float.from_int(int.saturating_sub(core.host.wall_ms(h.clock), begin_ms))
+        / 1000.0
+    let mut profilers: List[(Proc, String)] = []
+    if p.cell.profiled {
+        // One after the other: together they need more counters than a core has, and the counts of
+        // `perf stat` would become estimates.
+        let half = (r.seconds - 6) / 2
+        for (delay, kernel, name) in [(0u64, false, "cell"), (half + 1, true, "kernel")] {
+            let at = "\(p.dir)/attach_\(name).log"
+            let args = plan.prof_attach_args(
+                pid,
+                p.image.debug,
+                delay,
+                half,
+                kernel, "\(p.dir)/\(name).hprof",
+            )
+            list.push(mut profilers, (spawn(h, at, r.hirsel, args)?, at))
+        }
+        let at = "\(p.dir)/record.log"
+        let args = plan.place_record_args(pid, r.seconds - 6, "\(p.dir)/perf.data")
+        list.push(mut profilers, (spawn(h, at, "perf", args)?, at))
+    }
+    let from = now(h)
+    let before = cpu_of(h, scope)?
+    let seen = watch(h, mut stat, r.cpus, "perf stat", stat_log, r.seconds + 5)?
+    let used = cpu_of(h, scope)?
+    let cpu_s: f64 = float.from_int(now(h) - from) / 1.0e9
+    keep_clocks(mut out, seen)
+    finish(h, mut driver, "the driver", load, r.seconds + 60)?
+    while let Some((take child, take at)) = list.pop(mut profilers) {
+        let mut one = take child
+        finish(h, mut one, "a profiler", at, 60)?
+    }
+    let driven = cell.driven(read(h, "\(p.dir)/driver-0.json")?, p.row.mode)?
+    let mut changes: Bytes = []
+    std.file.read(h.files, mut changes, plan.below_root("\(p.dir)/driver-0.json.deltas")?)
+        ?=> |_| "the driver kept no changes"
+    let verified = drive(h, r, p, "verify", "verify")?
+    let rss = peak_kib(h, pid)?
+
+    let killed = now(h)
+    exec.signal(mut place, SigKill) ?=> |_| "cannot kill the Place"
+    match exec.wait(mut place, after(h, 10 * SECOND)) {
+        Ok(Signalled(9)) => {},
+        Ok(Exited(_) | Signalled(_)) | Error(_) => return Error("the Place did not die of SIGKILL"),
+    }
+    let again = "\(p.dir)/reopen.log"
+    let mut second = spawn(
+        h,
+        again,
+        "systemd-run",
+        plan.place_args(r, "\(unit)-reopen", p.image.image),
+    )?
+    let opened = await_listener(h, r.port, mut second, again)?
+    let reopened = drive(h, r, p, "verify", "verify_reopened")?
+    exec.signal(mut second, SigKill) ?=> |_| "cannot stop the Place"
+    let _ = exec.wait(mut second, after(h, 10 * SECOND))
+
+    cell.place(
+        mut out,
+        cell.Served(
+            driven: take driven,
+            window: cell.counters(read(h, "\(p.dir)/perf.stat")?, false)?,
+            late_s: late_s,
+            cpu_s: cpu_s,
+            user_us: used.user_usec - before.user_usec,
+            system_us: used.system_usec - before.system_usec,
+            rss_kib: rss,
+            seeded: take seeded,
+            verified: take verified,
+            reopened: take reopened,
+            acknowledged: cell.acknowledged(changes)?,
+            reopen_ms: float.from_int(opened - killed) / 1.0e6,
+        ),
+        r.warmup_s,
+        r.seconds,
+    )?
+    if p.cell.profiled {
+        ask(h, r, p, "\(p.dir)/cell.hprof")?
+        keep_profile(h, p.dir, mut out)?
+        let whole = "\(p.dir)/prof_top_kernel.json"
+        run(h, whole, r.hirsel, plan.inclusive_args("\(p.dir)/kernel.hprof"), 60)?
+        cell.split(
+            mut out,
+            mine.top(read(h, "\(p.dir)/prof_top_inclusive.json")?)?,
+            mine.top(read(h, whole)?)?,
+        )?
+        if let Some(plain) = p.plain_tps {
+            out.profiling_overhead_pct = Some(cell.overhead_pct(plain, out.tps, 1.0, 1.0))
+        }
+    }
+    out.artifacts = artifacts(h, p.dir)?
+    put_receipt(h, p.dir, out)?
+    std.dir.remove_all(h.files, plan.below_root(r.store)?) ?=> |_| "cannot remove \(r.store)"
+    Ok(receipt.sealed(take out))
+}
