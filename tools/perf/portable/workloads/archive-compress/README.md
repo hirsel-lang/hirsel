@@ -33,7 +33,6 @@ decoded again, because two encoders may choose different matches; `compressed_ra
 
 The C reader accepts only what this archive needs: files and directories with ustar headers. The
 Hirsel reader also handles long names, extended headers and links, refuses unsafe paths, and lends
-each body from the archive input. Both extraction trees own their names. Hirsel copies the
-validated name bytes into one list and records each name's range. C uses `strndup`. Both sides
-copy each body once on extraction. Both writers build headers directly in the output and copy
-each body once.
+each body from the archive input. On extraction both sides copy the name bytes into one buffer,
+record each name's range, and copy each body once. Both writers build headers directly in the
+output and copy each body once.

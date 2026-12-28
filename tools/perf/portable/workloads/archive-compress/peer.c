@@ -43,12 +43,12 @@ typedef struct {
 } Member;
 
 typedef struct {
-    char *path;
-    size_t start, size;
+    size_t first, end, start, size;
 } Entry;
 
 static Member members[MEMBERS];
 static Entry entries[MEMBERS];
+static char names[MEMBERS * 100];
 static uint8_t *corpus;
 static size_t corpus_len;
 
@@ -168,7 +168,7 @@ static uint64_t field(const uint8_t *at, int digits) {
 
 static size_t extract(const uint8_t *tar, size_t len, uint8_t *out, size_t *count) {
     static const uint8_t zero[BLOCK];
-    size_t at = 0, written = 0, n = 0;
+    size_t at = 0, written = 0, n = 0, named = 0;
     for (;;) {
         require(len - at >= 2 * BLOCK, "truncated");
         const uint8_t *h = tar + at;
@@ -182,9 +182,10 @@ static size_t extract(const uint8_t *tar, size_t len, uint8_t *out, size_t *coun
         size_t size = field(h + 124, 11), pad = -size % BLOCK;
         at += BLOCK;
         require(size <= len - at && pad <= len - at - size && size <= LIMIT - written, "truncated");
-        free(entries[n].path);
-        entries[n].path = strndup((const char *)h, 100);
-        require(entries[n].path != NULL, "memory");
+        size_t name = strnlen((const char *)h, 100);
+        memcpy(names + named, h, name);
+        entries[n].first = named;
+        entries[n].end = named += name;
         entries[n].start = written;
         entries[n++].size = size;
         memcpy(out + written, tar + at, size);
@@ -271,7 +272,8 @@ static void unpack(const char *what, const char *from, const char *to) {
     FILE *f = fopen(to, "wb");
     require(f != NULL, "cannot write OUT");
     for (size_t i = 0; i < count; ++i) {
-        fprintf(f, "%s %zu\n", entries[i].path, entries[i].size);
+        fwrite(names + entries[i].first, 1, entries[i].end - entries[i].first, f);
+        fprintf(f, " %zu\n", entries[i].size);
         fwrite(out + entries[i].start, 1, entries[i].size, f);
     }
     require(fclose(f) == 0, "cannot write OUT");
@@ -328,7 +330,7 @@ int main(int argc, char **argv) {
             ns = finish();
             h = digest(0, out, n);
             for (size_t i = 0; i < count; ++i)
-                h = digest(h ^ entries[i].size, entries[i].path, strlen(entries[i].path));
+                h = digest(h ^ entries[i].size, names + entries[i].first, entries[i].end - entries[i].first);
         }
     } else {
         int zstd = !strncmp(row, "zstd-", 5);
