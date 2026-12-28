@@ -556,11 +556,12 @@ move.
   that has the release installed can compare the two and leave the approval as it was. After an
   upgrade that host therefore admits its installed releases again by itself, one App at a time.
   It starts when it has reconciled with its launcher. It reads the App's record, builds the App
-  and the Place templates that the record names with the approvals the record holds, and uploads
-  a new record with the next serial and its own version. Only then does the App name the new
-  record. Its activation, assembly and process stay as they are. Until the new record is there,
-  no other host of the new version can take the App over, and deploying the same source is not
-  unchanged: it admits the release and writes a record.
+  with the approvals the record holds, and uploads a new record with the next serial and its own
+  version. It leaves the Place templates of the record as they are, because a host that takes the
+  App over builds its own. Only then does the App name the new record. Its activation, assembly
+  and process stay as they are. Until the new record is there, no other host of the new version
+  can take the App over, and deploying the same source is not unchanged: it admits the release
+  and writes a record.
 - **When the release cannot be renewed.** The App keeps its old record and goes on serving. A
   deploy, a move or the removal of the App ends the work, and the host does not wait for it.
   After a failure that can pass, such as a full launcher or an unreachable bucket, the host
