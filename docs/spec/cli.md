@@ -305,7 +305,9 @@ view, room or event by its `MODULE/NAME` key, a table by name, a type by its
 full name, or a hook by role. `all` adds the launch digest, revision and
 counts. An entry's description adds its identity, revision, recovery, reply
 bound, retention and fingerprints. Tables are the collections the Place
-declares, with each index's owning table. Views are query and room slots with
+declares, with each index's owning table. `tables NAME` shows every table and
+index with that name. With `--json`, one match is a single object and multiple
+matches appear in a `tables` array. Views are query and room slots with
 the key and value codecs the Place discloses. The description reads only the
 public manifest. It never reads or infers physical storage. Use the operator
 surface for private metadata. `--json` prints the same selection as a `call`
