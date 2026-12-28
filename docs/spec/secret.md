@@ -351,7 +351,7 @@ retires the binding. Restoration must establish freshness independently.
 A program may write the bytes of a secret to its standard output or to the standard input of
 a host command. Each delivery passes three checks: the secret has that exact use, the
 application root declares a rule for the use and the secret's source, and the caller holds the
-live destination. The declaration is the only one: no build, run or deployment asks for it again.
+live destination. The declaration is the only one: no command asks for it again.
 `Stdout`, `Exec=host`, `tls_send`, `seal`, holding the secret and depending on a package give
 none of them.
 
@@ -386,8 +386,10 @@ for `stream`. A secret whose uses hold `stdout_plain` or `host_stdin` is not mad
 names that use and the secret's source. A build refuses a `Secret` or `Cred` binding of the
 manifest without that rule, a launch refuses one that a `--grant` gives, and an operation of the
 program returns its own error. A dependency cannot declare a rule for the application. A test
-program declares its rules in its own grants. A rule applies in `run`, `test`, `deploy` and a
-built executable, on Linux and macOS. A Windows target refuses it.
+program declares its rules in its own grants. A rule applies in `run`, `test` and a built
+executable, on Linux and macOS. A Windows target refuses it. A code recipe carries neither
+`stdout.send_secret` nor `exec.send_secret`, so `hirsel dev` and `hirsel deploy` refuse an App
+whose Place calls one, and name the call.
 
 **Reads.** `ControllingTerminal` is the terminal of the caller's session, whatever the
 standard streams are.
