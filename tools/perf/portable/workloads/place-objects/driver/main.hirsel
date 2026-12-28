@@ -108,6 +108,8 @@ fn visit(
             } else {
                 0
             },
+            alarm: 0,
+            alarm_ms: 0,
         )
         if i == 0 {
             cold.opened += 1
@@ -131,7 +133,11 @@ fn visit(
         }
         credit(mut s, api.c)?
     }
-    issue(mut s, api.c, contract.main.Request(key: want.key, request: 0, size: 0))?
+    issue(
+        mut s,
+        api.c,
+        contract.main.Request(key: want.key, request: 0, size: 0, alarm: 0, alarm_ms: 0),
+    )?
     checked(answer(mut s, api.c)?, want, 0)?
     credit(mut s, api.c)
 }
@@ -154,11 +160,12 @@ fn worker(n: Net, c: Clock, random: Random, take key: Expected) -> Visit waits {
 fn batch(
     ctx: Context,
     take keys: List[Expected],
+    parallel: u64,
     mut cold: Samples,
     mut keyed: Samples,
 ) -> Result[List[Expected], String] waits {
     let visits = std.task.map(
-        6,
+        parallel,
         take keys,
         fn(take key) {
             task.spawn(ctx.t, bytes 16777216, ctx.n, ctx.c, ctx.random, take key, worker)
@@ -184,6 +191,219 @@ fn batch(
     Ok(take stored)
 }
 
+fn retry_connect(api: Client, key: u64) -> Result[Session, String] waits {
+    let mut last = string.from("place restart")
+    for _ in 0 .. 20u64 {
+        match connect(api, key) {
+            Ok(take session) => return Ok(take session),
+            Error(take why) => {
+                last = take why
+                host.sleep_until(api.c, std.clock.deadline_after_ms(host.mono_ns(api.c), 100))
+            },
+        }
+    }
+    Error(take last)
+}
+
+type CrashVisit: send {
+    row: Samples,
+    result: Result[(), String],
+}
+
+type AlarmPlan: send {
+    key: u64,
+    id: u64,
+    due: u64,
+    start: u64,
+}
+
+fn crash_case(ctx: Context, base: u64, mut row: Samples) -> CrashVisit waits {
+    let key = base + 300000000u64
+    let want = initial(key, 1024u64)
+    let api = client(ctx.n, ctx.c, ctx.random)
+    let start = host.mono_ns(ctx.c)
+    let mut s = match connect(api, key) {
+        Ok(take session) => take session,
+        Error(take why) => return CrashVisit(row: clone(row), result: Error(take why)),
+    }
+    row.opened += 1
+    row.sent += 1
+    let result = issue(
+        mut s,
+        ctx.c,
+        contract.main.Request(key, request: 1, size: 1024, alarm: 0, alarm_ms: 0),
+    )
+    if let Error(take why) = result {
+        return CrashVisit(row: clone(row), result: Error(take why))
+    }
+    host.sleep_until(ctx.c, std.clock.deadline_after_ms(host.mono_ns(ctx.c), 100))
+    let result = supervise(ctx, "crash \(s.birth)")
+    if let Error(take why) = result {
+        return CrashVisit(row: clone(row), result: Error(take why))
+    }
+    let mut retry = match retry_connect(api, key) {
+        Ok(take session) => take session,
+        Error(take why) => return CrashVisit(row: clone(row), result: Error(take why)),
+    }
+    let result = issue(
+        mut retry,
+        ctx.c,
+        contract.main.Request(key, request: 1, size: 1024, alarm: 0, alarm_ms: 0),
+    )
+    if let Error(take why) = result {
+        return CrashVisit(row: clone(row), result: Error(take why))
+    }
+    let got = match answer(mut retry, ctx.c) {
+        Ok(answer) => answer,
+        Error(take why) => return CrashVisit(row: clone(row), result: Error(take why)),
+    }
+    if let Error(take why) = checked(got, want, 1) {
+        return CrashVisit(row: clone(row), result: Error(take why))
+    }
+    if let Error(take why) = credit(mut retry, ctx.c) {
+        return CrashVisit(row: clone(row), result: Error(take why))
+    }
+    let result = issue(
+        mut retry,
+        ctx.c,
+        contract.main.Request(key, request: 0, size: 0, alarm: 0, alarm_ms: 0),
+    )
+    if let Error(take why) = result {
+        return CrashVisit(row: clone(row), result: Error(take why))
+    }
+    let final = match answer(mut retry, ctx.c) {
+        Ok(answer) => answer,
+        Error(take why) => return CrashVisit(row: clone(row), result: Error(take why)),
+    }
+    if final.count != 1u64 {
+        return CrashVisit(row: clone(row), result: Error("crash retry applied request twice"))
+    }
+    if let Error(take why) = credit(mut retry, ctx.c) {
+        return CrashVisit(row: clone(row), result: Error(take why))
+    }
+    let end = host.mono_ns(ctx.c)
+    record(mut row, start, start, end, s.hub_ns, s.open_ns)
+    CrashVisit(row: clone(row), result: Ok(()))
+}
+
+fn schedule_alarm(
+    ctx: Context,
+    key: u64,
+    id: u64,
+    delay_ms: u64,
+) -> Result[AlarmPlan, String] waits {
+    let api = client(ctx.n, ctx.c, ctx.random)
+    let start = host.mono_ns(ctx.c)
+    let mut s = connect(api, key)?
+    issue(
+        mut s,
+        ctx.c,
+        contract.main.Request(key, request: 1, size: 1024, alarm: id, alarm_ms: delay_ms),
+    )?
+    let got = answer(mut s, ctx.c)?
+    let want = initial(key, 1024u64)
+    checked(got, want, 1)?
+    if got.alarm_due == 0u64 || got.alarm_at != 0u64 {
+        return Error("alarm was not scheduled")
+    }
+    credit(mut s, ctx.c)?
+    Ok(AlarmPlan(key: key, id: id, due: got.alarm_due, start))
+}
+
+fn alarm_case(ctx: Context, base: u64, mut row: Samples) -> Result[Samples, String] waits {
+    let count = row.planned
+    let mut plans: List[AlarmPlan] = []
+    let mut failure: Option[String] = None
+    for i in 0 .. count {
+        let key = base + 400000000u64 + i
+        let id = base + 500000000u64 + i
+        match schedule_alarm(ctx, key, id, 1500u64) {
+            Ok(plan) => {
+                row.opened += 1
+                row.sent += 1
+                list.push(mut plans, plan)
+            },
+            Error(why) => {
+                row.errors += 1
+                if option.is_none(failure) {
+                    failure = Some(clone(why))
+                }
+            },
+        }
+    }
+    if let Some(why) = failure {
+        return Error(clone(why))
+    }
+    host.sleep_until(ctx.c, std.clock.deadline_after_ms(host.mono_ns(ctx.c), 500))
+    if let Error(why) = supervise(ctx, "restart") {
+        row.errors += 1
+        return Error(why)
+    }
+    for plan in plans {
+        let api = client(ctx.n, ctx.c, ctx.random)
+        let mut s = retry_connect(api, plan.key)?
+        let mut fired = false
+        for _ in 0 .. 60u64 {
+            issue(
+                mut s,
+                ctx.c,
+                contract.main.Request(
+                    key: plan.key,
+                    request: 0,
+                    size: 0,
+                    alarm: plan.id,
+                    alarm_ms: 0,
+                ),
+            )?
+            let got = answer(mut s, ctx.c)?
+            if got.alarm_due != plan.due {
+                return Error("alarm due changed")
+            }
+            if got.alarm_at != 0u64 {
+                if got.alarm_count != 1u64 || got.alarm_at < got.alarm_due {
+                    return Error("alarm effect was not exact once")
+                }
+                let at = got.alarm_at
+                credit(mut s, ctx.c)?
+                issue(
+                    mut s,
+                    ctx.c,
+                    contract.main.Request(
+                        key: plan.key,
+                        request: 0,
+                        size: 0,
+                        alarm: plan.id,
+                        alarm_ms: 0,
+                    ),
+                )?
+                let again = answer(mut s, ctx.c)?
+                if again.alarm_count != 1u64 || again.alarm_at != at {
+                    return Error("alarm effect repeated")
+                }
+                let late = if at > plan.due {
+                    at - plan.due
+                } else {
+                    0u64
+                }
+                if late > row.alarm_late_ms {
+                    row.alarm_late_ms = late
+                }
+                record(mut row, plan.start, plan.start, host.mono_ns(ctx.c), 0, 0)
+                credit(mut s, ctx.c)?
+                fired = true
+                break
+            }
+            credit(mut s, ctx.c)?
+            host.sleep_until(ctx.c, std.clock.deadline_after_ms(host.mono_ns(ctx.c), 100))
+        }
+        if !fired {
+            row.errors += 1
+            return Error("alarm did not fire")
+        }
+    }
+    Ok(clone(row))
+}
+
 fn evicted(ctx: Context, keys: List[Expected]) -> Result[(), String] waits {
     let mut births: List[String] = []
     for k in keys {
@@ -191,6 +411,23 @@ fn evicted(ctx: Context, keys: List[Expected]) -> Result[(), String] waits {
     }
     host.sleep_until(ctx.c, std.clock.deadline_after_ms(host.mono_ns(ctx.c), 7500))
     supervise(ctx, "evicted \(result.unwrap(std.json.text(births)))")
+}
+
+fn burst_case(
+    ctx: Context,
+    saved: List[Expected],
+    count: u64,
+    mut row: Samples,
+) -> Result[(), String] waits {
+    let mut keys: List[Expected] = []
+    for i in 0 .. count {
+        list.push(mut keys, clone(saved[i]))
+    }
+    evicted(ctx, clone(keys))?
+    let mut ignored = samples("burst-internal", 0)
+    batch(ctx, take keys, count, mut row, mut ignored)?
+    row.max_running = count
+    Ok(())
 }
 
 fn cycle(
@@ -207,10 +444,10 @@ fn cycle(
     for i in 1 .. create.planned + 1 {
         list.push(mut keys, initial(base + size + i, size))
     }
-    let stored = batch(ctx, take keys, mut create, mut keyed)?
+    let stored = batch(ctx, take keys, 6, mut create, mut keyed)?
     evicted(ctx, stored)?
     observed += list.len(stored)
-    let checked_keys = batch(ctx, take stored, mut wake, mut keyed)?
+    let checked_keys = batch(ctx, take stored, 6, mut wake, mut keyed)?
     for take key in take checked_keys {
         list.push(mut saved, take key)
     }
@@ -236,6 +473,20 @@ fn run(ctx: Context, argv: Args) -> Result[(), String] waits {
     }
     let mut one = samples("contend-1", callers * 8)
     let mut few = samples("contend-4", callers * 8)
+    let mut crash = samples("crash-retry", 1)
+    let alarm_count = if count == 24 {
+        4u64
+    } else {
+        16u64
+    }
+    let mut alarms = samples("alarms", alarm_count)
+    let burst_count = if count == 24 {
+        16u64
+    } else {
+        64u64
+    }
+    let mut burst = samples("burst-wake", burst_count)
+    let mut recovery_ok = false
     let mut saved: List[Expected] = []
     let mut observed = 0u64
     let mut done = cycle(ctx, base, 1024, mut create, mut wake, mut keyed, mut observed, mut saved)
@@ -252,6 +503,37 @@ fn run(ctx: Context, argv: Args) -> Result[(), String] waits {
         )
     }
     if let Ok(()) = done {
+        let visit = crash_case(ctx, base, mut crash)
+        let CrashVisit(row: take crash_row, result: take crash_result) = take visit
+        crash = take crash_row
+        done = match take crash_result {
+            Ok(()) => {
+                recovery_ok = true
+                Ok(())
+            },
+            Error(take why) => {
+                crash.errors += 1
+                let _ = stderr.write(ctx.err, "\(why)\n")
+                Error(take why)
+            },
+        }
+    }
+    if let Ok(()) = done {
+        done = match alarm_case(ctx, base, mut alarms) {
+            Ok(take row) => {
+                alarms = take row
+                Ok(())
+            },
+            Error(take why) => {
+                let _ = stderr.write(ctx.err, "\(why)\n")
+                Error(take why)
+            },
+        }
+    }
+    if let Ok(()) = done {
+        done = burst_case(ctx, saved, burst_count, mut burst)
+    }
+    if let Ok(()) = done {
         done = contention(ctx, saved, 0, 1, callers, mut one)
     }
     if let Ok(()) = done {
@@ -261,11 +543,23 @@ fn run(ctx: Context, argv: Args) -> Result[(), String] waits {
         let _ = stderr.write(ctx.err, "\(why)\n")
     }
     report(
-        [take create, take wake, take large, take restored, take keyed, take one, take few],
+        [
+            take create,
+            take wake,
+            take large,
+            take restored,
+            take keyed,
+            take one,
+            take few,
+            take crash,
+            take alarms,
+            take burst,
+        ],
         argv,
         ctx.out,
         observed,
         result.is_err(done),
+        recovery_ok,
     )
 }
 

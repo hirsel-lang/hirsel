@@ -27,6 +27,16 @@ the old count and a digest over the stored bytes. The two payload sizes are
 1 KiB and 1 MiB. The small and full rows use 24 and 1,000 keys of 1 KiB
 respectively and another two keys of 1 MiB.
 
+The crash-retry case kills the selected Place while its first write is in
+flight, reconnects with the same request identity and checks the durable
+answer table prevented a second mutation. The alarms case schedules durable
+trigger entries, restarts the isolated host before they are due, and checks
+the Store transition is stable across repeated reads. It reports the largest
+observed lateness in milliseconds. Burst-wake evicts a cohort and sends its
+first calls together. Every answer is checked against the stored counter and
+payload digest. Its receipt includes refusal counts and the largest running
+cohort.
+
 All times are nanoseconds. The case totals split the caller's elapsed time
 between obtaining the route, opening the session and completing the transaction.
 The last interval includes Wire transfer and decoding. The driver reports

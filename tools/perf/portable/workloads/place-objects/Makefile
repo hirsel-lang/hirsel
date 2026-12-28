@@ -105,16 +105,20 @@ inside:
 	p=/sys/fs/cgroup$$(cut -d: -f3 /proc/self/cgroup)
 	p=$${p%/hirsel-launcher}
 	echo +memory +pids >"$$p/cgroup.subtree_control"
-	mkdir "$$p/host"
-	python3 -c 'import os,sys; os.setxattr(sys.argv[1],"user.delegate",b"1")' "$$p/host"
+	host_generation=0
+	host_group=
 	if [[ "$(ROW)" == stage ]]; then
 	    recipient=$$(head -c 32 /dev/urandom | "$(HIRSEL)" secret recovery-public)
 	    "$(HIRSEL)" secret init --state state --recovery-recipient "$$recipient" >/dev/null
 	fi
 	start() {
+		host_generation=$$((host_generation + 1))
+		host_group="$$p/host-$$host_generation"
+		mkdir "$$host_group"
+		python3 -c 'import os,sys; os.setxattr(sys.argv[1],"user.delegate",b"1")' "$$host_group"
 	    rm -f /job/state/operator.sock
 	    : >host.log
-	    (echo $$BASHPID >"$$p/host/cgroup.procs"
+	    (echo $$BASHPID >"$$host_group/cgroup.procs"
 	     exec "$(HIRSEL)" host run --state "$(WORK)/state" --ports 18880 \
 	         --set host.edge.tls=proxy --set host.idle_ms=5000 --set host.metadata_bytes=33554432) >>host.log 2>&1 &
 	    launcher=$$!
@@ -155,6 +159,25 @@ inside:
 	        evicted\ *)
 	            printf '%s\n' "$${line#evicted }" >expected
 	            if python3 -c "$$cold" "$(HIRSEL)"; then echo ok >&4; else echo refused >&4; fi ;;
+	        crash\ *)
+	            birth="$${line#crash }"
+	            target=
+	            for proc in /proc/[0-9]*; do
+	                [[ -r "$$proc/cmdline" ]] || continue
+	                grep -azqF -- "$$birth" "$$proc/cmdline" || continue
+	                pid="$${proc##*/}"
+	                [[ "/sys/fs/cgroup$$(cut -d: -f3 "/proc/$$pid/cgroup")" == "$$p/host-"* ]] || continue
+	                target="$$pid"
+	                break
+	            done
+	            [[ -n "$$target" ]]
+	            /usr/bin/kill -KILL "$$target"
+	            echo ok >&4 ;;
+	        restart)
+	            /usr/bin/kill -TERM "$$launcher" || true
+	            wait "$$launcher" || true
+	            start
+	            echo ok >&4 ;;
 	        \{*) printf '%s\n' "$$line" ;;
 	        *) exit 1 ;;
 	    esac

@@ -1,12 +1,9 @@
-pub type Handles: shareable + send {
-    counts: store.Table[u64, u64],
-    data: store.Table[u64, Bytes],
-}
-
 pub type Request: codec + send {
     key: u64,
     request: u64,
     size: u64,
+    alarm: u64,
+    alarm_ms: u64,
 }
 
 pub type Answer: codec + send {
@@ -16,12 +13,100 @@ pub type Answer: codec + send {
     count: u64,
     bytes: u64,
     digest: Inline[u8, 32],
+    alarm_count: u64,
+    alarm_due: u64,
+    alarm_at: u64,
+    alarm_late_ms: u64,
+}
+
+pub type AlarmArg: codec + send {
+    key: u64,
+    id: u64,
+    due: u64,
+}
+
+pub type AlarmState: codec + send {
+    key: u64,
+    due: u64,
+    at: u64,
+}
+
+pub type Handles: shareable + send {
+    counts: store.Table[u64, u64],
+    data: store.Table[u64, Bytes],
+    requests: store.Table[String, Answer],
+    alarms: store.Table[u64, AlarmState],
+    pending: runner.triggers.Tables,
 }
 
 pub fn schema(mut d: store.Declare) -> Result[Handles, store.Error] {
+    let pending = runner.triggers.declare_tables(mut d)?
     let counts = store.declare_table_with(mut d, "counts", std.codec.key_u64(), std.codec.of_u64())?
     let data = store.declare_table_with(mut d, "data", std.codec.key_u64(), std.codec.of_bytes())?
-    Ok(Handles(counts: store.finish(mut d, take counts)?, data: store.finish(mut d, take data)?))
+    let request_codec: std.codec.Codec[Answer] = std.codec.of()
+    let alarm_codec: std.codec.Codec[AlarmState] = std.codec.of()
+    let requests = store.declare_table_with(
+        mut d,
+        "requests",
+        std.codec.key_string(),
+        request_codec,
+    )?
+    let alarms = store.declare_table_with(mut d, "alarms", std.codec.key_u64(), alarm_codec)?
+    Ok(Handles(
+        counts: store.finish(mut d, take counts)?,
+        data: store.finish(mut d, take data)?,
+        requests: store.finish(mut d, take requests)?,
+        alarms: store.finish(mut d, take alarms)?,
+        pending: take pending,
+    ))
+}
+
+fn alarm_entries() -> (runner.triggers.Entries, runner.triggers.Entry[AlarmArg]) {
+    let target = result.unwrap(runner.triggers.transact(alarm_fire))
+    let mut entries = runner.triggers.empty_entries()
+    result.unwrap(runner.triggers.allow(mut entries, target))
+    (take entries, take target)
+}
+
+fn alarm_answer(key: u64, state: AlarmState) -> Answer {
+    Answer(
+        key,
+        request: 0,
+        before: 0,
+        count: 0,
+        bytes: 0,
+        digest: std.sha256.hash([]),
+        alarm_count: if state.at == 0u64 {
+            0u64
+        } else {
+            1u64
+        },
+        alarm_due: state.due,
+        alarm_at: state.at,
+        alarm_late_ms: if state.at > state.due {
+            state.at - state.due
+        } else {
+            0u64
+        },
+    )
+}
+
+pub fn alarm_fire(
+    mut tx: store.Tx,
+    h: Handles,
+    _caller: runner.Caller,
+    take arg: AlarmArg,
+) -> Result[Answer, u32] {
+    let Some(state) = result.unwrap(store.fetch(tx, h.alarms, arg.id)) else {
+        return Error(1u32)
+    }
+    if state.at != 0u64 {
+        return Ok(alarm_answer(arg.key, state))
+    }
+    let at = store.info(mut tx).at
+    let fired = AlarmState(key: arg.key, due: state.due, at)
+    result.unwrap(store.put(mut tx, h.alarms, arg.id, fired))
+    Ok(alarm_answer(arg.key, fired))
 }
 
 pub fn change(
@@ -30,6 +115,70 @@ pub fn change(
     _caller: runner.Caller,
     take op: Request,
 ) -> Result[Answer, u32] {
+    if op.request == 0u64 && op.alarm != 0u64 {
+        let Some(state) = result.unwrap(store.fetch(tx, h.alarms, op.alarm)) else {
+            return Error(2u32)
+        }
+        return Ok(alarm_answer(op.key, state))
+    }
+    if op.request != 0u64 {
+        let identity = "\(op.key):\(op.request)"
+        let Some(saved) = result.unwrap(store.fetch(tx, h.requests, identity)) else {
+            let before = option.unwrap_or(result.unwrap(store.fetch(tx, h.counts, 0)), 0u64)
+            let mut body = option.unwrap_or(result.unwrap(store.fetch(tx, h.data, 0)), list.new())
+            if op.size > 0 {
+                if before != 0 || op.size < 8 || op.size > 10485760 || op.request == 0 {
+                    return Error(1)
+                }
+                let value: u8 = int.truncate(op.key)
+                list.fill(mut body, op.size, value)
+                list.set_word_le(mut body, 0, op.key)
+                result.unwrap(store.put(mut tx, h.data, 0, body))
+            }
+            let count = before + 1u64
+            result.unwrap(store.put(mut tx, h.counts, 0, count))
+            let mut alarm_due = 0u64
+            if op.alarm_ms != 0u64 {
+                if option.is_some(result.unwrap(store.fetch(tx, h.alarms, op.alarm))) {
+                    return Error(3u32)
+                }
+                alarm_due = store.info(mut tx).at + op.alarm_ms
+                let (take entries, target) = alarm_entries()
+                let _ = runner.triggers.write_for(
+                    mut tx,
+                    h.pending,
+                    entries,
+                    target,
+                    AlarmArg(key: op.key, id: op.alarm, due: alarm_due),
+                    runner.triggers.At(alarm_due),
+                    runner.triggers.Invocation,
+                )
+                    ?=> |_| 3u32
+                result
+                    .unwrap(store.put(
+                    mut tx,
+                    h.alarms,
+                    op.alarm,
+                    AlarmState(key: op.key, due: alarm_due, at: 0u64),
+                ))
+            }
+            let answer = Answer(
+                key: op.key,
+                request: op.request,
+                before,
+                count,
+                bytes: list.len(body),
+                digest: std.sha256.hash(body),
+                alarm_count: 0u64,
+                alarm_due,
+                alarm_at: 0u64,
+                alarm_late_ms: 0u64,
+            )
+            result.unwrap(store.put(mut tx, h.requests, identity, answer))
+            return Ok(answer)
+        }
+        return Ok(saved)
+    }
     let before = option.unwrap_or(result.unwrap(store.fetch(tx, h.counts, 0)), 0u64)
     let mut body = option.unwrap_or(result.unwrap(store.fetch(tx, h.data, 0)), list.new())
     if op.size > 0 {
@@ -56,11 +205,22 @@ pub fn change(
         count,
         bytes: list.len(body),
         digest: std.sha256.hash(body),
+        alarm_count: 0u64,
+        alarm_due: 0u64,
+        alarm_at: 0u64,
+        alarm_late_ms: 0u64,
     ))
 }
 
 pub fn place(mut reg: runner.Registry[(), Handles]) -> Result[(), runner.RegisterError] {
-    runner.transact_unrecovered(mut reg, code.describe(change), 134217728, runner.DEFAULT_STEPS)
+    runner.use_trigger_tables(
+        mut reg,
+        fn(h: Handles) -> runner.triggers.Tables {
+            clone(h.pending)
+        },
+    )
+    runner.transact_unrecovered(mut reg, code.describe(change), 134217728, runner.DEFAULT_STEPS)?
+    runner.transact_unrecovered(mut reg, code.describe(alarm_fire), 65536, runner.DEFAULT_STEPS)
 }
 
 pub fn exports() -> List[runner.FrontExport] {
