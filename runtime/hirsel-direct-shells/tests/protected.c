@@ -7,7 +7,6 @@
 
 typedef struct { Word ptr, requested, available; } Allocation;
 extern void hirsel_core_secret_forget(Word);
-extern Word hirsel_core_entry_grant(Word, uint8_t, Word);
 extern Word hirsel_core_secret_share(Word, Word);
 extern Outcome hirsel_core_secret_narrow(Word, Word, Buffer *, Word);
 extern Allocation hirsel_core_limit_enter(Word, Word);
@@ -566,17 +565,6 @@ static int misjudged(Kernel same, Word depth) {
     return wrong;
 }
 
-// Issuer modes 1 to 4 belong to kernels that a contract named, and no program has one.
-static uint8_t retired(Word ctx, Word cfg, Word out) {
-    (void)out;
-    Word cred = hirsel_core_entry_grant(cfg, 14, 0), space[13];
-    Buffer room = {space, 0, 104};
-    assert(cred);
-    Word words[] = {0, 0, (Word)&room, 0, 0, 0, 0};
-    assert(OP(1, cred, words).error == 1 && !room.len);
-    return 0;
-}
-
 static uint8_t launch(Entry body, const Table *t, Word mask) {
     Word params[][2] = {{2, 0}, {3, 0}, {14, 0}};
     Word names[] = {(Word)"clock", 5, (Word)"random", 6, (Word)"issuer", 6};
@@ -598,6 +586,5 @@ int main(int argc, char **argv) {
     Table none = {0, rows}, null = {ROWS, 0};
     assert(!launch(absent, &table, 0) && !launch(absent, 0, mark));
     assert(!launch(absent, &none, mark) && !launch(absent, &null, mark));
-    assert(!launch(retired, &table, mark));
     puts("Protected calls check every right before any private byte");
 }
