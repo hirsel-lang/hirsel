@@ -111,12 +111,32 @@ fn install_owed(
             continue
         }
         if let Some(g) = st(store.get(rd, snap, h.t.groups, name)) ?=> |e| DeploymentStore(take e) {
-            if !group_is_place(g) && option.is_none(g.capture_gen) {
+            if !group_is_place(g) {
                 list.push(mut owed, clone(name))
             }
         }
     }
     Ok(take owed)
+}
+
+fn install_retirement(head: Bytes, name: String) -> Bytes {
+    let digest = digest_of(plan_bytes(("hirsel.install.retire.v1", clone(head), clone(name))))
+    clone(list.slice(digest, 0u64, 16u64))
+}
+
+fn install_removal_failure(
+    h: Host,
+    head: Bytes,
+    owed: List[String],
+) -> Result[Option[String], DeploymentError] waits {
+    for name in owed {
+        if let Some(
+            RequestRow(status: Done(FailedPhase(_, why, _)), ..),
+        ) = deployment_request(h, install_retirement(head, name))? {
+            return Ok(Some("could not retire \(name): \(why)"))
+        }
+    }
+    Ok(None)
 }
 
 fn install_remove_member(
@@ -126,13 +146,31 @@ fn install_remove_member(
     name: String,
     mut out: List[launcher.Request],
 ) -> Result[(), DeploymentError] waits {
-    if option.is_some(held_elsewhere(h, name)) || map.contains(h.captures, name) {
-        return Ok(())
-    }
     let Some(g) = deployment_get(h, h.t.groups, name)? else {
         return Ok(())
     }
+    if map.contains(h.captures, name) || option.is_some(g.capture_gen) {
+        return Error(DeploymentWait("\(name) is being captured"))
+    }
     if option.is_some(g.retiring) {
+        return Ok(())
+    }
+    let request = install_retirement(head, name)
+    if option.is_some(deployment_request(h, request)?) {
+        return Ok(())
+    }
+    if asks_controller(h, name, g) {
+        let revision = deployment_current(h, head)?
+        let subject = subject_of(h, name) ?=> |e| DeploymentStore(take e)
+        let ask: operator.Ask = RetireAsk(clone(request), clone(subject), KeepDisposal)
+        let row = retirement_row(
+            revision.author,
+            subject,
+            operator.ask_bytes(ask),
+            Done(RetiringPhase),
+        )
+        keep_retirement(mut h, request, row, g.assembly, Some((clone(app), clone(head))))
+            ?=> |e| DeploymentStore(take e)
         return Ok(())
     }
     let made = store.run(
@@ -154,22 +192,13 @@ fn install_remove_member(
     Ok(())
 }
 
-fn install_finish(
-    mut h: Host,
-    head: Bytes,
-    mut out: List[launcher.Request],
-) -> Result[(), DeploymentError] waits {
-    let finished = install_retire_omissions(mut h, head, mut out)
-    if let Error(DeploymentStore(why)) = view finished {
-        if retryable_store_error(why) {
-            if !list.contains(h.store_retries.installations, head) {
-                list.push(mut h.store_retries.installations, clone(head))
-            }
-            arm_store_retries(mut h)
-            return Ok(())
+fn install_finish(mut h: Host, head: Bytes, mut out: List[launcher.Request]) waits {
+    if let Error(_) = install_retire_omissions(mut h, head, mut out) {
+        if !list.contains(h.store_retries.installations, head) {
+            list.push(mut h.store_retries.installations, clone(head))
         }
+        arm_store_retries(mut h)
     }
-    take finished
 }
 
 fn install_retire_omissions(
@@ -223,11 +252,20 @@ fn install_opened(
         Some(id) => clone(id.root),
         None => clone(name),
     }
+    install_root_opened(mut h, root, mut out)
+}
+
+fn install_root_opened(
+    mut h: Host,
+    root: String,
+    mut out: List[launcher.Request],
+) -> Result[(), DeploymentError] waits {
     let Some(owner) = deployment_get(h, h.t.install_members, root)? else {
         return Ok(())
     }
     let head = deployment_get(h, h.t.deployment_heads, "app-\(owner:x)")? ?=> |_| DeploymentUnknown
     install_finish(mut h, head, mut out)
+    Ok(())
 }
 
 fn install_resume(
@@ -250,7 +288,7 @@ fn install_resume(
         }
     }
     for head in heads {
-        install_finish(mut h, head, mut out)?
+        install_finish(mut h, head, mut out)
     }
     Ok(())
 }
@@ -303,11 +341,14 @@ fn installation(
     if state.plan.tenant != tenant || state.plan.alias != alias {
         return Error(DeploymentConflict("installation identity mismatch"))
     }
-    let settled = install_settled(h, revision)?
+    let owed = install_owed(h, revision)?
+    let settled = list.is_empty(owed)
+        && install_members_installed(h, revision, true)?
         && install_children_done(h, head, true)?
         && option.is_none(install_failure(h, revision)?)
     Ok(InstallationAnswer(Some(operator.InstallationReceipt(
-        resources: install_resources(h, revision, install_owed(h, revision)?)?,
+        resources: install_resources(h, revision, owed)?,
+        removal_failure: install_removal_failure(h, head, owed)?,
         revision: take head,
         plan: clone(state.plan),
         floor: clone(state.floor),
@@ -441,6 +482,13 @@ fn install_guard(
     )
     if let Some(head) = previous {
         let prior = deployment_current(h, head)?
+        for name in install_owed(h, prior)? {
+            if option.is_some(
+                deployment_get(h, h.t.remote_releases, install_retirement(head, name))?,
+            ) {
+                return Error(DeploymentWait("waiting for Fleet to finish retiring \(name)"))
+            }
+        }
         if let Some(open) = install_child_open(h, head, false)? {
             return Error(DeploymentWait(open_child_text(h, open)))
         }
@@ -996,12 +1044,14 @@ fn transfer_holders(order: List[InstallTransfer]) -> List[String] {
     take holders
 }
 
+/// A prepared replacement waits for the holder's retirement. Creation can still reply Busy
+/// before it opens a request.
 fn install_takeover(
     mut h: Host,
     id: Bytes,
     creating: bool,
     mut out: List[launcher.Request],
-) -> Result[(), DeploymentError] waits {
+) -> Result[Option[Bytes], DeploymentError] waits {
     let (head, app, remove) = install_holders(h, id)?
     for item in remove {
         if creating && !item.at_creation {
@@ -1009,6 +1059,15 @@ fn install_takeover(
         }
         install_remove_member(mut h, head, app, item.holder, mut out)?
         if let Some(g) = deployment_get(h, h.t.groups, item.holder)? {
+            let request = install_retirement(head, item.holder)
+            if let Some(
+                RequestRow(status: Done(FailedPhase(_, why, _)), ..),
+            ) = deployment_request(h, request)? {
+                return Error(DeploymentConflict("could not retire \(item.holder): \(why)"))
+            }
+            if !creating && option.is_some(deployment_get(h, h.t.remote_releases, request)?) {
+                return Ok(Some(take request))
+            }
             if item.at_creation || option.is_none(g.retiring) {
                 return Error(DeploymentWait(
                     "\(item.target) is waiting for \(item.holder) to release \(item.reason)",
@@ -1016,7 +1075,61 @@ fn install_takeover(
             }
         }
     }
-    Ok(())
+    Ok(None)
+}
+
+fn takeover_failure(e: DeploymentError) -> String {
+    if let DeploymentConflict(why) = e {
+        return clone(why)
+    }
+    "the departing member could not release the requested resources"
+}
+
+fn resume_takeovers(mut h: Host, request: Bytes, now: Now, mut out: List[launcher.Request]) waits {
+    let mut waiting: List[String] = []
+    for (name, v) in h.vol {
+        if let Some(Prep(stage: WaitingTakeover(id, ..), ..)) = view v.prep {
+            if id == request {
+                list.push(mut waiting, clone(name))
+            }
+        }
+        if let Some(Admitting(stage: FirstTakeover(id, ..), ..)) = view v.admit {
+            if id == request {
+                list.push(mut waiting, clone(name))
+            }
+        }
+    }
+    for name in waiting {
+        let mut v = vol_read(h, name)
+        if let Some(take p) = replace(mut v.prep, None) {
+            let WaitingTakeover(_, head, take digest) = clone(p.stage) else {
+                continue
+            }
+            prep_pending(mut h, name, take p, head, digest, true, mut out)
+        } else if let Some(take adm) = replace(mut v.admit, None) {
+            let Admitting(
+                stage: FirstTakeover(_, take first, take restored),
+                request: take id,
+                attempt,
+                incarnation,
+                ..,
+            ) = take adm else {
+                continue
+            }
+            vol_put(mut h, name, take v)
+            commit_first(
+                mut h,
+                name,
+                take id,
+                attempt,
+                incarnation,
+                take first,
+                restored,
+                now,
+                mut out,
+            )
+        }
+    }
 }
 
 /// Failed requests keep this context even if a rollback later restores the groups.
@@ -1464,7 +1577,7 @@ fn install_failed(
     revision: DeploymentRevision,
     head: Bytes,
 ) -> Result[bool, DeploymentError] waits {
-    let mut failed = false
+    let mut failed = option.is_some(install_removal_failure(h, head, install_owed(h, revision)?)?)
     for id in revision.requests {
         if let Some(proof) = view deployment_member(h, id)?.job_result {
             failed = failed || !proof.succeeded

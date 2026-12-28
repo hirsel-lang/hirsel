@@ -381,6 +381,18 @@ fn install_law_cutover(
     key: Bytes,
     version: u64,
 ) -> launcher.Child waits {
+    let old = install_law_prepare(mut r, name, a, key, version)
+    install_law_expect_cutover(r, name, conn, a, version, old)
+    old
+}
+
+fn install_law_prepare(
+    mut r: Rig,
+    name: String,
+    a: launcher.Attempt,
+    key: Bytes,
+    version: u64,
+) -> launcher.Child waits {
     let previous = consent_description(
         if version % 2 == 1 {
             image_two()
@@ -422,6 +434,17 @@ fn install_law_cutover(
         )
         expect(option.is_none(error_on(r, decided)), "the release's retention answer was refused")
     }
+    old
+}
+
+fn install_law_expect_cutover(
+    r: Rig,
+    name: String,
+    conn: u64,
+    a: launcher.Attempt,
+    version: u64,
+    old: launcher.Child,
+) waits {
     let mut sent = false
     for request in r.asked {
         if let Command(child, HostCutover(token, ..)) = request {
@@ -455,6 +478,7 @@ fn install_law_cutover(
                     | platform.RowRestart
                     | platform.Imported(..)
                     | platform.WaitingHorizon(..)
+                    | platform.WaitingTakeover(..)
                     | platform.WaitingRecord(..) => "post-import",
             }
             fail("cutover stalled at \(stage) for \(name) at \(version)")
@@ -462,7 +486,6 @@ fn install_law_cutover(
         let raw = plan_bytes(phase)
         fail("missing cutover \(name) at \(version), phase \(raw:x)")
     }
-    old
 }
 
 @test
@@ -2740,6 +2763,205 @@ fn an_update_removes_members_after_the_rest_is_installed(
     )
     unplug(mut r)
     Ok(())
+}
+
+fn remote_member(mut r: Rig, api: String) -> Receiver[PlacementCall] waits {
+    idle_stop(mut r, api, None)
+    park_deposed(mut r.h, api, store.Claim(epoch: 4, holder: law_holder(0x32u8)))
+    watch_controller(mut r)
+}
+
+@test
+fn an_installation_removes_a_remote_member_after_confirmation(
+    c: Clock,
+    rnd: Random,
+) -> Result[(), ()] waits {
+    let final_answers: List[
+        operator.UpgradeState,
+    ] = [UpgradeRetired(node: 8u64), UpgradeUnplaced, UpgradeHere]
+    for answer in final_answers {
+        let mut r = rig(c, rnd, 8)
+        let (original, first) = install_seated_members(mut r, rnd)
+        let api = "\(original.name)-api"
+        let db = "\(original.name)-db"
+        let mut calls = remote_member(mut r, api)
+        let update = install_law_dropping(r, 200, first, "2.0.0")
+        send(mut r, 802, DeploymentSaveAsk(clone(update)))
+        let second = deployment_law_saved(r, 802)
+        expect(
+            has_group(r, api)
+                && option.is_some(held_elsewhere(r.h, api))
+                && result.is_err(channel.try_receive(calls)),
+            "saving an update started retiring a remote member",
+        )
+        install_law_change(mut r, update.roots[0], db, image_three(), 1, true)
+        let Ok(HolderCall(request, ask)) = channel.try_receive(calls) else {
+            fail("the installed release never asked the other host to retire the member")
+        }
+        expect(
+            ask == retires(api, request, KeepDisposal)
+                && has_group(r, api)
+                && !install_law_observe(mut r, "site").settled,
+            "the update did not wait for the other host to keep the Store and retire the member",
+        )
+        controller_says(mut r, request, None)
+        r = deployment_law_restart(take r)
+        calls = watch_controller(mut r)
+        let later = r.now.mono_ns + SECOND_NS
+        at_mono(mut r, later)
+        expect(
+            controller_ask(calls, request) == Some(clone(ask))
+                && has_group(r, api)
+                && !install_law_observe(mut r, "site").settled,
+            "restart forgot the retirement or changed its identity",
+        )
+        let passing: List[
+            operator.UpgradeState,
+        ] = [UpgradeRunning(node: 8, words: "retiring"), UpgradeInterrupted("the holder restarted")]
+        for reply in passing {
+            controller_says(mut r, request, Some(clone(reply)))
+            let later = r.now.mono_ns + SECOND_NS
+            at_mono(mut r, later)
+            expect(
+                controller_ask(calls, request) == Some(clone(ask)) && has_group(r, api),
+                "an unfinished retirement ended the request",
+            )
+        }
+        controller_says(mut r, request, Some(clone(answer)))
+        let after = install_law_observe(mut r, "site")
+        expect(
+            gone_row(r.h, api) && after.revision == second && after.settled,
+            "the confirmed removal did not settle the update",
+        )
+        unplug(mut r)
+    }
+    Ok(())
+}
+
+@test
+fn only_the_latest_update_can_retire_a_remote_member(c: Clock, rnd: Random) waits {
+    for sent in [false, true] {
+        let mut r = rig(c, rnd, 8)
+        let (original, first) = install_seated_members(mut r, rnd)
+        let api = "\(original.name)-api"
+        let db = "\(original.name)-db"
+        let calls = remote_member(mut r, api)
+        let update = install_law_dropping(r, 200, first, "2.0.0")
+        send(mut r, 802, DeploymentSaveAsk(clone(update)))
+        let second = deployment_law_saved(r, 802)
+        if sent {
+            install_law_change(mut r, update.roots[0], db, image_three(), 1, true)
+        }
+        let mut newer = consent_plan(r, 300, Some(clone(second)))
+        let mut install = option.unwrap(clone(newer.installation))
+        install.release = Some(install_law_release("3.0.0", 42))
+        install.root = clone(option.unwrap(clone(install.release)).mapping)
+        newer.installation = Some(take install)
+        let newer = install_law_review(r, take newer)
+        if sent {
+            let Ok(HolderCall(id, ask)) = channel.try_receive(calls) else {
+                fail("missing retirement")
+            }
+            controller_says(mut r, id, None)
+            let later = r.now.mono_ns + SECOND_NS
+            at_mono(mut r, later)
+            expect(
+                controller_ask(calls, id) == Some(clone(ask)),
+                "a lost answer ended the retirement",
+            )
+            let ErrorAnswer(BusyClass, why) = install_law_repeat(mut r, newer) else {
+                fail("a new plan brought the member back during retirement")
+            }
+            expect(string.contains(why, api), "the refusal did not identify the pending retirement")
+            controller_says(mut r, id, Some(UpgradeRefused("the App is moving")))
+            r = deployment_law_restart(take r)
+            let failed = install_law_observe(mut r, "site")
+            let Some(why) = view failed.removal_failure else {
+                fail("the installation hid the refusal")
+            }
+            expect(
+                string.contains(why, api)
+                    && string.contains(why, "the App is moving")
+                    && !failed.settled
+                    && has_group(r, api),
+                "restart forgot why the other host kept the member",
+            )
+        }
+        send(mut r, 803, DeploymentSaveAsk(clone(newer)))
+        let third = deployment_law_saved(r, 803)
+        send(mut r, 804, DeploymentSaveAsk(clone(update)))
+        let after = install_law_observe(mut r, "site")
+        expect(
+            after.revision == third
+                && has_group(r, api)
+                && option.is_none(after.removal_failure)
+                && result.is_err(channel.try_receive(calls)),
+            "a superseded plan retired the remote member",
+        )
+        unplug(mut r)
+    }
+}
+
+@test
+fn a_web_takeover_waits_for_the_remote_holder(c: Clock, rnd: Random) waits {
+    let mut r = rig(c, rnd, 8)
+    let site = front_with("a.example", Http([origin_rule()]))
+    let (original, first) = install_seated_sites(mut r, rnd, [clone(site)])
+    let api = "\(original.name)-api"
+    let db = "\(original.name)-db"
+    let calls = remote_member(mut r, api)
+    let next = install_law_dropping(r, 200, first, "2.0.0")
+    let update = install_law_sites(r, take next, 0, [take site])
+    send(mut r, 802, DeploymentSaveAsk(clone(update)))
+    let _ = deployment_law_saved(r, 802)
+    let (conn, a) = install_law_assembled(mut r, update.roots[0], db, image_three(), 1)
+    expect(result.is_err(channel.try_receive(calls)), "the holder retired before preparation")
+    let old = install_law_prepare(mut r, db, a, image_three(), 1)
+    let Ok(HolderCall(id, ask)) = channel.try_receive(calls) else {
+        fail("the prepared member did not ask for the remote web name")
+    }
+    expect(ask == retires(api, id, KeepDisposal), "the takeover did not keep the holder's Store")
+    web_serves(r, api)
+    controller_says(mut r, id, Some(UpgradeRetired(node: 8u64)))
+    install_law_expect_cutover(r, db, conn, a, 1, old)
+    answer(mut r, old, CutInstalled(2, true))
+    consent_open(mut r, db, consent_description(image_three()), 2)
+    finish(mut r, old, Code(0i32), None)
+    web_serves(r, db)
+    expect(install_law_observe(mut r, "site").settled, "the remote takeover did not settle")
+    unplug(mut r)
+}
+
+@test
+fn a_busy_removal_retries_without_stopping_the_catalog(c: Clock, rnd: Random) waits {
+    let mut r = rig(c, rnd, 8)
+    let first = consent_plan(r, 100, None)
+    consent_install(mut r, first)
+    let api = "\(first.name)-api"
+    let db = "\(first.name)-db"
+    let update = install_law_dropping(r, 200, deployment_law_saved(r, 801), "2.0.0")
+    send(mut r, 802, DeploymentSaveAsk(clone(update)))
+    let head = deployment_law_saved(r, 802)
+    let old = last(r, api)
+    let catalog = store.identity(r.h.db)
+    let capture = operator.ask_bytes(TapeCaptureAsk(clone(api), Some(old.group.incarnation), 100))
+    send(mut r, 851, PinnedAsk(catalog.hi, catalog.lo, take capture))
+    let Some((a, RecordingOf(_))) = last_admit(r) else {
+        fail("the departing member did not begin its capture")
+    }
+    install_law_change(mut r, update.roots[0], db, image_three(), 1, true)
+    install_law_kept(r, api, old, "an update during capture")
+    let waiting = install_law_observe(mut r, "site")
+    expect(waiting.revision == head && !waiting.settled, "the catalog lost the busy removal")
+    feed(mut r, [AdmissionFailed(a, Invalid("capture stopped"))])
+    let later = r.now.mono_ns + SECOND_NS
+    at_mono(mut r, later)
+    finish(mut r, old, Code(0), None)
+    expect(
+        gone_row(r.h, api) && install_law_observe(mut r, "site").settled,
+        "the catalog did not retry after capture ended",
+    )
+    unplug(mut r)
 }
 
 @test

@@ -436,13 +436,15 @@ This is an update like any other: it has its own revision, its own approval and 
 
 The same release with the same settings is refused as already installed. After a failed update it is a new attempt. Settings are kept in the plan and shown in it, so do not put a secret in one.
 
-When an update or rollback leaves out a member on this host, the host keeps it available for calls, waking it if it goes cold. Once every member of the new release is installed and running, the host retires the omitted member's group and keeps its Store. A release job counts for this step once its request is installed. A refusal or failure before this step leaves the member in place. If another plan replaces the update, only the newest plan decides which members go.
+When an update or rollback leaves out a member, the host running it keeps it available for calls, waking it if it goes cold. Once every member of the new release is installed and running, the host retires the omitted member's group and keeps its Store. A release job counts for this step once its request is installed. A refusal or failure before this step leaves the member in place.
+
+For a Fleet member, the Catalog asks the controller to retire the group on the host that runs it. The Catalog keeps its record of a remote group until the controller confirms that the group is gone. If the controller refuses, the member stays in place and the installation reports the member and reason in `removal_failure`. A retired Fleet Place keeps its Store and reserves its name until `hirsel fleet remove --place P` erases it.
 
 If a new or changed member needs a departing member's web name, listener, tenant group slot or memory under the host's configured `capacity_bytes` limit, the live review names both members and the resource for each conflict. The host installs the independent members first. It then retires the holder and installs the member that needs the resource. Members that depend on that member still wait for it. The host refuses a dependency cycle before saving the plan.
 
 The holder keeps serving through earlier failures and refusals. The host asks for the replacement's approvals before retiring the holder whenever possible. A new group needs its listener and group slot at creation. In that case creation approval comes first, but admission and any Fleet registration decision follow retirement because they need the newly created group and its admitted program.
 
-After a restart the host uses the latest saved plan and the groups that remain. If the replacement fails after retirement, the failure names both members. The host keeps the retired member's Store. Use `hirsel rollback` to bring it back with its data.
+Only the latest saved plan decides which removals to start, including after a restart. Once the Catalog records a Fleet retirement request, it repeats that same request until the controller gives a final answer. A replacement plan must wait for that answer. If the replacement fails after retirement, the failure names both members. The host keeps the retired member's Store. Use `hirsel rollback` to bring it back with its data.
 
 `hirsel deploy` can return while a member is still draining. The host finishes removals on its own, including after a restart. The installation reports `settled: false` until the groups are gone. Their names stay with the installation.
 
