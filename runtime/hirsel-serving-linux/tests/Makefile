@@ -286,7 +286,7 @@ packed: serving-layout-guard
 	    for grant in Stdin DirView Env Resolve UdpBind UnixRoot; do
 	        grep -Fxq "pack-check: $$grant requires a dedicated process" messages
 	    done
-	    for message in 'tcp options' 'shared sockets' 'network 16' 'provider replies' 'staged packets' 'one sealed key' 'redaction' '100 100 100 250 250 250' 'finished samples'; do
+	    for message in 'tcp options' 'shared sockets' 'network 16' 'provider replies' 'staged packets' 'one sealed key' 'secret fn 64 123 true true' 'redaction' '100 100 100 250 250 250' 'finished samples'; do
 	        test "$$(grep -Fxc "place[000000000000004b] stdout: $$message" messages)" = 2
 	    done
 	    for id in 4c 4e; do
