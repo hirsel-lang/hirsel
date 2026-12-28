@@ -258,7 +258,10 @@ const DATA_KEYS: u64 = DATA_SHA_PROBE + 8
 // What each traffic secret imported to send hashes to.
 const DATA_SEND_KEYS: u64 = DATA_KEYS + 8
 
-const DATA_STATICS_START: u64 = DATA_SEND_KEYS + 8
+// The TLS sessions that a client may resume, newest first.
+const DATA_TLS_SESSIONS: u64 = DATA_SEND_KEYS + 8
+
+const DATA_STATICS_START: u64 = DATA_TLS_SESSIONS + 8
 
 // Reserve virtual memory in `.data` for both `STATIC_ROOM` (0x2ff000) and the
 // `NamedRoom`/`RelativeRoom` 4 KiB native state pages (`0x2ff000..0x301000`),
@@ -6196,6 +6199,8 @@ const GRANT_TLS: u64 = 2
 
 const GRANT_RESOLVE: u64 = 3
 
+const GRANT_TLS_CLIENT: u64 = 8
+
 const GRANT_CEILING: u64 = 10
 
 // What a socket ceiling must admit beside its three sizes.
@@ -6664,7 +6669,8 @@ fn emit_win32_resolve_key() -> Result[Win64DirectFunction, String] {
 // RCX = Net, RDX = normalized key, R8 = payload length, R9 = GRANT_RESOLVE, or
 // GRANT_TLS for a handshake whose socket connected to the port before [rbp+48],
 // or to none when that is 0, and whose roots have the digest at [rbp+56], or are
-// the system's when that is 0.
+// the system's when that is 0. GRANT_TLS_CLIENT is the same for the clients that
+// a server verifies, where a key of 0 asks for any rule with those roots.
 fn emit_win32_resolve_permit() -> Result[Win64DirectFunction, String] {
     let mut a = net_begin(
         [machine.RBX, machine.RSI, machine.RDI, machine.R12, machine.R13, machine.R14],
@@ -6696,7 +6702,7 @@ fn emit_win32_resolve_permit() -> Result[Win64DirectFunction, String] {
     net_branch_zero(mut a, machine.R10, CC_E, no)
     net_byte(mut a, machine.RAX, machine.R9, 0)
     net_branch_rr(mut a, machine.RAX, machine.R13, CC_NE, next)
-    net_branch_imm(mut a, machine.RAX, int.truncate::[u64, i32](GRANT_TLS), CC_NE, ported)
+    net_branch_imm(mut a, machine.RAX, int.truncate::[u64, i32](GRANT_RESOLVE), CC_E, ported)
     emit_load_mem(mut a.code, machine.RAX, machine.R9, 4, 2, false)
     net_branch_rr(mut a, machine.RAX, machine.R14, CC_A, next)
     emit_load_mem(mut a.code, machine.RAX, machine.R9, 6, 2, false)
@@ -6716,6 +6722,7 @@ fn emit_win32_resolve_permit() -> Result[Win64DirectFunction, String] {
         net_branch_rr(mut a, machine.RAX, machine.RDI, CC_NE, next)
     }
     net_place(mut a, ported)
+    net_branch_zero(mut a, machine.RDX, CC_E, granted)
     net_byte(mut a, machine.RAX, machine.R9, 1)
     net_branch_imm(mut a, machine.RAX, 4, CC_E, granted)
     net_load(mut a, machine.RBX, machine.R9, 16)
@@ -8561,6 +8568,9 @@ fn emit_win32_task_socket_drop() -> Result[Win64DirectFunction, String] {
     net_store(mut a, machine.R10, 0, machine.RAX)
     net_place(mut a, datagram)
     net_store_imm(mut a, machine.R13, 8, 0)
+    net_mov(mut a, machine.RCX, machine.R13)
+    net_call(mut a, FN_UDP_LEAVE)
+    net_branch_zero(mut a, machine.RAX, CC_NE, done)
     net_close(mut a, machine.R14)
     net_place(mut a, done)
     net_imm(mut a, machine.RAX, 0)
@@ -8618,12 +8628,319 @@ fn emit_win32_udp_options() -> Result[Win64DirectFunction, String] {
     net_finish(take a, "win32_udp_options")
 }
 
+type UdpOpening: key = Unbound | Bound | Group
+
+// Branch to `denied` unless the group record at R12 asks for at least two
+// members, a known steering and room in its list for every socket.
+fn udp_group_shape(mut a: NetCode, denied: u64) {
+    net_load(mut a, machine.RCX, machine.R12, 104)
+    net_branch_imm(mut a, machine.RCX, 2, CC_B, denied)
+    net_load(mut a, machine.RAX, machine.R12, 112)
+    net_branch_imm(mut a, machine.RAX, 1, CC_A, denied)
+    net_load(mut a, machine.RDX, machine.R12, 120)
+    net_branch_zero(mut a, machine.RDX, CC_E, denied)
+    net_load(mut a, machine.R8, machine.RDX, 16)
+    net_load(mut a, machine.RAX, machine.RDX, 8)
+    net_op(mut a, OP_SUB, machine.R8, machine.RAX)
+    net_branch_rr(mut a, machine.R8, machine.RCX, CC_B, denied)
+}
+
+// R8 = the place in the list at `list` for the member in RCX. Uses RDX, RAX.
+fn udp_group_place(mut a: NetCode, record: u8, list: i64) {
+    net_load(mut a, machine.RDX, record, list)
+    net_load(mut a, machine.R8, machine.RDX, 8)
+    net_op(mut a, OP_ADD, machine.R8, machine.RCX)
+    emit_shl_imm8(mut a.code, machine.R8, 3)
+    net_load(mut a, machine.RAX, machine.RDX, 0)
+    net_op(mut a, OP_ADD, machine.R8, machine.RAX)
+}
+
+// A pool that the members of a group share: [open members, members, steering,
+// slots a member queues], then [first, last, length, closed] for each member.
+// A queued datagram is [next, whole length, 0, address[4], 0], then its bytes.
+const UDP_POOL_BYTES: i32 = 32
+
+const UDP_NODE_BYTES: i32 = 64
+
+// Give the socket in RBX to a pool with one table entry for each member, and
+// append their handles, or go to `close` with the error in RSI.
+fn udp_group_join(mut a: NetCode, close: u64) {
+    let undo = net_label(mut a)
+    let undone = net_label(mut a)
+    let joined = net_label(mut a)
+    net_imm(mut a, machine.RSI, NET_EXHAUSTED)
+    net_load(mut a, machine.RCX, machine.R12, 104)
+    emit_shl_imm8(mut a.code, machine.RCX, 5)
+    emit_add_imm32(mut a.code, machine.RCX, UDP_POOL_BYTES)
+    net_call(mut a, FN_HEAP_ALLOC)
+    net_branch_zero(mut a, machine.RAX, CC_E, close)
+    net_mov(mut a, machine.R15, machine.RAX)
+    for (from, to) in [(104i64, 8i64), (112, 16)] {
+        net_load(mut a, machine.RAX, machine.R12, from)
+        net_store(mut a, machine.R15, to, machine.RAX)
+    }
+    emit_load_mem(mut a.code, machine.RAX, machine.R14, 0, 4, false)
+    net_store(mut a, machine.R15, 24, machine.RAX)
+    let member = net_here(mut a)
+    net_load(mut a, machine.RAX, machine.R15, 0)
+    net_load(mut a, machine.RCX, machine.R15, 8)
+    net_branch_rr(mut a, machine.RAX, machine.RCX, CC_E, joined)
+    net_mov(mut a, machine.RCX, machine.RBX)
+    net_imm(mut a, machine.RDX, 0x204)
+    net_mov(mut a, machine.R8, machine.R13)
+    net_load(mut a, machine.R9, machine.R12, 56)
+    net_call(mut a, FN_WIN32_SOCK_ALLOC)
+    net_branch_zero(mut a, machine.RAX, CC_E, undo)
+    net_mov(mut a, machine.R10, machine.RAX)
+    net_store(mut a, machine.R11, 24, machine.RDI)
+    net_store(mut a, machine.R11, 48, machine.R15)
+    net_load(mut a, machine.RCX, machine.R15, 0)
+    net_store(mut a, machine.R11, 56, machine.RCX)
+    udp_group_place(mut a, machine.R12, 120)
+    net_store(mut a, machine.R8, 0, machine.R10)
+    emit_add_imm32(mut a.code, machine.RCX, 1)
+    net_store(mut a, machine.R15, 0, machine.RCX)
+    net_jump(mut a, member)
+
+    net_place(mut a, undo)
+    net_load(mut a, machine.RCX, machine.R15, 0)
+    net_branch_zero(mut a, machine.RCX, CC_E, undone)
+    emit_sub_imm32(mut a.code, machine.RCX, 1)
+    net_store(mut a, machine.R15, 0, machine.RCX)
+    udp_group_place(mut a, machine.R12, 120)
+    net_load(mut a, machine.R8, machine.R8, 0)
+    emit_shl_imm8(mut a.code, machine.R8, 6)
+    emit_direct_load_data(mut a.code, mut a.relocs, machine.R10, DATA_SOCKET_TABLE)
+    net_op(mut a, OP_ADD, machine.R8, machine.R10)
+    net_store_imm(mut a, machine.R8, 8, 0)
+    net_jump(mut a, undo)
+    net_place(mut a, undone)
+    net_mov(mut a, machine.RCX, machine.R15)
+    net_call(mut a, FN_HEAP_FREE)
+    net_jump(mut a, close)
+
+    net_place(mut a, joined)
+    net_load(mut a, machine.RDX, machine.R12, 120)
+    net_load(mut a, machine.RAX, machine.RDX, 8)
+    net_op(mut a, OP_ADD, machine.RAX, machine.RCX)
+    net_store(mut a, machine.RDX, 8, machine.RAX)
+}
+
+// `dst` = the member record of the table entry `slot` in `pool`. Uses R10.
+fn udp_member(mut a: NetCode, dst: u8, pool: u8, slot: u8) {
+    net_load(mut a, machine.R10, slot, 56)
+    emit_shl_imm8(mut a.code, machine.R10, 5)
+    net_mov(mut a, dst, pool)
+    net_op(mut a, OP_ADD, dst, machine.R10)
+    emit_add_imm32(mut a.code, dst, UDP_POOL_BYTES)
+}
+
+// Args: RCX = the table entry of a closing socket. Its queued datagrams go, and
+// the pool with the last member. Returns RAX = the members still open.
+fn emit_win32_udp_leave() -> Result[Win64DirectFunction, String] {
+    let mut a = net_begin([machine.RBX, machine.R13], 0, 4)?
+    let empty = net_label(mut a)
+    let done = net_label(mut a)
+    net_load(mut a, machine.R13, machine.RCX, 48)
+    net_mov(mut a, machine.RAX, machine.R13)
+    net_branch_zero(mut a, machine.R13, CC_E, done)
+    udp_member(mut a, machine.RBX, machine.R13, machine.RCX)
+    net_store_imm(mut a, machine.RBX, 24, 1)
+    let queued = net_here(mut a)
+    net_load(mut a, machine.RCX, machine.RBX, 0)
+    net_branch_zero(mut a, machine.RCX, CC_E, empty)
+    net_load(mut a, machine.RAX, machine.RCX, 0)
+    net_store(mut a, machine.RBX, 0, machine.RAX)
+    net_call(mut a, FN_HEAP_FREE)
+    net_jump(mut a, queued)
+    net_place(mut a, empty)
+    net_load(mut a, machine.RAX, machine.R13, 0)
+    emit_sub_imm32(mut a.code, machine.RAX, 1)
+    net_store(mut a, machine.R13, 0, machine.RAX)
+    net_branch_zero(mut a, machine.RAX, CC_NE, done)
+    net_mov(mut a, machine.RCX, machine.R13)
+    net_call(mut a, FN_HEAP_FREE)
+    net_imm(mut a, machine.RAX, 0)
+    net_place(mut a, done)
+    net_finish(take a, "udp_leave")
+}
+
+// RAX = the big-endian 16 bits at `base + at`. Uses RCX.
+fn udp_field(mut a: NetCode, base: u8, at: i64) {
+    net_byte(mut a, machine.RAX, base, at)
+    emit_shl_imm8(mut a.code, machine.RAX, 8)
+    net_byte(mut a, machine.RCX, base, at + 1)
+    net_op(mut a, OP_OR, machine.RAX, machine.RCX)
+}
+
+// Fold the R9 bytes at R8 into the FNV-1a state in RAX. Uses RCX, R8, R9, R10.
+fn udp_fold(mut a: NetCode) {
+    let folded = net_label(mut a)
+    net_imm(mut a, machine.R10, 0x100000001b3)
+    let next = net_here(mut a)
+    net_branch_zero(mut a, machine.R9, CC_E, folded)
+    net_byte(mut a, machine.RCX, machine.R8, 0)
+    net_op(mut a, OP_XOR, machine.RAX, machine.RCX)
+    emit_imul_rr(mut a.code, machine.RAX, machine.R10)
+    emit_add_imm32(mut a.code, machine.R8, 1)
+    emit_sub_imm32(mut a.code, machine.R9, 1)
+    net_jump(mut a, next)
+    net_place(mut a, folded)
+}
+
+// Queue the datagram in the scratch area for the member it is steered to: by
+// its peer's address, or by the connection ID of a QUIC packet. A full or
+// closed member loses it. Args: RCX = a member's table entry, RDX = the whole
+// length, R8 = the peer's Winsock address.
+fn emit_win32_udp_dispatch() -> Result[Win64DirectFunction, String] {
+    let mut a = net_begin(
+        [machine.RBX, machine.RDI, machine.RSI, machine.R12, machine.R13, machine.R14, machine.R15],
+        0,
+        4,
+    )?
+    let long = net_label(mut a)
+    let id = net_label(mut a)
+    let flow = net_label(mut a)
+    let v6 = net_label(mut a)
+    let port = net_label(mut a)
+    let bucket = net_label(mut a)
+    let chosen = net_label(mut a)
+    let first = net_label(mut a)
+    let linked = net_label(mut a)
+    let done = net_label(mut a)
+    net_mov(mut a, machine.R13, machine.RCX)
+    net_mov(mut a, machine.RDI, machine.RDX)
+    net_mov(mut a, machine.R14, machine.R8)
+    net_load(mut a, machine.R12, machine.R13, 48)
+    emit_direct_load_data(mut a.code, mut a.relocs, machine.R15, DATA_SOCKET_TABLE)
+    emit_add_imm32(mut a.code, machine.R15, int.truncate::[u64, i32](WIN32_SOCKET_SLOTS * 64))
+    net_load(mut a, machine.RSI, machine.R13, 24)
+    net_at_most(mut a, machine.RSI, machine.RDI)
+    net_load(mut a, machine.RBX, machine.R12, 8)
+
+    net_load(mut a, machine.RAX, machine.R12, 16)
+    net_branch_zero(mut a, machine.RAX, CC_E, flow)
+    net_branch_imm(mut a, machine.RSI, 4, CC_B, flow)
+    net_byte(mut a, machine.RAX, machine.R15, 0)
+    net_branch_imm(mut a, machine.RAX, 128, CC_AE, long)
+    udp_field(mut a, machine.R15, 2)
+    net_branch_rr(mut a, machine.RAX, machine.RBX, CC_B, chosen)
+    net_jump(mut a, flow)
+    net_place(mut a, long)
+    net_branch_imm(mut a, machine.RSI, 6, CC_B, flow)
+    net_byte(mut a, machine.RDX, machine.R15, 5)
+    net_branch_zero(mut a, machine.RDX, CC_E, flow)
+    net_mov(mut a, machine.RAX, machine.RDX)
+    emit_add_imm32(mut a.code, machine.RAX, 6)
+    net_branch_rr(mut a, machine.RSI, machine.RAX, CC_B, flow)
+    net_branch_imm(mut a, machine.RDX, 3, CC_B, id)
+    udp_field(mut a, machine.R15, 7)
+    net_branch_rr(mut a, machine.RAX, machine.RBX, CC_B, chosen)
+    net_place(mut a, id)
+    port_add(mut a, machine.R8, machine.R15, 6)
+    net_mov(mut a, machine.R9, machine.RDX)
+    net_imm(mut a, machine.RAX, 0xcbf29ce484222325)
+    udp_fold(mut a)
+    net_jump(mut a, bucket)
+
+    // The version, the address and the port, each as it is on the wire.
+    net_place(mut a, flow)
+    net_imm(mut a, machine.R10, 0x100000001b3)
+    net_byte(mut a, machine.RCX, machine.R13, 10)
+    net_branch_zero(mut a, machine.RCX, CC_NE, v6)
+    net_imm(mut a, machine.RAX, 0xcbf29ce484222325 ^ 4)
+    emit_imul_rr(mut a.code, machine.RAX, machine.R10)
+    port_add(mut a, machine.R8, machine.R14, 4)
+    net_imm(mut a, machine.R9, 4)
+    net_jump(mut a, port)
+    net_place(mut a, v6)
+    net_imm(mut a, machine.RAX, 0xcbf29ce484222325 ^ 6)
+    emit_imul_rr(mut a.code, machine.RAX, machine.R10)
+    port_add(mut a, machine.R8, machine.R14, 8)
+    net_imm(mut a, machine.R9, 16)
+    net_place(mut a, port)
+    udp_fold(mut a)
+    port_add(mut a, machine.R8, machine.R14, 2)
+    net_imm(mut a, machine.R9, 2)
+    udp_fold(mut a)
+    net_place(mut a, bucket)
+    net_imm(mut a, machine.RDX, 0)
+    emit_div_u64_rax(mut a.code, machine.RBX)
+    net_mov(mut a, machine.RAX, machine.RDX)
+
+    net_place(mut a, chosen)
+    emit_shl_imm8(mut a.code, machine.RAX, 5)
+    net_mov(mut a, machine.RBX, machine.R12)
+    net_op(mut a, OP_ADD, machine.RBX, machine.RAX)
+    emit_add_imm32(mut a.code, machine.RBX, UDP_POOL_BYTES)
+    net_load(mut a, machine.RAX, machine.RBX, 24)
+    net_branch_zero(mut a, machine.RAX, CC_NE, done)
+    net_load(mut a, machine.RAX, machine.RBX, 16)
+    net_load(mut a, machine.RCX, machine.R12, 24)
+    net_branch_rr(mut a, machine.RAX, machine.RCX, CC_AE, done)
+    port_add(mut a, machine.RCX, machine.RSI, UDP_NODE_BYTES)
+    net_call(mut a, FN_HEAP_ALLOC)
+    net_branch_zero(mut a, machine.RAX, CC_E, done)
+    net_store(mut a, machine.RAX, 8, machine.RDI)
+    net_mov(mut a, machine.RDI, machine.RAX)
+    for i in 0i64 .. 4 {
+        net_load(mut a, machine.RAX, machine.R14, i * 8)
+        net_store(mut a, machine.RDI, 24 + i * 8, machine.RAX)
+    }
+    port_add(mut a, machine.RCX, machine.RDI, UDP_NODE_BYTES)
+    net_mov(mut a, machine.RDX, machine.R15)
+    net_mov(mut a, machine.R8, machine.RSI)
+    net_call(mut a, FN_MOVE_BYTES)
+    net_load(mut a, machine.RAX, machine.RBX, 0)
+    net_branch_zero(mut a, machine.RAX, CC_E, first)
+    net_load(mut a, machine.RAX, machine.RBX, 8)
+    net_store(mut a, machine.RAX, 0, machine.RDI)
+    net_jump(mut a, linked)
+    net_place(mut a, first)
+    net_store(mut a, machine.RBX, 0, machine.RDI)
+    net_place(mut a, linked)
+    net_store(mut a, machine.RBX, 8, machine.RDI)
+    net_load(mut a, machine.RAX, machine.RBX, 16)
+    emit_add_imm32(mut a.code, machine.RAX, 1)
+    net_store(mut a, machine.RBX, 16, machine.RAX)
+
+    // The socket is no longer readable for a member that waits on it.
+    let waiting = net_label(mut a)
+    task_if_active(mut a, waiting)
+    net_jump(mut a, done)
+    net_place(mut a, waiting)
+    net_call(mut a, FN_TASK_LOCAL)
+    net_load(mut a, machine.R14, machine.R10, 8)
+    let task = net_here(mut a)
+    let next = net_label(mut a)
+    net_branch_zero(mut a, machine.R14, CC_E, done)
+    net_load(mut a, machine.RAX, machine.R14, T_STATE)
+    net_branch_imm(mut a, machine.RAX, T_READ, CC_NE, next)
+    net_load(mut a, machine.RAX, machine.R14, T_TARGET)
+    net_load(mut a, machine.RCX, machine.R13, 0)
+    net_branch_rr(mut a, machine.RAX, machine.RCX, CC_NE, next)
+    net_store_imm(mut a, machine.R14, T_TARGET, 0)
+    net_store_imm(mut a, machine.R14, T_STATE, 0)
+    net_place(mut a, next)
+    net_load(mut a, machine.R14, machine.R14, T_NEXT)
+    net_jump(mut a, task)
+    net_place(mut a, done)
+    net_finish(take a, "udp_dispatch")
+}
+
 // live_udp_bind(out[7], net, family, hi, lo, port, options, site), or
 // live_udp_open(out[7], net, v6, options, site): an unbound socket, which
-// receives only from granted peers and only once it has sent.
-fn emit_win32_live_udp_socket(name: String, bound: bool) -> Result[Win64DirectFunction, String] {
+// receives only from granted peers and only once it has sent. A group is
+// live_udp_bind_group(out[7], net, family, hi, lo, port, options, members,
+// steer, sockets, site).
+fn emit_win32_live_udp_socket(
+    name: String,
+    opening: UdpOpening,
+) -> Result[Win64DirectFunction, String] {
+    let bound = opening != Unbound
+    let group = opening == Group
     let mut a = net_begin(
-        [machine.RBX, machine.RDI, machine.RSI, machine.R12, machine.R13, machine.R14],
+        [machine.RBX, machine.RDI, machine.RSI, machine.R12, machine.R13, machine.R14, machine.R15],
         8,
         6,
     )?
@@ -8634,6 +8951,9 @@ fn emit_win32_live_udp_socket(name: String, bound: bool) -> Result[Win64DirectFu
     let done = net_label(mut a)
     net_mov(mut a, machine.R12, machine.RCX)
     net_zero_words(mut a, machine.R12, 7)
+    if group {
+        udp_group_shape(mut a, denied)
+    }
     net_load(mut a, machine.R13, machine.R12, 64)
     net_load(mut a, machine.RCX, machine.R12, 56)
     if bound {
@@ -8681,24 +9001,29 @@ fn emit_win32_live_udp_socket(name: String, bound: bool) -> Result[Win64DirectFu
         net_branch_zero(mut a, machine.RAX, CC_NE, os_failed)
         net_place(mut a, default_size)
     }
-    net_mov(mut a, machine.RCX, machine.RBX)
-    net_imm(
-        mut a,
-        machine.RDX,
-        if bound {
-            0x204
-        } else {
-            4
-        },
-    )
-    net_mov(mut a, machine.R8, machine.R13)
-    net_load(mut a, machine.R9, machine.R12, 56)
-    net_call(mut a, FN_WIN32_SOCK_ALLOC)
-    net_imm(mut a, machine.RSI, NET_EXHAUSTED)
-    net_branch_zero(mut a, machine.RAX, CC_E, close)
-    net_store(mut a, machine.R11, 24, machine.RDI)
-    net_store(mut a, machine.R12, 0, machine.RAX)
-    net_jump(mut a, done)
+    if group {
+        udp_group_join(mut a, close)
+        net_jump(mut a, done)
+    } else {
+        net_mov(mut a, machine.RCX, machine.RBX)
+        net_imm(
+            mut a,
+            machine.RDX,
+            if bound {
+                0x204
+            } else {
+                4
+            },
+        )
+        net_mov(mut a, machine.R8, machine.R13)
+        net_load(mut a, machine.R9, machine.R12, 56)
+        net_call(mut a, FN_WIN32_SOCK_ALLOC)
+        net_imm(mut a, machine.RSI, NET_EXHAUSTED)
+        net_branch_zero(mut a, machine.RAX, CC_E, close)
+        net_store(mut a, machine.R11, 24, machine.RDI)
+        net_store(mut a, machine.R12, 0, machine.RAX)
+        net_jump(mut a, done)
+    }
     net_place(mut a, os_failed)
     net_call(mut a, FN_WIN32_WSA_ERRNO)
     net_mov(mut a, machine.RSI, machine.RAX)
@@ -8897,16 +9222,25 @@ fn emit_win32_live_udp_send() -> Result[Win64DirectFunction, String] {
     net_finish(take a, "live_udp_send")
 }
 
+// The datagrams one receive hands to other members before they get to run.
+const UDP_BUDGET: u64 = 64
+
 // live_udp_recv(out[7], socket, buffer, rows, until[3], site), or
 // live_udp_try_recv without the deadline. Appends one datagram to `buffer` and
-// one 64-byte row to `rows`.
+// one 64-byte row to `rows`. A member of a group takes from its own queue, and
+// queues what it finds on the socket for whichever member that is for.
 fn emit_win32_live_udp_recv(name: String, waits: bool) -> Result[Win64DirectFunction, String] {
     let mut a = net_begin(
         [machine.RBX, machine.RDI, machine.RSI, machine.R12, machine.R13, machine.R14, machine.R15],
-        104,
+        128,
         6,
     )?
     let again = net_label(mut a)
+    let receive = net_label(mut a)
+    let receiving = net_label(mut a)
+    let waited = net_label(mut a)
+    let named = net_label(mut a)
+    let alone = net_label(mut a)
     let arrived = net_label(mut a)
     let accepted = net_label(mut a)
     let v6 = net_label(mut a)
@@ -8924,10 +9258,48 @@ fn emit_win32_live_udp_recv(name: String, waits: bool) -> Result[Win64DirectFunc
     net_load(mut a, machine.RAX, machine.R15, 8)
     net_load(mut a, machine.RCX, machine.R15, 16)
     net_branch_rr(mut a, machine.RAX, machine.RCX, CC_AE, done)
+    net_imm(mut a, machine.RAX, UDP_BUDGET)
+    net_keep(mut a, 128, machine.RAX)
+
+    net_place(mut a, again)
+    net_load(mut a, machine.RAX, machine.R13, 48)
+    net_branch_zero(mut a, machine.RAX, CC_E, receive)
+    udp_member(mut a, machine.RBX, machine.RAX, machine.R13)
+    net_load(mut a, machine.RCX, machine.RBX, 0)
+    net_branch_zero(mut a, machine.RCX, CC_E, receive)
+    net_keep(mut a, 120, machine.RCX)
+    net_load(mut a, machine.RAX, machine.RCX, 0)
+    net_store(mut a, machine.RBX, 0, machine.RAX)
+    net_load(mut a, machine.RAX, machine.RBX, 16)
+    emit_sub_imm32(mut a.code, machine.RAX, 1)
+    net_store(mut a, machine.RBX, 16, machine.RAX)
+    net_load(mut a, machine.RDI, machine.RCX, 8)
+    for i in 0u64 .. 4 {
+        net_load(mut a, machine.RAX, machine.RCX, 24 + int.truncate::[u64, i64](i) * 8)
+        net_keep(mut a, 32 - i * 8, machine.RAX)
+    }
+    emit_add_imm32(mut a.code, machine.RCX, UDP_NODE_BYTES)
+    net_keep(mut a, 112, machine.RCX)
+    net_jump(mut a, named)
 
     // Receive into the scratch area behind the socket table, so that the whole
     // datagram's length is known however little of it is kept.
-    net_place(mut a, again)
+    net_place(mut a, receive)
+    net_kept(mut a, machine.RAX, 128)
+    net_branch_zero(mut a, machine.RAX, CC_NE, receiving)
+    if waits {
+        // Let the members that were sent these datagrams run.
+        net_imm(mut a, machine.RAX, UDP_BUDGET)
+        net_keep(mut a, 128, machine.RAX)
+        net_load(mut a, machine.RCX, machine.R13, 0)
+        net_imm(mut a, machine.RDX, 1)
+        port_add(mut a, machine.R8, machine.R12, 80)
+        net_call(mut a, FN_WIN32_NET_WAIT)
+        net_jump(mut a, waited)
+    } else {
+        net_jump(mut a, done)
+    }
+    net_place(mut a, receiving)
     emit_direct_load_data(mut a.code, mut a.relocs, machine.RDX, DATA_SOCKET_TABLE)
     emit_add_imm32(mut a.code, machine.RDX, int.truncate::[u64, i32](WIN32_SOCKET_SLOTS * 64))
     net_load(mut a, machine.RCX, machine.R13, 0)
@@ -8952,17 +9324,38 @@ fn emit_win32_live_udp_recv(name: String, waits: bool) -> Result[Win64DirectFunc
     }
     net_imm(mut a, machine.R9, 1)
     net_call(mut a, FN_WIN32_NET_RETRY)
+    net_place(mut a, waited)
     net_branch_zero(mut a, machine.RAX, CC_E, again)
     net_branch_imm(mut a, machine.RAX, -1i32, CC_E, done)
     net_jump(mut a, failed)
 
-    // Only a bound socket takes datagrams from peers it could not send to.
     net_place(mut a, arrived)
+    net_imm(mut a, machine.RAX, 0)
+    net_keep(mut a, 120, machine.RAX)
+    emit_direct_load_data(mut a.code, mut a.relocs, machine.RAX, DATA_SOCKET_TABLE)
+    emit_add_imm32(mut a.code, machine.RAX, int.truncate::[u64, i32](WIN32_SOCKET_SLOTS * 64))
+    net_keep(mut a, 112, machine.RAX)
+    net_place(mut a, named)
     net_local(mut a, machine.RCX, 32)
     net_local(mut a, machine.RDX, 104)
     net_call(mut a, FN_WIN32_UNPACK_SOCKADDR)
     net_branch_zero(mut a, machine.RAX, CC_NE, again)
     net_byte(mut a, machine.RBX, machine.R13, 10) // family
+    net_kept(mut a, machine.RAX, 120)
+    net_branch_zero(mut a, machine.RAX, CC_NE, accepted)
+    net_load(mut a, machine.RAX, machine.R13, 48)
+    net_branch_zero(mut a, machine.RAX, CC_E, alone)
+    net_mov(mut a, machine.RCX, machine.R13)
+    net_mov(mut a, machine.RDX, machine.RDI)
+    net_local(mut a, machine.R8, 32)
+    net_call(mut a, FN_UDP_DISPATCH)
+    net_kept(mut a, machine.RAX, 128)
+    emit_sub_imm32(mut a.code, machine.RAX, 1)
+    net_keep(mut a, 128, machine.RAX)
+    net_jump(mut a, again)
+
+    // Only a bound socket takes datagrams from peers it could not send to.
+    net_place(mut a, alone)
     net_byte(mut a, machine.RAX, machine.R13, 9)
     net_branch_imm(mut a, machine.RAX, 2i32, CC_AE, accepted)
     net_load(mut a, machine.RCX, machine.R13, 16)
@@ -8985,10 +9378,11 @@ fn emit_win32_live_udp_recv(name: String, waits: bool) -> Result[Win64DirectFunc
     net_at_most(mut a, machine.RSI, machine.RDI)
     net_load(mut a, machine.RAX, machine.R14, 0)
     net_op(mut a, OP_ADD, machine.RCX, machine.RAX)
-    emit_direct_load_data(mut a.code, mut a.relocs, machine.RDX, DATA_SOCKET_TABLE)
-    emit_add_imm32(mut a.code, machine.RDX, int.truncate::[u64, i32](WIN32_SOCKET_SLOTS * 64))
+    net_kept(mut a, machine.RDX, 112)
     net_mov(mut a, machine.R8, machine.RSI)
     net_call(mut a, FN_MOVE_BYTES)
+    net_kept(mut a, machine.RCX, 120)
+    net_call(mut a, FN_HEAP_FREE)
 
     net_load(mut a, machine.RCX, machine.R15, 8)
     emit_shl_imm8(mut a.code, machine.RCX, 6)
@@ -11159,6 +11553,7 @@ fn emit_win32_entry_start(entry: Win64EntryPlan) -> Result[Win64DirectFunction, 
     emit_mov_rr(mut code, machine.RCX, machine.R12)
     if entry.has_net {
         emit_mov_rr(mut code, machine.R12, machine.RCX)
+        emit_direct_call_fn(mut code, mut relocs, FN_TLS_SESSION_FORGET)
         emit_direct_call_fn(mut code, mut relocs, FN_WIN32_WSA_CLEANUP)
         emit_mov_rr(mut code, machine.RCX, machine.R12)
     }
@@ -12624,7 +13019,7 @@ fn append_win64_rdata_net_rules(mut rdata: Bytes, value: String) -> Result[(u64,
     for i in 0u64 .. list.len(rules) {
         let at = i * 88
         let dir = table[at]
-        if dir == 3 || dir == 2 {
+        if dir == 3 || dir == 2 || dir == 8 {
             // One row per normalized key. The key and optional root-pin offsets
             // are relative to this row so the table needs no loader relocations.
             let start: u64 = ir.word_le(table, at + 32)
@@ -12636,7 +13031,7 @@ fn append_win64_rdata_net_rules(mut rdata: Bytes, value: String) -> Result[(u64,
             }
             let port_lo: u16 = ir.word_le(table, at + 26)
             let port_hi: u16 = ir.word_le(table, at + 28)
-            let has_pin = dir == 2 && table[at + 48] == 1
+            let has_pin = dir != 3 && table[at + 48] == 1
             let pin_off = if has_pin {
                 let p = list.len(keys)
                 for j in 0u64 .. 32 {
@@ -12650,7 +13045,7 @@ fn append_win64_rdata_net_rules(mut rdata: Bytes, value: String) -> Result[(u64,
                 let row = list.len(rdata)
                 ir.fill(mut rdata, 32, 0u8)
                 rdata[row] = dir
-                if dir == 2 {
+                if dir != 3 {
                     set_u16(mut rdata, row + 4, port_lo)
                     set_u16(mut rdata, row + 6, port_hi)
                     if has_pin {
@@ -12711,7 +13106,7 @@ fn append_win64_rdata_net_rules(mut rdata: Bytes, value: String) -> Result[(u64,
         }
         if !(dir == 0 || dir == 1 || dir == 6 || dir == 7) {
             return Error(
-                "target x86_64-pc-windows-msvc serves only Connect, Listen, Resolve, Tls, UdpBind and UdpSend Net grant rules",
+                "target x86_64-pc-windows-msvc serves only Connect, Listen, Resolve, Tls, TlsClient, UdpBind and UdpSend Net grant rules",
             )
         }
         let hi: u64 = ir.word_le(table, at + 8)
@@ -13478,7 +13873,13 @@ pub fn compile_win64_standalone(
     win_policy_library(m, c, bodies, reachable, statics, FN_EXEC_INIT, mut library, mut fn_map)?
     let needs_tls = calls_runtime(bodies, reachable, "task_host_tls_connect_live")
         || calls_runtime(bodies, reachable, "task_host_tls_connect_profiled")
+        || calls_runtime(bodies, reachable, "task_host_tls_connect_presenting")
+        || calls_runtime(bodies, reachable, "task_host_tls_connect_over")
+        || calls_runtime(bodies, reachable, "task_host_tls_connect_over_presenting")
         || calls_runtime(bodies, reachable, "task_host_tls_server")
+        || calls_runtime(bodies, reachable, "task_host_tls_accept_with_tickets")
+        || calls_runtime(bodies, reachable, "task_host_tls_accept_verified")
+        || calls_runtime(bodies, reachable, "task_host_tls_verified_name")
     let tls_lib_base = if needs_tls {
         let base = FN_EXEC_INIT + list.len(library)
         let tls_fns = win_tls_library(base, mut statics)?
@@ -13578,8 +13979,8 @@ pub fn compile_win64_standalone(
         emit_win32_task_socket_drop()?,
         emit_win32_udp_options()?,
         emit_win32_udp_packet()?,
-        emit_win32_live_udp_socket("live_udp_open", false)?,
-        emit_win32_live_udp_socket("live_udp_bind", true)?,
+        emit_win32_live_udp_socket("live_udp_open", Unbound)?,
+        emit_win32_live_udp_socket("live_udp_bind", Bound)?,
         emit_win32_net_address("live_udp_local_addr", DIRECT_IAT_GETSOCKNAME, 56i64, 4, 0x300)?,
         emit_win32_live_udp_send()?,
         emit_win32_live_udp_recv("live_udp_recv", true)?,

@@ -26,6 +26,7 @@
 #include <ucontext.h>
 #include <openssl/bn.h>
 #include <openssl/ec.h>
+#include <openssl/evp.h>
 #include <openssl/obj_mac.h>
 
 #define WIN __attribute__((ms_abi))
@@ -43,7 +44,7 @@ static int cores_guest, process_guest, console_guest, dirs_guest, scoped_guest, 
 static int served_clock_cores_guest;
 static int served_net_guest;
 static int test_guest, test_failure_guest;
-static int key_ops_guest, ml_dsa_guest, pq_guest, scalars_guest, verifiers_guest, tls_crypto_guest, tls_live_guest;
+static int key_ops_guest, ml_dsa_guest, pq_guest, scalars_guest, verifiers_guest, tls_crypto_guest, tls_live_guest, udp_group_guest;
 static unsigned test_report_bytes, test_report_writes;
 static void check_parallel(void);
 static uint64_t ticks = 1;
@@ -564,8 +565,9 @@ static uint64_t track_fd(int fd) {
 }
 static int socket_result(int result) {
     if (result < 0) {
-        CHECK(errno == EAGAIN || errno == EINPROGRESS);
-        last_error = 10035;
+        int gone = tls_live_guest && (errno == ECONNRESET || errno == EPIPE);
+        CHECK(gone || errno == EAGAIN || errno == EINPROGRESS);
+        last_error = gone ? 10054 : 10035;
     }
     return result;
 }
@@ -616,7 +618,12 @@ static WIN int posix_get_option(uint64_t s, int level, int name, int *v, socklen
 }
 static WIN int posix_bind(uint64_t s, struct sockaddr_in *addr, int len) {
     CHECK(len == sizeof *addr && addr->sin_addr.s_addr == htonl(INADDR_LOOPBACK));
-    return bind(checked_fd(s), (struct sockaddr *)addr, len);
+    int rc = bind(checked_fd(s), (struct sockaddr *)addr, len);
+    if (rc) {
+        CHECK(errno == EADDRINUSE);
+        last_error = 10048;
+    }
+    return rc;
 }
 static WIN int posix_name(uint64_t s, struct sockaddr *addr, socklen_t *len) {
     return getsockname(checked_fd(s), addr, len);
@@ -1667,24 +1674,57 @@ static WIN int raw_secret(struct agreed *z, const uint16_t *kdf, void *parameter
     make_private(out, z->size, 1);
     return 0;
 }
-// ECDSA from FIPS 186-5, and RSASSA-PKCS1-v1_5 from RFC 8017 with the DigestInfo
-// of SHA-256.
+// EMSA-PSS from RFC 8017 section 9.1.1, with a salt as long as the digest.
+struct pss { const uint16_t *name; unsigned salt; };
+static void pss_text(const struct pss *how, const unsigned char *in, unsigned size, unsigned bits,
+                     unsigned char *text, unsigned room) {
+    const EVP_MD *md = wide_is(how->name, "SHA256") ? EVP_sha256() : wide_is(how->name, "SHA384") ? EVP_sha384() : EVP_sha512();
+    CHECK((size != 64 || wide_is(how->name, "SHA512")) && EVP_MD_size(md) == (int)size && how->salt == size);
+    CHECK(bits % 8 == 0 && room == bits / 8 && room >= 2 * size + 2);
+    unsigned char salt[64], block[8 + 128] = {0}, tag[64], seed[68];
+    CHECK(getentropy(salt, size) == 0);
+    memcpy(block + 8, in, size);
+    memcpy(block + 8 + size, salt, size);
+    CHECK(EVP_Digest(block, 8 + 2 * size, tag, NULL, md, NULL));
+    unsigned mask = room - size - 1;
+    memset(text, 0, mask);
+    text[mask - size - 1] = 1;
+    memcpy(text + mask - size, salt, size);
+    memcpy(seed, tag, size);
+    for (unsigned at = 0, turn = 0; at < mask; at += size, ++turn) {
+        unsigned char part[64];
+        unsigned big = htobe32(turn);
+        memcpy(seed + size, &big, 4);
+        CHECK(EVP_Digest(seed, size + 4, part, NULL, md, NULL));
+        for (unsigned i = 0; i < size && at + i < mask; ++i) text[at + i] ^= part[i];
+    }
+    text[0] &= 0x7f;
+    memcpy(text + mask, tag, size);
+    text[room - 1] = 0xbc;
+}
+// ECDSA from FIPS 186-5, and from RFC 8017 both RSASSA-PSS and RSASSA-PKCS1-v1_5
+// with the DigestInfo of SHA-256.
 static unsigned ec_signed, rsa_signed;
 static WIN int sign_hash(struct ecc *k, const uint16_t *const *padding, const unsigned char *in, unsigned size,
                          unsigned char *out, unsigned room, unsigned *made, unsigned flags) {
-    CHECK(k && !k->rounds && k->signs && k->own && in && size == 32 && out && made);
+    CHECK(k && !k->rounds && k->signs && k->own && in && out && made);
+    CHECK(size == 32 || (k->n && flags == 8 && (size == 48 || size == 64)));
     BN_CTX *work = BN_CTX_new();
     CHECK(work);
     if (k->n) {
         static const unsigned char info[] = "\x30\x31\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x01\x05\x00\x04";
-        CHECK(flags == 2 && padding && wide_is(*padding, "SHA256") && room == k->size);
+        CHECK((flags == 2 || flags == 8) && padding && room == k->size);
         unsigned char *text = malloc(room);
         CHECK(text);
-        memset(text, 0xff, room);
-        text[0] = 0; text[1] = 1; text[room - 52] = 0;
-        memcpy(text + room - 51, info, 18);
-        text[room - 33] = 32;
-        memcpy(text + room - 32, in, 32);
+        if (flags == 8) pss_text((const struct pss *)padding, in, size, BN_num_bits(k->n), text, room);
+        else {
+            CHECK(wide_is(*padding, "SHA256"));
+            memset(text, 0xff, room);
+            text[0] = 0; text[1] = 1; text[room - 52] = 0;
+            memcpy(text + room - 51, info, 18);
+            text[room - 33] = 32;
+            memcpy(text + room - 32, in, 32);
+        }
         BIGNUM *m = BN_bin2bn(text, room, NULL);
         CHECK(m && BN_mod_exp(m, m, k->power, k->n, work) && BN_bn2binpad(m, out, room) == (int)room);
         BN_free(m);
@@ -2240,14 +2280,27 @@ static WIN int tls_crypto_write(uint64_t h, char *src, unsigned len, unsigned *n
     *n = len;
     return 1;
 }
+// The TLS auth guest's credential, as itself and as a JSON string, a form field
+// and base64, and the seeds of its two Ed25519 keys. No block may hold one when
+// the guest gives it back, which covers the buffers that a sealed write renders.
+static void tls_live_start(void) {
+    static const char *const sealed[] = {
+        "sealed \"33\" \\+/ word\xfe", "sealed \\\"33\\\" \\\\+/ word\xfe",
+        "sealed+%2233%22+%5C%2B%2F+word%FE", "c2VhbGVkICIzMyIgXCsvIHdvcmT+dGFpbA==",
+    };
+    for (size_t n = 0; n < sizeof sealed / sizeof *sealed; ++n)
+        make_private((const unsigned char *)sealed[n], strlen(sealed[n]), 1);
+    make_private((const unsigned char *)"\x75\x95\x78\x05\x95\x02\x89\x44\xf7\xb2\x01\xc0\x3b\x80\x7c\xdd\xcb\x17\xc8\x19\xf4\x5b\xdc\x0e\xa5\x29\xf3\x76\x5f\xbe\x4a\xb2", 32, 1);
+    make_private((const unsigned char *)"\xf5\x2b\x06\x41\xe3\xd9\xfd\xbe\xe4\x05\x44\x92\xb1\x16\x95\x0a\xd2\xf4\x54\xf6\x68\x82\xe6\xca\x8f\x6f\xc0\x45\x2b\xbb\x4f\x2c", 32, 1);
+}
 static WIN void tls_live_finish(unsigned status) {
     if (status) fprintf(stderr, "TLS live guest exit %u\n", status);
     CHECK(!status && current == &root && fibers && deleted == fibers && !live_blocks);
-    CHECK(created && closed == created && entropy_draws);
+    CHECK(created && closed == created && (entropy_draws || udp_group_guest));
     CHECK(keys_gone == keys_made && secrets_gone == secrets_made);
-    fprintf(stderr, "Win64 TLS live: %u checks, %u/%u sockets closed, %u entropy draws, %u/%u keys and %u/%u agreements destroyed, "
+    fprintf(stderr, "Win64 %s: %u checks, %u/%u sockets closed, %u entropy draws, %u/%u keys and %u/%u agreements destroyed, "
             "%u/%u fibers deleted, %u live blocks\n",
-            checks, closed, created, entropy_draws, keys_gone, keys_made, secrets_gone, secrets_made,
+            udp_group_guest ? "UDP group" : "TLS live", checks, closed, created, entropy_draws, keys_gone, keys_made, secrets_gone, secrets_made,
             deleted, fibers, live_blocks);
     exit(0);
 }
@@ -2428,8 +2481,12 @@ int main(int argc, char **argv) {
     } else if (argc == 3 && !strcmp(argv[1], "--verifiers")) {
         task_guest = verifiers_guest = 1;
         argv++;
+    } else if (argc == 3 && !strcmp(argv[1], "--udp-group")) {
+        task_guest = loopback = tls_live_guest = udp_group_guest = 1;
+        argv++;
     } else if (argc == 3 && !strcmp(argv[1], "--tls-live")) {
         task_guest = loopback = tls_live_guest = 1;
+        tls_live_start();
         argv++;
     } else if (argc == 3 && !strcmp(argv[1], "--tls-crypto")) {
         task_guest = tls_crypto_guest = 1;

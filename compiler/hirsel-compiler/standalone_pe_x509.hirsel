@@ -24,6 +24,34 @@ const TLS_LIB_ENCODE_ECDSA_DER: u64 = 8
 
 const TLS_LIB_CHECK_SAME_HELLO: u64 = 9
 
+const TLS_LIB_VALIDATE_CLIENT: u64 = 10
+
+const TLS_LIB_PARSE_REQUEST: u64 = 11
+
+const TLS_LIB_NEXT_PSK: u64 = 12
+
+const TLS_LIB_PARSE_TICKET: u64 = 13
+
+const TLS_LIB_SESSION_BODY: u64 = 14
+
+const TLS_LIB_SESSION_CHECK: u64 = 15
+
+const TLS_LIB_ADDRESS_TEXT: u64 = 16
+
+// What the ClientHello parser reports.
+const TLS_CH_INFO_BYTES: u64 = 200
+
+// What the chain validators report: leaf scheme, key length, SHA-256, key, and
+// for a client the length and bytes of its name key.
+const TLS_CERT_INFO_BYTES: u64 = 1024
+
+const TLS_CERT_NAME_LEN: i32 = 640
+
+const TLS_CERT_NAME: i32 = 648
+
+// When the first certificate of the trusted path expires, in Unix milliseconds.
+const TLS_CERT_END: i64 = 912
+
 fn win_tls_library(
     first: u64,
     mut statics: Win64StaticsPlan,
@@ -42,6 +70,13 @@ fn win_tls_library(
             "tls_lib_build_server_hello",
             "tls_lib_encode_ecdsa_der",
             "tls_lib_check_same_hello",
+            "tls_lib_validate_client_msg",
+            "tls_lib_parse_cert_request",
+            "tls_lib_next_psk",
+            "tls_lib_parse_ticket",
+            "tls_lib_session_body",
+            "tls_lib_session_check",
+            "tls_lib_address_text",
         ],
         first,
         mut statics,
@@ -91,6 +126,14 @@ const WIN_TLS_X509_SOURCE: String =
     #|    for i in 0u64 .. 8 {
     #|        out[at + i] = int.truncate(v >> (i * 8))
     #|    }
+    #|}
+    #|
+    #|fn get_u64_le(b: Bytes, at: u64) -> u64 {
+    #|    let mut v = 0u64
+    #|    for i in 0u64 .. 8 {
+    #|        v = v | (int.widen::[u8, u64](b[at + i]) << (i * 8))
+    #|    }
+    #|    v
     #|}
     #|
     #|fn bytes_eq(a: Bytes, a_off: u64, b: Bytes, b_off: u64, n: u64) -> bool {
@@ -531,19 +574,20 @@ const WIN_TLS_X509_SOURCE: String =
     #|    found
     #|}
     #|
-    #|fn check_eku(b: Bytes, start: u64, end: u64) -> bool {
+    #|fn check_eku(b: Bytes, start: u64, end: u64, client: bool) -> bool {
     #|    let (mut i, outer_end) = der_field(b, start, end, 48u8)
     #|    if outer_end != end {
     #|        return false
     #|    }
-    #|    let server_auth = b"\x06\x08\x2b\x06\x01\x05\x05\x07\x03\x01"
+    #|    let auth = b"\x06\x08\x2b\x06\x01\x05\x05\x07\x03"
+    #|    let purpose = if client { 2u8 } else { 1u8 }
     #|    let mut found = false
     #|    while i < end {
     #|        let (_, next) = der_field(b, i, end, 6u8)
     #|        if next == 0 {
     #|            return false
     #|        }
-    #|        if next - i == 10 && bytes_eq(b, i, server_auth, 0, 10) {
+    #|        if next - i == 10 && bytes_eq(b, i, auth, 0, 9) && b[i + 9] == purpose {
     #|            found = true
     #|        }
     #|        i = next
@@ -572,31 +616,33 @@ const WIN_TLS_X509_SOURCE: String =
     #|        && int.widen::[u8, u64](b[body + 5]) >= depth - 1
     #|}
     #|
-    #|fn check_constraints(b: Bytes, cert: ParsedCert, host_key: Bytes, depth: u64) -> u64 {
+    #|// The range of the leaf's subjectAltName, (0, 0) without one, or None when an
+    #|// extension forbids the certificate this depth and role.
+    #|fn scan_constraints(b: Bytes, cert: ParsedCert, depth: u64, client: bool) -> Option[(u64, u64)] {
     #|    let (e1, e1_end) = der_field(b, cert.ext_start, cert.tbs_end, 163u8)
     #|    if e1_end != cert.tbs_end {
-    #|        return 4
+    #|        return None
     #|    }
     #|    let (mut i, e2_end) = der_field(b, e1, cert.tbs_end, 48u8)
     #|    if e2_end != cert.tbs_end {
-    #|        return 4
+    #|        return None
     #|    }
-    #|    let mut named = false
+    #|    let mut san = (0u64, 0u64)
     #|    let mut seen = 0u64
     #|    while i < cert.tbs_end {
     #|        let (oid_start, next) = der_field(b, i, cert.tbs_end, 48u8)
     #|        if next == 0 {
-    #|            return 4
+    #|            return None
     #|        }
     #|        let (_, mut data) = der_field(b, oid_start, next, 6u8)
     #|        if data == 0 || data >= next {
-    #|            return 4
+    #|            return None
     #|        }
     #|        let oid_end = data
     #|        let critical = b[data] == 1u8
     #|        if critical {
     #|            if next - data < 3 || b[data] != 1u8 || b[data + 1] != 1u8 || b[data + 2] != 0xffu8 {
-    #|                return 4
+    #|                return None
     #|            }
     #|            data += 3
     #|        }
@@ -611,49 +657,57 @@ const WIN_TLS_X509_SOURCE: String =
     #|        }
     #|        let (val_start, val_end) = der_field(b, data, next, 4u8)
     #|        if val_end != next {
-    #|            return 4
+    #|            return None
     #|        }
     #|        if id == 15 || id == 17 || id == 19 || id == 37 {
     #|            let bit = 1u64 << id
     #|            if (seen & bit) != 0 {
-    #|                return 4
+    #|                return None
     #|            }
     #|            seen = seen | bit
     #|            if id == 19 {
     #|                if !check_ca(b, val_start, next, depth) {
-    #|                    return 4
+    #|                    return None
     #|                }
     #|            } else if id == 15 {
     #|                let (ku_body, ku_end) = der_field(b, val_start, next, 3u8)
     #|                if ku_end != next || next - ku_body < 2 || b[ku_body] >= 8u8 {
-    #|                    return 4
+    #|                    return None
     #|                }
     #|                let want: u8 = if depth == 0 { 128u8 } else { 4u8 }
     #|                if (b[ku_body + 1] & want) == 0u8 {
-    #|                    return 4
+    #|                    return None
     #|                }
     #|            } else if id == 37 {
-    #|                if !check_eku(b, val_start, next) {
-    #|                    return 4
+    #|                if !check_eku(b, val_start, next, client) {
+    #|                    return None
     #|                }
     #|            } else if depth == 0 {
-    #|                named = check_san(b, val_start, next, host_key)
+    #|                san = (val_start, next)
     #|            }
     #|        } else if critical || id == 30 {
-    #|            return 4
+    #|            return None
     #|        }
     #|        i = next
     #|    }
     #|    if depth > 0 && (seen & (1u64 << 19)) == 0 {
+    #|        return None
+    #|    }
+    #|    Some(san)
+    #|}
+    #|
+    #|fn check_constraints(b: Bytes, cert: ParsedCert, host_key: Bytes, depth: u64) -> u64 {
+    #|    let Some(san) = scan_constraints(b, cert, depth, false) else {
     #|        return 4
     #|    }
-    #|    if depth == 0 && !named {
+    #|    let (start, end) = san
+    #|    if depth == 0 && (end == 0 || !check_san(b, start, end, host_key)) {
     #|        return 1
     #|    }
     #|    0
     #|}
     #|
-    #|fn check_cert(b: Bytes, cert: ParsedCert, wall_ms: u64, host_key: Bytes, depth: u64) -> u64 {
+    #|fn check_dates(b: Bytes, cert: ParsedCert, wall_ms: u64) -> u64 {
     #|    if wall_ms == 0 {
     #|        return 4
     #|    }
@@ -671,7 +725,17 @@ const WIN_TLS_X509_SOURCE: String =
     #|    if wall_ms >= (not_after + 1) * 1000 {
     #|        return 2
     #|    }
-    #|    check_constraints(b, cert, host_key, depth)
+    #|    0
+    #|}
+    #|
+    #|fn cert_end_ms(b: Bytes, cert: ParsedCert) -> u64 {
+    #|    let (_, mid) = parse_asn1_time(b, cert.dates_start, cert.dates_end)
+    #|    let (not_after, _) = parse_asn1_time(b, mid, cert.dates_end)
+    #|    (not_after + 1) * 1000
+    #|}
+    #|fn check_cert(b: Bytes, cert: ParsedCert, wall_ms: u64, host_key: Bytes, depth: u64) -> u64 {
+    #|    let dated = check_dates(b, cert, wall_ms)
+    #|    if dated != 0 { dated } else { check_constraints(b, cert, host_key, depth) }
     #|}
     #|
     #|fn verify_signature(pub_bytes: Bytes, key_scheme_id: u64, sig_scheme: u64, msg: Bytes, sig: Bytes) -> bool {
@@ -827,8 +891,10 @@ const WIN_TLS_X509_SOURCE: String =
     #|}
     #|
     #|// Entry 0: Validate TLS 1.3 Certificate message body against roots PEM, normalized
-    #|// host key, and wall_ms. On success (returns 6), fills out_info (1024 bytes):
-    #|// [0..8] = leaf scheme, [8..16] = pub_len, [16..48] = leaf SHA-256, [48..] = pub_bytes.
+    #|// host key, and wall_ms, with at most `limit` (1..16) certificates. On success
+    #|// (returns 6), fills out_info (1024 bytes):
+    #|// [0..8] = leaf scheme, [8..16] = pub_len, [16..48] = leaf SHA-256, [48..] = pub_bytes,
+    #|// [912..920] = when the first certificate of the trusted path expires.
     #|// On failure, returns CertError detail: 0=Untrusted, 1=Name, 2=Expired, 3=NotYetValid, 4=Invalid.
     #|fn tls_lib_validate_cert_msg(
     #|    mut out_info: Bytes,
@@ -836,6 +902,7 @@ const WIN_TLS_X509_SOURCE: String =
     #|    roots_pem: Bytes,
     #|    host_key: Bytes,
     #|    wall_ms: u64,
+    #|    limit: u64,
     #|) -> u64 {
     #|    let n = list.len(cert_msg)
     #|    if n < 5 || cert_msg[0] != 0u8 || u24_be(cert_msg, 1) != n - 4 {
@@ -846,7 +913,7 @@ const WIN_TLS_X509_SOURCE: String =
     #|    let mut leaf_der_start = 0u64
     #|    let mut leaf_der_end = 0u64
     #|    while i < n {
-    #|        if n - i < 5 || list.len(certs) >= 8 {
+    #|        if n - i < 5 || list.len(certs) >= limit {
     #|            return 4
     #|        }
     #|        let clen = u24_be(cert_msg, i)
@@ -877,9 +944,11 @@ const WIN_TLS_X509_SOURCE: String =
     #|        return 4
     #|    }
     #|    // BFS chain building from leaf (index 0) through intermediates.
-    #|    let mut in_chain: Inline[bool, 8] = [false; 8]
-    #|    let mut depths: Inline[u64, 8] = [0; 8]
+    #|    let mut in_chain: Inline[bool, 16] = [false; 16]
+    #|    let mut depths: Inline[u64, 16] = [0; 16]
+    #|    let mut ends: Inline[u64, 16] = [0; 16]
     #|    in_chain[0] = true
+    #|    ends[0] = cert_end_ms(cert_msg, certs[0])
     #|    let mut queue: List[u64] = list.new()
     #|    list.push(mut queue, 0)
     #|    let mut qhead = 0u64
@@ -903,6 +972,8 @@ const WIN_TLS_X509_SOURCE: String =
     #|                    detail = 4
     #|                } else {
     #|                    depths[k] = cur_depth + 1
+    #|                    let own_end = cert_end_ms(cert_msg, certs[k])
+    #|                    ends[k] = if own_end < ends[cur_idx] { own_end } else { ends[cur_idx] }
     #|                    in_chain[k] = true
     #|                    list.push(mut queue, k)
     #|                }
@@ -913,6 +984,7 @@ const WIN_TLS_X509_SOURCE: String =
     #|        return 0
     #|    }
     #|    let mut trusted = false
+    #|    let mut path_end = 0u64
     #|    for r in 0u64 .. list.len(roots) {
     #|        if trusted { break }
     #|        let root_der = view roots[r]
@@ -929,6 +1001,7 @@ const WIN_TLS_X509_SOURCE: String =
     #|                if check_constraints(root_der, root_cert, empty_host, depths[idx] + 1) == 0
     #|                    && cert_signed_by(cert_msg, child, root_der, root_cert) {
     #|                    trusted = true
+    #|                    path_end = ends[idx]
     #|                    break
     #|                } else {
     #|                    detail = 4
@@ -939,12 +1012,19 @@ const WIN_TLS_X509_SOURCE: String =
     #|    if !trusted {
     #|        return detail
     #|    }
-    #|    let leaf = certs[0]
+    #|    let shown = report_leaf(mut out_info, cert_msg, certs[0], leaf_der_start, leaf_der_end)
+    #|    if shown == 6 {
+    #|        put_u64_le(mut out_info, 912, path_end)
+    #|    }
+    #|    shown
+    #|}
+    #|
+    #|fn report_leaf(mut out_info: Bytes, cert_msg: Bytes, leaf: ParsedCert, der_start: u64, der_end: u64) -> u64 {
     #|    let pub_len = leaf.pub_end - leaf.pub_start
-    #|    if 48 + pub_len > list.len(out_info) {
+    #|    if pub_len > 592 || list.len(out_info) < 1024 {
     #|        return 4
     #|    }
-    #|    let digest = sha256_slice(cert_msg, leaf_der_start, leaf_der_end)
+    #|    let digest = sha256_slice(cert_msg, der_start, der_end)
     #|    put_u64_le(mut out_info, 0, leaf.scheme)
     #|    put_u64_le(mut out_info, 8, pub_len)
     #|    for j in 0u64 .. 32 {
@@ -954,6 +1034,177 @@ const WIN_TLS_X509_SOURCE: String =
     #|        out_info[48 + j] = cert_msg[leaf.pub_start + j]
     #|    }
     #|    6
+    #|}
+    #|
+    #|// The last label of a DNS name is never a number, or it would be an address.
+    #|fn dns_suffix(name: Bytes) -> bool {
+    #|    let n = list.len(name)
+    #|    let mut i = n
+    #|    while i != 0 && name[i - 1] != 46u8 {
+    #|        i -= 1
+    #|    }
+    #|    let hex = n - i >= 2 && name[i] == 48u8 && name[i + 1] == 120u8
+    #|    if hex {
+    #|        i += 2
+    #|    }
+    #|    while i < n && ((name[i] >= 48u8 && name[i] <= 57u8) || (hex && name[i] >= 97u8 && name[i] <= 102u8)) {
+    #|        i += 1
+    #|    }
+    #|    i != n
+    #|}
+    #|
+    #|// The one dNSName or iPAddress the verifier permits, as a name key in out_info.
+    #|// An empty `want` takes the only name there is. Returns 0, 1 for no unique
+    #|// name, or 4 for a malformed one.
+    #|fn client_name(mut out_info: Bytes, b: Bytes, start: u64, end: u64, want: Bytes) -> u64 {
+    #|    let mut i = end
+    #|    if end != 0 {
+    #|        let (body, stop) = der_field(b, start, end, 48u8)
+    #|        if stop != end || body >= end {
+    #|            return 4
+    #|        }
+    #|        i = body
+    #|    }
+    #|    let mut names = 0u64
+    #|    let mut matched = 0u64
+    #|    while i < end {
+    #|        let tag = b[i]
+    #|        let (body, next) = der_field(b, i, end, tag)
+    #|        let known = (tag >= 129u8 && tag <= 130u8)
+    #|            || (tag >= 134u8 && tag <= 136u8)
+    #|            || tag == 160u8
+    #|            || (tag >= 163u8 && tag <= 165u8)
+    #|        if next == 0 || !known {
+    #|            return 4
+    #|        }
+    #|        let n = next - body
+    #|        if tag == 130u8 || tag == 135u8 {
+    #|            let mut key: Bytes = list.new()
+    #|            if tag == 135u8 {
+    #|                if n != 4 && n != 16 {
+    #|                    return 4
+    #|                }
+    #|                list.push(mut key, if n == 4 { 0u8 } else { 1u8 })
+    #|                for k in body .. next {
+    #|                    list.push(mut key, b[k])
+    #|                }
+    #|            } else {
+    #|                if n == 0 {
+    #|                    return 4
+    #|                }
+    #|                for k in body .. next {
+    #|                    if b[k] <= 32u8 || b[k] >= 127u8 {
+    #|                        return 4
+    #|                    }
+    #|                }
+    #|                if let Some(name) = normalize_dns(b, body, next) {
+    #|                    if dns_suffix(name) {
+    #|                        list.push(mut key, 2u8)
+    #|                        for k in 0u64 .. list.len(name) {
+    #|                            list.push(mut key, name[k])
+    #|                        }
+    #|                    }
+    #|                }
+    #|            }
+    #|            names += 1
+    #|            let size = list.len(key)
+    #|            if size != 0 && (list.is_empty(want) || bytes_match(key, 0, size, want, 0, list.len(want))) {
+    #|                matched += 1
+    #|                put_u64_le(mut out_info, 640, size)
+    #|                copy_into(mut out_info, 648, key, 0, size)
+    #|            }
+    #|        }
+    #|        i = next
+    #|    }
+    #|    if matched != 1 || (list.is_empty(want) && names != 1) { 1 } else { 0 }
+    #|}
+    #|
+    #|// Entry 10: the same report for a client's Certificate, whose certificates each
+    #|// sign the one before, plus its name key's length at [640..648] and the key.
+    #|// Returns 6, 5 when the client sent none, or the CertError detail.
+    #|fn tls_lib_validate_client_msg(
+    #|    mut out_info: Bytes,
+    #|    cert_msg: Bytes,
+    #|    roots_pem: Bytes,
+    #|    want: Bytes,
+    #|    wall_ms: u64,
+    #|    limit: u64,
+    #|) -> u64 {
+    #|    let n = list.len(cert_msg)
+    #|    if n < 4 || cert_msg[0] != 0u8 || u24_be(cert_msg, 1) != n - 4 || list.len(out_info) < 1024 {
+    #|        return 4
+    #|    }
+    #|    if n == 4 {
+    #|        return 5
+    #|    }
+    #|    let mut certs: List[ParsedCert] = list.new()
+    #|    let mut san = (0u64, 0u64)
+    #|    let mut leaf_end = 0u64
+    #|    let mut i = 4u64
+    #|    while i < n {
+    #|        let depth = list.len(certs)
+    #|        if n - i < 5 || depth >= limit {
+    #|            return 4
+    #|        }
+    #|        let clen = u24_be(cert_msg, i)
+    #|        if clen > n - i - 5 {
+    #|            return 4
+    #|        }
+    #|        let cend = i + 3 + clen
+    #|        let ext_len = u16_be(cert_msg, cend)
+    #|        if ext_len > n - cend - 2 {
+    #|            return 4
+    #|        }
+    #|        let Some(cert) = parse_cert(cert_msg, i + 3, cend) else {
+    #|            return 4
+    #|        }
+    #|        let dated = check_dates(cert_msg, cert, wall_ms)
+    #|        if dated != 0 {
+    #|            return dated
+    #|        }
+    #|        let Some(range) = scan_constraints(cert_msg, cert, depth, true) else {
+    #|            return 4
+    #|        }
+    #|        if depth == 0 {
+    #|            san = range
+    #|            leaf_end = cend
+    #|        } else if !cert_signed_by(cert_msg, certs[depth - 1], cert_msg, cert) {
+    #|            return 4
+    #|        }
+    #|        list.push(mut certs, cert)
+    #|        i = cend + 2 + ext_len
+    #|    }
+    #|    let Some(roots) = decode_pem_certs(roots_pem) else {
+    #|        return 4
+    #|    }
+    #|    let top = certs[list.len(certs) - 1]
+    #|    let mut detail = 0u64
+    #|    for r in 0u64 .. list.len(roots) {
+    #|        if detail == 6 { break }
+    #|        let root_der = view roots[r]
+    #|        let Some(root) = parse_cert(root_der, 0, list.len(root_der)) else {
+    #|            continue
+    #|        }
+    #|        if bytes_match(
+    #|            cert_msg, top.issuer_start, top.issuer_end,
+    #|            root_der, root.subject_start, root.subject_end,
+    #|        ) {
+    #|            let allowed = match scan_constraints(root_der, root, list.len(certs), true) {
+    #|                Some(_) => true,
+    #|                None => false,
+    #|            }
+    #|            detail = if allowed && cert_signed_by(cert_msg, top, root_der, root) { 6 } else { 4 }
+    #|        }
+    #|    }
+    #|    if detail != 6 {
+    #|        return detail
+    #|    }
+    #|    let (san_start, san_end) = san
+    #|    let named = client_name(mut out_info, cert_msg, san_start, san_end, want)
+    #|    if named != 0 {
+    #|        return named
+    #|    }
+    #|    report_leaf(mut out_info, cert_msg, certs[0], 7, leaf_end)
     #|}
     #|
     #|// Entry 1: Verify CertificateVerify signature.
@@ -1062,18 +1313,23 @@ const WIN_TLS_X509_SOURCE: String =
     #|}
     #|
     #|// Entry 3: Build TLS 1.3 ClientHello body into `out` (returns body length or 0).
+    #|// meta = group | kind << 16 | resumable << 18 | wide << 19 | ticket_age << 32.
+    #|// A ticket goes last, and ends in a zero binder of 48 bytes when wide, else 32.
     #|fn tls_lib_build_client_hello(
     #|    mut out: Bytes,
     #|    sni: Bytes,
     #|    alpn: Bytes,
     #|    random32: Bytes,
     #|    key_share: Bytes,
+    #|    ticket: Bytes,
+    #|    cookie: Bytes,
     #|    meta: u64,
     #|) -> u64 {
-    #|    let profile = meta >> 16
+    #|    let kind = (meta >> 16) & 3
     #|    let group = meta & 0xffff
     #|    let cap = list.len(out)
-    #|    if list.len(random32) != 32 || cap < 256 + list.len(sni) + list.len(alpn) + list.len(key_share) {
+    #|    if list.len(random32) != 32
+    #|        || cap < 320 + list.len(sni) + list.len(alpn) + list.len(key_share) + list.len(ticket) + list.len(cookie) {
     #|        return 0
     #|    }
     #|    let mut p = 0u64
@@ -1083,8 +1339,7 @@ const WIN_TLS_X509_SOURCE: String =
     #|    p += 32
     #|    out[p] = 0u8 // empty legacy_session_id
     #|    p += 1
-    #|    let pq = profile == 0x101 || profile == 0x102
-    #|    if pq {
+    #|    if kind != 0 {
     #|        put_u16_be(mut out, p, 2)
     #|        p += 2
     #|        put_u16_be(mut out, p, 0x1302)
@@ -1115,13 +1370,13 @@ const WIN_TLS_X509_SOURCE: String =
     #|        p += 9 + sni_n
     #|    }
     #|    // supported_groups (10)
-    #|    if profile == 0x101 {
+    #|    if kind == 1 {
     #|        put_u16_be(mut out, p, 10)
     #|        put_u16_be(mut out, p + 2, 4)
     #|        put_u16_be(mut out, p + 4, 2)
     #|        put_u16_be(mut out, p + 6, 0x11ec)
     #|        p += 8
-    #|    } else if profile == 0x102 {
+    #|    } else if kind == 2 {
     #|        put_u16_be(mut out, p, 10)
     #|        put_u16_be(mut out, p + 2, 4)
     #|        put_u16_be(mut out, p + 4, 2)
@@ -1170,19 +1425,58 @@ const WIN_TLS_X509_SOURCE: String =
     #|    put_u16_be(mut out, p + 8, ks_n)
     #|    copy_into(mut out, p + 10, key_share, 0, ks_n)
     #|    p += 10 + ks_n
+    #|    // cookie (44)
+    #|    let ck_n = list.len(cookie)
+    #|    if ck_n > 0 {
+    #|        put_u16_be(mut out, p, 44)
+    #|        put_u16_be(mut out, p + 2, ck_n)
+    #|        copy_into(mut out, p + 4, cookie, 0, ck_n)
+    #|        p += 4 + ck_n
+    #|    }
+    #|    // psk_key_exchange_modes (45): psk_dhe_ke alone
+    #|    if (meta & 0x40000) != 0 {
+    #|        put_u16_be(mut out, p, 45)
+    #|        put_u16_be(mut out, p + 2, 2)
+    #|        out[p + 4] = 1u8
+    #|        out[p + 5] = 1u8
+    #|        p += 6
+    #|    }
+    #|    // pre_shared_key (41)
+    #|    let tk_n = list.len(ticket)
+    #|    if tk_n > 0 {
+    #|        let width = if (meta & 0x80000) != 0 { 48u64 } else { 32u64 }
+    #|        put_u16_be(mut out, p, 41)
+    #|        put_u16_be(mut out, p + 2, 11 + tk_n + width)
+    #|        put_u16_be(mut out, p + 4, 6 + tk_n)
+    #|        put_u16_be(mut out, p + 6, tk_n)
+    #|        copy_into(mut out, p + 8, ticket, 0, tk_n)
+    #|        p += 8 + tk_n
+    #|        put_u16_be(mut out, p, meta >> 48)
+    #|        put_u16_be(mut out, p + 2, meta >> 32)
+    #|        put_u16_be(mut out, p + 4, 1 + width)
+    #|        out[p + 6] = int.truncate(width)
+    #|        p += 7
+    #|        for k in 0u64 .. width {
+    #|            out[p + k] = 0u8
+    #|        }
+    #|        p += width
+    #|    }
     #|    put_u16_be(mut out, exts_len_at, p - exts_start)
     #|    p
     #|}
     #|
     #|// Entry 4: Parse TLS 1.3 ServerHello or HelloRetryRequest body.
-    #|// Writes [is_hrr, suite, group, share_off, share_len] into out_info (40 bytes).
+    #|// meta = expected_group | kind << 16 | offered_ticket << 18.
+    #|// Writes [resumed, suite, group, share_off, share_len] into out_info (40 bytes);
+    #|// a retry has its cookie's range for the share's.
     #|// Returns 1 for ServerHello, 2 for HelloRetryRequest, 0 for invalid.
     #|fn tls_lib_parse_server_hello(
     #|    mut out_info: Bytes,
     #|    sh: Bytes,
-    #|    profile: u64,
-    #|    expected_group: u64,
+    #|    meta: u64,
     #|) -> u64 {
+    #|    let expected_group = meta & 0xffff
+    #|    let kind = (meta >> 16) & 3
     #|    let n = list.len(sh)
     #|    if n < 40 || list.len(out_info) < 40 {
     #|        return 0
@@ -1207,8 +1501,7 @@ const WIN_TLS_X509_SOURCE: String =
     #|    if suite == 99 || sh[37] != 0u8 {
     #|        return 0
     #|    }
-    #|    let pq = profile == 0x101 || profile == 0x102
-    #|    if pq && suite != 1 {
+    #|    if kind != 0 && suite != 1 {
     #|        return 0
     #|    }
     #|    let is_hrr = if bytes_eq(sh, 2, hrr_magic(), 0, 32) { 1u64 } else { 0u64 }
@@ -1217,12 +1510,13 @@ const WIN_TLS_X509_SOURCE: String =
     #|        return 0
     #|    }
     #|    // Must have supported_versions (43) == 0x0304 and key_share (51), and no other exts
-    #|    // (except cookie 44 in HRR).
+    #|    // (except cookie 44 in HRR and pre_shared_key 41 in answer to a ticket).
     #|    let mut i = 40u64
     #|    while i < n {
     #|        let tag = u16_be(sh, i)
     #|        let elen = u16_be(sh, i + 2)
-    #|        if tag != 43 && tag != 51 && !(is_hrr == 1 && tag == 44) {
+    #|        if tag != 43 && tag != 51 && !(is_hrr == 1 && tag == 44)
+    #|            && !(is_hrr == 0 && tag == 41 && (meta & 0x40000) != 0) {
     #|            return 0
     #|        }
     #|        i = i + 4 + elen
@@ -1243,9 +1537,9 @@ const WIN_TLS_X509_SOURCE: String =
     #|        if sel_group == expected_group {
     #|            return 0
     #|        }
-    #|        let allowed = if profile == 0x101 {
+    #|        let allowed = if kind == 1 {
     #|            sel_group == 0x11ec
-    #|        } else if profile == 0x102 {
+    #|        } else if kind == 2 {
     #|            sel_group == 0x0202
     #|        } else {
     #|            sel_group == 29 || sel_group == 23 || sel_group == 24
@@ -1253,11 +1547,14 @@ const WIN_TLS_X509_SOURCE: String =
     #|        if !allowed {
     #|            return 0
     #|        }
-    #|        put_u64_le(mut out_info, 0, 1)
+    #|        if offs[44] != 0 && (lens[44] < 3 || u16_be(sh, offs[44]) != lens[44] - 2) {
+    #|            return 0
+    #|        }
+    #|        put_u64_le(mut out_info, 0, 0)
     #|        put_u64_le(mut out_info, 8, suite)
     #|        put_u64_le(mut out_info, 16, sel_group)
-    #|        put_u64_le(mut out_info, 24, 0)
-    #|        put_u64_le(mut out_info, 32, 0)
+    #|        put_u64_le(mut out_info, 24, offs[44])
+    #|        put_u64_le(mut out_info, 32, lens[44])
     #|        return 2
     #|    }
     #|    if ks_len < 4 {
@@ -1268,7 +1565,11 @@ const WIN_TLS_X509_SOURCE: String =
     #|    if sel_group != expected_group || slen != ks_len - 4 || slen != group_server_share_len(sel_group) {
     #|        return 0
     #|    }
-    #|    put_u64_le(mut out_info, 0, 0)
+    #|    // Only the first identity was offered.
+    #|    if offs[41] != 0 && (lens[41] != 2 || u16_be(sh, offs[41]) != 0) {
+    #|        return 0
+    #|    }
+    #|    put_u64_le(mut out_info, 0, if offs[41] != 0 { 1u64 } else { 0u64 })
     #|    put_u64_le(mut out_info, 8, suite)
     #|    put_u64_le(mut out_info, 16, sel_group)
     #|    put_u64_le(mut out_info, 24, ks_off + 4)
@@ -1362,19 +1663,22 @@ const WIN_TLS_X509_SOURCE: String =
     #|    len
     #|}
     #|
-    #|// Entry 6: Parse ClientHello body into out_info (160 bytes) and out_sni (256 bytes).
+    #|// Entry 6: Parse ClientHello body into out_info (200 bytes) and out_sni (256 bytes).
     #|// out_info:
     #|//   [0]=has_tls13, [8]=suite_mask, [16]=group_mask, [24]=sigalg_mask,
     #|//   [32]=sni_len, [40]=alpn_off, [48]=alpn_len, [56]=alpn_count,
     #|//   [64]=sid_off, [72]=sid_len,
-    #|//   [80 + g*16]=share_off, [88 + g*16]=share_len for g in 0..5 (29, 23, 24, 0x11ec, 0x0202).
+    #|//   [80 + g*16]=share_off, [88 + g*16]=share_len for g in 0..5 (29, 23, 24, 0x11ec, 0x0202),
+    #|//   [160]=psk modes (0 none sent, 1 without psk_dhe_ke, 3 with it, 4 malformed),
+    #|//   [168]=early_data sent, [176]=pre_shared_key offset, [184]=its length.
+    #|//   sigalg_mask: 1 ed25519, 2 p256, 4, 8 and 16 rsa_pss with sha256, 384 and 512.
     #|// Returns 1 if syntactically valid ClientHello, 0 if malformed.
     #|fn tls_lib_parse_client_hello(mut out_info: Bytes, mut out_sni: Bytes, ch: Bytes) -> u64 {
     #|    let n = list.len(ch)
-    #|    if n < 41 || list.len(out_info) < 160 || list.len(out_sni) < 256 {
+    #|    if n < 41 || list.len(out_info) < 200 || list.len(out_sni) < 256 {
     #|        return 0
     #|    }
-    #|    for z in 0u64 .. 160 {
+    #|    for z in 0u64 .. 200 {
     #|        out_info[z] = 0u8
     #|    }
     #|    if u16_be(ch, 0) != 0x0303 {
@@ -1484,6 +1788,7 @@ const WIN_TLS_X509_SOURCE: String =
     #|                let sa = u16_be(ch, p)
     #|                if sa == 0x0807 { sigalg_mask = sigalg_mask | 1 }
     #|                if sa == 0x0403 { sigalg_mask = sigalg_mask | 2 }
+    #|                if sa >= 0x0804 && sa <= 0x0806 { sigalg_mask = sigalg_mask | (4u64 << (sa - 0x0804)) }
     #|                p += 2
     #|            }
     #|        }
@@ -1533,10 +1838,30 @@ const WIN_TLS_X509_SOURCE: String =
     #|        put_u64_le(mut out_info, 80 + g * 16, share_offs[g])
     #|        put_u64_le(mut out_info, 88 + g * 16, share_lens[g])
     #|    }
+    #|    let mut modes = 0u64
+    #|    if offs[45] != 0 {
+    #|        let mo = offs[45]
+    #|        let ml = lens[45]
+    #|        if ml < 2 || int.widen::[u8, u64](ch[mo]) != ml - 1 {
+    #|            modes = 4
+    #|        } else {
+    #|            modes = 1
+    #|            for k in 1u64 .. ml {
+    #|                if ch[mo + k] == 1u8 {
+    #|                    modes = 3
+    #|                }
+    #|            }
+    #|        }
+    #|    }
+    #|    put_u64_le(mut out_info, 160, modes)
+    #|    put_u64_le(mut out_info, 168, if offs[42] != 0 { 1u64 } else { 0u64 })
+    #|    put_u64_le(mut out_info, 176, offs[41])
+    #|    put_u64_le(mut out_info, 184, lens[41])
     #|    1
     #|}
     #|
     #|// Entry 7: Build ServerHello (is_hrr=0) or HelloRetryRequest (is_hrr=1) body into `out`.
+    #|// meta = group | suite << 16 | is_hrr << 32 | (1 + accepted identity) << 40.
     #|fn tls_lib_build_server_hello(
     #|    mut out: Bytes,
     #|    random32: Bytes,
@@ -1544,7 +1869,8 @@ const WIN_TLS_X509_SOURCE: String =
     #|    key_share: Bytes,
     #|    meta: u64,
     #|) -> u64 {
-    #|    let is_hrr = meta >> 32
+    #|    let is_hrr = (meta >> 32) & 1
+    #|    let psk = meta >> 40
     #|    let suite_idx = (meta >> 16) & 0xffff
     #|    let group = meta & 0xffff
     #|    let sid_len = list.len(session_id)
@@ -1590,6 +1916,13 @@ const WIN_TLS_X509_SOURCE: String =
     #|        put_u16_be(mut out, p + 6, ks_len)
     #|        copy_into(mut out, p + 8, key_share, 0, ks_len)
     #|        p += 8 + ks_len
+    #|    }
+    #|    // pre_shared_key (41)
+    #|    if psk != 0 {
+    #|        put_u16_be(mut out, p, 41)
+    #|        put_u16_be(mut out, p + 2, 2)
+    #|        put_u16_be(mut out, p + 4, psk - 1)
+    #|        p += 6
     #|    }
     #|    put_u16_be(mut out, exts_len_at, p - exts_start)
     #|    p
@@ -1672,6 +2005,237 @@ const WIN_TLS_X509_SOURCE: String =
     #|    1
     #|}
     #|
+    #|// Entry 11: the scheme that signs with a key of `kind` for a CertificateRequest,
+    #|// 1 when it takes none, or 0 when the message is malformed.
+    #|fn tls_lib_parse_cert_request(body: Bytes, kind: u64) -> u64 {
+    #|    let n = list.len(body)
+    #|    if n < 3 || body[0] != 0u8 {
+    #|        return 0
+    #|    }
+    #|    let (ok, offs, lens) = parse_exts_range(body, 1, n)
+    #|    if !ok || offs[13] == 0 {
+    #|        return 0
+    #|    }
+    #|    let at = offs[13]
+    #|    let len = lens[13]
+    #|    if kind == 0 || len < 4 || (len & 1) != 0 || u16_be(body, at) != len - 2 {
+    #|        return 1
+    #|    }
+    #|    let mut best = 1u64
+    #|    let mut i = at + 2
+    #|    while i < at + len {
+    #|        let scheme = u16_be(body, i)
+    #|        let usable = scheme == kind || (kind == 0x804 && (scheme == 0x805 || scheme == 0x806))
+    #|        if usable && scheme > best {
+    #|            best = scheme
+    #|        }
+    #|        i += 2
+    #|    }
+    #|    best
+    #|}
+    #|
+    #|// Entry 12: step through pre_shared_key. `cur` is [identity, identities end,
+    #|// binder, body end, id_off, id_len, binder_off, binder_len]; the first call has
+    #|// a zero identity and the extension's offset in the second word.
+    #|// Returns 1 for an entry, 2 at a sound end, 0 when malformed.
+    #|fn tls_lib_next_psk(mut cur: Bytes, ch: Bytes) -> u64 {
+    #|    let n = list.len(ch)
+    #|    if list.len(cur) < 64 {
+    #|        return 0
+    #|    }
+    #|    if get_u64_le(cur, 0) == 0 {
+    #|        let ext = get_u64_le(cur, 8)
+    #|        // The extension must be the last one.
+    #|        if ext < 4 || ext + 4 > n || ext + u16_be(ch, ext - 2) != n {
+    #|            return 0
+    #|        }
+    #|        let limit = ext + 2 + u16_be(ch, ext)
+    #|        if limit == ext + 2 || limit + 2 > n || limit + 2 + u16_be(ch, limit) != n {
+    #|            return 0
+    #|        }
+    #|        put_u64_le(mut cur, 0, ext + 2)
+    #|        put_u64_le(mut cur, 8, limit)
+    #|        put_u64_le(mut cur, 16, limit + 2)
+    #|        put_u64_le(mut cur, 24, n)
+    #|    }
+    #|    let i = get_u64_le(cur, 0)
+    #|    let limit = get_u64_le(cur, 8)
+    #|    let b = get_u64_le(cur, 16)
+    #|    if i == limit {
+    #|        return if b == n { 2 } else { 0 }
+    #|    }
+    #|    if limit - i < 7 || b >= n {
+    #|        return 0
+    #|    }
+    #|    let size = u16_be(ch, i)
+    #|    let width = int.widen::[u8, u64](ch[b])
+    #|    if size == 0 || size > limit - i - 6 || width < 32 || width >= n - b {
+    #|        return 0
+    #|    }
+    #|    put_u64_le(mut cur, 0, i + 6 + size)
+    #|    put_u64_le(mut cur, 16, b + 1 + width)
+    #|    put_u64_le(mut cur, 32, i + 2)
+    #|    put_u64_le(mut cur, 40, size)
+    #|    put_u64_le(mut cur, 48, b + 1)
+    #|    put_u64_le(mut cur, 56, width)
+    #|    1
+    #|}
+    #|
+    #|// Entry 13: [lifetime, age_add, nonce_off, nonce_len, ticket_off, ticket_len]
+    #|// of a NewSessionTicket. Returns 1, or 0 when malformed.
+    #|fn tls_lib_parse_ticket(mut out: Bytes, body: Bytes) -> u64 {
+    #|    let n = list.len(body)
+    #|    if n < 13 || list.len(out) < 48 {
+    #|        return 0
+    #|    }
+    #|    let nonce = int.widen::[u8, u64](body[8])
+    #|    if n < 13 + nonce {
+    #|        return 0
+    #|    }
+    #|    let at = 11 + nonce
+    #|    let size = u16_be(body, at - 2)
+    #|    if size == 0 || n < 13 + nonce + size || u16_be(body, at + size) != n - 13 - nonce - size {
+    #|        return 0
+    #|    }
+    #|    put_u64_le(mut out, 0, (u16_be(body, 0) << 16) | u16_be(body, 2))
+    #|    put_u64_le(mut out, 8, (u16_be(body, 4) << 16) | u16_be(body, 6))
+    #|    put_u64_le(mut out, 16, 9)
+    #|    put_u64_le(mut out, 24, nonce)
+    #|    put_u64_le(mut out, 32, at)
+    #|    put_u64_le(mut out, 40, size)
+    #|    1
+    #|}
+    #|
+    #|fn session_prefix(sni: Bytes, suite: u64) -> Bytes {
+    #|    let mut out: Bytes = list.new()
+    #|    let n = list.len(sni)
+    #|    list.push(mut out, if n == 0 { 0u8 } else { 1u8 })
+    #|    if n != 0 {
+    #|        list.push(mut out, int.truncate(n))
+    #|        for i in 0u64 .. n {
+    #|            list.push(mut out, sni[i])
+    #|        }
+    #|    }
+    #|    list.push(mut out, 3u8)
+    #|    list.push(mut out, 4u8)
+    #|    list.push(mut out, 0x13u8)
+    #|    list.push(mut out, int.truncate(suite + 1))
+    #|    list.push(mut out, if suite == 1 { 48u8 } else { 32u8 })
+    #|    out
+    #|}
+    #|
+    #|// Entry 14: what a ticket seals, with zeros where the caller puts the PSK.
+    #|// `alpn` is the selected protocol. Returns the length.
+    #|fn tls_lib_session_body(mut out: Bytes, sni: Bytes, alpn: Bytes, suite: u64, created: u64, age_add: u64) -> u64 {
+    #|    let prefix = session_prefix(sni, suite)
+    #|    let start = list.len(prefix)
+    #|    let width = int.widen::[u8, u64](prefix[start - 1])
+    #|    let an = list.len(alpn)
+    #|    let total = start + width + 17 + if an == 0 { 0u64 } else { 1 + an }
+    #|    if list.len(out) < total || an > 255 {
+    #|        return 0
+    #|    }
+    #|    for i in 0u64 .. total {
+    #|        out[i] = 0u8
+    #|    }
+    #|    copy_into(mut out, 0, prefix, 0, start)
+    #|    let mut p = start + width + 2
+    #|    if an != 0 {
+    #|        out[p] = 1u8
+    #|        out[p + 1] = int.truncate(an)
+    #|        copy_into(mut out, p + 2, alpn, 0, an)
+    #|        p += 1 + an
+    #|    }
+    #|    p += 3
+    #|    for i in 0u64 .. 8 {
+    #|        out[p + i] = int.truncate(created >> ((7 - i) * 8))
+    #|    }
+    #|    put_u16_be(mut out, p + 8, age_add >> 16)
+    #|    put_u16_be(mut out, p + 10, age_add)
+    #|    total
+    #|}
+    #|
+    #|// Entry 15: whether an opened ticket, its PSK zeroed, is for this name and
+    #|// suite. Returns 1 or 0.
+    #|fn tls_lib_session_check(body: Bytes, sni: Bytes, suite: u64) -> u64 {
+    #|    let prefix = session_prefix(sni, suite)
+    #|    let start = list.len(prefix)
+    #|    let len = list.len(body)
+    #|    let q = start + int.widen::[u8, u64](prefix[start - 1])
+    #|    if len < q + 17 || !bytes_eq(body, 0, prefix, 0, start) {
+    #|        return 0
+    #|    }
+    #|    if u16_be(body, q) != 0 || u16_be(body, len - 14) != 0 {
+    #|        return 0
+    #|    }
+    #|    let rest = len - q
+    #|    let plain = body[q + 2] == 0u8 && rest == 17
+    #|    let chosen = body[q + 2] == 1u8 && rest == 18 + int.widen::[u8, u64](body[q + 3])
+    #|    if plain || chosen { 1 } else { 0 }
+    #|}
+    #|
+    #|fn hex_digit(v: u64) -> u8 {
+    #|    int.truncate(if v < 10 { 48 + v } else { 87 + v })
+    #|}
+    #|
+    #|fn push_decimal(mut out: Bytes, v: u64) {
+    #|    if v >= 100 { list.push(mut out, hex_digit(v / 100)) }
+    #|    if v >= 10 { list.push(mut out, hex_digit(v / 10 % 10)) }
+    #|    list.push(mut out, hex_digit(v % 10))
+    #|}
+    #|
+    #|fn push_dotted(mut out: Bytes, key: Bytes, at: u64) {
+    #|    for i in 0u64 .. 4 {
+    #|        if i != 0 { list.push(mut out, 46u8) }
+    #|        push_decimal(mut out, int.widen::[u8, u64](key[at + i]))
+    #|    }
+    #|}
+    #|
+    #|// Entry 16: the text of an address key, as inet_ntop writes it. Returns the
+    #|// length.
+    #|fn tls_lib_address_text(mut out: Bytes, key: Bytes) -> u64 {
+    #|    let mut text: Bytes = list.new()
+    #|    if list.len(key) == 5 {
+    #|        push_dotted(mut text, key, 1)
+    #|    } else if list.len(key) == 17 {
+    #|        let mut best = 8u64
+    #|        let mut width = 1u64
+    #|        let mut i = 0u64
+    #|        while i < 8 {
+    #|            let mut n = 0u64
+    #|            while i + n < 8 && u16_be(key, 1 + (i + n) * 2) == 0 { n += 1 }
+    #|            if n > width {
+    #|                best = i
+    #|                width = n
+    #|            }
+    #|            i += n + 1
+    #|        }
+    #|        let mapped = best == 0 && (width == 6 || (width == 5 && u16_be(key, 11) == 0xffff))
+    #|        let words = if mapped { 6u64 } else { 8u64 }
+    #|        i = 0
+    #|        while i < words {
+    #|            if i == best {
+    #|                list.push(mut text, 58u8)
+    #|                if i == 0 { list.push(mut text, 58u8) }
+    #|                i += width
+    #|                continue
+    #|            }
+    #|            let v = u16_be(key, 1 + i * 2)
+    #|            for shift in [12u64, 8u64, 4u64, 0u64] {
+    #|                if shift == 0 || v >> shift != 0 {
+    #|                    list.push(mut text, hex_digit((v >> shift) & 15))
+    #|                }
+    #|            }
+    #|            i += 1
+    #|            if i < 8 && i != best { list.push(mut text, 58u8) }
+    #|        }
+    #|        if mapped { push_dotted(mut text, key, 13) }
+    #|    }
+    #|    let n = list.len(text)
+    #|    if n > list.len(out) { return 0 }
+    #|    copy_into(mut out, 0, text, 0, n)
+    #|    n
+    #|}
 
 const WIN_TLS_VERIFY_SOURCE: String =
     #|type VNum {
