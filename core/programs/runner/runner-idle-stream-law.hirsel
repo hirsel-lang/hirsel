@@ -1,0 +1,267 @@
+fn idle_stream_live(
+    h: SseLawTables,
+    reader: store.Reader,
+    snap: store.Snapshot,
+    key: Bytes,
+) -> std.stream_watch.Verdict waits {
+    match store.get(reader, snap, h.unit_rows, 100u32 + int.widen(key[0u64])) {
+        Ok(None) => Live,
+        Ok(Some(..)) => Revoked,
+        Error(_) => Unanswered,
+    }
+}
+
+// The credential is one letter, the key. `x` also expires.
+fn idle_stream_bind(
+    _h: SseLawTables,
+    credential: Bytes,
+) -> Result[BindAnswer[WatchedCaller], BindRefusal] {
+    let token = fixture.presented(credential)
+    if list.len(token) == 0u64 {
+        return Error(Rejected)
+    }
+    let mut key: Bytes = list.new()
+    list.push(mut key, token[0u64])
+    let expires_at_ms = if token[0u64] == b'x' {
+        Some(IDLE_STREAM_EXPIRES_MS)
+    } else {
+        None
+    }
+    Ok(Named(WatchedCaller(
+        binding: BoundCaller(
+            origin: None,
+            caller: store.Caller(issuer: 7u8, subject: clone(key)),
+            expires_at_ms: expires_at_ms,
+        ),
+        key: take key,
+    )))
+}
+
+// Withdraws the permission of the Caller that asks.
+fn idle_stream_leave(
+    mut tx: store.Tx,
+    h: SseLawTables,
+    caller: Caller,
+    take _arg: (),
+) -> Result[(), String] {
+    store.put(mut tx, h.unit_rows, 100u32 + int.widen(caller.subject[0u64]), ())
+        ?=> |_| "write_error"
+    Ok(())
+}
+
+fn idle_stream_leave_key() -> Bytes {
+    client.entry_key(client.unrecovered_entry(idle_stream_leave))
+}
+
+fn idle_stream_left(
+    _req: std.http.Request,
+    _scratch: Region,
+    mut _resp: std.http.Responder,
+    context: Ctx,
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let status = if let Returned(
+        _,
+    ) = ctx.call_unrecovered(context, idle_stream_leave_key(), list.new(), 1000u32) {
+        204u16
+    } else {
+        500u16
+    }
+    std.http.empty_reply(status, false)
+}
+
+fn idle_stream_place(mut r: Registry[SseLawTables, SseLawTables]) -> Result[(), RegisterError] {
+    query(mut r, sse_law_query, sse_law_views(), 65536u64, DEFAULT_STEPS)?
+    let key = http_law_key(r.t.exported[0u64])
+    bind(
+        mut r,
+        HttpBinding(
+            op: "events",
+            method: Get,
+            path: "/events",
+            entry: take key,
+            fields: list.new(),
+            mode: Subscribe,
+            ok_status: 200u16,
+            error_status: 422u16,
+            body_max: 0u64,
+            arg_max: 4096u64,
+            deadline_ms: 1000u64,
+            steps: DEFAULT_STEPS,
+        ),
+    )?
+    transact_unrecovered(mut r, idle_stream_leave, 65536u64, DEFAULT_STEPS)
+}
+
+type IdleStream: send {
+    net: Net,
+    time: Clock,
+    addr: Addr,
+    key: u8,
+    ended: Sender[(u8, bool, u64)],
+}
+
+fn idle_stream_client(take job: IdleStream) waits {
+    let mut request: Bytes = std.http.copy_bytes(
+        b"GET /events HTTP/1.1\r\nHost: a\r\nAuthorization: ",
+    )
+    list.push(mut request, job.key)
+    list.append(mut request, b"\r\nAccept: text/event-stream\r\n\r\n")
+    let (take input, take writer) = net.split(result.unwrap(host.connect(job.net, job.addr, Never)))
+    let mut output = take writer
+    http_law_write(mut output, request, Never)
+    let mut reader = take input
+    let mut received: Bytes = list.with_capacity(65536u64)
+    while let Ok(n) = host.recv_bounded(mut reader, mut received, 1024u64, Never) {
+        if n == 0u64 {
+            break
+        }
+    }
+    let served = list.starts_with(received, std.http.copy_bytes(b"HTTP/1.1 200 "))
+    let _ = channel.send(job.ended, (job.key, served, host.mono_ns(job.time)))
+}
+
+fn idle_stream_withdraw(take job: IdleStream) waits {
+    let mut request: Bytes = std.http.copy_bytes(
+        b"POST /leave HTTP/1.1\r\nHost: a\r\nAuthorization: ",
+    )
+    list.push(mut request, job.key)
+    list.append(mut request, b"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    let reply = http_law_exchange(job.net, job.time, job.addr, request)
+    let _ = channel.send(job.ended, (job.key, reply.status == 204u16, host.mono_ns(job.time)))
+}
+
+const IDLE_STREAM_EXPIRES_MS: u64 = 181000u64
+
+// Takes every timer step up to `until` and leaves both clocks there.
+fn idle_stream_steps(mut hand: ClockHand, until: u64) -> u64 waits {
+    let mut steps = 0u64
+    while let Some(due) = clock.idle(mut hand) {
+        if due > until {
+            break
+        }
+        steps += 1u64
+        clock.set_wall(mut hand, 1000u64 + due / 1000000u64)
+        clock.advance_to(mut hand, due)
+    }
+    clock.set_wall(mut hand, 1000u64 + until / 1000000u64)
+    clock.advance_to(mut hand, until)
+    let _ = clock.idle(mut hand)
+    steps
+}
+
+fn idle_stream_config(
+    time: Clock,
+    random: Random,
+    tasks: Tasks,
+    link: Net,
+    trace_sink: Telemetry,
+) -> PlaceConfig[SseLawTables, SseLawTables, (), ()] {
+    let mut http = app_http_law_http()
+    http.sockets_max = 8u64
+    http.http_max = 8u64
+    http.conns_max = 8u64
+    http.ip_sockets_max = 8u64
+    http.streams_max = 5u64
+    http.heartbeat_ms = 3600000u64
+    http.lease = result.unwrap(std.stream.lease(3600000u64))
+    let mut app = unrec_http_app(http)
+    app.settings.server_bytes = Some(33554432u64)
+    let mut calls: List[Bytes] = list.new()
+    list.push(mut calls, idle_stream_leave_key())
+    list.push(
+        mut app.settings.managed,
+        unrec_http_route("POST", "/leave", idle_stream_left, take calls, Some(0u64)),
+    )
+    let mut cfg = unrec_http_config(time, random, tasks, link, take app, trace_sink)
+    cfg.place = code.describe(idle_stream_place)
+    cfg.wire = Some(watched_wire(idle_stream_bind, idle_stream_live, 65536u64, DEFAULT_STEPS))
+    take cfg
+}
+
+@test
+fn idle_guarded_streams_sleep(
+    random: Random,
+    tasks: Tasks,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    let (time, take ticks) = provide.clock(0u64, 1000u64)
+    let mut hand = take ticks
+    let (link, take port) = provide.net(bytes 65536u64)
+    let network = task.spawn(tasks, bytes 4194304u64, take port, time, tasks, link, reclaim_law_net)
+    let served = result
+        .unwrap(fixture.start(idle_stream_config(time, random, tasks, link, trace_sink), 5000u64))
+    let addr = app_http_law_addr(served)
+    let keys: Inline[u8, 5] = [b'a', b'b', b'x', b'd', b'e']
+    let streams = 5u64
+    let (ended, ends): (Sender[(u8, bool, u64)], Receiver[(u8, bool, u64)]) = channel.new(streams)
+    let (left, leaves): (Sender[(u8, bool, u64)], Receiver[(u8, bool, u64)]) = channel.new(2u64)
+    let mut clients: List[Task[()]] = list.new()
+    for key in keys {
+        list.push(
+            mut clients,
+            task.spawn(
+                tasks,
+                bytes 1048576u64,
+                IdleStream(net: link, time, addr, key, ended: channel.sender(ended)),
+                idle_stream_client,
+            ),
+        )
+    }
+    let _ = idle_stream_steps(mut hand, 60000000000u64)
+    if let Ok((who, _, at)) = channel.try_receive(ends) {
+        return Error("stream \(who) ended at \(at) before anything changed")
+    }
+    let steps = idle_stream_steps(mut hand, 120000000000u64)
+    if steps > streams {
+        return Error("\(streams) idle streams took \(steps) timer steps in a minute")
+    }
+
+    // The second withdrawal commits while the first is still being acted on.
+    for (key, at) in [(b'a', 120000000000u64), (b'b', 120050000000u64)] {
+        let _ = idle_stream_steps(mut hand, at)
+        list.push(
+            mut clients,
+            task.spawn(
+                tasks,
+                bytes 1048576u64,
+                IdleStream(net: link, time, addr, key, ended: channel.sender(left)),
+                idle_stream_withdraw,
+            ),
+        )
+    }
+    let _ = idle_stream_steps(mut hand, 120250000000u64)
+    for (key, asked) in [(b'a', 120000000000u64), (b'b', 120050000000u64)] {
+        let Ok((_, true, _)) = channel.try_receive(leaves) else {
+            return Error("a withdrawal was refused")
+        }
+        let Ok((who, opened, at)) = channel.try_receive(ends) else {
+            return Error("an idle stream outlived its withdrawn permission")
+        }
+        if who != key || !opened || at > asked + 200000000u64 {
+            return Error("stream \(who) ended at \(at), served \(opened)")
+        }
+    }
+
+    let expires_ns = (IDLE_STREAM_EXPIRES_MS - 1000u64) * 1000000u64
+    let _ = idle_stream_steps(mut hand, expires_ns - 1000000u64)
+    if let Ok((who, _, at)) = channel.try_receive(ends) {
+        return Error("stream \(who) ended early at \(at)")
+    }
+    let _ = idle_stream_steps(mut hand, expires_ns)
+    let Ok((who, opened, at)) = channel.try_receive(ends) else {
+        return Error("an idle stream outlived its credential")
+    }
+    if who != b'x' || !opened || at != expires_ns {
+        return Error("stream \(who) expired at \(at), served \(opened)")
+    }
+    let _ = idle_stream_steps(mut hand, expires_ns + 60000000000u64)
+    if let Ok((who, _, at)) = channel.try_receive(ends) {
+        return Error("stream \(who) ended at \(at) and kept its permission")
+    }
+    for take client in take clients {
+        let _ = std.task.cancel_join(take client)
+    }
+    drop(take served)
+    let _ = std.task.cancel_join(take network)
+    Ok(())
+}

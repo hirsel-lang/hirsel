@@ -96,14 +96,47 @@ type Watched: send {
     key: Arc[Bytes]
 }
 
+/// One idle transport's key on a desk. Dropping it ends the transport, so a denied key, a
+/// refused note and a desk that is gone all fail closed.
+pub opaque resource type Idle: send {
+    watched: Watched,
+    ended: Sender[bool],
+    live: Receiver[()],
+    next: Option[Box[Idle]]
+} drop(idle) {
+    // try_send-drop-ok: a full channel already holds an answer that ends the transport
+    let _ = channel.try_send(idle.ended, false)
+}
+
+/// What a desk is told. `Sweep` answers when the desk has asked about every key it holds.
+/// After `Closing` nobody sweeps any more, and the desk asks each 100 ms until it ends.
+pub type DeskNote: send = Rest(Box[Idle]) | Sweep(Sender[()]) | Closing
+
 /// One watched key, or two that must both stay live (`both`).
 pub opaque type Guard: send {
     first: Watched,
-    second: Option[Watched]
+    second: Option[Watched],
+    desk: Option[Sender[DeskNote]]
 }
 
-pub fn release_guard(service: Sender[Probe], take key: Bytes) -> Guard {
-    Guard(first: Watched(service: channel.sender(service), key: arc.new(take key)), second: None)
+/// Guards a release with `key`. Without a desk an idle transport asks the reader each 100 ms.
+pub fn release_guard(
+    service: Sender[Probe],
+    take key: Bytes,
+    desk: Option[Sender[DeskNote]],
+) -> Guard {
+    Guard(
+        first: Watched(service: channel.sender(service), key: arc.new(take key)),
+        second: None,
+        desk: copy_desk(desk),
+    )
+}
+
+pub fn copy_desk(desk: Option[Sender[DeskNote]]) -> Option[Sender[DeskNote]] noalloc {
+    match desk {
+        Some(to) => Some(channel.sender(to)),
+        None => None,
+    }
 }
 
 /// Returns a copy of the first watched key for cross-Unit watch proxying.
@@ -112,7 +145,8 @@ pub fn guard_first_key(g: Guard) -> Option[Bytes] {
 }
 
 /// A guard revoked when either side is: a release that two admissions authorise stays
-/// live only while both do. A guard joins at most two keys.
+/// live only while both do. A guard joins at most two keys, and both rest on one desk: two
+/// guards that have a desk must have the same one.
 pub fn both(take a: Option[Guard], take b: Option[Guard]) -> Option[Guard] {
     let Some(take left) = take a else {
         return take b
@@ -120,12 +154,17 @@ pub fn both(take a: Option[Guard], take b: Option[Guard]) -> Option[Guard] {
     let Some(take right) = take b else {
         return Some(take left)
     }
-    let Guard(first: take one, second: take extra) = take left
-    let Guard(first: take two, second: take other) = take right
+    let Guard(first: take one, second: take extra, desk: take desk) = take left
+    let Guard(first: take two, second: take other, desk: take beside) = take right
     if option.is_some(extra) || option.is_some(other) {
         fail("stream_watch.both: a guard joins at most two keys")
     }
-    Some(Guard(first: take one, second: Some(take two)))
+    let shared = if option.is_some(beside) {
+        take desk
+    } else {
+        None
+    }
+    Some(Guard(first: take one, second: Some(take two), desk: take shared))
 }
 
 fn copy_watched(w: Watched) -> Watched noalloc {
@@ -161,7 +200,11 @@ pub fn copy_guard(check: Option[Guard]) -> Option[Guard] noalloc {
             Some(w) => Some(copy_watched(w)),
             None => None,
         }
-        return Some(Guard(first: copy_watched(g.first), second: take second))
+        return Some(Guard(
+            first: copy_watched(g.first),
+            second: take second,
+            desk: copy_desk(g.desk),
+        ))
     }
     None
 }
@@ -228,43 +271,104 @@ fn probe_once(w: Watched, reply: Sender[bool]) -> bool noalloc {
     true
 }
 
-/// A guard that one task polls at each 100 ms tick, in place of an alarm task. A guard
-/// with two keys asks them in turn, one per tick.
-pub opaque type Polled: send {
-    reply: Sender[bool],
-    answers: Receiver[bool],
-    asked: bool,
-    second_next: bool
-}
+const DESK_PRUNE: u64 = 32
 
-pub fn polled() -> Polled {
-    let (reply, answers): (Sender[bool], Receiver[bool]) = channel.new(1u64)
-    Polled(reply: take reply, answers: take answers, asked: false, second_next: false)
-}
-
-/// Takes the answer to the last probe and asks again. `Revoked` when that probe was
-/// denied, `Unanswered` when it has no answer or the authority reader is gone.
-pub fn poll(check: Option[Guard], mut watch: Polled) -> Verdict noalloc {
-    let Some(g) = view check else {
-        return Live
+fn on_desk(idle: Idle) -> bool noalloc {
+    if let Error(Closed) = channel.try_receive(idle.live) {
+        return false
     }
-    if watch.asked {
-        match channel.try_receive(watch.answers) {
-            Ok(true) => {},
-            Ok(false) => return Revoked,
-            Error(_) => return Unanswered,
+    true
+}
+
+// Asks about every key whose transport still waits and keeps those that are live.
+fn sweep_desk(mut idle: Option[Box[Idle]], c: Clock) -> u64 waits {
+    let mut rest = replace(mut idle, None)
+    let mut kept = 0u64
+    while let Some(take resting) = rest {
+        let mut entry = take resting
+        rest = replace(mut entry.next, None)
+        if !on_desk(entry) {
+            continue
+        }
+        if let Live = ask_reader(entry.watched, c) {
+            entry.next = replace(mut idle, None)
+            idle = Some(take entry)
+            kept += 1
         }
     }
-    let sent = match view g.second {
-        Some(w) if watch.second_next => probe_once(w, watch.reply),
-        None | Some(..) => probe_once(g.first, watch.reply),
+    kept
+}
+
+fn prune_desk(mut idle: Option[Box[Idle]]) -> u64 {
+    let mut rest = replace(mut idle, None)
+    let mut kept = 0u64
+    while let Some(take resting) = rest {
+        let mut entry = take resting
+        rest = replace(mut entry.next, None)
+        if on_desk(entry) {
+            entry.next = replace(mut idle, None)
+            idle = Some(take entry)
+            kept += 1
+        }
     }
-    if !sent {
-        return Unanswered
+    kept
+}
+
+/// Holds the idle transports of one authority and asks about them when told to sweep. Each
+/// entry stays charged to the transport that sent it; ended ones leave before the count
+/// doubles.
+pub fn run_desk(take notes: Receiver[DeskNote], c: Clock) waits {
+    let mut idle: Option[Box[Idle]] = None
+    let mut held = 0u64
+    let mut full = DESK_PRUNE
+    let mut wake = Never
+    loop {
+        match channel.receive_until(notes, wake) {
+            Ok(Rest(take resting)) => {
+                let mut entry = take resting
+                if held == full {
+                    held = prune_desk(mut idle)
+                    full = order.max(DESK_PRUNE, 2u64 * held)
+                }
+                entry.next = replace(mut idle, None)
+                idle = Some(take entry)
+                held += 1
+            },
+            Ok(Sweep(take done)) => {
+                held = sweep_desk(mut idle, c)
+                // try_send-drop-ok: the one answer to a sweeper that may be gone
+                let _ = channel.try_send(done, ())
+            },
+            Ok(Closing) => {
+                wake = At(c, host.mono_ns(c))
+            },
+            Error(Empty) => {
+                wake = At(c, clock.deadline_after_ms(host.mono_ns(c), 100u64))
+                held = sweep_desk(mut idle, c)
+            },
+            Error(Closed) => return,
+        }
     }
-    watch.asked = true
-    watch.second_next = option.is_some(g.second) && !watch.second_next
-    Live
+}
+
+// Puts `w` on the desk behind `to` for as long as the returned sender lives.
+fn rest_on_desk(to: Sender[DeskNote], w: Watched, reply: Sender[bool]) -> Sender[()] waits {
+    let (take alive, take live): (Sender[()], Receiver[()]) = channel.new(1u64)
+    match Idle(
+        watched: copy_watched(w),
+        ended: channel.sender(reply),
+        live: take live,
+        next: None,
+    ) {
+        Ok(take entry) => {
+            let _ = channel.send(to, Rest(box.new(take entry)))
+        },
+        Error(_) => {
+            // try_send-drop-ok: a full channel already holds an answer that ends the transport
+            let _ = channel.try_send(reply, false)
+        },
+    }
+    take alive
 }
 
 type GuardAlarm[E: send]: send {
@@ -309,7 +413,8 @@ fn await_guard[E: send](take job: GuardAlarm[E]) waits {
     ) = take job
     // The wall deadline can interrupt either the pending probe or the idle
     // interval. Elapsed time between probes is independent of wall adjustments.
-    let (reply, answers): (Sender[bool], Receiver[bool]) = channel.new(2u64)
+    // One place each for the wall timer, a pending probe and the two desk entries.
+    let (reply, answers): (Sender[bool], Receiver[bool]) = channel.new(4u64)
     let _wall: Option[Task[()]] = match expires {
         Some(
             end,
@@ -329,6 +434,15 @@ fn await_guard[E: send](take job: GuardAlarm[E]) waits {
         },
         None => None,
     }
+    // The keys rest on their desk before the probe below, so a commit that the probe is too
+    // early to see comes with a sweep that asks about them.
+    let mut resting: List[Sender[()]] = list.new()
+    if let Some(desk) = view check.desk {
+        list.push(mut resting, rest_on_desk(desk, check.first, reply))
+        if let Some(w) = view check.second {
+            list.push(mut resting, rest_on_desk(desk, w, reply))
+        }
+    }
     loop {
         let next = clock.deadline_after_ms(host.mono_ns(c), 100u64)
         if !probe_live(check.first, c, reply, answers, next) {
@@ -339,7 +453,12 @@ fn await_guard[E: send](take job: GuardAlarm[E]) waits {
                 break
             }
         }
-        if let Error(Empty) = channel.receive_until(answers, At(c, next)) {
+        let idle_until = if option.is_some(check.desk) {
+            Never
+        } else {
+            At(c, next)
+        }
+        if let Error(Empty) = channel.receive_until(answers, idle_until) {
             continue
         }
         break
@@ -347,8 +466,8 @@ fn await_guard[E: send](take job: GuardAlarm[E]) waits {
     let _ = channel.send(to, take event)
 }
 
-/// Idle guarded transports recheck at most 100 ms apart. Active transports
-/// also check at release. Deadline-only transports keep their one-shot alarm.
+/// An idle guarded transport rests on its guard's desk, which asks after its authority's
+/// state moves; without a desk it asks each 100 ms. Active transports also check at release. Deadline-only transports keep their one-shot alarm.
 pub fn guard_alarm[E: send](
     tasks: Tasks,
     c: Clock,
