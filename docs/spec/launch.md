@@ -332,6 +332,7 @@ The native launcher consumes the private prefix before constructing `Args` or `R
 Private options and their values must be valid UTF-8 in either case ([PROG-3](programs.md#prog-3-entry)). Every native
 executable recognises the same private options, place or not: `--hirsel-describe`<!-- doc-ref: external -->,
 `--hirsel-preview`<!-- doc-ref: external -->, `--hirsel-n-place=<bytes>`<!-- doc-ref: external -->, `--hirsel-wake`<!-- doc-ref: external -->,
+`--hirsel-dev-session`<!-- doc-ref: external --> (only the launcher of `hirsel dev` sends it; the Place can then record calls),
 `--hirsel-generation=<child generation>`<!-- doc-ref: external -->,
 `--hirsel-idle=<ms>`<!-- doc-ref: external -->, `--hirsel-witness=<version>`<!-- doc-ref: external -->, `--hirsel-store-id=<hex>`<!-- doc-ref: external -->,
 `--hirsel-install-predecessor=<hex>`<!-- doc-ref: external -->, `--hirsel-install-child=<activation>`<!-- doc-ref: external --> and

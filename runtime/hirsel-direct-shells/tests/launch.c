@@ -329,6 +329,7 @@ int main(int argc, char **argv) {
     RUN(Refuse, 0, "--hirsel-n-place=67108865");
     RUN(Refuse, 0, "--hirsel-n-place=2", "--hirsel-n-place=3");
     RUN(Refuse, 0, "--hirsel-describe", "--hirsel-wake");
+    RUN(Refuse, 0, "--hirsel-dev-session");
 #define SET "--hirsel-set=host.foreign."
     RUN(Ordinary, 4, SET "helper_width=9223372036854775807", "--hirsel-n-place=321",
         SET "helper_stack=2097152", SET "wasm_stack=1048576", "ordinary", SET "wasm_stack=0");

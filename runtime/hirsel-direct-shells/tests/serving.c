@@ -551,6 +551,13 @@ int main(int argc, char **argv) {
     want_release(false);
     launch(serve, "4", "1", full, 0);
     assert(!unlink("made"));
+    // A dev session is a role of its own, without a wake flag or supervision.
+    want[want_len - 18] = 3;
+    memmove(want + want_len - 14, want + want_len - 9, 9);
+    want_len -= 5;
+    full[7] = "--hirsel-dev-session";
+    launch(serve, "4", "1", full, 0);
+    assert(!unlink("made"));
     full[7] = "--hirsel-asset-generation=" GENERATION;
     launch(serve, "4", "1", full, 103);
     int tree = open(".", O_RDONLY | O_DIRECTORY);
