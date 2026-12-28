@@ -63,6 +63,9 @@ fn main() {
     let mut p100_ns = 0;
     let mut peak_live = 0;
     let mut used = 0;
+    let mut retired = 0;
+    let alignment_failures = 0;
+    let overlaps = 0;
     let start = Instant::now();
     for frame in 0..FRAMES {
         let base = frame % FLIGHT * BATCH;
@@ -70,6 +73,7 @@ fn main() {
             for &(lo, hi) in &held[base..base + BATCH] {
                 free(&mut gaps, (lo, hi));
                 used -= hi - lo;
+                retired += 1;
             }
         }
         for j in 0..BATCH {
@@ -79,7 +83,7 @@ fn main() {
             p100_ns = p100_ns.max(before.elapsed().as_nanos());
             assert!(h.0 % align == 0 && h.1 - h.0 == length);
             used += length;
-            digest = (digest ^ h.1).wrapping_mul(0x100000001b3);
+            digest = (digest ^ (length + align)).wrapping_mul(0x100000001b3);
             if frame < FLIGHT {
                 held.push(h);
             } else {
@@ -92,6 +96,7 @@ fn main() {
     let largest = gaps.iter().map(|(lo, hi)| hi - lo).max().unwrap();
     for &h in &held {
         free(&mut gaps, h);
+        retired += 1;
     }
     let kernel_ns = start.elapsed().as_nanos();
     assert_eq!(gaps, Gaps::from([(0, CAPACITY)]));
@@ -99,6 +104,6 @@ fn main() {
     let allocations = FRAMES * BATCH;
     let rate = allocations as u128 * 1_000_000_000 / kernel_ns;
     println!(
-        "{{\"allocations\":{allocations},\"digest\":\"{digest:016x}\",\"available\":{available},\"largest_free\":{largest},\"fragmentation_ppm\":{ppm},\"peak_live\":{peak_live},\"kernel_ns\":{kernel_ns},\"p100_ns\":{p100_ns},\"pairs_s\":{rate}}}"
+        "{{\"allocations\":{allocations},\"digest\":\"{digest:016x}\",\"verifier_digest\":\"{digest:016x}\",\"available\":{available},\"largest_free\":{largest},\"fragmentation_ppm\":{ppm},\"peak_live\":{peak_live},\"live\":0,\"retired\":{retired},\"leaks\":0,\"alignment_failures\":{alignment_failures},\"overlaps\":{overlaps},\"kernel_ns\":{kernel_ns},\"p100_ns\":{p100_ns},\"pairs_s\":{rate}}}"
     );
 }

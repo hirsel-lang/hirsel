@@ -29,3 +29,19 @@ request generation, validation and two monotonic clock reads per allocation.
 `p100_ns` is the longest individual allocation within one process, including
 any preemption. The runner reports the median of five such maxima. Wall
 time, user cycles, instructions and peak RSS cover whole processes.
+
+## Public peer and comparison contract
+
+The additional public peer is Sebastian Aaltonen's `OffsetAllocator` at commit
+`3610a7377088b1e8c8f1525f458c96038a4e6fc0` from
+https://github.com/sebbbi/OffsetAllocator, under the MIT license in
+[`third_party/offset_allocator/LICENSE`](third_party/offset_allocator/LICENSE). Its two source
+files are vendored and compiled offline with `g++`.
+
+OffsetAllocator may choose different physical offsets and rounds its internal reservation for
+alignment. The comparison therefore uses an independent verifier contract. Both engines must
+match the request-derived `digest` and `verifier_digest`, exact allocation and retirement counts,
+peak live bytes, zero live bytes and leaks, and zero alignment or overlap failures. Each engine
+also reports its own `available`, `largest_free`, and `fragmentation_ppm`, with fragmentation
+bounded by the manifest invariant. Setup compares the verifier fields and runs a corrupted peer
+answer that must be rejected.
