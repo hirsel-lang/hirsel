@@ -37,6 +37,33 @@ type ForwardPlan {
     sink: Option[InlineSink]
 }
 
+type TaggedPlan {
+    call_blk: u64,
+    call_inst: u64,
+    place_inst: u64,
+    out_addr: u32,
+    tag_addr: u32,
+    tag_place: u64,
+    tag_read: u64,
+    pre_tag_place: u64,
+    pre_tag_store: u64,
+    temp_base: u32,
+    words: u64,
+    offset: u32,
+    ok_blk: u64,
+    err_blk: u64,
+    read_places: List[u64],
+    read_insts: List[u64],
+    store_places: List[u64],
+    store_insts: List[u64],
+    err_reads: List[(u32, u32)]
+}
+
+type CandidateResult =
+    DirectPlan(ForwardPlan)
+    | TaggedForward(TaggedPlan)
+    | NoPlan(Option[ForwardMiss])
+
 type ForwardSpan: plain {
     lo: u64,
     hi: u64,
@@ -211,9 +238,11 @@ fn refuse_forward(
     mut log: ForwardLog,
     why: Option[ForwardMiss],
     reason: String,
-) -> Result[ForwardPlan, Option[ForwardMiss]] {
-    note_forward(mut log, why, reason)
-    Error(why)
+) -> CandidateResult {
+    if why != None {
+        note_forward(mut log, why, reason)
+    }
+    NoPlan(why)
 }
 
 pkg fn forward_choices_groups(
@@ -350,12 +379,26 @@ fn count_addr_use(b: ir.Body, mut info: BodyInfo, a: ir.AddressId, out: u32, all
     }
 }
 
-fn count_edge(b: ir.Body, mut info: BodyInfo, e: ir.EdgeId, out: u32) {
+fn count_edge(
+    b: ir.Body,
+    mut info: BodyInfo,
+    e: ir.EdgeId,
+    out: u32,
+    mut out_edge_params: List[u64],
+) {
     let edge = b.edges[int.widen(e.id)]
     let t: u64 = int.widen(edge.target.id)
     info.pred_count[t] = info.pred_count[t] + 1
-    for i in int.widen(edge.args.start) .. ir.end(edge.args) {
-        count_val(mut info, b.pool[i], out, true)
+    let n: u64 = int.widen(edge.args.len)
+    let plen: u64 = int.widen(b.blocks[t].params.len)
+    for j in 0u64 .. n {
+        let v = b.pool[int.widen(edge.args.start) + j]
+        if info.out_ok && v.id == out && j < plen {
+            count_val(mut info, v, out, false)
+            ir.push(mut out_edge_params, ir.value_name(ir.param(b, t, j)))
+        } else {
+            count_val(mut info, v, out, true)
+        }
     }
 }
 
@@ -409,6 +452,7 @@ fn analyze(b: ir.Body, out: u32, groups: List[(u32, u32)]) -> BodyInfo {
     let mut derived: List[(ir.AddressId, ForwardSpan)] = []
     let mut located: List[(ir.AddressId, ForwardSpan)] = []
     let mut named: List[(ir.AddressId, ir.ValueId)] = []
+    let mut out_edge_params: List[u64] = []
     for t in 0u64 .. nb {
         let blk = b.blocks[t]
         for k in int.widen(blk.insts.start) .. ir.end(blk.insts) {
@@ -503,18 +547,18 @@ fn analyze(b: ir.Body, out: u32, groups: List[(u32, u32)]) -> BodyInfo {
             }
         }
         match blk.term {
-            ir.Jump(e) => count_edge(b, mut info, e, out),
+            ir.Jump(e) => count_edge(b, mut info, e, out, mut out_edge_params),
             ir.Branch(condition: cond, yes: y, no: n) => {
                 count_val(mut info, cond, out, true)
-                count_edge(b, mut info, y, out)
-                count_edge(b, mut info, n, out)
+                count_edge(b, mut info, y, out, mut out_edge_params)
+                count_edge(b, mut info, n, out, mut out_edge_params)
             }
             ir.Switch(value: v, arms: arms, otherwise: o) => {
                 count_val(mut info, v, out, true)
                 for i in int.widen(arms.start) .. ir.end(arms) {
-                    count_edge(b, mut info, b.arms[i].edge, out)
+                    count_edge(b, mut info, b.arms[i].edge, out, mut out_edge_params)
                 }
-                count_edge(b, mut info, o, out)
+                count_edge(b, mut info, o, out, mut out_edge_params)
             }
             ir.Raise(cause: cause, cleanup: cleanup) => {
                 if let Some(c) = cleanup {
@@ -549,6 +593,12 @@ fn analyze(b: ir.Body, out: u32, groups: List[(u32, u32)]) -> BodyInfo {
             }
             ir.Propagate => {}
             ir.Unreachable => {}
+        }
+    }
+    for pv in out_edge_params {
+        if info.val_uses[pv] != 0 {
+            info.out_escaped = true
+            break
         }
     }
     ir.fill(mut info.unread, na, false)
@@ -1144,6 +1194,705 @@ fn passes_temporary(b: ir.Body, m: u64, out: u32, temporary: u32) -> bool {
     }
 }
 
+fn term_uses_out(b: ir.Body, blk: u64, out: u32) -> bool {
+    if let ir.Raise(cause: cause, ..) = b.blocks[blk].term {
+        match cause {
+            ir.Fail(a) => addr_uses_out(b, a, out),
+            ir.Unwrap(Some(a)) => addr_uses_out(b, a, out),
+            ir.Assert(text: tx, left: l, right: r, ..) => {
+                addr_uses_out(b, tx, out) || addr_uses_out(b, l, out) || addr_uses_out(b, r, out)
+            }
+            ir.Bounds
+                | ir.Unwrap(None | Some(..))
+                | ir.Fail(..)
+                | ir.Assert(..)
+                | ir.Capacity(..)
+                | ir.Recorded
+                | ir.Stack => false,
+        }
+    } else {
+        false
+    }
+}
+
+fn tagged_err_dfs(
+    b: ir.Body,
+    info: BodyInfo,
+    out: u32,
+    call_blk: u64,
+    ok_blk: u64,
+    err_blk: u64,
+    u: u64,
+    base_slot: u32,
+    width: u64,
+    offset: u32,
+    written_in: List[bool],
+    mut on_stack: List[bool],
+    mut visited: List[bool],
+    mut visits: u64,
+    mut err_reads: List[(u32, u32)],
+    mut err_slot_uses: List[u64],
+    mut err_blks: List[u64],
+    mut pending: List[u64],
+) -> bool {
+    if u == 0 || u == call_blk || u == ok_blk || on_stack[u] {
+        return false
+    }
+    if visits >= FORWARD_WALK_LIMIT {
+        return false
+    }
+    visits += 1
+    if !visited[u] {
+        visited[u] = true
+        ir.push(mut err_blks, u)
+    }
+    on_stack[u] = true
+    let mut written = ir.dup(written_in)
+    let tmp_hi: u64 = int.widen(base_slot)
+    let tmp_lo = tmp_hi + 1 - width
+    let off_u: u64 = int.widen(offset)
+    let blk = b.blocks[u]
+    let start: u64 = int.widen(blk.insts.start)
+    let stop = ir.end(blk.insts)
+    for m in start .. stop {
+        match b.insts[m] {
+            ir.Store(address: a, ..) => {
+                if let Some(f) = addr_out_field(b, a, out) {
+                    let fi: u64 = int.widen(f)
+                    if fi >= off_u && fi < off_u + width {
+                        written[fi - off_u] = true
+                    }
+                } else if addr_uses_out(b, a, out) {
+                    on_stack[u] = false
+                    return false
+                }
+            }
+            ir.Place(address: a, fail: fail_to) => {
+                if addr_out_field(b, a, out) == None && addr_uses_out(b, a, out) {
+                    on_stack[u] = false
+                    return false
+                }
+                if let Some(s) = addr_slot(b, a) {
+                    let su: u64 = int.widen(s)
+                    if su >= tmp_lo && su <= tmp_hi {
+                        if u != err_blk || info.pred_count[err_blk] != 1 || fail_to != None {
+                            on_stack[u] = false
+                            return false
+                        }
+                        let aid: u64 = int.widen(a.id)
+                        if info.addr_defs[aid] != 1 || info.addr_uses[aid] != 1 || m + 1 >= stop {
+                            on_stack[u] = false
+                            return false
+                        }
+                        let ir.Read(address: a2, ..) = b.insts[m + 1] else {
+                            on_stack[u] = false
+                            return false
+                        }
+                        if a2.id != a.id {
+                            on_stack[u] = false
+                            return false
+                        }
+                        let j = tmp_hi - su
+                        if written[j] {
+                            on_stack[u] = false
+                            return false
+                        }
+                        ir.push(mut err_reads, (a.id, offset + ir.narrow(j)))
+                        err_slot_uses[j] = err_slot_uses[j] + 1
+                    }
+                }
+            }
+            ir.Read(..) | ir.Locate(..) | ir.Drop(..) | ir.Call(..) => {
+                if inst_touches_dst_out(b, m, out, offset, width, false) {
+                    on_stack[u] = false
+                    return false
+                }
+            }
+            ir.Const(..) | ir.Literal(..) | ir.Binary(..) | ir.Compare(..) | ir.Tick(..) => {}
+        }
+        push_fail(b, m, mut pending)
+    }
+    let ok = match blk.term {
+        ir.Return(ret_vals) => {
+            let mut all_written = ret_vals.len == 0
+            if all_written {
+                for j in 0u64 .. width {
+                    if !written[j] {
+                        all_written = false
+                        break
+                    }
+                }
+            }
+            all_written
+        }
+        ir.Raise(cleanup: cleanup, ..) => {
+            if term_uses_out(b, u, out) {
+                false
+            } else {
+                if let Some(cb) = cleanup {
+                    ir.push(mut pending, int.widen(cb.id))
+                }
+                true
+            }
+        }
+        ir.Propagate | ir.Unreachable => true,
+        ir.Jump(e) => {
+            let next: u64 = int.widen(b.edges[int.widen(e.id)].target.id)
+            tagged_err_dfs(
+                b,
+                info,
+                out,
+                call_blk,
+                ok_blk,
+                err_blk,
+                next,
+                base_slot,
+                width,
+                offset,
+                written,
+                mut on_stack,
+                mut visited,
+                mut visits,
+                mut err_reads,
+                mut err_slot_uses,
+                mut err_blks,
+                mut pending,
+            )
+        }
+        ir.Branch(yes: y, no: n, ..) => {
+            let yt: u64 = int.widen(b.edges[int.widen(y.id)].target.id)
+            let nt: u64 = int.widen(b.edges[int.widen(n.id)].target.id)
+            tagged_err_dfs(
+                b,
+                info,
+                out,
+                call_blk,
+                ok_blk,
+                err_blk,
+                yt,
+                base_slot,
+                width,
+                offset,
+                written,
+                mut on_stack,
+                mut visited,
+                mut visits,
+                mut err_reads,
+                mut err_slot_uses,
+                mut err_blks,
+                mut pending,
+            )
+                && tagged_err_dfs(
+                    b,
+                    info,
+                    out,
+                    call_blk,
+                    ok_blk,
+                    err_blk,
+                    nt,
+                    base_slot,
+                    width,
+                    offset,
+                    written,
+                    mut on_stack,
+                    mut visited,
+                    mut visits,
+                    mut err_reads,
+                    mut err_slot_uses,
+                    mut err_blks,
+                    mut pending,
+                )
+        }
+        ir.Switch(arms: arms, otherwise: o, ..) => {
+            let mut all_ok = true
+            for i in int.widen(arms.start) .. ir.end(arms) {
+                let at: u64 = int.widen(b.edges[int.widen(b.arms[i].edge.id)].target.id)
+                if !tagged_err_dfs(
+                    b,
+                    info,
+                    out,
+                    call_blk,
+                    ok_blk,
+                    err_blk,
+                    at,
+                    base_slot,
+                    width,
+                    offset,
+                    written,
+                    mut on_stack,
+                    mut visited,
+                    mut visits,
+                    mut err_reads,
+                    mut err_slot_uses,
+                    mut err_blks,
+                    mut pending,
+                ) {
+                    all_ok = false
+                    break
+                }
+            }
+            if all_ok {
+                let ot: u64 = int.widen(b.edges[int.widen(o.id)].target.id)
+                all_ok = tagged_err_dfs(
+                    b,
+                    info,
+                    out,
+                    call_blk,
+                    ok_blk,
+                    err_blk,
+                    ot,
+                    base_slot,
+                    width,
+                    offset,
+                    written,
+                    mut on_stack,
+                    mut visited,
+                    mut visits,
+                    mut err_reads,
+                    mut err_slot_uses,
+                    mut err_blks,
+                    mut pending,
+                )
+            }
+            all_ok
+        }
+    }
+    on_stack[u] = false
+    ok
+}
+
+fn ok_blk_reaches_void_return(
+    b: ir.Body,
+    info: BodyInfo,
+    blk_id: u64,
+    ok_blk: u64,
+    err_blk: u64,
+) -> bool {
+    let mut cur = ok_blk
+    let mut hops = 0u64
+    loop {
+        match b.blocks[cur].term {
+            ir.Return(ret_vals) => return ret_vals.len == 0,
+            ir.Jump(e) => {
+                if hops >= 4 {
+                    return false
+                }
+                let jb: u64 = int.widen(b.edges[int.widen(e.id)].target.id)
+                if jb == 0
+                    || jb == blk_id
+                    || jb == ok_blk
+                    || jb == err_blk
+                    || jb == cur
+                    || b.blocks[jb].insts.len != 0 {
+                    return false
+                }
+                for pi in 0u64 .. int.widen(b.blocks[jb].params.len) {
+                    if info.val_uses[ir.value_name(ir.param(b, jb, pi))] != 0 {
+                        return false
+                    }
+                }
+                cur = jb
+                hops += 1
+            }
+            ir.Branch(..)
+                | ir.Switch(..)
+                | ir.Raise(..)
+                | ir.Propagate
+                | ir.Unreachable => return false,
+        }
+    }
+}
+
+fn try_tagged_branch(
+    b: ir.Body,
+    info: BodyInfo,
+    out: u32,
+    blk_id: u64,
+    k: u64,
+    place_k: u64,
+    out_addr: ir.AddressId,
+    tag_addr: u32,
+    tag_place: u64,
+    tag_read: u64,
+    base_slot: u32,
+    width: u64,
+    ok_blk: u64,
+    err_blk: u64,
+    mut walk: ForwardWalk,
+) -> Option[TaggedPlan] {
+    if info.pred_count[ok_blk] != 1 || b.blocks[ok_blk].params.len != 0 {
+        return None
+    }
+    if !ok_blk_reaches_void_return(b, info, blk_id, ok_blk, err_blk) {
+        return None
+    }
+    let tmp_hi: u64 = int.widen(base_slot)
+    let tmp_lo = tmp_hi + 1 - width
+    let payload_n = width - 1
+    let mut read_places: List[u64] = ir.empty_list()
+    let mut read_insts: List[u64] = ir.empty_list()
+    let mut store_places: List[u64] = ir.empty_list()
+    let mut store_insts: List[u64] = ir.empty_list()
+    let mut store_fields: List[u32] = ir.empty_list()
+    ir.fill(mut read_places, payload_n, NO_INDEX)
+    ir.fill(mut read_insts, payload_n, NO_INDEX)
+    ir.fill(mut store_places, payload_n, NO_INDEX)
+    ir.fill(mut store_insts, payload_n, NO_INDEX)
+    ir.fill(mut store_fields, payload_n, check.NONE)
+    let ok_start: u64 = int.widen(b.blocks[ok_blk].insts.start)
+    let ok_end = ir.end(b.blocks[ok_blk].insts)
+    for m in ok_start .. ok_end {
+        let ir.Read(result: rv, address: ra) = b.insts[m] else {
+            continue
+        }
+        let Some(rs) = addr_slot(b, ra) else {
+            continue
+        }
+        let rs_u: u64 = int.widen(rs)
+        if rs_u < tmp_lo || rs_u > tmp_hi {
+            continue
+        }
+        if rs_u == tmp_hi {
+            return None
+        }
+        let idx = tmp_hi - rs_u - 1
+        if read_places[idx] != NO_INDEX {
+            return None
+        }
+        let raid: u64 = int.widen(ra.id)
+        if info.addr_defs[raid] != 1 || info.addr_uses[raid] != 1 {
+            return None
+        }
+        let rp = info.addr_def_inst[raid]
+        if rp == NO_INDEX || info.inst_block[rp] != ok_blk || rp >= m {
+            return None
+        }
+        let ir.Place(fail: None, ..) = b.insts[rp] else {
+            return None
+        }
+        if info.val_uses[ir.value_name(rv)] != 1 {
+            return None
+        }
+        let st = info.val_store[ir.value_name(rv)]
+        if st == NO_INDEX || info.inst_block[st] != ok_blk || st <= m {
+            return None
+        }
+        let ir.Store(address: da, value: sv) = b.insts[st] else {
+            return None
+        }
+        if sv.id != rv.id {
+            return None
+        }
+        let daid: u64 = int.widen(da.id)
+        if info.addr_defs[daid] != 1 || info.addr_uses[daid] != 1 {
+            return None
+        }
+        let dp = info.addr_def_inst[daid]
+        if dp == NO_INDEX || info.inst_block[dp] != ok_blk || dp >= st {
+            return None
+        }
+        let ir.Place(fail: None, ..) = b.insts[dp] else {
+            return None
+        }
+        let Some(field) = addr_out_field(b, da, out) else {
+            return None
+        }
+        read_places[idx] = rp
+        read_insts[idx] = m
+        store_places[idx] = dp
+        store_insts[idx] = st
+        store_fields[idx] = field
+    }
+    for i in 0u64 .. payload_n {
+        if read_places[i] == NO_INDEX {
+            return None
+        }
+    }
+    if store_fields[0] == 0 {
+        return None
+    }
+    let offset = store_fields[0] - 1
+    if int.widen(offset) + width > 4294967295 {
+        return None
+    }
+    for i in 0u64 .. payload_n {
+        if store_fields[i] != offset + ir.narrow(i + 1) {
+            return None
+        }
+    }
+    reset_walk(mut walk)
+    push_fail(b, k, mut walk.pending)
+    for m in k + 1 .. ir.end(b.blocks[blk_id].insts) {
+        if inst_touches_dst_out(b, m, out, offset, width, true) {
+            return None
+        }
+        push_fail(b, m, mut walk.pending)
+    }
+    let mut wrote_tag = false
+    let mut st_max = 0u64
+    for i in 0u64 .. payload_n {
+        if store_insts[i] > st_max {
+            st_max = store_insts[i]
+        }
+    }
+    for m in ok_start .. ok_end {
+        if is_in_list(read_places, m)
+            || is_in_list(read_insts, m)
+            || is_in_list(store_places, m)
+            || is_in_list(store_insts, m) {
+            continue
+        }
+        if let ir.Store(address: a, ..) = b.insts[m] && addr_out_field(b, a, out) == Some(offset) {
+            wrote_tag = true
+            if m > st_max {
+                st_max = m
+            }
+        } else if inst_touches_dst_out(b, m, out, offset, width, true) {
+            return None
+        }
+        push_fail(b, m, mut walk.pending)
+    }
+    let mut pre_tag_place = NO_INDEX
+    let mut pre_tag_store = NO_INDEX
+    if !wrote_tag {
+        let call_start: u64 = int.widen(b.blocks[blk_id].insts.start)
+        for m in call_start .. k {
+            if let ir.Store(
+                address: a,
+                ..,
+            ) = b.insts[m] && addr_out_field(b, a, out) == Some(offset) {
+                pre_tag_store = m
+            }
+        }
+        if pre_tag_store == NO_INDEX {
+            return None
+        }
+        let ir.Store(address: pa, ..) = b.insts[pre_tag_store] else {
+            return None
+        }
+        let paid: u64 = int.widen(pa.id)
+        if info.addr_defs[paid] != 1 || info.addr_uses[paid] != 1 {
+            return None
+        }
+        pre_tag_place = info.addr_def_inst[paid]
+        if pre_tag_place == NO_INDEX
+            || info.inst_block[pre_tag_place] != blk_id
+            || pre_tag_place >= pre_tag_store {
+            return None
+        }
+        let ir.Place(fail: None, ..) = b.insts[pre_tag_place] else {
+            return None
+        }
+        for m in pre_tag_store + 1 .. k {
+            if inst_touches_dst_out(b, m, out, offset, width, true) {
+                return None
+            }
+            push_fail(b, m, mut walk.pending)
+        }
+    }
+    for m in st_max + 1 .. ok_end {
+        match b.insts[m] {
+            ir.Call(..) | ir.Tick(..) => return None,
+            ir.Drop(address: a, ..) => if !private_forward_drop(b, info, a, out_addr) {
+                return None
+            },
+            ir.Const(..)
+                | ir.Literal(..)
+                | ir.Binary(..)
+                | ir.Compare(..)
+                | ir.Place(..)
+                | ir.Read(..)
+                | ir.Locate(..)
+                | ir.Store(..) => {}
+        }
+        if inst_touches_dst_out(b, m, out, offset, width, true) {
+            return None
+        }
+    }
+    let mut written_init: List[bool] = ir.empty_list()
+    ir.fill(mut written_init, width, false)
+    let mut on_stack: List[bool] = ir.empty_list()
+    ir.fill(mut on_stack, list.len(b.blocks), false)
+    let mut visited: List[bool] = ir.empty_list()
+    ir.fill(mut visited, list.len(b.blocks), false)
+    let mut visits = 0u64
+    let mut err_reads: List[(u32, u32)] = ir.empty_list()
+    let mut err_slot_uses: List[u64] = ir.empty_list()
+    ir.fill(mut err_slot_uses, width, 0)
+    let mut err_blks: List[u64] = ir.empty_list()
+    if !tagged_err_dfs(
+        b,
+        info,
+        out,
+        blk_id,
+        ok_blk,
+        err_blk,
+        err_blk,
+        base_slot,
+        width,
+        offset,
+        written_init,
+        mut on_stack,
+        mut visited,
+        mut visits,
+        mut err_reads,
+        mut err_slot_uses,
+        mut err_blks,
+        mut walk.pending,
+    ) {
+        return None
+    }
+    for j in 0u64 .. width {
+        let sid: u64 = tmp_hi - j
+        let want: u64 = if j == 0 {
+            2 + err_slot_uses[0]
+        } else {
+            1 + err_slot_uses[j]
+        }
+        if info.slot_places[sid] != want {
+            return None
+        }
+    }
+    let mut walk_blks: List[u64] = [blk_id, ok_blk]
+    for eb in err_blks {
+        ir.push(mut walk_blks, eb)
+    }
+    if !fail_paths_safe(b, info, out, DstOut(offset: offset), width, walk_blks, mut walk) {
+        return None
+    }
+    Some(TaggedPlan(
+        call_blk: blk_id,
+        call_inst: k,
+        place_inst: place_k,
+        out_addr: out_addr.id,
+        tag_addr: tag_addr,
+        tag_place: tag_place,
+        tag_read: tag_read,
+        pre_tag_place: pre_tag_place,
+        pre_tag_store: pre_tag_store,
+        temp_base: base_slot,
+        words: width,
+        offset: offset,
+        ok_blk: ok_blk,
+        err_blk: err_blk,
+        read_places: take read_places,
+        read_insts: take read_insts,
+        store_places: take store_places,
+        store_insts: take store_insts,
+        err_reads: take err_reads,
+    ))
+}
+
+fn try_tagged_candidate(
+    b: ir.Body,
+    info: BodyInfo,
+    out: u32,
+    blk_id: u64,
+    k: u64,
+    place_k: u64,
+    out_addr: ir.AddressId,
+    base_slot: u32,
+    width: u64,
+    mut walk: ForwardWalk,
+) -> Option[TaggedPlan] {
+    if !info.out_ok
+        || info.out_escaped
+        || out == check.NONE
+        || !list.is_empty(b.slot_words)
+        || width < 2
+        || int.widen(base_slot) + 1 < width {
+        return None
+    }
+    let tmp_hi: u64 = int.widen(base_slot)
+    let tmp_lo = tmp_hi + 1 - width
+    if crosses_temporary(info.derived, tmp_lo, tmp_hi)
+        || crosses_temporary(info.located, tmp_lo, tmp_hi) {
+        return None
+    }
+    let ir.Branch(yes: ey, no: en, ..) = b.blocks[blk_id].term else {
+        return None
+    }
+    let yes_edge = b.edges[int.widen(ey.id)]
+    let no_edge = b.edges[int.widen(en.id)]
+    if yes_edge.args.len != 0 || no_edge.args.len != 0 {
+        return None
+    }
+    let yes_blk: u64 = int.widen(yes_edge.target.id)
+    let no_blk: u64 = int.widen(no_edge.target.id)
+    if yes_blk == 0 || no_blk == 0 || yes_blk == no_blk || yes_blk == blk_id || no_blk == blk_id {
+        return None
+    }
+    let mut tag_addr = check.NONE
+    let mut tag_place = NO_INDEX
+    let mut tag_read = NO_INDEX
+    for m in k + 1 .. ir.end(b.blocks[blk_id].insts) {
+        let ir.Read(address: ta, ..) = b.insts[m] else {
+            continue
+        }
+        if addr_slot(b, ta) != Some(base_slot) {
+            continue
+        }
+        if tag_read != NO_INDEX {
+            return None
+        }
+        let taid: u64 = int.widen(ta.id)
+        if info.addr_defs[taid] != 1 || info.addr_uses[taid] != 1 {
+            return None
+        }
+        let tp = info.addr_def_inst[taid]
+        if tp == NO_INDEX || info.inst_block[tp] != blk_id || tp <= k || tp >= m {
+            return None
+        }
+        let ir.Place(fail: None, ..) = b.insts[tp] else {
+            return None
+        }
+        tag_addr = ta.id
+        tag_place = tp
+        tag_read = m
+    }
+    if tag_read == NO_INDEX {
+        return None
+    }
+    if let Some(
+        take plan,
+    ) = try_tagged_branch(
+        b,
+        info,
+        out,
+        blk_id,
+        k,
+        place_k,
+        out_addr,
+        tag_addr,
+        tag_place,
+        tag_read,
+        base_slot,
+        width,
+        no_blk,
+        yes_blk,
+        mut walk,
+    ) {
+        return Some(take plan)
+    }
+    try_tagged_branch(
+        b,
+        info,
+        out,
+        blk_id,
+        k,
+        place_k,
+        out_addr,
+        tag_addr,
+        tag_place,
+        tag_read,
+        base_slot,
+        width,
+        yes_blk,
+        no_blk,
+        mut walk,
+    )
+}
+
 fn try_candidate(
     b: ir.Body,
     info: BodyInfo,
@@ -1154,7 +1903,7 @@ fn try_candidate(
     width: u64,
     mut walk: ForwardWalk,
     mut log: ForwardLog,
-) -> Result[ForwardPlan, Option[ForwardMiss]] {
+) -> CandidateResult {
     let row = b.calls[int.widen(call_id)]
     let ir.Direct(_) = row.callee else {
         return refuse_forward(mut log, None, "indirect_callee")
@@ -1218,6 +1967,24 @@ fn try_candidate(
         n += 1
     }
     if n < 2 {
+        if width >= 2 {
+            if let Some(
+                take plan,
+            ) = try_tagged_candidate(
+                b,
+                info,
+                out,
+                blk_id,
+                k,
+                place_k,
+                out_addr,
+                base_slot,
+                width,
+                mut walk,
+            ) {
+                return TaggedForward(take plan)
+            }
+        }
         return refuse_forward(mut log, Some(ShortReload), "reload_too_short")
     }
     if n < width {
@@ -1552,7 +2319,7 @@ fn try_candidate(
     if !fail_paths_safe(b, info, out, dst, n, walk_blks, mut walk) {
         return refuse_forward(mut log, Some(UnsafeFailurePath), "fail_path_observes_dst")
     }
-    Ok(ForwardPlan(
+    DirectPlan(ForwardPlan(
         call_blk: blk_id,
         call_inst: k,
         reload: reload,
@@ -1567,6 +2334,196 @@ fn try_candidate(
         hops: take hops,
         sink: take sink,
     ))
+}
+
+fn tagged_plan_conflicts(
+    plan: TaggedPlan,
+    claimed_inst: List[bool],
+    claimed_slot: List[bool],
+    claimed_blk: List[bool],
+    out_ranges: List[(u64, u64, u64)],
+) -> bool {
+    if claimed_inst[plan.call_inst]
+        || claimed_inst[plan.place_inst]
+        || claimed_inst[plan.tag_place]
+        || claimed_inst[plan.tag_read] {
+        return true
+    }
+    if plan.pre_tag_place != NO_INDEX
+        && (claimed_inst[plan.pre_tag_place] || claimed_inst[plan.pre_tag_store]) {
+        return true
+    }
+    for j in 0u64 .. list.len(plan.read_places) {
+        if claimed_inst[plan.read_places[j]]
+            || claimed_inst[plan.read_insts[j]]
+            || claimed_inst[plan.store_places[j]]
+            || claimed_inst[plan.store_insts[j]] {
+            return true
+        }
+    }
+    for j in 0u64 .. plan.words {
+        if claimed_slot[int.widen(plan.temp_base) - j] {
+            return true
+        }
+    }
+    if claimed_blk[plan.call_blk] || claimed_blk[plan.ok_blk] {
+        return true
+    }
+    if !list.is_empty(plan.err_reads) && claimed_blk[plan.err_blk] {
+        return true
+    }
+    let lo: u64 = int.widen(plan.offset)
+    let hi = lo + plan.words
+    for i in 0u64 .. list.len(out_ranges) {
+        let (blk, rlo, rhi) = out_ranges[i]
+        if blk == plan.ok_blk && !(hi <= rlo || rhi <= lo) {
+            return true
+        }
+    }
+    false
+}
+
+fn claim_tagged_plan(
+    plan: TaggedPlan,
+    mut claimed_inst: List[bool],
+    mut claimed_slot: List[bool],
+    mut claimed_blk: List[bool],
+    mut out_ranges: List[(u64, u64, u64)],
+) {
+    claimed_inst[plan.call_inst] = true
+    claimed_inst[plan.place_inst] = true
+    claimed_inst[plan.tag_place] = true
+    claimed_inst[plan.tag_read] = true
+    if plan.pre_tag_place != NO_INDEX {
+        claimed_inst[plan.pre_tag_place] = true
+        claimed_inst[plan.pre_tag_store] = true
+    }
+    for j in 0u64 .. list.len(plan.read_places) {
+        claimed_inst[plan.read_places[j]] = true
+        claimed_inst[plan.read_insts[j]] = true
+        claimed_inst[plan.store_places[j]] = true
+        claimed_inst[plan.store_insts[j]] = true
+    }
+    for j in 0u64 .. plan.words {
+        claimed_slot[int.widen(plan.temp_base) - j] = true
+    }
+    claimed_blk[plan.call_blk] = true
+    claimed_blk[plan.ok_blk] = true
+    if !list.is_empty(plan.err_reads) {
+        claimed_blk[plan.err_blk] = true
+    }
+    let lo: u64 = int.widen(plan.offset)
+    ir.push(mut out_ranges, (plan.ok_blk, lo, lo + plan.words))
+}
+
+fn apply_tagged_plans(
+    mut b: ir.Body,
+    out: u32,
+    take plans: List[TaggedPlan],
+    mut slot_groups: List[(u32, u32)],
+) -> Result[(), ir.Invalid] {
+    let ni = list.len(b.insts)
+    let nb = list.len(b.blocks)
+    let mut deleted: List[bool] = ir.empty_list()
+    ir.fill(mut deleted, ni, false)
+    let mut insert_place: List[u32] = ir.empty_list()
+    ir.fill(mut insert_place, ni, check.NONE)
+    let mut extra_insts: List[List[ir.Inst]] = ir.empty_list()
+    for _ in 0u64 .. nb {
+        ir.push(mut extra_insts, ir.empty_list())
+    }
+    let mut elim_ranges: List[(u64, u64)] = ir.empty_list()
+    for p in 0u64 .. list.len(plans) {
+        let plan = view plans[p]
+        let tmp_hi: u64 = int.widen(plan.temp_base)
+        ir.push(mut elim_ranges, (tmp_hi + 1 - plan.words, tmp_hi))
+        let out_step: u32 = ir.narrow(list.len(b.steps))
+        ir.push(mut b.steps, ir.Field(plan.offset))
+        b.addresses[
+            int.widen(plan.out_addr)
+        ] = ir.AddressRow(
+            base: ir.ValueBase(ir.ValueId(id: out)),
+            steps: ir.Range(start: out_step, len: 1),
+        )
+        let tag_step: u32 = ir.narrow(list.len(b.steps))
+        ir.push(mut b.steps, ir.Field(plan.offset))
+        b.addresses[
+            int.widen(plan.tag_addr)
+        ] = ir.AddressRow(
+            base: ir.ValueBase(ir.ValueId(id: out)),
+            steps: ir.Range(start: tag_step, len: 1),
+        )
+        for i in 0u64 .. list.len(plan.err_reads) {
+            let (aid, field_off) = plan.err_reads[i]
+            let es: u32 = ir.narrow(list.len(b.steps))
+            ir.push(mut b.steps, ir.Field(field_off))
+            b.addresses[
+                int.widen(aid)
+            ] = ir.AddressRow(
+                base: ir.ValueBase(ir.ValueId(id: out)),
+                steps: ir.Range(start: es, len: 1),
+            )
+        }
+        deleted[plan.place_inst] = true
+        insert_place[plan.call_inst] = plan.out_addr
+        if plan.pre_tag_place != NO_INDEX {
+            deleted[plan.pre_tag_place] = true
+            deleted[plan.pre_tag_store] = true
+            ir.push(mut extra_insts[plan.ok_blk], b.insts[plan.pre_tag_place])
+            ir.push(mut extra_insts[plan.ok_blk], b.insts[plan.pre_tag_store])
+        }
+        for j in 0u64 .. list.len(plan.read_places) {
+            deleted[plan.read_places[j]] = true
+            deleted[plan.read_insts[j]] = true
+            deleted[plan.store_places[j]] = true
+            deleted[plan.store_insts[j]] = true
+        }
+    }
+    let mut new_insts: List[ir.Inst] = ir.empty_list()
+    let mut origins: List[ir.Origin] = ir.empty_list()
+    let generated = ir.origin(0, false, 0)
+    for t in 0u64 .. nb {
+        let start: u32 = ir.narrow(list.len(new_insts))
+        let blk = b.blocks[t]
+        for k in int.widen(blk.insts.start) .. ir.end(blk.insts) {
+            if insert_place[k] != check.NONE {
+                if !list.is_empty(b.origins) {
+                    ir.push(mut origins, generated)
+                }
+                ir.push(
+                    mut new_insts,
+                    ir.Place(address: ir.AddressId(id: insert_place[k]), fail: None),
+                )
+            }
+            if !deleted[k] {
+                if !list.is_empty(b.origins) {
+                    ir.push(mut origins, b.origins[k])
+                }
+                ir.push(mut new_insts, b.insts[k])
+            }
+        }
+        for e in 0u64 .. list.len(extra_insts[t]) {
+            if !list.is_empty(b.origins) {
+                ir.push(mut origins, generated)
+            }
+            ir.push(mut new_insts, extra_insts[t][e])
+        }
+        b.blocks[t]
+            .insts = ir.Range(start: start, len: ir.narrow(list.len(new_insts) - int.widen(start)))
+    }
+    b.origins = take origins
+    b.insts = take new_insts
+    let mut drop_param_blk: List[List[u64]] = ir.empty_list()
+    for _ in 0u64 .. nb {
+        ir.push(mut drop_param_blk, ir.empty_list())
+    }
+    let mut drop_edge_arg: List[List[u64]] = ir.empty_list()
+    for _ in 0u64 .. list.len(b.edges) {
+        ir.push(mut drop_edge_arg, ir.empty_list())
+    }
+    let _ = compact_body(mut b, elim_ranges, drop_param_blk, drop_edge_arg)
+    shift_slot_groups(mut slot_groups, elim_ranges)
+    ir.validate(b, ir.After)
 }
 
 fn plan_conflicts(
@@ -2011,6 +2968,7 @@ fn forward_pass(
     ir.fill(mut claimed_join, nb, false)
     let mut out_ranges: List[(u64, u64, u64)] = ir.empty_list()
     let mut plans: List[ForwardPlan] = ir.empty_list()
+    let mut tagged_candidates: List[(ForwardSite, TaggedPlan)] = ir.empty_list()
     let mut walk = ForwardWalk(
         state: ir.empty_list(),
         touched: ir.empty_list(),
@@ -2043,12 +3001,16 @@ fn forward_pass(
                 mut walk,
                 mut log,
             ) {
-                Ok(take plan) => plan,
-                Error(Some(why)) => {
+                DirectPlan(take plan) => plan,
+                TaggedForward(take tplan) => {
+                    ir.push(mut tagged_candidates, (site, take tplan))
+                    continue
+                }
+                NoPlan(Some(why)) => {
                     forward_choice(control, mut remarks, site, Missed(why))
                     continue
                 }
-                Error(None) => continue,
+                NoPlan(None) => continue,
             }
             let outcome = if is_isolated(control.isolate, site) {
                 note_forward(mut log, Some(Isolated), "isolated")
@@ -2079,6 +3041,49 @@ fn forward_pass(
         }
     }
     if list.len(plans) == 0 {
+        if !list.is_empty(tagged_candidates) {
+            let mut claimed_blk: List[bool] = ir.empty_list()
+            ir.fill(mut claimed_blk, nb, false)
+            let mut tagged_plans: List[TaggedPlan] = ir.empty_list()
+            let mut rev: List[(ForwardSite, TaggedPlan)] = ir.empty_list()
+            while let Some(take item) = ir.pop(mut tagged_candidates) {
+                ir.push(mut rev, take item)
+            }
+            while let Some((site, take tplan)) = ir.pop(mut rev) {
+                log.site = site
+                if log.trace {
+                    log.place = place_of(b, tplan.call_inst)
+                }
+                let outcome = if is_isolated(control.isolate, site) {
+                    note_forward(mut log, Some(Isolated), "isolated")
+                    Missed(Isolated)
+                } else if tagged_plan_conflicts(
+                    tplan,
+                    claimed_inst,
+                    claimed_slot,
+                    claimed_blk,
+                    out_ranges,
+                ) {
+                    note_forward(mut log, Some(Conflicting), "changed_during_pass")
+                    Missed(Conflicting)
+                } else {
+                    claim_tagged_plan(
+                        tplan,
+                        mut claimed_inst,
+                        mut claimed_slot,
+                        mut claimed_blk,
+                        mut out_ranges,
+                    )
+                    ir.push(mut tagged_plans, take tplan)
+                    Applied
+                }
+                forward_choice(control, mut remarks, site, outcome)
+            }
+            if !list.is_empty(tagged_plans) {
+                apply_tagged_plans(mut b, out, take tagged_plans, mut slot_groups)?
+                return Ok(true)
+            }
+        }
         if forward_snapshots(mut b, info, mut slot_groups) {
             ir.validate(b, ir.After)?
             return Ok(true)
