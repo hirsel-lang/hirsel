@@ -1500,6 +1500,230 @@ fn watched_wire_closes_on_revocation_at_write(
     watched_wire_closes(true, false, parent, c, r, t, n, trace_sink)
 }
 
+fn idle_watch_identity(
+    _g: WatchClose,
+    offered: Bytes,
+) -> Result[runner.BindAnswer[runner.WatchedCaller], runner.BindRefusal] {
+    let token = fixture.presented(offered)
+    if list.len(token) != 9u64 {
+        return Error(Rejected)
+    }
+    let expiry: u64 = list.word_le(token, 1u64)
+    let mut key: Bytes = list.new()
+    list.push(mut key, token[0u64])
+    Ok(Named(runner.WatchedCaller(
+        binding: runner.BoundCaller(
+            origin: None,
+            caller: subject_caller(token[0u64]),
+            expires_at_ms: if expiry == 0u64 {
+                None
+            } else {
+                Some(expiry)
+            },
+        ),
+        key: take key,
+    )))
+}
+
+type IdleWatch: send {
+    dialer: std.wsock.Dialer,
+    time: Clock,
+    random: Random,
+    keys: List[Bytes],
+    socket: std.wsock.Config,
+    key: u8,
+    expiry: u64,
+    row: Receiver[u64],
+    opened: Sender[()],
+    ended: Sender[(u8, u16, u64)],
+}
+
+fn idle_watch_client(take job: IdleWatch) waits {
+    let mut token: Bytes = list.new()
+    list.push(mut token, job.key)
+    std.codec.put_u64(mut token, job.expiry)
+    let (
+        take input,
+        take output,
+        take encoder,
+        _,
+        stream,
+        window,
+        _,
+    ) = result
+        .unwrap(wire_client.open_dial(
+        job.dialer,
+        job.time,
+        job.random,
+        job.keys,
+        Some(fixture.token(token)),
+        job.socket,
+    ))
+    let mut reader = take input
+    let mut writer = take output
+    let mut outgoing = take encoder
+    result.unwrap(channel.send(job.opened, ()))
+    if let Ok(row) = channel.receive(job.row) {
+        request_marker_credit(mut reader, mut writer, mut outgoing, job.time, window)
+        watch_close_call(mut writer, mut outgoing, job.time, stream, row)
+    }
+    let code: u16 = loop {
+        match wire_client.receive(mut reader, mut writer, mut outgoing, job.time, Never) {
+            Ok(_) => (),
+            Error(Protocol(code)) => break code,
+            Ok(..) | Error(..) => break 0u16,
+        }
+    }
+    let _ = channel.send(job.ended, (job.key, code, host.mono_ns(job.time)))
+}
+
+// Takes every timer step up to `until` and leaves both clocks there.
+fn idle_watch_steps(mut hand: ClockHand, until: u64) -> u64 waits {
+    let mut steps = 0u64
+    while let Some(due) = clock.idle(mut hand) {
+        if due > until {
+            break
+        }
+        steps += 1u64
+        clock.set_wall(mut hand, 1000u64 + due / 1000000u64)
+        clock.advance_to(mut hand, due)
+    }
+    clock.set_wall(mut hand, 1000u64 + until / 1000000u64)
+    clock.advance_to(mut hand, until)
+    let _ = clock.idle(mut hand)
+    steps
+}
+
+@test
+fn idle_watched_wires_sleep(
+    parent: Dir,
+    r: Random,
+    t: Tasks,
+    n: Net,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    let (time, take ticks) = provide.clock(0u64, 1000u64)
+    let mut hand = take ticks
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let dir = result.unwrap(host.mkdtemp(parent, mut name))
+    let (local, dialing) = result.unwrap(runner.local_listen())
+    let mut cfg = watch_settings(dir, time, r, t, n, trace_sink, None)
+    cfg.listen = take local
+    cfg.max_sessions = 5u64
+    cfg.session.socket.idle_ms = 3600000u64
+    cfg
+        .wire = Some(runner.watched_wire(
+        idle_watch_identity,
+        watch_close_live,
+        65536u64,
+        runner.DEFAULT_STEPS,
+    ))
+    let socket: std.wsock.Config = clone(cfg.session.socket)
+    let (running, halt, phases, _) = start_managed(t, take cfg, false)
+    loop {
+        match channel.receive(phases) {
+            Ok(Ready) => break,
+            Ok(Starting(_)) => (),
+            Ok(runner.Starting(..) | runner.Ready | runner.Draining | runner.Paused)
+                | Error(..) => return Error("idle watch fixture failed to open"),
+        }
+    }
+    let dialer = result.unwrap(conn.receive(dialing))
+    let entry_keys = result.unwrap(fixture.entry_keys(watch_close_place))
+    let sessions = 5u64
+    let (opened, opens): (Sender[()], Receiver[()]) = channel.new(sessions)
+    let (ended, ends): (Sender[(u8, u16, u64)], Receiver[(u8, u16, u64)]) = channel.new(sessions)
+    let expires_ms = 181000u64
+    let expires_ns = 180000000000u64
+    let mut writers: List[Sender[u64]] = list.new()
+    let mut clients: List[Task[()]] = list.new()
+    for i in 0u64 .. sessions {
+        let key: u8 = option.unwrap(int.try_narrow(40u64 + i))
+        let (write, row): (Sender[u64], Receiver[u64]) = channel.new(1u64)
+        if i < 2u64 {
+            list.push(mut writers, take write)
+        } else {
+            drop(take write)
+        }
+        list.push(
+            mut clients,
+            task.spawn(
+                t,
+                bytes 1048576u64,
+                IdleWatch(
+                    dialer: std.wsock.copy_dialer(dialer),
+                    time,
+                    random: r,
+                    keys: clone(entry_keys),
+                    socket: clone(socket),
+                    key,
+                    expiry: if i == 2u64 {
+                        expires_ms
+                    } else {
+                        0u64
+                    },
+                    row: take row,
+                    opened: channel.sender(opened),
+                    ended: channel.sender(ended),
+                ),
+                idle_watch_client,
+            ),
+        )
+    }
+    let _ = idle_watch_steps(mut hand, 60000000000u64)
+    for _ in 0u64 .. sessions {
+        if let Error(_) = channel.try_receive(opens) {
+            return Error("a watched session did not open")
+        }
+    }
+
+    let steps = idle_watch_steps(mut hand, 120000000000u64)
+    if steps > sessions {
+        return Error("\(sessions) idle watched sessions took \(steps) timer steps in a minute")
+    }
+
+    // The second withdrawal commits while the first is still being acted on.
+    result.unwrap(channel.send(writers[0u64], 343u64))
+    let _ = idle_watch_steps(mut hand, 120050000000u64)
+    result.unwrap(channel.send(writers[1u64], 344u64))
+    let _ = idle_watch_steps(mut hand, 120250000000u64)
+    for (key, asked) in [(43u8, 120000000000u64), (44u8, 120050000000u64)] {
+        let Ok((who, code, at)) = channel.try_receive(ends) else {
+            return Error("an idle session outlived its withdrawn permission")
+        }
+        if who != key || code != 4402u16 || at > asked + 200000000u64 {
+            return Error("session \(who) closed with \(code) at \(at)")
+        }
+    }
+
+    let _ = idle_watch_steps(mut hand, expires_ns - 1000000u64)
+    if let Ok((who, code, at)) = channel.try_receive(ends) {
+        return Error("session \(who) closed early with \(code) at \(at)")
+    }
+    let _ = idle_watch_steps(mut hand, expires_ns)
+    let Ok((who, code, at)) = channel.try_receive(ends) else {
+        return Error("an idle session outlived its credential")
+    }
+    if who != 42u8 || code != 4401u16 || at != expires_ns {
+        return Error("session \(who) expired with \(code) at \(at)")
+    }
+    let _ = idle_watch_steps(mut hand, expires_ns + 60000000000u64)
+    if let Ok((who, code, at)) = channel.try_receive(ends) {
+        return Error("session \(who) closed with \(code) at \(at) and kept its permission")
+    }
+
+    result.unwrap(channel.send(halt, ()))
+    let _ = idle_watch_steps(mut hand, expires_ns + 120000000000u64)
+    if let Ok(Ok(Stopped(None))) = task.join(take running) {} else {
+        return Error("idle watch fixture did not settle")
+    }
+    for take client in take clients {
+        result.unwrap(task.join(take client))
+    }
+    result.unwrap(std.dir.remove_all(parent, name))
+    Ok(())
+}
+
 fn canary_place(mut _reg: runner.Registry[(), ()]) -> Result[(), runner.RegisterError] {
     Ok(())
 }

@@ -674,7 +674,7 @@ fn dial_serve_grant(
         wire_total,
         option.unwrap(charge.channel(bytes[ServeInput], slots)),
         front,
-        0u64,
+        charged_task(WATCH_SWEEP_BYTES),
     )
 }
 
@@ -1454,6 +1454,88 @@ fn serve_place_until_end[G: send, H: shareable + inert + send, S: send, A: send]
     serve_place_loop(take seed, on_ready, start_serving, start_staging)
 }
 
+// Checks the listener's guarded sessions when the Head publishes a commit, at most once in
+// 100 ms. It asks one probe at a time, so no count of sessions can fill the probe inbox.
+// A Head that ends takes the reader with it: the last pass then closes what is left.
+fn run_watch_sweep(take head: WireHead, take rows: Sender[ServeInput], time: Clock) waits {
+    let made: Result[(core.Client[()], Inbox[()]), Capacity] = conn.new(1u64, bytes 0u64)
+    let (take watcher, take commits) = result.unwrap(take made)
+    let (answer, pages): (Sender[GuardPage], Receiver[GuardPage]) = channel.new(1u64)
+    // The listener answers once the Place has ordered it to serve. Before that the Head
+    // is starting, and takes nothing but wakes.
+    if let Error(_) = channel.send(rows, GuardedRows(0u64, channel.sender(answer))) {
+        return
+    }
+    if let Error(_) = channel.receive(pages) {
+        return
+    }
+    match take head {
+        LifecycleHead(to) => {
+            let _ = channel.send(to, WatchReleases(take watcher))
+        },
+        CrossHead(port) => {
+            let _ = conn.send(port.to_head, CrossWatchReleases(take watcher))
+        },
+        ReaderHead(_) => return,
+    }
+    let mut watching = true
+    while watching {
+        if let Error(_) = conn.receive(commits) {
+            watching = false
+        }
+        let next = std.clock.deadline_after_ms(host.mono_ns(time), 100u64)
+        let mut below = 18446744073709551615u64
+        while below != 0u64 {
+            if let Error(_) = channel.send(rows, GuardedRows(below, channel.sender(answer))) {
+                return
+            }
+            let Ok(take page) = channel.receive(pages) else {
+                return
+            }
+            below = page.below
+            for (id, guard) in page.guards {
+                let nudge = match std.stream_watch.verdict(guard, time) {
+                    Live => continue,
+                    Revoked => Revoke,
+                    Unanswered => Expire,
+                }
+                if let Error(_) = channel.send(rows, RowNudge(id, nudge)) {
+                    return
+                }
+            }
+        }
+        if watching {
+            host.sleep_until(time, next)
+        }
+    }
+}
+
+fn start_watch_sweep[G: send](
+    transport: ServeTransport,
+    head: WireHead,
+    wire: Option[BindGrant[G]],
+) -> Option[Task[()]] {
+    let watched = match head {
+        LifecycleHead(_) => match view wire {
+            Some(grant) => option.is_some(grant.probes),
+            None => false,
+        },
+        CrossHead(port) => option.is_some(port.watch_bridge),
+        ReaderHead(_) => false,
+    }
+    if !watched {
+        return None
+    }
+    Some(task.spawn(
+        transport.tasks,
+        bytes WATCH_SWEEP_BYTES,
+        copy_wire_head(head),
+        channel.sender(transport.to),
+        transport.clock,
+        run_watch_sweep,
+    ))
+}
+
 fn serve_wire_rows[G: send](
     random: Random,
     take room_ports: Option[RoomLink],
@@ -1531,7 +1613,8 @@ fn serve_wire_rows[G: send](
         )
         row.service = Some(box.new(take context))
     }
-    serve_rows_cross(
+    let sweep = start_watch_sweep(transport, head, wire)
+    let served = serve_rows_cross(
         take transport,
         Some(take serve_drain),
         wire_ops(),
@@ -1546,6 +1629,10 @@ fn serve_wire_rows[G: send](
         false,
         take cross_state,
     )
+    if let Some(take sweeping) = take sweep {
+        let _ = task.cancel_join(take sweeping)
+    }
+    take served
 }
 
 type DialServe[G: send, H: shareable + inert + send]: send {
