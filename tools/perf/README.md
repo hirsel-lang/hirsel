@@ -41,8 +41,9 @@ cd "$INSTALL"
 bin/hirsel-perf '--hirsel-exec=exec.policy git,systemctl,ssh,boat,tar,compiler-cycle,toolchain,elf-census,store-stage,rustc,make,pick-box' mine
 ```
 
-The `pick-box` profile runs `/workspace/code/hirsel-briefs/tools/pick-box` with
-`--drain-reserve BOX MINUTES OWNER` or `--release BOX`. Its image is `/usr/bin/bash`.
+The `pick-box` profile runs `tools/pick-box` with `--drain-reserve BOX MINUTES OWNER`
+or `--release BOX`. Its image is `/usr/bin/bash`, and its `data` directory is the
+`/path/to/briefs` of the build.
 
 The command admits the canonical portfolio from `tools/perf/mine/portfolio.hdata`,
 stages portable workloads, dispatches measurements to the unreserved boxes in
