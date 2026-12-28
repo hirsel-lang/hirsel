@@ -551,6 +551,12 @@ move.
   reads. A source outside the host's sealed values (`env:`, `file:`, `dotenv:`) belongs to the
   App's home host, so such a release is refused with `SourcesMissing`. When the host cannot open
   one of the sealed values, `SecretsMissing` lists every sealed name that the release reads.
+- **Another Hirsel version.** A record counts only for hosts of the Hirsel version that admitted
+  the release. Another version may read other rights out of the same recipe, and only the host
+  that has the release installed can compare the two and leave the approval as it was. The
+  installed release keeps the version of its record. Deploying the same source to a Fleet host
+  whose version is another one is therefore not unchanged: it admits the release again and
+  writes a new record.
 - **An App that was here before.** A stopped group of an earlier stay is replaced with the
   record's settings and release. Its old assignment ends in the same transaction, and only a
   move of a later generation seats the App again. A group that runs is refused with `RunsHere`.
