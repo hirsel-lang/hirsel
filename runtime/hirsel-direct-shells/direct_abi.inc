@@ -143,8 +143,6 @@ type ScopeLists {
 }
 
 type NetDenials {
-    not_public: u64,
-    own_address: u64,
     missing_rule: u64,
     has_last: u64,
     direction: u64,
@@ -195,6 +193,7 @@ type LiveConfig {
     redactors: u64,
     handle_index: u64,
     net_denials: NetDenials,
+    reserved_net: Inline[u64, 2],
     launcher_rights: u64,
     launch: u64,
     reactor_report: Inline[u64, 7],

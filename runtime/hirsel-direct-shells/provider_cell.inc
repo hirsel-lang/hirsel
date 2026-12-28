@@ -19,7 +19,7 @@
 //   TerminalPort (kind 8/9): 96 bytes  (Cell + window)
 //   ExecPort     (kind 7):   112 bytes (Cell + SlotTable)
 //   DirPort      (kind 5):   120 bytes (Cell + SlotTable + dir_rights)
-//   NetPort      (kind 6):   184 bytes (Cell + SlotTable + inline 72-byte NetDenials)
+//   NetPort      (kind 6):   168 bytes (Cell + SlotTable + inline 56-byte NetDenials)
 struct SlotTable {
     slots: u64,
     occupied_bytes: u64,
@@ -64,5 +64,5 @@ struct DirPort {
 struct NetPort {
     base: Cell,
     table: SlotTable,
-    denials: Inline[u64, 9],
+    denials: Inline[u64, 7],
 }

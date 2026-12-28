@@ -380,8 +380,9 @@ void replay_checks(void) {
     HirselCoreProcessConfig custom = {.root_limit=65536,.grants=&clock,.grants_len=1,.provider=&fixture};
     assert(!hirsel_core_run(&custom,wrap_entry));
     HirselCoreEntryRequirement grants[] = {{2,0},{3,0},{0,0},{1,0},{9,0}};
+    HirselCoreCidr excluded = {.bits=8,.lo=0x0a000000};
     HirselCoreNetRule rules[] = {
-        {.ip={.kind=HIRSEL_CORE_NET_CONNECT,.family=HIRSEL_CORE_NET_V6,.reach=HIRSEL_CORE_NET_REACH_PUBLIC,.first=443,.last=443}},
+        {.ip={.kind=HIRSEL_CORE_NET_CONNECT,.family=HIRSEL_CORE_NET_V6,.exclusions=&excluded,.count=1,.first=443,.last=443}},
         {.ip={.kind=HIRSEL_CORE_NET_LISTEN,.family=HIRSEL_CORE_NET_V6,.lo=1,.bits=128,.last=65535}},
         {.ip={.kind=HIRSEL_CORE_NET_LISTEN,.lo=0x7f000001,.bits=32,.last=65535}},
         {.ip={.kind=HIRSEL_CORE_NET_CONNECT,.lo=0x7f000001,.bits=32,.first=1,.last=65535}},
@@ -423,6 +424,9 @@ void replay_checks(void) {
     os->cores = 2;
     assert(REPLAY() == 2 && runs == 2);
     os->cores = 0;
+    excluded.bits++;
+    assert(REPLAY() == 2 && runs == 2);
+    excluded.bits--;
     rules[0].ip.last++;
     assert(REPLAY() == 2 && runs == 2);
     rules[0].ip.last--;

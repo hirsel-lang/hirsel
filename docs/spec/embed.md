@@ -744,7 +744,7 @@ embedded program sees exactly what a standalone program started without activati
 | `Exec` (spawn, wait, signal) | refused at build by reach and at start by grant: "iOS apps cannot create processes". An iOS app has no `posix_spawn` or `fork` that App Review admits. | [exec](exec.md) |
 | Inherited listeners (`LISTEN_FDS`, socket activation, raw TCP adoption) | none inherited. The host can supply directory handles through EMB-3 | [launch](launch.md) |
 | Unix-domain sockets (NET-12 to NET-14) | refused at build by reach and at start by grant: "Unix socket naming needs `pthread_fchdir_np`, which iOS does not offer". The macOS provider's directory-relative naming has no public iOS equivalent. | [net](net.md#unix-domain-sockets) |
-| NET-18 public-only connect | provided. Before every public-only connect, the provider takes a fresh `getifaddrs` snapshot (after the connect is requested and before it is issued) and classifies the destination against it. There is no change source on iOS, so there is no cached table. | [net](net.md#net-18-public-only-connects) |
+| NET-18 destination exclusions | Connect and UdpSend rules check excluded CIDRs before issue. | [net](net.md#net-18-destination-filters-and-address-classes) |
 | `Dir` grants | provided by the macOS kernel path (EMB-2), with the embedded grant sources of EMB-3 | [launch](launch.md#launcher-resolved-directories) |
 | `Trust.System` | provided by Apple's platform verifier (below). `Trust.Roots(pem)` is provided as on every target. | [tls](tls.md) |
 | Launch digest | the embedder's value (EMB-3), else `Unavailable`. Never `_NSGetExecutablePath` or `proc_pidinfo`. | [launch](launch.md) |

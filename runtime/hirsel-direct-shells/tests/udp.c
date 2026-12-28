@@ -163,12 +163,14 @@ static void exercise(Word ctx, Body body) {
     assert(!task.status && task.task);
     Word rows[2][15] = {{0, 2, 0, 10, 0, 0, 1, [11]=32, 4000, 4000},
                         {0, 3, 0, 10, 0, 0, 2, [11]=32, 4000, 4000}};
+    Buffer empty_exclusions = {0};
+    rows[0][14] = rows[1][14] = (Word)&empty_exclusions;
     Buffer rules = {rows, 2, 2};
     Word child = ok(hirsel_core_host_io(ctx, 24, net, &rules, 0, 0));
     assert(hirsel_core_host_udp_bind(ctx, child, 0, 0, 0x0a000002, 4000, opts, 0).error == 1);
-    Word denials[9];
+    Word denials[7];
     assert(!ok(hirsel_core_host_io(ctx, 241, net, denials, 0, 0)));
-    assert(!memcmp(denials, (Word[9]){0,0,1,1,2,0,0,0x0a000002,4000}, sizeof denials));
+    assert(!memcmp(denials, (Word[7]){1,1,2,0,0,0x0a000002,4000}, sizeof denials));
     Address a = hirsel_core_host_udp_bind(ctx, child, 0, 0, 0x0a000001, 4000, opts, 0);
     assert(!a.status && !a.error && a.value && a.value != 81 && a.lo == 0x0a000001 && a.port == 4000);
     char bytes[4] = "!";
@@ -201,7 +203,7 @@ static void exercise(Word ctx, Body body) {
     assert(buf.len == 1 && packets.len == 1 && !bytes[1] && !records[8]);
     // The filtered inbound packet is not a second refused send.
     assert(!ok(hirsel_core_host_io(ctx, 241, child, denials, 0, 0)));
-    assert(!memcmp(denials, (Word[9]){0,0,2,1,3,0,0,0x0a000003,4000}, sizeof denials));
+    assert(!memcmp(denials, (Word[7]){2,1,3,0,0,0x0a000003,4000}, sizeof denials));
     Outcome dropped = hirsel_core_host_udp_recv(ctx, a.value, &buf, &packets, 0, 0, 0, 0);
     assert(!dropped.status && dropped.error == 5 && buf.len == 1 && packets.len == 1 && !bytes[1] && !records[8]);
     Outcome expired = hirsel_core_host_udp_recv(ctx, a.value, &buf, &packets, 1, clock_hand, 20, 0);
@@ -475,6 +477,8 @@ static uint8_t restricted(Word ctx, Word cfg, Word out) {
     assert(!a.status && !a.error && a.port && !b.status && !b.error && b.port && a.port != b.port);
     Word rows[2][15] = {{0, 2, 0, 127, 0, 0, 1, [11]=32, a.port, a.port},
                         {0, 2, 0, 127, 0, 0, 1, [11]=32, b.port, b.port}};
+    Buffer empty_exclusions = {0};
+    rows[0][14] = rows[1][14] = (Word)&empty_exclusions;
     Buffer rules = {rows, 2, 2};
     Word child = ok(hirsel_core_host_io(ctx, 24, 2, &rules, 0, 0));
     Address exhausted = dynamic_bind(ctx, child);

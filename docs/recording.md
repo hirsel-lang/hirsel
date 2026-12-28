@@ -1914,8 +1914,10 @@ prefix through the launch arguments to find and verify the pin.
   ([maps](spec/semantics.md#sem-5-maps), [the replay point](spec/capabilities.md#cap-8-the-replay-point)),
   so a replay supplies nothing for it and compares nothing with it.
 - The header has no mode byte. Its grant snapshot stores the run's root Net rules in order
-  and with duplicates; each address rule occupies 23 bytes, preceded by the byte 9 when
-  its reach is `Public` ([public-only connects](spec/net.md#net-18-public-only-connects)).
+  and with duplicates. The 23 bytes of each address rule are followed by its one-byte
+  exclusion count and that many 24-byte CIDR rows (family, length, six zero bytes,
+  high and low 64-bit words). Replay checks the entire list, including its order
+  ([destination filters](spec/net.md#net-18-destination-filters-and-address-classes)).
   A run without a root Net writes no `Net` kind byte, so a count of 0 after that byte is
   `Corrupt`. An isolated launch (prepare, install or a Store operation) grants a Net with no
   rule; a recording refuses that launch before it opens the tape.

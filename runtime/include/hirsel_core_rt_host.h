@@ -229,7 +229,10 @@ enum {
     HIRSEL_CORE_NET_TLS_CLIENT = 8
 };
 enum { HIRSEL_CORE_NET_V4 = 0, HIRSEL_CORE_NET_V6 = 1 };
-enum { HIRSEL_CORE_NET_REACH_ANY = 0, HIRSEL_CORE_NET_REACH_PUBLIC = 1 };
+typedef struct {
+    uint8_t family, bits, _reserved[6];
+    uint64_t hi, lo;
+} HirselCoreCidr;
 enum {
     HIRSEL_CORE_NET_UNIX_CONNECT = 0,
     HIRSEL_CORE_NET_UNIX_LISTEN = 1,
@@ -240,9 +243,12 @@ enum { HIRSEL_CORE_NET_TLS_SYSTEM = 0, HIRSEL_CORE_NET_TLS_ROOTS = 1 };
 typedef struct {
     uint8_t kind, family, _reserved0[6];
     uint64_t hi, lo;
-    uint8_t bits, reach;
+    uint8_t bits, _reserved;
     uint16_t first, last;
-    uint8_t _reserved1[58];
+    uint16_t _reserved1;
+    const HirselCoreCidr *exclusions;
+    size_t count;
+    uint8_t _reserved2[40];
 } HirselCoreNetIpRule;
 typedef struct {
     uint8_t kind, direction, _reserved0[6];
@@ -282,7 +288,7 @@ _Static_assert(sizeof(HirselCoreNetResolveRule) == 88, "HirselCoreNetResolveRule
 _Static_assert(offsetof(HirselCoreNetIpRule, hi) == 8, "HirselCoreNetIpRule.hi");
 _Static_assert(offsetof(HirselCoreNetIpRule, lo) == 16, "HirselCoreNetIpRule.lo");
 _Static_assert(offsetof(HirselCoreNetIpRule, bits) == 24, "HirselCoreNetIpRule.bits");
-_Static_assert(offsetof(HirselCoreNetIpRule, reach) == 25, "HirselCoreNetIpRule.reach");
+_Static_assert(offsetof(HirselCoreNetIpRule, exclusions) == 32 && sizeof(HirselCoreCidr) == 24, "Net exclusions");
 _Static_assert(offsetof(HirselCoreNetIpRule, first) == 26, "HirselCoreNetIpRule.first");
 _Static_assert(offsetof(HirselCoreNetIpRule, last) == 28, "HirselCoreNetIpRule.last");
 _Static_assert(offsetof(HirselCoreNetUnixRule, direction) == 1, "HirselCoreNetUnixRule.direction");

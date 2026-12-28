@@ -301,6 +301,8 @@ static void refusals(Word ctx) {
     args[8] = 1;
     refuse(ctx, 2, args, 0, 13);
     Word rules[30] = {[1]=1, [3]=127, [6]=1, [11]=32, [12]=1, [13]=65535, [15]=5};
+    Buffer empty_exclusions = {0};
+    rules[14] = (Word)&empty_exclusions;
     Buffer scope = {rules, 2, 2};
     Word child = ok(hirsel_core_host_io(ctx, 24, 2, &scope, 0, 0));
     args[8] = 0;
@@ -460,6 +462,8 @@ static uint8_t adopted(Word ctx, Word cfg, Word out) {
 
     Word other = inherited == 65535 ? 65534 : inherited + 1;
     Word rules[30] = {[1]=1, [3]=127, [6]=1, [11]=32, [12]=other, [13]=other, [15]=5};
+    Buffer empty_exclusions = {0};
+    rules[14] = (Word)&empty_exclusions;
     Buffer scope = {rules, 2, 2};
     Word child = ok(hirsel_core_host_io(ctx, 24, 2, &scope, 0, 0));
     Word args[10] = {0, 0, loopback, other, 128, 1};

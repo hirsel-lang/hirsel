@@ -22,9 +22,8 @@ counts each successful opaque secret send once, including sends with base64 runs
 or JSON string insertions. It never reads the secret bytes. Virtual
 TLS supplies no trust authority for entry-granted secrets.
 
-`local_as` names addresses as the simulated host's own: the server answers
-a public-only `Connect` to one of them `Denied`
-([public-only connects](../../../../docs/spec/net.md#net-18-public-only-connects)).
+Use [CIDR exclusions](../../../../docs/spec/net.md#net-18-destination-filters-and-address-classes)
+on the served Net to deny specific destinations before a call reaches the simulator.
 
 `answer_name` answers one served Resolve or Handshake using the same
 scripts as `serve`. It replies Denied to other operations.

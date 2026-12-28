@@ -429,7 +429,7 @@ Outcome: failure, primary cause `Fail("assert")` at 2:3.
   | Ed25519 verification, P-256 and P-384 verification with fixed-width or DER signatures, RSA PKCS#1 v1.5 and RSA-PSS verification with SHA-256 | Admitted. |
   | Argon2id | Admitted. |
   | Map hashing and placement | Admitted. Reachable Map hashing sets `mapKey` and uses the key delivered through the [compute ABI](sdk.md#compute-call-abi-v2). |
-  | `net.class` | Admitted. |
+  | `net.class`, address predicates and CIDR helpers | Admitted. |
   | ML-DSA-65 verification | Refused at compile time. |
   | `std.data.decode` | Refused at compile time when an export reaches `RtOp::DataDecode`. The freestanding runtime has no witness decoder. |
 - **SHA-1 blocks.** `sha1.blocks(mut h, b)` applies RFC 3174 compression to the

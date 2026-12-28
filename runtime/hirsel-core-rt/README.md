@@ -108,8 +108,8 @@ signature. Checked [closure admission](../../compiler/hirsel-code-admission/publ
 prepared indexes and target compilation remain separate from this check.
 
 [Network rules](bare/network.hirsel) select direction, family, CIDR and
-inclusive ports. Public-only Connect checks address class and takes a fresh
-host interface snapshot before dialing. UDP validates the complete batch
+inclusive ports. Connect and UdpSend check CIDR exclusions on the resolved
+address before issue. UDP validates the complete batch
 before sending. Linux Unix sockets use a pinned root and an exact relative
 path. Unmatched endpoints, unsupported options and deadlines are refused.
 

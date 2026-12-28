@@ -130,8 +130,8 @@ device), followed by the runtime qualification that the simulator cannot give:
   observed one frame past the bound.
 - **Faults.** The host survives a guard fault (EMB-3), and debugger attachment does not
   break stack growth.
-- **The floor and interfaces.** The floor's `O_RESOLVE_BENEATH` holds, and NET-18 works
-  against the device's interfaces.
+- **The floor and Net grants.** The floor's `O_RESOLVE_BENEATH` holds, and excluded
+  destinations (NET-18) are refused before any packet reaches a device interface.
 - **Clocks.** A deadline spans a suspension: the test records whether the clock counts
   suspended time (continuous) or only uptime.
 - **Memory.** The virtual reservation that `n_place` takes is recorded, with the resident

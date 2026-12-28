@@ -471,7 +471,7 @@ or an attacker sent.
 ### NET-6: Network rules
 
 ```hirsel core
-pub type Rule = Rule(dir: NetDirection, prefix: Ip, bits: u8, ports: (u16, u16), reach: Reach) | Tls(names: String, ports: (u16, u16), trust: TlsPin) | Resolve(names: String) | Unix(dir: UnixDirection, root: String, path: String) | TlsClient(names: String, ports: (u16, u16), roots: Bytes) | SocketCeiling(max_recv_bytes: u32, max_send_bytes: u32, max_busy_poll_us: u32, allow_tcp_tuning: bool, allow_sw_stamps: bool, allow_hw_stamps: bool, allowed_dscp: u64, allow_tls_tunnel: bool)
+pub type Rule = Rule(dir: NetDirection, prefix: Ip, bits: u8, ports: (u16, u16), except: List[(Ip, u8)]) | Tls(names: String, ports: (u16, u16), trust: TlsPin) | Resolve(names: String) | Unix(dir: UnixDirection, root: String, path: String) | TlsClient(names: String, ports: (u16, u16), roots: Bytes) | SocketCeiling(max_recv_bytes: u32, max_send_bytes: u32, max_busy_poll_us: u32, allow_tcp_tuning: bool, allow_sw_stamps: bool, allow_hw_stamps: bool, allowed_dscp: u64, allow_tls_tunnel: bool)
 ```
 
 `net.narrow(n: Net, rules: List[Rule]) -> Result[Net, RuleError]` limits `n` to the
@@ -497,8 +497,8 @@ host's [`host.net.udp_dscp`](../operator-settings.md#host-net-udp-dscp) (default
 alone) intersected with its ceiling's set, so narrowing never adds a code the host or a
 parent withheld. A mark confers no scheduling rights and no service guarantee; local queue
 policy (`SO_PRIORITY`) stays with the operator. Address rules have `dir: NetDirection`,
-`prefix: Ip`, `bits: u8`, `ports: (u16, u16)`, where
-`NetDirection = Connect | Listen`. A `Tls` rule has name patterns, ports and a pinned trust
+`prefix: Ip`, `bits: u8`, `ports: (u16, u16)` and `except: List[(Ip, u8)]`, where
+`NetDirection = Connect | Listen | UdpBind | UdpSend`. A `Tls` rule has name patterns, ports and a pinned trust
 instead ([TLS-3](tls.md#tls-3-authority)), and a `Resolve` rule has name patterns alone
 (NET-11). In Hirsel, use
 `Tls(names: String, ports: (u16, u16), trust: TlsPin)` with `SystemPin` or
@@ -519,10 +519,13 @@ A run grants Net with an explicit rule list:
 hirsel run app --grant 'Net=Connect 127.0.0.0/8 1-65535;Listen 127.0.0.1/32 8000-9000'
 ```
 
-The syntax is `--grant 'Net=<dir> <prefix>/<len> <lo>-<hi>[ public][;<rule>]'`, where
-`dir` is `Connect` or `Listen` and the prefix is an IPv4 or IPv6 literal. The trailing
-word `public` gives a `Connect` rule the `Public` reach (NET-18); on any other rule it is
-`Invalid`. A `Tls` rule is
+An address grant has the form
+`--grant 'Net=<dir> <prefix>/<len> <lo>-<hi>[ except <cidrs>][;<rule>...]'`.
+Only `Connect` and `UdpSend` can exclude addresses. Write the exclusions as
+comma-separated CIDRs without spaces. `non-global` expands to `net.non_public()`
+(NET-18). For example, `Connect 0.0.0.0/0 443-443 except 10.0.0.0/8,169.254.0.0/16`
+permits port 443 outside those two IPv4 blocks. An absent clause means `except: []`.
+A `Tls` rule is
 written `Tls <pattern>[,<pattern>] <lo>-<hi> <trust>`, and a `Resolve` rule
 `Resolve <pattern>[,<pattern>]`. Its trust is `System` or
 `Roots=sha256:<hex>`. An example:
@@ -530,26 +533,38 @@ written `Tls <pattern>[,<pattern>] <lo>-<hi> <trust>`, and a `Resolve` rule
 `--grant Net` is refused with the required syntax. Full authority is explicit,
 for example `Connect 0.0.0.0/0 0-65535`; it is never implicit.
 
-A rule permits its direction, prefix and inclusive port interval only. A `Connect` rule
-with the `public` reach permits only public addresses within them (NET-18). A wildcard
-listen requires a `/0` rule of the same family. For every address direction, a rule that
-names the unspecified address must spell the wildcard as `0.0.0.0/0` or `::/0`.
-A bind rule must include a nonzero port. A prefix wholly within unscoped link-local
-IPv6, and a UDP send rule for the IPv4 limited broadcast alone, are invalid.
+Each rule permits its direction, address prefix and inclusive port interval, minus
+its exclusions. The grant permits the union of its rules. A second rule can therefore
+grant an exception. Narrowing requires a matching rule on **both** sides, including
+each side's exclusions and requirements for explicit prefixes. This applies again
+at every level. An empty intersection grants nothing.
+
+A rule can list at most 128 excluded prefixes after expansion. `non-global` uses 120
+of them, which leaves eight for the operator. Each must have a valid
+length for its family, zero host bits and canonical address family. An empty text clause,
+a list on a bind rule, or a union that removes every usable destination is invalid.
+IPv4 exclusions also match the embedded endpoints specified by NET-18. IPv6 exclusions
+match the IPv6 address itself. No class filter applies by default.
+
+Wildcard binds require a `/0` rule of the same family. A rule whose network address
+is unspecified must use `0.0.0.0/0` or `::/0`. Bind rules must include a nonzero port.
+An unscoped link-local IPv6 address requires a prefix inside `fe80::/10` at each
+layer. The provider passes the unscoped address to the kernel and returns its error
+if the route needs an interface. A UDP send to `255.255.255.255` similarly requires
+a prefix inside `255.0.0.0/8` at each layer (NET-16). A served Net that has not been
+narrowed permits both kinds of destination, and its program answers them.
 Listen port 0 requests a free port in the union of matching rules. If that union covers
 `1-65535`, the kernel selects the port. Otherwise the runtime tries granted nonzero
 ports in randomized order until a bind succeeds. Exhausting occupied ports returns
-`InUse`. The bound endpoint contains the selected port (SPEC-RULE-1128). IPv4-mapped IPv6 and
-unscoped `fe80::/10` are denied.
-The unspecified address is denied as a connect target. Accepted peers inherit
+`InUse`. The bound endpoint contains the selected port (SPEC-RULE-1128). IPv4-mapped IPv6
+addresses are refused. Unspecified addresses cannot be connect or UDP send targets.
+Accepted peers inherit
 the listener's authority; there is no peer rule check. Handles cannot become Net
 values or widen authority.
 
 `net.permits_connect(n: Net, a: Addr) -> bool noalloc` checks whether a Connect
-rule of the live grant permits the numeric address and port, including the static
-`Public` address class. It returns false when no such rule matches. It does no
-I/O, records no tape event, and leaves denial counters unchanged. A subsequent
-connect still checks the host's own addresses and attempts the connection.
+rule of the live grant permits the numeric address and port, after applying all exclusions.
+It performs no I/O, records no tape event and leaves denial counters unchanged.
 
 A native launch may supply one inherited TCP listener at descriptor 3 using
 `LISTEN_PID` and `LISTEN_FDS`. The runtime uses activation metadata addressed
@@ -641,142 +656,44 @@ Its issue passes the replay point with `n`'s ordinal, `name`, the spare capacity
 ([CAP-8](capabilities.md#cap-8-the-replay-point)). A replay supplies the recorded addresses
 and makes no query ([recording](../recording.md#what-a-recording-holds)).
 
-### NET-18: Public-only connects
+### NET-18: Destination filters and address classes
 
-Any `RTM_NEWADDR` or `RTM_DELADDR`, an `ENOBUFS` or a message that does not
-parse takes a new `getifaddrs` snapshot, so the table is never patched from an
-`ifa_msghdr`.
+Use `except: net.non_public()` for a fetcher that accepts untrusted URLs. The list
+contains the 120 CIDRs covering the non-public ranges below. The IPv4 entries also
+apply inside transition addresses. Operators can add their own exclusions.
 
-On iOS there is no address-change source, so the
-provider takes a fresh `getifaddrs` snapshot for every public-only connect, after the
-connect is requested and before it is issued, and classifies against that snapshot
-([EMB-7](embed.md#emb-7-capabilities-on-ios)).
+```sh
+hirsel run fetcher --grant 'Net=Resolve *;Connect 0.0.0.0/0 443-443 except non-global,192.31.196.1/32;Connect ::/0 443-443 except non-global,192.31.196.1/32;Tls * 443-443 System'
+```
 
-A `Connect` rule may carry the reach `Public`. That rule then covers only an address that
-the address-class table below calls public, so a program granted
-`Connect 0.0.0.0/0 443-443 public` can reach any web server on the internet. It cannot
-reach the host's loopback, a private network, link-local addresses (including the cloud
-metadata service at `169.254.169.254`), or the host's own addresses. This is a filter on
-the grant, not authentication. It says where a socket may go and nothing about who opens it. See NET-6 for `Rule`.
+The host's own public addresses are **not refused automatically**. List each one
+as a `/32` or `/128` on every applicable rule, as in the example, and update the
+grant when addresses change. Do the same for platform endpoints in public space
+and local translation prefixes. A separate rule such as `Connect 10.0.0.5/32 5432-5432`
+can allow one private database without opening other destinations.
+
+Every connect and UDP datagram checks the actual numeric destination before issue,
+including on a served or simulated Net and during replay. Resolution grants permission
+to ask about a name. The answer grants no permission to connect. Each new address
+after a redirect or DNS change must pass the same check. A bare `*` in `Resolve`
+or `Tls` covers all names including IP literals. A served root permits every name and
+any pin. Launch grants use `System` or `Roots` trust. Secrets have their own
+[`tls_send` patterns](tls.md#tls-5-secrets). An explicit `*` there covers every
+server name. A `Tls *` grant alone gives no authority to send a secret.
 
 ```hirsel core
-pub type Reach = Any | Public
 pub type AddressClass: codec = Public | Unspecified | ThisNetwork | Private | SharedCgnat | Loopback | LinkLocal | Protocol | Documentation | Relay6to4 | Benchmarking | Multicast | Reserved | Broadcast | UniqueLocal | Nat64Local | NotGlobal6
 pub fn class(ip: Ip) -> AddressClass
 pub type NetRuleMiss { direction: NetDirection, address: Addr }
-pub type NetDenials { not_public: u64, own_address: u64, missing_rule: u64, last_missing: Option[NetRuleMiss] }
+pub type NetDenials { missing_rule: u64, last_missing: Option[NetRuleMiss] }
 pub fn denials(n: Net) -> NetDenials
 ```
 
-**The grant.** In a grant, `public` is an optional last word of an address rule:
-`Connect <prefix>/<len> <lo>-<hi> public`. Without it the rule's reach is `Any`, which is
-what every rule means. `Public` is valid only on `Connect`. On `Listen`, `UdpBind`
-or `UdpSend`, `net.narrow` returns `Invalid` and `hirsel run` refuses the grant with the
-rule syntax. Listening binds a local address, which has no peer to classify. A `UdpSend`
-reach would also have to filter every datagram of a batch, and an opened socket's
-ingress (NET-15) for the host's own addresses. That is a design of its own: it is not
-specified here. A `Public` rule whose prefix
-covers no public address, for example `Connect 10.0.0.0/8 5432-5432 public`, is
-`Invalid`. That is computed exactly over the table's intervals, so an operator's typo
-cannot leave a rule that silently reaches nothing. Every constructor of `Rule` names
-`reach`, with no default.
-
-A fetcher that reaches arbitrary public hosts also needs to resolve and verify arbitrary
-names. So a name pattern may be a bare `*`, which covers every name, in `Resolve` and
-`Tls` rules ([TLS-3](tls.md#tls-3-authority), NET-11). `*` intersected with any pattern
-gives that pattern. `*` covers IP literals as well as DNS names, and may stand in a list
-beside other patterns, which then add nothing. A served Net's root ([Provide](core.md#provide)) holds `Resolve *`
-and a `Tls *` rule whose trust is any pin; a grant may carry `Resolve *` and `Tls *` with a
-`System` or `Roots` trust, but never that root's trust. A whole public-web grant is:
-
-```sh
-hirsel run fetcher --grant 'Net=Resolve *;Connect 0.0.0.0/0 80-80 public;Connect 0.0.0.0/0 443-443 public;Connect 2000::/3 80-80 public;Connect 2000::/3 443-443 public;Tls * 443-443 System'
-```
-
-An IPv6 public rule's prefix may be `::/0`, which also covers the IPv4-embedding forms
-(below), or `2000::/3`, which leaves out NAT64. A `Secret` still reaches only the names
-in its own `tls_send` patterns ([TLS-5](tls.md#tls-5-secrets)). An explicitly written bare
-`*` is accepted there and covers every server name. `Tls *` widens where a handshake may
-go, not where a secret may go. `Resolve *` lets a program ask the host's resolver for any name, internal
-ones included, and read the addresses; a `public` rule still refuses to connect to them.
-
-**Composition with allow-lists.** A connect is permitted when some `Connect` rule covers
-its address and port. A `Public` rule also needs the address to be public, and an `Any`
-rule does not. An `Any` rule is therefore the explicit exception, and grants compose by
-union:
-
-```sh
---grant 'Net=Connect 0.0.0.0/0 443-443 public;Connect 10.0.0.5/32 5432-5432'
-```
-
-reaches any public HTTPS server and one private database, and nothing else private.
-`net.narrow` intersects prefixes and ports as before. The intersection's reach is `Public`
-when either side is `Public`, and an intersection that covers no public address is
-dropped. So no narrowing loses the filter, and a child of a public-only `Net` stays
-public-only ([CAP-7](capabilities.md#cap-7-attenuation)).
-
-**Enforcement.** The check is made on the address `host.connect` is given, which is the
-address the kernel connects to. Hirsel has no connect-by-name: a name becomes addresses
-only through `host.resolve` (NET-11), and a resolved address grants nothing. So the check
-is on the resolved IP, never on a host name, and DNS rebinding cannot pass it. A
-rebinding resolver can only change which addresses the next resolve returns, and each of
-those is checked when it is connected. Nothing is resolved again between the check and the
-kernel's connect. The system resolver's own queries to its nameservers are the operator's
-configuration and are not program connects (NET-11).
-
-The check has two parts, kept apart because they depend on different things.
-
-1. **Address class.** A pure function of the address: `net.class(ip)` must be `Public`.
-   It runs in the same preflight as the rule match (`net.class` in
-   `core/core/net.hirsel`). That is before issue, with no
-   host effect and no replay point passed. NET-6's own refusals come first: an
-   IPv4-mapped IPv6 address, an unscoped `fe80::/10` and the unspecified address are
-   already `Denied` by every rule, whatever its reach. A replay makes the same check from
-   the same rules and gets the same answer. A served `Net` (`provide.net`) is checked by
-   the same preflight in the caller before the call is queued. So a program in a
-   `std.sim.net` world whose `Net` was narrowed by a `Public` rule is refused exactly as
-   on the host, and the sim server never sees the call.
-2. **The host's own addresses.** A connect that only `Public` rules cover is also denied
-   when its address is assigned to the host, because a service bound to a wildcard address
-   on the host would answer it past the host's firewall. It is denied too when an IPv4
-   address embedded in it (the table's embedding rows) is assigned to the host. This is
-   TURN-7's `local` and Smokescreen's `LocalIPs`. Addresses the host answers without
-   holding them (local routes, DNAT, the node outside a container's namespace) are not
-   covered. It depends on host state, so the provider makes it at issue.
-   The runtime marks the call as public-only (the `Connect` provider operation gains
-   `public: bool`, set when no `Any` rule covers the address and port). The provider answers a
-   public-only connect to one of the host's addresses with `Denied`, without a socket
-   call, and that delivery passes the replay point like any connect result
-   ([CAP-8](capabilities.md#cap-8-the-replay-point)). A replay supplies the recorded
-   delivery. This is NET-15's precedent of a `Denied` that arrives after issue. The native
-   provider keeps the address table from the host's **address-change source**: a snapshot of
-   the host's addresses and a stream of changes, behind one host seam. Before it answers a
-   public-only connect, it drains that source, so an address added before the connect is
-   known. On Linux the source is a `NETLINK_ROUTE` socket bound to
-   `RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR` (`0x10 | 0x100`), filled by one
-   `RTM_GETADDR` dump when the first public-only connect is issued and kept current from
-   `RTM_NEWADDR` and `RTM_DELADDR` messages. When the socket reports `ENOBUFS` (messages
-   lost), the provider dumps again before it answers the next public-only connect. Before
-   it answers a public-only connect, the provider reads the netlink socket until it would
-   block. A connect issued while a dump runs waits for the dump. On macOS the source is `getifaddrs` for the snapshot and a `PF_ROUTE`
-   socket, read until it would block before each public-only connect, whose `RTM_NEWADDR`
-   and `RTM_DELADDR` messages each take a new snapshot. A lost message (`ENOBUFS`) takes a
-   new snapshot too, as a netlink dump does. A `std.sim.net` server answers
-   `Denied` to a public-only `Connect` to an address given by
-   `sim.net.local_as(mut n, addrs)`.
-
-**What the program sees.** A connect refused by either part returns `NetError.Denied`,
-the same value as an address no rule covers. The recovery is the same (the address is
-outside the grant), and a distinct variant would add a match arm to every caller for no
-different action. `net.denials(n)` returns the counts of refusals made by `n`'s
-provider for the run: `not_public` (part 1), `own_address` (part 2) and `missing_rule`
-(a connect, listen, UDP bind or UDP send outside its address rules). The same snapshot
-contains `last_missing`, the most recent uncovered direction and endpoint, or `None`
-before the first missing rule. `std.net.push_error(mut out, error, dir, addr)` appends the error
-with the operation's direction, address family, IP literal and port. Every `Net` value
-from one provider shares the counts. It is a capability query, answered at issue without
-waiting, and its value is a function of the run's checks and recorded deliveries, so a
-replay reads the same counts. Operators read it in the program's trace.
+An uncovered connect, listen, UDP bind or UDP send returns `Denied` and increments
+`missing_rule`. The latest such direction and address is `last_missing`, initially
+`None`. All grants from the same provider share this snapshot. Reading it does not
+wait. Replay reproduces it from the same checks. `std.net.push_error` renders the
+operation, family, literal and port.
 
 **The HTTP client pool.** [HTTP-18](http.md#http-18-client-fetch-redirects-decoding-and-reuse)
 owns connection reuse. Each fresh dial uses the pool's grant, including after a redirect.
@@ -785,6 +702,14 @@ For another error the pool tries the next address and remembers the error. If no
 succeeds, the ask returns `Http(Connect(Denied))` when every address was denied, or
 the last other address's error.
 
+**Pure helpers.** `net.class(ip)` returns an `AddressClass` without consulting a
+provider. The predicates `net.is_public`, `net.is_loopback`, `net.is_link_local`,
+`net.is_multicast` and `net.is_unspecified` test the corresponding class.
+`net.is_private` accepts `Private` and `UniqueLocal`. `net.excluded(ip, except)`
+tests a CIDR list, and `net.valid_exclusions(dir, prefix, bits, except)` checks a
+list against a well-formed grant prefix. `net.has_unexcluded(dir, prefix, bits, except)`
+checks whether any destination remains after combining already validated lists.
+
 **The address-class table.** `net.class` reads this table. An IPv4 address is `Public`
 unless a row below contains it. An IPv6 address is first checked for an embedded IPv4
 form, in the order of the embedding rows, and such an address is judged by the IPv4
@@ -792,8 +717,8 @@ address inside it. Any other IPv6 address is `Public` only if it lies in global 
 `2000::/3` (RFC 4291 §2.4; IANA IPv6 address space) and in no IPv6 row. IPv6 therefore
 fails closed: an address outside `2000::/3` that no row names is `NotGlobal6`. The rows
 come from the IANA IPv4 and IPv6 Special-Purpose Address Registries
-(`iana-ipv4-special-registry-1.csv`, `iana-ipv6-special-registry-1.csv`). Where the registry marks a block "globally reachable" but the table denies
-it, the table says so.
+(`iana-ipv4-special-registry-1.csv`, `iana-ipv6-special-registry-1.csv`). The table notes exceptions where a whole range is classified together despite individual
+globally reachable addresses.
 
 | family | range | class | source |
 |---|---|---|---|
@@ -803,7 +728,7 @@ it, the table says so.
 | v4 | `100.64.0.0/10` | `SharedCgnat` | RFC 6598 |
 | v4 | `127.0.0.0/8` | `Loopback` | RFC 1122 §3.2.1.3 |
 | v4 | `169.254.0.0/16` (includes the `169.254.169.254` metadata service) | `LinkLocal` | RFC 3927 |
-| v4 | `192.0.0.0/24` | `Protocol` | RFC 6890 §2.1. Denied whole, including the registry's globally reachable `192.0.0.9/32` (RFC 7723) and `192.0.0.10/32` (RFC 8155) anycast, which no outbound web client needs. |
+| v4 | `192.0.0.0/24` | `Protocol` | RFC 6890 §2.1. Classified together, including the registry's globally reachable `192.0.0.9/32` (RFC 7723) and `192.0.0.10/32` (RFC 8155) anycast, which no outbound web client needs. |
 | v4 | `192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24` | `Documentation` | RFC 5737 |
 | v4 | `192.88.99.0/24` | `Relay6to4` | RFC 7526 |
 | v4 | `198.18.0.0/15` | `Benchmarking` | RFC 2544 |
@@ -817,78 +742,34 @@ it, the table says so.
 | v6 | `::/128` | `Unspecified` | RFC 4291 §2.5.2 |
 | v6 | `::1/128` | `Loopback` | RFC 4291 §2.5.3 |
 | v6 | `64:ff9b:1::/48` | `Nat64Local` | RFC 8215. Its embedding is chosen by the local operator, so no IPv4 address can be read from it. |
-| v6 | `2001::/23` (other addresses) | `Protocol` | RFC 2928. Denied whole, including the registry's globally reachable anycast and AMT blocks within it. |
+| v6 | `2001::/23` (other addresses) | `Protocol` | RFC 2928. Classified together, including the registry's globally reachable anycast and AMT blocks within it. |
 | v6 | `2001:db8::/32`, `3fff::/20` | `Documentation` | RFC 3849, RFC 9637 |
 | v6 | `fc00::/7` | `UniqueLocal` | RFC 4193 |
 | v6 | `fe80::/10` | `LinkLocal` | RFC 4291 §2.5.6 |
 | v6 | `ff00::/8` | `Multicast` | RFC 4291 §2.7 |
 | v6 | everything else outside `2000::/3`, including `100::/64` (RFC 6666), `5f00::/16` (RFC 9602) and deprecated site-local `fec0::/10` (RFC 3879) | `NotGlobal6` | RFC 4291 §2.4 |
 
-The only addresses of `2000::/3` that are denied are the documentation, `2001::/23` and
-embedding rows. The embedded forms are judged, not denied outright, because a NAT64
-gateway or 6to4 relay forwards to the IPv4 address inside the IPv6 one. Judging that
-address blocks `64:ff9b::a9fe:a9fe` (`169.254.169.254`) as the IPv4 rule blocks the
-address itself, and leaves IPv6-only hosts able to reach public IPv4 servers through
-NAT64. Both `net.class` and the provider's preflight follow these rules.
+For example, `net.class(64:ff9b::7f00:1)` is `Loopback`. Teredo returns the
+server's class unless it is `Public`, then the client's. An IPv4 CIDR exclusion
+matches either endpoint regardless of class. It also matches the IPv4 address
+in the well-known NAT64 prefix and in 6to4.
 
-- An embedded address's class is the class of the IPv4 address inside it, so
-  `net.class(64:ff9b::7f00:1)` is `Loopback`. For Teredo, the server's class is
-  returned when the server is not `Public`, and otherwise the client's.
-- A `Public` rule must hold a public address, which is computed exactly over the
-  table's ranges, with the embedded forms read through their IPv4 bits. IPv4-mapped
-  addresses never count, because NET-6 denies them before the table is read. So
-  `Connect 224.0.0.0/3 1-65535 public` and `Connect 2002:a00::/24 1-65535 public` are
-  `Invalid`, and an intersection that is left with no public address is dropped.
-- A refusal counts as `not_public` when some rule covers the address and port and
-  every such rule is public-only. NET-6's own refusals (mapped, unscoped link-local,
-  unspecified) are covered by no rule and do not count.
-- Narrowed rules are recomputed on replay. A replay makes part 1's check, and so
-  counts `not_public`, from the recorded launch rules.
-
-- **TAPE.** A launch grant's `Public` address rule is written as the byte 8
-  followed by its unchanged 23-byte address row; an `Any` rule is the bare row. A
-  row after the byte 8 reads back as `Public` and must still be a valid `Public`
-  rule, or the header is `Corrupt`.
-- **Counting `own_address`.** The caller counts it from the delivery, so a replay
-  counts the recorded answer again. For a served `Net`, a `Denied` delivered after
-  issue to a public-only connect counts. For the host provider, the provider's
-  part-2 `Denied` carries the error code 1 (`OWN_ADDRESS`; a host `EACCES` carries
-  0), and only that one counts, so a firewall's `EACCES` on a public-only connect
-  does not. A connect part 1 refused is never marked public-only.
-- **The table.** It is kept for the process, keyed by family, address, interface
-  index and prefix length, so an address assigned twice stays until every
-  assignment is removed. `IFA_LOCAL` is the address when present (on a
-  point-to-point link `IFA_ADDRESS` is the peer), else `IFA_ADDRESS`. A message that
-  does not parse is treated as lost and dumps the table again; a drain after a dump
-  that loses messages dumps again. When the table cannot be read (the socket,
-  bind, dump or receive fails), the public-only connect is `Denied` and counted
-  under `own_address`: ambiguity denies.
-- **`sim.net.local_as`** appends to the addresses the server holds for the
-  `Network`'s whole serve; the sim answers by exact address only and does not
-  read the embedded forms.
-
-- One rule list can narrow a `Public` `Connect` rule and a `Resolve` rule together.
-  The operation checks every listed rule before applying any. One invalid rule makes the
-  whole narrow `Invalid`. Charging and recording cover the retained intersections.
 - `sim.net.resolve_sequence(mut n, name, answers)` takes one address list per resolve.
   The `k`-th resolve of the name through the served `Net` gets answer `k`, and every
   resolve past the last gets the last again. An empty answer list fails the world.
   `sim.net.answer_name`, which keeps no per-name count, refuses a name with more than
   one answer with `Denied` rather than guess which to give.
 
-The table knows only IANA's ranges. A platform address in public space (Azure
-`168.63.129.16`) or an operator's own NAT64 prefix (RFC 6052 §2.2) is `Public`; an
-operator who must exclude one writes prefixes that leave it out.
-
-[TURN-7](turn.md#turn-7-the-relay-server) uses `net.class` with its own peer policy.
+[TURN-7](turn.md#turn-7-the-relay-server) uses `net.non_public()` alongside
+its own peer exclusions and explicit allow rules.
 
 **Laws.**
 
 - [Address classification cases](../../core/hosts/net/address_laws.hirsel)
-- [Public rule narrowing cases](../../core/hosts/net/laws.hirsel)
-- [Public connect and UDP laws](../../core/std/tests/net.hirsel)
+- [CIDR narrowing cases](../../core/hosts/net/laws.hirsel)
+- [Filtered connect laws](../../core/std/tests/net.hirsel)
+- [Filtered UDP batches and broadcast](../../core/std/tests/sim_udp.hirsel)
 - [HTTP rebinding law](../../core/std/tests/http_fetch.hirsel)
-- [Native own-address law](../../core/tools/net_own_address/main.hirsel)
 - [TURN peer policy law](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/turn/policy_laws.hirsel)
 
 ## Unix-domain sockets
@@ -1117,7 +998,7 @@ calls and answers them with these replies, in addition to the existing ones
 ([core](core.md#provide)):
 
 ```hirsel core
-pub type NetOp = Connect(addr: Addr, public: bool) | Resolve(name: u64, room: u64) | Listen(addr: Addr, backlog: u16) | Accept(listener: u64) | Recv(socket: u64, room: u64, max: u64) | Send(socket: u64, prefix: u64, tail: u64) | Handshake(socket: u64, name: u64, alpn: u64, system: bool) | SendSecret(socket: u64, wire: u64, secrets: u64, marks: u64) | Released(id: u64, part: Part) | ConnectUnix(root: u64, path: u64) | ListenUnix(root: u64, path: u64, backlog: u16) | AcceptUnix(listener: u64) | OpenDatagram | BindDatagram(root: u64, path: u64) | ConnectDatagram(datagram: u64, root: u64, path: u64) | SendDatagram(datagram: u64, len: u64) | SendTo(datagram: u64, root: u64, path: u64, len: u64) | RecvDatagram(datagram: u64, room: u64) | Ready(socket: u64)
+pub type NetOp = Connect(addr: Addr) | Resolve(name: u64, room: u64) | Listen(addr: Addr, backlog: u16) | Accept(listener: u64) | Recv(socket: u64, room: u64, max: u64) | Send(socket: u64, prefix: u64, tail: u64) | Handshake(socket: u64, name: u64, alpn: u64, system: bool) | SendSecret(socket: u64, wire: u64, secrets: u64, marks: u64) | Released(id: u64, part: Part) | ConnectUnix(root: u64, path: u64) | ListenUnix(root: u64, path: u64, backlog: u16) | AcceptUnix(listener: u64) | OpenDatagram | BindDatagram(root: u64, path: u64) | ConnectDatagram(datagram: u64, root: u64, path: u64) | SendDatagram(datagram: u64, len: u64) | SendTo(datagram: u64, root: u64, path: u64, len: u64) | RecvDatagram(datagram: u64, room: u64) | Ready(socket: u64)
 pub type NetReply = Done | Failed(NetError) | Count(u64) | Socket(u64, Addr) | Listener(u64, Addr) | Secured(Handshake) | UnixSocket(u64) | UnixListening(u64) | Datagram(u64) | Packet(len: u64, truncated: bool)
 ```
 
@@ -1169,10 +1050,14 @@ permits a UDP operation, and a UDP rule never permits a TCP one.
   wildcard bind needs a `/0` rule of the same family. For port 0, the runtime uses the
   union of the matching `UdpBind` port intervals as for `Listen`.
 - `UdpSend` permits sending to a destination endpoint. Every datagram's destination is
-  checked, in every batch. The unspecified address, IPv4-mapped IPv6, unscoped
-  `fe80::/10` and the IPv4 limited broadcast `255.255.255.255` are denied as destinations.
-  The host never sets `SO_BROADCAST` and joins no multicast group, so a directed broadcast
-  the kernel refuses is `Denied` after issue. On a socket that was opened and not bound,
+  checked before any datagram in the batch is issued. Unspecified and IPv4-mapped
+  IPv6 destinations are denied. NET-6 requires explicit prefixes for unscoped link-local
+  IPv6 and limited broadcast. For example, `UdpSend 255.255.255.255/32 9-9` permits
+  the limited broadcast at port 9. `SO_BROADCAST` is set only while a batch that
+  contains a permitted limited broadcast is being sent. Other sends leave it clear, so the
+  kernel refuses a subnet's directed broadcast address even when a rule covers it. On Linux
+  and macOS such an address in the same batch as a limited broadcast is sent. The host
+  joins no multicast group. On an opened, unbound socket,
   `UdpSend` also fixes the sources that the socket receives from (below).
 
 A run grants them with the Net rule list:
@@ -2418,7 +2303,7 @@ transmit timestamping are ineligible. Dropping the batch closes its entries.
 Before preparing, the recipient checks the descriptor type, listening state,
 local address and stream peer. Accepted streams and listeners require Listen
 authority on their local address. Outgoing streams require Connect authority
-on the peer, including the public reach restriction. The recipient checks
+on the peer, including all CIDR exclusions. The recipient checks
 kernel TCP options, buffer sizes and timestamp flags against the offer and
 its own socket ceiling. Receive timestamps require a live Clock. It admits
 the kernel charges, entry list and state bytes before preparation. Refusal

@@ -179,6 +179,11 @@ int main(void) {
     socklen_t len=sizeof local;
     assert(receiver>=0 && !bind(receiver,(void *)&local,len) && !getsockname(receiver,(void *)&local,&len));
     port=ntohs(local.sin_port);
+    HirselCoreCidr excluded[] = {
+        {.bits=8,.lo=0x0a000000}, {.bits=8,.lo=0x7f000000}, {.bits=16,.lo=0xa9fe0000},
+        {.bits=24,.lo=0xc0000200}, {.family=1,.bits=20,.hi=0x3fff000000000000},
+        {.family=1,.bits=32,.hi=0x20010db800000000}
+    };
     HirselCoreNetRule rules[]={
         {.ip={.kind=HIRSEL_CORE_NET_CONNECT,.lo=0xc0000200,.bits=24,.first=8000,.last=8099}},
         {.ip={.kind=HIRSEL_CORE_NET_CONNECT,.family=HIRSEL_CORE_NET_V6,.hi=0x20010db800000001,.lo=0x1234000000000000,.bits=80,.first=443,.last=443}},
@@ -188,8 +193,8 @@ int main(void) {
         {.ip={.kind=HIRSEL_CORE_NET_CONNECT,.family=HIRSEL_CORE_NET_V6,.lo=1,.bits=128,.first=1,.last=65535}},
         {.ip={.kind=HIRSEL_CORE_NET_UDP_BIND,.lo=LOOP,.bits=32,.first=42000,.last=42127}},
         {.ip={.kind=HIRSEL_CORE_NET_UDP_SEND,.lo=LOOP,.bits=32,.first=port,.last=port}},
-        {.ip={.kind=HIRSEL_CORE_NET_CONNECT,.reach=HIRSEL_CORE_NET_REACH_PUBLIC,.first=443,.last=443}},
-        {.ip={.kind=HIRSEL_CORE_NET_CONNECT,.family=HIRSEL_CORE_NET_V6,.reach=HIRSEL_CORE_NET_REACH_PUBLIC,.first=443,.last=443}},
+        {.ip={.kind=HIRSEL_CORE_NET_CONNECT,.exclusions=excluded,.count=6,.first=443,.last=443}},
+        {.ip={.kind=HIRSEL_CORE_NET_CONNECT,.family=HIRSEL_CORE_NET_V6,.exclusions=excluded,.count=6,.first=443,.last=443}},
         UNIX(HIRSEL_CORE_NET_UNIX_LISTEN,"socket"),
         UNIX(HIRSEL_CORE_NET_UNIX_CONNECT,"socket"),
         UNIX(HIRSEL_CORE_NET_UNIX_BIND,"datagram"),
@@ -211,12 +216,12 @@ int main(void) {
     rules[8].ip.bits=8;
     assert(RUN()==103 && !runs);
     rules[8].ip.lo=rules[8].ip.bits=0;
-    rules[6].ip.reach=HIRSEL_CORE_NET_REACH_PUBLIC;
+    rules[6].ip.exclusions=excluded; rules[6].ip.count=1;
     assert(RUN()==103 && !runs);
-    rules[6].ip.reach=HIRSEL_CORE_NET_REACH_ANY;
+    rules[6].ip.exclusions=NULL; rules[6].ip.count=0;
     rules[7].kind=255;
     assert(RUN()==103 && !runs);
     rules[7].kind=HIRSEL_CORE_NET_UDP_SEND;
     assert(!RUN() && runs==1 && !close(receiver));
-    puts("16 rows, Public reach, IPv4/IPv6 listen/connect, /8 /24 /80 CIDR and ports, UDP batch denial before send, Unix root and direction passed");
+    puts("16 rows, CIDR exclusions, IPv4/IPv6 listen/connect, /8 /24 /80 CIDR and ports, UDP batch denial before send, Unix root and direction passed");
 }

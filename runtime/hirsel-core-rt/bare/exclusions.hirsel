@@ -1,0 +1,165 @@
+@private_kernel
+fn net_prefix(x: u64, width: u64, bits: u64) -> u64 noalloc {
+    if bits == 0 {
+        0
+    } else if bits >= width {
+        x
+    } else {
+        (x >> (width - bits)) << (width - bits)
+    }
+}
+
+@private_kernel
+fn cidr_matches(f: u64, a: u64, b: u64, n: u64, hi: u64, lo: u64) -> bool noalloc {
+    if f == 0 {
+        a == 0 && b == net_prefix(lo, 32, n)
+    } else {
+        a == net_prefix(hi, 64, n)
+            && b
+                == (
+                    if n <= 64 {
+                        0
+                    } else {
+                        net_prefix(lo, 64, n - 64)
+                    }
+                )
+    }
+}
+
+// Return the length of a denied prefix containing this address, or 129.
+// The IPv4 client in a Teredo address is stored with its bits inverted.
+@private_kernel
+fn denied_prefix(rows: u64, count: u64, f: u64, hi: u64, lo: u64) -> u64 noalloc {
+    let mut cut = 129
+    let mut i = 0
+    while i < count {
+        let p = rows + i * 24
+        let family = rt.load8(p)
+        let n = rt.load8(p + 1)
+        let a = rt.load64(p + 8)
+        let b = rt.load64(p + 16)
+        let previous = cut
+        if family == f {
+            if cidr_matches(f, a, b, n, hi, lo) {
+                cut = n
+            }
+        } else if family == 0 {
+            if hi == 0x0064ff9b00000000 && lo >> 32 == 0 && net_prefix(lo, 32, n) == b {
+                cut = 96 + n
+            } else if hi >> 48 == 0x2002 && net_prefix((hi >> 16) & 0xffffffff, 32, n) == b {
+                cut = 16 + n
+            } else if hi >> 32 == 0x20010000 {
+                if net_prefix(hi & 0xffffffff, 32, n) == b {
+                    cut = 32 + n
+                } else if net_prefix((lo & 0xffffffff) ^ 0xffffffff, 32, n) == b {
+                    cut = 96 + n
+                }
+            }
+        }
+        if previous < cut {
+            cut = previous
+        }
+        i = i + 1
+    }
+    cut
+}
+
+// Jump past the entire excluded prefix. A rule is empty exactly when the
+// jumps run out of its range before reaching a usable address.
+@private_kernel
+fn has_destination(
+    rows: u64,
+    count: u64,
+    dir: u64,
+    f: u64,
+    a: u64,
+    b: u64,
+    bits: u64,
+) -> bool noalloc {
+    let mut hi = a
+    let mut lo = b
+    let mut found = false
+    let mut more = true
+    let width = if f == 0 {
+        32
+    } else {
+        128
+    }
+    while more && !found {
+        let cut = if (hi | lo) == 0 {
+            width
+        } else if f == 1 && hi == 0 && lo >> 32 == 0xffff {
+            96
+        } else if f == 1 && hi >> 54 == 0x3fa && bits < 10 {
+            10
+        } else if f == 0 && dir == 7 && lo == 0xffffffff && bits < 8 {
+            32
+        } else {
+            denied_prefix(rows, count, f, hi, lo)
+        }
+        if cut == 129 {
+            found = true
+        } else if cut <= bits {
+            more = false
+        } else {
+            let shift = width - cut
+            if shift >= 64 {
+                hi = ((hi >> (shift - 64)) + 1) << (shift - 64)
+                lo = 0
+            } else {
+                lo = ((lo >> shift) + 1) << shift
+                if lo == 0 {
+                    hi = hi + 1
+                }
+            }
+            more = (hi | lo) != 0
+                && (f != 0 || lo <= 0xffffffff)
+                && cidr_matches(f, a, b, bits, hi, lo)
+        }
+    }
+    found
+}
+
+@private_kernel
+fn valid_exclusions(r: u64) -> bool noalloc {
+    let count = rt.load64(r + 40)
+    let rows = rt.load64(r + 32)
+    let dir = rt.load8(r)
+    let mut ok = count <= 128 && (dir == 0 || dir == 7) && rows != 0 && rows + count * 24 >= rows
+    let mut i = 0
+    while ok && i < count {
+        let p = rows + i * 24
+        let f = rt.load8(p)
+        let n = rt.load8(p + 1)
+        let hi = rt.load64(p + 8)
+        let lo = rt.load64(p + 16)
+        ok = rt.load64(p) >> 16 == 0
+            && (
+                (f == 0 && n <= 32 && lo <= 0xffffffff)
+                    || (f == 1 && n <= 128 && (hi != 0 || lo >> 32 != 0xffff))
+            )
+            && cidr_matches(f, hi, lo, n, hi, lo)
+        i = i + 1
+    }
+    count == 0
+        || (
+            ok
+                && has_destination(
+                    rows,
+                    count,
+                    dir,
+                    rt.load8(r + 1),
+                    rt.load64(r + 8),
+                    rt.load64(r + 16),
+                    rt.load8(r + 24),
+                )
+        )
+}
+
+@private_kernel
+fn destination_allowed(r: u64, f: u64, hi: u64, lo: u64) -> bool noalloc {
+    let bits = rt.load8(r + 24)
+    (f != 0 || lo != 0xffffffff || rt.load8(r) != 7 || bits >= 8)
+        && (f != 1 || hi >> 54 != 0x3fa || bits >= 10)
+        && denied_prefix(rt.load64(r + 32), rt.load64(r + 40), f, hi, lo) == 129
+}

@@ -982,9 +982,8 @@ nothing changed. A widen never takes the root limit past the seat's ceiling. It
 answers 0 for a seat without a ceiling and in a Unit the program spawned.
 
 The global ELF function `hirsel_core_net_denials_io` marks op 241. It snapshots
-the underlying provider's counters across all its narrowed Nets without
-allocation or a scheduling point. The output is `not_public, own_address,
-missing_rule, has_last, direction, family, hi, lo, port`. Before the first
+the underlying provider's snapshot across all its narrowed Nets without
+allocation or a scheduling point. The output is `missing_rule, has_last, direction, family, hi, lo, port`. Before the first
 missing rule the last six words are zero. Otherwise `has_last` is 1 and
 directions 0–3 mean Connect, Listen, UdpBind and UdpSend. Family 0 stores
 IPv4 in the low 32 bits of `lo` with zero `hi`. Family 1 stores IPv6 as two

@@ -293,7 +293,9 @@ declaration is a plain domain. A forge declaration affects genesis proofs only. 
 selects a route, a trust pin or content. Each resolver must agree on the forge kind.
 Distinct declarations in one DNS answer refuse regardless of record order.
 
-**Fetches.** Every genesis fetch uses the public-only `Net` narrow with system-trust TLS, port
+**Fetches.** Every genesis fetch narrows both IP families with
+`except: net.non_public()` ([NET-18](net.md#net-18-destination-filters-and-address-classes)).
+Operators list the registry host’s own public addresses in the parent grant. Each fetch uses system-trust TLS, port
 443 only, no redirects, a 5 second deadline, at most one concurrent fetch per host, and a body
 cap of 64 KiB (16 KiB for key lists). The registry seals the read credential for the
 configured API host, sends it only there, and omits it from archived evidence. A 429, or

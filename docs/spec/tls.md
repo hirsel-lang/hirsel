@@ -471,7 +471,7 @@ Two things are required for a handshake. The socket must exist, which means its
   name (a DNS name or an IP literal, normalised as in TLS-1) or `*.` followed by a DNS
   name. `*.example.com` covers every name with at least one more label that ends in
   `.example.com`. It does not cover `example.com` itself.
-  A bare `*` covers every name ([NET-18](net.md#net-18-public-only-connects)).
+  A bare `*` covers every name ([NET-18](net.md#net-18-destination-filters-and-address-classes)).
 - `<lo>-<hi>` is checked against the peer port of the socket.
 - `<trust>` is `System`, or `Roots=sha256:<64 hex>`. In the second form, the handshake's
   `Roots(b)` must have exactly that SHA-256 over `b`'s bytes. A rule that pins `System`

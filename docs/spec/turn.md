@@ -586,8 +586,8 @@ server, even for the same expired pair, to keep the binding unavailable for
 the whole interval.
 
 An `allow` entry admits a peer when its prefix and inclusive port interval match.
-Otherwise the address must be `Public` under [NET-18](net.md#net-18-public-only-connects)
-and outside `deny`, `local` and the pool IPs. The caller lists every other host
+Otherwise the address must lie outside `net.non_public()`
+([NET-18](net.md#net-18-destination-filters-and-address-classes)) and outside `deny`, `local` and the pool IPs. The caller lists every other host
 address in `local`. Prefix lengths must fit the family, host bits must be clear,
 and each port interval must be in ascending order.
 

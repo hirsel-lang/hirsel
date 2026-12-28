@@ -602,8 +602,8 @@ defines the meaning and validity of each rule.
 
 | Case | Payload |
 |---|---|
-| `Listen`, `UdpBind`, `UdpSend` | `cidr: String`, `first_port: u16`, `last_port: u16`. |
-| `Connect` | The same three fields plus `public_only: Option[bool]`. |
+| `Listen`, `UdpBind` | `cidr: String`, `first_port: u16`, `last_port: u16`. |
+| `Connect`, `UdpSend` | The same three fields plus `except: Option[String]`, a comma-separated list of CIDRs or `non-global` (NET-6). |
 | `UnixRoot`, `UnixListen`, `UnixConnect`, `UnixBind`, `UnixSend` | `label: String`, `path: String`. |
 | `Resolve`, `Tls`, `TlsClient` | One positional `String`, which may name [program settings](#program-settings). |
 

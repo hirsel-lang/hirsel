@@ -1083,7 +1083,7 @@ fn udp_gro_first_truncates(n: Net, clock: Clock, _tasks: Tasks) waits {
             prefix: loopback,
             bits: 32,
             ports: (40000u16, 40003u16),
-            reach: Any,
+            except: [],
         )),
     ))
     let requested = Addr(ip: loopback, port: 0)
@@ -1682,18 +1682,131 @@ fn denied(take attempt: Result[Socket, NetError]) -> bool {
     }
 }
 
+const DESTINATIONS: Inline[
+    Ip,
+    10,
+] = [
+    V4(10, 0, 0, 1),
+    V4(10, 0, 0, 2),
+    V4(8, 8, 8, 8),
+    V6(0x64, 0xff9b, 0, 0, 0, 0, 0x0a00, 1),
+    V6(0x2002, 0x0a00, 1, 0, 0, 0, 0, 1),
+    V6(0x2001, 0, 0x0a00, 1, 0, 0, 0xf7f7, 0xf7f7),
+    V6(0x2001, 0, 0x0808, 0x0808, 0, 0, 0xf5ff, 0xfffe),
+    V6(0xfe80, 0, 0, 0, 0, 0, 0, 1),
+    V6(0xfe80, 0, 0, 0, 0, 0, 0, 2),
+    V6(0x2606, 0x4700, 0, 0, 0, 0, 0, 1),
+]
+
+fn drawn_prefix(word: u64) -> (Ip, u8) {
+    let ip = DESTINATIONS[word % 10]
+    let bits = if let V4(..) = ip {
+        [0u8, 8u8, 30u8, 32u8][(word >> 4) % 4]
+    } else {
+        [0u8, 10u8, 32u8, 128u8][(word >> 4) % 4]
+    }
+    (std.net.network(option.unwrap(std.net.prefix(ip, bits))), bits)
+}
+
+// Keeps the drawn rules that `narrow` accepts: some name no destination.
+fn drawn_connects(root: Net, words: List[u64]) -> List[Rule] {
+    let mut rules: List[Rule] = list.new()
+    for word in words {
+        let (prefix, bits) = drawn_prefix(word)
+        let first: u16 = int.truncate(80 + ((word >> 8) % 4))
+        let mut except: List[(Ip, u8)] = list.new()
+        for index in 0u64 .. (word >> 10) % 3 {
+            list.push(mut except, drawn_prefix(word >> (12 + index * 6)))
+        }
+        let rule = Rule(dir: Connect, prefix, bits, ports: (first, first + 3), except: take except)
+        if result.is_ok(net.narrow(root, one_rule(clone(rule)))) {
+            list.push(mut rules, take rule)
+        }
+    }
+    take rules
+}
+
+fn holds(prefix: (Ip, u8), ip: Ip) -> bool {
+    std.net.contains(option.unwrap(std.net.prefix(prefix.0, prefix.1)), ip)
+}
+
+// The addresses an IPv4 exclusion judges, from NET-18's table of embedded forms.
+fn judged(ip: Ip) -> List[Ip] {
+    let v4 = fn(high: u16, low: u16) -> Ip {
+        std.net.from_v4_bits((int.widen::[u16, u32](high) << 16) | int.widen::[u16, u32](low))
+    }
+    match ip {
+        V6(0x64, 0xff9b, 0, 0, 0, 0, a, b) => [ip, v4(a, b)],
+        V6(0x2002, a, b, ..) => [ip, v4(a, b)],
+        V6(0x2001, 0, a, b, _, _, c, d) => [ip, v4(a, b), v4(c ^ 0xffff, d ^ 0xffff)],
+        V4(..) | V6(..) => [ip],
+    }
+}
+
+fn model_permits(rules: List[Rule], ip: Ip, port: u16) -> bool {
+    for rule in rules {
+        let Rule(prefix, bits, ports, except, ..) = rule else {
+            fail("expected an address rule")
+        }
+        if !holds((prefix, bits), ip) || port < ports.0 || port > ports.1 {
+            continue
+        }
+        let mut denied = bits < 10 && holds((V6(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10), ip)
+        for entry in except {
+            for address in judged(ip) {
+                denied = denied || holds(entry, address)
+            }
+        }
+        if !denied {
+            return true
+        }
+    }
+    false
+}
+
+fn narrow_trial(draw: ((List[u64], List[u64]), (u64, u64))) -> Result[(), String] {
+    let (root, _port) = provide.net(bytes 64)
+    let parent = drawn_connects(root, draw.0.0)
+    let requested = drawn_connects(root, draw.0.1)
+    let first = result.unwrap(net.narrow(root, parent))
+    let child = result.unwrap(net.narrow(first, requested))
+    let port: u16 = int.truncate(draw.1.1)
+    let ip = DESTINATIONS[draw.1.0]
+    let expected = model_permits(parent, ip, port) && model_permits(requested, ip, port)
+    if net.permits_connect(child, Addr(ip, port)) != expected {
+        let mut message = "wrong answer for "
+        std.net.push_ip(mut message, ip)
+        return Error(take message)
+    }
+    Ok(())
+}
+
+@test
+fn narrow_agrees_with_union_intersection() {
+    let mut config = std.prop.config()
+    config.cases = 2048
+    let sample = std.prop.pair(
+        std.prop.pair(
+            std.prop.list_of(std.prop.u64_in(0, 16777215), 1, 5),
+            std.prop.list_of(std.prop.u64_in(0, 16777215), 1, 5),
+        ),
+        std.prop.pair(std.prop.u64_in(0, 9), std.prop.u64_in(79, 87)),
+    )
+    assert(result.is_ok(std.prop.check(config, sample, narrow_trial)))
+}
+
 fn public_rule() -> Rule {
     Rule(
         dir: Connect,
         prefix: std.net.UNSPECIFIED_V4,
         bits: 0,
         ports: (1u16, 65535u16),
-        reach: Public,
+        except: net.non_public(),
     )
 }
 
 fn preflight_refused(n: Net) -> bool waits {
-    // NET-18 part 1: 127.0.0.1:80, 169.254.169.254:80 and 10.0.0.1:5432.
+    // NET-18: 127.0.0.1:80, 169.254.169.254:80 and 10.0.0.1:5432.
     for addr in [
         std.net.localhost(80),
         Addr(ip: V4(169, 254, 169, 254), port: 80),
@@ -1719,7 +1832,7 @@ fn public_connect_preflight(root: Net, _clock: Clock, _tasks: Tasks) -> bool wai
             prefix: V4(10, 0, 0, 5),
             bits: 32,
             ports: (5432u16, 5432u16),
-            reach: Any,
+            except: [],
         ),
     )
     let n = result.unwrap(net.narrow(root, rules))
@@ -1746,7 +1859,7 @@ fn public_connect_preflight(root: Net, _clock: Clock, _tasks: Tasks) -> bool wai
         },
     }
     let counts = net.denials(n)
-    refused && fourth && counts.not_public == 3 && counts.own_address == 0
+    refused && fourth && counts.missing_rule == 3
 }
 
 @test
@@ -1754,7 +1867,7 @@ fn public_connect_preflight_law(tasks: Tasks, seed_grant: Env) waits {
     assert(support.simulated(tasks, support.seed(seed_grant, 1), public_connect_preflight))
 }
 
-// The same refusals on the host network. Each public range holds one refused address;
+// The same refusals on the host network. Each filtered range holds a refused address.
 // the exact exception is loopback, so nothing leaves the host.
 @test
 fn public_connect_preflight_host(root: Net, clock: Clock) waits {
@@ -1768,50 +1881,59 @@ fn public_connect_preflight_host(root: Net, clock: Clock) waits {
         (V4(169, 254, 0, 0), 15u8, 80u16),
         (V4(10, 0, 0, 0), 7u8, 5432u16),
     ] {
-        list.push(mut rules, Rule(dir: Connect, prefix, bits, ports: (port, port), reach: Public))
+        list.push(
+            mut rules,
+            Rule(dir: Connect, prefix, bits, ports: (port, port), except: net.non_public()),
+        )
     }
     let exact = V4(127, 0, 0, 2)
     list.push(
         mut rules,
-        Rule(dir: Connect, prefix: exact, bits: 32, ports: (5432u16, 5432u16), reach: Any),
+        Rule(dir: Connect, prefix: exact, bits: 32, ports: (5432u16, 5432u16), except: []),
     )
     let n = result.unwrap(net.narrow(root, rules))
     assert(preflight_refused(n))
     let until = At(clock, host.mono_ns(clock) + 200000000u64)
     assert(issued(host.connect(n, Addr(ip: exact, port: 5432), until)))
     let counts = net.denials(n)
-    assert(counts.not_public == 3 && counts.own_address == 0)
+    assert(counts.missing_rule == 3)
 }
 
-type OwnNetwork: send {
+type SimulationNetwork: send {
     port: Served[NetOp],
     clock: Clock,
     tasks: Tasks,
     network: Net
 }
 
-fn own_address_clock(take input: std.sim.world.World) waits {
+fn simulation_clock(take input: std.sim.world.World) waits {
     let mut world = take input
     std.sim.world.run(mut world)
 }
 
-// 192.31.196.1 (public class) is the simulated host's own address.
-fn own_address_network(take input: OwnNetwork) waits {
-    let OwnNetwork(port: take port, clock, tasks, network: link) = take input
-    let mut network = std.sim.net.new(std.sim.net.defaults())
-    let mut own: List[Ip] = list.with_capacity(1)
-    list.push(mut own, V4(192, 31, 196, 1))
-    std.sim.net.local_as(mut network, take own)
+fn simulation_server(take input: SimulationNetwork) waits {
+    let SimulationNetwork(port: take port, clock, tasks, network: link) = take input
+    let network = std.sim.net.new(std.sim.net.defaults())
     let mut plan = std.sim.world.plan(1)
     let _ = std.sim.net.serve(tasks, link, network, mut plan, clock, take port)
 }
 
-fn own_address_phases(n: Net) -> bool waits {
+fn excluded_peer_phases(n: Net) -> bool waits {
     let own = Addr(ip: V4(192, 31, 196, 1), port: 7000)
     let other = Addr(ip: V4(192, 31, 196, 2), port: 7000)
     let (first, _) = result.unwrap(host.listen(n, own, 4))
     let (second, _) = result.unwrap(host.listen(n, other, 4))
-    let public = result.unwrap(net.narrow(n, one_rule(public_rule())))
+    let public = result
+        .unwrap(net.narrow(
+        n,
+        one_rule(Rule(
+            dir: Connect,
+            prefix: V4(192, 31, 196, 0),
+            bits: 24,
+            ports: (7000, 7000),
+            except: [(own.ip, 32)],
+        )),
+    ))
     let refused = denied(host.connect(public, own, Never))
     let counted = net.denials(n)
     let covered = issued(host.connect(n, own, Never))
@@ -1819,29 +1941,22 @@ fn own_address_phases(n: Net) -> bool waits {
     let _ = take first
     let _ = take second
     let after = net.denials(n)
-    refused
-        && counted.own_address == 1
-        && counted.not_public == 0
-        && covered
-        && not_held
-        && after.own_address == 1
+    refused && counted.missing_rule == 1 && covered && not_held && after.missing_rule == 1
 }
 
-// NET-18 `own_address_denied` in std.sim.net: a public-only connect to an
-// address given by `local_as` is Denied and counted; an Any rule covering it
-// is issued; a public-only connect to an address not given is issued.
+// A /32 exclusion blocks just one simulated listener in the child grant.
 @test
-fn own_address_denied(tasks: Tasks) waits {
+fn excluded_peer_dial(tasks: Tasks) waits {
     let (world, c) = std.sim.world.new(1, 0, 0)
     let (n, port) = provide.net(bytes 65536)
-    let driver = task.spawn(tasks, bytes 65536, take world, own_address_clock)
+    let driver = task.spawn(tasks, bytes 65536, take world, simulation_clock)
     let server = task.spawn(
         tasks,
         bytes 4194304,
-        OwnNetwork(port: take port, clock: c, tasks, network: n),
-        own_address_network,
+        SimulationNetwork(port: take port, clock: c, tasks, network: n),
+        simulation_server,
     )
-    let passed = own_address_phases(n)
+    let passed = excluded_peer_phases(n)
     result.unwrap(task.join(take server))
     result.unwrap(task.join(take driver))
     assert(passed)
@@ -1879,8 +1994,8 @@ fn drifting_clocks_diverge(tasks: Tasks) waits {
     let server = task.spawn(
         tasks,
         bytes 4194304,
-        OwnNetwork(port: take port, clock: base, tasks, network: n),
-        own_address_network,
+        SimulationNetwork(port: take port, clock: base, tasks, network: n),
+        simulation_server,
     )
     let driver = task.spawn(tasks, bytes 65536, take clocks, tasks, drive_clocks)
     let at = Addr(ip: V4(10, 0, 0, 1), port: 80)
@@ -1902,8 +2017,8 @@ fn drifting_clocks_diverge(tasks: Tasks) waits {
 }
 
 // Connections from 10.0.0.1 (A) to 10.0.0.2 (B); every send moves 64 bytes.
-fn one_way_network(take input: OwnNetwork) waits {
-    let OwnNetwork(port: take port, clock, tasks, network: link) = take input
+fn one_way_network(take input: SimulationNetwork) waits {
+    let SimulationNetwork(port: take port, clock, tasks, network: link) = take input
     let mut network = std
         .sim
         .net
@@ -1944,11 +2059,11 @@ fn got(mut r: ReadHalf, until: Until) -> Option[u8] waits {
 fn one_way_cut_heals_at_its_time(tasks: Tasks) waits {
     let (world, c) = std.sim.world.new(1, 0, 0)
     let (n, port) = provide.net(bytes 65536)
-    let driver = task.spawn(tasks, bytes 65536, take world, own_address_clock)
+    let driver = task.spawn(tasks, bytes 65536, take world, simulation_clock)
     let server = task.spawn(
         tasks,
         bytes 4194304,
-        OwnNetwork(port: take port, clock: c, tasks, network: n),
+        SimulationNetwork(port: take port, clock: c, tasks, network: n),
         one_way_network,
     )
     let a = V4(10, 0, 0, 1)
@@ -1997,8 +2112,8 @@ fn one_way_cut_heals_at_its_time(tasks: Tasks) waits {
     assert(healed)
 }
 
-fn delayed_network(take input: OwnNetwork) waits {
-    let OwnNetwork(port: take port, clock, tasks, network: link) = take input
+fn delayed_network(take input: SimulationNetwork) waits {
+    let SimulationNetwork(port: take port, clock, tasks, network: link) = take input
     let mut network = std
         .sim
         .net
@@ -2030,11 +2145,11 @@ fn send_one_byte(take tx: WriteHalf) -> Option[u64] waits {
 fn delayed_send_does_not_block_other_connections(tasks: Tasks) waits {
     let (world, c) = std.sim.world.new(1, 0, 0)
     let (n, port) = provide.net(bytes 65536)
-    let driver = task.spawn(tasks, bytes 65536, take world, own_address_clock)
+    let driver = task.spawn(tasks, bytes 65536, take world, simulation_clock)
     let server = task.spawn(
         tasks,
         bytes 4194304,
-        OwnNetwork(port: take port, clock: c, tasks, network: n),
+        SimulationNetwork(port: take port, clock: c, tasks, network: n),
         delayed_network,
     )
     let at = Addr(ip: V4(10, 0, 0, 2), port: 80)
@@ -2072,8 +2187,8 @@ fn delayed_send_does_not_block_other_connections(tasks: Tasks) waits {
     assert(b_got == Some((1010, b'b')))
 }
 
-fn fragment_network(take input: OwnNetwork) waits {
-    let OwnNetwork(port: take port, clock, tasks, network: link) = take input
+fn fragment_network(take input: SimulationNetwork) waits {
+    let SimulationNetwork(port: take port, clock, tasks, network: link) = take input
     let network = std
         .sim
         .net
@@ -2086,11 +2201,11 @@ fn fragment_network(take input: OwnNetwork) waits {
 fn read_exact_fragments_eof_and_timeout(tasks: Tasks) waits {
     let (world, c) = std.sim.world.new(1, 0, 0)
     let (n, port) = provide.net(bytes 65536)
-    let driver = task.spawn(tasks, bytes 65536, take world, own_address_clock)
+    let driver = task.spawn(tasks, bytes 65536, take world, simulation_clock)
     let server = task.spawn(
         tasks,
         bytes 4194304,
-        OwnNetwork(port: take port, clock: c, tasks, network: n),
+        SimulationNetwork(port: take port, clock: c, tasks, network: n),
         fragment_network,
     )
     let at = Addr(ip: V4(10, 0, 0, 2), port: 80)
