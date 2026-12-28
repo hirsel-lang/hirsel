@@ -1,0 +1,976 @@
+const SEED: u64 = 0x6d2b_79f5u64
+
+const POOL_SIZE: u64 = 4096u64
+
+const POOL_MASK: u64 = 4095u64
+
+const WARM_BIT: u64 = 0x8000_0000_0000_0000u64
+
+const SEQ_MASK: u64 = 0x0000_ffff_ffff_ffffu64
+
+type Shape: plain + cross {
+    producers: u64,
+    consumers: u64,
+    capacity: u64,
+    payload: u64,
+    events: u64,
+    batch: u64,
+    record: bool,
+}
+
+type Event[P: plain + cross]: plain + cross {
+    tag: u64,
+    event_id: u64,
+    body: P,
+}
+
+type Rec: plain + cross {
+    producer: u64,
+    seq: u64,
+    event_id: u64,
+    payload_hash: u64,
+}
+
+type ConsumerReport: cross {
+    completed: u64,
+    digest: u64,
+    fifo_ok: bool,
+    empty: bool,
+    records: List[Rec],
+}
+
+type ProducerWork[P: plain + cross]: cross {
+    shape: Shape,
+    me: u64,
+    make: fn(u64) -> P,
+}
+
+type ConsumerWork[P: plain + cross]: cross {
+    shape: Shape,
+    me: u64,
+    read: fn(P) -> u64,
+}
+
+fn mix64(x: u64) -> u64 noalloc {
+    let a = int.wrapping_mul(x ^ (x >> 30), 0xbf58_476d_1ce4_e5b9u64)
+    let b = int.wrapping_mul(a ^ (a >> 27), 0x94d0_49bb_1331_11ebu64)
+    b ^ (b >> 31)
+}
+
+fn next_u64(mut state: u64) -> u64 noalloc {
+    state = int.wrapping_add(state, 0x9e37_79b9_7f4a_7c15u64)
+    mix64(state)
+}
+
+fn fold64(h: u64, x: u64) -> u64 noalloc {
+    mix64(int.wrapping_add(int.wrapping_mul(h, 0x9e37_79b9_7f4a_7c15u64), x))
+}
+
+fn producer_seed(p: u64, cap: u64, payload: u64) -> u64 noalloc {
+    let s = SEED
+        ^ int.wrapping_mul(p + 1, 0x9e37_79b9_7f4a_7c15u64)
+        ^ int.wrapping_mul(cap, 0x517c_c1b7_2722_0a95u64)
+        ^ payload
+    mix64(s)
+}
+
+fn make_tag(producer: u64, seq: u64) -> u64 noalloc {
+    (producer << 48) | seq
+}
+
+fn item_digest(
+    producer: u64,
+    seq: u64,
+    enqueue_ord: u64,
+    event_id: u64,
+    payload_hash: u64,
+) -> u64 noalloc {
+    let mut h = fold64(SEED, make_tag(producer, seq))
+    h = fold64(h, enqueue_ord)
+    h = fold64(h, event_id)
+    fold64(h, payload_hash)
+}
+
+fn oracle_step(
+    h: u64,
+    producer: u64,
+    seq: u64,
+    enqueue_ord: u64,
+    dequeue_ord: u64,
+    event_id: u64,
+    payload_hash: u64,
+) -> u64 noalloc {
+    let mut x = fold64(h, make_tag(producer, seq))
+    x = fold64(x, enqueue_ord)
+    x = fold64(x, dequeue_ord)
+    x = fold64(x, event_id)
+    fold64(x, payload_hash)
+}
+
+fn make_p0(_: u64) -> () noalloc {
+    ()
+}
+
+fn hash_p0(_: ()) -> u64 noalloc {
+    0u64
+}
+
+fn make_p8(seed: u64) -> u64 noalloc {
+    mix64(seed ^ 1u64)
+}
+
+fn hash_p8(v: u64) -> u64 noalloc {
+    v
+}
+
+fn make_p64(seed: u64) -> Inline[u64, 8] noalloc {
+    let mut out = [0u64; 8]
+    for i in 0u64 .. 8 {
+        out[i] = mix64(seed ^ (i + 1))
+    }
+    out
+}
+
+fn hash_p64(v: Inline[u64, 8]) -> u64 noalloc {
+    let mut h = 0u64
+    for i in 0u64 .. 8 {
+        h = fold64(h, v[i])
+    }
+    h
+}
+
+fn make_p256(seed: u64) -> Inline[u64, 32] noalloc {
+    let mut out = [0u64; 32]
+    for i in 0u64 .. 32 {
+        out[i] = mix64(seed ^ (i + 1))
+    }
+    out
+}
+
+fn hash_p256(v: Inline[u64, 32]) -> u64 noalloc {
+    let mut h = 0u64
+    for i in 0u64 .. 32 {
+        h = fold64(h, v[i])
+    }
+    h
+}
+
+fn build_pool[P: plain + cross](payload: u64, make: fn(u64) -> P) -> List[P] {
+    let mut state = mix64(SEED ^ int.wrapping_mul(payload + 1, 0x94d0_49bb_1331_11ebu64))
+    let mut pool: List[P] = list.with_capacity(POOL_SIZE)
+    for _ in 0u64 .. POOL_SIZE {
+        let s = next_u64(mut state)
+        list.push(mut pool, make(s))
+    }
+    pool
+}
+
+fn build_pool_hashes[P: plain + cross](
+    payload: u64,
+    make: fn(u64) -> P,
+    read: fn(P) -> u64,
+) -> List[u64] {
+    let pool = build_pool(payload, make)
+    let mut hashes: List[u64] = list.with_capacity(POOL_SIZE)
+    for item in pool {
+        list.push(mut hashes, read(item))
+    }
+    hashes
+}
+
+fn hex64(v: u64) -> String {
+    let digits = b"0123456789abcdef"
+    let mut out: Bytes = list.with_capacity(16)
+    for i in 0u64 .. 16 {
+        let shift = (15 - i) * 4
+        let idx = (v >> shift) & 15u64
+        list.push(mut out, digits[idx])
+    }
+    result.unwrap(string.from_utf8(out))
+}
+
+fn chosen_batch(cap: u64, consumers: u64) -> u64 noalloc {
+    let per = cap / consumers
+    if per >= 32u64 {
+        32u64
+    } else {
+        per
+    }
+}
+
+fn producer_unit[P: plain + cross](
+    take w: ProducerWork[P],
+    take hello_addr: core.Client[core.Client[runner.mpmc_queue.Address[Event[P]]]],
+    take hello_go: core.Client[core.Client[u64]],
+    take ready_tx: core.Client[u64],
+) waits {
+    let (
+        mine_addr_tx,
+        addrs_rx,
+    ) = result.unwrap(conn.new::[runner.mpmc_queue.Address[Event[P]]](w.shape.consumers, bytes 0))
+    result.unwrap(conn.send(hello_addr, take mine_addr_tx))
+    drop(take hello_addr)
+    let (go_tx, go_rx) = result.unwrap(conn.new::[u64](4, bytes 0))
+    result.unwrap(conn.send(hello_go, take go_tx))
+    drop(take hello_go)
+
+    let mut all: List[runner.mpmc_queue.Address[Event[P]]] = list.with_capacity(w.shape.consumers)
+    for _ in 0u64 .. w.shape.consumers {
+        list.push(mut all, result.unwrap(conn.receive(addrs_rx)))
+    }
+    drop(take addrs_rx)
+    let mut out = runner.mpmc_queue.producer(take all, w.me)
+
+    let each = w.shape.events / w.shape.producers
+    let pool = build_pool(w.shape.payload, w.make)
+    let mut state = producer_seed(w.me, w.shape.capacity, w.shape.payload)
+    let mut ids: List[u64] = list.with_capacity(each)
+    for _ in 0u64 .. each {
+        list.push(mut ids, next_u64(mut state))
+    }
+
+    result.unwrap(conn.send(ready_tx, 1u64))
+    assert(result.unwrap(conn.receive(go_rx)) == 1u64)
+
+    let warm_each = w.shape.batch * w.shape.consumers
+    for seq in 0u64 .. warm_each {
+        let ev = Event(
+            tag: WARM_BIT | make_tag(w.me, seq),
+            event_id: seq,
+            body: pool[seq & POOL_MASK],
+        )
+        match runner.mpmc_queue.try_enqueue(mut out, ev) {
+            Ok(()) => (),
+            Error(Full(x)) => result.unwrap(runner.mpmc_queue.enqueue(mut out, x)),
+            Error(Closed(_)) => fail("consumer closed during warmup"),
+        }
+    }
+    result.unwrap(runner.mpmc_queue.flush(mut out))
+
+    result.unwrap(conn.send(ready_tx, 2u64))
+    assert(result.unwrap(conn.receive(go_rx)) == 2u64)
+
+    let base_tag = w.me << 48
+    for seq in 0u64 .. each {
+        let eid = ids[seq]
+        let ev = Event(tag: base_tag | seq, event_id: eid, body: pool[eid & POOL_MASK])
+        match runner.mpmc_queue.try_enqueue(mut out, ev) {
+            Ok(()) => (),
+            Error(Full(x)) => result.unwrap(runner.mpmc_queue.enqueue(mut out, x)),
+            Error(Closed(_)) => fail("consumer closed during timed run"),
+        }
+    }
+    result.unwrap(runner.mpmc_queue.flush(mut out))
+    drop(take out)
+
+    result.unwrap(conn.send(ready_tx, 3u64))
+    assert(result.unwrap(conn.receive(go_rx)) == 3u64)
+    drop(take go_rx)
+    drop(take ready_tx)
+}
+
+fn consumer_unit[P: plain + cross](
+    take w: ConsumerWork[P],
+    take addr_tx: core.Client[runner.mpmc_queue.Address[Event[P]]],
+    take hello_go: core.Client[core.Client[u64]],
+    take ready_tx: core.Client[u64],
+) -> ConsumerReport waits {
+    let per = w.shape.capacity / w.shape.consumers
+    let (addr, mut from) = result.unwrap(runner.mpmc_queue.open::[Event[P]](per, w.shape.batch))
+    result.unwrap(conn.send(addr_tx, take addr))
+    drop(take addr_tx)
+    let (go_tx, go_rx) = result.unwrap(conn.new::[u64](4, bytes 0))
+    result.unwrap(conn.send(hello_go, take go_tx))
+    drop(take hello_go)
+
+    let mut last_seq: List[u64] = list.with_capacity(w.shape.producers)
+    list.fill(mut last_seq, w.shape.producers, 0u64)
+    let mut records: List[Rec] = if w.shape.record {
+        list.with_capacity(w.shape.events / w.shape.consumers + w.shape.batch * w.shape.producers)
+    } else {
+        list.new()
+    }
+    let each = w.shape.events / w.shape.producers
+    let warm_expect = w.shape.producers * w.shape.batch
+
+    result.unwrap(conn.send(ready_tx, 1u64))
+    assert(result.unwrap(conn.receive(go_rx)) == 1u64)
+
+    let mut warm_seen = 0u64
+    while warm_seen < warm_expect limit warm_expect {
+        let ev = match runner.mpmc_queue.try_dequeue(mut from) {
+            Ok(x) => x,
+            Error(_) => result.unwrap(runner.mpmc_queue.dequeue(mut from)),
+        }
+        assert((ev.tag & WARM_BIT) != 0u64)
+        let _ = w.read(ev.body)
+        warm_seen += 1
+    }
+
+    result.unwrap(conn.send(ready_tx, 2u64))
+    assert(result.unwrap(conn.receive(go_rx)) == 2u64)
+
+    let mut completed = 0u64
+    let mut digest = 0u64
+    let mut fifo_ok = true
+    loop forever {
+        let ev = match runner.mpmc_queue.try_dequeue(mut from) {
+            Ok(x) => x,
+            Error(Empty) => match runner.mpmc_queue.dequeue(mut from) {
+                Ok(x) => x,
+                Error(_) => break,
+            },
+            Error(Closed | Capacity(..)) => break,
+        }
+        let p = ev.tag >> 48
+        let seq = ev.tag & SEQ_MASK
+        let next_s = seq + 1
+        if next_s <= last_seq[p] {
+            fifo_ok = false
+        }
+        last_seq[p] = next_s
+        let ph = w.read(ev.body)
+        let ord = p * each + seq
+        digest = int.wrapping_add(digest, item_digest(p, seq, ord, ev.event_id, ph))
+        if w.shape.record {
+            list.push(mut records, Rec(producer: p, seq, event_id: ev.event_id, payload_hash: ph))
+        }
+        completed += 1
+    }
+    let empty = match runner.mpmc_queue.try_dequeue(mut from) {
+        Ok(_) => false,
+        Error(Empty | Closed) => true,
+        Error(Capacity(..)) => false,
+    }
+
+    result.unwrap(conn.send(ready_tx, 3u64))
+    assert(result.unwrap(conn.receive(go_rx)) == 3u64)
+    drop(take from)
+    drop(take go_rx)
+    drop(take ready_tx)
+    ConsumerReport(completed, digest, fifo_ok, empty, records: take records)
+}
+
+fn toggle_perf(d: Dir, dir: Option[String], command: String) -> Result[(), String] waits {
+    let Some(at) = dir else {
+        return Ok(())
+    }
+    let mut ctl = std.file.open(d, "\(at)/perf.ctl", Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    let mut ack = std.file.open(d, "\(at)/perf.ack", Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+type RunOutcome {
+    completed: u64,
+    digest: u64,
+    oracle: u64,
+    fifo_ok: bool,
+    empty: bool,
+    kernel_ns: u64,
+}
+
+fn expected_summary[P: plain + cross](
+    shape: Shape,
+    make: fn(u64) -> P,
+    read: fn(P) -> u64,
+) -> (u64, u64, u64) {
+    let each = shape.events / shape.producers
+    let hashes = build_pool_hashes(shape.payload, make, read)
+    let mut sched = SEED
+    let mut digest = 0u64
+    let mut oracle = SEED
+    for p in 0u64 .. shape.producers {
+        let mut state = producer_seed(p, shape.capacity, shape.payload)
+        for seq in 0u64 .. each {
+            let eid = next_u64(mut state)
+            let ph = hashes[eid & POOL_MASK]
+            let ord = p * each + seq
+            sched = fold64(fold64(sched, eid), ph)
+            digest = int.wrapping_add(digest, item_digest(p, seq, ord, eid, ph))
+            oracle = oracle_step(oracle, p, seq, ord, seq, eid, ph)
+        }
+    }
+    (sched, digest, oracle)
+}
+
+fn verify_records[P: plain + cross](
+    shape: Shape,
+    make: fn(u64) -> P,
+    read: fn(P) -> u64,
+    mut all: List[Rec],
+) -> Result[u64, String] {
+    if list.len(all) != shape.events {
+        return Error("record count mismatch")
+    }
+    list.sort(
+        mut all,
+        scoped fn(a: Rec, b: Rec) -> Order {
+            std.order.then(order.compare(a.producer, b.producer), order.compare(a.seq, b.seq))
+        },
+    )
+    let each = shape.events / shape.producers
+    let hashes = build_pool_hashes(shape.payload, make, read)
+    let mut oracle = SEED
+    let mut idx = 0u64
+    for p in 0u64 .. shape.producers {
+        let mut state = producer_seed(p, shape.capacity, shape.payload)
+        for seq in 0u64 .. each {
+            let eid = next_u64(mut state)
+            let ph = hashes[eid & POOL_MASK]
+            let rec = all[idx]
+            if rec.producer != p
+                || rec.seq != seq
+                || rec.event_id != eid
+                || rec.payload_hash != ph {
+                return Error("record mismatch at p=\(p) seq=\(seq)")
+            }
+            let ord = p * each + seq
+            oracle = oracle_step(oracle, p, seq, ord, seq, eid, ph)
+            idx += 1
+        }
+    }
+    Ok(oracle)
+}
+
+type StagedShape {
+    producers: List[Task[()]],
+    consumers: List[Task[ConsumerReport]],
+    go_txs: List[core.Client[u64]],
+    ready_rx: Inbox[u64],
+}
+
+fn stage_shape[P: plain + cross](
+    shape: Shape,
+    make: fn(u64) -> P,
+    read: fn(P) -> u64,
+    t: Tasks,
+    c: Cores,
+) -> StagedShape waits {
+    let total_workers = shape.producers + shape.consumers
+    let (ready_tx, ready_rx) = result.unwrap(conn.new::[u64](total_workers * 4, bytes 0))
+    let (
+        hello_go_tx,
+        hello_go_rx,
+    ) = result.unwrap(conn.new::[core.Client[u64]](total_workers, bytes 0))
+    let (
+        hello_addr_tx,
+        hello_addr_rx,
+    ) = result
+        .unwrap(conn.new::[core.Client[runner.mpmc_queue.Address[Event[P]]]](
+        shape.producers,
+        bytes 0,
+    ))
+    let mut go_txs: List[core.Client[u64]] = list.with_capacity(total_workers)
+    let mut consumers: List[Task[ConsumerReport]] = list.with_capacity(shape.consumers)
+    let mut producers: List[Task[()]] = list.with_capacity(shape.producers)
+    let mut addrs: List[runner.mpmc_queue.Address[Event[P]]] = list.with_capacity(shape.consumers)
+
+    let per = shape.capacity / shape.consumers
+    let item_bytes = bytes[Event[P]] + 64u64
+    let cons_room = 4194304u64
+        + per * item_bytes * 2u64
+        + if shape.record {
+            shape.events * 64u64
+        } else {
+            0u64
+        }
+    let each = shape.events / shape.producers
+    let prod_room = 4194304u64 + each * 16u64 + POOL_SIZE * item_bytes * 2u64
+
+    for me in 0u64 .. shape.consumers {
+        let (
+            addr_tx,
+            addr_rx,
+        ) = result.unwrap(conn.new::[runner.mpmc_queue.Address[Event[P]]](1, bytes 0))
+        list.push(
+            mut consumers,
+            task.spawn_unit_on(
+                t,
+                c,
+                bytes cons_room,
+                ConsumerWork(shape, me, read),
+                take addr_tx,
+                conn.client(hello_go_tx),
+                conn.client(ready_tx),
+                consumer_unit,
+            ),
+        )
+        list.push(mut addrs, result.unwrap(conn.receive(addr_rx)))
+    }
+
+    for me in 0u64 .. shape.producers {
+        list.push(
+            mut producers,
+            task.spawn_unit_on(
+                t,
+                c,
+                bytes prod_room,
+                ProducerWork(shape, me, make),
+                conn.client(hello_addr_tx),
+                conn.client(hello_go_tx),
+                conn.client(ready_tx),
+                producer_unit,
+            ),
+        )
+    }
+    drop(take hello_addr_tx)
+    drop(take hello_go_tx)
+    drop(take ready_tx)
+
+    for _ in 0u64 .. shape.producers {
+        let to = result.unwrap(conn.receive(hello_addr_rx))
+        for a in addrs {
+            result.unwrap(conn.send(to, runner.mpmc_queue.share(a)))
+        }
+    }
+    drop(take addrs)
+    drop(take hello_addr_rx)
+
+    for _ in 0u64 .. total_workers {
+        list.push(mut go_txs, result.unwrap(conn.receive(hello_go_rx)))
+    }
+    drop(take hello_go_rx)
+
+    for _ in 0u64 .. total_workers {
+        assert(result.unwrap(conn.receive(ready_rx)) == 1u64)
+    }
+    for g in go_txs {
+        result.unwrap(conn.send(g, 1u64))
+    }
+    for _ in 0u64 .. total_workers {
+        assert(result.unwrap(conn.receive(ready_rx)) == 2u64)
+    }
+
+    StagedShape(
+        producers: take producers,
+        consumers: take consumers,
+        go_txs: take go_txs,
+        ready_rx: take ready_rx,
+    )
+}
+
+fn finish_shape[P: plain + cross](
+    shape: Shape,
+    make: fn(u64) -> P,
+    read: fn(P) -> u64,
+    take staged: StagedShape,
+    kernel_ns: u64,
+) -> Result[RunOutcome, String] waits {
+    let StagedShape(
+        producers: take producers,
+        consumers: take consumers,
+        go_txs: take go_txs,
+        ready_rx: take ready_rx,
+    ) = take staged
+    for g in go_txs {
+        result.unwrap(conn.send(g, 3u64))
+    }
+    drop(take go_txs)
+    drop(take ready_rx)
+
+    for take job in take producers {
+        result.unwrap(task.join(take job))
+    }
+    let mut completed = 0u64
+    let mut digest = 0u64
+    let mut fifo_ok = true
+    let mut empty = true
+    let mut all_recs: List[Rec] = if shape.record {
+        list.with_capacity(shape.events)
+    } else {
+        list.new()
+    }
+    for take job in take consumers {
+        let rep = result.unwrap(task.join(take job))
+        completed += rep.completed
+        digest = int.wrapping_add(digest, rep.digest)
+        fifo_ok = fifo_ok && rep.fifo_ok
+        empty = empty && rep.empty
+        if shape.record {
+            for r in rep.records {
+                list.push(mut all_recs, r)
+            }
+        }
+    }
+    if completed != shape.events {
+        return Error("completed \(completed) != expected \(shape.events)")
+    }
+    if !fifo_ok {
+        return Error("per-producer FIFO order violation")
+    }
+    if !empty {
+        return Error("queue not empty at completion")
+    }
+    let oracle = if shape.record {
+        verify_records(shape, make, read, mut all_recs)?
+    } else {
+        0u64
+    }
+    Ok(RunOutcome(completed, digest, oracle, fifo_ok, empty, kernel_ns))
+}
+
+fn run_shape_check[P: plain + cross](
+    shape: Shape,
+    make: fn(u64) -> P,
+    read: fn(P) -> u64,
+    t: Tasks,
+    c: Cores,
+) -> Result[RunOutcome, String] waits {
+    let total_workers = shape.producers + shape.consumers
+    let staged = stage_shape(shape, make, read, t, c)
+    for g in staged.go_txs {
+        result.unwrap(conn.send(g, 2u64))
+    }
+    for _ in 0u64 .. total_workers {
+        assert(result.unwrap(conn.receive(staged.ready_rx)) == 3u64)
+    }
+    finish_shape(shape, make, read, take staged, 0u64)
+}
+
+fn run_shape_timed[P: plain + cross](
+    shape: Shape,
+    make: fn(u64) -> P,
+    read: fn(P) -> u64,
+    t: Tasks,
+    c: Cores,
+    clock: Clock,
+    d: Dir,
+    perf_dir: Option[String],
+) -> Result[RunOutcome, String] waits {
+    let total_workers = shape.producers + shape.consumers
+    let staged = stage_shape(shape, make, read, t, c)
+    toggle_perf(d, clone(perf_dir), "enable\n")?
+    let t0 = host.mono_ns(clock)
+    for g in staged.go_txs {
+        result.unwrap(conn.send(g, 2u64))
+    }
+    for _ in 0u64 .. total_workers {
+        assert(result.unwrap(conn.receive(staged.ready_rx)) == 3u64)
+    }
+    let kernel_ns = host.mono_ns(clock) - t0
+    toggle_perf(d, clone(perf_dir), "disable\n")?
+    finish_shape(shape, make, read, take staged, kernel_ns)
+}
+
+fn refuse_run[P: plain + cross](
+    cap: u64,
+    payload: u64,
+    make: fn(u64) -> P,
+    read: fn(P) -> u64,
+) -> Result[(u64, u64, bool, u64), String] waits {
+    let pool = build_pool(payload, make)
+    let hashes = build_pool_hashes(payload, make, read)
+    let mut state = producer_seed(0u64, cap, payload)
+
+    let (addr, mut from) = result.unwrap(runner.mpmc_queue.open::[Event[P]](cap, 1u64))
+    let mut out = runner.mpmc_queue.producer([take addr], 0u64)
+
+    let mut expected_ids: List[u64] = list.with_capacity(cap + 48)
+    let mut enqueued = 0u64
+    let mut refused = 0u64
+
+    for seq in 0u64 .. cap {
+        let eid = next_u64(mut state)
+        list.push(mut expected_ids, eid)
+        let ev = Event(tag: seq, event_id: eid, body: pool[eid & POOL_MASK])
+        match runner.mpmc_queue.try_enqueue(mut out, ev) {
+            Ok(()) => {
+                enqueued += 1
+            },
+            Error(_) => return Error("unexpected refusal before capacity at \(seq)"),
+        }
+    }
+    for extra in 0u64 .. 32u64 {
+        let ev = Event(tag: cap + extra, event_id: extra, body: pool[extra & POOL_MASK])
+        match runner.mpmc_queue.try_enqueue(mut out, ev) {
+            Ok(()) => return Error("admitted past capacity"),
+            Error(Full(_)) => {
+                refused += 1
+            },
+            Error(Closed(_)) => return Error("closed unexpectedly"),
+        }
+    }
+
+    let mut oracle = SEED
+    let mut completed = 0u64
+    for seq in 0u64 .. 32u64 {
+        let Ok(ev) = runner.mpmc_queue.try_dequeue(mut from) else {
+            return Error("missing item during partial drain")
+        }
+        let eid = expected_ids[seq]
+        let ph = read(ev.body)
+        if ev.tag != seq || ev.event_id != eid || ph != hashes[eid & POOL_MASK] {
+            return Error("payload or order mismatch in refuse partial drain")
+        }
+        oracle = oracle_step(oracle, 0u64, seq, seq, completed, eid, ph)
+        completed += 1
+    }
+
+    for k in 0u64 .. 32u64 {
+        let seq = cap + k
+        let eid = next_u64(mut state)
+        list.push(mut expected_ids, eid)
+        let ev = Event(tag: seq, event_id: eid, body: pool[eid & POOL_MASK])
+        match runner.mpmc_queue.try_enqueue(mut out, ev) {
+            Ok(()) => {
+                enqueued += 1
+            },
+            Error(_) => return Error("refused after draining 32 slots"),
+        }
+    }
+    for extra in 0u64 .. 16u64 {
+        let ev = Event(tag: cap + 32 + extra, event_id: extra, body: pool[extra & POOL_MASK])
+        match runner.mpmc_queue.try_enqueue(mut out, ev) {
+            Ok(()) => return Error("admitted past capacity on second fill"),
+            Error(Full(_)) => {
+                refused += 1
+            },
+            Error(Closed(_)) => return Error("closed unexpectedly"),
+        }
+    }
+
+    for seq in 32u64 .. (cap + 32u64) {
+        let Ok(ev) = runner.mpmc_queue.try_dequeue(mut from) else {
+            return Error("missing item during full drain")
+        }
+        let eid = expected_ids[seq]
+        let ph = read(ev.body)
+        if ev.tag != seq || ev.event_id != eid || ph != hashes[eid & POOL_MASK] {
+            return Error("payload or order mismatch in refuse drain")
+        }
+        oracle = oracle_step(oracle, 0u64, seq, seq, completed, eid, ph)
+        completed += 1
+    }
+    let mid_empty = match runner.mpmc_queue.try_dequeue(mut from) {
+        Error(Empty) => true,
+        Ok(..) | Error(Closed | Capacity(..)) => false,
+    }
+    if !mid_empty {
+        return Error("queue not empty after full drain")
+    }
+
+    for k in 0u64 .. 16u64 {
+        let seq = cap + 32u64 + k
+        let eid = next_u64(mut state)
+        list.push(mut expected_ids, eid)
+        let ev = Event(tag: seq, event_id: eid, body: pool[eid & POOL_MASK])
+        result.unwrap(runner.mpmc_queue.enqueue(mut out, ev))
+        enqueued += 1
+    }
+    for k in 0u64 .. 16u64 {
+        let seq = cap + 32u64 + k
+        let ev = result.unwrap(runner.mpmc_queue.dequeue(mut from))
+        let eid = expected_ids[seq]
+        let ph = read(ev.body)
+        if ev.tag != seq || ev.event_id != eid || ph != hashes[eid & POOL_MASK] {
+            return Error("payload or order mismatch in blocking burst")
+        }
+        oracle = oracle_step(oracle, 0u64, seq, seq, completed, eid, ph)
+        completed += 1
+    }
+
+    drop(take out)
+    let end_empty = match runner.mpmc_queue.try_dequeue(mut from) {
+        Error(Empty | Closed) => true,
+        Ok(..) | Error(Capacity(..)) => false,
+    }
+    drop(take from)
+    if enqueued != completed {
+        return Error("enqueued != completed")
+    }
+    Ok((completed, refused, end_empty, oracle))
+}
+
+fn parse_u64(argv: Args, at: u64) -> Result[u64, String] {
+    let Some(text) = args.get(argv, at) else {
+        return Error("missing numeric argument at \(at)")
+    }
+    let n: u64 = int.parse(text) ?=> |_| "invalid u64: \(text)"
+    Ok(n)
+}
+
+fn validate_shape(p: u64, c: u64, cap: u64, payload: u64, events: u64) -> Result[Shape, String] {
+    if p != 1 && p != 2 && p != 4 && p != 8 {
+        return Error("producers must be 1, 2, 4, or 8")
+    }
+    if c != 1 && c != 2 && c != 4 && c != 8 {
+        return Error("consumers must be 1, 2, 4, or 8")
+    }
+    if cap != 64 && cap != 1024 && cap != 65536 {
+        return Error("capacity must be 64, 1024, or 65536")
+    }
+    if payload != 0 && payload != 8 && payload != 64 && payload != 256 {
+        return Error("payload must be 0, 8, 64, or 256")
+    }
+    if events == 0 || events % p != 0 {
+        return Error("events must be positive and divisible by producers")
+    }
+    Ok(Shape(
+        producers: p,
+        consumers: c,
+        capacity: cap,
+        payload,
+        events,
+        batch: chosen_batch(cap, c),
+        record: false,
+    ))
+}
+
+fn dispatch_inputs(shape: Shape) -> (u64, u64, u64) {
+    match shape.payload {
+        0 => expected_summary(shape, make_p0, hash_p0),
+        8 => expected_summary(shape, make_p8, hash_p8),
+        64 => expected_summary(shape, make_p64, hash_p64),
+        _ => expected_summary(shape, make_p256, hash_p256),
+    }
+}
+
+fn dispatch_run_check(shape: Shape, t: Tasks, c: Cores) -> Result[RunOutcome, String] waits {
+    match shape.payload {
+        0 => run_shape_check(shape, make_p0, hash_p0, t, c),
+        8 => run_shape_check(shape, make_p8, hash_p8, t, c),
+        64 => run_shape_check(shape, make_p64, hash_p64, t, c),
+        _ => run_shape_check(shape, make_p256, hash_p256, t, c),
+    }
+}
+
+fn dispatch_run_timed(
+    shape: Shape,
+    t: Tasks,
+    c: Cores,
+    clock: Clock,
+    d: Dir,
+    perf_dir: Option[String],
+) -> Result[RunOutcome, String] waits {
+    match shape.payload {
+        0 => run_shape_timed(shape, make_p0, hash_p0, t, c, clock, d, perf_dir),
+        8 => run_shape_timed(shape, make_p8, hash_p8, t, c, clock, d, perf_dir),
+        64 => run_shape_timed(shape, make_p64, hash_p64, t, c, clock, d, perf_dir),
+        _ => run_shape_timed(shape, make_p256, hash_p256, t, c, clock, d, perf_dir),
+    }
+}
+
+fn dispatch_refuse(cap: u64, payload: u64) -> Result[(u64, u64, bool, u64), String] waits {
+    match payload {
+        0 => refuse_run(cap, payload, make_p0, hash_p0),
+        8 => refuse_run(cap, payload, make_p8, hash_p8),
+        64 => refuse_run(cap, payload, make_p64, hash_p64),
+        _ => refuse_run(cap, payload, make_p256, hash_p256),
+    }
+}
+
+fn run_cli(
+    argv: Args,
+    d: Dir,
+    t: Tasks,
+    c: Cores,
+    clock: Clock,
+    out: Stdout,
+) -> Result[(), String] waits {
+    let Some(mode) = args.get(argv, 0) else {
+        return Error("usage: inputs|check|time P C CAP PAYLOAD EVENTS [DIR] | refuse CAP PAYLOAD")
+    }
+    if mode == "refuse" {
+        let cap = parse_u64(argv, 1)?
+        let payload = parse_u64(argv, 2)?
+        let _ = validate_shape(1, 1, cap, payload, 1)?
+        let (completed, refused, empty, oracle) = dispatch_refuse(cap, payload)?
+        let e = if empty {
+            1u64
+        } else {
+            0u64
+        }
+        stdout.write(
+            out, "{\"mode\":\"refuse\",\"cap\":\(cap),\"payload\":\(payload),\"completed\":\(completed),\"refused\":\(refused),\"empty\":\(e),\"oracle\":\"\(hex64(oracle))\"}\n",
+        )
+            ?=> |_| "stdout"
+        return Ok(())
+    }
+    let p = parse_u64(argv, 1)?
+    let cons = parse_u64(argv, 2)?
+    let cap = parse_u64(argv, 3)?
+    let payload = parse_u64(argv, 4)?
+    let events = parse_u64(argv, 5)?
+    let mut shape = validate_shape(p, cons, cap, payload, events)?
+
+    if mode == "inputs" {
+        let (sched, digest, oracle) = dispatch_inputs(shape)
+        stdout.write(
+            out, "{\"mode\":\"inputs\",\"p\":\(p),\"c\":\(cons),\"cap\":\(cap),\"payload\":\(payload),\"events\":\(events),\"schedule\":\"\(hex64(sched))\",\"digest\":\"\(hex64(digest))\",\"oracle\":\"\(hex64(oracle))\"}\n",
+        )
+            ?=> |_| "stdout"
+        return Ok(())
+    }
+    if mode == "check" {
+        shape.record = true
+        let res = dispatch_run_check(shape, t, c)?
+        let (_, exp_digest, exp_oracle) = dispatch_inputs(shape)
+        if res.digest != exp_digest || res.oracle != exp_oracle {
+            return Error("oracle digest drift")
+        }
+        let e = if res.empty {
+            1u64
+        } else {
+            0u64
+        }
+        let f = if res.fifo_ok {
+            1u64
+        } else {
+            0u64
+        }
+        stdout.write(
+            out, "{\"shape\":\"\(p)p\(cons)c-cap\(cap)-\(payload)b\",\"events\":\(events),\"completed\":\(res.completed),\"dropped\":0,\"empty\":\(e),\"fifo_ok\":\(f),\"oracle\":\"\(hex64(res.oracle))\",\"digest\":\"\(hex64(res.digest))\"}\n",
+        )
+            ?=> |_| "stdout"
+        return Ok(())
+    }
+    if mode == "time" {
+        let mut perf_dir: Option[String] = None
+        if let Some(at) = args.get(argv, 6) {
+            if result.is_ok(std.dir.stat(d, "\(at)/perf.ctl")) {
+                perf_dir = Some(clone(at))
+            }
+        }
+        let res = dispatch_run_timed(shape, t, c, clock, d, perf_dir)?
+        let e = if res.empty {
+            1u64
+        } else {
+            0u64
+        }
+        stdout.write(
+            out, "{\"ops\":\(events),\"completed\":\(res.completed),\"dropped\":0,\"empty\":\(e),\"digest\":\"\(hex64(res.digest))\",\"kernel_ns\":\(res.kernel_ns)}\n",
+        )
+            ?=> |_| "stdout"
+        return Ok(())
+    }
+    Error("unknown mode: \(mode)")
+}
+
+pub fn main(
+    argv: Args,
+    d: Dir,
+    t: Tasks,
+    c: Cores,
+    clock: Clock,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    if let Error(why) = run_cli(argv, d, t, c, clock, out) {
+        let _ = stderr.write(err, "\(why)\n")
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}
