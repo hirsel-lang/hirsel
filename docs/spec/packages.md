@@ -1603,13 +1603,18 @@ at run time.
 
 **Kinds.** The launch grant kinds, without parameters, are `Dir`, `Net`,
 `Clock`, `Random`, `Stdout`, `Stderr`, `Stdin`, `Env`, `Process`, `Tasks`, `Args`, `RawArgs`, `Secret`,
-`Foreign`, `Exec`, `HostExec`, `ControllingTerminal`, `Cred`, `Compiler`, `Loader`, `Places`, `Seed` and `Telemetry`. `Places` and `Seed`
+`Foreign`, `Exec`, `HostExec`, `ControllingTerminal`, `Cred`, `Compiler`, `Loader`, `Places`, `Ref`, `Seed` and `Telemetry`. `Places` and `Seed`
 are separate kinds: code that reads its own Place's seed reaches `Seed` and not `Places`, which
 creates and reaches class children. Loading an entry or creating a slot
 through a designated pool reaches `Loader` ([PACK-14](packing.md#pack-14-loading-and-calling-an-entry)). Checking through the explicit PACK-3
 capability charges `Compiler`, including through a library. List each kind at most once, in any order; any other
 string is refused (`bad authority`, section 9). A list never narrows a parameter: `Dir` covers
 every directory the code is given, and `Foreign` every foreign interface.
+
+A dependency that calls `places.call` on a supplied `places.Ref[A, R]` needs only
+`authority: [Ref]`. A dependency that also creates the reference with `places.ref` needs
+`Places`. Under [CAP-10](capabilities.md#cap-10-reachability), `authority: [Places]` covers
+both kinds. The library card still records each kind the dependency reaches.
 
 **Operations.** A provider operation reaches every grant kind exercised by its
 authority operands. Signing with a secret and a random provider reaches both `Secret`
@@ -1660,7 +1665,7 @@ unresolved`, section 9);
 there is no wildcard kind that admits it.
 
 **The check.** For every row R of the workspace that binds a package B, whether a member's,
-a published or a git row, `reached(B)` must be a subset of R's list. The row's own list is the
+a published or a git row, R's list must cover every kind in `reached(B)`. The row's own list is the
 only ceiling, so a member that binds B directly can narrow what a deeper binding of B allows,
 and no row widens another. A refusal names the row, B, each extra kind and its least witness
 path from an export of B to the operation (`authority exceeded`, section 9). A toolchain

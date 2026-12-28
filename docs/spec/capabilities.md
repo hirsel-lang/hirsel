@@ -694,6 +694,10 @@ Every other way a value reaches code, through a constant, a closure's environmen
 bytes, a type argument or a constant's initialiser, carries no capability that did not come
 from one of these three. So a function's authority is what its arguments hold (CAP-3).
 
+With the `Refer` right, `places.ref` attenuates `Places` to a `Ref[A, R]` for one entry
+of one birth. A [dependency ceiling](packages.md#11-dependency-authority) that permits
+`Places` therefore covers `Ref` operations. A `Ref` ceiling alone cannot authorize `Places`.
+
 Each rule below closes one path by which a capability could appear anywhere else. Each is
 checked before any code runs.
 
