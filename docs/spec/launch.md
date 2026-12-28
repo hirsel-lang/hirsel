@@ -4835,7 +4835,10 @@ read it from the same serving record. Fleet's claim protocol is specified in
   that the group incarnation is registered and active. It opens one private
   stream to the kit's assembly worker through host-run on the first admission.
   The worker can write the code store and assembly files. It has no network,
-  Secret, Store, group directory or custody access. The launcher forwards only
+  Secret, Store, group directory or custody access. On Linux with a delegated
+  cgroup it can read its own `memory.events` and `memory.max`. It reports a
+  compiler killed at that limit (2 GiB) only when both `oom` and `oom_kill`
+  increased during the compiler run. The launcher forwards only
   events for open attempts on that stream. If the worker exits, each open
   attempt gets one `Unassembled` failure. The next admission opens a new
   session. The launcher never resubmits the failed attempts.
