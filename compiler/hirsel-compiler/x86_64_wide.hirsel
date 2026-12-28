@@ -1543,33 +1543,33 @@ fn wide_row(o: machine.Op) -> Option[u64] {
     None
 }
 
-// Resolve a general register that still names a fixed frame address. A register whose latest
-// definition is anything else is deliberately unknown, since its address may reach a vector row.
-fn wide_frame_address(ops: List[machine.Op], at: u64, r: u8) -> Option[machine.Sum] {
+// The frame offset a general register names at event `e`, from its latest definition in the same run
+// of the same block. Another path may reach a block's start or its exits with another address.
+fn wide_frame_address(events: List[(At, WideEvent)], e: u64, r: u8) -> Option[i64] {
     if r == machine.RBP {
-        return Some(
-            machine.Sum(
-                base: machine.RBP,
-                index: machine.NO_REG,
-                shift: 0,
-                offset: 0,
-            ),
-        )
+        return Some(0)
     }
     if r >= 16 {
         return None
     }
-    let mut k = at
+    let mut next = events[e].0
+    let mut k = e
     while k > 0 {
         k -= 1
-        let (_, defs) = op_effect(0, [ops[k]], 0)
+        let (at, WideRun(o)) = view events[k] else {
+            return None
+        }
+        if at.block != next.block || at.op > next.op {
+            return None
+        }
+        next = at
+        let (_, defs) = op_effect(0, [o], 0)
         if defs & reg_bit(r) != 0 {
-            if let machine.Address(dst: d, at: x) = ops[k]
-                && d == r
-                && x.base == machine.RBP
-                && x.index == machine.NO_REG
-            {
-                return Some(x)
+            if let machine.Address(
+                dst: d,
+                at: x,
+            ) = o && d == r && x.base == machine.RBP && x.index == machine.NO_REG {
+                return Some(int.widen(x.offset))
             }
             return None
         }
@@ -1582,8 +1582,8 @@ fn wide_frame_address(ops: List[machine.Op], at: u64, r: u8) -> Option[machine.S
 // frame values at all, which is the local array case. Unknown or overlapping addresses remain a
 // refusal.
 fn wide_local_store(
-    ops: List[machine.Op],
-    at: u64,
+    events: List[(At, WideEvent)],
+    e: u64,
     x: machine.Sum,
     width: u8,
     rows: List[u64],
@@ -1592,19 +1592,20 @@ fn wide_local_store(
     if width >= 16 {
         return false
     }
-    let Some(frame) = wide_frame_address(ops, at, x.base) else {
+    let Some(frame) = wide_frame_address(events, e, x.base) else {
         return false
     }
     if x.index != machine.NO_REG {
         return list.is_empty(rows) && list.is_empty(slots)
     }
+    let at = frame + int.widen::[i32, i64](x.offset)
     for s in rows {
-        if meets_slot(int.widen(frame.offset), int.widen(width), s) {
+        if meets_slot(at, int.widen(width), s) {
             return false
         }
     }
     for s in slots {
-        if meets_slot(int.widen(frame.offset), int.widen(width), s) {
+        if meets_slot(at, int.widen(width), s) {
             return false
         }
     }
@@ -1613,7 +1614,7 @@ fn wide_local_store(
 
 // The frame places the loop may keep in registers, and whether it may leave them unwritten until
 // it ends. Any address but a fixed place in the frame may point at any of them.
-fn wide_rows(ops: List[machine.Op], slots: List[u64]) -> (List[u64], bool) {
+fn wide_rows(w: WideLoop, ops: List[machine.Op], slots: List[u64]) -> (List[u64], bool) {
     let mut rows: List[u64] = []
     let mut read = false
     for o in view ops {
@@ -1621,12 +1622,15 @@ fn wide_rows(ops: List[machine.Op], slots: List[u64]) -> (List[u64], bool) {
             list.push(mut rows, s)
         }
     }
-    for j in 0u64 .. list.len(ops) {
-        let o = ops[j]
+    // The moves on the ways out name no memory but slots.
+    for e in 0u64 .. list.len(w.events) {
+        let WideRun(o) = view w.events[e].1 else {
+            continue
+        }
         if let machine.LoadAt(at: x, ..) = o && wide_place(x) == None {
             read = true
         } else if let machine.StoreAt(at: x, width: width, ..) = o && wide_place(x) == None {
-            if !wide_local_store(ops, j, x, width, rows, slots) {
+            if !wide_local_store(w.events, e, x, width, rows, slots) {
                 return ([], false)
             }
         }
@@ -4872,7 +4876,7 @@ fn wide_plan(
     if !wide_frame(ops, slots) {
         return Ok(None)
     }
-    let (take found, sink) = wide_rows(ops, slots)
+    let (take found, sink) = wide_rows(w, ops, slots)
     let mut rows = take found
     let mut private: Map[u64, bool] = map.new()
     for s in slots {

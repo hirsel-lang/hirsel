@@ -4855,3 +4855,139 @@ fn x86_wide_pick_bitwise_select_emits_vblendvps_and_matches_scalar() {
         assert(out64[i] == want, "u64 i=\(i)")
     }
 }
+
+// Four rows of a local array that a loop changes, one of them kept in the frame because a varying
+// index reads it later. `turn` runs in the loop before the rows change.
+fn few_rows_kernel(turn: String) -> String {
+    let mut s =
+        #|fn f(mut x: Inline[u32, 32], mut y: Inline[u64, 2], n: u64, pick: u64) noalloc {
+        #|    let mut s: Inline[Simd[u32, 8], 4] = [simd.splat(0); 4]
+        #|    s[0] = inline.lanes(x, 0)
+        #|    s[1] = inline.lanes(x, 8)
+        #|    s[2] = inline.lanes(x, 16)
+        #|    s[3] = inline.lanes(x, 24)
+        #|    for i in 0u64 .. n {
+        #|
+    string.push(mut s, turn)
+    string.push(
+        mut s,
+        #|        s[0] = simd.wrapping_add(s[0], s[2]) ^ (s[3] >> 7)
+        #|        s[1] = simd.wrapping_add(s[1], s[3]) ^ (s[0] >> 7)
+        #|        s[2] = simd.wrapping_add(s[2], s[1]) ^ (s[0] >> 9)
+        #|    }
+        #|    inline.set_lanes(mut x, 0, s[pick & 3])
+        #|}
+        #|
+        ,
+    )
+    s
+}
+
+// Whether the wide loop of `p` keeps its frame row in a register all the way round.
+fn row_held(b: ir.Body, live: liveness.Live, take p: machine.Plan) -> bool {
+    let loops = wide_loops(result.unwrap(x86_64.encode_target(b, live, take p, 0, false)))
+    assert(list.len(loops) == 1)
+    !list.contains(loops[0], 0x16F) && !list.contains(loops[0], 0x17F)
+}
+
+// The block of `p` that adds vectors in the loop, and the first frame byte of the row it changes.
+fn row_turn(p: machine.Plan) -> (u64, i32) {
+    for i in 0u64 .. list.len(p.blocks) {
+        let mut adds = false
+        let mut low = 0u64
+        for o in view p.blocks[i].ops {
+            if let machine.Pack(op: machine.PackAddI32, ..) = o {
+                adds = true
+            }
+            if let machine.Lea(slot: s, ..) = o && s > low {
+                low = s
+            }
+        }
+        if adds && low != 0 {
+            return (i, -8i32 - int.truncate::[u64, i32](low))
+        }
+    }
+    fail("no vector loop with a frame row")
+}
+
+fn frame_address(r: u8, off: i32) -> machine.Op {
+    machine.Address(dst: r, at: ymm_slot(off))
+}
+
+fn word_store(r: u8, off: i32) -> machine.Op {
+    let at = machine.Sum(base: r, index: machine.NO_REG, shift: 0, offset: off)
+    machine.StoreAt(src: machine.RDI, at: at, width: 8)
+}
+
+// A word stored through a frame address may meet the row from either side of the address, so the
+// bytes written decide, wherever the address itself points.
+@test
+fn x86_wide_loops_hold_no_row_a_displaced_frame_store_meets() {
+    let b = compiled_packed_body(few_rows_kernel(""))
+    let Ok((take p, _, take live)) = direct.native_selection(b) else {
+        fail("vector selection")
+    }
+    let (turn, row) = row_turn(p)
+    assert(row_held(b, live, clone(p)))
+    for (
+        from,
+        off,
+        held,
+    ) in [
+        (32i32, 0i32, true),
+        (32i32, -1i32, false),
+        (32i32, -16i32, false),
+        (32i32, -39i32, false),
+        (32i32, -40i32, true),
+        (48i32, -16i32, true),
+        (48i32, -17i32, false),
+        (-16i32, 16i32, false),
+    ] {
+        let mut q = clone(p)
+        list.insert(mut q.blocks[turn].ops, 0, frame_address(machine.RAX, row + from))
+        list.insert(mut q.blocks[turn].ops, 1, word_store(machine.RAX, off))
+        list.insert(mut q.blocks[turn].ops, 2, word_store(machine.RAX, off))
+        assert(row_held(b, live, take q) == held, "\(from) \(off)")
+    }
+}
+
+// Where two ways meet, a register that names the frame on one may point anywhere on the other.
+@test
+fn x86_wide_loops_hold_no_row_past_a_store_whose_address_depends_on_the_way() {
+    let arm = "        if i & pick == 0 {\n            y[1] = i\n        }\n"
+    let b = compiled_packed_body(few_rows_kernel(arm))
+    let Ok((take p, _, take live)) = direct.native_selection(b) else {
+        fail("vector selection")
+    }
+    let (turn, row) = row_turn(p)
+    let mut fork: Option[u64] = None
+    let mut other: Option[u64] = None
+    for i in 0u64 .. list.len(p.blocks) {
+        for o in view p.blocks[i].ops {
+            if let machine.Arith(op: machine.And, ..) = o && fork == None {
+                fork = Some(i)
+            }
+            if let machine.Store(..) = o && fork != None && other == None {
+                other = Some(i)
+            }
+        }
+    }
+    let (Some(f), Some(a)) = (fork, other) else {
+        fail("the loop never forks")
+    }
+    assert(f != a && a != turn && f != turn)
+    for (one_way, held) in [(true, true), (false, false)] {
+        let mut q = clone(p)
+        list.insert(mut q.blocks[f].ops, 0, frame_address(machine.RAX, row + 32))
+        list.insert(
+            mut q.blocks[a].ops,
+            0,
+            machine.Move(dst: machine.Reg(machine.RAX), src: machine.Reg(machine.R8)),
+        )
+        list.insert(mut q.blocks[turn].ops, 0, word_store(machine.RAX, 0))
+        if one_way {
+            list.insert(mut q.blocks[turn].ops, 0, frame_address(machine.RAX, row + 32))
+        }
+        assert(row_held(b, live, take q) == held, "\(one_way)")
+    }
+}
