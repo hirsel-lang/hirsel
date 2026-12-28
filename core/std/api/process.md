@@ -67,8 +67,10 @@ through cleanup to survive further signals, or drop it before cleanup to
 let another Ctrl-C interrupt the cleanup.
 
 ```hirsel
-let mut stops = host.stops(p)
-let signal = host.next_stop(mut stops)
+fn wait_for_stop(p: Process) -> StopSignal waits {
+    let mut stops = host.stops(p)
+    host.next_stop(mut stops)
+}
 ```
 
 `host.stops(p: Process) -> Stops waits noalloc` starts listening immediately.
