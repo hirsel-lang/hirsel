@@ -221,7 +221,7 @@ pub type Limits: send {
     decode: bool,             // offer gzip and zstd; decode gzip, deflate and zstd
     continue_ns: u64,         // how long upload_continue waits for 100 (Continue)
     connect_ns: Option[u64],  // optional connect/slot-wait timeout alongside the absolute deadline
-    silence_ns: Option[u64],   // optional per-read silence timeout alongside the absolute deadline
+    silence_ns: Option[u64],  // optional per-read silence timeout alongside the absolute deadline
     family: Option[AddressFamily] // optional IPv4-only or IPv6-only dialing
 }
 pub type Timing: key + send {
