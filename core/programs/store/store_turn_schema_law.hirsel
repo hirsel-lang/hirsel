@@ -473,3 +473,157 @@ fn turn_batch_indexed_schema_matches_serial_prefixes(tasks: Tasks) -> Result[(),
     }
     Ok(())
 }
+
+// One Head turn of transfers: two typed reads and two writes per call over the
+// send-once turn path. See tools/perf/head-turn.
+type TurnTransferRow {
+    from_id: u32,
+    to_id: u32,
+}
+
+const TRANSFER_ACCOUNTS: u32 = 100000u32
+
+const TRANSFER_BALANCE: u64 = 1000000000u64
+
+fn turn_transfer(
+    mut tx: Tx,
+    accounts: Table[u32, u64],
+    row: TurnTransferRow,
+) -> Result[u64, Error] {
+    let from = option.unwrap(fetch(tx, accounts, row.from_id)?)
+    let to = option.unwrap(fetch(tx, accounts, row.to_id)?)
+    put(mut tx, accounts, row.from_id, from - 1u64)?
+    put(mut tx, accounts, row.to_id, to + 1u64)?
+    Ok(info(mut tx).id.version)
+}
+
+pub fn turn_transfer_main(
+    argv: Args,
+    dir: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    out: Stdout,
+) -> Result[(), Exit] waits {
+    let mode = option.unwrap(args.get(argv, 0u64))
+    let width = result.unwrap(std.int.parse_uint(option.unwrap(args.get(argv, 1u64)), 10u32))
+    let rounds = result.unwrap(std.int.parse_uint(option.unwrap(args.get(argv, 2u64)), 10u32))
+    assert(width > 0u64 && rounds > 0u64)
+    let journaled = match mode {
+        "transfer" => false,
+        "transfer-journal" => true,
+        _ => fail("expected transfer or transfer-journal"),
+    }
+    let mut db = if journaled {
+        let plan = result.unwrap(bind_settings(Directory, 1074790400u64, default_settings()))
+        result.unwrap(open_funded(tasks, disk_test_directory(dir), clock, random, plan))
+    } else {
+        let plan = result.unwrap(bind_settings(Memory, 1074790400u64, default_settings()))
+        memory_funded(clock, random, plan)
+    }
+    let accounts = result
+        .unwrap(bind_declaration(
+        mut db,
+        Migrate,
+        fn(mut d) -> Result[Table[u32, u64], Error] {
+            let declared = declare_table_with(
+                mut d,
+                "accounts",
+                std.codec.key_u32(),
+                std.codec.of_u64(),
+            )?
+            finish(mut d, take declared)
+        },
+    ))
+    let mut next = 0u32
+    while next < TRANSFER_ACCOUNTS limit 100 {
+        let start = next
+        let Committed(
+            _,
+        ) = result.unwrap(run_scoped(
+            mut db,
+            None,
+            scoped fn(mut tx: Tx) -> Result[(), Error] {
+                for id in start .. start + 1000u32 {
+                    put(mut tx, accounts, id, TRANSFER_BALANCE)?
+                }
+                Ok(())
+            },
+        )) else {
+            fail("seed accounts")
+        }
+        next += 1000u32
+    }
+    if journaled {
+        assert(manage_journal_groups(mut db))
+    }
+    let start = main_commit_version(db)
+    let mut elapsed = 0u64
+    let mut turns = 0u64
+    let mut seed = 0x9e3779b97f4a7c15u64
+    let mut rows: List[TurnTransferRow] = list.with_capacity(width)
+    for round in 0u64 .. rounds {
+        list.clear(mut rows)
+        for _ in 0u64 .. width {
+            seed = int.wrapping_add(int.wrapping_mul(seed, 6364136223846793005u64), 1u64)
+            let from: u32 = int.narrow((seed >> 33u64) % int.widen(TRANSFER_ACCOUNTS))
+            let step: u32 = int.narrow(
+                (seed >> 13u64) % (int.widen(TRANSFER_ACCOUNTS) - 1u64) + 1u64,
+            )
+            list.push(
+                mut rows,
+                TurnTransferRow(from_id: from, to_id: (from + step) % TRANSFER_ACCOUNTS),
+            )
+        }
+        let mut last: Option[Ticket] = None
+        let before = host.mono_ns(clock)
+        for i in 0u64 .. width {
+            // A full journal group closes the turn early.
+            if !turn_batch_active(db) {
+                let _ = result.unwrap(begin_turn_batch(mut db))
+                turns += 1u64
+            }
+            let row = view rows[i]
+            let Committed(
+                take done,
+            ) = result
+                .unwrap(run_draft_in_turn(
+                mut db,
+                Some(TURN_SCHEMA_STEPS),
+                scoped fn(mut d: BodyDraft, w: WriteIndexes) -> Result[u64, Error] {
+                    apply_body(
+                        mut d,
+                        w,
+                        scoped fn(mut tx: Tx) -> Result[u64, Error] {
+                            turn_transfer(mut tx, accounts, row)
+                        },
+                    )
+                },
+            )) else {
+                fail("transfer was refused")
+            }
+            assert(done.value == start + round * width + i + 1u64)
+            last = Some(done.ticket)
+        }
+        result.unwrap(end_turn_batch(mut db))
+        if journaled {
+            let _ = result.unwrap(submit_journal_group(mut db, true))
+        }
+        elapsed += host.mono_ns(clock) - before
+        result.unwrap(durable(mut db, option.unwrap(last)))
+    }
+    let calls = rounds * width
+    assert(main_commit_version(db) == start + calls)
+    let mut sum = 0u64
+    let source = result.unwrap(reader(db))
+    let at = snapshot(db)
+    for id in 0u32 .. TRANSFER_ACCOUNTS {
+        sum += option.unwrap(result.unwrap(get(source, at, accounts, id)))
+    }
+    assert(sum == int.widen(TRANSFER_ACCOUNTS) * TRANSFER_BALANCE)
+    result
+        .unwrap(stdout.write(
+        out, "\(mode) width=\(width) calls=\(calls) turns=\(turns) head_ns=\(elapsed)\n",
+    ))
+    Ok(())
+}

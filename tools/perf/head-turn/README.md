@@ -12,10 +12,22 @@ its test manifest entry in both builds.
     --grant Stdout --set build.root_limit=536870912 -o "$RUN/$arm"
 ```
 
+Those rows run one blind `put` per call. Build the Store's transfer entry for
+two typed reads and two writes per call without the runner. It takes the modes
+`transfer` (resident) and `transfer-journal` (Directory journal), so their
+difference is the journal's cost per call.
+
+```bash
+"$HIRSEL" test core/programs/store --package-store core/vendor --frozen \
+    --release --entry store@1/store/turn_transfer_main --dir . \
+    --grant Args --grant Clock --grant Random --grant Tasks \
+    --grant Stdout --set build.root_limit=1610612736 -o "$RUN/$arm-transfer"
+```
+
 Each row in `cases` supplies the mode, calls per turn and turn count. The
 single-call rows show what each turn costs before calls share it. Set `CPU` to an
-idle physical core and `RUN` to an absolute scratch directory with the two
-images named A and B. Run from the checkout root.
+idle physical core and `RUN` to an absolute scratch directory with the images
+named A, B, A-transfer and B-transfer. Run from the checkout root.
 
 ```bash
 set -euo pipefail
@@ -25,8 +37,10 @@ while read -r mode width rounds; do
         for arm in A B B A; do
             i=$((i + 1))
             row="$RUN/$mode.$width.$block.$i.$arm"
+            image="$RUN/$arm"
+            case $mode in transfer*) image="$image-transfer" ;; esac
             taskset -c "$CPU" perf stat -x, -e instructions:u,cycles:u -o "$row.perf" \
-                /usr/bin/time -f %M -o "$row.kib" "$RUN/$arm" "$mode" "$width" "$rounds" \
+                /usr/bin/time -f %M -o "$row.kib" "$image" "$mode" "$width" "$rounds" \
                 > "$row.out"
         done
     done
@@ -39,6 +53,9 @@ process, including input construction and checks. Each write replaces one row.
 The driver checks every versioned reply and issue before advancing the cursor,
 then checks the final row and version. A failed check exits without a timing row.
 
-This measures resident Store CPU work. The runner law
+Runs of one row at two turn counts share their setup: the difference in
+`instructions:u` over the difference in calls is the cost of one call.
+
+The runner rows measure resident Store CPU work. The runner law
 `ordered_writer_turn_matches_single_call_prefixes` separately exercises the
 Directory journal, crash recovery and retained replies at each prefix.
