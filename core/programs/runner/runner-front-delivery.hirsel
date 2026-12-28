@@ -34,7 +34,7 @@ type FrontPlan: send =
     | InvokeLocal(u64, LocalSend, Option[store.GrantOrigin])
     | InvokeRecovered(Send, store.GrantOrigin)
     | InvokeGranted(FrontGrantedLaunch, Caller, Bytes, u64)
-    | Computed(u64, Outcome)
+    | InvokeCompute(u64, own[send] fn(Bytes) -> Outcome, Bytes)
     | ReadView(FrontRead)
 
 type FrontRead: send {
@@ -63,6 +63,43 @@ type FrontGrantedLaunch: send {
         take Bytes,
         take Sender[HttpGrantNote],
     ) -> Result[Task[Outcome], Capacity],
+}
+
+type FrontComputeEvent: send = ComputeDone(Outcome) | ComputeCancelled
+
+type FrontComputeWork: send {
+    run: own[send] fn(Bytes) -> Outcome,
+    arg: Bytes,
+    answer: Sender[FrontComputeEvent],
+}
+
+fn run_front_compute(take work: FrontComputeWork) waits {
+    let outcome = (work.run)(work.arg)
+    let _ = channel.send(work.answer, ComputeDone(take outcome))
+}
+
+type FrontComputeWatch: send {
+    clock: Clock,
+    end: u64,
+    cancelled: Latest[bool],
+    answer: Sender[FrontComputeEvent],
+}
+
+fn watch_front_compute(take work: FrontComputeWatch) waits {
+    loop {
+        if ticket_cancelled(work.cancelled) {
+            let _ = channel.try_send(work.answer, ComputeCancelled)
+            return
+        }
+        let now = host.mono_ns(work.clock)
+        if now >= work.end {
+            return
+        }
+        host.sleep_until(
+            work.clock,
+            std.order.min(work.end, std.clock.deadline_after_ms(now, 1u64)),
+        )
+    }
 }
 
 fn front_registered[G: send, H: shareable + inert + send](
@@ -102,6 +139,22 @@ fn front_registered[G: send, H: shareable + inert + send](
         return Error(Denied)
     }
     Ok(take key)
+}
+
+fn front_compute[G: send, H: shareable + inert + send](
+    db: store.Db,
+    r: Registry[G, H],
+    take key: Bytes,
+    take arg: Bytes,
+) -> Result[FrontPlan, places.CallError] {
+    let Some(Compute(_)) = registered_adapter(r, key) else {
+        return Error(Denied)
+    }
+    let Some(make) = map.get(r.compute_runs, key) else {
+        return Error(Denied)
+    }
+    let run = make()
+    Ok(InvokeCompute(store.version(store.snapshot(db)), take run, take arg))
 }
 
 fn front_prepare[G: send, H: shareable + inert + send](
@@ -222,7 +275,7 @@ fn front_prepare[G: send, H: shareable + inert + send](
                 return Error(Denied)
             }
             let plan: Result[FrontPlan, places.CallError] = match offer.kind {
-                Compute => Ok(Computed(store.version(store.snapshot(db)), call(r, key, arg))),
+                Compute => front_compute(db, r, take key, clone(arg)),
                 Query => Ok(ReadView(FrontRead(
                     publisher: share_post(publisher),
                     sub: 1,
@@ -430,6 +483,7 @@ type FrontJob: send {
     clock: Clock,
     tasks: Tasks,
     cancelled: Latest[bool],
+    replied: Latest[bool],
     // True once the Head has a request of this delivery. The desk no longer ends it then.
     submitted: Latest[bool],
     end: u64,
@@ -549,20 +603,136 @@ fn front_answer(mut job: FrontJob) -> Result[FrontResult, places.CallError] wait
     match take plan {
         PlacedSlots(take welcome, take answers) => Ok(Slots(take welcome, take answers)),
         PausedWrite => Ok(WritePaused),
-        Computed(
-            version,
-            take result,
-        ) => Ok(Answer(Batch(
-            version,
-            Holder,
-            0,
-            list.new(),
-            list.new(),
-            [LocalDone(id: 1, outcome: take result)],
-            list.new(),
-            None,
-            None,
-        ))),
+        InvokeCompute(version, take run, take arg) => {
+            latest.publish(job.submitted, arc.new(true))
+            let (
+                to,
+                inbox,
+            ): (Sender[FrontComputeEvent], Receiver[FrontComputeEvent]) = channel.new(1u64)
+            let ticket = job.ticket
+            let answer = channel.sender(job.answer)
+            let clock = job.clock
+            let end = job.end
+            let cancelled = latest.handle(job.cancelled)
+            let replied = latest.handle(job.replied)
+            let running = match task.try_spawn(
+                job.tasks,
+                bytes FRONT_COMPUTE_BYTES,
+                FrontComputeWork(run: take run, arg: take arg, answer: channel.sender(to)),
+                run_front_compute,
+            ) {
+                Ok(take child) => Some(take child),
+                Error((cap, _)) => {
+                    let result: Outcome = Refused(Budget(capacity_room(cap)))
+                    return Ok(Answer(Batch(
+                        version,
+                        Holder,
+                        0,
+                        list.new(),
+                        list.new(),
+                        [LocalDone(id: 1, outcome: result)],
+                        list.new(),
+                        None,
+                        None,
+                    )))
+                },
+            }
+            let watching = match task.try_spawn(
+                job.tasks,
+                bytes FRONT_COMPUTE_WATCH_BYTES,
+                FrontComputeWatch(
+                    clock: clock,
+                    end,
+                    cancelled: latest.handle(cancelled),
+                    answer: channel.sender(to),
+                ),
+                watch_front_compute,
+            ) {
+                Ok(take watcher) => Some(take watcher),
+                Error((cap, _)) => {
+                    let Some(take child) = running else {
+                        fail("runner: compute worker disappeared")
+                    }
+                    let _ = task.cancel_join(take child)
+                    let result: Outcome = Refused(Budget(capacity_room(cap)))
+                    return Ok(Answer(Batch(
+                        version,
+                        Holder,
+                        0,
+                        list.new(),
+                        list.new(),
+                        [LocalDone(id: 1, outcome: result)],
+                        list.new(),
+                        None,
+                        None,
+                    )))
+                },
+            }
+            let outcome = match delivery_receive(job, inbox) {
+                Ok(ComputeDone(take result)) => {
+                    let Some(take child) = running else {
+                        fail("runner: compute worker disappeared")
+                    }
+                    let _ = task.join(take child)
+                    let Some(take watcher) = watching else {
+                        fail("runner: compute cancellation watcher disappeared")
+                    }
+                    let _ = task.join(take watcher)
+                    take result
+                },
+                Ok(ComputeCancelled) => {
+                    let refusal: places.CallError = if host.mono_ns(clock) >= end {
+                        Deadline
+                    } else {
+                        Denied
+                    }
+                    let reply = place_tag_reply(call_error_byte(refusal))
+                    latest.publish(replied, arc.new(true))
+                    let _ = channel.send(answer, Reply(PlaceCallAnswer(ticket, take reply)))
+                    let Some(take child) = running else {
+                        fail("runner: compute worker disappeared")
+                    }
+                    let _ = task.cancel_join(take child)
+                    let Some(take watcher) = watching else {
+                        fail("runner: compute cancellation watcher disappeared")
+                    }
+                    let _ = task.cancel_join(take watcher)
+                    return Error(Unavailable)
+                },
+                Error(why) => {
+                    let refusal: places.CallError = if host.mono_ns(clock) >= end {
+                        Deadline
+                    } else if ticket_cancelled(cancelled) {
+                        Denied
+                    } else {
+                        Denied
+                    }
+                    let reply = place_tag_reply(call_error_byte(refusal))
+                    latest.publish(replied, arc.new(true))
+                    let _ = channel.send(answer, Reply(PlaceCallAnswer(ticket, take reply)))
+                    let Some(take child) = running else {
+                        fail("runner: compute worker disappeared")
+                    }
+                    let _ = task.cancel_join(take child)
+                    let Some(take watcher) = watching else {
+                        fail("runner: compute cancellation watcher disappeared")
+                    }
+                    let _ = task.cancel_join(take watcher)
+                    return Error(take why)
+                },
+            }
+            Ok(Answer(Batch(
+                version,
+                Holder,
+                0,
+                list.new(),
+                list.new(),
+                [LocalDone(id: 1, outcome: take outcome)],
+                list.new(),
+                None,
+                None,
+            )))
+        },
         InvokeLocal(id, take send, take grant) => {
             let lease = head_lease(LifecycleHead(channel.sender(job.head))) ?=> |_| Busy
             let seed = owner_seed(lease) ?=> |_| Busy
@@ -1056,6 +1226,7 @@ fn permission_frame(
 }
 
 fn deliver_front_job(take job: FrontJob) waits {
+    let replied = latest.handle(job.replied)
     let mut reply: Bytes = b"\x00"
     match front_answer(mut job) {
         Ok(result) => {
@@ -1071,7 +1242,9 @@ fn deliver_front_job(take job: FrontJob) waits {
     if list.len(reply) > 65537u64 {
         reply = b"\x15"
     }
-    let _ = channel.send(job.answer, Reply(PlaceCallAnswer(job.ticket, take reply)))
+    if !latest.read(replied) {
+        let _ = channel.send(job.answer, Reply(PlaceCallAnswer(job.ticket, take reply)))
+    }
 }
 
 fn start_delivery(
@@ -1100,6 +1273,7 @@ fn start_delivery(
         AppDelivery | runner.IngressDelivery(..) => None,
     }
     let cancelled = latest.new(arc.new(false))
+    let replied = latest.new(arc.new(false))
     let submitted = latest.new(arc.new(false))
     let (notice, _): (Sender[CallNote], Receiver[CallNote]) = channel.new(1u64)
     let job = FrontJob(
@@ -1110,6 +1284,7 @@ fn start_delivery(
         clock,
         tasks,
         cancelled: latest.handle(cancelled),
+        replied: take replied,
         submitted: take submitted,
         end: cutoff,
         live,
