@@ -91,13 +91,13 @@ static inline int finish_load(int fd) {
     return fwrite(line, 1, size, stdout) != size;
 }
 
-/* The load's side. Only the server's work is measured: the time and the user-space counters of this
- * control group on the one processor the server is pinned to, which the load has left. A program
- * with the Exec grant refuses counters on its own threads, and is not the load's parent. The runner
- * gives a sample that records `peak_memory` a group of its own. The group of a login session, which
- * belongs to root, also holds the other programs of that login, so nothing is counted there. */
-static int events[4], server_cpu = -1;
-static u64 wall_start;
+/* The load's side. Only the server's work is measured: the counters of this control group on the one
+ * processor the server is pinned to, which the load has left. Total instructions and cycles include
+ * kernel work because syscall-heavy rows otherwise turn a small user wrapper into a false headline.
+ * User-only instructions and cycles remain in the output as diagnostics. A program with the Exec
+ * grant refuses counters on its own threads, and is not the load's parent. */
+static int events[4], user_events[2], server_cpu = -1;
+static u64 wall_start, cpu_start;
 
 static inline u64 clock_ns(clockid_t c) {
     struct timespec t;
@@ -168,30 +168,50 @@ static inline void measure_start(void) {
                                         .config = config[i],
                                         .read_format = PERF_FORMAT_TOTAL_TIME_ENABLED |
                                                        PERF_FORMAT_TOTAL_TIME_RUNNING,
-                                        .exclude_kernel = 1,
                                         .exclude_hv = 1};
             events[i] = syscall(SYS_perf_event_open, &a, group, server_cpu, -1,
                                 PERF_FLAG_PID_CGROUP | PERF_FLAG_FD_CLOEXEC);
             CHECK(events[i] >= 0);
         }
+        for (int i = 0; server_cpu >= 0 && i < 2; ++i) {
+            struct perf_event_attr a = {.type = PERF_TYPE_HARDWARE,
+                                        .size = sizeof a,
+                                        .config = config[i],
+                                        .read_format = PERF_FORMAT_TOTAL_TIME_ENABLED |
+                                                       PERF_FORMAT_TOTAL_TIME_RUNNING,
+                                        .exclude_kernel = 1,
+                                        .exclude_hv = 1};
+            user_events[i] = syscall(SYS_perf_event_open, &a, group, server_cpu, -1,
+                                     PERF_FLAG_PID_CGROUP | PERF_FLAG_FD_CLOEXEC);
+            CHECK(user_events[i] >= 0);
+        }
         close(group);
     }
     wall_start = clock_ns(CLOCK_MONOTONIC);
+    cpu_start = clock_ns(CLOCK_PROCESS_CPUTIME_ID);
 }
 
-/* A counter that shared its register with another reader, a server that was not pinned and a shared
- * control group are reported as 0. */
+static inline u64 event_value(int fd) {
+    u64 got[3];
+    CHECK(read(fd, got, sizeof got) == sizeof got);
+    return got[1] == got[2] ? got[0] : 0;
+}
+
 static inline void measure_end(u64 ops, u64 bytes, u64 digest) {
-    u64 wall = clock_ns(CLOCK_MONOTONIC) - wall_start, cpu = 0, total[4] = {0};
+    u64 wall = clock_ns(CLOCK_MONOTONIC) - wall_start;
+    u64 cpu = clock_ns(CLOCK_PROCESS_CPUTIME_ID) - cpu_start;
+    u64 total[4] = {0}, user_instructions = 0, user_cycles = 0;
     for (int i = 0; server_cpu >= 0 && i < 4; ++i) {
-        u64 got[3];
-        CHECK(read(events[i], got, sizeof got) == sizeof got);
-        total[i] = got[1] == got[2] ? got[0] : 0;
-        cpu = got[1];
+        total[i] = event_value(events[i]);
+    }
+    if (server_cpu >= 0) {
+        user_instructions = event_value(user_events[0]);
+        user_cycles = event_value(user_events[1]);
     }
     printf("{\"ops\":%lu,\"bytes\":%lu,\"digest\":\"%016lx\",\"wall_ns\":%lu,\"server_ns\":%lu,"
-           "\"instructions\":%lu,\"cycles\":%lu,\"branch_misses\":%lu,\"cache_misses\":%lu}\n",
-           ops, bytes, digest, wall, cpu, total[0], total[1], total[2], total[3]);
+           "\"instructions\":%lu,\"cycles\":%lu,\"instructions_user\":%lu,\"cycles_user\":%lu,"
+           "\"branch_misses\":%lu,\"cache_misses\":%lu}\n",
+           ops, bytes, digest, wall, cpu, total[0], total[1], user_instructions, user_cycles, total[2], total[3]);
     CHECK(!fflush(stdout));
 }
 
