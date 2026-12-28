@@ -848,6 +848,13 @@ nothing. A group the host does not have exits 1. A host that does not answer wit
 no state. With `--json`, `target` is `{"kind":"host","authority":CATALOG}` and the
 outcome is `Observed` with effect `none`.
 
+For a member of an installed App, text starts with its installation label followed by the
+host group, such as `board/api (app-18c4bac1c54336a24bb0ed60cb1e5087-api)@1`. A non-default
+tenant prefixes the label, such as `team/board/api`. JSON keeps `group` and adds `label`.
+Operation reads use the same `label` and `group` fields. Text `op get` shows
+`group: board/api (app-18c4bac1c54336a24bb0ed60cb1e5087-api)`, and `op inspect` uses the
+installation label for deployment members and later members.
+
 ### Tenant quota
 
 `hirsel host quota [TENANT] [--context NAME] [--json]` reads the limits of a tenant and what
