@@ -1652,8 +1652,11 @@ It keeps a separate name table for up to 4096 unit indices in that run.
 Dev holds the App's state directory through that host, which locks it while it runs. A
 second session and the App's [`hirsel secret`](app.md) verbs refuse a locked App. Dev reads its
 sealed values from its vault before it starts the host and passes them through a pipe, never
-in an argument, a file or a variable. A release approves the grants the App declares, except
-Exec and Foreign grants, new classes and migrations, which it reports as held.
+in an argument, a file or a variable. Dev starts the selected Places with their declared grants.
+For a Process Place, an `Exec` policy path starts at the workspace root and must stay inside
+it. A release carries the policy file with the Place. Its recipe binds the exact file bytes,
+path and selected profiles. A change to the file changes the release, and a cached assembly or
+a restart uses the policy of that release. A Packed room cannot supply `Exec`.
 
 An App session takes `--member`, `--port`, `--no-reload`, `--json` and program arguments. It
 refuses the other options, a selected job or local program, a site, a policy and a readiness

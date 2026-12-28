@@ -121,13 +121,12 @@ in its place:
   `not granted: Exec[NAME]: pass --grant 'Exec=FILE NAME' to hirsel test`, one line for each
   grant it is not given ([FFI-4](foreign.md#ffi-4-the-foreign-capability)), and the other tests
   run.
-- `hirsel deploy` refuses a recipe with an `Exec` binding before admission unless the request
-  holds the same `Exec=FILE NAME` string for that binding. It then loads the policy on the
-  host and refuses the attempt, before any child of the attempt runs, unless the policy's
-  digest equals the binding's. Preview, prepare and serving each load the policy again and
-  refuse to start on any other digest. So a change to the policy after approval stops the
-  attempt, and changed contents need a new approval. An edit that leaves the policy the
-  same, such as a comment, changes no digest and stops nothing.
+- For a Process Place the host requires the same policy path and profiles in the
+  deployment request and the recipe. A relative path begins at the App workspace root.
+  The host checks the policy against the submitted file and the selected profiles against
+  the policy digest. The recipe keeps the exact file bytes, so even a comment changes
+  the recipe identity. A restart or a cached assembly uses that same policy. Describe
+  and Preview run without the grant.
 
 The digest binds the policy's contents, including each image's and each label's *path*. It
 does not identify the file or directory found at that path, or an image's interpreter and
