@@ -12,7 +12,12 @@ its test manifest entry in both builds.
     --grant Stdout --set build.root_limit=536870912 -o "$RUN/$arm"
 ```
 
-Those rows run one blind `put` per call. Build the Store's transfer entry for
+The `send-once` and `recovered` rows run one blind `put` per call. Their
+`-transfer` modes move an amount between two rows, with two typed reads and two
+writes per call, and their `-transfer-journal` modes do so with the Directory
+journal.
+
+Build the Store's transfer entry for
 two typed reads and two writes per call without the runner. It takes the modes
 `transfer` (resident) and `transfer-journal` (Directory journal), so their
 difference is the journal's cost per call.
@@ -56,6 +61,6 @@ then checks the final row and version. A failed check exits without a timing row
 Runs of one row at two turn counts share their setup: the difference in
 `instructions:u` over the difference in calls is the cost of one call.
 
-The runner rows measure resident Store CPU work. The runner law
+Runner rows without `-journal` measure resident Store CPU work. The runner law
 `ordered_writer_turn_matches_single_call_prefixes` separately exercises the
 Directory journal, crash recovery and retained replies at each prefix.

@@ -735,13 +735,15 @@ fn placed_row(rows: pages.DataRows, slot: u64) -> bool noalloc {
 
 /// Seal a draft of nothing but overwrites whose places this call's reads proved. None leaves
 /// the draft to `seal_prepared`, which also refuses a plan over the memory bound. A draft not
-/// `planned` here still pays for its plan, which only `plan_placed_draft` builds.
+/// `planned` here still pays for its plan, which only `plan_placed_draft` builds. A queue reply
+/// seals with its rows only where `deferral` prices leaving them owed to the open turn batch.
 pkg fn seal_placed(
     mut owned: TxOwned,
     base: pages.Roots,
     track: core.Cell[TxTrack],
     pool: PreparedPool,
     planned: bool,
+    deferral: Option[u64],
 ) -> Option[Box[Prepared]] {
     let rows = view owned.ops.rows
     let swap = !pages.rows_ascending(rows)
@@ -754,10 +756,14 @@ pkg fn seal_placed(
         Some(ops) => ops.rows.count_word,
         None => 0u64,
     }
+    let owed = match view owned.window_commit {
+        None if stream_rows == 0 => 0u64,
+        Some(_) if stream_rows != 0 => deferral?,
+        None | Some(_) => return None,
+    }
     if rows.placed == 0
         || rows.placed != page_layout.stamp(page_layout.image_of(base.collections.root))
         || count > 2
-        || stream_rows != 0
         || option.is_some(view base.collections.replay)
         || !owned.plain
         || owned.own != 0
@@ -766,7 +772,6 @@ pkg fn seal_placed(
             RefusedBody(_) | IndexAborted(_) => true,
         }
         || option.is_some(view owned.keyed)
-        || option.is_some(view owned.window_commit)
         || !map.is_empty(owned.ops.logs)
         || !map.is_empty(owned.ops.cells)
         || prof.enabled()
@@ -791,7 +796,7 @@ pkg fn seal_placed(
     let first_stamp = owned.private_from
     let next = int.checked_add(first_stamp, stamps)?
     if result.is_err(
-        bound bytes charge {
+        bound bytes int.saturating_add(charge, owed) {
             ()
         },
     ) {
@@ -811,6 +816,13 @@ pkg fn seal_placed(
         InOrder
     }
     draft.base_stamp = draft.ops.placed
+    if stream_rows != 0 {
+        if let Some(mut ops) = owned.stream_ops {
+            move_prepared_rows(mut draft.stream_ops, mut ops.rows)
+        }
+        owned.stream_ops = None
+        draft.window_commit = replace(mut owned.window_commit, None)
+    }
     draft.frame_tail = owned.frame_tail
     draft.first_stamp = first_stamp
     draft.admits_data = true
@@ -841,6 +853,14 @@ pkg fn plan_placed_draft(mut draft: Prepared, root: Arc[page_layout.Page]) {
             && result.is_ok(page_layout.stamp_inline_plan(mut out.data, mut next))
     } else {
         false
+    }
+    let windowed = option.is_some(view draft.window_commit)
+    if let InlineRan(mut out) = draft.pages {
+        out.streams = if windowed {
+            DeferredStreams
+        } else {
+            NoStreams
+        }
     }
     assert(ready)
 }
@@ -1136,9 +1156,14 @@ pkg fn placed_frame_bytes(rows: pages.DataRows) -> u64 noalloc {
 
 /// Write the section count and data section of a placed draft, in key order, over the zeroes
 /// at `start`, and return the offset past them.
-pkg fn stage_placed_rows(mut out: Bytes, start: u64, rows: pages.DataRows) -> u64 noalloc {
+pkg fn stage_placed_rows(
+    mut out: Bytes,
+    start: u64,
+    sections: u8,
+    rows: pages.DataRows,
+) -> u64 noalloc {
     let count = pages.data_row_count(rows)
-    out[start] = 1u8
+    out[start] = sections
     let written: u32 = int.truncate(count)
     list.set_word_le(mut out, start + 2, written)
     let swap = !pages.rows_ascending(rows)
@@ -1221,7 +1246,13 @@ pkg fn recycle_prepared(
         if let InlineRan(mut plan) = draft.pages {
             if page_layout.inline_is_direct(plan.data) {
                 page_layout.clear_inline_plan(mut plan.data)
+                plan.streams = NoStreams
             }
+        }
+        if draft.stream_ops.count_word != 0 {
+            draft.stream_ops = pages.new_data_rows()
+            draft.window_commit = None
+            draft.stream_callers = None
         }
     } else {
         if draft.stream_ops.count_word != 0u64 || option.is_some(draft.stream_ops.arena) {

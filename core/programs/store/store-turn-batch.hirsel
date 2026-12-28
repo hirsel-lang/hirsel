@@ -1032,7 +1032,7 @@ fn stage_turn_bytes(mut db: Db, size: u64) -> Result[(), Error] waits {
     Ok(())
 }
 
-fn turn_streams_admitted(mut db: Db, mut ran: RanDraft, rows: u64) -> bool {
+fn turn_streams_admitted(mut db: Db, mut draft: txn.Prepared, rows: u64) -> bool {
     let need = match view db.turn_batch {
         BatchActive(active) => {
             let held = list.len(active.streams.stream_edits)
@@ -1058,7 +1058,7 @@ fn turn_streams_admitted(mut db: Db, mut ran: RanDraft, rows: u64) -> bool {
     if rows == 0u64 {
         return true
     }
-    if result.is_err(prepare_stream_cache_commit(mut db, mut ran)) {
+    if result.is_err(prepare_stream_cache_commit(mut db, mut draft)) {
         return false
     }
     if let BatchActive(mut active) = db.turn_batch {
@@ -1093,6 +1093,23 @@ fn turn_frame_admitted(db: Db, frame: Option[format.DraftFrame]) -> Option[u64] 
     Some(size)
 }
 
+// Everything that can refuse has passed: `turn_streams_admitted` held the room.
+fn install_turn_streams(mut db: Db, mut draft: txn.Prepared) {
+    let wc = replace(mut draft.window_commit, None)
+    apply_stream_cache_commit(mut db, take wc, draft.stream_ops, mut draft.stream_callers)
+    draft.stream_callers = None
+    if let BatchActive(mut active) = db.turn_batch {
+        coalesce_turn_stream_edits(mut active.streams, mut draft.stream_ops)
+    }
+}
+
+fn draft_window_slot(draft: txn.Prepared) -> Option[u64] {
+    match view draft.window_commit {
+        Some(wc) => Some(wc.slot),
+        None => None,
+    }
+}
+
 type TurnCommit {
     ticket: Ticket,
     window_slot: Option[u64]
@@ -1113,7 +1130,7 @@ fn commit_unshared_in_turn(mut db: Db, mut ran: RanDraft) -> Option[TurnCommit] 
     let stream_rows = pages.data_row_count(ran.draft.stream_ops)
     let deferred = txn.streams_deferred(ran.draft.pages)
     if deferred {
-        if !turn_streams_admitted(mut db, mut ran, stream_rows) {
+        if !turn_streams_admitted(mut db, mut ran.draft, stream_rows) {
             return None
         }
     } else if stream_rows != 0u64 {
@@ -1134,21 +1151,9 @@ fn commit_unshared_in_turn(mut db: Db, mut ran: RanDraft) -> Option[TurnCommit] 
     if prof.enabled() {
         prof_turn_overwrite(db, ran, page_layout.direct_pages(plan.data), stream_rows)
     }
-    let window_slot = match view ran.draft.window_commit {
-        Some(wc) => Some(wc.slot),
-        None => None,
-    }
+    let window_slot = draft_window_slot(ran.draft)
     if stream_rows != 0u64 {
-        let wc = replace(mut ran.draft.window_commit, None)
-        apply_stream_cache_commit(
-            mut db,
-            take wc,
-            ran.draft.stream_ops,
-            mut ran.draft.stream_callers,
-        )
-        if let BatchActive(mut active) = db.turn_batch {
-            coalesce_turn_stream_edits(mut active.streams, mut ran.draft.stream_ops)
-        }
+        install_turn_streams(mut db, mut ran.draft)
     }
     db.accounting.resident = ran.draft.live
     pages.advance_head(mut db.holders, 0u64, ran.info.at)
@@ -1183,9 +1188,13 @@ fn commit_unshared_in_turn(mut db: Db, mut ran: RanDraft) -> Option[TurnCommit] 
     ))
 }
 
-// `commit_unshared_in_turn` for a placed draft, which edits data rows alone and needs no plan.
-// None leaves the head, the pages and the draft as they were.
-fn commit_placed_in_turn(mut db: Db, draft: txn.Prepared, info: CallInfo) -> Option[(Ticket, u64)] {
+// `commit_unshared_in_turn` for a placed draft, which needs no plan. None leaves the head,
+// the pages and the draft's rows as they were.
+fn commit_placed_in_turn(
+    mut db: Db,
+    mut draft: txn.Prepared,
+    info: CallInfo,
+) -> Option[(Ticket, u64)] {
     if has_lazy_checkpoint(db)
         || draft.live
             > txn.available_resident(
@@ -1198,6 +1207,10 @@ fn commit_placed_in_turn(mut db: Db, draft: txn.Prepared, info: CallInfo) -> Opt
         return None
     }
     let size = turn_frame_admitted(db, draft.frame)?
+    let stream_rows = pages.data_row_count(draft.stream_ops)
+    if stream_rows != 0 && !turn_streams_admitted(mut db, mut draft, stream_rows) {
+        return None
+    }
     if !pages.edit_inline_collection(
         mut db.holders,
         0u64,
@@ -1219,6 +1232,9 @@ fn commit_placed_in_turn(mut db: Db, draft: txn.Prepared, info: CallInfo) -> Opt
     }
     if !carried {
         remember_inline_turn(mut db, true)
+    }
+    if stream_rows != 0 {
+        install_turn_streams(mut db, mut draft)
     }
     db.accounting.resident = draft.live
     pages.advance_head(mut db.holders, 0u64, info.at)
@@ -1248,7 +1264,7 @@ fn finish_placed_in_turn[R, A](
     info: CallInfo,
 ) -> Result[Outcome[R, A], Error] waits {
     let mut draft = take prepared
-    if let Some((ticket, size)) = commit_placed_in_turn(mut db, draft, info) {
+    if let Some((ticket, size)) = commit_placed_in_turn(mut db, mut draft, info) {
         if let Some(scratch) = view db.writer_scratch.scratch {
             txn.recycle_prepared(scratch.prepared, scratch.cache, scratch.warm, take draft)
         }
@@ -1313,6 +1329,31 @@ fn ordered_turn_committed(
             store.StoreFailure(..) | store.BodyStop(..),
         ) => fail("store: staged ordered reply was lost"),
     }
+}
+
+fn finish_placed_ordered_in_turn(
+    mut db: Db,
+    take value: Result[Bytes, ServeReply],
+    take prepared: Box[txn.Prepared],
+    info: CallInfo,
+) -> Result[TurnOrderedResult, ServeError] waits {
+    let mut draft = take prepared
+    let slot = draft_window_slot(draft)
+    if let Some((ticket, size)) = commit_placed_in_turn(mut db, mut draft, info) {
+        if let Some(scratch) = view db.writer_scratch.scratch {
+            txn.recycle_prepared(scratch.prepared, scratch.cache, scratch.warm, take draft)
+        }
+        stamp_window_reply(mut db, ticket, slot)
+        if size != 0 {
+            serve_after(stage_turn_bytes(mut db, size))?
+        }
+        return Ok(ordered_turn_committed(db, ticket, take value))
+    }
+    txn.plan_placed_draft(mut draft, pages.holder_heads(db.holders)[0].roots.collections.root)
+    finish_ordered_in_turn_inner(
+        mut db,
+        RanCommit(take value, txn.RanDraft(draft: take draft, info: info, reads: None)),
+    )
 }
 
 fn finish_ordered_in_turn_inner(
@@ -1386,7 +1427,14 @@ fn finish_ordered_in_turn(
     take accepted: Ran[Bytes, ServeReply],
     take span: Option[AttemptSpan],
 ) -> Result[TurnOrderedResult, ServeError] waits {
-    let res = finish_ordered_in_turn_inner(mut db, take accepted)
+    let done = finish_ordered_in_turn_inner(mut db, take accepted)
+    end_ordered_in_turn(take done, take span)
+}
+
+fn end_ordered_in_turn(
+    take res: Result[TurnOrderedResult, ServeError],
+    take span: Option[AttemptSpan],
+) -> Result[TurnOrderedResult, ServeError] {
     if let Some(_) = view span {
         let (r, ver) = match view res {
             Ok(TurnCommitted(_, v)) => (Committed, v),
@@ -1727,8 +1775,9 @@ type PlacedFrame {
     single_hint: bool
 }
 
-// `frame_draft` for a draft of placed overwrites, which has one data section and holds every
-// prior. A frame the open group has no room for, or one large enough to compress, goes there.
+// `frame_draft` for a draft of placed overwrites, which holds every prior and has a data
+// section, then a queue reply's rows. A frame the open group has no room for, or one large
+// enough to compress, goes there.
 fn frame_placed(
     db: Db,
     base: pages.PageTree,
@@ -1740,8 +1789,13 @@ fn frame_placed(
     }
     if let DirJournal(directory) = view state.backend {
         let (start, available) = directory_commit_room(db, directory)
-        let size = txn.placed_frame_bytes(prepared.ops)
-        if size <= available && size <= db.limits.frame && size < format.COMMIT_ZSTD1_MIN_BYTES {
+        let mut size = txn.placed_frame_bytes(prepared.ops)
+        let mut compressed = format.COMMIT_ZSTD1_MIN_BYTES
+        if pages.data_row_count(prepared.stream_ops) != 0 {
+            size += stream_section_bytes(prepared.stream_ops)
+            compressed = format.COMMIT_ZSTD1_STREAM_MIN_BYTES
+        }
+        if size <= available && size <= db.limits.frame && size < compressed {
             let group = journal.draft_group(directory)
             return cell.with(
                 journal.group_buffer(group),
@@ -1760,6 +1814,14 @@ fn frame_placed(
     frame_draft(db, base, ci, false, take prepared)
 }
 
+fn stream_section_bytes(rows: pages.DataRows) -> u64 {
+    let mut size = 5u64
+    for slot in 0 .. pages.data_row_count(rows) {
+        size += format.data_op_size(pages.data_row(rows, slot), true)
+    }
+    size
+}
+
 fn stage_placed_frame(
     mut active: Bytes,
     take input: PlacedFrame,
@@ -1768,12 +1830,23 @@ fn stage_placed_frame(
     let mut draft = take held
     list.truncate(mut active, start)
     pager.reserve_group_frame_hint(mut active, size, group_limit, single_hint)?
-    list.fill(mut active, size, 0u8)
+    let streams = pages.data_row_count(draft.stream_ops)
+    let mut rows = size
+    let mut sections = 1u8
+    if streams != 0 {
+        rows = txn.placed_frame_bytes(draft.ops)
+        sections = 2
+    }
+    list.fill(mut active, rows, 0u8)
     list.set_word_le(mut active, start, 0x00010011u64 | ((size - 16) << 32))
     list.set_word_le(mut active, start + 16, ci.id.branch)
     list.set_word_le(mut active, start + 20, ci.id.version)
     list.set_word_le(mut active, start + 28, ci.at)
-    assert(txn.stage_placed_rows(mut active, start + 36, draft.ops) == start + size)
+    assert(txn.stage_placed_rows(mut active, start + 36, sections, draft.ops) == start + rows)
+    if streams != 0 {
+        stage_stream_rows(mut active, draft.stream_ops, streams)?
+        assert(list.len(active) == start + size)
+    }
     draft.frame = Some(InGroup(size))
     Ok(take draft)
 }
@@ -1873,6 +1946,7 @@ fn run_draft_in_turn_once[R, A](
                 no_pins,
                 false,
                 true,
+                None,
                 body,
             ) {
                 CheckedDraft(Prepared(take value, take draft)) => {

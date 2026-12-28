@@ -428,6 +428,7 @@ fn stage_resident[R, A](
                     pins,
                     true,
                     true,
+                    None,
                     body,
                 )
                 if let CheckedDraft(Prepared(_, _)) = view result {
@@ -885,15 +886,23 @@ fn frame_served(
     take staged: Finished[Bytes, ServeReply],
 ) -> Finished[Bytes, ServeReply] {
     match take staged {
-        Prepared(
-            take value,
-            take prepared,
-        ) => match frame_draft(
-            db,
-            pages.holder_heads(db.holders)[0].roots.collections,
-            ci,
-            false,
-            take prepared,
+        Prepared(take value, take prepared) => match (
+            if prepared.placed {
+                frame_placed(
+                    db,
+                    pages.holder_heads(db.holders)[0].roots.collections,
+                    ci,
+                    take prepared,
+                )
+            } else {
+                frame_draft(
+                    db,
+                    pages.holder_heads(db.holders)[0].roots.collections,
+                    ci,
+                    false,
+                    take prepared,
+                )
+            }
         ) {
             Ok(take framed) => Prepared(take value, take framed),
             Error(
@@ -1113,7 +1122,6 @@ fn run_ordered_in_turn_once(
         let local_cache = view scratch.cache
         txn.reserve_prepared(scratch.prepared)
         txn.reset_tx_track(track)
-        txn.reset_tx_local_cache(local_cache)
         txn.begin_warm_call(
             scratch.warm,
             pages.holder_heads(db.holders)[0].id,
@@ -1125,6 +1133,11 @@ fn run_ordered_in_turn_once(
         ] = scoped fn() -> Result[(Finished[Bytes, ServeReply], u64), Capacity] {
             let keep: Option[fn(ServeReply) -> bool] = Some(keep_terminal_reply)
             let start = tx_start(db)
+            let deferral = if turn_batch_active(db) {
+                Some(turn_batch_stream_copy_bound(db))
+            } else {
+                None
+            }
             let charge = txn.reserve_turn_draft(local_cache, scratch.warm, start, plan.n_e)
             let draft = bound bytes plan.n_e {
                 let staged = bound bytes (plan.n_e - charge) {
@@ -1144,6 +1157,7 @@ fn run_ordered_in_turn_once(
                         no_pins,
                         false,
                         charge != 0,
+                        deferral,
                         scoped fn(
                             mut draft: BodyDraft,
                             writes: WriteIndexes,
@@ -1165,6 +1179,9 @@ fn run_ordered_in_turn_once(
                     )
                 }
                 let planned: Finished[Bytes, ServeReply] = match (take staged)? {
+                    CheckedDraft(Prepared(take value, take draft)) if draft.placed => {
+                        Prepared(take value, take draft)
+                    },
                     CheckedDraft(Prepared(take value, take draft)) => {
                         let mut prepared = take draft
                         match prepare_writer_pages(
@@ -1194,7 +1211,15 @@ fn run_ordered_in_turn_once(
             Ok((frame_served(db, ci, take staged), high))
         }
         let ran = run_attempt_steps(Some(grant.steps), perform)
-        txn.reset_tx_local_cache(local_cache)
+        // A placed draft released its state, and with it the cache.
+        let placed = if let (Ok(Ok(Ok(Ok((Prepared(_, draft), _))))), _) = view ran {
+            draft.placed
+        } else {
+            false
+        }
+        if !placed {
+            txn.reset_tx_local_cache(local_cache)
+        }
         take ran
     }
     let mut next_id = pages.holder_next_node(db.holders)
@@ -1213,11 +1238,21 @@ fn run_ordered_in_turn_once(
             match take result {
                 Prepared(take outcome, take prepared) => {
                     pages.set_next_node(mut db.holders, next_id)
+                    let info = CallInfo(id: ci.id, at: ci.at, seed: ci.seed, trace: None)
+                    if prepared.placed {
+                        let done = finish_placed_ordered_in_turn(
+                            mut db,
+                            take outcome,
+                            take prepared,
+                            info,
+                        )
+                        return OrderedDone(end_ordered_in_turn(take done, take span))
+                    }
                     let accepted: Ran[
                         Bytes,
                         ServeReply,
                     ] = txn.prepared_into_ran(
-                        CallInfo(id: ci.id, at: ci.at, seed: ci.seed, trace: None),
+                        info,
                         take outcome,
                         take prepared,
                         None,
@@ -1972,6 +2007,7 @@ fn draft_with[R, A](
         pins,
         false,
         false,
+        None,
         body,
     ))
 }
@@ -2001,6 +2037,7 @@ fn execute_draft[R, A](
     pins: Map[pager.TieredCacheKey, Arc[format.TieredFrame]],
     skip_untouched: bool,
     reuse: bool,
+    deferral: Option[u64],
     body: scoped[view] fn(mut BodyDraft, WriteIndexes) -> Result[R, A],
 ) -> DraftResult[R, A] {
     let checkpoint = match view attempt {
@@ -2055,7 +2092,14 @@ fn execute_draft[R, A](
                 if let Some(lent) = scratch {
                     if let Some(
                         take prepared,
-                    ) = txn.seal_placed(mut held, base, track, lent.prepared, skip_untouched) {
+                    ) = txn.seal_placed(
+                        mut held,
+                        base,
+                        track,
+                        lent.prepared,
+                        skip_untouched,
+                        deferral,
+                    ) {
                         txn.release_empty_owned(lent.cache, take held)
                         return CheckedDraft(Prepared(take outcome, take prepared))
                     }
