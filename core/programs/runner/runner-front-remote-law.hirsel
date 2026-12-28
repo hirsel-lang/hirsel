@@ -2287,6 +2287,297 @@ fn live_law_changes(
     }
 }
 
+fn compute_lane_spin(take turns: u64) -> Result[u64, Capacity] {
+    // Each turn waits for four divisions by a number the compiler does not know.
+    let by = (1u64 << 40) + turns
+    let mut mixed = turns
+    for i in 0u64 .. turns {
+        mixed = (mixed * 31 + i) % by
+        mixed = (mixed * 37 + 1) % by
+        mixed = (mixed * 41 + 2) % by
+        mixed = (mixed * 43 + 3) % by
+    }
+    Ok(
+        if mixed == int.U64_MAX {
+            0u64
+        } else {
+            turns
+        },
+    )
+}
+
+fn compute_lane_allow(_context: PermissionContext, _offer: PermissionOffer, _args: Bytes) -> bool {
+    true
+}
+
+type ComputeLane: send {
+    place: LiveLawPlace,
+    input: ReadHalf,
+    clock: Clock,
+    origin: u64,
+    t: u64,
+    spin: PermissionOffer,
+    write: PermissionOffer,
+    read: PermissionOffer,
+    writes: u32,
+}
+
+fn compute_lane_offer(r: Registry[(), W3cHandles], identity: Bytes) -> PermissionOffer {
+    for op in front_exports(r.t.exported) {
+        if op.identity == identity {
+            return PermissionOffer(
+                key: "write",
+                member: "sample",
+                interface: "items",
+                identity: clone(op.identity),
+                kind: op.kind,
+                recovery: op.recovery,
+                args_fp: op.args_fp,
+                result_fp: op.result_fp,
+                args_max: 256,
+                reply_max: DEFAULT_REPLY_MAX,
+                review: "Share a Place",
+            )
+        }
+    }
+    fail("the entry is not exported")
+}
+
+fn compute_lane_send(
+    mut lane: ComputeLane,
+    number: u64,
+    offer: PermissionOffer,
+    take arg: Bytes,
+    end: u64,
+) waits {
+    let context = front_grant_context(store.StreamId(t: lane.t, n: number), false, offer)
+    lane.place.offer = clone(offer)
+    lane.place.arg = take arg
+    lane.place.end = lane.origin + end
+    live_law_ask(mut lane.place, number, context, false)
+}
+
+fn compute_lane_spin_for(mut lane: ComputeLane, number: u64, turns: u64, end: u64) waits {
+    let mut arg: Bytes = list.new()
+    std.codec.put_u64(mut arg, turns)
+    let offer = clone(lane.spin)
+    compute_lane_send(mut lane, number, offer, take arg, end)
+}
+
+// The Place's next reply must be for `number`.
+fn compute_lane_reply(mut lane: ComputeLane, number: u64) -> Bytes waits {
+    let Some(
+        PlaceCallAnswer((_, got), take raw),
+    ) = deploy_law_receive(mut lane.input, lane.clock) else {
+        fail("no answer for \(number)")
+    }
+    if got != number {
+        fail("\(got) was answered with \(raw[0]) before \(number)")
+    }
+    take raw
+}
+
+fn compute_lane_frame(raw: Bytes) -> Frame {
+    if raw[0] != 0u8 {
+        fail("refused with \(raw[0])")
+    }
+    let codec: std.codec.Codec[FrontResult] = std.codec.of()
+    let Ok(Answer(take frame)) = std.codec.decode_at(codec, raw, 1) else {
+        fail("missing an answer")
+    }
+    take frame
+}
+
+fn compute_lane_value(raw: Bytes) -> u64 {
+    let Batch(_, Holder, _, _, _, local, _, _, _) = compute_lane_frame(raw) else {
+        fail("missing a Compute batch")
+    }
+    let Returned(value) = view local[0].outcome else {
+        fail("missing a Compute result")
+    }
+    result.unwrap(std.codec.decode(std.codec.of_u64(), value))
+}
+
+// A session, a write and a read of that write, each answered before any other reply.
+fn compute_lane_others(mut lane: ComputeLane, first: u64, end: u64) waits {
+    let release = clone(lane.place.release)
+    crowd_send(mut lane.place.output, release, first, 1, lane.origin + end)
+    assert(compute_lane_reply(mut lane, first)[0] == 0u8)
+    let write = clone(lane.write)
+    compute_lane_send(mut lane, first + 1, write, front_grant_input(7), end)
+    let _ = compute_lane_frame(compute_lane_reply(mut lane, first + 1))
+    lane.writes += 1
+    let read = clone(lane.read)
+    let mut key: Bytes = list.new()
+    std.codec.put_u64(mut key, 7)
+    compute_lane_send(mut lane, first + 2, read, take key, end)
+    let frame = compute_lane_frame(compute_lane_reply(mut lane, first + 2))
+    assert(live_law_value(frame).1 == lane.writes)
+}
+
+fn compute_lane_drive(mut lane: ComputeLane) waits {
+    let c = lane.clock
+    let sample = 1u64 << 21
+    let began = host.mono_ns(c)
+    assert(result.unwrap(compute_lane_spin(sample)) == sample)
+    let took = std.order.max(host.mono_ns(c) - began, 1u64)
+    // About three seconds, three times the deadline of the first.
+    let long = std.order.min(sample * (3000000000u64 / took + 1u64), DEFAULT_STEPS / 2)
+    let start = host.mono_ns(c)
+    let end = std.clock.deadline_after_ms(start, 12000)
+
+    compute_lane_spin_for(mut lane, 1, long, std.clock.deadline_after_ms(start, 1000))
+    compute_lane_spin_for(mut lane, 2, long, std.clock.deadline_after_ms(start, 1100))
+    compute_lane_spin_for(mut lane, 3, long, end)
+    compute_lane_others(mut lane, 4, end)
+
+    // The first runs on after its deadline and keeps the lane, so neither other body starts.
+    assert(compute_lane_reply(mut lane, 1) == b"\x14")
+    assert(compute_lane_reply(mut lane, 2) == b"\x14")
+    deploy_law_send(mut lane.place.output, HostCallCancel(([8u8; 16], 3)))
+    assert(compute_lane_reply(mut lane, 3) == b"\x04")
+
+    // As many as may wait do. One more is refused, and the others still have their room.
+    let first = 10u64
+    for i in 0u64 .. COMPUTE_WAITING + 1 {
+        compute_lane_spin_for(mut lane, first + i, i, end)
+    }
+    let after = first + COMPUTE_WAITING
+    assert(compute_lane_reply(mut lane, after) == b"\x0a")
+    compute_lane_others(mut lane, after + 1, end)
+
+    // The lane opens when the first body ends, and the rest run in the order they came.
+    for i in 0u64 .. COMPUTE_WAITING {
+        assert(compute_lane_value(compute_lane_reply(mut lane, first + i)) == i)
+    }
+}
+
+fn compute_lane_supervise(
+    take lane: ComputeLane,
+    tasks: Tasks,
+    take head: Sender[HeadInput],
+    take orders: Latest[PlaceOrder],
+) waits {
+    let driver = task.spawn(tasks, bytes 4194304u64, take lane, compute_lane_run)
+    let ran = task.join(take driver)
+    raise_order(orders, false, true, true, false)
+    let _ = channel.send(head, HeadWake)
+    if let Error(Failed(causes)) = ran {
+        fail(std.task.causes_text(causes))
+    }
+    assert(result.is_ok(ran))
+}
+
+fn compute_lane_run(take lane: ComputeLane) waits {
+    let mut held = take lane
+    compute_lane_drive(mut held)
+}
+
+// Computes that outlive their deadlines leave a Place its sessions, writes and reads.
+@test
+fn slow_computes_never_take_the_room_of_other_deliveries(
+    d: Dir,
+    n: Net,
+    tasks: Tasks,
+    c: Clock,
+    rnd: Random,
+    tel: Telemetry,
+) -> Result[(), store.Error] waits {
+    let mut rig = w3c_rig(tasks, c, rnd, tel)
+    front_law_install(mut rig.head.db, 8)?
+    result.unwrap(on_permission(mut rig.head.r, compute_lane_allow))
+    result.unwrap(compute(mut rig.head.r, compute_lane_spin, 4096u64, DEFAULT_STEPS))
+    result.unwrap(transact_unrecovered(mut rig.head.r, front_grant_write, 65536, DEFAULT_STEPS))
+    result.unwrap(query_as(mut rig.head.r, permission_law_view, slots(), 131072, DEFAULT_STEPS))
+    let (
+        take post,
+        take publishing,
+    ) = result
+        .unwrap(start_publisher(
+        rig.head.db,
+        true,
+        result.unwrap(placed(permission_law_register, 1048576)),
+        arc.share(rig.head.h),
+        result.unwrap(mailbox(64, RowsOnly)),
+        tasks,
+        33554432,
+        None,
+        None,
+    ))
+    rig.head.out = take post
+    let (to, inbox): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(64)
+    let (events, life): (Sender[LifeEvent], Receiver[LifeEvent]) = channel.new(16)
+    let (take controller, take peer) = cold_control_pair(n)
+    let mut fields = standalone_fields(launch_env())
+    fields.generation = 1
+    fields.images = Executable(option.unwrap(digest_inline(trigger_scan_law_bytes(32, 5u8))))
+    let release = serving_executable(fields)
+    let attached = result
+        .unwrap(start_host_control(
+        Some(LifecycleStartup(
+            stream: take controller,
+            scratch: d,
+            read_control: code.describe(read_control),
+        )),
+        tasks,
+        c,
+        65536u64,
+        0u64,
+        result.unwrap(call_funding(list.new())),
+        to,
+        events,
+        list.new(),
+        false,
+    ))
+    let drain = call_law_drain(c, tasks, to, take fields)
+    let (take from, take out) = net.split(take peer)
+    let spin = compute_lane_offer(rig.head.r, code.identity(code.describe(compute_lane_spin)))
+    let mut place = LiveLawPlace(
+        output: take out,
+        release: take release,
+        offer: clone(spin),
+        arg: list.new(),
+        end: 0,
+    )
+    deploy_law_send(mut place.output, HostStoreAccepted)
+    let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 8000))
+    let StoreAccepted(take ack, false) = result.unwrap(channel.receive_until(life, until)) else {
+        fail("store acceptance")
+    }
+    result.unwrap(channel.send(ack, ()))
+    let lane = ComputeLane(
+        place: take place,
+        input: take from,
+        clock: c,
+        origin: option.unwrap(lifecycle_origin(c)),
+        t: store.keyed_time(rig.head.db),
+        spin: take spin,
+        write: compute_lane_offer(rig.head.r, code.identity(code.describe(front_grant_write))),
+        read: compute_lane_offer(rig.head.r, code.identity(code.describe(permission_law_view))),
+        writes: 0,
+    )
+    let orders = place_order()
+    let running = task.spawn(
+        tasks,
+        bytes 8388608u64,
+        take lane,
+        tasks,
+        channel.sender(to),
+        latest.handle(orders),
+        compute_lane_supervise,
+    )
+    let mut tables: Option[triggers.Tables] = None
+    let mut cleanup: Option[(SessionId, CloseCause)] = None
+    let _ = serve_head(mut rig.head, take inbox, orders, take drain, mut tables, mut cleanup)?
+    if let Error(Failed(causes)) = task.join(take running) {
+        fail(std.task.causes_text(causes))
+    }
+    drop(take attached)
+    ordered_law_finish(mut rig, take publishing)
+    w3c_close(take rig)
+    Ok(())
+}
+
 // As many live permissions as a Place allows leave it the room to open sessions and answer
 // calls, and each still gets every change. One more is refused before the Head sees it.
 @test
