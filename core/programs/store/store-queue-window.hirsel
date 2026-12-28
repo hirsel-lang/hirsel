@@ -1137,24 +1137,76 @@ fn queue_pinned(db: Db, slot: u64) -> bool {
     false
 }
 
+/// How many acknowledged entries the call at `p` drops. One call that dropped a whole
+/// acknowledged batch would outgrow a small frame and wait for its compression. One in
+/// four drops two, so what an earlier batch left behind runs out.
+fn paced_trims(p: u64) -> u64 {
+    if p & 3 == 0 {
+        2
+    } else {
+        1
+    }
+}
+
+/// Whether entries can wait for a later call to drop them. Once a transaction could need
+/// their room, each call drops all it may.
+fn trims_paced(db: Db) -> bool {
+    let room = txn.available_resident(db.accounting, db.call_streams.keyed_credit)
+    int.saturating_sub(room, db.accounting.resident) >= db.limits.frame
+}
+
+/// The acknowledged entries of its own stream the call at `p` drops. It drops all of them
+/// if fewer would not make the window or `room` for a reply charged `maximum`.
+fn prepare_own_trim(
+    db: Db,
+    stream: Bytes,
+    live: txn.LiveQueue,
+    p: u64,
+    maximum: u64,
+    room: u64,
+    mut trims: List[txn.StreamTrim],
+) -> Result[Option[(u64, u64)], Error] {
+    let header = live.header
+    let first = txn.next_position(header.cursor)
+    if txn.prefix_below(first, live.acknowledged) && trims_paced(db) {
+        let count = paced_trims(p)
+        let limits = db.call_streams.window_limits
+        if let Some(
+            (through, charge),
+        ) = prepare_queue_trim(db, stream, live, mut trims, 0, Some(count))? {
+            if p - through - 1 < limits.count
+                && int.saturating_add(header.retained_bytes - charge, maximum) <= limits.bytes
+                && int.saturating_sub(maximum, charge) <= room {
+                return Ok(Some((through, charge)))
+            }
+        }
+    }
+    prepare_queue_trim(db, stream, live, mut trims, 0, None)
+}
+
 fn prepare_queue_trim(
     db: Db,
     stream: Bytes,
     live: txn.LiveQueue,
     mut trims: List[txn.StreamTrim],
     slot: u64,
+    most: Option[u64],
 ) -> Result[Option[(u64, u64)], Error] {
-    let Some(through) = live.acknowledged else {
+    let Some(acknowledged) = live.acknowledged else {
         return Ok(None)
     }
     let header = live.header
-    if header.epoch != live.epoch || !txn.prefix_below(header.cursor, Some(through)) {
+    if header.epoch != live.epoch || !txn.prefix_below(header.cursor, Some(acknowledged)) {
         return Ok(None)
     }
     if option.is_some(live.admit) || queue_pinned(db, live.slot) {
         return Ok(None)
     }
     let first = option.unwrap(txn.next_position(header.cursor))
+    let through = match most {
+        Some(count) => order.min(acknowledged, int.saturating_add(first, count - 1)),
+        None => acknowledged,
+    }
     let first_slot = txn.charge_ring_slot_at(live.entry_charges, 0)
     let mut charge = txn.unpack_entry_charge(first_slot)
     if slot == list.len(trims) {
@@ -1363,19 +1415,27 @@ pub fn admit_queue(
     let mut cursor = header.cursor
     let mut caller_trim = 0u64
     let mut place_trim = 0u64
-    {
-        if let Some((through, charge)) = prepare_queue_trim(db, stream, live, mut trims, 0)? {
-            cursor = Some(through)
-            caller_trim = charge
-            place_trim = charge
-        }
+    let (caller_room, place_room) = queue_room(db, stream)?
+    if let Some(
+        (through, charge),
+    ) = prepare_own_trim(
+        db,
+        stream,
+        live,
+        p,
+        maximum,
+        order.min(caller_room, place_room),
+        mut trims,
+    )? {
+        cursor = Some(through)
+        caller_trim = charge
+        place_trim = charge
     }
     let first = option.unwrap(txn.next_position(cursor))
     if p - first >= limits.count
         || int.saturating_add(header.retained_bytes - caller_trim, maximum) > limits.bytes {
         return Ok(QueueBusy)
     }
-    let (caller_room, place_room) = queue_room(db, stream)?
     for (other, index) in db.call_streams.queues {
         if int.saturating_sub(maximum, caller_trim) <= caller_room
             && int.saturating_sub(maximum, place_trim) <= place_room {
@@ -1387,7 +1447,7 @@ pub fn admit_queue(
         }
         let donor = live_queue(db.call_streams, index)
         let slot = list.len(trims)
-        if let Some((_, charge)) = prepare_queue_trim(db, other, donor, mut trims, slot)? {
+        if let Some((_, charge)) = prepare_queue_trim(db, other, donor, mut trims, slot, None)? {
             if same {
                 caller_trim += charge
             }

@@ -149,22 +149,8 @@ fn write_window_entry[Event: inert + shareable + send](
         return Error(Limit(Value))
     }
     let first = order.min(size, format.STREAM_CHUNK_BYTES)
-    let mut fields: Inline[u8, 49] = [0; 49]
-    fields[0] = disposition
-    let fingerprint: Simd[u8, 32] = inline.lanes(digest, 0)
-    inline.set_lanes(mut fields, 1, fingerprint)
-    inline.set_word_le(mut fields, 33, bound)
-    inline.set_word_le(mut fields, 41, (int.truncate(width) : u32))
-    inline.set_word_le(mut fields, 45, (int.truncate(size) : u32))
     let mut head: Bytes = list.with_capacity(format.WINDOW_ENTRY_HEADER + width + first)
-    let _ = bytebuf.append_inline(mut head, fields, 0, format.WINDOW_ENTRY_HEADER)
-    if list.len(entry_key) > WINDOW_CALL_KEY_MAX {
-        let hash = std.sha256.hash(entry_key)
-        let _ = bytebuf.append_inline(mut head, hash, 0, 32)
-    } else {
-        let _ = bytebuf.append_within(mut head, entry_key)
-    }
-    let _ = bytebuf.append_within(mut head, list.slice(reply, 0, first))
+    put_window_entry(mut head, digest, entry_key, bound, disposition, reply)
     window_edit(mut tx, format.stream_entry_key(stream, p, 0), Some(take head), 0u64, clean)?
     let parts = entry_parts(size)
     for part in 1 .. parts {
@@ -179,6 +165,198 @@ fn write_window_entry[Event: inert + shareable + send](
         )?
     }
     Ok((window_entry_charge(stream, width, size), parts))
+}
+
+// An entry's first row, appended to a buffer with room for it.
+fn put_window_entry(
+    mut head: Bytes,
+    digest: Inline[u8, 32],
+    entry_key: Bytes,
+    bound: u64,
+    disposition: u8,
+    reply: Bytes,
+) {
+    let size = list.len(reply)
+    let width = order.min(list.len(entry_key), WINDOW_CALL_KEY_MAX)
+    let mut fields: Inline[u8, 49] = [0; 49]
+    fields[0] = disposition
+    let fingerprint: Simd[u8, 32] = inline.lanes(digest, 0)
+    inline.set_lanes(mut fields, 1, fingerprint)
+    inline.set_word_le(mut fields, 33, bound)
+    inline.set_word_le(mut fields, 41, (int.truncate(width) : u32))
+    inline.set_word_le(mut fields, 45, (int.truncate(size) : u32))
+    let _ = bytebuf.append_inline(mut head, fields, 0, format.WINDOW_ENTRY_HEADER)
+    if list.len(entry_key) > WINDOW_CALL_KEY_MAX {
+        let hash = std.sha256.hash(entry_key)
+        let _ = bytebuf.append_inline(mut head, hash, 0, 32)
+    } else {
+        let _ = bytebuf.append_within(mut head, entry_key)
+    }
+    let first = order.min(size, format.STREAM_CHUNK_BYTES)
+    let _ = bytebuf.append_within(mut head, list.slice(reply, 0, first))
+}
+
+// `append_window` for a one-row entry over a clean draft that trims at most `SPARE_TRIMS`
+// one-row entries, of its own stream. The rows, bounds and charges are the ones the general path stages.
+fn append_window_row[Event: inert + shareable + send](
+    mut tx: TxState[Event],
+    stream: Bytes,
+    grant: WindowGrant,
+    p: u64,
+    digest: Inline[u8, 32],
+    entry_key: Bytes,
+    bound: u64,
+    disposition: u8,
+    reply: Bytes,
+) -> Result[(), store.Error] {
+    let mut header = grant.header
+    let size = list.len(reply)
+    let width = order.min(list.len(entry_key), WINDOW_CALL_KEY_MAX)
+    let key_size = list.len(stream) + format.STREAM_ENTRY_EXTRA
+    let value_size = format.WINDOW_ENTRY_HEADER + width + size
+    let mut trimmed = 0u64
+    let mut first = 0u64
+    let mut debit = 0u64
+    let mut staged = 5
+        + 9
+        + list.len(stream)
+        + format.QUEUE_WINDOW_BYTES
+        + 9
+        + key_size
+        + value_size
+    if !list.is_empty(grant.trims) {
+        let trim = view grant.trims[0]
+        if header.epoch != trim.epoch || header.cursor != trim.base {
+            return Error(Missing("queue reservation"))
+        }
+        if prefix_below(latest_position(header), Some(trim.through)) {
+            return Error(Missing("queue cursor"))
+        }
+        first = option.unwrap(next_position(trim.base))
+        trimmed = trim.through - first + 1
+        debit = unpack_entry_charge(trim.first_slot)
+        for slot in trim.extra_slots {
+            debit += unpack_entry_charge(slot)
+        }
+        let Some(remaining) = int.checked_sub(header.retained_bytes, debit) else {
+            return Error(pages.malformed(0))
+        }
+        if debit != trim.charge {
+            return Error(pages.malformed(0))
+        }
+        header.retained_bytes = remaining
+        header.cursor = Some(trim.through)
+        staged += trimmed * (5 + key_size)
+    }
+    if size > bound || disposition >= format.QUEUE_HEADER_TAG {
+        return Error(Limit(Value))
+    }
+    let mut extra = 0u64
+    if let Some(frame) = tx.owned.frame_bytes {
+        extra = int.saturating_add(tx.owned.extra_bytes, staged)
+        let empty = if data_stage_count(tx.owned.counts) == 0 {
+            5u64
+        } else {
+            0u64
+        }
+        if int.saturating_add(frame, extra) - empty - 16
+            > types.transaction_limit(tx.owned.limits) {
+            return Error(Limit(Transaction))
+        }
+    }
+    let height = tx_streams_height(tx)
+    let inline = tx_streams_inline(tx)
+    for _ in 0 .. 2 + trimmed {
+        let _ = reserve_ids(mut tx, height)?
+    }
+    let charge = window_entry_charge(stream, width, size)
+    header.latest = Some((p, digest))
+    header.retained_bytes += charge
+    let mut spare = take_spare_rows(tx)
+    let mut head = spare_buf(mut spare.values, pages.SPARE_VALUE_CAP, format.QUEUE_WINDOW_BYTES)
+    format.put_queue_window(mut head, header)
+    let mut entry_row = spare_buf(mut spare.values, pages.SPARE_VALUE_CAP, value_size)
+    put_window_entry(mut entry_row, digest, entry_key, bound, disposition, reply)
+    let mut head_key = spare_buf(mut spare.keys, pages.SPARE_KEY_CAP, list.len(stream))
+    let _ = bytebuf.append_within(mut head_key, stream)
+    let mut entry_place = spare_buf(mut spare.keys, pages.SPARE_KEY_CAP, key_size)
+    format.put_stream_entry_key(mut entry_place, stream, p, 0)
+    if option.is_none(tx.owned.stream_ops) {
+        tx.owned.stream_ops = Some(box.new(pages.empty_ops()))
+    }
+    let header_charge = entry(head_key, head)
+    let mut rows = 2u64
+    if let Some(mut ops) = tx.owned.stream_ops {
+        let entry_op = format.DataOp(
+            key: take entry_place,
+            value: Some(pages.stage_value(take entry_row, inline)),
+            trim: None,
+            prior: None,
+        )
+        ops.rows.first[
+            0
+        ] = Some(format.DataOp(
+            key: take head_key,
+            value: Some(pages.stage_value(take head, inline)),
+            trim: None,
+            prior: None,
+        ))
+        if trimmed == 0 {
+            ops.rows.first[1] = Some(take entry_op)
+        } else {
+            let mut rest = option.unwrap_or(replace(mut spare.rest, None), list.new())
+            for i in 0 .. trimmed {
+                let mut trim_key = spare_buf(mut spare.keys, pages.SPARE_KEY_CAP, key_size)
+                format.put_stream_entry_key(mut trim_key, stream, first + i, 0)
+                let trim_op = format.DataOp(
+                    key: take trim_key,
+                    value: None,
+                    trim: None,
+                    prior: None,
+                )
+                if i == 0 {
+                    ops.rows.first[1] = Some(take trim_op)
+                } else {
+                    list.push(mut rest, take trim_op)
+                }
+            }
+            list.push(mut rest, take entry_op)
+            ops.rows.rest = Some(take rest)
+            rows += trimmed
+        }
+        ops.rows.count_word = rows
+    }
+    return_spare_rows(tx, take spare)
+    // The header replaces one of its own size.
+    tx.owned.resident = if tx.owned.retain_old {
+        int.saturating_add(tx.owned.resident, charge + header_charge)
+    } else {
+        int.saturating_add(int.saturating_sub(tx.owned.resident, debit), charge)
+    }
+    tx.owned.extra_bytes = extra
+    tx.owned.counts.streams += rows
+    tx.owned.wrote = true
+    tx
+        .owned
+        .window_commit = Some(WindowCommit(
+        slot: grant.slot,
+        header,
+        added_charge: charge,
+        added_parts: 1,
+        self_trimmed_count: trimmed,
+        self_trimmed_charge: debit,
+        donors: None,
+    ))
+    Ok(())
+}
+
+fn spare_buf(mut held: List[Bytes], cap: u64, need: u64) -> Bytes {
+    if need <= cap {
+        if let Some(take buf) = list.pop(mut held) {
+            return take buf
+        }
+    }
+    list.with_capacity(need)
 }
 
 pkg fn trim_window[Event: inert + shareable + send](
@@ -264,6 +442,22 @@ fn trim_window_known[Event: inert + shareable + send](
     Ok(debit)
 }
 
+fn one_row_trims(trims: List[StreamTrim]) -> bool {
+    if list.is_empty(trims) {
+        return true
+    }
+    let trim = view trims[0]
+    if list.len(trim.extra_slots) >= pages.SPARE_TRIMS || unpack_entry_parts(trim.first_slot) != 1 {
+        return false
+    }
+    for slot in trim.extra_slots {
+        if unpack_entry_parts(slot) != 1 {
+            return false
+        }
+    }
+    true
+}
+
 pkg fn append_window[Event: inert + shareable + send](
     mut tx: TxState[Event],
     stream: Bytes,
@@ -296,6 +490,19 @@ pkg fn append_window[Event: inert + shareable + send](
             list.is_empty(grant.trims)
                 || (list.len(grant.trims) == 1 && grant.trims[0].stream == stream)
         )
+    if ordered && list.len(reply) <= format.STREAM_CHUNK_BYTES && one_row_trims(grant.trims) {
+        return append_window_row(
+            mut tx,
+            stream,
+            grant,
+            p,
+            digest,
+            entry_key,
+            bound,
+            disposition,
+            reply,
+        )
+    }
     if ordered {
         if option.is_none(tx.owned.stream_ops) {
             tx.owned.stream_ops = Some(box.new(pages.empty_ops()))

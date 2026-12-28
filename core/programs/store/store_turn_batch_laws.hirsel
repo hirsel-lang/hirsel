@@ -1303,10 +1303,12 @@ fn ordered_turn_cut_retires_dense_pack(
     close(take reopened)
 }
 
-// The reference queue retains [first, next). Position p on queue q always
-// replies with the word 8*p + q, independent of turn and journal boundaries.
+// The reference queue retains [first, next) and its client has acknowledged all below
+// `acked`. Position p on queue q always replies with the word 8*p + q, independent of
+// turn and journal boundaries.
 type ModelWindow {
     first: u64,
+    acked: u64,
     next: u64
 }
 
@@ -1315,6 +1317,14 @@ fn model_predecessor(n: u64) -> Option[u64] {
         None
     } else {
         Some(n - 1)
+    }
+}
+
+fn model_reply_max(p: u64) -> u64 {
+    if p % 7 == 3 {
+        4096
+    } else {
+        64
     }
 }
 
@@ -1359,7 +1369,7 @@ fn check_turn_windows(
             if p + 1 == w.next {
                 assert(header.latest == Some((p, digest.b)))
             }
-            assert(list.word_le(raw, 33) == 64u64)
+            assert(list.word_le(raw, 33) == model_reply_max(p))
             assert(list.word_le(raw, 41) == 5u32 && list.word_le(raw, 45) == 8u32)
             assert(list.slice(raw, format.WINDOW_ENTRY_HEADER, list.len(raw) - 8) == b"model")
             assert(list.slice(raw, list.len(raw) - 8, list.len(raw)) == word)
@@ -1372,10 +1382,10 @@ fn check_turn_windows(
         return Ok(())
     }
     let batch = view active.streams
-    assert(list.len(batch.stream_edits) == pending && list.len(batch.stream_order) == pending)
+    assert(pages.stream_index_rows(batch) == pending)
     for i in 1u64 .. pending {
-        let left = batch.stream_order[i - 1]
-        let right = batch.stream_order[i]
+        let left = pages.stream_index_slot(batch, i - 1)
+        let right = pages.stream_index_slot(batch, i)
         assert(
             list.compare_bytes(batch.stream_edits[left].key, batch.stream_edits[right].key) == Less,
         )
@@ -1385,14 +1395,14 @@ fn check_turn_windows(
 
 fn rebuild_turn_windows(
     db: Db,
-    batch: TurnStreamIndex,
+    batch: pages.StreamIndex,
 ) -> Result[(Arc[page_layout.Page], u64), Error] {
     let streams = view pages.holder_heads(db.holders)[0].roots.streams
     let mut rebuilt = arc.share(streams.root)
     let mut next = catalog.stamp_after(pages.holder_next_node(db.holders))?
     let mut edits: List[page_layout.BatchEdit] = list.new()
-    for slot in batch.stream_order {
-        let key = view batch.stream_edits[slot].key
+    for at in 0 .. pages.stream_index_rows(batch) {
+        let key = view batch.stream_edits[pages.stream_index_slot(batch, at)].key
         let value: Option[page_layout.BatchValue] = match history_stream(db, key) {
             Some(raw) => Some(BatchBytes(clone(raw))),
             None => None,
@@ -1467,7 +1477,7 @@ fn owed_runs(db: Db) -> u64 {
 fn check_window_end(mut db: Db) -> Result[(), Error] waits {
     let written = pages.tree_stamp(pages.holder_heads(db.holders)[0].roots.streams)
     let staged = if let BatchActive(active) = view db.turn_batch {
-        !list.is_empty(active.streams.stream_edits)
+        pages.stream_index_rows(active.streams) != 0
     } else {
         false
     }
@@ -1484,13 +1494,19 @@ fn run_turn_windows(
     epoch: u64,
     seed: u64,
     follows: bool,
+    paced: bool,
+    tight: bool,
 ) -> Result[(), Error] waits {
+    if tight {
+        // A wide reply then fits only an empty window.
+        db.call_streams.window_limits.bytes = txn.window_entry_charge(streams[0], 5, 4096)
+    }
     let disk = manage_journal_groups(mut db)
     let binding = queue_binding([7u8; 16], [9u8; 16])
     let mut owners: List[QueueOwner] = list.new()
     for q in 0 .. list.len(streams) {
         let name = option.unwrap(format.parse_stream_key(streams[q]))
-        let cursor = model_predecessor(windows[q].first)
+        let cursor = model_predecessor(windows[q].acked)
         let latest = model_predecessor(windows[q].next)
         let QueueReady(
             owner,
@@ -1500,6 +1516,7 @@ fn run_turn_windows(
             fail("model queue failed to resume")
         }
         assert(cursor == settled && latest == last)
+        windows[q].first = windows[q].acked
         if let Some(through) = cursor {
             for p in [0u64, through] {
                 let word = types.key_word(8 * p + q)
@@ -1538,8 +1555,9 @@ fn run_turn_windows(
     } else {
         None
     }
-    let plan = Plan(n_e: 131072, s_e: 1u64 << 24, reply_max: 64, trace: None)
     let mut state = seed
+    // The windows when main's last owed run began.
+    let mut base = clone(windows)
     for round in 0u64 .. 13 {
         // Without a follower or a held Snapshot, a turn joins the last owed run.
         let held = if follows || round % 5 == 0 {
@@ -1548,7 +1566,10 @@ fn run_turn_windows(
             None
         }
         let durable_base = clone(windows)
-        let mut base = clone(windows)
+        let joins = option.is_none(held) && owed_runs(db) != 0
+        if !joins {
+            base = clone(windows)
+        }
         // A call that finds no open turn runs in one of its own.
         let lone = round % 3 == 2
         if !lone {
@@ -1566,13 +1587,31 @@ fn run_turn_windows(
             } else {
                 p
             }
-            let first = windows[q].first
-            let trim = (state >> 16) % (issued - first + 1)
-            if trim != 0 {
-                windows[q].first += trim
-                assert(queue_cursor(mut db, owner, Some(first + trim - 1))?)
+            let acked = windows[q].acked
+            let mut trim = (state >> 16) % (issued - acked + 1)
+            let empties = tight && model_reply_max(p) == 4096
+            if empties {
+                trim = p - acked
             }
+            if trim != 0 {
+                windows[q].acked += trim
+                assert(queue_cursor(mut db, owner, Some(acked + trim - 1))?)
+            }
+            // A paced call drops one or two acknowledged entries, or all of them if its
+            // own would not fit otherwise.
+            let mut first = windows[q].acked
+            if paced && !empties {
+                let step = if p % 4 == 0 {
+                    2u64
+                } else {
+                    1
+                }
+                first = order.min(windows[q].first + step, first)
+            }
+            windows[q].first = first
             let word = types.key_word(8 * p + q)
+            let reply_max = model_reply_max(p)
+            let plan = Plan(n_e: 131072, s_e: 1u64 << 24, reply_max, trace: None)
             let TurnCommitted(
                 receipt,
                 _,
@@ -1583,7 +1622,7 @@ fn run_turn_windows(
                 p,
                 request_digest(b"model", word),
                 b"model",
-                64,
+                reply_max,
                 plan,
                 scoped fn(mut _: BodyDraft, _: WriteIndexes) -> Result[Bytes, Bytes] {
                     Ok(clone(word))
@@ -1600,9 +1639,10 @@ fn run_turn_windows(
             windows[q].next += 1
             if lone {
                 assert(owed_runs(db) != 0)
-                base = clone(windows)
+                check_turn_windows(db, streams, windows, windows)?
+            } else {
+                check_turn_windows(db, streams, base, windows)?
             }
-            check_turn_windows(db, streams, base, windows)?
             if !lone && i + 1 < count && (state >> 32) % 4 == 0 {
                 // An unissued duplicate flushes the prefix of this journal
                 // group. An issued memory reply must stay in the open turn.
@@ -1630,6 +1670,7 @@ fn run_turn_windows(
         if round % 4 == 3 {
             check_window_flush(mut db)?
             assert(owed_runs(db) == 0)
+            base = clone(windows)
         } else {
             check_window_end(mut db)?
         }
@@ -1679,29 +1720,39 @@ fn run_turn_windows(
 
 @test
 fn ordered_turn_window_model(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), Error] waits {
-    let mut memory = test_db(c, 16777216)
-    let birth = keyed_time(memory)
     let mut streams: List[Bytes] = list.new()
-    let mut windows: List[ModelWindow] = list.new()
-    for q in 0u64 .. 5 {
-        list.push(mut streams, law_stream_bytes(types.key_word(q), birth))
-        list.push(mut windows, ModelWindow(first: 0, next: 0))
+    let mut empty: List[ModelWindow] = list.new()
+    // Only a Store with room to spare lets an acknowledged entry wait.
+    for (room, paced) in [(16777216u64, false), (1073741824u64, true)] {
+        let mut memory = test_db(c, room)
+        if list.is_empty(streams) {
+            let birth = keyed_time(memory)
+            for q in 0u64 .. 5 {
+                list.push(mut streams, law_stream_bytes(types.key_word(q), birth))
+                list.push(mut empty, ModelWindow(first: 0, acked: 0, next: 0))
+            }
+        }
+        let mut windows = clone(empty)
+        run_turn_windows(mut memory, streams, mut windows, 1, 0x541a9, true, paced, paced)?
+        close(take memory)?
     }
-    let mut immediate = clone(windows)
-    run_turn_windows(mut memory, streams, mut immediate, 1, 0x541a9, true)?
-    close(take memory)?
-    let dir = disk_test_directory(d)
-    let mut opts = journal_crash_options()
-    opts.pack_bytes = 1048576
-    opts.group_commits = 64
-    let mut db = open_funded(tasks, dir, c, r, opts)?
-    run_turn_windows(mut db, streams, mut windows, 1, 0x329bb, true)?
-    close_without_cut(take db)?
-    opts.create = false
-    let mut reopened = open_funded(tasks, dir, c, r, opts)?
-    check_turn_windows(reopened, streams, windows, windows)?
-    run_turn_windows(mut reopened, streams, mut windows, 2, 0x7e025, false)?
-    close(take reopened)
+    for (room, paced) in [(1048576u64, false), (67108864u64, true)] {
+        let mut windows = clone(empty)
+        let dir = disk_test_directory(d)
+        let mut opts = journal_crash_options()
+        opts.resident_limit = room
+        opts.pack_bytes = 1048576
+        opts.group_commits = 64
+        let mut db = open_funded(tasks, dir, c, r, opts)?
+        run_turn_windows(mut db, streams, mut windows, 1, 0x329bb, true, paced, false)?
+        close_without_cut(take db)?
+        opts.create = false
+        let mut reopened = open_funded(tasks, dir, c, r, opts)?
+        check_turn_windows(reopened, streams, windows, windows)?
+        run_turn_windows(mut reopened, streams, mut windows, 2, 0x7e025, false, paced, false)?
+        close(take reopened)?
+    }
+    Ok(())
 }
 
 fn tb_mix_draft_op(
@@ -2577,10 +2628,11 @@ fn test_turn_batch_flush_refusal_retains_stream_pool(c: Clock) -> Result[(), Err
         return Error(Missing("turn retry queue"))
     }
     let streams: List[Bytes] = [result.unwrap(stream_key_bytes(name))]
-    let plan = Plan(n_e: 131072, s_e: 1u64 << 24, reply_max: 64, trace: None)
     let wall = begin_turn_batch(mut db)?
     for p in 0u64 .. 8 {
         let word = types.key_word(8 * p)
+        let reply_max = model_reply_max(p)
+        let plan = Plan(n_e: 131072, s_e: 1u64 << 24, reply_max, trace: None)
         let TurnCommitted(
             _,
             _,
@@ -2591,7 +2643,7 @@ fn test_turn_batch_flush_refusal_retains_stream_pool(c: Clock) -> Result[(), Err
             p,
             request_digest(b"model", word),
             b"model",
-            64,
+            reply_max,
             plan,
             scoped fn(mut _: BodyDraft, _: WriteIndexes) -> Result[Bytes, Bytes] {
                 Ok(clone(word))
@@ -2600,8 +2652,8 @@ fn test_turn_batch_flush_refusal_retains_stream_pool(c: Clock) -> Result[(), Err
             return Error(Missing("turn retry append"))
         }
     }
-    let base: List[ModelWindow] = [ModelWindow(first: 0, next: 0)]
-    let windows: List[ModelWindow] = [ModelWindow(first: 0, next: 8)]
+    let base: List[ModelWindow] = [ModelWindow(first: 0, acked: 0, next: 0)]
+    let windows: List[ModelWindow] = [ModelWindow(first: 0, acked: 0, next: 8)]
     check_turn_windows(db, streams, base, windows)?
     let BatchActive(active) = view db.turn_batch else {
         fail("missing active turn")
@@ -2625,12 +2677,13 @@ fn test_turn_batch_flush_refusal_retains_stream_pool(c: Clock) -> Result[(), Err
     assert(list.capacity(retry.streams.stream_order) == slots)
     check_turn_windows(db, streams, base, windows)?
     flush_turn_batch(mut db)?
-    let BatchIdle(Some(pool)) = view db.turn_batch else {
+    let BatchIdle(Some(spare)) = view db.turn_batch else {
         fail("successful flush left turn active")
     }
     assert(turn_batch_stream_copy_bound(db) == 0)
-    assert(list.is_empty(pool.edits) && list.is_empty(pool.order))
-    assert(list.capacity(pool.edits) == edits && list.capacity(pool.order) == slots)
+    assert(list.is_empty(spare.stream_edits) && pages.stream_index_rows(spare) == 0)
+    assert(list.capacity(spare.stream_edits) == edits)
+    assert(list.capacity(spare.stream_order) == slots)
     check_turn_windows(db, streams, windows, windows)?
     let Ok(Ok(_)) = (
         bound bytes 0u64 {

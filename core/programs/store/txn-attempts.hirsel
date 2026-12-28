@@ -145,7 +145,13 @@ const RECYCLED_KEY_CAP: u64 = 32
 
 const RECYCLED_ARENA_CAP: u64 = 256
 
-const RECYCLED_CALL_BYTES: u64 = 2 * RECYCLED_KEY_CAP + RECYCLED_ARENA_CAP
+const TAIL_KEY_CAP: u64 = 12
+
+const RECYCLED_CALL_BYTES: u64 = 2 * RECYCLED_KEY_CAP
+    + TAIL_KEY_CAP
+    + RECYCLED_ARENA_CAP
+    + pages.SPARE_ROW_BYTES
+    + pages.SPARE_TRIMS * bytes[format.DataOp]
 
 // Sixteen adjacent integer keys often share one route and consecutive leaf
 // slots. Only learned keys set a bit. A gap or leaf boundary starts another run.
@@ -259,6 +265,7 @@ pkg opaque type TxLocalCache {
 pkg opaque type WriterWarm {
     // Two key buffers of `RECYCLED_KEY_CAP`, lent to a call's keys and back when it ends.
     keys: core.Cell[WarmKeys],
+    window: core.Cell[pages.SpareRows],
     even: core.Cell[HotTable],
     odd: core.Cell[HotTable],
     reads: core.Cell[WarmReads]
@@ -266,7 +273,9 @@ pkg opaque type WriterWarm {
 
 type WarmKeys {
     newer: Option[Bytes],
-    older: Option[Bytes]
+    older: Option[Bytes],
+    // The first written key of a journaled call, with backing for a frame of its own.
+    tail: Option[Bytes]
 }
 
 // What a resident read consults and leaves behind, in one cell so a read enters it twice.
@@ -368,7 +377,8 @@ pkg fn new_tx_local_cache() -> core.Cell[TxLocalCache] {
 
 pkg fn new_writer_warm(resident_limit: u64) -> WriterWarm {
     WriterWarm(
-        keys: cell.new(WarmKeys(newer: None, older: None)),
+        keys: cell.new(WarmKeys(newer: None, older: None, tail: None)),
+        window: cell.new(pages.no_spare_rows()),
         even: cell.new(EMPTY_HOT_TABLE),
         odd: cell.new(EMPTY_HOT_TABLE),
         reads: cell
@@ -394,10 +404,22 @@ fn ready_keys(mut keys: WarmKeys, take _unit: ()) {
     if option.is_none(keys.older) {
         keys.older = Some(list.with_capacity(RECYCLED_KEY_CAP))
     }
+    if option.is_none(keys.tail) {
+        keys.tail = Some(bytebuf.with_tail(TAIL_KEY_CAP))
+    }
 }
 
-pkg fn begin_warm_call(warm: WriterWarm, branch_id: u32, gen: u64) {
+pkg fn begin_warm_call(warm: WriterWarm, branch_id: u32, gen: u64, windowed: bool) {
     cell.with(warm.keys, (), ready_keys)
+    if windowed {
+        cell.with(
+            warm.window,
+            (),
+            fn(mut spare: pages.SpareRows, take _unit: ()) {
+                pages.ready_spare_rows(mut spare)
+            },
+        )
+    }
     cell.with(
         warm.reads,
         (branch_id, gen),
@@ -643,6 +665,40 @@ pkg fn take_recycled_key[Event: inert + shareable + send](
     Some(take buf)
 }
 
+/// The buffer for the row a detached frame may follow, holding `id`.
+pkg fn take_tail_key[Event: inert + shareable + send](
+    tx: TxState[Event],
+    id: u32,
+) -> Option[Bytes] {
+    let WriterCache(_, _, warm) = tx.cache else {
+        return None
+    }
+    let mut buf = cell.with(
+        warm.keys,
+        (),
+        fn(mut keys: WarmKeys, take _unit: ()) -> Option[Bytes] {
+            replace(mut keys.tail, None)
+        },
+    )?
+    list.put_word_be(mut buf, id)
+    Some(take buf)
+}
+
+pkg fn recycle_tail_key(warm: WriterWarm, take key: Bytes) {
+    if list.capacity(key) != TAIL_KEY_CAP {
+        return ()
+    }
+    let mut buf = take key
+    list.clear(mut buf)
+    cell.with(
+        warm.keys,
+        take buf,
+        fn(mut keys: WarmKeys, take buf: Bytes) {
+            keys.tail = Some(take buf)
+        },
+    )
+}
+
 pkg fn return_recycled_key[Event: inert + shareable + send](tx: TxState[Event], take key: Bytes) {
     let WriterCache(_, _, warm) = tx.cache else {
         return ()
@@ -667,8 +723,33 @@ pkg fn recycle_key_buf(warm: WriterWarm, take key: Bytes) {
     )
 }
 
+/// Move a draft's stream rows into `ix`, keeping the buffers it replaces for later calls.
+pkg fn coalesce_warm(warm: WriterWarm, mut ix: pages.StreamIndex, mut rows: pages.DataRows) {
+    let mut spare = cell.replace(warm.window, pages.no_spare_rows())
+    pages.coalesce_stream_edits(mut ix, mut rows, mut spare)
+    cell.set(warm.window, take spare)
+}
+
+fn take_spare_rows[Event: inert + shareable + send](tx: TxState[Event]) -> pages.SpareRows {
+    if let WriterCache(_, _, warm) = tx.cache {
+        cell.replace(warm.window, pages.no_spare_rows())
+    } else {
+        pages.no_spare_rows()
+    }
+}
+
+fn return_spare_rows[Event: inert + shareable + send](
+    tx: TxState[Event],
+    take spare: pages.SpareRows,
+) {
+    if let WriterCache(_, _, warm) = tx.cache {
+        cell.set(warm.window, take spare)
+    }
+}
+
 fn drop_recycled_keys(warm: WriterWarm) {
-    cell.set(warm.keys, WarmKeys(newer: None, older: None))
+    cell.set(warm.keys, WarmKeys(newer: None, older: None, tail: None))
+    cell.set(warm.window, pages.no_spare_rows())
 }
 
 fn forget_hot_rows(warm: WriterWarm) {
