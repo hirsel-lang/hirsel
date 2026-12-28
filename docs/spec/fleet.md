@@ -2940,6 +2940,9 @@ designation in `fleet@1` before dispatch. Its domain-separated signed order
 binds the Fleet, Bucket and exact prefix, P, removal generation, designation
 sequence, step, claim (Store binding, expected predecessor and Permit attempt),
 node and current incarnation. Fleet advances the sequence on reassignment.
+The controller's own host has no link to itself: the controller counts it as connected
+when it can ask its own catalog, names that catalog's incarnation in the order, and gives
+it the order over that catalog's operator socket.
 The controller repeats the order until the erase is done. The first repeat follows after
 50 ms, and each later wait is twice the one before, up to 5 seconds. Only progress of the
 removal starts the waits over; a Bucket answer that changes nothing does not.
@@ -2956,8 +2959,13 @@ launcher. When the launcher reports the erase's `FinishErase` step complete, the
 transaction that records it also deletes the group's assignment row and the
 Place's inverse row when they still name the Place, and owes the drop of the
 seat's directory `STATE/places/<P>/<I>/` (launch.md "Place directories"); the
-directory goes with the Place's tombstone. The launcher passes the scoped seat rights to the installed
-`libexec/hirsel/store_erase`. The Fleet link relays signed orders and replies.
+directory goes with the Place's tombstone. The launcher has host-run start the installed
+`libexec/hirsel/store_erase`, which reads the seat and claim from its input and holds the
+bucket writer right (set 7 in launch.md). No App, member or `fleet_link` gets that
+right from an erase. A host runs two erases at once and the rest wait in order, apart from
+serving orders. The same order again while its erase waits or runs starts nothing. After a
+restart the controller's repeated order starts it again, and the claim makes that safe. The
+Fleet link relays signed orders and replies.
 Only the catalog or launcher holds the enrolled catalog signing key, outside
 `STATE/fleet` and directories the link can read.
 
@@ -2975,6 +2983,8 @@ writes Store's retirement receipt `retired-<epoch>-<holder>` before the terminal
 1. For a bound Store, verify the namespace, pinned StoreId and predecessor
    against the removal Permit. Recover the serving head under the Store claim
    rules and PUT the terminal candidate with `If-Match` on its final read tag.
+   For a head attached to a host stream, the eraser also reads that stream under the
+   Fleet prefix's `streams/` and settles its tail first.
    The tombstone itself contains the detached successor pair, the Permit
    `ORIGIN` and the MUST `TOMBSTONE` frame (`0x00A1`). It has no ATTACH or
    references to Store data. This CAS deposes the writer before any delete.
@@ -3106,8 +3116,10 @@ A delayed old completion cannot acknowledge the new designation.
 
 #### Settlement and subsequent sweeps
 
-Only successful helper exit yields the matching `SeatStoreDeleted`. The
-catalog durably matches it to the job and signs `RemoveReceipt` only for
+Every erase that ends yields one `SeatEraseEnded` with the job's identity and claim, and
+the reason if it failed. The catalog reports a failure with the Place's name and reason,
+signs nothing for it and keeps the job, so the controller's repeated order tries again.
+The catalog durably matches a success to the job and signs `RemoveReceipt` only for
 Finish. The receipt binds the entire designation and claim in a distinct
 signature domain. Fleet verifies the signer and current designation, records the
 receipt and independently GETs the exact terminal head after the sweep. The
@@ -3331,7 +3343,7 @@ Three points reach below Fleet, and each slice that depends on one names it.
    Depends on slices 3 and 4.
 6. **Removal.** The Place table keyed by number, `Removing` and `Removed` in the kernel
    and its abstract specification (K8), the remove command, `remove_message`,
-   `RemoveAsk`, `EraseSeat`, `SeatStoreDeleted`, the terminal head
+   `RemoveAsk`, `EraseSeat`, `SeatEraseEnded`, the terminal head
    claim step in `store`, and `store_erase`. Law `fleet_remove_erases_only_under_claim`:
    removal of a Place held on another host deposes that holder before the first erase and
    leaves only the verified tombstone after a sweep. A replacement finishes after a crash at any

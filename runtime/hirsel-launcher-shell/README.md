@@ -580,7 +580,8 @@ the grants' own policies, and passes it as descriptor 3 with
 `HIRSEL_SECRET_RIGHTS=<host-run pid>:3`. A grant whose name it was not given
 refuses the start.
 
-The launcher can also ask host-run to start `code_publish`. host-run checks the installed file against its pin and passes the value named
+The launcher can also ask host-run to start `code_publish`, or `store_erase` for a
+removed Place. host-run checks the installed file against its pin and passes the value named
 `fleet_bucket` as the set 7 writer record, in the same kind of pipe. Without that
 value the start is refused. The launcher receives neither the value nor a pipe, and
 nor does any other child.
@@ -594,8 +595,9 @@ setting on stderr and exits 64.
 Select only the fixed control and operator socket names under STATE. The
 launcher supplies `HIRSEL_SERVING_PINS` from the kit. It concatenates the hex
 digests of platform_main, the compiler, assembly-worker, packed-place,
-code_publish, store_control, fleet_janitor, certs_host and fleet_link in that order. A
-digest of zeros stands for one of the last three that the kit lacks. The Catalog publishes only as that compiler.
+code_publish, store_control, fleet_janitor, certs_host, fleet_link and store_erase in that
+order. A digest of zeros stands for one of the last four that the kit lacks. The Catalog
+publishes only as that compiler.
 
 Under the state lock, host-run checks the pinned executable and starts it with
 an empty environment in STATE as one of
@@ -773,8 +775,8 @@ receipt before its public projection. The launcher checks the digest on
 reread, the recipient, recovery key and envelope generation. Only the
 worker's `fleet_bucket` value travels through slot 16 mode 3 to `host-run`
 on fd 7, in the form that a host with its own vault uses. Plain startup still
-uses slot 10. host-run gives the value only to `code_publish` and
-`fleet_janitor`. The Fleet link gets no bucket right.
+uses slot 10. host-run gives the value only to `code_publish`,
+`store_erase` and `fleet_janitor`. The Fleet link gets no bucket right.
 
 A joined host then runs as any other host does. Its Catalog asks the launcher
 for the Fleet link under each new incarnation, and host-run starts the pinned

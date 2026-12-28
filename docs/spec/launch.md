@@ -6497,14 +6497,14 @@ operator's settings decide. A secret right can.
   Set 1 is the edge KEK: the number is the generation and the policy is `wrap`. Set 2 is
   a DNS provider token (Cloudflare): each public grant carries the label of the right it
   names ([CERT-9](certs.md#cert-9-the-host-starts-certs1)).
-  Set 3 belongs to a Fleet seat (and the host's bucket helpers: the journal helper, the
-  Fleet controller and the seat eraser). For a **streamed Fleet seat**, set 3 carries
+  Set 3 belongs to a Fleet seat (and the host's bucket helpers: the journal helper and the
+  Fleet controller). For a **streamed Fleet seat**, set 3 carries
   the bucket coordinates — endpoint (0), region (1), bucket (2) and optional non-empty
   prefix (3), plus for a dedicated child the three journal slot descriptor numbers (10, 11,
   13) — and carries **no bucket credential and no `Net`** (5, 7, 9 are absent, and the
   launcher adds no resolver ceiling for the bucket endpoint). An old streamed right that
   still carries a bucket credential or `Net` is refused. A standalone Fleet seat, the
-  journal helper, the Fleet controller and the seat eraser hold no journal slot and carry
+  journal helper and the Fleet controller hold no journal slot and carry
   the Net ceiling (5) and sealed Cred source (7) and material (9) in set 3.
   A Store-opening seat carries the tenant from its Catalog group row. When that tenant
   matches the host backup custody record, the launcher delivers the checkpoint key (16)
@@ -6531,7 +6531,7 @@ operator's settings decide. A secret right can.
   `runner.dns_cred(label)`. The launcher refuses a sealed key id or secret key that
   holds a quote or backslash. Only a dedicated process takes set 6.
   Set 7 is a bucket helper's object store key pairs (`bucket_tool`, `bucket_open`,
-  `code_publish`):
+  `code_publish`, `store_erase`):
   number 0 reads a Place's objects and number 1 writes the Bucket. Each is a `kdf`
   credential document as set 6's is, with a session token and its RFC 3339 `Expiration`
   for a temporary key. The runtime holds each as a sealed `Cred` that only the Runner's

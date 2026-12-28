@@ -113,6 +113,8 @@ fn seen(actions: List[Action]) -> String {
                 Placed(_, PlaceOpened(_)) => "opened",
                 Placed(_, PlaceRefused(_)) => "place-refused",
                 Placed(..) => "placed",
+                SeatEraseEnded(place, _, _, None) => "erased-\(place)",
+                SeatEraseEnded(place, _, _, Some(why)) => "kept-\(place) (\(why))",
                 Retired(_) => "retired",
                 Closed(_) => "closed",
                 Bound(_, address, "") => "bound-\(address)",
@@ -321,7 +323,6 @@ fn seen(actions: List[Action]) -> String {
                     | launcher.TelemetryRefusedSettings
                     | launcher.OperatorOffer(..)
                     | launcher.RestoreResult(..)
-                    | launcher.SeatStoreDeleted(..)
                     | launcher.AssetsNeed(..)
                     | launcher.AssetsStaged(..)
                     | launcher.AssetsFailed(..)
@@ -441,7 +442,7 @@ fn seen(actions: List[Action]) -> String {
             CloseAssembly(op) => "close-\(op)",
             Resolve(op, _) => "resolve-\(op)",
             Run(op, _) => "run-\(op)",
-            RunHelper(op, _, _) => "help-\(op)",
+            RunHelper(op, ..) => "help-\(op)",
             StartJournal(op, inc, ..) => "journal-\(op)-\(inc)",
             StartLink(op, _, _, inc, _) => "link-\(op)-\(inc)",
             OfferJournal(op) => "offer-\(op)",
@@ -1559,7 +1560,7 @@ fn staged(events: List[launcher.Event]) -> String {
                 | launcher.TelemetryRefusedSettings
                 | launcher.OperatorOffer(..)
                 | launcher.RestoreResult(..)
-                | launcher.SeatStoreDeleted(..)
+                | launcher.SeatEraseEnded(..)
                 | launcher.AssetsNeed(..)
                 | launcher.AssetsStaged(..)
                 | launcher.AssetsFailed(..)
@@ -2776,7 +2777,7 @@ fn a_failed_helper_keeps_the_bounded_error_tail() -> Result[(), String] {
 }
 
 fn helped(actions: List[Action]) -> Result[u64, String] {
-    let RunHelper(op, _, _) = actions[0] else {
+    let RunHelper(op, ..) = actions[0] else {
         return Error("no helper started: [\(seen(actions))]")
     }
     expect(actions, "help-\(op)")?
@@ -2806,7 +2807,7 @@ fn uploading(mut l: State, worker: u64, a: launcher.Attempt) -> Result[u64, Stri
     expect(reported(mut l, AssemblyEvent(worker, code_part(a, 2, Some(take head)))), "event")?
     let actions = reported(mut l, AssemblyEvent(worker, assembled(a, 5)))
     let op = helped(actions)?
-    let RunHelper(_, order, _) = actions[0] else {
+    let RunHelper(_, _, order, _) = actions[0] else {
         return Error("no upload")
     }
     let codec: std.codec.Codec[launcher.CodeOrder] = std.codec.of()
@@ -2939,6 +2940,69 @@ fn a_new_link_replaces_the_old_one_and_only_its_end_is_told() -> Result[(), Stri
     Ok(())
 }
 
+fn erase_order(place: u64, claim: Bytes) -> launcher.Request {
+    let seat = launcher.Seat(
+        endpoint: "http://127.0.0.1:9",
+        aws_region: "r",
+        bucket: "b",
+        prefix: "p/place/\(place)/",
+    )
+    EraseSeat(place, 2, take seat, clone(claim))
+}
+
+fn told_then_helped(actions: List[Action], told: String) -> Result[u64, String] {
+    let RunHelper(op, ..) = actions[list.len(actions) - 1] else {
+        return Error("no helper started: [\(seen(actions))]")
+    }
+    expect(actions, "\(told) help-\(op)")?
+    Ok(op)
+}
+
+@test
+fn a_removal_order_starts_one_erase_and_its_end_is_told() -> Result[(), String] {
+    let mut l = hosted()
+    let actions = asked(mut l, erase_order(20, b"first"))
+    let one = helped(actions)?
+    let RunHelper(_, StoreErase, raw, _) = actions[0] else {
+        return Error("another program got the order")
+    }
+    let codec: std.codec.Codec[launcher.EraseJob] = std.codec.of()
+    let Ok(job) = std.codec.decode(codec, raw) else {
+        return Error("the helper got no job")
+    }
+    assert(job.claim == b"first" && job.seat.prefix == "p/place/20/" && job.seat.bucket == "b")
+    expect(asked(mut l, erase_order(20, b"first")), "")?
+    expect(reported(mut l, ProcessStarted(one)), "")?
+    expect(asked(mut l, erase_order(20, b"first")), "")?
+
+    // Two run at once, the third waits, and an order that waits is not queued twice.
+    let two = helped(asked(mut l, erase_order(21, b"first")))?
+    expect(asked(mut l, erase_order(22, b"first")), "")?
+    expect(asked(mut l, erase_order(22, b"first")), "")?
+    let three = told_then_helped(helper_left(mut l, one, Code(0))?, "erased-20")?
+    expect(asked(mut l, Hello(platform.DEFAULT_ADMISSION_MS)), "inventory-0")?
+
+    // A failed erase says why, and the same order then starts another.
+    expect(reported(mut l, ChildAnswered(two, b"Remote(Denied)\n")), "")?
+    expect(helper_left(mut l, two, Code(74))?, "kept-21 (Remote(Denied))")?
+    let four = helped(asked(mut l, erase_order(21, b"first")))?
+    expect(
+        reported(mut l, ProcessFailed(four, 13, 0)),
+        "kept-21 (this host cannot open the key that host.bucket.cred names)",
+    )?
+    let five = helped(asked(mut l, erase_order(21, b"first")))?
+    expect(helper_left(mut l, five, Signal(9))?, "kept-21 (store_erase ended by signal 9)")?
+
+    // A later order for the same Place runs after the one that runs now.
+    expect(asked(mut l, erase_order(22, b"second")), "")?
+    expect(
+        asked(mut l, erase_order(22, b"third")),
+        "kept-22 (a later order for this Place replaced it)",
+    )?
+    let last = told_then_helped(helper_left(mut l, three, Code(0))?, "erased-22")?
+    expect(helper_left(mut l, last, Code(0))?, "erased-22")
+}
+
 @test
 fn a_deploy_without_its_key_never_reaches_the_assembler() -> Result[(), String] {
     let mut l = hosted()
@@ -3002,7 +3066,7 @@ fn record_upload(mut l: State, a: launcher.Attempt, record: Bytes) -> Result[u64
     let seat = option.unwrap(bucket()).seat
     let actions = asked(mut l, PublishAdmission(a, clone(seat), clone(record), 100))
     let op = helped(actions)?
-    let RunHelper(_, order, _) = actions[0] else {
+    let RunHelper(_, _, order, _) = actions[0] else {
         return Error("no upload")
     }
     let codec: std.codec.Codec[launcher.CodeOrder] = std.codec.of()
@@ -3049,7 +3113,7 @@ fn fetching(
     let seat = option.unwrap(bucket()).seat
     let actions = asked(mut l, FetchCode(a, clone(seat), clone(keys), true, 100))
     let op = helped(actions)?
-    let RunHelper(_, order, _) = actions[0] else {
+    let RunHelper(_, _, order, _) = actions[0] else {
         return Error("no fetch")
     }
     let codec: std.codec.Codec[launcher.CodeOrder] = std.codec.of()
@@ -3112,7 +3176,7 @@ fn a_failed_fetch_tells_the_one_that_asked() -> Result[(), String] {
     let seat = option.unwrap(bucket()).seat
     expect(asked(mut l, FetchCode(a, clone(seat), [BodyKey(digest(1))], false, 100)), "")?
     let actions = asked(mut l, FetchCode(a, clone(seat), [GroupKey(digest(2))], true, 100))
-    let RunHelper(code, order, _) = actions[0] else {
+    let RunHelper(code, _, order, _) = actions[0] else {
         return Error("no fetch")
     }
     let codec: std.codec.Codec[launcher.CodeOrder] = std.codec.of()

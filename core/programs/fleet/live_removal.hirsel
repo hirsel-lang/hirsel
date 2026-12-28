@@ -2175,6 +2175,30 @@ pub type EraseDelivery: codec + send {
     receipt: Option[Bytes]
 }
 
+/// The incarnation a removal order must name. The controller's own host is known by its
+/// catalog's incarnation, which is not the controller's own.
+fn eraser_incarnation(
+    c: Control,
+    d: Deliveries,
+    hub: host_links.HostLinks,
+    node: u64,
+) -> Option[u64] {
+    let m = host_links.member(hub, node)?
+    if m.status != Serving {
+        return None
+    }
+    if node == host_links.local_node(hub) {
+        let _ = d.local_catalog_net?
+        let (incarnation, _) = c.founder?
+        return Some(incarnation)
+    }
+    if host_links.connected(hub, node) {
+        Some(m.incarnation)
+    } else {
+        None
+    }
+}
+
 fn eraser_holds(
     c: Control,
     d: Deliveries,
@@ -2183,10 +2207,7 @@ fn eraser_holds(
     node: u64,
     incarnation: u64,
 ) -> Result[bool, MoveError] waits {
-    let Some(m) = host_links.member(hub, node) else {
-        return Ok(false)
-    }
-    if m.status != Serving || m.incarnation != incarnation || !host_links.connected(hub, node) {
+    if eraser_incarnation(c, d, hub, node) != Some(incarnation) {
         return Ok(false)
     }
     let snap = store.snapshot(db)
@@ -2206,14 +2227,17 @@ fn eraser_node(
 ) -> Result[Option[(u64, u64)], MoveError] waits {
     let mut other: Option[(u64, u64)] = None
     for m in host_links.member_rows(hub) {
-        if !eraser_holds(c, d, db, hub, m.node, m.incarnation)? {
+        let Some(incarnation) = eraser_incarnation(c, d, hub, m.node) else {
+            continue
+        }
+        if !eraser_holds(c, d, db, hub, m.node, incarnation)? {
             continue
         }
         if m.node == holder {
-            return Ok(Some((m.node, m.incarnation)))
+            return Ok(Some((m.node, incarnation)))
         }
         if other == None {
-            other = Some((m.node, m.incarnation))
+            other = Some((m.node, incarnation))
         }
     }
     Ok(other)
@@ -2876,6 +2900,41 @@ pub fn erase_pump_at(
     passed
 }
 
+fn send_erase(
+    mut c: Control,
+    d: Deliveries,
+    mut db: store.Db,
+    mut hub: host_links.HostLinks,
+    clock: Clock,
+    take dispatch: EraseDelivery,
+) -> Result[(), MoveError] waits {
+    let EraseDelivery(
+        order: take order,
+        claim: take claim,
+        signature: take signature,
+        ..,
+    ) = take dispatch
+    let dst = order.node
+    if dst != host_links.local_node(hub) {
+        send_stream(mut hub, dst, EraseOrder(take order, take claim, take signature))
+        return Ok(())
+    }
+    let ask: platform.operator.Ask = RemoveAsk(
+        clone(order.group),
+        order.place,
+        order.node,
+        order.incarnation,
+        order.generation,
+        take claim,
+        take signature,
+    )
+    let Some(RemoveReceiptAnswer(take receipt)) = ask_own_catalog(mut c, d, clock, ask) else {
+        return Ok(())
+    }
+    let who = GenesisRecipient(place: order.place, node: order.node, incarnation: order.incarnation)
+    receive_erased(mut db, mut c, d.tables, who, order.generation, receipt)
+}
+
 fn erase_pass(
     mut c: Control,
     d: Deliveries,
@@ -2915,14 +2974,7 @@ fn erase_pass(
             continue
         }
         if let Some(take dispatch) = take work {
-            let EraseDelivery(
-                order: take order,
-                claim: take claim,
-                signature: take signature,
-                ..,
-            ) = take dispatch
-            let dst = order.node
-            send_stream(mut hub, dst, EraseOrder(take order, take claim, take signature))
+            send_erase(mut c, d, mut db, mut hub, clock, take dispatch)?
         }
         if map.contains(c.erases, place) {
             erase_backoff_bump(mut c, place, host.mono_ns(clock))

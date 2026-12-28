@@ -484,11 +484,64 @@ pub fn main(
     Error(Exit(status: 2u8))
 }
 
-pub fn erase_seat(clock: Clock, random: Random, tasks: Tasks) -> Result[(), Exit] waits {
-    let Some(take raw) = runner.erase_job_bytes() ?=> |_| Exit(status: 64) else {
-        return Error(Exit(status: 64))
+const ERASE_OP_MS: u64 = 5000
+
+pub fn erase_seat(
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    input: Stdin,
+    out: Stdout,
+) -> Result[(), Exit] waits {
+    let mut raw: Bytes = list.new()
+    std.io.read_all(input, mut raw) ?=> |_| Exit(status: 64)
+    let codec: std.codec.Codec[launcher.EraseJob] = std.codec.of()
+    let job = std.codec.decode(codec, raw) ?=> |_| Exit(status: 64)
+    match erase_job(clock, random, tasks, net, job) {
+        Ok(()) => Ok(()),
+        Error(why) => unpublished(out, "\(why)\n"),
     }
-    let order = platform.read_erase_claim(raw) ?=> |_| Exit(status: 64)
+}
+
+fn erase_client(
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    seat: launcher.Seat,
+    prefix: String,
+) -> Result[s3.Client, String] waits {
+    let deadline = std.clock.deadline_after_ms(host.mono_ns(clock), ERASE_OP_MS)
+    let Some(right) = runner.bucket_cred(runner.BUCKET_WRITER) else {
+        return Error("missing credential right writer")
+    }
+    let keys = std.cred.credentials(right, At(clock, deadline))
+        ?=> |_| "unreadable credential right writer"
+    let home = store.configured_bucket(seat.endpoint, seat.aws_region, seat.bucket, prefix)?
+    let (take wire_bucket, take trust) = store.bucket_connection(take home)
+    let client = s3.start(
+        net,
+        tasks,
+        take wire_bucket,
+        take keys,
+        None,
+        take trust,
+        clock,
+        random,
+        s3.LaneConfig(requested_lanes: 1, lane_bytes: 1048576),
+        deadline,
+    )
+        ?=> |e| "the bucket client did not start: \(s3.error_text(e))"
+    Ok(take client)
+}
+
+fn erase_order(
+    take client: s3.Client,
+    take attached: Option[(s3.Client, Option[store.host_stream.Id])],
+    random: Random,
+    order: platform.CheckedErase,
+) -> Result[(), store.Error] waits {
     let (
         pinned,
         finish,
@@ -497,21 +550,44 @@ pub fn erase_seat(clock: Clock, random: Random, tasks: Tasks) -> Result[(), Exit
         DetachSeat => (None, None, false),
         FinishSeat(pinned: pair, finish: last) => (Some(clone(pair)), clone(last), true),
     }
-    Ok(
-        runner.erase_seat(
-            tasks,
-            clock,
-            random,
-            order.store,
-            order.auth,
-            pinned,
-            order.retirement,
-            finish,
-            finishing,
-            order.pool,
-        )
-            ?=> |_| Exit(status: 74),
+    runner.erase_seat(
+        take client,
+        take attached,
+        random,
+        order.store,
+        order.auth,
+        pinned,
+        order.retirement,
+        finish,
+        finishing,
+        order.pool,
     )
+}
+
+fn erase_job(
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    job: launcher.EraseJob,
+) -> Result[(), String] waits {
+    let order = platform.read_erase_claim(job.claim) ?=> |_| "the removal claim is not valid"
+    let seat = view job.seat
+    let Some(fleet_prefix) = string.strip_suffix(seat.prefix, "place/\(job.place)/") else {
+        return Error("the seat is not the removed Place's")
+    }
+    let client = erase_client(clock, random, tasks, net, seat, seat.prefix)?
+    let Error(refused) = erase_order(take client, None, random, order) else {
+        return Ok(())
+    }
+    let Attached(live) = view refused else {
+        return Error(store.refusal_text(refused))
+    }
+    let streams = erase_client(clock, random, tasks, net, seat, "\(fleet_prefix)streams/")?
+    let client = erase_client(clock, random, tasks, net, seat, seat.prefix)?
+    erase_order(take client, Some((take streams, live)), random, order)
+        ?=> |e| store.refusal_text(e)
+    Ok(())
 }
 
 pub fn directory_fork(
