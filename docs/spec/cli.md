@@ -3320,9 +3320,10 @@ its own image and which no environment variable moves. When this machine has no 
 
 `hirsel build --release --remote [HTTPS_URL] [package-dir]` requires one
 x86-64 Linux executable. A remote build accepts the same launch grants as a
-local release build, apart from `HostExec` and disclosure grants, which the
-client refuses before compiling. `Exec=host` is a client approval for the local
-standalone link and is not a worker input. When the program needs an `Exec`
+local release build, including `HostExec` when the client is given
+`--grant Exec=host`. That approval is bound into preparation and reuse keys,
+then the client attaches the host capability at the local standalone link.
+When the program needs an `Exec`
 policy or a foreign archive the client links the compiled partition with the
 local policy and verified archive. The worker receives no vault values, policy
 bytes or directory contents. Explicit worker counts, native instance limits and
