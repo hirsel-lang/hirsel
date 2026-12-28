@@ -27,16 +27,39 @@ type Ticking {
     starts: List[(u64, u64)]
 }
 
-fn held_counter(b: ir.Body, starts: List[(u64, u64)]) -> Option[ir.Body] {
-    if b.task_base == 0 || b.packed.len != 0 || !ticks(b, 0, list.len(b.insts)) {
+fn paid_ticks(b: ir.Body, starts: List[(u64, u64)], mut known: Known) -> Option[ir.Body] {
+    if b.packed.len != 0 {
         return None
     }
-    let mut defs: List[u64] = ir.empty_list()
-    let uses = word_uses(b, mut defs)
-    if !pr_single(b, take defs) {
+    let Some(take held) = held_counter(b, starts, mut known) else {
+        return joined_ticks(b)
+    }
+    if let Some(take joined) = joined_ticks(held) {
+        return Some(take joined)
+    }
+    Some(take held)
+}
+
+fn held_counter(b: ir.Body, starts: List[(u64, u64)], mut known: Known) -> Option[ir.Body] {
+    if !ticks(b, 0, list.len(b.insts)) {
         return None
     }
-    let f = pr_flow(pr_exits(b))?
+    // A recipe may also charge work through a pointer into its context. That
+    // pointer can be made outside the loop and used on any turn.
+    if b.task_base == 0 {
+        for row in view b.addresses {
+            if row.base == ir.ContextBase {
+                return None
+            }
+        }
+    }
+    if !know_flow(b, mut known) || !looping(known) {
+        return None
+    }
+    let Some(f) = view known.flow else {
+        return None
+    }
+    let uses = tick_uses(b)?
     let loops = loop_groups(b, f, false, None)
     let mut owner: List[u64] = ir.empty_list()
     ir.fill(mut owner, list.len(b.blocks), PR_NONE)
@@ -108,9 +131,6 @@ fn write_ticking(mut w: ir.Body, k: Ticking) {
 // the steps before a slow tick, so when it is still positive none of them would be slow.
 // Otherwise it goes back to what it was, and each ticks as it always has.
 fn joined_ticks(b: ir.Body) -> Option[ir.Body] {
-    if b.task_base == 0 || b.packed.len != 0 {
-        return None
-    }
     let mut found: List[u64] = ir.empty_list()
     for t in 0u64 .. list.len(b.blocks) {
         let insts = b.blocks[t].insts
@@ -121,11 +141,7 @@ fn joined_ticks(b: ir.Body) -> Option[ir.Body] {
     if list.is_empty(found) {
         return None
     }
-    let mut defs: List[u64] = ir.empty_list()
-    let uses = word_uses(b, mut defs)
-    if !pr_single(b, take defs) {
-        return None
-    }
+    let uses = tick_uses(b)?
     let mut w = ir.dup(b)
     let mut k = ticking(b, [])
     for t in found {
@@ -150,7 +166,7 @@ fn pay_together(b: ir.Body, t: u64, mut w: ir.Body, mut k: Ticking) {
         let origin = b.origins[first]
         let mut steps = 0u64
         for j in first .. last + 1 {
-            if is_tick(b, j) {
+            if step_tick(b, j) {
                 steps += 1
             } else {
                 move_on(b, j, mut k, at)
@@ -174,7 +190,7 @@ fn pay_together(b: ir.Body, t: u64, mut w: ir.Body, mut k: Ticking) {
         let slow = step_block(mut w, mut k)
         store_steps(mut w, mut k, slow, ir.value_name(before), origin)
         for j in first .. last + 1 {
-            if is_tick(b, j) {
+            if step_tick(b, j) {
                 push_tick(b, mut k, slow, b.insts[j], b.origins[j])
             }
         }
@@ -196,25 +212,32 @@ fn pay_together(b: ir.Body, t: u64, mut w: ir.Body, mut k: Ticking) {
     w.raises[at] = b.raises[t]
 }
 
-// The first and last of the first two or more ticks in `start .. end` that can be paid at once.
+// A packed tick already lowers to a memory decrement and a branch. Fewer
+// than four do not pay for loading, updating and storing the context word.
 fn ticks_together(b: ir.Body, start: u64, end: u64) -> Option[(u64, u64)] {
+    let minimum = if b.task_base == 0 {
+        4u64
+    } else {
+        2u64
+    }
+    let mut count = 0u64
     let mut first = PR_NONE
     let mut last = PR_NONE
     for i in start .. end {
-        if is_tick(b, i) {
-            if first == PR_NONE {
+        if step_tick(b, i) {
+            if count == 0 {
                 first = i
             }
             last = i
+            count += 1
         } else if !only_words(b.insts[i]) {
-            if first != last {
+            if count >= minimum {
                 break
             }
-            first = PR_NONE
-            last = PR_NONE
+            count = 0
         }
     }
-    if first == last {
+    if count < minimum {
         return None
     }
     Some((first, last))
@@ -225,12 +248,23 @@ fn move_on(b: ir.Body, i: u64, mut k: Ticking, at: u64) {
     if let ir.Const(result: r, ..) = b.insts[i] && map.contains(k.sites, ir.value_name(r)) {
         return
     }
-    if is_tick(b, i) {
+    if step_tick(b, i) {
         push_tick(b, mut k, at, b.insts[i], b.origins[i])
         return
     }
     ir.push(mut k.insts[at], b.insts[i])
     ir.push(mut k.origins[at], b.origins[i])
+}
+
+// A stack check can call out too, but it never spends a step.
+fn step_tick(b: ir.Body, i: u64) -> bool {
+    if b.task_base != 0 {
+        return is_tick(b, i)
+    }
+    if let ir.Tick(stack: None, ..) = b.insts[i] {
+        return true
+    }
+    false
 }
 
 fn is_tick(b: ir.Body, i: u64) -> bool {
@@ -239,7 +273,7 @@ fn is_tick(b: ir.Body, i: u64) -> bool {
 
 fn ticks(b: ir.Body, start: u64, end: u64) -> bool {
     for i in start .. end {
-        if is_tick(b, i) {
+        if step_tick(b, i) {
             return true
         }
     }
@@ -257,17 +291,23 @@ fn stays_inline(b: ir.Body, i: u64) -> bool {
 
 // Whether nothing but its ticks can reach the runtime from inside the loop.
 fn holds_steps(b: ir.Body, q: Turning, owner: List[u64]) -> bool {
-    let mut any = false
+    // A direct packed tick already takes just a decrement and branch. Keep
+    // the counter in a register only on a simple turn with one carried word.
+    if b.task_base == 0
+        && (b.blocks[q.head].params.len > 1 || list.len(q.back) != 1 || list.len(q.blocks) > 3) {
+        return false
+    }
+    let mut count = 0u64
     let mut exits = 0u64
     let mut edges: List[u64] = ir.empty_list()
     for t in q.blocks {
         if !list.is_empty(owner) && owner[t] != PR_NONE {
-            any = true
+            count += 1
             continue
         }
         for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
-            if is_tick(b, i) {
-                any = true
+            if step_tick(b, i) {
+                count += 1
                 continue
             }
             match b.insts[i] {
@@ -298,7 +338,9 @@ fn holds_steps(b: ir.Body, q: Turning, owner: List[u64]) -> bool {
             }
         }
     }
-    any && exits <= STEP_EXITS
+    // One direct decrement per turn is cheaper than carrying another loop
+    // parameter and flushing it on exit.
+    count != 0 && (b.task_base != 0 || count > 1) && exits <= STEP_EXITS
 }
 
 fn hold_steps(b: ir.Body, f: PrFlow, q: Turning, mut w: ir.Body, mut k: Ticking) {
@@ -378,7 +420,7 @@ fn hold_steps(b: ir.Body, f: PrFlow, q: Turning, mut w: ir.Body, mut k: Ticking)
             if let ir.Const(result: r, ..) = b.insts[i] && map.contains(k.sites, ir.value_name(r)) {
                 continue
             }
-            if is_tick(b, i) {
+            if step_tick(b, i) {
                 if let Some((tick, e)) = last_tick && tick == i {
                     let to: u64 = int.widen(b.edges[e].target.id)
                     if q.inside[to] && first[to] != PR_NONE {
@@ -767,8 +809,27 @@ fn flush_turns(
     ir.push(mut w.raises, 0)
 }
 
+// A recipe tick carries its own origin. Only native calls have site arguments.
+fn tick_uses(b: ir.Body) -> Option[List[u64]] {
+    if b.task_base == 0 {
+        if !single_words(b) {
+            return None
+        }
+        return Some([])
+    }
+    let mut defs: List[u64] = ir.empty_list()
+    let uses = word_uses(b, mut defs)
+    if !pr_single(b, take defs) {
+        return None
+    }
+    Some(take uses)
+}
+
 // Keep the site a tick in block `t` names for its slow path, when nothing else reads it.
 fn note_sites(b: ir.Body, t: u64, uses: List[u64], mut k: Ticking) {
+    if b.task_base == 0 {
+        return
+    }
     let mut words: Map[u64, u64] = map.new()
     for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
         if let ir.Const(result: r, bits: bits) = b.insts[i] {
@@ -801,7 +862,7 @@ fn closing_tick(b: ir.Body, t: u64) -> Option[(u64, u64)] {
     let mut i = ir.end(b.blocks[t].insts)
     while i > int.widen(b.blocks[t].insts.start) {
         i -= 1
-        if is_tick(b, i) {
+        if step_tick(b, i) {
             return Some((i, int.widen(e.id)))
         }
         if !only_words(b.insts[i]) {
@@ -866,10 +927,12 @@ fn slow_tick(
 
 // Puts `tick` at the end of block `at`, after the site it reads where nothing else does.
 fn push_tick(b: ir.Body, mut k: Ticking, at: u64, tick: ir.Inst, origin: ir.Origin) {
-    let site = tick_site(b, tick)
-    if let Some(bits) = map.get(k.sites, site) {
-        ir.push(mut k.insts[at], ir.Const(result: value_of(site), bits: bits))
-        ir.push(mut k.origins[at], origin)
+    if b.task_base != 0 {
+        let site = tick_site(b, tick)
+        if let Some(bits) = map.get(k.sites, site) {
+            ir.push(mut k.insts[at], ir.Const(result: value_of(site), bits: bits))
+            ir.push(mut k.origins[at], origin)
+        }
     }
     ir.push(mut k.insts[at], tick)
     ir.push(mut k.origins[at], origin)
@@ -1034,19 +1097,40 @@ fn with_steps(mut w: ir.Body, before: ir.Range, steps: u64) -> ir.Range {
 }
 
 fn step_place(mut w: ir.Body, mut k: Ticking, at: u64, origin: ir.Origin) -> ir.AddressId {
-    let a = step_word(mut w)
+    // Contained code addresses a word through the context pointer. The
+    // direct ContextBase field form belongs to the native task ABI.
+    let base = if w.task_base == 0 {
+        let ctx = ir.AddressId(id: ir.narrow(list.len(w.addresses)))
+        let ptr = fresh_value(mut w)
+        ir.push(
+            mut w.addresses,
+            ir.AddressRow(base: ir.ContextBase, steps: ir.Range(start: 0, len: 0)),
+        )
+        ir.push(mut k.insts[at], ir.Place(address: ctx, fail: None))
+        ir.push(mut k.insts[at], ir.Locate(result: ptr, address: ctx))
+        ir.push(mut k.origins[at], origin)
+        ir.push(mut k.origins[at], origin)
+        ir.ValueBase(ptr)
+    } else {
+        ir.ContextBase
+    }
+    let a = counter_field(mut w, base)
     ir.push(mut k.insts[at], ir.Place(address: a, fail: None))
     ir.push(mut k.origins[at], origin)
     a
 }
 
 fn step_word(mut w: ir.Body) -> ir.AddressId {
+    counter_field(mut w, ir.ContextBase)
+}
+
+fn counter_field(mut w: ir.Body, base: ir.AddressBase) -> ir.AddressId {
     let start = list.len(w.steps)
     ir.push(mut w.steps, ir.Field(ir.STEP_WORD))
     let a = ir.AddressId(id: ir.narrow(list.len(w.addresses)))
     ir.push(
         mut w.addresses,
-        ir.AddressRow(base: ir.ContextBase, steps: ir.Range(start: ir.narrow(start), len: 1)),
+        ir.AddressRow(base: base, steps: ir.Range(start: ir.narrow(start), len: 1)),
     )
     a
 }
