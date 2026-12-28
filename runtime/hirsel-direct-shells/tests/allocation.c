@@ -2048,6 +2048,96 @@ static uint8_t counts_leave_payload_lines(Context *ctx, const HirselCoreProcessC
     return 0;
 }
 
+// A Latest root counts its reads in the word of its node and moves half of them to the node at
+// every 32768th. Whatever their number, the version must live until its last share goes, both
+// when a publish replaces it and when the root ends.
+typedef struct { uint64_t refs, stamp, check; } Version;
+enum { CARRY = 32768, READERS = 4, SWAPS = 48 };
+static uint64_t versions_freed, reads_made, readers_stop;
+static HirselCoreLatest *latest;
+
+static Version *version_new(Context *ctx, uint64_t stamp) {
+    Version *v = hirsel_core_alloc(ctx, NULL, sizeof *v, 8, sizeof *v, false, 0).pointer;
+    assert(v);
+    *v = (Version){1, stamp, ~stamp};
+    return v;
+}
+
+static void version_free(Version *v) {
+    v->check = v->stamp;
+    __atomic_fetch_add(&versions_freed, 1, __ATOMIC_RELAXED);
+    hirsel_core_free(v, sizeof *v);
+}
+
+static bool version_clean(Context *ctx, void *slot, uint64_t *cursor, HirselCoreWorklist *work) {
+    (void)ctx, (void)cursor, (void)work;
+    Version *v = *(Version **)slot;
+    if (hirsel_core_arc_decrement_for_replay(v)) version_free(v);
+    return true;
+}
+
+static bool root_clean(Context *ctx, void *slot, uint64_t *cursor, HirselCoreWorklist *work) {
+    (void)ctx;
+    if ((*cursor)++) return true;
+    return !hirsel_core_latest_release(*(HirselCoreLatest **)slot, work, 0);
+}
+
+static void *read_versions(void *unused) {
+    while (!__atomic_load_n(&readers_stop, __ATOMIC_RELAXED)) {
+        Version *v = hirsel_core_latest_read(latest);
+        assert(v->stamp == ~v->check);
+        __atomic_fetch_add(&reads_made, 1, __ATOMIC_RELAXED);
+        if (hirsel_core_arc_decrement_for_replay(v)) version_free(v);
+    }
+    return unused;
+}
+
+static uint8_t latest_versions_outlive_their_reads(Context *ctx, const HirselCoreProcessConfig *config, HirselCoreMainResult *out) {
+    (void)config, (void)out;
+    static const uint64_t counts[] = {0, 1, CARRY, CARRY + 1, 2 * CARRY, 2 * CARRY + 1, 4 * CARRY + 1};
+    enum { KINDS = sizeof counts / sizeof *counts };
+    uint64_t room = hirsel_core_frame_admit(ctx, UINT64_MAX, false).capacity.available;
+    for (size_t k = 0; k < 3 * KINDS; ++k) {
+        uint64_t reads = counts[k / 3], freed = versions_freed;
+        Version *v = version_new(ctx, k);
+        latest = hirsel_core_latest_new(ctx, v, version_clean).latest;
+        for (uint64_t i = 0; i < reads; ++i) assert(hirsel_core_latest_read(latest) == v);
+        if (k % 3 == 0) hirsel_core_latest_publish(ctx, latest, version_new(ctx, ~k));
+        if (k % 3 != 2) {
+            hirsel_core_latest_drop(ctx, latest);
+        } else {
+            const HirselCoreFixedDescriptor desc = {root_clean, 16, 0};
+            HirselCoreLatest **holder = hirsel_core_alloc(ctx, NULL, 16, 8, 16, false, 0).pointer;
+            *holder = latest;
+            assert(!hirsel_core_release(ctx, holder, &desc, 0));
+        }
+        assert(versions_freed == freed + (k % 3 == 0) + !reads);
+        for (uint64_t i = 1; i <= reads; ++i) assert(hirsel_core_arc_decrement_for_replay(v) == (i == reads));
+        if (reads) version_free(v);
+        hirsel_core_refunds_drain(ctx);
+        assert(hirsel_core_frame_admit(ctx, UINT64_MAX, false).capacity.available == room);
+    }
+
+    // Publishes land around the read that carries. Every other one puts the same version back.
+    pthread_t readers[READERS];
+    versions_freed = 0;
+    latest = hirsel_core_latest_new(ctx, version_new(ctx, 0), version_clean).latest;
+    for (int i = 0; i < READERS; ++i) assert(!pthread_create(&readers[i], NULL, read_versions, NULL));
+    for (uint64_t i = 1; i <= SWAPS; ++i) {
+        uint64_t next = __atomic_load_n(&reads_made, __ATOMIC_RELAXED) + CARRY - 4 + i % 8;
+        while (__atomic_load_n(&reads_made, __ATOMIC_RELAXED) < next) {}
+        for (int n = 0; n < 64; ++n)
+            hirsel_core_latest_publish(ctx, latest, n % 2 ? hirsel_core_latest_read(latest) : (void *)version_new(ctx, i));
+    }
+    __atomic_store_n(&readers_stop, 1, __ATOMIC_RELAXED);
+    for (int i = 0; i < READERS; ++i) assert(!pthread_join(readers[i], NULL));
+    hirsel_core_latest_drop(ctx, latest);
+    assert(versions_freed == 1 + SWAPS * 32);
+    hirsel_core_refunds_drain(ctx);
+    assert(hirsel_core_frame_admit(ctx, UINT64_MAX, false).capacity.available == room);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     bool memory = argc == 2 && !strcmp(argv[1], "--memory");
     if (argc == 2 && !memory) {
@@ -2077,6 +2167,7 @@ int main(int argc, char **argv) {
     assert(!hirsel_core_os_run_with_sources(&input, NULL, NULL, exercise));
     assert(!hirsel_core_os_run_with_sources(&input, NULL, NULL, blocks_in_a_run));
     assert(!hirsel_core_os_run_with_sources(&input, NULL, NULL, counts_leave_payload_lines));
+    assert(!hirsel_core_os_run_with_sources(&input, NULL, NULL, latest_versions_outlive_their_reads));
     Context *ctx = hirsel_core_context_new(4096);
     hirsel_core_task_bind(ctx);
     verify_isolations(ctx);
