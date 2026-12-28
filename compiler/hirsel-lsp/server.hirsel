@@ -5,7 +5,33 @@ const MAX_FILE_BYTES: u64 = 16777216
 // How long the editor sends nothing before the server gives free memory back.
 const IDLE_NS: u64 = 1000000000
 
-const MAX_FILES: u64 = 4096
+pub const MAX_FILES: u64 = 4096
+
+const MAX_RECORDED_OMISSIONS: u64 = 64
+
+pub type OmissionKind: key =
+    FileLimit(limit: u64, omitted_path: String)
+    | UnreadableDirectory(path: String, detail: String)
+    | UnreadableSource(path: String, detail: String)
+
+pub type DiscoveryOmission: key {
+    member: String,
+    kind: OmissionKind
+}
+
+pub type DiscoveryCompleteness: key =
+    Complete
+    | Partial(first: DiscoveryOmission, more: List[DiscoveryOmission], additional: u64)
+
+pub type CollectedMember {
+    files: List[compiler.WorkspaceFile],
+    completeness: DiscoveryCompleteness
+}
+
+pub type CollectedWorkspace {
+    workspace: compiler.Workspace,
+    completeness: DiscoveryCompleteness
+}
 
 pub type State {
     phase: ServerPhase,
@@ -16,6 +42,7 @@ pub type State {
     projects: List[Project],
     configs: List[config.CachedConfig],
     published_uris: List[String],
+    partial_notices: Map[String, String],
     cwd: Option[String],
     related_info: bool,
     shadowed_arms: bool,
@@ -48,6 +75,7 @@ pub fn initial() -> State {
         projects: list.new(),
         configs: list.new(),
         published_uris: list.new(),
+        partial_notices: map.new(),
         cwd: None,
         related_info: false,
         shadowed_arms: false,
@@ -124,15 +152,192 @@ fn should_skip_dir(name: String) -> bool {
     name == ".git" || name == "target" || name == "node_modules"
 }
 
-fn collect_member_files(
+fn is_workspace_source_name(name: String) -> bool {
+    name == "hirsel.hdata" || std.string.ends_with(name, ".hirsel")
+}
+
+fn io_error_detail(err: IoError) -> String {
+    match err {
+        NotFound => "not found",
+        Denied => "permission denied",
+        Exists => "already exists",
+        Closed => "handle closed",
+        NoSpace => "insufficient space",
+        Other(code) => "I/O error \(code)",
+    }
+}
+
+fn dir_error_detail(err: std.file.Error) -> String {
+    match err {
+        Io(io) => io_error_detail(io),
+        NotUtf8 => "invalid UTF-8",
+    }
+}
+
+fn read_error_detail(err: std.file.BoundedReadError) -> String {
+    match err {
+        ReadError(e) => dir_error_detail(e),
+        TooLarge(size) => "exceeds the \(MAX_FILE_BYTES)-byte file limit (\(size) bytes)",
+    }
+}
+
+fn record_omission(mut completeness: DiscoveryCompleteness, take omission: DiscoveryOmission) {
+    let old = replace(mut completeness, Complete)
+    match take old {
+        Complete => {
+            completeness = Partial(first: take omission, more: list.new(), additional: 0u64)
+        },
+        Partial(first: take first, more: mut more, additional: additional) => {
+            let mut extra = additional
+            if 1u64 + list.len(more) < MAX_RECORDED_OMISSIONS {
+                list.push(mut more, take omission)
+            } else {
+                extra += 1u64
+            }
+            completeness = Partial(first: take first, more: take more, additional: extra)
+        },
+    }
+}
+
+fn merge_completeness(mut dst: DiscoveryCompleteness, take src: DiscoveryCompleteness) {
+    match take src {
+        Complete => (),
+        Partial(first: take first, more: take more, additional: additional) => {
+            record_omission(mut dst, take first)
+            for take item in more {
+                record_omission(mut dst, take item)
+            }
+            if additional > 0 {
+                let old = replace(mut dst, Complete)
+                match take old {
+                    Complete => (),
+                    Partial(first: take f, more: take m, additional: a) => {
+                        dst = Partial(first: take f, more: take m, additional: a + additional)
+                    },
+                }
+            }
+        },
+    }
+}
+
+pub fn discovery_is_partial(c: DiscoveryCompleteness) -> bool {
+    match view c {
+        Complete => false,
+        Partial(..) => true,
+    }
+}
+
+fn member_label(member: String) -> String {
+    if member == "." || member == diagnostics.ROOT_MEMBER || string.is_empty(member) {
+        "the workspace root"
+    } else {
+        "member `\(member)`"
+    }
+}
+
+fn omission_clause(o: DiscoveryOmission) -> String {
+    let who = member_label(o.member)
+    match view o.kind {
+        FileLimit(
+            limit: limit,
+            omitted_path: path,
+        ) => "\(who) exceeded the \(limit)-file discovery limit (omitted `\(path)` and any later files)",
+        UnreadableDirectory(
+            path: path,
+            detail: detail,
+        ) => "\(who) could not list directory `\(path)` (\(detail))",
+        UnreadableSource(
+            path: path,
+            detail: detail,
+        ) => "\(who) could not read source `\(path)` (\(detail))",
+    }
+}
+
+pub fn discovery_summary(c: DiscoveryCompleteness) -> Option[String] {
+    let Partial(first: first, more: more, additional: additional) = view c else {
+        return None
+    }
+    let mut details = omission_clause(first)
+    let shown = order.min(list.len(more), 2u64)
+    for i in 0u64 .. shown {
+        string.push(mut details, "; ")
+        string.push(mut details, omission_clause(more[i]))
+    }
+    let remaining = (list.len(more) - shown) + additional
+    if remaining > 0 {
+        string.push(mut details, "; and \(remaining) more")
+    }
+    Some(
+        "Workspace discovery is partial: \(details). Missing definitions, references, or diagnostics may come from omitted or unreadable files.",
+    )
+}
+
+fn collect_one_file(
+    root: Dir,
+    member_dir: String,
+    take child_sub: String,
+    root_path: String,
+    docs: List[text.Document],
+    mut out: List[compiler.WorkspaceFile],
+    mut completeness: DiscoveryCompleteness,
+    mut limit_hit: bool,
+) waits {
+    if limit_hit {
+        return
+    }
+    let disk_rel = if member_dir == "." {
+        clone(child_sub)
+    } else {
+        diagnostics.join_path(member_dir, child_sub)
+    }
+    if list.len(out) >= MAX_FILES {
+        record_omission(
+            mut completeness,
+            DiscoveryOmission(
+                member: clone(member_dir),
+                kind: FileLimit(limit: MAX_FILES, omitted_path: take disk_rel),
+            ),
+        )
+        limit_hit = true
+        return
+    }
+    let abs = diagnostics.join_path(root_path, disk_rel)
+    let content = match text.find_doc(docs, abs) {
+        Some(idx) => clone(docs[idx].text),
+        None => {
+            let mut buf: Bytes = list.new()
+            match std.file.read_bounded(root, mut buf, disk_rel, MAX_FILE_BYTES) {
+                Ok(()) => take buf,
+                Error(err) => {
+                    record_omission(
+                        mut completeness,
+                        DiscoveryOmission(
+                            member: clone(member_dir),
+                            kind: UnreadableSource(
+                                path: take disk_rel,
+                                detail: read_error_detail(err),
+                            ),
+                        ),
+                    )
+                    return
+                },
+            }
+        },
+    }
+    list.push(mut out, compiler.WorkspaceFile(path: take child_sub, content: take content))
+}
+
+fn collect_member_dir(
     root: Dir,
     member_dir: String,
     sub: String,
     root_path: String,
     docs: List[text.Document],
     mut out: List[compiler.WorkspaceFile],
+    mut completeness: DiscoveryCompleteness,
+    mut limit_hit: bool,
 ) waits {
-    if list.len(out) >= MAX_FILES {
+    if limit_hit {
         return
     }
     let dir_rel = if member_dir == "." {
@@ -148,51 +353,109 @@ fn collect_member_files(
         Some(clone(dir_rel))
     }
     let mut entries: List[std.dir.Entry] = list.new()
-    if let Error(_) = std.dir.list(root, mut entries, at) {
+    if let Error(err) = std.dir.list(root, mut entries, at) {
+        let reported = if string.is_empty(dir_rel) {
+            "."
+        } else {
+            clone(dir_rel)
+        }
+        record_omission(
+            mut completeness,
+            DiscoveryOmission(
+                member: clone(member_dir),
+                kind: UnreadableDirectory(path: take reported, detail: dir_error_detail(err)),
+            ),
+        )
         return
     }
-    for entry in entries {
-        if list.len(out) >= MAX_FILES {
-            return
-        }
-        let child_sub = if string.is_empty(sub) {
-            clone(entry.name)
-        } else {
-            diagnostics.join_path(sub, entry.name)
-        }
-        match entry.kind {
-            Directory => {
-                if !should_skip_dir(entry.name) {
-                    collect_member_files(root, member_dir, child_sub, root_path, docs, mut out)
-                }
-            },
-            File => {
-                if entry.name == "hirsel.hdata" || std.string.ends_with(entry.name, ".hirsel") {
-                    let disk_rel = if member_dir == "." {
-                        clone(child_sub)
-                    } else {
-                        diagnostics.join_path(member_dir, child_sub)
-                    }
-                    let abs = diagnostics.join_path(root_path, disk_rel)
-                    let content = match text.find_doc(docs, abs) {
-                        Some(idx) => clone(docs[idx].text),
-                        None => {
-                            let mut buf: Bytes = list.new()
-                            match std.file.read_bounded(root, mut buf, disk_rel, MAX_FILE_BYTES) {
-                                Ok(()) => take buf,
-                                Error(_) => continue,
-                            }
-                        },
-                    }
-                    list.push(
-                        mut out,
-                        compiler.WorkspaceFile(path: child_sub, content: take content),
-                    )
-                }
-            },
-            Symlink | Other => (),
+    // At the member root, collect `hirsel.hdata` first so a member hitting MAX_FILES
+    // still carries its manifest when checking the loaded prefix.
+    if string.is_empty(sub) {
+        for entry in entries {
+            if let File = entry.kind && entry.name == "hirsel.hdata" {
+                collect_one_file(
+                    root,
+                    member_dir,
+                    "hirsel.hdata",
+                    root_path,
+                    docs,
+                    mut out,
+                    mut completeness,
+                    mut limit_hit,
+                )
+                break
+            }
         }
     }
+    for entry in entries {
+        if limit_hit {
+            return
+        }
+        if let File = entry.kind && is_workspace_source_name(entry.name) {
+            if string.is_empty(sub) && entry.name == "hirsel.hdata" {
+                continue
+            }
+            let child_sub = if string.is_empty(sub) {
+                clone(entry.name)
+            } else {
+                diagnostics.join_path(sub, entry.name)
+            }
+            collect_one_file(
+                root,
+                member_dir,
+                take child_sub,
+                root_path,
+                docs,
+                mut out,
+                mut completeness,
+                mut limit_hit,
+            )
+        }
+    }
+    for entry in entries {
+        if limit_hit {
+            return
+        }
+        if let Directory = entry.kind && !should_skip_dir(entry.name) {
+            let child_sub = if string.is_empty(sub) {
+                clone(entry.name)
+            } else {
+                diagnostics.join_path(sub, entry.name)
+            }
+            collect_member_dir(
+                root,
+                member_dir,
+                child_sub,
+                root_path,
+                docs,
+                mut out,
+                mut completeness,
+                mut limit_hit,
+            )
+        }
+    }
+}
+
+pub fn collect_member(
+    root: Dir,
+    member_dir: String,
+    root_path: String,
+    docs: List[text.Document],
+) -> CollectedMember waits {
+    let mut files: List[compiler.WorkspaceFile] = list.new()
+    let mut completeness: DiscoveryCompleteness = Complete
+    let mut limit_hit = false
+    collect_member_dir(
+        root,
+        member_dir,
+        "",
+        root_path,
+        docs,
+        mut files,
+        mut completeness,
+        mut limit_hit,
+    )
+    CollectedMember(files: take files, completeness: take completeness)
 }
 
 fn overlay_or_disk(
@@ -234,6 +497,7 @@ pub type Project {
     prov: workspace.Provider,
     plans: List[config.RegisteredPlan],
     phase: ProjectPhase,
+    discovery: DiscoveryCompleteness,
     published: List[String]
 }
 
@@ -254,6 +518,7 @@ fn new_project(take key: String, detached: bool) -> Project {
         prov: workspace.new(),
         plans: [],
         phase: Unopened(manifest_problems: list.new(), problem: None),
+        discovery: Complete,
         published: list.new(),
     )
 }
@@ -448,8 +713,9 @@ fn build_workspace(
     root: Option[Dir],
     p: Project,
     docs: List[text.Document],
-) -> compiler.Workspace waits {
+) -> CollectedWorkspace waits {
     let mut members: List[compiler.WorkspaceMember] = list.new()
+    let mut completeness: DiscoveryCompleteness = Complete
     if p.detached {
         let name = file_name(p.key)
         let mut files: List[compiler.WorkspaceFile] = list.new()
@@ -467,17 +733,25 @@ fn build_workspace(
             mut members,
             compiler.WorkspaceMember(directory: clone(diagnostics.ROOT_MEMBER), files: take files),
         )
-        return compiler.Workspace(
-            members: take members,
-            pins: list.new(),
-            target: "host",
-            include_tests: true,
+        return CollectedWorkspace(
+            workspace: compiler.Workspace(
+                members: take members,
+                pins: list.new(),
+                target: "host",
+                include_tests: true,
+            ),
+            completeness: Complete,
         )
     }
     for m in p.members {
         let mut files: List[compiler.WorkspaceFile] = list.new()
         if let Some(dir) = root {
-            collect_member_files(dir, m, "", p.path, docs, mut files)
+            let CollectedMember(
+                files: take member_files,
+                completeness: take member_comp,
+            ) = collect_member(dir, m, p.path, docs)
+            files = take member_files
+            merge_completeness(mut completeness, take member_comp)
         }
         for doc in docs {
             if let Some((dm, inner)) = member_for_path(p, doc.path) {
@@ -505,7 +779,15 @@ fn build_workspace(
             )
         }
     }
-    compiler.Workspace(members: take members, pins: list.new(), target: "host", include_tests: true)
+    CollectedWorkspace(
+        workspace: compiler.Workspace(
+            members: take members,
+            pins: list.new(),
+            target: "host",
+            include_tests: true,
+        ),
+        completeness: take completeness,
+    )
 }
 
 fn read_optional_file(root: Dir, path: String) -> Option[Bytes] waits {
@@ -727,9 +1009,14 @@ fn open_project(root: Option[Dir], st: State, mut p: Project) waits {
     workspace.set_std(mut p.prov, clone(st.standard), clone(st.std_sources))
     project_set_problem(mut p, None)
     let _ = replace(mut p.phase, Unopened(manifest_problems: list.new(), problem: None))
+    p.discovery = Complete
     if p.detached {
         p.members = ["."]
-        let ws = build_workspace(root, p, st.docs)
+        let CollectedWorkspace(
+            workspace: take ws,
+            completeness: take discovery,
+        ) = build_workspace(root, p, st.docs)
+        p.discovery = take discovery
         workspace.load(mut p.prov, take ws, None, None, None)
         project_open(mut p)
         return
@@ -739,11 +1026,13 @@ fn open_project(root: Option[Dir], st: State, mut p: Project) waits {
     }
     let ProjectInputs(
         files: take ws,
+        discovery: take discovery,
         root_manifest: take rm,
         root_lock: take rl,
         root_test_lock: take rtl,
         published: take verified,
     ) = take inputs
+    p.discovery = take discovery
     workspace.set_published(mut p.prov, take verified)
     workspace.load(mut p.prov, take ws, take rm, take rl, take rtl)
     project_open(mut p)
@@ -751,6 +1040,7 @@ fn open_project(root: Option[Dir], st: State, mut p: Project) waits {
 
 type ProjectInputs {
     files: compiler.Workspace,
+    discovery: DiscoveryCompleteness,
     root_manifest: Option[Bytes],
     root_lock: Option[Bytes],
     root_test_lock: Option[Bytes],
@@ -836,7 +1126,8 @@ fn project_sources(
         )
         return None
     }
-    let ws = build_workspace(dir, p, st.docs)
+    let collected = build_workspace(dir, p, st.docs)
+    let CollectedWorkspace(workspace: take ws, completeness: take discovery) = take collected
     let want_archives = workspace.required_published_archives(
         clone(root_manifest),
         clone(root_lock),
@@ -877,6 +1168,7 @@ fn project_sources(
     }
     Some(ProjectInputs(
         files: take ws,
+        discovery: take discovery,
         root_manifest: take root_manifest,
         root_lock: take root_lock,
         root_test_lock: take root_test_lock,
@@ -936,6 +1228,21 @@ fn problem_item(message: String) -> String {
     std.json.push_quoted(mut item, message)
     string.push(mut item, "}")
     take item
+}
+
+fn partial_workspace_item(message: String) -> String {
+    let mut item =
+        "{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":0}},\"severity\":2,\"source\":\"hirsel\",\"code\":\"workspace_partial\",\"message\":"
+    std.json.push_quoted(mut item, message)
+    string.push(mut item, "}")
+    take item
+}
+
+fn show_message_params(kind: u64, message: String) -> String {
+    let mut out = "{\"type\":\(kind),\"message\":"
+    std.json.push_quoted(mut out, message)
+    string.push(mut out, "}")
+    take out
 }
 
 fn is_coded_diag(item: String) -> bool {
@@ -1047,19 +1354,35 @@ fn answer_config_request(
     None
 }
 
+type RequestOutcome =
+    RequestDone(Option[Result[String, (i64, String)]])
+    | RequestMaterialize(
+        proj_idx: Option[u64],
+        proj_key: String,
+        root_path: String,
+        orig_path: String,
+        def: facts.DefinitionFact,
+        unit_name: String,
+        content: Bytes,
+    )
+
 fn answer_request(
-    root: Option[Dir],
     method: String,
     pv: std.json.Json,
-    mut st: State,
+    st: State,
     proj_idx: Option[u64],
     empty: workspace.Provider,
-) -> Option[Result[String, (i64, String)]] waits {
-    let (proj_key, root_path, items) = match proj_idx {
+) -> RequestOutcome {
+    let (proj_key, root_path, items, partial_notice) = match proj_idx {
         Some(
             i,
-        ) => (clone(st.projects[i].key), clone(st.projects[i].path), project_items(st.projects[i])),
-        None => ("", "", list.new()),
+        ) => (
+            clone(st.projects[i].key),
+            clone(st.projects[i].path),
+            project_items(st.projects[i]),
+            discovery_summary(st.projects[i].discovery),
+        ),
+        None => ("", "", list.new(), None),
     }
     let req_path = request_path(pv)
     if method == "textDocument/definition" && !config.is_config(req_path) {
@@ -1077,49 +1400,29 @@ fn answer_request(
             }
         }
         let Some((orig_path, def, pub_src)) = take found else {
-            return Some(Ok("null"))
+            if option.is_some(text.text_doc_path(pv)) {
+                if let Some(take partial_msg) = take partial_notice {
+                    return RequestDone(Some(Error((-32803, take partial_msg))))
+                }
+            }
+            return RequestDone(Some(Ok("null")))
         }
-        if let Some((unit_name, content)) = take pub_src {
-            let Some(root_dir) = root else {
-                return Some(Error((-32803, "no workspace root")))
-            }
-            let Some(cwd) = clone(st.cwd) else {
-                return Some(Error((-32803, "the language server's directory is not known yet")))
-            }
-            match materialize.ensure_source(
-                root_dir,
-                cwd,
-                mut st.cache,
-                proj_key,
-                clone(def.target_path),
-                unit_name,
-                content,
-            ) {
-                Ok(abs_path) => {
-                    let u = text.file_uri(abs_path)
-                    let prov2 = match proj_idx {
-                        Some(i) => view st.projects[i].prov,
-                        None => view empty,
-                    }
-                    return Some(Ok(requests.format_definition_json(
-                        prov2,
-                        root_path,
-                        st.docs,
-                        orig_path,
-                        def,
-                        u,
-                        state_encoding(st),
-                        st.link_support,
-                    )))
-                },
-                Error(why) => return Some(Error((-32803, why))),
-            }
+        if let Some((take unit_name, take content)) = take pub_src {
+            return RequestMaterialize(
+                proj_idx: proj_idx,
+                proj_key: take proj_key,
+                root_path: take root_path,
+                orig_path: take orig_path,
+                def: take def,
+                unit_name: take unit_name,
+                content: take content,
+            )
         }
         let prov3 = match proj_idx {
             Some(i) => view st.projects[i].prov,
             None => view empty,
         }
-        return requests.handle_request_opts(
+        return RequestDone(requests.handle_request_opts(
             method,
             pv,
             prov3,
@@ -1128,7 +1431,7 @@ fn answer_request(
             state_encoding(st),
             st.link_support,
             st.sig_label_offsets,
-        )
+        ))
     }
     let prov = match proj_idx {
         Some(i) => view st.projects[i].prov,
@@ -1138,19 +1441,19 @@ fn answer_request(
         if method == "textDocument/formatting"
             || method == "textDocument/rangeFormatting"
             || method == "textDocument/codeAction" {
-            return Some(Ok("[]"))
+            return RequestDone(Some(Ok("[]")))
         }
         if method == "textDocument/prepareRename" {
-            return Some(Ok("null"))
+            return RequestDone(Some(Ok("null")))
         }
         if method == "textDocument/rename" {
-            return Some(Error((
+            return RequestDone(Some(Error((
                 -32602,
                 "Rename requires a writable, unambiguous binding and complete scope",
-            )))
+            ))))
         }
         if method == "textDocument/hover" {
-            return Some(Ok(requests.hover_for_path(
+            return RequestDone(Some(Ok(requests.hover_for_path(
                 pv,
                 prov,
                 root_path,
@@ -1158,30 +1461,54 @@ fn answer_request(
                 logical_abs,
                 req_path,
                 state_encoding(st),
-            )))
+            ))))
         }
     }
     if config.is_config(req_path) {
         if method == "textDocument/formatting" || method == "textDocument/rangeFormatting" {
-            return editor.handle(method, pv, prov, root_path, st.docs, state_encoding(st))
+            return RequestDone(editor.handle(
+                method,
+                pv,
+                prov,
+                root_path,
+                st.docs,
+                state_encoding(st),
+            ))
         }
         if let Some(take r) = answer_config_request(method, pv, st, req_path) {
-            return Some(r)
+            return RequestDone(Some(r))
+        }
+    }
+    if method == "textDocument/references" {
+        if let Some(partial_msg) = view partial_notice {
+            return RequestDone(Some(Error((-32803, "Incomplete reference scope: \(partial_msg)"))))
+        }
+    }
+    if method == "textDocument/prepareRename" {
+        if option.is_some(view partial_notice) {
+            return RequestDone(Some(Ok("null")))
+        }
+    }
+    if method == "textDocument/rename" {
+        if let Some(partial_msg) = view partial_notice {
+            return RequestDone(Some(Error((
+                -32602, "Rename requires complete workspace discovery: \(partial_msg)",
+            ))))
         }
     }
     if method == "hirsel/ownership" {
         let Some(idx) = text.find_doc(st.docs, req_path) else {
-            return Some(Error((-32602, "Ownership requires an open document")))
+            return RequestDone(Some(Error((-32602, "Ownership requires an open document"))))
         }
         let doc = view st.docs[idx]
         let Some(offset) = range_point(doc, pv, "position", state_encoding(st)) else {
-            return Some(Error((-32602, "Invalid ownership position")))
+            return RequestDone(Some(Error((-32602, "Invalid ownership position"))))
         }
         if let Some(td) = protocol.jfield(pv, "textDocument") {
             if let Some(
                 v,
             ) = protocol.jfield(td, "version") && std.json.as_i64(v) != Some(doc.version) {
-                return Some(Error((-32801, "Content modified")))
+                return RequestDone(Some(Error((-32801, "Content modified"))))
             }
         }
         let answer = if !list.is_empty(st.dirty) {
@@ -1190,12 +1517,12 @@ fn answer_request(
             workspace.ownership_at(prov, root_path, req_path, doc.text, offset)
         }
         let hcompiler.driver.OwnershipAnswer(json: take json, ..) = take answer
-        Some(Ok(take json))
+        RequestDone(Some(Ok(take json)))
     } else if method == "hirsel/eval" {
-        Some(eval_answer(pv, prov, root_path, st.docs, state_encoding(st)))
+        RequestDone(Some(eval_answer(pv, prov, root_path, st.docs, state_encoding(st))))
     } else if method == "textDocument/codeAction" {
         let verify = !st.caps.defer_code_action_edits || st.verified_gen == st.generation
-        Some(editor.code_actions_opts(
+        RequestDone(Some(editor.code_actions_opts(
             pv,
             prov,
             root_path,
@@ -1205,30 +1532,32 @@ fn answer_request(
             st.caps,
             st.generation,
             verify,
-        ))
+        )))
     } else if method == "codeAction/resolve" {
-        Some(editor.resolve_code_action(
+        RequestDone(Some(editor.resolve_code_action(
             pv,
             prov,
             root_path,
             st.docs,
             state_encoding(st),
             st.generation,
-        ))
+        )))
     } else {
-        match editor.handle(method, pv, prov, root_path, st.docs, state_encoding(st)) {
-            Some(take r) => Some(r),
-            None => requests.handle_request_opts(
-                method,
-                pv,
-                prov,
-                root_path,
-                st.docs,
-                state_encoding(st),
-                st.link_support,
-                st.sig_label_offsets,
-            ),
-        }
+        RequestDone(
+            match editor.handle(method, pv, prov, root_path, st.docs, state_encoding(st)) {
+                Some(take r) => Some(r),
+                None => requests.handle_request_opts(
+                    method,
+                    pv,
+                    prov,
+                    root_path,
+                    st.docs,
+                    state_encoding(st),
+                    st.link_support,
+                    st.sig_label_offsets,
+                ),
+            },
+        )
     }
 }
 
@@ -1655,6 +1984,20 @@ fn step_one_project_watch(mut st: State) -> bool {
 
 pub type StepEnd: key = RunningStep | Exited(u8)
 
+type FrameStep =
+    FrameRunning
+    | FrameExited(u8)
+    | FrameMaterialize(
+        id_raw: String,
+        proj_idx: Option[u64],
+        proj_key: String,
+        root_path: String,
+        orig_path: String,
+        def: facts.DefinitionFact,
+        unit_name: String,
+        content: Bytes,
+    )
+
 pub type InProcess {
     st: State,
     reader: protocol.StreamReader,
@@ -1690,12 +2033,20 @@ pub fn take_outbox(mut sess: InProcess) -> List[String] {
 }
 
 pub fn drain_in_process(mut sess: InProcess) -> Result[StepEnd, String] waits {
+    drain_in_process_root(mut sess, None)
+}
+
+pub fn drain_in_process_with_root(mut sess: InProcess, root: Dir) -> Result[StepEnd, String] waits {
+    drain_in_process_root(mut sess, Some(root))
+}
+
+fn drain_in_process_root(mut sess: InProcess, root: Option[Dir]) -> Result[StepEnd, String] waits {
     if let Some(code) = sess.exited {
         return Ok(Exited(code))
     }
     loop {
         if server_running(sess.st) && !list.is_empty(sess.st.dirty) {
-            let _ = settle(None, None, mut sess.outbox, None, mut sess.reader, mut sess.st)
+            let _ = settle(root, None, mut sess.outbox, None, mut sess.reader, mut sess.st)
                 ?=> |_| "stdout write failed"
         } else if sess.st.pending_publish && server_running(sess.st) {
             if !protocol.ready(sess.reader) {
@@ -1715,7 +2066,7 @@ pub fn drain_in_process(mut sess: InProcess) -> Result[StepEnd, String] waits {
             Error(take msg) => return Error(take msg),
         }
         match dispatch_frame(
-            None,
+            root,
             None,
             mut sess.outbox,
             None,
@@ -1725,10 +2076,18 @@ pub fn drain_in_process(mut sess: InProcess) -> Result[StepEnd, String] waits {
             sess.release,
             frame,
         )? {
-            RunningStep => (),
-            Exited(code) => {
+            FrameRunning => (),
+            FrameExited(code) => {
                 sess.exited = Some(code)
                 return Ok(Exited(code))
+            },
+            FrameMaterialize(id_raw: take id_raw, ..) => {
+                emit_frame(
+                    None,
+                    mut sess.outbox,
+                    protocol.json_error(id_raw, -32803, "no workspace root"),
+                )
+                    ?=> |_| "stdout write failed"
             },
         }
     }
@@ -1744,7 +2103,7 @@ fn dispatch_frame(
     empty: workspace.Provider,
     release: String,
     frame: (u64, u64),
-) -> Result[StepEnd, String] waits {
+) -> Result[FrameStep, String] waits {
     region reg {
         let parsed = match string.view_utf8(protocol.body(r, frame)) {
             Some(body_text) => match std.json.parse(reg, body_text) {
@@ -1756,7 +2115,7 @@ fn dispatch_frame(
         let Some(msg) = parsed else {
             emit_frame(out, mut sent, protocol.json_error("null", -32700, "Parse error"))
                 ?=> |_| "stdout write failed"
-            return Ok(RunningStep)
+            return Ok(FrameRunning)
         }
         let has_valid_ver = match protocol.jfield(msg, "jsonrpc") {
             Some(v) => match protocol.jstr(v) {
@@ -1775,7 +2134,7 @@ fn dispatch_frame(
                         protocol.json_error("null", -32600, "Invalid request"),
                     )
                         ?=> |_| "stdout write failed"
-                    return Ok(RunningStep)
+                    return Ok(FrameRunning)
                 },
             },
             None => None,
@@ -1783,7 +2142,7 @@ fn dispatch_frame(
         if !has_valid_ver {
             emit_frame(out, mut sent, protocol.json_error("null", -32600, "Invalid request"))
                 ?=> |_| "stdout write failed"
-            return Ok(RunningStep)
+            return Ok(FrameRunning)
         }
         let is_response = option.is_none(protocol.jfield(msg, "method"))
             && (
@@ -1791,7 +2150,7 @@ fn dispatch_frame(
                     || option.is_some(protocol.jfield(msg, "error"))
             )
         if is_response {
-            return Ok(RunningStep)
+            return Ok(FrameRunning)
         }
         let method = match protocol.jfield(msg, "method") {
             Some(mv) => match protocol.jstr(mv) {
@@ -1803,7 +2162,7 @@ fn dispatch_frame(
                     }
                     emit_frame(out, mut sent, protocol.json_error(id_s, -32600, "Invalid request"))
                         ?=> |_| "stdout write failed"
-                    return Ok(RunningStep)
+                    return Ok(FrameRunning)
                 },
             },
             None => {
@@ -1813,7 +2172,7 @@ fn dispatch_frame(
                 }
                 emit_frame(out, mut sent, protocol.json_error(id_s, -32600, "Invalid request"))
                     ?=> |_| "stdout write failed"
-                return Ok(RunningStep)
+                return Ok(FrameRunning)
             },
         }
         if let Some(id_raw) = id_opt {
@@ -1868,56 +2227,90 @@ fn dispatch_frame(
                         ?=> |_| "stdout write failed"
                 } else if let Some(pv) = protocol.jfield(msg, "params") {
                     let pidx = project_for(st, request_path(pv))
-                    let answer = if method == "hirsel/merge" {
-                        match (root, input) {
-                            (
-                                Some(root_dir),
-                                Some(in_stream),
-                            ) => Some(merge_request(
-                                root_dir,
-                                pv,
-                                st,
-                                pidx,
-                                in_stream,
-                                mut r,
-                                id_raw,
-                            )),
-                            (Some(_), None)
-                                | (None, Some(_))
-                                | (None, None) => Some(Error((-32601, "Method not found"))),
-                        }
-                    } else {
-                        answer_request(root, method, pv, mut st, pidx, empty)
-                    }
-                    let _ = poll_input(input, mut r)
-                    if protocol.cancel_pending(r, id_raw) {
-                        emit_frame(
-                            out,
-                            mut sent,
-                            protocol.json_error(id_raw, -32800, "Request cancelled"),
+                    let outcome = if method == "hirsel/merge" {
+                        RequestDone(
+                            match (root, input) {
+                                (
+                                    Some(root_dir),
+                                    Some(in_stream),
+                                ) => Some(merge_request(
+                                    root_dir,
+                                    pv,
+                                    st,
+                                    pidx,
+                                    in_stream,
+                                    mut r,
+                                    id_raw,
+                                )),
+                                (Some(_), None)
+                                    | (None, Some(_))
+                                    | (None, None) => Some(Error((-32601, "Method not found"))),
+                            },
                         )
-                            ?=> |_| "stdout write failed"
-                        return Ok(RunningStep)
+                    } else {
+                        answer_request(method, pv, st, pidx, empty)
                     }
-                    match answer {
-                        Some(Ok(take res_json)) => {
-                            if method == "textDocument/codeAction" {
-                                st.verified_gen = st.generation
+                    match take outcome {
+                        RequestMaterialize(
+                            proj_idx: m_proj_idx,
+                            proj_key: take m_proj_key,
+                            root_path: take m_root_path,
+                            orig_path: take m_orig_path,
+                            def: take m_def,
+                            unit_name: take m_unit_name,
+                            content: take m_content,
+                        ) => {
+                            return Ok(FrameMaterialize(
+                                id_raw: clone(id_raw),
+                                proj_idx: m_proj_idx,
+                                proj_key: take m_proj_key,
+                                root_path: take m_root_path,
+                                orig_path: take m_orig_path,
+                                def: take m_def,
+                                unit_name: take m_unit_name,
+                                content: take m_content,
+                            ))
+                        },
+                        RequestDone(take answer) => {
+                            let _ = poll_input(input, mut r)
+                            if protocol.cancel_pending(r, id_raw) {
+                                emit_frame(
+                                    out,
+                                    mut sent,
+                                    protocol.json_error(id_raw, -32800, "Request cancelled"),
+                                )
+                                    ?=> |_| "stdout write failed"
+                                return Ok(FrameRunning)
                             }
-                            emit_frame(out, mut sent, protocol.json_result(id_raw, res_json))
-                                ?=> |_| "stdout write failed"
-                        },
-                        Some(Error((code, take emsg))) => {
-                            emit_frame(out, mut sent, protocol.json_error(id_raw, code, emsg))
-                                ?=> |_| "stdout write failed"
-                        },
-                        None => {
-                            emit_frame(
-                                out,
-                                mut sent,
-                                protocol.json_error(id_raw, -32601, "Method not found"),
-                            )
-                                ?=> |_| "stdout write failed"
+                            match answer {
+                                Some(Ok(take res_json)) => {
+                                    if method == "textDocument/codeAction" {
+                                        st.verified_gen = st.generation
+                                    }
+                                    emit_frame(
+                                        out,
+                                        mut sent,
+                                        protocol.json_result(id_raw, res_json),
+                                    )
+                                        ?=> |_| "stdout write failed"
+                                },
+                                Some(Error((code, take emsg))) => {
+                                    emit_frame(
+                                        out,
+                                        mut sent,
+                                        protocol.json_error(id_raw, code, emsg),
+                                    )
+                                        ?=> |_| "stdout write failed"
+                                },
+                                None => {
+                                    emit_frame(
+                                        out,
+                                        mut sent,
+                                        protocol.json_error(id_raw, -32601, "Method not found"),
+                                    )
+                                        ?=> |_| "stdout write failed"
+                                },
+                            }
                         },
                     }
                 } else {
@@ -1933,15 +2326,12 @@ fn dispatch_frame(
                     ?=> |_| "stdout write failed"
             }
         } else if method == "exit" {
-            if let Some(root_dir) = root {
-                materialize.cleanup(root_dir, mut st.cache)
-            }
             let code = if server_shutdown(st) {
                 0u8
             } else {
                 1u8
             }
-            return Ok(Exited(code))
+            return Ok(FrameExited(code))
         } else if server_running(st) {
             if method == "initialized" {
                 if st.caps.register_watchers {
@@ -2067,7 +2457,7 @@ fn dispatch_frame(
                                         },
                                     }
                                     if materialize.is_materialized(st.cache, path) {
-                                        return Ok(RunningStep)
+                                        return Ok(FrameRunning)
                                     }
                                     learn_cwd(root, mut st)
                                     if !owns(st, path) && !has_string(st.detached, path) {
@@ -2145,7 +2535,7 @@ fn dispatch_frame(
             }
         }
     }
-    Ok(RunningStep)
+    Ok(FrameRunning)
 }
 
 pub fn run(
@@ -2266,8 +2656,75 @@ pub fn run(
             release,
             frame,
         )? {
-            RunningStep => (),
-            Exited(code) => return Ok(code),
+            FrameRunning => (),
+            FrameExited(code) => {
+                materialize.cleanup(root, mut st.cache)
+                return Ok(code)
+            },
+            FrameMaterialize(
+                id_raw: take id_raw,
+                proj_idx: m_proj_idx,
+                proj_key: take m_proj_key,
+                root_path: take m_root_path,
+                orig_path: take m_orig_path,
+                def: take m_def,
+                unit_name: take m_unit_name,
+                content: take m_content,
+            ) => {
+                let mat_answer: Result[String, (i64, String)] = match clone(st.cwd) {
+                    None => Error((-32803, "the language server's directory is not known yet")),
+                    Some(
+                        cwd,
+                    ) => match materialize.ensure_source(
+                        root,
+                        cwd,
+                        mut st.cache,
+                        m_proj_key,
+                        clone(m_def.target_path),
+                        m_unit_name,
+                        m_content,
+                    ) {
+                        Ok(abs_path) => {
+                            let u = text.file_uri(abs_path)
+                            let prov2 = match m_proj_idx {
+                                Some(i) => view st.projects[i].prov,
+                                None => view empty,
+                            }
+                            Ok(requests.format_definition_json(
+                                prov2,
+                                m_root_path,
+                                st.docs,
+                                m_orig_path,
+                                m_def,
+                                u,
+                                state_encoding(st),
+                                st.link_support,
+                            ))
+                        },
+                        Error(why) => Error((-32803, why)),
+                    },
+                }
+                let _ = poll_input(Some(input), mut r)
+                if protocol.cancel_pending(r, id_raw) {
+                    emit_frame(
+                        Some(out),
+                        mut sent,
+                        protocol.json_error(id_raw, -32800, "Request cancelled"),
+                    )
+                        ?=> |_| "stdout write failed"
+                } else {
+                    match take mat_answer {
+                        Ok(take res_json) => {
+                            emit_frame(Some(out), mut sent, protocol.json_result(id_raw, res_json))
+                                ?=> |_| "stdout write failed"
+                        },
+                        Error((code, take emsg)) => {
+                            emit_frame(Some(out), mut sent, protocol.json_error(id_raw, code, emsg))
+                                ?=> |_| "stdout write failed"
+                        },
+                    }
+                }
+            },
         }
     }
 }

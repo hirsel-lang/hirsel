@@ -1,0 +1,885 @@
+type FakeFile: send {
+    path: String,
+    content: Bytes,
+    denied: bool
+}
+
+type FakeTree: send {
+    files: List[FakeFile],
+    dirs: List[String],
+    denied_dirs: List[String],
+    pad_count: u64
+}
+
+type OpenFakeFile {
+    data: Bytes,
+    pos: u64
+}
+
+type OpenFakeListing {
+    records: List[Bytes],
+    next: u64
+}
+
+fn fake_pad_name(i: u64) -> String {
+    let d3 = (i / 1000u64) % 10u64
+    let d2 = (i / 100u64) % 10u64
+    let d1 = (i / 10u64) % 10u64
+    let d0 = i % 10u64
+    "f_\(d3)\(d2)\(d1)\(d0).hirsel"
+}
+
+fn fake_is_pad_name(path: String, pad_count: u64) -> bool {
+    if pad_count == 0u64 {
+        return false
+    }
+    let raw = string.as_bytes(path)
+    if list.len(raw) != 13u64 {
+        return false
+    }
+    if raw[0] != b'f'
+        || raw[1] != b'_'
+        || raw[6] != b'.'
+        || raw[7] != b'h'
+        || raw[8] != b'i'
+        || raw[9] != b'r'
+        || raw[10] != b's'
+        || raw[11] != b'e'
+        || raw[12] != b'l' {
+        return false
+    }
+    let mut n = 0u64
+    for i in 2u64 .. 6u64 {
+        let b = raw[i]
+        if b < b'0' || b > b'9' {
+            return false
+        }
+        n = n * 10u64 + int.widen(b - b'0')
+    }
+    n < pad_count
+}
+
+fn fake_record(kind_byte: u8, name: String) -> Bytes {
+    let raw = string.as_bytes(name)
+    let n = list.len(raw)
+    let mut row: Bytes = list.with_capacity(3u64 + n)
+    list.push(mut row, kind_byte)
+    list.push(mut row, int.narrow(n & 255u64))
+    list.push(mut row, int.narrow((n >> 8u64) & 255u64))
+    list.append(mut row, raw)
+    take row
+}
+
+fn fake_read_path(c: Call[DirOp], n: u64) -> String {
+    if n == 0u64 {
+        return ""
+    }
+    let mut raw: Bytes = list.with_capacity(n)
+    provide.payload(c, 1u64, mut raw)
+    match string.from_utf8(take raw) {
+        Ok(take s) => s,
+        Error(_) => "",
+    }
+}
+
+fn fake_join(base: String, rel: String) -> String {
+    if string.is_empty(base) || base == "." {
+        clone(rel)
+    } else if string.is_empty(rel) || rel == "." {
+        clone(base)
+    } else {
+        "\(base)/\(rel)"
+    }
+}
+
+fn fake_direct_child(dir_path: String, entry_path: String) -> Option[String] {
+    if string.is_empty(dir_path) || dir_path == "." {
+        if string.is_empty(entry_path) || string.contains(entry_path, "/") {
+            return None
+        }
+        return Some(clone(entry_path))
+    }
+    let prefix = "\(dir_path)/"
+    if !string.starts_with(entry_path, prefix) {
+        return None
+    }
+    let rest = clone(string.slice(entry_path, string.byte_len(prefix), string.byte_len(entry_path)))
+    if string.is_empty(rest) || string.contains(rest, "/") {
+        return None
+    }
+    Some(take rest)
+}
+
+fn fake_has_str(xs: List[String], target: String) -> bool {
+    for x in xs {
+        if x == target {
+            return true
+        }
+    }
+    false
+}
+
+fn fake_is_dir(tree: FakeTree, path: String) -> bool {
+    string.is_empty(path)
+        || path == "."
+        || fake_has_str(tree.dirs, path)
+        || fake_has_str(tree.denied_dirs, path)
+}
+
+fn fake_dir_records(tree: FakeTree, dir_path: String) -> List[Bytes] {
+    let mut out: List[Bytes] = list.new()
+    for d in tree.dirs {
+        if let Some(name) = fake_direct_child(dir_path, d) {
+            list.push(mut out, fake_record(1u8, name))
+        }
+    }
+    for d in tree.denied_dirs {
+        if let Some(name) = fake_direct_child(dir_path, d) {
+            list.push(mut out, fake_record(1u8, name))
+        }
+    }
+    for f in tree.files {
+        if let Some(name) = fake_direct_child(dir_path, f.path) {
+            list.push(mut out, fake_record(0u8, name))
+        }
+    }
+    if string.is_empty(dir_path) || dir_path == "." {
+        for i in 0u64 .. tree.pad_count {
+            list.push(mut out, fake_record(0u8, fake_pad_name(i)))
+        }
+    }
+    take out
+}
+
+fn serve_fake_tree(take port: Served[DirOp], take tree: FakeTree) waits {
+    let mut s = take port
+    let mut next_id = 1u64
+    let mut open_dirs: Map[u64, String] = map.new()
+    let mut open_files: Map[u64, OpenFakeFile] = map.new()
+    let mut open_listings: Map[u64, OpenFakeListing] = map.new()
+    while let Some(take call) = provide.next(mut s) {
+        let mut c = take call
+        let op = provide.dir_op(c)
+        let reply: DirReply = match op {
+            OpenDir(dir: dir_id, path: plen) => {
+                let base = match map.get(open_dirs, dir_id) {
+                    Some(p) => clone(p),
+                    None => "",
+                }
+                let rel = fake_read_path(c, plen)
+                let full = fake_join(base, rel)
+                if fake_has_str(tree.denied_dirs, full) {
+                    Failed(Denied)
+                } else if fake_is_dir(tree, full) {
+                    let id = next_id
+                    next_id += 1u64
+                    map.insert(mut open_dirs, id, take full)
+                    Dir(id)
+                } else {
+                    Failed(NotFound)
+                }
+            },
+            Stat(dir: dir_id, path: plen) => {
+                let base = match map.get(open_dirs, dir_id) {
+                    Some(p) => clone(p),
+                    None => "",
+                }
+                let full = fake_join(base, fake_read_path(c, plen))
+                if fake_is_dir(tree, full) {
+                    Stat(Stat(kind: Directory, size: 0u64, modified_ns: 0i64, inode: 1u64))
+                } else {
+                    let mut found: Option[u64] = None
+                    for f in tree.files {
+                        if f.path == full {
+                            found = Some(list.len(f.content))
+                            break
+                        }
+                    }
+                    if option.is_none(found) && fake_is_pad_name(full, tree.pad_count) {
+                        found = Some(0u64)
+                    }
+                    match found {
+                        Some(
+                            sz,
+                        ) => Stat(Stat(kind: File, size: sz, modified_ns: 0i64, inode: 2u64)),
+                        None => Failed(NotFound),
+                    }
+                }
+            },
+            Entries(dir: dir_id, path: plen) => {
+                let base = match map.get(open_dirs, dir_id) {
+                    Some(p) => clone(p),
+                    None => "",
+                }
+                let full = fake_join(base, fake_read_path(c, plen))
+                if fake_has_str(tree.denied_dirs, full) {
+                    Failed(Denied)
+                } else if fake_is_dir(tree, full) {
+                    let id = next_id
+                    next_id += 1u64
+                    map.insert(
+                        mut open_listings,
+                        id,
+                        OpenFakeListing(records: fake_dir_records(tree, full), next: 0u64),
+                    )
+                    Entries(id)
+                } else {
+                    Failed(NotFound)
+                }
+            },
+            NextEntries(entries: eid, room: room) => {
+                match map.remove(mut open_listings, eid) {
+                    Some(take listing) => {
+                        let mut l = take listing
+                        let mut used = 0u64
+                        let mut count = 0u64
+                        while l.next < list.len(l.records) {
+                            let row = view l.records[l.next]
+                            let n = list.len(row)
+                            if n > room - used {
+                                break
+                            }
+                            if provide.fill(mut s, mut c, row) != n {
+                                break
+                            }
+                            used += n
+                            l.next += 1u64
+                            count += 1u64
+                        }
+                        map.insert(mut open_listings, eid, take l)
+                        Count(count)
+                    },
+                    None => Failed(Closed),
+                }
+            },
+            Open(dir: dir_id, path: plen, mode: Read) => {
+                let base = match map.get(open_dirs, dir_id) {
+                    Some(p) => clone(p),
+                    None => "",
+                }
+                let full = fake_join(base, fake_read_path(c, plen))
+                let mut answered: Option[DirReply] = None
+                for f in tree.files {
+                    if f.path == full {
+                        if f.denied {
+                            answered = Some(Failed(Denied))
+                        } else {
+                            let id = next_id
+                            next_id += 1u64
+                            map.insert(
+                                mut open_files,
+                                id,
+                                OpenFakeFile(data: clone(f.content), pos: 0u64),
+                            )
+                            answered = Some(File(id))
+                        }
+                        break
+                    }
+                }
+                if option.is_none(view answered) && fake_is_pad_name(full, tree.pad_count) {
+                    let id = next_id
+                    next_id += 1u64
+                    map.insert(mut open_files, id, OpenFakeFile(data: list.new(), pos: 0u64))
+                    answered = Some(File(id))
+                }
+                match take answered {
+                    Some(take r) => r,
+                    None => Failed(NotFound),
+                }
+            },
+            StatFile(file: fid) => {
+                match map.get(open_files, fid) {
+                    Some(
+                        f,
+                    ) => Stat(Stat(
+                        kind: File,
+                        size: list.len(f.data),
+                        modified_ns: 0i64,
+                        inode: fid,
+                    )),
+                    None => Failed(Closed),
+                }
+            },
+            Read(file: fid, room: room) => {
+                match map.remove(mut open_files, fid) {
+                    Some(take f) => {
+                        let mut cur = take f
+                        let n = list.len(cur.data)
+                        let rem = if cur.pos < n {
+                            n - cur.pos
+                        } else {
+                            0u64
+                        }
+                        let take_n = order.min(rem, room)
+                        let k = if take_n > 0u64 {
+                            provide.fill(
+                                mut s,
+                                mut c,
+                                list.slice(cur.data, cur.pos, cur.pos + take_n),
+                            )
+                        } else {
+                            0u64
+                        }
+                        cur.pos += k
+                        map.insert(mut open_files, fid, take cur)
+                        Count(k)
+                    },
+                    None => Failed(Closed),
+                }
+            },
+            Close(file: fid) => {
+                let _ = map.remove(mut open_files, fid)
+                Done
+            },
+            Released(id: id) => {
+                let _ = map.remove(mut open_dirs, id)
+                let _ = map.remove(mut open_files, id)
+                let _ = map.remove(mut open_listings, id)
+                continue
+            },
+            Open(..)
+                | Mkdtemp(..)
+                | Mkdir(..)
+                | Remove(..)
+                | RemoveTree(..)
+                | Rename(..)
+                | SyncDir(..)
+                | ReadAt(..)
+                | Write(..)
+                | WriteAt(..)
+                | Sync(..)
+                | TryLock(..)
+                | Unlock(..)
+                | Mkstemp(..)
+                | ZeroExtension(..)
+                | TryLockShared(..)
+                | ZeroAt(..)
+                | RenameDir(..)
+                | DirWindowsBacked(..)
+                | OpenRegular(..)
+                | ClassifyExecutable(..)
+                | ReadLink(..)
+                | CreateExecutable(..)
+                | CreateLink(..)
+                | SyncDirAt(..)
+                | PosixMetadata(..)
+                | FilePosixMetadata(..)
+                | EffectiveUid(..)
+                | CreateMode(..)
+                | SetMode(..)
+                | WriteBehind(..)
+                | SetTimes(..)
+                | HardLink(..) => Failed(Denied),
+        }
+        let _ = provide.reply(mut s, take c, provide.dir_reply(reply))
+    }
+}
+
+fn mount_fake_tree(tasks: Tasks, take tree: FakeTree) -> (Dir, Task[()]) waits {
+    let (root, port) = provide.dir(bytes 65536)
+    let srv = task.spawn(tasks, bytes 16777216, take port, take tree, serve_fake_tree)
+    (take root, take srv)
+}
+
+fn discovery_lock() -> Bytes {
+    string.into_bytes(
+        "// hirsel.lock: written by hirsel; do not edit.\npkg_v1.Lock(\n    packages: [\n        (\"local/app@0\", LockRow(\n            kind: Member(\n                version: \"0.1.0\",\n                dir: \".\",\n            ),\n            edges: [],\n        )),\n    ],\n)\n",
+    )
+}
+
+fn discovery_manifest(sources: String) -> Bytes {
+    string.into_bytes(
+        "pkg_v1.Package(name: \"local/app\", version: \"0.1.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [\(sources)], dependencies: [])\n",
+    )
+}
+
+fn discovery_def_msg(id: i64, uri: String, line: u64, ch: u64) -> String {
+    "{\"jsonrpc\":\"2.0\",\"id\":\(id),\"method\":\"textDocument/definition\",\"params\":{\"textDocument\":{\"uri\":\(std.json.quote(uri))},\"position\":{\"line\":\(line),\"character\":\(ch)}}}"
+}
+
+fn discovery_refs_msg(id: i64, uri: String, line: u64, ch: u64) -> String {
+    "{\"jsonrpc\":\"2.0\",\"id\":\(id),\"method\":\"textDocument/references\",\"params\":{\"textDocument\":{\"uri\":\(std.json.quote(uri))},\"position\":{\"line\":\(line),\"character\":\(ch)},\"context\":{\"includeDeclaration\":true}}}"
+}
+
+fn discovery_prepare_rename_msg(id: i64, uri: String, line: u64, ch: u64) -> String {
+    "{\"jsonrpc\":\"2.0\",\"id\":\(id),\"method\":\"textDocument/prepareRename\",\"params\":{\"textDocument\":{\"uri\":\(std.json.quote(uri))},\"position\":{\"line\":\(line),\"character\":\(ch)}}}"
+}
+
+fn discovery_rename_msg(id: i64, uri: String, line: u64, ch: u64, new_name: String) -> String {
+    "{\"jsonrpc\":\"2.0\",\"id\":\(id),\"method\":\"textDocument/rename\",\"params\":{\"textDocument\":{\"uri\":\(std.json.quote(uri))},\"position\":{\"line\":\(line),\"character\":\(ch)},\"newName\":\(std.json.quote(new_name))}}"
+}
+
+fn discovery_did_save_msg(uri: String) -> String {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didSave\",\"params\":{\"textDocument\":{\"uri\":\(std.json.quote(uri))}}}"
+}
+
+fn discovery_find_response(frames: List[String], id: i64) -> String {
+    let needle = "\"id\":\(id),"
+    for f in frames {
+        if string.contains(f, needle) {
+            return clone(f)
+        }
+    }
+    fail("missing response for id \(id)")
+}
+
+fn discovery_find_diag_for(frames: List[String], uri: String) -> String {
+    let needle = "\"uri\":\(std.json.quote(uri))"
+    let mut found: Option[String] = None
+    for f in frames {
+        if string.contains(f, "\"method\":\"textDocument/publishDiagnostics\"")
+            && string.contains(f, needle) {
+            found = Some(clone(f))
+        }
+    }
+    match take found {
+        Some(take f) => f,
+        None => fail("missing publishDiagnostics for \(uri)"),
+    }
+}
+
+fn discovery_show_messages(frames: List[String]) -> List[String] {
+    let mut out: List[String] = list.new()
+    for f in frames {
+        if string.contains(f, "\"method\":\"window/showMessage\"") {
+            list.push(mut out, clone(f))
+        }
+    }
+    take out
+}
+
+@test
+fn discovery_complete_and_exact_limit_are_not_partial(tasks: Tasks) -> Result[(), ()] waits {
+    let small = FakeTree(
+        files: [
+            FakeFile(
+                path: "hirsel.hdata",
+                content: discovery_manifest(
+                    "(\"main.hirsel\", \"main\"), (\"src/lib.hirsel\", \"lib\")",
+                ),
+                denied: false,
+            ),
+            FakeFile(
+                path: "main.hirsel",
+                content: string.into_bytes("pub fn run() -> u64 { lib.value() }\n"),
+                denied: false,
+            ),
+            FakeFile(
+                path: "src/lib.hirsel",
+                content: string.into_bytes("pub fn value() -> u64 { 1u64 }\n"),
+                denied: false,
+            ),
+            FakeFile(path: "README.md", content: string.into_bytes("readme\n"), denied: false),
+        ],
+        dirs: ["src"],
+        denied_dirs: [],
+        pad_count: 0u64,
+    )
+    let (root1, srv1) = mount_fake_tree(tasks, take small)
+    let c1 = server.collect_member(root1, ".", "/ws", list.new())
+    drop(take root1)
+    result.unwrap(task.join(take srv1))
+    assert(list.len(c1.files) == 3u64)
+    assert(!server.discovery_is_partial(c1.completeness))
+    assert(option.is_none(server.discovery_summary(c1.completeness)))
+
+    // Exact boundary: 1 manifest + 4095 .hirsel files = 4096 total, plus non-Hirsel README.md and empty subdir.
+    let exact = FakeTree(
+        files: [
+            FakeFile(
+                path: "hirsel.hdata",
+                content: discovery_manifest("(\"f_0000.hirsel\", \"main\")"),
+                denied: false,
+            ),
+            FakeFile(path: "README.md", content: string.into_bytes("ignored\n"), denied: false),
+        ],
+        dirs: ["empty"],
+        denied_dirs: [],
+        pad_count: server.MAX_FILES - 1u64,
+    )
+    let (root2, srv2) = mount_fake_tree(tasks, take exact)
+    let c2 = server.collect_member(root2, ".", "/ws", list.new())
+    drop(take root2)
+    result.unwrap(task.join(take srv2))
+    assert(list.len(c2.files) == server.MAX_FILES)
+    assert(!server.discovery_is_partial(c2.completeness))
+    assert(option.is_none(server.discovery_summary(c2.completeness)))
+    Ok(())
+}
+
+@test
+fn discovery_over_limit_retains_bound_and_marks_partial(tasks: Tasks) -> Result[(), ()] waits {
+    // 1 manifest + 1 main + 4094 pad files + 1 omitted file in subdir = 4097 source files.
+    let over = FakeTree(
+        files: [
+            FakeFile(
+                path: "hirsel.hdata",
+                content: discovery_manifest("(\"main.hirsel\", \"main\")"),
+                denied: false,
+            ),
+            FakeFile(
+                path: "main.hirsel",
+                content: string.into_bytes("pub fn run() -> u64 { 1u64 }\n"),
+                denied: false,
+            ),
+            FakeFile(
+                path: "sub/z_omitted.hirsel",
+                content: string.into_bytes("pub fn answer() -> u64 { 7u64 }\n"),
+                denied: false,
+            ),
+        ],
+        dirs: ["sub"],
+        denied_dirs: [],
+        pad_count: server.MAX_FILES - 2u64,
+    )
+    let (root, srv) = mount_fake_tree(tasks, take over)
+    let collected = server.collect_member(root, ".", "/ws", list.new())
+    drop(take root)
+    result.unwrap(task.join(take srv))
+    assert(list.len(collected.files) == server.MAX_FILES)
+    assert(collected.files[0].path == "hirsel.hdata")
+    assert(server.discovery_is_partial(collected.completeness))
+    match view collected.completeness {
+        server.Partial(first: first, more: more, additional: additional) => {
+            assert(list.is_empty(more))
+            assert(additional == 0u64)
+            match view first.kind {
+                server.FileLimit(limit: limit, omitted_path: omitted_path) => {
+                    assert(limit == server.MAX_FILES)
+                    assert(omitted_path == "sub/z_omitted.hirsel")
+                },
+                server.UnreadableDirectory(..) | server.UnreadableSource(..) => {
+                    fail("expected FileLimit omission")
+                },
+            }
+        },
+        server.Complete => fail("expected Partial completeness past MAX_FILES"),
+    }
+    let summary = option.unwrap(server.discovery_summary(collected.completeness))
+    assert(string.contains(summary, "4096"), summary)
+    assert(string.contains(summary, "sub/z_omitted.hirsel"), summary)
+    Ok(())
+}
+
+@test
+fn discovery_unreadable_source_and_directory_mark_partial(tasks: Tasks) -> Result[(), ()] waits {
+    let tree = FakeTree(
+        files: [
+            FakeFile(
+                path: "hirsel.hdata",
+                content: discovery_manifest("(\"main.hirsel\", \"main\")"),
+                denied: false,
+            ),
+            FakeFile(
+                path: "main.hirsel",
+                content: string.into_bytes("pub fn run() -> u64 { 1u64 }\n"),
+                denied: false,
+            ),
+            FakeFile(
+                path: "secret.hirsel",
+                content: string.into_bytes("pub fn hidden() -> u64 { 9u64 }\n"),
+                denied: true,
+            ),
+        ],
+        dirs: [],
+        denied_dirs: ["private"],
+        pad_count: 0u64,
+    )
+    let (root, srv) = mount_fake_tree(tasks, take tree)
+    let collected = server.collect_member(root, ".", "/ws", list.new())
+    drop(take root)
+    result.unwrap(task.join(take srv))
+    assert(list.len(collected.files) == 2u64)
+    assert(server.discovery_is_partial(collected.completeness))
+    let summary = option.unwrap(server.discovery_summary(collected.completeness))
+    assert(string.contains(summary, "secret.hirsel"), summary)
+    assert(string.contains(summary, "private"), summary)
+    assert(string.contains(summary, "permission denied"), summary)
+    Ok(())
+}
+
+@test
+fn lsp_complete_workspace_missing_definition_is_null_without_partial_warnings(
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let main_src =
+        "pub fn known() -> u64 {\n    present.value()\n}\npub fn unknown() -> u64 {\n    missing.answer()\n}\n"
+    let tree = FakeTree(
+        files: [
+            FakeFile(
+                path: "hirsel.hdata",
+                content: discovery_manifest(
+                    "(\"main.hirsel\", \"main\"), (\"present.hirsel\", \"present\")",
+                ),
+                denied: false,
+            ),
+            FakeFile(path: "hirsel.lock", content: discovery_lock(), denied: false),
+            FakeFile(
+                path: "present.hirsel",
+                content: string.into_bytes("pub fn value() -> u64 { 42u64 }\n"),
+                denied: false,
+            ),
+            FakeFile(
+                path: "main.hirsel",
+                content: string.into_bytes(clone(main_src)),
+                denied: false,
+            ),
+        ],
+        dirs: [],
+        denied_dirs: [],
+        pad_count: 0u64,
+    )
+    let (root, srv) = mount_fake_tree(tasks, take tree)
+    let mut sess = server.new_in_process("0.6.0", Ok(trace_minimal_std_capture()))
+    sess.st.cwd = Some("/ws")
+    let main_uri = "file:///ws/main.hirsel"
+    server.feed_message(mut sess, trace_init_msg(1, "utf-16"))
+    server.feed_message(mut sess, trace_did_open_msg(main_uri, 1, clone(main_src)))
+    assert(result.unwrap(server.drain_in_process_with_root(mut sess, root)) == server.RunningStep)
+    let open_frames = server.take_outbox(mut sess)
+    assert(list.is_empty(discovery_show_messages(open_frames)))
+    let main_diag = discovery_find_diag_for(open_frames, main_uri)
+    assert(!string.contains(main_diag, "workspace_partial"), main_diag)
+    assert(list.len(sess.st.projects) == 1u64)
+    assert(!server.discovery_is_partial(sess.st.projects[0].discovery))
+
+    // Definition on genuinely missing symbol returns result: null (not a partial-workspace error).
+    server.feed_message(mut sess, discovery_def_msg(2, main_uri, 4u64, 13u64))
+    // Definition on present.value resolves to present.hirsel.
+    server.feed_message(mut sess, discovery_def_msg(3, main_uri, 1u64, 13u64))
+    assert(result.unwrap(server.drain_in_process_with_root(mut sess, root)) == server.RunningStep)
+    let req_frames = server.take_outbox(mut sess)
+    let missing_def = discovery_find_response(req_frames, 2)
+    assert(string.contains(missing_def, "\"result\":null"), "\(missing_def) | diag=\(main_diag)")
+    let present_def = discovery_find_response(req_frames, 3)
+    assert(
+        string.contains(
+            present_def,
+            "file:///ws/present.hirsel",
+        ), "\(present_def) | diag=\(main_diag)",
+    )
+
+    drop(take root)
+    result.unwrap(task.join(take srv))
+    Ok(())
+}
+
+@test
+fn lsp_over_limit_workspace_distinguishes_omitted_file_from_missing_definition(
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let main_src =
+        "pub fn known() -> u64 {\n    present.value()\n}\npub fn unknown() -> u64 {\n    omitted.answer()\n}\n"
+    // 1 manifest + main.hirsel + present.hirsel + 4093 pad files + sub/omitted.hirsel = 4097 source files.
+    let tree = FakeTree(
+        files: [
+            FakeFile(
+                path: "hirsel.hdata",
+                content: discovery_manifest(
+                    "(\"main.hirsel\", \"main\"), (\"present.hirsel\", \"present\")",
+                ),
+                denied: false,
+            ),
+            FakeFile(path: "hirsel.lock", content: discovery_lock(), denied: false),
+            FakeFile(
+                path: "present.hirsel",
+                content: string.into_bytes("pub fn value() -> u64 { 42u64 }\n"),
+                denied: false,
+            ),
+            FakeFile(
+                path: "main.hirsel",
+                content: string.into_bytes(clone(main_src)),
+                denied: false,
+            ),
+            FakeFile(
+                path: "sub/omitted.hirsel",
+                content: string.into_bytes("pub fn answer() -> u64 { 7u64 }\n"),
+                denied: false,
+            ),
+        ],
+        dirs: ["sub"],
+        denied_dirs: [],
+        pad_count: server.MAX_FILES - 3u64,
+    )
+    let (root, srv) = mount_fake_tree(tasks, take tree)
+    let mut sess = server.new_in_process("0.6.0", Ok(trace_minimal_std_capture()))
+    sess.st.cwd = Some("/ws")
+    let main_uri = "file:///ws/main.hirsel"
+    server.feed_message(mut sess, trace_init_msg(1, "utf-16"))
+    server.feed_message(mut sess, trace_did_open_msg(main_uri, 1, clone(main_src)))
+    assert(result.unwrap(server.drain_in_process_with_root(mut sess, root)) == server.RunningStep)
+    let open_frames = server.take_outbox(mut sess)
+
+    assert(list.len(sess.st.projects) == 1u64)
+    assert(server.discovery_is_partial(sess.st.projects[0].discovery))
+    assert(list.len(sess.st.projects[0].prov.workspace.members) == 1u64)
+    assert(list.len(sess.st.projects[0].prov.workspace.members[0].files) == server.MAX_FILES)
+
+    let main_diag = discovery_find_diag_for(open_frames, main_uri)
+    assert(string.contains(main_diag, "\"code\":\"workspace_partial\""), main_diag)
+    assert(string.contains(main_diag, "\"severity\":2"), main_diag)
+    assert(string.contains(main_diag, "4096"), main_diag)
+    assert(string.contains(main_diag, "sub/omitted.hirsel"), main_diag)
+
+    let notices = discovery_show_messages(open_frames)
+    assert(list.len(notices) == 1u64)
+    assert(string.contains(notices[0], "\"type\":2"), notices[0])
+    assert(string.contains(notices[0], "4096"), notices[0])
+    assert(string.contains(notices[0], "sub/omitted.hirsel"), notices[0])
+
+    // Unresolved definition returns -32803 (distinguishable from result: null in a complete workspace).
+    server.feed_message(mut sess, discovery_def_msg(2, main_uri, 4u64, 13u64))
+    // Loaded symbol definition still resolves normally.
+    server.feed_message(mut sess, discovery_def_msg(3, main_uri, 1u64, 13u64))
+    // References and rename refuse incomplete scope.
+    server.feed_message(mut sess, discovery_refs_msg(4, main_uri, 1u64, 13u64))
+    server.feed_message(mut sess, discovery_prepare_rename_msg(5, main_uri, 1u64, 13u64))
+    server.feed_message(mut sess, discovery_rename_msg(6, main_uri, 1u64, 13u64, "val2"))
+    assert(result.unwrap(server.drain_in_process_with_root(mut sess, root)) == server.RunningStep)
+    let req_frames = server.take_outbox(mut sess)
+    let omitted_def = discovery_find_response(req_frames, 2)
+    assert(string.contains(omitted_def, "\"code\":-32803"), omitted_def)
+    assert(string.contains(omitted_def, "4096"), omitted_def)
+    let present_def = discovery_find_response(req_frames, 3)
+    assert(
+        string.contains(
+            present_def,
+            "file:///ws/present.hirsel",
+        ), "\(present_def) | diag=\(main_diag)",
+    )
+    let refs_resp = discovery_find_response(req_frames, 4)
+    assert(string.contains(refs_resp, "\"code\":-32803"), refs_resp)
+    assert(string.contains(refs_resp, "Incomplete reference scope"), refs_resp)
+    let prep_resp = discovery_find_response(req_frames, 5)
+    assert(string.contains(prep_resp, "\"result\":null"), prep_resp)
+    let ren_resp = discovery_find_response(req_frames, 6)
+    assert(string.contains(ren_resp, "\"code\":-32602"), ren_resp)
+    assert(string.contains(ren_resp, "complete workspace discovery"), ren_resp)
+
+    // Subsequent edit does not spam duplicate window/showMessage, while keeping the diagnostic.
+    let edited_src = "pub fn run() -> u64 {\n    present.value() + omitted.answer() + 1u64\n}\n"
+    server.feed_message(mut sess, trace_did_change_full_msg(main_uri, 2, edited_src))
+    assert(result.unwrap(server.drain_in_process_with_root(mut sess, root)) == server.RunningStep)
+    let edit_frames = server.take_outbox(mut sess)
+    assert(list.is_empty(discovery_show_messages(edit_frames)))
+    let edit_diag = discovery_find_diag_for(edit_frames, main_uri)
+    assert(string.contains(edit_diag, "\"code\":\"workspace_partial\""), edit_diag)
+
+    drop(take root)
+    result.unwrap(task.join(take srv))
+    Ok(())
+}
+
+@test
+fn lsp_unreadable_source_marks_partial_and_recovers_on_save(tasks: Tasks) -> Result[(), ()] waits {
+    let main_src = "pub fn run() -> u64 {\n    secret.answer()\n}\n"
+    let secret_src = "pub fn answer() -> u64 { 9u64 }\n"
+    let manifest = discovery_manifest(
+        "(\"main.hirsel\", \"main\"), (\"secret.hirsel\", \"secret\")",
+    )
+    let unreadable_tree = FakeTree(
+        files: [
+            FakeFile(path: "hirsel.hdata", content: clone(manifest), denied: false),
+            FakeFile(path: "hirsel.lock", content: discovery_lock(), denied: false),
+            FakeFile(
+                path: "main.hirsel",
+                content: string.into_bytes(clone(main_src)),
+                denied: false,
+            ),
+            FakeFile(
+                path: "secret.hirsel",
+                content: string.into_bytes(clone(secret_src)),
+                denied: true,
+            ),
+        ],
+        dirs: [],
+        denied_dirs: [],
+        pad_count: 0u64,
+    )
+    let readable_tree = FakeTree(
+        files: [
+            FakeFile(path: "hirsel.hdata", content: take manifest, denied: false),
+            FakeFile(path: "hirsel.lock", content: discovery_lock(), denied: false),
+            FakeFile(
+                path: "main.hirsel",
+                content: string.into_bytes(clone(main_src)),
+                denied: false,
+            ),
+            FakeFile(
+                path: "secret.hirsel",
+                content: string.into_bytes(take secret_src),
+                denied: false,
+            ),
+        ],
+        dirs: [],
+        denied_dirs: [],
+        pad_count: 0u64,
+    )
+    let (root_bad, srv_bad) = mount_fake_tree(tasks, take unreadable_tree)
+    let mut sess = server.new_in_process("0.6.0", Ok(trace_minimal_std_capture()))
+    sess.st.cwd = Some("/ws")
+    let main_uri = "file:///ws/main.hirsel"
+    let manifest_uri = "file:///ws/hirsel.hdata"
+    server.feed_message(mut sess, trace_init_msg(1, "utf-16"))
+    server.feed_message(mut sess, trace_did_open_msg(main_uri, 1, clone(main_src)))
+    assert(
+        result.unwrap(server.drain_in_process_with_root(mut sess, root_bad)) == server.RunningStep,
+    )
+    let bad_frames = server.take_outbox(mut sess)
+    assert(list.len(sess.st.projects) == 1u64)
+    assert(server.discovery_is_partial(sess.st.projects[0].discovery))
+
+    let main_diag = discovery_find_diag_for(bad_frames, main_uri)
+    assert(string.contains(main_diag, "\"code\":\"workspace_partial\""), main_diag)
+    assert(string.contains(main_diag, "secret.hirsel"), main_diag)
+    assert(string.contains(main_diag, "permission denied"), main_diag)
+    let manifest_diag = discovery_find_diag_for(bad_frames, manifest_uri)
+    assert(string.contains(manifest_diag, "\"code\":\"workspace_partial\""), manifest_diag)
+
+    let notices = discovery_show_messages(bad_frames)
+    assert(list.len(notices) == 1u64)
+    assert(string.contains(notices[0], "secret.hirsel"), notices[0])
+
+    server.feed_message(mut sess, discovery_def_msg(2, main_uri, 1u64, 12u64))
+    server.feed_message(mut sess, discovery_refs_msg(3, main_uri, 1u64, 12u64))
+    server.feed_message(mut sess, discovery_rename_msg(4, main_uri, 1u64, 12u64, "reply"))
+    assert(
+        result.unwrap(server.drain_in_process_with_root(mut sess, root_bad)) == server.RunningStep,
+    )
+    let bad_reqs = server.take_outbox(mut sess)
+    let bad_def = discovery_find_response(bad_reqs, 2)
+    assert(string.contains(bad_def, "\"code\":-32803"), bad_def)
+    assert(string.contains(bad_def, "secret.hirsel"), bad_def)
+    let bad_refs = discovery_find_response(bad_reqs, 3)
+    assert(string.contains(bad_refs, "\"code\":-32803"), bad_refs)
+    let bad_ren = discovery_find_response(bad_reqs, 4)
+    assert(string.contains(bad_ren, "\"code\":-32602"), bad_ren)
+
+    drop(take root_bad)
+    result.unwrap(task.join(take srv_bad))
+
+    // Once secret.hirsel becomes readable and the editor saves, partiality clears and definition resolves.
+    let (root_ok, srv_ok) = mount_fake_tree(tasks, take readable_tree)
+    server.feed_message(mut sess, discovery_did_save_msg(main_uri))
+    server.feed_message(mut sess, discovery_def_msg(5, main_uri, 1u64, 12u64))
+    server.feed_message(mut sess, discovery_refs_msg(6, main_uri, 1u64, 12u64))
+    assert(
+        result.unwrap(server.drain_in_process_with_root(mut sess, root_ok)) == server.RunningStep,
+    )
+    let ok_frames = server.take_outbox(mut sess)
+    assert(!server.discovery_is_partial(sess.st.projects[0].discovery))
+    assert(list.is_empty(discovery_show_messages(ok_frames)))
+    let ok_diag = discovery_find_diag_for(ok_frames, main_uri)
+    assert(!string.contains(ok_diag, "workspace_partial"), ok_diag)
+    assert(string.contains(ok_diag, "\"diagnostics\":[]"), ok_diag)
+    let ok_manifest_diag = discovery_find_diag_for(ok_frames, manifest_uri)
+    assert(string.contains(ok_manifest_diag, "\"diagnostics\":[]"), ok_manifest_diag)
+    let ok_def = discovery_find_response(ok_frames, 5)
+    assert(string.contains(ok_def, "file:///ws/secret.hirsel"), ok_def)
+    let ok_refs = discovery_find_response(ok_frames, 6)
+    assert(string.contains(ok_refs, "file:///ws/secret.hirsel"), ok_refs)
+
+    drop(take root_ok)
+    result.unwrap(task.join(take srv_ok))
+    Ok(())
+}
