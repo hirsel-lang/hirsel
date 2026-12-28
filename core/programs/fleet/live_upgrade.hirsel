@@ -222,17 +222,17 @@ pub fn upgrade_asked(
         return Ok(state)
     }
     let Some(place) = app_place(c, db, ask.group, ask.place)? else {
-        return Ok(UpgradeUnplaced)
+        return unplaced_state(c, db, ask)
     }
     let Some(row) = live_place_row(c, db, place)? else {
-        return Ok(UpgradeUnplaced)
+        return unplaced_state(c, db, ask)
     }
     let known = release_row(c, db, place)?
     if let (
         Some(record),
         Some(ReleaseRow(upgrade: Some(last), ..)),
     ) = (view ask.record, view known) {
-        if last.order.record == record {
+        if last.order.record == record && !retires_again(last) {
             return Ok(upgrade_state(c, place, last))
         }
     }
@@ -241,7 +241,13 @@ pub fn upgrade_asked(
         return Ok(UpgradeRefused("node \(open.order.node) is preparing to take the App"))
     }
     if let Some(ReleaseRow(pending: Some(_), ..)) = view known {
-        return Ok(UpgradeUnplaced)
+        return Ok(
+            if option.is_some(ask.retire) {
+                UpgradeRefused("a host is still being prepared for the App")
+            } else {
+                UpgradeUnplaced
+            },
+        )
     }
     if node == c.me {
         return Ok(UpgradeHere)
@@ -269,7 +275,11 @@ pub fn upgrade_asked(
     }
     let Some(old) = release_row(c, db, place)? else {
         return Ok(UpgradeRefused(
-            "the App's release on node \(node) has no admission record; deploy it there once more",
+            if option.is_some(ask.retire) {
+                "the App's release on node \(node) has no admission record; retire it on that host"
+            } else {
+                "the App's release on node \(node) has no admission record; deploy it there once more"
+            },
         ))
     }
     let mut next = clone(old)
@@ -284,12 +294,52 @@ pub fn upgrade_asked(
             upgrade: true,
             first: false,
             places: None,
+            retire: ask.retire,
         ),
         outcome: None,
     )
     next.upgrade = Some(clone(started))
     commit_release(mut c, mut db, place, next, None)?
     Ok(upgrade_state(c, place, started))
+}
+
+/// A host that restarted before it retired the App did nothing, so the same request goes on.
+fn retires_again(last: HolderUpgrade) -> bool {
+    match view last.outcome {
+        Some(UpgradeStopped(_)) => option.is_some(last.order.retire),
+        None | Some(UpgradeServed(_)) | Some(UpgradeFailed(_)) | Some(UpgradeUndecided(_)) => false,
+    }
+}
+
+/// The answer for an App that no Place runs. It may be retired.
+fn unplaced_state(
+    c: Control,
+    db: store.Db,
+    ask: platform.operator.PlaceUpgrade,
+) -> Result[platform.operator.UpgradeState, MoveError] waits {
+    let reader = store.reader(db) ?=> |_| Storage
+    let snap = store.snapshot(db)
+    let mut ended = store.scan(reader, snap, c.tables.removals, Unbounded, Unbounded)
+        ?=> |_| Storage
+    while let Some((place, removal)) = store.next(reader, mut ended) ?=> |_| Storage {
+        let StateKept = view removal.state else {
+            continue
+        }
+        let Some(row) = store.get(reader, snap, c.tables.places, place) ?=> |_| Storage else {
+            continue
+        }
+        if !names_app(row, ask.group) {
+            continue
+        }
+        let node = row.kernel.incumbent_node
+        if option.is_some(ask.retire) {
+            return Ok(UpgradeRetired(node))
+        }
+        return Ok(UpgradeRefused(
+            "the App was retired on node \(node) and Place \(place) keeps its Store; `hirsel fleet remove --place \(place)` erases it",
+        ))
+    }
+    Ok(UpgradeUnplaced)
 }
 
 fn upgrade_state(c: Control, place: u64, last: HolderUpgrade) -> platform.operator.UpgradeState {
@@ -315,6 +365,7 @@ fn holder_words(state: Option[platform.operator.PrepareState]) -> String {
         Some(PrepareRunning(step, _)) => platform.operator.prepare_step_words(step),
         Some(PrepareReady) | Some(PrepareServing(_)) => "installed",
         Some(PrepareHeld(_)) => "held for a decision",
+        Some(PrepareRetired) => "retired",
         Some(PrepareRefused(why)) => platform.operator.prepare_why_words(why),
     }
 }
@@ -366,6 +417,11 @@ fn upgrade_answered(
             Ok(())
         },
         PrepareReady => Ok(()),
+        PrepareRetired => if option.is_some(order.retire) {
+            app_left(mut c, mut db, order)
+        } else {
+            Ok(())
+        },
         PrepareServing(activation) => {
             end_upgrade(mut c, mut db, order, UpgradeServed(activation))
         },

@@ -20,6 +20,8 @@ type PrepareStage =
     | ReleaseServing(u64)
     // The App has the release and has not opened its Store yet.
     | ReleaseStarting(String)
+    // The App with this incarnation leaves the host.
+    | AppLeaving(String, u64)
     | PrepareStopped(operator.PrepareWhy)
     | PrepareDropped
     // Nobody asked for the Place in time. The same attempt may start again.
@@ -104,6 +106,9 @@ fn prepare_asked(
     mut out: List[launcher.Request],
 ) -> Result[operator.Answer, Refused] waits {
     check_prepare_order(h, order, operator.prepare_message(order), sig)?
+    if let Some(disposal) = order.retire {
+        return retire_ordered(mut h, order, disposal, mut out)
+    }
     note_prepare_heard(mut h, order.place)
     let Some(prior) = preparation_of(h, order.place) else {
         read_record(mut h, fresh_preparation(order), mut out)
@@ -130,6 +135,85 @@ fn prepare_asked(
     stop_preparing(mut h, prior, mut out)
     read_record(mut h, fresh_preparation(order), mut out)
     Ok(prepare_answer(h, order.place))
+}
+
+fn app_incarnation(h: Host, name: String) -> Result[Option[u64], Refused] waits {
+    match group_row(h, name)? {
+        Some(g) => Ok(Some(g.incarnation)),
+        None => Ok(None),
+    }
+}
+
+/// Removes the App that holds the Place here, as an operator of this host would. An order that
+/// comes again finds the App leaving or gone. One from an earlier process of this host removes
+/// nothing.
+fn retire_ordered(
+    mut h: Host,
+    order: operator.PrepareOrder,
+    disposal: operator.Disposal,
+    mut out: List[launcher.Request],
+) -> Result[operator.Answer, Refused] waits {
+    let prior = preparation_of(h, order.place)
+    if let Some(p) = view prior {
+        if order.attempt < p.order.attempt || order == p.order {
+            return Ok(prepare_answer(h, order.place))
+        }
+        stop_preparing(mut h, p, mut out)
+    }
+    let mut next = fresh_preparation(order)
+    next.step = Checking
+    next.stage = match placed_app(h, order.place)? {
+        None => AppLeaving("", 0u64),
+        Some((name, incarnation, retiring)) => {
+            if retiring {
+                AppLeaving(take name, incarnation)
+            } else if order.incarnation != h.node.incarnation {
+                PrepareStopped(Interrupted("the host restarted before it retired the App"))
+            } else {
+                match remove_turn(
+                    mut h,
+                    name,
+                    disposition_of(disposal),
+                    (),
+                    fn(mut _tx, _e) -> Result[(), store.Error] {
+                        Ok(())
+                    },
+                ) {
+                    Ok(take requests) => {
+                        for request in requests {
+                            list.push(mut out, clone(request))
+                        }
+                        AppLeaving(take name, incarnation)
+                    },
+                    Error(e) => PrepareStopped(host_refused(refused_text(e))),
+                }
+            }
+        },
+    }
+    map.insert(mut h.preparations, order.place, take next)
+    Ok(prepare_answer(h, order.place))
+}
+
+/// The App that holds the Place on this host, and whether it is already leaving.
+fn placed_app(h: Host, place: u64) -> Result[Option[(String, u64, bool)], Refused] waits {
+    let reader = st(store.reader(h.db))?
+    let snap = store.snapshot(h.db)
+    let mut rows = st(store.find(
+        reader,
+        snap,
+        h.t.assignment_places,
+        Included(place),
+        Included(place),
+    ))?
+    let Some((name, a)) = st(store.next(reader, mut rows))? else {
+        return Ok(None)
+    }
+    match st(store.get(reader, snap, h.t.groups, name))? {
+        Some(g) if g.incarnation == a.group_incarnation => {
+            Ok(Some((clone(name), g.incarnation, option.is_some(g.retiring))))
+        },
+        None | Some(_) => Ok(None),
+    }
 }
 
 fn prepare_status(mut h: Host, place: u64) -> operator.Answer waits {
@@ -196,6 +280,11 @@ fn prepare_answer(h: Host, place: u64) -> operator.Answer waits {
         },
         ReleaseServing(activation) => PrepareServing(activation),
         ReleaseStarting(name) => starting_state(h, p, name),
+        AppLeaving(name, incarnation) => match app_incarnation(h, name) {
+            Ok(Some(at)) if at == incarnation => PrepareRunning(p.step, p.count),
+            Ok(None | Some(_)) => PrepareRetired,
+            Error(_) => PrepareRunning(p.step, p.count),
+        },
         PrepareStopped(why) => PrepareRefused(clone(why)),
         PrepareDropped | PrepareExpired => return PrepareAnswer(None),
     }
@@ -274,6 +363,7 @@ fn prepare_runs(h: Host, p: Preparation) -> bool waits {
         ReleasePrepared(_)
             | ReleaseServing(_)
             | ReleaseStarting(_)
+            | AppLeaving(..)
             | PrepareStopped(_)
             | PrepareDropped
             | PrepareExpired => false,
@@ -380,6 +470,7 @@ fn stop_preparing(mut h: Host, p: Preparation, mut out: List[launcher.Request]) 
         ReleasePrepared(_)
             | ReleaseServing(_)
             | ReleaseStarting(_)
+            | AppLeaving(..)
             | PrepareStopped(_)
             | PrepareDropped
             | PrepareExpired => (),
@@ -1132,6 +1223,7 @@ fn resume_preparing(mut h: Host, interrupted: List[Bytes]) waits {
             ReleasePrepared(_)
                 | ReleaseServing(_)
                 | ReleaseStarting(_)
+                | AppLeaving(..)
                 | PrepareStopped(_)
                 | PrepareDropped
                 | PrepareExpired => false,

@@ -2358,6 +2358,7 @@ fn edge_order(r: Rig, raw: Bytes, attempt: u64) -> operator.PrepareOrder {
         upgrade: false,
         first: false,
         places: None,
+        retire: None,
     )
 }
 
@@ -2431,7 +2432,11 @@ fn running_step(
     expect(found.order.attempt == attempt, "the answer names another attempt")
     match found.state {
         PrepareRunning(step, count) => Some((step, count)),
-        PrepareReady | PrepareServing(_) | PrepareRefused(_) | PrepareHeld(_) => None,
+        PrepareReady
+            | PrepareServing(_)
+            | PrepareRefused(_)
+            | PrepareHeld(_)
+            | PrepareRetired => None,
     }
 }
 
@@ -2439,7 +2444,11 @@ fn refused_for(report: Option[operator.PrepareReport]) -> Option[operator.Prepar
     let found = report?
     match found.state {
         PrepareRefused(why) => Some(clone(why)),
-        PrepareRunning(..) | PrepareReady | PrepareServing(_) | PrepareHeld(_) => None,
+        PrepareRunning(..)
+            | PrepareReady
+            | PrepareServing(_)
+            | PrepareHeld(_)
+            | PrepareRetired => None,
     }
 }
 
@@ -3125,7 +3134,11 @@ fn held_for(report: Option[operator.PrepareReport]) -> Option[operator.Preview] 
     let found = report?
     match found.state {
         PrepareHeld(raw) => operator.read_preview(raw),
-        PrepareRunning(..) | PrepareReady | PrepareServing(_) | PrepareRefused(_) => None,
+        PrepareRunning(..)
+            | PrepareReady
+            | PrepareServing(_)
+            | PrepareRefused(_)
+            | PrepareRetired => None,
     }
 }
 
@@ -3232,7 +3245,8 @@ fn serving_since(report: Option[operator.PrepareReport], attempt: u64) -> Option
             | PrepareRunning(..)
             | PrepareReady
             | PrepareRefused(_)
-            | PrepareHeld(_) => None,
+            | PrepareHeld(_)
+            | PrepareRetired => None,
     }
 }
 
@@ -3450,6 +3464,7 @@ fn record_for_holder(
         group: clone(name),
         place: Some(99u64),
         record: inline_hash(digest),
+        retire: None,
     )
     expect(controller_ask(calls, d) == Some(take wanted), "the holder did not get the release")
     (digest, record)
@@ -3490,7 +3505,7 @@ fn placed_elsewhere(mut r: Rig, calls: Receiver[PlacementCall], d: Bytes) -> Byt
 }
 
 fn first_ask(digest: Bytes) -> operator.PlaceUpgrade {
-    operator.PlaceUpgrade(group: "g", place: Some(99u64), record: inline_hash(digest))
+    operator.PlaceUpgrade(group: "g", place: Some(99u64), record: inline_hash(digest), retire: None)
 }
 
 @test
@@ -3584,6 +3599,7 @@ fn a_deploy_of_an_app_on_another_host_ends_once_with_its_answer(
             group: "g",
             place: Some(99u64),
             record: inline_hash(digest),
+            retire: None,
         )
         // The controller's answer is lost, then this host restarts.
         controller_says(mut r, d, None)
@@ -4261,4 +4277,131 @@ fn an_app_with_places_updates_its_class_template_on_another_host(
     )
     unplug(mut r)
     Ok(())
+}
+
+fn retiring_order(r: Rig, attempt: u64) -> operator.PrepareOrder {
+    let mut order = upgrade_order(r, b"the operator's request", attempt)
+    order.retire = Some(KeepDisposal)
+    order
+}
+
+fn retired_for(report: Option[operator.PrepareReport], attempt: u64) -> bool {
+    match report {
+        Some(found) => found.state == PrepareRetired && found.order.attempt == attempt,
+        None => false,
+    }
+}
+
+@test
+fn a_holder_retires_its_app_once(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    let (take home, record) = home_release(c, rnd)
+    let first = signed_record(home, record)
+    for restarts in [false, true] {
+        let mut r = holding_host(c, rnd, first)
+        let app = last(r, "edge")
+        let order = retiring_order(r, 2u64)
+        let mut attempt = 2u64
+        if restarts {
+            r = restarted_host(take r)
+            let _ = ask_prepare(mut r, rnd, order)
+            let Some(Interrupted(_)) = refused_for(edge_report(mut r)) else {
+                fail("a restarted host did not say that it retired nothing")
+            }
+            expect(
+                has_group(r, "edge") && option.is_none(group_row_retiring(r)),
+                "an order to an earlier process of the host retired the App",
+            )
+            attempt = 3u64
+        }
+        let now = retiring_order(r, attempt)
+        let _ = ask_prepare(mut r, rnd, now)
+        expect(
+            option.is_some(running_step(edge_report(mut r), attempt)),
+            "the App counts as retired while it still runs",
+        )
+        let _ = ask_prepare(mut r, rnd, now)
+        finish(mut r, app, Code(0i32), None)
+        expect(
+            !has_group(r, "edge") && retired_for(edge_report(mut r), attempt),
+            "the host does not say that its App is gone",
+        )
+        // The answer is lost and the host restarts. The same order finds the App gone.
+        r = restarted_host(take r)
+        let _ = ask_prepare(mut r, rnd, now)
+        expect(retired_for(edge_report(mut r), attempt), "a restarted host forgot the retirement")
+        unplug(mut r)
+    }
+    Ok(())
+}
+
+fn group_row_retiring(r: Rig) -> Option[Disposition] waits {
+    option.unwrap(must(group_row(r.h, "edge"), "the App")).retiring
+}
+
+fn retires(name: String, request: Bytes, disposal: operator.Disposal) -> operator.PlaceUpgrade {
+    operator.PlaceUpgrade(
+        group: string.from(name),
+        place: None,
+        record: inline_hash(digest_of(request)),
+        retire: Some(disposal),
+    )
+}
+
+@test
+fn a_retirement_waits_for_the_host_that_runs_the_app(c: Clock, rnd: Random) waits {
+    for fault in 0u64 .. 3u64 {
+        let mut r = record_rig(c, rnd)
+        must(enroll(mut r.h, 8u64, join_seed()), "enroll the Catalog host")
+        let mut calls = watch_controller(mut r)
+        let first = request_id(1u64)
+        let _ = placed_elsewhere(mut r, calls, first)
+        controller_says(mut r, first, Some(UpgradeServing(node: 7u64, activation: 1u64)))
+        let subject = must(subject_of(r.h, "g"), "the App's subject")
+        let d = request_id(700u64)
+        send(mut r, 700u64, RetireAsk(clone(d), clone(subject), DeleteDisposal))
+        let _ = decide_on(mut r, d, launcher.no_grants(), Approve(runner.fate.none()))
+        let wanted = retires("g", d, DeleteDisposal)
+        expect(
+            controller_ask(calls, d) == Some(clone(wanted)),
+            "the App's host was not asked to retire it",
+        )
+        controller_says(mut r, d, None)
+        if fault == 1u64 {
+            r = restarted_host(take r)
+            calls = watch_controller(mut r)
+        }
+        let passing: List[
+            Option[operator.UpgradeState],
+        ] = [None, Some(UpgradeInterrupted("the host restarted"))]
+        for state in passing {
+            let later = r.now.mono_ns + SECOND_NS
+            at_mono(mut r, later)
+            expect(controller_ask(calls, d) == Some(clone(wanted)), "the retirement was forgotten")
+            controller_says(mut r, d, state)
+        }
+        let Some(RetiringPhase) = status_of(mut r, d) else {
+            fail("the retirement ended before the App's host answered")
+        }
+        expect(has_group(r, "g"), "this host dropped an App that another one still runs")
+        if fault == 2u64 {
+            controller_says(mut r, d, Some(UpgradeRefused("node 7 is not reachable")))
+            let Some(FailedPhase(_, why, _)) = status_of(mut r, d) else {
+                fail("a refused retirement did not fail")
+            }
+            expect(
+                why == "node 7 is not reachable" && has_group(r, "g"),
+                "a refused retirement dropped the App or hid the reason",
+            )
+        } else {
+            controller_says(mut r, d, Some(UpgradeRetired(node: 7u64)))
+            let Some(RetiredPhase) = status_of(mut r, d) else {
+                fail("the retirement did not end with its host's answer")
+            }
+            expect(!has_group(r, "g"), "a retired App is still listed here")
+        }
+        let end = r.now.mono_ns + SECOND_NS
+        at_mono(mut r, end)
+        expect(option.is_none(controller_ask(calls, d)), "an ended retirement was asked again")
+        unplug(mut r)
+    }
 }

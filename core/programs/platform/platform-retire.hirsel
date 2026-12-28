@@ -153,6 +153,19 @@ fn approve_retirement(
     }
     let mut row: RequestRow = clone(proposal)
     row.status = Done(RetiringPhase)
+    if let Ok(Some(g)) = group_row(h, subject.name) {
+        if may_run_elsewhere(h, subject.name, g)
+            || option.is_some(held_elsewhere(h, subject.name)) {
+            match keep_retirement(mut h, d, row, subject.assembly) {
+                Ok(()) => {
+                    wait_remote(mut h, d, subject.name, 0u64)
+                    ask_remote(mut h)
+                },
+                Error(e) => fail_request(mut h, d, class_of(e), refused_text(e)),
+            }
+            return
+        }
+    }
     let env = (store.copy_env(h.t), store.copy_env(d), take row)
     let sent = remove_turn(
         mut h,
@@ -171,6 +184,129 @@ fn approve_retirement(
         },
         Error(e) => fail_request(mut h, d, class_of(e), refused_text(e)),
     }
+}
+
+/// What an approved retirement of an App that another host may run does with its Store.
+fn retirement_of(h: Host, request: Bytes) -> Option[operator.Disposal] waits {
+    let Ok(Some(row)) = request_row(h, request) else {
+        return None
+    }
+    if let Some(RetireAsk(_, _, disposal)) = operator.decode_ask(row.begin) {
+        Some(disposal)
+    } else {
+        None
+    }
+}
+
+/// Keeps an approved retirement until the App's host has removed it. A restarted Catalog asks for
+/// the same one.
+fn keep_retirement(
+    mut h: Host,
+    request: Bytes,
+    row: RequestRow,
+    assembly: Bytes,
+) -> Result[(), Refused] waits {
+    let waiting = RemoteRelease(
+        place: 0u64,
+        node: 0u64,
+        assembly: clone(assembly),
+        report: operator.no_report(),
+    )
+    let made = {
+        let t = view h.t
+        store.run(
+            mut h.db,
+            None,
+            (store.copy_env(t), store.copy_env(request), store.copy_env(row), take waiting),
+            fn(mut tx, env) -> Result[(), Refused] {
+                st(store.put(mut tx, env.0.requests, env.1, env.2))?
+                st(store.put(mut tx, env.0.remote_releases, env.1, env.3))
+            },
+        )
+    }
+    decided(mut h, take made)
+}
+
+/// Takes the controller's answer for a retirement, and says whether that ended it. This host drops
+/// its own rows of the App only after the App is gone from the host that ran it.
+fn retire_told(
+    mut h: Host,
+    name: String,
+    request: Bytes,
+    disposal: operator.Disposal,
+    told: Option[operator.UpgradeState],
+    mut out: List[launcher.Request],
+) -> bool waits {
+    let refused: (operator.Class, String) = match told {
+        // An interrupted holder removed nothing, and the next question orders it again.
+        None | Some(UpgradeRunning(..) | UpgradeInterrupted(_)) => return false,
+        Some(UpgradeRetired(..) | UpgradeUnplaced | UpgradeHere) => {
+            match retire_rows_here(mut h, name, request, disposal, mut out) {
+                Ok(()) => return true,
+                Error(e) => (class_of(e), refused_text(e)),
+            }
+        },
+        Some(UpgradeRefused(why)) => (ConflictClass, clone(why)),
+        Some(UpgradeElsewhere(..) | UpgradeServing(..) | UpgradeHeld(..)) => {
+            (ProtocolClass, "the Fleet controller answered another question")
+        },
+    }
+    let made = {
+        let t = view h.t
+        store.run(
+            mut h.db,
+            None,
+            (
+                store.copy_env(t),
+                store.copy_env(name),
+                store.copy_env(request),
+                store.copy_env(refused),
+            ),
+            fn(mut tx, env) -> Result[(), Refused] {
+                let _ = st(store.delete(mut tx, env.0.remote_releases, env.2))?
+                let failed: operator.Phase = FailedPhase(
+                    env.3.0,
+                    clone(env.3.1),
+                    operator.no_report(),
+                )
+                finish_request(mut tx, env.0, env.1, env.2, failed)
+            },
+        )
+    }
+    result.is_ok(decided(mut h, take made))
+}
+
+fn retire_rows_here(
+    mut h: Host,
+    name: String,
+    request: Bytes,
+    disposal: operator.Disposal,
+    mut out: List[launcher.Request],
+) -> Result[(), Refused] waits {
+    let row = request_row(h, request)? ?=> |_| Unknown
+    let known = app_incarnation(h, name)? == Some(row.group.incarnation)
+    let forget = fn(mut tx: store.Tx, env: (Tables, Bytes)) -> Result[(), store.Error] {
+        let _ = store.delete(mut tx, env.0.remote_releases, env.1)?
+        Ok(())
+    }
+    let env = (store.copy_env(h.t), store.copy_env(request))
+    if !known {
+        let made = store.run(
+            mut h.db,
+            None,
+            env,
+            fn(mut tx, e) -> Result[(), Refused] {
+                let _ = st(store.delete(mut tx, e.0.remote_releases, e.1))?
+                Ok(())
+            },
+        )
+        return decided(mut h, take made)
+    }
+    let requests = remove_turn(mut h, name, disposition_of(disposal), env, forget)?
+    for next in requests {
+        list.push(mut out, clone(next))
+    }
+    Ok(())
 }
 
 fn finish_retire(

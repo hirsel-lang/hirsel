@@ -683,14 +683,26 @@ deploy. A release of an App that this host serves asks nobody.
   result, as members on one host do: a refused member does not change the others. A member that
   waits for an App on another host goes on when that App serves the selected activation or is
   parked at it, and otherwise says which host it waits for and why.
+- **Retiring.** `hirsel host retire` of an App on another host is approved here and carried out
+  there. The Catalog asks with `retire` set and the digest of its request as the record. The
+  controller orders the holder, which stops the App and removes it as its own operator would,
+  and answers `PrepareRetired` once the App is gone. The controller then ends the Place but keeps
+  its Store (`StateKept`), so that no drain or move starts the App again, and answers
+  `UpgradeRetired(node)`. Only then does this host drop its own copy and end the request. A
+  holder that restarted before the order removes nothing, and the controller orders it again. A
+  refusal, also from a holder that does not answer, ends the request and leaves the App. Until
+  `hirsel fleet remove --place P` erases the kept Store, a deploy under the App's name is refused
+  with that command.
 
 Laws `fleet_upgrade_ends_once_with_what_the_holder_reports`,
 `a_holder_installs_an_ordered_release_over_its_app`,
 `the_catalog_answers_for_an_app_as_the_host_that_runs_it`,
 `the_controller_tells_the_state_of_an_app_only_from_the_host_that_runs_it`,
 `a_holder_waits_for_the_decision_that_its_release_needs`,
-`a_deploy_of_an_app_on_another_host_ends_once_with_its_answer` and
-`a_first_deploy_to_another_host_ends_once_with_its_answer`.
+`a_deploy_of_an_app_on_another_host_ends_once_with_its_answer`,
+`a_first_deploy_to_another_host_ends_once_with_its_answer`,
+`fleet_retired_app_keeps_its_store_and_is_not_placed_again`,
+`a_holder_retires_its_app_once` and `a_retirement_waits_for_the_host_that_runs_the_app`.
 
 ### The three stale-open races
 

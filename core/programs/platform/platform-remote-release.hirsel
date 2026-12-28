@@ -178,7 +178,12 @@ fn find_holder(
     now: Now,
     mut out: List[launcher.Request],
 ) waits {
-    let ask = operator.PlaceUpgrade(group: string.from(name), place: None, record: None)
+    let ask = operator.PlaceUpgrade(
+        group: string.from(name),
+        place: None,
+        record: None,
+        retire: None,
+    )
     if !ask_controller(h, request, ask) {
         list.push(mut out, Release(a))
         fail_request(mut h, request, BusyClass, "the Fleet controller queue is unavailable")
@@ -224,7 +229,7 @@ fn holder_told(
     }
     let name = string.from(row.group.name)
     if map.contains(h.remote_waits, request) {
-        remote_told(mut h, name, request, told)
+        remote_told(mut h, name, request, told, mut out)
         return
     }
     let mut v = vol_read(h, name)
@@ -262,7 +267,13 @@ fn holder_told(
                 Error(e) => (class_of(e), refused_text(e)),
             }
         },
-        Some(UpgradeRunning(..) | UpgradeServing(..) | UpgradeInterrupted(_) | UpgradeHeld(..)) => {
+        Some(
+            UpgradeRunning(..)
+                | UpgradeServing(..)
+                | UpgradeInterrupted(_)
+                | UpgradeHeld(..)
+                | UpgradeRetired(..),
+        ) => {
             (ProtocolClass, "the Fleet controller answered another question")
         },
     }
@@ -414,17 +425,27 @@ fn ask_remote(mut h: Host) waits {
         }
     }
     for (request, wait) in due {
-        let record = match request_row(h, request) {
-            Ok(Some(RequestRow(admission: Some(head), ..))) => inline_hash(head.digest),
-            Ok(None | Some(..)) | Error(_) => None,
+        let retire = retirement_of(h, request)
+        let record = if option.is_some(retire) {
+            inline_hash(digest_of(request))
+        } else {
+            match request_row(h, request) {
+                Ok(Some(RequestRow(admission: Some(head), ..))) => inline_hash(head.digest),
+                Ok(None | Some(..)) | Error(_) => None,
+            }
         }
         let mut next = clone(wait)
         next.next_ns = int.saturating_add(now_ns, REMOTE_ASK_NS)
         if !next.asked && option.is_some(record) {
             let ask = operator.PlaceUpgrade(
                 group: string.from(next.group),
-                place: Some(next.place),
+                place: if next.place == 0u64 {
+                    None
+                } else {
+                    Some(next.place)
+                },
                 record,
+                retire,
             )
             next.asked = ask_controller(h, request, ask)
         }
@@ -470,12 +491,19 @@ fn remote_told(
     name: String,
     request: Bytes,
     told: Option[operator.UpgradeState],
+    mut out: List[launcher.Request],
 ) waits {
     let Some(take held) = map.remove(mut h.remote_waits, request) else {
         return
     }
     let mut wait = take held
     wait.asked = false
+    if let Some(disposal) = retirement_of(h, request) {
+        if !retire_told(mut h, name, request, disposal, told, mut out) {
+            map.insert(mut h.remote_waits, clone(request), take wait)
+        }
+        return
+    }
     let ended: Option[RemoteEnd] = match told {
         None | Some(UpgradeRunning(..)) => None,
         Some(UpgradeServing(activation, ..)) => Some(RemoteServes(activation)),
@@ -491,6 +519,7 @@ fn remote_told(
         Some(UpgradeUnplaced | UpgradeHere | UpgradeElsewhere(..)) => {
             Some(RemoteFails("the App moved before its host took the release; deploy it again"))
         },
+        Some(UpgradeRetired(node)) => Some(RemoteFails("the App was retired on node \(node)")),
     }
     if let Some(end) = ended {
         if let Ok(()) = settle_remote(mut h, name, request, end) {

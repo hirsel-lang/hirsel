@@ -1003,6 +1003,8 @@ pub type RemovalPhase: key + codec + send =
     | Erasing
     | Retained(until_ms: u64)
     | Removed
+    // The App is retired. The Place keeps its Store until an operator removes it.
+    | Kept
 
 pub type ReceiptDigest: codec + key + send {
     digest: u64,
@@ -1022,6 +1024,7 @@ pub type RemovalState: codec + send =
     | StateRetained(Option[store.horizon.SignedRetirement], RetainedDetail)
     | StateFinishing(Option[store.horizon.SignedRetirement], RetainedDetail)
     | StateRemoved(Option[store.horizon.SignedRetirement], Option[RetainedDetail])
+    | StateKept
 
 pub type Removal: codec + send {
     generation: u64,
@@ -1035,6 +1038,7 @@ pub fn removal_phase(row: Removal) -> RemovalPhase {
         StateErasing(..) => Erasing,
         StateRetained(_, detail) | StateFinishing(_, detail) => Retained(until_ms: detail.until_ms),
         StateRemoved(..) => Removed,
+        StateKept => Kept,
     }
 }
 
@@ -1042,7 +1046,7 @@ pub fn removal_retained(row: Removal) -> Option[RetainedDetail] {
     match view row.state {
         StateRetained(_, detail) | StateFinishing(_, detail) => Some(clone(detail)),
         StateRemoved(_, retained) => clone(retained),
-        StateReadyToErase | StateErasing(..) => None,
+        StateReadyToErase | StateErasing(..) | StateKept => None,
     }
 }
 
@@ -1079,19 +1083,23 @@ pub fn record_removal(
         return Ok(HistoryUnavailable)
     }
     let reader = store.reader(db) ?=> |_| Storage
+    let mut highest = 0u64
     if let Some(record) = store.get(reader, snap, control.removals, place) ?=> |_| Storage {
-        let has_window = match removal_retained(record) {
-            Some(pin) => pin.until_ms > pin.retired_at_ms,
-            None => false,
+        if let StateKept = view record.state {
+            highest = record.generation
+        } else {
+            let has_window = match removal_retained(record) {
+                Some(pin) => pin.until_ms > pin.retired_at_ms,
+                None => false,
+            }
+            return Ok(RemovalRecorded(record.generation, removal_phase(record), has_window))
         }
-        return Ok(RemovalRecorded(record.generation, removal_phase(record), has_window))
     }
     let active = store.get(reader, snap, control.places, place) ?=> |_| Storage
     let order = store.get(reader, snap, orders.orders, place) ?=> |_| Storage
     let reservation = store.get(reader, snap, control.fork_holds, place) ?=> |_| Storage
-    let mut highest = match reservation {
-        Some(q) => q.reservation.generation,
-        None => 0u64
+    if let Some(q) = reservation {
+        highest = std.order.max(highest, q.reservation.generation)
     }
     if let Some(row) = active {
         highest = std.order.max(highest, row.kernel.desired_generation)
@@ -1169,6 +1177,49 @@ pub fn record_removal(
         map.insert(mut c.erases, place, generation)
     }
     Ok(RemovalRecorded(generation, phase, false))
+}
+
+/// Ends the Place of an App that its host retired. Nothing places or moves it again. The Store
+/// stays, and an operator's removal of the Place still erases it.
+fn app_left(
+    mut c: Control,
+    mut db: store.Db,
+    order: platform.operator.PrepareOrder,
+) -> Result[(), MoveError] waits {
+    let place = order.place
+    let Some(old) = release_row(c, db, place)? else {
+        return Ok(())
+    }
+    if open_upgrade(old) != Some(clone(order)) {
+        return Ok(())
+    }
+    let Some(row) = live_place_row(c, db, place)? else {
+        return Ok(())
+    }
+    let record = Removal(
+        generation: row.kernel.desired_generation,
+        state: StateKept,
+        pool: clone(row.pool),
+    )
+    let env = (store.copy_env(c.tables), place, take record)
+    let (
+        ticket,
+        _,
+    ) = commit_place(
+        mut c,
+        mut db,
+        place,
+        Ended,
+        env,
+        fn(mut tx, e) -> Result[(), store.Error] {
+            store.put(mut tx, e.0.removals, e.1, clone(e.2))?
+            end_release(mut tx, e.0, e.1)
+        },
+    )?
+    let _ = store.durable(mut db, ticket) ?=> |_| Storage
+    release_ended(mut c, place)
+    let _ = map.remove(mut c.places, place)
+    Ok(())
 }
 
 fn send_floors(
@@ -1975,7 +2026,8 @@ fn settle_erased(
                 },
                 live.StateReadyToErase
                     | live.StateRetained(..)
-                    | live.StateRemoved(..) => return Ok(false),
+                    | live.StateRemoved(..)
+                    | live.StateKept => return Ok(false),
             }
             store.put(
                 mut tx,
@@ -2654,7 +2706,10 @@ fn resume_erase_order(
     let finishing = match view removal.state {
         StateErasing(..) => false,
         StateFinishing(..) => true,
-        live.StateReadyToErase | live.StateRetained(..) | live.StateRemoved(..) => return Ok(None),
+        live.StateReadyToErase
+            | live.StateRetained(..)
+            | live.StateRemoved(..)
+            | live.StateKept => return Ok(None),
     }
     if finishing && claim.step != FinishErase {
         return Ok(None)
@@ -2815,7 +2870,7 @@ fn erase_pass(
                 | StateFinishing(
                     ..,
                 ) => resume_erase_order(mut c, d, mut db, hub, place, removal, now_ms)?,
-            StateRetained(..) | StateRemoved(..) => None,
+            StateRetained(..) | StateRemoved(..) | StateKept => None,
         }
         if let Some(take dispatch) = take work {
             let EraseDelivery(
