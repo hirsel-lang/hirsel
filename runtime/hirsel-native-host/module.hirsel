@@ -176,17 +176,50 @@ fn module_key(buf: u64, raw: u64, key: u64) noalloc {
 }
 
 @private_kernel
+fn module_text_alignment() -> u64 noalloc {
+    if native_target() == 0 {
+        4096
+    } else if native_target() == 1 {
+        65536
+    } else {
+        16384
+    }
+}
+
+@private_kernel
+fn module_text_padded(n: u64) -> u64 noalloc {
+    let align = module_text_alignment()
+    (n + align - 1) & (0 - align)
+}
+
+@private_kernel
+fn module_trap_byte(at: u64) -> u64 noalloc {
+    if native_target() == 0 {
+        0xcc
+    } else if (at & 3) < 2 {
+        0
+    } else if (at & 3) == 2 {
+        0x20
+    } else {
+        0xd4
+    }
+}
+
+@private_kernel
 fn packed_parts(raw: u64, sizes: u64, front: u64) -> bool noalloc {
     let h = rt.borrow(ModuleFront, raw)
     let nt = rt.u64(h.text)
     let nd = rt.u64(h.data)
+    let text_padded = module_text_padded(nt)
     let text = (nt + 65535) >> 16
     let data = (nd + 65535) >> 16
-    let mut valid = nt != 0 && nd >= bytes[AddressTable] && front == bytes[ModuleFront] + bytes[ModuleBand] * text + bytes[ModuleCount] * data
+    let mut valid = nt != 0 && text_padded >= nt && text_padded - nt < module_text_alignment()
+        && nd >= bytes[AddressTable]
+        && front == bytes[ModuleFront] + bytes[ModuleBand] * text + bytes[ModuleCount] * data
     if valid {
         rt.zero(sizes, bytes[ModuleParts])
         let parts = rt.borrow_mut(ModuleParts, sizes)
-        parts.text = nt
+        parts.text = text_padded
         parts.data = nd
         parts.imports = rt.u64(h.imports.capacity) * 4
         parts.entries = rt.u64(h.entries.capacity) * 80
@@ -215,12 +248,32 @@ fn packed_parts(raw: u64, sizes: u64, front: u64) -> bool noalloc {
 }
 
 @private_kernel
+fn check_packed_text(t: u64, nt: u64, d: u64, nd: u64, tf: u64, df: u64) -> bool noalloc {
+    let mut ok = tf == df || (df >= tf && ((df - tf) & 15) == 0 && d >= t)
+    if ok && tf != df {
+        let check = pages(nt)
+        ok = check != 0
+        if ok {
+            rt.copy(check, t, nt)
+            ok = fix_sections(check, nt, check + d - t, nd, tf, df, df)
+            let mut i = 0
+            while ok && i < nt {
+                ok = rt.load8(check + i) == rt.load8(t + i)
+                i = i + 1
+            }
+            unmap(check, nt)
+        }
+    }
+    ok
+}
+
+@private_kernel
 fn verify_module(source: u64, raw: u64, n: u64, digest: u64, key: u64, parts: u64, sizes: u64) -> bool noalloc {
     let mut valid = n >= bytes[ModuleFront]
     if valid {
         rt.copy(raw, source, bytes[ModuleFront])
         let h = rt.borrow(ModuleFront, raw)
-        valid = h.magic == 0x0300444f4d524948 && rt.u64(h.target) == native_target()
+        valid = h.magic == 0x0400444f4d524948 && rt.u64(h.target) == native_target()
             && (rt.u64(h.flags) == 256 || rt.u64(h.flags) == 257)
             && h.policy == 0
             && code_matches(raw + rt.offset_of(ModuleFront, abi0), rt.global(module_abi), 32)
@@ -231,9 +284,16 @@ fn verify_module(source: u64, raw: u64, n: u64, digest: u64, key: u64, parts: u6
         let front = rt.offset_of(ModuleFront, text) + rt.u64(h.geometry_len)
         let blocks = rt.u64(h.blocks)
         let mut at = front + blocks * 32
-        valid = front >= bytes[ModuleFront] && at < n && blocks != 0
+        let text_start = module_text_padded(at)
+        valid = front >= bytes[ModuleFront] && text_start < n && blocks != 0
         if valid {
-            rt.copy(raw + bytes[ModuleFront], source + bytes[ModuleFront], at - bytes[ModuleFront])
+            let mut gap = at
+            while valid && gap < text_start {
+                valid = rt.load8(source + gap) == 0
+                gap = gap + 1
+            }
+            rt.copy(raw + bytes[ModuleFront], source + bytes[ModuleFront], text_start - bytes[ModuleFront])
+            at = text_start
             valid = packed_parts(raw, sizes, front)
         }
         let buf = rt.stack_alloc(bytes[ModuleHash], 8)
@@ -245,12 +305,20 @@ fn verify_module(source: u64, raw: u64, n: u64, digest: u64, key: u64, parts: u6
             let mut id = 0
             // Part numbers index the parallel address and size tables in wire order.
             while valid && id < bytes[ModuleParts] / bytes[u64] {
-                if id <= 2 { dest = align_page(dest, 1) }
+                if id >= 2 { dest = (dest + 7) & 0xfffffffffffffff8 }
                 rt.store64(parts + id * bytes[u64], dest)
                 let size = rt.load64(sizes + id * bytes[u64]) * (if id == 6 { 12 } else { 1 })
                 let mut left = (size + 7) & 0xfffffffffffffff8
                 valid = left <= n - at
                 if valid { rt.copy(dest, source + at, left) }
+                if id == 0 {
+                    let text_len = rt.load32(raw + 136)
+                    let mut pad = text_len
+                    while valid && pad < size {
+                        valid = rt.load8(dest + pad) == module_trap_byte(pad)
+                        pad = pad + 1
+                    }
+                }
                 let mut pad = size
                 while valid && pad < left {
                     valid = rt.load8(dest + pad) == 0
