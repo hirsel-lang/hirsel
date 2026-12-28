@@ -1,0 +1,278 @@
+fn initial(id: u64) -> Inline[u64, 8] {
+    let mut state: Inline[u64, 8] = [0; 8]
+    for i in 0u64 .. 8 {
+        state[i] = id * 257 + i * 17
+    }
+    state
+}
+
+fn reply(mut state: Inline[u64, 8], challenge: u64) -> u64 {
+    let k = challenge % 8
+    state[k] += challenge
+    state[k]
+}
+
+fn signal(mut control: ReadHalf) waits {
+    let mut b: Bytes = list.with_capacity(1)
+    if result.unwrap(host.recv_bounded(mut control, mut b, 1, Never)) != 1 {
+        fail("load stopped")
+    }
+}
+
+fn ready(out: Stdout, mut control: ReadHalf) waits {
+    result.unwrap(stdout.write(out, "idle\n"))
+    signal(mut control)
+}
+
+type Work: send {
+    id: u64,
+    value: u64,
+}
+
+fn waiter(id: u64, depth: u64, rx: Receiver[Work], tx: Sender[Work]) -> u64 waits {
+    if depth > 0 {
+        return depth + waiter(id, depth - 1, rx, tx)
+    }
+    let mut state = initial(id)
+    result.unwrap(channel.send(tx, Work(id, value: 0)))
+    while let Ok(take ask) = channel.receive(rx) {
+        result.unwrap(channel.send(tx, Work(id, value: reply(mut state, ask.value))))
+    }
+    0
+}
+
+fn one(id: u64, take rx: Receiver[Work], take tx: Sender[Work]) -> u64 waits {
+    waiter(
+        id,
+        if id == 0 {
+            64
+        } else {
+            0
+        },
+        rx,
+        tx,
+    )
+}
+
+fn many(n: u64, take rx: Receiver[Work], take tx: Sender[Work]) -> u64 waits {
+    let mut states: List[Inline[u64, 8]] = list.with_capacity(n)
+    for id in 0u64 .. n {
+        list.push(mut states, initial(id))
+    }
+    result.unwrap(channel.send(tx, Work(id: 0, value: 0)))
+    while let Ok(take ask) = channel.receive(rx) {
+        let v = reply(mut states[ask.id], ask.value)
+        result.unwrap(channel.send(tx, Work(id: ask.id, value: v)))
+    }
+    0
+}
+
+fn channels(t: Tasks, c: Clock, out: Stdout, mut control: ReadHalf, n: u64, a: bool) waits {
+    let batch = n / 100
+    let count = if a {
+        n
+    } else {
+        1u64
+    }
+    let mut jobs: List[Task[u64]] = list.with_capacity(count)
+    let mut mail: List[Sender[Work]] = list.with_capacity(count)
+    let (tx, answers): (Sender[Work], Receiver[Work]) = channel.new(batch)
+    for id in 0u64 .. count {
+        let (send, receive): (Sender[Work], Receiver[Work]) = channel.new(
+            if a {
+                1
+            } else {
+                batch
+            },
+        )
+        let back = channel.sender(tx)
+        let h = if a {
+            task.spawn(t, bytes 4096, id, take receive, take back, one)
+        } else {
+            task.spawn(t, bytes 16777216, n, take receive, take back, many)
+        }
+        list.push(mut mail, take send)
+        list.push(mut jobs, take h)
+    }
+    drop(take tx)
+    for _ in 0u64 .. count {
+        let _ = result.unwrap(channel.receive(answers))
+    }
+    ready(out, mut control)
+    let mut times: List[u64] = list.with_capacity(2 * n)
+    let mut sent: List[u64] = list.with_capacity(batch)
+    let mut sum = 0u64
+    let start = host.mono_ns(c)
+    for round in 0u64 .. 200 {
+        let base = round % 100 * batch
+        list.clear(mut sent)
+        for i in 0u64 .. batch {
+            let id = base + i
+            let ask = Work(id, value: id % 251 + 1)
+            list.push(mut sent, host.mono_ns(c))
+            let target = if a {
+                id
+            } else {
+                0
+            }
+            result.unwrap(channel.send(mail[target], take ask))
+        }
+        for _ in 0u64 .. batch {
+            let got = result.unwrap(channel.receive(answers))
+            let end = host.mono_ns(c)
+            let i = got.id - base
+            let x = got.id % 251 + 1
+            if i >= batch
+                || sent[i] == 0
+                || got.value != 257 * got.id + 17 * (x % 8) + (1 + round / 100) * x {
+                fail("wrong or repeated channel answer")
+            }
+            list.push(mut times, end - sent[i])
+            sent[i] = 0
+            sum += got.value
+        }
+    }
+    let elapsed = host.mono_ns(c) - start
+    result.unwrap(stdout.write(out, "\(elapsed)\n"))
+    signal(mut control)
+    list.sort(mut times, order.compare)
+    result.unwrap(stdout.write(out, "\(times[2 * n * 99 / 100 - 1]) \(sum)\n"))
+    drop(take mail)
+    let mut depth = 0u64
+    while let Some(take job) = list.pop(mut jobs) {
+        depth += result.unwrap(task.join(take job))
+    }
+    let expected_depth = if a {
+        2080u64
+    } else {
+        0
+    }
+    if depth != expected_depth {
+        fail("deep waiter did not unwind")
+    }
+}
+
+fn respond(mut w: WriteHalf, mut state: Inline[u64, 8], mut buf: Bytes) waits {
+    let value = reply(mut state, int.widen(buf[0]))
+    list.clear(mut buf)
+    list.put_word_le(mut buf, value)
+    result.unwrap(std.net.send_all(mut w, buf, b"", Never))
+    list.clear(mut buf)
+}
+
+fn reader(id: u64, take s: Socket, take tx: Sender[u64]) waits {
+    let (take input, take output) = net.split(take s)
+    let mut r = take input
+    let mut w = take output
+    let mut state = initial(id)
+    let mut buf: Bytes = list.with_capacity(8)
+    result.unwrap(channel.send(tx, id))
+    while result.unwrap(host.recv_bounded(mut r, mut buf, 1, Never)) != 0 {
+        respond(mut w, mut state, mut buf)
+    }
+}
+
+fn accept_client(mut listener: Listener, out: Stdout, id: u64) -> Socket waits {
+    let (take s, _) = result.unwrap(host.accept(mut listener, Never))
+    if (id + 1) % 256 == 0 {
+        result.unwrap(stdout.write(out, "+\n"))
+    }
+    take s
+}
+
+fn readers(t: Tasks, out: Stdout, mut control: ReadHalf, mut listener: Listener, n: u64) waits {
+    let mut jobs: List[Task[()]] = list.with_capacity(n)
+    let (tx, rx): (Sender[u64], Receiver[u64]) = channel.new(256)
+    for id in 0u64 .. n {
+        let s = accept_client(mut listener, out, id)
+        let back = channel.sender(tx)
+        list.push(mut jobs, task.spawn(t, bytes 8192, id, take s, take back, reader))
+    }
+    drop(take tx)
+    for _ in 0u64 .. n {
+        let _ = result.unwrap(channel.receive(rx))
+    }
+    ready(out, mut control)
+    signal(mut control)
+    while let Some(take h) = list.pop(mut jobs) {
+        result.unwrap(task.join(take h))
+    }
+}
+
+type Connection: send {
+    w: WriteHalf,
+    state: Inline[u64, 8],
+}
+
+fn respond_to(mut client: Connection, mut buf: Bytes) waits {
+    respond(mut client.w, mut client.state, mut buf)
+}
+
+fn records(out: Stdout, mut control: ReadHalf, mut listener: Listener, n: u64) waits {
+    let (tx, rx): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let mut shared = result.unwrap(host.shared_receive(tx, 1))
+    let mut clients: List[Connection] = list.with_capacity(n)
+    for id in 0u64 .. n {
+        let s = accept_client(mut listener, out, id)
+        let (take r, take w) = net.split(take s)
+        result.unwrap(host.shared_add(mut shared, take r, id))
+        list.push(mut clients, Connection(w: take w, state: initial(id)))
+    }
+    ready(out, mut control)
+    let mut buf: Bytes = list.with_capacity(8)
+    let mut done = 0u64
+    while done < n * 2 {
+        match host.shared_take(mut shared, mut buf) {
+            Ok((id, 1)) => {
+                respond_to(mut clients[id], mut buf)
+                done += 1
+            },
+            Ok(..) => fail("expected one challenge"),
+            Error(TimedOut) => {
+                let _ = result.unwrap(channel.receive(rx))
+            },
+            Error(
+                Denied
+                    | Refused
+                    | Unreachable
+                    | InUse
+                    | Reset
+                    | Aborted
+                    | Other(..)
+                    | Tls(..)
+                    | BoundNotListening(..)
+                    | Oversize(..)
+                    | Exhausted
+                    | NoSpace,
+            ) => fail("shared read failed"),
+        }
+    }
+    signal(mut control)
+}
+
+pub fn main(argv: Args, t: Tasks, c: Clock, net_grant: Net, out: Stdout) -> Result[(), Exit] waits {
+    let mode = option.unwrap(args.get(argv, 0))
+    let arm = option.unwrap(args.get(argv, 1))
+    let n: u64 = result.unwrap(int.parse(option.unwrap(args.get(argv, 2))))
+    if !list.contains([1000u64, 10000, 100000], n) || (arm != "A" && arm != "B") {
+        fail("expected A or B and 1000, 10000 or 100000")
+    }
+    let (take bound, addr) = result.unwrap(host.listen(net_grant, std.net.localhost(0), 1024))
+    let mut listener = take bound
+    result.unwrap(stdout.write(out, "\(addr.port)\n"))
+    let (take ctrl, _) = result.unwrap(host.accept(mut listener, Never))
+    let (take rd, _) = net.split(take ctrl)
+    let mut control = take rd
+    result.unwrap(stdout.write(out, "base\n"))
+    signal(mut control)
+    if mode == "tasks" {
+        channels(t, c, out, mut control, n, arm == "A")
+    } else if mode == "tcp" && arm == "A" {
+        readers(t, out, mut control, mut listener, n)
+    } else if mode == "tcp" {
+        records(out, mut control, mut listener, n)
+    } else {
+        fail("expected tasks or tcp")
+    }
+    Ok(())
+}
