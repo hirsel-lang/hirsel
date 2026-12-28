@@ -463,6 +463,7 @@ L2 adds the root-owned follower list described in §3.5. Replacing or deleting a
 | 33 | `keyed_credit` | `KeyedCredit` | `txn.CallStreamState` | Exact resident/padding/journal credit reserved for open keyed claims. |
 | 34 | `admits` | `Map[Bytes, OpenAdmit]` | `txn.CallStreamState` | Active unreplied `Admitted(p)` call-stream entries committed during this open (`§1.8`). |
 | 35 | `stream_retention_ms` | `u64` | `txn.CallStreamState` | Effective policy copied from `Options` on open (including memory opens). |
+| 35a | `stream_future_slack_ms` | `u64` | `txn.CallStreamState` | Effective policy copied from `Options` on open. Defaults to `STREAM_FUTURE_SLACK_MS` (300,000 ms) and controls future-dated stream admission. |
 | 36 | `streams_per_caller_max` | `u64` | `txn.CallStreamState` | Effective per-caller call-stream cap copied from `Options`. |
 | 37 | `streams_max` | `u64` | `txn.CallStreamState` | Effective global call-stream cap copied from `Options`. |
 | 38 | `stream_sweep_after` | `Option[StreamSweepCursor]` | `txn.CallStreamState` | Incremental cursor for bounded call-stream expiry sweeps. |

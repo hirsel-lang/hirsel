@@ -989,9 +989,11 @@ An ordered journal group may survive at any complete frame boundary. Reopen disc
   - `HistoryUnavailable` is terminal only when it answers the client's pending request at that `p`: the client then retires the stream and starts no replacement work automatically. An answer for a position the client has already advanced past (a delayed retry of a completed `p`) is not for any pending request and is dropped, as any stale answer is. Work whose bytes were lost stays unknown (WIRE-SPEC §4 rules 1–4 report it `LocallyUnknown`; WIRE W4c fences the generation). Work whose bytes the client still holds stays recoverable at its original position while the row is retained.
 - WIRE-SPEC cites this paragraph for its SDK rules, so the rules have one source.
 
-**Retention.** The writer applies the configured stream retention and quotas. A bound stream that was deleted cannot admit a new position 0. Expiry raises the Place floor. Eviction raises the Caller floor. When a sweep deletes the Caller floor, the same commit incorporates its time into the Place floor.
+**Retention.** The writer applies the configured stream retention and quotas. `store.stream_future_slack_ms` controls how far a stream id timestamp may lead the Store clock before admission returns `StreamFuture`; it defaults to `STREAM_FUTURE_SLACK_MS` (`300,000` ms). A bound stream that was deleted cannot admit a new position 0. Expiry raises the Place floor. Eviction raises the Caller floor. When a sweep deletes the Caller floor, the same commit incorporates its time into the Place floor.
 
 For ordered streams, `stream_window_count` defaults to 64 and `stream_window_bytes` funds one maximum reply plus its entry and chunk metadata. These limits are runtime settings. Caller and Place byte settings account for headers, indexes, retained chunks, and live reservations. Cursor control coalesces a monotone s through the highest contiguous position issued durably to the current owner. Store retains the acknowledged bytes until a COMMIT trims them. An admission can pin acknowledged prefixes on other streams, with each byte credited to its own Caller and to the Place. Its terminal COMMIT removes the pinned prefixes, charges the actual reply, and publishes the application effects. A failed reservation changes neither stream. Departure releases volatile holds. Removing an idle stream deletes its header and chunks and updates the floor and counts together.
+
+`store.scrub.round_history` defaults to `MAX_SCRUB_ROUNDS` (`64`) retained rounds. Zero disables retained rounds. Positive values are accepted above 64 and are limited by the actual scrub history file and allocation budgets when a history is encoded. Scrub validation uses the effective setting from the open plan, so recovery does not impose a separate fixed round cap.
 
 An ordered `serve` charges preparation of the Stream tree to the same `Plan.n_e` as the application edits. When it trims an acknowledged prefix, the sorted page reducer applies the prefix deletes, outcome insert and header updates together. It rebalances the affected pages after the edits to their children.
 
@@ -5338,7 +5340,7 @@ pub fn row_decode[K, V](row: RowView[K, V]) -> Result[V, Error]
 **Advisory table-only split points.** `split_points(r, s, t, lo, hi, max_parts)` returns at most `max_parts - 1` strictly increasing, canonical primary keys strictly inside `(lo, hi)` so callers can partition one immutable table scan across local `SharedCapture` units (`L92` + `L93` `visit_scan`) or Tiered `scan` workers without exposing physical page pointers or shortened branch separators:
 - **Exact half-open tiling.** The caller retains the outer bounds `lo` and `hi`. Each pivot `p` is exclusive on its left partition and inclusive on its right: `[lo, Excluded(p0)), [Included(p0), Excluded(p1)), ..., [Included(pk), hi]`. Every pivot is materialized from a leaf's slot-0 key and decoded with `t`'s key codec (never a shortened branch separator).
 - **Residency & snapshot sources.** Works over `Db`, `ReadOnly`, `Follower`, and `SharedCapture` snapshots for both Memory and Tiered tables. On Tiered tables with a journal replay overlay, quantile planning descends the authorized Cold base tree through `r`'s pin map while ordinary scanning merges overlay inserts and deletes within each logical interval.
-- **Advisory degradation & caps.** Degenerate or unsplittable inputs (`max_parts <= 1`, empty/inverted ranges, single-row or single-leaf ranges) degrade cleanly to `Ok([])`. Planning is deterministically bounded by `SPLIT_POINTS_MAX_PARTS` (`1024`), `SPLIT_POINTS_MAX_BYTES` (`262144` encoded key bytes), and `SPLIT_POINTS_MAX_PLAN_PAGES` (`256` Tiered quantile page visits), returning the pivots collected so far once a cap is reached. Split points are cut-pure and never persisted across cuts.
+- **Advisory degradation & caps.** Degenerate or unsplittable inputs (`max_parts <= 1`, empty/inverted ranges, single-row or single-leaf ranges) degrade cleanly to `Ok([])`. Planning is deterministically bounded by `SPLIT_POINTS_MAX_PARTS` (`1024`), `SPLIT_POINTS_MAX_BYTES` (`262144` encoded key bytes), and `SPLIT_POINTS_MAX_PLAN_PAGES` (`256` Tiered quantile page visits) by default. `split_points_with_options` accepts per-call `SplitPointsOptions` overrides for all three ceilings, including values above those defaults, while preserving the byte and page budgets selected for that call. The legacy `split_points` entry point keeps these defaults. Split points are cut-pure and never persisted across cuts.
 - **Real error propagation.** Identity, visibility, catalog, and key-bound checks run before any degradation, matching `scan` and `count_at`. Real errors (`Foreign`, `Stale`, `Corrupt`, `Reclaimed`, `Remote(Retriable(Deadline))`, `Io`, `Missing("pin_bytes")`, `Full(Cache)`, `Full(Allocation)`, `Limit(Key)`, `Decode`) always propagate verbatim and are never masked as `Ok([])`.
 
 ### 13.5 Snapshot lifetime, followers and re-base
@@ -7003,7 +7005,7 @@ mount), a served Place ("Served source" below) or a local `hirsel dev` session.
 | Request | Reply | Reads |
 |---|---|---|
 | `Catalog` | `Cataloged(identity, collections)` | the store id and head, and each collection's name, table, form, state, revision, key schema, every retained value schema (number, fingerprint, description bytes), exact rows and charge |
-| `Get(source, keys)` | `Got(values)` | the stored value of each key, in order, `None` when absent; more than `GET_KEYS_MAX` (1,024) keys refuses `Limits` |
+| `Get(source, keys)` | `Got(values)` | the stored value of each key, in order, `None` when absent; more than the session's configured `get_keys_max` refuses `Limits` (`GET_KEYS_MAX`, 1,024, by default) |
 | `Page(source, lo, hi, limits, resume)` | `Paged(rows, next)` | rows in `[lo, hi)` by key from `resume` (inclusive) when present; at most `limits.rows` rows and, after the first, `limits.byte_limit` key and value bytes. `next` is the first key not returned, or `None` at the end |
 | `Count(source, lo, hi)` | `Counted(n)` | the rows in `[lo, hi)` |
 | `ChangesPage(source, lo, hi, limits)` | `Changed(changes, next)` | the §11 change page between the session's base and its snapshot, as `Upserted`, `Deleted` and `Trimmed` by key bytes; a session with no base gives every row as `Upserted` |
@@ -7018,6 +7020,10 @@ invents a field a schema lacks. A zero limit refuses `Limits`, an unknown source
 `Store(name)`. A served source adds `Denied`, `Busy` and `SnapshotExpired`, and every source
 `Reserved(name)` ("Reserved collections" below). On a stream each frame is a big-endian u32
 length followed by its codec bytes.
+
+`desk_session`, `desk_session_bounded`, `desk_session_from` and `desk_session_from_bounded`
+use `GET_KEYS_MAX` as their default `get_keys_max`. The corresponding `*_with_config`
+constructors accept `desk_frame.DeskConfig(get_keys_max: Some(n))` for a per-session ceiling.
 
 A session answers every frame at one Snapshot. `Page` and `ChangesPage` are `changes_page`
 (§11) over the collection's span, so the page edges are its edges and pages followed through
