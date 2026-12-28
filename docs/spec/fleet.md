@@ -553,10 +553,22 @@ move.
   one of the sealed values, `SecretsMissing` lists every sealed name that the release reads.
 - **Another Hirsel version.** A record counts only for hosts of the Hirsel version that admitted
   the release. Another version may read other rights out of the same recipe, and only the host
-  that has the release installed can compare the two and leave the approval as it was. The
-  installed release keeps the version of its record. Deploying the same source to a Fleet host
-  whose version is another one is therefore not unchanged: it admits the release again and
-  writes a new record.
+  that has the release installed can compare the two and leave the approval as it was. After an
+  upgrade that host therefore admits its installed releases again by itself, one App at a time.
+  It starts when it has reconciled with its launcher. It reads the App's record, builds the App
+  and the Place templates that the record names with the approvals the record holds, and uploads
+  a new record with the next serial and its own version. Only then does the App name the new
+  record. Its activation, assembly and process stay as they are. Until the new record is there,
+  no other host of the new version can take the App over, and deploying the same source is not
+  unchanged: it admits the release and writes a record.
+- **When the release cannot be renewed.** The App keeps its old record and goes on serving. A
+  deploy, a move or the removal of the App ends the work, and the host does not wait for it.
+  After a failure that can pass, such as a full launcher or an unreachable bucket, the host
+  tries again 60 seconds after it has looked at its last App. Three reasons last, and the App's
+  row keeps them beside the record: the new compiler refuses the release (`CompilerRefused`),
+  the new version reads other rights out of the recipe (`OtherRights`), or the release has
+  another identity (`OtherIdentity`). The host then tries again when it starts, and a deploy of
+  the App writes a record of the new version.
 - **An App that was here before.** A stopped group of an earlier stay is replaced with the
   record's settings and release. Its old assignment ends in the same transaction, and only a
   move of a later generation seats the App again. A group that runs is refused with `RunsHere`.

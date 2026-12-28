@@ -1,0 +1,862 @@
+/// How many Apps one turn looks at, and how long the host waits before it looks again at those
+/// that it could not admit yet.
+const READMIT_SCAN_ROWS: u64 = 64
+
+const READMIT_AGAIN_MS: u64 = 60000
+
+/// After a Hirsel upgrade the host admits its installed releases again, one at a time, so that
+/// another host of this version can take the Apps over. Only the admission record changes.
+type Readmissions {
+    run: Option[Readmission],
+    /// By App: the record whose release this process could not admit again.
+    tried: Map[String, Bytes],
+    /// The App that the scan looked at last.
+    cursor: Option[String],
+    scan_at: Option[u64],
+    /// The scan passed an App that needs another look.
+    postponed: bool
+}
+
+type Readmission {
+    name: String,
+    incarnation: u64,
+    /// The digest of the record that the flow replaces.
+    old: Bytes,
+    attempt: launcher.Attempt,
+    deadline_ms: u64,
+    stage: ReadmitStage
+}
+
+type ReadmitStage =
+    ReadingInstalled(Bytes)
+    | BuildingAgain(ReadmitBuild)
+    | PublishingAgain(AdmissionHead)
+
+type ReadmitBuild {
+    /// The old record, changed as the builds end.
+    record: AdmissionRecord,
+    /// The Place template of the record that is being built, or none for the App itself.
+    template: Option[u64],
+    step: ReadmitStep
+}
+
+type ReadmitStep =
+    LookingUpAgain
+    | FetchingAgain(Bytes)
+    | SendingAgain
+    | AssemblingAgain(launcher.Summary)
+    | DescribingAgain(launcher.Summary, Bytes, Bytes)
+
+type ReadmitStop = ReadmitLater | ReadmitRefused(operator.ReadmitRefusal)
+
+type ReadmitFit = NoReadmission | NotYetReady | ReadyToReadmit
+
+fn no_readmissions() -> Readmissions {
+    Readmissions(run: None, tried: map.new(), cursor: None, scan_at: None, postponed: false)
+}
+
+/// A new launcher session knows nothing of the flow that ran.
+fn readmit_reconcile(mut h: Host, now: Now) {
+    h.readmissions.run = None
+    h.readmissions.cursor = None
+    h.readmissions.postponed = false
+    h.readmissions.scan_at = Some(now.wall_ms)
+}
+
+fn readmit_timer(h: Host) -> Option[u64] {
+    match view h.readmissions.run {
+        Some(run) => Some(run.deadline_ms),
+        None => h.readmissions.scan_at,
+    }
+}
+
+fn readmit_words(why: String) -> ReadmitStop {
+    ReadmitRefused(CompilerRefused(prepare_words(why)))
+}
+
+fn readmit_failure(why: launcher.Failure) -> ReadmitStop {
+    match why {
+        Denied(_)
+            | Invalid(_)
+            | Unassembled(_)
+            | Uncompiled(_)
+            | Limited(..)
+            | Red(_)
+            | Pack7(..)
+            | ImageFull(_) => readmit_words(failure_text(why)),
+        GateLost(_) | AdmissionBusy | MissingRecipe(_) | CodeMissing(..) | ObjectFailed(_) => {
+            ReadmitLater
+        },
+    }
+}
+
+fn readmit_unstarted(why: launcher.Refusal) -> ReadmitStop {
+    match why {
+        Image(_) | launcher.Unbuilt(_) | Quarantined => readmit_words(refusal_text(why)),
+        Held
+            | launcher.Retiring
+            | launcher.UnknownGroup
+            | launcher.Mismatch
+            | Spawn(_)
+            | Unsealed
+            | FrontCapacity(..)
+            | launcher.PackCapacity(_)
+            | launcher.StreamCapacity => ReadmitLater,
+    }
+}
+
+/// Whether nothing else changes or moves the App now.
+fn readmit_idle(h: Host, name: String, g: GroupRow) -> Result[bool, Refused] waits {
+    if g.opened != Some(g.activation)
+        || option.is_some(g.capture_gen)
+        || map.contains(h.held_apps, name)
+        || map.contains(h.captures, name) {
+        return Ok(false)
+    }
+    if let Some(v) = map.get(h.vol, name) {
+        if option.is_some(v.admit)
+            || option.is_some(v.prep)
+            || option.is_some(v.cut)
+            || option.is_some(v.deposed) {
+            return Ok(false)
+        }
+    }
+    let reader = st(store.reader(h.db))?
+    let snap = store.snapshot(h.db)
+    if option.is_some(st(store.get(reader, snap, h.t.active, name))?) {
+        return Ok(false)
+    }
+    let Some(d) = st(store.get(reader, snap, h.t.deploys, name))? else {
+        return Ok(true)
+    }
+    Ok(
+        match d.outcome {
+            Installed(_) | ColdInstalled(..) | platform.Failed(..) => true,
+            platform.Preparing(_)
+                | platform.Pending(_)
+                | platform.Undecided(..)
+                | platform.ColdInstalling(..) => false,
+        },
+    )
+}
+
+/// A host that only prepared the App has no assignment, so the host that takes an App over never
+/// admits its release again.
+fn readmit_fit(h: Host, name: String, g: GroupRow) -> Result[ReadmitFit, Refused] waits {
+    if group_is_place(g) || option.is_some(g.retiring) || !admitted_elsewhere(h, g) {
+        return Ok(NoReadmission)
+    }
+    if let (Some(head), Some(tried)) = (view g.admission, map.get(h.readmissions.tried, name)) {
+        if head.digest == tried {
+            return Ok(NoReadmission)
+        }
+    }
+    let reader = st(store.reader(h.db))?
+    let place = match st(store.get(reader, store.snapshot(h.db), h.t.assignments, name))? {
+        Some(seat) if seat.group_incarnation == g.incarnation => seat.place,
+        None | Some(..) => return Ok(NoReadmission),
+    }
+    let ordered = match preparation_of(h, place) {
+        Some(p) => prepare_runs(h, p),
+        None => false,
+    }
+    if !ordered && readmit_idle(h, name, g)? {
+        Ok(ReadyToReadmit)
+    } else {
+        Ok(NotYetReady)
+    }
+}
+
+/// The App of the running flow, while its release is still the one to admit again.
+fn readmitting_group(h: Host, run: Readmission) -> Option[GroupRow] waits {
+    let Ok(Some(g)) = group_row(h, run.name) else {
+        return None
+    }
+    let same = match view g.admission {
+        Some(head) => head.digest == run.old,
+        None => false,
+    }
+    if !same || g.incarnation != run.incarnation {
+        return None
+    }
+    if let Ok(ReadyToReadmit) = readmit_fit(h, run.name, g) {
+        Some(g)
+    } else {
+        None
+    }
+}
+
+/// Ends a flow that the App's deploy or its deadline overtook, and starts the next one.
+fn drive_readmit(mut h: Host, now: Now, mut out: List[launcher.Request]) waits {
+    if is_local(h) || !h.binds_sent || h.failed {
+        return
+    }
+    if let Some(run) = clone(h.readmissions.run) {
+        if now.wall_ms < run.deadline_ms && option.is_some(readmitting_group(h, run)) {
+            return
+        }
+        end_readmission(mut h, run, ReadmitLater, now, mut out)
+    }
+    let Some(at) = h.readmissions.scan_at else {
+        return
+    }
+    if now.wall_ms < at {
+        return
+    }
+    if option.is_none(enrolled(h)) || option.is_none(fleet_bucket(h)) {
+        h.readmissions.scan_at = None
+        return
+    }
+    if !list.is_empty(slot_line(h)) {
+        h.readmissions.scan_at = Some(int.saturating_add(now.wall_ms, SLOT_RETRY_MS))
+        return
+    }
+    if let Error(_) = scan_readmissions(mut h, now, mut out) {
+        h.readmissions.scan_at = Some(int.saturating_add(now.wall_ms, READMIT_AGAIN_MS))
+    }
+}
+
+fn scan_readmissions(
+    mut h: Host,
+    now: Now,
+    mut out: List[launcher.Request],
+) -> Result[(), Refused] waits {
+    let mut rows: List[(String, GroupRow)] = list.new()
+    let mut ended = false
+    {
+        let reader = st(store.reader(h.db))?
+        let from: store.Bound[String] = match view h.readmissions.cursor {
+            Some(after) => Excluded(string.from(after)),
+            None => Unbounded,
+        }
+        let mut found = st(store.scan(reader, store.snapshot(h.db), h.t.groups, from, Unbounded))?
+        while list.len(rows) < READMIT_SCAN_ROWS {
+            let Some((name, g)) = st(store.next(reader, mut found))? else {
+                ended = true
+                break
+            }
+            list.push(mut rows, (string.from(name), clone(g)))
+        }
+    }
+    for (name, g) in rows {
+        h.readmissions.cursor = Some(string.from(name))
+        match readmit_fit(h, name, g)? {
+            NoReadmission => (),
+            NotYetReady => {
+                h.readmissions.postponed = true
+            },
+            ReadyToReadmit => {
+                let Some(head) = view g.admission else {
+                    continue
+                }
+                if let Error(
+                    _,
+                ) = start_readmission(mut h, name, g.incarnation, head.digest, now, mut out) {
+                    h.readmissions.postponed = true
+                    continue
+                }
+                h.readmissions.scan_at = Some(now.wall_ms)
+                return Ok(())
+            },
+        }
+    }
+    if !ended {
+        h.readmissions.scan_at = Some(now.wall_ms)
+        return Ok(())
+    }
+    h.readmissions.cursor = None
+    h.readmissions.scan_at = if h.readmissions.postponed {
+        Some(int.saturating_add(now.wall_ms, READMIT_AGAIN_MS))
+    } else {
+        None
+    }
+    h.readmissions.postponed = false
+    Ok(())
+}
+
+fn start_readmission(
+    mut h: Host,
+    name: String,
+    incarnation: u64,
+    old: Bytes,
+    now: Now,
+    mut out: List[launcher.Request],
+) -> Result[(), ReadmitStop] waits {
+    let a = readmit_attempt(mut h)?
+    readmit_fetch(h, RecordKey(clone(old)), a, mut out)?
+    h
+        .readmissions
+        .run = Some(Readmission(
+        name: string.from(name),
+        incarnation,
+        old: clone(old),
+        attempt: a,
+        deadline_ms: int.saturating_add(now.wall_ms, h.policy.admission_ms),
+        stage: ReadingInstalled(list.new()),
+    ))
+    Ok(())
+}
+
+fn readmit_attempt(mut h: Host) -> Result[launcher.Attempt, ReadmitStop] waits {
+    Ok(record_attempt(mut h) ?=> |_| ReadmitLater)
+}
+
+fn readmit_fetch(
+    h: Host,
+    key: launcher.Wanted,
+    a: launcher.Attempt,
+    mut out: List[launcher.Request],
+) -> Result[(), ReadmitStop] {
+    let fetch = prepare_fetch(h, key, a) ?=> |_| ReadmitLater
+    list.push(mut out, take fetch)
+    Ok(())
+}
+
+fn describing_again(run: Readmission) -> Option[launcher.Child] {
+    if let BuildingAgain(ReadmitBuild(step: DescribingAgain(..), ..)) = view run.stage {
+        Some(launcher.Child(
+            group: group_of(run.name, run.incarnation),
+            role: Describe(run.attempt),
+        ))
+    } else {
+        None
+    }
+}
+
+fn end_readmission(
+    mut h: Host,
+    run: Readmission,
+    why: ReadmitStop,
+    now: Now,
+    mut out: List[launcher.Request],
+) waits {
+    h.readmissions.run = None
+    h.readmissions.scan_at = Some(now.wall_ms)
+    if let Some(take child) = describing_again(run) {
+        list.push(mut out, Kill(take child))
+    }
+    list.push(mut out, Release(run.attempt))
+    match why {
+        ReadmitLater => {
+            h.readmissions.postponed = true
+        },
+        ReadmitRefused(refused) => {
+            if let Ok(true) = change_admission(mut h, run, KeepRefusal(clone(refused))) {
+                map.insert(mut h.readmissions.tried, clone(run.name), clone(run.old))
+            } else {
+                h.readmissions.postponed = true
+            }
+        },
+    }
+}
+
+type AdmissionChange = KeepRefusal(operator.ReadmitRefusal) | ReplaceRecord(AdmissionHead)
+
+/// Changes the record of the installed release, or answers `false` when the App has another record
+/// or a deploy by now.
+fn change_admission(
+    mut h: Host,
+    run: Readmission,
+    change: AdmissionChange,
+) -> Result[bool, Refused] waits {
+    let made = {
+        let t = view h.t
+        store.run(
+            mut h.db,
+            None,
+            (
+                store.copy_env(t),
+                store.copy_env(run.name),
+                store.copy_env(run.old),
+                run.incarnation,
+                store.copy_env(change),
+            ),
+            fn(mut tx, env) -> Result[bool, Refused] {
+                let t = view env.0
+                let Some(mut g) = st(store.fetch(tx, t.groups, env.1))? else {
+                    return Ok(false)
+                }
+                let Some(head) = clone(g.admission) else {
+                    return Ok(false)
+                }
+                if g.incarnation != env.3
+                    || head.digest != env.2
+                    || option.is_some(g.retiring)
+                    || option.is_some(st(store.fetch(tx, t.active, env.1))?) {
+                    return Ok(false)
+                }
+                match view env.4 {
+                    KeepRefusal(why) => {
+                        let mut kept = head
+                        kept.refused = Some(clone(why))
+                        g.admission = Some(take kept)
+                    },
+                    ReplaceRecord(next) => {
+                        let old_key = held_release_key(env.1, env.2)
+                        if let Some(held) = st(store.fetch(tx, t.held_installations, old_key))? {
+                            let key = held_release_key(env.1, next.digest)
+                            st(store.put(mut tx, t.held_installations, key, held))?
+                            let _ = st(store.delete(mut tx, t.held_installations, old_key))?
+                        }
+                        g.admission = Some(clone(next))
+                    },
+                }
+                st(store.put(mut tx, t.groups, env.1, g))?
+                Ok(true)
+            },
+        )
+    }
+    decided_route_neutral(mut h, take made)
+}
+
+fn readmit_event(
+    mut h: Host,
+    e: launcher.Event,
+    now: Now,
+    mut out: List[launcher.Request],
+) -> bool waits {
+    let Some(run) = clone(h.readmissions.run) else {
+        return false
+    }
+    let ours = if let Need(a, ..)
+        | Admitted(a, ..)
+        | Assembled(a, ..)
+        | DescribedAssembly(a, ..)
+        | AdmissionFailed(a, ..)
+        | RecipeFetched(a, ..)
+        | ObjectsFetched(a, ..)
+        | CodeListed(a, ..)
+        | AdmissionPublished(a, ..) = view e {
+        same_attempt(a, run.attempt)
+    } else if let Answered(c, _) | Ended(c, _) | Refused(c, _) = view e {
+        match describing_again(run) {
+            Some(child) => launcher.same_child(child, c),
+            None => false,
+        }
+    } else {
+        false
+    }
+    if !ours {
+        return false
+    }
+    if let Ended(c, _) = view e {
+        list.push(mut out, Acknowledge(clone(c)))
+    }
+    let Some(g) = readmitting_group(h, run) else {
+        drive_readmit(mut h, now, mut out)
+        return true
+    }
+    match readmit_step(mut h, run, g, e, mut out) {
+        Ok(Some((attempt, take stage))) => {
+            let mut next = clone(run)
+            next.attempt = attempt
+            next.stage = take stage
+            next.deadline_ms = int.saturating_add(now.wall_ms, h.policy.admission_ms)
+            h.readmissions.run = Some(take next)
+        },
+        Ok(None) => {
+            list.push(mut out, Release(run.attempt))
+            h.readmissions.run = None
+            h.readmissions.scan_at = Some(now.wall_ms)
+        },
+        Error(why) => end_readmission(mut h, run, why, now, mut out),
+    }
+    drive_readmit(mut h, now, mut out)
+    true
+}
+
+/// What the flow does next, or `None` when the App has its new record.
+fn readmit_step(
+    mut h: Host,
+    run: Readmission,
+    g: GroupRow,
+    e: launcher.Event,
+    mut out: List[launcher.Request],
+) -> Result[Option[(launcher.Attempt, ReadmitStage)], ReadmitStop] waits {
+    if let AdmissionFailed(_, why) = view e {
+        if let (
+            MissingRecipe(_),
+            BuildingAgain(ReadmitBuild(step: LookingUpAgain, ..)),
+        ) = (view why, view run.stage) {
+
+        } else {
+            return Error(readmit_failure(why))
+        }
+    }
+    match view run.stage {
+        ReadingInstalled(raw) => {
+            let RecipeFetched(_, said) = view e else {
+                return Ok(Some((run.attempt, clone(run.stage))))
+            }
+            let Some(body) = readmit_piece(raw, said, launcher.MAX_FRAME)? else {
+                return Ok(Some((run.attempt, ReadingInstalled(readmit_more(raw, said)))))
+            }
+            let record = match read_admission(body, run.old) {
+                Ok((_, take record)) => take record,
+                Error(WrongDigest | WrongKey | WrongSignature) => return Error(ReadmitLater),
+                Error(UnknownFormat) => {
+                    return Error(readmit_words("this version cannot read the App's record"))
+                },
+            }
+            Ok(Some(readmit_build(mut h, run, g, record, None, mut out)?))
+        },
+        PublishingAgain(head) => {
+            let AdmissionPublished(_, digest, why) = view e else {
+                return Ok(Some((run.attempt, clone(run.stage))))
+            }
+            if option.is_some(why) || digest != head.digest {
+                return Error(ReadmitLater)
+            }
+            match change_admission(mut h, run, ReplaceRecord(clone(head))) {
+                Ok(true) => Ok(None),
+                Ok(false) | Error(_) => Error(ReadmitLater),
+            }
+        },
+        BuildingAgain(build) => readmit_built(mut h, run, g, build, e, mut out),
+    }
+}
+
+/// The whole object once its last piece was read.
+fn readmit_piece(
+    raw: Bytes,
+    said: launcher.Fetched,
+    limit: u64,
+) -> Result[Option[Bytes], ReadmitStop] {
+    match said {
+        Piece(chunk) => if list.len(chunk) > limit || list.len(raw) > limit - list.len(chunk) {
+            Error(readmit_words("the App's record or recipe is too large"))
+        } else {
+            Ok(None)
+        },
+        Read => Ok(None),
+        Ended => Ok(Some(clone(raw))),
+        Unfetched(_) => Error(ReadmitLater),
+    }
+}
+
+fn readmit_more(raw: Bytes, said: launcher.Fetched) -> Bytes {
+    let mut more = clone(raw)
+    if let Piece(chunk) = said {
+        list.append(mut more, chunk)
+    }
+    more
+}
+
+/// The recipe and the approvals of one build of the record.
+fn readmit_input(
+    run: Readmission,
+    g: GroupRow,
+    build: ReadmitBuild,
+) -> Result[(Bytes, launcher.Approvals), ReadmitStop] {
+    let app = view build.record.app
+    let Some(i) = build.template else {
+        let record = view build.record
+        return Ok((
+            clone(record.recipe),
+            admission_approvals(g, record.foreign, record.exec, app.packages, false),
+        ))
+    }
+    let (line, recipe) = readmit_class(build.record, i)?
+    let room = class_room(line, g.tenant, run.name)
+    Ok((take recipe, class_approvals(line.ceiling, room, app.packages, None)))
+}
+
+fn readmit_class(
+    record: AdmissionRecord,
+    i: u64,
+) -> Result[(operator.ClassLine, Bytes), ReadmitStop] {
+    let param = view record.templates[i].param
+    for line in record.app.classes {
+        if line.param == param {
+            if let Pinned(recipe) = view line.code {
+                return Ok((clone(line), clone(recipe)))
+            }
+        }
+    }
+    Error(readmit_words("the App's record names no template for Places `\(param)`"))
+}
+
+/// Starts the next build under an attempt of its own.
+fn readmit_build(
+    mut h: Host,
+    run: Readmission,
+    g: GroupRow,
+    record: AdmissionRecord,
+    template: Option[u64],
+    mut out: List[launcher.Request],
+) -> Result[(launcher.Attempt, ReadmitStage), ReadmitStop] waits {
+    let build = ReadmitBuild(record: clone(record), template, step: LookingUpAgain)
+    let (recipe, approvals) = readmit_input(run, g, build)?
+    let a = readmit_attempt(mut h)?
+    list.push(mut out, Release(run.attempt))
+    list.push(
+        mut out,
+        Admit(
+            group_of(run.name, run.incarnation),
+            a,
+            Publication(take recipe),
+            take approvals,
+            int.saturating_add(h.observed_ms, h.policy.admission_ms),
+        ),
+    )
+    Ok((a, BuildingAgain(take build)))
+}
+
+fn readmit_built(
+    mut h: Host,
+    run: Readmission,
+    g: GroupRow,
+    build: ReadmitBuild,
+    e: launcher.Event,
+    mut out: List[launcher.Request],
+) -> Result[Option[(launcher.Attempt, ReadmitStage)], ReadmitStop] waits {
+    let a = run.attempt
+    let mut next = clone(build)
+    match view build.step {
+        LookingUpAgain | SendingAgain => {
+            if let AdmissionFailed(..) = view e {
+                let (recipe, _) = readmit_input(run, g, build)?
+                readmit_fetch(h, RecipeKey(take recipe), a, mut out)?
+                next.step = FetchingAgain(list.new())
+            } else if let Need(_, keys, done) = view e {
+                let prefix = code_prefix(h, list.new(), None) ?=> |_| ReadmitLater
+                list.push(
+                    mut out,
+                    FetchCode(a, clone(prefix.seat), clone(keys), done, h.policy.admission_ms),
+                )
+            } else if let Admitted(_, root, summary, _) = view e {
+                let (recipe, _) = readmit_input(run, g, build)?
+                if root != recipe {
+                    return Error(readmit_words("the code store answered with another recipe"))
+                }
+                if let Some(why) = readmit_rights(g, build, summary)? {
+                    return Error(why)
+                }
+                let prefix = code_prefix(h, group_prior(g), None)
+                list.push(
+                    mut out,
+                    if option.is_none(summary.dedicated) {
+                        AssembleDescribe(a, take prefix, h.policy.admission_ms)
+                    } else {
+                        Assemble(a, take prefix, h.policy.admission_ms)
+                    },
+                )
+                next.step = AssemblingAgain(clone(summary))
+            }
+        },
+        FetchingAgain(raw) => {
+            let RecipeFetched(_, said) = view e else {
+                return Ok(Some((a, clone(run.stage))))
+            }
+            if let Some(body) = readmit_piece(raw, said, template_recipe_limit(h))? {
+                let (recipe, approvals) = readmit_input(run, g, build)?
+                if store.code_object_hash("recipe", body) != inline_hash(recipe) {
+                    return Error(ReadmitLater)
+                }
+                let request: launcher.Request = Admit(
+                    group_of(run.name, run.incarnation),
+                    a,
+                    Attested(take recipe, clone(body)),
+                    take approvals,
+                    18446744073709551615u64,
+                )
+                let codec: std.codec.Codec[launcher.Request] = std.codec.of()
+                let size = std.codec.encoded_len(codec, request)
+                    ?=> |_| readmit_words("the App's recipe is invalid")
+                if size > launcher.MAX_FRAME {
+                    return Error(readmit_words("the App's recipe exceeds the launcher frame"))
+                }
+                list.push(mut out, take request)
+                next.step = SendingAgain
+            } else {
+                next.step = FetchingAgain(readmit_more(raw, said))
+            }
+        },
+        AssemblingAgain(summary) => {
+            if let DescribedAssembly(_, key, digest, _, _, _, said) = view e {
+                let described = readmit_described(h, run, g, build, summary, key, digest, said)?
+                return Ok(Some(readmit_onward(mut h, run, g, take described, mut out)?))
+            }
+            if let Assembled(_, key, digest, ..) = view e {
+                list.push(
+                    mut out,
+                    helper_launch(
+                        run.name,
+                        g,
+                        key,
+                        None,
+                        DescribeMode(a),
+                        helper_seat(h, run.name, g.incarnation),
+                    ),
+                )
+                next.step = DescribingAgain(clone(summary), clone(key), clone(digest))
+            }
+        },
+        DescribingAgain(summary, key, digest) => {
+            if let Answered(_, said) = view e {
+                let described = readmit_described(h, run, g, build, summary, key, digest, said)?
+                return Ok(Some(readmit_onward(mut h, run, g, take described, mut out)?))
+            }
+            if let Refused(_, why) = view e {
+                return Error(readmit_unstarted(why))
+            }
+            if let Ended(_, end) = view e {
+                return Error(
+                    if end.ordered_stop {
+                        ReadmitLater
+                    } else {
+                        readmit_words(
+                            "the release did not describe itself: \(status_text(end.status))",
+                        )
+                    },
+                )
+            }
+        },
+    }
+    Ok(Some((a, BuildingAgain(take next))))
+}
+
+/// Why this version's reading of a recipe does not fit what the App was approved with.
+fn readmit_rights(
+    g: GroupRow,
+    build: ReadmitBuild,
+    summary: launcher.Summary,
+) -> Result[Option[ReadmitStop], ReadmitStop] {
+    if let Some(i) = build.template {
+        let (line, _) = readmit_class(build.record, i)?
+        if option.is_some(unapproved_grant(line.ceiling, summary.bindings, summary.grants.added)) {
+            return Ok(Some(ReadmitRefused(OtherRights)))
+        }
+        if let Some(limit) = line.memory {
+            if summary.root_limit > limit {
+                return Ok(Some(ReadmitRefused(OtherRights)))
+            }
+        }
+        return Ok(None)
+    }
+    let mut cores = Some(0u32)
+    for binding in summary.bindings {
+        if binding.kind == Cores {
+            cores = core_count(binding.values)
+        }
+    }
+    if !launcher.grants_empty(summary.grants)
+        || cores != Some(operator.dedicated(g.core_allowances)) {
+        return Ok(Some(ReadmitRefused(OtherRights)))
+    }
+    if let Some(limit) = g.memory {
+        if summary.root_limit > limit {
+            return Ok(Some(readmit_words(
+                "the release needs \(summary.root_limit:d) bytes, more than its memory limit",
+            )))
+        }
+    }
+    if !summary.describes {
+        return Ok(Some(readmit_words("the release cannot describe itself")))
+    }
+    Ok(None)
+}
+
+/// The record with the finished build in it.
+fn readmit_described(
+    h: Host,
+    run: Readmission,
+    g: GroupRow,
+    build: ReadmitBuild,
+    summary: launcher.Summary,
+    key: Bytes,
+    digest: Bytes,
+    said: Bytes,
+) -> Result[ReadmitBuild, ReadmitStop] waits {
+    let description = runner.decode_description(said)
+        ?=> |_| readmit_words("the release's answer is not a Describe")
+    if description.digest != digest || list.len(digest) != 32 {
+        return Error(readmit_words("the Describe does not match the release"))
+    }
+    let identity = runner.identity_digest(description)
+        ?=> |_| readmit_words("the release has no identity")
+    let mut next = clone(build)
+    let Some(i) = build.template else {
+        let known = match view build.record.identity {
+            Some(recorded) => Some(clone(recorded)),
+            None => match view g.open_binding {
+                Some(binding) => Some(clone(binding.identity)),
+                None => None,
+            },
+        }
+        if known != Some(clone(identity)) {
+            return Error(ReadmitRefused(OtherIdentity))
+        }
+        let assets = option.unwrap_or(clone(g.assets), list.new())
+        next.record.assembly = clone(key)
+        next.record.deployment = runner.deployment_digest(digest, assets)
+        next.record.identity = Some(take identity)
+        return Ok(take next)
+    }
+    let param = clone(build.record.templates[i].param)
+    let (_, recipe) = readmit_class(build.record, i)?
+    for (live, row) in live_classes(h, run.name) ?=> |_| ReadmitLater {
+        let same = match view row.line.code {
+            Pinned(running) => live == param && running == recipe,
+            Published(..) => false,
+        }
+        if !same {
+            continue
+        }
+        if let Some(image) = view row.image {
+            if image.selection.binding != identity {
+                return Error(ReadmitRefused(OtherIdentity))
+            }
+        }
+    }
+    next.record.templates[
+        i
+    ] = RecordedTemplate(
+        param: take param,
+        assembly: clone(key),
+        digest: clone(digest),
+        executor: summary_executor(summary),
+    )
+    Ok(take next)
+}
+
+/// Starts the next template of the record, or the upload of the finished record.
+fn readmit_onward(
+    mut h: Host,
+    run: Readmission,
+    g: GroupRow,
+    take built: ReadmitBuild,
+    mut out: List[launcher.Request],
+) -> Result[(launcher.Attempt, ReadmitStage), ReadmitStop] waits {
+    let i = match built.template {
+        Some(done) => done + 1,
+        None => 0u64,
+    }
+    if i < list.len(built.record.templates) {
+        return readmit_build(mut h, run, g, built.record, Some(i), mut out)
+    }
+    let mut record = clone(built.record)
+    record.node = enrolled(h) ?=> |_| ReadmitLater
+    record.serial += 1u64
+    record.previous = Some(clone(run.old))
+    record.toolchain = clone(h.toolchain)
+    let raw = sign_admission(h, record) ?=> |why| readmit_unsigned(why)
+    let a = readmit_attempt(mut h)?
+    list.push(mut out, Release(run.attempt))
+    publish_draft(h, a, raw, mut out) ?=> |_| ReadmitLater
+    let head = AdmissionHead(
+        serial: record.serial,
+        digest: record_digest(raw),
+        toolchain: Some(clone(h.toolchain)),
+        refused: None,
+    )
+    Ok((a, PublishingAgain(take head)))
+}
+
+fn readmit_unsigned(why: Refused) -> ReadmitStop {
+    if let Denied(said) = why {
+        readmit_words(said)
+    } else {
+        ReadmitLater
+    }
+}
