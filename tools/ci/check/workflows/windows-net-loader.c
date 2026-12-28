@@ -13,6 +13,7 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
 #include <sys/select.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -973,6 +974,8 @@ static _Thread_local struct fiber root, *current;
 static _Atomic unsigned fibers, deleted, switches, dispatches;
 static unsigned sleeps, entropy_draws;
 static _Thread_local void *scheduler;
+// What the image reserves for the stack of its main thread and of a fiber that asks for 0.
+static struct rlimit reserve;
 
 static WIN void *convert_fiber(void *arg) {
     CHECK(!current && !arg);
@@ -985,12 +988,12 @@ static void fiber_main(void) {
     CHECK(0 && "fiber returned");
 }
 static WIN void *create_fiber(size_t size, fiber_entry start, void *arg) {
-    CHECK(current && start && arg && size >= 65536);
+    CHECK(current && start && arg && !size);
     struct fiber *f = calloc(1, sizeof *f);
     CHECK(f && getcontext(&f->context) == 0);
-    f->context.uc_stack.ss_sp = malloc(size);
+    f->context.uc_stack.ss_sp = malloc(reserve.rlim_cur);
     CHECK(f->context.uc_stack.ss_sp);
-    f->context.uc_stack.ss_size = size;
+    f->context.uc_stack.ss_size = reserve.rlim_cur;
     f->start = start;
     f->arg = arg;
     makecontext(&f->context, fiber_main, 0);
@@ -2717,6 +2720,9 @@ int main(int argc, char **argv) {
         for (; *names; names++) *iat++ = thunk((char *)base + *names + 2);
     }
     CHECK(!mprotect(base + 4096, word(header + 0x188 + 8), PROT_READ | PROT_EXEC));
+    CHECK(!getrlimit(RLIMIT_STACK, &reserve));
+    memcpy(&reserve.rlim_cur, opt + 72, 8);
+    CHECK(!setrlimit(RLIMIT_STACK, &reserve));
     ((void (WIN *)(void))(base + word(opt + 16)))();
     return 1;
 }
