@@ -163,10 +163,10 @@ fn tail_writes(text: String, name: String, arg: u64, width: u64, used: u64) -> u
     wrote
 }
 
-// Equality of a key compares whole words, so its unused words stay zero. Nothing reads
-// those of a plain value that is not a key.
+// Nothing reads the unused words of a plain value. Those of an owning one stay zero, since a
+// tag write settles its whole slot.
 @test
-fn a_small_variant_of_a_wide_sum_writes_its_unused_words_only_for_a_key() {
+fn a_small_variant_of_a_wide_sum_writes_its_unused_words_only_when_it_owns() {
     let sums =
         #|type Shape = Ball(f64) | Hull(Inline[f64, 512])
         #|type Row: key = Id(u64) | Wide(Inline[u64, 512])
@@ -175,16 +175,36 @@ fn a_small_variant_of_a_wide_sum_writes_its_unused_words_only_for_a_key() {
         #|    if x == 0 { None } else { Some(Ball(1.0)) }
         #|}
         #|pub fn id(x: u64) -> Row { Id(x) }
+        #|pub fn empty(x: u64) -> Option[Inline[u64, 512]] {
+        #|    if x == 0 { None } else { Some([x; 512]) }
+        #|}
+        #|type Owned = Bare(u64) | Named(String) | Full(Inline[u64, 512])
+        #|pub fn bare(x: u64) -> Owned { Bare(x) }
         #|
     assert(tail_writes(sums, "ball", 7, 513, 1) == 0)
     assert(tail_writes(sums, "none", 0, 514, 0) == 0)
-    assert(tail_writes(sums, "id", 7, 513, 1) == 511)
+    assert(tail_writes(sums, "id", 7, 513, 1) == 0)
+    assert(tail_writes(sums, "empty", 0, 513, 0) == 0)
+    assert(tail_writes(sums, "bare", 7, 513, 1) == 511)
     let used =
         #|type Shape = Ball(u64) | Hull(Inline[u64, 512])
         #|type Row: key = Id(u64) | Wide(Inline[u64, 512])
         #|fn size(s: Shape) -> u64 { match s { Ball(r) => r, Hull(h) => h[3] + h[500] } }
         #|fn shape(x: u64) -> Option[Shape] { if x == 0 { None } else { Some(Ball(x)) } }
         #|fn row(x: u64) -> Row { if x > 9 { Wide([x; 512]) } else { Id(x) } }
+        #|type Held: key { name: String, row: Row }
+        #|type Mixed: key = Bare(u64) | Named(Held) | Full(Inline[u64, 512])
+        #|fn held(x: u64) -> Held { Held(name: "row \(x)", row: row(x)) }
+        #|fn mixed(x: u64) -> Mixed {
+        #|    if x == 0 { Bare(0) } else if x < 20 { Named(held(x)) } else { Full([x; 512]) }
+        #|}
+        #|fn total(v: Mixed) -> u64 {
+        #|    match v {
+        #|        Bare(x) => x,
+        #|        Named(h) => if h.name == "" { 0u64 } else { match h.row { Id(x) => x, Wide(w) => w[511] } },
+        #|        Full(w) => w[0] + w[511],
+        #|    }
+        #|}
         #|fn main() -> i64 {
         #|    let mut s = Hull([5; 512])
         #|    if size(s) != 10 { return 1 }
@@ -199,10 +219,167 @@ fn a_small_variant_of_a_wide_sum_writes_its_unused_words_only_for_a_key() {
         #|    let mut r = row(12)
         #|    r = row(4)
         #|    if r != Id(4) || row(4) != r || r == row(12) || row(12) != row(12) { return 6 }
+        #|    let mut one = mixed(30)
+        #|    let seeds: Inline[u64, 6] = [0, 4, 12, 30, 5, 0]
+        #|    for x in seeds {
+        #|        one = mixed(x)
+        #|        let two = clone(one)
+        #|        if one != two || one != mixed(x) || one == mixed(x + 1) { return 7 }
+        #|        let want = if x < 20 { x } else { 2 * x }
+        #|        if total(one) != want || total(two) != want { return 8 }
+        #|    }
         #|    42
         #|}
         #|
     assert(rn_gave(used, 42, ""))
+}
+
+// `wf_lower` without its refusal of composite map keys, which only a graph host lacks.
+fn keyed_bodies(text: String) -> (source.syntax.Module, List[ir.Body]) {
+    let mut raw: Bytes = list.new()
+    list.append(mut raw, string.as_bytes(text))
+    let Ok(take parsed) = check.read(take raw, 1048576) else {
+        fail("keyed_bodies: unread")
+    }
+    let mut m = take parsed
+    let c = match check.check(mut m) {
+        Ok(take c) => c,
+        Error(r) => fail("keyed_bodies: refused: \(r.message)"),
+    }
+    let mut marks = check.type_marks(c)
+    let mut probes = lower.probes()
+    let mut p = lower.planned_for(
+        m,
+        c,
+        None,
+        native.addressing(member.X86_64Linux),
+        lower.probes(),
+        mut probes,
+        mut marks,
+    )
+    p.bodies = lower.Whole
+    p.unwind = true
+    let mut bodies: List[ir.Body] = list.new()
+    let mut id = 0u64
+    while id < list.len(c.signatures) + list.len(p.helpers) {
+        match lower.core(m, c, ir.narrow(id), mut p) {
+            Ok(lower.Core(body: take body, ..)) => list.push(mut bodies, take body),
+            Error(why) => fail("keyed_bodies: not lowered: \(why)"),
+        }
+        id += 1
+    }
+    (take m, take bodies)
+}
+
+// Two values are built over words that differ, so whatever reads an unused word tells them apart.
+// `row` and `gap` grow with `x`, so the words of `x` and `y` compare as `x` and `y` do.
+@test
+fn values_that_differ_only_in_unused_words_are_equal_everywhere() {
+    let src =
+        #|type Row: key + ordered = Id(u64) | Wide(Inline[u64, 64]) | Two(Inline[u64, 40], u64)
+        #|type Pair: key { at: u64, row: Row }
+        #|pub fn row(x: u64) -> Row {
+        #|    if x < 10 { Id(x) } else if x < 20 { Wide([x; 64]) } else { Two([7; 40], x) }
+        #|}
+        #|pub fn gap(x: u64) -> Option[Inline[u64, 64]] { if x == 0 { None } else { Some([x; 64]) } }
+        #|pub fn row_eq(a: Row, b: Row) -> bool { a == b }
+        #|pub fn row_ne(a: Row, b: Row) -> bool { !(a != b) }
+        #|pub fn row_clone(a: Row, b: Row) -> bool {
+        #|    let c = clone(a)
+        #|    c == b
+        #|}
+        #|pub fn row_match(a: Row, b: Row) -> bool {
+        #|    match a {
+        #|        Id(x) => if let Id(y) = b { x == y } else { false },
+        #|        Wide(x) => if let Wide(y) = b { x == y } else { false },
+        #|        Two(x, n) => if let Two(y, k) = b { x == y && n == k } else { false },
+        #|    }
+        #|}
+        #|pub fn row_record(a: Row, b: Row) -> bool { Pair(at: 3, row: a) == Pair(at: 3, row: b) }
+        #|pub fn row_tuple(a: Row, b: Row) -> bool { (a, 3u64) == (b, 3u64) }
+        #|pub fn row_inline(a: Row, b: Row) -> bool { [a; 2] == [b; 2] }
+        #|pub fn row_some(a: Row, b: Row) -> bool { Some(a) == Some(b) }
+        #|pub fn row_list(a: Row, b: Row) -> bool {
+        #|    let mut x: List[Row] = []
+        #|    let mut y: List[Row] = []
+        #|    for _ in 0u64 .. 3 {
+        #|        list.push(mut x, a)
+        #|        list.push(mut y, b)
+        #|    }
+        #|    x == y
+        #|}
+        #|pub fn row_records(a: Row, b: Row) -> bool {
+        #|    let mut x: List[Pair] = []
+        #|    let mut y: List[Pair] = []
+        #|    list.push(mut x, Pair(at: 1, row: a))
+        #|    list.push(mut y, Pair(at: 1, row: b))
+        #|    x == y
+        #|}
+        #|pub fn row_key(a: Row, b: Row) -> bool {
+        #|    let mut seen: Map[Row, u64] = map.new()
+        #|    map.insert(mut seen, a, 5)
+        #|    map.contains(seen, b)
+        #|}
+        #|pub fn row_pair_key(a: Row, b: Row) -> bool {
+        #|    let mut seen: Map[Pair, u64] = map.new()
+        #|    map.insert(mut seen, Pair(at: 1, row: a), 5)
+        #|    map.contains(seen, Pair(at: 1, row: b))
+        #|}
+        #|pub fn row_lt(a: Row, b: Row) -> bool { a < b }
+        #|pub fn gap_eq(a: Option[Inline[u64, 64]], b: Option[Inline[u64, 64]]) -> bool { a == b }
+        #|pub fn gap_key(a: Option[Inline[u64, 64]], b: Option[Inline[u64, 64]]) -> bool {
+        #|    let mut seen: Map[Option[Inline[u64, 64]], u64] = map.new()
+        #|    map.insert(mut seen, a, 5)
+        #|    map.contains(seen, b)
+        #|}
+        #|
+    let (m, bodies) = keyed_bodies(src)
+    let asks = [
+        ("row", "row_eq"),
+        ("row", "row_ne"),
+        ("row", "row_clone"),
+        ("row", "row_match"),
+        ("row", "row_record"),
+        ("row", "row_tuple"),
+        ("row", "row_inline"),
+        ("row", "row_some"),
+        ("row", "row_list"),
+        ("row", "row_records"),
+        ("row", "row_key"),
+        ("row", "row_pair_key"),
+        ("row", "row_lt"),
+        ("gap", "gap_eq"),
+        ("gap", "gap_key"),
+    ]
+    let seeds: Inline[u64, 6] = [0, 4, 10, 11, 20, 21]
+    for (make, ask) in asks {
+        for x in seeds {
+            for y in seeds {
+                let mut vm = rn_vm()
+                let mut held: List[u64] = []
+                for (seed, fill) in [(x, UNSET), (y, 0x3c3cu64)] {
+                    let at = rn_alloc(mut vm, 65 * 8)
+                    for i in 0u64 .. 65 {
+                        rn_store(mut vm, at + 8 * i, fill + i)
+                    }
+                    assert(rn_body(mut vm, bodies, wf_fn_index(m, make), [at, seed]) == Some([]))
+                    list.push(mut held, at)
+                }
+                let holds = if ask == "row_lt" {
+                    x < y
+                } else {
+                    x == y
+                }
+                let want = if holds {
+                    1u64
+                } else {
+                    0
+                }
+                let got = rn_body(mut vm, bodies, wf_fn_index(m, ask), held)
+                assert(got == Some([want]), "\(ask) of \(x) and \(y)")
+            }
+        }
+    }
 }
 
 // Expected words follow from `made`, whose row `x` holds 7 and every other row `x`.
