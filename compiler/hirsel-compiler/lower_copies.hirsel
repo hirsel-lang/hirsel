@@ -422,10 +422,47 @@ fn unneeded(
     gone
 }
 
+// Edges pass values only. Locate each escaping place once at its definition, then
+// bind the pointer at each exit with the original access width and signedness.
+type ExitPlaces {
+    pointers: Map[u64, ir.ValueId],
+    bindings: Map[u64, ir.Range]
+}
+
+fn bind_exit_places(mut w: ir.Body, places: ExitPlaces) {
+    if map.is_empty(places.pointers) {
+        return
+    }
+    let insts = replace(mut w.insts, ir.empty_list())
+    let origins = replace(mut w.origins, ir.empty_list())
+    for t in 0u64 .. list.len(w.blocks) {
+        let start = list.len(w.insts)
+        if let Some(rows) = ir.map_get(places.bindings, t) {
+            for a in int.widen(rows.start) .. ir.end(rows) {
+                ir.push(mut w.insts, ir.Place(address: ir.AddressId(id: ir.narrow(a)), fail: None))
+                ir.push(mut w.origins, ir.origin(0, false, 0))
+            }
+        }
+        let r = w.blocks[t].insts
+        for i in int.widen(r.start) .. ir.end(r) {
+            ir.push(mut w.insts, insts[i])
+            ir.push(mut w.origins, origins[i])
+            if let ir.Place(address: a, ..) = insts[i] {
+                if let Some(v) = ir.map_get(places.pointers, i) {
+                    ir.push(mut w.insts, ir.Locate(result: v, address: a))
+                    ir.push(mut w.origins, origins[i])
+                }
+            }
+        }
+        w.blocks[t].insts = pk_range(start, list.len(w.insts))
+    }
+}
+
 // The body with what each loop worth a copy computes handed, as parameters, to the blocks it
 // leaves for early, so that a copy can leave for them too.
 fn closed_exits(b: ir.Body, f: PrFlow, s: Sums, loops: List[Turning]) -> Option[ir.Body] {
     let mut owned: Option[ir.Body] = None
+    let mut places = ExitPlaces(pointers: map.new(), bindings: map.new())
     let mut idom: List[u64] = ir.empty_list()
     let mut closed: List[bool] = ir.empty_list()
     for q in view loops {
@@ -454,9 +491,12 @@ fn closed_exits(b: ir.Body, f: PrFlow, s: Sums, loops: List[Turning]) -> Option[
         }
         if let Some(mut w) = owned {
             for x in exits {
-                close_exit(b, f, idom, u, x, mut w)
+                close_exit(b, f, idom, u, x, mut places, mut w)
             }
         }
+    }
+    if let Some(mut w) = owned {
+        bind_exit_places(mut w, places)
     }
     take owned
 }
@@ -552,8 +592,16 @@ fn block_uses(b: ir.Body, t: u64, mut uses: List[u64]) {
     ir.terminator_uses(b, t, mut uses)
 }
 
-// Gives block `x` a parameter for each value of the loop read there or past it.
-fn close_exit(b: ir.Body, f: PrFlow, idom: List[u64], u: Turned, x: u64, mut w: ir.Body) {
+// Gives block `x` a parameter for each name of the loop read there or past it.
+fn close_exit(
+    b: ir.Body,
+    f: PrFlow,
+    idom: List[u64],
+    u: Turned,
+    x: u64,
+    mut places: ExitPlaces,
+    mut w: ir.Body,
+) {
     let mut k = Copied(
         value: ir.empty_list(),
         address: ir.empty_list(),
@@ -571,6 +619,8 @@ fn close_exit(b: ir.Body, f: PrFlow, idom: List[u64], u: Turned, x: u64, mut w: 
     for i in int.widen(had.start) .. ir.end(had) {
         ir.push(mut params, b.pool[i])
     }
+    let first = list.len(w.addresses)
+    let values: u64 = int.widen(b.values)
     for t in f.order {
         if !pr_dominates(idom, x, t) {
             continue
@@ -578,13 +628,46 @@ fn close_exit(b: ir.Body, f: PrFlow, idom: List[u64], u: Turned, x: u64, mut w: 
         ir.push(mut inside, t)
         block_uses(b, t, mut uses)
         for v in uses {
-            if u.within[v] && k.value[v] == v {
+            if !u.within[v] {
+                continue
+            }
+            if v < values {
+                if k.value[v] != v {
+                    continue
+                }
                 let named = fresh_value(mut w)
                 k.value[v] = ir.value_name(named)
                 ir.push(mut was, value_of(v))
                 ir.push(mut params, named)
+            } else {
+                let a = v - values
+                if k.address[a] != a {
+                    continue
+                }
+                let pointer = match ir.map_get(places.pointers, u.def[v]) {
+                    Some(p) => p,
+                    None => {
+                        let p = fresh_value(mut w)
+                        ir.map_insert(mut places.pointers, u.def[v], p)
+                        p
+                    }
+                }
+                let named = fresh_value(mut w)
+                ir.push(mut was, pointer)
+                ir.push(mut params, named)
+                let (width, signed) = direct.access(b, ir.AddressId(id: ir.narrow(a)))
+                let step = list.len(w.steps)
+                ir.push(mut w.steps, ir.Lane(offset: 0, width: width, signed: signed))
+                k.address[a] = list.len(w.addresses)
+                ir.push(
+                    mut w.addresses,
+                    ir.AddressRow(base: ir.ValueBase(named), steps: pk_range(step, step + 1)),
+                )
             }
         }
+    }
+    if list.len(w.addresses) > first {
+        ir.map_insert(mut places.bindings, x, pk_range(first, list.len(w.addresses)))
     }
     let opened = pk_pool(mut w, params)
     w.blocks[x].params = opened
