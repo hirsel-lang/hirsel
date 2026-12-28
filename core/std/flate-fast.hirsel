@@ -1322,10 +1322,66 @@ fn matching[W: byte_array](window: W, a: u64, b: u64, limit: u64) -> u64 noalloc
     smaller(agreeing(window, a, b, 12, limit), limit)
 }
 
-// Ends the literals from copied on with a match at at. A record holds its length
-// less three, its distance less one, the distance's code and the count of
-// literals before it, from the low bits up. FILLER or more literals have a record
-// of their own. The match's symbols are counted.
+// Copies the literals from copied to at, and returns how many. FILLER or more
+// have a record of their own, and count as none.
+fn put_literals[
+    W: byte_array,
+    H: byte_array,
+    L: byte_array,
+    N: byte_array,
+    T: byte_array,
+    R: byte_array,
+](window: W, mut t: Matcher[H, L, N, T, R], mut s: Scan, at: u64) -> u64 noalloc {
+    let run = int.wrapping_sub(at, s.copied)
+    if run >= FILLER {
+        put_long_run(window, mut t, mut s, at, run)
+        return 0
+    }
+    let lane: Simd[u8, 16] = inline.lanes(window, s.copied)
+    inline.set_lanes(mut t.literals, s.literal_len, lane)
+    s.literal_len = int.wrapping_add(s.literal_len, run)
+    run
+}
+
+fn put_long_run[
+    W: byte_array,
+    H: byte_array,
+    L: byte_array,
+    N: byte_array,
+    T: byte_array,
+    R: byte_array,
+](window: W, mut t: Matcher[H, L, N, T, R], mut s: Scan, at: u64, run: u64) noalloc {
+    copy_literals(window, mut t.literals, s.copied, at, s.literal_len)
+    s.literal_len = int.wrapping_add(s.literal_len, run)
+    let long: u32 = int.truncate((FILLER << 28) | run)
+    inline.set_word_le(mut t.records, s.record_len << 2, long)
+    s.record_len = int.wrapping_add(s.record_len, 1)
+}
+
+// Adds and counts a match after run literals. Its record holds its length less
+// three, its distance less one, the distance's code and run, from the low bits up.
+fn put_record[H: byte_array, L: byte_array, N: byte_array, T: byte_array, R: byte_array](
+    mut t: Matcher[H, L, N, T, R],
+    mut s: Scan,
+    run: u64,
+    length: u64,
+    distance: u64,
+) noalloc {
+    let record_len = s.record_len
+    let near = int.wrapping_sub(distance, 1) & 0x7fff
+    let short = int.wrapping_sub(length, 3) & 0xff
+    let near_at = smaller(near, int.wrapping_add(near >> 7, 256))
+    let slot: u64 = int.widen(DISTANCE_CODES[near_at & 511] & 31)
+    let record: u32 = int.truncate(short | (near << 8) | (slot << 23) | (run << 28))
+    inline.set_word_le(mut t.records, record_len << 2, record)
+    s.record_len = int.wrapping_add(record_len, 1)
+    let lengths: u16 = inline.word_le(t.uses, short << 1)
+    inline.set_word_le(mut t.uses, short << 1, int.wrapping_add(lengths, 1u16))
+    let slots: u16 = inline.word_le(t.uses, int.wrapping_add(slot << 1, 512))
+    inline.set_word_le(mut t.uses, int.wrapping_add(slot << 1, 512), int.wrapping_add(slots, 1u16))
+}
+
+// Ends the literals from copied on with a match at at.
 fn put_match[
     W: byte_array,
     H: byte_array,
@@ -1341,34 +1397,8 @@ fn put_match[
     length: u64,
     distance: u64,
 ) noalloc {
-    let copied = s.copied
-    let literal_len = s.literal_len
-    let mut record_len = s.record_len
-    let mut run = int.wrapping_sub(at, copied)
-    if run <= 16 {
-        let lane: Simd[u8, 16] = inline.lanes(window, copied)
-        inline.set_lanes(mut t.literals, literal_len, lane)
-    } else {
-        copy_literals(window, mut t.literals, copied, at, literal_len)
-    }
-    s.literal_len = int.wrapping_add(literal_len, run)
-    if run >= FILLER {
-        let long: u32 = int.truncate((FILLER << 28) | run)
-        inline.set_word_le(mut t.records, record_len << 2, long)
-        record_len = int.wrapping_add(record_len, 1)
-        run = 0
-    }
-    let near = int.wrapping_sub(distance, 1) & 0x7fff
-    let short = int.wrapping_sub(length, 3) & 0xff
-    let near_at = smaller(near, int.wrapping_add(near >> 7, 256))
-    let slot: u64 = int.widen(DISTANCE_CODES[near_at & 511] & 31)
-    let record: u32 = int.truncate(short | (near << 8) | (slot << 23) | (run << 28))
-    inline.set_word_le(mut t.records, record_len << 2, record)
-    s.record_len = int.wrapping_add(record_len, 1)
-    let lengths: u16 = inline.word_le(t.uses, short << 1)
-    inline.set_word_le(mut t.uses, short << 1, int.wrapping_add(lengths, 1u16))
-    let slots: u16 = inline.word_le(t.uses, int.wrapping_add(slot << 1, 512))
-    inline.set_word_le(mut t.uses, int.wrapping_add(slot << 1, 512), int.wrapping_add(slots, 1u16))
+    let run = put_literals(window, mut t, mut s, at)
+    put_record(mut t, mut s, run, length, distance)
     s.copied = int.wrapping_add(at, length)
 }
 
@@ -2286,26 +2316,34 @@ fn write_symbols_fast[H: byte_array, L: byte_array, N: byte_array, T: byte_array
             let e0: u64 = int.widen(c0)
             word |= (e0 & 0xffff) << (bits & 63)
             bits = int.wrapping_add(bits, e0 >> 16)
-            if int.wrapping_add(from, 1) < stop {
+            let left = int.wrapping_sub(stop, from)
+            if left >= 4 {
                 let c1: u32 = inline.word_le(t.codes, int.widen((four >> 8) & 255) << 2)
                 let e1: u64 = int.widen(c1)
                 word |= (e1 & 0xffff) << (bits & 63)
                 bits = int.wrapping_add(bits, e1 >> 16)
-                if int.wrapping_add(from, 2) < stop {
+                let c2: u32 = inline.word_le(t.codes, int.widen((four >> 16) & 255) << 2)
+                let e2: u64 = int.widen(c2)
+                word |= (e2 & 0xffff) << (bits & 63)
+                bits = int.wrapping_add(bits, e2 >> 16)
+                let c3: u32 = inline.word_le(t.codes, int.widen(four >> 24) << 2)
+                let e3: u64 = int.widen(c3)
+                word |= (e3 & 0xffff) << (bits & 63)
+                bits = int.wrapping_add(bits, e3 >> 16)
+                from = int.wrapping_add(from, 4)
+                if from < stop || record >> 28 != FILLER {
+                    continue
+                }
+            } else if left != 1 {
+                let c1: u32 = inline.word_le(t.codes, int.widen((four >> 8) & 255) << 2)
+                let e1: u64 = int.widen(c1)
+                word |= (e1 & 0xffff) << (bits & 63)
+                bits = int.wrapping_add(bits, e1 >> 16)
+                if left == 3 {
                     let c2: u32 = inline.word_le(t.codes, int.widen((four >> 16) & 255) << 2)
                     let e2: u64 = int.widen(c2)
                     word |= (e2 & 0xffff) << (bits & 63)
                     bits = int.wrapping_add(bits, e2 >> 16)
-                    if int.wrapping_add(from, 3) < stop {
-                        let c3: u32 = inline.word_le(t.codes, int.widen(four >> 24) << 2)
-                        let e3: u64 = int.widen(c3)
-                        word |= (e3 & 0xffff) << (bits & 63)
-                        bits = int.wrapping_add(bits, e3 >> 16)
-                        from = int.wrapping_add(from, 4)
-                        if from < stop || record >> 28 != FILLER {
-                            continue
-                        }
-                    }
                 }
             }
             from = stop
