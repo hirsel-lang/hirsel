@@ -882,7 +882,9 @@ entry whose `signature` digest equals the digest of `F`.
 1. **Interning.** A loader holds one image per module digest. Loading a digest that is
    already installed returns a handle to the same image and installs nothing, so a thousand
    Places from one release share one copy of its code, and returning to an earlier release
-   that is still installed compiles and installs nothing.
+   that is still installed compiles and installs nothing. Repeating admission verifies
+   the supplied bytes against the digest again and returns the same key. Concurrent
+   admissions of that digest publish a single image and consume its budget once.
 2. **Counts.** An image is alive while any `Code` names it. A slot's current code holds one
    count. A unit holds one from its spawn until its end is published. A worker's table
    holds one per row. A call takes no count: it borrows a handle its caller already owns.
