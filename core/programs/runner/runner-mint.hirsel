@@ -23,7 +23,7 @@ pub opaque type MintRequest[I: send, G: send]: send {
 }
 
 pub opaque type CallGrant[G: send]: send {
-    to: Sender[MintRequest[(), G]],
+    to: Sender[MintRequest[(), GrantSeed[G]]],
     entries: Arc[triggers.Entries],
 }
 
@@ -72,33 +72,39 @@ fn serve_mint[S: send, H: shareable + inert + send, I: send, G: send](
     }
 }
 
-type BindReading: send {
+pub opaque type GrantReading: send {
     source: store.ReaderSource,
     head: Latest[store.Snapshot],
 }
 
-type BindSeed[G: send]: send {
-    grant: G,
-    reading: Option[BindReading],
+/// Open once for a direct or packed caller. Each invocation samples the latest durable head.
+pub fn grant_reading(mut db: store.Db) -> Result[GrantReading, store.Error] waits {
+    let branch = store.main_branch(db)
+    let head = store.follow(mut db, branch)?
+    Ok(GrantReading(source: store.reader_source(db), head: take head))
 }
 
-fn serve_bind_mint[S: send, H: shareable + inert + send, G: send](
+fn copy_grant_reading(r: GrantReading) -> GrantReading {
+    GrantReading(source: store.copy_reader_source(r.source), head: latest.handle(r.head))
+}
+
+type GrantSeed[G: send]: send {
+    grant: G,
+    reading: Option[GrantReading],
+}
+
+fn serve_read_mint[S: send, H: shareable + inert + send, G: send](
     take mint: Mint[S, H, (), G],
     take h: H,
-    take inbox: Receiver[MintRequest[(), BindSeed[G]]],
-    take reading: Option[BindReading],
+    take inbox: Receiver[MintRequest[(), GrantSeed[G]]],
+    take reading: Option[GrantReading],
 ) waits {
     while let Ok(take request) = channel.receive(inbox) {
         let made = match mint_once(mint, h, ()) {
-            Ok(take g) => Ok(BindSeed(
+            Ok(take g) => Ok(GrantSeed(
                 grant: take g,
                 reading: match reading {
-                    Some(
-                        r,
-                    ) => Some(BindReading(
-                        source: store.copy_reader_source(r.source),
-                        head: latest.handle(r.head),
-                    )),
+                    Some(r) => Some(copy_grant_reading(r)),
                     None => None,
                 },
             )),
@@ -116,9 +122,9 @@ type MintStart[S: send, H: shareable + inert + send, I: send, G: send, R: send]:
 
 type GrantStart[G: send, H: shareable + inert + send, S: send]: send {
     attempt: Option[MintStart[S, H, TriggerContext, G, G]],
-    call: Option[(MintStart[S, H, (), G, G], triggers.Entries)],
+    call: Option[(MintStart[S, H, (), G, GrantSeed[G]], triggers.Entries)],
     claim: Option[MintStart[S, H, (), G, G]],
-    bind: Option[MintStart[S, H, (), G, BindSeed[G]]],
+    bind: Option[MintStart[S, H, (), G, GrantSeed[G]]],
     watch: Option[WatchStart[G]],
 }
 
@@ -166,7 +172,7 @@ fn watch_start[G: send, H: shareable + inert + send, S: send](
 type BindReader[G: send]: send {
     reader: store.Reader,
     head: Latest[store.Snapshot],
-    mint: Sender[MintRequest[(), BindSeed[G]]],
+    mint: Sender[MintRequest[(), GrantSeed[G]]],
     live: StaticFn[fn(G, store.Reader, store.Snapshot, Bytes) -> std.stream_watch.Verdict waits],
     steps: u64,
     inbox: Receiver[std.stream_watch.Probe],
@@ -209,7 +215,7 @@ fn serve_bind_reader[G: send](
     let mut grant: Option[G] = None
     while let Ok(take probe) = channel.receive(job.inbox) {
         if option.is_none(grant) {
-            if let Ok(BindSeed(grant: take made, ..)) = ask_mint(job.mint, ()) {
+            if let Ok(GrantSeed(grant: take made, ..)) = ask_mint(job.mint, ()) {
                 grant = Some(take made)
             }
         }
@@ -345,7 +351,7 @@ pub opaque type PlaceGrants[G: send] {
     attempts: Option[Sender[MintRequest[TriggerContext, G]]],
     calls: Option[CallGrant[G]],
     claims: Option[Sender[MintRequest[(), G]]],
-    binds: Option[Sender[MintRequest[(), BindSeed[G]]]],
+    binds: Option[Sender[MintRequest[(), GrantSeed[G]]]],
     probes: Option[Watching],
     workers: List[Task[()]],
 }
@@ -372,26 +378,53 @@ fn start_grants[G: send, H: shareable + inert + send, S: send](
     start_read_grants(tasks, h, take starting, None)
 }
 
-fn watch_reading[G: send, H: shareable + inert + send, S: send](
+fn grant_readers[G: send, H: shareable + inert + send, S: send](
     mut db: store.Db,
     starting: GrantStart[G, H, S],
-) -> Result[Option[(store.Reader, BindReading)], store.Error] waits {
-    if option.is_none(starting.watch) {
+) -> Result[Option[(Option[store.Reader], GrantReading)], store.Error] waits {
+    if option.is_none(starting.watch) && option.is_none(starting.call) {
         return Ok(None)
     }
-    let served = store.main_branch(db)
-    let head = store.follow(mut db, served)?
-    Ok(Some((
-        store.app_reader(store.reader(db)?),
-        BindReading(source: store.reader_source(db), head: take head),
-    )))
+    let access = grant_reading(mut db)?
+    let probe = if option.is_some(starting.watch) {
+        Some(store.app_reader(store.reader(db)?))
+    } else {
+        None
+    }
+    Ok(Some((take probe, take access)))
+}
+
+// The sessions get their senders before the Store opens. Deliver the matching
+// read handles with the existing mint reply, without a second trip to the Head.
+fn spawn_read_mint[S: send, H: shareable + inert + send, G: send](
+    tasks: Tasks,
+    h: H,
+    take starting: MintStart[S, H, (), G, GrantSeed[G]],
+    take access: Option[GrantReading],
+    mut workers: List[Task[()]],
+) -> Sender[MintRequest[(), GrantSeed[G]]] {
+    let MintStart(mint: take m, to: take to, inbox: take inbox) = take starting
+    let allowance = m.mint_bytes
+    list.push(
+        mut workers,
+        task.spawn(
+            tasks,
+            bytes allowance,
+            take m,
+            store.copy_env(h),
+            take inbox,
+            take access,
+            serve_read_mint,
+        ),
+    )
+    take to
 }
 
 fn start_read_grants[G: send, H: shareable + inert + send, S: send](
     tasks: Tasks,
     h: H,
     take starting: GrantStart[G, H, S],
-    take reading: Option[(store.Reader, BindReading)],
+    take reading: Option[(Option[store.Reader], GrantReading)],
 ) -> PlaceGrants[G] {
     let GrantStart(
         attempt: take attempt,
@@ -409,7 +442,16 @@ fn start_read_grants[G: send, H: shareable + inert + send, S: send](
         Some(
             (take m, take entries),
         ) => Some(CallGrant(
-            to: spawn_mint(tasks, h, take m, mut workers),
+            to: spawn_read_mint(
+                tasks,
+                h,
+                take m,
+                match reading {
+                    Some((_, access)) => Some(copy_grant_reading(access)),
+                    None => None,
+                },
+                mut workers,
+            ),
             entries: arc.new(take entries),
         )),
         None => None
@@ -419,29 +461,14 @@ fn start_read_grants[G: send, H: shareable + inert + send, S: send](
         None => None
     }
     let (take watch_reader, take access) = match take reading {
-        Some((take reader, take data)) => {
+        Some((Some(take reader), take data)) => {
             let head = latest.handle(data.head)
             (Some((take reader, take head)), Some(take data))
         },
-        None => (None, None),
+        Some((None, _)) | None => (None, None),
     }
     let binds = match take bind_mint {
-        Some(MintStart(mint: take m, to: take to, inbox: take inbox)) => {
-            let allowance = m.mint_bytes
-            list.push(
-                mut workers,
-                task.spawn(
-                    tasks,
-                    bytes allowance,
-                    take m,
-                    store.copy_env(h),
-                    take inbox,
-                    take access,
-                    serve_bind_mint,
-                ),
-            )
-            Some(take to)
-        },
+        Some(take m) => Some(spawn_read_mint(tasks, h, take m, take access, mut workers)),
         None => None,
     }
     let reader_mint = match binds {
@@ -495,8 +522,17 @@ pub fn watched_grant_task[G: send, H: shareable + inert + send, S: send](
     mut db: store.Db,
 ) -> Result[PlaceGrants[G], store.Error] waits {
     let starting = watch_start(grant_start(take given), Some(copy_wire(w)))
-    let reading = watch_reading(mut db, starting)?
+    let reading = grant_readers(mut db, starting)?
     Ok(start_read_grants(tasks, h, take starting, take reading))
+}
+
+pub fn call_grant_task[G: send, H: shareable + inert + send, S: send](
+    tasks: Tasks,
+    h: H,
+    take given: Grants[G, H, S],
+    reading: GrantReading,
+) -> PlaceGrants[G] {
+    start_read_grants(tasks, h, grant_start(take given), Some((None, copy_grant_reading(reading))))
 }
 
 pub fn grant_task[G: send, H: shareable + inert + send, S: send](
@@ -571,9 +607,9 @@ fn ask_mint[I: send, G: send](
 type JobGrant[
     G: send,
 ]: send =
-    Direct(G)
-    | FromCall(Sender[MintRequest[(), G]])
-    | FromAttempt(Sender[MintRequest[TriggerContext, G]], TriggerContext)
+    Direct(G, GrantReading)
+    | FromCall(Sender[MintRequest[(), GrantSeed[G]]])
+    | FromAttempt(Sender[MintRequest[TriggerContext, G]], TriggerContext, GrantReading)
     | FromHttp(Box[HttpMint[G]])
 
 type GrantedBody[
@@ -581,8 +617,21 @@ type GrantedBody[
     A,
     R,
 ]: send =
-    GrantedCall(StaticFn[fn(G, Caller, take A) -> Result[R, Capacity] waits])
-    | GrantedAttempt(StaticFn[fn(G, TriggerContext, Caller, take A) -> Result[R, Capacity] waits])
+    GrantedCall(
+        StaticFn[fn(G, store.Reader, store.Snapshot, Caller, take A) -> Result[R, Capacity] waits],
+    )
+    | GrantedAttempt(
+        StaticFn[
+            fn(
+                G,
+                store.Reader,
+                store.Snapshot,
+                TriggerContext,
+                Caller,
+                take A,
+            ) -> Result[R, Capacity] waits,
+        ],
+    )
 
 type Job[G: send, A, R]: send {
     f: GrantedBody[G, A, R],
@@ -609,21 +658,24 @@ fn adapt_granted[G: send, A, R](take j: Job[G, A, R]) -> Outcome waits {
             reply_max: reply_max,
         ) = take j
         let context = match (f, view source) {
-            (GrantedAttempt(_), FromAttempt(_, ctx)) => Some(share_trigger_context(ctx)),
+            (GrantedAttempt(_), FromAttempt(_, ctx, _)) => Some(share_trigger_context(ctx)),
             (
                 GrantedAttempt(_),
                 runner.Direct(..) | runner.FromCall(..) | runner.FromHttp(..)
             ) => return Refused(NotAllowed),
-            (runner.GrantedCall(..) | runner.GrantedAttempt(..), _) => None,
+            (GrantedCall(_), _) => None,
         }
-        let grants = match take source {
-            Direct(take value) => take value,
+        let minted = match take source {
+            Direct(
+                take value,
+                take access,
+            ) => GrantSeed(grant: take value, reading: Some(take access)),
             FromCall(to) => match ask_mint(to, ()) {
                 Ok(take value) => take value,
                 Error(take fault) => return Failed(take fault),
             },
-            FromAttempt(to, take ctx) => match ask_mint(to, take ctx) {
-                Ok(take value) => take value,
+            FromAttempt(to, take ctx, take access) => match ask_mint(to, take ctx) {
+                Ok(take value) => GrantSeed(grant: take value, reading: Some(take access)),
                 Error(take fault) => return Failed(take fault),
             },
             // The request's admission is checked again after the mint, and once the grant is
@@ -647,11 +699,34 @@ fn adapt_granted[G: send, A, R](take j: Job[G, A, R]) -> Outcome waits {
             Ok(take decoded) => take decoded,
             Error(e) => return Refused(Malformed(bad(e))),
         }
+        let GrantSeed(
+            grant: take grants,
+            reading: Some(GrantReading(source: take access, head: take head)),
+        ) = take minted else {
+            return Refused(NotAllowed)
+        }
+        let reader = match store.deferred_app_reader(take access) {
+            Ok(take made) => take made,
+            Error(take why) => {
+                if let Full(Allocation(cap)) = why {
+                    return Failed(OutOfBytes(capacity_room(cap)))
+                }
+                return Failed(Gone)
+            },
+        }
+        let snap = latest.read(head)
         let run = match f {
-            GrantedCall(body) => (code.callable(body))(grants, caller, take a),
+            GrantedCall(body) => (code.callable(body))(grants, reader, snap, caller, take a),
             GrantedAttempt(
                 body,
-            ) => (code.callable(body))(grants, option.unwrap(take context), caller, take a),
+            ) => (code.callable(body))(
+                grants,
+                reader,
+                snap,
+                option.unwrap(take context),
+                caller,
+                take a,
+            ),
         }
         match take run {
             Ok(take r) => encoded(cr, r, reply_max),
@@ -712,7 +787,7 @@ fn registry_call_grants[G: send, H: shareable + inert + send](
     }
 }
 
-fn call_mint_of[G: send](grant: CallGrant[G]) -> Sender[MintRequest[(), G]] {
+fn call_mint_of[G: send](grant: CallGrant[G]) -> Sender[MintRequest[(), GrantSeed[G]]] {
     channel.sender(grant.to)
 }
 
@@ -738,7 +813,7 @@ fn registered_grant_bytes[G: send, H: shareable + inert + send, S: send](
     c: Grants[G, H, S],
 ) -> Result[u64, Capacity] {
     let attempt_inbox = option.unwrap(charge.channel(bytes[MintRequest[TriggerContext, G]], 1u64))
-    let call_inbox = option.unwrap(charge.channel(bytes[MintRequest[(), G]], 1u64))
+    let call_inbox = option.unwrap(charge.channel(bytes[MintRequest[(), GrantSeed[G]]], 1u64))
     let mut total = 0u64
     if let Some(m) = c.attempt {
         total = add_place_bytes(total, mint_task_bytes(m)?)?
@@ -749,11 +824,12 @@ fn registered_grant_bytes[G: send, H: shareable + inert + send, S: send](
         total = add_place_bytes(total, call_inbox)?
     }
     if let Some(m) = c.claim {
+        let claim_inbox = option.unwrap(charge.channel(bytes[MintRequest[(), G]], 1u64))
         total = add_place_bytes(total, mint_task_bytes(m)?)?
-        total = add_place_bytes(total, call_inbox)?
+        total = add_place_bytes(total, claim_inbox)?
     }
     if let Some(m) = c.bind {
-        let bind_inbox = option.unwrap(charge.channel(bytes[MintRequest[(), BindSeed[G]]], 1u64))
+        let bind_inbox = option.unwrap(charge.channel(bytes[MintRequest[(), GrantSeed[G]]], 1u64))
         total = add_place_bytes(total, mint_task_bytes(m)?)?
         total = add_place_bytes(total, bind_inbox)?
     }

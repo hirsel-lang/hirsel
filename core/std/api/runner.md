@@ -29,7 +29,7 @@ per-caller grant and no `Arc[G]`. Your application does both:
   gives Close 1013 or HTTP 503 or 500.
 - **Authorization** is your entry bodies. Transact, query and granted bodies
   receive the Caller and decide access in their own code, for example by reading
-  a membership row in the same transaction.
+  a membership row. A granted body checks the row in its fixed Snapshot.
 
 With no binding, or when the binding answers `Anonymous`, every session gets a
 fresh, unguessable anonymous Caller (issuer 1, 16 random bytes drawn at Hello).
@@ -198,13 +198,21 @@ outcomes are:
 - `Failed(OutOfBytes)`: the body exhausts n after entry;
 - `Failed(Raised)`: the body faults.
 
-The decoder's peak memory therefore counts against n. `start(r, tasks, g, caller, key,
-arg)` spawns a task under the entry's `bytes n` that holds the grant g and decodes and runs
-the granted entry, a body `fn(G, Caller, take A) -> Result[R, Capacity] waits`. A trigger
-moves its attempt's `G` into `start`. A wire call reaches a granted entry only when the
-place's `PlaceConfig.grants.call` lists it; the call's task first asks the `call` mint
-for its g and then runs as `start` does; each wire call then runs with its own
-freshly minted `G`, so no call consumes or shares another's. Otherwise a wire call to a
+A granted entry has type
+`fn(G, store.Reader, store.Snapshot, Caller, take A) -> Result[R, Capacity] waits`.
+It borrows an application Reader and the latest durable main branch Snapshot from
+the Place's Store. The Snapshot includes commits acknowledged before the caller
+sent the call and stays fixed even while the body waits. The task takes it from
+a follow handle without asking the Head to close a commit group. The mint reply,
+decoder and Reader share the entry's `bytes n`. The Reader reserves pager pins
+on the first Tiered read. Both handles drop when the call ends or is cancelled.
+
+For direct use, obtain `reading` once with `grant_reading(mut db)` and pass it to
+`start(r, tasks, g, reading, caller, key, arg)`. For a standalone call mint use
+`call_grant_task(tasks, h, grants, reading)`. Managed Places supply the handles
+when they open the Store. A wire call reaches the entry only when the Place's
+`PlaceConfig.grants.call` lists it. The call's task asks the mint once for its
+own fresh `G`. Otherwise a wire call to a
 granted entry is `Refused(NotAllowed)`, whatever the place's `Wire`. A spawn the place cannot grant returns `Budget`. `finish` joins
 that task, and a task that fails or is cancelled gives `Failed(Raised)`. A key that
 names no entry of the kind being asked for gives `NoEntry`.
@@ -628,7 +636,7 @@ A transaction uses `triggers.write(mut tx, tables, entries, target, arg, when)`
 with a typed entry reference from `triggers.transact`, `triggers.transact_via` or
 `triggers.granted` or `triggers.granted_attempt`. The latter names a body registered with
 `runner.granted_attempt`. Its signature is
-`fn(G, TriggerContext, Caller, take A) -> Result[R, Capacity] waits`, and it can run only
+`fn(G, store.Reader, store.Snapshot, TriggerContext, Caller, take A) -> Result[R, Capacity] waits`, and it can run only
 as a trigger attempt. `triggers.transact_via(definition, run)` names an entry registered with
 `transact_via_recovered` or `transact_via_unrecovered`, so a trigger body behind an access
 module takes a `Principal` instead of a raw Caller.
@@ -640,7 +648,8 @@ snapshot or `triggers.fetch_outcome` in a transaction.
 The `attempt` mint receives a view of the attempt's `TriggerContext`. A body registered
 with `runner.granted_attempt` uses that context with `trigger_call` to
 invoke a fenced transaction and with `trigger_boundary` to check its attempt and
-any committed cancel request before an outside step. `trigger_snapshot` returns a
+any committed cancel request before an outside step. To see writes made since entry,
+`trigger_snapshot` checks the attempt again and returns a
 read-only store snapshot for the current attempt, with a `store.Reader` to read it through, so the run can read rows off
 the write lock with zero bucket round trips; a stale or cancelled attempt gets an error instead.
 Prefer `trigger_snapshot` over a read-only `trigger_call` (`register_attempt`) for reading immutable

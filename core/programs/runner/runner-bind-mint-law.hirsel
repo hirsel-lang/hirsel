@@ -1,4 +1,5 @@
 type Probe: send {
+    rows: store.Table[u64, u64],
     seed: u64,
     kind: u64,
     serial: u64,
@@ -28,49 +29,67 @@ fn probe_seed(report: Sender[u64]) -> ProbeSeed {
     ProbeSeed(seed: 7u64, serials: take serials, report: channel.sender(report))
 }
 
-fn probe_make(s: ProbeSeed, kind: u64) -> Result[Probe, Capacity] {
+fn probe_make(s: ProbeSeed, h: Hd, kind: u64) -> Result[Probe, Capacity] {
     let serial = match channel.try_receive(s.serials) {
         Ok(n) => n,
         Error(_) => 0u64,
     }
     result.unwrap(channel.try_send(s.report, kind * 100u64 + serial))
-    Ok(Probe(seed: s.seed, kind: kind, serial: serial, report: channel.sender(s.report)))
+    Ok(Probe(
+        rows: clone(h.t),
+        seed: s.seed,
+        kind: kind,
+        serial: serial,
+        report: channel.sender(s.report),
+    ))
 }
 
-fn probe_call(s: ProbeSeed, unused_handles: Hd, _call: ()) -> Result[Probe, Capacity] {
-    probe_make(s, 1u64)
+fn probe_call(s: ProbeSeed, h: Hd, _call: ()) -> Result[Probe, Capacity] {
+    probe_make(s, h, 1u64)
 }
 
-fn probe_bind(s: ProbeSeed, unused_handles: Hd, _bind: ()) -> Result[Probe, Capacity] {
-    probe_make(s, 3u64)
+fn probe_bind(s: ProbeSeed, h: Hd, _bind: ()) -> Result[Probe, Capacity] {
+    probe_make(s, h, 3u64)
 }
 
-fn probe_attempt(
-    s: ProbeSeed,
-    unused_handles: Hd,
-    _context: runner.TriggerContext,
-) -> Result[Probe, Capacity] {
-    probe_make(s, 2u64)
+fn probe_attempt(s: ProbeSeed, h: Hd, _context: runner.TriggerContext) -> Result[Probe, Capacity] {
+    probe_make(s, h, 2u64)
 }
 
 fn granted_list[G, A: codec, R](
-    f: StaticFn[fn(G, runner.Caller, take A) -> Result[R, Capacity] waits],
+    f: StaticFn[
+        fn(G, store.Reader, store.Snapshot, runner.Caller, take A) -> Result[R, Capacity] waits,
+    ],
 ) -> triggers.Entries {
     let mut entries = triggers.empty_entries()
     result.unwrap(triggers.allow(mut entries, result.unwrap(triggers.granted(f))))
     take entries
 }
 
-fn probed(g: Probe, caller: runner.Caller, take unused: u64) -> Result[ProbeReply, Capacity] {
-    Ok(ProbeReply(seed: g.seed, kind: g.kind, serial: g.serial, caller: clone(caller)))
+fn probed(
+    g: Probe,
+    reader: store.Reader,
+    snap: store.Snapshot,
+    caller: runner.Caller,
+    take unused: u64,
+) -> Result[Option[ProbeReply], Capacity] waits {
+    if caller.subject != b"\x02"
+        || result.unwrap(store.get(reader, snap, g.rows, 5u64)) != Some(5u64)
+        || result.unwrap(store.get(reader, snap, g.rows, 6u64)) == Some(6u64) {
+        return Ok(None)
+    }
+    Ok(Some(ProbeReply(seed: g.seed, kind: g.kind, serial: g.serial, caller: clone(caller))))
 }
 
 fn probed_run(
     g: Probe,
+    _reader: store.Reader,
+    snap: store.Snapshot,
     ctx: runner.TriggerContext,
     _caller: runner.Caller,
     take k: u64,
 ) -> Result[u64, Capacity] waits {
+    assert(store.version(snap) >= triggers.run_id(runner.trigger_attempt(ctx)).version)
     result.unwrap(runner.trigger_boundary(ctx))
     assert(triggers.number(runner.trigger_attempt(ctx)) == 1u64)
     result.unwrap(channel.send(g.report, 1000u64 + g.kind * 100u64 + g.serial))
@@ -298,7 +317,7 @@ pub fn law_bind_granted(
     }
     let attempted = both_are(logged_attempt(mut log, clock, reports), 201u64, 1201u64)
     let called = if let Returned(
-        r,
+        Some(r),
     ) = result.unwrap(fixture.call(mut c, probe_entry, 0u64, 2000u32)).answer {
         r.seed == 7u64
             && r.kind == 1u64
@@ -322,6 +341,16 @@ pub fn law_bind_granted(
         ),
     )
     let call_minted = call_record == 101u64 && quiet(reports)
+    // A reply on this connection precedes the very next grant, even on a different worker.
+    let Returned(Ok(_)) = result.unwrap(fixture.call(mut c, put_entry, 6u64, 2000u32)).answer else {
+        fail("could not revoke access")
+    }
+    let Returned(
+        None,
+    ) = result.unwrap(fixture.call(mut c, probe_entry, 0u64, 2000u32)).answer else {
+        fail("the grant ignored a revocation already acknowledged to this caller")
+    }
+    assert(next_report(clock, reports) == 102u64 && quiet(reports))
     let probe_keys = result.unwrap(fixture.entry_keys(probe_place))
     let address = option.unwrap(fixture.status(wired).addr)
     let rejected = match wire_client.connect_for(
