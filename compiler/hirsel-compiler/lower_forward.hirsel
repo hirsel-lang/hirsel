@@ -4469,3 +4469,909 @@ fn shift_slot_groups(mut groups: List[(u32, u32)], elim_ranges: List[(u64, u64)]
     }
     groups = take kept
 }
+
+// A list push of an element that a call builds. `block` calls it and checks for room, `fits`
+// takes the element past the last one, `grows` reserves one, and `join` starts by storing the
+// `stores` words of the element at `element`. The call returns through the `words` slots from
+// `low`, and word `k` of its result is word `offset + k` of the element.
+type PushPlan: plain {
+    block: u64,
+    call: u64,
+    fits: u64,
+    grows: u64,
+    join: u64,
+    low: u64,
+    words: u64,
+    offset: u64,
+    stores: u64,
+    element: ir.ValueId,
+    spare: ir.ValueId,
+    grown: ir.ValueId,
+    longer: u64
+}
+
+fn pure_word(inst: ir.Inst) -> bool {
+    match inst {
+        ir.Const(..) | ir.Literal(..) | ir.Compare(..) | ir.Read(..) => true,
+        ir.Binary(fail: f, ..) | ir.Place(fail: f, ..) => f == None,
+        ir.Locate(..) | ir.Store(..) | ir.Drop(..) | ir.Tick(..) | ir.Call(..) => false,
+    }
+}
+
+// The value and the field that `a` is, when it is one word of what a value points to.
+fn word_of(b: ir.Body, a: ir.AddressId) -> Option[(u32, u64)] {
+    let row = b.addresses[int.widen(a.id)]
+    if row.steps.len != 1 {
+        return None
+    }
+    if let ir.ValueBase(v) = row.base {
+        if let ir.Field(f) = b.steps[int.widen(row.steps.start)] {
+            return Some((v.id, int.widen(f)))
+        }
+    }
+    None
+}
+
+// The instruction of `from .. to` that defines value `v`.
+fn defined_in(b: ir.Body, from: u64, to: u64, v: u32) -> Option[ir.Inst] {
+    for k in from .. to {
+        if let ir.Const(result: r, ..)
+            | ir.Binary(result: r, ..)
+            | ir.Compare(result: r, ..)
+            | ir.Read(result: r, ..) = b.insts[k] {
+            if r.id == v {
+                return Some(b.insts[k])
+            }
+        }
+    }
+    None
+}
+
+fn const_in(b: ir.Body, from: u64, to: u64, v: u32) -> Option[u64] {
+    if let ir.Const(bits: n, ..) = defined_in(b, from, to, v)? {
+        return Some(n)
+    }
+    None
+}
+
+fn jump_with(b: ir.Body, t: u64) -> Option[(u64, ir.ValueId)] {
+    let ir.Jump(e) = b.blocks[t].term else {
+        return None
+    }
+    let edge = b.edges[int.widen(e.id)]
+    if edge.args.len != 1 {
+        return None
+    }
+    Some((int.widen(edge.target.id), b.pool[int.widen(edge.args.start)]))
+}
+
+fn push_at(b: ir.Body, widths: List[u64], t: u64) -> Option[PushPlan] {
+    let ir.Branch(yes: y, no: n, ..) = b.blocks[t].term else {
+        return None
+    }
+    let fit_edge = b.edges[int.widen(y.id)]
+    let grow_edge = b.edges[int.widen(n.id)]
+    let fits: u64 = int.widen(fit_edge.target.id)
+    let grows: u64 = int.widen(grow_edge.target.id)
+    if fits == grows || fit_edge.args.len != 0 || grow_edge.args.len != 0 {
+        return None
+    }
+    let lo: u64 = int.widen(b.blocks[t].insts.start)
+    let end = ir.end(b.blocks[t].insts)
+    let mut k = end
+    while k > lo && pure_word(b.insts[k - 1]) {
+        k -= 1
+    }
+    if k == lo {
+        return None
+    }
+    k -= 1
+    let ir.Call(call: id) = b.insts[k] else {
+        return None
+    }
+    let words = widths[int.widen(id.id)]
+    let row = b.calls[int.widen(id.id)]
+    let ir.Direct(_) = row.callee else {
+        return None
+    }
+    if words < 3 || row.results.len != 0 || row.args.len == 0 {
+        return None
+    }
+    let ir.ByAddress(home) = b.args[int.widen(row.args.start)] else {
+        return None
+    }
+    let top: u64 = int.widen(addr_slot(b, home)?)
+    if top + 1 < words {
+        return None
+    }
+    let grow = b.blocks[grows].insts
+    if grow.len == 0 {
+        return None
+    }
+    let last = ir.end(grow) - 1
+    let ir.Call(call: reserve) = b.insts[last] else {
+        return None
+    }
+    for i in int.widen(grow.start) .. last {
+        if !pure_word(b.insts[i]) {
+            return None
+        }
+    }
+    let grower = b.calls[int.widen(reserve.id)]
+    let ir.Runtime(name) = grower.callee else {
+        return None
+    }
+    if !ir.spelled(b, name, "list_reserve") || grower.results.len != 1 || grower.args.len < 3 {
+        return None
+    }
+    let at: u64 = int.widen(grower.args.start)
+    let (
+        ir.ByValue(list),
+        ir.ByValue(size),
+        ir.ByValue(count),
+    ) = (b.args[at], b.args[at + 1], b.args[at + 2]) else {
+        return None
+    }
+    let stride = const_in(b, int.widen(grow.start), last, size.id)?
+    if const_in(b, k + 1, end, count.id) != Some(1) {
+        return None
+    }
+    let (join, grown) = jump_with(b, grows)?
+    let (same, spare) = jump_with(b, fits)?
+    if join != same
+        || b.pool[int.widen(grower.results.start)] != grown
+        || b.blocks[join].params.len != 1 {
+        return None
+    }
+    let fit = b.blocks[fits].insts
+    let from: u64 = int.widen(fit.start)
+    let mut stored: Option[(u64, ir.AddressId, ir.ValueId)] = None
+    for i in from .. ir.end(fit) {
+        if let ir.Store(address: a, value: v) = b.insts[i] {
+            if stored != None {
+                return None
+            }
+            stored = Some((i, a, v))
+        } else if !pure_word(b.insts[i]) {
+            return None
+        }
+    }
+    let (longer, length_at, length) = stored?
+    let ir.Binary(
+        op: ir.Add,
+        left: len,
+        right: one,
+        ..,
+    ) = defined_in(b, from, longer, length.id)? else {
+        return None
+    }
+    let ir.Read(address: len_at, ..) = defined_in(b, k + 1, end, len.id)? else {
+        return None
+    }
+    if word_of(b, length_at) != Some((list.id, 1))
+        || word_of(b, len_at) != Some((list.id, 1))
+        || one != count {
+        return None
+    }
+    let ir.Binary(
+        op: ir.Add,
+        left: data,
+        right: past,
+        ..,
+    ) = defined_in(b, from, ir.end(fit), spare.id)? else {
+        return None
+    }
+    let ir.Read(address: data_at, ..) = defined_in(b, from, ir.end(fit), data.id)? else {
+        return None
+    }
+    let ir.Binary(
+        op: ir.Mul,
+        left: index,
+        right: by,
+        ..,
+    ) = defined_in(b, from, ir.end(fit), past.id)? else {
+        return None
+    }
+    if word_of(b, data_at) != Some((list.id, 0))
+        || index != len
+        || const_in(b, from, ir.end(fit), by.id) != Some(stride) {
+        return None
+    }
+    let element = ir.param(b, join, 0)
+    let low = top + 1 - words
+    let mut stores = 0u64
+    let mut offset: Option[u64] = None
+    let mut j: u64 = int.widen(b.blocks[join].insts.start)
+    while j + 1 < ir.end(b.blocks[join].insts) {
+        let (
+            ir.Place(address: a, fail: None),
+            ir.Store(address: s, value: v),
+        ) = (b.insts[j], b.insts[j + 1]) else {
+            break
+        }
+        let Some((base, field)) = word_of(b, a) else {
+            break
+        }
+        if a != s || base != element.id {
+            break
+        }
+        if let Some(k) = result_word(b, k + 1, end, low, words, v) {
+            if field < k || offset != None && offset != Some(field - k) {
+                return None
+            }
+            offset = Some(field - k)
+        }
+        stores += 1
+        j += 2
+    }
+    let offset = offset?
+    if offset + words > stores || stores * 8 > stride {
+        return None
+    }
+    let mut filled: List[bool] = []
+    ir.fill(mut filled, stores, false)
+    for i in 0u64 .. stores {
+        let ir.Place(
+            address: a,
+            ..,
+        ) = b.insts[int.widen::[u32, u64](b.blocks[join].insts.start) + 2 * i] else {
+            return None
+        }
+        let (_, field) = word_of(b, a)?
+        if field >= stores || filled[field] {
+            return None
+        }
+        filled[field] = true
+    }
+    Some(PushPlan(
+        block: t,
+        call: k,
+        fits: fits,
+        grows: grows,
+        join: join,
+        low: low,
+        words: words,
+        offset: offset,
+        stores: stores,
+        element: element,
+        spare: spare,
+        grown: grown,
+        longer: longer,
+    ))
+}
+
+// The word of the result that `v` is, when `from .. to` reads it from the slots from `low`.
+fn result_word(b: ir.Body, from: u64, to: u64, low: u64, words: u64, v: ir.ValueId) -> Option[u64] {
+    let ir.Read(address: a, ..) = defined_in(b, from, to, v.id)? else {
+        return None
+    }
+    let s: u64 = int.widen(addr_slot(b, a)?)
+    if s < low || s >= low + words {
+        return None
+    }
+    Some(low + words - 1 - s)
+}
+
+// Whether a callee given a value of type `t` could change the length or the storage of a list
+// whose elements are `n` words. `changes` holds where the callee may write what it reaches.
+fn reaches_list(
+    m: source.syntax.Module,
+    c: check.Checked,
+    n: u64,
+    t: u32,
+    changes: bool,
+    mut seen: List[(u32, bool)],
+) -> bool {
+    if int.widen(t) < types.FIRST_COMPOSITE || list.contains(seen, (t, changes)) {
+        return false
+    }
+    ir.push(mut seen, (t, changes))
+    match c.tys[int.widen(t)] {
+        types.Fixed | types.StaticFnOf(_) | types.SimdOf(..) | types.FrozenBuffer => false,
+        types.ListOf(e) => {
+            changes && words(m, c, e) == n || reaches_list(m, c, n, e, changes, mut seen)
+        }
+        types.BoxOf(e)
+            | types.ArcOf(e)
+            | types.RcOf(e)
+            | types.OptionOf(e)
+            | types.InlineOf(element: e, ..) => reaches_list(m, c, n, e, changes, mut seen),
+        types.ViewParamOf(e) | types.OptionViewOf(payload: e, ..) => {
+            reaches_list(m, c, n, e, false, mut seen)
+        }
+        types.CellOf(e) => reaches_list(m, c, n, e, true, mut seen),
+        types.MapOf(k: k, v: v) => {
+            reaches_list(m, c, n, k, changes, mut seen)
+                || reaches_list(m, c, n, v, changes, mut seen)
+        }
+        types.ResultOf(ok: x, err: y) => {
+            reaches_list(m, c, n, x, changes, mut seen)
+                || reaches_list(m, c, n, y, changes, mut seen)
+        }
+        types.TupleOf(head: x, rest: y) => {
+            reaches_list(m, c, n, x, changes, mut seen)
+                || reaches_list(m, c, n, y, changes, mut seen)
+        }
+        types.RecordOf(r) => {
+            let row = m.records[int.widen(r)]
+            if row.is_scoped {
+                return true
+            }
+            for i in check.low(row.fields) .. check.high(row.fields) {
+                if reaches_list(m, c, n, c.field_ty[i], changes, mut seen) {
+                    return true
+                }
+            }
+            false
+        }
+        types.SumOf(s) => {
+            if m.sums[int.widen(s)].is_scoped {
+                return true
+            }
+            let variants = m.sums[int.widen(s)].variants
+            for v in check.low(variants) .. check.high(variants) {
+                let fields = m.variants[v].fields
+                for i in check.low(fields) .. check.high(fields) {
+                    if reaches_list(m, c, n, c.field_ty[i], changes, mut seen) {
+                        return true
+                    }
+                }
+            }
+            false
+        }
+        types.Formal(..)
+            | types.Applied(..)
+            | types.SecretOf(_)
+            | types.ServedOf(_)
+            | types.CallOf(_)
+            | types.CodeOf(_)
+            | types.SenderOf(_)
+            | types.ReceiverOf(_)
+            | types.SharedOf(_)
+            | types.RegionParam
+            | types.Stream(..)
+            | types.CompactRef(..)
+            | types.ClientOf(_)
+            | types.InboxOf(_)
+            | types.TaskOf(_)
+            | types.TaskSetOf(_)
+            | types.LatestOf(_)
+            | types.PublisherOf(_)
+            | types.ReaderOf(_)
+            | types.ColumnsOf(_)
+            | types.CallableOf(..) => true,
+    }
+}
+
+fn leaves_list(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut p: Program,
+    b: ir.Body,
+    plan: PushPlan,
+) -> bool {
+    let ir.Call(call: id) = b.insts[plan.call] else {
+        return false
+    }
+    let ir.Direct(f) = b.calls[int.widen(id.id)].callee else {
+        return false
+    }
+    if int.widen(f) >= list.len(c.signatures) {
+        return false
+    }
+    let sig = signature_of(c, mut p, int.widen(f))
+    let mut seen: List[(u32, bool)] = []
+    for i in 0u64 .. list.len(sig.params) {
+        let changes = sig.modes[i] == source.syntax.MUT
+        if reaches_list(m, c, plan.stores, sig.params[i], changes, mut seen) {
+            return false
+        }
+    }
+    true
+}
+
+// The instructions of a push after its call that find the list and its room, by distance from
+// the call, or `None` when they read more than the words that lead to the list.
+fn push_room(b: ir.Body, plan: PushPlan, mut needed: List[bool]) -> Option[List[bool]] {
+    let ir.Branch(condition: fit, ..) = b.blocks[plan.block].term else {
+        return None
+    }
+    let end = ir.end(b.blocks[plan.block].insts)
+    let mut early: List[bool] = []
+    ir.fill(mut early, end - plan.call, false)
+    needed[ir.value_name(fit)] = true
+    let ir.Store(address: length, ..) = b.insts[plan.longer] else {
+        return None
+    }
+    let (list, _) = word_of(b, length)?
+    needed[int.widen(list)] = true
+    let mut uses: List[u64] = []
+    let mut defs: List[u64] = []
+    let mut k = end
+    while k > plan.call + 1 {
+        k -= 1
+        ir.clear(mut uses)
+        ir.clear(mut defs)
+        ir.operands(b, b.insts[k], mut uses, mut defs)
+        if !names_any(needed, defs) {
+            continue
+        }
+        match b.insts[k] {
+            ir.Const(..) | ir.Compare(..) | ir.Binary(op: ir.Sub, ..) | ir.Place(..) => {}
+            ir.Read(address: a, ..) => {
+                if let Some(s) = addr_slot(b, a) {
+                    if int.widen(s) >= plan.low && int.widen(s) < plan.low + plan.words {
+                        return None
+                    }
+                } else if word_of(b, a) == None {
+                    return None
+                }
+            }
+            ir.Literal(..)
+                | ir.Binary(..)
+                | ir.Locate(..)
+                | ir.Store(..)
+                | ir.Drop(..)
+                | ir.Tick(..)
+                | ir.Call(..) => return None,
+        }
+        early[k - plan.call] = true
+        for u in uses {
+            needed[u] = true
+        }
+    }
+    Some(take early)
+}
+
+// Whether every path into `t` leaves block `from` on its way to a failure, given the block
+// `from` continues in.
+fn only_fails_from(preds: List[List[u64]], t: u64, from: u64, next: u64) -> bool {
+    let mut seen: List[u64] = [t]
+    let mut at = 0u64
+    while at < list.len(seen) {
+        let x = seen[at]
+        at += 1
+        if x == 0 || x == next || list.is_empty(preds[x]) || at > FORWARD_WALK_LIMIT {
+            return false
+        }
+        for y in preds[x] {
+            if y != from && !is_in_list(seen, y) {
+                ir.push(mut seen, y)
+            }
+        }
+    }
+    true
+}
+
+fn block_preds(b: ir.Body) -> List[List[u64]] {
+    let mut preds: List[List[u64]] = []
+    for _ in b.blocks {
+        ir.push(mut preds, [])
+    }
+    let mut next: List[u64] = []
+    for t in 0u64 .. list.len(b.blocks) {
+        ir.clear(mut next)
+        ir.successors(b, t, mut next)
+        for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            push_fail(b, k, mut next)
+        }
+        for x in next {
+            ir.push(mut preds[x], t)
+        }
+    }
+    preds
+}
+
+// Marks in `kept` each plan whose names and slots nothing outside its own blocks uses.
+fn push_plans_private(b: ir.Body, plans: List[PushPlan], preds: List[List[u64]]) -> List[bool] {
+    let mut kept: List[bool] = []
+    ir.fill(mut kept, list.len(plans), true)
+    let nv: u64 = int.widen(b.values)
+    let mut owner: List[u64] = []
+    ir.fill(mut owner, ir.names(b), NO_INDEX)
+    let mut home: List[u64] = []
+    ir.fill(mut home, slot_bound(b), NO_INDEX)
+    let mut uses: List[u64] = []
+    let mut defs: List[u64] = []
+    for q in 0u64 .. list.len(plans) {
+        let plan = plans[q]
+        if list.len(preds[plan.fits]) != 1
+            || list.len(preds[plan.grows]) != 1
+            || list.len(preds[plan.join]) != 2 {
+            kept[q] = false
+        }
+        for s in plan.low .. plan.low + plan.words {
+            if home[s] != NO_INDEX {
+                kept[q] = false
+                kept[home[s]] = false
+            }
+            home[s] = q
+        }
+        ir.clear(mut defs)
+        for k in plan.call + 1 .. ir.end(b.blocks[plan.block].insts) {
+            ir.operands(b, b.insts[k], mut uses, mut defs)
+        }
+        let lead: u64 = int.widen(b.blocks[plan.join].insts.start)
+        for k in lead .. lead + 2 * plan.stores {
+            ir.operands(b, b.insts[k], mut uses, mut defs)
+        }
+        ir.push(mut defs, ir.value_name(plan.element))
+        for d in defs {
+            owner[d] = q
+        }
+    }
+    let mut slots: List[u64] = []
+    ir.fill(mut slots, list.len(b.addresses), NO_INDEX)
+    for a in 0u64 .. list.len(b.addresses) {
+        let mut at = a
+        while let ir.BaseAddress(up) = b.addresses[at].base {
+            at = int.widen(up.id)
+        }
+        if let ir.SlotBase(s) = b.addresses[at].base {
+            slots[a] = home[int.widen(s.id)]
+        }
+    }
+    for t in 0u64 .. list.len(b.blocks) {
+        let insts = b.blocks[t].insts
+        let start: u64 = int.widen(insts.start)
+        for k in start .. ir.end(insts) + 1 {
+            ir.clear(mut uses)
+            ir.clear(mut defs)
+            let last = k == ir.end(insts)
+            if last {
+                ir.terminator_uses(b, t, mut uses)
+            } else {
+                ir.operands(b, b.insts[k], mut uses, mut defs)
+            }
+            for u in uses {
+                let q = owner[u]
+                if q != NO_INDEX {
+                    let plan = plans[q]
+                    let inside = t == plan.fits
+                        || t == plan.grows
+                        || t == plan.block && k > plan.call
+                        || t == plan.join && k < start + 2 * plan.stores
+                    if !inside {
+                        kept[q] = false
+                    }
+                }
+                if u >= nv && slots[u - nv] != NO_INDEX {
+                    let q = slots[u - nv]
+                    let plan = plans[q]
+                    let inside = t == plan.block && k >= plan.call && !last
+                    if !inside && !only_fails_from(preds, t, plan.grows, plan.join) {
+                        kept[q] = false
+                    }
+                }
+            }
+        }
+    }
+    kept
+}
+
+// Fresh names for the values and addresses a copied instruction defines.
+type CopiedNames {
+    values: List[u32],
+    addresses: List[u32]
+}
+
+fn push_value(names: CopiedNames, v: ir.ValueId) -> ir.ValueId {
+    let to = names.values[int.widen(v.id)]
+    if to == check.NONE {
+        return v
+    }
+    ir.ValueId(id: to)
+}
+
+fn push_address(names: CopiedNames, a: ir.AddressId) -> ir.AddressId {
+    let to = names.addresses[int.widen(a.id)]
+    if to == check.NONE {
+        return a
+    }
+    ir.AddressId(id: to)
+}
+
+fn copy_push_value(mut b: ir.Body, mut names: CopiedNames, v: ir.ValueId) -> ir.ValueId {
+    let to = ir.ValueId(id: b.values)
+    b.values += 1
+    names.values[int.widen(v.id)] = to.id
+    to
+}
+
+fn copy_push_address(mut b: ir.Body, mut names: CopiedNames, a: ir.AddressId) -> ir.AddressId {
+    let row = b.addresses[int.widen(a.id)]
+    let base = match row.base {
+        ir.ValueBase(v) => ir.ValueBase(push_value(names, v)),
+        ir.BaseAddress(up) => ir.BaseAddress(push_address(names, up)),
+        ir.SlotBase(_)
+            | ir.FunctionBase(_)
+            | ir.DataBase(_)
+            | ir.StackBase
+            | ir.ContextBase => row.base,
+    }
+    let start: u32 = ir.narrow(list.len(b.steps))
+    for i in int.widen(row.steps.start) .. ir.end(row.steps) {
+        let step = match b.steps[i] {
+            ir.Index(v) => ir.Index(push_value(names, v)),
+            ir.Element(v) => ir.Element(push_value(names, v)),
+            ir.Byte(v) => ir.Byte(push_value(names, v)),
+            ir.Field(_) | ir.Lane(..) | ir.Deref => b.steps[i],
+        }
+        ir.push(mut b.steps, step)
+    }
+    let to = ir.AddressId(id: ir.narrow(list.len(b.addresses)))
+    ir.push(
+        mut b.addresses,
+        ir.AddressRow(base: base, steps: ir.Range(start: start, len: row.steps.len)),
+    )
+    names.addresses[int.widen(a.id)] = to.id
+    to
+}
+
+fn copy_push_inst(mut b: ir.Body, mut names: CopiedNames, inst: ir.Inst) -> ir.Inst {
+    match inst {
+        ir.Const(
+            result: r,
+            bits: n,
+        ) => ir.Const(result: copy_push_value(mut b, mut names, r), bits: n),
+        ir.Literal(result: r, literal: n, placed: at) => {
+            ir.Literal(result: copy_push_value(mut b, mut names, r), literal: n, placed: at)
+        }
+        ir.Binary(op: op, ty: ty, result: r, left: x, right: y, fail: f) => {
+            let left = push_value(names, x)
+            let right = push_value(names, y)
+            let to = copy_push_value(mut b, mut names, r)
+            ir.Binary(op: op, ty: ty, result: to, left: left, right: right, fail: f)
+        }
+        ir.Compare(op: op, ty: ty, result: r, left: x, right: y) => {
+            let left = push_value(names, x)
+            let right = push_value(names, y)
+            let to = copy_push_value(mut b, mut names, r)
+            ir.Compare(op: op, ty: ty, result: to, left: left, right: right)
+        }
+        ir.Place(address: a, fail: f) => {
+            ir.Place(address: copy_push_address(mut b, mut names, a), fail: f)
+        }
+        ir.Read(result: r, address: a) => {
+            let from = push_address(names, a)
+            ir.Read(result: copy_push_value(mut b, mut names, r), address: from)
+        }
+        ir.Store(address: a, value: v) => {
+            ir.Store(address: push_address(names, a), value: push_value(names, v))
+        }
+        ir.Locate(..) | ir.Drop(..) | ir.Tick(..) | ir.Call(..) => inst,
+    }
+}
+
+type PushParts {
+    insts: List[ir.Inst],
+    origins: List[ir.Origin]
+}
+
+fn push_part(mut to: PushParts, b: ir.Body, inst: ir.Inst, from: u64) {
+    ir.push(mut to.insts, inst)
+    if !list.is_empty(b.origins) {
+        ir.push(mut to.origins, b.origins[from])
+    }
+}
+
+fn no_parts() -> PushParts {
+    PushParts(insts: [], origins: [])
+}
+
+// `list.push(mut xs, f(..))` where `f` returns through memory. When the list has room, `f`
+// returns into the element past the last one and the push only counts it: until then no one
+// can see that element, so a failure in `f` leaves the list as it was. A full list still
+// calls `f` first and grows after it, so the order of the two and every step stay the same.
+fn build_pushed_in_place(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut p: Program,
+    mut b: ir.Body,
+    mut results: List[(u32, u64)],
+) -> Result[(), ir.Invalid] {
+    if list.is_empty(results)
+        || !list.is_empty(b.slot_words)
+        || !string.contains(b.spelling, "list_reserve") {
+        return Ok(())
+    }
+    let mut widths: List[u64] = []
+    ir.fill(mut widths, list.len(b.calls), 0)
+    for (id, n) in results {
+        if int.widen(id) < list.len(widths) {
+            widths[int.widen(id)] = n
+        }
+    }
+    let mut found: List[PushPlan] = []
+    for t in 0u64 .. list.len(b.blocks) {
+        if let Some(plan) = push_at(b, widths, t) {
+            if leaves_list(m, c, mut p, b, plan) {
+                ir.push(mut found, plan)
+            }
+        }
+    }
+    if list.is_empty(found) || !single_words(b) {
+        return Ok(())
+    }
+    let kept = push_plans_private(b, found, block_preds(b))
+    let mut names = CopiedNames(values: [], addresses: [])
+    ir.fill(mut names.values, int.widen(b.values), check.NONE)
+    ir.fill(mut names.addresses, list.len(b.addresses), check.NONE)
+    let nb = list.len(b.blocks)
+    let mut skip: List[u64] = []
+    ir.fill(mut skip, nb, 0)
+    let mut parts: List[Option[PushParts]] = []
+    let mut cut: List[u64] = []
+    for t in 0u64 .. nb {
+        ir.push(mut parts, None)
+        ir.push(mut cut, ir.end(b.blocks[t].insts))
+    }
+    let mut needed: List[bool] = []
+    ir.fill(mut needed, ir.names(b), false)
+    // The names of addresses follow the values, so a rewrite moves them.
+    let mut rooms: List[Option[List[bool]]] = []
+    for q in 0u64 .. list.len(found) {
+        ir.push(
+            mut rooms,
+            if kept[q] {
+                push_room(b, found[q], mut needed)
+            } else {
+                None
+            },
+        )
+    }
+    let mut changed = false
+    for q in 0u64 .. list.len(found) {
+        let plan = found[q]
+        let Some(take early) = replace(mut rooms[q], None) else {
+            continue
+        }
+        let ir.Call(call: id) = b.insts[plan.call] else {
+            continue
+        }
+        changed = true
+        let end = ir.end(b.blocks[plan.block].insts)
+        let lead: u64 = int.widen(b.blocks[plan.join].insts.start)
+        let fit = b.blocks[plan.fits].insts
+        let grow = b.blocks[plan.grows].insts
+        let ir.Store(address: length, value: _) = b.insts[plan.longer] else {
+            continue
+        }
+
+        let mut grown = no_parts()
+        for k in plan.call .. end {
+            push_part(mut grown, b, b.insts[k], k)
+        }
+        for k in int.widen(grow.start) .. ir.end(grow) {
+            push_part(mut grown, b, b.insts[k], k)
+        }
+
+        let mut room = no_parts()
+        for k in plan.call + 1 .. end {
+            if early[k - plan.call] {
+                let inst = copy_push_inst(mut b, mut names, b.insts[k])
+                push_part(mut room, b, inst, k)
+            }
+        }
+        let mut fast = no_parts()
+        let mut length_place: Option[u64] = None
+        for k in int.widen(fit.start) .. ir.end(fit) {
+            if let ir.Place(address: a, ..) = b.insts[k] {
+                if a == length {
+                    length_place = Some(k)
+                    continue
+                }
+            }
+            if k != plan.longer {
+                let inst = copy_push_inst(mut b, mut names, b.insts[k])
+                push_part(mut fast, b, inst, k)
+            }
+        }
+        let spare = push_value(names, plan.spare)
+        let step: u32 = ir.narrow(list.len(b.steps))
+        ir.push(mut b.steps, ir.Field(ir.narrow(plan.offset)))
+        let into = ir.AddressId(id: ir.narrow(list.len(b.addresses)))
+        ir.push(
+            mut b.addresses,
+            ir.AddressRow(base: ir.ValueBase(spare), steps: ir.Range(start: step, len: 1)),
+        )
+        push_part(mut fast, b, ir.Place(address: into, fail: None), plan.call)
+        let row = b.calls[int.widen(id.id)]
+        let args = ir.Range(start: ir.narrow(list.len(b.args)), len: row.args.len)
+        ir.push(mut b.args, ir.ByAddress(into))
+        for i in int.widen(row.args.start) + 1 .. ir.end(row.args) {
+            let arg = b.args[i]
+            ir.push(mut b.args, arg)
+        }
+        let again = ir.CallId(id: ir.narrow(list.len(b.calls)))
+        ir.push(
+            mut b.calls,
+            ir.CallRow(callee: row.callee, args: args, results: row.results, fail: row.fail),
+        )
+        ir.push(mut results, (again.id, plan.words))
+        push_part(mut fast, b, ir.Call(call: again), plan.call)
+        for k in plan.call + 1 .. end {
+            let slot = match b.insts[k] {
+                ir.Place(address: a, ..) | ir.Read(address: a, ..) => addr_slot(b, a),
+                ir.Const(..)
+                    | ir.Literal(..)
+                    | ir.Binary(..)
+                    | ir.Compare(..)
+                    | ir.Locate(..)
+                    | ir.Store(..)
+                    | ir.Drop(..)
+                    | ir.Tick(..)
+                    | ir.Call(..) => None,
+            }
+            let mut own = false
+            if let Some(s) = slot {
+                own = int.widen(s) >= plan.low && int.widen(s) < plan.low + plan.words
+            }
+            if !early[k - plan.call] && !own {
+                let inst = copy_push_inst(mut b, mut names, b.insts[k])
+                push_part(mut fast, b, inst, k)
+            }
+        }
+        names.values[ir.value_name(plan.element)] = spare.id
+        for i in 0u64 .. plan.stores {
+            let k = lead + 2 * i
+            let (
+                ir.Place(address: a, ..),
+                ir.Store(value: v, ..),
+            ) = (b.insts[k], b.insts[k + 1]) else {
+                continue
+            }
+            if result_word(b, plan.call + 1, end, plan.low, plan.words, v) == None {
+                let place = copy_push_inst(mut b, mut names, b.insts[k])
+                push_part(mut fast, b, place, k)
+                let store = copy_push_inst(mut b, mut names, b.insts[k + 1])
+                push_part(mut fast, b, store, k + 1)
+            }
+            b.addresses[int.widen(a.id)].base = ir.ValueBase(plan.grown)
+            push_part(mut grown, b, b.insts[k], k)
+            push_part(mut grown, b, b.insts[k + 1], k + 1)
+        }
+        if let Some(k) = length_place {
+            let place = copy_push_inst(mut b, mut names, b.insts[k])
+            push_part(mut fast, b, place, k)
+        }
+        let store = copy_push_inst(mut b, mut names, b.insts[plan.longer])
+        push_part(mut fast, b, store, plan.longer)
+
+        if let ir.Branch(condition: v, yes: y, no: n) = b.blocks[plan.block].term {
+            b.blocks[plan.block].term = ir.Branch(condition: push_value(names, v), yes: y, no: n)
+        }
+        for t in [plan.fits, plan.grows] {
+            if let ir.Jump(e) = b.blocks[t].term {
+                b.edges[int.widen(e.id)].args = ir.Range(start: 0, len: 0)
+            }
+        }
+        b.blocks[plan.join].params = ir.Range(start: 0, len: 0)
+        skip[plan.join] = 2 * plan.stores
+        cut[plan.block] = plan.call
+        cut[plan.fits] = int.widen(fit.start)
+        cut[plan.grows] = int.widen(grow.start)
+        parts[plan.block] = Some(take room)
+        parts[plan.fits] = Some(take fast)
+        parts[plan.grows] = Some(take grown)
+    }
+    if !changed {
+        return Ok(())
+    }
+    let mut out = no_parts()
+    for t in 0u64 .. nb {
+        let start: u32 = ir.narrow(list.len(out.insts))
+        for k in int.widen::[u32, u64](b.blocks[t].insts.start) + skip[t] .. cut[t] {
+            push_part(mut out, b, b.insts[k], k)
+        }
+        if let Some(take more) = replace(mut parts[t], None) {
+            list.append(mut out.insts, more.insts)
+            list.append(mut out.origins, more.origins)
+        }
+        b.blocks[t].insts = ir.Range(start: start, len: ir.narrow(list.len(out.insts)) - start)
+    }
+    let PushParts(insts: take insts, origins: take origins) = take out
+    b.insts = take insts
+    b.origins = take origins
+    ir.validate(b, ir.After)
+}
