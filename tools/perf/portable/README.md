@@ -175,6 +175,8 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | `regex` | Lazy DFA, capture, backtracking and public regex searches against regex-automata and PCRE2 |
 | `sat` | A CDCL SAT solver that takes the same search steps as MiniSat 2.2, on random, pigeonhole, multiplier, colouring and planning formulas |
 | [`tantivy-bm25`](workloads/tantivy-bm25/README.md) | Building and querying the in-memory full-text index of `hirsel.ai/search` against Tantivy, on site pages and a larger corpus made from them |
+| [`vector-ann`](workloads/vector-ann/README.md) | IVF-RaBitQ, bitset filters, exact scan, index build and compaction against USearch |
+| [`hybrid-search`](workloads/hybrid-search/README.md) | BM25 and vector search in one Store transaction, fused by reciprocal rank, against Tantivy and USearch |
 | [`graph`](workloads/graph/README.md) | Graph construction, paths, components and topological order from `hirsel.ai/graph` on tiny, uniform and Kronecker graphs |
 | [`sparse`](workloads/sparse/README.md) | CSR matrix products, PageRank, direction-switching BFS, sorted intersections and graph construction on uniform and Kronecker graphs |
 | `wasm-interp` | Scalar WebAssembly execution and translation of the same modules with Hirsel and wasm3 |

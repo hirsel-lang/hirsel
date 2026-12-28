@@ -1,0 +1,244 @@
+const ROWS: u64 = 1600
+
+type Codes = List[i8]
+
+type Table = store.Table[u64, Codes]
+
+type Plan = Scan(vector.Vectors[u64, Codes]) | Probe(vector.Ivf[u64, Codes])
+
+fn extract(_key: u64, v: Codes) -> Result[Codes, Capacity] {
+    Ok(clone(v))
+}
+
+fn ordinal(key: u64) -> u64 {
+    key
+}
+
+fn declare(mut db: store.Db, flat: bool) -> Result[(Table, Plan), String] waits {
+    let mut decl = store.declare_migrate(mut db) ?=> |_| "declare"
+    let codec: std.codec.Codec[Codes] = std.codec.of_list()
+    let mut docs = store.declare_table_with(mut decl, "docs", std.codec.key_u64(), codec)
+        ?=> |_| "table"
+    let bound: (Table, Plan) = if flat {
+        let near = vector.declare(
+            mut decl,
+            mut docs,
+            "flat",
+            L2,
+            code.describe(extract),
+            code.describe(ordinal),
+        )
+            ?=> |_| "flat"
+        let table = store.finish(mut decl, take docs) ?=> |_| "finish"
+        (table, Scan(take near))
+    } else {
+        let table = store.finish(mut decl, take docs) ?=> |_| "finish"
+        let shape = vector.Shape(dims: ann.fixture.DIMS, clusters: 8, steps: 1099511627776u64)
+        let ivf = vector.declare_ivf(
+            mut decl,
+            table,
+            "ivf",
+            L2,
+            code.describe(extract),
+            code.describe(ordinal),
+            shape,
+        )
+            ?=> |_| "ivf"
+        (table, Probe(take ivf))
+    }
+    let _ = store.seal(mut db, take decl) ?=> |_| "seal"
+    Ok(take bound)
+}
+
+fn insert(
+    mut db: store.Db,
+    table: Table,
+    rows: List[Codes],
+    lo: u64,
+    hi: u64,
+) -> Result[(), String] waits {
+    let loaded = store.run(
+        mut db,
+        None,
+        (store.copy_env(table), clone(rows), lo, hi),
+        fn(mut tx, input) -> Result[(), store.Error] {
+            for key in input.2 .. input.3 {
+                store.put(mut tx, input.0, key, clone(input.1[key]))?
+            }
+            Ok(())
+        },
+    )
+        ?=> |_| "ingest"
+    if let Committed(_) = loaded {
+        return Ok(())
+    }
+    Error("write failed")
+}
+
+type Goal: key = Settled | Delta | Merge
+
+fn tend(mut db: store.Db, goal: Goal) -> Result[(), String] waits {
+    loop {
+        let debt = store.tend(mut db, store.Limits(rows: 256, byte_limit: 16777216, postings: 4096))
+            ?=> |_| "tend"
+        if let Projected("ivf", Folded(_)) = view debt.did {
+            if goal == Delta {
+                return Ok(())
+            }
+        }
+        if let Projected("ivf", Merged(_)) = view debt.did {
+            if goal == Merge {
+                return Ok(())
+            }
+        }
+        if store.idle(debt) {
+            if goal != Settled {
+                return Error("missing generation transition")
+            }
+            return Ok(())
+        }
+    }
+}
+
+fn mask(stride: u64) -> vector.Filter {
+    if stride == 1 {
+        return Every
+    }
+    let mut bits = std.bitset.new(ROWS)
+    for key in 0u64 .. ROWS {
+        if ann.fixture.allowed(key, ROWS, stride) {
+            std.bitset.set(mut bits, key)
+        }
+    }
+    Only(take bits)
+}
+
+fn run(argv: Args, d: Dir, clock: Clock, random: Random, out: Stdout) -> Result[(), String] waits {
+    let Some(mode) = args.get(argv, 0) else {
+        return Error("missing mode")
+    }
+    let stride: u64 = match mode {
+        "make" => return ann.fixture.make(d, ROWS, false),
+        "build" | "compact" | "flat" | "ann" => 1,
+        "filtered-1" => 100,
+        "filtered-10" => 10,
+        _ => return Error("unknown mode"),
+    }
+    let (rows, asks) = ann.fixture.load(d, ROWS)?
+    let sample = ann.fixture.window(argv)?
+    let searching = mode != "build" && mode != "compact"
+    let started = host.mono_ns(clock)
+    let mut total_ns = 0u64
+    let mut units = 0u64
+    loop {
+        let mut db = store.memory(
+            clock,
+            random,
+            store.writer_opening(Memory, 1074790400u64, store.default_settings()),
+        )
+            ?=> |_| "memory"
+        let (table, plan) = declare(mut db, mode == "flat")?
+        let mut ns = 0u64
+        if mode == "compact" {
+            insert(mut db, table, rows, 0, ROWS / 2)?
+            tend(mut db, Settled)?
+            insert(mut db, table, rows, ROWS / 2, ROWS)?
+            tend(mut db, Delta)?
+            ann.fixture.perf_toggle(d, sample, "enable\n")?
+            let start = host.mono_ns(clock)
+            tend(mut db, Merge)?
+            ns = host.mono_ns(clock) - start
+            ann.fixture.perf_toggle(d, sample, "disable\n")?
+        } else {
+            if mode == "build" {
+                ann.fixture.perf_toggle(d, sample, "enable\n")?
+            }
+            let start = host.mono_ns(clock)
+            insert(mut db, table, rows, 0, ROWS)?
+            tend(mut db, Settled)?
+            if mode == "build" {
+                ns = host.mono_ns(clock) - start
+                ann.fixture.perf_toggle(d, sample, "disable\n")?
+            }
+        }
+        let filter = mask(stride)
+        let reader = store.reader(db) ?=> |_| "reader"
+        let snap = store.snapshot(db)
+        if searching {
+            ann.fixture.perf_toggle(d, sample, "enable\n")?
+        }
+        let start = host.mono_ns(clock)
+        let mut batches = 0u64
+        let mut reference: List[List[ann.fixture.Hit]] = list.new()
+        loop {
+            let mut answers: List[List[ann.fixture.Hit]] = list.new()
+            for q in asks {
+                let seen = store.look(
+                    reader,
+                    snap,
+                    None,
+                    (store.copy_env(plan), clone(q), clone(filter)),
+                    fn(tx, input) -> Result[List[vector.Hit[u64]], vector.Error] {
+                        match view input.0 {
+                            Scan(v) => vector.query(tx, v, input.1, ann.fixture.K, input.2),
+                            Probe(v) => vector.query_ivf(tx, v, input.1, ann.fixture.K, 3, input.2),
+                        }
+                    },
+                )
+                    ?=> |_| "look"
+                let Seen(take found) = take seen else {
+                    return Error("snapshot")
+                }
+                let hits = clone(found.value) ?=> |_| "query"
+                let mut answer: List[ann.fixture.Hit] = list.new()
+                for hit in hits {
+                    if !ann.fixture.allowed(hit.key, ROWS, stride) {
+                        return Error("hit excluded by filter")
+                    }
+                    list.push(mut answer, ann.fixture.Hit(key: hit.key, lexical: 0, vector: 0))
+                }
+                list.push(mut answers, take answer)
+            }
+            if batches == 0 {
+                reference = take answers
+            } else if reference != answers {
+                return Error("inconsistent profile answers")
+            }
+            batches += 1
+            if !searching
+                || option.is_some(sample)
+                || host.mono_ns(clock) - start >= ann.fixture.PROFILE_NS {
+                break
+            }
+        }
+        if searching {
+            ns = host.mono_ns(clock) - start
+            ann.fixture.perf_toggle(d, sample, "disable\n")?
+            units = ann.fixture.QUERIES * batches
+        } else {
+            units += ROWS
+        }
+        result.unwrap(store.close(take db))
+        total_ns += ns
+        if searching
+            || option.is_some(sample)
+            || host.mono_ns(clock) - started >= ann.fixture.PROFILE_NS {
+            return ann.fixture.report(d, out, reference, stride, units, total_ns)
+        }
+    }
+}
+
+pub fn main(
+    argv: Args,
+    d: Dir,
+    clock: Clock,
+    random: Random,
+    out: Stdout,
+    _: Tasks,
+) -> Result[(), Exit] waits {
+    if let Error(why) = run(argv, d, clock, random, out) {
+        stdout.write(out, "\(why)\n") ?=> |_| Exit(status: 1)
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}

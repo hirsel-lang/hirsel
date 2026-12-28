@@ -1,0 +1,161 @@
+const ROWS: u64 = 512
+
+type Codes = List[i8]
+
+fn terms(key: u64, _v: Codes) -> Result[search.Terms, Capacity] {
+    let tf = 1 + key / 4 % 16
+    let mut counts: List[(String, List[(u64, u64)])] = list.new()
+    if tf < 16 {
+        list.push(mut counts, (string.from("other"), [(0u64, 16 - tf)]))
+    }
+    list.push(mut counts, ("topic\(key % 4)", [(0u64, tf)]))
+    Ok(option.unwrap(search.counted([(0u64, 16u64)], take counts)))
+}
+
+fn extract(_key: u64, v: Codes) -> Result[Codes, Capacity] {
+    Ok(clone(v))
+}
+
+fn ordinal(key: u64) -> u64 {
+    key
+}
+
+fn run(argv: Args, d: Dir, clock: Clock, random: Random, out: Stdout) -> Result[(), String] waits {
+    let Some(mode) = args.get(argv, 0) else {
+        return Error("missing mode")
+    }
+    if mode == "make" {
+        return ann.fixture.make(d, ROWS, true)
+    }
+    if mode != "rrf" {
+        return Error("expected rrf")
+    }
+    let (take rows, asks) = ann.fixture.load(d, ROWS)?
+    let mut db = store.memory(
+        clock,
+        random,
+        store.writer_opening(Memory, 1074790400u64, store.default_settings()),
+    )
+        ?=> |_| "memory"
+    let mut decl = store.declare_migrate(mut db) ?=> |_| "declare"
+    let codec: std.codec.Codec[Codes] = std.codec.of_list()
+    let mut docs = store.declare_table_with(mut decl, "docs", std.codec.key_u64(), codec)
+        ?=> |_| "table"
+    let text = search.declare(
+        mut decl,
+        mut docs,
+        "text",
+        search.tokenizer(list.new()),
+        code.describe(terms),
+    )
+        ?=> |_| "text"
+    let near = vector.declare(
+        mut decl,
+        mut docs,
+        "near",
+        L2,
+        code.describe(extract),
+        code.describe(ordinal),
+    )
+        ?=> |_| "vector"
+    let table = store.finish(mut decl, take docs) ?=> |_| "finish"
+    let _ = store.seal(mut db, take decl) ?=> |_| "seal"
+    let loaded = store.run(
+        mut db,
+        None,
+        (table, take rows),
+        fn(mut tx, input) -> Result[(), store.Error] {
+            for key in 0u64 .. ROWS {
+                store.put(mut tx, input.0, key, clone(input.1[key]))?
+            }
+            Ok(())
+        },
+    )
+        ?=> |_| "ingest"
+    if let Committed(_) = loaded {} else {
+        return Error("write failed")
+    }
+    loop {
+        let debt = store.tend(mut db, store.Limits(rows: 256, byte_limit: 16777216, postings: 4096))
+            ?=> |_| "tend"
+        if store.idle(debt) {
+            break
+        }
+    }
+    let sample = ann.fixture.window(argv)?
+    let reader = store.reader(db) ?=> |_| "reader"
+    let snap = store.snapshot(db)
+    ann.fixture.perf_toggle(d, sample, "enable\n")?
+    let start = host.mono_ns(clock)
+    let mut batches = 0u64
+    let mut reference: List[List[ann.fixture.Hit]] = list.new()
+    loop {
+        let mut answers: List[List[ann.fixture.Hit]] = list.new()
+        for i in 0u64 .. ann.fixture.QUERIES {
+            let seen = store.look(
+                reader,
+                snap,
+                None,
+                (store.copy_env(text), store.copy_env(near), "topic\(i % 4)", clone(asks[i])),
+                fn(tx, input) -> Result[List[hybrid.Fused[u64]], hybrid.QueryError] {
+                    hybrid.query(
+                        tx,
+                        std.codec.key_u64(),
+                        input.0,
+                        Flat(clone(input.1)),
+                        input.2,
+                        input.3,
+                        ann.fixture.K,
+                        search.defaults(),
+                        Rrf(60, 1, 1),
+                        Every,
+                        scoped fn(key: u64) -> u64 {
+                            key
+                        },
+                    )
+                },
+            )
+                ?=> |_| "look"
+            let Seen(take found) = take seen else {
+                return Error("snapshot")
+            }
+            let hits = clone(found.value) ?=> |_| "query"
+            let mut answer: List[ann.fixture.Hit] = list.new()
+            for hit in hits {
+                list.push(
+                    mut answer,
+                    ann.fixture.Hit(key: hit.key, lexical: hit.lexical, vector: hit.vector),
+                )
+            }
+            list.push(mut answers, take answer)
+        }
+        if batches == 0 {
+            reference = take answers
+        } else if reference != answers {
+            return Error("inconsistent profile answers")
+        }
+        batches += 1
+        if option.is_some(sample) || host.mono_ns(clock) - start >= ann.fixture.PROFILE_NS {
+            break
+        }
+    }
+    let ns = host.mono_ns(clock) - start
+    ann.fixture.perf_toggle(d, sample, "disable\n")?
+    result.unwrap(store.close(take db))
+    ann.fixture.report(d, out, reference, 1, ann.fixture.QUERIES * batches, ns)
+}
+
+pub fn main(
+    argv: Args,
+    d: Dir,
+    clock: Clock,
+    random: Random,
+    out: Stdout,
+    _: Tasks,
+) -> Result[(), Exit] waits {
+    if let Error(why) = run(argv, d, clock, random, out) {
+        stdout.write(out, "\(why)\n") ?=> |_| Exit(status: 1)
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}
