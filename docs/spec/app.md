@@ -145,7 +145,7 @@ A child class can grant the same authority to bundled code, a member named by `a
 
 The package manifest and `app.grants` use the same vault grant declarations. For example, a configuration without a package can declare both bindings.
 
-```hirsel
+```hirsel unbuilt
 app.grants(site, [
     "Secret(parameter: \"pin\", source: Sealed(\"site_pin\"), policy: \"mac kdf\")",
     "Cred(parameter: \"login\", source: \"sealed:site_login\", policy: \"kdf\")",
