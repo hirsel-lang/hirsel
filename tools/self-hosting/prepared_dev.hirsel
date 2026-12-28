@@ -1163,14 +1163,11 @@ fn publish_app(
 ) -> Result[List[release_input.Outcome], String] waits {
     let members = session_members(d, session, app, mut seen, mut stale)?
     let rows = publish(d, session, app.secrets.key, members)?
-    if !all_serving(app.places, rows) || !follow_sdks(d, session, mut app, starters)? {
+    if !all_installed(app.places, rows) || !follow_sdks(d, session, mut app, starters)? {
         return Ok(take rows)
     }
     publish(d, session, app.secrets.key, session_members(d, session, app, mut seen, mut stale)?)
 }
-
-/// How `hirsel dev` classifies one Place after reading the host's outcome rows.
-type DevReportLine: key = DevServing | DevFailed(outcome: String, message: String)
 
 fn dev_unreached_reason(rows: List[release_input.Outcome]) -> String {
     let mut unreached = "not serving this release: the host did not report it"
@@ -1191,82 +1188,43 @@ fn dev_unreached_reason(rows: List[release_input.Outcome]) -> String {
     take unreached
 }
 
-fn classify_dev_outcome(
-    place_key: String,
-    rows: List[release_input.Outcome],
-    unreached: String,
-) -> DevReportLine {
-    let mut matched: Option[release_input.Outcome] = None
-    for row in rows {
-        if row.member == place_key {
-            matched = Some(clone(row))
-        }
-    }
-    let Some(row) = take matched else {
-        return DevFailed(outcome: "not_reached", message: clone(unreached))
-    }
-    match row.state {
-        release_input.Installed | release_input.Unchanged => DevServing,
-        release_input.Retired => DevFailed(
-            outcome: release_input.outcome_state_name(row.state),
-            message: option.unwrap_or(
-                clone(row.message),
-                "not serving this release: the host retired this member",
-            ),
-        ),
-        release_input.Planned => DevFailed(
-            outcome: release_input.outcome_state_name(row.state),
-            message: option.unwrap_or(
-                clone(row.message),
-                "not serving this release: the release was only planned",
-            ),
-        ),
-        release_input.Held => DevFailed(
-            outcome: release_input.outcome_state_name(row.state),
-            message: option.unwrap_or(
-                clone(row.message),
-                "not serving this release: the host held this member for review",
-            ),
-        ),
-        release_input.NotStarted => DevFailed(
-            outcome: release_input.outcome_state_name(row.state),
-            message: option.unwrap_or(
-                clone(row.message),
-                "not serving this release: the member did not start",
-            ),
-        ),
-        release_input.Failed => DevFailed(
-            outcome: release_input.outcome_state_name(row.state),
-            message: option.unwrap_or(
-                clone(row.message),
-                "not serving this release: deployment failed",
-            ),
-        ),
-        release_input.Refused => DevFailed(
-            outcome: release_input.outcome_state_name(row.state),
-            message: option.unwrap_or(
-                clone(row.message),
-                "not serving this release: deployment was refused",
-            ),
-        ),
-        release_input.Unknown => DevFailed(
-            outcome: release_input.outcome_state_name(row.state),
-            message: option.unwrap_or(
-                clone(row.message),
-                "the host did not say whether this member serves the release",
-            ),
-        ),
-    }
-}
-
-fn all_serving(places: List[app_cli.DevPlace], rows: List[release_input.Outcome]) -> bool {
+fn all_installed(places: List[app_cli.DevPlace], rows: List[release_input.Outcome]) -> bool {
     for place in places {
-        match classify_dev_outcome(place.key, rows, "") {
-            DevServing => {},
+        match release_input.classify_dev_outcome(place.key, rows, "", "Unknown", 0) {
+            DevServing | DevPending => {},
             DevFailed(..) => return false,
         }
     }
     true
+}
+
+fn wait_member(
+    session: Session,
+    place: String,
+    rows: List[release_input.Outcome],
+    unreached: String,
+    started: u64,
+) -> release_input.DevReportLine waits {
+    let mut health = "Unknown"
+    let mut catalog: Option[Bytes] = None
+    loop {
+        let elapsed = (host.mono_ns(session.clock) - started) / 1000000
+        let line = release_input.classify_dev_outcome(place, rows, unreached, health, elapsed)
+        let DevPending = line else {
+            return take line
+        }
+        if stop_asked(session) {
+            return DevPending
+        }
+        if option.is_none(catalog) {
+            catalog = live_catalog(session.launcher, session.state)
+        }
+        let answer = member_health(session.launcher, session.state, place, catalog)
+        health = clone(answer.health)
+        if health != "Serving" && health != "Failed" {
+            prepared_run.pause_ms(POLL_MS)
+        }
+    }
 }
 
 /// Reports each Place, and announces the address of one that serves for the first time. The answer
@@ -1282,8 +1240,10 @@ fn report(
 ) -> Result[Option[String], Exit] waits {
     let mut refused: Option[String] = None
     let unreached = dev_unreached_reason(rows)
+    let started = host.mono_ns(session.clock)
     for place in app.places {
-        match classify_dev_outcome(place.key, rows, unreached) {
+        match wait_member(session, place.key, rows, unreached, started) {
+            DevPending => return Ok(Some("hirsel dev was asked to stop")),
             DevFailed(outcome, message: why) => {
                 if option.is_none(refused) {
                     refused = Some("\(place.key): \(why)")
@@ -2471,7 +2431,7 @@ fn follow_app(
         let mut snap = watch_cli.build_snapshot(d, files, watch_dirs(files), seen)
         let snap_digest = watch_cli.snapshot_digest(clone(snap))
         let unserved = match view published {
-            Some(Ok(rows)) => !all_serving(app.places, rows),
+            Some(Ok(rows)) => !all_installed(app.places, rows),
             Some(Error(_)) => true,
             None => false,
         }

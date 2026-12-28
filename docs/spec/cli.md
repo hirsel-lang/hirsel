@@ -3566,6 +3566,10 @@ the previous ports. `dev-edit` names the running process and the last edit.
 records the source workspace for `wait` and the starter directory for `token`.
 The starter's issuer key stays with its source.
 
+Wait for the `address` record and the Place's `Serving` event before connecting.
+Dev asks the host for the selected run's health after installation. A failed
+run or one that does not become ready within a minute reports `Failed`.
+
 Pass the same `DIR` to `hirsel status DIR --context dev --ready --json`,
 `hirsel dev wait DIR --json`, `hirsel dev token DIR` and `hirsel dev stop DIR --json`.
 A token needs one selected local issuer. Keep the token out of test logs.
