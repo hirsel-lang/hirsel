@@ -96,21 +96,25 @@ fn front_prepare[G: send, H: shareable + inert + send](
     }
     let d = view op.delivery
     let now = host.mono_ns(ctl.clock)
+    if !front_caller(d.caller) {
+        return Error(Denied)
+    }
+    if now >= op.end {
+        return Error(Deadline)
+    }
     if ticket_cancelled(op.cancelled)
-        || now >= op.end
         || option.is_some(drain_window(latest.read(ctl.window)))
-        || !front_caller(d.caller)
         || ctl.fields.generation != d.generation
         || deployment_digest(serving_executable(ctl.fields), serving_assets(ctl.fields))
             != d.release {
-        return Error(Denied)
+        return Error(Unavailable)
     }
     if paused {
         let InvokePermission(_, offer, _) = view d.request else {
-            return Error(Denied)
+            return Error(Unavailable)
         }
         if offer.kind != Transact {
-            return Error(Denied)
+            return Error(Unavailable)
         }
     }
     match view d.request {
@@ -404,7 +408,7 @@ fn delivery_receive[T: send](
     loop {
         if let Some(bound) = guard {
             if option.is_some(drain_window(latest.read(bound.window))) {
-                return Error(Denied)
+                return Error(Unavailable)
             }
         }
         if let Some(round) = visible {
@@ -413,7 +417,7 @@ fn delivery_receive[T: send](
             }
         }
         if ticket_cancelled(job.cancelled) {
-            return Error(Denied)
+            return Error(Unavailable)
         }
         let now = host.mono_ns(job.clock)
         if now >= job.end {
@@ -428,12 +432,21 @@ fn delivery_receive[T: send](
     }
 }
 
+// The Head answers NotAllowed for a withdrawn ticket it has not run.
+fn withdrawn_unrun(job: FrontJob, outcome: Outcome) -> bool {
+    if let Refused(NotAllowed) = outcome {
+        ticket_cancelled(job.cancelled)
+    } else {
+        false
+    }
+}
+
 fn front_answer(job: FrontJob) -> Result[FrontResult, places.CallError] waits {
     let delivery: FrontDelivery = std.codec.decode(std.codec.of(), job.payload) ?=> |_| Malformed
     let plan = prepare_delivery(job, delivery, None)?
     let now = host.mono_ns(job.clock)
     if ticket_cancelled(job.cancelled) {
-        return Error(Denied)
+        return Error(Unavailable)
     }
     if now >= job.end {
         return Error(Deadline)
@@ -474,8 +487,12 @@ fn front_answer(job: FrontJob) -> Result[FrontResult, places.CallError] waits {
             if number != id {
                 return Error(InDoubt)
             }
+            let outcome = unpack_outcome(take result)
+            if withdrawn_unrun(job, outcome) {
+                return Error(Unavailable)
+            }
             let mut local: List[LocalDone] = list.new()
-            list.push(mut local, LocalDone(id, outcome: unpack_outcome(take result)))
+            list.push(mut local, LocalDone(id, outcome: take outcome))
             Ok(Answer(Batch(
                 version,
                 Holder,
@@ -508,6 +525,9 @@ fn front_answer(job: FrontJob) -> Result[FrontResult, places.CallError] waits {
                 return Error(InDoubt)
             }
             let outcome = unpack_outcome(take result)
+            if withdrawn_unrun(job, outcome) {
+                return Error(Unavailable)
+            }
             if let Refused(NotAllowed) = view outcome {
                 return Error(Denied)
             }
@@ -551,7 +571,7 @@ fn front_answer(job: FrontJob) -> Result[FrontResult, places.CallError] waits {
                 None => None,
             }
             if ticket_cancelled(job.cancelled) {
-                return Error(Denied)
+                return Error(Unavailable)
             }
             http_join(owner, take ports, take input, take credit, None) ?=> |_| Busy
             let guard = match view permission {
@@ -724,7 +744,7 @@ fn deliver_front_job(take job: FrontJob) waits {
         Ok(result) => {
             let codec: std.codec.Codec[FrontResult] = std.codec.of()
             if let Error(_) = std.codec.encode(codec, mut reply, result) {
-                reply = b"\x05"
+                reply = place_tag_reply(call_error_byte(InDoubt))
             }
         },
         Error(why) => {
@@ -733,9 +753,6 @@ fn deliver_front_job(take job: FrontJob) waits {
     }
     if list.len(reply) > 65537u64 {
         reply = b"\x15"
-    }
-    if ticket_cancelled(job.cancelled) {
-        reply = place_tag_reply(call_error_byte(Denied))
     }
     let _ = channel.send(job.answer, Reply(PlaceCallAnswer(job.ticket, take reply)))
 }
@@ -750,18 +767,16 @@ fn start_delivery(
     ticket: HubTicket,
     end: u64,
     take payload: Bytes,
-) -> bool {
-    reap_calls(mut intake)
+) -> bool waits {
     let Some(cutoff) = lifecycle_cutoff(clock, end) else {
         return refuse_call(answer, Ticketed(ticket), Unavailable)
     }
     if let IngressDelivery(0u64) = origin {
         return refuse_call(answer, Ticketed(ticket), Busy)
     }
-    if list.len(payload) > 65536u64
-        || list.len(intake.active) >= 32u64
-        || host.mono_ns(clock) >= cutoff {
-        return refuse_call(answer, Ticketed(ticket), Busy)
+    let size = list.len(payload)
+    if size > 65536u64 {
+        return refuse_call(answer, Ticketed(ticket), TooLarge)
     }
     let cancelled = latest.new(arc.new(false))
     let (notice, _): (Sender[CallNote], Receiver[CallNote]) = channel.new(1u64)
@@ -776,21 +791,18 @@ fn start_delivery(
         end: cutoff,
         payload: take payload,
     )
-    let Ok(
-        take running,
-    ) = task.try_spawn(tasks, bytes FRONT_DELIVERY_BYTES, take job, deliver_front_job) else {
-        return refuse_call(answer, Ticketed(ticket), Busy)
-    }
-    list.push(
-        mut intake.active,
-        CallFlight(
-            id: Ticketed(ticket),
-            cancelled: take cancelled,
-            notice: take notice,
-            running: take running,
-        ),
+    let entered = enter_desk(
+        mut intake,
+        DeliveryJob(take job),
+        Ticketed(ticket),
+        take cancelled,
+        take notice,
+        size,
     )
-    true
+    match entered {
+        None => true,
+        Some(why) => refuse_call(answer, Ticketed(ticket), why),
+    }
 }
 
 // An app may opt in to applying its own durable End intent. This is a private

@@ -494,7 +494,8 @@ fn front_withdrawal_pair(
         tasks,
         c,
         place_bytes,
-        result.unwrap(control_reader_bytes(place_bytes, funds)),
+        0u64,
+        funds,
         to,
         events,
         list.new(),
@@ -615,7 +616,7 @@ fn front_withdrawal_pair(
         if store.get(read, store.snapshot(rig.head.db), rig.head.h.data, number - 1)? != None {
             fail("withdrawn ticket committed after preparation")
         }
-        assert(call_law_answer(mut input, c, victim) == b"\x04")
+        assert(call_law_answer(mut input, c, victim) == b"\x05")
         head_batch(mut rig.head, take queued, false, false)?
         gate(mut rig.head)?
         assert(store.get(read, store.snapshot(rig.head.db), rig.head.h.data, number)? == Some(1u32))
@@ -783,7 +784,8 @@ fn front_deadlines_follow_the_host_cutoff(
         tasks,
         c,
         place_bytes,
-        result.unwrap(control_reader_bytes(place_bytes, funds)),
+        0u64,
+        funds,
         to,
         events,
         list.new(),
@@ -951,7 +953,8 @@ fn front_deadlines_on_a_supplied_clock_are_unavailable(
         tasks,
         supplied,
         place_bytes,
-        result.unwrap(control_reader_bytes(place_bytes, funds)),
+        0u64,
+        funds,
         to,
         events,
         list.new(),
@@ -1146,7 +1149,8 @@ fn permission_query_lifetime(
         tasks,
         c,
         place_bytes,
-        result.unwrap(control_reader_bytes(place_bytes, funds)),
+        0u64,
+        funds,
         to,
         events,
         list.new(),
@@ -1265,7 +1269,7 @@ fn permission_query_lifetime(
             assert(sibling_id == other_ticket)
             let _ = permission_law_value(image, base, true, count, other, start)
             deploy_law_send(mut output, HostCallCancel(other_ticket))
-            assert(call_law_answer(mut input, c, other_ticket) == b"\x04")
+            assert(call_law_answer(mut input, c, other_ticket) == b"\x05")
             for step in 1u64 .. 4u64 {
                 count += 1
                 let before = host.wall_ms(c)
@@ -1294,7 +1298,7 @@ fn permission_query_lifetime(
                 fail("missing revalidation")
             }
             deploy_law_send(mut output, HostCallCancel(ticket))
-            assert(call_law_answer(mut input, c, ticket) == b"\x04")
+            assert(call_law_answer(mut input, c, ticket) == b"\x05")
             assert(result
                 .is_err(front_prepare(rig.head.db, rig.head.r, rig.head.out, drain, false, held)))
         } else if i == 13 {
@@ -1306,8 +1310,10 @@ fn permission_query_lifetime(
                 terminal
                     == if i == 10 {
                         b"\x14"
-                    } else {
+                    } else if i == 11 {
                         b"\x04"
+                    } else {
+                        b"\x05"
                     },
             )
         }
@@ -1371,5 +1377,200 @@ fn permission_writer_rechecks_queued_frames(n: Net, c: Clock) -> Result[(), ()] 
     drop(take output)
     assert(read_frame(mut input, 8, At(c, end)) == Some(b"x"))
     assert(option.is_none(read_frame(mut input, 8, At(c, end))))
+    Ok(())
+}
+
+fn crowd_send(mut output: WriteHalf, release: Bytes, first: u64, count: u64, end: u64) waits {
+    for number in first .. first + count {
+        let request = FrontDelivery(
+            generation: 1u64,
+            release: clone(release),
+            caller: store.Caller(issuer: 2u8, subject: b"caller"),
+            request: PlaceSlots(
+                list.new(),
+                WindowWant(calls: 1u32, byte_count: 1024u64, head_bytes: 0u32),
+            ),
+        )
+        let mut payload: Bytes = list.new()
+        result.unwrap(std.codec.encode(std.codec.of(), mut payload, request))
+        let ticket: HubTicket = ([8u8; 16], number)
+        deploy_law_send(mut output, HostFrontDelivery(number, ticket, end, take payload))
+    }
+}
+
+type CrowdAnswers: send {
+    input: ReadHalf,
+    clock: Clock,
+    first: u64,
+    count: u64,
+    done: Sender[HeadInput],
+}
+
+// The status of each opening from `first` on, in whatever order they end.
+fn crowd_answers(take work: CrowdAnswers) -> (ReadHalf, List[u8]) waits {
+    let CrowdAnswers(input: take from, clock, first, count, done: take done) = take work
+    let mut input = take from
+    let mut status: List[Option[u8]] = list.new()
+    for _ in 0u64 .. count {
+        list.push(mut status, None)
+    }
+    for _ in 0u64 .. count {
+        let Some(
+            PlaceCallAnswer((_, number), take raw),
+        ) = deploy_law_receive(mut input, clock) else {
+            fail("an opening got no answer")
+        }
+        assert(number >= first && number < first + count)
+        assert(option.is_none(status[number - first]))
+        status[number - first] = Some(raw[0])
+    }
+    let mut out: List[u8] = list.new()
+    for one in status {
+        list.push(mut out, option.unwrap(one))
+    }
+    result.unwrap(channel.send(done, HeadWake))
+    (take input, take out)
+}
+
+// Acts as the Head until all `count` openings are answered. Returns their statuses and how
+// many the Head saw.
+fn crowd_round(
+    rig: W3cRig,
+    tasks: Tasks,
+    c: Clock,
+    take input: ReadHalf,
+    to: Sender[HeadInput],
+    inbox: Receiver[HeadInput],
+    drain: Option[HeadDrain],
+    first: u64,
+    count: u64,
+) -> (ReadHalf, List[u8], u64) waits {
+    let reading = task.spawn(
+        tasks,
+        bytes 1048576u64,
+        CrowdAnswers(input: take input, clock: c, first, count, done: channel.sender(to)),
+        crowd_answers,
+    )
+    let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 20000))
+    let mut seen = 0u64
+    while let FrontPrepare(take held) = deadline_law_next(inbox, until) {
+        let plan = front_prepare(rig.head.db, rig.head.r, rig.head.out, drain, false, held)
+        result.unwrap(channel.send(held.answer, take plan))
+        seen += 1
+    }
+    let (take back, take status) = result.unwrap(task.join(take reading))
+    (take back, take status, seen)
+}
+
+// Every opening that arrives at once is served, or refused as retryable before the Head has
+// seen it. No number of refusals drains the Place or costs another opening its answer.
+@test
+fn simultaneous_openings_are_served_or_refused_unrun(
+    d: Dir,
+    n: Net,
+    tasks: Tasks,
+    c: Clock,
+    rnd: Random,
+    tel: Telemetry,
+) -> Result[(), store.Error] waits {
+    let mut rig = w3c_rig(tasks, c, rnd, tel)
+    front_law_install(mut rig.head.db, 8)?
+    let publishing = ordered_law_publisher(mut rig, tasks)
+    let (to, inbox): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(64)
+    let (events, life): (Sender[LifeEvent], Receiver[LifeEvent]) = channel.new(16)
+    let (take controller, take peer) = cold_control_pair(n)
+    let mut fields = standalone_fields(launch_env())
+    fields.generation = 1
+    fields.images = Executable(option.unwrap(digest_inline(trigger_scan_law_bytes(32, 5u8))))
+    let release = serving_executable(fields)
+    let attached = result
+        .unwrap(start_host_control(
+        Some(LifecycleStartup(
+            stream: take controller,
+            scratch: d,
+            read_control: code.describe(read_control),
+        )),
+        tasks,
+        c,
+        65536u64,
+        0u64,
+        result.unwrap(call_funding(list.new())),
+        to,
+        events,
+        list.new(),
+        true,
+    ))
+    let drain = call_law_drain(c, tasks, to, take fields)
+    let (take from, take out) = net.split(take peer)
+    let mut input = take from
+    let mut output = take out
+    let cutoff = std.clock.deadline_after_ms(host.mono_ns(c), 20000)
+    let until = At(c, cutoff)
+    let end = option.unwrap(lifecycle_origin(c)) + cutoff
+    deploy_law_send(mut output, HostStoreAccepted)
+    let StoreAccepted(take ack, false) = result.unwrap(channel.receive_until(life, until)) else {
+        fail("store acceptance")
+    }
+    result.unwrap(channel.send(ack, ()))
+
+    // Four times the callers that once failed all fit the waiting room.
+    crowd_send(mut output, release, 1u64, 32u64, end)
+    let (
+        take after_fit,
+        fit,
+        fit_seen,
+    ) = crowd_round(rig, tasks, c, take input, to, inbox, drain, 1u64, 32u64)
+    input = take after_fit
+    assert(fit_seen == 32u64)
+    for status in fit {
+        assert(status == 0u8)
+    }
+
+    // Far past it, the rest are told to try again and never reach the Head.
+    crowd_send(mut output, release, 33u64, 100u64, end)
+    let (
+        take after_crowd,
+        crowd,
+        crowd_seen,
+    ) = crowd_round(rig, tasks, c, take input, to, inbox, drain, 33u64, 100u64)
+    input = take after_crowd
+    let mut served = 0u64
+    for status in crowd {
+        assert(status == 0u8 || status == 10u8)
+        if status == 0u8 {
+            served += 1
+        }
+    }
+    assert(served == crowd_seen && served >= 32u64)
+
+    // A drain finds four served and eight still waiting. One more arrives behind it.
+    crowd_send(mut output, release, 133u64, 12u64, end)
+    for _ in 0u64 .. 4u64 {
+        let FrontPrepare(take held) = deadline_law_next(inbox, until) else {
+            fail("expected an opening at the Head")
+        }
+        let plan = front_prepare(rig.head.db, rig.head.r, rig.head.out, drain, false, held)
+        result.unwrap(channel.send(held.answer, take plan))
+        let Some(PlaceCallAnswer(_, raw)) = deploy_law_receive(mut input, c) else {
+            fail("no answer before the drain")
+        }
+        assert(raw[0] == 0u8)
+    }
+    deploy_law_send(mut output, HostDrain)
+    crowd_send(mut output, release, 145u64, 1u64, end)
+    for _ in 0u64 .. 9u64 {
+        let Some(PlaceCallAnswer(_, raw)) = deploy_law_receive(mut input, c) else {
+            fail("no answer during the drain")
+        }
+        assert(raw == b"\x05")
+    }
+    let StopRequested(ManagedDrain) = result.unwrap(channel.receive_until(life, until)) else {
+        fail("the refusals stopped the Place")
+    }
+    drop(take output)
+    drop(take input)
+    drop(take attached)
+    ordered_law_finish(mut rig, take publishing)
+    w3c_close(take rig)
     Ok(())
 }
