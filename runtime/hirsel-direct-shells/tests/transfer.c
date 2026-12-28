@@ -51,7 +51,6 @@ extern Allocation hirsel_core_alloc(Word, Word, Word, Word, Word, bool, uint8_t)
 extern void hirsel_core_free_value(Word, Word, Word);
 extern void hirsel_core_refunds_drain(Word);
 extern Allocation hirsel_core_admit_lent_frame(Word, Word, Word, Word, bool);
-extern Allocation hirsel_core_alloc_private_bytes(Word, Word, Word, bool);
 extern Allocation hirsel_core_alloc_file_buffer(Word, Word, Word, bool);
 extern Word hirsel_core_causes_take(Word);
 extern void hirsel_core_causes_drop(Word);
@@ -255,13 +254,12 @@ static uint8_t exclusions(Word ctx, Word config, Word out) {
     compact(ctx);
     Channel c = hirsel_core_conn_new(ctx, 1, 8192, seq, 24, 0);
     uint8_t frame[8192];
-    for (unsigned i = 0; i < 6; ++i) {
+    for (unsigned i = 0; i < 5; ++i) {
         Word n = i == 2 ? 512 : 8192;
         Word data = i == 0 ? (Word)frame :
                     i == 1 ? hirsel_core_admit_lent_frame(ctx, (Word)frame, n, n, false).ptr :
-                    i == 3 ? hirsel_core_alloc_private_bytes(ctx, n, n, false).ptr :
-                    i == 4 ? hirsel_core_alloc_file_buffer(ctx, n, n, false).ptr :
-                             allocate(ctx, n + (i == 5), n);
+                    i == 3 ? hirsel_core_alloc_file_buffer(ctx, n, n, false).ptr :
+                             allocate(ctx, n + (i == 4), n);
         assert(data);
         memset((void *)data, 0xab, n);
         Word buf[] = {data, n, i == 0 ? 0 : n};

@@ -29,8 +29,8 @@ and allocation checks. Admission still charges rounded logical sizes.
 `adoptions` counts reused rows. `final_releases` counts tracked allocations
 at their last adoption, even if a different task drops the value. Check
 memory gaps before relying on release totals. The other row counts are
-`fixed`, `spare_capacity`, `lent_or_uncertain`, `slab`, `private`,
-`incompatible` and `empty`. `envelope_bytes`, `commits` and `refusals`
+`fixed`, `spare_capacity`, `lent_or_uncertain`, `slab`, `incompatible`
+and `empty`. `envelope_bytes`, `commits` and `refusals`
 are separate from payload counts. Ordinary shells omit these probes.
 
 ## Directory views

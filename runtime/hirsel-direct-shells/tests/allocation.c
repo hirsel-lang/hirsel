@@ -714,6 +714,14 @@ static Context *block_context(uint64_t limit) {
     return ctx;
 }
 
+// A block with the mark that a random tape sets on its cell: freeing it wipes it.
+static Allocation alloc_wiped(Context *ctx, size_t n) {
+    Allocation a = hirsel_core_alloc(ctx, NULL, n, 8, n, false, 0);
+    assert(a.pointer);
+    ((uint64_t *)a.pointer)[-3] |= UINT64_C(1) << 63;
+    return a;
+}
+
 static void verify_extended_bins_and_slabs(void) {
     Context *ctx = block_context(32UL << 20);
     hirsel_core_task_bind(ctx);
@@ -755,8 +763,8 @@ static void verify_extended_bins_and_slabs(void) {
         for (size_t k = 0; k < n; ++k) assert(((unsigned char *)c.pointer)[k] == 0);
         hirsel_core_free(c.pointer, n);
 
-        // Secret wipe-on-free on slab class.
-        Allocation sec = hirsel_core_alloc_private_bytes(ctx, n, n, false);
+        // Wipe-on-free on slab class.
+        Allocation sec = alloc_wiped(ctx, n);
         assert(sec.pointer && !((uintptr_t)sec.pointer & 31));
         memset(sec.pointer, 0x77, n);
         hirsel_core_free(sec.pointer, n);
@@ -823,8 +831,8 @@ static void verify_extended_bins_and_slabs(void) {
         }
         for (int i = 0; i < 4; ++i) hirsel_core_free(reused[i], n);
 
-        // Private/secret mapping wipe-on-free + reuse.
-        Allocation sec = hirsel_core_alloc_private_bytes(ctx, n, n, false);
+        // Mapping wipe-on-free + reuse.
+        Allocation sec = alloc_wiped(ctx, n);
         assert(sec.pointer);
         ((unsigned char *)sec.pointer)[0] = 0x99;
         ((unsigned char *)sec.pointer)[n - 1] = 0x99;
@@ -911,8 +919,8 @@ static void verify_class_edges(void) {
             hirsel_core_free(blocks[i], n);
         }
 
-        // Freeing a secret block wipes it to its last byte. The slab stays mapped.
-        unsigned char *secret = hirsel_core_alloc_private_bytes(ctx, n, n, false).pointer;
+        // Freeing a marked block wipes it to its last byte. The slab stays mapped.
+        unsigned char *secret = alloc_wiped(ctx, n).pointer;
         assert(secret);
         memset(secret, 0x77, n);
         hirsel_core_free(secret, n);

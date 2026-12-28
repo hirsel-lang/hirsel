@@ -29,7 +29,6 @@ extern uint8_t hirsel_core_os_run_with_sources(Word *, Word, Word, Entry);
 extern uint8_t hirsel_core_os_run_with_units(Word *, Word, Word, Entry, bool);
 extern uint8_t hirsel_core_os_run(Word *, Word, Entry);
 extern Allocation hirsel_core_alloc(Word, Word, Word, Word, Word, bool, uint8_t);
-extern Allocation hirsel_core_alloc_private_bytes(Word, Word, Word, bool);
 extern Word hirsel_core_context_new(Word);
 extern void hirsel_core_context_free(Word);
 extern void hirsel_core_task_bind(Word);
@@ -155,7 +154,7 @@ static void return_batch(void) {
 static void fill_batch(Word ctx) {
     for (Word i = 0; i < SLOTS; ++i) {
         Word n = sizes[i % 3];
-        blocks[i] = hirsel_core_alloc_private_bytes(ctx, n, prices[i % 3], false).ptr;
+        blocks[i] = hirsel_core_alloc(ctx, 0, n, 32, prices[i % 3], false, 0).ptr;
         assert(blocks[i] && !(blocks[i] & 31));
         memset((void *)blocks[i], 0x55, n);
     }
