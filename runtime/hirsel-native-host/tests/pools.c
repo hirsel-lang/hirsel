@@ -13,7 +13,7 @@ typedef uint64_t Word;
 typedef struct { const char *name; size_t len; } Name;
 typedef struct { Word present, value; } Address;
 typedef Word (*Entry)(void);
-typedef struct { Word size; uint8_t digest[32], key[32], raw[73728]; } Frame;
+typedef struct { Word size; uint8_t digest[32], key[32], raw[262144]; } Frame;
 extern Word hirsel_pack_open_pool(Name);
 extern Address __hirsel_pool_address(uint32_t, Word);
 extern long hirsel_core_pool_admit(Word,const void *,size_t,const void *,void *);
