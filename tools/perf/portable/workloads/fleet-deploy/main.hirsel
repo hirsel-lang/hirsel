@@ -1,0 +1,218 @@
+type Runtime: send {
+    job: String,
+    t: Tasks,
+    e: Exec,
+    c: Clock,
+}
+
+type Reply: send {
+    status: u8,
+    body: String,
+    problem: String,
+}
+
+fn shell(rt: Runtime, command: String, words: List[String], seconds: u64) -> Reply waits {
+    let mut argv: List[Bytes] = [b"-c", string.into_bytes(clone(command)), b"fleet-deploy"]
+    for word in words {
+        list.push(mut argv, string.into_bytes(clone(word)))
+    }
+    let spec = Launch(
+        program: "shell",
+        args: take argv,
+        env: [("PATH", b"/usr/bin:/bin"), ("HOME", b"/job")],
+        dir: "root",
+        path: "",
+        io: Streams(stdin: Discard, stdout: Piped, stderr: Piped),
+    )
+    let due = At(rt.c, host.mono_ns(rt.c) + seconds * 1000000000)
+    let Ok(
+        std.exec.Output(termination, stdout: take o, stderr: take e),
+    ) = std.exec.output(rt.t, rt.e, spec, bytes 4194304, bytes 262144, due) else {
+        return Reply(status: 124u8, body: "", problem: "command failed to start or timed out")
+    }
+    let status = match termination {
+        Exited(n) => n,
+        Signalled(_) => 128u8,
+    }
+    let text = string.lossy_utf8_range(o.data, 0, list.len(o.data))
+    let error = string.lossy_utf8_range(e.data, 0, list.len(e.data))
+    Reply(status, body: string.from(string.trim(text)), problem: string.from(string.trim(error)))
+}
+
+fn cli(rt: Runtime, node: u64, words: List[String], seconds: u64) -> Reply waits {
+    let mut args: List[String] = [clone(rt.job), "\(node)", "\(seconds)"]
+    for word in words {
+        list.push(mut args, clone(word))
+    }
+    shell(rt, CLI, args, seconds + 2)
+}
+
+fn field(text: String, path: String) -> String {
+    region r {
+        if let Ok(doc) = std.json.parse(r, text) {
+            if let Some(value) = std.json.pointer(doc, path) {
+                if let Some(s) = std.json.as_text(value) {
+                    return string.from(s)
+                }
+            }
+        }
+        ""
+    }
+}
+
+fn problem(reply: Reply) -> String {
+    let message = field(reply.body, "/error/message")
+    if message != "" {
+        take message
+    } else if reply.problem != "" {
+        clone(reply.problem)
+    } else {
+        "command exited \(reply.status)"
+    }
+}
+
+fn arg(a: Args, n: u64) -> String {
+    if let Some(value) = args.get(a, n) {
+        string.from(value)
+    } else {
+        ""
+    }
+}
+
+pub fn main(
+    argv: Args,
+    t: Tasks,
+    e: Exec,
+    c: Clock,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    let rt = Runtime(job: arg(argv, 6), t, e, c)
+    let row = arg(argv, 0)
+    if row == "measure" {
+        return measure(rt, argv, out)
+    }
+    if row != "small" && row != "full" {
+        return Error(Exit(status: 64u8))
+    }
+    let limit = if row == "small" {
+        285u64
+    } else {
+        870u64
+    }
+    let result = shell(
+        rt,
+        OUTER,
+        ["\(limit)", UNIT, START, arg(argv, 1), arg(argv, 2), arg(argv, 3), row],
+        limit + 10,
+    )
+    let _ = stdout.write(out, "\(result.body)\n")
+    if result.status != 0 {
+        let _ = stderr.write(err, "\(result.problem)\n")
+        return Error(Exit(status: result.status))
+    }
+    Ok(())
+}
+
+fn run_case(
+    rt: Runtime,
+    mut client: Caller,
+    mut row: Summary,
+    mut b: std.json.Builder,
+    event: Event,
+) waits {
+    let old = client.version
+    let mut before = 0u64
+    if old != 0 {
+        let lead = send(rt, mut client)
+        if lead.version == old {
+            before = lead.end
+        }
+    }
+    let worker = Runtime(job: clone(rt.job), t: rt.t, e: rt.e, c: rt.c)
+    let mut job = task.spawn(rt.t, bytes 134217728, take worker, clone(event), operate)
+    let mut calls: List[Call] = list.new()
+    let op = loop {
+        let call = send(rt, mut client)
+        list.push(mut calls, take call)
+        match task.try_join(take job) {
+            Error(take pending) => {
+                job = take pending
+            },
+            Ok(take outcome) => break result.unwrap(take outcome),
+        }
+    }
+    let limit = host.mono_ns(rt.c) + 10000000000
+    loop {
+        let call = send(rt, mut client)
+        let done = call.version == event.version || op.fault != "" || call.end >= limit
+        if call.version != 0 {
+            client.version = call.version
+        }
+        list.push(mut calls, take call)
+        if done {
+            break
+        }
+    }
+    let mut audit = Audit(missing: 0, doubled: 0, error: "")
+    if let Error(take why) = readback(rt, mut client, mut audit) {
+        audit.error = take why
+    }
+    report(mut b, mut row, event, op, calls, audit, old, before)
+}
+
+fn measure(rt: Runtime, argv: Args, out: Stdout) -> Result[(), Exit] waits {
+    let mut b = std.json.builder()
+    let mut row = Summary(total: empty(), create: None, wake: None, ok: true)
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(mut b, "row", arg(argv, 1))
+    std.json.builder_field_str(mut b, "box", arg(argv, 2))
+    std.json.builder_field_str(mut b, "topology", "loopback")
+    std.json.builder_field_str(mut b, "load", arg(argv, 3))
+    std.json.builder_field_str(mut b, "commit", arg(argv, 4))
+    std.json.builder_field_str(mut b, "kit", arg(argv, 5))
+    std.json.builder_field_str(mut b, "baseline_commit", "a5816c3e8b35afcc166f413d88790435d6de426f")
+    std.json.builder_field_str(
+        mut b,
+        "baseline_kit",
+        "2ac98338262ef0f58bc779123ee7bd9bb89448a243f5a4ad31073db16f8b24d3",
+    )
+    std.json.builder_field_str(mut b, "durability", "local-bucket-fsync")
+    std.json.builder_field_str(mut b, "placement", "dedicated")
+    std.json.builder_field_u64(mut b, "limit_ns", CALL_LIMIT_NS)
+    std.json.builder_field_array(mut b, "cases")
+    let mut client = caller("ledger", 1)
+    run_case(
+        rt,
+        mut client,
+        mut row,
+        mut b,
+        Event(name: "new", app: "ledger", version: 1, place: 1, node: 1),
+    )
+    run_case(
+        rt,
+        mut client,
+        mut row,
+        mut b,
+        Event(name: "update", app: "ledger", version: 2, place: 1, node: 1),
+    )
+    std.json.end_array(mut b)
+    counts(mut b, row.total)
+    for name in ["active", "idle", "parked", "evicted", "reawakened"] {
+        std.json.builder_field_null(mut b, name)
+    }
+    latency(mut b, "create", row.create)
+    latency(mut b, "wake", row.wake)
+    std.json.builder_field_bool(mut b, "recovery_ok", row.ok)
+    let qualified = row.ok
+        && row.total.planned > 0
+        && row.total.planned == row.total.sent
+        && row.total.bad * 100 <= row.total.planned
+    std.json.builder_field_bool(mut b, "qualified", qualified)
+    std.json.end_object(mut b)
+    let _ = stdout.write(out, std.json.finish_builder(take b))
+    if !qualified {
+        return Error(Exit(status: 1u8))
+    }
+    Ok(())
+}

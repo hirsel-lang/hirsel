@@ -1,0 +1,180 @@
+type Event: send {
+    name: String,
+    app: String,
+    version: u64,
+    place: u64,
+    node: u64,
+}
+
+type Step: send {
+    name: String,
+    start: u64,
+    end: u64,
+    status: u8,
+    record: String,
+}
+
+type Operation: send {
+    start: u64,
+    steps: List[Step],
+    fault: String,
+}
+
+fn request_id(id: u64) -> String {
+    let n = "\(id)"
+    let zeros = "00000000000000000000000000000000"
+    "\(string.slice(zeros, 0, 32 - string.byte_len(n)))\(n)"
+}
+
+fn step(rt: Runtime, mut op: Operation, name: String, cmd: List[String]) -> Reply waits {
+    let start = host.mono_ns(rt.c)
+    let reply = cli(rt, 1, cmd, 150)
+    let end = host.mono_ns(rt.c)
+    let record = if name == "op get" || name == "fleet place" || name == "fleet drain" {
+        clone(reply.body)
+    } else {
+        ""
+    }
+    list.push(
+        mut op.steps,
+        Step(name: clone(name), start, end, status: reply.status, record: take record),
+    )
+    take reply
+}
+
+fn check(reply: Reply) -> Result[(), String] {
+    if reply.status != 0 {
+        return Error(problem(reply))
+    }
+    Ok(())
+}
+
+fn deploy(rt: Runtime, mut op: Operation, event: Event) -> Result[(), String] waits {
+    let plan = "\(event.name).json"
+    let packed = shell(rt, "cat \"$1/v$2.json\"", [clone(rt.job), "\(event.version)"], 5)
+    check(packed)?
+    let root = field(packed.body, "/result/root")
+    if root == "" {
+        return Error("missing packed App root")
+    }
+    op.start = host.mono_ns(rt.c)
+    let planned = step(
+        rt,
+        mut op,
+        "deploy",
+        [
+            "deploy", "/input/v\(event.version).hpkg",
+            "--root",
+            take root,
+            "--as",
+            clone(event.app),
+            "--plan-out",
+            clone(plan),
+            "--package-store",
+            "/vendor",
+            "--json",
+        ],
+    )
+    check(planned)?
+    let group = field(planned.body, "/result/members/0/member")
+    let operation = field(planned.body, "/result/members/0/operation")
+    if operation == "" || group == "" {
+        return Error("missing operation or group in deploy plan")
+    }
+    for _ in 0u64 .. 16 {
+        let reply = step(
+            rt,
+            mut op,
+            "submit",
+            ["op", "decide", "@\(plan)", "--wait=120s", "--json"],
+        )
+        if reply.status == 0 {
+            let get = step(rt, mut op, "op get", ["op", "get", clone(operation), "--json"])
+            check(get)?
+            if field(get.body, "/result/phase") != "installed" {
+                return Error("operation did not reach installed")
+            }
+            return Ok(())
+        }
+        let stage = field(reply.body, "/result/members/0/stage")
+        if reply.status == 75
+            && field(reply.body, "/result/members/0/message")
+                == "the wait ended and the host is still working on this change; run the same command again to keep waiting" {
+            continue
+        }
+        if reply.status != 75 || field(reply.body, "/result/members/0/state") != "held" {
+            let _ = step(rt, mut op, "op get", ["op", "get", clone(operation), "--json"])
+            let why = field(reply.body, "/result/members/0/message")
+            return Error(
+                if why != "" {
+                    take why
+                } else {
+                    problem(reply)
+                },
+            )
+        }
+        let held = field(reply.body, "/result/members/0/operation")
+        let digest = field(reply.body, "/result/members/0/decision")
+        let revision = field(reply.body, "/result/members/0/revision")
+        if held != operation || digest == "" || revision == "" {
+            return Error("incomplete or changed held operation")
+        }
+        let seat = request_id(event.place)
+        let mut command: List[
+            String,
+        ] = ["op", "decide", clone(held), "--approve", take digest, "--json"]
+        if stage == "registration" {
+            let review = step(
+                rt,
+                mut op,
+                "fleet review",
+                [
+                    "fleet",
+                    "review",
+                    "--group",
+                    clone(group),
+                    "--registration",
+                    clone(held),
+                    "--place", "\(event.place)",
+                    "--node", "\(event.node)",
+                    "--request-id",
+                    clone(seat),
+                    "--json",
+                ],
+            )
+            check(review)?
+        } else {
+            list.push(mut command, "--revision")
+            list.push(mut command, take revision)
+        }
+        let approved = step(rt, mut op, stage, command)
+        if approved.status != 75 {
+            check(approved)?
+        }
+        if stage == "registration" {
+            let placed = step(
+                rt,
+                mut op,
+                "fleet place",
+                ["fleet", "place", "--request-id", clone(seat), "--json"],
+            )
+            check(placed)?
+            let ready = step(
+                rt,
+                mut op,
+                "op get",
+                ["op", "get", clone(held), "--wait=120s", "--json"],
+            )
+            check(ready)?
+        }
+    }
+    Error("too many decisions for one release")
+}
+
+fn operate(take rt: Runtime, take event: Event) -> Operation waits {
+    let mut op = Operation(start: host.mono_ns(rt.c), steps: list.new(), fault: "")
+    if let Error(take why) = deploy(rt, mut op, event) {
+        op.fault = take why
+    }
+    take op
+}
