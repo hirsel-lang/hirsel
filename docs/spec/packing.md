@@ -922,11 +922,12 @@ entry whose `signature` digest equals the digest of `F`.
 
 ## PACK-7: The import mask
 
-A loader is created with a **mask**: the set of import classes (PACK-2) its pool admits. A
-module with an import whose class is outside the mask is refused at load with
-`Import(row)`, before any byte is copied. The mask of a pure-Hirsel pool is
-`pure | metered | task`. The classes `foreign`, `exec` and `launch` are in no pack host's
-mask: a release that reaches them runs in its own process.
+The host sets the pool's import classes with
+[`host.places.import_mask`](../launch-settings.md#host-places-import-mask). The loader
+checks each imported row against this mask before binding the module. A refusal names the
+symbol. An allowed row must still resolve to an implementation on that host. The serving
+worker serves two launch rows for admission probes and no foreign or exec rows. A pure pool also lacks provider
+authority, and only the serving installer can bind Runner-only rows.
 
 Before submitting a pinned pooled template, the CLI checks the final linked
 imports when it can build locally. A forbidden row identifies the first
@@ -959,7 +960,7 @@ generation switch takes the same witness. A serving image therefore loads under 
 Provider mask, and a factory that reached a launch word would be refused `Import(row)`.
 
 The ingress import reads supervised ingress and process secret rights. It is in the
-`launch` class, so every loadable Place mask refuses it, and release admission refuses it
+`launch` class, so the serving worker refuses it, and release admission refuses it
 outside the toolchain Runner module. Runner's ingress entry takes the control session once.
 For each transfer number the launcher names, it takes the listener and then the Place
 stream that arrived with it (launch.md "Ingress rights").
@@ -982,7 +983,7 @@ in its defining toolchain Runner module before assembly. Native installation
 needs no module provenance. A Loader grant cannot issue this authority.
 
 A module build reports its root roles and PACK-7 import admission for the pure,
-provider, and launcher serving pools. The provider pool adds `provider` to the
+provider, and launcher serving pools. By default the provider pool adds `provider` to the
 pure mask. The serving installer uses that same mask with access to Runner-only
 rows. For a refusal the report lists all blocking runtime imports and their
 classes. The concrete host binds row addresses when it loads the module.

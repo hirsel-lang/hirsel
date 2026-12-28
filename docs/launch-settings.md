@@ -268,6 +268,14 @@ Accepts a `u64` in milliseconds from 1 through 18446744073000. Defaults to 60000
 
 How long a packed Place may hold workspace bytes. A Place holding them longer is stopped and returns by a claim.
 
+<a id="host-places-import-mask"></a>
+
+## `host.places.import_mask`
+
+Accepts a `u64` from 0 through 127. Defaults to 79. Add the bits for the classes the pool may import. Pure is 1, metered 2, task 4, provider 8, foreign 16, exec 32 and launch 64.
+
+A zero mask allows only modules with no imports. Each row still needs a host implementation and the applicable grants and installation authority. Fleet node status shows the configured mask under `settings`.
+
 <a id="host-places-pack-processes"></a>
 
 ## `host.places.pack_processes`

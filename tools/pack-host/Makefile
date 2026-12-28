@@ -58,7 +58,8 @@ launch-laws:
 	TIMEFORMAT='pack-check accepted serving Place in %3Rs'; \
 	time timeout 1 ../pack-check "$$recipe" "$$bounds" "$$image" >plan; \
 	test "$$(wc -c <plan)" -gt 16; \
-	refuse 'the pool worker does not serve hirsel_core_admit_module' "$$recipe" "$$bounds" "$$missing"; \
+	refuse 'PACK-7: import hirsel_core_test_inline_admission is outside host.places.import_mask' "$$recipe" "$$bounds" "$$image" 15; \
+	refuse 'the pool worker does not serve hirsel_core_admit_module' "$$recipe" "$$bounds" "$$missing" 127; \
 	refuse 'assembly factory does not match recipe' "$$recipe" "$$bounds" "$$mismatch"; \
 	refuse 'assembly factory does not match recipe' "$$recipe" "$$bounds" "$$wrong"; \
 	refuse 'assembly Prepare does not match recipe' "$$recipe" "$$bounds" "$$unprepared"; \
