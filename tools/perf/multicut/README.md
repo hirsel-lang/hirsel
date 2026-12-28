@@ -41,7 +41,7 @@ each member one, so no arm covers it.
 
 ## Not covered
 
-- `runner.cut_group` returns `Unavailable`, so nothing here is end to end.
+- `member_op` is an injected callback over local shards rather than live multi-Place wire transport.
 - `resolve_cut` is an injected function. It pins nothing in a Fleet Pack.
 - `restore-replay` copies rows at the cut into new Stores. It is not a Pack restore.
 - `Promotable` is reported as `not-run`.
