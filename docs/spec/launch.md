@@ -6549,10 +6549,17 @@ operator's settings decide. A secret right can.
   their base manifests. Other tenants receive no checkpoint key.
   A streamed seat, dedicated or packed, never receives the checkpoint key: the runtime
   refuses (16) beside a journal slot. The journal helper receives (16) to (19) from the
-  host custody instead, and signs a streamed seat's base manifests over the seat's slot
+  host custody instead, beside its bucket right (set 7, number 1). It is the only helper of
+  the host that receives them, and the runtime refuses (16) without that right in a process
+  that is no Fleet controller. The CLI reads the key and `backup/custody.json` before
+  it starts the host. When the record is invalid, names another signer than the key, or
+  one of the two is missing, the host starts without the key and logs the reason once.
+  Without either, the host logs nothing. In both cases its base manifests are unsigned.
+  The helper signs a streamed seat's base manifests over the seat's slot
   (STORE-SPEC §15.3): only for the Store the Catalog bound to that slot, and only when
   the Catalog's tenant for the Place matches the custody's. A sign ask for another Store
-  is refused; a Place of another tenant gets no signature and its manifests stay unsigned.
+  is refused; a Place of another tenant gets no signature and its manifests stay unsigned,
+  and the helper logs the first such tenant once.
   Runner's private getters read those records from the current Execution. The public
   `runner.secret_rights()` getter cannot see set 3. A packed Start passes the read end
   on its order stream. The launcher streams the descriptor while the pack host reads it,
@@ -6607,8 +6614,9 @@ and both are values of a sealed store (host-sealed sources, above).
   checkpoint key and one for an epoch's opener key, and neither prints the private
   bytes.
 - **Policy.** The driver delivers `store_backup_checkpoint` only under `sign(ed25519)` and
-  an opener key only under `store_restore`. Nothing else resolves the names, so no run
-  holds either key under another policy.
+  an opener key only under `store_restore`. A host start also resolves
+  `store_backup_checkpoint`, for its journal helper and under the same policy. Nothing else
+  resolves the names, so no run holds either key under another policy.
 - **Delivery.** The store helper has one entry for each key and one for the commands that
   need none. The sealing entry declares one `Secret` parameter with the source
   `Sealed("store_backup_checkpoint")` and the policy `sign(ed25519)`. The opening entry

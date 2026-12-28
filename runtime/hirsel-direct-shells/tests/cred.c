@@ -484,6 +484,51 @@ static void fork_rights(void) {
     }
 }
 
+static uint8_t signing(Word ctx, Word cfg, Word out) {
+    (void)cfg; (void)out;
+    assert(claim(ctx, SET(7, 1), 1, 8) && claim(ctx, SET(3, 16), 0, 8));
+    return 0;
+}
+
+// The journal helper holds the checkpoint key beside bucket right 7:1 and nothing else does.
+static void signer_rights(void) {
+    enum { HELD, NO_WRITER, READER, SEAT, COORDINATE, NO_TENANT, ENTRY, CASES };
+    Word flag[] = {(Word)"--hirsel-wake", 13};
+    Word params[][2] = {{14, 0}}, names[] = {(Word)"aws", 3};
+    Word row[] = {(Word)"aws", 3, (Word)"sealed:TEST", 11, (Word)"kdf", 3};
+    for (int test = 0; test < CASES; ++test) {
+        unsigned char wire[1024] = {1};
+        size_t at = 1;
+        char text[3][16];
+        int fds[3];
+        if (test == ENTRY) at = append(wire, at, (Record){SET(5, 0), "kdf", fixed, 0});
+        if (test != NO_WRITER) at = append(wire, at, (Record){SET(7, test != READER), "kdf", session, 0});
+        at = append(wire, at, (Record){16, "sign(ed25519)", (const char *)pkcs8, 0});
+        at = append(wire, at, (Record){17, "text", "deployment", 0});
+        if (test != NO_TENANT) at = append(wire, at, (Record){18, "text", "tenant", 0});
+        at = append(wire, at, (Record){19, "text", signer, 0});
+        if (test == COORDINATE) at = append(wire, at, (Record){0, "text", coords[0], 0});
+        for (int i = 0; test == SEAT && i < 4; ++i) at = append(wire, at, (Record){i, "text", coords[i], 0});
+        for (int i = 0; test == SEAT && i < 3; ++i) {
+            int pair[2];
+            assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+            fds[i] = fcntl(pair[0], F_DUPFD, 20);
+            assert(fds[i] > 0 && !close(pair[0]) && !close(pair[1]));
+            snprintf(text[i], sizeof text[i], "%d", fds[i]);
+            at = append(wire, at, (Record){(const Word[]){10, 11, 13}[i], "fd", text[i], 0});
+        }
+        Word input[40] = {1048576, [1]=(Word)flag, [2]=1};
+        if (test == ENTRY) {
+            input[7] = (Word)params;
+            input[8] = 1;
+            input[25] = (Word)row;
+            input[26] = 1;
+        }
+        assert(launch(input, (Word *)names, wire, at, test ? unreachable : signing) == (test ? 103 : 0));
+        for (int i = 0; test == SEAT && i < 3; ++i) close(fds[i]);
+    }
+}
+
 static void fleet_rights(void) {
     Word params[][2] = {{1, 0}, {14, 0}}, net[11] = {0};
     Word names[] = {(Word)"net", 3, (Word)"credential", 10};
@@ -568,6 +613,7 @@ int main(void) {
     fleet_rights();
     journal_rights();
     fork_rights();
+    signer_rights();
     Word params[][2] = {{2, 0}, {14, 0}};
     Word names[] = {(Word)"clock", 5, (Word)"aws", 3};
     Word row[] = {(Word)"aws", 3, (Word)"sealed:TEST", 11, (Word)"kdf", 3};

@@ -1552,12 +1552,14 @@ bucket holder is a version-2 seat.
 | 12 | `text` | erase job, 1 to 2048 ASCII bytes | bucket holder | text 4 |
 | 14 | `text` | root limit ceiling, decimal `u64` | streamed, optional | op 242 mode 9 |
 | 15 | `text` | protected opener, exactly `1` | bucket holder | text 5 |
-| 16 | `sign(ed25519)` | checkpoint key, 48-byte PKCS#8 | bucket holder | op 242 mode 8 |
-| 17, 18 | `text` | deployment and tenant, 1 to 255 bytes | bucket holder | text 6, 7 |
-| 19 | `text` | the checkpoint key's public half in hex | bucket holder | text 8 |
+| 16 | `sign(ed25519)` | checkpoint key, 48-byte PKCS#8 | bucket holder, journal helper | op 242 mode 8 |
+| 17, 18 | `text` | deployment and tenant, 1 to 255 bytes | bucket holder, journal helper | text 6, 7 |
+| 19 | `text` | the checkpoint key's public half in hex | bucket holder, journal helper | text 8 |
 | 20, 21 | `fd` | place and code fork link | fork worker | op 242 roles 11, 12 |
 
-Numbers 16 to 19 come together, and 19 must match 16. A streamed seat has all
+Numbers 16 to 19 come together, and 19 must match 16. The journal helper holds
+right 7:1 and no seat, and a launch without that right or with a seat is refused
+the key. A streamed seat has all
 three streams and its coordinates and no bucket Cred. A fork worker has its
 coordinates, a place link and maybe a code link, and no Cred, stream or ceiling.
 Both need a `--hirsel-wake` launch. Each stream or link is a distinct,

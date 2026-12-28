@@ -58,13 +58,33 @@ static uint8_t read_back(Word ctx, Word cfg, Word out) {
     return 0;
 }
 
+// The rights of the helpers, which hold bucket right 7:1. Only the journal helper signs, and
+// only on a host with custody.
+static uint8_t helper(Word ctx, Word cfg, Word out) {
+    (void)cfg; (void)out;
+    int signs = seat == 5;
+    const char *texts[] = {"deployment", "caf\xc3\xa9",
+        "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"};
+    assert(claim(ctx, (Word)7 << 32 | 1, 1, 8));
+    assert(!claim(ctx, (Word)3 << 32 | 16, 0, 8) == !signs);
+    for (Word i = 0; i < 9; ++i) {
+        const char *want = signs && i > 5 ? texts[i - 6] : "";
+        size_t n = strlen(want);
+        assert(hirsel_core_host_io(ctx, 243, 35, i, 1, 0).value == n);
+        for (size_t j = 0; j < n; ++j)
+            assert(hirsel_core_host_io(ctx, 243, 36, i << 32 | j, 1, 0).value == (unsigned char)want[j]);
+    }
+    ran = 1;
+    return 0;
+}
+
 int main(void) {
-    for (seat = 0; seat < 5; ++seat) {
+    for (seat = 0; seat < 8; ++seat) {
         uint64_t n;
         unsigned char wire[4096];
         assert(fread(&n, 8, 1, stdin) == 1 && n <= sizeof wire && fread(wire, 1, n, stdin) == n);
         assert(!n == !seat);
-        for (int i = 0; i < 3 && n; ++i) {
+        for (int i = 0; i < 3 && n && seat < 5; ++i) {
             int pair[2];
             assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
             int own = fcntl(pair[0], F_DUPFD, 20);
@@ -82,12 +102,12 @@ int main(void) {
         Word flag[] = {(Word)"--hirsel-wake", 13};
         Word input[40] = {ROOT, [1] = (Word)flag, [2] = 1};
         ran = 0;
-        int status = hirsel_core_os_run(input, 0, read_back);
+        int status = hirsel_core_os_run(input, 0, seat < 5 ? read_back : helper);
         if (status || !ran) {
             fprintf(stderr, "seat %d: the shell refused the launcher's rights (%d)\n", seat, status);
             return 1;
         }
-        for (int i = 0; i < 3 && n; ++i) close(peers[i]);
+        for (int i = 0; i < 3 && n && seat < 5; ++i) close(peers[i]);
     }
     assert(getchar() == EOF);
     return 0;
