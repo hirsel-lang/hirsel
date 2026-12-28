@@ -1429,9 +1429,62 @@ fn owning_tags(
     )
 }
 
-// Where the words of a value to release are: at hand, in the slots from one down, or in a node
-// from a word on.
-type ReleaseWords = AtHand(List[ir.ValueId]) | InSlots(u32) | InNode(ptr: ir.ValueId, offset: u64)
+// The most buffers of a product that one test covers.
+const BUFFERS_TESTED: u64 = 4
+
+// The words of a product `t` that are text or frozen bytes, when it owns nothing else and one
+// comparison tells a header that owns nothing.
+fn only_buffers(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    t: u32,
+) -> Option[List[u64]] {
+    if !fixed_room(l.program) || !types.is_product(c.tys, t) {
+        return None
+    }
+    let mut found: List[u64] = list.new()
+    let mut pending: List[(u32, u64)] = [(t, 0)]
+    while let Some((part, at)) = ir.pop(mut pending) {
+        if !needs_drop(m, c, mut l, part) {
+            continue
+        }
+        if types.static_buffer(c.tys, part) {
+            if list.len(found) == BUFFERS_TESTED {
+                return None
+            }
+            list.push(mut found, at)
+            continue
+        }
+        if !types.is_product(c.tys, part) || check.releases_checked(c, part) {
+            return None
+        }
+        if let types.RecordOf(r) = c.tys[int.widen(part)] {
+            let row = view m.records[int.widen(r)]
+            if row.finalizer != None || row.is_scoped {
+                return None
+            }
+        }
+        let mut next = at
+        for field in types.payload(m, c.tys, c.field_ty, part, 0) {
+            list.push(mut pending, (field, next))
+            next += words(m, c, field)
+        }
+    }
+    if list.is_empty(found) {
+        None
+    } else {
+        Some(found)
+    }
+}
+
+// Where the words of a value to release are: at hand, in the slots from one down, in a node
+// from a word on, or in a typed place.
+type ReleaseWords =
+    AtHand(List[ir.ValueId])
+    | InSlots(u32)
+    | InNode(ptr: ir.ValueId, offset: u64)
+    | InPlace(base: ir.AddressBase, at: u32)
 
 fn release_word(mut l: Lower, at: ReleaseWords, k: u64) -> ir.ValueId {
     match at {
@@ -1441,10 +1494,14 @@ fn release_word(mut l: Lower, at: ReleaseWords, k: u64) -> ir.ValueId {
             load(mut l, a)
         }
         InNode(ptr: p, offset: off) => read_word(mut l, p, ir.narrow(off + k)),
+        InPlace(base: base, at: from) => {
+            let a = aggregate_address(mut l, base, from + ir.narrow(k))
+            load(mut l, a)
+        }
     }
 }
 
-// Go past the release that comes next when the tag of a `t` value shows that it owns nothing.
+// Go past the release that comes next when the words of a `t` value show that it owns nothing.
 // Gives the block to rejoin after the release, or None where no test was made. Cleanup after a
 // failure runs too rarely to repay the code.
 fn skip_unowned(
@@ -1457,27 +1514,39 @@ fn skip_unowned(
     if l.cur == None || l.cleaning {
         return None
     }
-    let tags = owning_tags(m, c, mut l, t)?
-    let tag = release_word(mut l, at, 0)
-    let owns = match tags {
-        OnlyTag(k) => {
-            let key = constant(mut l, int.widen(k))
-            compare(mut l, ir.Eq, types.U64, tag, key)
+    let owns = if let Some(tags) = owning_tags(m, c, mut l, t) {
+        let tag = release_word(mut l, at, 0)
+        match tags {
+            OnlyTag(k) => {
+                let key = constant(mut l, int.widen(k))
+                compare(mut l, ir.Eq, types.U64, tag, key)
+            }
+            TagsFrom(k) => {
+                let key = constant(mut l, int.widen(k))
+                compare(mut l, ir.Ge, types.U64, tag, key)
+            }
+            TagsBelow(k) => {
+                let key = constant(mut l, int.widen(k))
+                compare(mut l, ir.Lt, types.U64, tag, key)
+            }
+            TagsIn(mask) => {
+                let bits = constant(mut l, mask)
+                let one = constant(mut l, 1)
+                let shifted = wrap(mut l, ir.Shr, bits, tag)
+                wrap(mut l, ir.BitAnd, shifted, one)
+            }
         }
-        TagsFrom(k) => {
-            let key = constant(mut l, int.widen(k))
-            compare(mut l, ir.Ge, types.U64, tag, key)
+    } else {
+        // Headers that own nothing lie at or below one edge. Each header is at most the union of
+        // the bits of all, so a union at or below the edge shows that none owns anything.
+        let buffers = only_buffers(m, c, mut l, t)?
+        let mut all = release_word(mut l, at, buffers[0])
+        for i in 1u64 .. list.len(buffers) {
+            let h = release_word(mut l, at, buffers[i])
+            all = wrap(mut l, ir.BitOr, all, h)
         }
-        TagsBelow(k) => {
-            let key = constant(mut l, int.widen(k))
-            compare(mut l, ir.Lt, types.U64, tag, key)
-        }
-        TagsIn(mask) => {
-            let bits = constant(mut l, mask)
-            let one = constant(mut l, 1)
-            let shifted = wrap(mut l, ir.Shr, bits, tag)
-            wrap(mut l, ir.BitAnd, shifted, one)
-        }
+        let edge = empty_header(mut l)
+        compare(mut l, ir.Gt, types.U64, all, edge)
     }
     let live = block(mut l, 0)
     let done = block(mut l, 0)
@@ -1656,9 +1725,9 @@ fn drop_words(
         return
     }
     if types.static_buffer(c.tys, t) {
-        // Task images can relocate static headers. Share the range and null
-        // checks across all string and frozen-buffer cleanup paths.
-        if l.program.tasks {
+        // Where static headers can move, the range test is long, so all string and frozen-buffer
+        // cleanup paths share the one in the release body.
+        if l.program.tasks && !(tested && !l.cleaning && fixed_room(l.program)) {
             let target = helper(mut l, RELEASE, types.STRING)
             let _ = call_to(mut l, target, [ir.ByValue(v[0])], 0, None)
         } else {
