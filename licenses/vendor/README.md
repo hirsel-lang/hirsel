@@ -13,6 +13,7 @@ is pinned separately in the lock files.
 | acme, certs, dns_cloudflare, dns_records, dns_route53 | [certs](https://github.com/hirsel-lang/certs/tree/f62023293f2e613d462ad1b28fb1ac7638cd7622) |
 | doc | [doc](https://github.com/hirsel-lang/doc/tree/614891f7b7a63f4c99582b07303bb5fb4e657eb4) |
 | explore | [explore](https://github.com/hirsel-lang/explore/tree/535a8875c9a2004abef2b79ca0601a6781f92649) |
+| xml | [formats](https://github.com/hirsel-lang/formats/tree/7f5c3de21046a33f6993d8d474950e30cd3370f9) |
 | snappy | [formats](https://github.com/hirsel-lang/formats/tree/12675ec782b6d20f4d26be916886586a8ca7a6ac) |
 | git | [git](https://github.com/hirsel-lang/git/tree/c0c44b2f06e923b7929ccaa5d9936e5453f06efd) |
 | h2 | [h2](https://github.com/hirsel-lang/h2/tree/ae9c17198604f56b5bf67595329164b71bc7a783) |
@@ -23,7 +24,7 @@ is pinned separately in the lock files.
 | parquet | [parquet](https://github.com/hirsel-lang/parquet/tree/71ea2ff0265343feeb082c98fd4a319d38a96486) |
 | quic | [quic](https://github.com/hirsel-lang/quic/tree/eff1495de0e14fb9f822251b9592859f47ebd9ff) |
 | dtls, media_bits, media_container, media_record, moq, rtp, rtp_jitter, sframe, srtp, stun_ice, turn, webrtc_sfu, webtransport | [realtime](https://github.com/hirsel-lang/realtime/tree/904f4a6c8becc75d2ecd5660a5f82f3fd91d6a25) |
-| s3 | [s3](https://github.com/hirsel-lang/s3/tree/f9e348aff1e7aeecf62a65928083c06c124c654c) |
+| s3 | [s3](https://github.com/hirsel-lang/s3/tree/35ec2582df87a9cb28ca978972e93207a9e646dc) |
 
 The Git notice covers the library’s checked SHA-1 implementation. The
 standalone Git client is outside this distribution. Multipath and path_keys

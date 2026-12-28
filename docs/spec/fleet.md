@@ -850,12 +850,17 @@ Only the founding start needs them: it writes the coordinates to `STATE/store` b
 bucket request, and every later start, including after a reboot that clears the manager
 environment, reads them from there. A start whose variables name other coordinates is
 refused and leaves `STATE/store` as it was. A founding start without the endpoint, region
-or name exits `75`, names the missing variables and writes nothing. The endpoint is any parseable `http` or `https` URL with a host, optional port and root path.
-For a bucket named `backups`, use a service host such as `s3:9000` for path addressing or
-`backups.s3:9000` for virtual hosting. Fleet preserves that choice in its saved coordinates and
-signs the exact host and path it sends. A malformed endpoint is refused with its field name.
-The current S3 client reserves numeric HTTP loopback addresses for the authenticated simulator
-and requires a root path and a DNS name or IPv4 address. `STATE/store` holds public coordinates only;
+or name exits `75`, names the missing variables and writes nothing.
+Use an HTTP or HTTPS endpoint with a host, optional port and optional base path. Loopback,
+single-label names and bracketed IPv6 addresses work. User information, queries and fragments
+are invalid in this field. The encoded base path can occupy up to 4096 bytes.
+For a bucket named `backups`, use `http://s3:9000/storage` to send requests under
+`/storage/backups/` or `http://backups.s3:9000/storage` to send them under `/storage/`.
+Fleet preserves that choice in its saved coordinates and signs the host and path it sends.
+IP literals use path addressing. Automatic credential renewal requires HTTPS.
+The built-in local bucket uses `sim+http://` to require its proof on every HTTP response.
+Ordinary HTTP works on the same address without requesting simulator proof.
+`STATE/store` holds public coordinates only;
 `fleet_bucket` and `fleet_control_write` stay in the sealed vault.
 
 Provision a restricted standby outside the Catalog with the same controller TLS identity,

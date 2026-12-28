@@ -222,7 +222,7 @@ import json
 fleet = json.load(open("fleet.json"))["result"]
 node = json.load(open("node.json"))["result"]
 assert fleet["controller"] == 1 and fleet["nodes"][0]["state"] == "serving"
-assert node["node"] == "1" and node["bucket"]["endpoint"].startswith("http://127.0.0.1:")
+assert node["node"] == "1" and node["bucket"]["endpoint"].startswith("sim+http://127.0.0.1:")
 print("Founder serving", node["node"], node["bucket"]["endpoint"])
 PY
 test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:18480/)" = 421
