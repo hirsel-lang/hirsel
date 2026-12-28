@@ -1509,6 +1509,9 @@
 .endm
 
 .section .text.list_reserve,"ax"
+    # A null list passes a fresh header in r8, its heap in r10 and the caller PC in r11.
+    test rdi, rdi
+    je .Linitial
     # With room for them, the items go in place and no register is saved.
     mov r9d, STATE
     cmp qword ptr [STATE + MT_FLAG], 0
@@ -1549,6 +1552,8 @@
     cmovb r13, r10
     cmp r13, r8
     cmovb r13, r8
+    mov r11, [rsp + 32]
+.Lcapacity:
     # Allocate by stride. Charge round8(capacity * logical width).
     mov rax, r13
     mul r12
@@ -1561,10 +1566,12 @@
     add rax, 7
     jc .Loverflow
     and rax, -8
+    push r11
     push rbx
     mov rbx, rax
-    allocate rbx, .Lrestore_denied, 40, zero=0, grow=1, resolved=1
+    allocate rbx, .Lrestore_denied, 8, zero=0, grow=1, resolved=1
     pop rbx
+    add rsp, 8
     mov r9, rax
     cmp rax, [r15]
     je .Linstall
@@ -1597,6 +1604,18 @@
     xor eax, eax
     mov [rdi + 8], rax
     jmp .Lfirst
+.Linitial:
+    push r15
+    push r13
+    push r12
+    push rbx
+    mov r15, r8
+    mov r13, rdx
+    mov rbx, rdx
+    mov r12, rsi
+    xor r9d, r9d
+    mov rdi, r10
+    jmp .Lcapacity
 .Loverflow:
     mov rax, -1
     jmp .Lrefuse
@@ -1604,6 +1623,7 @@
 .Lrestore_denied:
     mov rax, rbx
     pop rbx
+    add rsp, 8
 .Lrefuse:
     mov r11, [rdi + 24]
     not r11
@@ -1620,6 +1640,14 @@
     test rax, rax
     jns .Lres_go
     jmp .Lres_trap
+
+# The profiler subtracts one from a return PC. Attribute the header to
+# the last byte of the Hirsel call rel32 and storage to its opcode, so
+# the two lifetimes stay distinct at the same source location.
+.macro storage_site dst, caller
+    mov \dst, [rsp + \caller]
+    sub \dst, 4
+.endm
 
 .section .text.list_one_block,"ax"
     # list_one_block(stride=rdi, count=rsi, logical=rdx, alignment=rcx) -> a list of count items
@@ -1732,7 +1760,9 @@
     mov [rbx - 8], r15
     add [rdi + 24], r15
     mov rsi, [rsp + 24]
-    observe rbx, rsi, r9, 56
+    storage_site r10, 56
+    mov [rsp + 32], r10
+    observe rbx, rsi, r9, 32
     mov rdx, [rdi + CACHE]
     test rdx, rdx
     je .Laligned_cache_ok
@@ -1786,12 +1816,16 @@
     mov [rax], rdx
     mov [rax + 8], rdx
     mov [rax + 16], rdx
+    cmp qword ptr [rsp + 8], 0
+    je .Lone_made
     mov r13, rax
-    mov rdi, rax
+    mov r10, rdi
+    storage_site r11, 40
+    mov r8, rax
+    xor edi, edi
     mov rsi, [rsp]
     mov rdx, [rsp + 8]
     mov rcx, [rsp + 16]
-    xor r8d, r8d
     # The placer binds this call to list_reserve.
     .byte 0xe8
     .long 0
