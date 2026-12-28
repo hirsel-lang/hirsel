@@ -2078,6 +2078,75 @@ fixed cost and are named with it.
 G4 times one wake: from the sender's commit of the item to the first instruction the
 woken Unit runs. A wake on a warm pool makes no mapping call.
 
+## PACK-19: A `secret fn` in a recipe
+
+A code recipe holds each `secret fn` ([SECRET-2](secret.md#secret-2-protected-invocation)) as
+one body object. Function 0 is the member, an ordinary function with the signature that
+callers see. Beside it stands one *secret body*: the function that computes on the secrets.
+Every function that the secret body calls is a copy in the same object, so the object is
+all of the code that sees a secret.
+
+The function row of the secret body has the flags byte 8 and no other flag. A secret row
+follows that byte, before the byte that says whether the function has a body:
+
+| field | encoding |
+|---|---|
+| inputs | a count of 1 to 4, then for each the 32 bytes of its layout identity and its length as a little-endian u64 |
+| children | a count of 0 to 4, then for each its layout identity, its length and one byte whose bit `i` says that it keeps the origin of input `i` |
+| plain | u64, the bytes that the call reveals |
+| scratch | u64 |
+| steps, per, block | three u64: a call costs `steps`, and `per` more for each `block` bytes or part of them in its public operands |
+
+A length of all ones means any length. Only an input or the last child may have it. Any
+other length is 1 to 65,536 bytes. A child names at least one parent. `scratch` is at most
+1 MiB, and so are the children and the plain bytes together, where a child of any length
+counts as 65,536 bytes. `steps` is 1 to 4,294,967,295 and `per` at most 65,535. `per` and
+`block` are both zero or both positive.
+
+The parameters of the secret body are places of one borrowed list of octets each: a view of
+each input, a view of each public operand (at most two), then the scratch and the stage,
+which it may write. It returns nothing. The children fill the stage from its start, in
+order, and the plain bytes end it.
+
+Runtime operation 215 (`SecretCall`) calls the secret body, and nothing else may name it.
+Its reference is the function. It takes the `Secret` of each input, a pointer to the list of
+each public operand, the length of the last child if that child has any length, a pointer to
+the text of the rights for the children if there are any, and a pointer to the place for
+the plain bytes if there are any. It gives the `Secret` of each child and the four words of
+an outcome. The place for the plain bytes counts as written after every call. A call that
+fails fills it with zeros.
+
+The assembler does not build this form yet. It refuses a function that holds a `SecretCall`.
+
+The recipe does not state a right. The right that a secret must grant is `kernel(` with the
+definition of the member and `)`, so `app@1/m/seal` needs `kernel(app@1/m.seal)`. The
+definition of the secret body is that of the member with `$secret` after it. The owner of a
+secret decides through its rights which of these names may read it.
+
+### Admission
+
+Admission reads the code and believes none of the claims about it. It refuses an object
+whose secret row, signature and call do not agree, or whose place for the plain bytes is
+not exactly as large as `plain`. The result type is therefore all that a call reveals. The
+runtime compares the layout identities with those of the secrets.
+
+The secret body and every function that it reaches must satisfy
+[CT-1](core-crypto.md#ct-1-private-kernel-admission). The contents of the inputs, the scratch and
+the stage are private. So is each value computed from them, and each piece of memory that
+ever holds one. A private value may pass through bitwise operations, shifts and rotations by
+a public count, conversions between integers, wrapping addition, subtraction and
+multiplication, a byte swap and the barrier. It may not decide a branch, an index, an
+address, a length, a division, a trap or the count of a loop. A copy has a fixed size.
+
+This code allocates nothing and does not wait, recurse, make an indirect call or call the
+runtime. The one exception is the barrier, runtime operation 147, which only this code may
+use. It stores no pointer in memory that outlives the call, and each of its loops takes a
+step. A refusal gives the definition, the block and the reason.
+
+A secret body whose code is constant-time but needs more precision than this analysis has is
+refused. Two cases are known. Memory that holds a secret at any time is private at all
+times. The analysis tells at most 32 different uses of one function apart, and joins the rest.
+
 ## Gates
 
 | gate | target |
