@@ -1316,15 +1316,6 @@ pub opaque type Level: key {
     value: u8
 }
 
-/// Checks an encoder level (0 through 9) without allocating or touching an encoder.
-pub fn checked_level(value: u8) -> Option[Level] noalloc {
-    if value <= 9 {
-        Some(Level(value: value))
-    } else {
-        None
-    }
-}
-
 // What the writer owes the sink before the encoder takes more input.
 type Emit =
     Idle
@@ -1359,8 +1350,17 @@ type CompactWindow {
     all: Inline[u8, 5152]
 }
 
+// Without a search the literal buffer is also the input window.
+type NoChain = Inline[u8, 0]
+
+type LiteralBlock = Matcher[NoChain, NoChain, NoChain, Inline[u8, 16416], Inline[u8, 4]]
+
+type CompactLiteralBlock = Matcher[NoChain, NoChain, NoChain, Inline[u8, 2080], Inline[u8, 4]]
+
 type Tables =
     Plain(Bytes)
+    | Literals(Box[LiteralBlock])
+    | CompactLiterals(Box[CompactLiteralBlock])
     | Compact(
         Box[CompactWindow],
         Box[
@@ -1459,9 +1459,28 @@ pub opaque type Encoder {
     size: u32
 }
 
-/// Start a deterministic DEFLATE stream at level 0 through 9 with a 32 KiB
-/// history. Allocates the window and, for levels above zero, the hash chains,
-/// the literal and match buffers and the code tables.
+/// Checks an encoder level (0 through 9) without allocating or touching an encoder.
+pub fn checked_level(value: u8) -> Option[Level] noalloc {
+    if value <= 9 {
+        Some(Level(value: value))
+    } else {
+        None
+    }
+}
+
+const HUFFMAN_ONLY: u8 = 10
+
+/// Skip match search and choose fixed codes, dynamic codes or stored bytes per block.
+pub fn huffman_only() -> Level noalloc {
+    Level(value: HUFFMAN_ONLY)
+}
+
+fn searches(level: u8) -> bool noalloc {
+    level != 0 && level != HUFFMAN_ONLY
+}
+
+/// Start a deterministic DEFLATE stream. Only levels 1 through 9 allocate
+/// a 32 KiB history and hash chains.
 pub fn encoder(format: Format, level: Level) -> Encoder {
     make_encoder(format, level, FULL)
 }
@@ -1524,6 +1543,24 @@ fn make_encoder(format: Format, level: Level, shape: Shape) -> Encoder {
     take e
 }
 
+fn literal_block[T: byte_array](
+    literals: T,
+) -> Box[Matcher[NoChain, NoChain, NoChain, T, Inline[u8, 4]]] {
+    box
+        .new(Matcher(
+        heads: [0; 0],
+        links: [0; 0],
+        near: [0; 0],
+        literals: literals,
+        records: [0; 4],
+        codes: [0; 1408],
+        len_table: [0; 1024],
+        dist_table: [0; 256],
+        runs: [0; 640],
+        uses: [0; 576],
+    ))
+}
+
 fn admit_matching(mut e: Encoder) {
     e.tables = if e.shape.history == COMPACT.history {
         Compact(
@@ -1560,7 +1597,6 @@ fn admit_matching(mut e: Encoder) {
             )),
         )
     }
-    e.lengths = list.filled(SYMBOLS, 0u8)
 }
 
 fn uses(counts: Inline[u8, 704], symbol: u64) -> u64 noalloc {
@@ -1580,20 +1616,31 @@ fn uses_lazy(level: u8, shape: Shape) -> bool noalloc {
 /// Start another stream on e, dropping any unfinished one. The stream's bytes
 /// are those of a new encoder with the same format and level, and no match
 /// reaches the dropped stream's bytes.
-/// Alloc: none, unless e was made at level 0 and level is above it.
+/// Allocates code tables or match storage only on first use.
 pub fn reset(mut e: Encoder, format: Format, requested: Level) {
     let level = requested.value
     let mut start = 0u64
-    if level != 0 {
-        if list.len(e.lengths) == 0 {
-            admit_matching(mut e)
+    if level != 0 && list.len(e.lengths) == 0 {
+        e.lengths = list.filled(SYMBOLS, 0u8)
+        if level == HUFFMAN_ONLY {
+            e.tables = if e.shape.history == COMPACT.history {
+                CompactLiterals(literal_block([0u8; 2080]))
+            } else {
+                Literals(literal_block([0u8; 16416]))
+            }
+        }
+    }
+    if searches(level) {
+        match e.tables {
+            Plain(_) | Literals(_) | CompactLiterals(_) => admit_matching(mut e),
+            Compact(_, _) | Full(_, _) => (),
         }
         let reuse_limit = if e.shape.history == FULL.history {
             FULL.history + FULL.chunk / 2
         } else {
             e.shape.history
         }
-        if e.level != 0 && e.fill <= reuse_limit {
+        if searches(e.level) && e.fill <= reuse_limit {
             // One past a multiple of 64, as lower_links needs of a slide's drop.
             start = ((larger(e.fill, 1) + 62) & 0xffc0) + 1
             if !uses_lazy(e.level, e.shape) && uses_lazy(level, e.shape) {
@@ -1604,7 +1651,7 @@ pub fn reset(mut e: Encoder, format: Format, requested: Level) {
         } else {
             start = 1
             match e.tables {
-                Plain(_) => (),
+                Plain(_) | Literals(_) | CompactLiterals(_) => (),
                 Compact(_, mut t) => {
                     clear_table(mut t.heads)
                     clear_table(mut t.near)
@@ -1621,7 +1668,7 @@ pub fn reset(mut e: Encoder, format: Format, requested: Level) {
     // The end of a block clears them too.
     if e.scan.record_len != 0 {
         match e.tables {
-            Plain(_) => (),
+            Plain(_) | Literals(_) | CompactLiterals(_) => (),
             Compact(_, mut t) => clear_uses(mut t.uses),
             Full(_, mut t) => clear_uses(mut t.uses),
         }
@@ -1651,6 +1698,8 @@ pub fn reset(mut e: Encoder, format: Format, requested: Level) {
 fn capacity(e: Encoder) -> u64 noalloc {
     if e.level == 0 {
         e.shape.chunk
+    } else if e.level == HUFFMAN_ONLY {
+        e.shape.literal_limit
     } else {
         e.shape.history + e.shape.chunk
     }
@@ -1672,6 +1721,8 @@ fn write_bits(mut e: Encoder, value: u64, n: u64) noalloc {
 fn write_code(mut e: Encoder, symbol: u64) noalloc {
     let raw: u32 = match e.tables {
         Plain(_) => 0u32,
+        Literals(t) => inline.word_le(t.codes, symbol << 2),
+        CompactLiterals(t) => inline.word_le(t.codes, symbol << 2),
         Compact(_, t) => inline.word_le(t.codes, symbol << 2),
         Full(_, t) => inline.word_le(t.codes, symbol << 2),
     }
@@ -1722,13 +1773,13 @@ fn smaller(a: u64, b: u64) -> u64 noalloc {
 // Returns true when that ended a block, which the writer must send before
 // scanning resumes.
 fn scan(mut e: Encoder, whole: bool) -> bool {
-    if e.level == 0 {
+    if !searches(e.level) {
         e.scan.at = e.fill
         return false
     }
     let level: u64 = int.widen(e.level)
     let full = match e.tables {
-        Plain(_) => false,
+        Plain(_) | Literals(_) | CompactLiterals(_) => false,
         Compact(w, mut t) => scan_tables(w.all, mut t, mut e.scan, COMPACT, level, e.fill, whole),
         Full(w, mut t) => if level == 1 {
             scan_fast(w.all, mut t, mut e.scan, e.fill, whole)
@@ -1744,10 +1795,9 @@ fn scan(mut e: Encoder, whole: bool) -> bool {
 
 // Makes room for input. A stream that began past an earlier one first moves to
 // where a new encoder's begins, so its later slides and so its matches are the
-// same. Then only the last history bytes stay. At level 0 the open block still
-// needs them all, so it refuses.
+// same. Without a history, close the block before reusing its bytes.
 fn slide(mut e: Encoder) -> bool noalloc {
-    if e.level == 0 {
+    if !searches(e.level) {
         if e.block_start < e.fill {
             return false
         }
@@ -1763,7 +1813,7 @@ fn slide(mut e: Encoder) -> bool noalloc {
     }
     let keep = e.fill - drop
     match e.tables {
-        Plain(_) => (),
+        Plain(_) | Literals(_) | CompactLiterals(_) => (),
         Compact(mut w, mut t) => {
             inline.copy_within(mut w.all, drop, 0, keep)
             lower(mut t.heads, drop)
@@ -2117,7 +2167,11 @@ fn end_block(mut e: Encoder, last: bool) {
         write_stored_head(mut e, last_bit, span)
         return
     }
-    let literal_len = e.scan.literal_len
+    let literal_len = if e.level == HUFFMAN_ONLY {
+        span
+    } else {
+        e.scan.literal_len
+    }
     let record_len = e.scan.record_len
     e.scan.literal_len = 0
     e.scan.record_len = 0
@@ -2127,18 +2181,32 @@ fn end_block(mut e: Encoder, last: bool) {
     let mut counts: Inline[u8, 704] = [0; 704]
     match e.tables {
         Plain(_) => (),
-        Compact(_, mut t) => {
+        Literals(mut t) => {
+            e.extra_bits = count_symbols(mut t, literal_len, 0, mut counts)
+            e.literal_stop = literal_len
+        },
+        CompactLiterals(mut t) => {
+            e.extra_bits = count_symbols(mut t, literal_len, 0, mut counts)
+            e.literal_stop = literal_len
+        },
+        Compact(w, mut t) => {
+            if e.level == HUFFMAN_ONLY {
+                copy_literals(w.all, mut t.literals, e.span_at, e.span_end, 0)
+            }
             e.extra_bits = count_symbols(mut t, literal_len, record_len, mut counts)
             e.literal_stop = run_after(t.records, 0, record_len, literal_len)
         },
-        Full(_, mut t) => {
+        Full(w, mut t) => {
+            if e.level == HUFFMAN_ONLY {
+                copy_literals(w.all, mut t.literals, e.span_at, e.span_end, 0)
+            }
             e.extra_bits = count_symbols(mut t, literal_len, record_len, mut counts)
             e.literal_stop = run_after(t.records, 0, record_len, literal_len)
         },
     }
     e.literal_len = literal_len
     e.record_len = record_len
-    if record_len == 0 && span >= 1024 && span <= e.span_end {
+    if e.level != HUFFMAN_ONLY && record_len == 0 && span >= 1024 && span <= e.span_end {
         let mut distinct: u64 = 0
         let mut max_c: u64 = 0
         let mut high_lits: u64 = 0
@@ -2178,6 +2246,10 @@ fn end_block(mut e: Encoder, last: bool) {
     }
     e.runs_len = match e.tables {
         Plain(_) => 0,
+        Literals(mut t) => header_runs_into(e.lengths, mut t.runs, mut counts, literals, distances),
+        CompactLiterals(
+            mut t,
+        ) => header_runs_into(e.lengths, mut t.runs, mut counts, literals, distances),
         Compact(
             _,
             mut t,
@@ -2206,6 +2278,8 @@ fn end_block(mut e: Encoder, last: bool) {
     } else if fixed <= dynamic {
         match e.tables {
             Plain(_) => (),
+            Literals(mut t) => copy_fixed_codes(mut t.codes),
+            CompactLiterals(mut t) => copy_fixed_codes(mut t.codes),
             Compact(_, mut t) => {
                 copy_fixed_codes(mut t.codes)
                 if record_len > 0 {
@@ -2224,6 +2298,14 @@ fn end_block(mut e: Encoder, last: bool) {
     } else {
         match e.tables {
             Plain(_) => (),
+            Literals(mut t) => {
+                assign_codes_into(e.lengths, mut t.codes, 0, 288)
+                assign_codes_into(e.lengths, mut t.codes, HEADER_CODES, 32)
+            },
+            CompactLiterals(mut t) => {
+                assign_codes_into(e.lengths, mut t.codes, 0, 288)
+                assign_codes_into(e.lengths, mut t.codes, HEADER_CODES, 32)
+            },
             Compact(_, mut t) => {
                 assign_codes_into(e.lengths, mut t.codes, 0, 288)
                 assign_codes_into(e.lengths, mut t.codes, HEADER_CODES, 32)
@@ -2285,6 +2367,11 @@ fn append_window[W: byte_array](mut out: Bytes, window: W, lo: u64, hi: u64) noa
 }
 
 fn close_block(mut e: Encoder) noalloc {
+    if e.level == HUFFMAN_ONLY {
+        e.fill = 0
+        e.block_start = 0
+        e.scan.at = 0
+    }
     e.emit = if e.last {
         Trailer(0)
     } else {
@@ -2306,7 +2393,7 @@ fn write(mut e: Encoder, mut out: Bytes) -> bool {
             Finished => return e.bits == 0,
             Framing(item) => {
                 if let Zlib() = e.format {
-                    let hint: u64 = if e.level < 2 {
+                    let hint: u64 = if e.level == HUFFMAN_ONLY || e.level < 2 {
                         0
                     } else if e.level < 6 {
                         64
@@ -2329,7 +2416,7 @@ fn write(mut e: Encoder, mut out: Bytes) -> bool {
                     } else {
                         let xfl: u64 = if e.level == 9 {
                             2
-                        } else if e.level == 1 {
+                        } else if e.level == HUFFMAN_ONLY || e.level == 1 {
                             4
                         } else {
                             0
@@ -2348,6 +2435,8 @@ fn write(mut e: Encoder, mut out: Bytes) -> bool {
                 let hi = e.span_at + n
                 match e.tables {
                     Plain(window) => list.append(mut out, list.slice(window, e.span_at, hi)),
+                    Literals(t) => append_window(mut out, t.literals, e.span_at, hi),
+                    CompactLiterals(t) => append_window(mut out, t.literals, e.span_at, hi),
                     Compact(w, _) => append_window(mut out, w.all, e.span_at, hi),
                     Full(w, _) => append_window(mut out, w.all, e.span_at, hi),
                 }
@@ -2376,6 +2465,8 @@ fn write(mut e: Encoder, mut out: Bytes) -> bool {
                 while i < n && e.bits < 48 {
                     let raw: u16 = match e.tables {
                         Plain(_) => 0u16,
+                        Literals(t) => inline.word_le(t.runs, (i & 511) << 1),
+                        CompactLiterals(t) => inline.word_le(t.runs, (i & 511) << 1),
                         Compact(_, t) => inline.word_le(t.runs, (i & 511) << 1),
                         Full(_, t) => inline.word_le(t.runs, (i & 511) << 1),
                     }
@@ -2394,6 +2485,32 @@ fn write(mut e: Encoder, mut out: Bytes) -> bool {
             Symbols => {
                 let done = match e.tables {
                     Plain(_) => true,
+                    Literals(
+                        t,
+                    ) => write_symbols(
+                        t,
+                        e.literal_len,
+                        e.record_len,
+                        mut e.word,
+                        mut e.bits,
+                        mut e.read,
+                        mut e.literal,
+                        mut e.literal_stop,
+                        mut out,
+                    ),
+                    CompactLiterals(
+                        t,
+                    ) => write_symbols(
+                        t,
+                        e.literal_len,
+                        e.record_len,
+                        mut e.word,
+                        mut e.bits,
+                        mut e.read,
+                        mut e.literal,
+                        mut e.literal_stop,
+                        mut out,
+                    ),
                     Compact(
                         _,
                         t,
@@ -2462,6 +2579,8 @@ fn write(mut e: Encoder, mut out: Bytes) -> bool {
 fn take_input(mut e: Encoder, input: Bytes, lo: u64, hi: u64) {
     match e.tables {
         Plain(mut window) => list.copy_from_slice(mut window, e.fill, list.slice(input, lo, hi)),
+        Literals(mut t) => fill_window(mut t.literals, e.fill, input, lo, hi),
+        CompactLiterals(mut t) => fill_window(mut t.literals, e.fill, input, lo, hi),
         Compact(mut w, _) => fill_window(mut w.all, e.fill, input, lo, hi),
         Full(mut w, _) => fill_window(mut w.all, e.fill, input, lo, hi),
     }
@@ -2594,7 +2713,7 @@ pub fn adler32_combine(first: u32, second: u32, second_len: u64) -> u32 noalloc 
     int.narrow((b << 16) | a)
 }
 
-/// Encode exactly one stream at level 0 through 9 and append it to out.
+/// Encode exactly one stream and append it to out.
 pub fn encode(mut out: Bytes, format: Format, data: Bytes, level: Level) {
     let mut e = encoder(format, level)
     let n = list.len(data)

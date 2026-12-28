@@ -18,6 +18,7 @@ push calls. Gzip header fields and header CRCs are included in the framing check
 pub type FlateError = Truncated | Corrupt(u64) | Header | Checksum | TooLarge | TrailingData(u64)
 pub type Error = Data(FlateError)
 pub fn flate.checked_level(value: u8) -> Option[Level] noalloc
+pub fn flate.huffman_only() -> Level noalloc
 pub fn flate.decode(mut out: Bytes, format: Format, data: Bytes, max_output: u64) -> Result[(), Error]
 pub fn flate.encode(mut out: Bytes, format: Format, data: Bytes, level: Level)
 ```
@@ -34,12 +35,17 @@ mismatch, and `Header` is an invalid header or reserved flag.
 `checked_level` accepts 0 through 9 and returns `None` for every other value.
 `encode`, `encoder`, `compact_encoder` and `reset` take the opaque `Level`, so a
 refused level cannot start a stream, drop an active stream, or touch the output.
-Level 0 writes stored blocks, 1 is the
-fastest, 6 is the usual default, and 9 is the smallest, as in zlib and Go. A gzip header has
-no name, comment or modification time (MTIME 0) and OS 255, so the output depends only on
-`data` and `level`. The contract is that `decode` appends `data`. The exact bytes are this
-implementation's and may change between releases. They are not a format to compare
-against.
+Level 0 writes stored blocks. Levels 1 through 9 search for matches, with 1 favouring
+speed, 6 the usual default and 9 searching most thoroughly.
+
+`flate.huffman_only()` skips match search. Use it for data with uneven byte frequencies
+and few repeated strings, such as a column of small integers. Each block uses the
+smallest of dynamic Huffman codes, fixed codes and stored bytes. Coded blocks contain
+only literals and the end-of-block symbol. The zlib header has FLEVEL 0.
+
+A gzip header has no name, comment or modification time (MTIME 0) and OS 255, so the
+output depends only on `data` and `level`. The contract is that `decode` appends `data`.
+The exact bytes may change between releases.
 
 ## Streaming
 
@@ -82,11 +88,12 @@ and 4 KiB with smaller match tables for `compact_encoder`, which serves callers 
 smaller byte grant. Both write the same stream formats, use the same step operations,
 and give the same bytes however the input and output are split across steps.
 
-Above level 0, a block ends at 16,384 literals or 8,192 matches for `encoder` and at 2,048
+At levels 1 through 9, a block ends at 16,384 literals or 8,192 matches for `encoder` and at 2,048
 or 512 for `compact_encoder`, so repetitive input makes blocks of up to about 2 MiB or
 132 KiB. Each is written as stored bytes, fixed codes or dynamic codes, whichever is
 smallest. At level 0 every block is stored and holds up to 16 KiB or 1 KiB. A block's bytes
 reach `out` when it closes, so before then a step writes only the gzip or zlib header.
+Huffman-only blocks hold up to 16,384 literals for `encoder` and 2,048 for `compact_encoder`.
 From level 5 up, `compact_encoder` gives the same bytes at every level: a deeper search of
 4 KiB gains less than it costs.
 
@@ -136,13 +143,13 @@ length of the part on the right. A part starts with an empty history, so smaller
 compress less well.
 
 - **Authority.** None. Compression is pure computation over bytes the caller holds.
-- **Charging.** `decoder` admits its 32 KiB window plus its code tables, and `encoder` its
-  input window and, above level 0, its history, hash chains, literal and match buffers and code tables
-  (16,384 B at level 0 and 266,752 B above it). The compact encoder charges 1,024 B at
-  level 0 and 27,016 B above level 0. Both constructors
-  are under the current limit, and the state is refunded when it is dropped. The step
-  operations admit nothing. `reset` admits nothing, except that an encoder made at level 0
-  admits the chains, buffers and tables on its first reset to a higher level. The whole-buffer operations admit their state and their
+- **Charging.** `decoder` admits its 32 KiB window plus its code tables. At level 0,
+  `encoder` and `compact_encoder` need only their input windows (16,384 B and 1,024 B).
+  Huffman-only encoders use the literal buffer as the window and need at most 21,504 B
+  and 6,656 B respectively. Levels 1 through 9 also use history, hash chains and match
+  buffers, for totals of 266,752 B and 27,016 B. The step operations admit nothing.
+  `reset` allocates code tables on first use of compression and match storage on first
+  use of a matching level. The whole-buffer operations admit their state and their
   output, which grows by GROWTH, and on failure they clean and refund it.
   Steps are O(input + output).
 - **Failures.** A refused allocation raises `Capacity`. A decoder that reports a
