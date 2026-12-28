@@ -6,8 +6,8 @@
 // fills the id, the remaining time and the binding under the attachment lock.
 // No frame names the caller. The launcher stamps it from the attachment.
 
-// Full 168-byte PlaceRef layout mirrored from kernel/places.hirsel.
-// Claim bytes follow immediately at +bytes[PlaceRef] (+168).
+// Full 176-byte PlaceRef layout mirrored from kernel/places.hirsel.
+// Claim bytes follow immediately at +bytes[PlaceRef] (+176).
 type PlaceRef {
     next: u64,
     family: u64,
@@ -21,12 +21,15 @@ type PlaceRef {
     inflight: u64,
     expiry: u64,
     binding: Inline[u8, 65],
+    exported: u8,
+    promoting: u8,
     claim_len: u64,
+    lease: u64,
 }
 
 @private_kernel
 fn place_ref_adapter_layout_ok() -> bool noalloc {
-    bytes[PlaceRef] == 168
+    bytes[PlaceRef] == 176
         && rt.offset_of(PlaceRef, slot) == 32
         && rt.offset_of(PlaceRef, parent) == 40
         && rt.offset_of(PlaceRef, rights) == 48
@@ -35,7 +38,10 @@ fn place_ref_adapter_layout_ok() -> bool noalloc {
         && rt.offset_of(PlaceRef, inflight) == 72
         && rt.offset_of(PlaceRef, expiry) == 80
         && rt.offset_of(PlaceRef, binding) == 88
+        && rt.offset_of(PlaceRef, exported) == 153
+        && rt.offset_of(PlaceRef, promoting) == 154
         && rt.offset_of(PlaceRef, claim_len) == 160
+        && rt.offset_of(PlaceRef, lease) == 168
 }
 
 @private_kernel
@@ -127,7 +133,12 @@ fn place_withdraw_encode(frame: u64, grant: u64) noalloc {
 @private_kernel
 fn place_confirm(ctx: u64, service: u64, root: u64, until: u64, site: u64) -> Outcome noalloc {
     let namespace = rt.load64(service + rt.offset_of(LinkService, namespace))
-    let n = place_ref_claim_len(root)
+    let local = rt.borrow(PlaceRef, root).parent != 0
+    let n = if local {
+        89
+    } else {
+        place_ref_claim_len(root)
+    }
     let mut r = if namespace == 0 {
         link_status(4)
     } else {
@@ -139,7 +150,35 @@ fn place_confirm(ctx: u64, service: u64, root: u64, until: u64, site: u64) -> Ou
         c.calloc(1, 37 + n)
     }
     if frame != 0 {
-        place_confirm_encode(frame, root, n)
+        if local {
+            link_lock(service)
+            let cell = rt.borrow(PlaceRef, root)
+            let fresh = cell.lease == 0
+            let source = if fresh {
+                cell.parent
+            } else {
+                root
+            }
+            // A zero generation marks a private scope claim. The following
+            // binding supplies its parent on creation and itself on renewal.
+            place_frame_header(frame, 126, root)
+            rt.store8(frame + 8, 22)
+            rt.store64(frame + 29, 89)
+            rt.copy(frame + 45, source + rt.offset_of(PlaceRef, binding), 65)
+            if fresh {
+                rt.store32(frame + 110, cell.rights)
+                rt.store32(frame + 114, shared_min(cell.credits, 0xffffffff))
+                if cell.expiry != 0 {
+                    let wall = now(0)
+                    let time = now(monotonic())
+                    let left = cell.expiry - shared_min(time, cell.expiry)
+                    rt.store64(frame + 118, (wall + left) / 1000000)
+                }
+            }
+            link_unlock(service)
+        } else {
+            place_confirm_encode(frame, root, n)
+        }
         let packet = rt.stack_alloc(bytes[LinkPacket], 8)
         rt.zero(packet, bytes[LinkPacket])
         let time = now(monotonic())
@@ -175,6 +214,65 @@ fn place_confirm(ctx: u64, service: u64, root: u64, until: u64, site: u64) -> Ou
     r
 }
 
+// On the first export the Catalog records the local limits, oldest first.
+// While changing which grant carries calls, there must be none in flight on
+// that branch. The attachment lock also serializes this with local closure.
+@private_kernel
+fn place_scopes(
+    ctx: u64,
+    service: u64,
+    handle: u64,
+    root: u64,
+    need: u64,
+    create: bool,
+    until: u64,
+    site: u64,
+) -> Outcome noalloc {
+    let mut r = link_status(0)
+    let mut pending = true
+    while pending {
+        link_lock(service)
+        let time = now(monotonic())
+        let mut next = 0
+        let mut at = handle
+        while at != 0 {
+            let p = rt.borrow(PlaceRef, at)
+            if p.closed != 0 || (at != root && p.expiry != 0 && p.expiry <= time) {
+                r = link_status(4)
+            } else if p.promoting != 0u8 {
+                r = link_status(10)
+            } else if at == root && p.expiry <= time {
+                next = at
+            } else if p.rights & need != need {
+                r = link_status(4)
+            } else if at != root && p.lease <= time && (create || p.lease != 0) {
+                next = at
+            }
+            at = p.parent
+        }
+        pending = r.value == 0 && next != 0
+        if pending {
+            let p = rt.borrow_mut(PlaceRef, next)
+            if next != root && p.lease == 0 && p.inflight != 0 {
+                r = link_status(10)
+                pending = false
+            } else {
+                p.promoting = 1u8
+            }
+        }
+        link_unlock(service)
+        if pending {
+            r = place_confirm(ctx, service, next, until, site)
+            link_lock(service)
+            let p = rt.borrow_mut(PlaceRef, next)
+            p.promoting = 0u8
+            link_unlock(service)
+            pending = r.status == 0u8 && r.value == 0
+        }
+    }
+    r
+}
+
 // Confirm the root at most once, and only when its authority is missing or
 // has lapsed. A warm call sends one frame. Never resend an answered request.
 @private_kernel
@@ -197,7 +295,11 @@ fn place_issue(
     let mut issued = link_issue_admit(ctx, service, frame, n, packet, until, handle, need, site)
     let mut r = issued.outcome
     if issued.needs_confirm != 0u8 {
-        r = place_confirm(ctx, service, root, until, site)
+        r = if handle == root {
+            place_confirm(ctx, service, root, until, site)
+        } else {
+            place_scopes(ctx, service, handle, root, need, false, until, site)
+        }
         if r.status == 0u8 && r.value == 0 {
             issued = link_issue_admit(ctx, service, frame, n, packet, until, handle, need, site)
             r = if issued.needs_confirm != 0u8 {
@@ -386,6 +488,45 @@ fn place_attenuate(ctx: u64, handle: u64, args: u64) -> Outcome noalloc {
     }
 }
 
+// A closed handle can only withdraw its own durable binding. The Catalog
+// checks the authenticated holder and joins any drain already in progress.
+@private_kernel
+fn place_end_grant(ctx: u64, service: u64, handle: u64, until: u64, site: u64) -> Outcome noalloc {
+    let frame = rt.stack_alloc(102, 8)
+    let packet = rt.stack_alloc(bytes[LinkPacket], 8)
+    rt.zero(frame, 102)
+    rt.zero(packet, bytes[LinkPacket])
+    link_lock(service)
+    let cell = rt.borrow(PlaceRef, handle)
+    let end = cell.exported != 0u8
+    if end {
+        let binding = handle + rt.offset_of(PlaceRef, binding)
+        place_frame_header(frame, 102, handle)
+        rt.copy(frame + 29, binding, 65)
+        place_withdraw_encode(frame, rt.load64(binding + 49))
+    }
+    link_unlock(service)
+    let mut r = link_status(0)
+    if end {
+        r = link_issue(ctx, service, frame, 102, packet, until, 0, 0, site)
+        if r.status == 0u8 && r.value == 0 {
+            let code = rt.load8(link_body(packet) + 9)
+            if code != 0 {
+                r = link_status(code)
+            } else if rt.load64(packet + 16) != 10 {
+                r = link_status(24)
+            } else {
+                link_lock(service)
+                let closed = rt.borrow_mut(PlaceRef, handle)
+                closed.exported = 0u8
+                link_unlock(service)
+            }
+        }
+        link_packet_drop(packet)
+    }
+    r
+}
+
 // Close first, so nothing new passes this reference or its descendants. Zero
 // means every request already sent through them has also been answered.
 @private_kernel
@@ -430,11 +571,14 @@ fn place_revoke(ctx: u64, handle: u64, timeout: u64, site: u64) -> Outcome noall
             link_unlock(service)
         }
     }
+    if r.status == 0u8 && r.value == 0 {
+        r = place_end_grant(ctx, service, handle, until, site)
+    }
     r
 }
 
-// A delegated grant outlives this run, so only the launcher can bound it.
-// Refuse a local attenuation, whose own bounds the launcher never saw.
+// A delegated grant can outlive this run. Register any local limits before
+// issuing it so the same grant also governs later calls from this process.
 @private_kernel
 fn place_delegate(ctx: u64, handle: u64, args: u64, site: u64) -> Outcome noalloc {
     let until = place_until(rt.load64(args + 48))
@@ -450,7 +594,7 @@ fn place_delegate(ctx: u64, handle: u64, args: u64, site: u64) -> Outcome noallo
     let validity = rt.load64(args + 24)
     let credits = rt.load64(args + 32)
     let request = rt.load64(args + 40)
-    if service == 0 || rt.load64(root) != handle || namespace == 0 || rt.load64(args) != namespace {
+    if service == 0 || namespace == 0 || rt.load64(args) != namespace {
         link_status(4)
     } else if rt.load64(args + 48) == 0 {
         link_status(20)
@@ -471,29 +615,38 @@ fn place_delegate(ctx: u64, handle: u64, args: u64, site: u64) -> Outcome noallo
         || rt.load64(rt.load64(args + 56) + 16) < 8 {
         link_status(22)
     } else {
-        let frame = rt.stack_alloc(171, 8)
-        rt.zero(frame, 171)
-        place_delegate_encode(
-            frame,
-            rt.load64(args),
-            rt.load64(birth),
-            rights,
-            validity,
-            credits,
-            rt.load64(request),
-        )
-        place_issue(
-            ctx,
-            service,
-            handle,
-            handle,
-            4 | rights,
-            frame,
-            171,
-            until,
-            rt.load64(args + 56),
-            site,
-        )
+        let scope = if rt.load64(root) != handle {
+            place_scopes(ctx, service, handle, rt.load64(root), 4 | rights, true, until, site)
+        } else {
+            link_status(0)
+        }
+        if scope.status != 0u8 || scope.value != 0 {
+            scope
+        } else {
+            let frame = rt.stack_alloc(171, 8)
+            rt.zero(frame, 171)
+            place_delegate_encode(
+                frame,
+                rt.load64(args),
+                rt.load64(birth),
+                rights,
+                validity,
+                credits,
+                rt.load64(request),
+            )
+            place_issue(
+                ctx,
+                service,
+                handle,
+                rt.load64(root),
+                4 | rights,
+                frame,
+                171,
+                until,
+                rt.load64(args + 56),
+                site,
+            )
+        }
     }
 }
 
@@ -502,7 +655,13 @@ fn place_withdraw(ctx: u64, handle: u64, args: u64, site: u64) -> Outcome noallo
     let until = place_until(rt.load64(args + 8))
     let root = rt.stack_alloc(8, 8)
     let service = place_service(ctx, handle, root)
-    if service == 0 || rt.load64(root) != handle {
+    let mut allowed = false
+    if service != 0 {
+        link_lock(service)
+        allowed = rt.load64(root) == handle || rt.borrow(PlaceRef, handle).exported != 0u8
+        link_unlock(service)
+    }
+    if !allowed {
         link_status(4)
     } else if rt.load64(args + 8) == 0 {
         link_status(20)
@@ -512,7 +671,7 @@ fn place_withdraw(ctx: u64, handle: u64, args: u64, site: u64) -> Outcome noallo
         let frame = rt.stack_alloc(102, 8)
         rt.zero(frame, 102)
         place_withdraw_encode(frame, rt.load64(args))
-        place_issue(ctx, service, handle, handle, 4, frame, 102, until, 0, site)
+        place_issue(ctx, service, handle, rt.load64(root), 4, frame, 102, until, 0, site)
     }
 }
 

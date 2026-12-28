@@ -35,8 +35,8 @@ typedef struct PlaceRef {
     Word next, family, lock, provider, slot;
     struct PlaceRef *parent;
     Word rights, closed, credits, inflight, expiry;
-    unsigned char binding[65];
-    Word claim_len;
+    unsigned char binding[65], exported, promoting;
+    Word claim_len, lease;
     unsigned char claim[];
 } PlaceRef;
 typedef struct ManagePlan {
@@ -44,7 +44,7 @@ typedef struct ManagePlan {
     uint32_t pad1;
     uint64_t trailer_len;
 } ManagePlan;
-_Static_assert(sizeof(PlaceRef) == 168, "PlaceRef layout must be 168 bytes");
+_Static_assert(sizeof(PlaceRef) == 176, "PlaceRef layout must be 176 bytes");
 _Static_assert(offsetof(PlaceRef, slot) == 32, "PlaceRef.slot offset");
 _Static_assert(offsetof(PlaceRef, parent) == 40, "PlaceRef.parent offset");
 _Static_assert(offsetof(PlaceRef, rights) == 48, "PlaceRef.rights offset");
@@ -54,6 +54,7 @@ _Static_assert(offsetof(PlaceRef, inflight) == 72, "PlaceRef.inflight offset");
 _Static_assert(offsetof(PlaceRef, expiry) == 80, "PlaceRef.expiry offset");
 _Static_assert(offsetof(PlaceRef, binding) == 88, "PlaceRef.binding offset");
 _Static_assert(offsetof(PlaceRef, claim_len) == 160, "PlaceRef.claim_len offset");
+_Static_assert(offsetof(PlaceRef, lease) == 168, "PlaceRef.lease offset");
 _Static_assert(sizeof(ManagePlan) == 16, "ManagePlan layout must be 16 bytes");
 _Static_assert(offsetof(ManagePlan, admitted) == 0, "ManagePlan.admitted offset");
 _Static_assert(offsetof(ManagePlan, lost_tag) == 1, "ManagePlan.lost_tag offset");
@@ -520,7 +521,7 @@ static uint8_t held_call(Word ctx, Word *result, Word *input) {
 }
 
 // Regression test for C19-F2:
-// 1. PlaceRef 168B layout and HIRSEL_PLACES wire-frame compatibility.
+// 1. PlaceRef 176B layout and HIRSEL_PLACES wire-frame compatibility.
 // 2. Busy(10) and Denied(4) precedence over expired root NeedsConfirm (no spurious op 22).
 static uint8_t busy_vs_expired_root(Word ctx, Word cfg, Word out_unused) {
     (void)out_unused;
@@ -528,7 +529,7 @@ static uint8_t busy_vs_expired_root(Word ctx, Word cfg, Word out_unused) {
     Places *root_places = (Places *)hirsel_core_entry_grant(cfg, 17, 0);
     assert(root_places && generation(ctx, (Word)root_places) == 7);
 
-    // Open a PlaceRef root and verify its complete 168B layout + trailing claim bytes.
+    // Open a PlaceRef root and verify its complete 176B layout + trailing claim bytes.
     Outcome opened_ref = opened(ctx, root_places, 7);
     assert(!opened_ref.status && !opened_ref.error && opened_ref.value);
     PlaceRef *ref = (PlaceRef *)opened_ref.value;
@@ -805,7 +806,7 @@ int main(void) {
         assert(!close(channel[1]));
     }
     // Regression tests for C19-F2: Busy(10) vs expired root precedence,
-    // PlaceRef 168B layout / wire bytes, and op 21 ManagePlan + strict reply tags.
+    // PlaceRef 176B layout / wire bytes, and op 21 ManagePlan + strict reply tags.
     params[1] = 0;
     input[8] = 1;
     Word call_input[40] = {[0] = 1048576, [5] = 1 << 17, [7] = (Word)params, [8] = 1};

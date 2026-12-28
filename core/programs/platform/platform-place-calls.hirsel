@@ -12,6 +12,11 @@ const CALL_VALIDITY_MS: u32 = 300000
 
 const CALL_CREDITS: u32 = 1024
 
+/// The setting can be lowered without preventing withdrawals of older grants.
+pub const MAX_DELEGATION_DEPTH: u64 = 64
+
+const DELEGATION_DEPTH: u8 = 25
+
 /// The longest one admitted call can run after its confirmation expires.
 const CALL_DRAIN_MS: u64 = 10000
 
@@ -41,7 +46,14 @@ pub type CallGrant: codec + send {
     validity_ms: u32,
     credits: u32,
     parent: Option[u64],
-    state: CallState
+    state: CallState,
+    // Direct approvals have no cutoff. Each child inherits the earliest cutoff.
+    deadline_ms: u64 = 0u64,
+    // Oldest first. The launcher charges these budgets and forgets confirmations
+    // when a giver retires, without fetching the parents for each call.
+    ancestors: Option[List[(u64, u32, launcher.Group)]] = None,
+    // A local attenuation backing a delegation is never a general entry claim.
+    local: bool = false,
 }
 
 pub type CallTables {
@@ -211,6 +223,7 @@ fn caller_in_space(
 type CallClaim: send =
     ClaimParameter
     | ClaimEntry(target: operator.PlaceIdentity, entry: String, prefixes: List[Bytes])
+    | ClaimScope(parent: CallBinding, rights: u32, credits: u32, deadline_ms: u64)
 
 fn take_call_claim(raw: Bytes, parameter: u64) -> Option[CallClaim] {
     let mut at = PLACE_OPENING_BYTES
@@ -223,6 +236,15 @@ fn take_call_claim(raw: Bytes, parameter: u64) -> Option[CallClaim] {
     }
     let claim = field_bytes(raw, field)
     let mut p = 0u64
+    if list.len(claim) == 89u64 && list.word_le(claim, 0u64) == 0u64 {
+        p = 8u64
+        return Some(ClaimScope(
+            parent: take_call_binding(claim, mut p)?,
+            rights: place_word32(claim, mut p)?,
+            credits: place_word32(claim, mut p)?,
+            deadline_ms: place_word(claim, mut p)?,
+        ))
+    }
     let target = take_identity(claim, mut p)?
     let entry = string.from(string.view_utf8(field_bytes(claim, place_field(claim, mut p)?))?)
     if place_word(claim, mut p)? != parameter {
@@ -260,12 +282,15 @@ fn held_call(
     target: operator.PlaceIdentity,
     entry: String,
     delegated: bool,
+    now_ms: u64,
 ) -> Result[Option[(u64, CallGrant)], u8] {
     let at = (string.from(holder.name), holder.incarnation, target.birth)
     let mut rows = store.lookup(tx, t.calls.held, Included(clone(at)), Included(clone(at)))
         ?=> |_| 5u8
     while let Some((key, row)) = store.next_indexed(mut rows) ?=> |_| 5u8 {
         if key.0 == target.namespace_generation
+            && !row.local
+            && (row.deadline_ms == 0u64 || now_ms < row.deadline_ms)
             && row.entry == entry
             && option.is_some(row.parent) == delegated {
             return Ok(Some((key.1, row)))
@@ -310,6 +335,8 @@ fn confirm_in_tx(
     claim: CallClaim,
     slot: u64,
     tenure: u64,
+    now_ms: u64,
+    max_depth: u64,
 ) -> Result[ConfirmedCall, u8] {
     let generation = caller.at.namespace_generation
     let Some(mut space) = store.fetch(tx, t.places.namespaces, generation) ?=> |_| 5u8 else {
@@ -317,6 +344,50 @@ fn confirm_in_tx(
     }
     caller_in_space(tx, t, caller, space, generation)?
     let (target, entry) = match claim {
+        ClaimScope(parent, rights, credits, deadline_ms) => {
+            let (_, held) = bound_call(tx, t, caller, parent, tenure, now_ms)?
+            if rights == 0u32 && credits == 0u32 && deadline_ms == 0u64 && held.local {
+                let group = place_group(tx, t, space, held.target)?
+                return Ok(ConfirmedCall(
+                    binding: CallBinding(
+                        target: held.target,
+                        grant: parent.grant,
+                        fence: places_fence(tenure, space),
+                    ),
+                    grant: take held,
+                    group: take group,
+                ))
+            }
+            let mut cutoff = deadline_ms
+            if held.deadline_ms != 0u64 && (cutoff == 0u64 || held.deadline_ms < cutoff) {
+                cutoff = held.deadline_ms
+            }
+            if cutoff != 0u64 && cutoff <= now_ms {
+                return Error(4u8)
+            }
+            let grant = derived_call(
+                parent.grant,
+                held,
+                caller.group,
+                rights & held.rights,
+                held.validity_ms,
+                order.min(credits, held.credits),
+                cutoff,
+                true,
+                max_depth,
+            )?
+            let group = place_group(tx, t, space, held.target)?
+            let number = put_call(mut tx, t, mut space, grant)?
+            return Ok(ConfirmedCall(
+                binding: CallBinding(
+                    target: held.target,
+                    grant: number,
+                    fence: places_fence(tenure, space),
+                ),
+                grant: take grant,
+                group: take group,
+            ))
+        },
         ClaimParameter => {
             let Some(entry) = approved_reference(caller, slot) else {
                 return Error(4u8)
@@ -335,13 +406,13 @@ fn confirm_in_tx(
     }
     let mut held: Option[(u64, CallGrant)] = None
     if let ClaimEntry(prefixes, ..) = view claim {
-        held = held_call(tx, t, caller.group, target, entry, true)?
+        held = held_call(tx, t, caller.group, target, entry, true, now_ms)?
         if option.is_none(held) {
             claimable(tx, t, caller, slot, target, prefixes)?
         }
     }
     if option.is_none(held) {
-        held = held_call(tx, t, caller.group, target, entry, false)?
+        held = held_call(tx, t, caller.group, target, entry, false, now_ms)?
     }
     let group = place_group(tx, t, space, target)?
     let (number, grant) = match held {
@@ -356,6 +427,9 @@ fn confirm_in_tx(
                 credits: CALL_CREDITS,
                 parent: None,
                 state: CallLive,
+                deadline_ms: 0u64,
+                ancestors: None,
+                local: false,
             )
             (put_call(mut tx, t, mut space, row)?, take row)
         },
@@ -402,6 +476,7 @@ fn bound_call(
     caller: PlacesCaller,
     binding: CallBinding,
     tenure: u64,
+    now_ms: u64,
 ) -> Result[(PlaceNamespace, CallGrant), u8] {
     let generation = binding.target.namespace_generation
     if generation != caller.at.namespace_generation {
@@ -414,7 +489,8 @@ fn bound_call(
     let Some(row) = store.fetch(tx, t.calls.grants, (generation, binding.grant)) ?=> |_| 5u8 else {
         return Error(4u8)
     }
-    if binding.fence > places_fence(tenure, space)
+    if (row.deadline_ms != 0u64 && row.deadline_ms <= now_ms)
+        || binding.fence > places_fence(tenure, space)
         || row.target != binding.target
         || !launcher.same_group(row.holder, caller.group) {
         return Error(4u8)
@@ -474,8 +550,10 @@ fn delegate_in_tx(
     caller: PlacesCaller,
     ask: DelegateCall,
     tenure: u64,
+    now_ms: u64,
+    max_depth: u64,
 ) -> Result[u64, u8] {
-    let (mut space, held) = bound_call(tx, t, caller, ask.binding, tenure)?
+    let (mut space, held) = bound_call(tx, t, caller, ask.binding, tenure, now_ms)?
     let generation = held.target.namespace_generation
     if held.rights & DELEGATE_RIGHT == 0u32
         || ask.rights == 0u32
@@ -501,41 +579,76 @@ fn delegate_in_tx(
             Error(4u8)
         }
     }
-    if space.operations >= PLACES_OPERATIONS
-        || call_depth(tx, t, generation, held)? >= PLACES_DEPTH {
+    if space.operations >= PLACES_OPERATIONS {
         return Error(10u8)
     }
-    space.operations += 1u64
-    let number = put_call(
-        mut tx,
-        t,
-        mut space,
-        CallGrant(
-            holder: take receiver,
-            target: held.target,
-            entry: string.from(held.entry),
-            rights: ask.rights,
-            validity_ms: ask.validity_ms,
-            credits: ask.credits,
-            parent: Some(ask.binding.grant),
-            state: CallLive,
-        ),
+    let deadline = int.saturating_add(now_ms, int.widen(ask.validity_ms))
+    let cutoff = if held.deadline_ms == 0u64 {
+        deadline
+    } else {
+        order.min(deadline, held.deadline_ms)
+    }
+    let child = derived_call(
+        ask.binding.grant,
+        held,
+        receiver,
+        ask.rights,
+        ask.validity_ms,
+        ask.credits,
+        cutoff,
+        false,
+        max_depth,
     )?
+    space.operations += 1u64
+    let number = put_call(mut tx, t, mut space, child)?
     store.put(mut tx, t.calls.asked, (generation, ask.request), (request, number)) ?=> |_| 5u8
     Ok(number)
 }
 
-fn call_depth(tx: store.Tx, t: Tables, generation: u64, row: CallGrant) -> Result[u64, u8] {
-    let mut depth = 1u64
-    let mut next = row.parent
-    while let Some(number) = next {
-        depth += 1u64
-        next = match store.fetch(tx, t.calls.grants, (generation, number)) ?=> |_| 5u8 {
-            Some(found) if depth <= PLACES_DEPTH => found.parent,
-            None | Some(..) => None,
-        }
+fn derived_call(
+    parent: u64,
+    held: CallGrant,
+    receiver: launcher.Group,
+    rights: u32,
+    validity_ms: u32,
+    credits: u32,
+    deadline_ms: u64,
+    local: bool,
+    max_depth: u64,
+) -> Result[CallGrant, u8] {
+    if held.rights & DELEGATE_RIGHT == 0u32
+        || rights == 0u32
+        || rights & held.rights != rights
+        || credits == 0u32
+        || credits > held.credits
+        || validity_ms == 0u32
+        || validity_ms > held.validity_ms
+        || (!local && deadline_ms == 0u64)
+        || (held.deadline_ms != 0u64 && (deadline_ms == 0u64 || deadline_ms > held.deadline_ms))
+        || (local && !launcher.same_group(held.holder, receiver)) {
+        return Error(4u8)
     }
-    Ok(depth)
+    let mut ancestors = match view held.ancestors {
+        Some(path) => clone(path),
+        None => list.new(),
+    }
+    if list.len(ancestors) >= max_depth {
+        return Error(DELEGATION_DEPTH)
+    }
+    list.push(mut ancestors, (parent, held.credits, clone(held.holder)))
+    Ok(CallGrant(
+        holder: clone(receiver),
+        target: held.target,
+        entry: string.from(held.entry),
+        rights,
+        validity_ms,
+        credits,
+        parent: Some(parent),
+        state: CallLive,
+        deadline_ms,
+        ancestors: Some(take ancestors),
+        local,
+    ))
 }
 
 fn call_descends(
@@ -546,7 +659,7 @@ fn call_descends(
     ancestor: u64,
 ) -> Result[bool, u8] {
     let mut next = row.parent
-    for _ in 0u64 .. PLACES_DEPTH {
+    for _ in 0u64 .. MAX_DELEGATION_DEPTH {
         let Some(number) = next else {
             return Ok(false)
         }
@@ -584,8 +697,19 @@ fn withdraw_in_tx(
     tenure: u64,
     now_ms: u64,
 ) -> Result[WithdrawAnswer, u8] {
-    let (mut space, _) = bound_call(tx, t, caller, binding, tenure)?
     let generation = binding.target.namespace_generation
+    let mut space = if grant == binding.grant {
+        // A retry can arrive after this very withdrawal removed the launcher's
+        // confirmation. It can only close the caller's own grant.
+        let Some(space) = store.fetch(tx, t.places.namespaces, generation) ?=> |_| 5u8 else {
+            return Error(4u8)
+        }
+        caller_in_space(tx, t, caller, space, generation)?
+        take space
+    } else {
+        let (take space, _) = bound_call(tx, t, caller, binding, tenure, now_ms)?
+        take space
+    }
     let Some(row) = store.fetch(tx, t.calls.grants, (generation, grant)) ?=> |_| 5u8 else {
         return if grant != 0u64 && grant <= space.calls {
             Ok(WithdrawDone)
@@ -593,7 +717,14 @@ fn withdraw_in_tx(
             Error(4u8)
         }
     }
-    if !call_descends(tx, t, generation, row, binding.grant)? {
+    if grant == binding.grant {
+        if row.target != binding.target
+            || binding.fence > places_fence(tenure, space)
+            || !launcher.same_group(row.holder, caller.group)
+            || row.rights & DELEGATE_RIGHT == 0u32 {
+            return Error(4u8)
+        }
+    } else if !call_descends(tx, t, generation, row, binding.grant)? {
         return Error(4u8)
     }
     if let CallEnding(sequence, ..) = row.state {
@@ -638,75 +769,32 @@ fn withdraw_in_tx(
 
 }
 
-fn call_holder_gone(
-    tx: store.Tx,
-    t: Tables,
-    holder: launcher.Group,
-    retiring: Option[(String, Option[u64])],
-) -> Result[bool, store.Error] {
-    if let Some((name, inc)) = view retiring {
-        if holder.name == name {
-            match inc {
-                Some(n) if n == holder.incarnation => return Ok(true),
-                None => return Ok(true),
-                Some(..) => {},
-            }
-        }
-    }
-    let Some(row) = store.fetch(tx, t.groups, string.from(holder.name))? else {
-        return Ok(true)
-    }
-    Ok(option.is_some(row.retiring) || row.incarnation != holder.incarnation)
-}
-
-fn drop_calls(
-    mut tx: store.Tx,
-    t: Tables,
-    take rows: List[(u64, u64)],
-    retiring: Option[(String, Option[u64])],
-) -> Result[(), store.Error] {
+/// Deleting a grant removes its whole subtree in this transaction. A target
+/// index can contribute overlapping subtrees, so skip already removed rows.
+fn drop_calls(mut tx: store.Tx, t: Tables, take rows: List[(u64, u64)]) -> Result[(), store.Error] {
     let mut queue = take rows
     let mut i = 0u64
     while i < list.len(queue) {
         let at = queue[i]
         i += 1u64
-        let Some(row) = store.fetch(tx, t.calls.grants, at)? else {
+        if option.is_none(store.fetch(tx, t.calls.grants, at)?) {
             continue
         }
-        let parent = row.parent
+        {
+            let mut children = store.lookup(tx, t.calls.delegated, Included(at), Included(at))?
+            while let Some((child, _)) = store.next_indexed(mut children)? {
+                list.push(mut queue, child)
+            }
+        }
         let _ = store.delete(mut tx, t.calls.grants, at)?
         if let Some(mut space) = store.fetch(tx, t.places.namespaces, at.0)? {
             space.calls_held = int.saturating_sub(space.calls_held, 1u64)
             store.put(mut tx, t.places.namespaces, at.0, space)?
         }
-        let Some(parent_id) = parent else {
-            continue
-        }
-        let parent_at = (at.0, parent_id)
-        let Some(parent_row) = store.fetch(tx, t.calls.grants, parent_at)? else {
-            continue
-        }
-        let CallLive = parent_row.state else {
-            continue
-        }
-        if !call_holder_gone(tx, t, parent_row.holder, retiring)? {
-            continue
-        }
-        let mut children = store.lookup(
-            tx,
-            t.calls.delegated,
-            Included(parent_at),
-            Included(parent_at),
-        )?
-        if option.is_none(store.next_indexed(mut children)?) {
-            list.push(mut queue, parent_at)
-        }
     }
     Ok(())
 }
 
-/// A retired birth is never a target again, so its grants end with it. A grant
-/// it held stays only while others were delegated from it.
 fn drop_place_calls(
     mut tx: store.Tx,
     t: Tables,
@@ -748,28 +836,36 @@ fn drop_place_calls(
             },
         }
     }
-    for at in held {
-        let mut children = store.lookup(tx, t.calls.delegated, Included(at), Included(at))?
-        if option.is_none(store.next_indexed(mut children)?) {
-            list.push(mut gone, at)
-        }
-    }
-    drop_calls(mut tx, t, take gone, Some((string.from(holder), incarnation)))
+    list.append(mut gone, held)
+    drop_calls(mut tx, t, take gone)
 }
 
-fn confirmed_reply(caller: PlacesCaller, found: ConfirmedCall) -> Bytes {
+fn confirmed_reply(caller: PlacesCaller, found: ConfirmedCall, now_ms: u64) -> Bytes {
     let mut out: Bytes = list.with_capacity(256)
     list.push(mut out, 0u8)
     put_identity(mut out, found.binding.target)
     list.put_word_le(mut out, found.binding.grant)
     list.put_word_le(mut out, found.binding.fence)
     list.put_word_le(mut out, found.grant.rights)
-    list.put_word_le(mut out, found.grant.validity_ms)
+    let mut valid = found.grant.validity_ms
+    if found.grant.deadline_ms != 0u64 {
+        let left = int.saturating_sub(found.grant.deadline_ms, now_ms)
+        valid = int.truncate(order.min(left, int.widen(valid)))
+    }
+    list.put_word_le(mut out, valid)
     list.put_word_le(mut out, found.grant.credits)
     put_identity(mut out, caller.at)
     list.put_word_le(mut out, found.group.incarnation)
     put_place_bytes(mut out, string.as_bytes(found.group.name))
     put_place_bytes(mut out, string.as_bytes(found.grant.entry))
+    if let Some(path) = view found.grant.ancestors {
+        for (number, credits, holder) in path {
+            list.put_word_le(mut out, number)
+            list.put_word_le(mut out, credits)
+            list.put_word_le(mut out, holder.incarnation)
+            put_place_bytes(mut out, string.as_bytes(holder.name))
+        }
+    }
     out
 }
 
@@ -787,6 +883,7 @@ fn call_control_asked(
     let mut at = 9u64
     let slot = place_word(frame, mut at) ?=> |_| 22u8
     let now_ms = h.observed_ms
+    let depth = h.policy.delegation_depth
     match frame[0u64] {
         22u8 => {
             let claim = take_call_claim(frame, slot) ?=> |_| 22u8
@@ -801,14 +898,16 @@ fn call_control_asked(
                         store.copy_env(claim),
                         slot,
                         tenure,
+                        now_ms,
+                        depth,
                     ),
                     fn(mut tx, env) -> Result[ConfirmedCall, u8] {
-                        confirm_in_tx(mut tx, env.0, env.1, env.2, env.3, env.4)
+                        confirm_in_tx(mut tx, env.0, env.1, env.2, env.3, env.4, env.5, env.6)
                     },
                 )
             }
             let found = call_decided(mut h, take made)?
-            Ok(Some(confirmed_reply(caller, found)))
+            Ok(Some(confirmed_reply(caller, found, now_ms)))
         },
         24u8 => {
             let ask = take_delegate_call(frame) ?=> |_| 22u8
@@ -817,9 +916,16 @@ fn call_control_asked(
                 store.run(
                     mut h.db,
                     None,
-                    (store.copy_env(t), store.copy_env(caller), store.copy_env(ask), tenure),
+                    (
+                        store.copy_env(t),
+                        store.copy_env(caller),
+                        store.copy_env(ask),
+                        tenure,
+                        now_ms,
+                        depth,
+                    ),
                     fn(mut tx, env) -> Result[u64, u8] {
-                        delegate_in_tx(mut tx, env.0, env.1, env.2, env.3)
+                        delegate_in_tx(mut tx, env.0, env.1, env.2, env.3, env.4, env.5)
                     },
                 )
             }
@@ -959,7 +1065,7 @@ fn withdrawal_ended(mut h: Host, sequence: u64, mut out: List[launcher.Request])
                         list.push(mut gone, at)
                     }
                 }
-                drop_calls(mut tx, env.0, take gone, None) ?=> |_| 5u8
+                drop_calls(mut tx, env.0, take gone) ?=> |_| 5u8
                 Ok(())
             },
         )
@@ -1000,9 +1106,58 @@ fn expired_withdrawals(mut h: Host, wall_ms: u64, mut out: List[launcher.Request
     }
 }
 
+/// Every live edge must extend the verified prefix of a lower grant number.
+/// A scan checks the whole forest once, including the cached budget paths.
+fn recover_calls(h: Host) -> Result[(), Refused] waits {
+    let reader = st(store.reader(h.db))?
+    let snap = store.snapshot(h.db)
+    let mut rows = st(store.scan(reader, snap, h.t.calls.grants, Unbounded, Unbounded))?
+    while let Some((at, row)) = st(store.next(reader, mut rows))? {
+        let CallLive = row.state else {
+            continue
+        }
+        let invalid = "invalid Place call ancestry"
+        if row.target.namespace_generation != at.0 {
+            return Error(Invalid(invalid))
+        }
+        let Some(parent) = row.parent else {
+            if option.is_some(row.ancestors) || row.local || row.deadline_ms != 0u64 {
+                return Error(Invalid(invalid))
+            }
+            continue
+        }
+        let Some(held) = st(store.get(reader, snap, h.t.calls.grants, (at.0, parent)))? else {
+            return Error(Invalid(invalid))
+        }
+        let CallLive = held.state else {
+            return Error(Invalid(invalid))
+        }
+        let expected = derived_call(
+            parent,
+            held,
+            row.holder,
+            row.rights,
+            row.validity_ms,
+            row.credits,
+            row.deadline_ms,
+            row.local,
+            MAX_DELEGATION_DEPTH,
+        )
+            ?=> |_| Invalid("invalid Place call limits")
+        if parent >= at.1
+            || row.target != expected.target
+            || row.entry != expected.entry
+            || row.ancestors != expected.ancestors {
+            return Error(Invalid(invalid))
+        }
+    }
+    Ok(())
+}
+
 /// Repeats every withdrawal the launcher has not drained, before the Catalog
 /// answers anything on a new session.
 fn resume_withdrawals(mut h: Host, mut out: List[launcher.Request]) -> Result[(), Refused] waits {
+    recover_calls(h)?
     let reader = st(store.reader(h.db))?
     let snap = store.snapshot(h.db)
     let mut open: Map[u64, OpenWithdrawal] = map.new()

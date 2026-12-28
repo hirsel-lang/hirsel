@@ -4009,17 +4009,29 @@ through them was answered. After `Deadline` or `InDoubt` the `Ref` is still clos
 revoking again waits again.
 
 `places.delegate` gives another birth a durable grant and answers its number. It needs
-`Delegate` and a `Ref` that was not attenuated. Validity is 1 to 300,000 ms and credits are
-nonzero. `request` is a 16-byte operation identity: reuse it to ask again after `InDoubt`.
-`places.withdraw` ends that grant and everything delegated from it.
+the `Delegate` right. An attenuated or received `Ref` can delegate the same or fewer rights
+to its own entry. The receiver opens that entry with `places.ref`. Each grant has nonzero
+credits and a lifetime of 1 to 300,000 ms, bounded by the giver's limits. Its deadline
+cannot exceed any ancestor's deadline. Queued and running calls share every ancestor's
+credit limit. The launcher stamps the actual caller, including at the end of a chain.
+
+The Catalog records the parent, limits and earliest deadline when a grant is made.
+It checks each edge again on recovery. A local attenuation first used for delegation
+gets a grant of its own. Each derived grant counts toward
+[`host.places.delegation_depth`](../launch-settings.md#host-places-delegation-depth).
+Exceeding the setting answers `DelegationDepth`. Reusing the 16-byte `request` retries
+the same grant after `InDoubt`. Sleeping, restarting or updating a giver keeps grants
+alive. Expiry, permanent retirement, `places.withdraw` and `places.revoke` end the
+affected grant and everything derived from it.
 
 The [native shell reference](../../runtime/hirsel-direct-shells/README.md#place-references)
 specifies the frames.
 
 The Catalog confirms a claim, and the launcher holds each confirmation until it expires, also
 across a Catalog restart. A call, delegation or withdrawal must repeat a held confirmation
-exactly: parameter, generation, birth, grant and fence. Any other is `Denied` without reaching
-the Catalog, and calls never reach it. The launcher keeps the time limit itself. When a limit
+with the same parameter, generation, birth, grant and fence. To rejoin a drain after
+eviction, a holder can also close its own binding directly at the Catalog, which
+checks the caller's group. Calls never reach the Catalog. The launcher keeps the time limit itself. When a limit
 passes, a claim answers `Deadline`, and a delegation or withdrawal answers `InDoubt`. A call
 answers `Deadline` if it never left the launcher and `InDoubt` if it did.
 

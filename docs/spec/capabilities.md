@@ -418,7 +418,7 @@ pub opaque type PlaceKey: codec + key + send
 pub opaque type Ref[A: codec, R: codec]: send
 pub type CallStart: codec + send = RunningOnly | Wake
 pub type Right: key + send = Call | Wake | Delegate
-pub type CallError: codec + send = Denied | Gone | Busy | Deadline | TooLarge | Malformed | Unavailable | Failed | InDoubt
+pub type CallError: codec + send = Denied | Gone | Busy | Deadline | TooLarge | Malformed | Unavailable | Failed | InDoubt | DelegationDepth
 pub type Room: codec + key + send = Process | Packed
 pub type Intent: codec + send { generation: u64, operation: Inline[u8, 16] }
 pub type Reach: codec + send { place: PlaceKey, base: String }
@@ -574,7 +574,9 @@ generation, so store a pending `Intent` whole: retrying it after a restore then 
 instead of acting on the restored namespace.
 
 `places.attenuate` makes a weaker `Ref` with fewer rights, a shorter life or fewer
-unanswered calls. Revoking a `Ref` closes it and every `Ref` made from it, and leaves the
+unanswered calls. A holder with `Delegate` may pass those same or narrower rights to another
+Place, which may do the same if it received `Delegate`. Each call counts against every
+ancestor’s credit limit. Revoking a `Ref` closes it and every `Ref` made from it, and leaves the
 one it came from open ([Place references](launch.md#place-references)).
 
 ```hirsel signatures core/places

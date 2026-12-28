@@ -7,6 +7,8 @@ type Confirmed {
     // Generation, birth, grant and fence, exactly as the child repeats them.
     binding: Bytes,
     rights: u32,
+    credits: u32,
+    parents: List[(u64, u32, launcher.Group)],
     expires: u64,
     // The birth the Catalog knows the child by, and the group that answers.
     generation: u64,
@@ -17,6 +19,9 @@ type Confirmed {
 
 type PlacesAsk {
     opcode: u8,
+    // A confirmation's validity starts when it was requested. A slow reply
+    // cannot add time to a delegated grant's remaining lifetime.
+    started: u64,
     parameter: u64,
     // A management request waits as long as the Catalog takes.
     due: Option[u64],
@@ -149,10 +154,12 @@ type PlacesCall {
     source: CallSource,
     // The namespace generation and number of the grant it runs under.
     grant: (u64, u64),
+    parents: List[(u64, u32, launcher.Group)],
     generation: u64,
     birth: Inline[u8, 41],
     target: launcher.Group,
     entry: String,
+    expires: u64,
     // On the host's monotonic clock.
     end_ns: u64,
     input: Bytes
@@ -163,6 +170,7 @@ type PlacesCall {
 type SentCall {
     source: Option[CallSource],
     grant: (u64, u64),
+    parents: List[(u64, u32, launcher.Group)],
     op: u64,
     cancelled: bool
 }
@@ -423,7 +431,11 @@ fn places_asked(
             return false
         }
         let id = PLACES_MANAGED | serial
-        map.insert(mut side.asks, id, PlacesAsk(opcode, parameter: 0, due: None, link: None))
+        map.insert(
+            mut side.asks,
+            id,
+            PlacesAsk(opcode, started: l.now, parameter: 0, due: None, link: None),
+        )
         tell(mut out, PlacesAsked(clone(side.child), id, "", clone(frame)))
         return true
     }
@@ -455,6 +467,10 @@ fn places_asked(
         } else {
             None
         }
+    } else if opcode == PLACES_WITHDRAW && size == 94 && u64_at(frame, 70) == u64_at(frame, 86) {
+        // Closing the binding itself may need to rejoin a drain after eviction.
+        // The Catalog checks the authenticated holder even on this retry.
+        None
     } else {
         match covering_grant(side, opcode, frame, l.now) {
             Error(status) => Some(status),
@@ -467,7 +483,13 @@ fn places_asked(
         return true
     }
     if opcode != PLACES_LINK_OPEN {
-        let ask = PlacesAsk(opcode, parameter: u64_at(frame, 9), due: Some(due), link: None)
+        let ask = PlacesAsk(
+            opcode,
+            started: l.now,
+            parameter: u64_at(frame, 9),
+            due: Some(due),
+            link: None,
+        )
         map.insert(mut side.asks, id, take ask)
     }
     ask_deadline_push(mut l.ask_deadlines, due, op, id)
@@ -495,6 +517,7 @@ fn link_asked(mut side: PlacesSide, id: u64, frame: Bytes, due: u64) -> Option[u
         id,
         PlacesAsk(
             opcode: PLACES_LINK_OPEN,
+            started: 0,
             parameter: u64_at(frame, 62 + u64_at(frame, 54)),
             due: Some(due),
             link: Some(LinkAsk(birth: take birth, policy, ticket: None, phase: AwaitSeek)),
@@ -523,6 +546,49 @@ fn call_target(l: State, g: launcher.Group) -> Option[u64] {
     endpoint(l, child)
 }
 
+// The immutable prefix from the Catalog identifies every shared budget. A
+// cancelled call still counts until its target actually answers it.
+fn charged(
+    grant: (u64, u64),
+    parents: List[(u64, u32, launcher.Group)],
+    generation: u64,
+    number: u64,
+) -> bool {
+    if grant.0 != generation {
+        return false
+    }
+    if grant.1 == number {
+        return true
+    }
+    for (id, _, _) in parents {
+        if id == number {
+            return true
+        }
+    }
+    false
+}
+
+fn full_budget(l: State, generation: u64, number: u64, limit: u32) -> bool {
+    let mut used = 0u32
+    for (_, sent) in l.sent_calls {
+        if charged(sent.grant, sent.parents, generation, number) {
+            used += 1u32
+            if used >= limit {
+                return true
+            }
+        }
+    }
+    for queued in l.queued_calls {
+        if charged(queued.grant, queued.parents, generation, number) {
+            used += 1u32
+            if used >= limit {
+                return true
+            }
+        }
+    }
+    false
+}
+
 // The status that refuses the call, or none once it is sent or waits for its
 // target to wake.
 fn place_call(
@@ -539,9 +605,22 @@ fn place_call(
     if map.get(l.groups, grant.target) == Some(true) {
         return Some(STATUS_GONE)
     }
+    let id = (u64_at(grant.binding, 0), u64_at(grant.binding, 49))
+    if map.len(l.sent_calls) + list.len(l.queued_calls) >= int.widen(grant.credits) {
+        if full_budget(l, id.0, id.1, grant.credits) {
+            return Some(STATUS_BUSY)
+        }
+        for (number, limit, _) in grant.parents {
+            if full_budget(l, id.0, number, limit) {
+                return Some(STATUS_BUSY)
+            }
+        }
+    }
     let call = PlacesCall(
         source,
-        grant: (u64_at(grant.binding, 0), u64_at(grant.binding, 49)),
+        grant: id,
+        parents: clone(grant.parents),
+        expires: grant.expires,
         generation: grant.generation,
         birth: grant.birth,
         target: clone(grant.target),
@@ -561,6 +640,9 @@ fn place_call(
 }
 
 fn send_call(mut l: State, op: u64, take call: PlacesCall, mut out: List[Action]) -> Option[u8] {
+    if call.expires <= l.now {
+        return Some(STATUS_DENIED)
+    }
     let mut unanswered = 0u64
     for (_, sent) in l.sent_calls {
         if sent.op == op {
@@ -574,9 +656,19 @@ fn send_call(mut l: State, op: u64, take call: PlacesCall, mut out: List[Action]
     let Some(serial) = next_places_serial(mut l) else {
         return Some(STATUS_BUSY)
     }
-    let sent = SentCall(source: Some(call.source), grant: call.grant, op, cancelled: false)
+    let PlacesCall(
+        source,
+        grant,
+        parents: take parents,
+        generation,
+        birth,
+        entry: take entry,
+        end_ns,
+        input: take input,
+        ..,
+    ) = take call
+    let sent = SentCall(source: Some(source), grant, parents: take parents, op, cancelled: false)
     map.insert(mut l.sent_calls, serial, take sent)
-    let PlacesCall(generation, birth, entry: take entry, end_ns, input: take input, ..) = take call
     list.push(
         mut out,
         Write(op, HostPlaceCall(serial, generation, birth, take entry, end_ns, take input)),
@@ -676,7 +768,7 @@ fn place_called(mut l: State, op: u64, serial: u64, body: Bytes, mut out: List[A
         STATUS_IN_DOUBT
     } else {
         match body[0] {
-            0 | 3 | 4 | 5 | 10 | 20 | 21 | 22 | 23 | 24 => body[0],
+            0 | 3 | 4 | 5 | 10 | 20 | 21 | 22 | 23 | 24 | 25 => body[0],
             _ => STATUS_IN_DOUBT,
         }
     }
@@ -711,7 +803,12 @@ fn numbered_asks(side: PlacesSide) -> u64 {
 }
 
 // The held confirmation a frame repeats exactly, or the status that refuses it.
-fn covering_grant(side: PlacesSide, opcode: u8, frame: Bytes, now: u64) -> Result[Confirmed, u8] {
+fn covering_grant(
+    side: PlacesSide,
+    opcode: u8,
+    frame: Bytes,
+    now: u64,
+) -> Result[View[Confirmed], u8] in side {
     let size = list.len(frame)
     let shaped = if opcode == PLACES_DELEGATE {
         size == 163
@@ -738,7 +835,7 @@ fn covering_grant(side: PlacesSide, opcode: u8, frame: Bytes, now: u64) -> Resul
             return if grant.rights & need != need {
                 Error(STATUS_DENIED)
             } else {
-                Ok(clone(grant))
+                Ok(view grant)
             }
         }
     }
@@ -770,12 +867,12 @@ fn places_answered(
             places_refuse(op, id, STATUS_UNAVAILABLE, mut out)
         } else if body[0] != 0 {
             let status = match body[0] {
-                3 | 4 | 5 | 10 | 20 | 21 | 22 | 23 | 24 => body[0],
+                3 | 4 | 5 | 10 | 20 | 21 | 22 | 23 | 24 | 25 => body[0],
                 _ => STATUS_UNAVAILABLE,
             }
             places_refuse(op, id, status, mut out)
         } else if ask.opcode == PLACES_CONFIRM {
-            let status = confirm(mut side, l.fences, ask.parameter, body, l.now)
+            let status = confirm(mut side, l.fences, ask.parameter, body, ask.started, l.now)
             let end = if status == 0 {
                 CONFIRMED_BYTES
             } else {
@@ -811,12 +908,18 @@ fn link_admitted(
     body: Bytes,
     mut out: List[Action],
 ) -> Option[PlacesAsk] {
-    let PlacesAsk(opcode, parameter, due: Some(due), link: Some(take asked)) = take ask else {
+    let PlacesAsk(
+        opcode,
+        started,
+        parameter,
+        due: Some(due),
+        link: Some(take asked),
+    ) = take ask else {
         return None
     }
     let mut link = take asked
     if option.is_some(link.ticket) {
-        return Some(PlacesAsk(opcode, parameter, due: Some(due), link: Some(take link)))
+        return Some(PlacesAsk(opcode, started, parameter, due: Some(due), link: Some(take link)))
     }
     if body != b"\x00" {
         places_refuse(op, id, link_refusal(body), mut out)
@@ -839,7 +942,7 @@ fn link_admitted(
     std.codec.put_u64(mut rest, origin + due)
     list.append(mut rest, string.as_bytes(link.birth))
     list.push(mut out, OrderIngress(ingress_order(INGRESS_LINK, ticket, rest)))
-    Some(PlacesAsk(opcode, parameter, due: Some(due), link: Some(take link)))
+    Some(PlacesAsk(opcode, started, parameter, due: Some(due), link: Some(take link)))
 }
 
 // The child's runtime takes no other status for an open.
@@ -974,7 +1077,7 @@ fn link_found(mut l: State, ticket: u64, answer: Bytes, mut out: List[Action]) {
 const CONFIRMED_BYTES: u64 = 1 + BINDING_BYTES + 12
 
 // The target group and its entry.
-fn target_of(body: Bytes) -> Option[(launcher.Group, String)] {
+fn target_of(body: Bytes) -> Option[(launcher.Group, String, u64)] {
     let mut at = CONFIRMED_BYTES + 8 + 41 + 8
     if at > list.len(body) {
         return None
@@ -989,13 +1092,13 @@ fn target_of(body: Bytes) -> Option[(launcher.Group, String)] {
         list.push(mut texts, take text)
         at += size
     }
-    if at != list.len(body) || string.byte_len(texts[1]) == 0 {
+    if string.byte_len(texts[1]) == 0 {
         return None
     }
     let entry = list.pop(mut texts)?
     let name = list.pop(mut texts)?
     let incarnation = u64_at(body, CONFIRMED_BYTES + 8 + 41)
-    Some((launcher.Group(name: take name, incarnation), take entry))
+    Some((launcher.Group(name: take name, incarnation), take entry, at))
 }
 
 fn confirm(
@@ -1003,18 +1106,48 @@ fn confirm(
     fences: Map[u64, u64],
     parameter: u64,
     body: Bytes,
+    started: u64,
     now: u64,
 ) -> u8 {
     if list.len(body) < CONFIRMED_BYTES {
         return STATUS_UNAVAILABLE
     }
-    let Some((take target, take entry)) = target_of(body) else {
+    let Some((take target, take entry, mut at)) = target_of(body) else {
         return STATUS_UNAVAILABLE
     }
     let rights = u32_at(body, 66)
     let validity = u32_at(body, 70)
     if validity == 0 || validity > PLACES_VALIDITY_MS || u32_at(body, 74) == 0 {
         return STATUS_UNAVAILABLE
+    }
+    let expires = started + int.widen(validity) * 1000000
+    if expires <= now {
+        return STATUS_DENIED
+    }
+    let credits = u32_at(body, 74)
+    let mut parents: List[(u64, u32, launcher.Group)] = list.new()
+    let mut last = 0u64
+    while at < list.len(body) {
+        if list.len(body) - at < 28u64 || list.len(parents) >= platform.MAX_DELEGATION_DEPTH {
+            return STATUS_UNAVAILABLE
+        }
+        let number = u64_at(body, at)
+        let limit = u32_at(body, at + 8)
+        let incarnation = u64_at(body, at + 12)
+        let n = u64_at(body, at + 20)
+        at += 28
+        if n > list.len(body) - at
+            || number <= last
+            || number >= u64_at(body, 50)
+            || limit < credits {
+            return STATUS_UNAVAILABLE
+        }
+        let Ok(take name) = string.from_utf8(clone(list.slice(body, at, at + n))) else {
+            return STATUS_UNAVAILABLE
+        }
+        list.push(mut parents, (number, limit, launcher.Group(take name, incarnation)))
+        at += n
+        last = number
     }
     if let Some(newest) = map.get(fences, u64_at(body, 1)) {
         if u64_at(body, 58) < newest {
@@ -1064,7 +1197,9 @@ fn confirm(
             parameter,
             binding: clone(binding),
             rights,
-            expires: now + int.widen(validity) * 1000000,
+            credits,
+            parents: take parents,
+            expires,
             generation: u64_at(body, CONFIRMED_BYTES),
             birth,
             target: take target,
@@ -1094,6 +1229,46 @@ fn drain_withdrawals(mut l: State, mut out: List[Action]) {
         }
     }
     l.withdrawals = take held
+}
+
+fn granted_by(parents: List[(u64, u32, launcher.Group)], group: launcher.Group) -> bool {
+    for (_, _, holder) in parents {
+        if launcher.same_group(holder, group) {
+            return true
+        }
+    }
+    false
+}
+
+// Only Retire ends a giver's rights. Stopping or replacing its process leaves
+// the group incarnation intact.
+fn retire_grants(mut l: State, group: launcher.Group, mut out: List[Action]) {
+    let mut forget: List[(u64, (u64, Bytes))] = list.new()
+    for (op, side) in l.places {
+        for (key, grant) in side.held {
+            if launcher.same_group(grant.target, group) || granted_by(grant.parents, group) {
+                list.push(mut forget, (op, clone(key)))
+            }
+        }
+    }
+    for (op, key) in forget {
+        if let Some(take mut side) = map.remove(mut l.places, op) {
+            if let Some(take old) = map.remove(mut side.held, key) {
+                held_index_remove(mut side, (u64_at(old.binding, 0), u64_at(old.binding, 49)), key)
+            }
+            map.insert(mut l.places, op, take side)
+        }
+    }
+    let mut refused: List[CallSource] = list.new()
+    for call in l.queued_calls {
+        if granted_by(call.parents, group) {
+            list.push(mut refused, call.source)
+        }
+    }
+    for source in refused {
+        let _ = unqueue_call(mut l, source.op, source.id)
+        answer_call(mut l, source, STATUS_DENIED, b"", mut out)
+    }
 }
 
 // Every holder of a withdrawn grant loses it here, before the Catalog hears

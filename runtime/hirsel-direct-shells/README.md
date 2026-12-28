@@ -1034,7 +1034,7 @@ calls of a Ref and its descendants. The launcher confirms rights, credits
 and at most 300,000 ms of validity, which the runtime counts from the time it
 asked. While that holds, a call sends one frame and makes no other request.
 The runtime asks again after expiry and after Gone or Denied, but never repeats
-the call that was answered. A confirmation that names a different birth
+the call that was answered. A confirmation that names a different birth or grant
 closes the Ref for good. An older fence never replaces a newer one.
 
 Attenuation makes a descendant with fewer rights. Zero validity_ms or
@@ -1044,8 +1044,11 @@ every request already sent through them has been answered, 20 if the timeout
 passed first and 24 if the stream broke with a request unanswered. The Ref
 stays closed in each case. Repeat the revocation to wait again.
 
-Delegation gives another birth a durable grant and needs a Ref that is not a
-local attenuation. `request` is a 16-byte operation identity. Reuse it to ask
+Delegation needs Delegate and gives another birth a durable grant of the same
+entry under the same or tighter limits. Before exporting a local attenuation,
+the runtime registers each unregistered parent, oldest first. Calls through the
+branch then use its closest registered binding. Revoking it withdraws that
+binding and its entire subtree. `request` is a 16-byte operation identity. Reuse it to ask
 again after InDoubt. `output` needs eight spare bytes and receives the u64
 grant. Withdrawal ends that grant and everything delegated from it.
 
@@ -1054,7 +1057,7 @@ seconds. Zero timeout returns Deadline. Requests share the link sequence and
 its eight outstanding slots. Cancellation keeps the slot and the credits
 until an answer. A timeout or disconnect after the whole request was sent
 returns InDoubt. Call statuses are the link codes above except Public, plus
-22 Malformed, 23 Failed and 24 InDoubt.
+22 Malformed, 23 Failed, 24 InDoubt and 25 DelegationDepth.
 
 Frames on `HIRSEL_PLACES` are a u64 length and that many bytes. Integers are
 little-endian and unpadded. Requests start with a u8 opcode, u64 id, u64
@@ -1068,8 +1071,11 @@ parameter index and u32 milliseconds left.
 | 25 | withdraw | binding, u64 grant |
 
 A binding is u64 generation, birth, u64 grant and u64 fence. A launch
-parameter has an empty claim. Any other claim is u64 generation, birth, u64
-entry length, entry and the Places trailer. Answers use opcode 128 with the
+parameter has an empty claim. An entry claim is u64 generation, birth, u64
+entry length, entry and the Places trailer. A local scope claim is u64 zero,
+the parent's binding, u32 rights, u32 credits and the absolute u64 deadline
+in Unix milliseconds (zero adds no deadline). Renewal repeats the scope's
+own binding with all three limits zero. Answers use opcode 128 with the
 id, a u8 status and a payload. A confirmation's payload is the binding, u32
 rights, u32 validity_ms and u32 credits. No frame names the caller. The
 launcher stamps it from the attachment and must check the grant and fence on

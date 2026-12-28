@@ -249,6 +249,16 @@ Accepts a `u64` in seconds from 1 through 18446744073. Defaults to 86400 seconds
 
 Protects recently published code objects during collection. Reachable or reserved objects remain protected at any age.
 
+<a id="host-places-delegation-depth"></a>
+
+## `host.places.delegation_depth`
+
+Accepts a `u64` from 1 through 64. Defaults to 16.
+
+Bounds the number of grants derived in a chain from a direct Place reference.
+Passing on a reference beyond that depth answers `DelegationDepth`.
+A local attenuation counts when it first backs a delegation.
+
 <a id="host-places-key-bytes"></a>
 
 ## `host.places.key_bytes`

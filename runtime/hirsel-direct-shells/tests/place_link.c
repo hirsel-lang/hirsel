@@ -695,7 +695,7 @@ static uint8_t calls(Word ctx, Word cfg, Word ignored) {
     silent();
     answered(ctx, y, ++id, 1, 5, 1);
 
-    // Only a confirmed root can delegate, never beyond its own rights or outside its namespace.
+    // Delegation needs Delegate and the exact namespace, even on a local child.
     unsigned char room[8];
     Bytes to = {other, 41, 0}, key = {(unsigned char *)token, 16, 0}, made = {room, 0, 8};
     Word pass[] = {GENERATION, (Word)&to, 1, 5000, 2, (Word)&key, 1000, (Word)&made};
@@ -728,6 +728,36 @@ static uint8_t calls(Word ctx, Word cfg, Word ignored) {
     assert(frame_in(data, sizeof data) == 94);
     bound_frame(data, 25, id, 1, 5, 1000);
     assert(word(data + 86) == 77);
+
+    // The local budget becomes a durable parent. The delegation, local
+    // calls and revocation all name it, while the sibling keeps the root.
+    Word limited = narrower(ctx, a, 5, 60000, 2);
+    unsigned char scope_reply[77] = {0};
+    put(scope_reply, GENERATION);
+    memcpy(scope_reply + 8, birth, 41);
+    put(scope_reply + 49, 901);
+    put(scope_reply + 57, 5);
+    put32(scope_reply + 65, 5);
+    put32(scope_reply + 69, 59000);
+    put32(scope_reply + 73, 2);
+    made.len = 0;
+    call_reply(++id, 0, scope_reply, sizeof scope_reply);
+    put(payload, 902);
+    call_reply(++id, 0, payload, 8);
+    assert(!tag(places(ctx, limited, pass, 5)) && word(room) == 902);
+    assert(frame_in(data, sizeof data) == 118 && data[0] == 22 && word(data + 1) == id - 1);
+    assert(word(data + 21) == 89 && !word(data + 29) && word(data + 86) == GRANT);
+    assert(word32(data + 102) == 5 && word32(data + 106) == 2 && word(data + 110));
+    assert(frame_in(data, sizeof data) == 163 && data[0] == 24 && word(data + 70) == 901);
+    call_reply(++id, 0, NULL, 0);
+    assert(!tag(call(ctx, limited, 0, 1000, &out)));
+    assert(frame_in(data, sizeof data) == 98 && data[0] == 23 && word(data + 70) == 901);
+    call_reply(++id, 0, NULL, 0);
+    assert(!withdraw(ctx, limited, 1000));
+    assert(frame_in(data, sizeof data) == 94 && data[0] == 25);
+    assert(word(data + 70) == 901 && word(data + 86) == 901);
+    assert(tag(call(ctx, limited, 0, 1000, &out)) == 4);
+    answered(ctx, y, ++id, 1, 5, 1);
 
     // An opened reference carries its exact claim and refuses any other.
     Bytes scope = {(unsigned char *)"docs", 4, 0}, target = {birth, 41, 0}, entry = {(unsigned char *)"edit", 4, 0};
