@@ -6261,8 +6261,8 @@ For `hirsel host run --state STATE`, each start reads the selected values from
 `STATE/sealed/values` under the vault lock. A successful `hirsel secret set` or
 `hirsel secret rotate` takes effect at the next start, even when the host was already
 running. A Place cannot request `fleet_control_write`, `fleet_bucket` or a name
-beginning with `store_backup_` as an entry right. Neither application Dir mounts nor
-Exec children receive plaintext files or secret-bearing descriptors. An approved
+beginning with `store_backup_` as an entry right. Application Dir mounts and ordinary Exec profiles receive no secret-bearing descriptors.
+A directly started bundled helper can receive its own entry bindings. An approved
 Exec profile runs with the OS user's authority over host files and services,
 including host-key files and any user-accessible TPM unwrap. [EXEC-1 trust boundary](exec.md#exec-1-an-exec-grant-confers-what-its-programs-can-do-and-hirsel-does-not-confine-them) and [EXEC-3 spawn](exec.md#exec-3-spawn).
 
@@ -6282,6 +6282,18 @@ public shares, the entry name and its generation. A different recipient or alter
 envelope gives `HostSealRefused`. A separately encrypted copy of the root can be
 opened only with the operator's recovery key. Recovery uses its own authenticated
 purpose and atomically installs a machine seal for the replacement host.
+
+#### Secret rights for bundled helpers
+
+A [bundled helper](app.md#app-5-files-and-private-executables) with entry rights receives
+a separate pipe alongside the working-directory descriptor over the private Exec channel.
+The supervisor passes the read end as descriptor 4 only for the pinned helper image.
+The owner writes the descriptor below from its live bindings, with the sealed `Cred`
+record (set 5) first, followed by `Secret` records (set 4) in helper manifest order.
+The 64 KiB limit includes the header and policies. Neither arguments nor the environment
+carry values or select sources. Startup matches each record to its typed entry parameter,
+checks its policy and requires the exact end of the pipe. It closes the pipe before `main`.
+A missing, extra or malformed record refuses the start. An outside launcher gets no pipe.
 
 **Secret rights.** A process the launcher starts may receive `Secret`s outside its entry
 grants. An entry grant binds one source to one `main` parameter

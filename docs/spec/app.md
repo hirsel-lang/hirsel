@@ -271,13 +271,12 @@ Invocation-specific overrides use typed settings scoped to selected keys and inp
 
 `app.bundle(program, slot, package)` ships the program of `package` beside `program`, which starts it with `exec.spawn` under the name `slot`. `hirsel build` builds each helper first, for the same target, and writes its place and SHA-256 into the installation's `exec.hdata` ([bundled helpers](exec.md#bundled-helpers)). Every start of a helper [runs the recorded bytes or nothing](exec.md#bundled-helpers).
 
-**What a helper may do.** A helper has exactly the grants of its own manifest. Narrowing a program with `app.program_grants` does not narrow its helpers, and the [review](cli.md#approving-what-an-app-asks-for) shows each helper's grants in rows of their own. The build refuses a helper that declares one of these, and names it:
+**What a helper may do.** The helper's manifest fixes its grants. The [review](cli.md#approving-what-an-app-asks-for) lists them separately under the program and slot. The build compares delegated grants with what the owner keeps after `app.program_grants`. It refuses an unavailable right by slot and grant kind.
 
-- an `Env` name that starts with `HIRSEL_`, `LISTEN_`, `LD_` or `DYLD_`;
-- `ScopedDir` or a writable `DirView`;
-- `Secret` or `Cred`, because nothing can hand one to a helper yet;
-- `Exec`, `HostExec`, `InstalledExec`, `LaunchDir` or `LaunchExec`;
-- a relative directory, when a launcher starts the helper. The launcher chooses the working directory.
+- A `ScopedDir` must have the same kind and application. A writable `DirView` or `InstalledDirView` needs a writable view of the same root with at least the requested rights.
+- An `Exec` or `InstalledExec` profile must belong to the owner's policy and selection. `HostExec` requires the owner's `HostExec`. The program still starts the named helper with its separate `Exec`.
+- Each `Secret` or `Cred` must match an entry parameter of the owner by name, kind, source and policy. At `exec.spawn` the runtime selects just those entry handles for this slot. A missing or dropped handle refuses the start. Only a direct start can pass the [rights pipe](launch.md#secret-rights-for-bundled-helpers). The helper cannot reopen the source or substitute one of its own.
+- No helper may declare an `Env` name starting with `HIRSEL_`, `LISTEN_`, `LD_` or `DYLD_`. A launcher chooses the working directory, so a helper behind one must use absolute directory paths.
 
 **Who may start it.** The program takes the `Exec` capability. If its manifest declares no `Exec` grant, it may start each of its helpers and nothing else. If the manifest declares `Exec(policy: ..., profiles: [...])`, the program may start exactly the names listed, and each is a profile of the policy file or a helper's slot. `exec.hdata` then holds the policy's profiles as they are written, with the installation record added. The build reads the policy file and never changes it. It refuses, by name:
 
@@ -285,7 +284,7 @@ Invocation-specific overrides use typed settings scoped to selected keys and inp
 - a slot that has the name of a profile in the policy;
 - a slot that is not listed and that no listed launcher profile starts with `Bundled("slot")`;
 - a launcher profile that starts a slot the App does not ship;
-- a program whose `Exec` the App leaves out, or that declares `HostExec` or `InstalledExec`.
+- a program whose `Exec` the App leaves out.
 
 `hirsel run` and `hirsel dev` build the helpers in the same way and start the program with them from [a directory of the run's own](exec.md#bundled-helpers). `hirsel test` does not read `app.hirsel`, so a tested program gets no helper.
 

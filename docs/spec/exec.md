@@ -299,6 +299,10 @@ returns `Denied` when one of them refuses it:
 - `dir` is `"."` and `path` is empty. The helper starts in the working directory of the
   program that starts it.
 
+A direct start passes only the [entry rights](launch.md#secret-rights-for-bundled-helpers)
+the helper declares and its owner holds. They use a separate pipe, leaving standard input
+and the selected streams available to the program.
+
 Every start of a bundled helper runs the recorded bytes or nothing. The program keeps running
 when a helper is refused, and `exec.spawn` returns one of these errors, none of which means
 that the file is missing:
