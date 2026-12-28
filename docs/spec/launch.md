@@ -5434,6 +5434,16 @@ secret-bearing program never shares a process with other owners' code
 no Place scheduler turn. A host that leaves the endpoint unassigned starts no Unit and
 makes no sink, and every sink operation there is one load and a return.
 
+For a foreground Linux run with `Telemetry`, `hirsel dev` passes
+`HIRSEL_DEV_TELEMETRY=PPID:ABS_PATH` for a zeroed file of 4,096 slots of 272 bytes.
+Before guest entry the runtime verifies the parent PID and opens the absolute path without
+following symlinks. It requires a regular file owned by the current user, mode 0600 and
+exactly 1,114,112 bytes. It maps the file shared, closes the descriptor and removes the
+variable. Failure exits 103. An installed profiler takes precedence. Only `emit` writes.
+Ticket `i` claims slot `i % 4096` once or leaves a gap if busy or newer. The first word
+is zero when unused and all ones while writing. The unit index and a CAP-11 kind 1 record
+follow it. A release store of `i + 1` to the first word publishes the slot.
+
 **Sinks are launcher memory.** A process cannot make its own sinks and no program
 attaches them. The launcher makes a **sink region** for a process before it starts it: an
 unnamed shared memory object (a memfd sealed against resizing on Linux, an unlinked POSIX
