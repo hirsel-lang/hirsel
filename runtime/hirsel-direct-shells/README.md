@@ -783,6 +783,7 @@ pointers. TLS keys are borrowed Secret designations.
 | 251 | 0 | packet.seal_into | seq, src*, from, dst*, aad_at, extra* | bytes appended or requested bytes | available bytes on Capacity |
 | 252 | 1 to 4 | compiler_open | 0 | call Socket | producer Socket in mode 3, otherwise 0 |
 | 253 | 0 to 2 | host.command (path, search, shell) | the [host command](#host-commands) block | Proc | 0 |
+| 253 | 3 | exec.spawn with a `Delivery` stdin | the [Exec delivery](#exec-delivery-starts) block | Proc | 0 |
 
 See [Place references](#place-references), [Places management](#places-management) and [Compiler calls](#compiler-calls).
 
@@ -2096,6 +2097,24 @@ Run the built `$out/command` again as root, on the host and in a container with 
 seccomp filter, to cover root launches and raised IDs.
 On macOS, link the capabilities, kernel, core and platform objects with
 `-framework Security -framework CoreFoundation`.
+
+### Exec delivery starts
+
+Op 253 mode 3 starts an `Exec` child whose stdin carries a
+[delivery role](PROTECTED.md#delivery). The handle is 14 or a narrowed Exec whose root is 14.
+Every other start of an Exec child is `hirsel_core_exec_spawn`. The operand is an 8-byte-aligned
+block of eleven u64 words, and each text or list is a header as above.
+
+| Byte offset | Contents |
+|---|---|
+| 0, 8, 16, 24, 32 | program*, args*, env*, dir* and path* of the launch |
+| 40, 48 | stdout and stderr: 0 discard, 1 pipe |
+| 56 | role* text |
+| 64, 72, 80 | on success, the stdin, stdout and stderr pipe handles, or 0 |
+
+A served Exec, a role without a disclosure and another stream value return error 1, and no
+child starts. A recording run returns the unsupported outcome. The other errors are those of
+`hirsel_core_exec_spawn`.
 
 ### Places prefixes
 

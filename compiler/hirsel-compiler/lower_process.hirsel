@@ -266,6 +266,7 @@ fn scoped_half_io(
     params_of(l, done)
 }
 
+// `vs` ends with the `ChildIo`: its tag, then each stream as a tag and a role.
 fn spawn(mut l: Lower, vs: List[ir.ValueId]) -> List[ir.ValueId] {
     let zero = constant(mut l, 0)
     let tag = constant(mut l, 1)
@@ -299,7 +300,7 @@ fn spawn(mut l: Lower, vs: List[ir.ValueId]) -> List[ir.ValueId] {
     l.cur = Some(launch)
     let cwd = params_of(l, launch)[0]
     let input = scratch_words(mut l, 7)
-    store_words(mut l, input, 0, [fields[0], cwd, fields[2], fields[3], vs[7], vs[8], vs[9]])
+    store_words(mut l, input, 0, [fields[0], cwd, fields[2], fields[3], vs[7], vs[9], vs[11]])
     let output = scratch_words(mut l, 9)
     for i in 0u32 .. 9 {
         store_word(mut l, output, i, zero)
@@ -1128,7 +1129,7 @@ fn spawn_minimum_call(
         mut l,
         input,
         0,
-        [img_fd, opened, fields[2], fields[3], launch[6], launch[7], launch[8]],
+        [img_fd, opened, fields[2], fields[3], launch[6], launch[8], launch[10]],
     )
     let output = scratch_words(mut l, 9)
     for i in 0u32 .. 9 {
@@ -1555,65 +1556,108 @@ fn registry_process_call(
         let out = provider_outcome(mut l, name, vs, site)
         return live_net_result(mut l, out, n, false, true)
     }
-    let out = if op == check.SPAWN {
-        let args = exec_headers(mut l, vs[2], false)
-        let env = exec_headers(mut l, vs[3], true)
-        let terminal = constant(mut l, 2)
-        let mode = select(mut l, vs[6], terminal, vs[7])
-        let b = select(mut l, vs[6], vs[7], vs[8])
-        let d = select(mut l, vs[6], vs[8], vs[9])
-        let result = live_outcome(
-            mut l,
-            "live_exec_spawn",
-            [vs[0], vs[1], args, env, vs[4], vs[5], mode, b, d],
-        )
-        for buf in [env, args] {
-            let _ = pop_hold(m, c, mut l)
-            let _ = runtime1(mut l, "free_list", buf, 0, false)
-        }
-        result
+    if op == check.SPAWN {
+        return registry_spawn(m, c, mut l, vs, site)
+    }
+    let out = if op == check.RESIZE {
+        let size = live_pack(mut l, vs[1], vs[2], 16)
+        tls_io(mut l, "exec_resize", 75, 1, vs[0], size, site)
     } else {
-        if op == check.RESIZE {
-            let size = live_pack(mut l, vs[1], vs[2], 16)
-            tls_io(mut l, "exec_resize", 75, 1, vs[0], size, site)
+        let name = if op == check.WAIT {
+            "live_exec_wait"
         } else {
-            let name = if op == check.WAIT {
-                "live_exec_wait"
-            } else {
-                "live_exec_signal"
-            }
-            live_outcome(mut l, name, ir.dup(vs))
+            "live_exec_signal"
         }
+        live_outcome(mut l, name, ir.dup(vs))
     }
     let value = read_word(mut l, out, 0)
     let error = read_word(mut l, out, 1)
     let tag = live_bits(mut l, error, 0, 255)
-    if op == check.SPAWN {
-        let capacity = constant(mut l, 5)
-        let admitted = compare(mut l, ir.Ne, types.U64, tag, capacity)
-        let available = read_word(mut l, out, 2)
-        provider_capacity(mut l, admitted, site, value, available)
-    }
     let failed = compare(mut l, ir.Ne, types.U64, tag, zero)
     let kind = wrap(mut l, ir.Sub, tag, one_v)
     let detail = live_bits(mut l, error, 32, 0xffffffff)
-    if op == check.SPAWN {
-        let mut answer: List[
-            ir.ValueId,
-        ] = [failed, select(mut l, failed, kind, zero), select(mut l, failed, detail, value)]
-        for i in 4u32 .. 7 {
-            let handle = read_word(mut l, out, i)
-            ir.push(mut answer, compare(mut l, ir.Ne, types.U64, handle, zero))
-            ir.push(mut answer, handle)
-        }
-        return take answer
-    }
     if op == check.SIGNAL || op == check.RESIZE {
         return [failed, select(mut l, failed, kind, zero), select(mut l, failed, detail, zero)]
     }
     let signal = live_bits(mut l, value, 8, 1)
     let status = live_bits(mut l, value, 0, 255)
     [failed, select(mut l, failed, kind, signal), select(mut l, failed, detail, status)]
+}
+
+// A start's answer from its value, error, free budget and three pipes.
+fn spawn_answer(mut l: Lower, got: List[ir.ValueId], site: ir.ValueId) -> List[ir.ValueId] {
+    let zero = constant(mut l, 0)
+    let one_v = constant(mut l, 1)
+    let tag = live_bits(mut l, got[1], 0, 255)
+    let capacity = constant(mut l, 5)
+    let admitted = compare(mut l, ir.Ne, types.U64, tag, capacity)
+    provider_capacity(mut l, admitted, site, got[0], got[2])
+    let failed = compare(mut l, ir.Ne, types.U64, tag, zero)
+    let kind = wrap(mut l, ir.Sub, tag, one_v)
+    let detail = live_bits(mut l, got[1], 32, 0xffffffff)
+    let mut answer: List[
+        ir.ValueId,
+    ] = [failed, select(mut l, failed, kind, zero), select(mut l, failed, detail, got[0])]
+    for i in 3u64 .. 6 {
+        ir.push(mut answer, compare(mut l, ir.Ne, types.U64, got[i], zero))
+        ir.push(mut answer, got[i])
+    }
+    take answer
+}
+
+// `vs` ends with the `ChildIo`: its tag, then the two sizes of a terminal or each stream as a
+// tag and a role. A `Delivery` standard input is mode 3 of host op 253, whose 11-word operand
+// holds the role header in word 7 and receives the pipes in words 8 to 10.
+fn registry_spawn(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    vs: List[ir.ValueId],
+    site: ir.ValueId,
+) -> List[ir.ValueId] {
+    let zero = constant(mut l, 0)
+    let two = constant(mut l, 2)
+    let three = constant(mut l, 3)
+    let args = exec_headers(mut l, vs[2], false)
+    let env = exec_headers(mut l, vs[3], true)
+    let role_given = compare(mut l, ir.Eq, types.U64, vs[7], two)
+    let named = select(mut l, vs[6], zero, role_given)
+    let deliver = block(mut l, 0)
+    let plain = block(mut l, 0)
+    let join = block(mut l, 6)
+    branch(mut l, named, deliver, plain)
+    l.cur = Some(deliver)
+    let operand = scratch_words(mut l, 11)
+    store_words(
+        mut l,
+        operand,
+        0,
+        [vs[1], args, env, vs[4], vs[5], vs[9], vs[11], vs[8], zero, zero, zero],
+    )
+    let code = constant(mut l, 253)
+    let sent = provider_outcome(mut l, "host_command_io", [code, vs[0], operand, three], site)
+    let mut delivered = read_words(mut l, sent, 0, 3)
+    ir.extend(mut delivered, read_words(mut l, operand, 8, 3))
+    jump(mut l, join, delivered)
+    l.cur = Some(plain)
+    let mode = select(mut l, vs[6], two, vs[7])
+    let b = select(mut l, vs[6], vs[7], vs[9])
+    let d = select(mut l, vs[6], vs[8], vs[11])
+    let out = live_outcome(
+        mut l,
+        "live_exec_spawn",
+        [vs[0], vs[1], args, env, vs[4], vs[5], mode, b, d],
+    )
+    let mut spawned = read_words(mut l, out, 0, 3)
+    ir.extend(mut spawned, read_words(mut l, out, 4, 3))
+    jump(mut l, join, spawned)
+    l.cur = Some(join)
+    for buf in [env, args] {
+        let _ = pop_hold(m, c, mut l)
+        let _ = runtime1(mut l, "free_list", buf, 0, false)
+    }
+    let got = params_of(l, join)
+    spawn_answer(mut l, got, site)
 }
 
 // Host op 253: the 14-word operand of EXEC-10. Words 10 to 12 receive the pipes and word 13
@@ -1663,25 +1707,9 @@ fn host_command_call(
         let _ = pop_hold(m, c, mut l)
         let _ = runtime1(mut l, "free_list", buf, 0, false)
     }
-    let value = read_word(mut l, out, 0)
-    let error = read_word(mut l, out, 1)
-    let tag = live_bits(mut l, error, 0, 255)
-    let capacity = constant(mut l, 5)
-    let admitted = compare(mut l, ir.Ne, types.U64, tag, capacity)
-    let available = read_word(mut l, out, 2)
-    provider_capacity(mut l, admitted, site, value, available)
-    let failed = compare(mut l, ir.Ne, types.U64, tag, zero)
-    let kind = wrap(mut l, ir.Sub, tag, one_v)
-    let detail = live_bits(mut l, error, 32, 0xffffffff)
-    let mut answer: List[
-        ir.ValueId,
-    ] = [failed, select(mut l, failed, kind, zero), select(mut l, failed, detail, value)]
-    for i in 10u32 .. 13 {
-        let handle = read_word(mut l, operand, i)
-        ir.push(mut answer, compare(mut l, ir.Ne, types.U64, handle, zero))
-        ir.push(mut answer, handle)
-    }
-    take answer
+    let mut got = read_words(mut l, out, 0, 3)
+    ir.extend(mut got, read_words(mut l, operand, 10, 3))
+    spawn_answer(mut l, got, site)
 }
 
 fn exec_call_words(mut l: Lower, call: ir.ValueId, site: ir.ValueId) -> List[ir.ValueId] {
@@ -1703,7 +1731,10 @@ fn exec_call_words(mut l: Lower, call: ir.ValueId, site: ir.ValueId) -> List[ir.
     let a = select(mut l, terminal, raw[7], raw[6])
     let b = select(mut l, terminal, raw[8], raw[7])
     let d = select(mut l, terminal, zero, raw[8])
-    [raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], terminal, a, b, d]
+    // A provider never sees a `Delivery`, so the role of each stream is empty.
+    let rows = select(mut l, terminal, b, zero)
+    let stdout = select(mut l, terminal, zero, b)
+    [raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], terminal, a, rows, stdout, zero, d, zero]
 }
 
 fn exec_reply_words(mut l: Lower, v: List[ir.ValueId]) -> List[ir.ValueId] {

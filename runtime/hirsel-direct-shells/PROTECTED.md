@@ -181,7 +181,7 @@ holds at most one `host_stdin`.
 
 Before the first byte, modes 7 and 8 check the disclosure, the destination and the exact use of
 every inserted Secret. The role of a pipe is fixed when op 253 launches the child, and the child
-must still run. The message is assembled once and wiped on every path. If a send fails after its
+must still run. An `Exec` child runs until its supervisor reports the end. The message is assembled once and wiped on every path. If a send fails after its
 first write, the stdout or pipe is spent: `value` is 1, and every later send there is Denied.
 Ordinary writes still work. `value` is 0 when no byte was written.
 

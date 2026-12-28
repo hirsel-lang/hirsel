@@ -526,7 +526,7 @@ Laws:
 
 ```hirsel core
 pub opaque resource type Proc
-pub type Stdio = Discard | Piped
+pub type Stdio = Discard | Piped | Delivery(String)
 
 pub type ChildIo = Streams(stdin: Stdio, stdout: Stdio, stderr: Stdio) | Terminal(size: TermSize)
 pub type Launch {
@@ -581,7 +581,8 @@ The child receives exactly:
 - **envp** the profile's fixed values and the caller's values for caller-settable keys.
   Nothing is inherited from the run's environment, and the order is bytewise by key.
 - **cwd** the directory that resolution found.
-- **descriptors** 0, 1 and 2: `/dev/null` for `Discard`, or a new pipe for `Piped`. For `Terminal`, all three refer to the slave of one fresh terminal at the requested size. No
+- **descriptors** 0, 1 and 2: `/dev/null` for `Discard`, or a new pipe for `Piped` and
+  `Delivery`. For `Terminal`, all three refer to the slave of one fresh terminal at the requested size. No
   other descriptor survives exec, except descriptor 4 of a script (EXEC-4) and the
   [entry rights](launch.md#secret-rights-for-bundled-helpers) of a bundled helper.
 - **session** the child leads a fresh session and its initial process group. A stream launch
@@ -641,6 +642,12 @@ open. Dropping both closes the master and hangs up the session. A read returns z
 permanently after the last slave closes and buffered output drains.
 `exec.resize(mut p, size)` sets the size in cells. A changed size signals the foreground
 group. A stream process or a closed master returns `Other(25)`.
+
+`Delivery(role)` is a piped `stdin` that also takes `exec.send_secret` for that role
+([SECRET-7](secret.md#secret-7-plaintext-delivery)). The policy decides which program runs, and
+the application's `Disclose` rule decides which secrets it may receive. Neither check stands in
+for the other. A start gives `Denied`, before any effect, for `Delivery` on `stdout` or
+`stderr`, for a role without a rule, on a served Exec and on Windows.
 
 `Proc` is a mechanical resource of logical size 8, `send`, move-only and never `shareable`.
 

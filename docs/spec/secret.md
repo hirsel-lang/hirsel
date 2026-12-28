@@ -357,7 +357,7 @@ retires the binding. Restoration must establish freshness independently.
 ### SECRET-7: Plaintext delivery
 
 A program may write the bytes of a secret to its standard output or to the standard input of
-a host command. Each delivery passes three checks: the secret has that exact use, the
+a child that it starts with `Exec` or `HostExec`. Each delivery passes three checks: the secret has that exact use, the
 application root declares a rule for the use and the secret's source, and the caller holds the
 live destination. The declaration is the only one: no command asks for it again.
 `Stdout`, `Exec=host`, `tls_send`, `seal`, holding the secret and depending on a package give
@@ -389,8 +389,8 @@ A rule is a use, ` from ` and one or more sources in this order, joined by `,`:
 | `seal` | `secret.seal` of bytes the program already holds |
 
 One use has one rule. A rule needs the capabilities it uses: `Stdout` for `stdout_plain`,
-`HostExec` for `host_stdin`, `ControllingTerminal` for `terminal`, and `Stdin` or `HostExec`
-for `stream`. A secret whose uses hold `stdout_plain` or `host_stdin` is not made unless a rule
+`Exec` or `HostExec` for `host_stdin`, `ControllingTerminal` for `terminal`, and `Stdin`,
+`Exec` or `HostExec` for `stream`. A secret whose uses hold `stdout_plain` or `host_stdin` is not made unless a rule
 names that use and the secret's source. A build refuses a `Secret` or `Cred` binding of the
 manifest without that rule, a launch refuses one that a `--grant` gives, and an operation of the
 program returns its own error. A dependency cannot declare a rule for the application. A test
@@ -467,8 +467,8 @@ write starts has `spent` true, and the recipient may hold part of the message.
 
 **What a rule cannot promise.** The recipient holds the plaintext and may keep it or send it
 anywhere. A role is the program's own name for a helper. It does not identify the file that
-runs, which the OS user's files and `PATH` select, and the helper has the whole authority of
-that user. The build prints each rule with this warning, and
+runs. The `Exec` policy selects that, or for `HostExec` the OS user's files and `PATH`. The
+helper has the whole authority of that user. The build prints each rule with this warning, and
 [`hirsel inspect --binary`](cli.md#embedded-policy) shows both without running the program.
 
 **Recording.** A run that records or replays refuses all of these operations before it touches

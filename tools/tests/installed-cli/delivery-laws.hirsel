@@ -257,6 +257,109 @@ fn a_built_program_delivers_a_secret_only_where_its_rules_say(root: Dir, x: Exec
     cli.absent(s, "started")
 }
 
+// `cat` answers with what it was given, so the text between the brackets is the child's input.
+const CHILD: String =
+    #|fn begin(e: Exec, script: Bytes, take stdin: Stdio, take stdout: Stdio) -> Result[Spawned, ExecError] waits {
+    #|    exec.spawn(e, Launch(
+    #|        program: "sh", args: [b"-c", clone(script)], env: [], dir: "work", path: "",
+    #|        io: Streams(stdin: take stdin, stdout: take stdout, stderr: Discard),
+    #|    ))
+    #|}
+    #|
+    #|fn offer(e: Exec, out: Stdout, name: String, take stdin: Stdio, take secret: Secret[Bytes]) waits {
+    #|    let Ok(Spawned(take running, Some(take input), Some(take output), None)) =
+    #|        begin(e, b"cat", take stdin, Piped) else {
+    #|        fail("the child did not start")
+    #|    }
+    #|    let mut proc = take running
+    #|    let mut read = take output
+    #|    let said = if true {
+    #|        let mut write = take input
+    #|        let m = delivery.Message(wire: clone(b"key=;"), secrets: [take secret], marks: [4])
+    #|        match exec.send_secret(mut write, m, Never) {
+    #|            Ok(_) => string.from("sent"),
+    #|            Error(f) => "refused spent=\(f.spent)",
+    #|        }
+    #|    } else {
+    #|        string.new()
+    #|    }
+    #|    let mut got: Bytes = list.with_capacity(256)
+    #|    while result.unwrap(host.recv_bounded(mut read, mut got, 64, Never)) != 0 {}
+    #|    let Ok(Exited(0)) = exec.wait(mut proc, Never) else { fail("the child failed") }
+    #|    result.unwrap(stdout.write(out, "\(name) \(said) [\(option.unwrap(string.view_utf8(got)))]\n"))
+    #|}
+    #|
+    #|pub fn main(e: Exec, k: Secret[Bytes], out: Stdout) -> Result[(), Exit] waits {
+    #|    let other = result.unwrap(secret.seal(clone(b"for-other"), "host_stdin(other)"))
+    #|    offer(e, out, "role", Delivery("helper"), secret.share(k))
+    #|    offer(e, out, "crossed", Delivery("helper"), take other)
+    #|    offer(e, out, "piped", Piped, secret.share(k))
+    #|    let Ok(Spawned(take ended, Some(take unread), None, None)) =
+    #|        begin(e, b"exit 0", Delivery("helper"), Discard) else {
+    #|        fail("the short child did not start")
+    #|    }
+    #|    let mut gone = take ended
+    #|    let mut closed = take unread
+    #|    let Ok(Exited(0)) = exec.wait(mut gone, Never) else { fail("the short child failed") }
+    #|    let late = delivery.Message(wire: [], secrets: [secret.share(k)], marks: [0])
+    #|    let Error(delivery.Failure(spent: false, cause: Denied)) = exec.send_secret(mut closed, late, Never) else {
+    #|        fail("a child that ended was offered the secret")
+    #|    }
+    #|    let Error(Denied) = begin(e, b"touch started", Delivery("absent"), Piped) else {
+    #|        fail("a role without a rule started")
+    #|    }
+    #|    let Error(Denied) = begin(e, b"touch started", Piped, Delivery("helper")) else {
+    #|        fail("a role on standard output started")
+    #|    }
+    #|    Ok(())
+    #|}
+    #|
+
+/// oracle: docs/spec/secret.md, SECRET-7, and docs/spec/exec.md, EXEC-3: the `Exec` policy picks
+/// the program and the rule picks the secret, and `cat` returns exactly what its input held.
+/// bug: a child of an `Exec` policy gets no secret, gets it twice, or gets one that its role, its
+/// plain pipe or the application's rules do not allow.
+@test
+fn a_child_of_an_exec_policy_gets_the_secret_of_its_role_alone(root: Dir, x: Exec) waits {
+    let s = cli.site(root, x, "delivery-exec")
+    let hirsel = cli.image_path(root)
+    let package = scoped fn(name: String, grants: String) waits {
+        cli.put(
+            s, "\(name)/hirsel.hdata", "pkg_v1.Package(name: \"local/app\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [], program: Some(Program(grants: Some([Stdout, Exec(policy: \"p.hdata\", profiles: [\"sh\"]), Secret(parameter: \"k\", source: Environment(\"KEY\"), policy: \"host_stdin(helper)\")\(grants)]))))\n",
+        )
+        cli.put(s, "\(name)/main.hirsel", CHILD)
+        let _ = cli.pass(s, "lock \(name)")
+    }
+    let copied = shell(s, "cp /bin/sh sh && chmod 555 sh")
+    cli.same("copy \(copied.err)", "\(copied.status)", "0")
+    let at = "\(cli.root_path(root))/delivery-exec"
+    cli.put(
+        s,
+        "p.hdata", "exec_v1.Policy(profiles: [(\"sh\", Profile(image: \"\(at)/sh\", argv0: \"sh\", args: [[Lit(\"-c\"), Rest]], env: [(\"PATH\", Fixed(\"/usr/bin:/bin\"))], dirs: [(\"work\", \"\(at)\")]))])\n",
+    )
+    package(
+        "app",
+        ", Disclose(\"host_stdin(helper) from env\"), Disclose(\"host_stdin(other) from seal\")",
+    )
+    let built = shell(s, "\(hirsel) build app -o tool --package-store packages")
+    cli.same("build \(built.out)\(built.err)", "\(built.status)", "0")
+    passes(
+        s,
+        "KEY=made-up ./tool '--hirsel-exec=p.hdata sh' --hirsel-secret=k=env:KEY",
+        "role sent [key=made-up;]\ncrossed refused spent=false []\npiped refused spent=false []\n",
+    )
+    cli.absent(s, "started")
+
+    package("bare", ", Disclose(\"host_stdin(other) from seal\")")
+    let refused = shell(s, "\(hirsel) build bare -o none --package-store packages")
+    let said = "\(refused.out)\(refused.err)"
+    cli.contains("build without the rule", said, "Disclose(\"host_stdin(helper) from env\")")
+    if refused.status == 0 {
+        fail("a build without the rule passed\n\(said)")
+    }
+    cli.absent(s, "none")
+}
+
 // `k` comes from the launch. `d` and `s` are made from it and from the program's own bytes.
 const SOURCES: String =
     #|fn sent(out: Stdout, take secret: Secret[Bytes]) -> bool waits {
@@ -399,7 +502,7 @@ fn a_declared_disclosure_rule_is_inspected_and_part_of_a_build(root: Dir, x: Exe
     }
     let build = "\(hirsel) build --package-store packages --grant Exec=host"
     let warning =
-        "the helper that the OS user's files and PATH select receives the secret in plaintext and can keep or send it with the whole authority of that user"
+        "the helper that the Exec policy or the OS user's files and PATH select receives the secret in plaintext and can keep or send it with the whole authority of that user"
     for (
         name,
         member,
