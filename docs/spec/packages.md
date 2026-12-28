@@ -480,8 +480,8 @@ refusal stops it:
    the decoded package at the root the edge reaches, P or the selected root, must be
    `name@major`, whether it came from the store, an archive's head or another of its entries,
    and however many edges reached it first; otherwise the edge is refused as
-   `fetched identity`. Under `--offline` (and so `--frozen`) steps 2 and 3 never run: the first pending root that
-   the store cannot open is refused.
+   `fetched identity`. Under `--offline` (and so `--frozen`) only a workspace archive
+   may supply a pending root in steps 2 and 3. Refuse the first root still pending (§8).
 4. **Binding.** Bind each `name@major` once. Builds never solve: every identity's root is
    fixed by the manifests alone, and this step only checks it.
    - Toolchain packages bind to the toolchain. A toolchain package's published binding is an
@@ -1300,11 +1300,13 @@ An upgraded toolchain can change bundled dependency roots and edges. Review the 
 then run `hirsel lock .` from the workspace root with the upgraded toolchain before retrying the
 locked command.
 
-**`--offline`.** The request refuses to fetch. Every published root of the closure must
-already be in the store, undamaged, with the commit record of its declared `git` source if it
-has one. The refusal comes in resolution step 3, before any source is touched, so an offline
-command never opens a URL, an archive path or a git repository. Without `--locked` it still
-writes a derived lock that differs, as in update mode.
+**`--offline`.** Use the toolchain and verified store entries first. When the store
+lacks an archive head or any entry it binds, read the declared `Archive` relative to its
+manifest, confined to the workspace. Verify the bundle and its pinned head as in §7.
+`hirsel lock` admits the verified entries even with an empty store. A complete stored
+closure needs no archive file. Never open a URL, registry or Git repository. A Git
+binding still requires its commit record. Without `--locked` the command writes a
+derived lock that differs, as in update mode.
 
 An offline request makes zero network connections and zero DNS queries. This includes HTTP
 remote cache reads, offers and background uploads; a `file://` remote cache makes no
@@ -1760,8 +1762,7 @@ is bound by its path from the manifest (`archive`), its read confined to the wor
 archive outside the workspace is verified, its entries put in the package store, and its
 head bound to the store (`locator: Store`), so `--package-store` must hold it for later
 commands. `lock`, `fetch`, `add`, `update` and `remove` put the entries of every bound
-archive they read in the package store, because `--offline` and `--frozen` open no
-archive. See [HDATA bindings](hdata.md#dependency-bindings)
+archive they read in the package store. See [HDATA bindings](hdata.md#dependency-bindings)
 and [Git sources](#git-sources).
 
 To distribute an archive with the workspace, keep the archive inside the
@@ -1781,7 +1782,7 @@ root the archive must have (`Root::of` its head bytes, section 1), or the root t
 must pack to, and applies only to the URL, archive and git forms: it is
 a second witness for first use. `--plan` does
 everything before publication; verified archives may still enter the store. `--json` prints one
-object. `--locked` and `--frozen` refuse; under `--offline` add fetches nothing.
+object. `--locked` and `--frozen` refuse; under `--offline` add can read a local archive (§8).
 
 **Which manifest.** Use the nearest package manifest walking up from the working
 directory. At a virtual workspace root require `--workspace`. For a registry
@@ -2043,7 +2044,7 @@ transaction as `add`.
 
 `update` never edits an `authority` list, never adds or removes a dependency row, and never
 crosses a major: a new major is a new identity, which `add` binds. `--locked` and `--frozen`
-refuse; under `--offline` update fetches nothing. Update uses the same operator receipt and exit codes as add.
+refuse; under `--offline` update can read a local archive (§8). Update uses the same operator receipt and exit codes as add.
 
 ### Editable releases and retained checks
 
