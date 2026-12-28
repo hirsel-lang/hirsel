@@ -1690,13 +1690,51 @@ fn reviewed_capture(
 
 type RecipeInputs = Map[String, app_review_core.RecipePackage]
 
+fn recipe_lock_toolchain_origin(
+    rows_by_id: Map[String, source.lock.LockRow],
+    row: source.lock.LockRow,
+) -> Option[String] {
+    let mut cur = clone(row)
+    let limit = map.len(rows_by_id)
+    for _ in 0u64 .. limit {
+        let parent = match view cur.kind {
+            source.lock.Published(source.lock.Via(parent)) => clone(parent),
+            source.lock.Toolchain
+                | source.lock.Member
+                | source.lock.Published(
+                    source.lock.Registry(_)
+                        | source.lock.Store
+                        | source.lock.Archive(_)
+                        | source.lock.Url(_)
+                        | source.lock.Git(..),
+                ) => return None,
+        }
+        let Some(next) = map.get(rows_by_id, parent) else {
+            return None
+        }
+        match view next.kind {
+            source.lock.Toolchain => return Some(clone(next.id)),
+            source.lock.Member => return None,
+            source.lock.Published(_) => {
+                cur = clone(next)
+            },
+        }
+    }
+    None
+}
+
 fn recipe_inputs(
     captured: AppPlan,
     lock: Bytes,
     pool: Map[String, pkg_archive.DecodedContent],
 ) -> Result[RecipeInputs, String] {
+    let rows = source.lock.read(lock)?
+    let mut rows_by_id: Map[String, source.lock.LockRow] = map.new()
+    for row in rows {
+        map.insert(mut rows_by_id, clone(row.id), clone(row))
+    }
     let mut packages: RecipeInputs = map.new()
-    for row in source.lock.read(lock)? {
+    for row in rows {
         let mut sources: List[(String, Inline[u8, 32])] = []
         if row.kind == source.lock.Member {
             let Some(p) = map.get(captured.packages, row.dir) else {
@@ -1723,7 +1761,11 @@ fn recipe_inputs(
                 return Error("unpinned recipe package \(row.id)")
             }
             let Some(content) = map.get(pool, pkg_archive.hex_digest(root)) else {
-                return Error("missing recipe package \(row.id)")
+                let origin = match recipe_lock_toolchain_origin(rows_by_id, row) {
+                    Some(toolchain) => " from toolchain package \(toolchain)",
+                    None => "",
+                }
+                return Error("missing recipe package \(row.id)\(origin)")
             }
             if content.id != row.id {
                 return Error("wrong recipe package \(row.id)")
@@ -1780,29 +1822,97 @@ fn archived_recipe_inputs(
     for item in libraries {
         map.insert(mut held, pkg_archive.hex_digest(item.0), clone(item))
     }
-    let tools = prepared_run.toolchain_packages(prepared_run.launcher(d, t))?
-    for file in ["runner-1.hpkg", "store-1.hpkg"] {
-        let mut raw: Bytes = []
-        std.file.read_bounded(tools, mut raw, file, pkg_archive_core.ARCHIVE_LIMIT)
-            ?=> |_| "toolchain package \(file) is not installed"
-        let archive = pkg_archive_core.verify_installed_archive(
-            raw,
-            pkg_archive_core.ARCHIVE_LIMIT,
-            pkg_archive_core.PACKAGE_LIMIT,
-            generation_platform.release(),
-        )
-            ?=> |why| "toolchain package \(file): \(why)"
-        for (root, content) in archive.entries {
-            if root == archive.head {
-                continue
+    let (lock, mut pool) = dep_edit_cli.publication_inputs(d, plan.root_manifest, manifests, held)?
+    let rows = source.lock.read(clone(lock))?
+    let mut rows_by_id: Map[String, source.lock.LockRow] = map.new()
+    for row in rows {
+        map.insert(mut rows_by_id, clone(row.id), clone(row))
+    }
+    let mut needed: Map[String, List[(String, String, bool)]] = map.new()
+    let mut toolchain_order: List[String] = []
+    for row in rows {
+        let (true, Some(root)) = (source.lock.published(row), row.root) else {
+            continue
+        }
+        let hex = pkg_archive.hex_digest(root)
+        if map.contains(pool, hex) {
+            continue
+        }
+        let Some(toolchain) = recipe_lock_toolchain_origin(rows_by_id, row) else {
+            continue
+        }
+        if toolchain == "std@1" {
+            continue
+        }
+        let direct = match view row.kind {
+            source.lock.Published(source.lock.Via(parent)) => parent == toolchain,
+            source.lock.Toolchain
+                | source.lock.Member
+                | source.lock.Published(
+                    source.lock.Registry(_)
+                        | source.lock.Store
+                        | source.lock.Archive(_)
+                        | source.lock.Url(_)
+                        | source.lock.Git(..),
+                ) => false,
+        }
+        if !map.contains(needed, toolchain) {
+            list.push(mut toolchain_order, clone(toolchain))
+            map.insert(mut needed, clone(toolchain), [])
+        }
+        if let Some(mut wants) = map.remove(mut needed, toolchain) {
+            list.push(mut wants, (clone(row.id), take hex, direct))
+            map.insert(mut needed, take toolchain, take wants)
+        }
+    }
+    if !list.is_empty(toolchain_order) {
+        let tools = prepared_run.toolchain_packages(prepared_run.launcher(d, t))
+        for id in toolchain_order {
+            let wants = match map.get(needed, id) {
+                Some(items) => clone(items),
+                None => [],
             }
-            let hex = pkg_archive.hex_digest(root)
-            if !map.contains(held, hex) {
-                map.insert(mut held, take hex, (root, clone(content.raw)))
+            let mut entries: Map[String, pkg_archive.DecodedContent] = map.new()
+            let head = match dep_edit_cli.toolchain_root(tools, clone(id), mut entries) {
+                Ok(h) => h,
+                Error(why) => {
+                    let mut missing_id = ""
+                    for (pkg_id, _, direct) in wants {
+                        if direct {
+                            missing_id = clone(pkg_id)
+                            break
+                        }
+                    }
+                    if string.is_empty(missing_id) && !list.is_empty(wants) {
+                        missing_id = clone(wants[0].0)
+                    }
+                    if !string.is_empty(missing_id) {
+                        return Error(
+                            "missing recipe package \(missing_id) from toolchain package \(id): \(why)",
+                        )
+                    }
+                    return Error(clone(why))
+                },
+            }
+            let head_hex = pkg_archive.hex_digest(head)
+            let Some(head_content) = map.get(entries, head_hex) else {
+                return Error("toolchain package \(id): archive has no head entry")
+            }
+            if head_content.id != id {
+                return Error("toolchain package \(id): archive head holds \(head_content.id)")
+            }
+            for (_, hex, _) in wants {
+                if hex == head_hex {
+                    continue
+                }
+                if let Some(content) = map.get(entries, hex) {
+                    if !map.contains(pool, hex) {
+                        map.insert(mut pool, clone(hex), clone(content))
+                    }
+                }
             }
         }
     }
-    let (lock, pool) = dep_edit_cli.publication_inputs(d, plan.root_manifest, manifests, held)?
     recipe_inputs(plan, lock, pool)
 }
 
