@@ -576,8 +576,9 @@ When a Place upgrade has ended the old publication and the Hub is exposing the n
 one, a page already admitted for the created site's origin waits within its request
 deadline and then uses the new publication's assets and permissions. If the Hub does
 not expose it again before that bound, the page receives HTTP 503 with `Retry-After`
-and the old publication is never used. A Hub withdrawal or a removed Place ends the
-site immediately.
+and the old publication is never used. A waiting page whose login has ended, or whose
+permission the new release changed, receives that answer at once, and the other pages
+keep waiting. A Hub withdrawal or a removed Place ends the site immediately.
 
 After an upgrade of the birth its publication admits nobody and `places.endpoint`
 answers `Unavailable`.

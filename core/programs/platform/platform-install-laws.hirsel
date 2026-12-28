@@ -1658,6 +1658,18 @@ fn site_law_refused(mut r: Rig, logins: SiteLogins, why: String) waits {
     }
 }
 
+/// Whether the page `id` is held until the Hub publishes the Place's new release.
+fn site_law_waits(r: Rig, id: u64) -> bool {
+    let Some(flight) = map.get(r.h.front_relays, id) else {
+        return false
+    }
+    if let AwaitingExpose = view flight.stage {
+        true
+    } else {
+        false
+    }
+}
+
 /// Saves the App's next revision. Its Hub changes, and declares `classes`.
 fn site_law_update(
     mut r: Rig,
@@ -1831,7 +1843,7 @@ fn a_created_site_follows_the_release_its_place_runs(
     c: Clock,
     rnd: Random,
 ) -> Result[(), ()] waits {
-    for action in [SiteRead, SiteWrite, SiteOfferChanged] {
+    for action in [SiteRead, SiteWrite, SiteOfferChanged, SiteNotExposed] {
         site_calls_during_upgrade(c, rnd, action)
     }
     for end in [PublicationLeaves, ClassLeaves, HubEnds, GrantsEnd, OwnerLeaves] {
@@ -1840,10 +1852,10 @@ fn a_created_site_follows_the_release_its_place_runs(
     Ok(())
 }
 
-type SiteAction: key = SiteRead | SiteWrite | SiteOfferChanged
+type SiteAction: key = SiteRead | SiteWrite | SiteOfferChanged | SiteNotExposed
 
 fn site_calls_during_upgrade(c: Clock, rnd: Random, action: SiteAction) waits {
-    let writes = action != SiteRead
+    let writes = action == SiteWrite || action == SiteOfferChanged
     let before = if writes {
         guest_write_description()
     } else {
@@ -1956,25 +1968,56 @@ fn site_calls_during_upgrade(c: Clock, rnd: Random, action: SiteAction) waits {
     let busy = browser_law_asks(mut r, hub, 85, 16u8, birth, 0, browser_law_expose(birth))
     expect(busy == b"\x0a", "a publication changed before its owners ended")
     let mut gap_out: List[launcher.Request] = list.new()
-    must(
-        relay_open(mut r.h, 22, birth, site_law_read(logins, 0), r.now, mut gap_out),
-        "a page between service end and re-expose",
-    )
-    expect(list.len(gap_out) == 0, "the gap used the ended publication")
-    let Some(gap_flight) = map.get(r.h.front_relays, 22) else {
-        fail("the gap page was not held")
+    let held = action != SiteOfferChanged
+    if held {
+        for i in 0 .. list.len(logins.cookies) {
+            must(
+                relay_open(mut r.h, 22 + i, birth, site_law_read(logins, i), r.now, mut gap_out),
+                "a page between service end and re-expose",
+            )
+            expect(site_law_waits(r, 22 + i), "the gap page was not waiting for re-exposure")
+        }
+        expect(list.len(gap_out) == 0, "the gap used the ended publication")
+    } else {
+        // The change ended the guest's login. The owner's session stays without an approval.
+        let guest = relay_open(mut r.h, 22, birth, site_law_read(logins, 0), r.now, mut gap_out)
+        expect(result.is_err(guest), "a guest kept a permission that is gone")
+        must(
+            relay_open(mut r.h, 23, birth, site_law_read(logins, 1), r.now, mut gap_out),
+            "the owner's page between service end and re-expose",
+        )
+        list.clear(mut gap_out)
+        drive_front_wakes(mut r.h, mut gap_out)
+        let mut refused = 0u64
+        for answer in gap_out {
+            if let BrowserReply(23, ..) = answer {
+                refused = refused + 1
+            }
+        }
+        expect(refused == 1, "a page kept waiting for a permission that is gone")
     }
-    let AwaitingExpose = view gap_flight.stage else {
-        fail("the gap page was not waiting for re-exposure")
-    }
-    let gap_deadline = front_expiry(gap_flight.open)
-    if action == SiteRead {
+    if action == SiteNotExposed {
+        // The end of one login answers its page and leaves the other page waiting.
+        let _ = map.remove(mut r.h.guests, logins.guest.id)
+        drive_front_wakes(mut r.h, mut gap_out)
+        expect(
+            !site_law_waits(r, 22) && site_law_waits(r, 23),
+            "one ended login changed another page's wait",
+        )
+        relay_event(mut r.h, FrontReleased(22), r.now, mut gap_out)
+        list.clear(mut gap_out)
+        drive_front_wakes(mut r.h, mut gap_out)
+        expect(site_law_waits(r, 23), "an ended login withdrew the route of the site")
+        let Some(last_flight) = map.get(r.h.front_relays, 23) else {
+            fail("the second page was not held")
+        }
+        let gap_deadline = front_expiry(last_flight.open)
         r.now.wall_ms = gap_deadline
         r.h.observed_ms = gap_deadline
         drive_front_wakes(mut r.h, mut gap_out)
         let mut refused: Option[Bytes] = None
         for answer in gap_out {
-            if let BrowserReply(22, _, body) = answer {
+            if let BrowserReply(23, _, body) = answer {
                 refused = Some(clone(body))
             }
         }
@@ -1988,7 +2031,9 @@ fn site_calls_during_upgrade(c: Clock, rnd: Random, action: SiteAction) waits {
                 && string.contains(text, "Retry-After: 1"),
             "an unreexposed page was not a bounded 503",
         )
-        relay_event(mut r.h, FrontReleased(22), r.now, mut gap_out)
+        relay_event(mut r.h, FrontReleased(23), r.now, mut gap_out)
+        unplug(mut r)
+        return
     }
     let ticket = option.unwrap(service_law_policy(r, from, 1))
     service_law_place_answer(mut r, hub, ticket, b"\x00\x01\x00\x00\x00\x00\x00\x00\x00")
@@ -2011,10 +2056,17 @@ fn site_calls_during_upgrade(c: Clock, rnd: Random, action: SiteAction) waits {
         publication,
         Grant(Subscribe),
     ))
-    if action != SiteRead {
-        drive_front_wakes(mut r.h, mut gap_out)
-        let Some(ReserveFront(22, ..)) = list.pop(mut gap_out) else {
-            fail("the held page did not reserve the new publication")
+    if held {
+        for id in 22u64 .. 24u64 {
+            let mut reserved = 0u64
+            for k in from .. list.len(r.asked) {
+                if let ReserveFront(at, ..) = view r.asked[k] {
+                    if at == id {
+                        reserved = reserved + 1
+                    }
+                }
+            }
+            expect(reserved == 1, "a held page did not reserve the new publication once")
         }
         relay_event(mut r.h, FrontReserved(22), r.now, mut gap_out)
         let consulted = option.unwrap(list.pop(mut gap_out))

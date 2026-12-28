@@ -436,22 +436,43 @@ fn check_install_sites(
     Ok(())
 }
 
+/// Whether a site of the class ended for its Place's upgrade and still waits for the Hub to
+/// expose it again. Its service may have settled, so the unsettled index does not hold it.
+fn replaced_site_waits(
+    h: Host,
+    reader: store.Reader,
+    snap: store.Snapshot,
+    class: PlacesId,
+) -> Result[bool, Refused] waits {
+    let mut rows = st(store.scan(
+        reader,
+        snap,
+        h.t.place_services,
+        Included((clone(class), "")),
+        Unbounded,
+    ))?
+    while let Some((key, service)) = st(store.next(reader, mut rows))? {
+        if !same_places(key.0, class) {
+            break
+        }
+        if browser_replaced_service(h, class, key.1, service)
+            && option.copied(map.get(h.front_replacement_expired, key.1))
+                != Some(service.activation) {
+            return Ok(true)
+        }
+    }
+    Ok(false)
+}
+
 fn append_birth_routes_in(
     h: Host,
     reader: store.Reader,
     snap: store.Snapshot,
     mut rows: List[runner.EdgeFeedRow],
 ) -> Result[(), Refused] waits {
-    // A replaced browser service may settle before its Hub exposes the next
-    // activation. Scan the durable service table rather than the unsettled
-    // index so that this short replacement window keeps its birth route.
-    let mut services = st(store.scan(reader, snap, h.t.place_services, Unbounded, Unbounded))?
+    let mut configs = st(store.scan(reader, snap, h.t.place_configs, Unbounded, Unbounded))?
     let mut origins: Map[Bytes, u64] = map.new()
-    while let Some((key, service)) = st(store.next(reader, mut services))? {
-        let id = clone(key.0)
-        let Some(config) = st(store.get(reader, snap, h.t.place_configs, clone(id)))? else {
-            continue
-        }
+    while let Some((id, config)) = st(store.next(reader, mut configs))? {
         let suffix = match class_origin_name(config.line.origin) {
             Some(name) => string.from(name),
             None => continue,
@@ -461,27 +482,37 @@ fn append_birth_routes_in(
         }
         let mut visible = false
         let mut loopback = h.dev_host
-        let service_copy = clone(service)
-        let service_birth = clone(service_copy.birth)
-        let service_activation = clone(service_copy.activation)
-        let replacing = browser_replaced_service(h, id, clone(service_birth), service_copy)
-            && option.copied(map.get(h.front_replacement_expired, service_birth))
-                != Some(service_activation)
-        if service.closed && !replacing || option.is_none(effective_surface(config, service)) {
-            continue
-        }
-        match view service.surface {
-            WireOnly(..) => {
-                visible = true
-            },
-            BrowserAssets(..) => {
-                if replacing || result.is_ok(browser_site(h, id, service.birth)) {
-                    // A reviewed Dev site also requires the supervised TLS Edge.
-                    // Never route it through the attached plaintext listener.
-                    loopback = false
+        let mut services = st(store.find(
+            reader,
+            snap,
+            h.t.unsettled_services,
+            Included(clone(id)),
+            Included(clone(id)),
+        ))?
+        while let Some((_, service)) = st(store.next(reader, mut services))? {
+            if service.closed || option.is_none(effective_surface(config, service)) {
+                continue
+            }
+            match view service.surface {
+                WireOnly(..) => {
                     visible = true
-                }
-            },
+                },
+                BrowserAssets(..) => {
+                    if result.is_ok(browser_site(h, id, service.birth)) {
+                        // A reviewed Dev site also requires the supervised TLS Edge.
+                        // Never route it through the attached plaintext listener.
+                        loopback = false
+                        visible = true
+                    }
+                },
+            }
+            if visible && !loopback {
+                break
+            }
+        }
+        if !visible && replaced_site_waits(h, reader, snap, id)? {
+            loopback = false
+            visible = true
         }
         if !visible {
             continue
