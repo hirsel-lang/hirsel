@@ -320,3 +320,16 @@ The focused law was also run with `cancel_call` deliberately changed to stop
 the first active flight for every requested ID. It failed at its third terminal
 receive with `Empty`, demonstrating that the law detects a cancellation sent to
 the wrong attempt. The source was restored before the passing run below.
+
+The relay comparison checked 122,880 calls per shape, 245,760 total, with the
+same profiling method and call count as the workload receipt. These are callee
+user-instruction medians. The synchronization row is the task, channel and
+cell portion attributed to the callee.
+
+| Shape | Callee before | Callee after | Synchronization before | Synchronization after |
+|---|---:|---:|---:|---:|
+| 1→1 | 170,790 | 164,116 | 61,813 | 58,913 |
+| 16→4 | 168,685 | 161,361 | 66,375 | 59,518 |
+
+The caller and kernel were unchanged. The timed comparison remains pending on
+a qualifying host, and no timing result is used here.
