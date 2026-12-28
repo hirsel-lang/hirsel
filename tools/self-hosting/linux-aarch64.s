@@ -4233,6 +4233,66 @@
     parent_close x16
     leave_frame
 
+// Return the length in a 4096-byte buffer, zero for no name, or negative errno.
+.section .text.args_executable,"ax"
+    sub sp, sp, #256
+    mov x10, x0
+    mov x0, #-100
+    adr x1, .Lpath_exe
+    mov x2, x10
+    mov x3, #4096
+    mov x8, #78                      // readlinkat
+    svc #0
+    tbnz x0, #63, .Lpath_error
+    cbz x0, .Lpath_none
+    cmp x0, #4096
+    b.hs .Lpath_long
+    mov x11, x0
+    ldrb w9, [x10]
+    cmp w9, #47
+    b.ne .Lpath_none
+    strb wzr, [x10, x11]
+    mov x0, #-100
+    adr x1, .Lpath_exe
+    mov x2, sp
+    mov x3, #0
+    mov x8, #79                      // newfstatat, following /proc/self/exe
+    svc #0
+    tbnz x0, #63, .Lpath_error
+    mov x0, #-100
+    mov x1, x10
+    add x2, sp, #128
+    mov x3, #256                     // AT_SYMLINK_NOFOLLOW
+    mov x8, #79
+    svc #0
+    cmn x0, #36                      // deleted suffix past NAME_MAX
+    b.eq .Lpath_none
+    tbnz x0, #63, .Lpath_error
+    ldp x2, x3, [sp]
+    ldp x4, x5, [sp, #128]
+    cmp x2, x4
+    b.ne .Lpath_none
+    cmp x3, x5
+    b.ne .Lpath_none
+    mov x0, x11
+    b .Lpath_done
+.Lpath_long:
+    mov x0, #-36
+    b .Lpath_done
+.Lpath_error:
+    cmn x0, #2
+    b.eq .Lpath_none
+    cmn x0, #20
+    b.ne .Lpath_done
+.Lpath_none:
+    mov x0, #0
+.Lpath_done:
+    add sp, sp, #256
+    finish
+.Lpath_exe:
+    .asciz "/proc/self/exe"
+    .balign 4, 0
+
 .section .text.env_raw,"ax"
     ldr x9, [x0]
     add x9, x0, x9, lsl #3

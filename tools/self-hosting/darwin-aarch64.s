@@ -2096,6 +2096,105 @@
     mov x1, #5
     ret
 
+// Resolve dyld's launch name, then verify the vnode of this code mapping.
+.section .text.args_executable,"ax"
+    keep 20
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    sub sp, sp, #1440
+    mov x19, x0
+    mov w9, #4096
+    str w9, [sp]
+    mov x1, sp
+    bl _NSGetExecutablePath
+    cbnz w0, .Lpath_long
+    mov w0, #-2
+    mov x1, x19
+    movz w2, #0x8004                 // O_EVTONLY | O_NONBLOCK | O_CLOEXEC
+    movk w2, #0x0100, lsl #16
+    str xzr, [sp]
+    bl openat
+    tbnz w0, #31, .Lpath_error
+    mov w20, w0
+    mov w1, #50                      // F_GETPATH follows the resolved vnode
+    str x19, [sp]
+    bl fcntl
+    tbnz w0, #31, .Lpath_close_error
+    mov w0, w20
+    bl close
+    ldrb w9, [x19]
+    cmp w9, #47
+    b.ne .Lpath_none
+    mov x10, #0
+.Lpath_length:
+    ldrb w9, [x19, x10]
+    cbz w9, .Lpath_stat
+    add x10, x10, #1
+    cmp x10, #1024
+    b.lo .Lpath_length
+.Lpath_long:
+    mov x0, #-36
+    b .Lpath_done
+.Lpath_stat:
+    mov x20, x10
+    mov w0, #-2
+    mov x1, x19
+    mov x2, sp
+    mov w3, #32                      // AT_SYMLINK_NOFOLLOW
+    bl fstatat
+    cbnz w0, .Lpath_error
+    bl getpid
+    mov w1, #8                       // PROC_PIDREGIONPATHINFO
+.Lpath_anchor:
+    adr x2, .Lpath_anchor
+    mov x19, x2
+    add x3, sp, #144
+    mov w4, #1272
+    bl proc_pidinfo
+    cmp w0, #1272
+    b.ne .Lpath_unreadable
+    ldp x9, x10, [sp, #224]          // region.address and region.size
+    sub x9, x19, x9
+    cmp x9, x10
+    b.hs .Lpath_none
+    ldr w9, [sp, #240]               // vst_dev
+    ldr w10, [sp]
+    cmp w9, w10
+    b.ne .Lpath_none
+    ldr x9, [sp, #248]               // vst_ino
+    ldr x10, [sp, #8]
+    cmp x9, x10
+    b.ne .Lpath_none
+    mov x0, x20
+    b .Lpath_done
+.Lpath_unreadable:
+    mov x0, #-5
+    b .Lpath_done
+.Lpath_close_error:
+    bl __error
+    ldr w19, [x0]
+    mov w0, w20
+    bl close
+    mov w0, w19
+    b .Lpath_errno
+.Lpath_error:
+    bl __error
+    ldr w0, [x0]
+.Lpath_errno:
+    cmp w0, #2
+    b.eq .Lpath_none
+    cmp w0, #20
+    b.eq .Lpath_none
+    normalize_errno
+    neg x0, x0
+    b .Lpath_done
+.Lpath_none:
+    mov x0, #0
+.Lpath_done:
+    add sp, sp, #1440
+    ldp x29, x30, [sp], #16
+    finish
+
 // env_raw(stack) maps a List[Bytes] over the environment strings, which Darwin places
 // after the argument pointers. env_release_raw unmaps it.
 .section .text.env_raw,"ax"

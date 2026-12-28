@@ -456,6 +456,69 @@
     mov r11, r8
     finish
 
+# Return the length in a 4096-byte buffer, zero for no name, or negative errno.
+# Check the name against the image even when it literally ends in " (deleted)".
+.section .text.args_executable,"ax"
+    sub rsp, 304
+    mov r8, rdi
+    mov rax, 0x65732f636f72702f
+    mov [rsp], rax
+    mov rax, 0x6578652f666c
+    mov [rsp+8], rax
+    mov rdi, -100
+    mov rsi, rsp
+    mov rdx, r8
+    mov r10d, 4096
+    mov eax, 267                     # readlinkat
+    syscall
+    test rax, rax
+    js .Lpath_error
+    jz .Lpath_none
+    cmp rax, r10
+    jae .Lpath_long
+    mov r9, rax
+    movzx eax, BYTE PTR [r8]
+    cmp eax, 47
+    jne .Lpath_none
+    xor eax, eax
+    mov [r8+r9], al
+    lea rdx, [rsp+16]
+    xor r10d, r10d
+    mov eax, 262                     # newfstatat, following /proc/self/exe
+    syscall
+    test rax, rax
+    js .Lpath_error
+    mov rsi, r8
+    lea rdx, [rsp+160]
+    mov r10d, 256                    # AT_SYMLINK_NOFOLLOW
+    mov eax, 262
+    syscall
+    cmp rax, -36                     # deleted suffix past NAME_MAX
+    je .Lpath_none
+    test rax, rax
+    js .Lpath_error
+    mov rax, [rsp+16]
+    cmp rax, [rsp+160]
+    jne .Lpath_none
+    mov rax, [rsp+24]
+    cmp rax, [rsp+168]
+    jne .Lpath_none
+    mov rax, r9
+    jmp .Lpath_done
+.Lpath_long:
+    mov rax, -36
+    jmp .Lpath_done
+.Lpath_error:
+    cmp rax, -2
+    je .Lpath_none
+    cmp rax, -20
+    jne .Lpath_done
+.Lpath_none:
+    xor eax, eax
+.Lpath_done:
+    add rsp, 304
+    finish
+
 # A temporary borrowed List[Bytes] over the original envp, following argv's null.
 .section .text.env_raw,"ax"
     keep rbx, r15

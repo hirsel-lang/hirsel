@@ -148,7 +148,8 @@ with fields `stage`, `key` and `halt`.
 
 `Args` and `RawArgs` designate the entry arguments, which are host memory outside every limit, immutable
 and live for the run. `args.get` borrows a UTF-8 string and `raw_args.get` borrows
-the original bytes ([PROG-3](programs.md#prog-3-entry)). `Causes` owns its chain's cause
+the original bytes. [`args.executable`](programs.md#prog-3-entry) returns an owned byte path
+when the running image has a name. `Causes` owns its chain's cause
 cells, which were charged when each cause was raised
 ([FAIL-10](failure.md#fail-10-cause-chain)); dropping it refunds them. It is iterated by `for`
 ([SEM-6](semantics.md#sem-6-iteration)), primary cause first, binding a view of each cause as

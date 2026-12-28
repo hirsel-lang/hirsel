@@ -63,6 +63,21 @@ executable name is excluded. Each `get` returns `None` past the last argument.
 | `a: Args` | `args.len(a) -> u64 noalloc` | `args.get(a, i) -> Option[View[String]] in a noalloc` |
 | `a: RawArgs` | `raw_args.len(a) -> u64 noalloc` | `raw_args.get(a, i) -> Option[View[Bytes]] in a noalloc` |
 
+`args.executable(a: Args) -> Result[Option[Bytes], IoError] waits` needs only
+`Args`. It returns `Ok(Some(path))` with the running image's absolute path as
+owned bytes, without a trailing NUL. The path follows symbolic links and need
+not be UTF-8. A missing name, an unlinked file or a replacement at that name
+gives `Ok(None)`. Other lookup errors give `Error`, including a path too long
+for the system buffer. The name can change again before the caller uses it.
+
+Linux reads `/proc/self/exe` and checks the named file's device and inode
+against the image. A literal ` (deleted)` at the end of a real name survives.
+macOS resolves `_NSGetExecutablePath` with `F_GETPATH` and checks the file
+against the running code mapping. Under `hirsel run`, Linux runs an unnamed
+image and returns `Ok(None)`. macOS returns the path of the launcher's temporary
+copy, which lasts only for the run. Windows builds refuse the call. A packed
+Place has no executable of its own, so recipe generation refuses it too.
+
 Command-line tools can take `RawArgs` to receive each argument's bytes unchanged.
 They must validate bytes they use as text. There is no conversion to `Args`.
 Recipe and packed Place writers refuse entries taking `RawArgs`. Recording
