@@ -164,8 +164,10 @@ Plain status exits 0 for a readable group. Readiness exits 0 for serving evidenc
 monotonic age is at most 5 s, 1 for a known unready state (`Starting`, `Cold` or `Failed`)
 and 75 when evidence is missing or indeterminate (`Unknown`). Both refusals carry the row
 they judged and the code `unready`. The result's `unobserved` list names `archive`, which
-is outside the host's observation coverage. `revision` is the current deployment revision
-of the App that deployed the group, or null when no deployment recorded it. A group whose
+is outside the host's observation coverage. `revision` is the deployment revision that the group
+runs, or null when no deployment recorded it. When a later revision is saved and the group does not
+run it, `update` holds that `revision` and the reason in `refused`, or null in `refused` while the
+update is open. Otherwise `update` is null. A group whose
 first release was refused does not exist. When a deployment revision has the group's name, the
 `unknown_group` refusal names the operation that holds the reason.
 
