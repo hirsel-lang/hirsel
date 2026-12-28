@@ -661,6 +661,7 @@ Failure 10 names one check. host-run makes 1 to 7 and 17 to 19. The pool worker 
 | 17 | The image is quarantined, or the host could not check its marker (errno in the value). |
 | 18 | The packed image file cannot be opened or stated. The value is the errno. |
 | 19 | The packed image file changed while it was being checked. |
+| 20 | The kernel refused to map the image's code. The value is the errno, 1 when the state directory is mounted `noexec`. |
 
 A start with a stream first opens another `custody.sock` connection and
 writes the 8-byte operation number. Host-run checks its peer the same way.

@@ -4774,8 +4774,9 @@ other refusals keep the file. A running Place and warm starts keep their open in
 if the collector unlinks or replaces the name, and a worker taken over by a restarted
 host keeps its mappings. Because the pool worker maps code straight from the state
 directory, packed Apps require the state directory to sit on a filesystem that allows
-execution (not mounted `noexec`); mounting it `noexec` refuses pooled starts when `mmap`
-denies `PROT_EXEC`. On ARM64 Linux the image aligns the start and padded
+execution (not mounted `noexec`). When the kernel refuses the mapping, the start is refused
+with check 20 and its errno, the image file stays, and for `EPERM` the text names the state
+directory and `noexec`. On ARM64 Linux the image aligns the start and padded
 length of its text section to 64 KiB so it works on both 4 KiB and 64 KiB kernels: this
 adds up to 128 KiB on disk per image (about 64 KiB on average) and up to 64 KiB of
 virtual address space per Place with zero private RSS (untouched trap-padded tail pages
