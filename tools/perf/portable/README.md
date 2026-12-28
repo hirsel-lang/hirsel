@@ -169,6 +169,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | [`length-prefixed-scan`](workloads/length-prefixed-scan/README.md) | Compact length-prefixed byte-buffer scanning over valid 16B/64B and truncated 16B inputs, against C |
 | [`spatial-rtree`](workloads/spatial-rtree/README.md) | Nearest-point and radius searches of `hirsel.ai/spatial_rtree` in two and three dimensions, against nanoflann |
 | [Flex layout](workloads/flex-layout/) | Full layout and root width changes at two nesting depths against Yoga |
+| [`git-line-diff`](workloads/git-line-diff/README.md) | Myers and Histogram line comparison with `hirsel.ai/git` on short, source-like, large and repeat-heavy inputs against a C twin |
 | `flate` | DEFLATE, zlib and gzip decompress and compress against pinned `libdeflate 1.26` and `zlib` on real Git pack objects and standard payload sizes |
 | `join-index` | Out-of-L3 (>170 MiB RSS) hash join (`Map` and 16-lane SWAR/SIMD SwissTable), mutable ordered B-tree index, and multi-level LSM-BTree with tombstones and k-way compaction against canonical native Rust and C peers |
 | [`bigint`](workloads/bigint/README.md) | Integer arithmetic, modular powers and decimal text of `hirsel.ai/bigint` from 64 to 4,096 bits against libtommath |

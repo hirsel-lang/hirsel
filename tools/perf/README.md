@@ -207,6 +207,5 @@ bin/hirsel-perf "$POLICY" mine --render /path/to/scratch/mine \
   --bench-dir /path/to/hirsel-perf-snapshots/live
 ```
 
-`git_line_diff` is excluded from ordinary admission. Forecast-only candidates do
-not count as measured coverage. `parquet_hybrid_pages` remains a page-only row
-under `parquet`.
+Forecast-only candidates do not count as measured coverage. `parquet_hybrid_pages`
+remains a page-only row under `parquet`.
