@@ -846,13 +846,15 @@ fn inspect_place(
 
 /// Who sent a frame: the group the launcher stamped, its own identity, and the
 /// parameters its approved launch gave it. `holder` is `None` for a root.
+/// `slots` are the classes of a root's own release, by parameter slot.
 pub type PlacesCaller: codec + send {
     group: launcher.Group,
     root: String,
     at: operator.PlaceIdentity,
     wire_generation: u64,
     holder: Option[Inline[u8, 41]],
-    bindings: List[launcher.Binding]
+    bindings: List[launcher.Binding],
+    slots: Option[List[(String, u32)]]
 }
 
 fn place_stop_status(stop: PlaceStop) -> u8 {
@@ -883,26 +885,22 @@ fn places_parameter(
     caller: PlacesCaller,
     slot: u64,
 ) -> Result[PlacesId, PlaceStop] {
-    if option.is_none(caller.holder) || caller.wire_generation != caller.at.namespace_generation {
-        let space = pst(store.fetch(tx, t.places.namespaces, caller.wire_generation))?
-            ?=> |_| PlaceDenied
-        if let Some(slots) = view space.parameters {
-            for (param, index) in slots {
-                if int.widen(index) == slot {
-                    let id = PlacesId(
-                        root: clone(caller.root),
-                        generation: caller.at.namespace_generation,
-                        param: clone(param),
-                    )
-                    let row = place_config(tx, t, id)?
-                    if !row.open || (option.is_some(caller.holder) && !app_class(row.line)) {
-                        return Error(PlaceDenied)
-                    }
-                    return Ok(take id)
+    if let Some(slots) = view caller.slots {
+        for (param, index) in slots {
+            if int.widen(index) == slot {
+                let id = PlacesId(
+                    root: clone(caller.root),
+                    generation: caller.at.namespace_generation,
+                    param: clone(param),
+                )
+                let row = place_config(tx, t, id)?
+                if !row.open || (option.is_some(caller.holder) && !app_class(row.line)) {
+                    return Error(PlaceDenied)
                 }
+                return Ok(take id)
             }
-            return Error(PlaceDenied)
         }
+        return Error(PlaceDenied)
     }
     if option.is_some(caller.holder) {
         for b in caller.bindings {
@@ -1010,42 +1008,7 @@ fn places_caller(h: Host, child: launcher.Child) -> Result[PlacesCaller, u8] wai
         return Error(4u8)
     }
     let Some(place) = view row.place else {
-        let reader = store.reader(h.db) ?=> |_| 5u8
-        let found = store.get(reader, store.snapshot(h.db), h.t.places.namespaces, row.generation)
-            ?=> |_| 5u8
-        let Some(space) = found else {
-            return Error(4u8)
-        }
-        if let Some(parameters) = view space.parameters && !list.is_empty(parameters) {
-            let shared = place_look(
-                h,
-                scoped fn(tx: store.Tx, t: Tables) -> Result[Option[(String, u64)], PlaceStop] {
-                    shared_registration(tx, t, name, parameters)
-                },
-            )
-                ?=> |stop| place_stop_status(stop)
-            if let Some((take hub, generation)) = take shared {
-                return Ok(PlacesCaller(
-                    group: clone(child.group),
-                    root: take hub,
-                    at: place_identity(generation, space.birth),
-                    wire_generation: row.generation,
-                    holder: Some(space.birth),
-                    bindings: [],
-                ))
-            }
-        }
-        return Ok(PlacesCaller(
-            group: clone(child.group),
-            root: string.from(name),
-            at: place_identity(row.generation, space.birth),
-            wire_generation: row.generation,
-            holder: None,
-            bindings: match view row.open_binding {
-                Some(b) => clone(b.called),
-                None => list.new(),
-            },
-        ))
+        return root_caller(h, child, row, None)
     }
     let seat = view place.config
     let birth = named_birth(name) ?=> |_| 4u8
@@ -1085,5 +1048,93 @@ fn places_caller(h: Host, child: launcher.Child) -> Result[PlacesCaller, u8] wai
         wire_generation: row.generation,
         holder: Some(birth),
         bindings: take approved,
+        slots: None,
     ))
+}
+
+/// The caller behind a root, by the slots of the release it runs: the serving one's, or
+/// those that `drained` kept.
+fn root_caller(
+    h: Host,
+    child: launcher.Child,
+    row: GroupRow,
+    drained: Option[Draining],
+) -> Result[PlacesCaller, u8] waits {
+    let name = view child.group.name
+    let reader = store.reader(h.db) ?=> |_| 5u8
+    let found = store.get(reader, store.snapshot(h.db), h.t.places.namespaces, row.generation)
+        ?=> |_| 5u8
+    let Some(space) = found else {
+        return Error(4u8)
+    }
+    let slots = match view drained {
+        Some(old) => clone(old.slots),
+        None => clone(space.parameters),
+    }
+    if let Some(parameters) = view slots && !list.is_empty(parameters) {
+        let shared = place_look(
+            h,
+            scoped fn(tx: store.Tx, t: Tables) -> Result[Option[(String, u64)], PlaceStop] {
+                shared_registration(tx, t, name, parameters)
+            },
+        )
+            ?=> |stop| place_stop_status(stop)
+        if let Some((take hub, generation)) = take shared {
+            return Ok(PlacesCaller(
+                group: clone(child.group),
+                root: take hub,
+                at: place_identity(generation, space.birth),
+                wire_generation: row.generation,
+                holder: Some(space.birth),
+                bindings: [],
+                slots: clone(slots),
+            ))
+        }
+    }
+    Ok(PlacesCaller(
+        group: clone(child.group),
+        root: string.from(name),
+        at: place_identity(row.generation, space.birth),
+        wire_generation: row.generation,
+        holder: None,
+        bindings: match view row.open_binding {
+            Some(b) if option.is_none(drained) => clone(b.called),
+            Some(_) | None => list.new(),
+        },
+        slots: take slots,
+    ))
+}
+
+/// The caller that names a Place it means to call. A superseded release of a root still
+/// answers the requests it accepted, so it keeps this until it ends. Its own release's slots
+/// and the class's present policy decide. Every other request needs the release that serves.
+fn confirming_caller(h: Host, child: launcher.Child) -> Result[PlacesCaller, u8] waits {
+    let Serving(gen) = child.role else {
+        return Error(4u8)
+    }
+    let name = view child.group.name
+    if let Some(v) = map.get(h.vol, name) {
+        for old in v.draining {
+            if old.gen != gen {
+                continue
+            }
+            let Some(row) = group_row(h, name) ?=> |_| 5u8 else {
+                return Error(3u8)
+            }
+            if row.incarnation != child.group.incarnation || option.is_some(row.retiring) {
+                return Error(3u8)
+            }
+            if option.is_some(row.place)
+                || option.is_some(row.record)
+                || option.is_some(row.recovery)
+                || list.len(row.moved) != 0u64 {
+                return Error(5u8)
+            }
+            if row.generation == 0u64 {
+                return Error(4u8)
+            }
+            return root_caller(h, child, row, Some(clone(old)))
+        }
+    }
+    places_caller(h, child)
 }

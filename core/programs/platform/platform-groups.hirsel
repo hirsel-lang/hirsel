@@ -1248,6 +1248,51 @@ fn drop_services(
     Ok(())
 }
 
+/// Makes way for a new publication of a birth. One opened for an earlier activation admits
+/// nobody, and a manager that restarted since may not know its ID, so asking to expose the
+/// birth again ends it. Each later ask repeats what an end still waits for. `None` when no
+/// earlier publication is left, or when the open one is current and the manager must end it.
+fn end_replaced_service(
+    mut tx: store.Tx,
+    t: Tables,
+    class: PlacesId,
+    group: GroupRow,
+    birth: String,
+    needs_policy: bool,
+) -> Result[Option[(Bytes, launcher.Request)], Refused] {
+    let key = service_key(class, birth)
+    let Some(mut held) = st(store.fetch(tx, t.place_services, key))? else {
+        return Ok(None)
+    }
+    if held.incarnation != group.incarnation {
+        return Ok(None)
+    }
+    if held.closed {
+        for stop in held.ends {
+            if let Some(take order) = front_end_order(held, stop.operation) {
+                return Ok(Some((plan_bytes(service_status(stop)), take order)))
+            }
+        }
+        return Ok(None)
+    }
+    if held.activation == group.activation {
+        return Ok(None)
+    }
+    let mut operation = held.publication
+    while result.is_ok(ended_status(held, operation)) {
+        operation = int.checked_add(operation, 1u64) ?=> |_| Unknown
+    }
+    let status = service_end(mut held, [], operation, needs_policy)?
+    st(store.put(mut tx, t.place_services, key, held))?
+    let order: launcher.Request = EndFront(
+        group_of(birth, held.incarnation),
+        held.publication,
+        operation,
+        [],
+    )
+    Ok(Some((plan_bytes(status), take order)))
+}
+
 /// The answer, with the service as the change leaves it. The caller saves it.
 fn service_change(
     mut tx: store.Tx,
@@ -1371,14 +1416,15 @@ fn service_asked(
         return Error(PlaceDenied)
     }
     let right = service_right(request.change)
-    place_look(
+    let may_end = place_look(
         h,
-        scoped fn(tx: store.Tx, t: Tables) -> Result[(), PlaceStop] {
+        scoped fn(tx: store.Tx, t: Tables) -> Result[bool, PlaceStop] {
             let row = place_config(tx, t, id)?
             if let Expose(_, Declared(_)) = view request.change {
                 place_permitted(tx, t, id, row, caller.holder, Grant)?
             }
-            place_permitted(tx, t, id, row, caller.holder, right)
+            place_permitted(tx, t, id, row, caller.holder, right)?
+            Ok(result.is_ok(place_permitted(tx, t, id, row, caller.holder, End)))
         },
     )?
     if let Resolve = request.change {
@@ -1387,7 +1433,7 @@ fn service_asked(
         }
         return Ok(endpoint_asked(mut h, c, n, id, request.birth, mut out))
     }
-    Ok(Some(apply_service(mut h, c, id, take request, mut out)))
+    Ok(Some(apply_service(mut h, c, id, take request, may_end, mut out)))
 }
 
 fn apply_service(
@@ -1395,16 +1441,17 @@ fn apply_service(
     source: launcher.Child,
     id: PlacesId,
     take request: places.ServiceRequest,
+    may_end: bool,
     mut out: List[launcher.Request],
 ) -> Bytes waits {
     let made = store.run(
         mut h.db,
         None,
-        (store.copy_env(h.t), store.copy_env(id), clone(source.group), take request),
+        (store.copy_env(h.t), store.copy_env(id), clone(source.group), take request, may_end),
         fn(
             mut tx: store.Tx,
-            e: (Tables, PlacesId, launcher.Group, places.ServiceRequest),
-        ) -> Result[(Bytes, Option[launcher.Request]), Refused] {
+            e: (Tables, PlacesId, launcher.Group, places.ServiceRequest, bool),
+        ) -> Result[(Bytes, Option[launcher.Request], bool), Refused] {
             let issuer = st(store.fetch(tx, e.0.groups, e.1.root))? ?=> |_| Unknown
             let row = st(store.fetch(tx, e.0.place_configs, e.1))? ?=> |_| Unknown
             let group = st(store.fetch(tx, e.0.groups, e.3.birth))? ?=> |_| Unknown
@@ -1424,6 +1471,23 @@ fn apply_service(
             let needs_policy = match view manager.open_binding {
                 Some(binding) => binding.front_policy,
                 None => return Error(Unknown),
+            }
+            if let Expose(surface, admission) = view e.3.change {
+                if e.4
+                    && e.3.publication == 0u64
+                    && service_allowed(row, e.3.birth, surface, admission) {
+                    let ending = end_replaced_service(
+                        mut tx,
+                        e.0,
+                        e.1,
+                        group,
+                        e.3.birth,
+                        needs_policy,
+                    )?
+                    if let Some((take status, take order)) = take ending {
+                        return Ok((take status, Some(take order), true))
+                    }
+                }
             }
             let hub = group_of(e.1.root, issuer.incarnation)
             let (
@@ -1454,11 +1518,11 @@ fn apply_service(
             if let Status(_) | Control | Resolve = e.3.change {} else {
                 st(store.put(mut tx, e.0.place_services, service_key(e.1, e.3.birth), service))?
             }
-            Ok((take result, take order))
+            Ok((take result, take order, false))
         },
     )
     match decided(mut h, take made) {
-        Ok((data, take order)) => {
+        Ok((data, take order, ending)) => {
             if let Error(_) = synced(mut h) {
                 return place_unavailable()
             }
@@ -1543,6 +1607,9 @@ fn apply_service(
                 if refresh {
                     sync_edge_routes(mut h, false, mut out)
                 }
+            }
+            if ending {
+                return place_tag(PLACE_BUSY)
             }
             let mut answer = place_tag(PLACE_OK)
             list.append(mut answer, data)

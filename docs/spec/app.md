@@ -553,6 +553,13 @@ generation, birth)` on the owning manager to check the current binding.
 could not be verified. Only `Bound(origin, publication, activation,
 surface)` identifies a usable site. Check the activation and surface before
 use and resolve again after a restart or cutover.
+A publication belongs to the activation of the birth it was opened for. After an
+upgrade of the birth it admits nobody and `places.endpoint` answers `Unavailable`.
+Call `places.expose` again to reopen the site. If the manager also holds End, this
+ends the old publication, closes its connections and answers `Busy` until that end
+is complete, so repeat the call. Otherwise it answers `Busy` until a holder of End
+has ended the old publication. A publication of the current activation is never
+ended this way.
 For either admission mode the author chooses the Wire permission.
 `Subscribe` grants no calls. `Calls(false)` admits fresh calls and
 `Calls(true)` also permits requests for recovery. Permission alone creates

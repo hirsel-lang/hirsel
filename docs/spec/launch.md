@@ -3988,6 +3988,10 @@ sends nothing. Its first use confirms the claim, so a wrong entry, codec or birt
 there. A `Ref` never moves to the newer birth of a key that was removed and created again:
 it answers `Gone`.
 
+After an upgrade the superseded release still answers the requests it accepted. Until it
+ends it confirms references through its own release's `Places` parameters, under the class's
+present policy. It creates, removes and exposes nothing: those answer `Unavailable`.
+
 `places.call(r, start, take arg, timeout_ms)` sends one bounded request and returns
 `Result[R, places.CallError]`. `start` is `RunningOnly` or `Wake`. The argument and the reply
 each have a 65,536-byte maximum. Zero timeout returns `Deadline`, and longer timeouts are
