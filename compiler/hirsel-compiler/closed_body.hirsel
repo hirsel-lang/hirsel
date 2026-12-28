@@ -150,6 +150,7 @@ type Writer {
     split_output: u32,
     // The caller's scoped place around the result that this body lends.
     wrapped_output: u32,
+    view_expr: u32,
     yields: List[Yield],
     yield_kept: Map[u64, List[u32]],
     yield_guards: Map[u64, List[u32]],
@@ -892,6 +893,7 @@ fn writer(base: u32, row_base: u32, shared: Arc[BodyRows]) -> Writer {
         beyond: map.new(),
         split_output: check.NONE,
         wrapped_output: check.NONE,
+        view_expr: check.NONE,
         yields: ir.empty_list(),
         yield_kept: map.new(),
         yield_guards: map.new(),
@@ -1338,7 +1340,11 @@ fn lower_body(
                 },
                 WrappedView => {
                     w.wrapped_output = wrap
-                    field_place(c, ids, mut w, wrap, 0, 0, sig.result)?
+                    if held_by_address(ids, vr.row, 0, 0) {
+                        check.NONE
+                    } else {
+                        field_place(c, ids, mut w, wrap, 0, 0, sig.result)?
+                    }
                 },
                 DirectLent | MovedScoped | OwnedAnchor => wrap,
             }
@@ -1692,8 +1698,10 @@ fn emit_call_inner(
     if let Some(layout) = destination {
         if let Some(vr) = view_result_for_member(ids, signature) {
             let around = w.wrapped_output
+            let by_addr = vr.delivery == WrappedView && held_by_address(ids, vr.row, 0, 0)
             forwards = vr.delivery == WrappedView
                 && around != check.NONE
+                && output != check.NONE
                 && output == w.output
                 && row_for(w.core.address_rows, around) == Some(vr.row)
             if forwards {
@@ -1701,7 +1709,12 @@ fn emit_call_inner(
             } else if vr.delivery == WrappedView
                 || vr.delivery == SplitResult
                 || result == check.NONE {
-                result = declared_slot(mut w, vr.row, layout.size)
+                let size = if by_addr {
+                    8u64
+                } else {
+                    layout.size
+                }
+                result = declared_slot(mut w, vr.row, size)
             }
             match vr.delivery {
                 DirectLent | WrappedView => ir.map_insert(mut w.homes, result, false),
@@ -1890,7 +1903,11 @@ fn whole_operand(
     let t = c.types[i]
     if let Some(layout) = declared(c, ids, t) {
         if c.kind[i] == check.LOCAL && c.local_binding[int.widen(c.target[i])] != check.Immutable {
-            return local(w, c.target[i])
+            let home = local(w, c.target[i])?
+            if option.is_some(ir.map_get(ids.address_locals, c.target[i])) {
+                return field_place(c, ids, mut w, home, 0, 0, t)
+            }
+            return Ok(home)
         }
         let v = whole_expression(m, c, ids, mut w, x, check.NONE)?
         return Ok(declared_place(mut w, 1, v, layout.row))
@@ -1939,6 +1956,10 @@ fn local_value(
     }
     if c.local_binding[int.widen(key)] != check.Immutable && !empty_type(t) {
         if let Some(layout) = declared(c, ids, t) {
+            if option.is_some(ir.map_get(ids.address_locals, key)) {
+                let at = field_place(c, ids, mut w, home, 0, 0, t)?
+                return Ok(address_of(mut w, at, layout.row))
+            }
             let ptr = address_of(mut w, home, layout.row)
             if key == w.returned_local && output == w.output {
                 return Ok(snapshot(mut w, layout, ptr))
@@ -2856,7 +2877,15 @@ fn expression_value(
         Ascribe(value: v, ..) if gives_payload(c, w, v, t) => {
             payload_to(m, c, ids, mut w, v, t, output)
         }
-        Ascribe(value: v, ..) => callable_as(m, c, ids, mut w, v, t, output),
+        Ascribe(value: v, ..) => {
+            let saved = w.view_expr
+            if saved == x.index {
+                w.view_expr = v.index
+            }
+            let r = callable_as(m, c, ids, mut w, v, t, output)
+            w.view_expr = saved
+            r
+        },
         Moved(operand: v, mode: mode, ..) if mode == source.syntax.TAKE => {
             if owned_callable(c, t) && c.kind[int.widen(v.index)] == check.LOCAL {
                 return move_callable(m, c, ids, mut w, v, output)
@@ -2875,7 +2904,10 @@ fn expression_value(
             if gives_payload(c, w, v, t) {
                 return payload_to(m, c, ids, mut w, v, t, output)
             }
+            let saved = w.view_expr
+            w.view_expr = v.index
             let value = expression_to(m, c, ids, mut w, v, output)?
+            w.view_expr = saved
             Ok(lent_place(c, ids, mut w, value, t, output))
         },
         Moved(operand: v, mode: mode, ..) if mode == source.syntax.COPY => {

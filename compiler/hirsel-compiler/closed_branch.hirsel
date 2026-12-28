@@ -29,6 +29,8 @@ fn join(
         if parts != check.NONE {
             let at = declared_slot(mut w, parts, layout.size)
             SplitErrorJoin(parts: at, output: output, row: layout.row, site: x.index)
+        } else if output == check.NONE && view_join(m, c, w, x, t) {
+            ScalarJoin(result: pointer(mut w, layout.row))
         } else {
             let result = if output != check.NONE {
                 output
@@ -55,6 +57,32 @@ fn join(
         VoidJoin
     }
     Ok(Join(block: None, kind: kind))
+}
+
+fn view_join(
+    m: source.syntax.Module,
+    c: check.Checked,
+    w: Writer,
+    x: source.syntax.ExprId,
+    t: u32,
+) -> bool {
+    if !w.normal || !holds_address_type(m, c, t) || w.view_expr != x.index {
+        return false
+    }
+    if c.kind[int.widen(x.index)] == check.UNWRAP_OR {
+        let Call(args: args, ..) = source.syntax.expr(m, x) else {
+            return false
+        }
+        let first = check.arg(m, args, 0).value
+        if let types.OptionViewOf(
+            tuple_views: false,
+            ..,
+        ) = c.tys[int.widen(c.types[int.widen(first.index)])] {
+            return true
+        }
+        return false
+    }
+    true
 }
 
 // Whether the join `x` into `result` gives only what other values own.
@@ -298,6 +326,58 @@ fn pattern_fields(
 
 // Selection visits nested product fields even when their children only
 // bind names. Binding makes its own projections after proving the tag.
+fn immutable_root(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    x: source.syntax.ExprId,
+    depth: u32,
+) -> bool {
+    if depth >= 32 {
+        return false
+    }
+    if let Moved(mode: md, operand: o, ..) = source.syntax.expr(m, x) {
+        return md == source.syntax.VIEW && immutable_root(m, c, ids, o, depth + 1)
+    }
+    if let Ascribe(value: v, ..) = source.syntax.expr(m, x) {
+        return immutable_root(m, c, ids, v, depth + 1)
+    }
+    if let Field(base: b, ..) | Index(base: b, ..) = source.syntax.expr(m, x) {
+        return immutable_root(m, c, ids, b, depth + 1)
+    }
+    let at: u64 = int.widen(x.index)
+    if c.kind[at] != check.LOCAL {
+        return false
+    }
+    let r = c.target[at]
+    if c.local_binding[int.widen(r)] == check.Mutable || ir.map_contains(ids.moved_locals, r) {
+        return false
+    }
+    if c.local_view[int.widen(r)] || ir.map_contains(ids.lent_locals, r) {
+        if let Some(src) = ir.map_get(ids.named, r) {
+            return immutable_root(m, c, ids, src, depth + 1)
+        }
+        if let Some(src) = ir.map_get(ids.matched, r) {
+            return immutable_root(m, c, ids, src, depth + 1)
+        }
+    }
+    true
+}
+
+fn pattern_view_place(m: source.syntax.Module, c: check.Checked, ids: Indices, local: u32) -> bool {
+    if !option.unwrap_or(ir.map_get(ids.lent_locals, local), false) {
+        return false
+    }
+    let subj = match ir.map_get(ids.matched, local) {
+        Some(x) => x,
+        None => match ir.map_get(ids.named, local) {
+            Some(x) => x,
+            None => return false,
+        },
+    }
+    immutable_root(m, c, ids, subj, 0)
+}
+
 fn walk_fields(
     m: source.syntax.Module,
     c: check.Checked,
@@ -475,7 +555,11 @@ fn walk_fields(
                 && !(
                     w.normal
                         && option.is_none(tuple_parts)
-                        && views_by_address(m, c, c.pat_ty[index], arm, c.pat_field[k], ty)
+                        && (
+                            views_by_address(m, c, c.pat_ty[index], arm, c.pat_field[k], ty)
+                                || holds_address_type(m, c, ty)
+                                    && pattern_view_place(m, c, ids, c.pat_target[at])
+                        )
                 )
                 && (!w.normal || types.plain(m, c.tys, c.field_ty, ty)) {
                 snapshot(mut w, layout, v)
@@ -1606,7 +1690,12 @@ fn match_value(
             end_subject(mut w, outside, kept)?
         }
         let dest = leg_output(j)
+        let saved_view = w.view_expr
+        if let ScalarJoin(..) = j.kind {
+            w.view_expr = a.body.index
+        }
         let v = joined_value(m, c, ids, mut w, a.body, c.types[int.widen(x.index)], dest)?
+        w.view_expr = saved_view
         parts_unread(m, c, ids, w, a, mark)?
         let (held, row) = leaving(m, c, ids, mut w, a.body, v, mark)
         release_leaving(mut w, mark, held, row)

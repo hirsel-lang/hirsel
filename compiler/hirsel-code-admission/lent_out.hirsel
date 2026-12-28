@@ -728,6 +728,64 @@ fn names_pointers(inst: Instruction, b: LocalBody) -> bool {
     }
 }
 
+fn env_writes_place(raw: Bytes, m: Module, param: ParamSpec) -> Result[bool, AdmissionError] {
+    let ParamPointer(id, PointerView) = param else {
+        return Ok(false)
+    }
+    let pt = view m.tables.pointees[int.widen(id)]
+    if raw[pt.wire.start] != 0 || raw[pt.place_at] != 1 {
+        return Ok(false)
+    }
+    let mut at = pt.place_at + 1
+    let row = view m.tables.types[int.widen(index(raw, mut at)?)]
+    for field in fields_of(m.tables, row) {
+        if raw[field.start] == 31 {
+            return Ok(true)
+        }
+    }
+    Ok(false)
+}
+
+fn pointer_keeps_loan(
+    raw: Bytes,
+    m: Module,
+    id: u32,
+    loan: PointerLoan,
+    mut owned: Bytes,
+    mut d: Debit,
+) -> Result[bool, AdmissionError] {
+    let pt = view m.tables.pointees[int.widen(id)]
+    let start = pt.wire.start
+    if loan == PointerMut {
+        if raw[start] == 0 {
+            let at = pt.place_at
+            return Ok(
+                raw[at] == 0 && raw[at + 1] == 1
+                    || raw[at] == 1 && borrows(raw, m, at, mut owned, mut d)?,
+            )
+        }
+        if raw[start] == 1 || raw[start] == 3 {
+            return borrows(raw, m, start + 1, mut owned, mut d)
+        }
+        return Ok(false)
+    }
+    if loan != PointerView || raw[start] != 0 || raw[pt.place_at] != 1 {
+        return Ok(false)
+    }
+    let mut at = pt.place_at + 1
+    let row = view m.tables.types[int.widen(index(raw, mut at)?)]
+    for field in fields_of(m.tables, row) {
+        if raw[field.start] == 31 {
+            let mut sub = field.start + 1
+            let sub_id = index(raw, mut sub)?
+            if pointer_keeps_loan(raw, m, sub_id, PointerMut, mut owned, mut d)? {
+                return Ok(true)
+            }
+        }
+    }
+    Ok(false)
+}
+
 fn lent_out(
     raw: Bytes,
     m: Module,
@@ -741,7 +799,7 @@ fn lent_out(
     let mut can_keep = option.is_some(result)
     if !can_keep {
         for param in sig.params {
-            if writes_loan(param) {
+            if writes_loan(param) || env_writes_place(raw, m, param)? {
                 can_keep = true
                 break
             }
@@ -760,21 +818,29 @@ fn lent_out(
         0u64
     }
     // The places that the caller keeps and that can hold a loan.
-    let mut kept: List[u64] = list.new()
+    let mut kept: List[(u64, bool)] = list.new()
     if let Some(result) = result {
         for field in fields_of(m.tables, m.tables.types[int.widen(result)]) {
             if list.is_empty(kept) && borrows(raw, m, field.start, mut owned, mut d)? {
-                list.push(mut kept, 0)
+                list.push(mut kept, (0, false))
             }
         }
     }
     for k in 0u64 .. list.len(sig.params) {
-        if let ParamPlace(at, _) = view sig.params[k] {
-            let pointer = raw[at] == 0 && raw[at + 1] == 1
-            if writes_loan(sig.params[k])
-                && (pointer || raw[at] == 1 && borrows(raw, m, at, mut owned, mut d)?) {
-                list.push(mut kept, dest + k)
-            }
+        match sig.params[k] {
+            ParamPlace(at, _) => {
+                let pointer = raw[at] == 0 && raw[at + 1] == 1
+                if writes_loan(sig.params[k])
+                    && (pointer || raw[at] == 1 && borrows(raw, m, at, mut owned, mut d)?) {
+                    list.push(mut kept, (dest + k, false))
+                }
+            },
+            ParamPointer(id, loan) => {
+                if pointer_keeps_loan(raw, m, id, loan, mut owned, mut d)? {
+                    list.push(mut kept, (dest + k, loan == PointerView))
+                }
+            },
+            ParamValue(..) | ParamOwn(..) => {},
         }
     }
     if list.is_empty(kept) {
@@ -869,10 +935,13 @@ fn lent_out(
             }
         }
     }
-    for k in kept {
+    for (k, local_only) in kept {
         let named = said_nodes(sig, slots, dest, k)
         for at in set_nodes(reached_nodes(mut w, [slots * 2 + k])?) {
-            if at >= slots && at < slots * 2 || at >= made || list.contains(named, at) {
+            if at >= slots && at < slots * 2
+                || at >= made
+                || local_only && at >= slots
+                || list.contains(named, at) {
                 continue
             }
             let to = if dest == 1 && k == 0 {
