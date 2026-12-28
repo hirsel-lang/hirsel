@@ -468,7 +468,10 @@ def _held_windows_session(kit: Path) -> Shells:
     if not path.exists():
         return {}
     data = _read_regular_nofollow(path, max_bytes=16 << 20)
-    if json.loads(_read_regular_nofollow(kit / "record.json")).get("windows_session_digest") != sha256_bytes(data):
+    record = kit / "record.json"
+    # A seed has no record. Its archive was checked whole against the pin in seed.py.
+    if (record.exists()
+            and json.loads(_read_regular_nofollow(record)).get("windows_session_digest") != sha256_bytes(data)):
         raise Refused(f"{kit} Windows session digest mismatch")
     return {"windows_session": data}
 
