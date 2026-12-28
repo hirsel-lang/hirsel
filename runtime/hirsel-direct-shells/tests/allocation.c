@@ -1787,6 +1787,18 @@ static void verify_one_block_lists(void) {
     assert(slabs_holding(ends, 2) == 1);
     free_list(ctx, ends[0]);
     free_list(ctx, ends[1]);
+    // Nor does a closed limit leave its own record, which is as large as these blocks.
+    ends[0] = hirsel_core_alloc(ctx, NULL, 88, 8, 88, false, 0).pointer;
+    for (int i = 0; i < 2 * MOST_SLOTS; ++i) {
+        assert(hirsel_core_limit_enter(ctx, 88).pointer);
+        assert_room(ctx, 88);
+        hirsel_core_limit_exit(ctx);
+    }
+    ends[1] = hirsel_core_alloc(ctx, NULL, 88, 8, 88, false, 0).pointer;
+    assert(ends[0] && ends[1] && slabs_holding(ends, 2) == 1);
+    hirsel_core_free_value(ctx, ends[0], 88);
+    hirsel_core_free_value(ctx, ends[1], 88);
+    assert_room(ctx, ROOT);
     no_memory = true;
     raised.count = 0;
     assert(CALL(ctx, task_list_one_block, 8, 4, 8, 8).status == 255 && raised.count == 1);
