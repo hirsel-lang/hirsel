@@ -59,8 +59,25 @@ type CallRelay: send {
     notice: Sender[CallNote],
     notices: Receiver[CallNote],
     quiesced: Receiver[()],
-    snapshot: Option[Receiver[store.Snapshot]],
-    captured: Option[store.Snapshot],
+    history: Option[Box[CallHistory]],
+}
+
+// What a dev session's call keeps for its Place's history. An installed host never makes one.
+type CallHistory: send {
+    started_ns: u64,
+    version_to: Sender[u64],
+    version: Receiver[u64],
+}
+
+fn call_history(called: CallSource, recording: bool, now: u64) -> Option[Box[CallHistory]] {
+    if !recording {
+        return None
+    }
+    let FromPlace(..) = called else {
+        return None
+    }
+    let (to, from): (Sender[u64], Receiver[u64]) = channel.new(1u64)
+    Some(box.new(CallHistory(started_ns: now, version_to: take to, version: take from)))
 }
 
 // Waits for the control writer like every other reply. `false` means the stream is gone.
@@ -413,36 +430,7 @@ fn admit_call(
     take arg: Bytes,
     writer: Sender[ControlWrite],
     allowance: Option[u64],
-) -> bool waits {
-    admit_call_with(
-        mut intake,
-        clock,
-        tasks,
-        head,
-        answer,
-        take called,
-        id,
-        end,
-        take arg,
-        writer,
-        allowance,
-        None,
-    )
-}
-
-fn admit_call_with(
-    mut intake: CallIntake,
-    clock: Clock,
-    tasks: Tasks,
-    head: Sender[HeadInput],
-    answer: Sender[HostOut],
-    take called: CallSource,
-    id: CallId,
-    end: Option[u64],
-    take arg: Bytes,
-    writer: Sender[ControlWrite],
-    allowance: Option[u64],
-    recording: Option[Latest[bool]],
+    recording: bool,
 ) -> bool waits {
     let Some(transferred) = end else {
         return refuse_call(answer, id, Unavailable)
@@ -460,36 +448,14 @@ fn admit_call_with(
         return refuse_call(answer, id, Busy)
     }
     let cancelled = latest.new(arc.new(false))
-    let capture: bool = match view recording {
-        Some(flag) => latest.read(flag),
-        None => false,
-    }
-    let (
-        snapshot_to,
-        snapshot_from,
-    ): (Option[Sender[store.Snapshot]], Option[Receiver[store.Snapshot]]) = if capture {
-        let (to, from): (Sender[store.Snapshot], Receiver[store.Snapshot]) = channel.new(1u64)
-        (Some(take to), Some(take from))
-    } else {
-        (None, None)
-    }
+    let history = call_history(called, recording, now)
     let (to, inbox): (Sender[CallNote], Receiver[CallNote]) = channel.new(2u64)
     let (active_mark, quiesced): (Sender[()], Receiver[()]) = channel.new(1u64)
     let ctl = CallControl(
         source: arc.new(take called),
         head: channel.sender(head),
         clock: clock,
-        started_ns: now,
         end_ns: cutoff,
-        recording: if capture {
-            match view recording {
-                Some(flag) => Some(latest.handle(flag)),
-                None => None,
-            }
-        } else {
-            None
-        },
-        snapshot: take snapshot_to,
         cancelled: latest.handle(cancelled),
         entered: latest.new(arc.new(false)),
         outstanding: take active_mark,
@@ -503,8 +469,7 @@ fn admit_call_with(
         notice: channel.sender(to),
         notices: take inbox,
         quiesced: take quiesced,
-        snapshot: take snapshot_from,
-        captured: None,
+        history: take history,
     )
     let entered = enter_desk(
         mut intake,
@@ -586,7 +551,7 @@ fn await_call_body(relay: CallRelay, take job: EntryJob) -> Result[Bytes, places
 }
 
 fn run_call_relay(
-    mut relay: CallRelay,
+    relay: CallRelay,
     take held: Receiver[()],
 ) -> Result[Bytes, places.CallError] waits {
     let c = view relay.control
@@ -606,18 +571,15 @@ fn run_call_relay(
             control: copy_call_control(c),
             arg: clone(relay.arg),
             answer: take answer,
+            version: match view relay.history {
+                Some(kept) => Some(channel.sender(kept.version_to)),
+                None => None,
+            },
         ))),
     )
         ?=> |_| Busy
     let job = channel.receive_until(inbox, At(c.clock, c.end_ns)) ?=> |_| Deadline
-    let job = job?
-    if let Some(from) = replace(mut relay.snapshot, None) {
-        relay.captured = match channel.receive(from) {
-            Ok(take at) => Some(take at),
-            Error(_) => None,
-        }
-    }
-    let completed = await_call_body(relay, take job)
+    let completed = await_call_body(relay, job?)
     let began: bool = latest.read(c.entered)
     if began || result.is_ok(completed) {
         let _ = confirm_place_call(c, false) ?=> |_| InDoubt
@@ -625,25 +587,56 @@ fn run_call_relay(
     take completed
 }
 
+// A call the Head never prepared saw no Store version and leaves no record.
+fn record_call(
+    head: Sender[HeadInput],
+    clock: Clock,
+    source: CallSource,
+    kept: CallHistory,
+    take args: Bytes,
+    result: Result[Bytes, places.CallError],
+) {
+    let FromPlace(_, caller, entry) = source else {
+        return
+    }
+    let Ok(version) = channel.try_receive(kept.version) else {
+        return
+    }
+    let (returned, outcome, body) = match result {
+        Ok(body) => (true, "returned", clone(body)),
+        Error(why) => (false, call_error_name(why), list.new()),
+    }
+    let record = DevCallRecord(
+        entry: clone(entry),
+        caller: clone(caller),
+        head: version,
+        returned,
+        outcome,
+        duration_ms: (host.mono_ns(clock) - kept.started_ns) / 1000000u64,
+        args: take args,
+        result: take body,
+    )
+    // try_send-drop-ok: a full inbox loses only this history row, never the call's reply.
+    let _ = channel.try_send(head, DevCall(box.new(take record)))
+}
+
 fn serve_call_relay(take relay: CallRelay) -> () waits {
     let (holding, held): (Sender[()], Receiver[()]) = channel.new(1u64)
-    let result = run_call_relay(mut relay, take held)
+    let result = run_call_relay(relay, take held)
     let CallRelay(
         control: take control,
         arg: take arg,
         answer: take out,
         id,
         quiesced: take ended,
-        captured: take snapshot,
+        history: take history,
         ..,
     ) = take relay
     let CallControl(
         source: take source,
         head: take wake,
         clock,
-        started_ns,
         end_ns: cutoff,
-        recording: take recording,
         cancelled: take cancelled,
         entered: take entered,
         outstanding: take mark,
@@ -655,9 +648,8 @@ fn serve_call_relay(take relay: CallRelay) -> () waits {
     let _ = channel.receive(ended)
     let stopped: bool = latest.read(cancelled)
     let began: bool = latest.read(entered)
-    let (returned, outcome, recorded) = match view result {
-        Ok(body) => (true, "returned", clone(body)),
-        Error(why) => (false, call_error_name(why), list.new()),
+    if let Some(take kept) = history {
+        record_call(wake, clock, source, box.unbox(take kept), take arg, result)
     }
     let reply: Bytes = if (stopped || host.mono_ns(clock) >= cutoff) && began {
         place_tag_reply(call_error_byte(InDoubt))
@@ -670,26 +662,6 @@ fn serve_call_relay(take relay: CallRelay) -> () waits {
                 take payload
             },
             Error(take why) => place_tag_reply(call_error_byte(why)),
-        }
-    }
-    let source = match view source {
-        FromPlace(_, birth, name) => Some((clone(name), clone(birth))),
-        FromFront(..) => None,
-    }
-    if let (Some(flag), Some(take at), Some((entry, caller))) = (recording, snapshot, source) {
-        if latest.read(flag) {
-            let record = DevCallRecord(
-                entry: take entry,
-                caller: take caller,
-                head: store.version(at),
-                returned,
-                outcome,
-                duration_ms: (host.mono_ns(clock) - started_ns) / 1000000u64,
-                args: take arg,
-                result: take recorded,
-                at: Some(take at),
-            )
-            let _ = channel.try_send(wake, DevCall(box.new(take record)))
         }
     }
     write_call_terminal(out, id, take reply, clock, cutoff, take cancelled, began)
