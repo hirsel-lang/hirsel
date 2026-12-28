@@ -753,10 +753,10 @@ generation and the target's current owner, release and exact offer on each use,
 including request recovery. Removing the selection or ending the session
 withdraws consent. Replacing, retiring or transferring either installation,
 replacing the caller or target birth, or cutting over either activation
-also stops reuse. The host cancels pending calls, except those a retiring or
-updating target already accepted: its serving release still answers them until
-it stops. Transferring the target to another owner cancels those too. A
-replacement needs new consent and cannot recover the old request.
+also stops reuse. A retiring or updating target still answers calls it accepted
+until it stops. Calls waiting at takeover can finish as described below.
+Transferring the target to another owner cancels those too. A replacement
+needs new consent for subsequent calls and cannot recover the old request.
 An update that leaves the target member's release unchanged keeps its consent.
 
 For a recovered transaction, keep the same `--request-id` (32 hex digits)
@@ -795,9 +795,17 @@ host can tell its repeat from a new call.
 A request that the host issued before it used these identities is refused when it is
 sent again on that host, because it may have been applied. Read the App's data first.
 
-During an update the serving release answers calls until takeover, including
-calls it accepted before. The host reports “This call was not applied” in two
-cases. In both it releases the operation and request together first.
+During an update the serving release answers calls until takeover. At the
+switch, the host holds an undispatched call to an installed member when
+both releases offer the same permission to the same caller. This includes
+a write whose only dispatch the Runner stopped before submission. The
+call keeps its request ID and deadline in the same bounded queue used for
+idle Apps. The host checks consent and the serving offer again before
+delivery. If the switch starts over, the old run can answer. A write that
+may already have run never follows its replacement.
+
+When a call cannot wait, the host reports “This call was not applied” in
+two cases. In both it releases the operation and request together first.
 
 - The App is changing versions, or it cannot run now, and no run of it took this
   request.
