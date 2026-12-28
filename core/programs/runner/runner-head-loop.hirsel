@@ -2003,71 +2003,67 @@ fn turn_origin(
     batch_work: Option[SessionWork],
     call: CrossCall,
 ) -> Origin {
-    let mut cached_queue: Option[(u64, StreamId, store.QueueOwner)] = None
-    turn_origin_cached(ports, row_id, batch_work, call, mut cached_queue)
+    let mut queue: Option[(u64, StreamId, store.QueueOwner)] = None
+    bind_turn_queue(ports, row_id, call, mut queue)
+    turn_call_origin(row_id, batch_work, call, queue, prof.word(NO_REQUEST))
 }
 
-fn turn_origin_cached(
+fn bind_turn_queue(
     ports: HeadPorts,
     row_id: u64,
-    batch_work: Option[SessionWork],
     call: CrossCall,
-    mut cached_queue: Option[(u64, StreamId, store.QueueOwner)],
-) -> Origin {
-    let CrossCall(position, recovered, ordered, ..) = call
-    match ordered {
+    mut queue: Option[(u64, StreamId, store.QueueOwner)],
+) {
+    let Some(ordered) = view call.ordered else {
+        return
+    }
+    let queue_id = ordered.queue_id
+    if let Some((prior, _, _)) = view queue && prior == queue_id {
+        return
+    }
+    queue = match map.get(ports.cross_queues, queue_id) {
         Some(
-            CrossOrderedMeta(queue_id, send_id, reply_max, refusal),
-        ) => Ordered(QueueRecipient(
-            request: prof.word(NO_REQUEST),
-            refusal,
-            route: {
-                let meta = CrossQueueDeliveryMeta(row_id, send_id, queue_id, position)
-                let reuse = match view cached_queue {
-                    Some((prior_id, _, _)) => prior_id == queue_id,
-                    None => false,
-                }
-                if !reuse {
-                    cached_queue = match map.get(ports.cross_queues, queue_id) {
-                        Some(
-                            binding,
-                        ) if binding.row == row_id
-                            && latest.read(binding.live)
-                                .active => Some((
-                            queue_id,
-                            binding.stream,
-                            keep_queue_owner(binding.owner),
-                        )),
-                        Some(_) | None => None,
-                    }
-                }
-                let owner = match view cached_queue {
-                    Some((_, stream, held)) => match recovered {
-                        Some((id, _)) if id != stream => None,
-                        Some(_) | None => Some(clone(held)),
-                    },
-                    None => None,
-                }
-                CrossQueueRoute(take meta, take owner)
-            },
-            local: match view recovered {
-                Some(_) => false,
-                None => true,
-            },
-            decision: AwaitQueueDecision,
-            session: match view batch_work {
-                Some(work) => Some(copy_session_work(work)),
-                None => None,
-            },
-            digest: match recovered {
-                Some((_, digest)) => Some(digest),
-                None => None,
-            },
-            position,
-            reply_max,
+            binding,
+        ) if binding.row == row_id
+            && latest.read(binding.live)
+                .active => Some((queue_id, binding.stream, keep_queue_owner(binding.owner))),
+        Some(_) | None => None,
+    }
+}
+
+fn turn_queue_owner(
+    queue: Option[(u64, StreamId, store.QueueOwner)],
+    call: CrossCall,
+) -> Option[View[store.QueueOwner]] in queue noalloc {
+    match view queue {
+        Some((_, stream, held)) => match view call.recovered {
+            Some((id, _)) if id != stream => None,
+            Some(_) | None => Some(view held),
+        },
+        None => None,
+    }
+}
+
+fn turn_call_origin(
+    row_id: u64,
+    work: Option[SessionWork],
+    call: CrossCall,
+    queue: Option[(u64, StreamId, store.QueueOwner)],
+    request: prof.Word,
+) -> Origin {
+    match view call.ordered {
+        Some(
+            ordered,
+        ) => turn_route_origin(TurnRoute(
+            row_id,
+            call: view call,
+            ordered: view ordered,
+            owner: turn_queue_owner(queue, call),
+            work: view work,
+            request,
         )),
-        None => match view batch_work {
-            Some(work) => Hooked(box.new((None, copy_session_work(work)))),
+        None => match view work {
+            Some(held) => Hooked(box.new((None, copy_session_work(held)))),
             None => Wire(None),
         },
     }
@@ -2135,7 +2131,6 @@ fn retain_turn_item(
 fn turn_profile_start(
     call: CrossCall,
     mut arrived: prof.Word,
-    mut origin: Origin,
     mut db: store.Db,
 ) -> prof.Word noalloc {
     let id = match call.recovered {
@@ -2146,9 +2141,6 @@ fn turn_profile_start(
             arrived = prof.word(next)
             next | (1u64 << 63)
         },
-    }
-    if let Ordered(mut route) = origin {
-        route.request = prof.word(id)
     }
     prof.mark(
         prof.STAGE_REQUEST,
@@ -2171,48 +2163,60 @@ fn turn_profile_start(
     begin_head_run_id(mut db, id)
 }
 
+// What every call of one run shares while its turn holds it.
+scoped type TurnRun {
+    row_id: u64,
+    caller: View[Caller],
+    key: View[Bytes],
+    entry: TurnEntry,
+    clock: Clock,
+    timeline: bool,
+    owner: u64,
+    seen: bool,
+    stream: Option[(StreamId, Bytes)],
+}
+
 fn consume_turn_call[G: send, H: shareable + inert + send](
     mut hd: Head[G, H],
     mut state: HeadLoop,
     mut queued: List[QueueDelivery],
     mut cached: TurnOwner,
     mut dest: TurnDestination,
+    mut run: TurnRun,
     call: CrossCall,
-    caller: Caller,
-    key: Bytes,
     arg: Bytes,
-    entry: TurnEntry,
-    take accepted: Origin,
     arrival: prof.Word,
-    clock: Clock,
-    timeline: bool,
-    mut last_stream: Option[(StreamId, Bytes)],
-    mut run_owner: u64,
 ) -> Result[bool, store.Error] waits {
-    let mut origin = take accepted
+    bind_turn_queue(hd.ports, run.row_id, call, mut cached.queue)
     let hold = writes_delayed(state)
     let delayed = state.closed || hold || (hd.r.event_width != 0u64 && held_events(hd.held) != 0u64)
     let owned = delayed
-        || timeline
+        || run.timeline
         || match view call.recovered {
             Some(_) => match view call.ordered {
                 Some(_) => false,
                 None => true,
             },
-            None => entry.writer,
+            None => run.entry.writer,
         }
     if owned {
-        let item = retain_turn_item(mut dest, caller, key, arg, call, take origin, arrival, clock)
-        let start = if timeline {
+        let origin = turn_call_origin(run.row_id, dest.work, call, cached.queue, arrival)
+        let item = retain_turn_item(
+            mut dest,
+            run.caller,
+            run.key,
+            arg,
+            call,
+            take origin,
+            arrival,
+            run.clock,
+        )
+        let start = if run.timeline {
             history_start(mut hd, mut dest.to, item)
         } else {
             None
         }
-        let mut current = Some(entry)
-        let sink = match view hd.tel.t {
-            Some(_) => true,
-            None => false,
-        }
+        let mut current = Some(run.entry)
         let result = run_cached_turn_item(
             mut hd,
             mut queued,
@@ -2220,7 +2224,7 @@ fn consume_turn_call[G: send, H: shareable + inert + send](
             dest.to,
             state.closed,
             hold,
-            sink,
+            option.is_some(hd.tel.t),
             mut cached,
             mut current,
         )
@@ -2230,7 +2234,11 @@ fn consume_turn_call[G: send, H: shareable + inert + send](
         return take result
     }
     if let Some(_) = view call.recovered {
-        see_anonymous(mut hd.anonymous, caller, dest.live)
+        // The run fixes the caller and its connection, and `active` never returns.
+        if !run.seen {
+            see_anonymous(mut hd.anonymous, run.caller, dest.live)
+            run.seen = true
+        }
         if !list.is_empty(hd.waiting) {
             refresh_waiting(mut hd.waiting, true)
         }
@@ -2241,8 +2249,8 @@ fn consume_turn_call[G: send, H: shareable + inert + send](
         }
         return Ok(true)
     }
-    let owner = if run_owner != 0u64 {
-        run_owner
+    let owner = if run.owner != 0u64 {
+        run.owner
     } else {
         let had_seed = match view dest.seed {
             Some(_) => true,
@@ -2260,77 +2268,104 @@ fn consume_turn_call[G: send, H: shareable + inert + send](
             }
             return Ok(true)
         }
-        run_owner = minted
+        run.owner = minted
         minted
     }
     if cached.number != owner {
         note_port(mut hd.ports, owner, dest.to, dest.live)
         cached.number = owner
     }
-    stamp_waker(mut origin, owner)
-    if let Some((stream_id, digest)) = call.recovered {
-        let reuse = match view last_stream {
-            Some((prior, _)) => prior == stream_id,
-            None => false,
-        }
-        if !reuse {
-            last_stream = Some((stream_id, wire_stream(caller, stream_id)))
-        }
-        let Some((_, stream)) = view last_stream else {
-            fail("runner: missing bound stream")
-        }
-        let sink = match view hd.tel.t {
-            Some(_) => true,
-            None => false,
-        }
-        let input = OrderedTurn(
-            flight: flight_dispatched(Some(call.dispatch_ns)),
-            caller: view caller,
-            stream: view stream,
-            stream_id,
-            p: call.position,
-            key: view key,
-            ordinal: call.ordinal,
-            arg: view arg,
-            digest,
-            deadline: call.deadline,
-            origin: take origin,
-            live: view dest.live,
-            identity: view dest.identity,
-            activation: call.activation,
-        )
-        begin_ordered_in_turn(
-            mut hd,
-            mut queued,
-            take input,
-            owner,
-            sink,
-            dest.authority,
-            mut cached.now_ns,
-            entry,
-        )?
-    } else {
-        let input = LocalTurnCall(
+    let Some((stream_id, digest)) = call.recovered else {
+        let send = LocalTurnCall(
             dispatch_ns: call.dispatch_ns,
             id: call.position,
             request: arrival,
-            clock,
+            clock: run.clock,
             deadline: call.deadline,
-            origin: take origin,
-            caller: view caller,
+            caller: run.caller,
             arg: view arg,
             activation: call.activation,
         )
-        execute_local_in_turn(
-            mut hd,
-            mut queued,
-            take input,
-            owner,
-            entry,
-            mut cached.now_ns,
-            dest.authority,
-        )?
+        if let Some(ordered) = view call.ordered {
+            execute_cross_in_turn(
+                mut hd,
+                mut queued,
+                send,
+                TurnRoute(
+                    row_id: run.row_id,
+                    call: view call,
+                    ordered: view ordered,
+                    owner: turn_queue_owner(cached.queue, call),
+                    work: view dest.work,
+                    request: arrival,
+                ),
+                owner,
+                run.entry,
+                mut cached.now_ns,
+                dest.authority,
+            )?
+        } else {
+            execute_local_in_turn(
+                mut hd,
+                mut queued,
+                send,
+                turn_call_origin(run.row_id, dest.work, call, None, arrival),
+                owner,
+                run.entry,
+                mut cached.now_ns,
+            )?
+        }
+        return Ok(true)
     }
+    let Some(ordered) = view call.ordered else {
+        fail("runner: recovered turn call without a queue")
+    }
+    let reuse = match view run.stream {
+        Some((prior, _)) => prior == stream_id,
+        None => false,
+    }
+    if !reuse {
+        run.stream = Some((stream_id, wire_stream(run.caller, stream_id)))
+    }
+    let Some((_, stream)) = view run.stream else {
+        fail("runner: missing bound stream")
+    }
+    let mut input = OrderedTurn(
+        flight: flight_dispatched(Some(call.dispatch_ns)),
+        caller: run.caller,
+        stream: view stream,
+        stream_id,
+        p: call.position,
+        key: run.key,
+        ordinal: call.ordinal,
+        arg: view arg,
+        digest,
+        deadline: call.deadline,
+        route: Some(TurnRoute(
+            row_id: run.row_id,
+            call: view call,
+            ordered: view ordered,
+            owner: turn_queue_owner(cached.queue, call),
+            work: view dest.work,
+            request: arrival,
+        )),
+        live: view dest.live,
+        identity: view dest.identity,
+        activation: call.activation,
+    )
+    let mut kept: Option[Origin] = None
+    let has_sink = option.is_some(hd.tel.t)
+    begin_ordered_in_turn(
+        mut hd,
+        mut queued,
+        mut input,
+        mut kept,
+        owner,
+        has_sink,
+        dest.authority,
+        mut cached.now_ns,
+        run.entry,
+    )?
     Ok(true)
 }
 
@@ -2378,8 +2413,17 @@ fn consume_turn_runs[G: send, H: shareable + inert + send](
         }
         let stop = order.min(run.end, until)
         let entry = writer_binding(hd.r, key, run.ordinal, mut state.bindings)
-        let mut last_stream: Option[(StreamId, Bytes)] = None
-        let mut run_owner = 0u64
+        let mut shared = TurnRun(
+            row_id: run.row_id,
+            caller: view caller,
+            key: view key,
+            entry,
+            clock: turn.clock,
+            timeline,
+            owner: 0u64,
+            seen: false,
+            stream: None,
+        )
         cached.queue = None
         while turn.next < stop && !hd.cut {
             let at = turn.next
@@ -2396,16 +2440,9 @@ fn consume_turn_runs[G: send, H: shareable + inert + send](
                     let _ = store.begin_turn_batch(mut hd.db)?
                 }
             }
-            let mut origin = turn_origin_cached(
-                hd.ports,
-                run.row_id,
-                turn.destinations[i].work,
-                call,
-                mut cached.queue,
-            )
             let mut arrival = prof.word(NO_REQUEST)
             if prof.enabled() {
-                arrival = turn_profile_start(call, mut state.arrived, mut origin, mut hd.db)
+                arrival = turn_profile_start(call, mut state.arrived, mut hd.db)
             }
             let ran = consume_turn_call(
                 mut hd,
@@ -2413,17 +2450,10 @@ fn consume_turn_runs[G: send, H: shareable + inert + send](
                 mut queued,
                 mut cached,
                 mut turn.destinations[i],
+                mut shared,
                 call,
-                caller,
-                key,
                 arg,
-                entry,
-                take origin,
                 arrival,
-                turn.clock,
-                timeline,
-                mut last_stream,
-                mut run_owner,
             )
             if prof.enabled() {
                 end_head_run(arrival, ran)
@@ -2563,15 +2593,14 @@ fn run_cached_turn_item[G: send, H: shareable + inert + send](
                         request,
                         clock,
                         deadline,
-                        origin: take origin,
                         caller: view caller,
                         arg: view arg,
                         activation,
                     ),
+                    take origin,
                     owner,
                     entry,
                     mut cached_owner.now_ns,
-                    CheckRequest,
                 )?
                 return Ok(true)
             }
@@ -2651,25 +2680,28 @@ fn run_cached_turn_item[G: send, H: shareable + inert + send](
         ..,
     ) = take req
     let selected = turn_entry(head.r, key, ordinal, mut cached_entry)
+    let mut input = OrderedTurn(
+        flight,
+        caller: view caller,
+        stream: view stream,
+        stream_id,
+        p,
+        key: view key,
+        ordinal,
+        arg: view arg,
+        digest,
+        deadline,
+        route: None,
+        live: view live,
+        identity: view identity,
+        activation,
+    )
+    let mut kept = Some(take origin)
     begin_ordered_in_turn(
         mut head,
         mut queued_batch,
-        OrderedTurn(
-            flight,
-            caller: view caller,
-            stream: view stream,
-            stream_id,
-            p,
-            key: view key,
-            ordinal,
-            arg: view arg,
-            digest,
-            deadline,
-            origin: take origin,
-            live: view live,
-            identity: view identity,
-            activation,
-        ),
+        mut input,
+        mut kept,
         owner,
         has_sink,
         CheckRequest,
