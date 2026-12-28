@@ -3474,14 +3474,14 @@ new layout for good.
 
 ## Dev loop
 
-`hirsel dev` rebuilds a local Place as its sources change and keeps its store across
+`hirsel dev` requires an App and rebuilds each selected Place as its sources change and keeps its store across
 sessions. A failed compile leaves the last activated edit serving. It does not apply
 `app.memory` limits, which only an installed host does, and says so on standard error
 unless `--json` is given.
 
 | Form | Does |
 |---|---|
-| `hirsel dev [DIR\|FILE] [--member NAME] [--attach CONSUMER/SLOT=ADDRESS] [--disconnected] [--port PORT] [--store DIR] [--fresh] [--link] [--no-reload] [--approve DIGEST] [--driver-provider PATH] [--json] [-- ARGS...]` | Runs a standalone Place or the selected members of `app.hirsel` (or an explicit `.hirsel` App file). Repeat `--member` to select App keys (several services and at most one foreground entry). JSON edit receipts name the App member and its attempted, active and superseded identities. It refuses a selected member with a pinned class, whose recipe only a release can carry. What the App asks for is [approved](#approving-what-an-app-asks-for) before anything starts. |
+| `hirsel dev [DIR\|FILE] [--member NAME] [--attach CONSUMER/SLOT=ADDRESS] [--disconnected] [--port PORT] [--store DIR] [--fresh] [--link] [--no-reload] [--approve DIGEST] [--driver-provider PATH] [--json] [-- ARGS...]` | Runs the selected members of `app.hirsel` (or an explicit `.hirsel` App file). Repeat `--member` to select App keys (several services and at most one foreground entry). JSON edit receipts name the App member and its attempted, active and superseded identities. It refuses a selected member with a pinned class, whose recipe only a release can carry. What the App asks for is [approved](#approving-what-an-app-asks-for) before anything starts. |
 | `hirsel inspect [DIR\|FILE] [--member NAME] --json` | Inspects the checked App plan (`Ship`, `Connect`, `Own`, `Release`), delivered files, inclusion reasons, bindings, effective rights, and unresolved checks without launching any program or running project setup ([APP-3](app.md#app-3-one-checker-four-independent-decisions)). |
 | `hirsel dev [DIR] --record` | Refuses the request before starting a session. The diagnostic reads “hirsel dev does not support --record”. [Recording refusals](../recording.md#recording-builds) |
 | `hirsel dev token [DIR] [--subject ID] [--lifetime SECONDS]` | Prints a signed local Place starter token. |
