@@ -380,7 +380,7 @@ publication resources.
 | Release artifact binding | Direct build output consumption and repeatable `--recipe MEMBER=HASH` on `hirsel deploy`. |
 | Requested authority and operator settings | `Program.grants` in `hirsel.hdata` for requested authority; operator settings for sealed secret names, tenancy, trusted publisher approval, and target selection. |
 
-**Identity and saved-record recovery.** Standalone Places keep their package-name group identity. Multi-member Apps use the App key as the revision name and exact member keys as host group names. Existing host group names are catalog-wide: accidental adoption is refused and omission never implies deletion. Durable host reconciliation and saved operator records (`DeploymentSave`, `DeploymentStatus`, `DeploymentDecide`, `DeploymentJobResult`) remain inspectable and recoverable independently of the authoring reader. A replacement names its predecessor revision with the `deploy.previous_revision` setting.
+**Identity and saved-record recovery.** Standalone Places keep their package-name group identity. Multi-member Apps use the App key as the revision name and exact member keys as host group names. Existing host group names are catalog-wide: accidental adoption is refused and omission never implies deletion. Durable host reconciliation and saved operator records (`DeploymentSave`, `DeploymentStatus`, `DeploymentDecide`, `DeploymentJobResult`) remain inspectable and recoverable independently of the authoring reader. A replacement takes the revision that the host holds as its predecessor. The `deploy.previous_revision` setting names the one it has to be, and the deploy is refused when the host holds another.
 
 ### Portable App archives
 

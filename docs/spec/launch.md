@@ -1725,9 +1725,8 @@ While dev is running, `hirsel login STATE --local` selects the Catalog and repla
 `local` context, on Linux and macOS. STATE is the parent of that `catalog` directory. It must
 be yours with mode 0700, and every folder above it must belong to you or root and not be
 writable by group or others. `hirsel ps`, `status`, `deploy` and `rollback` then use the
-development host. A deploy keeps what the session published, so it names the revision that
-`hirsel status --group MEMBER` shows in `deploy.previous_revision` and the session's address in
-`deploy.listen`, and sets `deploy.trusted=true`. Before creating the child, set
+development host. A deploy keeps what the session published, so it names the session's address in
+`deploy.listen` and sets `deploy.trusted=true`. Before creating the child, set
 [retention](fleet.md#place-history-retention).
 The tenant's quota holds the fork budget. With no fork budget, `places.resolve_cut`
 answers `Busy` without starting work.

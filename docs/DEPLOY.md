@@ -57,60 +57,45 @@ hirsel deploy . --plan --offline
 hirsel deploy . --context "$HIRSEL_CONTEXT" --plan
 ```
 
-A deployment from source has no plan file to approve: `hirsel op decide @FILE` does not accept its plan. You approve each step while the host holds it. Start the deployment:
+Then deploy. The command submits the release, approves it with the authority of your context, chooses a place for it and waits until it serves:
 
 ```sh
 hirsel deploy . --context "$HIRSEL_CONTEXT"
+hirsel status --group notes --context "$HIRSEL_CONTEXT" --ready
 ```
 
-When a step needs your approval, the command exits 75 and changes nothing further. It prints two `next` commands with the operation ID, the plan digest and the revision filled in. Run the first and check the group, the stage and the grants. Then run the second to approve exactly that plan. Both exit 0:
+The second command exits 0 when the group serves. In a Fleet, a new App goes to the controller node. Add `--node N` for another node and `--place P` for a certain place number. If the command is interrupted, run it again: it continues the release that the host saved. To be sure that it is the same request, give both runs one `--request-id` of 32 hexadecimal digits.
+
+To approve each release yourself, set `host.operator.require_approval=1` on the host. A deploy then exits 75 while the host holds a step, and prints two `next` commands with the operation ID, the plan digest and the revision filled in. Run the first and check the group, the stage and the grants. Then run the second to approve exactly that plan:
 
 ```sh
 hirsel op inspect "$OPERATION" --context "$HIRSEL_CONTEXT"
 hirsel op decide "$OPERATION" --context "$HIRSEL_CONTEXT" --approve "$PLAN_DIGEST" --revision "$REVISION"
 ```
 
-The host saves the approval. Run the same `hirsel deploy` again to continue to the next step. The first release of a Place stops at three stages:
-
-| `stage` | What you approve |
-|---|---|
-| `creation` | the new group's name; its grants are not known yet |
-| `admission` | the assembled release, with its `grants added` |
-| `registration` | the release on the node that you choose for it |
-
-At `registration`, choose the node before you approve. `hirsel fleet review` prints a `request_id`; pass it to `hirsel fleet place`. Use a place number that the node does not serve yet. Approve this stage without `--revision`, as the printed command does:
-
-```sh
-hirsel fleet review --group notes --registration "$OPERATION" --place 1 --node 1 --context "$HIRSEL_CONTEXT"
-hirsel op decide "$OPERATION" --context "$HIRSEL_CONTEXT" --approve "$PLAN_DIGEST"
-hirsel fleet place --request-id "$REQUEST_ID" --context "$HIRSEL_CONTEXT"
-```
-
-Read the operation back until it ends, then check that the group serves:
-
-```sh
-hirsel op get "$OPERATION" --context "$HIRSEL_CONTEXT" --wait
-hirsel status --group notes --context "$HIRSEL_CONTEXT" --ready
-```
-
-The first command exits 0 when the release is installed. The second exits 0 when the group serves, and 1 while it is still starting; run it again then.
-
-To refuse a step, run `hirsel op decide "$OPERATION"` at a terminal without `--approve`. See [Deciding a held deployment](spec/cli.md#deciding-a-held-deployment) and the [operator CLI](spec/cli.md#operator-reads).
+Run the same `hirsel deploy` again to continue. With `--yes`, a deploy approves the held steps itself. To refuse a step, run `hirsel op decide "$OPERATION"` at a terminal without `--approve`. `hirsel op decide @FILE` does not accept the plan of a deployment from source. See [Submitting a release](spec/cli.md#submitting-a-release) and [Deciding a held deployment](spec/cli.md#deciding-a-held-deployment).
 
 ## Check the live release
 
 Open your HTTPS hostname in a browser. For this test deployment, run `hirsel dev token` in the original `notes` directory and paste the short-lived token into the sign-in form. Save a note and verify it appears in a second signed-in tab.
 
-For each later release, remove `web/dist/sdk/main` and generate the bindings again. Name the deployment revision that you replace, which `hirsel status --group notes` shows as `revision`, in every `hirsel deploy` command of that release:
+For each later release, remove `web/dist/sdk/main`, generate the bindings again and run the same command:
 
 ```sh
-hirsel deploy . --context "$HIRSEL_CONTEXT" --set "deploy.previous_revision=$PREVIOUS" --plan
-hirsel deploy . --context "$HIRSEL_CONTEXT" --set "deploy.previous_revision=$PREVIOUS"
+hirsel deploy . --context "$HIRSEL_CONTEXT" --plan
+hirsel deploy . --context "$HIRSEL_CONTEXT"
 ```
 
-The host holds a later release only when it needs a decision, for example for a new grant. Otherwise the second command installs it and exits 0. After you approve a hold, run the same command again: it resumes that release until it is installed.
+The release replaces the revision that the host holds. When others deploy the same App, name the revision that you mean to replace with `--set "deploy.previous_revision=$REVISION"`. The deploy is then refused if the host holds another one. `hirsel status --group notes` shows the current `revision`.
 
-If the host refuses a first release, `hirsel status --group notes` has no revision to show. Take `PREVIOUS` from the `revision` that `hirsel deploy` printed with the refusal, fix the program, and deploy as above.
+To return to an earlier revision, plan the rollback, read the plan and submit it:
+
+```sh
+hirsel rollback --revision "$REVISION" --context "$HIRSEL_CONTEXT" --plan-out rollback.json
+hirsel op decide @rollback.json --context "$HIRSEL_CONTEXT" --wait
+```
+
+An App deployed from source has no installation record, so `hirsel call --instance` does not find it. Call it with `hirsel call --url` and the address of its site.
 
 See the [launch specification](spec/launch.md) for admission, Store preparation and cutovers.
 

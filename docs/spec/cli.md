@@ -373,6 +373,8 @@ entries. Add `--json` for the whole page.
 
 An unknown installation or member exits 1, and
 an installation that changed during the read exits 75.
+An App deployed from source has no installation, because nobody reviewed its permissions. `--instance`
+refuses it and says how to call it: with `hirsel call --url`, or after an install from an archive.
 During an update, a member keeps serving its earlier revision, with the permissions approved
 for that revision, until its own update takes over. `update` then names the later revision. If the
 update of a member fails, its earlier revision goes on serving and `update` holds the reason. If that earlier revision stops later, `revision` still names it and `detail` gives its own reason. A member
@@ -1162,8 +1164,9 @@ A release deploy uses a whole-host context. It saves the complete revision, then
 the roots and jobs whose dependencies the catalog has satisfied. The reply includes
 each child operation ID and the names of any dependencies still blocking submission.
 The client retries while it waits for dependencies to become ready.
-The deployment revision is named by the release key. A replacement supplies the last deployment revision
-digest as `deploy.previous_revision`. Decisions use the individual child operation IDs.
+The deployment revision is named by the release key. A replacement follows the revision that the host
+holds. `--set deploy.previous_revision=DIGEST` makes the deploy exit 1 without any change when that is
+another revision. Decisions use the individual child operation IDs.
 The desired catalog digest in `desired_digest` covers the checked rows of the whole declaration.
 The host's `plan_digest` also binds the decision to its catalog, request and observed predecessor.
 
