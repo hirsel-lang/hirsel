@@ -4158,6 +4158,24 @@ leaves the outcome `InDoubt`.
 prefix. Upload handles and publication reuse are scoped to the issuing birth. A copied child
 receives its own approved bindings.
 
+#### Places operations
+
+A run has at most 8 of these requests in progress: `ensure`, `ensure_from`, `remove`,
+`list`, `inspect`, `resolve_cut`, `publish`, `upgrade`, asset staging, `expose`, `grant`,
+`end`, `status` and `control`. They run side by side and are answered in any order, so a
+publication that compiles for minutes takes one of the 8 and holds up no other request. Calls,
+links and references have 8 of their own.
+
+Changes of one Place by one run happen in the order it asked for them. The changes are
+`ensure`, `ensure_from` (of the new key), `remove`, `upgrade`, `expose`, `grant` and `end`. A
+change waits until the earlier ones of the same key or the same birth are answered. An
+`ensure` does not wait for an `upgrade`, which leaves its key as it is. Reads never wait for a
+change.
+
+Each wait has a limit of 10 seconds. A ninth request waits for one of the 8, and a change waits
+for an earlier one. After that it answers `Waited(text)`: nothing was done, the text names
+what it waited for, and it is safe to ask again. There is no other queue.
+
 #### Cold children
 
 `ensure` writes the child's group row, wake row and key index, and starts nothing. The child
@@ -4282,9 +4300,9 @@ pub type PinUse: codec + send = NeedsApproval | SuppliedPure
 pub type PinRow: codec + send { id: String, root: Inline[u8, 32], usage: PinUse }
 pub type Published: codec + send { template: Template, describe: Bytes, pins: List[PinRow] }
 pub type PublicationGuard: codec + send = None | Installed(Bytes)
-pub type PublishRefused: codec + send = Uncompiled(String) | Conflict | Gone | InDoubt | Red(List[String]) | Denied(String) | Invalid(String) | Full(Limit) | Busy | Unavailable
+pub type PublishRefused: codec + send = Uncompiled(String) | Conflict | Gone | InDoubt | Red(List[String]) | Denied(String) | Invalid(String) | Full(Limit) | Busy | Unavailable | Waited(String)
 pub type Moved: codec + send = Moved | Current
-pub type MoveRefused: codec + send = Unpublished | Unsettled(Bytes) | Failed(String) | Gone | Denied | Full(Limit) | Busy | Unavailable | Conflict | InDoubt
+pub type MoveRefused: codec + send = Unpublished | Unsettled(Bytes) | Failed(String) | Gone | Denied | Full(Limit) | Busy | Unavailable | Conflict | InDoubt | Waited(String)
 
 pub fn begin_assets(p: Places, generation: u64, manifest: AssetManifest) -> Result[Upload, PublishRefused] waits
 pub type PackageRoot: codec + send { root: Inline[u8, 32], len: u64 }
@@ -4621,7 +4639,7 @@ The step settles the proposal in a transaction of the root's store:
 | `Conflict` | Inspect again before proposing a different transition |
 | `InDoubt` | Retry the original request with its saved guards, target and fates |
 | `Unpublished` | outstanding: the step publishes the same tree again and gets the same `Template` |
-| `Busy`, `Unavailable`, or a `Full` that names a rate or a quota (`Rate`, `Templates`, `TenantBytes`) | outstanding: the step runs again |
+| `Busy`, `Unavailable`, `Waited`, or a `Full` that names a rate or a quota (`Rate`, `Templates`, `TenantBytes`) | outstanding: the step runs again |
 
 The agent's turn runs in the root, which holds the model's `Net` and `Secret`, so a move of
 the child never holds the turn that proposed it. A run of the child that is in flight at

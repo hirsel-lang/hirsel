@@ -17,6 +17,13 @@ const PLACE_UNPUBLISHED: u8 = 6u8
 
 const PLACE_BUSY: u8 = 10u8
 
+const PLACE_WAITED: u8 = 27u8
+
+const PLACE_EXPOSED: u8 = 28u8
+
+/// How long a change waits for an earlier one of the same Place. Then it is refused.
+const CHANGE_WAIT_MS: u64 = 10000
+
 const PUBLISH_ANSWER_OVERHEAD: u64 = 97u64
 
 /// `publisher` is the birth that published this template, `None` the root.
@@ -66,8 +73,12 @@ pub fn place_unavailable() -> Bytes {
 }
 
 fn place_denied(why: String) -> Bytes {
-    let mut out = place_tag(PLACE_DENIED)
-    put_place_bytes(mut out, string.as_bytes(why))
+    place_said(PLACE_DENIED, why)
+}
+
+fn place_said(tag: u8, text: String) -> Bytes {
+    let mut out = place_tag(tag)
+    put_place_bytes(mut out, string.as_bytes(text))
     out
 }
 
@@ -467,6 +478,202 @@ fn link_approved(h: Host, c: launcher.Child, frame: Bytes) -> Result[(), u8] wai
     Ok(())
 }
 
+/// A change of one Place that a run asked for and that has no answer yet. A run has 8 requests
+/// in progress at most, so it has at most 8 of these.
+type PlaceChange: send {
+    caller: PlaceCaller,
+    param: u64,
+    key: Option[Bytes],
+    birth: Option[Bytes],
+    does: PlaceDoes,
+    held: Option[HeldChange]
+}
+
+/// A change not started yet, because an earlier one of the same Place has no answer.
+type HeldChange: send {
+    frame: Bytes,
+    deadline: u64
+}
+
+type PlaceDoes: key + send = Ensures | Removes | Upgrades | Forks | Serves
+
+fn does_text(does: PlaceDoes) -> String {
+    match does {
+        Ensures => "an ensure",
+        Removes => "a removal",
+        Upgrades => "an upgrade",
+        Forks => "a fork",
+        Serves => "a change of its exposure",
+    }
+}
+
+/// `None` for a request that only reads, or that is not about one Place.
+fn place_change(c: launcher.Child, n: u64, f: PlaceFrame) -> Option[PlaceChange] {
+    let raw = view f.raw
+    let (key, birth, does): (Option[Bytes], Option[Bytes], PlaceDoes) = match f.ask {
+        AskEnsure(key, ..) => (Some(clone(field_bytes(raw, key))), None, Ensures),
+        AskRemove(
+            key,
+            birth,
+        ) => (
+            Some(clone(field_bytes(raw, key))),
+            Some(clone(bytebuf.view_inline(birth, 0, 41))),
+            Removes,
+        ),
+        AskUpgrade(
+            key,
+            birth,
+            ..,
+        ) => (
+            Some(clone(field_bytes(raw, key))),
+            Some(clone(bytebuf.view_inline(birth, 0, 41))),
+            Upgrades,
+        ),
+        AskFork(key, ..) => (Some(clone(field_bytes(raw, key))), None, Forks),
+        AskService(body) => {
+            let codec: std.codec.Codec[places.ServiceRequest] = std.codec.of()
+            let request = result.ok(std.codec.decode(codec, field_bytes(raw, body)))?
+            match request.change {
+                Expose(..) | Grant(_) | End(..) => (),
+                Status(_) | Control | Resolve => return None,
+            }
+            (None, Some(clone(string.as_bytes(request.birth))), Serves)
+        },
+        AskList(..) | AskInspect(..) | AskPublish(_) | AskAssets(_) | AskCut(..) => return None,
+    }
+    Some(PlaceChange(
+        caller: PlaceCaller(child: clone(c), number: n),
+        param: f.param,
+        key: take key,
+        birth: take birth,
+        does,
+        held: None,
+    ))
+}
+
+fn same_caller(a: PlaceCaller, child: launcher.Child, n: u64) -> bool noalloc {
+    a.number == n && launcher.same_child(a.child, child)
+}
+
+/// The first change before `at` that `next` must wait for. An upgrade leaves its key as it is,
+/// so an ensure of that key does not wait for it.
+fn change_before(changes: List[PlaceChange], next: PlaceChange, at: u64) -> Option[u64] {
+    for i in 0u64 .. at {
+        let earlier = view changes[i]
+        if earlier.param != next.param
+            || !launcher.same_child(earlier.caller.child, next.caller.child) {
+            continue
+        }
+        let same_key = option.is_some(next.key) && earlier.key == next.key
+        let same_birth = option.is_some(next.birth) && earlier.birth == next.birth
+        let passes = next.does == Ensures && earlier.does == Upgrades
+        if (same_key || same_birth) && !passes {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn forget_change(mut changes: List[PlaceChange], child: launcher.Child, n: u64) {
+    let mut i = 0u64
+    while i < list.len(changes) {
+        if same_caller(changes[i].caller, child, n) {
+            let _ = list.remove(mut changes, i)
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+/// Starts each held change whose earlier ones `reqs` answers. Its own answer may be in `reqs`
+/// at once and start the next.
+fn settle_changes(mut h: Host, mut reqs: List[launcher.Request]) waits {
+    let mut next = 0u64
+    while next < list.len(reqs) && !list.is_empty(h.calls.changes) {
+        let answered = if let PlacesAnswered(child, n, _) = view reqs[next] {
+            Some(PlaceCaller(child: clone(child), number: n))
+        } else {
+            None
+        }
+        next += 1u64
+        if let Some(caller) = answered {
+            forget_change(mut h.calls.changes, caller.child, caller.number)
+            start_held_changes(mut h, mut reqs)
+        }
+    }
+}
+
+fn start_held_changes(mut h: Host, mut reqs: List[launcher.Request]) waits {
+    let mut i = 0u64
+    while i < list.len(h.calls.changes) {
+        let free = option.is_some(h.calls.changes[i].held)
+            && option.is_none(change_before(h.calls.changes, h.calls.changes[i], i))
+        if free {
+            if let Some(
+                HeldChange(frame: take frame, ..),
+            ) = replace(mut h.calls.changes[i].held, None) {
+                let child = clone(h.calls.changes[i].caller.child)
+                let n = h.calls.changes[i].caller.number
+                places_asked(mut h, child, n, take frame, mut reqs)
+            }
+        }
+        i += 1u64
+    }
+}
+
+fn expire_changes(mut h: Host, mut out: List[launcher.Request]) {
+    let mut i = 0u64
+    while i < list.len(h.calls.changes) {
+        let late = match view h.calls.changes[i].held {
+            Some(held) => held.deadline <= h.observed_mono_ns,
+            None => false,
+        }
+        if late {
+            let cause = match change_before(h.calls.changes, h.calls.changes[i], i) {
+                Some(at) => does_text(h.calls.changes[at].does),
+                None => "a change",
+            }
+            let late_change = list.remove(mut h.calls.changes, i)
+            let said = place_said(
+                PLACE_WAITED, "waited 10 s for \(cause) of the same Place that this run asked for before and that has no answer yet; nothing was done",
+            )
+            list.push(
+                mut out,
+                PlacesAnswered(
+                    clone(late_change.caller.child),
+                    late_change.caller.number,
+                    take said,
+                ),
+            )
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+/// Whether the change must wait. Otherwise it is noted, so that later ones wait for it.
+fn change_waits(mut h: Host, c: launcher.Child, n: u64, f: PlaceFrame) -> bool {
+    for change in h.calls.changes {
+        if same_caller(change.caller, c, n) {
+            return false
+        }
+    }
+    let Some(take change) = place_change(c, n, f) else {
+        return false
+    }
+    let mut noted = take change
+    let waits_for = change_before(h.calls.changes, noted, list.len(h.calls.changes))
+    if option.is_some(waits_for) {
+        noted
+            .held = Some(HeldChange(
+            frame: clone(f.raw),
+            deadline: std.clock.deadline_after_ms(h.observed_mono_ns, CHANGE_WAIT_MS),
+        ))
+    }
+    list.push(mut h.calls.changes, take noted)
+    option.is_some(waits_for)
+}
+
 /// One frame a Place sent on `HIRSEL_PLACES`. The launcher stamped `c`; the
 /// frame never says who sent it.
 fn places_asked(
@@ -499,6 +706,9 @@ fn places_asked(
             Error(status) => place_tag(status),
         }
     } else if let Some(f) = place_frame(take frame) {
+        if change_waits(mut h, c, n, f) {
+            return
+        }
         match places_caller(h, c) {
             Ok(caller) => match place_managed(mut h, caller, c, n, f, mut out) {
                 Ok(Some(take answer)) => take answer,

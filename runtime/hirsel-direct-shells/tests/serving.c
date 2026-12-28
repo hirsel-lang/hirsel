@@ -597,11 +597,13 @@ int main(void) {
     close(places[0]), close(places[1]);
     snprintf(text, sizeof text, "%d:7", kept);
     assert(!setenv("HIRSEL_PLACES", text, 1));
-    unsigned char answers[126] = {107, [9]=80, [17]='a', [97]=1, [105]='b',
-                                  [106]=1, [114]='c', [115]=3, [124]='o', [125]='k'};
+    unsigned char answers[144] = {116, [8]=130, [9]=1, [18]=80, [26]='a', [106]=1, [114]='b',
+                                  [115]=1, [123]='c', [124]=12, [132]=130, [133]=2,
+                                  [142]='o', [143]='k'};
     assert(write(peer, answers, sizeof answers) == sizeof answers);
     launch(leaf, "4", IMAGE, plain, 0);
-    unsigned char sent[43], want[43] = {17, [8]=4, [25]=10, [33]=21, [34]=1, [42]=42};
+    unsigned char sent[61], want[61] = {26, [8]=27, [9]=1, [17]=4, [34]=19, [42]=27, [43]=2,
+                                            [51]=21, [52]=1, [60]=42};
     assert(recv(peer, sent, sizeof sent, MSG_WAITALL) == sizeof sent);
     assert(!memcmp(sent, want, sizeof want) && read(peer, sent, 1) == 0);
     close(peer);

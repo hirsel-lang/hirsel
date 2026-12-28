@@ -425,7 +425,7 @@ pub type Child: codec + send { key: Bytes, reach: Reach, template: Option[Templa
 pub type Inspection: codec + send { place: PlaceKey, activation: u64, template: Option[Template] }
 pub type Ensured: codec + send = Created(Reach) | Exists(Reach)
 pub type Limit: codec + send = Class(u32) | Tenant(u64) | KeyBytes(u32) | SeedBytes(u32) | Templates(u32) | SourceBytes(u64) | ImageBytes(u64) | Memory(u64) | BuildMemory(u64) | TenantBytes(u64) | Cpu | Wall | Rate | Pools(u32) | AssetBytes(u64)
-pub type Refused: codec + send = Full(Limit) | Conflict | Gone | Denied | Unavailable | Unpublished | Busy | InDoubt | RequestTooLarge
+pub type Refused: codec + send = Full(Limit) | Conflict | Gone | Denied | Unavailable | Unpublished | Busy | InDoubt | RequestTooLarge | Waited(String) | Exposed(String)
 pub type CutBoundary: codec + key + shareable + send { source_kind: u8, base_ordinal: u64, base_digest: u64, unit: u64, epoch: u64, unit_digest: u64, frame_end: u64 }
 pub type CutId: codec + key + shareable + send { store_hi: u64, store_lo: u64, branch: u32, boundary: CutBoundary, root: Inline[u8, 32] }
 pub type Forked: codec + send { ensured: Ensured, cut: CutId }
@@ -433,7 +433,7 @@ pub type CutMode: codec + send = EvaluateOnly | Promotable(u64, u64)
 pub type ForkAt: codec + send = Latest | Version(u64) | At(u64) | Cut(CutId)
 pub type TargetMiss: codec + send = Past | Future | NoData | InGap | BelowFloor | VersionAbsent
 pub type ForkLimit: codec + send = Limit(Limit) | ForkPhysicalBytes | CutBudget
-pub type ForkRefused: codec + send = Full(ForkLimit) | Conflict | Gone | Denied | Unpublished | Busy | Unavailable | SourceMissing | NoHistory | Target(TargetMiss) | Unverified | Damaged | Unsupported | CutMismatch | CutExpired | UnheldGeneration | UnheldBinding | InDoubt | SourceStopped
+pub type ForkRefused: codec + send = Full(ForkLimit) | Conflict | Gone | Denied | Unpublished | Busy | Unavailable | SourceMissing | NoHistory | Target(TargetMiss) | Unverified | Damaged | Unsupported | CutMismatch | CutExpired | UnheldGeneration | UnheldBinding | InDoubt | SourceStopped | Waited(String)
 pub opaque type Template: codec + key + send
 pub type Tree: codec + send { package: String, grants: List[String], files: List[TreeFile], assets: Option[AssetSet] = None }
 pub type TreeFile: codec + send { path: String, content: Bytes }
@@ -441,9 +441,9 @@ pub type PinUse: codec + send = NeedsApproval | SuppliedPure
 pub type PinRow: codec + send { id: String, root: Inline[u8, 32], usage: PinUse }
 pub type Published: codec + send { template: Template, describe: Bytes, pins: List[PinRow] }
 pub type PublicationGuard: codec + send = None | Installed(Bytes)
-pub type PublishRefused: codec + send = Uncompiled(String) | Conflict | Gone | InDoubt | Red(List[String]) | Denied(String) | Invalid(String) | Full(Limit) | Busy | Unavailable
+pub type PublishRefused: codec + send = Uncompiled(String) | Conflict | Gone | InDoubt | Red(List[String]) | Denied(String) | Invalid(String) | Full(Limit) | Busy | Unavailable | Waited(String)
 pub type Moved: codec + send = Moved | Current
-pub type MoveRefused: codec + send = Unpublished | Unsettled(Bytes) | Failed(String) | Gone | Denied | Full(Limit) | Busy | Unavailable | Conflict | InDoubt
+pub type MoveRefused: codec + send = Unpublished | Unsettled(Bytes) | Failed(String) | Gone | Denied | Full(Limit) | Busy | Unavailable | Conflict | InDoubt | Waited(String)
 pub type HeldFate: codec + key + send = Release | Cancel
 pub type EntryFate: codec + send { path: Bytes, fate: HeldFate }
 pub type Fates: codec + send { all: Option[HeldFate], entries: List[EntryFate] }
@@ -492,7 +492,9 @@ the catalog or it did not, and calling again with the same arguments is safe. `I
 means that the request was sent and its answer was lost. Repeat it with the same `Intent`.
 `SourceStopped` ends a fork whose source stopped during each of 3 captures. `Busy` means the host
 refused the call for now, and `RequestTooLarge` that the request exceeds the frame the
-`places` stream carries.
+`places` stream carries. `Waited(text)` means that the call waited 10 seconds in vain and did
+nothing, and says for what ([order](launch.md#places-operations)). `Exposed(text)` answers an
+`expose` that differs from the birth's open exposure, and names the difference.
 
 ### CAP-6: No ambient input
 

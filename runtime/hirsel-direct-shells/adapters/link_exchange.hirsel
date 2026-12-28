@@ -24,7 +24,8 @@ fn admit_result_layout_ok() -> bool noalloc {
         && rt.offset_of(AdmitResult, until) == 8
 }
 
-// Eight numbered calls and opens share one sequence and source window.
+// Eight calls and opens share one source window, and eight management requests another.
+// Both take their numbers from one sequence.
 type LinkFlight {
     id: u64,
     reply: u64,
@@ -62,7 +63,7 @@ type LinkService {
     seed: Inline[u64, 3],
     parts: Inline[u64, 9],
     installed: LinkPacket,
-    management: LinkFlight,
+    managed: Inline[LinkFlight, 8],
     flights: Inline[LinkFlight, 8],
     packets: Inline[LinkPacket, 9]
 }
@@ -268,7 +269,32 @@ fn link_offer(service: u64, packet: u64, body: u64, n: u64) -> bool noalloc {
 
 @private_kernel
 fn link_flight(service: u64, id: u64) -> u64 noalloc {
-    let rows = service + rt.offset_of(LinkService, flights)
+    flight_row(service + rt.offset_of(LinkService, flights), id)
+}
+
+@private_kernel
+fn managed_flight(service: u64, id: u64) -> u64 noalloc {
+    flight_row(service + rt.offset_of(LinkService, managed), id)
+}
+
+@private_kernel
+fn link_managed(service: u64, row: u64) -> bool noalloc {
+    let rows = service + rt.offset_of(LinkService, managed)
+    row >= rows && row < rows + 8 * bytes[LinkFlight]
+}
+
+@private_kernel
+fn link_managing(service: u64) -> bool noalloc {
+    let rows = service + rt.offset_of(LinkService, managed)
+    let mut i = 0
+    while i < 8 && rt.load64(rows + i * bytes[LinkFlight]) == 0 {
+        i = i + 1
+    }
+    i < 8
+}
+
+@private_kernel
+fn flight_row(rows: u64, id: u64) -> u64 noalloc {
     let mut i = 0
     while i < 8 && rt.load64(rows + i * bytes[LinkFlight]) != id {
         i = i + 1
@@ -445,8 +471,8 @@ fn link_step(service: u64) -> bool noalloc {
     } else {
         p.used = p.used + rc
         if p.used == 8 && need == 8 {
-            let limit = if rt.load64(service + rt.offset_of(LinkService, management)) != 0 {
-                67108864
+            let limit = if link_managing(service) {
+                67108873
             } else {
                 65546
             }
@@ -468,7 +494,7 @@ fn link_step(service: u64) -> bool noalloc {
             } else if op == 129 {
                 p.length >= 20 && p.length <= 77 && link_offer(service, packet, body, p.length)
             } else {
-                management_answer(service, packet, body, p.length)
+                op == 130 && p.length >= 10 && management_answer(service, packet, body, p.length)
             }
             if !valid {
                 link_break(service)
@@ -500,7 +526,7 @@ fn link_wait(
         let expired = until != 0 && now(monotonic()) >= until
         link_lock(service)
         let mut progress = false
-        let management = row == service + rt.offset_of(LinkService, management)
+        let management = link_managed(service, row)
         let call = !management && row != 0 && rt.load64(row + rt.offset_of(LinkFlight, op)) != 12
         if row != 0 && rt.load64(reply + 8) != 0 {
             pending = false
@@ -611,11 +637,24 @@ fn link_issue_admit(
     let s = rt.borrow_mut(LinkService, service)
     let waiting = service + rt.offset_of(LinkService, pending)
     let entered = rt.atomic_fetch_add64(waiting, 1, AcqRel)
-    let op = rt.load8(data + 8)
+    let management = rt.load8(data + 8) == 27
+    let op = rt.load8(
+        if management {
+            data + 17
+        } else {
+            data + 8
+        },
+    )
     let admit_ptr = rt.stack_alloc(bytes[AdmitResult], 8)
     rt.zero(admit_ptr, bytes[AdmitResult])
     let mut bound = until
-    let management = until == 0
+    // A management request waits this long for its turn to be sent, then as long as its
+    // answer takes.
+    let turn = if management {
+        now(monotonic()) + 10000000000
+    } else {
+        until
+    }
     let mut row = 0
     let mut r = link_status(0)
     let mut needs_confirm = 0u8
@@ -632,10 +671,16 @@ fn link_issue_admit(
         } else if s.broken != 0 {
             r = link_status(5)
         } else if management && row == 0 {
-            let pending = service + rt.offset_of(LinkService, management)
-            if rt.load64(pending) == 0 && s.writing == 0 {
-                row = pending
+            let free = managed_flight(service, 0)
+            if s.request == 0x7fffffffffffffff {
+                r = link_status(5)
+            } else if free != 0 && s.writing == 0 {
+                row = free
                 s.writing = 1
+                s.request = s.request + 1
+                rt.store64(data + 9, s.request)
+            } else if time >= turn {
+                r = link_status(27)
             }
         } else if row == 0 && s.writing == 0 {
             let mut free = link_flight(service, 0)
@@ -653,7 +698,7 @@ fn link_issue_admit(
             time = now(monotonic())
             if time >= until {
                 r = link_status(20)
-            } else if s.broken != 0 || s.request == 0xffffffffffffffff {
+            } else if s.broken != 0 || s.request == 0x7fffffffffffffff {
                 r = link_status(5)
             } else if free == 0 {
                 // What the reader has yet to take in can still free a row.
@@ -717,11 +762,7 @@ fn link_issue_admit(
             }
             if sent == n {
                 let flight = rt.borrow_mut(LinkFlight, row)
-                flight.id = if management {
-                    1
-                } else {
-                    s.request
-                }
+                flight.id = s.request
                 flight.reply = reply
                 flight.op = op
                 flight.grant = grant
@@ -740,7 +781,7 @@ fn link_issue_admit(
         }
         let more = sent < n && r.status == 0u8 && r.value == 0 && needs_confirm == 0u8
         if more && row == 0 && (s.reading != 0 || !link_step(service)) {
-            link_rest(ctx, service, 0, until)
+            link_rest(ctx, service, 0, turn)
         } else {
             if !more && sent < n {
                 link_leave(service)

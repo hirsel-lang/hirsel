@@ -82,14 +82,35 @@ extern Outcome hirsel_core_places_manage(Word, Word, const Bytes *, Bytes *, Wor
 static void word(void *p, Word n) { memcpy(p, &n, 8); }
 static Word get(const void *p) { Word n; memcpy(&n, p, 8); return n; }
 
-static void answer(const void *p, Word n) {
-    assert(write(channel[1], &n, 8) == 8);
+// The number of the last management request read from this link.
+static Word asked;
+
+static void connected(void) {
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, channel));
+    asked = 0;
+}
+
+static void answer_to(Word id, const void *p, Word n) {
+    unsigned char head[17] = {[8] = 130};
+    word(head, 9 + n);
+    word(head + 9, id);
+    assert(write(channel[1], head, sizeof head) == sizeof head);
     assert(write(channel[1], p, n) == (ssize_t)n);
 }
+
+// Answers the next management request, before or after it is sent.
+static void answer(const void *p, Word n) { answer_to(asked + 1, p, n); }
 
 static void request(unsigned char *dst, Word n) {
     Word size;
     assert(recv(channel[1], &size, 8, MSG_WAITALL) == 8 && size == n);
+    assert(recv(channel[1], dst, n, MSG_WAITALL) == (ssize_t)n);
+}
+
+static void managed(unsigned char *dst, Word n) {
+    unsigned char head[17];
+    assert(recv(channel[1], head, sizeof head, MSG_WAITALL) == sizeof head);
+    assert(get(head) == 9 + n && head[8] == 27 && get(head + 9) == ++asked);
     assert(recv(channel[1], dst, n, MSG_WAITALL) == (ssize_t)n);
 }
 
@@ -164,7 +185,7 @@ static void generations(Word ctx, Places *root, Places *narrow) {
     word(list + 1, 7);
     answer("\002", 1);
     assert(manage(ctx, root, list, sizeof list, &output) == 2);
-    request(frame, 43);
+    managed(frame, 43);
     assert(!memcmp(frame, list, 18));
 }
 
@@ -209,7 +230,7 @@ static void management(Word ctx, Places *root, Places *a, Places *empty) {
     output.len = 0;
     Outcome r = hirsel_core_host_io(ctx, 250, (Word)root, (Word)args, 2, 0);
     assert(!r.value && !r.status && !r.error && output.len == 91 && !memcmp(response, payload + 1, 91));
-    request(frame, 45);
+    managed(frame, 45);
     assert(!memcmp(frame, stage, 20) && !memcmp(frame + 20, (char[25]){0}, 25));
 
     // Each operation needs its own right. The holder of only that right is
@@ -244,7 +265,7 @@ static void management(Word ctx, Places *root, Places *a, Places *empty) {
         answer("\004", 1);
         assert(manage(ctx, restricted(ctx, root, rows[i].right), req, n, &output) == 4 && !output.len);
         // Dropping operations leaves no key prefix for the launcher to refuse.
-        request(frame, n + 25);
+        managed(frame, n + 25);
         assert(!memcmp(frame, req, n) && !memcmp(frame + n, (char[25]){0}, 25));
         if (rows[i].op == 2) {
             req[9 + 11 + 40] = '0';
@@ -273,7 +294,7 @@ static void management(Word ctx, Places *root, Places *a, Places *empty) {
     answer("\000ok", 3);
     assert(!manage(ctx, only, hosted, sizeof hosted, &output));
     assert(output.len == 2 && !memcmp(response, "ok", 2));
-    request(frame, sizeof hosted);
+    managed(frame, sizeof hosted);
     assert(!memcmp(frame, hosted, sizeof hosted));
 
     // Offsets are from the template: its flag, its length and its hash.
@@ -298,7 +319,7 @@ static void management(Word ctx, Places *root, Places *a, Places *empty) {
     ensure[19] = 'b';
     answer("\004", 1);
     assert(manage(ctx, empty, ensure, sizeof ensure, &output) == 4 && !output.len);
-    request(frame, 99);
+    managed(frame, 99);
     unsigned char *tail = frame + 46;
     assert(!memcmp(frame, ensure, 46) && !get(tail) && get(tail + 8) == 3);
     assert(get(tail + 16) == 3 && !memcmp(tail + 24, "a\0b", 3));
@@ -318,14 +339,14 @@ static void management(Word ctx, Places *root, Places *a, Places *empty) {
         silent();
         answer("\004", 1);
         assert(manage(ctx, orders[i], look, seen, &output) == 4);
-        request(frame, seen + 36);
+        managed(frame, seen + 36);
         assert(!memcmp(frame, look, seen) && !get(frame + seen) && get(frame + seen + 8) == 1);
         assert(get(frame + seen + 16) == 3 && !memcmp(frame + seen + 24, "a\0b", 3));
     }
     stage[0] = 5;
     answer("\000bad", 4);
     assert(manage(ctx, root, stage, sizeof stage, &output) == 25);
-    request(frame, 45);
+    managed(frame, 45);
     assert(manage(ctx, root, stage, sizeof stage, &output) == 5);
 }
 
@@ -376,32 +397,65 @@ static uint8_t publish(Word ctx, Word *result, Word *input) {
     return r.status;
 }
 
+static Spawn publishing(Word ctx, Word *root) {
+    Value w = {8, 8, 8, 0};
+    Spawn s = hirsel_core_spawn(ctx, 10, 65536, root, publish, (Layout){w, w}, 0);
+    assert(s.task && !s.status && hirsel_core_direct_yield(ctx));
+    return s;
+}
+
+static Word published(Word ctx, Spawn s) {
+    Word value = 0;
+    Join done = hirsel_core_join(ctx, s.task, &value, 0);
+    assert(!done.status && !done.kind);
+    return value;
+}
+
+static void sent(Word ctx, unsigned char *frame) {
+    char byte;
+    for (int i = 0; i < 1000 && recv(channel[1], &byte, 1, MSG_DONTWAIT | MSG_PEEK) < 0; ++i)
+        assert(hirsel_core_direct_yield(ctx));
+    managed(frame, 43);
+    assert(frame[0] == 5);
+}
+
+// Eight requests wait for their answers side by side, and the answers come in any order. The
+// next request waits 10 seconds for a free place and is then refused unsent. A cancelled
+// request keeps its place until its answer arrives.
 static uint8_t waiting_publications(Word ctx, Word cfg, Word out) {
     (void)out;
     Word root = hirsel_core_entry_grant(cfg, 17, 0), value = 0;
-    Value w = {8, 8, 8, 0};
     unsigned char frame[128], reply[128] = {0};
+    Word replied = success(reply, 5);
+    Spawn tasks[11];
     assert(!pending(ctx));
-    Spawn first = hirsel_core_spawn(ctx, 10, 65536, &root, publish, (Layout){w, w}, 0);
-    assert(first.task && !first.status && hirsel_core_direct_yield(ctx));
-    request(frame, 43);
-    assert(frame[0] == 5 && pending(ctx) == 1);
-    Spawn next = hirsel_core_spawn(ctx, 10, 65536, &root, publish, (Layout){w, w}, 0);
-    assert(next.task && !next.status && hirsel_core_direct_yield(ctx));
-    silent();
-    assert(pending(ctx) == 2);
-    hirsel_core_cancel(ctx, first.task);
-    Join cancelled = hirsel_core_join(ctx, first.task, &value, 0);
+    for (Word i = 0; i < 8; ++i) {
+        tasks[i] = publishing(ctx, &root);
+        sent(ctx, frame);
+        assert(pending(ctx) == i + 1);
+    }
+    tasks[8] = publishing(ctx, &root);
+    hirsel_core_cancel(ctx, tasks[0].task);
+    Join cancelled = hirsel_core_join(ctx, tasks[0].task, &value, 0);
     assert(!cancelled.status && cancelled.kind == 2 && cancelled.causes);
     hirsel_core_causes_drop(cancelled.causes);
-    assert(pending(ctx) == 1);
-    answer(reply, success(reply, 5));
     assert(hirsel_core_direct_yield(ctx));
-    request(frame, 43);
-    assert(frame[0] == 5 && pending(ctx) == 1);
+    silent();
+    assert(pending(ctx) == 8);
+    answer_to(1, reply, replied);
+    sent(ctx, frame);
+    answer_to(9, reply, replied);
+    assert(!published(ctx, tasks[8]));
+    tasks[9] = publishing(ctx, &root);
+    sent(ctx, frame);
+    tasks[10] = publishing(ctx, &root);
+    assert(published(ctx, tasks[10]) == 27);
+    silent();
+    assert(pending(ctx) == 8);
     assert(!shutdown(channel[1], SHUT_WR));
-    Join failed = hirsel_core_join(ctx, next.task, &value, 0);
-    assert(!failed.status && !failed.kind && value == 25 && !pending(ctx));
+    for (Word i = 1; i < 10; ++i)
+        if (i != 8) assert(published(ctx, tasks[i]) == 25);
+    assert(!pending(ctx));
     return 0;
 }
 
@@ -428,7 +482,7 @@ static uint8_t lost(Word ctx, Word cfg, Word out) {
     assert(!pending(ctx));
     assert(output.len == (loss.point == ANSWERED ? replied - 1 : 0));
     if (loss.point != UNSENT) {
-        request(frame, op == 21 ? n : n + 25);
+        managed(frame, op == 21 ? n : n + 25);
         assert(!memcmp(frame, ask, n));
     }
     if (loss.point < ANSWERED) assert(manage(ctx, root, ask, n, &output) == 5);
@@ -473,7 +527,7 @@ static uint8_t replies(Word ctx, Word cfg, Word out) {
     Places *root = (Places *)hirsel_core_entry_grant(cfg, 17, 0);
     answer(body, n);
     Word tag = manage(ctx, root, ask, sent, &output);
-    request(frame, sent + 25);
+    managed(frame, sent + 25);
     if (reply.damage) assert(tag == 5 && !output.len && manage(ctx, root, ask, sent, &output) == 5);
     else assert(!tag && output.len == n - 1 && !memcmp(response, body + 1, n - 1));
     return 0;
@@ -663,7 +717,7 @@ static uint8_t op21_policy_check(Word ctx, Word cfg, Word out_unused) {
 
     // Verify unified reply validator rejects unknown ops and disallowed tags
     // (previously accepted by the permissive `else { tag <= 12 }` branch).
-    static const unsigned char unknown_ops[] = {0, 9, 10, 11, 12, 13, 22, 99, 255};
+    static const unsigned char unknown_ops[] = {0, 9, 10, 11, 12, 13, 22, 27, 99, 255};
     for (unsigned i = 0; i < sizeof unknown_ops; ++i) {
         unsigned char ok_b[1] = {0}, err_b[1] = {4};
         assert(!hirsel_core_place_reply(unknown_ops[i], ok_b, 1));
@@ -690,6 +744,13 @@ static uint8_t op21_policy_check(Word ctx, Word cfg, Word out_unused) {
     assert(!hirsel_core_place_reply(16, "\x07", 1) && !hirsel_core_place_reply(20, "\x0b", 1));
     assert(hirsel_core_place_reply(6, "\x00\x01", 2) && hirsel_core_place_reply(6, "\x19", 1));
     assert(!hirsel_core_place_reply(6, "\x07", 1) && !hirsel_core_place_reply(6, "\x08", 1));
+    // A refusal with a text: 27 for any request of a handle, 28 only for an exposed birth.
+    unsigned char why[12] = {27};
+    field(why + 1, "why", 3);
+    assert(hirsel_core_place_reply(1, why, sizeof why) && hirsel_core_place_reply(16, why, sizeof why));
+    assert(!hirsel_core_place_reply(21, why, sizeof why) && !hirsel_core_place_reply(1, why, 11));
+    why[0] = 28;
+    assert(hirsel_core_place_reply(16, why, sizeof why) && !hirsel_core_place_reply(1, why, sizeof why));
     // resolve_cut (op 7) takes every fork refusal: 13 to 26, but no tag above them.
     assert(hirsel_core_place_reply(7, "\x0d", 1) && hirsel_core_place_reply(7, "\x1a", 1));
     assert(!hirsel_core_place_reply(7, "\x1b", 1));
@@ -702,7 +763,7 @@ static uint8_t op21_policy_check(Word ctx, Word cfg, Word out_unused) {
     Bytes output = {response, 0, sizeof response};
     answer(bad, 1);
     assert(manage(ctx, only, hosted, sizeof hosted, &output) == 24 && !output.len);
-    request(frame, sizeof hosted);
+    managed(frame, sizeof hosted);
     assert(!memcmp(frame, hosted, sizeof hosted));
     assert(manage(ctx, only, hosted, sizeof hosted, &output) == 5);
     return 0;
@@ -757,7 +818,7 @@ int main(void) {
     Word input[40] = {[0]=65536, [5]=1 << 17, [7]=(Word)params, [8]=2};
     assert(!unsetenv("HIRSEL_PLACES"));
     assert(hirsel_core_os_run(input, 0, exercise) == 103 && !runs);
-    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, channel));
+    connected();
     char fd[48];
     snprintf(fd, sizeof fd, "%d:7", channel[0]);
     assert(!setenv("HIRSEL_PLACES", fd, 1));
@@ -769,7 +830,7 @@ int main(void) {
     for (unsigned i = 0; i < 5 * (sizeof losses / sizeof *losses); ++i) {
         loss.row = i / 5;
         loss.point = i % 5;
-        assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, channel));
+        connected();
         snprintf(fd, sizeof fd, "%d:7", channel[0]);
         assert(!setenv("HIRSEL_PLACES", fd, 1));
         assert(!hirsel_core_os_run(input, 0, lost));
@@ -780,7 +841,7 @@ int main(void) {
         reply.some = i >> 1 & 1;
         reply.damage = i >> 2;
         if (!reply.some && reply.damage > 4) continue;
-        assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, channel));
+        connected();
         snprintf(fd, sizeof fd, "%d:7", channel[0]);
         assert(!setenv("HIRSEL_PLACES", fd, 1));
         assert(!hirsel_core_os_run(input, 0, replies));
@@ -792,7 +853,7 @@ int main(void) {
         {":", largest, 103}, {":0", largest, 103}, {":7x", largest, 103}, {":-7", largest, 103}, {"7:7", largest, 103}
     };
     for (unsigned i = 0; i < sizeof slots / sizeof *slots; ++i) {
-        assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, channel));
+        connected();
         snprintf(fd, sizeof fd, "%d%s", channel[0], slots[i].suffix);
         assert(!setenv("HIRSEL_PLACES", fd, 1));
         assert(hirsel_core_os_run(input, 0, slots[i].entry) == slots[i].status && !getenv("HIRSEL_PLACES"));
@@ -804,12 +865,12 @@ int main(void) {
     // PlaceRef 176B layout / wire bytes, and op 21 ManagePlan + strict reply tags.
     input[8] = 1;
     Word call_input[40] = {[0] = 1048576, [5] = 1 << 17, [7] = (Word)params, [8] = 1};
-    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, channel));
+    connected();
     snprintf(fd, sizeof fd, "%d:7", channel[0]);
     assert(!setenv("HIRSEL_PLACES", fd, 1));
     assert(!hirsel_core_os_run(call_input, 0, waiting_publications));
     assert(!close(channel[1]));
-    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, channel));
+    connected();
     snprintf(fd, sizeof fd, "%d:7", channel[0]);
     assert(!setenv("HIRSEL_PLACES", fd, 1));
     assert(!hirsel_core_os_run(call_input, 0, busy_vs_expired_root));
@@ -818,7 +879,7 @@ int main(void) {
     static const unsigned char bad_tags[] = {3, 7, 12, 25};
     for (unsigned i = 0; i < sizeof bad_tags; ++i) {
         bad_op21_tag = bad_tags[i];
-        assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, channel));
+        connected();
         snprintf(fd, sizeof fd, "%d:7", channel[0]);
         assert(!setenv("HIRSEL_PLACES", fd, 1));
         assert(!hirsel_core_os_run(input, 0, op21_policy_check));

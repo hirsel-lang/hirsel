@@ -1295,6 +1295,93 @@ fn end_replaced_service(
     Ok(Some((plan_bytes(status), take order)))
 }
 
+/// How the open exposure `held` differs from the one asked for. `None` when it is the same one.
+fn exposure_difference(
+    held: BirthService,
+    issuer: launcher.Group,
+    surface: places.Surface,
+    admission: places.Admission,
+) -> Option[String] {
+    let was = exposure_rows(held.surface, held.admission)
+    let asked = exposure_rows(surface, admission)
+    let mut found: List[String] = list.new()
+    if held.issuer != issuer {
+        list.push(mut found, "an earlier installation of this App opened it")
+    }
+    for i in 0u64 .. list.len(was) {
+        if was[i].1 != asked[i].1 {
+            list.push(mut found, "its \(was[i].0) is \(was[i].1), not \(asked[i].1)")
+        }
+    }
+    if let Declared(rights) = view admission {
+        if held.admission == admission
+            && !list.contains(held.grants, (held.publication, clone(rights))) {
+            list.push(mut found, "the permission it was opened with has ended")
+        }
+    }
+    if list.is_empty(found) {
+        return None
+    }
+    let mut text = ""
+    std.string.join(mut text, found, "; ")
+    Some(take text)
+}
+
+fn exposure_rows(surface: places.Surface, admission: places.Admission) -> List[(String, String)] {
+    let (kind, authority, name, path, origins) = match view surface {
+        WireOnly(a, n, p, o) => ("WireOnly", view a, view n, view p, view o),
+        BrowserAssets(a, n, p, o) => ("BrowserAssets", view a, view n, view p, view o),
+    }
+    let mut sorted = clone(origins)
+    list.sort_ordered(mut sorted)
+    let mut listed = ""
+    std.string.join(mut listed, sorted, " ")
+    [
+        ("kind", string.from(kind)),
+        ("authority", clone(authority)),
+        ("surface", clone(name)),
+        ("path", clone(path)),
+        ("origin list", take listed),
+        ("admission", admission_text(admission)),
+    ]
+}
+
+fn admission_text(admission: places.Admission) -> String {
+    match admission {
+        ByHub(slot) => "ByHub(\(slot))",
+        ChildManaged => "ChildManaged",
+        Declared(Subscribe) => "Declared(Subscribe)",
+        Declared(Calls(writes)) => "Declared(Calls(\(writes)))",
+    }
+}
+
+/// Answers an exposure of a birth that is open for its present activation: the same publication
+/// when it asks for the same one, and otherwise how the two differ. `None` when none is open.
+/// The launcher already has it: a new launcher session registers every open one again.
+fn open_exposure(
+    tx: store.Tx,
+    t: Tables,
+    class: PlacesId,
+    group: GroupRow,
+    issuer: launcher.Group,
+    birth: String,
+    surface: places.Surface,
+    admission: places.Admission,
+) -> Result[Option[Bytes], Refused] {
+    let Some(held) = st(store.fetch(tx, t.place_services, service_key(class, birth)))? else {
+        return Ok(None)
+    }
+    if held.closed || held.incarnation != group.incarnation || held.activation != group.activation {
+        return Ok(None)
+    }
+    if let Some(why) = exposure_difference(held, issuer, surface, admission) {
+        return Ok(Some(place_said(PLACE_EXPOSED, why)))
+    }
+    let mut answer = place_tag(PLACE_OK)
+    list.append(mut answer, plan_bytes(held.publication))
+    Ok(Some(take answer))
+}
+
 /// The answer, with the service as the change leaves it. The caller saves it.
 fn service_change(
     mut tx: store.Tx,
@@ -1438,6 +1525,10 @@ fn service_asked(
     Ok(Some(apply_service(mut h, c, id, take request, may_end, mut out)))
 }
 
+/// What the turn did: made way by ending an earlier exposure, only composed its whole answer,
+/// or made the change, whose answer follows `PLACE_OK`.
+type ServiceTurn: send = Ending | Said | Changed
+
 fn apply_service(
     mut h: Host,
     source: launcher.Child,
@@ -1453,7 +1544,7 @@ fn apply_service(
         fn(
             mut tx: store.Tx,
             e: (Tables, PlacesId, launcher.Group, places.ServiceRequest, bool),
-        ) -> Result[(Bytes, Option[launcher.Request], bool), Refused] {
+        ) -> Result[(Bytes, Option[launcher.Request], ServiceTurn), Refused] {
             let issuer = st(store.fetch(tx, e.0.groups, e.1.root))? ?=> |_| Unknown
             let row = st(store.fetch(tx, e.0.place_configs, e.1))? ?=> |_| Unknown
             let group = st(store.fetch(tx, e.0.groups, e.3.birth))? ?=> |_| Unknown
@@ -1474,10 +1565,18 @@ fn apply_service(
                 Some(binding) => binding.front_policy,
                 None => return Error(Unknown),
             }
+            let hub = group_of(e.1.root, issuer.incarnation)
             if let Expose(surface, admission) = view e.3.change {
-                if e.4
-                    && e.3.publication == 0u64
-                    && service_allowed(row, e.3.birth, surface, admission) {
+                let allowed = e.3.publication == 0u64
+                    && service_allowed(row, e.3.birth, surface, admission)
+                if allowed {
+                    if let Some(
+                        take status,
+                    ) = open_exposure(tx, e.0, e.1, group, hub, e.3.birth, surface, admission)? {
+                        return Ok((take status, None, Said))
+                    }
+                }
+                if e.4 && allowed {
                     let ending = end_replaced_service(
                         mut tx,
                         e.0,
@@ -1487,11 +1586,10 @@ fn apply_service(
                         needs_policy,
                     )?
                     if let Some((take status, take order)) = take ending {
-                        return Ok((take status, Some(take order), true))
+                        return Ok((take status, Some(take order), Ending))
                     }
                 }
             }
-            let hub = group_of(e.1.root, issuer.incarnation)
             let (
                 take result,
                 take service,
@@ -1520,11 +1618,11 @@ fn apply_service(
             if let Status(_) | Control | Resolve = e.3.change {} else {
                 st(store.put(mut tx, e.0.place_services, service_key(e.1, e.3.birth), service))?
             }
-            Ok((take result, take order, false))
+            Ok((take result, take order, Changed))
         },
     )
     match decided(mut h, take made) {
-        Ok((data, take order, ending)) => {
+        Ok((data, take order, turn)) => {
             if let Error(_) = synced(mut h) {
                 return place_unavailable()
             }
@@ -1610,12 +1708,15 @@ fn apply_service(
                     sync_edge_routes(mut h, false, mut out)
                 }
             }
-            if ending {
-                return place_tag(PLACE_BUSY)
+            match turn {
+                Ending => place_tag(PLACE_BUSY),
+                Said => clone(data),
+                Changed => {
+                    let mut answer = place_tag(PLACE_OK)
+                    list.append(mut answer, data)
+                    take answer
+                },
             }
-            let mut answer = place_tag(PLACE_OK)
-            list.append(mut answer, data)
-            take answer
         },
         Error(Unknown) => place_tag(PLACE_GONE),
         Error(Denied(_)) => place_tag(PLACE_DENIED),

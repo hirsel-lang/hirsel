@@ -1088,6 +1088,15 @@ handle and the fields below. Any other generation returns tag 4 unsent. A field 
 trailer: u64 parameter index, u64 prefix count, each prefix as a field, then
 nine zero bytes.
 
+On the stream a request frame is u8 27, u64 id and the request. Its answer is
+u8 130, the id, a u8 tag and a payload. Ids share the link sequence. Up to 8
+requests are in progress at once, apart from the eight call slots, and answers
+come in any order. A request that finds all 8 taken waits at most 10 seconds
+and then returns tag 27 unsent, with an empty payload. The launcher returns tag 27 with a u64
+length and a text when it did nothing because an earlier change of the same
+Place had no answer in 10 seconds. Tag 28 has the same payload, for opcodes 16
+and 26 only: the birth has a different exposure, which the text describes.
+
 | Opcode | Request | Right | Fields |
 | --- | --- | --- | --- |
 | 1 | ensure | 1 | key, u8 room, seed, 16-byte operation, template |

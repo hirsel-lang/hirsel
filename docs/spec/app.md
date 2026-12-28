@@ -562,6 +562,12 @@ ends the old publication, closes its connections and answers `Busy` until that e
 is complete, so repeat the call. Otherwise it answers `Busy` until a holder of End
 has ended the old publication. A publication of the current activation is never
 ended this way.
+A birth has one open exposure. `places.expose` with the same surface, origins (in any
+order) and admission answers the site that is open, also after a restart of the host or the
+manager. An `expose` that differs changes nothing and answers `Exposed(text)`, which names
+each difference. To change a site, expose it the same way to get it, end it with
+`places.end`, then expose it anew. While an earlier exposure is still ending, `expose`
+answers `Busy`.
 For either admission mode the author chooses the Wire permission.
 `Subscribe` grants no calls. `Calls(false)` admits fresh calls and
 `Calls(true)` also permits requests for recovery. Permission alone creates

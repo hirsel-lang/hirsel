@@ -101,7 +101,7 @@ pub type Report: send =
     | ListenerReady(u64)
     | PlacesFrame(u64, Bytes)
     // A management request longer than the Catalog's frames.
-    | PlacesTooLarge(u64)
+    | PlacesTooLarge(u64, u64)
     // The stream ended, or the child does not read its answers.
     | PlacesClosed(u64)
     | JournalOffered(u64, u64)
@@ -2331,7 +2331,10 @@ fn handle_report(mut l: State, take report: Report, mut out: List[Action]) {
                 }
             }
         },
-        PlacesTooLarge(op) => list.push(mut out, AnswerPlaces(op, [STATUS_UNAVAILABLE])),
+        PlacesTooLarge(
+            op,
+            id,
+        ) => list.push(mut out, AnswerPlaces(op, places_managed_answer(id, [STATUS_UNAVAILABLE]))),
         PlacesClosed(op) => places_lost(mut l, op, mut out),
         HandoverFrame(op, fd, room, take frame) => {
             handover_received(mut l, op, fd, room, take frame, mut out)
@@ -4316,8 +4319,6 @@ fn give_back(rooms: Rooms, take room: Bytes, lent: bool) {
 type PlacesReader: send {
     op: u64,
     input: Receiver[ReadHalf],
-    // Held while a management request waits for its answer.
-    managing: Receiver[()],
     rooms: ReaderRooms,
     to: Sender[Feed]
 }
@@ -4339,16 +4340,8 @@ fn skip(mut input: ReadHalf, count: u64) -> bool waits {
     true
 }
 
-// The child sends one management request at a time, so its largest frame is in
-// memory at most once.
 fn read_places(take seed: PlacesReader) -> () waits {
-    let PlacesReader(
-        op,
-        input: take opened,
-        managing: take managing,
-        rooms: take rooms,
-        to: take to,
-    ) = take seed
+    let PlacesReader(op, input: take opened, rooms: take rooms, to: take to) = take seed
     let Ok(take half) = channel.receive(opened) else {
         return
     }
@@ -4361,22 +4354,22 @@ fn read_places(take seed: PlacesReader) -> () waits {
         }
         let size: u64 = list.word_le(head, 0)
         let opcode = head[8]
-        let numbered = opcode == PLACES_LINK_CANCEL
-            || opcode == PLACES_LINK_OPEN
-            || opcode >= PLACES_CONFIRM && opcode <= PLACES_WITHDRAW
-        let limit = if numbered {
-            PLACES_NUMBERED_BYTES
+        let limit = if opcode == PLACES_MANAGE {
+            9 + PLACES_MANAGED_BYTES
         } else {
-            PLACES_MANAGED_BYTES
+            PLACES_NUMBERED_BYTES
         }
-        if size == 0 || !numbered && result.is_err(channel.try_receive(managing)) {
+        if size == 0 {
             break
         }
         if size > limit {
-            if numbered || !skip(mut input, size - 1) {
+            let mut id: Bytes = list.with_capacity(8)
+            if opcode != PLACES_MANAGE
+                || result.unwrap_or(net.read_exact(mut input, mut id, 8, Never), false) == false
+                || !skip(mut input, size - 9) {
                 break
             }
-            if let Error(_) = channel.send(to, Observed(PlacesTooLarge(op))) {
+            if let Error(_) = channel.send(to, Observed(PlacesTooLarge(op, list.word_le(id, 0)))) {
                 return
             }
             continue
@@ -4388,11 +4381,7 @@ fn read_places(take seed: PlacesReader) -> () waits {
     let _ = channel.send(to, Observed(PlacesClosed(op)))
 }
 
-fn write_places(
-    take opened: Receiver[WriteHalf],
-    take answers: Receiver[Bytes],
-    take managing: Sender[()],
-) -> () waits {
+fn write_places(take opened: Receiver[WriteHalf], take answers: Receiver[Bytes]) -> () waits {
     let Ok(take half) = channel.receive(opened) else {
         return
     }
@@ -4400,11 +4389,6 @@ fn write_places(
     while let Ok(take body) = channel.receive(answers) {
         let mut head: Bytes = list.new()
         std.codec.put_u64(mut head, list.len(body))
-        // The child may send its next request as soon as it reads this answer.
-        if list.len(body) != 0 && body[0] != PLACES_ANSWER {
-            // wake-only: a full slot already admits the next request; closed means the reader ended.
-            let _ = channel.try_send(managing, ())
-        }
         if list.len(body) == 0 || result.is_err(net.send_all(mut output, head, body, Never)) {
             return
         }
@@ -4650,36 +4634,20 @@ fn open_places(tasks: Tasks, op: u64, to: Sender[Feed]) -> Option[(PlacesStream,
     let (give_input, take input): (Sender[ReadHalf], Receiver[ReadHalf]) = channel.new(1)
     let (give_output, take output): (Sender[WriteHalf], Receiver[WriteHalf]) = channel.new(1)
     let (answers, take queued): (Sender[Bytes], Receiver[Bytes]) = channel.new(32)
-    let (idle, take managing): (Sender[()], Receiver[()]) = channel.new(1)
-    // try_send-drop-ok: the new channel holds one item and its receiver is still held here.
-    let _ = channel.try_send(idle, ())
     let (take rooms, take reader_rooms) = new_rooms()
     let Ok(
         take reading,
     ) = task.try_spawn(
         tasks,
         bytes CHILD_READER_BYTES,
-        PlacesReader(
-            op,
-            input: take input,
-            managing: take managing,
-            rooms: take reader_rooms,
-            to: channel.sender(to),
-        ),
+        PlacesReader(op, input: take input, rooms: take reader_rooms, to: channel.sender(to)),
         read_places,
     ) else {
         return None
     }
     let Ok(
         take writing,
-    ) = task.try_spawn(
-        tasks,
-        bytes CHILD_TASK_BYTES,
-        take output,
-        take queued,
-        take idle,
-        write_places,
-    ) else {
+    ) = task.try_spawn(tasks, bytes CHILD_TASK_BYTES, take output, take queued, write_places) else {
         let _ = task.cancel_join(take reading)
         return None
     }

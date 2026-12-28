@@ -1824,7 +1824,7 @@ store ID as recovery evidence.
 with its payload: 13 `SourceMissing`, 14 `NoHistory`, 15 `Target` with exactly one byte (0 `Past`,
 1 `Future`, 2 `NoData`, 3 `InGap`, 4 `BelowFloor`, 5 `VersionAbsent`), 16 `Unverified`, 17
 `Damaged`, 18 `Unsupported`, 19 `Full(ForkPhysicalBytes)`, 20 `CutMismatch`, 21 `CutExpired`, 22
-`Full(CutBudget)`, 23 `UnheldGeneration`, 24 `UnheldBinding` and 26 `SourceStopped`, beside the statuses 1 to 6 and 10
+`Full(CutBudget)`, 23 `UnheldGeneration`, 24 `UnheldBinding`, 26 `SourceStopped` and 27 `Waited` with its text, beside the statuses 1 to 6 and 10
 that `ensure` also uses. `runner.fork_refused_reply` encodes them for the Catalog, which stores a
 fork's terminal refusal in this form and returns the stored bytes to every matching retry.
 
