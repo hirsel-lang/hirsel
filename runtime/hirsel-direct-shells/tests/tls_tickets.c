@@ -194,7 +194,7 @@ static void resume_case(Word ctx, uint16_t port, const struct ClientCase *t) {
         assert(digest == UINT64_C(0x8b3111cfc81c633c));
         Buffer a = {"p=tls-server-end-point,,n=,r=A",30,0}, b = {"r=AB,s=c2FsdA==,i=4096",22,0}, none = {0};
         Word secret = seal(ctx, (Buffer){"pencil",6,0}, "tls_send(alpha.test)");
-        Word args[] = {halves.written, secret, (Word)&a, (Word)&b, (Word)&none, (Word)&none, 0,0,0};
+        Word args[] = {halves.written, secret, (Word)&a, (Word)&b, (Word)&none, (Word)&none, 4096, 1000000, 0,0,0};
         Word pending = ok(hirsel_core_host_io(ctx, 238, 0, args, 0, 0));
         assert(!ok(hirsel_core_host_io(ctx, 238, pending, NULL, 3, 0)));
         hirsel_core_secret_drop(ctx, secret);

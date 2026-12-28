@@ -294,7 +294,7 @@ static void check_verified(Word ctx, Word net, Word listener, Word clock, unsign
             Buffer last = text("r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096");
             Buffer bound = text("p=tls-server-end-point,,n=user,r=rOprNGfwEbeRWgbNEkqO"), none = {0};
             Word secret = ok(hirsel_core_secret_seal(ctx, &password, &use, 0));
-            Word proof[] = {halves.written, secret, (Word)&first, (Word)&last, (Word)&none, (Word)&none, 1, clock, 10};
+            Word proof[] = {halves.written, secret, (Word)&first, (Word)&last, (Word)&none, (Word)&none, 4096, 1000000, 1, clock, 10};
             proof[2] = (Word)&bound;
             assert(hirsel_core_host_io(ctx, 238, 0, proof, 0, 0).error == (j ? 1u : 4u));
             proof[2] = (Word)&first;
