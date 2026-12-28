@@ -99,6 +99,8 @@ pub fn compose() -> app.App {
 
 Each authority is separate. `app.create` permits ensuring and listing. `app.manage` adds only the named rights, which must be nonempty and distinct. `app.publish` permits at most that many published versions. Without a publisher the configuration's code is pinned and a release needs its attested recipe.
 
+A created Place gets its files with its published version. Set the byte limit with `app.asset_bytes` and allow a grant such as `ReadOnlyDir("reference")` for the program's `reference: Dir` parameter. A holder with `app.publish` starts the upload with `places.begin_assets` and puts the result of `places.finish_assets` in `Tree.assets`. For an App archive, declare `app.place_assets` on the Local source Place and use `app.publication(configuration, source)`. Declaring `app.place_assets` directly on the configuration is an error.
+
 - Holders of one configuration share one namespace and must state the same limit.
 - A created Place requires a positive `app.memory` ceiling. In a packed class, that is one cgroup ceiling for all of the class's Places on an installed host. In a dedicated class, it is the ceiling of each instance. Its key is a lowercase identifier of at most 64 bytes, starting with a letter.
 - `app.memory` applies on an installed host, which refuses the workload when it cannot set the applicable limit. `hirsel dev` runs every Place without it and says so at its start.
