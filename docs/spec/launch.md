@@ -4106,7 +4106,9 @@ unanswered calls of a `Ref` and everything made from it. Zero validity or credit
 limit of that kind. `places.revoke(r, timeout_ms)` closes the `Ref` and its descendants at
 once, and its parent and siblings keep working. `Ok` means that every request already sent
 through them was answered. After `Deadline` or `InDoubt` the `Ref` is still closed, and
-revoking again waits again.
+revoking again waits again. A weaker `Ref` has no right of its own: one made from a
+`places.ref` reference is confirmed, at first and on each renewal, only while its holder
+still has `Refer`.
 
 `places.delegate` gives another birth a durable grant and answers its number. It needs
 the `Delegate` right. An attenuated or received `Ref` can delegate the same or fewer rights
