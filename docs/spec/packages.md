@@ -1389,8 +1389,9 @@ Roots are always written in full.
 | two roots for one version | `hirsel: <id> <version> is two roots:` then `  <path> = sha256:<A>` and `  <path> = sha256:<B>`, in path order |
 | missing lock | `hirsel: hirsel.lock is missing under --locked; run hirsel lock` (or `--frozen`) |
 | stale lock | `hirsel: hirsel.lock is stale under --locked:` (or `--frozen`) then the change lines of section 8 and the command to refresh the lock |
-| offline, absent | `hirsel: <id> sha256:<P> is not in the package store, and --offline does not fetch (source <source>)` |
-| offline, damaged | `hirsel: <id> sha256:<P> is damaged in the package store, and --offline does not fetch (source <source>)` |
+| offline, absent | `hirsel: <id> sha256:<P> is not in the package store, and --offline does not fetch (source <source>); run hirsel fetch .` |
+| offline, damaged | `hirsel: <id> sha256:<P> is damaged in the package store, and --offline does not fetch (source <source>); run hirsel fetch .` |
+| offline, missing Git commit record | `hirsel: missing Git commit record for <source> at sha256:<P>; run hirsel fetch .` |
 | bad compressed entry | `hirsel: <id>: <source> is not a package archive: bad compressed entry <i>: <rule>`, the rule one of `not one Zstandard frame`, `no content size`, `content size <n> over <content byte limit>`, `window <n> over <window limit>`, `needs a dictionary`, `checksum mismatch`, `inflates to <n> bytes, not <m>`, `entries inflate past <archive byte limit>` (section 7) |
 | pack, local | `hirsel: <manifest>: <name> is a local name. Offline packing requires a scoped name such as example.com/pkg. Registry enrollment is only required to publish.` |
 | pack, displaced edge | `hirsel: pack: <binder> binds <id> sha256:<P> exactly, but this workspace builds it with sha256:<Q>; republish <binder> against sha256:<Q> or select sha256:<P>` |

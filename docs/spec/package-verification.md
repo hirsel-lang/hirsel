@@ -247,7 +247,7 @@ checked as the effective binding, and a version that two contents can both claim
 empty, and its stderr is exactly:
 
 ```text
-hirsel: fixture.test/json@1 sha256:65374024d8f6e9d7d7009854b26d9eb03b8373221eba96853dfbb6f5b8be3727 is not in the package store, and --offline does not fetch (source url:https://hirsel.invalid/jx.hpkg)
+hirsel: fixture.test/json@1 sha256:65374024d8f6e9d7d7009854b26d9eb03b8373221eba96853dfbb6f5b8be3727 is not in the package store, and --offline does not fetch (source url:https://hirsel.invalid/jx.hpkg); run hirsel fetch .
 ```
 
 `.invalid` never resolves, so a command that tried to fetch would report `fetching … failed`
@@ -775,7 +775,7 @@ another root; one that applies `export-ignore` loses `wrap.hirsel`; one that fol
    f66e1d462e989a62d14fb9683a52f923105d86a6`, step 2 exits 2 with exactly
    `hirsel: fixture.test/wrap@1: fetching git:https://alpha.test/r1#f66e1d462e989a62d14fb9683a52f923105d86a6/wrap failed: the server would not send commit f66e1d462e989a62d14fb9683a52f923105d86a6`.
 6. `hirsel check app --frozen --package-store S` over an empty S exits 2 with exactly
-   `hirsel: fixture.test/wrap@1 sha256:35f96cf9d1a2c255f014d268fe823e2df1f845362b459a46b7a6098e6e848fb3 is not in the package store, and --offline does not fetch (source git:https://alpha.test/r1#f66e1d462e989a62d14fb9683a52f923105d86a6/wrap)`,
+   `hirsel: fixture.test/wrap@1 sha256:35f96cf9d1a2c255f014d268fe823e2df1f845362b459a46b7a6098e6e848fb3 is not in the package store, and --offline does not fetch (source git:https://alpha.test/r1#f66e1d462e989a62d14fb9683a52f923105d86a6/wrap); run hirsel fetch .`,
    and the request log is empty.
 
 7. With `info/refs` on `alpha.test` redirecting to the same repository on a second fixture
@@ -878,7 +878,7 @@ git+https://alpha.test/r1?dir=wrap#f66e1d462e989a62d14fb9683a52f923105d86a6` bin
 - `hirsel lock ./app`, `hirsel lock ./app --locked` and `hirsel check app` exit 2 with exactly
   `hirsel: fixture.test/wrap@1: git:https://alpha.test/r1#a6e69b706db36ff48b7fdb9fa5849c47c2e5c1f6/wrap holds sha256:91f6f563e3b585182a7770dc57d684d8a811f5850a6abe5f1257b0ddbaa94d20, but the binding pins sha256:35f96cf9d1a2c255f014d268fe823e2df1f845362b459a46b7a6098e6e848fb3`;
 - `hirsel check app --frozen` exits 2 with exactly
-  `hirsel: fixture.test/wrap@1 sha256:35f96cf9d1a2c255f014d268fe823e2df1f845362b459a46b7a6098e6e848fb3 is not in the package store, and --offline does not fetch (source git:https://alpha.test/r1#a6e69b706db36ff48b7fdb9fa5849c47c2e5c1f6/wrap)`;
+  `hirsel: fixture.test/wrap@1 sha256:35f96cf9d1a2c255f014d268fe823e2df1f845362b459a46b7a6098e6e848fb3 is not in the package store, and --offline does not fetch (source git:https://alpha.test/r1#a6e69b706db36ff48b7fdb9fa5849c47c2e5c1f6/wrap); run hirsel fetch .`;
 - the manifest and the lock are left as they were.
 
 `hirsel update wrap` then writes root W2 beside `rev` C2, still with no `ref`. After it,
