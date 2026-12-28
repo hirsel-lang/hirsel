@@ -527,6 +527,16 @@ def link_shells(cli: Path, root: Path = ROOT) -> Shells:
         kept = {name: data for name, (_, data) in held.items()}
         return {**{name: kept[name] for name in kept if name.endswith("_shell")},
                 "exec_runtime": (kept["exec"], kept["exec_helper"])}
+    shells = _link_every_shell(cli, root)
+    # An edit during the link could have reached only some of the shells.
+    if key() == asked:
+        files = {name: data for name, data in shells.items() if name != "exec_runtime"}
+        files["exec"], files["exec_helper"] = shells["exec_runtime"]
+        _keep("linked-shells", asked, {name: (0o400, data) for name, data in files.items()})
+    return shells
+
+
+def _link_every_shell(cli: Path, root: Path) -> Shells:
     with _linker_work(root, "shell-driver") as work, ThreadPoolExecutor(max(6, _cycle_jobs())) as pool:
         runtime = _runtime_driver(root, cli, work)
         launcher = pool.submit(build_launcher_shell, cli, root, runtime)
@@ -534,13 +544,25 @@ def link_shells(cli: Path, root: Path = ROOT) -> Shells:
         recording, memory, observing = (pool.submit(build_variant_shell, cli, root, runtime, variant)
                                         for variant in ("recording", "memory", "profile"))
         tasks, exec_runtime = direct.result()
-        shells = {"launcher_shell": launcher.result(), "tasks_shell": tasks, "recording_shell": recording.result(),
-                  "memory_shell": memory.result(), "observing_shell": observing.result()}
-    # An edit during the link could have reached only some of the shells.
-    if key() == asked:
-        files = {**shells, "exec": exec_runtime[0], "exec_helper": exec_runtime[1]}
-        _keep("linked-shells", asked, {name: (0o400, data) for name, data in files.items()})
-    return {**shells, "exec_runtime": exec_runtime}
+        return {"launcher_shell": launcher.result(), "tasks_shell": tasks, "recording_shell": recording.result(),
+                "memory_shell": memory.result(), "observing_shell": observing.result(), "exec_runtime": exec_runtime}
+
+
+def _link_shells_with_seed(seed: Path, root: Path) -> Shells:
+    """The core shells of this checkout, linked with a `seed` that may be older than the checkout's std.
+
+    The seed checks the driver against its own std.app.Fact. The driver does not use the App archive codec, whose
+    record layout belongs to the checkout's std, so a scratch copy leaves that module out."""
+    if not _links_every_shell():
+        return link_shells(seed, root)
+    with _linker_work(root, "seed-shells") as work:
+        tree = work / "tree"
+        for name in ("compiler", "core", "runtime", "tools", "docs"):
+            shutil.copytree(root / name, tree / name, symlinks=True)
+        manifest = tree / "compiler/hirsel-source/hirsel.hdata"
+        rows = manifest.read_text().splitlines(keepends=True)
+        manifest.write_text("".join(row for row in rows if '("app_archive.hirsel", "app_archive"),' not in row))
+        return _link_every_shell(seed, tree)
 
 
 def stage_shell_kit(dest: Path, *, root: Path = ROOT, seed: Path, reuse: Path | None = None,
@@ -567,7 +589,7 @@ def stage_shell_kit(dest: Path, *, root: Path = ROOT, seed: Path, reuse: Path | 
             # These shells have another ABI. A CLI staged without shells cannot build the linker's driver, which
             # needs a Tasks shell; the seed has its own.
             shutil.rmtree(dest, ignore_errors=True)
-            guess = link_shells(seed, root)
+            guess = _link_shells_with_seed(seed, root)
             _stage_from_seed(dest, root=root, seed=seed, **_pins_known_to(seed, guess), **remote)
             shells = link_shells(cli, root)
     else:
