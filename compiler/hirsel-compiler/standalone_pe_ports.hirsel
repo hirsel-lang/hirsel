@@ -268,7 +268,15 @@ const FN_UDP_LEAVE: u64 = FN_PROVIDERS_END + 129
 
 const FN_SERVED_UDP_BIND_GROUP: u64 = FN_PROVIDERS_END + 130
 
-const FN_PORTS_END: u64 = FN_PROVIDERS_END + 131
+const FN_NAME_TEXT: u64 = FN_PROVIDERS_END + 131
+
+const FN_HELLO_FITS: u64 = FN_PROVIDERS_END + 132
+
+const FN_VERIFIED_FITS: u64 = FN_PROVIDERS_END + 133
+
+const FN_SERVED_TLS: u64 = FN_PROVIDERS_END + 134
+
+const FN_PORTS_END: u64 = FN_PROVIDERS_END + 135
 
 const CELL_PORT: u64 = 2
 
@@ -336,6 +344,9 @@ const R_OUT_ROWS: i64 = 312
 // The packed client chain of OP_PRESENT, whose length is word 5.
 const R_CHAIN: i64 = R_OUT_ROWS
 
+// The ASK_ words of OP_VERIFY, on the stack of the task that waits.
+const R_ASK: i64 = R_OUT_ROWS
+
 // The UDP socket's own S_FAMILY, S_SLOT and S_RECEIVING. A stamped receive
 // keeps the domain its stamp must name in the first.
 const R_FAMILY: i64 = 320
@@ -396,6 +407,12 @@ const OP_UDP_SEND: u64 = 24
 
 const OP_UDP_LOCAL: u64 = 25
 
+const OP_HELLO: u64 = 26
+
+const OP_SERVE: u64 = 27
+
+const OP_VERIFY: u64 = 28
+
 const OP_UDP_TRY_RECV: u64 = 29
 
 const OP_PRESENT: u64 = 30
@@ -432,6 +449,8 @@ const REPLY_ADDRESS: i32 = 16
 const REPLY_UDP_SOCKETS: i32 = 17
 
 const REPLY_UDP_PACKETS: i32 = 18
+
+const REPLY_ACCEPTED: i32 = 19
 
 const REPLY_STAMPED: i32 = 20
 
@@ -480,7 +499,8 @@ const S_KEY: i64 = 8
 
 const S_ID: i64 = 16
 
-// 4 for a whole stream, otherwise its live halves: 1 reads and 2 writes.
+// 4 for a whole stream and 8 for one lent to a Hello, otherwise its live
+// halves: 1 reads and 2 writes.
 const S_STATE: i64 = 24
 
 const S_SECURED: i64 = 32
@@ -512,7 +532,10 @@ const S_NET: i64 = 352
 // One more than the port a stream was connected to, and 0 for any other socket.
 const S_PEER_PORT: i64 = 360
 
-const S_BYTES: u64 = 368
+// The port a listener has, which the sockets it accepts keep.
+const S_LOCAL_PORT: i64 = 368
+
+const S_BYTES: u64 = 376
 
 const S_CHARGE: i32 = 32
 
@@ -787,6 +810,10 @@ fn win_port_functions(
     ir.push(mut functions, emit_win32_udp_dispatch()?)
     ir.push(mut functions, emit_win32_udp_leave()?)
     ir.push(mut functions, win_served_udp_socket(Group)?)
+    ir.push(mut functions, win_name_text()?)
+    ir.push(mut functions, win_hello_fits()?)
+    ir.push(mut functions, win_verified_fits()?)
+    ir.push(mut functions, win_served_tls()?)
     if list.len(functions) != FN_PORTS_END {
         return Error("unexpected Win32 runtime size after port functions")
     }
@@ -1164,7 +1191,15 @@ fn win_call_payload(prefix: bool) -> Result[Win64DirectFunction, String] {
     net_load(mut a, machine.RDX, machine.R10, R_FIELDS)
     net_load(mut a, machine.RSI, machine.R10, R_FIELDS + 8)
     net_branch_imm(mut a, machine.R11, int.truncate::[u64, i32](OP_RESOLVE), CC_E, resolve)
-    for op in [OP_SEND, OP_HANDSHAKE, OP_PRESENT, OP_SEND_SECRET, OP_UDP_SEND] {
+    for op in [
+        OP_SEND,
+        OP_HANDSHAKE,
+        OP_PRESENT,
+        OP_SEND_SECRET,
+        OP_UDP_SEND,
+        OP_SERVE,
+        OP_VERIFY,
+    ] {
         net_branch_imm(mut a, machine.R11, int.truncate::[u64, i32](op), CC_E, fields)
     }
     net_jump(mut a, refused)
@@ -1175,6 +1210,17 @@ fn win_call_payload(prefix: bool) -> Result[Win64DirectFunction, String] {
     net_place(mut a, fields)
     net_branch_imm(mut a, machine.RAX, 1, CC_E, append)
     net_branch_imm(mut a, machine.RAX, 2, CC_E, second)
+    // The roots a server asks for, and the name when it expects one.
+    let unasked = net_label(mut a)
+    net_branch_imm(mut a, machine.R11, int.truncate::[u64, i32](OP_VERIFY), CC_NE, unasked)
+    net_load(mut a, machine.RCX, machine.R10, R_ASK)
+    for (field, at) in [(3i32, ASK_ROOTS), (4i32, ASK_EXPECTED)] {
+        net_load(mut a, machine.RDX, machine.RCX, at)
+        net_load(mut a, machine.RSI, machine.RCX, at + 8)
+        net_branch_imm(mut a, machine.RAX, field, CC_E, append)
+    }
+    net_jump(mut a, refused)
+    net_place(mut a, unasked)
     net_branch_imm(mut a, machine.RAX, 4, CC_E, chain)
     // A send with secrets has no bytes under field 0.
     net_branch_zero(mut a, machine.RAX, CC_NE, refused)
@@ -1303,18 +1349,26 @@ fn win_port_fill(packets: bool) -> Result[Win64DirectFunction, String] {
     net_branch_zero(mut a, machine.RAX, CC_NE, done)
     net_load(mut a, machine.RAX, machine.R14, R_WORDS)
     if !packets {
-        for op in [OP_RESOLVE, OP_RECV, OP_TCP_OPTIONS, OP_TCP_INFO, OP_RECV_STAMPED] {
+        for op in [OP_RESOLVE, OP_RECV, OP_HELLO, OP_TCP_OPTIONS, OP_TCP_INFO, OP_RECV_STAMPED] {
             net_branch_imm(mut a, machine.RAX, int.truncate::[u64, i32](op), CC_E, accepts)
         }
-        // Only the receipt of a TLS profile fills a handshake.
+        // The receipt of a TLS profile fills a handshake, and then the name that
+        // a server verified.
         let other = net_label(mut a)
         let secures = net_label(mut a)
-        net_branch_imm(mut a, machine.RAX, int.truncate::[u64, i32](OP_PRESENT), CC_E, secures)
-        net_branch_imm(mut a, machine.RAX, int.truncate::[u64, i32](OP_HANDSHAKE), CC_NE, other)
+        let profiled = net_label(mut a)
+        net_imm(mut a, machine.RCX, 0)
+        for op in [OP_HANDSHAKE, OP_PRESENT, OP_SERVE] {
+            net_branch_imm(mut a, machine.RAX, int.truncate::[u64, i32](op), CC_E, secures)
+        }
+        net_branch_imm(mut a, machine.RAX, int.truncate::[u64, i32](OP_VERIFY), CC_NE, other)
+        net_imm(mut a, machine.RCX, VERIFIED_BYTES)
         net_place(mut a, secures)
         net_load(mut a, machine.RAX, machine.R14, R_WORDS + 48)
-        net_branch_zero(mut a, machine.RAX, CC_E, done)
+        net_branch_zero(mut a, machine.RAX, CC_E, profiled)
         net_imm(mut a, machine.RAX, RECEIPT_BYTES)
+        net_place(mut a, profiled)
+        net_op(mut a, OP_ADD, machine.RAX, machine.RCX)
         net_jump(mut a, bounded)
         net_place(mut a, other)
     }
@@ -1397,11 +1451,13 @@ fn win_port_fill(packets: bool) -> Result[Win64DirectFunction, String] {
 fn win_port_reply() -> Result[Win64DirectFunction, String] {
     let mut a = net_begin([machine.RBX, machine.R12, machine.R13, machine.R14, machine.R15], 0, 4)?
     let client = net_label(mut a)
+    let hello = net_label(mut a)
     let handshake = net_label(mut a)
     let clocked = net_label(mut a)
     let provided = net_label(mut a)
     let present = net_label(mut a)
     let secured = net_label(mut a)
+    let agreed = net_label(mut a)
     let negotiated = net_label(mut a)
     let unprofiled = net_label(mut a)
     let none = net_label(mut a)
@@ -1453,7 +1509,7 @@ fn win_port_reply() -> Result[Win64DirectFunction, String] {
         net_store(mut a, machine.R14, R_REPLY + i * 8, machine.RAX)
     }
     net_load(mut a, machine.RAX, machine.R14, R_WORDS)
-    for op in [OP_HANDSHAKE, OP_PRESENT] {
+    for op in [OP_HELLO, OP_HANDSHAKE, OP_PRESENT, OP_SERVE, OP_VERIFY] {
         net_branch_imm(mut a, machine.RAX, int.truncate::[u64, i32](op), CC_E, handshake)
     }
     net_mov(mut a, machine.RCX, machine.R14)
@@ -1469,7 +1525,16 @@ fn win_port_reply() -> Result[Win64DirectFunction, String] {
     net_branch_imm(mut a, machine.RCX, 9, CC_B, commit)
     net_jump(mut a, wrong)
     net_place(mut a, secured)
+    net_load(mut a, machine.RCX, machine.R14, R_WORDS)
+    net_branch_imm(mut a, machine.RCX, int.truncate::[u64, i32](OP_HELLO), CC_E, hello)
+    let mutual = net_label(mut a)
+    let tagged = net_label(mut a)
+    net_branch_imm(mut a, machine.RCX, int.truncate::[u64, i32](OP_SERVE), CC_NE, mutual)
+    net_branch_imm(mut a, machine.RAX, REPLY_ACCEPTED, CC_NE, wrong)
+    net_jump(mut a, tagged)
+    net_place(mut a, mutual)
     net_branch_imm(mut a, machine.RAX, REPLY_SECURED, CC_NE, wrong)
+    net_place(mut a, tagged)
     receipt_check(mut a, machine.R14, negotiated, unprofiled)
     net_place(mut a, unprofiled)
     net_store_imm(mut a, machine.R14, R_REPLY, 1)
@@ -1482,10 +1547,20 @@ fn win_port_reply() -> Result[Win64DirectFunction, String] {
     net_branch_zero(mut a, machine.RCX, CC_E, none)
     net_branch_imm(mut a, machine.RCX, 1, CC_NE, wrong)
     net_load(mut a, machine.RCX, machine.R14, R_COUNT)
-    net_branch_rr(mut a, machine.RAX, machine.RCX, CC_B, commit)
+    net_branch_rr(mut a, machine.RAX, machine.RCX, CC_B, agreed)
     net_jump(mut a, wrong)
     net_place(mut a, none)
     net_branch_zero(mut a, machine.RAX, CC_NE, wrong)
+    net_place(mut a, agreed)
+    net_load(mut a, machine.RAX, machine.R14, R_WORDS)
+    net_branch_imm(mut a, machine.RAX, int.truncate::[u64, i32](OP_VERIFY), CC_NE, commit)
+    win_call(mut a, FN_VERIFIED_FITS, [ArgReg(machine.R14), ArgReg(machine.R15)])
+    net_branch_zero(mut a, machine.RAX, CC_NE, commit)
+    net_jump(mut a, wrong)
+    net_place(mut a, hello)
+    net_branch_imm(mut a, machine.RAX, REPLY_COUNT, CC_NE, wrong)
+    win_call(mut a, FN_HELLO_FITS, [ArgReg(machine.R14)])
+    net_branch_zero(mut a, machine.RAX, CC_E, wrong)
     net_place(mut a, commit)
     net_store_imm(
         mut a,
@@ -1518,43 +1593,72 @@ fn win_port_reply() -> Result[Win64DirectFunction, String] {
 // Go to `ok` when the handshake asked for no profile or the staged receipt is
 // one that profile allows, and to `bad` otherwise. Uses the volatile registers.
 fn receipt_check(mut a: NetCode, request: u8, ok: u64, bad: u64) {
+    let sized = net_label(mut a)
+    let trusted = net_label(mut a)
     let strict = net_label(mut a)
     let hybrid = net_label(mut a)
     let modern = net_label(mut a)
+    let older = net_label(mut a)
+    let sound = net_label(mut a)
+    let op = machine.R11
     net_load(mut a, machine.R8, request, R_WORDS + 48)
     net_branch_zero(mut a, machine.R8, CC_E, ok)
+    net_load(mut a, op, request, R_WORDS)
     net_load(mut a, machine.RAX, request, R_STAGE_LEN)
-    net_branch_imm(mut a, machine.RAX, int.truncate::[u64, i32](RECEIPT_BYTES), CC_NE, bad)
+    net_branch_imm(mut a, machine.RAX, int.truncate::[u64, i32](RECEIPT_BYTES), CC_E, sized)
+    net_branch_imm(mut a, machine.RAX, int.truncate::[u64, i32](RECEIPT_BYTES), CC_B, bad)
+    // The name that a server verified follows its receipt.
+    net_branch_imm(mut a, op, int.truncate::[u64, i32](OP_VERIFY), CC_NE, bad)
+    net_place(mut a, sized)
     net_load(mut a, machine.R9, request, R_STAGE)
     emit_load_mem(mut a.code, machine.RAX, machine.R9, 0, 2, false)
     net_branch_rr(mut a, machine.RAX, machine.R8, CC_NE, bad)
-    // Word 4 is 1 for the system's roots, whose tag is 1, and 0 for others.
+    // The trust tag is 1 for the system's roots, 2 for others and 3 for none.
+    // Word 4 of a client is 1 for the system's.
     net_byte(mut a, machine.RAX, machine.R9, 8)
+    for (server, trust) in [(OP_SERVE, 3i32), (OP_VERIFY, 2i32)] {
+        let other = net_label(mut a)
+        net_branch_imm(mut a, op, int.truncate::[u64, i32](server), CC_NE, other)
+        net_branch_imm(mut a, machine.RAX, trust, CC_NE, bad)
+        net_jump(mut a, trusted)
+        net_place(mut a, other)
+    }
     net_load(mut a, machine.RCX, request, R_WORDS + 32)
     net_op(mut a, OP_ADD, machine.RAX, machine.RCX)
     net_branch_imm(mut a, machine.RAX, 2, CC_NE, bad)
+    net_place(mut a, trusted)
     emit_load_mem(mut a.code, machine.RAX, machine.R9, 2, 2, false)
     emit_load_mem(mut a.code, machine.RCX, machine.R9, 4, 2, false)
     emit_load_mem(mut a.code, machine.RDX, machine.R9, 6, 2, false)
     net_byte(mut a, machine.R10, machine.R9, 9)
     net_branch_imm(mut a, machine.R8, 0x100, CC_NE, strict)
     net_branch_zero(mut a, machine.RDX, CC_E, bad)
-    net_branch_imm(mut a, machine.R10, 1, CC_A, bad)
-    net_branch_imm(mut a, machine.RAX, 0x303, CC_E, ok)
-    net_branch_imm(mut a, machine.RAX, 0x304, CC_E, ok)
+    net_branch_imm(mut a, machine.RAX, 0x304, CC_NE, older)
+    // Only a handshake without a client certificate can resume.
+    net_branch_zero(mut a, machine.R10, CC_E, ok)
+    net_branch_imm(mut a, machine.R10, 1, CC_NE, bad)
+    net_branch_imm(mut a, op, int.truncate::[u64, i32](OP_SERVE), CC_E, ok)
+    net_branch_imm(mut a, op, int.truncate::[u64, i32](OP_HANDSHAKE), CC_E, ok)
+    net_jump(mut a, bad)
+    // Only a client without a certificate can fall back to TLS 1.2.
+    net_place(mut a, older)
+    net_branch_imm(mut a, machine.RAX, 0x303, CC_NE, bad)
+    net_branch_imm(mut a, op, int.truncate::[u64, i32](OP_HANDSHAKE), CC_NE, bad)
+    net_place(mut a, sound)
+    net_branch_zero(mut a, machine.R10, CC_E, ok)
     net_jump(mut a, bad)
     net_place(mut a, strict)
     net_branch_imm(mut a, machine.RAX, 0x304, CC_NE, bad)
     net_branch_imm(mut a, machine.RDX, 0x1302, CC_NE, bad)
-    net_branch_zero(mut a, machine.R10, CC_NE, bad)
     net_branch_imm(mut a, machine.R8, 0x101, CC_E, hybrid)
     net_branch_imm(mut a, machine.R8, 0x102, CC_E, modern)
     net_jump(mut a, bad)
     net_place(mut a, hybrid)
-    net_branch_imm(mut a, machine.RCX, 0x11ec, CC_E, ok)
+    net_branch_imm(mut a, machine.RCX, 0x11ec, CC_E, sound)
     net_jump(mut a, bad)
     net_place(mut a, modern)
-    net_branch_imm(mut a, machine.RCX, 0x202, CC_E, ok)
+    net_branch_imm(mut a, machine.RCX, 0x202, CC_E, sound)
+    net_jump(mut a, bad)
 }
 
 fn port_fail_request(mut a: NetCode, request: u8) {
@@ -1865,7 +1969,9 @@ fn win_request_deliver() -> Result[Win64DirectFunction, String] {
     let tcp_read = net_label(mut a)
     let stamped_recv = net_label(mut a)
     let handshake = net_label(mut a)
+    let hello = net_label(mut a)
     let accepted = net_label(mut a)
+    let exhausted = net_label(mut a)
     let denied = net_label(mut a)
     let done = net_label(mut a)
     net_mov(mut a, machine.R12, machine.RCX)
@@ -1887,10 +1993,49 @@ fn win_request_deliver() -> Result[Win64DirectFunction, String] {
         CC_E,
         stamped_recv,
     )
-    for op in [OP_HANDSHAKE, OP_PRESENT] {
+    net_branch_imm(mut a, machine.RAX, int.truncate::[u64, i32](OP_HELLO), CC_E, hello)
+    for op in [OP_HANDSHAKE, OP_PRESENT, OP_SERVE, OP_VERIFY] {
         net_branch_imm(mut a, machine.RAX, int.truncate::[u64, i32](op), CC_E, handshake)
     }
     net_jump(mut a, accepted)
+
+    // One block holds the HELLO_ words, the list of offers and the bytes both
+    // borrow, so it can outlive the port.
+    net_place(mut a, hello)
+    net_load(mut a, machine.RDI, machine.R12, R_COUNT)
+    net_mov(mut a, machine.R14, machine.RDI)
+    emit_shl_imm8(mut a.code, machine.R14, 5)
+    net_load(mut a, machine.RCX, machine.R12, R_STAGE_LEN)
+    net_op(mut a, OP_ADD, machine.RCX, machine.R14)
+    emit_add_imm32(mut a.code, machine.RCX, HELLO_BYTES)
+    net_call(mut a, FN_HEAP_ALLOC)
+    net_branch_zero(mut a, machine.RAX, CC_E, exhausted)
+    net_store(mut a, machine.RBX, 0, machine.RAX)
+    net_store(mut a, machine.RAX, HELLO_NAME_LEN, machine.RSI)
+    net_store(mut a, machine.RAX, HELLO_COUNT, machine.RDI)
+    port_add(mut a, machine.RBX, machine.RAX, HELLO_BYTES)
+    net_op(mut a, OP_ADD, machine.R14, machine.RBX)
+    win_call(
+        mut a,
+        FN_MOVE_BYTES,
+        [ArgReg(machine.R14), ArgReg(machine.R15), ArgWord(machine.R12, R_STAGE_LEN)],
+    )
+    net_op(mut a, OP_ADD, machine.R14, machine.RSI)
+    net_mov(mut a, machine.R10, machine.RDI)
+    emit_shl_imm8(mut a.code, machine.R10, 3)
+    net_op(mut a, OP_ADD, machine.R10, machine.RBX)
+    let offer = net_here(mut a)
+    net_branch_zero(mut a, machine.RDI, CC_E, accepted)
+    net_store(mut a, machine.RBX, 0, machine.R10)
+    net_byte(mut a, machine.RAX, machine.R14, 0)
+    emit_add_imm32(mut a.code, machine.R14, 1)
+    net_store(mut a, machine.R10, 0, machine.R14)
+    net_store(mut a, machine.R10, 8, machine.RAX)
+    net_op(mut a, OP_ADD, machine.R14, machine.RAX)
+    emit_add_imm32(mut a.code, machine.RBX, 8)
+    emit_add_imm32(mut a.code, machine.R10, 24)
+    emit_sub_imm32(mut a.code, machine.RDI, 1)
+    net_jump(mut a, offer)
 
     // The receipt without its profile, which the client already knows.
     net_place(mut a, handshake)
@@ -2066,6 +2211,9 @@ fn win_request_deliver() -> Result[Win64DirectFunction, String] {
     net_place(mut a, accepted)
     net_imm(mut a, machine.RAX, 0)
     net_jump(mut a, done)
+    net_place(mut a, exhausted)
+    net_imm(mut a, machine.RAX, NET_EXHAUSTED)
+    net_jump(mut a, done)
     net_place(mut a, denied)
     net_imm(mut a, machine.RAX, NET_DENIED)
     net_place(mut a, done)
@@ -2173,6 +2321,17 @@ fn win_port_withdraw() -> Result[Win64DirectFunction, String] {
     net_branch_zero(mut a, machine.RCX, CC_E, done)
     net_load(mut a, machine.RAX, machine.RCX, 0)
     net_store(mut a, machine.R12, int.widen(PORT_SOCKETS), machine.RAX)
+    // The program can still borrow the name of a TLS stream's peer.
+    let unnamed = net_label(mut a)
+    for at in [S_SECURED, S_NAME_LEN] {
+        net_load(mut a, machine.RAX, machine.RCX, at)
+        net_branch_zero(mut a, machine.RAX, CC_E, unnamed)
+    }
+    emit_direct_load_data(mut a.code, mut a.relocs, machine.RAX, DATA_NAMED)
+    net_store(mut a, machine.RCX, 0, machine.RAX)
+    emit_direct_store_data(mut a.code, mut a.relocs, DATA_NAMED, machine.RCX)
+    net_jump(mut a, next)
+    net_place(mut a, unnamed)
     net_call(mut a, FN_SOCKET_FREE)
     net_jump(mut a, next)
     net_place(mut a, done)
@@ -2182,7 +2341,7 @@ fn win_port_withdraw() -> Result[Win64DirectFunction, String] {
 // Drops the served end of a port, or a call nobody answered. A provided clock
 // without its hand stands still until its provider ends.
 fn win_port_drop() -> Result[Win64DirectFunction, String] {
-    let mut a = net_begin([], 0, 4)?
+    let mut a = net_begin([], 8, 4)?
     let provided = net_label(mut a)
     let call = net_label(mut a)
     let waiting = net_label(mut a)
@@ -2193,7 +2352,16 @@ fn win_port_drop() -> Result[Win64DirectFunction, String] {
     net_branch_imm(mut a, machine.RAX, 1, CC_E, provided)
     let hello = net_label(mut a)
     net_branch_imm(mut a, machine.RAX, 0x2000, CC_E, hello)
+    let unread = net_label(mut a)
+    net_branch_imm(mut a, machine.RAX, HELLO_TAG, CC_E, unread)
     net_call(mut a, FN_SERVED_DROP)
+    net_jump(mut a, done)
+    net_place(mut a, unread)
+    hello_take(mut a, machine.RCX, 8)
+    net_call(mut a, FN_SOCKET_FIND)
+    net_branch_zero(mut a, machine.RAX, CC_E, done)
+    net_store_imm(mut a, machine.R10, S_STATE, 4)
+    win_call(mut a, FN_SOCKET_DROP, [ArgKept(8)])
     net_jump(mut a, done)
     net_place(mut a, hello)
     net_call(mut a, FN_TLS_HELLO_DROP)
@@ -2255,6 +2423,21 @@ fn win_socket_find() -> Result[Win64DirectFunction, String] {
     net_place(mut a, done)
     net_mov(mut a, machine.RAX, machine.R10)
     net_finish(take a, "socket_find")
+}
+
+// R10 = the kept row of the stream `key` whose port has gone, and R11 = the link
+// that holds it. Uses RAX.
+fn named_find(mut a: NetCode, key: u8, missing: u64) {
+    let found = net_label(mut a)
+    emit_direct_lea_data(mut a.code, mut a.relocs, machine.R11, DATA_NAMED)
+    let walk = net_here(mut a)
+    net_load(mut a, machine.R10, machine.R11, 0)
+    net_branch_zero(mut a, machine.R10, CC_E, missing)
+    net_load(mut a, machine.RAX, machine.R10, S_KEY)
+    net_branch_rr(mut a, machine.RAX, key, CC_E, found)
+    net_mov(mut a, machine.R11, machine.R10)
+    net_jump(mut a, walk)
+    net_place(mut a, found)
 }
 
 // (port, provider's id) -> a socket with its row in R10, or 0 with the error
@@ -2437,6 +2620,7 @@ fn win_socket_join() -> Result[Win64DirectFunction, String] {
 fn win_socket_drop() -> Result[Win64DirectFunction, String] {
     let mut a = net_begin([machine.RBX, machine.R12, machine.R13, machine.R14], 0, 4)?
     let live = net_label(mut a)
+    let gone = net_label(mut a)
     let half = net_label(mut a)
     let kept = net_label(mut a)
     let unlink = net_label(mut a)
@@ -2445,7 +2629,7 @@ fn win_socket_drop() -> Result[Win64DirectFunction, String] {
     net_mov(mut a, machine.R12, machine.RCX)
     socket_if_live(mut a, machine.R12, live)
     net_call(mut a, FN_SOCKET_FIND)
-    net_branch_zero(mut a, machine.R10, CC_E, done)
+    net_branch_zero(mut a, machine.R10, CC_E, gone)
     net_mov(mut a, machine.R13, machine.R10)
     net_mov(mut a, machine.R14, machine.R11)
     emit_and_imm32(mut a.code, machine.R12, 3)
@@ -2491,6 +2675,26 @@ fn win_socket_drop() -> Result[Win64DirectFunction, String] {
     net_place(mut a, silent)
     net_mov(mut a, machine.RCX, machine.RBX)
     net_call(mut a, FN_HEAP_FREE)
+    net_jump(mut a, done)
+    // A whole stream goes at once, and a half once the other has.
+    net_place(mut a, gone)
+    let named = net_label(mut a)
+    net_mov(mut a, machine.RCX, machine.R12)
+    emit_and_imm32(mut a.code, machine.RCX, 0xfffffffcu32)
+    named_find(mut a, machine.RCX, done)
+    emit_and_imm32(mut a.code, machine.R12, 3)
+    net_branch_zero(mut a, machine.R12, CC_NE, named)
+    net_imm(mut a, machine.R12, 4)
+    net_place(mut a, named)
+    net_load(mut a, machine.RAX, machine.R10, S_STATE)
+    net_mov(mut a, machine.RCX, machine.RAX)
+    net_op(mut a, OP_AND, machine.RCX, machine.R12)
+    net_op(mut a, OP_XOR, machine.RAX, machine.RCX)
+    net_store(mut a, machine.R10, S_STATE, machine.RAX)
+    net_branch_zero(mut a, machine.RAX, CC_NE, done)
+    net_load(mut a, machine.RAX, machine.R10, 0)
+    net_store(mut a, machine.R11, 0, machine.RAX)
+    win_call(mut a, FN_SOCKET_FREE, [ArgReg(machine.R10)])
     net_jump(mut a, done)
     net_place(mut a, live)
     net_mov(mut a, machine.RCX, machine.R12)
@@ -3002,6 +3206,121 @@ fn win_ip_text() -> Result[Win64DirectFunction, String] {
     net_finish(take a, "ip_text")
 }
 
+// Add to RCX what `pack_chain` writes of the chain at word `at` of the arguments
+// in R14. Uses RAX, R10 and R11.
+fn chain_size(mut a: NetCode, at: i64) {
+    let sized = net_label(mut a)
+    net_load(mut a, machine.R10, machine.R14, at)
+    net_load(mut a, machine.R11, machine.R10, 8)
+    net_load(mut a, machine.R10, machine.R10, 0)
+    let certificate = net_here(mut a)
+    net_branch_zero(mut a, machine.R11, CC_E, sized)
+    net_load(mut a, machine.RAX, machine.R10, 0)
+    net_load(mut a, machine.RAX, machine.RAX, 8)
+    net_op(mut a, OP_ADD, machine.RCX, machine.RAX)
+    emit_add_imm32(mut a.code, machine.RCX, 4)
+    emit_add_imm32(mut a.code, machine.R10, 8)
+    emit_sub_imm32(mut a.code, machine.R11, 1)
+    net_jump(mut a, certificate)
+    net_place(mut a, sized)
+}
+
+// Pack the chain at word `at` of the arguments in R14 behind the request in RBX,
+// each certificate after its length, and point `field` there. RDI = the length.
+// Uses RSI.
+fn pack_chain(mut a: NetCode, at: i64, to: i32, field: i64) {
+    port_add(mut a, machine.RDI, machine.RBX, to)
+    net_store(mut a, machine.RBX, field, machine.RDI)
+    net_imm(mut a, machine.RSI, 0)
+    let pack = net_here(mut a)
+    let whole_chain = net_label(mut a)
+    net_load(mut a, machine.R10, machine.R14, at)
+    net_load(mut a, machine.RAX, machine.R10, 8)
+    net_branch_rr(mut a, machine.RSI, machine.RAX, CC_AE, whole_chain)
+    net_load(mut a, machine.R10, machine.R10, 0)
+    net_mov(mut a, machine.RAX, machine.RSI)
+    emit_shl_imm8(mut a.code, machine.RAX, 3)
+    net_op(mut a, OP_ADD, machine.R10, machine.RAX)
+    net_load(mut a, machine.R10, machine.R10, 0)
+    net_load(mut a, machine.R8, machine.R10, 8)
+    emit_store_mem(mut a.code, machine.RDI, 0, machine.R8, 4)
+    port_add(mut a, machine.RCX, machine.RDI, 4)
+    net_load(mut a, machine.RDX, machine.R10, 0)
+    net_mov(mut a, machine.RDI, machine.RCX)
+    net_op(mut a, OP_ADD, machine.RDI, machine.R8)
+    net_call(mut a, FN_MOVE_BYTES)
+    emit_add_imm32(mut a.code, machine.RSI, 1)
+    net_jump(mut a, pack)
+    net_place(mut a, whole_chain)
+    net_load(mut a, machine.RAX, machine.RBX, field)
+    net_op(mut a, OP_SUB, machine.RDI, machine.RAX)
+}
+
+// Pack the offers at word `at` of the arguments in R14 behind the request in RBX
+// as payload field 2: length-prefixed, at most 16 and all different. RSI is the
+// end of the wire list and RDI the index.
+fn pack_offers(mut a: NetCode, at: i64, to: i32, invalid: u64) {
+    let offered = net_label(mut a)
+    net_load(mut a, machine.RAX, machine.R14, at)
+    net_load(mut a, machine.RAX, machine.RAX, 8)
+    net_branch_imm(mut a, machine.RAX, 16, CC_A, invalid)
+    net_store(mut a, machine.RBX, R_COUNT, machine.RAX)
+    port_add(mut a, machine.RSI, machine.RBX, to)
+    net_store(mut a, machine.RBX, R_FIELDS + 16, machine.RSI)
+    net_imm(mut a, machine.RDI, 0)
+    let offer = net_here(mut a)
+    net_load(mut a, machine.RAX, machine.RBX, R_COUNT)
+    net_branch_rr(mut a, machine.RDI, machine.RAX, CC_AE, offered)
+    net_load(mut a, machine.R10, machine.R14, at)
+    net_load(mut a, machine.R10, machine.R10, 0)
+    net_mov(mut a, machine.RAX, machine.RDI)
+    emit_shl_imm8(mut a.code, machine.RAX, 3)
+    net_op(mut a, OP_ADD, machine.R10, machine.RAX)
+    net_load(mut a, machine.R10, machine.R10, 0)
+    net_load(mut a, machine.R11, machine.R10, 8)
+    net_load(mut a, machine.R10, machine.R10, 0)
+    net_mov(mut a, machine.RAX, machine.R11)
+    emit_sub_imm32(mut a.code, machine.RAX, 1)
+    net_branch_imm(mut a, machine.RAX, 255, CC_AE, invalid)
+    net_load(mut a, machine.RCX, machine.RBX, R_FIELDS + 16)
+    let fresh = net_label(mut a)
+    let other = net_label(mut a)
+    let earlier = net_here(mut a)
+    net_branch_rr(mut a, machine.RCX, machine.RSI, CC_AE, fresh)
+    net_byte(mut a, machine.RDX, machine.RCX, 0)
+    emit_add_imm32(mut a.code, machine.RCX, 1)
+    net_branch_rr(mut a, machine.RDX, machine.R11, CC_NE, other)
+    net_imm(mut a, machine.R8, 0)
+    let same = net_here(mut a)
+    net_branch_rr(mut a, machine.R8, machine.RDX, CC_AE, invalid)
+    net_mov(mut a, machine.RAX, machine.RCX)
+    net_op(mut a, OP_ADD, machine.RAX, machine.R8)
+    net_byte(mut a, machine.RAX, machine.RAX, 0)
+    net_mov(mut a, machine.R9, machine.R10)
+    net_op(mut a, OP_ADD, machine.R9, machine.R8)
+    net_byte(mut a, machine.R9, machine.R9, 0)
+    emit_add_imm32(mut a.code, machine.R8, 1)
+    net_branch_rr(mut a, machine.RAX, machine.R9, CC_E, same)
+    net_place(mut a, other)
+    net_op(mut a, OP_ADD, machine.RCX, machine.RDX)
+    net_jump(mut a, earlier)
+    net_place(mut a, fresh)
+    emit_store_mem(mut a.code, machine.RSI, 0, machine.R11, 1)
+    emit_add_imm32(mut a.code, machine.RSI, 1)
+    net_mov(mut a, machine.RCX, machine.RSI)
+    net_mov(mut a, machine.RDX, machine.R10)
+    net_mov(mut a, machine.R8, machine.R11)
+    net_op(mut a, OP_ADD, machine.RSI, machine.R11)
+    net_call(mut a, FN_MOVE_BYTES)
+    emit_add_imm32(mut a.code, machine.RDI, 1)
+    net_jump(mut a, offer)
+    net_place(mut a, offered)
+    net_load(mut a, machine.RAX, machine.RBX, R_FIELDS + 16)
+    net_op(mut a, OP_SUB, machine.RSI, machine.RAX)
+    net_store(mut a, machine.RBX, R_FIELDS + 24, machine.RSI)
+    net_store(mut a, machine.RBX, R_WORDS + 24, machine.RSI)
+}
+
 // task_host_tls_connect*([code, net, data, mode, site], out[4]), where data is
 // [socket, name, trust, roots, alpn, until[3], profile, receipt, peer[4]], and
 // then [chain, key] when presenting and last the write half when tunnelling,
@@ -3048,10 +3367,6 @@ fn win_tls_dial() -> Result[Win64DirectFunction, String] {
     let timed_out = net_label(mut a)
     let judged = net_label(mut a)
     let trusted = net_label(mut a)
-    let named = net_label(mut a)
-    let numeric = net_label(mut a)
-    let dotted = net_label(mut a)
-    let offered = net_label(mut a)
     let invalid_name = net_label(mut a)
     let invalid_offer = net_label(mut a)
     let invalid_roots = net_label(mut a)
@@ -3182,18 +3497,7 @@ fn win_tls_dial() -> Result[Win64DirectFunction, String] {
     let sized = net_label(mut a)
     dial_presents(mut a, sized)
     // A provided request also carries its chain.
-    net_load(mut a, machine.R10, machine.R14, 112)
-    net_load(mut a, machine.R11, machine.R10, 8)
-    net_load(mut a, machine.R10, machine.R10, 0)
-    let certificate = net_here(mut a)
-    net_branch_zero(mut a, machine.R11, CC_E, sized)
-    net_load(mut a, machine.RAX, machine.R10, 0)
-    net_load(mut a, machine.RAX, machine.RAX, 8)
-    net_op(mut a, OP_ADD, machine.RCX, machine.RAX)
-    emit_add_imm32(mut a.code, machine.RCX, 4)
-    emit_add_imm32(mut a.code, machine.R10, 8)
-    emit_sub_imm32(mut a.code, machine.R11, 1)
-    net_jump(mut a, certificate)
+    chain_size(mut a, 112)
     net_place(mut a, sized)
     net_call(mut a, FN_HEAP_ALLOC)
     net_branch_zero(mut a, machine.RAX, CC_E, exhausted)
@@ -3215,66 +3519,7 @@ fn win_tls_dial() -> Result[Win64DirectFunction, String] {
     net_branch_zero(mut a, machine.RDX, CC_NE, raised)
     net_place(mut a, unchecked)
 
-    // Offers are length-prefixed, at most 16 and all different. RSI is the end
-    // of the wire list and RDI the index.
-    net_load(mut a, machine.RAX, machine.R14, 32)
-    net_load(mut a, machine.RAX, machine.RAX, 8)
-    net_branch_imm(mut a, machine.RAX, 16, CC_A, invalid_offer)
-    net_store(mut a, machine.RBX, R_COUNT, machine.RAX)
-    port_add(mut a, machine.RSI, machine.RBX, int.truncate::[u64, i32](R_BYTES + NAME_BYTES))
-    net_store(mut a, machine.RBX, R_FIELDS + 16, machine.RSI)
-    net_imm(mut a, machine.RDI, 0)
-    let offer = net_here(mut a)
-    net_load(mut a, machine.RAX, machine.RBX, R_COUNT)
-    net_branch_rr(mut a, machine.RDI, machine.RAX, CC_AE, offered)
-    net_load(mut a, machine.R10, machine.R14, 32)
-    net_load(mut a, machine.R10, machine.R10, 0)
-    net_mov(mut a, machine.RAX, machine.RDI)
-    emit_shl_imm8(mut a.code, machine.RAX, 3)
-    net_op(mut a, OP_ADD, machine.R10, machine.RAX)
-    net_load(mut a, machine.R10, machine.R10, 0)
-    net_load(mut a, machine.R11, machine.R10, 8)
-    net_load(mut a, machine.R10, machine.R10, 0)
-    net_mov(mut a, machine.RAX, machine.R11)
-    emit_sub_imm32(mut a.code, machine.RAX, 1)
-    net_branch_imm(mut a, machine.RAX, 255, CC_AE, invalid_offer)
-    net_load(mut a, machine.RCX, machine.RBX, R_FIELDS + 16)
-    let fresh = net_label(mut a)
-    let other = net_label(mut a)
-    let earlier = net_here(mut a)
-    net_branch_rr(mut a, machine.RCX, machine.RSI, CC_AE, fresh)
-    net_byte(mut a, machine.RDX, machine.RCX, 0)
-    emit_add_imm32(mut a.code, machine.RCX, 1)
-    net_branch_rr(mut a, machine.RDX, machine.R11, CC_NE, other)
-    net_imm(mut a, machine.R8, 0)
-    let same = net_here(mut a)
-    net_branch_rr(mut a, machine.R8, machine.RDX, CC_AE, invalid_offer)
-    net_mov(mut a, machine.RAX, machine.RCX)
-    net_op(mut a, OP_ADD, machine.RAX, machine.R8)
-    net_byte(mut a, machine.RAX, machine.RAX, 0)
-    net_mov(mut a, machine.R9, machine.R10)
-    net_op(mut a, OP_ADD, machine.R9, machine.R8)
-    net_byte(mut a, machine.R9, machine.R9, 0)
-    emit_add_imm32(mut a.code, machine.R8, 1)
-    net_branch_rr(mut a, machine.RAX, machine.R9, CC_E, same)
-    net_place(mut a, other)
-    net_op(mut a, OP_ADD, machine.RCX, machine.RDX)
-    net_jump(mut a, earlier)
-    net_place(mut a, fresh)
-    emit_store_mem(mut a.code, machine.RSI, 0, machine.R11, 1)
-    emit_add_imm32(mut a.code, machine.RSI, 1)
-    net_mov(mut a, machine.RCX, machine.RSI)
-    net_mov(mut a, machine.RDX, machine.R10)
-    net_mov(mut a, machine.R8, machine.R11)
-    net_op(mut a, OP_ADD, machine.RSI, machine.R11)
-    net_call(mut a, FN_MOVE_BYTES)
-    emit_add_imm32(mut a.code, machine.RDI, 1)
-    net_jump(mut a, offer)
-    net_place(mut a, offered)
-    net_load(mut a, machine.RAX, machine.RBX, R_FIELDS + 16)
-    net_op(mut a, OP_SUB, machine.RSI, machine.RAX)
-    net_store(mut a, machine.RBX, R_FIELDS + 24, machine.RSI)
-    net_store(mut a, machine.RBX, R_WORDS + 24, machine.RSI)
+    pack_offers(mut a, 32, int.truncate::[u64, i32](R_BYTES + NAME_BYTES), invalid_offer)
 
     // RSI = the digest of the roots, or 0 for the system's.
     net_imm(mut a, machine.RSI, 0)
@@ -3369,37 +3614,17 @@ fn win_tls_dial() -> Result[Win64DirectFunction, String] {
     net_call(mut a, FN_HEAP_FREE)
     net_jump(mut a, done)
     net_place(mut a, provided_tls)
-    net_byte(mut a, machine.RCX, machine.RBX, int.truncate::[u64, i64](R_BYTES))
-    net_branch_imm(mut a, machine.RCX, 2, CC_NE, numeric)
-    net_kept(mut a, machine.RDI, 72)
-    port_add(mut a, machine.RSI, machine.RBX, int.truncate::[u64, i32](R_BYTES) + 1)
-    net_jump(mut a, named)
-    // An IPv4 literal is already canonical.
-    net_place(mut a, numeric)
-    let quad = net_label(mut a)
-    net_branch_zero(mut a, machine.RCX, CC_E, quad)
-    port_add(mut a, machine.RCX, machine.RBX, int.truncate::[u64, i32](R_BYTES) + 1)
-    net_local(mut a, machine.RSI, 160)
-    net_mov(mut a, machine.RDX, machine.RSI)
-    net_call(mut a, FN_IP_TEXT)
+    win_call(
+        mut a,
+        FN_NAME_TEXT,
+        [
+            ArgNear(machine.RBX, int.truncate::[u64, i32](R_BYTES)),
+            ArgKept(72),
+            ArgNear(machine.R15, S_NAME),
+        ],
+    )
     net_mov(mut a, machine.RDI, machine.RAX)
-    net_jump(mut a, named)
-    net_place(mut a, quad)
-    net_load(mut a, machine.RAX, machine.R14, 8)
-    net_load(mut a, machine.RSI, machine.RAX, 0)
-    net_load(mut a, machine.RDI, machine.RAX, 8)
-    net_mov(mut a, machine.RAX, machine.RSI)
-    net_op(mut a, OP_ADD, machine.RAX, machine.RDI)
-    net_byte(mut a, machine.RAX, machine.RAX, -1)
-    net_branch_imm(mut a, machine.RAX, 46, CC_NE, dotted)
-    emit_sub_imm32(mut a.code, machine.RDI, 1)
-    net_place(mut a, dotted)
-    net_place(mut a, named)
     net_store(mut a, machine.R15, S_NAME_LEN, machine.RDI)
-    port_add(mut a, machine.RCX, machine.R15, S_NAME)
-    net_mov(mut a, machine.RDX, machine.RSI)
-    net_mov(mut a, machine.R8, machine.RDI)
-    net_call(mut a, FN_MOVE_BYTES)
     port_add(mut a, machine.RCX, machine.RBX, int.truncate::[u64, i32](R_BYTES))
     net_store(mut a, machine.RBX, R_FIELDS, machine.RCX)
     net_store(mut a, machine.RBX, R_FIELDS + 8, machine.RDI)
@@ -3412,36 +3637,7 @@ fn win_tls_dial() -> Result[Win64DirectFunction, String] {
     let packed = net_label(mut a)
     dial_presents(mut a, packed)
     net_store_imm(mut a, machine.RBX, R_WORDS, OP_PRESENT)
-    port_add(
-        mut a,
-        machine.RDI,
-        machine.RBX,
-        int.truncate::[u64, i32](R_BYTES + NAME_BYTES + OFFER_BYTES),
-    )
-    net_store(mut a, machine.RBX, R_CHAIN, machine.RDI)
-    net_imm(mut a, machine.RSI, 0)
-    let pack = net_here(mut a)
-    let whole_chain = net_label(mut a)
-    net_load(mut a, machine.R10, machine.R14, 112)
-    net_load(mut a, machine.RAX, machine.R10, 8)
-    net_branch_rr(mut a, machine.RSI, machine.RAX, CC_AE, whole_chain)
-    net_load(mut a, machine.R10, machine.R10, 0)
-    net_mov(mut a, machine.RAX, machine.RSI)
-    emit_shl_imm8(mut a.code, machine.RAX, 3)
-    net_op(mut a, OP_ADD, machine.R10, machine.RAX)
-    net_load(mut a, machine.R10, machine.R10, 0)
-    net_load(mut a, machine.R8, machine.R10, 8)
-    emit_store_mem(mut a.code, machine.RDI, 0, machine.R8, 4)
-    port_add(mut a, machine.RCX, machine.RDI, 4)
-    net_load(mut a, machine.RDX, machine.R10, 0)
-    net_mov(mut a, machine.RDI, machine.RCX)
-    net_op(mut a, OP_ADD, machine.RDI, machine.R8)
-    net_call(mut a, FN_MOVE_BYTES)
-    emit_add_imm32(mut a.code, machine.RSI, 1)
-    net_jump(mut a, pack)
-    net_place(mut a, whole_chain)
-    net_load(mut a, machine.RAX, machine.RBX, R_CHAIN)
-    net_op(mut a, OP_SUB, machine.RDI, machine.RAX)
+    pack_chain(mut a, 112, int.truncate::[u64, i32](R_BYTES + NAME_BYTES + OFFER_BYTES), R_CHAIN)
     net_store(mut a, machine.RBX, R_WORDS + 40, machine.RDI)
     net_place(mut a, packed)
     net_load(mut a, machine.RAX, machine.R15, S_ID)
@@ -3682,8 +3878,10 @@ fn win_send_secret() -> Result[Win64DirectFunction, String] {
     net_load(mut a, machine.R8, machine.R8, 8)
     net_call(mut a, FN_MARKS_VALID)
     net_branch_zero(mut a, machine.RAX, CC_E, denied)
-    net_load(mut a, machine.RAX, machine.R15, S_SECURED)
-    net_branch_zero(mut a, machine.RAX, CC_E, denied)
+    for at in [S_SECURED, S_NAME_LEN] {
+        net_load(mut a, machine.RAX, machine.R15, at)
+        net_branch_zero(mut a, machine.RAX, CC_E, denied)
+    }
     net_load(mut a, machine.RAX, machine.R15, S_SPENT)
     net_branch_zero(mut a, machine.RAX, CC_NE, spent)
     // Every secret must be meant for the host this stream was verified as. The
@@ -10142,6 +10340,9 @@ fn served_listener(mut a: NetCode, op: ServedOp, net: i64) {
     served_permit(mut a, net, machine.R10, 16, DIR_BIND, op.denied)
     served_adopt(mut a, op)
     socket_opened(mut a, net, None)
+    net_local(mut a, machine.R9, SERVED_REPLY)
+    net_load(mut a, machine.RAX, machine.R9, 40)
+    net_store(mut a, machine.R10, S_LOCAL_PORT, machine.RAX)
 }
 
 fn served_finish(
@@ -10237,7 +10438,7 @@ fn win_served_accept() -> Result[Win64DirectFunction, String] {
         op,
     ) = served_begin(
         [machine.RBX, machine.RSI, machine.RDI, machine.R12, machine.R13, machine.R14, machine.R15],
-        SERVED_REPLY,
+        SERVED_REPLY + 8,
         false,
     )?
     let mut a = take code
@@ -10245,6 +10446,8 @@ fn win_served_accept() -> Result[Win64DirectFunction, String] {
     served_until(mut a, op, 8)
     net_load(mut a, machine.RSI, machine.R15, S_TCP)
     net_load(mut a, machine.RDI, machine.R15, S_NET)
+    net_load(mut a, machine.RAX, machine.R15, S_LOCAL_PORT)
+    net_keep(mut a, SERVED_REPLY + 8, machine.RAX)
     served_request(mut a, op, OP_ACCEPT, true)
     port_deadline(mut a, machine.RBX, machine.R12, 8)
     served_issue(mut a, op, 32)
@@ -10259,6 +10462,8 @@ fn win_served_accept() -> Result[Win64DirectFunction, String] {
     served_adopt(mut a, op)
     net_store(mut a, machine.R10, S_TCP, machine.RSI)
     net_store(mut a, machine.R10, S_NET, machine.RDI)
+    net_kept(mut a, machine.RAX, SERVED_REPLY + 8)
+    net_store(mut a, machine.R10, S_LOCAL_PORT, machine.RAX)
     served_endpoint(mut a)
     served_finish(take a, op, 32, "served_accept")
 }
@@ -11052,11 +11257,14 @@ fn win_served_tcp_open(listens: bool) -> Result[Win64DirectFunction, String] {
     served_finish(take a, op, 32, name)
 }
 
-// Branch to `invalid` unless the string at `RBX + at` is 32 bytes long.
+// Local 288 = the string at `RBX + at`, or branch to `invalid` unless it is 32
+// bytes long. Uses RAX and RCX.
 fn rule_digest(mut a: NetCode, at: i64, invalid: u64) {
     net_load(mut a, machine.RAX, machine.RBX, at)
-    net_load(mut a, machine.RAX, machine.RAX, 8)
-    net_branch_imm(mut a, machine.RAX, 32, CC_NE, invalid)
+    net_load(mut a, machine.RCX, machine.RAX, 8)
+    net_branch_imm(mut a, machine.RCX, 32, CC_NE, invalid)
+    net_load(mut a, machine.RAX, machine.RAX, 0)
+    net_keep(mut a, 288, machine.RAX)
 }
 
 // R13 and R14 = the start and end of the string at `RBX + at`, or branch when
@@ -11090,7 +11298,7 @@ fn rule_ports(mut a: NetCode, low: i64) {
 
 // (rule, [rows, count, keys, key bytes]) -> 1 for a valid Rule, and its rows
 // added to the count and, unless `rows` is 0, written. One that nothing here
-// can use, for Unix sockets or client certificates, has none.
+// can use, for Unix sockets, has none.
 fn win_net_rule(validate: u64) -> Result[Win64DirectFunction, String] {
     let mut a = net_begin(
         [machine.RBX, machine.RSI, machine.RDI, machine.R12, machine.R13, machine.R14, machine.R15],
@@ -11118,10 +11326,10 @@ fn win_net_rule(validate: u64) -> Result[Win64DirectFunction, String] {
     }
     net_jump(mut a, ceiling)
 
-    // R15 = the kind of row each name makes, or 0. Local 288 is the digest that
-    // pins its roots, or 0.
+    // R15 = the kind of row each name makes. Local 288 is the digest that pins
+    // its roots, or 0.
     net_place(mut a, client)
-    net_imm(mut a, machine.R15, 0)
+    net_imm(mut a, machine.R15, GRANT_TLS_CLIENT)
     rule_digest(mut a, 32, invalid)
     let ported = net_label(mut a)
     net_jump(mut a, ported)
@@ -11130,9 +11338,6 @@ fn win_net_rule(validate: u64) -> Result[Win64DirectFunction, String] {
     net_load(mut a, machine.RAX, machine.RBX, 32)
     net_branch_zero(mut a, machine.RAX, CC_E, ported)
     rule_digest(mut a, 40, invalid)
-    net_load(mut a, machine.RAX, machine.RBX, 40)
-    net_load(mut a, machine.RAX, machine.RAX, 0)
-    net_keep(mut a, 288, machine.RAX)
     net_place(mut a, ported)
     net_load(mut a, machine.RAX, machine.RBX, 16)
     net_load(mut a, machine.RCX, machine.RBX, 24)
@@ -11149,7 +11354,6 @@ fn win_net_rule(validate: u64) -> Result[Win64DirectFunction, String] {
     let exact = net_label(mut a)
     let keyed = net_label(mut a)
     let named = net_label(mut a)
-    let advance = net_label(mut a)
     net_mov(mut a, machine.R12, machine.R13)
     let scan = net_here(mut a)
     net_branch_rr(mut a, machine.R12, machine.R14, CC_AE, ended)
@@ -11189,14 +11393,13 @@ fn win_net_rule(validate: u64) -> Result[Win64DirectFunction, String] {
     net_place(mut a, keyed)
     net_branch_imm(mut a, machine.RAX, 2, CC_NE, invalid)
     net_place(mut a, named)
-    net_branch_zero(mut a, machine.R15, CC_E, advance)
     let measured = net_label(mut a)
     rule_row(mut a, measured)
     net_mov(mut a, machine.RAX, machine.RSI)
     emit_shl_imm8(mut a.code, machine.RAX, 8)
     net_op(mut a, OP_OR, machine.RAX, machine.R15)
     let everywhere = net_label(mut a)
-    net_branch_imm(mut a, machine.R15, int.truncate::[u64, i32](GRANT_TLS), CC_NE, everywhere)
+    net_branch_imm(mut a, machine.R15, int.truncate::[u64, i32](GRANT_RESOLVE), CC_E, everywhere)
     rule_ports(mut a, 16)
     net_place(mut a, everywhere)
     net_store(mut a, machine.R10, 0, machine.RAX)
@@ -11237,7 +11440,6 @@ fn win_net_rule(validate: u64) -> Result[Win64DirectFunction, String] {
     net_load(mut a, machine.RAX, machine.RDI, 8)
     emit_add_imm32(mut a.code, machine.RAX, 1)
     net_store(mut a, machine.RDI, 8, machine.RAX)
-    net_place(mut a, advance)
     net_branch_rr(mut a, machine.R12, machine.R14, CC_AE, valid)
     port_add(mut a, machine.R13, machine.R12, 1)
     net_jump(mut a, pattern)
@@ -11631,4 +11833,565 @@ fn win_options_ceiling(udp: bool) -> Result[Win64DirectFunction, String] {
             "tcp_ceiling"
         },
     )
+}
+
+// What OP_VERIFY checks the client's name against: the roots and the expected
+// name as the server reads them, one more than the local port, one more than the
+// length of the expected key or 0, then the digest of the roots, the key and
+// the name.
+const ASK_ROOTS: i64 = 0
+
+const ASK_EXPECTED: i64 = 16
+
+const ASK_PORT: i64 = 32
+
+const ASK_WANT_LEN: i64 = 40
+
+const ASK_PIN: i32 = 48
+
+const ASK_WANT: i32 = 80
+
+const ASK_TEXT: i32 = 336
+
+const ASK_BYTES: u64 = 592
+
+const VERIFIED_BYTES: u64 = 253
+
+// A Hello of a provided socket is the address of its own block under this tag.
+const HELLO_TAG: i32 = 0x2001
+
+const HELLO_KEY: i64 = 0
+
+const HELLO_NAME_LEN: i64 = 8
+
+const HELLO_COUNT: i64 = 16
+
+const HELLO_BYTES: i32 = 24
+
+const HELLO_ROOM: u64 = 65788
+
+// `dst` = the block of the Hello in `src`.
+fn hello_block(mut a: NetCode, dst: u8, src: u8) {
+    net_mov(mut a, dst, src)
+    emit_shl_imm8(mut a.code, dst, 16)
+    emit_shr_imm8(mut a.code, dst, 16)
+}
+
+// Free the Hello in `hello`. Its socket is in RCX and local `socket`.
+fn hello_take(mut a: NetCode, hello: u8, socket: u64) {
+    hello_block(mut a, machine.RCX, hello)
+    net_load(mut a, machine.RAX, machine.RCX, HELLO_KEY)
+    net_keep(mut a, socket, machine.RAX)
+    net_call(mut a, FN_HEAP_FREE)
+    net_kept(mut a, machine.RCX, socket)
+}
+
+// (key of a name, its length, out) -> the length of the one text that has it.
+fn win_name_text() -> Result[Win64DirectFunction, String] {
+    let mut a = net_begin([machine.RBX, machine.RSI, machine.RDI], 64, 4)?
+    let v6 = net_label(mut a)
+    let dns = net_label(mut a)
+    let done = net_label(mut a)
+    net_mov(mut a, machine.RSI, machine.RCX)
+    net_mov(mut a, machine.RDI, machine.RDX)
+    net_mov(mut a, machine.RBX, machine.R8)
+    net_byte(mut a, machine.RAX, machine.RSI, 0)
+    net_branch_imm(mut a, machine.RAX, 1, CC_E, v6)
+    net_branch_imm(mut a, machine.RAX, 2, CC_E, dns)
+    // IPv4 is what follows the 7 bytes of ::ffff: in its mapped address.
+    emit_load_mem(mut a.code, machine.RAX, machine.RSI, 1, 4, false)
+    emit_shl_imm8(mut a.code, machine.RAX, 32)
+    net_imm(mut a, machine.RCX, 0xffff0000)
+    net_op(mut a, OP_OR, machine.RAX, machine.RCX)
+    net_keep(mut a, 8, machine.RAX)
+    net_imm(mut a, machine.RAX, 0)
+    net_keep(mut a, 16, machine.RAX)
+    win_call(mut a, FN_IP_TEXT, [ArgLocal(16), ArgLocal(64)])
+    port_add(mut a, machine.RDI, machine.RAX, -7)
+    net_local(mut a, machine.RSI, 64)
+    emit_add_imm32(mut a.code, machine.RSI, 6)
+    net_place(mut a, dns)
+    win_call(
+        mut a,
+        FN_MOVE_BYTES,
+        [ArgReg(machine.RBX), ArgNear(machine.RSI, 1), ArgReg(machine.RDI)],
+    )
+    net_mov(mut a, machine.RAX, machine.RDI)
+    net_jump(mut a, done)
+    net_place(mut a, v6)
+    win_call(mut a, FN_IP_TEXT, [ArgNear(machine.RSI, 1), ArgReg(machine.RBX)])
+    net_place(mut a, done)
+    net_finish(take a, "name_text")
+}
+
+// Local `hdr` = the String of the RSI bytes at `data`. Uses RAX and R10.
+fn name_view(mut a: NetCode, hdr: u64, data: u8, n: u8) {
+    net_local(mut a, machine.R10, hdr)
+    net_store(mut a, machine.R10, 0, data)
+    net_store(mut a, machine.R10, 8, n)
+    net_store_imm(mut a, machine.R10, 16, 0)
+}
+
+// (request) -> 1 when a hello reply's bytes are the DNS name its count covers,
+// or none, and then whole offers, whose number R_COUNT gets.
+fn win_hello_fits() -> Result[Win64DirectFunction, String] {
+    let key = 24 + NAME_BYTES
+    let mut a = net_begin([machine.RBX, machine.RSI, machine.RDI, machine.R12], key, 4)?
+    let offers = net_label(mut a)
+    let counted = net_label(mut a)
+    let wrong = net_label(mut a)
+    let done = net_label(mut a)
+    net_mov(mut a, machine.RBX, machine.RCX)
+    net_load(mut a, machine.R12, machine.RBX, R_STAGE)
+    net_load(mut a, machine.RSI, machine.RBX, R_REPLY + 8)
+    net_load(mut a, machine.RDI, machine.RBX, R_STAGE_LEN)
+    net_branch_rr(mut a, machine.RSI, machine.RDI, CC_A, wrong)
+    net_op(mut a, OP_SUB, machine.RDI, machine.RSI)
+    net_branch_imm(mut a, machine.RDI, 65535, CC_A, wrong)
+    net_branch_zero(mut a, machine.RSI, CC_E, offers)
+    name_view(mut a, 24, machine.R12, machine.RSI)
+    win_call(mut a, FN_WIN32_RESOLVE_KEY, [ArgLocal(24), ArgLocal(key)])
+    net_branch_rr(mut a, machine.RAX, machine.RSI, CC_NE, wrong)
+    net_local(mut a, machine.R9, key)
+    net_byte(mut a, machine.RAX, machine.R9, 0)
+    net_branch_imm(mut a, machine.RAX, 2, CC_NE, wrong)
+    emit_add_imm32(mut a.code, machine.R9, 1)
+    tls_check_equal(mut a, machine.R12, machine.R9, machine.RSI, wrong)
+    net_place(mut a, offers)
+    net_op(mut a, OP_ADD, machine.R12, machine.RSI)
+    net_op(mut a, OP_ADD, machine.RDI, machine.R12)
+    net_imm(mut a, machine.R8, 0)
+    let offer = net_here(mut a)
+    net_branch_rr(mut a, machine.R12, machine.RDI, CC_E, counted)
+    net_byte(mut a, machine.RAX, machine.R12, 0)
+    net_branch_zero(mut a, machine.RAX, CC_E, wrong)
+    emit_add_imm32(mut a.code, machine.R12, 1)
+    net_op(mut a, OP_ADD, machine.R12, machine.RAX)
+    net_branch_rr(mut a, machine.R12, machine.RDI, CC_A, wrong)
+    emit_add_imm32(mut a.code, machine.R8, 1)
+    net_jump(mut a, offer)
+    net_place(mut a, counted)
+    net_store(mut a, machine.RBX, R_COUNT, machine.R8)
+    net_imm(mut a, machine.RAX, 1)
+    net_jump(mut a, done)
+    net_place(mut a, wrong)
+    net_imm(mut a, machine.RAX, 0)
+    net_place(mut a, done)
+    net_finish(take a, "hello_fits")
+}
+
+// (request, its port) -> 1 when the client name that follows any receipt has its
+// one spelling, is the expected one and is granted. The stream then has it, even
+// if the port goes before the task that waits has its turn.
+fn win_verified_fits() -> Result[Win64DirectFunction, String] {
+    let key = 24 + NAME_BYTES
+    let text = key + NAME_BYTES
+    let size = text + 8
+    let mut a = net_begin(
+        [machine.RBX, machine.RSI, machine.RDI, machine.R12, machine.R13],
+        size,
+        6,
+    )?
+    let unprofiled = net_label(mut a)
+    let expected = net_label(mut a)
+    let fits = net_label(mut a)
+    let found = net_label(mut a)
+    let wrong = net_label(mut a)
+    let done = net_label(mut a)
+    net_mov(mut a, machine.RBX, machine.RCX)
+    net_mov(mut a, machine.R13, machine.RDX)
+    net_load(mut a, machine.R12, machine.RBX, R_ASK)
+    net_load(mut a, machine.RSI, machine.RBX, R_STAGE)
+    net_load(mut a, machine.RDI, machine.RBX, R_STAGE_LEN)
+    net_load(mut a, machine.RAX, machine.RBX, R_WORDS + 48)
+    net_branch_zero(mut a, machine.RAX, CC_E, unprofiled)
+    emit_add_imm32(mut a.code, machine.RSI, int.truncate::[u64, i32](RECEIPT_BYTES))
+    emit_sub_imm32(mut a.code, machine.RDI, int.truncate::[u64, i32](RECEIPT_BYTES))
+    net_place(mut a, unprofiled)
+    port_add(mut a, machine.RAX, machine.RDI, -1)
+    net_branch_imm(mut a, machine.RAX, int.truncate::[u64, i32](VERIFIED_BYTES), CC_AE, wrong)
+    name_view(mut a, 24, machine.RSI, machine.RDI)
+    win_call(mut a, FN_WIN32_RESOLVE_KEY, [ArgLocal(24), ArgLocal(key)])
+    net_branch_zero(mut a, machine.RAX, CC_E, wrong)
+    net_keep(mut a, size, machine.RAX)
+    win_call(mut a, FN_NAME_TEXT, [ArgLocal(key), ArgKept(size), ArgLocal(text)])
+    net_branch_rr(mut a, machine.RAX, machine.RDI, CC_NE, wrong)
+    net_local(mut a, machine.R9, text)
+    tls_check_equal(mut a, machine.RSI, machine.R9, machine.RDI, wrong)
+    net_load(mut a, machine.R8, machine.R12, ASK_WANT_LEN)
+    net_branch_zero(mut a, machine.R8, CC_E, expected)
+    net_kept(mut a, machine.RAX, size)
+    emit_add_imm32(mut a.code, machine.RAX, 1)
+    net_branch_rr(mut a, machine.RAX, machine.R8, CC_NE, wrong)
+    net_local(mut a, machine.R9, key)
+    port_add(mut a, machine.RDX, machine.R12, ASK_WANT)
+    tls_check_equal(mut a, machine.R9, machine.RDX, machine.R8, wrong)
+    net_place(mut a, expected)
+    win_call(
+        mut a,
+        FN_WIN32_RESOLVE_PERMIT,
+        [
+            ArgWord(machine.RBX, R_NET),
+            ArgLocal(key),
+            ArgKept(size),
+            ArgNum(GRANT_TLS_CLIENT),
+            ArgWord(machine.R12, ASK_PORT),
+            ArgNear(machine.R12, ASK_PIN),
+        ],
+    )
+    net_branch_zero(mut a, machine.RAX, CC_E, wrong)
+    net_load(mut a, machine.RCX, machine.RBX, R_WORDS + 8)
+    port_add(mut a, machine.R10, machine.R13, PORT_SOCKETS)
+    let walk = net_here(mut a)
+    net_load(mut a, machine.R10, machine.R10, 0)
+    net_branch_zero(mut a, machine.R10, CC_E, fits)
+    net_load(mut a, machine.RAX, machine.R10, S_ID)
+    net_branch_rr(mut a, machine.RAX, machine.RCX, CC_E, found)
+    net_jump(mut a, walk)
+    net_place(mut a, found)
+    net_store_imm(mut a, machine.R10, S_SECURED, 2)
+    net_store(mut a, machine.R10, S_NAME_LEN, machine.RDI)
+    port_add(mut a, machine.R13, machine.R10, S_NAME)
+    win_call(mut a, FN_MOVE_BYTES, [ArgReg(machine.R13), ArgReg(machine.RSI), ArgReg(machine.RDI)])
+    net_place(mut a, fits)
+    net_imm(mut a, machine.RAX, 1)
+    net_jump(mut a, done)
+    net_place(mut a, wrong)
+    net_imm(mut a, machine.RAX, 0)
+    net_place(mut a, done)
+    net_finish(take a, "verified_fits")
+}
+
+// task_host_tls_server([op, handle, data, mode, site], out[4]) of a provided
+// socket, with the data that `win_tls_server` lists. A handshake that fails takes
+// its socket with it.
+fn win_served_tls() -> Result[Win64DirectFunction, String] {
+    let socket = SERVED_REPLY + 8
+    let ask = socket + ASK_BYTES
+    let made = ask + 8
+    let port = made + 8
+    let (take code, op) = served_begin(win_saved(), port, false)?
+    let mut a = take code
+    let hello = net_label(mut a)
+    let named = net_label(mut a)
+    let accept = net_label(mut a)
+    let borrowed = net_label(mut a)
+    let asked = net_label(mut a)
+    let ready = net_label(mut a)
+    let lost = net_label(mut a)
+    let raised = net_label(mut a)
+    let exhausted = net_label(mut a)
+    let refused = net_label(mut a)
+    let undo = net_label(mut a)
+    let bad_name = net_label(mut a)
+    let bad_alpn = net_label(mut a)
+    let bad_roots = net_label(mut a)
+    let bad_chain = net_label(mut a)
+    let bad_profile = net_label(mut a)
+    net_zero_words(mut a, machine.R13, 4)
+    net_load(mut a, machine.R14, machine.R12, 16)
+    net_imm(mut a, machine.RBX, 0)
+    net_load(mut a, machine.RSI, machine.R14, 0)
+    net_load(mut a, machine.RAX, machine.R12, 24)
+    net_branch_zero(mut a, machine.RAX, CC_E, hello)
+    net_branch_imm(mut a, machine.RAX, 6, CC_E, named)
+    net_branch_imm(mut a, machine.RAX, 3, CC_AE, accept)
+
+    // Modes 1 and 2: the name or the offers, borrowed from the Hello.
+    net_load(mut a, machine.RDI, machine.R14, 8)
+    net_branch_zero(mut a, machine.RDI, CC_E, op.denied)
+    hello_block(mut a, machine.RSI, machine.RSI)
+    port_add(mut a, machine.R8, machine.RSI, HELLO_BYTES)
+    net_load(mut a, machine.R9, machine.RSI, HELLO_COUNT)
+    net_branch_imm(mut a, machine.RAX, 2, CC_E, borrowed)
+    emit_shl_imm8(mut a.code, machine.R9, 5)
+    net_op(mut a, OP_ADD, machine.R8, machine.R9)
+    net_load(mut a, machine.R9, machine.RSI, HELLO_NAME_LEN)
+    net_place(mut a, borrowed)
+    net_store(mut a, machine.RDI, 0, machine.R8)
+    net_store(mut a, machine.RDI, 8, machine.R9)
+    net_store_imm(mut a, machine.RDI, 16, 0)
+    net_store(mut a, machine.R13, 0, machine.RDI)
+    net_store(mut a, machine.R13, 16, machine.R9)
+    net_jump(mut a, op.done)
+
+    // Mode 6: the peer's name, which stays with the write half after its port.
+    net_place(mut a, named)
+    let kept = net_label(mut a)
+    net_load(mut a, machine.RDI, machine.R14, 8)
+    net_branch_zero(mut a, machine.RDI, CC_E, op.denied)
+    net_mov(mut a, machine.RAX, machine.RSI)
+    emit_and_imm32(mut a.code, machine.RAX, 3)
+    net_branch_imm(mut a, machine.RAX, 2, CC_NE, op.denied)
+    win_call(mut a, FN_SOCKET_FIND, [ArgReg(machine.RSI)])
+    net_branch_zero(mut a, machine.R10, CC_NE, kept)
+    port_add(mut a, machine.RCX, machine.RSI, -2)
+    named_find(mut a, machine.RCX, op.denied)
+    net_place(mut a, kept)
+    net_load(mut a, machine.RAX, machine.R10, S_STATE)
+    emit_and_imm32(mut a.code, machine.RAX, 2)
+    net_branch_zero(mut a, machine.RAX, CC_E, op.denied)
+    port_add(mut a, machine.R8, machine.R10, S_NAME)
+    net_load(mut a, machine.R9, machine.R10, S_NAME_LEN)
+    net_jump(mut a, borrowed)
+
+    // Mode 0: [socket, until[3]].
+    net_place(mut a, hello)
+    net_keep(mut a, socket, machine.RSI)
+    win_call(mut a, FN_SOCKET_FIND, [ArgReg(machine.RSI)])
+    net_branch_zero(mut a, machine.R10, CC_E, lost)
+    net_mov(mut a, machine.R15, machine.R10)
+    net_load(mut a, machine.RAX, machine.R11, CELL_HANDLE)
+    net_keep(mut a, port, machine.RAX)
+    net_load(mut a, machine.RAX, machine.R15, S_STATE)
+    net_branch_imm(mut a, machine.RAX, 4, CC_NE, refused)
+    net_load(mut a, machine.RAX, machine.R15, S_KEY)
+    net_branch_rr(mut a, machine.RAX, machine.RSI, CC_NE, refused)
+    // Only an accepted socket serves.
+    for at in [S_SECURED, S_PEER_PORT] {
+        net_load(mut a, machine.RAX, machine.R15, at)
+        net_branch_zero(mut a, machine.RAX, CC_NE, refused)
+    }
+    net_load(mut a, machine.RAX, machine.R14, 8)
+    net_branch_imm(mut a, machine.RAX, 1, CC_A, refused)
+    win_call(mut a, FN_HEAP_ALLOC, [ArgNum(R_BYTES)])
+    net_branch_zero(mut a, machine.RAX, CC_E, exhausted)
+    net_mov(mut a, machine.RBX, machine.RAX)
+    net_store_imm(mut a, machine.RBX, R_WORDS, OP_HELLO)
+    net_store_imm(mut a, machine.RBX, R_WORDS + 16, HELLO_ROOM)
+    net_local(mut a, machine.RAX, made)
+    net_store(mut a, machine.RBX, R_OUT, machine.RAX)
+    port_deadline(mut a, machine.RBX, machine.R14, 8)
+    served_tls_issue(mut a, port, raised, undo)
+    let unlent = net_label(mut a)
+    win_call(mut a, FN_SOCKET_FIND, [ArgKept(socket)])
+    net_branch_zero(mut a, machine.R10, CC_E, unlent)
+    net_store_imm(mut a, machine.R10, S_STATE, 8)
+    net_place(mut a, unlent)
+    net_kept(mut a, machine.R10, made)
+    net_kept(mut a, machine.RAX, socket)
+    net_store(mut a, machine.R10, HELLO_KEY, machine.RAX)
+    net_imm(mut a, machine.RAX, int.widen::[u32, u64](int.truncate::[i32, u32](HELLO_TAG)))
+    emit_shl_imm8(mut a.code, machine.RAX, 48)
+    net_op(mut a, OP_OR, machine.RAX, machine.R10)
+    net_store(mut a, machine.R13, 0, machine.RAX)
+    net_jump(mut a, op.done)
+
+    // Modes 3 to 5. The Hello becomes its socket again.
+    net_place(mut a, accept)
+    net_store_imm(mut a, machine.R14, 64, 0)
+    hello_take(mut a, machine.RSI, socket)
+    net_call(mut a, FN_SOCKET_FIND)
+    net_branch_zero(mut a, machine.R10, CC_E, lost)
+    net_mov(mut a, machine.R15, machine.R10)
+    net_load(mut a, machine.RAX, machine.R11, CELL_HANDLE)
+    net_keep(mut a, port, machine.RAX)
+    net_store_imm(mut a, machine.R15, S_STATE, 4)
+    net_load(mut a, machine.RAX, machine.R12, 24)
+    net_branch_imm(mut a, machine.RAX, 5, CC_E, asked)
+    net_branch_imm(mut a, machine.RAX, 4, CC_NE, ready)
+    // Mode 4: every key was made for tickets.
+    let plain = net_label(mut a)
+    net_load(mut a, machine.RAX, machine.R14, 56)
+    net_branch_zero(mut a, machine.RAX, CC_E, plain)
+    net_branch_imm(mut a, machine.RAX, 0x100, CC_NE, refused)
+    net_place(mut a, plain)
+    net_load(mut a, machine.RSI, machine.R14, 72)
+    net_branch_zero(mut a, machine.RSI, CC_E, refused)
+    net_imm(mut a, machine.RDI, 0)
+    let next_key = net_here(mut a)
+    net_load(mut a, machine.RAX, machine.RSI, 8)
+    net_branch_rr(mut a, machine.RDI, machine.RAX, CC_AE, ready)
+    tls_ticket_row(mut a, machine.R10, machine.RSI, machine.RDI)
+    net_load(mut a, machine.R11, machine.R10, 0)
+    secret_is_ticket(mut a, machine.R11, refused)
+    emit_add_imm32(mut a.code, machine.RDI, 1)
+    net_jump(mut a, next_key)
+
+    // Mode 5: `net` grants client certificates of these roots on this port.
+    net_place(mut a, asked)
+    for at in [104i64, 112i64, 120i64, 128i64] {
+        net_store_imm(mut a, machine.R14, at, 0)
+    }
+    net_local(mut a, machine.RSI, ask)
+    net_load(mut a, machine.RAX, machine.R15, S_LOCAL_PORT)
+    net_branch_zero(mut a, machine.RAX, CC_E, refused)
+    emit_add_imm32(mut a.code, machine.RAX, 1)
+    net_store(mut a, machine.RSI, ASK_PORT, machine.RAX)
+    net_load(mut a, machine.RDI, machine.R14, 16)
+    tls_check_server_auth(mut a, machine.RDI, refused)
+    net_load(mut a, machine.RAX, machine.R14, 88)
+    net_branch_imm(mut a, machine.RAX, 1, CC_A, refused)
+    net_load(mut a, machine.RCX, machine.R14, 72)
+    net_branch_zero(mut a, machine.RCX, CC_E, refused)
+    net_root(mut a, machine.RCX)
+    net_kept(mut a, machine.RAX, port)
+    net_branch_rr(mut a, machine.RAX, machine.RCX, CC_NE, refused)
+    net_load(mut a, machine.R10, machine.R14, 80)
+    for at in [0i64, 8] {
+        net_load(mut a, machine.RAX, machine.R10, at)
+        net_store(mut a, machine.RSI, ASK_ROOTS + at, machine.RAX)
+    }
+    win_call(mut a, FN_TLS_ROOTS, [ArgWord(machine.R14, 80), ArgNear(machine.RSI, ASK_PIN)])
+    net_branch_zero(mut a, machine.RAX, CC_E, bad_roots)
+    win_call(
+        mut a,
+        FN_WIN32_RESOLVE_PERMIT,
+        [
+            ArgWord(machine.R14, 72),
+            ArgNum(0),
+            ArgNum(0),
+            ArgNum(GRANT_TLS_CLIENT),
+            ArgWord(machine.RSI, ASK_PORT),
+            ArgNear(machine.RSI, ASK_PIN),
+        ],
+    )
+    net_branch_zero(mut a, machine.RAX, CC_E, refused)
+    net_imm(mut a, machine.RAX, 0)
+    for at in [ASK_EXPECTED, ASK_EXPECTED + 8, ASK_WANT_LEN] {
+        net_store(mut a, machine.RSI, at, machine.RAX)
+    }
+    net_load(mut a, machine.RAX, machine.R14, 88)
+    net_branch_zero(mut a, machine.RAX, CC_E, ready)
+    win_call(
+        mut a,
+        FN_WIN32_RESOLVE_KEY,
+        [ArgWord(machine.R14, 96), ArgNear(machine.RSI, ASK_WANT)],
+    )
+    net_branch_zero(mut a, machine.RAX, CC_E, bad_name)
+    net_mov(mut a, machine.RDI, machine.RAX)
+    emit_add_imm32(mut a.code, machine.RAX, 1)
+    net_store(mut a, machine.RSI, ASK_WANT_LEN, machine.RAX)
+    win_call(
+        mut a,
+        FN_NAME_TEXT,
+        [ArgNear(machine.RSI, ASK_WANT), ArgReg(machine.RDI), ArgNear(machine.RSI, ASK_TEXT)],
+    )
+    net_store(mut a, machine.RSI, ASK_EXPECTED + 8, machine.RAX)
+    port_add(mut a, machine.RAX, machine.RSI, ASK_TEXT)
+    net_store(mut a, machine.RSI, ASK_EXPECTED, machine.RAX)
+
+    net_place(mut a, ready)
+    let profiled = net_label(mut a)
+    net_load(mut a, machine.RAX, machine.R14, 32)
+    net_branch_imm(mut a, machine.RAX, 1, CC_A, refused)
+    net_load(mut a, machine.RDI, machine.R14, 16)
+    tls_check_server_auth(mut a, machine.RDI, refused)
+    net_load(mut a, machine.RSI, machine.R14, 56)
+    net_branch_zero(mut a, machine.RSI, CC_E, profiled)
+    port_add(mut a, machine.RAX, machine.RSI, -0x100)
+    net_branch_imm(mut a, machine.RAX, 2, CC_A, bad_profile)
+    net_place(mut a, profiled)
+    tls_depth(mut a, machine.RDX, machine.RSI)
+    win_call(mut a, FN_TLS_CHAIN_CHECK, [ArgWord(machine.R14, 8), ArgReg(machine.RDX)])
+    net_branch_zero(mut a, machine.RAX, CC_E, bad_chain)
+    net_imm(mut a, machine.RCX, R_BYTES + OFFER_BYTES)
+    chain_size(mut a, 8)
+    net_call(mut a, FN_HEAP_ALLOC)
+    net_branch_zero(mut a, machine.RAX, CC_E, exhausted)
+    net_mov(mut a, machine.RBX, machine.RAX)
+    pack_offers(mut a, 24, int.truncate::[u64, i32](R_BYTES), bad_alpn)
+    pack_chain(mut a, 8, int.truncate::[u64, i32](R_BYTES + OFFER_BYTES), R_FIELDS)
+    net_store(mut a, machine.RBX, R_FIELDS + 8, machine.RDI)
+    net_store(mut a, machine.RBX, R_WORDS + 16, machine.RDI)
+    net_load(mut a, machine.RAX, machine.R14, 56)
+    net_store(mut a, machine.RBX, R_WORDS + 48, machine.RAX)
+    port_add(mut a, machine.RAX, machine.R14, 64)
+    net_store(mut a, machine.RBX, R_OUT, machine.RAX)
+    port_deadline(mut a, machine.RBX, machine.R14, 32)
+    net_store_imm(mut a, machine.RBX, R_WORDS, OP_SERVE)
+    let issue = net_label(mut a)
+    net_load(mut a, machine.RAX, machine.R12, 24)
+    net_branch_imm(mut a, machine.RAX, 5, CC_NE, issue)
+    net_store_imm(mut a, machine.RBX, R_WORDS, OP_VERIFY)
+    net_store_imm(mut a, machine.RBX, R_WORDS + 40, VERIFIED_BYTES)
+    net_local(mut a, machine.RSI, ask)
+    net_store(mut a, machine.RBX, R_ASK, machine.RSI)
+    for (word, at) in [(32i64, ASK_ROOTS + 8), (56i64, ASK_EXPECTED + 8)] {
+        net_load(mut a, machine.RAX, machine.RSI, at)
+        net_store(mut a, machine.RBX, R_WORDS + word, machine.RAX)
+    }
+    net_load(mut a, machine.RAX, machine.R14, 72)
+    net_store(mut a, machine.RBX, R_NET, machine.RAX)
+    net_place(mut a, issue)
+    served_tls_issue(mut a, port, raised, undo)
+
+    let mutual = net_label(mut a)
+    let bare = net_label(mut a)
+    let secured = net_label(mut a)
+    net_load(mut a, machine.RAX, machine.R12, 24)
+    net_branch_imm(mut a, machine.RAX, 5, CC_E, mutual)
+    win_call(mut a, FN_SOCKET_FIND, [ArgKept(socket)])
+    net_branch_zero(mut a, machine.R10, CC_E, secured)
+    net_store_imm(mut a, machine.R10, S_SECURED, 2)
+    net_jump(mut a, secured)
+    net_place(mut a, mutual)
+    net_load(mut a, machine.RAX, machine.R14, 56)
+    net_branch_zero(mut a, machine.RAX, CC_E, bare)
+    net_load(mut a, machine.RAX, machine.R14, 64)
+    net_imm(mut a, machine.RCX, RECEIPT_PRESENTED)
+    net_op(mut a, OP_OR, machine.RAX, machine.RCX)
+    net_store(mut a, machine.R14, 64, machine.RAX)
+    net_place(mut a, bare)
+    net_local(mut a, machine.R9, SERVED_REPLY)
+    for i in 0i64 .. 4 {
+        net_load(mut a, machine.RAX, machine.R9, 24 + i * 8)
+        net_store(mut a, machine.R14, 104 + i * 8, machine.RAX)
+    }
+    net_place(mut a, secured)
+    net_kept(mut a, machine.RAX, socket)
+    net_store(mut a, machine.R13, 0, machine.RAX)
+    net_local(mut a, machine.R9, SERVED_REPLY)
+    net_load(mut a, machine.RAX, machine.R9, 8)
+    net_load(mut a, machine.RCX, machine.R9, 16)
+    net_op(mut a, OP_ADD, machine.RAX, machine.RCX)
+    net_store(mut a, machine.R13, 16, machine.RAX)
+    net_jump(mut a, op.done)
+
+    net_place(mut a, lost)
+    win_call(mut a, FN_SOCKET_DROP, [ArgKept(socket)])
+    net_jump(mut a, op.missing)
+    net_place(mut a, raised)
+    net_mov(mut a, machine.RSI, machine.RDX)
+    win_call(mut a, FN_SOCKET_DROP, [ArgKept(socket)])
+    net_mov(mut a, machine.RDX, machine.RSI)
+    task_exit(mut a)
+    for (
+        at,
+        code,
+    ) in [
+        (bad_name, tls_failure(1)),
+        (bad_alpn, tls_failure(2)),
+        (bad_roots, tls_failure(3)),
+        (bad_chain, tls_failure(7)),
+        (bad_profile, tls_failure(11)),
+        (exhausted, NET_EXHAUSTED),
+        (refused, NET_DENIED),
+    ] {
+        net_place(mut a, at)
+        net_imm(mut a, machine.RAX, code)
+        net_jump(mut a, undo)
+    }
+    net_place(mut a, undo)
+    net_mov(mut a, machine.RSI, machine.RAX)
+    win_call(mut a, FN_HEAP_FREE, [ArgReg(machine.RBX)])
+    win_call(mut a, FN_SOCKET_DROP, [ArgKept(socket)])
+    net_mov(mut a, machine.RAX, machine.RSI)
+    net_jump(mut a, op.failed)
+    served_finish(take a, op, 32, "served_tls")
+}
+
+// Issue the request in RBX, which this takes, about the socket in R15 to the
+// port in local `port`. RAX = the error word that `undo` gets.
+fn served_tls_issue(mut a: NetCode, port: u64, raised: u64, undo: u64) {
+    net_load(mut a, machine.RAX, machine.R15, S_ID)
+    net_store(mut a, machine.RBX, R_WORDS + 8, machine.RAX)
+    win_call(
+        mut a,
+        FN_REQUEST_ISSUE,
+        [ArgReg(machine.RBX), ArgKept(port), ArgWord(machine.R12, 32), ArgLocal(SERVED_REPLY)],
+    )
+    net_imm(mut a, machine.RBX, 0)
+    net_branch_zero(mut a, machine.RDX, CC_NE, raised)
+    net_branch_zero(mut a, machine.RAX, CC_NE, undo)
 }

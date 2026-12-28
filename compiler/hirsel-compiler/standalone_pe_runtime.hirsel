@@ -192,6 +192,12 @@ const DIRECT_IAT_SHUTDOWN: u64 = 91
 
 const DIRECT_IAT_SOCKET: u64 = 92
 
+const DIRECT_IAT_CERT_CLOSE_STORE: u64 = 94
+
+const DIRECT_IAT_CERT_ENUM_CERTIFICATES_IN_STORE: u64 = 95
+
+const DIRECT_IAT_CERT_OPEN_SYSTEM_STORE_W: u64 = 96
+
 // `.data` runtime globals block (all accessed RIP-relatively for ASLR safety).
 const DATA_HEAP: u64 = 0
 
@@ -261,7 +267,10 @@ const DATA_SEND_KEYS: u64 = DATA_KEYS + 8
 // The TLS sessions that a client may resume, newest first.
 const DATA_TLS_SESSIONS: u64 = DATA_SEND_KEYS + 8
 
-const DATA_STATICS_START: u64 = DATA_TLS_SESSIONS + 8
+// The provided TLS streams whose port has gone but whose peer's name has not.
+const DATA_NAMED: u64 = DATA_TLS_SESSIONS + 8
+
+const DATA_STATICS_START: u64 = DATA_NAMED + 8
 
 // Reserve virtual memory in `.data` for both `STATIC_ROOM` (0x2ff000) and the
 // `NamedRoom`/`RelativeRoom` 4 KiB native state pages (`0x2ff000..0x301000`),
@@ -649,6 +658,10 @@ pub fn win32_ws2_32_imports() -> List[String] {
         "shutdown",
         "socket",
     ]
+}
+
+pub fn win32_crypt32_imports() -> List[String] {
+    ["CertCloseStore", "CertEnumCertificatesInStore", "CertOpenSystemStoreW"]
 }
 
 pub type Win64DirectRelocTarget: key =
@@ -13505,96 +13518,58 @@ fn plan_win64_entry(
 }
 
 fn build_win32_idata(idata_rva: u64) -> (Bytes, u64, u64, u64, u64) {
-    let k_imports = win32_kernel32_imports()
-    let b_imports = win32_bcrypt_imports()
-    let w_imports = win32_ws2_32_imports()
-    let k_count = list.len(k_imports)
-    let b_count = list.len(b_imports)
-    let w_count = list.len(w_imports)
-    let dir_size =
-        80u64 // 3 IMAGE_IMPORT_DESCRIPTORs (kernel32.dll + bcrypt.dll + ws2_32.dll) + 1 null descriptor
+    let dlls: List[
+        (Bytes, List[String]),
+    ] = [
+        (b"kernel32.dll\0", win32_kernel32_imports()),
+        (b"bcrypt.dll\0", win32_bcrypt_imports()),
+        (b"ws2_32.dll\0", win32_ws2_32_imports()),
+        (b"crypt32.dll\0", win32_crypt32_imports()),
+    ]
+    // One IMAGE_IMPORT_DESCRIPTOR for each DLL and a null one.
+    let dir_size = (list.len(dlls) + 1) * 20
+    let mut table_bytes = 0u64
+    for (_, imports) in dlls {
+        table_bytes += (list.len(imports) + 1) * 8
+    }
     let ilt_off = align_up(dir_size, 16)
-    let k_table_bytes = (k_count + 1) * 8
-    let b_table_bytes = (b_count + 1) * 8
-    let w_table_bytes = (w_count + 1) * 8
-    let total_table_bytes = k_table_bytes + b_table_bytes + w_table_bytes
-    let k_ilt_off = ilt_off
-    let b_ilt_off = ilt_off + k_table_bytes
-    let w_ilt_off = b_ilt_off + b_table_bytes
-    let iat_off = align_up(ilt_off + total_table_bytes, 16)
-    let k_iat_off = iat_off
-    let b_iat_off = iat_off + k_table_bytes
-    let w_iat_off = b_iat_off + b_table_bytes
-
-    let k_dll_name_off = align_up(iat_off + total_table_bytes, 16)
-    let k_dll_name = b"kernel32.dll\0"
-    let b_dll_name_off = align_up(k_dll_name_off + list.len(k_dll_name), 2)
-    let b_dll_name = b"bcrypt.dll\0"
-    let w_dll_name_off = align_up(b_dll_name_off + list.len(b_dll_name), 2)
-    let w_dll_name = b"ws2_32.dll\0"
-    let mut cursor = align_up(w_dll_name_off + list.len(w_dll_name), 2)
-
-    let mut k_hint_offs: List[u64] = ir.empty_list()
-    for imp in k_imports {
-        ir.push(mut k_hint_offs, cursor)
-        cursor += 2 + string.byte_len(imp) + 1
-        cursor = align_up(cursor, 2)
+    let iat_off = align_up(ilt_off + table_bytes, 16)
+    let mut cursor = align_up(iat_off + table_bytes, 16)
+    let mut name_offs: List[u64] = ir.empty_list()
+    for (name, _) in dlls {
+        ir.push(mut name_offs, cursor)
+        cursor = align_up(cursor + list.len(name), 2)
     }
-    let mut b_hint_offs: List[u64] = ir.empty_list()
-    for imp in b_imports {
-        ir.push(mut b_hint_offs, cursor)
-        cursor += 2 + string.byte_len(imp) + 1
-        cursor = align_up(cursor, 2)
-    }
-    let mut w_hint_offs: List[u64] = ir.empty_list()
-    for imp in w_imports {
-        ir.push(mut w_hint_offs, cursor)
-        cursor += 2 + string.byte_len(imp) + 1
-        cursor = align_up(cursor, 2)
+    let mut hint_offs: List[u64] = ir.empty_list()
+    for (_, imports) in dlls {
+        for imp in imports {
+            ir.push(mut hint_offs, cursor)
+            cursor = align_up(cursor + 2 + string.byte_len(imp) + 1, 2)
+        }
     }
 
     let virtual_size = cursor
     let raw_size = align_up(virtual_size, FILE_ALIGNMENT)
     let mut idata: Bytes = ir.empty_list()
     ir.fill(mut idata, raw_size, 0u8)
-
-    // Descriptor 0: kernel32.dll
-    set_u32(mut idata, 0, int.narrow(idata_rva + k_ilt_off))
-    set_u32(mut idata, 12, int.narrow(idata_rva + k_dll_name_off))
-    set_u32(mut idata, 16, int.narrow(idata_rva + k_iat_off))
-
-    // Descriptor 1: bcrypt.dll
-    set_u32(mut idata, 20, int.narrow(idata_rva + b_ilt_off))
-    set_u32(mut idata, 32, int.narrow(idata_rva + b_dll_name_off))
-    set_u32(mut idata, 36, int.narrow(idata_rva + b_iat_off))
-
-    // Descriptor 2: ws2_32.dll
-    set_u32(mut idata, 40, int.narrow(idata_rva + w_ilt_off))
-    set_u32(mut idata, 52, int.narrow(idata_rva + w_dll_name_off))
-    set_u32(mut idata, 56, int.narrow(idata_rva + w_iat_off))
-
-    for i in 0u64 .. k_count {
-        let entry_rva = idata_rva + k_hint_offs[i]
-        set_u64(mut idata, k_ilt_off + i * 8, entry_rva)
-        set_u64(mut idata, k_iat_off + i * 8, entry_rva)
-        put(mut idata, k_hint_offs[i] + 2, string.as_bytes(k_imports[i]))
+    let mut table = 0u64
+    let mut hint = 0u64
+    for d in 0u64 .. list.len(dlls) {
+        let imports = dlls[d].1
+        set_u32(mut idata, d * 20, int.narrow(idata_rva + ilt_off + table))
+        set_u32(mut idata, d * 20 + 12, int.narrow(idata_rva + name_offs[d]))
+        set_u32(mut idata, d * 20 + 16, int.narrow(idata_rva + iat_off + table))
+        put(mut idata, name_offs[d], dlls[d].0)
+        for imp in imports {
+            set_u64(mut idata, ilt_off + table, idata_rva + hint_offs[hint])
+            set_u64(mut idata, iat_off + table, idata_rva + hint_offs[hint])
+            put(mut idata, hint_offs[hint] + 2, string.as_bytes(imp))
+            table += 8
+            hint += 1
+        }
+        table += 8
     }
-    for i in 0u64 .. b_count {
-        let entry_rva = idata_rva + b_hint_offs[i]
-        set_u64(mut idata, b_ilt_off + i * 8, entry_rva)
-        set_u64(mut idata, b_iat_off + i * 8, entry_rva)
-        put(mut idata, b_hint_offs[i] + 2, string.as_bytes(b_imports[i]))
-    }
-    for i in 0u64 .. w_count {
-        let entry_rva = idata_rva + w_hint_offs[i]
-        set_u64(mut idata, w_ilt_off + i * 8, entry_rva)
-        set_u64(mut idata, w_iat_off + i * 8, entry_rva)
-        put(mut idata, w_hint_offs[i] + 2, string.as_bytes(w_imports[i]))
-    }
-    put(mut idata, k_dll_name_off, k_dll_name)
-    put(mut idata, b_dll_name_off, b_dll_name)
-    put(mut idata, w_dll_name_off, w_dll_name)
-    (take idata, virtual_size, dir_size, iat_off, total_table_bytes)
+    (take idata, virtual_size, dir_size, iat_off, table_bytes)
 }
 
 pub fn link_win64_direct_pe_image(

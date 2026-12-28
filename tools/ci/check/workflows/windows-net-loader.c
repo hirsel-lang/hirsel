@@ -29,6 +29,8 @@
 #include <openssl/ec.h>
 #include <openssl/evp.h>
 #include <openssl/obj_mac.h>
+#include <openssl/pem.h>
+#include <openssl/x509.h>
 
 #define WIN __attribute__((ms_abi))
 #define CHECK(test) do { \
@@ -45,7 +47,7 @@ static int cores_guest, process_guest, console_guest, dirs_guest, scoped_guest, 
 static int served_clock_cores_guest;
 static int served_net_guest;
 static int test_guest, test_failure_guest;
-static int key_ops_guest, ml_dsa_guest, pq_guest, scalars_guest, verifiers_guest, tls_crypto_guest, tls_live_guest, udp_group_guest;
+static int key_ops_guest, ml_dsa_guest, pq_guest, scalars_guest, verifiers_guest, tls_crypto_guest, tls_live_guest, udp_group_guest, served_tls_guest;
 static unsigned test_report_bytes, test_report_writes;
 static void check_parallel(void);
 static uint64_t ticks = 1;
@@ -977,7 +979,7 @@ static WIN void *create_fiber(size_t size, fiber_entry start, void *arg) {
 }
 static WIN void switch_fiber(struct fiber *next) {
     struct fiber *from = current;
-    CHECK(next && next != from && ++switches < 2000);
+    CHECK(next && next != from && ++switches < (served_tls_guest ? 20000 : 2000));
     current = next;
     CHECK(swapcontext(&from->context, &next->context) == 0);
     CHECK(current == from);
@@ -2304,14 +2306,86 @@ static void tls_live_start(void) {
     make_private((const unsigned char *)"\x75\x95\x78\x05\x95\x02\x89\x44\xf7\xb2\x01\xc0\x3b\x80\x7c\xdd\xcb\x17\xc8\x19\xf4\x5b\xdc\x0e\xa5\x29\xf3\x76\x5f\xbe\x4a\xb2", 32, 1);
     make_private((const unsigned char *)"\xf5\x2b\x06\x41\xe3\xd9\xfd\xbe\xe4\x05\x44\x92\xb1\x16\x95\x0a\xd2\xf4\x54\xf6\x68\x82\xe6\xca\x8f\x6f\xc0\x45\x2b\xbb\x4f\x2c", 32, 1);
 }
+// The current user's ROOT store holds one entry that is no certificate, then those
+// of the PEM file that LOADER_ROOTS names. A context lives until the next one or
+// the close, and its bytes go bad with it.
+struct cert_context { unsigned encoding; unsigned char *der; unsigned size; void *info, *store; };
+static STACK_OF(X509) *store_roots;
+static struct cert_context *shown;
+static int store_at;
+static unsigned stores, stores_closed, roots_shown;
+static WIN void *cert_open(uint64_t provider, const uint16_t *name) {
+    CHECK(!provider && wide_is(name, "ROOT") && !store_roots);
+    CHECK(store_roots = sk_X509_new_null());
+    const char *path = getenv("LOADER_ROOTS");
+    FILE *f = path ? fopen(path, "r") : NULL;
+    for (X509 *one; f && (one = PEM_read_X509(f, NULL, NULL, NULL));) CHECK(sk_X509_push(store_roots, one));
+    if (f) fclose(f);
+    store_at = -1;
+    ++stores;
+    return &store_roots;
+}
+static void cert_gone(void) {
+    if (!shown) return;
+    memset(shown->der, 0xaa, shown->size);
+    free(shown->der);
+    memset(shown, 0xaa, sizeof *shown);
+    free(shown);
+    shown = NULL;
+}
+static WIN struct cert_context *cert_next(void *store, struct cert_context *before) {
+    CHECK(store == &store_roots && store_roots && before == shown);
+    if (!before) store_at = -1;
+    cert_gone();
+    if (store_at >= sk_X509_num(store_roots)) return NULL;
+    CHECK(shown = calloc(1, sizeof *shown));
+    shown->encoding = 1;
+    shown->store = store;
+    if (store_at < 0) {
+        CHECK(shown->der = malloc(shown->size = 3));
+        memcpy(shown->der, "\x30\x82\xff", 3);
+    } else CHECK((int)(shown->size = i2d_X509(sk_X509_value(store_roots, store_at), &shown->der)) > 0);
+    ++store_at;
+    ++roots_shown;
+    return shown;
+}
+static WIN int cert_close(void *store, unsigned flags) {
+    CHECK(store == &store_roots && store_roots && !flags && !shown);
+    sk_X509_pop_free(store_roots, X509_free);
+    store_roots = NULL;
+    ++stores_closed;
+    return 1;
+}
+static WIN unsigned trust_variable(const char *name, char *out, unsigned size) {
+    CHECK(!strcmp(name, "SSL_CERT_FILE"));
+    const char *value = getenv(name);
+    if (!value) { last_error = 203; return 0; }
+    size_t n = strlen(value);
+    if (n >= size) return n + 1;
+    strcpy(out, value);
+    return n;
+}
+static WIN uint64_t trust_open(const char *path, unsigned access, unsigned share, void *security,
+                               unsigned disposition, unsigned flags, void *template) {
+    CHECK(access == 0x80000000 && (share & 1) && !security && disposition == 3 && flags == 128 && !template);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) { dos_error(); return -1; }
+    ++files;
+    return FILE_BASE + fd;
+}
 static WIN void tls_live_finish(unsigned status) {
     if (status) fprintf(stderr, "TLS live guest exit %u\n", status);
     CHECK(!status && current == &root && fibers && deleted == fibers && !live_blocks);
-    CHECK(created && closed == created && (entropy_draws || udp_group_guest));
+    // A provided Net opens no socket of the system.
+    CHECK((created == 0) == served_tls_guest && closed == created && (entropy_draws || udp_group_guest));
     CHECK(keys_gone == keys_made && secrets_gone == secrets_made);
+    CHECK(files == files_closed && stores == stores_closed && !shown);
+    CHECK(!stores || !getenv("SSL_CERT_FILE"));
+    if (stores || files) fprintf(stderr, "%u/%u stores closed after %u certificates, %u/%u root files closed\n",
+                                 stores_closed, stores, roots_shown, files_closed, files);
     fprintf(stderr, "Win64 %s: %u checks, %u/%u sockets closed, %u entropy draws, %u/%u keys and %u/%u agreements destroyed, "
             "%u/%u fibers deleted, %u live blocks\n",
-            udp_group_guest ? "UDP group" : "TLS live", checks, closed, created, entropy_draws, keys_gone, keys_made, secrets_gone, secrets_made,
+            udp_group_guest ? "UDP group" : served_tls_guest ? "served TLS" : "TLS live", checks, closed, created, entropy_draws, keys_gone, keys_made, secrets_gone, secrets_made,
             deleted, fibers, live_blocks);
     exit(0);
 }
@@ -2387,6 +2461,13 @@ static void *thunk(const char *name) {
         if (!strcmp(name, "GetStdHandle")) return std_handle;
         if (!strcmp(name, "WriteFile")) return tls_crypto_write;
         if (!strcmp(name, "ExitProcess")) return tls_live_finish;
+        if (!strcmp(name, "CertOpenSystemStoreW")) return cert_open;
+        if (!strcmp(name, "CertEnumCertificatesInStore")) return cert_next;
+        if (!strcmp(name, "CertCloseStore")) return cert_close;
+        if (!strcmp(name, "GetEnvironmentVariableA")) return trust_variable;
+        if (!strcmp(name, "CreateFileA")) return trust_open;
+        if (!strcmp(name, "ReadFile")) return dir_read;
+        if (!strcmp(name, "CloseHandle")) return dir_close;
     }
     if (tls_crypto_guest) {
         if (!strcmp(name, "BCryptGenRandom")) return fill_random;
@@ -2494,6 +2575,9 @@ int main(int argc, char **argv) {
         argv++;
     } else if (argc == 3 && !strcmp(argv[1], "--udp-group")) {
         task_guest = loopback = tls_live_guest = udp_group_guest = 1;
+        argv++;
+    } else if (argc == 3 && !strcmp(argv[1], "--served-tls")) {
+        task_guest = loopback = tls_live_guest = served_tls_guest = 1;
         argv++;
     } else if (argc == 3 && !strcmp(argv[1], "--tls-live")) {
         task_guest = loopback = tls_live_guest = 1;
