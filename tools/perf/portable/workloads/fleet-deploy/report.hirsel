@@ -1,6 +1,6 @@
 const CALL_LIMIT_NS: u64 = 1000000000
 
-type Counts {
+pub type Counts {
     planned: u64,
     sent: u64,
     ack: u64,
@@ -9,10 +9,23 @@ type Counts {
     slowest: u64,
     missing: u64,
     doubled: u64,
+    retries: u64,
+    lost: u64,
 }
 
 fn empty() -> Counts {
-    Counts(planned: 0, sent: 0, ack: 0, late: 0, bad: 0, slowest: 0, missing: 0, doubled: 0)
+    Counts(
+        planned: 0,
+        sent: 0,
+        ack: 0,
+        late: 0,
+        bad: 0,
+        slowest: 0,
+        missing: 0,
+        doubled: 0,
+        retries: 0,
+        lost: 0,
+    )
 }
 
 fn add(mut total: Counts, c: Counts) {
@@ -21,6 +34,8 @@ fn add(mut total: Counts, c: Counts) {
     total.ack += c.ack
     total.late += c.late
     total.bad += c.bad
+    total.retries += c.retries
+    total.lost += c.lost
     total.slowest = order.max(total.slowest, c.slowest)
 }
 
@@ -37,6 +52,8 @@ fn counts(mut b: std.json.Builder, c: Counts) {
     std.json.builder_field_u64(mut b, "refused", c.sent - c.ack)
     std.json.builder_field_u64(mut b, "missing", c.missing)
     std.json.builder_field_u64(mut b, "doubled", c.doubled)
+    std.json.builder_field_u64(mut b, "retries", c.retries)
+    std.json.builder_field_u64(mut b, "unopened_after_host_loss", c.lost)
 }
 
 fn timeline(mut b: std.json.Builder, op: Operation) {
@@ -67,7 +84,7 @@ fn latency(mut b: std.json.Builder, key: String, ns: Option[u64]) {
     std.json.end_object(mut b)
 }
 
-type Summary {
+pub type Summary {
     missing: Map[String, bool],
     doubled: Map[String, bool],
     total: Counts,
@@ -76,11 +93,29 @@ type Summary {
     update: Option[u64],
     undone: Option[u64],
     moved: Option[u64],
-    outage: Option[u64],
+    gap: Option[u64],
     continuous: bool,
     answers: bool,
     verified: bool,
     ok: bool,
+}
+
+pub fn summary() -> Summary {
+    Summary(
+        missing: map.new(),
+        doubled: map.new(),
+        total: empty(),
+        create: None,
+        wake: None,
+        update: None,
+        undone: None,
+        moved: None,
+        gap: None,
+        continuous: true,
+        answers: true,
+        verified: true,
+        ok: true,
+    )
 }
 
 fn evidence(mut b: std.json.Builder, row: Summary, complete: bool) {
@@ -94,19 +129,19 @@ fn evidence(mut b: std.json.Builder, row: Summary, complete: bool) {
     std.json.builder_field_opt_u64(mut b, "update_ns", row.update)
     std.json.builder_field_opt_u64(mut b, "rollback_ns", row.undone)
     std.json.builder_field_opt_u64(mut b, "move_ns", row.moved)
-    std.json.builder_field_opt_u64(mut b, "outage_ns", row.outage)
+    std.json.builder_field_opt_u64(mut b, "max_gap_ns", row.gap)
     std.json.builder_field_bool(mut b, "continuous_caller", complete && row.continuous)
     std.json.builder_field_bool(
         mut b,
         "outage_answers_verified",
-        complete && row.answers && row.outage != None,
+        complete && row.answers && row.gap != None,
     )
     std.json.builder_field_bool(mut b, "first_durable_ack_ok", row.create != None)
     std.json.builder_field_bool(mut b, "state_verified", complete && row.verified)
     std.json.builder_field_bool(mut b, "recovery_ok", complete && row.ok)
 }
 
-fn report(
+pub fn report(
     mut b: std.json.Builder,
     mut row: Summary,
     event: Event,
@@ -127,8 +162,7 @@ fn report(
     }
     row.total.missing = map.len(row.missing)
     row.total.doubled = map.len(row.doubled)
-    let mut first = 0u64
-    let mut prior = before
+    let mut answered = false
     let mut last = before
     let mut gap = 0u64
     let mut target = 0u64
@@ -138,15 +172,17 @@ fn report(
     let start = op.start
     let mut seen = false
     for call in calls {
-        if call.end <= start {
-            if call.version != 0 {
-                prior = call.end
-                last = call.end
-            }
-            continue
-        }
+        c.retries += call.retries
         if old == 0 && !call.sent && !seen {
             probes += 1
+            continue
+        }
+        // The host is down from the kill until the App answers on the other one.
+        if event.name == "loss" && !call.sent && call.end > start && target == 0 {
+            c.lost += 1
+            if fault == "" {
+                fault = clone(call.error)
+            }
             continue
         }
         seen = true
@@ -156,7 +192,7 @@ fn report(
         }
         let elapsed = call.end - call.start
         c.slowest = order.max(c.slowest, elapsed)
-        if elapsed > CALL_LIMIT_NS {
+        if elapsed > CALL_LIMIT_NS && call.version != 0 {
             c.late += 1
         }
         if elapsed > CALL_LIMIT_NS || call.version == 0 {
@@ -170,9 +206,7 @@ fn report(
             continue
         }
         c.ack += 1
-        if first == 0 {
-            first = call.end
-        }
+        answered = answered || call.end > start
         if last != 0 {
             gap = order.max(gap, call.end - last)
         }
@@ -194,10 +228,10 @@ fn report(
     } else {
         None
     }
-    let outage = if prior == 0 || first == 0 {
-        None
+    let pause = if before != 0 && answered {
+        Some(gap)
     } else {
-        Some(first - prior)
+        None
     }
     let ok = op.fault == ""
         && audit.error == ""
@@ -231,9 +265,9 @@ fn report(
         && c.doubled == 0
         && target != 0
     if event.name != "new" && event.name != "placement" {
-        row.answers = row.answers && outage != None && !wrong && before != 0
-        if let Some(ns) = outage {
-            row.outage = Some(order.max(ns, option.unwrap_or(row.outage, 0u64)))
+        row.answers = row.answers && pause != None && !wrong
+        if let Some(ns) = pause {
+            row.gap = Some(order.max(ns, option.unwrap_or(row.gap, 0u64)))
         }
     }
     row.ok = row.ok && ok
@@ -245,8 +279,7 @@ fn report(
     std.json.builder_field_u64(mut b, "target_version", event.version)
     std.json.builder_field_bool(mut b, "ok", ok)
     std.json.builder_field_opt_u64(mut b, "time_ns", elapsed)
-    std.json.builder_field_opt_u64(mut b, "outage_ns", outage)
-    std.json.builder_field_u64(mut b, "max_gap_ns", gap)
+    std.json.builder_field_opt_u64(mut b, "max_gap_ns", pause)
     std.json.builder_field_u64(mut b, "before_admission", probes)
     std.json.builder_field_str(mut b, "operation_error", op.fault)
     std.json.builder_field_str(mut b, "caller_error", fault)

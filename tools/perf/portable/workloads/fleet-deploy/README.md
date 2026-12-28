@@ -25,7 +25,13 @@ one dedicated Place and creates none.
 The caller issues one write at a time with a distinct ID. It names
 the entry directly. The operation ID on stderr marks a write ready for delivery.
 Attempts that cannot open the member before the first admission count as
-`before_admission`. Later refusals before delivery count as unsent. An answer must carry the requested number and an allowed version.
+`before_admission`. The full row kills a host. From the kill to the first correct
+answer on the other host, calls that cannot be opened count as
+`unopened_after_host_loss` and as nothing else. Every other call that cannot be
+opened counts as unsent. When the App answers that it is changing versions and
+that the call was not applied, the caller sends the same request ID again until
+the call is one second old. `retries` counts those attempts, and the answer time
+covers all of them. An answer must carry the requested number and an allowed version.
 Each case reads back every acknowledged ID for that installation in blocks of
 128. A second execution appends the value again and is visible in the readback.
 A failed readback invalidates the case even when both mismatch counts are zero.
@@ -47,18 +53,17 @@ reached node 2, the loss case uses it. An unavailable prerequisite fails the
 row.
 
 `time_ns` ends at the first correct write on the requested version and
-destination, subject to subsequent readback. `outage_ns` measures the gap
-between the last correct answer before the event and the first correct one after
-it. It is null without a prior answer or recovery. `max_gap_ns` also captures a
-later interruption during the same operation. `steps` are monotonic command
+destination, subject to subsequent readback. `max_gap_ns` is the longest time
+between two correct answers around the event. It is null without a prior answer
+or recovery. In the loss case it is the pause after the kill. `steps` are monotonic command
 spans and include Fleet's own placement, drain and `op get` receipts. Nested
-report times belong to those spans. The row reports the longest observed
-outage across events with prior service. Its `move_ns` is the drain to the first
+report times belong to those spans. The row reports the longest `max_gap_ns`
+across events with prior service. Its `move_ns` is the drain to the first
 verified write on the destination. Row totals count a missing or doubled ID
 once per installation, even when later readbacks find it again.
 
-The deadline for an individual answer is one second. A row fails on a missed
-admission, wrong answer, unsuccessful operation, bad readback or more than one
+The deadline for an individual answer is one second. A row fails on one unsent
+call, a missing or doubled row, a wrong answer, unsuccessful operation, bad readback or more than one
 percent late or failed calls. Measurements on a failed row are diagnostics. A
 timeout can return the last complete case with `incomplete_after` and
 `qualified: false`. The top-level kit is the SHA-256 of the executable. Resident state

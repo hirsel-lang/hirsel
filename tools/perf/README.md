@@ -94,8 +94,8 @@ counts only acknowledged writes. Failed admission or more than 1% lost or late d
 a run. Keep planned-to-ack and send-to-ack p50, p95 and p99 separately. A warm write on
 the existing session does not demonstrate Wake. Wake needs the stored value in the first
 answer. A parked process still consumes resident memory. Zero needs verified eviction and
-a successful Wake. Fleet outage spans the last correct answer before an event through the
-first correct answer after it from a caller that keeps sending.
+a successful Wake. The Fleet pause `max_gap_ns` is the longest time between two correct
+answers around an event, from a caller that keeps sending.
 
 `mine/live` feeds discovery. The Durable Places section in `VEINS.md` records unmatched
 and failed rows as well as comparable costs. The first verified deployment seeds a baseline.
