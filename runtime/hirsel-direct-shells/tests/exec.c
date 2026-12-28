@@ -454,6 +454,36 @@ static uint8_t terminals(Word ctx, Word cfg, Word out) {
 
 static uint8_t sessions(Word ctx, Word cfg, Word out);
 
+static void exits(Word ctx) {
+    Process p = launch(ctx,14,"exit",0);
+    Word proc = ok(p.outcome);
+    assert(ok(hirsel_core_exec_wait(ctx,proc,0,0,0,0)) == 37);
+    hirsel_core_media_drop(ctx,proc);
+    no_children();
+}
+
+// The policy's digest binds every start. The digest of its source binds only a pinned policy.
+static void changed_policy(Word ctx, bool pinned) {
+    unsigned char *policy = (unsigned char *)(binding+4), *source = encoded_binding + 33;
+    *policy ^= 1;
+    assert(launch(ctx,14,"echo",7).outcome.error == 1);
+    *policy ^= 1;
+    *source ^= 1;
+    if (pinned) assert(launch(ctx,14,"echo",7).outcome.error == 1);
+    else exits(ctx);
+    *source ^= 1;
+}
+
+static uint8_t pinned(Word ctx, Word cfg, Word out) {
+    (void)cfg; (void)out;
+    changed_policy(ctx,true);
+    exits(ctx);
+    assert(!rename("exec-worker","exec-worker.real") && !symlink("exec-worker.real","exec-worker"));
+    refused(launch(ctx,14,"echo",7),ELOOP);
+    assert(!rename("exec-worker.real","exec-worker"));
+    return 0;
+}
+
 static uint8_t live(Word ctx, Word cfg, Word out) {
     (void)cfg; (void)out;
     assert(!prctl(PR_GET_DUMPABLE));
@@ -471,21 +501,15 @@ static uint8_t live(Word ctx, Word cfg, Word out) {
     assert(native(ctx,"worker","echo","INPUT","root","files",7).outcome.error == 1);
     assert(native(ctx,"worker","echo","INPUT","work","../files",7).outcome.error == 1);
     assert(native(ctx,"worker","echo","INPUT","work","exec-link",7).outcome.error == 1);
-    for (unsigned i = 0; i < 2; ++i) {
-        // Canonical policy digest, source pin.
-        unsigned char *pin = i == 0 ? (unsigned char *)(binding+4) : encoded_binding + 33;
-        *pin ^= 1;
-        assert(launch(ctx,14,"echo",7).outcome.error == 1);
-        *pin ^= 1;
-    }
+    changed_policy(ctx,false);
     assert(!chmod("exec-worker",0755));
-    refused(launch(ctx,14,"echo",7),EACCES);
+    exits(ctx);
     assert(!chmod("exec-worker",0444));
     refused(launch(ctx,14,"echo",7),EACCES);
     assert(!chmod("exec-worker",0555) && !rename("exec-worker","exec-worker.real"));
     refused(launch(ctx,14,"echo",7),ENOENT);
     assert(!symlink("exec-worker.real","exec-worker"));
-    refused(launch(ctx,14,"echo",7),ELOOP);
+    exits(ctx);
     assert(!rename("exec-worker.real","exec-worker"));
     assert(!rename("exec-helper","exec-helper.real"));
     refused(launch(ctx,14,"echo",7),ENOENT);
@@ -604,10 +628,15 @@ static uint8_t sessions(Word ctx, Word cfg, Word out) {
 
 static uint8_t installed(Word ctx, Word cfg, Word out) {
     (void)cfg; (void)out;
-    assert(!chmod("../exec-worker",0755));
-    refused(launch(ctx,14,"exit",0),EACCES);
-    assert(!chmod("../exec-worker",0555));
+    // An installed image is bound by the bytes in its record, not by its mode.
+    struct stat image;
+    assert(!chmod("../exec-worker",0755) && !stat("../exec-worker",&image));
+    exits(ctx);
+    int fd = open("../exec-worker",O_WRONLY|O_APPEND|O_CLOEXEC);
+    assert(fd >= 0 && write(fd,"x",1) == 1 && !close(fd));
+    refused(launch(ctx,14,"exit",0),EBADMSG);
     no_children();
+    assert(!truncate("../exec-worker",image.st_size) && !chmod("../exec-worker",0555));
     Process p = launch(ctx,14,"exit",0);
     Word proc = ok(p.outcome);
     assert(!p.input && !p.output && !p.err);
@@ -620,14 +649,6 @@ static uint8_t retired(Word ctx, Word cfg, Word out) {
     (void)cfg; (void)out;
     assert(launch(ctx,14,"exit",0).outcome.error == 1);
     return 0;
-}
-
-static void exits(Word ctx) {
-    Process p = launch(ctx,14,"exit",0);
-    Word proc = ok(p.outcome);
-    assert(ok(hirsel_core_exec_wait(ctx,proc,0,0,0,0)) == 37);
-    hirsel_core_media_drop(ctx,proc);
-    no_children();
 }
 
 static Word embed_header;
@@ -882,6 +903,9 @@ int main(void) {
                         "for example by a container\n");
 #endif
     assert(kill(descendant,0) == -1 && errno == ESRCH);
+    load_binding("pinned.binding","pinned.hdata worker");
+    assert(!hirsel_core_os_run(input,0,pinned));
+    no_children();
     load_binding("terminal.binding","terminal.hdata worker");
     assert(!hirsel_core_os_run(input,0,terminals));
     no_children();
