@@ -1266,6 +1266,10 @@ pub type Inputs {
     resumed_whole: bool,
     // For each row of an earlier process, by the name in its proof: its place and its number then.
     resumed: Map[Digest, (u64, u32)],
+    // The number each of those rows had, in their order, and whether this link took the row over so
+    // that `saved_rows` would write it as it was read.
+    resumed_ids: List[u32],
+    resumed_same: List[bool],
     // The number that the last body replayed had in the build it came from.
     replayed_from: u32,
     // Published with the checked link. None means this walk did not trace.
@@ -1676,6 +1680,8 @@ fn inputs(object: bool) -> Inputs {
         rows: ir.empty_list(),
         restored: ir.empty_list(),
         resumed: map.new(),
+        resumed_ids: ir.empty_list(),
+        resumed_same: ir.empty_list(),
         replayed_from: check.NONE,
         resumed_whole: false,
         forwarding: None,
@@ -1936,6 +1942,26 @@ fn checkpoint_jobs(s: Session, members: List[member.Member]) -> List[CheckpointJ
         ir.push(mut jobs, take job)
     }
     take jobs
+}
+
+/// The fingerprint of each linked body, whichever build made its code.
+pub fn linked_names(s: Session) -> List[Digest] {
+    let mut out: List[Digest] = []
+    let Some(link) = checked_link(s) else {
+        return take out
+    }
+    let mut seen: Map[Digest, bool] = map.new()
+    for (id, slot) in s.inputs.index {
+        let Some((digest, _)) = map.get(s.inputs.slots, id) else {
+            continue
+        }
+        let key = row_key(digest, link.members[slot + 1])
+        if !map.contains(seen, key) {
+            ir.map_insert(mut seen, key, true)
+            ir.push(mut out, key)
+        }
+    }
+    take out
 }
 
 /// How many of the linked bodies have a fingerprint `held` accepts.
@@ -3280,6 +3306,25 @@ fn keep_link_pages(mut ready: Inputs, members: Members, facts: List[layout.BodyF
     true
 }
 
+// Whether `saved_rows` would write row `slot` of `next`, whose body, proof and notes are those of
+// `old`, as `old` was read. The two flags that say how a build came by a row are not read back.
+fn saved_alike(old: Input, next: Inputs, id: u32, slot: u64) -> bool {
+    let row = view next.rows[slot]
+    let Some((_, digest, held)) = view old.coded else {
+        return false
+    }
+    let Some((now, callees)) = map.get(next.slots, id) else {
+        return false
+    }
+    digest == now
+        && held == callees
+        && old.definition == row.definition
+        && old.core.functions == row.core.functions
+        && old.core.numbers == row.core.numbers
+        && old.core.queries == row.core.queries
+        && old.known == row.known
+}
+
 fn publish(
     mut s: Session,
     take batch: Batch,
@@ -3312,8 +3357,13 @@ fn publish(
         .resumed_whole = !list.is_empty(ready.restored)
         && list.len(ready.restored) == list.len(ready.rows)
         && list.len(ready.rows) == list.len(s.inputs.rows)
+    ready.resumed_ids = replace(mut s.inputs.resumed_ids, ir.empty_list())
+    ir.fill(mut ready.resumed_same, list.len(ready.resumed_ids), false)
     for (id, old) in replace(mut ready.restored, ir.empty_list()) {
         let slot = option.unwrap(ir.map_get(ready.index, id))
+        if old < list.len(ready.resumed_ids) && ready.resumed_ids[old] == id {
+            ready.resumed_same[old] = saved_alike(s.inputs.rows[old], ready, id, slot)
+        }
         ready.rows[slot].core.body = replace(mut s.inputs.rows[old].core.body, ir.empty())
     }
     if !list.is_empty(s.inputs.facts.backing)
@@ -4165,10 +4215,14 @@ pub fn no_lowering() -> Lowering {
     )
 }
 
+// A worker count goes into the launch data, which every image makes anew. The scheduler and the
+// scoped root that it brings are in the base.
 fn resumes(s: Session, c: check.Checked) -> bool {
     !s.retain_ir
         && option.is_some(view s.inputs.prior)
-        && !check.configured_launch(c)
+        && c.charge_report == None
+        && c.try_sends == None
+        && !c.memory_profile
         && check.lowering_eligible(c)
 }
 
@@ -4554,6 +4608,22 @@ pub fn saved_rows(s: Session, saved: SavedReports, at: u64) -> SavedRows {
     SavedRows(rows: take rows)
 }
 
+/// Whether group `at` of `saved` holds what the group at the same place that `resume_reports` read
+/// holds, so that it does not have to be written again.
+pub fn rows_unchanged(s: Session, saved: SavedReports, at: u64) -> bool {
+    let first = at * ROWS_IN_GROUP
+    let end = order.min(list.len(saved.ids), first + ROWS_IN_GROUP)
+    if end != order.min(list.len(s.inputs.resumed_ids), first + ROWS_IN_GROUP) {
+        return false
+    }
+    for i in first .. end {
+        if !s.inputs.resumed_same[i] || s.inputs.resumed_ids[i] != saved.ids[i] {
+            return false
+        }
+    }
+    true
+}
+
 /// Whether the build took over every body that `resume_reports` gave it and lowered no other, so
 /// that saving them again would write the same groups.
 pub fn reports_unchanged(s: Session) -> bool {
@@ -4585,6 +4655,7 @@ pub fn resume_reports(mut s: Session, take saved: SavedReports, take groups: Lis
     let mut rows: List[Input] = list.with_capacity(list.len(ids))
     let mut index: Map[u32, u64] = map.new()
     let mut resumed: Map[Digest, (u64, u32)] = map.new()
+    let mut numbers: List[u32] = list.with_capacity(list.len(ids))
     for take group in groups {
         let SavedRows(rows: take packed) = take group
         for take entry in packed {
@@ -4626,6 +4697,7 @@ pub fn resume_reports(mut s: Session, take saved: SavedReports, take groups: Lis
             ir.map_insert(mut resumed, row.discovery[0].0.name, (list.len(rows), id))
             ir.map_insert(mut index, id, list.len(rows))
             ir.push(mut rows, take row)
+            ir.push(mut numbers, id)
         }
     }
     if list.len(rows) != list.len(ids) {
@@ -4636,6 +4708,7 @@ pub fn resume_reports(mut s: Session, take saved: SavedReports, take groups: Lis
     s.inputs.rows = take rows
     s.inputs.index = take index
     s.inputs.resumed = take resumed
+    s.inputs.resumed_ids = take numbers
     if s.trace_forwarding {
         s.inputs.forwarding = Some(take trace)
     }

@@ -34,6 +34,12 @@ type Shelved {
     layout: depot_pack.Layout,
 }
 
+/// A builder's own catalog as a request read it, with the index of each pack it lists.
+pub opaque type OwnCatalog {
+    catalog: Catalog,
+    shelf: List[Shelved],
+}
+
 // What the packs that list a record gave for it. A record stays `Lost` until one gives it intact,
 // or one was not read at all.
 type Copy = Lost | Unread | Intact(Bytes)
@@ -512,14 +518,19 @@ pub fn receive(
     have: scoped fn(Bytes) -> bool,
     ask: scoped fn(Ask) -> Result[Answer, String] waits,
 ) -> Result[List[Member], String] waits {
-    receive_members(r, true, program, have, ask)
+    let mut own: Option[OwnCatalog] = None
+    receive_members(r, true, None, program, have, mut own, ask)
 }
 
+/// `receive`, keeping what it read of the catalog that `builder` signs in `own`, from which
+/// `publish_from` can start. `write` lets it keep catalogs and indexes on disk.
 pub fn receive_members(
     r: Remote,
     write: bool,
+    builder: Option[Bytes],
     program: Program,
     have: scoped fn(Bytes) -> bool,
+    mut own: Option[OwnCatalog],
     ask: scoped fn(Ask) -> Result[Answer, String] waits,
 ) -> Result[List[Member], String] waits {
     let mut shelf: List[Shelved] = []
@@ -529,7 +540,14 @@ pub fn receive_members(
     }
     for space in spaces {
         for key in r.settings.trusted {
-            let _ = shelve(r, write, space, key, mut shelf, ask)?
+            let first = list.len(shelf)
+            let catalog = shelve(r, write, space, key, mut shelf, ask)?
+            if space == r.settings.space && builder == Some(clone(key)) {
+                own = Some(OwnCatalog(
+                    catalog: take catalog,
+                    shelf: clone(list.slice(shelf, first, list.len(shelf))),
+                ))
+            }
         }
     }
     let mut members: List[Member] = []
@@ -745,6 +763,7 @@ fn missing(
 
 fn store_packs(
     b: Builder,
+    mut indexes: List[(String, Bytes)],
     space: String,
     packs: List[List[depot_pack.Entry]],
     late: scoped fn() -> bool,
@@ -771,14 +790,10 @@ fn store_packs(
         if answer.status != 412 && (answer.status < 200 || answer.status > 299) {
             return Error(refused("pack", answer.status))
         }
-        list.push(
-            mut added,
-            depot_pack.Listed(
-                digest: take digest,
-                size: list.len(data),
-                index: option.unwrap(depot_pack.index_start(data)),
-            ),
-        )
+        let start = option.unwrap(depot_pack.index_start(data))
+        let listed = depot_pack.Listed(digest: take digest, size: list.len(data), index: start)
+        list.push(mut indexes, (kept_index(listed), clone(list.slice(data, start, list.len(data)))))
+        list.push(mut added, take listed)
     }
     Ok(take added)
 }
@@ -799,10 +814,39 @@ pub fn publish(
     late: scoped fn() -> bool,
     ask: scoped fn(Ask) -> Result[Answer, String] waits,
 ) -> Result[(), String] waits {
+    publish_from(r, b, None, program, fingerprints, members, now_ms, mut oversized, late, ask)
+}
+
+/// `publish`, starting from the catalog that this request read already. The conditional write
+/// refuses one that another writer has moved since, which is then read again.
+pub fn publish_from(
+    r: Remote,
+    b: Builder,
+    take own: Option[OwnCatalog],
+    program: Program,
+    fingerprints: List[Bytes],
+    members: List[Member],
+    now_ms: u64,
+    mut oversized: List[Oversized],
+    late: scoped fn() -> bool,
+    ask: scoped fn(Ask) -> Result[Answer, String] waits,
+) -> Result[(), String] waits {
     let space = view r.settings.space
     let path = catalog_path(r.domain, space, b.public)
     let mut shelf: List[Shelved] = []
-    let mut current = shelve(r, true, space, b.public, mut shelf, ask)?
+    let mut read: Option[Catalog] = None
+    if let Some(take seen) = take own {
+        let OwnCatalog(catalog: take catalog, shelf: take held) = take seen
+        // A catalog that came without a tag allows no conditional write.
+        if catalog.state != Unknown {
+            shelf = take held
+            read = Some(take catalog)
+        }
+    }
+    let mut current = match take read {
+        Some(take catalog) => take catalog,
+        None => shelve(r, true, space, b.public, mut shelf, ask)?,
+    }
     let lost = damaged(r, b.public, shelf, program, members, ask)?
     if map.len(lost) != 0 {
         // The damage may reach a pack's index, which only the kept copy would hide. A pack whose
@@ -823,6 +867,7 @@ pub fn publish(
         return Ok(())
     }
     let mut added: List[depot_pack.Listed] = []
+    let mut indexes: List[(String, Bytes)] = []
     let mut retried = false
     let mut conflicts = 0u64
     while conflicts < ATTEMPTS {
@@ -832,7 +877,8 @@ pub fn publish(
             Unknown => return Error("the remote cache did not return this builder's own catalog"),
         }
         if list.is_empty(added) {
-            added = store_packs(b, space, packs, late, ask)?
+            list.clear(mut indexes)
+            added = store_packs(b, mut indexes, space, packs, late, ask)?
         }
         if late() {
             return Error("host.remote.drain_s ran out before the upload finished")
@@ -860,6 +906,10 @@ pub fn publish(
             limit: 65536,
         ))?
         if answer.status >= 200 && answer.status <= 299 {
+            // The next request would read them back.
+            for (name, index) in indexes {
+                write_kept(r, kept_dir(r, space, b.public), name, index)
+            }
             return Ok(())
         }
         if answer.status == 409 && !retried {

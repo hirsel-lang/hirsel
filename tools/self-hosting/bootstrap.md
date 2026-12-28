@@ -53,6 +53,17 @@ links it instead. Both must produce the same bytes. The cache holds the launcher
 the fixed point, the code that links it and its units, so a CLI built from these sources reuses
 what its builder linked and only binds it to the shell.
 
+An edit of the command line changes that key, so the launcher is linked again, but not all of it
+is compiled again. A stage also keeps the launcher's compiled bodies, in pages under
+`launcher-bodies` in the same cache, and the next link takes each one that the edit left as it
+was. Their key names the code that links a launcher, the fixed point and the target, so a change
+to any of these starts afresh. The object is the one a clean link writes, and a page that is
+missing or damaged only costs its bodies a compile. A sealed builder gets the pages on its
+standard input after the sources, announced by `--bodies=BYTES`, and returns the new ones behind
+the object. The kit being staged from says nothing about this: a stage looks for `--bodies=` in
+the checkout's `launcher_builder.hirsel` before it sends any. `--fresh` compiles every body and
+keeps the pages it makes. `--debug-info` neither reads nor keeps any.
+
 C2 builds the helpers, the workers and that builder at once, while C3 is still being
 built. `HIRSEL_MAX_JOBS` bounds how many run at a time. A stage reports nothing and
 stores no launcher or fixed point until C2 and C3 are the same bytes. Each image is cached under
@@ -139,6 +150,7 @@ A fetch takes only a kit staged by the same compiler.
 The stage reuses, from the user's caches:
 
 - the fixed point, the launcher and each tool, by the compiler and their sources
+- the bodies of the last launcher that an edit of the command line left alone
 - each added program, by the compiler, the shells it links and its sources
 
 It links the core shells afresh with the compiler it staged. An earlier kit's shells only save
