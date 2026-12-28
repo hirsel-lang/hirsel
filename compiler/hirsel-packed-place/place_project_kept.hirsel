@@ -10,7 +10,7 @@ pub const KEPT_LIMIT: u64 = 134217728
 // contents carry their own toolchain and target identity, so a record from a
 // different build is treated as an empty store by `open_kept`.
 pub fn kept_storage_key() -> Inline[u8, 32] {
-    parts("hirsel.assembly-reuse.v4", [b"functions"])
+    parts("hirsel.assembly-reuse.v5", [b"functions"])
 }
 
 const KEPT_FACTS: u8 = 0
@@ -54,6 +54,7 @@ type KeptCode: codec {
     generated: List[(Hash, Hash)],
     // The functions it leads the walk to, in order.
     next: List[Hash],
+    specs: List[Spec],
     launches: bool,
     store: Option[StoreCalls],
 }
@@ -62,7 +63,7 @@ type KeptCode: codec {
 type Origin {
     name: String,
     calls: List[Hash],
-    fn_base: bool,
+    function_values: List[Hash],
     callable_param: bool,
 }
 
@@ -357,13 +358,55 @@ fn walk_context(mut kept: Kept, raw: Bodies, index: Index, store: bool) {
 }
 
 // The key of the code of function `id`, or None when it is always compiled.
-fn compiled_key(mut kept: Kept, index: Index, refused: Map[Hash, Bytes], id: Hash) -> Option[Hash] {
-    let absorb = match map.get(index.defs, id)?.inline {
-        LeafBody => Plain,
-        Wrapper => Wrappers,
-        NoInline => Nested,
+fn compiled_key(
+    mut kept: Kept,
+    index: Index,
+    refused: Map[Hash, Bytes],
+    id: Hash,
+    spec: Option[Spec],
+) -> Option[Hash] {
+    let base = if let Some(s) = view spec {
+        s.base_id
+    } else {
+        id
     }
-    absorbed_key(mut kept, index, refused, id, absorb)
+    let origin = map.get(index.origins, base)?
+    let absorb = if option.is_some(spec) {
+        Nested
+    } else {
+        match map.get(index.defs, base)?.inline {
+            LeafBody => Plain,
+            Wrapper => Wrappers,
+            NoInline => Nested,
+        }
+    }
+    let body = absorbed_key(mut kept, index, refused, base, absorb)?
+    if list.is_empty(origin.function_values) && option.is_none(spec) {
+        return Some(body)
+    }
+    let mut state = hirsel_mod.framed(b"hirsel.packed.constant-arguments.v1")
+    add_part(mut state, wide(id))
+    add_part(mut state, wide(body))
+    for target in origin.function_values {
+        add_part(mut state, wide(target))
+        add_part(mut state, wide(absorbed_key(mut kept, index, refused, target, Nested)?))
+    }
+    if let Some(s) = view spec {
+        for binding in s.bindings {
+            let target = binding.target_id
+            add_part(mut state, wide(target))
+            add_part(mut state, wide(absorbed_key(mut kept, index, refused, target, Nested)?))
+        }
+    }
+    // A call may start or stop accepting constant arguments as its callee changes.
+    // Forwarded arguments are checked again on the resulting specialization's visit.
+    for callee in origin.calls {
+        if let Some(other) = map.get(index.origins, callee) && other.callable_param {
+            add_part(mut state, wide(callee))
+            add_part(mut state, wide(absorbed_key(mut kept, index, refused, callee, Nested)?))
+        }
+    }
+    Some(std.sha256.finish(state))
 }
 
 // `splice_calls` puts the bodies of small callees in their caller, so the key of a function
@@ -527,6 +570,7 @@ fn keep_function(
     mut kept: Kept,
     walk: List[(String, Hash)],
     seen: Map[Hash, bool],
+    specs: Map[Hash, Spec],
     pages: List[Page],
     index: Index,
     key: Hash,
@@ -537,9 +581,13 @@ fn keep_function(
     take store: Option[StoreCalls],
 ) {
     let mut next: List[Hash] = []
+    let mut specialized: List[Spec] = []
     for i in waiting .. list.len(walk) {
         let id = walk[i].1
         if map.contains(index.origins, id) {
+            list.push(mut next, id)
+        } else if let Some(spec) = map.get(specs, id) {
+            list.push(mut specialized, clone(spec))
             list.push(mut next, id)
         } else if !map.contains(seen, id) {
             return
@@ -556,6 +604,7 @@ fn keep_function(
         row: kept_row(pages, row),
         generated: take generated,
         next: take next,
+        specs: take specialized,
         launches: launches,
         store: take store,
     )
@@ -570,6 +619,7 @@ type Again {
     made: List[KeptRow],
     row: KeptRow,
     work: List[(String, Hash)],
+    specs: Map[Hash, Spec],
     launches: bool,
     store: Option[StoreCalls],
 }
@@ -581,6 +631,7 @@ fn found_again(mut kept: Kept, index: Index, key: Hash) -> Option[Again] {
             row: take row,
             generated: take generated,
             next: take next,
+            specs: take specs,
             launches,
             store: take store,
         ),
@@ -598,9 +649,19 @@ fn found_again(mut kept: Kept, index: Index, key: Hash) -> Option[Again] {
         }
         list.push(mut made, take other)
     }
+    let mut specialized: Map[Hash, Spec] = map.new()
+    for take spec in take specs {
+        let id = spec_identity(spec.base_id, spec.bindings)
+        map.insert(mut specialized, id, take spec)
+    }
     let mut work: List[(String, Hash)] = []
     for id in next {
-        list.push(mut work, (clone(map.get(index.origins, id)?.name), id))
+        let name = if let Some(s) = map.get(specialized, id) {
+            spec_name(s.base_name, id)
+        } else {
+            clone(map.get(index.origins, id)?.name)
+        }
+        list.push(mut work, (take name, id))
     }
     kept_again(mut kept, (KEPT_CODE, key))
     for (id, digest) in generated {
@@ -611,6 +672,7 @@ fn found_again(mut kept: Kept, index: Index, key: Hash) -> Option[Again] {
         made: take made,
         row: take row,
         work: take work,
+        specs: take specialized,
         launches: launches,
         store: take store,
     ))
@@ -621,6 +683,7 @@ fn replay(mut walk: Walk, mut pages: List[Page], d: Def, id: Hash, take found: A
         made: take made,
         row: take row,
         work: take work,
+        specs: take specs,
         launches,
         store: take store,
     ) = take found
@@ -638,6 +701,9 @@ fn replay(mut walk: Walk, mut pages: List[Page], d: Def, id: Hash, take found: A
         list.push(mut walk.out, placed_row(mut pages, take other, d))
     }
     list.push(mut walk.out, placed_row(mut pages, take row, d))
+    for take (key, take spec) in take specs {
+        map.insert(mut walk.specs, key, take spec)
+    }
     for take one in work {
         list.push(mut walk.work, take one)
     }
