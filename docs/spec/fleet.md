@@ -614,8 +614,9 @@ move.
   Place row and the release row and sends no Assign. Until the Prepare ends the row names a
   host that does not serve the Place. When the host is ready, one transaction writes the
   Assign and ends the Prepare. A refusal ends the Prepare and stays in the Place's status; the
-  same placement request sent once more starts the next attempt. A group whose Catalog
-  registered no admission record is refused with "deploy this App once more".
+  same placement request sent once more starts the next attempt. The command names the admission
+  record of its release, so the placement neither waits for the host's registration nor uses the
+  record of an older one. A command without a record is refused with "deploy this App once more".
 - **Drains.** Before a drain looks for the Place's release it records the admission record
   that the holder's Catalog registered for the group, so a Place that never moved and one
   whose App was updated both prepare the release they serve. A hard unit moves only when
@@ -1293,12 +1294,15 @@ can request local founder placement, which also verifies its Catalog attestation
   `hirsel fleet place --request-id ID`.
   The new `PlacementAsk` must be pinned and come from the approving principal. It carries
   `review = Some(control, parent, P0)`, exactly the catalog's stamps and `allowed = [node]`.
+  The Catalog adds the digest of the release's admission record to the command it forwards.
   The SHA-256 of its canonical encoding, taken with `review = None`, must equal the seat's
   command digest. Every child must be admitted, and a child or target of
   another Catalog is refused until admission attestations exist. Moves carry no review.
   The controller commits a verdict for the 16-byte request ID. Repeating the same
   command returns that verdict, including a refusal. Reusing the ID with different
-  fields returns a conflict. The Placements the controller reads in one turn commit in
+  fields returns a conflict. A refusal that repeating cannot change (`Conflict`, `Full` or
+  `Invalid`) also ends the registration that waits for this Place, with the controller's reason.
+  The App can then be deployed again under a new request ID. The Placements the controller reads in one turn commit in
   order and share one durable wait: none is answered, sent to its host or listed in a
   status before that wait, and a second command for a Place of the turn waits for the
   next turn. For an assignment the same transaction stores the
