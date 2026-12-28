@@ -1,0 +1,344 @@
+fn perf_toggle(
+    d: Dir,
+    ctl_path: String,
+    ack_path: String,
+    command: String,
+) -> Result[(), String] waits {
+    let mut ctl = std.file.open(d, ctl_path, Write) ?=> |_| string.from("cannot open perf.ctl")
+    if let Error(_) = std.file.write_all(mut ctl, string.as_bytes(command)) {
+        return Error(string.from("cannot write perf.ctl"))
+    }
+    if let Error(_) = std.file.close(take ctl) {
+        return Error(string.from("cannot close perf.ctl"))
+    }
+    let mut ack = std.file.open(d, ack_path, Read) ?=> |_| string.from("cannot open perf.ack")
+    let mut got: Bytes = list.new()
+    while list.len(got) < 5u64 {
+        let mut buf: Bytes = list.with_capacity(5u64 - list.len(got))
+        match std.file.read_into(mut ack, mut buf) {
+            Ok(0) => return Error(string.from("perf.ack closed")),
+            Ok(_) => list.extend(mut got, buf),
+            Error(_) => return Error(string.from("cannot read perf.ack")),
+        }
+    }
+    if let Error(_) = std.file.close(take ack) {
+        return Error(string.from("cannot close perf.ack"))
+    }
+    if got != b"ack\n\x00" {
+        return Error(string.from("perf did not acknowledge"))
+    }
+    Ok(())
+}
+
+fn word(input: Bytes, at: u64) -> u32 {
+    list.word_le(input, at)
+}
+
+fn options(input: Bytes, mut at: u64) -> image_diff.Options {
+    let t = float.from_bits64(list.word_le(input, at + 16))
+    let shade = float.from_bits32(word(input, at + 24))
+    let flags = word(input, at + 28)
+    let color: u32 = list.word_be(input, at + 32)
+    let n = word(input, at + 36)
+    at += 40
+    let mut regions: List[image_diff.IgnoreRegion] = list.new()
+    for _ in 0u32 .. n {
+        list.push(
+            mut regions,
+            image_diff.IgnoreRegion(
+                x1: word(input, at),
+                y1: word(input, at + 4),
+                x2: word(input, at + 8),
+                y2: word(input, at + 12),
+            ),
+        )
+        at += 16
+    }
+    let draw = match flags & 3 {
+        0 => image_diff.Nothing,
+        1 => image_diff.Mask,
+        2 => image_diff.Copy,
+        _ => image_diff.Overlay(shade),
+    }
+    image_diff.Options(
+        threshold: t,
+        antialiasing: flags & 4 != 0,
+        ignore_regions: take regions,
+        diff_pixel: color,
+        draw: draw,
+        lines: flags & 8 != 0,
+        columns: flags & 16 != 0,
+        fail_on_layout_change: flags & 32 != 0,
+    )
+}
+
+fn raster(input: Bytes, mut at: u64, w: u32, h: u32) -> image_core.image.Raster {
+    let end: u64 = at + int.widen(w) * int.widen(h) * 4
+    let rgba = clone(list.slice(input, at, end))
+    at = end
+    image_core.image.Raster(width: w, height: h, rgba: take rgba)
+}
+
+fn answer(mut data: Bytes, result: image_diff.Comparison, out: View[image_diff.Output]) {
+    match result {
+        image_diff.LayoutMismatch => list.put_word_le(mut data, 1u32),
+        image_diff.Pixels(count, percentage) => {
+            list.put_word_le(mut data, 0u32)
+            list.put_word_le(mut data, (int.narrow(count) : u32))
+            list.put_word_le(mut data, float.to_bits64(percentage))
+            list.put_word_le(mut data, (int.narrow(list.len(out.lines)) : u32))
+            list.put_word_le(mut data, (int.narrow(list.len(out.columns)) : u32))
+            list.put_word_le(mut data, (int.narrow(list.len(out.rgba)) : u32))
+            for i in 0u64 .. list.len(out.lines) {
+                list.put_word_le(mut data, out.lines[i])
+            }
+            for i in 0u64 .. list.len(out.columns) {
+                list.put_word_le(mut data, out.columns[i])
+            }
+            list.append(mut data, out.rgba)
+        },
+    }
+}
+
+fn limits() -> image_core.image.Limits {
+    image_core.image.Limits(
+        max_bytes: 134217728,
+        max_header_bytes: 1048576,
+        max_pixels: 16777216,
+        max_frames: 1,
+        max_steps: 1099511627776,
+        max_scratch_bytes: 536870912,
+    )
+}
+
+fn prepare(d: Dir, name: String, src: View[image_core.image.Raster]) -> Result[(), String] waits {
+    let area = image_core.image.Rect(x: 0, y: 0, width: src.width, height: src.height)
+    let mut jpeg: Bytes = list.new()
+    image_core.image.encode_jpeg_with(mut jpeg, src, area, 91, Integer444, limits())
+        ?=> |_| string.from("encode JPEG")
+    std.file.write(d, "\(name).jpg", jpeg) ?=> |_| string.from("write JPEG")
+    let png = image_core.image.encode_png(src, 1, limits()) ?=> |_| string.from("encode PNG")
+    std.file.write(d, "\(name).png", png) ?=> |_| string.from("write PNG")
+    Ok(())
+}
+
+fn load(d: Dir, path: String) -> Result[image_core.image.Raster, String] waits {
+    let mut input: Bytes = list.new()
+    std.file.read(d, mut input, path) ?=> |_| string.from("read image")
+    if string.ends_with(path, ".jpg") {
+        Ok(image_core.image.decode_jpeg(input, limits()) ?=> |_| string.from("decode JPEG"))
+    } else {
+        Ok(image_core.image.decode_png(input, limits()) ?=> |_| string.from("decode PNG"))
+    }
+}
+
+fn worker(d: Dir, take path: String) -> Option[(u32, u32, Bytes)] waits {
+    let Ok(take src) = load(d, path) else {
+        return None
+    }
+    let image_core.image.Raster(width: w, height: h, rgba: take pixels) = take src
+    Some((w, h, take pixels))
+}
+
+fn pair(
+    d: Dir,
+    left: String,
+    right: String,
+    tasks: Tasks,
+    cores: Cores,
+    parallel: bool,
+) -> Result[(image_core.image.Raster, image_core.image.Raster), String] waits {
+    if !parallel {
+        return Ok((load(d, left)?, load(d, right)?))
+    }
+    let child = task.spawn_unit_on(tasks, cores, bytes 536870912, d, clone(left), worker)
+    let b = load(d, right)
+    let Some((w, h, take pixels)) = task.join(take child) ?=> |_| string.from("join") else {
+        return Error("decode worker")
+    }
+    Ok((image_core.image.Raster(width: w, height: h, rgba: take pixels), b?))
+}
+
+fn file_job(
+    argv: Args,
+    d: Dir,
+    c: Clock,
+    handle: Stdout,
+    tasks: Tasks,
+    cores: Cores,
+    dir: String,
+    fifo: bool,
+    passes: u64,
+    opt: View[image_diff.Options],
+    parallel: bool,
+    input: Bytes,
+) -> Result[(), String] waits {
+    let Some(left) = args.get(argv, 4) else {
+        return Error("left")
+    }
+    let Some(right) = args.get(argv, 5) else {
+        return Error("right")
+    }
+    let mut out = image_diff.output()
+    let mut decode_ns = 0u64
+    let mut compare_ns = 0u64
+    let mut encode_ns = 0u64
+    let mut result = image_diff.LayoutMismatch
+    let mut png: Bytes = list.new()
+    let mut a = image_core.image.Raster(width: 0, height: 0, rgba: list.new())
+    let mut b = image_core.image.Raster(width: 0, height: 0, rgba: list.new())
+    if fifo {
+        perf_toggle(d, "\(dir)/perf.ctl", "\(dir)/perf.ack", "enable\n")?
+    }
+    let start = host.mono_ns(c)
+    for _ in 0u64 .. passes {
+        let t0 = host.mono_ns(c)
+        let (take base, take comp) = pair(d, left, right, tasks, cores, parallel)?
+        a = take base
+        b = take comp
+        if a.width != word(input, 0)
+            || a.height != word(input, 4)
+            || b.width != word(input, 8)
+            || b.height != word(input, 12) {
+            return Error("layout")
+        }
+        let t1 = host.mono_ns(c)
+        decode_ns += t1 - t0
+        result = image_diff.compare(view a, view b, opt, mut out) ?=> |_| string.from("compare")
+        let t2 = host.mono_ns(c)
+        compare_ns += t2 - t1
+        let mut picture = image_core.image.Raster(
+            width: a.width,
+            height: a.height,
+            rgba: replace(mut out.rgba, list.new()),
+        )
+        png = image_core.image.encode_png(picture, 1, limits()) ?=> |_| string.from("encode PNG")
+        out.rgba = replace(mut picture.rgba, list.new())
+        encode_ns += host.mono_ns(c) - t2
+    }
+    let ns = host.mono_ns(c) - start
+    if fifo {
+        perf_toggle(d, "\(dir)/perf.ctl", "\(dir)/perf.ack", "disable\n")?
+    }
+    let decoded = image_core.image.decode_png(png, limits()) ?=> |_| string.from("output PNG")
+    if decoded.rgba != out.rgba || decoded.width != a.width || decoded.height != a.height {
+        return Error("output pixels")
+    }
+    let mut data: Bytes = list.new()
+    answer(mut data, result, view out)
+    let digest = std.digest.sha256_hex(data)
+    let base_hash = std.digest.sha256_hex(a.rgba)
+    let comp_hash = std.digest.sha256_hex(b.rgba)
+    let pixels: u64 = int.widen(a.width) * int.widen(a.height) * passes
+    stdout.write(
+        handle, "{\"sha256\":\"\(digest)\",\"pixels\":\(pixels),\"base\":\"\(base_hash)\",\"comp\":\"\(comp_hash)\",\"bytes\":\(list.len(png)),\"decode_ns\":\(decode_ns),\"compare_ns\":\(compare_ns),\"encode_ns\":\(encode_ns),\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| string.from("write job")
+    Ok(())
+}
+
+fn run(
+    argv: Args,
+    d: Dir,
+    c: Clock,
+    stdout_handle: Stdout,
+    tasks: Tasks,
+    cores: Cores,
+) -> Result[(), String] waits {
+    let Some(mode) = args.get(argv, 0) else {
+        return Error("mode")
+    }
+    let Some(path) = args.get(argv, 1) else {
+        return Error("path")
+    }
+    let Some(text) = args.get(argv, 2) else {
+        return Error("passes")
+    }
+    let Some(dir) = args.get(argv, 3) else {
+        return Error("output")
+    }
+    let passes: u64 = int.parse(text) ?=> |_| string.from("passes")
+    if passes == 0 {
+        return Error("zero passes")
+    }
+    let mut input: Bytes = list.new()
+    std.file.read(d, mut input, path) ?=> |_| string.from("read pair")
+    let mut at = 0u64
+    let mut data: Bytes = list.new()
+    let mut out = image_diff.output()
+    let batch = mode == "batch"
+    let fifo = !batch && result.is_ok(std.dir.stat(d, "\(dir)/perf.ctl"))
+    while at < list.len(input) {
+        let w = word(input, at)
+        let h = word(input, at + 4)
+        let cw = word(input, at + 8)
+        let ch = word(input, at + 12)
+        let opt = options(input, mut at)
+        if mode == "serial" || mode == "parallel" {
+            return file_job(
+                argv,
+                d,
+                c,
+                stdout_handle,
+                tasks,
+                cores,
+                dir,
+                fifo,
+                passes,
+                view opt,
+                mode == "parallel",
+                input,
+            )
+        }
+        let a = raster(input, mut at, w, h)
+        let b = raster(input, mut at, cw, ch)
+        if mode == "prepare" {
+            prepare(d, "\(dir)-a", view a)?
+            return prepare(d, "\(dir)-b", view b)
+        }
+        if !batch && mode != "kernel" {
+            return Error("unknown mode")
+        }
+        let mut result = image_diff.LayoutMismatch
+        if fifo {
+            perf_toggle(d, "\(dir)/perf.ctl", "\(dir)/perf.ack", "enable\n")?
+        }
+        let start = host.mono_ns(c)
+        for _ in 0u64 .. passes {
+            result = image_diff.compare(view a, view b, view opt, mut out)
+                ?=> |_| string.from("compare")
+        }
+        let ns = host.mono_ns(c) - start
+        if fifo {
+            perf_toggle(d, "\(dir)/perf.ctl", "\(dir)/perf.ack", "disable\n")?
+        }
+        answer(mut data, result, view out)
+        if !batch {
+            let digest = std.digest.sha256_hex(data)
+            let pixels: u64 = int.widen(w) * int.widen(h) * passes
+            stdout.write(
+                stdout_handle, "{\"sha256\":\"\(digest)\",\"pixels\":\(pixels),\"kernel_ns\":\(ns)}\n",
+            )
+                ?=> |_| string.from("stdout")
+        }
+    }
+    if batch {
+        std.file.write(d, dir, data) ?=> |_| string.from("write")
+    }
+    Ok(())
+}
+
+pub fn main(
+    argv: Args,
+    d: Dir,
+    c: Clock,
+    out: Stdout,
+    tasks: Tasks,
+    cores: Cores,
+) -> Result[(), Exit] waits {
+    if let Error(why) = run(argv, d, c, out, tasks, cores) {
+        stdout.write(out, "\(why)\n") ?=> |_| Exit(status: 1)
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}
