@@ -713,7 +713,7 @@ pub fn expire_noncurrent(
     let outcome = store.run_on(
         mut engine.db,
         engine.branch,
-        None,
+        Some(TX_STEPS),
         env,
         fn(mut tx: store.Tx, e: ExpireEnv) -> Result[(u64, u64), store.Error] {
             let mut to_delete: List[VersionKey] = list.new()
@@ -846,7 +846,7 @@ pub fn rewind(mut engine: Engine, snapshot_name: String) -> Result[(), EngineErr
     let dump_outcome = store.run_on(
         mut engine.db,
         snap_branch,
-        None,
+        Some(TX_STEPS),
         clone(engine.tables),
         fn(mut tx: store.Tx, tables: Tables) -> Result[FullDump, store.Error] {
             let mut objs: List[(ObjectKey, ObjectRow)] = list.new()
@@ -902,7 +902,7 @@ pub fn rewind(mut engine: Engine, snapshot_name: String) -> Result[(), EngineErr
     let apply_outcome = store.run_on(
         mut engine.db,
         main,
-        None,
+        Some(TX_STEPS),
         apply_env,
         fn(mut tx: store.Tx, e: RewindApplyEnv) -> Result[(), store.Error] {
             let mut del_objs: List[ObjectKey] = list.new()
@@ -1001,58 +1001,150 @@ pub fn delete_snapshot(mut engine: Engine, name: String) -> Result[(), EngineErr
     Ok(())
 }
 
-fn collect_branch_blobs(
-    mut db: store.Db,
-    branch: store.Branch,
+const SCAN_ROWS: u64 = 256
+
+type BlobPage[K] {
+    ids: List[String],
+    next: Option[K],
+}
+
+type ObjectScan {
     tables: Tables,
-    mut live: Map[String, ()],
-) -> Result[(), EngineError] waits {
-    let out = store.run_on(
-        mut db,
-        branch,
-        None,
-        clone(tables),
-        fn(mut tx: store.Tx, t: Tables) -> Result[List[String], store.Error] {
-            let mut ids: List[String] = list.new()
-            {
-                let mut r1 = store.range(tx, t.objects, Unbounded, Unbounded)?
-                while let Some((_, take row)) = store.next_in(tx, mut r1)? {
-                    if let Blob(bid) = view row.payload {
-                        list.push(mut ids, string.from(bid))
-                    }
-                }
-            }
-            {
-                let mut r2 = store.range(tx, t.versions, Unbounded, Unbounded)?
-                while let Some((_, take vrow)) = store.next_in(tx, mut r2)? {
-                    if let Retired(payload: Blob(bid), ..) = view vrow.kind {
-                        list.push(mut ids, string.from(bid))
-                    }
-                }
-            }
-            {
-                let mut r3 = store.range(tx, t.parts, Unbounded, Unbounded)?
-                while let Some((_, take prow)) = store.next_in(tx, mut r3)? {
-                    if let Blob(bid) = view prow.payload {
-                        list.push(mut ids, string.from(bid))
-                    }
-                }
-            }
-            Ok(take ids)
-        },
-    )
-    match out {
-        Ok(Committed(done)) => {
-            for id in done.value {
-                map.insert(mut live, clone(id), ())
-            }
-            Ok(())
+    after: Option[ObjectKey],
+}
+
+type VersionScan {
+    tables: Tables,
+    after: Option[VersionKey],
+}
+
+fn after_key[K: codec](after: Option[K]) -> store.Bound[K] {
+    match after {
+        Some(k) => Excluded(clone(k)),
+        None => Unbounded,
+    }
+}
+
+fn object_blobs_tx(tx: store.Tx, e: ObjectScan) -> Result[BlobPage[ObjectKey], store.Error] {
+    let mut ids: List[String] = list.new()
+    let mut seen = 0u64
+    let mut rows = store.range(tx, e.tables.objects, after_key(e.after), Unbounded)?
+    while let Some((take k, take row)) = store.next_in(tx, mut rows)? {
+        if let Blob(id) = view row.payload {
+            list.push(mut ids, string.from(id))
+        }
+        seen += 1
+        if seen == SCAN_ROWS {
+            return Ok(BlobPage(ids: take ids, next: Some(take k)))
+        }
+    }
+    Ok(BlobPage(ids: take ids, next: None))
+}
+
+fn version_blobs_tx(tx: store.Tx, e: VersionScan) -> Result[BlobPage[VersionKey], store.Error] {
+    let mut ids: List[String] = list.new()
+    let mut seen = 0u64
+    let mut rows = store.range(tx, e.tables.versions, after_key(e.after), Unbounded)?
+    while let Some((take k, take row)) = store.next_in(tx, mut rows)? {
+        if let Retired(payload: Blob(id), ..) = view row.kind {
+            list.push(mut ids, string.from(id))
+        }
+        seen += 1
+        if seen == SCAN_ROWS {
+            return Ok(BlobPage(ids: take ids, next: Some(take k)))
+        }
+    }
+    Ok(BlobPage(ids: take ids, next: None))
+}
+
+fn part_blobs_tx(tx: store.Tx, t: Tables) -> Result[List[String], store.Error] {
+    let mut ids: List[String] = list.new()
+    let mut rows = store.range(tx, t.parts, Unbounded, Unbounded)?
+    while let Some((_, take row)) = store.next_in(tx, mut rows)? {
+        if let Blob(id) = view row.payload {
+            list.push(mut ids, string.from(id))
+        }
+    }
+    Ok(take ids)
+}
+
+fn scanned[R](
+    take out: Result[store.Outcome[R, store.Error], store.Error],
+) -> Result[R, EngineError] {
+    match take out {
+        Ok(Committed(take done)) => {
+            let store.Done(value: take v, ..) = take done
+            Ok(take v)
         },
         Ok(
             store.Aborted(..) | store.Failed(..) | store.Refused(..) | store.Stopped(..),
         ) => Error(InvalidConfig(string.from("gc scan failed"))),
         Error(take e) => Error(Store(take e)),
     }
+}
+
+// A transaction pins every page it reads and restarts at each cold one, so the two Tiered
+// tables are read a page of rows at a time. Nothing writes between two pages: the engine
+// runs one command at a time.
+fn collect_branch_blobs(
+    mut db: store.Db,
+    branch: store.Branch,
+    tables: Tables,
+    mut live: Map[String, ()],
+) -> Result[(), EngineError] waits {
+    let mut objects_after: Option[ObjectKey] = None
+    loop {
+        let env = ObjectScan(tables: clone(tables), after: take objects_after)
+        let page = scanned(store.run_on(
+            mut db,
+            branch,
+            Some(TX_STEPS),
+            env,
+            fn(mut tx: store.Tx, e: ObjectScan) -> Result[BlobPage[ObjectKey], store.Error] {
+                object_blobs_tx(tx, e)
+            },
+        ))?
+        for id in page.ids {
+            map.insert(mut live, clone(id), ())
+        }
+        objects_after = clone(page.next)
+        if option.is_none(objects_after) {
+            break
+        }
+    }
+    let mut versions_after: Option[VersionKey] = None
+    loop {
+        let env = VersionScan(tables: clone(tables), after: take versions_after)
+        let page = scanned(store.run_on(
+            mut db,
+            branch,
+            Some(TX_STEPS),
+            env,
+            fn(mut tx: store.Tx, e: VersionScan) -> Result[BlobPage[VersionKey], store.Error] {
+                version_blobs_tx(tx, e)
+            },
+        ))?
+        for id in page.ids {
+            map.insert(mut live, clone(id), ())
+        }
+        versions_after = clone(page.next)
+        if option.is_none(versions_after) {
+            break
+        }
+    }
+    let parts = scanned(store.run_on(
+        mut db,
+        branch,
+        Some(TX_STEPS),
+        clone(tables),
+        fn(mut tx: store.Tx, t: Tables) -> Result[List[String], store.Error] {
+            part_blobs_tx(tx, t)
+        },
+    ))?
+    for id in parts {
+        map.insert(mut live, clone(id), ())
+    }
+    Ok(())
 }
 
 // Every blob that no row of any branch names. A snapshot is a branch, and an upload's
@@ -1099,7 +1191,7 @@ fn branch_written(
     let out = store.run_on(
         mut db,
         branch,
-        None,
+        Some(TX_STEPS),
         clone(tables),
         fn(mut tx: store.Tx, t: Tables) -> Result[bool, store.Error] {
             Ok(option.is_some(store.cell_fetch(tx, t.meta)?))
@@ -1119,7 +1211,7 @@ fn mark_main_written_if_empty(mut engine: Engine) -> Result[(), EngineError] wai
     let out = store.run_on(
         mut engine.db,
         main,
-        None,
+        Some(TX_STEPS),
         clone(engine.tables),
         fn(mut tx: store.Tx, t: Tables) -> Result[(), store.Error] {
             if option.is_none(store.cell_fetch(tx, t.meta)?) {
@@ -1215,7 +1307,7 @@ fn still_named(mut engine: Engine, blob: DroppedBlob) -> bool waits {
         let out = store.run_on(
             mut engine.db,
             b,
-            None,
+            Some(TX_STEPS),
             DroppedEnv(tables: clone(engine.tables), blob: clone(blob)),
             fn(mut tx: store.Tx, e: DroppedEnv) -> Result[bool, store.Error] {
                 names_blob_tx(tx, e)
