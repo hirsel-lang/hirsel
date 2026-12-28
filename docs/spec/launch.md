@@ -4029,8 +4029,16 @@ may send its next request meanwhile. Changes that follow each other quickly may 
 and the last value always arrives. The host checks the session's permission for each change, and
 the Place checks the client's access to the view. When the Place withdraws that access, the
 view alone ends with `NotAllowed`. When the Place stops or takes a new release, the session
-ends with 1011 or 1012: the client opens again, subscribes again and gets the whole value. A
-Place holds at most 256 open views and live permissions together.
+ends with 1011 or 1012: the client opens again, subscribes again and gets the whole value.
+
+A Place holds at most 256 open views and live permissions together, and no more than it has room
+for. Each takes 15,720 bytes, which include 2 KiB for its key and argument; the open ones share
+that 2 KiB each. A Place sets this room aside when it starts, from at most a quarter of its
+memory above the least that it starts with, and its Store gets the rest. So a Place at its
+smallest memory limit has room for no open view, and one with about 16 MiB more has room for all
+256. An open that finds no room is refused as busy before anything runs, and the client sees
+`Overloaded`. The open ones go on, and a view that ends makes room for the next. Calls,
+deliveries and the host's control messages have room of their own, which no view takes.
 
 **An open session keeps its Place awake.** A session on a published origin counts for the idle
 stop of its Place as a session on the Place's own listener does (RUNNER-SPEC §14.4). It counts
