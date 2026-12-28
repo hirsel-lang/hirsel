@@ -1,0 +1,123 @@
+type PlanBytes: codec {
+    allowance: u64,
+    image: u64,
+    shared_text: u64,
+    private_data: u64,
+    private_plan: u64,
+}
+
+// Two CheckedPlan words, then the first six fields of the versioned PlanHead.
+// Read only sizes from the sealed descriptor. No payload or launch arguments.
+fn image_bytes(h: Host, m: Memory) -> Result[PlanBytes, String] waits {
+    for p in m.processes {
+        if p.name != "host-run" {
+            continue
+        }
+        let (
+            _,
+            take fd,
+        ) = command(
+            h,
+            "/usr/bin/find",
+            ["/proc/\(p.pid)/fd", "-lname", "/memfd:pack-check*", "-print", "-quit"],
+        )?
+        if fd != "" {
+            let (
+                _,
+                take header,
+            ) = command(
+                h,
+                "/usr/bin/od",
+                ["-An", "-tu8", "-w8", "-N64", "-v", string.from(string.trim_ascii(fd))],
+            )?
+            let mut fields: List[u64] = []
+            let mut at = 0u64
+            while let Some((line, next)) = string.next_line(header, at) {
+                at = next
+                list.push(mut fields, number(line)?)
+            }
+            if list.len(fields) != 8
+                || fields[2] != 1
+                || fields[0] != fields[4]
+                || fields[0] == 0
+                || fields[1] < fields[6] + fields[7] + 160 {
+                return Error("unexpected packed plan header")
+            }
+            return Ok(PlanBytes(
+                allowance: fields[0],
+                image: fields[1],
+                shared_text: fields[6],
+                private_data: fields[7],
+                private_plan: fields[1] - fields[6] - fields[7],
+            ))
+        }
+    }
+    Error("missing packed launch plan")
+}
+
+fn capacity(
+    h: Host,
+    c: Client,
+    hub: String,
+    actor: String,
+    row: String,
+) -> Result[(), String] waits {
+    let mut attempted = plan([])
+    let outcome = climb(h, c, hub, actor, mut attempted)
+    if let Error(take why) = take outcome {
+        let totals = plan(levels_for(row))
+        let fields = evidence(h, row, totals, 0, false, false, false)
+        let _ = stdout.write_line(h.log, "{\(fields),\"pool\":\(as_json(attempted))}")
+        return Error(take why)
+    }
+    Ok(())
+}
+
+fn climb(
+    h: Host,
+    c: Client,
+    hub: String,
+    actor: String,
+    mut totals: Totals,
+) -> Result[(), String] waits {
+    deploy(h, hub, actor)?
+    let mut keys: List[String] = []
+    let mut bytes_in_plan: Option[PlanBytes] = None
+    let mut sessions: List[std.wsock.Connected] = []
+    for i in 0u64 .. 128u64 {
+        totals.planned += 1
+        let mut r = visit(clone(c), i, 0, 1, host.mono_ns(c.clk))
+        totals.opened += r.opened
+        totals.sent += r.sent
+        totals.acknowledged += r.acknowledged
+        totals.late += r.late
+        if r.opened == 0 {
+            totals.admission_errors += 1
+        }
+        if r.problem != "" || r.late != 0 || r.acknowledged != 1 {
+            totals.errors += 1
+            return Error("pool admission at \(i+1): \(r.problem)")
+        }
+        list.push(mut sessions, option.unwrap(replace(mut r.socket, None)))
+        list.push(mut keys, clone(r.key))
+        let point = sample(h, "pool", keys, i + 1, false)?
+        let m = view point.memory
+        if point.count.active != i + 1 || m.pool_limit != 134217728 {
+            return Error("pool census")
+        }
+        if i == 0 {
+            bytes_in_plan = Some(image_bytes(h, m)?)
+        }
+        let held = m.pool_current - m.pool_file
+        let info = option.unwrap(bytes_in_plan)
+        let next = held + info.image + info.allowance
+        if next > m.pool_limit {
+            let n = i + 1
+            let result1 = "{\"limit\":\(m.pool_limit),\"held\":\(held),\"bytes\":\(as_json(info)),\"next\":\(next),\"places\":\(n),\"calls\":\(as_json(totals)),\"stop\":\"memory\"}"
+            std.file.replace(h.root, "pool.json", string.as_bytes(result1))
+                ?=> |_| "cannot save pool census"
+            return Ok(())
+        }
+    }
+    Error("did not exhaust pool")
+}

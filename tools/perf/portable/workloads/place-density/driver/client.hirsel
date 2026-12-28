@@ -1,0 +1,168 @@
+type Client: shareable + send {
+    n: Net,
+    clk: Clock,
+    random: Random,
+}
+
+fn dial(c: Client, port: u16, until: Until) -> Result[(ReadHalf, WriteHalf), String] waits {
+    let socket = host.connect(c.n, Addr(ip: V4(127, 0, 0, 1), port), until)
+        ?=> |_| "cannot connect to \(port)"
+    Ok(net.split(take socket))
+}
+
+fn route(c: Client, id: u64, until: Until) -> Result[(String, String), String] waits {
+    let (mut r, mut w) = dial(c, 17882, until)?
+    let req = "POST /actor HTTP/1.1\r\nHost: hub.churn.test\r\nX-Actor-Key: density-\(id)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    std.net.send_all(mut w, string.as_bytes(req), b"", until) ?=> |_| "cannot ask the Hub"
+    let mut raw: Bytes = list.with_capacity(8192)
+    while list.len(raw) < 8192 {
+        let room = 8192 - list.len(raw)
+        if (host.recv_bounded(mut r, mut raw, room, until) ?=> |_| "Hub read") == 0 {
+            break
+        }
+    }
+    let text = string.from_utf8(take raw) ?=> |_| "Hub response encoding"
+    let Some((head, body)) = string.split_once(text, "\r\n\r\n") else {
+        return Error("missing Hub response")
+    }
+    if !string.starts_with(head, "HTTP/1.1 200 ") {
+        return Error("Hub \(head)")
+    }
+    region arena {
+        let doc = std.json.parse(arena, body) ?=> |_| "Hub response JSON"
+        let url = label(doc, "url")?
+        let Some(tail) = string.strip_prefix(url, "ws://") else {
+            return Error("Hub URL")
+        }
+        let Some(authority) = string.strip_suffix(tail, "/churn") else {
+            return Error("Hub route")
+        }
+        return Ok((string.from(authority), label(doc, "credential")?))
+    }
+}
+
+fn send(
+    mut s: std.wsock.Connected,
+    clock: Clock,
+    take frame: runner.Frame,
+) -> Result[(), String] waits {
+    let mut payload: Bytes = []
+    std.codec.encode(std.codec.of(), mut payload, frame) ?=> |_| "frame encoding"
+    runner.wire_client.send(mut s.writer, mut s.outgoing, 2, payload, clock) ?=> |_| "send failed"
+    Ok(())
+}
+
+fn receive(
+    mut s: std.wsock.Connected,
+    clock: Clock,
+    until: Until,
+) -> Result[runner.Frame, String] waits {
+    Ok(
+        runner.wire_client.receive(mut s.reader, mut s.writer, mut s.outgoing, clock, until)
+            ?=> |_| "receive failed",
+    )
+}
+
+fn open(c: Client, id: u64, end: u64) -> Result[(String, std.wsock.Connected), String] waits {
+    let until: Until = At(c.clk, end)
+    let (take authority, take token) = route(c, id, until)?
+    let mut nonce: Bytes = list.with_capacity(16)
+    host.random(c.random, mut nonce)
+    let headers: List[
+        std.websocket.Header,
+    ] = [std.websocket.Header(name: "Origin", value: b"https://hub.churn.test")]
+    let offer = std.websocket.offer_bearer(
+        authority,
+        "/churn",
+        ["hirsel.18"],
+        headers,
+        nonce,
+        string.as_bytes(token),
+    )
+        ?=> |_| "offer"
+    let (take input, take output) = dial(c, 17881, until)?
+    let std.websocket.Opened(
+        input: take r,
+        output: take w,
+        read_ahead,
+        cursor,
+        protocol,
+    ) = std.websocket.open(take input, take output, take offer, c.clk, end) ?=> |_| "upgrade"
+    if protocol != Some("hirsel.18") || cursor != list.len(read_ahead) {
+        return Error("managed protocol")
+    }
+    let mut config = std.wsock.defaults(std.http_origin.native_origin())
+    config.max_frame = 65536
+    let mut s = std.wsock.admitted_client(Stream(take r), Stream(take w), config, c.clk, c.random)
+        ?=> |_| "client"
+    let keys = runner.client.entry_keys(code.describe(rows.main.place)) ?=> |_| "entry keys"
+    send(
+        mut s,
+        c.clk,
+        Hello(runner.wire_client.wants(keys), runner.wire_client.one_call(65536), None, 65536),
+    )?
+    loop {
+        let event = std.wsock.read(mut s.reader, until) ?=> |_| "welcome"
+        if let Need = view event {
+            continue
+        }
+        let Message(raw) = view event else {
+            return Error("no welcome")
+        }
+        let n = list.len(raw)
+        if n < 3 || raw[n - 2] != 2 || raw[n - 1] != 0 {
+            return Error("write rights")
+        }
+        let welcome: runner.Frame = std.codec.decode(std.codec.of(), list.slice(raw, 0, n - 2))
+            ?=> |_| "welcome frame"
+        let Welcome(_, 1, credit, ..) = view welcome else {
+            return Error("not welcomed")
+        }
+        if credit.share_calls == 0 {
+            return Error("missing call credit")
+        }
+        break
+    }
+    let Placed(Ready(0)) = receive(mut s, c.clk, until)? else {
+        return Error("entry refused")
+    }
+    let Some(key) = string.strip_suffix(authority, ".actors.churn.test") else {
+        return Error("child key")
+    }
+    Ok((string.from(key), take s))
+}
+
+fn write_count(
+    mut s: std.wsock.Connected,
+    c: Clock,
+    id: u64,
+    sequence: u64,
+    end: u64,
+    mut receipt: Receipt,
+) -> Result[u64, String] waits {
+    let mut arg: Bytes = []
+    std.codec.put_u32(mut arg, int.narrow(id))
+    let item = runner.LocalItem(
+        id: sequence,
+        slot: 0,
+        deadline_ms: 10000,
+        arg: take arg,
+        trace: None,
+    )
+    send(mut s, c, Call([runner.inline_local(take item)], []))?
+    receipt.sent += 1
+    let Batch(_, Holder, _, _, _, done, _, _, _) = receive(mut s, c, At(c, end))? else {
+        return Error("missing batch")
+    }
+    if list.len(done) != 1 || done[0].id != sequence {
+        return Error("wrong receipt")
+    }
+    let Returned(raw) = view done[0].outcome else {
+        return Error("transaction refused")
+    }
+    let result1: Result[
+        u64,
+        Never,
+    ] = std.codec.decode(std.codec.of(), raw) ?=> |_| "invalid transaction result"
+    Ok(result.unwrap(result1))
+}

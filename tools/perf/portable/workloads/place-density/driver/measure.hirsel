@@ -1,0 +1,340 @@
+const LIMIT_NS: u64 = 10000000000
+
+type Receipt: send {
+    key: String,
+    socket: Option[std.wsock.Connected],
+    opened: u64,
+    sent: u64,
+    acknowledged: u64,
+    late: u64,
+    last: u64,
+    planned_ns: u64,
+    send_ns: u64,
+    problem: String,
+}
+
+type Totals: codec {
+    planned: u64,
+    opened: u64,
+    sent: u64,
+    acknowledged: u64,
+    late: u64,
+    errors: u64,
+    admission_errors: u64,
+}
+
+type Times {
+    planned: List[u64],
+    send: List[u64],
+}
+
+type Trial {
+    keys: List[String],
+    sessions: List[std.wsock.Connected],
+    expected: List[u64],
+    totals: Totals,
+    create: Times,
+    wake: Times,
+    last: u64,
+    samples: List[Sample],
+    cooling_failures: u64,
+    zero_ns: List[u64],
+}
+
+fn session(
+    c: Client,
+    id: u64,
+    previous: u64,
+    writes: u64,
+    start: u64,
+    mut r: Receipt,
+) -> Result[(), String] waits {
+    let (take key, mut socket) = open(c, id, start + LIMIT_NS)?
+    r.key = take key
+    r.opened = writes
+    for i in 0u64 .. writes {
+        let sent = host.mono_ns(c.clk)
+        let planned = if i == 0 {
+            start
+        } else {
+            sent
+        }
+        let count = write_count(mut socket, c.clk, id, i + 1, sent + LIMIT_NS, mut r)?
+        r.last = host.mono_ns(c.clk)
+        if count != previous + i + 1 {
+            return Error("key \(id) expected \(previous+i+1) got \(count)")
+        }
+        r.acknowledged += 1
+        if r.last - planned > LIMIT_NS {
+            r.late += 1
+        }
+        if i == 0 {
+            r.planned_ns = r.last - start
+            r.send_ns = r.last - sent
+        }
+        let Credit(1, _) = receive(mut socket, c.clk, At(c.clk, sent + LIMIT_NS))? else {
+            return Error("credit")
+        }
+    }
+    r.socket = Some(take socket)
+    Ok(())
+}
+
+fn visit(take c: Client, id: u64, previous: u64, writes: u64, start: u64) -> Receipt waits {
+    let mut r = Receipt(
+        key: "",
+        socket: None,
+        opened: 0,
+        sent: 0,
+        acknowledged: 0,
+        late: 0,
+        last: 0,
+        planned_ns: 0,
+        send_ns: 0,
+        problem: "",
+    )
+    if let Error(why) = session(c, id, previous, writes, start, mut r) {
+        r.problem = "key \(id): \(why)"
+    }
+    take r
+}
+
+fn close_session(c: Client, take socket: std.wsock.Connected) -> Result[(), String] waits {
+    let mut s = take socket
+    runner.wire_client.send(mut s.writer, mut s.outgoing, 8, [3, 232], c.clk) ?=> |_| "close failed"
+    Ok(())
+}
+
+fn disconnect(c: Client, mut trial: Trial) -> Result[(), String] waits {
+    while let Some(take socket) = list.pop(mut trial.sessions) {
+        close_session(c, take socket)?
+    }
+    Ok(())
+}
+
+fn wave(
+    c: Client,
+    t: Tasks,
+    mut trial: Trial,
+    n: u64,
+    writes: u64,
+    wake: bool,
+) -> Result[(), String] waits {
+    let mut first = 0u64
+    while first < n {
+        let end = order.min(first + 4, n)
+        let start = host.mono_ns(c.clk)
+        let mut jobs: List[Task[Receipt]] = []
+        for offset in 0u64 .. end - first {
+            let i = end - 1 - offset
+            let previous = if i < list.len(trial.expected) {
+                trial.expected[i]
+            } else {
+                0u64
+            }
+            list.push(
+                mut jobs,
+                task.spawn(t, bytes 16777216, clone(c), i, previous, writes, start, visit),
+            )
+        }
+        let mut problem = ""
+        while let Some(take job) = list.pop(mut jobs) {
+            let mut r = task.join(take job) ?=> |_| "client task failed"
+            trial.totals.opened += r.opened
+            trial.totals.sent += r.sent
+            trial.totals.acknowledged += r.acknowledged
+            trial.totals.late += r.late
+            trial.last = order.max(trial.last, r.last)
+            if r.problem != "" {
+                if r.opened == 0 {
+                    trial.totals.admission_errors += 1
+                }
+                trial.totals.errors += 1
+                problem = clone(r.problem)
+            } else if problem == "" {
+                let fresh = option.unwrap(replace(mut r.socket, None))
+                if first < list.len(trial.sessions) {
+                    let old = replace(mut trial.sessions[first], take fresh)
+                    close_session(c, take old)?
+                } else {
+                    list.push(mut trial.sessions, take fresh)
+                }
+                if first == list.len(trial.keys) {
+                    list.push(mut trial.keys, clone(r.key))
+                    list.push(mut trial.expected, writes)
+                    list.push(mut trial.create.planned, r.planned_ns)
+                    list.push(mut trial.create.send, r.send_ns)
+                } else {
+                    if r.key != trial.keys[first] {
+                        return Error("birth changed")
+                    }
+                    trial.expected[first] += writes
+                    if wake {
+                        list.push(mut trial.wake.planned, r.planned_ns)
+                        list.push(mut trial.wake.send, r.send_ns)
+                    }
+                }
+            }
+            first += 1
+        }
+        if problem != "" {
+            return Error(take problem)
+        }
+    }
+    Ok(())
+}
+
+fn snapshot(
+    h: Host,
+    mut trial: Trial,
+    phase: String,
+    recent: u64,
+    wake: bool,
+) -> Result[(), String] waits {
+    let point = sample(h, phase, trial.keys, recent, wake)?
+    if point.count.active != recent || point.count.evicted != 0 || point.count.parked != 0 {
+        return Error("incomplete \(phase) cohort")
+    }
+    list.push(mut trial.samples, take point)
+    Ok(())
+}
+
+fn drain(h: Host, mut trial: Trial) -> Result[(), String] waits {
+    let expected = trial.last + h.idle_ms * 1000000
+    let mut at = expected - 500000000
+    let mut parked = false
+    let window = if h.row == "small" {
+        90000000000u64
+    } else {
+        360000000000u64
+    }
+    while at <= expected + window {
+        host.sleep_until(h.clk, at)
+        let mut point = sample(h, "cooling", trial.keys, 0, false)?
+        trial.cooling_failures = order.max(trial.cooling_failures, point.count.failed)
+        if point.count.evicted == list.len(trial.keys) && point.memory.workers == 0 {
+            list.push(mut trial.zero_ns, point.at_ns - trial.last)
+            point.phase = "evicted"
+            list.push(mut trial.samples, take point)
+            return Ok(())
+        }
+        at = point.at_ns + 250000000
+        if point.count.parked == list.len(trial.keys) && !parked {
+            point.phase = "parked"
+            parked = true
+            list.push(mut trial.samples, take point)
+        }
+    }
+    Error("not all Places stopped")
+}
+
+fn run(
+    h: Host,
+    c: Client,
+    t: Tasks,
+    hub: String,
+    actor: String,
+    levels: List[u64],
+    mut trial: Trial,
+) -> Result[(), String] waits {
+    snapshot(h, mut trial, "empty", 0, false)?
+    deploy(h, hub, actor)?
+    snapshot(h, mut trial, "hub", 0, false)?
+    for n in levels {
+        wave(c, t, mut trial, n, 1, false)?
+        snapshot(h, mut trial, "active", n, false)?
+        if n == levels[list.len(levels) - 1] {
+            regions(h, trial.samples[list.len(trial.samples) - 1].memory)?
+        }
+        wave(c, t, mut trial, 2, n * 2, false)?
+        snapshot(h, mut trial, "mixed", 2, false)?
+        disconnect(c, mut trial)?
+        host.sleep_until(h.clk, trial.last + 350000000)
+        snapshot(h, mut trial, "idle", 0, false)?
+        drain(h, mut trial)?
+        wave(c, t, mut trial, n, 1, true)?
+        snapshot(h, mut trial, "reawakened", n, true)?
+    }
+    disconnect(c, mut trial)?
+    drain(h, mut trial)
+}
+
+fn evidence(
+    h: Host,
+    row: String,
+    totals: Totals,
+    cooling_failures: u64,
+    first_durable_ack_ok: bool,
+    wake_state_verified: bool,
+    qualified: bool,
+) -> String {
+    let planned = totals.planned
+    let meta = "\"row\":\"\(row)\",\"commit\":\"\(h.commit)\",\"kit\":\"\(h.kit)\",\"box\":\(std.json.quote(h.box_name)),\"runtime\":\"hirsel\",\"topology\":\"loopback\",\"schedule\":\"four clients, two hot keys, closed loop\",\"resources\":\"host 12 GiB, packed 4 GiB, admission probe 128 MiB\",\"load_start\":\(h.load_start),\"placement\":\"packed\",\"durability\":\"store\",\"limit_ns\":\(LIMIT_NS),\"idle_ms\":\(h.idle_ms)"
+    let counts = "\"planned\":\(planned),\"sent\":\(totals.sent),\"unsent\":\(planned-totals.sent),\"opened\":\(totals.opened),\"acknowledged\":\(totals.acknowledged),\"late\":\(totals.late),\"errors\":\(totals.errors),\"max_failed_while_cooling\":\(cooling_failures),\"admission_errors\":\(totals.admission_errors),\"first_durable_ack_ok\":\(first_durable_ack_ok),\"wake_state_verified\":\(wake_state_verified),\"state_verified\":\(qualified),\"residents_verified\":\(qualified),\"zero_processes_verified\":\(qualified),\"recovery_ok\":\(wake_state_verified),\"qualified\":\(qualified)"
+    "\(meta),\(counts)"
+}
+
+fn levels_for(row: String) -> List[u64] {
+    if row == "small" {
+        [5, 10, 20, 50]
+    } else {
+        [10, 100, 500, 1000]
+    }
+}
+
+fn plan(levels: List[u64]) -> Totals {
+    let mut planned = 0u64
+    for n in levels {
+        planned += 6 * n
+    }
+    Totals(planned, opened: 0, sent: 0, acknowledged: 0, late: 0, errors: 0, admission_errors: 0)
+}
+
+fn measure(
+    h: Host,
+    c: Client,
+    tasks: Tasks,
+    hub: String,
+    actor: String,
+) -> Result[(), String] waits {
+    let levels = levels_for(h.row)
+    let mut trial = Trial(
+        keys: [],
+        sessions: [],
+        expected: [],
+        totals: plan(levels),
+        create: Times(planned: [], send: []),
+        wake: Times(planned: [], send: []),
+        last: 0,
+        samples: [],
+        cooling_failures: 0,
+        zero_ns: [],
+    )
+    let result1 = run(h, c, tasks, hub, actor, levels, mut trial)
+    let totals = view trial.totals
+    let qualified = result.is_ok(result1)
+        && totals.planned == totals.opened
+        && totals.planned == totals.sent
+        && totals.acknowledged == totals.planned
+        && totals.errors == 0
+        && totals.late * 100 <= totals.planned
+    let first_durable_ack_ok = !list.is_empty(trial.create.send)
+    let wake_state_verified = !list.is_empty(trial.wake.send) && qualified
+    let fields = evidence(
+        h,
+        h.row,
+        totals,
+        trial.cooling_failures,
+        first_durable_ack_ok,
+        wake_state_verified,
+        qualified,
+    )
+    if !qualified {
+        let _ = stdout.write_line(h.log, "{\(fields)}")
+        result1?
+        return Error("unqualified workload")
+    }
+    let pool = load(h.root, "pool.json")?
+    let _ = stdout.write_line(h.log, "{\(fields),\"pool\":\(pool),\(summary(trial)?)}")
+    Ok(())
+}

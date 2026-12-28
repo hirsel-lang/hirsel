@@ -1,0 +1,315 @@
+type Process: codec {
+    pid: u64,
+    name: String,
+    path: String,
+    pss: u64,
+    anon: u64,
+    fds: u64,
+}
+
+type Memory: codec {
+    processes: List[Process],
+    pss: u64,
+    anon_pss: u64,
+    fds: u64,
+    workers: u64,
+    pool_pss: u64,
+    pool_anon: u64,
+    pool_tasks: u64,
+    pool_fds: u64,
+    current: u64,
+    anon: u64,
+    file: u64,
+    kernel: u64,
+    pool_current: u64,
+    pool_file: u64,
+    pool_limit: u64,
+}
+
+type Counts: codec {
+    active: u64,
+    idle: u64,
+    parked: u64,
+    evicted: u64,
+    reawakened: u64,
+    starting: u64,
+    failed: u64,
+    hub: String,
+}
+
+type Sample: codec {
+    phase: String,
+    at_ns: u64,
+    count: Counts,
+    memory: Memory,
+}
+
+fn number(s: String) -> Result[u64, String] {
+    Ok(int.parse_uint(string.trim_ascii(s), 10) ?=> |_| "invalid counter \(s)")
+}
+
+fn counter(raw: String, key: String) -> Result[u64, String] {
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(raw, at) {
+        at = next
+        if let Some(value) = string.strip_prefix(line, "\(key) ") {
+            if let Some(kib) = string.strip_suffix(value, " kB") {
+                return Ok(number(kib)? * 1024)
+            }
+            return number(value)
+        }
+    }
+    Error("missing counter \(key)")
+}
+
+fn entries(d: Dir) -> Result[List[std.dir.Entry], String] waits {
+    let mut names: List[std.dir.Entry] = []
+    std.dir.list(d, mut names, None) ?=> |_| "directory listing failed"
+    Ok(take names)
+}
+
+fn usage(h: Host, d: Dir, pid: u64, name: String) -> Result[(String, u64), String] waits {
+    if name == "assembly-worker" {
+        let (
+            _,
+            take raw,
+        ) = command(
+            h,
+            "/usr/bin/bash",
+            [
+                "-ec",
+                "printf '%s\\n' \"$2\" >\"$1/ask\"; head -n3 <\"$1/reply\"",
+                "density",
+                clone(h.job), "\(pid)",
+            ],
+        )?
+        let fds = counter(raw, "Fds:")?
+        return Ok((take raw, fds))
+    }
+    let rollup = load(d, "smaps_rollup") ?=> |_| "cannot read \(pid) \(name) smaps_rollup"
+    let fds = list.len(entries(std.dir.narrow(d, "fd") ?=> |_| "cannot open fds for \(pid)")?)
+    Ok((take rollup, fds))
+}
+
+fn census(h: Host, group: Dir, path: String, mut m: Memory) -> Result[(), String] waits {
+    let members = load(group, "cgroup.procs")?
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(members, at) {
+        at = next
+        if line == "" {
+            continue
+        }
+        let pid = number(line)?
+        let d = std.dir.narrow(h.proc, line) ?=> |_| "lost process \(pid)"
+        let name = load(d, "comm")?
+        let (take rollup, fds) = usage(h, d, pid, name)?
+        let pss = counter(rollup, "Pss:")?
+        let anon = counter(rollup, "Pss_Anon:")?
+
+        m.pss += pss
+        m.anon_pss += anon
+        m.fds += fds
+        if name == "pack-worker" {
+            m.workers += 1
+            m.pool_pss += pss
+            m.pool_anon += anon
+            m
+                .pool_tasks += list.len(
+                entries(std.dir.narrow(d, "task") ?=> |_| "cannot open packed tasks")?,
+            )
+            m.pool_fds += fds
+            m.pool_current += number(load(group, "memory.current")?)?
+            let stat = load(group, "memory.stat")?
+            m.pool_file += counter(stat, "inactive_file")? + counter(stat, "active_file")?
+            m.pool_limit += number(load(group, "memory.max")?)?
+        }
+        list.push(mut m.processes, Process(pid, name: take name, path: clone(path), pss, anon, fds))
+    }
+    for e in entries(group)? {
+        if let Directory = e.kind {
+            let child = std.dir.narrow(group, e.name) ?=> |_| "lost cgroup \(e.name)"
+            census(h, child, "\(path)/\(e.name)", mut m)?
+        }
+    }
+    Ok(())
+}
+
+fn memory(h: Host) -> Result[Memory, String] waits {
+    let stats = load(h.group, "memory.stat")?
+    let mut m = Memory(
+        processes: [],
+        pss: 0,
+        anon_pss: 0,
+        fds: 0,
+        workers: 0,
+        pool_pss: 0,
+        pool_anon: 0,
+        pool_tasks: 0,
+        pool_fds: 0,
+        current: number(load(h.group, "memory.current")?)?,
+        anon: counter(stats, "anon")?,
+        file: counter(stats, "file")?,
+        kernel: counter(stats, "kernel")?,
+        pool_current: 0,
+        pool_file: 0,
+        pool_limit: 0,
+    )
+    census(h, h.group, "", mut m)?
+    if list.is_empty(m.processes) {
+        return Error("empty host cgroup")
+    }
+    Ok(take m)
+}
+
+// Group the packed worker's mappings without recording addresses or file names.
+// Read after the census, while sessions still hold every slot in the cohort.
+fn regions(h: Host, m: Memory) -> Result[(), String] waits {
+    let program =
+        #|/^[a-f0-9]+-[a-f0-9]+ / { kind=($5==0?"anon":"file"); mode=$2 }
+        #|/^Size:/ { k=kind " " mode " " $2; count[k]++ }
+        #|/^Pss:/ { used[k]+=$2 }
+        #|/^Anonymous:/ { anon[k]+=$2 }
+        #|END {
+        #|    print "backing mode size_kib mappings pss_kib anonymous_kib"
+        #|    for(k in used) print k, count[k], used[k], anon[k]
+        #|}
+    for p in m.processes {
+        if p.name == "pack-worker" {
+            let (
+                _,
+                take data,
+            ) = command(h, "/usr/bin/awk", [clone(program), "/proc/\(p.pid)/smaps"])?
+            std.file.replace(h.root, "regions.txt", string.as_bytes(data))
+                ?=> |_| "cannot write region totals"
+        }
+    }
+    Ok(())
+}
+
+fn report(h: Host) -> Result[Map[String, String], String] waits {
+    let mut seen: Map[String, String] = map.new()
+    let mut after = ""
+    loop {
+        let mut words: List[String] = ["ps", "--json"]
+        if after != "" {
+            list.push(mut words, "--after")
+            list.push(mut words, clone(after))
+        }
+        let answer = checked(h, words)?
+        region arena {
+            let doc = std.json.parse(arena, answer) ?=> |_| "invalid ps JSON"
+            let page = field(doc, "result")?
+            let groups = field(page, "groups")?
+            for i in 0u64 .. option.unwrap(std.json.array_len(groups)) {
+                let row = option.unwrap(std.json.array_get(groups, i))
+                let name = label(row, "group")?
+                if option.is_some(map.get(seen, name)) {
+                    return Error("duplicate group \(name)")
+                }
+                map.insert(mut seen, take name, label(row, "health")?)
+            }
+            let Some(cursor) = std.json.as_text(field(page, "after")?) else {
+                break
+            }
+            if cursor == after {
+                return Error("repeated page")
+            }
+            after = string.from(cursor)
+        }
+    }
+    Ok(take seen)
+}
+
+fn sample(
+    h: Host,
+    phase: String,
+    keys: List[String],
+    recent: u64,
+    wakes: bool,
+) -> Result[Sample, String] waits {
+    let seen = report(h)?
+    let mut count = Counts(
+        active: 0,
+        idle: 0,
+        parked: 0,
+        evicted: 0,
+        reawakened: 0,
+        starting: 0,
+        failed: 0,
+        hub: "absent",
+    )
+    let mut expected = list.len(keys)
+    if let Some(hub) = map.get(seen, "hub") {
+        count.hub = clone(hub)
+        expected += 1
+    }
+    if expected != map.len(seen) {
+        return Error("\(phase): expected \(expected) groups, saw \(map.len(seen))")
+    }
+    for i in 0u64 .. list.len(keys) {
+        let Some(state) = map.get(seen, keys[i]) else {
+            return Error("missing group \(keys[i])")
+        }
+        if state == "Serving" {
+            if i < recent {
+                count.active += 1
+            } else {
+                count.idle += 1
+            }
+            if wakes && i < recent {
+                count.reawakened += 1
+            }
+        } else if phase == "cooling" && state == "Starting" {
+            count.starting += 1
+        } else if phase == "cooling" && state == "Failed" {
+            count.failed += 1
+        } else if state == "Cold" {
+            count.evicted += 1
+        } else {
+            return Error("\(keys[i]) was \(state)")
+        }
+    }
+    // A worker can leave between the group listing and its process reads.
+    // Retry the whole census. Never fill in missing process costs with zero.
+    let mem = match memory(h) {
+        Ok(take m) => take m,
+        Error(take why) => {
+            if phase != "cooling" {
+                return Error(take why)
+            }
+            memory(h)?
+        }
+    }
+    if count.active + count.idle + count.starting + count.failed == 0
+        && mem.workers != 0
+        && count.evicted != 0 {
+        count.parked = count.evicted
+        count.evicted = 0
+    }
+    let point = Sample(
+        phase: clone(phase),
+        at_ns: host.mono_ns(h.clk),
+        count: take count,
+        memory: take mem,
+    )
+    let line = as_json(point)
+    let mut file = host.open(h.root, "mem.jsonl", Append) ?=> |_| "mem.jsonl open"
+    std.file.write_all(mut file, string.as_bytes("\(line)\n")) ?=> |_| "mem.jsonl write"
+    host.close(take file) ?=> |_| "mem.jsonl close"
+    let live = point.count.active + point.count.idle + point.count.parked
+    // Each live packed slot has at least its pack_run thread, besides the dispatcher.
+    if phase != "cooling"
+        && live != 0
+        && (point.memory.workers != 1 || point.memory.pool_tasks <= live) {
+        return Error("missing packed tasks at \(phase)")
+    }
+    if point.count.starting + point.count.failed == 0
+        && (live == 0) != (point.memory.workers == 0) {
+        return Error("process disagreement: \(line)")
+    }
+    let _ = stderr.write_line(
+        h
+            .err, "\(phase) \(as_json(point.count)) pool \(point.memory.pool_pss) total \(point.memory.pss)",
+    )
+    Ok(take point)
+}

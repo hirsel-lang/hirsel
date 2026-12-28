@@ -1,0 +1,159 @@
+type Line: codec {
+    fixed: f64,
+    per_place: f64,
+    rmse: f64,
+}
+
+type Fit: codec {
+    count: List[u64],
+    pool_pss: Line,
+    pool_anon: Line,
+    pool_fds: Line,
+    host_pss: Line,
+    host_fds: Line,
+    cgroup: Line,
+    non_file: Line,
+}
+
+type Ranks: codec {
+    p50: u64,
+    p95: u64,
+    p99: u64,
+}
+
+fn ranks(xs: List[u64]) -> Ranks {
+    let mut sorted = clone(xs)
+    list.sort_ordered(mut sorted)
+    let n = list.len(sorted)
+    Ranks(
+        p50: sorted[(n * 50 - 1) / 100],
+        p95: sorted[(n * 95 - 1) / 100],
+        p99: sorted[(n * 99 - 1) / 100],
+    )
+}
+
+fn timing(times: Times) -> String {
+    "{\"unit\":\"ns\",\"count\":\(list.len(times.send)),\"planned\":\(as_json(ranks(times.planned))),\"send\":\(as_json(ranks(times.send)))}"
+}
+
+fn line(xs: List[u64], ys: List[u64]) -> Result[Line, String] {
+    if list.len(xs) < 3 || list.len(xs) != list.len(ys) {
+        return Error("missing observations")
+    }
+    let n: f64 = float.from_int(list.len(xs))
+    let mut sx = 0.0f64
+    let mut sy = 0.0f64
+    let mut sxx = 0.0f64
+    let mut sxy = 0.0f64
+    for i in 0u64 .. list.len(xs) {
+        let x: f64 = float.from_int(xs[i])
+        let y: f64 = float.from_int(ys[i])
+        sx += x
+        sy += y
+        sxx += x * x
+        sxy += x * y
+    }
+    let denominator = n * sxx - sx * sx
+    if denominator <= 0.0f64 {
+        return Error("constant N")
+    }
+    let per_place = (n * sxy - sx * sy) / denominator
+    let fixed = (sy - per_place * sx) / n
+    let mut square = 0.0f64
+    for i in 0u64 .. list.len(xs) {
+        let x: f64 = float.from_int(xs[i])
+        let y: f64 = float.from_int(ys[i])
+        let residual = y - fixed - per_place * x
+        square += residual * residual
+    }
+    Ok(Line(fixed, per_place, rmse: float.sqrt(square / n)))
+}
+
+fn fit(t: Trial, phase: String) -> Result[Fit, String] {
+    let mut count: List[u64] = []
+    let mut p: List[u64] = []
+    let mut anon: List[u64] = []
+    let mut f: List[u64] = []
+    let mut hp: List[u64] = []
+    let mut hf: List[u64] = []
+    let mut cg: List[u64] = []
+    let mut held: List[u64] = []
+    for sample1 in t.samples {
+        if sample1.phase != phase {
+            continue
+        }
+        let c = view sample1.count
+        let n = c.active + c.idle + c.evicted + c.parked
+        if !list.is_empty(count) && count[list.len(count) - 1] == n {
+            continue
+        }
+        list.push(mut count, n)
+        let m = view sample1.memory
+        list.push(mut p, m.pool_pss)
+        list.push(mut anon, m.pool_anon)
+        list.push(mut f, m.pool_fds)
+        list.push(mut hp, m.pss)
+        list.push(mut hf, m.fds)
+        list.push(mut cg, m.current)
+        list.push(mut held, m.anon + m.kernel)
+    }
+    Ok(Fit(
+        pool_pss: line(count, p)?,
+        pool_anon: line(count, anon)?,
+        pool_fds: line(count, f)?,
+        host_pss: line(count, hp)?,
+        host_fds: line(count, hf)?,
+        cgroup: line(count, cg)?,
+        non_file: line(count, held)?,
+        count: take count,
+    ))
+}
+
+fn summary(t: Trial) -> Result[String, String] {
+    let n = list.len(t.keys)
+    let end = list.len(t.samples) - 1
+    let active = fit(t, "active")?
+    let idle = fit(t, "idle")?
+    let evicted = fit(t, "evicted")?
+    let wake = fit(t, "reawakened")?
+    let mut parked = 0u64
+    let mut points = 0u64
+    let mut peak = 0u64
+    let mut pss = 0u64
+    let mut served = 0u64
+    let mut waiting = 0u64
+    let mut cold = 0u64
+    let mut restored = 0u64
+    let mut sizes: List[u64] = []
+    for p in t.samples {
+        if p.phase == "parked" {
+            parked = order.max(parked, p.count.parked)
+            if !list.contains(sizes, p.count.parked) {
+                list.push(mut sizes, p.count.parked)
+                points += 1
+            }
+        }
+        waiting = order.max(waiting, p.count.idle)
+        cold = order.max(cold, p.count.evicted)
+        restored = order.max(restored, p.count.reawakened)
+        if p.phase == "active" {
+            served = order.max(served, p.count.active)
+            pss = p.memory.pss
+            peak = p.memory.anon + p.memory.kernel
+        }
+    }
+    let parked_fit = if points >= 3 {
+        as_json(fit(t, "parked")?)
+    } else {
+        "null"
+    }
+    if served != n || waiting != n || restored != n || cold != n || peak == 0 {
+        return Error("incomplete state census")
+    }
+    let per_gib = 1073741824u64 * n / peak
+    let fits = "{\"active\":\(as_json(active)),\"idle\":\(as_json(idle)),\"evicted\":\(as_json(evicted)),\"reawakened\":\(as_json(wake)),\"parked\":\(parked_fit)}"
+    let measured = "\"empty\":\(as_json(t.samples[0].memory)),\"after\":\(as_json(t.samples[end].memory)),\"zero_ns\":\(as_json(t.zero_ns)),\"fits\":\(fits)"
+    Ok(
+        "\"pss_bytes\":\(pss),\"time_to_zero_ns\":\(t.zero_ns[list.len(t.zero_ns)-1]),\"active\":\(served),\"idle\":\(waiting),\"evicted\":\(cold),\"parked\":\(parked),\"places_per_gib\":\(per_gib),\"reawakened\":\(restored),\"create\":\(timing(t.create)),\"wake\":\(timing(t.wake)),\(measured)",
+    )
+}
