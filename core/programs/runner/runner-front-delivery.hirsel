@@ -33,6 +33,7 @@ type FrontPlan: send =
     | PausedWrite
     | InvokeLocal(u64, LocalSend, Option[store.GrantOrigin])
     | InvokeRecovered(Send, store.GrantOrigin)
+    | InvokeGranted(FrontGrantedLaunch, Caller, Bytes, u64)
     | Computed(u64, Outcome)
     | ReadView(FrontRead)
 
@@ -51,6 +52,17 @@ type PermissionRead: send {
     check: PermissionCheck,
     activation: Option[u64],
     live: bool,
+}
+
+type FrontGrantedLaunch: send {
+    go: own[send] fn(
+        Tasks,
+        take HttpGrantAuthority,
+        Latest[bool],
+        take Caller,
+        take Bytes,
+        take Sender[HttpGrantNote],
+    ) -> Result[Task[Outcome], Capacity],
 }
 
 fn front_registered[G: send, H: shareable + inert + send](
@@ -257,6 +269,16 @@ fn front_prepare[G: send, H: shareable + inert + send](
                         Some(permission_origin(context, ctl.clock)),
                     )
                 },
+                Granted => front_granted(
+                    r,
+                    clone(d.caller),
+                    take key,
+                    clone(arg),
+                    10000,
+                    now,
+                    op.end,
+                    latest.handle(op.cancelled),
+                ),
                 runner.Transact | runner.Granted | Room | runner.Event => Error(Denied),
             }
             if paused {
@@ -339,6 +361,61 @@ fn front_local[G: send, H: shareable + inert + send](
     let mut send = prepare_local_send(a, maximum, take key, clone(arg), order.min(deadline, end))
     send.activation = r.activation
     Ok(InvokeLocal(id, take send, take grant))
+}
+
+fn front_granted[G: send, H: shareable + inert + send](
+    r: Registry[G, H],
+    take caller: Caller,
+    take key: Bytes,
+    take arg: Bytes,
+    deadline_ms: u64,
+    now: u64,
+    end: u64,
+    take cancelled_flag: Latest[bool],
+) -> Result[FrontPlan, places.CallError] {
+    let Some(calls) = registry_call_grants(r) else {
+        return Error(Denied)
+    }
+    if !call_grant_allows(calls, r, key) {
+        return Error(Denied)
+    }
+    let Some(Granted(make_launch)) = registered_adapter(r, key) else {
+        return Error(Denied)
+    }
+    let a = admitted(clone(caller), None, [clone(key)], now, now, 65536u64, 65536u64)
+    let deadline = validate_call(r, a, key, arg, deadline_ms) ?=> |_| Denied
+    let until = order.min(deadline, end)
+    if ticket_cancelled(cancelled_flag) {
+        return Error(Unavailable)
+    }
+    if now >= until {
+        return Error(Deadline)
+    }
+    let launched = make_launch()
+    let mint = call_mint_of(calls)
+    let prepared = FrontGrantedLaunch(
+        go: fn(
+            tasks: Tasks,
+            take authority: HttpGrantAuthority,
+            started: Latest[bool],
+            take caller: Caller,
+            take arg: Bytes,
+            take notes: Sender[HttpGrantNote],
+        ) -> Result[Task[Outcome], Capacity] {
+            (launched.go)(
+                tasks,
+                FromHttp(box.new(HttpMint(
+                    to: channel.sender(mint),
+                    authority: take authority,
+                    started: latest.handle(started),
+                ))),
+                take caller,
+                take arg,
+                Some(HttpGrant(take notes)),
+            )
+        },
+    )
+    Ok(InvokeGranted(take prepared, take caller, take arg, until))
 }
 
 type DeliveryOrigin: send = IngressDelivery(u64) | AppDelivery
@@ -439,6 +516,15 @@ fn delivery_receive[T: send](
     }
 }
 
+fn delivery_receive_at[T: send](
+    mut job: FrontJob,
+    inbox: Receiver[T],
+    end: u64,
+) -> Result[T, places.CallError] waits {
+    job.end = end
+    delivery_receive(job, inbox)
+}
+
 // The Head answers NotAllowed for a withdrawn ticket it has not run.
 fn withdrawn_unrun(job: FrontJob, outcome: Outcome) -> bool {
     if let Refused(NotAllowed) = outcome {
@@ -448,7 +534,7 @@ fn withdrawn_unrun(job: FrontJob, outcome: Outcome) -> bool {
     }
 }
 
-fn front_answer(job: FrontJob) -> Result[FrontResult, places.CallError] waits {
+fn front_answer(mut job: FrontJob) -> Result[FrontResult, places.CallError] waits {
     let delivery: FrontDelivery = std.codec.decode(std.codec.of(), job.payload) ?=> |_| Malformed
     let plan = prepare_delivery(job, delivery)?
     let now = host.mono_ns(job.clock)
@@ -545,6 +631,78 @@ fn front_answer(job: FrontJob) -> Result[FrontResult, places.CallError] waits {
                 list.new(),
                 [Done(stream, p: 0, outcome: take outcome)],
                 list.new(),
+                list.new(),
+                None,
+                None,
+            )))
+        },
+        InvokeGranted(take prepared, take caller, take arg, until) => {
+            let (to, inbox): (Sender[HttpGrantNote], Receiver[HttpGrantNote]) = channel.new(2u64)
+            let authority = HttpGrantAuthority(
+                clock: job.clock,
+                guard: None,
+                expires: None,
+                deadline: until,
+            )
+            let launch_authority = HttpGrantAuthority(
+                clock: job.clock,
+                guard: None,
+                expires: None,
+                deadline: until,
+            )
+            let started = latest.new(arc.new(false))
+            let running: Option[
+                Task[Outcome],
+            ] = match (prepared.go)(
+                job.tasks,
+                take launch_authority,
+                latest.handle(started),
+                take caller,
+                take arg,
+                channel.sender(to),
+            ) {
+                Ok(take child) => Some(take child),
+                Error(cap) => {
+                    let _ = channel.try_send(to, GrantFinished(Refused(Budget(capacity_room(cap)))))
+                    None
+                },
+            }
+            let outcome = match delivery_receive_at(mut job, inbox, until) {
+                Ok(GrantFinished(take result)) => {
+                    if let Some(take child) = running {
+                        let _ = task.join(take child)
+                    }
+                    if let Some(take why) = http_grant_refusal(authority) {
+                        http_grant_unsettled(started, take why)
+                    } else {
+                        take result
+                    }
+                },
+                Ok(GrantCut) => {
+                    if let Some(take child) = running {
+                        let _ = task.cancel_join(take child)
+                    }
+                    http_grant_unsettled(started, Overloaded)
+                },
+                Error(take why) => {
+                    if let Some(take child) = running {
+                        let _ = task.cancel_join(take child)
+                    }
+                    let refusal = match take why {
+                        Deadline => Deadline,
+                        Denied | Gone | Busy | TooLarge | Malformed | Unavailable | Failed
+                            | InDoubt | DelegationDepth => Overloaded,
+                    }
+                    http_grant_unsettled(started, refusal)
+                },
+            }
+            Ok(Answer(Batch(
+                0u64,
+                Holder,
+                0u64,
+                list.new(),
+                list.new(),
+                [LocalDone(id: 1u64, outcome: take outcome)],
                 list.new(),
                 None,
                 None,
@@ -894,7 +1052,7 @@ fn permission_frame(
 
 fn deliver_front_job(take job: FrontJob) waits {
     let mut reply: Bytes = b"\x00"
-    match front_answer(job) {
+    match front_answer(mut job) {
         Ok(result) => {
             let codec: std.codec.Codec[FrontResult] = std.codec.of()
             if let Error(_) = std.codec.encode(codec, mut reply, result) {

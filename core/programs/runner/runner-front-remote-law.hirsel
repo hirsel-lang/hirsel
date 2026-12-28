@@ -1089,6 +1089,383 @@ fn permission_law_retired(to: PublisherPost) waits {
     assert(joined == 0 && subs == 0)
 }
 
+type FrontGrantedSpec: send {
+    serial: u64,
+    mode: u8,
+    gate: Latest[bool],
+}
+
+type FrontGrantedSeed: send {
+    specs: Receiver[FrontGrantedSpec],
+    minted: Sender[u64],
+    clock: Clock,
+}
+
+type FrontGrantedToken: send {
+    serial: u64,
+    gate: Latest[bool],
+    clock: Clock,
+}
+
+fn front_granted_mint(
+    seed: FrontGrantedSeed,
+    _handles: (),
+    _input: (),
+) -> Result[FrontGrantedToken, Capacity] {
+    let spec = channel.try_receive(seed.specs) ?=> |_| Capacity(requested: 1u64, available: 0u64)
+    let FrontGrantedSpec(serial, mode, gate: take gate) = take spec
+    let _ = channel.try_send(seed.minted, serial)
+    if mode == 1u8 {
+        return Error(Capacity(requested: 1u64, available: 0u64))
+    }
+    Ok(FrontGrantedToken(serial, gate: take gate, clock: seed.clock))
+}
+
+fn front_granted_body(
+    grant: FrontGrantedToken,
+    _caller: store.Caller,
+    take arg: u64,
+) -> Result[u64, Capacity] waits {
+    while !latest.read(grant.gate) {
+        std.clock.sleep_ns(grant.clock, 1000000u64)
+    }
+    Ok(grant.serial + arg)
+}
+
+fn front_granted_fixture(
+    tasks: Tasks,
+    clock: Clock,
+    listed: bool,
+    with_mint: bool,
+) -> (
+    Registry[FrontGrantedToken, ()],
+    PlaceGrants[FrontGrantedToken],
+    Sender[FrontGrantedSpec],
+    Receiver[u64],
+    Bytes,
+) {
+    let mut reg: Registry[FrontGrantedToken, ()] = registry()
+    result.unwrap(granted(mut reg, front_granted_body, 65536u64, DEFAULT_STEPS))
+    let mut allowed = triggers.empty_entries()
+    if listed {
+        result
+            .unwrap(triggers.allow(
+            mut allowed,
+            result.unwrap(triggers.granted(front_granted_body)),
+        ))
+    }
+    let (spec_to, specs): (Sender[FrontGrantedSpec], Receiver[FrontGrantedSpec]) = channel.new(8u64)
+    let (minted, minted_values): (Sender[u64], Receiver[u64]) = channel.new(8u64)
+    let running = grant_task(
+        tasks,
+        (),
+        Grants(
+            attempt: None,
+            call: if with_mint {
+                Some(CallMint(
+                    mint: Mint(
+                        seed: FrontGrantedSeed(
+                            specs: take specs,
+                            minted: channel.sender(minted),
+                            clock,
+                        ),
+                        mint: front_granted_mint,
+                        mint_bytes: 65536u64,
+                        mint_steps: DEFAULT_STEPS,
+                    ),
+                    entries: take allowed,
+                ))
+            } else {
+                None
+            },
+            claim: None,
+            bind: None,
+        ),
+    )
+    reg.place_mint = grant_calls_of(running)
+    let key = {
+        let exported = view reg.t.exported[0]
+        entry_key(
+            view exported.described.identity,
+            exported.args_fp,
+            exported.result_fp,
+            exported.described.recovery,
+        )
+    }
+    (take reg, take running, take spec_to, take minted_values, take key)
+}
+
+fn front_granted_start(
+    mut reg: Registry[FrontGrantedToken, ()],
+    tasks: Tasks,
+    clock: Clock,
+    take caller: Caller,
+    take key: Bytes,
+    arg: u64,
+    end: u64,
+) -> Result[(Option[Task[Outcome]], Receiver[HttpGrantNote], u64), places.CallError] waits {
+    let mut raw: Bytes = list.new()
+    std.codec.encode(std.codec.of(), mut raw, arg) ?=> |_| Denied
+    let plan = front_granted(
+        reg,
+        take caller,
+        take key,
+        take raw,
+        10000u64,
+        host.mono_ns(clock),
+        end,
+        latest.new(arc.new(false)),
+    )?
+    let InvokeGranted(
+        take prepared,
+        take prepared_caller,
+        take prepared_arg,
+        until,
+    ) = take plan else {
+        return Error(Denied)
+    }
+    let (to, inbox): (Sender[HttpGrantNote], Receiver[HttpGrantNote]) = channel.new(2u64)
+    let authority = HttpGrantAuthority(
+        clock,
+        guard: None,
+        expires: None,
+        deadline: until,
+    )
+    let started = latest.new(arc.new(false))
+    let running = match (prepared.go)(
+        tasks,
+        take authority,
+        latest.handle(started),
+        take prepared_caller,
+        take prepared_arg,
+        channel.sender(to),
+    ) {
+        Ok(take child) => Some(take child),
+        Error(cap) => {
+            let _ = channel.try_send(to, GrantFinished(Refused(Budget(capacity_room(cap)))))
+            None
+        },
+    }
+    Ok((take running, take inbox, until))
+}
+
+fn front_granted_returned(
+    take running: Option[Task[Outcome]],
+    inbox: Receiver[HttpGrantNote],
+    clock: Clock,
+    end: u64,
+) -> u64 waits {
+    let GrantFinished(
+        Returned(raw),
+    ) = result.unwrap(channel.receive_until(inbox, At(clock, end))) else {
+        fail("Granted Front call did not return")
+    }
+    if let Some(take child) = take running {
+        let _ = task.join(take child)
+    }
+    result.unwrap(std.codec.decode(std.codec.of_u64(), raw))
+}
+
+@test
+fn front_granted_permission_delivery_mints_fresh_and_recovers(
+    tasks: Tasks,
+    clock: Clock,
+) -> Result[(), ()] waits {
+    let caller = store.Caller(issuer: 2u8, subject: b"front-granted")
+    let (
+        mut reg,
+        take running,
+        specs,
+        minted,
+        key,
+    ) = front_granted_fixture(tasks, clock, true, true)
+    let now = host.mono_ns(clock)
+    result
+        .unwrap(channel.try_send(
+        specs,
+        FrontGrantedSpec(serial: 11u64, mode: 0u8, gate: latest.new(arc.new(true))),
+    ))
+    let (
+        take first_task,
+        take first,
+        first_end,
+    ) = result
+        .unwrap(front_granted_start(
+        mut reg,
+        tasks,
+        clock,
+        clone(caller),
+        clone(key),
+        1u64,
+        std.clock.deadline_after_ms(now, 2000u64),
+    ))
+    assert(front_granted_returned(take first_task, first, clock, first_end) == 12u64)
+    result
+        .unwrap(channel.try_send(
+        specs,
+        FrontGrantedSpec(serial: 12u64, mode: 0u8, gate: latest.new(arc.new(true))),
+    ))
+    let (
+        take second_task,
+        take second,
+        second_end,
+    ) = result
+        .unwrap(front_granted_start(
+        mut reg,
+        tasks,
+        clock,
+        clone(caller),
+        clone(key),
+        1u64,
+        std.clock.deadline_after_ms(host.mono_ns(clock), 2000u64),
+    ))
+    assert(front_granted_returned(take second_task, second, clock, second_end) == 13u64)
+    assert(result.unwrap(channel.try_receive(minted)) == 11u64)
+    assert(result.unwrap(channel.try_receive(minted)) == 12u64)
+    stop_grants(Some(take running))
+
+    let (
+        mut refused,
+        take no_mint_running,
+        _no_specs,
+        no_minted,
+        no_key,
+    ) = front_granted_fixture(tasks, clock, false, true)
+    let denied = front_granted_start(
+        mut refused,
+        tasks,
+        clock,
+        take caller,
+        take no_key,
+        1u64,
+        std.clock.deadline_after_ms(host.mono_ns(clock), 1000u64),
+    )
+    assert(result.is_err(denied))
+    assert(result.is_err(channel.try_receive(no_minted)))
+    stop_grants(Some(take no_mint_running))
+
+    let (
+        mut absent,
+        take absent_running,
+        _absent_specs,
+        absent_minted,
+        absent_key,
+    ) = front_granted_fixture(tasks, clock, true, false)
+    assert(result
+        .is_err(front_granted_start(
+        mut absent,
+        tasks,
+        clock,
+        store.Caller(issuer: 2u8, subject: b"front-granted"),
+        take absent_key,
+        1u64,
+        std.clock.deadline_after_ms(host.mono_ns(clock), 1000u64),
+    )))
+    assert(result.is_err(channel.try_receive(absent_minted)))
+    stop_grants(Some(take absent_running))
+
+    let (
+        mut faulted,
+        take fault_running,
+        fault_specs,
+        _fault_minted,
+        fault_key,
+    ) = front_granted_fixture(tasks, clock, true, true)
+    result
+        .unwrap(channel.try_send(
+        fault_specs,
+        FrontGrantedSpec(serial: 21u64, mode: 1u8, gate: latest.new(arc.new(true))),
+    ))
+    let (
+        take fault_task,
+        fault_inbox,
+        fault_end,
+    ) = result
+        .unwrap(front_granted_start(
+        mut faulted,
+        tasks,
+        clock,
+        store.Caller(issuer: 2u8, subject: b"front-granted"),
+        clone(fault_key),
+        1u64,
+        std.clock.deadline_after_ms(host.mono_ns(clock), 2000u64),
+    ))
+    let GrantFinished(
+        Failed(_),
+    ) = result.unwrap(channel.receive_until(fault_inbox, At(clock, fault_end))) else {
+        fail("mint failure was not delivered")
+    }
+    if let Some(take child) = take fault_task {
+        let _ = task.join(take child)
+    }
+    stop_grants(Some(take fault_running))
+
+    let (
+        mut timed,
+        take timed_running,
+        timed_specs,
+        _timed_minted,
+        timed_key,
+    ) = front_granted_fixture(tasks, clock, true, true)
+    let timed_gate = latest.new(arc.new(false))
+    result
+        .unwrap(channel.try_send(
+        timed_specs,
+        FrontGrantedSpec(serial: 31u64, mode: 2u8, gate: latest.handle(timed_gate)),
+    ))
+    let (
+        take timed_task,
+        timed_inbox,
+        timed_end,
+    ) = result
+        .unwrap(front_granted_start(
+        mut timed,
+        tasks,
+        clock,
+        store.Caller(issuer: 2u8, subject: b"front-granted"),
+        clone(timed_key),
+        1u64,
+        std.clock.deadline_after_ms(host.mono_ns(clock), 100u64),
+    ))
+    let Error(Empty) = channel.receive_until(timed_inbox, At(clock, timed_end)) else {
+        fail("held Granted call returned before its deadline")
+    }
+    if let Some(take child) = take timed_task {
+        let _ = task.cancel_join(take child)
+    }
+    let Error(
+        Closed,
+    ) = channel.receive_until(
+        timed_inbox,
+        At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 2000u64)),
+    ) else {
+        fail("timed-out Granted call did not settle")
+    }
+    result
+        .unwrap(channel.try_send(
+        timed_specs,
+        FrontGrantedSpec(serial: 32u64, mode: 0u8, gate: latest.new(arc.new(true))),
+    ))
+    let (
+        take after_task,
+        take after,
+        after_end,
+    ) = result
+        .unwrap(front_granted_start(
+        mut timed,
+        tasks,
+        clock,
+        store.Caller(issuer: 2u8, subject: b"front-granted"),
+        take timed_key,
+        1u64,
+        std.clock.deadline_after_ms(host.mono_ns(clock), 2000u64),
+    ))
+    assert(front_granted_returned(take after_task, after, clock, after_end) == 33u64)
+    latest.publish(timed_gate, arc.new(true))
+    stop_grants(Some(take timed_running))
+    Ok(())
+}
+
 @test
 fn permission_query_lifetime(
     d: Dir,
