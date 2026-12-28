@@ -814,8 +814,9 @@ commands exit 2 and say so. Run `hirsel deploy`, and approve a step that the hos
 An App archive planned with `--offline` cannot be approved either, because the host has not checked
 the plan. The three commands exit 2 and ask for a plan made without `--offline`.
 
-The plan of an App installation or rollback has no operation until `op decide @PLAN.json` submits
-it. Until then `op get` and `op inspect` exit 2 on that file and name the command that submits it.
+An App installation or rollback plan has no single operation ID. `op get` and `op inspect`
+exit 2 on that file even after submission. `op decide @PLAN.json` submits the plan and prints
+member operation IDs. Use `op get ID` to check a member's operation.
 
 ### Inspecting a plan or a request
 
