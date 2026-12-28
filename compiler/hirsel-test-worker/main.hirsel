@@ -1,3 +1,47 @@
+const PROFILE: String = ".hirsel-coverage.json"
+
+fn covered_reply(work: Dir, output: Bytes, json: bool) -> Result[Bytes, String] waits {
+    let mut profile = ""
+    match std.file.read_string_bounded(
+        work,
+        mut profile,
+        PROFILE,
+        evaluator.remote_test_client_plan.PROFILE_LIMIT,
+    ) {
+        Ok(()) => (),
+        Error(TooLarge(_)) => return Error("remote coverage profile exceeds 64 MiB"),
+        Error(ReadError(_)) => return Error("missing or unreadable remote coverage profile"),
+    }
+    if string.is_empty(profile) {
+        return Error("empty remote coverage profile")
+    }
+    let Some(text) = string.view_utf8(output) else {
+        return Error("invalid coverage test output")
+    }
+    let (before, after) = if json {
+        let Some((head, tail)) = string.split_once(text, ",\"coverage\":\(profile)") else {
+            return Error("remote coverage profile missing from JSON report")
+        }
+        ("\(head),\"coverage\":", clone(tail))
+    } else {
+        let Some((head, _)) = string.rsplit_once(text, "\ncoverage: functions ") else {
+            return Error("missing remote coverage summary")
+        }
+        ("\(head)\n", "")
+    }
+    let parts = evaluator.remote_test_client_plan.CoveredOutput(
+        before: take before,
+        profile: take profile,
+        after: take after,
+    )
+    let mut raw: Bytes = []
+    let c: std.codec.Codec[evaluator.remote_test_client_plan.CoveredOutput] = std.codec.of()
+    std.codec.encode(c, mut raw, parts) ?=> |_| "cannot encode remote coverage report"
+    let mut packed: Bytes = []
+    std.zstd.encode(mut packed, raw, option.unwrap(std.zstd.checked_level(3)))
+    Ok(take packed)
+}
+
 fn answer(
     raw: Bytes,
     work: Dir,
@@ -6,9 +50,18 @@ fn answer(
     e: Exec,
 ) -> Result[Bytes, String] waits {
     let s = evaluator.remote_test_client_plan.unpack(raw)?
-    let words = evaluator.remote_test_client_plan.worker_options(s)?
+    let mut words = evaluator.remote_test_client_plan.worker_options(s)?
+    let covered = list.contains(s.options, "--coverage")
+        || list.contains(s.options, "--coverage-runs")
+    if covered {
+        list.push(mut words, b"--coverage-out")
+        list.push(mut words, clone(string.as_bytes(PROFILE)))
+    }
     let mut files: List[(String, Bytes)] = []
     for (name, data) in s.files {
+        if covered && (name == PROFILE || string.starts_with(name, "\(PROFILE)/")) {
+            return Error("snapshot conflicts with worker coverage output")
+        }
         list.push(mut files, (evaluator.remote_test_client_plan.worker_path(name), clone(data)))
     }
     remote.fleet.write_files(work, files)?
@@ -26,16 +79,51 @@ fn answer(
     let Exited(status) = result.termination else {
         return Error("test compiler stopped")
     }
-    if status > 2 || result.stdout.truncated || result.stderr.truncated {
+    if status > 2 || (!covered && (result.stdout.truncated || result.stderr.truncated)) {
         return Error("incomplete test result")
     }
-    let reply = evaluator.remote_test_client_plan.Outcome(
+    let mut reply = evaluator.remote_test_client_plan.Outcome(
         request: std.sha256.hash(raw),
         status,
         out: clone(result.stdout.data),
         err: clone(result.stderr.data),
     )
     let c: std.codec.Codec[evaluator.remote_test_client_plan.Outcome] = std.codec.of()
+    // A worker failure outside Outcome loses its diagnostic at the coordinator.
+    // Even an oversized report must return a small, request-bound refusal.
+    if covered {
+        let mut fault: Option[String] = None
+        if result.stdout.truncated || result.stderr.truncated {
+            fault = Some("remote coverage report exceeds the worker output limit")
+        } else if status != 2 {
+            match covered_reply(work, reply.out, list.contains(s.options, "--json")) {
+                Ok(take packed) => {
+                    reply.out = take packed
+                },
+                Error(why) => {
+                    fault = Some("\(why)\n\(string.lossy_utf8(reply.err))")
+                },
+            }
+        }
+        if option.is_none(fault)
+            && (std.codec.encoded_len(c, reply) ?=> |_| "cannot measure result")
+                > remote.client.RESULT_LIMIT {
+            fault = Some(
+                "remote coverage profile and test output exceed the \(remote.client.RESULT_LIMIT)-byte pool reply limit",
+            )
+        }
+        if let Some(take why) = take fault {
+            reply.status = 2
+            reply.out = []
+            reply.err = string.into_bytes(
+                if string.byte_len(why) > remote.client.RESULT_LIMIT / 2 {
+                    "remote coverage profile lost, diagnostics exceed the pool reply limit"
+                } else {
+                    take why
+                },
+            )
+        }
+    }
     let mut data: Bytes = []
     std.codec.encode(c, mut data, reply) ?=> |_| "cannot encode result"
     Ok(take data)

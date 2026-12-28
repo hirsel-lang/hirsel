@@ -3256,7 +3256,7 @@ or `~/.config`), `build --release` and `test` use it without a flag:
 - `build --release` looks its executable up in the Depot before compiling. On a
   miss it submits the captured package to the trusted builder, which publishes
   the result to the Depot.
-- `test` sends the captured member to the pool. Only a pass is reported from
+- `test` without coverage sends the captured member to the pool. Only a pass is reported from
   there. A repeated request with the same inputs reuses the recorded pass
   unless it uses `--rerun`, `--grant` or `--sim`.
 
@@ -3268,7 +3268,7 @@ counts the requests that fell back because the pool did not answer or runs
 another compiler.
 
 Identical requests that start together on one build cache ask the pool once. This holds for
-`build --release` and for a `test` without `--rerun`, `--grant` or `--sim`, with or without
+`build --release` and for a `test` without coverage, `--rerun`, `--grant` or `--sim`, with or without
 `--remote`. The first request asks, and the others wait up to ten minutes, then check and use the
 result it recorded. If it fails, is refused or is stopped, it records nothing and the waiting
 requests ask for themselves. `test --remote` runs its tests even when an earlier run recorded a
@@ -3330,6 +3330,11 @@ executable comes whole from the cache or the builder, `checked_definitions`, `re
 `hirsel test --remote` sends the captured member with the package store entries
 and Git commit records its lock selects, so `--package-store` and published
 dependencies work as they do locally.
+
+With [coverage](../coverage.md), the worker runs the selected tests and returns the
+merged profile, including run rows for `--coverage-runs`. The client writes `--coverage-out`
+and reads `--coverage-base` and `--coverage-targets`. A missing profile or a compressed reply
+larger than 65,472 bytes is an error. Without `--remote`, coverage always runs locally.
 
 The worker reads a toolchain package from its own toolchain. A request can pin such a package by
 its content root and size instead of holding its bytes. When a request pins any package, the worker

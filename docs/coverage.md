@@ -64,6 +64,17 @@ the exit status stay the same.
 `--sim`, `--laws`, `--json` and `--watch`. Every selected test runs: coverage neither uses nor
 records cached passes.
 
+Coverage runs locally unless you ask for `--remote`. For example, to run the tests on the
+pool and save the profile in the current directory:
+
+```sh
+hirsel test --remote --coverage-runs --coverage-out run.json
+```
+
+The worker returns the profile with the test results. Your machine writes the file and reads
+any `--coverage-base` and `--coverage-targets` files. If the profile is missing or the compressed
+report exceeds the pool's reply limit, the command fails and says why.
+
 A targets file has one JSON object on each line. Lines count from 1 and both ends are included. A
 `file` without a `/` matches that file name in any directory.
 
@@ -148,7 +159,7 @@ The command refuses these with a message and gives no report:
 - `--failed`, `--fail-each`, `--fixture`, `--link-only`, `--metrics` or `--replay` with
   `--coverage`;
 - a `--target` other than the host;
-- a test that takes `Exec` or links foreign code;
+- a test that takes `Exec` or links foreign code.
 
 ## Compare two runs
 
