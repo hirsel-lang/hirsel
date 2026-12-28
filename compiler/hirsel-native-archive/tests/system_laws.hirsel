@@ -8,19 +8,19 @@ fn reviewed_text(d: Dir, path: String) -> String waits {
 
 fn reviewed_lists(d: Dir, target: String, names: List[String]) -> SystemLists waits {
     let apple = target == "aarch64-apple-darwin"
-    let path = if apple {
-        "darwin"
-    } else {
-        "linux"
+    let (path, base) = match target {
+        "aarch64-apple-darwin" => ("darwin", "libSystem"),
+        "x86_64-pc-windows-msvc" => ("windows", "kernel32"),
+        _ => ("linux", "glibc"),
     }
     let mut libraries: List[(String, String)] = []
     for name in names {
         list.push(mut libraries, (clone(name), reviewed_text(d, "\(path)/\(name).symbols")))
     }
     let table = if apple {
-        apple_lists(reviewed_text(d, "darwin/libSystem.symbols"), libraries)
+        apple_lists(reviewed_text(d, "\(path)/\(base).symbols"), libraries)
     } else {
-        system_lists(target, reviewed_text(d, "linux/glibc.symbols"), libraries)
+        system_lists(target, reviewed_text(d, "\(path)/\(base).symbols"), libraries)
     }
     match take table {
         Ok(take t) => take t,
@@ -268,6 +268,7 @@ fn linux_catalog(d: Dir, catalog: String, target: String) waits {
                 }
                 Direct(symbol: name, ..) => assert(id == 41 && name == "vkCreateInstance"),
                 FixedData(..)
+                    | Loaded(..)
                     | InterfaceMethod(..)
                     | ObjC(..)
                     | CallbackOrOwner(..) => fail("not a Vulkan command"),
@@ -446,6 +447,7 @@ fn every_planned_system_binding_resolves_for_its_target(tools: Dir, plans: Dir) 
         "x86_64-unknown-linux-gnu",
         "aarch64-unknown-linux-gnu",
         "aarch64-apple-darwin",
+        "x86_64-pc-windows-msvc",
     ] {
         let mut rows: List[SystemRow] = []
         let mut libraries: List[String] = []
@@ -745,13 +747,27 @@ fn catalog_dispatch(table: SystemLists, catalog: String, libraries: List[String]
         let Some(Obj(providers)) = std.json.field(doc, "providers") else {
             fail("providers")
         }
+        let mut offered: Map[String, ()] = map.new()
+        for provider in providers {
+            if result.unwrap(std.json.text_field(provider.value, "platform")) == platform {
+                let Some(Obj(specs)) = std.json.field(provider.value, "bindings") else {
+                    fail("bindings")
+                }
+                for spec in specs {
+                    map.insert(mut offered, clone(text.as_string(spec.key)), ())
+                }
+            }
+        }
         for provider in providers {
             let Some(Obj(specs)) = std.json.field(provider.value, "bindings") else {
                 fail("bindings")
             }
-            // A Linux shell has no code for an Apple operation.
+            // A Linux shell has no code for an operation that only another platform offers.
             if result.unwrap(std.json.text_field(provider.value, "platform")) != platform {
                 for spec in specs {
+                    if option.is_some(map.get(offered, text.as_string(spec.key))) {
+                        continue
+                    }
                     rejected_direct(table, catalog, text.as_string(spec.key), clone(libraries))
                 }
                 continue
@@ -994,6 +1010,70 @@ fn graphics_calls(mut p: Placement, link: SystemLink, all: bool) {
             assert((list.word_le(data, base + 64 + 8 * (7 + i)) : u64) == DATA() + at)
         }
         assert((list.word_le(data, base + 8) : u64) >= TEXT())
+    }
+}
+
+// Windows refuses to start a program whose import table names a missing library. The Vulkan
+// loader comes with a driver, so nothing of it may be an import.
+@test
+fn a_window_session_imports_nothing_of_the_vulkan_loader(tools: Dir) waits {
+    let libraries: List[String] = ["shcore", "user32", "vulkan"]
+    let table = reviewed_lists(tools, "x86_64-pc-windows-msvc", libraries)
+    let catalog = reviewed_text(tools, "system-abi.json")
+    let ids: List[
+        String,
+    ] = [
+        "win32.session.open",
+        "vulkan.packet",
+        "win32.packet",
+        "win32.next",
+        "vulkan.session.release",
+    ]
+    let link = reviewed_link(
+        table,
+        catalog,
+        [SystemRow(context: "gfx", system: clone(libraries), bindings: clone(ids))],
+    )
+    let mut functions: List[NativeFunction] = []
+    let mut bindings: Map[u64, String] = map.new()
+    let mut owners: List[u64] = []
+    region r {
+        let doc = result.unwrap(std.json.parse(r, clone(catalog)))
+        let providers = option.unwrap(std.json.field(doc, "providers"))
+        let provider = option.unwrap(std.json.field(providers, "gfx/win32@1"))
+        let rows = option.unwrap(std.json.field(provider, "bindings"))
+        for id in ids {
+            let row = option.unwrap(std.json.field(rows, id))
+            map.insert(mut bindings, list.len(functions), clone(id))
+            list.push(mut owners, 17)
+            list.push(
+                mut functions,
+                catalog_call(id, result.unwrap(std.json.text_field(row, "header"))),
+            )
+        }
+    }
+    assert(
+        result.unwrap(system_needed(link, owners, bindings))
+            == [(17u64, "SHCORE.dll"), (17u64, "USER32.dll")],
+    )
+    let mut p = placement(X86_64)
+    let mut d = roomy()
+    let offsets = match system_calls(mut p, functions, bindings, link, "gfx", mut d) {
+        Ok(take calls) => take calls,
+        Error(Refusal(why)) => fail(why),
+        Error(DecodeOver(_) | EdgesOver(_)) => fail("window ledger"),
+    }
+    for (name, _) in p.imports {
+        assert(!list.starts_with(name, b"vk"))
+    }
+    let (text, data) = linked(p)
+    let start = (list.word_le(data, offsets[0]) : u64) - TEXT()
+    let plan = reach(text, start + 6) - DATA()
+    vulkan_projection(link, text, data, plan + 576)
+    // The session writes the loader's three entries through these addresses.
+    for at in [plan + 64, plan + 72, plan + 576 + 64 * 41] {
+        let cell = (list.word_le(data, at) : u64) - DATA()
+        assert(cell % 8 == 0 && (list.word_le(data, cell) : u64) == 0)
     }
 }
 

@@ -131,6 +131,7 @@ def unique_fields(pairs):
 def system_maps(root, registry, abi, toolchain):
     maps = {}
     for platform, directory, base in (("linux", "linux", "glibc"),
+                                      ("windows", "targets/x86_64-pc-windows-msvc/system", "kernel32"),
                                       ("darwin", "targets/aarch64-apple-darwin/system", "libSystem")):
         paths = sorted(p for p in (root / platform).glob("*.symbols") if p.name != "Security.symbols")
         if {p.stem for p in paths} != set(registry[platform]) | {base}:
@@ -150,6 +151,9 @@ def system_maps(root, registry, abi, toolchain):
             if platform == "darwin":
                 if row["install_name"] != darwin_libraries(registry)[path.stem] or row["floor"] != abi["floors"]["darwin"]:
                     raise SystemExit(f"{path}: wrong Darwin identity")
+            elif platform == "windows":
+                if row["floor"] != abi["floors"]["windows"] and path.stem != "vulkan":
+                    raise SystemExit(f"{path}: wrong Windows floor")
             elif row["floor"] != abi["floors"]["linux"][path.stem]:
                 raise SystemExit(f"{path}: wrong Linux floor")
             elif path.stem != base and list(row["symbols"]) != sorted(row["symbols"]):
@@ -165,7 +169,7 @@ def check_abi_entry(plan, targets, maps, name, entry):
         raise SystemExit(f"{name}: missing native signature")
     if kind == "Vulkan":
         resolver = {"instance": "vkGetInstanceProcAddr", "device": "vkGetDeviceProcAddr"}[entry["scope"]]
-        if entry["resolver"] != resolver or entries[resolver]["kind"] != "Direct":
+        if entry["resolver"] != resolver or entries[resolver]["kind"] not in ("Direct", "Loaded"):
             raise SystemExit(f"{name}: wrong Vulkan resolver")
     elif kind == "ObjC":
         selector = entry.get("selector", name)
@@ -173,15 +177,17 @@ def check_abi_entry(plan, targets, maps, name, entry):
         if (not entry["receivers"] or selector.count(":") + 1 != entry["signature"].count(",")
                 or dispatch and entries[dispatch["messenger"]]["prototypeFrom"] != kind):
             raise SystemExit(f"{name}: invalid Objective-C prototype")
-    elif kind in ("Direct", "FixedData"):
+    elif kind in ("Direct", "FixedData", "Loaded"):
         lib, symbol = entry["library"], entry["symbol"]
         row = maps[platform, lib]
-        wanted = "function" if kind == "Direct" else "object"
+        wanted = "object" if kind == "FixedData" else "function"
         if kind == "FixedData" and entry["access"] not in ("address", "load"):
             raise SystemExit(f"{name}: unknown data projection")
         for target in targets:
             if lib == "glibc":
                 export = row["targets"][target]["libc.so.6"].get(symbol[target])
+            elif lib == "kernel32":
+                export = row["targets"][target]["KERNEL32.dll"].get(symbol)
             else:
                 export = row["symbols"].get(symbol)
             if not export or not (export["kind"] == wanted or platform == "darwin" and export["kind"] is None):
@@ -202,7 +208,7 @@ def check_system_abi(toolchain=None):
     abi = read(root / "system-abi.json")
     registry = read(root / "system-libraries.json")
     expected_providers = {
-        "gfx/vulkan@0", "gfx/metal@1", "miniaudio/coreaudio@1",
+        "gfx/vulkan@0", "gfx/win32@1", "gfx/metal@1", "miniaudio/coreaudio@1",
         "miniaudio/pipewire@1", "ui/darwin@1",
     }
     providers = abi.get("providers")
@@ -212,7 +218,7 @@ def check_system_abi(toolchain=None):
     for provider, plan in providers.items():
         platform, entries = plan["platform"], plan["entries"]
         targets = {t for t, spec in abi["targets"].items() if spec["platform"] == platform}
-        base = "glibc" if platform == "linux" else "libSystem"
+        base = {"linux": "glibc", "windows": "kernel32", "darwin": "libSystem"}[platform]
         used = {e["library"] for e in entries.values() if "library" in e} - {base}
         if not targets or sorted(used) != plan["system"] or not used <= registry[platform].keys():
             raise SystemExit(f"{provider}: wrong system library set")
