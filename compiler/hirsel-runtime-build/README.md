@@ -319,7 +319,9 @@ shuffle and increment at 432 and 448. All loads use fixed offsets.
 * `rt.field_run(arena, program, count | repeats << 32, limbs, inv, wide)` runs a
   program of modular arithmetic in the
   [field interpreter](../hirsel-source/field_emit.hirsel) that compiled code
-  shares. Opcodes 9 to 12 are the six-limb P-384 forms. A nonzero `wide` lets x86-64 use BMI2 and ADX. Arm64 ignores it.
+  shares. Opcodes 9 to 12 are the six-limb P-384 forms. Opcodes 13 to 16 do on x86-64 at once
+  what the plain instructions after them do elsewhere: a whole P-256 point operation or a division.
+  A nonzero `wide` lets x86-64 use BMI2 and ADX. Arm64 ignores it.
 
 ## Memory
 

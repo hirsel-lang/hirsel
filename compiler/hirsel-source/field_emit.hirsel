@@ -46,6 +46,25 @@ pub const FIELD_MUL6: u64 = 11
 // As FIELD_REPLACE_IF_ZERO, for 144 bytes and six limbs.
 pub const FIELD_REPLACE6_IF_ZERO: u64 = 12
 
+// Whole operations on P-256 points, which only the runtime's routine has. The repeat byte counts
+// the instructions after this one that do the same: they are passed over where the CPU has MULX
+// and ADX, and elsewhere this one does nothing. The point is in slots 3 to 5 of 32 bytes, 8 to
+// 15 are temporaries, and the addend in slots 17 to 21 is x, y, z, z^2 and z^3.
+//
+// A doubling is a program of its own, whose repeats it also does.
+pub const FIELD_P256_DOUBLE: u64 = 13
+
+// Not for equal points, opposite points or infinity.
+pub const FIELD_P256_ADD: u64 = 14
+
+// As FIELD_P256_ADD, for an addend whose z is one.
+pub const FIELD_P256_ADD_AFFINE: u64 = 15
+
+// dst = b / (a * 2^40), or zero for a = 0, for four limbs with one of the top three bits of the
+// modulus set. Only the runtime's x86-64 routine does it, and then passes over as many
+// instructions after it as the repeat byte says. On ARM64 it does nothing.
+pub const FIELD_OVER: u64 = 16
+
 const RAX: u8 = 0
 
 const RCX: u8 = 1
@@ -206,6 +225,12 @@ fn x86_mulx_reg(mut code: Bytes, high: u8, low: u8, rm: u8) {
     list.push(mut code, 0xC0 | (high & 7) << 3 | rm & 7)
 }
 
+fn x86_word64(mut code: Bytes, reg: u8, value: u64) {
+    list.push(mut code, 0x48 | reg >> 3)
+    list.push(mut code, 0xB8 | reg & 7)
+    list.put_word_le(mut code, value)
+}
+
 fn x86_shift_by(mut code: Bytes, left: bool, reg: u8, rm: u8, by: u8) {
     let prefix: u8 = if left {
         1
@@ -246,8 +271,17 @@ fn x86_back(mut code: Bytes, top: u64) {
     list.put_word_le(mut code, -int.narrow::[u64, i32](list.len(code) + 4 - top))
 }
 
-// Stores at rdi the reduced one of `limbs` with carry `top` and that less the modulus.
-fn x86_reduced4(mut code: Bytes, limbs: Inline[u8, 4], top: u8, spare: Inline[u8, 4]) {
+// Stores at `disp` from `base` the reduced one of `limbs` with carry `top` and that less the
+// modulus, which is `frame` bytes further from the stack pointer inside a call.
+fn x86_reduced4(
+    mut code: Bytes,
+    limbs: Inline[u8, 4],
+    top: u8,
+    spare: Inline[u8, 4],
+    base: u8,
+    disp: u64,
+    frame: u64,
+) {
     for i in 0u64 .. 4u64 {
         x86_reg(mut code, MOV_LOAD, spare[i], limbs[i])
     }
@@ -257,20 +291,21 @@ fn x86_reduced4(mut code: Bytes, limbs: Inline[u8, 4], top: u8, spare: Inline[u8
         } else {
             SBB
         }
-        x86_word(mut code, op, spare[i], RSP, MODULUS + i * 8)
+        x86_word(mut code, op, spare[i], RSP, frame + MODULUS + i * 8)
     }
     x86_small(mut code, 3, top, 0)
     for i in 0u64 .. 4u64 {
         list.push(mut code, 0x48 | (spare[i] >> 3) << 2 | limbs[i] >> 3)
         list.append(mut code, b"\x0f\x42")
         list.push(mut code, 0xC0 | (spare[i] & 7) << 3 | limbs[i] & 7)
-        x86_word(mut code, MOV_STORE, spare[i], RDI, i * 8)
+        x86_word(mut code, MOV_STORE, spare[i], base, disp + i * 8)
     }
 }
 
-fn x86_field_add(mut code: Bytes) {
+// An operand is a register and a displacement.
+fn x86_field_add(mut code: Bytes, dst: (u8, u64), a: (u8, u64), b: (u8, u64)) {
     for i in 0u8 .. 4u8 {
-        x86_word(mut code, MOV_LOAD, 8 + i, RSI, int.widen(i) * 8)
+        x86_word(mut code, MOV_LOAD, 8 + i, a.0, a.1 + int.widen(i) * 8)
     }
     x86_word32(mut code, RAX, 0)
     for i in 0u8 .. 4u8 {
@@ -279,15 +314,15 @@ fn x86_field_add(mut code: Bytes) {
         } else {
             ADC
         }
-        x86_word(mut code, op, 8 + i, RBP, int.widen(i) * 8)
+        x86_word(mut code, op, 8 + i, b.0, b.1 + int.widen(i) * 8)
     }
     x86_small(mut code, 2, RAX, 0)
-    x86_reduced4(mut code, [8, 9, 10, 11], RAX, [12, 13, 14, 15])
+    x86_reduced4(mut code, [8, 9, 10, 11], RAX, [12, 13, 14, 15], dst.0, dst.1, 0)
 }
 
-fn x86_field_sub(mut code: Bytes) {
+fn x86_field_sub(mut code: Bytes, dst: (u8, u64), a: (u8, u64), b: (u8, u64)) {
     for i in 0u8 .. 4u8 {
-        x86_word(mut code, MOV_LOAD, 8 + i, RSI, int.widen(i) * 8)
+        x86_word(mut code, MOV_LOAD, 8 + i, a.0, a.1 + int.widen(i) * 8)
     }
     for i in 0u8 .. 4u8 {
         let op = if i == 0 {
@@ -295,7 +330,7 @@ fn x86_field_sub(mut code: Bytes) {
         } else {
             SBB
         }
-        x86_word(mut code, op, 8 + i, RBP, int.widen(i) * 8)
+        x86_word(mut code, op, 8 + i, b.0, b.1 + int.widen(i) * 8)
     }
     x86_reg(mut code, SBB, RAX, RAX)
     for i in 0u8 .. 4u8 {
@@ -309,15 +344,13 @@ fn x86_field_sub(mut code: Bytes) {
             ADC
         }
         x86_reg(mut code, op, 8 + i, 12 + i)
-        x86_word(mut code, MOV_STORE, 8 + i, RDI, int.widen(i) * 8)
+        x86_word(mut code, MOV_STORE, 8 + i, dst.0, dst.1 + int.widen(i) * 8)
     }
 }
 
 fn x86_p256_constants(mut code: Bytes, shift: u8, high: u8) {
     x86_word32(mut code, shift, 32)
-    list.push(mut code, 0x48 | high >> 3)
-    list.push(mut code, 0xB8 | high & 7)
-    list.put_word_le(mut code, 0xFFFFFFFF00000001u64)
+    x86_word64(mut code, high, 0xFFFFFFFF00000001)
 }
 
 // Goes on to the next instruction, or falls through after the last.
@@ -346,8 +379,7 @@ fn x86_again(mut code: Bytes, again: u64, next: u64) {
 }
 
 // rdi, rsi, rbp = dst, a, b. Uses MULX and ADX.
-fn x86_field_mul4(mut code: Bytes, p256: bool, next: u64) {
-    let again = list.len(code)
+fn x86_field_mul4(mut code: Bytes, p256: bool, frame: u64) {
     if p256 {
         x86_p256_constants(mut code, 14, 15)
     }
@@ -391,11 +423,11 @@ fn x86_field_mul4(mut code: Bytes, p256: bool, next: u64) {
             x86_reg(mut code, ADC, v4, RCX)
             x86_small(mut code, 2, top, 0)
         } else {
-            x86_mem_two(mut code, 0xAF, RDX, RSP, INV)
+            x86_mem_two(mut code, 0xAF, RDX, RSP, frame + INV)
             x86_zero(mut code, RAX)
             let limbs: Inline[u8, 5] = [v0, v1, v2, v3, v4]
             for i in 0u64 .. 4u64 {
-                x86_mulx(mut code, RCX, RAX, RSP, MODULUS + i * 8)
+                x86_mulx(mut code, RCX, RAX, RSP, frame + MODULUS + i * 8)
                 x86_carry_reg(mut code, ADCX, limbs[i], RAX)
                 x86_carry_reg(mut code, ADOX, limbs[i + 1], RCX)
             }
@@ -405,8 +437,7 @@ fn x86_field_mul4(mut code: Bytes, p256: bool, next: u64) {
             x86_small(mut code, 2, top, 0)
         }
     }
-    x86_reduced4(mut code, [12, 13, 8, 9], 10, [RAX, RCX, RDX, 14])
-    x86_again(mut code, again, next)
+    x86_reduced4(mut code, [12, 13, 8, 9], 10, [RAX, RCX, RDX, 14], RDI, 0, frame)
 }
 
 fn x86_mem_two(mut code: Bytes, op: u8, reg: u8, base: u8, disp: u64) {
@@ -440,8 +471,8 @@ fn x86_cross4(mut code: Bytes) {
     x86_small(mut code, 2, 14, 0)
 }
 
-fn x86_field_square(mut code: Bytes, next: u64) {
-    let again = list.len(code)
+// The square of the four limbs at rsi, at rdi. Uses MULX and ADX.
+fn x86_field_square(mut code: Bytes, frame: u64) {
     x86_cross4(mut code)
     x86_zero(mut code, 15)
     for i in 0u8 .. 4u8 {
@@ -481,8 +512,541 @@ fn x86_field_square(mut code: Bytes, next: u64) {
         x86_reg(mut code, op, 8 + i, 12 + i)
     }
     x86_small(mut code, 2, RSI, 0)
-    x86_reduced4(mut code, [8, 9, 10, 11], RSI, [RAX, RCX, RDX, 14])
-    x86_again(mut code, again, next)
+    x86_reduced4(mut code, [8, 9, 10, 11], RSI, [RAX, RCX, RDX, 14], RDI, 0, frame)
+}
+
+// The rows of the whole point additions: opcode, result and operands, a byte each.
+const P256_ADD_ROWS: Inline[u32, 21] = [
+    0x02_0d_03_14, // t5 = x * qzz
+    0x02_0e_04_15, // t6 = y * qzzz
+    0x02_0f_05_13, // t7 = z * qz
+    0x03_08_05_05, // t0 = z * z
+    0x02_09_11_08, // t1 = qx * t0
+    0x02_08_05_08, // t0 = z * t0
+    0x02_0a_12_08, // t2 = qy * t0
+    0x01_09_09_0d, // t1 = t1 - t5
+    0x01_0a_0a_0e, // t2 = t2 - t6
+    0x02_05_0f_09, // z = t7 * t1
+    0x03_08_09_09, // t0 = t1 * t1
+    0x02_0b_09_08, // t3 = t1 * t0
+    0x02_0c_0d_08, // t4 = t5 * t0
+    0x03_03_0a_0a, // x = t2 * t2
+    0x01_03_03_0b, // x = x - t3
+    0x01_03_03_0c, // x = x - t4
+    0x01_03_03_0c, // x = x - t4
+    0x01_0c_0c_03, // t4 = t4 - x
+    0x02_0b_0e_0b, // t3 = t6 * t3
+    0x02_04_0a_0c, // y = t2 * t4
+    0x01_04_04_0b, // y = y - t3
+]
+
+const P256_ADD_AFFINE_ROWS: Inline[u32, 18] = [
+    0x03_08_05_05, // t0 = z * z
+    0x02_09_11_08, // t1 = qx * t0
+    0x02_08_05_08, // t0 = z * t0
+    0x02_0a_12_08, // t2 = qy * t0
+    0x01_09_09_03, // t1 = t1 - x
+    0x01_0a_0a_04, // t2 = t2 - y
+    0x02_05_05_09, // z = z * t1
+    0x03_08_09_09, // t0 = t1 * t1
+    0x02_0b_09_08, // t3 = t1 * t0
+    0x02_0c_03_08, // t4 = x * t0
+    0x03_03_0a_0a, // x = t2 * t2
+    0x01_03_03_0b, // x = x - t3
+    0x01_03_03_0c, // x = x - t4
+    0x01_03_03_0c, // x = x - t4
+    0x01_0c_0c_03, // t4 = t4 - x
+    0x02_0b_04_0b, // t3 = y * t3
+    0x02_04_0a_0c, // y = t2 * t4
+    0x01_04_04_0b, // y = y - t3
+]
+
+fn x86_lea(mut code: Bytes, reg: u8, slot: u64) {
+    x86_word(mut code, LEA, reg, RBX, slot * 32)
+}
+
+fn x86_call(mut code: Bytes, target: u64) {
+    list.push(mut code, 0xE8)
+    list.put_word_le(mut code, -int.narrow::[u64, i32](list.len(code) + 4 - target))
+}
+
+// dst = c * a - d * b modulo the P-256 prime for a and b below it and small c and d, as
+// c * a + d * (p - b) with one estimate of the quotient. The estimate and the doubling's order
+// of operations are s2n-bignum's p256_montjdouble.
+fn x86_p256_less(mut code: Bytes, dst: u64, c: u32, a: u64, d: u32, b: u64) {
+    let high = 0xFFFFFFFF00000001u64
+    list.append(mut code, b"\x49\xc7\xc0\xff\xff\xff\xff") // mov r8,-1
+    x86_zero(mut code, 10)
+    x86_word(mut code, SUB, 8, RBX, b)
+    x86_word32(mut code, 9, 0xFFFFFFFF)
+    x86_word(mut code, SBB, 9, RBX, b + 8)
+    x86_word(mut code, SBB, 10, RBX, b + 16)
+    x86_word64(mut code, 11, high)
+    x86_word(mut code, SBB, 11, RBX, b + 24)
+    x86_word32(mut code, 12, 0)
+    if d != 1 {
+        x86_word32(mut code, RDX, d)
+        x86_mulx_reg(mut code, RAX, 8, 8)
+        x86_mulx_reg(mut code, RCX, 9, 9)
+        x86_reg(mut code, ADD, 9, RAX)
+        x86_mulx_reg(mut code, RAX, 10, 10)
+        x86_reg(mut code, ADC, 10, RCX)
+        x86_mulx_reg(mut code, RCX, 11, 11)
+        x86_reg(mut code, ADC, 11, RAX)
+        x86_reg(mut code, ADC, 12, RCX)
+    }
+    // rdx = the top word and one.
+    x86_word32(mut code, RDX, c)
+    x86_zero(mut code, RAX)
+    for i in 0u8 .. 4u8 {
+        let top = if i == 3 {
+            RDX
+        } else {
+            RCX
+        }
+        x86_mulx(mut code, top, RAX, RBX, a + int.widen(i) * 8)
+        x86_carry_reg(mut code, ADCX, 8 + i, RAX)
+        x86_carry_reg(
+            mut code,
+            ADOX,
+            if i == 3 {
+                RDX
+            } else {
+                9 + i
+            },
+            if i == 3 {
+                12
+            } else {
+                RCX
+            },
+        )
+    }
+    x86_small(mut code, 2, RDX, 1)
+    // Less rdx times the prime, then the prime again if that borrows.
+    x86_reg(mut code, ADD, 8, RDX)
+    x86_word64(mut code, RAX, 0x100000000)
+    x86_mulx_reg(mut code, RCX, RAX, RAX)
+    x86_small(mut code, 3, RAX, 0)
+    x86_small(mut code, 3, RCX, 0)
+    x86_reg(mut code, SUB, 9, RAX)
+    x86_reg(mut code, SBB, 10, RCX)
+    x86_word64(mut code, RAX, high)
+    x86_mulx_reg(mut code, RCX, RAX, RAX)
+    x86_reg(mut code, SBB, 11, RAX)
+    x86_reg(mut code, SBB, RDX, RCX)
+    x86_decrement(mut code, RDX)
+    x86_word32(mut code, RAX, 0xFFFFFFFF)
+    x86_reg(mut code, AND, RAX, RDX)
+    x86_zero(mut code, RCX)
+    x86_reg(mut code, SUB, RCX, RAX)
+    x86_reg(mut code, ADD, 8, RDX)
+    x86_reg(mut code, ADC, 9, RAX)
+    x86_small(mut code, 2, 10, 0)
+    x86_reg(mut code, ADC, 11, RCX)
+    for i in 0u8 .. 4u8 {
+        x86_word(mut code, MOV_STORE, 8 + i, RBX, dst + int.widen(i) * 8)
+    }
+}
+
+fn x86_point_double(mut code: Bytes, mul: u64, square: u64) {
+    let times: u32 = 0x02000000
+    let squared: u32 = 0x03000000
+    let less: u32 = 0x01000000
+    for row in [
+        squared | 0x080505, // zz = z * z
+        squared | 0x090404, // yy = y * y
+        less | 0x0b0308, // t = x - zz
+        0x0a0308u32, // u = x + zz
+        times | 0x0c0a0b, // m = u * t
+        0x0a0405u32, // u = y + z
+        times | 0x0d0309, // s = x * yy
+        squared | 0x0e0c0c, // mm = m * m
+        squared | 0x0a0a0a, // u = u * u
+    ] {
+        x86_point_row(mut code, row, mul, square)
+    }
+    x86_p256_less(mut code, 15 * 32, 12, 13 * 32, 9, 14 * 32) // d = 12 s - 9 mm
+    for row in [
+        less | 0x0a0a08, // u = u - zz
+        squared | 0x0b0909, // t = yy * yy
+        times | 0x0e0f0c, // mm = d * m
+        less | 0x050a09, // z = u - yy
+    ] {
+        x86_point_row(mut code, row, mul, square)
+    }
+    x86_p256_less(mut code, 3 * 32, 4, 13 * 32, 1, 15 * 32) // x = 4 s - d
+    x86_p256_less(mut code, 4 * 32, 3, 14 * 32, 8, 11 * 32) // y = 3 mm - 8 t
+}
+
+fn x86_point_row(mut code: Bytes, row: u32, mul: u64, square: u64) {
+    let word: u64 = int.widen(row)
+    let to = word >> 16 & 255
+    let left = word >> 8 & 255
+    let right = word & 255
+    let op = word >> 24
+    if op == FIELD_ADD {
+        x86_field_add(mut code, (RBX, to * 32), (RBX, left * 32), (RBX, right * 32))
+    } else if op == FIELD_SUB {
+        x86_field_sub(mut code, (RBX, to * 32), (RBX, left * 32), (RBX, right * 32))
+    } else {
+        x86_lea(mut code, RDI, to)
+        x86_lea(mut code, RSI, left)
+        if op == FIELD_MUL_P256 {
+            x86_lea(mut code, RBP, right)
+        }
+        x86_call(
+            mut code,
+            if op == FIELD_MUL_P256 {
+                mul
+            } else {
+                square
+            },
+        )
+    }
+}
+
+// The whole point operations of FIELD_P256_DOUBLE and those after it, with the opcode in ecx.
+fn x86_p256_points(mut code: Bytes, next: u64, mut ends: List[u64]) {
+    let past = x86_ahead(mut code, b"\xe9")
+    let mul = list.len(code)
+    x86_field_mul4(mut code, true, 8)
+    list.push(mut code, 0xC3)
+    let square = list.len(code)
+    x86_field_square(mut code, 8)
+    list.push(mut code, 0xC3)
+    x86_land(mut code, past)
+
+    // rbx = the arena until the end.
+    x86_store(mut code, RBX, DST)
+    x86_load(mut code, RBX, ARENA)
+    list.append(mut code, b"\x83\xf9\x0e")
+    let add = x86_ahead(mut code, b"\x0f\x84")
+    let affine = x86_ahead(mut code, b"\x0f\x87")
+    let mut done: List[u64] = list.new()
+    for form in 0u8 .. 3u8 {
+        if form == 1 {
+            x86_land(mut code, add)
+        } else if form == 2 {
+            x86_land(mut code, affine)
+        }
+        match form {
+            0 => {
+                let again = list.len(code)
+                x86_point_double(mut code, mul, square)
+                x86_load(mut code, RAX, REPEATS)
+                x86_decrement(mut code, RAX)
+                let last = x86_ahead(mut code, b"\x0f\x84")
+                x86_store(mut code, RAX, REPEATS)
+                x86_back(mut code, again)
+                x86_land(mut code, last)
+            }
+            1 => {
+                for row in P256_ADD_ROWS {
+                    x86_point_row(mut code, row, mul, square)
+                }
+            }
+            _ => {
+                for row in P256_ADD_AFFINE_ROWS {
+                    x86_point_row(mut code, row, mul, square)
+                }
+            }
+        }
+        if form < 2 {
+            list.push(mut done, x86_ahead(mut code, b"\xe9"))
+        }
+    }
+    for at in done {
+        x86_land(mut code, at)
+    }
+    x86_load(mut code, RBX, DST)
+    x86_pass(mut code, next)
+    list.push(mut ends, x86_ahead(mut code, b"\xe9"))
+}
+
+fn x86_signed_shift(mut code: Bytes, reg: u8, by: u8) {
+    list.push(mut code, 0x48 | reg >> 3)
+    list.push(mut code, 0xC1)
+    list.push(mut code, 0xF8 | reg & 7)
+    list.push(mut code, by)
+    return
+}
+
+fn x86_reg_two(mut code: Bytes, op: u8, reg: u8, rm: u8) {
+    list.push(mut code, 0x48 | (reg >> 3) << 2 | rm >> 3)
+    list.push(mut code, 0x0F)
+    list.push(mut code, op)
+    list.push(mut code, 0xC0 | (reg & 7) << 3 | rm & 7)
+    return
+}
+
+// The quotient's own frame: f and g in five signed words, u and v in four, then the four
+// entries of a round's matrix, each as its magnitude and its sign as a mask.
+const OVER_F: u64 = 0
+
+const OVER_G: u64 = 40
+
+const OVER_U: u64 = 80
+
+const OVER_V: u64 = 112
+
+const OVER_MATRIX: u64 = 144
+
+const OVER_DELTA: u64 = 208
+
+const OVER_ROUNDS: u64 = 216
+
+const OVER_PARTS: u64 = 224
+
+const OVER_DST: u64 = 232
+
+const OVER_FRAME: u64 = 240
+
+const OVER_LOW: Inline[u8, 5] = [RBX, RBP, RSI, RDI, RCX]
+
+const OVER_HIGH: Inline[u8, 5] = [8, 9, 10, 11, 12]
+
+// Twenty steps on f and g of r12 and r13 and on delta in rsi. Row by row, the matrix of the
+// steps before in r9, r10, r11 and r14 becomes that after them.
+fn x86_over_steps(mut code: Bytes) {
+    // The low twenty bits, and above them a matrix that starts as minus one.
+    x86_word32(mut code, RAX, 0xFFFFF)
+    x86_reg(mut code, MOV_LOAD, RBX, 12)
+    x86_reg(mut code, AND, RBX, RAX)
+    x86_reg(mut code, MOV_LOAD, RCX, 13)
+    x86_reg(mut code, AND, RCX, RAX)
+    x86_word64(mut code, RAX, 0xFFFFFE0000000000)
+    x86_reg(mut code, OR, RBX, RAX)
+    x86_word64(mut code, RAX, 0xC000000000000000)
+    x86_reg(mut code, OR, RCX, RAX)
+    list.append(mut code, b"\x48\xc7\xc0\xfe\xff\xff\xff") // mov rax,-2
+    x86_word32(mut code, RDX, 2)
+    x86_zero(mut code, RBP)
+    x86_reg(mut code, MOV_LOAD, 8, RAX)
+    x86_reg(mut code, 0x85, RSI, RSI)
+    for step in 0u8 .. 20u8 {
+        x86_reg_two(mut code, 0x48, 8, RBP)
+        x86_reg(mut code, MOV_LOAD, RDI, RBX)
+        if step == 0 {
+            list.append(mut code, b"\xf6\xc1\x01") // test cl,1
+        } else {
+            x86_reg(mut code, 0x85, RCX, RDX)
+        }
+        x86_reg_two(mut code, 0x44, 8, RBP)
+        x86_reg_two(mut code, 0x44, RDI, RBP)
+        if step != 0 {
+            list.append(mut code, b"\x48\xd1\xf9") // sar rcx,1
+        }
+        x86_reg(mut code, XOR, RDI, 8)
+        x86_reg(mut code, XOR, RSI, 8)
+        list.append(mut code, b"\x49\x0f\xba\xe0\x3f") // bt r8,63
+        x86_reg_two(mut code, 0x42, RBX, RCX)
+        x86_reg(mut code, MOV_LOAD, 8, RAX)
+        x86_reg(mut code, SUB, RSI, RAX)
+        list.append(mut code, b"\x48\x8d\x0c\x39") // lea rcx,[rcx+rdi]
+    }
+    list.append(mut code, b"\x48\xd1\xf9")
+    // The matrix of these steps in rdx, rbx, rdi and rcx.
+    x86_word32(mut code, RAX, 0x100000)
+    list.append(mut code, b"\x48\x8d\x14\x03\x48\x8d\x3c\x01") // lea rdx,[rbx+rax], rdi,[rcx+rax]
+    for reg in [RDX, RDI] {
+        x86_shift(mut code, true, reg, 22)
+        x86_signed_shift(mut code, reg, 43)
+    }
+    x86_word64(mut code, RAX, 0x20000100000)
+    for reg in [RBX, RCX] {
+        x86_reg(mut code, ADD, reg, RAX)
+        x86_signed_shift(mut code, reg, 42)
+    }
+    for (x, y) in [(9u8, 11u8), (10u8, 14u8), (12u8, 13u8)] {
+        x86_reg(mut code, MOV_LOAD, RAX, x)
+        x86_reg_two(mut code, 0xAF, RAX, RDI)
+        x86_reg_two(mut code, 0xAF, x, RDX)
+        x86_reg(mut code, MOV_LOAD, 15, y)
+        x86_reg_two(mut code, 0xAF, 15, RBX)
+        x86_reg(mut code, ADD, x, 15)
+        x86_reg_two(mut code, 0xAF, y, RCX)
+        x86_reg(mut code, ADD, y, RAX)
+    }
+    x86_signed_shift(mut code, 12, 20)
+    x86_signed_shift(mut code, 13, 20)
+}
+
+// The five signed words `to` = a row of the matrix times the numbers at `a` and at `b`. A
+// negative entry -m times x is m times ~x plus m.
+fn x86_over_row(mut code: Bytes, to: Inline[u8, 5], row: u64, a: u64, b: u64, signed: bool) {
+    let left = OVER_MATRIX + row * 32
+    let right = left + 16
+    x86_load(mut code, 14, left + 8)
+    x86_load(mut code, 15, right + 8)
+    x86_load(mut code, to[0], left)
+    x86_reg(mut code, AND, to[0], 14)
+    x86_load(mut code, RAX, right)
+    x86_reg(mut code, AND, RAX, 15)
+    x86_reg(mut code, ADD, to[0], RAX)
+    for i in 0u64 .. 4u64 {
+        x86_zero(mut code, to[i + 1])
+        for (sign, at, entry) in [(14u8, a, left), (15u8, b, right)] {
+            x86_load(mut code, RAX, at + i * 8)
+            x86_reg(mut code, XOR, RAX, sign)
+            x86_word(mut code, 0xF7, 4, RSP, entry) // mul
+            x86_reg(mut code, ADD, to[i], RAX)
+            x86_reg(mut code, ADC, to[i + 1], RDX)
+        }
+    }
+    for (sign, at, entry) in [(14u8, a, left), (15u8, b, right)] {
+        x86_reg(mut code, MOV_LOAD, RAX, sign)
+        if signed {
+            x86_word(mut code, XOR, RAX, RSP, at + 32)
+        }
+        x86_mem_two(mut code, 0xAF, RAX, RSP, entry)
+        x86_reg(mut code, ADD, to[4], RAX)
+    }
+}
+
+// The last four of `limbs` = all five * 2^-64 modulo the modulus m, for a value within
+// 2^316. The multiple of m that clears the first word is within 2^63 m, so that the sum is
+// between -m and m.
+fn x86_over_reduce(mut code: Bytes, limbs: Inline[u8, 5], spare: Inline[u8, 5]) {
+    x86_reg(mut code, MOV_LOAD, 14, limbs[0])
+    x86_mem_two(mut code, 0xAF, 14, RSP, OVER_FRAME + INV)
+    for i in 0u64 .. 4u64 {
+        x86_load(mut code, RAX, OVER_FRAME + MODULUS + i * 8)
+        list.append(mut code, b"\x49\xf7\xe6") // mul r14
+        if i != 0 {
+            x86_reg(mut code, ADD, limbs[i], 13)
+            x86_small(mut code, 2, RDX, 0)
+        }
+        x86_reg(mut code, ADD, limbs[i], RAX)
+        x86_small(mut code, 2, RDX, 0)
+        x86_reg(mut code, MOV_LOAD, 13, RDX)
+    }
+    x86_reg(mut code, MOV_LOAD, 15, limbs[4])
+    x86_signed_shift(mut code, 15, 63)
+    x86_reg(mut code, ADD, limbs[4], 13)
+    x86_small(mut code, 2, 15, 0)
+    x86_signed_shift(mut code, 14, 63)
+    for (mask, first, then) in [(14u8, SUB, SBB), (15u8, ADD, ADC)] {
+        for i in 0u64 .. 4u64 {
+            x86_load(mut code, spare[i], OVER_FRAME + MODULUS + i * 8)
+            x86_reg(mut code, AND, spare[i], mask)
+        }
+        for i in 0u64 .. 4u64 {
+            let op = if i == 0 {
+                first
+            } else {
+                then
+            }
+            x86_reg(mut code, op, limbs[i + 1], spare[i])
+        }
+        if mask == 14 {
+            x86_small(mut code, 3, 15, 0)
+        }
+    }
+}
+
+// FIELD_OVER by 600 of the 590 half-delta division steps that suffice for 256 bits, in ten
+// rounds of sixty, with [f, g] = 2^(4 * round) * a / b * [u, v]. The packing of twenty steps in
+// a register and the whole arrangement are those of s2n-bignum's bignum_montinv_p256.
+fn x86_field_over(mut code: Bytes) {
+    list.append(mut code, b"\x48\x81\xec")
+    list.put_word_le(mut code, int.narrow::[u64, u32](OVER_FRAME))
+    x86_store(mut code, RDI, OVER_DST)
+    x86_zero(mut code, RCX)
+    for i in 0u64 .. 4u64 {
+        x86_load(mut code, RAX, OVER_FRAME + MODULUS + i * 8)
+        x86_store(mut code, RAX, OVER_F + i * 8)
+        x86_word(mut code, MOV_LOAD, RAX, RSI, i * 8)
+        x86_store(mut code, RAX, OVER_G + i * 8)
+        x86_word(mut code, MOV_LOAD, RAX, RBP, i * 8)
+        x86_store(mut code, RAX, OVER_V + i * 8)
+        x86_store(mut code, RCX, OVER_U + i * 8)
+    }
+    x86_store(mut code, RCX, OVER_F + 32)
+    x86_store(mut code, RCX, OVER_G + 32)
+    x86_store(mut code, RBX, OVER_FRAME + DST)
+    x86_word32(mut code, RAX, 10)
+    x86_store(mut code, RAX, OVER_ROUNDS)
+    x86_word32(mut code, RSI, 1)
+    let round = list.len(code)
+    x86_load(mut code, 12, OVER_F)
+    x86_load(mut code, 13, OVER_G)
+    x86_word32(mut code, 9, 1)
+    x86_word32(mut code, 14, 1)
+    x86_zero(mut code, 10)
+    x86_zero(mut code, 11)
+    x86_word32(mut code, RAX, 3)
+    x86_store(mut code, RAX, OVER_PARTS)
+    let part = list.len(code)
+    x86_over_steps(mut code)
+    x86_word(mut code, 0xFF, 1, RSP, OVER_PARTS) // dec
+    x86_jne(mut code, part)
+    x86_store(mut code, RSI, OVER_DELTA)
+    for (entry, at) in [(9u8, 0u64), (10u8, 16u64), (11u8, 32u64), (14u8, 48u64)] {
+        x86_reg(mut code, MOV_LOAD, RAX, entry)
+        x86_signed_shift(mut code, RAX, 63)
+        x86_reg(mut code, XOR, entry, RAX)
+        x86_reg(mut code, SUB, entry, RAX)
+        x86_store(mut code, entry, OVER_MATRIX + at)
+        x86_store(mut code, RAX, OVER_MATRIX + at + 8)
+    }
+    for (row, to) in [(0u64, OVER_LOW), (1u64, OVER_HIGH)] {
+        x86_over_row(mut code, to, row, OVER_F, OVER_G, true)
+        for i in 0u64 .. 4u64 {
+            x86_reg_two(mut code, 0xAC, to[i + 1], to[i]) // shrd
+            list.push(mut code, 60)
+        }
+        x86_signed_shift(mut code, to[4], 60)
+    }
+    for i in 0u64 .. 5u64 {
+        x86_store(mut code, OVER_LOW[i], OVER_F + i * 8)
+        x86_store(mut code, OVER_HIGH[i], OVER_G + i * 8)
+    }
+    x86_over_row(mut code, OVER_LOW, 0, OVER_U, OVER_V, false)
+    x86_over_reduce(mut code, OVER_LOW, OVER_HIGH)
+    x86_over_row(mut code, OVER_HIGH, 1, OVER_U, OVER_V, false)
+    for i in 0u64 .. 4u64 {
+        x86_store(mut code, OVER_LOW[i + 1], OVER_U + i * 8)
+    }
+    x86_over_reduce(mut code, OVER_HIGH, OVER_LOW)
+    for i in 0u64 .. 4u64 {
+        x86_store(mut code, OVER_HIGH[i + 1], OVER_V + i * 8)
+    }
+    x86_load(mut code, RSI, OVER_DELTA)
+    x86_word(mut code, 0xFF, 1, RSP, OVER_ROUNDS)
+    x86_jne(mut code, round)
+
+    // f is one or minus one, or the modulus for a = 0, when u is zero.
+    x86_load(mut code, RDI, OVER_DST)
+    for i in 0u64 .. 4u64 {
+        x86_load(mut code, OVER_HIGH[i], OVER_FRAME + MODULUS + i * 8)
+    }
+    for i in 0u64 .. 4u64 {
+        let op = if i == 0 {
+            SUB
+        } else {
+            SBB
+        }
+        x86_word(mut code, op, OVER_HIGH[i], RSP, OVER_U + i * 8)
+    }
+    x86_load(mut code, RAX, OVER_F + 32)
+    x86_reg(mut code, 0x85, RAX, RAX)
+    for i in 0u64 .. 4u64 {
+        x86_choose(mut code, 4, OVER_HIGH[i], RSP, OVER_U + i * 8)
+        x86_word(mut code, MOV_STORE, OVER_HIGH[i], RDI, i * 8)
+    }
+    x86_reg(mut code, MOV_LOAD, RDI, RSP)
+    x86_zero(mut code, RAX)
+    x86_word32(mut code, RCX, int.narrow(OVER_FRAME >> 3))
+    list.append(mut code, b"\xf3\x48\xab") // rep stosq
+    list.append(mut code, b"\x48\x81\xc4")
+    list.put_word_le(mut code, int.narrow::[u64, u32](OVER_FRAME))
+    x86_load(mut code, RBX, DST)
+}
+
+// Goes on after the instructions that the repeat byte of the one before rbx counts.
+fn x86_pass(mut code: Bytes, next: u64) {
+    list.append(mut code, b"\x0f\xb6\x43\xf9\x48\x8d\x1c\xc3") // rbx += 8 * its repeat byte
+    x86_step(mut code, next)
 }
 
 // The quads that the first turn of a row may skip are fewer than this.
@@ -1198,20 +1762,39 @@ pub fn x86_field_run(mut code: Bytes, wide: bool, six: bool) {
     }
     let mut ends: List[u64] = list.new()
     if six {
-        list.append(mut code, b"\x83\xf9\x08")
-        let past = x86_ahead(mut code, b"\x0f\x86")
+        // The opcodes 9 to 12.
+        list.append(mut code, b"\x8d\x41\xf7\x83\xf8\x03") // lea eax,[rcx-9], cmp eax,3
+        let past = x86_ahead(mut code, b"\x0f\x87")
         x86_field_six(mut code, wide, next, mut ends)
         x86_land(mut code, past)
+        list.append(mut code, b"\x83\xf9\x0d")
+        let other = x86_ahead(mut code, b"\x0f\x82")
+        list.append(mut code, b"\x83\xf9\x10")
+        let points = x86_ahead(mut code, b"\x0f\x85")
+        x86_field_over(mut code)
+        x86_pass(mut code, next)
+        list.push(mut ends, x86_ahead(mut code, b"\xe9"))
+        x86_land(mut code, points)
+        if wide {
+            x86_load(mut code, RAX, WIDE)
+            list.append(mut code, b"\x48\x85\xc0")
+            let portable = x86_ahead(mut code, b"\x0f\x84")
+            x86_p256_points(mut code, next, mut ends)
+            x86_land(mut code, portable)
+        }
+        x86_step(mut code, next)
+        list.push(mut ends, x86_ahead(mut code, b"\xe9"))
+        x86_land(mut code, other)
     }
     x86_field_replace(mut code)
     x86_step(mut code, next)
     list.push(mut ends, x86_ahead(mut code, b"\xe9"))
     x86_land(mut code, arms[2])
-    x86_field_sub(mut code)
+    x86_field_sub(mut code, (RDI, 0), (RSI, 0), (RBP, 0))
     x86_step(mut code, next)
     list.push(mut ends, x86_ahead(mut code, b"\xe9"))
     x86_land(mut code, arms[3])
-    x86_field_add(mut code)
+    x86_field_add(mut code, (RDI, 0), (RSI, 0), (RBP, 0))
     x86_step(mut code, next)
     list.push(mut ends, x86_ahead(mut code, b"\xe9"))
     x86_land(mut code, arms[6])
@@ -1229,11 +1812,13 @@ pub fn x86_field_run(mut code: Bytes, wide: bool, six: bool) {
             x86_load(mut code, RAX, WIDE)
             list.append(mut code, b"\x48\x85\xc0")
             list.push(mut portable, x86_ahead(mut code, b"\x0f\x84"))
+            let again = list.len(code)
             if form == 0 {
-                x86_field_square(mut code, next)
+                x86_field_square(mut code, 0)
             } else {
-                x86_field_mul4(mut code, form == 1, next)
+                x86_field_mul4(mut code, form == 1, 0)
             }
+            x86_again(mut code, again, next)
             list.push(mut ends, x86_ahead(mut code, b"\xe9"))
         }
     } else {
@@ -1821,7 +2406,10 @@ fn arm_field_six(mut code: Bytes, next: u64, mut ends: List[u64]) {
     let sub = arm_ahead(mut code, ARM_EQ)
     arm_compare(mut code, 5, FIELD_MUL6)
     let mul = arm_ahead(mut code, ARM_EQ)
+    arm_compare(mut code, 5, FIELD_REPLACE6_IF_ZERO)
+    let points = arm_ahead(mut code, ARM_NE)
     arm_field_replace6(mut code)
+    arm_land(mut code, points, ARM_NE)
     arm_step(mut code, next)
     list.push(mut ends, arm_ahead(mut code, ARM_EQ))
     arm_land(mut code, add, ARM_LO)
