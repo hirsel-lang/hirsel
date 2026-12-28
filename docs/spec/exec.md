@@ -734,9 +734,9 @@ On Linux an image run this way sees `/proc/self/fd/3` as its `AT_EXECFN`. It may
 path: the descriptor closes on exec. `argv[0]` is the profile's `argv0`, and `/proc/self/exe`
 names the real file. A binary that holds many tools and picks one by its name, such as the one
 behind `cat` on Ubuntu 26.04, therefore takes the name from `argv0`. Where `/proc` is not
-mounted, `AT_EXECFN` is `/dev/fd/3`, which such a binary may refuse. The kernel also names
-the process after that path, so `ps -o comm` shows `3`. Its arguments and `/proc/PID/exe` still
-identify it.
+mounted, `AT_EXECFN` is `/dev/fd/3`, which such a binary may refuse. The kernel takes the
+process name from the last component of either path, `3`. Where `/proc` is mounted,
+`/proc/PID/comm` shows this name and `/proc/PID/exe` identifies the executable.
 
 Executing in place preserves `$ORIGIN` (Linux) and `@executable_path` (macOS) library
 resolution and satisfies platform launch constraints on system binaries. A system tool works as
