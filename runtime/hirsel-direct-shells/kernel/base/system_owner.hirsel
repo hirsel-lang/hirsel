@@ -2559,46 +2559,115 @@ fn wl_bus_connect(p: u64, data: u64, n: u64, out: u64) -> bool noalloc {
 }
 
 @private_kernel
-fn wl_poll_many(p: u64, data: u64, count: u64, wait: u64, out: u64) -> bool noalloc {
-    let gfx = rt.borrow(GfxOwner, p)
+fn wl_poll_common(
+    p: u64,
+    data: u64,
+    count: u64,
+    wait: u64,
+    out: u64,
+    slot: u64,
+    retry: u64,
+) -> bool noalloc {
     let display = gfx_lookup(p, 202, 0)
+    let mut display_token = 0
+    let mut display_fd = 0
+    let mut display_fd_valid = false
+    let mut display_prepared = 0
+    let mut display_blocked = false
+    if display != 0 {
+        let disp = rt.borrow(WlDisplayRow, display)
+        display_token = disp.head.token & 0x7fffffff
+        if disp.fd_plus_one != 0 {
+            display_fd = disp.fd_plus_one - 1
+            display_fd_valid = true
+        }
+        display_prepared = disp.prepared
+        display_blocked = disp.blocked != 0
+    }
+    let gfx = rt.borrow(GfxOwner, p)
     let mut ok = count > 0 && count <= 5
     let mut i = 0
     while i < count && ok {
         let fd = rt.load32(data + i * 8)
         let events = rt.load16(data + i * 8 + 4)
-        let mut known = display != 0 && fd == (rt.borrow(WlDisplayRow, display).fd_plus_one - 1)
-        let mut idx = gfx.wl_fd_head
-        while idx != gfx_nil() {
-            let row = gfx_row_at(p, rt.u64(idx))
-            let fd_row = rt.borrow(WlFdRow, row)
-            if fd_row.head.kind == 101 && fd_row.head.native == fd + 1 {
-                known = fd_row.use_id == 113 || fd_row.use_id == 114
+        let mut known = false
+        if display_token != 0 && fd == display_token {
+            known = display_fd_valid && display_prepared == 1 && (events == 1 || events == 5)
+        } else if !display_fd_valid || fd != display_fd {
+            let mut idx = gfx.wl_fd_head
+            while idx != gfx_nil() {
+                let row = gfx_row_at(p, rt.u64(idx))
+                let fd_row = rt.borrow(WlFdRow, row)
+                if fd_row.head.kind == 101 && fd_row.head.native == fd + 1 {
+                    known = fd_row.use_id == 113 || fd_row.use_id == 114
+                }
+                idx = rt.borrow(GfxRow, row).next_list
             }
-            idx = rt.borrow(GfxRow, row).next_list
         }
-        ok = known && (events & 25) == events && (events & 25) != 0
+        ok = known && (events & 29) == events && (events & 29) != 0
         i = i + 1
     }
     if ok {
-        let plan = gfx.owner.plan
+        i = 0
+        while i < count {
+            if display_token != 0 && rt.load32(data + i * 8) == display_token {
+                rt.store32(data + i * 8, display_fd)
+                rt.store16(
+                    data + i * 8 + 4,
+                    if display_blocked {
+                        5
+                    } else {
+                        1
+                    },
+                )
+            }
+            i = i + 1
+        }
         let timeout = sys_min(wait, 60000)
         let mut rc = sys_err(4)
         let mut tries = 0
         while tries < 4 && rc == sys_err(4) {
-            rc = sys_call(sys_slot(plan, 107), data, count, timeout, 0, 0, 0, 0, 0)
+            rc = if retry != 0 {
+                wl_retry(slot, data, count)
+            } else {
+                sys_call(slot, data, count, timeout, 0, 0, 0, 0, 0)
+            }
             tries = tries + 1
         }
-        rt.store64(
-            out,
-            if rc == sys_err(4) {
-                0
-            } else {
-                rc
-            },
-        )
+        let mut result = if rc == sys_err(4) { 0 } else { rc }
+        if count == 1 && result > 1 {
+            result = 0xffffffff
+        }
+        i = 0
+        while i < count {
+            if display_token != 0 && rt.load32(data + i * 8) == display_fd {
+                let flags = rt.load16(data + i * 8 + 6)
+                if result > 0 && (flags & 4) != 0 && display_blocked {
+                    let flushed = wl_flush(p, display)
+                    if flushed == 0xfffffffe {
+                        result = 0xffffffff
+                    } else if flushed == 0 && (flags & 0x39) == 0 && result > 0 {
+                        result = 0
+                    }
+                    rt.store16(data + i * 8 + 6, flags & 0xfffb)
+                }
+                if result > 0 && (flags & 0x39) == 1 {
+                    let disp = rt.borrow_mut(WlDisplayRow, display)
+                    disp.prepared = 2
+                }
+                rt.store32(data + i * 8, display_token)
+            }
+            i = i + 1
+        }
+        rt.store64(out, result)
     }
     ok
+}
+
+@private_kernel
+fn wl_poll_many(p: u64, data: u64, count: u64, wait: u64, out: u64) -> bool noalloc {
+    let plan = rt.borrow(SysOwner, p).plan
+    wl_poll_common(p, data, count, wait, out, sys_slot(plan, 107), 0)
 }
 
 // Only keymap and send carry descriptors. An offer must already have a
@@ -3061,52 +3130,8 @@ fn wl_flush(p: u64, display: u64) -> u64 noalloc {
 
 @private_kernel
 fn wl_poll(p: u64, data: u64, out: u64) -> bool noalloc {
-    let display = gfx_lookup(p, 202, 0)
-    let events = rt.load32(data + 4)
     let plan = rt.borrow(SysOwner, p).plan
-    let mut ok = false
-    if display != 0 {
-        let disp = rt.borrow_mut(WlDisplayRow, display)
-        ok = (events == 1 || events == 5)
-            && disp.fd_plus_one != 0
-            && (disp.head.token & 0x7fffffff) == rt.load32(data)
-            && disp.prepared == 1
-        if ok {
-            let blocked = disp.blocked != 0
-            rt.store32(
-                data + 4,
-                if blocked {
-                    5
-                } else {
-                    1
-                },
-            )
-            rt.store32(data, disp.fd_plus_one - 1)
-            let result = wl_retry(sys_slot(plan, 4), data, 1)
-            let mut code = if result == sys_err(4) {
-                0
-            } else if result > 1 {
-                0xffffffff
-            } else {
-                result
-            }
-            rt.store32(data, disp.head.token & 0x7fffffff)
-            let flags = rt.load16(data + 6)
-            if code == 1 && (flags & 4) != 0 && blocked {
-                if wl_flush(p, display) == 0xfffffffe {
-                    code = 0xffffffff
-                } else if (flags & 0x39) == 0 {
-                    code = 0
-                }
-                rt.store16(data + 6, flags & 0xfffb)
-            }
-            if code == 1 && (flags & 0x39) == 1 {
-                disp.prepared = 2
-            }
-            rt.store64(out, code)
-        }
-    }
-    ok
+    wl_poll_common(p, data, 1, 0, out, sys_slot(plan, 4), 1)
 }
 
 @private_kernel
