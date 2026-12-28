@@ -2,7 +2,8 @@
 pub type UpgradeOutcome: codec + key + send =
     UpgradeServed(u64)
     | UpgradeFailed(String)
-    // It ended before its cutover, so the holder still serves the release before it.
+    // It ended before its cutover, so the holder still serves the release before it. The next
+    // question about the same record orders it again.
     | UpgradeStopped(String)
     // It waits for an operator's decision on this preview, which only another record carries.
     | UpgradeUndecided(Bytes)
@@ -13,13 +14,18 @@ pub type UpgradeOutcome: codec + key + send =
 /// the Catalog that asked learns the outcome however often it asks.
 pub type HolderUpgrade: codec + key + send {
     order: platform.operator.PrepareOrder,
-    outcome: Option[UpgradeOutcome]
+    outcome: Option[UpgradeOutcome],
+    // How many orders of this record ended before the cutover.
+    stops: u32 = 0
 }
+
+/// A release that stops its host each time would otherwise be ordered for ever.
+const UPGRADE_STOPS: u32 = 3
 
 fn open_upgrade(row: ReleaseRow) -> Option[platform.operator.PrepareOrder] {
     match view row.upgrade {
-        Some(HolderUpgrade(order, outcome: None)) => Some(clone(order)),
-        None | Some(HolderUpgrade(order: _, outcome: Some(_))) => None,
+        Some(HolderUpgrade(order, outcome: None, ..)) => Some(clone(order)),
+        None | Some(HolderUpgrade(outcome: Some(_), ..)) => None,
     }
 }
 
@@ -213,7 +219,8 @@ fn first_release_state(
 }
 
 /// Answers who serves an App and, for a new record, has that host install it. A second ask for
-/// the same record only reads how the first one goes. `asker` is the host whose Catalog asks. One
+/// the same record reads how the first one goes, and orders the release again when the holder
+/// stopped before the cutover. `asker` is the host whose Catalog asks. One
 /// that is not the controller's own must name the App's Place, because it may have an App of its
 /// own with the same name.
 pub fn upgrade_asked(
@@ -237,12 +244,16 @@ pub fn upgrade_asked(
         return unplaced_state(c, db, ask)
     }
     let known = release_row(c, db, place)?
+    let mut stops = 0u32
     if let (
         Some(record),
         Some(ReleaseRow(upgrade: Some(last), ..)),
     ) = (view ask.record, view known) {
-        if last.order.record == record && !retires_again(last) {
-            return Ok(upgrade_state(c, place, last))
+        if last.order.record == record {
+            if !stopped_before_cutover(last) {
+                return Ok(upgrade_state(c, place, last))
+            }
+            stops = last.stops
         }
     }
     let node = row.kernel.incumbent_node
@@ -319,16 +330,17 @@ pub fn upgrade_asked(
             settle: None,
         ),
         outcome: None,
+        stops,
     )
     next.upgrade = Some(clone(started))
     commit_release(mut c, mut db, place, next, None)?
     Ok(upgrade_state(c, place, started))
 }
 
-/// A host that restarted before it retired the App did nothing, so the same request goes on.
-fn retires_again(last: HolderUpgrade) -> bool {
+/// The holder switched and removed nothing, so the same request goes on with another order.
+fn stopped_before_cutover(last: HolderUpgrade) -> bool {
     match view last.outcome {
-        Some(UpgradeStopped(_)) => option.is_some(last.order.retire),
+        Some(UpgradeStopped(_)) => true,
         None
             | Some(UpgradeServed(_))
             | Some(UpgradeRecovered(..))
@@ -377,7 +389,7 @@ fn upgrade_state(c: Control, place: u64, last: HolderUpgrade) -> platform.operat
         Some(UpgradeServed(activation)) => UpgradeServing(node, activation),
         Some(UpgradeRecovered(holder, activation)) => UpgradeServing(node: holder, activation),
         Some(UpgradeFailed(why)) => UpgradeRefused(clone(why)),
-        Some(UpgradeStopped(why)) => UpgradeInterrupted(clone(why)),
+        Some(UpgradeStopped(why)) => UpgradeRunning(node, words: clone(why)),
         Some(UpgradeUndecided(preview)) => UpgradeHeld(node, preview: clone(preview)),
         None => {
             let words = match map.get(c.upgrades, place) {
@@ -422,7 +434,31 @@ fn end_upgrade(
         }
         next.current = Release(record: order.record, activation: Some(activation))
     }
-    next.upgrade = Some(HolderUpgrade(order: clone(order), outcome: Some(clone(outcome))))
+    let before = match view old.upgrade {
+        Some(last) => last.stops,
+        None => 0u32,
+    }
+    let (ended, stops): (UpgradeOutcome, u32) = match outcome {
+        UpgradeStopped(why) if option.is_none(order.retire) => {
+            let stops = before + 1u32
+            if stops < UPGRADE_STOPS {
+                (UpgradeStopped(clone(why)), stops)
+            } else {
+                (
+                    UpgradeFailed(
+                        "node \(order.node) stopped \(stops) times before the cutover: \(why)",
+                    ),
+                    stops,
+                )
+            }
+        },
+        UpgradeStopped(_)
+            | UpgradeServed(_)
+            | UpgradeFailed(_)
+            | UpgradeUndecided(_)
+            | UpgradeRecovered(..) => (clone(outcome), before),
+    }
+    next.upgrade = Some(HolderUpgrade(order: clone(order), outcome: Some(take ended), stops))
     commit_release(mut c, mut db, order.place, next, None)
 }
 

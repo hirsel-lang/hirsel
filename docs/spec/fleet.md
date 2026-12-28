@@ -688,9 +688,12 @@ retirement only for the host that runs the App.
 - **Restarts.** A restarted Catalog or controller asks again about the same record. The same
   command sent again joins the running upgrade. When the holder restarts, the controller repeats
   the order of the holder's earlier process. Such an order starts nothing: the holder answers
-  `PrepareServing` when it had cut over, and otherwise `PrepareRefused(Interrupted)`. The
-  Catalog then keeps the request open with its approvals, and the same command starts a fresh
-  attempt with a new record. Without it the request fails after `host.operator.admission_ms`.
+  `PrepareServing` when it had cut over, and otherwise `PrepareRefused(Interrupted)`. At the
+  Catalog's next question the controller orders the same record again from the holder's new
+  process, under a higher attempt. The request keeps its ID and its approvals, and nobody repeats
+  the command. The third attempt that ends before the cutover fails the upgrade with the
+  holder's reason. So does a holder that is not reachable at that question. The App then takes
+  another deploy.
 - **The first deploy.** A deploy that places the App on another host waits the same way for the
   record that it was placed with. The controller answers `UpgradeRunning` until the App has its
   Place and has opened its Store, and then asks the holder once. A failed first start ends the

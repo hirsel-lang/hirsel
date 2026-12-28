@@ -2331,7 +2331,10 @@ ordinary submission so each new job request can record its own completion.
 The client submits each child on its own ordinary deploy exchange with the original
 request bytes. The host checks the active deployment revision before opening an operation or
 acting on a held approval. Open admission, preparation and cut operations count against
-the parallel limit. The regular tenant and host budgets still apply. The host checks
+the parallel limit, and so does a release that another host is installing. An open request
+that was interrupted and waits to be sent again does not count until it is sent. A child
+that the limit or a dependency holds back is answered `Error(Busy)`. It waits, and the
+revision records no failure for it. The regular tenant and host budgets still apply. The host checks
 dependencies when admitting a child. A `started` dependency requires a launched serving
 candidate for the upstream operation's selected release. `healthy` requires that the
 candidate also opened the selected Store and reached Ready. A cold selection and a
