@@ -170,6 +170,9 @@ pkg fn encode_with_scratch(
         for i in 0u64 .. list.len(p.blocks) {
             bmi_inputs(mut p.blocks[i].ops)
             row_inputs(mut p, mut ins, mut scratch, i)
+            if b.packed.len != 0 {
+                fold_vector_copies(mut p, mut ins, mut scratch, i)
+            }
         }
     }
     if b.packed.len != 0 {
@@ -322,6 +325,7 @@ pkg fn reuse_headers(b: ir.Body, mut p: machine.Plan) {
 pkg fn rewrite_arithmetic(b: ir.Body, live: liveness.Live, mut p: machine.Plan) {
     let positive = direct.positive_divisors(b)
     let widths = division_bits(b)
+    let spans = dividend_spans(b, widths)
     let shifts = product_shifts(b)
     let whole = whole_conversions(b)
     for i in 0u64 .. list.len(b.blocks) {
@@ -329,7 +333,7 @@ pkg fn rewrite_arithmetic(b: ir.Body, live: liveness.Live, mut p: machine.Plan) 
         if !list.is_empty(positive) {
             compact_guards(b, positive, mut p.blocks[at].ops)
         }
-        signed_power_divisions(mut p.blocks[at].ops)
+        signed_constant_divisions(spans, mut p.blocks[at].ops)
         if !list.is_empty(whole) {
             write_bounds(whole, mut p.blocks[at].ops)
         }
@@ -922,23 +926,154 @@ pkg fn narrow_divisions(b: ir.Body, bits: List[u64], mut ops: List[machine.Op]) 
     }
 }
 
-// The shift that divides by `bits` in a signed word of `width` bytes, when it is a power of two
-// there. The top bit alone is the least word, which is negative.
-fn signed_power_shift(width: u8, bits: u64) -> Option[u8] {
-    if bits == 0 || bits & (bits - 1) != 0 || bits >= 1u64 << (int.widen(width) * 8 - 1) {
-        return None
-    }
-    Some(ir.narrow(int.trailing_zeros(bits)))
+// Values this many instructions deep say how long a dividend is.
+const SPAN_DEPTH: u64 = 8
+
+// The least n for which `x` as a signed word is at least -2^n and below 2^n.
+fn span_of(x: u64) -> u64 {
+    bits_of(
+        if x >> 63 == 1 {
+            ~x
+        } else {
+            x
+        },
+    )
 }
 
-type PowerDivision: plain {
+// An n for which value `v` is at least -2^n and below 2^n as a signed word, where 63 says nothing.
+fn word_span(b: ir.Body, bits: List[u64], made: List[u64], v: ir.ValueId, depth: u64) -> u64 {
+    let name = ir.value_name(v)
+    let known = if name < list.len(bits) {
+        narrower(bits[name], 63)
+    } else {
+        63
+    }
+    if depth == 0 || made[name] == int.U64_MAX {
+        return known
+    }
+    let found = match b.insts[made[name]] {
+        ir.Const(bits: x, ..) => span_of(x),
+        ir.Compare(..) => 1,
+        ir.Read(address: a, ..) => {
+            let (width, sign) = direct.access(b, a)
+            if sign {
+                int.widen(width) * 8 - 1
+            } else {
+                narrower(int.widen(width) * 8, 63)
+            }
+        }
+        ir.Binary(op: op, ty: ty, left: l, right: r, ..) => if !direct.signed(ty) {
+            63
+        } else if direct.width_of(ty) < 64 {
+            direct.width_of(ty) - 1
+        } else {
+            let x = word_span(b, bits, made, l, depth - 1)
+            let y = word_span(b, bits, made, r, depth - 1)
+            match op {
+                ir.Add | ir.Sub => wider(x, y) + 1,
+                ir.Mul => x + y + 1,
+                ir.BitAnd | ir.BitOr | ir.BitXor | ir.Min | ir.Max => wider(x, y),
+                ir.Rem => narrower(x, y),
+                ir.Shr => x - narrower(x, known_count(b, made, r)),
+                ir.Div | ir.Shl => 63,
+            }
+        },
+        ir.Literal(..)
+            | ir.Place(..)
+            | ir.Locate(..)
+            | ir.Store(..)
+            | ir.Drop(..)
+            | ir.Tick(..)
+            | ir.Call(..) => 63,
+    }
+    narrower(known, found)
+}
+
+// The count `v` is when it is a constant one below 64, or 0.
+fn known_count(b: ir.Body, made: List[u64], v: ir.ValueId) -> u64 {
+    let at = made[ir.value_name(v)]
+    if at != int.U64_MAX {
+        if let ir.Const(bits: n, ..) = b.insts[at] && n < 64 {
+            return n
+        }
+    }
+    0
+}
+
+// For each instruction that divides an i64 by a constant, an n for which its dividend is at least
+// -2^n and below 2^n, and 63 for every other. Nothing when no instruction does.
+pkg fn dividend_spans(b: ir.Body, bits: List[u64]) -> List[u64] {
+    let mut made: List[u64] = []
+    let mut out: List[u64] = []
+    for k in 0u64 .. list.len(b.insts) {
+        let ir.Binary(op: ir.Div | ir.Rem, ty: ir.I64, left: x, right: d, ..) = b.insts[k] else {
+            continue
+        }
+        if list.is_empty(made) {
+            ir.fill(mut out, list.len(b.insts), 63)
+            ir.fill(mut made, int.widen(b.values), int.U64_MAX)
+            for i in 0u64 .. list.len(b.insts) {
+                if let ir.Const(result: v, ..)
+                    | ir.Compare(result: v, ..)
+                    | ir.Read(result: v, ..)
+                    | ir.Binary(result: v, ..) = b.insts[i] {
+                    made[ir.value_name(v)] = i
+                }
+            }
+        }
+        let by = made[ir.value_name(d)]
+        if by != int.U64_MAX {
+            if let ir.Const(..) = b.insts[by] {
+                out[k] = word_span(b, bits, made, x, SPAN_DEPTH)
+            }
+        }
+    }
+    take out
+}
+
+// The size of a signed divisor, and whether it is below zero.
+fn divisor_size(bits: u64) -> (u64, bool) {
+    if bits >> 63 == 1 {
+        (int.wrapping_sub(0, bits), true)
+    } else {
+        (bits, false)
+    }
+}
+
+type ConstantDivision: plain {
+    // The shift of a power of two, or the shift after a product with `factor`.
     shift: u8,
+    factor: Option[u64],
+    size: u64,
+    negative: bool,
     rem: bool,
     // The operation after the ones this replaces.
     end: u64
 }
 
-fn signed_power_division(ops: List[machine.Op], i: u64) -> Option[PowerDivision] {
+// A factor and a shift for which x * factor >> shift is x / `d` rounded down, for every x below
+// 2^`span` and at least 0, and is one less than the quotient for every x at least -2^`span` and
+// below 0. The product fits a signed word. `d` is not a power of two.
+//
+// With e = d * factor - 2^shift, the product is x / d * 2^shift + x * e / d. That is too large by
+// at most 1 / d of 2^shift when e * 2^span <= 2^shift, and x / d is 1 / d or more from the next
+// number unless it is one.
+fn span_reciprocal(d: u64, span: u64) -> Option[(u64, u8)] {
+    for shift in span .. 63 {
+        let whole = 1u64 << shift
+        let off = d - whole % d
+        if off <= 1u64 << (shift - span) {
+            let factor = whole / d + 1
+            if factor > 1u64 << (63 - span) {
+                return None
+            }
+            return Some((factor, ir.narrow(shift)))
+        }
+    }
+    None
+}
+
+fn signed_constant_division(ops: List[machine.Op], i: u64, span: u64) -> Option[ConstantDivision] {
     let machine.Imm(dst: by, bits: divisor) = ops[i] else {
         return None
     }
@@ -961,7 +1096,36 @@ fn signed_power_division(ops: List[machine.Op], i: u64) -> Option[PowerDivision]
     } else {
         return None
     }
-    let shift = signed_power_shift(width, divisor)?
+    let (size, negative) = divisor_size(divisor)
+    // A 32-bit divide reads only the low half of its divisor. By 0 and -1 the processor faults.
+    if width == 4 && span_of(divisor) > 31 || size == 0 || negative && size == 1 {
+        return None
+    }
+    let mut shift: u8 = ir.narrow(int.trailing_zeros(size))
+    let mut factor: Option[u64] = None
+    if size & (size - 1) != 0 {
+        let (f, s) = span_reciprocal(
+            size,
+            if width == 4 {
+                31
+            } else {
+                span
+            },
+        )?
+        factor = Some(f)
+        shift = s
+    } else if width == 4 && shift == 31 || shift == 63 {
+        // The top bit alone is the least word.
+        return None
+    }
+    let mut out = ConstantDivision(
+        shift: shift,
+        factor: factor,
+        size: size,
+        negative: negative,
+        rem: false,
+        end: at + 2,
+    )
     if let machine.Extend(
         dst: d,
         src: s,
@@ -969,8 +1133,9 @@ fn signed_power_division(ops: List[machine.Op], i: u64) -> Option[PowerDivision]
         signed: true,
     ) = ops[at + 1] && d == machine.RAX {
         // A remainder by at most 2^31 is its own low half, sign-extended.
-        if s == machine.RDX && shift <= 31 || s == machine.RAX && width == 4 {
-            return Some(PowerDivision(shift: shift, rem: s == machine.RDX, end: at + 2))
+        if s == machine.RDX && size <= 1u64 << 31 || s == machine.RAX && width == 4 {
+            out.rem = s == machine.RDX
+            return fits_product(out)
         }
     }
     if width == 4 {
@@ -980,18 +1145,93 @@ fn signed_power_division(ops: List[machine.Op], i: u64) -> Option[PowerDivision]
         dst: machine.Reg(d),
         src: machine.Reg(s),
     ) = ops[at + 1] && d == machine.RAX && s == machine.RDX {
-        return Some(PowerDivision(shift: shift, rem: true, end: at + 2))
+        out.rem = true
+        return fits_product(out)
     }
     let (read, _) = op_effect(0, ops, at + 1)
     if read & reg_bit(machine.RDX) != 0 {
         return None
     }
-    Some(PowerDivision(shift: shift, rem: false, end: at + 1))
+    out.end = at + 1
+    Some(out)
+}
+
+// A remainder multiplies its quotient by the divisor, which has to be an immediate.
+fn fits_product(d: ConstantDivision) -> Option[ConstantDivision] {
+    if option.is_some(d.factor) && d.rem && d.size > 0x7FFFFFFF {
+        return None
+    }
+    Some(d)
+}
+
+// dst = src * `by`.
+fn push_product(mut out: List[machine.Op], dst: u8, src: u8, by: u64) {
+    if by <= 0x7FFFFFFF {
+        ir.push(mut out, machine.Move(dst: machine.Reg(dst), src: machine.Reg(src)))
+        ir.push(mut out, machine.ArithImm(op: machine.Mul, dst: dst, imm: ir.narrow(by)))
+    } else {
+        ir.push(mut out, machine.Imm(dst: dst, bits: by))
+        ir.push(mut out, machine.Arith(op: machine.Mul, dst: dst, src: src))
+    }
+}
+
+// Leaves rax over the divisor or its remainder there. A quotient rounded down is one short for a
+// dividend below zero.
+fn push_constant_division(mut out: List[machine.Op], d: ConstantDivision) {
+    let ax = machine.RAX
+    let dx = machine.RDX
+    let Some(factor) = d.factor else {
+        push_power_division(mut out, d)
+        if d.negative && !d.rem {
+            ir.push(mut out, machine.Move(dst: machine.Reg(dx), src: machine.Reg(ax)))
+            ir.push(mut out, machine.Imm(dst: ax, bits: 0))
+            ir.push(mut out, machine.Arith(op: machine.Sub, dst: ax, src: dx))
+        }
+        return
+    }
+    if !d.rem {
+        push_product(mut out, dx, ax, factor)
+        ir.push(
+            mut out,
+            machine.ShiftImm(
+                op: if d.negative {
+                    machine.ShiftArith
+                } else {
+                    machine.ShiftRight
+                },
+                dst: ax,
+                count: 63,
+            ),
+        )
+        ir.push(mut out, machine.ShiftImm(op: machine.ShiftArith, dst: dx, count: d.shift))
+        ir.push(
+            mut out,
+            machine.Arith(
+                op: if d.negative {
+                    machine.Sub
+                } else {
+                    machine.Add
+                },
+                dst: ax,
+                src: dx,
+            ),
+        )
+        return
+    }
+    // The remainder takes the sign of the dividend, whatever the sign of the divisor.
+    let low = machine.R10
+    push_product(mut out, low, ax, factor)
+    ir.push(mut out, machine.ShiftImm(op: machine.ShiftArith, dst: low, count: d.shift))
+    ir.push(mut out, machine.Move(dst: machine.Reg(dx), src: machine.Reg(ax)))
+    ir.push(mut out, machine.ShiftImm(op: machine.ShiftRight, dst: dx, count: 63))
+    ir.push(mut out, machine.Arith(op: machine.Add, dst: dx, src: low))
+    ir.push(mut out, machine.ArithImm(op: machine.Mul, dst: dx, imm: ir.narrow(d.size)))
+    ir.push(mut out, machine.Arith(op: machine.Sub, dst: ax, src: dx))
 }
 
 // Leaves rax over 2^`shift` or its remainder there. A negative word is divided toward zero by
 // first adding 2^`shift` - 1 to it.
-fn push_power_division(mut out: List[machine.Op], d: PowerDivision) {
+fn push_power_division(mut out: List[machine.Op], d: ConstantDivision) {
     let ax = machine.RAX
     let dx = machine.RDX
     let k = d.shift
@@ -1034,21 +1274,29 @@ fn push_power_division(mut out: List[machine.Op], d: PowerDivision) {
     ir.push(mut out, machine.Arith(op: machine.Sub, dst: ax, src: dx))
 }
 
-// A signed division by a power of two needs no divide. rax holds its word sign-extended, as
-// every narrow word is held.
-pkg fn signed_power_divisions(mut ops: List[machine.Op]) {
+// A signed division by a constant needs no divide when its dividend is short enough, as `spans`
+// has it for each instruction. rax holds its word sign-extended, as every narrow word is held.
+pkg fn signed_constant_divisions(spans: List[u64], mut ops: List[machine.Op]) {
     let mut out: List[machine.Op] = []
     let mut kept = 0u64
     let mut i = 0u64
+    let mut span = 63u64
     while i < list.len(ops) {
-        let Some(d) = signed_power_division(ops, i) else {
+        if let machine.Origin(inst: k) = ops[i] {
+            span = if k < list.len(spans) {
+                spans[k]
+            } else {
+                63
+            }
+        }
+        let Some(d) = signed_constant_division(ops, i, span) else {
             i += 1
             continue
         }
         for k in kept .. i {
             ir.push(mut out, ops[k])
         }
-        push_power_division(mut out, d)
+        push_constant_division(mut out, d)
         i = d.end
         kept = i
     }
