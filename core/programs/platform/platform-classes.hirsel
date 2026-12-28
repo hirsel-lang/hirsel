@@ -911,39 +911,84 @@ fn held_decision(h: Host, row: RequestRow, saved: operator.Decision) -> operator
     clone(saved)
 }
 
-// A retry can find either side of the commit. During assembly the original
-// review must still match. Afterwards the installed lines must be the target.
-fn approved_classes_current(h: Host, row: RequestRow) -> bool waits {
+/// Why the Place classes that an operator approved no longer fit. A retry can find either side of
+/// the commit. During assembly the original review must still match. Afterwards the installed lines
+/// must be the target.
+fn approved_classes_changed(h: Host, d: Bytes, row: RequestRow) -> Option[String] waits {
     let Some(approval) = view row.class_approval else {
-        return true
+        return None
     }
-    if !list.is_empty(approval.templates) {
-        let Ok(current) = current_class_decision(h, row, approval.plan) else {
-            return false
+    let found = if let Some(take moved) = subject_change(h, row) {
+        Some(take moved)
+    } else if !list.is_empty(approval.templates) {
+        match current_class_decision(h, row, approval.plan) {
+            Ok(take current) => class_plan_change(approval.plan, current),
+            Error(take why) => Some(refused_text(why)),
         }
-        return plan_bytes(current) == plan_bytes(approval.plan)
+    } else if let Some(BeginAsk(_, _, _, _, _, spec, _)) = decode_deploy(row.begin) {
+        match live_classes(h, row.group.name) {
+            Ok(take live) => other_classes(live, spec.classes),
+            Error(take why) => Some(refused_text(why)),
+        }
+    } else {
+        Some("the update's saved request cannot be read")
     }
-    let Some(BeginAsk(_, _, _, _, _, spec, _)) = decode_deploy(row.begin) else {
-        return false
+    match take found {
+        Some(change) => Some(deploy_again(h, d, "after the approval, \(change)")),
+        None => None,
     }
-    let Ok(live) = live_classes(h, row.group.name) else {
-        return false
+}
+
+/// What a class decision shows now that the plan did not.
+fn class_plan_change(plan: operator.Decision, current: operator.Decision) -> Option[String] {
+    if plan_bytes(plan) == plan_bytes(current) {
+        return None
     }
-    if list.len(live) != list.len(spec.classes) || !subject_still_current(h, row) {
-        return false
+    for now in current.classes {
+        for shown in plan.classes {
+            if now.param == shown.param && now.children != shown.children {
+                return Some(
+                    "class `\(now.param)` went from \(shown.children:d) to \(now.children:d) Places",
+                )
+            }
+        }
     }
+    Some("the App's Place classes changed")
+}
+
+/// Names the classes that are open with other settings than `lines` gives them.
+fn other_classes(
+    live: List[(String, PlacesRow)],
+    lines: List[operator.ClassLine],
+) -> Option[String] {
+    let mut names: List[String] = list.new()
     for (param, c) in live {
-        let actual = row_line(param, c)
+        let actual = plan_bytes(row_line(param, c))
         if !list.any(
-            spec.classes,
+            lines,
             fn(line: operator.ClassLine) -> bool {
-                line.param == param && plan_bytes(line) == plan_bytes(actual)
+                line.param == param && plan_bytes(line) == actual
             },
         ) {
-            return false
+            list.push(mut names, "`\(param)`")
         }
     }
-    true
+    for line in lines {
+        if !list.any(
+            live,
+            fn(entry: (String, PlacesRow)) -> bool {
+                entry.0 == line.param
+            },
+        ) {
+            list.push(mut names, "`\(line.param)`")
+        }
+    }
+    if list.is_empty(names) {
+        return None
+    }
+    let mut joined = string.new()
+    string.join(mut joined, names, ", ")
+    Some("Place class \(joined) changed")
 }
 
 fn current_class_decision(
@@ -955,8 +1000,11 @@ fn current_class_decision(
         return Error(Missing("class proposal"))
     }
     let g = group_row(h, proposal.group.name)? ?=> |_| Unknown
-    if g.incarnation != proposal.group.incarnation || !subject_still_current(h, proposal) {
-        return Error(Invalid("the group changed after the Places decision"))
+    if g.incarnation != proposal.group.incarnation {
+        return Error(Invalid("the App was removed and created again"))
+    }
+    if let Some(change) = subject_change(h, proposal) {
+        return Error(Invalid(change))
     }
     if !list.is_empty(spec.classes) {
         class_needs_stream(h)?
@@ -1065,14 +1113,33 @@ fn class_hold(
         operator.no_triggers(),
     )
     facts.classes = take counts
-    let proposal = RequestRow(
-        principal: OperatorPrincipal(clone(principal)),
-        begin: clone(canonical),
-        group: clone(g),
-        input: clone(requested),
+    let proposal = class_proposal(
+        OperatorPrincipal(clone(principal)),
+        canonical,
+        g,
+        requested,
+        facts,
+    )
+    save_class_hold(mut h, conn, d, proposal)
+    true
+}
+
+/// An update that waits for the decision on its Place classes. It has changed nothing.
+fn class_proposal(
+    principal: RequestPrincipal,
+    begin: Bytes,
+    group: launcher.Group,
+    input: operator.Input,
+    plan: operator.Decision,
+) -> RequestRow {
+    RequestRow(
+        principal: clone(principal),
+        begin: clone(begin),
+        group: clone(group),
+        input: clone(input),
         attempt: launcher.Attempt(hi: 0u64, lo: 0u64),
         deadline_ms: 0u64,
-        status: Held(take facts),
+        status: Held(clone(plan)),
         approved: launcher.no_grants(),
         class_approval: None,
         admission_plan: None,
@@ -1087,8 +1154,57 @@ fn class_hold(
         admission: None,
         parameters: None,
     )
-    save_class_hold(mut h, conn, d, proposal)
-    true
+}
+
+/// An App that returns brings the classes it had while it was away. An update whose approved
+/// classes they replaced waits for its decision again.
+fn propose_classes_again(
+    mut tx: store.Tx,
+    t: Tables,
+    name: String,
+    generation: u64,
+) -> Result[Option[(Bytes, RequestRow)], Refused] {
+    let Some(d) = st(store.fetch(tx, t.active, name))? else {
+        return Ok(None)
+    }
+    let Some(before) = st(store.fetch(tx, t.requests, d))? else {
+        return Ok(None)
+    }
+    if let Done(_) = before.status {
+        return Ok(None)
+    }
+    let OperatorPrincipal(_) = before.principal else {
+        return Ok(None)
+    }
+    let Some(approval) = view before.class_approval else {
+        return Ok(None)
+    }
+    if option.is_some(st(store.fetch(tx, t.remote_releases, d))?) {
+        return Ok(None)
+    }
+    let Some(BeginAsk(_, _, _, _, _, spec, _)) = decode_deploy(before.begin) else {
+        return Error(Missing("class proposal"))
+    }
+    if list.is_empty(approval.templates) {
+        let mut live: List[(String, PlacesRow)] = list.new()
+        for (id, c) in root_places(tx, t, name, generation)? {
+            if c.open {
+                list.push(mut live, (clone(id.param), clone(c)))
+            }
+        }
+        if option.is_none(other_classes(live, spec.classes)) {
+            return Ok(None)
+        }
+    }
+    let next = class_proposal(
+        before.principal,
+        before.begin,
+        before.group,
+        before.input,
+        approval.plan,
+    )
+    st(store.put(mut tx, t.requests, d, next))?
+    Ok(Some((clone(d), clone(before))))
 }
 
 fn save_class_hold(mut h: Host, conn: u64, d: Bytes, proposal: RequestRow) waits {
