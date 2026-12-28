@@ -1,0 +1,522 @@
+type WideRow: send + codec {
+    id: u64,
+    tag: u64,
+    f1: Bytes,
+    f2: Bytes,
+    f3: Bytes,
+    f4: Bytes,
+    f5: Bytes,
+    f6: Bytes,
+    f7: Bytes,
+    f8: Bytes,
+}
+
+type NarrowRow: send + codec {
+    id: u64,
+    tag: u64,
+}
+
+fn ycsb_make_key(id: u64) -> Bytes {
+    let mut b: Bytes = list.with_capacity(16u64)
+    list.append(mut b, b"user")
+    let mut tmp: Bytes = list.with_capacity(12u64)
+    let mut x = id
+    for _ in 0u64 .. 12u64 {
+        let d: u8 = int.truncate(48u64 + (x % 10u64))
+        list.push(mut tmp, d)
+        x /= 10u64
+    }
+    let mut i = 12u64
+    while i > 0u64 {
+        i -= 1u64
+        list.push(mut b, tmp[i])
+    }
+    take b
+}
+
+fn ycsb_make_val(seed: u64, width: u64) -> Bytes {
+    let mut b: Bytes = list.with_capacity(width)
+    let mut x = seed
+    for i in 0u64 .. width {
+        x = (x ^ (x >> 12)) ^ ((x << 25) & 0xFFFFFFFFFFFFFFFFu64)
+        let ch: u8 = int.truncate(65u64 + ((x + i) % 26u64))
+        list.push(mut b, ch)
+    }
+    take b
+}
+
+fn ycsb_make_wide(id: u64) -> WideRow {
+    let chunk = ycsb_make_val(id + 1u64, 120u64)
+    WideRow(
+        id,
+        tag: (id * 2654435761u64) & 0xFFFFFFFFu64,
+        f1: clone(chunk),
+        f2: clone(chunk),
+        f3: clone(chunk),
+        f4: clone(chunk),
+        f5: clone(chunk),
+        f6: clone(chunk),
+        f7: clone(chunk),
+        f8: take chunk,
+    )
+}
+
+fn ycsb_next_rand(mut s: u64) -> u64 {
+    s = int.wrapping_add(s, 0x9e3779b97f4a7c15u64)
+    let mut z = s
+    z = int.wrapping_mul(z ^ (z >> 30), 0xbf58476d1ce4e5b9u64)
+    z = int.wrapping_mul(z ^ (z >> 27), 0x94d049bb133111ebu64)
+    z ^ (z >> 31)
+}
+
+fn run_ycsb_e(
+    clock: Clock,
+    out: Stdout,
+    mode: String,
+    init_rows: u64,
+    total_ops: u64,
+) -> Result[(), String] waits {
+    let (sim_c, _) = provide.clock(0, 100)
+    let mut db = result
+        .unwrap(store.memory(
+        sim_c,
+        provide.random(7),
+        store.writer_opening(Memory, 536870912u64, store.default_settings()),
+    ))
+    let mut decl = result.unwrap(store.declare(db, Migrate))
+    let vc1: std.codec.Codec[Bytes] = std.codec.of()
+    let td = result
+        .unwrap(store.declare_table_with(mut decl, "usertable", std.codec.key_bytes(), take vc1))
+    let _ = result.unwrap(store.finish(mut decl, take td))
+    let _ = result.unwrap(store.seal(mut db, take decl))
+    let vc2: std.codec.Codec[Bytes] = std.codec.of()
+    let tbl: store.Table[
+        Bytes,
+        Bytes,
+    ] = result.unwrap(store.table(mut db, "usertable", std.codec.key_bytes(), take vc2))
+    let rdr = result.unwrap(store.reader(db))
+
+    let mut base = 0u64
+    while base < init_rows {
+        let batch_base = base
+        let chunk_n = order.min(1000u64, init_rows - base)
+        let done = result
+            .unwrap(store.run(
+            mut db,
+            None,
+            (clone(tbl), clone(batch_base), clone(chunk_n)),
+            fn(mut tx, env) -> Result[(), store.Error] {
+                for j in 0u64 .. env.2 {
+                    let id = env.1 + j
+                    store.put(mut tx, env.0, ycsb_make_key(id), ycsb_make_val(id + 1u64, 100u64))?
+                }
+                Ok(())
+            },
+        ))
+        let store.Committed(_) = take done else {
+            return Error("ycsb_e preload failed")
+        }
+        base += chunk_n
+    }
+
+    let mut is_ins: List[bool] = list.with_capacity(total_ops)
+    let mut keys: List[Bytes] = list.with_capacity(total_ops)
+    let mut scan_lens: List[u64] = list.with_capacity(total_ops)
+    let mut rng = 0x123456789abcdef0u64
+    let mut next_ins_id = init_rows
+    let span_max = if init_rows > 100u64 {
+        init_rows - 100u64
+    } else {
+        1u64
+    }
+    for _ in 0u64 .. total_ops {
+        let r1 = ycsb_next_rand(mut rng)
+        let r2 = ycsb_next_rand(mut rng)
+        let ins = (r1 % 100u64) < 5u64
+        list.push(mut is_ins, ins)
+        if ins {
+            list.push(mut keys, ycsb_make_key(next_ins_id))
+            next_ins_id += 1u64
+            list.push(mut scan_lens, 0u64)
+        } else {
+            let start_id = r1 % span_max
+            list.push(mut keys, ycsb_make_key(start_id))
+            list.push(mut scan_lens, 1u64 + (r2 % 100u64))
+        }
+    }
+    let ins_val = ycsb_make_val(999999u64, 100u64)
+
+    let mut scans_done = 0u64
+    let mut rows_walked = 0u64
+    let mut inserts_done = 0u64
+    let mut digest = 0u64
+    let mut ins_ns = 0u64
+    let mut scan_ns = 0u64
+
+    let t_all_0 = host.mono_ns(clock)
+    if mode == "ycsb_mixed" {
+        for i in 0u64 .. total_ops {
+            if is_ins[i] {
+                let k = clone(keys[i])
+                let v = clone(ins_val)
+                let t0 = host.mono_ns(clock)
+                let done = result
+                    .unwrap(store.run(
+                    mut db,
+                    None,
+                    (clone(tbl), k, v),
+                    fn(mut tx, env) -> Result[(), store.Error] {
+                        store.put(mut tx, env.0, env.1, env.2)
+                    },
+                ))
+                let t1 = host.mono_ns(clock)
+                let store.Committed(_) = take done else {
+                    return Error("ycsb_e insert failed")
+                }
+                ins_ns += t1 - t0
+                inserts_done += 1u64
+            } else {
+                let k = clone(keys[i])
+                let slen = scan_lens[i]
+                let t0 = host.mono_ns(clock)
+                let snap = store.snapshot(db)
+                let looked = result
+                    .unwrap(store.look(
+                    rdr,
+                    snap,
+                    None,
+                    (clone(tbl), k, clone(slen)),
+                    fn(tx, env) -> Result[(u64, u64), store.Error] {
+                        let mut cursor = store.range(tx, env.0, Included(clone(env.1)), Unbounded)?
+                        let mut c = 0u64
+                        let mut a = 0u64
+                        while c < env.2 {
+                            match store.next_in(tx, mut cursor)? {
+                                Some((rk, rv)) => {
+                                    a ^= int.widen(rk[15]) + int.widen(rv[0])
+                                    c += 1u64
+                                },
+                                None => break,
+                            }
+                        }
+                        Ok((c, a))
+                    },
+                ))
+                let t1 = host.mono_ns(clock)
+                let Seen(take seen) = take looked else {
+                    return Error("ycsb_e scan failed")
+                }
+                let Ok((cnt, acc)) = seen.value else {
+                    return Error("ycsb_e scan body failed")
+                }
+                scan_ns += t1 - t0
+                scans_done += 1u64
+                rows_walked += cnt
+                digest ^= acc
+            }
+        }
+    } else if mode == "ycsb_read_empty" {
+        for i in 0u64 .. total_ops {
+            if !is_ins[i] {
+                let snap = store.snapshot(db)
+                let looked = result
+                    .unwrap(store.look(
+                    rdr,
+                    snap,
+                    None,
+                    clone(tbl),
+                    fn(_tx, _env) -> Result[u64, store.Error] {
+                        Ok(1u64)
+                    },
+                ))
+                let Seen(take seen) = take looked else {
+                    return Error("ycsb_e read_empty failed")
+                }
+                let Ok(v) = seen.value else {
+                    return Error("ycsb_e read_empty body failed")
+                }
+                scans_done += v
+            }
+        }
+    } else if mode == "ycsb_seek_only" {
+        for i in 0u64 .. total_ops {
+            if !is_ins[i] {
+                let k = clone(keys[i])
+                let snap = store.snapshot(db)
+                let looked = result
+                    .unwrap(store.look(
+                    rdr,
+                    snap,
+                    None,
+                    (clone(tbl), k),
+                    fn(tx, env) -> Result[u64, store.Error] {
+                        let _ = store.range(tx, env.0, Included(clone(env.1)), Unbounded)?
+                        Ok(1u64)
+                    },
+                ))
+                let Seen(take seen) = take looked else {
+                    return Error("ycsb_e seek_only failed")
+                }
+                let Ok(v) = seen.value else {
+                    return Error("ycsb_e seek_only body failed")
+                }
+                scans_done += v
+            }
+        }
+    } else if mode == "ycsb_scan_only" {
+        for i in 0u64 .. total_ops {
+            if !is_ins[i] {
+                let k = clone(keys[i])
+                let slen = scan_lens[i]
+                let snap = store.snapshot(db)
+                let looked = result
+                    .unwrap(store.look(
+                    rdr,
+                    snap,
+                    None,
+                    (clone(tbl), k, clone(slen)),
+                    fn(tx, env) -> Result[(u64, u64), store.Error] {
+                        let mut cursor = store.range(tx, env.0, Included(clone(env.1)), Unbounded)?
+                        let mut c = 0u64
+                        let mut a = 0u64
+                        while c < env.2 {
+                            match store.next_in(tx, mut cursor)? {
+                                Some((rk, rv)) => {
+                                    a ^= int.widen(rk[15]) + int.widen(rv[0])
+                                    c += 1u64
+                                },
+                                None => break,
+                            }
+                        }
+                        Ok((c, a))
+                    },
+                ))
+                let Seen(take seen) = take looked else {
+                    return Error("ycsb_e scan_only failed")
+                }
+                let Ok((cnt, acc)) = seen.value else {
+                    return Error("ycsb_e scan_only body failed")
+                }
+                scans_done += 1u64
+                rows_walked += cnt
+                digest ^= acc
+            }
+        }
+    } else if mode == "ycsb_insert_only" {
+        for i in 0u64 .. total_ops {
+            if is_ins[i] {
+                let k = clone(keys[i])
+                let v = clone(ins_val)
+                let done = result
+                    .unwrap(store.run(
+                    mut db,
+                    None,
+                    (clone(tbl), k, v),
+                    fn(mut tx, env) -> Result[(), store.Error] {
+                        store.put(mut tx, env.0, env.1, env.2)
+                    },
+                ))
+                let store.Committed(_) = take done else {
+                    return Error("ycsb_e insert_only failed")
+                }
+                inserts_done += 1u64
+            }
+        }
+    }
+    let t_all_1 = host.mono_ns(clock)
+    result
+        .unwrap(stdout.write(
+        out, "CONSUMER=ycsb_e MODE=\(mode) total_ns=\(t_all_1 - t_all_0) scan_ns=\(scan_ns) ins_ns=\(ins_ns) scans=\(scans_done) rows=\(rows_walked) inserts=\(inserts_done) digest=\(digest)\n",
+    ))
+    Ok(())
+}
+
+// Wide-row Store scan consumer: compares scanning a 10-field (~1 KiB) WideRow table when
+// projecting only (id, tag) against a narrow 2-field NarrowRow table over identical keys
+// and scan windows to isolate projection/decode overhead from seek and leaf walk.
+fn run_wide_scan(
+    clock: Clock,
+    out: Stdout,
+    mode: String,
+    init_rows: u64,
+    total_scans: u64,
+) -> Result[(), String] waits {
+    let (sim_c, _) = provide.clock(0, 100)
+    let mut db = result
+        .unwrap(store.memory(
+        sim_c,
+        provide.random(11),
+        store.writer_opening(Memory, 536870912u64, store.default_settings()),
+    ))
+    let mut decl = result.unwrap(store.declare(db, Migrate))
+    let wc1: std.codec.Codec[WideRow] = std.codec.of()
+    let nc1: std.codec.Codec[NarrowRow] = std.codec.of()
+    let td_w = result
+        .unwrap(store.declare_table_with(mut decl, "wide_rows", std.codec.key_bytes(), take wc1))
+    let _ = result.unwrap(store.finish(mut decl, take td_w))
+    let td_n = result
+        .unwrap(store.declare_table_with(mut decl, "narrow_rows", std.codec.key_bytes(), take nc1))
+    let _ = result.unwrap(store.finish(mut decl, take td_n))
+    let _ = result.unwrap(store.seal(mut db, take decl))
+    let wc2: std.codec.Codec[WideRow] = std.codec.of()
+    let nc2: std.codec.Codec[NarrowRow] = std.codec.of()
+    let tbl_w: store.Table[
+        Bytes,
+        WideRow,
+    ] = result.unwrap(store.table(mut db, "wide_rows", std.codec.key_bytes(), take wc2))
+    let tbl_n: store.Table[
+        Bytes,
+        NarrowRow,
+    ] = result.unwrap(store.table(mut db, "narrow_rows", std.codec.key_bytes(), take nc2))
+    let rdr = result.unwrap(store.reader(db))
+
+    let mut base = 0u64
+    while base < init_rows {
+        let batch_base = base
+        let chunk_n = order.min(250u64, init_rows - base)
+        let done = result
+            .unwrap(store.run(
+            mut db,
+            None,
+            (clone(tbl_w), clone(tbl_n), clone(batch_base), clone(chunk_n)),
+            fn(mut tx, env) -> Result[(), store.Error] {
+                for j in 0u64 .. env.3 {
+                    let id = env.2 + j
+                    let k = ycsb_make_key(id)
+                    let w = ycsb_make_wide(id)
+                    let n = NarrowRow(id: w.id, tag: w.tag)
+                    store.put(mut tx, env.0, clone(k), w)?
+                    store.put(mut tx, env.1, k, n)?
+                }
+                Ok(())
+            },
+        ))
+        let store.Committed(_) = take done else {
+            return Error("wide preload failed")
+        }
+        base += chunk_n
+    }
+
+    let mut keys: List[Bytes] = list.with_capacity(total_scans)
+    let mut scan_lens: List[u64] = list.with_capacity(total_scans)
+    let mut rng = 0x55aa1234deadbeefu64
+    let span_max = if init_rows > 50u64 {
+        init_rows - 50u64
+    } else {
+        1u64
+    }
+    for _ in 0u64 .. total_scans {
+        let r1 = ycsb_next_rand(mut rng)
+        let r2 = ycsb_next_rand(mut rng)
+        list.push(mut keys, ycsb_make_key(r1 % span_max))
+        list.push(mut scan_lens, 1u64 + (r2 % 50u64))
+    }
+
+    let mut scans_done = 0u64
+    let mut rows_walked = 0u64
+    let mut digest = 0u64
+    let snap = store.snapshot(db)
+
+    let t0 = host.mono_ns(clock)
+    if mode == "wide_seek_only" {
+        for i in 0u64 .. total_scans {
+            let k = clone(keys[i])
+            let looked = result
+                .unwrap(store.look(
+                rdr,
+                clone(snap),
+                None,
+                (clone(tbl_w), k),
+                fn(tx, env) -> Result[u64, store.Error] {
+                    let _ = store.range(tx, env.0, Included(clone(env.1)), Unbounded)?
+                    Ok(1u64)
+                },
+            ))
+            let Seen(take seen) = take looked else {
+                return Error("wide_seek_only failed")
+            }
+            let Ok(v) = seen.value else {
+                return Error("wide_seek_only body failed")
+            }
+            scans_done += v
+        }
+    } else if mode == "wide_full_scan" {
+        for i in 0u64 .. total_scans {
+            let k = clone(keys[i])
+            let slen = scan_lens[i]
+            let looked = result
+                .unwrap(store.look(
+                rdr,
+                clone(snap),
+                None,
+                (clone(tbl_w), k, clone(slen)),
+                fn(tx, env) -> Result[(u64, u64), store.Error] {
+                    let mut cursor = store.range(tx, env.0, Included(clone(env.1)), Unbounded)?
+                    let mut c = 0u64
+                    let mut a = 0u64
+                    while c < env.2 {
+                        match store.next_in(tx, mut cursor)? {
+                            Some((_, rv)) => {
+                                a ^= rv.id ^ rv.tag
+                                c += 1u64
+                            },
+                            None => break,
+                        }
+                    }
+                    Ok((c, a))
+                },
+            ))
+            let Seen(take seen) = take looked else {
+                return Error("wide_full_scan failed")
+            }
+            let Ok((cnt, acc)) = seen.value else {
+                return Error("wide_full_scan body failed")
+            }
+            scans_done += 1u64
+            rows_walked += cnt
+            digest ^= acc
+        }
+    } else if mode == "wide_narrow_scan" {
+        for i in 0u64 .. total_scans {
+            let k = clone(keys[i])
+            let slen = scan_lens[i]
+            let looked = result
+                .unwrap(store.look(
+                rdr,
+                clone(snap),
+                None,
+                (clone(tbl_n), k, clone(slen)),
+                fn(tx, env) -> Result[(u64, u64), store.Error] {
+                    let mut cursor = store.range(tx, env.0, Included(clone(env.1)), Unbounded)?
+                    let mut c = 0u64
+                    let mut a = 0u64
+                    while c < env.2 {
+                        match store.next_in(tx, mut cursor)? {
+                            Some((_, rv)) => {
+                                a ^= rv.id ^ rv.tag
+                                c += 1u64
+                            },
+                            None => break,
+                        }
+                    }
+                    Ok((c, a))
+                },
+            ))
+            let Seen(take seen) = take looked else {
+                return Error("wide_narrow_scan failed")
+            }
+            let Ok((cnt, acc)) = seen.value else {
+                return Error("wide_narrow_scan body failed")
+            }
+            scans_done += 1u64
+            rows_walked += cnt
+            digest ^= acc
+        }
+    }
+    let t1 = host.mono_ns(clock)
+    result
+        .unwrap(stdout.write(
+        out, "CONSUMER=wide_scan MODE=\(mode) total_ns=\(t1 - t0) scans=\(scans_done) rows=\(rows_walked) digest=\(digest)\n",
+    ))
+    Ok(())
+}

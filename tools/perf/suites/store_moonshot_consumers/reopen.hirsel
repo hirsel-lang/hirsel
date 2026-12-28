@@ -1,0 +1,243 @@
+fn reopen_word_bytes(v: u64) -> Bytes {
+    let mut b: Bytes = list.with_capacity(8u64)
+    list.put_word_le(mut b, v)
+    take b
+}
+
+fn reopen_make_val(seed: u64) -> Bytes {
+    let mut b: Bytes = list.with_capacity(128u64)
+    let mut x = seed
+    for i in 0u64 .. 128u64 {
+        x = (x ^ (x >> 12)) ^ ((x << 25) & 0xFFFFFFFFFFFFFFFFu64)
+        let ch: u8 = int.truncate(65u64 + ((x + i) % 26u64))
+        list.push(mut b, ch)
+    }
+    take b
+}
+
+fn run_reopen_consumer(
+    d: Dir,
+    tasks: Tasks,
+    clock: Clock,
+    rand: Random,
+    out: Stdout,
+    mode: String,
+    total_turns: u64,
+    hot_rounds: u64,
+    hot_keys: u64,
+) -> Result[(), String] waits {
+    let settings = store.default_settings()
+    let opts = store.writer_opening(Directory, 536870912u64, settings)
+
+    if mode == "reopen_streams_write" || mode == "reopen_mixed_write" {
+        let mut db = result.unwrap(store.open(tasks, d, clock, rand, opts))
+        let mut decl = result.unwrap(store.declare(db, Migrate))
+        let vc1: std.codec.Codec[Bytes] = std.codec.of()
+        let td = result
+            .unwrap(store.declare_table_with(mut decl, "balances", std.codec.key_u64(), take vc1))
+        let _ = result.unwrap(store.finish(mut decl, take td))
+        let _ = result.unwrap(store.seal(mut db, take decl))
+        let vc2: std.codec.Codec[Bytes] = std.codec.of()
+        let tbl: store.Table[
+            u64,
+            Bytes,
+        ] = result.unwrap(store.table(mut db, "balances", std.codec.key_u64(), take vc2))
+
+        let birth = host.wall_ms(clock)
+        let mut owners: List[store.QueueOwner] = list.with_capacity(32u64)
+        let mut next_p: List[u64] = list.with_capacity(32u64)
+        for q in 0u64 .. 32u64 {
+            let name = store.StreamKey(
+                caller: store.Caller(issuer: 1u8, subject: reopen_word_bytes(q)),
+                id: store.StreamId(t: birth, n: q + 1u64),
+            )
+            let store.QueueReady(
+                owner,
+                _,
+                _,
+            ) = result
+                .unwrap(store.resume_queue(
+                mut db,
+                name,
+                store.queue_binding([1u8; 16], [2u8; 16]),
+                1u64,
+                q + 1u64,
+                None,
+                None,
+                true,
+            )) else {
+                return Error("resume_queue failed")
+            }
+            list.push(mut owners, take owner)
+            list.push(mut next_p, 0u64)
+        }
+        let with_table = mode == "reopen_mixed_write"
+        let entry = b"transfer-recovered-entry"
+        let plan = store.Plan(n_e: 65536u64, s_e: 1u64 << 24, reply_max: 64u64, trace: None)
+        let depth = 16u64
+        let mut last_ticket: Option[store.Ticket] = None
+        let mut pending_issues: List[store.QueueIssue] = list.with_capacity(64u64)
+        for turn in 0u64 .. total_turns {
+            let _ = result.unwrap(store.begin_turn_batch(mut db))
+            let half = (turn & 1u64) * 16u64
+            for j in 0u64 .. 16u64 {
+                let q = half + j
+                let p = next_p[q]
+                next_p[q] = p + 1u64
+                let owner = view owners[q]
+                if p >= depth {
+                    let _ = result.unwrap(store.queue_cursor(mut db, owner, Some(p - depth)))
+                }
+                let payload = reopen_word_bytes(p * 32u64 + q)
+                let dig = store.request_digest(entry, payload)
+                let key_id = (turn * 16u64 + j) % hot_keys
+                let val_bytes = if with_table {
+                    reopen_make_val(turn * 16u64 + j + 1u64)
+                } else {
+                    list.new()
+                }
+                let store.TurnCommitted(
+                    receipt,
+                    _,
+                ) = result
+                    .unwrap(store.serve_ordered_in_turn(
+                    mut db,
+                    owner,
+                    p,
+                    dig,
+                    entry,
+                    plan.reply_max,
+                    plan,
+                    scoped fn(
+                        mut draft: store.BodyDraft,
+                        writes: store.WriteIndexes,
+                    ) -> Result[Bytes, Bytes] {
+                        if with_table {
+                            store.apply_body(
+                                mut draft,
+                                writes,
+                                scoped fn(mut tx: store.Tx) -> Result[Bytes, Bytes] {
+                                    let _ = store.put(mut tx, tbl, key_id, clone(val_bytes))
+                                    Ok(clone(payload))
+                                },
+                            )
+                        } else {
+                            Ok(clone(payload))
+                        }
+                    },
+                )) else {
+                    return Error("serve_ordered_in_turn failed")
+                }
+                list.push(
+                    mut pending_issues,
+                    store.queue_issue_committed(clone(owner), p, receipt.ticket),
+                )
+                last_ticket = Some(receipt.ticket)
+            }
+            result.unwrap(store.end_turn_batch(mut db))
+            if (turn & 3u64) == 3u64 {
+                if let Some(t) = last_ticket {
+                    result.unwrap(store.durable(mut db, t))
+                    for take iss in replace(mut pending_issues, list.with_capacity(64u64)) {
+                        assert(result.unwrap(store.queue_issued(mut db, iss)))
+                    }
+                }
+            }
+        }
+        result.unwrap(store.flush_turn_batch(mut db))
+        if let Some(t) = last_ticket {
+            result.unwrap(store.durable(mut db, t))
+        }
+        result
+            .unwrap(stdout.write(
+            out, "CONSUMER=reopen MODE=\(mode) frames=\(total_turns * 16u64) hot_keys=\(hot_keys)\n",
+        ))
+    } else if mode == "reopen_table_hot_write" {
+        let mut db = result.unwrap(store.open(tasks, d, clock, rand, opts))
+        let mut decl = result.unwrap(store.declare(db, Migrate))
+        let vc1: std.codec.Codec[Bytes] = std.codec.of()
+        let td = result
+            .unwrap(store.declare_table_with(mut decl, "hot", std.codec.key_u64(), take vc1))
+        let _ = result.unwrap(store.finish(mut decl, take td))
+        let _ = result.unwrap(store.seal(mut db, take decl))
+        let vc2: std.codec.Codec[Bytes] = std.codec.of()
+        let tbl: store.Table[
+            u64,
+            Bytes,
+        ] = result.unwrap(store.table(mut db, "hot", std.codec.key_u64(), take vc2))
+        let mut last_ticket: Option[store.Ticket] = None
+        for round in 0u64 .. hot_rounds {
+            for k in 0u64 .. hot_keys {
+                let v = reopen_make_val(round * hot_keys + k + 1u64)
+                let done = result
+                    .unwrap(store.run(
+                    mut db,
+                    None,
+                    (clone(tbl), k, v),
+                    fn(mut tx, env) -> Result[(), store.Error] {
+                        store.put(mut tx, env.0, env.1, env.2)
+                    },
+                ))
+                let store.Committed(c) = take done else {
+                    return Error("hot write failed")
+                }
+                last_ticket = Some(c.ticket)
+            }
+        }
+        if let Some(t) = last_ticket {
+            result.unwrap(store.durable(mut db, t))
+        }
+        result
+            .unwrap(stdout.write(
+            out, "CONSUMER=reopen MODE=\(mode) commits=\(hot_rounds * hot_keys) net_keys=\(hot_keys)\n",
+        ))
+    } else if mode == "reopen_table_net_write" {
+        let mut db = result.unwrap(store.open(tasks, d, clock, rand, opts))
+        let mut decl = result.unwrap(store.declare(db, Migrate))
+        let vc1: std.codec.Codec[Bytes] = std.codec.of()
+        let td = result
+            .unwrap(store.declare_table_with(mut decl, "hot", std.codec.key_u64(), take vc1))
+        let _ = result.unwrap(store.finish(mut decl, take td))
+        let _ = result.unwrap(store.seal(mut db, take decl))
+        let vc2: std.codec.Codec[Bytes] = std.codec.of()
+        let tbl: store.Table[
+            u64,
+            Bytes,
+        ] = result.unwrap(store.table(mut db, "hot", std.codec.key_u64(), take vc2))
+        let mut last_ticket: Option[store.Ticket] = None
+        let final_round = if hot_rounds > 0u64 {
+            hot_rounds - 1u64
+        } else {
+            0u64
+        }
+        for k in 0u64 .. hot_keys {
+            let v = reopen_make_val(final_round * hot_keys + k + 1u64)
+            let done = result
+                .unwrap(store.run(
+                mut db,
+                None,
+                (clone(tbl), k, v),
+                fn(mut tx, env) -> Result[(), store.Error] {
+                    store.put(mut tx, env.0, env.1, env.2)
+                },
+            ))
+            let store.Committed(c) = take done else {
+                return Error("net write failed")
+            }
+            last_ticket = Some(c.ticket)
+        }
+        if let Some(t) = last_ticket {
+            result.unwrap(store.durable(mut db, t))
+        }
+        result
+            .unwrap(stdout.write(
+            out, "CONSUMER=reopen MODE=\(mode) commits=\(hot_keys) net_keys=\(hot_keys)\n",
+        ))
+    } else if mode == "reopen_run" {
+        let t0 = host.mono_ns(clock)
+        let _db = result.unwrap(store.open(tasks, d, clock, rand, opts))
+        let t1 = host.mono_ns(clock)
+        result.unwrap(stdout.write(out, "CONSUMER=reopen MODE=reopen_run reopen_ns=\(t1 - t0)\n"))
+    }
+    Ok(())
+}
