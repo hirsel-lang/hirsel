@@ -7,12 +7,156 @@ fn workspace_package(plan: AppPlan, selector: String) -> bool {
     false
 }
 
+fn dist_add_entry_func(mut entry_funcs: Map[String, List[String]], sel: String, function: String) {
+    let mut funcs = match map.get(entry_funcs, sel) {
+        Some(existing) => clone(existing),
+        None => list.new(),
+    }
+    if !list.contains(funcs, function) {
+        list.push(mut funcs, clone(function))
+        map.insert(mut entry_funcs, clone(sel), take funcs)
+    }
+}
+
+fn check_entry_functions(
+    capture: Bytes,
+    sel: String,
+    standard: Bytes,
+    functions: List[String],
+) -> Result[(), String] waits {
+    for function in functions {
+        let mut input = check.member_check_input(clone(capture), clone(sel), clone(standard))?
+        if !string.is_empty(function) {
+            driver_call.select_function(mut input, clone(function))?
+        }
+        input.defer_grants = true
+        let mut next = check.source_reads(false)
+        let mut m = check.read_member(input, 67108864, check.source_reads(false), mut next)
+            ?=> |fault| clone(string
+                .trim(driver_call.format_fault(input.text, input.units, clone(fault))))
+        if !list.is_empty(m.faults) {
+            return Error(clone(string
+                .trim(driver_call.format_fault(input.text, input.units, clone(m.faults[0].fault)))))
+        }
+        let mut entry = check.member_entry(input, m, true)?
+        if entry.library {
+            return Error("missing program entry")
+        }
+        prepared_run.resolve_guests(m, input, mut entry)?
+        if let Error(take refusal) = check.check_entry(mut m, Some(take entry)) {
+            return Error(clone(string.trim(driver_call.format_refusal(m, refusal))))
+        }
+    }
+    Ok(())
+}
+
+fn check_app_entries(
+    home: Dir,
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    sel: String,
+    functions: List[String],
+    packages: compiler_flags_core.PackageSource,
+    unlocked: Option[(Bytes, Map[String, Bytes])],
+) -> Result[(), String] waits {
+    let mut diag: Option[diagnostic.Diagnostic] = None
+    if let Some((base, known)) = view unlocked {
+        let mut capture = clone(base)
+        let plan = driver_call.plan_paths(
+            clone(sel),
+            driver_call.Production,
+            true,
+            capture,
+            mut diag,
+        )
+            ?=> |o| render.bare_reason(o.err)
+        let release = generation_platform.release()
+        let mut contents: Map[String, Bytes] = map.new()
+        let mut bundled: Option[Result[Dir, String]] = None
+        for path in plan.paths {
+            if let Some(id) = string.strip_prefix(path, "@toolchain/") {
+                if option.is_none(view bundled) {
+                    bundled = Some(driver_call.open_toolchain_packages(launcher))
+                }
+                let Some(opened) = view bundled else {
+                    continue
+                }
+                driver.capture_toolchain(
+                    clone(opened),
+                    clone(id),
+                    release,
+                    mut capture,
+                    mut contents,
+                )
+                    ?=> |o| render.bare_reason(o.err)
+            }
+        }
+        for path in plan.paths {
+            if string.starts_with(path, "@archive/") || string.starts_with(path, "@toolchain/") {
+                continue
+            }
+            if string.starts_with(path, "@store/") {
+                if let Some(take entry) = map.remove(mut contents, path) {
+                    driver.record(mut capture, path, entry)
+                }
+                continue
+            }
+            let data = match map.get(known, path) {
+                Some(raw) => clone(raw),
+                None => pkg_resolve.dep_read_regular(home, map.new(), path, APP_CONTENT_LIMIT)?,
+            }
+            driver.record(mut capture, path, data)
+        }
+        if !list.is_empty(plan.guest_members) {
+            let captured = check.unpack_capture(capture)?
+            let guests = pkg_resolve.captured_guests(
+                plan.guest_members,
+                captured,
+                release,
+                scoped fn(path: String, limit: u64) -> Result[Bytes, String] waits {
+                    pkg_resolve.dep_read_regular(home, map.new(), path, limit)
+                },
+            )?
+            for (dir, name, data) in guests {
+                driver.record(
+                    mut capture,
+                    dep_edit_core.dep_join_rel(dir, check.guest_path(name)),
+                    data,
+                )
+            }
+        }
+        let needed = plan.standard || check.needs_std_source(capture)
+        let standard = driver.standard(t, needed) ?=> |o| render.bare_reason(o.err)
+        return check_entry_functions(capture, sel, standard, functions)
+    }
+    let mut files: List[String] = []
+    let planned = driver.capture_member(
+        home,
+        launcher,
+        clone(sel),
+        driver_call.Production,
+        packages,
+        false,
+        mut diag,
+        mut files,
+    )
+        ?=> |o| render.bare_reason(o.err)
+    let standard = driver.standard(t, planned.standard) ?=> |o| render.bare_reason(o.err)
+    check_entry_functions(planned.capture, sel, standard, functions)
+}
+
 fn dist_collect_portable(
     d: Dir,
     input: AppSource,
     plan: AppPlan,
     store_opt: Option[String],
     check_member: scoped fn(Dir, String) -> Result[(), String] waits,
+    check_entry: scoped fn(
+        Dir,
+        String,
+        List[String],
+        Option[(Bytes, Map[String, Bytes])],
+    ) -> Result[(), String] waits,
 ) -> Result[DistPortable, String] waits {
     let app_bytes = read_source_file(input, "app.hirsel", APP_MAX_MANIFEST_BYTES)?
     let root_raw = read_source_file(input, "hirsel.hdata", APP_MAX_MANIFEST_BYTES)?
@@ -71,6 +215,7 @@ fn dist_collect_portable(
     )?
 
     let mut selectors: List[String] = list.new()
+    let mut entry_funcs: Map[String, List[String]] = map.new()
     let mut asset_dirs: List[String] = list.new()
     let mut sdk_dirs: List[String] = list.new()
     let mut ceiling_sels: List[String] = list.new()
@@ -90,12 +235,21 @@ fn dist_collect_portable(
                 if !list.contains(selectors, r.value) {
                     list.push(mut selectors, clone(r.value))
                 }
+                if !string.is_empty(r.value) && workspace_package(plan, r.value) {
+                    dist_add_entry_func(mut entry_funcs, r.value, "")
+                }
             },
             std.app.Tool | std.app.Create | std.app.RouteTool => {
                 if workspace_package(plan, r.selector) {
                     if !list.contains(selectors, r.selector) {
                         list.push(mut selectors, clone(r.selector))
                     }
+                    let func = if r.kind == std.app.Create {
+                        view r.value
+                    } else {
+                        ""
+                    }
+                    dist_add_entry_func(mut entry_funcs, r.selector, func)
                 } else if r.kind == std.app.Create
                     && !string.is_empty(r.selector)
                     && accepts_publication(plan.rows, r.peer) {
@@ -126,15 +280,16 @@ fn dist_collect_portable(
                     )?
                 }
             },
-            std.app.Entry
-                | std.app.Host
-                | std.app.Local
-                | std.app.Default
+            std.app.Entry | std.app.Host | std.app.Local | std.app.Job | std.app.LocalProgram => {
+                if !string.is_empty(r.package) && workspace_package(plan, r.package) {
+                    dist_add_entry_func(mut entry_funcs, r.package, r.value)
+                }
+            },
+            std.app.Default
                 | std.app.Publish
                 | std.app.Link
                 | std.app.Export
                 | std.app.Argument
-                | std.app.Job
                 | std.app.Placement
                 | std.app.Memory
                 | std.app.Retention
@@ -144,7 +299,6 @@ fn dist_collect_portable(
                 | std.app.Rooms
                 | std.app.ProgramInput
                 | std.app.ProgramExport
-                | std.app.LocalProgram
                 | std.app.Grants
                 | std.app.RootLimit
                 | std.app.Publication
@@ -444,6 +598,61 @@ fn dist_collect_portable(
                 fp,
                 Some(take raw),
             )?
+        }
+    }
+
+    if let DiskSource(ws_dir, ws_rel) = input && !map.is_empty(entry_funcs) {
+        let home = if ws_rel == "." {
+            ws_dir
+        } else {
+            host.open_dir(ws_dir, ws_rel) ?=> |_| "cannot open workspace \(ws_rel)"
+        }
+        let unlocked = if option.is_none(plan.lock) {
+            let ws = dep_edit_cli.ops_discover_at(home, map.new(), "", false)?
+            let lock_bytes = dep_edit_cli.production_lock(
+                home,
+                ws,
+                store_dir_opt,
+                Some("pack"),
+                None,
+            )?
+            let mut base: Bytes = list.new()
+            driver.record(mut base, "hirsel.hdata", root_raw)
+            driver.record(mut base, "hirsel.lock", lock_bytes)
+            for member in ws.members {
+                if member.manifest_rel != "hirsel.hdata" {
+                    let raw = match map.get(plan.packages, member.dir_rel) {
+                        Some(pm) => clone(pm.raw_manifest),
+                        None => pkg_resolve.dep_read_regular(
+                            home,
+                            map.new(),
+                            member.manifest_rel,
+                            APP_MAX_MANIFEST_BYTES,
+                        )?,
+                    }
+                    driver.record(mut base, member.manifest_rel, raw)
+                }
+            }
+            for (rhex, (_, lib_raw)) in libs_map {
+                driver.record(mut base, "@store/\(rhex)", lib_raw)
+            }
+            let mut known: Map[String, Bytes] = map.new()
+            for (fp, fe) in files_map {
+                if let DistFile(_, digest) = fe.kind {
+                    let dhex = app_review_core.hex_digest(digest)
+                    if let Some((_, raw)) = map.get(blobs_map, dhex) {
+                        map.insert(mut known, clone(fp), clone(raw))
+                    }
+                }
+            }
+            Some((take base, take known))
+        } else {
+            None
+        }
+        for sel in reached {
+            if let Some(funcs) = map.get(entry_funcs, sel) {
+                check_entry(home, sel, clone(funcs), clone(unlocked))?
+            }
         }
     }
 
@@ -1080,6 +1289,7 @@ fn app_signing_name(raw: Bytes) -> Result[String, String] {
 pub fn serve_pack(
     d: Dir,
     t: Dir,
+    launcher: prepared_run.Launcher,
     commands: List[table.Command],
     request: parse.Request,
     check_member: scoped fn(Dir, String) -> Result[(), String] waits,
@@ -1303,12 +1513,25 @@ pub fn serve_pack(
             "expected an App composition",
         ))
     }
+    let packages = compiler_flags_core.PackageSource(
+        store: clone(store_opt),
+        offline: offline,
+        libraries: None,
+    )
     let portable = match dist_collect_portable(
         ws_dir,
         DiskSource(ws_dir, clone(ws_rel)),
         plan,
         store_opt,
         check_member,
+        scoped fn(
+            home: Dir,
+            sel: String,
+            funcs: List[String],
+            unlocked: Option[(Bytes, Map[String, Bytes])],
+        ) -> Result[(), String] waits {
+            check_app_entries(home, t, launcher, sel, funcs, clone(packages), unlocked)
+        },
     ) {
         Ok(take p) => take p,
         Error(
@@ -1350,6 +1573,7 @@ pub fn serve_pack(
 fn op_pack_dir(
     d: Dir,
     t: Dir,
+    launcher: prepared_run.Launcher,
     req: app_review_core.PackDirRequest,
     check_member: scoped fn(Dir, String, Option[String]) -> Result[(), String] waits,
 ) -> app_review_core.WireReply waits {
@@ -1387,6 +1611,11 @@ fn op_pack_dir(
     let Some(take plan) = take plan_opt else {
         return app_review_core.err_simple(op, "APP-DISCOVERY", "expected an App composition")
     }
+    let packages = compiler_flags_core.PackageSource(
+        store: clone(req.store),
+        offline: true,
+        libraries: None,
+    )
     let portable = match dist_collect_portable(
         ws_dir,
         DiskSource(ws_dir, clone(ws_rel)),
@@ -1394,6 +1623,14 @@ fn op_pack_dir(
         req.store,
         scoped fn(dir: Dir, member: String) -> Result[(), String] waits {
             check_member(dir, member, req.store)
+        },
+        scoped fn(
+            home: Dir,
+            sel: String,
+            funcs: List[String],
+            unlocked: Option[(Bytes, Map[String, Bytes])],
+        ) -> Result[(), String] waits {
+            check_app_entries(home, t, launcher, sel, funcs, clone(packages), unlocked)
         },
     ) {
         Ok(take p) => take p,
