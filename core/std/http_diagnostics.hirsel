@@ -37,7 +37,58 @@ pkg fn refuse_upgrade(limit: u64, reports: Sender[Note]) -> bool noalloc {
     true
 }
 
-fn report_budget(err: Stderr, cfg: http.Config, reason: HandlerBudget) waits {
+type Line: plain {
+    data: Inline[u8, 192],
+    used: u64,
+}
+
+const CONTENT: u64 = 191
+
+fn push_bytes(mut line: Line, raw: Bytes) noalloc {
+    let end = order.min(list.len(raw), CONTENT - line.used)
+    for i in 0u64 .. end {
+        let c = raw[i]
+        line.data[line.used + i] = if c == b'\n' || c == b'\r' {
+            b' '
+        } else {
+            c
+        }
+    }
+    line.used += end
+}
+
+fn push_text(mut line: Line, text: String) noalloc {
+    push_bytes(mut line, string.as_bytes(text))
+}
+
+fn push_number(mut line: Line, n: u64) noalloc {
+    let mut digits: Inline[u8, 64] = [0; 64]
+    let start = int.radix_digits(n, 10, mut digits)
+    push_bytes(mut line, bytebuf.view_inline(digits, start, 64))
+}
+
+fn budget_fields(
+    mut line: Line,
+    knob: String,
+    limit: u64,
+    amount: Option[u64],
+    available: Option[u64],
+) noalloc {
+    push_text(mut line, " knob=")
+    push_text(mut line, knob)
+    push_text(mut line, " limit=")
+    push_number(mut line, limit)
+    if let Some(n) = amount {
+        push_text(mut line, " amount=")
+        push_number(mut line, n)
+    }
+    if let Some(n) = available {
+        push_text(mut line, " available=")
+        push_number(mut line, n)
+    }
+}
+
+fn budget_reason(mut line: Line, cfg: http.Config, reason: HandlerBudget) noalloc {
     let (
         name,
         limit,
@@ -57,69 +108,49 @@ fn report_budget(err: Stderr, cfg: http.Config, reason: HandlerBudget) waits {
         BodyBytes(l, n) => ("body_max", l, Some(n), None),
         ChunkFraming(l) => ("chunk_work", l, None, None),
     }
-    let mut word = string.with_capacity(112)
-    budget_fields(mut word, name, limit, requested, available)
-    string.push(mut word, "\n")
-    let _ = stderr.write(err, word)
+    budget_fields(mut line, name, limit, requested, available)
 }
 
-fn budget_fields(
-    mut word: String,
-    knob: String,
-    limit: u64,
-    amount: Option[u64],
-    available: Option[u64],
-) {
-    string.push(mut word, " knob=")
-    string.push(mut word, knob)
-    string.push(mut word, " limit=")
-    string.push(mut word, "\(limit)")
-    if let Some(n) = amount {
-        string.push(mut word, " amount=")
-        string.push(mut word, "\(n)")
+fn field_size(text: String, room: u64) -> u64 noalloc {
+    if string.byte_len(text) <= room {
+        return string.byte_len(text)
     }
-    if let Some(n) = available {
-        string.push(mut word, " available=")
-        string.push(mut word, "\(n)")
+    string.floor_boundary(text, room - 3) + 3
+}
+
+fn field(mut line: Line, text: String, size: u64) noalloc {
+    if size < string.byte_len(text) {
+        push_text(mut line, string.slice(text, 0, size - 3))
+        push_text(mut line, "...")
+    } else {
+        push_text(mut line, text)
     }
 }
 
-pkg fn diagnostics(err: Stderr, take cfg: Arc[http.Config], take inbox: Receiver[Note]) waits {
-    while let Ok(take report) = channel.receive(inbox) {
-        report_failure(err, cfg, take report)
-    }
+// Fit the route around the failure so even a long registered pattern keeps its cause.
+fn prepend_route(mut line: Line, route: router.RouteName) noalloc {
+    let room = CONTENT - line.used - 1
+    let method = field_size(route.method, room - order.min(4u64, string.byte_len(route.registered)))
+    let path = field_size(route.registered, room - method)
+    let suffix = line.used
+    inline.copy_within(mut line.data, 0, method + 1 + path, suffix)
+    line.used = 0
+    field(mut line, route.method, method)
+    push_text(mut line, " ")
+    field(mut line, route.registered, path)
+    line.used += suffix
 }
 
-fn report_failure(err: Stderr, cfg: http.Config, take report: Note) waits {
-    let (take route, steps, take why) = match take report {
-        Selected(take name, steps, take cause) => (take name, Some(steps), take cause),
-        Promoted(take name, take causes) => (take name, None, Trapped(take causes)),
-        ConnectionAdmission(cap) => {
-            let _ = stderr.write(
-                err, "HTTP connection admission requested=\(cap.requested) available=\(cap.available)\n",
-            )
-            return
-        },
-        AcceptExhausted => {
-            let _ = stderr.write(
-                err,
-                "HTTP accept exhausted: new connections wait for a file descriptor, kernel memory or the host.tcp.kernel_bytes allowance\n",
-            )
-            return
-        },
-        Admission(reason) => {
-            let _ = stderr.write(err, "HTTP admission")
-            report_budget(err, cfg, reason)
-            return
-        },
-    }
-    let _ = stderr.write(err, route.method)
-    let _ = stderr.write(err, " ")
-    let _ = stderr.write(err, route.registered)
-    let mut word = string.with_capacity(112)
+fn failure_suffix(
+    mut line: Line,
+    cfg: http.Config,
+    steps: Option[Option[u64]],
+    take why: FailureNote,
+) noalloc {
     match take why {
         Trapped(take causes) => {
             for cause in causes {
+                let before = line.used
                 let kind = match cause.kind {
                     Overflow => " Overflow@",
                     Bounds => " Bounds@",
@@ -131,81 +162,117 @@ fn report_failure(err: Stderr, cfg: http.Config, take report: Note) waits {
                     OutOfTime(_) => " OutOfTime@",
                     Stack => " Stack@",
                 }
-                string.truncate(mut word, 0)
-                string.push(mut word, kind)
-                string.push(mut word, "\(site_word(cause.site))")
+                push_text(mut line, kind)
+                push_number(mut line, site_word(cause.site))
                 if let OutOfTime(_) = cause.kind {
                     if let Some(Some(n)) = steps {
-                        budget_fields(mut word, "handler_steps", n, None, None)
+                        budget_fields(mut line, "handler_steps", n, None, None)
                     }
                 }
                 if let Capacity(cap) = cause.kind {
                     if steps != None {
                         budget_fields(
-                            mut word,
+                            mut line,
                             "handler_bytes",
                             cfg.handler_bytes,
                             Some(cap.requested),
                             Some(cap.available),
                         )
                     } else {
-                        string.push(mut word, " amount=")
-                        string.push(mut word, "\(cap.requested)")
-                        string.push(mut word, " available=")
-                        string.push(mut word, "\(cap.available)")
+                        push_text(mut line, " amount=")
+                        push_number(mut line, cap.requested)
+                        push_text(mut line, " available=")
+                        push_number(mut line, cap.available)
                     }
                 }
-                let _ = stderr.write(err, word)
+                // Leave 32 bytes for the route and omit only whole trailing causes.
+                if line.used > CONTENT - 32 - 4 {
+                    line.used = before
+                    push_text(mut line, " ...")
+                    break
+                }
             }
         },
-        Refused(reason) => {
-            report_budget(err, cfg, reason)
-            return
-        },
+        Refused(reason) => budget_reason(mut line, cfg, reason),
         StepsSpent(spent) => {
-            string.push(mut word, " OutOfTime@")
-            string.push(mut word, "\(site_word(spent.site))")
-            budget_fields(mut word, "handler_steps", spent.steps, None, None)
-            let _ = stderr.write(err, word)
+            push_text(mut line, " OutOfTime@")
+            push_number(mut line, site_word(spent.site))
+            budget_fields(mut line, "handler_steps", spent.steps, None, None)
         },
         StepAdmission(n) => {
-            string.push(mut word, " step admission ")
-            string.push(mut word, "\(n)")
-            let _ = stderr.write(err, word)
+            push_text(mut line, " step admission ")
+            push_number(mut line, n)
         },
         WorkerAdmission(c) => {
-            string.push(mut word, " worker admission ")
-            string.push(mut word, "\(c.requested)")
-            string.push(mut word, "/")
-            string.push(mut word, "\(c.available)")
-            let _ = stderr.write(err, word)
+            push_text(mut line, " worker admission ")
+            push_number(mut line, c.requested)
+            push_text(mut line, "/")
+            push_number(mut line, c.available)
         },
         Returned(e) => {
+            let kind = match e {
+                Allocation(_) => " Capacity ",
+                HeaderInvalid => " HeaderInvalid",
+                HeaderReserved => " HeaderReserved",
+                StatusInvalid => " StatusInvalid",
+                HeadTooLarge(_) => " HeadTooLarge",
+                DateInvalid => " DateInvalid",
+                Configuration => " Configuration",
+                InvalidUpgrade => " InvalidUpgrade",
+                InvalidStream => " InvalidStream",
+                InvalidRelay => " InvalidRelay",
+                StateLimit(..) => " StateLimit",
+                UpgradeLimit(..) => " UpgradeLimit",
+                ProducerLimit(..) => " ProducerLimit",
+            }
+            push_text(mut line, kind)
             if let Allocation(c) = e {
-                string.push(mut word, " Capacity ")
-                string.push(mut word, "\(c.requested)")
-                string.push(mut word, "/")
-                string.push(mut word, "\(c.available)")
-                let _ = stderr.write(err, word)
-            } else {
-                let kind = match e {
-                    Allocation(_) => " Capacity",
-                    HeaderInvalid => " HeaderInvalid",
-                    HeaderReserved => " HeaderReserved",
-                    StatusInvalid => " StatusInvalid",
-                    HeadTooLarge(_) => " HeadTooLarge",
-                    DateInvalid => " DateInvalid",
-                    Configuration => " Configuration",
-                    InvalidUpgrade => " InvalidUpgrade",
-                    InvalidStream => " InvalidStream",
-                    InvalidRelay => " InvalidRelay",
-                    StateLimit(..) => " StateLimit",
-                    UpgradeLimit(..) => " UpgradeLimit",
-                    ProducerLimit(..) => " ProducerLimit",
-                }
-                let _ = stderr.write(err, kind)
+                push_number(mut line, c.requested)
+                push_text(mut line, "/")
+                push_number(mut line, c.available)
             }
         },
     }
-    let _ = stderr.write(err, "\n")
+}
+
+fn format_line(cfg: http.Config, take report: Note) -> Line noalloc {
+    let mut line = Line(data: [0; 192], used: 0)
+    match take report {
+        Selected(take name, steps, take why) => {
+            failure_suffix(mut line, cfg, Some(steps), take why)
+            prepend_route(mut line, name)
+        },
+        Promoted(take name, take causes) => {
+            failure_suffix(mut line, cfg, None, Trapped(take causes))
+            prepend_route(mut line, name)
+        },
+        ConnectionAdmission(cap) => {
+            push_text(mut line, "HTTP connection admission requested=")
+            push_number(mut line, cap.requested)
+            push_text(mut line, " available=")
+            push_number(mut line, cap.available)
+        },
+        AcceptExhausted => push_text(
+            mut line,
+            "HTTP accept exhausted: new connections wait for a file descriptor, kernel memory or the host.tcp.kernel_bytes allowance",
+        ),
+        Admission(reason) => {
+            push_text(mut line, "HTTP admission")
+            budget_reason(mut line, cfg, reason)
+        },
+    }
+    line.data[line.used] = b'\n'
+    line.used += 1
+    line
+}
+
+fn write_line(err: Stderr, raw: Bytes) waits {
+    let _ = stderr.write(err, option.unwrap(string.view_utf8(raw)))
+}
+
+pkg fn diagnostics(err: Stderr, take cfg: Arc[http.Config], take inbox: Receiver[Note]) waits {
+    while let Ok(take report) = channel.receive(inbox) {
+        let line = format_line(cfg, take report)
+        write_line(err, bytebuf.view_inline(line.data, 0, line.used))
+    }
 }

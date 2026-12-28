@@ -1,0 +1,138 @@
+fn diagnostic_write(mut port: Served[StreamOp], take call: Call[StreamOp]) -> String waits {
+    let Write(len: n) = provide.stream_op(call)
+    assert(n > 1 && n <= 192)
+    let mut data: Bytes = list.with_capacity(n)
+    provide.payload(call, 0, mut data)
+    result.unwrap(provide.reply(mut port, take call, provide.stream_reply(Done)))
+    assert(list.len(data) == n && std.list.find_byte(data, 0, n, b'\n') == Some(n - 1))
+    result.unwrap(string.from_utf8(take data))
+}
+
+fn failing_request(n: Net, c: Clock, addr: Addr, path: String) waits {
+    let head = "GET \(path) HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n"
+    assert(exchange(n, c, addr, string.as_bytes(head), b"") == string.as_bytes(EMPTY_500))
+}
+
+@test
+fn http_diagnostics_two_reporters(tasks: Tasks) waits {
+    assert(coalesced_wire_with_draws(
+        tasks,
+        1024,
+        fn(n: Net, c: Clock, group: Tasks) -> bool waits {
+            let (err, take port) = provide.stderr(bytes 4096, None)
+            let mut sink = take port
+            let (
+                _a,
+                a,
+            ) = listen_requests(n, c, group, err, request_config(), verdict_routes(true), ())
+            let (
+                _b,
+                b,
+            ) = listen_requests(n, c, group, err, request_config(), verdict_routes(false), ())
+            for _ in 0u64 .. 8 {
+                failing_request(n, c, a, "/error")
+                let first = option.unwrap(provide.next(mut sink))
+                // Hold one logger inside stderr.write until the other write is pending too.
+                failing_request(n, c, b, "/trap")
+                let second = option.unwrap(provide.next(mut sink))
+                assert(diagnostic_matches(
+                    diagnostic_write(mut sink, take second),
+                    "GET /trap Fail@#\n",
+                ))
+                assert(diagnostic_write(mut sink, take first) == "GET /error StatusInvalid\n")
+            }
+            option.is_none(provide.next(mut sink))
+        },
+    ))
+}
+
+resource type DiagnosticCleanup {
+    divisor: u64,
+} drop(d) {
+    let _ = 1u64 / d.divisor
+}
+
+fn diagnostic_failure(
+    req: std.http.Request,
+    _scratch: Region,
+    mut _out: std.http.Responder,
+    _state: (),
+) -> Result[std.http.Outcome, std.http.HandlerError] {
+    let path = std.http.path(req)
+    if path == b"/chain" || path == b"/overflow" {
+        let count = if path == b"/chain" {
+            2u64
+        } else {
+            24u64
+        }
+        let mut guards: List[DiagnosticCleanup] = list.with_capacity(count)
+        for _ in 0u64 .. count {
+            list.push(mut guards, result.unwrap(DiagnosticCleanup(divisor: 0)))
+        }
+        fail("handler")
+    }
+    Error(StatusInvalid)
+}
+
+@test
+fn http_diagnostics_logger_256_bytes(tasks: Tasks) waits {
+    assert(coalesced_wire_with_draws(
+        tasks,
+        1024,
+        fn(n: Net, c: Clock, group: Tasks) -> bool waits {
+            let (err, take port) = provide.stderr(bytes 4096, None)
+            let mut sink = take port
+            let mut pattern = string.from("/")
+            std.string.push_repeat(mut pattern, "😀", 80)
+            let mut encoded = string.from("/")
+            std.string.push_repeat(mut encoded, "%F0%9F%98%80", 80)
+            let mut expected = string.from("GET /")
+            std.string.push_repeat(mut expected, "😀", 42)
+            string.push(mut expected, "... StatusInvalid\n")
+            let mut routes: std.router.Builder[()] = std.router.builder()
+            for path in ["/normal", "/chain", "/overflow", take pattern] {
+                result
+                    .unwrap(std.router.add(
+                    mut routes,
+                    "GET",
+                    path,
+                    std.router.raw(diagnostic_failure),
+                ))
+            }
+            // serve_requests spawns the production diagnostics task with bytes 256.
+            let (
+                _server,
+                addr,
+            ) = listen_requests(n, c, group, err, request_config(), take routes, ())
+            let mut previous = string.new()
+            for _ in 0u64 .. 2 {
+                failing_request(n, c, addr, encoded)
+                let long = option.unwrap(provide.next(mut sink))
+                assert(diagnostic_write(mut sink, take long) == expected)
+                failing_request(n, c, addr, "/chain")
+                let chain = option.unwrap(provide.next(mut sink))
+                assert(diagnostic_matches(
+                    diagnostic_write(mut sink, take chain),
+                    "GET /chain Fail@# Division@# Division@#\n",
+                ))
+                failing_request(n, c, addr, "/overflow")
+                let call = option.unwrap(provide.next(mut sink))
+                let many = diagnostic_write(mut sink, take call)
+                let kept = option.unwrap(string.strip_suffix(many, " ...\n"))
+                let mut fields = string.from("GET /overflow Fail@#")
+                let mut count = 0u64
+                while count < 24 && !diagnostic_matches(kept, fields) {
+                    string.push(mut fields, " Division@#")
+                    count += 1
+                }
+                assert(count >= 2 && count < 24)
+                assert(previous == "" || previous == many)
+                previous = take many
+                failing_request(n, c, addr, "/normal")
+                let last = option.unwrap(provide.next(mut sink))
+                assert(diagnostic_write(mut sink, take last) == "GET /normal StatusInvalid\n")
+            }
+            option.is_none(provide.next(mut sink))
+        },
+    ))
+}
