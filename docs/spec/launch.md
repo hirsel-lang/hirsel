@@ -1638,6 +1638,15 @@ HUP, INT, QUIT and TERM stop the host. When it stops cleanly, dev exits 0. With 
 program the signals go to that program, and dev stops the host and exits with its status when it
 ends.
 
+On Linux, `HIRSEL_DEV_LOG=1 hirsel dev` renders structured events from a foreground
+program with a `Telemetry` grant. The launcher writes readable lines to its diagnostic
+stream, or a dev event with `state` set to `telemetry` and a `line` in JSON mode. It leaves
+the program's streams alone. Without the opt-in there is no dev sink, file or reader task.
+
+The launcher reads the [foreground ring](#the-telemetry-unit) in its existing session
+loop, reports gaps as `telemetry lost=N`, and drains and removes the file at exit.
+It keeps a separate name table for up to 4096 unit indices in that run.
+
 Dev holds the App's state directory through that host, which locks it while it runs. A
 second session and the App's [`hirsel secret`](app.md) verbs refuse a locked App. Dev reads its
 sealed values from its vault before it starts the host and passes them through a pipe, never
@@ -5429,7 +5438,7 @@ secret-bearing program never shares a process with other owners' code
 no Place scheduler turn. A host that leaves the endpoint unassigned starts no Unit and
 makes no sink, and every sink operation there is one load and a return.
 
-For a foreground Linux run with `Telemetry`, `hirsel dev` passes
+For an opted-in foreground Linux run with `Telemetry`, `hirsel dev` passes
 `HIRSEL_DEV_TELEMETRY=PPID:ABS_PATH` for a zeroed file of 4,096 slots of 272 bytes.
 Before guest entry the runtime verifies the parent PID and opens the absolute path without
 following symlinks. It requires a regular file owned by the current user, mode 0600 and
@@ -5550,6 +5559,18 @@ its one batch, whatever a region holds. Beside its other cells the Unit exports
 and for each region `hirsel.telemetry.no_sink`, its operations that had no sink, and
 `hirsel.telemetry.discarded`, its backlogs discarded. Every point read from a region
 carries the attribute `process`, the region's transfer.
+
+Each drained chunk keeps its `(slot, sink)` identity. The Unit learns registered names
+from bounded `std.telemetry.publish_names` startup records on that same write-only ring,
+and resolves event bodies, span names, metric names, scope labels and positional label
+fields only against their own source. A source holds at most 256 names of 64 UTF-8 bytes
+each. Replacing a region clears the replaced source's names. A dropped or unregistered
+name remains `name.N`; the reader never borrows a name from a neighbouring process.
+Structured events retain four outer-to-inner scope labels, with duplicate keys updated in
+place and deterministic overflow included in the dropped count. The dev renderer and
+the OTLP exporter read the same event shape; readable output shows label values in
+brackets and the registered event name. Counter blocks carry their first cell and width.
+A published block supplies the metric name and the ordinal in its `class` attribute.
 
 **Restart.** The launcher watches the Unit's pidfd and starts it again as it does the
 ingress. Regions, with their rings and cumulative cells, stay as they are across the

@@ -1,27 +1,32 @@
-const EVENT: u64 = 1
-
-const SPAN: u64 = 2
-
 const LOSS: u64 = 3
 
 const START_LOST: u64 = 1
 
-const FAILED_NAME: u64 = 2147483648
-
 const SPAN_HEAD: u64 = 34
-
-const EVENT_HEAD: u64 = 28
 
 const PROCESS: u64 = 18446744073709551615
 
 pub type Batch {
     raw: Bytes,
     w: otlp.Writer,
-    drain_at: (u64, u64)
+    drain_at: (u64, u64),
+    ranges: List[SourceRange]
 }
 
 pub fn batch(size: u64) -> Batch {
-    Batch(raw: list.with_capacity(size / 4), w: otlp.writer(size - size / 4), drain_at: (0, 0))
+    Batch(
+        raw: list.with_capacity(size / 4),
+        w: otlp.writer(size - size / 4),
+        drain_at: (0, 0),
+        ranges: list.new(),
+    )
+}
+
+pub type SourceRange {
+    from: u64,
+    to: u64,
+    slot: u64,
+    sink: u64
 }
 
 pub type Clocks {
@@ -36,6 +41,7 @@ pub fn unix_ns(c: Clocks, stamp: u64) -> u64 {
 pub type SinkStats {
     ordinary: u64,
     failed: u64,
+    names: telemetry_records.Names,
     high: u64
 }
 
@@ -54,16 +60,41 @@ pub fn own() -> Own {
     Own(regions: list.new(), rejected: 0, failed: 0)
 }
 
+// A drain contributes one contiguous range. A batch can cross many sources,
+// even when split across multiple OTLP requests.
+fn source_at(ranges: List[SourceRange], at: u64) -> (u64, u64) {
+    let mut lo = 0u64
+    let mut hi = list.len(ranges)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let r = ranges[mid]
+        if at < r.from {
+            hi = mid
+        } else if at >= r.to {
+            lo = mid + 1
+        } else {
+            return (r.slot, r.sink)
+        }
+    }
+    fail("telemetry: record outside its drain range")
+}
+
 pub fn new_region(transfer: u64, width: u64) -> Region {
     let mut sinks: List[SinkStats] = list.with_capacity(width)
     for _ in 0 .. width {
-        list.push(mut sinks, SinkStats(ordinary: 0, failed: 0, high: 0))
+        list.push(
+            mut sinks,
+            SinkStats(ordinary: 0, failed: 0, names: telemetry_records.names(), high: 0),
+        )
     }
     Region(transfer, sinks: take sinks)
 }
 
 fn track(s: TelemetrySource, mut o: Own) {
     let slots = telemetry.cell(s, PROCESS, PROCESS, 0)
+    if slots < list.len(o.regions) {
+        list.truncate(mut o.regions, slots)
+    }
     for r in 0 .. slots {
         let transfer = telemetry.cell(s, r, PROCESS, 0)
         if r >= list.len(o.regions) {
@@ -74,56 +105,10 @@ fn track(s: TelemetrySource, mut o: Own) {
     }
 }
 
-pub type Rec {
-    kind: u64,
-    flags: u64,
-    len: u64,
-    name: u64,
-    stamp: u64,
-    body: u64,
-    next: u64
-}
-
-pub fn record(raw: Bytes, at: u64) -> Option[Rec] {
-    let limit = list.len(raw)
-    if limit - at < 16 {
-        return None
-    }
-    let head: u64 = list.word_le(raw, at)
-    let stamp: u64 = list.word_le(raw, at + 8)
-    let len = (head >> 16) & 65535
-    let after = at + 16 + (len + 7) / 8 * 8
-    if after > limit {
-        return None
-    }
-    Some(Rec(
-        kind: head & 255,
-        flags: (head >> 8) & 255,
-        len,
-        name: head >> 32,
-        stamp,
-        body: at + 16,
-        next: after,
-    ))
-}
-
-fn be(raw: Bytes, at: u64) -> u64 {
-    let mut x = 0u64
-    for i in 0u64 .. 8 {
-        let b: u64 = int.widen(raw[at + i])
-        x = (x << 8) | b
-    }
-    x
-}
-
-pub fn name_text(name: u64) -> String {
-    let mut s = string.from("name.")
-    string.push(mut s, "\(name & (FAILED_NAME - 1))")
-    s
-}
-
-fn kept(r: Rec, trace_hi: u64, trace_lo: u64, flags: u8) -> bool {
-    r.name & FAILED_NAME != 0 || (trace_hi == 0 && trace_lo == 0) || flags & 1 != 0
+fn kept(r: telemetry_records.Rec, trace_hi: u64, trace_lo: u64, flags: u8) -> bool {
+    r.name & telemetry_records.FAILED_NAME != 0
+        || (trace_hi == 0 && trace_lo == 0)
+        || flags & 1 != 0
 }
 
 pub type Cut {
@@ -132,25 +117,33 @@ pub type Cut {
     lost: u64
 }
 
-pub fn traces(mut w: otlp.Writer, raw: Bytes, from: u64, c: Clocks, service: String) -> Cut {
+pub fn traces(
+    mut w: otlp.Writer,
+    raw: Bytes,
+    from: u64,
+    c: Clocks,
+    service: String,
+    o: Own,
+    ranges: List[SourceRange],
+) -> Cut {
     let frame = otlp.begin(mut w, service)
     let mut cut = Cut(next: from, items: 0, lost: 0)
     while cut.next < list.len(raw) {
-        let Some(r) = record(raw, cut.next) else {
+        let Some(r) = telemetry_records.record(raw, cut.next) else {
             cut.next = list.len(raw)
             break
         }
-        if r.kind == SPAN && r.len >= 16 + SPAN_HEAD {
+        if r.kind == telemetry_records.SPAN && r.len >= 16 + SPAN_HEAD {
             let h = r.body + 16
-            let hi = be(raw, h)
-            let lo = be(raw, h + 8)
+            let hi = telemetry_records.be(raw, h)
+            let lo = telemetry_records.be(raw, h + 8)
             if kept(r, hi, lo, raw[h + 24]) {
                 let start: u64 = list.word_le(raw, r.body)
                 let s = otlp.Span(
                     trace_hi: hi,
                     trace_lo: lo,
-                    id: be(raw, h + 16),
-                    parent: be(raw, h + 25),
+                    id: telemetry_records.be(raw, h + 16),
+                    parent: telemetry_records.be(raw, h + 25),
                     kind: int.widen(raw[h + 33]),
                     start_ns: unix_ns(
                         c,
@@ -161,10 +154,18 @@ pub fn traces(mut w: otlp.Writer, raw: Bytes, from: u64, c: Clocks, service: Str
                         },
                     ),
                     end_ns: unix_ns(c, r.stamp),
-                    failed: r.name & FAILED_NAME != 0,
+                    failed: r.name & telemetry_records.FAILED_NAME != 0,
                 )
                 let at = otlp.position(w)
-                otlp.span(mut w, s, name_text(r.name), raw, h + SPAN_HEAD, r.body + r.len)
+                let (slot, sink) = source_at(ranges, cut.next)
+                otlp.span(
+                    mut w,
+                    s,
+                    telemetry_records.resolve(o.regions[slot].sinks[sink].names, r.name),
+                    raw,
+                    h + SPAN_HEAD,
+                    r.body + r.len,
+                )
                 if w.full {
                     otlp.undo(mut w, at)
                     if cut.items > 0 {
@@ -182,78 +183,48 @@ pub fn traces(mut w: otlp.Writer, raw: Bytes, from: u64, c: Clocks, service: Str
     cut
 }
 
-fn field_key(i: u64) -> String {
-    let mut s = string.new()
-    string.push(mut s, "\(i)")
-    s
-}
-
-fn fields(mut w: otlp.Writer, raw: Bytes, from: u64, end_at: u64, count: u64) {
-    let mut p = from
-    for i in 0 .. count {
-        if p >= end_at {
-            return
-        }
-        let tag = raw[p]
-        p += 1
-        let size: u64 = if tag == 0 {
-            1
-        } else if tag <= 3 {
-            8
-        } else if tag == 4 {
-            4
-        } else if tag <= 6 && p < end_at {
-            let n: u64 = int.widen(raw[p])
-            1 + n
-        } else {
-            return
-        }
-        if size > end_at - p {
-            return
-        }
-        if tag == 0 {
-            otlp.attr_bool(mut w, 6, field_key(i), raw[p] != 0)
-        } else if tag == 1 || tag == 2 {
-            otlp.attr_int(mut w, 6, field_key(i), list.word_le(raw, p))
-        } else if tag == 3 {
-            otlp.attr_double(mut w, 6, field_key(i), list.word_le(raw, p))
-        } else if tag == 4 {
-            let id: u32 = list.word_le(raw, p)
-            let label = name_text(int.widen(id))
-            let b = string.as_bytes(label)
-            otlp.attr_text(mut w, 6, field_key(i), b, 0, list.len(b))
-        } else {
-            otlp.attr_text(mut w, 6, field_key(i), raw, p + 1, p + size)
-        }
-        p += size
-    }
-}
-
-pub fn logs(mut w: otlp.Writer, raw: Bytes, from: u64, c: Clocks, service: String) -> Cut {
+pub fn logs(
+    mut w: otlp.Writer,
+    raw: Bytes,
+    from: u64,
+    c: Clocks,
+    service: String,
+    o: Own,
+    ranges: List[SourceRange],
+) -> Cut {
     let frame = otlp.begin(mut w, service)
     let mut cut = Cut(next: from, items: 0, lost: 0)
     while cut.next < list.len(raw) {
-        let Some(r) = record(raw, cut.next) else {
+        let Some(r) = telemetry_records.record(raw, cut.next) else {
             cut.next = list.len(raw)
             break
         }
-        if r.kind == EVENT && r.len >= EVENT_HEAD {
-            let b = r.body
-            let hi = be(raw, b + 3)
-            let lo = be(raw, b + 11)
-            if kept(r, hi, lo, raw[b + 27]) {
-                let level: u64 = int.widen(raw[b])
+        if r.kind == telemetry_records.EVENT {
+            let (slot, sink) = source_at(ranges, cut.next)
+            let Some(
+                event,
+            ) = telemetry_records.decode_event(raw, r, o.regions[slot].sinks[sink].names) else {
+                cut.next = r.next
+                continue
+            }
+            if kept(r, event.trace_hi, event.trace_lo, event.flags) {
+                let level: u64 = int.widen(event.level)
                 let l = otlp.Log(
                     time_ns: unix_ns(c, r.stamp),
-                    severity: 5 + 4 * (level & 3),
-                    trace_hi: hi,
-                    trace_lo: lo,
-                    span: be(raw, b + 19),
-                    dropped: int.widen(raw[b + 2]),
+                    severity: if level == 4 {
+                        9
+                    } else {
+                        5 + 4 * level
+                    },
+                    trace_hi: event.trace_hi,
+                    trace_lo: event.trace_lo,
+                    span: event.span,
+                    flags: event.flags,
+                    dropped: event.dropped,
                 )
                 let at = otlp.position(w)
-                let m = otlp.log(mut w, l, name_text(r.name))
-                fields(mut w, raw, b + EVENT_HEAD, b + r.len, int.widen(raw[b + 1]))
+                let m = otlp.log(mut w, l, event.name)
+                decoded_attributes(mut w, event)
                 otlp.close(mut w, m)
                 if w.full {
                     otlp.undo(mut w, at)
@@ -272,15 +243,18 @@ pub fn logs(mut w: otlp.Writer, raw: Bytes, from: u64, c: Clocks, service: Strin
     cut
 }
 
-fn losses(mut o: Own, raw: Bytes, from: u64, slot: u64, sink: u64) {
+fn ingest(mut o: Own, mut raw: Bytes, from: u64, slot: u64, sink: u64) {
     if slot >= list.len(o.regions) || sink >= list.len(o.regions[slot].sinks) {
         return
     }
     let mut at = from
     while at < list.len(raw) {
-        let Some(r) = record(raw, at) else {
+        let Some(r) = telemetry_records.record(raw, at) else {
+            // A partial record cannot borrow its suffix from the next source.
+            list.truncate(mut raw, at)
             return
         }
+        telemetry_records.register(mut o.regions[slot].sinks[sink].names, raw, r)
         if r.kind == LOSS && r.len >= 16 {
             let ordinary: u64 = list.word_le(raw, r.body)
             let failed: u64 = list.word_le(raw, r.body + 8)
@@ -427,9 +401,14 @@ pub fn metrics(
                     if i < OWN_CELLS + counters {
                         let value = read(slot, sink, 8 + i - OWN_CELLS)
                         if value != 0 {
-                            let mut name = string.from("cell.")
-                            string.push(mut name, "\(i - OWN_CELLS)")
-                            otlp.number(mut w, name, p, value, "", false)
+                            let (
+                                name,
+                                class,
+                            ) = telemetry_records.counter(
+                                o.regions[slot].sinks[sink].names,
+                                i - OWN_CELLS,
+                            )
+                            otlp.number(mut w, name, p, value, class, false)
                         }
                     } else {
                         let h = i - OWN_CELLS - counters
@@ -444,7 +423,12 @@ pub fn metrics(
                             }
                         }
                         if count != 0 {
-                            otlp.histogram(mut w, name_text(h), p, cells)
+                            otlp.histogram(
+                                mut w,
+                                telemetry_records.resolve(o.regions[slot].sinks[sink].names, h),
+                                p,
+                                cells,
+                            )
                         }
                     }
                 },
@@ -602,6 +586,7 @@ fn deliver(mut l: Link, c: Clock, mut b: Batch, mut o: Own, path: String, items:
 // so even a batch with room for one chunk cannot starve the next sink.
 pub fn fill(mut b: Batch, mut o: Own, drain: scoped fn(u64, u64, mut Inline[u8, 4096]) -> u64) {
     list.clear(mut b.raw)
+    list.clear(mut b.ranges)
     let slots = list.len(o.regions)
     let mut sinks = 0u64
     for r in 0 .. slots {
@@ -609,8 +594,15 @@ pub fn fill(mut b: Batch, mut o: Own, drain: scoped fn(u64, u64, mut Inline[u8, 
     }
     let mut remaining = sinks
     while remaining > 0 && list.capacity(b.raw) - list.len(b.raw) >= 4096 {
-        let (slot, sink) = b.drain_at
+        // A transfer can replace the source at the saved cursor with a narrower region.
+        let (saved, previous) = b.drain_at
+        let slot = saved % slots
         let width = list.len(o.regions[slot].sinks)
+        let sink = if previous < width {
+            previous
+        } else {
+            0
+        }
         if o.regions[slot].transfer == 0 || width == 0 {
             b.drain_at = ((slot + 1) % slots, 0)
             let skipped = width - sink
@@ -629,7 +621,13 @@ pub fn fill(mut b: Batch, mut o: Own, drain: scoped fn(u64, u64, mut Inline[u8, 
         } else {
             let at = list.len(b.raw)
             let _ = bytebuf.append_inline(mut b.raw, chunk, 0, n)
-            losses(mut o, b.raw, at, slot, sink)
+            ingest(mut o, mut b.raw, at, slot, sink)
+            let end = list.len(b.raw)
+            if at == end {
+                remaining -= 1
+                continue
+            }
+            list.push(mut b.ranges, SourceRange(from: at, to: end, slot, sink))
             remaining = sinks
         }
     }
@@ -716,7 +714,7 @@ fn run(
         )
         let mut at = 0u64
         while at < list.len(b.raw) {
-            let cut = traces(mut b.w, b.raw, at, clocks, service)
+            let cut = traces(mut b.w, b.raw, at, clocks, service, o, b.ranges)
             o.failed = int.saturating_add(o.failed, cut.lost)
             if cut.items > 0 {
                 deliver(mut l, c, mut b, mut o, "/v1/traces", cut.items)
@@ -725,7 +723,7 @@ fn run(
         }
         at = 0
         while at < list.len(b.raw) {
-            let cut = logs(mut b.w, b.raw, at, clocks, service)
+            let cut = logs(mut b.w, b.raw, at, clocks, service, o, b.ranges)
             o.failed = int.saturating_add(o.failed, cut.lost)
             if cut.items > 0 {
                 deliver(mut l, c, mut b, mut o, "/v1/logs", cut.items)

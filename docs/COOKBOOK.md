@@ -673,6 +673,36 @@ A Runner call's reply is bounded by its entry's `reply_max`, 8,192 B by default.
 
 Each served `transact` call is a `wire.call` span with a `store.txn` child per attempt (RUNNER-SPEC §Telemetry). To add a field to the attempt, start the Place's names from `let mut names = runner.runner_names()`, so they are numbered after the Runner's, register `let items = std.telemetry.name(mut names, "cart.items")` and, in the body, `if let Some(s) = runner.scope(tx) { std.telemetry.annotate(s, items, Uint(n)) }`. The record holds `n`, never the argument or reply bytes, and a rerun attempt writes its own.
 
+### Structured telemetry
+
+Use static names at startup, publish them through the write-only sink, and derive
+small immutable scopes as work becomes more specific. On Linux, run a foreground
+App with `HIRSEL_DEV_LOG=1 hirsel dev` to see these records. Leave the variable unset
+to run silently.
+
+```hirsel
+fn report_connection(t: Telemetry) {
+    let mut names = telemetry.names()
+    let component = telemetry.name(mut names, "component")
+    let api = telemetry.name(mut names, "api")
+    let subsystem = telemetry.name(mut names, "subsystem")
+    let db = telemetry.name(mut names, "db")
+    let connected = telemetry.name(mut names, "connected")
+    let root = telemetry.scope(t, None)
+    telemetry.publish_names(root, names)
+    let service = telemetry.with_label(root, component, api)
+    let database = telemetry.with_label(service, subsystem, db)
+    telemetry.info(database, connected)
+}
+```
+
+The readable dev line is `[api] [db] connected`. OTLP gets `component=api` and
+`subsystem=db` as named attributes. The outer `service` scope is unchanged. Four distinct
+labels fit. Another key is counted as dropped, while a repeated key replaces its value
+without changing order. Positional fields retain their source indices, and text enters an
+event only through `telemetry.disclose`. Every write is `noalloc` and reveals nothing
+about whether the host attached a sink.
+
 ## 5. Task fan-out over channels and isolated units
 
 Use `task.map` to collect every answer in input order. For workers returning

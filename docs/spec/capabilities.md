@@ -754,6 +754,18 @@ bytes read in network order as one word, and zero names no span. `open` stamps a
 start and `close` appends one record for it; the times are the sink's and never program
 values.
 
+`std.telemetry` adds bounded structured events over that sink. `with_label` derives a
+scope value with up to four inline key/value labels. Labels keep outer-to-inner order, and
+a duplicate key overwrites in place. Distinct labels after the fourth are dropped and
+counted. `event`, `debug`, `info`, `warn` and `error` keep positional fields in order,
+truncate text only at a UTF-8 boundary, and report scope plus field overflow in the record.
+`error` uses the same failed-name bit as an Error event. `publish_names` emits bounded
+startup records for up to 256 static names (1 to 64 UTF-8 bytes each) and 256 counter
+blocks, using the [event and startup layouts](../../core/std/api/telemetry.md#startup-records).
+The Telemetry Unit keeps that dictionary
+per `(slot, sink)`, so a missing publication or a dropped registration resolves as
+`name.N` and never borrows a name from another source.
+
 **Cells.** `add` adds `n`, wrapping, to the counter `cell` names, and an update is never
 dropped. The program numbers its cells itself. A `Counter[D]` names a block of cells keyed
 by `D`: `telemetry.dims(c)` is the number of cells it holds, the variant count of `D`, or 1

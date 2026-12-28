@@ -35,7 +35,15 @@ pub type ContextError: key = ZeroTrace | ZeroSpan
 /// The sink capability and the context its records carry. `at` is None outside any trace.
 pub opaque type Scope {
     t: Telemetry,
-    at: Option[Context]
+    at: Option[Context],
+    labels: Labels
+}
+
+type Labels {
+    keys: Inline[u32, 4],
+    values: Inline[u32, 4],
+    count: u8,
+    dropped: u8
 }
 
 /// Run-time text a program chose to put in telemetry. Only `disclose` makes one.
@@ -71,8 +79,24 @@ const EVENT_BYTES: u64 = 240
 
 const SHORT_BYTES: u64 = 64
 
-/// Level, fields kept, fields dropped, then the 25 context bytes.
-const EVENT_HEAD: u64 = 28
+/// Four bounded scope labels are carried as key/value Name ids.
+const LABEL_CAP: u64 = 4
+
+/// Level, fields kept, fields dropped, context, then the label count.
+const EVENT_HEAD: u64 = 29
+
+const LABEL_BYTES: u64 = 8
+
+/// Reserved startup records publish the registered names for one source.
+const NAMES_RECORD: u32 = 2147483647
+
+const NAMES_MARKER: u8 = 255
+
+const NAMES_VERSION: u8 = 1
+
+const MAX_NAMES: u64 = 256
+
+const MAX_NAME_BYTES: u64 = 64
 
 /// The context with these ids, each word in network order, and these flags.
 /// Fails: Error(ZeroTrace) when both trace words are 0, else Error(ZeroSpan) when span is 0.
@@ -137,7 +161,11 @@ pub fn failed(n: telemetry.Name) -> telemetry.Name noalloc {
 
 /// A scope writing to t's sink with context at. Alloc: nothing.
 pub fn scope(t: Telemetry, at: Option[Context]) -> Scope noalloc {
-    Scope(t, at)
+    Scope(t, at, labels: empty_labels())
+}
+
+fn empty_labels() -> Labels noalloc {
+    Labels(keys: [0; 4], values: [0; 4], count: 0, dropped: 0)
 }
 
 /// The scope's sink capability. Alloc: nothing.
@@ -148,6 +176,34 @@ pub fn sink(s: Scope) -> Telemetry noalloc {
 /// The scope's context. Alloc: nothing.
 pub fn current(s: Scope) -> Option[Context] noalloc {
     s.at
+}
+
+/// Derives an immutable scope with one bounded label. Existing labels retain their
+/// outer-to-inner order. A duplicate key overwrites its value in place. A new key
+/// past four labels is dropped deterministically and contributes to the record's
+/// saturating dropped count. Alloc: nothing.
+pub fn with_label(s: Scope, key: telemetry.Name, value: telemetry.Name) -> Scope noalloc {
+    Scope(t: s.t, at: s.at, labels: added(s.labels, key, value))
+}
+
+fn added(labels: Labels, key: telemetry.Name, value: telemetry.Name) -> Labels noalloc {
+    let mut next = labels
+    let n: u64 = int.widen(labels.count)
+    let id = key.id & 0x7fffffff
+    for i in 0 .. n {
+        if labels.keys[i] == id {
+            next.values[i] = value.id & 0x7fffffff
+            return next
+        }
+    }
+    if n == LABEL_CAP {
+        next.dropped = int.saturating_add(next.dropped, 1)
+    } else {
+        next.keys[n] = id
+        next.values[n] = value.id & 0x7fffffff
+        next.count += 1
+    }
+    next
 }
 
 /// Marks run-time text as meant for telemetry. Every such text enters through this call.
@@ -161,17 +217,36 @@ pub fn names() -> Names noalloc {
     Names(texts: list.new(), blocks: list.new(), cells: 0)
 }
 
+// A static String has zero capacity. A borrowed or copied piece of run-time
+// text cannot be published as a name in place of a disclosed field.
+fn startup_name(s: String) -> bool noalloc {
+    let raw = string.as_bytes(s)
+    if list.capacity(raw) != 0 || list.len(raw) == 0 || list.len(raw) > MAX_NAME_BYTES {
+        return false
+    }
+    for b in raw {
+        if b < 32 || b == 127 {
+            return false
+        }
+    }
+    true
+}
+
 /// The name for s: the id s already has in r, else the next id. For registration only:
-/// Cost: O(names). Fails: Fail past 2^31 names. Alloc: a copy of a new s, GROWTH of r.
+/// Cost: O(names). Fails: Fail unless s is static, 1..64 bytes and the registry has room.
+/// Alloc: a copy of a new s, GROWTH of r.
 pub fn name(mut r: Names, s: String) -> telemetry.Name {
+    if !startup_name(s) {
+        fail("telemetry.name: expected a static name of 1 to 64 bytes without controls")
+    }
     let n = list.len(r.texts)
     for i in 0 .. n {
         if r.texts[i] == s {
             return telemetry.Name(id: int.narrow(i))
         }
     }
-    if n >= 0x80000000 {
-        fail("telemetry.name: a registry holds at most 2^31 names")
+    if n >= MAX_NAMES {
+        fail("telemetry.name: a registry holds at most 256 names")
     }
     list.push(mut r.texts, string.from(s))
     telemetry.Name(id: int.narrow(n))
@@ -181,6 +256,9 @@ pub fn name(mut r: Names, s: String) -> telemetry.Name {
 /// A D with no variants has one cell. Each call reserves a new block.
 /// Fails: as `name`; Overflow past 2^32 cells. Alloc: as `name`, GROWTH of r.
 pub fn counter[D: key](mut r: Names, s: String) -> telemetry.Counter[D] {
+    if list.len(r.blocks) >= MAX_NAMES {
+        fail("telemetry.counter: a registry holds at most 256 counter blocks")
+    }
     let id = name(mut r, s)
     let first = telemetry.Cell(index: r.cells)
     let c: telemetry.Counter[D] = telemetry.Counter(name: id, first)
@@ -203,6 +281,40 @@ pub fn blocks(r: Names) -> View[List[Block]] in r noalloc {
 /// The number of cells given out. Alloc: nothing.
 pub fn cells(r: Names) -> u32 noalloc {
     r.cells
+}
+
+/// Publishes every registered name as a bounded startup record on the scope's
+/// write-only sink. Readers key these records by their `(slot, sink)` source.
+/// A missing or dropped publication leaves events readable as `name.N`.
+pub fn publish_names(s: Scope, r: Names) noalloc {
+    let record = telemetry.Name(id: NAMES_RECORD)
+    for i in 0 .. list.len(r.texts) {
+        let id: u32 = int.narrow(i)
+        let mut out: Inline[u8, 240] = [0; 240]
+        let used = pack_name(mut out, id, r.texts[i])
+        send_record(s.t, record, out, used)
+    }
+    for block in r.blocks {
+        let mut out: Inline[u8, 64] = [0; 64]
+        out[0] = 254
+        out[1] = NAMES_VERSION
+        inline.set_word_le(mut out, 2, block.name.id)
+        inline.set_word_le(mut out, 6, block.first.index)
+        inline.set_word_le(mut out, 10, block.cells)
+        telemetry.emit(s.t, record, out)
+    }
+}
+
+fn pack_name(mut out: Inline[u8, 240], id: u32, text: String) -> u64 noalloc {
+    let raw = string.as_bytes(text)
+    out[0] = NAMES_MARKER
+    out[1] = NAMES_VERSION
+    inline.set_word_le(mut out, 2, id)
+    out[6] = int.narrow(list.len(raw))
+    for j in 0 .. list.len(raw) {
+        out[7 + j] = raw[j]
+    }
+    7 + list.len(raw)
 }
 
 /// Adds n to the cell of c that dim's outermost variant selects. Never dropped.
@@ -283,27 +395,53 @@ fn put(mut out: Inline[u8, 240], at: u64, f: Field) -> (u64, bool) noalloc {
     }
 }
 
-/// Packs one event into out and returns the bytes used. Layout: api/telemetry.md.
-pkg fn pack(
-    mut out: Inline[u8, 240],
-    level: Level,
-    at: Option[Context],
-    fields: View[List[Field]],
-) -> u64 noalloc {
-    out[0] = match level {
+fn severity(level: Level) -> u8 noalloc {
+    match level {
         Debug => 0,
         Info => 1,
         Warn => 2,
         Error => 3,
     }
+}
+
+// Even with all four labels the header occupies only 61 bytes.
+fn header[A: byte_array](
+    mut out: A,
+    level: u8,
+    at: Option[Context],
+    labels: Labels,
+) -> u64 noalloc {
+    out[0] = level
+    out[2] = labels.dropped
     if let Some(x) = at {
         let b = w3c(x)
-        for i in 0 .. 25u64 {
-            out[3 + i] = b[i]
+        // Copy the two trace words and the span word without changing byte order.
+        for i in 0u64 .. 3 {
+            let word: u64 = inline.word_be(b, 8 * i)
+            inline.set_word_be(mut out, 3 + 8 * i, word)
         }
+        out[27] = b[24]
     }
-    let n = list.len(fields)
     let mut used = EVENT_HEAD
+    out[28] = labels.count
+    let n: u64 = int.widen(labels.count)
+    for i in 0 .. n {
+        inline.set_word_le(mut out, used, labels.keys[i])
+        inline.set_word_le(mut out, used + 4, labels.values[i])
+        used += LABEL_BYTES
+    }
+    used
+}
+
+fn pack(
+    mut out: Inline[u8, 240],
+    level: Level,
+    at: Option[Context],
+    labels: Labels,
+    fields: View[List[Field]],
+) -> u64 noalloc {
+    let mut used = header(mut out, severity(level), at, labels)
+    let n = list.len(fields)
     let mut kept: u64 = 0
     let mut open = true
     while open && kept < n && kept < 255 {
@@ -314,8 +452,9 @@ pkg fn pack(
         }
         open = more
     }
-    let dropped_byte: u8 = if n - kept < 255 {
-        int.narrow(n - kept)
+    let dropped = int.saturating_add(int.widen(labels.dropped), n - kept)
+    let dropped_byte: u8 = if dropped < 255 {
+        int.narrow(dropped)
     } else {
         255
     }
@@ -325,6 +464,27 @@ pkg fn pack(
     used
 }
 
+fn send_record(t: Telemetry, named: telemetry.Name, full: Inline[u8, 240], used: u64) noalloc {
+    if used <= SHORT_BYTES {
+        let mut short: Inline[u8, 64] = [0; 64]
+        // The entire unused suffix is already zero.
+        for i in 0u64 .. 8 {
+            let word: u64 = inline.word_le(full, 8 * i)
+            inline.set_word_le(mut short, 8 * i, word)
+        }
+        telemetry.emit(t, named, short)
+    } else {
+        telemetry.emit(t, named, full)
+    }
+}
+
+fn event_name(level: Level, id: telemetry.Name) -> telemetry.Name noalloc {
+    match level {
+        Error => failed(id),
+        Debug | Info | Warn => id,
+    }
+}
+
 /// Appends one point record named id at level, carrying the scope's context and fields
 /// in order. A field that does not fit the record is dropped with those after it, and the
 /// record says how many; a Text is cut at a character boundary first. An Error event is
@@ -332,21 +492,34 @@ pkg fn pack(
 /// Ex: `telemetry.event(s, Warn, slow, fields)`
 pub fn event(s: Scope, level: Level, id: telemetry.Name, fields: View[List[Field]]) noalloc {
     let mut full: Inline[u8, 240] = [0; 240]
-    let used = pack(mut full, level, s.at, fields)
-    let named = if let Error = level {
-        failed(id)
-    } else {
-        id
-    }
-    if used <= SHORT_BYTES {
-        let mut short: Inline[u8, 64] = [0; 64]
-        for i in 0 .. used {
-            short[i] = full[i]
-        }
-        telemetry.emit(s.t, named, short)
-    } else {
-        telemetry.emit(s.t, named, full)
-    }
+    let used = pack(mut full, level, s.at, s.labels, fields)
+    send_record(s.t, event_name(level, id), full, used)
+}
+
+fn empty_event(s: Scope, level: Level, id: telemetry.Name) noalloc {
+    let mut short: Inline[u8, 64] = [0; 64]
+    let _ = header(mut short, severity(level), s.at, s.labels)
+    telemetry.emit(s.t, event_name(level, id), short)
+}
+
+/// Writes a Debug point with no positional fields. Alloc: nothing.
+pub fn debug(s: Scope, id: telemetry.Name) noalloc {
+    empty_event(s, Debug, id)
+}
+
+/// Writes an Info point with no positional fields. Alloc: nothing.
+pub fn info(s: Scope, id: telemetry.Name) noalloc {
+    empty_event(s, Info, id)
+}
+
+/// Writes a Warn point with no positional fields. Alloc: nothing.
+pub fn warn(s: Scope, id: telemetry.Name) noalloc {
+    empty_event(s, Warn, id)
+}
+
+/// Writes an Error point with no positional fields and marks it failed. Alloc: nothing.
+pub fn error(s: Scope, id: telemetry.Name) noalloc {
+    empty_event(s, Error, id)
 }
 
 /// Adds the field `key` = value to the wide record of the span the scope names. It is one
@@ -357,32 +530,8 @@ pub fn event(s: Scope, level: Level, id: telemetry.Name, fields: View[List[Field
 /// Alloc: nothing. Ex: `telemetry.annotate(runner.scope(tx), items, Uint(n))`
 pub fn annotate(s: Scope, key: telemetry.Name, value: Field) noalloc {
     let mut full: Inline[u8, 240] = [0; 240]
-    full[0] = 4
-    if let Some(x) = s.at {
-        let b = w3c(x)
-        for i in 0 .. 25u64 {
-            full[3 + i] = b[i]
-        }
-    }
-    let (wrote, _) = put(mut full, EVENT_HEAD, value)
-    full[1] = if wrote > 0 {
-        1
-    } else {
-        0
-    }
-    full[2] = if wrote > 0 {
-        0
-    } else {
-        1
-    }
-    let used = EVENT_HEAD + wrote
-    if used <= SHORT_BYTES {
-        let mut short: Inline[u8, 64] = [0; 64]
-        for i in 0 .. used {
-            short[i] = full[i]
-        }
-        telemetry.emit(s.t, key, short)
-    } else {
-        telemetry.emit(s.t, key, full)
-    }
+    let field_at = header(mut full, 4, s.at, s.labels)
+    let (wrote, _) = put(mut full, field_at, value)
+    full[1] = 1
+    send_record(s.t, key, full, field_at + wrote)
 }

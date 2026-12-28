@@ -1,0 +1,317 @@
+// CAP-11 reader shared by the Telemetry Unit, launcher and capture laws.
+// The caller owns a separate dictionary for each live (transfer, sink).
+pub const EVENT: u64 = 1
+
+pub const SPAN: u64 = 2
+
+pub const FAILED_NAME: u64 = 2147483648
+
+const EVENT_HEAD: u64 = 29
+
+const LABEL_BYTES: u64 = 8
+
+const NAMES_RECORD: u64 = 2147483647
+
+const NAMES_MARKER: u8 = 255
+
+const NAMES_VERSION: u8 = 1
+
+const NAME_CAP: u64 = 256
+
+pub type Names {
+    texts: List[Option[String]],
+    blocks: List[Block]
+}
+
+pub type Block {
+    first: u64,
+    width: u64,
+    name: u64
+}
+
+pub fn names() -> Names {
+    Names(texts: [], blocks: [])
+}
+
+pub type Rec {
+    kind: u64,
+    flags: u64,
+    len: u64,
+    name: u64,
+    stamp: u64,
+    body: u64,
+    next: u64
+}
+
+pub fn record(raw: Bytes, at: u64) -> Option[Rec] {
+    let limit = list.len(raw)
+    if at > limit || limit - at < 16 {
+        return None
+    }
+    let head: u64 = list.word_le(raw, at)
+    let stamp: u64 = list.word_le(raw, at + 8)
+    let len = (head >> 16) & 65535
+    let after = at + 16 + (len + 7) / 8 * 8
+    // A close prepends its start stamp and span id to the 240-byte payload.
+    let max_body = if head & 255 == SPAN {
+        256u64
+    } else {
+        240u64
+    }
+    if after > limit || len > max_body {
+        return None
+    }
+    Some(Rec(
+        kind: head & 255,
+        flags: (head >> 8) & 255,
+        len,
+        name: head >> 32,
+        stamp,
+        body: at + 16,
+        next: after,
+    ))
+}
+
+pub fn be(raw: Bytes, at: u64) -> u64 {
+    let mut x = 0u64
+    for i in 0u64 .. 8 {
+        let b: u64 = int.widen(raw[at + i])
+        x = (x << 8) | b
+    }
+    x
+}
+
+// Ids are u32 even on a 64-bit reader. A wide load here would include the
+// next id, a field tag, or the length and first bytes of a published name.
+fn id_at(raw: Bytes, at: u64) -> u64 {
+    let id: u32 = list.word_le(raw, at)
+    int.widen(id)
+}
+
+pub fn register(mut table: Names, raw: Bytes, r: Rec) {
+    let b = r.body
+    if r.kind != EVENT
+        || r.name != NAMES_RECORD
+        || (r.len != 64 && r.len != 240)
+        || raw[b + 1] != NAMES_VERSION {
+        return
+    }
+    let id = id_at(raw, b + 2)
+    if id >= NAME_CAP {
+        return
+    }
+    if raw[b] == 254 {
+        let first = id_at(raw, b + 6)
+        let width = id_at(raw, b + 10)
+        if width == 0 || first + width > 4294967295 || list.len(table.blocks) >= NAME_CAP {
+            return
+        }
+        for block in table.blocks {
+            if first < block.first + block.width && block.first < first + width {
+                return
+            }
+        }
+        list.push(mut table.blocks, Block(first, width, name: id))
+        return
+    }
+    let n: u64 = int.widen(raw[b + 6])
+    if raw[b] != NAMES_MARKER || n == 0 || n > 64 || 7 + n > r.len {
+        return
+    }
+    let data = list.slice(raw, b + 7, b + 7 + n)
+    for octet in data {
+        if octet < 32 || octet == 127 {
+            return
+        }
+    }
+    let Ok(take text) = string.from_utf8(clone(data)) else {
+        return
+    }
+    while list.len(table.texts) <= id {
+        list.push(mut table.texts, None)
+    }
+    if let None = table.texts[id] {
+        table.texts[id] = Some(take text)
+    }
+}
+
+pub fn resolve(table: Names, name: u64) -> String {
+    let id = name & (FAILED_NAME - 1)
+    if id < list.len(table.texts) {
+        if let Some(text) = table.texts[id] {
+            return string.from(text)
+        }
+    }
+    "name.\(id)"
+}
+
+pub fn counter(table: Names, cell: u64) -> (String, String) {
+    for block in table.blocks {
+        if cell >= block.first && cell < block.first + block.width {
+            return (resolve(table, block.name), "\(cell - block.first)")
+        }
+    }
+    ("cell.\(cell)", "")
+}
+
+pub type DecodedField: key =
+    Bool(bool)
+    | Int(i64)
+    | Uint(u64)
+    | Float(u64)
+    | Label(String)
+    | Text(String)
+    | Truncated(String)
+
+pub type DecodedLabel {
+    key: String,
+    value: String
+}
+
+pub type DecodedEvent {
+    level: u8,
+    name: String,
+    labels: List[DecodedLabel],
+    fields: List[DecodedField],
+    dropped: u64,
+    failed: bool,
+    trace_hi: u64,
+    trace_lo: u64,
+    span: u64,
+    flags: u8
+}
+
+/// Decodes the event wire record once for OTLP, readable development output and
+/// captured tests. Invalid or incomplete records are refused without exposing text.
+pub fn decode_event(raw: Bytes, r: Rec, table: Names) -> Option[DecodedEvent] {
+    if r.kind != EVENT
+        || r.name == NAMES_RECORD
+        || (r.len != 64 && r.len != 240)
+        || raw[r.body] > 4 {
+        return None
+    }
+    let b = r.body
+    let label_count: u64 = int.widen(raw[b + 28])
+    if label_count > 4 || EVENT_HEAD + label_count * LABEL_BYTES > r.len {
+        return None
+    }
+    let mut labels: List[DecodedLabel] = list.with_capacity(label_count)
+    for i in 0 .. label_count {
+        let p = b + EVENT_HEAD + i * LABEL_BYTES
+        let key = resolve(table, id_at(raw, p))
+        let value = resolve(table, id_at(raw, p + 4))
+        let mut found = false
+        for j in 0 .. list.len(labels) {
+            if labels[j].key == key {
+                labels[j].value = clone(value)
+                found = true
+                break
+            }
+        }
+        if !found {
+            list.push(mut labels, DecodedLabel(key, value))
+        }
+    }
+    let count: u64 = int.widen(raw[b + 1])
+    let mut fields: List[DecodedField] = list.with_capacity(count)
+    let mut p = b + EVENT_HEAD + label_count * LABEL_BYTES
+    let end = b + r.len
+    for i in 0u64 .. count {
+        if p >= end {
+            return None
+        }
+        let tag = raw[p]
+        p += 1
+        let size: u64 = if tag == 0 {
+            1
+        } else if tag <= 3 {
+            8
+        } else if tag == 4 {
+            4
+        } else if tag <= 6 && p < end {
+            1 + (int.widen(raw[p]) : u64)
+        } else {
+            return None
+        }
+        if size > end - p || (tag == 6 && i + 1 != count) {
+            return None
+        }
+        if tag == 0 {
+            if raw[p] > 1 {
+                return None
+            }
+            list.push(mut fields, Bool(raw[p] != 0))
+        } else if tag == 1 {
+            let value: i64 = list.word_le(raw, p)
+            list.push(mut fields, Int(value))
+        } else if tag == 2 {
+            list.push(mut fields, Uint(list.word_le(raw, p)))
+        } else if tag == 3 {
+            list.push(mut fields, Float(list.word_le(raw, p)))
+        } else if tag == 4 {
+            list.push(mut fields, Label(resolve(table, id_at(raw, p))))
+        } else {
+            let Ok(take text) = string.from_utf8(clone(list.slice(raw, p + 1, p + size))) else {
+                return None
+            }
+            if tag == 6 {
+                list.push(mut fields, Truncated(take text))
+            } else {
+                list.push(mut fields, Text(take text))
+            }
+        }
+        p += size
+    }
+    Some(DecodedEvent(
+        level: raw[b],
+        name: resolve(table, r.name),
+        labels: take labels,
+        fields: take fields,
+        dropped: int.widen(raw[b + 2]),
+        failed: r.name & FAILED_NAME != 0,
+        trace_hi: be(raw, b + 3),
+        trace_lo: be(raw, b + 11),
+        span: be(raw, b + 19),
+        flags: raw[b + 27],
+    ))
+}
+
+pub fn line(event: DecodedEvent) -> String {
+    let mut out = string.new()
+    if event.level == 0 {
+        string.push(mut out, "debug ")
+    } else if event.level == 2 {
+        string.push(mut out, "warn ")
+    } else if event.level == 3 {
+        string.push(mut out, "error ")
+    } else if event.level == 4 {
+        string.push(mut out, "annotate ")
+    }
+    for label in event.labels {
+        string.push(mut out, "[\(label.value)] ")
+    }
+    string.push(mut out, event.name)
+    for i in 0 .. list.len(event.fields) {
+        string.push(mut out, " \(i)=")
+        match event.fields[i] {
+            Bool(b) => string.push(
+                mut out,
+                if b {
+                    "true"
+                } else {
+                    "false"
+                },
+            ),
+            Int(n) => string.push(mut out, "\(n)"),
+            Uint(n) => string.push(mut out, "\(n)"),
+            Float(bits) => std.float.push_f64(mut out, float.from_bits64(bits)),
+            Label(text) => string.push(mut out, text),
+            Text(text) => string.push(mut out, std.json.quote(text)),
+            Truncated(text) => string.push(mut out, "\(std.json.quote(text))…"),
+        }
+    }
+    if event.dropped > 0 {
+        string.push(mut out, " dropped=\(event.dropped)")
+    }
+    out
+}

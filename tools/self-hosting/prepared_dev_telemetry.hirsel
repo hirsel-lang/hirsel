@@ -1,0 +1,185 @@
+// The foreground process owns the writer. Only the supervising launcher reads
+// this ring, once per dev poll and once after collecting the child's status.
+const DEV_SLOTS: u64 = 4096
+
+const DEV_SLOT_BYTES: u64 = 272
+
+const DEV_RING_BYTES: u64 = DEV_SLOTS * DEV_SLOT_BYTES
+
+const DEV_BUSY: u64 = 18446744073709551615
+
+resource type DevTelemetry {
+    file: HostFile,
+    root: Dir,
+    leaf: String,
+    next: u64,
+    idle: u8,
+    sources: Map[u64, u64],
+    tables: List[telemetry_records.Names],
+    probe: Bytes,
+    before: Bytes,
+    data: Bytes,
+    after: Bytes
+}
+
+fn dev_sink(
+    session: Session,
+    p: prepared_run.Prepared,
+    mut tails: List[DevTelemetry],
+) -> Result[Option[String], String] waits {
+    if target.os != (Linux : target.Os)
+        || !prepared_run.takes_telemetry(p)
+        || prepared_run.environment(session.launcher, "HIRSEL_DEV_LOG") != Some("1") {
+        return Ok(None)
+    }
+    let Some((pid, start)) = process("self") else {
+        return Error("cannot identify the dev telemetry reader")
+    }
+    let root = session.root
+    let leaf = "telemetry-\(pid)-\(start)"
+    let name = host.component(clone(string.as_bytes(leaf))) ?=> |_| "invalid dev telemetry file"
+    let mut created = host.create_private(root, clone(leaf))
+        ?=> |_| "cannot create dev telemetry file"
+    let sized = host.write_at(mut created, DEV_RING_BYTES - 1, b"\x00")
+    let closed = host.close(take created)
+    if result.is_err(sized) || result.is_err(closed) {
+        let _ = host.remove(root, leaf)
+        return Error("cannot size dev telemetry file")
+    }
+    let Ok(take file) = host.open_regular(root, name) else {
+        let _ = host.remove(root, leaf)
+        return Error("cannot read dev telemetry file")
+    }
+    let Ok(
+        take reader,
+    ) = DevTelemetry(
+        file: take file,
+        root,
+        leaf: clone(leaf),
+        next: 0,
+        idle: 0,
+        sources: map.new(),
+        tables: [],
+        probe: list.with_capacity(8),
+        before: list.with_capacity(DEV_RING_BYTES),
+        data: list.with_capacity(DEV_RING_BYTES),
+        after: list.with_capacity(DEV_RING_BYTES),
+    ) else {
+        let _ = host.remove(root, leaf)
+        return Error("cannot allocate dev telemetry reader")
+    }
+    list.push(mut tails, take reader)
+    Ok(Some("\(pid):\(session.state)/\(leaf)"))
+}
+
+fn show_telemetry(session: Session, line: String) -> Result[(), Exit] waits {
+    if session.json {
+        let text = std.json.quote(line)
+        stdout.write(
+            session
+                .out, "{\"v\":2,\"kind\":\"event\",\"subject\":{\"kind\":\"dev\"},\"payload\":{\"state\":\"telemetry\",\"line\":\(text)}}\n",
+        )
+            ?=> main.stdout_exit
+    } else {
+        stderr.write(session.err, "\(line)\n") ?=> main.stderr_exit
+    }
+    Ok(())
+}
+
+fn read_ring(mut file: HostFile, mut buf: Bytes) -> bool waits {
+    list.clear(mut buf)
+    while list.len(buf) < DEV_RING_BYTES {
+        let at = list.len(buf)
+        let Ok(n) = host.read_at(mut file, at, mut buf) else {
+            return false
+        }
+        if n == 0 {
+            return false
+        }
+    }
+    true
+}
+
+fn dev_record(mut tail: DevTelemetry, at: u64) -> Option[String] {
+    let sink: u64 = list.word_le(tail.data, at + 8)
+    let raw = list.slice(tail.data, at + 16, at + DEV_SLOT_BYTES)
+    let record = telemetry_records.record(raw, 0)?
+    let i = if let Some(index) = map.get(tail.sources, sink) {
+        index
+    } else {
+        let index = list.len(tail.tables)
+        if index == DEV_SLOTS {
+            return None
+        }
+        map.insert(mut tail.sources, sink, index)
+        list.push(mut tail.tables, telemetry_records.names())
+        index
+    }
+    telemetry_records.register(mut tail.tables[i], raw, record)
+    let event = telemetry_records.decode_event(raw, record, tail.tables[i])?
+    Some(telemetry_records.line(event))
+}
+
+// Each accepted slot was published with the expected ticket both before and
+// after its bytes were copied. Use the high water mark to walk in ticket order,
+// including across a wrap. Probe one word on idle polls, with a periodic full
+// scan so a dropped ticket cannot hide later events until the program exits.
+fn drain_dev(session: Session, mut tail: DevTelemetry, final_read: bool) -> Result[(), Exit] waits {
+    if !final_read && tail.idle < 10 {
+        list.clear(mut tail.probe)
+        let at = (tail.next % DEV_SLOTS) * DEV_SLOT_BYTES
+        let Ok(8) = host.read_at(mut tail.file, at, mut tail.probe) else {
+            return Ok(())
+        }
+        let seq: u64 = list.word_le(tail.probe, 0)
+        if seq <= tail.next || seq == DEV_BUSY {
+            tail.idle += 1
+            return Ok(())
+        }
+    }
+    tail.idle = 0
+    if !read_ring(mut tail.file, mut tail.before) {
+        return Ok(())
+    }
+    let mut end = tail.next
+    for i in 0 .. DEV_SLOTS {
+        let seq: u64 = list.word_le(tail.before, i * DEV_SLOT_BYTES)
+        if seq != DEV_BUSY && seq > end && (seq - 1) % DEV_SLOTS == i {
+            end = seq
+        }
+    }
+    if end == tail.next
+        || !read_ring(mut tail.file, mut tail.data)
+        || !read_ring(mut tail.file, mut tail.after) {
+        return Ok(())
+    }
+    let mut lost = int.saturating_sub(end - tail.next, DEV_SLOTS)
+    let start = tail.next + lost
+    for ticket in start .. end {
+        let at = ticket % DEV_SLOTS * DEV_SLOT_BYTES
+        let first: u64 = list.word_le(tail.before, at)
+        let last: u64 = list.word_le(tail.after, at)
+        if first != ticket + 1 || last != first {
+            lost += 1
+        } else if let Some(line) = dev_record(mut tail, at) {
+            show_telemetry(session, line)?
+        }
+    }
+    tail.next = end
+    if lost > 0 {
+        show_telemetry(session, "telemetry lost=\(lost)")?
+    }
+    Ok(())
+}
+
+fn close_dev_sink(session: Session, mut tails: List[DevTelemetry]) -> Result[(), Exit] waits {
+    let Some(take item) = list.pop(mut tails) else {
+        return Ok(())
+    }
+    let mut tail = take item
+    let shown = drain_dev(session, mut tail, true)
+    let DevTelemetry(file: take file, root, leaf, ..) = take tail
+    let _ = host.close(take file)
+    let _ = host.remove(root, leaf)
+    shown
+}
