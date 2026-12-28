@@ -144,10 +144,15 @@ fn install_publication(
     head: Bytes,
     template: Bytes,
     hub: GroupRow,
+    serving: bool,
 ) -> Result[(PublicationReceipt, AdmittedPublication), Refused] {
     let index = held_template(line, template) ?=> |_| Denied("missing publication")
     let held = view line.published[index]
-    let state = attached_state(tx, t, head)?
+    let state = if serving {
+        attached_state_serving(tx, t, head)?
+    } else {
+        attached_state(tx, t, head)?
+    }
     let publication = if option.is_some(state.plan.attachment) {
         clone(state.plan.operation)
     } else {
@@ -165,7 +170,7 @@ fn install_publication(
         || !place_allowed(tx, t, class, line, receipt.publisher, Publish)? {
         return Error(Denied("publication selection changed"))
     }
-    publication_guard(tx, t, receipt, hub, line)?
+    publication_guard(tx, t, receipt, hub, line, serving)?
     Ok((take receipt, take link))
 }
 
@@ -174,6 +179,7 @@ fn current_publication(
     class: PlacesId,
     selector: Bytes,
     key: Option[Bytes],
+    manager: Option[Bytes],
 ) -> Result[Option[AdmittedPublication], Refused] waits {
     let reader = st(store.reader(h.db))?
     let t = view h.t
@@ -183,7 +189,10 @@ fn current_publication(
         None,
         scoped fn(tx: store.Tx) -> Result[Option[AdmittedPublication], Refused] {
             let hub = st(store.fetch(tx, t.groups, class.root))? ?=> |_| Unknown
-            let Some((head, _)) = install_hub(tx, t, class, hub)? else {
+            let Some((head, _)) = match manager {
+                Some(ref revision) => install_hub_at(tx, t, class, hub, clone(revision))?,
+                None => install_hub(tx, t, class, hub)?,
+            } else {
                 return Ok(None)
             }
             let line = st(store.fetch(tx, t.place_configs, class))? ?=> |_| Unknown
@@ -191,7 +200,16 @@ fn current_publication(
                 Some(child) => attached_head(tx, t, class, child, head)?,
                 None => clone(head),
             }
-            let (_, link) = install_publication(tx, t, class, line, revision, selector, hub)?
+            let (_, link) = install_publication(
+                tx,
+                t,
+                class,
+                line,
+                revision,
+                selector,
+                hub,
+                option.is_some(manager),
+            )?
             Ok(Some(take link))
         },
     ))?
@@ -232,7 +250,8 @@ fn install_published_child(
     (operator.DeploymentChild, operator.DeploymentSelection, runner.PermissionProjection),
     DeploymentError,
 ] waits {
-    let deployment = deployment_current(h, revision)?
+    let deployment = deployment_get(h, h.t.deployment_revisions, revision)?
+        ?=> |_| DeploymentUnknown
     if let Some(state) = view deployment.installation {
         if let Some(binding) = view state.plan.attachment {
             if binding.retire {
@@ -276,6 +295,9 @@ fn install_published_child(
             continue
         }
         let owner = view place.config
+        let Some(manager_revision) = answering_revision(h, revision, deployment, owner.root)? else {
+            continue
+        }
         if g.incarnation != child.child.incarnation
             || place.key != child.key
             || owner.root != child.hub
@@ -303,13 +325,19 @@ fn install_published_child(
         let hub = deployment_get(h, h.t.groups, owner.root)? ?=> |_| DeploymentUnknown
         let id = clone(child.publication) ?=> |_| DeploymentUnknown
         let receipt = deployment_get(h, h.t.publications, id)? ?=> |_| DeploymentUnknown
-        let link = current_publication(h, owner, child.template, Some(clone(child.key)))
+        let link = current_publication(
+            h,
+            owner,
+            child.template,
+            Some(clone(child.key)),
+            Some(clone(manager_revision)),
+        )
             ?=> |e| DeploymentStore(take e)
         let Some(take actual) = take link else {
             return Error(DeploymentUnknown)
         }
         if child.revision != revision
-            || receipt.revision != Some(clone(revision))
+            || receipt.revision != Some(clone(manager_revision))
             || !receipt_for(receipt, owner)
             || child.hub_birth != hub.incarnation
             || child.hub_activation != hub.activation
@@ -354,7 +382,7 @@ fn bind_publication(
         return Ok(())
     }
     let revision = attached_head(tx, t, class, group_place_key(g), head)?
-    let (_, admitted) = install_publication(tx, t, class, line, revision, held.selector, hub)?
+    let (_, admitted) = install_publication(tx, t, class, line, revision, held.selector, hub, false)?
     let desc = runner.decode_description(held.describe) ?=> |_| Invalid("published Describe")
     let mut binding = binding_of(desc) ?=> |_| Invalid("published binding")
     let AdmittedPublication(projection: take projection, ..) = take admitted
