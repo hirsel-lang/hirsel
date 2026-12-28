@@ -1464,11 +1464,40 @@ fn front_granted_permission_delivery_mints_fresh_and_recovers(
 }
 
 @test
+fn front_compute_cancellation_wakes_a_sleeping_watcher(tasks: Tasks, c: Clock) waits {
+    let (time, ticks) = provide.clock(0, host.wall_ms(c))
+    let mut hand = take ticks
+    let (answer, inbox): (Sender[FrontComputeEvent], Receiver[FrontComputeEvent]) = channel.new(1)
+    let watcher = task.spawn(
+        tasks,
+        bytes FRONT_COMPUTE_WATCH_BYTES,
+        FrontComputeWatch(
+            clock: time,
+            end: std.clock.deadline_after_ms(0, 10000),
+            cancelled: latest.new(arc.new(false)),
+            answer: take answer,
+        ),
+        watch_front_compute,
+    )
+    assert(option.is_some(clock.idle(mut hand)))
+    let start = host.mono_ns(c)
+    let Error(Cancelled(_)) = task.cancel_join(take watcher) else {
+        fail("the sleeping Compute watcher did not cancel")
+    }
+    assert(host.mono_ns(c) < std.clock.deadline_after_ms(start, 1000))
+    assert(clock.idle(mut hand) == None)
+    let Error(Closed) = channel.try_receive(inbox) else {
+        fail("stopping the watcher withdrew the ticket")
+    }
+}
+
+@test
 fn front_permission_compute_is_deferred_off_head_and_paused_is_inert(
     tasks: Tasks,
     c: Clock,
     rnd: Random,
     tel: Telemetry,
+    out: Stdout,
 ) -> Result[(), ()] waits {
     let mut rig = w3c_rig(tasks, c, rnd, tel)
     result.unwrap(front_law_install(mut rig.head.db, 8))
@@ -1498,55 +1527,84 @@ fn front_permission_compute_is_deferred_off_head_and_paused_is_inert(
     fields.generation = 1u64
     fields.images = Executable(option.unwrap(digest_inline(trigger_scan_law_bytes(32, 5u8))))
     let release = serving_executable(fields)
-    let (to, _): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(1u64)
+    let (to, inbox): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(1u64)
     let drain = call_law_drain(c, tasks, to, take fields)
-    let end = std.clock.deadline_after_ms(host.mono_ns(c), 1000u64)
-    let cancelled = latest.new(arc.new(false))
-    let (
-        answer,
-        _,
-    ): (
-        Sender[Result[FrontPlan, places.CallError]],
-        Receiver[Result[FrontPlan, places.CallError]],
-    ) = channel.new(1u64)
-    let pending = FrontPreparation(
-        delivery: FrontDelivery(
-            generation: 1u64,
-            release: clone(release),
-            caller: permission_caller(context),
-            request: InvokePermission(
-                clone(context),
-                clone(offer),
-                b"\x07\x00\x00\x00\x00\x00\x00\x00",
-            ),
+    let delivery = FrontDelivery(
+        generation: 1u64,
+        release: take release,
+        caller: permission_caller(context),
+        request: InvokePermission(
+            clone(context),
+            clone(offer),
+            b"\x07\x00\x00\x00\x00\x00\x00\x00",
         ),
-        end,
-        cancelled: latest.handle(cancelled),
-        answer: take answer,
     )
-    let plan = result
-        .unwrap(front_prepare(rig.head.db, rig.head.r, rig.head.out, drain, false, pending))
-    let InvokeCompute(version, take run, take arg) = take plan else {
-        fail("FrontPrepare executed or rejected the Compute body")
+    let mut payload: Bytes = list.new()
+    result.unwrap(std.codec.encode(std.codec.of(), mut payload, delivery))
+    let ticket: HubTicket = ([8u8; 16], 1u64)
+    for paused in [false, true] {
+        let (answer, replies): (Sender[HostOut], Receiver[HostOut]) = channel.new(2)
+        let start = host.mono_ns(c)
+        let end = std.clock.deadline_after_ms(start, 10000)
+        let job = FrontJob(
+            origin: AppDelivery,
+            ticket,
+            head: channel.sender(to),
+            answer: take answer,
+            clock: c,
+            tasks,
+            cancelled: latest.new(arc.new(false)),
+            replied: latest.new(arc.new(false)),
+            submitted: latest.new(arc.new(false)),
+            end,
+            live: None,
+            payload: clone(payload),
+        )
+        let running = task.spawn(tasks, bytes FRONT_DELIVERY_BYTES, take job, deliver_front_job)
+        let until = At(c, std.clock.deadline_after_ms(start, 1000))
+        let FrontPrepare(take pending) = deadline_law_next(inbox, until) else {
+            fail("expected Compute preparation")
+        }
+        let plan = front_prepare(rig.head.db, rig.head.r, rig.head.out, drain, paused, pending)
+        let version = store.version(store.snapshot(rig.head.db))
+        if paused {
+            let Error(Unavailable) = view plan else {
+                fail("a paused Place accepted Compute")
+            }
+        } else {
+            let Ok(InvokeCompute(at, _, _)) = view plan else {
+                fail("FrontPrepare executed or rejected the Compute body")
+            }
+            assert(at == version)
+        }
+        result.unwrap(channel.send(pending.answer, take plan))
+        let Ok(Reply(PlaceCallAnswer(got, raw))) = channel.receive_until(replies, until) else {
+            fail("Compute did not answer within one second of its ten-second budget")
+        }
+        let elapsed = host.mono_ns(c) - start
+        assert(got == ticket && elapsed < 1000000000u64)
+        result.unwrap(task.join(take running))
+        let Error(Closed) = channel.try_receive(replies) else {
+            fail("Compute answered twice")
+        }
+        if paused {
+            assert(raw == b"\x05")
+            continue
+        }
+        assert(raw[0] == 0u8)
+        let codec: std.codec.Codec[FrontResult] = std.codec.of()
+        let Ok(
+            Answer(Batch(at, Holder, _, _, _, local, _, _, _)),
+        ) = std.codec.decode_at(codec, raw, 1) else {
+            fail("missing Compute batch")
+        }
+        assert(at == version && list.len(local) == 1 && local[0].id == 1)
+        let Returned(value) = view local[0].outcome else {
+            fail("missing Compute result")
+        }
+        assert(result.unwrap(std.codec.decode(std.codec.of_u64(), value)) == 14u64)
+        result.unwrap(stdout.write(out, "Compute elapsed_ns=\(elapsed) deadline_ms=10000\n"))
     }
-    assert(version == store.version(store.snapshot(rig.head.db)))
-    let (
-        computed,
-        outcomes,
-    ): (Sender[FrontComputeEvent], Receiver[FrontComputeEvent]) = channel.new(1u64)
-    let child = task.spawn(
-        tasks,
-        bytes 1048576u64,
-        FrontComputeWork(run: take run, arg: take arg, answer: take computed),
-        run_front_compute,
-    )
-    let ComputeDone(
-        Returned(raw),
-    ) = result.unwrap(channel.receive_until(outcomes, At(c, end))) else {
-        fail("deferred Compute did not run in its child task")
-    }
-    assert(result.unwrap(std.codec.decode(std.codec.of_u64(), raw)) == 14u64)
-    assert(result.is_ok(task.join(take child)))
 
     // Another Hirsel version built the release again: the Store's row still names image 5, image 6
     // runs. Only a grant for the running image is served.
@@ -1594,38 +1652,6 @@ fn front_permission_compute_is_deferred_off_head_and_paused_is_inert(
         assert(result.is_ok(served) == (admitted == 6u8))
     }
 
-    let (paused_to, _): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(1u64)
-    let mut paused_fields = standalone_fields(launch_env())
-    paused_fields.generation = 1u64
-    paused_fields.images = Executable(option.unwrap(digest_inline(trigger_scan_law_bytes(32, 5u8))))
-    let paused_drain = call_law_drain(c, tasks, paused_to, take paused_fields)
-    let paused_cancelled = latest.new(arc.new(false))
-    let (
-        paused_answer,
-        _,
-    ): (
-        Sender[Result[FrontPlan, places.CallError]],
-        Receiver[Result[FrontPlan, places.CallError]],
-    ) = channel.new(1u64)
-    let paused = front_prepare(
-        rig.head.db,
-        rig.head.r,
-        rig.head.out,
-        paused_drain,
-        true,
-        FrontPreparation(
-            delivery: FrontDelivery(
-                generation: 1u64,
-                release,
-                caller: permission_caller(context),
-                request: InvokePermission(context, offer, b"\x07\x00\x00\x00\x00\x00\x00\x00"),
-            ),
-            end,
-            cancelled: latest.handle(paused_cancelled),
-            answer: take paused_answer,
-        ),
-    )
-    assert(result.is_err(paused))
     w3c_close(take rig)
     Ok(())
 }
