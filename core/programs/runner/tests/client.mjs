@@ -909,31 +909,38 @@ export async function laws(codec, only, mutant, entries, http, corpus, generated
   };
   tests.unrecovered_send_once=async()=>{
     const localWant={...want,recovery:unrecovered};
-    const items=[],storage=new Memory();
-    const h=await setup(storage,{wants:[localWant],prepare:server=>{
-      server.onLocal=(item,socket)=>{items.push(item);server.close(socket,1006);};
-    }});
-    await ready(h);
-    const before=await storage.read();
-    const answer=h.client.call(localWant,bytes(7),x=>x);await settle();
-    await h.time.advance(1000);
-    assert.deepEqual(await answer,{tag:'LocallyUnknown'});
-    assert.equal(items.length,1);
-    const after=await storage.read();
-    assert.deepEqual(Object.values(after.queue).map(({sent,retained,args})=>({sent,retained,args})),
-      [{sent:true,retained:{outcome:{tag:'LocallyUnknown'}},args:bytes(7)}]);
-    const [owner]=savedQueues(after);
-    assert.equal(owner.ordered.allocated,undefined);
-    assert.equal(owner.ordered.settled,undefined);
-    assert.equal(owner.ordered.epoch,2n);
-    for(const name of before.directory) assert.deepEqual(after.streams[name],before.streams[name]);
-    await h.client.close();
-    const reopened=await setup(storage,{wants:[localWant],prepare:server=>{
-      server.onLocal=item=>items.push(item);
-    }});
-    await ready(reopened);await settle();
-    assert.equal(items.length,1);
-    h.server.check();
+    const outcome={tag:'LocallyUnknown'};
+    for(const [options,keep] of [
+      [{},false],[{retain:'none'},false],[{retain:'transport-errors'},true],[{retain:'all'},true],
+    ]){
+      const items=[],storage=new Memory();
+      const open=prepare=>setup(storage,{...options,wants:[localWant],prepare});
+      const h=await open(server=>{
+        server.onLocal=(item,socket)=>{items.push(item);server.close(socket,1006);};
+      });
+      await ready(h);
+      const before=await storage.read();
+      const answer=h.client.call(localWant,bytes(7),x=>x);await settle();
+      await h.time.advance(1000);
+      assert.deepEqual(await answer,outcome);
+      assert.equal(items.length,1);
+      const after=await storage.read();
+      assert.deepEqual(Object.values(after.queue).map(({sent,retained,args})=>({sent,retained,args})),
+        keep?[{sent:true,retained:{outcome},args:bytes(7)}]:[]);
+      const [owner]=savedQueues(after);
+      assert.equal(owner.ordered.allocated,undefined);
+      assert.equal(owner.ordered.settled,undefined);
+      assert.equal(owner.ordered.epoch,2n);
+      for(const name of before.directory) assert.deepEqual(after.streams[name],before.streams[name]);
+      await h.client.close();
+      const reopened=await open(server=>{server.onLocal=item=>items.push(item);});
+      await ready(reopened);await settle();
+      assert.equal(items.length,1);
+      assert.deepEqual(reopened.client.pending('arguments').map(({arguments:args,phase})=>({args,phase})),
+        keep?[{args:bytes(7),phase:{tag:'Retained',value:outcome}}]:[]);
+      h.server.check();reopened.server.check();
+      await reopened.client.close();
+    }
   };
   tests.once_decided_reply_leaves_numbered_cursor=async()=>{
     const once={...other,recovery:unrecovered};
@@ -1321,7 +1328,7 @@ export async function laws(codec, only, mutant, entries, http, corpus, generated
       storage.raw.directory.push(streamKey(id));
       storage.raw.streams[streamKey(id)]={caller,id,minter:2n,next:0n,retired:false,sent:!ran,
         pending:{p:0n,intent:row.intent,order:row.order,want:row.want,args:row.args,slot:0,remintsLeft:1,queue:key,...bound}};
-      const h=await setup(storage);await ready(h);
+      const h=await setup(storage,{retain:'transport-errors'});await ready(h);
       await settle();
       for(let i=0;i<h.server.calls.length;i++){
         const {frame:{stream,p,arg},socket}=h.server.calls[i];

@@ -663,6 +663,7 @@ export class RealInstallation implements LimitedInstallation {
       url: net.url, storage: this.noting(this.store), crashDurable: net.crashDurable, wants: b.wants,
       kinds: b.kinds, stubs: b.stubs, identity: b.identity, clock,
       frame: this.trace?.codec,
+      retain: 'all',
       returnedError: (want, bytes) => b.refusal(name(want), bytes) !== undefined,
       socket: (_, protocols) => this.socket(protocols),
       ...(net.credential && {credential: () => net.credential!(this.caller)}),
