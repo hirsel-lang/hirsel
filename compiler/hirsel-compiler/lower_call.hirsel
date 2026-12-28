@@ -637,6 +637,11 @@ fn shared_width(l: Lower, n: u64) -> bool {
     n >= SHARED_ARGUMENT || l.program.tasks && n > 1
 }
 
+// Whether a call passes `n` words by the address of the place that already holds them.
+fn lent_width(l: Lower, n: u64) -> bool {
+    n > 2 || shared_width(l, n)
+}
+
 fn holder_error(m: source.syntax.Module, x: source.syntax.ExprId) -> String {
     let at = source.lex.span_of(source.syntax.token(m, check.token_of(m, x))).start
     ir.numbered("@", at, ": unsupported holder payload read")
@@ -1189,7 +1194,7 @@ fn apply_slot(
     callee: List[ir.ValueId],
     values: List[List[ir.ValueId]],
     homes: List[Place],
-    writes: List[bool],
+    indirect: List[bool],
 ) -> Result[Values, String] {
     let Some((params, _)) = types.callable_parts(c.tys, ft) else {
         return Error("missing slot arguments")
@@ -1208,14 +1213,19 @@ fn apply_slot(
     while i != 0 {
         i -= 1
         if modes[i] == source.syntax.TAKE {
-            drop_value(m, c, mut l, params[i], values[i])
+            let given = if let Some(at) = homes[i].at && indirect[i] {
+                read_words(mut l, at, 0, words(m, c, params[i]))
+            } else {
+                ir.dup(values[i])
+            }
+            drop_value(m, c, mut l, params[i], given)
         }
     }
     let reason = variant_value(m, c, mut l, err, 0, ir.empty_list())
     let refused = variant_value(m, c, mut l, ty, 1, reason)
     jump(mut l, done, refused)
     l.cur = Some(active)
-    let out = dispatch_value(m, c, mut l, result, ft, [callee[3]], values, homes, writes)?
+    let out = dispatch_value(m, c, mut l, result, ft, [callee[3]], values, homes, indirect)?
     if l.cur != None {
         if result == types.NEVER {
             close(mut l, ir.Unreachable)
@@ -1238,7 +1248,7 @@ fn apply_value(
     callee: List[ir.ValueId],
     values: List[List[ir.ValueId]],
     homes: List[Place],
-    writes: List[bool],
+    indirect: List[bool],
 ) -> Result[Values, String] {
     let bound = check.bound_callback(c, int.widen(f.index), l.callback_base, l.callback_args)
     let known_exact = if c.observe_laws {
@@ -1255,7 +1265,7 @@ fn apply_value(
         }
         l.dispatches = saved_dispatches
     }
-    let out = dispatch_to(m, c, mut l, ty, ft, callee, values, homes, writes, bound)?
+    let out = dispatch_to(m, c, mut l, ty, ft, callee, values, homes, indirect, bound)?
     if l.cur == None {
         return Ok(None)
     }
@@ -1378,7 +1388,7 @@ fn call_dispatch_target(
     callee: List[ir.ValueId],
     values: List[List[ir.ValueId]],
     homes: List[Place],
-    writes: List[bool],
+    indirect: List[bool],
     base: u32,
     held: u64,
 ) -> Result[List[ir.ValueId], String] {
@@ -1400,7 +1410,7 @@ fn call_dispatch_target(
     let has_sig = target < list.len(c.signatures)
     for i in 0u64 .. list.len(values) {
         if has_sig
-            && !writes[i]
+            && !indirect[i]
             && list.len(values[i]) <= 1
             && shared_partial_parameter(
                 c,
@@ -1415,7 +1425,7 @@ fn call_dispatch_target(
         } else {
             ir.push(mut vs, ir.dup(values[i]))
             ir.push(mut places, homes[i])
-            ir.push(mut muts, writes[i])
+            ir.push(mut muts, indirect[i])
         }
     }
     let mut passed: List[ir.Arg] = ir.empty_list()
@@ -1441,9 +1451,9 @@ fn dispatch_value(
     callee: List[ir.ValueId],
     values: List[List[ir.ValueId]],
     homes: List[Place],
-    writes: List[bool],
+    indirect: List[bool],
 ) -> Result[List[ir.ValueId], String] {
-    dispatch_to(m, c, mut l, ty, ft, callee, values, homes, writes, None)
+    dispatch_to(m, c, mut l, ty, ft, callee, values, homes, indirect, None)
 }
 
 fn dispatch_to(
@@ -1455,7 +1465,7 @@ fn dispatch_to(
     callee: List[ir.ValueId],
     values: List[List[ir.ValueId]],
     homes: List[Place],
-    writes: List[bool],
+    indirect: List[bool],
     known: Option[u32],
 ) -> Result[List[ir.ValueId], String] {
     let n = if ty == types.NEVER {
@@ -1493,9 +1503,9 @@ fn dispatch_to(
         } else {
             None
         }
-        if embeds(m, c, mut l, tid) && profitable_inline(m, c, mut l, tid, values, writes) {
+        if embeds(m, c, mut l, tid) && profitable_inline(m, c, mut l, tid, values, indirect) {
             let prev_calls = list.len(l.calls)
-            let out = embedded_with_env(m, c, mut l, tid, env, values, homes, writes)?
+            let out = embedded_with_env(m, c, mut l, tid, env, values, homes, indirect)?
             if list.len(l.calls) > prev_calls {
                 l.dispatches = true
             }
@@ -1507,7 +1517,18 @@ fn dispatch_to(
         } else {
             (check.NONE, n)
         }
-        let out = call_dispatch_target(m, c, mut l, tid, callee, values, homes, writes, base, held)?
+        let out = call_dispatch_target(
+            m,
+            c,
+            mut l,
+            tid,
+            callee,
+            values,
+            homes,
+            indirect,
+            base,
+            held,
+        )?
         if n <= 2 {
             return Ok(out)
         }
@@ -1526,7 +1547,7 @@ fn dispatch_to(
     }
     if share_dispatch(m, c, mut l, ft, targets) {
         let mut passed: List[ir.Arg] = ir.empty_list()
-        marshal(mut l, values, homes, writes, base, mut passed)?
+        marshal(mut l, values, homes, indirect, base, mut passed)?
         ir.push(mut passed, ir.ByValue(callee[0]))
         let ir.Direct(target) = helper(mut l, DISPATCH, ft) else {
             fail("missing dispatch helper")
@@ -1558,14 +1579,15 @@ fn dispatch_to(
                     "indirect_call",
                 )
             }
-        } else if embeds(m, c, mut l, tid) && profitable_inline(m, c, mut l, tid, values, writes) {
+        } else if embeds(m, c, mut l, tid)
+            && profitable_inline(m, c, mut l, tid, values, indirect) {
             let is_lifted = tid >= first && tid < first + list.len(c.lifted)
             let env: Option[ir.ValueId] = if is_lifted {
                 Some(callee[1])
             } else {
                 None
             }
-            let out = embedded_with_env(m, c, mut l, tid, env, values, homes, writes)?
+            let out = embedded_with_env(m, c, mut l, tid, env, values, homes, indirect)?
             if l.cur != None {
                 if n > 2 {
                     store_slots(mut l, base, out)
@@ -1576,7 +1598,18 @@ fn dispatch_to(
             }
             continue
         }
-        let out = call_dispatch_target(m, c, mut l, tid, callee, values, homes, writes, base, held)?
+        let out = call_dispatch_target(
+            m,
+            c,
+            mut l,
+            tid,
+            callee,
+            values,
+            homes,
+            indirect,
+            base,
+            held,
+        )?
         jump(mut l, join, out)
     }
     l.cur = Some(join)
