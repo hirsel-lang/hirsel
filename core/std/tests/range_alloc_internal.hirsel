@@ -1,56 +1,118 @@
-fn verify_tree(a: RangeAlloc, i: u64, lo: u64, hi: u64) -> (u64, u64) {
-    if i == 0 {
-        return (0, 0)
-    }
-    let n = view a.nodes[i]
-    assert(!n.live && n.offset >= lo && n.offset < hi)
-    let (lh, lc) = verify_tree(a, n.left, lo, n.offset)
-    let (rh, rc) = verify_tree(a, n.right, n.offset + n.size, hi)
-    assert(lh <= rh + 1 && rh <= lh + 1)
-    assert(n.height == 1 + order.max(lh, rh))
-    for k in 0u64 .. 64 {
-        let align = 1u64 << k
-        let skip = (align - n.offset % align) % align
-        let here = if skip >= n.size {
-            0u64
-        } else {
-            n.size - skip
-        }
-        let below = order.max(a.nodes[n.left].fit[k], a.nodes[n.right].fit[k])
-        assert(n.fit[k] == order.max(here, below))
-    }
-    (n.height, 1 + lc + rc)
-}
-
 fn verify(a: RangeAlloc) {
-    let (_, gaps) = verify_tree(a, a.root, 0, a.capacity)
+    let node_count = list.len(a.nodes)
     let mut at = a.tail
     let mut next = 0u64
     let mut end = a.capacity
-    let mut seen = 0u64
     let mut count = 0u64
+    let mut gaps = 0u64
+    let mut total_used = 0u64
+    let mut largest = 0u64
     while at != 0 {
+        assert(at < node_count && count < node_count)
         let n = view a.nodes[at]
         assert(n.next_addr == next && n.size > 0 && n.offset + n.size == end)
+        if n.next_addr != 0 {
+            assert(n.next_addr < node_count)
+            assert(a.nodes[n.next_addr].prev_addr == at)
+        }
+        if n.prev_addr != 0 {
+            assert(n.prev_addr < node_count)
+            assert(a.nodes[n.prev_addr].next_addr == at)
+        }
         if !n.live {
             assert(next == 0 || a.nodes[next].live)
-            seen += 1
+            gaps += 1
+            if n.size > largest {
+                largest = n.size
+            }
+        } else {
+            total_used += n.size
         }
         next = at
         end = n.offset
         at = n.prev_addr
         count += 1
     }
-    assert(end == 0 && seen == gaps)
-    assert(count + a.remaining + 1 == list.len(a.nodes))
+    assert(end == 0)
+    assert(total_used == a.used)
+    assert(count + a.remaining + 1 == node_count)
+
+    for word in 0u64 .. 8 {
+        let bits = a.masks[word]
+        assert(((a.top & (1u64 << word)) != 0) == (bits != 0))
+        for lane in 0u64 .. 64 {
+            let b = (word << 6) + lane
+            let has_head = if b < 496 {
+                a.heads[b] != 0
+            } else {
+                false
+            }
+            assert(((bits & (1u64 << lane)) != 0) == has_head)
+        }
+    }
+
+    let mut binned = 0u64
+    for b in 0u64 .. 496 {
+        let mut i = a.heads[b]
+        let mut prev = 0u64
+        let mut steps = 0u64
+        while i != 0 {
+            assert(i < node_count && steps < node_count)
+            let n = view a.nodes[i]
+            assert(!n.live && bin(n.size) == b && n.prev_bin == prev)
+            if prev != 0 {
+                assert(a.nodes[prev].next_bin == i)
+            }
+            let mut address = a.tail
+            let mut address_steps = 0u64
+            let mut found = false
+            while address != 0 {
+                assert(address < node_count && address_steps < node_count)
+                if address == i {
+                    found = true
+                }
+                address = a.nodes[address].prev_addr
+                address_steps += 1
+            }
+            assert(found)
+            for earlier in 0u64 .. b {
+                let mut other = a.heads[earlier]
+                let mut prior_steps = 0u64
+                while other != 0 {
+                    assert(other < node_count && other != i && prior_steps < node_count)
+                    other = a.nodes[other].next_bin
+                    prior_steps += 1
+                }
+            }
+            binned += 1
+            prev = i
+            i = n.next_bin
+            steps += 1
+        }
+        if a.heads[b] != 0 {
+            assert(a.heads[b] < node_count && a.nodes[a.heads[b]].prev_bin == 0)
+        }
+        assert(prev == 0 || a.nodes[prev].next_bin == 0)
+    }
+
+    assert(binned == gaps)
+    assert(largest_free(a) == largest && a.largest_size == largest)
+    if largest == 0 {
+        assert(a.largest == 0)
+    } else {
+        assert(a.largest != 0 && a.largest < node_count)
+        assert(!a.nodes[a.largest].live && a.nodes[a.largest].size == largest)
+        assert(bin(a.nodes[a.largest].size) < 496)
+    }
 }
 
 @test
-fn avl_order_balance_and_all_alignment_maxima() {
+fn tlsf_bins_masks_and_all_alignments() {
     let mut a = with_max_allocations(4096, 256)
     let mut held: List[Allocation] = []
     for i in 0u64 .. 256 {
         list.push(mut held, result.unwrap(alloc(mut a, 1 + i % 11, 1)))
+        verify(a)
     }
     for i in 0u64 .. 256 {
         result.unwrap(free(mut a, held[(i * 73) % 256]))
@@ -65,7 +127,7 @@ fn avl_order_balance_and_all_alignment_maxima() {
         verify(a)
         result.unwrap(free(mut a, first))
         verify(a)
-        reset(mut a)
+        a = with_max_allocations(4096, 256)
         verify(a)
     }
 }
@@ -74,9 +136,11 @@ fn avl_order_balance_and_all_alignment_maxima() {
 fn invalid_slot_and_epoch_rollover() {
     let mut a = with_max_allocations(32, 1)
     let mut h = result.unwrap(alloc(mut a, 32, 1))
+    verify(a)
     h.index = list.len(a.nodes)
     assert(free(mut a, h) == Error(DoubleFree))
     assert(used(a) == 32)
+    verify(a)
     a.epoch = 0xffffffffffffffff
     let old = a.owner
     reset(mut a)
@@ -104,7 +168,7 @@ fn fragmented_splits_reuse_every_slot() {
     }
     for h in held {
         result.unwrap(free(mut a, h))
+        verify(a)
     }
-    verify(a)
     assert(largest_free(a) == capacity(a))
 }
