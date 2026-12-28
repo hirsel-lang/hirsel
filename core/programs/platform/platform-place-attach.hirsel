@@ -1,0 +1,361 @@
+/// One `places` stream of a command-line program of an installed App, on the operator
+/// connection that carries it. The rights behind it are read again for every frame.
+type AttachedPlaces: send {
+    principal: OperatorIdentity,
+    tenant: String,
+    alias: String,
+    member: String,
+    slots: List[(String, u32)],
+    birth: Inline[u8, 41],
+}
+
+/// The birth of a member without a group. Two runs of the member are one holder, and an App
+/// that is installed again is another App.
+fn member_birth(install_id: Bytes, member: String) -> Inline[u8, 41] {
+    let mut raw = b"hirsel platform App member birth v1\x00"
+    list.append(mut raw, plan_bytes((clone(install_id), string.from(member))))
+    let digest = std.sha256.hash(raw)
+    let alphabet = b"abcdefghijklmnopqrstuvwxyz234567"
+    let mut birth: Inline[u8, 41] = [b'c'; 41]
+    let mut held = 0u32
+    let mut bits = 0u32
+    let mut at = 0u64
+    for i in 1u64 .. 41u64 {
+        if bits < 5u32 {
+            held = held << 8u32 | int.widen(digest[at])
+            bits += 8u32
+            at += 1u64
+        }
+        bits -= 5u32
+        birth[i] = alphabet[int.widen(held >> bits & 31u32)]
+        held = held & (1u32 << bits) - 1u32
+    }
+    birth
+}
+
+fn attached_child(conn: u64, birth: Inline[u8, 41]) -> launcher.Child {
+    launcher.Child(group: group_of(operator.birth_text(birth), 1u64), role: Serving(conn))
+}
+
+fn attached_to(h: Host, child: launcher.Child) -> Option[View[AttachedPlaces]] in h {
+    let Serving(conn) = child.role else {
+        return None
+    }
+    let held = map.get(h.attached, conn)?
+    if launcher.same_child(attached_child(conn, held.birth), child) {
+        Some(held)
+    } else {
+        None
+    }
+}
+
+/// The installed App behind a group: its installation, when the group's head has one.
+fn installed_app(
+    tx: store.Tx,
+    t: Tables,
+    name: String,
+) -> Result[Option[operator.InstallPlan], PlaceStop] {
+    let Some(app) = pst(store.fetch(tx, t.deployment_groups, name))? else {
+        return Ok(None)
+    }
+    let head = pst(store.fetch(tx, t.deployment_heads, app))? ?=> |_| PlaceDenied
+    let revision = pst(store.fetch(tx, t.deployment_revisions, head))? ?=> |_| PlaceDenied
+    match view revision.installation {
+        Some(state) => Ok(Some(clone(state.plan))),
+        None => Ok(None),
+    }
+}
+
+/// The holder key that an App member without a group has in `holders`.
+fn entry_holder(
+    tx: store.Tx,
+    t: Tables,
+    id: PlacesId,
+    holders: List[(String, List[operator.PlaceRight])],
+    birth: Inline[u8, 41],
+) -> Result[String, PlaceStop] {
+    let plan = installed_app(tx, t, id.root)? ?=> |_| PlaceDenied
+    let members = places_members(tx, t, id.root)?
+    for (holder, _) in holders {
+        let Some(key) = string.strip_prefix(holder, "@") else {
+            continue
+        }
+        if !hosts_member(members, key) && member_birth(plan.install_id, key) == birth {
+            return Ok(clone(holder))
+        }
+    }
+    Error(PlaceDenied)
+}
+
+fn hosts_member(members: List[(String, String)], key: String) -> bool {
+    for (hosted, _) in members {
+        if hosted == key {
+            return true
+        }
+    }
+    false
+}
+
+type EntrySeat: send {
+    root: String,
+    generation: u64,
+    birth: Inline[u8, 41],
+}
+
+/// Where the App's classes are registered whose present grants name the member.
+/// `PlaceGone` is an App that is not installed, `PlaceConflict` a member with its own group.
+fn entry_seat(
+    tx: store.Tx,
+    t: Tables,
+    tenant: String,
+    alias: String,
+    member: String,
+    slots: List[(String, u32)],
+) -> Result[EntrySeat, PlaceStop] {
+    let head = pst(store.fetch(tx, t.installations, install_key(tenant, alias)))? ?=> |_| PlaceGone
+    let revision = pst(store.fetch(tx, t.deployment_revisions, head))? ?=> |_| PlaceGone
+    if pst(store.fetch(tx, t.deployment_heads, revision.name))? != Some(clone(head)) {
+        return Error(PlaceGone)
+    }
+    let Some(state) = view revision.installation else {
+        return Error(PlaceGone)
+    }
+    let held = "@\(member)"
+    let mut is_live = false
+    let mut found: Option[EntrySeat] = None
+    for request in revision.requests {
+        let hosted = pst(store.fetch(tx, t.deployment_members, request))? ?=> |_| PlaceGone
+        if hosted.name == "\(revision.name)-\(member)" {
+            return Error(PlaceConflict)
+        }
+        let Some(g) = pst(store.fetch(tx, t.groups, hosted.name))? else {
+            continue
+        }
+        if group_is_place(g) || option.is_some(g.retiring) {
+            continue
+        }
+        is_live = true
+        if g.generation == 0u64 || option.is_some(found) {
+            continue
+        }
+        for (param, _) in slots {
+            let id = PlacesId(
+                root: clone(hosted.name),
+                generation: g.generation,
+                param: clone(param),
+            )
+            if names_holder(pst(store.fetch(tx, t.place_configs, id))?, held) {
+                found = Some(EntrySeat(
+                    root: clone(hosted.name),
+                    generation: g.generation,
+                    birth: member_birth(state.plan.install_id, member),
+                ))
+                break
+            }
+        }
+    }
+    if !is_live {
+        return Error(PlaceGone)
+    }
+    Ok(found ?=> |_| PlaceDenied)
+}
+
+fn names_holder(row: Option[PlacesRow], held: String) -> bool {
+    if let Some(config) = view row && config.open {
+        if let Some(policy) = view config.line.delegation {
+            if let Some(holders) = view policy.holders {
+                for (holder, _) in holders {
+                    if holder == held {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn attached_seat(
+    h: Host,
+    tenant: String,
+    alias: String,
+    member: String,
+    slots: List[(String, u32)],
+) -> Result[EntrySeat, PlaceStop] waits {
+    place_look(
+        h,
+        scoped fn(tx: store.Tx, t: Tables) -> Result[EntrySeat, PlaceStop] {
+            entry_seat(tx, t, tenant, alias, member, slots)
+        },
+    )
+}
+
+fn attached_caller(
+    h: Host,
+    child: launcher.Child,
+    held: AttachedPlaces,
+) -> Result[PlacesCaller, u8] waits {
+    let seat = attached_seat(h, held.tenant, held.alias, held.member, held.slots)
+        ?=> |stop| place_stop_status(stop)
+    if seat.birth != held.birth {
+        return Error(3u8)
+    }
+    Ok(PlacesCaller(
+        group: clone(child.group),
+        root: clone(seat.root),
+        at: place_identity(seat.generation, seat.birth),
+        wire_generation: ATTACHED_GENERATION,
+        holder: Some(seat.birth),
+        bindings: [],
+        slots: Some(clone(held.slots)),
+        attached: true,
+    ))
+}
+
+/// The number that a command's `HIRSEL_PLACES` binds its frames to. It names no namespace.
+const ATTACHED_GENERATION: u64 = 1
+
+fn open_attached(
+    mut h: Host,
+    conn: u64,
+    principal: OperatorIdentity,
+    tenant: String,
+    alias: String,
+    member: String,
+    slots: List[(String, u32)],
+) waits {
+    match attached_seat(h, tenant, alias, member, slots) {
+        Ok(seat) => {
+            map.insert(
+                mut h.attached,
+                conn,
+                AttachedPlaces(
+                    principal: clone(principal),
+                    tenant: clone(tenant),
+                    alias: clone(alias),
+                    member: clone(member),
+                    slots: clone(slots),
+                    birth: seat.birth,
+                ),
+            )
+            say(mut h, conn, PlacesFrameAnswer(b""), false)
+        },
+        Error(
+            PlaceGone,
+        ) => refuse(
+            mut h,
+            conn,
+            UnknownGroupClass, "App `\(alias)` of tenant `\(tenant)` is not installed on this host",
+        ),
+        Error(
+            PlaceConflict,
+        ) => refuse(
+            mut h,
+            conn,
+            DeniedClass, "`\(member)` of App `\(alias)` runs on this host, so no command can hold its Places",
+        ),
+        Error(
+            PlaceDenied,
+        ) => refuse(
+            mut h,
+            conn,
+            DeniedClass, "the installed App `\(alias)` of tenant `\(tenant)` grants `\(member)` no Places",
+        ),
+        Error(
+            PlaceUnpublished | PlaceBusy | PlaceFull(..) | PlaceUnassigned | PlaceStore(_),
+        ) => refuse(mut h, conn, StoreClass, "the catalog could not be read"),
+    }
+}
+
+/// One frame of an attached stream. The operator's key is checked before the launcher sees it.
+fn attached_asked(
+    mut h: Host,
+    conn: u64,
+    principal: OperatorIdentity,
+    body: Bytes,
+    now: Now,
+) -> List[launcher.Request] waits {
+    h.clock_s = now.wall_ms / 1000u64
+    h.observed_ms = now.wall_ms
+    h.observed_mono_ns = now.mono_ns
+    let mut out: List[launcher.Request] = list.new()
+    if let Key(key) = principal {
+        match deployment_get(h, h.t.operator_keys, key) {
+            Ok(Some(true)) => (),
+            Ok(Some(false) | None) => {
+                end_attached(mut h, conn, DeniedClass, "operator key is not enrolled", mut out)
+                return out
+            },
+            Error(_) => {
+                end_attached(mut h, conn, StoreClass, "the catalog could not be read", mut out)
+                return out
+            },
+        }
+    }
+    let size = list.len(body)
+    if size == 0u64 || size > launcher.PLACES_FRAME_BYTES {
+        end_attached(mut h, conn, ProtocolClass, "invalid Places frame", mut out)
+        return out
+    }
+    if let Some(held) = map.get(h.attached, conn) {
+        list.push(mut out, PlacesCarry(attached_child(conn, held.birth), Some(clone(body))))
+    }
+    out
+}
+
+/// What the launcher answers on an attached stream. `None` is its end.
+fn attached_answered(mut h: Host, child: launcher.Child, take body: Option[Bytes]) {
+    let Serving(conn) = child.role else {
+        return
+    }
+    if option.is_none(attached_to(h, child)) {
+        return
+    }
+    if let Some(take frame) = take body {
+        say(mut h, conn, PlacesFrameAnswer(take frame), false)
+    } else {
+        let _ = map.remove(mut h.attached, conn)
+        refuse(mut h, conn, ProtocolClass, "the Places stream broke its protocol")
+    }
+}
+
+fn detach_places(mut h: Host, conn: u64, mut out: List[launcher.Request]) {
+    if let Some(held) = map.remove(mut h.attached, conn) {
+        list.push(mut out, PlacesCarry(attached_child(conn, held.birth), None))
+    }
+}
+
+fn end_attached(
+    mut h: Host,
+    conn: u64,
+    class: operator.Class,
+    why: String,
+    mut out: List[launcher.Request],
+) {
+    detach_places(mut h, conn, mut out)
+    refuse(mut h, conn, class, why)
+}
+
+/// Ends the attached streams of one operator key, or of every operator.
+fn end_attached_of(
+    mut h: Host,
+    key: Option[Bytes],
+    class: operator.Class,
+    why: String,
+    mut out: List[launcher.Request],
+) {
+    let mut ended: List[u64] = list.new()
+    for (conn, held) in h.attached {
+        let is_named = match (view key, view held.principal) {
+            (Some(one), Key(holder)) => one == holder,
+            (Some(_), Uid(_)) => false,
+            (None, _) => true,
+        }
+        if is_named {
+            list.push(mut ended, conn)
+        }
+    }
+    for conn in ended {
+        end_attached(mut h, conn, class, why, mut out)
+    }
+}
