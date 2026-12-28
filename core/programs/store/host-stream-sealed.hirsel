@@ -198,10 +198,41 @@ fn stream_sealed_tail_epoch(
     )
 }
 
+// X's slice of one batch of a tail, or the `low` that retired the batch.
+type SealedSlice = SliceRow(format.BatchRow) | SliceNone | SliceRetired(u64)
+
+// A 404 inside a tail X's head holds (§12.11.8): a batch below `low` holds
+// nothing of X, so the walk goes on at `low`; any other is lost. The caller's
+// conditional head write or writer probe catches a moved head.
+fn stream_sealed_absent(
+    mut client: s3.Client,
+    dir: String,
+    key: String,
+    sid: Id,
+    authority_kind: u8,
+    inc: u64,
+    seq: u64,
+    deadline: u64,
+) -> Result[SealedSlice, store.Error] waits {
+    let mut lane = stream_reader_lane(sid, authority_kind)?
+    lane.dir = types.capacity(
+        bound bytes format.round8(string.byte_len(dir)) {
+            string.from(dir)
+        },
+    )?
+    stream_reg_read(mut lane, mut client, deadline)?
+    if lane.reg.low_inc == inc && seq < lane.reg.low_seq {
+        return Ok(SliceRetired(lane.reg.low_seq))
+    }
+    Error(format.disk_fault(key, 0, Absent))
+}
+
 fn stream_sealed_fetch_slice(
     mut client: s3.Client,
     mut buffers: TailBuffers,
+    dir: String,
     key: String,
+    authority_kind: u8,
     sid: Id,
     inc: u64,
     seq: u64,
@@ -209,10 +240,10 @@ fn stream_sealed_fetch_slice(
     tail_epoch: u64,
     reserve: u64,
     deadline: u64,
-) -> Result[Option[format.BatchRow], store.Error] waits {
+) -> Result[SealedSlice, store.Error] waits {
     stream_at_root(
         mut client,
-        scoped fn(mut c: s3.Client) -> Result[Option[format.BatchRow], store.Error] waits {
+        scoped fn(mut c: s3.Client) -> Result[SealedSlice, store.Error] waits {
             if let None = sealed_range(
                 reserve,
                 mut c,
@@ -222,7 +253,16 @@ fn stream_sealed_fetch_slice(
                 mut buffers.index,
                 deadline,
             )? {
-                return Error(format.disk_fault(key, 0, Absent))
+                return stream_sealed_absent(
+                    mut c,
+                    dir,
+                    key,
+                    sid,
+                    authority_kind,
+                    inc,
+                    seq,
+                    deadline,
+                )
             }
             let mut batch_index = match manifest.stream_batch_head(
                 key,
@@ -269,10 +309,10 @@ fn stream_sealed_fetch_slice(
                         return Error(format.disk_fault(key, row.offset, Absent))
                     }
                     format.stream_slice_check(key, row, buffers.slice)?
-                    return Ok(Some(row))
+                    return Ok(SliceRow(row))
                 }
             }
-            Ok(None)
+            Ok(SliceNone)
         },
     )
 }
@@ -326,7 +366,9 @@ pkg fn stream_settle_sealed_core(
             let fetched = stream_sealed_fetch_slice(
                 mut client,
                 mut tail_bufs,
+                dir,
                 key,
+                history.register_head(register).authority_kind,
                 st.tail.sid,
                 st.tail.inc,
                 seq,
@@ -335,7 +377,14 @@ pkg fn stream_settle_sealed_core(
                 0,
                 due,
             )?
-            if let Some(row) = fetched {
+            if let SliceRetired(low) = fetched {
+                if low > st.cutoff {
+                    return Error(format.disk_fault(key, 0, Absent))
+                }
+                seq = low
+                continue
+            }
+            if let SliceRow(row) = fetched {
                 let skip: u64 = if seq == st.tail.from_seq {
                     int.widen(st.tail.from_frame)
                 } else {
@@ -465,6 +514,7 @@ pkg fn stream_settle_sealed_core(
 }
 
 // Collect only this Place's frames after its settlement cursor in the batch.
+// Returns the next batch to read: `low` when this one is retired.
 fn reclaim_batch_packs(
     mut client: s3.Client,
     mut buffers: TailBuffers,
@@ -472,10 +522,11 @@ fn reclaim_batch_packs(
     tail: format.StreamRef,
     seq: u64,
     store: store.StoreId,
+    authority_kind: u8,
     epoch: u64,
     mut keep: Map[String, ()],
     deadline: u64,
-) -> Result[(), store.Error] waits {
+) -> Result[u64, store.Error] waits {
     let dir = stream_key(root, stream_dir(tail.sid))
     let mut name = string.with_capacity(48)
     format.stream_batch_key(mut name, tail.inc, seq)
@@ -483,7 +534,9 @@ fn reclaim_batch_packs(
     let row = stream_sealed_fetch_slice(
         mut client,
         mut buffers,
+        dir,
         key,
+        authority_kind,
         tail.sid,
         tail.inc,
         seq,
@@ -492,7 +545,10 @@ fn reclaim_batch_packs(
         RECLAIM_RESERVE,
         deadline,
     )?
-    if let Some(found) = row {
+    if let SliceRetired(low) = row {
+        return Ok(low)
+    }
+    if let SliceRow(found) = row {
         let skip: u64 = if seq == tail.from_seq {
             int.widen(tail.from_frame)
         } else {
@@ -531,7 +587,7 @@ fn reclaim_batch_packs(
             return Error(format.disk_fault(key, found.offset, Malformed))
         }
     }
-    Ok(())
+    Ok(seq + 1)
 }
 
 pkg fn reclaim_attached_packs(
@@ -565,26 +621,24 @@ pkg fn reclaim_attached_packs(
             },
         )?
         let mut seq = st.tail.from_seq
-        loop limit int.saturating_sub(st.cutoff, seq) + 1 {
+        while seq <= st.cutoff limit int.saturating_add(st.cutoff, 1) {
             visit(
                 scoped fn(mut client: s3.Client, deadline: u64) -> Result[(), store.Error] waits {
-                    reclaim_batch_packs(
+                    seq = reclaim_batch_packs(
                         mut client,
                         mut buffers,
                         root,
                         st.tail,
                         seq,
                         head.store,
+                        head.authority_kind,
                         epoch,
                         mut keep,
                         deadline,
-                    )
+                    )?
+                    Ok(())
                 },
             )?
-            if seq == st.cutoff {
-                break
-            }
-            seq += 1
         }
     }
     if let Some(tail) = attach.live {
@@ -594,17 +648,22 @@ pkg fn reclaim_attached_packs(
             position = seq + 1
             visit(
                 scoped fn(mut client: s3.Client, deadline: u64) -> Result[(), store.Error] waits {
-                    reclaim_batch_packs(
+                    let next = reclaim_batch_packs(
                         mut client,
                         mut buffers,
                         root,
                         tail,
                         seq,
                         head.store,
+                        head.authority_kind,
                         head.pair.epoch,
                         mut keep,
                         deadline,
-                    )
+                    )?
+                    if next != position {
+                        return Error(format.disk_fault("batch", 0, Absent))
+                    }
+                    Ok(())
                 },
             )?
         }
