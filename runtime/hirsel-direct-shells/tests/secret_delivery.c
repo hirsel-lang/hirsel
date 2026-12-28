@@ -136,12 +136,15 @@ static Outcome deliver(Word ctx, uint8_t mode, Word handle, Word secret) {
     return send_until(ctx, mode, handle, secret, now() + 2000000000);
 }
 
-// Mode 13 holds one offset for each Secret.
-static Outcome place(Word ctx, Word handle, Word *secrets, Word n, Word offsets) {
+// Modes 13 (stdout) and 14 (a child's stdin) hold one offset for each Secret.
+static Outcome place_in(Word ctx, uint8_t mode, Word handle, Word *secrets, Word n, Word offsets) {
     Word at[] = {2, 4};
     Buffer wire = {"<<>>", 4, 4}, ids = {secrets, n, n}, marks = {at, offsets, 2};
     Word words[] = {(Word)&wire, (Word)&ids, (Word)&marks, 1, 3, now() + 2000000000};
-    return OP(13, handle, words);
+    return OP(mode, handle, words);
+}
+static Outcome place(Word ctx, Word handle, Word *secrets, Word n, Word offsets) {
+    return place_in(ctx, 13, handle, secrets, n, offsets);
 }
 
 static int in, out, stdout_end;
@@ -297,13 +300,19 @@ static void sends(Word ctx, Word cfg) {
     fails(deliver(ctx, 8, pipes[0], mac), DENIED);
     fails(deliver(ctx, 8, pipes[1], ids[0]), DENIED);
     fails(deliver(ctx, 8, 5, ids[0]), DENIED);
+    fails(place_in(ctx, 14, pipes[0], &mac, 1, 1), DENIED);
+    fails(place_in(ctx, 14, pipes[1], ids, 1, 1), DENIED);
+    fails(place_in(ctx, 14, 5, ids, 1, 1), DENIED);
+    fails(place(ctx, pipes[0], ids, 1, 1), DENIED);
     ok(deliver(ctx, 8, pipes[0], ids[0]));
+    ok(place_in(ctx, 14, pipes[0], ids, 1, 1));
     hirsel_core_socket_drop(ctx, pipes[0]);
     pipes[0] = 0;
     char data[64];
     Buffer got = {data, 0, sizeof data};
     while (ok(hirsel_core_host_recv_bounded(ctx, pipes[1], &got, 64, 0, 0, 0, 0))) {}
-    assert(got.len == sizeof TOKEN + 3 && !memcmp(data, "<<" TOKEN ">>", got.len));
+    static const char twice[] = "<<" TOKEN ">><<" TOKEN ">>";
+    assert(got.len == sizeof twice - 1 && !memcmp(data, twice, got.len));
     finish(ctx, proc, pipes);
 
     // Another approved role, a plain pipe and a child that is gone all refuse.

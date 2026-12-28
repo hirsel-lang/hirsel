@@ -406,9 +406,22 @@ grants: Some([Stdout, Disclose("stdout_plain from vault,seal")])
 ```
 
 The rule travels in the recipe as the second value of that `Stdout` grant. The host checks each
-send against the copy it read at launch, which the Place cannot reach. A code recipe does not
-carry `exec.send_secret`, so `hirsel dev` and `hirsel deploy` refuse an App whose Place calls it,
-and name the call.
+send against the copy it read at launch, which the Place cannot reach.
+
+A Place that holds `Exec` declares a `host_stdin` rule next to it, starts the child with
+`Delivery(<role>)` as standard input, and calls `exec.send_secret`:
+
+```text
+grants: Some([
+    Exec(policy: "tools.hdata", profiles: ["publish"]),
+    Secret(parameter: "token", source: Sealed("token"), policy: "host_stdin(publish)"),
+    Disclose("host_stdin(publish) from vault"),
+])
+```
+
+`Exec` gives the Place a process of its own. The rule travels in the recipe after the profiles of
+that `Exec` grant, and the review shows both. The host checks the start and each send against its
+own copy of the rules.
 
 **Warning: in an App, `stdout_plain` puts the secret in the host's log.** The log is on disk, and
 anyone who can read it can read the secret. A Place has no output stream of its own, in a pack

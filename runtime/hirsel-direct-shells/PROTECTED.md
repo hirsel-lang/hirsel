@@ -113,7 +113,7 @@ five words: account, payer, scope, expiry in wall milliseconds, and generation.
 
 # Terminal, plaintext delivery and capture
 
-`hirsel_core_secret_delivery_io` marks modes 5 to 9 and 13 of op 254. A run that records refuses all
+`hirsel_core_secret_delivery_io` marks modes 5 to 9, 13 and 14 of op 254. A run that records refuses all
 of them before any other check, so no terminal, stream or child is touched: modes 5 and 6
 return `0x4000000300000008`, the others return 1.
 
@@ -124,13 +124,15 @@ return `0x4000000300000008`, the others return 1.
 | 7 send to stdout | Stdout (5) | `wire*, secrets*, marks*, until, 0, 0` | 0 |
 | 8 send to a child | stdin pipe with a role | `wire*, secrets*, marks*, until, 0, 0` | 0 |
 | 13 send to stdout | Stdout (5) | `wire*, secrets*, offsets*, until` | 0 |
+| 14 send to a child | stdin pipe with a role | `wire*, secrets*, offsets*, until` | 0 |
 | 9 capture | Stdin (7) or a child's output pipe | `descriptor*, keys*, operands*, stage_out*, framing, max_bytes, until` | 0, or 1 if the input ended before its first byte |
 
 `until` is `kind, clock, deadline_ns`. `out_bytes`, `uses`, `wire`, `secrets` and `marks` are
 borrowed `{pointer, length, capacity}` headers. The last three are the arguments of
-`hirsel_core_host_send_secret`. Mode 13 serves code recipes. `offsets` holds one position in
-`wire` for each secret, and errors are those of mode 7. In a packed Place it writes to the
-worker's log instead of a descriptor. A deadline in modes 7, 8 and 13 needs the monotonic clock (3).
+`hirsel_core_host_send_secret`. Modes 13 and 14 serve code recipes. `offsets` holds one position in
+`wire` for each secret, and errors are those of mode 7. In a packed Place mode 13 writes to the
+worker's log instead of a descriptor, and mode 14 has no pipe to write to. A deadline in modes 7,
+8, 13 and 14 needs the monotonic clock (3).
 
 | Error | Modes 5 and 6 | Modes 7 and 8 | Mode 9 |
 |---:|---|---|---|
