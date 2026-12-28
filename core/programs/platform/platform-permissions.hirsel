@@ -984,9 +984,12 @@ type AppCall {
     deadline: u64,
     grant: Bytes,
     first_write: Option[(Bytes, store.GrantReceipt)],
+    may_write: bool,
     kind: AppDeliveryKind,
     selection: operator.AppSelection,
 }
+
+type AppStanding: key = StillHeld | OutOfTime | Withdrawn
 
 fn expire_sessions(mut h: Host, caller: Option[Bytes]) waits {
     let mut stale: List[Bytes] = list.new()
@@ -1283,6 +1286,10 @@ fn app_deliver(
     let (take checked, index, take release, take name) = take target
     let offer = clone(checked.offers[index])
     let writing = offer.kind == Transact
+    let may_write = match offer.kind {
+        Compute | Query => false,
+        Transact | runner.Granted | Room | runner.Event => true,
+    }
     if list.len(args) > offer.args_max {
         return Error(app_denied())
     }
@@ -1318,7 +1325,7 @@ fn app_deliver(
         return Error(DeploymentInvalid("application delivery exceeds the lifecycle frame limit"))
     }
     if map.len(h.calls.apps) >= 1024u64 {
-        return Error(DeploymentWait("application call capacity"))
+        return Error(DeploymentWait("the host has no room for another App call now"))
     }
     let origin = h.calls.origin ?=> |_| app_denied()
     if grant.until_ms <= h.observed_ms {
@@ -1352,6 +1359,7 @@ fn app_deliver(
             place: clone(place),
             grant: clone(grant.grant),
             first_write: take first_write,
+            may_write,
             kind,
             selection: clone(selection),
         ),
@@ -1796,40 +1804,61 @@ fn app_reply_allowed(h: Host, session: AppSession, call: AppCall) -> bool waits 
 }
 
 fn app_pending_current(h: Host, call: AppCall) -> bool waits {
+    app_standing(h, call) == StillHeld
+}
+
+fn app_standing(h: Host, call: AppCall) -> AppStanding waits {
+    if h.observed_mono_ns >= call.deadline {
+        return OutOfTime
+    }
     if call.kind != OwnerInvoke {
         let Some(guest) = map.get(h.guests, call.grant) else {
-            return false
+            return Withdrawn
         }
-        return guest.redeemed
-            && h.observed_mono_ns < call.deadline
+        return if guest.redeemed
             && plan_bytes(guest.selection) == plan_bytes(call.selection)
-            && result.is_ok(guest_offer(h, guest))
+            && result.is_ok(guest_offer(h, guest)) {
+            StillHeld
+        } else {
+            Withdrawn
+        }
     }
     let Some(session) = map.get(h.sessions, call.grant) else {
-        return false
+        return Withdrawn
     }
-    if h.observed_mono_ns >= call.deadline
-        || !app_live(h, session, session.grant)
-        || !app_reply_allowed(h, session, call) {
-        return false
+    if !app_live(h, session, session.grant) || !app_reply_allowed(h, session, call) {
+        return Withdrawn
     }
-    match view session.caller {
+    let held = match view session.caller {
         DirectCaller => true,
         PairedCaller(ref_id: id, install_id: install) => {
             let Ok((row, manager)) = app_pairing(h, id) else {
-                return false
+                return Withdrawn
             }
             row.install_id == install && session.manager == manager
         },
         HostedCaller(caller) => {
             let Some((child, _)) = view call.place else {
-                return false
+                return Withdrawn
             }
             let Serving(gen) = child.role else {
-                return false
+                return Withdrawn
             }
             run_gen(h, caller.place) == Some(gen) && app_hosted_current(h, session, caller)
         },
+    }
+    if held {
+        StillHeld
+    } else {
+        Withdrawn
+    }
+}
+
+fn app_lost(call: AppCall, standing: AppStanding) -> String {
+    match standing {
+        OutOfTime if call.may_write => "the call ran out of time and may still have been applied",
+        OutOfTime => "the call ran out of time; it changes no data, so it is safe to repeat",
+        StillHeld | Withdrawn => "application call outcome unknown",
     }
 }
 
@@ -1842,7 +1871,12 @@ fn app_answer(
     let Some(call) = map.remove(mut h.calls.apps, ticket) else {
         return
     }
-    let current = app_pending_current(h, call)
+    let standing = if reply == b"\x14" {
+        OutOfTime
+    } else {
+        app_standing(h, call)
+    }
+    let current = standing == StillHeld
     let paused = reply == app_pause_reply()
     let mut released = false
     if let Some((key, binding)) = view call.first_write {
@@ -1875,7 +1909,7 @@ fn app_answer(
                 "The App is changing versions. This call was not applied. Retry with the same request ID.",
             )
         } else {
-            refuse(mut h, call.conn, BusyClass, "application call outcome unknown")
+            refuse(mut h, call.conn, BusyClass, app_lost(call, standing))
         }
         return
     }
@@ -1884,7 +1918,7 @@ fn app_answer(
             if current {
                 PLACE_OK
             } else {
-                PLACE_DENIED
+                PLACE_UNAVAILABLE
             },
         )
         if current {
@@ -1895,8 +1929,10 @@ fn app_answer(
         refuse(mut h, call.conn, BusyClass, "guest subscription ended")
     } else if current {
         say(mut h, call.conn, AppResultAnswer(take reply), true)
-    } else {
+    } else if call.kind == GuestSubscribe {
         deployment_refuse(mut h, call.conn, app_denied())
+    } else {
+        refuse(mut h, call.conn, BusyClass, app_lost(call, standing))
     }
 }
 
@@ -1908,15 +1944,19 @@ fn app_pause_reply() -> Bytes {
 }
 
 fn app_cancel(mut h: Host, conn: Option[u64], reset: bool, mut out: List[launcher.Request]) waits {
-    let mut expired: List[runner.HubTicket] = list.new()
+    let mut expired: List[(runner.HubTicket, AppStanding)] = list.new()
     for (ticket, call) in h.calls.apps {
-        if reset
-            || (conn == Some(call.conn) && option.is_none(call.place))
-            || (option.is_none(conn) && !app_pending_current(h, call)) {
-            list.push(mut expired, ticket)
+        let ended = reset || (conn == Some(call.conn) && option.is_none(call.place))
+        let standing = if ended || option.is_some(conn) {
+            StillHeld
+        } else {
+            app_standing(h, call)
+        }
+        if ended || standing != StillHeld {
+            list.push(mut expired, (ticket, standing))
         }
     }
-    for ticket in expired {
+    for (ticket, standing) in expired {
         if let Some(call) = map.remove(mut h.calls.apps, ticket) {
             if let Some((child, n)) = view call.place {
                 if !reset {
@@ -1928,7 +1968,7 @@ fn app_cancel(mut h: Host, conn: Option[u64], reset: bool, mut out: List[launche
             } else if option.is_none(conn) && call.kind == GuestSubscribe {
                 deployment_refuse(mut h, call.conn, app_denied())
             } else if option.is_none(conn) {
-                refuse(mut h, call.conn, BusyClass, "application call outcome unknown")
+                refuse(mut h, call.conn, BusyClass, app_lost(call, standing))
             }
             if !reset {
                 list.push(mut out, Command(clone(call.target), HostCallCancel(ticket)))

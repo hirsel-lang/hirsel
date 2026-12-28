@@ -740,6 +740,13 @@ new request against the serving release with its current approval. A lost
 reply, cancellation, competing dispatch or restart leaves the original
 binding in place. A pause on a later attempt cannot settle an earlier one.
 
+A call that has no answer ten seconds after dispatch, or when its session ends,
+ran out of time. The host reports this as a busy refusal, never as missing
+permission. A query or compute entry changes no data, so the call is safe to
+repeat. Any other call may still have been applied. For a recovered transaction,
+send the same request again to read its outcome. For an unrecovered one, read
+the App's data first. A hosted caller receives `platform.hosted.Uncertain`.
+
 ### Calls from a serving Place
 
 The host opens the caller's session with `AppHostedSessionAsk` and approves the
