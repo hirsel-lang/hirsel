@@ -41,7 +41,7 @@ fn activation_key() -> std.codec.Key[(u64, u64)] {
     std.codec.key_make(put_activation, take_activation, activation_schema)
 }
 
-fn launched(mut h: Host, c: launcher.Child) {
+fn launched(mut h: Host, c: launcher.Child, now: Now, mut out: List[launcher.Request]) waits {
     let Serving(gen) = c.role else {
         return
     }
@@ -66,7 +66,76 @@ fn launched(mut h: Host, c: launcher.Child) {
                 planned_bytes: r.planned_bytes,
             )),
         )
+        started_without_runner(mut h, name, c.group.incarnation, gen, now, mut out)
     }
+}
+
+/// Nothing tells the host that a program without a Runner is ready, so its start does.
+fn started_without_runner(
+    mut h: Host,
+    name: String,
+    incarnation: u64,
+    gen: u64,
+    now: Now,
+    mut out: List[launcher.Request],
+) waits {
+    let g = match group_row(h, name) {
+        Ok(Some(g)) if g.incarnation == incarnation && !g.describes => g,
+        Ok(None | Some(..)) => return,
+        Error(_) => {
+            fail_catalog(mut h)
+            return
+        },
+    }
+    let made = {
+        let t = view h.t
+        store.run(
+            mut h.db,
+            None,
+            (store.copy_env(name), store.copy_env(t), incarnation, gen),
+            fn(mut tx, call_env) -> Result[(), Refused] {
+                let found = st(store.fetch(tx, call_env.1.groups, call_env.0))? ?=> |_| Unknown
+                if found.incarnation != call_env.2 {
+                    return Error(Unknown)
+                }
+                let mut g = found
+                if let Some(d) = st(store.fetch(tx, call_env.1.active, call_env.0))? {
+                    if let Some(
+                        RequestRow(status: Done(AwaitStorePhase(report)), group, ..),
+                    ) = st(store.fetch(tx, call_env.1.requests, d))? {
+                        if group.incarnation == g.incarnation {
+                            let phase: operator.Phase = InstalledPhase(
+                                g.activation,
+                                clone(g.assembly),
+                                clone(report),
+                            )
+                            finish_request(mut tx, call_env.1, call_env.0, d, phase)?
+                        }
+                    }
+                }
+                g.opened = Some(g.activation)
+                deployment_genesis_receipt(mut tx, call_env.1, g, Some(call_env.3))?
+                st(store.put(mut tx, call_env.1.groups, call_env.0, g))
+            },
+        )
+    }
+    if let Error(_) = decided(mut h, take made) {
+        fail_catalog(mut h)
+        return
+    }
+    let mut v = vol_read(h, name)
+    if let Some(run) = replace(mut v.run, None) {
+        let mut ready = run
+        ready.phase = Ready(now.mono_ns)
+        v.run = Some(ready)
+    }
+    vol_put(mut h, name, take v)
+    if let Error(_) = install_opened(mut h, name, g, mut out) {
+        fail_catalog(mut h)
+        return
+    }
+    drive_waiting_cuts(mut h, Some(string.from(name)), now, mut out)
+    record_event(mut h, incarnation, Some(gen), Some(g.activation), None, ReadyLifecycle)
 }
 
 fn status_text(s: launcher.Status) -> String {
@@ -2246,6 +2315,7 @@ fn recover_children(
             let phase: Phase = match s.phase {
                 Pending => Requested,
                 Started if routable && s.store_accepted => Ready(now.mono_ns),
+                Started if !group.describes && option.is_some(group.opened) => Ready(now.mono_ns),
                 launcher.Started | launcher.Exited(..) => Started
             }
             // What the host before this one kept it awake for is over.
@@ -2264,6 +2334,11 @@ fn recover_children(
                     planned_bytes: place_planned_bytes(group),
                 )),
             )
+            if let Started = phase {
+                if let Started = s.phase {
+                    started_without_runner(mut h, name, c.group.incarnation, gen, now, mut out)
+                }
+            }
         } else if let Some(p) = candidate {
             let Some(d) = pending else {
                 continue

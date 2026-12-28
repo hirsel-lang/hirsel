@@ -125,15 +125,12 @@ fn admitted(
         fail_request(mut h, request, ConflictClass, "the approved group predecessor changed")
         return
     }
-    if !summary.describes && asks_describe(h, name, d.genesis, request, row) {
-        list.push(mut out, Release(a))
-        fail_request(
-            mut h,
-            request,
-            DeniedClass,
-            "the program did not describe itself: its main never calls runner.launch_factory or runner.launch_server",
-        )
-        return
+    if !summary.describes {
+        if let Some(refusal) = undescribed_refusal(h, name, g, request, row) {
+            list.push(mut out, Release(a))
+            fail_request(mut h, request, DeniedClass, refusal)
+            return
+        }
     }
     let Some((_, gate, foreign, exec, _)) = admission_ask(row.begin) else {
         list.push(mut out, Release(a))
@@ -143,7 +140,8 @@ fn admitted(
     let next = requested_row(row.begin, g)
     let restarts = process_changes(g, next)
     if let Some(m) = next.memory {
-        let beside = if restarts {
+        let beside = if restarts
+            || (!d.genesis && replaces_unopened(h, name, g, summary.describes)) {
             0u64
         } else {
             summary.old_root_limit
@@ -310,8 +308,13 @@ fn admitted(
         None
     }
     let dedicated = option.is_some(summary.dedicated)
-    if option.is_some(baseline) || option.is_some(summary.gate) || dedicated != row.dedicated {
-        if let Error(e) = record_admission(mut h, request, summary.gate, baseline, dedicated) {
+    if option.is_some(baseline)
+        || option.is_some(summary.gate)
+        || dedicated != row.dedicated
+        || summary.describes != row.describes {
+        if let Error(
+            e,
+        ) = record_admission(mut h, request, summary.gate, baseline, dedicated, summary.describes) {
             list.push(mut out, Release(a))
             fail_request(mut h, request, class_of(e), refused_text(e))
             return
@@ -390,33 +393,50 @@ fn root_assembly(
     if let RecoveredInput(_) = row.input {
         return Assemble(adm.attempt, take prefix, h.policy.admission_ms)
     }
-    if adm.genesis && !dedicated && asks_describe(h, name, true, adm.request, row) {
+    if adm.genesis && !dedicated && first_describes(h, name, adm.request, row) {
         return AssembleDescribe(adm.attempt, take prefix, h.policy.admission_ms)
     }
     Assemble(adm.attempt, take prefix, h.policy.admission_ms)
 }
 
-/// Whether the release of `row` has to describe itself before it installs. Another first install
-/// starts without that, so its program may hold no Runner.
-fn asks_describe(
-    h: Host,
-    name: String,
-    genesis: bool,
-    request: Bytes,
-    row: RequestRow,
-) -> bool waits {
-    if let RecoveredInput(_) = row.input {
-        return false
-    }
-    if !genesis {
-        return first_start_failed(h, name)
-    }
+/// Whether a first install of `row` has to describe itself. Another one starts without that, so
+/// its program may hold no Runner.
+fn first_describes(h: Host, name: String, request: Bytes, row: RequestRow) -> bool waits {
     needs_root_description(row.begin)
         || needs_registration_review(h, name, request)
         || match approved_offers(h, name) {
             Ok(offers) => !list.is_empty(offers),
             Error(_) => true,
         }
+}
+
+fn undescribed_refusal(
+    h: Host,
+    name: String,
+    g: GroupRow,
+    request: Bytes,
+    row: RequestRow,
+) -> Option[String] waits {
+    if let RecoveredInput(_) = row.input {
+        return None
+    }
+    if option.is_some(g.store_id) || g.activation != 0u64 {
+        return Some(
+            "the installed release keeps a Store, and this program has no Runner to open it: its main never calls runner.launch_factory or runner.launch_server",
+        )
+    }
+    if first_describes(h, name, request, row) {
+        return Some(
+            "the program did not describe itself: its main never calls runner.launch_factory or runner.launch_server",
+        )
+    }
+    None
+}
+
+/// Whether the next release takes the place of the installed one at activation 0. Neither side
+/// can hand over a Store then, so there is no cutover.
+fn replaces_unopened(h: Host, name: String, g: GroupRow, describes: bool) -> bool waits {
+    unopened(g) && (!describes || !g.describes || run_failed(vol_read(h, name), None))
 }
 
 type AssemblyEvidence = PlainAssembly | PackedDescription(Bytes) | RecoveryEvidence(Bytes)
@@ -595,7 +615,33 @@ fn assembled(
         )
         return
     }
-    if first_start_failed(h, name) {
+    let Ok(Some(installed)) = group_row(h, name) else {
+        list.push(mut out, Release(a))
+        fail_request(mut h, request, UnknownGroupClass, "the group was removed")
+        return
+    }
+    if replaces_unopened(h, name, installed, row.describes) {
+        if !row.describes {
+            install_first(
+                mut h,
+                name,
+                take request,
+                attempt,
+                incarnation,
+                FirstInstall(
+                    key: clone(key),
+                    digest: clone(digest),
+                    fetch_ns,
+                    assemble_ns,
+                    work: clone(work),
+                    selected: None,
+                ),
+                None,
+                now,
+                mut out,
+            )
+            return
+        }
         template_describe(
             mut h,
             name,
@@ -710,6 +756,7 @@ fn record_admission(
     green: Option[launcher.Green],
     baseline: Option[operator.Decision],
     dedicated: bool,
+    describes: bool,
 ) -> Result[(), Refused] waits {
     let made = {
         let t = view h.t
@@ -723,7 +770,7 @@ fn record_admission(
                 store.copy_env(t),
                 store.copy_env(g),
                 store.copy_env(approved),
-                dedicated,
+                (dedicated, describes),
             ),
             fn(mut tx, call_env) -> Result[(), Refused] {
                 let Some(found) = st(store.fetch(tx, call_env.1.requests, call_env.0))? else {
@@ -733,7 +780,8 @@ fn record_admission(
                 if let Done(_) = row.status {
                     return Ok(())
                 }
-                row.dedicated = call_env.4
+                row.dedicated = call_env.4.0
+                row.describes = call_env.4.1
                 row.gate = clone(call_env.2)
                 if let Some(facts) = call_env.3 {
                     row.admission_plan = Some(clone(facts))
@@ -1008,6 +1056,7 @@ fn unadmitted(
             | platform.Describing(..)
             | platform.RecordingFirst(..)
             | platform.FirstTakeover(..)
+            | platform.EndingOld(_)
             | HandingOver(..)
             | AwaitingSlot => (),
     }
@@ -2407,6 +2456,8 @@ type AdmitStage =
     | Assembling(summary: launcher.Summary, template: Option[(PlacesId, Bytes)])
     | Describing(key: Bytes, summary: launcher.Summary, target: DescribeTarget)
     | FirstTakeover(Bytes, FirstInstall, Option[AdoptedLaunch])
+    /// The installed release has no Runner to drain, so it is killed and this install waits for its end.
+    | EndingOld(FirstInstall)
     | RecordingFirst(FirstInstall, AdmissionHead)
     | HandingOver(RemoteStart)
     | AwaitingSlot
