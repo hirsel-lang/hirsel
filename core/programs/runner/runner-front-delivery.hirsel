@@ -1,5 +1,10 @@
 // The lifecycle stream carries a single selected operation. The admission
 // credential and the rest of the access decision stay with the Catalog.
+pub const FRONT_DELIVERY_MAX: u64 = DESK_PAYLOAD_BYTES
+
+// HostAppDelivery is a separate, bounded permission exchange.
+const APP_DELIVERY_MAX: u64 = 65536u64
+
 pub type FrontDelivery: codec + send {
     generation: u64,
     release: Bytes,
@@ -50,6 +55,7 @@ type FrontRead: send {
     key: Bytes,
     arg: Bytes,
     permission: Option[Box[PermissionRead]],
+    budget: u64,
 }
 
 type PermissionRead: send {
@@ -126,6 +132,8 @@ fn front_registered[G: send, H: shareable + inert + send](
                 || described.args != selected.args
                 || described.result != selected.result
                 || described.recovery != selected.recovery
+                || described.args_max != selected.args_max
+                || described.reply_max != selected.reply_max
                 || item.revision != selected.revision
                 || item.args_fp != selected.args_fp
                 || item.result_fp != selected.result_fp {
@@ -162,6 +170,41 @@ fn front_compute[G: send, H: shareable + inert + send](
     }
     let run = make()
     Ok(InvokeCompute(store.version(store.snapshot(db)), take run, take arg))
+}
+
+// A relayed call travels whole. Leave room for both its public CallStart and
+// the larger lifecycle envelope, including the selected codecs and a trace.
+fn front_slot_room(entry: Exported, caller: Caller) -> (u64, u64) {
+    let d = view entry.described
+    // Generation, release, Caller, request tag, FrontExport and a traced LocalItem.
+    let envelope = 8u64
+        + 36u64
+        + 5u64
+        + list.len(caller.subject)
+        + 4u64
+        + 60u64
+        + list.len(d.identity)
+        + list.len(d.args)
+        + list.len(d.result)
+        + list.len(entry.revision)
+        + 24u64
+        + 25u64
+    let header = QUEUE_ITEM_HEADER_BYTES + entry_key_bytes(d.identity)
+    let available = order.min(
+        int.saturating_sub(FRONT_DELIVERY_MAX, envelope),
+        inline_capacity(header, WIRE_FRAME_MAX),
+    )
+    (available, header)
+}
+
+fn front_admission[G: send, H: shareable + inert + send](
+    r: Registry[G, H],
+    caller: Caller,
+    key: Bytes,
+    now: u64,
+) -> Result[Admitted, places.CallError] {
+    let check = argument_check(r, key) ?=> |_| Denied
+    Ok(admitted(clone(caller), None, [clone(key)], now, now, r.front_budget, check.allowance))
 }
 
 fn front_prepare[G: send, H: shareable + inert + send](
@@ -219,6 +262,10 @@ fn front_prepare[G: send, H: shareable + inert + send](
             if list.len(wants) > r.wire_wants_max || !valid_window_want(window) {
                 return Error(Malformed)
             }
+            let mut args_max = 0u64
+            let mut available = r.front_budget
+            let mut largest_header = 0u64
+            let mut reply_max = DEFAULT_REPLY_MAX
             let mut placed: List[Entry] = list.with_capacity(list.len(wants))
             for i in 0u64 .. list.len(wants) {
                 let key = wire_key(wants[i])
@@ -228,11 +275,33 @@ fn front_prepare[G: send, H: shareable + inert + send](
                 } else {
                     Gone
                 }
+                if let Ready(_) = entry {
+                    let at = registered_ordinal(r, key) ?=> |_| Denied
+                    let exported = slot_exported_index(r.t.rows[at]) ?=> |_| Denied
+                    let row = view r.t.exported[exported]
+                    // A single Welcome covers every slot. Each must fit with its own schemas.
+                    let (room, header) = front_slot_room(row, d.caller)
+                    if row.described.args_max > room {
+                        available = order.min(available, room)
+                    }
+                    args_max = order.max(args_max, row.described.args_max)
+                    largest_header = order.max(largest_header, header)
+                    reply_max = order.max(reply_max, row.described.reply_max)
+                }
                 list.push(mut placed, take entry)
             }
             let sample = head_stream_time(db)
             let calls = order.min(32u64, int.widen(window.calls))
-            let amount = order.min(65536u64, window.byte_count)
+            args_max = order.min(args_max, available)
+            let item_max = order.min(
+                WIRE_FRAME_MAX - CALL_FRAME_HEADER_BYTES,
+                args_max + largest_header,
+            )
+            let amount = order.min(item_max, window.byte_count)
+            let frame = socket_frame_at_least(order.max(
+                item_max + CALL_FRAME_HEADER_BYTES,
+                done_frame_reserve(reply_max) + BATCH_HEADER_BYTES,
+            ))
             let credit = CallCredit(
                 calls,
                 byte_count: amount,
@@ -243,8 +312,8 @@ fn front_prepare[G: send, H: shareable + inert + send](
                 clone(d.caller),
                 1u64,
                 credit,
-                65536u32,
-                65536u64,
+                int.narrow(frame),
+                args_max,
                 clone(d.release),
                 clone(ctl.fields.target),
                 ctl.n_place,
@@ -252,7 +321,11 @@ fn front_prepare[G: send, H: shareable + inert + send](
                 sample.retention_ms,
                 sample.position.store,
                 sample.position.branch,
-                QueueLimits(item_bytes: 65524u32, positions: 0u32, retained_bytes: 0u64),
+                QueueLimits(
+                    item_bytes: int.narrow(item_max),
+                    positions: 0u32,
+                    retained_bytes: 0u64,
+                ),
             )
             Ok(PlacedSlots(take welcome, take placed))
         },
@@ -307,6 +380,7 @@ fn front_prepare[G: send, H: shareable + inert + send](
                     caller: clone(d.caller),
                     key: take key,
                     arg: clone(arg),
+                    budget: r.front_budget,
                     permission: Some(box
                         .new(PermissionRead(
                         origin: permission_origin(context, ctl.clock),
@@ -317,7 +391,7 @@ fn front_prepare[G: send, H: shareable + inert + send](
                     ))),
                 ))),
                 Transact if offer.recovery == Some(Recovered) => {
-                    let a = admitted(clone(d.caller), None, [clone(key)], now, now, 65536, 65536)
+                    let a = front_admission(r, d.caller, key, now)?
                     // The intent names one host's session, so the receipt keeps the entry and arguments.
                     let digest = store.request_digest(key, arg)
                     let mut send = prepare_call(
@@ -368,6 +442,9 @@ fn front_prepare[G: send, H: shareable + inert + send](
         },
         InvokeSlot(selected, item) => {
             let key = front_registered(r, selected, Transact)?
+            if list.len(item.arg) > order.min(selected.args_max, r.front_budget) {
+                return Error(TooLarge)
+            }
             if selected.recovery != Some(Unrecovered) {
                 return Error(Denied)
             }
@@ -385,12 +462,16 @@ fn front_prepare[G: send, H: shareable + inert + send](
         },
         ReadSlot(selected, sub, arg) => {
             let key = front_registered(r, selected, Query)?
+            if list.len(arg) > order.min(selected.args_max, r.front_budget) {
+                return Error(TooLarge)
+            }
             Ok(ReadView(FrontRead(
                 publisher: share_post(publisher),
                 sub,
                 caller: clone(d.caller),
                 key: take key,
                 arg: clone(arg),
+                budget: r.front_budget,
                 permission: None,
             )))
         },
@@ -434,7 +515,7 @@ fn front_local[G: send, H: shareable + inert + send](
     end: u64,
     take grant: Option[store.GrantOrigin],
 ) -> Result[FrontPlan, places.CallError] {
-    let a = admitted(clone(caller), None, [clone(key)], now, now, 65536u64, 65536u64)
+    let a = front_admission(r, caller, key, now)?
     let deadline = validate_call(r, a, key, arg, deadline_ms) ?=> |_| Denied
     let maximum = entry_reply_max(r, key)
     let mut send = prepare_local_send(a, maximum, take key, clone(arg), order.min(deadline, end))
@@ -461,7 +542,7 @@ fn front_granted[G: send, H: shareable + inert + send](
     let Some(Granted(make_launch)) = registered_adapter(r, key) else {
         return Error(Denied)
     }
-    let a = admitted(clone(caller), None, [clone(key)], now, now, 65536u64, 65536u64)
+    let a = front_admission(r, caller, key, now)?
     let deadline = validate_call(r, a, key, arg, deadline_ms) ?=> |_| Denied
     let until = order.min(deadline, end)
     if ticket_cancelled(cancelled_flag) {
@@ -960,9 +1041,9 @@ fn open_read(job: FrontJob, read: FrontRead) -> Result[ReadStream, places.CallEr
         clone(read.caller),
         clone(read.key),
         clone(read.arg),
-        1048576,
-        65536,
-        65536,
+        read.budget,
+        order.min(read.budget, delivery_limit(job.origin)),
+        delivery_limit(job.origin),
         false,
     )
         ?=> |_| Denied
@@ -1244,7 +1325,7 @@ fn permission_frame(
     let reply: HostReply = PlacePermissionFrame(job.ticket, take batch)
     let codec: std.codec.Codec[HostReply] = std.codec.of()
     let size = std.codec.encoded_len(codec, reply) ?=> |_| TooLarge
-    if size > 65536 + 28 {
+    if size > delivery_limit(job.origin) + 28 {
         return Error(TooLarge)
     }
     let mut frame: Bytes = list.with_capacity(size + 4)
@@ -1296,11 +1377,18 @@ fn answer_front_job(
             reply = place_tag_reply(call_error_byte(why))
         },
     }
-    if list.len(reply) > 65537u64 {
+    if list.len(reply) > delivery_limit(job.origin) + 1u64 {
         reply = b"\x15"
     }
     if !latest.read(replied) {
         let _ = channel.send(job.answer, Reply(PlaceCallAnswer(job.ticket, take reply)))
+    }
+}
+
+fn delivery_limit(origin: DeliveryOrigin) -> u64 noalloc {
+    match origin {
+        AppDelivery => APP_DELIVERY_MAX,
+        IngressDelivery(_) => FRONT_DELIVERY_MAX,
     }
 }
 
@@ -1322,7 +1410,7 @@ fn start_delivery(
         return refuse_call(answer, Ticketed(ticket), Busy)
     }
     let size = list.len(payload)
-    if size > 65536u64 {
+    if size > delivery_limit(origin) {
         return refuse_call(answer, Ticketed(ticket), TooLarge)
     }
     let live = match origin {

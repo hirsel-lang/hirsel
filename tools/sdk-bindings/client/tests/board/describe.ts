@@ -17,14 +17,14 @@ const cat = (...chunks: Uint8Array[]) => Buffer.concat(chunks);
 const blob = (...chunks: Uint8Array[]) => bytes.encode(cat(...chunks));
 const name = (s: string) => string.encode(s);
 const unit = b(3, 0, 0, 0, 0, 0);
-const header = cat(u(0xffffffff), u(14), blob(), name('t'), w(1n), blob());
+const header = cat(u(0xffffffff), u(15), blob(), name('t'), w(1n), blob());
 const tail = new Uint8Array(20);
 const document = (...entries: Uint8Array[]) => cat(header, u(entries.length), ...entries, tail);
 function simple(args = unit, path = 'm/test', kind = 0) {
-  return cat(u(kind), name('\x03app@1/' + path + '()'), blob(args), blob(unit), u(0), w(0n), u(0), w(1n), w(2n), blob());
+  return cat(u(kind), name('\x03app@1/' + path + '()'), blob(args), blob(unit), u(0), w(4096n), w(0n), u(0), w(1n), w(2n), blob());
 }
 
-test('Describe v14 preserves Rust entry order, exact words, schema roles and both disclosure bytes', () => {
+test('Describe v15 preserves Rust entry order, exact words, schema roles and both disclosure bytes', () => {
   const offset = cat(b(1), golden, b(2)).subarray(1, -1);
   const d = decodeDescribe(offset);
   offset.fill(0);
@@ -70,10 +70,10 @@ test('Rust golden round-trips byte for byte through the decoded descriptors', ()
     }
     const option = recovery.tag === 'None' ? u(0)
       : cat(u(1), u(['Recovered', 'Unrecovered', 'Participating'].indexOf(recovery.value.tag)));
-    return cat(u(kind), blob(identity), blob(scalar(e.args)), blob(result), option, w(e.replyMax),
+    return cat(u(kind), blob(identity), blob(scalar(e.args)), blob(result), option, w(e.argsMax), w(e.replyMax),
       e.kind === 'query' ? cat(u(1), u(0)) : u(0), w(args_fp), w(result_fp), blob(e.revision));
   });
-  assert.deepEqual(cat(u(0xffffffff), u(14), blob(d.identity.digest), name(d.identity.target), w(d.identity.n_place),
+  assert.deepEqual(cat(u(0xffffffff), u(15), blob(d.identity.digest), name(d.identity.target), w(d.identity.n_place),
     blob(d.revision), u(entries.length), ...entries, tail), golden);
 });
 
@@ -85,8 +85,8 @@ test('Describe refuses every truncated prefix, invalid flags, invalid UTF-8 and 
     [0, 0, /version/], [4, 12, /version/], [48, 0xff, /UTF-8/], [101, 6, /entry kind/],
     [109, 2, /identity/], [122, 0xff, /UTF-8/],
     [169, 0xff, /UTF-8/], [174, 5, /slot kind/], [182, 3, /role/], [192, 4, /role/],
-    [208, 2, /disclosure/], [246, 255, /disclosure/], [247, 1, /recovery/], [259, 0, /reads option/],
-    [263, 2, /reads/], [375, 0, /recovery option/], [379, 3, /recovery/], [673, 0, /fingerprint/],
+    [208, 2, /disclosure/], [246, 255, /disclosure/], [247, 1, /recovery/], [267, 0, /reads option/],
+    [271, 2, /reads/], [383, 0, /recovery option/], [387, 3, /recovery/], [697, 0, /fingerprint/],
     [golden.length - 4, 2, /sizing option/],
   ] as const) {
     const broken = Buffer.from(golden);
@@ -122,7 +122,7 @@ test('Describe canonicalizes escaped names, rejects duplicate keys and honors Fo
   assert.deepEqual(d.stubs.map(e => e.key), ['a.b%2Ec/%2F%25', '__proto__/constructor']);
   assert.throws(() => decodeDescribe(document(simple(), simple(unit, 'm/%74est'))), /duplicate/);
   for (const path of ['test', '/test', 'm/', 'm/%', 'm/%ff']) assert.throws(() => decodeDescribe(document(simple(unit, path))), Malformed);
-  const follower = decodeDescribe(cat(golden.subarray(0, 263), u(1), w(max), golden.subarray(267))).stubs[0];
+  const follower = decodeDescribe(cat(golden.subarray(0, 271), u(1), w(max), golden.subarray(275))).stubs[0];
   assert.equal(follower.kind, 'query');
   assert.deepEqual(follower.reads, {tag: 'Follower', value: max});
 });

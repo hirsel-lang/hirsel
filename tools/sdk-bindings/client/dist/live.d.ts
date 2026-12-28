@@ -70,6 +70,7 @@ export declare class Client extends Session implements EventTransport {
     callHttp(want: Want, request: HttpRequest): Promise<Outcome<HttpReply>> & {
         readonly intent?: bigint;
     };
+    private managedSize;
     private queueCall;
     private watchCall;
     protected drop(call: Waiter, why: {

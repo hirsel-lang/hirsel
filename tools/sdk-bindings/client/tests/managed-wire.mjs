@@ -25,7 +25,7 @@ async function tab(t, storage, managed = true, wants = [edit, read], options = {
   const client = await sdk.Client.open({
     managed, url: 'wss://service.invalid/', storage, wants,
     kinds: wants.map(want => want.recovery.tag === 'Some' ? 'transact' : 'query'),
-    stubs: wants.map((_, slot) => ({key: ['add', 'read', 'subtract', 'summary'][slot], args: {decode: raw => raw}})),
+    stubs: wants.map((_, slot) => ({key: ['add', 'read', 'subtract', 'summary'][slot], argsMax: 4096n, replyMax: 8192n, args: {decode: raw => raw}})),
     ...options,
     onPublication: unit => units.push(unit),
     socket(_url, protocols) {
@@ -40,11 +40,12 @@ async function tab(t, storage, managed = true, wants = [edit, read], options = {
           }
         },
         emit(frame) { link.onmessage({data: Frame.encode(frame)}); },
-        async welcome(caller, suffix = [2, 1], release = 3, positions = 64) {
+        async welcome(caller, suffix = [2, 1], release = 3, positions = 64, budget = 65536, frame = 65536) {
+          const credit = BigInt(Math.min(budget + 128, frame - 12));
           const prefix = Frame.encode({tag: 'Welcome', values: [caller, 9n,
-            {calls: 64n, byte_count: 65536n, share_calls: 64, share_bytes: 65536n}, 65536, 65536n,
+            {calls: 64n, byte_count: credit, share_calls: 64, share_bytes: credit}, frame, BigInt(budget),
             new Uint8Array(32).fill(release), 'test', 4096n, 123456n, 864000000n, {hi: 1n, lo: 4n}, 0,
-            {item_bytes: 65524, positions, retained_bytes: 65536n}]});
+            {item_bytes: Number(credit), positions, retained_bytes: credit}]});
           link.onmessage({data: managed ? Uint8Array.from([...prefix, ...suffix]) : prefix});
           for (const _ of sent[0].values[0]) link.emit({tag: 'Placed', value: {tag: 'Ready', value: 0}});
           await drain();
@@ -76,6 +77,39 @@ async function tab(t, storage, managed = true, wants = [edit, read], options = {
   assert.equal(link.sent[0].tag, 'Hello');
   return {client, link, links, units, submit: n => client.call(edit, bytes(n), raw => raw[0])};
 }
+
+test('managed requests use the selected entry and the current Place grant before sending', async t => {
+  const once = {...edit, identity: bytes(15), recovery: {tag: 'Some', value: {tag: 'Unrecovered'}}};
+  const small = 4096, large = 1 << 20, grant = 200 << 10;
+  const stub = argsMax => ({key: 'entry', argsMax: BigInt(argsMax), replyMax: 8192n, args: {decode: raw => raw}});
+  const tiny = await tab(t, new sdk.MemoryStorage(), true, [once], {stubs: [stub(small)]});
+  assert.equal(tiny.link.sent[0].values[1].byte_count, BigInt(small + 52 + 17 + once.identity.length));
+  for (const want of [edit, once]) {
+    const {client, link} = await tab(t, new sdk.MemoryStorage(), true, [want, read, editOther],
+      {stubs: [stub(large), stub(large), stub(small)]});
+    assert.equal(link.sent[0].values[1].byte_count, BigInt(large + 52 + 17 + want.identity.length));
+    await link.welcome(alice, [2, 1], 3, 64, grant, 262144);
+    for (const [entry, limit] of [[editOther, small], [want, grant]]) {
+      const error = {code: 'WindowRefused', head: limit + 1, max: limit};
+      await assert.rejects(client.call(entry, new Uint8Array(limit + 1), raw => raw), error);
+    }
+    assert.throws(() => client.subscribe(read, new Uint8Array(grant + 1)),
+      {code: 'WindowRefused', head: grant + 1, max: grant});
+    assert.deepEqual(link.calls(), []);
+    assert.deepEqual(link.claims(), []);
+    assert.equal(client.pending().length, 0);
+    client.subscribe(read, new Uint8Array(grant));
+    const reply = client.call(want, new Uint8Array(grant).fill(7), raw => raw[0]);
+    await t.waitFor(() => assert.equal(link.calls().length, 1));
+    assert.equal(link.sent.find(f => f.tag === 'Subscribe').values[2].length, grant);
+    const {arg, epoch, handle, position} = link.calls()[0];
+    assert.equal(arg.length, grant);
+    assert.equal(arg[grant - 1], 7);
+    link.batch(1n, [], [{epoch, handle, position, send_id: 0n,
+      result: {tag: want === once ? 'OnceDecided' : 'Decided', value: {tag: 'Returned', value: bytes(8)}}}]);
+    assert.deepEqual(await reply, {tag: 'Returned', value: 8});
+  }
+});
 
 test('anonymous held image survives reopen, managed reads require a fresh Complete and end on withdrawal', async t => {
   const storage = new sdk.MemoryStorage();
@@ -348,6 +382,12 @@ test('partial durable prefix recovers only the committed request and retains the
   writer.link.onclose({code: 1006});
   assert.deepEqual(await Promise.all([a, b]), [{tag: 'LocallyUnknown'}, {tag: 'LocallyUnknown'}]);
   await writer.client.close();
+  const smaller = await tab(t, storage);
+  smaller.link.prefix = {tag: 'Some', value: 0n};
+  await smaller.link.welcome(alice, [2, 1], 3, 64, 0);
+  assert.deepEqual(smaller.link.calls(), []);
+  assert.equal(smaller.link.claims().length, 1);
+  await smaller.client.close();
   const next = await tab(t, storage, true, undefined, {retain: 'transport-errors'});
   next.link.prefix = {tag: 'Some', value: 0n};
   await next.link.welcome(alice);

@@ -14,6 +14,8 @@ export function entryKey(want: Want): Uint8Array {
   return key;
 }
 
+export const queueHeader = (want: Want) => 52 + 17 + want.identity.length;
+
 export const callsMax = 256;
 const pipelineBatch = 8;
 export const callHeader = 12;

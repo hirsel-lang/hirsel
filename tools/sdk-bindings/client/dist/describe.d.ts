@@ -48,6 +48,7 @@ export type DescribeEntry = Binding & {
     readonly name: string;
     readonly key: string;
     readonly want: Want;
+    readonly argsMax: bigint;
     readonly replyMax: bigint;
     readonly revision: Uint8Array;
     readonly args: DescribeSchema;
@@ -109,6 +110,6 @@ export interface Describe {
     readonly hostEntries: readonly DescribeHostEntry[];
     readonly sizing?: Uint8Array;
 }
-/** Decode one complete Describe v14. The returned identity, wants, kinds and stubs fit Client.open. */
+/** Decode one complete Describe v15. The returned identity, wants, kinds and stubs fit Client.open. */
 export declare function decodeDescribe(bytes: Uint8Array): Describe;
 export {};

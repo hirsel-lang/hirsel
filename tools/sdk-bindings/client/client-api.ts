@@ -31,7 +31,7 @@ export type State = 'Connecting' | 'Ready' | 'Backoff' | 'ConnectDenied' | 'Bind
 export interface Identity {digest: Uint8Array; target: string; n_place: bigint}
 // The generated bindings' `kind`, one per `want`. Only a transact call is stored, so only its
 // reply moves the stream position; a granted call's body is never re-sent once it may have run.
-export interface Stub { readonly key: string; readonly args: {decode(bytes: Uint8Array): unknown} }
+export interface Stub { readonly argsMax?: bigint; readonly replyMax?: bigint; readonly key: string; readonly args: {decode(bytes: Uint8Array): unknown} }
 export type EntryKind = 'compute' | 'transact' | 'query' | 'granted' | 'room' | 'event';
 // Each tuple gives the default and the largest exact value accepted by the host API.
 const clientFields = {
@@ -125,7 +125,9 @@ export class StorageVersion extends ClientError {
   constructor(public readonly found: number, public readonly current: number) { super('StorageVersion'); }
 }
 export class WindowRefused extends ClientError {
-  constructor(public readonly head: number, public readonly max: number) { super('WindowRefused'); }
+  constructor(public readonly head: number, public readonly max: number, limit = 'window') {
+    super('WindowRefused', `${limit} allows ${max} bytes, got ${head}`);
+  }
 }
 
 // This connection's Welcome offers no saved positions, so a recovered call can never start on it.

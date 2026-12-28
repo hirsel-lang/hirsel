@@ -183,6 +183,7 @@ export interface Adopted { readonly edits: QueueEdits; readonly restore: Pending
 export interface OrderedHost {
   readonly queues: Queues;
   readonly managed: boolean;
+  argumentLimit(slot: number): number;
   canResume(): boolean;
   caller(): Caller | null; now(): bigint; clock(): number; deadline(): number; current(): boolean;
   gone(slot: number): boolean; shareRequest(): boolean; pump(): void; releaseLedger(): void;

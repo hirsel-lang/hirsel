@@ -16,7 +16,7 @@ import {RecoveryDriver} from './recovery-driver.js';
 import {Fifo} from './fifo.js';
 import {Inbox} from './inbox.js';
 import {subprotocol, Frame as protocolFrame, type Done, type Frame, type Want, type WindowWant} from './protocol/frame.js';
-import {CallWriter, type OrderedFrameScratch} from './credit.js';
+import {queueHeader, CallWriter, type OrderedFrameScratch} from './credit.js';
 import {callDemand, LeasedStreams, PendingLanes, owedRecoveries, collectAnswers, inspectOutcomes,
   KeyedTime, type Binding, type Completion, type FindBinding, type Lane, type Leased, type QueuedCall} from './lanes.js';
 import {Queues} from './queues.js';
@@ -198,7 +198,7 @@ export abstract class Session {
   protected endSubscriptions(reason: string): void {
     for (const sub of [...this.subscriptions.entries]) this.endInterest(sub, reason);
   }
-  private endInterest(sub: Sub, reason: string): void {
+  protected endInterest(sub: Sub, reason: string): void {
     const handles = this.subscriptions.ids(sub);
     this.subscriptions.remove(sub);
     const {effects} = this.reduce({tag: 'Host', value: {tag: 'Unsubscribe', value: sub.handle}});
@@ -253,6 +253,7 @@ export abstract class Session {
       recovered: items => this.publications.recovered(items), resubscribe: () => this.subscribeAll(),
       undecided: queue => this.publications.undecided(queue),
       gone: slot => this.absent.has(slot),
+      argumentLimit: slot => Number(options.stubs![slot].argsMax!),
       managed: this.managed, canResume: () => !this.managed || this.admission?.recovery === true,
       queues: this.queues, caller: () => this.caller, now: () => this.keyed.now(),
       clock: () => this.clock.now(), deadline: () => this.settings.deadlineMs,
@@ -416,6 +417,15 @@ export abstract class Session {
     }
     this.workRunning = false;
   };
+  private openingDemand(): WindowWant {
+    if (!this.managed) return this.callDemand();
+    let bytes = 0;
+    for (const [slot, want] of this.wants.entries()) {
+      const limit = this.options.stubs![slot].argsMax!;
+      bytes = Math.max(bytes, Math.min(0xffffffff, Number(limit) + queueHeader(want)));
+    }
+    return {calls: bytes ? 1 : 0, byte_count: BigInt(bytes), head_bytes: 0};
+  }
   protected callDemand(): WindowWant {
     return this.ordered.demand(callDemand(this.pendingLanes, this.lanes.values(), this.local.values(), this.calls), this.window);
   }
@@ -432,7 +442,7 @@ export abstract class Session {
     catch { void this.apply({tag: 'Lost', values: [attempt, 1006]}); return; }
     this.socket = socket; socket.binaryType = 'arraybuffer';
     socket.onopen = () => { this.enqueueVoid(() => {
-      if (current(this.phase, {epoch})) this.reduce({tag: 'Demand', value: this.callDemand()});
+      if (current(this.phase, {epoch})) this.reduce({tag: 'Demand', value: this.openingDemand()});
       return this.complete(attempt, {tag: 'Done'});
     }); };
     const {hard, reserve} = this.kernel.open!;

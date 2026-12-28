@@ -1,7 +1,7 @@
 import type {BatchFrame} from './image.js';
 import {SavedCallUnavailable, WindowRefused} from './client-api.js';
 import {empty} from './fifo.js';
-import {callHeader, callsMax, entryKey, OrderedFrameScratch, startCost, type SendWindow} from './credit.js';
+import {callHeader, callsMax, entryKey, OrderedFrameScratch, queueHeader, startCost, type SendWindow} from './credit.js';
 import {mintStream} from './lanes.js';
 import {emptyStream, maxU64, sameCaller, streamHex, type Caller, type InstallationRows, type MemoryLedger,
   type MemorySettleEntry, type MemorySlot, type OwedDelivery, type QueueHeader, type Stored, type StreamRecord} from './persistence.js';
@@ -138,7 +138,7 @@ export class OrderedDispatch {
     if (!prepared.frame) { await this.retire(prepared.claim); return; }
     this.claiming = prepared.claim; this.setOwner(queue, prepared.claim); this.host.send(prepared.frame);
   }
-  private cost(item: Item, window: SendWindow): number { return startCost(item.record.args.length, 69 + item.record.want.identity.length, window.frameMax); }
+  private cost(item: Item, window: SendWindow): number { return startCost(item.record.args.length, queueHeader(item.record.want), window.frameMax); }
   private key(item: Item): Uint8Array {
     const binding = item.call.binding;
     return this.nativeCodec && binding ? binding.entryKey : entryKey(item.record.want);
@@ -150,8 +150,9 @@ export class OrderedDispatch {
     slot: number, deadline: number, arg: Uint8Array): CallStart {
     return {tag: once ? 'OnceStart' : 'NumberedStart', values: [arg.length, {handle, epoch, key, position, slot, deadline_ms: deadline, arg, trace: {tag: 'None'}}]};
   }
-  private windowRefused(length: number, price: number, window: SendWindow): WindowRefused {
-    return length > window.argumentMax ? new WindowRefused(length, window.argumentMax) : new WindowRefused(price, window.itemMax);
+  private argumentLimit(item: Item, window: SendWindow): number {
+    const slot = item.call.binding?.slot;
+    return this.host.managed && slot !== undefined ? Math.min(window.argumentMax, this.host.argumentLimit(slot)) : window.argumentMax;
   }
   private validIssueRow(row: Pick<Stored, 'intent' | 'managedScope' | 'caller'> | undefined, record: Stored, caller: Caller | null): boolean {
     return row !== undefined && row.intent === record.intent && row.managedScope === record.managedScope && (row.caller === caller || sameCaller(row.caller, caller));
@@ -200,7 +201,7 @@ export class OrderedDispatch {
     this.eligible(claim, candidates, callsMax - want.calls);
     for (let i = 0; i < candidates.length; i++) {
       const item = candidates[i], size = this.cost(item, window);
-      if (item.record.args.length > window.argumentMax || size > window.itemMax) break;
+      if (item.record.args.length > this.argumentLimit(item, window) || size > window.itemMax) break;
       want.calls++; want.byte_count += BigInt(size); want.head_bytes ||= size;
     }
     empty(candidates);
@@ -220,7 +221,7 @@ export class OrderedDispatch {
         const item = queue.items.first;
         if (!item?.durable || item.record.retained || item.record.delivery || want.calls >= callsMax) continue;
         const size = this.cost(item, window);
-        if (item.record.args.length > window.argumentMax || size > window.itemMax) continue;
+        if (item.record.args.length > this.argumentLimit(item, window) || size > window.itemMax) continue;
         want.calls++; want.byte_count += BigInt(size);
         if (window.availableCalls < BigInt(want.calls) || window.availableBytes < want.byte_count) want.head_bytes ||= size;
       }
@@ -286,7 +287,7 @@ export class OrderedDispatch {
           const once = target.once, slot = target.call.binding?.slot, price = this.cost(target, window);
           if ((once ? !target.record.sent : claim.dispatched !== target) &&
               !(target.record.position === undefined && slot !== undefined && this.host.gone(slot)) &&
-              !this.unsaved(target) && target.record.args.length <= window.argumentMax && price <= window.itemMax) {
+              !this.unsaved(target) && target.record.args.length <= this.argumentLimit(target, window) && price <= window.itemMax) {
             const h = claim.record.ordered;
             if (!once && target.record.position === undefined && Number((h.allocated ?? -1n) - (h.settled ?? -1n)) >= Math.min(64, this.limits.positions)) return;
             if (window.availableCallsNum < 1 || window.availableBytesNum < price) return;
@@ -378,9 +379,13 @@ export class OrderedDispatch {
               claims.slice(0, count), items.slice(0, count), prices.slice(0, count), size, item, why.code);
           }
           const price = this.cost(item, window), length = item.record.args.length;
-          if (length > window.argumentMax || price > window.itemMax) {
+          const maximum = this.argumentLimit(item, window);
+          if (length > maximum || price > window.itemMax) {
+            // A smaller grant cannot retire an allocated position. Keep its exact bytes for recovery.
+            if (item.record.position === undefined || this.host.managed) {
+              item.call.reject(length > maximum ? new WindowRefused(length, maximum, 'argument limit') : new WindowRefused(price, window.itemMax));
+            }
             if (item.record.position === undefined) {
-              item.call.reject(this.windowRefused(length, price, window));
               return this.pumpRefuse(queues === this.scratchQueues ? queues.slice() : queues, window, qi,
                 claims.slice(0, count), items.slice(0, count), prices.slice(0, count), size, item, 'WindowRefused');
             }

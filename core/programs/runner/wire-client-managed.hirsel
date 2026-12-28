@@ -20,6 +20,9 @@ type Home: send {
     branch: u32,
     now_ms: u64,
     positions: u32,
+    frame_max: u32,
+    argument_max: u64,
+    item_max: u32,
 }
 
 // The numbered queue of a managed holder. It outlives one connection, so the
@@ -83,6 +86,7 @@ fn managed_frame(
     if !runner.front_caller(who)
         || release != expected
         || n > int.widen(limit)
+        || int.widen(limit) > runner.WIRE_FRAME_MAX
         || int.widen(credit.share_calls) > credit.calls
         || credit.share_bytes > credit.byte_count
         || (rights == Subscribe && (credit.calls != 0u64 || credit.byte_count != 0u64)) {
@@ -100,8 +104,8 @@ fn managed_welcome(
         take who,
         _,
         credit,
-        _,
-        _,
+        frame_max,
+        argument_max,
         _,
         _,
         _,
@@ -113,7 +117,20 @@ fn managed_welcome(
     ) = take frame else {
         return Error(Protocol(1007u16))
     }
-    Ok((take who, rights, credit, Home(history, branch, now_ms, positions: limits.positions)))
+    Ok((
+        take who,
+        rights,
+        credit,
+        Home(
+            history,
+            branch,
+            now_ms,
+            positions: limits.positions,
+            frame_max,
+            argument_max,
+            item_max: limits.item_bytes,
+        ),
+    ))
 }
 
 fn managed_wants(
@@ -222,7 +239,7 @@ fn open_wire_surface(
     let managed = protocol == Some("hirsel.18")
     let mut config = take settings
     if managed {
-        config.max_frame = 65536u64
+        config.max_frame = runner.WIRE_FRAME_MAX
     }
     let socket = std.wsock.admitted_client(
         Stream(take reader),
@@ -254,11 +271,11 @@ pub fn open_managed(
         return Error(Configuration)
     }
     let wants = managed_wants(runner.front_exports(describe.exported), entries)?
-    let hello: runner.Frame = Hello(take wants, one_call(65536u64), None, 65536u32)
-    let request = frame_bytes(hello)
-    if list.len(request) > 65536u64 {
-        return Error(Configuration)
+    let mut demand = 0u64
+    for entry in entries {
+        demand = order.max(demand, managed_demand(entry.args_max, entry.identity))
     }
+    let request = managed_hello(take wants, demand)?
     let end = std.clock.deadline_after_ms(host.mono_ns(clock), 5000u64)
     let (
         take connected,
@@ -384,8 +401,26 @@ fn binding_part(random: Random) -> Inline[u8, 16] {
     part
 }
 
+pub fn managed_demand(args_max: u64, identity: Bytes) -> u64 noalloc {
+    order.min(
+        int.widen(int.U32_MAX),
+        int.saturating_add(args_max, runner.QUEUE_ITEM_HEADER_BYTES + list.len(identity) + 17u64),
+    )
+}
+
+fn managed_hello(take wants: List[runner.Want], demand: u64) -> Result[Bytes, std.wsock.Error] {
+    let mut window = one_call(demand)
+    window.head_bytes = 0
+    let frame: runner.Frame = Hello(take wants, window, None, int.narrow(RECORD_MAX))
+    let raw = frame_bytes(frame)
+    if list.len(raw) > runner.WIRE_FRAME_MAX {
+        return Error(Protocol(1009))
+    }
+    Ok(take raw)
+}
+
 fn request_bytes(entry: runner.FrontExport, arg: Bytes) -> u64 noalloc {
-    69u64 + list.len(entry.identity) + list.len(arg)
+    managed_demand(list.len(arg), entry.identity)
 }
 
 // Check a QueueReady against the claim that asked for it. A possibly sent
@@ -510,23 +545,64 @@ pub fn claim_managed(mut c: Managed, random: Random) -> Result[Claimed, std.wsoc
     Ok(found)
 }
 
+// Every size refusal gives the limit first, then the actual byte count.
+pub type ManagedRequestError: send =
+    Transport(std.wsock.Error)
+    | ArgsMax(u64, u64)
+    | SessionBudget(u64, u64)
+    | FrameMax(u64, u64)
+    | CallCredit(u64, u64)
+
+fn check_managed_size(c: Managed, index: u64, size: u64) -> Result[(), ManagedRequestError] {
+    if index >= list.len(c.entries) {
+        return Error(Transport(Configuration))
+    }
+    let entry = view c.entries[index]
+    if size > entry.args_max {
+        return Error(ArgsMax(entry.args_max, size))
+    }
+    if size > c.home.argument_max {
+        return Error(SessionBudget(c.home.argument_max, size))
+    }
+    let frame: u64 = int.widen(c.home.frame_max)
+    let header = if entry.kind == Query {
+        28u64
+    } else {
+        let metadata = if entry.recovery == Some(Recovered) {
+            runner.QUEUE_ITEM_HEADER_BYTES + list.len(entry.identity) + 17u64
+        } else {
+            runner.LOCAL_ITEM_HEADER_BYTES
+        }
+        let room = order.min(int.widen(c.home.item_max), c.credit.share_bytes)
+        if size + metadata > room {
+            return Error(CallCredit(room, size + metadata))
+        }
+        runner.CALL_FRAME_HEADER_BYTES + metadata
+    }
+    if size + header > frame {
+        return Error(FrameMax(frame, size + header))
+    }
+    Ok(())
+}
+
 // Repeat the possibly sent call at its original position with its original
 // argument bytes. The Store answers from its saved decision. The call is
 // never reissued as new work, under a new grant or with weaker recovery.
-pub fn recover_managed(mut c: Managed) -> Result[runner.Frame, std.wsock.Error] waits {
+pub fn recover_managed(mut c: Managed) -> Result[runner.Frame, ManagedRequestError] waits {
     let (position, slot, arg, deadline_ms) = {
         let Some(queue) = view c.ordered else {
-            return Error(Configuration)
+            return Error(Transport(Configuration))
         }
         let Some(sent) = view queue.sent else {
-            return Error(Configuration)
+            return Error(Transport(Configuration))
         }
         if option.is_none(queue.handle) || c.rights != Calls(true) {
-            return Error(Configuration)
+            return Error(Transport(Configuration))
         }
+        check_managed_size(c, int.widen(sent.slot), list.len(sent.arg))?
         (sent.position, sent.slot, clone(sent.arg), sent.deadline_ms)
     }
-    numbered(mut c, position, slot, take arg, deadline_ms)
+    Ok(numbered(mut c, position, slot, take arg, deadline_ms) ?=> Transport)
 }
 
 fn numbered(
@@ -561,9 +637,7 @@ fn numbered(
     )
     let length: u32 = int.narrow(list.len(arg))
     let payload = frame_bytes(Call([NumberedStart(length, take item)], list.new()))
-    if list.len(payload) > 65536u64
-        || list.len(payload) - runner.CALL_FRAME_HEADER_BYTES > c.credit.share_bytes
-        || c.next > 4294967295u64 {
+    if c.next > 4294967295u64 {
         c.ordered = Some(take queue)
         return Error(Configuration)
     }
@@ -668,9 +742,19 @@ pub fn managed_request(
     slot: u32,
     take arg: Bytes,
     deadline_ms: u32,
+) -> Result[runner.Frame, ManagedRequestError] waits {
+    check_managed_size(c, int.widen(slot), list.len(arg))?
+    Ok(issue_managed(mut c, slot, take arg, deadline_ms) ?=> Transport)
+}
+
+fn issue_managed(
+    mut c: Managed,
+    slot: u32,
+    take arg: Bytes,
+    deadline_ms: u32,
 ) -> Result[runner.Frame, std.wsock.Error] waits {
     let index: u64 = int.widen(slot)
-    if index >= list.len(c.entries) || list.len(arg) > 65536u64 || c.next > 4294967295u64 {
+    if c.next > 4294967295u64 {
         return Error(Configuration)
     }
     let call = c.entries[index].kind == Transact
@@ -700,10 +784,6 @@ pub fn managed_request(
         Subscribe(sub, slot, take arg, None, None, None)
     }
     let payload = frame_bytes(frame)
-    if list.len(payload) > 65536u64
-        || (call && list.len(payload) - runner.CALL_FRAME_HEADER_BYTES > c.credit.share_bytes) {
-        return Error(Configuration)
-    }
     let Some(take held) = replace(mut c.socket, None) else {
         return Error(Eof)
     }

@@ -28,6 +28,8 @@ export interface Identity {
     n_place: bigint;
 }
 export interface Stub {
+    readonly argsMax?: bigint;
+    readonly replyMax?: bigint;
     readonly key: string;
     readonly args: {
         decode(bytes: Uint8Array): unknown;
@@ -103,7 +105,7 @@ export declare class StorageVersion extends ClientError {
 export declare class WindowRefused extends ClientError {
     readonly head: number;
     readonly max: number;
-    constructor(head: number, max: number);
+    constructor(head: number, max: number, limit?: string);
 }
 export declare class SavedCallUnavailable extends ClientError {
     constructor();

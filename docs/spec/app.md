@@ -642,6 +642,16 @@ no saved positions. The relay executes `runner.transact_unrecovered` entries
 and reports missing history for a queue it cannot resume. An open subscription
 receives the initial view and subsequent changes until the client unsubscribes,
 access ends or the session closes.
+
+The managed Wire manifest gives each entry's `args_max` and `reply_max` in bytes.
+Native and page clients ask for the largest argument among the entries they select,
+including space for the call header. The Place grants what fits its session budget
+and the public relay's 256 KiB delivery, including the entry schemas and framing.
+A 4 KiB entry keeps its 4 KiB argument limit even if another entry accepts 1 MiB.
+Before sending a call or query, the client checks the encoded size against both
+the entry and the current grant. A refusal reports the size and the exceeded limit.
+A smaller grant after reconnect cannot turn a pending call into a fresh call.
+
 A WireOnly surface cannot serve browser assets. A bodyless GET of `manifest.json`
 below the Wire path goes through the same admission as a connection to that path. The
 Hub sees the Wire path and the same `DirectWire` audience, Origin and credential. Its

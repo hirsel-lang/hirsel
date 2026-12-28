@@ -104,7 +104,7 @@ export declare abstract class Session {
      * connection reopens so the next Welcome proves the account (CLIENT-SPEC §6 "Caller"). */
     switchCaller(caller: Caller): Promise<void>;
     protected endSubscriptions(reason: string): void;
-    private endInterest;
+    protected endInterest(sub: Sub, reason: string): void;
     protected readyResolve: () => void;
     protected readyReject: (error: unknown) => void;
     protected ready: Promise<void>;
@@ -120,6 +120,7 @@ export declare abstract class Session {
     private readonly resumeWork;
     private failTask;
     private readonly drainWork;
+    private openingDemand;
     protected callDemand(): WindowWant;
     protected openSocket(attempt: bigint, epoch: number): void;
     protected restoreImage(sub: Sub, kept?: boolean): void;

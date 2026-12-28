@@ -114,6 +114,7 @@ export interface Adopted {
 export interface OrderedHost {
     readonly queues: Queues;
     readonly managed: boolean;
+    argumentLimit(slot: number): number;
     canResume(): boolean;
     caller(): Caller | null;
     now(): bigint;

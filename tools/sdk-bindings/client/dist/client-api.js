@@ -56,7 +56,7 @@
  * @typedef {{ digest: Uint8Array; target: string; n_place: bigint }} Identity
  */
 /**
- * @typedef {{ readonly key: string; readonly args: {decode(bytes: Uint8Array): unknown} }} Stub
+ * @typedef {{ readonly argsMax?: bigint; readonly replyMax?: bigint; readonly key: string; readonly args: {decode(bytes: Uint8Array): unknown} }} Stub
  */
 /**
  * @typedef {'compute' | 'transact' | 'query' | 'granted' | 'room' | 'event'} EntryKind
@@ -187,8 +187,8 @@ export class WindowRefused extends ClientError {
      * @param {number} head
      * @param {number} max
      */
-    constructor(head, max) {
-        super('WindowRefused');
+    constructor(head, max, limit = 'window') {
+        super('WindowRefused', `${limit} allows ${max} bytes, got ${head}`);
         this.head = head;
         this.max = max;
     }

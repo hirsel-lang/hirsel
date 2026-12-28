@@ -20,6 +20,10 @@ export function entryKey(want) {
         want.recovery.value.tag === 'Recovered' ? 1 : want.recovery.value.tag === 'Unrecovered' ? 2 : 3;
     return key;
 }
+export const queueHeader = (/**
+ * @param {Want} want
+ */
+(want) => 52 + 17 + want.identity.length);
 export const callsMax = 256;
 const pipelineBatch = 8;
 export const callHeader = 12;

@@ -42,7 +42,7 @@ import { subprotocol, Frame as protocolFrame } from './protocol/frame.js';
 /**
  * @import {OrderedFrameScratch} from './credit.js'
  */
-import { CallWriter } from './credit.js';
+import { queueHeader, CallWriter } from './credit.js';
 /**
  * @import {Binding, Completion, FindBinding, Lane, Leased, QueuedCall} from './lanes.js'
  */
@@ -517,6 +517,13 @@ export class Session {
             recovered: items => this.publications.recovered(items), resubscribe: () => this.subscribeAll(),
             undecided: queue => this.publications.undecided(queue),
             gone: slot => this.absent.has(slot),
+            argumentLimit: slot => Number((/**
+             * @type {bigint}
+             */
+            ((/**
+             * @type {readonly import("./client-api.js").Stub[]}
+             */
+            (options.stubs))[slot].argsMax))),
             managed: this.managed, canResume: () => !this.managed || this.admission?.recovery === true,
             queues: this.queues, caller: () => this.caller, now: () => this.keyed.now(),
             clock: () => this.clock.now(), deadline: () => this.settings.deadlineMs,
@@ -770,6 +777,25 @@ export class Session {
     /**
      * @returns {WindowWant}
      */
+    openingDemand() {
+        if (!this.managed)
+            return this.callDemand();
+        let bytes = 0;
+        for (const [slot, want] of this.wants.entries()) {
+            const limit = (/**
+             * @type {bigint}
+             */
+            ((/**
+             * @type {readonly import("./client-api.js").Stub[]}
+             */
+            (this.options.stubs))[slot].argsMax));
+            bytes = Math.max(bytes, Math.min(0xffffffff, Number(limit) + queueHeader(want)));
+        }
+        return { calls: bytes ? 1 : 0, byte_count: BigInt(bytes), head_bytes: 0 };
+    }
+    /**
+     * @returns {WindowWant}
+     */
     callDemand() {
         return this.ordered.demand(callDemand(this.pendingLanes, this.lanes.values(), this.local.values(), this.calls), this.window);
     }
@@ -802,7 +828,7 @@ export class Session {
         socket.onopen = () => {
             this.enqueueVoid(() => {
                 if (current(this.phase, { epoch }))
-                    this.reduce({ tag: 'Demand', value: this.callDemand() });
+                    this.reduce({ tag: 'Demand', value: this.openingDemand() });
                 return this.complete(attempt, { tag: 'Done' });
             });
         };

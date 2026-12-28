@@ -1,6 +1,7 @@
 import type { CallCredit, CallStart, Frame, SettledCursor, Want, WindowWant } from './protocol/frame.js';
 import { type Clock } from './browser.js';
 export declare function entryKey(want: Want): Uint8Array;
+export declare const queueHeader: (want: Want) => number;
 export declare const callsMax = 256;
 export declare const callHeader = 12;
 export declare const defaultFrameMax = 262144;

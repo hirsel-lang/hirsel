@@ -37,7 +37,7 @@ import { admitCallDirect, Frame as protocolFrame, initialState, openRefusal } fr
 /**
  * @import {IntentPhase, Open} from './protocol/step.js'
  */
-import { callHeader, SendWindow } from './credit.js';
+import { callHeader, queueHeader, startCost, SendWindow } from './credit.js';
 /**
  * @import {FeedSpec, LocalFeeds} from './local-feed.js'
  */
@@ -99,6 +99,11 @@ export class Client extends Session {
             throw new ClientError('InvalidRetention');
         if (options.managed !== undefined && typeof options.managed !== 'boolean')
             throw new ClientError('InvalidAdmission');
+        if (options.managed && options.wants.some((_, i) => {
+            const limit = options.stubs?.[i]?.argsMax;
+            return typeof limit !== 'bigint' || limit < 0n;
+        }))
+            throw new ClientError('MissingArgumentLimit', 'Managed entries require argsMax from their manifest');
         if (options.managed && options.frame)
             throw new ClientError('ManagedFrameGiven', 'ManagedFrameGiven: a managed open uses the managed wire frame codec; remove the `frame` option');
         if (options.kinds.length !== options.wants.length || options.wants.some((want, i) => (options.kinds[i] === 'transact') !== (want.recovery?.tag === 'Some')) ||
@@ -633,6 +638,40 @@ export class Client extends Session {
         return this.queueCall(want, emptyBytes, readHttp, undefined, { ...request });
     }
     /**
+     * @param {number} slot
+     * @param {number} length
+     * @param {number} [header]
+     * @returns {WindowRefused | undefined}
+     */
+    managedSize(slot, length, header) {
+        if (!this.managed)
+            return;
+        const max = Number((/**
+         * @type {bigint}
+         */
+        ((/**
+         * @type {readonly import("./client-api.js").Stub[]}
+         */
+        (this.options.stubs))[slot].argsMax)));
+        if (length > max)
+            return new WindowRefused(length, max, 'args_max');
+        const window = this.window;
+        if (!window)
+            return;
+        if (length > window.argumentMax)
+            return new WindowRefused(length, window.argumentMax, 'session budget');
+        if (header === undefined) {
+            const available = Math.max(0, window.frameMax - 28);
+            if (length > available)
+                return new WindowRefused(length, available, 'Subscribe argument');
+        }
+        else {
+            const charge = startCost(length, header, window.frameMax);
+            if (charge > window.itemMax)
+                return new WindowRefused(charge, window.itemMax, 'call item');
+        }
+    }
+    /**
      * @template R
      * @param {Want} want
      * @param {Uint8Array} args
@@ -670,6 +709,14 @@ export class Client extends Session {
              */
             (refused))(intent, new ClientError('InvalidDurability'));
         const stored = binding?.kind === 'transact' && (options?.durable ?? this.options.durable ?? true);
+        if (binding && this.managed) {
+            const problem = this.managedSize(binding.slot, args.byteLength, stored ? queueHeader(want) : binding.once ? 32 : 48);
+            if (problem)
+                return (/**
+                 * @type {typeof refused<R>}
+                 */
+                (refused))(intent, problem);
+        }
         if (stored && options?.queue !== undefined && (typeof key !== 'string' || key === '' || (key.length > 21 && (key.length > 64 || textEncoder.encode(key).length > 64))))
             throw new RangeError('SDK call option queue must be a string of 1 through 64 UTF-8 bytes');
         if (signal?.aborted)
@@ -1601,6 +1648,12 @@ export class Client extends Session {
      * @returns {Subscription<V, Slots, Keys>}
      */
     subscribe(want, args, decode, feed) {
+        if (this.managed) {
+            const slot = this.kernel.findWant(want);
+            const problem = slot === undefined ? undefined : this.managedSize(slot, args.byteLength);
+            if (problem)
+                throw problem;
+        }
         const { handle, sub, fresh } = this.subscriptions.open(want, args, decode);
         if (feed)
             this.feeds.attach(handle, feed);
@@ -1657,6 +1710,13 @@ export class Client extends Session {
      * @returns {Promise<void>}
      */
     subscribeAll() {
+        if (this.managed)
+            for (const sub of this.subscriptions.entries) {
+                const slot = this.kernel.findWant(sub.want);
+                const problem = slot === undefined ? undefined : this.managedSize(slot, sub.args.byteLength);
+                if (problem)
+                    this.endInterest(sub, problem.message);
+            }
         return this.subscriptions.sendPending(() => this.phase.tag === 'Ready', sub => this.reduce({ tag: 'Host', value: { tag: 'Subscribe', values: [sub.handle, sub.want, sub.args] } }).effects[0], (frame, operation) => this.send(frame, this.phase.epoch, operation), () => this.incompatible(1008));
     }
     /**
