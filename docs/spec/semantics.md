@@ -439,14 +439,16 @@ order, whether or not it names them. When it names them (`Transfer(from: String,
 String)`, one field included), its schema holds each name before that field's type, and
 the names say which field is which wherever the value is read back or written as text.
 
-**Defaults.** A field of a record whose definition declares `codec` may give a **default**
-after its type, such as `pinned: bool = false`. It can be `None` for an `Option[T]`, a literal, or `-` and an integer literal
-([LANG-3](syntax.md#lang-3-literals)), typed by the field's type as the initializer of a
-`let` with that type is, so `n: u8 = 300` is refused at the literal. A field of type
-`std.presence.Presence[T]` (**Presence** below) has the default `Absent` and can declare no
-other. A default on a field
-of a definition that does not declare `codec` is refused, at the default. Construction
-never reads a default ([LANG-9](language.md#lang-9-nominal-types)); only decoding does.
+**Defaults.** A record that declares `codec` or `buildable` may give a field a
+default after its type, such as `pinned: bool = false`. It can be `None` for
+an `Option[T]`, a literal, or `-` and an integer literal
+([LANG-3](syntax.md#lang-3-literals)). It is checked at the field type as in
+a typed `let`, so `n: u8 = 300` is refused at the literal. Ordinary constructors
+still require every field ([LANG-9](language.md#lang-9-nominal-types)).
+Decoding may supply a default for a missing field. A structural builder can
+request it explicitly with `f.put_default()` ([LANG-12](language.md#lang-12-generics)).
+A `std.presence.Presence[T]` field has the implicit decoding default `Absent`
+and can declare no other. Structural iteration reports no declared default for it.
 
 **Presence.** `std.presence.Presence[T]`, whose variants are `Absent`, `Null` and
 `Value(T)`, says of a record field whether its key was left out, `null` or a value. It is
@@ -878,7 +880,7 @@ type Pair[T]: codec { a: T, b: T }
 fn files() -> std.codec.Codec[Pair[HostFile]] { std.codec.of() }   // refused: LANG-12, HostFile is not codec
 ```
 ```hirsel
-type Note { pinned: bool = false }                    // refused: SEM-10, Note does not declare codec
+type Note { pinned: bool = false }                    // refused: SEM-10, Note declares neither codec nor buildable
 ```
 ```hirsel
 pub opaque type Email: codec via String (to: text, from: parse) { text: String }

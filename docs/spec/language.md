@@ -674,7 +674,10 @@ A token cannot be passed, stored, returned or captured. The checker validates
 the body with a fresh member type under the declared structural bounds, even
 when no call requests an instance. A closed instance uses direct projections,
 calls, patterns and constructors. A recursive call shares the instance already
-requested for its type arguments.
+requested for its type arguments. As in any `for`, `continue` skips the rest
+of the current iteration and `break` exits this iteration construct. Runtime
+arguments are evaluated once in written order even when the shape does not
+match. The case-change block of `pair` runs only on different tags.
 
 ```hirsel
 fn visit[F: readable](a: F, b: F) {}
@@ -702,21 +705,30 @@ fn compare[T: readable](before: T, after: T) {
   one unnamed case with `v.is_opaque` true and one positional representation
   field. All other cases have `v.is_opaque` false.
 * `structure.scalar::[T, S]()` visits exactly when `T` is the specified integer,
-  float, `bool`, `char` or `String` type `S`. The token borrows `s.get(x)` as
-  `S` under `readable` and yields `s.make(value)` of type `T` from an `S` under
-  `buildable`. `structure.items::[T](xs)` borrows a list or fixed array in a
-  counted loop with `item.Type` and `item.value`. The array length never
-  multiplies the specialized body. Collection alignment belongs to the caller.
-* `structure.list::[T]()` builds `List[E]` and `Bytes`. `b.Type` is `E`,
-  `b.reserve(n)` reserves capacity, `b.push(take item)` appends, and
-  `b.finish()` consumes the builder. `structure.array::[T]()` builds
-  `Inline[E, N]`; `b.Type` is `E`, `b.len` is `N`, `b.push(take item)` returns
-  whether a slot was available, and `b.finish()` returns `Some` only after all
-  `N` slots are filled. `structure.entries::[T](m)` visits `Map[K,V]` in
-  insertion order with borrowed `e.key` and `e.value`. `structure.map::[T]()`
-  builds a map with `b.Key`, `b.Value`, `b.reserve(n)`, `b.insert(take key,
-  take value)`, and `b.finish()`. Builder tokens are scoped to their loop and
-  are consumed by `finish`.
+  float, `bool`, `char`, `String`, `()` or `Bytes` type `S`. Under `readable`,
+  `s.get(x)` lends an `S`. Under `buildable`, `s.make(value)` takes an `S`
+  and yields `T`. `Bytes` is `List[u8]` and also admits list operations.
+* `structure.items::[T](xs)` borrows a list or fixed array in a counted
+  loop with `item.Type` and `item.value`. `structure.entries::[T](m)` visits
+  `Map[K, V]` in insertion order. Its token lends `e.key` and `e.value` of
+  types `e.Key` and `e.Value`. Each member type has the `readable` bound.
+* Under `buildable`, `structure.list::[T]()` visits once for `List[E]`.
+  Its token has `b.Type` equal to `E` with `buildable`, `b.reserve(n: u64)`,
+  `b.push(take item: b.Type)` and `b.finish() -> T`.
+* `structure.array::[T]()` visits once for `Inline[E, N]` under `buildable`.
+  It exposes the same `b.Type` and a `u64` length `b.len` equal to `N`.
+  `b.push(take item: b.Type) -> bool` appends one element or returns `false`
+  before evaluating the operand when full. `b.finish() -> Option[T]` yields
+  `Some` exactly when all `N` elements have been supplied. The length never
+  multiplies the specialized loop body.
+* `structure.map::[T]()` visits once for `Map[K, V]` under `buildable`.
+  It exposes `b.Key: buildable + key`, `b.Value: buildable`, `b.reserve(n: u64)`,
+  `b.insert(take k: b.Key, take v: b.Value) -> Option[b.Value]` and
+  `b.finish() -> T`. A new key appends and returns `None`. A duplicate
+  keeps the original key and its position, replaces the value and returns
+  `Some` of the old value. For all three builders, `finish` consumes the
+  token. Ordinary cleanup releases the initialized elements and storage
+  on an early exit, including `?`, or an incomplete array finish.
 * `structure.ordered::[T](tag)` and `structure.slots::[T](tag)` select one
   case by zero-based index. An unknown index or inapplicable shape executes
   no body. In the ordered form `s.make(expr)` evaluates `expr` once per field
@@ -725,8 +737,13 @@ fn compare[T: readable](before: T, after: T) {
   keys or indices, and call `f.put(expr)` on the selected field. A full slot
   reports `f.filled`. Two unconditional puts in the same block are refused.
   A dynamic duplicate returns `false` before evaluating its operand. A
-  successful put returns `true`. The caller supplies defaults
-  by filling the remaining slots. `s.finish()` consumes the slots. Both
+  successful put returns `true`. The same duplicate rules apply to
+  `f.put_default() -> bool`. It evaluates the declared default once into an
+  empty slot and returns `true`, or returns `false` without evaluation when
+  full or when there is no declared default. The implicit `Absent` of
+  `std.presence.Presence[T]` belongs to decoding. It gives neither
+  `f.has_default` nor a successful `f.put_default()`. `s.finish()` consumes
+  the slots and requires every slot filled, including defaulted fields. Both
   `finish` and ordered `make` yield `Option[T]`. Missing fields or a refused
   owner conversion give `None`. See [T1](ownership.md#own-26-the-transition-table)
   for cleanup.

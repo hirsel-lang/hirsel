@@ -181,9 +181,11 @@ The bounds are:
   Inference requires public transparent data with the same grant for every
   field, variant payload and collection element. A private or `pkg` type remains
   refused unless its owner explicitly declares the requested grant. Explicit
-  grants use the same inertness and field checks as inference. A resource,
-  capability, `Secret` or opaque type without an owner projection cannot be reached this way. Neither a description
-  nor a codec supplies either grant. A public opaque type must declare each
+  grants use the same inertness and field checks as inference. For example,
+  `type Hit: readable { id: u64 }` permits reading alone. A map requires
+  the grant on both key and value, and building it also requires `key` on
+  the key type. Neither a description nor a codec supplies either grant.
+  Resources, capabilities and `Secret` are excluded. An opaque type must declare each
   grant explicitly and publish a representation with
   `via R(to: expose, from: admit)`. The hooks must be non-generic so that
   the owner publishes a closed representation. The ordinary projection and validation signatures of

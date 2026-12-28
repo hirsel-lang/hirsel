@@ -1054,9 +1054,6 @@ fn in_source_order(
 
 // Structural iteration expands into ordinary syntax before body and ownership checking.
 // Marked tokens carry declaration identities across type-table renumbering.
-const BUILDER_FINISH_TAG: u32 = 4294967295
-const MAP_MEMBER_PAIR: u32 = 2147483648
-
 type WalkKind: plain + key =
     Fields
     | Cases
@@ -1098,9 +1095,8 @@ type Walk {
     right: u32,
     to: u32,
     from: u32,
-    scalar: u32,
+    scalar: source.syntax.MemberType,
     storage: u32,
-    cursor: u32,
     key_name: u32,
     value_name: u32,
     array_len: u64,
@@ -1213,6 +1209,73 @@ fn walk_block(
         ir.push(mut m.stmts, s)
     }
     walk_node(mut m, at, Block(stmts: r, tail: tail, label: label, token: at))
+}
+
+// An unrolled for has two destinations. Continue exits this copy of the
+// body and break exits all copies. Leave nested loop and closure targets alone.
+fn walk_control(
+    mut m: source.syntax.Module,
+    at: u32,
+    body: source.syntax.ExprId,
+    exit: u32,
+) -> Result[source.syntax.ExprId, Refusal] {
+    let ids = expressions(m, body)
+    let mut replacements: Map[u32, source.syntax.ExprId] = map.new()
+    let mut i = 0u64
+    let mut next = NONE
+    while i < list.len(ids) {
+        let id = source.syntax.ExprId(index: ids[i])
+        i += 1
+        let row = source.syntax.expr(m, id)
+        if let For(..) | While(..) | Loop(..) | Closure(..) = row {
+            i += list.len(expressions(m, id)) - 1
+            continue
+        }
+        let token = if let Break(label: n, value: v, token: t) = row && n == NONE {
+            if option.is_some(v) {
+                return Error(refuse(
+                    m,
+                    t,
+                    "LANG-15",
+                    "`break` with a value is only allowed in `loop` or a labeled block",
+                ))
+            }
+            (t, exit)
+        } else if let Continue(label: n, token: t) = row && n == NONE {
+            if next == NONE {
+                next = hidden_name(mut m)
+            }
+            (t, next)
+        } else {
+            continue
+        }
+        let jump = walk_node(mut m, token.0, Break(label: token.1, value: None, token: token.0))
+        ir.map_insert(mut replacements, id.index, jump)
+    }
+    if map.len(replacements) == 0 {
+        return Ok(body)
+    }
+    let rewritten = source.syntax.substituted_copy(mut m, body, take replacements)
+    if next == NONE {
+        return Ok(rewritten)
+    }
+    Ok(walk_block(mut m, at, [], Some(rewritten), next))
+}
+
+fn skipped_walk(
+    mut m: source.syntax.Module,
+    w: Walk,
+    values: source.syntax.Range,
+) -> source.syntax.ExprId {
+    // All subjects other than the tag are named borrows. A pair's case-change
+    // block is conditional and is not an argument to evaluate here.
+    if w.kind == Slots || w.kind == OrderedFields {
+        let arg = m.args[low(values)].value
+        let tag = source.syntax.copy_expr(mut m, arg)
+        let name = hidden_name(mut m)
+        return walk_block(mut m, w.token, [walk_let(name, false, None, tag)], None, NONE)
+    }
+    walk_node(mut m, w.token, Unit(token: w.token))
 }
 
 fn walk_pattern(mut m: source.syntax.Module, take p: source.syntax.Pattern) -> source.syntax.PatId {
@@ -1331,21 +1394,10 @@ fn default_expression(mut m: source.syntax.Module, at: u32) -> source.syntax.Exp
     }
     let kind = source.lex.kind_of(source.syntax.token(m, at))
     if kind == source.lex.MINUS {
-        let text = token_text(m, at + 1)
-        let value = walk_literal(
-            mut m,
-            at + 1,
-            source.lex.INTEGER,
-            text,
-        )
-        return walk_node(
-            mut m,
-            at,
-            Unary(op: source.syntax.NEG, operand: value, token: at),
-        )
+        let value = walk_node(mut m, at + 1, Literal(token: at + 1))
+        return walk_node(mut m, at, Unary(op: source.syntax.NEG, operand: value, token: at))
     }
-    let text = token_text(m, at)
-    walk_literal(mut m, at, kind, text)
+    walk_node(mut m, at, Literal(token: at))
 }
 
 fn put_default_slot(
@@ -1481,11 +1533,7 @@ fn walk_project(
     let mut x = original
     if w.kind == ScalarCase {
         if w.open {
-            let field = walk_marked(
-                mut m,
-                at,
-                AbstractProjection(root: w.root, member: ConcreteMember(w.scalar)),
-            )
+            let field = walk_marked(mut m, at, AbstractProjection(root: w.root, member: w.scalar))
             x = walk_node(mut m, at, Field(base: original, name: field))
         }
     } else {
@@ -1541,34 +1589,25 @@ fn walk_member(
         return Ok(walk_moved(mut m, at, source.syntax.VIEW, x))
     }
     if w.kind == MapEntries {
-        if spelled(m, at, "key") {
-            let name = w.key_name
-            let projected = walk_name(mut m, name)
-            return Ok(walk_moved(
-                mut m,
-                at,
-                source.syntax.VIEW,
-                projected,
-            ))
+        let name = if spelled(m, at, "key") {
+            w.key_name
+        } else if spelled(m, at, "value") {
+            w.value_name
+        } else {
+            return Error(refuse(m, at, "LANG-12", "an entry exposes only key and value"))
         }
-        if spelled(m, at, "value") {
-            let name = w.value_name
-            let projected = walk_name(mut m, name)
-            return Ok(walk_moved(
-                mut m,
-                at,
-                source.syntax.VIEW,
-                projected,
-            ))
-        }
+        let projected = walk_name(mut m, name)
+        return Ok(walk_moved(mut m, at, source.syntax.VIEW, projected))
     }
-    if !field && w.kind == ArrayBuilder && spelled(m, at, "len") {
-        return Ok(walk_literal(
-            mut m,
-            at,
-            source.lex.INTEGER,
-            ir.cat2(ir.int_text(w.array_len), "u64"),
-        ))
+    if builder_kind(w.kind) {
+        if w.kind != ArrayBuilder || !spelled(m, at, "len") {
+            return Error(refuse(m, at, "LANG-12", "unknown builder member"))
+        }
+        // Keep the storage borrow so even a constant length requires a live builder.
+        let current = walk_list_length(mut m, at, w.storage)
+        let limit = walk_limit(mut m, w, at)
+        let name = hidden_name(mut m)
+        return Ok(walk_block(mut m, at, [walk_let(name, false, None, current)], Some(limit), NONE))
     }
     if !field && spelled(m, at, "is_opaque") {
         return Ok(walk_bool(mut m, at, w.to != NONE))
@@ -1606,27 +1645,97 @@ fn is_walk_name(m: source.syntax.Module, w: Walk, n: u32) -> bool {
     w.field != NONE && same_name(m, w.field, n) || w.binder != NONE && same_name(m, w.binder, n)
 }
 
-fn immediate_put(m: source.syntax.Module, field: u32, id: source.syntax.ExprId) -> Option[u32] {
-    let mut x = id
-    if let If(condition: c, ..) = source.syntax.expr(m, x) {
-        x = c
-    }
-    if let Unary(operand: v, ..) = source.syntax.expr(m, x) {
-        x = v
-    }
-    let Call(callee: c, ..) = source.syntax.expr(m, x) else {
-        return None
-    }
-    let Field(base: b, name: n) = source.syntax.expr(m, c) else {
-        return None
-    }
-    let Name(token: f) = source.syntax.expr(m, b) else {
-        return None
-    }
-    if same_name(m, f, field) && spelled(m, n, "put") {
-        Some(n)
-    } else {
-        None
+fn unconditional_puts(m: source.syntax.Module, field: u32, id: source.syntax.ExprId) -> u32 {
+    match source.syntax.expr(m, id) {
+        Call(callee: c, args: a, ..) => {
+            let mut found = unconditional_puts(m, field, c)
+            if let Field(base: b, name: n) = source.syntax.expr(m, c) {
+                if let Name(token: f) = source.syntax.expr(m, b) {
+                    if same_name(m, f, field)
+                        && (spelled(m, n, "put") || spelled(m, n, "put_default")) {
+                        found += 1
+                    }
+                }
+            }
+            for k in low(a) .. high(a) {
+                found += unconditional_puts(m, field, m.args[k].value)
+            }
+            found
+        }
+        Unary(operand: x, ..)
+            | Moved(operand: x, ..)
+            | Try(value: x, ..)
+            | Ascribe(value: x, ..)
+            | Entered(body: x, ..) => unconditional_puts(m, field, x),
+        Binary(op: op, left: l, right: r, ..) => {
+            let lhs = unconditional_puts(m, field, l)
+            if op == source.syntax.AND || op == source.syntax.OR {
+                lhs
+            } else {
+                lhs + unconditional_puts(m, field, r)
+            }
+        }
+        Field(base: x, ..) => unconditional_puts(m, field, x),
+        Index(base: x, index: i, ..) => {
+            unconditional_puts(m, field, x) + unconditional_puts(m, field, i)
+        }
+        Explicit(callee: x, ..) => unconditional_puts(m, field, x),
+        If(condition: x, ..) => unconditional_puts(m, field, x),
+        Block(stmts: ss, tail: tail, ..) => {
+            let mut found = 0u32
+            for k in low(ss) .. high(ss) {
+                found += match m.stmts[k] {
+                    Let(value: x, ..) | Eval(x) => unconditional_puts(m, field, x),
+                    Assign(target: t, value: x, ..) => {
+                        unconditional_puts(m, field, t) + unconditional_puts(m, field, x)
+                    }
+                }
+            }
+            if let Some(x) = tail {
+                found += unconditional_puts(m, field, x)
+            }
+            found
+        }
+        For(iter: x, ..) | While(condition: x, ..) => unconditional_puts(m, field, x),
+        Loop(limit: limit, ..) => match limit {
+            Some(x) => unconditional_puts(m, field, x),
+            None => 0,
+        },
+        Match(subject: x, ..) => unconditional_puts(m, field, x),
+        Elements(items: r, ..) | Tuple(items: r, ..) | Format(fields: r, ..) => {
+            let mut found = 0u32
+            for k in low(r) .. high(r) {
+                found += unconditional_puts(m, field, m.args[k].value)
+            }
+            found
+        }
+        Repeat(value: x, ..) => unconditional_puts(m, field, x),
+        Interval(low: l, high: h, ..) => {
+            unconditional_puts(m, field, l) + unconditional_puts(m, field, h)
+        }
+        TryMap(value: x, ..) => unconditional_puts(m, field, x),
+        Bound(size: s, body: x, ..) | StepBound(size: s, body: x, ..) => {
+            unconditional_puts(m, field, s) + unconditional_puts(m, field, x)
+        }
+        RegionBlock(body: x, ..) => unconditional_puts(m, field, x),
+        Return(value: value, ..) | Break(value: value, ..) => match value {
+            Some(x) => unconditional_puts(m, field, x),
+            None => 0,
+        },
+        Update(source: x, fields: r, ..) => {
+            let mut found = unconditional_puts(m, field, x)
+            for k in low(r) .. high(r) {
+                found += unconditional_puts(m, field, m.args[k].value)
+            }
+            found
+        }
+        Literal(..)
+            | Name(..)
+            | Unit(..)
+            | Continue(..)
+            | Closure(..)
+            | SizeOf(..)
+            | Unset(..) => 0,
     }
 }
 
@@ -1636,7 +1745,7 @@ fn check_puts(
     stmts: source.syntax.Range,
     tail: Option[source.syntax.ExprId],
 ) -> Result[(), Refusal] {
-    let mut put = false
+    let mut put = 0u32
     for i in low(stmts) .. high(stmts) + 1 {
         let v = if i == high(stmts) {
             let Some(t) = tail else {
@@ -1645,14 +1754,16 @@ fn check_puts(
             t
         } else {
             match m.stmts[i] {
-                Let(value: x, ..) | Assign(value: x, ..) | Eval(x) => x,
+                Let(value: x, ..) | Eval(x) => x,
+                Assign(target: target, value: x, ..) => {
+                    put += unconditional_puts(m, field, target)
+                    x
+                }
             }
         }
-        if let Some(n) = immediate_put(m, field, v) {
-            if put {
-                return Error(refuse(m, n, "LANG-12", "this slot is already filled"))
-            }
-            put = true
+        put += unconditional_puts(m, field, v)
+        if put > 1 {
+            return Error(refuse(m, field, "LANG-12", "this slot is already filled"))
         }
     }
     Ok(())
@@ -1678,7 +1789,9 @@ fn walk_replacement(
                             || w.field != NONE
                             || w.kind == ScalarCase
                             || w.kind == OrderedFields
-                            || w.kind == SequenceItems {
+                            || w.kind == SequenceItems
+                            || w.kind == MapEntries
+                            || builder_kind(w.kind) {
                             return Error(refuse(
                                 m,
                                 t,
@@ -1721,125 +1834,50 @@ fn walk_replacement(
                     return Ok(None)
                 }
                 let field = w.field != NONE && same_name(m, w.field, n)
-                    if !field
-                        && (w.kind == ListBuilder || w.kind == ArrayBuilder || w.kind == MapBuilder)
-                        && a.len == 0
-                        && spelled(m, op, "finish") {
-                        let result = if w.kind == ArrayBuilder {
-                            walk_array_finish(mut m, w, op)
-                        } else {
-                            walk_builder_finish(mut m, w, op)
-                        }
-                        return Ok(Some(result))
+                if !field && builder_kind(w.kind) {
+                    if a.len == 0 && spelled(m, op, "finish") {
+                        return Ok(Some(walk_builder_finish(mut m, w, op)))
                     }
-                    if !field
-                        && (w.kind == ListBuilder || w.kind == ArrayBuilder || w.kind == MapBuilder)
-                        && a.len == 1
-                        && spelled(m, op, "reserve") {
+                    if w.kind != ArrayBuilder && a.len == 1 && spelled(m, op, "reserve") {
                         let v = m.args[low(a)]
                         if v.mode != source.syntax.PLAIN || v.label != NONE {
                             return Error(refuse(m, op, "LANG-12", "reserve expects a count"))
                         }
                         let count = walk_body(mut m, w, v.value)?
-                        let module = if w.kind == MapBuilder { "map" } else { "list" }
-                        let storage_arg = walk_builder_storage_arg(mut m, op, w.storage, source.syntax.MUT)
+                        let module = if w.kind == MapBuilder {
+                            "map"
+                        } else {
+                            "list"
+                        }
+                        let storage = storage_arg(mut m, w.storage, source.syntax.MUT)
                         return Ok(Some(walk_core_call(
                             mut m,
                             op,
                             module,
                             "reserve",
-                            [
-                                storage_arg,
-                                walk_arg(count),
-                            ],
+                            [storage, walk_arg(count)],
                         )))
                     }
-                    if !field
-                        && (w.kind == ListBuilder || w.kind == ArrayBuilder)
-                        && a.len == 1
-                        && spelled(m, op, "push") {
-                        let v = m.args[low(a)]
-                        if v.mode != source.syntax.TAKE || v.label != NONE {
-                            return Error(refuse(m, op, "LANG-12", "push takes one owned item"))
-                        }
-                        let value = walk_value(mut m, w, op, v)?
+                    if w.kind != MapBuilder && a.len == 1 && spelled(m, op, "push") {
+                        let arg = m.args[low(a)]
+                        let item = builder_arg(mut m, w, op, arg)?
+                        let storage = storage_arg(mut m, w.storage, source.syntax.MUT)
+                        let push = walk_core_call(mut m, op, "list", "push", [storage, item])
                         if w.kind == ArrayBuilder {
-                            return Ok(Some(walk_array_push(mut m, w, op, value)))
+                            return Ok(Some(walk_array_push(mut m, w, op, push)))
                         }
-                        let storage_arg = walk_builder_storage_arg(mut m, op, w.storage, source.syntax.MUT)
-                        return Ok(Some(walk_core_call(
-                            mut m,
-                            op,
-                            "list",
-                            "push",
-                            [
-                                storage_arg,
-                                source.syntax.Arg(label: NONE, mode: source.syntax.TAKE, value: value),
-                            ],
-                        )))
+                        return Ok(Some(push))
                     }
-                    if !field && w.kind == MapBuilder && a.len == 2 && spelled(m, op, "insert") {
+                    if w.kind == MapBuilder && a.len == 2 && spelled(m, op, "insert") {
                         let first = m.args[low(a)]
                         let second = m.args[low(a) + 1]
-                        if first.mode != source.syntax.TAKE
-                            || second.mode != source.syntax.TAKE
-                            || first.label != NONE
-                            || second.label != NONE {
-                            return Error(refuse(m, op, "LANG-12", "insert takes an owned key and value"))
-                        }
-                        let key = hidden_name(mut m)
-                        let value = hidden_name(mut m)
-                        let key_expr = walk_value(mut m, w, op, first)?
-                        let value_expr = walk_value(mut m, w, op, second)?
-                        let prev = hidden_name(mut m)
-                        let remove_storage = walk_builder_storage_arg(mut m, op, w.storage, source.syntax.MUT)
-                        let remove_key = walk_name(mut m, key)
-                        let insert_key = walk_moved(mut m, op, source.syntax.TAKE, remove_key)
-                        let insert_value_name = walk_name(mut m, value)
-                        let insert_value = walk_moved(mut m, op, source.syntax.TAKE, insert_value_name)
-                        let previous = walk_core_call(
-                            mut m,
-                            op,
-                            "map",
-                            "remove",
-                            [
-                                remove_storage,
-                                walk_arg(remove_key),
-                            ],
-                        )
-                        let insert = walk_core_call(
-                            mut m,
-                            op,
-                            "map",
-                            "insert",
-                            [
-                                remove_storage,
-                                source.syntax.Arg(
-                                    label: NONE,
-                                    mode: source.syntax.TAKE,
-                                    value: insert_key,
-                                ),
-                                source.syntax.Arg(
-                                    label: NONE,
-                                    mode: source.syntax.TAKE,
-                                    value: insert_value,
-                                ),
-                            ],
-                        )
-                        let result_name = walk_name(mut m, prev)
-                        return Ok(Some(walk_block(
-                            mut m,
-                            op,
-                            [
-                                walk_let(key, false, None, key_expr),
-                                walk_let(value, false, None, value_expr),
-                                walk_let(prev, false, None, previous),
-                                source.syntax.Eval(insert),
-                            ],
-                            Some(result_name),
-                            NONE,
-                        )))
+                        let k = builder_arg(mut m, w, op, first)?
+                        let v = builder_arg(mut m, w, op, second)?
+                        let storage = storage_arg(mut m, w.storage, source.syntax.MUT)
+                        let insert = walk_marked(mut m, op, BuilderInsert)
+                        return Ok(Some(walk_call(mut m, insert, [storage, k, v])))
                     }
+                }
                 if !field
                     && w.kind == Slots
                     && w.field == NONE
@@ -1869,11 +1907,7 @@ fn walk_replacement(
                             "a slot cannot be filled during its own initialization",
                         ))
                     }
-                    return Ok(Some(put_default_slot(
-                        mut m,
-                        op,
-                        w.fields[int.widen(w.index)],
-                    )))
+                    return Ok(Some(put_default_slot(mut m, op, w.fields[int.widen(w.index)])))
                 }
                 if a.len == 1 && (field || w.kind == ScalarCase) {
                     let v = m.args[low(a)]
@@ -1992,6 +2026,7 @@ fn expand_members(
     b: source.syntax.ExprId,
 ) -> Result[source.syntax.ExprId, Refusal] {
     let mut rows: List[source.syntax.Stmt] = []
+    let exit_label = hidden_name(mut m)
     let size = list.len(expressions(m, b))
     if size > 0 && list.len(w.fields) > 1048576 / size {
         return Error(resource_limit(m, w.field, "field iteration exceeds the expansion limit"))
@@ -2002,9 +2037,10 @@ fn expand_members(
         let scope = walk_marked(mut m, w.field, MemberScope(name: w.field, member: member))
         let child = walk_body(mut m, w, b)?
         let block = walk_block(mut m, scope, [], Some(child), NONE)
+        let block = walk_control(mut m, w.token, block, exit_label)?
         ir.push(mut rows, source.syntax.Eval(block))
     }
-    Ok(walk_block(mut m, w.token, rows, None, NONE))
+    Ok(walk_block(mut m, w.token, rows, None, exit_label))
 }
 
 fn walk_add(
@@ -2093,7 +2129,9 @@ fn walk_case(
         }
     }
     let child = walk_body(mut m, w, b)?
-    Ok(walk_block(mut m, w.token, stmts, Some(child), NONE))
+    let exit = hidden_name(mut m)
+    let body = walk_control(mut m, w.token, child, exit)?
+    Ok(walk_block(mut m, w.token, stmts, Some(body), exit))
 }
 
 fn structural_subject(mut m: source.syntax.Module, w: Walk, n: u32) -> source.syntax.ExprId {
@@ -2182,6 +2220,75 @@ fn expand_cases(
     Ok(walk_match(mut m, w.token, x, arms))
 }
 
+type BuilderShape: plain =
+    ListShape(source.syntax.MemberType)
+    | ArrayShape(item: source.syntax.MemberType, length: u64)
+    | MapShape(source.syntax.MemberType)
+
+fn builder_kind(kind: WalkKind) -> bool {
+    kind == ListBuilder || kind == ArrayBuilder || kind == MapBuilder
+}
+
+fn member_formal(mut m: source.syntax.Module, w: Walk, g: u64, key: bool) -> u32 {
+    let bounds = m.generics[g].bounds
+    let first: u32 = ir.narrow(list.len(m.type_args))
+    for j in low(bounds) .. high(bounds) {
+        let t = m.type_args[j]
+        let n = type_token(m, t)
+        if spelled(m, n, "readable") || spelled(m, n, "buildable") {
+            ir.push(mut m.type_args, t)
+        }
+    }
+    if key {
+        let name = walk_token(mut m, source.lex.IDENT, "key")
+        let ty = walk_type(mut m, name, [])
+        ir.push(mut m.type_args, ty)
+    }
+    let len: u32 = ir.narrow(list.len(m.type_args)) - first
+    let param: u32 = ir.narrow(list.len(m.generics))
+    ir.push(
+        mut m.generics,
+        source.syntax.Generic(
+            name: w.token,
+            is_region: false,
+            bounds: source.syntax.Range(start: first, len: len),
+        ),
+    )
+    param
+}
+
+fn collection_shape(
+    mut m: source.syntax.Module,
+    w: Walk,
+    tys: List[types.TypeRow],
+    ty: u32,
+    g: u64,
+) -> Option[BuilderShape] {
+    if w.open {
+        if w.kind == MapBuilder || w.kind == MapEntries {
+            let key = member_formal(mut m, w, g, true)
+            let value = member_formal(mut m, w, g, false)
+            return Some(MapShape(MapMembers(key: key, value: value)))
+        }
+        let item = source.syntax.AbstractMember(member_formal(mut m, w, g, false))
+        if w.kind == ArrayBuilder {
+            return Some(ArrayShape(item: item, length: 0))
+        }
+        return Some(ListShape(item))
+    }
+    let row = tys[int.widen(ty)]
+    if let types.ListOf(..) = row {
+        return Some(ListShape(SequenceItem(w.root)))
+    }
+    if let types.InlineOf(count: n, ..) = row {
+        return Some(ArrayShape(item: SequenceItem(w.root), length: n))
+    }
+    if let types.MapOf(..) = row {
+        return Some(MapShape(MapSubject(w.root)))
+    }
+    None
+}
+
 fn walk_instance(
     mut m: source.syntax.Module,
     mut w: Walk,
@@ -2192,117 +2299,44 @@ fn walk_instance(
     g: u64,
 ) -> Result[source.syntax.ExprId, Refusal] {
     let one = source.syntax.Range(start: 0, len: 1)
-    if w.kind == MapEntries {
-        if w.open {
-            return Ok(walk_node(mut m, w.token, Unit(token: w.token)))
+    if builder_kind(w.kind) || w.kind == MapEntries {
+        let shape = collection_shape(mut m, w, tys, ty, g)
+        if let Some(ListShape(item)) = shape && w.kind == ListBuilder {
+            return walk_builder(mut m, mut w, b, item)
         }
-        let types.MapOf(..) = tys[int.widen(ty)] else {
-            return Ok(walk_node(mut m, w.token, Unit(token: w.token)))
+        if let Some(ArrayShape(item: item, length: n)) = shape && w.kind == ArrayBuilder {
+            w.array_len = n
+            return walk_builder(mut m, mut w, b, item)
         }
-        return walk_map_entries(mut m, mut w, b)
-    }
-    if w.kind == ListBuilder || w.kind == ArrayBuilder || w.kind == MapBuilder {
-        let mut item: Option[source.syntax.MemberType] = None
-        let mut key: Option[source.syntax.MemberType] = None
-        let mut value: Option[source.syntax.MemberType] = None
-        if w.open {
-            let bounds = m.generics[g].bounds
-            let first: u32 = ir.narrow(list.len(m.type_args))
-            for j in low(bounds) .. high(bounds) {
-                let t = m.type_args[j]
-                let n = type_token(m, t)
-                if spelled(m, n, "readable") || spelled(m, n, "buildable") {
-                    ir.push(mut m.type_args, t)
-                }
-            }
+        if let Some(MapShape(part)) = shape {
             if w.kind == MapBuilder {
-                let key_bound = walk_token(mut m, source.lex.IDENT, "key")
-                let build_bound = walk_token(mut m, source.lex.IDENT, "buildable")
-                let key_bound_ty = walk_type(mut m, key_bound, [])
-                let build_bound_ty = walk_type(mut m, build_bound, [])
-                ir.push(mut m.type_args, key_bound_ty)
-                ir.push(mut m.type_args, build_bound_ty)
-                let key_param: u32 = ir.narrow(list.len(m.generics))
-                let key_len: u32 = ir.narrow(list.len(m.type_args)) - first
-                ir.push(
-                    mut m.generics,
-                    source.syntax.Generic(
-                        name: w.token,
-                        is_region: false,
-                        bounds: source.syntax.Range(start: first, len: key_len),
-                    ),
-                )
-                let value_first: u32 = ir.narrow(list.len(m.type_args))
-                let value_param: u32 = ir.narrow(list.len(m.generics))
-                ir.push(
-                    mut m.generics,
-                    source.syntax.Generic(
-                        name: w.token,
-                        is_region: false,
-                        bounds: source.syntax.Range(start: value_first, len: 0),
-                    ),
-                )
-                key = Some(AbstractMember(key_param))
-                value = Some(AbstractMember(value_param))
-            } else {
-                let len: u32 = ir.narrow(list.len(m.type_args)) - first
-                let param: u32 = ir.narrow(list.len(m.generics))
-                ir.push(
-                    mut m.generics,
-                    source.syntax.Generic(
-                        name: w.token,
-                        is_region: false,
-                        bounds: source.syntax.Range(start: first, len: len),
-                    ),
-                )
-                item = Some(AbstractMember(param))
+                return walk_builder(mut m, mut w, b, part)
             }
-        } else if let types.ListOf(element) | types.InlineOf(element: element, ..) = tys[int.widen(ty)] {
-            item = Some(ConcreteMember(element))
-            if let types.InlineOf(count: n, ..) = tys[int.widen(ty)] {
-                w.array_len = n
+            if w.kind == MapEntries {
+                return walk_map_entries(mut m, mut w, b, part)
             }
-        } else if let types.MapOf(k: k, v: v) = tys[int.widen(ty)] {
-            key = Some(ConcreteMember(k))
-            value = Some(ConcreteMember(v))
-        } else {
-            return Ok(walk_node(mut m, w.token, Unit(token: w.token)))
         }
-        if w.kind == MapEntries {
-            return walk_map_entries(mut m, mut w, b)
-        }
-        return walk_builder(mut m, mut w, b, item, key, value)
+        return Ok(skipped_walk(mut m, w, values))
     }
     if w.kind == ScalarCase {
-        if !w.open && ty != w.scalar {
-            return Ok(walk_node(mut m, w.token, Unit(token: w.token)))
+        if !w.open {
+            let matches = if let ConcreteMember(t) = w.scalar {
+                t == ty
+            } else {
+                types.element(tys, ty) == Some(types.U8)
+            }
+            if !matches {
+                return Ok(skipped_walk(mut m, w, values))
+            }
         }
         return walk_case(mut m, mut w, b)
     }
     if w.open {
-        let bounds = m.generics[g].bounds
-        let first: u32 = ir.narrow(list.len(m.type_args))
-        for j in low(bounds) .. high(bounds) {
-            let t = m.type_args[j]
-            let n = type_token(m, t)
-            if spelled(m, n, "readable") || spelled(m, n, "buildable") {
-                ir.push(mut m.type_args, t)
-            }
-        }
-        let len: u32 = ir.narrow(list.len(m.type_args))
-        let param: u32 = ir.narrow(list.len(m.generics))
-        ir.push(
-            mut m.generics,
-            source.syntax.Generic(
-                name: w.token,
-                is_region: false,
-                bounds: source.syntax.Range(start: first, len: len - first),
-            ),
-        )
+        let param = member_formal(mut m, w, g, false)
         if w.kind == SequenceItems {
             return walk_sequence(mut m, mut w, b, Some(param))
         }
-            walk_add(mut m, mut w, AbstractMember(param), NONE, NONE, false, NONE)
+        walk_add(mut m, mut w, AbstractMember(param), NONE, NONE, false, NONE)
         if w.kind == PairCases {
             let x = structural_subject(mut m, w, w.left)
             let y = structural_subject(mut m, w, w.right)
@@ -2363,14 +2397,14 @@ fn walk_instance(
                     ))
                 }
             } else if w.kind == Fields {
-                return Ok(walk_node(mut m, w.token, Unit(token: w.token)))
+                return Ok(skipped_walk(mut m, w, values))
             } else {
                 w.name = def.name
                 return expand_cases(mut m, mut w, b, values, def.variants)
             }
         } else if let types.OptionOf(..) | types.ResultOf(..) = tys[int.widen(ty)] {
             if w.kind == Fields {
-                return Ok(walk_node(mut m, w.token, Unit(token: w.token)))
+                return Ok(skipped_walk(mut m, w, values))
             }
             w.builtin = if let types.ResultOf(..) = tys[int.widen(ty)] {
                 ResultCases
@@ -2382,10 +2416,10 @@ fn walk_instance(
             w.tuple = true
             for k in 0u64 .. list.len(types.items(tys, ty)) {
                 let member = source.syntax.TupleMember(root: w.root, index: ir.narrow(k))
-            walk_add(mut m, mut w, member, NONE, NONE, false, NONE)
+                walk_add(mut m, mut w, member, NONE, NONE, false, NONE)
             }
         } else {
-            return Ok(walk_node(mut m, w.token, Unit(token: w.token)))
+            return Ok(skipped_walk(mut m, w, values))
         }
         if let Some((u, v)) = via {
             let Some(to) = function_in(m, u, v.to) else {
@@ -2461,19 +2495,21 @@ fn walk_core_call(
     walk_node(mut m, at, Call(callee: callee, args: r, token: at))
 }
 
-fn walk_builder_storage_arg(
+fn storage_arg(mut m: source.syntax.Module, storage: u32, mode: u8) -> source.syntax.Arg {
+    source.syntax.Arg(label: NONE, mode: mode, value: walk_name(mut m, storage))
+}
+
+fn builder_arg(
     mut m: source.syntax.Module,
+    w: Walk,
     at: u32,
-    storage: u32,
-    mode: u8,
-) -> source.syntax.Arg {
-    let name = walk_name(mut m, storage)
-    let value = walk_moved(mut m, at, mode, name)
-    source.syntax.Arg(
-        label: NONE,
-        mode: mode,
-        value: value,
-    )
+    arg: source.syntax.Arg,
+) -> Result[source.syntax.Arg, Refusal] {
+    if arg.label != NONE || (arg.mode != source.syntax.TAKE && arg.mode != source.syntax.PLAIN) {
+        return Error(refuse(m, at, "LANG-12", "expected an owned builder argument"))
+    }
+    let value = walk_body(mut m, w, arg.value)?
+    Ok(source.syntax.Arg(label: NONE, mode: arg.mode, value: value))
 }
 
 fn walk_member_type(
@@ -2485,197 +2521,102 @@ fn walk_member_type(
     walk_type(mut m, marker, [])
 }
 
-fn walk_builder_type(
-    mut m: source.syntax.Module,
-    at: u32,
-    name: String,
-    parts: List[source.syntax.MemberType],
-) -> source.syntax.TypeId {
-    let n = walk_token(mut m, source.lex.IDENT, name)
-    let mut args: List[source.syntax.TypeId] = ir.empty_list()
-    for part in parts {
-        ir.push(mut args, walk_member_type(mut m, at, part))
-    }
-    walk_type(mut m, n, args)
+fn walk_list_length(mut m: source.syntax.Module, at: u32, storage: u32) -> source.syntax.ExprId {
+    let arg = storage_arg(mut m, storage, source.syntax.PLAIN)
+    walk_core_call(mut m, at, "list", "len", [arg])
 }
 
-fn walk_builder_finish(
-    mut m: source.syntax.Module,
-    w: Walk,
-    at: u32,
-) -> source.syntax.ExprId {
-    if !w.open {
-        let name = walk_name(mut m, w.storage)
-        return walk_moved(mut m, at, source.syntax.TAKE, name)
-    }
-    let marker = walk_marked(mut m, at, Construction(root: w.root, tag: BUILDER_FINISH_TAG))
-    let arg = walk_builder_storage_arg(mut m, at, w.storage, source.syntax.TAKE)
-    walk_call(
-        mut m,
-        marker,
-        [arg],
-    )
+fn walk_limit(mut m: source.syntax.Module, w: Walk, at: u32) -> source.syntax.ExprId {
+    walk_literal(mut m, at, source.lex.INTEGER, ir.cat2(ir.int_text(w.array_len), "u64"))
 }
 
-fn walk_array_finish(
-    mut m: source.syntax.Module,
-    w: Walk,
-    at: u32,
-) -> source.syntax.ExprId {
+fn walk_builder_finish(mut m: source.syntax.Module, w: Walk, at: u32) -> source.syntax.ExprId {
     if w.open {
-        let value = walk_builder_finish(mut m, w, at)
-        return walk_some(mut m, value)
+        let marker = walk_marked(mut m, at, BuilderFinish(w.root))
+        let arg = storage_arg(mut m, w.storage, source.syntax.TAKE)
+        let value = walk_call(mut m, marker, [arg])
+        if w.kind == ArrayBuilder {
+            return walk_some(mut m, value)
+        }
+        return value
     }
-    let cursor = walk_name(mut m, w.cursor)
-    let count_text = ir.cat2(ir.int_text(w.array_len), "u64")
-    let count = walk_literal(mut m, at, source.lex.INTEGER, count_text)
+    let name = walk_name(mut m, w.storage)
+    let moved = walk_moved(mut m, at, source.syntax.TAKE, name)
+    if w.kind != ArrayBuilder {
+        return moved
+    }
+    // Move the entire initialized prefix out on both paths. A short list
+    // drops normally. The full path transfers its elements into the result.
+    let prefix = hidden_name(mut m)
+    let length = walk_list_length(mut m, at, prefix)
+    let limit = walk_limit(mut m, w, at)
     let full = walk_node(
         mut m,
         at,
-        Binary(
-            op: source.syntax.EQ,
-            left: cursor,
-            right: count,
-            token: at,
-        ),
+        Binary(op: source.syntax.EQ, left: length, right: limit, token: at),
     )
-    let name = walk_name(mut m, w.storage)
-    let moved = walk_moved(mut m, at, source.syntax.TAKE, name)
-    let yes = walk_some(mut m, moved)
+    let marker = walk_marked(mut m, at, ArrayTransfer(w.root))
+    let arg = storage_arg(mut m, prefix, source.syntax.MUT)
+    let transfer = walk_call(mut m, marker, [arg])
+    let yes = walk_some(mut m, transfer)
     let no = walk_none(mut m)
-    walk_node(mut m, at, If(condition: full, yes: yes, no: Some(no), token: at))
+    let result = walk_node(mut m, at, If(condition: full, yes: yes, no: Some(no), token: at))
+    walk_block(mut m, at, [walk_let(prefix, true, None, moved)], Some(result), NONE)
 }
 
 fn walk_array_push(
     mut m: source.syntax.Module,
     w: Walk,
     at: u32,
-    value: source.syntax.ExprId,
+    push: source.syntax.ExprId,
 ) -> source.syntax.ExprId {
-    if w.open {
-        let storage_arg = walk_builder_storage_arg(mut m, at, w.storage, source.syntax.MUT)
-        return walk_core_call(
-            mut m,
-            at,
-            "list",
-            "push",
-            [
-                storage_arg,
-                source.syntax.Arg(label: NONE, mode: source.syntax.TAKE, value: value),
-            ],
-        )
-    }
-    let limit = walk_literal(mut m, at, source.lex.INTEGER, ir.cat2(ir.int_text(w.array_len), "u64"))
-    let cursor = walk_name(mut m, w.cursor)
+    let length = walk_list_length(mut m, at, w.storage)
+    let limit = walk_limit(mut m, w, at)
     let room = walk_node(
         mut m,
         at,
-        Binary(op: source.syntax.LT, left: cursor, right: limit, token: at),
+        Binary(op: source.syntax.LT, left: length, right: limit, token: at),
     )
-    let array_name = walk_name(mut m, w.storage)
-    let array_index = walk_name(mut m, w.cursor)
-    let target = walk_node(
-        mut m,
-        at,
-        Index(
-            base: array_name,
-            index: array_index,
-            token: at,
-        ),
-    )
-    let store = source.syntax.Assign(op: source.syntax.SET, target: target, value: value, token: at)
-    let one = walk_literal(mut m, at, source.lex.INTEGER, "1u64")
-    let next_cursor = walk_name(mut m, w.cursor)
-    let next = walk_node(
-        mut m,
-        at,
-        Binary(op: source.syntax.ADD, left: next_cursor, right: one, token: at),
-    )
-    let bump = source.syntax.Assign(
-        op: source.syntax.SET,
-        target: next_cursor,
-        value: next,
-        token: at,
-    )
-    let yes_value = walk_bool(mut m, at, true)
-    let yes_body = walk_block(mut m, at, [store, bump], Some(yes_value), NONE)
-    let yes = yes_body
-    let no_value = walk_bool(mut m, at, false)
-    walk_node(mut m, at, If(condition: room, yes: yes, no: Some(no_value), token: at))
+    let ok = walk_bool(mut m, at, true)
+    let yes = walk_block(mut m, at, [source.syntax.Eval(push)], Some(ok), NONE)
+    let no = walk_bool(mut m, at, false)
+    walk_node(mut m, at, If(condition: room, yes: yes, no: Some(no), token: at))
 }
 
 fn walk_builder(
     mut m: source.syntax.Module,
     mut w: Walk,
     b: source.syntax.ExprId,
-    item: Option[source.syntax.MemberType],
-    key: Option[source.syntax.MemberType],
-    value: Option[source.syntax.MemberType],
+    part: source.syntax.MemberType,
 ) -> Result[source.syntax.ExprId, Refusal] {
-    let storage = hidden_name(mut m)
-    w.storage = storage
-    let scope_member = if w.kind == MapBuilder {
-        if let Some(source.syntax.AbstractMember(k)) = key {
-            if let Some(source.syntax.AbstractMember(v)) = value {
-                source.syntax.TupleMember(
-                    root: w.root,
-                    index: 2147483648u32 | (k << 16) | v,
-                )
-            } else {
-                TupleMember(root: w.root, index: 0)
-            }
-        } else {
-            TupleMember(root: w.root, index: 0)
-        }
+    w.storage = hidden_name(mut m)
+    let module = if w.kind == MapBuilder {
+        "map"
     } else {
-        option.unwrap(item)
+        "list"
     }
-    let mut statements: List[source.syntax.Stmt] = []
-    let init = if w.kind == ArrayBuilder && !w.open {
-        walk_node(mut m, w.token, Unset(token: w.token))
-    } else if w.kind == MapBuilder {
-        walk_core_call(
-            mut m,
-            w.token,
-            "map",
-            "new",
-            [],
-        )
-    } else {
-        walk_core_call(mut m, w.token, "list", "new", [])
-    }
+    let init = walk_core_call(mut m, w.token, module, "new", [])
+    let member = walk_member_type(mut m, w.token, part)
     let ty = if w.kind == MapBuilder {
-        walk_builder_type(mut m, w.token, "Map", [option.unwrap(key), option.unwrap(value)])
-    } else if w.kind == ArrayBuilder && !w.open {
-        let n = walk_token(mut m, source.lex.INTEGER, ir.int_text(w.array_len))
-        let item_ty = walk_member_type(mut m, w.token, option.unwrap(item))
-        let inline_name = walk_token(mut m, source.lex.IDENT, "Inline")
-        let count_ty = walk_type(mut m, n, [])
-        walk_type(mut m, inline_name, [item_ty, count_ty])
+        member
     } else {
-        walk_builder_type(mut m, w.token, "List", [option.unwrap(item)])
+        let name = walk_token(mut m, source.lex.IDENT, "List")
+        walk_type(mut m, name, [member])
     }
-    ir.push(mut statements, walk_let(storage, true, Some(ty), init))
-    if w.kind == ArrayBuilder {
-        let cursor = hidden_name(mut m)
-        w.cursor = cursor
-        let zero = walk_literal(mut m, w.token, source.lex.INTEGER, "0u64")
-        ir.push(mut statements, walk_let(cursor, true, None, zero))
-    }
+    let storage = walk_let(w.storage, true, Some(ty), init)
     let child = walk_body(mut m, w, b)?
-    let scope = walk_marked(
-        mut m,
-        w.binder,
-        MemberScope(name: w.binder, member: scope_member),
-    )
-    let scoped_body = walk_block(mut m, scope, [], Some(child), NONE)
-    Ok(walk_block(mut m, w.token, statements, Some(scoped_body), NONE))
+    let scope = walk_marked(mut m, w.binder, MemberScope(name: w.binder, member: part))
+    let exit = hidden_name(mut m)
+    let body = walk_control(mut m, w.token, child, exit)?
+    let inner = walk_block(mut m, scope, [], Some(body), NONE)
+    Ok(walk_block(mut m, w.token, [storage], Some(inner), exit))
 }
 
 fn walk_map_entries(
     mut m: source.syntax.Module,
     mut w: Walk,
     b: source.syntax.ExprId,
+    part: source.syntax.MemberType,
 ) -> Result[source.syntax.ExprId, Refusal] {
     w.key_name = hidden_name(mut m)
     w.value_name = hidden_name(mut m)
@@ -2685,13 +2626,17 @@ fn walk_map_entries(
     ir.push(mut m.pat_fields, source.syntax.PatField(label: NONE, pattern: kp))
     ir.push(mut m.pat_fields, source.syntax.PatField(label: NONE, pattern: vp))
     let pattern = walk_pattern(mut m, TuplePattern(items: pair_range, token: w.token))
-    let iter = walk_name(mut m, w.left)
+    let mut iter = walk_name(mut m, w.left)
+    if w.open {
+        let marker = walk_marked(mut m, w.left, AbstractProjection(root: w.root, member: part))
+        iter = walk_node(mut m, w.left, Field(base: iter, name: marker))
+    }
     let child = walk_body(mut m, w, b)?
-    let scope = walk_marked(
-        mut m,
-        w.binder,
-        MemberScope(name: w.binder, member: TupleMember(root: w.root, index: 0)),
-    )
+    let scope = walk_marked(mut m, w.binder, MemberScope(name: w.binder, member: part))
     let body = walk_block(mut m, scope, [], Some(child), NONE)
-    Ok(walk_node(mut m, w.token, For(pattern: pattern, iter: iter, body: body, label: NONE, token: w.token)))
+    Ok(walk_node(
+        mut m,
+        w.token,
+        For(pattern: pattern, iter: iter, body: body, label: NONE, token: w.token),
+    ))
 }
