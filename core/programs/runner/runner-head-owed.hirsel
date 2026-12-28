@@ -539,10 +539,13 @@ type LocalQueueReply: send {
     watch: Option[Latest[bool]],
 }
 
+// A short result waits as its little-endian word and length, so its buffer
+// goes back to the allocator before the next call.
+type CrossReplyBody: send = FreshReply(Outcome) | ShortReturn(u64, u64) | ExactReply(Bytes)
+
 type CrossQueueReply: send {
-    fresh: Option[Outcome],
+    body: CrossReplyBody,
     position: QueueOutputPosition,
-    payload: Bytes,
     meta: CrossQueueDeliveryMeta,
 }
 
@@ -556,10 +559,32 @@ type QueueDelivery: send {
 }
 
 fn cross_reply_size(row: CrossQueueReply) -> u64 noalloc {
-    match view row.fresh {
-        Some(outcome) => wire_done_size(outcome) - DONE_POSITION_BYTES,
-        None => list.len(row.payload),
+    match view row.body {
+        FreshReply(outcome) => wire_done_size(outcome) - DONE_POSITION_BYTES,
+        ShortReturn(_, count) => RETURNED_OUTCOME_PREFIX_BYTES + count,
+        ExactReply(raw) => list.len(raw),
     }
+}
+
+fn short_return(word: u64, count: u64) -> Bytes {
+    let mut raw: Bytes = list.new()
+    list.put_word_le(mut raw, word)
+    list.truncate(mut raw, count)
+    raw
+}
+
+fn fresh_reply(take outcome: Outcome) -> CrossReplyBody noalloc {
+    if let Returned(raw) = view outcome {
+        let count = list.len(raw)
+        if count <= bytes[u64] {
+            let mut word = 0u64
+            for i in 0u64 .. count {
+                word |= int.widen(raw[i]) << (i * 8u64)
+            }
+            return ShortReturn(word, count)
+        }
+    }
+    FreshReply(take outcome)
 }
 
 fn queue_body_bytes(body: QueueDeliveryPayload) -> u64 noalloc {
@@ -662,14 +687,12 @@ fn ordered_outcome(
     }
     let payload: QueueDeliveryPayload = match take next_route {
         CrossQueueRoute(take meta, _) => {
-            let (take fresh, take payload): (Option[Outcome], Bytes) = match take outcome {
-                Immediate(take value) => (Some(take value), list.new()),
-                EncodedOutcome(take value) => (None, take value),
-            }
             CrossQueueDelivery(CrossQueueReply(
-                fresh: take fresh,
+                body: match take outcome {
+                    Immediate(take value) => fresh_reply(take value),
+                    EncodedOutcome(take raw) => ExactReply(take raw),
+                },
                 position: take selected,
-                payload: take payload,
                 meta: take meta,
             ))
         },
@@ -889,19 +912,14 @@ fn stage_queue_row_at(
     take row: CrossQueueReply,
 ) {
     let size = cross_reply_size(row)
-    let CrossQueueReply(
-        fresh: take fresh,
-        position: take position,
-        payload: take data,
-        meta: take meta,
-    ) = take row
+    let CrossQueueReply(body: take body, position: take position, meta: take meta) = take row
     if (list.len(batch.ordered) + 1u64) * bytes[CrossReplySpan]
         + wire_round(batch.bytes_used + size)
         > head_to_serve_bytes(0u64, 0u64) {
         send_private_ordered(ports, mut batch)
     }
     let pos = reply_position(position, request)
-    let end = append_private_outcome(mut batch.ordered_data, fresh, data)
+    let end = append_private_outcome(mut batch.ordered_data, body)
     list.push(
         mut batch.ordered,
         CrossReplySpan(
@@ -1313,13 +1331,14 @@ fn confirm_route(
     let mut exceptions: List[(u64, CrossPreStatus)] = list.new()
     let mut prefixes: List[(u64, u64, u64)] = list.new()
     let mut by_queue: Map[u64, u64] = map.new()
+    let mut lease: Option[(u64, bool)] = None
     let mut i = 0u64
     for take check in checks {
         let ReplyCheck(route: take meta, count: width, fence: take fence, ..) = take check
         let status: store.QueueIssueStatus = match take fence {
             CheckIssue(take issue) => {
                 let (claim, position) = store.queue_issue_position(issue)
-                let matched = match cross_queue(ports, meta) {
+                let matched = match cross_queue(ports, meta, mut lease) {
                     Some(
                         current,
                     ) => position == meta.position && claim == queue_owner_view(current),
@@ -1351,7 +1370,7 @@ fn confirm_route(
                 status
             },
             CheckRevoked => OwnerLost,
-            CheckLive => match cross_queue(ports, meta) {
+            CheckLive => match cross_queue(ports, meta, mut lease) {
                 Some(owner) => if store.queue_owner_active(db, owner)? {
                     Issued
                 } else {
