@@ -1,0 +1,778 @@
+// A closure may keep a loan of one captured place in another. Its own body cannot say whether that
+// is right: what counts is how long each place lasts in the body that made the closure. So each
+// body states which capture may keep a loan of which, and the body that binds it as code takes
+// those loans into account at every call while the environment lasts.
+
+// The capture `to` may keep a loan of the part `path` of the place that `from` points to, or, when
+// it is not `own`, only what that place itself borrows.
+type CapturedLoan: codec + key {
+    to: u32,
+    from: u32,
+    path: List[u32],
+    own: bool,
+}
+
+// How an environment has a capture: as a pointer to its place, as a copy of what a view shows, or
+// as a value of its own.
+type CaptureKind: key = ByPointer | ByView | ByValue
+
+// A closure that an instruction makes, and what its code keeps.
+type ClosureLoans {
+    init: u64,
+    env: Reference,
+    captures: List[CaptureKind],
+    loans: List[CapturedLoan],
+}
+
+type MadeClosure {
+    function: u64,
+    init: u64,
+    code: u32,
+}
+
+// What the functions of a module keep, and the closures they make that might keep something.
+type ModuleLoans {
+    kept: List[(u32, List[CapturedLoan])],
+    made: List[MadeClosure],
+}
+
+fn module_loans() -> ModuleLoans {
+    ModuleLoans(kept: list.new(), made: list.new())
+}
+
+fn loans_of(loans: ModuleLoans, function: u64) -> List[CapturedLoan] {
+    for (f, kept) in loans.kept {
+        if int.widen(f) == function {
+            return clone(kept)
+        }
+    }
+    list.new()
+}
+
+// Whether `kept` grew by any of `more`.
+fn join_loans(mut kept: List[CapturedLoan], more: List[CapturedLoan]) -> bool {
+    let mut grew = false
+    for loan in more {
+        if !list.contains(kept, loan) {
+            list.push(mut kept, clone(loan))
+            grew = true
+        }
+    }
+    grew
+}
+
+fn add_loans(mut loans: ModuleLoans, function: u64, more: List[CapturedLoan]) -> bool {
+    if list.is_empty(more) {
+        return false
+    }
+    for i in 0u64 .. list.len(loans.kept) {
+        if int.widen(loans.kept[i].0) == function {
+            return join_loans(mut loans.kept[i].1, more)
+        }
+    }
+    list.push(mut loans.kept, (int.narrow(function), clone(more)))
+    true
+}
+
+// What a body can do with a capture.
+type Capture: plain {
+    kind: CaptureKind,
+    // Whether a loan can be stored through it, and whether one can be read there.
+    takes: bool,
+    lends: bool,
+}
+
+// The captures of the environment type `id`, or none when no loan can be stored in any.
+fn captures_of(
+    raw: Bytes,
+    m: Module,
+    id: u32,
+    mut owned: Bytes,
+    mut d: Debit,
+) -> Result[List[Capture], AdmissionError] {
+    let mut out: List[Capture] = list.new()
+    let pt = view m.tables.pointees[int.widen(id)]
+    if raw[pt.wire.start] != 0 || raw[pt.place_at] != 1 {
+        return Ok(take out)
+    }
+    let mut at = pt.place_at + 1
+    let row = view m.tables.types[int.widen(index(raw, mut at)?)]
+    if row.is_variant || list.len(fields_of(m.tables, row)) < 2 {
+        return Ok(take out)
+    }
+    let mut any = false
+    for field in fields_of(m.tables, row) {
+        let here = field.start
+        let mut at = here
+        while raw[at] == 11 || raw[at] == 30 {
+            at += 1
+        }
+        let mut to_place = false
+        if raw[at] == 27 || raw[at] == 31 {
+            let mut id = at + 1
+            to_place = raw[m.tables.pointees[int.widen(index(raw, mut id)?)].wire.start] == 0
+        }
+        let kind = if to_place {
+            ByPointer
+        } else if at != here || raw[at] == 27 || raw[at] == 31 {
+            ByView
+        } else {
+            ByValue
+        }
+        let takes = stores_through(raw, m, here, mut owned, mut d)?
+        any = any || takes
+        let mut lends = takes
+        if kind == ByPointer {
+            at += 1
+            let place = m.tables.pointees[int.widen(index(raw, mut at)?)].place_at
+            lends = lends || raw[place] == 0 && raw[place + 1] == 1
+            at = place
+        }
+        lends = lends || raw[at] != 10 && borrows(raw, m, at, mut owned, mut d)?
+        list.push(mut out, Capture(kind, takes, lends))
+    }
+    if !any {
+        return Ok(list.new())
+    }
+    Ok(take out)
+}
+
+fn capture_pointers(captures: List[Capture]) -> List[bool] {
+    let mut out: List[bool] = list.with_capacity(list.len(captures))
+    for c in captures {
+        list.push(mut out, c.kind != ByValue)
+    }
+    take out
+}
+
+// Whether a loan can be stored through what the field type at `start` holds. A closure there does
+// so in its own calls, which count for whoever made it.
+fn stores_through(
+    raw: Bytes,
+    m: Module,
+    start: u64,
+    mut owned: Bytes,
+    mut d: Debit,
+) -> Result[bool, AdmissionError] {
+    let mut todo: List[u64] = [start]
+    let mut seen: List[u64] = list.new()
+    while let Some(here) = list.pop(mut todo) {
+        charge(mut d, 16)?
+        let mut at = here + 1
+        match raw[here] {
+            27 | 31 => {
+                let id = index(raw, mut at)?
+                if raw[here] == 31
+                    && pointer_keeps_loan(raw, m, id, PointerMut, mut owned, mut d)? {
+                    return Ok(true)
+                }
+                let pt = view m.tables.pointees[int.widen(id)]
+                if raw[pt.wire.start] == 0 {
+                    list.push(mut todo, pt.place_at)
+                }
+            },
+            7 | 11 | 30 => list.push(mut todo, at),
+            1 => {
+                let t: u64 = int.widen(index(raw, mut at)?)
+                if !list.contains(seen, t) {
+                    list.push(mut seen, t)
+                    for field in fields_of(m.tables, m.tables.types[t]) {
+                        list.push(mut todo, field.start)
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    Ok(false)
+}
+
+// The function that value `v` is the code of, when the body says so itself.
+fn code_function(b: LocalBody, v: u32) -> Option[u32] {
+    for inst in b.instructions {
+        if inst.opcode == 2 && inst.operands.refs[0].id == v {
+            return Some(inst.operands.refs[1].id)
+        }
+    }
+    None
+}
+
+// Adds the closures that function `f` makes and that could keep a loan in a capture.
+fn note_closures(
+    raw: Bytes,
+    m: Module,
+    b: LocalBody,
+    f: u64,
+    mut loans: ModuleLoans,
+    mut d: Debit,
+) -> Result[(), AdmissionError] {
+    let mut owned: Bytes = list.new()
+    for i in 0u64 .. list.len(b.instructions) {
+        let inst = view b.instructions[i]
+        if inst.opcode != 54 {
+            continue
+        }
+        let r = view inst.operands.refs
+        let Pointer(env) = value_type(b, r[2].id) else {
+            continue
+        }
+        if raw[m.tables.pointees[int.widen(env)].wire.start] != 0 {
+            continue
+        }
+        if list.is_empty(owned) {
+            charge(mut d, list.len(m.tables.types))?
+            owned = filled(list.len(m.tables.types), 0)
+        }
+        if list.is_empty(captures_of(raw, m, env, mut owned, mut d)?) {
+            continue
+        }
+        let Some(code) = code_function(b, r[1].id) else {
+            return Error(InvalidCoreIr(
+                "f\(f): v\(r[1].id): the code of a closure that may store a loan is not known",
+            ))
+        }
+        list.push(mut loans.made, MadeClosure(function: f, init: i, code))
+    }
+    Ok(())
+}
+
+// The closures of function `f` whose code is known to keep a loan.
+fn bound_closures(
+    raw: Bytes,
+    m: Module,
+    b: LocalBody,
+    f: u64,
+    loans: ModuleLoans,
+    mut d: Debit,
+) -> Result[List[ClosureLoans], AdmissionError] {
+    let mut out: List[ClosureLoans] = list.new()
+    for made in loans.made {
+        if made.function != f {
+            continue
+        }
+        let kept = loans_of(loans, int.widen(made.code))
+        if list.is_empty(kept) {
+            continue
+        }
+        let env = b.instructions[made.init].operands.refs[2]
+        let Pointer(id) = value_type(b, env.id) else {
+            continue
+        }
+        let types = list.len(m.tables.types)
+        charge(mut d, types + list.len(kept) * 40)?
+        let mut owned = filled(types, 0)
+        let captures = captures_of(raw, m, id, mut owned, mut d)?
+        let count = list.len(captures)
+        for loan in kept {
+            if int.widen(loan.to) >= count || int.widen(loan.from) >= count {
+                return Error(InvalidCoreIr("f\(f): closure code keeps a loan of no capture"))
+            }
+        }
+        let mut kinds: List[CaptureKind] = list.with_capacity(count)
+        for c in captures {
+            list.push(mut kinds, c.kind)
+        }
+        list.push(
+            mut out,
+            ClosureLoans(init: made.init, env: env, captures: take kinds, loans: take kept),
+        )
+    }
+    Ok(take out)
+}
+
+// Which capture of a closure body may keep a loan of which other.
+fn kept_loans(
+    raw: Bytes,
+    m: Module,
+    b: LocalBody,
+    p: Places,
+    sig: SignatureRow,
+    mut d: Debit,
+) -> Result[List[CapturedLoan], AdmissionError] {
+    let mut out: List[CapturedLoan] = list.new()
+    if list.is_empty(sig.params) {
+        return Ok(take out)
+    }
+    let ParamPointer(id, PointerView) = sig.params[0] else {
+        return Ok(take out)
+    }
+    if raw[m.tables.pointees[int.widen(id)].wire.start] != 0 {
+        return Ok(take out)
+    }
+    let types = list.len(m.tables.types)
+    charge(mut d, types)?
+    let mut owned = filled(types, 0)
+    let captures = captures_of(raw, m, id, mut owned, mut d)?
+    if list.is_empty(captures) {
+        return Ok(take out)
+    }
+    let dest = if option.is_some(sig_dest(sig)) {
+        1u64
+    } else {
+        0u64
+    }
+    let pointers = capture_pointers(captures)
+    let mut w = loan_graph(raw, m, b, p, dest, true, pointers, mut owned, mut d)?
+    let count = list.len(captures)
+    let mut held: List[List[(u64, u64)]] = list.new()
+    for a in 0u64 .. count {
+        let mut parts: List[(u64, u64)] = list.new()
+        if captures[a].takes {
+            let Some(c) = view w.split else {
+                return Ok(take out)
+            }
+            let first = c.first
+            let from = part_node(c, a, PART_AT)
+            for n in set_nodes(reached_nodes(mut w, [from])?) {
+                if n >= first && n < first + count {
+                    let k = n - first
+                    if k != a && captures[k].lends {
+                        add_loan(mut out, a, k, [], false, mut d)?
+                    }
+                } else if let Some((part, how)) = split_part(w, n) {
+                    list.push(mut parts, (part, how))
+                }
+            }
+        }
+        list.push(mut held, take parts)
+    }
+    let Some(c) = view w.split else {
+        return Ok(take out)
+    }
+    for a in 0u64 .. count {
+        for (part, how) in held[a] {
+            let (k, path) = view c.parts[part]
+            if k == a {
+                continue
+            }
+            if how != PART_OWN {
+                if captures[k].kind != ByValue {
+                    add_loan(mut out, a, k, path, true, mut d)?
+                } else {
+                    add_loan(mut out, a, k, [], false, mut d)?
+                }
+                continue
+            }
+            // What was in `k` is now in `a`, and so is lent from there.
+            for other in 0u64 .. count {
+                if other == a {
+                    continue
+                }
+                for (lent, kind) in held[other] {
+                    if kind != PART_OWN && c.parts[lent].0 == k {
+                        add_loan(mut out, other, a, [], true, mut d)?
+                    }
+                }
+            }
+        }
+    }
+    Ok(take out)
+}
+
+fn add_loan(
+    mut out: List[CapturedLoan],
+    to: u64,
+    from: u64,
+    path: List[u32],
+    own: bool,
+    mut d: Debit,
+) -> Result[(), AdmissionError] {
+    let loan = CapturedLoan(to: int.narrow(to), from: int.narrow(from), path: clone(path), own: own)
+    charge(mut d, 1)?
+    if !list.contains(out, loan) {
+        charge(mut d, 40 + list.len(path) * 4)?
+        list.push(mut out, take loan)
+    }
+    Ok(())
+}
+
+// Checks each function again that makes a closure whose code keeps a loan. What it keeps itself may
+// grow by that, so this goes on until nothing does.
+fn join_closures(
+    raw: Bytes,
+    m: Module,
+    layouts: List[Option[SizeAlign]],
+    recipes: Bytes,
+    mut loans: ModuleLoans,
+    mut d: Debit,
+) -> Result[(), AdmissionError] {
+    if list.is_empty(loans.made) || list.is_empty(loans.kept) {
+        return Ok(())
+    }
+    loop {
+        let mut grew = false
+        for f in 0u64 .. list.len(m.functions) {
+            let function = view m.functions[f]
+            let Some(b) = view function.body else {
+                continue
+            }
+            let held = d.decoded
+            let closures = bound_closures(raw, m, b, f, loans, mut d)?
+            if list.is_empty(closures) {
+                continue
+            }
+            let sig = view m.tables.signatures[int.widen(function.signature)]
+            let mut steps: List[StorageStep] = list.new()
+            let walked = block_types(raw, m, layouts, recipes, b, sig, f, mut steps, mut d)?
+            let mut places = local_places(raw, m, b, sig, f, take walked, mut d)?
+            places.closures = take closures
+            flow(places, raw, m, b, sig, recipes, f, mut d)?
+            lent_out(raw, m, b, places, sig, f, mut d)?
+            let kept = kept_loans(raw, m, b, places, sig, mut d)?
+            if add_loans(mut loans, f, kept) {
+                grew = true
+            }
+            d.decoded = held
+        }
+        if !grew {
+            return Ok(())
+        }
+    }
+}
+
+// The same for a module that passed every other check, with what its external functions keep.
+fn join_externals(
+    raw: Bytes,
+    m: Module,
+    mut loans: ModuleLoans,
+    mut d: Debit,
+) -> Result[(), AdmissionError] {
+    let held = d.decoded
+    for f in 0u64 .. list.len(m.functions) {
+        if let Some(b) = view m.functions[f].body {
+            note_closures(raw, m, b, f, mut loans, mut d)?
+        }
+    }
+    let mut none = pool_layouts(0)
+    let (take layouts, take recipes, _) = pooled_recipes(raw, m, [], mut none, mut d)?
+    join_closures(raw, m, layouts, recipes, mut loans, mut d)?
+    d.decoded = held
+    Ok(())
+}
+
+// What the value or place that a store or a copy takes may point at.
+fn copied_names(
+    mut w: LentOut,
+    raw: Bytes,
+    m: Module,
+    b: LocalBody,
+    p: Places,
+    inst: Instruction,
+) -> Result[List[u64], AdmissionError] {
+    let from = view inst.operands.refs[1]
+    if inst.opcode == 22 && raw[inst.operands.end - 1] == 2 {
+        let shown = read_nodes(mut w, raw, m, b, p, from)?
+        return Ok(lent_parts(w, take shown))
+    }
+    given_names(mut w, raw, m, b, p, from)
+}
+
+// Adds what the code of closure `c` stores in one capture from another.
+fn closure_names(
+    mut w: LentOut,
+    raw: Bytes,
+    m: Module,
+    b: LocalBody,
+    p: Places,
+    c: ClosureLoans,
+    mut d: Debit,
+) -> Result[(), AdmissionError] {
+    let envs = set_nodes(value_names(mut w, c.env.id)?)
+    let count = list.len(c.captures)
+    let mut fields: List[List[u64]] = list.new()
+    for _ in 0u64 .. count {
+        list.push(mut fields, list.new())
+    }
+    let mut left: List[u64] = list.new()
+    for e in envs {
+        also_row(mut w, mut left, e)?
+    }
+    walk(mut w.spent, list.len(b.instructions))?
+    for inst in b.instructions {
+        if inst.opcode != 13 && inst.opcode != 22 && inst.opcode != 44 {
+            continue
+        }
+        let to = view inst.operands.refs[0]
+        if to.kind != AddressRef {
+            continue
+        }
+        let (roots, through) = rooted(mut w, b, p, to.id)?
+        if through
+            || !list.any(
+                roots,
+                fn(n) {
+                    list.contains(envs, n)
+                },
+            ) {
+            continue
+        }
+        let steps = address_steps(mut w, raw, b, to.id)?
+        if list.is_empty(steps) {
+            continue
+        }
+        let StepField(k) = steps[0] else {
+            continue
+        }
+        if int.widen(k) >= count {
+            continue
+        }
+        let names = copied_names(mut w, raw, m, b, p, inst)?
+        if list.is_empty(names) {
+            continue
+        }
+        also(mut fields[int.widen(k)], names)
+        for i in 0u64 .. list.len(left) {
+            left[i] = left[i] & ~names[i]
+        }
+    }
+    // What reached the environment in another way may be in any capture.
+    if list.any(
+        left,
+        fn(word) {
+            word != 0
+        },
+    ) {
+        for k in 0u64 .. count {
+            also(mut fields[k], left)
+        }
+    }
+    for loan in c.loans {
+        let from: u64 = int.widen(loan.from)
+        let places = set_nodes(fields[from])
+        let names = if c.captures[from] == ByPointer || c.captures[from] == ByView && loan.own {
+            split_lent(mut w, loan.path, !loan.own, places)?
+        } else {
+            let mut shown = reached_nodes(mut w, places)?
+            also(mut shown, fields[from])
+            lent_parts(w, take shown)
+        }
+        for n in set_nodes(fields[int.widen(loan.to)]) {
+            add_names(mut w, n, names, mut d)?
+        }
+    }
+    Ok(())
+}
+
+// The capture that the place `node` is in, below the environment `env`.
+fn capture_below(w: DropPaths, env: u64, node: u64) -> Option[u64] {
+    let mut at = node
+    loop {
+        let up = drop_parent(w, at)?
+        if up == env {
+            let DropAt(step: StepField(k), ..) = w.paths[at] else {
+                return None
+            }
+            return Some(int.widen(k))
+        }
+        at = up
+    }
+}
+
+// Follow the captured places that keep loans, and the parts lent. Whether there are any.
+fn track_captured(
+    raw: Bytes,
+    m: Module,
+    b: LocalBody,
+    p: Places,
+    mut n: DropNames,
+    mut d: Debit,
+) -> Result[bool, AdmissionError] {
+    if list.is_empty(p.closures) {
+        return Ok(false)
+    }
+    for inst in b.instructions {
+        if !stores_loan(raw, m, b, inst) {
+            continue
+        }
+        let to = local_id(b, inst.operands.refs[0])
+        let from = local_id(b, inst.operands.refs[1])
+        for c in p.closures {
+            for i in 0u64 .. list.len(ids_at(n.words.names, local_id(b, c.env))) {
+                let env = ids_at(n.words.names, local_id(b, c.env))[i]
+                for j in 0u64 .. list.len(ids_at(n.words.names, to)) {
+                    let Some(k) = capture_below(n.words, env, ids_at(n.words.names, to)[j]) else {
+                        continue
+                    }
+                    for loan in c.loans {
+                        let takes = int.widen(loan.to) == k
+                        if !takes && int.widen(loan.from) != k {
+                            continue
+                        }
+                        for offset in [0u64, n.bank] {
+                            for x in 0u64 .. list.len(ids_at(n.words.names, offset + from)) {
+                                let node = ids_at(n.words.names, offset + from)[x]
+                                let _ = track(mut n, uncut(n.words, node), takes, mut d)?
+                                if !takes && !list.is_empty(loan.path) {
+                                    let part = drop_extend_fields(
+                                        mut n.words,
+                                        node,
+                                        loan.path,
+                                        mut d,
+                                    )?
+                                    let _ = track(mut n, uncut(n.words, part), false, mut d)?
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+// What capture `k` of the environment `env` holds now: the tracked places it points to when
+// `places`, or the other loans in it.
+fn captured_entries(dg: DropGuards, now: Flow, env: u64, k: u64, places: bool) -> List[u64] {
+    let n = view dg.names
+    let mut out: List[u64] = list.new()
+    for entry in now.lent {
+        if ((entry & LENT_PLACE) != 0) != places || places && (entry & LENT_ENDED) != 0 {
+            continue
+        }
+        let (t, _) = link_ends(entry)
+        if capture_below(n.words, env, n.tracked[t]) == Some(k) {
+            list.push(mut out, entry)
+        }
+    }
+    take out
+}
+
+// Any closure may run in a call while its environment lasts, and store its loans.
+fn lend_captured(
+    dg: DropGuards,
+    p: Places,
+    b: LocalBody,
+    mut now: Flow,
+    mut spent: u64,
+) -> Result[(), AdmissionError] {
+    if list.is_empty(p.closures) {
+        return Ok(())
+    }
+    let n = view dg.names
+    let w = view n.words
+    loop {
+        let mut grew = false
+        for c in p.closures {
+            for env in ids_at(w.names, local_id(b, c.env)) {
+                if let DropSlot(
+                    s,
+                ) = drop_root(w, env) && (now.marks[s] & (ENDED | UNSTARTED)) != 0 {
+                    continue
+                }
+                for loan in c.loans {
+                    spend(mut spent, 1 + list.len(now.lent) * 4)?
+                    let targets = captured_entries(dg, now, env, int.widen(loan.to), true)
+                    let from: u64 = int.widen(loan.from)
+                    let mut parts: List[u64] = list.new()
+                    for entry in targets {
+                        let (_, t) = link_ends(entry)
+                        list.push(mut parts, t)
+                    }
+                    if list.is_empty(parts) {
+                        continue
+                    }
+                    let mut more: List[u64] = list.new()
+                    if c.captures[from] != ByPointer {
+                        for entry in captured_entries(dg, now, env, from, false) {
+                            let (_, s) = link_ends(entry)
+                            for t in parts {
+                                list.push(
+                                    mut more,
+                                    lent_entry(t, s, entry & LENT_BITS | LENT_UNSURE),
+                                )
+                            }
+                        }
+                    }
+                    for entry in captured_entries(dg, now, env, from, true) {
+                        let (_, s) = link_ends(entry)
+                        if c.captures[from] == ByValue {
+                            for t in parts {
+                                list.push(
+                                    mut more,
+                                    lent_entry(t, s, entry & LENT_BITS | LENT_UNSURE),
+                                )
+                            }
+                            continue
+                        }
+                        let base = n.tracked[s]
+                        let node = if loan.own {
+                            option.unwrap_or(known_drop_fields(w, base, loan.path), base)
+                        } else {
+                            base
+                        }
+                        let mut others: List[u64] = list.new()
+                        for t in parts {
+                            if t != s {
+                                list.push(mut others, t)
+                            }
+                        }
+                        spend(mut spent, list.len(others) * list.len(now.lent))?
+                        lend_from(dg, now, node, others, LENT_UNSURE, loan.own, false, mut more)
+                        let DropSlot(owner) = drop_root(w, base) else {
+                            continue
+                        }
+                        for t in others {
+                            if let DropSlot(taker) = drop_root(w, n.tracked[t]) && taker != owner {
+                                keep_slot(mut now, taker, owner, !loan.own)
+                            }
+                        }
+                    }
+                    if list.is_empty(more) {
+                        continue
+                    }
+                    sort_links(mut more)
+                    if union_links(mut now.lent, more) {
+                        grew = true
+                    }
+                }
+            }
+        }
+        if !grew {
+            break
+        }
+    }
+    if list.len(now.lent) > MAX_LINKS {
+        return Error(too_shared())
+    }
+    Ok(())
+}
+
+// Where instruction `i` makes a closure that keeps loans, both ends of each must be known.
+fn known_captures(
+    dg: DropGuards,
+    p: Places,
+    b: LocalBody,
+    now: Flow,
+    i: u64,
+    f: u64,
+    bi: u64,
+) -> Result[(), AdmissionError] {
+    for c in p.closures {
+        if c.init != i {
+            continue
+        }
+        let envs = ids_at(dg.names.words.names, local_id(b, c.env))
+        for loan in c.loans {
+            for k in [loan.to, loan.from] {
+                let k: u64 = int.widen(k)
+                if c.captures[k] != ByPointer {
+                    continue
+                }
+                if list.is_empty(envs)
+                    || list.any(
+                        envs,
+                        fn(env) {
+                            list.is_empty(captured_entries(dg, now, env, k, true))
+                        },
+                    ) {
+                    return Error(invalid_block(
+                        f,
+                        bi, "v\(c.env.id): the place of capture \(k) is not known",
+                    ))
+                }
+            }
+        }
+    }
+    Ok(())
+}

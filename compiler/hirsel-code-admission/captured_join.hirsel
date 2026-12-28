@@ -1,0 +1,187 @@
+// The closures of a recipe, joined with the bodies their members bind as code.
+
+// A member that makes closures or is the code of one.
+type LinkedMember {
+    body: u64,
+    kept: List[CapturedLoan],
+    // Each function that a closure takes as code, and the member bound to it.
+    code: List[(u32, (u64, u64))],
+    // How many loans its last check took into account.
+    seen: u64,
+}
+
+fn code_member(
+    g: GroupIndex,
+    loc: (u64, u64),
+    abi: MemberAbi,
+    function: u32,
+) -> Option[(u64, u64)] {
+    let (i, j) = loc
+    let slots = view g.groups[i].items[j].slots
+    for k in 0u64 .. order.min(list.len(abi.slots), list.len(slots)) {
+        let CallableSlot(function: id, ..) = abi.slots[k].binding else {
+            continue
+        }
+        if id != function {
+            continue
+        }
+        return match slots[k] {
+            Internal(to) => Some((i, int.widen(to))),
+            External(address) => if let Some(to) = map.get(g.members, address) {
+                Some(to)
+            } else {
+                None
+            },
+            Builtin(_) | Value(_) => None,
+        }
+    }
+    None
+}
+
+// The bytes of body `k`, whole.
+fn member_body(c: Candidate, k: u64, mut d: Debit) -> Result[Bytes, AdmissionError] {
+    let pair = view c.recipe.bodies[k]
+    if pair.pack == 0 {
+        return Ok(clone(held_object(c, 0, pair.body)?))
+    }
+    let p = load_pack(c, pair.pack, mut d)?
+    unpack_body(p, pack_entry(p, pair.body.hash)?, pair.body, mut d)
+}
+
+// Checks member `loc` again with what the code of its closures keeps, and returns what it keeps.
+fn check_linked(
+    c: Candidate,
+    g: GroupIndex,
+    values: ValueIndex,
+    loc: (u64, u64),
+    k: u64,
+    mut loans: ModuleLoans,
+    mut d: Debit,
+) -> Result[(), AdmissionError] {
+    let held = d.decoded
+    let raw = member_body(c, k, mut d)?
+    d.object = Some(Key(kind: 0, digest: c.recipe.bodies[k].body.hash))
+    let mut body = decode_body(raw, mut d)?
+    if !list.is_empty(body.constants) {
+        let (i, j) = loc
+        let mut used = filled(list.len(values.objects), 0)
+        bind_values(raw, mut body, g.groups[i].items[j], values, mut used, mut d)?
+    }
+    if let Error(take failure) = join_externals(raw, body.module, mut loans, mut d) {
+        let InvalidCoreIr(why) = view failure else {
+            return Error(take failure)
+        }
+        let name = function_identity(raw, body.module, 0)?.definition
+        return Error(InvalidCoreIr("\(name): \(why)"))
+    }
+    d.object = None
+    d.decoded = held
+    Ok(())
+}
+
+// The installed compiler's index says nothing of what a library body keeps.
+fn installed_loans(
+    c: Candidate,
+    k: u64,
+    mut d: Debit,
+) -> Result[(List[CapturedLoan], List[u32]), AdmissionError] {
+    let held = d.decoded
+    let raw = member_body(c, k, mut d)?
+    let body = decode_body(raw, mut d)?
+    let mut loans = module_loans()
+    let mut none = pool_layouts(0)
+    check_pooled_core(raw, body.module, [], mut none, mut loans, mut d)?
+    d.decoded = held
+    Ok((loans_of(loans, 0), made_codes(loans)))
+}
+
+fn made_codes(loans: ModuleLoans) -> List[u32] {
+    let mut out: List[u32] = list.new()
+    for made in loans.made {
+        if !list.contains(out, made.code) {
+            list.push(mut out, made.code)
+        }
+    }
+    take out
+}
+
+// Every loan that one capture keeps of another has to hold in the member that made the closure, and
+// what a nested closure keeps is kept by the one around it.
+fn check_captured_loans(
+    c: Candidate,
+    g: GroupIndex,
+    bodies: List[BodySummary],
+    mut d: Debit,
+) -> Result[(), AdmissionError] {
+    let mut pending: List[(u64, u64)] = list.new()
+    for k in 0u64 .. list.len(bodies) {
+        if !list.is_empty(bodies[k].makes) {
+            list.append(mut pending, g.uses[k])
+        }
+    }
+    if list.is_empty(pending) {
+        return Ok(())
+    }
+    let held = d.decoded
+    let mut at: Map[(u64, u64), u64] = map.new()
+    let mut members: List[((u64, u64), LinkedMember)] = list.new()
+    while let Some(loc) = list.pop(mut pending) {
+        if map.contains(at, loc) {
+            continue
+        }
+        let k = body_at(g, loc)?
+        let (take kept, take makes) = if bodies[k].installed {
+            installed_loans(c, k, mut d)?
+        } else {
+            (clone(bodies[k].kept), clone(bodies[k].makes))
+        }
+        let mut code: List[(u32, (u64, u64))] = list.new()
+        for function in makes {
+            if let Some(to) = code_member(g, loc, bodies[k].abi, function) {
+                list.push(mut code, (function, to))
+                list.push(mut pending, to)
+            }
+        }
+        charge(mut d, 120 + list.len(kept) * 40 + list.len(code) * 24)?
+        map.insert(mut at, loc, list.len(members))
+        list.push(
+            mut members,
+            (loc, LinkedMember(body: k, kept: take kept, code: take code, seen: 0)),
+        )
+    }
+    let mut values: Option[ValueIndex] = None
+    loop {
+        let mut grew = false
+        for i in 0u64 .. list.len(members) {
+            let mut loans = module_loans()
+            let mut count = 0u64
+            for (function, to) in members[i].1.code {
+                let Some(t) = map.get(at, to) else {
+                    continue
+                }
+                let kept = view members[t].1.kept
+                count += list.len(kept)
+                let _ = add_loans(mut loans, int.widen(function), kept)
+            }
+            if count == members[i].1.seen {
+                continue
+            }
+            if option.is_none(values) {
+                values = Some(value_index(c, mut d)?)
+            }
+            let Some(known) = view values else {
+                continue
+            }
+            check_linked(c, g, known, members[i].0, members[i].1.body, mut loans, mut d)?
+            members[i].1.seen = count
+            if join_loans(mut members[i].1.kept, loans_of(loans, 0)) {
+                grew = true
+            }
+        }
+        if !grew {
+            break
+        }
+    }
+    d.decoded = held
+    Ok(())
+}

@@ -12,6 +12,7 @@
 //
 // The environment of a closure has two nodes. One is its own storage and what it owns, which end
 // with the closure. The other is all that its captured pointers lend, which outlives the closure.
+// To find which capture keeps a loan of which, each capture has nodes of its own instead.
 
 const LENDS_COPIES: u8 = 0
 
@@ -43,8 +44,268 @@ type LentOut {
     env: u64,
     captured: u64,
     entry: Option[u32],
+    split: Option[SplitCaptures],
     grew: bool,
     spent: u64,
+}
+
+// The nodes of each capture. A pointer to exactly the part `path` of a captured place is `at`
+// that part, and a loan of it, or of what it owns, goes `into` it. What was moved out of it is
+// its `own`. All that the place itself borrows is one node, which also has what is written there.
+type SplitCaptures {
+    count: u64,
+    // The node of what the first capture borrows. Three nodes for each part follow the last.
+    first: u64,
+    parts: List[(u64, List[u32])],
+    // For each capture, whether it is a pointer to a place.
+    pointers: List[bool],
+    // What the body writes to the environment itself.
+    extra: u64,
+}
+
+// How many parts of captured places are told apart, beside the whole ones.
+const MAX_SPLIT_PARTS: u64 = 32
+
+const PART_AT: u64 = 0
+
+const PART_INTO: u64 = 1
+
+const PART_OWN: u64 = 2
+
+// The part that node `n` stands for, and how.
+fn split_part(w: LentOut, n: u64) -> Option[(u64, u64)] {
+    let c = view w.split?
+    if n < c.first + c.count || n >= c.extra {
+        return None
+    }
+    let k = n - c.first - c.count
+    Some((k / 3, k % 3))
+}
+
+fn part_node(c: SplitCaptures, part: u64, how: u64) -> u64 {
+    c.first + c.count + part * 3 + how
+}
+
+// The part `fields` below another, or the closest one around it that there is room for.
+fn part_below(mut c: SplitCaptures, part: u64, fields: List[u32]) -> u64 {
+    let k = c.parts[part].0
+    let mut path = clone(c.parts[part].1)
+    let mut at = part
+    for field in fields {
+        list.push(mut path, field)
+        let mut found: Option[u64] = None
+        for i in 0u64 .. list.len(c.parts) {
+            if c.parts[i].0 == k && c.parts[i].1 == path {
+                found = Some(i)
+                break
+            }
+        }
+        if let Some(i) = found {
+            at = i
+            continue
+        }
+        if list.len(c.parts) >= c.count + MAX_SPLIT_PARTS {
+            break
+        }
+        at = list.len(c.parts)
+        list.push(mut c.parts, (k, clone(path)))
+    }
+    at
+}
+
+// The fields `fields` of the places `nodes`.
+fn narrowed(mut w: LentOut, nodes: List[u64], fields: List[u32]) -> List[u64] {
+    if list.is_empty(fields) || option.is_none(w.split) {
+        return clone(nodes)
+    }
+    let mut out: List[u64] = list.new()
+    for n in nodes {
+        let mut to = n
+        if let Some((part, how)) = split_part(w, n) && how == PART_AT {
+            if let Some(mut c) = w.split {
+                let below = part_below(mut c, part, fields)
+                to = part_node(c, below, PART_AT)
+            }
+        }
+        list.push(mut out, to)
+    }
+    take out
+}
+
+// The same names with what is said of captured parts changed: a loan of what a part owns goes
+// into it, as does one from beyond a pointer or an element there.
+fn renamed(w: LentOut, take names: List[u64], from: u64, to: u64) -> List[u64] {
+    let Some(c) = view w.split else {
+        return take names
+    }
+    if list.is_empty(names) {
+        return take names
+    }
+    let mut out = clone(names)
+    for part in 0u64 .. list.len(c.parts) {
+        let old = part_node(c, part, from)
+        if names_node(out, old) {
+            out[old / 64] = out[old / 64] & ~(1u64 << old % 64)
+            set_node(w, mut out, part_node(c, part, to))
+        }
+    }
+    take out
+}
+
+fn lent_parts(w: LentOut, take names: List[u64]) -> List[u64] {
+    renamed(w, take names, PART_OWN, PART_INTO)
+}
+
+// What moves with a value that borrows nothing.
+fn moved_parts(w: LentOut, take names: List[u64]) -> List[u64] {
+    let Some(c) = view w.split else {
+        return list.new()
+    }
+    let mut out: List[u64] = list.new()
+    for n in set_nodes(names) {
+        if n >= c.first {
+            if let Some((_, how)) = split_part(w, n) && how == PART_OWN {
+                set_node(w, mut out, n)
+            }
+        } else {
+            set_node(w, mut out, n)
+        }
+    }
+    take out
+}
+
+// The steps from the root of an address.
+fn address_steps(
+    mut w: LentOut,
+    raw: Bytes,
+    b: LocalBody,
+    a: u32,
+) -> Result[List[PathStep], AdmissionError] {
+    let mut chain: List[u64] = [int.widen(a)]
+    let mut from: u64 = int.widen(a)
+    while b.addresses[from].refs[0].kind == AddressRef {
+        walk(mut w.spent, 1)?
+        from = int.widen(b.addresses[from].refs[0].id)
+        list.push(mut chain, from)
+    }
+    let mut steps: List[PathStep] = list.new()
+    while let Some(i) = list.pop(mut chain) {
+        let mut at = b.addresses[i].refs[0].end
+        let count = number(raw, mut at)?
+        for _ in 0u64 .. count {
+            walk(mut w.spent, 1)?
+            list.push(mut steps, decode_path_step(raw, mut at)?)
+        }
+    }
+    Ok(take steps)
+}
+
+// The fields that `steps` take from step `from` on, before any other step.
+fn fields_from(steps: List[PathStep], from: u64) -> List[u32] {
+    let mut out: List[u32] = list.new()
+    for i in from .. list.len(steps) {
+        let StepField(k) = steps[i] else {
+            break
+        }
+        list.push(mut out, k)
+    }
+    take out
+}
+
+// What capture `k` points to, and all that was written to the environment.
+fn capture_nodes(mut w: LentOut, k: u64) -> Result[List[u64], AdmissionError] {
+    let mut out: List[u64] = list.new()
+    let Some(c) = view w.split else {
+        return Ok(out)
+    }
+    let extra = c.extra
+    let node = part_node(
+        c,
+        k,
+        if c.pointers[k] {
+            PART_AT
+        } else {
+            PART_INTO
+        },
+    )
+    set_node(w, mut out, node)
+    also_row(mut w, mut out, extra)?
+    Ok(take out)
+}
+
+// The capture that address `a` is in, when it starts at the environment.
+fn capture_at(w: LentOut, p: Places, a: u32, steps: List[PathStep]) -> Option[u64] {
+    let c = view w.split?
+    if option.is_none(w.entry)
+        || p.addresses[int.widen(a)].walked.base != w.entry
+        || list.is_empty(steps) {
+        return None
+    }
+    let StepField(k) = steps[0] else {
+        return None
+    }
+    let k: u64 = int.widen(k)
+    if k < c.count {
+        Some(k)
+    } else {
+        None
+    }
+}
+
+fn split_places(
+    mut w: LentOut,
+    raw: Bytes,
+    m: Module,
+    b: LocalBody,
+    p: Places,
+    a: u32,
+) -> Result[List[u64], AdmissionError] {
+    let steps = address_steps(mut w, raw, b, a)?
+    let (roots, through) = rooted(mut w, b, p, a)?
+    if through {
+        if let Some(k) = capture_at(w, p, a, steps) {
+            let mut at = 0u64
+            while at < list.len(steps) {
+                if let StepField(_) | StepCase(..) = steps[at] {
+                    at += 1
+                    continue
+                }
+                break
+            }
+            if at < list.len(steps) && steps[at] == StepDeref {
+                at += 1
+            }
+            let fields = fields_from(steps, at)
+            let captured = set_nodes(capture_nodes(mut w, k)?)
+            let places = narrowed(mut w, captured, fields)
+            if at + list.len(fields) == list.len(steps) {
+                return Ok(take places)
+            }
+            let reached = reached_nodes(mut w, places)?
+            return Ok(set_nodes(renamed(w, take reached, PART_AT, PART_INTO)))
+        }
+    }
+    let fields = fields_from(steps, 0)
+    let places = narrowed(mut w, roots, fields)
+    if !through {
+        return Ok(
+            if list.len(fields) == list.len(steps) {
+                take places
+            } else {
+                let mut all: List[u64] = list.new()
+                for n in places {
+                    set_node(w, mut all, n)
+                }
+                set_nodes(renamed(w, take all, PART_AT, PART_INTO))
+            },
+        )
+    }
+    let reached = reached_nodes(mut w, places)?
+    let mut out = renamed(w, take reached, PART_AT, PART_INTO)
+    if names_node(out, w.env) && !ends_in_env(mut w, raw, m, b, p, a, roots)? {
+        out[w.env / 64] = out[w.env / 64] & ~(1u64 << w.env % 64)
+    }
+    Ok(set_nodes(out))
 }
 
 // How a value of the field type at `start` may point into a place that is not its own.
@@ -291,11 +552,25 @@ fn set_nodes(set: List[u64]) -> List[u64] {
     take out
 }
 
+// The node that has the row of node `n`: what a captured place borrows is no part's alone.
+fn content_node(w: LentOut, n: u64) -> u64 {
+    if let Some((part, _)) = split_part(w, n) {
+        if let Some(c) = view w.split {
+            return c.first + c.parts[part].0
+        }
+    }
+    n
+}
+
 // Every node that can be reached from what the places `nodes` hold.
 fn reached_nodes(mut w: LentOut, nodes: List[u64]) -> Result[List[u64], AdmissionError] {
     let mut out: List[u64] = list.new()
     for n in nodes {
-        also_row(mut w, mut out, w.reach + n)?
+        let content = content_node(w, n)
+        also_row(mut w, mut out, w.reach + content)?
+        if content != n {
+            set_node(w, mut out, content)
+        }
         set_node(w, mut out, owned_node(w, n))
     }
     Ok(take out)
@@ -306,6 +581,15 @@ fn reached_nodes(mut w: LentOut, nodes: List[u64]) -> Result[List[u64], Admissio
 fn held_nodes(mut w: LentOut, nodes: List[u64], owned: bool) -> Result[List[u64], AdmissionError] {
     let mut out: List[u64] = list.new()
     for n in nodes {
+        if let Some((part, _)) = split_part(w, n) {
+            let borrowed = content_node(w, n)
+            also_row(mut w, mut out, borrowed)?
+            set_node(w, mut out, borrowed)
+            if let Some(c) = view w.split && owned {
+                set_node(w, mut out, part_node(c, part, PART_OWN))
+            }
+            continue
+        }
         also_row(mut w, mut out, n)?
         if owned || n != w.env {
             set_node(w, mut out, owned_node(w, n))
@@ -437,7 +721,10 @@ fn reads_owned(
     if walked.hold != HoldOwned {
         return Ok(false)
     }
-    kind_owns(mut w, raw, m, walked.kind, option.is_some(w.entry) && walked.base == w.entry)
+    // A capture's place is typed as any other is.
+    let left = option.is_some(w.split) && (walked.indirect || walked.element)
+    let entry = option.is_some(w.entry) && walked.base == w.entry && !left
+    kind_owns(mut w, raw, m, walked.kind, entry)
 }
 
 // Whether address `a`, whose root names `roots`, may end in what an environment owns. Each
@@ -522,6 +809,16 @@ fn add_names(
 ) -> Result[(), AdmissionError] {
     if list.is_empty(names) {
         return Ok(())
+    }
+    if row < w.nodes && option.is_some(w.split) {
+        let content = content_node(w, row)
+        if content != row {
+            return add_names(mut w, content, names, mut d)
+        }
+        if let Some(c) = view w.split && row == w.env {
+            let extra = c.extra
+            add_names(mut w, extra, names, mut d)?
+        }
     }
     let at = loan_row(mut w, row, mut d)?
     walk(mut w.spent, w.words)?
@@ -622,6 +919,9 @@ fn named_places(
     if r.kind != AddressRef {
         return Ok(list.new())
     }
+    if option.is_some(w.split) {
+        return split_places(mut w, raw, m, b, p, r.id)
+    }
     let (roots, through) = rooted(mut w, b, p, r.id)?
     if !through {
         return Ok(roots)
@@ -644,8 +944,18 @@ fn read_nodes(
 ) -> Result[List[u64], AdmissionError] {
     let places = named_places(mut w, raw, m, b, p, r)?
     let owned = r.kind != AddressRef
-        || !list.contains(places, w.env)
+        || option.is_none(w.split) && !list.contains(places, w.env)
         || reads_owned(mut w, raw, m, p, r.id)?
+    if r.kind == AddressRef && option.is_some(w.split) && places == [w.env] {
+        let steps = address_steps(mut w, raw, b, r.id)?
+        if let Some(k) = capture_at(w, p, r.id, steps) {
+            let mut out = capture_nodes(mut w, k)?
+            if owned {
+                set_node(w, mut out, w.env)
+            }
+            return Ok(take out)
+        }
+    }
     held_nodes(mut w, places, owned)
 }
 
@@ -662,7 +972,11 @@ fn given_names(
         return value_names(mut w, r.id)
     }
     if r.kind == AddressRef && w.holds[int.widen(r.id)] == 0 {
-        return Ok(list.new())
+        if option.is_none(w.split) {
+            return Ok(list.new())
+        }
+        let names = read_nodes(mut w, raw, m, b, p, r)?
+        return Ok(moved_parts(w, take names))
     }
     read_nodes(mut w, raw, m, b, p, r)
 }
@@ -682,6 +996,12 @@ fn write_names(
         return Ok(())
     }
     let places = named_places(mut w, raw, m, b, p, to)?
+    let mut names = clone(names)
+    // A place that owns nothing keeps a loan of what it is given.
+    if option.is_some(w.split)
+        && (to.kind != AddressRef || !reads_owned(mut w, raw, m, p, to.id)?) {
+        names = lent_parts(w, take names)
+    }
     for n in places {
         add_names(mut w, n, names, mut d)?
     }
@@ -725,6 +1045,25 @@ fn path_type(
     Ok(Some(here))
 }
 
+// What a loan of the places `from` may point at, or what they borrow when it is carried.
+fn split_lent(
+    mut w: LentOut,
+    path: List[u32],
+    carried: bool,
+    from: List[u64],
+) -> Result[List[u64], AdmissionError] {
+    let places = if carried {
+        set_nodes(held_nodes(mut w, from, false)?)
+    } else {
+        narrowed(mut w, from, path)
+    }
+    let mut out = reached_nodes(mut w, places)?
+    for n in places {
+        set_node(w, mut out, n)
+    }
+    Ok(lent_parts(w, take out))
+}
+
 // What a loan that anchor `a` takes from argument `r` may point at, where `into` says how it
 // may point into a place.
 fn lent_names(
@@ -739,6 +1078,13 @@ fn lent_names(
     mut d: Debit,
 ) -> Result[List[u64], AdmissionError] {
     let places = named_places(mut w, raw, m, b, p, r)?
+    if option.is_some(w.split) {
+        let mut from = clone(places)
+        if places == [w.env] && r.kind == AddressRef && !reads_owned(mut w, raw, m, p, r.id)? {
+            from = set_nodes(read_nodes(mut w, raw, m, b, p, r)?)
+        }
+        return split_lent(mut w, a.path, a.source == CARRIED_SOURCE, from)
+    }
     let mut out: List[u64] = list.new()
     let from = if r.kind == AddressRef
         && list.contains(places, w.env)
@@ -850,12 +1196,14 @@ fn step_names(
             for n in named_places(mut w, raw, m, b, p, r[1])? {
                 set_node(w, mut names, n)
             }
+            let names = lent_parts(w, take names)
             add_names(mut w, w.values + int.widen(r[0].id), names, mut d)?
         },
         22 | 44 => {
             let lent = inst.opcode == 22 && raw[inst.operands.end - 1] == 2
             let names = if lent {
-                read_nodes(mut w, raw, m, b, p, r[1])?
+                let shown = read_nodes(mut w, raw, m, b, p, r[1])?
+                lent_parts(w, take shown)
             } else {
                 given_names(mut w, raw, m, b, p, r[1])?
             }
@@ -864,6 +1212,11 @@ fn step_names(
         54 => {
             let names = given_names(mut w, raw, m, b, p, r[2])?
             write_names(mut w, raw, m, b, p, r[0], names, false, mut d)?
+            for c in p.closures {
+                if c.init == i {
+                    closure_names(mut w, raw, m, b, p, c, mut d)?
+                }
+            }
         },
         55 => {
             for j in 1u64 .. list.len(r) {
@@ -878,6 +1231,7 @@ fn step_names(
                             set_node(w, mut names, n)
                         }
                     }
+                    names = lent_parts(w, take names)
                 }
                 write_names(mut w, raw, m, b, p, r[0], names, false, mut d)?
             }
@@ -891,6 +1245,9 @@ fn step_names(
             let inside = held_nodes(mut w, places, true)?
             let names = held_nodes(mut w, set_nodes(inside), true)?
             if w.holds[int.widen(r[1].id)] != 0 {
+                write_names(mut w, raw, m, b, p, r[1], names, false, mut d)?
+            } else {
+                let names = moved_parts(w, take names)
                 write_names(mut w, raw, m, b, p, r[1], names, false, mut d)?
             }
         },
@@ -1074,110 +1431,10 @@ fn lent_out(
         d.decoded = held
         return Ok(())
     }
-    let slots = list.len(b.slots)
-    charge(mut d, types * 2 + slots)?
-    let params = list.len(b.blocks[0].params.refs)
-    let made = slots * 2 + params
-    let mut nodes = made
-    let mut busy: List[u32] = list.new()
-    charge(mut d, list.len(b.values) * 8 + list.len(b.instructions) * 4)?
-    let mut blocks: List[u32] = list.new()
-    list.fill(mut blocks, list.len(b.values), 0)
-    for i in 0u64 .. list.len(b.instructions) {
-        let inst = view b.instructions[i]
-        if names_pointers(inst, b) {
-            list.push(mut busy, int.narrow(i))
-        }
-        if inst.opcode == 19 || inst.opcode == 26 {
-            for k in 0u64 .. inst.results {
-                blocks[int.widen(inst.operands.refs[k].id)] = int.narrow(nodes)
-                nodes += 1
-            }
-        }
-    }
-    let (mut env, mut captured) = (nodes, nodes)
-    let mut entry: Option[u32] = None
-    if closure_env {
-        nodes += 1
-        env = slots * 2 + dest
-        entry = Some(b.blocks[0].params.refs[dest].id)
-    }
-    charge(mut d, list.len(b.addresses) + nodes * 8 + types * 2)?
-    let mut rows: List[u32] = list.new()
-    list.fill(mut rows, nodes * 2 + list.len(b.values), 0)
-    let mut w = LentOut(
-        slots: slots,
-        nodes: nodes,
-        values: nodes,
-        reach: nodes + list.len(b.values),
-        words: nodes / 64 + 1,
-        rows: take rows,
-        bits: [],
-        blocks: take blocks,
-        arrays: filled(slots, 0),
-        holds: filled(list.len(b.addresses), 0),
-        lends: filled(types, 0),
-        keeps: filled(types, 0),
-        owns: filled(types * 2, 0),
-        env: env,
-        captured: captured,
-        entry: entry,
-        grew: true,
-        spent: 0,
-    )
-    for s in 0u64 .. slots {
-        if keeps_array(mut w, raw, m, b.slots[s].place_at, mut d)? {
-            w.arrays[s] = 1
-        }
-    }
-    for a in 0u64 .. list.len(b.addresses) {
-        let at = b.addresses[a].place_at
-        let shown = place_is_viewed(p.addresses[a].walked.hold)
-        if raw[at] == 0 && raw[at + 1] == 1
-            || raw[at] == 1
-                && (
-                    borrows(raw, m, at, mut owned, mut d)?
-                        || shown && !only_data(raw, m, at, mut w.spent)?
-                ) {
-            w.holds[a] = 1
-        }
-    }
-    for k in 0u64 .. params {
-        let v = b.blocks[0].params.refs[k].id
-        if b.lanes[int.widen(v)] == 12 {
-            let mut lent: List[u64] = list.new()
-            set_node(w, mut lent, slots * 2 + k)
-            add_names(mut w, w.values + int.widen(v), lent, mut d)?
-        }
-    }
-    if closure_env {
-        let mut lent: List[u64] = list.new()
-        set_node(w, mut lent, captured)
-        add_names(mut w, env, lent, mut d)?
-    }
-    while w.grew {
-        w.grew = false
-        for i in busy {
-            walk(mut w.spent, 1)?
-            step_names(mut w, raw, m, b, p, int.widen(i), mut d)?
-        }
-        for block in b.blocks {
-            for r in block.term.row.refs {
-                if r.kind != EdgeRef {
-                    continue
-                }
-                let e = view b.edges[int.widen(r.id)].refs
-                let to = view b.blocks[int.widen(e[0].id)].params.refs
-                walk(mut w.spent, list.len(e))?
-                for k in 1u64 .. order.min(list.len(e), list.len(to) + 1) {
-                    if e[k].kind == ValueRef && b.lanes[int.widen(e[k].id)] == 12 {
-                        let names = value_names(mut w, e[k].id)?
-                        add_names(mut w, w.values + int.widen(to[k - 1].id), names, mut d)?
-                    }
-                }
-            }
-        }
-    }
+    let mut w = loan_graph(raw, m, b, p, dest, closure_env, [], mut owned, mut d)?
+    let slots = w.slots
+    let made = slots * 2 + list.len(b.blocks[0].params.refs)
+    let (env, captured) = (w.env, w.captured)
     for (k, local_only) in kept {
         let mut named = said_nodes(sig, slots, dest, k)
         if list.contains(named, env) {
@@ -1218,4 +1475,157 @@ fn lent_out(
     }
     d.decoded = held
     Ok(())
+}
+
+// Follows every loan of a body. With `captures`, each capture of the environment is apart.
+fn loan_graph(
+    raw: Bytes,
+    m: Module,
+    b: LocalBody,
+    p: Places,
+    dest: u64,
+    closure_env: bool,
+    captures: List[bool],
+    mut owned: Bytes,
+    mut d: Debit,
+) -> Result[LentOut, AdmissionError] {
+    let types = list.len(m.tables.types)
+    let slots = list.len(b.slots)
+    charge(mut d, types * 2 + slots)?
+    let params = list.len(b.blocks[0].params.refs)
+    let made = slots * 2 + params
+    let mut nodes = made
+    let mut busy: List[u32] = list.new()
+    charge(mut d, list.len(b.values) * 8 + list.len(b.instructions) * 4)?
+    let mut blocks: List[u32] = list.new()
+    list.fill(mut blocks, list.len(b.values), 0)
+    for i in 0u64 .. list.len(b.instructions) {
+        let inst = view b.instructions[i]
+        if names_pointers(inst, b) {
+            list.push(mut busy, int.narrow(i))
+        }
+        if inst.opcode == 19 || inst.opcode == 26 {
+            for k in 0u64 .. inst.results {
+                blocks[int.widen(inst.operands.refs[k].id)] = int.narrow(nodes)
+                nodes += 1
+            }
+        }
+    }
+    let (mut env, mut captured) = (nodes, nodes)
+    let mut entry: Option[u32] = None
+    if closure_env {
+        nodes += 1
+        env = slots * 2 + dest
+        entry = Some(b.blocks[0].params.refs[dest].id)
+    }
+    let mut split: Option[SplitCaptures] = None
+    let count = list.len(captures)
+    if count != 0 {
+        let mut parts: List[(u64, List[u32])] = list.new()
+        for k in 0u64 .. count {
+            list.push(mut parts, (k, list.new()))
+        }
+        let extra = nodes + count + 3 * (count + MAX_SPLIT_PARTS)
+        split = Some(SplitCaptures(
+            count: count,
+            first: nodes,
+            parts: take parts,
+            pointers: clone(captures),
+            extra: extra,
+        ))
+        nodes = extra + 1
+    }
+    charge(mut d, list.len(b.addresses) + nodes * 8 + types * 2)?
+    let mut rows: List[u32] = list.new()
+    list.fill(mut rows, nodes * 2 + list.len(b.values), 0)
+    let mut w = LentOut(
+        slots: slots,
+        nodes: nodes,
+        values: nodes,
+        reach: nodes + list.len(b.values),
+        words: nodes / 64 + 1,
+        rows: take rows,
+        bits: [],
+        blocks: take blocks,
+        arrays: filled(slots, 0),
+        holds: filled(list.len(b.addresses), 0),
+        lends: filled(types, 0),
+        keeps: filled(types, 0),
+        owns: filled(types * 2, 0),
+        env: env,
+        captured: captured,
+        entry: entry,
+        split: take split,
+        grew: true,
+        spent: 0,
+    )
+    for s in 0u64 .. slots {
+        if keeps_array(mut w, raw, m, b.slots[s].place_at, mut d)? {
+            w.arrays[s] = 1
+        }
+    }
+    for a in 0u64 .. list.len(b.addresses) {
+        let at = b.addresses[a].place_at
+        let shown = place_is_viewed(p.addresses[a].walked.hold)
+        if raw[at] == 0 && raw[at + 1] == 1
+            || raw[at] == 1
+                && (
+                    borrows(raw, m, at, mut owned, mut d)?
+                        || shown && !only_data(raw, m, at, mut w.spent)?
+                ) {
+            w.holds[a] = 1
+        }
+    }
+    for k in 0u64 .. params {
+        let v = b.blocks[0].params.refs[k].id
+        if b.lanes[int.widen(v)] == 12 {
+            let mut lent: List[u64] = list.new()
+            set_node(w, mut lent, slots * 2 + k)
+            add_names(mut w, w.values + int.widen(v), lent, mut d)?
+        }
+    }
+    if closure_env {
+        let mut lent: List[u64] = list.new()
+        if count == 0 {
+            set_node(w, mut lent, captured)
+            add_names(mut w, env, lent, mut d)?
+        } else {
+            for k in 0u64 .. count {
+                let one = capture_nodes(mut w, k)?
+                also(mut lent, one)
+            }
+            // Only what the body writes there is said of every capture.
+            let inside = reached_nodes(mut w, set_nodes(lent))?
+            let row = loan_row(mut w, env, mut d)?
+            let reach = loan_row(mut w, w.reach + env, mut d)?
+            for i in 0u64 .. w.words {
+                w.bits[row + i] = w.bits[row + i] | lent[i]
+                w.bits[reach + i] = w.bits[reach + i] | lent[i] | inside[i]
+            }
+        }
+    }
+    while w.grew {
+        w.grew = false
+        for i in busy {
+            walk(mut w.spent, 1)?
+            step_names(mut w, raw, m, b, p, int.widen(i), mut d)?
+        }
+        for block in b.blocks {
+            for r in block.term.row.refs {
+                if r.kind != EdgeRef {
+                    continue
+                }
+                let e = view b.edges[int.widen(r.id)].refs
+                let to = view b.blocks[int.widen(e[0].id)].params.refs
+                walk(mut w.spent, list.len(e))?
+                for k in 1u64 .. order.min(list.len(e), list.len(to) + 1) {
+                    if e[k].kind == ValueRef && b.lanes[int.widen(e[k].id)] == 12 {
+                        let names = value_names(mut w, e[k].id)?
+                        add_names(mut w, w.values + int.widen(to[k - 1].id), names, mut d)?
+                    }
+                }
+            }
+        }
+    }
+    Ok(take w)
 }
