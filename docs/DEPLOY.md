@@ -13,7 +13,7 @@ For a single host, run `sudo hirsel up` on a Linux systemd host with cgroup v2. 
 From the `notes` directory, check the project and generate bindings for this release.
 
 ```sh
-hirsel test --all --grant Clock --grant Random --grant Telemetry --grant Tasks --grant Net
+hirsel test --all
 hirsel sdk ts . -o web/dist/sdk/main --browser-only
 ```
 

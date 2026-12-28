@@ -20,7 +20,7 @@ Find a guide, library or command. Run `hirsel explain index` for this map. With 
 
 ## Capabilities, grants and permissions (abilities)
 
-- Effects are parameters: `--grant Stdout`, `--dir PATH`, or rules like `hirsel run --grant 'Net=Listen 127.0.0.1/32 8080-8080'`. For tests, declare grants in `hirsel.hdata` and approve them (`hirsel test --all --grant Stdout`). `guide/first-day#read-a-file`, `spec/capabilities#cap-4-entry-grants`, `spec/net`
+- Effects are parameters: `--grant Stdout`, `--dir PATH`, or rules like `hirsel run --grant 'Net=Listen 127.0.0.1/32 8080-8080'`. Tests get the grants that `tests.grants` in `hirsel.hdata` declares. `guide/first-day#read-a-file`, `spec/capabilities#cap-4-entry-grants`, `spec/net`
 - Dependency authority: `hirsel audit`. `guide/packages#auditing-package-authority`
 
 ## HTTP, web UIs, JSON, files and tasks

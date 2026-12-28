@@ -2040,7 +2040,7 @@ fields:
 The source of a `Secret` or `Cred` is not opened, and its path, role or key name is not
 printed. `inspect --binary` shows a manifest's `Secret` that the program holds no source for with
 a scope that starts with `unbound`. An `Exec` policy file is read because its rules decide whether the grant is
-valid. `test` compares its approvals with what each test declares, so it reads no policy
+valid. `test` compares the typed grants with what each test declares, so it reads no policy
 here and prints no `identity`.
 
 The native preview reports `result.native_build` in JSON. Compare its
@@ -2652,8 +2652,10 @@ policy path and some or all profiles of the manifest, and `Secret:NAME=SOURCE PO
 path or another profile, `run` exits 1 and names the declared grant. Any other `--grant` of `run` beside a
 manifest that declares grants is refused.
 
-`hirsel test` never asks. A test uses the grants that its manifest declares, except that
-`Foreign` needs a `--grant` on the command line. A `--grant 'Exec=...'` may narrow a declared `Exec`
+`hirsel test` never asks. A test uses the grants that its manifest declares for it, except that a
+`Foreign` interface of native code needs a `--grant` on the command line. A typed grant that gives a declared `Net`, `Cores`,
+`Exec`, `Secret`, `Cred` or directory another value stands in place of the declared one, and the test
+is refused if it does not match. A `--grant 'Exec=...'` may narrow a declared `Exec`
 grant ([EXEC-1](exec.md#exec-1-an-exec-grant-confers-what-its-programs-can-do-and-hirsel-does-not-confine-them)).
 A test program gets no variable of its caller except those that the `Environment` sources of its
 own `Secret` grants name. A variable that is unset, or whose name starts `HIRSEL_` or `LISTEN_`,
@@ -3263,8 +3265,15 @@ It also carries the directories the selected tests read, when both of these hold
 the package must be in one Git checkout. The client sends every file beneath `PATH`
 in the request, so an edit there makes a new request, and an earlier result does not
 answer it. The worker checks the paths again and opens the directories read-only.
-Without approval, `hirsel test` neither sends a directory nor offloads a run that
-approves one.
+A declared directory is not approval to send it: without one of these options, `--remote`
+refuses the tests that read it with `missing --grant Fs`.
+
+A worker gives a test only `Clock`, `Random`, `Stdout`, `Stderr`, `Tasks` and `Telemetry`, the
+directories above, and `Stdin` when the command names it. A test that declares and takes `Net`,
+`Exec`, `Secret`, `Cred`, `Cores` or `Compiler` needs this machine. `--remote` refuses a selection
+with such a test before it sends anything, and names the grant and its tests. Default offload runs
+the whole selection on this machine. `hirsel test --list --json` names these tests in
+`result.needs_host`, as `[{"grant": KIND, "tests": [DEFINITION, …]}]`.
 
 `--grant Fs` also approves `Dir(".")`, the
 [private directory of each test](capabilities.md#the-private-directory-of-a-test). It is empty,

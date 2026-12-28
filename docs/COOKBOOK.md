@@ -107,7 +107,7 @@ fn directory_round_trip(files: Dir) -> Result[(), ()] waits {
 }
 ```
 
-Put `Dir(".")` in the `tests` `grants` list of `hirsel.hdata`, then run `hirsel test --all --grant Fs`. Each test gets a new, empty directory of its own, and `hirsel` removes it when the test ends. Tests cannot see each other's files. `hirsel test --remote` does the same.
+Put `Dir(".")` in the `tests` `grants` list of `hirsel.hdata`, then run `hirsel test --all`. Each test gets a new, empty directory of its own, and `hirsel` removes it when the test ends. Tests cannot see each other's files. `hirsel test --remote --grant Fs` does the same.
 
 ### Release a lock on every exit
 
@@ -325,7 +325,7 @@ tests: Some(Tests(
 ```
 
 ```sh
-hirsel test --all --grant Clock --grant Tasks --grant Stderr --grant Net
+hirsel test --all
 hirsel run --grant Clock --grant Tasks --grant Stderr --grant 'Net=Listen 127.0.0.1/32 8080-8080'
 ```
 
@@ -732,7 +732,7 @@ fn fan_out_and_unit(tasks: Tasks) -> Result[(), String] waits {
 }
 ```
 
-List `Tasks` in the test grants and run `hirsel test --all --grant Tasks`.
+List `Tasks` in the test grants and run `hirsel test --all`.
 Choose a positive width. The callback runs in the caller and sets each child's
 budget and placement. For a single child, `task.value(take h)` returns its
 value or raises its original causes, including any from cleanup.
@@ -931,11 +931,11 @@ fn law_addition_commutes() -> Result[(), ()] {
 }
 ```
 
-For the simulation recipe, include `Tasks` and `Env(["HIRSEL_TEST_SIM_SEED"])` in `tests`'s `grants`, then run `hirsel test --all --sim --seeds 100 --grant Tasks --grant Env`.
+For the simulation recipe, include `Tasks` and `Env(["HIRSEL_TEST_SIM_SEED"])` in `tests`'s `grants`, then run `hirsel test --all --sim --seeds 100`.
 
 ```sh
-hirsel test --all --sim --seeds 10 --filter simulated_network_round_trip --grant Tasks --grant Env
-hirsel test --all --laws --grant Tasks --grant Env
+hirsel test --all --sim --seeds 10 --filter simulated_network_round_trip
+hirsel test --all --laws
 ```
 
 ### A test with a simulated clock
@@ -968,7 +968,7 @@ fn wakes_at_the_deadline(tasks: Tasks) -> Result[(), ()] waits {
 ```
 
 Save this as `tests/tests.hirsel` in the package from `hirsel new`, add `Tasks` to `tests`'s
-`grants` in `hirsel.hdata`, and run `hirsel test --all --grant Tasks`. The test creates its own `Clock` with `provide.clock`.
+`grants` in `hirsel.hdata`, and run `hirsel test --all`. The test creates its own `Clock` with `provide.clock`.
 ## 7. High-throughput loops: `Inline[T, N]`, `Simd[T, N]`, `bytes[T]`, and `bound steps`
 
 ### Index bytes and iterate up to a typed endpoint

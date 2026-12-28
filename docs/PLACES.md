@@ -5,13 +5,13 @@ A Place is Hirsel's default stack for web applications: one binary runs applicat
 ```sh
 hirsel new notes --place
 cd notes
-hirsel test --all --grant Clock --grant Random --grant Telemetry --grant Tasks --grant Net
+hirsel test --all
 hirsel dev
 ```
 
 Open the sign-in link printed in your terminal and save a note. Open the link in a second tab. Edit the same numbered note in the first tab and watch it update live in the second over `/hirsel` WebSocket without polling or reload. `hirsel dev` keeps the browser-only ESM + `.d.ts` bindings current in `web/dist/sdk/main/` and `web/dist/sdk/client/`; for standalone builds or releases, generate the same tree with `hirsel sdk ts . -o web/dist/sdk/main --browser-only`.
 
-Each `--grant` approves one capability kind that `tests.grants` lists. `hirsel new` prints the same command. It runs the two tests in `tests.hirsel`:
+The tests use the grants that `tests.grants` declares. `hirsel new` prints the same command. It runs the two tests in `tests.hirsel`:
 
 - `only_the_local_caller_can_write` calls `put_note` in a memory Store transaction to check the write rule.
 - `the_served_place_admits_only_the_local_caller` starts the Place with `runner.fixture.start` on a memory Store with a fresh test signing key, wiring the same `bind` and `register` callbacks that `hirsel dev` passes to `runner.launch_factory` and `runner.serve_installed` through the test-only `place_service` helper. It checks that a stranger cannot open an editing session or modify notes, that the local caller's edit reads back through the `notes` query, and that the Place shuts down cleanly.

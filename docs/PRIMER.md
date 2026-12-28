@@ -342,8 +342,7 @@ fn greets(out: Stdout) -> Result[(), WriteError] waits { stdout.write(out, "hi\n
 `assert(cond)` fails with `Fail("assert")`. Return a callee's error with `?`
 so the runner prints it. [Testing idioms](COOKBOOK.md#9-testing).
 
-In `hirsel.hdata`, [`tests.grants`](spec/hdata.md#tests) declares `[Stdout]` for `greets`
-(approve it at run time with `hirsel test --all --grant Stdout`);
+In `hirsel.hdata`, [`tests.grants`](spec/hdata.md#tests) gives `greets` its `[Stdout]`;
 [`program.grants`](spec/hdata.md#program) takes `Some([Stdout])` for `main`:
 
 ```hdata
@@ -371,7 +370,7 @@ hirsel check --json # diagnostics
 hirsel explain OWN-7 # rule help
 hirsel fix # safe fixes
 hirsel fmt . # format
-hirsel test --all # pass --grant KIND if needed
+hirsel test --all # with the grants tests.grants declares
 hirsel run # prints Hello, Hirsel!
 hirsel build --release --set build.root_limit=1048576 -o program # native binary
 ```

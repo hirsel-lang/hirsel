@@ -69,12 +69,12 @@ Run the program and its test:
 ```sh
 printf 'hello\n' > note.txt
 hirsel run --dir . --grant Stdout -- note.txt
-hirsel test --all --grant Stdout --grant Fs
+hirsel test --all
 ```
 
 `hirsel run` prints `hello`, and `hirsel test --all` passes `reads_utf8`.
 
-`hirsel check` reports `CAP-4` when a test suite or per-test override in [`tests.runs`](spec/hdata.md#tests) lacks a required grant. A manifest only declares what tests need; you still approve each kind on the command line (`--grant Stdout`, plus `--grant Fs` for `Dir`, `ReadOnlyDir`, or other local directories), or `hirsel test` refuses with `missing --grant Stdout`.
+`hirsel check` reports `CAP-4` when a test suite or per-test override in [`tests.runs`](spec/hdata.md#tests) lacks a required grant. `hirsel test` gives each test the grants declared there. A test that takes one the manifest does not declare is refused with `missing --grant Stdout`, unless you type that option. `Foreign` always needs one.
 
 ## Add a library
 
@@ -83,7 +83,7 @@ From `hello`, add the decimal library and audit its authority:
 ```sh
 hirsel add hirsel.ai/decimal@1.0.3
 hirsel audit
-hirsel test --all --grant Stdout --grant Fs
+hirsel test --all
 ```
 
 `hirsel audit` prints `verdict: pure` for `hirsel.ai/decimal@1.0.3`, and `reads_utf8` still passes. Naming an exact version selects a release before the preview registry's automatic-selection cooldown ends. Commit both `hirsel.hdata` and `hirsel.lock`. For test-only dependencies (`hirsel add SOURCE --test`), see [Test-only dependencies](packages.md#test-only-dependencies).

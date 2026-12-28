@@ -760,7 +760,8 @@ declarations and dependency checks still apply. Use `hirsel check` to check
 every test body, including those outside the selection.
 
 A selector that matches no test is refused before any body is checked. So are
-selected tests that need a grant no `--grant` option gives. The command then exits
+selected tests that need a grant which neither a `--grant` option nor the manifest
+gives them ([tests](hdata.md#tests)). The command then exits
 1 and prints one `missing --grant KIND` line for each missing grant, with the first
 three tests that need it and a count of the others. A `Secret` or `Cred` line gives
 the parameter's name and never its source. A seeded run compares its grants later,
@@ -1068,7 +1069,7 @@ refusal case.
 A local `hirsel test --all --fixture NAME=DIR` makes an existing directory available
 to a test's `Dir` parameter named `NAME`, with read-only authority. The test's other
 `Dir` parameters, and those of other tests, take the manifest's directory grants in
-order and still need their approval, such as `--grant Fs`. Tests that need separate
+order. Tests that need separate
 launches each receive the fixture they name. A manifest's
 `ReadOnlyDir("NAME")` or `InstalledDir("NAME")` can also refer to the binding, and then
 fills no other parameter. A relative `DIR` resolves from the invoking directory. A workspace test passes explicit `--grant Exec=…`
