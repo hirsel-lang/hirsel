@@ -183,6 +183,41 @@ fn fix_run_check_snapshot(
     Ok(take result)
 }
 
+fn fix_build_candidate_files(
+    files: Map[String, Bytes],
+    batch: evaluator.request_fix.Batch,
+) -> Result[
+    (Map[String, Bytes], List[(String, Option[Bytes], Bytes)], List[FixCandidateFile]),
+    String,
+] {
+    let mut cand_files = clone(files)
+    let mut changed_list: List[(String, Option[Bytes], Bytes)] = list.new()
+    let mut candidates_meta: List[FixCandidateFile] = list.new()
+    for fpath in batch.paths {
+        let Some(orig_v) = map.get(files, fpath) else {
+            continue
+        }
+        let orig = clone(orig_v)
+        let Some(edits_v) = map.get(batch.files, fpath) else {
+            continue
+        }
+        let spliced = evaluator.request_fix.splice_file(orig, edits_v)
+        let edited = if string.ends_with(fpath, ".hirsel") {
+            let Some(take formatted) = new_common.format_source(spliced) else {
+                return Error(ir.cat2("cannot format candidate for ", fpath))
+            }
+            take formatted
+        } else {
+            take spliced
+        }
+        let digest = pkg_archive.format_root_hex(std.sha256.hash(edited))
+        list.push(mut candidates_meta, FixCandidateFile(module: clone(fpath), sha256: take digest))
+        list.push(mut changed_list, (clone(fpath), Some(take orig), clone(edited)))
+        map.insert(mut cand_files, clone(fpath), take edited)
+    }
+    Ok((take cand_files, take changed_list, take candidates_meta))
+}
+
 fn fix_check_member(
     d: Dir,
     std_bytes: Bytes,
@@ -713,53 +748,119 @@ pub fn serve_fix(
             break
         }
 
-        // Build candidate in-memory files for this round.
-        let mut cand_files = clone(files)
+        // Probe the candidate files before writing anything to disk. If one
+        // candidate introduces a diagnostic, isolate and skip that candidate,
+        // then recheck the remaining edits instead of discarding the round.
+        let mut accepted_round = take round_applied
+        let mut accepted_batch = take batch
+        let mut cand_files: Map[String, Bytes] = map.new()
         let mut changed_list: List[pkg_resolve.Edit] = list.new()
         let mut candidates_meta: List[FixCandidateFile] = list.new()
-        for fpath in batch.paths {
-            let Some(orig_v) = map.get(files, fpath) else {
-                continue
+        let mut next_check: check.FixCheckResult = clone(current)
+        let mut round_failed = false
+        loop {
+            let (
+                take planned_files,
+                take planned_changes,
+                take planned_meta,
+            ) = match fix_build_candidate_files(files, clone(accepted_batch)) {
+                Ok(take plan) => take plan,
+                Error(
+                    take why,
+                ) => return dep_edit_core.fix_error_output(cmd_name, dry_run, json, why),
             }
-            let orig = clone(orig_v)
-            let Some(edits_v) = map.get(batch.files, fpath) else {
-                continue
+            cand_files = take planned_files
+            changed_list = take planned_changes
+            candidates_meta = take planned_meta
+            let checked = match fix_run_check_snapshot(
+                site.root,
+                std_bytes,
+                ws,
+                targets,
+                libraries,
+                clone(cand_files),
+                fixtures,
+            ) {
+                Ok(take res) => take res,
+                Error(_) => {
+                    for a in clone(accepted_round) {
+                        list.push(
+                            mut report.refused,
+                            FixRefused(
+                                rule: clone(a.rule),
+                                module: clone(a.module),
+                                start: a.start,
+                                end: a.end,
+                                reason: dep_edit_core.FIX_REASON_INCONCLUSIVE,
+                            ),
+                        )
+                    }
+                    report
+                        .rejected = Some(FixRejected(
+                        round: next_round,
+                        reason: dep_edit_core.FIX_REASON_INCONCLUSIVE,
+                        introduced: None,
+                        fixes: clone(accepted_round),
+                        candidates: clone(candidates_meta),
+                    ))
+                    report.converged = false
+                    round_failed = true
+                    break
+                },
             }
-            let spliced = evaluator.request_fix.splice_file(orig, edits_v)
-            let edited = if string.ends_with(fpath, ".hirsel") {
-                let Some(take formatted) = new_common.format_source(spliced) else {
-                    return dep_edit_core.fix_error_output(
-                        cmd_name,
-                        dry_run,
-                        json, "cannot format candidate for \(fpath)",
-                    )
+            if let Some(
+                take intro,
+            ) = evaluator.request_fix.first_introduced(
+                issues(clone(current.diagnostics)),
+                issues(clone(checked.diagnostics)),
+                clone(accepted_batch.edits),
+            ) {
+                let mut bad: Option[u64] = None
+                for i in 0u64 .. list.len(accepted_round) {
+                    if evaluator.request_fix.introduced_touches_candidate(
+                        clone(intro),
+                        clone(accepted_round[i].edits),
+                        clone(accepted_batch.edits),
+                    ) {
+                        bad = Some(i)
+                        break
+                    }
                 }
-                take formatted
-            } else {
-                take spliced
-            }
-            let digest = pkg_archive.format_root_hex(std.sha256.hash(edited))
-            list.push(
-                mut candidates_meta,
-                FixCandidateFile(module: clone(fpath), sha256: take digest),
-            )
-            list.push(mut changed_list, (clone(fpath), Some(take orig), clone(edited)))
-            map.insert(mut cand_files, clone(fpath), take edited)
-        }
-
-        // Probe the candidate files BEFORE writing anything to disk.
-        let next_check = match fix_run_check_snapshot(
-            site.root,
-            std_bytes,
-            ws,
-            targets,
-            libraries,
-            cand_files,
-            fixtures,
-        ) {
-            Ok(take res) => take res,
-            Error(_) => {
-                for a in round_applied {
+                if let Some(i) = bad {
+                    let rejected = view accepted_round[i]
+                    list.push(
+                        mut report.refused,
+                        FixRefused(
+                            rule: clone(rejected.rule),
+                            module: clone(rejected.module),
+                            start: rejected.start,
+                            end: rejected.end,
+                            reason: dep_edit_core.FIX_REASON_INTRODUCED,
+                        ),
+                    )
+                    let mut remaining: List[FixApplied] = list.new()
+                    let mut rebuilt = evaluator.request_fix.batch()
+                    let mut rebuild_ok = true
+                    for j in 0u64 .. list.len(accepted_round) {
+                        if j == i {
+                            continue
+                        }
+                        let keep = view accepted_round[j]
+                        if let Error(
+                            _,
+                        ) = evaluator.request_fix.accept(mut rebuilt, files, clone(keep.edits)) {
+                            rebuild_ok = false
+                            break
+                        }
+                        list.push(mut remaining, clone(keep))
+                    }
+                    if rebuild_ok {
+                        accepted_round = take remaining
+                        accepted_batch = take rebuilt
+                        continue
+                    }
+                }
+                for a in clone(accepted_round) {
                     list.push(
                         mut report.refused,
                         FixRefused(
@@ -767,53 +868,30 @@ pub fn serve_fix(
                             module: clone(a.module),
                             start: a.start,
                             end: a.end,
-                            reason: dep_edit_core.FIX_REASON_INCONCLUSIVE,
+                            reason: dep_edit_core.FIX_REASON_INTRODUCED,
                         ),
                     )
                 }
                 report
                     .rejected = Some(FixRejected(
                     round: next_round,
-                    reason: dep_edit_core.FIX_REASON_INCONCLUSIVE,
-                    introduced: None,
-                    fixes: take round_applied,
-                    candidates: take candidates_meta,
+                    reason: dep_edit_core.FIX_REASON_INTRODUCED,
+                    introduced: Some(take intro),
+                    fixes: clone(accepted_round),
+                    candidates: clone(candidates_meta),
                 ))
                 report.converged = false
+                round_failed = true
                 break
-            },
-        }
-
-        if let Some(
-            take intro,
-        ) = evaluator.request_fix.first_introduced(
-            issues(current.diagnostics),
-            issues(next_check.diagnostics),
-            batch.edits,
-        ) {
-            for a in round_applied {
-                list.push(
-                    mut report.refused,
-                    FixRefused(
-                        rule: clone(a.rule),
-                        module: clone(a.module),
-                        start: a.start,
-                        end: a.end,
-                        reason: dep_edit_core.FIX_REASON_INTRODUCED,
-                    ),
-                )
             }
-            report
-                .rejected = Some(FixRejected(
-                round: next_round,
-                reason: dep_edit_core.FIX_REASON_INTRODUCED,
-                introduced: Some(take intro),
-                fixes: take round_applied,
-                candidates: take candidates_meta,
-            ))
-            report.converged = false
+            next_check = take checked
             break
         }
+        if round_failed {
+            break
+        }
+        round_applied = take accepted_round
+        batch = take accepted_batch
 
         // Publish to disk if not --dry-run.
         if !dry_run {
