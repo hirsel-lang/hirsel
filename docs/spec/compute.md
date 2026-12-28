@@ -67,6 +67,37 @@ physical resource vector with **zero physical overcommit**. Only the worker's ad
 can admit a slot or issue a physical host capacity refusal (`WorkerCapacityRefusal`; placement
 routing misses are accounted distinctly in COMP-3 and COMP-4).
 
+### Service settings
+
+The coordinator and worker read an optional `compute.json` in their configuration
+directories at startup. Each key names a field of
+[`compute.settings.Settings`](../../core/programs/compute/settings.hirsel).
+Use unsigned JSON numbers. Omitted fields keep their defaults. For example,
+`{"workers":64,"remaining_hops":3,"result_ttl_ms":900000}` allows a larger
+fleet, up to three spill hops and fifteen minutes of result retention.
+
+| Setting | Default |
+|---|---|
+| `workers`, `remaining_hops`, `max_exchanges` | 32 workers, 1 hop, 3 exchanges |
+| `result_ttl_ms`, `coordinator_attempt_ms` | 35 minutes each |
+| `coordinator_refresh_ns`, `coordinator_pin_ms`, `coordinator_offer_ms` | 250 ms, 5 s, 20 s |
+| `coordinator_reserve_ms`, `coordinator_source_ms`, `coordinator_relay_ms` | 30 s, 75 s, 33 minutes |
+| `worker_offer_ms`, `worker_source_ms`, `worker_attempt_ms`, `worker_probe_ms` | 15 s, 60 s, 30 minutes, 10 s |
+| `worker_valid_ns`, `peak_decay_ns` | 5 s, 30 s |
+| `test_dir_bytes`, `test_dir_inodes`, `test_dir_cap` | 128 MiB, 8192 inodes, 256 directories |
+| `runner_reserve_bytes`, `test_reserve_bytes` | 448 MiB per runner, 16 MiB per test |
+| `policy` | Worker pricing revision 1 |
+| `supervisor_base_bytes`, `supervisor_per_staged_byte` | 16 MiB plus 4 bytes per staged byte |
+| `metadata_base_bytes`, `metadata_per_descriptor_byte`, `metadata_extra_bytes` | 4096 bytes plus 4 per encoded byte, with another 128 KiB charged to memory |
+| `overhead_tasks`, `overhead_fds`, `overhead_connections`, `overhead_stacks` | 4 tasks, 12 descriptors, 2 connections, 1 stack |
+
+Deploy the same pricing table and revision on both services. Change the
+revision when changing the table. The coordinator accepts only advertisements
+with its configured revision. The client action still binds the descriptor
+protocol revision. Settings grant no additional CPU, memory, or other resources.
+The launcher checks the requested layout and runtime independently. The current
+launcher accepts at most 256 test directories and a 30-minute worker deadline.
+
 ### Physical ledger
 
 A declaration includes a typed `Resources(cpu, memory_bytes, tasks, scratch_bytes)`
@@ -119,7 +150,7 @@ safety, only 4 GiB is available.
 - **Test directories.** The worker may ask the launcher for one private tmpfs
   per test that a test job runs at once, passing their count, bytes and inodes
   as launch arguments. The request cannot set them. Zero of each means no
-  directories. Otherwise the count is 1 through 256, the bytes are a positive
+  directories. Otherwise the count is positive and bounded by `test_dir_cap`, the bytes are a positive
   multiple of 4096 and the inodes are 2 through bytes / 4096. The launcher
   refuses the job before start unless
   `scratch_bytes + output limit + count × bytes <= memory_bytes`, where the
@@ -262,7 +293,7 @@ session and replay map storage in bytes, retain unacknowledged results, and
 advance a retirement floor only through a contiguous retired prefix. An
 out-of-order acknowledgement cannot discard a live hole. Metadata pressure
 closes intake while settlement, status and retirement remain available.
-The coordinator keeps a terminal result for 35 minutes after publication,
+The coordinator keeps a terminal result for `result_ttl_ms` after publication (35 minutes by default),
 acknowledged or not, then releases its storage. A later `Status` is `Undecided`.
 
 ### Roles and exclusive credit protocol
@@ -357,7 +388,7 @@ invalidation or disconnect. A worker stream or ownership change invalidates
 earlier evidence. The report carries its age at receipt. Add elapsed desk
 time with saturation, never subtract clocks on different hosts. Ignore
 out-of-order samples. Treat missing evidence, a reported cost of zero,
-clock rollback and samples at least 30 seconds old as cold. Use the class's
+clock rollback and samples at least `peak_decay_ns` old (30 seconds by default) as cold. Use the class's
 finite positive initial cost while cold. An invalid exchange interval or
 a saturated measurement ranks last.
 
@@ -690,13 +721,13 @@ or unauthorized checkouts confer no authority.
 contained foreign module boundary. The worker accounts for a class's declared capacity
 vector under COMP-2.
 
-## COMP-8: One-hop spill
+## COMP-8: Spill budget
 
-- **One-hop spill (`SpillDepth <= 1`).** When local placement in the home cell cannot satisfy a
-  create, the coordinator may spill **at most once** to one compatible remote cell. A spill is
-  permitted only after the home placement tier answered `PlaceNoCredit` or `PlaceNoRight` for that
-  create. The spilled request carries a `spilled` mark and its source cell, and a receiving cell
-  never forwards a marked request again.
+A dispatcher starts with `remaining_hops` (default 1). Zero keeps placement
+local. After a placement miss or timeout, it may try a compatible remote cell
+only if a hop remains. It spends the hop before asking, marks the request as
+spilled and keeps the original exchange and placement budgets. Each subsequent
+spill consumes another hop. A stale response cannot spend or restore a hop.
 
 ## COMP-10: Live transport over enrolled hosts
 

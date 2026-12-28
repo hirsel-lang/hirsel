@@ -10,6 +10,7 @@ type Placer: send {
     clock: Clock,
     err: Stderr,
     approved: remote.client.Approved,
+    settings: compute.settings.Settings,
     workers: List[Worker],
     up: Sender[Cmd],
 }
@@ -18,28 +19,16 @@ type Placer: send {
 type Link: send {
     worker: Worker,
     up: Sender[Cmd],
+    settings: compute.settings.Settings,
 }
-
-const WORKERS: u64 = 32
-
-// The pause between scans, and how long a scan waits for a probe before it
-// places without that worker.
-const REFRESH_NS: u64 = 250000000
-
-// One probe and one placement for each worker.
-const JOBS: u64 = 2 * WORKERS
 
 const JOB_BYTES: u64 = 8388608
 
-const SCHEDULER_BYTES: u64 = 67108864 + JOBS * (JOB_BYTES + 4096)
-
-const PIN_MS: u64 = 5000
-
-const OFFER_MS: u64 = 20000
-
-const RELAY_MS: u64 = 1980000
-
 const LINK_LIMIT: u64 = 131072
+
+fn scheduler_bytes(workers: u64) -> Option[u64] {
+    int.checked_add(67108864, int.checked_mul(workers, 2 * (JOB_BYTES + 4096))?)
+}
 
 fn messages() -> std.codec.Codec[compute.service.Message] {
     std.codec.of()
@@ -83,9 +72,10 @@ fn tell(
     w: Worker,
     path: String,
     message: compute.service.Message,
+    ms: u64,
 ) -> Option[compute.service.Message] waits {
     let body = result.ok(remote.link.encode(messages(), message))?
-    let answer = call(w, "POST", path, [], body, OFFER_MS)?
+    let answer = call(w, "POST", path, [], body, ms)?
     result.ok(remote.link.decode(messages(), answer))
 }
 
@@ -150,9 +140,9 @@ fn probe_priority(cause: ProbeCause) -> u64 {
 }
 
 // A worker is used only while it names itself and the approved generation.
-fn probe(w: Worker, generation: String) -> ProbeOutcome waits {
+fn probe(w: Worker, generation: String, cfg: compute.settings.Settings) -> ProbeOutcome waits {
     let s = view w.session
-    let until = std.clock.deadline_after_ms(host.mono_ns(s.clock), PIN_MS)
+    let until = std.clock.deadline_after_ms(host.mono_ns(s.clock), cfg.coordinator_pin_ms)
     let Ok(
         reply,
     ) = remote.client.exchange(
@@ -183,7 +173,7 @@ fn probe(w: Worker, generation: String) -> ProbeOutcome waits {
     let Ok(take ad) = remote.link.decode(codec, reply.body) else {
         return ProbeFailed(InvalidAdvertisement)
     }
-    if ad.revision != compute.session.POLICY
+    if ad.revision != cfg.policy
         || ad.sequence == 0
         || ad.valid_ns == 0
         || ad.ready.host != remote.link.host_id(w.name)
@@ -205,12 +195,14 @@ fn place_on(
     rules: remote.client.Policy,
 ) -> Option[compute.session.Event] waits {
     let w = view s.worker
-    let Some(Offered(offer)) = tell(w, remote.link.OFFER_ROUTE, Seek(clone(d))) else {
+    let Some(
+        Offered(offer),
+    ) = tell(w, remote.link.OFFER_ROUTE, Seek(clone(d)), s.settings.coordinator_offer_ms) else {
         return None
     }
     let give_back: compute.service.Message = Return(offer.credit)
     if offer.credit.host != up.host || offer.credit.run != up.run {
-        let _ = tell(w, remote.link.RETURN_ROUTE, give_back)
+        let _ = tell(w, remote.link.RETURN_ROUTE, give_back, s.settings.coordinator_offer_ms)
         return None
     }
     let (reply, answer): (Sender[Opened], Receiver[Opened]) = channel.new(1)
@@ -221,18 +213,20 @@ fn place_on(
     let reserve = match channel.receive(answer) {
         Ok(Assigned(take message)) => take message,
         Ok(Stale) => {
-            let _ = tell(w, remote.link.RETURN_ROUTE, give_back)
+            let _ = tell(w, remote.link.RETURN_ROUTE, give_back, s.settings.coordinator_offer_ms)
             return None
         },
         Ok(Refuse(why)) => {
-            let _ = tell(w, remote.link.RETURN_ROUTE, give_back)
+            let _ = tell(w, remote.link.RETURN_ROUTE, give_back, s.settings.coordinator_offer_ms)
             return Some(Rejected(why))
         },
         Error(_) => return Some(Undecided),
     }
-    let Some(Confirm(checkout)) = tell(w, remote.link.RESERVE_ROUTE, reserve) else {
+    let Some(
+        Confirm(checkout),
+    ) = tell(w, remote.link.RESERVE_ROUTE, reserve, s.settings.coordinator_offer_ms) else {
         let _ = channel.send(s.up, Abandon(clone(d.attempt)))
-        let _ = tell(w, remote.link.RETURN_ROUTE, give_back)
+        let _ = tell(w, remote.link.RETURN_ROUTE, give_back, s.settings.coordinator_offer_ms)
         return None
     }
     let (
@@ -333,11 +327,11 @@ fn ask(mut seat: Seat, now: u64) {
 }
 
 // When the last probe worth waiting for stops being so.
-fn patience(b: Board, now: u64) -> Option[u64] {
+fn patience(b: Board, now: u64, refresh_ns: u64) -> Option[u64] {
     let mut last: Option[u64] = None
     for seat in b.seats {
         if let Some(at) = seat.asked && seat.probing {
-            let until = int.saturating_add(at, REFRESH_NS)
+            let until = int.saturating_add(at, refresh_ns)
             if now < until && last < Some(until) {
                 last = Some(until)
             }
@@ -475,7 +469,7 @@ fn duplicate(w: Worker) -> Worker {
 }
 
 fn link(s: Placer, i: u64) -> Link {
-    Link(worker: duplicate(s.workers[i]), up: channel.sender(s.up))
+    Link(worker: duplicate(s.workers[i]), up: channel.sender(s.up), settings: s.settings)
 }
 
 fn hire(mut jobs: TaskSet[News], take h: Task[News]) {
@@ -496,7 +490,7 @@ fn probe_one(s: Placer, tasks: Tasks, mut b: Board, mut jobs: TaskSet[News], i: 
         i,
         clone(s.approved.generation),
         fn(take l: Link, i: u64, take generation: String) -> News waits {
-            Sampled(i, probe(l.worker, generation))
+            Sampled(i, probe(l.worker, generation, l.settings))
         },
     )
     hire(mut jobs, take h)
@@ -647,10 +641,10 @@ fn place(
     let (
         Ok((_, rules)),
         Ok(cost),
-    ) = (remote.client.review(s.approved, d.role, d), compute.session.price(d)) else {
+    ) = (remote.client.review(s.approved, d.role, d), compute.session.quote(d, s.settings)) else {
         return decide(s, d.attempt, Rejected(Denied))
     }
-    while let Some(until) = patience(b, host.mono_ns(s.clock)) {
+    while let Some(until) = patience(b, host.mono_ns(s.clock), s.settings.coordinator_refresh_ns) {
         let _ = settle_one(s, tasks, mut b, mut jobs, At(s.clock, until))?
     }
     let trip = Trip(seat: 0, d: clone(d), rules, cost: cost.reservation, tried: [])
@@ -681,7 +675,10 @@ fn schedule(take s: Placer, tasks: Tasks) -> Result[(), String] waits {
         list.push(mut names, clone(w.name))
     }
     let mut b = board(names)
-    let mut jobs: TaskSet[News] = task.set(JOBS) ?=> |_| "placement jobs exceed the memory limit"
+    let jobs_limit = int.saturating_mul(2, list.len(s.workers))
+    let mut jobs: TaskSet[
+        News,
+    ] = task.set(jobs_limit) ?=> |_| "placement jobs exceed the memory limit"
     loop {
         let mut after = 0u64
         let mut renewed = false
@@ -707,7 +704,7 @@ fn schedule(take s: Placer, tasks: Tasks) -> Result[(), String] waits {
                 }
             }
         }
-        let until = int.saturating_add(host.mono_ns(s.clock), REFRESH_NS)
+        let until = int.saturating_add(host.mono_ns(s.clock), s.settings.coordinator_refresh_ns)
         while settle_one(s, tasks, mut b, mut jobs, At(s.clock, until))? {}
         host.wait_until(s.clock, until) ?=> |_| "scheduler stopped"
     }
@@ -745,7 +742,7 @@ fn relay(
         remote.client.RUN_ROUTE,
         remote.link.upload_fields(up),
         source,
-        RELAY_MS,
+        s.settings.coordinator_relay_ms,
     )
     finish(s, target, up, answer)
 }
@@ -770,7 +767,7 @@ fn lookup(
         remote.link.RESULT_ROUTE,
         remote.link.upload_fields(up),
         [],
-        PIN_MS,
+        s.settings.coordinator_pin_ms,
     )
     let event = finish(s, target, up, response)
     if let Terminal(_) = view event {
@@ -780,7 +777,7 @@ fn lookup(
             remote.link.ACK_ROUTE,
             remote.link.upload_fields(up),
             [],
-            PIN_MS,
+            s.settings.coordinator_pin_ms,
         )
     }
     Some(take event)

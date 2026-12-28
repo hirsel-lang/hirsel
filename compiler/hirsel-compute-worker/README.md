@@ -9,6 +9,7 @@ qualification that [Fleet](../../core/programs/fleet/COMPUTE-VERIFICATION.md) re
 
 * `chain.pem`, the service's certificate chain.
 * `depot.addr` and `depot.name`.
+* Optional [`compute.json`](../../docs/spec/compute.md#service-settings) for pricing, deadlines and test directories.
 * `broker.socket`, the absolute path of the broker's socket.
 * `worker.json` with a `safety` vector, `history_bytes` for sessions, replay and
   receipts and `supervisor_bytes` for concurrent broker tasks. JSON integers are strings.
@@ -65,7 +66,7 @@ Each offer and probe names the coordinator's attempt epoch. The worker refuses o
 the newest it has heard and tells the newer coordinator how many older attempts still hold
 room. See the coordinator's [observations](../hirsel-compute-coordinator/README.md#observations).
 
-A test job gets `/tests/N` directories of 128 MiB and 8192 inodes from its own memory.
+By default a test job gets `/tests/N` directories of 128 MiB and 8192 inodes from its own memory.
 Scratch, the output limit and 448 MiB for the compiler that runs the tests come off first.
 Each directory then takes 128 MiB and 16 MiB for its test's processes, up to 256 directories.
 A default job gets three. `hirsel test` runs at most that many tests at once, whatever `-j`

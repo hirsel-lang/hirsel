@@ -15,7 +15,8 @@ generation.
 `build.key`, `test.key`), plus:
 
 * `chain.pem`, the service's certificate chain.
-* `workers`, one worker name per line, at most 32, with `NAME.addr` and `NAME.name` for each.
+* `workers`, one worker name per line, up to `workers` (default 32), with `NAME.addr` and `NAME.name` for each.
+* Optional [`compute.json`](../../docs/spec/compute.md#service-settings) for placement, pricing, retention and deadlines.
 * `release.policy` and `release.audience`, only when release builds are allowed.
 * `observe.role`, `policy` and the `rollout` mount, only to write
   [observations](#observations).
@@ -111,7 +112,7 @@ together.
 A declaration can return `Queued`. The client resumes the same attempt with
 authenticated `Status` and can cancel a waiting request with `Cancel`. Placement
 scans waiting requests in order, allowing a later fit past a temporary miss.
-A scan asks each worker for a sample at most once and waits at most 250 ms for the
+A scan asks each worker for a sample at most once and waits up to `coordinator_refresh_ns` (default 250 ms) for the
 answers. It picks the tightest fit, then the lowest host, and charges each choice to
 the sample. Workers are sent attempts in parallel, one at a time each, so a slow
 worker delays only the attempts chosen for it. An attempt a worker gives up is
@@ -119,7 +120,7 @@ offered to the others at once.
 Completed results carry the original declaration binding. The worker retains
 the receipt through coordinator acknowledgement. Once a client verifies a
 terminal result it acknowledges the ID at `POST /v1/compute/received`.
-The coordinator keeps a result, and its history charge, for 35 minutes after
+The coordinator keeps a result, and its history charge, for `result_ttl_ms` (default 35 minutes) after
 publication whether or not it is acknowledged. After that `Status` answers
 `Undecided`. `queue.json` reports the number waiting,
 the oldest wait in milliseconds and the last limiting dimension or reason.

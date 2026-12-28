@@ -38,6 +38,7 @@ type Capacity: codec {
 }
 
 type Setup: send {
+    settings: compute.settings.Settings,
     feed: Dir,
     tasks: Tasks,
     commands: Receiver[Cmd],
@@ -86,8 +87,6 @@ type Owner {
     known: Known,
 }
 
-const VALID_NS: u64 = 5000000000
-
 fn owner_bytes(c: Capacity) -> Option[u64] {
     if c.history_bytes == 0 || c.supervisor_bytes == 0 {
         return None
@@ -108,44 +107,40 @@ fn unproven(under: Option[Selection]) -> Known {
 }
 
 // The probe's room is fixed when the worker opens, so no job is ever sold it.
-fn job_pool(grant: Allocation, c: Capacity) -> Option[fleet_resources.vector.Vector] {
+fn job_pool(
+    grant: Allocation,
+    c: Capacity,
+    cfg: compute.settings.Settings,
+) -> Option[fleet_resources.vector.Vector] {
     let left = fleet_resources.vector.debit(
         grant.funded,
         fleet_resources.vector.metadata(c.history_bytes),
     )?
-    fleet_resources.vector.debit(left, probe_room())
+    fleet_resources.vector.debit(left, probe_room(cfg)?)
 }
 
-fn probe_room() -> fleet_resources.vector.Vector {
-    room(PROBE, REPORTER_BYTES)
+fn probe_room(cfg: compute.settings.Settings) -> Option[fleet_resources.vector.Vector] {
+    compute.session.base_reservation(PROBE, REPORTER_BYTES, cfg)
 }
 
-// What is left of pool after one default build of an empty request. A default
-// test needs no more of anything.
-fn least_job(pool: fleet_resources.vector.Vector) -> Option[fleet_resources.vector.Vector] {
-    let mut v = room(compute.session.defaults(Build, 0, 0)?, 16777216)
-    v.metadata_bytes = 4096
+fn least_job(
+    pool: fleet_resources.vector.Vector,
+    cfg: compute.settings.Settings,
+) -> Option[fleet_resources.vector.Vector] {
+    let mut v = compute.session.base_reservation(
+        compute.session.defaults(Build, 0, 0)?,
+        cfg.supervisor_base_bytes,
+        cfg,
+    )?
+    v.metadata_bytes = cfg.metadata_base_bytes
     fleet_resources.vector.debit(pool, v)
-}
-
-fn room(r: compute.session.Resources, held: u64) -> fleet_resources.vector.Vector {
-    let mut v = fleet_resources.vector.zero()
-    v.cpu = r.cpu
-    v.tasks = r.tasks + 4
-    v.memory_bytes = r.memory_bytes + held
-    v.scratch_bytes = r.scratch_bytes
-    v.scratch_inodes = r.scratch_bytes / 16384
-    v.starts = 1
-    v.fds = 12
-    v.connections = 2
-    v.stacks = 1
-    v
 }
 
 fn open(
     ready: remote.link.Ready,
     pool: fleet_resources.vector.Vector,
     history_bytes: u64,
+    cfg: compute.settings.Settings,
 ) -> Option[Owner] {
     let (host, run) = (ready.host, ready.run)
     let class = compute.worker.Class(shard: 0, warm_cost: fleet_resources.vector.zero())
@@ -191,8 +186,8 @@ fn open(
             place: none,
             compute: pool,
         ),
-        1,
-        VALID_NS,
+        cfg.policy,
+        cfg.worker_valid_ns,
     )?
     Some(Owner(
         epoch: 0,
@@ -273,7 +268,7 @@ fn refresh(mut o: Owner, s: Setup) -> Option[remote.link.Advertisement] waits {
     let measurement = compute.service.Observation(
         host: s.ready.host,
         run: s.ready.run,
-        revision: compute.session.POLICY,
+        revision: s.settings.policy,
         sequence: o.observed,
         free: seen.free,
         safety: s.capacity.safety,
@@ -292,9 +287,9 @@ fn refresh(mut o: Owner, s: Setup) -> Option[remote.link.Advertisement] waits {
     }
     Some(remote.link.Advertisement(
         ready: clone(s.ready),
-        revision: compute.session.POLICY,
+        revision: s.settings.policy,
         sequence: o.observed,
-        valid_ns: int.checked_sub(VALID_NS, elapsed)?,
+        valid_ns: int.checked_sub(s.settings.worker_valid_ns, elapsed)?,
         cordoned: seen.cordoned,
         holder: clone(seen.holder),
         pressed: seen.pressed,
@@ -350,7 +345,7 @@ fn seek(
     }
     let mut state = state_of(mut o)
     let principal = 1u64
-    let Ok(cost) = compute.session.price(want) else {
+    let Ok(cost) = compute.session.quote(want, s.settings) else {
         o.state = Some(take state)
         return Error((Denied, take reply))
     }
@@ -375,7 +370,7 @@ fn seek(
         } else {
             0
         },
-        deadline: std.clock.deadline_after_ms(now, ATTEMPT_MS),
+        deadline: std.clock.deadline_after_ms(now, s.settings.worker_attempt_ms),
         pin: clone(s.ready.pin),
         host: s.ready.host,
         run: s.ready.run,
@@ -387,7 +382,7 @@ fn seek(
         review,
         d,
         host.mono_ns(s.broker.clock),
-        2 * OFFER_MS * 1000000,
+        2 * s.settings.worker_offer_ms * 1000000,
     )
     o.state = Some(take state)
     let lease = match take minted {
@@ -396,6 +391,7 @@ fn seek(
     }
     let (take inbox, take steps): (Sender[Step], Receiver[Step]) = channel.new(2)
     let job = Job(
+        settings: s.settings,
         d: clone(d),
         approved: clone(s.approved),
         broker: clone(s.broker),
@@ -724,7 +720,7 @@ fn proves(k: Known, t: Selection) -> bool {
 }
 
 fn own(take s: Setup) -> Result[(), String] waits {
-    let Some(take opened) = open(s.ready, s.pool, s.capacity.history_bytes) else {
+    let Some(take opened) = open(s.ready, s.pool, s.capacity.history_bytes, s.settings) else {
         return Error("invalid worker capacity")
     }
     let mut o = take opened

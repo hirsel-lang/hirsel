@@ -6,6 +6,7 @@ type Site: send {
     // The builder's and tester's authenticated principals.
     roles: (String, String),
     approved: remote.client.Approved,
+    settings: compute.settings.Settings,
     workers: List[Worker],
     up: Sender[Cmd],
 }
@@ -108,7 +109,12 @@ fn dispatch(s: Site, req: remote.wire.Request) -> Result[remote.wire.Reply, u16]
             channel.send(s.up, Stop(who, clone(request), take tx)) ?=> |_| 503u16
             let (take event, target) = channel.receive(rx) ?=> |_| 503u16
             if let Some((index, credit)) = target {
-                let _ = tell(s.workers[index], remote.link.RETURN_ROUTE, Return(credit))
+                let _ = tell(
+                    s.workers[index],
+                    remote.link.RETURN_ROUTE,
+                    Return(credit),
+                    s.settings.coordinator_offer_ms,
+                )
             }
             take event
         },
@@ -174,6 +180,7 @@ fn placer(s: Site) -> Placer {
         clock: s.clock,
         err: s.err,
         approved: clone(s.approved),
+        settings: s.settings,
         workers: links(s.workers),
         up: channel.sender(s.up),
     )
@@ -187,6 +194,7 @@ fn share(s: Site) -> Site {
         access: clone(s.access),
         roles: clone(s.roles),
         approved: clone(s.approved),
+        settings: s.settings,
         workers: links(s.workers),
         up: channel.sender(s.up),
     )
@@ -199,8 +207,18 @@ fn fleet(
     c: Clock,
     token: Secret[Bytes],
     epoch: u64,
+    max_workers: u64,
 ) -> Result[List[Worker], String] waits {
-    let raw = remote.fleet.setting(config, "workers")?
+    let mut names = string.new()
+    let bytes_per_line = 256u64
+    let Some(limit) = int.checked_mul(max_workers, bytes_per_line) else {
+        return Error("worker roster size overflow")
+    }
+    std.file.read_string_bounded(config, mut names, "workers", limit) ?=> |_| "cannot read workers"
+    let raw = string.trim_ascii(names)
+    if string.contains(raw, "\0") {
+        return Error("invalid workers")
+    }
     let mut out: List[Worker] = []
     let mut seen: Map[String, ()] = map.new()
     let mut at = 0u64
@@ -209,7 +227,7 @@ fn fleet(
         if string.is_empty(line)
             || string.contains(line, "/")
             || map.contains(seen, line)
-            || list.len(out) == WORKERS {
+            || list.len(out) == max_workers {
             return Error("invalid workers")
         }
         map.insert(mut seen, clone(line), ())
@@ -271,6 +289,14 @@ fn run(
     let raw = remote.service.argument(argv, 0)?
     let address = std.net.parse_addr(raw) ?=> |_| "invalid listen address"
     let name = remote.service.argument(argv, 1)?
+    let settings = if let Error(NotFound) = host.stat(config, "compute.json") {
+        compute.settings.DEFAULTS
+    } else {
+        let mut raw = string.new()
+        std.file.read_string_bounded(config, mut raw, "compute.json", 65536)
+            ?=> |_| "cannot read compute.json"
+        compute.settings.parse(raw)?
+    }
     let approved = remote.client.approved(config)?
     let build_access = remote.wire.access(builder)?
     let test_access = remote.wire.access(tester)?
@@ -284,9 +310,13 @@ fn run(
         access: remote.wire.with_role(build_access, tester)?,
         roles: (remote.wire.principal(build_access), remote.wire.principal(test_access)),
         approved: clone(approved),
-        workers: fleet(config, n, c, link, epoch)?,
+        settings: settings,
+        workers: fleet(config, n, c, link, epoch, settings.workers)?,
         up: channel.sender(up),
     )
+    let Some(room) = scheduler_bytes(list.len(site.workers)) else {
+        return Error("placement job budget overflow")
+    }
     let previous = inherited(feed, approved.generation)
     let reporting = channel.sender(up)
     let mut owner = Some(task.spawn(
@@ -297,15 +327,13 @@ fn run(
         take commands,
         take previous,
         epoch,
+        settings,
         own,
     ))
-    let mut scheduler = Some(task.spawn(
-        tasks,
-        bytes SCHEDULER_BYTES,
-        placer(site),
-        tasks,
-        schedule,
-    ))
+    let Ok(take scheduled) = task.try_spawn(tasks, bytes room, placer(site), tasks, schedule) else {
+        return Error("placement job budget exceeds the memory limit")
+    }
+    let mut scheduler = Some(take scheduled)
     let mut reporter = Some(task.spawn(tasks, bytes 67108864, feed, c, take reporting, report))
     let mut observer: Option[Task[Result[(), String]]] = None
     let observing = option.is_some(role)
@@ -314,6 +342,7 @@ fn run(
             tasks,
             bytes 67108864,
             Watch(
+                settings,
                 clock: c,
                 err,
                 config,

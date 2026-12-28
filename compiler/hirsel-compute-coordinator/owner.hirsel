@@ -119,6 +119,7 @@ type Owner {
     issued: Map[String, (compute.session.Role, u64)],
     attempts: Map[String, Entry],
     approved: remote.client.Approved,
+    settings: compute.settings.Settings,
     clock: Clock,
     desk: Desk,
     runs: Map[u64, (u64, u64)],
@@ -130,13 +131,6 @@ type Owner {
 }
 
 const HISTORY_BYTES: u64 = 268435456
-
-const RESERVE_MS: u64 = 30000
-
-// Longer than the worker waits for source, so a missing upload has timed out.
-const SOURCE_MS: u64 = 75000
-
-const ATTEMPT_MS: u64 = 2100000
 
 const SESSION: u64 = 1
 
@@ -228,7 +222,10 @@ fn issue(mut o: Owner, role: compute.session.Role, nonce: Bytes) -> Option[Bytes
     list.put_word_le(mut key, o.ordinal)
     let hash = std.sha256.hash(key)
     let raw = bytebuf.view_inline(hash, 0, 16)
-    let until = std.clock.deadline_after_ms(host.mono_ns(o.clock), RESERVE_MS)
+    let until = std.clock.deadline_after_ms(
+        host.mono_ns(o.clock),
+        o.settings.coordinator_reserve_ms,
+    )
     map.insert(mut o.issued, std.hex.encode(raw), (role, until))
     Some(clone(raw))
 }
@@ -321,7 +318,7 @@ fn enqueue(
                 limiting: "sampling",
                 since: now,
                 seq: o.seq,
-                until: std.clock.deadline_after_ms(now, ATTEMPT_MS),
+                until: std.clock.deadline_after_ms(now, o.settings.coordinator_attempt_ms),
             )),
         ),
     )
@@ -358,7 +355,7 @@ fn decision(mut o: Owner, id: String, event: compute.session.Event) {
         entry
             .stage = Decided(
             clone(event),
-            std.clock.deadline_after_ms(host.mono_ns(o.clock), ATTEMPT_MS),
+            std.clock.deadline_after_ms(host.mono_ns(o.clock), o.settings.result_ttl_ms),
         )
     }
     map.insert(mut o.attempts, clone(id), take entry)
@@ -400,7 +397,7 @@ fn open(
     } else {
         0u64
     }
-    let Ok(cost) = compute.session.price(d) else {
+    let Ok(cost) = compute.session.quote(d, o.settings) else {
         return Refuse(Denied)
     }
     o.seq += 1
@@ -421,15 +418,18 @@ fn open(
         ),
         policy: rules,
         class_id,
-        deadline: std.clock.deadline_after_ms(now, ATTEMPT_MS),
+        deadline: std.clock.deadline_after_ms(now, o.settings.coordinator_attempt_ms),
         pin: clone(ready.pin),
         host: ready.host,
         run: ready.run,
         desk: SESSION,
     )
-    let started = match compute.service.begin(review, d, now) {
+    let mut started = match compute.service.begin(review, d, now) {
         Ok(take s) => take s,
         Error(why) => return Refuse(why),
+    }
+    if let Error(why) = compute.service.bind(mut started, o.settings) {
+        return Refuse(why)
     }
     let link = stream(mut o, ready)
     let _ = steps(mut o, [Connect(connection)])
@@ -479,7 +479,7 @@ fn open(
             changed_ms: wall,
         ),
         reservation: take held,
-        until: std.clock.deadline_after_ms(now, RESERVE_MS),
+        until: std.clock.deadline_after_ms(now, o.settings.coordinator_reserve_ms),
     ))
     map.insert(
         mut o.attempts,
@@ -559,13 +559,19 @@ fn seen_run(mut o: Owner, worker_host: u64, run: u64, asked: u64) {
                 let mut placed = take placed
                 settle_grant(mut o, placed)
                 touch(o, mut placed)
-                let until = std.clock.deadline_after_ms(host.mono_ns(o.clock), ATTEMPT_MS)
+                let until = std.clock.deadline_after_ms(
+                    host.mono_ns(o.clock),
+                    o.settings.result_ttl_ms,
+                )
                 Lost(LostState(placed: take placed, until))
             },
             Unresolved(UnresolvedState(placed: take placed, reservation: _, checkout: _)) => {
                 let mut placed = take placed
                 touch(o, mut placed)
-                let until = std.clock.deadline_after_ms(host.mono_ns(o.clock), ATTEMPT_MS)
+                let until = std.clock.deadline_after_ms(
+                    host.mono_ns(o.clock),
+                    o.settings.result_ttl_ms,
+                )
                 Lost(LostState(placed: take placed, until))
             },
             Waiting(take q) => Waiting(take q),
@@ -616,7 +622,7 @@ fn confirmed(
                     placed: take placed,
                     reservation: take next,
                     checkout,
-                    until: std.clock.deadline_after_ms(now, SOURCE_MS),
+                    until: std.clock.deadline_after_ms(now, o.settings.coordinator_source_ms),
                 ))
             } else {
                 settle_grant(mut o, placed)
@@ -624,7 +630,7 @@ fn confirmed(
                 Finished(FinishedState(
                     placed: take placed,
                     reservation: take next,
-                    until: std.clock.deadline_after_ms(now, ATTEMPT_MS),
+                    until: std.clock.deadline_after_ms(now, o.settings.result_ttl_ms),
                 ))
             }
             (take stage, take event)
@@ -653,7 +659,11 @@ fn begin_relay(mut o: Owner, role: compute.session.Role, up: remote.link.Upload)
                 let mut a = take a
                 let worker = a.placed.worker
                 touch(o, mut a.placed)
-                a.until = std.clock.deadline_after_ms(host.mono_ns(o.clock), ATTEMPT_MS)
+                a
+                    .until = std.clock.deadline_after_ms(
+                    host.mono_ns(o.clock),
+                    o.settings.coordinator_attempt_ms,
+                )
                 (Running(take a), Some(Relay(worker, d: clone(d))))
             } else {
                 (Admitted(take a), None)
@@ -748,7 +758,7 @@ fn publish(mut o: Owner, id: String, take data: Bytes, verified: bool) -> comput
         settle_grant(mut o, placed)
     }
     touch(o, mut placed)
-    let until = std.clock.deadline_after_ms(host.mono_ns(o.clock), ATTEMPT_MS)
+    let until = std.clock.deadline_after_ms(host.mono_ns(o.clock), o.settings.result_ttl_ms)
     let next_stage = if let Terminal(_) = event {
         o.stats.completed += 1
         observe(mut o.lasted, placed.changed_ms - opened_ms)
@@ -835,7 +845,7 @@ fn close_attempt(mut o: Owner, id: String) {
     }
     settle_grant(mut o, placed)
     touch(o, mut placed)
-    let until = std.clock.deadline_after_ms(host.mono_ns(o.clock), ATTEMPT_MS)
+    let until = std.clock.deadline_after_ms(host.mono_ns(o.clock), o.settings.result_ttl_ms)
     let next_stage = Finished(FinishedState(
         placed: take placed,
         reservation: take reservation,
@@ -862,7 +872,7 @@ fn mark_unresolved(mut o: Owner, id: String) {
             let mut placed = take placed
             settle_grant(mut o, placed)
             touch(o, mut placed)
-            let until = std.clock.deadline_after_ms(host.mono_ns(o.clock), ATTEMPT_MS)
+            let until = std.clock.deadline_after_ms(host.mono_ns(o.clock), o.settings.result_ttl_ms)
             let next_stage = Finished(FinishedState(
                 placed: take placed,
                 reservation: take reservation,
@@ -923,7 +933,7 @@ fn mark_unresolved(mut o: Owner, id: String) {
     settle_grant(mut o, placed)
     touch(o, mut placed)
     let next_stage = if dead_run(o, placed.credit) {
-        let until = std.clock.deadline_after_ms(host.mono_ns(o.clock), ATTEMPT_MS)
+        let until = std.clock.deadline_after_ms(host.mono_ns(o.clock), o.settings.result_ttl_ms)
         Lost(LostState(placed: take placed, until))
     } else {
         Unresolved(UnresolvedState(placed: take placed, reservation: take reservation, checkout))
@@ -942,7 +952,11 @@ fn abandon(mut o: Owner, id: String) {
         ) => {
             settle_grant(mut o, placed)
             let mut q = take queued
-            q.until = std.clock.deadline_after_ms(host.mono_ns(o.clock), ATTEMPT_MS)
+            q
+                .until = std.clock.deadline_after_ms(
+                host.mono_ns(o.clock),
+                o.settings.coordinator_attempt_ms,
+            )
             Waiting(take q)
         },
         Waiting(take q) => Waiting(take q),
@@ -1055,7 +1069,7 @@ fn stop(
             settle_grant(mut o, r.placed)
             let next_stage = Decided(
                 Rejected(LateUnknownId),
-                std.clock.deadline_after_ms(host.mono_ns(o.clock), ATTEMPT_MS),
+                std.clock.deadline_after_ms(host.mono_ns(o.clock), o.settings.result_ttl_ms),
             )
             map.insert(
                 mut o.attempts,
@@ -1077,7 +1091,7 @@ fn stop(
             settle_grant(mut o, a.placed)
             let next_stage = Decided(
                 Rejected(LateUnknownId),
-                std.clock.deadline_after_ms(host.mono_ns(o.clock), ATTEMPT_MS),
+                std.clock.deadline_after_ms(host.mono_ns(o.clock), o.settings.result_ttl_ms),
             )
             map.insert(
                 mut o.attempts,
@@ -1171,7 +1185,7 @@ fn status(
             if cancel {
                 let next_stage = Decided(
                     Rejected(LateUnknownId),
-                    std.clock.deadline_after_ms(host.mono_ns(o.clock), ATTEMPT_MS),
+                    std.clock.deadline_after_ms(host.mono_ns(o.clock), o.settings.result_ttl_ms),
                 )
                 (take next_stage, (Rejected(LateUnknownId), ""))
             } else {
@@ -1288,7 +1302,10 @@ fn sweep(mut o: Owner) {
                 Finished(FinishedState(
                     placed: take placed,
                     reservation: take reservation,
-                    until: std.clock.deadline_after_ms(host.mono_ns(o.clock), ATTEMPT_MS),
+                    until: std.clock.deadline_after_ms(
+                        host.mono_ns(o.clock),
+                        o.settings.result_ttl_ms,
+                    ),
                 ))
             },
             Admitted(
@@ -1306,7 +1323,10 @@ fn sweep(mut o: Owner) {
                 Finished(FinishedState(
                     placed: take placed,
                     reservation: take reservation,
-                    until: std.clock.deadline_after_ms(host.mono_ns(o.clock), ATTEMPT_MS),
+                    until: std.clock.deadline_after_ms(
+                        host.mono_ns(o.clock),
+                        o.settings.result_ttl_ms,
+                    ),
                 ))
             },
             Running(
@@ -1318,7 +1338,10 @@ fn sweep(mut o: Owner) {
                 if dead_run(o, placed.credit) {
                     Lost(LostState(
                         placed: take placed,
-                        until: std.clock.deadline_after_ms(host.mono_ns(o.clock), ATTEMPT_MS),
+                        until: std.clock.deadline_after_ms(
+                            host.mono_ns(o.clock),
+                            o.settings.result_ttl_ms,
+                        ),
                     ))
                 } else {
                     Unresolved(UnresolvedState(
@@ -1334,26 +1357,31 @@ fn sweep(mut o: Owner) {
     }
 }
 
-fn owner(approval: remote.client.Approved, clock: Clock, previous: List[Attempt]) -> Owner {
+fn owner(
+    approval: remote.client.Approved,
+    clock: Clock,
+    previous: List[Attempt],
+    cfg: compute.settings.Settings,
+) -> Owner {
+    let mut state: compute.service.Desk = compute
+        .desk
+        .init(compute.desk.Config(
+        session: SESSION,
+        workers: cfg.workers,
+        metadata_bytes: 1048576,
+        initial_ns: [1000000000, 1000000000],
+        shares: [compute.desk.Share(principal: 1, weight: 1)],
+    ))
+    state.peak_decay_ns = cfg.peak_decay_ns
     Owner(
         epoch: 1,
         crossed_ms: (0, 0),
         ordinal: 0,
         issued: map.new(),
         approved: clone(approval),
+        settings: cfg,
         clock: clock,
-        desk: Desk(
-            state: Some(compute
-                .desk
-                .init(compute.desk.Config(
-                session: SESSION,
-                workers: WORKERS,
-                metadata_bytes: 1048576,
-                initial_ns: [1000000000, 1000000000],
-                shares: [compute.desk.Share(principal: 1, weight: 1)],
-            ))),
-            streams: map.new(),
-        ),
+        desk: Desk(state: Some(take state), streams: map.new()),
         attempts: map.new(),
         runs: map.new(),
         seq: 0,
@@ -1370,8 +1398,9 @@ fn own(
     take commands: Receiver[Cmd],
     take previous: List[Attempt],
     epoch: u64,
+    cfg: compute.settings.Settings,
 ) -> Result[(), String] waits {
-    let mut o = owner(approval, clock, previous)
+    let mut o = owner(approval, clock, previous, cfg)
     o.epoch = epoch
     while let Ok(take command) = channel.receive(commands) {
         sweep(mut o)
