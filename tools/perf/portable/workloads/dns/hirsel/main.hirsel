@@ -1,69 +1,88 @@
-fn answer(packet: Bytes, zone: std.dns.Name) -> Option[Bytes] {
-    let mut m = result.ok(dnswire.wire.decode(packet))?
-    if list.len(m.questions) != 1 || m.questions[0].class != 1 || m.flags & 0xf800 != 0 {
-        return None
+fn zone(take name: std.dns.Name) -> dnswire.wire.AnswerSets {
+    let mut sets: List[List[dnswire.wire.Record]] = [[]]
+    let data: List[
+        dnswire.wire.Rdata,
+    ] = [A(0xc0000201), Aaaa(0x20010db800000000, 1), Txt([b"benchmark"])]
+    for take item in take data {
+        let rr = dnswire.wire.Record(owner: clone(name), class: 1, ttl: 60, data: take item)
+        list.push(mut sets, [take rr])
     }
-    m.flags = dnswire.wire.QR | dnswire.wire.AA | (m.flags & dnswire.wire.RD)
-    list.clear(mut m.answers)
-    list.clear(mut m.authorities)
-    list.clear(mut m.additional)
-    if !std.dns.equal_names(m.questions[0].owner, zone) {
-        m.flags = m.flags | 3
-    } else {
-        let data: dnswire.wire.Rdata = match m.questions[0].kind {
-            1 => A(0xc0000201),
-            28 => Aaaa(0x20010db800000000, 1),
-            16 => Txt([b"benchmark"]),
-            _ => return result.ok(dnswire.wire.encode(m, true)),
-        }
-        let owner = std.dns.normalize_name(m.questions[0].owner)
-        list.push(
-            mut m.answers,
-            dnswire.wire.Record(owner: take owner, class: 1, ttl: 60, data: take data),
-        )
-    }
-    result.ok(dnswire.wire.encode(m, true))
+    result.unwrap(dnswire.wire.prepare(take name, take sets))
 }
 
-fn stream(take s: Socket, zone: std.dns.Name) waits {
+fn answer(q: dnswire.wire.Request) -> Option[dnswire.wire.Response] noalloc {
+    if q.flags & 0xf800 != 0 || q.class != 1 {
+        return None
+    }
+    let reply = dnswire.wire.QR | dnswire.wire.AA | (q.flags & dnswire.wire.RD)
+    if !q.name_matches {
+        return Some(dnswire.wire.Response(flags: reply | 3, index: 0))
+    }
+    let index: u64 = match q.kind {
+        1 => 1,
+        28 => 2,
+        16 => 3,
+        _ => 0
+    }
+    Some(dnswire.wire.Response(flags: reply, index))
+}
+
+fn stream(take s: Socket, z: dnswire.wire.AnswerSets) waits {
     let (take reader, take writer) = net.split(take s)
     let mut r = take reader
     let mut w = take writer
+    let mut input: Bytes = list.with_capacity(std.dns.MAX_MESSAGE + 2)
+    let mut reply: Bytes = list.with_capacity(512)
+    let mut decode = dnswire.wire.reader()
+    let mut encode = dnswire.wire.writer()
     loop {
-        let mut prefix: Bytes = []
-        let Ok(true) = std.net.read_exact(mut r, mut prefix, 2, Never) else {
+        let room = std.dns.MAX_MESSAGE + 2 - list.len(input)
+        let Ok(n) = host.recv_bounded(mut r, mut input, room, Never) else {
             return
         }
-        let size: u64 = int.widen(prefix[0]) * 256 + int.widen(prefix[1])
-        let mut packet: Bytes = list.with_capacity(size)
-        let Ok(true) = std.net.read_exact(mut r, mut packet, size, Never) else {
+        if n == 0 {
             return
         }
-        let Some(take reply) = answer(packet, zone) else {
-            return
+        let mut at = 0u64
+        while list.len(input) - at >= 2 {
+            let start = at + 2
+            let end = start + int.widen(list.word_be::[u16](input, at))
+            if end > list.len(input) {
+                break
+            }
+            let packet = list.slice(input, start, end)
+            list.clear(mut reply)
+            list.put_word_be(mut reply, 0u16)
+            if !dnswire.wire.respond(mut decode, mut encode, packet, mut reply, z, answer) {
+                return
+            }
+            let size: u16 = int.narrow(list.len(reply) - 2)
+            list.set_word_be(mut reply, 0, size)
+            let Ok(()) = std.net.send_all(mut w, reply, b"", Never) else {
+                return
+            }
+            at = end
         }
-        prefix[0] = int.truncate(list.len(reply) >> 8)
-        prefix[1] = int.truncate(list.len(reply))
-        let Ok(()) = std.net.send_all(mut w, prefix, reply, Never) else {
-            return
-        }
+        std.list.drop_prefix(mut input, at)
     }
 }
 
 fn tcp(take l: Listener) waits {
-    let zone = result.unwrap(std.dns.presentation_name("bench.test"))
+    let z = zone(result.unwrap(std.dns.presentation_name("bench.test")))
     let mut listener = take l
     loop {
         let Ok((take socket, _)) = host.accept(mut listener, Never) else {
             return
         }
-        stream(take socket, zone)
+        stream(take socket, z)
     }
 }
 
 fn udp(take s: UdpSocket) waits {
     let mut socket = take s
-    let zone = result.unwrap(std.dns.presentation_name("bench.test"))
+    let z = zone(result.unwrap(std.dns.presentation_name("bench.test")))
+    let mut decode = dnswire.wire.reader()
+    let mut encode = dnswire.wire.writer()
     let mut input: Bytes = list.with_capacity(98304)
     let mut packets: List[UdpPacket] = list.with_capacity(64)
     let mut output: Bytes = list.with_capacity(98304)
@@ -81,12 +100,19 @@ fn udp(take s: UdpSocket) waits {
             if truncated {
                 continue
             }
-            if let Some(take reply) = answer(list.slice(input, at, at + len), zone) {
+            let base = list.len(output)
+            if dnswire.wire.respond(
+                mut decode,
+                mut encode,
+                list.slice(input, at, at + len),
+                mut output,
+                z,
+                answer,
+            ) {
                 list.push(
                     mut send,
-                    UdpTx(to: peer, at: list.len(output), len: list.len(reply), ecn: 0, dscp: 0),
+                    UdpTx(to: peer, at: base, len: list.len(output) - base, ecn: 0, dscp: 0),
                 )
-                list.append(mut output, reply)
             }
         }
         let mut done = 0u64
