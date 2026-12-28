@@ -194,14 +194,15 @@ the caller's value and is absent when the caller gives none. Keys are non-empty
 and hold no `=` or NUL. `argv0`, literal arguments and fixed values hold no NUL.
 Every profile has at least one cwd label.
 
-Confined profiles were retired. A policy in which any profile has a `confine` field is refused,
-even when the field is `None` or the profile is not selected. The refusal says so. Nothing
-starts such a profile as an ordinary one. On Linux, name `hirsel-confine` as the profile's image
+No grant enforces the limits of a `confine` field. A selected profile that sets them is refused
+by its name, and nothing starts it as an ordinary one. `confine: None` means the same as no field.
+To limit a program on Linux, name `hirsel-confine` as the profile's image
 instead ([how to operate it](../../runtime/hirsel-confine/README.md#operating-it)).
 
-The launcher reads the profile file before the run starts. A missing file, a malformed path,
+The launcher reads the profile file before the run starts. It reads only the selected profiles, so
+a fault in another profile never stops the run. A missing file, a malformed path,
 a non-absolute path in a profile that is not installed, a value with a NUL, a malformed
-profile, an unknown name, an installation that the checks below refuse, or an image that
+selected profile, an unknown name, an installation that the checks below refuse, or an image that
 EXEC-4 refuses makes the run not start ([CAP-4](capabilities.md#cap-4-entry-grants)), and
 its one line names the profile and the cause. A profile can also name an interpreter as its
 image and a script path as a literal argument. EXEC-4 then checks only the interpreter.
