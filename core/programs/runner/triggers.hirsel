@@ -38,6 +38,7 @@ pub type Terminal: codec + send =
     | Cancelled
     | Cap
     | ReplyMax(u64, u64)
+    | ArgumentLimit(Bytes, u64, u64)
 
 pub type Error: send =
     Store(store.Error)
@@ -62,7 +63,8 @@ type Origin: codec + key + send {
 pub type EntryDef: codec + key + shareable + send {
     path: Bytes,
     schema: Bytes,
-    granted: bool
+    granted: bool,
+    argument_max: u64
 }
 
 type CatalogEntry: codec + key + send = Origins(List[Origin]) | Def(EntryDef) | Stamp(Bytes)
@@ -112,7 +114,8 @@ type EntryRef: shareable + send {
 pub opaque type Destination: codec + send {
     path: Bytes,
     schema: Bytes,
-    granted: bool
+    granted: bool,
+    argument_max: u64
 }
 
 pub opaque type Entries: shareable + send {
@@ -267,11 +270,33 @@ fn entry[F, A: codec](
     std.codec.schema(codec, mut schema)?
     Ok(Entry(
         ref: EntryRef(
-            meta: EntryDef(path: path(f), schema: take schema, granted: carries_grants),
+            meta: EntryDef(
+                path: path(f),
+                schema: take schema,
+                granted: carries_grants,
+                argument_max: runner.DEFAULT_GRANTED_ARGUMENT_MAX,
+            ),
             host: None,
         ),
         codec: codec,
     ))
+}
+
+fn validate_argument_maximum(maximum: u64) -> Result[(), std.codec.EncodeError] {
+    if maximum == 0u64 {
+        return Error(std.codec.CountOverflow(maximum))
+    }
+    Ok(())
+}
+
+pub fn with_argument_max[A: codec](
+    maximum: u64,
+    make: scoped fn() -> Result[Entry[A], std.codec.EncodeError],
+) -> Result[Entry[A], std.codec.EncodeError] {
+    validate_argument_maximum(maximum)?
+    let mut target = make()?
+    target.ref.meta.argument_max = maximum
+    Ok(take target)
 }
 
 pub fn transact[H, A: codec, R, E](
@@ -299,6 +324,20 @@ pub fn granted[G, A: codec, R](
     ],
 ) -> Result[Entry[A], std.codec.EncodeError] {
     entry(f, true)
+}
+
+pub fn granted_with_argument_max[G, A: codec, R](
+    f: StaticFn[
+        fn(G, store.Reader, store.Snapshot, store.Caller, take A) -> Result[R, Capacity] waits,
+    ],
+    maximum: u64,
+) -> Result[Entry[A], std.codec.EncodeError] {
+    with_argument_max(
+        maximum,
+        scoped fn() {
+            granted(f)
+        },
+    )
 }
 
 pub fn place_entry[G, A: codec, R: codec](
@@ -332,6 +371,27 @@ pub fn granted_attempt[G, A: codec, R](
     ],
 ) -> Result[Entry[A], std.codec.EncodeError] {
     entry(f, true)
+}
+
+pub fn granted_attempt_with_argument_max[G, A: codec, R](
+    f: StaticFn[
+        fn(
+            G,
+            store.Reader,
+            store.Snapshot,
+            runner.TriggerContext,
+            store.Caller,
+            take A,
+        ) -> Result[R, Capacity] waits,
+    ],
+    maximum: u64,
+) -> Result[Entry[A], std.codec.EncodeError] {
+    with_argument_max(
+        maximum,
+        scoped fn() {
+            granted_attempt(f)
+        },
+    )
 }
 
 pub fn empty_entries() -> Entries {
@@ -387,6 +447,7 @@ pub fn same_granted_entries(a: Entries, b: Entries) -> bool {
             || !right.meta.granted
             || option.is_some(left.host)
             || option.is_some(right.host)
+            || left.meta.argument_max != right.meta.argument_max
             || left.meta.path != right.meta.path
             || left.meta.schema != right.meta.schema {
             return false
@@ -503,6 +564,7 @@ pub fn destination[A](target: Entry[A]) -> Destination {
         path: clone(target.ref.meta.path),
         schema: clone(target.ref.meta.schema),
         granted: target.ref.meta.granted,
+        argument_max: target.ref.meta.argument_max,
     )
 }
 
@@ -514,6 +576,7 @@ pub fn intern_destination[A](mut tx: store.Tx, t: Tables, target: Entry[A]) -> R
             path: copy_bytes(target.ref.meta.path)?,
             schema: copy_bytes(target.ref.meta.schema)?,
             granted: target.ref.meta.granted,
+            argument_max: target.ref.meta.argument_max,
         ),
     )
 }
@@ -525,7 +588,12 @@ pub fn saved_entry[A: codec](saved: Destination) -> Result[Entry[A], Error] {
     let _ = std.codec.resolve(codec, saved.schema) ?=> |_| MissingEntry
     Ok(Entry(
         ref: EntryRef(
-            meta: EntryDef(path: clone(saved.path), schema: take schema, granted: saved.granted),
+            meta: EntryDef(
+                path: clone(saved.path),
+                schema: take schema,
+                granted: saved.granted,
+                argument_max: saved.argument_max,
+            ),
             host: None,
         ),
         codec: codec,
@@ -540,14 +608,24 @@ pub fn saved_entry_by_def[A: codec](
     let Some(take def) = stored(resolve_def_tx(tx, t, def_id))? else {
         return Error(MissingEntry)
     }
-    let EntryDef(path: take def_path, schema: def_schema, granted: def_granted) = take def
+    let EntryDef(
+        path: take def_path,
+        schema: def_schema,
+        granted: def_granted,
+        argument_max,
+    ) = take def
     let codec: std.codec.Codec[A] = std.codec.of()
     let mut schema: Bytes = list.new()
     std.codec.schema(codec, mut schema) ?=> |_| Store(Limit(Value))
     let _ = std.codec.resolve(codec, def_schema) ?=> |_| MissingEntry
     Ok(Entry(
         ref: EntryRef(
-            meta: EntryDef(path: take def_path, schema: take schema, granted: def_granted),
+            meta: EntryDef(
+                path: take def_path,
+                schema: take schema,
+                granted: def_granted,
+                argument_max: argument_max,
+            ),
             host: None,
         ),
         codec: codec,
@@ -573,7 +651,12 @@ pub fn resolve_key(
 }
 
 pub fn pending_destination(p: Pending) -> Destination {
-    Destination(path: clone(p.def.path), schema: clone(p.def.schema), granted: p.def.granted)
+    Destination(
+        path: clone(p.def.path),
+        schema: clone(p.def.schema),
+        granted: p.def.granted,
+        argument_max: p.def.argument_max,
+    )
 }
 
 fn scan_max_index[V](
@@ -688,6 +771,11 @@ fn write_at[A](
     }
     let mut encoded: Bytes = list.new()
     std.codec.encode(target.codec, mut encoded, arg) ?=> |_| Store(Limit(Value))
+    if target.ref.meta.granted && list.len(encoded) > target.ref.meta.argument_max {
+        return Error(Store(ValidationFailed(
+            "granted entry \(string.lossy_utf8(clone(target.ref.meta.path))) argument is \(list.len(encoded)) B, over \(target.ref.meta.argument_max) B; raise runner.with_granted_argument_max",
+        )))
+    }
     let def_id = intern_def_tx(
         mut tx,
         t,
@@ -695,6 +783,7 @@ fn write_at[A](
             path: copy_bytes(target.ref.meta.path)?,
             schema: copy_bytes(target.ref.meta.schema)?,
             granted: target.ref.meta.granted,
+            argument_max: target.ref.meta.argument_max,
         ),
     )?
     let row = StoredSubRow(
@@ -1442,6 +1531,18 @@ pub fn finish_launch_refused(
 ) -> Result[(), Error] {
     let (key, row) = read_with_key(mut tx, t, a.id)?
     finish_row(mut tx, t, key, row, a, OutOfBytes(requested, available), true)
+}
+
+pub fn finish_launch_argument_limit(
+    mut tx: store.Tx,
+    t: Tables,
+    a: Attempt,
+    take path: Bytes,
+    size: u64,
+    maximum: u64,
+) -> Result[(), Error] {
+    let (key, row) = read_with_key(mut tx, t, a.id)?
+    finish_row(mut tx, t, key, row, a, ArgumentLimit(take path, size, maximum), true)
 }
 
 pub fn finish_if_open(

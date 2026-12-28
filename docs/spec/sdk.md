@@ -232,6 +232,16 @@ length plus 32. `OutOfBytes` means the body ran out of its own memory, not this 
 Register only the calls that need it under the raised bound: a view registered there takes
 the bound into every session that subscribes to it.
 
+A granted entry's encoded argument defaults to 4,096 B. A Place can raise that limit for a
+registration with `runner.granted_with_argument_max(mut r, body, maximum, allowance, steps)`
+or `runner.granted_attempt_with_argument_max(mut r, body, maximum, allowance, steps)`.
+The matching trigger references are `triggers.granted_with_argument_max` and
+`triggers.granted_attempt_with_argument_max`. The Place reserves the declared maximum and
+the longest Caller subject in its granted-operation plan. An author transaction whose
+encoded argument exceeds the saved limit is refused before commit with the size, limit and
+`runner.with_granted_argument_max` setting. A saved trigger that later exceeds its limit
+settles with `ArgumentLimit`, a durable terminal result naming the entry and both sizes.
+
 Calls made during connection or reconnect backoff enter the ordinary pending
 queue in submission order. They can dispatch after the session is ready.
 The pending budget refuses excess calls with `ClientError('CallQueueFull')`.

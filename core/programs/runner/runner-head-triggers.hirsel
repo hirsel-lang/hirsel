@@ -1010,28 +1010,35 @@ fn trigger_operation_room[G: send, H: shareable + inert + send](
     }
 }
 
-type TriggerFit = TriggerFits(u64) | TriggerBusy | TriggerImpossible(Room)
+type TriggerImpossibleReason: send = Room(Room) | ArgumentLimit(Bytes, u64, u64)
+
+type TriggerFit = TriggerFits(u64) | TriggerBusy | TriggerImpossible(TriggerImpossibleReason)
+
+type TriggerNeed = Need(u64) | ArgumentTooLarge(Bytes, u64, u64)
 
 fn trigger_launch_need[G: send, H: shareable + inert + send](
     r: Registry[G, H],
     drive: Box[TriggerDrive[G]],
     p: triggers.Pending,
     key: Bytes,
-) -> Option[u64] {
+) -> Option[TriggerNeed] {
     let Some(Granted(launch)) = registered_adapter(r, key) else {
         return None
     }
-    let GrantedLaunch(allowance, ..) = launch()
-    let copy_bytes = match granted_trigger_copy_bytes(
-        list.len(triggers.argument(p)),
-        list.len(drive.author.subject),
-    ) {
+    let launch = launch()
+    let allowance = launch.allowance
+    let argument_max = launch.argument_max
+    let arg_len = list.len(triggers.argument(p))
+    if arg_len > argument_max {
+        return Some(ArgumentTooLarge(clone(launch.path), arg_len, argument_max))
+    }
+    let copy_bytes = match granted_trigger_copy_bytes(arg_len, list.len(drive.author.subject)) {
         Ok(n) => n,
-        Error(_) => return Some(int.U64_MAX),
+        Error(_) => return Some(Need(int.U64_MAX)),
     }
     match granted_trigger_op_bytes(allowance, copy_bytes) {
-        Ok(n) => Some(n),
-        Error(_) => Some(int.U64_MAX),
+        Ok(n) => Some(Need(n)),
+        Error(_) => Some(Need(int.U64_MAX)),
     }
 }
 
@@ -1041,12 +1048,18 @@ fn classify_granted_trigger[G: send, H: shareable + inert + send](
     p: triggers.Pending,
     key: Bytes,
 ) -> Option[TriggerFit] {
-    let Some(needed) = trigger_launch_need(r, drive, p, key) else {
+    let Some(need) = trigger_launch_need(r, drive, p, key) else {
         return None
+    }
+    let needed = match need {
+        Need(n) => n,
+        ArgumentTooLarge(path, size, maximum) => {
+            return Some(TriggerImpossible(ArgumentLimit(clone(path), size, maximum)))
+        },
     }
     let (available, usable) = trigger_operation_room(r, drive)
     if needed > usable {
-        return Some(TriggerImpossible(Room(requested: needed, available: usable)))
+        return Some(TriggerImpossible(Room(runner.Room(requested: needed, available: usable))))
     }
     if needed > available {
         return Some(TriggerBusy)
@@ -1067,7 +1080,7 @@ fn launch_trigger[G: send, H: shareable + inert + send](
     let Some(Granted(launch)) = registered_adapter(r, key) else {
         return Error(NoEntry)
     }
-    let GrantedLaunch(allowance, go: take go) = launch()
+    let GrantedLaunch(allowance: allowance, argument_max: _, path: _, go: take go) = launch()
     let watcher_charge = match granted_watcher_bytes(allowance) {
         Ok(n) => n,
         Error(_) => int.U64_MAX,
@@ -1162,6 +1175,37 @@ fn finish_trigger[G: send, H: shareable + inert + send](
     }
 }
 
+fn finish_trigger_argument_limit[G: send, H: shareable + inert + send](
+    mut hd: Head[G, H],
+    drive: Box[TriggerDrive[G]],
+    a: triggers.Attempt,
+    take path: Bytes,
+    size: u64,
+    maximum: u64,
+) -> Result[(), store.Error] waits {
+    let settled = store.run(
+        mut hd.db,
+        None,
+        (store.copy_env(a), store.copy_env(drive.tables), take path, size, maximum),
+        fn(mut tx, call_env) -> Result[(), triggers.Error] {
+            triggers.finish_launch_argument_limit(
+                mut tx,
+                call_env.1,
+                call_env.0,
+                clone(call_env.2),
+                call_env.3,
+                call_env.4,
+            )
+        },
+    )
+    if let Ok(Aborted(store.Undone(value: StaleAttempt, ..))) = view settled {
+        Ok(())
+    } else {
+        let committed = trigger_commit(take settled)?
+        publish_trigger(mut hd, committed.ticket)
+    }
+}
+
 // A commit can start a background checkpoint between admission and launch.
 // Join outstanding maintenance only when its reservation competes with an
 // otherwise funded watcher. Never borrow the settlement reserve.
@@ -1242,7 +1286,7 @@ fn advance_trigger[G: send, H: shareable + inert + send](
         && triggers.is_granted(p)
         && !triggers.is_alarm(p) {
         if let Some(wanted) = trigger_entry_key(hd.r, p, drive.entries)? {
-            if let Some(needed) = trigger_launch_need(hd.r, drive, p, wanted) {
+            if let Some(Need(needed)) = trigger_launch_need(hd.r, drive, p, wanted) {
                 recover_trigger_room(mut hd, drive, needed)?
             }
             if let Some(TriggerBusy) = classify_granted_trigger(hd.r, drive, p, wanted) {
@@ -1423,8 +1467,13 @@ fn start_granted[G: send, H: shareable + inert + send](
             Ok(GrantedHeld)
         },
         Body(a) => {
-            if let Some(TriggerImpossible(room)) = fit {
-                finish_trigger(mut hd, drive, a, Refused(Budget(room)))?
+            if let Some(TriggerImpossible(reason)) = fit {
+                match reason {
+                    Room(room) => finish_trigger(mut hd, drive, a, Refused(Budget(room)))?,
+                    ArgumentLimit(path, size, maximum) => {
+                        finish_trigger_argument_limit(mut hd, drive, a, clone(path), size, maximum)?
+                    },
+                }
                 end_fire(take fire, Refused, 0)
                 return Ok(GrantedSettled)
             }
