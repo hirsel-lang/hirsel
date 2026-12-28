@@ -2040,73 +2040,340 @@ fn fb_push_span_shapes(mut out: Bytes) {
     fb_push_span(mut out)
 }
 
-// ---------------------------------------------------------------------------
-// Soundness Fix 2b break test:
-// `op 59` (`Swap`) swapping a partial-loan view into an `out` param (`held == 1`)
-// with an incompatible `Anchor.path` must be refused in BOTH operand orders.
-// ---------------------------------------------------------------------------
-// mode: 0 = positive control (b0 -> out, anchor [0]), 1 = swap(out, s0) with b1 (REFUSED), 2 = swap(s0, out) with b1 (REFUSED)
-fn fb_fix2b_swap_out_anchor_body(mode: u8) -> Bytes {
-    let mut out: Bytes = []
-    cp_push_header(mut out)
-    fb_push_span_shapes(mut out)
+// A signature that says an out parameter keeps a view of `source.a` lets the body leave a view of
+// `source.a` there and none of `source.b`, whichever instruction leaves it and however the body
+// gets to the place.
+type KeepOp: key =
+    KeepStore
+    | KeepCopy
+    | KeepMove
+    | KeepClosure
+    | KeepCarrier
+    | KeepPush
+    | KeepPop
+    | KeepSwapTo
+    | KeepSwapFrom
+    | KeepCall
 
-    // Sig g0(partial ThreeBuf(t0) reads:[[0],[1]] writes:[[2]], mut Span(t2)) -> (), anchor(held=1, target=1, src=0, param=0, path=[0])
-    list.push(mut out, 1u8)
-    list.push(mut out, 2u8)
-    fb_push_partial_param(mut out, 0, [[0u32], [1u32]], [[2u32]])
-    fb_push_place_param(mut out, 2, 0) // out param 1: mut Span
-    list.append(mut out, b"\x00\x00\x01") // 0 results, no dest, 1 anchor
-    fb_push_anchor(mut out, 1, 1, 0, 0, [0u32])
-    list.push(mut out, 0u8)
+// The out parameter itself, what a box or a list in it owns, a list element by its loaded
+// address, the parameter by an address that was kept in a local, a local that is written by such an
+// address and then moved out, and a new box that is filled and then stored in it.
+type KeepWay: key =
+    KeepStraight
+    | KeepBoxed
+    | KeepElement
+    | KeepLoaded
+    | KeepSaved
+    | KeepMoved
+    | KeepFresh
 
-    // Pointees (2): p0=Place(ThreeBuf=t0), p1=Place(Span=t2)
-    list.push(mut out, 2u8)
-    list.append(mut out, b"\x00\x01\x00")
-    list.append(mut out, b"\x00\x01\x02")
-    list.push(mut out, 0u8)
-    list.push(mut out, 1u8)
-    cp_push_instance(mut out, "app@1/m/swap_out")
+fn keep_saved(mut b: LwBody, v: u8, t: u8) -> LwPlace {
+    let point = lw_view(mut b, t)
+    let s = lw_count(b.slots)
+    list.push(mut b.slots, [0, 1, point])
+    lw_inst(mut b, [0x0e, s])
+    let slot = LwPlace(base: [0, s], steps: [], at: [0, 1, point])
+    lw_store(mut b, slot, v)
+    lw_behind(lw_load(mut b, slot), [1, t])
+}
 
-    list.push(mut out, 1u8)
-    list.append(mut out, b"\x00\x00\x00\x01")
-    list.push(mut out, 1u8)
-    list.append(mut out, b"\x02\x00\x01") // v0=p0, v1=p1
-    list.push(mut out, 8u8)
-    list.append(mut out, b"\x0e\x00") // Begin s0 (Span)
-    list.append(mut out, b"\x0b\x00\x00") // a0 = s0 (Span)
-    list.append(mut out, b"\x0b\x01\x00") // a1 = v1 (out Span)
-    list.append(mut out, b"\x0b\x02\x00") // a2 = v0.[0 or 1] (Buf)
-    list.append(mut out, b"\x00\x02") // Const v2 = 0u64
-    cp_push_u64(mut out, 0u64)
-    list.append(mut out, b"\x37\x00\x02\x02\x02\x02") // MakeCarrier Slice a0, a2, v2, v2
-    if mode == 2 {
-        list.append(mut out, b"\x3b\x00\x01") // Swap a0 (s0), a1 (out)
+fn keep_under(mut b: LwBody, items: LwPlace, word: Bytes) {
+    let n = lw_load(mut b, lw_in(items, [clone(word)], lw_word_at()))
+    let i = if word == b"\x06\x02" {
+        lw_load(mut b, lw_in(items, [b"\x06\x01"], lw_word_at()))
     } else {
-        list.append(mut out, b"\x3b\x01\x00") // Swap a1 (out), a0 (s0)
+        lw_number(mut b, 0)
     }
-    list.append(mut out, b"\x0f\x00") // End s0
-    list.append(mut out, b"\x03\x00")
-    list.push(mut out, 0u8)
-    list.append(mut out, b"\x03\x01\x00\x01\x01\x00\x09")
-    list.append(mut out, b"\x01\x01\x02") // s0 = Span
-    list.push(mut out, 3u8)
-    list.append(mut out, b"\x00\x00\x00\x01\x02") // a0 = s0: Span
-    fb_push_val_fields_addr(mut out, 1, [], b"\x01\x02") // a1 = v1: Span
-    if mode == 0 {
-        fb_push_val_fields_addr(mut out, 0, [0u32], b"\x01\x01") // b0 (allowed)
+    lw_under(mut b, i, n)
+}
+
+fn keep_recipe(op: KeepOp, way: KeepWay, field: u8) -> Bytes {
+    let mut b = LwBody(
+        types: [],
+        points: [],
+        sigs: [[]],
+        functions: [],
+        values: [],
+        slots: [],
+        addrs: [],
+        calls: [],
+        edges: [],
+        blocks: [LwBlock(params: b"\x00\x01", insts: [], term: [])],
+    )
+    // A scoped closure's environment is a scoped record.
+    let repr = if op == KeepClosure {
+        4u8
     } else {
-        fb_push_val_fields_addr(mut out, 0, [1u32], b"\x01\x01") // b1 (disallowed)
+        0u8
     }
-    list.append(mut out, b"\x00\x00")
-    take out
+    let buf = lw_type(
+        mut b,
+        "app@1/m/Buf",
+        repr,
+        [("data", b"\x07\x00\x06\x08\x00\x00\x00\x00\x00\x00\x00")],
+    )
+    let row = if op == KeepCarrier || op == KeepClosure {
+        buf
+    } else if op == KeepPop {
+        // A pop gives up what it takes, so that is more than a view.
+        let point = lw_view(mut b, buf)
+        lw_type(mut b, "app@1/m/Row", 4, [("k", lw_viewed(point)), ("n", lw_word())])
+    } else {
+        lw_holder(mut b, buf)
+    }
+    let rows = if op == KeepPush || op == KeepPop {
+        lw_type(mut b, "app@1/m/Rows", 0, [("items", [3, 1, row])])
+    } else {
+        row
+    }
+    let kept = match op {
+        KeepPush => rows,
+        KeepCarrier => lw_type(mut b, "app@1/m/Span", 4, [("data", b"\x0b\x03\x00\x06")]),
+        KeepClosure => {
+            let token = lw_row(mut b.points, b"\x0a\x07")
+            let called = lw_row(mut b.sigs, [1, 3, token, 1, 0, 0, 0, 0])
+            lw_type(mut b, "app@1/m/Runner", 4, [("run", [0x0a, called])])
+        },
+        KeepStore | KeepCopy | KeepMove | KeepPop | KeepSwapTo | KeepSwapFrom | KeepCall => row,
+    }
+    let out = match way {
+        KeepStraight | KeepSaved | KeepMoved => kept,
+        KeepBoxed | KeepFresh => lw_type(mut b, "app@1/m/Boxed", 0, [("item", [2, kept])]),
+        KeepElement | KeepLoaded => lw_type(mut b, "app@1/m/Items", 0, [("items", [3, 1, kept])]),
+    }
+    let (from, loan) = if op == KeepPop {
+        (rows, 0u8)
+    } else {
+        (buf, 1u8)
+    }
+    let source = lw_type(mut b, "app@1/m/Source", repr, [("a", [1, from]), ("b", [1, from])])
+    b.sigs[
+        0
+    ] = [
+        2,
+        1,
+        1,
+        source,
+        loan,
+        1,
+        1,
+        out,
+        0,
+        0,
+        0,
+        1,
+        1,
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ]
+    for t in [source, out] {
+        let point = lw_view(mut b, t)
+        list.push(mut b.values, [1, point])
+    }
+    let given = lw_in(lw_behind(0, [1, source]), [lw_field(field)], [1, from])
+    let kept_at: Bytes = [1, kept]
+    let there = lw_behind(1, [1, out])
+    let mut local: Option[LwPlace] = None
+    let mut fresh: Option[u8] = None
+    let to = match way {
+        KeepStraight => clone(there),
+        KeepBoxed => lw_in(there, [lw_field(0), lw_deref()], kept_at),
+        KeepElement => {
+            keep_under(mut b, there, b"\x06\x01")
+            let i = lw_number(mut b, 0)
+            lw_in(there, [lw_deref(), [3, i]], kept_at)
+        },
+        KeepLoaded => {
+            keep_under(mut b, there, b"\x06\x01")
+            let i = lw_number(mut b, 0)
+            let v = lw_lend(mut b, lw_in(there, [lw_deref(), [3, i]], kept_at))
+            lw_behind(v, kept_at)
+        },
+        KeepSaved => keep_saved(mut b, 1, out),
+        KeepMoved => {
+            let slot = lw_slot(mut b, kept)
+            let v = lw_lend(mut b, slot)
+            local = Some(slot)
+            keep_saved(mut b, v, kept)
+        },
+        KeepFresh => {
+            let size = if op == KeepPop || op == KeepClosure {
+                16u64
+            } else {
+                8u64
+            }
+            let one = lw_number(mut b, 1)
+            let width = lw_number(mut b, size)
+            let block = lw_row(mut b.points, [1, 2, kept])
+            let v = lw_value(mut b, [1, block])
+            let class = lw_value(mut b, lw_word())
+            lw_inst(
+                mut b,
+                [0x13, v, class, 0, 0, 2, kept, 0, one, 0, 0, width, 8, 0, 0, 0, 0, 0, 0, 0],
+            )
+            fresh = Some(v)
+            lw_behind(v, kept_at)
+        },
+    }
+    if op == KeepPop {
+        keep_under(mut b, given, b"\x06\x01")
+        let items = lw_address(mut b, given)
+        let a = lw_address(mut b, to)
+        let slot = lw_slot(mut b, row)
+        let c = lw_address(mut b, slot)
+        lw_inst(mut b, [0x39, items, c])
+        lw_inst(mut b, [0x2c, a, c, 0])
+    } else if op == KeepCarrier {
+        let a = lw_address(mut b, to)
+        let c = lw_address(mut b, given)
+        let n = lw_number(mut b, 0)
+        lw_inst(mut b, [0x37, a, 2, c, n, n])
+    } else {
+        let v = lw_lend(mut b, given)
+        let point = lw_view(mut b, buf)
+        let word: Bytes = [0, 1, point]
+        if op == KeepStore {
+            lw_store(mut b, lw_in(to, [lw_field(0)], word), v)
+        } else if op == KeepClosure || op == KeepCall {
+            let (shape, by) = if op == KeepCall {
+                (LwRecord, LwCalled)
+            } else {
+                (LwCallable, LwStored)
+            }
+            let c = LwCase(
+                steps: [],
+                shape: shape,
+                root: LwCaptured,
+                form: LwWhole,
+                way: by,
+                kept: false,
+                passed: false,
+                looks: false,
+                mut_out: false,
+                env_owned: false,
+                env_box: false,
+                mut_env: false,
+            )
+            lw_put(mut b, c, to, buf, v)
+        } else {
+            let slot = lw_slot(mut b, row)
+            lw_store(mut b, lw_in(slot, [lw_field(0)], word), v)
+            if op == KeepPush {
+                let a = lw_address(mut b, to)
+                keep_under(mut b, LwPlace(base: [2, a], steps: [], at: [1, kept]), b"\x06\x02")
+                let c = lw_address(mut b, slot)
+                lw_inst(mut b, [0x38, a, c])
+                return keep_finish(mut b, there, local)
+            }
+            if op == KeepCopy {
+                lw_copy(mut b, to, slot, 2)
+            } else {
+                let a = lw_address(mut b, to)
+                let c = lw_address(mut b, slot)
+                lw_inst(
+                    mut b,
+                    match op {
+                        KeepSwapTo => [0x3b, a, c],
+                        KeepSwapFrom => [0x3b, c, a],
+                        KeepMove
+                            | KeepStore
+                            | KeepCopy
+                            | KeepClosure
+                            | KeepCarrier
+                            | KeepPop
+                            | KeepPush
+                            | KeepCall => [0x2c, a, c, 0],
+                    },
+                )
+            }
+        }
+    }
+    if let Some(v) = fresh {
+        let block = b.values[int.widen(v)]
+        lw_store(mut b, lw_in(there, [lw_field(0)], [0, 1, block[1]]), v)
+    }
+    keep_finish(mut b, there, local)
+}
+
+fn keep_finish(mut b: LwBody, there: LwPlace, local: Option[LwPlace]) -> Bytes {
+    if let Some(slot) = local {
+        let a = lw_address(mut b, there)
+        let c = lw_address(mut b, slot)
+        lw_inst(mut b, [0x2c, a, c, 0])
+    }
+    lw_finish(mut b)
 }
 
 @test
-fn fb_soundness_fix2b_swap_into_out_param_anchor() -> Result[(), String] {
-    fb_assert_accepts(fb_fix2b_swap_out_anchor_body(0))?
-    fb_assert_invalid(fb_fix2b_swap_out_anchor_body(1), "outside declared anchor path")?
-    fb_assert_invalid(fb_fix2b_swap_out_anchor_body(2), "outside declared anchor path")
+fn fb_out_param_keeps_only_what_its_anchor_names() -> Result[(), String] {
+    let ops: List[
+        KeepOp,
+    ] = [
+        KeepStore,
+        KeepCopy,
+        KeepMove,
+        KeepClosure,
+        KeepCarrier,
+        KeepPush,
+        KeepPop,
+        KeepSwapTo,
+        KeepSwapFrom,
+        KeepCall,
+    ]
+    let ways: List[
+        KeepWay,
+    ] = [KeepStraight, KeepBoxed, KeepElement, KeepLoaded, KeepSaved, KeepMoved, KeepFresh]
+    let mut wrong = ""
+    for i in 0u64 .. list.len(ops) {
+        for j in 0u64 .. list.len(ways) {
+            // A new box has nothing in it to change yet.
+            if ways[j] == KeepFresh
+                && (
+                    ops[i] == KeepPush
+                        || ops[i] == KeepSwapTo
+                        || ops[i] == KeepSwapFrom
+                        || ops[i] == KeepCall
+                ) {
+                continue
+            }
+            // Only a place the body can name whole may be given a header that borrows.
+            if ops[i] == KeepCarrier
+                && (
+                    ways[j] == KeepBoxed
+                        || ways[j] == KeepElement
+                        || ways[j] == KeepLoaded
+                        || ways[j] == KeepFresh
+                ) {
+                continue
+            }
+            if let Error(why) = fb_assert_accepts(keep_recipe(ops[i], ways[j], 0)) {
+                string.push(mut wrong, "\n\(i).\(j) a: \(why)")
+            }
+            if let Error(
+                why,
+            ) = fb_assert_invalid(keep_recipe(ops[i], ways[j], 1), "outside declared anchor path") {
+                string.push(mut wrong, "\n\(i).\(j) b: \(why)")
+            }
+        }
+    }
+    if string.is_empty(wrong) {
+        Ok(())
+    } else {
+        Error(wrong)
+    }
 }
 
 @test
