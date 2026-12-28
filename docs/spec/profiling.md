@@ -174,6 +174,14 @@ hirsel prof exec ./app --out app.hprof \
   --library-path "$PWD/drivers/lib" -- --headless
 ```
 
+On Linux, `hirsel prof exec` filters the caller's environment. If the program
+or its host commands need shell variables such as `PATH` or `LogFile`, invoke
+the profiler directly. Set `KIT` to the directory containing `hirsel`.
+
+```sh
+"$KIT/toolchain/libexec/hirsel/prof" exec ./app --out app.hprof -- arg
+```
+
 Each `--library-path DIR` adds one directory to `LD_LIBRARY_PATH`. Each
 `--vulkan-icd FILE` adds one driver manifest to `VK_DRIVER_FILES`. The profiler
 joins each list with colons in command-line order, even when the options are
@@ -204,10 +212,15 @@ It refuses `--grant` and `--record` as unknown options, and any other `--set` ke
 The executable must run natively on the profiling host.
 
 `prof run` refuses a program that takes `HostExec`. To profile one, build
-it with `hirsel build PACKAGE --grant Exec=host --prof-markers -o APP`, then run the kit's
-`libexec/hirsel/prof exec APP --out FILE.hprof`.
+it first and invoke the profiler directly from the same working directory.
+Set `KIT` to the directory containing `hirsel`.
 
-The executable gets the environment that [`hirsel run`](launch.md#child-environments) would
+```sh
+hirsel build PACKAGE --grant Exec=host --prof-markers -o APP
+"$KIT/toolchain/libexec/hirsel/prof" exec ./APP --out FILE.hprof
+```
+
+With `prof run`, the executable gets the environment that [`hirsel run`](launch.md#child-environments) would
 give it, plus [`HIRSEL_PROFILE_EVENTS`](#producer-events-and-slow-event-alarms), which the
 profiler sets. The caller's variable of that name never reaches it.
 The lock and the build before it get only `HIRSEL_CACHE_DIR`, `XDG_CACHE_HOME` and `HOME`, which
@@ -465,6 +478,10 @@ directory in `/usr/lib/debug`. The build ID or debuglink CRC must match.
 ### Attach
 
 `hirsel prof attach` samples a running process without stopping it.
+Linux checks access to the process separately from permission to sample CPU events.
+If ptrace restrictions prevent reading the target, launch it with
+`hirsel prof exec BINARY --out FILE.hprof` or `hirsel prof run PACKAGE`.
+
 Sampling ends after `--duration`, at process exit or, on Linux, on Ctrl+C. macOS refuses
 `prof attach` unless the profiler has the `com.apple.security.cs.debugger`
 entitlement or the target has `com.apple.security.get-task-allow`. For an

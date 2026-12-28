@@ -327,6 +327,16 @@ fn build(
 // observer
 const observer_word: Inline[u64, 2] = [0x726576726573626f, 0x0]
 
+// Only inspections of the target can report a ptrace restriction. A denied output or debug
+// path and a refused perf event have different remedies.
+@private_kernel
+fn attach_access(status: u64, fd: u64) -> u64 noalloc {
+    if fd == 0 - 1 || fd == 0 - 13 {
+        set_stage(status, 11)
+    }
+    fd
+}
+
 @private_kernel
 fn capture(
     exe: u64,
@@ -346,7 +356,7 @@ fn capture(
     let mut stop = 0
     let mut rc = 0
     if pid != 0 {
-        pidfd = rt.syscall(434, pid, 0)
+        pidfd = attach_access(status, rt.syscall(434, pid, 0))
         if rt.sys_errno(pidfd) != 0 {
             rc = pidfd
         } else {
@@ -362,16 +372,20 @@ fn capture(
             let n = c.strlen(input)
             rt.copy(path, input, n - 3)
             rt.store64(path + n - 3, 0x007370616d)
-            rc = stage_path(path, dir, names + 32, ring)
+            let maps = attach_access(status, open_file(0 - 100, path))
+            rc = stage_opened(maps, dir, names + 32, ring)
             rt.store64(path + n - 3, 0x656e696c646d63)
             if rc == 0 {
-                rc = stage_path(path, dir, names + 192, ring)
+                let cmdline = attach_access(status, open_file(0 - 100, path))
+                rc = stage_opened(cmdline, dir, names + 192, ring)
             }
         }
     }
     if rc == 0 {
         let mut image = if header.mode == 3 {
             open_file(dir, names + 80)
+        } else if pid != 0 {
+            attach_access(status, open_file(0 - 100, input))
         } else {
             open_file(0 - 100, input)
         }
@@ -469,6 +483,43 @@ fn capture(
 @private_kernel
 fn navigate(p: u64) -> u64 noalloc {
     p + c.strlen(p) + 1
+}
+
+// hirsel: prof exec filters the shell environment. If the program needs those variables, use KIT/toolchain/libexec/hirsel/prof exec BINARY --out FILE.hprof -- args
+const exec_env_hint: Inline[
+    u64,
+    21,
+] = [
+    0x203a6c6573726968,
+    0x65786520666f7270,
+    0x7265746c69662063,
+    0x6873206568742073,
+    0x69766e65206c6c65,
+    0x2e746e656d6e6f72,
+    0x2065687420664920,
+    0x206d6172676f7270,
+    0x687420736465656e,
+    0x697261762065736f,
+    0x75202c73656c6261,
+    0x742f54494b206573,
+    0x6e696168636c6f6f,
+    0x6365786562696c2f,
+    0x2f6c65737269682f,
+    0x65786520666f7270,
+    0x5952414e49422063,
+    0x462074756f2d2d20,
+    0x6f7270682e454c49,
+    0x677261202d2d2066,
+    0xa73,
+]
+
+@private_kernel
+fn has_carried_env(envp: u64) -> bool noalloc {
+    let mut at = envp
+    while rt.load64(at) != 0 && rt.load8(rt.load64(at)) != 61 {
+        at = at + 8
+    }
+    rt.load64(at) != 0
 }
 
 @private_kernel
@@ -576,7 +627,7 @@ fn supervise(
                             close_file(dd)
                             debug_dir = item
                         } else if dd == 0 - 20 {
-                            rc = stage_path(item, dir, paths + 16, buf)
+                            rc = stage_opened(open_file(0 - 100, item), dir, paths + 16, buf)
                         } else {
                             rc = dd
                         }
@@ -707,6 +758,17 @@ fn supervise(
                                 rc = closed
                             }
                         }
+                    }
+                    let guest = rt.u64(run.wait_status)
+                    if mode == 1
+                        && cli != 0
+                        && report_fd == 1
+                        && rc == 0
+                        && guest != 0
+                        && (guest & 127) == 0
+                        && has_carried_env(envp) {
+                        let hint = rt.global(exec_env_hint)
+                        let wrote = hirsel_core_prof_write(2, hint, c.strlen(hint))
                     }
                     let refused = mode == 5 && rt.u64(run.wait_status) != 0
                     if rc == 0 && !refused && debug_dir != 0 {
@@ -901,6 +963,32 @@ fn dispatch(argc: u64, argv: u64, envp: u64, buf: u64, status: u64) -> u64 noall
     rc
 }
 
+// hirsel: Linux denied access to the target process (errno %lu). Check ptrace restrictions or launch it with hirsel prof exec BINARY --out FILE.hprof
+const attach_denied_format: Inline[
+    u64,
+    19,
+] = [
+    0x203a6c6573726968,
+    0x65642078756e694c,
+    0x636361206465696e,
+    0x74206f7420737365,
+    0x6567726174206568,
+    0x7365636f72702074,
+    0x6f6e727265282073,
+    0x43202e29756c2520,
+    0x727470206b636568,
+    0x7473657220656361,
+    0x736e6f6974636972,
+    0x6e75616c20726f20,
+    0x6977207469206863,
+    0x6573726968206874,
+    0x6520666f7270206c,
+    0x414e494220636578,
+    0x74756f2d2d205952,
+    0x70682e454c494620,
+    0xa666f72,
+]
+
 // hirsel: profiler failed: the system or container denied perf_event_open (errno %lu)
 const denied_format: Inline[
     u64,
@@ -957,7 +1045,7 @@ pub fn hirsel_core_prof_main(argc: u64, argv: u64, envp: u64) -> u64 noalloc {
     }
     if rc != 0 {
         if rc != 0 - 125 {
-            let msg = rt.stack_alloc(96, 8)
+            let msg = rt.stack_alloc(192, 8)
             let fmt = rt.stack_alloc(48, 8)
             rt.store64(fmt, 0x203a6c6573726968)
             rt.store64(fmt + 8, 0x72656c69666f7270)
@@ -966,8 +1054,10 @@ pub fn hirsel_core_prof_main(argc: u64, argv: u64, envp: u64) -> u64 noalloc {
             rt.store64(fmt + 32, 0x000a29756c)
             let n = c.snprintf(
                 msg,
-                96,
-                if rt.u64(run.stage) == 8 {
+                192,
+                if rt.u64(run.stage) == 11 {
+                    rt.global(attach_denied_format)
+                } else if rt.u64(run.stage) == 8 {
                     rt.global(denied_format)
                 } else if rt.u64(run.stage) == 10 {
                     rt.global(recording_format)
@@ -978,7 +1068,7 @@ pub fn hirsel_core_prof_main(argc: u64, argv: u64, envp: u64) -> u64 noalloc {
                 },
                 0 - rc,
             )
-            if n < 96 {
+            if n < 192 {
                 let wrote = hirsel_core_prof_write(2, msg, n)
             }
         }
