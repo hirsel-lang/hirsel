@@ -631,7 +631,7 @@ upload:
 	done
 
 # The system manager delegates the memory controller for this actual host.
-SEALED_PORT ?= 21790
+SEALED_PORT ?= 21792
 .PHONY: sealed-start
 sealed-start:
 	@test -n "$(OUT)"
@@ -676,17 +676,31 @@ sealed-start:
 	printf initial | seal set after
 	printf '\013%.0s' {1..20} | seal rotate after
 	printf '%s' '{"AccessKeyId":"AKIDSEALEDLAW","SecretAccessKey":"law","Token":"","Expiration":"never"}' | seal set account
-	deploy() { "$$cli" deploy app.hirsel --wait --json >reply; }
-	for i in {1..5}; do
-	    if deploy; then break; else rc=$$?; fi
-	    if test "$$rc" != 75 || test "$$i" = 5; then tail -c 1500 reply; exit 1; fi
-	    python3 -c 'import json,subprocess,sys; a=next(n["argv"] for n in json.load(open("reply"))["next"] if "--approve" in n["argv"]); assert a[1:3]==["op","decide"]; subprocess.run([sys.argv[1],*a[1:]],check=True)' "$$cli"
-	done
-	"$$cli" status --group ledger --ready
+	listen=127.0.0.1:$$(( $(SEALED_PORT) + 1 ))
+	deploy() {
+	    for i in {1..5}; do
+	        if "$$cli" deploy app.hirsel --set deploy.listen.ledger="$$listen" "$$@" --wait --json >reply; then break; else rc=$$?; fi
+	        if test "$$rc" != 75 || test "$$i" = 5; then tail -c 1500 reply; exit 1; fi
+	        python3 -c 'import json,subprocess,sys; a=next(n["argv"] for n in json.load(open("reply"))["next"] if "--approve" in n["argv"]); assert a[1:3]==["op","decide"]; subprocess.run([sys.argv[1],*a[1:]],check=True)' "$$cli"
+	    done
+	}
+	empty_rows() {
+	    "$$cli" call --url "ws://$$listen/hirsel" -- main/rows |
+	        python3 -c 'import json,sys; cut=json.load(sys.stdin); assert cut["complete"] and cut["rows"] == [] and cut["value"] == sys.argv[1], cut' "$$1"
+	}
+	deploy
+	"$$cli" status --group ledger --ready --json >before
+	empty_rows original
+	previous=$$(python3 -c 'import json; print(json.load(open("before"))["result"]["revision"])')
+	sed -i 's/"original"/"updated"/' main.hirsel
+	deploy --set deploy.previous_revision="$$previous"
+	"$$cli" status --group ledger --ready --json >after
+	python3 -c 'import json; a,b=(json.load(open(p))["result"] for p in ("before","after")); assert a["store_id"] == b["store_id"] and a["incarnation"] == b["incarnation"], (a,b)'
+	empty_rows updated
 	sudo -n systemctl stop "$$unit"
 	wait "$$parent"
 	parent=
-	echo "Live host pre-boot Secret, post-boot rotation and Cred passed"
+	echo "Live host pre-boot Secret, post-boot rotation, Cred and empty table update passed"
 
 # A host with certificate settings runs `certs@1` and serves HTTPS (certs.md, CERT-9). The kit
 # also needs certs_host. The host and a private CA share a network namespace that has loopback
