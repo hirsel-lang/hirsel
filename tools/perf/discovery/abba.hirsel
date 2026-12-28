@@ -1,0 +1,585 @@
+const DEFAULT_MAX_NOISE_PCT: f64 = 2.0
+
+const DEFAULT_MAX_DRIFT_PCT: f64 = 2.0
+
+const INLINE_REFUSAL_SEAM: String = "compiler/hirsel-compiler/lower_inline.hirsel:1-11,129-180"
+
+const DEFAULT_INLINE_ROWS_CAP: u64 = 2046u64
+
+const DEFAULT_INLINE_TARGETS_CAP: u64 = 4u64
+
+type AbbaMetric: codec {
+    baseline: f64,
+    candidate: f64,
+    ratio: f64,
+    noise_pct: f64,
+}
+
+type NegativeControl: codec {
+    name: String,
+    baseline: f64,
+    candidate: f64,
+    drift_pct: f64,
+    max_drift_pct: f64,
+    passed: bool,
+}
+
+type RefusalTelemetry: codec {
+    source_seam: String,
+    inline_rows_cap: u64,
+    inline_targets_cap: u64,
+    refusal_id: String,
+    reason: String,
+    blocker: String,
+    kind: String,
+    consumer: String,
+    next_step: String,
+}
+
+type AbbaReceipt: codec {
+    id: String,
+    lead_id: Option[String],
+    suite: String,
+    workload: String,
+    consumer: String,
+    owner: String,
+    host: String,
+    hirsel_sha: String,
+    driver_digest: String,
+    measured_epoch: f64,
+    instructions: AbbaMetric,
+    wall: AbbaMetric,
+    rss: AbbaMetric,
+    negative_control: NegativeControl,
+    oracle_ok: bool,
+    load1: f64,
+    max_noise_pct: f64,
+    lifecycle_stage: Option[String],
+    retired_reason: Option[String],
+    qualification_state: String,
+    qualification_reason: String,
+    evidence: String,
+    refusal_telemetry: Option[RefusalTelemetry],
+}
+
+fn nonneg_finite(v: f64) -> bool {
+    v >= 0.0 && std.float.is_finite(v)
+}
+
+fn abs_f64(v: f64) -> f64 {
+    if v < 0.0 {
+        0.0 - v
+    } else {
+        v
+    }
+}
+
+fn is_abba_doc(doc: std.json.Json) -> bool {
+    let proto = model.live.lower(model.live.field(doc, "protocol"))
+    let kind = model.live.lower(model.live.field(doc, "kind"))
+    proto == "abba"
+        || kind == "abba"
+        || (
+            model.live.present(doc, "negative_control")
+                && model.live.present(doc, "instructions")
+                && model.live.present(doc, "wall")
+                && model.live.present(doc, "rss")
+        )
+}
+
+fn parse_abba_metric(doc: std.json.Json, name: String) -> Result[AbbaMetric, String] {
+    let Some(obj) = std.json.field(doc, name) else {
+        return Error("missing ABBA metric \(name)")
+    }
+    if !model.live.valid_object(obj) {
+        return Error("ABBA metric \(name) must be an object with unique keys")
+    }
+    let baseline = model.live.magnitude(obj, "baseline")
+        ?=> |_| "missing or non-positive \(name).baseline"
+    let candidate = model.live.magnitude(obj, "candidate")
+        ?=> |_| "missing or non-positive \(name).candidate"
+    let computed = candidate / baseline
+    if !model.live.positive(computed) {
+        return Error("incomparable \(name) ratio")
+    }
+    let ratio = if model.live.present(obj, "ratio") {
+        let given = model.live.magnitude(obj, "ratio") ?=> |_| "invalid \(name).ratio"
+        if abs_f64(given - computed) > 0.005 {
+            return Error(
+                "\(name).ratio \(number(given)) disagrees with candidate/baseline \(number(computed))",
+            )
+        }
+        given
+    } else {
+        computed
+    }
+    let noise_pct = if model.live.present(obj, "noise_pct") {
+        let n = std.json.f64_field(obj, "noise_pct") ?=> |_| "invalid \(name).noise_pct"
+        if !nonneg_finite(n) {
+            return Error("negative or non-finite \(name).noise_pct")
+        }
+        n
+    } else if model.live.present(obj, "noise") {
+        let n = std.json.f64_field(obj, "noise") ?=> |_| "invalid \(name).noise"
+        if !nonneg_finite(n) {
+            return Error("negative or non-finite \(name).noise")
+        }
+        n
+    } else {
+        return Error("missing \(name).noise_pct")
+    }
+    Ok(AbbaMetric(baseline, candidate, ratio, noise_pct))
+}
+
+fn parse_negative_control(doc: std.json.Json) -> Result[NegativeControl, String] {
+    let Some(obj) = std.json.field(doc, "negative_control") else {
+        return Error("missing negative_control")
+    }
+    if !model.live.valid_object(obj) {
+        return Error("negative_control must be an object with unique keys")
+    }
+    let name = model.live.required(obj, "name") ?=> |_| "missing negative_control.name"
+    let baseline = model.live.magnitude(obj, "baseline") ?=> |_| "invalid negative_control.baseline"
+    let candidate = model.live.magnitude(obj, "candidate")
+        ?=> |_| "invalid negative_control.candidate"
+    let computed_drift = abs_f64((candidate / baseline) - 1.0) * 100.0
+    if !nonneg_finite(computed_drift) {
+        return Error("incomparable negative_control drift")
+    }
+    let drift_pct = if model.live.present(obj, "drift_pct") {
+        let d = std.json.f64_field(obj, "drift_pct") ?=> |_| "invalid negative_control.drift_pct"
+        if !nonneg_finite(d) {
+            return Error("negative or non-finite negative_control.drift_pct")
+        }
+        if d > computed_drift {
+            d
+        } else {
+            computed_drift
+        }
+    } else {
+        computed_drift
+    }
+    let max_drift_pct = if model.live.present(obj, "max_drift_pct") {
+        let m = std.json.f64_field(obj, "max_drift_pct")
+            ?=> |_| "invalid negative_control.max_drift_pct"
+        if !model.live.positive(m) {
+            return Error("non-positive negative_control.max_drift_pct")
+        }
+        m
+    } else {
+        DEFAULT_MAX_DRIFT_PCT
+    }
+    let passed = std.json.bool_field(obj, "passed") ?=> |_| "missing negative_control.passed"
+    Ok(NegativeControl(name, baseline, candidate, drift_pct, max_drift_pct, passed))
+}
+
+fn parse_refusal_telemetry(obj: std.json.Json) -> Result[RefusalTelemetry, String] {
+    if !model.live.valid_object(obj) {
+        return Error("refusal_telemetry must be an object with unique keys")
+    }
+    let source_seam = if model.live.present(obj, "source_seam") {
+        model.live.required(obj, "source_seam")?
+    } else {
+        INLINE_REFUSAL_SEAM
+    }
+    let inline_rows_cap = if model.live.present(obj, "inline_rows_cap") {
+        std.json.u64_field(obj, "inline_rows_cap") ?=> |_| "invalid inline_rows_cap"
+    } else {
+        DEFAULT_INLINE_ROWS_CAP
+    }
+    let inline_targets_cap = if model.live.present(obj, "inline_targets_cap") {
+        std.json.u64_field(obj, "inline_targets_cap") ?=> |_| "invalid inline_targets_cap"
+    } else {
+        DEFAULT_INLINE_TARGETS_CAP
+    }
+    let refusal_id = model.live.required(obj, "refusal_id")?
+    let reason = model.live.required(obj, "reason")?
+    let blocker = model.live.field(obj, "blocker")
+    let kind = if model.live.present(obj, "kind") {
+        model.live.required(obj, "kind")?
+    } else {
+        "SafetyLimit"
+    }
+    let consumer = model.live.required(obj, "consumer")?
+    let next_step = if model.live.present(obj, "next_step") {
+        model.live.required(obj, "next_step")?
+    } else {
+        "inspect refusal cap at \(source_seam)"
+    }
+    Ok(RefusalTelemetry(
+        source_seam,
+        inline_rows_cap,
+        inline_targets_cap,
+        refusal_id,
+        reason,
+        blocker,
+        kind,
+        consumer,
+        next_step,
+    ))
+}
+
+fn parse_abba_doc(
+    mut r: Report,
+    mut receipts: List[AbbaReceipt],
+    path: String,
+    doc: std.json.Json,
+    clock_s: f64,
+) {
+    if !model.live.valid_object(doc) {
+        note(mut r.quarantine, path, "abba", "expected object with unique keys")
+        return
+    }
+    let Ok(id) = model.live.required(doc, "id") else {
+        note(mut r.quarantine, path, "abba", "missing or invalid ABBA receipt id")
+        return
+    }
+    let lead_id = match std.json.opt_text_field(doc, "lead_id") {
+        Ok(Some(v)) if !string.is_empty(string.trim(v)) => Some(v),
+        Ok(None | Some(..)) => None,
+        Error(_) => {
+            note(mut r.quarantine, path, id, "invalid lead_id")
+            return
+        },
+    }
+    let suite = if model.live.present(doc, "suite") {
+        model.live.field(doc, "suite")
+    } else {
+        "abba"
+    }
+    let workload = if model.live.present(doc, "workload") {
+        model.live.field(doc, "workload")
+    } else {
+        clone(id)
+    }
+    let consumer = string.from(string.trim(model.live.field(doc, "consumer")))
+    let own = if model.live.present(doc, "owner")
+        && !string.is_empty(string.trim(model.live.field(doc, "owner"))) {
+        model.live.field(doc, "owner")
+    } else {
+        owner(suite)
+    }
+    let host = if model.live.present(doc, "host") {
+        model.live.field(doc, "host")
+    } else {
+        "unknown"
+    }
+    let hirsel_sha = if model.live.present(doc, "hirsel_sha") {
+        model.live.field(doc, "hirsel_sha")
+    } else {
+        ""
+    }
+    let driver_digest = if model.live.present(doc, "driver_digest") {
+        model.live.field(doc, "driver_digest")
+    } else {
+        ""
+    }
+    let instructions = match parse_abba_metric(doc, "instructions") {
+        Ok(m) => m,
+        Error(why) => {
+            note(mut r.quarantine, path, id, why)
+            return
+        },
+    }
+    let wall = match parse_abba_metric(doc, "wall") {
+        Ok(m) => m,
+        Error(why) => {
+            note(mut r.quarantine, path, id, why)
+            return
+        },
+    }
+    let rss = match parse_abba_metric(doc, "rss") {
+        Ok(m) => m,
+        Error(why) => {
+            note(mut r.quarantine, path, id, why)
+            return
+        },
+    }
+    let negative_control = match parse_negative_control(doc) {
+        Ok(nc) => nc,
+        Error(why) => {
+            note(mut r.quarantine, path, id, why)
+            return
+        },
+    }
+    let max_noise_pct = if model.live.present(doc, "max_noise_pct") {
+        match std.json.f64_field(doc, "max_noise_pct") {
+            Ok(v) if model.live.positive(v) => v,
+            Ok(..) | Error(..) => {
+                note(mut r.quarantine, path, id, "invalid max_noise_pct")
+                return
+            },
+        }
+    } else {
+        DEFAULT_MAX_NOISE_PCT
+    }
+    let oracle_ok = if model.live.present(doc, "oracle_ok") {
+        result.unwrap_or(std.json.bool_field(doc, "oracle_ok"), false)
+    } else {
+        false
+    }
+    let load1 = match std.json.f64_field(doc, "load1") {
+        Ok(v) if nonneg_finite(v) => v,
+        Ok(..) | Error(..) => -1.0,
+    }
+    let measured_epoch = match std.json.f64_field(doc, "measured_epoch") {
+        Ok(v) if model.live.positive(v) => v,
+        Ok(..) | Error(..) => 0.0,
+    }
+    let max_age_min = if model.live.present(doc, "max_age_min") {
+        result.unwrap_or(std.json.f64_field(doc, "max_age_min"), 180.0)
+    } else {
+        match model.live.field(doc, "tier") {
+            "fast" => 30.0,
+            "coarse" => 180.0,
+            _ => 180.0,
+        }
+    }
+    let lifecycle_stage = match std.json.opt_text_field(doc, "lifecycle_stage") {
+        Ok(Some(stage)) => {
+            if !list.contains(["lead", "verified", "in_flight", "landed", "dropped"], stage) {
+                note(mut r.quarantine, path, id, "invalid lifecycle_stage \(stage)")
+                return
+            }
+            Some(stage)
+        },
+        Ok(None) => None,
+        Error(_) => {
+            note(mut r.quarantine, path, id, "invalid lifecycle_stage")
+            return
+        },
+    }
+    let retired_flag = result.unwrap_or(std.json.bool_field(doc, "retired"), false)
+    let retired_reason = match std.json.opt_text_field(doc, "retired_reason") {
+        Ok(Some(v)) if !string.is_empty(string.trim(v)) => Some(v),
+        Ok(None | Some(..)) => None,
+        Error(_) => None,
+    }
+    let refusal_telemetry = if let Some(rt_obj) = std.json.field(doc, "refusal_telemetry") {
+        match parse_refusal_telemetry(rt_obj) {
+            Ok(rt) => {
+                list.push(mut r.refusal_telemetry, clone(rt))
+                Some(take rt)
+            },
+            Error(why) => {
+                note(mut r.quarantine, path, id, why)
+                None
+            },
+        }
+    } else {
+        None
+    }
+
+    let mut failures: List[String] = []
+    if consumer == "" {
+        list.push(mut failures, "missing consumer")
+    }
+    if hirsel_sha == "" || driver_digest == "" {
+        list.push(mut failures, "missing hirsel_sha or driver_digest")
+    }
+    if !oracle_ok {
+        list.push(mut failures, "failed or missing oracle_ok")
+    }
+    if load1 < 0.0 {
+        list.push(mut failures, "missing or invalid load1")
+    } else if load1 >= 0.25 {
+        list.push(mut failures, "noisy host (load1 \(number(load1)) >= 0.25)")
+    }
+    if !model.live.positive(measured_epoch) || measured_epoch > clock_s {
+        list.push(mut failures, "missing or future measured_epoch")
+    } else if model.live.positive(max_age_min) && (clock_s - measured_epoch) / 60.0 > max_age_min {
+        list.push(mut failures, "stale ABBA receipt (> \(number(max_age_min)) min)")
+    }
+    if !negative_control.passed {
+        list.push(
+            mut failures, "negative_control \(negative_control.name) failed (drift \(number(negative_control.drift_pct))%)",
+        )
+    } else if negative_control.drift_pct > negative_control.max_drift_pct {
+        list.push(
+            mut failures, "negative_control \(negative_control.name) drifted (\(number(negative_control.drift_pct))% > \(number(negative_control.max_drift_pct))%)",
+        )
+    }
+    if instructions.noise_pct > max_noise_pct {
+        list.push(
+            mut failures, "noisy instructions (\(number(instructions.noise_pct))% > \(number(max_noise_pct))%)",
+        )
+    }
+    if wall.noise_pct > max_noise_pct {
+        list.push(
+            mut failures, "noisy wall (\(number(wall.noise_pct))% > \(number(max_noise_pct))%)",
+        )
+    }
+    if rss.noise_pct > max_noise_pct {
+        list.push(mut failures, "noisy rss (\(number(rss.noise_pct))% > \(number(max_noise_pct))%)")
+    }
+    let stage_retires = match view lifecycle_stage {
+        Some(s) => s == "landed" || s == "dropped",
+        None => false,
+    }
+    let is_retired = retired_flag || option.is_some(retired_reason) || stage_retires
+    let (qualification_state, qualification_reason) = if is_retired {
+        let why = match view retired_reason {
+            Some(reason) => clone(reason),
+            None => match view lifecycle_stage {
+                Some(s) if s == "landed" || s == "dropped" => "retired: \(s)",
+                None | Some(..) => "retired: closed or no longer reproducing",
+            },
+        }
+        ("retired", why)
+    } else if list.is_empty(failures) {
+        (
+            "qualified", "verified ABBA receipt (insns \(number(instructions.ratio))x, wall \(number(wall.ratio))x, rss \(number(rss.ratio))x; negative_control \(negative_control.name) clean at \(number(negative_control.drift_pct))% drift)",
+        )
+    } else {
+        let mut joined = string.new()
+        string.join(mut joined, failures, "; ")
+        ("pending", take joined)
+    }
+    let evidence = if model.live.present(doc, "evidence")
+        && !string.is_empty(string.trim(model.live.field(doc, "evidence"))) {
+        model.live.field(doc, "evidence")
+    } else {
+        clone(path)
+    }
+    list.push(
+        mut receipts,
+        AbbaReceipt(
+            id,
+            lead_id,
+            suite,
+            workload,
+            consumer,
+            owner: own,
+            host,
+            hirsel_sha,
+            driver_digest,
+            measured_epoch,
+            instructions,
+            wall,
+            rss,
+            negative_control,
+            oracle_ok,
+            load1,
+            max_noise_pct,
+            lifecycle_stage,
+            retired_reason,
+            qualification_state,
+            qualification_reason,
+            evidence,
+            refusal_telemetry,
+        ),
+    )
+}
+
+fn abba_file(
+    mut r: Report,
+    mut receipts: List[AbbaReceipt],
+    path: String,
+    raw: String,
+    clock_s: f64,
+) {
+    region g {
+        let Ok(doc) = std.json.parse(g, raw) else {
+            note(mut r.quarantine, path, "abba", "invalid JSON")
+            return
+        }
+        if !model.live.valid_object(doc) {
+            note(mut r.quarantine, path, "abba", "expected object with unique keys")
+            return
+        }
+        if let Ok(items) = std.json.array_field(doc, "receipts") {
+            let len = option.unwrap_or(std.json.array_len(items), 0u64)
+            if len == 0u64 {
+                note(mut r.quarantine, path, "abba", "empty ABBA receipts array")
+                return
+            }
+            for i in 0u64 .. len {
+                let Some(item) = std.json.array_get(items, i) else {
+                    break
+                }
+                parse_abba_doc(mut r, mut receipts, "\(path)#\(i + 1)", item, clock_s)
+            }
+            return
+        }
+        parse_abba_doc(mut r, mut receipts, path, doc, clock_s)
+    }
+}
+
+fn refusal_bytes(mut r: Report, path: String, raw: Bytes) {
+    let mut at = 0u64
+    let mut line = 0u64
+    while at < list.len(raw) {
+        let end = option.unwrap_or(list.find_byte(raw, at, list.len(raw), b'\n'), list.len(raw))
+        let part = list.slice(raw, at, end)
+        at = end + 1
+        line += 1
+        let Some(text) = string.view_utf8(part) else {
+            note(mut r.quarantine, path, "line \(line)", "invalid UTF-8 refusal telemetry")
+            continue
+        }
+        if string.is_empty(string.trim(text)) {
+            continue
+        }
+        region g {
+            let Ok(doc) = std.json.parse(g, text) else {
+                note(mut r.quarantine, path, "line \(line)", "invalid JSON refusal telemetry")
+                continue
+            }
+            match parse_refusal_telemetry(doc) {
+                Ok(rt) => list.push(mut r.refusal_telemetry, take rt),
+                Error(why) => note(mut r.quarantine, path, "line \(line)", why),
+            }
+        }
+    }
+}
+
+fn abba_order(a: AbbaReceipt, b: AbbaReceipt) -> Order {
+    let rank = fn(state: String) -> u64 {
+        match state {
+            "qualified" => 0u64,
+            "pending" => 1u64,
+            "retired" => 2u64,
+            _ => 3u64,
+        }
+    }
+    let ra = rank(a.qualification_state)
+    let rb = rank(b.qualification_state)
+    if ra != rb {
+        return order.compare(ra, rb)
+    }
+    if !float.eq(a.measured_epoch, b.measured_epoch) {
+        return float.total_order(b.measured_epoch, a.measured_epoch)
+    }
+    order.compare(a.id, b.id)
+}
+
+fn abba_target_id(rec: AbbaReceipt) -> String {
+    match view rec.lead_id {
+        Some(lid) => clone(lid),
+        None => clone(rec.id),
+    }
+}
+
+fn find_abba_for_lead(receipts: List[AbbaReceipt], id: String) -> Option[AbbaReceipt] {
+    let mut best: Option[AbbaReceipt] = None
+    for rec in receipts {
+        if rec.id == id || abba_target_id(rec) == id {
+            best = match best {
+                None => Some(clone(rec)),
+                Some(prev) => {
+                    if rec.measured_epoch > prev.measured_epoch
+                        || (
+                            float.eq(rec.measured_epoch, prev.measured_epoch)
+                                && rec.qualification_state == "qualified"
+                                && prev.qualification_state != "qualified"
+                        ) {
+                        Some(clone(rec))
+                    } else {
+                        Some(clone(prev))
+                    }
+                },
+            }
+        }
+    }
+    best
+}

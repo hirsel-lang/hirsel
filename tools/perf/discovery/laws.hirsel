@@ -844,3 +844,592 @@ fn langarena_rollout_requires_verified_matched_reruns_across_publications(root: 
     }
     result.unwrap(std.dir.remove_all(root, name))
 }
+
+fn abba_json(id: String, lead_id: String, consumer: String, extra: String) -> String {
+    "{\"protocol\":\"abba\",\"id\":\"\(id)\",\"lead_id\":\"\(lead_id)\",\"suite\":\"awfy\",\"workload\":\"bounce\",\"consumer\":\"\(consumer)\",\"owner\":\"Compiler Core\",\"host\":\"box\",\"hirsel_sha\":\"rev-a\",\"driver_digest\":\"drv-a\",\"measured_epoch\":1000,\"oracle_ok\":true,\"load1\":0.15,\"max_noise_pct\":2.0,\"instructions\":{\"baseline\":1000,\"candidate\":900,\"ratio\":0.9,\"noise_pct\":0.5},\"wall\":{\"baseline\":100,\"candidate\":92,\"ratio\":0.92,\"noise_pct\":0.8},\"rss\":{\"baseline\":64,\"candidate\":64,\"ratio\":1.0,\"noise_pct\":0.4},\"negative_control\":{\"name\":\"noop_control\",\"baseline\":500,\"candidate\":502,\"drift_pct\":0.4,\"max_drift_pct\":2.0,\"passed\":true}\(extra)}"
+}
+
+@test
+fn abba_receipt_ingestion_validates_metrics_negative_control_and_consumer() {
+    let good = abba_json("abba-1", "lead-1", "workloads/awfy/bounce", "")
+    let drifted_nc = replace(
+        abba_json("abba-nc", "lead-nc", "workloads/awfy/bounce", ""),
+        "\"candidate\":502,\"drift_pct\":0.4",
+        "\"candidate\":520,\"drift_pct\":4.0",
+    )
+    let failed_nc = replace(
+        abba_json("abba-nc-fail", "lead-nc2", "workloads/awfy/bounce", ""),
+        "\"passed\":true",
+        "\"passed\":false",
+    )
+    let noisy_wall = replace(
+        abba_json("abba-noisy", "lead-noisy", "workloads/awfy/bounce", ""),
+        "\"ratio\":0.92,\"noise_pct\":0.8",
+        "\"ratio\":0.92,\"noise_pct\":3.5",
+    )
+    let missing_consumer = abba_json("abba-nocons", "lead-nocons", "", "")
+    let retired_rec = abba_json(
+        "abba-ret",
+        "lead-ret",
+        "workloads/awfy/bounce",
+        ",\"retired\":true,\"retired_reason\":\"no_longer_reproducing\"",
+    )
+    let missing_rss = replace(
+        abba_json("abba-bad", "lead-bad", "workloads/awfy/bounce", ""),
+        "\"rss\":",
+        "\"other\":",
+    )
+    let bad_ratio = replace(
+        abba_json("abba-ratio", "lead-ratio", "workloads/awfy/bounce", ""),
+        "\"ratio\":0.9,\"noise_pct\":0.5",
+        "\"ratio\":0.5,\"noise_pct\":0.5",
+    )
+
+    let mut r = empty_report()
+    let mut readings: List[Reading] = []
+    for (
+        path,
+        raw,
+    ) in [
+        ("live/abba-1.json", good),
+        ("live/abba-nc.json", drifted_nc),
+        ("live/abba-nc-fail.json", failed_nc),
+        ("live/abba-noisy.json", noisy_wall),
+        ("live/abba-nocons.json", missing_consumer),
+        ("live/abba-ret.json", retired_rec),
+        ("live/abba-bad.json", missing_rss),
+        ("live/abba-ratio.json", bad_ratio),
+    ] {
+        live(mut r, mut readings, path, raw, 1010.0)
+    }
+    finish(mut r, take readings, [])
+
+    assert(list.len(r.abba_receipts) == 6u64)
+    assert(list.len(r.quarantine) == 2u64)
+    assert(
+        r.abba_receipts[0].id == "abba-1" && r.abba_receipts[0].qualification_state == "qualified",
+    )
+    assert(r.abba_receipts[0].consumer == "workloads/awfy/bounce")
+    assert(float.eq(r.abba_receipts[0].instructions.ratio, 0.9))
+    assert(float.eq(r.abba_receipts[0].wall.ratio, 0.92))
+    assert(float.eq(r.abba_receipts[0].rss.ratio, 1.0))
+    assert(r.abba_receipts[0].negative_control.passed)
+
+    let mut pending_reasons: Map[String, String] = map.new()
+    for rec in r.abba_receipts {
+        if rec.qualification_state == "pending" {
+            map.insert(mut pending_reasons, clone(rec.id), clone(rec.qualification_reason))
+        }
+    }
+    assert(string.contains(option.unwrap(map.get(pending_reasons, "abba-nc")), "drifted"))
+    assert(string.contains(option.unwrap(map.get(pending_reasons, "abba-nc-fail")), "failed"))
+    assert(string.contains(option.unwrap(map.get(pending_reasons, "abba-noisy")), "noisy wall"))
+    assert(string.contains(
+        option.unwrap(map.get(pending_reasons, "abba-nocons")),
+        "missing consumer",
+    ))
+
+    let last = view r.abba_receipts[5]
+    assert(last.id == "abba-ret" && last.qualification_state == "retired")
+    assert(string.contains(last.qualification_reason, "no_longer_reproducing"))
+}
+
+@test
+fn producer_ranking_uses_excess_cost_times_frequency_times_consumers_and_lifecycle_states() {
+    let mut r = empty_report()
+    let mut xs: List[Lead] = []
+    let mut readings: List[Reading] = []
+
+    // Rank 1: excess_cost=50 * frequency=100 * 2 distinct consumers = 10000 (qualified via ABBA)
+    let mut raw = lead("q-a", "work", "svc-alpha", "lead", ",\"excess_cost\":50,\"frequency\":100")
+    string.push(
+        mut raw,
+        lead("q-b", "work", "svc-beta", "lead", ",\"excess_cost\":50,\"frequency\":100"),
+    )
+    // Rank 2: excess_cost=90 * frequency=100 * 1 consumer = 9000 (pending: drifted negative control)
+    string.push(
+        mut raw,
+        replace(
+            lead("p-nc", "work", "svc-gamma", "lead", ",\"excess_cost\":90,\"frequency\":100"),
+            "\"copies\"",
+            "\"reloads\"",
+        ),
+    )
+    // Rank 3: excess_cost=10 * frequency=100 * 1 consumer = 1000 (pending: unmeasured)
+    string.push(
+        mut raw,
+        replace(
+            lead("p-unm", "work", "svc-delta", "lead", ",\"excess_cost\":10,\"frequency\":100"),
+            "\"copies\"",
+            "\"spills\"",
+        ),
+    )
+    // Retired via ABBA receipt (no_longer_reproducing)
+    string.push(
+        mut raw,
+        replace(
+            lead("r-abba", "work", "svc-eps", "lead", ",\"excess_cost\":999,\"frequency\":100"),
+            "\"copies\"",
+            "\"closed_gap\"",
+        ),
+    )
+    // Retired via landed status
+    string.push(
+        mut raw,
+        replace(
+            lead(
+                "r-landed",
+                "work",
+                "svc-zeta",
+                "landed",
+                ",\"excess_cost\":500,\"frequency\":100",
+            ),
+            "\"copies\"",
+            "\"already_landed\"",
+        ),
+    )
+
+    producer(mut r, mut xs, "discovery-inputs/ranked.jsonl", raw)
+    live(
+        mut r,
+        mut readings,
+        "live/abba-q.json",
+        abba_json("abba-q", "q-a", "svc-alpha", ""),
+        1010.0,
+    )
+    live(
+        mut r,
+        mut readings,
+        "live/abba-p.json",
+        replace(
+            abba_json("abba-p", "p-nc", "svc-gamma", ""),
+            "\"candidate\":502,\"drift_pct\":0.4",
+            "\"candidate\":530,\"drift_pct\":6.0",
+        ),
+        1010.0,
+    )
+    live(
+        mut r,
+        mut readings,
+        "live/abba-r.json",
+        abba_json(
+            "abba-r",
+            "r-abba",
+            "svc-eps",
+            ",\"retired\":true,\"retired_reason\":\"no_longer_reproducing\"",
+        ),
+        1010.0,
+    )
+    finish(mut r, take readings, take xs)
+
+    assert(list.len(r.leads) == 3u64)
+    assert(r.leads[0].family == "copies" && r.leads[0].consumer_count == 2u64)
+    assert(float.eq(option.unwrap(r.leads[0].excess_cost), 50.0))
+    assert(float.eq(option.unwrap(r.leads[0].frequency), 100.0))
+    assert(float.eq(option.unwrap(r.leads[0].score_ns_per_s), 10000.0))
+    assert(r.leads[0].qualification_state == "qualified")
+    assert(r.leads[0].evidence[0].status == "verified")
+    assert(r.leads[0].evidence[0].promoted_from == Some("lead"))
+
+    assert(r.leads[1].family == "reloads" && r.leads[1].consumer_count == 1u64)
+    assert(float.eq(option.unwrap(r.leads[1].score_ns_per_s), 9000.0))
+    assert(r.leads[1].qualification_state == "pending")
+    assert(string.contains(r.leads[1].qualification_reason, "drifted"))
+    assert(r.leads[1].evidence[0].status == "lead")
+
+    assert(
+        r.leads[2].family == "spills" && float.eq(option.unwrap(r.leads[2].score_ns_per_s), 1000.0),
+    )
+    assert(r.leads[2].qualification_state == "pending")
+    assert(string.contains(r.leads[2].qualification_reason, "unmeasured"))
+
+    assert(list.len(r.retired_leads) == 2u64)
+    for rl in r.retired_leads {
+        assert(rl.qualification_state == "retired")
+    }
+
+    let md = markdown(r)
+    assert(string.contains(md, "Generated by hirsel-discover; do not hand-edit."))
+    assert(string.contains(md, "excess_cost × frequency × consumers"))
+    assert(string.contains(md, "10000") && string.contains(md, "9000"))
+    assert(
+        string.contains(md, "qualified")
+            && string.contains(md, "pending")
+            && string.contains(md, "retired"),
+    )
+    assert(string.contains(md, "Retired producer leads (2)"))
+}
+
+@test
+fn seeded_hirsel_leads_match_jsonl_schema_and_promote_through_lifecycle() {
+    let seeded = seeded_hirsel_leads()
+    assert(list.len(seeded) == 8u64)
+
+    // Serialize every seeded lead as JSONL and verify parse_hirsel_leads_jsonl round-trips all 8 cleanly.
+    let fmt: std.json.Format[HirselLead] = result.unwrap(std.json.interop(RejectUnknown))
+    let mut jsonl = string.new()
+    for hl in seeded {
+        result.unwrap(std.json.push_typed(mut jsonl, fmt, clone(hl)))
+        string.push(mut jsonl, "\n")
+    }
+    let mut r = empty_report()
+    let parsed = parse_hirsel_leads_jsonl(
+        mut r,
+        "tools/perf/discovery/hirsel-leads.jsonl",
+        string.as_bytes(jsonl),
+    )
+    assert(list.is_empty(r.quarantine))
+    assert(list.len(parsed) == 8u64)
+
+    for i in 0u64 .. 8u64 {
+        assert(parsed[i].id == seeded[i].id)
+        assert(parsed[i].owner == seeded[i].owner)
+        assert(parsed[i].status == seeded[i].status)
+        assert(parsed[i].evidence_path == seeded[i].evidence_path)
+        assert(parsed[i].hypothesis == seeded[i].hypothesis)
+        assert(parsed[i].prototype == seeded[i].prototype)
+        assert(parsed[i].expected_metric == seeded[i].expected_metric)
+        assert(parsed[i].duplicate_check == seeded[i].duplicate_check)
+        assert(float.eq(parsed[i].score, seeded[i].score))
+        if i > 0u64 {
+            assert(seeded[i - 1u64].score > seeded[i].score)
+        }
+    }
+    assert(seeded[0].status == "in_flight" && seeded[0].owner == "Compiler Core")
+    assert(seeded[0].evidence_path == "compiler/hirsel-compiler/lower_bounds.hirsel:73-140")
+    assert(
+        seeded[1].status == "in_flight"
+            && seeded[1].evidence_path == "board-b-w2-closed-world-steps-leaf-20261228",
+    )
+    assert(
+        seeded[3].evidence_path
+            == "core/programs/shadow_log/shadow_log.hirsel:36-64,164-237,240-258",
+    )
+    assert(
+        string.contains(seeded[3].prototype, "runtime/tests/embed/place/hirsel.hdata")
+            && string.contains(seeded[3].prototype, "std<->store"),
+    )
+    assert(
+        string.contains(seeded[5].prototype, "runtime/tests/embed/place/hirsel.hdata")
+            && string.contains(seeded[5].prototype, "std<->store"),
+    )
+    assert(seeded[4].evidence_path == "compiler/hirsel-compiler/lower_place.hirsel:29-65,106-180")
+    for i in 2u64 .. 8u64 {
+        assert(seeded[i].status == "lead")
+    }
+
+    // Test lead -> verified -> in_flight -> landed and lead -> dropped promotions via ABBA receipts.
+    let mut r2 = empty_report()
+    let mut readings: List[Reading] = []
+    let mut leads: List[Lead] = []
+    // Lead #3 promoted lead -> verified by qualified ABBA receipt
+    live(
+        mut r2,
+        mut readings,
+        "live/h3.json",
+        abba_json(
+            "abba-h3",
+            "hirsel-lead-3-ownership-scoped-regions",
+            "workloads/allocator_churn",
+            ",\"refusal_telemetry\":{\"refusal_id\":\"inline.callee_tree_too_large\",\"reason\":\"callee_too_large_with_its_calls\",\"blocker\":\"Call\",\"kind\":\"Profitability\",\"consumer\":\"workloads/allocator_churn\"}",
+        ),
+        1010.0,
+    )
+    // Lead #4 promoted lead -> verified -> in_flight via ABBA receipt with lifecycle_stage=in_flight
+    live(
+        mut r2,
+        mut readings,
+        "live/h4.json",
+        abba_json(
+            "abba-h4",
+            "hirsel-lead-4-typed-store-query-fusion",
+            "core/programs/shadow_log",
+            ",\"lifecycle_stage\":\"in_flight\"",
+        ),
+        1010.0,
+    )
+    // Lead #1 promoted in_flight -> landed -> retired
+    live(
+        mut r2,
+        mut readings,
+        "live/h1.json",
+        abba_json(
+            "abba-h1",
+            "hirsel-lead-1-proof-carrying-opt-facts",
+            "compiler/check_reuse",
+            ",\"lifecycle_stage\":\"landed\"",
+        ),
+        1010.0,
+    )
+    // Lead #8 dropped -> retired
+    live(
+        mut r2,
+        mut readings,
+        "live/h8.json",
+        abba_json(
+            "abba-h8",
+            "hirsel-lead-8-resumable-continuations",
+            "compiler/lower_place",
+            ",\"lifecycle_stage\":\"dropped\",\"retired_reason\":\"superseded by explicit state machine\"",
+        ),
+        1010.0,
+    )
+    // Invalid backward promotion in_flight -> lead on Lead #2 must be quarantined
+    let bad_override =
+        "{\"id\":\"hirsel-lead-2-static-effect-charge-spec\",\"kind\":\"hirsel_specific\",\"family\":\"static_effect_charge_specialization\",\"source\":\"strategy/fe598d40\",\"owner\":\"Compiler Core\",\"consumer\":\"runtime/task_scheduler\",\"hypothesis\":\"h\",\"prototype\":\"p\",\"expected_metric\":\"m\",\"duplicate_check\":\"d\",\"status\":\"lead\",\"evidence_path\":\"board-b-w2-closed-world-steps-leaf-20261228\",\"excess_cost\":1200,\"frequency\":1000}\n"
+    producer(mut r2, mut leads, "discovery-inputs/override.jsonl", bad_override)
+    finish(mut r2, take readings, take leads)
+
+    assert(list.len(r2.quarantine) == 1u64)
+    assert(string.contains(r2.quarantine[0].reason, "invalid Hirsel lead promotion"))
+    assert(list.len(r2.refusal_telemetry) == 1u64)
+    assert(
+        r2.refusal_telemetry[0].source_seam
+            == "compiler/hirsel-compiler/lower_inline.hirsel:1-11,129-180",
+    )
+    assert(
+        r2.refusal_telemetry[0].inline_rows_cap == 2046u64
+            && r2.refusal_telemetry[0].inline_targets_cap == 4u64,
+    )
+
+    let mut by_id: Map[String, HirselLead] = map.new()
+    for hl in r2.hirsel_leads {
+        map.insert(mut by_id, clone(hl.id), clone(hl))
+    }
+    let h1 = option.unwrap(map.get(by_id, "hirsel-lead-1-proof-carrying-opt-facts"))
+    assert(
+        h1.status == "landed"
+            && h1.promoted_from == Some("in_flight")
+            && h1.qualification_state == "retired",
+    )
+    let h2 = option.unwrap(map.get(by_id, "hirsel-lead-2-static-effect-charge-spec"))
+    assert(h2.status == "in_flight" && h2.qualification_state == "pending")
+    let h3 = option.unwrap(map.get(by_id, "hirsel-lead-3-ownership-scoped-regions"))
+    assert(
+        h3.status == "verified"
+            && h3.promoted_from == Some("lead")
+            && h3.qualification_state == "qualified",
+    )
+    let h4 = option.unwrap(map.get(by_id, "hirsel-lead-4-typed-store-query-fusion"))
+    assert(h4.status == "in_flight" && h4.qualification_state == "qualified")
+    let h8 = option.unwrap(map.get(by_id, "hirsel-lead-8-resumable-continuations"))
+    assert(h8.status == "dropped" && h8.qualification_state == "retired")
+
+    let md = markdown(r2)
+    assert(string.contains(
+        md,
+        "Hirsel-specific producer leads — separate from generic LLVM closure (8)",
+    ))
+    assert(string.contains(md, "Generic LLVM-class closure matrix (9 classes)"))
+    assert(string.contains(md, "lower_bounds.hirsel:73-140"))
+    assert(string.contains(md, "shadow_log.hirsel:36-64,164-237,240-258"))
+    assert(string.contains(md, "lower_place.hirsel:29-65,106-180"))
+    assert(string.contains(md, "lower_inline.hirsel:1-11,129-180"))
+}
+
+fn closed_target(target: String, h: u64, p: u64) -> TargetCodeEvidence {
+    let hf: f64 = float.from_int(h)
+    let pf: f64 = float.from_int(p)
+    TargetCodeEvidence(
+        target: clone(target),
+        triple: closure_target_triple(target),
+        status: "measured",
+        hirsel_instructions: Some(h),
+        peer_instructions: Some(p),
+        instruction_ratio: Some(hf / pf),
+        emitted_code_bytes_hirsel: Some(480u64),
+        emitted_code_bytes_peer: Some(472u64),
+        emitted_code_diff: "parity: +1 prologue insn",
+        explained_regression: None,
+        evidence_path: "evidence/closure/\(target).json",
+        measured_epoch: Some(1000.0),
+    )
+}
+
+fn all_passing_closure_matrix() -> ClosureMatrix {
+    let mut m = default_closure_matrix()
+    for i in 0u64 .. list.len(m.classes) {
+        for j in 0u64 .. list.len(m.classes[i].kernels) {
+            m.classes[i].kernels[j]
+                .targets = [
+                closed_target("x86-64", 1010u64, 1000u64),
+                closed_target("ARM64", 1020u64, 1000u64),
+                closed_target("Windows", 1030u64, 1000u64),
+            ]
+        }
+    }
+    m
+        .rounds = [
+        MiningRound(
+            round_id: "r1",
+            revision: "rev1",
+            reusable_generic_win_pct: 3.2,
+            winning_class: None,
+            note: "no reusable win >5%",
+        ),
+        MiningRound(
+            round_id: "r2",
+            revision: "rev2",
+            reusable_generic_win_pct: 4.5,
+            winning_class: None,
+            note: "no reusable win >5%",
+        ),
+        MiningRound(
+            round_id: "r3",
+            revision: "rev3",
+            reusable_generic_win_pct: 0.8,
+            winning_class: None,
+            note: "no reusable win >5%",
+        ),
+    ]
+    evaluate_closure_matrix(m)
+}
+
+@test
+fn closure_matrix_enforces_all_nine_classes_and_every_gate_condition(root: Dir) waits {
+    let closed = all_passing_closure_matrix()
+    assert(list.len(closed.classes) == 9u64)
+    assert(closed.gate.verdict == "CLOSED")
+    assert(closed.gate.all_classes_within_5pct)
+    assert(closed.gate.zero_unexplained_gt10pct_regressions)
+    assert(closed.gate.all_three_targets_agree)
+    assert(closed.gate.three_consecutive_no_win_rounds)
+
+    // 1. Fails CLOSED if any kernel > 5% over Rust/C
+    let mut over5 = clone(closed)
+    over5.classes[0].kernels[0].targets[0] = closed_target("x86-64", 1060u64, 1000u64)
+    let e1 = evaluate_closure_matrix(over5)
+    assert(e1.gate.verdict == "OPEN" && !e1.gate.all_classes_within_5pct)
+    assert(list.contains(e1.gate.open_classes, "const/select"))
+
+    // 2. Fails CLOSED if any unexplained > 10% regression exists
+    let mut over10 = clone(closed)
+    over10.classes[1].kernels[0].targets[1] = closed_target("ARM64", 1120u64, 1000u64)
+    let e2 = evaluate_closure_matrix(over10)
+    assert(
+        e2.gate.verdict == "OPEN"
+            && !e2.gate.zero_unexplained_gt10pct_regressions
+            && e2.gate.unexplained_gt10pct_count == 1u64,
+    )
+    assert(list.contains(e2.gate.open_classes, "CSE/load-store"))
+
+    // 3a. Fails CLOSED if ARM64 or Windows is missing
+    let mut no_arm = clone(closed)
+    no_arm.classes[4].kernels[0]
+        .targets = [
+        closed_target("x86-64", 1010u64, 1000u64),
+        closed_target("Windows", 1020u64, 1000u64),
+    ]
+    let e3a = evaluate_closure_matrix(no_arm)
+    assert(e3a.gate.verdict == "OPEN" && !e3a.gate.all_three_targets_agree)
+
+    // 3b. Fails CLOSED if Windows disagrees with x86-64/ARM64 (>5% spread)
+    let mut win_div = clone(closed)
+    win_div.classes[6].kernels[0]
+        .targets = [
+        closed_target("x86-64", 930u64, 1000u64),
+        closed_target("ARM64", 940u64, 1000u64),
+        closed_target("Windows", 1040u64, 1000u64),
+    ]
+    let e3b = evaluate_closure_matrix(win_div)
+    assert(
+        e3b.gate.verdict == "OPEN"
+            && e3b.gate.all_classes_within_5pct
+            && !e3b.gate.all_three_targets_agree,
+    )
+
+    // 4. Fails CLOSED if consecutive no-win rounds < 3
+    let mut short_streak = clone(closed)
+    short_streak.rounds[1].reusable_generic_win_pct = 5.5
+    let e4 = evaluate_closure_matrix(short_streak)
+    assert(
+        e4.gate.verdict == "OPEN"
+            && e4.gate.all_classes_within_5pct
+            && e4.gate.zero_unexplained_gt10pct_regressions
+            && e4.gate.all_three_targets_agree
+            && !e4.gate.three_consecutive_no_win_rounds
+            && e4.gate.consecutive_no_win_rounds == 1u64,
+    )
+
+    // End-to-end publication with closure-matrix.json, abba/, and refusals/
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let d = result.unwrap(std.dir.create_temp(root, mut name))
+    result.unwrap(std.dir.create_dir(d, "live"))
+    result.unwrap(std.dir.create_dir(d, "abba"))
+    result.unwrap(std.dir.create_dir(d, "refusals"))
+    put(d, "live/fresh.json", receipt(row("index", "wall_ms", "2", "1", "")))
+    put(d, "history.tsv", "\(HEADER)\n")
+    put(
+        d,
+        "abba/h3.json",
+        abba_json(
+            "abba-disk-h3",
+            "hirsel-lead-3-ownership-scoped-regions",
+            "compiler/ownership",
+            "",
+        ),
+    )
+    put(
+        d,
+        "refusals/inline.jsonl",
+        "{\"refusal_id\":\"inline.body_has_loop\",\"reason\":\"unsupported_expression_loop\",\"blocker\":\"Loop\",\"kind\":\"Unsupported\",\"consumer\":\"workloads/sparse\"}\n",
+    )
+    let mut cm_json = string.new()
+    let cm_fmt: std.json.Format[ClosureMatrix] = result.unwrap(std.json.interop(RejectUnknown))
+    result.unwrap(std.json.push_typed(mut cm_json, cm_fmt, clone(closed)))
+    put(d, "closure-matrix.json", cm_json)
+
+    result.unwrap(publish(d, 1010.0))
+    let out_json = read(d, "opportunities.json")
+    let out_md = read(d, "OPPORTUNITIES.md")
+    region g {
+        let doc = result.unwrap(std.json.parse(g, out_json))
+        assert(
+            option
+                .unwrap(std
+                .json
+                .as_text(option.unwrap(std.json.pointer(doc, "/closure_matrix/gate/verdict"))))
+                == "CLOSED",
+        )
+        assert(
+            option
+                .unwrap(std
+                .json
+                .array_len(option.unwrap(std.json.pointer(doc, "/closure_matrix/classes"))))
+                == 9u64,
+        )
+        assert(
+            option.unwrap(std.json.array_len(option.unwrap(std.json.pointer(doc, "/hirsel_leads"))))
+                == 8u64,
+        )
+        assert(
+            option
+                .unwrap(std.json.array_len(option.unwrap(std.json.pointer(doc, "/abba_receipts"))))
+                == 1u64,
+        )
+        assert(
+            option
+                .unwrap(std
+                .json
+                .array_len(option.unwrap(std.json.pointer(doc, "/refusal_telemetry"))))
+                == 1u64,
+        )
+    }
+    for part in [
+        "Generic LLVM-class closure matrix (9 classes) — Gate: **CLOSED**",
+        "const/select",
+        "CSE/load-store",
+        "bounds",
+        "inline/devirt",
+        "loop IV/strength reduction",
+        "vectorization",
+        "register pressure/spills",
+        "layout",
+        "division/crypto",
+        "inline.body_has_loop",
+        "abba-disk-h3",
+    ] {
+        assert(string.contains(out_md, part))
+    }
+    result.unwrap(std.dir.remove_all(root, name))
+}
