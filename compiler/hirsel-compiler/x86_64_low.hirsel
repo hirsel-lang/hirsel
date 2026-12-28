@@ -4320,6 +4320,211 @@ pkg fn bmi_inputs(mut ops: List[machine.Op]) {
     }
 }
 
+// Whether the word in `r` before op `at` is never read. A flag made a word in `r` keeps the
+// register's other bits only until the extension right after it.
+fn spent_word(
+    p: machine.Plan,
+    mut ins: List[u64],
+    mut scratch: BackendScratch,
+    i: u64,
+    at: u64,
+    r: u8,
+) -> bool {
+    if dead_word(p, mut ins, mut scratch, i, at, r) {
+        return true
+    }
+    let ops = view p.blocks[i].ops
+    let mut k = past(ops, at)
+    for _ in 0u64 .. 4 {
+        if k >= list.len(ops) {
+            return false
+        }
+        let next = past(ops, k + 1)
+        if let machine.SetBit(dst: d, ..) = ops[k] && d == r && next < list.len(ops) {
+            if let machine.Extend(dst: e, src: s, width: 1, signed: false) = ops[next] {
+                return e == r && s == r
+            }
+        }
+        let (reads, writes) = reg_effect(p, ops, k)
+        if !row_step(ops[k]) || (reads | writes) & reg_bit(r) != 0 {
+            return false
+        }
+        k = next
+    }
+    false
+}
+
+fn row_step(o: machine.Op) -> bool {
+    if let machine.Move(dst: machine.Reg(_), src: machine.Reg(_))
+        | machine.Imm(..)
+        | machine.Arith(..)
+        | machine.ArithImm(..)
+        | machine.SetBit(..)
+        | machine.Extend(..)
+        | machine.Address(..)
+        | machine.LoadAt(..)
+        | machine.StoreAt(..) = o {
+        true
+    } else {
+        false
+    }
+}
+
+// The op after the product at `j` that takes its high half from rdx, and the register that op
+// writes, when the high half can go straight to that register and rdx is not read again.
+fn high_half(
+    p: machine.Plan,
+    mut ins: List[u64],
+    mut scratch: BackendScratch,
+    i: u64,
+    j: u64,
+) -> Option[(u64, u8)] {
+    let ops = view p.blocks[i].ops
+    let machine.Wide(op: machine.UMul) = ops[j] else {
+        return None
+    }
+    let mut used = 0u64
+    let mut k = j
+    for _ in 0u64 .. 8 {
+        k = past(ops, k + 1)
+        if k >= list.len(ops) || !row_step(ops[k]) {
+            return None
+        }
+        let (reads, writes) = reg_effect(p, ops, k)
+        if reads & reg_bit(machine.RDX) == 0 {
+            used = used | reads | writes
+            if writes & reg_bit(machine.RDX) != 0 {
+                return None
+            }
+            continue
+        }
+        let d = if let Some((d, _)) = word_move(ops, k) {
+            if used == 0 {
+                return None
+            }
+            d
+        } else if let machine.Address(dst: d, at: x) = ops[k] {
+            if x.shift != 0 || x.offset != 0 || x.base == x.index || sum_regs(x) & reg_bit(d) != 0 {
+                return None
+            }
+            d
+        } else {
+            return None
+        }
+        if d == machine.RAX
+            || d == machine.RDX
+            || used & reg_bit(d) != 0
+            || !dead_word(p, mut ins, mut scratch, i, k + 1, machine.RDX) {
+            return None
+        }
+        return Some((k, d))
+    }
+    None
+}
+
+// Where the store of a sum stands when only the word of the sum's carry, made at op `j`, comes
+// between it and an addition that took the word from the same place.
+fn late_store(p: machine.Plan, i: u64, j: u64) -> Option[u64] {
+    let ops = view p.blocks[i].ops
+    let machine.SetBit(..) = ops[j] else {
+        return None
+    }
+    let load = preceding_op(ops, preceding_op(ops, j)?)?
+    let (_, writes) = reg_effect(p, ops, j)
+    let mut writes = writes
+    let mut k = past(ops, j + 1)
+    if k < list.len(ops) {
+        if let machine.Extend(..) = ops[k] {
+            let (_, wrote) = reg_effect(p, ops, k)
+            writes = writes | wrote
+            k = past(ops, k + 1)
+        }
+    }
+    let (_, x, sum) = memory_sum(ops, load, k)?
+    if (sum_regs(x) | reg_bit(sum)) & writes != 0 {
+        return None
+    }
+    Some(k)
+}
+
+fn raise_op(mut ops: List[machine.Op], from: u64, to: u64) {
+    let moved = ops[from]
+    let mut k = from
+    while k > to {
+        ops[k] = ops[k - 1]
+        k -= 1
+    }
+    ops[to] = moved
+}
+
+// Name a product's high half right after the product, and put the sum of a word in memory back
+// before its carry is read, so that the encoder finds each beside the op that can take it.
+// Neither a copy nor a store changes the flags.
+fn row_inputs(mut p: machine.Plan, mut ins: List[u64], mut scratch: BackendScratch, i: u64) {
+    scratch.tail.block = int.U64_MAX
+    let mut j = 0u64
+    while j < list.len(p.blocks[i].ops) {
+        if let Some((k, d)) = high_half(p, mut ins, mut scratch, i, j) {
+            if let machine.Address(at: x, ..) = p.blocks[i].ops[k] {
+                let mut x = x
+                if x.base == machine.RDX {
+                    x.base = d
+                } else {
+                    x.index = d
+                }
+                p.blocks[i].ops[k] = machine.Address(dst: d, at: x)
+                list.insert(
+                    mut p.blocks[i].ops,
+                    j + 1,
+                    machine.Move(dst: machine.Reg(d), src: machine.Reg(machine.RDX)),
+                )
+            } else {
+                raise_op(mut p.blocks[i].ops, k, j + 1)
+            }
+            scratch.tail.block = int.U64_MAX
+        } else if let Some(k) = late_store(p, i, j) {
+            raise_op(mut p.blocks[i].ops, k, j)
+            scratch.tail.block = int.U64_MAX
+        }
+        j += 1
+    }
+    scratch.tail.block = int.U64_MAX
+}
+
+// The register added to a word in memory, the word's place, and the register the sum is in, when
+// op `load` loads that word, the next op adds to it and op `store` puts the sum back.
+fn memory_sum(ops: List[machine.Op], load: u64, store: u64) -> Option[(u8, machine.Sum, u8)] {
+    let machine.LoadAt(dst: r, at: x, width: 8, ..) = ops[load] else {
+        return None
+    }
+    let k = past(ops, load + 1)
+    if r >= 16 || k >= store || store >= list.len(ops) {
+        return None
+    }
+    let machine.Arith(op: machine.Add, dst: d, src: s) = ops[k] else {
+        return None
+    }
+    let machine.StoreAt(src: t, at: y, width: 8) = ops[store] else {
+        return None
+    }
+    if t != d
+        || d == s
+        || r != d && r != s
+        || y != x
+        || sum_regs(x) & (reg_bit(r) | reg_bit(d)) != 0 {
+        return None
+    }
+    Some((
+        if r == s {
+            d
+        } else {
+            s
+        },
+        x,
+        d,
+    ))
+}
+
 // The words in held can differ only above bit five. Copies and wrapping
 // addition/subtraction preserve this relation, and a final mask restores
 // the whole word. A carry, overflow or other flag reader needs the full inputs.
@@ -4930,6 +5135,34 @@ fn sink_factors(p: machine.Plan, exits: NativeExits) -> Option[machine.Plan] {
     take out
 }
 
+// The product at op `k` with the word loaded into `r` from `x` right before it read from memory.
+fn memory_product(ops: List[machine.Op], k: u64, r: u8, x: machine.Sum) -> Option[Bmi] {
+    let mut t = bmi_product(ops, k)?
+    if prefer_mul(ops, t) || x.base == machine.NO_REG {
+        return None
+    }
+    let mut ready = false
+    if let Factor(f) = t.input {
+        if (f == r) == (t.src == r) {
+            return None
+        }
+        let other = if f == r {
+            t.src
+        } else {
+            f
+        }
+        t.input = Factor(other)
+        ready = other == machine.RDX
+    } else if t.src != r {
+        return None
+    }
+    // The factor goes to rdx before the place is read.
+    if !ready && sum_regs(x) & reg_bit(machine.RDX) != 0 {
+        return None
+    }
+    Some(t)
+}
+
 fn scalar_operand(
     mut a: Asm,
     p: machine.Plan,
@@ -4972,6 +5205,32 @@ fn scalar_operand(
                     op(mut a, p, At(block: i, op: j), load)?
                     low_op(mut a, [0xF7], 4, other, true, false)?
                     return Ok(Some(end))
+                }
+            }
+        }
+        if v3 && r < 16 && width == 8 {
+            let store = past(ops, k + 1)
+            if let Some((s, y, sum)) = memory_sum(ops, j, store) {
+                if store < limit
+                    && spent_word(p, mut ins, mut scratch, i, store + 1, r)
+                    && dead_word(p, mut ins, mut scratch, i, store + 1, sum) {
+                    sum_op(mut a, (false, true, [0x01]), s, y)?
+                    return Ok(Some(store + 1))
+                }
+            }
+            if let Some(t) = memory_product(ops, k, r, x) {
+                if list.is_empty(ins) {
+                    find_live_ins(p, mut ins, mut scratch)
+                }
+                if t.end <= limit
+                    && (
+                        r == t.dst
+                            || r == t.other
+                            || spent_word(p, mut ins, mut scratch, i, t.end, r)
+                    )
+                    && live_at(p, ins, mut scratch.tail, i, t.end) & t.dead == 0 {
+                    bmi_load_op(mut a, t, x)?
+                    return Ok(Some(t.end))
                 }
             }
         }

@@ -1005,6 +1005,242 @@ fn x86_extracted_bits_are_already_booleans_but_their_comparison_flags_can_escape
     }
 }
 
+// Run straight code of 64-bit products and carries, read from the instruction set manual, up to
+// its return, and count the instructions that ran.
+fn row_exec(code: Bytes, mut regs: List[u64], mut mem: Map[u64, u64]) -> u64 {
+    let mut pc = 0u64
+    let mut carry = false
+    let mut steps = 0u64
+    let rdx = int.widen::[u8, u64](machine.RDX)
+    while code[pc] != 0xC9 && code[pc] != 0xC3 {
+        steps += 1
+        let mulx = code[pc] == 0xC4
+        let mut rex = 0u8
+        let mut lower = 0u64
+        if mulx {
+            lower = int.widen(~(code[pc + 2] >> 3) & 15)
+            assert(code[pc + 1] & 31 == 2 && code[pc + 2] & 0x87 == 0x83 && code[pc + 3] == 0xF6)
+            rex = (code[pc + 1] ^ 0xE0) >> 5
+            pc += 3
+        } else if code[pc] & 0xF0 == 0x40 {
+            rex = code[pc]
+            pc += 1
+        }
+        let mut op: u64 = int.widen(code[pc])
+        pc += 1
+        if op == 0x0F {
+            op = 0x0F00 + int.widen(code[pc])
+            pc += 1
+        }
+        if op >= 0xB8 && op <= 0xBF {
+            assert(rex & 8 == 0)
+            regs[op & 7 | int.widen(rex & 1) << 3] = int.widen(list.word_le::[u32](code, pc))
+            pc += 4
+            continue
+        }
+        let m = code[pc]
+        let mut addr: Option[u64] = None
+        let reg: u64 = int.widen((m >> 3) & 7 | ((rex >> 2) & 1) << 3)
+        let rm: u64 = int.widen(m & 7 | (rex & 1) << 3)
+        if m >> 6 == 3 {
+            pc += 1
+        } else {
+            let (_, at, len) = copy_operand(code, pc, rex, regs)
+            addr = Some(at)
+            pc += len
+        }
+        let old = if let Some(at) = addr {
+            copy_mem(mem, at)
+        } else {
+            regs[rm]
+        }
+        if mulx {
+            let (high, low) = int.mul_wide(regs[rdx], old)
+            regs[lower] = low
+            regs[reg] = high
+            continue
+        }
+        let mut result: Option[u64] = None
+        if op == 0x89 {
+            result = Some(regs[reg])
+        } else if op == 0x8B {
+            regs[reg] = old
+        } else if op == 0x8D {
+            regs[reg] = option.unwrap(addr)
+        } else if op == 0x31 {
+            result = Some(old ^ regs[reg])
+            carry = false
+        } else if op == 0x0F92 {
+            result = Some(
+                old & ~255u64
+                    | if carry {
+                        1
+                    } else {
+                        0
+                    },
+            )
+        } else if op == 0x0FB6 {
+            regs[reg] = old & 255
+        } else if op == 0xF7 {
+            assert(reg & 7 == 4)
+            let (high, low) = int.mul_wide(regs[0], old)
+            regs[0] = low
+            regs[rdx] = high
+            carry = high != 0
+        } else if op == 0x01 || op == 0x11 {
+            let (sum, out) = int.add_carry(old, regs[reg], carry && op == 0x11)
+            result = Some(sum)
+            carry = out
+        } else if op == 0x03 || op == 0x13 {
+            let (sum, out) = int.add_carry(regs[reg], old, carry && op == 0x13)
+            regs[reg] = sum
+            carry = out
+        } else if op == 0x83 {
+            assert(reg & 7 == 0 || reg & 7 == 2)
+            let n = sign_extended(int.widen(int.truncate::[u8, i8](code[pc])))
+            pc += 1
+            let (sum, out) = int.add_carry(old, n, carry && reg & 7 == 2)
+            result = Some(sum)
+            carry = out
+        } else {
+            fail("unexpected row byte \(op) at \(pc)")
+        }
+        if let Some(word) = result {
+            if let Some(at) = addr {
+                map.insert(mut mem, at, word)
+            } else {
+                regs[rm] = word
+            }
+        }
+    }
+    steps
+}
+
+// One limb of a row: w + m * q + c, whose low word goes back to w and whose high word is the
+// next carry. No choice of words overflows two words.
+@test
+fn x86_v3_rows_read_a_limb_in_the_product_and_add_to_a_limb_in_memory() {
+    let b = rv_finish(load("graph v1\nvalues 1\nb0(v0):\n  return v0\n"))
+    let (_, _, take live) = result.unwrap(direct.native_selection(b))
+    let edges = [0u64, 1u64, 1u64 << 63, int.U64_MAX]
+    // The rows that keep the word in memory only, those that need it in a register too, one that
+    // puts the sum elsewhere, and one whose limb is found through the register of the factor.
+    for (
+        swapped,
+        kept,
+        away,
+        through,
+    ) in [
+        (false, false, false, false),
+        (true, false, false, false),
+        (false, true, false, false),
+        (false, false, true, false),
+        (false, false, false, true),
+    ] {
+        let from = machine.Sum(
+            base: if through {
+                machine.RDX
+            } else {
+                machine.RDI
+            },
+            index: machine.R9,
+            shift: 3,
+            offset: 8,
+        )
+        let into = machine.Sum(base: machine.RSI, index: machine.R9, shift: 3, offset: 0)
+        let mut out = into
+        if away {
+            out.offset = -8
+        }
+        let (first, second) = if swapped {
+            (machine.RDI, machine.RCX)
+        } else {
+            (machine.RCX, machine.RDI)
+        }
+        let p = word_sequence([
+            machine.LoadAt(dst: machine.RDI, at: from, width: 8, signed: false),
+            br_move(machine.RAX, first),
+            br_move(machine.R10, second),
+            machine.Wide(op: machine.UMul),
+            machine.Arith(op: machine.Add, dst: machine.R8, src: machine.RAX),
+            machine.SetBit(dst: machine.RDI, cond: machine.Below),
+            machine.Extend(dst: machine.RDI, src: machine.RDI, width: 1, signed: false),
+            br_move(machine.RCX, machine.RDX),
+            machine.Arith(op: machine.Add, dst: machine.RCX, src: machine.RDI),
+            machine.LoadAt(dst: machine.RDI, at: into, width: 8, signed: false),
+            machine.Arith(op: machine.Add, dst: machine.R8, src: machine.RDI),
+            machine.SetBit(dst: machine.RDI, cond: machine.Below),
+            machine.Extend(dst: machine.RDI, src: machine.RDI, width: 1, signed: false),
+            machine.StoreAt(src: machine.R8, at: out, width: 8),
+            machine.Address(
+                dst: machine.RAX,
+                at: machine.Sum(base: machine.RDI, index: machine.RCX, shift: 0, offset: 0),
+            ),
+            if kept {
+                machine.Arith(op: machine.Xor, dst: machine.RAX, src: machine.R8)
+            } else {
+                br_move(machine.RAX, machine.RAX)
+            },
+        ])
+        let base = code_of(result.unwrap(x86_64.encode_target(b, live, clone(p), 0, false)))
+        let fast = code_of(result.unwrap(x86_64.encode_target(b, live, clone(p), 0, true)))
+        assert(result.is_ok(direct_check.decode(fast)))
+        let codes = [take base, take fast]
+        for m in edges {
+            for q in edges {
+                for c in edges {
+                    for w in edges {
+                        let (high, low) = int.mul_wide(m, q)
+                        let (some, over) = int.add_carry(low, c, false)
+                        let (sum, more) = int.add_carry(some, w, false)
+                        let top = int.add_carry(int.add_carry(high, 0, over).0, 0, more).0
+                        let mut ran: List[u64] = []
+                        for code in view codes {
+                            let mut regs = list.filled(16, 0u64)
+                            regs[int.widen(from.base)] = 4096
+                            regs[int.widen(machine.RSI)] = 8192
+                            regs[int.widen(machine.R9)] = 2
+                            regs[int.widen(machine.RCX)] = q
+                            regs[int.widen(machine.R8)] = c
+                            let mut mem: Map[u64, u64] = map.new()
+                            map.insert(mut mem, 4096 + 24, m)
+                            map.insert(mut mem, 8192 + 16, w)
+                            list.push(mut ran, row_exec(code, mut regs, mut mem))
+                            assert(
+                                regs[0]
+                                    == if kept {
+                                        top ^ sum
+                                    } else {
+                                        top
+                                    },
+                            )
+                            assert(
+                                copy_mem(
+                                    mem,
+                                    if away {
+                                        8192 + 8
+                                    } else {
+                                        8192 + 16
+                                    },
+                                )
+                                    == sum,
+                            )
+                            if away {
+                                assert(copy_mem(mem, 8192 + 16) == w)
+                            }
+                        }
+                        // Neither limb is loaded on its own, no copy of the high half is made,
+                        // and no carry becomes a word.
+                        if !kept && !away && !through {
+                            assert(ran[1] + 5 <= ran[0])
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 @test
 fn x86_v3_rotations_fold_the_copy_into_a_distinct_destination() {
     let b = rv_finish(load("graph v1\nvalues 1\nb0(v0):\n  return v0\n"))
