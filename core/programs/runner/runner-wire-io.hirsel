@@ -1821,32 +1821,52 @@ fn shared_call_released[C: send](
     released: ReleasedCall,
     mut now: Option[u64],
 ) -> bool {
+    if !shared_call_settled(mut shared.settling, released) {
+        return false
+    }
+    shared_calls_finished(
+        mut shared,
+        released.epoch,
+        CreditAmount(calls: 1u64, byte_count: int.widen(released.byte_count)),
+        released.reply_max,
+        mut now,
+    )
+    true
+}
+
+fn shared_call_settled(mut settling: Map[(u64, u64), ()], released: ReleasedCall) -> bool {
     let item = (released.epoch, released.sequence)
-    if let Some(_) = map.remove(mut shared.settling, item) {
-        let at = match now {
-            Some(ts) => ts,
-            None => {
-                let ts = host.mono_ns(shared.clock)
-                now = Some(ts)
-                ts
-            },
-        }
-        credit_finished(
-            mut shared.ledger,
-            released.epoch,
-            CreditAmount(calls: 1u64, byte_count: int.widen(released.byte_count)),
-            int.widen(released.reply_max),
-        )
-        credit_floor_finished(mut shared.ledger, released.epoch, at)
+    if option.is_some(map.remove(mut settling, item)) {
         return true
     }
-    map.insert(mut shared.settling, item, ())
+    map.insert(mut settling, item, ())
     false
+}
+
+fn shared_calls_finished[C: send](
+    mut shared: WireShared[C],
+    epoch: u64,
+    amount: CreditAmount,
+    reply_max: u32,
+    mut now: Option[u64],
+) {
+    let at = match now {
+        Some(ts) => ts,
+        None => {
+            let ts = host.mono_ns(shared.clock)
+            now = Some(ts)
+            ts
+        },
+    }
+    credit_finished(mut shared.ledger, epoch, amount, int.widen(reply_max))
+    credit_floor_finished(mut shared.ledger, epoch, at)
 }
 
 // Settles the parts a row's turn freed, in the serve task that owns the ledger, with no
 // message: each part is ended here, once. The place publish waits for the end of the serve
-// turn (shared_publish_settled), so the rows stepped together share one Credit.
+// turn (shared_publish_settled), so the rows stepped together share one Credit. A call whose
+// two parts lie together needs no settling mark, and a run of calls with one session and one
+// reply bound enters the ledger as one amount.
 fn shared_settle[C: send](mut shared: WireShared[C], mut freed: List[CreditPart]) {
     if list.len(freed) == 0u64 {
         return
@@ -1854,12 +1874,37 @@ fn shared_settle[C: send](mut shared: WireShared[C], mut freed: List[CreditPart]
     let mut now: Option[u64] = None
     let mut parts = replace(mut freed, list.new())
     list.reverse(mut parts)
+    let mut run = NO_CREDIT
+    let mut run_epoch = 0u64
+    let mut run_max = 0u32
     while let Some(take part) = list.pop(mut parts) {
         let CreditPart(epoch, sequence, byte_count, reply_max, ..) = take part
-        let released = ReleasedCall(epoch, sequence, byte_count, reply_max)
-        if shared_call_released(mut shared, released, mut now) {
-            shared.unpublished = true
+        let last = list.len(parts)
+        let whole = if last != 0u64
+            && parts[last - 1u64].epoch == epoch
+            && parts[last - 1u64].sequence == sequence {
+            let CreditPart(..) = option.unwrap(list.pop(mut parts))
+            true
+        } else {
+            shared_call_settled(
+                mut shared.settling,
+                ReleasedCall(epoch, sequence, byte_count, reply_max),
+            )
         }
+        if !whole {
+            continue
+        }
+        if run.calls != 0u64 && (epoch != run_epoch || reply_max != run_max) {
+            shared_calls_finished(mut shared, run_epoch, run, run_max, mut now)
+            run = NO_CREDIT
+        }
+        run_epoch = epoch
+        run_max = reply_max
+        run = credit_add(run, CreditAmount(calls: 1u64, byte_count: int.widen(byte_count)))
+    }
+    if run.calls != 0u64 {
+        shared_calls_finished(mut shared, run_epoch, run, run_max, mut now)
+        shared.unpublished = true
     }
     if map.len(shared.settling) == 0u64 {
         shared.settling = map.new()
