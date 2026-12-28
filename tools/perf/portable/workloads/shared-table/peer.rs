@@ -43,13 +43,10 @@ fn service_id(n: u64) -> u64 {
 
 fn slot_of(slots: &[Service], id: u64) -> usize {
     let mut at = (id >> 32) as usize % SLOTS;
-    for _ in 0..SLOTS {
-        if slots[at].id == id || slots[at].id == 0 {
-            return at;
-        }
+    while slots[at].id != id && slots[at].id != 0 {
         at = (at + 1) % SLOTS;
     }
-    panic!("the table is full")
+    at
 }
 
 fn registry() -> Vec<Service> {
