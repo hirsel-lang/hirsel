@@ -201,7 +201,8 @@ storage, unused cause cell and unused grant), and the blocks its fields own stay
 with them. There is no `forget`. A finalizer has a unit result and no `?` of its own; the
 functions it calls may use `?` inside them. It is a shield: it observes no cancellation
 ([CONC-7](tasks.md#conc-7-cancellation-points)), though it may call `waits` operations, and
-it may spawn from its grant. It uses only the capabilities stored in the resource and its grant
+it may spawn from its grant. A [forced end of a packed Place](launch.md#the-launcher) is the
+exception: its last step also cancels the waits of cleanup. It uses only the capabilities stored in the resource and its grant
 ([MEM-27](budgets.md#mem-27-finalizer-grants)); it cannot move, copy or return the
 resource. The grants it reaches belong to the function whose literal makes the resource
 ([CAP-10](capabilities.md#cap-10-reachability)).

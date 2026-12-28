@@ -21,7 +21,8 @@ The launcher admits Places to the pool under the verified release's
 [serving executor](launch.md#the-launcher) and the pool import mask (PACK-7).
 The operator may choose Process for independent hard kill or confidentiality from pool neighbours. A hardware
 fault in loaded serving code retires the pack host process and ends every Place
-it serves (PACK-9).
+it serves (PACK-9). So does a pack host process that no longer answers when one of its
+Places is [killed](launch.md#the-launcher).
 
 ## PACK-1: Trust
 

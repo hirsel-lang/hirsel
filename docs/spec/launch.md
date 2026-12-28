@@ -4829,11 +4829,19 @@ or replacement. A forced end supplies no clean report. Other Places in the pool 
 their routes, Store handles and executions. A pool process
 loss ends each of its live children without a clean report.
 
+The pool process answers every `Kill`. If it answers nothing for 5 s after one, it runs
+none of its Places, and the launcher ends it with all of them. A process that is slow but
+answers in that time is kept. The launcher reports each end once the process is gone and its
+memory is released, with the status "worker did not answer" and the process ID. It is not a
+failure of the Place, so its restart delay does not grow. Until then a start into that pool is
+refused. As after any forced end, each Store opens again with every acknowledged write.
+
 **A run stop reaches a computing Place.** After `Kill`, each task of the execution takes at
 most 65,536 more steps ([MEM-30](budgets.md#mem-30-step-bounds)) and then ends `Cancelled`,
 whatever step bounds are current and also in cleanup, which other cancellation leaves alone.
-The stop charges no step that was not taken. Cleanup that waits is not interrupted: it
-continues when its wait ends. One runtime call that copies or hashes bytes completes before
+The stop charges no step that was not taken. Cleanup that waits may go on for 2 s after
+`Kill`. Then its waits, and those of the tasks it cleans up, end `Cancelled`, as does each later
+wait. A disk write that has started finishes first. One runtime call that copies or hashes bytes completes before
 the stop is seen, because half a result could leave the program's state wrong. The Place's memory
 limit bounds its length. With 1.6 GB, which fills the default Place `build.root_limit`, on a
 loaded 2 GHz x86-64 server core, a copy or fill took up to 0.5 s, CRC-32 0.3 s, XXH3 0.5 s,
@@ -5036,6 +5044,7 @@ read it from the same serving record. Fleet's claim protocol is specified in
   Store. On `Retire`, calls still waiting for a member are refused as gone. A dispatched call
   keeps its reply route to the caller while the member stops, subject to its deadline and the
   caller's consent. If the member is still there after `stall_ms`, the launcher kills it.
+  The group is gone only when every child has ended.
   The outcome of each unanswered dispatched call is then unknown. A child that has not opened
   a Store, or whose process has not started, may never answer a stop, so the launcher kills it at
   once.

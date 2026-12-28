@@ -43,6 +43,11 @@ fn pool_check_image_changed() -> u64 noalloc {
     19
 }
 
+@private_kernel
+fn pool_check_worker_silent() -> u64 noalloc {
+    21
+}
+
 const pack_check: Inline[u64, 2] = [0x6568632d6b636170, 0x6b63]
 
 const pack_worker: Inline[u64, 2] = [0x726f772d6b636170, 0x72656b]
@@ -312,7 +317,35 @@ fn signal_slot(pool: u64, op: u64, signal: u64) noalloc {
     if rt.load64(slot_link(pool, op)) != 0 {
         let data = [op, signal]
         let sent = send_all(rt.borrow(PackedPool, pool).channel, rt.ptr(data), 16)
+        let worker = rt.borrow_mut(PackedPool, pool)
+        if signal == 9 && worker.killed == 0 {
+            worker.unanswered = worker.unanswered + 1
+            if worker.answer_by == 0 {
+                worker.answer_by = now_custody() + 5000
+            }
+        }
     }
+}
+
+// A worker answers a kill as soon as it has read it, however long the Place then takes. One
+// that is stopped or stuck never does, and then only its process can be ended.
+@private_kernel
+fn pool_answered(pool: u64) noalloc {
+    let worker = rt.borrow_mut(PackedPool, pool)
+    if worker.unanswered != 0 {
+        worker.unanswered = worker.unanswered - 1
+        worker.answer_by = if worker.unanswered == 0 {
+            0
+        } else {
+            now_custody() + 5000
+        }
+    }
+}
+
+@private_kernel
+fn pool_silent(pool: u64) -> bool noalloc {
+    let worker = rt.borrow(PackedPool, pool)
+    worker.killed != 0 || (worker.answer_by != 0 && remaining(worker.answer_by) == 0)
 }
 
 @private_kernel
@@ -405,6 +438,7 @@ fn quarantine_worker_fault(s: u64, first: u64, exit: u64) -> bool noalloc {
 fn end_pool(s: u64, node: u64, report: bool) -> bool noalloc {
     let pool = node_pool(node)
     let out = rt.stack_alloc(bytes[CustodyExit], 8)
+    let pid = rt.borrow(ServingChild, node).pid
     close_fd(rt.borrow(PackedPool, pool).channel)
     if !wait_event(rt.u64(rt.borrow(ServingChild, node).pidfd), 1, 1000) {
         kill_node(s, node)
@@ -412,6 +446,13 @@ fn end_pool(s: u64, node: u64, report: bool) -> bool noalloc {
     let mut ok = end_node(s, node, out)
     if report && ok {
         ok = quarantine_worker_fault(s, rt.borrow(PackedPool, pool).slots, out)
+        let exit = rt.borrow_mut(CustodyExit, out)
+        if rt.borrow(PackedPool, pool).killed != 0
+            && exit.reason == 1
+            && (exit.status & 0xffffffff) == 9 {
+            exit.reason = 3
+            exit.status = (exit.status & 0xffffffff00000000) | pid
+        }
     }
     while rt.borrow(PackedPool, pool).slots != 0 {
         let op = rt.borrow(PackedSlot, rt.borrow(PackedPool, pool).slots).op
@@ -448,6 +489,9 @@ fn pool_event(s: u64, node: u64) -> bool noalloc {
     let data = rt.stack_alloc(bytes[PackedExit], 8)
     let n = os_receive(rt.borrow(PackedPool, pool).channel, data, bytes[PackedExit])
     if n == 0 - 4 || n == os_again() {
+        true
+    } else if n == 16 {
+        pool_answered(pool)
         true
     } else if n != bytes[PackedExit] {
         end_pool(s, node, true)
@@ -678,6 +722,8 @@ fn packed_start(
     let mut keep_image = false
     let mut code = if key == args - 1 || (counts & 0xffffffff) == 0 {
         pool_refused(pool_check_bad_start(), 0)
+    } else if existing != 0 && pool_silent(existing) {
+        pool_refused(pool_check_worker_silent(), 0)
     } else if refused != 0 {
         refused
     } else if cached {
