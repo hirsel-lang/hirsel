@@ -4,7 +4,7 @@ fn listener_at(s: u64, id: u64) -> u64 noalloc {
     let session = rt.borrow(ServingSession, s)
     let mut i = 0
     let mut found = 0
-    while found == 0 && i < session.listener_count {
+    while id != 0 && found == 0 && i < session.listener_count {
         let row = session.listeners + i * bytes[CustodyListener]
         if rt.borrow(CustodyListener, row).id == id {
             found = row
@@ -43,29 +43,92 @@ fn open_listener(addr: u64, n: u64, out: u64) -> u64 noalloc {
     }
 }
 
+// Keep the socket in custody from the first bind. A later BindListener claims the
+// matching loopback socket once, then follows the usual handover and retirement path.
 @private_kernel
-fn bind_listener(s: u64, id: u64, addr: u64, n: u64) -> bool noalloc {
+fn add_listener(s: u64, id: u64, addr: u64, n: u64, reserved: u64) -> u64 noalloc {
     let session = rt.borrow_mut(ServingSession, s)
     let fd = rt.stack_alloc(8, 8)
     if session.listeners == 0 {
         session.listeners = mapped(listener_limit() * bytes[CustodyListener])
     }
     let count = session.listener_count
-    if bad(session.listeners) || listener_at(s, id) != 0 {
-        false
+    if bad(session.listeners) || count == listener_limit() {
+        24
     } else {
-        let error = if count == listener_limit() {
-            24
-        } else {
-            open_listener(addr, n, fd)
-        }
+        let error = open_listener(addr, n, fd)
         if error == 0 {
             let row = session.listeners + count * bytes[CustodyListener]
             rt.store64(row + rt.offset_of(CustodyListener, id), id)
+            rt.store64(row + rt.offset_of(CustodyListener, reserved_port), reserved)
             rt.store64(row + rt.offset_of(CustodyListener, holder), 0)
             rt.store32(row + rt.offset_of(CustodyListener, socket), rt.load64(fd))
             rt.store32(row + rt.offset_of(CustodyListener, watched), 0)
             session.listener_count = count + 1
+        }
+        error
+    }
+}
+
+type LoopbackAddress {
+    family: u16,
+    port_high: u8,
+    port_low: u8,
+    host: u32,
+    padding: u64,
+}
+
+@private_kernel
+fn reserve_dev_listeners(s: u64, ports: u64) -> bool noalloc {
+    let addr = rt.stack_alloc(bytes[LoopbackAddress], 8)
+    rt.zero(addr, bytes[LoopbackAddress])
+    rt.store16(addr + rt.offset_of(LoopbackAddress, family), 2)
+    rt.store32(addr + rt.offset_of(LoopbackAddress, host), 0x0100007f)
+    let mut rest = ports
+    let mut ok = true
+    while ok && rt.load8(rest) == 44 {
+        let begin = rest + 1
+        rest = find(begin, 44)
+        let port = number(begin, rest, 65535)
+        rt.store8(addr + rt.offset_of(LoopbackAddress, port_high), port >> 8)
+        rt.store8(addr + rt.offset_of(LoopbackAddress, port_low), port)
+        ok = port != 0 && add_listener(s, 0, addr, bytes[LoopbackAddress], port) == 0
+    }
+    ok
+}
+
+@private_kernel
+fn claim_dev_listener(s: u64, id: u64, addr: u64, n: u64) -> bool noalloc {
+    let session = rt.borrow(ServingSession, s)
+    let port = network_port(addr)
+    let mut found = false
+    if n == bytes[LoopbackAddress]
+        && rt.load16(addr + rt.offset_of(LoopbackAddress, family)) == 2
+        && rt.load32(addr + rt.offset_of(LoopbackAddress, host)) == 0x0100007f
+        && port != 0 {
+        let mut i = 0
+        while !found && i < session.listener_count {
+            let row = rt.borrow_mut(CustodyListener, session.listeners + i * bytes[CustodyListener])
+            if row.reserved_port == port {
+                row.id = id
+                row.reserved_port = 0
+                found = true
+            }
+            i = i + 1
+        }
+    }
+    found
+}
+
+@private_kernel
+fn bind_listener(s: u64, id: u64, addr: u64, n: u64) -> bool noalloc {
+    if id == 0 || listener_at(s, id) != 0 {
+        false
+    } else {
+        let error = if claim_dev_listener(s, id, addr, n) {
+            0
+        } else {
+            add_listener(s, id, addr, n, 0)
         }
         custody_reply(s, 7, id, network_port(addr), error)
     }

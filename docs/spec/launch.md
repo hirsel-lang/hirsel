@@ -1645,8 +1645,9 @@ in an argument, a file or a variable. A release approves the grants the App decl
 Exec and Foreign grants, new classes and migrations, which it reports as held.
 
 An App session takes `--member`, `--port`, `--no-reload`, `--json` and program arguments. It
-refuses the other options, a selected job or local program, a site, an interface binding
-between members, a policy and a readiness rule before it starts the host. A foreground program
+refuses the other options, a selected job or local program, a site, a policy and a readiness
+rule before it starts the host. A Place can take the HTTP origins of other selected Places
+through `app.argument`. A foreground program
 starts in the App's workspace directory, as under `hirsel run`, and
 can take the HTTP address of one Place. Dev refuses any other address it asks for.
 It refuses an entry function other than `main.main`, and an `app.root_limit` that the Place's own
@@ -1727,9 +1728,10 @@ ends its connection, so the browser's next request is routed again. Dev reports 
 - **Dev state and status.** The `addresses` object of every member an edge routes to
   carries `"edges":{NAME:ADDRESS}`. A member with no edge has `"edges":{}`.
 
-Typed endpoint bindings in [`app.hirsel`](app.md#app-4-invocation-capability-checks-and-input-binding)
-(`app.argument`, `app.program_input`, `app.optional`, `app.require`, `app.private_env`) deliver a
-selected member's or published site's bound address or origin to its consumers.
+Dev binds all selected Place listeners before starting a member. Each `app.argument`
+delivers the provider's HTTP origin in declaration order. The same addresses apply after
+an edit. Dev refuses an unserved required endpoint by name before launch. It does not yet
+deliver environment bindings to Places or arguments to hosted programs.
 Program arguments after `--` require one selected Place and follow its member arguments.
 Among them, an argument that is exactly `{listen}` becomes the Place's own public address
 and one that is exactly `{origin}` becomes `http://` followed by it. In an App session with a
