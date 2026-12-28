@@ -11,6 +11,7 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/select.h>
 #include <sys/stat.h>
@@ -549,7 +550,7 @@ static WIN void finish(unsigned status) {
 
 // Real loopback traffic. Translate Winsock's counted arrays to POSIX bitsets
 // and compact the results, including the connect exception set, in place.
-static unsigned char open_fd[FD_SETSIZE];
+static unsigned char open_fd[FD_SETSIZE], reset_fd[FD_SETSIZE];
 static unsigned peak_read, mixed, timeouts, probes, accepts, received, sent;
 static unsigned clock_bound, socket_bound, capped, udp_sends, udp_reads;
 
@@ -560,6 +561,7 @@ static int checked_fd(uint64_t s) {
 static uint64_t track_fd(int fd) {
     CHECK(fd >= 0 && fd < FD_SETSIZE && !open_fd[fd]);
     open_fd[fd] = 1;
+    reset_fd[fd] = 0;
     ++created;
     return fd;
 }
@@ -570,6 +572,13 @@ static int socket_result(int result) {
         last_error = gone ? 10054 : 10035;
     }
     return result;
+}
+// A reset discards what a Winsock peer had not read yet. POSIX still reads it.
+static int socket_reset(int fd, int code) {
+    struct pollfd at = {fd, 0, 0};
+    if (tls_live_guest && poll(&at, 1, 0) == 1 && (at.revents & POLLERR)) reset_fd[fd] = 1;
+    if (reset_fd[fd]) last_error = code;
+    return reset_fd[fd];
 }
 static WIN uint64_t posix_open(int family, int type, int protocol) {
     CHECK(family == AF_INET && (type == SOCK_STREAM || type == SOCK_DGRAM) && !protocol);
@@ -644,11 +653,13 @@ static WIN uint64_t posix_accept(uint64_t s, struct sockaddr *addr, socklen_t *l
     return fd < 0 ? UINT64_MAX : track_fd(fd);
 }
 static WIN int posix_send(uint64_t s, void *data, int n, int flags) {
+    if (socket_reset(checked_fd(s), 10053)) return -1;
     int rc = socket_result(send(checked_fd(s), data, n, flags | MSG_NOSIGNAL));
     if (rc > 0) sent += rc;
     return rc;
 }
 static WIN int posix_recv(uint64_t s, void *data, int n, int flags) {
+    if (socket_reset(checked_fd(s), 10054)) return -1;
     int rc = socket_result(recv(checked_fd(s), data, n, flags));
     if (rc > 0) received += rc;
     return rc;
@@ -1878,7 +1889,7 @@ static WIN void task_sleep(uint32_t ms) {
     }
     static const unsigned expected[] = {1, 2, 3, 117, 1, 1, 1};
     if (tls_live_guest) {
-        CHECK(ms && ms <= 10 && sleeps < 4096);
+        CHECK(ms && ms <= 20 && sleeps < 4096);
     } else if (loopback || exec_guest) {
         CHECK(ms && ms <= 2 && sleeps < 32);
     } else {
