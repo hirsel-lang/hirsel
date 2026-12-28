@@ -4,10 +4,9 @@
 
 Source is UTF-8 with no byte order mark. The parser refuses invalid UTF-8 at its first
 invalid byte span, before tokenization ([PROG-7](diagnostics.md#prog-7-one-rule-one-site)).
-LF and CRLF are newlines. The parser refuses a bare CR. The `Bidi_Control` characters
-(U+061C, U+200E–U+200F, U+202A–U+202E, U+2066–U+2069) are refused everywhere, comments
-included; a string escape can denote them. Identifiers are ASCII. Positions are byte
-offsets; columns count Unicode scalars, a tab counting one.
+LF and CRLF are newlines. The parser refuses a bare CR. Identifiers are ASCII.
+Comments, strings and character literals can contain Unicode `Bidi_Control` characters.
+Positions are byte offsets. Columns count Unicode scalars, a tab counting one.
 
 ```ebnf
 letter        = "A".."Z" | "a".."z" | "_" ;
@@ -91,9 +90,9 @@ literal      = integer | float | character | byte | string | byte-string
              | hex-bytes | raw-string | raw-byte-string | "true" | "false" ;
 ```
 
-`string-scalar` excludes `"`, `\`, the controls U+0000–U+001F and U+007F, newlines and
-`Bidi_Control`; `character-scalar` is the same with `'` in place of `"`; `raw-body` is any
-scalars other than LF and CR; `byte-escape` is `escape` without its `\u{..}` form; the `ascii-`
+`string-scalar` excludes `"`, `\`, U+0000–U+001F and U+007F.
+`character-scalar` is the same with `'` in place of `"`. A `raw-body` can contain any
+scalars other than LF and CR. A `byte-escape` is an `escape` without its `\u{..}` form. The `ascii-`
 forms also exclude non-ASCII. In strings and characters `\xNN`
 is at most 7F and `\u{..}` has one to six digits denoting a Unicode scalar value; in byte strings
 and byte literals `\xNN` is any byte and `\u{..}` is absent. A character literal is exactly
@@ -198,9 +197,9 @@ attachment. The formatter preserves blank lines that detach a documentation run.
 
 A contiguous `//!` run at the top of a module's primary source file documents the
 module. When multiple files contribute to one module, its first package-relative
-source path in byte order is primary. A blank line ends the run. Module docs
-allow up to 4096 bytes of Markdown without raw HTML and at most one fenced Hirsel
-example of up to 30 lines.
+source path in byte order is primary. A blank line ends the run. The interface
+preserves the text of each line after the `//!` marker and one optional space,
+joining the lines with LF. The compiler treats HTML and fenced examples as text.
 
 The formatter tries to fit argument lists, parameters, generic parameters,
 type arguments, array literals, tuples, and constructor payloads and patterns
