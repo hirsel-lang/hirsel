@@ -2315,6 +2315,319 @@ fn gated_second_credit_threshold_sweep_and_crash_replay(
     Ok(())
 }
 
+fn gated_prefix_put(
+    mut tx: store.Tx,
+    h: W3cHandles,
+    _caller: Caller,
+    take id: u32,
+) -> Result[u64, u32] {
+    store.put(mut tx, h.data, int.widen(id), id) ?=> |_| 1u32
+    Ok(store.info(mut tx).id.version)
+}
+
+fn gated_credit_batch(
+    rig: W3cRig,
+    lease: HeadLease,
+    key: Bytes,
+    returns: Sender[CreditRelease],
+    start: u64,
+    count: u64,
+) -> HeadInput {
+    let mut items: List[HeadIn] = list.with_capacity(count)
+    for id in start .. start + count {
+        let mut item = mixed_wire_local_request(
+            rig,
+            lease,
+            group_caller(rig),
+            clone(key),
+            int.narrow(id),
+            id,
+        )
+        let credit = result
+            .unwrap(CreditPart(
+            request: prof.word(NO_REQUEST),
+            to: channel.sender(returns),
+            epoch: 1u64,
+            sequence: id,
+            byte_count: 4u32,
+            reply_max: int.narrow(DEFAULT_REPLY_MAX),
+        ))
+        if let LocalRequested(mut q) = item {
+            q.origin = Wire(Some(take credit))
+            q.seed = result.unwrap(owner_seed(lease))
+        }
+        list.push(mut items, take item)
+    }
+    RunRequests(Requests(to: Some(wire_me(rig.owner)), items: take items))
+}
+
+fn gated_queue_turn(
+    rig: W3cRig,
+    lease: HeadLease,
+    to: Sender[HeadInput],
+    key: Bytes,
+    start: u64,
+    count: u64,
+) waits {
+    let caller = group_caller(rig)
+    let mut items: List[CrossHeadItem] = list.with_capacity(count)
+    for id in start .. start + count {
+        let mut item = release_call(
+            id,
+            caller.issuer,
+            clone(caller.subject),
+            clone(key),
+            w3c_arg(int.narrow(id)),
+        )
+        item.call.ordinal = None
+        item.call.deadline = int.U64_MAX
+        list.push(mut items, take item)
+    }
+    let mut turn = empty_cross_turn()
+    append_cross_run(mut turn, 11u64, None, items, 0u64)
+    let dest = TurnDestination(
+        worker: 0u64,
+        caller: arc.new(take caller),
+        authority: CheckRequest,
+        live: latest.handle(lease.live),
+        identity: latest.handle(lease.identity),
+        seed: result.unwrap(owner_seed(lease)),
+        work: None,
+        to: Some(wire_me(rig.owner)),
+    )
+    let writer = WriterTurn(
+        payload: take turn,
+        destinations: [take dest],
+        cursors: list.new(),
+        clock: rig.owner.origin.clock,
+        run: 0u64,
+        next: 0u64,
+    )
+    result.unwrap(channel.send(to, RunTurn(box.new(take writer))))
+}
+
+fn gated_advance(mut rig: W3cRig, mut state: HeadLoop) waits {
+    let mut tables: Option[triggers.Tables] = None
+    let mut staged: Option[Box[StagedGeneration[(), W3cHandles]]] = None
+    let generations: Option[Generations[(), W3cHandles, ()]] = None
+    let Ok(
+        HeadAdvanced(_),
+    ) = head_advance_turn(
+        false,
+        mut rig.head,
+        place_order(),
+        None,
+        mut tables,
+        mut state,
+        generations,
+        mut staged,
+    ) else {
+        fail("expected one Head upkeep pass")
+    }
+}
+
+fn gated_no_visibility(rig: W3cRig, returned: Receiver[CreditRelease]) {
+    assert(option.is_none(group_released(rig)))
+    let Error(Empty) = channel.try_receive(returned) else {
+        fail("unexpected call credit")
+    }
+}
+
+fn gated_check_prefix(
+    rig: W3cRig,
+    returned: Receiver[CreditRelease],
+    base: u64,
+    start: u64,
+    end: u64,
+    credit_start: u64,
+    credit_end: u64,
+) {
+    let Some(Release(version: Some(v), owed: take owed, ..)) = group_released(rig) else {
+        fail("missing durable prefix")
+    }
+    assert(v == base + end)
+    let mut expected = start
+    let Owed(outcomes: take outcomes, ..) = take owed
+    for take row in take outcomes {
+        let LocalDelivery(id, take outcome, take parts) = take_local_row(take row) else {
+            fail("expected a send-once reply")
+        }
+        assert(id == expected && gt_outcome(outcome) == base + id)
+        if id >= credit_start && id <= credit_end {
+            assert(option.is_some(parts.0))
+            drop(take parts)
+            let Ok(CallReleased(credit)) = channel.try_receive(returned) else {
+                fail("missing released credit")
+            }
+            assert(credit.sequence == id)
+        } else {
+            assert(option.is_none(parts.0))
+        }
+        expected += 1u64
+    }
+    assert(expected == end + 1u64)
+    gated_no_visibility(rig, returned)
+}
+
+fn gated_busy_prefix(
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    sink: Telemetry,
+    width: u64,
+    first: u64,
+) waits {
+    let mut options = store.writer_opening(Directory, 2147483648u64, store.default_settings())
+    options.settings.resident_limit = Some(33554432u64)
+    options.settings.checkpoint_bytes = Some(16777216)
+    options.settings.group_bytes = Some(262144)
+    let (dir, server) = fate_crash_mount(tasks, clock, std.sim.fs.new(), std.sim.world.plan(width))
+    let db = result.unwrap(store.open(tasks, dir, clock, random, clone(options)))
+    let mut rig = gt_rig(take db, None, tasks, clock, Migrate, sink)
+    let notices = option.unwrap(store.sync_notices(mut rig.head.db))
+    result.unwrap(transact_unrecovered(mut rig.head.r, gated_prefix_put, 65536u64, DEFAULT_STEPS))
+    let key = client.entry_key(client.unrecovered_entry(code.describe(gated_prefix_put)))
+    rig.head.wakes = true
+    rig.head.publish_images = false
+    let base = gt_version(rig)
+    rig.head.upkeep.project_checked = base
+    rig.head.upkeep.policy.project_commits = 256u64
+    let mut state = head_loop(0u64)
+    state.clocked = true
+    let lease = result.unwrap(head_lease(copy_wire_head(rig.owner.head)))
+    let (to, inbox): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(8u64)
+    rig.requests = take inbox
+    let (returns, returned): (Sender[CreditRelease], Receiver[CreditRelease]) = channel.new(32u64)
+    let store.FixtureSyncLatch(
+        submitted: take sub1,
+        release: take send1,
+        forwarder: take worker1,
+    ) = store.fixture_hold_group(mut rig.head.db, tasks)
+    let initial = gated_credit_batch(rig, lease, key, returns, 1u64, 1u64)
+    gated_queue_turn(rig, lease, to, key, 2u64, width - 1u64)
+    gated_queue_turn(rig, lease, to, key, width + 1u64, 1u64)
+    gated_queue_turn(rig, lease, to, key, width + 2u64, 2u64)
+    let Ok(AwaitHeld) = pipeline_input(mut rig, mut state, take initial) else {
+        fail("expected a latched write")
+    }
+    assert(result.unwrap(channel.receive(sub1)) == int.narrow(first))
+    let oldest = option.unwrap(oldest_held_ticket(rig.head.held))
+    assert(ticket_frame(oldest) == state.submitted)
+    assert(store.submitted_journal_frame(rig.head.db) == ticket_frame(oldest))
+    let (tail, _) = store.pending_journal_group(rig.head.db)
+    assert(tail == width + 3u64 - first)
+    let store.FixtureSyncLatch(
+        submitted: take sub2,
+        release: take send2,
+        forwarder: take worker2,
+    ) = store.fixture_hold_group(mut rig.head.db, tasks)
+    let end = first + SECOND_GROUP_MIN_FRAMES
+    let batch = gated_credit_batch(rig, lease, key, returns, width + 4u64, end - width - 3u64)
+    let Ok(AwaitHeld) = pipeline_input(mut rig, mut state, take batch) else {
+        fail("expected two latched writes")
+    }
+    assert(result.unwrap(channel.receive(sub2)) == int.narrow(SECOND_GROUP_MIN_FRAMES))
+    let newest = option.unwrap(newest_held_ticket(rig.head.held))
+    assert(deque.len(rig.head.held) == 2u64 && state.previous == ticket_frame(oldest))
+    assert(state.submitted == ticket_frame(newest) && gt_version(rig) == base + end)
+    assert(!can_seal(rig.head.db, Some(newest), rig.head.held, state))
+    gated_queue_turn(rig, lease, to, key, end + 1u64, 2u64)
+    gated_queue_turn(rig, lease, to, key, end + 3u64, 3u64)
+    gated_advance(mut rig, mut state)
+    assert(!result.unwrap(store.ticket_acknowledged(rig.head.db, oldest)))
+    gated_no_visibility(rig, returned)
+    result.unwrap(channel.send(send1, ()))
+    result.unwrap(gated_wait_ack(mut rig.head.db, notices, oldest))
+    result.unwrap(channel.send(to, SyncWake))
+    gated_no_visibility(rig, returned)
+    gated_advance(mut rig, mut state)
+    assert(channel.depth(rig.requests) == 3u64 && state.wake_through == 0u64)
+    assert(
+        deque.len(rig.head.held) == 1u64
+            && ticket_frame(option.unwrap(oldest_held_ticket(rig.head.held)))
+                == ticket_frame(newest),
+    )
+    assert(!result.unwrap(store.ticket_acknowledged(rig.head.db, newest)))
+    gated_check_prefix(rig, returned, base, 1u64, first, 1u64, 1u64)
+    let mut input: Option[HeadInput] = None
+    for _ in 0u64 .. 2u64 {
+        let (
+            false,
+            Some(RunTurn(take turn)),
+        ) = next_head_turn(rig.requests, mut input, mut state) else {
+            fail("wake overtook a queued turn")
+        }
+        result
+            .unwrap(consume_writer_turn(mut rig.head, mut state, take turn, None, false, mut input))
+        gated_advance(mut rig, mut state)
+        gated_no_visibility(rig, returned)
+    }
+    let (false, Some(SyncWake)) = next_head_turn(rig.requests, mut input, mut state) else {
+        fail("missing delayed sync wake")
+    }
+    result.unwrap(head_wake_event(mut rig.head, mut state, None, SyncWake))
+    assert(state.wake_through == ticket_frame(newest))
+    assert(!result.unwrap(store.ticket_acknowledged(rig.head.db, newest)))
+    gated_no_visibility(rig, returned)
+    result.unwrap(channel.send(send2, ()))
+    result.unwrap(gated_wait_ack(mut rig.head.db, notices, newest))
+    gated_advance(mut rig, mut state)
+    gated_check_prefix(rig, returned, base, first + 1u64, end, width + 4u64, end)
+    assert(deque.len(rig.head.held) == 0u64 && gt_version(rig) == base + end + 5u64)
+    assert(can_seal(rig.head.db, rig.head.last, rig.head.held, state))
+    let (pending, _) = store.pending_journal_group(rig.head.db)
+    assert(pending == 5u64)
+    drop(take notices)
+    drop(take rig)
+    result.unwrap(task.join(take worker2))
+    result.unwrap(task.join(take worker1))
+    let (take image, _) = fate_crash_unmount(take dir, take server)
+    let mut cut = take image
+    let mut plan = std.sim.world.plan(103u64)
+    std.sim.fs.crash(mut cut, mut plan)
+    let (again, disk) = fate_crash_mount(tasks, clock, take cut, std.sim.world.plan(107u64))
+    options.settings.create = Some(false)
+    let mut reopened = result.unwrap(store.open(tasks, again, clock, random, options))
+    let data = gt_schema(mut reopened, Open)
+    {
+        let reader = result.unwrap(store.reader(reopened))
+        let snap = store.snapshot(reopened)
+        assert(store.version(snap) == base + end)
+        for id in 1u64 .. end + 6u64 {
+            let want: Option[u32] = if id <= end {
+                Some(int.narrow(id))
+            } else {
+                None
+            }
+            assert(result.unwrap(store.get(reader, snap, data, id)) == want)
+        }
+    }
+    drop(take reopened)
+    let _ = fate_crash_unmount(take again, take disk)
+}
+
+@test
+fn gated_head_upkeep_releases_latched_prefix_before_inbox_drain(
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    sink: Telemetry,
+) waits {
+    for (
+        width,
+        first,
+    ) in [
+        (127u64, 128u64),
+        (128u64, 128u64),
+        (129u64, 129u64),
+        (255u64, 255u64),
+        (256u64, 256u64),
+        (257u64, 256u64),
+    ] {
+        gated_busy_prefix(tasks, clock, random, sink, width, first)
+    }
+}
+
 @test
 fn held_release_preserves_the_prefix_before_a_foreign_ticket(
     tasks: Tasks,
