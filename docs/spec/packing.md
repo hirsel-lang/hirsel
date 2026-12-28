@@ -2116,8 +2116,6 @@ the plain bytes if there are any. It gives the `Secret` of each child and the fo
 an outcome. The place for the plain bytes counts as written after every call. A call that
 fails fills it with zeros.
 
-The assembler does not build this form yet. It refuses a function that holds a `SecretCall`.
-
 The recipe does not state a right. The right that a secret must grant is `kernel(` with the
 definition of the member and `)`, so `app@1/m/seal` needs `kernel(app@1/m.seal)`. The
 definition of the secret body is that of the member with `$secret` after it. The owner of a
@@ -2140,12 +2138,34 @@ address, a length, a division, a trap or the count of a loop. A copy has a fixed
 
 This code allocates nothing and does not wait, recurse, make an indirect call or call the
 runtime. The one exception is the barrier, runtime operation 147, which only this code may
-use. It stores no pointer in memory that outlives the call, and each of its loops takes a
+use. It reads constants only if the recipe holds their value. It stores no pointer in memory that outlives the call, and each of its loops takes a
 step. A refusal gives the definition, the block and the reason.
 
 A secret body whose code is constant-time but needs more precision than this analysis has is
 refused. Two cases are known. Memory that holds a secret at any time is private at all
 times. The analysis tells at most 32 different uses of one function apart, and joins the rest.
+
+### Compiled code
+
+The packed compiler makes one block of code from the secret body and all that it reaches. The
+block holds its own copies of the helpers, the barrier and the constants, and refers to nothing
+outside. No other function shares its code, and no selected assembly replaces any of it. The
+entry of the block is `u8 entry(const View *views)` in the C convention, where a view is a data
+word, a length and a capacity. The views are those of the inputs, an empty one, two for the
+public operands, the scratch and the stage. An operand that the function lacks has an empty
+view. A result of 0 is success.
+
+The entry first computes the steps that the call paid for. Each step in the body takes one of
+them and none is a point where the program can be suspended or cancelled. When they run out, or
+when a public check fails, the entry returns 1. The caller wipes the scratch and the stage after
+every call. The compiler also computes the most stack that the entry can take below its caller,
+and refuses code for which it can't.
+
+A copy in a secret body moves at most 4,096 bytes. A constant may not hold pointers or need an
+alignment above 16 bytes.
+
+The assembler does not place this block in an image yet. It refuses a function that holds a
+`SecretCall`.
 
 ## Gates
 

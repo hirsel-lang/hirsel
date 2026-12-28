@@ -1,0 +1,1024 @@
+// Runs x86-64 code over views, one instruction at a time, and follows what is secret through
+// registers, flags and memory. It reads only the code. It stops at a jump, an address, a shift
+// count or a division that depends on a secret, and at an access outside what the code was given.
+
+pub type Outcome {
+    status: u64,
+    // The views, as the code left them.
+    views: List[Bytes],
+    // The most stack in use at one time.
+    depth: u64,
+    // How often a routine ran that only gives back its argument.
+    barriers: u64,
+}
+
+pub type View {
+    data: Bytes,
+    hidden: bool,
+}
+
+const CODE: u64 = 0x100000
+
+const ROOM: u64 = 0x40000
+
+const STACK: u64 = 0x30000
+
+const RETURN: u64 = 0x7fff0000
+
+const RSP: u64 = 4
+
+const RCX: u64 = 1
+
+type Word: plain {
+    bits: u64,
+    hidden: bool,
+}
+
+type Machine {
+    code: Bytes,
+    memory: Bytes,
+    // 0 for no memory, 1 for what may be read and 3 for what may be written too.
+    access: Bytes,
+    hidden: Bytes,
+    regs: List[Word],
+    // Two words for each vector register.
+    vectors: List[Word],
+    zero: bool,
+    sign: bool,
+    carry: bool,
+    over: bool,
+    odd: bool,
+    secret_flags: bool,
+    at: u64,
+    lowest: u64,
+    barriers: u64,
+}
+
+type Place = InRegister(u64) | InMemory(u64)
+
+fn stops(m: Machine, why: String) -> String {
+    let n = list.len(m.code)
+    let end = if m.at + 12 < n {
+        m.at + 12
+    } else {
+        n
+    }
+    let mut out = "code+\(m.at): \(why):"
+    if m.at < n {
+        for b in list.slice(m.code, m.at, end) {
+            string.push(mut out, " \(b)")
+        }
+    }
+    out
+}
+
+fn mask(size: u64) -> u64 {
+    if size >= 8 {
+        0xffffffffffffffff
+    } else {
+        (1u64 << (8 * size)) - 1
+    }
+}
+
+fn signed(bits: u64, size: u64) -> u64 {
+    if size < 8 && bits >> (8 * size - 1) & 1 == 1 {
+        bits | (0xffffffffffffffff ^ mask(size))
+    } else {
+        bits
+    }
+}
+
+fn top(bits: u64, size: u64) -> bool {
+    bits >> (8 * size - 1) & 1 == 1
+}
+
+fn allowed(m: Machine, at: u64, size: u64, need: u8) -> Result[(), String] {
+    if at >= ROOM || size > ROOM - at {
+        return Error(stops(m, "an access outside memory at \(at)"))
+    }
+    for i in at .. at + size {
+        if m.access[i] & need != need {
+            return Error(stops(m, "an access outside what the code was given, at \(at)"))
+        }
+    }
+    Ok(())
+}
+
+fn load(m: Machine, at: u64, size: u64) -> Result[Word, String] {
+    if at >= CODE && at - CODE < list.len(m.code) {
+        let mut bits = 0u64
+        for i in 0u64 .. size {
+            if at - CODE + i >= list.len(m.code) {
+                return Error(stops(m, "a read past the code"))
+            }
+            bits |= int.widen::[u8, u64](m.code[at - CODE + i]) << (8 * i)
+        }
+        return Ok(Word(bits: bits, hidden: false))
+    }
+    allowed(m, at, size, 1)?
+    let mut out = Word(bits: 0, hidden: false)
+    for i in 0u64 .. size {
+        out.bits |= int.widen::[u8, u64](m.memory[at + i]) << (8 * i)
+        out.hidden = out.hidden || m.hidden[at + i] != 0
+    }
+    Ok(out)
+}
+
+fn save(mut m: Machine, at: u64, size: u64, w: Word) -> Result[(), String] {
+    allowed(m, at, size, 3)?
+    for i in 0u64 .. size {
+        m.memory[at + i] = int.truncate(w.bits >> (8 * i))
+        m.hidden[at + i] = if w.hidden {
+            1
+        } else {
+            0
+        }
+    }
+    Ok(())
+}
+
+fn byte(mut m: Machine) -> Result[u8, String] {
+    if m.at >= list.len(m.code) {
+        return Error("the code ends within an instruction")
+    }
+    m.at += 1
+    Ok(m.code[m.at - 1])
+}
+
+// A signed constant of `size` octets.
+fn number(mut m: Machine, size: u64) -> Result[u64, String] {
+    let mut bits = 0u64
+    for i in 0u64 .. size {
+        bits |= int.widen::[u8, u64](byte(mut m)?) << (8 * i)
+    }
+    Ok(signed(bits, size))
+}
+
+type Prefix: plain {
+    rex: u8,
+    narrow: bool,
+    repeat: u8,
+}
+
+type Pair {
+    reg: u64,
+    place: Place,
+}
+
+fn seen(m: Machine, r: u64) -> Result[u64, String] {
+    if m.regs[r].hidden {
+        return Error(stops(m, "an address that depends on a secret"))
+    }
+    Ok(m.regs[r].bits)
+}
+
+// The register and the place that an instruction names. `after` is how many octets of the
+// instruction follow them.
+fn pair(mut m: Machine, p: Prefix, after: u64, address_only: bool) -> Result[Pair, String] {
+    let first = byte(mut m)?
+    let mode = first >> 6
+    let reg: u64 = int.widen((first >> 3 & 7) | (p.rex & 4) << 1)
+    let low = first & 7
+    if mode == 3 {
+        return Ok(Pair(reg: reg, place: InRegister(int.widen(low | (p.rex & 1) << 3))))
+    }
+    let mut at = 0u64
+    if low == 4 {
+        let more = byte(mut m)?
+        let index: u64 = int.widen((more >> 3 & 7) | (p.rex & 2) << 2)
+        let base: u64 = int.widen((more & 7) | (p.rex & 1) << 3)
+        if index != RSP {
+            at = seen(m, index)? << int.widen::[u8, u64](more >> 6)
+        }
+        if more & 7 == 5 && mode == 0 {
+            at = int.wrapping_add(at, number(mut m, 4)?)
+        } else {
+            at = int.wrapping_add(at, seen(m, base)?)
+        }
+    } else if low == 5 && mode == 0 {
+        let by = number(mut m, 4)?
+        at = int.wrapping_add(CODE + m.at + after, by)
+    } else {
+        at = seen(m, int.widen(low | (p.rex & 1) << 3))?
+    }
+    if mode == 1 {
+        at = int.wrapping_add(at, number(mut m, 1)?)
+    } else if mode == 2 {
+        at = int.wrapping_add(at, number(mut m, 4)?)
+    }
+    let _ = address_only
+    Ok(Pair(reg: reg, place: InMemory(at)))
+}
+
+// The octet registers 4 to 7 without a prefix are parts of others, which compiled code avoids.
+fn get(m: Machine, p: Prefix, place: Place, size: u64) -> Result[Word, String] {
+    match place {
+        InRegister(r) => {
+            if size == 1 && p.rex == 0 && r >= 4 && r < 8 {
+                return Error(stops(m, "a high octet register"))
+            }
+            let w = m.regs[r]
+            Ok(Word(bits: w.bits & mask(size), hidden: w.hidden))
+        },
+        InMemory(at) => load(m, at, size),
+    }
+}
+
+fn set(mut m: Machine, p: Prefix, place: Place, size: u64, w: Word) -> Result[(), String] {
+    match place {
+        InRegister(r) => {
+            if size == 1 && p.rex == 0 && r >= 4 && r < 8 {
+                return Error(stops(m, "a high octet register"))
+            }
+            let was = m.regs[r]
+            m.regs[r] = if size >= 4 {
+                Word(bits: w.bits & mask(size), hidden: w.hidden)
+            } else {
+                Word(
+                    bits: was.bits & (0xffffffffffffffff ^ mask(size)) | w.bits & mask(size),
+                    hidden: was.hidden || w.hidden,
+                )
+            }
+            if r == RSP {
+                lower(mut m)?
+            }
+            Ok(())
+        },
+        InMemory(at) => save(mut m, at, size, w),
+    }
+}
+
+fn lower(mut m: Machine) -> Result[(), String] {
+    let to = m.regs[RSP]
+    if to.hidden || to.bits > STACK || to.bits < 0x20000 {
+        return Error(stops(m, "a stack that is out of bounds"))
+    }
+    if to.bits < m.lowest {
+        m.lowest = to.bits
+    }
+    Ok(())
+}
+
+fn push(mut m: Machine, w: Word) -> Result[(), String] {
+    m.regs[RSP].bits = int.wrapping_sub(m.regs[RSP].bits, 8)
+    lower(mut m)?
+    let top = m.regs[RSP].bits
+    save(mut m, top, 8, w)
+}
+
+fn pop(mut m: Machine) -> Result[Word, String] {
+    let w = load(m, m.regs[RSP].bits, 8)?
+    m.regs[RSP].bits += 8
+    lower(mut m)?
+    Ok(w)
+}
+
+fn result_flags(mut m: Machine, bits: u64, size: u64) {
+    m.zero = bits & mask(size) == 0
+    m.sign = top(bits, size)
+    let mut b = bits & 255
+    b ^= b >> 4
+    b ^= b >> 2
+    b ^= b >> 1
+    m.odd = b & 1 == 1
+}
+
+// add, or, adc, sbb, and, sub, xor and cmp, by their numbers.
+fn arithmetic(mut m: Machine, op: u8, x: Word, y: Word, size: u64) -> Word {
+    let a = x.bits & mask(size)
+    let b = y.bits & mask(size)
+    let mut hidden = x.hidden || y.hidden
+    let carry = if (op == 2 || op == 3) && m.carry {
+        1u64
+    } else {
+        0
+    }
+    if op == 2 || op == 3 {
+        hidden = hidden || m.secret_flags
+    }
+    let bits = match op {
+        0 | 2 => int.wrapping_add(int.wrapping_add(a, b), carry),
+        1 => a | b,
+        4 => a & b,
+        6 => a ^ b,
+        _ => int.wrapping_sub(int.wrapping_sub(a, b), carry),
+    }
+        & mask(size)
+    result_flags(mut m, bits, size)
+    m.carry = match op {
+        0 | 2 => bits < a || (carry == 1 && bits == a),
+        1 | 4 | 6 => false,
+        _ => a < b || (carry == 1 && a == b),
+    }
+    m.over = match op {
+        0 | 2 => top((a ^ bits) & (b ^ bits), size),
+        1 | 4 | 6 => false,
+        _ => top((a ^ b) & (a ^ bits), size),
+    }
+    m.secret_flags = hidden
+    Word(bits: bits, hidden: hidden)
+}
+
+fn holds(m: Machine, condition: u8) -> bool {
+    let base = match condition >> 1 {
+        0 => m.over,
+        1 => m.carry,
+        2 => m.zero,
+        3 => m.carry || m.zero,
+        4 => m.sign,
+        5 => !m.odd,
+        6 => m.sign != m.over,
+        _ => m.zero || m.sign != m.over,
+    }
+    base != (condition & 1 == 1)
+}
+
+fn jump(mut m: Machine, by: u64) {
+    m.at = int.wrapping_add(m.at, by)
+}
+
+fn jump_if(mut m: Machine, condition: u8, by: u64) -> Result[(), String] {
+    if m.secret_flags {
+        return Error(stops(m, "a jump that depends on a secret"))
+    }
+    if holds(m, condition) {
+        jump(mut m, by)
+    }
+    Ok(())
+}
+
+fn enter(mut m: Machine, to: u64) -> Result[(), String] {
+    let back = Word(bits: CODE + m.at, hidden: false)
+    push(mut m, back)?
+    m.at = to
+    let plain = b"\x48\x89\xf8\x31\xd2\xc3"
+    let end = to + list.len(plain)
+    if end <= list.len(m.code) && list.slice(m.code, to, end) == plain {
+        m.barriers += 1
+    }
+    Ok(())
+}
+
+fn land(mut m: Machine, to: Word) -> Result[(), String] {
+    if to.hidden {
+        return Error(stops(m, "a jump that depends on a secret"))
+    }
+    if to.bits != RETURN && (to.bits < CODE || to.bits - CODE >= list.len(m.code)) {
+        return Error(stops(m, "a jump out of the code"))
+    }
+    m.at = int.wrapping_sub(to.bits, CODE)
+    Ok(())
+}
+
+// rol, ror, shl, shr and sar, by their numbers. Only what the code may test is kept of the flags.
+fn shift(mut m: Machine, op: u8, x: Word, by: Word, size: u64) -> Result[Word, String] {
+    if by.hidden {
+        return Error(stops(m, "a shift by a secret"))
+    }
+    let width = 8 * size
+    let n = by.bits
+        & if size == 8 {
+            63u64
+        } else {
+            31
+        }
+    let a = x.bits & mask(size)
+    if n == 0 {
+        return Ok(Word(bits: a, hidden: x.hidden))
+    }
+    let turn = n % width
+    let bits = match op {
+        0 => if turn == 0 {
+            a
+        } else {
+            a << turn | a >> (width - turn)
+        },
+        1 => if turn == 0 {
+            a
+        } else {
+            a >> turn | a << (width - turn)
+        },
+        4 | 6 => if n >= width {
+            0
+        } else {
+            a << n
+        },
+        5 => if n >= width {
+            0
+        } else {
+            a >> n
+        },
+        7 => {
+            let wide = signed(a, size)
+            let sign = if wide >> 63 == 1 {
+                0xffffffffffffffff
+            } else {
+                0u64
+            }
+            if n >= 64 {
+                sign
+            } else {
+                wide >> n | (sign ^ (0xffffffffffffffff >> n) & sign)
+            }
+        },
+        _ => return Error(stops(m, "a rotation through the carry")),
+    }
+        & mask(size)
+    if op >= 4 {
+        result_flags(mut m, bits, size)
+    }
+    m.secret_flags = m.secret_flags || x.hidden
+    Ok(Word(bits: bits, hidden: x.hidden))
+}
+
+fn high_product(a: u64, b: u64) -> u64 {
+    let low = 0xffffffffu64
+    let (a0, a1, b0, b1) = (a & low, a >> 32, b & low, b >> 32)
+    let first = a0 * b0
+    let mid = a1 * b0 + (first >> 32)
+    let other = a0 * b1 + (mid & low)
+    a1 * b1 + (mid >> 32) + (other >> 32)
+}
+
+// The flags after a product tell whether it fits, which the code here has no use for.
+fn product(mut m: Machine, x: Word, y: Word, size: u64) -> Word {
+    let hidden = x.hidden || y.hidden
+    m.secret_flags = true
+    Word(bits: int.wrapping_mul(x.bits, y.bits) & mask(size), hidden: hidden)
+}
+
+fn unary(mut m: Machine, p: Prefix, size: u64) -> Result[(), String] {
+    let kind = m.code[m.at] >> 3 & 7
+    let after = if kind < 2 {
+        if size < 4 {
+            size
+        } else {
+            4u64
+        }
+    } else {
+        0
+    }
+    let a = pair(mut m, p, after, false)?
+    let x = get(m, p, a.place, size)?
+    match kind {
+        0 | 1 => {
+            let y = number(mut m, after)?
+            let _ = arithmetic(mut m, 4, x, Word(bits: y, hidden: false), size)
+            Ok(())
+        },
+        2 => set(
+            mut m,
+            p,
+            a.place,
+            size,
+            Word(bits: x.bits ^ 0xffffffffffffffff, hidden: x.hidden),
+        ),
+        3 => {
+            let y = arithmetic(mut m, 5, Word(bits: 0, hidden: false), x, size)
+            set(mut m, p, a.place, size, y)
+        },
+        4 if size == 8 => {
+            let y = m.regs[0]
+            let hidden = x.hidden || y.hidden
+            m.regs[0] = Word(bits: int.wrapping_mul(x.bits, y.bits), hidden: hidden)
+            m.regs[2] = Word(bits: high_product(x.bits, y.bits), hidden: hidden)
+            m.secret_flags = true
+            Ok(())
+        },
+        6 if size >= 4 => {
+            if x.hidden || m.regs[0].hidden || m.regs[2].hidden {
+                return Error(stops(m, "a division that depends on a secret"))
+            }
+            if x.bits == 0 || m.regs[2].bits & mask(size) != 0 {
+                return Error(stops(m, "a division that faults"))
+            }
+            let y = m.regs[0].bits & mask(size)
+            m.regs[0].bits = y / x.bits
+            m.regs[2].bits = y % x.bits
+            m.secret_flags = true
+            Ok(())
+        },
+        _ => Error(stops(m, "an instruction this machine lacks")),
+    }
+}
+
+fn wide_step(mut m: Machine, p: Prefix, size: u64) -> Result[(), String] {
+    let op = byte(mut m)?
+    if op == 0x1f {
+        let _ = pair(mut m, Prefix(rex: 0, narrow: false, repeat: 0), 0, true)
+        return Ok(())
+    }
+    if op == 0x0b {
+        return Error(stops(m, "a trap"))
+    }
+    let reads = op == 0x10 || op == 0x28 || op == 0x6f && (p.narrow || p.repeat == 0xf3)
+    let writes = op == 0x11 || op == 0x29 || op == 0x7f && (p.narrow || p.repeat == 0xf3)
+    if (reads || writes) && p.repeat != 0xf2 && (p.repeat == 0 || op >= 0x6f) {
+        let a = pair(mut m, p, 0, false)?
+        if let InMemory(at) = a.place {
+            if (op == 0x28 || op == 0x29 || op >= 0x6f && p.narrow) && at % 16 != 0 {
+                return Error(stops(m, "a vector out of alignment"))
+            }
+        }
+        for i in 0u64 .. 2 {
+            match a.place {
+                InRegister(r) => {
+                    let (to, from) = if reads {
+                        (a.reg, r)
+                    } else {
+                        (r, a.reg)
+                    }
+                    m.vectors[2 * to + i] = m.vectors[2 * from + i]
+                },
+                InMemory(at) => {
+                    if reads {
+                        m.vectors[2 * a.reg + i] = load(m, at + 8 * i, 8)?
+                    } else {
+                        let w = m.vectors[2 * a.reg + i]
+                        save(mut m, at + 8 * i, 8, w)?
+                    }
+                },
+            }
+        }
+        return Ok(())
+    }
+    if op == 0x70 && p.narrow {
+        let a = pair(mut m, p, 1, false)?
+        let order = number(mut m, 1)?
+        let InRegister(r) = a.place else {
+            return Error(stops(m, "an instruction this machine lacks"))
+        }
+        let from = [m.vectors[2 * r], m.vectors[2 * r + 1]]
+        for i in 0u64 .. 2 {
+            let mut w = Word(bits: 0, hidden: from[0].hidden || from[1].hidden)
+            for j in 0u64 .. 2 {
+                let k = order >> (4 * i + 2 * j) & 3
+                w.bits |= (from[k / 2].bits >> (32 * (k % 2)) & 0xffffffff) << (32 * j)
+            }
+            m.vectors[2 * a.reg + i] = w
+        }
+        return Ok(())
+    }
+    if p.repeat != 0 {
+        return Error(stops(m, "an instruction this machine lacks"))
+    }
+    if op >= 0x40 && op < 0x50 {
+        let a = pair(mut m, p, 0, false)?
+        let x = get(m, p, a.place, size)?
+        let y = get(m, p, InRegister(a.reg), size)?
+        let mut w = if holds(m, op & 15) {
+            x
+        } else {
+            y
+        }
+        w.hidden = x.hidden || y.hidden || m.secret_flags
+        return set(mut m, p, InRegister(a.reg), size, w)
+    }
+    if op >= 0x80 && op < 0x90 {
+        let by = number(mut m, 4)?
+        return jump_if(mut m, op & 15, by)
+    }
+    if op >= 0x90 && op < 0xa0 {
+        let a = pair(mut m, p, 0, false)?
+        let bits = if holds(m, op & 15) {
+            1u64
+        } else {
+            0
+        }
+        let w = Word(bits: bits, hidden: m.secret_flags)
+        return set(mut m, p, a.place, 1, w)
+    }
+    if op == 0xaf {
+        let a = pair(mut m, p, 0, false)?
+        let x = get(m, p, a.place, size)?
+        let y = get(m, p, InRegister(a.reg), size)?
+        let w = product(mut m, x, y, size)
+        return set(mut m, p, InRegister(a.reg), size, w)
+    }
+    if op == 0xb6 || op == 0xb7 || op == 0xbe || op == 0xbf {
+        let from = if op & 1 == 0 {
+            1u64
+        } else {
+            2
+        }
+        let a = pair(mut m, p, 0, false)?
+        let mut x = get(m, p, a.place, from)?
+        if op >= 0xbe {
+            x.bits = signed(x.bits, from)
+        }
+        return set(mut m, p, InRegister(a.reg), size, x)
+    }
+    if op >= 0xc8 {
+        let r: u64 = int.widen((op & 7) | (p.rex & 1) << 3)
+        if op > 0xcf || size < 4 {
+            return Error(stops(m, "an instruction this machine lacks"))
+        }
+        let x = m.regs[r]
+        let mut bits = 0u64
+        for i in 0u64 .. size {
+            bits |= (x.bits >> (8 * i) & 255) << (8 * (size - 1 - i))
+        }
+        m.regs[r] = Word(bits: bits, hidden: x.hidden)
+        return Ok(())
+    }
+    Error(stops(m, "an instruction this machine lacks"))
+}
+
+fn step(mut m: Machine) -> Result[(), String] {
+    let start = m.at
+    let mut p = Prefix(rex: 0, narrow: false, repeat: 0)
+    let mut op = byte(mut m)?
+    while op == 0x66 || op == 0xf2 || op == 0xf3 {
+        if op == 0x66 {
+            p.narrow = true
+        } else {
+            p.repeat = op
+        }
+        op = byte(mut m)?
+    }
+    if op >= 0x40 && op < 0x50 {
+        p.rex = op
+        op = byte(mut m)?
+    }
+    let wide = if p.rex & 8 != 0 {
+        8u64
+    } else if p.narrow {
+        2
+    } else {
+        4
+    }
+    let size = if op & 1 == 0 {
+        1u64
+    } else {
+        wide
+    }
+    let near: u64 = int.widen((op & 7) | (p.rex & 1) << 3)
+    if p.repeat != 0 && op != 0x0f {
+        m.at = start
+        return Error(stops(m, "an instruction this machine lacks"))
+    }
+    if op == 0x0f {
+        return match wide_step(mut m, p, wide) {
+            Ok(()) => Ok(()),
+            Error(why) => Error("code+\(start): \(why)"),
+        }
+    }
+    if op < 0x40 && op & 7 < 6 {
+        let kind = op >> 3
+        if op & 7 >= 4 {
+            let y = number(
+                mut m,
+                if size > 4 {
+                    4
+                } else {
+                    size
+                },
+            )?
+            let x = get(m, p, InRegister(0), size)?
+            let w = arithmetic(mut m, kind, x, Word(bits: y, hidden: false), size)
+            return if kind == 7 {
+                Ok(())
+            } else {
+                set(mut m, p, InRegister(0), size, w)
+            }
+        }
+        let a = pair(mut m, p, 0, false)?
+        let (to, from) = if op & 2 == 0 {
+            (a.place, InRegister(a.reg))
+        } else {
+            (InRegister(a.reg), a.place)
+        }
+        let x = get(m, p, to, size)?
+        let y = get(m, p, from, size)?
+        let mut w = arithmetic(mut m, kind, x, y, size)
+        if let (InRegister(r), InRegister(s)) = (to, from) {
+            // What a register gives with itself is a constant.
+            if r == s && (kind == 5 || kind == 6 || kind == 7) {
+                w.hidden = false
+                m.secret_flags = false
+            }
+        }
+        return if kind == 7 {
+            Ok(())
+        } else {
+            set(mut m, p, to, size, w)
+        }
+    }
+    match op {
+        0x50 | 0x51 | 0x52 | 0x53 | 0x54 | 0x55 | 0x56 | 0x57 => {
+            let w = m.regs[near]
+            push(mut m, w)
+        },
+        0x58 | 0x59 | 0x5a | 0x5b | 0x5c | 0x5d | 0x5e | 0x5f => {
+            let w = pop(mut m)?
+            m.regs[near] = w
+            Ok(())
+        },
+        0x63 => {
+            let a = pair(mut m, p, 0, false)?
+            let x = get(m, p, a.place, 4)?
+            let w = Word(bits: signed(x.bits, 4), hidden: x.hidden)
+            set(mut m, p, InRegister(a.reg), wide, w)
+        },
+        0x68 | 0x6a => {
+            let y = number(
+                mut m,
+                if op == 0x68 {
+                    4
+                } else {
+                    1
+                },
+            )?
+            push(mut m, Word(bits: y, hidden: false))
+        },
+        0x69 | 0x6b => {
+            let after = if op == 0x6b {
+                1u64
+            } else if wide == 2 {
+                2
+            } else {
+                4
+            }
+            let a = pair(mut m, p, after, false)?
+            let x = get(m, p, a.place, wide)?
+            let y = number(mut m, after)?
+            let w = product(mut m, x, Word(bits: y, hidden: false), wide)
+            set(mut m, p, InRegister(a.reg), wide, w)
+        },
+        0x80 | 0x81 | 0x83 => {
+            let after = if op == 0x81 {
+                if wide == 2 {
+                    2u64
+                } else {
+                    4
+                }
+            } else {
+                1
+            }
+            let kind = m.code[m.at] >> 3 & 7
+            let a = pair(mut m, p, after, false)?
+            let y = number(mut m, after)?
+            let x = get(m, p, a.place, size)?
+            let w = arithmetic(mut m, kind, x, Word(bits: y, hidden: false), size)
+            if kind == 7 {
+                Ok(())
+            } else {
+                set(mut m, p, a.place, size, w)
+            }
+        },
+        0x84 | 0x85 => {
+            let a = pair(mut m, p, 0, false)?
+            let x = get(m, p, a.place, size)?
+            let y = get(m, p, InRegister(a.reg), size)?
+            let _ = arithmetic(mut m, 4, x, y, size)
+            Ok(())
+        },
+        0x86 | 0x87 => {
+            let a = pair(mut m, p, 0, false)?
+            let x = get(m, p, a.place, size)?
+            let y = get(m, p, InRegister(a.reg), size)?
+            set(mut m, p, a.place, size, y)?
+            set(mut m, p, InRegister(a.reg), size, x)
+        },
+        0x88 | 0x89 => {
+            let a = pair(mut m, p, 0, false)?
+            let w = get(m, p, InRegister(a.reg), size)?
+            set(mut m, p, a.place, size, w)
+        },
+        0x8a | 0x8b => {
+            let a = pair(mut m, p, 0, false)?
+            let w = get(m, p, a.place, size)?
+            set(mut m, p, InRegister(a.reg), size, w)
+        },
+        0x8d => {
+            let open = clone(m.regs)
+            let base = address_registers(m, p)
+            let mut hidden = false
+            for r in base {
+                hidden = hidden || m.regs[r].hidden
+                m.regs[r].hidden = false
+            }
+            let a = pair(mut m, p, 0, true)
+            m.regs = take open
+            let a = a?
+            let InMemory(at) = a.place else {
+                return Error(stops(m, "the address of a register"))
+            }
+            set(mut m, p, InRegister(a.reg), wide, Word(bits: at, hidden: hidden))
+        },
+        0x90 => Ok(()),
+        0x98 => {
+            let x = m.regs[0]
+            let half = wide / 2
+            let w = Word(bits: signed(x.bits & mask(half), half), hidden: x.hidden)
+            set(mut m, p, InRegister(0), wide, w)
+        },
+        0xb0 | 0xb1 | 0xb2 | 0xb3 | 0xb4 | 0xb5 | 0xb6 | 0xb7 => {
+            let y = number(mut m, 1)?
+            set(mut m, p, InRegister(near), 1, Word(bits: y, hidden: false))
+        },
+        0xb8 | 0xb9 | 0xba | 0xbb | 0xbc | 0xbd | 0xbe | 0xbf => {
+            let y = number(mut m, wide)?
+            set(mut m, p, InRegister(near), wide, Word(bits: y, hidden: false))
+        },
+        0xc0 | 0xc1 | 0xd0 | 0xd1 | 0xd2 | 0xd3 => {
+            let after = if op < 0xd0 {
+                1u64
+            } else {
+                0
+            }
+            let kind = m.code[m.at] >> 3 & 7
+            let a = pair(mut m, p, after, false)?
+            let by = if op < 0xd0 {
+                Word(bits: number(mut m, 1)? & 255, hidden: false)
+            } else if op < 0xd2 {
+                Word(bits: 1, hidden: false)
+            } else {
+                m.regs[RCX]
+            }
+            let x = get(m, p, a.place, size)?
+            let w = shift(mut m, kind, x, by, size)?
+            set(mut m, p, a.place, size, w)
+        },
+        0xc3 => {
+            let to = pop(mut m)?
+            land(mut m, to)
+        },
+        0xc6 | 0xc7 => {
+            let after = if size > 4 {
+                4
+            } else {
+                size
+            }
+            let a = pair(mut m, p, after, false)?
+            let y = number(mut m, after)?
+            set(mut m, p, a.place, size, Word(bits: y, hidden: false))
+        },
+        0xc9 => {
+            m.regs[RSP] = m.regs[5]
+            lower(mut m)?
+            let w = pop(mut m)?
+            m.regs[5] = w
+            Ok(())
+        },
+        0xe8 => {
+            let by = number(mut m, 4)?
+            let to = int.wrapping_add(m.at, by)
+            enter(mut m, to)
+        },
+        0xe9 => {
+            let by = number(mut m, 4)?
+            jump(mut m, by)
+            Ok(())
+        },
+        0xeb => {
+            let by = number(mut m, 1)?
+            jump(mut m, by)
+            Ok(())
+        },
+        0x70 | 0x71 | 0x72 | 0x73 | 0x74 | 0x75 | 0x76 | 0x77 => {
+            let by = number(mut m, 1)?
+            jump_if(mut m, op & 15, by)
+        },
+        0x78 | 0x79 | 0x7a | 0x7b | 0x7c | 0x7d | 0x7e | 0x7f => {
+            let by = number(mut m, 1)?
+            jump_if(mut m, op & 15, by)
+        },
+        0xf6 | 0xf7 => unary(mut m, p, size),
+        0xfe | 0xff => {
+            let kind = m.code[m.at] >> 3 & 7
+            let a = pair(mut m, p, 0, false)?
+            if kind == 4 {
+                let to = get(m, p, a.place, 8)?
+                return land(mut m, to)
+            }
+            if kind > 1 {
+                return Error(stops(m, "an instruction this machine lacks"))
+            }
+            let x = get(m, p, a.place, size)?
+            let carry = m.carry
+            let one = Word(bits: 1, hidden: m.secret_flags)
+            let mut w = arithmetic(mut m, 5 * kind, x, one, size)
+            m.carry = carry
+            w.hidden = x.hidden
+            set(mut m, p, a.place, size, w)
+        },
+        _ => {
+            m.at = start
+            Error(stops(m, "an instruction this machine lacks"))
+        },
+    }
+}
+
+// The registers that form the address which comes next.
+fn address_registers(m: Machine, p: Prefix) -> List[u64] {
+    let first = m.code[m.at]
+    if first >> 6 == 3 || (first & 0xc7) == 5 {
+        return []
+    }
+    if first & 7 != 4 {
+        return [int.widen((first & 7) | (p.rex & 1) << 3)]
+    }
+    let more = m.code[m.at + 1]
+    let index: u64 = int.widen((more >> 3 & 7) | (p.rex & 2) << 2)
+    let base: u64 = int.widen((more & 7) | (p.rex & 1) << 3)
+    let mut out: List[u64] = []
+    if index != RSP {
+        list.push(mut out, index)
+    }
+    if more & 7 != 5 || first >> 6 != 0 {
+        list.push(mut out, base)
+    }
+    out
+}
+
+/// Calls `u8 entry(const View *views)` at `entry` in `code`.
+pub fn run(code: Bytes, entry: u64, views: List[View]) -> Result[Outcome, String] {
+    let mut m = Machine(
+        code: clone(code),
+        memory: list.filled(ROOM, 0u8),
+        access: list.filled(ROOM, 0u8),
+        hidden: list.filled(ROOM, 0u8),
+        regs: [],
+        vectors: list.filled(32, Word(bits: 0xa5a5a5a5a5a5a5a5, hidden: true)),
+        zero: false,
+        sign: false,
+        carry: false,
+        over: false,
+        odd: false,
+        secret_flags: true,
+        at: entry,
+        lowest: STACK,
+        barriers: 0,
+    )
+    let table = 0x1000u64
+    let mut at = 0x2000u64
+    let mut places: List[u64] = []
+    for k in 0u64 .. list.len(views) {
+        let size = list.len(views[k].data)
+        for (i, word) in [(0u64, at), (8u64, size), (16u64, size)] {
+            for j in 0u64 .. 8 {
+                m.memory[table + 24 * k + i + j] = int.truncate(word >> (8 * j))
+                m.access[table + 24 * k + i + j] = 1
+            }
+        }
+        for i in 0u64 .. size {
+            m.memory[at + i] = views[k].data[i]
+            m.access[at + i] = if k + 2 >= list.len(views) {
+                3
+            } else {
+                1
+            }
+            m.hidden[at + i] = if views[k].hidden {
+                1
+            } else {
+                0
+            }
+        }
+        list.push(mut places, at)
+        // The gap has no access.
+        at += size + 32 - size % 16
+    }
+    for i in 0x20000u64 .. STACK {
+        m.access[i] = 3
+        // What a frame holds before it is written must not matter.
+        m.memory[i] = 0xa5
+        m.hidden[i] = 1
+    }
+    for r in 0u64 .. 16 {
+        list.push(mut m.regs, Word(bits: 0x1111111111111111 * r, hidden: true))
+    }
+    m.regs[RSP] = Word(bits: STACK, hidden: false)
+    m.regs[7] = Word(bits: table, hidden: false)
+    push(mut m, Word(bits: RETURN, hidden: false))?
+    let mut left = 4000000u64
+    while m.at != RETURN - CODE {
+        if left == 0 {
+            return Error("the code does not end")
+        }
+        left -= 1
+        step(mut m)?
+    }
+    for r in [3u64, 5u64, 12u64, 13u64, 14u64, 15u64] {
+        if m.regs[r].bits != 0x1111111111111111 * r {
+            return Error("the code does not keep register \(r)")
+        }
+    }
+    if m.regs[RSP].bits != STACK {
+        return Error("the code does not give its stack back")
+    }
+    if m.regs[0].hidden {
+        return Error("the status depends on a secret")
+    }
+    let mut out: List[Bytes] = []
+    for k in 0u64 .. list.len(views) {
+        let end = places[k] + list.len(views[k].data)
+        list.push(mut out, clone(list.slice(m.memory, places[k], end)))
+    }
+    Ok(Outcome(
+        status: m.regs[0].bits & 255,
+        views: take out,
+        depth: STACK - m.lowest,
+        barriers: m.barriers,
+    ))
+}

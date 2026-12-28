@@ -33,9 +33,15 @@ type CleanupOut {
     drain: DrainMode,
 }
 
+// Where a body runs: in a run, which charges its steps and records its causes, on its own, or
+// as part of a `secret fn`, which spends the steps its caller paid for.
+type Runs: key = InRun | Alone | OnSecrets
+
 // Full Core IR body lowering state; worklist cleanup modes never live here.
 type BodyOut {
     raw: RawOut,
+    // The pointer to the steps that a `secret fn` has left.
+    fuel: Option[hcompiler.ir.ValueId],
     propagate: Option[u32],
     slot_address: u32,
     rows: Rows,
@@ -67,6 +73,7 @@ fn raw_out(raw_blocks: u64, fresh: u32) -> RawOut {
 fn body_out(raw_blocks: u64, fresh: u32, slot_address: u32, take packets: Packets) -> BodyOut {
     BodyOut(
         raw: raw_out(raw_blocks, fresh),
+        fuel: None,
         propagate: None,
         slot_address: slot_address,
         rows: memory_rows(),
@@ -168,6 +175,7 @@ type Split =
     | Kem(KemRequest)
     | Held(HeldRequest)
     | StackCheck(Option[hcompiler.ir.BlockId])
+    | Spend(pointer: hcompiler.ir.ValueId, fail: Option[hcompiler.ir.BlockId])
     | WorkStep(
         row: u32,
         units: hcompiler.ir.ValueId,
@@ -1065,6 +1073,10 @@ fn instruction(
                 bits: extended(lane_of(lb, refs[0]), bits)?,
             ))
         },
+        1 if option.is_some(out.fuel) => {
+            locate_table(mut b, m, refs[1].id, value(refs[0]))
+            None
+        },
         1 | 2 | 3 => {
             let base = if t == 2 {
                 hcompiler.ir.FunctionBase(refs[1].id)
@@ -1584,6 +1596,9 @@ fn instruction(
             None
         },
         37 => {
+            if let Some(p) = out.fuel {
+                return Ok(Some(Spend(pointer: p, fail: named_fail(refs))))
+            }
             if out.site != 0 {
                 pad_origins(mut b)
                 let origin = hcompiler.direct.contained_step_origin(mut b, out.site)
@@ -1593,7 +1608,16 @@ fn instruction(
         },
         49 => return Ok(Some(StackCheck(named_fail(refs)))),
         55 => {
-            let words = carrier_words(index, raw, shapes, placements, lb, refs, mut b, mut out)?
+            let words: List[
+                hcompiler.ir.ValueId,
+            ] = if option.is_some(out.fuel) && raw[refs[0].end] == 4 {
+                let p = fresh(mut out.raw)
+                locate_table(mut b, m, refs[1].id, p)
+                let len: u64 = list.word_le(raw, refs[1].end)
+                [p, constant(mut b, mut out.raw, len), constant(mut b, mut out.raw, 0)]
+            } else {
+                carrier_words(index, raw, shapes, placements, lb, refs, mut b, mut out)?
+            }
             let dst = locate(mut b, mut out.raw, address(refs[0]))
             for i in 0u64 .. list.len(words) {
                 let a = memory_at(mut b, dst, count(i * 8), 8)
@@ -1696,7 +1720,7 @@ fn terminator(
     lb: Admission,
     index: u32,
     term: admission.publication.Terminator,
-    contained: bool,
+    runs: Runs,
     mut b: hcompiler.ir.Body,
     mut out: BodyOut,
 ) -> Result[hcompiler.ir.Terminator, String] {
@@ -1727,11 +1751,14 @@ fn terminator(
         },
         4 => Ok(hcompiler.ir.Unreachable),
         5 => {
-            let why = if contained {
-                record_raise(raw, shapes, placements, index, term.row, mut b, mut out)?
-                hcompiler.ir.Recorded
-            } else {
-                cause(raw, term.row)?
+            let why = match runs {
+                InRun => {
+                    record_raise(raw, shapes, placements, index, term.row, mut b, mut out)?
+                    hcompiler.ir.Recorded
+                },
+                Alone => cause(raw, term.row)?,
+                // Its entry only says that it failed.
+                OnSecrets => hcompiler.ir.Bounds,
             }
             Ok(hcompiler.ir.Raise(cause: why, cleanup: named_fail(refs)))
         },
@@ -1777,10 +1804,11 @@ fn body(
     f: admission.publication.Function,
     lb: Admission,
     placements: Placements,
-    contained: bool,
+    runs: Runs,
     guard_buffers: bool,
     sites: FunctionSites,
 ) -> Result[Unit, String] {
+    let contained = runs == InRun
     if !list.is_empty(lb.roots) {
         return Error("frame roots")
     }
@@ -1806,8 +1834,13 @@ fn body(
         admission.publication.Diverges => view empty_returns,
     }
     let returns = list.len(sig_returns)
-    let taken = entry_values(raw, lb.blocks[0].params.refs, sig_returns, mut out.raw)
-    let homes = list.slice(taken, list.len(lb.blocks[0].params.refs), list.len(taken))
+    let mut taken = entry_values(raw, lb.blocks[0].params.refs, sig_returns, mut out.raw)
+    let homes = clone(list.slice(taken, list.len(lb.blocks[0].params.refs), list.len(taken)))
+    if runs == OnSecrets {
+        let p = fresh(mut out.raw)
+        out.fuel = Some(p)
+        list.push(mut taken, p)
+    }
     let (keep, returned, words) = call_shape(list.len(taken), returns)
     let mut spill: Option[hcompiler.ir.ValueId] = None
     for i in 0u64 .. list.len(lb.blocks) {
@@ -2052,7 +2085,7 @@ fn body(
                 },
                 StackCheck(cleanup) => {
                     if !contained {
-                        if cleanup != None {
+                        if runs == Alone && cleanup != None {
                             return Error("StackCheck cleanup needs a run context")
                         }
                         continue
@@ -2065,6 +2098,28 @@ fn body(
                             fail: cleanup,
                         ),
                     )
+                },
+                Spend(pointer: p, fail: fail) => {
+                    let left = load_word(mut b, mut out.raw, p, 0)
+                    let spent = new_block(mut out.raw)
+                    id = split_on(
+                        mut b,
+                        mut out.raw,
+                        id,
+                        params,
+                        start,
+                        hcompiler.ir.Eq,
+                        left,
+                        spent,
+                    )
+                    let side = begin(b, spent)
+                    let stop = hcompiler.ir.Raise(cause: hcompiler.ir.Bounds, cleanup: fail)
+                    complete(mut b, mut out.raw, side, stop)
+                    params = empty_range()
+                    start = list.len(b.insts)
+                    let one = constant(mut b, mut out.raw, 1)
+                    let rest = wrapping(mut b, mut out.raw, hcompiler.ir.Sub, left, one)
+                    store_word(mut b, p, 0, rest)
                 },
                 ReplaceFrame(flag: flag, slot: slot, charge: charge) => {
                     let update = new_block(mut out.raw)
@@ -2200,7 +2255,7 @@ fn body(
                 lb,
                 count(i),
                 blk.term,
-                contained,
+                runs,
                 mut b,
                 mut out,
             )?
@@ -2212,12 +2267,22 @@ fn body(
     out.site = 0
     if let Some(stop) = out.null_stop {
         let start = list.len(b.insts)
-        import_call(mut b, out.rows.null_walk, true, false, [], [])
+        let secret = option.is_some(out.fuel)
+        if !secret {
+            import_call(mut b, out.rows.null_walk, true, false, [], [])
+        }
         let none = hcompiler.ir.Range(start: count(list.len(b.pool)), len: 0)
         let blk = hcompiler.ir.Block(
             params: none,
             insts: insts_from(b, start),
-            term: hcompiler.ir.Raise(cause: hcompiler.ir.Recorded, cleanup: None),
+            term: hcompiler.ir.Raise(
+                cause: if secret {
+                    hcompiler.ir.Bounds
+                } else {
+                    hcompiler.ir.Recorded
+                },
+                cleanup: None,
+            ),
         )
         finish(mut b, mut out.raw, stop, blk)
     }
@@ -2256,7 +2321,7 @@ pkg fn unit(
     placements: Placements,
     function: u64,
 ) -> Result[Unit, String] {
-    translate_for(raw, m, placements, function, true, false, empty_sites())
+    translate_for(raw, m, placements, function, InRun, false, empty_sites())
 }
 
 pkg fn unit_with_sites(
@@ -2266,7 +2331,7 @@ pkg fn unit_with_sites(
     function: u64,
     sites: FunctionSites,
 ) -> Result[Unit, String] {
-    translate_for(raw, m, placements, function, true, true, sites)
+    translate_for(raw, m, placements, function, InRun, true, sites)
 }
 
 // Function `function` of an admitted body as a native graph, or why it has none.
@@ -2293,7 +2358,7 @@ pub fn freestanding(
         drops: drops,
         recipes: recipes,
         ..,
-    ) = translate_for(raw, m, placements, function, false, false, empty_sites())?
+    ) = translate_for(raw, m, placements, function, Alone, false, empty_sites())?
     if !list.is_empty(drops) || !list.is_empty(recipes) {
         return Error("drop glue needs a run context")
     }
@@ -2305,7 +2370,7 @@ fn translate_for(
     m: admission.publication.Module,
     placements: Placements,
     function: u64,
-    contained: bool,
+    runs: Runs,
     guard_buffers: bool,
     sites: FunctionSites,
 ) -> Result[Unit, String] {
@@ -2316,7 +2381,7 @@ fn translate_for(
     let Some(lb) = f.body else {
         return Error("f\(function) has no body")
     }
-    let unit = body(raw, m, f, lb, placements, contained, guard_buffers, sites)
+    let unit = body(raw, m, f, lb, placements, runs, guard_buffers, sites)
         ?=> |why| "f\(function): \(why)"
     frame_fits(unit.graph) ?=> |why| "f\(function): \(why)"
     for (_, g) in unit.drops {
