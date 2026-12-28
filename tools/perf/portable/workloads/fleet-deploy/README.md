@@ -30,11 +30,16 @@ Each case reads back every acknowledged ID for that installation in blocks of
 128. A second execution appends the value again and is visible in the readback.
 A failed readback invalidates the case even when both mismatch counts are zero.
 
-The small row measures new deployment, update, first placement of a second
-installation on the empty joined host, then draining the founder. The second
-installation requests the last version that answered a correct write on node 1.
-An update failure stays in the receipt. The placement clock starts at `fleet
-place` and excludes planning and registration. The full row updates the moved
+Every new installation and update is one `hirsel deploy FILE.hpkg --as NAME`
+command with the root that packing printed. The small row measures a new
+installation, an update, a rollback to the first release, first placement of a
+second installation on the empty joined host with `--node 2`, then draining the
+founder. The rollback saves a plan and submits it with `hirsel op decide`. It
+passes only when a write is answered by the older version and every row written
+before it is still there. The second installation uses the version that last
+answered a correct write on node 1. An update or rollback failure stays in the
+receipt. The clock of every deployment starts at the `hirsel deploy` command, so
+placement includes assembling the release. The full row updates the moved
 installation from the controller while its holder is still on node 2. Then it
 reopens node 1 for admission, kills only the dedicated cgroup for node 2 and
 verifies recovery of the second installation on node 1. If only the moved App
@@ -56,8 +61,7 @@ The deadline for an individual answer is one second. A row fails on a missed
 admission, wrong answer, unsuccessful operation, bad readback or more than one
 percent late or failed calls. Measurements on a failed row are diagnostics. A
 timeout can return the last complete case with `incomplete_after` and
-`qualified: false`. The top-level kit is the SHA-256 of the executable. The
-comparison pins refer to the earlier Hirsel run of this workload. Resident state
+`qualified: false`. The top-level kit is the SHA-256 of the executable. Resident state
 counters are null because Fleet reports placement and wake reasons. It does not
 expose a census of process states. Create and recovery are single observations
 per run, with no scheduled delay.
