@@ -2135,6 +2135,241 @@ fn fold_guarded(
     Some(())
 }
 
+// Register `r` once the word in `s` is kept in `d` instead.
+fn kept_in(r: u8, s: u8, d: u8) -> u8 {
+    if r == s {
+        d
+    } else {
+        r
+    }
+}
+
+fn sum_kept_in(x: machine.Sum, s: u8, d: u8) -> machine.Sum {
+    machine.Sum(
+        base: kept_in(x.base, s, d),
+        index: kept_in(x.index, s, d),
+        shift: x.shift,
+        offset: x.offset,
+    )
+}
+
+// Op `o`, which begins a new word in `s`, beginning it in `d`. It may still read the old one.
+fn begun_in(o: machine.Op, s: u8, d: u8) -> Option[machine.Op] {
+    if let machine.Move(dst: machine.Reg(r), src: from) = o && r == s {
+        return Some(machine.Move(dst: machine.Reg(d), src: from))
+    }
+    if let machine.Imm(dst: r, bits: n) = o && r == s && n != 0 {
+        return Some(machine.Imm(dst: d, bits: n))
+    }
+    if let machine.Extend(dst: r, src: from, width: w, signed: x) = o && r == s {
+        return Some(machine.Extend(dst: d, src: from, width: w, signed: x))
+    }
+    if let machine.Address(dst: r, at: x) = o && r == s {
+        return Some(machine.Address(dst: d, at: x))
+    }
+    if let machine.LoadAt(dst: r, at: x, width: w, signed: signed) = o && r == s {
+        return Some(machine.LoadAt(dst: d, at: x, width: w, signed: signed))
+    }
+    None
+}
+
+// Op `o` with the word of `s` in `d`, wherever it reads or writes it. None for an op whose
+// registers are not all named in it.
+fn moved_word(o: machine.Op, s: u8, d: u8) -> Option[machine.Op] {
+    if let machine.Move(dst: machine.Reg(r), src: machine.Reg(from)) = o {
+        return Some(machine.Move(
+            dst: machine.Reg(kept_in(r, s, d)),
+            src: machine.Reg(kept_in(from, s, d)),
+        ))
+    }
+    if let machine.Extend(dst: r, src: from, width: w, signed: x) = o {
+        return Some(machine.Extend(
+            dst: kept_in(r, s, d),
+            src: kept_in(from, s, d),
+            width: w,
+            signed: x,
+        ))
+    }
+    if let machine.Address(dst: r, at: x) = o {
+        return Some(machine.Address(dst: kept_in(r, s, d), at: sum_kept_in(x, s, d)))
+    }
+    if let machine.Arith(op: ao, dst: r, src: from) = o {
+        return Some(machine.Arith(op: ao, dst: kept_in(r, s, d), src: kept_in(from, s, d)))
+    }
+    if let machine.ArithImm(op: ao, dst: r, imm: n) = o {
+        return Some(machine.ArithImm(op: ao, dst: kept_in(r, s, d), imm: n))
+    }
+    if let machine.ShiftImm(op: so, dst: r, count: n) = o {
+        return Some(machine.ShiftImm(op: so, dst: kept_in(r, s, d), count: n))
+    }
+    if let machine.LoadAt(dst: r, at: x, width: w, signed: signed) = o {
+        return Some(machine.LoadAt(
+            dst: kept_in(r, s, d),
+            at: sum_kept_in(x, s, d),
+            width: w,
+            signed: signed,
+        ))
+    }
+    if let machine.Cmp(left: l, right: r) = o {
+        return Some(machine.Cmp(left: kept_in(l, s, d), right: kept_in(r, s, d)))
+    }
+    if let machine.CmpImm(left: l, imm: n) = o {
+        return Some(machine.CmpImm(left: kept_in(l, s, d), imm: n))
+    }
+    if let machine.Test(r) = o {
+        return Some(machine.Test(kept_in(r, s, d)))
+    }
+    None
+}
+
+// Compute the address op `j` puts in `d` in the one store that uses it, past the checks between
+// them. When a register it is computed from takes another word on the way, that word goes to `d`,
+// which is free by then.
+fn sink_address(
+    mut p: machine.Plan,
+    ins: List[u64],
+    mut scratch: BackendScratch,
+    i: u64,
+    j: u64,
+    d: u8,
+    x: machine.Sum,
+) -> bool {
+    let own = sum_regs(x)
+    let bit = reg_bit(d)
+    if d >= 16 || d == machine.RSP || own & (bit | reg_bit(machine.R10)) != 0 || x.shift > 3 {
+        return false
+    }
+    let mut edits: List[(u64, u64, machine.Op)] = []
+    let mut moved: Option[u8] = None
+    let mut at = i
+    let mut k = j + 1
+    for _ in 0u64 .. 48 {
+        let ops = view p.blocks[at].ops
+        let Some(m) = next_op(ops, mut k) else {
+            return false
+        }
+        let o = ops[m]
+        if let machine.Branch(..) | machine.Jump(..) = o {
+            let mut next: Option[u64] = None
+            let mut ways: List[u64] = []
+            if let machine.Branch(to: yes, ..) = o {
+                list.push(mut ways, yes)
+                let Some(after) = next_op(ops, mut k) else {
+                    return false
+                }
+                let machine.Jump(to: no) = ops[after] else {
+                    return false
+                }
+                list.push(mut ways, no)
+            } else if let machine.Jump(to: only) = o {
+                list.push(mut ways, only)
+            }
+            for t in ways {
+                let live = entry_live(ins, t)
+                if live & bit != 0 {
+                    if option.is_some(next) {
+                        return false
+                    }
+                    next = Some(t)
+                } else if let Some(s) = moved && live & reg_bit(s) != 0 {
+                    return false
+                }
+            }
+            let Some(t) = next else {
+                return false
+            }
+            if t == i || only_predecessor(p, scratch, t) != Some(at) {
+                return false
+            }
+            at = t
+            k = 0
+            continue
+        }
+        let (reads, writes) = reg_effect(p, ops, m)
+        if (reads | writes) & bit != 0 {
+            let (store, sum) = if let machine.Field(base: b, offset: off) = o && b == d {
+                let Some(store) = next_op(ops, mut k) else {
+                    return false
+                }
+                (store, shifted(x, int.widen(off)))
+            } else if let machine.StoreAt(at: y, ..) = o {
+                (m, guarded_sum(x, d, y))
+            } else {
+                return false
+            }
+            let Some(place) = sum else {
+                return false
+            }
+            let (from, width) = if let machine.Store(src: r) = ops[store] {
+                (r, 8u8)
+            } else if let machine.StoreNarrow(src: r, width: w) = ops[store] {
+                (r, w)
+            } else if let machine.StoreAt(src: r, width: w, ..) = ops[store] && store == m {
+                (r, w)
+            } else {
+                return false
+            }
+            let mut gone = bit
+            let mut src = from
+            if let Some(s) = moved {
+                // Another part of the address would be the new word.
+                if place.base != x.base || place.index != x.index {
+                    return false
+                }
+                gone = gone | reg_bit(s)
+                src = kept_in(from, s, d)
+            }
+            if from == d || live_at(p, ins, mut scratch.tail, at, store + 1) & gone != 0 {
+                return false
+            }
+            list.push(mut edits, (at, m, machine.Term))
+            list.push(mut edits, (at, store, machine.StoreAt(src: src, at: place, width: width)))
+            list.push(mut edits, (i, j, machine.Term))
+            for (b, n, made) in edits {
+                p.blocks[b].ops[n] = made
+                scratch.links[b].dirty = true
+            }
+            return true
+        }
+        if !safe_intervening(o) {
+            // These reach memory through r10, which is no part of the address.
+            let machine.Field(..)
+                | machine.Load(..)
+                | machine.LoadNarrow(..)
+                | machine.Store(..)
+                | machine.StoreNarrow(..) = o else {
+                return false
+            }
+        }
+        if let Some(s) = moved {
+            if writes & own & ~reg_bit(s) != 0 {
+                return false
+            }
+            if (reads | writes) & reg_bit(s) != 0 {
+                let Some(made) = moved_word(o, s, d) else {
+                    return false
+                }
+                list.push(mut edits, (at, m, made))
+            }
+        } else if writes & own != 0 {
+            let s = if x.base != machine.NO_REG && writes & reg_bit(x.base) != 0 {
+                x.base
+            } else {
+                x.index
+            }
+            if writes & own != reg_bit(s) || s == machine.RSP {
+                return false
+            }
+            let Some(made) = begun_in(o, s, d) else {
+                return false
+            }
+            list.push(mut edits, (at, m, made))
+            moved = Some(s)
+        }
+    }
+    false
+}
+
 // A variable shift ties its count to CL. Once that count dies, the masked
 // index can stay in the shifted register instead of moving back to RCX.
 fn shifted_index(
@@ -2650,6 +2885,11 @@ fn fold_updates(
                 continue
             }
             let Some(take edits) = update_at(p, ins, mut scratch.tail, i, j, d, x) else {
+                if sink_address(mut p, ins, mut scratch, i, j, d, x) {
+                    ir.clear(mut ins)
+                    scratch.tail.block = int.U64_MAX
+                    changed = true
+                }
                 continue
             }
             let mut ops = replace(mut p.blocks[i].ops, [])
