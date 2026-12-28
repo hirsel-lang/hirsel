@@ -731,7 +731,14 @@ fn release(m: source.syntax.Module, c: check.Checked, mut l: Lower, h: Held) {
 // instead of expanding a second copy of the value at every exit.
 fn release_slot(m: source.syntax.Module, c: check.Checked, mut l: Lower, slot: u32, t: u32) {
     let n = words(m, c, t)
+    // A slot that a move cleared can lose its whole release, which a test here would keep.
+    let tested = !slot_cleared(l, slot, n)
     if n > 2 {
+        let done = if tested {
+            skip_unowned(m, c, mut l, t, InSlots(slot))
+        } else {
+            None
+        }
         let target = helper(mut l, RELEASE, t)
         let a = slot_address(mut l, slot)
         let at = list.len(l.calls)
@@ -740,6 +747,7 @@ fn release_slot(m: source.syntax.Module, c: check.Checked, mut l: Lower, slot: u
             SlotRelease(call: at, slot: slot, words: n, ty: t, inline_option: false),
         )
         release_call(m, c, mut l, target, [ir.ByAddress(a)], t)
+        rejoin(mut l, done)
         return
     }
     let before_cur = l.cur
@@ -754,7 +762,7 @@ fn release_slot(m: source.syntax.Module, c: check.Checked, mut l: Lower, slot: u
         Some(b) => list.len(l.drafts[int.widen(b)].insts),
         None => 0,
     }
-    drop_value(m, c, mut l, t, v)
+    drop_words(m, c, mut l, t, v, tested)
     if n == 0 {
         return
     }
@@ -1369,6 +1377,147 @@ fn require_empty_handle(mut l: Lower, handle: ir.ValueId) {
     l.cur = Some(done)
 }
 
+// Which tags of a sum own something, as the test that costs least.
+type OwningTags: plain = OnlyTag(u32) | TagsFrom(u32) | TagsBelow(u32) | TagsIn(u64)
+
+// None when every tag owns something or none does, so a test of the tag decides nothing.
+fn owning_tags(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    t: u32,
+) -> Option[OwningTags] {
+    if int.widen(t) < types.FIRST_COMPOSITE {
+        return None
+    }
+    if let types.SumOf(_) | types.OptionOf(_) | types.ResultOf(..) = c.tys[int.widen(t)] {} else {
+        return None
+    }
+    let count = types.tags(m, c.tys, t)
+    if count > 64 {
+        return None
+    }
+    let (mut mask, mut owning, mut first, mut end) = (0u64, 0u32, 0u32, 0u32)
+    for k in 0u32 .. count {
+        for part in types.payload(m, c.tys, c.field_ty, t, k) {
+            if needs_drop(m, c, mut l, part) {
+                if owning == 0 {
+                    first = k
+                }
+                mask |= 1u64 << int.widen::[u32, u64](k)
+                owning += 1
+                end = k + 1
+                break
+            }
+        }
+    }
+    if owning == 0 || owning == count {
+        return None
+    }
+    Some(
+        if owning == 1 {
+            OnlyTag(first)
+        } else if end - first != owning {
+            TagsIn(mask)
+        } else if end == count {
+            TagsFrom(first)
+        } else if first == 0 {
+            TagsBelow(end)
+        } else {
+            TagsIn(mask)
+        },
+    )
+}
+
+// Where the words of a value to release are: at hand, in the slots from one down, or in a node
+// from a word on.
+type ReleaseWords = AtHand(List[ir.ValueId]) | InSlots(u32) | InNode(ptr: ir.ValueId, offset: u64)
+
+fn release_word(mut l: Lower, at: ReleaseWords, k: u64) -> ir.ValueId {
+    match at {
+        AtHand(v) => v[k],
+        InSlots(slot) => {
+            let a = slot_address(mut l, slot - ir.narrow(k))
+            load(mut l, a)
+        }
+        InNode(ptr: p, offset: off) => read_word(mut l, p, ir.narrow(off + k)),
+    }
+}
+
+// Go past the release that comes next when the tag of a `t` value shows that it owns nothing.
+// Gives the block to rejoin after the release, or None where no test was made. Cleanup after a
+// failure runs too rarely to repay the code.
+fn skip_unowned(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    t: u32,
+    at: ReleaseWords,
+) -> Option[u32] {
+    if l.cur == None || l.cleaning {
+        return None
+    }
+    let tags = owning_tags(m, c, mut l, t)?
+    let tag = release_word(mut l, at, 0)
+    let owns = match tags {
+        OnlyTag(k) => {
+            let key = constant(mut l, int.widen(k))
+            compare(mut l, ir.Eq, types.U64, tag, key)
+        }
+        TagsFrom(k) => {
+            let key = constant(mut l, int.widen(k))
+            compare(mut l, ir.Ge, types.U64, tag, key)
+        }
+        TagsBelow(k) => {
+            let key = constant(mut l, int.widen(k))
+            compare(mut l, ir.Lt, types.U64, tag, key)
+        }
+        TagsIn(mask) => {
+            let bits = constant(mut l, mask)
+            let one = constant(mut l, 1)
+            let shifted = wrap(mut l, ir.Shr, bits, tag)
+            wrap(mut l, ir.BitAnd, shifted, one)
+        }
+    }
+    let live = block(mut l, 0)
+    let done = block(mut l, 0)
+    branch(mut l, owns, live, done)
+    l.cur = Some(live)
+    Some(done)
+}
+
+// Continue at `done`, where `skip_unowned` went when the value owned nothing.
+fn rejoin(mut l: Lower, done: Option[u32]) {
+    if let Some(b) = done {
+        if l.cur != None {
+            jump0(mut l, b)
+        }
+        l.cur = Some(b)
+    }
+}
+
+// The clears looked at before a release counts as one that a move may have emptied.
+const CLEARS_SEEN: u64 = 64
+
+// Whether a move cleared one of the `n` slots from `slot` down earlier in this body.
+fn slot_cleared(l: Lower, slot: u32, n: u64) -> bool {
+    let count = list.len(l.slot_clears)
+    if count > CLEARS_SEEN {
+        return true
+    }
+    for i in 0u64 .. count {
+        let (from, to) = l.slot_clears[i]
+        for a in from .. to {
+            if let ir.SlotBase(s) = l.addresses[int.widen(a)].base {
+                if s.id <= slot && int.widen(slot - s.id) < n {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
 // Release a value `v` of type `t`.
 fn drop_value(
     m: source.syntax.Module,
@@ -1376,6 +1525,17 @@ fn drop_value(
     mut l: Lower,
     t: u32,
     v: List[ir.ValueId],
+) {
+    drop_words(m, c, mut l, t, v, true)
+}
+
+fn drop_words(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    t: u32,
+    v: List[ir.ValueId],
+    tested: bool,
 ) {
     if l.cur == None || !needs_drop(m, c, mut l, t) {
         return
@@ -1526,7 +1686,13 @@ fn drop_value(
             return
         }
     }
+    let done = if tested {
+        skip_unowned(m, c, mut l, t, AtHand(ir.dup(v)))
+    } else {
+        None
+    }
     let _ = helper_call(m, c, mut l, RELEASE, t, v)
+    rejoin(mut l, done)
 }
 
 fn helper_key(kind: u8, t: u32) -> u64 {
@@ -1830,9 +1996,11 @@ fn release_payload(
 ) {
     let n = words(m, c, t)
     if n > 2 {
+        let done = skip_unowned(m, c, mut l, t, InNode(ptr: node, offset: offset))
         let target = helper(mut l, RELEASE, t)
         let a = address(mut l, ir.ValueBase(node), [ir.Field(ir.narrow(offset))])
         release_call(m, c, mut l, target, [ir.ByAddress(a)], t)
+        rejoin(mut l, done)
         return
     }
     let data = read_words(mut l, node, offset, n)
