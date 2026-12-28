@@ -19,7 +19,11 @@ pub type WireConfig: cross {
     n_service: u64,
     n_relay: u64,
     room_policy: RoomPolicy,
-    local_members: u64
+    local_members: u64,
+    wire_wants_max: u64,
+    calls_max: u32,
+    wire_session_ceiling: u64,
+    subject_max: u64
 }
 
 pub fn wire_defaults(n_service: u64, take origin: std.http_origin.OriginPolicy) -> WireConfig {
@@ -39,6 +43,10 @@ pub fn wire_defaults(n_service: u64, take origin: std.http_origin.OriginPolicy) 
             room_live_bytes: None,
         ))),
         local_members: 0u64,
+        wire_wants_max: 64u64,
+        calls_max: 256u32,
+        wire_session_ceiling: WIRE_SESSION_CEILING,
+        subject_max: SUBJECT_MAX,
     )
 }
 
@@ -689,7 +697,10 @@ type WireLoopLimits: shareable + send {
     idle_ms: u64,
     close_ms: u64,
     budget: u64,
-    service_bytes: u64
+    service_bytes: u64,
+    wire_wants_max: u64,
+    calls_max: u32,
+    wire_session_ceiling: u64,
 }
 
 type WireStepChannel[C: send] {
@@ -1323,7 +1334,29 @@ fn wire_preflight(
     remaining: CreditAmount,
     non_call: u64,
 ) -> Result[u64, u16] noalloc {
-    if text {
+    wire_preflight_with_limits(
+        prefix,
+        have,
+        total,
+        text,
+        remaining,
+        non_call,
+        CALLS_MAX,
+        WIRE_WANTS_MAX,
+    )
+}
+
+fn wire_preflight_with_limits(
+    prefix: u64,
+    have: u64,
+    total: u64,
+    is_text: bool,
+    remaining: CreditAmount,
+    scratch_limit: u64,
+    calls_max: u32,
+    wants_max: u64,
+) -> Result[u64, u16] noalloc {
+    if is_text {
         return Error(1003u16)
     }
     if have < 4u64 {
@@ -1342,24 +1375,24 @@ fn wire_preflight(
             return Error(1007u16)
         }
         if tag == 12u32 || tag == 22u32 {
-            let limit = order.min(non_call, queue_control_max(tag))
+            let limit = order.min(scratch_limit, queue_control_max_with_limit(tag, wants_max))
             if total > limit {
                 return Error(1008u16)
             }
             return Ok(limit)
         }
-        return Ok(non_call)
+        return Ok(scratch_limit)
     }
     let limit = int.saturating_add(
         remaining.byte_count,
-        CALL_FRAME_HEADER_BYTES + WIRE_WANTS_MAX * 24u64,
+        CALL_FRAME_HEADER_BYTES + wants_max * 24u64,
     )
     if remaining.calls == 0u64 || total > limit {
         return Error(1008u16)
     }
     if have == 8u64 {
         let count: u64 = prefix >> 32u64
-        let max_calls: u64 = int.widen(CALLS_MAX)
+        let max_calls: u64 = int.widen(calls_max)
         if count > max_calls || count > remaining.calls {
             return Error(1008u16)
         }
@@ -1378,6 +1411,34 @@ fn wire_message(
     take scratch: Option[WireScratch],
     mut ledger: PlaceCredit,
 ) -> Result[Option[WirePacket], std.wsock.Error] {
+    wire_message_with_limits(
+        payload,
+        trailer,
+        frame_max,
+        at,
+        clock,
+        epoch,
+        return_to,
+        take scratch,
+        mut ledger,
+        CALLS_MAX,
+        WIRE_WANTS_MAX,
+    )
+}
+
+fn wire_message_with_limits(
+    payload: Bytes,
+    trailer: Bytes,
+    frame_max: u64,
+    at: u64,
+    clock: Clock,
+    epoch: u64,
+    return_to: Sender[CreditRelease],
+    take scratch: Option[WireScratch],
+    mut ledger: PlaceCredit,
+    calls_max: u32,
+    wants_max: u64,
+) -> Result[Option[WirePacket], std.wsock.Error] {
     let peer_i = seat_position(ledger.peers, epoch)
     let remaining = match peer_i {
         Some(
@@ -1390,7 +1451,7 @@ fn wire_message(
         ),
         None | Some(..) => NO_CREDIT,
     }
-    match wire_decode(payload, remaining, frame_max) {
+    match wire_decode_with_limits(payload, remaining, frame_max, calls_max, wants_max) {
         Ok((take frame, charge)) => {
             let mut parts: Option[Deque[CreditParts]] = None
             if let Some(cost) = charge {
@@ -1541,9 +1602,18 @@ fn end_argument(
     offset: u32,
     mut draining: Map[u64, (u32, u32)],
 ) -> Result[Box[ArgumentFailure], u16] {
+    end_argument_with_limit(take row, offset, mut draining, CALLS_MAX)
+}
+
+fn end_argument_with_limit(
+    take row: HeldArgument,
+    offset: u32,
+    mut draining: Map[u64, (u32, u32)],
+    calls_max: u32,
+) -> Result[Box[ArgumentFailure], u16] {
     let HeldArgument(route: take route, credit: take parts, length, ..) = take row
     if offset < length {
-        if map.len(draining) >= int.widen(CALLS_MAX) {
+        if map.len(draining) >= int.widen(calls_max) {
             return Error(1008u16)
         }
         map.insert(mut draining, parts.owner.sequence, (offset, length))
@@ -1650,6 +1720,18 @@ fn assemble_piece(
     frame_max: u64,
     at: u64,
 ) -> Result[Option[WirePacket], u16] {
+    assemble_piece_with_limit(mut draining, mut pending, payload, trailer, frame_max, at, CALLS_MAX)
+}
+
+fn assemble_piece_with_limit(
+    mut draining: Map[u64, (u32, u32)],
+    mut pending: Map[u64, HeldArgument],
+    payload: Bytes,
+    trailer: Bytes,
+    frame_max: u64,
+    at: u64,
+    calls_max: u32,
+) -> Result[Option[WirePacket], u16] {
     if list.len(payload) <= CALL_PIECE_HEADER_BYTES {
         return Error(1007u16)
     }
@@ -1667,7 +1749,9 @@ fn assemble_piece(
     let mut row = take held
     let end = piece_span(payload, frame_max, row.offset, row.length)?
     if at >= argument_due(row) {
-        return Ok(Some(IncompleteEnded(end_argument(take row, end, mut draining)?)))
+        return Ok(Some(IncompleteEnded(
+            end_argument_with_limit(take row, end, mut draining, calls_max)?,
+        )))
     }
     if end != row.length && list.len(trailer) != 0u64 {
         return Error(1007u16)
@@ -1708,7 +1792,7 @@ fn shared_message[C: send](
     let end = if option.is_some(separate) {
         list.len(message)
     } else {
-        wire_message_end(message) ?=> |code| Protocol(code)
+        wire_message_end_with_limit(message, shared.limits.calls_max) ?=> |code| Protocol(code)
     }
     let payload = list.slice(message, 0u64, end)
     let trailer: View[Bytes] = match view separate {
@@ -1717,7 +1801,15 @@ fn shared_message[C: send](
     }
     if list.len(payload) >= 4u64 && list.word_le(payload, 0u64) == 24u32 {
         return Ok(
-            assemble_piece(mut draining, mut arguments, payload, trailer, shared.frame_max, at)
+            assemble_piece_with_limit(
+                mut draining,
+                mut arguments,
+                payload,
+                trailer,
+                shared.frame_max,
+                at,
+                shared.limits.calls_max,
+            )
                 ?=> |code| Protocol(code),
         )
     }
@@ -1730,7 +1822,7 @@ fn shared_message[C: send](
     ) {
         Ok(
             take scratch,
-        ) => wire_message(
+        ) => wire_message_with_limits(
             payload,
             trailer,
             shared.frame_max,
@@ -1740,6 +1832,8 @@ fn shared_message[C: send](
             shared.releases,
             take scratch,
             mut shared.ledger,
+            shared.limits.calls_max,
+            shared.limits.wire_wants_max,
         ),
         Error(e) => Error(e),
     }
@@ -1766,7 +1860,14 @@ fn shared_message[C: send](
     } else {
         take parsed
     }
-    wire_apply_window(mut shared.ledger, shared.owners, epoch, shared.maximum, take assembled)
+    wire_apply_window(
+        mut shared.ledger,
+        shared.owners,
+        epoch,
+        shared.maximum,
+        shared.limits.wire_wants_max,
+        take assembled,
+    )
 }
 
 fn shared_join[C: send](
@@ -2104,6 +2205,7 @@ fn wire_apply_window(
     owners: SeatTable[u64, CreditOwner],
     epoch: u64,
     maximum: u64,
+    wants_max: u64,
     take packet: Result[Option[WirePacket], std.wsock.Error],
 ) -> Result[Option[WirePacket], std.wsock.Error] {
     let (
@@ -2132,7 +2234,7 @@ fn wire_apply_window(
     } else {
         return take packet
     }
-    if message_epoch != epoch || !valid_window_want(want) || list.len(cursors) > WIRE_WANTS_MAX {
+    if message_epoch != epoch || !valid_window_want(want) || list.len(cursors) > wants_max {
         return Error(Protocol(1008u16))
     }
     let (
@@ -2316,7 +2418,7 @@ fn wire_shared[C: send](
     )
     let backing = int.saturating_sub(n, wire_service_job_bytes(c) + fixed)
     let session_backing = int.saturating_sub(
-        WIRE_SESSION_CEILING,
+        c.wire_session_ceiling,
         wire_fixed_pool_bytes(c) + c.n_granted,
     )
     let initial = CreditAmount(calls: 0u64, byte_count: window.byte_count)
@@ -2335,6 +2437,9 @@ fn wire_shared[C: send](
         close_ms: c.socket.close_ms,
         budget: c.budget,
         service_bytes: wire_service_job_bytes(c),
+        wire_wants_max: c.wire_wants_max,
+        calls_max: c.calls_max,
+        wire_session_ceiling: c.wire_session_ceiling,
     ))
     Ok(WireShared(
         front_activation: None,

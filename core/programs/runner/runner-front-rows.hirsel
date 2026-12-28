@@ -33,7 +33,7 @@ fn front_row_shared_key(row: FrontRow) -> Option[FrontSharedKey] noalloc {
     }
 }
 
-type FrontQueueIds = Inline[(prof.Word, prof.Word, prof.Word, prof.Word), WIRE_WANTS_MAX]
+type FrontQueueIds = List[(prof.Word, prof.Word, prof.Word, prof.Word)]
 
 type FrontRow {
     profile_queues: FrontQueueIds,
@@ -42,6 +42,8 @@ type FrontRow {
     output_size: prof.Word,
     output_written: prof.Word,
     connection: u64,
+    wire_wants_max: u64,
+    calls_max: u32,
     decoder: std.websocket.Decoder,
     maximum: u64,
     close_ms: u64,
@@ -290,7 +292,7 @@ fn front_row_emit(
             ForwardOnly => Ok(None),
             BoundSlots(_) => if kind == 1u8 {
                 let count: u32 = list.word_le(payload, 4u64)
-                if count > CALLS_MAX || int.widen(count) > int.U64_MAX - row.hashes.next_send {
+                if count > row.calls_max || int.widen(count) > int.U64_MAX - row.hashes.next_send {
                     Error(1008u16)
                 } else {
                     extra = digest_trailer_bytes(int.widen(count))
@@ -345,12 +347,13 @@ fn front_row_emit(
         if let Some(digest) = stamp {
             store.append_request_digest(mut site.batch, digest)
         } else if kind == 1u8 {
-            let hashed = append_call_digests(
+            let hashed = append_call_digests_with_limits(
                 mut site.batch,
                 payload,
                 row.digest,
                 mut row.hashes,
                 scanned,
+                row.calls_max,
             )
             if let Error(why) = hashed {
                 list.truncate(mut site.batch, entry)
@@ -446,18 +449,29 @@ fn front_row_next(
         )
     } else {
         CreditAmount(
-            calls: int.widen(CALLS_MAX),
+            calls: int.widen(row.calls_max),
             byte_count: int.saturating_sub(fixed, CALL_FRAME_HEADER_BYTES),
         )
     }
     let held = row.scratch
+    let calls_max = row.calls_max
+    let wire_wants_max = row.wire_wants_max
     let mut reserve = false
     let decoded = std.websocket.next_admitted(
         mut row.decoder,
         data,
         mut cursor,
         scoped fn(prefix: u64, have: u64, total: u64, text: bool) -> Result[u64, u16] {
-            let limit = wire_preflight(prefix, have, total, text, remaining, maximum)?
+            let limit = wire_preflight_with_limits(
+                prefix,
+                have,
+                total,
+                text,
+                remaining,
+                maximum,
+                calls_max,
+                wire_wants_max,
+            )?
             let tag: u32 = int.truncate(prefix)
             if have >= 4u64 && tag != 1u32 {
                 if total <= fixed {
@@ -601,7 +615,7 @@ fn front_row_decode(
                 } else {
                     let tag: u32 = list.word_le(payload, 0u64)
                     if tag == 0u32 {
-                        if !wire_hello_count_ok(payload) {
+                        if !wire_hello_count_ok_with_limit(payload, row.wire_wants_max) {
                             return front_dismiss(
                                 mut group,
                                 mut site,
@@ -615,7 +629,7 @@ fn front_row_decode(
                         row.hello = true
                     }
                     let shape = if tag == 12u32 || tag == 22u32 {
-                        wire_queue_control(payload, tag)
+                        wire_queue_control_with_limit(payload, tag, row.wire_wants_max)
                     } else {
                         Ok(())
                     }
@@ -628,7 +642,13 @@ fn front_row_decode(
                         deque.push_back(mut row.backlog, (0u8, take payload))
                         0u16
                     } else if tag == 1u32 {
-                        match wire_scan_call(payload, remaining, row.maximum) {
+                        match wire_scan_call_with_limits(
+                            payload,
+                            remaining,
+                            row.maximum,
+                            row.calls_max,
+                            row.wire_wants_max,
+                        ) {
                             Ok((cost, span)) => {
                                 row
                                     .spent = CreditAmount(
@@ -1091,6 +1111,10 @@ fn front_framed(
     close_ms: u64,
     assembly_ms: u64,
 ) -> bool waits {
+    let digest_calls = order.min(
+        int.widen(group.limits.calls_max),
+        (maximum - CALL_FRAME_HEADER_BYTES) / CALL_ITEM_HEADER_BYTES,
+    )
     if assembly_ms == 0u64
         || assembly_ms > std.wsock.MAX_ASSEMBLY_MS
         || session == 0u64
@@ -1098,11 +1122,7 @@ fn front_framed(
         || maximum < 125u64
         || int.saturating_add(
             maximum,
-            128u64
-                + order.min(
-                    CALL_DIGEST_BYTES_MAX,
-                    32u64 * ((maximum - CALL_FRAME_HEADER_BYTES) / CALL_ITEM_HEADER_BYTES),
-                ),
+            128u64 + order.min(CALL_DIGEST_BYTES_MAX, 32u64 * digest_calls),
         )
             > group.limits.frame {
         return false
@@ -1113,19 +1133,26 @@ fn front_framed(
     if let Some(_) = map.get(site.table.rows, session) {
         return false
     }
+    let mut profile_queues: FrontQueueIds = list.with_capacity(group.limits.wire_wants_max)
+    for _ in 0u64 .. group.limits.wire_wants_max {
+        list.push(
+            mut profile_queues,
+            (prof.word(0u64), prof.word(0u64), prof.word(0u64), prof.word(0u64)),
+        )
+    }
     map.insert(
         mut site.table.rows,
         session,
         box
             .new(FrontRow(
-            profile_queues: [
-                (prof.word(0u64), prof.word(0u64), prof.word(0u64), prof.word(0u64)); 64
-            ],
+            profile_queues: take profile_queues,
             output_seq: prof.word(0u64),
             output_width: prof.word(0u64),
             output_size: prof.word(0u64),
             output_written: prof.word(0u64),
             connection: id,
+            wire_wants_max: group.limits.wire_wants_max,
+            calls_max: group.limits.calls_max,
             decoder: std.websocket.decoder(Server, maximum),
             maximum,
             close_ms,
@@ -2078,7 +2105,7 @@ fn front_profile_queue(
     epoch: u64,
     handle: u64,
 ) noalloc {
-    for i in 0 .. WIRE_WANTS_MAX {
+    for i in 0 .. list.len(slots) {
         let (h, _, t, n) = slots[i]
         if prof.value(h) == 0u64 || (prof.value(t) == stream.t && prof.value(n) == stream.n) {
             slots[
@@ -2106,7 +2133,7 @@ fn front_admit_calls(slots: FrontQueueIds, session: u64, first: u64, payload: By
         } else if item.tag == 2u32 {
             let handle: u64 = list.word_le(payload, start + 8u64)
             let epoch: u64 = list.word_le(payload, start + 16u64)
-            for j in 0 .. WIRE_WANTS_MAX {
+            for j in 0 .. list.len(slots) {
                 let (h, e, _, n) = slots[j]
                 if prof.value(h) == handle && prof.value(e) == epoch && handle != 0u64 {
                     id = stream_request_id(prof.value(n), list.word_le(payload, item.key_hi))

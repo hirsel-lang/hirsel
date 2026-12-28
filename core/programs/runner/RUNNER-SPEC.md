@@ -16,15 +16,16 @@ allowance and Describe deadline. The table gives the remaining bounds used below
 
 | Setting | Default, admissible limit or required choice |
 |---|---|
-| Entry `DEFAULT_STEPS`, query `COVER_MAX` | 2³⁰ steps, 16 spans |
+| Entry `DEFAULT_STEPS`, `place.cover_max` | 2³⁰ steps, 16 spans by default |
 | Publication `budget`, `max_subs` | 1 MiB, 128 |
-| Per-session output staging capacity C, `CALLS_MAX`, `socket.max_frame` | 5 updates, 256 items, 256 KiB |
-| `n_pool`, `session_pool_ceiling` (`WIRE_SESSION_CEILING`) | 384 MiB, 16 MiB |
+| Per-session output staging capacity C, `place.calls_max`, `socket.max_frame` | 5 updates, 256 items by default, 256 KiB |
+| `n_pool`, `place.wire_session_ceiling` | 384 MiB, 16 MiB by default |
 | Session admission, `socket.pending_max` | 10,000 maximum including pending, 1,024 pending by default |
 | Message, write and close deadlines | 30 s, 30 s, 5 s |
 | `place.room_live_bytes` | 65,536 B requested per Live frame |
 | `place.room_memberships` | 8 memberships per owner |
-| [`place.room_ring_bytes`](../../../docs/operator-settings.md#place-room-ring-bytes) | 65,536 B (allowed 65,536 B–1 MiB) |
+| [`place.room_ring_bytes`](../../../docs/operator-settings.md#place-room-ring-bytes), `place.room_ring_min`, `place.room_ring_max` | 65,536 B, with 65,536 B–1 MiB defaults |
+| `place.wire_wants_max`, `place.subject_max`, `place.event_limits.*` | 64 wants, 64 B subjects, 64 events / 64 KiB / 1 KiB topic by default |
 | `n_granted`, `n_relay`, `n_service` | 0, 0, caller supplies `n_service` |
 | `typ`, `leeway_s`, `max_token`, `max_life_s` | None, 60 s, 8,192 B, 3,600 s |
 | `every_ms`, `stale_ms`, `fetch_ms` for remote keys | 300,000 ms, 7,200,000 ms, 10,000 ms |

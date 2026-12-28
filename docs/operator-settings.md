@@ -190,6 +190,87 @@ Runner binds this setting at Place activation. The Place owner can override the 
 
 Sets the longest a desk pin lives from the frame that took it, however often it is named. A frame after that is refused SnapshotExpired. Refuses zero and values above the range.
 
+
+<a id="place-cover-max"></a>
+
+## `place.cover_max`
+
+Runner binds this setting at Place activation. The Place owner can override the default. The value is a `u64` in query covers. The default is 16 and the range is 1 through 4294967295.
+
+Limits the number of store covers a query may return. The default preserves the Runner wire and projection shape. Refuses zero or a value above the representable cover count.
+
+<a id="place-wire-wants-max"></a>
+
+## `place.wire_wants_max`
+
+Runner binds this setting at Place activation. The Place owner can override the default. The value is a `u64` in subscription wants. The default is 64 and the range is 1 through 4294967295.
+
+Limits the wants and cursor entries retained by one Runner Wire session. Refuses zero or a value above the wire count width.
+
+<a id="place-calls-max"></a>
+
+## `place.calls_max`
+
+Runner binds this setting at Place activation. The Place owner can override the default. The value is a `u64` in call items. The default is 256 and the range is 1 through 4294967295.
+
+Limits call items in a frame while retaining the existing frame representation and byte charges. Refuses zero or a value above the wire count width.
+
+<a id="place-room-ring-min"></a>
+
+## `place.room_ring_min`
+
+Runner binds this setting at Place activation. The Place owner can override the default. The value is a `u64` in bytes. The default is 65536 and the range is 1 through 18446744073709551615.
+
+Sets the minimum accepted room relay ring size. Refuses zero or a value that exceeds the configured room ring maximum.
+
+<a id="place-room-ring-max"></a>
+
+## `place.room_ring_max`
+
+Runner binds this setting at Place activation. The Place owner can override the default. The value is a `u64` in bytes. The default is 1048576 and the range is 1 through 18446744073709551615.
+
+Sets the maximum accepted room relay ring size. Refuses zero or a value below the configured room ring minimum.
+
+<a id="place-wire-session-ceiling"></a>
+
+## `place.wire_session_ceiling`
+
+Runner binds this setting at Place activation. The Place owner can override the default. The value is a `u64` in bytes. The default is 16777216 and the range is 1 through 18446744073709551615.
+
+Sets the per-session Wire peak used by credit, room and owner admission. Refuses zero or an overflowing byte ceiling.
+
+<a id="place-subject-max"></a>
+
+## `place.subject_max`
+
+Runner binds this setting at Place activation. The Place owner can override the default. The value is a `u64` in subject bytes. The default is 64 and the range is 1 through 64.
+
+Sets Runner's subject length ceiling. The upper bound is the existing Store and caller-key representation width. Refuses zero or a value above the Store caller-key representation limit.
+
+<a id="place-event-limits-count"></a>
+
+## `place.event_limits.count`
+
+Runner binds this setting at Place activation. The Place owner can override the default. The value is a `u64` in events. The default is 64 and the range is 1 through 4294967295.
+
+Sets the default event count budget for a Runner registration. Refuses zero or a value above the event count representation width.
+
+<a id="place-event-limits-byte-count"></a>
+
+## `place.event_limits.byte_count`
+
+Runner binds this setting at Place activation. The Place owner can override the default. The value is a `u64` in event bytes. The default is 65536 and the range is 1 through 18446744073709551615.
+
+Sets the default encoded event byte budget. Declared entry byte and step budgets remain authoritative. Refuses zero or an overflowing byte budget.
+
+<a id="place-event-limits-topic-bytes"></a>
+
+## `place.event_limits.topic_bytes`
+
+Runner binds this setting at Place activation. The Place owner can override the default. The value is a `u64` in topic bytes. The default is 1024 and the range is 1 through 18446744073709551615.
+
+Sets the default encoded topic budget for a Runner event. Refuses zero or an overflowing topic budget.
+
 <a id="place-admission"></a>
 
 ## `place.admission`
