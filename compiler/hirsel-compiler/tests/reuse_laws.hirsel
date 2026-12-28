@@ -7127,3 +7127,658 @@ fn writing_a_loaded_field_back_ignores_only_its_extension() {
         assert(header_probe_store_count(b) == stores, graph.print(b))
     }
 }
+
+// Runs `k` on a list of `len` words made from `seed`, held by a table, with `args` after it.
+fn list_turn_run(
+    bodies: List[ir.Body],
+    k: u64,
+    words: List[u64],
+    len: u64,
+    boxed: bool,
+    args: List[u64],
+    turn: (u64, u64, u64),
+) -> LoopRun {
+    let mut vm = rn_vm()
+    let (window, left, refills) = turn
+    rn_store(mut vm, RN_WINDOW, window)
+    rn_store(mut vm, RN_STEPS, left)
+    rn_store(mut vm, RN_WINDOWS, refills)
+    let data = rn_alloc_words(mut vm, words)
+    let own = loop_list(mut vm, data, len)
+    let held = if boxed {
+        rn_alloc_words(mut vm, [1, own])
+    } else {
+        own
+    }
+    let mut given: List[u64] = [held]
+    for x in args {
+        list.push(mut given, x)
+    }
+    let result = rn_body(mut vm, bodies, k, given)
+    let mut memory: List[u64] = list.new()
+    for i in 0u64 .. list.len(words) {
+        list.push(mut memory, rn_load(vm, data + i * 8))
+    }
+    let steps = (rn_load(vm, RN_STEPS), rn_load(vm, RN_WINDOWS))
+    LoopRun(result: take result, status: vm.status, left: vm.fuel, steps: steps, memory: memory)
+}
+
+fn same_turns(want: LoopRun, got: LoopRun) -> bool {
+    got.result == want.result
+        && got.status == want.status
+        && got.memory == want.memory
+        && got.steps == want.steps
+}
+
+@test
+fn a_walk_reads_the_header_of_a_shared_list_no_more_often_than_a_lists_own() {
+    let text =
+        #|type Table: shareable + cross {
+        #|    slots: List[u64]
+        #|}
+        #|fn a_shared(now: Shared[Table], n: u64) -> u64 {
+        #|    let (mut at, mut sum) = (7u64, 0u64)
+        #|    for _ in 0u64 .. n {
+        #|        while now.slots[at] & 3 != 0 { at = (at + 1) & 511 }
+        #|        sum = int.wrapping_add(int.wrapping_mul(sum, 31), at)
+        #|        at = int.wrapping_add(at, now.slots[at]) & 511
+        #|    }
+        #|    sum
+        #|}
+        #|fn b_owned(slots: List[u64], n: u64) -> u64 {
+        #|    let (mut at, mut sum) = (7u64, 0u64)
+        #|    for _ in 0u64 .. n {
+        #|        while slots[at] & 3 != 0 { at = (at + 1) & 511 }
+        #|        sum = int.wrapping_add(int.wrapping_mul(sum, 31), at)
+        #|        at = int.wrapping_add(at, slots[at]) & 511
+        #|    }
+        #|    sum
+        #|}
+        #|
+    let task =
+        #|fn main(tasks: Tasks) -> u64 waits {
+        #|    let _ = tasks
+        #|    0
+        #|}
+    let mut words: List[u64] = []
+    for i in 0u64 .. 512 {
+        list.push(mut words, (i * 389 + 71) & 511)
+    }
+    let whole = (65536u64, 65536u64, 0u64)
+    for counted in [false, true] {
+        let raw = cost_bodies(
+            if counted {
+                "\(text)\(task)"
+            } else {
+                clone(text)
+            },
+        )
+        assert((raw[0].task_base != 0) == counted)
+        let led = led_loops(raw)
+        let turns: List[(u64, u64, u64)] = if counted {
+            [whole, (1, 1, 9000), (7, 3, 900), (64, 64, 2), (5, 5, 0)]
+        } else {
+            [whole]
+        }
+        for len in [0u64, 7u64, 8u64, 200u64, 512u64] {
+            for n in [0u64, 1u64, 2u64, 40u64] {
+                for (k, boxed) in [(0u64, true), (1u64, false)] {
+                    for turn in turns {
+                        let want = list_turn_run(raw, k, words, len, boxed, [n], turn)
+                        let got = list_turn_run(led, k, words, len, boxed, [n], turn)
+                        assert(same_turns(want, got), "walk \(k) of \(len) for \(n) in \(turn.0)")
+                    }
+                }
+            }
+        }
+        let mut each: List[u64] = []
+        for (k, boxed) in [(0u64, true), (1u64, false)] {
+            let short = list_turn_run(led, k, words, 512, boxed, [100], whole)
+            let long = list_turn_run(led, k, words, 512, boxed, [200], whole)
+            list.push(mut each, short.left - long.left)
+        }
+        assert(each[0] <= each[1], "\(each[0]) and \(each[1])\n\(graph.print(led[0]))")
+    }
+}
+
+fn stepped_vm() -> RnVm {
+    let mut vm = rn_vm()
+    rn_store(mut vm, RN_WINDOW, 100000)
+    rn_store(mut vm, RN_STEPS, 100000)
+    vm
+}
+
+// v0 leads to a pair whose second word is how often the inner loop turns. A turn may store v18, and
+// v2 may be the place of that word or of the pointer to it.
+fn outer_read_graph(before: String, after: String) -> ir.Body {
+    let mut b = load(
+        "graph v1\nvalues 20\naddr a0 = v15 field 1\naddr a1 = v2 field 0\naddr a2 = v0 field 0\nb0(v0, v1, v2, v18):\n  v3 = const 0\n  v4 = const 1\n  jump b1(v3, v3, v3)\nb1(v5, v6, v16):\n  v7 = lt u64 v5, v1\n  branch v7, b2, b5\nb2:\n\(before)  address a2\n  v15 = read a2\n  address a0\n  v8 = read a0\n  jump b3(v16, v6)\nb3(v9, v10):\n  v11 = lt u64 v9, v8\n  branch v11, b4, b6\nb4:\n  v12 = add v10, v5\n  v13 = add v9, v4\n  jump b3(v13, v12)\nb5:\n  return v6\nb6:\n\(after)  v14 = add v5, v4\n  v17 = bitand u64 v9, v4\n  jump b1(v14, v10, v17)\nb7:\n  propagate\n",
+    )
+    b.task_base = lower.task_base(0)
+    rv_finish(take b)
+}
+
+@test
+fn an_outer_loop_reads_a_word_once_only_when_no_turn_may_write_it() {
+    let store = "  address a1\n  store a1, v18\n"
+    // Another task runs at a tick, and the word is not known to be out of its reach.
+    let tick = "  v19 = const 4294967297\n  call rt.task_tick (v19) fail b7\n"
+    for (
+        before,
+        after,
+        once,
+    ) in [("", "", true), ("", clone(store), false), (store, "", false), ("", clone(tick), false)] {
+        let raw: List[ir.Body] = [outer_read_graph(before, after)]
+        let led = led_loops(raw)
+        for alias in 0u64 .. 3 {
+            for (
+                n,
+                turns,
+            ) in [(0u64, 3u64), (1u64, 0u64), (1u64, 2u64), (6u64, 3u64), (9u64, 1u64)] {
+                let mut out: List[(Option[List[u64]], u64, u64)] = []
+                for bodies in [clone(raw), clone(led)] {
+                    let mut vm = stepped_vm()
+                    let at = rn_alloc_words(mut vm, [0, turns])
+                    let next = rn_alloc_words(mut vm, [0, turns + 2])
+                    let other = rn_alloc_words(mut vm, [0])
+                    let root = rn_alloc_words(mut vm, [at])
+                    let (to, word) = match alias {
+                        0 => (other, 7u64),
+                        1 => (at + 8, turns + 1),
+                        _ => (root, next),
+                    }
+                    let result = rn_body(mut vm, bodies, 0, [root, n, to, word])
+                    list.push(mut out, (take result, rn_load(vm, at + 8), rn_load(vm, other)))
+                }
+                assert(out[0] == out[1], "\(alias), \(n) of \(turns)\n\(graph.print(led[0]))")
+            }
+        }
+        // A loop that takes no turn reads nothing, wherever its pointer leads.
+        let mut vm = stepped_vm()
+        assert(rn_body(mut vm, led, 0, [RN_HEAP + 4096, 0, RN_HEAP + 4096, 0]) == Some([0]))
+        let mut spent: List[u64] = []
+        for n in [10u64, 20u64] {
+            let mut vm = stepped_vm()
+            let at = rn_alloc_words(mut vm, [0, 0])
+            let root = rn_alloc_words(mut vm, [at])
+            let _ = rn_body(mut vm, led, 0, [root, n, at, 0])
+            list.push(mut spent, vm.fuel)
+        }
+        // The test, the inner test and the count, then what the tick itself takes.
+        let own = if after == tick {
+            10u64
+        } else {
+            4u64
+        }
+        let each = (spent[0] - spent[1]) / 10
+        assert((each <= own) == once, "\(each) a turn\n\(graph.print(led[0]))")
+    }
+}
+
+@test
+fn short_loops_become_straight_code_with_the_same_faults_stores_and_steps() {
+    let text =
+        #|fn a_scan(a: Bytes, start: u64) -> u64 {
+        #|    let zero: Simd[u8, 32] = simd.splat(0)
+        #|    let keep: Simd[u8, 32] = simd.splat(97)
+        #|    let mut masks: Inline[u64, 4] = [0; 4]
+        #|    let mut at = 0u64
+        #|    while at < 128 {
+        #|        let v: Simd[u8, 32] = list.lanes(a, start + at)
+        #|        masks[at >> 5] = simd.bitmask(simd.eq(v & keep, zero))
+        #|        at += 32
+        #|    }
+        #|    let mut h = 0u64
+        #|    for i in 0u64 .. 4 {
+        #|        for j in 0u64 .. 4 {
+        #|            h = int.wrapping_add(int.wrapping_mul(h, 31), (masks[i] >> (8 * j)) & 255)
+        #|        }
+        #|    }
+        #|    h
+        #|}
+        #|fn b_grid(mut a: List[u64], n: u64) -> u64 {
+        #|    let mut h = n
+        #|    for i in 0u64 .. 3 {
+        #|        for j in 0u64 .. 3 {
+        #|            a[i * 3 + j] = h
+        #|            h = h * 31 + a[j]
+        #|        }
+        #|    }
+        #|    h
+        #|}
+        #|fn c_wide(a: List[u64], n: u64) -> u64 {
+        #|    let mut h = n
+        #|    for i in 0u64 .. 8 {
+        #|        for j in 0u64 .. 8 { h = int.wrapping_add(int.wrapping_mul(h, 31), a[i] >> j) }
+        #|    }
+        #|    h
+        #|}
+        #|
+    let task =
+        #|fn main(tasks: Tasks) -> u64 waits {
+        #|    let _ = tasks
+        #|    0
+        #|}
+    let mut words: List[u64] = []
+    for i in 0u64 .. 32 {
+        list.push(mut words, int.wrapping_mul(i + 1, 0x9E3779B97F4A7C15) & 0x61FF61FF61FF61FF)
+    }
+    for counted in [false, true] {
+        let raw = cost_bodies(
+            if counted {
+                "\(text)\(task)"
+            } else {
+                clone(text)
+            },
+        )
+        let led = led_loops(raw)
+        assert(!has_cycle(led[0]), graph.print(led[0]))
+        assert(!has_cycle(led[1]), graph.print(led[1]))
+        assert(has_cycle(led[2]))
+        let turns: List[(u64, u64, u64)] = if counted {
+            [(1, 1, 40), (5, 2, 9), (32, 32, 0), (7, 7, 0), (4, 1, 1)]
+        } else {
+            [(1, 1, 0)]
+        }
+        for turn in turns {
+            for start in [
+                0u64,
+                1u64,
+                31u64,
+                127u64,
+                128u64,
+                129u64,
+                161u64,
+                225u64,
+                256u64,
+                int.U64_MAX - 40,
+            ] {
+                for len in [0u64, 31u64, 32u64, 97u64, 159u64, 256u64] {
+                    let want = list_turn_run(raw, 0, words, len, false, [start], turn)
+                    let got = list_turn_run(led, 0, words, len, false, [start], turn)
+                    assert(
+                        same_turns(want, got), "scan \(len) from \(start) in \(turn.0) \(turn.1)",
+                    )
+                }
+            }
+            for len in 0u64 .. 11 {
+                for n in [0u64, 5u64, int.U64_MAX / 961, int.U64_MAX / 31] {
+                    let mut out: List[LoopRun] = []
+                    for bodies in [clone(raw), clone(led)] {
+                        list.push(mut out, grid_run(bodies, words, len, n, turn))
+                    }
+                    assert(same_turns(out[0], out[1]), "grid \(len) by \(n) in \(turn.0) \(turn.1)")
+                }
+            }
+        }
+    }
+}
+
+fn grid_run(
+    bodies: List[ir.Body],
+    words: List[u64],
+    len: u64,
+    n: u64,
+    turn: (u64, u64, u64),
+) -> LoopRun {
+    let mut vm = rn_vm()
+    let (window, left, refills) = turn
+    rn_store(mut vm, RN_WINDOW, window)
+    rn_store(mut vm, RN_STEPS, left)
+    rn_store(mut vm, RN_WINDOWS, refills)
+    let data = rn_alloc_words(mut vm, words)
+    let into = loop_list(mut vm, data, len)
+    let held = rn_alloc_words(mut vm, [into])
+    let result = rn_body(mut vm, bodies, 1, [held, n])
+    let mut memory: List[u64] = list.new()
+    for i in 0u64 .. list.len(words) {
+        list.push(mut memory, rn_load(vm, data + i * 8))
+    }
+    let steps = (rn_load(vm, RN_STEPS), rn_load(vm, RN_WINDOWS))
+    LoopRun(result: take result, status: vm.status, left: vm.fuel, steps: steps, memory: memory)
+}
+
+fn tile_run(bodies: List[ir.Body], len: u64, n: u64, turn: (u64, u64, u64)) -> LoopRun {
+    let mut vm = rn_vm()
+    let (window, left, refills) = turn
+    rn_store(mut vm, RN_WINDOW, window)
+    rn_store(mut vm, RN_STEPS, left)
+    rn_store(mut vm, RN_WINDOWS, refills)
+    let mut rows: List[u64] = []
+    for i in 0u64 .. 96 {
+        // Two small floats of different sizes to a word.
+        list.push(
+            mut rows,
+            (0x3E000000 + (i % 7) * 0x00400000) << 32 | 0x3D800000 + (i % 5) * 0x00200000,
+        )
+    }
+    let data = rn_alloc_words(mut vm, rows)
+    let input = loop_list(mut vm, data, len)
+    let mut blank: List[u64] = []
+    list.fill(mut blank, 24, 0)
+    let sums = rn_alloc_words(mut vm, blank)
+    let into = loop_list(mut vm, sums, 48)
+    let held = rn_alloc_words(mut vm, [into])
+    let result = rn_body(mut vm, bodies, 0, [held, input, n])
+    let mut memory: List[u64] = []
+    for i in 0u64 .. 24 {
+        list.push(mut memory, rn_load(vm, sums + i * 8))
+    }
+    let steps = (rn_load(vm, RN_STEPS), rn_load(vm, RN_WINDOWS))
+    LoopRun(result: take result, status: vm.status, left: vm.fuel, steps: steps, memory: memory)
+}
+
+@test
+fn a_tile_pays_for_its_steps_once_and_still_stops_at_each_ones_own_tick() {
+    let task =
+        #|fn main(tasks: Tasks) -> u64 waits {
+        #|    let _ = tasks
+        #|    0
+        #|}
+    let raw = cost_bodies("\(tile_kernel())\(task)")
+    let led = led_loops(raw)
+    let free = led_loops(cost_bodies(tile_kernel()))
+    assert(raw[0].task_base != 0 && free[0].task_base == 0)
+    let turns: List[
+        (u64, u64, u64),
+    ] = [
+        (65536, 65536, 0),
+        (65536, 3, 1),
+        (65536, 1, 0),
+        (1, 1, 40),
+        (4, 2, 9),
+        (4, 4, 2),
+        (9, 9, 0),
+    ]
+    for n in [0u64, 1u64, 2u64, 8u64, 9u64, 21u64] {
+        // The last turn of eight reads up to the 131st float.
+        for len in [0u64, 47u64, 48u64, 114u64, 130u64, 131u64, 192u64] {
+            for turn in turns {
+                let want = tile_run(raw, len, n, turn)
+                let got = tile_run(led, len, n, turn)
+                assert(same_turns(want, got), "\(n) of \(len) in \(turn.0) \(turn.1) \(turn.2)")
+            }
+        }
+    }
+    let whole = (65536u64, 65536u64, 0u64)
+    let paid = tile_run(led, 192, 100, whole).left - tile_run(led, 192, 200, whole).left
+    let unpaid = tile_run(free, 192, 100, whole).left - tile_run(free, 192, 200, whole).left
+    // A copy counts its turns down.
+    assert(paid <= unpaid + 300, "\(paid) and \(unpaid)\n\(graph.print(led[0]))")
+}
+
+// Loading a vector keeps the bits of a NaN and adding to it gives the one NaN arithmetic makes, so
+// what a loop leaves behind tells whether it turned. Every float loaded here is a NaN of its own.
+@test
+fn a_loaded_nan_keeps_its_bits_until_a_turn_adds_to_it_whichever_way_the_loop_ends() {
+    let text =
+        #|fn a_leaves(a: List[f32], first: u64, n: u64, stop: u64, mut out: List[f32]) {
+        #|    let mut u: Simd[f32, 8] = list.lanes(a, 0)
+        #|    let mut v: Simd[f32, 8] = list.lanes(a, 8)
+        #|    let _ = first
+        #|    for i in 0u64 .. n {
+        #|        if i == stop { break }
+        #|        let x: Simd[f32, 8] = list.lanes(a, (i & 3) * 8)
+        #|        u = simd.add(u, x)
+        #|        v = simd.add(v, simd.mul(x, x))
+        #|    }
+        #|    list.set_lanes(mut out, 0, u)
+        #|    list.set_lanes(mut out, 8, v)
+        #|}
+        #|fn b_later(a: List[f32], first: u64, n: u64, stop: u64, mut out: List[f32]) {
+        #|    let mut u: Simd[f32, 8] = list.lanes(a, 0)
+        #|    let mut v: Simd[f32, 8] = list.lanes(a, 8)
+        #|    for i in first .. n {
+        #|        if i == stop { break }
+        #|        let x: Simd[f32, 8] = list.lanes(a, (i & 3) * 8)
+        #|        u = simd.add(u, x)
+        #|        v = simd.add(v, simd.mul(x, x))
+        #|    }
+        #|    list.set_lanes(mut out, 0, u)
+        #|    list.set_lanes(mut out, 8, v)
+        #|}
+        #|fn c_twice(a: List[f32], first: u64, n: u64, stop: u64, mut out: List[f32]) {
+        #|    let mut u: Simd[f32, 8] = list.lanes(a, 0)
+        #|    let mut v: Simd[f32, 8] = list.lanes(a, 8)
+        #|    for i in 0u64 .. first {
+        #|        let x: Simd[f32, 8] = list.lanes(a, (i & 3) * 8)
+        #|        u = simd.add(u, x)
+        #|    }
+        #|    for i in 0u64 .. n {
+        #|        if i == stop { break }
+        #|        let x: Simd[f32, 8] = list.lanes(a, (i & 3) * 8)
+        #|        u = simd.add(u, x)
+        #|        v = simd.add(v, simd.mul(x, x))
+        #|    }
+        #|    list.set_lanes(mut out, 0, u)
+        #|    list.set_lanes(mut out, 8, v)
+        #|}
+        #|
+    let task =
+        #|fn main(tasks: Tasks) -> u64 waits {
+        #|    let _ = tasks
+        #|    0
+        #|}
+    let mut floats: List[u64] = []
+    for i in 0u64 .. 32 {
+        list.push(
+            mut floats,
+            if i % 2 == 0 {
+                0x7F800001 + i
+            } else {
+                0xFFC00100 + i
+            },
+        )
+    }
+    let mut words: List[u64] = []
+    for i in 0u64 .. 16 {
+        list.push(mut words, floats[2 * i] | floats[2 * i + 1] << 32)
+    }
+    let made = 0x7FC000007FC00000u64
+    for counted in [false, true] {
+        let raw = cost_bodies(
+            if counted {
+                "\(text)\(task)"
+            } else {
+                clone(text)
+            },
+        )
+        let led = led_loops(raw)
+        let turns: List[(u64, u64, u64)] = if counted {
+            [(65536, 65536, 0), (1, 1, 60), (65536, 2, 1), (3, 1, 20)]
+        } else {
+            [(1, 1, 0)]
+        }
+        for k in 0u64 .. 3 {
+            for (
+                first,
+                n,
+                stop,
+            ) in [
+                (0u64, 0u64, 9u64),
+                (0u64, 1u64, 9u64),
+                (0u64, 5u64, 0u64),
+                (0u64, 5u64, 1u64),
+                (0u64, 9u64, 4u64),
+                (0u64, 9u64, 99u64),
+                (5u64, 0u64, 9u64),
+                (5u64, 5u64, 9u64),
+                (5u64, 9u64, 5u64),
+                (5u64, 9u64, 0u64),
+                (5u64, 6u64, 99u64),
+                (int.U64_MAX, 3u64, 1u64),
+            ] {
+                if k == 2 && first > 9 {
+                    continue
+                }
+                // Whether each of the two vectors was added to.
+                let turned = match k {
+                    0 => (n > 0 && stop > 0, n > 0 && stop > 0),
+                    1 => (first < n && first != stop, first < n && first != stop),
+                    _ => (first > 0 || n > 0 && stop > 0, n > 0 && stop > 0),
+                }
+                for turn in turns {
+                    for (
+                        bodies,
+                        sum,
+                    ) in [
+                        (clone(raw), made),
+                        (clone(led), made),
+                        (zeroing_normalizations(led), 0u64),
+                    ] {
+                        let (
+                            kept,
+                            status,
+                        ) = loaded_nan_run(bodies, k, words, [first, n, stop], turn)
+                        assert(status == 0, "\(k) stopped in \(turn.0) \(turn.1) \(turn.2)")
+                        for j in 0u64 .. 8 {
+                            let want = if j < 4 && turned.0 || j >= 4 && turned.1 {
+                                sum
+                            } else {
+                                words[j]
+                            }
+                            assert(
+                                kept[j]
+                                    == want, "\(k) from \(first) to \(n) or \(stop) in \(turn.1), word \(j): \(kept[j])\n\(graph.print(led[k]))",
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The entry test of a loop is often asked before it too. Its vectors then leave by two ways, and
+// only the count that comes with them tells whether they owe a normalization, which no turn pays.
+@test
+fn vectors_two_ways_out_leave_with_are_normalized_there_and_not_in_the_loop() {
+    let raw = rv_finish(load(
+        #|graph v1
+        #|values 25
+        #|addr a0 = v0 field 0
+        #|addr a1 = v0 field 1
+        #|addr a2 = v0 field 2
+        #|addr a3 = v0 field 3
+        #|addr a4 = v2 field 0
+        #|addr a5 = v2 field 1
+        #|b0(v0, v1, v2):
+        #|  v3 = const 0
+        #|  v4 = const 1
+        #|  address a0
+        #|  v5 = read a0
+        #|  address a1
+        #|  v6 = read a1
+        #|  address a2
+        #|  v7 = read a2
+        #|  address a3
+        #|  v8 = read a3
+        #|  jump b1(v3, v5, v6)
+        #|b1(v9, v10, v11):
+        #|  v12 = lt u64 v9, v1
+        #|  branch v12, b2, b5(v10, v11)
+        #|b2:
+        #|  jump b3(v9, v10, v11)
+        #|b3(v13, v14, v15):
+        #|  v16 = lt u64 v13, v1
+        #|  branch v16, b4, b5(v14, v15)
+        #|b4:
+        #|  v17, v18 = call rt.v128_add_f32 (v14, v15, v7, v8)
+        #|  v19 = add v13, v4
+        #|  jump b3(v19, v17, v18)
+        #|b5(v20, v21):
+        #|  address a4
+        #|  store a4, v20
+        #|  address a5
+        #|  store a5, v21
+        #|  return v3
+        #|
+        ,
+    ))
+    let mut known = lower.nothing_known()
+    let tested = option.unwrap_or(lower.tested_loops(raw, mut known), clone(raw))
+    let whole = option.unwrap(lower.whole_vectors(tested, mut known))
+    assert(ir.validate(whole, ir.After) == Ok(()))
+    let words: List[
+        u64,
+    ] = [0x7F8000017F800002u64, 0xFFC00100FFC00101u64, 0x3F8000003F800000u64, 0x7F80000300000000u64]
+    let before: List[ir.Body] = [clone(raw)]
+    let after: List[ir.Body] = [clone(whole)]
+    let zeroed: List[ir.Body] = zeroing_normalizations(clone(after))
+    let mut spent: List[u64] = []
+    for n in [0u64, 1u64, 2u64, 9u64, 100u64, 200u64] {
+        for bodies in [clone(before), clone(after), clone(zeroed)] {
+            let mut vm = rn_vm()
+            let from = rn_alloc_words(mut vm, words)
+            let to = rn_alloc_words(mut vm, [0, 0])
+            assert(rn_body(mut vm, bodies, 0, [from, n, to]) == Some([0]))
+            list.push(mut spent, vm.fuel)
+            let kept = (rn_load(vm, to), rn_load(vm, to + 8))
+            let made = 0x7FC000007FC00000u64
+            let want = match list.len(spent) % 3 {
+                _ if n == 0 => (words[0], words[1]),
+                0 => (0, 0),
+                _ => (made, made),
+            }
+            assert(kept == want, "\(n): \(kept.0) \(kept.1)\n\(graph.print(whole))")
+        }
+    }
+    let (plain, packed) = (spent[12] - spent[15], spent[13] - spent[16])
+    assert(packed <= plain, "\(packed) and \(plain)\n\(graph.print(whole))")
+}
+
+// The evaluator's vector sums are normal already, where a processor's keep a NaN's bits. Here each
+// normalization of two NaNs gives zero, so a sum that missed its own is still a NaN.
+fn zeroing_normalizations(bodies: List[ir.Body]) -> List[ir.Body] {
+    let mut out: List[ir.Body] = []
+    let mut found = 0u64
+    for body in bodies {
+        let mut b = clone(body)
+        let name = "v128_sign_i64"
+        let range = ir.Range(
+            start: int.narrow(string.byte_len(b.spelling)),
+            len: int.narrow(string.byte_len(name)),
+        )
+        string.push(mut b.spelling, name)
+        for i in 0u64 .. list.len(b.calls) {
+            if let ir.Runtime(r) = b.calls[i].callee && ir.spelled(b, r, "v128_canonical_f32") {
+                b.calls[i].callee = ir.Runtime(range)
+                found += 1
+            }
+        }
+        list.push(mut out, take b)
+    }
+    assert(found != 0)
+    take out
+}
+
+fn loaded_nan_run(
+    bodies: List[ir.Body],
+    k: u64,
+    words: List[u64],
+    args: List[u64],
+    turn: (u64, u64, u64),
+) -> (List[u64], u64) {
+    let mut vm = rn_vm()
+    let (window, left, refills) = turn
+    rn_store(mut vm, RN_WINDOW, window)
+    rn_store(mut vm, RN_STEPS, left)
+    rn_store(mut vm, RN_WINDOWS, refills)
+    let data = rn_alloc_words(mut vm, words)
+    let input = loop_list(mut vm, data, 2 * list.len(words))
+    let mut blank: List[u64] = []
+    list.fill(mut blank, 8, 0)
+    let sums = rn_alloc_words(mut vm, blank)
+    let into = loop_list(mut vm, sums, 16)
+    let held = rn_alloc_words(mut vm, [into])
+    let mut given: List[u64] = [held, input]
+    for x in args {
+        list.push(mut given, x)
+    }
+    let _ = rn_body(mut vm, bodies, k, given)
+    let mut kept: List[u64] = []
+    for i in 0u64 .. 8 {
+        list.push(mut kept, rn_load(vm, sums + i * 8))
+    }
+    (take kept, vm.status)
+}

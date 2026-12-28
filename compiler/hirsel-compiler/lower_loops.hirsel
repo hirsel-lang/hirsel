@@ -998,6 +998,395 @@ fn looping(known: Known) -> bool {
 // `held_counter` for the loops that still tick: a slow tick goes back to a copy's tests with a
 // later count, which what the way in proves of them must allow for.
 pkg fn tested_loops(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    let short = short_loops(b, mut known)
+    let tested = match view short {
+        Some(w) => tested_turns(w, mut known),
+        None => tested_turns(b, mut known),
+    }
+    let mut out = if option.is_some(view tested) {
+        take tested
+    } else {
+        take short
+    }
+    for _ in 0u64 .. ENTRY_ROUNDS {
+        let next = match view out {
+            Some(w) => entry_reads(w, mut known),
+            None => entry_reads(b, mut known),
+        }
+        if option.is_none(view next) {
+            break
+        }
+        out = take next
+    }
+    let counted = match view out {
+        Some(w) => joined_counts(w, mut known),
+        None => joined_counts(b, mut known),
+    }
+    if option.is_some(view counted) {
+        return take counted
+    }
+    out
+}
+
+// A block that several ways out of loops over vectors reach takes the count of each beside its
+// vectors: `pk_begun` normalizes them there only if it can tell whether a turn was taken.
+fn joined_counts(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    let mut vectors = false
+    for row in b.calls {
+        if let ir.Runtime(r) = row.callee {
+            vectors = vectors || machine.pack_spelled(b, r) != None
+        }
+    }
+    if !vectors || b.packed.len != 0 || !know_flow(b, mut known) || !looping(known) {
+        return None
+    }
+    let Some(f) = view known.flow else {
+        return None
+    }
+    let mut consts: List[Option[u64]] = ir.empty_list()
+    ir.fill(mut consts, ir.names(b), None)
+    for inst in b.insts {
+        if let ir.Const(result: r, bits: n) = inst {
+            consts[ir.value_name(r)] = Some(n)
+        }
+    }
+    let counts = pk_counts(b, consts, pk_steps(b, consts))
+    let mut owned: Option[ir.Body] = None
+    for t in 1u64 .. list.len(b.blocks) {
+        if !f.reach[t]
+            || f.exc[t]
+            || f.headers[t]
+            || counts[t] != PR_NONE
+            || list.len(f.preds[t]) < 2
+            || b.blocks[t].params.len < 2 {
+            continue
+        }
+        let mut handed: List[(u64, u64)] = ir.empty_list()
+        let mut every = true
+        for e in 0u64 .. list.len(b.edges) {
+            let from = f.src[e]
+            if int.widen(b.edges[e].target.id) != t || from == PR_NONE {
+                continue
+            }
+            let mut d = from
+            while counts[d] == PR_NONE && f.idom[d] != d && f.idom[d] != PR_NONE {
+                d = f.idom[d]
+            }
+            if counts[d] == PR_NONE {
+                every = false
+            } else {
+                ir.push(mut handed, (e, ir.value_name(ir.param(b, d, counts[d]))))
+            }
+        }
+        if !every || list.is_empty(handed) {
+            continue
+        }
+        if option.is_none(view owned) {
+            owned = Some(ir.dup(b))
+        }
+        if let Some(mut w) = owned {
+            for (e, count) in handed {
+                let args = retain_append_pool(mut w, w.edges[e].args, [count])
+                w.edges[e].args = args
+            }
+            let count = ir.value_name(fresh_value(mut w))
+            let params = retain_append_pool(mut w, w.blocks[t].params, [count])
+            w.blocks[t].params = params
+        }
+    }
+    owned
+}
+
+const SHORT_INSTS: u64 = 96
+
+const SHORT_PACKS: u64 = 32
+
+// The instructions of a turn of a short loop with nothing in it that calls out, and how many of
+// them work on half a vector.
+fn short_turn(b: ir.Body, q: Turning, leaf_exits: List[u64]) -> Option[(u64, u64)] {
+    let mut packs = 0u64
+    for t in q.blocks {
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            match b.insts[i] {
+                ir.Call(..) if machine.pack_call(b, i) != None => {
+                    packs += 1
+                }
+                ir.Call(..) if machine.inline_call(b, i) || is_tick(b, i) => {}
+                ir.Call(..) | ir.Drop(..) | ir.Tick(..) => return None,
+                ir.Const(..)
+                    | ir.Literal(..)
+                    | ir.Binary(..)
+                    | ir.Compare(..)
+                    | ir.Place(..)
+                    | ir.Read(..)
+                    | ir.Locate(..)
+                    | ir.Store(..) => {}
+            }
+        }
+    }
+    let mut size = loop_size(b, q)
+    for x in leaf_exits {
+        size += int.widen(b.blocks[x].insts.len)
+    }
+    Some((size, packs))
+}
+
+// `unroll_loops` for the loops it had to leave: one around a loop it unrolled, and one whose
+// turns work on vectors. Longer ones stay, since those gain more from whole vectors.
+fn short_loops(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    if b.packed.len != 0
+        || !know_flow(b, mut known)
+        || !looping(known)
+        || !pr_single(b, word_defs(b)) {
+        return None
+    }
+    let Some(f) = view known.flow else {
+        return None
+    }
+    let mut s = bare_sums(b)
+    follow_sums(b, f, mut s)
+    let mut owned: Option[ir.Body] = None
+    for q in turning_loops(b, f, s, true, false) {
+        let u = turned(b, s, q)
+        let mut none: Option[Asker] = None
+        let Some(plan) = unroll_plan(b, s, q, u, mut none) else {
+            continue
+        }
+        let (leaf_exits, leaf_mask) = unroll_leaf_exits(b, f, q)
+        if !unroll_leaves_alone(b, f, q, u, leaf_mask) {
+            continue
+        }
+        let Some((size, packs)) = short_turn(b, q, leaf_exits) else {
+            continue
+        }
+        if size * plan.trip > SHORT_INSTS || packs * plan.trip > SHORT_PACKS {
+            continue
+        }
+        if option.is_none(view owned) {
+            owned = Some(ir.dup(b))
+        }
+        if let Some(mut w) = owned {
+            unroll_one(b, q, u, leaf_exits, plan, mut w)
+        }
+    }
+    let mut w = owned?
+    if let Some(take kept) = without_unreached(w, mut known) {
+        w = take kept
+    }
+    let Ok(Simplified(body: take simple, ..)) = rw_simplify(w) else {
+        return Some(take w)
+    }
+    if let Some(take next) = simple {
+        w = take next
+    }
+    if let Some(take kept) = promote(w, mut known) {
+        w = take kept
+    }
+    Some(option.unwrap_or(reuse_led(w, mut known), w))
+}
+
+const ENTRY_ROUNDS: u64 = 4
+
+const ENTRY_READS: u64 = 4
+
+// Words that each turn of an outer loop reads first, and no turn writes, are read once before it.
+fn entry_reads(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    if b.packed.len != 0 || !know_flow(b, mut known) || !looping(known) || !single_words(b) {
+        return None
+    }
+    let Some(f) = view known.flow else {
+        return None
+    }
+    for q in loop_groups(b, f, false, None) {
+        if innermost_loop(f, q.head, q.blocks) {
+            continue
+        }
+        if let Some(take w) = lead_entry(b, f, q) {
+            return Some(take w)
+        }
+    }
+    None
+}
+
+// The loop may take no turn, so its entry test is replayed first and only the way on reads. The
+// other way hands zeros to a head that leaves without them.
+fn lead_entry(b: ir.Body, f: PrFlow, q: Turning) -> Option[ir.Body] {
+    if !natural_loop(f, q) || list.len(q.into) != 1 {
+        return None
+    }
+    let head = b.blocks[q.head]
+    let entry = q.into[0]
+    let args = b.edges[entry].args
+    if head.insts.len > 8 || head.params.len != args.len {
+        return None
+    }
+    let ir.Branch(condition: cond, yes: yes, no: no) = head.term else {
+        return None
+    }
+    let y: u64 = int.widen(b.edges[int.widen(yes.id)].target.id)
+    let n: u64 = int.widen(b.edges[int.widen(no.id)].target.id)
+    if q.inside[y] == q.inside[n] {
+        return None
+    }
+    let stay = if q.inside[y] {
+        y
+    } else {
+        n
+    }
+    if stay == q.head || list.len(f.preds[stay]) != 1 {
+        return None
+    }
+    let mut defs: List[u64] = ir.empty_list()
+    let mut uses: List[u64] = ir.empty_list()
+    for i in int.widen(head.insts.start) .. ir.end(head.insts) {
+        if !guard_pure_head_inst(b.insts[i]) {
+            return None
+        }
+        ir.operands(b, b.insts[i], mut uses, mut defs)
+    }
+    let u = turn_defs(b, q, None)
+    let mut lifted: List[(u64, u64, ir.ValueId)] = ir.empty_list()
+    let mut opened: List[(ir.AddressId, u64)] = ir.empty_list()
+    let mut sums: Option[Sums] = None
+    for i in int.widen(b.blocks[stay].insts.start) .. ir.end(b.blocks[stay].insts) {
+        if list.len(lifted) == ENTRY_READS {
+            break
+        }
+        let inst = b.insts[i]
+        if let ir.Place(address: a, fail: None) = inst {
+            ir.push(mut opened, (a, i))
+        } else if let ir.Read(result: r, address: a) = inst {
+            if !kept_word(b, u, a) || !unwritten(b, f, q, mut sums, a) {
+                continue
+            }
+            for (x, at) in opened {
+                if x == a {
+                    ir.push(mut lifted, (at, i, r))
+                }
+            }
+        } else if !guard_pure_head_inst(inst) {
+            break
+        }
+    }
+    if list.is_empty(lifted) {
+        return None
+    }
+    let mut w = ir.dup(b)
+    let mut handed: List[ir.ValueId] = ir.empty_list()
+    for _ in lifted {
+        let v = fresh_value(mut w)
+        ir.push(mut handed, v)
+    }
+    let mut to: List[u64] = ir.empty_list()
+    pr_grow(mut to, int.widen(w.values))
+    let mut gone: List[bool] = ir.empty_list()
+    ir.fill(mut gone, list.len(b.insts), false)
+    for j in 0u64 .. list.len(lifted) {
+        let (at, i, r) = lifted[j]
+        gone[at] = true
+        gone[i] = true
+        to[ir.value_name(r)] = ir.value_name(handed[j])
+    }
+    pr_apply(mut w, to, gone)
+    for e in q.back {
+        let next = retain_append_pool(mut w, w.edges[e].args, names_of(handed))
+        w.edges[e].args = next
+    }
+    let params = retain_append_pool(mut w, w.blocks[q.head].params, names_of(handed))
+    w.blocks[q.head].params = params
+    let mut k = Copied(
+        value: ir.empty_list(),
+        address: ir.empty_list(),
+        block: ir.empty_list(),
+        out: ir.empty_list(),
+        flushes: PR_NONE,
+    )
+    pr_grow(mut k.value, int.widen(b.values))
+    pr_grow(mut k.address, list.len(b.addresses))
+    for j in 0u64 .. int.widen(args.len) {
+        k.value[
+            ir.value_name(ir.param(b, q.head, j))
+        ] = ir.value_name(b.pool[int.widen(args.start) + j])
+    }
+    for v in defs {
+        if v < int.widen(b.values) {
+            k.value[v] = ir.value_name(fresh_value(mut w))
+        }
+    }
+    let pre = list.len(w.blocks)
+    let start = list.len(w.insts)
+    for i in int.widen(head.insts.start) .. ir.end(head.insts) {
+        let inst = copied_inst(b, mut k, b.insts[i], None, mut w)
+        ir.push(mut w.insts, inst)
+        ir.push(mut w.origins, b.origins[i])
+    }
+    let unread = fresh_value(mut w)
+    ir.push(mut w.insts, ir.Const(result: unread, bits: 0))
+    ir.push(mut w.origins, b.origins[lifted[0].1])
+    let mut zeros: List[u64] = ir.empty_list()
+    ir.fill(mut zeros, list.len(lifted), ir.value_name(unread))
+    let none = ir.Range(start: 0, len: 0)
+    let to_head = ir.BlockId(id: ir.narrow(q.head))
+    let past = retain_append_pool(mut w, args, zeros)
+    let on = step_edge(mut w, ir.BlockId(id: ir.narrow(pre + 1)), none)
+    let skip = step_edge(mut w, to_head, past)
+    let term = if q.inside[y] {
+        ir.Branch(condition: copied(k, cond), yes: on, no: skip)
+    } else {
+        ir.Branch(condition: copied(k, cond), yes: skip, no: on)
+    }
+    let mid = list.len(w.insts)
+    ir.push(mut w.blocks, ir.Block(params: none, insts: pk_range(start, mid), term: term))
+    ir.push(mut w.raises, 0)
+    let mut read: List[u64] = ir.empty_list()
+    for (at, i, r) in lifted {
+        let v = ir.value_name(fresh_value(mut w))
+        k.value[ir.value_name(r)] = v
+        ir.push(mut read, v)
+        for x in [at, i] {
+            let inst = copied_inst(b, mut k, b.insts[x], None, mut w)
+            ir.push(mut w.insts, inst)
+            ir.push(mut w.origins, b.origins[x])
+        }
+    }
+    let first = retain_append_pool(mut w, args, read)
+    let pass = step_edge(mut w, to_head, first)
+    ir.push(
+        mut w.blocks,
+        ir.Block(params: none, insts: pk_range(mid, list.len(w.insts)), term: ir.Jump(pass)),
+    )
+    ir.push(mut w.raises, 0)
+    w.edges[entry] = ir.Edge(target: ir.BlockId(id: ir.narrow(pre)), args: none)
+    Some(take w)
+}
+
+fn names_of(values: List[ir.ValueId]) -> List[u64] {
+    let mut names: List[u64] = ir.empty_list()
+    for v in values {
+        ir.push(mut names, ir.value_name(v))
+    }
+    take names
+}
+
+// Whether `a` is a word at a fixed offset from a pointer the loop does not make.
+fn kept_word(b: ir.Body, u: Turned, a: ir.AddressId) -> bool {
+    let row = b.addresses[int.widen(a.id)]
+    let ir.ValueBase(v) = row.base else {
+        return false
+    }
+    if u.within[ir.value_name(v)] {
+        return false
+    }
+    for i in int.widen(row.steps.start) .. ir.end(row.steps) {
+        match b.steps[i] {
+            ir.Field(..) | ir.Lane(..) => {}
+            ir.Index(..) | ir.Element(..) | ir.Byte(..) | ir.Deref => return false,
+        }
+    }
+    true
+}
+
+fn tested_turns(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     let clamped = clamp_loops(b, mut known)
     let mut out = match view clamped {
         Some(w) => pick_loops(w, mut known),
@@ -2229,12 +2618,19 @@ fn address_each_turn(
 }
 
 // Whether nothing the loop does may write what `a` names.
+// Other tasks run at a tick, so there only a word none of them can write stays (CONC-11): not
+// the count an `Arc` keeps.
 fn unwritten(b: ir.Body, f: PrFlow, q: Turning, mut s: Option[Sums], a: ir.AddressId) -> bool {
     let mut stores: List[ir.AddressId] = []
+    let mut pauses = false
     for t in q.blocks {
         for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
             match b.insts[i] {
+                ir.Store(address: x, ..) if ir.step_counter(b, x) => {}
                 ir.Store(address: x, ..) => ir.push(mut stores, x),
+                ir.Call(..) if is_tick(b, i) => {
+                    pauses = true
+                }
                 ir.Call(call: c) => if !quiet_call(b, b.calls[int.widen(c.id)]) {
                     return false
                 },
@@ -2249,7 +2645,7 @@ fn unwritten(b: ir.Body, f: PrFlow, q: Turning, mut s: Option[Sums], a: ir.Addre
             }
         }
     }
-    if list.is_empty(stores) {
+    if list.is_empty(stores) && !pauses {
         return true
     }
     if option.is_none(view s) {
@@ -2261,6 +2657,9 @@ fn unwritten(b: ir.Body, f: PrFlow, q: Turning, mut s: Option[Sums], a: ir.Addre
         return false
     }
     let Some(at) = held_at(b, s, a) else {
+        return false
+    }
+    if pauses && !unshared(s, at) {
         return false
     }
     for x in stores {
@@ -4536,8 +4935,26 @@ fn first_loop_guard(b: ir.Body, f: PrFlow, loops: List[Turning]) -> Option[ir.Bo
     None
 }
 
-// The instructions a turn of loop `q` runs. A vector is up to two halves of two words each until
-// `whole_vectors` joins them, so its words and halves count as parts of one instruction.
+// Whether instruction `i` makes the place `r` that only the tick after it names.
+fn names_tick(b: ir.Body, i: u64, r: ir.ValueId) -> bool {
+    if i + 1 >= list.len(b.insts) || !is_tick(b, i + 1) {
+        return false
+    }
+    let ir.Call(call: c) = b.insts[i + 1] else {
+        return false
+    }
+    for k in int.widen(b.calls[int.widen(c.id)].args.start)
+        .. ir.end(b.calls[int.widen(c.id)].args) {
+        if b.args[k] == ir.ByValue(r) {
+            return true
+        }
+    }
+    false
+}
+
+// The instructions a turn of loop `q` runs besides its ticks, which a copy settles outside the
+// loop. A vector is up to two halves of two words each until `whole_vectors` joins them, so its
+// words and halves count as parts of one instruction.
 fn loop_size(b: ir.Body, q: Turning) -> u64 {
     let mut others = 0u64
     let mut words = 0u64
@@ -4546,12 +4963,13 @@ fn loop_size(b: ir.Body, q: Turning) -> u64 {
         for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
             match b.insts[i] {
                 ir.Place(..) => {}
-                ir.Const(bits: n, ..) => if n >= 4096 {
+                ir.Const(result: r, bits: n) => if n >= 4096 && !names_tick(b, i, r) {
                     others += 1
                 }
                 ir.Read(..) | ir.Store(..) => {
                     words += 1
                 }
+                ir.Call(..) if is_tick(b, i) => {}
                 ir.Call(..) if machine.pack_call(b, i) != None => {
                     halves += 1
                 }
@@ -5427,6 +5845,38 @@ fn saved_tests(b: ir.Body, q: Turning, settled: List[Option[bool]]) -> u64 {
     saved
 }
 
+// The instructions of a turn that only its settled tests name, which leave the copy with them.
+fn spent_on_tests(b: ir.Body, q: Turning, settled: List[Option[bool]]) -> u64 {
+    let mut uses = use_counts(b)
+    let mut spent = 0u64
+    for last in [false, true] {
+        for t in q.blocks {
+            for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+                match b.insts[i] {
+                    ir.Compare(left: x, right: y, ..) => if !last && settled[i] != None {
+                        uses[ir.value_name(x)] -= 1
+                        uses[ir.value_name(y)] -= 1
+                    }
+                    ir.Binary(result: r, fail: None, ..) => if last && uses[ir.value_name(r)] == 0 {
+                        spent += 1
+                    }
+                    ir.Binary(..)
+                        | ir.Const(..)
+                        | ir.Literal(..)
+                        | ir.Place(..)
+                        | ir.Read(..)
+                        | ir.Locate(..)
+                        | ir.Store(..)
+                        | ir.Drop(..)
+                        | ir.Tick(..)
+                        | ir.Call(..) => {}
+                }
+            }
+        }
+    }
+    spent
+}
+
 // A read-only scalar fold whose only side exit is k < length needs no
 // checked copy. With a unit stride, a nonempty row fails exactly when
 // hi > length. No store, call, earlier failure or early return may be
@@ -5673,11 +6123,16 @@ fn try_split(
         }
     }
     let saved = saved_tests(b, q, settled)
-    let size = loop_size(b, q)
-    if size > LOOP_INSTS && size > saved * SPLIT_EACH {
+    let most = order.max(LOOP_INSTS, saved * SPLIT_EACH)
+    let mut size = loop_size(b, q)
+    // A test names two values at most.
+    if size > most && size <= most + 2 * saved {
+        size -= spent_on_tests(b, q, settled)
+    }
+    if size > most {
         if option.is_some(view notes) {
-            let most = evidence_cap("insns", size, saved * SPLIT_EACH)
-            note_loop_miss(b, q, "loop_too_large", Profitability, most, mut notes)
+            let cap = evidence_cap("insns", size, saved * SPLIT_EACH)
+            note_loop_miss(b, q, "loop_too_large", Profitability, cap, mut notes)
         }
         refuse_loop(b, s, q, LoopTooLarge, mut notes)
         return PR_NONE
