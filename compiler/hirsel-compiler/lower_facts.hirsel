@@ -26,7 +26,20 @@ type Facts {
     // A block with a unique predecessor inherits its final comparison.
     // Forward queries into unvisited blocks still consult the live IR.
     path: List[ProofLink],
-    cyclic_pair: List[bool]
+    cyclic_pair: List[bool],
+    // The signed tests that hold where each block starts, by the last of them, and those that
+    // hold for the word being learned.
+    tests: List[SignedTest],
+    tests_at: List[u64],
+    tests_here: u64
+}
+
+// A test keeps `word` within `lo ..= hi`, and those of `before` hold with it.
+type SignedTest: plain {
+    word: u64,
+    lo: i64,
+    hi: i64,
+    before: u64
 }
 
 // `low` is below `high`, or at most it.
@@ -54,6 +67,8 @@ fn no_facts(b: ir.Body) -> Facts {
     ir.fill(mut at, n, PR_NONE)
     let mut enters: List[(u64, u64)] = ir.empty_list()
     ir.fill(mut enters, n, (PR_NONE, 0))
+    let mut tests_at: List[u64] = ir.empty_list()
+    ir.fill(mut tests_at, list.len(b.blocks), PR_NONE)
     for t in 0u64 .. list.len(b.blocks) {
         for i in 0u64 .. int.widen(b.blocks[t].params.len) {
             enters[ir.value_name(ir.param(b, t, i))] = (t, i)
@@ -72,6 +87,9 @@ fn no_facts(b: ir.Body) -> Facts {
         enters: take enters,
         path: [],
         cyclic_pair: [],
+        tests: [],
+        tests_at: take tests_at,
+        tests_here: PR_NONE,
     )
 }
 
@@ -793,7 +811,135 @@ fn learn_call(
             (fewer(k.lo[yes], k.lo[no]), more(a, c))
         }
         refine(mut k, name, lo, hi, k.zeros[yes] & k.zeros[no], k.ones[yes] & k.ones[no])
+        let (least, most) = chosen_span(b, to, mut k, name, CHOICE_DEPTH)
+        record_span(mut k, name, least, most)
     }
+}
+
+// A clamp chooses twice.
+const CHOICE_DEPTH: u64 = 2
+
+// The signed range of `x` where the tests of `tests_here` hold. The last test of a word
+// includes what the earlier ones say.
+fn held_span(k: Facts, x: u64) -> (i64, i64) {
+    let (lo, hi) = signed_bounds(k, x)
+    let mut at = k.tests_here
+    for _ in 0u64 .. FACT_CLIMB {
+        if at == PR_NONE {
+            break
+        }
+        let test = k.tests[at]
+        if test.word == x {
+            return narrower((lo, hi), (test.lo, test.hi))
+        }
+        at = test.before
+    }
+    (lo, hi)
+}
+
+// The common part of two ranges of one word. They miss each other only where no run comes.
+fn narrower(a: (i64, i64), c: (i64, i64)) -> (i64, i64) {
+    let lo = order.max(a.0, c.0)
+    let hi = order.min(a.1, c.1)
+    if lo > hi {
+        a
+    } else {
+        (lo, hi)
+    }
+}
+
+// Add what the signed comparison `cond` says of both its words when it `holds` or fails.
+fn hold_test(b: ir.Body, to: List[u64], mut k: Facts, cond: u64, holds: bool) {
+    let i = k.at[cond]
+    if i == PR_NONE {
+        return
+    }
+    let ir.Compare(op: op, ty: ty, left: l, right: r, ..) = b.insts[i] else {
+        return
+    }
+    if !rw_signed(ty) {
+        return
+    }
+    let relation = if holds {
+        op
+    } else {
+        ir.opposite(op)
+    }
+    let a = pr_resolve(to, ir.value_name(l))
+    let c = pr_resolve(to, ir.value_name(r))
+    hold_side(mut k, a, relation, c)
+    hold_side(mut k, c, mirrored(relation), a)
+}
+
+fn hold_side(mut k: Facts, x: u64, relation: ir.CompareOp, other: u64) {
+    let was = held_span(k, x)
+    let (lo, hi) = held_span(k, other)
+    let (least, most) = match relation {
+        ir.Lt if hi != int.I64_MIN => (int.I64_MIN, hi - 1),
+        ir.Le => (int.I64_MIN, hi),
+        ir.Gt if lo != int.I64_MAX => (lo + 1, int.I64_MAX),
+        ir.Ge => (lo, int.I64_MAX),
+        ir.Eq => (lo, hi),
+        ir.Ne | ir.Lt | ir.Gt => return,
+    }
+    let now = narrower(was, (least, most))
+    if now != was {
+        let before = k.tests_here
+        k.tests_here = list.len(k.tests)
+        ir.push(mut k.tests, SignedTest(word: x, lo: now.0, hi: now.1, before: before))
+    }
+}
+
+// The signed range of `x` here, which for a select is that of its arms, each where the
+// condition goes its way.
+fn chosen_span(b: ir.Body, to: List[u64], mut k: Facts, x: u64, depth: u64) -> (i64, i64) {
+    let whole = held_span(k, x)
+    if depth == 0 || whole.0 == whole.1 {
+        return whole
+    }
+    let Some((cond, yes, no)) = select_word_parts(b, to, k, x) else {
+        return whole
+    }
+    let here = k.tests_here
+    let (yes_lo, yes_hi) = arm_span(b, to, mut k, here, Some((cond, true)), yes, depth - 1)
+    let (no_lo, no_hi) = arm_span(b, to, mut k, here, Some((cond, false)), no, depth - 1)
+    narrower(whole, (order.min(yes_lo, no_lo), order.max(yes_hi, no_hi)))
+}
+
+// The signed range of `x` where the tests of `from` hold and `way` was taken.
+fn arm_span(
+    b: ir.Body,
+    to: List[u64],
+    mut k: Facts,
+    from: u64,
+    way: Option[(u64, bool)],
+    x: u64,
+    depth: u64,
+) -> (i64, i64) {
+    let here = k.tests_here
+    let count = list.len(k.tests)
+    k.tests_here = from
+    if let Some((cond, holds)) = way {
+        hold_test(b, to, mut k, cond, holds)
+    }
+    let span = chosen_span(b, to, mut k, x, depth)
+    list.truncate(mut k.tests, count)
+    k.tests_here = here
+    span
+}
+
+// The condition block `p` ends in and whether it holds on the way to `d`, if only one of its
+// ways goes there.
+fn way_taken(b: ir.Body, to: List[u64], p: u64, d: u64) -> Option[(u64, bool)] {
+    let ir.Branch(condition: c, yes: y, no: n) = b.blocks[p].term else {
+        return None
+    }
+    let yes = int.widen::[u32, u64](b.edges[int.widen(y.id)].target.id) == d
+    let no = int.widen::[u32, u64](b.edges[int.widen(n.id)].target.id) == d
+    if yes == no {
+        return None
+    }
+    Some((pr_resolve(to, ir.value_name(c)), yes))
 }
 
 fn arm_top(b: ir.Body, to: List[u64], k: Facts, cond: u64, holds: bool, x: u64) -> u64 {
@@ -1413,8 +1559,10 @@ fn enter_facts(
         let ways = passed(b, f, to, k, x)
         let mut lo = int.I64_MAX
         let mut hi = int.I64_MIN
-        for (_, arg) in ways {
-            let (start, end) = incoming_span(b, k, arg)
+        for (p, arg) in ways {
+            let from = k.tests_at[p]
+            let held = arm_span(b, to, mut k, from, way_taken(b, to, p, t), arg, CHOICE_DEPTH)
+            let (start, end) = narrower(incoming_span(b, k, arg), held)
             lo = order.min(lo, start)
             hi = order.max(hi, end)
         }
@@ -1422,6 +1570,13 @@ fn enter_facts(
             record_span(mut k, x, lo, hi)
         }
     }
+    k.tests_here = k.tests_at[idom[t * 2] / 2]
+    if f.tested[t] && !f.exc[t] && list.len(f.preds[t]) == 1 {
+        if let Some((cond, holds)) = way_taken(b, to, f.preds[t][0], t) {
+            hold_test(b, to, mut k, cond, holds)
+        }
+    }
+    k.tests_at[t] = k.tests_here
     if f.tested[t] {
         let order = word_edge_order(b, f, s, to, k, t * 2)
         if option.is_some(order) {
