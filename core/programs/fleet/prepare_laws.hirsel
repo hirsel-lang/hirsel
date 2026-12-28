@@ -99,6 +99,7 @@ fn order_of(
         upgrade: false,
         first: order.first,
         places: None,
+        activation: None,
         retire: None,
     )
 }
@@ -153,6 +154,7 @@ fn fleet_permit_waits_for_the_prepared_release(
                 upgrade: false,
                 first: false,
                 places: None,
+                activation: None,
                 retire: None,
             ),
     )
@@ -329,6 +331,7 @@ fn fleet_prepare_ends_only_without_progress(
         upgrade: false,
         first: false,
         places: None,
+        activation: None,
         retire: None,
     )
     let t = 1000000000000000000u64
@@ -503,6 +506,7 @@ fn fleet_co_move_waits_for_every_prepared_place(
             upgrade: false,
             first: false,
             places: None,
+            activation: None,
             retire: None,
         )
         tell(mut cl, 2, 7, order, PrepareReady)
@@ -784,6 +788,7 @@ fn a_denied_or_busy_order_is_not_a_refusal_to_prepare() -> Result[(), ()] {
         upgrade: false,
         first: false,
         places: None,
+        activation: None,
         retire: None,
     )
     assert(
@@ -821,6 +826,170 @@ fn moves_with(mut cl: MoveCluster, attempt: u64) -> Inline[u8, 32] waits {
     assert(ask_prepare(mut cl, 1, 2) == attempt)
     let open = option.unwrap(map.get(cl.control.prepares, 1))
     open.order.record
+}
+
+type HolderLoss = BeforeCut | DuringCut | AfterCut | DuringRetirement
+
+fn await_recovery(
+    mut cl: MoveCluster,
+    digest: Inline[u8, 32],
+) -> platform.operator.PrepareOrder waits {
+    let start = host.mono_ns(cl.clock)
+    loop {
+        if let Some(staged) = map.get(cl.control.prepares, 1) {
+            if staged.order.node == 2 && staged.order.record == digest {
+                return clone(staged.order)
+            }
+        }
+        move_step(mut cl, cl.clock, cl.random)
+        check_time(cl.clock, start, "the lost holder blocked recovery of the committed release")
+    }
+    fail("unreachable")
+}
+
+fn lose_upgrading_host(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    loss: HolderLoss,
+) -> Result[(), ()] waits {
+    let mut cl = move_cluster(network, clock, random, tasks)
+    cl.w1.check_ns = 3600000000000
+    let _ = seed_group_on(mut cl, clock, random, 1, "a", 1)
+    let old = release_digest("first")
+    let new = release_digest("second")
+    let mut version = live.test_commit_release(mut cl.w1, 1, old)
+    register_release(mut cl, 1, "a", Some("first"))
+    let mut epochs: List[u64] = list.new()
+    let mut acked: List[(u64, u64)] = list.new()
+    list.push(mut acked, (41, claim_key(mut cl, clock, random, 1, 41, 0, mut epochs)))
+    let asked = if let DuringRetirement = loss {
+        ask_retire(mut cl, "retire")
+    } else {
+        ask_upgrade(mut cl, Some(1), Some("second"))
+    }
+    let UpgradeRunning(node: 1, ..) = asked else {
+        fail("the holder got no order")
+    }
+    let order = wait_prepare(mut cl, 1)
+    if let AfterCut = loss {
+        version = live.test_commit_release(mut cl.w1, 1, new)
+    }
+    list.push(mut acked, (42, claim_key(mut cl, clock, random, 1, 42, 0, mut epochs)))
+    if let AfterCut = loss {
+        another_controller(mut cl)
+    }
+    cl.offline1 = true
+    host_links.fixture_disconnect(mut cl.root.hub, 1)
+    match loss {
+        // Failure detection alone must recover the App, without an operator's drain.
+        BeforeCut => (),
+        DuringCut | AfterCut | DuringRetirement => start_drain(mut cl, 1),
+    }
+    if let DuringCut = loss {
+        let stale = await_recovery(mut cl, old)
+        tell(mut cl, 2, 7, stale, PrepareReady)
+        let _ = result.unwrap(ask_move(mut cl, 1, 2))
+        assert(live.test_sends_move(cl.control, cl.root.hub, 1))
+        version = live.test_commit_release(mut cl.w1, 1, new)
+        pump_at(mut cl, host.mono_ns(clock) + 1000000000)
+        tell(mut cl, 2, 7, stale, PrepareReady)
+        if live.test_sends_move(cl.control, cl.root.hub, 1) {
+            fail("the Permit went out before the replacement release was ready")
+        }
+    }
+    let digest = match loss {
+        BeforeCut | DuringRetirement => old,
+        DuringCut | AfterCut => new,
+    }
+    let prepared = await_recovery(mut cl, digest)
+    assert(prepared.activation == Some(version))
+    tell(mut cl, 2, 7, prepared, PrepareReady)
+    wait_settled_on(mut cl, clock, random, 1, 2)
+    assert(live.test_serving_release(cl.w2, 1, version) == digest)
+    check_acked(mut cl, clock, random, 1, acked)
+    let start = host.mono_ns(clock)
+    while map.contains(cl.control.upgrades, 1) || map.contains(cl.control.prepares, 1) {
+        move_step(mut cl, clock, random)
+        check_time(clock, start, "the recovered App's request never ended")
+    }
+    restart_node1(mut cl, clock, random, 9)
+    cl.offline1 = false
+    tell(mut cl, 1, 9, order, PrepareServing(77))
+    match loss {
+        BeforeCut => {
+            let UpgradeRefused(why) = ask_upgrade(mut cl, Some(1), Some("second")) else {
+                fail("an uncommitted upgrade did not fail")
+            }
+            assert(string.contains(why, "before the cutover"))
+        },
+        DuringCut | AfterCut => {
+            assert(
+                ask_upgrade(mut cl, Some(1), Some("second"))
+                    == UpgradeServing(node: 2, activation: version),
+            )
+        },
+        DuringRetirement => {
+            let UpgradeRunning(node: 2, ..) = ask_retire(mut cl, "retire") else {
+                fail("the waiting retirement did not follow the App")
+            }
+        },
+    }
+    let late = lease_directory.ClaimReq(
+        key: 43u64,
+        holder: lease_directory.HolderId(node: 0, incarnation: 5, session_key_digest: (0, 0, 0, 0)),
+        expect_term: 0,
+        holder_boot_ns: std.clock.boot_ns(clock),
+        reported_drift_ppm: 200,
+        payload: room(43),
+    )
+    assert(
+        place_ask(mut cl, clock, random, 1, OpClaim(late), Some((1, 1)), mut epochs) == NotHolder,
+    )
+    assert(live.holding(cl.w1, 1) == None)
+    check_acked(mut cl, clock, random, 1, acked)
+    move_done(take cl)
+}
+
+@test
+fn fleet_lost_holder_before_cutover(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    lose_upgrading_host(network, clock, random, tasks, BeforeCut)
+}
+
+@test
+fn fleet_lost_holder_during_cutover(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    lose_upgrading_host(network, clock, random, tasks, DuringCut)
+}
+
+@test
+fn fleet_lost_holder_after_cutover(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    lose_upgrading_host(network, clock, random, tasks, AfterCut)
+}
+
+@test
+fn fleet_lost_holder_during_retirement(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    lose_upgrading_host(network, clock, random, tasks, DuringRetirement)
 }
 
 @test

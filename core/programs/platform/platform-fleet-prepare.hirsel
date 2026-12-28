@@ -127,6 +127,7 @@ fn prepare_asked(
         return Ok(prepare_answer(h, order.place))
     }
     if order.record == prior.order.record
+        && order.activation == prior.order.activation
         && order.places == prior.order.places
         && order.first == prior.order.first
         && order.upgrade == prior.order.upgrade
@@ -677,6 +678,11 @@ fn start_release(
     }
     let name = view record.app.name
     let builds = recorded_builds(places, record.app)?
+    // A launch pinned to the earlier activation may still be exiting. Read the order
+    // again on the controller's next delivery, without disturbing that process.
+    if option.is_some(order.activation) && has_process(h, name) {
+        return Ok(PrepareExpired)
+    }
     let prior = former_births(h, order, places)?
     let begun = begin_release(mut h, order, record, places, prior, request, deadline)
         ?=> |e| host_refused(refused_text(e))
@@ -841,13 +847,7 @@ fn sealed_names(bindings: List[launcher.Binding]) -> String {
 }
 
 fn runs_here(h: Host, name: String) -> bool waits {
-    let v = vol_read(h, name)
-    if option.is_some(v.run)
-        || option.is_some(v.control)
-        || option.is_some(v.cut)
-        || option.is_some(v.prep)
-        || option.is_some(v.class_install)
-        || map.contains(h.captures, name) {
+    if has_process(h, name) {
         return true
     }
     if deposed_at_rest(h, name) {
@@ -857,6 +857,48 @@ fn runs_here(h: Host, name: String) -> bool waits {
         Ok(Some(WakeRow(wake: Clean(_), ..))) | Ok(None) => false,
         Ok(Some(WakeRow(wake: Dirty(_), ..))) | Error(_) => true,
     }
+}
+
+fn has_process(h: Host, name: String) -> bool {
+    let v = vol_read(h, name)
+    option.is_some(v.run)
+        || option.is_some(v.control)
+        || option.is_some(v.cut)
+        || option.is_some(v.prep)
+        || option.is_some(v.class_install)
+        || map.contains(h.captures, name)
+}
+
+/// A cut can win after this host accepted the move but before it claimed the Store.
+/// A successful open clears the Permit in moved, so an earlier stay never qualifies.
+fn unclaimed_cut(
+    g: GroupRow,
+    seat: Option[AssignmentRow],
+    order: operator.PrepareOrder,
+    record: AdmissionRecord,
+) -> bool {
+    let (
+        Some(held),
+        Some(at),
+        Some(previous),
+    ) = (view seat, order.activation, view record.previous) else {
+        return false
+    }
+    held.group_incarnation == g.incarnation
+        && at > g.activation
+        && option.is_some(permit_epoch(g.moved))
+        && names_release(g, previous)
+}
+
+fn retry_seat(
+    mut tx: store.Tx,
+    t: Tables,
+    name: String,
+    held: AssignmentRow,
+) -> Result[(), Refused] {
+    let _ = st(store.delete(mut tx, t.assignments, name))?
+    let _ = st(store.delete(mut tx, t.member_stores, name))?
+    raise_genesis_floor(mut tx, t.genesis_floors, held.place, held.generation)
 }
 
 fn begin_release(
@@ -904,14 +946,32 @@ fn begin_release(
                 }
                 let marker = st(store.fetch(tx, t.prepared_groups, place))?
                 let found = st(store.fetch(tx, t.groups, name))?
-                if let Some(g) = view found {
-                    if env.4.0 {
+                let mut retry = false
+                if let Some(mut g) = clone(found) {
+                    let wake = st(store.fetch(tx, t.wake, name))?
+                    retry = unclaimed_cut(g, seat, env.1, record)
+                    let dirty = if let Some(WakeRow(wake: Dirty(_), ..)) = wake {
+                        true
+                    } else {
+                        false
+                    }
+                    if env.4.0 && !retry {
                         return Ok(CannotPrepare(RunsHere))
                     }
-                    let wake = st(store.fetch(tx, t.wake, name))?
+                    if let Some(at) = env.1.activation {
+                        recover_prepared(mut tx, t, mut g, env.1, record, at)?
+                    }
                     if option.is_some(wake)
                         && option.is_none(g.retiring)
                         && names_release(g, digest) {
+                        if retry {
+                            retry_seat(mut tx, t, name, option.unwrap(seat))?
+                            if let Some(WakeRow(wake: Dirty(gen), ..)) = wake {
+                                let _ = mark_clean(mut tx, t, name, gen, None)?
+                            }
+                            g.moved = list.new()
+                            st(store.put(mut tx, t.groups, name, clone(g)))?
+                        }
                         if let Some(places) = view env.6.3 {
                             let mut prepared = clone(g)
                             import_places(mut tx, t, mut prepared, places, env.4.1)?
@@ -935,11 +995,6 @@ fn begin_release(
                             "this host has another release or another App of that name",
                         )))
                     }
-                    let dirty = if let Some(WakeRow(wake: Dirty(_), ..)) = wake {
-                        true
-                    } else {
-                        false
-                    }
                     drop_rows(mut tx, t, name, g, dirty, Keep)?
                     if let Some(places) = view env.6.3 {
                         if g.generation != 0 && g.generation != places.generation {
@@ -950,7 +1005,11 @@ fn begin_release(
                     }
                 }
                 if let Some(held) = view seat {
-                    leave_seat(mut tx, t, name, held)?
+                    if retry {
+                        retry_seat(mut tx, t, name, held)?
+                    } else {
+                        leave_seat(mut tx, t, name, held)?
+                    }
                 }
                 if let Some(_) = st(store.fetch(tx, t.deleting, name))? {
                     return Error(Retiring)
@@ -1068,7 +1127,12 @@ fn install_prepared(
         return
     }
     let made = match other_release(h, place, request, first) {
-        Ok(None) => commit_prepared(mut h, name, request, incarnation, first),
+        Ok(None) => {
+            let Some(p) = preparation_of(h, place) else {
+                return
+            }
+            commit_prepared(mut h, name, request, incarnation, first, p.order.activation)
+        },
         Ok(Some(why)) => {
             refuse_release(mut h, request, OtherRelease(prepare_words(why)))
             return
@@ -1149,6 +1213,7 @@ fn commit_prepared(
     request: Bytes,
     incarnation: u64,
     first: FirstInstall,
+    activation: Option[u64],
 ) -> Result[(), Refused] waits {
     let report = operator.Report(
         fetch_ns: Some(first.fetch_ns),
@@ -1170,6 +1235,7 @@ fn commit_prepared(
                 store.copy_env(first.key),
                 store.copy_env(first.selected),
                 store.copy_env(report),
+                option.unwrap_or(activation, 0u64),
             ),
             fn(mut tx, env) -> Result[(), Refused] {
                 let t = view env.0
@@ -1180,7 +1246,7 @@ fn commit_prepared(
                 let row = st(store.fetch(tx, t.requests, env.2))? ?=> |_| Unknown
                 g.assembly = clone(env.4)
                 g.assets = clone(row.assets)
-                g.activation = 0u64
+                g.activation = env.7
                 g.open_binding = clone(env.5)
                 select_input(mut g, tx, t, env.2)?
                 st(store.put(mut tx, t.groups, env.1, g))?
@@ -1190,7 +1256,7 @@ fn commit_prepared(
                     t,
                     env.1,
                     env.2,
-                    InstalledPhase(0u64, clone(env.4), clone(env.6)),
+                    InstalledPhase(env.7, clone(env.4), clone(env.6)),
                 )
             },
         )

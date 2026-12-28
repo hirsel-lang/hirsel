@@ -664,8 +664,24 @@ deploy. A release of an App that this host serves asks nobody.
   record that it was placed with. The controller answers `UpgradeRunning` until the App has its
   Place and has opened its Store, and then asks the holder once. A failed first start ends the
   deploy with the holder's reason, as it does on this host.
-- **Moves.** A move, a co-move and a Prepare of the App are refused as `UpgradeOpen` while an
-  upgrade is open. An upgrade is refused while another host prepares to take the App.
+- **Moves.** While the holder answers, a move, a co-move and a Prepare of the App are refused
+  as `UpgradeOpen`. An upgrade is refused while another host prepares to take the App. Recovery
+  cannot move an App with created Places.
+- **Loss of the holder.** Before ordering a change of release the controller saves the Store's
+  current activation in the signed order. Only that upgrade can commit the next activation.
+  When the holder is suspect or stops answering during a drain, the controller reads the same
+  Store again. An unchanged activation selects the earlier record. A higher activation selects
+  the ordered record, even if both releases use the same code. Recovery waits if the controller
+  cannot verify the head or it precedes the saved activation.
+- **Racing the cutover.** The controller prepares the selected record on another eligible host
+  and pins its launch to that activation. The Runner checks it before claiming the Store with
+  the move Permit. If the cutover wins first, the old launch cannot claim the Store. The
+  controller prepares the committed release and the target can use the unspent Permit again.
+  If the move wins first, the former holder loses its claim. The ordinary move carries over
+  the acknowledged writes in either case.
+- **The waiting request.** Once the new holder has claimed the Store, the controller answers
+  `UpgradeServing(node, activation)` for a committed change or `UpgradeRefused` naming the host
+  lost before cutover. A late report from the former holder cannot change that result.
 - **Decisions.** When the holder's release needs an operator, for example for a migration that
   drops a table, the holder's request is held and its report is `PrepareHeld(preview)`. The
   controller ends that upgrade as undecided and answers `UpgradeHeld(node, preview)`. The Catalog
@@ -689,12 +705,18 @@ deploy. A release of an App that this host serves asks nobody.
   and answers `PrepareRetired` once the App is gone. The controller then ends the Place but keeps
   its Store (`StateKept`), so that no drain or move starts the App again, and answers
   `UpgradeRetired(node)`. Only then does the Catalog drop any remaining copy here. A
-  holder that restarted before the order removes nothing, and the controller orders it again. A
-  refusal, also from a holder that does not answer, ends the request and leaves the App. Until
+  holder that restarted before the order removes nothing, and the controller orders it again.
+  If the holder is lost during retirement, the same request follows the App to its new holder.
+  A refusal ends the request and leaves the App. Until
   `hirsel fleet remove --place P` erases the kept Store, a deploy under the App's name is refused
   with that command.
 
 Laws `fleet_upgrade_ends_once_with_what_the_holder_reports`,
+`fleet_lost_holder_before_cutover`, `fleet_lost_holder_during_cutover`,
+`fleet_lost_holder_after_cutover`, `fleet_lost_holder_during_retirement`,
+`lost_holder_recovery_pins_the_launch_to_the_committed_activation`,
+`lost_holder_recovery_reuses_an_unclaimed_permit_after_a_late_cut`,
+`lost_holder_recovery_returns_a_committed_release_to_its_catalog`,
 `a_holder_installs_an_ordered_release_over_its_app`,
 `the_catalog_answers_for_an_app_as_the_host_that_runs_it`,
 `the_controller_tells_the_state_of_an_app_only_from_the_host_that_runs_it`,

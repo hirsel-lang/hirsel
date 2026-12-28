@@ -6,6 +6,8 @@ pub type UpgradeOutcome: codec + key + send =
     | UpgradeStopped(String)
     // It waits for an operator's decision on this preview, which only another record carries.
     | UpgradeUndecided(Bytes)
+    // The host that recovered the committed release and its Store activation.
+    | UpgradeRecovered(u64, u64)
 
 /// The last release that the Place's holder was asked to install. It stays after its end, so that
 /// the Catalog that asked learns the outcome however often it asks.
@@ -282,6 +284,14 @@ pub fn upgrade_asked(
             },
         ))
     }
+    let activation = if option.is_some(ask.retire) || old.current.record == record {
+        None
+    } else {
+        let Some(head) = read_store_head(mut c, place, row.head_store) else {
+            return Ok(UpgradeRunning(node, words: "waiting for the Store's current release"))
+        }
+        Some(head.activation)
+    }
     let mut next = clone(old)
     next.attempt = old.attempt + 1
     let started = HolderUpgrade(
@@ -295,6 +305,7 @@ pub fn upgrade_asked(
             first: false,
             places: None,
             retire: ask.retire,
+            activation,
         ),
         outcome: None,
     )
@@ -307,7 +318,11 @@ pub fn upgrade_asked(
 fn retires_again(last: HolderUpgrade) -> bool {
     match view last.outcome {
         Some(UpgradeStopped(_)) => option.is_some(last.order.retire),
-        None | Some(UpgradeServed(_)) | Some(UpgradeFailed(_)) | Some(UpgradeUndecided(_)) => false,
+        None
+            | Some(UpgradeServed(_))
+            | Some(UpgradeRecovered(..))
+            | Some(UpgradeFailed(_))
+            | Some(UpgradeUndecided(_)) => false,
     }
 }
 
@@ -346,6 +361,7 @@ fn upgrade_state(c: Control, place: u64, last: HolderUpgrade) -> platform.operat
     let node = last.order.node
     match view last.outcome {
         Some(UpgradeServed(activation)) => UpgradeServing(node, activation),
+        Some(UpgradeRecovered(holder, activation)) => UpgradeServing(node: holder, activation),
         Some(UpgradeFailed(why)) => UpgradeRefused(clone(why)),
         Some(UpgradeStopped(why)) => UpgradeInterrupted(clone(why)),
         Some(UpgradeUndecided(preview)) => UpgradeHeld(node, preview: clone(preview)),
@@ -406,7 +422,13 @@ fn upgrade_answered(
     let Some(open) = map.get(c.upgrades, order.place) else {
         return Ok(())
     }
-    if open.order != order || order.node != from {
+    if open.order != order || order.node != from || map.contains(c.prepares, order.place) {
+        return Ok(())
+    }
+    let Some(held) = live_place_row(c, db, order.place)? else {
+        return Ok(())
+    }
+    if held.kernel.incumbent_node != from || !list.is_empty(held.kernel.open_permits) {
         return Ok(())
     }
     match view report.state {
@@ -444,7 +466,7 @@ fn upgrade_answered(
 /// it says whether that process switched the App.
 fn upgrade_step(
     mut c: Control,
-    d: Deliveries,
+    mut d: Deliveries,
     mut db: store.Db,
     mut hub: host_links.HostLinks,
     clock: Clock,
@@ -465,9 +487,109 @@ fn upgrade_step(
         let _ = map.remove(mut c.upgrades, place)
         return Ok(())
     }
-    if row.kernel.incumbent_node != order.node {
-        let why = "the App left node \(order.node) before that host reported the upgrade"
-        return end_upgrade(mut c, mut db, order, UpgradeFailed(take why))
+    if row.kernel.incumbent_node != order.node || recovering_upgrade(c, hub, row) {
+        return recover_upgrade(mut c, mut d, mut db, hub, row, order)
     }
     send_prepare(mut c, d, mut db, mut hub, clock, take order)
+}
+
+fn recovering_upgrade(c: Control, hub: host_links.HostLinks, row: PlaceRow) -> bool {
+    let source = row.kernel.incumbent_node
+    if map.contains(c.prepares, row.kernel.place_id) || !list.is_empty(row.kernel.open_permits) {
+        return true
+    }
+    if source == c.me || holder_answers(c, hub, source) {
+        return false
+    }
+    let Some(m) = host_links.member(hub, source) else {
+        return false
+    }
+    m.status == Draining || host_links.health(hub, source) == Suspect
+}
+
+/// One order can commit at most one activation. A Permit settles which side of that cut the
+/// target claimed. Keep the order open until then, even if an earlier read still saw OLD.
+fn recover_upgrade(
+    mut c: Control,
+    mut d: Deliveries,
+    mut db: store.Db,
+    hub: host_links.HostLinks,
+    row: PlaceRow,
+    order: platform.operator.PrepareOrder,
+) -> Result[(), MoveError] waits {
+    let place = order.place
+    let Some(id) = row.head_store else {
+        return Ok(())
+    }
+    let Some(seen) = read_store_head(mut c, place, Some(id)) else {
+        return Ok(())
+    }
+    let Some(known) = release_row(c, db, place)? else {
+        return Ok(())
+    }
+    let installed = match order.activation {
+        Some(before) => {
+            if seen.activation < before {
+                return Ok(())
+            }
+            seen.activation > before
+        },
+        None => option.is_none(order.retire) && known.current.record == order.record,
+    }
+    if row.kernel.incumbent_node != order.node {
+        if map.contains(c.prepares, place) {
+            return Ok(())
+        }
+        let outcome: UpgradeOutcome = if option.is_some(order.retire) {
+            UpgradeStopped("the App's host was lost during retirement")
+        } else if installed {
+            UpgradeRecovered(row.kernel.incumbent_node, seen.activation)
+        } else {
+            UpgradeFailed("node \(order.node) was lost before the cutover")
+        }
+        return end_upgrade(mut c, mut db, order, outcome)
+    }
+    if list.len(hard_unit_places(c, db, place)?) != 1u64 {
+        return Ok(())
+    }
+    let record = if installed {
+        order.record
+    } else {
+        known.current.record
+    }
+    if known.current.activation != Some(seen.activation) || known.current.record != record {
+        release_record(mut c, mut db, place, record, Some(seen.activation))?
+    }
+    if !list.is_empty(row.kernel.open_permits) {
+        return Ok(())
+    }
+    let Some(
+        target,
+    ) = destination_prefer(
+        c,
+        hub,
+        order.node,
+        row.room,
+        preferred_anchor_node(c, db, row)?,
+        effective_net_allowances(row.net_allowances),
+        platform.operator.dedicated(row.core_allowances),
+        refusals_of(row),
+    ) else {
+        return Ok(())
+    }
+    if let Error(why) = prepare_start(mut c, mut db, hub, place, target) {
+        return note_drain_start(mut c, [place], target, Some(why))
+    }
+    let Some(copying) = map.get(c.prepares, place) else {
+        return Ok(())
+    }
+    if copying.order.record != record
+        || copying.order.activation != Some(seen.activation)
+        || copying.state != Some(PrepareReady) {
+        return Ok(())
+    }
+    match request_move(mut c, mut d, mut db, hub, place, target) {
+        Ok(_) => note_drain_start(mut c, [place], target, None),
+        Error(why) => note_drain_start(mut c, [place], target, Some(why)),
+    }
 }
