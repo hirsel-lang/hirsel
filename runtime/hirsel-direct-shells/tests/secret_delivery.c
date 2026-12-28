@@ -9,6 +9,7 @@
 #include <signal.h>
 #include <stdlib.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
@@ -21,6 +22,7 @@ extern Outcome hirsel_core_secret_narrow(Word, Word, Buffer *, Word);
 extern Outcome hirsel_core_exec_wait(Word, Word, uint8_t, Word, Word, Word);
 extern Outcome hirsel_core_host_recv_bounded(Word, Word, Buffer *, Word, uint8_t, Word, Word, Word);
 extern void hirsel_core_media_drop(Word, Word);
+extern Word hirsel_core_entry_grant(Word, uint8_t, Word);
 
 #define OP(mode, handle, words) hirsel_core_host_io(ctx, 254, (handle), (words), (mode), 7)
 #define ROLE(s) (s), sizeof(s) - 1
@@ -437,7 +439,47 @@ static uint8_t terminal(Word ctx, Word cfg, Word unused) {
     return 0;
 }
 
+// SECRET-1: a secret of 1 MiB comes in through a named pipe and goes out to stdout. It is the
+// token over and over, so the scan sees every buffer that held a part of it.
+enum { LARGE = 1 << 20 };
+static const char fifo[] = "secret-delivery.fifo";
+static uint8_t large[LARGE], arrived[LARGE + 4];
+static Word root_limit = 4194304;
+static void *drain(void *unused) {
+    (void)unused;
+    for (Word n = 0; n < sizeof arrived;) {
+        ssize_t more = read(out, arrived + n, sizeof arrived - n);
+        assert(more > 0);
+        n += more;
+    }
+    return 0;
+}
+static uint8_t whole(Word ctx, Word cfg, Word unused) {
+    (void)unused;
+    Word id = hirsel_core_entry_grant(cfg, 11, 0);
+    pthread_t thread;
+    assert(id && !pthread_create(&thread, 0, drain, 0));
+    ok(deliver(ctx, 7, 5, id));
+    assert(!pthread_join(thread, 0));
+    assert(!memcmp(arrived, "<<", 2) && !memcmp(arrived + 2, large, LARGE) && !memcmp(arrived + 2 + LARGE, ">>", 2));
+    assert(scanned);
+    return 0;
+}
+static uint8_t launch_large(void) {
+    static Word params[][2] = {{2, 0}, {4, 0}, {11, 0}};
+    static const Grant from_file = {1, 64, 0, 0, 0};
+    static const Grants g = {1, &from_file};
+    char source[64];
+    int n = snprintf(source, sizeof source, "file:%s", fifo);
+    Word names[] = {(Word)"clock", 5, (Word)"out", 3, (Word)"k", 1};
+    Word binding[] = {(Word)"k", 1, (Word)source, n, (Word)"stdout_plain", 12};
+    Word input[40] = {root_limit, [5] = 1 << 2 | 1 << 4 | (Word)1 << 57, [6] = stdout_end | (Word)2 << 32, [7] = (Word)params,
+                      [8] = 3, [16] = (Word)binding, [17] = 1, [29] = (Word)&g};
+    return hirsel_core_os_run(input, (Word)names, whole);
+}
+
 static uint8_t launch(Entry body, const Grants *g, Word mask) {
+    if (body == whole) return launch_large();
     static Word params[][2] = {{2, 0}, {4, 0}, {6, 0}, {27, 0}, {28, 0}};
     Word n = mask ? 5 : 4;
     Word input[40] = {4194304, [5] = 1 << 2 | 1 << 4 | 1 << 6 | 1 << 27 | mask | (Word)1 << 59 | (g ? (Word)1 << 57 : 0),
@@ -480,6 +522,26 @@ static int child(Entry body, const Grants *g, Word mask, int tty) {
     return WEXITSTATUS(status);
 }
 
+// The launch reads the pipe that another process fills.
+static int through_pipe(void) {
+    pid_t writer = fork();
+    assert(writer >= 0);
+    if (!writer) {
+        signal(SIGPIPE, SIG_IGN);
+        int fd = open(fifo, O_WRONLY);
+        assert(fd >= 0);
+        for (Word n = 0; n < LARGE;) {
+            ssize_t more = write(fd, large + n, LARGE - n);
+            if (more <= 0) break;
+            n += more;
+        }
+        _exit(0);
+    }
+    int code = child(whole, 0, 0, -1), status;
+    assert(waitpid(writer, &status, 0) == writer && !status);
+    return code;
+}
+
 int main(void) {
     for (int i = 0; i < ROWS; i++) {
         kernels[i] = (Row){.version = i != ABSENT, .inputs = 1, .outputs = 2, .updated = NONE, .disclosed = 1, .stage = 129,
@@ -519,5 +581,15 @@ int main(void) {
         close(slave);
         close(master);
     }
+    for (Word i = 0; i < LARGE; i++) large[i] = TOKEN[i % (sizeof TOKEN - 1)];
+    unlink(fifo);
+    assert(!mkfifo(fifo, 0600));
+    int whole_code = through_pipe();
+    if (whole_code) fprintf(stderr, "a secret of 1 MiB ended with %d\n", whole_code);
+    assert(!whole_code);
+    // One byte more than the memory limit is refused before the program starts.
+    root_limit = LARGE - 1;
+    assert(through_pipe() == 103);
+    assert(!unlink(fifo));
     puts("Terminal lines, plaintext delivery and stream capture kept their grants, bytes and refusals");
 }

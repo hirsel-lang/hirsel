@@ -20,7 +20,7 @@ extern Word __real_hirsel_core_host_clock_gettime(Word, Word *);
 
 static Word wall = 1800000000000, draws, runs, held, context;
 static _Atomic Word child;
-static uint8_t seen[8192];
+static uint8_t seen[65536];
 static Word seen_len;
 
 Word __wrap_hirsel_core_host_clock_gettime(Word which, Word *ts) {
@@ -222,6 +222,22 @@ static uint8_t calls(Word ctx, Word cfg, Word unused) {
     Word key = seal(ctx, raw, 16, "mac kdf"), mac = seal(ctx, raw, 16, "mac"), kdf = seal(ctx, raw, 16, "kdf");
     Operands none = {0}, wide = {.a = "xyz", .a_len = 3, .b = "pq", .b_len = 2, .n = 16, .uses = ROLE("mac")};
     see(ctx, SEE, key, raw, 16);
+
+    // SECRET-2: a secret may be longer than a secret fn takes. The refusal states the limit and
+    // not the length.
+    static uint8_t large[1 << 20];
+    static const struct { Word n, error; } sizes[] = {{65536, 0}, {65537, 4}, {sizeof large, 4}};
+    for (unsigned i = 0; i < sizeof sizes / sizeof *sizes; i++) {
+        Word big = seal(ctx, large, sizes[i].n, "mac");
+        if (sizes[i].error) {
+            Outcome r = refuse(ctx, SEE, big, none, 4);
+            assert(r.value == 65537 && r.written == 65536);
+            refuse(ctx, DERIVE, big, wide, 1);
+        } else {
+            see(ctx, SEE, big, large, sizes[i].n);
+        }
+        hirsel_core_secret_drop(ctx, big);
+    }
 
     // Every length an open output takes: a bounded nonce, then 16 to 255 SHA-256 blocks.
     static const struct { Word n; const char *uses; Word error; } lengths[] = {

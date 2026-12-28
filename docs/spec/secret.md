@@ -31,7 +31,7 @@ A payload is `Bytes` of any length or a fixed-width value. The fixed-width
 types are `bool`, the integers, `Inline[T, N]` of a fixed-width `T` with `N` of
 at least 1, and a record whose fields all have fixed-width types. Such a record
 has at least one field. It is not generic, scoped, `@compact`, a resource or
-validated, and it does not contain itself. A value takes at most 65,536 bytes.
+validated, and it does not contain itself.
 Every other type is refused where `Secret` names it. Floats, `char`, strings,
 lists, sums and a `Bytes` field are such types.
 
@@ -65,6 +65,15 @@ layout is trusted metadata outside the bytes. An invocation compares it before
 it reads a payload, so equal bytes of equal length under another record, field
 name or field type are refused.
 
+A secret may be longer than a `secret fn` takes
+([SECRET-2](#secret-2-protected-invocation)). It is bounded by the memory limit of the
+program and by the longest message of the transport that carries it. An `env:`, `file:`,
+`fd:` or `dotenv:` source may be as long as the memory limit, and at most 2,147,483,647
+bytes. A longer one is refused by the name of its parameter. A secret from the vault or a
+sealed message arrives in one rights descriptor of at most 64 KiB
+([launch.md](launch.md)). Every buffer that holds such a value on its way is wiped before it
+is freed. A buffer that grows is wiped after each move.
+
 #### Bounded text and lists
 
 Text or a list of varying length is a record that holds its capacity and the
@@ -97,6 +106,11 @@ Several values that a kernel reads together are the fields of one record.
 inputs and returns the verdict as a `bool`. Its contract states the disclosure
 `matches` with a one-byte result. The kernel and contract are statically bound.
 The token `mut` requires exclusive access at the call.
+
+A Secret that a `secret fn` takes or returns has at most 65,536 bytes. A longer fixed-width
+type is refused at the `secret fn` with its name and length. A longer `Bytes` value is
+refused with `Capacity(requested: 65537, available: 65536)` before the kernel runs. The
+counts state the limit and do not tell the length.
 
 The caller supplies the verified entry, up to four ordered designation words,
 the declared randomness source if any, two ordinary byte views, the requested

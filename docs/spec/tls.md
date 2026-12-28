@@ -763,8 +763,9 @@ parent's class and `cred.fetch` against the fetched key (TLS-7), each below.
     Write the decimal descriptor number without leading zeros, from 3 to 2147483647.
     Startup takes it once, marks it close-on-exec and closes it after reading. Standard
     streams, runtime descriptors and duplicate designations are refused. The nonblocking
-    read must reach EOF within 65,536 bytes. A writer still holding the pipe open at
-    the end of the available bytes gives `SecretSource`.
+    read must reach EOF within the bytes a source may have
+    ([SECRET-1](secret.md#secret-1-payload-layouts)). A writer still holding the pipe open
+    at the end of the available bytes gives `SecretSource`.
   - Manifest bindings spell the three forms `File(path)`, `LinkedFile(path)` and
     `FileDescriptor("/dev/fd/9")`. Embedded startup and target shells without native
     source support refuse the opt-ins.
@@ -773,7 +774,9 @@ parent's class and `cred.fetch` against the fetched key (TLS-7), each below.
   after it creates its directories. The checks of an `Exec` grant and of an installation's
   directories follow it. A start they refuse has already used the pipe, so the writer must
   supply the secret again for the next start. Startup opens the pipe, compares its identity
-  (device and inode) with the one it checked, reads from 1 to 65536 bytes to EOF and closes it.
+  (device and inode) with the one it checked, reads it to EOF and closes it. An empty pipe is
+  refused, and so is one with more bytes than a source may have
+  ([SECRET-1](secret.md#secret-1-payload-layouts)).
   Nothing looks up the path after that, so the writer may delete the pipe as soon as it has
   written. Several pipes are read in parameter order, each to its end before the next is
   opened. One writer must fill them in that order. Two parameters cannot name the same pipe.
