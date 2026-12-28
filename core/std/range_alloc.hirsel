@@ -3,7 +3,11 @@ pub opaque type RangeAlloc {
     owner: Unique,
     epoch: u64,
     nodes: List[Node],
-    root: u64,
+    top: u64,
+    masks: Inline[u64, 8],
+    heads: Inline[u64, 496],
+    largest: u64,
+    largest_size: u64,
     tail: u64,
     spare: u64,
     fresh: u64,
@@ -40,10 +44,8 @@ type Node {
     next_addr: u64,
     generation: Unique,
     live: bool,
-    left: u64,
-    right: u64,
-    height: u64,
-    fit: Inline[u64, 64],
+    prev_bin: u64,
+    next_bin: u64,
 }
 
 /// Reserve metadata for 1,024 concurrent allocations. Raises on refused admission.
@@ -83,17 +85,19 @@ pub fn try_with_max_allocations(
             next_addr: 0,
             generation: owner,
             live: false,
-            left: 0,
-            right: 0,
-            height: 0,
-            fit: [0; 64],
+            prev_bin: 0,
+            next_bin: 0,
         ),
     )
     let mut a = RangeAlloc(
         owner,
         epoch: 0,
         nodes: take nodes,
-        root: 0,
+        top: 0,
+        masks: [0; 8],
+        heads: [0; 496],
+        largest: 0,
+        largest_size: 0,
         tail: 0,
         spare: 0,
         fresh: 0,
@@ -122,7 +126,7 @@ pub fn available(a: RangeAlloc) -> u64 noalloc {
 
 /// Length of the largest gap before alignment, or zero. Cost O(1).
 pub fn largest_free(a: RangeAlloc) -> u64 noalloc {
-    a.nodes[a.root].fit[0]
+    a.largest_size
 }
 
 /// Original start coordinate, even after retirement.
@@ -139,172 +143,131 @@ fn padding(start: u64, align: u64) -> u64 noalloc {
     int.wrapping_sub(0u64, start) & (align - 1)
 }
 
-// Slot zero is the empty subtree. fit[k] is the maximum usable suffix for
-// alignment 2^k. A raw maximum alone can make first fit visit every gap.
-// A change can affect only a prefix of the 64 maxima. Return its new
-// upper bound, or zero when neither the height nor any maximum changed.
-fn pull(mut nodes: List[Node], i: u64, limit: u64) -> u64 noalloc {
-    let l = nodes[i].left
-    let r = nodes[i].right
-    let height = 1 + order.max(nodes[l].height, nodes[r].height)
-    let mut changed = 0u64
-    if height != nodes[i].height {
-        nodes[i].height = height
-        changed = 1
-    }
-    let distance = int.wrapping_sub(0u64, nodes[i].offset)
-    let length = nodes[i].size
-    for k in 0u64 .. limit {
-        let own = int.saturating_sub(length, distance & ((1u64 << k) - 1))
-        let left = nodes[l].fit[k]
-        let right = nodes[r].fit[k]
-        let child = if left > right {
-            left
-        } else {
-            right
-        }
-        let best = if own > child {
-            own
-        } else {
-            child
-        }
-        if nodes[i].fit[k] != best {
-            nodes[i].fit[k] = best
-            changed = k + 1
-        } else if best == 0 {
-            break
-        }
-    }
-    changed
+const MAX: u64 = 0xffffffffffffffff
+
+// Exact up to 15, then eight bins per doubling. MAX maps to 60 * 8 + 15.
+// Bin and node zero are both reserved for absence.
+fn bin(length: u64) -> u64 noalloc {
+    let shift: u64 = int.widen(int.saturating_sub(60u32, int.leading_zeros(length)))
+    (shift << 3) + (length >> shift)
 }
 
-fn rotate_left(mut nodes: List[Node], i: u64) -> u64 noalloc {
-    let j = nodes[i].right
-    nodes[i].right = nodes[j].left
-    nodes[j].left = i
-    let _ = pull(mut nodes, i, 64)
-    let _ = pull(mut nodes, j, 64)
-    j
+fn next_bin(a: RangeAlloc, first: u64) -> u64 noalloc {
+    let mut word = first >> 6
+    let mut bits = a.masks[word] & (MAX << (first & 63))
+    if bits == 0 {
+        let higher = a.top & (MAX << (word + 1))
+        if higher == 0 {
+            return 0
+        }
+        word = int.widen(int.trailing_zeros(higher))
+        bits = a.masks[word]
+    }
+    (word << 6) + int.widen(int.trailing_zeros(bits))
 }
 
-fn rotate_right(mut nodes: List[Node], i: u64) -> u64 noalloc {
-    let j = nodes[i].left
-    nodes[i].left = nodes[j].right
-    nodes[j].right = i
-    let _ = pull(mut nodes, i, 64)
-    let _ = pull(mut nodes, j, 64)
-    j
+fn insert_gap(mut a: RangeAlloc, i: u64) noalloc {
+    let length = a.nodes[i].size
+    let b = bin(length)
+    let word = b >> 6
+    let flag = 1u64 << (b & 63)
+    let bits = a.masks[word]
+    let mut head = 0u64
+    if (bits & flag) == 0 {
+        a.masks[word] = bits | flag
+        a.top = a.top | (1u64 << word)
+    } else {
+        head = a.heads[b]
+        a.nodes[head].prev_bin = i
+    }
+    a.heads[b] = i
+    a.nodes[i].prev_bin = 0
+    a.nodes[i].next_bin = head
+    if length > a.largest_size {
+        a.largest_size = length
+        a.largest = i
+    }
 }
 
-// Tree edits return the replacement root and the prefix its parent must refresh.
-fn balance(mut nodes: List[Node], i: u64, limit: u64) -> (u64, u64) noalloc {
-    if limit == 0 {
-        return (i, 0)
-    }
-    let l = nodes[i].left
-    let r = nodes[i].right
-    if nodes[l].height > nodes[r].height + 1 {
-        if nodes[nodes[l].right].height > nodes[nodes[l].left].height {
-            let child = rotate_left(mut nodes, l)
-            nodes[i].left = child
-        }
-        return (rotate_right(mut nodes, i), 64)
-    }
-    if nodes[r].height > nodes[l].height + 1 {
-        if nodes[nodes[r].left].height > nodes[nodes[r].right].height {
-            let child = rotate_right(mut nodes, r)
-            nodes[i].right = child
-        }
-        return (rotate_left(mut nodes, i), 64)
-    }
-    (i, pull(mut nodes, i, limit))
-}
-
-// A gap can change bounds without crossing another gap. Keep its tree
-// position and, on a two-sided split, insert the new right gap in the same walk.
-fn index_gap(mut nodes: List[Node], i: u64, gap: u64, extra: u64) -> (u64, u64) noalloc {
-    if i == 0 {
-        nodes[gap].left = 0
-        nodes[gap].right = 0
-        let _ = pull(mut nodes, gap, 64)
-        return (gap, 64)
-    }
-    if i == gap {
-        if extra != 0 {
-            let (r, _) = index_gap(mut nodes, nodes[i].right, extra, 0)
-            nodes[i].right = r
-        }
-        return balance(mut nodes, i, 64)
-    }
-    if nodes[gap].offset < nodes[i].offset {
-        let (l, limit) = index_gap(mut nodes, nodes[i].left, gap, extra)
-        nodes[i].left = l
-        return balance(mut nodes, i, limit)
-    }
-    let (r, limit) = index_gap(mut nodes, nodes[i].right, gap, extra)
-    nodes[i].right = r
-    balance(mut nodes, i, limit)
-}
-
-fn remove(mut nodes: List[Node], i: u64, gap: u64) -> (u64, u64) noalloc {
-    let l = nodes[i].left
-    let r = nodes[i].right
-    if i == gap {
-        if l == 0 {
-            return (r, 64)
-        }
-        if r == 0 {
-            return (l, 64)
-        }
-        let mut successor = r
-        while nodes[successor].left != 0 {
-            successor = nodes[successor].left
-        }
-        let (rest, _) = remove(mut nodes, r, successor)
-        nodes[successor].left = l
-        nodes[successor].right = rest
-        let (root, _) = balance(mut nodes, successor, 64)
-        return (root, 64)
-    }
-    if nodes[gap].offset < nodes[i].offset {
-        let (child, limit) = remove(mut nodes, l, gap)
-        nodes[i].left = child
-        return balance(mut nodes, i, limit)
-    }
-    let (child, limit) = remove(mut nodes, r, gap)
-    nodes[i].right = child
-    balance(mut nodes, i, limit)
-}
-
-fn first_fit(a: RangeAlloc, size: u64, align: u64) -> Result[u64, Error] noalloc {
-    let k: u64 = int.widen(int.trailing_zeros(align))
-    let mut i = a.root
-    if a.nodes[i].fit[k] < size {
-        if i != 0 {
-            // The last gap has the largest aligned start, so it alone witnesses overflow.
-            while a.nodes[i].right != 0 {
-                i = a.nodes[i].right
+fn unlink_gap(mut a: RangeAlloc, i: u64) noalloc {
+    let prev = a.nodes[i].prev_bin
+    let next = a.nodes[i].next_bin
+    if prev != 0 {
+        a.nodes[prev].next_bin = next
+    } else {
+        let b = bin(a.nodes[i].size)
+        a.heads[b] = next
+        if next == 0 {
+            let word = b >> 6
+            let bits = a.masks[word] ^ (1u64 << (b & 63))
+            a.masks[word] = bits
+            if bits == 0 {
+                a.top = a.top ^ (1u64 << word)
             }
+        }
+    }
+    if next != 0 {
+        a.nodes[next].prev_bin = prev
+    }
+}
+
+// Free and grow always replace a removed maximum with a larger gap.
+// Only allocation can shrink it, and only the top bin can contain its successor.
+fn refresh_largest(mut a: RangeAlloc) noalloc {
+    a.largest = 0
+    a.largest_size = 0
+    if a.top != 0 {
+        let word: u64 = int.widen(63u32 - int.leading_zeros(a.top))
+        let lane: u64 = int.widen(63u32 - int.leading_zeros(a.masks[word]))
+        let mut i = a.heads[(word << 6) + lane]
+        while i != 0 {
+            if a.nodes[i].size > a.largest_size {
+                a.largest_size = a.nodes[i].size
+                a.largest = i
+            }
+            i = a.nodes[i].next_bin
+        }
+    }
+}
+
+fn find_gap(a: RangeAlloc, size: u64, align: u64) -> Result[u64, Error] noalloc {
+    if let Some(needed) = int.checked_add(size, align - 1) {
+        if a.largest_size >= needed {
+            // Round up to a guaranteed fit. If only a partial bin qualifies,
+            // its largest member is already known.
+            let b = next_bin(a, bin(needed - 1) + 1)
+            if b != 0 {
+                return Ok(a.heads[b])
+            }
+            return Ok(a.largest)
+        }
+    }
+
+    // Above this aligned start even a too-small gap witnesses overflow.
+    let latest = (MAX - size) & (MAX - (align - 1))
+    let first = if a.capacity > latest {
+        1
+    } else {
+        bin(size)
+    }
+    let mut b = next_bin(a, first)
+    let mut failure: Error = OutOfSpace
+    while b != 0 {
+        let mut i = a.heads[b]
+        while i != 0 {
+            let length = a.nodes[i].size
             let start = a.nodes[i].offset
-            let Some(aligned) = int.checked_add(start, padding(start, align)) else {
-                return Error(Overflow)
+            if length >= size && padding(start, align) <= length - size {
+                return Ok(i)
             }
-            if int.checked_add(aligned, size) == None {
-                return Error(Overflow)
+            if start > latest {
+                failure = Overflow
             }
+            i = a.nodes[i].next_bin
         }
-        return Error(OutOfSpace)
+        b = next_bin(a, b + 1)
     }
-    loop {
-        let l = a.nodes[i].left
-        if a.nodes[l].fit[k] >= size {
-            i = l
-        } else if int.saturating_sub(a.nodes[i].size, padding(a.nodes[i].offset, align)) >= size {
-            return Ok(i)
-        } else {
-            i = a.nodes[i].right
-        }
-    }
+    Error(failure)
 }
 
 fn claim(mut a: RangeAlloc) -> u64 noalloc {
@@ -325,7 +288,8 @@ fn recycle(mut a: RangeAlloc, i: u64) noalloc {
     a.remaining += 1
 }
 
-fn link(mut a: RangeAlloc, i: u64, start: u64, length: u64, prev: u64, next: u64) noalloc {
+fn add_gap(mut a: RangeAlloc, start: u64, length: u64, prev: u64, next: u64) noalloc {
+    let i = claim(mut a)
     a.nodes[i].offset = start
     a.nodes[i].size = length
     a.nodes[i].prev_addr = prev
@@ -338,17 +302,12 @@ fn link(mut a: RangeAlloc, i: u64, start: u64, length: u64, prev: u64, next: u64
     } else {
         a.tail = i
     }
-}
-
-fn append_gap(mut a: RangeAlloc, length: u64) noalloc {
-    let i = claim(mut a)
-    link(mut a, i, a.capacity - length, length, a.tail, 0)
     a.nodes[i].live = false
-    a.root = index_gap(mut a.nodes, a.root, i, 0).0
+    insert_gap(mut a, i)
 }
 
-/// Reserve the lowest aligned exact fit. ZeroSize precedes InvalidAlignment.
-/// Overflow, OutOfSpace and NodeLimit all precede any split. Cost O(log(gaps + 1)).
+/// Reserve an exact aligned range by size class. ZeroSize precedes InvalidAlignment.
+/// Check tight fits and all split costs before changing the allocator.
 pub fn alloc(mut a: RangeAlloc, size: u64, align: u64) -> Result[Allocation, Error] noalloc {
     if size == 0 {
         return Error(ZeroSize)
@@ -356,7 +315,7 @@ pub fn alloc(mut a: RangeAlloc, size: u64, align: u64) -> Result[Allocation, Err
     if align == 0 || (align & (align - 1)) != 0 {
         return Error(InvalidAlignment)
     }
-    let gap = first_fit(a, size, align)?
+    let gap = find_gap(a, size, align)?
     let base = a.nodes[gap].offset
     let leading = padding(base, align)
     let trailing = a.nodes[gap].size - leading - size
@@ -366,37 +325,25 @@ pub fn alloc(mut a: RangeAlloc, size: u64, align: u64) -> Result[Allocation, Err
         return Error(NodeLimit)
     }
     let start = base + leading
-    let i = if exact {
-        a.root = remove(mut a.nodes, a.root, gap).0
-        gap
-    } else {
-        let live = claim(mut a)
-        let prev = a.nodes[gap].prev_addr
-        let next = a.nodes[gap].next_addr
-        let mut extra = 0u64
-        if leading == 0 {
-            a.nodes[gap].offset = start + size
-            a.nodes[gap].size = trailing
-            link(mut a, live, start, size, prev, gap)
-        } else {
-            a.nodes[gap].size = leading
-            link(mut a, live, start, size, gap, next)
-            if split {
-                extra = claim(mut a)
-                link(mut a, extra, start + size, trailing, live, next)
-                a.nodes[extra].live = false
-            }
-        }
-        a.root = index_gap(mut a.nodes, a.root, gap, extra).0
-        live
+    unlink_gap(mut a, gap)
+    if leading != 0 {
+        add_gap(mut a, base, leading, a.nodes[gap].prev_addr, gap)
     }
-    a.nodes[i].live = true
+    if trailing != 0 {
+        add_gap(mut a, start + size, trailing, gap, a.nodes[gap].next_addr)
+    }
+    if a.largest == gap {
+        refresh_largest(mut a)
+    }
+    a.nodes[gap].offset = start
+    a.nodes[gap].size = size
+    a.nodes[gap].live = true
     a.used += size
     Ok(Allocation(
         owner: a.owner,
         epoch: a.epoch,
-        index: i,
-        generation: a.nodes[i].generation,
+        index: gap,
+        generation: a.nodes[gap].generation,
         offset: start,
         size,
     ))
@@ -421,37 +368,30 @@ pub fn free(mut a: RangeAlloc, alloc: Allocation) -> Result[(), Error] noalloc {
     a.nodes[i].generation = unique.new()
     let prev = a.nodes[i].prev_addr
     let next = a.nodes[i].next_addr
-    let left = prev != 0 && !a.nodes[prev].live
-    let right = next != 0 && !a.nodes[next].live
-    let mut gap = i
-    if left || right {
-        let first = if left {
-            prev
-        } else {
-            i
+    if prev != 0 && !a.nodes[prev].live {
+        unlink_gap(mut a, prev)
+        a.nodes[i].offset = a.nodes[prev].offset
+        a.nodes[i].size += a.nodes[prev].size
+        let before = a.nodes[prev].prev_addr
+        a.nodes[i].prev_addr = before
+        if before != 0 {
+            a.nodes[before].next_addr = i
         }
-        let last = if right {
-            next
-        } else {
-            i
-        }
-        let start = a.nodes[first].offset
-        let end = a.nodes[last].offset + a.nodes[last].size
-        let before = a.nodes[first].prev_addr
-        let after = a.nodes[last].next_addr
-        gap = if left {
-            prev
-        } else {
-            next
-        }
-        if left && right {
-            a.root = remove(mut a.nodes, a.root, next).0
-            recycle(mut a, next)
-        }
-        link(mut a, gap, start, end - start, before, after)
-        recycle(mut a, i)
+        recycle(mut a, prev)
     }
-    a.root = index_gap(mut a.nodes, a.root, gap, 0).0
+    if next != 0 && !a.nodes[next].live {
+        unlink_gap(mut a, next)
+        a.nodes[i].size += a.nodes[next].size
+        let after = a.nodes[next].next_addr
+        a.nodes[i].next_addr = after
+        if after != 0 {
+            a.nodes[after].prev_addr = i
+        } else {
+            a.tail = i
+        }
+        recycle(mut a, next)
+    }
+    insert_gap(mut a, i)
     Ok(())
 }
 
@@ -462,14 +402,17 @@ pub fn reset(mut a: RangeAlloc) noalloc {
         a.epoch = 0
     }
     a.epoch += 1
-    a.root = 0
+    a.top = 0
+    a.masks = [0; 8]
+    a.largest = 0
+    a.largest_size = 0
     a.tail = 0
     a.spare = 0
     a.fresh = 1
     a.remaining = list.len(a.nodes) - 1
     a.used = 0
     if a.capacity != 0 {
-        append_gap(mut a, a.capacity)
+        add_gap(mut a, 0, a.capacity, 0, 0)
     }
 }
 
@@ -485,14 +428,15 @@ pub fn grow(mut a: RangeAlloc, new_capacity: u64) -> Result[(), Error] noalloc {
     let delta = new_capacity - a.capacity
     if a.tail != 0 && !a.nodes[a.tail].live {
         a.capacity = new_capacity
+        unlink_gap(mut a, a.tail)
         a.nodes[a.tail].size += delta
-        a.root = index_gap(mut a.nodes, a.root, a.tail, 0).0
+        insert_gap(mut a, a.tail)
     } else {
         if a.remaining == 0 {
             return Error(NodeLimit)
         }
+        add_gap(mut a, a.capacity, delta, a.tail, 0)
         a.capacity = new_capacity
-        append_gap(mut a, delta)
     }
     Ok(())
 }
