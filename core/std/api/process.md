@@ -59,7 +59,10 @@ lifetimes. [Child ownership](../../../docs/spec/exec.md#exec-6-releasing-a-proc-
 
 ## Observing the CLI's stop signal
 
-Take a subscription before announcing that the program is ready. Keep it
+Before the first subscription, a program granted Process catches one
+SIGINT or SIGTERM on Unix or one console event on Windows. The next one
+takes its default action. The first subscription inherits the pending
+event. Take a subscription before announcing readiness. Keep it
 through cleanup to survive further signals, or drop it before cleanup to
 let another Ctrl-C interrupt the cleanup.
 

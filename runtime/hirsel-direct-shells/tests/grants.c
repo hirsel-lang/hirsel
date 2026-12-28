@@ -145,7 +145,10 @@ static uint8_t queue_entry(Word ctx, Word cfg, Word out) {
     (void)out;
     Word process = hirsel_core_entry_grant(cfg, 8, 0);
     assert(hirsel_core_host_io(ctx, 29, 20, 0, 0, 0).error);
+    assert(!raise(SIGINT));
     Outcome a = hirsel_core_host_io(ctx, 29, process, 0, 0, 1);
+    Outcome early = hirsel_core_host_io(ctx, 30, a.value, 0, 0, 1);
+    assert(!early.status && !early.error && early.value == 0);
     Outcome b = hirsel_core_host_io(ctx, 29, process, 0, 0, 2);
     assert(!a.status && !a.error && a.value && !b.status && !b.error && b.value);
     int signals[] = {SIGQUIT, SIGHUP, SIGTERM, SIGINT};

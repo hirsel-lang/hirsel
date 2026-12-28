@@ -1823,6 +1823,10 @@ recording must not make these calls.
 
 ## Process stops
 
+Entry with Process catches one SIGINT or SIGTERM. A second takes its
+default action until the first subscription takes over the queue. After
+the last drop, no handler is installed again until another subscription.
+
 Op 29 on a granted Process (handle 9) or a provided Process returns an
 owned subscription. Op 30 on that subscription consumes one pending
 signal or parks. Its value is 0 for SIGINT, 1 for SIGTERM, 2 for SIGHUP

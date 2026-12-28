@@ -27,7 +27,12 @@ fn receive_stop(sig: i32) noalloc {
     if (prior & 1) != 0 {
         let bit = stop_bit(sig)
         let old = rt.atomic_fetch_or64(p + rt.offset_of(KernelState, stop_pending), bit, AcqRel)
-        if (old & bit) == 0 {
+        // Before the first subscription a Process grant catches just one
+        // SIGINT or SIGTERM. A second signal still ends a stuck program.
+        if (old & 16) != 0 && (old & 3) != 0 {
+            tty_emergency()
+            default_stop(sig)
+        } else if (old & bit) == 0 {
             write_wake(rt.load64(p + rt.offset_of(KernelState, stop_writer)))
         }
     }
@@ -137,24 +142,33 @@ fn restore_stops(p: u64) noalloc {
 }
 
 @private_kernel
-fn acquire_stop() -> bool noalloc {
+fn acquire_stop(entry: bool) -> bool noalloc {
     let p = kernel_state()
     lock(p + rt.offset_of(KernelState, stop_lock))
     let state = rt.borrow_mut(KernelState, p)
-    let mut ok = state.stop_users != 0 || open_stop_wake(
+    let active = state.stop_users != 0 || (entry && state.stop_entries != 0)
+    let upgrading = (rt.atomic_load64(p + rt.offset_of(KernelState, stop_state), Acquire) & 1) != 0
+    let mut ok = active || upgrading || open_stop_wake(
         p + rt.offset_of(KernelState, stop_reader),
         p + rt.offset_of(KernelState, stop_writer),
     )
-    if ok && state.stop_users == 0 {
+    if ok && !active {
         let action = rt.stack_alloc(152, 8)
         let live = rt.stack_alloc(152, 8)
         rt.zero(action, 152)
         rt.store64(action, rt.ptr(receive_stop))
         restart_syscalls(action)
-        state.stop_pending = 0
-        let armed = rt.atomic_fetch_or64(p + rt.offset_of(KernelState, stop_state), 1, AcqRel)
-        let mut i = 0
-        while i < 4 && ok {
+        if upgrading {
+            // Keep the early signal and its wake. Disable escalation before
+            // installing the two additional handlers.
+            let prior = rt.atomic_fetch_and64(p + rt.offset_of(KernelState, stop_pending), 15, AcqRel)
+        } else {
+            state.stop_pending = if entry { 16 } else { 0 }
+            let armed = rt.atomic_fetch_or64(p + rt.offset_of(KernelState, stop_state), 1, AcqRel)
+        }
+        let mut i = if upgrading { 2u64 } else { 0u64 }
+        let count = if entry { 2u64 } else { 4u64 }
+        while i < count && ok {
             let sig = stop_signal(i)
             ok = c.sigaction(sig, 0, live) == 0i32
             if ok && rt.load64(live) != 1 && (sig != 1i32 || state.stdin_fd == 0) {
@@ -165,18 +179,24 @@ fn acquire_stop() -> bool noalloc {
         }
         if !ok { restore_stops(p) }
     }
-    if ok { state.stop_users = state.stop_users + 1 }
+    if ok {
+        if entry { state.stop_entries = state.stop_entries + 1 } else { state.stop_users = state.stop_users + 1 }
+    }
     unlock(p + rt.offset_of(KernelState, stop_lock))
     ok
 }
 
 @private_kernel
-fn release_stop() noalloc {
+fn release_stop(entry: bool) noalloc {
     let p = kernel_state()
     lock(p + rt.offset_of(KernelState, stop_lock))
     let state = rt.borrow_mut(KernelState, p)
-    state.stop_users = state.stop_users - 1
-    if state.stop_users == 0 { restore_stops(p) }
+    if entry { state.stop_entries = state.stop_entries - 1 }
+    else { state.stop_users = state.stop_users - 1 }
+    if state.stop_users == 0 && (!entry || state.stop_entries == 0)
+        && (rt.atomic_load64(p + rt.offset_of(KernelState, stop_state), Acquire) & 1) != 0 {
+        restore_stops(p)
+    }
     unlock(p + rt.offset_of(KernelState, stop_lock))
 }
 
@@ -215,9 +235,9 @@ fn next_stop(ctx: u64, site: u64) -> Outcome noalloc {
 
 @private_kernel
 fn await_stop(ctx: u64, site: u64) -> Outcome noalloc {
-    if !acquire_stop() { stop(102) }
+    if !acquire_stop(false) { stop(102) }
     let got = next_stop(ctx, site)
-    release_stop()
+    release_stop(false)
     outcome(0, 0, got.status)
 }
 

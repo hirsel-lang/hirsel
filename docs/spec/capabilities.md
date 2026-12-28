@@ -381,15 +381,18 @@ capacity and return the count. With no spare capacity they return `Error(NoSpace
 before issue, even at EOF, and the cursor and buffer are unchanged. With room available, `Ok(0)` means EOF. Clear the buffer to reuse
 its storage, or reserve more space to continue appending.
 
-A live `Process` allows `host.stops(p) -> Stops`. The first subscription
-starts handling SIGINT, SIGTERM, SIGHUP and SIGQUIT. The grant alone leaves
-signal dispositions unchanged. Ignored signals remain ignored. When the
+A live `Process` allows `host.stops(p) -> Stops`. Before the first call,
+a program granted Process catches one SIGINT or SIGTERM at startup. A second
+takes its default action. The first subscription inherits any such pending
+signal and starts handling SIGHUP and SIGQUIT as well. Without the grant
+the runtime leaves these dispositions alone except as Linux PID 1.
+Ignored signals remain ignored. When the
 launcher reserves SIGHUP for the reload Stdin stream, only that stream
 receives SIGHUP. Each other handled signal queues one pending occurrence,
 including between calls. Further occurrences of the same kind coalesce
 until consumed. Additional subscriptions share the queue. Dropping the
 last subscription discards unread signals and restores the dispositions
-that preceded the first subscription. Linux PID 1 retains the runtime's
+in effect before the run. Linux PID 1 retains the runtime's
 default exit with status 130 for SIGINT and 143 for SIGTERM.
 
 `host.next_stop(mut s) -> StopSignal` removes one pending signal in
