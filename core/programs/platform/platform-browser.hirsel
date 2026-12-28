@@ -6,6 +6,8 @@ type BrowserAccess: send {
     principal: OperatorIdentity,
     grant: operator.AppGrant,
     selection: operator.AppSelection,
+    // The approved permission. A later release must offer the same one.
+    offer: Bytes,
     consent: BrowserConsent,
     site: BrowserSite,
     origin: String,
@@ -39,14 +41,20 @@ fn browser_store_current(h: Host, key: Bytes, access: BrowserAccess) -> bool wai
         return false
     }
     let scope = view access.selection.scope
-    scope.revision == site.revision
-        && scope.member == site.member
+    scope.member == site.member
         && scope.birth == site.birth.incarnation
         && scope.activation == site.activation
         && plan_bytes(site) == access.site_bytes
 }
 
 fn browser_memory_current(h: Host, access: BrowserAccess) -> Option[Bytes] {
+    if run_gen(h, access.site.birth.name) != Some(access.selection.scope.generation) {
+        return None
+    }
+    browser_person_current(h, access)
+}
+
+fn browser_person_current(h: Host, access: BrowserAccess) -> Option[Bytes] {
     let Key(key) = view access.principal else {
         return None
     }
@@ -56,8 +64,7 @@ fn browser_memory_current(h: Host, access: BrowserAccess) -> Option[Bytes] {
         || option.is_some(h.unsynced)
         || access.owner_bytes != access.site.owner
         || access.grant.issuer != h.catalog_instance
-        || h.observed_ms >= access.grant.until_ms
-        || run_gen(h, access.site.birth.name) != Some(access.selection.scope.generation) {
+        || h.observed_ms >= access.grant.until_ms {
         return None
     }
     match access.consent {
@@ -99,6 +106,119 @@ fn browser_current_cached(mut h: Host, access: BrowserAccess) -> bool waits {
     ok
 }
 
+type SiteLogin: send = LoginAt(operator.AppSelection, BrowserSite) | LoginPaused | LoginEnded
+
+/// Where a login that was approved for `site` stands now. It follows its Place to a later run or
+/// release that offers the same permission on the same site.
+fn site_login(
+    h: Host,
+    selection: operator.AppSelection,
+    offer: Bytes,
+    site: BrowserSite,
+    origins: List[String],
+) -> Result[SiteLogin, DeploymentError] waits {
+    let scope = view selection.scope
+    let Some(row) = deployment_get(h, h.t.place_configs, site.class)? else {
+        return Ok(LoginEnded)
+    }
+    let Some(group) = deployment_get(h, h.t.groups, site.birth.name)? else {
+        return Ok(LoginEnded)
+    }
+    let key = service_key(site.class, site.birth.name)
+    let Some(service) = deployment_get(h, h.t.place_services, key)? else {
+        return Ok(LoginEnded)
+    }
+    if !row.open
+        || option.is_none(row.line.ceiling.front)
+        || group.incarnation != site.birth.incarnation
+        || option.is_some(group.retiring) {
+        return Ok(LoginEnded)
+    }
+    // Only an upgrade of the Place replaces a publication. Any other end withdraws the site.
+    if group.activation == site.activation
+        && (service.closed || service.publication != site.publication) {
+        return Ok(LoginEnded)
+    }
+    let target = app_target(h, scope.tenant, scope.alias, scope.member, None)?
+    let Some(found) = view target else {
+        return Ok(
+            match app_gap(h, selection, None)? {
+                AppPaused => LoginPaused,
+                AppWithdrawn | AppReplaced => LoginEnded,
+            },
+        )
+    }
+    let WithOffers(page, _) = found else {
+        return Ok(LoginEnded)
+    }
+    let mut offered = false
+    for item in page.projection.offers {
+        offered = offered || plan_bytes(item) == offer
+    }
+    if !offered || page.scope.install_id != scope.install_id || page.scope.birth != scope.birth {
+        return Ok(LoginEnded)
+    }
+    let Ok(now) = browser_site(h, site.class, site.birth.name) else {
+        return Ok(LoginPaused)
+    }
+    if now.owner != site.owner || now.member != site.member || now.authority != site.authority {
+        return Ok(LoginEnded)
+    }
+    for origin in origins {
+        if !list.contains(now.origins, origin) {
+            return Ok(LoginEnded)
+        }
+    }
+    let mut next = clone(selection)
+    next.scope = clone(page.scope)
+    Ok(LoginAt(take next, take now))
+}
+
+fn browser_cache_key(owner: Bytes, selection: operator.AppSelection, site: Bytes) -> Bytes {
+    digest_of(plan_bytes((clone(owner), digest_of(plan_bytes(selection)), clone(site))))
+}
+
+fn browser_follow(mut h: Host, access: BrowserAccess) -> Option[BrowserAccess] waits {
+    let key = browser_person_current(h, access)?
+    let Ok(Some(true)) = deployment_get(h, h.t.operator_keys, key) else {
+        return None
+    }
+    let Ok(
+        LoginAt(take selection, take site),
+    ) = site_login(h, access.selection, access.offer, access.site, [clone(access.origin)]) else {
+        return None
+    }
+    let mut next = clone(access)
+    next.site_bytes = plan_bytes(site)
+    next.cache_key = browser_cache_key(next.owner_bytes, selection, next.site_bytes)
+    next.selection = take selection
+    next.site = take site
+    if browser_current_cached(mut h, next) {
+        Some(take next)
+    } else {
+        None
+    }
+}
+
+/// Ends the logins of a publication that was withdrawn while its release ran.
+fn forget_site_logins(mut h: Host, birth: launcher.Group, publication: u64) waits {
+    let Ok(Some(group)) = group_row(h, birth.name) else {
+        return
+    }
+    let mut ended: List[Bytes] = list.new()
+    for (digest, token) in h.browser_tokens {
+        let site = view token.access.site
+        if site.birth == birth
+            && site.publication == publication
+            && site.activation == group.activation {
+            list.push(mut ended, clone(digest))
+        }
+    }
+    for digest in ended {
+        let _ = map.remove(mut h.browser_tokens, digest)
+    }
+}
+
 type BrowserGate = PrivateClass | NoSite | LiveSite(BrowserAccess)
 
 fn browser_gate(
@@ -115,7 +235,7 @@ fn browser_gate(
             return Error(app_denied())
         }
     }
-    let Some((_, _, birth)) = app_offer(h, selection)? else {
+    let Some((offer, _, birth)) = app_offer(h, selection)? else {
         return Error(app_denied())
     }
     let selection_id = digest_of(plan_bytes(selection))
@@ -149,15 +269,12 @@ fn browser_gate(
         },
     }
     let site_bytes = plan_bytes(site)
-    let cache_key = digest_of(plan_bytes((
-        clone(owner_bytes),
-        clone(selection_id),
-        clone(site_bytes),
-    )))
+    let cache_key = browser_cache_key(owner_bytes, selection, site_bytes)
     let access = BrowserAccess(
         principal: clone(principal),
         grant: take grant,
         selection: clone(selection),
+        offer: plan_bytes(offer),
         consent: take consent,
         site: take site,
         origin: "",
@@ -197,7 +314,14 @@ fn browser_begin(
     }
     let id = int.checked_add(h.next_site, 1u64) ?=> |_| app_denied()
     if let GuestConsent = access.consent {
-        remember_guest(mut h, principal, access.grant, selection, Some(clone(access.site)))?
+        remember_guest(
+            mut h,
+            principal,
+            access.grant,
+            selection,
+            clone(access.offer),
+            Some(clone(access.site)),
+        )?
     }
     h.next_site = id
     let deadline = std.clock.deadline_after_ms(h.observed_mono_ns, h.policy.admission_ms)
@@ -325,10 +449,20 @@ fn browser_authorize(
             || token.access.site.birth.name != birth {
             return Error(Unknown)
         }
-        let access = clone(token.access)
+        let mut access = clone(token.access)
         let is_handoff = token.handoff
         if !browser_current_cached(mut h, access) {
-            return Error(Unknown)
+            if is_handoff {
+                return Error(Unknown)
+            }
+            access = browser_follow(mut h, access) ?=> |_| Unknown
+            let _ = map.update(
+                mut h.browser_tokens,
+                digest,
+                fn(mut held) {
+                    held.access = clone(access)
+                },
+            )
         }
         match carrier {
             BrowserHandoff if is_handoff && origin == access.origin => {},

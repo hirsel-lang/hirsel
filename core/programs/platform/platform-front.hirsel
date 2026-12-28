@@ -1128,7 +1128,10 @@ type FrontPhase: send =
 
 pub opaque type FrontOpen: send {
     scope: ServiceScope,
+    // The Hub run asked last, and the generation of the run that decided. A new run makes its
+    // own grants, so its decision can name another instance than the owner record.
     issuer: launcher.Child,
+    decided: u64,
     admission: places.Admission,
     owner: places.Owner,
     challenge: runner.WireChallenge,
@@ -1322,7 +1325,11 @@ fn front_reserve(
         None => return Error(Denied("the Place is asleep and its surface does not wake it")),
     }
     let hub_gen = match service.admission {
-        ByHub(_) => serving_ready(h, class.root) ?=> |_| Denied("the Hub is not serving"),
+        ByHub(_) => match hub_answers(h, class.root) {
+            Some(gen) => gen,
+            None if hub_returns(h, class.root) => 0u64,
+            None => return Error(Denied("the Hub is not serving")),
+        },
         ChildManaged | Declared(_) => 0u64,
     }
     if deadline_ms <= now_ms || deadline_ms - now_ms > h.policy.admission_ms {
@@ -1332,6 +1339,7 @@ fn front_reserve(
     Ok(FrontOpen(
         scope: clone(scope),
         issuer: child_of(class.root, service.issuer.incarnation, hub_gen),
+        decided: 0u64,
         admission: clone(service.admission),
         owner: places.Owner(instance: 0u64, generation: 0u64, owner: serial),
         challenge: runner.WireChallenge(
@@ -1503,6 +1511,31 @@ pub fn front_decide(
     accept_front(mut h, mut open, decision, now)
 }
 
+fn serving_run(child: launcher.Child) -> u64 {
+    if let Serving(gen) = child.role {
+        gen
+    } else {
+        0u64
+    }
+}
+
+/// The earlier decision as a later one must repeat it. Another run of the Hub may name its own
+/// instance, but the caller and the rights stay.
+fn comparable_decision(
+    open: FrontOpen,
+    take prior: Option[runner.WireDecision],
+    next: runner.WireDecision,
+) -> Option[runner.WireDecision] {
+    let Some(take held) = prior else {
+        return None
+    }
+    let mut old = held
+    if open.decided != serving_run(open.issuer) {
+        old.instance = next.instance
+    }
+    Some(take old)
+}
+
 fn accept_front(
     mut h: Host,
     mut open: FrontOpen,
@@ -1520,9 +1553,10 @@ fn accept_front(
         return Error(Denied("the connection already has its decision"))
     }
     if let ByHub(_) = open.admission {
+        let held = comparable_decision(open, clone(prior), decision)
         if let Some(
             why,
-        ) = runner.wire_decision_refusal(open.challenge, decision, prior, now.wall_ms) {
+        ) = runner.wire_decision_refusal(open.challenge, decision, held, now.wall_ms) {
             return Error(Denied(why))
         }
     }
@@ -1535,13 +1569,19 @@ fn accept_front(
     if cold && option.is_some(prior) {
         return Error(Denied("the wake decision was already used"))
     }
+    let first = open.owner.instance == 0u64
     let next = places.Owner(
-        instance: decision.instance,
+        instance: if first {
+            decision.instance
+        } else {
+            open.owner.instance
+        },
         generation: open.challenge.generation,
         owner: open.owner.owner,
     )
     let _ = front_owner_change(mut h, open.scope, ReplaceOwner(open.owner, next, decision.rights))?
     open.owner = next
+    open.decided = serving_run(open.issuer)
     open.phase = FrontDecided(take selected, take response)
     let mut out: List[launcher.Request] = list.new()
     if cold {
@@ -1750,14 +1790,14 @@ pub fn front_renew(
         || deadline - now_ms > h.policy.admission_ms {
         return Error(Denied("unmatched renewal"))
     }
-    if let Some(
-        why,
-    ) = runner.wire_decision_refusal(challenge, decision, Some(clone(prior)), now_ms) {
+    let held = comparable_decision(open, Some(clone(prior)), decision)
+    if let Some(why) = runner.wire_decision_refusal(challenge, decision, held, now_ms) {
         return Error(Denied(why))
     }
     let selected = front_selection(h, open, decision)?
     let kept = clone(managed)
     open.challenge = take challenge
+    open.decided = gen
     open.phase = FrontAttached(take selected, take kept)
     Ok(())
 }

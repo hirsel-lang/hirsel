@@ -633,16 +633,35 @@ fn member_hold(h: Host, serving: ServingMember) -> Result[AppHold, DeploymentErr
     group_hold(h, member.name, member.candidate.selection)
 }
 
+/// The latest receipt of the App for the Place it publishes as `member`. An earlier revision's
+/// receipt counts while its Place lives.
 fn published_member(
     h: Host,
     head: Bytes,
     member: String,
 ) -> Result[Option[operator.DeploymentChild], DeploymentError] waits {
-    let mut after: Option[Bytes] = None
-    while let Some(child) = install_children(h, head, after)? {
-        after = Some(clone(child.request))
-        if child.member_key == member && option.is_some(child.publication) {
-            return Ok(Some(take child))
+    let mut at = Some(clone(head))
+    while let Some(revision) = replace(mut at, None) {
+        let mut after: Option[Bytes] = None
+        while let Some(child) = install_children(h, revision, after)? {
+            after = Some(clone(child.request))
+            if child.member_key != member || option.is_none(child.publication) {
+                continue
+            }
+            if revision == head {
+                return Ok(Some(take child))
+            }
+            if let Some(g) = group_row(h, child.child.name) ?=> |e| DeploymentStore(take e) {
+                if g.incarnation == child.child.incarnation {
+                    return Ok(Some(take child))
+                }
+            }
+        }
+        let line = deployment_get(h, h.t.deployment_revisions, revision)? ?=> |_| DeploymentUnknown
+        if let Some(state) = view line.installation {
+            if option.is_none(state.plan.attachment) {
+                at = clone(line.previous)
+            }
         }
     }
     Ok(None)
@@ -864,40 +883,14 @@ fn answer_app_waits(mut h: Host, now: Now, mut out: List[launcher.Request]) wait
     }
 }
 
-fn published_revision(
-    h: Host,
-    name: String,
-    plan: operator.InstallPlan,
-    head: Bytes,
-    member: String,
-) -> Result[Option[Bytes], DeploymentError] waits {
-    if option.is_some(plan.attachment) {
-        return Ok(Some(clone(head)))
-    }
-    let mut by: Option[Bytes] = None
-    for offer in plan.publications {
-        if offer.member_key != member {
-            continue
-        }
-        let Ok(at) = serving_hub(h, "\(name)-\(offer.hub)") else {
-            return Ok(None)
-        }
-        if let Some(prior) = view by {
-            if prior != at {
-                return Ok(None)
-            }
-        }
-        by = Some(take at)
-    }
-    Ok(take by)
-}
-
 fn app_published_target(
     h: Host,
-    plan: operator.InstallPlan,
     head: Bytes,
     member: String,
-) -> Result[Option[(String, operator.DeploymentSelection, Bytes)], DeploymentError] waits {
+) -> Result[
+    Option[(operator.DeploymentChild, operator.DeploymentSelection)],
+    DeploymentError,
+] waits {
     let (child, selected, projection) = match install_published_child(h, head, member) {
         Ok(take link) => take link,
         Error(
@@ -911,20 +904,8 @@ fn app_published_target(
             return Error(take e)
         },
     }
-    let name = clone(child.child.name)
-    let mut held = false
-    for offer in plan.publications {
-        if offer.member_key == member
-            && offer.param == child.param
-            && (
-                option.is_some(plan.attachment)
-                    || "app-\(plan.install_id:x)-\(offer.hub)" == child.hub
-            ) {
-            held = true
-        }
-    }
-    if !held
-        || selected.activation == 0
+    let name = view child.child.name
+    if selected.activation == 0
         || option.is_none(selected.generation)
         || selected.generation != run_gen(h, name)
         || projection.digest != child.offer_digest {
@@ -933,7 +914,7 @@ fn app_published_target(
     let MemberReady = deployment_live(h, name, selected, false) else {
         return Ok(None)
     }
-    Ok(Some((take name, take selected, clone(projection.digest))))
+    Ok(Some((take child, take selected)))
 }
 
 type AppTarget = WithOffers(operator.AppPermissions, String) | WithoutOffers
@@ -995,22 +976,18 @@ fn app_target(
             head = clone(by)
         }
     } else {
-        let Some(by) = published_revision(h, revision.name, plan, head, member)? else {
+        let Some((child, selected)) = app_published_target(h, head, member)? else {
             return Ok(None)
         }
-        if by != head {
-            let old = deployment_get(h, h.t.deployment_revisions, by)? ?=> |_| DeploymentUnknown
-            let Some(state) = view old.installation else {
-                return Ok(None)
-            }
+        if child.revision != head {
+            let old = deployment_get(h, h.t.deployment_revisions, child.revision)?
+                ?=> |_| DeploymentUnknown
+            let state = clone(old.installation) ?=> |_| DeploymentStore(Missing("installation"))
             approved = clone(state.plan)
-            head = take by
+            head = clone(child.revision)
         }
-        let Some((child, selected, digest)) = app_published_target(h, plan, head, member)? else {
-            return Ok(None)
-        }
-        name = take child
-        published = Some((take selected, take digest))
+        name = clone(child.child.name)
+        published = Some((take selected, clone(child.offer_digest)))
     }
     if option.is_some(held_elsewhere(h, name)) {
         return Ok(None)
@@ -1285,25 +1262,40 @@ fn app_gap(
     }
     let mut published = false
     for offer in state.plan.publications {
-        if offer.member_key != scope.member {
-            continue
-        }
-        published = true
-        let hub = match view state.plan.attachment {
-            Some(binding) => clone(binding.target.group),
-            None => "\(revision.name)-\(offer.hub)",
-        }
-        if let Error(DeploymentMoved(_)) = serving_hub(h, hub) {
-            return Ok(AppPaused)
-        }
+        published = published || offer.member_key == scope.member
     }
     if !published {
         return Ok(AppWithdrawn)
     }
-    if !install_children_done(h, head, true)?
-        || option.is_none(state.plan.attachment) && !install_settled(h, revision)? {
-        return Ok(AppPaused)
+    if let Some(binding) = view state.plan.attachment {
+        if let Error(DeploymentMoved(_)) = serving_hub(h, binding.target.group) {
+            return Ok(AppPaused)
+        }
     }
+    match install_published_child(h, head, scope.member) {
+        Ok((child, selected, _)) => {
+            let ready = match deployment_live(h, child.child.name, selected, false) {
+                MemberReady | MemberPublicRouteReady => true,
+                MemberStarting | MemberCold => false,
+            }
+            return Ok(
+                if ready && option.is_none(cut_of(h, child.child.name)) {
+                    AppWithdrawn
+                } else {
+                    AppPaused
+                },
+            )
+        },
+        Error(DeploymentWait(_) | DeploymentMoved(_)) => return Ok(AppPaused),
+        Error(DeploymentUnknown) => {},
+        Error(DeploymentConflict(_)) => return Ok(AppWithdrawn),
+        Error(DeploymentInvalid(take text)) => return Error(DeploymentInvalid(take text)),
+        Error(DeploymentStore(take why)) => return Error(DeploymentStore(take why)),
+        Error(
+            DeploymentRegistration(class, take text),
+        ) => return Error(DeploymentRegistration(class, take text)),
+    }
+    // Between two releases the Place runs what no finished receipt names yet.
     let Some(child) = published_member(h, head, scope.member)? else {
         return Ok(AppWithdrawn)
     }

@@ -555,8 +555,25 @@ generation, birth)` on the owning manager to check the current binding.
 could not be verified. Only `Bound(origin, publication, activation,
 surface)` identifies a usable site. Check the activation and surface before
 use and resolve again after a restart or cutover.
-A publication belongs to the activation of the birth it was opened for. After an
-upgrade of the birth it admits nobody and `places.endpoint` answers `Unavailable`.
+A publication belongs to the activation of the birth it was opened for, and is
+judged under the App revision that admitted the release this activation runs. So an
+update of the App leaves the site of a created Place as it is: the site serves the
+release that runs, with that release's assets, until the Place is upgraded or
+retired or the site is withdrawn. A page or a renewal that needs the manager's
+decision waits while the manager changes versions. Access ends at once when the
+App's current revision no longer declares the class or publishes the member there,
+when the manager or the operator withdraws the site, and when the person's own
+access is withdrawn.
+
+A login belongs to a person and a site. It lasts through an update of the App and an
+upgrade of the Place as long as the release that runs offers the selected permission
+unchanged in every field, including its review text. If the permission changes, the
+login ends and the person signs in again. An open connection keeps
+its caller and rights. If the manager's next decision names others, the connection
+closes with 4401 and the client opens a new one.
+
+After an upgrade of the birth its publication admits nobody and `places.endpoint`
+answers `Unavailable`.
 Call `places.expose` again to reopen the site. If the manager also holds End, this
 ends the old publication, closes its connections and answers `Busy` until that end
 is complete, so repeat the call. Otherwise it answers `Busy` until a holder of End

@@ -1,5 +1,7 @@
 type FrontStage =
     ReservingFront
+    // The Hub is between two runs or in its cutover, and will answer again.
+    | AwaitingHub
     | ConsultingFront(runner.HubTicket)
     | WakingFront
     | ReadingAsset
@@ -32,6 +34,8 @@ type FrontStep =
     ReservedFront
     | ConsultedFront(launcher.Child, runner.HubTicket, Bytes)
     | WokeFront
+    // Another run of the Hub serves, or none will.
+    | HubServes
     // The host has no room to start the Place.
     | RefusedWake(String)
     | ReadAsset(Bytes)
@@ -211,6 +215,7 @@ fn front_ticket(h: Host, target: launcher.Child, ticket: runner.HubTicket) -> Op
             expected,
         ) if expected == ticket && launcher.same_child(flight.open.issuer, target) => Some(id),
         platform.ReservingFront
+            | platform.AwaitingHub
             | platform.ConsultingFront(..)
             | platform.WakingFront
             | platform.ReadingAsset
@@ -224,13 +229,61 @@ fn front_ticket(h: Host, target: launcher.Child, ticket: runner.HubTicket) -> Op
     }
 }
 
+/// The run of a Hub that takes calls now. A run in its cutover takes none.
+fn hub_answers(h: Host, root: String) -> Option[u64] {
+    if option.is_some(vol_read(h, root).cut) {
+        None
+    } else {
+        serving_ready(h, root)
+    }
+}
+
+/// Whether a Hub that takes no calls now is in its cutover, starting, or due for a restart.
+fn hub_returns(h: Host, root: String) -> bool {
+    let live = vol_read(h, root)
+    option.is_some(live.cut) || option.is_some(live.run) || option.is_some(live.retry_at)
+}
+
+/// Asks the Hub to decide. While the Hub is away an opening waits for it, and a session goes on
+/// under the decision it has until that one expires.
+fn ask_hub(
+    mut h: Host,
+    id: u64,
+    mut flight: FrontRelay,
+    now: Now,
+    mut out: List[launcher.Request],
+) -> Result[(), Refused] waits {
+    let root = clone(flight.open.issuer.group.name)
+    if option.is_none(hub_answers(h, root)) {
+        if !hub_returns(h, root) {
+            return Error(Denied("the Hub is not serving"))
+        }
+        if let Some((_, take frame)) = replace(mut flight.resume, None) {
+            return relay_input(mut h, mut flight, take frame, now, mut out)
+        }
+        flight.stage = AwaitingHub
+        map.insert(mut h.front_consults, id, ())
+        return Ok(())
+    }
+    let command = consult_front(mut h, mut flight, now)?
+    map.insert(mut h.front_consults, id, ())
+    list.push(mut out, take command)
+    Ok(())
+}
+
+/// Whether a reply of the Hub decides nothing because its run left or is leaving.
+fn hub_reply_void(h: Host, source: launcher.Child, reply: Bytes) -> bool {
+    let refused = list.is_empty(reply) || reply[0u64] != 0u8
+    front_run_left(h, source) || refused && option.is_none(hub_answers(h, source.group.name))
+}
+
 fn consult_front(
     mut h: Host,
     mut flight: FrontRelay,
     now: Now,
 ) -> Result[launcher.Request, Refused] waits {
     let _ = front_current_cached(mut h, flight.open, now.wall_ms)?
-    let (take issuer, admission, take original) = wire_challenge(flight.open)
+    let (_, admission, take original) = wire_challenge(flight.open)
     let mut challenge = take original
     if let Some((deadline, _)) = view flight.resume {
         challenge.deadline_ms = deadline
@@ -238,14 +291,13 @@ fn consult_front(
     let ByHub(slot) = view admission else {
         return Error(Denied("the surface has no Hub admission entry"))
     }
-    let Serving(gen) = issuer.role else {
-        return Error(Denied("the Hub is not a serving run"))
+    let hub = clone(flight.open.issuer.group)
+    let gen = hub_answers(h, hub.name) ?=> |_| Denied("the Hub is not serving")
+    let group = group_row(h, hub.name)? ?=> |_| Denied("the Hub is gone")
+    if group.incarnation != hub.incarnation {
+        return Error(Denied("the Hub that published this Place is gone"))
     }
-    let group = group_row(h, issuer.group.name)? ?=> |_| Denied("the Hub is gone")
-    if serving_ready(h, issuer.group.name) != Some(gen)
-        || group.incarnation != issuer.group.incarnation {
-        return Error(Denied("the Hub run that owned this opening is no longer the serving run"))
-    }
+    let issuer = child_of(hub.name, hub.incarnation, gen)
     let Some(binding) = view group.open_binding else {
         return Error(Denied("the Hub's Store has not reported its binding"))
     }
@@ -264,17 +316,12 @@ fn consult_front(
         if export.entry.name == slot && runner.front_consult_entry(export.entry) {
             let ticket = next_call_ticket(mut h)
                 ?=> |_| Denied("the host has no launcher session for calls")
-            // A wake is followed by a second consult for the same opening.
-            let credential = if challenge.generation == 0u64 {
-                clone(flight.credential)
-            } else {
-                replace(mut flight.credential, None)
-            }
             let payload = plan_bytes(runner.FrontConsult(
                 challenge: clone(challenge),
-                credential: take credential,
+                credential: clone(flight.credential),
             ))
             flight.stage = ConsultingFront(ticket)
+            flight.open.issuer = clone(issuer)
             map.insert(mut h.front_relay_tickets, ticket, challenge.peer.connection)
             return Ok(Command(
                 take issuer,
@@ -313,9 +360,7 @@ fn admit_front(
     mut out: List[launcher.Request],
 ) -> Result[(), Refused] waits {
     let Declared(rights) = flight.open.admission else {
-        let command = consult_front(mut h, mut flight, now)?
-        list.push(mut out, take command)
-        return Ok(())
+        return ask_hub(mut h, id, mut flight, now, mut out)
     }
     flight.credential = None
     let caller = if let Some(proof) = front_proof(flight.open) {
@@ -371,13 +416,15 @@ fn relay_decided(
             return Error(Denied("the decision for a running Place asked for a start"))
         }
         let selected = relay_selection(h, flight.open)?
+        // A wake is followed by a second consult for the same opening.
+        flight.credential = None
         flight
             .renew_at = int.saturating_add(
             now.wall_ms,
             int.saturating_sub(decision.expires_ms, now.wall_ms) / 2u64,
         )
         flight.stage = ClassifyingFront
-        list.push(mut out, ClassifyFront(id, decision.instance, take selected))
+        list.push(mut out, ClassifyFront(id, flight.open.owner.instance, take selected))
     }
     Ok(())
 }
@@ -406,9 +453,15 @@ fn relay_advance(
             admit_front(mut h, id, mut flight, now, mut out)?
         },
         (WakingFront, RefusedWake(why)) => return Error(Denied(why)),
+        (AwaitingHub | ConsultingFront(_), HubServes) => {
+            return ask_hub(mut h, id, mut flight, now, mut out)
+        },
         (ConsultingFront(expected), ConsultedFront(source, ticket, reply)) => {
             if ticket != expected {
                 return Error(Denied("the Hub's answer belongs to another call"))
+            }
+            if hub_reply_void(h, source, reply) {
+                return ask_hub(mut h, id, mut flight, now, mut out)
             }
             if list.len(reply) == 0u64 {
                 return Error(Denied("the Hub's answer is empty"))
@@ -511,14 +564,14 @@ fn relay_advance(
                     return relay_input(mut h, mut flight, take frame, now, mut out)
                 }
                 flight.resume = Some((deadline, take frame))
-                let ask = consult_front(mut h, mut flight, now)?
-                list.push(mut out, take ask)
+                return ask_hub(mut h, id, mut flight, now, mut out)
             } else {
                 relay_input(mut h, mut flight, take frame, now, mut out)?
             }
         },
         (
             platform.ReservingFront
+                | platform.AwaitingHub
                 | platform.ConsultingFront(..)
                 | platform.WakingFront
                 | platform.ReadingAsset
@@ -532,6 +585,7 @@ fn relay_advance(
             platform.ReservedFront
                 | platform.ConsultedFront(..)
                 | platform.WokeFront
+                | platform.HubServes
                 | platform.RefusedWake(..)
                 | platform.ReadAsset(..)
                 | platform.ClassifiedFront
@@ -554,6 +608,7 @@ fn cancel_front_wait(mut h: Host, flight: FrontRelay, mut out: List[launcher.Req
             list.push(mut out, Command(clone(flight.open.issuer), HostCallCancel(ticket)))
         },
         platform.ReservingFront
+            | platform.AwaitingHub
             | platform.WakingFront
             | platform.ReadingAsset
             | platform.WritingAsset
@@ -680,8 +735,8 @@ fn cancel_front_owners(
     order: launcher.Request,
     status: Bytes,
     mut out: List[launcher.Request],
-) {
-    let EndFront(group, publication, _, _) = view order else {
+) waits {
+    let EndFront(group, publication, _, instances) = view order else {
         return
     }
     let codec: std.codec.Codec[places.EndStatus] = std.codec.of()
@@ -690,6 +745,7 @@ fn cancel_front_owners(
     }
     let key = FrontRelayPublication(group: clone(group), publication)
     let mut ids: List[u64] = list.new()
+    let mut renewed: List[u64] = list.new()
     let Some(index) = map.get(h.front_publications, key) else {
         return
     }
@@ -699,6 +755,11 @@ fn cancel_front_owners(
         }
         if list.contains(owners, flight.open.owner) {
             list.push(mut ids, id)
+        } else if let Some(proof) = front_proof(flight.open) {
+            // Another run of the Hub renewed this session with the grant that ends now.
+            if list.contains(instances, proof.instance) {
+                list.push(mut renewed, id)
+            }
         }
     }
     for id in ids {
@@ -718,6 +779,10 @@ fn cancel_front_owners(
         map.insert(mut h.front_relays, id, take flight)
         front_opening_changed(mut h, id, was_opening, false)
         kept_awake_changed(mut h, take before, None, mut out)
+    }
+    let now = Now(wall_ms: h.observed_ms, mono_ns: h.observed_mono_ns)
+    for id in renewed {
+        relay_step(mut h, id, ExpiredFront, now, mut out)
     }
     front_due_compact(mut h)
 }
@@ -743,7 +808,7 @@ fn front_opening_retries(h: Host, flight: FrontRelay, step: FrontStep) -> bool {
         }
     }
     match view flight.stage {
-        WakingFront => true,
+        WakingFront | AwaitingHub => true,
         ReservingFront
             | ConsultingFront(
                 _,
@@ -941,6 +1006,35 @@ fn drive_front_wakes(mut h: Host, mut out: List[launcher.Request]) waits {
             }
         }
     }
+    let mut consults: List[(u64, bool)] = list.new()
+    for (id, _) in h.front_consults {
+        let Some(flight) = map.get(h.front_relays, id) else {
+            list.push(mut consults, (id, false))
+            continue
+        }
+        let issuer = view flight.open.issuer
+        let turn = match view flight.stage {
+            AwaitingHub => option.is_some(hub_answers(h, issuer.group.name))
+                || !hub_returns(h, issuer.group.name),
+            ConsultingFront(_) => front_run_left(h, issuer),
+            platform.ReservingFront
+                | platform.WakingFront
+                | platform.ReadingAsset
+                | platform.WritingAsset
+                | platform.ClassifyingFront
+                | platform.UpgradingFront
+                | platform.AttachingFront(..)
+                | platform.WaitingFront(..)
+                | platform.ServingFront
+                | platform.ClosingFront => {
+                list.push(mut consults, (id, false))
+                continue
+            },
+        }
+        if turn && front_expiry(flight.open) > h.observed_ms {
+            list.push(mut consults, (id, true))
+        }
+    }
     let mut browser_ids: List[u64] = list.new()
     for (id, _) in h.front_browsers {
         list.push(mut browser_ids, id)
@@ -968,6 +1062,13 @@ fn drive_front_wakes(mut h: Host, mut out: List[launcher.Request]) waits {
             ExpiredFront
         }
         relay_step(mut h, id, take step, now, mut out)
+    }
+    for (id, serves) in consults {
+        if serves && map.contains(h.front_relays, id) {
+            relay_step(mut h, id, HubServes, now, mut out)
+        } else {
+            let _ = map.remove(mut h.front_consults, id)
+        }
     }
 }
 
