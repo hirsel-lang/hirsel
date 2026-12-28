@@ -8,6 +8,7 @@ Core module `env` reads the environment variables a run was granted:
 ```
 pub type EnvError = Denied | NotUtf8
 pub fn get(e: Env, variable: String) -> Result[Option[View[String]], EnvError] in e noalloc
+pub fn get_bytes(e: Env, variable: String) -> Result[Option[View[Bytes]], EnvError] in e noalloc
 pub fn len(e: Env) -> u64 noalloc
 pub fn name(e: Env, i: u64) -> Option[View[String]] in e noalloc
 pub fn narrow(e: Env, names: String) -> Result[Env, RuleError]
@@ -42,18 +43,24 @@ like `Args` ([program entry](../../../docs/spec/programs.md#prog-3-entry)).
 **Operations.** `get` returns `Ok(Some(v))` for a covered variable that is set,
 `Ok(None)` for a covered variable that is not set, and `Error(Denied)` for a name no
 pattern covers or that is not a valid name. `Error(NotUtf8)` means the value is not
-UTF-8. `len` and `name` list the snapshot's names, sorted bytewise, so the order does not
+UTF-8. `get_bytes` has the same name checks and authority, and returns the borrowed value
+bytes without requiring UTF-8. It returns `Ok(None)` for an unset variable the grant covers
+and `Ok(Some(v))` with an empty view for an empty value. On Unix the bytes come directly
+from the environment. The standalone Windows runtime returns the bytes produced by
+`GetEnvironmentVariableA` in the active ANSI code page, without converting them to UTF-8.
+A supplied snapshot retains the bytes its provider gave it.
+`len` and `name` list the snapshot's names, sorted bytewise, so the order does not
 depend on the host. `name` returns `None` past `len`. `narrow` keeps the part of `e` that
 `names` also covers ([capability attenuation](../../../docs/spec/capabilities.md#cap-7-attenuation)). An exact name intersected with a prefix that covers it gives
 the exact name. Two prefixes give the longer one when one extends the other. Any other
 pair gives nothing, and an empty result is a valid `Env` that covers no name. A malformed
 pattern list gives `Invalid` and changes nothing.
 
-**Charging.** `get`, `len` and `name` admit nothing, and their views are anchored in `e`.
+**Charging.** `get`, `get_bytes`, `len` and `name` admit nothing, and their views are anchored in `e`.
 `narrow` admits its pattern storage, which stays charged to its payer until the run ends
 (`Capacity`), as `net.narrow` does.
 
-**Replay.** `get`, `len` and `name` pass no replay point of their own. The snapshot
+**Replay.** `get`, `get_bytes`, `len` and `name` pass no replay point of their own. The snapshot
 enters the run with the entry's arguments
 ([the replay point](../../../docs/spec/capabilities.md#cap-8-the-replay-point)). When recording is
 on, the recording keeps each Env grant's patterns and its snapshot, names and values,

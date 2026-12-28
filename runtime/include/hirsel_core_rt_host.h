@@ -443,8 +443,11 @@ HirselCoreHostOutcome hirsel_core_host_recv_ready(HirselCoreContext *, uint64_t,
    6 TimedOut, 7 Aborted, 8 Other(errno), 9 the policy (code 1 Invalid, code 2
    Capacity with value requested and written available). */
 HirselCoreHostOutcome hirsel_core_stdin_read_secret(HirselCoreContext *, uint64_t, const HirselCoreBuffer *, uint8_t, uint64_t, uint64_t, uint64_t);
-/* Env get and name return a borrowed carrier address in Outcome.value (zero for None). */
+/* Env get and name return a borrowed carrier address in Outcome.value (zero for None).
+   env_get rejects a non-UTF-8 value with error tag 2. env_get_bytes returns the
+   same borrowed bytes without that check. */
 HirselCoreHostOutcome hirsel_core_env_get(HirselCoreContext *, uint64_t, const HirselCoreBuffer *, uint64_t);
+HirselCoreHostOutcome hirsel_core_env_get_bytes(HirselCoreContext *, uint64_t, const HirselCoreBuffer *, uint64_t);
 HirselCoreHostOutcome hirsel_core_env_len(HirselCoreContext *, uint64_t, uint64_t);
 HirselCoreHostOutcome hirsel_core_env_name(HirselCoreContext *, uint64_t, uint64_t, uint64_t);
 /* provide cells (core.md, Provide). Constructors admit one cell from the

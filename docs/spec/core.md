@@ -1051,8 +1051,11 @@ Outcome: success.
   snapshot of the environment that the launcher takes before `main`. The snapshot holds
   the covered variables whose names are UTF-8, lives outside every limit and never
   changes. `env.get` gives `Denied` for a name no pattern covers, `None` for a covered
-  name that is not set, and `NotUtf8` for a value that is not UTF-8. `env.len` and
-  `env.name` list the covered names bytewise, and `env.narrow` intersects patterns
+  name that is not set, and `NotUtf8` for a value that is not UTF-8. `env.get_bytes`
+  applies the same name and grant checks and borrows the value bytes without checking
+  UTF-8. On Windows the standalone runtime returns the bytes of `GetEnvironmentVariableA`
+  in the active ANSI code page. `env.len` and `env.name` list the covered names bytewise,
+  and `env.narrow` intersects patterns
   ([CAP-7](capabilities.md#cap-7-attenuation), [env](../../core/std/api/env.md)). They
   are not provider operations: the snapshot enters with the entry's grants
   ([CAP-8](capabilities.md#cap-8-the-replay-point)).

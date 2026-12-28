@@ -372,20 +372,36 @@ static byte root(HirselCoreContext *ctx, const HirselCoreProcessConfig *cfg, Hir
     assert(get.value && !get.error.tag);
     HirselCoreBuffer *value = (void *)get.value;
     assert(value->len == 7 && !memcmp(value->data,"allowed",7) && !value->capacity);
+    assert(hirsel_core_env_get_bytes(ctx,g[0],&key,0).value == get.value);
     assert(hirsel_core_env_get(ctx,g[1],&key,0).error.tag);
+    assert(hirsel_core_env_get_bytes(ctx,g[1],&key,0).error.tag);
     key = BUFFER("DEMO_PRIVATE");
     assert(io_err(hirsel_core_env_get(ctx,g[0],&key,0).error, 1, 0));
+    assert(io_err(hirsel_core_env_get_bytes(ctx,g[0],&key,0).error, 1, 0));
     HirselCoreBuffer unset[] = {BUFFER("ABSENT"),BUFFER("D"),BUFFER("DEM"),BUFFER("DEMOS"),BUFFER("OMED")};
     for (unsigned i=0;i<sizeof unset/sizeof *unset;i++) {
         get = hirsel_core_env_get(ctx,g[0],&unset[i],0);
         assert(!get.error.tag && !get.value);
+        get = hirsel_core_env_get_bytes(ctx,g[0],&unset[i],0);
+        assert(!get.error.tag && !get.value);
     }
     HirselCoreBuffer uncovered[] = {BUFFER(""),BUFFER("DE"),BUFFER("DEMOSS"),BUFFER("DEMO,D"),BUFFER("DEMO=")};
-    for (unsigned i=0;i<sizeof uncovered/sizeof *uncovered;i++)
+    for (unsigned i=0;i<sizeof uncovered/sizeof *uncovered;i++) {
         assert(io_err(hirsel_core_env_get(ctx,g[0],&uncovered[i],0).error, 1, 0));
-    assert(hirsel_core_env_len(ctx,g[0],0).value == 1);
+        assert(io_err(hirsel_core_env_get_bytes(ctx,g[0],&uncovered[i],0).error, 1, 0));
+    }
+    assert(hirsel_core_env_len(ctx,g[0],0).value == 2);
     value = (void *)hirsel_core_env_name(ctx,g[0],0,0).value;
     assert(value && value->len == 4 && !memcmp(value->data,"DEMO",4));
+    HirselCoreBuffer raw_key = BUFFER("RAW_DEMO");
+    get = hirsel_core_env_get(ctx,g[0],&raw_key,0);
+    assert(get.error.tag == 2 && !get.value);
+    get = hirsel_core_env_get_bytes(ctx,g[0],&raw_key,0);
+    assert(!get.error.tag && get.value);
+    value = (void *)get.value;
+    assert(value->len == 1 && value->data[0] == 0xff && !value->capacity);
+    value = (void *)hirsel_core_env_name(ctx,g[0],1,0).value;
+    assert(value && value->len == 8 && !memcmp(value->data,"RAW_DEMO",8));
     byte bytes[128] = {0};
     HirselCoreBuffer buffer = {bytes,0,sizeof bytes};
     assert(hirsel_core_secret_wrap(ctx,g[0],g[1],&buffer,0).error.tag && !buffer.len);
@@ -690,7 +706,7 @@ int main(void) {
     HirselCoreOsConfig config = {.root_limit=1048576,.directories=dirs,.directories_len=2,
         .grant_mask=0x82ce,.parameters=grants,.parameters_len=12,.net_rules=&rule,.net_rules_len=1,
         .secret_grants=secret,.secret_grants_len=3,
-        .env_patterns=VIEW("OMED,DEMOS,DEMO,D,DEM,ABSENT"),.compiler_ops=&__hirsel_publication_grant_v1.grant};
+        .env_patterns=VIEW("OMED,DEMOS,DEMO,D,DEM,ABSENT,RAW_DEMO"),.compiler_ops=&__hirsel_publication_grant_v1.grant};
     assert(!mkdir("scope",0700) && !symlink("../outside","scope/alias"));
     byte auth[20];
     memset(auth,0x0b,sizeof auth);
@@ -698,7 +714,7 @@ int main(void) {
     assert(source >= 0 && write(source,auth,sizeof auth) == sizeof auth && !close(source));
     int fd = open("outside",O_CREAT|O_EXCL|O_WRONLY,0600);
     assert(fd >= 0 && write(fd,"saved",5) == 5 && !close(fd));
-    assert(!setenv("DEMO","allowed",1) && !setenv("DEMO_PRIVATE","hidden",1) && !unsetenv("ABSENT"));
+    assert(!setenv("DEMO","allowed",1) && !setenv("DEMO_PRIVATE","hidden",1) && !setenv("RAW_DEMO","\xff",1) && !unsetenv("ABSENT"));
 #define REFUSED() assert(hirsel_core_os_run(&config,NULL,root) == 103 && !runs)
     REFUSED();
     fd = open("demo.key",O_CREAT|O_EXCL|O_RDWR,0600);
@@ -717,9 +733,10 @@ int main(void) {
     config.compiler_ops = NULL;
     REFUSED();
     config.compiler_ops = &__hirsel_publication_grant_v1.grant;
+    HirselCoreView patterns = config.env_patterns;
     config.env_patterns = (HirselCoreView)VIEW("LD_PRELOAD");
     REFUSED();
-    config.env_patterns = (HirselCoreView)VIEW("OMED,DEMOS,DEMO,D,DEM,ABSENT");
+    config.env_patterns = patterns;
     // Secrets come first in the row order, and the roots that hold them last.
     fd = open("scope/in.key",O_CREAT|O_EXCL|O_WRONLY,0600);
     assert(fd >= 0 && write(fd,sample,32) == 32 && !close(fd) && !symlink("scope","link"));

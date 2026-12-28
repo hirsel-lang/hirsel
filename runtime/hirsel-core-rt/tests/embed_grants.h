@@ -116,6 +116,7 @@ static byte grant_entry(HirselCoreContext *ctx, const HirselCoreProcessConfig *c
         }
         Buffer key = TEXT("AMBIENT");
         assert(hirsel_core_env_get(ctx,g[4],&key,0).error.tag == 1);
+        assert(hirsel_core_env_get_bytes(ctx,g[4],&key,0).error.tag == 1);
         key = TEXT("SELECTED");
         Outcome get = hirsel_core_env_get(ctx,g[4],&key,0);
         if (restart) {
@@ -125,6 +126,9 @@ static byte grant_entry(HirselCoreContext *ctx, const HirselCoreProcessConfig *c
             assert(!get.error.tag && value && value->len == 8 && !memcmp(value->data,"original",8));
             key = TEXT("BINARY");
             assert(hirsel_core_env_get(ctx,g[4],&key,0).error.tag == 2);
+            get = hirsel_core_env_get_bytes(ctx,g[4],&key,0);
+            const Buffer *raw = (const Buffer *)get.value;
+            assert(!get.error.tag && raw && raw->len == 1 && raw->data[0] == 0xff && !raw->capacity);
         }
         byte mac[][32] = {
             {0x86,0x28,0x7a,0x11,0x73,0x45,0x6b,0xd7,0x3d,0xd5,0xc1,0x6b,0x3b,0x65,0xbd,0x67,

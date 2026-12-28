@@ -384,7 +384,7 @@ none ([stdin](../core/std/api/stdin.md#size)).
 its buffer and its deadline. Its delivery holds the bytes in their original fragment
 sizes, or `Aborted`, `TimedOut` or the host error. An Env grant is recorded in the grant
 snapshot with its patterns and the launcher's snapshot of the covered names and values.
-`env.get`, `env.len` and `env.name` read that snapshot and add no frames. A replay
+`env.get`, `env.get_bytes`, `env.len` and `env.name` read that snapshot and add no frames. A replay
 supplies both from the recording and reads neither the host's standard input nor its
 environment. A `stdin.read_secret` is one `STDIN_SECRET` operation: its issue holds
 `until` and the policy text, and its delivery holds `NotTerminal`, `Busy`, `Empty`,

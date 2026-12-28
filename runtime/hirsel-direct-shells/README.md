@@ -712,6 +712,7 @@ pointers. TLS keys are borrowed Secret designations.
 | Op | Mode | Operation | Operand words in order | Outcome.value | Outcome.written |
 |---|---|---|---|---|---|
 | 185 | 0 | env.get, with the Env handle | the name's descriptor, not an array | the value's descriptor, or 0 when unset | 0 |
+| 185 | 4 | env.get_bytes, with the Env handle | the name's descriptor, not an array | the value's descriptor, or 0 when unset | 0 |
 | 220 | 0 | connect | socket, name*, trust, roots*, alpn*, until, clock, deadline, profile, receipt-out, peer-out[4] | TLS socket | selection |
 | 220 | 1 | connect_presenting | same 14 words, chain*, key | TLS socket | selection |
 | 220 | 2 | connect_over | read half, name*, trust, roots*, alpn*, until, clock, deadline, 0, receipt-out, peer-out[4], write half | TLS socket | selection |
