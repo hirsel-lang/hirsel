@@ -817,7 +817,9 @@ parent's class and `cred.fetch` against the fetched key (TLS-7), each below.
     `DirSecretOverlap`, naming the Dir and the source file. Native and embedded
     startup both run this check. The check compares the root's file identity
     (device and inode) with the identities of the file and of each directory above it,
-    so a symlink or another spelling of the path does not escape it.
+    so a symlink or another spelling of the path does not escape it. A file given by
+    descriptor that has no links left, such as a deleted file or a memfd, passes the check,
+    because no Dir can reach it. Any other file whose path cannot be resolved is refused.
   - On Linux, a Dir grant whose root is on a proc filesystem, or is `/`, refuses startup
     with `DirSecretOverlap` when any source is an `env:` source, naming the Dir and the
     source. A proc filesystem shows the environment as a file. Native and embedded startup
@@ -1715,9 +1717,11 @@ beyond the call's own:
    - `<salt>` is padded standard base64 that decodes to at least one byte.
    - `<count>` is 1 to 10 decimal digits with no leading zero.
 4. Both calls take inclusive iteration bounds. `secret.scram_defaults()` supplies a
-   floor of 4,096 (RFC 7677 §3) and a ceiling of 1,000,000. A floor below 4,096,
-   a ceiling below the floor or a count outside the range gives `Iterations` before
-   any password work. The ceiling always limits the CPU work a peer can request.
+   floor of 4,096 (RFC 7677 §3) and a ceiling of 1,000,000. A caller may set any floor
+   of 1 or more, for a server such as PostgreSQL configured below 4,096. A low floor lets
+   a server, or anyone holding its password store, guess the password more cheaply. A
+   floor of 0, a ceiling below the floor or a count outside the range gives `Iterations`
+   before any password work. The ceiling always limits the CPU work a peer can request.
 5. The GS2 header is `p=` with a `cb-name` other than `tls-server-end-point`, or `w`'s
    stream has no binding value (TLS-1; an accepted stream never has one, TLS-9): `Binding`. `tls-unique` is undefined for TLS 1.3,
    and PostgreSQL offers only `tls-server-end-point`.
@@ -1812,7 +1816,7 @@ TLS-5 `Secret` grant and a public ID.
 ```sh
 hirsel run app --grant 'Cred:aws=imds mac'
 hirsel run app --grant 'Cred:aws=imds:127.0.0.1:8123 mac'
-hirsel run app --grant 'Cred:aws=sts:arn:aws:iam::123456789012:role/app file:/var/run/secrets/token mac'
+hirsel run app --grant 'Cred:aws=sts:arn:aws:iam::123456789012:role/app file+link:/var/run/secrets/token mac'
 ```
 
 `Cred:<parameter>` names the `main` parameter. The text after `=` is the source, then the
@@ -1828,7 +1832,8 @@ and every redactor charge comes from the class. The sources are:
   the address explicitly.
 - `sts:<role-arn> [at:<name>:<port>] [roots:<pem-path>] file:<token-path>` uses
   `AssumeRoleWithWebIdentity`. `at:` and `roots:` override the STS endpoint and
-  trust. The token path comes last and may contain spaces.
+  trust. The token path comes last and may contain spaces. A projected Kubernetes token
+  is a symbolic link, so it needs `file+link:<token-path>`.
 - `synthetic-v1` starts a deterministic issuer for `cred.acquire`, `cred.renew` and
   `cred.use_access`. It is for tests, contacts nothing and takes no policy, since its
   contracts fix the rights of each secret. A test package grants it with `policy: ""`.

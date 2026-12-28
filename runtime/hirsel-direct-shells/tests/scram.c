@@ -19,7 +19,16 @@ extern Catch hirsel_core_step_catch(Word);
 #define SERVER "r=" LONG_NONCE ",s=W22ZaJ0SNY7soEsUEjb6gQ==,i="
 #define PROOF "c=biws,r=" LONG_NONCE ",p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
 #define FINAL "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="
+// The same exchange with other counts, from Python: s = hashlib.pbkdf2_hmac("sha256", b"pencil",
+// salt, count), then the proof and the server signature by RFC 5802 section 3 with hmac.digest.
+#define PROOF_1000 "c=biws,r=" LONG_NONCE ",p=28arKBDLSB5HezE3mXcmD36MnUG8HPTRuHiG66i6T/o="
+#define FINAL_1000 "v=k5zfSu6nzpe5x8uhcEjGnD9dKPcdU0P+NoOrpF9XBvk="
+#define PROOF_1 "c=biws,r=" LONG_NONCE ",p=0HpZtX/KXXa0ywYK4tj43Y2SHpuAk6sib0z2ZmNk22Y="
+#define FINAL_1 "v=XjTu3KBABgY/OKnhaQwxJb9Vbt2Fj1v+lPuMzeAcqSk="
 static const char wire[] = "<[" PROOF "]>";
+static const char *const wires[] = {
+    wire, wire, wire, "<[" PROOF_1000 "]>", "<[" PROOF_1 "]>", wire,
+};
 static Buffer text(char *s) { return (Buffer){s, strlen(s), 0}; }
 
 static Word ok(Outcome r) {
@@ -43,7 +52,7 @@ static uint8_t server(Word ctx, Word *result, Word *arg) {
         reply(ctx, port, next(ctx, port, 0), 9, 77, 0);
         reply(ctx, port, next(ctx, port, 6), 11, 0, 0);
         if (!stream) {
-            for (int round = 0; round < 4; ++round) {
+            for (int round = 0; round < 6; ++round) {
                 Word offset = 0;
                 while (offset < sizeof wire - 1) {
                     Word call = next(ctx, port, 5);
@@ -52,8 +61,8 @@ static uint8_t server(Word ctx, Word *result, Word *arg) {
                     assert(!ok(hirsel_core_call_payload(ctx, call, 1, &prefix, 0)));
                     assert(!ok(hirsel_core_call_payload(ctx, call, 2, &tail, 0)));
                     assert(!tail.len && prefix.len == sizeof wire - 1 - offset);
-                    assert(!memcmp(bytes, wire + offset, prefix.len));
-                    if (round == 3) {
+                    assert(!memcmp(bytes, wires[round] + offset, prefix.len));
+                    if (round == 5) {
                         reply(ctx, port, call, 1, 9, 42);
                         break;
                     }
@@ -110,10 +119,14 @@ static void cut(Word ctx, Word *args) {
     args[3] = saved;
 }
 
-static Outcome length(Word ctx, Word key, char *client, char *server_first) {
+static Outcome within(Word ctx, Word key, char *client, char *server_first, Word floor, Word ceiling) {
     Buffer a = text(client), b = text(server_first);
-    Word args[] = {key, (Word)&a, (Word)&b, 4096, 1000000};
+    Word args[] = {key, (Word)&a, (Word)&b, floor, ceiling};
     return hirsel_core_host_io(ctx, 238, 0, args, 1, 0);
+}
+
+static Outcome length(Word ctx, Word key, char *client, char *server_first) {
+    return within(ctx, key, client, server_first, 4096, 1000000);
 }
 
 static void check_inputs(Word ctx, Word *args, Word bad) {
@@ -132,9 +145,13 @@ static void check_inputs(Word ctx, Word *args, Word bad) {
     assert(length(ctx, key, "p=tls-unique,," FIRST, SERVER "1000001").error == 3);
     assert(length(ctx, key, "p=tls-server-end-point,," FIRST, SERVER "4096").error == 4);
     assert(ok(length(ctx, key, "y,,n=,r=" NONCE, SERVER "1000000,x=one")) == strlen(PROOF));
-    Buffer first = text("n,," FIRST), more = text(SERVER "1000001");
-    Word sized[] = {key, (Word)&first, (Word)&more, 4096, 1000001};
-    assert(ok(hirsel_core_host_io(ctx, 238, 0, sized, 1, 0)) == strlen(PROOF));
+    assert(ok(within(ctx, key, "n,," FIRST, SERVER "1000001", 4096, 1000001)) == strlen(PROOF));
+    assert(length(ctx, key, "n,," FIRST, SERVER "1000").error == 3);
+    assert(within(ctx, key, "n,," FIRST, SERVER "999", 1000, 1000).error == 3);
+    assert(within(ctx, key, "n,," FIRST, SERVER "0", 1, 1000).error == 3);
+    for (Word floor = 0; floor < 3; floor += 2)
+        assert(within(ctx, key, "n,," FIRST, SERVER "1", floor, 1).error == 3);
+    assert(within(ctx, key, "n,," FIRST, SERVER "0", 0, 1).error == 3);
     args[6] = 4097;
     assert(start(ctx, args).error == 3);
     args[6] = 4096;
@@ -173,6 +190,21 @@ static void exchanges(Word ctx, Word *args, Word prepared) {
         assert(hirsel_core_host_io(ctx, 238, handle, verify, 2, 0).error == 1);
         assert(hirsel_core_host_io(ctx, 238, handle, NULL, 3, 0).error == 1);
     }
+    struct { char *server, *final; Word floor; } low[] = {
+        {SERVER "1000", FINAL_1000, 1000}, {SERVER "1", FINAL_1, 1},
+    };
+    Word saved = args[3];
+    for (int i = 0; i < 2; ++i) {
+        Buffer first = text(low[i].server), final = text(low[i].final);
+        Word verify[] = {(Word)&final};
+        args[3] = (Word)&first;
+        assert(start(ctx, args).error == 3);
+        args[6] = low[i].floor;
+        Word handle = ok(start(ctx, args));
+        assert(ok(hirsel_core_host_io(ctx, 238, handle, verify, 2, 0)) == 1);
+        args[6] = 4096;
+    }
+    args[3] = saved;
     Outcome failed = start(ctx, args);
     assert(!failed.status && failed.error == (5 | ((Word)42 << 32)) && failed.written == 9);
 }
