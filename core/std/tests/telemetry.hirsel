@@ -102,6 +102,163 @@ fn bytes_at(out: Inline[u8, 240], at: u64, want: Bytes) -> bool {
     true
 }
 
+fn ascii_text(n: u64) -> String {
+    let mut out = string.new()
+    for _ in 0u64 .. n {
+        string.push(mut out, "a")
+    }
+    out
+}
+
+fn short_prefix_matches(short: Inline[u8, 64], full: Inline[u8, 240], used: u64) -> bool {
+    let end = if used < SHORT_BYTES {
+        used
+    } else {
+        SHORT_BYTES
+    }
+    for i in 0 .. end {
+        if short[i] != full[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn short_pack_matches_reference(
+    level: Level,
+    at: Option[Context],
+    labels: Labels,
+    fields: View[List[Field]],
+) -> bool {
+    let mut short: Inline[u8, 64] = [0; 64]
+    let (short_used, kept, complete) = pack_into(mut short, level, at, labels, fields)
+    let mut full: Inline[u8, 240] = [0; 240]
+    let full_used = pack(mut full, level, at, labels, fields)
+    complete
+        && kept == list.len(fields)
+        && short_used == full_used
+        && short_prefix_matches(short, full, full_used)
+}
+
+fn short_pack_falls_back(
+    level: Level,
+    at: Option[Context],
+    labels: Labels,
+    fields: View[List[Field]],
+) -> bool {
+    let mut short: Inline[u8, 64] = [0; 64]
+    let (_, _, complete) = pack_into(mut short, level, at, labels, fields)
+    let mut full: Inline[u8, 240] = [0; 240]
+    let full_used = pack(mut full, level, at, labels, fields)
+    !complete && full_used > SHORT_BYTES
+}
+
+// Every scalar field and a short Text takes the direct 64-byte path. The full record is the
+// byte-layout reference, including its zero suffix.
+@test
+fn short_pack_matches_reference_for_all_field_kinds() {
+    let mut fields: List[Field] = [Bool(true)]
+    assert(short_pack_matches_reference(Info, None, empty_labels(), view fields))
+    fields[0] = Int(-9)
+    assert(short_pack_matches_reference(Info, None, empty_labels(), view fields))
+    fields[0] = Uint(9)
+    assert(short_pack_matches_reference(Info, None, empty_labels(), view fields))
+    fields[0] = Float(1.5)
+    assert(short_pack_matches_reference(Info, None, empty_labels(), view fields))
+    fields[0] = Label(named(7))
+    assert(short_pack_matches_reference(Info, None, empty_labels(), view fields))
+    fields[0] = Text(disclose(view "short text"))
+    assert(short_pack_matches_reference(Info, None, empty_labels(), view fields))
+}
+
+// 33 bytes of ASCII make a 64-byte record exactly. Adding one byte makes the short attempt
+// incomplete, so the caller must repack into the 240-byte record.
+@test
+fn short_pack_boundary_is_64_then_65() {
+    let exact = disclose(view ascii_text(33))
+    let mut fields: List[Field] = [Text(exact)]
+    let mut short: Inline[u8, 64] = [0; 64]
+    let (used64, kept64, complete64) = pack_into(mut short, Info, None, empty_labels(), view fields)
+    let mut full: Inline[u8, 240] = [0; 240]
+    assert(used64 == 64 && kept64 == 1 && complete64)
+    assert(pack(mut full, Info, None, empty_labels(), view fields) == 64)
+    assert(short_prefix_matches(short, full, 64))
+
+    fields[0] = Text(disclose(view ascii_text(34)))
+    let mut short65: Inline[u8, 64] = [0; 64]
+    let (
+        used_short,
+        kept_short,
+        complete_short,
+    ) = pack_into(mut short65, Info, None, empty_labels(), view fields)
+    let mut full65: Inline[u8, 240] = [0; 240]
+    let used_full = pack(mut full65, Info, None, empty_labels(), view fields)
+    assert(used_short == 64 && kept_short == 1 && !complete_short)
+    assert(used_full == 65 && full65[29] == 5 && full65[30] == 34)
+    assert(!short_prefix_matches(short65, full65, used_full))
+    assert(short_pack_falls_back(Info, None, empty_labels(), view fields))
+}
+
+// Labels consume 8 bytes each. A Bool still fits with four labels, while a Label crosses the
+// 64-byte boundary and takes the wide path.
+@test
+fn short_pack_boundary_accounts_for_zero_one_three_and_four_labels() {
+    let one = added(empty_labels(), named(1), named(11))
+    let three = added(
+        added(added(empty_labels(), named(1), named(11)), named(2), named(12)),
+        named(3),
+        named(13),
+    )
+    let four = added(three, named(4), named(14))
+    let mut fields: List[Field] = [Bool(true)]
+    assert(short_pack_matches_reference(Info, None, empty_labels(), view fields))
+    assert(short_pack_matches_reference(Info, None, one, view fields))
+    assert(short_pack_matches_reference(Info, None, three, view fields))
+    assert(short_pack_matches_reference(Info, None, four, view fields))
+    fields[0] = Label(named(9))
+    assert(short_pack_falls_back(Info, None, four, view fields))
+}
+
+// A multi-byte character is cut before its second byte in the short attempt. The wide record
+// remains the reference, so no truncated UTF-8 is emitted.
+@test
+fn long_and_utf8_text_take_the_wide_path() {
+    let mut text = ascii_text(32)
+    string.push(mut text, "é")
+    let mut fields: List[Field] = [Text(disclose(view text))]
+    assert(short_pack_falls_back(Info, None, empty_labels(), view fields))
+    fields[0] = Text(disclose(view ascii_text(100)))
+    assert(short_pack_falls_back(Info, None, empty_labels(), view fields))
+}
+
+@test
+fn short_pack_preserves_saturated_label_drops() {
+    let mut labels = empty_labels()
+    labels.dropped = 255
+    let mut fields: List[Field] = [Uint(7)]
+    let mut short: Inline[u8, 64] = [0; 64]
+    let (used, kept, complete) = pack_into(mut short, Warn, None, labels, view fields)
+    let mut full: Inline[u8, 240] = [0; 240]
+    let reference = pack(mut full, Warn, None, labels, view fields)
+    assert(used == 38 && reference == 38 && kept == 1 && complete)
+    assert(short[2] == 255 && full[2] == 255)
+    assert(short_prefix_matches(short, full, used))
+}
+
+@test
+fn name_pack_uses_the_64_byte_boundary() {
+    let short_name = ascii_text(57)
+    let mut short: Inline[u8, 64] = [0; 64]
+    let mut full: Inline[u8, 240] = [0; 240]
+    assert(pack_name(mut short, 5, short_name) == 64)
+    assert(pack_name(mut full, 5, short_name) == 64)
+    assert(short_prefix_matches(short, full, 64))
+
+    let long_name = ascii_text(58)
+    let mut wide: Inline[u8, 240] = [0; 240]
+    assert(pack_name(mut wide, 5, long_name) == 65)
+}
+
 // api/telemetry.md, "Event record". Warn is 2; four fields kept, none dropped; the context
 // is the W3C example. Then Bool(true) is 00 01; Int(-2) is 01 and fe ff .. ff; Label(7) is
 // 04 07 00 00 00; Text("hé") is 05 03 68 c3 a9. 29 + 2 + 9 + 5 + 5 = 50 bytes.

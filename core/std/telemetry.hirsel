@@ -74,9 +74,6 @@ pub opaque type Names {
     cells: u32
 }
 
-/// The bytes of one event record: 240, or 64 when the packed event fits.
-const EVENT_BYTES: u64 = 240
-
 const SHORT_BYTES: u64 = 64
 
 /// Four bounded scope labels are carried as key/value Name ids.
@@ -161,7 +158,7 @@ pub fn failed(n: telemetry.Name) -> telemetry.Name noalloc {
 
 /// A scope writing to t's sink with context at. Alloc: nothing.
 pub fn scope(t: Telemetry, at: Option[Context]) -> Scope noalloc {
-    Scope(t, at, labels: empty_labels())
+    Scope(t, at, labels: Labels(keys: [0; 4], values: [0; 4], count: 0, dropped: 0))
 }
 
 fn empty_labels() -> Labels noalloc {
@@ -183,16 +180,39 @@ pub fn current(s: Scope) -> Option[Context] noalloc {
 /// past four labels is dropped deterministically and contributes to the record's
 /// saturating dropped count. Alloc: nothing.
 pub fn with_label(s: Scope, key: telemetry.Name, value: telemetry.Name) -> Scope noalloc {
+    if s.labels.count == 0 {
+        let key_id = key.id & 0x7fffffff
+        let value_id = value.id & 0x7fffffff
+        return Scope(
+            t: s.t,
+            at: s.at,
+            labels: Labels(
+                keys: [key_id, 0, 0, 0],
+                values: [value_id, 0, 0, 0],
+                count: 1,
+                dropped: s.labels.dropped,
+            ),
+        )
+    }
     Scope(t: s.t, at: s.at, labels: added(s.labels, key, value))
 }
 
 fn added(labels: Labels, key: telemetry.Name, value: telemetry.Name) -> Labels noalloc {
-    let mut next = labels
     let n: u64 = int.widen(labels.count)
     let id = key.id & 0x7fffffff
+    let value_id = value.id & 0x7fffffff
+    if n == 0 {
+        return Labels(
+            keys: [id, 0, 0, 0],
+            values: [value_id, 0, 0, 0],
+            count: 1,
+            dropped: labels.dropped,
+        )
+    }
+    let mut next = labels
     for i in 0 .. n {
         if labels.keys[i] == id {
-            next.values[i] = value.id & 0x7fffffff
+            next.values[i] = value_id
             return next
         }
     }
@@ -200,7 +220,7 @@ fn added(labels: Labels, key: telemetry.Name, value: telemetry.Name) -> Labels n
         next.dropped = int.saturating_add(next.dropped, 1)
     } else {
         next.keys[n] = id
-        next.values[n] = value.id & 0x7fffffff
+        next.values[n] = value_id
         next.count += 1
     }
     next
@@ -290,9 +310,14 @@ pub fn publish_names(s: Scope, r: Names) noalloc {
     let record = telemetry.Name(id: NAMES_RECORD)
     for i in 0 .. list.len(r.texts) {
         let id: u32 = int.narrow(i)
-        let mut out: Inline[u8, 240] = [0; 240]
-        let used = pack_name(mut out, id, r.texts[i])
-        send_record(s.t, record, out, used)
+        let raw = string.as_bytes(r.texts[i])
+        if list.len(raw) <= 57 {
+            let mut short: Inline[u8, 64] = [0; 64]
+            let _ = pack_name(mut short, id, r.texts[i])
+            telemetry.emit(s.t, record, short)
+        } else {
+            publish_name_full(s, record, id, r.texts[i])
+        }
     }
     for block in r.blocks {
         let mut out: Inline[u8, 64] = [0; 64]
@@ -305,7 +330,13 @@ pub fn publish_names(s: Scope, r: Names) noalloc {
     }
 }
 
-fn pack_name(mut out: Inline[u8, 240], id: u32, text: String) -> u64 noalloc {
+fn publish_name_full(s: Scope, record: telemetry.Name, id: u32, text: String) noalloc {
+    let mut full: Inline[u8, 240] = [0; 240]
+    let _ = pack_name(mut full, id, text)
+    telemetry.emit(s.t, record, full)
+}
+
+fn pack_name[A: byte_array](mut out: A, id: u32, text: String) -> u64 noalloc {
     let raw = string.as_bytes(text)
     out[0] = NAMES_MARKER
     out[1] = NAMES_VERSION
@@ -326,8 +357,8 @@ pub fn count[D: key](s: Scope, c: telemetry.Counter[D], dim: D, n: u64) noalloc 
 
 /// Writes field f at out[at ..] when it fits whole, or cut for a Text, and returns the
 /// bytes written and whether later fields may follow. (0, false) means f did not fit.
-fn put(mut out: Inline[u8, 240], at: u64, f: Field) -> (u64, bool) noalloc {
-    let room = EVENT_BYTES - at
+fn put[A: byte_array](mut out: A, at: u64, f: Field) -> (u64, bool) noalloc {
+    let room = bytes[A] - at
     match f {
         Bool(b) => {
             if room < 2 {
@@ -433,13 +464,13 @@ fn header[A: byte_array](
     used
 }
 
-fn pack(
-    mut out: Inline[u8, 240],
+fn pack_into[A: byte_array](
+    mut out: A,
     level: Level,
     at: Option[Context],
     labels: Labels,
     fields: View[List[Field]],
-) -> u64 noalloc {
+) -> (u64, u64, bool) noalloc {
     let mut used = header(mut out, severity(level), at, labels)
     let n = list.len(fields)
     let mut kept: u64 = 0
@@ -461,21 +492,18 @@ fn pack(
     let kept_byte: u8 = int.narrow(kept)
     out[1] = kept_byte
     out[2] = dropped_byte
-    used
+    (used, kept, open)
 }
 
-fn send_record(t: Telemetry, named: telemetry.Name, full: Inline[u8, 240], used: u64) noalloc {
-    if used <= SHORT_BYTES {
-        let mut short: Inline[u8, 64] = [0; 64]
-        // The entire unused suffix is already zero.
-        for i in 0u64 .. 8 {
-            let word: u64 = inline.word_le(full, 8 * i)
-            inline.set_word_le(mut short, 8 * i, word)
-        }
-        telemetry.emit(t, named, short)
-    } else {
-        telemetry.emit(t, named, full)
-    }
+fn pack(
+    mut out: Inline[u8, 240],
+    level: Level,
+    at: Option[Context],
+    labels: Labels,
+    fields: View[List[Field]],
+) -> u64 noalloc {
+    let (used, _, _) = pack_into(mut out, level, at, labels, fields)
+    used
 }
 
 fn event_name(level: Level, id: telemetry.Name) -> telemetry.Name noalloc {
@@ -491,9 +519,22 @@ fn event_name(level: Level, id: telemetry.Name) -> telemetry.Name noalloc {
 /// marked failed. Nothing reports whether the sink kept the record. Alloc: nothing.
 /// Ex: `telemetry.event(s, Warn, slow, fields)`
 pub fn event(s: Scope, level: Level, id: telemetry.Name, fields: View[List[Field]]) noalloc {
+    if list.len(fields) == 0 {
+        return empty_event(s, level, id)
+    }
+    let mut short: Inline[u8, 64] = [0; 64]
+    let (_, kept, complete) = pack_into(mut short, level, s.at, s.labels, fields)
+    if complete && kept == list.len(fields) {
+        telemetry.emit(s.t, event_name(level, id), short)
+    } else {
+        event_full(s, level, id, fields)
+    }
+}
+
+fn event_full(s: Scope, level: Level, id: telemetry.Name, fields: View[List[Field]]) noalloc {
     let mut full: Inline[u8, 240] = [0; 240]
-    let used = pack(mut full, level, s.at, s.labels, fields)
-    send_record(s.t, event_name(level, id), full, used)
+    let _ = pack_into(mut full, level, s.at, s.labels, fields)
+    telemetry.emit(s.t, event_name(level, id), full)
 }
 
 fn empty_event(s: Scope, level: Level, id: telemetry.Name) noalloc {
@@ -529,9 +570,22 @@ pub fn error(s: Scope, id: telemetry.Name) noalloc {
 /// A scope with no context adds nothing to any span, and its record carries zeros.
 /// Alloc: nothing. Ex: `telemetry.annotate(runner.scope(tx), items, Uint(n))`
 pub fn annotate(s: Scope, key: telemetry.Name, value: Field) noalloc {
+    let mut short: Inline[u8, 64] = [0; 64]
+    let field_at = header(mut short, 4, s.at, s.labels)
+    let (wrote, whole) = put(mut short, field_at, value)
+    if wrote > 0 && whole {
+        short[1] = 1
+        telemetry.emit(s.t, key, short)
+    } else {
+        annotate_full(s, key, value)
+    }
+}
+
+fn annotate_full(s: Scope, key: telemetry.Name, value: Field) noalloc {
     let mut full: Inline[u8, 240] = [0; 240]
-    let field_at = header(mut full, 4, s.at, s.labels)
-    let (wrote, _) = put(mut full, field_at, value)
+    let full_at = header(mut full, 4, s.at, s.labels)
+    let (full_wrote, _) = put(mut full, full_at, value)
     full[1] = 1
-    send_record(s.t, key, full, field_at + wrote)
+    let _ = full_wrote
+    telemetry.emit(s.t, key, full)
 }
