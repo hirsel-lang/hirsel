@@ -12010,6 +12010,78 @@ fn emit_direct_arg_load(mut code: Bytes, layout: Win64DirectFrameLayout, arg: ir
     }
 }
 
+// A vector operation on the word pairs that hold its vectors, or false where it has no code of
+// its own.
+fn emit_win_pack(
+    mut code: Bytes,
+    layout: Win64DirectFrameLayout,
+    b: ir.Body,
+    call: ir.CallRow,
+    op: machine.PackOp,
+) -> bool {
+    let (vectors, words) = machine.pack_inputs(op)
+    let results: u32 = if machine.pack_wide(op) {
+        2
+    } else {
+        1
+    }
+    if int.widen(call.args.len) != vectors * 2 + words || call.results.len != results {
+        return false
+    }
+    let Some(take body) = x86_64.pack_code(op) else {
+        return false
+    }
+    let args: u64 = int.widen(call.args.start)
+    for i in 0u64 .. vectors {
+        // movq xmm2, rax or movq xmm3, rax; movq xmm1, rax; punpcklqdq
+        emit_direct_arg_load(mut code, layout, b.args[args + i * 2], machine.RAX)
+        ir.put_bytes(
+            mut code,
+            if i == 0 {
+                b"\x66\x48\x0f\x6e\xd0"
+            } else {
+                b"\x66\x48\x0f\x6e\xd8"
+            },
+        )
+        emit_direct_arg_load(mut code, layout, b.args[args + i * 2 + 1], machine.RAX)
+        ir.put_bytes(
+            mut code,
+            if i == 0 {
+                b"\x66\x48\x0f\x6e\xc8\x66\x0f\x6c\xd1"
+            } else {
+                b"\x66\x48\x0f\x6e\xc8\x66\x0f\x6c\xd9"
+            },
+        )
+    }
+    for i in 0u64 .. words {
+        let reg = if i == 0 {
+            machine.RCX
+        } else {
+            machine.RDX
+        }
+        emit_direct_arg_load(mut code, layout, b.args[args + vectors * 2 + i], reg)
+    }
+    // Windows callers keep xmm15.
+    if machine.pack_third(op) {
+        ir.put_bytes(mut code, b"\x48\x83\xec\x10\x44\x0f\x11\x3c\x24")
+    }
+    ir.extend(mut code, body)
+    if machine.pack_third(op) {
+        ir.put_bytes(mut code, b"\x44\x0f\x10\x3c\x24\x48\x83\xc4\x10")
+    }
+    let result: u64 = int.widen(call.results.start)
+    if machine.pack_wide(op) {
+        // movq rax, xmm4; then its high half through pshufd xmm0, xmm4, 0xee
+        ir.put_bytes(mut code, b"\x66\x48\x0f\x7e\xe0")
+        emit_store_rbp(mut code, direct_val_disp(layout, b.pool[result]), machine.RAX)
+        ir.put_bytes(mut code, b"\x66\x0f\x70\xc4\xee\x66\x48\x0f\x7e\xc0")
+        emit_store_rbp(mut code, direct_val_disp(layout, b.pool[result + 1]), machine.RAX)
+    } else {
+        emit_store_rbp(mut code, direct_val_disp(layout, b.pool[result]), machine.RAX)
+    }
+    true
+}
+
 fn compile_win64_direct_body(
     name: String,
     b: ir.Body,
@@ -12464,28 +12536,22 @@ fn compile_win64_direct_body(
                             emit_store_rbp(mut code, direct_val_disp(layout, r0), machine.RAX)
                             emit_store_rbp(mut code, direct_val_disp(layout, r1), machine.RDX)
                             handled_inline = true
-                        } else if (rname == "f32_canonical" || rname == "f64_canonical")
-                            && arg_count == 1
-                            && res_count == 1 {
-                            // A NaN is above infinity once its sign is shifted out.
-                            let (sign, infinity, nan) = if rname == "f32_canonical" {
-                                (33u8, 0xff00000000000000u64, 0x7fc00000u64)
-                            } else {
-                                (1u8, 0xffe0000000000000u64, 0x7ff8000000000000u64)
+                        } else if let Some((op, wide)) = machine.float_spelled(b, r) {
+                            let args: u64 = int.widen(call.args.start)
+                            emit_direct_arg_load(mut code, layout, b.args[args], machine.RCX)
+                            if machine.float_operands(op) == 2 {
+                                emit_direct_arg_load(
+                                    mut code,
+                                    layout,
+                                    b.args[args + 1],
+                                    machine.RDX,
+                                )
                             }
-                            emit_direct_arg_load(
-                                mut code,
-                                layout,
-                                b.args[int.widen(call.args.start)],
-                                machine.RAX,
-                            )
-                            emit_mov_rr(mut code, machine.RCX, machine.RAX)
-                            ir.put_bytes(mut code, b"\x48\xc1\xe1") // shl rcx, imm8
-                            ir.push(mut code, sign)
-                            emit_mov_imm64(mut code, machine.RDX, infinity)
-                            emit_cmp_rr(mut code, machine.RCX, machine.RDX)
-                            emit_mov_imm64(mut code, machine.RDX, nan)
-                            emit_cmovcc(mut code, 0x07u8, machine.RAX, machine.RDX)
+                            let (
+                                body,
+                                _,
+                            ) = x86_64.float_code(op, wide, machine.RAX, machine.RCX, machine.RDX)
+                            ir.put_bytes(mut code, body)
                             let res = b.pool[int.widen(call.results.start)]
                             emit_store_rbp(mut code, direct_val_disp(layout, res), machine.RAX)
                             handled_inline = true
@@ -12567,6 +12633,8 @@ fn compile_win64_direct_body(
                             let res = b.pool[int.widen(call.results.start)]
                             emit_store_rbp(mut code, direct_val_disp(layout, res), machine.RAX)
                             handled_inline = true
+                        } else if let Some(op) = machine.pack_spelled(b, r) {
+                            handled_inline = emit_win_pack(mut code, layout, b, call, op)
                         } else if rname == "fail_status" && res_count == 0 {
                             handled_inline = true
                         } else if rname == "fail_status" && res_count == 1 {
