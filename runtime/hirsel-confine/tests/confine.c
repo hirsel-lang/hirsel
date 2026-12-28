@@ -78,7 +78,7 @@ static size_t launch(Words *w, void (*prepare)(void), const char *input, size_t 
     pid_t pid = fork();
     assert(pid >= 0);
     if (!pid) {
-        char *envp[] = {"MARK=hidden", "HIRSEL_CONFINED=0", "PATH=/usr/bin:/bin", path_variable, NULL};
+        char *envp[] = {"MARK=hidden", "PATH=/usr/bin:/bin", path_variable, NULL};
         dup2(in[0], 0); dup2(out[1], 1); dup2(err[1], 2);
         signal(SIGPIPE, SIG_DFL);
         if (prepare) prepare();
@@ -491,7 +491,7 @@ static void faults(void) {
 static void reports(Words w) {
     push(&w, "report"); push(&w, "a b"); push(&w, "");
     launch(&w, hold_descriptors, "text", 4);
-    if (result.code != 7 || strcmp(result.out, "HIRSEL_CONFINED=1\n[a b][] 0 1 2\ntext")) complain("report");
+    if (result.code != 7 || strcmp(result.out, "[a b][] 0 1 2\ntext")) complain("report");
     no_children("report");
 }
 

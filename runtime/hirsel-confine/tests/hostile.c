@@ -180,8 +180,7 @@ static bool all(int fd, void *data, size_t n) {
     return true;
 }
 
-// Answers an empty frame with its HIRSEL_CONFINED value and any other with the bytes flipped,
-// until stdin ends. A deaf one answers nothing after the empty frame.
+// Flip the bytes of each frame. A deaf helper only answers empty frames.
 static int frames(bool deaf) {
     unsigned char head[4];
     while (all(0, head, 4)) {
@@ -189,13 +188,6 @@ static int frames(bool deaf) {
         if (n > sizeof input || !all(0, input, n)) return 98;
         while (n && deaf) pause();
         for (size_t i = 0; i < n; ++i) input[i] ^= 0x5a;
-        const char *mark = getenv("HIRSEL_CONFINED");
-        if (!n && mark) {
-            n = strlen(mark);
-            if (n > 9) return 98;
-            head[3] = n;
-            memcpy(input, mark, n);
-        }
         if (write(1, head, 4) != 4 || write(1, input, n) != (ssize_t)n) return 98;
     }
     return 0;

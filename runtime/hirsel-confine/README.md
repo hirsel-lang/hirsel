@@ -43,7 +43,7 @@ start a static program, here BusyBox from the package `busybox-static`:
 /usr/lib/hirsel/hirsel-confine run --memory=268435456 --cpu=10 --files=16 -- /usr/bin/busybox env
 ```
 
-It prints `HIRSEL_CONFINED=1` and nothing else.
+It prints nothing.
 
 ## What the helper gets
 
@@ -60,7 +60,7 @@ It prints `HIRSEL_CONFINED=1` and nothing else.
   seconds and open descriptors 3 to 65536, none above the caller's hard limits. Reserved
   space counts as memory: glibc can reserve 128 MiB for each thread that allocates, besides
   its stack, and a thread that no longer fits fails to start with `EAGAIN`.
-* **Environment:** exactly `HIRSEL_CONFINED=1`.
+* **Environment:** empty.
 * **Descriptors:** 0, 1 and 2 only. `verify` accepts pipes and the null device. `run` also
   accepts files, other character devices and Unix sockets, which the helper can then use.
 
@@ -132,18 +132,8 @@ hirsel-confine run --memory=268435456 --cpu=60 --files=16
 Name `libgcc_s.so.1` as well for a helper that cancels threads or prints a backtrace, since
 glibc loads it only then.
 
-### Check before sending input
-
-A helper that was started without the launcher works too, only without isolation. So the
-caller asks first:
-
-1. Open a [session](../../core/std/exec.hirsel) and send a request with no input.
-2. The helper answers an empty request with the value of `HIRSEL_CONFINED`, which is empty
-   when the variable is unset.
-3. Send input only after the answer `1`. Otherwise drop the session.
-
-Give the unisolated helper no profile of its own. The variable protects against a wrong
-setup, and not against an operator who sets it by hand.
+When isolation is required, grant only the launcher profile. Starting the helper
+directly bypasses the launcher. An empty request can check that the helper is ready.
 
 ### Read a refusal
 

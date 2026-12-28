@@ -5713,18 +5713,15 @@ patterns and however the program starts: under the launcher, `hirsel run` and `h
 or as `./image`. `HIRSEL_` names are
 the toolchain's own (its child protocol and operator credentials), `LISTEN_` names are the
 activation's, and `LD_` and `DYLD_` names steer the dynamic loader before program code
-runs. So `Env=*` is every other name. Four names are not reserved: the two that `hirsel test`
-hands the program, `HIRSEL_TEST_SIM_SEED` and `HIRSEL_TEST_PROPERTY_CORPUS` ([cli](cli.md));
+runs. So `Env=*` is every other name. The three exceptions are the two names that `hirsel test`
+hands the program, `HIRSEL_TEST_SIM_SEED` and `HIRSEL_TEST_PROPERTY_CORPUS` ([cli](cli.md)), and
 `HIRSEL_PROFILE_EVENTS`, which the profiler sets
-([profiling](profiling.md#producer-events-and-slow-event-alarms)); and `HIRSEL_CONFINED`,
-which `hirsel-confine` sets for the program it starts. Whoever starts a program can set
-`HIRSEL_CONFINED`, so it is a hint and not proof of confinement. Within an App, only a
-[helper that the App bundles](app.md#app-5-files-and-private-executables) may declare it.
+([profiling](profiling.md#producer-events-and-slow-event-alarms)).
 
 The build refuses an `Env` grant, in a manifest or given with `--grant`, that names a reserved
 variable or holds a pattern whose text before the `*` starts with one of those four prefixes.
-Such a pattern is refused even if it matches one of the four readable names, as
-`HIRSEL_CONFINED*` does. `*` and `HIRSEL*` match other names, so they are valid.
+Such a pattern is refused even if it matches one of the three readable names, as
+`HIRSEL_PROFILE_EVENTS*` does. `*` and `HIRSEL*` match other names, so they are valid.
 
 `hirsel dev` runs the program in the developer's session and passes that session's
 environment, as `hirsel run` does, less every `HIRSEL_` and `LISTEN_` name but

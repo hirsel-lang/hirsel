@@ -262,7 +262,7 @@ Invocation-specific overrides use typed settings scoped to selected keys and inp
 
 **What a helper may do.** A helper has exactly the grants of its own manifest. Narrowing a program with `app.program_grants` does not narrow its helpers, and the [review](cli.md#approving-what-an-app-asks-for) shows each helper's grants in rows of their own. The build refuses a helper that declares one of these, and names it:
 
-- an `Env` name that starts with `HIRSEL_`, `LISTEN_`, `LD_` or `DYLD_`, except `HIRSEL_CONFINED` ([below](#behind-a-launcher));
+- an `Env` name that starts with `HIRSEL_`, `LISTEN_`, `LD_` or `DYLD_`;
 - `ScopedDir` or a writable `DirView`;
 - `Secret` or `Cred`, because nothing can hand one to a helper yet;
 - `Exec`, `HostExec`, `InstalledExec`, `LaunchDir` or `LaunchExec`;
@@ -284,12 +284,9 @@ A helper in its own process is not sandboxed. A policy profile can start it thro
 
 - start the file at the path it is given. With `BundledSha256("prefix", "slot")` it also gets the recorded SHA-256 and can check the bytes it starts;
 - exit without starting the helper when it cannot set up the confinement;
-- pass on no variable, descriptor or option of its caller that its profile does not fix;
-- tell the helper that it is confined only after its checks passed.
+- pass on no variable, descriptor or option of its caller that its profile does not fix.
 
 **System libraries.** A helper that uses `Foreign` loads libraries of the host. For [`hirsel-confine`](../../runtime/hirsel-confine/README.md), the profile names each one as a fixed argument, such as `Lit("--system=libc.so.6")`. If the profile names any, the build refuses it when the helper needs one that is missing, and prints the arguments to add. The review lists the names and the system's loader as host libraries that nothing pins. A new version of one asks nothing.
-
-**Knowing that it is confined.** `hirsel-confine` sets `HIRSEL_CONFINED=1`. A bundled helper may declare `Env(["HIRSEL_CONFINED"])` to read it, by that exact name. No other program of an App may. The program that starts the helper can neither pass the variable nor hand its own on, so a helper that it starts directly does not see it. Whoever starts the helper's file by hand can set it. It is a hint and not proof: a helper may refuse to work without it, but must not skip a check because it is there.
 
 The build writes an installation that only its owner can change, whatever the umask, because a launcher may refuse a helper that others can write to. No one may write the helpers and assets, which `exec.hdata` records, because a [start](exec.md#exec-2-launch-profiles-and-narrowing) refuses a recorded file that anyone can.
 
