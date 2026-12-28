@@ -59,6 +59,7 @@ type Def {
 type Datum: codec =
     Literal(u32, Bytes, List[core_direct.Pointee])
     | Descriptor(Hash, Bytes)
+    | Secret(Hash)
     | GuestOffset(u32)
     | Fixed(Hash)
     | Message
@@ -1138,8 +1139,92 @@ type Constants {
     literals: Map[(u32, Bytes), u32],
     tables: Map[Bytes, u32],
     descriptors: Map[u32, (u32, Bytes)],
+    secrets: Map[Hash, u32],
     code: List[(u32, u32, hirsel_mod.DataFixupKind)],
     fixed: Map[u32, u32],
+}
+
+type SecretPlacement {
+    id: Hash,
+    definition: String,
+    raw: Bytes,
+    inputs: List[admission.publication.SecretPart],
+    children: List[admission.publication.SecretPart],
+    plain: u64,
+    scratch: u64,
+    steps: u64,
+    per: u64,
+    block: u64,
+    unit: core_direct.SecretUnit,
+}
+
+type SecretDescriptorFields {
+    tag: u64,
+    right: Bytes,
+    implementation: Hash,
+}
+
+fn secret_placements(
+    bodies: List[Admitted],
+    target: Target,
+) -> Result[List[SecretPlacement], String] {
+    let mut out: List[SecretPlacement] = list.new()
+    for a in bodies {
+        if a.module.kernel == 0 {
+            continue
+        }
+        let kernel: u64 = int.widen(a.module.kernel)
+        let Some(s) = view a.module.functions[kernel].secret else {
+            return Error("a recipe names a secret fn kernel without its row")
+        }
+        let (definition, id) = instance(a.module, kernel)?
+        if s.per != 0 || s.block != 0 {
+            return Error("\(definition): secret fn per/block charges are not supported")
+        }
+        let unit = core_direct.secret_unit(a.raw, a.module, a.placements, member_target(target))?
+        list.push(
+            mut out,
+            SecretPlacement(
+                id: id,
+                definition: take definition,
+                raw: clone(a.raw),
+                inputs: clone(s.inputs),
+                children: clone(s.children),
+                plain: s.plain,
+                scratch: s.scratch,
+                steps: s.steps,
+                per: s.per,
+                block: s.block,
+                unit: take unit,
+            ),
+        )
+    }
+    list.sort(
+        mut out,
+        fn(a: SecretPlacement, b: SecretPlacement) -> Order {
+            match order.compare(a.definition, b.definition) {
+                Equal => identity_order(a.id, b.id),
+                Less => Less,
+                Greater => Greater,
+            }
+        },
+    )
+    Ok(take out)
+}
+
+fn secret_descriptor_fields(p: SecretPlacement) -> Result[SecretDescriptorFields, String] {
+    let right_name = admission.publication.secret_right(p.definition)
+    if !string.starts_with(right_name, "kernel(")
+        || !string.ends_with(right_name, ")")
+        || string.byte_len(right_name) <= string.byte_len("kernel()") {
+        return Error("secret fn has an invalid right name")
+    }
+    let right = clone(string.as_bytes(right_name))
+    Ok(SecretDescriptorFields(
+        tag: 3,
+        right: take right,
+        implementation: std.sha256.hash(p.unit.code),
+    ))
 }
 
 fn aligned(mut data: Bytes, align: u64) -> Result[u32, String] {
@@ -1153,8 +1238,163 @@ fn aligned(mut data: Bytes, align: u64) -> Result[u32, String] {
     Ok(offset)
 }
 
+fn append_secret_text(mut pool: Constants, text: Bytes) -> Result[u32, String] {
+    let offset = aligned(mut pool.data, 1)?
+    list.append(mut pool.data, text)
+    if list.is_empty(text) {
+        list.push(mut pool.data, 0u8)
+    }
+    Ok(offset)
+}
+
+fn secret_stage(p: SecretPlacement) -> u64 {
+    let mut stage = 0u64
+    for part in p.children {
+        if part.len != admission.publication.SECRET_ANY {
+            stage += part.len
+        }
+    }
+    stage + p.plain
+}
+
+fn append_secret_input(
+    p: SecretPlacement,
+    part: admission.publication.SecretPart,
+    mut pool: Constants,
+) -> Result[u32, String] {
+    let offset = aligned(mut pool.data, 8)?
+    list.fill(mut pool.data, 64, 0u8)
+    if part.layout + 32 > list.len(p.raw) {
+        return Error("secret fn input layout is outside its recipe")
+    }
+    list.copy_from_slice(
+        mut pool.data,
+        int.widen(offset),
+        list.slice(p.raw, part.layout, part.layout + 32),
+    )
+    list.set_word_le(mut pool.data, int.widen(offset) + 32, part.len)
+    Ok(offset)
+}
+
+fn append_secret_output(
+    p: SecretPlacement,
+    part: admission.publication.SecretPart,
+    at: u64,
+    mut pool: Constants,
+) -> Result[u32, String] {
+    let offset = aligned(mut pool.data, 8)?
+    list.fill(mut pool.data, 72, 0u8)
+    if part.layout + 32 > list.len(p.raw) {
+        return Error("secret fn output layout is outside its recipe")
+    }
+    list.copy_from_slice(
+        mut pool.data,
+        int.widen(offset),
+        list.slice(p.raw, part.layout, part.layout + 32),
+    )
+    list.set_word_le(mut pool.data, int.widen(offset) + 32, at)
+    list.set_word_le(mut pool.data, int.widen(offset) + 40, part.len)
+    let parents_word: u64 = int.widen(part.parents)
+    list.set_word_le(mut pool.data, int.widen(offset) + 64, parents_word)
+    Ok(offset)
+}
+
+fn append_secret_descriptor(
+    p: SecretPlacement,
+    descriptor: u32,
+    text_target: u32,
+    mut pool: Constants,
+) -> Result[(), String] {
+    let fields = secret_descriptor_fields(p)?
+    let inputs = list.len(p.inputs)
+    let outputs = list.len(p.children)
+    let stage = secret_stage(p)
+    let right_len = list.len(fields.right)
+    let right_at = append_secret_text(mut pool, fields.right)?
+    let right_word: u64 = int.widen(right_at)
+    list.set_word_le(mut pool.data, int.widen(descriptor) + 80, right_word)
+    list.set_word_le(mut pool.data, int.widen(descriptor) + 88, right_len)
+    list.push(mut pool.code, (descriptor + 80, right_at, hirsel_mod.Abs64Data))
+    list.set_word_le(mut pool.data, int.widen(descriptor), fields.tag)
+    list.set_word_le(mut pool.data, int.widen(descriptor) + 8, inputs | outputs << 32)
+    list.set_word_le(mut pool.data, int.widen(descriptor) + 16, 0xffffffffu32)
+    list.set_word_le(mut pool.data, int.widen(descriptor) + 20, p.unit.depth)
+    list.set_word_le(mut pool.data, int.widen(descriptor) + 24, 0u64)
+    list.set_word_le(mut pool.data, int.widen(descriptor) + 32, p.scratch)
+    list.set_word_le(mut pool.data, int.widen(descriptor) + 40, p.plain)
+    list.set_word_le(mut pool.data, int.widen(descriptor) + 48, stage)
+    list.set_word_le(mut pool.data, int.widen(descriptor) + 56, p.steps)
+    list.set_word_le(mut pool.data, int.widen(descriptor) + 64, 0u64)
+    list.set_word_le(mut pool.data, int.widen(descriptor) + 72, 0u64)
+    list.copy_from_slice(mut pool.data, int.widen(descriptor) + 112, wide(fields.implementation))
+    list.push(mut pool.code, (descriptor + 144, text_target, hirsel_mod.Abs64Text))
+    let input_at = aligned(mut pool.data, 8)?
+    let mut input_cursor = input_at
+    for i in 0u64 .. inputs {
+        let row = append_secret_input(p, p.inputs[i], mut pool)?
+        if row != input_cursor {
+            return Error("secret fn input rows are not contiguous")
+        }
+        input_cursor += 64
+    }
+    let output_at = if outputs == 0 {
+        0u32
+    } else {
+        aligned(mut pool.data, 8)?
+    }
+    let mut child_at = 0u64
+    let mut output_cursor = output_at
+    for i in 0u64 .. outputs {
+        let row = append_secret_output(p, p.children[i], child_at, mut pool)?
+        if row != output_cursor {
+            return Error("secret fn output rows are not contiguous")
+        }
+        output_cursor += 72
+        if p.children[i].len != admission.publication.SECRET_ANY {
+            child_at += p.children[i].len
+        }
+    }
+    let input_word: u64 = int.widen(input_at)
+    list.set_word_le(mut pool.data, int.widen(descriptor) + 152, input_word)
+    list.push(mut pool.code, (descriptor + 152, input_at, hirsel_mod.Abs64Data))
+    if outputs != 0 {
+        let output_word: u64 = int.widen(output_at)
+        list.set_word_le(mut pool.data, int.widen(descriptor) + 160, output_word)
+        list.push(mut pool.code, (descriptor + 160, output_at, hirsel_mod.Abs64Data))
+    }
+    Ok(())
+}
+
+fn append_secret_pool(
+    mut pool: Constants,
+    placements: List[SecretPlacement],
+    text_base: u32,
+) -> Result[Option[u32], String] {
+    if list.is_empty(placements) {
+        return Ok(None)
+    }
+    let first = aligned(mut pool.data, 8)?
+    list.fill(mut pool.data, 184 * list.len(placements), 0u8)
+    for i in 0u64 .. list.len(placements) {
+        let p = view placements[i]
+        let descriptor = first + int.narrow(184 * i)
+        map.insert(mut pool.secrets, p.id, descriptor)
+        append_secret_descriptor(p, descriptor, text_base + int.narrow(i), mut pool)?
+    }
+    let table = aligned(mut pool.data, 8)?
+    list.put_word_le(mut pool.data, list.len(placements))
+    let first_word: u64 = int.widen(first)
+    list.put_word_le(mut pool.data, first_word)
+    list.push(mut pool.code, (table + 8, first, hirsel_mod.Abs64Data))
+    Ok(Some(table))
+}
+
 fn constant_at(a: Admitted, inst: admission.publication.Instruction) -> Result[Datum, String] {
     let refs = view inst.operands.refs
+    if inst.opcode == admission.publication.SECRET_CALL {
+        let (_, id) = instance(a.module, int.widen(refs[0].id))?
+        return Ok(Secret(id))
+    }
     let descriptor = inst.opcode == 3
     let index = if descriptor {
         refs[2].id
@@ -1256,6 +1496,10 @@ fn data_offset(
                 None
             }
             descriptor_offset(mut pool, target, payload, revision)
+        },
+        Secret(id) => match map.get(pool.secrets, id) {
+            Some(offset) => Ok(offset),
+            None => Error("missing secret fn descriptor"),
         },
         GuestOffset(offset) => Ok(offset),
         Fixed(key) => {
@@ -1700,7 +1944,10 @@ type DedicatedOutput {
     uses: Uses,
 }
 
-type Projected = PackedImage(hirsel_mod.Image) | DedicatedImage(DedicatedOutput)
+type Projected =
+    PackedImage(hirsel_mod.Image)
+    | PackedProtectedImage(hirsel_mod.Image, u32)
+    | DedicatedImage(DedicatedOutput)
 
 type LinkTarget =
     BareLink(toolchain: Toolchain)
@@ -1715,10 +1962,9 @@ fn project_with(
     take mode: ProjectionMode,
 ) -> Result[hirsel_mod.Image, String] {
     let mut picks: Option[hcompiler.native.RecipeCode] = None
-    let PackedImage(
-        take image,
-    ) = project_link(take source, bodies, index, roots, take mode, mut picks)? else {
-        return Error("expected packed module image")
+    let image = match project_link(take source, bodies, index, roots, take mode, mut picks)? {
+        PackedImage(take image) | PackedProtectedImage(take image, _) => take image,
+        DedicatedImage(..) => return Error("expected packed module image"),
     }
     Ok(take image)
 }
@@ -1726,12 +1972,19 @@ fn project_with(
 fn linked_data_fixups(
     code: List[(u32, u32, hirsel_mod.DataFixupKind)],
     starts: List[u32],
+    secret_starts: List[u32],
 ) -> List[hirsel_mod.DataFixup] {
     let mut out: List[hirsel_mod.DataFixup] = list.with_capacity(list.len(code))
     for (offset, target, kind) in code {
         let start = match kind {
             hirsel_mod.Abs64Data => target,
-            hirsel_mod.Abs64Text | hirsel_mod.Rel64Text => starts[int.widen(target)],
+            hirsel_mod.Abs64Text | hirsel_mod.Rel64Text => {
+                if int.widen(target) < list.len(starts) {
+                    starts[int.widen(target)]
+                } else {
+                    secret_starts[int.widen(target) - list.len(starts)]
+                }
+            },
         }
         list.push(mut out, hirsel_mod.DataFixup(site: offset, kind: kind, addend: int.widen(start)))
     }
@@ -1759,15 +2012,16 @@ fn project_reporting(
     take mode: ProjectionMode,
     take kept: Option[Kept],
     worked: scoped fn() waits,
-) -> Result[(hirsel_mod.Image, Bytes), String] waits {
+) -> Result[(hirsel_mod.Image, Bytes, Option[u32]), String] waits {
     let mut next: Bytes = []
     let save = scoped fn(at: u64, piece: Bytes) waits {
         collect_piece(mut next, at, piece)
     }
     let mut picks: Option[hcompiler.native.RecipeCode] = None
-    let PackedImage(
+    let (
         take image,
-    ) = project_streamed(
+        protected,
+    ) = match project_streamed(
         take source,
         bodies,
         index,
@@ -1777,10 +2031,12 @@ fn project_reporting(
         mut picks,
         worked,
         save,
-    )? else {
-        return Error("expected packed module image")
+    )? {
+        PackedImage(take image) => (take image, (None : Option[u32])),
+        PackedProtectedImage(take image, at) => (take image, Some(at)),
+        DedicatedImage(..) => return Error("expected packed module image"),
     }
-    Ok((take image, take next))
+    Ok((take image, take next, protected))
 }
 
 pkg fn collect_piece(mut next: Bytes, at: u64, piece: Bytes) {
@@ -1914,6 +2170,10 @@ fn link_reached(
 ) -> Result[Projected, String] {
     let target = projection_target(mode)
     let packed = enforces_packed_imports(mode)
+    let packed_pool = match view mode {
+        PackedPool(..) => true,
+        Bare(..) | Dedicated(..) => false,
+    }
     let mut raw = take source
     let mut pages = take compiled
     let mut reached = take found
@@ -1955,6 +2215,7 @@ fn link_reached(
         literals: map.new(),
         tables: map.new(),
         descriptors: map.new(),
+        secrets: map.new(),
         code: [],
         fixed: map.new(),
     )
@@ -1964,6 +2225,12 @@ fn link_reached(
         }
         list.append(mut pool.data, index.guests.data)
     }
+    let secrets = if packed_pool {
+        secret_placements(bodies, target)?
+    } else {
+        list.new()
+    }
+    let protected = append_secret_pool(mut pool, secrets, int.narrow(ordinary))?
     // An entry point is found by its address, so it has code of its own.
     let mut kept: Map[u32, bool] = map.new()
     for (_, id) in rooted_ids {
@@ -1990,6 +2257,22 @@ fn link_reached(
         packed,
         target_is_arm(target),
     )?
+    let mut secret_starts: List[u32] = list.with_capacity(list.len(secrets))
+    for p in secrets {
+        let align = p.unit.align
+        if align == 0 || align & (align - 1) != 0 {
+            return Error("secret fn code has invalid alignment")
+        }
+        list.fill(mut text, (align - list.len(text) % align) % align, 0xccu8)
+        let Some(start): Option[u32] = int.try_narrow(list.len(text)) else {
+            return Error("secret fn text exceeds u32")
+        }
+        let Some(entry): Option[u32] = int.try_narrow(int.widen(start) + p.unit.entry) else {
+            return Error("secret fn entry exceeds u32")
+        }
+        list.push(mut secret_starts, entry)
+        list.append(mut text, p.unit.code)
+    }
     note_starts(mut picks, reached, starts)
     if let DedicatedLink(place) = view link {
         let activation = if let Some(pl) = view place {
@@ -2026,7 +2309,7 @@ fn link_reached(
             list.push(mut data_fixups, item)
         }
         list.append(mut text, index.guests.text)
-        list.append(mut data_fixups, linked_data_fixups(pool.code, starts))
+        list.append(mut data_fixups, linked_data_fixups(pool.code, starts, []))
         let Constants(data, ..) = take pool
         return Ok(DedicatedImage(DedicatedOutput(
             image: ProcessImage(
@@ -2077,7 +2360,15 @@ fn link_reached(
             DedicatedLink(..) => return Error("unexpected dedicated link"),
         }
     }
-    let data_fixups = linked_data_fixups(pool.code, starts)
+    let mut data_fixups = linked_data_fixups(pool.code, starts, secret_starts)
+    if !list.is_empty(secret_starts) {
+        list.sort(
+            mut data_fixups,
+            fn(a: hirsel_mod.DataFixup, b: hirsel_mod.DataFixup) -> Order {
+                order.compare(a.site, b.site)
+            },
+        )
+    }
     let Constants(data, ..) = take pool
     list.sort(
         mut entries,
@@ -2146,7 +2437,10 @@ fn link_reached(
             hirsel_mod.append_descriptor(mut image, i, (clone(pin.identity), pin.revision))?
         }
     }
-    Ok(PackedImage(take image))
+    match protected {
+        Some(at) => Ok(PackedProtectedImage(take image, at)),
+        None => Ok(PackedImage(take image)),
+    }
 }
 
 const FORWARD_CALLS: u64 = 3
