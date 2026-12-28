@@ -955,9 +955,7 @@
 .Ldone\@:
 .endm
 
-.macro allocation_failure
-    mov x1, #7
-    ret
+.macro host_memory
 99: // A refused mapping stops the process without unwinding.
     adr x1, .Lmessage\@
     mov x2, #(.Lend\@ - .Lmessage\@)
@@ -981,6 +979,12 @@
     .ascii "run stop: HostMemory\n"
 .Lend\@:
     .balign 4, 0
+.endm
+
+.macro allocation_failure
+    mov x1, #7
+    ret
+    host_memory
 .endm
 
 .section .text.list_new,"ax"
@@ -1182,7 +1186,7 @@
     mov x8, #222
     svc #0
     cmn x0, #4095
-    b.hs 9f
+    b.hs 99f
     mov x22, x0
     add x2, x22, #24
     stp x2, x21, [x22]
@@ -1207,9 +1211,7 @@
     b 2b
 5:  mov x0, x22
     finish
-9:  mov x0, #102
-    mov x8, #94
-    svc #0
+    host_memory
 
 .section .text.list_at,"ax"
     ldp x3, x4, [x0]

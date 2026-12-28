@@ -1957,7 +1957,7 @@
     syscall
     movabs rcx, -4096
     cmp rax, rcx
-    ja .Larg_host_oom
+    ja 99f
     mov rdi, [rsp]
     mov rsi, [rsp + 8]
     mov r8, [rsp + 16]
@@ -1991,10 +1991,7 @@
     add rsp, 24
     xor edx, edx
     ret
-.Larg_host_oom:
-    mov edi, 102
-    mov eax, 231
-    syscall
+    host_memory
 
 .section .text.sha256,"ax"
     push rbp

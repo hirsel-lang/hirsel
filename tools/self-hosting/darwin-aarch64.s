@@ -72,9 +72,7 @@
     ret
 .endm
 
-.macro allocation_failure
-    mov x1, #7
-    ret
+.macro host_memory
 99: // A refused mapping stops the process without unwinding.
     adr x19, .Lmessage\@
     mov x20, #(.Lend\@ - .Lmessage\@)
@@ -102,6 +100,12 @@
     .ascii "run stop: HostMemory\n"
 .Lend\@:
     .balign 4, 0
+.endm
+
+.macro allocation_failure
+    mov x1, #7
+    ret
+    host_memory
 .endm
 
 // Normalize Darwin positive errno in w0 to the Linux errno expected by lower_host.
@@ -1208,7 +1212,7 @@
     mov x5, #0
     bl mmap
     cmn x0, #1
-    b.eq 9f
+    b.eq 99f
     mov x22, x0
     add x2, x22, #24
     stp x2, x21, [x22]
@@ -1236,9 +1240,7 @@
 5:  mov x0, x22
     ldp x29, x30, [sp], #16
     finish
-9:  mov w0, #102
-    bl _exit
-    brk #0
+    host_memory
 
 .section .text.sha256,"ax"
     keep 21
