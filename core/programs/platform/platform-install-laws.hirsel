@@ -4739,6 +4739,154 @@ fn a_rollback_reviews_a_place_for_a_member_that_had_moved_away(c: Clock, rnd: Ra
     unplug(mut r)
 }
 
+/// docs/spec/app.md, "Updating and removing": a replacement plan waits for the controller's final
+/// answer to a retirement. The rollback runs at each step of a removal on the controller's own
+/// host. No step may save it or register the member, because that would run the App at a Place
+/// that the controller is about to end.
+@test
+fn a_rollback_waits_through_every_step_of_a_removal_here(c: Clock, rnd: Random) waits {
+    for idle in [false, true] {
+        let mut r = rig(c, rnd, 8)
+        let (original, first) = install_seated_members(mut r, rnd)
+        let api = "\(original.name)-api"
+        let db = "\(original.name)-db"
+        if idle {
+            idle_stop(mut r, api, None)
+        }
+        let calls = watch_controller(mut r)
+        let update = install_law_dropping(r, 200, first, "2.0.0")
+        send(mut r, 802, DeploymentSaveAsk(clone(update)))
+        let second = deployment_law_saved(r, 802)
+        install_law_change(mut r, update.roots[0], db, image_three(), 1, true)
+        let Ok(HolderCall(id, _)) = channel.try_receive(calls) else {
+            fail("the dropped member was never retired")
+        }
+        rollback_waits(mut r, calls, original, first, second, "the controller was asked")
+
+        let app = last(r, api)
+        retire_seat_99(mut r, rnd)
+        if !idle {
+            rollback_waits(mut r, calls, original, first, second, "the member began to stop")
+            finish(mut r, app, Code(0i32), None)
+        }
+        expect(gone_row(r.h, api), "the ordered member is still there")
+        rollback_waits(mut r, calls, original, first, second, "the member was gone")
+
+        controller_says(mut r, id, Some(UpgradeRunning(node: 7u64, words: "retiring")))
+        rollback_waits(mut r, calls, original, first, second, "the controller had no answer yet")
+        controller_says(mut r, id, Some(UpgradeRetired(node: 7u64)))
+
+        r.conns += 1
+        let conn = r.conns
+        send(mut r, conn, CheckSeatAsk(removed_seat(api)))
+        let Ok(SeatCall(_, _)) = channel.try_receive(calls) else {
+            fail("the controller was not asked about the seat after the retirement ended")
+        }
+        expect(
+            option.is_none(must(kept_member(r, api), "read the kept claim")),
+            "a new registration could still take the ended Place",
+        )
+        unplug(mut r)
+    }
+}
+
+/// The controller's order to end the App at Place 99, which `install_seated_members` gives to "api".
+fn retire_seat_99(mut r: Rig, rnd: Random) waits {
+    let mut order = edge_order(r, b"a retirement has no record", 1)
+    order.place = 99
+    order.retire = Some(KeepDisposal)
+    let _ = ask_prepare(mut r, rnd, order)
+}
+
+/// The same gap after an operator's own retirement of a member: a deploy
+/// that installs the member again waits until the controller has ended the old Place.
+@test
+fn a_retired_member_is_installed_again_only_after_its_place_ended(c: Clock, rnd: Random) waits {
+    let mut r = rig(c, rnd, 8)
+    let (original, first) = install_seated_members(mut r, rnd)
+    let api = "\(original.name)-api"
+    let calls = watch_controller(mut r)
+    let d = request_id(650)
+    let subject = must(subject_of(r.h, api), "the member's subject")
+    send(mut r, 900, RetireAsk(clone(d), subject, KeepDisposal))
+    let _ = decide_on(mut r, d, launcher.no_grants(), Approve(runner.fate.none()))
+    let Ok(HolderCall(_, _)) = channel.try_receive(calls) else {
+        fail("the controller was not asked to retire the member")
+    }
+    let app = last(r, api)
+    retire_seat_99(mut r, rnd)
+    finish(mut r, app, Code(0i32), None)
+    expect(gone_row(r.h, api), "the retired member is still there")
+    let mut again = consent_plan(r, 300, None)
+    again.previous = Some(clone(first))
+    let db = "\(original.name)-db"
+    again.roots[0] = deployment_law_root_with(r, db, 301, image_three(), b"second", list.new())
+    let again = install_law_review(r, take again)
+    let ErrorAnswer(BusyClass, why) = install_law_repeat(mut r, again) else {
+        fail("a deploy took the member back before the controller ended its Place")
+    }
+    expect(string.contains(why, api), "the refusal does not name the member")
+    controller_says(mut r, d, Some(UpgradeRetired(node: 7u64)))
+    send(mut r, 901, DeploymentSaveAsk(clone(again)))
+    let _ = deployment_law_saved(r, 901)
+    unplug(mut r)
+}
+
+fn kept_member(r: Rig, name: String) -> Result[Option[MemberStore], Refused] waits {
+    let reader = st(store.reader(r.h.db))?
+    st(store.get(reader, store.snapshot(r.h.db), r.h.t.member_stores, name))
+}
+
+fn removed_seat(group: String) -> operator.SeatCheck {
+    operator.SeatCheck(
+        request: request_id(950),
+        group: string.from(group),
+        place: None,
+        node: 7,
+        places: 1,
+    )
+}
+
+/// Runs the host's part of a rollback, and expects it to change nothing and to say "busy".
+fn rollback_waits(
+    mut r: Rig,
+    calls: Receiver[PlacementCall],
+    original: operator.DeploymentPlan,
+    revision: Bytes,
+    head: Bytes,
+    step: String,
+) waits {
+    let api = "\(original.name)-api"
+    r.conns += 1
+    let seat = r.conns
+    send(mut r, seat, CheckSeatAsk(removed_seat(api)))
+    expect(errored(r, seat, BusyClass), "after \(step), the seat check did not wait")
+    expect(result.is_err(channel.try_receive(calls)), "after \(step), the controller was asked")
+    r.conns += 1
+    let conn = r.conns
+    send(mut r, conn, DeploymentRollbackAsk(clone(revision)))
+    if !errored(r, conn, BusyClass) {
+        let steps = deployment_law_rollback_plan(mut r, revision)
+        let plan = install_law_review(
+            r,
+            result.unwrap(operator.restored_installation(steps, original, request_id(401))),
+        )
+        let before = store.version(store.snapshot(r.h.db))
+        let ErrorAnswer(BusyClass, why) = install_law_repeat(mut r, plan) else {
+            fail("after \(step), the rollback did not wait")
+        }
+        expect(string.contains(why, api), "the refusal does not name the member")
+        expect(
+            store.version(store.snapshot(r.h.db))
+                == before, "after \(step), the refused rollback changed the host",
+        )
+    }
+    expect(
+        install_law_observe(mut r, "site").revision
+            == head, "after \(step), the rollback replaced the update",
+    )
+}
+
 @test
 fn only_the_latest_update_can_retire_a_remote_member(c: Clock, rnd: Random) waits {
     for sent in [false, true] {
