@@ -557,6 +557,58 @@ fn deployment_listeners(
     Ok(())
 }
 
+// Hard affinity also holds during drains. A class and its registrar always share a host.
+fn placement_root(anchors: Map[String, String], name: String) -> String {
+    let mut root = clone(name)
+    for _ in 0u64 .. map.len(anchors) {
+        let Some(next) = map.get(anchors, root) else {
+            break
+        }
+        root = clone(next)
+    }
+    take root
+}
+
+fn check_endpoints(
+    movable: bool,
+    providers: Map[String, (String, String)],
+    anchors: Map[String, String],
+    owner: String,
+    consumer: String,
+    args: Option[List[operator.EndpointArgument]],
+) -> Result[(), DeploymentError] {
+    let Some(refs) = view args else {
+        return Ok(())
+    }
+    for a in refs {
+        let why = "endpoint binding consumer=\(consumer) argument=\(a.slot) provider=\(a.provider) export=\(a.export)"
+        let Some((http, stream)) = map.get(providers, a.provider) else {
+            return Error(DeploymentInvalid("\(why) requires a hosted provider in this App"))
+        }
+        if a.address != "" {
+            let at = std.net.parse_addr(a.address)
+                ?=> |_| DeploymentInvalid("\(why) has an invalid fixed address")
+            if at.port == 0u16 {
+                return Error(DeploymentInvalid("\(why) has no fixed port"))
+            }
+            if !operator.local_endpoint(a) {
+                continue
+            }
+        } else if a.listen != http
+            || a.stream_listen != stream
+            || (a.stream && stream == "")
+            || (!a.stream && http == "") {
+            return Error(DeploymentInvalid("\(why) does not match the provider listener"))
+        }
+        if movable && placement_root(anchors, owner) != placement_root(anchors, a.provider) {
+            return Error(DeploymentInvalid(
+                "\(why) needs a provider that stays on the same Fleet host",
+            ))
+        }
+    }
+    Ok(())
+}
+
 /// Check the listeners and the tenant quota of the members this revision creates.
 fn deployment_validate_new(
     h: Host,
@@ -575,9 +627,29 @@ fn deployment_validate_new(
             deployment_listeners(mut listeners, name, g.listen, g.stream_listen)?
         }
     }
+    let movable = option.is_some(fleet_bucket(h)) && option.is_some(h.placement)
+    let mut providers: Map[String, (String, String)] = map.new()
+    let mut anchors: Map[String, String] = map.new()
+    for root in roots {
+        if !root.job {
+            let (_, _, spec, _) = deployment_intent(root)?
+            map.insert(
+                mut providers,
+                clone(spec.name),
+                (clone(spec.listen), clone(spec.stream_listen)),
+            )
+            if let Some(edge) = view spec.affinity && affinity_is_hard(edge.kind) {
+                map.insert(mut anchors, clone(spec.name), clone(edge.anchor))
+            }
+        }
+    }
     let mut tenants: Map[String, u64] = map.new()
     for root in roots {
         let (_, subject, spec, create) = deployment_intent(root)?
+        check_endpoints(movable, providers, anchors, spec.name, spec.name, spec.endpoint_args)?
+        for c in spec.classes {
+            check_endpoints(movable, providers, anchors, spec.name, c.param, c.endpoint_args)?
+        }
         if !create || option.is_some(group_row(h, subject.name) ?=> |e| DeploymentStore(take e)) {
             continue
         }
@@ -640,6 +712,7 @@ fn deployment_new_member(
     subject: operator.Precondition,
     spec: operator.Registration,
     create: bool,
+    earlier: Map[String, ()],
 ) -> Result[DeploymentMemberRow, DeploymentError] waits {
     let saved = operator.decode_ask(root.begin) ?=> |_| DeploymentInvalid("invalid root intent")
     let incarnation = if create {
@@ -691,7 +764,19 @@ fn deployment_new_member(
             if !create {
                 return Error(DeploymentConflict("unknown member \(subject.name)"))
             }
-            if let Some((kind, why)) = registration_policy_refusal(h, spec) {
+            // An earlier member of this very revision may not have registered yet.
+            // Registration always checks the real anchor before creating the group.
+            let check = if let Some(
+                edge,
+            ) = view spec
+                .affinity && edge.kind == RequireSameHost
+                && edge.anchor != spec.name
+                && map.contains(earlier, edge.anchor) {
+                registration_limits(h, spec)
+            } else {
+                registration_policy_refusal(h, spec)
+            }
+            if let Some((kind, take why)) = take check {
                 return Error(DeploymentRegistration(kind, take why))
             }
             DeploymentTarget(selection: None, recipe: list.new(), assets: None, generation: None)
@@ -1155,7 +1240,17 @@ fn deployment_record(
                 }
                 clone(m)
             },
-            None => deployment_new_member(h, previous, plan.name, root, id, subject, spec, create)?,
+            None => deployment_new_member(
+                h,
+                previous,
+                plan.name,
+                root,
+                id,
+                subject,
+                spec,
+                create,
+                names,
+            )?,
         }
         list.push(mut requests, take id)
         list.push(mut roots, take member)
@@ -2358,6 +2453,7 @@ fn deployment_rollback(h: Host, digest: Bytes) -> Result[operator.Answer, Deploy
                                     let mut spec = group_registration(h, member.name, g)?
                                     spec.memory = old.memory
                                     spec.args = clone(old.args)
+                                    spec.endpoint_args = clone(old.endpoint_args)
                                     spec.core_allowances = clone(old.core_allowances)
                                     spec.fronts = clone(old.fronts)
                                     take spec

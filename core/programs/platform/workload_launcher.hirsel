@@ -162,7 +162,9 @@ type Listener {
     address: Option[String],
     stream_address: Option[String],
     failure: Option[u64],
-    watched: bool
+    watched: bool,
+    // A forward reference holds the socket only until the provider registers or this expires.
+    reservation: Option[u64],
 }
 
 // The one Front of a group that accepts, by its child's process.
@@ -207,6 +209,7 @@ pub opaque type State {
     // Registered groups; true while one retires.
     groups: Map[launcher.Group, bool],
     listeners: List[Listener],
+    awaiting_endpoints: List[u64],
     fronts: Map[launcher.Group, Transfer],
     waiting: Map[launcher.Child, launcher.Launch],
     runs: Map[u64, Run],
@@ -259,6 +262,7 @@ pub fn initial() -> State {
         edge_certified: map.new(),
         groups: map.new(),
         listeners: list.new(),
+        awaiting_endpoints: [],
         fronts: map.new(),
         waiting: map.new(),
         runs: map.new(),
@@ -513,9 +517,6 @@ fn launch_next(mut l: State, effects: List[supervision.Effect], mut out: List[Ac
             if let NonePending = signal {
                 stopped = false
             }
-            if !stopped {
-                list.push(mut out, Resolve(op, image_of(launch)))
-            }
             map.insert(mut l.ops, clone(child), op)
             map.insert(
                 mut l.runs,
@@ -538,11 +539,163 @@ fn launch_next(mut l: State, effects: List[supervision.Effect], mut out: List[Ac
             )
             if stopped {
                 abandon(mut l, op, mut out)
+            } else {
+                resolve_start(mut l, op, true, mut out)
             }
             return true
         }
     }
     false
+}
+
+// Registering a release is serial. Reserve a later member's socket now, without
+// pretending the member has registered or asking whether it is ready.
+fn peer_listener(l: State, name: String) -> Option[u64] noalloc {
+    for i in 0u64 .. list.len(l.listeners) {
+        if l.listeners[i].group.name == name {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn endpoint_words(
+    mut l: State,
+    launch: launcher.Launch,
+    reserve: bool,
+    mut out: List[Action],
+) -> Result[Option[List[String]], String] {
+    let Some(args) = view launch.endpoint_args else {
+        return Ok(Some([]))
+    }
+    let mut words: List[String] = []
+    let mut pending = false
+    for a in args {
+        if a.address != "" {
+            list.push(mut words, clone(a.address))
+            continue
+        }
+        let why = "endpoint binding consumer=\(launch.group.name) argument=\(a.slot) provider=\(a.provider) export=\(a.export)"
+        if reserve && option.is_none(peer_listener(l, a.provider)) {
+            let g = launcher.Group(name: clone(a.provider), incarnation: 0)
+            let mut effects: List[Action] = []
+            bind(mut l, take g, a.listen, a.stream_listen, mut effects)
+            let Some(i) = peer_listener(l, a.provider) else {
+                return Error("\(why) could not reserve its listener")
+            }
+            let due = limit_due(l)
+            l.listeners[i].reservation = Some(due)
+            for effect in effects {
+                list.push(mut out, clone(effect))
+            }
+        }
+        let Some(i) = peer_listener(l, a.provider) else {
+            return Error("\(why) lost its listener")
+        }
+        let row = view l.listeners[i]
+        if row.asked != a.listen
+            || row.stream_asked != a.stream_listen
+            || map.get(l.groups, row.group) == Some(true)
+            || option.is_some(row.failure) {
+            return Error("\(why) has no matching listener")
+        }
+        if !complete(row) {
+            pending = true
+            continue
+        }
+        let address = if a.stream {
+            option.unwrap(clone(row.stream_address))
+        } else {
+            option.unwrap(clone(row.address))
+        }
+        if address == "" {
+            return Error("\(why) has no address")
+        }
+        list.push(
+            mut words,
+            if a.stream {
+                take address
+            } else {
+                "http://\(address)"
+            },
+        )
+    }
+    if pending {
+        Ok(None)
+    } else {
+        Ok(Some(take words))
+    }
+}
+
+fn resolve_start(mut l: State, op: u64, reserve: bool, mut out: List[Action]) {
+    let Some(take held) = take_run(mut l, op) else {
+        return
+    }
+    let mut run = take held
+    if let Resolving(true) = run.step {
+        put_run(mut l, op, take run)
+        abandon(mut l, op, mut out)
+        return
+    }
+    if option.is_some(run.launch.endpoint_args) {
+        match endpoint_words(mut l, run.launch, reserve, mut out) {
+            Error(take why) => {
+                put_run(mut l, op, take run)
+                refuse(mut l, op, Spawn(take why), mut out)
+                return
+            },
+            Ok(None) => {
+                put_run(mut l, op, take run)
+                list.push(mut l.awaiting_endpoints, op)
+                return
+            },
+            Ok(Some(take prefix)) => {
+                let mut args = take prefix
+                for word in run.launch.args {
+                    list.push(mut args, clone(word))
+                }
+                run.launch.args = take args
+            },
+        }
+    }
+    list.push(mut out, Resolve(op, image_of(run.launch)))
+    put_run(mut l, op, take run)
+}
+
+fn resume_endpoints(mut l: State, mut out: List[Action]) {
+    let pending = replace(mut l.awaiting_endpoints, [])
+    for op in pending {
+        resolve_start(mut l, op, false, mut out)
+    }
+}
+
+fn expire_endpoints(mut l: State, mut out: List[Action]) {
+    let mut expired: List[launcher.Group] = []
+    for row in l.listeners {
+        if let Some(due) = row.reservation && due <= l.now {
+            list.push(mut expired, clone(row.group))
+        }
+    }
+    for g in expired {
+        drop_listener(mut l, g, mut out)
+        for (_, run) in l.runs {
+            if let Some(args) = view run.launch.endpoint_args {
+                for a in args {
+                    if a.provider == g.name && a.address == "" {
+                        list.push(
+                            mut out,
+                            Complain(
+                                "endpoint binding consumer=\(run.child.group.name) argument=\(a.slot) provider=\(a.provider) export=\(a.export) expired before registration",
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+    }
+    if !list.is_empty(expired) {
+        resume_endpoints(mut l, mut out)
+    }
 }
 
 fn pump(mut l: State, mut out: List[Action]) {
@@ -2259,6 +2412,20 @@ fn bind(
             return
         }
     }
+    if let Some(i) = peer_listener(l, g.name) && option.is_some(l.listeners[i].reservation) {
+        if l.listeners[i].asked != address || l.listeners[i].stream_asked != stream {
+            tell(mut out, BindFailed(take g, "another address was reserved for this provider"))
+            return
+        }
+        l.listeners[i].group = clone(g)
+        l.listeners[i].reservation = None
+        if complete(l.listeners[i]) {
+            map.insert(mut l.groups, clone(g), false)
+            tell(mut out, bound(l.listeners[i]))
+            watch(mut l, g, mut out)
+        }
+        return
+    }
     for row in l.listeners {
         if row.group.name != g.name {
             continue
@@ -2342,6 +2509,7 @@ fn bind(
             },
             failure: None,
             watched: false,
+            reservation: None,
         ),
     )
 }
@@ -2389,9 +2557,17 @@ fn listener_bound(mut l: State, id: u64, answer: Result[u64, u64], mut out: List
         return
     }
     let g = clone(l.listeners[i].group)
+    let reserved = option.is_some(l.listeners[i].reservation)
     if let Some(errno) = l.listeners[i].failure {
         drop_listener(mut l, g, mut out)
-        tell(mut out, BindFailed(take g, "the address was refused (error \(errno))"))
+        if !reserved {
+            tell(mut out, BindFailed(take g, "the address was refused (error \(errno))"))
+        }
+        resume_endpoints(mut l, mut out)
+        return
+    }
+    resume_endpoints(mut l, mut out)
+    if reserved {
         return
     }
     map.insert(mut l.groups, clone(g), false)
@@ -2660,6 +2836,7 @@ fn evaluate_next(mut l: State, mut out: List[Action]) {
             continue
         }
         let order = launcher.Launch(
+            endpoint_args: None,
             group: clone(run.launch.group),
             assembly: clone(run.launch.assembly),
             args: list.new(),
@@ -2996,6 +3173,7 @@ pub fn asked(mut l: State, take request: launcher.Request) -> List[Action] {
             supervision.clear_front(mut l.supervisor, g)
             move_front(mut l, g, mut out)
             drop_listener(mut l, g, mut out)
+            resume_endpoints(mut l, mut out)
             let _ = map.remove(mut l.groups, g)
             release_calls(mut l, g, Refuse(STATUS_UNAVAILABLE), mut out)
             for c in group_children(l, g) {
@@ -3008,6 +3186,8 @@ pub fn asked(mut l: State, take request: launcher.Request) -> List[Action] {
             close_admissions(mut l, g, mut out)
             forget_fronts(mut l, g, mut out)
             let children = group_children(l, g)
+            drop_listener(mut l, g, mut out)
+            resume_endpoints(mut l, mut out)
             release_calls(mut l, g, Refuse(STATUS_GONE), mut out)
             if map.contains(l.groups, g) {
                 map.insert(mut l.groups, clone(g), true)
