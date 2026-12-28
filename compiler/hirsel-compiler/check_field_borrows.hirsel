@@ -13,6 +13,8 @@ type OriginStep: plain =
     | FromCall(callee: u64, slot: u64, value: u64)
 
 type BorrowPlan {
+    solved: u64,
+    changed: u64,
     uses: List[BorrowUse],
     origin_places: List[source.borrow_contract.ResultOrigin],
     steps: List[OriginStep],
@@ -50,6 +52,7 @@ type BorrowWalk {
     locals: List[TemplateLocal],
     local_shadow: List[u32],
     param_tokens: List[u32],
+    param_lengths: u64,
     param_slots: List[u32],
     param_tys: List[u32],
     param_shadow: List[u32],
@@ -63,6 +66,7 @@ type BorrowWalk {
     extra_reads: List[List[source.borrow_contract.FieldPath]],
     extra_writes: List[List[source.borrow_contract.FieldPath]],
     place_path: source.borrow_contract.FieldPath,
+    untracked_root: bool,
     ext_path: source.borrow_contract.FieldPath,
     bindings: Map[Bytes, u64],
     shadowed: List[Option[u64]],
@@ -111,16 +115,29 @@ fn field_binding(m: source.syntax.Module, w: BorrowWalk, n: u32) -> Option[u64] 
     ir.map_get(w.bindings, source.syntax.spelling(m, n))
 }
 
-fn lookup_param(m: source.syntax.Module, w: BorrowWalk, n: u32) -> Option[u64] {
+fn name_length_bit(m: source.syntax.Module, n: u32) -> u64 {
+    1u64 << (int.widen(source.lex.span_of(m.tokens[int.widen(n)]).len) & 63u64)
+}
+
+fn param_named(m: source.syntax.Module, w: BorrowWalk, n: u32) -> Option[u64] {
+    if w.param_lengths == 0 || (w.param_lengths & name_length_bit(m, n)) == 0 {
+        return None
+    }
     for p in 0u64 .. list.len(w.param_tokens) {
         if same_name(m, w.param_tokens[p], n) {
-            if w.param_shadow[p] != 0 {
-                return None
-            }
             return Some(p)
         }
     }
     None
+}
+
+fn lookup_param(m: source.syntax.Module, w: BorrowWalk, n: u32) -> Option[u64] {
+    let p = param_named(m, w, n)?
+    if w.param_shadow[p] == 0 {
+        Some(p)
+    } else {
+        None
+    }
 }
 
 fn inline_record_type(
@@ -156,10 +173,13 @@ fn borrow_place_rec(
     let f = m.functions[w.function]
     match source.syntax.expr(m, e) {
         Name(token: n) => {
-            let slot = lookup_param(m, w, n)?
+            let Some(slot) = lookup_param(m, w, n) else {
+                w.untracked_root = !w.track_origins
+                return None
+            }
             let k = w.param_slots[slot]
             let p = m.params[low(f.params) + int.widen(k)]
-            if direct_view(m, p.ty) {
+            if w.param_refined[int.widen(k)] && direct_view(m, p.ty) {
                 return Some((k, types.NO_TYPE, None))
             }
             let ty = w.param_tys[slot]
@@ -268,6 +288,7 @@ fn borrow_place(
     e: source.syntax.ExprId,
 ) -> Option[(u32, u32, Option[TemplateType])] {
     ir.clear(mut w.place_path)
+    w.untracked_root = false
     if let Some(local) = w.capture {
         if root_local(m, env.ctx, e) != Some(local) {
             return None
@@ -545,12 +566,9 @@ fn record_access(
 
 fn bind_source(m: source.syntax.Module, mut w: BorrowWalk, n: u32, values: Option[u64]) {
     let mut shadowed_param = NONE
-    for p in 0u64 .. list.len(w.param_tokens) {
-        if same_name(m, w.param_tokens[p], n) {
-            w.param_shadow[p] += 1
-            shadowed_param = ir.narrow(p)
-            break
-        }
+    if let Some(p) = param_named(m, w, n) {
+        w.param_shadow[p] += 1
+        shadowed_param = ir.narrow(p)
     }
     list.push(mut w.local_shadow, shadowed_param)
     if w.track_origins {
@@ -662,14 +680,43 @@ fn callee_may_be_direct(
     }
 }
 
-fn expr_may_hit_param(m: source.syntax.Module, w: BorrowWalk, e: source.syntax.ExprId) -> bool {
+type BorrowArgument: plain + key = NamedArgument(u64, u32) | PlaceArgument | OtherArgument
+
+// Index operands and returned origins still need the full walk.
+fn borrow_argument(
+    m: source.syntax.Module,
+    env: BorrowEnv,
+    mut w: BorrowWalk,
+    e: source.syntax.ExprId,
+) -> Option[BorrowArgument] {
+    let mut simple = !w.track_origins
     let mut cur = e
     loop {
         match source.syntax.expr(m, cur) {
-            Name(token: n) => return lookup_param(m, w, n) != None,
-            Field(base: b, ..) | Index(base: b, ..) | Ascribe(value: b, ..) => {
+            Name(token: n) => {
+                if let Some(slot) = lookup_param(m, w, n) {
+                    if simple
+                        && cur == e
+                        && w.param_tys[slot] != types.NO_TYPE
+                        && !w.param_refined[int.widen(w.param_slots[slot])] {
+                        return Some(NamedArgument(slot, n))
+                    }
+                    return Some(PlaceArgument)
+                }
+                return if simple {
+                    None
+                } else {
+                    Some(OtherArgument)
+                }
+            }
+            Field(base: b, ..) => {
                 cur = b
             }
+            Index(base: b, ..) | Ascribe(value: b, ..) => {
+                simple = false
+                cur = b
+            }
+            source.syntax.Literal(..) | Unit(..) if simple => return None,
             source.syntax.Literal(..)
                 | Unit(..)
                 | source.syntax.Unary(..)
@@ -700,7 +747,13 @@ fn expr_may_hit_param(m: source.syntax.Module, w: BorrowWalk, e: source.syntax.E
                 | source.syntax.SizeOf(..)
                 | source.syntax.Unset(..)
                 | source.syntax.Entered(..)
-                | source.syntax.Update(..) => return false,
+                | source.syntax.Update(..) => {
+                if simple && cur == e {
+                    let _ = borrow_expr(m, env, mut w, e)
+                    return None
+                }
+                return Some(OtherArgument)
+            }
         }
     }
 }
@@ -731,8 +784,15 @@ fn borrow_call(
     for i in 0u64 .. int.widen(args.len) {
         let a = arg(m, args, i)
         let mut access = DirectAccess(a.mode == source.syntax.MUT || a.mode == source.syntax.TAKE)
-        if a.mode != source.syntax.TAKE
-            && (w.capture != None || expr_may_hit_param(m, w, a.value)) {
+        let argument = if w.capture != None {
+            PlaceArgument
+        } else {
+            let Some(found) = borrow_argument(m, env, mut w, a.value) else {
+                continue
+            }
+            found
+        }
+        if a.mode != source.syntax.TAKE && argument != OtherArgument {
             if !resolved {
                 direct = template_callee(m, env.ctx, m.functions[w.function], w.locals, callee)
                 resolved = true
@@ -744,6 +804,14 @@ fn borrow_call(
                     access = CallAccess(callee: int.widen(g), slot: i, indirect: false)
                 }
             }
+        }
+        if let NamedArgument(slot, n) = argument {
+            let k = w.param_slots[slot]
+            if inline_record_type(m, env.ctx, w.param_tys[slot], None) == None {
+                access = indirect_access(access)
+            }
+            let _ = record_access(m, env, mut w, k, [], access, n)
+            continue
         }
         let Some(value) = borrow_operand(m, env, mut w, a.value, access) else {
             continue
@@ -835,6 +903,9 @@ fn borrow_operand(
             Some(v) => origin_step(mut w, StopPath(v)),
             None => None,
         }
+    }
+    if w.untracked_root {
+        return None
     }
     match source.syntax.expr(m, e) {
         Index(base: b, index: i, ..) => {
@@ -997,6 +1068,11 @@ fn borrow_expr(
     let mark = list.len(w.locals)
     let mut out: Option[u64] = None
     match source.syntax.expr(m, e) {
+        Name(token: n) if !w.track_origins && w.capture == None => {
+            let slot = lookup_param(m, w, n)?
+            let k = w.param_slots[slot]
+            return record_access(m, env, mut w, k, [], DirectAccess(false), n)
+        }
         Name(..)
             | Field(..)
             | Index(..) => return borrow_operand(m, env, mut w, e, DirectAccess(false)),
@@ -1283,6 +1359,7 @@ fn new_borrow_walk(n_callees: u64) -> BorrowWalk {
         locals: [],
         local_shadow: [],
         param_tokens: [],
+        param_lengths: 0,
         param_slots: [],
         param_tys: [],
         param_shadow: [],
@@ -1296,6 +1373,7 @@ fn new_borrow_walk(n_callees: u64) -> BorrowWalk {
         extra_reads: [],
         extra_writes: [],
         place_path: [],
+        untracked_root: false,
         ext_path: [],
         bindings: map.new(),
         shadowed: [],
@@ -1323,6 +1401,7 @@ fn reset_borrow_walk(
     ir.clear(mut w.locals)
     ir.clear(mut w.local_shadow)
     ir.clear(mut w.param_tokens)
+    w.param_lengths = 0
     ir.clear(mut w.param_slots)
     ir.clear(mut w.param_tys)
     ir.clear(mut w.param_shadow)
@@ -1387,14 +1466,7 @@ fn borrow_body(
         if !track {
             continue
         }
-        let mut dup = false
-        for prior in w.param_tokens {
-            if same_name(m, prior, p.name) {
-                dup = true
-                break
-            }
-        }
-        if dup {
+        if param_named(m, w, p.name) != None {
             continue
         }
         let ty = if has_sig {
@@ -1403,6 +1475,7 @@ fn borrow_body(
             types.NO_TYPE
         }
         list.push(mut w.param_tokens, p.name)
+        w.param_lengths |= name_length_bit(m, p.name)
         list.push(mut w.param_slots, ir.narrow(k))
         list.push(mut w.param_tys, ty)
         list.push(mut w.param_shadow, 0u32)
@@ -1685,15 +1758,90 @@ fn borrow_results(c: Ctx, plan: BorrowPlan) -> List[source.borrow_contract.Resul
     take results
 }
 
+// The last path no greater than the new one is its only possible covering
+// prefix in a sorted, prefix-free list. Its descendants, if any, are adjacent.
+fn access_position(
+    paths: List[source.borrow_contract.FieldPath],
+    path: source.borrow_contract.FieldPath,
+) -> u64 {
+    let mut lo = 0u64
+    let mut hi = list.len(paths)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if source.borrow_contract.path_compare(paths[mid], path) == Greater {
+            hi = mid
+        } else {
+            lo = mid + 1
+        }
+    }
+    lo
+}
+
+fn insert_access_path(
+    mut paths: List[source.borrow_contract.FieldPath],
+    path: source.borrow_contract.FieldPath,
+) {
+    let n = list.len(paths)
+    let lo = access_position(paths, path)
+    if lo > 0 && source.borrow_contract.path_is_prefix(paths[lo - 1], path) {
+        return
+    }
+    let mut end = lo
+    while end < n && source.borrow_contract.path_is_prefix(path, paths[end]) {
+        end += 1
+    }
+    if end == lo {
+        list.insert(mut paths, lo, clone(path))
+    } else {
+        paths[lo] = clone(path)
+        if end > lo + 1 {
+            let mut kept = lo + 1
+            for i in end .. n {
+                list.swap(mut paths, kept, i)
+                kept += 1
+            }
+            list.truncate(mut paths, kept)
+        }
+    }
+}
+
 fn extend_paths(
     mut out: List[source.borrow_contract.FieldPath],
     prefix: source.borrow_contract.FieldPath,
     paths: List[source.borrow_contract.FieldPath],
 ) {
+    if list.is_empty(paths) {
+        return
+    }
+    if !list.is_empty(out) && list.is_empty(out[0]) {
+        return
+    }
+    if list.is_empty(prefix) {
+        if list.is_empty(out) || list.is_empty(paths[0]) {
+            out = clone(paths)
+        } else {
+            // Both inputs are in field order. Advance once over covered
+            // paths instead of searching from the root for every field.
+            let mut j = 0u64
+            for p in paths {
+                while j < list.len(out) && out[j][0] < p[0] {
+                    j += 1
+                }
+                if j == list.len(out) || !source.borrow_contract.path_is_prefix(out[j], p) {
+                    insert_access_path(mut out, p)
+                }
+            }
+        }
+        return
+    }
+    let at = access_position(out, prefix)
+    if at > 0 && source.borrow_contract.path_is_prefix(out[at - 1], prefix) {
+        return
+    }
     for p in paths {
         let mut path = clone(prefix)
         list.append(mut path, p)
-        list.push(mut out, take path)
+        insert_access_path(mut out, path)
     }
 }
 
@@ -1711,22 +1859,37 @@ fn collect_access(c: Ctx, item: BorrowUse, mut out: source.borrow_contract.Param
         }
     }
     if write {
-        list.push(mut out.writes, clone(item.place.path))
+        insert_access_path(mut out.writes, item.place.path)
     } else {
-        list.push(mut out.reads, clone(item.place.path))
+        insert_access_path(mut out.reads, item.place.path)
     }
 }
 
 fn solve_borrow_body(
     m: source.syntax.Module,
     mut c: Ctx,
-    i: u64,
-    plan: BorrowPlan,
+    graph: BorrowGraph,
+    v: u64,
     widen: bool,
 ) -> Result[bool, Refusal] {
+    let plan = view graph.plans[v]
+    let i = graph.start + v
     let f = m.functions[i]
+    // Before widening, an inferred parameter only grows by union. Seed a
+    // revisit with the last answer, which already includes its direct uses.
+    let mut params: List[
+        source.borrow_contract.ParamAccess,
+    ] = list.with_capacity(list.len(plan.infer))
+    for k in 0u64 .. list.len(plan.infer) {
+        let old = view c.borrow_contracts[i].params[k]
+        if plan.infer[k] && !widen && (!list.is_empty(old.reads) || !list.is_empty(old.writes)) {
+            list.push(mut params, clone(old))
+        } else {
+            list.push(mut params, clone(plan.base_params[k]))
+        }
+    }
     let mut observed = source.borrow_contract.BorrowContract(
-        params: clone(plan.base_params),
+        params: take params,
         results: borrow_results(c, plan),
         source_result: f.source_result,
     )
@@ -1738,22 +1901,33 @@ fn solve_borrow_body(
         if !refined && !plan.infer[k] {
             continue
         }
-        if refined && bad == None {
-            let mut projected = empty_access()
-            collect_access(c, item, mut projected)
-            if !source.borrow_contract.access_covered_by(
-                projected,
-                c.borrow_contracts[i].params[k],
-            ) {
-                bad = Some((item.at, item.place.param))
+        // A prior solution already includes paths from unchanged callees.
+        // A self-call sees changes made at the end of its own turn.
+        if !refined && !widen && plan.solved != 0 {
+            if let CallAccess(
+                callee: g,
+                ..,
+            ) = item.action && graph.plans[g - graph.start].changed <= plan.solved {
+                continue
             }
         }
         collect_access(c, item, mut observed.params[k])
+        if refined
+            && bad == None
+            && !source.borrow_contract.access_covered_by(
+                observed.params[k],
+                c.borrow_contracts[i].params[k],
+            ) {
+            bad = Some((item.at, item.place.param))
+        }
         touched_any = true
     }
     if touched_any {
         for k in 0u64 .. list.len(plan.infer) {
-            source.borrow_contract.normalize_access(mut observed.params[k])
+            if !list.is_empty(observed.params[k].reads)
+                && !list.is_empty(observed.params[k].writes) {
+                source.borrow_contract.normalize_access(mut observed.params[k])
+            }
         }
     }
     if widen {
@@ -1778,21 +1952,23 @@ fn solve_borrow_body(
     field_ceiling(m, i, plan, observed, bad, c.borrow_contracts[i])?
     let mut changed = false
     for k in 0u64 .. list.len(plan.infer) {
-        if !plan.infer[k]
-            || source.borrow_contract.access_covered_by(
-                observed.params[k],
-                c.borrow_contracts[i].params[k],
-            ) {
+        if !plan.infer[k] {
             continue
         }
-        let a = replace(mut observed.params[k], empty_access())
         let old = view c.borrow_contracts[i].params[k]
-        let next = if list.is_empty(old.reads) && list.is_empty(old.writes) {
-            take a
+        if widen {
+            if source.borrow_contract.access_covered_by(observed.params[k], old) {
+                continue
+            }
+            c.borrow_contracts[i].params[
+                k
+            ] = source.borrow_contract.access_union(old, observed.params[k])
         } else {
-            source.borrow_contract.access_union(old, a)
+            if observed.params[k] == old {
+                continue
+            }
+            c.borrow_contracts[i].params[k] = replace(mut observed.params[k], empty_access())
         }
-        c.borrow_contracts[i].params[k] = take next
         changed = true
     }
     if plan.infer_result && !list.is_empty(observed.results) {
@@ -1831,7 +2007,7 @@ fn solve_borrow_group(
         if !self_call {
             let i = graph.start + v
             dirty[v] = false
-            let mut changed = solve_borrow_body(m, mut c, i, graph.plans[v], false)?
+            let mut changed = solve_borrow_body(m, mut c, graph, v, false)?
             if !list.is_empty(graph.plans[v].fallback)
                 && list.is_empty(c.borrow_contracts[i].results) {
                 c.borrow_contracts[i].results = replace(mut graph.plans[v].fallback, [])
@@ -1853,6 +2029,7 @@ fn solve_borrow_group(
         slots += int.widen(m.functions[graph.start + v].params.len) + 1
     }
     let mut round = 0u64
+    let mut revision = 1u64
     loop {
         round += 1
         for v in group {
@@ -1860,7 +2037,11 @@ fn solve_borrow_group(
                 continue
             }
             dirty[v] = false
-            if solve_borrow_body(m, mut c, graph.start + v, graph.plans[v], round > slots)? {
+            let changed = solve_borrow_body(m, mut c, graph, v, round > slots)?
+            graph.plans[v].solved = revision
+            if changed {
+                revision += 1
+                graph.plans[v].changed = revision
                 for caller in graph.callers[v] {
                     dirty[caller] = true
                 }
@@ -1898,6 +2079,8 @@ fn solve_borrow_group(
 
 fn empty_borrow_plan() -> BorrowPlan {
     BorrowPlan(
+        solved: 0,
+        changed: 0,
         uses: [],
         origin_places: [],
         steps: [],
