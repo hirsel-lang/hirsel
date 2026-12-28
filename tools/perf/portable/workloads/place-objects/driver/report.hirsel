@@ -1,0 +1,172 @@
+const LIMIT: u64 = 5000000000
+
+type Samples: send {
+    name: String,
+    planned: u64,
+    opened: u64,
+    sent: u64,
+    late: u64,
+    errors: u64,
+    refused: u64,
+    from_plan: List[u64],
+    from_send: List[u64],
+    hub_ns: u64,
+    open_ns: u64,
+    commit_ns: u64,
+}
+
+fn samples(name: String, planned: u64) -> Samples {
+    Samples(
+        name: clone(name),
+        planned,
+        opened: 0,
+        sent: 0,
+        late: 0,
+        errors: 0,
+        refused: 0,
+        from_plan: [],
+        from_send: [],
+        hub_ns: 0,
+        open_ns: 0,
+        commit_ns: 0,
+    )
+}
+
+fn record(mut s: Samples, planned: u64, sent: u64, done: u64, hub_ns: u64, open_ns: u64) {
+    list.push(mut s.from_plan, done - planned)
+    list.push(mut s.from_send, done - sent)
+    if done - planned > LIMIT {
+        s.late += 1
+    }
+    s.hub_ns += hub_ns
+    s.open_ns += open_ns
+    s.commit_ns += done - sent - hub_ns - open_ns
+}
+
+type Percentiles: codec {
+    p50: u64,
+    p95: u64,
+    p99: u64,
+}
+
+type Latency: codec {
+    planned: Percentiles,
+    send: Percentiles,
+}
+
+fn percentiles(take times: List[u64]) -> Percentiles {
+    let mut t = take times
+    std.list.sort(
+        mut t,
+        fn(a: u64, b: u64) -> Order {
+            std.order.cmp(a, b)
+        },
+    )
+    let n = list.len(t)
+    Percentiles(p50: t[(n * 50 - 1) / 100], p95: t[(n * 95 - 1) / 100], p99: t[(n * 99 - 1) / 100])
+}
+
+fn latency(s: Samples) -> Latency {
+    Latency(planned: percentiles(clone(s.from_plan)), send: percentiles(clone(s.from_send)))
+}
+
+type Case: codec {
+    name: String,
+    planned: u64,
+    opened: u64,
+    sent: u64,
+    unsent: u64,
+    acknowledged: u64,
+    late: u64,
+    errors: u64,
+    refusals: u64,
+    latency_ns: Latency,
+    hub_ns: u64,
+    open_ns: u64,
+    commit_ns: u64,
+}
+
+fn merge(mut total: Samples, s: Samples) {
+    total.opened += s.opened
+    total.sent += s.sent
+    total.errors += s.errors
+    total.refused += s.refused
+    total.late += s.late
+    total.hub_ns += s.hub_ns
+    total.open_ns += s.open_ns
+    total.commit_ns += s.commit_ns
+    list.append(mut total.from_plan, s.from_plan)
+    list.append(mut total.from_send, s.from_send)
+}
+
+fn json[T: codec](value: T) -> String {
+    let mut out = string.new()
+    let format: std.json.Format[T] = result.unwrap(std.json.interop(RejectUnknown))
+    result.unwrap(std.json.push_typed(mut out, format, value))
+    take out
+}
+
+fn report(
+    rows: List[Samples],
+    argv: Args,
+    out: Stdout,
+    evicted_count: u64,
+) -> Result[(), String] waits {
+    let mut total = samples("total", 0)
+    let mut cases: List[Case] = []
+    let mut ok = true
+    for s in rows {
+        let acknowledged = list.len(s.from_plan)
+        if acknowledged == 0
+            || s.opened < s.planned
+            || s.errors > 0
+            || (s.planned - acknowledged + s.late) * 100 > s.planned {
+            ok = false
+        }
+        total.planned += s.planned
+        merge(mut total, s)
+        if acknowledged > 0 {
+            list.push(
+                mut cases,
+                Case(
+                    name: clone(s.name),
+                    planned: s.planned,
+                    opened: s.opened,
+                    sent: s.sent,
+                    unsent: s.planned - s.sent,
+                    acknowledged,
+                    late: s.late,
+                    errors: s.errors,
+                    refusals: s.refused,
+                    latency_ns: latency(s),
+                    hub_ns: s.hub_ns,
+                    open_ns: s.open_ns,
+                    commit_ns: s.commit_ns,
+                ),
+            )
+        }
+    }
+    let row = option.unwrap(args.get(argv, 0))
+    let commit = option.unwrap(args.get(argv, 1))
+    let kit = option.unwrap(args.get(argv, 2))
+    let box_name = option.unwrap(args.get(argv, 3))
+    let load = option.unwrap(args.get(argv, 4))
+    let metadata = "\"row\":\"\(row)\",\"unit\":\"ns\",\"commit\":\"\(commit)\",\"kit\":\"\(kit)\",\"box\":\"\(box_name)\",\"load1\":\(load),\"topology\":\"loopback\",\"placement\":\"dedicated\",\"durability\":\"local-fsync\",\"limit_ns\":\(LIMIT)"
+    let counts = "\"planned\":\(total.planned),\"opened\":\(total.opened),\"sent\":\(total.sent),\"unsent\":\(total.planned - total.sent),\"acknowledged\":\(list.len(total.from_plan)),\"late\":\(total.late),\"errors\":\(total.errors),\"refusals\":\(total.refused)"
+    let woken = list.len(rows[1].from_plan) + list.len(rows[3].from_plan)
+    let states = "\"active\":0,\"idle\":0,\"parked\":0,\"evicted\":\(evicted_count),\"reawakened\":\(woken)"
+    if !ok || woken != evicted_count {
+        let _ = stdout.write(
+            out, "{\(metadata),\(counts),\(states),\"first_durable_ack\":false,\"qualified\":false}\n",
+        )
+        return Error("incomplete or late row")
+    }
+    let create = json(latency(rows[0]))
+    let wake = json(latency(rows[1]))
+    let measurements = json(cases)
+    stdout.write(
+        out, "{\(metadata),\(counts),\(states),\"qualified\":true,\"first_durable_ack\":true,\"create\":\(create),\"wake\":\(wake),\"cases\":\(measurements)}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}

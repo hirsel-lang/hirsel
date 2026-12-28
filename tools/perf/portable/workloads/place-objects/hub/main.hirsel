@@ -1,0 +1,448 @@
+type Handles: shareable + send {
+    unused: store.Table[u32, String],
+}
+
+type HubApp: send {
+    objects: places.Places,
+}
+
+fn schema(mut d: store.Declare) -> Result[Handles, store.Error] {
+    let mut unused = store.declare_table_with(
+        mut d,
+        "unused",
+        std.codec.key_u32(),
+        std.codec.of_string(),
+    )?
+    Ok(Handles(unused: store.finish(mut d, take unused)?))
+}
+
+fn count(_tx: store.Tx, _h: Handles, take _arg: ()) -> Result[runner.Answer[u64], Capacity] {
+    Ok(runner.Answer(value: 0u64, covers: runner.covers()))
+}
+
+fn admit(
+    _grant: (),
+    _host: places.PlaceKey,
+    take ask: runner.FrontConsult,
+) -> Result[runner.WireDecision, Capacity] waits {
+    let runner.FrontConsult(challenge: take challenge, credential: take credential) = take ask
+    let instance = admission_instance(credential)
+    let known = instance != 0u64
+    Ok(runner.WireDecision(
+        instance,
+        caller: store.Caller(issuer: 2u8, subject: clone(b"objects")),
+        rights: Calls(false),
+        expires_ms: if known {
+            challenge.deadline_ms
+        } else {
+            0u64
+        },
+        permitted: if known {
+            contract.main.exports()
+        } else {
+            list.new()
+        },
+        challenge: take challenge,
+    ))
+}
+
+fn admission_instance(credential: Option[Bytes]) -> u64 {
+    match credential {
+        Some(raw) => {
+            let prefix = b"Bearer objects:"
+            if list.len(raw) <= list.len(prefix) || !std.list.starts_with(raw, prefix) {
+                return 0u64
+            }
+            let mut instance = 0u64
+            for i in list.len(prefix) .. list.len(raw) {
+                if raw[i] < b'0' || raw[i] > b'9' {
+                    return 0u64
+                }
+                instance = instance * 10u64 + int.widen(raw[i] - b'0')
+            }
+            instance
+        },
+        None => 0u64,
+    }
+}
+
+fn place(mut reg: runner.Registry[(), Handles]) -> Result[(), runner.RegisterError] {
+    runner.place_entry(mut reg, SURFACE, code.describe(admit), 65536u64, runner.DEFAULT_STEPS)?
+    runner.on_front_policy(mut reg, code.describe(front_policy), 65536u64, runner.DEFAULT_STEPS)?
+    runner.query(mut reg, code.describe(count), runner.slots(), 4096u64, runner.DEFAULT_STEPS)
+}
+
+fn front_policy(mut _tx: store.Tx, _h: Handles, _cut: runner.FrontPolicyCut) -> Result[(), ()] {
+    Ok(())
+}
+
+fn hub_connect(seed: HubApp) -> HubApp {
+    HubApp(objects: seed.objects)
+}
+
+fn reply(status: u16, take body: String) -> Result[std.http.Outcome, std.http.HandlerError] {
+    Ok(Reply(std.http.response(status, string.into_bytes(take body), false)?))
+}
+
+const ROOM: places.Room = Process
+
+const SURFACE: String = "objects"
+
+const SURFACE_PATH: String = "/objects"
+
+const SUFFIX: String = "objects.objects.test"
+
+const ORIGIN: String = "https://hub.objects.test"
+
+fn authority(reach: places.Reach) -> String {
+    "\(places.key_text(reach.place)).\(SUFFIX)"
+}
+
+fn answer(reach: places.Reach, instance: u64) -> String {
+    "\(places.key_text(reach.place)) \(instance)"
+}
+
+fn expose(
+    objects: places.Places,
+    reach: places.Reach,
+) -> Result[places.Route, places.Refused] waits {
+    places.expose(
+        objects,
+        places.generation(objects),
+        reach.place,
+        WireOnly(
+            authority(reach),
+            string.from(SURFACE),
+            string.from(SURFACE_PATH),
+            [string.from(ORIGIN)],
+        ),
+        ByHub(string.from(SURFACE)),
+    )
+}
+
+fn intent(objects: places.Places, key: Bytes) -> places.Intent {
+    let digest = std.sha256.hash(key)
+    let mut operation = [0u8; 16]
+    for i in 0u64 .. 16u64 {
+        operation[i] = digest[i]
+    }
+    places.Intent(generation: places.generation(objects), operation)
+}
+
+fn granted(
+    reach: places.Reach,
+    take route: Result[places.Route, places.Refused],
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    match take route {
+        Ok(take route) => match places.grant(route, Calls(false)) {
+            Ok(instance) => reply(200u16, answer(reach, instance)),
+            Error(_) => reply(500u16, string.from("places.grant refused")),
+        },
+        Error(_) => reply(500u16, string.from("the publication refused")),
+    }
+}
+
+fn object_route(
+    req: std.http.Request,
+    _scratch: Region,
+    mut _out: std.http.Responder,
+    state: runner.HttpConnection[(), Handles, HubApp],
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let app = runner.http_app(state)
+    let Some(key) = std.http.field(req, b"x-object-key") else {
+        return reply(400u16, string.from("missing x-object-key"))
+    }
+    match places.ensure(app.objects, key, b"", ROOM, None, intent(app.objects, key)) {
+        Ok(Created(reach)) => granted(reach, expose(app.objects, reach)),
+        Ok(
+            Exists(reach),
+        ) => match places.endpoint(app.objects, places.generation(app.objects), reach.place) {
+            Ok(
+                Bound(_, publication, _, _),
+            ) => granted(
+                reach,
+                places.control(
+                    app.objects,
+                    places.generation(app.objects),
+                    reach.place,
+                    publication,
+                ),
+            ),
+            Ok(Private) => granted(reach, expose(app.objects, reach)),
+            Ok(Unavailable) | Error(_) => reply(500u16, string.from("places.endpoint refused")),
+        },
+        Error(Full(_)) => reply(503u16, string.from("full")),
+        Error(
+            Conflict
+                | Gone
+                | Denied
+                | Unavailable
+                | Unpublished
+                | Busy
+                | InDoubt
+                | RequestTooLarge
+                | NoFrontPolicy,
+        ) => reply(500u16, string.from("places.ensure refused")),
+    }
+}
+
+const SERVER_BYTES: u64 = 67108864
+
+const STATE_BYTES: u64 = 65536
+
+const REQUEST_BYTES: u64 = 65536
+
+const FRAME_BYTES: u64 = 65536
+
+const STREAM_QUEUE: u64 = 4
+
+fn hub_limits() -> std.http.Config {
+    std.http.Config(
+        sockets_max: 4096u64,
+        http_max: 128u64,
+        upgrades_max: 0u64,
+        conns_max: 128u64,
+        ip_sockets_max: 4096u64,
+        refuse_max: 64u64,
+        refuse_ms: 1000u64,
+        inbox_cap: 512u64,
+        head_max: 8192u64,
+        fields_max: 64u64,
+        pipeline_max: 8192u64,
+        body_inline: 16384u64,
+        body_max: 4096u64,
+        out_cap: 1024u64,
+        handler_bytes: 65536u64,
+        first_head_ms: 5000u64,
+        idle_ms: 30000u64,
+        head_ms: 5000u64,
+        body_ms: 5000u64,
+        handler_ms: 10000u64,
+        write_ms: 5000u64,
+        drain_ms: 500u64,
+        linger_ms: 5u64,
+        drain_max: 1024u64,
+        streams_max: 0u64,
+        state_max: 0u64,
+        reads_max: 0u64,
+        heartbeat_ms: 0u64,
+        lease: std.stream.DEFAULT_LEASE,
+    )
+}
+
+fn hub_relay() -> runner.RelayConfig {
+    runner.RelayConfig(http_max: 4u64, sends_max: 4u64, positions_max: 4u64, arg_max: 4096u64)
+}
+
+fn hub_startup_limits() -> runner.HttpStartupLimits {
+    let l = hub_limits()
+    let r = hub_relay()
+    runner.HttpStartupLimits(
+        sockets_max: l.sockets_max,
+        http_max: l.http_max,
+        upgrades_max: l.upgrades_max,
+        conns_max: l.conns_max,
+        ip_sockets_max: l.ip_sockets_max,
+        refuse_max: l.refuse_max,
+        refuse_ms: l.refuse_ms,
+        inbox_cap: l.inbox_cap,
+        head_max: l.head_max,
+        fields_max: l.fields_max,
+        pipeline_max: l.pipeline_max,
+        body_inline: l.body_inline,
+        body_max: l.body_max,
+        out_cap: l.out_cap,
+        handler_bytes: l.handler_bytes,
+        first_head_ms: l.first_head_ms,
+        idle_ms: l.idle_ms,
+        head_ms: l.head_ms,
+        body_ms: l.body_ms,
+        handler_ms: l.handler_ms,
+        write_ms: l.write_ms,
+        drain_ms: l.drain_ms,
+        linger_ms: l.linger_ms,
+        drain_max: l.drain_max,
+        streams_max: l.streams_max,
+        state_max: l.state_max,
+        reads_max: l.reads_max,
+        heartbeat_ms: l.heartbeat_ms,
+        relay_http_max: r.http_max,
+        relay_sends_max: r.sends_max,
+        relay_positions_max: r.positions_max,
+        relay_arg_max: r.arg_max,
+        server_bytes: Some(SERVER_BYTES),
+        state_bytes: Some(STATE_BYTES),
+        request_bytes: Some(REQUEST_BYTES),
+        subscription_read_bytes: None,
+        frame_bytes: Some(FRAME_BYTES),
+        stream_queue: Some(STREAM_QUEUE),
+    )
+}
+
+fn hub_http(errors: Stderr, objects: places.Places) -> runner.PlaceHttp[(), Handles, HubApp] {
+    let mut raw: std.router.Builder[
+        runner.HttpConnection[(), Handles, HubApp],
+    ] = std.router.builder()
+    result.unwrap(std.router.add(mut raw, "POST", "/object", std.router.raw(object_route)))
+    runner.PlaceHttp(
+        settings: runner.DriverHttp(
+            raw: take raw,
+            app: runner.HttpApp(seed: HubApp(objects), connect: hub_connect, drive: None),
+            managed: list.new(),
+            fallback: None,
+            http: hub_limits(),
+            relay: hub_relay(),
+            server_bytes: Some(SERVER_BYTES),
+            state_bytes: Some(STATE_BYTES),
+            request_bytes: Some(REQUEST_BYTES),
+            subscription_read_bytes: None,
+            frame_bytes: Some(FRAME_BYTES),
+            stream_queue: Some(STREAM_QUEUE),
+            services: runner.no_services(),
+        ),
+        err: errors,
+    )
+}
+
+type HubInputs: send {
+    errors: Stderr,
+    objects: places.Places,
+}
+
+fn admit_grant(_seed: (), _h: Handles, _input: ()) -> Result[(), Capacity] {
+    Ok(())
+}
+
+fn admission_calls() -> runner.CallMintPlan {
+    let mut entries = runner.triggers.empty_entries()
+    result
+        .unwrap(runner.triggers.allow(
+        mut entries,
+        result.unwrap(runner.triggers.place_entry(admit)),
+    ))
+    runner.CallMintPlan(
+        mint: runner.MintFact(
+            identity: clone(code.identity(code.describe(admit_grant))),
+            mint_bytes: 4096u64,
+            mint_steps: runner.DEFAULT_STEPS,
+            slots: list.new(),
+        ),
+        hub: Some(runner.GroupFact(
+            entries: runner.triggers.entry_facts(take entries),
+            slots: list.new(),
+        )),
+    )
+}
+
+fn startup() -> FrozenBytes {
+    let mut plan = runner.empty_startup(1048576u64, 4u64, Some(8388608u64))
+    plan
+        .needs = [
+        runner.ProviderNeed(slot: 5u32, kind: "Stderr", purpose: "http", operations: ["write"]),
+        runner.ProviderNeed(
+            slot: 6u32,
+            kind: "Places",
+            purpose: "http",
+            operations: ["ensure", "expose"],
+        ),
+    ]
+    plan
+        .http = Some(runner.HttpFact(
+        identities: [clone(code.identity(code.describe(hub_connect)))],
+        routes: [("POST", "/object", clone(code.identity(code.describe(object_route))))],
+        slots: [5u32, 6u32],
+        limits: hub_startup_limits(),
+    ))
+    plan.calls = Some(admission_calls())
+    runner.freeze_startup(Fixed(take plan))
+}
+
+fn provide(
+    _plan: runner.Closed,
+    take inputs: HubInputs,
+) -> Result[runner.StartupLive[(), Handles, (), HubApp], Exit] {
+    Ok(runner.StartupLive(
+        wire: None,
+        http: Some(hub_http(inputs.errors, inputs.objects)),
+        triggers: None,
+        members: None,
+        claim: None,
+        call: Some(runner.LiveMint(seed: (), mint: code.describe(admit_grant))),
+    ))
+}
+
+fn session_config() -> runner.WireConfig {
+    let mut session = runner.wire_defaults(65536u64, std.http_origin.native_origin())
+    session.n_pool = 33554432u64
+    take session
+}
+
+fn place_setup(
+    dir: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    args: Args,
+) -> Result[runner.HostedBase[(), Handles], Exit] {
+    Ok(runner.HostedBase(
+        directory: dir,
+        sizes: store.default_settings(),
+        selection: runner.launch_selection(args)?,
+        place: code.describe(place),
+        schema: code.describe(schema),
+        session: session_config(),
+        proxies: list.new(),
+        tasks,
+        clock,
+        random,
+        stop: runner.Stop(lag_ms: 0u64, grace_ms: 2000u64),
+        idle: None,
+    ))
+}
+
+pub fn main(
+    dir: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    args: Args,
+    errors: Stderr,
+    objects: places.Places,
+    _input: Stdin,
+) -> Result[(), Exit] waits {
+    let Some(
+        _,
+    ) = runner.launch_factory(
+        clock,
+        code.describe(place),
+        code.describe(schema),
+        code.describe(startup),
+        code.describe(serve),
+    )? else {
+        return Ok(())
+    }
+    let _ = errors
+    let _ = objects
+    runner.store_hosted(place_setup(dir, clock, random, tasks, args)?, args)
+}
+
+fn serve(
+    dir: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    args: Args,
+    errors: Stderr,
+    objects: places.Places,
+    _input: Stdin,
+    entry: places.ServingEntry,
+) -> Result[(), Exit] waits {
+    runner.serve_checked(
+        entry,
+        args,
+        place_setup(dir, clock, random, tasks, args)?,
+        code.describe(provide),
+        HubInputs(errors, objects),
+        None,
+    )
+}

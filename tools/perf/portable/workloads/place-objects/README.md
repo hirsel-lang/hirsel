@@ -1,0 +1,35 @@
+# Keyed Places
+
+Use a Linux machine with cgroup v2, user systemd with delegation, bubblewrap,
+GNU Make, Python 3, procps and a kit with host-run and platform_main.
+From the repository root run
+
+```
+make -s -C tools/perf/portable/workloads/place-objects prepare
+make -s -C tools/perf/portable/workloads/place-objects small
+make -s -C tools/perf/portable/workloads/place-objects full
+```
+
+Preparation builds the recipes and the Hirsel driver, then deploys to an
+isolated loopback host. Each row restarts that host in its own network and PID
+namespace. Use the same absolute BUILD directory for setup and both rows.
+The default is `~/.cache/hirsel-scratch/place-objects`. Use a new preparation
+after changing the kit or App. The directory includes the local host state
+and operator configuration. Keep it private and discard it after the run.
+
+The Hub maps a key to a Place with its own process and Store. The driver
+requests a route, opens a managed Wire session and checks the result of a
+committed Store transaction. It keeps its own count, key-specific payload
+digest and birth name. The keyed case measures two more updates on the open
+session. A separate read checks the final count. Create and wake span the
+Hub request through the first durable reply. At wake that reply must include
+the old count and a digest over the stored bytes. The two payload sizes are
+1 KiB and 1 MiB. The small and full rows use 24 and 1,000 keys of 1 KiB
+respectively and another two keys of 1 MiB.
+
+All times are nanoseconds. The case totals split the caller's elapsed time
+between obtaining the route, opening the session and completing the transaction.
+The last interval includes Wire transfer and decoding. The driver reports
+nearest-rank percentiles. A missing admission, incorrect answer or more than
+1% incomplete or over five seconds in a case fails the row. The top-level
+create and wake percentiles describe the 1 KiB case.

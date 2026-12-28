@@ -1,0 +1,196 @@
+type Client: send {
+    n: Net,
+    c: Clock,
+    random: Random,
+    want: runner.Want,
+}
+
+type Session: send {
+    socket: std.wsock.Connected,
+    birth: String,
+    next: u64,
+    hub_ns: u64,
+    open_ns: u64,
+}
+
+fn route(client: Client, key: u64, until: u64) -> Result[(String, String), String] waits {
+    let addr = result.unwrap(std.net.parse_addr("127.0.0.1:18881"))
+    let mut hub = std.http_client.open(client.n, addr, "hub.objects.test", client.c, until)
+        ?=> |_| "hub connect"
+    let req = std.http_client.Request(
+        method: "POST",
+        target: "/object",
+        headers: [
+            std.http_client.Header(
+                name: "x-object-key",
+                value: Public(string.into_bytes("k\(key)")),
+            ),
+        ],
+        body: Fixed(0),
+    )
+    std.http_client.start(mut hub, req, until) ?=> |_| "hub send"
+    std.http_client.finish_request(mut hub, 1024) ?=> |_| "hub response"
+    let status = std.http_client.status(std.http_client.head(hub))
+    let mut body: Bytes = list.with_capacity(1024)
+    while (std.http_client.read(mut hub, mut body) ?=> |_| "hub body") != 0 {}
+    let text = string.from_utf8(take body) ?=> |_| "invalid route"
+    if status != 200 {
+        return Error("hub \(status) \(text)")
+    }
+    let Some((birth, instance)) = string.split_once(text, " ") else {
+        return Error("missing instance")
+    }
+    Ok((clone(birth), "objects:\(instance)"))
+}
+
+fn send(
+    mut s: std.wsock.Connected,
+    c: Clock,
+    take frame: runner.Frame,
+) -> Result[(), String] waits {
+    let mut raw: Bytes = []
+    std.codec.encode(std.codec.of(), mut raw, frame) ?=> |_| "encode frame"
+    runner.wire_client.send(mut s.writer, mut s.outgoing, 2u8, raw, c) ?=> |_| "write frame"
+    Ok(())
+}
+
+fn receive(mut s: std.wsock.Connected, c: Clock, end: u64) -> Result[runner.Frame, String] waits {
+    Ok(
+        runner.wire_client.receive(mut s.reader, mut s.writer, mut s.outgoing, c, At(c, end))
+            ?=> |_| "read frame",
+    )
+}
+
+fn welcome(mut s: std.wsock.Connected, client: Client, end: u64) -> Result[(), String] waits {
+    let want = view client.want
+    let ask = runner.Want(
+        identity: clone(want.identity),
+        args_fp: want.args_fp,
+        result_fp: want.result_fp,
+        recovery: want.recovery,
+    )
+    send(mut s, client.c, Hello([take ask], runner.wire_client.one_call(65536), None, 65536))?
+    let Message(
+        take raw,
+    ) = std.wsock.read(mut s.reader, At(client.c, end)) ?=> |_| "read welcome" else {
+        return Error("no welcome")
+    }
+    let n = list.len(raw)
+    if n < 3 || raw[n - 2] != 2 || raw[n - 1] != 0 {
+        return Error("missing call permission")
+    }
+    let frame: runner.Frame = std.codec.decode(std.codec.of(), list.slice(raw, 0, n - 2))
+        ?=> |_| "invalid welcome"
+    let Welcome(caller, 1, credit, ..) = frame else {
+        return Error("admission refused")
+    }
+    if caller.subject != b"objects" || caller.issuer != 2 || credit.share_calls == 0 {
+        return Error("wrong principal or no credit")
+    }
+    let Placed(Ready(0)) = receive(mut s, client.c, end)? else {
+        return Error("transaction unavailable")
+    }
+    Ok(())
+}
+
+fn connect(client: Client, key: u64) -> Result[Session, String] waits {
+    let start = host.mono_ns(client.c)
+    let end = std.clock.deadline_after_ms(start, 15000)
+    let (take birth, token) = route(client, key, end)?
+    let granted = host.mono_ns(client.c)
+    let addr = result.unwrap(std.net.parse_addr("127.0.0.1:18880"))
+    let socket = host.connect(client.n, addr, At(client.c, end)) ?=> |_| "edge connect"
+    let (take r, take w) = net.split(take socket)
+    let mut nonce: Bytes = list.with_capacity(16)
+    host.random(client.random, mut nonce)
+    let headers: List[
+        std.websocket.Header,
+    ] = [std.websocket.Header(name: "Origin", value: b"https://hub.objects.test")]
+    let offer = std.websocket.offer_bearer(
+        "\(birth).objects.objects.test",
+        "/objects",
+        ["hirsel.18"],
+        headers,
+        nonce,
+        string.as_bytes(token),
+    )
+        ?=> |_| "bad offer"
+    let opened = std.websocket.open(take r, take w, take offer, client.c, end)
+        ?=> |e| match e {
+            HttpStatus(status) => "upgrade \(status)",
+            InvalidUrl
+                | InvalidRequest
+                | HeadTooLarge
+                | BadResponse
+                | UnexpectedProtocol
+                | UnexpectedExtension(_)
+                | MissingTrust
+                | NoAddress
+                | Network(_)
+                | UnexpectedEof
+                | InvalidFrame(_)
+                | Protocol(_)
+                | Closed => "upgrade failed",
+        }
+    if opened.protocol != Some("hirsel.18") || opened.cursor != list.len(opened.read_ahead) {
+        return Error("wrong managed protocol")
+    }
+    let mut config = std.wsock.defaults(std.http_origin.native_origin())
+    config.max_frame = 65536
+    let std.websocket.Opened(input: take input, output: take output, ..) = take opened
+    let mut s = std.wsock.admitted_client(
+        Stream(take input),
+        Stream(take output),
+        config,
+        client.c,
+        client.random,
+    )
+        ?=> |_| "socket setup"
+    welcome(mut s, client, end)?
+    Ok(Session(
+        socket: take s,
+        birth: take birth,
+        next: 1,
+        hub_ns: granted - start,
+        open_ns: host.mono_ns(client.c) - granted,
+    ))
+}
+
+fn issue(mut s: Session, c: Clock, op: contract.main.Request) -> Result[(), String] waits {
+    let mut arg: Bytes = []
+    std.codec.encode(std.codec.of(), mut arg, op) ?=> |_| "encode request"
+    let item = runner.LocalItem(id: s.next, slot: 0, deadline_ms: 10000, arg: take arg, trace: None)
+    send(mut s.socket, c, Call([runner.inline_local(take item)], []))
+}
+
+fn answer(mut s: Session, c: Clock) -> Result[contract.main.Answer, String] waits {
+    let end = std.clock.deadline_after_ms(host.mono_ns(c), 15000)
+    let Batch(_, Holder, _, _, _, local, _, None, None) = receive(mut s.socket, c, end)? else {
+        return Error("missing transaction result")
+    }
+    if list.len(local) != 1 || local[0].id != s.next {
+        return Error("out-of-order response")
+    }
+    s.next += 1
+    let Returned(raw) = view local[0].outcome else {
+        return Error("transaction \(result.unwrap(std.json.text(local[0].outcome)))")
+    }
+    let decoded: Result[
+        contract.main.Answer,
+        u32,
+    ] = std.codec.decode(std.codec.of(), raw) ?=> |_| "decode answer"
+    Ok(decoded ?=> |code| "object error \(code)")
+}
+
+fn credit(mut s: Session, c: Clock) -> Result[(), String] waits {
+    let Credit(
+        1,
+        grant,
+    ) = receive(mut s.socket, c, std.clock.deadline_after_ms(host.mono_ns(c), 5000))? else {
+        return Error("missing credit")
+    }
+    if grant.share_calls == 0 {
+        return Error("no credit")
+    }
+    Ok(())
+}

@@ -1,0 +1,254 @@
+fn client(n: Net, c: Clock, random: Random) -> Client {
+    let exported = contract.main.exports()
+    let x = view exported[0]
+    Client(
+        n,
+        c,
+        random,
+        want: runner.Want(
+            identity: clone(x.identity),
+            args_fp: x.args_fp,
+            result_fp: x.result_fp,
+            recovery: x.recovery,
+        ),
+    )
+}
+
+type Context: send {
+    n: Net,
+    c: Clock,
+    random: Random,
+    t: Tasks,
+    input: Stdin,
+    out: Stdout,
+    err: Stderr,
+}
+
+fn supervise(ctx: Context, command: String) -> Result[(), String] waits {
+    stdout.write(ctx.out, "\(command)\n") ?=> |_| "cannot request observation"
+    let mut lines = std.io.lines(Stdin(ctx.input), 128)
+    let mut response = string.new()
+    if !(std.io.read_line(mut lines, mut response) ?=> |_| "supervisor input")
+        || string.trim(response) != "ok" {
+        return Error("missing host evidence")
+    }
+    Ok(())
+}
+
+type Expected: send {
+    key: u64,
+    count: u64,
+    size: u64,
+    digest: Inline[u8, 32],
+    birth: String,
+}
+
+fn initial(key: u64, size: u64) -> Expected {
+    let mut payload: Bytes = list.with_capacity(size)
+    list.put_word_le(mut payload, key)
+    let fill: u8 = int.truncate(key)
+    list.fill(mut payload, size - 8, fill)
+    Expected(key, count: 0, size, digest: std.sha256.hash(payload), birth: "")
+}
+
+fn checked(got: contract.main.Answer, want: Expected, request: u64) -> Result[(), String] {
+    let expected = if request == 0 {
+        want.count
+    } else {
+        want.count + 1
+    }
+    if got.key != want.key
+        || got.request != request
+        || got.before != want.count
+        || got.count != expected
+        || got.bytes != want.size
+        || got.digest != want.digest {
+        return Error(
+            "key \(want.key) request \(request) expected \(want.count) -> \(expected), \(want.size) bytes, got \(got.before) -> \(got.count), \(got.bytes) bytes",
+        )
+    }
+    Ok(())
+}
+
+fn visit(
+    api: Client,
+    mut want: Expected,
+    mut cold: Samples,
+    mut keyed: Samples,
+) -> Result[(), String] waits {
+    let first = host.mono_ns(api.c)
+    let mut s = connect(api, want.key)
+        ?=> |why| {
+            cold.refused += 1
+            why
+        }
+    if want.count == 0 {
+        want.birth = clone(s.birth)
+    } else if want.birth != s.birth {
+        return Error("different birth for key \(want.key)")
+    }
+    let creating = want.count == 0
+    let rounds = if creating {
+        3u64
+    } else {
+        1u64
+    }
+    for i in 0 .. rounds {
+        let start = if i == 0 {
+            first
+        } else {
+            host.mono_ns(api.c)
+        }
+        let request = want.count + 1
+        let op = contract.main.Request(
+            key: want.key,
+            request,
+            size: if want.count == 0 {
+                want.size
+            } else {
+                0
+            },
+        )
+        if i == 0 {
+            cold.opened += 1
+        } else {
+            keyed.opened += 1
+        }
+        issue(mut s, api.c, op)?
+        if i == 0 {
+            cold.sent += 1
+        } else {
+            keyed.sent += 1
+        }
+        let got = answer(mut s, api.c)?
+        let end = host.mono_ns(api.c)
+        checked(got, want, request)?
+        want.count += 1
+        if i == 0 {
+            record(mut cold, start, start, end, s.hub_ns, s.open_ns)
+        } else {
+            record(mut keyed, start, start, end, 0, 0)
+        }
+        credit(mut s, api.c)?
+    }
+    issue(mut s, api.c, contract.main.Request(key: want.key, request: 0, size: 0))?
+    checked(answer(mut s, api.c)?, want, 0)?
+    credit(mut s, api.c)
+}
+
+type Visit: send {
+    key: Expected,
+    cold: Samples,
+    keyed: Samples,
+    result: Result[(), String],
+}
+
+fn worker(n: Net, c: Clock, random: Random, take key: Expected) -> Visit waits {
+    let mut want = take key
+    let mut cold = samples("", 1)
+    let mut keyed = samples("", 2)
+    let result = visit(client(n, c, random), mut want, mut cold, mut keyed)
+    Visit(key: take want, cold: take cold, keyed: take keyed, result: take result)
+}
+
+fn batch(
+    ctx: Context,
+    take keys: List[Expected],
+    mut cold: Samples,
+    mut keyed: Samples,
+) -> Result[List[Expected], String] waits {
+    let visits = std.task.map(
+        6,
+        take keys,
+        fn(take key) {
+            task.spawn(ctx.t, bytes 16777216, ctx.n, ctx.c, ctx.random, take key, worker)
+        },
+    )
+    let mut stored: List[Expected] = []
+    let mut failure: Option[String] = None
+    for take v in take visits {
+        merge(mut cold, v.cold)
+        merge(mut keyed, v.keyed)
+        if let Error(why) = v.result {
+            cold.errors += 1
+            if option.is_none(failure) {
+                failure = Some(clone(why))
+            }
+        }
+        let Visit(key: take key, ..) = take v
+        list.push(mut stored, take key)
+    }
+    if let Some(why) = failure {
+        return Error(clone(why))
+    }
+    Ok(take stored)
+}
+
+fn evicted(ctx: Context, keys: List[Expected]) -> Result[(), String] waits {
+    let mut births: List[String] = []
+    for k in keys {
+        list.push(mut births, clone(k.birth))
+    }
+    host.sleep_until(ctx.c, std.clock.deadline_after_ms(host.mono_ns(ctx.c), 7500))
+    supervise(ctx, "evicted \(result.unwrap(std.json.text(births)))")
+}
+
+fn cycle(
+    ctx: Context,
+    base: u64,
+    size: u64,
+    mut create: Samples,
+    mut wake: Samples,
+    mut keyed: Samples,
+    mut observed: u64,
+) -> Result[(), String] waits {
+    let mut keys: List[Expected] = []
+    for i in 1 .. create.planned + 1 {
+        list.push(mut keys, initial(base + size + i, size))
+    }
+    let stored = batch(ctx, take keys, mut create, mut keyed)?
+    evicted(ctx, stored)?
+    observed += list.len(stored)
+    let _ = batch(ctx, take stored, mut wake, mut keyed)?
+    Ok(())
+}
+
+fn run(ctx: Context, argv: Args) -> Result[(), String] waits {
+    let count = match args.get(argv, 0) {
+        Some("small") => 24u64,
+        Some("full") => 1000u64,
+        Some(_) | None => return Error("expected small or full"),
+    }
+    let base = host.mono_ns(ctx.c)
+    let mut keyed = samples("keyed", (count + 2) * 2)
+    let mut create = samples("new-1024", count)
+    let mut wake = samples("wake-1024", count)
+    let mut large = samples("new-1048576", 2)
+    let mut restored = samples("wake-1048576", 2)
+    let mut observed = 0u64
+    let mut done = cycle(ctx, base, 1024, mut create, mut wake, mut keyed, mut observed)
+    if let Ok(()) = done {
+        done = cycle(ctx, base, 1048576, mut large, mut restored, mut keyed, mut observed)
+    }
+    if let Error(why) = done {
+        let _ = stderr.write(ctx.err, "\(why)\n")
+    }
+    report([take create, take wake, take large, take restored, take keyed], argv, ctx.out, observed)
+}
+
+pub fn main(
+    argv: Args,
+    t: Tasks,
+    c: Clock,
+    random: Random,
+    n: Net,
+    input: Stdin,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    if let Error(why) = run(Context(n, c, random, t, input, out, err), argv) {
+        let _ = stderr.write(err, "\(why)\n")
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}
