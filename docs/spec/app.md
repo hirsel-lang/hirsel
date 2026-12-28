@@ -136,12 +136,7 @@ app.new("sites", [
 
 | Declaration | Refusal |
 |---|---|
-| Two holders of one configuration | `host cannot share one configuration between Places` |
-| `app.manage` or `app.publish` on a Place without the matching `app.create` | `host cannot separate creation from management` or `host cannot separate creation from publication` |
-| `app.manage` on a hosted Place missing a right other than `Fork` | `host cannot withhold the Places right NAME` |
-| `app.manage` giving a created Place `Grant`, `End`, `Status`, `Control` or `Refer` | `host cannot give a created Place the Places right NAME` |
 | `app.rooms` absent or naming both rooms | `host cannot let a birth select its room` |
-| A creation chain with more than two `app.create` steps | `host cannot nest creation capabilities below a created Place` |
 | `app.surface` serving `app.Assets` on a configuration without `app.publish` | `host cannot serve browser assets from a created Place without app.publish` |
 | Two `app.surface` declarations on one configuration | `host serves one surface of a created Place` |
 | `app.host(place, app.Packed)` | `host requires the Process room for a hosted Place` |
@@ -159,13 +154,16 @@ app.grants(site, [
 
 The operator approves each parameter, vault name and set of uses with the App. A child can omit a grant or request fewer uses for the same parameter and source. Every child of the class shares the named secret. **Whoever can publish code into the class can run code that reads the secret.** The host resolves the name from its vault at each start and refuses a missing name before starting the child. The App and its publication carry only the binding.
 
-A configuration that a hosted Place creates can hold `app.create`, `app.manage` and `app.publish` over another configuration. The host enforces its rights for each birth:
+#### Places authority at run time
 
-- The host checks the active configuration on every request. It uses the serving caller's own rights. A hosted Place has no implicit right over a class that it registers for another Place.
-- `List` covers listing and inspection. `Link` opens a link and `Refer` confirms a reference. `Control` exposes a service or reopens its route, `Grant` issues an instance, `End` ends it and `Status` reads its status or resolves its endpoint. The registering group remains the admission handler.
-- `Remove` retires a birth, `Upgrade` changes its version, and `Fork` permits cuts and forks. Only a publisher may stage files or publish.
-- Each birth can hold at most the `app.create` limit, and all births together share it. `app.publish` limits its published versions in the same way.
-- The class belongs to the hosted Place at the start of the chain. The host admits that Place only if its program also takes a `Places` parameter with the second configuration's key. Registration alone grants no operations on those births.
+Each configuration belongs to the App. The first hosted creator in declaration order registers the connected set of configurations. Connections include creation, management and publication. Only the parameters a caller uses need to be bound in its program. A registrar gains no rights over the other configurations in a chain.
+
+- The host checks the active configuration on every request. It identifies the serving member or live birth and checks its own rights, independently of the rights of its creator. A grant to a configuration applies to every live birth of that configuration.
+- `app.create` permits ensuring, listing and inspection. `List` alone permits listing and inspection. `Link` opens a link and `Refer` confirms a reference.
+- `Control` exposes a service or reopens its route, `Grant` issues an instance, `End` ends it and `Status` reads its status or resolves its endpoint. The registering group handles admission for a surface that requests it.
+- `Remove` retires a birth, `Upgrade` changes its version, and `Fork` permits cuts and forks. Only a publisher may stage files or publish. Creators and upgraders can select a version that another holder published within this configuration.
+- All holders address the same birth by key. Each live birth occupies one slot in the configuration, including while its creator is absent. Repeating an ensure for the same birth spends no second slot. Retirement returns the slot. The publication limit likewise bounds the retained versions of the whole configuration.
+- An update that drops a holder revokes its operations. Its births survive and remain available to the remaining holders under the same registration. Removing the registration closes its namespace. Existing births continue to run and count there. A replacement registration starts its own namespace and cannot take over the old births.
 
 ## APP-2: Discovery and selection
 

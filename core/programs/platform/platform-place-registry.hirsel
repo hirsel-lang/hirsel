@@ -34,7 +34,8 @@ pub type PlaceNamespace: codec + send {
     calls_held: u64,
     withdrawals: u64,
     operations: u64,
-    revision: u64
+    revision: u64,
+    parameters: Option[List[(String, u32)]] = None,
 }
 
 pub type PlaceState: codec + key + send = PlaceLive | PlaceRetiring(u64) | PlaceRetired
@@ -202,6 +203,7 @@ fn open_namespace(
             calls_held: 0u64,
             withdrawals: 0u64,
             operations: 0u64,
+            parameters: None,
             revision: 1u64,
         ),
     ))?
@@ -271,6 +273,69 @@ fn place_signed(
     )
 }
 
+/// Current deployment members, with installation prefixes stripped only from their App keys.
+fn places_members(
+    tx: store.Tx,
+    t: Tables,
+    root: String,
+) -> Result[List[(String, String)], PlaceStop] {
+    let mut members: List[(String, String)] = []
+    let Some(app) = pst(store.fetch(tx, t.deployment_groups, root))? else {
+        return Ok(take members)
+    }
+    let head = pst(store.fetch(tx, t.deployment_heads, app))? ?=> |_| PlaceDenied
+    let revision = pst(store.fetch(tx, t.deployment_revisions, head))? ?=> |_| PlaceDenied
+    let mut present = false
+    for request in revision.requests {
+        let member = pst(store.fetch(tx, t.deployment_members, request))? ?=> |_| PlaceDenied
+        if member.job {
+            continue
+        }
+        let name = view member.name
+        present = present || name == root
+        let key = if option.is_some(revision.installation) {
+            clone(string.strip_prefix(name, "\(app)-") ?=> |_| PlaceDenied)
+        } else {
+            clone(name)
+        }
+        list.push(mut members, (take key, clone(name)))
+    }
+    if !present {
+        return Error(PlaceDenied)
+    }
+    Ok(take members)
+}
+
+fn hosted_holder(
+    tx: store.Tx,
+    t: Tables,
+    id: PlacesId,
+    birth: Inline[u8, 41],
+) -> Result[String, PlaceStop] {
+    for (key, name) in places_members(tx, t, id.root)? {
+        let Some(g) = pst(store.fetch(tx, t.groups, name))? else {
+            continue
+        }
+        if name == id.root || group_is_place(g) || option.is_some(g.retiring) {
+            continue
+        }
+        let Some(space) = pst(store.fetch(tx, t.places.namespaces, g.generation))? else {
+            continue
+        }
+        if space.birth == birth && space.root == group_of(name, g.incarnation) {
+            return Ok("@\(key)")
+        }
+    }
+    Error(PlaceDenied)
+}
+
+fn app_class(line: operator.ClassSpec) -> bool {
+    if let Some(policy) = view line.delegation {
+        return option.is_some(policy.holders)
+    }
+    false
+}
+
 /// App grants name the caller's own class, independently of who created it.
 /// Operator delegations without named holders attenuate along the birth chain.
 fn place_permitted(
@@ -290,11 +355,14 @@ fn place_permitted(
                 None => string.new(),
                 Some(birth) => {
                     let at = place_identity(id.generation, birth)
-                    let record = pst(store.fetch(tx, t.places.records, at))? ?=> |_| PlaceDenied
-                    if record.state != PlaceLive {
-                        return Error(PlaceGone)
+                    if let Some(record) = pst(store.fetch(tx, t.places.records, at))? {
+                        if record.state != PlaceLive {
+                            return Error(PlaceGone)
+                        }
+                        clone(record.param)
+                    } else {
+                        hosted_holder(tx, t, id, birth)?
                     }
-                    clone(record.param)
                 },
             }
             for (name, rights) in holders {
@@ -404,8 +472,12 @@ fn place_payers(
             return Error(PlaceDenied)
         }
         list.push(mut payers, birth)
-        let record = pst(store.fetch(tx, t.places.records, place_identity(id.generation, birth)))?
-            ?=> |_| PlaceDenied
+        let Some(
+            record,
+        ) = pst(store.fetch(tx, t.places.records, place_identity(id.generation, birth)))? else {
+            // Hosted peers pay directly. Their accounts survive their departure for refunds.
+            break
+        }
         next = if record.param == id.param {
             record.creator
         } else {
@@ -754,6 +826,7 @@ pub type PlacesCaller: codec + send {
     group: launcher.Group,
     root: String,
     at: operator.PlaceIdentity,
+    wire_generation: u64,
     holder: Option[Inline[u8, 41]],
     bindings: List[launcher.Binding]
 }
@@ -786,6 +859,27 @@ fn places_parameter(
     caller: PlacesCaller,
     slot: u64,
 ) -> Result[PlacesId, PlaceStop] {
+    if option.is_none(caller.holder) || caller.wire_generation != caller.at.namespace_generation {
+        let space = pst(store.fetch(tx, t.places.namespaces, caller.wire_generation))?
+            ?=> |_| PlaceDenied
+        if let Some(slots) = view space.parameters {
+            for (param, index) in slots {
+                if int.widen(index) == slot {
+                    let id = PlacesId(
+                        root: clone(caller.root),
+                        generation: caller.at.namespace_generation,
+                        param: clone(param),
+                    )
+                    let row = place_config(tx, t, id)?
+                    if !row.open || (option.is_some(caller.holder) && !app_class(row.line)) {
+                        return Error(PlaceDenied)
+                    }
+                    return Ok(take id)
+                }
+            }
+            return Error(PlaceDenied)
+        }
+    }
     if option.is_some(caller.holder) {
         for b in caller.bindings {
             if b.kind == Places && int.widen(b.slot) == slot && list.len(b.values) == 1u64 {
@@ -814,6 +908,48 @@ fn places_parameter(
         }
     }
     Error(PlaceDenied)
+}
+
+fn shared_registration(
+    tx: store.Tx,
+    t: Tables,
+    name: String,
+    parameters: List[(String, u32)],
+) -> Result[Option[(String, u64)], PlaceStop] {
+    let members = places_members(tx, t, name)?
+    for (key, who) in members {
+        if who != name {
+            continue
+        }
+        let held = "@\(key)"
+        for (_, peer) in members {
+            if peer == name {
+                continue
+            }
+            let Some(g) = pst(store.fetch(tx, t.groups, peer))? else {
+                continue
+            }
+            if group_is_place(g) || option.is_some(g.retiring) || g.generation == 0 {
+                continue
+            }
+            for (param, _) in parameters {
+                let id = PlacesId(root: clone(peer), generation: g.generation, param: clone(param))
+                let Some(row) = pst(store.fetch(tx, t.place_configs, id))? else {
+                    continue
+                }
+                if let Some(policy) = view row.line.delegation && row.open {
+                    if let Some(holders) = view policy.holders {
+                        for (holder, _) in holders {
+                            if holder == held {
+                                return Ok(Some((clone(peer), g.generation)))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// The birth behind a launcher-stamped child, or the status that refuses it.
@@ -856,10 +992,30 @@ fn places_caller(h: Host, child: launcher.Child) -> Result[PlacesCaller, u8] wai
         let Some(space) = found else {
             return Error(4u8)
         }
+        if let Some(parameters) = view space.parameters && !list.is_empty(parameters) {
+            let shared = place_look(
+                h,
+                scoped fn(tx: store.Tx, t: Tables) -> Result[Option[(String, u64)], PlaceStop] {
+                    shared_registration(tx, t, name, parameters)
+                },
+            )
+                ?=> |stop| place_stop_status(stop)
+            if let Some((take hub, generation)) = take shared {
+                return Ok(PlacesCaller(
+                    group: clone(child.group),
+                    root: take hub,
+                    at: place_identity(generation, space.birth),
+                    wire_generation: row.generation,
+                    holder: Some(space.birth),
+                    bindings: [],
+                ))
+            }
+        }
         return Ok(PlacesCaller(
             group: clone(child.group),
             root: string.from(name),
             at: place_identity(row.generation, space.birth),
+            wire_generation: row.generation,
             holder: None,
             bindings: match view row.open_binding {
                 Some(b) => clone(b.called),
@@ -902,6 +1058,7 @@ fn places_caller(h: Host, child: launcher.Child) -> Result[PlacesCaller, u8] wai
         group: clone(child.group),
         root: string.from(seat.root),
         at: place_identity(row.generation, birth),
+        wire_generation: row.generation,
         holder: Some(birth),
         bindings: take approved,
     ))
