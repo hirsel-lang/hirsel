@@ -167,6 +167,8 @@ type WideLoop {
     awaited: List[u64],
     // Slots written and read in memory every time, for want of a register.
     spilt: List[u64],
+    // Steps worked out once, in the register of the unchanged head pair that only they read.
+    ahead: List[(u64, u64)],
     // The displacement of the entry guard's branch.
     field: Option[u64],
 }
@@ -660,6 +662,7 @@ fn wide_trace(p: machine.Plan, lo: u64, hi: u64) -> Option[WideLoop] {
         late: [],
         awaited: [],
         spilt: [],
+        ahead: [],
         field: None,
     )
     let mut b = entry
@@ -3021,32 +3024,8 @@ fn wide_folds(w: WideLoop, i: u64, u: u64) -> bool {
             return false
         }
     }
-    for k in 0u64 .. list.len(w.steps) {
-        if k != u && wide_reads(w.steps[k], i) {
-            return false
-        }
-    }
-    for (head, next) in view w.turns {
-        if head == i || next == i {
-            return false
-        }
-    }
-    for (step, _) in view w.drains {
-        if step == i {
-            return false
-        }
-    }
-    for exit in view w.exits {
-        for (_, step, _) in view exit.moves {
-            if step == i {
-                return false
-            }
-        }
-        for (_, step, _) in view exit.keeps {
-            if step == i {
-                return false
-            }
-        }
+    if !wide_alone(w, i, u) {
+        return false
     }
     for e in w.steps[i].at .. w.steps[u].at {
         match view w.events[e].1 {
@@ -3394,6 +3373,13 @@ fn wide_heads(mut a: Asm, at: At, w: WideLoop) -> Result[bool, EncodeFault] {
         }
     }
     wide_tables(mut a, w)?
+    for (head, step) in view w.ahead {
+        let WidePack(op, n) = w.steps[step].op else {
+            return Error(Shape(block: at.block, op: at.op))
+        }
+        let r = w.steps[head].reg + 16
+        pack_insns_v3(mut a, at, op, n, r, r, r, size)?
+    }
     Ok(true)
 }
 
@@ -3403,6 +3389,106 @@ type WideMend {
     pairs: List[u8],
     pp: u8,
     held: u8,
+}
+
+// Shift an unchanged head pair before the loop when nothing else reads it. Its register holds the
+// shifted pair from then on.
+fn wide_shift_ahead(mut w: WideLoop) {
+    for u in 0u64 .. list.len(w.steps) {
+        let step = w.steps[u]
+        let head = step.left
+        let WidePack(op, Some(_)) = step.op else {
+            continue
+        }
+        if step.reg == machine.NO_REG
+            || head == NO_YMM
+            || step.right != NO_YMM
+            || step.mask != NO_YMM
+            || !wide_shifts(op)
+            || w.steps[head].reg == machine.NO_REG
+            || !wide_alone(w, head, u) {
+            continue
+        }
+        let WideHead(..) = w.steps[head].op else {
+            continue
+        }
+        let mut ready = true
+        for (_, next) in view w.turns {
+            ready = ready && next != u
+        }
+        for (made, _) in view w.drains {
+            ready = ready && made != u
+        }
+        for exit in view w.exits {
+            for (_, made, _) in view exit.moves {
+                ready = ready && made != u
+            }
+            for (_, made, _) in view exit.keeps {
+                ready = ready && made != u
+            }
+        }
+        if !ready {
+            continue
+        }
+        for k in 0u64 .. list.len(w.steps) {
+            if w.steps[k].left == u {
+                w.steps[k].left = head
+            }
+            if w.steps[k].right == u {
+                w.steps[k].right = head
+            }
+            if w.steps[k].mask == u {
+                w.steps[k].mask = head
+            }
+        }
+        w.steps[u].left = NO_YMM
+        w.steps[u].reg = machine.NO_REG
+        list.push(mut w.ahead, (head, u))
+    }
+}
+
+fn wide_shifts(op: machine.PackOp) -> bool {
+    if let machine.PackShlI16
+        | machine.PackShlI32
+        | machine.PackShlI64
+        | machine.PackShrI16
+        | machine.PackShrI32
+        | machine.PackShrI64 = op {
+        return true
+    }
+    false
+}
+
+// Whether only step `u` reads pair `i`, which the way around the loop leaves as it is.
+fn wide_alone(w: WideLoop, i: u64, u: u64) -> bool {
+    for k in 0u64 .. list.len(w.steps) {
+        if k != u && wide_reads(w.steps[k], i) {
+            return false
+        }
+    }
+    for (head, next) in view w.turns {
+        if (head == i) != (next == i) {
+            return false
+        }
+    }
+    for (step, _) in view w.drains {
+        if step == i {
+            return false
+        }
+    }
+    for exit in view w.exits {
+        for (_, step, _) in view exit.moves {
+            if step == i {
+                return false
+            }
+        }
+        for (_, step, _) in view exit.keeps {
+            if step == i {
+                return false
+            }
+        }
+    }
+    true
 }
 
 fn wide_nan(op: machine.PackOp) -> bool {
@@ -5149,6 +5235,7 @@ fn wide_plan(
         return Ok(None)
     }
     w = take done
+    wide_shift_ahead(mut w)
     let mut halves = assembler(p.frame, Cached, false)
     for (at, event) in view w.events {
         match event {
