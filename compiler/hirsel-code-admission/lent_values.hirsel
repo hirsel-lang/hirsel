@@ -19,11 +19,17 @@ const LENT_UNSURE: u64 = 8
 // What is lent is in the value the owner holds, or behind it, and goes with that value.
 const LENT_VALUE: u64 = 16
 
-const LENT_BITS: u64 = 31
+// The place lent is behind a pointer that the owner holds, and goes with the value there.
+const LENT_BEHIND: u64 = 32
+
+// Whoever has the loan may change the place, or release what is in it.
+const LENT_CHANGES: u64 = 64
+
+const LENT_BITS: u64 = 127
 
 // Whether all that is lent is the owner's place, whatever value is in it.
 fn lends_storage(entry: u64) -> bool {
-    (entry & (LENT_PLACE | LENT_VALUE)) == LENT_PLACE
+    (entry & (LENT_PLACE | LENT_VALUE | LENT_BEHIND)) == LENT_PLACE
 }
 
 fn lent_entry(t: u64, s: u64, bits: u64) -> u64 {
@@ -94,6 +100,85 @@ fn stores_loan(raw: Bytes, m: Module, b: LocalBody, inst: Instruction) -> bool {
         return false
     }
     raw[m.tables.pointees[int.widen(id)].wire.start] == 0
+}
+
+// A place that a closure made here may change, or the pointer to it when that is all there is.
+type ChangedPlace: plain {
+    // The instruction that stores the pointer in the closure's environment.
+    stored: u64,
+    place: Reference,
+}
+
+// Whether the type of the field at `to` says that nothing changes through the pointer in it.
+fn only_looks(
+    raw: Bytes,
+    m: Module,
+    b: LocalBody,
+    p: Places,
+    to: Reference,
+) -> Result[bool, AdmissionError] {
+    let i: u64 = int.widen(to.id)
+    let base = view b.addresses[i].refs[0]
+    let mut hold = Owned
+    let mut kind = if base.kind == AddressRef {
+        clone(p.addresses[int.widen(base.id)].walked.kind)
+    } else if base.kind == SlotRef {
+        place_base(raw, m, b.slots[int.widen(base.id)].place_at)?
+    } else if let Pointer(pt) = value_type(b, base.id) {
+        pointee_base(raw, m, pt, 0, i, mut hold)?
+    } else {
+        return Ok(false)
+    }
+    let mut at = base.end
+    let count = number(raw, mut at)?
+    for j in 0u64 .. count {
+        let step = decode_path_step(raw, mut at)?
+        if j + 1 == count {
+            let AtDecl(t) = kind else {
+                return Ok(false)
+            }
+            let (c, k): (u64, u64) = match step {
+                StepField(k) => (0u64, int.widen(k)),
+                StepCase(c, k) => (int.widen(c), int.widen(k)),
+                StepDeref
+                    | StepIndex(..)
+                    | StepElement(..)
+                    | StepByteOffset(..)
+                    | StepSeqWord(..) => return Ok(false),
+            }
+            let row = view m.tables.types[int.widen(t)]
+            let mut tag = fields_of(m.tables, row)[fixed_of(m.tables, row).cases[c].start + k].start
+            while raw[tag] == 11 || raw[tag] == 30 {
+                tag += 1
+            }
+            return Ok(raw[tag] != 31)
+        }
+        kind = match step {
+            StepDeref => deref_kind(raw, m, kind, 0, i, mut hold)?,
+            StepIndex(_) => {
+                let into = unwrapped(raw, m, kind, mut hold)?
+                index_step(raw, m, into, 3, 0, i, mut hold)?
+            },
+            StepElement(_) => index_step(raw, m, kind, 4, 0, i, mut hold)?,
+            StepField(..) | StepCase(..) => field_step(raw, m, kind, step, 0, i, mut hold)?,
+            StepByteOffset(_) | StepSeqWord(_) => return Ok(false),
+        }
+    }
+    Ok(false)
+}
+
+// By value: one more than the instruction that made it as a pointer to a place, or zero.
+fn pointers_made(b: LocalBody, mut d: Debit) -> Result[List[u64], AdmissionError] {
+    charge(mut d, list.len(b.values) * 8)?
+    let mut out: List[u64] = list.with_capacity(list.len(b.values))
+    list.fill(mut out, list.len(b.values), 0)
+    for i in 0u64 .. list.len(b.instructions) {
+        let inst = view b.instructions[i]
+        if inst.opcode == 18 {
+            out[int.widen(inst.operands.refs[0].id)] = i + 1
+        }
+    }
+    Ok(take out)
 }
 
 // Follow the places lent values are read from, stored in and lent from.
@@ -195,10 +280,33 @@ fn track_lent(
         }
         lends = true
     }
-    for inst in b.instructions {
+    let mut made: List[u64] = []
+    for i in 0u64 .. list.len(b.instructions) {
+        let inst = view b.instructions[i]
         let captures = stores_loan(raw, m, b, inst)
         if captures {
             lends = true
+        }
+        if captures && !only_looks(raw, m, b, p, inst.operands.refs[0])? {
+            if list.is_empty(made) {
+                made = pointers_made(b, mut d)?
+            }
+            let word = inst.operands.refs[1]
+            let by = made[int.widen(word.id)]
+            let place = if by == 0 {
+                word
+            } else {
+                b.instructions[by - 1].operands.refs[1]
+            }
+            row(mut d, list.len(n.changed), 40)?
+            list.push(mut n.changed, ChangedPlace(stored: i, place))
+            let id = local_id(b, place)
+            for offset in [0u64, n.bank] {
+                for k in 0u64 .. list.len(ids_at(n.words.names, offset + id)) {
+                    let node = uncut(n.words, ids_at(n.words.names, offset + id)[k])
+                    let _ = track(mut n, node, false, mut d)?
+                }
+            }
         }
         let ends = if captures {
             1u64
@@ -782,8 +890,8 @@ fn loans_passed(
 }
 
 // What happens to a place: its value is gone or changed, it is filled, or its
-// storage ends.
-type PlaceEnd: key = Released | Written | Unframed
+// storage ends. A place is refilled when it stays and only what it holds is changed.
+type PlaceEnd: key = Released | Refilled | Written | Unframed
 
 // Ends the loans of `node`. What is behind a pointer there is not released
 // with the storage. A loan of the place itself lasts while it can be filled.
@@ -810,10 +918,21 @@ fn end_lent(dg: DropGuards, mut now: Flow, node: u64, how: PlaceEnd) {
             continue
         }
         if lends_storage(entry)
-            && (how == Released || (how == Written && drop_path_under(w, s, node))) {
+            && (
+                how == Released
+                    || how == Refilled
+                    || (how == Written && drop_path_under(w, s, node))
+            ) {
             continue
         }
-        if how != Released && ((entry & LENT_THERE) == 0 || past_pointer(w, node, s)) {
+        if how == Refilled
+            && (entry & (LENT_PLACE | LENT_VALUE)) == LENT_PLACE
+            && !past_pointer(w, node, s) {
+            continue
+        }
+        if how != Released
+            && how != Refilled
+            && ((entry & LENT_THERE) == 0 || past_pointer(w, node, s)) {
             continue
         }
         if (entry & LENT_THERE) == 0 && shown_by_record(dg.names, node, (entry >> 36) & 0x3fff) {
@@ -906,11 +1025,12 @@ fn change_place(
     mut now: Flow,
     id: u64,
     r: Reference,
+    how: PlaceEnd,
     mut spent: u64,
     mut d: Debit,
 ) -> Result[(), AdmissionError] {
     for x in ids_at(dg.names.words.names, id) {
-        end_lent(dg, mut now, x, Released)
+        end_lent(dg, mut now, x, how)
     }
     if now.link_count == 0 {
         return Ok(())
@@ -958,6 +1078,63 @@ fn change_place(
     }
     spend(mut spent, scanned)?
     sort_links(mut now.lent)
+    Ok(())
+}
+
+// A call may run any closure in `nodes`, and that may change each place it captured to change.
+fn change_captured(
+    dg: DropGuards,
+    p: Places,
+    raw: Bytes,
+    m: Module,
+    b: LocalBody,
+    mut now: Flow,
+    nodes: List[u64],
+    mut spent: u64,
+    mut d: Debit,
+) -> Result[(), AdmissionError] {
+    let n = view dg.names
+    if list.is_empty(n.changed) {
+        return Ok(())
+    }
+    let mut places: List[u64] = list.new()
+    for entry in now.lent {
+        let (t, s) = link_ends(entry)
+        if (entry & LENT_CHANGES) != 0
+            && !has_node(places, s)
+            && list.any(
+                nodes,
+                scoped fn(x) -> bool {
+                    overlaps(n.words, n.tracked[t], x)
+                },
+            ) {
+            list.push(mut places, s)
+        }
+    }
+    if list.is_empty(places) {
+        return Ok(())
+    }
+    for c in n.changed {
+        let id = local_id(b, c.place)
+        spend(mut spent, 1 + list.len(now.lent))?
+        let named = ids_at(n.words.names, id)
+        if !list.any(
+            named,
+            scoped fn(x) -> bool {
+                if let Some(s) = tracked_over(n, x) {
+                    has_node(places, s)
+                } else {
+                    false
+                }
+            },
+        ) {
+            continue
+        }
+        for x in named {
+            invalidate_borrows(dg, mut now, Some(x), None)
+        }
+        change_place(dg, p, raw, m, mut now, id, c.place, Refilled, mut spent, mut d)?
+    }
     Ok(())
 }
 
