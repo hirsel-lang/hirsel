@@ -719,8 +719,10 @@ generation and the target's current owner and exact offer on each use,
 including request recovery. Removing the selection or ending the session
 withdraws consent. Replacing, retiring or transferring either installation,
 replacing the caller or target birth, or cutting over either activation
-also stops reuse. The host cancels pending calls. A replacement needs new
-consent and cannot recover the old request.
+also stops reuse. The host cancels pending calls, except those a retiring or
+updating target already accepted: its serving release still answers them until
+it stops. A replacement needs new consent and cannot recover the old request.
+An update that leaves the target member's release unchanged keeps its consent.
 
 For a recovered transaction, keep the same `--request-id` (32 hex digits)
 when retrying an interrupted call while the session is live. Before sending
@@ -731,14 +733,24 @@ call intent. The original selection and arguments recover the same request
 after a lost issue reply. Changing either after issuance conflicts.
 Removing and later approving the selection again does not revive that request.
 
-During an update the serving release answers calls until takeover. The host
-reports “This call was not applied” only when the serving Runner stopped a
-transaction at the write pause before submitting it, and the host witnessed
-its issuance and only dispatch. The host releases the operation and request
-together before reporting this. Retry with the same operation ID, issuing a
-new request against the serving release with its current approval. A lost
-reply, cancellation, competing dispatch or restart leaves the original
-binding in place. A pause on a later attempt cannot settle an earlier one.
+During an update the serving release answers calls until takeover, including
+calls it accepted before. The host reports “This call was not applied” in two
+cases. In both it releases the operation and request together first.
+
+- The App is changing versions or is not running, and the host never sent this
+  request to it.
+- The serving Runner stopped a transaction at the write pause before
+  submitting it, and the host witnessed its issuance and only dispatch.
+
+Retry with the same operation ID, issuing a new request against the serving
+release with its current approval. If an earlier attempt was sent, the host
+says instead that it may have been applied. A lost reply, cancellation,
+competing dispatch or restart leaves the original binding in place. A pause on
+a later attempt cannot settle an earlier one. A hosted caller receives
+`platform.hosted.NotApplied`.
+
+These refusals never mean missing permission. A member or Hub that went idle
+does not stop calls to the members that need it: the host wakes it.
 
 A call that has no answer ten seconds after dispatch, or when its session ends,
 ran out of time. The host reports this as a busy refusal, never as missing

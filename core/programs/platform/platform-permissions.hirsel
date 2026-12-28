@@ -63,6 +63,7 @@ fn owned_installation(h: Host, name: String) -> Result[Option[HeldInstallation],
             DeploymentUnknown
                 | DeploymentInvalid(_)
                 | DeploymentConflict(_)
+                | DeploymentMoved(_)
                 | DeploymentWait(_)
                 | DeploymentRegistration(..) => Missing("installed member"),
         }
@@ -364,8 +365,16 @@ fn needed_members(
     Ok(Some(take found))
 }
 
-fn members_serve(h: Host, members: List[ServingMember]) -> Result[bool, DeploymentError] waits {
-    for member in members {
+type MustRun: key = EveryMember | RootMember | NoMember
+
+/// A member that need not run may be Cold or on its way up again, but not failed or moving.
+fn members_serve(
+    h: Host,
+    members: List[ServingMember],
+    must_run: MustRun,
+) -> Result[bool, DeploymentError] waits {
+    for index in 0 .. list.len(members) {
+        let member = view members[index]
         let row = view member.row
         if row.job {
             let Some(done) = view row.job_result else {
@@ -399,6 +408,17 @@ fn members_serve(h: Host, members: List[ServingMember]) -> Result[bool, Deployme
             return Ok(false)
         }
         let live = deployment_selection(h, row.name, g)?
+        let runs = match must_run {
+            EveryMember => true,
+            RootMember => index + 1 == list.len(members),
+            NoMember => false,
+        }
+        if !runs {
+            if run_failed(v, live.generation) || option.is_some(v.retry_at) {
+                return Ok(false)
+            }
+            continue
+        }
         let MemberReady = deployment_live(h, row.name, live, false) else {
             return Ok(false)
         }
@@ -412,11 +432,12 @@ fn answering_revision(
     head: Bytes,
     revision: DeploymentRevision,
     root: String,
+    must_run: MustRun,
 ) -> Result[Option[Bytes], DeploymentError] waits {
     let Some(needed) = needed_members(h, head, revision, root)? else {
         return Ok(None)
     }
-    if !members_serve(h, needed)? {
+    if !members_serve(h, needed, must_run)? {
         return Ok(None)
     }
     Ok(Some(clone(needed[list.len(needed) - 1].revision)))
@@ -437,7 +458,7 @@ fn app_active(
             return Ok(false)
         }
     }
-    members_serve(h, needed)
+    members_serve(h, needed, EveryMember)
 }
 
 fn app_permissions(
@@ -585,6 +606,35 @@ fn published_member(
     Ok(None)
 }
 
+/// Wakes each Cold member that a serving one depends on. The serving one answers meanwhile.
+fn wake_dependencies(
+    mut h: Host,
+    scope: operator.AppScope,
+    now: Now,
+    mut out: List[launcher.Request],
+) -> Result[(), DeploymentError] waits {
+    let Some(
+        head,
+    ) = deployment_get(h, h.t.installations, install_key(scope.tenant, scope.alias))? else {
+        return Ok(())
+    }
+    let revision = deployment_current(h, head)?
+    let own = "\(revision.name)-\(scope.member)"
+    let Some(needed) = needed_members(h, head, revision, own)? else {
+        return Ok(())
+    }
+    let mut cold: List[String] = list.new()
+    for member in needed {
+        if let ColdHold = member_hold(h, member)? {
+            list.push(mut cold, clone(member.row.name))
+        }
+    }
+    for name in cold {
+        let _ = wake_member(mut h, name, now, mut out)
+    }
+    Ok(())
+}
+
 /// What one installed member is doing. A Cold member that nothing holds is
 /// woken here, with every Cold member it depends on.
 fn app_member(
@@ -594,7 +644,10 @@ fn app_member(
     mut out: List[launcher.Request],
 ) -> Result[operator.AppMember, DeploymentError] waits {
     match app_target(h, wait.tenant, wait.alias, wait.member, None)? {
-        Some(WithOffers(take page, _)) => return Ok(AppServing(take page)),
+        Some(WithOffers(take page, _)) => {
+            wake_dependencies(mut h, page.scope, now, mut out)?
+            return Ok(AppServing(take page))
+        },
         Some(WithoutOffers) => return Ok(AppServingWithoutOffers),
         None => (),
     }
@@ -741,6 +794,9 @@ fn wake_member(
 /// Answers each held question whose member stopped starting, and the others
 /// when their time is up.
 fn answer_app_waits(mut h: Host, now: Now, mut out: List[launcher.Request]) waits {
+    for (_, wait) in replace(mut h.cold_apps, map.new()) {
+        let _ = app_member(mut h, wait, now, mut out)
+    }
     if map.len(h.app_waits) == 0u64 {
         return
     }
@@ -802,7 +858,12 @@ fn app_published_target(
 ) -> Result[Option[(String, operator.DeploymentSelection, Bytes)], DeploymentError] waits {
     let (child, selected, projection) = match install_published_child(h, head, member) {
         Ok(take link) => take link,
-        Error(take e) => if let DeploymentWait(_) | DeploymentUnknown | DeploymentConflict(_) = e {
+        Error(
+            take e,
+        ) => if let DeploymentWait(_)
+            | DeploymentMoved(_)
+            | DeploymentUnknown
+            | DeploymentConflict(_) = e {
             return Ok(None)
         } else {
             return Error(take e)
@@ -880,7 +941,7 @@ fn app_target(
     let mut approved = clone(plan)
     let mut published: Option[(operator.DeploymentSelection, Bytes)] = None
     if list.contains(plan.members, member) || leaving_group(h, saved, name)? {
-        let Some(by) = answering_revision(h, head, revision, name)? else {
+        let Some(by) = answering_revision(h, head, revision, name, RootMember)? else {
             return Ok(None)
         }
         if by != head {
@@ -896,9 +957,6 @@ fn app_target(
             return Ok(None)
         }
         if by != head {
-            if option.is_some(owner) {
-                return Ok(None)
-            }
             let old = deployment_get(h, h.t.deployment_revisions, by)? ?=> |_| DeploymentUnknown
             let Some(state) = view old.installation else {
                 return Ok(None)
@@ -1116,12 +1174,166 @@ fn app_session_offer(
     session: AppSession,
     selection: operator.AppSelection,
 ) -> Result[Option[(runner.PermissionProjection, u64, Bytes, String)], DeploymentError] waits {
-    let owner = if let HostedCaller(_) = view session.caller {
-        Some(clone(session.manager))
-    } else {
-        None
+    app_scoped_offer(h, selection, app_session_owner(session))
+}
+
+/// An update that leaves a member unchanged moves it to a new revision. Its permissions stay.
+fn same_release(a: operator.AppScope, b: operator.AppScope) -> bool {
+    a.tenant == b.tenant
+        && a.alias == b.alias
+        && a.install_id == b.install_id
+        && a.member == b.member
+        && a.birth == b.birth
+        && a.activation == b.activation
+        && a.generation == b.generation
+        && a.digest == b.digest
+}
+
+type AppGap: key = AppWithdrawn | AppReplaced | AppPaused
+
+/// Why a selection has no offer: the App may only be changing versions.
+fn app_gap(
+    h: Host,
+    selection: operator.AppSelection,
+    owner: Option[Bytes],
+) -> Result[AppGap, DeploymentError] waits {
+    let scope = view selection.scope
+    let Some(
+        head,
+    ) = deployment_get(h, h.t.installations, install_key(scope.tenant, scope.alias))? else {
+        return Ok(AppWithdrawn)
     }
-    app_scoped_offer(h, selection, owner)
+    let revision = deployment_current(h, head)?
+    let Some(state) = view revision.installation else {
+        return Ok(AppWithdrawn)
+    }
+    if state.plan.install_id != scope.install_id
+        || option.is_some(owner) && owner != Some(clone(state.owner)) {
+        return Ok(AppWithdrawn)
+    }
+    if let Some(target) = app_target(h, scope.tenant, scope.alias, scope.member, owner)? {
+        let WithOffers(page, _) = target else {
+            return Ok(AppWithdrawn)
+        }
+        let now = view page.scope
+        return Ok(
+            if now.birth == scope.birth
+                && (
+                    scope.activation < now.activation
+                        || scope.activation == now.activation && scope.generation < now.generation
+                ) {
+                AppReplaced
+            } else {
+                AppWithdrawn
+            },
+        )
+    }
+    if h.failed || !h.binds_sent || option.is_some(h.unsynced) {
+        return Ok(AppPaused)
+    }
+    if list.contains(state.plan.members, scope.member) {
+        let root = "\(revision.name)-\(scope.member)"
+        return Ok(
+            if option.is_none(answering_revision(h, head, revision, root, RootMember)?) {
+                AppPaused
+            } else {
+                AppWithdrawn
+            },
+        )
+    }
+    let mut published = false
+    for offer in state.plan.publications {
+        if offer.member_key != scope.member {
+            continue
+        }
+        published = true
+        let hub = match view state.plan.attachment {
+            Some(binding) => clone(binding.target.group),
+            None => "\(revision.name)-\(offer.hub)",
+        }
+        if let Error(DeploymentMoved(_)) = serving_hub(h, hub) {
+            return Ok(AppPaused)
+        }
+    }
+    if !published {
+        return Ok(AppWithdrawn)
+    }
+    if !install_children_done(h, head, true)?
+        || option.is_none(state.plan.attachment) && !install_settled(h, revision)? {
+        return Ok(AppPaused)
+    }
+    let Some(child) = published_member(h, head, scope.member)? else {
+        return Ok(AppWithdrawn)
+    }
+    let live = vol_read(h, child.child.name)
+    Ok(
+        if option.is_none(live.run) || option.is_some(live.cut) {
+            AppPaused
+        } else {
+            AppWithdrawn
+        },
+    )
+}
+
+const APP_SPENT: String =
+    "the App is changing versions or is not running now; an earlier attempt of this call may have been applied"
+
+/// Refuses a selection that has no offer now. `spent` says that an earlier attempt of the
+/// same operation may have reached the App.
+fn app_gap_error(
+    mut h: Host,
+    selection: operator.AppSelection,
+    owner: Option[Bytes],
+    spent: bool,
+) -> DeploymentError waits {
+    let gap = match app_gap(h, selection, owner) {
+        Ok(found) => found,
+        Error(take e) => return take e,
+    }
+    if gap == AppPaused {
+        let scope = view selection.scope
+        let wait = AppWait(
+            tenant: clone(scope.tenant),
+            alias: clone(scope.alias),
+            member: clone(scope.member),
+            until_ns: h.observed_mono_ns,
+        )
+        map.insert(
+            mut h.cold_apps,
+            install_key("\(scope.tenant)/\(scope.alias)", scope.member),
+            take wait,
+        )
+    }
+    match gap {
+        AppWithdrawn => app_denied(),
+        AppReplaced | AppPaused if spent => DeploymentWait(APP_SPENT),
+        AppReplaced => DeploymentMoved(operator.APP_REPLACED),
+        AppPaused => DeploymentMoved(operator.APP_PAUSED),
+    }
+}
+
+/// Frees an operation that was bound to a request and never dispatched.
+fn app_release_unsent(
+    mut h: Host,
+    grant: operator.AppGrant,
+    binding: store.GrantReceipt,
+) -> Result[bool, DeploymentError] waits {
+    let Some(AwaitDispatch) = map.get(h.calls.fresh, binding.request) else {
+        return Ok(false)
+    }
+    let key = app_operation_key(grant, binding.operation)
+    let released = app_release_paused_write(mut h, key, binding) ?=> |e| DeploymentStore(take e)
+    if released {
+        let _ = map.remove(mut h.calls.fresh, binding.request)
+    }
+    Ok(released)
+}
+
+fn app_session_owner(session: AppSession) -> Option[Bytes] {
+    match view session.caller {
+        HostedCaller(_) => Some(clone(session.manager)),
+        DirectCaller | PairedCaller(..) => None,
+    }
 }
 
 fn app_scoped_offer(
@@ -1135,7 +1347,7 @@ fn app_scoped_offer(
     ) = app_target(h, scope.tenant, scope.alias, scope.member, owner)? else {
         return Ok(None)
     }
-    if plan_bytes(scope) != plan_bytes(page.scope) {
+    if !same_release(scope, page.scope) {
         return Ok(None)
     }
     for index in 0 .. list.len(page.projection.offers) {
@@ -1164,7 +1376,7 @@ fn app_denied() -> DeploymentError {
 }
 
 fn app_consent_edit(
-    h: Host,
+    mut h: Host,
     mut session: AppSession,
     edit: operator.AppConsentEdit,
 ) -> Result[(u64, Option[List[Bytes]]), DeploymentError] waits {
@@ -1198,8 +1410,11 @@ fn app_consent_edit(
     }
     for choice in edit.selections {
         let id = digest_of(plan_bytes(choice))
-        if map.contains(accepted, id) || option.is_none(app_session_offer(h, session, choice)?) {
+        if map.contains(accepted, id) {
             return Error(app_denied())
+        }
+        if option.is_none(app_session_offer(h, session, choice)?) {
+            return Error(app_gap_error(mut h, choice, app_session_owner(session), false))
         }
         let since = match map.get(session.selections, id) {
             Some(kept) => kept.since,
@@ -1281,8 +1496,11 @@ fn app_dispatch(
     }
     let binding = app_bound_request(h, request, session.grant, selection, since, args)?
     let Some(take target) = app_session_offer(h, session, selection)? else {
-        let _ = map.remove(mut session.selections, id)
-        return Error(app_denied())
+        let released = app_release_unsent(mut h, session.grant, binding)?
+        if released {
+            session.minted -= 1
+        }
+        return Error(app_gap_error(mut h, selection, app_session_owner(session), !released))
     }
     app_deliver(
         mut h,
@@ -1501,7 +1719,7 @@ fn app_request(
     let mut edited: Option[u64] = None
     let mut changed = false
     let decision: Result[(), DeploymentError] = match ask {
-        AppConsentEditAsk(_, edit) => match app_consent_edit(h, mut session, edit) {
+        AppConsentEditAsk(_, edit) => match app_consent_edit(mut h, mut session, edit) {
             Ok((revision, removed)) => {
                 edited = Some(revision)
                 if let Some(gone) = view removed {
@@ -1826,18 +2044,40 @@ fn app_reply_allowed(h: Host, session: AppSession, call: AppCall) -> bool waits 
     if let Ok(Some(..)) = app_session_offer(h, session, call.selection) {
         return true
     }
-    // Retirement ends new offers. The exact serving child still owes its accepted calls.
+    // Retirement and takeover end new offers. The exact serving child still owes its accepted
+    // calls.
     let Serving(gen) = call.target.role else {
         return false
     }
     let Ok(Some(group)) = current(h, call.target) else {
         return false
     }
-    option.is_some(group.retiring) && run_gen(h, call.target.group.name) == Some(gen)
+    if run_gen(h, call.target.group.name) != Some(gen) {
+        return false
+    }
+    if option.is_some(group.retiring) {
+        return true
+    }
+    let Ok(gap) = app_gap(h, call.selection, app_session_owner(session)) else {
+        return false
+    }
+    gap == AppPaused && group.activation == call.selection.scope.activation
 }
 
 fn app_pending_current(h: Host, call: AppCall) -> bool waits {
     app_standing(h, call) == StillHeld
+}
+
+fn guest_still_owed(h: Host, guest: GuestSession, call: AppCall) -> bool waits {
+    let offered = guest_offer(h, guest)
+    if let Error(DeploymentMoved(_)) = offered {
+        let (Serving(gen), Ok(Some(group))) = (call.target.role, current(h, call.target)) else {
+            return false
+        }
+        return run_gen(h, call.target.group.name) == Some(gen)
+            && group.activation == call.selection.scope.activation
+    }
+    result.is_ok(offered)
 }
 
 fn app_standing(h: Host, call: AppCall) -> AppStanding waits {
@@ -1850,7 +2090,7 @@ fn app_standing(h: Host, call: AppCall) -> AppStanding waits {
         }
         return if guest.redeemed
             && plan_bytes(guest.selection) == plan_bytes(call.selection)
-            && result.is_ok(guest_offer(h, guest)) {
+            && guest_still_owed(h, guest, call) {
             StillHeld
         } else {
             Withdrawn
@@ -1935,12 +2175,7 @@ fn app_answer(
             }
             list.push(mut out, PlacesAnswered(clone(child), n, take body))
         } else if released {
-            refuse(
-                mut h,
-                call.conn,
-                ConflictClass,
-                "The App is changing versions. This call was not applied. Retry with the same request ID.",
-            )
+            refuse(mut h, call.conn, ConflictClass, operator.APP_REPLACED)
         } else {
             refuse(mut h, call.conn, BusyClass, app_lost(call, standing))
         }
