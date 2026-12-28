@@ -130,7 +130,8 @@ type Options {
     external: List[String],
     rows: List[String],
     baseline: Option[String],
-    profile_bin: Option[String]
+    profile_bin: Option[String],
+    emit_evidence: bool
 }
 
 /// A workload, the directory that holds its files, and their digest once it is selected.
@@ -155,8 +156,14 @@ fn options(argv: List[String]) -> Result[Options, String] {
     let mut baseline: Option[String] = None
     let mut profile_bin: Option[String] = None
     let mut phase: Phase = Whole
+    let mut emit_evidence = false
     let mut i = 3u64
     while i < list.len(argv) {
+        if argv[i] == "--emit-evidence" {
+            emit_evidence = true
+            i += 1u64
+            continue
+        }
         if i + 1 >= list.len(argv) {
             return Error("\(argv[i]) needs a value")
         }
@@ -188,7 +195,13 @@ fn options(argv: List[String]) -> Result[Options, String] {
         rows: rows,
         baseline: baseline,
         profile_bin: profile_bin,
+        emit_evidence: emit_evidence,
     ))
+}
+
+pub fn parse_emit_evidence(argv: List[String]) -> Result[bool, String] {
+    let o = options(argv)?
+    Ok(o.emit_evidence)
 }
 
 /// An absolute path as one below the root grant.
@@ -1177,8 +1190,7 @@ fn profile_once(
         "prof",
         "exec",
         clone(binary),
-        "--duration",
-        "\(duration_s)",
+        "--duration", "\(duration_s)",
         "--out",
         clone(profile),
         "--pmu",
@@ -1286,7 +1298,9 @@ fn profile_row(
                 scaled_hz
             }
             captures += 1u64
-            let Ok((next_cycles, next_instructions, wall_ns)) = profile_once(
+            let Ok(
+                (next_cycles, next_instructions, wall_ns),
+            ) = profile_once(
                 env,
                 work,
                 profile_bin,
@@ -1529,10 +1543,138 @@ fn outside(env: Env, f: Found) -> List[(String, List[String], String)] waits {
     out
 }
 
+fn shell_quote(text: String) -> String {
+    let mut s = "'"
+    std.string.push_replaced(mut s, text, "'", "'\\''")
+    string.push(mut s, "'")
+    take s
+}
+
+/// A `{toolchain}/hirsel` shim used only during `prepare --emit-evidence`. Every eligible
+/// `hirsel build` emits `whole_stack_v1` JSON into `ev_dir` while producing the exact same
+/// executable; all other subcommands forward directly to `real_hirsel`.
+pub fn evidence_wrapper_script(real_hirsel: String, ev_dir: String) -> String {
+    let body =
+        #|if [[ $# -ge 1 && "$1" == "build" ]]; then
+        #|  has_json=0
+        #|  has_emit=0
+        #|  skip_ev=0
+        #|  for a in "$@"; do
+        #|    case "$a" in
+        #|      --json) has_json=1 ;;
+        #|      --emit-evidence) has_emit=1 ;;
+        #|      --|--recipe|--recipe=*|--emit|--emit=*|--remote|--workspace|--member|--member=*|--product|--product=*|--image|--image=*|--show-settings|--manifest|--manifest=*|--target|--target=*|--record|--record=*|--replay|--replay=*|*.hirsel)
+        #|        skip_ev=1 ;;
+        #|    esac
+        #|  done
+        #|  if (( skip_ev == 0 && has_json == 0 )); then
+        #|    mkdir -p -- "$ev_dir"
+        #|    tmp=$(mktemp "$ev_dir/build.XXXXXX.json")
+        #|    rc=0
+        #|    if (( has_emit == 1 )); then
+        #|      "$real_hirsel" "$@" --json >"$tmp" || rc=$?
+        #|    else
+        #|      "$real_hirsel" "$@" --emit-evidence --json >"$tmp" || rc=$?
+        #|    fi
+        #|    if (( rc != 0 )); then
+        #|      head -c 2000 "$tmp" >&2 || true
+        #|      rm -f -- "$tmp"
+        #|      exit "$rc"
+        #|    fi
+        #|    exit 0
+        #|  fi
+        #|fi
+        #|exec "$real_hirsel" "$@"
+    "#!/usr/bin/env bash\nset -eu\nreal_hirsel=\(shell_quote(real_hirsel))\nev_dir=\(shell_quote(ev_dir))\n\(body)\n"
+}
+
+fn append_whole_stack_rows(
+    mut rows: List[model.whole_stack.SidecarRow],
+    mut seen: Map[String, bool],
+    raw: String,
+) -> Result[(), String] {
+    let parsed = model.whole_stack.parse(raw) ?=> |e| model.whole_stack.error_text(e)
+    for row in parsed {
+        let key = model.whole_stack.digest_key(row)
+        if option.is_none(map.get(seen, key)) {
+            map.put(mut seen, take key, true)
+            list.push(mut rows, clone(row))
+        }
+    }
+    Ok(())
+}
+
+fn sort_whole_stack_rows(mut rows: List[model.whole_stack.SidecarRow]) {
+    list.sort_stable(
+        mut rows,
+        fn(a: model.whole_stack.SidecarRow, b: model.whole_stack.SidecarRow) -> Order {
+            order.compare(model.whole_stack.digest_key(a), model.whole_stack.digest_key(b))
+        },
+    )
+}
+
+/// Parses one or more raw `hirsel build --emit-evidence --json` (or sidecar) responses into a
+/// single deduplicated, canonically ordered `whole_stack_v1` row list.
+pub fn merge_whole_stack_responses(
+    responses: List[String],
+) -> Result[List[model.whole_stack.SidecarRow], String] {
+    let mut rows: List[model.whole_stack.SidecarRow] = list.new()
+    let mut seen: Map[String, bool] = map.new()
+    for raw in responses {
+        append_whole_stack_rows(mut rows, mut seen, raw)?
+    }
+    sort_whole_stack_rows(mut rows)
+    Ok(take rows)
+}
+
+const WHOLE_STACK: String = "whole_stack.json"
+
+fn collect_whole_stack(env: Env, id: String, work: String, ev_dir: String) waits {
+    let files = match names(env, ev_dir) {
+        Ok(take xs) => take xs,
+        Error(why) => {
+            note(env, "\(id): whole-stack evidence unavailable: \(why)")
+            return
+        },
+    }
+    let mut rows: List[model.whole_stack.SidecarRow] = list.new()
+    let mut seen: Map[String, bool] = map.new()
+    for name in files {
+        let path = "\(ev_dir)/\(name)"
+        match read(env, path, CAPTURE_MAX) {
+            Ok(take raw) => if let Error(why) = append_whole_stack_rows(mut rows, mut seen, raw) {
+                note(env, "\(id): whole-stack evidence \(name): \(why)")
+            },
+            Error(why) => note(env, "\(id): whole-stack evidence \(name): \(why)"),
+        }
+        let _ = std.file.remove(env.root, below(path))
+    }
+    if list.is_empty(rows) {
+        return
+    }
+    sort_whole_stack_rows(mut rows)
+    if let Error(why) = save(env, work, WHOLE_STACK, model.whole_stack.document(rows)) {
+        note(env, "\(id): cannot save \(WHOLE_STACK): \(why)")
+    }
+}
+
+fn with_toolchain(vars: List[(String, String)], toolchain: String) -> List[(String, String)] {
+    let mut out: List[(String, String)] = list.new()
+    for (k, v) in vars {
+        if k == "toolchain" {
+            list.push(mut out, (clone(k), clone(toolchain)))
+        } else {
+            list.push(mut out, (clone(k), clone(v)))
+        }
+    }
+    out
+}
+
 /// Why the workload cannot run here: every unmet prerequisite, or a failed setup step. Keeps
 /// what each prerequisite said of itself, which names the version.
 fn prepare(
     env: Env,
+    o: Options,
     f: Found,
     work: String,
     vars: List[(String, String)],
@@ -1571,17 +1713,54 @@ fn prepare(
         return Error((Unmet, all))
     }
     save(env, work, TOOLS, line(tools)) ?=> |why| judge.failed(why)
+    let wrap_dir = "\(work)/.runner/toolchain"
+    let ev_dir = "\(work)/.runner/evidence"
+    let setup_vars = if o.emit_evidence {
+        cleared(env, ev_dir)
+        cleared(env, wrap_dir)
+        directory(env, wrap_dir) ?=> |why| judge.failed(why)
+        directory(env, ev_dir) ?=> |why| judge.failed(why)
+        let real_tc = "\(o.bundle)/toolchain"
+        save(env, wrap_dir, "hirsel", evidence_wrapper_script("\(real_tc)/hirsel", ev_dir))
+            ?=> |why| judge.failed(why)
+        let prep_shim: List[
+            String,
+        ] = [
+            "bash",
+            "-c",
+            "chmod +x -- \"$1/hirsel\"; if test -e \"$2/toolchain\"; then ln -sfn -- \"$2/toolchain\" \"$1/toolchain\"; fi",
+            "bash",
+            clone(wrap_dir),
+            clone(real_tc),
+        ]
+        let _ = launch(env, work, "\(work)/.runner", unwatched(), None, prep_shim, 0u64, 30u64)
+            ?=> |why| judge.failed("evidence wrapper: \(why)")
+        with_toolchain(vars, wrap_dir)
+    } else {
+        clone(vars)
+    }
     for argv in f.w.setup {
-        let _ = launch(
+        let res = launch(
             env,
             work, "\(work)/.runner",
             unwatched(),
             None,
-            workload.fill(argv, vars),
+            workload.fill(argv, setup_vars),
             0u64,
             PREPARE_S,
         )
-            ?=> |why| judge.failed("setup: \(why)")
+        if let Error(why) = res {
+            if o.emit_evidence {
+                cleared(env, ev_dir)
+                cleared(env, wrap_dir)
+            }
+            return Error(judge.failed("setup: \(why)"))
+        }
+    }
+    if o.emit_evidence {
+        collect_whole_stack(env, f.w.id, work, ev_dir)
+        cleared(env, ev_dir)
+        cleared(env, wrap_dir)
     }
     Ok(())
 }
@@ -1649,7 +1828,7 @@ fn dry_run(
         directory(env, work)?
         let mut at_setup = clone(vars)
         list.push(mut at_setup, ("work", clone(work)))
-        if let Error((status, why)) = prepare(env, f, work, at_setup) {
+        if let Error((status, why)) = prepare(env, o, f, work, at_setup) {
             note(env, "\(f.w.id): \(judge.status_text(status)): \(why)")
             all = false
             continue
@@ -1820,7 +1999,7 @@ fn run(env: Env, o: Options) -> Result[Option[judge.Report], String] waits {
             directory(env, work)?
             let mut at_setup = clone(vars)
             list.push(mut at_setup, ("work", clone(work)))
-            prepare(env, f, work, at_setup)
+            prepare(env, o, f, work, at_setup)
         }
         let tools = if result.is_ok(ready) {
             read(env, "\(work)/\(TOOLS)", workload.FILE_BYTES_MAX)?
