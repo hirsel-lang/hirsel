@@ -1871,6 +1871,8 @@ together before enabling remote legs. There is no protocol fallback.
   confirmation inputs to the control Store under its writer claim and waits for durability
   before signing any answer. This includes the controller's own serving role. A failed
   or ambiguous write releases nothing. A successful earlier heartbeat is insufficient.
+  When the catalog of the controller's own host does not answer, the controller checks the
+  signature of its own confirmation itself, so its links to the other hosts outlive that host.
   The signed confirmation binds the Fleet public key, controller and committed controller
   incarnation, Store version, recipient and incarnation, boot nonce, challenge, ordered
   participants with pins, revisions and status, and ordered marks. The recipient checks
