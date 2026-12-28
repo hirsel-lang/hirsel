@@ -41,6 +41,8 @@ extern Word __real_hirsel_core_field_mode(void);
 extern Allocation __real_hirsel_core_alloc(Word, Word, Word, Word, Word, uint8_t, uint8_t);
 extern Word __real_hirsel_core_alloc_admitted(Word, Word, Word, Word, uint8_t);
 extern void __real_hirsel_core_free(Word, Word);
+extern void *__real_calloc(size_t, size_t);
+extern void __real_free(void *);
 
 #define TEXT(s) {(void *)(s), sizeof(s) - 1, 0}
 enum { ED25519, P256, RS256, MLDSA65, LIVE = 4 };
@@ -199,7 +201,13 @@ Word __wrap_hirsel_core_alloc_admitted(Word ctx, Word payer, Word n, Word align,
     return p;
 }
 
-void __wrap_hirsel_core_free(Word p, Word charge) {
+void *__wrap_calloc(size_t n, size_t size) {
+    void *p = __real_calloc(n, size);
+    live((Word)p, n * size);
+    return p;
+}
+
+static void released(Word p) {
     for (Word i = 0; p && i < BLOCKS; i++) if (blocks[i].ptr == p) {
         Word n = blocks[i].size, bad = 0;
         if (RUNNING_ON_VALGRIND) for (Word k = 0; k < n && !bad; k++) {
@@ -212,7 +220,16 @@ void __wrap_hirsel_core_free(Word p, Word charge) {
         frees++;
         break;
     }
+}
+
+void __wrap_hirsel_core_free(Word p, Word charge) {
+    released(p);
     __real_hirsel_core_free(p, charge);
+}
+
+void __wrap_free(void *p) {
+    released((Word)p);
+    __real_free(p);
 }
 
 static Word ok(Outcome r) {

@@ -1209,9 +1209,11 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
             private_key = file("server/alpha.p8", doc);
         }
         if (scenario == BAD_SIGNATURE) leaf[cert.len-1] ^= 1;
+        if (__real_calloc && scenario == HYBRID) refuse_size = 22656;
         Spawn s = hirsel_core_spawn(ctx, 10, 262144, &a.value, serve, (Layout){v,v}, 0);
         assert(!s.status && s.task);
         client(ctx, a.port, 0);
+        assert(!refuse_size);
         Word done = 0;
         Join j = hirsel_core_join(ctx, s.task, &done, 0);
         assert(!j.status && !j.kind && !j.causes && done);

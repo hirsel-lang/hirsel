@@ -70,14 +70,7 @@ extern fn hirsel_core_dest_id() -> u64 noalloc
 extern fn hirsel_core_mldsa65_keygen(seed: u64, pk: u64, sk: u64) noalloc
 extern fn hirsel_core_mldsa65_sign_ctx(sk: u64, rnd: u64, msg: u64, n: u64, ctx: u64, len: u64, sig: u64) -> u64 noalloc
 extern fn hirsel_core_mldsa65_verify_ctx(pk: u64, msg: u64, n: u64, ctx: u64, len: u64, sig: u64, size: u64) -> u64 noalloc
-extern fn hirsel_core_mlkem768_keygen(seed: u64, ek: u64, dk: u64) noalloc
-extern fn hirsel_core_mlkem768_encaps(ek: u64, m: u64, cipher: u64, key: u64) -> u64 noalloc
-extern fn hirsel_core_mlkem768_decaps(dk: u64, cipher: u64, key: u64) -> u64 noalloc
-extern fn hirsel_core_mlkem_offer(seed: u64, ek: u64, dk: u64, k: u64) noalloc
-extern fn hirsel_core_mlkem_accept(dk: u64, cipher: u64, key: u64, k: u64) -> u64 noalloc
-extern fn hirsel_core_mlkem1024_keygen(seed: u64, ek: u64, dk: u64) noalloc
-extern fn hirsel_core_mlkem1024_encaps(ek: u64, m: u64, cipher: u64, key: u64) -> u64 noalloc
-extern fn hirsel_core_mlkem1024_decaps(dk: u64, cipher: u64, key: u64) -> u64 noalloc
+extern fn hirsel_core_mlkem_exchange(step: u64, k: u64, a: u64, b: u64, d: u64, key: u64) -> u64 noalloc
 extern fn hirsel_core_alloc_admitted(ctx: u64, payer: u64, n: u64, align: u64, kind: u8) -> u64 noalloc
 extern fn hirsel_core_refund(payer: u64, n: u64) noalloc
 extern fn hirsel_core_frame_admit(ctx: u64, charge: u64, overflow: bool) -> Allocation noalloc
