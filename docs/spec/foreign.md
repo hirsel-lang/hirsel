@@ -395,7 +395,7 @@ the toolchain and part of its identity. The rule is the same on every target.
   gives its size. An Objective-C class is the data entry
   `OBJC_CLASS_$_NAME`.
 - A list records the library's identity as the host loader knows it, its install name on
-  Darwin and its soname on Linux, and a floor version. It holds only symbols that the floor
+  Darwin, its soname on Linux and its DLL name on Windows, and a floor version. It holds only symbols that the floor
   version exports.
 - A list holds the symbols its install name defines and those it re-exports from a private
   library or from a subframework under its own `Frameworks/` directory. Re-exporting a
@@ -418,6 +418,18 @@ A manifest uses the registry key, not a framework path. The Linux names are:
 | | `wayland-client` | `libwayland-client.so.0` | the display connection, proxies, and the core protocol's `wl_*_interface` data objects |
 | | `xkbcommon` | `libxkbcommon.so.0` | keymaps and key state, with the library's symbol versions |
 | | `pipewire-0.3` | `libpipewire-0.3.so.0` | the client library: loops, contexts and streams |
+
+The Windows names are for System modules only. No archive has a Windows row:
+
+| target | name | library | covers |
+|---|---|---|---|
+| `x86_64-pc-windows-msvc` | `user32` | `USER32.dll` | windows, messages, raw input, displays and the clipboard |
+| | `shcore` | `SHCORE.dll` | the DPI of a monitor |
+| | `vulkan` | `vulkan-1.dll` | the Vulkan loader's two `vkGet*ProcAddr` lookups |
+
+The Windows base list is `KERNEL32.dll`. A graphics driver installs `vulkan-1.dll`, so the
+image never imports it. The session loads it from the system directory at `vkCreateInstance`,
+which fails without it, and the program runs on.
 
 A framework's library is `/System/Library/Frameworks/NAME.framework/Versions/V/NAME`, with
 the version letter its list records. The Darwin floor is the target's floor
@@ -964,6 +976,15 @@ such a function runs in a process whose initial thread is the lane. An embedded 
 staticlib` whose reach holds a function `G` of an `Initial` module is refused: `FFI-7: an
 embedded image cannot claim the initial thread: E reaches G`.
 
+**Windows.** A program for `x86_64-pc-windows-msvc` runs its root and its tasks on the
+process's initial thread, so that thread is also the lane of an `Initial` module. A foreign
+call runs there to its end, and no other task runs meanwhile. A helper unit runs on a thread
+of the pool, so its call is refused when it runs: `foreign call outside the initial thread`.
+Calls follow the
+[x64 calling convention](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention),
+and the image carries unwind data for them. A program with foreign code reserves 9 MiB of
+stack for that thread, committed as it is used.
+
 **Run loops and pumps.** A lane runs foreign calls and nothing else. Between calls it does
 not turn the host's run loop, and it drains no autorelease pool. An archive whose library
 needs the thread's run loop turned, as AppKit's events and a `CAMetalDisplayLink` on the
@@ -1070,10 +1091,10 @@ is the same on every target, and it changes when any target's archive changes, w
 added, when a row's system libraries change, or when the header, the prefix or the thread
 declaration changes. A revision names the code a call runs on every
 target, so adding a musl row changes the revisions of the functions that reach that module.
-For `System`, `a` is SHA-256 of the literal bytes `hirsel.system-provider.v1`, four
+For `System`, `a` is SHA-256 of the literal bytes `hirsel.system-provider.v1`, five
 length-prefixed lowercase SHA-256 hex texts and the provider table. In order, the
-digests cover `system-abi.json`, `system-libraries.json`, the Linux `lists.sha256`
-and the Darwin `lists.sha256`. The catalog covers direct calls, indirect calls and
+digests cover `system-abi.json`, `system-libraries.json`, and the Linux, Darwin and
+Windows `lists.sha256`. The catalog covers direct calls, indirect calls and
 callback contracts. The provider table starts with byte 5, the thread byte (0 for Any,
 1 for Own, 2 for Initial) and the counted target table. Each row encodes target text, a counted
 list of library texts and a counted list of (local name text, binding ID text) pairs.

@@ -4,7 +4,8 @@ Pinned inputs for the Apple link stubs, the ARM64 test hosts and Valgrind.
 The compiler, runtime and kits link, archive and inspect objects with Hirsel's
 own tools (`rt-build`) and the GNU tools.
 
-- `darwin/<library>.symbols`, `ios/<library>.symbols` and `linux/<library>.symbols`:
+- `darwin/<library>.symbols`, `ios/<library>.symbols`, `linux/<library>.symbols` and
+  `windows/<library>.symbols`:
   the audited FFI-3 imports for each supported library. See [Link kit](#link-kit).
 - `system-libraries.json`: the libraries a package may declare.
 - [system-abi.json](system-abi.json) describes the fixed desktop service calls.
@@ -14,7 +15,7 @@ own tools (`rt-build`) and the GNU tools.
 ## Desktop service catalog
 
 Select `targets[triple]` for the calling convention and all `providers` with
-the matching platform. Version 1 uses LP64 little-endian layouts. `floors`
+the matching platform. Version 1 uses LP64 little-endian layouts, and LLP64 for Windows. `floors`
 names host versions. `frame`, `graphics` and `pcm` define the shared argument
 rows, transport results and callback lifetime rules. Each provider declares
 its service, thread, exact system libraries and `bindings` keyed by manifest
@@ -47,8 +48,11 @@ submission. The first successful scoped write binds the whole mapping to that
 fence generation until unmap. The caller must keep all GPU uses of the mapping
 in that slot. Other slots may still be in flight.
 
-Each kit carries both JSON files beside the maps in `toolchain/linux` and
-`toolchain/targets/aarch64-apple-darwin/system`. Each directory's
+Each kit carries both JSON files beside the maps in `toolchain/linux`,
+`toolchain/targets/aarch64-apple-darwin/system` and
+`toolchain/targets/x86_64-pc-windows-msvc/system`. The Windows directory also holds
+`session.o`, the window and Vulkan session every Windows program with System calls links.
+`tools/compiler-cycle` builds it from `runtime/hirsel-direct-shells/windows`. Each directory's
 `lists.sha256` binds both files into the existing foreign input identity.
 Run `python3 -B tools/native-toolchain/link_kit.py --check-system-abi` to
 check the catalog against source maps. Append a staged `toolchain` directory
