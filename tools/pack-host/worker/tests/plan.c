@@ -159,7 +159,7 @@ int main(int argc, char **argv) {
         uint64_t bad[HEAD / 8];
         memcpy(bad, head, sizeof bad);
         bad[PLAN_WORD_version] = bad_versions[i];
-        expect(bad, fixes, 0, 10ULL | (17ULL << 8) | (bad_versions[i] << 16), "version mismatch", bad_versions[i]);
+        expect(bad, fixes, 0, 10ULL | (22ULL << 8) | (bad_versions[i] << 16), "version mismatch", bad_versions[i]);
     }
     {
         uint64_t bad[HEAD / 8];
