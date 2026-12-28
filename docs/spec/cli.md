@@ -530,7 +530,7 @@ commands have no lock, so they take `--offline` and refuse `--locked` and `--fro
 
 Set `HIRSEL_DOWNLOAD_BASE` to choose where the managed launcher reads release
 archives and launcher images. An HTTPS mirror serves
-`BASE/<canonical-tag>/<asset-basename>` without redirects. A local mirror serves
+`BASE/<canonical-tag>/<asset-basename>`. A local mirror serves
 `file:///absolute/physical/directory/<asset-basename>` from a flat directory.
 The mirror supplies bytes checked against the published signed release record.
 Release discovery, catalog, trust grants and provenance use their published sources.
@@ -538,6 +538,18 @@ Unset the variable to use the published asset source. An empty or invalid value
 is an input error. A missing or corrupt mirror asset fails the operation without
 a public download. Retained verified generations remain usable, and offline
 commands only use admitted local state or the explicit offline archive import.
+
+Updater transport policy is configurable with `HIRSEL_UPDATE_ALLOWED_HOSTS`,
+`HIRSEL_UPDATE_ALLOWED_PORTS` and `HIRSEL_UPDATE_REDIRECTS`. The first two are
+comma-separated host names and decimal ports. An empty value keeps today's
+release hosts and port 443. Redirects are enabled by default and accept `on`,
+`true` or `1`, or disable with `off`, `false` or `0`. These settings choose
+where the updater may connect. Every release record and downloaded archive is
+still authenticated by the embedded signing keys and the signed SHA-256 digest.
+`HIRSEL_UPDATE_ATTESTATION` optionally makes `toolchain setup install` use
+`signature+attestation` when `--verify` is omitted. It accepts the same `on`,
+`true`, `1`, `off`, `false` and `0` values. Its default is `signature`, and an
+explicit `--verify` value always wins.
 
 After an interrupted HTTPS archive download, repeat the install or upgrade to
 resume it. The installer keeps at most one private partial per prefix, keyed by
