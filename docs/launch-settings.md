@@ -483,9 +483,9 @@ Sets the requested tape pin lifetime. The host verifies that the absolute expiry
 
 ## `host.remote.down_s`
 
-Accepts a `u64` in seconds from 1 through 18446744073. Defaults to 15 seconds.
+Accepts a `u64` in seconds from 1 through 18446744073. Defaults to 180 seconds.
 
-The build host binds this when opening a remote cache. Delays the next request after a failed request.
+The build host pauses reads and uploads to that remote for this long after a transport failure, including a refused connection or timeout. An HTTP 5xx response pauses them for at most 15 seconds. The first request after the pause tries the remote again.
 
 <a id="host-remote-connect-s"></a>
 
@@ -501,7 +501,7 @@ The build host binds this when opening a remote cache. Bounds each HTTP connecti
 
 Accepts a `u64` in seconds from 1 through 18446744073. Defaults to 30 seconds.
 
-The build host binds this when opening a remote cache. Bounds each HTTP read.
+The build host bounds each HTTP read by this interval. After sending the request it waits at most 4 seconds for a lookup's first byte or 10 seconds for an upload's first byte, even if this interval is longer. Later reads use the full interval.
 
 <a id="host-remote-record-bytes"></a>
 

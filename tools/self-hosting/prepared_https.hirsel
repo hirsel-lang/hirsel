@@ -70,42 +70,55 @@ fn channel(fd: u64, clock: Clock, allowance: Allowance) -> Channel {
     }
 }
 
+pub type LineFailure = ConnectionClosed(String) | RequestFailed(String)
+
+fn line_reason(failure: LineFailure) -> String {
+    match failure {
+        ConnectionClosed(why) | RequestFailed(why) => clone(why),
+    }
+}
+
 fn wire(
     ch: Channel,
     mut out: Bytes,
     op: u64,
     data: Bytes,
     failure: String,
-) -> Result[(), String] waits {
+    first: Option[u64],
+) -> Result[(), LineFailure] waits {
     let deadline = match ch.idle {
         Some((clock, ns)) => order.min(int.saturating_add(host.mono_ns(clock), ns), ch.deadline),
         None => ch.deadline,
     }
-    if registry_io(mut out, op, ch.fd, data, deadline) == 1 {
+    let end = order.min(deadline, option.unwrap_or(first, deadline))
+    if registry_io(mut out, op, ch.fd, data, end) == 1 {
         return Ok(())
     }
     if let Some((clock, ns)) = ch.idle {
         let now = host.mono_ns(clock)
         if now >= ch.deadline {
-            return Error("the time for this request ran out")
+            return Error(RequestFailed("the time for this request ran out"))
+        }
+        if option.is_some(first) && now >= end {
+            return Error(RequestFailed("timed out waiting for the first byte of the answer"))
         }
         if now >= deadline {
-            return Error("the server sent nothing for \(ns / 1000000000) s")
+            return Error(RequestFailed("the server sent nothing for \(ns / 1000000000) s"))
         }
     }
-    Error(clone(failure))
+    Error(ConnectionClosed(clone(failure)))
 }
 
-fn send_wire(ch: Channel, data: Bytes) -> Result[(), String] waits {
+fn send_wire(ch: Channel, data: Bytes) -> Result[(), LineFailure] waits {
     let mut empty: Bytes = []
-    wire(ch, mut empty, 1, data, "the server closed the connection")
+    wire(ch, mut empty, 1, data, "the server closed the connection", None)
 }
 
-fn read_wire(ch: Channel, n: u64) -> Result[Bytes, String] waits {
+fn read_wire(ch: Channel, n: u64, first: Option[u64]) -> Result[Bytes, LineFailure] waits {
     let mut result: Bytes = list.with_capacity(n)
-    wire(ch, mut result, 2, b"", "the server closed the connection early")?
+    wire(ch, mut result, 2, b"", "the server closed the connection early", first)?
     if list.len(result) != n {
-        return Error("the server closed the connection early")
+        return Error(ConnectionClosed("the server closed the connection early"))
     }
     Ok(take result)
 }
@@ -115,14 +128,18 @@ fn send_record(
     mut state: tls_client.Traffic,
     kind: u8,
     data: Bytes,
-) -> Result[(), String] waits {
+) -> Result[(), LineFailure] waits {
     if list.is_empty(state.key) {
         return send_wire(ch, data)
     }
-    send_wire(ch, tls_client.seal(mut state, kind, data)?)
+    send_wire(ch, tls_client.seal(mut state, kind, data) ?=> |why| RequestFailed(clone(why)))
 }
 
-fn send_data(ch: Channel, mut state: tls_client.Traffic, data: Bytes) -> Result[(), String] waits {
+fn send_data(
+    ch: Channel,
+    mut state: tls_client.Traffic,
+    data: Bytes,
+) -> Result[(), LineFailure] waits {
     let mut at = 0u64
     while at < list.len(data) {
         let end = order.min(at + 16384, list.len(data))
@@ -136,14 +153,21 @@ fn read_record(
     ch: Channel,
     mut state: tls_client.Traffic,
     ccs: bool,
-) -> Result[(u8, Bytes), String] waits {
+    first: Option[u64],
+) -> Result[(u8, Bytes), LineFailure] waits {
     loop {
-        let header = read_wire(ch, 5)?
+        let header = if option.is_some(first) {
+            let mut prefix = read_wire(ch, 1, first)?
+            list.append(mut prefix, read_wire(ch, 4, None)?)
+            take prefix
+        } else {
+            read_wire(ch, 5, None)?
+        }
         let n: u64 = int.widen(list.word_be::[u16](header, 3))
         if header[1] != 3 || header[2] != 3 || n > std.tls_record.MAX_CIPHERTEXT {
-            return Error("invalid TLS record")
+            return Error(RequestFailed("invalid TLS record"))
         }
-        let wire = read_wire(ch, n)?
+        let wire = read_wire(ch, n, None)?
         if header[0] == 20 && std.tls_record.valid_ccs(wire, ccs, false) {
             continue
         }
@@ -151,9 +175,9 @@ fn read_record(
             return Ok((22, take wire))
         }
         if header[0] != 23 || list.is_empty(state.key) {
-            return Error("unexpected TLS record")
+            return Error(RequestFailed("unexpected TLS record"))
         }
-        return tls_client.open(mut state, header, wire)
+        return Ok(tls_client.open(mut state, header, wire) ?=> |why| RequestFailed(clone(why)))
     }
 }
 
@@ -180,7 +204,7 @@ fn message(
             return Ok(clone(msg.body))
         }
         let allow = !std.tls_record.handshake_pending(pending)
-        let (kind, chunk) = read_record(ch, mut state, allow)?
+        let (kind, chunk) = read_record(ch, mut state, allow, None) ?=> |e| line_reason(e)
         if kind != 22 {
             return Error("expected TLS handshake")
         }
@@ -198,7 +222,7 @@ fn send_hello(
     std.tls_handshake.transcript_record(mut transcript, wire)
     let mut flight: Bytes = []
     std.tls_record.encode_plaintext_record(22, wire, mut flight) ?=> |_| "bad TLS hello"
-    send_wire(ch, flight)
+    Ok(send_wire(ch, flight) ?=> |e| line_reason(e))
 }
 
 fn negotiate(
@@ -368,7 +392,7 @@ fn handshake(
     )
         ?=> |_| "bad Finished"
     let mut tx = tls_client.traffic(client_key, aes)
-    send_record(ch, mut tx, 22, finish)?
+    send_record(ch, mut tx, 22, finish) ?=> |e| line_reason(e)
     let master = tls_client.mac(tls_client.expand(hs, b"derived", empty, 32), zero)
     Ok((
         tls_client.traffic(tls_client.expand(master, b"c ap traffic", digest, 32), aes),
@@ -382,10 +406,12 @@ fn handshake(
 fn response(
     ch: Channel,
     mut rx: tls_client.Traffic,
+    first_byte: Option[u64],
     limit: u64,
     bodiless: bool,
     part: scoped fn(std.http1.Head, bool, Bytes) -> Result[bool, String] waits,
-) -> Result[bool, String] waits {
+) -> Result[bool, LineFailure] waits {
+    let mut first = first_byte
     let mut buffer: Bytes = []
     let mut head = std.http1.head()
     let mut cursor = std.http1.response_cursor()
@@ -400,23 +426,27 @@ fn response(
                 Some(left) if !headers => order.clamp(left, 1, 65536),
                 None | Some(..) => 1u64,
             }
-            (23u8, read_wire(ch, window)?)
+            (23u8, read_wire(ch, window, first)?)
         } else {
-            read_record(ch, mut rx, false)?
+            read_record(ch, mut rx, false, first)?
         }
         if kind == 22 {
-            std.tls_record.handshake_push(mut pending, data) ?=> |_| "invalid TLS control"
+            std.tls_record.handshake_push(mut pending, data)
+                ?=> |_| RequestFailed("invalid TLS control")
             while let Some(
                 ticket,
-            ) = (std.tls_record.handshake_next(mut pending) ?=> |_| "bad ticket") {
+            ) = (std.tls_record.handshake_next(mut pending) ?=> |_| RequestFailed("bad ticket")) {
                 if ticket.msg_type != 4 {
-                    return Error("unexpected TLS control")
+                    return Error(RequestFailed("unexpected TLS control"))
                 }
             }
             continue
         }
         if kind != 23 || std.tls_record.handshake_pending(pending) {
-            return Error("truncated HTTP response")
+            return Error(RequestFailed("truncated HTTP response"))
+        }
+        if !list.is_empty(data) {
+            first = None
         }
         list.append(mut buffer, data)
         let mut at = 0u64
@@ -424,15 +454,16 @@ fn response(
             match std.http1.resume(buffer, mut head, mut cursor) {
                 Partial => continue,
                 Complete => {},
-                std.http1.Bad | std.http1.TooLarge => return Error("invalid HTTP response"),
+                std.http1.Bad
+                    | std.http1.TooLarge => return Error(RequestFailed("invalid HTTP response")),
             }
-            if !part(head, true, buffer)? {
+            if !(part(head, true, buffer) ?=> |why| RequestFailed(clone(why))) {
                 return Ok(false)
             }
             let frame = std.http.response_framing(buffer, view head, bodiless, limit)
-                ?=> |_| "invalid HTTP framing or response too large"
+                ?=> |_| RequestFailed("invalid HTTP framing or response too large")
             if frame == CloseDelimited {
-                return Error("missing HTTP length or chunked encoding")
+                return Error(RequestFailed("missing HTTP length or chunked encoding"))
             }
             decoder = std.http.decoder(frame, head, limit, std.http1.HEAD_MAX)
             headers = false
@@ -443,23 +474,26 @@ fn response(
             let progress = std.http.decode(mut decoder, list.slice(buffer, at, list.len(buffer)))
             match progress {
                 Data(span) => {
-                    if !part(head, false, list.slice(buffer, at + span.start, at + span.end))? {
+                    if !(
+                        part(head, false, list.slice(buffer, at + span.start, at + span.end))
+                            ?=> |why| RequestFailed(clone(why))
+                    ) {
                         return Ok(false)
                     }
                     at += decoder.used
                 },
                 Done => {
                     if at + decoder.used != list.len(buffer) {
-                        return Error("excess HTTP data")
+                        return Error(RequestFailed("excess HTTP data"))
                     }
                     return Ok(keep)
                 },
                 More => break,
                 Failed(e) => {
                     if e.status == 413 {
-                        return Error("chunked response too large")
+                        return Error(RequestFailed("chunked response too large"))
                     }
-                    return Error("invalid chunked response")
+                    return Error(RequestFailed("invalid chunked response"))
                 },
             }
         }
@@ -500,13 +534,36 @@ pub fn converse(
     limit: u64,
     part: scoped fn(std.http1.Head, bool, Bytes) -> Result[bool, String] waits,
 ) -> Result[bool, String] waits {
+    Ok(
+        converse_with_start(mut line, method, authority, target, fields, body, limit, None, part)
+            ?=> |e| line_reason(e),
+    )
+}
+
+/// Starts the first-byte clock after sending the request. TLS tickets are not an answer.
+pub fn converse_with_start(
+    mut line: Line,
+    method: String,
+    authority: String,
+    target: String,
+    fields: Bytes,
+    body: Bytes,
+    limit: u64,
+    first_s: Option[u64],
+    part: scoped fn(std.http1.Head, bool, Bytes) -> Result[bool, String] waits,
+) -> Result[bool, LineFailure] waits {
     let head = "\(method) \(target) HTTP/1.1\r\nHost: \(authority)\r\nUser-Agent: https-client\r\n"
     let mut wire = clone(string.as_bytes(head))
     list.append(mut wire, fields)
     list.append(mut wire, b"\r\n")
     send_data(line.ch, mut line.tx, wire)?
     send_data(line.ch, mut line.tx, body)?
-    response(line.ch, mut line.rx, limit, method == "HEAD", part)
+    let first = if let (Some((clock, _)), Some(seconds)) = (line.ch.idle, first_s) {
+        Some(int.saturating_add(host.mono_ns(clock), seconds * 1000000000))
+    } else {
+        None
+    }
+    response(line.ch, mut line.rx, first, limit, method == "HEAD", part)
 }
 
 // One request on its own connection.

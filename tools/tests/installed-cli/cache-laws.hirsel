@@ -40,8 +40,12 @@ fn configure_depot(
     extra: String,
 ) waits {
     let home = "\(cli.root_path(root))/\(s.name)"
+    configure_url(s, user, "file://\(home)/\(depot)", trusted, extra)
+}
+
+fn configure_url(s: cli.Site, user: String, url: String, trusted: String, extra: String) waits {
     cli.put(
-        s, "\(user)/config/hirsel/config.hdata", "user_v1.Config(routes: [], cache: Some(Remote(url: \"file://\(home)/\(depot)\", trusted: [\"\(trusted)\"],\(extra) settings: Some(RemoteSettings(record_bytes: Some(268435456), blob_bytes: Some(1073741824), work_bytes: Some(2147483648))))))\n",
+        s, "\(user)/config/hirsel/config.hdata", "user_v1.Config(routes: [], cache: Some(Remote(url: \"\(url)\", trusted: [\"\(trusted)\"],\(extra) settings: Some(RemoteSettings(record_bytes: Some(268435456), blob_bytes: Some(1073741824), work_bytes: Some(2147483648))))))\n",
     )
 }
 
@@ -1800,6 +1804,188 @@ fn drain_site(root: Dir, x: Exec, name: String) -> cli.Site waits {
     list.append(mut der, std.list.filled(32, 0u8))
     cli.put_bytes(s, "builder.pk8", der)
     s
+}
+
+fn start_remote_build(s: cli.Site, root: Dir) -> Spawned waits {
+    let env =
+        "HIRSEL_OFFLINE=0 HIRSEL_NO_RESIDENT=1 XDG_CONFIG_HOME=\"$PWD/reader/config\" HIRSEL_CACHE_DIR=\"$PWD/reader/cache\""
+    let run = "\(env) exec \(cli.image_path(root)) build app -o built --json --report-phases"
+    cli.start_words(s, "shell", [clone(b"-c"), clone(string.as_bytes(run))])
+}
+
+fn remote_result(take child: Spawned) -> cli.Ran waits {
+    let ran = cli.finish("build app", take child)
+    assert(ran.status == 0, "\(ran.out)\n\(ran.err)")
+    take ran
+}
+
+fn within_ms(c: Clock, ms: u64) -> Until {
+    At(c, std.clock.deadline_after_ms(host.mono_ns(c), ms))
+}
+
+fn depot_connection(mut listener: Listener, c: Clock) -> (ReadHalf, WriteHalf) waits {
+    let Ok((take socket, _)) = host.accept(mut listener, within_ms(c, 15000)) else {
+        fail("the build did not connect to its depot")
+    }
+    net.split(take socket)
+}
+
+fn no_connection(mut listener: Listener, c: Clock, ms: u64) waits {
+    let Error(TimedOut) = host.accept(mut listener, within_ms(c, ms)) else {
+        fail("the build retried the paused depot")
+    }
+}
+
+fn expect_disconnect(mut input: ReadHalf, c: Clock) waits {
+    let mut byte: Bytes = list.with_capacity(1)
+    let Ok(0) = host.recv_bounded(mut input, mut byte, 1, within_ms(c, 9000)) else {
+        fail("the build did not give up its silent connection within 9 s")
+    }
+}
+
+fn depot_get(mut input: ReadHalf, c: Clock) -> Option[(String, std.http_range.Want)] waits {
+    let mut q = std.http.request_reader(
+        std.http.ReadLimits(head_max: 32768, fields_max: 64, body_max: 0),
+        b"",
+    )
+    match std.http.read_request_head(mut q, mut input, within_ms(c, 10000)) {
+        Ok(()) => {},
+        Error(PeerClosed) => return None,
+        Error(Network(..) | Refused(..)) => fail("invalid depot request"),
+    }
+    let head = std.http.reader_head(q)
+    let data = std.http.reader_wire(q)
+    assert(list.slice(data, head.method.start, head.method.end) == b"GET")
+    let path = option.unwrap(string.view_utf8(list.slice(data, head.target.start, head.target.end)))
+    let mut range = std.http_range.Whole
+    let mut fields = std.http1.fields()
+    while let Some(h) = std.http1.next_field(data, head, mut fields) {
+        if std.http1.equal_ascii(list.slice(data, h.name.start, h.name.end), b"range") {
+            range = option
+                .unwrap(std.http_range.parse_range(list.slice(data, h.value.start, h.value.end)))
+        }
+    }
+    Some((clone(path), range))
+}
+
+@test
+fn a_silent_depot_costs_one_wait_across_reads_uploads_and_builds(
+    root: Dir,
+    x: Exec,
+    c: Clock,
+    n: Net,
+) waits {
+    for reused in [false, true] {
+        let s = drain_site(
+            root,
+            x,
+            if reused {
+                "silent-reused"
+            } else {
+                "silent"
+            },
+        )
+        let (take open, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
+        let mut listener = take open
+        let signing = " signing_key: Some(\"\(cli.root_path(root))/\(s.name)/builder.pk8\"),"
+        let keys = "\(OTHER)\", \"\(BUILDER)"
+        configure_url(s, "reader", "http://127.0.0.1:\(addr.port)", keys, signing)
+        let child = start_remote_build(s, root)
+        let (mut input, mut output) = depot_connection(mut listener, c)
+        let (first, _) = option.unwrap(depot_get(mut input, c))
+        assert(string.starts_with(first, "/m/c/"))
+        if reused {
+            let miss = b"HTTP/1.1 404 Missing\r\nContent-Length: 0\r\n\r\n"
+            result.unwrap(std.net.send_all(mut output, miss, b"", Never))
+            assert(option.unwrap(depot_get(mut input, c)).0 != first)
+        }
+        expect_disconnect(mut input, c)
+        let ran = remote_result(take child)
+        cli.contains("timeout", ran.err, "first byte")
+        cli.contains("timeout", ran.err, "continuing locally")
+        assert(option.unwrap(number(ran.out, "/result/native/compiled")) > 0)
+        // Cross the pause for a 5xx without letting a retry or the signed upload go unnoticed.
+        no_connection(
+            mut listener,
+            c,
+            if reused {
+                100
+            } else {
+                16000
+            },
+        )
+        cli.put(s, "app/main.hirsel", EDITED)
+        let again = remote_result(start_remote_build(s, root))
+        assert(option.unwrap(tier(again.out, "members", "remote")).reason == Some("paused"))
+        no_connection(mut listener, c, 100)
+    }
+}
+
+@test
+fn a_slow_depot_serves_signed_members_on_the_first_build_after_a_503(
+    root: Dir,
+    x: Exec,
+    c: Clock,
+    n: Net,
+) waits {
+    let s = drain_site(root, x, "slow-depot")
+    let signing = " signing_key: Some(\"\(cli.root_path(root))/\(s.name)/builder.pk8\"),"
+    let made = built_by(s, root, "writer", BUILDER, signing)
+    assert(made > 0)
+    let (take open, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
+    let mut listener = take open
+    configure_url(s, "reader", "http://127.0.0.1:\(addr.port)", BUILDER, "")
+    cli.put(s, "app/main.hirsel", EDITED)
+    let cold = start_remote_build(s, root)
+    let (mut input, mut output) = depot_connection(mut listener, c)
+    let _ = option.unwrap(depot_get(mut input, c))
+    let busy = b"HTTP/1.1 503 Busy\r\nContent-Length: 1\r\n\r\n"
+    result.unwrap(std.net.send_all(mut output, busy, b"", Never))
+    expect_disconnect(mut input, c)
+    cli.contains("busy", remote_result(take cold).err, "HTTP 503")
+    cli.put(s, "app/main.hirsel", cli.replace_all(EDITED, "x * 3 + 1", "x * 4 - 2"))
+    let paused = remote_result(start_remote_build(s, root))
+    assert(option.unwrap(tier(paused.out, "members", "remote")).reason == Some("paused"))
+    no_connection(mut listener, c, 16000)
+    cli.put(s, "app/main.hirsel", package_files.MAIN)
+    let child = start_remote_build(s, root)
+    let (mut reader, mut writer) = depot_connection(mut listener, c)
+    let mut requests = 0u64
+    while let Some((path, range)) = depot_get(mut reader, c) {
+        let data = cli.get_bytes(s, "depot\(path)")
+        let (lo, end) = option.unwrap(std.http_range.range_span(range, list.len(data)))
+        let status = if range == Whole {
+            "200 OK"
+        } else {
+            "206 Partial Content"
+        }
+        let head = "HTTP/1.1 \(status)\r\nContent-Length: \(end-lo)\r\n\r\n"
+        let mut at = 0u64
+        if requests == 0 {
+            assert(string.starts_with(path, "/m/c/"))
+            std.clock.sleep_ns(c, 2000000000)
+            result.unwrap(std.net.send_all(mut writer, b"H", b"", Never))
+            std.clock.sleep_ns(c, 5000000000)
+            at = 1
+        }
+        result
+            .unwrap(std.net.send_all(
+            mut writer,
+            list.slice(string.as_bytes(head), at, string.byte_len(head)),
+            list.slice(data, lo, end),
+            Never,
+        ))
+        requests += 1
+    }
+    let ran = remote_result(take child)
+    let served = option.unwrap(tier(ran.out, "members", "remote"))
+    assert(requests > 1 && served.requests == Some(requests))
+    assert(
+        option.unwrap(served.hits) > 0
+            && served.misses == Some(0)
+            && number(ran.out, "/result/native/compiled") == Some(0),
+        ran.out,
+    )
 }
 
 // Builds as `user` while another process holds the depot `user` publishes to. `status` is the

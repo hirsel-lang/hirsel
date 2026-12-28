@@ -3077,12 +3077,18 @@ The following trust rules apply.
   whose records it rests on and is reused only while the request trusts every
   one of them. Withdrawing a key, or an `--offline` or `--frozen` request that
   skips the HTTP endpoint, makes the request build again.
-- A transport failure or a 5xx answer pauses requests to that remote for [`host.remote.down_s`](../launch-settings.md#host-remote-down-s);
-  no other answer does.
-  [`host.remote.connect_s`](../launch-settings.md#host-remote-connect-s) bounds connection setup and
-  [`host.remote.read_s`](../launch-settings.md#host-remote-read-s) bounds each read. The request binds these settings
-  before connecting. `hirsel build --set host.remote.NAME=VALUE` supplies a field omitted in
-  the file; `run` and `check` refuse these names.
+- A transport failure pauses reads and uploads to that URL for
+  [`host.remote.down_s`](../launch-settings.md#host-remote-down-s). A 5xx answer
+  starts a shorter pause capped at 15 seconds. No other answer starts a pause.
+  The build reports the failure and continues locally. The user cache remembers
+  the pause across commands. The first request after it expires tries again.
+- [`host.remote.connect_s`](../launch-settings.md#host-remote-connect-s) bounds connection setup.
+  [`host.remote.read_s`](../launch-settings.md#host-remote-read-s) bounds each read,
+  with a shorter limit for the first byte after the client finishes sending each request.
+  A lookup can revalidate a catalog and fetch a pack from object storage, while
+  a PUT can also verify referenced packs and commit a conditional write.
+  The request binds these settings before connecting. `hirsel build --set host.remote.NAME=VALUE`
+  supplies a field omitted in the file. `run` and `check` refuse these names.
 
 #### Portable compilation cache
 

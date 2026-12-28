@@ -1221,6 +1221,12 @@ type DepotSession {
 
 const KEPT_DEPOTS: String = "packs/depots"
 
+const LOOKUP_FIRST_S: u64 = 4
+
+const UPLOAD_FIRST_S: u64 = 10
+
+const SERVER_ERROR_PAUSE_S: u64 = 15
+
 /// The user's `hirsel/config.hdata`, if there is one.
 pub fn user_config(launcher: prepared_run.Launcher) -> Result[Option[Bytes], String] waits {
     config_at(prepared_run.config_home(launcher))
@@ -1437,11 +1443,17 @@ fn depot_paused(depot: Depot) -> bool waits {
     let Some(text) = string.view_utf8(data) else {
         return false
     }
-    let Ok(since) = int.parse::[u64](text) else {
+    let Some((start, duration)) = string.split_once(text, " ") else {
+        return false
+    }
+    let Ok(since) = int.parse::[u64](start) else {
+        return false
+    }
+    let Ok(ms) = int.parse::[u64](duration) else {
         return false
     }
     let now = host.wall_ms(depot.network.clock)
-    now >= since && now - since < depot.remote.settings.limits.down_s * 1000
+    now >= since && now - since < ms
 }
 
 fn depot_session(depot: Depot, seconds: Option[u64]) -> DepotSession {
@@ -1462,8 +1474,10 @@ fn depot_answer(
     depot: Depot,
     mut session: DepotSession,
     want: depot_cache.Ask,
-) -> Result[depot_cache.Answer, String] waits {
+) -> Result[depot_cache.Answer, (String, u64)] waits {
     let settings = view depot.remote.settings
+    let down = settings.limits.down_s
+    let brief = order.min(down, SERVER_ERROR_PAUSE_S)
     let at = match view settings.endpoint {
         Directory(path) => {
             session.traffic.requests += 1
@@ -1473,18 +1487,21 @@ fn depot_answer(
                 Error(NotFound) => None,
                 Error(
                     Denied | Exists | Closed | Other(..) | NoSpace,
-                ) => return Error("\(path): cannot open it"),
+                ) => return Error(("\(path): cannot open it", brief)),
             }
-            return depot_cache.directory_answer(
-                opened,
-                want,
-                scoped fn(name: String, data: Bytes) -> Result[(), String] waits {
-                    prepared_run.private_file(
-                        depot.launcher, "\(path)/\(name)",
-                        data,
-                        prepared_run.ReplaceFile,
-                    )
-                },
+            return Ok(
+                depot_cache.directory_answer(
+                    opened,
+                    want,
+                    scoped fn(name: String, data: Bytes) -> Result[(), String] waits {
+                        prepared_run.private_file(
+                            depot.launcher, "\(path)/\(name)",
+                            data,
+                            prepared_run.ReplaceFile,
+                        )
+                    },
+                )
+                    ?=> |why| (clone(why), brief),
             )
         },
         Server(
@@ -1506,10 +1523,10 @@ fn depot_answer(
             }, "\(base)\(want.path)",
         ),
     }
-    let (method, token) = if option.is_some(want.body) {
-        ("PUT", view depot.write_token)
+    let (method, token, first_s) = if option.is_some(want.body) {
+        ("PUT", view depot.write_token, UPLOAD_FIRST_S)
     } else {
-        ("GET", view depot.read_token)
+        ("GET", view depot.read_token, LOOKUP_FIRST_S)
     }
     let fields = depot_cache.request_fields(want, token)
     let body = option.unwrap_or(clone(want.body), [])
@@ -1531,13 +1548,13 @@ fn depot_answer(
                 let mut tm = session_timings(session)
                 build_report.add_timing(mut tm.connect_ns, since(depot, from))
                 session.traffic.timings = Some(tm)
-                (take open)?
+                (take open) ?=> |why| (clone(why), down)
             },
         }
         session.traffic.requests += 1
         count_moved(mut session.traffic.sent, asked_bytes(want))
         let mut got = depot_cache.reading()
-        let sent = prepared_run.converse(
+        let sent = prepared_run.converse_with_start(
             mut line,
             method,
             at.2,
@@ -1545,8 +1562,9 @@ fn depot_answer(
             fields,
             body,
             9223372036854775807,
+            Some(first_s),
             scoped fn(head: std.http1.Head, opening: bool, data: Bytes) -> Result[bool, String] {
-                Ok(depot_cache.read_part(mut got, want, head, opening, data))
+                Ok(depot_cache.read_part(mut got, want, head, opening, data) && head.status < 500)
             },
         )
         match take sent {
@@ -1554,16 +1572,20 @@ fn depot_answer(
                 session.line = Some(take line)
             },
             Ok(false) => prepared_run.close_line(take line),
-            Error(take why) => {
+            Error(ConnectionClosed(take why)) => {
                 prepared_run.close_line(take line)
                 // The server may close an idle connection as this request is sent on it.
                 if reused && got.status == 0 {
                     continue
                 }
-                return Error(take why)
+                return Error((take why, down))
+            },
+            Error(RequestFailed(take why)) => {
+                prepared_run.close_line(take line)
+                return Error((take why, down))
             },
         }
-        return depot_cache.answered(got)
+        return Ok(depot_cache.answered(got) ?=> |why| (clone(why), brief))
     }
 }
 
@@ -1585,28 +1607,30 @@ fn depot_ask(
         build_report.add_timing(mut tm.transfer_ns, moving)
     }
     session.traffic.timings = Some(tm)
-    match view answer {
-        Ok(Answer(status, body, ..)) => {
-            count_moved(mut session.traffic.received, list.len(body))
+    match take answer {
+        Ok(take got) => {
+            let status = got.status
+            count_moved(mut session.traffic.received, list.len(got.body))
             if option.is_none(want.body)
                 && option.is_none(session.failure)
                 && (status == 401 || status == 403 || status == 407) {
                 session.failure = Some("it refused this read with HTTP \(status)")
             }
+            Ok(take got)
         },
-        Error(why) => {
+        Error((take why, seconds)) => {
             session.failure = Some(clone(why))
             if depot.write_cache {
                 let now = host.wall_ms(depot.network.clock)
                 let _ = std.file.replace(
                     depot.remote.keep,
                     pause_file(depot),
-                    string.as_bytes("\(now)"),
+                    string.as_bytes("\(now) \(seconds * 1000)"),
                 )
             }
+            Error(take why)
         },
     }
-    take answer
 }
 
 fn end_depot(mut session: DepotSession) waits {
@@ -1772,7 +1796,9 @@ pub fn depot_publish(
         string.push(mut notes, depot_cache.oversized_line(over))
     }
     if let Error(why) = sent {
-        string.push(mut notes, "hirsel: the remote cache upload stopped: \(why)\n")
+        string.push(
+            mut notes, "hirsel: the remote cache upload stopped: \(why); continuing locally\n",
+        )
     }
 }
 
