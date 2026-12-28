@@ -101,3 +101,139 @@ pending. Initial load was 0.39 (limit 0.25), wall-time noise was 6.64% and
 the same-pack control drifted 16.93% (limit 2% each). The placement
 difference is smaller than the control drift. Both arms pay the wire cost,
 so these measurements cannot bound the savings from bypassing the wire.
+
+## Where the instructions go
+
+The callee consumed about 98% of user instructions in both shapes. The
+largest single operation was rebuilding the two schemas used to recognize a
+Front policy entry. That check runs even for the ordinary `answer` entry.
+The fixed C launcher accounted for 0.17% and 0.19% respectively. Its cost
+says nothing about the authority tables in a full launcher.
+
+These are estimated **user instructions per checked call** in two separate
+workers. Each sample contributes to one row. The columns begin with the
+caller and callee processes, including their guest code. The C driver is
+separate. Zero means no sample attributed. The short runtime names omit
+`hirsel_core_`.
+
+| Exclusive stage | 1→1 caller | 1→1 callee | 16→4 callers | 16→4 callees |
+|---|---:|---:|---:|---:|
+| Front policy schemas · `front_consult_entry` | 0 | 153,859 | 0 | 135,725 |
+| Allocation, charge, drop and RC · `alloc_small`, `free_small`, `share` | 1,002 | 66,196 | 1,174 | 64,844 |
+| Task, channel and cell synchronization · `run_one`, `park_word`, `latest_read` | 0 | 61,890 | 70 | 68,767 |
+| Copies and clears · `pack_memmove`, `pack_bzero` | 0 | 34,383 | 94 | 30,144 |
+| Runner turns and relay · `head_until_wait`, `head_call_event` | 0 | 18,418 | 0 | 18,091 |
+| Socket I/O and waits · `live_recv_bounded`, `host_send_pair` | 2,380 | 3,588 | 1,949 | 17,219 |
+| Framing and link locks · `place_issue`, `read_lifecycle_commands`, `decode_control` | 2,067 | 12,378 | 2,231 | 12,380 |
+| Grant, birth and control checks · `lists_host`, `stamped_place_key` | 250 | 12,318 | 423 | 11,879 |
+| Store upkeep · `journal_drain_groups`, `attention_mark` | 0 | 11,003 | 0 | 8,762 |
+| Clock reads · `host_clock_gettime`, vDSO | 1,002 | 6,099 | 705 | 5,493 |
+| Argument and reply codec · `validate_argument`, `take_u64`, `encode_u64` | 751 | 2,153 | 892 | 2,267 |
+| Step charging · `work_steps`, `draw_steps` | 0 | 1,495 | 0 | 1,395 |
+| Grant mint · `mint_place_call`, `serve_mint`, `mint_once` | 0 | 239 | 0 | 436 |
+| Workload guest · `drive`, `answer` | 125 | 179 | 235 | 87 |
+| Unattributed | 689 | 2,810 | 493 | 7,258 |
+| **Worker counters** | **8,266** | **387,008** | **8,266** | **384,747** |
+
+The three process counters agreed with the independent inherited counter
+within 0.001% in every run. Entries round independently. Of the callee
+synchronization row, about 21.6k and 27.7k instructions sampled in or within
+three frames of park, wait and wake functions. Including channel and task
+work on the mint stacks gives 6.1k and 5.6k for minting. These subsets and
+inclusive costs must not be added to the rows.
+
+| Per call | 1→1 insns | Syscalls | Switches | 16→4 insns | Syscalls | Switches |
+|---|---:|---:|---:|---:|---:|---:|
+| C driver | 658 | 8.010 | 2.000 | 748 | 6.960 | 0.461 |
+| Caller pack | 8,266 | 5.002 | 1.000 | 8,266 | 5.002 | 1.065 |
+| Callee pack | 387,008 | 9.078 | 2.000 | 384,747 | 6.748 | 1.266 |
+| **All processes** | **395,933** | **22.091** | **5.001** | **393,762** | **18.710** | **2.792** |
+
+The warm request and reply use lengths, tags, identifiers and bounds.
+There is no per-message checksum or signature operation on this route.
+The mint runs the guest's bounded function returning its salt. No Store
+transaction is submitted by `answer`, so there is no commit cost here.
+The Store samples are Head maintenance, including checking journal and
+index work. A handler that writes state would be a different workload.
+
+### What could be reused
+
+The figures below are ceilings from the sampled work, in 1→1 and 16→4
+order. None measures a speedup. The first ceiling overlaps the second.
+
+1. **Front policy classification, up to 219k and 196k including its
+   allocations and copies.** [`call_permit`](../../../../../core/programs/runner/runner-place-call.hirsel)
+   prevents an ordinary Place from calling a Catalog-only policy.
+   [`front_consult_entry`](../../../../../core/programs/runner/runner-place-entry.hirsel)
+   constructs the schemas for `FrontConsult` and `WireDecision` and compares
+   both with the registered binding. The success path checks at preparation,
+   before effects after minting, and before returning the
+   [relay result](../../../../../core/programs/runner/runner-place-relay.hirsel).
+   The first check accounted for about 77k and 68k, the next two together
+   for 141k and 128k. Classification depends on the registered schema bytes.
+   That fact could be established once per immutable binding and refreshed
+   on replacement. A failed schema build cannot establish a classification.
+   The security decision is still per call. Check live authority, source,
+   allowed entry, generation, stamped birth, drain, cancellation and deadline
+   at their existing boundaries. A cached positive permit on a Ref would
+   ignore changes to those facts.
+2. **Allocation and ownership, up to 67k and 66k.** The
+   [allocator](../../../../../runtime/hirsel-direct-shells/kernel/base/memory.hirsel)
+   manages charged blocks, sharing and reclamation. Temporary schemas alone
+   account for 38.0k and 37.6k of this row. Reusing the classification could
+   avoid that part. Independent arguments, replies and outstanding tasks
+   still need owned lifetimes. Any reuse must preserve payer limits, refunds
+   and isolation, including charged decoding of untrusted input.
+3. **Task and channel synchronization, up to 62k and 69k.** The relay
+   transfers work to the Head, waits for a [grant](../../../../../core/programs/runner/runner-mint.hirsel),
+   and waits for permission and reply acknowledgements.
+   [Channel waits](../../../../../runtime/hirsel-direct-shells/kernel/base/channel.hirsel)
+   and [latest-value reads](../../../../../runtime/hirsel-direct-shells/kernel/base/cells.hirsel)
+   synchronize ownership and live cancellation state. Per-call decisions,
+   bounded admission, FIFO, cancellation and step charging must survive any
+   change. Worker or channel storage could be long-lived only if each
+   attempt retains its own completion and cancellation state. No measured
+   fraction of these waits is known to be removable.
+
+### How attribution was measured
+
+On the eight-vCPU AMD EPYC KVM host `boat-overflow-1` (initial load 0.01),
+the split arm ran 12 × 2,048 and 3 × 32,768 timed calls. All 122,880 answers
+matched, with zero refusals. The source checkout was `39b8e03afcc`. The
+shared kit, worker and plan digests match the ABBA run above. Counts apply
+to that kit, including its codec implementation. The newer source has a
+direct writer for some flat records. The permission and Front schema paths
+examined here were unchanged.
+
+A measurement-only copy of `load.c` opened Linux counters for the driver
+without inheritance and for each worker PID with inheritance before launching
+slots. Read differences across the existing warm and finish barriers give
+`instructions:u`, `raw_syscalls:sys_enter` and software context switches.
+These include the small barrier and counter-read cost. Kernel instructions
+are excluded. The all-process instruction counter remained in place.
+
+At the warm barrier the probe opened per-thread user instruction events
+with IP and user call chain (28 frames) on the workers. Periods varied
+between roughly 1.15M and 1.82M instructions for 1→1 and 1.97M and 2.33M
+for 16→4. The reported series had no lost or throttled records. Resolve
+the packed text addresses against each slot's `memfd:packed` mapping and
+the assembled image's [named spans](../../../../../compiler/hirsel-packed-place/hirsel_mod.hirsel).
+Resolve the worker against its ELF load addresses and symbols.
+
+Pool samples by process and shape, then multiply each stage's sample share
+by that process's counted instructions per call. Caller and callee sample
+counts were 132 and 6,472 for 1→1, 352 and 17,652 for 16→4. Small rows,
+especially on the caller, are approximate. Charge runtime primitives to
+their own row first, with locks assigned by caller. Use the enclosing
+permission, schema, lifecycle frame or value-codec operation for shared
+helpers. The remaining Runner and Store code goes to their respective rows.
+
+When an interrupt arrived in the kernel, a recognizable socket or scheduler
+return address identified the user-side boundary. Other such samples remain
+unattributed. This affects about 3.6k and 16.4k instructions in socket I/O
+and 1.9k and 17.9k in synchronization. Treat those rows as estimates near
+the syscall boundary. They cannot measure the cost inside the kernel.
+
+The physical hosts available through `pick-box` had one-minute loads of
+12.52, 29.61 and 37.80 at the timing check. None met discovery's quiet-host
+limit, so the matrix was not repeated. The original receipt remains pending.
