@@ -7,7 +7,10 @@ const PLACES_PARTY_BYTES: u64 = 255
 
 const PLACES_PAGE: u64 = 256
 
-const GRANT_DEPTH: u64 = 16
+const ROOT_GRANT: u64 = 1
+
+/// The scope an approval opens. Every other scope has the number of the grant it was made for.
+const ROOT_SCOPE: u64 = 1
 
 pub const ENSURE_RIGHT: u64 = 1
 
@@ -60,10 +63,18 @@ pub type PlaceTenant: codec + key + send {
 pub type PlacesGrant: codec + key + send {
     holder: u64,
     rights: u64,
-    limit: u64,
-    held: u64,
-    parent: Option[u64],
+    scope: u64,
     ended: bool
+}
+
+pub type ScopeRoom: codec + key + send = ScopeOpen(u64) | ScopeClosed
+
+/// One budget that any number of grants may share. `used` counts the live births it pays for and
+/// the limits reserved out of it. A closed scope owes each later refund to its `source`.
+pub type PlaceScope: codec + key + send {
+    used: u64,
+    source: Option[u64],
+    room: ScopeRoom
 }
 
 pub type PlaceState: codec + key + send = PlaceLive | PlaceRetired
@@ -71,12 +82,8 @@ pub type PlaceState: codec + key + send = PlaceLive | PlaceRetired
 pub type PlaceRecord: codec + key + send {
     key: Bytes,
     seed_digest: Inline[u8, 32],
-    removed seed: Option[Bytes],
-    removed settings: Option[Bytes],
-    removed birth_receipt: Option[Bytes],
     room: PlaceRoom,
-    grant: u64,
-    operation: Inline[u8, 16],
+    scope: u64,
     state: PlaceState,
     place: Option[u64]
 }
@@ -128,6 +135,7 @@ pub type PlaceTables {
     approvals_by_holder: store.Index[u64, Bytes, (PlacesApproval, u64), ()],
     tenants: store.Table[Bytes, PlaceTenant],
     grants: store.Table[(u64, u64), PlacesGrant],
+    scopes: store.Table[(u64, u64), PlaceScope],
     records: store.Table[PlaceIdentity, PlaceRecord],
     starts: store.Table[PlaceIdentity, PlaceStart],
     keys: store.Table[(u64, Bytes), Inline[u8, 41]],
@@ -163,6 +171,28 @@ type FormerPlacesApproval: codec + send was live.PlacesApproval {
     limit: u64,
     operation_limit: u64,
     holder: u64
+}
+
+type FormerPlacesGrant: codec + send was live.PlacesGrant {
+    holder: u64,
+    rights: u64,
+    limit: u64,
+    held: u64,
+    parent: Option[u64],
+    ended: bool
+}
+
+type FormerPlaceRecord: codec + send was live.PlaceRecord {
+    key: Bytes,
+    seed_digest: Inline[u8, 32],
+    removed seed: Option[Bytes],
+    removed settings: Option[Bytes],
+    removed birth_receipt: Option[Bytes],
+    room: PlaceRoom,
+    grant: u64,
+    operation: Inline[u8, 16],
+    state: PlaceState,
+    place: Option[u64]
 }
 
 fn former_rooms(process: bool, packed: bool) -> Result[AllowedRooms, ()] {
@@ -219,6 +249,52 @@ fn restore_approval(
     ))
 }
 
+/// No release sent a delegation, so only an approval's own grant can be in use. One made from
+/// another grant ends here, because the root scope is larger than the limit it had.
+fn restore_grant(
+    mut _lookup: store.Lookup,
+    _env: (),
+    take row: FormerPlacesGrant,
+) -> Result[PlacesGrant, ()] {
+    Ok(PlacesGrant(
+        holder: row.holder,
+        rights: row.rights,
+        scope: ROOT_SCOPE,
+        ended: row.ended || option.is_some(row.parent),
+    ))
+}
+
+fn restore_record(
+    mut _lookup: store.Lookup,
+    _env: (),
+    take row: FormerPlaceRecord,
+) -> Result[PlaceRecord, ()] {
+    Ok(PlaceRecord(
+        key: clone(row.key),
+        seed_digest: row.seed_digest,
+        room: row.room,
+        scope: ROOT_SCOPE,
+        state: row.state,
+        place: row.place,
+    ))
+}
+
+/// Every former grant charged the root as well, so the namespace's count is the root's use.
+fn seed_root_scope(
+    mut out: store.Seed,
+    mut _lookup: store.Lookup,
+    env: store.Target[(u64, u64), PlaceScope],
+    generation: u64,
+    take space: PlaceNamespace,
+) -> Result[(), store.Error] {
+    store.emit(
+        mut out,
+        env,
+        (generation, ROOT_SCOPE),
+        PlaceScope(used: space.held, source: None, room: ScopeOpen(space.limit)),
+    )
+}
+
 fn by_approval_holder(_request: Bytes, row: (PlacesApproval, u64)) -> Result[u64, Capacity] {
     Ok(row.0.holder)
 }
@@ -226,10 +302,30 @@ fn by_approval_holder(_request: Bytes, row: (PlacesApproval, u64)) -> Result[u64
 fn declare_places(mut d: store.Declare) -> Result[PlaceTables, store.Error] {
     store.evolve(mut d, "fleet.place_namespaces", store.read_list(0, []), (), restore_namespace)?
     store.evolve(mut d, "fleet.place_approvals", store.read_list(0, []), (), restore_approval)?
+    store.evolve(mut d, "fleet.place_grants", store.read_list(0, []), (), restore_grant)?
+    store.evolve(mut d, "fleet.place_records", store.read_list(0, []), (), restore_record)?
     let namespaces: store.TableDecl[
         u64,
         PlaceNamespace,
     ] = store.declare_table(mut d, "fleet.place_namespaces")?
+    let spaces = store.finish(mut d, take namespaces)?
+    let root: store.Target[
+        (u64, u64),
+        PlaceScope,
+    ] = store.seed_target(mut d, "fleet.place_scopes", std.codec.key_of(), std.codec.of())?
+    store.seed_from(
+        mut d,
+        "fleet.place_scopes",
+        spaces,
+        [store.owns(root)],
+        store.read_list(0, []),
+        root,
+        seed_root_scope,
+    )?
+    let scopes: store.TableDecl[
+        (u64, u64),
+        PlaceScope,
+    ] = store.declare_table(mut d, "fleet.place_scopes")?
     let mut approvals: store.TableDecl[
         Bytes,
         (PlacesApproval, u64),
@@ -267,11 +363,12 @@ fn declare_places(mut d: store.Declare) -> Result[PlaceTables, store.Error] {
         PlacesReceipt,
     ] = store.declare_table(mut d, "fleet.place_receipts")?
     Ok(PlaceTables(
-        namespaces: store.finish(mut d, take namespaces)?,
+        namespaces: take spaces,
         approvals: store.finish(mut d, take approvals)?,
         approvals_by_holder: take approvals_by_holder,
         tenants: store.finish(mut d, take tenants)?,
         grants: store.finish(mut d, take grants)?,
+        scopes: store.finish(mut d, take scopes)?,
         records: store.finish(mut d, take records)?,
         starts: store.finish(mut d, take starts)?,
         keys: store.finish(mut d, take keys)?,
@@ -418,31 +515,9 @@ fn places_fence(tenure: u64, space: PlaceNamespace) -> u64 {
     tenure + space.withdrawals
 }
 
-type Lineage: send =
-    LineageHeld(PlaceNamespace, List[(u64, PlacesGrant)])
-    | LineageRefused(platform.operator.PlacesRefusal)
-
-fn grant_lineage(
-    tx: store.Tx,
-    t: PlaceTables,
-    generation: u64,
-    leaf: u64,
-) -> Result[Option[List[(u64, PlacesGrant)]], store.Error] {
-    let mut chain: List[(u64, PlacesGrant)] = list.new()
-    let mut at = leaf
-    while list.len(chain) < GRANT_DEPTH {
-        let Some(grant) = store.fetch(tx, t.grants, (generation, at))? else {
-            return Ok(None)
-        }
-        let parent = grant.parent
-        list.push(mut chain, (at, grant))
-        let Some(next) = parent else {
-            return Ok(Some(take chain))
-        }
-        at = next
-    }
-    Ok(None)
-}
+type Authority: send =
+    AuthorityHeld(PlaceNamespace, PlacesGrant)
+    | AuthorityRefused(platform.operator.PlacesRefusal)
 
 fn authorized(
     tx: store.Tx,
@@ -450,76 +525,127 @@ fn authorized(
     ask: platform.operator.PlacesAsk,
     right: u64,
     tenure: u64,
-) -> Result[Lineage, store.Error] {
+) -> Result[Authority, store.Error] {
     let generation = ask.namespace_generation
     let Some(take space) = store.fetch(tx, t.namespaces, generation)? else {
-        return Ok(LineageRefused(PlacesDenied))
+        return Ok(AuthorityRefused(PlacesDenied))
     }
-    let Some(take chain) = grant_lineage(tx, t, generation, ask.grant)? else {
-        return Ok(LineageRefused(PlacesDenied))
+    let Some(take own) = store.fetch(tx, t.grants, (generation, ask.grant))? else {
+        return Ok(AuthorityRefused(PlacesDenied))
     }
-    let own = chain[0u64].1
-    if own.holder != ask.place || (own.rights & right) != right {
-        return Ok(LineageRefused(PlacesDenied))
+    if own.holder != ask.place || (own.rights & right) != right || own.ended {
+        return Ok(AuthorityRefused(PlacesDenied))
     }
-    for (_, grant) in chain {
-        if grant.ended {
-            return Ok(LineageRefused(PlacesDenied))
-        }
+    if grant_scope(tx, t, generation, own.scope)?.room == ScopeClosed {
+        return Ok(AuthorityRefused(PlacesDenied))
     }
     let fence = places_fence(tenure, space)
     if ask.fence != fence {
-        return Ok(LineageRefused(PlacesStale(fence)))
+        return Ok(AuthorityRefused(PlacesStale(fence)))
     }
-    Ok(LineageHeld(take space, take chain))
+    Ok(AuthorityHeld(take space, take own))
 }
 
+fn grant_scope(
+    tx: store.Tx,
+    t: PlaceTables,
+    generation: u64,
+    id: u64,
+) -> Result[PlaceScope, store.Error] {
+    let Some(take scope) = store.fetch(tx, t.scopes, (generation, id))? else {
+        return Error(Conflict("Place scope"))
+    }
+    Ok(take scope)
+}
+
+/// Takes `amount` out of the room left in a scope, or refuses.
+fn take_room(
+    mut tx: store.Tx,
+    t: PlaceTables,
+    generation: u64,
+    id: u64,
+    amount: u64,
+) -> Result[Option[platform.operator.PlacesRefusal], store.Error] {
+    let mut scope = grant_scope(tx, t, generation, id)?
+    let ScopeOpen(limit) = scope.room else {
+        return Ok(Some(PlacesDenied))
+    }
+    // An operator may lower a limit below what is used.
+    if scope.used > limit || amount > limit - scope.used {
+        return Ok(Some(PlacesScopeFull(limit)))
+    }
+    scope.used += amount
+    store.put(mut tx, t.scopes, (generation, id), scope)?
+    Ok(None)
+}
+
+/// Returns `amount` to a scope. A closed scope keeps nothing, so it passes the amount to its source.
+fn return_room(
+    mut tx: store.Tx,
+    t: PlaceTables,
+    generation: u64,
+    id: u64,
+    amount: u64,
+) -> Result[(), store.Error] {
+    let mut at = id
+    loop {
+        let mut scope = grant_scope(tx, t, generation, at)?
+        let Some(used) = int.checked_sub(scope.used, amount) else {
+            return Error(Conflict("Place charge"))
+        }
+        scope.used = used
+        store.put(mut tx, t.scopes, (generation, at), scope)?
+        let (ScopeClosed, Some(source)) = (scope.room, scope.source) else {
+            return Ok(())
+        }
+        at = source
+    }
+}
+
+/// Closes a scope and returns the part of its limit that nothing uses.
+fn close_scope(
+    mut tx: store.Tx,
+    t: PlaceTables,
+    generation: u64,
+    id: u64,
+) -> Result[(), store.Error] {
+    let mut scope = grant_scope(tx, t, generation, id)?
+    let ScopeOpen(limit) = scope.room else {
+        return Ok(())
+    }
+    scope.room = ScopeClosed
+    store.put(mut tx, t.scopes, (generation, id), scope)?
+    let Some(source) = scope.source else {
+        return Ok(())
+    }
+    return_room(mut tx, t, generation, source, limit - scope.used)
+}
+
+/// Charges a new birth to its scope, its namespace and its tenant.
 fn charge_place(
     mut tx: store.Tx,
     t: PlaceTables,
     generation: u64,
-    chain: List[(u64, PlacesGrant)],
+    scope: u64,
     mut space: PlaceNamespace,
-    up: bool,
 ) -> Result[Option[platform.operator.PlacesRefusal], store.Error] {
     let Some(take funded) = store.fetch(tx, t.tenants, space.tenant)? else {
         return Error(Conflict("Place tenant account"))
     }
     let mut tenant = take funded
-    for (_, grant) in chain {
-        if up && grant.held >= grant.limit {
-            return Ok(Some(PlacesGrantFull(grant.limit)))
-        }
+    if space.held >= space.limit {
+        return Ok(Some(PlacesNamespaceFull(space.limit)))
     }
-    if up {
-        if space.held >= space.limit {
-            return Ok(Some(PlacesNamespaceFull(space.limit)))
-        }
-        if tenant.held >= tenant.limit {
-            return Ok(Some(PlacesTenantFull(tenant.limit)))
-        }
+    if tenant.held >= tenant.limit {
+        return Ok(Some(PlacesTenantFull(tenant.limit)))
     }
-    space.held = shifted(space.held, up)?
-    tenant.held = shifted(tenant.held, up)?
+    if let Some(why) = take_room(mut tx, t, generation, scope, 1)? {
+        return Ok(Some(why))
+    }
+    space.held += 1
+    tenant.held += 1
     store.put(mut tx, t.tenants, space.tenant, tenant)?
-    for (id, grant) in chain {
-        let mut next = clone(grant)
-        next.held = shifted(next.held, up)?
-        store.put(mut tx, t.grants, (generation, id), next)?
-    }
     Ok(None)
-}
-
-fn shifted(held: u64, up: bool) -> Result[u64, store.Error] {
-    let next = if up {
-        int.checked_add(held, 1u64)
-    } else {
-        int.checked_sub(held, 1u64)
-    }
-    let Some(n) = next else {
-        return Error(Conflict("Place charge"))
-    }
-    Ok(n)
 }
 
 fn action_right(action: platform.operator.PlacesAction) -> u64 {
@@ -656,9 +782,9 @@ fn ensure_in(
     let room = view create.room
     let seed = std.sha256.hash(create.seed)
     let generation = ask.namespace_generation
-    let (take held, take chain) = match authorized(tx, t, ask, ENSURE_RIGHT, tenure)? {
-        LineageHeld(take space, take chain) => (take space, take chain),
-        LineageRefused(why) => return Ok(PlacesRefused(why)),
+    let (take held, take own) = match authorized(tx, t, ask, ENSURE_RIGHT, tenure)? {
+        AuthorityHeld(take space, take own) => (take space, take own),
+        AuthorityRefused(why) => return Ok(PlacesRefused(why)),
     }
     let request = request_digest(ask)
     if let Some(take answer) = replay_receipt(tx, t, ask, request)? {
@@ -704,7 +830,7 @@ fn ensure_in(
     let assigned = match known {
         Some(live) => live,
         None => {
-            if let Some(why) = charge_place(mut tx, t, generation, chain, mut space, true)? {
+            if let Some(why) = charge_place(mut tx, t, generation, own.scope, mut space)? {
                 return Ok(PlacesRefused(why))
             }
             let at = PlaceIdentity(namespace_generation: generation, birth: birth)
@@ -719,8 +845,7 @@ fn ensure_in(
                     key: clone(key),
                     seed_digest: seed,
                     room: kept,
-                    grant: ask.grant,
-                    operation: ask.operation,
+                    scope: own.scope,
                     state: PlaceLive,
                     place: None,
                 ),
@@ -748,7 +873,7 @@ fn ensure_in(
     Ok(PlaceEnsured(assigned, seated))
 }
 
-/// Retires a live birth and returns its one charge along the lineage that paid it.
+/// Retires a live birth and returns its one charge.
 fn retire_record(mut tx: store.Tx, t: PlaceTables, at: PlaceIdentity) -> Result[(), store.Error] {
     let Some(take found) = store.fetch(tx, t.records, at)? else {
         return Ok(())
@@ -762,10 +887,20 @@ fn retire_record(mut tx: store.Tx, t: PlaceTables, at: PlaceIdentity) -> Result[
         return Error(Conflict("Place namespace"))
     }
     let mut space = take held
-    let Some(chain) = grant_lineage(tx, t, generation, record.grant)? else {
-        return Error(Conflict("Place charge lineage"))
+    let Some(take funded) = store.fetch(tx, t.tenants, space.tenant)? else {
+        return Error(Conflict("Place tenant account"))
     }
-    let _ = charge_place(mut tx, t, generation, chain, mut space, false)?
+    let mut tenant = take funded
+    let (
+        Some(space_held),
+        Some(tenant_held),
+    ) = (int.checked_sub(space.held, 1u64), int.checked_sub(tenant.held, 1u64)) else {
+        return Error(Conflict("Place charge"))
+    }
+    space.held = space_held
+    tenant.held = tenant_held
+    return_room(mut tx, t, generation, record.scope, 1)?
+    store.put(mut tx, t.tenants, space.tenant, tenant)?
     space.revision += 1
     store.put(mut tx, t.namespaces, generation, space)?
     let _ = store.delete(mut tx, t.keys, (generation, clone(record.key)))?
@@ -808,56 +943,97 @@ fn holder_in_namespace(
     Ok(record.state == PlaceLive && record.place == Some(holder))
 }
 
+/// Whether `ask`'s own grant, which draws on `scope`, may end grant `id`. It reaches itself, the
+/// other grants of its scope except the one that scope was made for, and every grant of a scope
+/// reserved from its own.
+fn may_end(
+    tx: store.Tx,
+    t: PlaceTables,
+    ask: platform.operator.PlacesAsk,
+    scope: u64,
+    id: u64,
+    target: PlacesGrant,
+) -> Result[bool, store.Error] {
+    if id == ask.grant {
+        return Ok(true)
+    }
+    if target.scope == scope {
+        return Ok(id != scope)
+    }
+    let mut at = target.scope
+    while let Some(source) = grant_scope(tx, t, ask.namespace_generation, at)?.source {
+        if source == scope {
+            return Ok(true)
+        }
+        at = source
+    }
+    Ok(false)
+}
+
+fn withdraw_in(
+    mut tx: store.Tx,
+    t: PlaceTables,
+    ask: platform.operator.PlacesAsk,
+    id: u64,
+    tenure: u64,
+) -> Result[platform.operator.PlacesResult, store.Error] {
+    let generation = ask.namespace_generation
+    let (take held, take own) = match authorized(tx, t, ask, END_RIGHT, tenure)? {
+        AuthorityHeld(take space, take own) => (take space, take own),
+        AuthorityRefused(why) => return Ok(PlacesRefused(why)),
+    }
+    let mut space = take held
+    let Some(take found) = store.fetch(tx, t.grants, (generation, id))? else {
+        return Ok(PlacesRefused(PlacesUnknown))
+    }
+    let mut target = take found
+    if !may_end(tx, t, ask, own.scope, id, target)? {
+        return Ok(PlacesRefused(PlacesUnknown))
+    }
+    if !target.ended {
+        target.ended = true
+        store.put(mut tx, t.grants, (generation, id), target)?
+        if id == target.scope {
+            close_scope(mut tx, t, generation, id)?
+        }
+        space.withdrawals += 1
+        store.put(mut tx, t.namespaces, generation, clone(space))?
+    }
+    Ok(PlacesWithdrawn(id, places_fence(tenure, space)))
+}
+
+/// Makes a grant for another Place. It shares the caller's scope, or gets a scope of its own whose
+/// limit is reserved out of the caller's here.
 fn delegate_in(
     mut tx: store.Tx,
     e: (ControlTables, platform.operator.PlacesAsk, u64),
 ) -> Result[platform.operator.PlacesResult, store.Error] {
     let (tables, ask, tenure) = view e
     let t = view tables.identities
-    let generation = ask.namespace_generation
-    let (take held, take chain) = match authorized(tx, t, ask, action_right(ask.action), tenure)? {
-        LineageHeld(take space, take chain) => (take space, take chain),
-        LineageRefused(why) => return Ok(PlacesRefused(why)),
-    }
-    let mut space = take held
     if let WithdrawPlaces(id) = view ask.action {
-        let Some(line) = grant_lineage(tx, t, generation, id)? else {
-            return Ok(PlacesRefused(PlacesUnknown))
-        }
-        let mut ancestor = false
-        for (grant_id, _) in line {
-            if grant_id == ask.grant {
-                ancestor = true
-                break
-            }
-        }
-        if !ancestor {
-            return Ok(PlacesRefused(PlacesDenied))
-        }
-        let found = line[0u64].1
-        if !found.ended {
-            let mut grant = clone(found)
-            grant.ended = true
-            space.withdrawals += 1
-            store.put(mut tx, t.grants, (generation, id), grant)?
-            store.put(mut tx, t.namespaces, generation, clone(space))?
-        }
-        return Ok(PlacesWithdrawn(id, places_fence(tenure, space)))
+        return withdraw_in(mut tx, t, ask, id, tenure)
     }
-    let DelegatePlaces(holder, rights, limit) = view ask.action else {
+    let DelegatePlaces(holder, rights, reserve) = view ask.action else {
         return Ok(PlacesRefused(PlacesMalformed))
     }
+    let generation = ask.namespace_generation
+    let (take held, take own) = match authorized(tx, t, ask, GRANT_RIGHT, tenure)? {
+        AuthorityHeld(take space, take own) => (take space, take own),
+        AuthorityRefused(why) => return Ok(PlacesRefused(why)),
+    }
+    let mut space = take held
     let request = request_digest(ask)
     if let Some(take answer) = replay_receipt(tx, t, ask, request)? {
         return Ok(take answer)
     }
-    let own = chain[0u64].1
-    let root_holder = chain[list.len(chain) - 1u64].1.holder
     // A root grant approved before the rights were narrowed still carries undefined bits.
-    if rights == 0 || (rights & own.rights & PLACES_RIGHTS) != rights || limit > own.limit {
+    if rights == 0 || (rights & own.rights & PLACES_RIGHTS) != rights {
         return Ok(PlacesRefused(PlacesDenied))
     }
-    if !holder_in_namespace(tx, tables, generation, root_holder, holder)? {
+    let Some(root) = store.fetch(tx, t.grants, (generation, ROOT_GRANT))? else {
+        return Error(Conflict("Places root grant"))
+    }
+    if !holder_in_namespace(tx, tables, generation, root.holder, holder)? {
         return Ok(PlacesRefused(PlacesDenied))
     }
     if !space.open {
@@ -866,19 +1042,26 @@ fn delegate_in(
     if space.operations >= space.operation_limit {
         return Ok(PlacesRefused(PlacesOperationsFull(space.operation_limit)))
     }
-    if list.len(chain) >= GRANT_DEPTH {
-        return Ok(PlacesRefused(PlacesGrantFull(GRANT_DEPTH)))
+    let id = space.grants + 1
+    let scope = match reserve {
+        Some(limit) => {
+            if let Some(why) = take_room(mut tx, t, generation, own.scope, limit)? {
+                return Ok(PlacesRefused(why))
+            }
+            store.put(
+                mut tx,
+                t.scopes,
+                (generation, id),
+                PlaceScope(used: 0, source: Some(own.scope), room: ScopeOpen(limit)),
+            )?
+            id
+        },
+        None => own.scope,
     }
     space.operations += 1
-    space.grants += 1
-    let id = space.grants
+    space.grants = id
     store.put(mut tx, t.namespaces, generation, space)?
-    store.put(
-        mut tx,
-        t.grants,
-        (generation, id),
-        PlacesGrant(holder, rights, limit, held: 0, parent: Some(ask.grant), ended: false),
-    )?
+    store.put(mut tx, t.grants, (generation, id), PlacesGrant(holder, rights, scope, ended: false))?
     store.put(
         mut tx,
         t.receipts,
@@ -1105,14 +1288,14 @@ fn held_places(
             continue
         }
         let space = store.get(reader, snap, t.namespaces, generation) ?=> |_| Storage
-        let grant = store.get(reader, snap, t.grants, (generation, 1u64)) ?=> |_| Storage
+        let grant = store.get(reader, snap, t.grants, (generation, ROOT_GRANT)) ?=> |_| Storage
         let (Some(at), Some(first)) = (view space, view grant) else {
             return Error(Storage)
         }
         if first.ended {
             return Ok(PlacesRefused(PlacesDenied))
         }
-        return Ok(PlacesHeld(generation, 1, places_fence(tenure, at)))
+        return Ok(PlacesHeld(generation, ROOT_GRANT, places_fence(tenure, at)))
     }
     Ok(PlacesRefused(PlacesUnknown))
 }
@@ -1199,15 +1382,19 @@ pub fn approve_places(
             store.put(
                 mut tx,
                 t.grants,
-                (fresh, 1u64),
+                (fresh, ROOT_GRANT),
                 PlacesGrant(
                     holder: a.holder,
                     rights: PLACES_RIGHTS,
-                    limit: a.limit,
-                    held: 0,
-                    parent: None,
+                    scope: ROOT_SCOPE,
                     ended: false,
                 ),
+            )?
+            store.put(
+                mut tx,
+                t.scopes,
+                (fresh, ROOT_SCOPE),
+                PlaceScope(used: 0, source: None, room: ScopeOpen(a.limit)),
             )?
             store.put(mut tx, t.approvals, request, (clone(a), fresh))?
             Ok(Some(fresh))
@@ -1247,12 +1434,11 @@ pub fn limit_places(
             let mut tenant = take account
             tenant.limit = next.tenant_limit
             store.put(mut tx, t.tenants, space.tenant, tenant)?
-            let Some(take first) = store.fetch(tx, t.grants, (generation, 1u64))? else {
-                return Error(Conflict("Places root grant"))
+            let mut root = grant_scope(tx, t, generation, ROOT_SCOPE)?
+            if root.room != ScopeClosed {
+                root.room = ScopeOpen(next.limit)
+                store.put(mut tx, t.scopes, (generation, ROOT_SCOPE), root)?
             }
-            let mut root = take first
-            root.limit = next.limit
-            store.put(mut tx, t.grants, (generation, 1u64), root)?
             store.put(mut tx, t.namespaces, generation, clone(space))?
             Ok(Some(take space))
         },
@@ -1283,7 +1469,7 @@ fn places_ask_shaped(ask: platform.operator.PlacesAsk) -> bool {
                 None => true,
             },
         ListPlaces(prefix, _, limit) => limit != 0 && list.len(prefix) <= PLACE_KEY_BYTES,
-        DelegatePlaces(holder, ..) => holder != 0,
+        DelegatePlaces(holder, _, reserve) => holder != 0 && reserve != Some(0),
         platform.operator.RetirePlace(..)
             | platform.operator.InspectPlace(..)
             | platform.operator.WithdrawPlaces(..)
@@ -1298,12 +1484,26 @@ fn caller_seated(
     db: store.Db,
     ask: platform.operator.PlacesAsk,
 ) -> Result[bool, MoveError] waits {
+    Ok(!place_removed(c, db, ask.place)? && seat_matches(c, db, ask)?)
+}
+
+fn place_removed(c: Control, db: store.Db, place: u64) -> Result[bool, MoveError] waits {
     let reader = store.reader(db) ?=> |_| Storage
-    let snap = store.snapshot(db)
-    if option.is_some(store.get(reader, snap, c.tables.removals, ask.place) ?=> |_| Storage) {
-        return Ok(false)
-    }
-    let Some(row) = store.get(reader, snap, c.tables.places, ask.place) ?=> |_| Storage else {
+    let removal = store.get(reader, store.snapshot(db), c.tables.removals, place) ?=> |_| Storage
+    Ok(option.is_some(removal))
+}
+
+/// Whether the asking host holds the calling Place's seat, or held it last. A removal keeps the
+/// Place's row.
+fn seat_matches(
+    c: Control,
+    db: store.Db,
+    ask: platform.operator.PlacesAsk,
+) -> Result[bool, MoveError] waits {
+    let reader = store.reader(db) ?=> |_| Storage
+    let Some(
+        row,
+    ) = store.get(reader, store.snapshot(db), c.tables.places, ask.place) ?=> |_| Storage else {
         return Ok(false)
     }
     Ok(row.kernel.incumbent_node == ask.node && row.kernel.incumbent_incarnation <= ask.incarnation)
@@ -1322,8 +1522,8 @@ fn decide_authority(
         fn(mut tx, e) -> Result[Option[platform.operator.PlacesRefusal], store.Error] {
             Ok(
                 match authorized(tx, e.0, e.1, action_right(e.1.action), e.2)? {
-                    LineageHeld(..) => None,
-                    LineageRefused(why) => Some(why),
+                    AuthorityHeld(..) => None,
+                    AuthorityRefused(why) => Some(why),
                 },
             )
         },
@@ -1448,8 +1648,8 @@ fn moving_start(
     )))
 }
 
-/// The host that seats a birth may retire it under the birth's own Place number, whatever
-/// became of the grant that made it. A birth already retired only reports its erasure.
+/// The host that seats a birth, or seated it until it retired, may retire it under the birth's own
+/// Place number, whatever became of the grant that made it. Anyone else needs the right to remove.
 fn retire_named(
     mut c: Control,
     mut d: Deliveries,
@@ -1460,27 +1660,30 @@ fn retire_named(
     tenure: u64,
 ) -> Result[platform.operator.PlacesResult, MoveError] waits {
     let at = PlaceIdentity(namespace_generation: ask.namespace_generation, birth)
-    let found = place_record(db, c.tables, at)?
-    let (named, ended, own) = match view found {
-        Some(
-            record,
-        ) if record.key
-            == key => (true, record.state == PlaceRetired, record.place == Some(ask.place)),
-        None | Some(..) => (false, false, false),
+    let mut named = false
+    let mut own = false
+    if let Some(record) = place_record(db, c.tables, at)? {
+        named = record.key == key
+        // The removal that retired the birth also ended its seat.
+        own = named
+            && record.place == Some(ask.place)
+            && (record.state == PlaceRetired || !place_removed(c, db, ask.place)?)
     }
-    if !ended {
+    if own {
+        if !seat_matches(c, db, ask)? {
+            return Ok(PlacesRefused(PlacesDenied))
+        }
+    } else {
         if !caller_seated(c, db, ask)? {
             return Ok(PlacesRefused(PlacesDenied))
         }
-        if !own {
-            let t = store.copy_env(c.tables.identities)
-            if let Some(why) = decide_authority(mut db, t, ask, tenure)? {
-                return Ok(PlacesRefused(why))
-            }
+        let t = store.copy_env(c.tables.identities)
+        if let Some(why) = decide_authority(mut db, t, ask, tenure)? {
+            return Ok(PlacesRefused(why))
         }
-    }
-    if !named {
-        return Ok(PlacesRefused(PlacesUnknown))
+        if !named {
+            return Ok(PlacesRefused(PlacesUnknown))
+        }
     }
     match retire_place(mut c, mut d, mut db, at)? {
         Some(take erasure) => Ok(PlaceEnded(birth, take erasure)),

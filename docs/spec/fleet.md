@@ -2268,16 +2268,17 @@ and nothing in either names a process, a host or an application.
 | --- | --- |
 | `fleet.place_namespaces[generation]` | configuration (the approved deployment revision), tenant, sponsor, steward, admitted rooms, open, limit, held, operation limit and count, grant count, withdrawal count, revision |
 | `fleet.place_tenants[tenant]` | limit and held, over every namespace the tenant funds |
-| `fleet.place_grants[(generation, grant)]` | holder Place, rights, limit, held, parent grant, ended |
-| `fleet.place_records[(generation, birth)]` | key, seed digest, room, paying grant, creating operation, `Live` or `Retired`, seated Place number |
+| `fleet.place_grants[(generation, grant)]` | holder Place, rights, scope, ended |
+| `fleet.place_scopes[(generation, scope)]` | used, source scope, `ScopeOpen(limit)` or `ScopeClosed` |
+| `fleet.place_records[(generation, birth)]` | key, seed digest, room, scope, `Live` or `Retired`, last seated Place number |
 | `fleet.place_keys[(generation, key)]` | the key's live birth |
 | `fleet.place_receipts[(generation, operation)]` | request digest and the birth or grant it assigned |
 | `fleet.place_approvals[request]` | the approval and the generation it made |
 
 - **Ensure.** `EnsurePlace(key, room, seed_digest)` runs in one transaction: it checks the
-  caller's grant and every ancestor grant, the namespace's room and open state, and the
-  key. An absent key gets a fresh birth and charges one Place to the namespace, the tenant
-  and each grant in the lineage. A live key with the same room and seed digest answers its
+  caller's grant and its scope, the namespace's room and open state, and the key. An absent
+  key gets a fresh birth and charges one Place to the namespace, the tenant and that scope.
+  A live key with the same room and seed digest answers its
   birth and charges nothing. A different room or seed digest is `PlacesConflict` and
   writes nothing. Creation starts nothing and needs no host. A fork's child is ensured the
   same way first, so unseated Places and pending forks count against every limit.
@@ -2287,10 +2288,25 @@ and nothing in either names a process, a host or an application.
   operation ID makes a new birth, and that birth inherits no grant, route, seat or
   receipt. The same ID with another request is `PlacesOperationReused`. Receipts last as
   long as the namespace and are bounded by its operation limit.
-- **Lineage.** The charge, sponsor and steward belong to the namespace and its grants.
-  A Place outlives the Place, process or grant that created it. Ending a grant stops it
-  and its descendants from acting and removes no Place. Closing a namespace refuses new
-  births and leaves live ones as they are.
+- **Scopes.** A scope is one budget, and each grant and each live Place names one. No limit
+  and no right follows from who made a grant or a Place. An approval opens scope 1 with the
+  namespace's limit. `DelegatePlaces(holder, rights, None)` makes a grant on the caller's
+  scope, so any number of copies share one budget. `DelegatePlaces(holder, rights, Some(n))`
+  opens a scope with limit `n` and adds `n` to what is used of the caller's scope, in the
+  same transaction. Its number is that of the new grant. A scope without that much room
+  answers `PlacesScopeFull(limit)`. The sum of live births and open reservations in a scope
+  is therefore at most its limit, unless an operator lowers the limit of scope 1 below it.
+- **Ending a grant.** `WithdrawPlaces(grant)` removes no Place. Ending the grant that a scope
+  was made for closes the scope: every grant on it stops, and the part of its limit that
+  nothing uses returns to the source scope at once. When a Place that a closed scope pays
+  for retires, its charge returns to the source too. Ending another grant ends only that one.
+  A scope reserved out of a closed one stays open until its own grant ends. A caller may end
+  its own grant, the other grants on its scope except the one the scope was made for, and
+  every grant on a scope reserved from its own, directly or through others. Any other grant
+  answers `PlacesUnknown`, as a missing one does.
+- **Lifetimes.** The charge, sponsor and steward belong to the namespace. A Place outlives
+  the Place, process or grant that created it. Closing a namespace refuses new births and
+  leaves live ones as they are.
 - **Fence.** A namespace has one fence: the controller incarnation plus the namespace's
   withdrawal count. Each controller start commits a higher incarnation before it serves,
   so every new tenure and every withdrawal raises the fence, and it never falls within a
@@ -2314,17 +2330,18 @@ and nothing in either names a process, a host or an application.
   host are answered there. If the host cannot record a birth it was given, a retry with
   the same operation ID gets the same birth.
 - **Rights.** Ensure needs right 1, list and inspect 2, retire 4, delegate 128 and
-  withdraw 256. A delegated grant holds a subset of its parent's rights and at most its
-  parent's limit.
+  withdraw 256. A delegated grant holds a subset of the rights of the grant that made it.
 - **Retirement.** `RetirePlace(key, birth)` names the birth, so a retry never ends a later
-  one. The root may send it, and so may the host of the Place that ends. The host resends
+  one. The root may send it, and so may the host of the Place that ends, also after the end:
+  the controller keeps which host seated it last. Any other caller needs the right to
+  retire, for a birth that has already ended too. The host resends
   until it gets `PlaceEnded(birth, erasure)`, and refuses a new birth for that key until
   then. If the root is gone and the birth never had a number of its own, only
   `place-retire` ends the record.
 - **A birth on its App's next host.** A move brings a birth to a host whose Catalog has no
   rows for it. That Catalog refuses the order as busy and sends `AskPlaceStart(birth)` as the
   root of the namespace, which must be seated there first. `PlaceStartHeld` carries what the
-  ensure recorded: key, room, seed, creator and template. It names no creator that has ended.
+  ensure recorded: key, room, seed and template.
   The App's Places configuration on that host decides everything else, and a room other than
   the recorded one refuses the order. The next copy of the order creates the rows and starts
   the birth with its Permit in one transaction. A birth that is retired, has no Place number,
@@ -3249,7 +3266,7 @@ not swept. The controller reports it as a failed sweep and tries it again a peri
 A caller with the remove right sends `RetirePlace(key, birth)`. An administrator uses
 `place-retire`, or `fleet remove` with the Place's number. All three end the birth in one
 controller transaction, which marks the record `Retired`, frees the key, returns the
-charge once along the lineage that paid it and, when the Place is seated, records
+charge once to the scope, namespace and tenant that paid it and, when the Place is seated, records
 `Removing` for its number. The answer waits for that commit to be durable. A caller that
 cannot reach the controller gets no confirmation and retries. A repeat reports the same
 retirement. Naming the exact birth means a delayed retry cannot end a later one.
