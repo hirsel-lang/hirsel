@@ -3310,12 +3310,14 @@ its own image and which no environment variable moves. When this machine has no 
 `--remote` sends nothing, names the path it looked for and exits 75.
 
 `hirsel build --release --remote [HTTPS_URL] [package-dir]` requires one
-x86-64 Linux executable. A remote build accepts the program's declared grants.
-When the program needs an `Exec` policy or a foreign archive the client links
-the compiled partition with the local policy and verified archive. The worker
-receives no vault values, policy bytes or directory contents. The client refuses
-`HostExec`, explicit worker counts, native instance limits and program
-arguments before compiling.
+x86-64 Linux executable. A remote build accepts the same launch grants as a
+local release build, apart from `HostExec` and disclosure grants, which the
+client refuses before compiling. `Exec=host` is a client approval for the local
+standalone link and is not a worker input. When the program needs an `Exec`
+policy or a foreign archive the client links the compiled partition with the
+local policy and verified archive. The worker receives no vault values, policy
+bytes or directory contents. Explicit worker counts, native instance limits and
+program arguments remain refused before compiling.
 `--store` and `--metrics` are unavailable remotely.
 The client checks the package locally and sends a batch containing the
 compiler identity and normalized recipe closure to the trusted builder.
