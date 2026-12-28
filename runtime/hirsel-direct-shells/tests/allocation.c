@@ -197,8 +197,7 @@ static void verify_nested_returns(Context *ctx, uint64_t room) {
     assert(inner);
     hirsel_core_limit_exit(ctx);
     assert_room(ctx, OUTER - INNER + (INNER - SIZE));
-    assert(!hirsel_core_free_small(ctx, inner, SIZE));
-    hirsel_core_free_miss(ctx, inner, SIZE);
+    release(ctx, inner);
     assert_room(ctx, OUTER);
     hirsel_core_limit_exit(ctx);
     hirsel_core_refunds_drain(ctx);
@@ -273,13 +272,12 @@ static void verify_free_small_miss(Context *ctx, uint64_t room, bool expect_fast
     assert(!hirsel_core_free_small(ctx, wide, 2048));
     hirsel_core_free_miss(ctx, wide, 2048);
 
-    // 2. Closed-payer release: free_small misses, free_miss refunds exactly once.
+    // 2. Closed-payer release refunds exactly once.
     assert(hirsel_core_limit_enter(ctx, 1024).pointer);
     void *escaped = hirsel_core_alloc(ctx, NULL, SIZE, 8, SIZE, false, 0).pointer;
     assert(escaped);
     hirsel_core_limit_exit(ctx);
-    assert(!hirsel_core_free_small(ctx, escaped, SIZE));
-    hirsel_core_free_miss(ctx, escaped, SIZE);
+    release(ctx, escaped);
     hirsel_core_refunds_drain(ctx);
     Allocation check = hirsel_core_frame_admit(ctx, room + 1, false);
     assert(!check.pointer && check.capacity.available == room);
@@ -1176,7 +1174,8 @@ static void verify_close_during_returns(const size_t *slots) {
 // Stress concurrent remote returns + owner refund drains + active/full slab
 // replacement + close_ring visit_slab handshakes so ordering regressions in
 // return_slot, visit_slab/close_ring, or hirsel_core_refunds_drain lose a
-// refund, UAF a retired slab, or deadlock.
+// refund, UAF a retired slab, or deadlock. Half the blocks belong to an outer limit and half
+// to an inner one, and both close while the remote threads return them.
 static void verify_concurrent_refund_and_slab_stress(const size_t *slots) {
     enum { ROUNDS = 16, STRESS_FREERS = 4 };
     static uint64_t *stress_blocks[4 * MOST_SLOTS];
@@ -1197,7 +1196,11 @@ static void verify_concurrent_refund_and_slab_stress(const size_t *slots) {
         uint64_t room = (uint64_t)(count + extra) * charge + 4096;
         Context *ctx = block_context(room);
         hirsel_core_task_bind(ctx);
-        for (size_t i = 0; i < count; ++i) stress_blocks[i] = stamped(ctx, n, i);
+        assert(hirsel_core_limit_enter(ctx, room).pointer);
+        for (size_t i = 0; i < count; ++i) {
+            if (i == count / 2) assert(hirsel_core_limit_enter(ctx, room - i * charge).pointer);
+            stress_blocks[i] = stamped(ctx, n, i);
+        }
         pthread_barrier_t start;
         assert(!pthread_barrier_init(&start, NULL, STRESS_FREERS + 1));
         pthread_t threads[STRESS_FREERS];
@@ -1213,6 +1216,7 @@ static void verify_concurrent_refund_and_slab_stress(const size_t *slots) {
         // visit_slab, and refund_flag publication.
         for (size_t k = 0; k < extra; ++k) {
             uint64_t frame = 1 + (k * 73 + round) % 4096;
+            if (k == extra / 16 || k == extra / 8) hirsel_core_limit_exit(ctx);
             assert(hirsel_core_frame_admit(ctx, frame, false).pointer);
             hirsel_core_refunds_drain(ctx);
             owner_blocks[k] = stamped(ctx, n, count + k);
@@ -1430,23 +1434,37 @@ static void *free_loose(void *arg) {
 
 // Random blocks of random sizes against a model of the live ones, returned by the owner's
 // short path, its general path or another thread. A block handed out twice, or to a request
-// it has no room for, overwrites a live one. The room left is always the limit less the live
-// charges, so a request is refused exactly when it needs more than that.
+// it has no room for, overwrites a live one. Limits open and close around them. The room left
+// is always the innermost limit less the live charges and the limits inside it, so a request is
+// refused exactly when it needs more than that. A closing limit leaves its live blocks and the
+// rest of its room to the limit around it.
 static void verify_against_live_blocks(void) {
-    enum { LIVE = 600, STEPS = 60000, ROOM = 48 << 10 };
+    enum { LIVE = 600, STEPS = 60000, ROOM = 48 << 10, DEPTH = 4 };
     static const size_t sizes[] = {
         1, 32, 33, 64, 96, 97, 224, 225, 256, 257, 320, 321, 384, 385, 448, 449, 512, 513, 1088,
     };
-    static struct { unsigned char *p; size_t n, charge; unsigned char fill; } live[LIVE];
+    static struct { unsigned char *p; size_t n, charge, limit; unsigned char fill; } live[LIVE];
     memset(live, 0, sizeof live);
     Context *ctx = block_context(ROOM);
     hirsel_core_task_bind(ctx);
-    uint64_t seed = 88172645463325252ULL, room = ROOM;
-    size_t refused = 0;
+    uint64_t seed = 88172645463325252ULL, room[DEPTH + 1] = {ROOM};
+    size_t refused = 0, depth = 0;
     for (size_t step = 0; step < STEPS + LIVE; ++step) {
         seed ^= seed << 13, seed ^= seed >> 7, seed ^= seed << 17;
         size_t at = step < STEPS ? seed % LIVE : step - STEPS;
         uint64_t pick = seed >> 32;
+        if (step % 61 == 0 && pick % 2 && depth < DEPTH) {
+            uint64_t n = room[depth] - pick % (room[depth] / 2 + 1);
+            assert(hirsel_core_limit_enter(ctx, n).pointer);
+            room[depth++] -= n;
+            room[depth] = n;
+        } else if (step % 61 == 0 && depth) {
+            hirsel_core_limit_exit(ctx);
+            for (size_t i = 0; i < LIVE; ++i)
+                if (live[i].limit == depth) live[i].limit = depth - 1;
+            room[depth - 1] += room[depth];
+            --depth;
+        }
         if (!live[at].p && step < STEPS) {
             // Requests cluster, so that one class at a time fills and empties its slabs.
             size_t n = sizes[(step / 512 * 7 + pick % 3) % (sizeof sizes / sizeof *sizes)];
@@ -1456,20 +1474,20 @@ static void verify_against_live_blocks(void) {
             if (!p) {
                 Allocation a = hirsel_core_alloc(ctx, NULL, n, 8, charge, false, 0);
                 p = a.pointer;
-                if (!p) assert(a.capacity.requested == charge && a.capacity.available == room);
+                if (!p) assert(a.capacity.requested == charge && a.capacity.available == room[depth]);
             }
-            assert(!p == (charge > room));
+            assert(!p == (charge > room[depth]));
             if (!p) { ++refused; continue; }
             for (size_t k = 0; k < n; ++k) assert(!p[k]);
-            live[at].p = p, live[at].n = n, live[at].charge = charge;
+            live[at].p = p, live[at].n = n, live[at].charge = charge, live[at].limit = depth;
             live[at].fill = (unsigned char)(1 + step % 255);
             memset(p, live[at].fill, n);
-            room -= charge;
+            room[depth] -= charge;
         } else if (live[at].p) {
             unsigned char *p = live[at].p;
             for (size_t k = 0; k < live[at].n; ++k) assert(p[k] == live[at].fill);
             live[at].p = NULL;
-            room += live[at].charge;
+            room[live[at].limit] += live[at].charge;
             if (pick % 16 == 0) {
                 pthread_t thread;
                 struct Loose one = {p, live[at].charge};
@@ -1482,9 +1500,11 @@ static void verify_against_live_blocks(void) {
                 hirsel_core_free_miss(ctx, p, live[at].charge);
             }
         }
-        assert_room(ctx, room);
+        assert_room(ctx, room[depth]);
     }
-    assert(refused && room == ROOM);
+    for (; depth; --depth) hirsel_core_limit_exit(ctx);
+    assert(refused);
+    assert_room(ctx, ROOM);
     hirsel_core_context_free(ctx);
 }
 
