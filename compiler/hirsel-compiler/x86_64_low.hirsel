@@ -5053,6 +5053,66 @@ fn extended_load(p: machine.Plan, ops: List[machine.Op], j: u64, d: u8, s: u8) -
     None
 }
 
+// Adding a comparison's answer takes it from the carry, which only `below` and its opposite
+// leave there. Exchange the operands of a comparison that asks for one of the other two.
+fn carry_compares(mut p: machine.Plan, kinds: List[u64]) {
+    for i in 0u64 .. list.len(p.blocks) {
+        if kinds[i] & BIT_RESULT == 0 {
+            continue
+        }
+        for j in 1u64 .. list.len(p.blocks[i].ops) {
+            let machine.SetBit(cond: c, dst: d) = p.blocks[i].ops[j] else {
+                continue
+            }
+            if c != machine.BelowEq && c != machine.Above || !flags_dead(p.blocks[i].ops, j) {
+                continue
+            }
+            let Some(k) = compared_at(p.blocks[i].ops, j) else {
+                continue
+            }
+            if any_flag_reader(p.blocks[i].ops, k + 1, j) {
+                continue
+            }
+            let was = p.blocks[i].ops[k]
+            let Some((compare, cond)) = carrying(was, c) else {
+                continue
+            }
+            p.blocks[i].ops[k] = compare
+            p.blocks[i].ops[j] = machine.SetBit(cond: cond, dst: d)
+            if option.is_none(carry_in(p, p.blocks[i].ops, j)) {
+                p.blocks[i].ops[k] = was
+                p.blocks[i].ops[j] = machine.SetBit(cond: c, dst: d)
+            }
+        }
+    }
+}
+
+fn any_flag_reader(ops: List[machine.Op], from: u64, to: u64) -> bool {
+    for k in from .. to {
+        if option.is_some(flags_read(ops[k])) {
+            return true
+        }
+    }
+    false
+}
+
+// The comparison that leaves the answer `c` asks of `o` in the carry, and the condition to read
+// it by. No word is above the greatest one, which has no successor to compare with.
+fn carrying(o: machine.Op, c: machine.Cond) -> Option[(machine.Op, machine.Cond)] {
+    if let machine.Cmp(left: l, right: r) = o {
+        return Some((machine.Cmp(left: r, right: l), mirrored(c)))
+    }
+    if let machine.CmpImm(left: l, imm: n) = o && n != -1 && n != int.I32_MAX {
+        let cond = if c == machine.BelowEq {
+            machine.Below
+        } else {
+            machine.AboveEq
+        }
+        return Some((machine.CmpImm(left: l, imm: n + 1), cond))
+    }
+    None
+}
+
 // The extension of a low half that `s` holds at `j`, and the register it reads, which still
 // holds the same word there. Nothing in between reads `s` or leaves the block.
 fn low_source(p: machine.Plan, ops: List[machine.Op], j: u64, s: u8) -> Option[(u64, u8)] {
@@ -5553,6 +5613,68 @@ fn memory_product(ops: List[machine.Op], k: u64, r: u8, x: machine.Sum) -> Optio
     Some(t)
 }
 
+// Whether what reads the flags of op `k` asks only which of two unsigned words is larger, so that
+// their low halves answer as well when nothing is above those.
+fn signless(ops: List[machine.Op], k: u64) -> bool {
+    for j in k + 1 .. list.len(ops) {
+        if let Some(c) = flags_read(ops[j]) {
+            match c {
+                machine.Equal
+                    | machine.NonZero
+                    | machine.Below
+                    | machine.BelowEq
+                    | machine.Above
+                    | machine.AboveEq => {}
+                machine.Less
+                    | machine.LessEq
+                    | machine.Greater
+                    | machine.GreaterEq
+                    | machine.Negative
+                    | machine.NotNegative
+                    | machine.Overflow => return false,
+            }
+        } else if clobbers_flags(ops[j]) {
+            return true
+        }
+    }
+    true
+}
+
+// Whether the high half of `r` is zero before op `j` of block `i`, which the block before can
+// have seen to when it alone leads there. `incoming` counts the jumps to each block.
+fn half_clear(p: machine.Plan, mut incoming: List[u64], i: u64, j: u64, r: u8) -> bool {
+    let high = 0xffffffff00000000u64
+    let ops = view p.blocks[i].ops
+    if option.is_some(word_source(p, ops, j, r)) {
+        return bits_clear(p, ops, j, r, high)
+    }
+    for k in 0u64 .. j {
+        if !silent(ops[k]) && reg_effect(p, ops, k).1 & reg_bit(r) != 0 {
+            return false
+        }
+    }
+    if i == 0 {
+        return false
+    }
+    if list.is_empty(incoming) {
+        incoming = arrivals(p)
+    }
+    let mut before = i - 1
+    while before > 0 && list.is_empty(p.blocks[before].ops) && incoming[before] == 0 {
+        before -= 1
+    }
+    let from = view p.blocks[before].ops
+    let Some(last) = preceding_op(from, list.len(from)) else {
+        return false
+    }
+    let runs_on = if let machine.Jump(to: t) = from[last] {
+        t == i && incoming[i] == 1
+    } else {
+        !departs(from) && incoming[i] == 0
+    }
+    runs_on && bits_clear(p, from, list.len(from), r, high)
+}
+
 fn scalar_operand(
     mut a: Asm,
     p: machine.Plan,
@@ -5562,6 +5684,7 @@ fn scalar_operand(
     j: u64,
     limit: u64,
     v3: bool,
+    mut incoming: List[u64],
 ) -> Result[Option[u64], EncodeFault] {
     let ops = view p.blocks[i].ops
     let mut at = j + 1
@@ -5623,6 +5746,36 @@ fn scalar_operand(
                     return Ok(Some(t.end))
                 }
             }
+        }
+        if let machine.Cmp(left: l, right: h) = ops[k] {
+            let other = if r == l {
+                h
+            } else {
+                l
+            }
+            // Both halves above the low ones are zero, or the whole words are compared.
+            let whole = width == 8
+            if l == h
+                || r != l && r != h
+                || r >= 16
+                || other >= 16
+                || !whole
+                    && (
+                        width != 4
+                            || signed
+                            || !signless(ops, k)
+                            || !half_clear(p, mut incoming, i, k, other)
+                    )
+                || !spent_word(p, mut ins, mut scratch, i, k + 1, r) {
+                return Ok(None)
+            }
+            let opcode = if r == l {
+                0x39u8
+            } else {
+                0x3B
+            }
+            sum_op(mut a, (false, whole, [opcode]), other, x)?
+            return Ok(Some(k + 1))
         }
         let machine.Arith(op: ao, dst: d, src: s) = ops[k] else {
             return Ok(None)
