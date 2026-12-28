@@ -37,7 +37,7 @@ fn commit(d: Dir) waits {
 
 fn payload(role: String) -> Bytes {
     let compiler = result.unwrap(std.hex.decode_string(hash("one compiler")))
-    if role == "test" {
+    if role == "test" || role == "offload-test" {
         let snapshot = evaluator.remote_test_client_plan.Snapshot(
             member: ".",
             options: ["--all", "-j", "2"],
@@ -83,7 +83,8 @@ fn ask(
     let r = provide.random(17)
     let (take err, take sink) = provide.stderr(bytes 4096, None)
     drop(take sink)
-    match answer(role, "", raw, err, host.read_only(d), n, c, r, token, token, token) {
+    let (kind, placement) = invocation(role, err)
+    match answer(kind, "", raw, placement, host.read_only(d), n, c, r, token, token, token) {
         Ok(data) => Ok(clone(data)),
         Error(Unavailable(why)) => Error("unavailable: \(why)"),
         Error(Invalid(why)) => Error("invalid: \(why)"),
@@ -96,6 +97,59 @@ const ATTEMPT: String = "0123456789abcdef0123456789abcdef"
 
 fn events(event: compute.session.Event) -> Bytes {
     result.unwrap(compute.session.frame(std.codec.of(), event))
+}
+
+fn placement_reply(
+    step: String,
+    body: Bytes,
+    mut held: Option[remote.client.Descriptor],
+) -> Result[remote.wire.Reply, u16] {
+    let requests: std.codec.Codec[compute.session.Request] = std.codec.of()
+    let request = remote.link.decode(requests, body) ?=> |_| 409u16
+    match request {
+        Declare(d) => {
+            assert(
+                step == remote.client.SESSION_ROUTE
+                    || step == "enqueue"
+                    || step == "busy on declare",
+            )
+            assert(d.kit == hash("one kit") && d.compiler == hash("one compiler"))
+            held = Some(clone(d))
+        },
+        Status(caller, principal, id) | Cancel(caller, principal, id) => {
+            let Some(d) = view held else {
+                return Error(409)
+            }
+            assert(caller == d.caller && principal == d.principal && id == d.attempt)
+            if let Cancel(..) = request {
+                assert(step == "cancel")
+                return Ok(remote.wire.reply(200))
+            }
+            if step == "cancel" {
+                fail("polled for another slot after the pool reported busy")
+            }
+            assert(step == "busy" || step == "queued" || step == "place" || step == "result")
+            if step == "result" {
+                let receipt = result.unwrap(remote.client.receipt(d, b"passed"))
+                return Ok(remote.wire.Reply(
+                    status: 200,
+                    headers: [],
+                    body: events(Terminal(receipt)),
+                ))
+            }
+        },
+    }
+    let event: compute.session.Event = if step == remote.client.SESSION_ROUTE || step == "place" {
+        Placed(compute.session.Pin(worker: "w-1", run: "r-7", generation: hash("one")))
+    } else {
+        Queued
+    }
+    let headers: List[(String, String)] = if step == "busy" || step == "busy on declare" {
+        [(remote.client.WAIT_REASON_FIELD, "cpu")]
+    } else {
+        []
+    }
+    Ok(remote.wire.Reply(status: 200, headers, body: events(event)))
 }
 
 // Serves exactly `script`, running `change` while the request at `at` is pending.
@@ -144,31 +198,21 @@ fn exchange(
             },
             scoped fn(q: remote.wire.Request) -> Result[remote.wire.Reply, u16] waits {
                 let depot = q.method == "GET" && string.starts_with(q.path, "/m/c/")
-                if q.path != script[i] && !(depot && script[i] == "depot") {
-                    return Error(409)
-                }
                 if i == at {
                     change()
+                }
+                if q.path == remote.client.SESSION_ROUTE {
+                    return placement_reply(script[i], q.body, mut held)
+                }
+                let pending = q.path == remote.client.RUN_ROUTE && script[i] == "pending"
+                if q.path != script[i] && !(depot && script[i] == "depot") && !pending {
+                    return Error(409)
                 }
                 if depot {
                     return Ok(remote.wire.reply(404))
                 }
                 let body = if q.path == remote.client.ISSUE_ROUTE {
                     result.unwrap(std.hex.decode_string(ATTEMPT))
-                } else if q.path == remote.client.SESSION_ROUTE {
-                    let requests: std.codec.Codec[compute.session.Request] = std.codec.of()
-                    let Ok(Some((Declare(d), _))) = compute.session.read(requests, q.body) else {
-                        return Error(409)
-                    }
-                    if d.kit != hash("one kit") || d.compiler != hash("one compiler") {
-                        return Error(409)
-                    }
-                    held = Some(clone(d))
-                    events(Placed(compute.session.Pin(
-                        worker: "w-1",
-                        run: "r-7",
-                        generation: hash("one"),
-                    )))
                 } else if q.path == remote.client.RUN_ROUTE {
                     if map.get(q.fields, "hirsel-generation") != Some(view hash("one"))
                         || q.body == [] {
@@ -184,9 +228,14 @@ fn exchange(
                             body: events(Rejected(Capacity)),
                         ))
                     }
-                    let Ok(proof) = remote.client.receipt(
+                    if pending {
+                        return Ok(remote.wire.Reply(status: 200, headers: [], body: events(Queued)))
+                    }
+                    let Ok(
+                        proof,
+                    ) = remote.client.receipt(
                         d,
-                        if role == "test" {
+                        if role == "test" || role == "offload-test" {
                             b"passed"
                         } else {
                             b""
@@ -413,6 +462,44 @@ fn dispatches(
         )?
         assert(refused == Error(clone(want)))
     }
+    Ok(())
+}
+
+@test
+fn default_offload_withdraws_on_the_first_busy_placement(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+    d: Dir,
+    r: Random,
+) -> Result[(), String] waits {
+    let s = site(n, c, tasks, d, r)?
+    let play = scoped fn(
+        role: String,
+        script: List[String],
+    ) -> Result[Result[Bytes, String], String] waits {
+        exchange(s, role, script, 1, 0, scoped fn() waits {})
+    }
+    let issue = remote.client.ISSUE_ROUTE
+    let run = remote.client.RUN_ROUTE
+    let ack = remote.client.RECEIVED_ROUTE
+    let busy = "unavailable: coordinator has no capacity"
+    assert(play("offload-test", [clone(issue), "enqueue", "busy", "cancel"])? == Error(clone(busy)))
+    assert(
+        play("offload-release", ["depot", clone(issue), "enqueue", "busy", "cancel"])?
+            == Error(clone(busy)),
+    )
+    assert(play("offload-test", [clone(issue), "busy on declare", "cancel"])? == Error(clone(busy)))
+    assert(
+        play("offload-test", [clone(issue), "enqueue", "queued", "cancel"])? == Error(clone(busy)),
+    )
+    assert(
+        play("test", [clone(issue), "enqueue", "busy", "place", run, clone(ack)])? == Ok(b"passed"),
+    )
+    assert(
+        play("offload-test", [issue, "enqueue", "place", "pending", "result", ack])?
+            == Ok(b"passed"),
+    )
     Ok(())
 }
 

@@ -22,6 +22,8 @@ pub type Descriptor = compute.session.Descriptor
 
 pub type Policy = compute.dispatcher.ReleasePolicy
 
+pub type Placement = WaitForSlot(Option[Stderr]) | SkipBusy
+
 pub type Binding: key + send {
     resources: Option[compute.session.Resources],
     caller: String,
@@ -314,6 +316,14 @@ fn post(
     s: Session,
     request: compute.session.Request,
 ) -> Result[Result[Response, String], Refusal] waits {
+    post_until(s, request, s.deadline)
+}
+
+fn post_until(
+    s: Session,
+    request: compute.session.Request,
+    deadline: u64,
+) -> Result[Result[Response, String], Refusal] waits {
     let framed = compute.session.frame(requests(), request)
         ?=> |_| Invalid("declaration exceeds the session frame")
     Ok(exchange(
@@ -325,7 +335,7 @@ fn post(
         [("content-type", SESSION_TYPE)],
         framed,
         REPLY_LIMIT,
-        s.deadline,
+        deadline,
     ))
 }
 
@@ -338,14 +348,27 @@ fn wait_line(reply: Response) -> Option[String] {
 fn resumed(
     s: Session,
     d: Descriptor,
-    take initial: compute.session.Event,
-    err: Option[Stderr],
+    initial: Response,
+    placement: Placement,
     wait_report_ms: u64,
 ) -> Result[compute.session.Event, Refusal] waits {
-    let mut answer = take initial
+    let mut answer = decision(initial)?
+    // A bare Queued on Declare acknowledges every new attempt. Only the first
+    // Status (or an earlier wait reason) tells us whether a slot is available.
+    let mut checked = map.contains(initial.fields, WAIT_REASON_FIELD)
     let started = host.mono_ns(s.clock)
     let mut reported = ""
     while let Queued = answer {
+        if let SkipBusy = placement && checked {
+            let cancel = compute.session.Cancel(
+                clone(d.caller),
+                clone(d.principal),
+                clone(d.attempt),
+            )
+            let until = std.clock.deadline_after_ms(host.mono_ns(s.clock), 200)
+            let _ = post_until(s, cancel, order.min(until, s.deadline))
+            return Error(refused(Capacity, false))
+        }
         if std.clock.deadline_after_ms(host.mono_ns(s.clock), 1000) >= s.deadline {
             let _ = post(s, Cancel(clone(d.caller), clone(d.principal), clone(d.attempt)))
             return Error(undecided())
@@ -355,9 +378,13 @@ fn resumed(
         ) = post(s, Status(clone(d.caller), clone(d.principal), clone(d.attempt)))? else {
             return Error(undecided())
         }
+        checked = true
         let waited_ms = int.saturating_sub(host.mono_ns(s.clock), started) / 1000000
         if waited_ms >= wait_report_ms {
-            if let (Some(e), Some(line)) = (err, wait_line(next)) && line != reported {
+            if let (
+                WaitForSlot(Some(e)),
+                Some(line),
+            ) = (placement, wait_line(next)) && line != reported {
                 let _ = stderr.write(e, "\(line)\n")
                 reported = take line
             }
@@ -407,7 +434,7 @@ pub fn run(
     source: Bytes,
     err: Option[Stderr],
 ) -> Result[(Bytes, Option[compute.session.Pin]), Refusal] waits {
-    run_with_wait(s, generation, d, rules, source, err, WAIT_REPORT_MS)
+    run_with_wait(s, generation, d, rules, source, WaitForSlot(err), WAIT_REPORT_MS)
 }
 
 fn run_with_wait(
@@ -416,7 +443,7 @@ fn run_with_wait(
     d: Descriptor,
     rules: Policy,
     source: Bytes,
-    err: Option[Stderr],
+    placement: Placement,
     wait_report_ms: u64,
 ) -> Result[(Bytes, Option[compute.session.Pin]), Refusal] waits {
     if list.len(source) != d.input_bytes || std.sha256.hex(source) != d.source {
@@ -425,9 +452,12 @@ fn run_with_wait(
     compute.session.authorize(Declare(clone(d)), d, d.caller, d.principal, rules)
         ?=> |_| Invalid("incomplete declaration")
     let Ok(opened) = post(s, Declare(clone(d)))? else {
+        if let SkipBusy = placement {
+            return Error(Unavailable("cannot reach the coordinator"))
+        }
         return Ok((recover(s, d, false)?, None))
     }
-    let answer = resumed(s, d, decision(opened)?, err, wait_report_ms)?
+    let answer = resumed(s, d, opened, placement, wait_report_ms)?
     let Placed(pin) = answer else {
         return Ok((settle(d, answer, false)?, None))
     }
@@ -461,7 +491,7 @@ fn run_with_wait(
         return Ok((recover(s, d, true)?, Some(clone(pin))))
     }
     Ok((
-        settle(d, resumed(s, d, decision(answer)?, None, wait_report_ms)?, true)?,
+        settle(d, resumed(s, d, answer, WaitForSlot(None), wait_report_ms)?, true)?,
         Some(clone(pin)),
     ))
 }
@@ -519,9 +549,9 @@ pub fn submit(
     d: Descriptor,
     rules: Policy,
     source: Bytes,
-    err: Option[Stderr],
+    placement: Placement,
 ) -> Result[(Bytes, Option[compute.session.Pin]), Refusal] waits {
-    submit_with_wait(s, generation, d, rules, source, err, WAIT_REPORT_MS)
+    submit_with_wait(s, generation, d, rules, source, placement, WAIT_REPORT_MS)
 }
 
 fn submit_with_wait(
@@ -530,10 +560,10 @@ fn submit_with_wait(
     d: Descriptor,
     rules: Policy,
     source: Bytes,
-    err: Option[Stderr],
+    placement: Placement,
     wait_report_ms: u64,
 ) -> Result[(Bytes, Option[compute.session.Pin]), Refusal] waits {
-    let answer = run_with_wait(s, generation, d, rules, source, err, wait_report_ms)
+    let answer = run_with_wait(s, generation, d, rules, source, placement, wait_report_ms)
     if let Ok(_) | Error(ResourceExceeded(..)) | Error(JobFailed) = view answer {
 
     } else {
