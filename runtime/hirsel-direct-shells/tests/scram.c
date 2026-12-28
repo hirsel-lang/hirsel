@@ -1,5 +1,7 @@
 #include "tls_api.h"
+#include <pthread.h>
 #include <stdbool.h>
+#include <time.h>
 
 typedef struct { Word ptr, requested, available; } Allocation;
 typedef struct { bool caught; Word site; } Catch;
@@ -74,6 +76,38 @@ static Word seal(Word ctx, char *password, char *scope) {
 
 static Outcome start(Word ctx, Word *args) {
     return hirsel_core_host_io(ctx, 238, 0, args, 0, 77);
+}
+
+// What a host does to end a run: it sets the byte that sockets.hirsel pins in the root context.
+static void *end(void *root) {
+    nanosleep(&(struct timespec){.tv_nsec = 20000000}, NULL);
+    __atomic_store_n((uint8_t *)root + 177, 2, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+static uint8_t ended(Word ctx, Word *dest, Word *input) {
+    (void)dest;
+    pthread_t host;
+    assert(!pthread_create(&host, NULL, end, (void *)input[0]));
+    Outcome r = start(ctx, (Word *)input[1]);
+    assert(!pthread_join(host, NULL));
+    __atomic_store_n((uint8_t *)input[0] + 177, 0, __ATOMIC_RELEASE);
+    assert(r.status == 1 && !r.value && !r.error && !r.written);
+    return r.status;
+}
+
+// The server names the most iterations it may. The cut call sends nothing, so the exchanges
+// that follow still find an unused stream.
+static void cut(Word ctx, Word *args) {
+    Buffer most = text(SERVER "1000000");
+    Word saved = args[3], input[] = {ctx, (Word)args}, value = 0;
+    args[3] = (Word)&most;
+    Spawn s = hirsel_core_spawn(ctx, 10, 65536, input, ended, (Layout){{16, 8, 16, 0}, {8, 8, 8, 0}}, 0);
+    assert(s.task && !s.status);
+    Join j = hirsel_core_join(ctx, s.task, &value, 0);
+    assert(!j.status && j.kind == 2 && j.causes);
+    hirsel_core_causes_drop(j.causes);
+    args[3] = saved;
 }
 
 static Outcome length(Word ctx, Word key, char *client, char *server_first) {
@@ -153,7 +187,10 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
         Word read = ok(halves), key = halves.written;
         Buffer a = text("n,," FIRST), b = text(SERVER "4096"), before = text("<["), after = text("]>");
         Word args[] = {key, good, (Word)&a, (Word)&b, (Word)&before, (Word)&after, 1, clock, 1000};
-        if (!stream) check_inputs(ctx, args, bad);
+        if (!stream) {
+            check_inputs(ctx, args, bad);
+            cut(ctx, args);
+        }
         assert(hirsel_core_limit_enter(ctx, 32).ptr);
         if (!stream) exchanges(ctx, args, prepared);
         else {

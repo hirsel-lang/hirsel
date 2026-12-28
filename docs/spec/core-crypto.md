@@ -321,7 +321,9 @@ current limit ([MEM-24](budgets.md#mem-24-logical-charges)), zeroes it after the
 computed and refunds it before it returns. The tag lands in capacity the caller holds, so
 nothing else is admitted from the payer. The pooled Unit parks while the helper computes.
 On generation stop it can remove queued work. It retains the operands and the charge
-until a started helper is finished and only appends a tag on a live completion.
+until a started helper is finished and only appends a tag on a live completion. When the host
+ends a packed run, a started computation ends within 128 block compressions, wipes the
+working memory and appends nothing ([Launch](launch.md)).
 
 **Determinism and timing.** The tag is a function of the arguments alone. The kernel is a
 pure computation: it passes no replay point and replay computes it again. The tag is the same

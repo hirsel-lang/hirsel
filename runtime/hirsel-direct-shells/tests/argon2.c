@@ -1,8 +1,10 @@
 #include <assert.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 typedef uintptr_t Word;
 typedef uint8_t (*Entry)(Word, Word, Word);
@@ -59,6 +61,35 @@ static uint8_t cancelled(Word ctx, Word *dest, Word *input) {
     check(r, 0, 0, 0, 1);
     runs++;
     return r.status;
+}
+
+// What a host does to end a run: it sets the byte that sockets.hirsel pins in the root context.
+static void *end(void *root) {
+    nanosleep(&(struct timespec){.tv_nsec = 20000000}, NULL);
+    __atomic_store_n((uint8_t *)root + 177, 2, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+static uint8_t ended(Word ctx, Word *dest, Word *input) {
+    (void)dest;
+    pthread_t host;
+    assert(!pthread_create(&host, NULL, end, (void *)input[0]));
+    Outcome r = hirsel_core_host_io(ctx, 236, input[1], (Word *)input[2], (uint8_t)input[3], 42);
+    assert(!pthread_join(host, NULL));
+    __atomic_store_n((uint8_t *)input[0] + 177, 0, __ATOMIC_RELEASE);
+    assert(r.status == 1 && !r.value && !r.error && !r.written);
+    if (!input[3]) check(r, 0, 0, 0, 1);
+    return r.status;
+}
+
+// Seconds of passes, cut short.
+static void cut(Word ctx, Word handle, Word *args, uint8_t mode, Word work) {
+    Word input[] = {ctx, handle, (Word)args, mode}, value = 0;
+    Spawn s = hirsel_core_spawn(ctx, 10, work + 4096, input, ended, (Layout){{32, 8, 32, 0}, {8, 8, 8, 0}}, 1);
+    assert(s.task && !s.status);
+    Join j = hirsel_core_join(ctx, s.task, &value, 1);
+    assert(!j.status && j.kind == 2 && j.causes);
+    hirsel_core_causes_drop(j.causes);
 }
 
 static void refusals(Word ctx, Word *args) {
@@ -166,6 +197,8 @@ static void sealed(Word ctx, Bytes *password, Bytes *salt) {
     assert(all.ptr);
     hirsel_core_limit_exit(ctx);
     hirsel_core_limit_exit(ctx);
+    args[2] = 2000;
+    cut(ctx, id, args, 5, 4096 * 1024);
     hirsel_core_secret_drop(ctx, other);
     hirsel_core_secret_drop(ctx, id);
 }
@@ -183,6 +216,9 @@ static uint8_t exercise(Word ctx, Word cfg, Word result) {
     Bytes password = {p, 32, 80}, salt = {s, 16, 16}, key = {k, 8, 8}, data = {d, 12, 12};
     Word args[] = {(Word)&password, (Word)&salt, (Word)&key, (Word)&data, 32, 3, 4, 32, (Word)&out};
     refusals(ctx, args);
+    args[5] = 200000;
+    cut(ctx, 0, args, 0, 32768);
+    args[5] = 3;
 
     // All three calls share one exact workspace, including the failed work debit.
     assert(hirsel_core_limit_enter(ctx, 32768).ptr);

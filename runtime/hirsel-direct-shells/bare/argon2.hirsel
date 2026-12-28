@@ -1,8 +1,10 @@
 // Direct form of core/core/argon2_kernel. The 72-byte seed is
 // H0 || LE32(block) || LE32(lane). Complete each slice across all lanes
 // before moving on so inter-lane references see only finished segments.
+// False when the host ended the run first. Then `out` is untouched, and the caller,
+// who wipes `mem` in either case, raises the cancellation.
 @private_kernel
-fn argon_hash(args: u64, mem: u64, length: u64, out: u64) noalloc {
+fn argon_hash(ctx: u64, args: u64, mem: u64, length: u64, out: u64) -> bool noalloc {
     let lanes = rt.load64(args + 48)
     let passes = rt.load64(args + 40)
     let seed = rt.stack_alloc(72, 8)
@@ -19,27 +21,31 @@ fn argon_hash(args: u64, mem: u64, length: u64, out: u64) noalloc {
         lane = lane + 1
     }
     rt.wipe(seed, 72)
+    let mut going = true
     let mut pass = 0
-    while pass < passes {
+    while going && pass < passes {
         let mut slice = 0
-        while slice < 4 {
+        while going && slice < 4 {
             lane = 0
-            while lane < lanes {
-                argon_segment(mem, pass, slice, lane, lanes, length, passes)
+            while going && lane < lanes {
+                going = argon_segment(ctx, mem, pass, slice, lane, lanes, length, passes)
                 lane = lane + 1
             }
             slice = slice + 1
         }
         pass = pass + 1
     }
-    // The first lane's final block is now free to hold the XOR of all tails.
-    let tail = mem + 1024 * (length - 1)
-    lane = 1
-    while lane < lanes {
-        argon_xor(tail, tail + 1024 * lane * length)
-        lane = lane + 1
+    if going {
+        // The first lane's final block is now free to hold the XOR of all tails.
+        let tail = mem + 1024 * (length - 1)
+        lane = 1
+        while lane < lanes {
+            argon_xor(tail, tail + 1024 * lane * length)
+            lane = lane + 1
+        }
+        argon_long(tail, 1024, out, rt.load64(args + 56))
     }
-    argon_long(tail, 1024, out, rt.load64(args + 56))
+    going
 }
 
 @private_kernel
@@ -106,7 +112,7 @@ pub fn hirsel_core_argon2id(
             } else {
                 // Refusals pay only the call step. No secrets enter the
                 // allocation until both memory and block steps are admitted.
-                let stopped = c.hirsel_core_work_steps(
+                let mut ended = c.hirsel_core_work_steps(
                     ctx,
                     rt.load64(args + 40) * blocks,
                     0,
@@ -115,13 +121,17 @@ pub fn hirsel_core_argon2id(
                 )
                     != 0u8
                     || c.hirsel_core_poll_cancel(ctx, site) != 0u8
-                if !stopped {
-                    argon_hash(args, work.ptr, length, tail_ptr(out))
+                if !ended {
+                    if argon_hash(ctx, args, work.ptr, length, tail_ptr(out)) {
+                        advance(out, width)
+                    } else {
+                        c_void.hirsel_core_raise_builtin(ctx, 5u8, site)
+                        ended = true
+                    }
                     rt.wipe(work.ptr, size)
-                    advance(out, width)
                 }
                 c_void.hirsel_core_free(work.ptr, size)
-                if stopped {
+                if ended {
                     cancelled()
                 } else {
                     result(0, 0, 0)

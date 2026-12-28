@@ -4761,8 +4761,11 @@ the stop is seen, because half a result could leave the program's state wrong. T
 limit bounds its length. With 1.6 GB, which fills the default Place `build.root_limit`, on a
 loaded 2 GHz x86-64 server core, a copy or fill took up to 0.5 s, CRC-32 0.3 s, XXH3 0.5 s,
 SHA-1 1.4 s, SHA-256 1.8 s and SHA-512 6.9 s. The time grows with the size. Memory does not
-bound the calls that repeat a hash by a count, `argon2.id` by its `passes` and
-`secret.scram_sha256` by its iterations: a stop waits for the whole call.
+bound the calls that repeat a hash by a count, `argon2.id` and `secret.derive_argon2id` by
+their `passes` and `secret.scram_sha256` by its iterations. These see the stop between
+repeats, at most 128 block compressions or one iteration later. A call cut short gives no
+result, sends nothing and wipes its working memory and derived secrets. The steps it took at
+the start stay charged.
 
 For a seated Place, a deploy, a fixed-template rollout and a Published upgrade
 all use a cold cut. OLD drops its stream from the Head when it closes, so a journal
