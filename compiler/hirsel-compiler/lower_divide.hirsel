@@ -119,7 +119,7 @@ fn div_mul_wide(
     x: ir.ValueId,
     y: ir.ValueId,
     orig: ir.Origin,
-) -> ir.ValueId {
+) -> (ir.ValueId, ir.ValueId) {
     let spelling = match mul_spell {
         Some(r) => r,
         None => {
@@ -130,26 +130,153 @@ fn div_mul_wide(
             r
         }
     }
-    let arg_start: u32 = ir.narrow(list.len(w.args))
-    ir.push(mut w.args, ir.ByValue(x))
-    ir.push(mut w.args, ir.ByValue(y))
     let high = div_fresh(mut w)
     let low = div_fresh(mut w)
-    let res_start: u32 = ir.narrow(list.len(w.pool))
-    ir.push(mut w.pool, high)
-    ir.push(mut w.pool, low)
-    let call_id = ir.CallId(id: ir.narrow(list.len(w.calls)))
-    ir.push(
-        mut w.calls,
-        ir.CallRow(
-            callee: ir.Runtime(spelling),
-            args: ir.Range(start: arg_start, len: 2),
-            results: ir.Range(start: res_start, len: 2),
-            fail: None,
-        ),
-    )
-    div_emit(mut insts, mut origins, ir.Call(call: call_id), orig)
-    high
+    let call = intrinsic_call(mut w, ir.Runtime(spelling), [x, y], [high, low])
+    div_emit(mut insts, mut origins, call, orig)
+    (high, low)
+}
+
+fn div_binary(
+    mut insts: List[ir.Inst],
+    op: ir.BinaryOp,
+    result: ir.ValueId,
+    x: ir.ValueId,
+    y: ir.ValueId,
+) {
+    let ty = if op == ir.Shr || op == ir.Shl {
+        ir.U64
+    } else {
+        ir.I64
+    }
+    ir.push(mut insts, ir.Binary(op: op, ty: ty, result: result, left: x, right: y, fail: None))
+}
+
+fn div_word(
+    mut w: ir.Body,
+    mut insts: List[ir.Inst],
+    op: ir.BinaryOp,
+    x: ir.ValueId,
+    y: ir.ValueId,
+) -> ir.ValueId {
+    let v = div_fresh(mut w)
+    div_binary(mut insts, op, v, x, y)
+    v
+}
+
+fn div_compare(
+    mut w: ir.Body,
+    mut insts: List[ir.Inst],
+    op: ir.CompareOp,
+    x: ir.ValueId,
+    y: ir.ValueId,
+) -> ir.ValueId {
+    let v = div_fresh(mut w)
+    ir.push(mut insts, ir.Compare(op: op, ty: ir.U64, result: v, left: x, right: y))
+    v
+}
+
+// B = 2^64, N = hi*B + lo < d*B. For 2^s < d < 2^(s+1), round B*2^s/d
+// down if its residue is at most 2^s, up otherwise. Either way the error in
+// N*m/(B*2^s) is strictly below one, with a known direction.
+fn div_wide_const(
+    mut w: ir.Body,
+    mut insts: List[ir.Inst],
+    mut origins: List[ir.Origin],
+    mut block_consts: Map[u64, ir.ValueId],
+    mut mul_spell: Option[ir.Range],
+    call: ir.CallRow,
+    d: u64,
+    live: List[u64],
+    orig: ir.Origin,
+) {
+    let hi = value_of(pk_arg(w, call, 0))
+    let lo = value_of(pk_arg(w, call, 1))
+    let divisor = value_of(pk_arg(w, call, 2))
+    let q = w.pool[int.widen(call.results.start)]
+    let r = w.pool[int.widen(call.results.start) + 1]
+    let need_r = live[ir.value_name(r)] != 0
+    let s = 63 - int.widen::[u32, u64](int.leading_zeros(d))
+    let scale = 1u64 << s
+    if d == scale {
+        let low = div_shift(mut w, mut insts, mut origins, mut block_consts, lo, s, None, orig)
+        let high = if s == 0 {
+            div_const(mut w, mut insts, mut origins, mut block_consts, 0, orig)
+        } else {
+            let left = div_const(mut w, mut insts, mut origins, mut block_consts, 64 - s, orig)
+            div_word(mut w, mut insts, ir.Shl, hi, left)
+        }
+        if need_r {
+            let mask = div_const(mut w, mut insts, mut origins, mut block_consts, d - 1, orig)
+            div_binary(mut insts, ir.BitAnd, r, lo, mask)
+        }
+        div_binary(mut insts, ir.BitOr, q, high, low)
+    } else {
+        let (floor, residue) = option.unwrap(int.div_wide(scale, 0, d))
+        let up = residue > scale
+        let factor = if up {
+            floor + 1
+        } else {
+            floor
+        }
+        let m = div_const(mut w, mut insts, mut origins, mut block_consts, factor, orig)
+        let (high, low) = div_mul_wide(mut w, mut insts, mut origins, mut mul_spell, hi, m, orig)
+        let (part, _) = div_mul_wide(mut w, mut insts, mut origins, mut mul_spell, lo, m, orig)
+        let sum = div_word(mut w, mut insts, ir.Add, low, part)
+        let carry = div_compare(mut w, mut insts, ir.Lt, sum, low)
+        let top = div_word(mut w, mut insts, ir.Add, high, carry)
+        let left = div_const(mut w, mut insts, mut origins, mut block_consts, 64 - s, orig)
+        let upper = div_word(mut w, mut insts, ir.Shl, top, left)
+        let lower = div_shift(mut w, mut insts, mut origins, mut block_consts, sum, s, None, orig)
+        let estimate = div_word(mut w, mut insts, ir.BitOr, upper, lower)
+
+        // The provisional remainder is in [0,2d) or (-d,d). For small d its
+        // low word alone distinguishes both mistakes, even if the estimate
+        // rounded up to B. Otherwise check the high word after the borrow.
+        let large = d > (1u64 << 63)
+        let (back_hi, back) = if large {
+            div_mul_wide(mut w, mut insts, mut origins, mut mul_spell, estimate, divisor, orig)
+        } else {
+            (hi, div_word(mut w, mut insts, ir.Mul, estimate, divisor))
+        }
+        let rest = div_word(mut w, mut insts, ir.Sub, lo, back)
+        let adjust = if large {
+            let borrow = div_compare(mut w, mut insts, ir.Lt, lo, back)
+            let used = div_word(mut w, mut insts, ir.Add, back_hi, borrow)
+            let different = div_compare(mut w, mut insts, ir.Ne, hi, used)
+            if up {
+                different
+            } else {
+                let more = div_compare(mut w, mut insts, ir.Ge, rest, divisor)
+                div_word(mut w, mut insts, ir.BitOr, different, more)
+            }
+        } else {
+            div_compare(mut w, mut insts, ir.Ge, rest, divisor)
+        }
+        if need_r {
+            let op = if up {
+                ir.Add
+            } else {
+                ir.Sub
+            }
+            let fixed = div_word(mut w, mut insts, op, rest, divisor)
+            let select = intrinsic_name(mut w, machine.SELECT_WORD)
+            let pick = pk_call(mut w, select, [adjust, fixed, rest], r)
+            ir.push(mut insts, pick)
+        }
+        div_binary(
+            mut insts,
+            if up {
+                ir.Sub
+            } else {
+                ir.Add
+            },
+            q,
+            estimate,
+            adjust,
+        )
+    }
+    ir.fill(mut origins, list.len(insts) - list.len(origins), orig)
 }
 
 fn div_mark_non_const(mut non_const: List[bool], v: ir.ValueId) {
@@ -464,14 +591,25 @@ fn expand_const_div(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     done
 }
 
+fn div_operand(b: ir.Body, i: u64) -> Option[u64] {
+    if let ir.Binary(
+        op: op,
+        ty: ty,
+        right: d,
+        ..,
+    ) = b.insts[i] && (op == ir.Div || op == ir.Rem) && !rw_signed(ty) {
+        return Some(ir.value_name(d))
+    }
+    if let ir.Call(call: c) = b.insts[i] && machine.inline_div_wide(b, i) {
+        return Some(pk_arg(b, b.calls[int.widen(c.id)], 2))
+    }
+    None
+}
+
 fn expand_divisors(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     let mut has_unsigned_div = false
-    for inst in b.insts {
-        if let ir.Binary(
-            op: op,
-            ty: ty,
-            ..,
-        ) = inst && (op == ir.Div || op == ir.Rem) && !rw_signed(ty) {
+    for i in 0u64 .. list.len(b.insts) {
+        if option.is_some(div_operand(b, i)) {
             has_unsigned_div = true
             break
         }
@@ -530,20 +668,13 @@ fn expand_divisors(b: ir.Body, mut known: Known) -> Option[ir.Body] {
         }
     }
     let mut any = false
-    for inst in b.insts {
-        if let ir.Binary(
-            op: op,
-            ty: ty,
-            right: d_val,
-            ..,
-        ) = inst && (op == ir.Div || op == ir.Rem) && !rw_signed(ty) {
-            let dn = ir.value_name(d_val)
-            if dn < nvals && !non_const[dn] {
-                if let Some(d) = const_val[dn] && d != 0 {
-                    any = true
-                    break
-                }
-            }
+    for i in 0u64 .. list.len(b.insts) {
+        let Some(dn) = div_operand(b, i) else {
+            continue
+        }
+        if dn < nvals && !non_const[dn] && option.unwrap_or(const_val[dn], 0) != 0 {
+            any = true
+            break
         }
     }
     if !any {
@@ -629,6 +760,7 @@ fn expand_divisors(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     let mut insts: List[ir.Inst] = list.with_capacity(list.len(b.insts) + 16)
     let mut origins: List[ir.Origin] = list.with_capacity(list.len(b.origins) + 16)
     let mut mul_spell: Option[ir.Range] = None
+    let mut live: List[u64] = []
     for t in 0u64 .. nblocks {
         let from: u64 = int.widen(w.blocks[t].insts.start)
         let end = ir.end(w.blocks[t].insts)
@@ -648,6 +780,28 @@ fn expand_divisors(b: ir.Body, mut known: Known) -> Option[ir.Body] {
         for i in from .. end {
             let orig = w.origins[i]
             match w.insts[i] {
+                ir.Call(call: c) if machine.inline_div_wide(b, i) => {
+                    let row = b.calls[int.widen(c.id)]
+                    let n = pk_arg(b, row, 2)
+                    if let Some(d) = const_val[n] && !non_const[n] && d != 0 {
+                        if list.is_empty(live) {
+                            live = pr_uses(b)
+                        }
+                        div_wide_const(
+                            mut w,
+                            mut insts,
+                            mut origins,
+                            mut block_consts,
+                            mut mul_spell,
+                            row,
+                            d,
+                            live,
+                            orig,
+                        )
+                    } else {
+                        div_emit(mut insts, mut origins, w.insts[i], orig)
+                    }
+                }
                 ir.Const(result: r, bits: bits) => {
                     div_emit(mut insts, mut origins, w.insts[i], orig)
                     let rn = ir.value_name(r)
@@ -805,7 +959,10 @@ fn expand_divisors(b: ir.Body, mut known: Known) -> Option[ir.Body] {
                     } else {
                         div_const(mut w, mut insts, mut origins, mut block_consts, by.factor, orig)
                     }
-                    let high = div_mul_wide(
+                    let (
+                        high,
+                        _,
+                    ) = div_mul_wide(
                         mut w,
                         mut insts,
                         mut origins,
