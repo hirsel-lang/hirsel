@@ -786,6 +786,14 @@ each builtin at the numbers it lists and refuses a program that binds any other;
 a builtin under a number other than the one bound. Engine operations inside a body are written
 as tags, and a change in the meaning of one gets a new tag, under the same rule.
 
+The compiler also implements `std.data.decode`, and its number is 1. Its identity encoding leaves
+out the type it decodes: the witness it is given holds that type and its hooks, and the caller's
+group binds the witness. A packed Place runs only the code in its image, so a program recipe
+carries the decode's code as a member with a body and an address, found by its identity. Slots
+that name the decode are bound `Builtin(1)` there too, so a program has the same revision with
+that code and without it. Such a slot is not an edge between groups, since a hook may decode the
+type it belongs to.
+
 **Computed constants** ([LANG-20](language.md#lang-20-constants)).
 
 - **The initialiser is an instance.** A computed constant's initialiser is a function

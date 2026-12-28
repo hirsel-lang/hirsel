@@ -1421,6 +1421,106 @@ fn placeholder(m: source.syntax.Module, c: check.Checked, function: u32) -> Opti
     Some(take name)
 }
 
+// The members of a group in ascending order of identity.
+fn sort_members(
+    m: source.syntax.Module,
+    ids: Indices,
+    instances: List[NormalInstance],
+    mut members: List[Normalized],
+) {
+    list.sort_stable(
+        mut members,
+        scoped fn(a: Normalized, b: Normalized) -> Order {
+            if int.widen(a.function) >= list.len(m.functions)
+                || int.widen(b.function) >= list.len(m.functions) {
+                let cmp = order.compare(a.definition, b.definition)
+                if cmp != Equal {
+                    return cmp
+                }
+                let x = normal_number(ids, a.function)
+                let y = normal_number(ids, b.function)
+                return list.compare_bytes(
+                    instances[int.widen(x)].suffix,
+                    instances[int.widen(y)].suffix,
+                )
+            }
+            let cmp = check.by_definition(m, a.function, b.function)
+            if cmp != Equal {
+                return cmp
+            }
+            let x = normal_number(ids, a.function)
+            let y = normal_number(ids, b.function)
+            list.compare_bytes(instances[int.widen(x)].suffix, instances[int.widen(y)].suffix)
+        },
+    )
+}
+
+// A slot names a decode by what it does and not by its address, so a hook that decodes a type with
+// hooks is in no group with its decode. Splits `members`, callers first.
+fn uncalled_decodes(take members: List[Normalized]) -> List[List[Normalized]] {
+    let mut out: List[List[Normalized]] = ir.empty_list()
+    let count = list.len(members)
+    let mut decodes = false
+    for item in members {
+        decodes = decodes || item.definition == source.core_semantics.DECODE
+    }
+    if count == 1 || !decodes {
+        ir.push(mut out, take members)
+        return take out
+    }
+    let mut at: Map[u32, u64] = map.new()
+    for i in 0u64 .. count {
+        if members[i].definition != source.core_semantics.DECODE {
+            map.insert(mut at, members[i].function, i)
+        }
+    }
+    let mut callers: List[List[u64]] = ir.empty_list()
+    for _ in 0u64 .. count {
+        ir.push(mut callers, ir.empty_list())
+    }
+    let mut seen: List[bool] = ir.empty_list()
+    ir.fill(mut seen, count, false)
+    let mut postorder: List[u64] = ir.empty_list()
+    for root in 0u64 .. count {
+        let mut pending: List[(u64, bool)] = [(root, false)]
+        while let Some((i, exit)) = ir.pop(mut pending) {
+            if exit {
+                ir.push(mut postorder, i)
+                continue
+            }
+            if seen[i] {
+                continue
+            }
+            seen[i] = true
+            ir.push(mut pending, (i, true))
+            for slot in members[i].slots {
+                if let Some(child) = option.copied(map.get(at, slot)) {
+                    ir.push(mut callers[child], i)
+                    ir.push(mut pending, (child, false))
+                }
+            }
+        }
+    }
+    let mut rows: List[Option[Normalized]] = ir.empty_list()
+    for take item in members {
+        ir.push(mut rows, Some(take item))
+    }
+    while let Some(root) = ir.pop(mut postorder) {
+        let mut stack: List[u64] = [root]
+        let mut group: List[Normalized] = ir.empty_list()
+        while let Some(i) = ir.pop(mut stack) {
+            if let Some(take row) = list.set(mut rows, i, None) {
+                ir.push(mut group, take row)
+                ir.extend(mut stack, callers[i])
+            }
+        }
+        if !list.is_empty(group) {
+            ir.push(mut out, take group)
+        }
+    }
+    take out
+}
+
 // Visit only references retained by the normalized body. Source reachability
 // can include a checked but folded-away call.
 fn member_groups(
@@ -1554,32 +1654,11 @@ fn member_groups(
                 ir.extend(mut stack, callers[i])
             }
         }
-        list.sort_stable(
-            mut members,
-            scoped fn(a: Normalized, b: Normalized) -> Order {
-                if int.widen(a.function) >= list.len(m.functions)
-                    || int.widen(b.function) >= list.len(m.functions) {
-                    let cmp = order.compare(a.definition, b.definition)
-                    if cmp != Equal {
-                        return cmp
-                    }
-                    let x = normal_number(ids, a.function)
-                    let y = normal_number(ids, b.function)
-                    return list.compare_bytes(
-                        instances[int.widen(x)].suffix,
-                        instances[int.widen(y)].suffix,
-                    )
-                }
-                let cmp = check.by_definition(m, a.function, b.function)
-                if cmp != Equal {
-                    return cmp
-                }
-                let x = normal_number(ids, a.function)
-                let y = normal_number(ids, b.function)
-                list.compare_bytes(instances[int.widen(x)].suffix, instances[int.widen(y)].suffix)
-            },
-        )
-        ir.push(mut groups, take members)
+        for take group in uncalled_decodes(take members) {
+            let mut group = take group
+            sort_members(m, ids, instances, mut group)
+            ir.push(mut groups, take group)
+        }
     }
     let count = list.len(groups)
     for i in 0u64 .. count / 2 {
@@ -1597,10 +1676,28 @@ pub type AddressBook {
     // The parameters that each function here takes as a partial loan. Its calls decide them, and
     // an entry that finds its address does not read those.
     loans: Map[(u32, u32), source.borrow_contract.ParamAccess],
+    // The decodes, once a revision asks for them. A revision names each without its code, so in
+    // `functions` it has a place and not its address.
+    decodes: Option[Map[u32, ()]],
 }
 
 pkg fn empty_book() -> AddressBook {
-    AddressBook(functions: map.new(), made: map.new(), loans: map.new())
+    AddressBook(functions: map.new(), made: map.new(), loans: map.new(), decodes: None)
+}
+
+// Keeps the code of each decode out of what `book` writes.
+pkg fn leave_decodes(m: source.syntax.Module, mut book: AddressBook) {
+    if option.is_some(book.decodes) {
+        return
+    }
+    let mut decodes: Map[u32, ()] = map.new()
+    for i in 0u64 .. list.len(m.functions) {
+        if decode_member(m, i) {
+            map.insert(mut decodes, ir.narrow(i), ())
+            map.insert(mut book.functions, ir.narrow(i), [0; 32])
+        }
+    }
+    book.decodes = Some(take decodes)
 }
 
 // What one entry's graph is made of. Slots name each instance by `Normalized.function`.
