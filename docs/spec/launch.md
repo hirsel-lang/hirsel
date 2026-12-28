@@ -3962,7 +3962,7 @@ the host ends a session that already began, it sends one of these codes:
 | 1008 | The session's permission does not cover the client's operation |
 | 1011 | The Place's answer does not fit the session |
 | 1012 | The Place or its publication stopped |
-| 1013 | The host has no room for the client's next frame. Before the 101, no room to start the Place: the answer is then HTTP 503 with `Retry-After` |
+| 1013 | The host has no room for the client's next frame. Before the session begins, no room to start the Place, or the opening passed its deadline and ran nothing. Before the 101 the answer is then HTTP 503 with `Retry-After` |
 | 4401 | The permission expired, was withdrawn or was not renewed. The client opens again with its credential, and the Hub decides anew |
 
 An opening that meets a limit of the host is answered before its 101, with `503`,
@@ -3972,7 +3972,7 @@ client may open again:
 | Body | Limit |
 |------|-------|
 | `{"refused":"openings_full"}` | The host already has 64 Wire openings between their upgrade request and their Welcome, over all its Places |
-| `{"refused":"place_busy"}` | No room to start the Place, or its run or publication is changing |
+| `{"refused":"place_busy"}` | No room to start the Place, its run or publication is changing, or the opening passed its deadline and ran nothing |
 
 The Close replaces output that has not started. The connection closes without a Close frame
 when a frame is half written, when the client does not read until the write deadline, or when
