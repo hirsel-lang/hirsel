@@ -3818,6 +3818,7 @@ fn ymm_code(
     p: machine.Plan,
     at: At,
     y: YmmPlan,
+    sunk: List[machine.Op],
     raw: List[machine.Op],
     v3: bool,
     end: u64,
@@ -3826,6 +3827,9 @@ fn ymm_code(
     clear: u64,
 ) -> Result[Option[YmmRun], EncodeFault] {
     let mut halves = assembler(p.frame, Cached, v3)
+    for o in view sunk {
+        op(mut halves, p, at, o)?
+    }
     for o in view raw {
         op(mut halves, p, at, o)?
     }
@@ -3864,6 +3868,9 @@ fn ymm_code(
         avx2_probe(mut a)?
         jump_back(mut a, 0)?
         patch_stub(mut a, at, fallback, 0)?
+        for o in view sunk {
+            op(mut a, p, at, o)?
+        }
         if !repeated_sse2(mut a, at, y, live)? {
             for o in view raw {
                 op(mut a, p, at, o)?
@@ -5903,6 +5910,255 @@ fn frame_pair_facts(p: machine.Plan, block: u64, first: u64, end: u64, loops: bo
     FrameInfo(isolated: isolated, outside_any: outside_any, reads: take reads, loops: loops)
 }
 
+// The frame bytes op `o` writes from a register, when it does nothing else.
+fn frame_store(o: machine.Op) -> Option[(i64, i64)] {
+    let (x, n) = if let machine.MovePack(dst: machine.Slot(s), src: machine.Reg(_)) = o {
+        (pack_slot(s)?, 16i64)
+    } else if let machine.Move(dst: machine.Slot(s), src: machine.Reg(_)) = o {
+        (pack_slot(s)?, 8)
+    } else if let machine.StoreAt(at: x, width: w, ..) = o && frame_pair(x) {
+        (x, int.widen(w))
+    } else {
+        return None
+    }
+    let at: i64 = int.widen(x.offset)
+    Some((at, at + n))
+}
+
+// The op that names a frame address in r10 for the store at op `k`, and the bytes it writes.
+fn field_store(ops: List[machine.Op], k: u64, status: u64) -> Option[(u64, (i64, i64))] {
+    let n = if let machine.StorePack(..) = ops[k] {
+        16i64
+    } else if let machine.Store(src: s) = ops[k] && s != machine.R10 {
+        8
+    } else {
+        return None
+    }
+    let from = preceding_op(ops, k)?
+    let machine.Lea(dst: d, slot: off) = ops[from] else {
+        return None
+    }
+    if d != machine.R10 || off == status {
+        return None
+    }
+    let at: i64 = int.widen(slot_disp(off)?)
+    Some((from, (at, at + n)))
+}
+
+// Where the frame stores end in a row at `first` of block `i` that only the halves of the region
+// [first, end) could miss, or `first`. An array cleared before every row of it is written is one:
+// the region reads no byte it did not write, and nothing outside reads any.
+fn sunk_from(
+    p: machine.Plan,
+    i: u64,
+    free: u64,
+    first: u64,
+    end: u64,
+    raw: List[machine.Op],
+    mut ins: List[u64],
+    mut scratch: BackendScratch,
+) -> u64 {
+    let ops = view p.blocks[i].ops
+    let mut stores: List[(i64, i64)] = []
+    let mut start = first
+    let mut k = first
+    while k > free {
+        k -= 1
+        if silent(ops[k]) {
+            continue
+        }
+        if let Some((from, span)) = field_store(ops, k, p.status) {
+            if !dead_word(p, mut ins, mut scratch, i, first, machine.R10) {
+                break
+            }
+            ir.push(mut stores, span)
+            k = from
+        } else if let Some(span) = frame_store(ops[k]) {
+            if let machine.Move(dst: machine.Slot(s), ..) = ops[k] && s == p.status {
+                break
+            }
+            ir.push(mut stores, span)
+        } else if let machine.Imm(dst: d, ..)
+            | machine.Pack(op: machine.PackZero, dst: d, ..) = ops[k] {
+            // The region's own reads count: it finds these registers unwritten.
+            if !dead_word(p, mut ins, mut scratch, i, first, d) {
+                break
+            }
+        } else {
+            break
+        }
+        start = k
+    }
+    if list.is_empty(stores) {
+        return first
+    }
+    let info = frame_pair_facts(p, i, start, end, false)
+    if !info.isolated || info.outside_any {
+        return first
+    }
+    for (from, to) in view stores {
+        for (x, y) in view info.reads {
+            if x < to && from < y {
+                return first
+            }
+        }
+    }
+    if reads_unwritten(raw, stores) {
+        first
+    } else {
+        start
+    }
+}
+
+// Whether `raw` may read a byte of `stores` before writing it.
+fn reads_unwritten(raw: List[machine.Op], stores: List[(i64, i64)]) -> bool {
+    let mut frame_base: Inline[Option[i32], 16] = [None; 16]
+    let mut written: List[(i64, i64)] = []
+    for o in view raw {
+        let (x, n, stored): (machine.Sum, i64, bool) = match o {
+            machine.Lea(dst: d, slot: off) => {
+                let Some(disp) = slot_disp(off) else {
+                    return true
+                }
+                if d >= 16 {
+                    return true
+                }
+                frame_base[int.widen(d)] = Some(int.truncate(disp))
+                continue
+            }
+            machine.Address(dst: d, at: x) if d < 16 && frame_pair(x) => {
+                frame_base[int.widen(d)] = Some(x.offset)
+                continue
+            }
+            machine.LoadAt(at: x, width: w, ..) => (x, int.widen(w), false),
+            machine.StoreAt(at: x, width: w, ..) => (x, int.widen(w), true),
+            machine.MovePack(dst: machine.Reg(_), src: machine.Slot(s)) => {
+                let Some(x) = pack_slot(s) else {
+                    return true
+                }
+                (x, 16, false)
+            }
+            machine.Move(dst: machine.Reg(_), src: machine.Slot(s)) => {
+                let Some(x) = pack_slot(s) else {
+                    return true
+                }
+                (x, 8, false)
+            }
+            machine.MovePack(dst: machine.Slot(s), ..) => {
+                let Some(x) = pack_slot(s) else {
+                    return true
+                }
+                (x, 16, true)
+            }
+            machine.Move(dst: machine.Reg(d), src: machine.Reg(s)) => {
+                if d < 16 {
+                    frame_base[int.widen(d)] = if s < 16 {
+                        frame_base[int.widen(s)]
+                    } else {
+                        None
+                    }
+                }
+                continue
+            }
+            machine.Pack(dst: d, ..)
+                | machine.Imm(dst: d, ..)
+                | machine.MovePack(dst: machine.Reg(d), src: machine.Reg(_)) => {
+                if d < 16 {
+                    frame_base[int.widen(d)] = None
+                }
+                continue
+            }
+            machine.Enter(..)
+                | machine.Address(..)
+                | machine.Move(dst: machine.Slot(_), ..)
+                | machine.Literal(..)
+                | machine.Status(..)
+                | machine.KeepStatus
+                | machine.Site(..)
+                | machine.TaskSite(..)
+                | machine.Field(..)
+                | machine.Arith(..)
+                | machine.ArithImm(..)
+                | machine.BitCount(..)
+                | machine.Prefetch(..)
+                | machine.Wide(..)
+                | machine.Shift(..)
+                | machine.ShiftImm(..)
+                | machine.Float(..)
+                | machine.CanonFloat(..)
+                | machine.FloatAt(..)
+                | machine.FloatFlags(..)
+                | machine.LoadPack(..)
+                | machine.StorePack(..)
+                | machine.Cmp(..)
+                | machine.CmpImm(..)
+                | machine.CmpLiteral(..)
+                | machine.TestBit(..)
+                | machine.Select(..)
+                | machine.SetBit(..)
+                | machine.Extend(..)
+                | machine.ArithSlot(..)
+                | machine.CmpSlot(..)
+                | machine.CmpSlotImm(..)
+                | machine.Load(..)
+                | machine.Store(..)
+                | machine.LoadNarrow(..)
+                | machine.StoreNarrow(..)
+                | machine.Charge
+                | machine.StepOut(..)
+                | machine.TaskGuard(..)
+                | machine.Call(..)
+                | machine.Count(..)
+                | machine.Invoke
+                | machine.SymbolAddress(..)
+                | machine.FrameAddress(..)
+                | machine.TaskEntry(..)
+                | machine.Test(..)
+                | machine.Branch(..)
+                | machine.Jump(..)
+                | machine.Ret
+                | machine.Trap
+                | machine.Origin(..)
+                | machine.Term
+                | machine.Expect(..)
+                | machine.Define(..) => return true,
+        }
+        let Some(sum) = resolve_frame_sum(x, frame_base) else {
+            return true
+        }
+        if let machine.LoadAt(dst: d, ..) | machine.Move(dst: machine.Reg(d), ..) = o && d < 16 {
+            frame_base[int.widen(d)] = None
+        }
+        if !frame_pair(sum) {
+            // Nothing outside the region holds an address in the frame.
+            if sum.base == machine.RBP
+                || sum.index == machine.RBP
+                || sum.base == machine.RSP
+                || sum.index == machine.RSP {
+                return true
+            }
+            continue
+        }
+        let at: i64 = int.widen(sum.offset)
+        if stored {
+            ir.push(mut written, (at, at + n))
+            continue
+        }
+        for (from, to) in view stores {
+            for byte in order.max(from, at) .. order.min(to, at + n) {
+                let mut held = false
+                for (x, y) in view written {
+                    held = held || x <= byte && byte < y
+                }
+                if !held {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
 fn scan_ymm(
     p: machine.Plan,
     i: u64,
@@ -5925,6 +6181,8 @@ fn scan_ymm(
     let mut plain = 0u64
     // Before `plain_mixed` a region avoids mixed frame-reload/Lea extensions that failed to schedule.
     let mut plain_mixed = 0u64
+    // The end of the last region that became wide code.
+    let mut free = 0u64
     while j < list.len(ops) {
         if silent(ops[j]) {
             j += 1
@@ -6340,12 +6598,24 @@ fn scan_ymm(
                 }
                 let turned = frame && shuffle && stores > 2
                 if let Some(take y) = ymm_schedule(raw, live, keeps, turned, words, info) {
-                    let at = At(block: i, op: first)
-                    run = ymm_code(p, at, y, raw, v3, end, live, test, clear)?
+                    let start = if stores > 2 {
+                        sunk_from(p, i, free, first, end, raw, mut ins, mut scratch)
+                    } else {
+                        first
+                    }
+                    let mut sunk: List[machine.Op] = []
+                    for k in start .. first {
+                        if !silent(ops[k]) {
+                            ir.push(mut sunk, ops[k])
+                        }
+                    }
+                    let at = At(block: i, op: start)
+                    run = ymm_code(p, at, y, sunk, raw, v3, end, live, test, clear)?
                 }
             }
         }
         if let Some(take run) = run {
+            free = run.end
             ir.push(mut runs, take run)
         } else if mixed && end > plain_mixed {
             j = first
