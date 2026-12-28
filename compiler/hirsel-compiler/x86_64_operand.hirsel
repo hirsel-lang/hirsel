@@ -259,6 +259,7 @@ fn tighten_with(
     if list.is_empty(ins) {
         drop_dead_words(mut p, mut ins, mut scratch, true)
     }
+    sink_words(mut p, mut ins, mut scratch)
     if any & REPEATED_COMPARE != 0 {
         drop_repeated_compares(mut p, kinds)
     }
@@ -3089,10 +3090,25 @@ fn push_compared(mut out: List[machine.Op], left: u8, n: i32) {
     )
 }
 
-fn fold_block(p: machine.Plan, ops: List[machine.Op], mut out: List[machine.Op]) {
+// Where each block's one arrival was, and the words registers held there.
+type ArrivedWords {
+    count: List[u64],
+    entry: List[u64],
+    saved: List[(u64, Inline[u64, 16])],
+}
+
+// Fold block `i`, whose operations are `ops`, into `out`. `w` holds what is known where the block
+// starts, and then where it ends.
+fn fold_block(
+    p: machine.Plan,
+    i: u64,
+    ops: List[machine.Op],
+    mut w: Words,
+    mut arrived: ArrivedWords,
+    mut out: List[machine.Op],
+) {
     list.clear(mut out)
     list.reserve(mut out, list.len(ops))
-    let mut w = Words(known: 0, bits: [0; 16], functions: 0, named: [(0u32, 0u32); 16])
     // The last comparison was turned round, so what reads its flags is too.
     let mut turned = false
     let mut settled: Option[u64] = None
@@ -3111,6 +3127,15 @@ fn fold_block(p: machine.Plan, ops: List[machine.Op], mut out: List[machine.Op])
                 list.push(mut out, ops[j])
                 continue
             }
+        }
+        if let machine.Branch(to: t, ..)
+            | machine.Jump(
+                to: t,
+            ) = ops[
+            j
+        ] && w.known != 0 && t > i && t < list.len(arrived.count) && arrived.count[t] == 1 {
+            arrived.entry[t] = list.len(arrived.saved)
+            list.push(mut arrived.saved, (w.known, w.bits))
         }
         let tracked = w.functions != 0
         let mut writes = 0u64
@@ -3157,6 +3182,7 @@ fn fold_block(p: machine.Plan, ops: List[machine.Op], mut out: List[machine.Op])
                     if taken {
                         // What follows never runs, so its constants mean nothing.
                         list.append(mut out, list.slice(ops, j, list.len(ops)))
+                        w.known = 0
                         return
                     }
                     settled = Some(k)
@@ -3407,18 +3433,38 @@ fn fold_block(p: machine.Plan, ops: List[machine.Op], mut out: List[machine.Op])
     }
 }
 
+// A block with a single arrival starts with the words known where control leaves for it.
 fn fold_immediates(mut p: machine.Plan) {
     let mut buffer: List[machine.Op] = []
+    let mut arrived = ArrivedWords(count: arrivals(p), entry: [], saved: [])
+    ir.fill(mut arrived.entry, list.len(p.blocks), int.U64_MAX)
+    let mut w = Words(known: 0, bits: [0; 16], functions: 0, named: [(0u32, 0u32); 16])
+    let mut falls = false
     for i in 0u64 .. list.len(p.blocks) {
-        let mut constant = false
+        w.functions = 0
+        if !falls && arrived.entry[i] != int.U64_MAX {
+            let (known, bits) = arrived.saved[arrived.entry[i]]
+            w.known = known
+            w.bits = bits
+        } else if !falls || arrived.count[i] != 0 {
+            w.known = 0
+        }
+        falls = if list.is_empty(p.blocks[i].ops) {
+            falls || arrived.count[i] > 0
+        } else {
+            !departs(p.blocks[i].ops)
+        }
+        let mut constant = w.known != 0
         for o in view p.blocks[i].ops {
+            if constant {
+                break
+            }
             if let machine.Imm(..) | machine.Literal(..) = o {
                 constant = true
-                break
             }
         }
         if constant {
-            fold_block(p, p.blocks[i].ops, mut buffer)
+            fold_block(p, i, p.blocks[i].ops, mut w, mut arrived, mut buffer)
             buffer = replace(mut p.blocks[i].ops, take buffer)
         }
     }
@@ -3632,6 +3678,120 @@ fn drop_dead_words(
             // local transfer masks. Establish those before reusing them.
             find_live_ins(p, mut ins, mut scratch)
             fresh = true
+        }
+    }
+}
+
+// The one way out of block `i` that reads the constant op `j` puts in `d`, when nothing in the
+// block reads it and another way leaves after it.
+fn cold_reader(
+    p: machine.Plan,
+    mut ins: List[u64],
+    mut scratch: BackendScratch,
+    i: u64,
+    j: u64,
+    d: u8,
+) -> Option[u64] {
+    let ops = view p.blocks[i].ops
+    let bit = reg_bit(d)
+    let mut reader: Option[u64] = None
+    let mut others = false
+    for k in j + 1 .. list.len(ops) {
+        if silent(ops[k]) {
+            continue
+        }
+        if let machine.Branch(to: t, ..) | machine.Jump(to: t) = ops[k] {
+            if list.is_empty(ins) {
+                solve_live(p, mut ins, mut scratch, true)
+            }
+            if entry_live(ins, t) & bit == 0 {
+                others = true
+            } else if reader == None {
+                reader = Some(t)
+            } else {
+                return None
+            }
+            if let machine.Jump(..) = ops[k] {
+                return if others {
+                    reader
+                } else {
+                    None
+                }
+            }
+            continue
+        }
+        if ends_path(ops[k]) {
+            return None
+        }
+        if let machine.TaskGuard(..) = ops[k] {
+            return None
+        }
+        if let machine.Lea(dst: r, ..) = ops[k] && r == d {
+            return reader
+        }
+        let (reads, writes) = reg_effect(p, ops, k)
+        if reads & bit != 0 {
+            return None
+        }
+        if writes & bit != 0 {
+            return reader
+        }
+    }
+    if reader == None && !others {
+        return None
+    }
+    if entry_live(ins, i + 1) & bit == 0 {
+        reader
+    } else if reader == None {
+        Some(i + 1)
+    } else {
+        None
+    }
+}
+
+// Set a constant that only one way out of a block reads on that way instead, when nothing else
+// leads there.
+fn sink_words(mut p: machine.Plan, mut ins: List[u64], mut scratch: BackendScratch) {
+    let mut count: List[u64] = []
+    for i in 0u64 .. list.len(p.blocks) {
+        for j in 0u64 .. list.len(p.blocks[i].ops) {
+            let machine.Imm(dst: d, bits: bits) = p.blocks[i].ops[j] else {
+                continue
+            }
+            if d >= 16 || d == machine.R10 {
+                continue
+            }
+            let Some(t) = cold_reader(p, mut ins, mut scratch, i, j, d) else {
+                continue
+            }
+            if list.is_empty(count) {
+                count = arrivals(p)
+            }
+            if t == 0 || t >= list.len(p.blocks) {
+                continue
+            }
+            let mut before = t - 1
+            while before > i + 1
+                && count[before] == 0
+                && past_silent(p.blocks[before].ops, 0) >= list.len(p.blocks[before].ops) {
+                before -= 1
+            }
+            let falls = !departs(p.blocks[before].ops)
+            let alone = if falls {
+                t == i + 1 && count[t] == 0
+            } else {
+                count[t] == 1
+            }
+            // Clearing a register sets the flags.
+            if !alone || bits == 0 && !wide_flags(p.blocks[t].ops) {
+                continue
+            }
+            p.blocks[i].ops[j] = machine.Term
+            list.insert(mut p.blocks[t].ops, 0, machine.Imm(dst: d, bits: bits))
+            ins[t] = ins[t] & ~reg_bit(d)
+            scratch.links[i].dirty = true
+            scratch.links[t].dirty = true
+            scratch.tail.block = int.U64_MAX
         }
     }
 }

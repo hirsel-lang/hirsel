@@ -3879,22 +3879,71 @@ fn wide_restore(mut a: Asm, at: At, w: WideLoop, exit: u64) -> Result[bool, Enco
     Ok(true)
 }
 
-// Scalar work as it stands, but a small constant product is made by an address.
-fn wide_run(mut a: Asm, p: machine.Plan, at: At, o: machine.Op) -> Result[(), EncodeFault] {
-    if let machine.ArithImm(op: machine.Mul, dst: d, imm: n) = o {
-        if let Some(
-            (scale, shift),
-        ) = mul_stride(n) && d != machine.RSP && flags_dead(p.blocks[at.block].ops, at.op) {
-            let x = machine.Sum(base: d, index: d, shift: scale, offset: 0)
-            sum_op(mut a, (false, true, [0x8Du8]), d, x)?
-            if shift != 0 {
-                low_op(mut a, [0xC1], 4, d, true, false)?
-                byte(mut a, shift)?
-            }
-            return Ok(())
+// Scalar work as it stands, but a small constant product is made by an address, of the word `from`
+// that was to be copied for it.
+fn wide_run(
+    mut a: Asm,
+    p: machine.Plan,
+    at: At,
+    o: machine.Op,
+    from: Option[u8],
+) -> Result[(), EncodeFault] {
+    if let Some((d, scale, shift)) = wide_product(p, at, o) {
+        let s = option.unwrap_or(from, d)
+        sum_op(
+            mut a,
+            (false, true, [0x8Du8]),
+            d,
+            machine.Sum(base: s, index: s, shift: scale, offset: 0),
+        )?
+        if shift != 0 {
+            low_op(mut a, [0xC1], 4, d, true, false)?
+            byte(mut a, shift)?
         }
+        return Ok(())
     }
     op(mut a, p, at, o)
+}
+
+fn wide_product(p: machine.Plan, at: At, o: machine.Op) -> Option[(u8, u8, u8)] {
+    let machine.ArithImm(op: machine.Mul, dst: d, imm: n) = o else {
+        return None
+    }
+    let (scale, shift) = mul_stride(n)?
+    if d == machine.RSP || !flags_dead(p.blocks[at.block].ops, at.op) {
+        return None
+    }
+    Some((d, scale, shift))
+}
+
+// The word event `e` copies for the small product the very next event makes of it.
+fn wide_copied(p: machine.Plan, w: WideLoop, starts: List[u64], turn: u64, e: u64) -> Option[u8] {
+    let next = e + 1
+    if next >= list.len(w.events) || next == turn || starts[next] != starts[next + 1] {
+        return None
+    }
+    let (
+        at,
+        WideRun(machine.Move(dst: machine.Reg(d), src: machine.Reg(s))),
+    ) = view w.events[e] else {
+        return None
+    }
+    let (then, WideRun(o)) = view w.events[next] else {
+        return None
+    }
+    if s >= 16
+        || s == machine.RSP
+        || at.block != then.block
+        || list.contains(w.skip, e)
+        || list.contains(w.skip, next) {
+        return None
+    }
+    let (r, _, _) = wide_product(p, then, o)?
+    if r == d {
+        Some(s)
+    } else {
+        None
+    }
 }
 
 // A step whose window is spent: take the step back, run its guard on halves, finish the turn, and
@@ -4169,8 +4218,16 @@ fn wide_body(
         match event {
             WideRun(o) => if let Some(r) = wide_tested(w, e) {
                 reg_op(mut a, 0x85, r, r)?
-            } else if !wide_vector(o) && !wide_joins(w, e) && !list.contains(w.skip, e) {
-                wide_run(mut a, p, at, o)?
+            } else if !wide_vector(o)
+                && !wide_joins(w, e)
+                && !list.contains(w.skip, e)
+                && wide_copied(p, w, starts, turn, e) == None {
+                let from = if e == 0 {
+                    None
+                } else {
+                    wide_copied(p, w, starts, turn, e - 1)
+                }
+                wide_run(mut a, p, at, o, from)?
             },
             WidePay(_) => {
                 insn(mut a, b"\x49\x8b\x46\x10")?
@@ -5195,8 +5252,9 @@ fn close_wide(
             byte(mut a, 0x84)?
             label(mut a, w.entry)?
         }
-        probe_cmp(mut a, native.AVX2_PROBE, 3)?
-        insn(mut a, b"\x0f\x84")?
+        // The probe holds 0 before it has run, 1 without AVX2 and 3 with it, and was just
+        // compared to 1.
+        insn(mut a, b"\x0f\x87")?
         let go = list.len(a.bytes)
         le32(mut a, 0)?
         avx2_probe(mut a)?

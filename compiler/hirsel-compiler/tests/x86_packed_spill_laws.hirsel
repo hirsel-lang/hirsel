@@ -4991,3 +4991,147 @@ fn x86_wide_loops_hold_no_row_past_a_store_whose_address_depends_on_the_way() {
         assert(row_held(b, live, take q) == held, "\(one_way)")
     }
 }
+
+// How many operations the shortest loop of `code` that holds `wanted` runs each turn, and how many
+// of them are `wanted`.
+fn shortest_turn(code: List[u8], wanted: u64) -> (u64, u64) {
+    let insns = decoded(code)
+    let mut best = (int.U64_MAX, 0u64)
+    for back in insns {
+        let Some(rel) = back.rel else {
+            continue
+        }
+        if rel >= 0 || back.opcode == 0xE8 || back.opcode == 0xE9 || back.opcode == 0xEB {
+            continue
+        }
+        let top = back.at + back.len - int.truncate::[i64, u64](-rel)
+        let mut turn = (0u64, 0u64)
+        for i in insns {
+            if i.at >= top && i.at <= back.at {
+                turn.0 += 1
+                let vex = if code[i.at] == 0xC4 {
+                    int.widen::[u8, u64](code[i.at + 1] & 31) * 256 + int.widen(code[i.at + 3])
+                } else {
+                    0
+                }
+                if i.opcode == wanted || vex == wanted {
+                    turn.1 += 1
+                }
+            }
+        }
+        if turn.1 != 0 && turn.0 < best.0 {
+            best = turn
+        }
+    }
+    best
+}
+
+fn stock_code(source: String) -> List[u8] {
+    let b = compiled_packed_body(source)
+    let Ok((take p, _, take live)) = direct.native_selection(b) else {
+        fail("no selection")
+    }
+    code_of(result.unwrap(x86_64.encode_target(b, live, take p, 0, false)))
+}
+
+// A loop pays for each operation its source asks for once: an element's size belongs in the address
+// that names it, a constant only a failing way reads stays off the turn, and shifts of one word are
+// one shift.
+@test
+fn x86_loops_over_scaled_rows_and_swapped_halves_run_no_spare_operation() {
+    let walk =
+        #|fn walk(links: List[u64], n: u64) -> u64 noalloc {
+        #|    let mut at = 7u64
+        #|    for i in 0u64 .. n {
+        #|        let row = list.slice(links, at, at + 4)
+        #|        at = row[i & 3]
+        #|    }
+        #|    at
+        #|}
+        #|
+    let scatter =
+        #|fn scatter(mut bins: List[u32], n: u64) -> u32 noalloc {
+        #|    let mut x = 271u32
+        #|    for i in 0u64 .. n {
+        #|        let j: u64 = int.widen(x & 255)
+        #|        let y = int.wrapping_add(bins[j], int.truncate(i))
+        #|        bins[j] = y
+        #|        x = (y >> 9) ^ int.truncate(i)
+        #|    }
+        #|    x
+        #|}
+        #|
+    let swap =
+        #|fn swap(mut c: List[u32], n: u64) {
+        #|    for i in 0u64 .. n {
+        #|        let x: Simd[u16, 16] = simd.cast((list.lanes(c, (i & 31) * 8) : Simd[u32, 8]))
+        #|        let y: Simd[u16, 16] = simd.cast((list.lanes(c, 256 + (i * 5 & 31) * 8) : Simd[u32, 8]))
+        #|        let a = simd.saturating_sub(simd.wrapping_add(x, y) ^ (y >> 3), simd.wrapping_mul(x, y))
+        #|        let b = simd.saturating_add(simd.wrapping_sub(a, x) & y, a >> 5)
+        #|        let turned = simd.shuffle(b, b, [8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7])
+        #|        let least = simd.wrapping_sub(b, simd.saturating_sub(b, turned))
+        #|        list.set_lanes(mut c, (i & 31) * 8, (simd.cast(least ^ x) : Simd[u32, 8]))
+        #|    }
+        #|}
+        #|
+    // The slice's load, the scattered store, and the one exchange of halves.
+    let mut over = ""
+    for (
+        name,
+        source,
+        wanted,
+        limit,
+    ) in [
+        ("walk", walk, 0x8Bu64, 12u64),
+        ("scatter", scatter, 0x89u64, 10u64),
+        ("swap", swap, 0x346u64, 26u64),
+    ] {
+        let (steps, found) = shortest_turn(stock_code(source), wanted)
+        if steps > limit || wanted == 0x346 && found != 1 {
+            string.push(mut over, "\(name) \(steps) ")
+        }
+    }
+    assert(over == "", over)
+}
+
+// A word at a varying index of a local array has its whole address in the load.
+@test
+fn x86_words_of_a_local_array_load_without_a_frame_address() {
+    let scan =
+        #|fn scan(a: Bytes, start: u64) -> u64 noalloc {
+        #|    let zero: Simd[u8, 32] = simd.splat(0)
+        #|    let keep: Simd[u8, 32] = simd.splat(97)
+        #|    let mut masks: Inline[u64, 4] = [0; 4]
+        #|    let mut at = 0u64
+        #|    while at < 128 {
+        #|        let v: Simd[u8, 32] = list.lanes(a, start + at)
+        #|        masks[at >> 5] = simd.bitmask(simd.eq(v & keep, zero))
+        #|        at += 32
+        #|    }
+        #|    let mut h = 0u64
+        #|    for i in 0u64 .. 4 {
+        #|        for j in 0u64 .. 4 {
+        #|            h = int.wrapping_add(int.wrapping_mul(h, 31), (masks[i] >> (8 * j)) & 255)
+        #|        }
+        #|    }
+        #|    h
+        #|}
+        #|
+    let code = stock_code(scan)
+    let insns = decoded(code)
+    let mut loads = 0u64
+    for k in 1u64 .. list.len(insns) {
+        let (lea, load) = (insns[k - 1], insns[k])
+        if load.opcode != 0x8B {
+            continue
+        }
+        let m = code[load.at + 2]
+        let indexed = m >> 6 != 3 && m & 7 == 4
+        if indexed && code[load.at + 3] & 7 == 5 {
+            loads += 1
+        }
+        let frame = lea.opcode == 0x8D && code[lea.at + 2] & 0xC7 == 0x45
+        assert(!frame || !indexed || code[lea.at + 2] >> 3 & 7 != m >> 3 & 7, "\(load.at)")
+    }
+    assert(loads != 0)
+}
