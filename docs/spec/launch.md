@@ -6434,8 +6434,8 @@ certificate stays, and a rollback serves the name at once. A route of any group 
 or for a wildcard that covers it, takes its place, and so do the routes in use when the table
 is full.
 
-Ordinary connections keep their accepted route. The next ClientHello for a removed
-name is declined. For a supervised birth, the ingress also checks the current class
+Each HTTP request uses the table in force, on an open connection too, with direct or proxy
+TLS. A request for a removed name answers 421, and its next ClientHello is declined. For a supervised birth, the ingress also checks the current class
 and suffix when a TLS handshake completes. Installing a table that withdraws that
 binding closes its connections and discards queued replies, including a late reply
 from the host. A sibling still covered by the table keeps its independent connection.
