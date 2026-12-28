@@ -136,8 +136,8 @@ again when a PMU box is open.
 
 Cycles count when programs other than the row used at most 1 CPU, on average, while it ran. The
 load average does not serve here, because the row itself raises it. Each timed row runs in a systemd
-user scope of its own, `hirsel-perf-row-*`, and the CPU time of that scope is the row's. A workload
-that starts more scopes beside it, as `store-peers` does, has their time counted as other programs'.
+user slice of its own, `hirsel_perf_row_*`, and the CPU time of that slice is the row's. A workload
+that starts more scopes has to pass `--slice-inherit`, or their time counts as other programs'.
 A row measured in the current sweep is up to date on the kit of its box. A row carried over from an
 earlier sweep is stale once most rows have another kit. A box resolves the kit link
 once, so a kit refresh during a row does not change the row's kit. Only profiling and measurement hold
