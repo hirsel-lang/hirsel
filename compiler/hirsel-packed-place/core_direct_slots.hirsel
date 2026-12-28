@@ -188,7 +188,8 @@ fn slot_uses(
         let r = view inst.operands.refs
         escapes(r, dest, mut u)
         match inst.opcode {
-            11 | 12 | 14 | 15 | 23 | 24 | 58 => {},
+            // A drop (31) reads only tags and owned pointers, which are written.
+            11 | 12 | 14 | 15 | 23 | 24 | 31 | 58 => {},
             13 => fills(raw, shapes, placements, lb, spots, r[0], AllBytes, mut u)?,
             17 => {
                 let c = view lb.calls[int.widen(r[0].id)]
@@ -225,9 +226,6 @@ fn slot_uses(
                 } else {
                     u.open[s.root] = true
                 }
-            },
-            31 => if !plain(raw, shapes, r[1].id) {
-                takes(mut u, spots, lb, whole, r[0])
             },
             54 | 55 => {
                 let kind = raw[r[0].end]
@@ -308,9 +306,17 @@ fn in_parts(filled: Map[Filled, bool], from: u64, to: u64) -> bool {
 
 const NESTED: u64 = 32
 
-// Whether a value of the field type at `ft`, `from` bytes into its root, may have bytes that
-// the writes leave; `full` has the rows known to have none. A word is written as one.
-fn field_leaves(
+fn widen(mut gap: Option[(u64, u64)], from: u64, to: u64) {
+    gap = match gap {
+        Some((a, b)) => Some((std.order.min(a, from), std.order.max(b, to))),
+        None => Some((from, to)),
+    }
+}
+
+// Widens `gap` over the bytes that the writes leave of a value of the field type at `ft`,
+// `from` bytes into its root; `seen` has the rows whose bytes are in it. A word is
+// written as one.
+fn field_gaps(
     raw: Bytes,
     shapes: Shapes,
     placements: Placements,
@@ -318,33 +324,41 @@ fn field_leaves(
     ft: u64,
     from: u64,
     depth: u64,
-    mut full: Map[(u64, u64), bool],
-) -> Result[bool, String] {
+    mut seen: Map[(u64, u64), bool],
+    mut gap: Option[(u64, u64)],
+) -> Result[(), String] {
     let (size, _) = field_layout(raw, shapes, placements, ft)?
     if size == 0 || !in_parts(filled, from, from + size) {
-        return Ok(false)
-    }
-    if raw[ft] == 11 {
-        return Ok(true)
+        return Ok(())
     }
     if raw[ft] == 7 {
         // Its first element stands for all that are written as one with it.
         let (each, _) = field_layout(raw, shapes, placements, ft + 1)?
+        let mut first: Option[(u64, u64)] = None
+        let mut rows: Map[(u64, u64), bool] = map.new()
+        field_gaps(raw, shapes, placements, filled, ft + 1, from, depth, mut rows, mut first)?
+        let mut apart = first != None
         for (w, _) in filled {
-            if w.from >= from + each && w.from < from + size {
-                return Ok(true)
-            }
+            apart = apart || w.from >= from + each && w.from < from + size
         }
-        return field_leaves(raw, shapes, placements, filled, ft + 1, from, depth, mut full)
+        if apart {
+            widen(mut gap, from, from + size)
+        }
+        return Ok(())
+    }
+    if raw[ft] == 11 {
+        widen(mut gap, from, from + size)
+        return Ok(())
     }
     if raw[ft] != 1 {
-        return Ok(false)
+        return Ok(())
     }
     let mut at = ft + 1
-    row_leaves(raw, shapes, placements, filled, leb(raw, mut at), from, depth, mut full)
+    let t = leb(raw, mut at)
+    row_gaps(raw, shapes, placements, filled, t, from, depth, mut seen, mut gap)
 }
 
-fn row_leaves(
+fn row_gaps(
     raw: Bytes,
     shapes: Shapes,
     placements: Placements,
@@ -352,55 +366,71 @@ fn row_leaves(
     t: u64,
     from: u64,
     depth: u64,
-    mut full: Map[(u64, u64), bool],
-) -> Result[bool, String] {
+    mut seen: Map[(u64, u64), bool],
+    mut gap: Option[(u64, u64)],
+) -> Result[(), String] {
     let row = view shapes[t]
     if let Pointer(_) = kind_of(raw, shapes, int.narrow(t)) {
-        return Ok(false)
+        return Ok(())
     }
     let Some(p) = view placements[t] else {
         return Error("place of unplaced t\(t)")
     }
-    if p.size == 0 || !in_parts(filled, from, from + p.size) {
-        return Ok(false)
+    if p.size == 0 || !in_parts(filled, from, from + p.size) || map.contains(seen, (t, from)) {
+        return Ok(())
     }
+    map.insert(mut seen, (t, from), true)
     if repr(raw, row) != 0 || depth == NESTED {
-        return Ok(true)
-    }
-    if map.contains(full, (t, from)) {
-        return Ok(false)
+        widen(mut gap, from, from + p.size)
+        return Ok(())
     }
     for case in 0u64 .. list.len(p.cases) {
-        let mut covered = 0u64
+        let mut held: List[(u64, u64)] = list.with_capacity(list.len(p.cases[case]) + 1)
         if let Some(tag) = p.tag {
-            covered = match tag.niche {
-                Some(n) if n.dataful == case => 0u64,
-                Some(_) | None => tag.width,
+            let marked = match tag.niche {
+                Some(n) => n.dataful != case,
+                None => true,
+            }
+            if marked {
+                list.push(mut held, (tag.offset, tag.offset + tag.width))
             }
         }
         let first = row.cases[case].start
         for i in 0u64 .. list.len(p.cases[case]) {
             let ft = row.field_ranges[first + i].start
-            covered += field_layout(raw, shapes, placements, ft)?.0
-            if field_leaves(
+            let at = p.cases[case][i]
+            let (size, _) = field_layout(raw, shapes, placements, ft)?
+            list.push(mut held, (at, at + size))
+            field_gaps(
                 raw,
                 shapes,
                 placements,
                 filled,
                 ft,
-                from + p.cases[case][i],
+                from + at,
                 depth + 1,
-                mut full,
-            )? {
-                return Ok(true)
-            }
+                mut seen,
+                mut gap,
+            )?
         }
-        if covered != p.size {
-            return Ok(true)
+        list.sort(
+            mut held,
+            fn(x: (u64, u64), y: (u64, u64)) -> Order {
+                order.compare(x.0, y.0)
+            },
+        )
+        let mut end = 0u64
+        for (a, b) in held {
+            if a > end {
+                widen(mut gap, from + end, from + a)
+            }
+            end = std.order.max(end, b)
+        }
+        if end < p.size {
+            widen(mut gap, from + end, from + p.size)
         }
     }
-    map.insert(mut full, (t, from), true)
-    Ok(false)
+    Ok(())
 }
 
 // What this body clears of each slot when it comes live, and of its result when it starts.
@@ -433,35 +463,22 @@ fn slot_clears(
             list.push(mut out, (0u64, size))
             continue
         }
-        let mut from = 0u64
-        let mut to = 0u64
-        let mut full: Map[(u64, u64), bool] = map.new()
+        let mut gap: Option[(u64, u64)] = None
+        let mut seen: Map[(u64, u64), bool] = map.new()
         for (r, _) in u.taken[k] {
             if raw[r.at] == 0 {
                 continue
             }
             let mut at = r.at + 1
-            if !row_leaves(
-                raw,
-                shapes,
-                placements,
-                u.filled[k],
-                leb(raw, mut at),
-                r.from,
-                0,
-                mut full,
-            )? {
-                continue
-            }
-            let (size, _) = place_layout(raw, shapes, placements, r.at)?
-            if to == 0 || r.from < from {
-                from = r.from
-            }
-            if r.from + size > to {
-                to = r.from + size
-            }
+            let t = leb(raw, mut at)
+            row_gaps(raw, shapes, placements, u.filled[k], t, r.from, 0, mut seen, mut gap)?
         }
-        list.push(mut out, (from, to))
+        let Some((from, to)) = gap else {
+            list.push(mut out, (0u64, 0u64))
+            continue
+        }
+        let (size, _) = place_layout(raw, shapes, placements, whole[k])?
+        list.push(mut out, (from / 8 * 8, std.order.min((to + 7) / 8 * 8, size)))
     }
     Ok(take out)
 }
