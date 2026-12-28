@@ -3371,7 +3371,8 @@ place-history FLEETKEY NAMESPACE BIRTH DAYS REQUEST
 
 An administrator sets one registered Place's history on the controller's local socket.
 `FLEETKEY` is the 64-digit hex Fleet assignment key, `NAMESPACE` the decimal namespace
-generation, `DAYS` a positive decimal `u32` and `REQUEST` a decimal `u64` (zero is valid).
+generation, `DAYS` a decimal `u32` and `REQUEST` a decimal `u64` (zero is valid for both).
+`DAYS` 0 removes the policy: new changes no longer keep their history.
 Use a fresh request for each change to a birth. The controller refuses an unknown
 birth, and a scope that is neither a group nor a registered Place, with
 `PolicyInvalidScope`.
