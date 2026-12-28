@@ -127,9 +127,52 @@ fn defined(defs: Map[Hash, Def], name: String, id: Hash) -> Result[Def, String] 
     }
 }
 
+fn template_instance(
+    instances: Map[u32, (String, Hash)],
+    f: u64,
+) -> Result[(String, Hash), String] {
+    match map.get(instances, int.narrow(f)) {
+        Some(found) => Ok(clone(found)),
+        None => Error("missing template instance \(f)"),
+    }
+}
+
 // The member identity each call of `g` reaches, in call order; None for a row import.
 fn callees(
     a: Admitted,
+    g: hcompiler.ir.Body,
+    drops: List[(String, Hash)],
+) -> Result[List[Option[(String, Hash)]], String] {
+    let mut out: List[Option[(String, Hash)]] = list.new()
+    let n = list.len(a.module.functions)
+    for c in g.calls {
+        match c.callee {
+            hcompiler.ir.Direct(id) => {
+                let i: u64 = int.widen(id)
+                if i < n {
+                    list.push(mut out, Some(instance(a.module, i)?))
+                } else {
+                    if i - n >= list.len(drops) {
+                        return Error("missing generated cleanup")
+                    }
+                    list.push(mut out, Some(clone(drops[i - n])))
+                }
+            },
+            hcompiler.ir.Import(..)
+                | hcompiler.ir.Indirect(_)
+                | hcompiler.ir.Runtime(_) => list.push(mut out, None),
+            hcompiler.ir.TaskEntry(..)
+                | hcompiler.ir.Closure(
+                    ..,
+                ) => return Error("a call that is neither direct nor a row import"),
+        }
+    }
+    Ok(out)
+}
+
+fn callees_with(
+    fn_count: u64,
+    instances: Map[u32, (String, Hash)],
     g: hcompiler.ir.Body,
     drops: List[(String, Hash)],
 ) -> Result[List[Option[(String, Hash)]], String] {
@@ -138,14 +181,13 @@ fn callees(
         match c.callee {
             hcompiler.ir.Direct(id) => {
                 let i: u64 = int.widen(id)
-                let n = list.len(a.module.functions)
-                if i < n {
-                    list.push(mut out, Some(instance(a.module, i)?))
+                if i < fn_count {
+                    list.push(mut out, Some(template_instance(instances, i)?))
                 } else {
-                    if i - n >= list.len(drops) {
+                    if i - fn_count >= list.len(drops) {
                         return Error("missing generated cleanup")
                     }
-                    list.push(mut out, Some(clone(drops[i - n])))
+                    list.push(mut out, Some(clone(drops[i - fn_count])))
                 }
             },
             hcompiler.ir.Import(..)
@@ -223,7 +265,8 @@ fn generated_code(
             if int.widen(f) >= n {
                 return Error("missing generated cleanup")
             }
-            add_part(mut state, wide(instance(a.module, int.widen(f))?.1))
+            let (_, id) = instance(a.module, int.widen(f))?
+            add_part(mut state, wide(id))
             g.calls[i].callee = hcompiler.ir.Direct(int.narrow(i))
         }
     }
@@ -231,7 +274,65 @@ fn generated_code(
         match g.addresses[i].base {
             hcompiler.ir.FunctionBase(f) => {
                 if int.widen(f) < n {
-                    add_part(mut state, wide(instance(a.module, int.widen(f))?.1))
+                    let (_, id) = instance(a.module, int.widen(f))?
+                    add_part(mut state, wide(id))
+                } else {
+                    add_part(mut state, [])
+                    list.push(mut callbacks, f)
+                }
+                g.addresses[i].base = hcompiler.ir.FunctionBase(int.narrow(i))
+            },
+            hcompiler.ir.DataBase(k) => {
+                if int.widen::[u32, u64](0xffffffffu32 - k) < count {
+                    add_part(mut state, [])
+                    list.push(mut callbacks, k)
+                    g.addresses[i].base = hcompiler.ir.DataBase(int.narrow(i))
+                } else {
+                    // A constant is numbered within its own function.
+                    add_part(mut state, wide(owner))
+                }
+            },
+            hcompiler.ir.SlotBase(..)
+                | hcompiler.ir.ValueBase(..)
+                | hcompiler.ir.BaseAddress(..)
+                | hcompiler.ir.StackBase
+                | hcompiler.ir.ContextBase => {},
+        }
+    }
+    add_part(mut state, string.as_bytes(hcompiler.graph.print(g)))
+    Ok(GeneratedCode(text: std.sha256.finish(state), callbacks: take callbacks))
+}
+
+fn generated_code_with(
+    fn_count: u64,
+    instances: Map[u32, (String, Hash)],
+    owner: Hash,
+    count: u64,
+    family: String,
+    payload: Bytes,
+    graph: hcompiler.ir.Body,
+) -> Result[GeneratedCode, String] {
+    let mut g = clone(graph)
+    let mut callbacks: List[u32] = []
+    let mut state = hirsel_mod.framed(b"hirsel.direct.generated.v1")
+    add_part(mut state, string.as_bytes(family))
+    add_part(mut state, payload)
+    for i in 0u64 .. list.len(g.calls) {
+        if let hcompiler.ir.Direct(f) = g.calls[i].callee {
+            if int.widen(f) >= fn_count {
+                return Error("missing generated cleanup")
+            }
+            let (_, id) = template_instance(instances, int.widen(f))?
+            add_part(mut state, wide(id))
+            g.calls[i].callee = hcompiler.ir.Direct(int.narrow(i))
+        }
+    }
+    for i in 0u64 .. list.len(g.addresses) {
+        match g.addresses[i].base {
+            hcompiler.ir.FunctionBase(f) => {
+                if int.widen(f) < fn_count {
+                    let (_, id) = template_instance(instances, int.widen(f))?
+                    add_part(mut state, wide(id))
                 } else {
                     add_part(mut state, [])
                     list.push(mut callbacks, f)
@@ -301,6 +402,39 @@ fn calls_unknown(g: hcompiler.ir.Body) -> bool {
     false
 }
 
+type BoundKind: key = DirectFn | PairCodeFn
+
+type BoundParam: key {
+    param: u32,
+    kind: BoundKind,
+    target_name: String,
+    target_id: Hash,
+}
+
+type Spec {
+    base_name: String,
+    base_id: Hash,
+    bindings: List[BoundParam],
+}
+
+type Template {
+    def: Def,
+    unit: core_direct.Unit,
+    fn_count: u64,
+    fn_instances: Map[u32, (String, Hash)],
+    constants: Map[u32, Datum],
+    descriptor_targets: Map[u32, (String, Hash)],
+    callable_params: Map[u32, BoundKind],
+    launches: bool,
+    host: bool,
+}
+
+type KnownFn {
+    name: String,
+    id: Hash,
+    from_param: bool,
+}
+
 // The walk from the roots over every function they reach.
 type Walk {
     work: List[(String, Hash)],
@@ -310,6 +444,8 @@ type Walk {
     remaining: List[u64],
     inline_reads: Map[Hash, List[u64]],
     leaves: Leaves,
+    templates: Map[Hash, Option[Template]],
+    specs: Map[Hash, Spec],
     store: Option[Map[Hash, StoreCalls]],
     launches: bool,
     kept: Option[Kept],
@@ -402,6 +538,21 @@ fn walk_from(
                     map.insert(mut inline_reads, id, take reads)
                 }
             }
+            let mut spec_seen: Map[Hash, bool] = map.new()
+            let mut spec_pinned: Map[u64, bool] = map.new()
+            for (id, def) in index.defs {
+                if def.flags != 0 {
+                    continue
+                }
+                if let Some(origin) = map.get(index.origins, id) && origin.fn_base {
+                    spec_pin_bodies(index, id, mut spec_seen, mut spec_pinned)
+                }
+            }
+            for (b, _) in spec_pinned {
+                if b < list.len(remaining) {
+                    remaining[b] += 1
+                }
+            }
         }
     }
     let mut seen: Map[Hash, bool] = map.new()
@@ -426,7 +577,9 @@ fn walk_from(
         out: take out,
         remaining: take remaining,
         inline_reads: take inline_reads,
-        leaves: Leaves(known: map.new(), nested: map.new()),
+        leaves: Leaves(known: map.new(), nested: map.new(), closure_kinds: map.new()),
+        templates: map.new(),
+        specs: map.new(),
         store: take store,
         launches: false,
         kept: take results,
@@ -458,6 +611,44 @@ fn inline_bodies(index: Index, id: Hash, depth: Absorb, mut reads: List[u64]) {
                 },
                 mut reads,
             )
+        }
+    }
+}
+
+fn pin_inline_bodies(index: Index, id: Hash, depth: Absorb, mut pinned: Map[u64, bool]) {
+    let mut reads: List[u64] = []
+    inline_bodies(index, id, depth, mut reads)
+    for b in reads {
+        map.insert(mut pinned, b, true)
+    }
+}
+
+fn spec_pin_bodies(index: Index, id: Hash, mut seen: Map[Hash, bool], mut pinned: Map[u64, bool]) {
+    if map.contains(seen, id) {
+        return
+    }
+    map.insert(mut seen, id, true)
+    let Some(origin) = map.get(index.origins, id) else {
+        return
+    }
+    for callee in origin.calls {
+        let Some(d) = map.get(index.defs, callee) else {
+            continue
+        }
+        if d.flags != 0 {
+            continue
+        }
+        let Some(co) = map.get(index.origins, callee) else {
+            continue
+        }
+        if d.inline != NoInline || is_closure_name(co.name) {
+            map.insert(mut pinned, d.body, true)
+            pin_inline_bodies(index, callee, Nested, mut pinned)
+        }
+        if co.callable_param {
+            map.insert(mut pinned, d.body, true)
+            pin_inline_bodies(index, callee, Nested, mut pinned)
+            spec_pin_bodies(index, callee, mut seen, mut pinned)
         }
     }
 }
@@ -503,6 +694,131 @@ fn walk_on(
         left -= 1
         map.insert(mut walk.seen, id, true)
         let waiting = list.len(walk.work)
+        if let Some(found_spec) = map.get(walk.specs, id) {
+            let spec = clone(found_spec)
+            let Some(Some(found_tmpl)) = map.get(walk.templates, spec.base_id) else {
+                return Error("missing specialization template for \(spec.base_name)")
+            }
+            let tmpl = clone(found_tmpl)
+            let (
+                core_direct.Unit(graph: g, drops: generated, recipes: _, programs),
+                take prepared,
+                take forwarded,
+            ) = projected_spec(
+                tmpl,
+                name,
+                spec,
+                raw,
+                index,
+                refused,
+                target,
+                mut walk.leaves,
+                mut walk.templates,
+                mut walk.specs,
+            )?
+            let mut drops: List[(String, Hash)] = []
+            for (_, graph) in generated {
+                let code = generated_code_with(
+                    tmpl.fn_count,
+                    tmpl.fn_instances,
+                    spec.base_id,
+                    0,
+                    "drop",
+                    [],
+                    graph,
+                )?
+                let mut state = hirsel_mod.framed(b"hirsel.direct.cleanup.v2")
+                add_part(mut state, wide(code.text))
+                let key = std.sha256.finish(state)
+                let symbol = generated_name("drop", key)
+                list.push(mut drops, (clone(symbol), key))
+                if option.is_some(map.get(walk.seen, key)) {
+                    continue
+                }
+                map.insert(mut walk.seen, key, true)
+                list.push(
+                    mut walk.out,
+                    encoded_from_template(
+                        mut pages,
+                        target,
+                        [],
+                        tmpl.fn_count,
+                        tmpl.fn_instances,
+                        tmpl.constants,
+                        symbol,
+                        key,
+                        tmpl.def,
+                        passed(symbol, clone(graph))?,
+                        [],
+                        [],
+                        [],
+                        false,
+                        None,
+                    )?,
+                )
+            }
+            for target in forwarded {
+                list.push(mut drops, clone(target))
+            }
+            let mut next = callees_with(tmpl.fn_count, tmpl.fn_instances, g, drops)?
+            for addr in g.addresses {
+                match addr.base {
+                    hcompiler.ir.FunctionBase(f) if int.widen(f) < tmpl.fn_count => {
+                        list.push(
+                            mut walk.work,
+                            template_instance(tmpl.fn_instances, int.widen(f))?,
+                        )
+                    },
+                    hcompiler.ir.DataBase(k) => {
+                        if let Some(desc_target) = map.get(tmpl.descriptor_targets, k) {
+                            list.push(mut walk.work, clone(desc_target))
+                        }
+                    },
+                    hcompiler.ir.SlotBase(..)
+                        | hcompiler.ir.ValueBase(..)
+                        | hcompiler.ir.BaseAddress(..)
+                        | hcompiler.ir.FunctionBase(..)
+                        | hcompiler.ir.StackBase
+                        | hcompiler.ir.ContextBase => {},
+                }
+            }
+            while let Some(c) = list.pop(mut next) {
+                if let Some(take callee) = c {
+                    list.push(mut walk.work, take callee)
+                }
+            }
+            walk.launches = walk.launches || tmpl.launches
+            if let Some(mut calls) = walk.store {
+                let mut row = StoreCalls(
+                    own: string.starts_with(name, STORE_CODE),
+                    host: tmpl.host || calls_unknown(g),
+                    callees: [],
+                )
+                for i in waiting .. list.len(walk.work) {
+                    list.push(mut row.callees, walk.work[i].1)
+                }
+                map.insert(mut calls, id, take row)
+            }
+            let row = encoded_from_template(
+                mut pages,
+                target,
+                programs,
+                tmpl.fn_count,
+                tmpl.fn_instances,
+                tmpl.constants,
+                name,
+                id,
+                tmpl.def,
+                g,
+                drops,
+                [],
+                [],
+                false,
+                take prepared,
+            )?
+            list.push(mut walk.out, take row)
+            continue
+        }
         let d = defined(index.defs, name, id)?
         let mut key: Option[Hash] = None
         let mut again: Option[Again] = None
@@ -535,7 +851,21 @@ fn walk_on(
             core_direct.Unit(graph: g, drops: generated, recipes: callbacks, programs),
             take prepared,
             take forwarded,
-        ) = projected_body(a, name, id, d, raw, index, refused, target, allow, mut walk.leaves)?
+            specialized,
+        ) = projected_body(
+            a,
+            name,
+            id,
+            d,
+            raw,
+            index,
+            refused,
+            target,
+            allow,
+            mut walk.leaves,
+            mut walk.templates,
+            mut walk.specs,
+        )?
         visited(mut walk, mut raw, id, d)
         let mut codes: List[GeneratedCode] = []
         for cb in callbacks {
@@ -704,7 +1034,12 @@ fn walk_on(
             take prepared,
         )?
         offer_reached(mut picks, pages, a, d, g, row)?
-        if let Some(mut kept) = walk.kept {
+        let fn_base = if let Some(origin) = map.get(index.origins, id) {
+            origin.fn_base
+        } else {
+            false
+        }
+        if let Some(mut kept) = walk.kept && !specialized && !fn_base && !has_function_base(g) {
             for (_, own) in list.slice(drops, 0, made) {
                 list.push(mut recipes, own)
             }
@@ -1038,6 +1373,72 @@ fn encoded(
             Message
         } else if int.widen(k) < list.len(lb.instructions) {
             constant_at(a, lb.instructions[int.widen(k)])?
+        } else if let Some(i) = program_index(k, list.len(programs)) {
+            Literal(1, clone(programs[i]), [])
+        } else {
+            Fixed(recipe_key(recipes, k)?)
+        }
+        list.push(mut data, (k, take item))
+    }
+    Ok(Reached(
+        name: clone(name),
+        identity: id,
+        def: clone(d),
+        code: retain_code(mut pages, code, Some(take targets))?,
+        data: take data,
+        descriptor: clone(descriptor),
+    ))
+}
+
+fn encoded_from_template(
+    mut pages: List[Page],
+    target: Target,
+    programs: List[Bytes],
+    fn_count: u64,
+    instances: Map[u32, (String, Hash)],
+    constants: Map[u32, Datum],
+    name: String,
+    id: Hash,
+    d: Def,
+    g: hcompiler.ir.Body,
+    drops: List[(String, Hash)],
+    recipes: List[Hash],
+    descriptor: Bytes,
+    callback: bool,
+    take prepared: Option[PackedBody],
+) -> Result[Reached, String] {
+    let code = match take prepared {
+        Some(take code) => take code,
+        None => packed_body(target, name, g, 0, callback)?,
+    }
+    let mut targets: List[Hash] = []
+    for i in 0u64 .. list.len(code.refs) {
+        let r = view code.refs[i]
+        let hcompiler.member.Function(f) = r.target else {
+            continue
+        }
+        let j: u64 = int.widen(f)
+        let key = if j < fn_count {
+            let (_, tid) = template_instance(instances, j)?
+            tid
+        } else if address_ref(r.kind) {
+            recipe_key(recipes, f)?
+        } else if j - fn_count < list.len(drops) {
+            drops[j - fn_count].1
+        } else {
+            return Error("missing generated cleanup")
+        }
+        list.push(mut targets, key)
+    }
+    let mut data: List[(u32, Datum)] = []
+    for addr in g.addresses {
+        let hcompiler.ir.DataBase(k) = addr.base else {
+            continue
+        }
+        let item = if !callback && !list.is_empty(descriptor) {
+            Message
+        } else if let Some(found) = map.get(constants, k) {
+            clone(found)
         } else if let Some(i) = program_index(k, list.len(programs)) {
             Literal(1, clone(programs[i]), [])
         } else {
@@ -1712,6 +2113,7 @@ type Leaves {
     known: Map[Hash, Option[Leaf]],
     // Wrappers that have absorbed other wrappers.
     nested: Map[Hash, Option[Leaf]],
+    closure_kinds: Map[Hash, InlineKind],
 }
 
 // The graph of `leaf` with its Show programs numbered among `programs`, which gains those it lacks.
@@ -1761,6 +2163,9 @@ fn wrapper_leaf(
     programs: List[Bytes],
     extra: List[(String, Hash)],
 ) -> Option[Leaf] {
+    if has_function_base(g) {
+        return None
+    }
     let first = list.len(a.module.functions)
     if hcompiler.lower.recipe_leaf(g, first, list.len(drops)) {
         return Some(Leaf(
@@ -1832,6 +2237,1090 @@ fn remember_wrapper(
     map.insert(mut leaves.nested, id, take leaf)
 }
 
+fn has_function_base(g: hcompiler.ir.Body) -> bool {
+    for addr in g.addresses {
+        if let hcompiler.ir.FunctionBase(_) = addr.base {
+            return true
+        }
+    }
+    false
+}
+
+fn is_closure_name(name: String) -> bool {
+    string.contains(name, "%24")
+        && (string.contains(name, "%24closure") || string.contains(name, "%24callable"))
+}
+
+fn closure_inline_kind(name: String, d: Def, a: Admitted) -> InlineKind {
+    if d.inline != NoInline {
+        return d.inline
+    }
+    if d.flags != 0
+        || !is_closure_name(name)
+        || string.starts_with(name, "core@1/places/")
+        || string.starts_with(name, RUNNER) {
+        return NoInline
+    }
+    let f = view a.module.functions[d.function]
+    let Some(lb) = view f.body else {
+        return NoInline
+    }
+    let sig = view a.module.tables.signatures[int.widen(f.signature)]
+    if !hcompiler.lower.recipe_leaf_size(list.len(lb.instructions), list.len(lb.blocks))
+        || grant_parameter(a.raw, sig) {
+        return NoInline
+    }
+    if list.is_empty(lb.calls) {
+        return LeafBody
+    }
+    if a.raw[lb.calls[0].row.start] == 0 && list.len(lb.calls) <= FORWARD_CALLS {
+        return Wrapper
+    }
+    NoInline
+}
+
+fn is_fn_ptr_pointee(raw: Bytes, m: admission.publication.Module, pt: u64) -> bool {
+    pt < list.len(m.tables.pointees) && raw[m.tables.pointees[pt].wire.start] == 5
+}
+
+fn is_fn_ptr_param(raw: Bytes, m: admission.publication.Module, at: u64) -> bool {
+    if raw[at] != 1 {
+        return false
+    }
+    let mut cursor = at + 1
+    let pt = core_direct.leb(raw, mut cursor)
+    is_fn_ptr_pointee(raw, m, pt)
+}
+
+fn shape_repr(raw: Bytes, row: admission.publication.ShapeRow) -> u8 {
+    let mut at = row.wire.start
+    let name = core_direct.leb(raw, mut at)
+    raw[at + name]
+}
+
+fn is_closure_param(raw: Bytes, m: admission.publication.Module, at: u64) -> bool {
+    if raw[at] != 1 {
+        return false
+    }
+    let mut cursor = at + 1
+    let mut id = core_direct.leb(raw, mut cursor)
+    for _ in 0u64 .. list.len(m.tables.shapes) {
+        if id >= list.len(m.tables.shapes) {
+            return false
+        }
+        let row = view m.tables.shapes[id]
+        let r = shape_repr(raw, row)
+        if (r != 0 && r != 4) || row.is_variant || list.len(row.field_ranges) != 1 {
+            return false
+        }
+        let mut fat = row.field_ranges[0].start
+        if raw[fat] == 11 || raw[fat] == 30 {
+            fat += 1
+        }
+        let tag = raw[fat]
+        if tag == 10 || source.recipe_operations.owning_closure(tag) {
+            return true
+        }
+        if tag != 1 {
+            return false
+        }
+        fat += 1
+        id = core_direct.leb(raw, mut fat)
+    }
+    false
+}
+
+fn is_word_lane(b: hcompiler.ir.Body, a: hcompiler.ir.AddressId, offset: u32) -> bool {
+    let row = b.addresses[int.widen(a.id)]
+    if row.steps.len != 1 {
+        return false
+    }
+    match b.steps[int.widen(row.steps.start)] {
+        hcompiler.ir.Lane(offset: off, width: 8, signed: false) => off == offset,
+        hcompiler.ir.Field(..)
+            | hcompiler.ir.Index(..)
+            | hcompiler.ir.Element(..)
+            | hcompiler.ir.Byte(..)
+            | hcompiler.ir.Lane(..)
+            | hcompiler.ir.Deref => false,
+    }
+}
+
+fn keep_arg_count(raw: Bytes, sig: admission.publication.SignatureRow, entry_params: u64) -> u64 {
+    let mut returns = 0u64
+    let mut vec_returns = 0u64
+    if let admission.publication.Returns(values: vs, ..) = view sig.outcome {
+        returns = list.len(vs)
+        for ret in vs {
+            if let admission.publication.ReturnValue(at) = ret && raw[at] == 2 {
+                vec_returns += 1
+            }
+        }
+    }
+    let total = entry_params + vec_returns
+    if total <= hcompiler.machine.ARGS && returns <= 2 {
+        total
+    } else if total < hcompiler.machine.ARGS {
+        total
+    } else {
+        hcompiler.machine.ARGS - 1
+    }
+}
+
+fn candidate_callable_params(
+    raw: Bytes,
+    m: admission.publication.Module,
+    f: admission.publication.Function,
+    entry_params: u64,
+) -> Map[u32, BoundKind] {
+    let sig = view m.tables.signatures[int.widen(f.signature)]
+    let skip: u64 = if option.is_some(admission.publication.sig_dest(sig)) {
+        1
+    } else {
+        0
+    }
+    let keep = keep_arg_count(raw, sig, entry_params)
+    let mut out: Map[u32, BoundKind] = map.new()
+    for k in 0u64 .. list.len(sig.params) {
+        let pidx = skip + k
+        if pidx >= keep {
+            break
+        }
+        match sig.params[k] {
+            admission.publication.ParamValue(at) if is_fn_ptr_param(raw, m, at) => {
+                map.insert(mut out, int.narrow(pidx), DirectFn)
+            },
+            admission.publication.ParamPointer(
+                pt,
+                admission.publication.PointerView,
+            ) if is_fn_ptr_pointee(raw, m, int.widen(pt)) => {
+                map.insert(mut out, int.narrow(pidx), DirectFn)
+            },
+            admission.publication.ParamPlace(
+                at,
+                admission.publication.PlaceView,
+            ) if is_closure_param(raw, m, at) => {
+                map.insert(mut out, int.narrow(pidx), PairCodeFn)
+            },
+            admission.publication.ParamValue(..)
+                | admission.publication.ParamPlace(..)
+                | admission.publication.ParamOwn(..)
+                | admission.publication.ParamPointer(..) => {},
+        }
+    }
+    take out
+}
+
+fn useful_callable_params(
+    b: hcompiler.ir.Body,
+    candidates: Map[u32, BoundKind],
+) -> Map[u32, BoundKind] {
+    if list.is_empty(b.blocks) || map.is_empty(candidates) {
+        return map.new()
+    }
+    let mut direct_val: Map[u32, u32] = map.new()
+    let mut pair_val: Map[u32, u32] = map.new()
+    for (pidx, kind) in candidates {
+        let idx: u64 = int.widen(pidx)
+        if idx >= int.widen(b.blocks[0].params.len) {
+            continue
+        }
+        let v = hcompiler.ir.param(b, 0, idx)
+        match kind {
+            DirectFn => map.insert(mut direct_val, v.id, pidx),
+            PairCodeFn => map.insert(mut pair_val, v.id, pidx),
+        }
+    }
+    let mut pair_loc: Map[u32, u32] = map.new()
+    if !map.is_empty(pair_val) {
+        for inst in b.insts {
+            if let hcompiler.ir.Locate(result: r, address: a) = inst {
+                let row = b.addresses[int.widen(a.id)]
+                if row.steps.len == 0 {
+                    if let hcompiler.ir.ValueBase(v) = row.base {
+                        if let Some(pidx) = map.get(pair_val, v.id) {
+                            map.insert(mut pair_loc, r.id, pidx)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut pair_code: Map[u32, u32] = map.new()
+    if !map.is_empty(pair_val) {
+        for inst in b.insts {
+            if let hcompiler.ir.Read(result: r, address: a) = inst && is_word_lane(b, a, 0) {
+                if let hcompiler.ir.ValueBase(v) = b.addresses[int.widen(a.id)].base {
+                    if let Some(pidx) = map.get(pair_loc, v.id) {
+                        map.insert(mut pair_code, r.id, pidx)
+                    } else if let Some(pidx) = map.get(pair_val, v.id) {
+                        map.insert(mut pair_code, r.id, pidx)
+                    }
+                }
+            }
+        }
+    }
+    let mut out: Map[u32, BoundKind] = map.new()
+    for call in b.calls {
+        match call.callee {
+            hcompiler.ir.Indirect(v) => {
+                if let Some(pidx) = map.get(direct_val, v.id) {
+                    map.insert(mut out, pidx, DirectFn)
+                } else if let Some(pidx) = map.get(pair_code, v.id) {
+                    map.insert(mut out, pidx, PairCodeFn)
+                }
+            },
+            hcompiler.ir.Direct(_) => {
+                for i in int.widen(call.args.start) .. hcompiler.ir.end(call.args) {
+                    match b.args[i] {
+                        hcompiler.ir.ByValue(v) => {
+                            if let Some(pidx) = map.get(direct_val, v.id) {
+                                map.insert(mut out, pidx, DirectFn)
+                            }
+                        },
+                        hcompiler.ir.ByAddress(a) => {
+                            let row = b.addresses[int.widen(a.id)]
+                            if row.steps.len == 0 {
+                                if let hcompiler.ir.ValueBase(v) = row.base {
+                                    if let Some(pidx) = map.get(pair_val, v.id) {
+                                        map.insert(mut out, pidx, PairCodeFn)
+                                    }
+                                }
+                            }
+                        },
+                    }
+                }
+            },
+            hcompiler.ir.TaskEntry(..)
+                | hcompiler.ir.Closure(..)
+                | hcompiler.ir.Runtime(..)
+                | hcompiler.ir.Import(..) => {},
+        }
+    }
+    take out
+}
+
+fn specializable_def(name: String, d: Def) -> bool {
+    d.flags == 0
+        && !string.contains(name, "%24pack_")
+        && !string.contains(name, "%24class_install")
+        && !string.contains(name, "%24prepare")
+        && !string.contains(name, "%24drop")
+}
+
+fn collect_body_constants(
+    a: Admitted,
+    lb: admission.publication.LocalBody,
+    g: hcompiler.ir.Body,
+    mut constants: Map[u32, Datum],
+    mut descriptor_targets: Map[u32, (String, Hash)],
+) -> Result[(), String] {
+    for addr in g.addresses {
+        let hcompiler.ir.DataBase(k) = addr.base else {
+            continue
+        }
+        let idx: u64 = int.widen(k)
+        if idx >= list.len(lb.instructions) {
+            continue
+        }
+        if !map.contains(constants, k) {
+            let inst = view lb.instructions[idx]
+            map.insert(mut constants, k, constant_at(a, inst)?)
+            if inst.opcode == 3 {
+                map.insert(
+                    mut descriptor_targets,
+                    k,
+                    instance(a.module, int.widen(inst.operands.refs[1].id))?,
+                )
+            }
+        }
+    }
+    Ok(())
+}
+
+fn collect_body_instances(
+    a: Admitted,
+    g: hcompiler.ir.Body,
+    mut fn_instances: Map[u32, (String, Hash)],
+) -> Result[(), String] {
+    let n = list.len(a.module.functions)
+    for call in g.calls {
+        if let hcompiler.ir.Direct(f) = call.callee && int.widen(f) < n {
+            if !map.contains(fn_instances, f) {
+                map.insert(mut fn_instances, f, instance(a.module, int.widen(f))?)
+            }
+        }
+    }
+    for addr in g.addresses {
+        if let hcompiler.ir.FunctionBase(f) = addr.base && int.widen(f) < n {
+            if !map.contains(fn_instances, f) {
+                map.insert(mut fn_instances, f, instance(a.module, int.widen(f))?)
+            }
+        }
+    }
+    Ok(())
+}
+
+const SPEC_MAX_CORE_INSTS: u64 = 1024
+
+const SPEC_MAX_CORE_BLOCKS: u64 = 256
+
+const SPEC_MAX_IR_INSTS: u64 = 2048
+
+const SPEC_MAX_IR_BLOCKS: u64 = 512
+
+fn build_template_from_unit(
+    a: Admitted,
+    d: Def,
+    name: String,
+    unit: core_direct.Unit,
+) -> Result[Option[Template], String] {
+    if d.flags != 0 {
+        return Ok(None)
+    }
+    let f = view a.module.functions[d.function]
+    let Some(lb) = view f.body else {
+        return Ok(None)
+    }
+    if list.len(lb.instructions) > SPEC_MAX_CORE_INSTS
+        || list.len(lb.blocks) > SPEC_MAX_CORE_BLOCKS {
+        return Ok(None)
+    }
+    if !list.is_empty(unit.recipes)
+        || unit.graph.packed.len != 0
+        || list.len(unit.graph.insts) > SPEC_MAX_IR_INSTS
+        || list.len(unit.graph.blocks) > SPEC_MAX_IR_BLOCKS {
+        return Ok(None)
+    }
+    let candidates = candidate_callable_params(
+        a.raw,
+        a.module,
+        f,
+        list.len(lb.blocks[0].params.refs),
+    )
+    if map.is_empty(candidates) || !specializable_def(name, d) {
+        return Ok(None)
+    }
+    let useful = useful_callable_params(unit.graph, candidates)
+    if map.is_empty(useful) {
+        return Ok(None)
+    }
+    let mut fn_instances: Map[u32, (String, Hash)] = map.new()
+    collect_body_instances(a, unit.graph, mut fn_instances)?
+    let mut constants: Map[u32, Datum] = map.new()
+    let mut descriptor_targets: Map[u32, (String, Hash)] = map.new()
+    collect_body_constants(a, lb, unit.graph, mut constants, mut descriptor_targets)?
+    for (_, dg) in unit.drops {
+        collect_body_instances(a, dg, mut fn_instances)?
+        collect_body_constants(a, lb, dg, mut constants, mut descriptor_targets)?
+    }
+    Ok(Some(Template(
+        def: clone(d),
+        unit: clone(unit),
+        fn_count: list.len(a.module.functions),
+        fn_instances: take fn_instances,
+        constants: take constants,
+        descriptor_targets: take descriptor_targets,
+        callable_params: take useful,
+        launches: reads_launch(a.raw, lb),
+        host: calls_host(a.raw, lb),
+    )))
+}
+
+fn get_template(
+    id: Hash,
+    name: String,
+    d: Def,
+    raw: Bodies,
+    index: Index,
+    mut templates: Map[Hash, Option[Template]],
+) -> Result[Option[Template], String] {
+    if let Some(found) = map.get(templates, id) {
+        return Ok(clone(found))
+    }
+    if !specializable_def(name, d) {
+        map.insert(mut templates, id, None)
+        return Ok(None)
+    }
+    let a = load(raw, [], index, d.body)?
+    let f = view a.module.functions[d.function]
+    let Some(lb) = view f.body else {
+        map.insert(mut templates, id, None)
+        return Ok(None)
+    }
+    if list.len(lb.instructions) > SPEC_MAX_CORE_INSTS
+        || list.len(lb.blocks) > SPEC_MAX_CORE_BLOCKS {
+        map.insert(mut templates, id, None)
+        return Ok(None)
+    }
+    let candidates = candidate_callable_params(
+        a.raw,
+        a.module,
+        f,
+        list.len(lb.blocks[0].params.refs),
+    )
+    if map.is_empty(candidates) {
+        map.insert(mut templates, id, None)
+        return Ok(None)
+    }
+    let sites = caller_sites(a, raw, index.defs, d)?
+    let unit = core_direct.unit_with_sites(a.raw, a.module, a.placements, d.function, sites)?
+    let built = build_template_from_unit(a, d, name, unit)?
+    let saved = clone(built)
+    map.insert(mut templates, id, take built)
+    Ok(take saved)
+}
+
+fn spec_identity(base_id: Hash, bindings: List[BoundParam]) -> Hash {
+    let mut state = hirsel_mod.framed(b"hirsel.direct.specialized.v1")
+    add_part(mut state, wide(base_id))
+    for b in bindings {
+        let mut head: Bytes = []
+        list.put_word_le(mut head, b.param)
+        list.push(
+            mut head,
+            match b.kind {
+                DirectFn => 0u8,
+                PairCodeFn => 1u8,
+            },
+        )
+        add_part(mut state, head)
+        add_part(mut state, wide(b.target_id))
+    }
+    std.sha256.finish(state)
+}
+
+fn spec_name(base_name: String, spec_id: Hash) -> String {
+    let mut out: Bytes = []
+    list.append(mut out, string.as_bytes(base_name))
+    list.append(mut out, b"%24spec.")
+    for i in 0u64 .. 16 {
+        let (hi, lo) = std.hex.encode_byte(spec_id[i], false)
+        list.push(mut out, hi)
+        list.push(mut out, lo)
+    }
+    result.unwrap(string.from_utf8(take out))
+}
+
+fn taint_val(v: hcompiler.ir.ValueId, slot_loc: Map[u32, u32], mut tainted: Map[u32, bool]) {
+    if let Some(s) = map.get(slot_loc, v.id) {
+        map.insert(mut tainted, s, true)
+    }
+}
+
+fn analyze_pair_slots(
+    b: hcompiler.ir.Body,
+    val_fn: Map[u32, KnownFn],
+    fn_count: u64,
+    lookup: scoped fn(u64) -> Result[(String, Hash), String],
+    raw: Bodies,
+    index: Index,
+    refused: Map[Hash, Bytes],
+    mut templates: Map[Hash, Option[Template]],
+) -> Result[(Map[u32, KnownFn], Map[u32, u32]), String] {
+    let mut slot_loc: Map[u32, u32] = map.new()
+    for inst in b.insts {
+        if let hcompiler.ir.Locate(result: r, address: a) = inst {
+            let row = b.addresses[int.widen(a.id)]
+            if row.steps.len == 0 {
+                if let hcompiler.ir.SlotBase(s) = row.base {
+                    map.insert(mut slot_loc, r.id, s.id)
+                }
+            }
+        }
+    }
+    if map.is_empty(slot_loc) {
+        return Ok((map.new(), map.new()))
+    }
+    let mut slot_store: Map[u32, KnownFn] = map.new()
+    let mut tainted: Map[u32, bool] = map.new()
+    for inst in b.insts {
+        if let hcompiler.ir.Store(address: a, value: v) = inst {
+            let row = b.addresses[int.widen(a.id)]
+            match row.base {
+                hcompiler.ir.ValueBase(dst) => {
+                    if let Some(s) = map.get(slot_loc, dst.id) {
+                        if is_word_lane(b, a, 0) {
+                            if let Some(known) = map.get(val_fn, v.id) {
+                                if let Some(prev) = map.get(slot_store, s) {
+                                    if prev.id != known.id || prev.from_param != known.from_param {
+                                        map.insert(mut tainted, s, true)
+                                    }
+                                } else {
+                                    map.insert(mut slot_store, s, clone(known))
+                                }
+                            } else {
+                                map.insert(mut tainted, s, true)
+                            }
+                        } else if !is_word_lane(b, a, 8) {
+                            map.insert(mut tainted, s, true)
+                        }
+                    }
+                },
+                hcompiler.ir.SlotBase(s) => {
+                    map.insert(mut tainted, s.id, true)
+                },
+                hcompiler.ir.BaseAddress(..)
+                    | hcompiler.ir.FunctionBase(..)
+                    | hcompiler.ir.DataBase(..)
+                    | hcompiler.ir.StackBase
+                    | hcompiler.ir.ContextBase => {},
+            }
+        }
+    }
+    if map.is_empty(slot_store) {
+        return Ok((map.new(), take slot_loc))
+    }
+    for row in b.addresses {
+        match row.base {
+            hcompiler.ir.SlotBase(s) if row.steps.len != 0 => {
+                map.insert(mut tainted, s.id, true)
+            },
+            hcompiler.ir.BaseAddress(inner) => {
+                match b.addresses[int.widen(inner.id)].base {
+                    hcompiler.ir.SlotBase(s) => map.insert(mut tainted, s.id, true),
+                    hcompiler.ir.ValueBase(v) => taint_val(v, slot_loc, mut tainted),
+                    hcompiler.ir.BaseAddress(..)
+                        | hcompiler.ir.FunctionBase(..)
+                        | hcompiler.ir.DataBase(..)
+                        | hcompiler.ir.StackBase
+                        | hcompiler.ir.ContextBase => {},
+                }
+            },
+            hcompiler.ir.SlotBase(..)
+                | hcompiler.ir.ValueBase(..)
+                | hcompiler.ir.FunctionBase(..)
+                | hcompiler.ir.DataBase(..)
+                | hcompiler.ir.StackBase
+                | hcompiler.ir.ContextBase => {},
+        }
+    }
+    for step in b.steps {
+        match step {
+            hcompiler.ir.Index(v) | hcompiler.ir.Element(v) | hcompiler.ir.Byte(v) => {
+                taint_val(v, slot_loc, mut tainted)
+            },
+            hcompiler.ir.Field(..) | hcompiler.ir.Lane(..) | hcompiler.ir.Deref => {},
+        }
+    }
+    for inst in b.insts {
+        match inst {
+            hcompiler.ir.Binary(left: l, right: r, ..)
+                | hcompiler.ir.Compare(left: l, right: r, ..) => {
+                taint_val(l, slot_loc, mut tainted)
+                taint_val(r, slot_loc, mut tainted)
+            },
+            hcompiler.ir.Store(value: v, ..) => {
+                taint_val(v, slot_loc, mut tainted)
+            },
+            hcompiler.ir.Read(address: a, ..) => {
+                let row = b.addresses[int.widen(a.id)]
+                if let hcompiler.ir.ValueBase(v) = row.base {
+                    if let Some(s) = map.get(slot_loc, v.id) {
+                        if !is_word_lane(b, a, 0) && !is_word_lane(b, a, 8) {
+                            map.insert(mut tainted, s, true)
+                        }
+                    }
+                }
+            },
+            hcompiler.ir.Locate(address: a, ..) | hcompiler.ir.Drop(address: a, ..) => {
+                let row = b.addresses[int.widen(a.id)]
+                if let hcompiler.ir.ValueBase(v) = row.base {
+                    taint_val(v, slot_loc, mut tainted)
+                }
+            },
+            hcompiler.ir.Place(address: a, ..) => {
+                let row = b.addresses[int.widen(a.id)]
+                if let hcompiler.ir.ValueBase(v) = row.base && row.steps.len != 0 {
+                    taint_val(v, slot_loc, mut tainted)
+                }
+            },
+            hcompiler.ir.Const(..)
+                | hcompiler.ir.Literal(..)
+                | hcompiler.ir.Tick(..)
+                | hcompiler.ir.Call(..) => {},
+        }
+    }
+    for blk in b.blocks {
+        match blk.term {
+            hcompiler.ir.Branch(condition: v, ..) | hcompiler.ir.Switch(value: v, ..) => {
+                taint_val(v, slot_loc, mut tainted)
+            },
+            hcompiler.ir.Raise(cause: hcompiler.ir.Capacity(requested: r, available: av), ..) => {
+                taint_val(r, slot_loc, mut tainted)
+                taint_val(av, slot_loc, mut tainted)
+            },
+            hcompiler.ir.Return(r) => {
+                for i in int.widen(r.start) .. hcompiler.ir.end(r) {
+                    taint_val(b.pool[i], slot_loc, mut tainted)
+                }
+            },
+            hcompiler.ir.Jump(..)
+                | hcompiler.ir.Raise(..)
+                | hcompiler.ir.Propagate
+                | hcompiler.ir.Unreachable => {},
+        }
+    }
+    for edge in b.edges {
+        for i in int.widen(edge.args.start) .. hcompiler.ir.end(edge.args) {
+            taint_val(b.pool[i], slot_loc, mut tainted)
+        }
+    }
+    let mut direct_uses: Map[u32, List[(u32, u32)]] = map.new()
+    for call in b.calls {
+        match call.callee {
+            hcompiler.ir.Indirect(v) => taint_val(v, slot_loc, mut tainted),
+            hcompiler.ir.Closure(a) => {
+                match b.addresses[int.widen(a.id)].base {
+                    hcompiler.ir.SlotBase(s) => map.insert(mut tainted, s.id, true),
+                    hcompiler.ir.ValueBase(v) => taint_val(v, slot_loc, mut tainted),
+                    hcompiler.ir.BaseAddress(..)
+                        | hcompiler.ir.FunctionBase(..)
+                        | hcompiler.ir.DataBase(..)
+                        | hcompiler.ir.StackBase
+                        | hcompiler.ir.ContextBase => {},
+                }
+            },
+            hcompiler.ir.Direct(..)
+                | hcompiler.ir.TaskEntry(..)
+                | hcompiler.ir.Runtime(..)
+                | hcompiler.ir.Import(..) => {},
+        }
+        let arg_len: u64 = int.widen(call.args.len)
+        for arg_idx in 0u64 .. arg_len {
+            match b.args[int.widen(call.args.start) + arg_idx] {
+                hcompiler.ir.ByValue(v) => taint_val(v, slot_loc, mut tainted),
+                hcompiler.ir.ByAddress(a) => {
+                    let row = b.addresses[int.widen(a.id)]
+                    match row.base {
+                        hcompiler.ir.ValueBase(v) => taint_val(v, slot_loc, mut tainted),
+                        hcompiler.ir.SlotBase(s) => {
+                            if !map.contains(slot_store, s.id) {
+                                continue
+                            }
+                            if row.steps.len != 0 {
+                                map.insert(mut tainted, s.id, true)
+                                continue
+                            }
+                            if let hcompiler.ir.Direct(j) = call.callee && int.widen(j) < fn_count {
+                                let mut uses = if let Some(
+                                    take xs,
+                                ) = map.remove(mut direct_uses, s.id) {
+                                    take xs
+                                } else {
+                                    []
+                                }
+                                list.push(mut uses, (j, int.narrow(arg_idx)))
+                                map.insert(mut direct_uses, s.id, take uses)
+                            } else {
+                                map.insert(mut tainted, s.id, true)
+                            }
+                        },
+                        hcompiler.ir.BaseAddress(..)
+                            | hcompiler.ir.FunctionBase(..)
+                            | hcompiler.ir.DataBase(..)
+                            | hcompiler.ir.StackBase
+                            | hcompiler.ir.ContextBase => {},
+                    }
+                },
+            }
+        }
+    }
+    let mut out: Map[u32, KnownFn] = map.new()
+    for (s, known) in slot_store {
+        if map.contains(tainted, s) {
+            continue
+        }
+        let mut ok = true
+        if let Some(uses) = map.get(direct_uses, s) {
+            for (j, arg_idx) in uses {
+                let (callee_name, callee_id) = lookup(int.widen(j))?
+                let Some(cd) = map.get(index.defs, callee_id) else {
+                    ok = false
+                    break
+                }
+                if map.contains(refused, callee_id) {
+                    ok = false
+                    break
+                }
+                let Some(
+                    tmpl,
+                ) = get_template(callee_id, callee_name, cd, raw, index, mut templates)? else {
+                    ok = false
+                    break
+                }
+                let Some(PairCodeFn) = map.get(tmpl.callable_params, arg_idx) else {
+                    ok = false
+                    break
+                }
+            }
+        }
+        if ok {
+            map.insert(mut out, s, clone(known))
+        }
+    }
+    Ok((take out, take slot_loc))
+}
+
+fn specialize_calls(
+    mut b: hcompiler.ir.Body,
+    self_base_id: Hash,
+    self_spec: Option[Spec],
+    fn_count: u64,
+    lookup: scoped fn(u64) -> Result[(String, Hash), String],
+    raw: Bodies,
+    index: Index,
+    refused: Map[Hash, Bytes],
+    mut templates: Map[Hash, Option[Template]],
+    mut specs: Map[Hash, Spec],
+) -> Result[Map[u64, (String, Hash)], String] {
+    if list.is_empty(b.calls)
+        || list.is_empty(b.blocks)
+        || b.packed.len != 0
+        || (option.is_none(self_spec) && !has_function_base(b)) {
+        return Ok(map.new())
+    }
+    let mut val_fn: Map[u32, KnownFn] = map.new()
+    let mut pair_param_val: Map[u32, KnownFn] = map.new()
+    if let Some(spec) = view self_spec {
+        for bp in spec.bindings {
+            let pidx: u64 = int.widen(bp.param)
+            if pidx >= int.widen(b.blocks[0].params.len) {
+                continue
+            }
+            let v = hcompiler.ir.param(b, 0, pidx)
+            let known = KnownFn(name: clone(bp.target_name), id: bp.target_id, from_param: true)
+            match bp.kind {
+                DirectFn => map.insert(mut val_fn, v.id, take known),
+                PairCodeFn => map.insert(mut pair_param_val, v.id, take known),
+            }
+        }
+    }
+    for inst in b.insts {
+        if let hcompiler.ir.Locate(result: r, address: a) = inst {
+            let row = b.addresses[int.widen(a.id)]
+            if row.steps.len == 0 {
+                if let hcompiler.ir.FunctionBase(f) = row.base && int.widen(f) < fn_count {
+                    let (t_name, t_id) = lookup(int.widen(f))?
+                    if map.contains(index.defs, t_id) && !map.contains(refused, t_id) {
+                        map.insert(
+                            mut val_fn,
+                            r.id,
+                            KnownFn(name: clone(t_name), id: t_id, from_param: false),
+                        )
+                    }
+                }
+            }
+        }
+    }
+    if map.is_empty(val_fn) && map.is_empty(pair_param_val) {
+        return Ok(map.new())
+    }
+    let mut pair_loc: Map[u32, KnownFn] = map.new()
+    if !map.is_empty(pair_param_val) {
+        for inst in b.insts {
+            if let hcompiler.ir.Locate(result: r, address: a) = inst {
+                let row = b.addresses[int.widen(a.id)]
+                if row.steps.len == 0 {
+                    if let hcompiler.ir.ValueBase(v) = row.base {
+                        if let Some(known) = map.get(pair_param_val, v.id) {
+                            map.insert(mut pair_loc, r.id, clone(known))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let (
+        take slot_fn,
+        take slot_loc,
+    ) = analyze_pair_slots(b, val_fn, fn_count, lookup, raw, index, refused, mut templates)?
+    if !map.is_empty(pair_param_val) || !map.is_empty(slot_fn) {
+        for inst in b.insts {
+            if let hcompiler.ir.Read(result: r, address: a) = inst && is_word_lane(b, a, 0) {
+                match b.addresses[int.widen(a.id)].base {
+                    hcompiler.ir.ValueBase(v) => {
+                        if let Some(known) = map.get(pair_loc, v.id) {
+                            map.insert(mut val_fn, r.id, clone(known))
+                        } else if let Some(known) = map.get(pair_param_val, v.id) {
+                            map.insert(mut val_fn, r.id, clone(known))
+                        } else if let Some(s) = map.get(slot_loc, v.id) {
+                            if let Some(known) = map.get(slot_fn, s) {
+                                map.insert(mut val_fn, r.id, clone(known))
+                            }
+                        }
+                    },
+                    hcompiler.ir.SlotBase(s) => {
+                        if let Some(known) = map.get(slot_fn, s.id) {
+                            map.insert(mut val_fn, r.id, clone(known))
+                        }
+                    },
+                    hcompiler.ir.BaseAddress(..)
+                        | hcompiler.ir.FunctionBase(..)
+                        | hcompiler.ir.DataBase(..)
+                        | hcompiler.ir.StackBase
+                        | hcompiler.ir.ContextBase => {},
+                }
+            }
+        }
+    }
+    let mut rewritten: Map[u64, (String, Hash)] = map.new()
+    for ci in 0u64 .. list.len(b.calls) {
+        let call = b.calls[ci]
+        match call.callee {
+            hcompiler.ir.Indirect(v) => {
+                if let Some(known) = map.get(val_fn, v.id) {
+                    b.calls[ci].callee = hcompiler.ir.Direct(0xffffffffu32)
+                    map.insert(mut rewritten, ci, (clone(known.name), known.id))
+                }
+            },
+            hcompiler.ir.Direct(j) if int.widen(j) < fn_count => {
+                let mut any_const_arg = false
+                let arg_len: u64 = int.widen(call.args.len)
+                for arg_idx in 0u64 .. arg_len {
+                    match b.args[int.widen(call.args.start) + arg_idx] {
+                        hcompiler.ir.ByValue(v) if map.contains(val_fn, v.id) => {
+                            any_const_arg = true
+                            break
+                        },
+                        hcompiler.ir.ByAddress(a) => {
+                            let row = b.addresses[int.widen(a.id)]
+                            if row.steps.len == 0 {
+                                match row.base {
+                                    hcompiler.ir.SlotBase(s) if map.contains(slot_fn, s.id) => {
+                                        any_const_arg = true
+                                        break
+                                    },
+                                    hcompiler.ir.ValueBase(
+                                        v,
+                                    ) if map.contains(pair_param_val, v.id) => {
+                                        any_const_arg = true
+                                        break
+                                    },
+                                    hcompiler.ir.SlotBase(..)
+                                        | hcompiler.ir.ValueBase(..)
+                                        | hcompiler.ir.BaseAddress(..)
+                                        | hcompiler.ir.FunctionBase(..)
+                                        | hcompiler.ir.DataBase(..)
+                                        | hcompiler.ir.StackBase
+                                        | hcompiler.ir.ContextBase => {},
+                                }
+                            }
+                        },
+                        hcompiler.ir.ByValue(..) => {},
+                    }
+                }
+                if !any_const_arg {
+                    continue
+                }
+                let (callee_name, callee_id) = lookup(int.widen(j))?
+                let Some(cd) = map.get(index.defs, callee_id) else {
+                    continue
+                }
+                if map.contains(refused, callee_id) {
+                    continue
+                }
+                let Some(
+                    tmpl,
+                ) = get_template(callee_id, callee_name, cd, raw, index, mut templates)? else {
+                    continue
+                }
+                let mut bindings: List[BoundParam] = []
+                let mut any_from_param = false
+                let mut any_local = false
+                for arg_idx in 0u64 .. arg_len {
+                    let pidx: u32 = int.narrow(arg_idx)
+                    let Some(expected) = map.get(tmpl.callable_params, pidx) else {
+                        continue
+                    }
+                    match (expected, b.args[int.widen(call.args.start) + arg_idx]) {
+                        (DirectFn, hcompiler.ir.ByValue(v)) => {
+                            if let Some(known) = map.get(val_fn, v.id) {
+                                list.push(
+                                    mut bindings,
+                                    BoundParam(
+                                        param: pidx,
+                                        kind: DirectFn,
+                                        target_name: clone(known.name),
+                                        target_id: known.id,
+                                    ),
+                                )
+                                if known.from_param {
+                                    any_from_param = true
+                                } else {
+                                    any_local = true
+                                }
+                            }
+                        },
+                        (PairCodeFn, hcompiler.ir.ByAddress(a)) => {
+                            let row = b.addresses[int.widen(a.id)]
+                            if row.steps.len == 0 {
+                                let found = match row.base {
+                                    hcompiler.ir.SlotBase(s) => map.get(slot_fn, s.id),
+                                    hcompiler.ir.ValueBase(v) => map.get(pair_param_val, v.id),
+                                    hcompiler.ir.BaseAddress(..)
+                                        | hcompiler.ir.FunctionBase(..)
+                                        | hcompiler.ir.DataBase(..)
+                                        | hcompiler.ir.StackBase
+                                        | hcompiler.ir.ContextBase => None,
+                                }
+                                if let Some(known) = found {
+                                    list.push(
+                                        mut bindings,
+                                        BoundParam(
+                                            param: pidx,
+                                            kind: PairCodeFn,
+                                            target_name: clone(known.name),
+                                            target_id: known.id,
+                                        ),
+                                    )
+                                    if known.from_param {
+                                        any_from_param = true
+                                    } else {
+                                        any_local = true
+                                    }
+                                }
+                            }
+                        },
+                        (DirectFn, hcompiler.ir.ByAddress(..))
+                            | (PairCodeFn, hcompiler.ir.ByValue(..)) => {},
+                    }
+                }
+                if list.is_empty(bindings) || list.len(bindings) > 4 {
+                    continue
+                }
+                if let Some(cur) = view self_spec {
+                    if any_from_param && any_local {
+                        continue
+                    }
+                    if callee_id == self_base_id && bindings != cur.bindings {
+                        continue
+                    }
+                }
+                let sid = spec_identity(callee_id, bindings)
+                let sname = spec_name(callee_name, sid)
+                if !map.contains(specs, sid) {
+                    map.insert(
+                        mut specs,
+                        sid,
+                        Spec(
+                            base_name: clone(callee_name),
+                            base_id: callee_id,
+                            bindings: take bindings,
+                        ),
+                    )
+                }
+                b.calls[ci].callee = hcompiler.ir.Direct(0xffffffffu32)
+                map.insert(mut rewritten, ci, (take sname, sid))
+            },
+            hcompiler.ir.Direct(..)
+                | hcompiler.ir.TaskEntry(..)
+                | hcompiler.ir.Closure(..)
+                | hcompiler.ir.Runtime(..)
+                | hcompiler.ir.Import(..) => {},
+        }
+    }
+    Ok(take rewritten)
+}
+
+fn finalize_rewritten(
+    mut b: hcompiler.ir.Body,
+    fn_count: u64,
+    generated_count: u64,
+    rewritten: Map[u64, (String, Hash)],
+    mut extra: List[(String, Hash)],
+) {
+    let base = fn_count + generated_count
+    for ci in 0u64 .. list.len(b.calls) {
+        if let Some((t_name, t_id)) = map.get(rewritten, ci) {
+            let idx = list.len(extra)
+            list.push(mut extra, (clone(t_name), t_id))
+            b.calls[ci].callee = hcompiler.ir.Direct(int.narrow(base + idx))
+        }
+    }
+}
+
+fn projected_spec(
+    tmpl: Template,
+    name: String,
+    spec: Spec,
+    raw: Bodies,
+    index: Index,
+    refused: Map[Hash, Bytes],
+    target: Target,
+    mut leaves: Leaves,
+    mut templates: Map[Hash, Option[Template]],
+    mut specs: Map[Hash, Spec],
+) -> Result[(core_direct.Unit, Option[PackedBody], List[(String, Hash)]), String] {
+    let mut unit = clone(tmpl.unit)
+    let lookup = scoped fn(i: u64) -> Result[(String, Hash), String] {
+        template_instance(tmpl.fn_instances, i)
+    }
+    let rewritten = specialize_calls(
+        mut unit.graph,
+        spec.base_id,
+        Some(clone(spec)),
+        tmpl.fn_count,
+        lookup,
+        raw,
+        index,
+        refused,
+        mut templates,
+        mut specs,
+    )?
+    let mut extra: List[(String, Hash)] = []
+    let spliced = splice_calls(
+        mut unit.graph,
+        tmpl.fn_count,
+        lookup,
+        raw,
+        index,
+        refused,
+        mut leaves,
+        mut unit.drops,
+        mut unit.programs,
+        Nested,
+        rewritten,
+        mut extra,
+    )?
+    if spliced {
+        let written = replace(mut unit.graph, hcompiler.ir.empty())
+        if let Ok(take g) = hcompiler.lower.settle_recipe(take written, true) {
+            unit.graph = take g
+            let threaded = thread_constants(mut unit.graph)
+            if !threaded || result.is_ok(hcompiler.ir.validate(unit.graph, hcompiler.ir.After)) {
+                if let Ok(take code) = packed_plan(target, name, unit.graph, 0, false, true) {
+                    return Ok((take unit, Some(take code), take extra))
+                }
+            }
+        }
+        unit = clone(tmpl.unit)
+        extra = []
+        let fallback_rewritten = specialize_calls(
+            mut unit.graph,
+            spec.base_id,
+            Some(clone(spec)),
+            tmpl.fn_count,
+            lookup,
+            raw,
+            index,
+            refused,
+            mut templates,
+            mut specs,
+        )?
+        finalize_rewritten(
+            mut unit.graph,
+            tmpl.fn_count,
+            list.len(unit.drops),
+            fallback_rewritten,
+            mut extra,
+        )
+    }
+    let written = replace(mut unit.graph, hcompiler.ir.empty())
+    unit.graph = passed(name, take written)?
+    Ok((take unit, None, take extra))
+}
+
 fn projected_body(
     a: Admitted,
     name: String,
@@ -1843,59 +3332,131 @@ fn projected_body(
     target: Target,
     allow: bool,
     mut leaves: Leaves,
-) -> Result[(core_direct.Unit, Option[PackedBody], List[(String, Hash)]), String] {
-    if allow && d.inline == Wrapper && !map.contains(leaves.known, id) {
-        let leaf = small_leaf(a, raw, index, d, name, refused, Plain, mut leaves)?
+    mut templates: Map[Hash, Option[Template]],
+    mut specs: Map[Hash, Spec],
+) -> Result[(core_direct.Unit, Option[PackedBody], List[(String, Hash)], bool), String] {
+    let eff_inline = if allow {
+        closure_inline_kind(name, d, a)
+    } else {
+        d.inline
+    }
+    if allow && d.inline == NoInline && is_closure_name(name) {
+        map.insert(mut leaves.closure_kinds, id, eff_inline)
+    }
+    if allow && eff_inline == Wrapper && !map.contains(leaves.known, id) {
+        let leaf = small_leaf(a, raw, index, d, name, refused, Plain, Wrapper, mut leaves)?
         map.insert(mut leaves.known, id, take leaf)
     }
     let sites = caller_sites(a, raw, index.defs, d)?
     let mut unit = core_direct.unit_with_sites(a.raw, a.module, a.placements, d.function, sites)?
+    if allow && !map.contains(templates, id) {
+        let tmpl = build_template_from_unit(a, d, name, unit)?
+        map.insert(mut templates, id, take tmpl)
+    }
+    let fn_count = list.len(a.module.functions)
+    let lookup = scoped fn(i: u64) -> Result[(String, Hash), String] {
+        instance(a.module, i)
+    }
     let mut extra: List[(String, Hash)] = []
-    if allow
-        && d.inline != LeafBody
-        && splice_calls(
+    if allow && eff_inline != LeafBody {
+        let rewritten = specialize_calls(
             mut unit.graph,
-            a,
+            id,
+            None,
+            fn_count,
+            lookup,
+            raw,
+            index,
+            refused,
+            mut templates,
+            mut specs,
+        )?
+        let rewrote = !map.is_empty(rewritten)
+        let spliced = splice_calls(
+            mut unit.graph,
+            fn_count,
+            lookup,
             raw,
             index,
             refused,
             mut leaves,
             mut unit.drops,
             mut unit.programs,
-            if d.inline == Wrapper {
+            if eff_inline == Wrapper {
                 Wrappers
             } else {
                 Nested
             },
+            rewritten,
             mut extra,
-        )? {
-        let written = replace(mut unit.graph, hcompiler.ir.empty())
-        if let Ok(take g) = hcompiler.lower.settle_recipe(take written, true) {
-            unit.graph = take g
-            if d.inline == Wrapper {
-                remember_wrapper(mut leaves, id, a, unit, extra)
+        )?
+        if spliced {
+            let written = replace(mut unit.graph, hcompiler.ir.empty())
+            if let Ok(take g) = hcompiler.lower.settle_recipe(take written, true) {
+                unit.graph = take g
+                if eff_inline == Wrapper {
+                    remember_wrapper(mut leaves, id, a, unit, extra)
+                }
+                let threaded = thread_constants(mut unit.graph)
+                if !threaded
+                    || result.is_ok(hcompiler.ir.validate(unit.graph, hcompiler.ir.After)) {
+                    if let Ok(take code) = packed_plan(target, name, unit.graph, 0, false, true) {
+                        return Ok((take unit, Some(take code), take extra, rewrote))
+                    }
+                }
+            } else if eff_inline == Wrapper && !map.contains(leaves.nested, id) {
+                map.insert(mut leaves.nested, id, None)
             }
-            let threaded = thread_constants(mut unit.graph)
-            if !threaded || result.is_ok(hcompiler.ir.validate(unit.graph, hcompiler.ir.After)) {
-                if let Ok(take code) = packed_plan(target, name, unit.graph, 0, false, true) {
-                    return Ok((take unit, Some(take code), take extra))
+            // An expanded frame or graph may exceed a limit the original caller met.
+            unit = core_direct.unit_with_sites(a.raw, a.module, a.placements, d.function, sites)?
+            extra = []
+            if rewrote {
+                let fallback_rewritten = specialize_calls(
+                    mut unit.graph,
+                    id,
+                    None,
+                    fn_count,
+                    lookup,
+                    raw,
+                    index,
+                    refused,
+                    mut templates,
+                    mut specs,
+                )?
+                if !map.is_empty(fallback_rewritten) {
+                    finalize_rewritten(
+                        mut unit.graph,
+                        fn_count,
+                        list.len(unit.drops),
+                        fallback_rewritten,
+                        mut extra,
+                    )
+                    let written = replace(mut unit.graph, hcompiler.ir.empty())
+                    unit.graph = passed(name, take written)?
+                    if eff_inline == Wrapper {
+                        remember_wrapper(mut leaves, id, a, unit, extra)
+                    }
+                    return Ok((take unit, None, take extra, true))
                 }
             }
-        } else if d.inline == Wrapper && !map.contains(leaves.nested, id) {
-            map.insert(mut leaves.nested, id, None)
+        } else if rewrote {
+            let written = replace(mut unit.graph, hcompiler.ir.empty())
+            unit.graph = passed(name, take written)?
+            if eff_inline == Wrapper {
+                remember_wrapper(mut leaves, id, a, unit, extra)
+            }
+            return Ok((take unit, None, take extra, true))
         }
-        // An expanded frame or graph may exceed a limit the original caller met.
-        unit = core_direct.unit_with_sites(a.raw, a.module, a.placements, d.function, sites)?
     }
     let written = replace(mut unit.graph, hcompiler.ir.empty())
     unit.graph = passed(name, take written)?
-    if allow && d.inline == Wrapper {
+    if allow && eff_inline == Wrapper {
         remember_wrapper(mut leaves, id, a, unit, [])
     }
-    if allow && d.inline == LeafBody {
+    if allow && eff_inline == LeafBody {
         remember_leaf(mut leaves, id, list.len(a.module.functions), unit)
     }
-    Ok((take unit, None, []))
+    Ok((take unit, None, [], false))
 }
 
 fn small_leaf(
@@ -1906,6 +3467,7 @@ fn small_leaf(
     name: String,
     refused: Map[Hash, Bytes],
     absorb: Absorb,
+    kind: InlineKind,
     mut leaves: Leaves,
 ) -> Result[Option[Leaf], String] {
     let sites = caller_sites(a, raw, index.defs, d)?
@@ -1921,11 +3483,15 @@ fn small_leaf(
     let mut body = take g
     let mut generated = take drops
     let mut programs = take shown
-    if d.inline == Wrapper {
+    if kind == Wrapper {
         let mut extra: List[(String, Hash)] = []
+        let lookup = scoped fn(i: u64) -> Result[(String, Hash), String] {
+            instance(a.module, i)
+        }
         if !splice_calls(
             mut body,
-            a,
+            list.len(a.module.functions),
+            lookup,
             raw,
             index,
             refused,
@@ -1933,6 +3499,7 @@ fn small_leaf(
             mut generated,
             mut programs,
             absorb,
+            map.new(),
             mut extra,
         )? {
             let g = passed(name, take body)?
@@ -1959,7 +3526,8 @@ fn small_leaf(
 
 fn splice_calls(
     mut b: hcompiler.ir.Body,
-    a: Admitted,
+    fn_count: u64,
+    lookup: scoped fn(u64) -> Result[(String, Hash), String],
     raw: Bodies,
     index: Index,
     refused: Map[Hash, Bytes],
@@ -1967,6 +3535,7 @@ fn splice_calls(
     mut generated: List[(u32, hcompiler.ir.Body)],
     mut programs: List[Bytes],
     absorb: Absorb,
+    rewritten: Map[u64, (String, Hash)],
     mut extra: List[(String, Hash)],
 ) -> Result[bool, String] {
     let size = list.len(b.insts)
@@ -1974,6 +3543,9 @@ fn splice_calls(
         || b.packed.len != 0
         || list.is_empty(b.calls)
         || !hcompiler.lower.entry_check(b) {
+        if !map.is_empty(rewritten) {
+            finalize_rewritten(mut b, fn_count, list.len(generated), rewritten, mut extra)
+        }
         return Ok(false)
     }
     // Allow a small caller at least one branch-heavy leaf. Limit total
@@ -1989,6 +3561,7 @@ fn splice_calls(
     }
     let mut changed = false
     let mut pending: List[u64] = []
+    let mut spliced_calls: Map[u64, bool] = map.new()
     let blocks = list.len(b.blocks)
     for i in 0u64 .. blocks {
         let r = b.blocks[i].insts
@@ -1997,33 +3570,52 @@ fn splice_calls(
             let hcompiler.ir.Call(call: c) = b.insts[k] else {
                 continue
             }
-            let hcompiler.ir.Direct(j) = b.calls[int.widen(c.id)].callee else {
+            let call_idx: u64 = int.widen(c.id)
+            let hcompiler.ir.Direct(j) = b.calls[call_idx].callee else {
                 continue
             }
-            if int.widen(j) >= list.len(a.module.functions) {
-                continue
+            let devirt = map.get(rewritten, call_idx)
+            let (target_name, key) = if let Some((t_name, t_id)) = devirt {
+                (clone(t_name), t_id)
+            } else {
+                if int.widen(j) >= fn_count {
+                    continue
+                }
+                let (t_name, t_id) = lookup(int.widen(j))?
+                let Some(ids) = map.get(index.named, t_name) else {
+                    continue
+                }
+                if list.len(ids) != 1 || ids[0] != t_id {
+                    continue
+                }
+                (t_name, t_id)
             }
-            let id = view a.module.tables.instances[
-                int.widen(a.module.functions[int.widen(j)].instance)
-            ]
-                .identity
-            let Some(ids) = map.get(index.named, id.definition) else {
-                continue
-            }
-            if list.len(ids) != 1 {
-                continue
-            }
-            let key = ids[0]
             let Some(d) = map.get(index.defs, key) else {
                 continue
             }
-            if d.inline == NoInline
-                || (absorb == Plain && d.inline == Wrapper)
-                || map.contains(refused, key)
-                || member(id) != key {
+            if map.contains(refused, key) {
                 continue
             }
-            let nested = absorb == Nested && d.inline == Wrapper
+            let mut preloaded: Option[Admitted] = None
+            let kind = if d.inline != NoInline {
+                d.inline
+            } else if option.is_some(devirt) && is_closure_name(target_name) {
+                if let Some(ck) = map.get(leaves.closure_kinds, key) {
+                    ck
+                } else {
+                    let loaded = load(raw, [], index, d.body)?
+                    let ck = closure_inline_kind(target_name, d, loaded)
+                    map.insert(mut leaves.closure_kinds, key, ck)
+                    preloaded = Some(take loaded)
+                    ck
+                }
+            } else {
+                NoInline
+            }
+            if kind == NoInline || (absorb == Plain && kind == Wrapper) {
+                continue
+            }
+            let nested = absorb == Nested && kind == Wrapper
             let known = if nested {
                 map.contains(leaves.nested, key)
             } else {
@@ -2035,14 +3627,19 @@ fn splice_calls(
                 } else {
                     Plain
                 }
+                let loaded = match take preloaded {
+                    Some(take a_loaded) => take a_loaded,
+                    None => load(raw, [], index, d.body)?,
+                }
                 let found = small_leaf(
-                    load(raw, [], index, d.body)?,
+                    loaded,
                     raw,
                     index,
                     d,
-                    id.definition,
+                    target_name,
                     refused,
                     less,
+                    kind,
                     mut leaves,
                 )?
                 if nested {
@@ -2064,7 +3661,7 @@ fn splice_calls(
             if cost > budget {
                 continue
             }
-            let drops = list.len(a.module.functions) + list.len(generated)
+            let drops = fn_count + list.len(generated)
             let at = list.len(b.calls)
             let spliced = if list.is_empty(leaf.programs) {
                 hcompiler.lower.splice_leaf(mut b, block, k, g, leaf.first, drops)
@@ -2080,15 +3677,26 @@ fn splice_calls(
                 for glue in leaf.drops {
                     list.push(mut generated, clone(glue))
                 }
+                if option.is_some(devirt) {
+                    map.insert(mut spliced_calls, call_idx, true)
+                }
                 block = after
                 budget -= cost
                 changed = true
             }
         }
     }
+    for ci in 0u64 .. list.len(b.calls) {
+        if !map.contains(spliced_calls, ci) {
+            if let Some((t_name, t_id)) = map.get(rewritten, ci) {
+                list.push(mut pending, ci)
+                list.push(mut extra, (clone(t_name), t_id))
+            }
+        }
+    }
     // Finalize forwarded indices after the last splice has added its
     // cleanup rows, before settle_recipe compacts the call table.
-    let base = list.len(a.module.functions) + list.len(generated)
+    let base = fn_count + list.len(generated)
     for i in 0u64 .. list.len(pending) {
         b.calls[pending[i]].callee = hcompiler.ir.Direct(int.narrow(base + i))
     }
