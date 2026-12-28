@@ -468,6 +468,7 @@ type CaptureCase: send =
     | SelectionLost(LostSelection)
     | TemplateEvicted(bool)
     | ResolveUnasked(bool)
+    | ResolveReaped
 
 /// The source is lost after its export, or still retiring, and the answer of
 /// the running selection is lost with the host.
@@ -486,10 +487,14 @@ fn exported_fork_finishes_without_its_source(c: Clock, rnd: Random) -> Result[()
     Ok(())
 }
 
+/// Nothing but the Catalog's own timers runs after the restart: a pinned and a
+/// verified fork whose template is gone end, and a cut resolve whose last
+/// attempt was reaped starts the next one.
 @test
-fn pinned_fork_ends_when_its_template_is_evicted(c: Clock, rnd: Random) -> Result[(), ()] waits {
+fn quiet_restart_takes_open_fork_work_on(c: Clock, rnd: Random) -> Result[(), ()] waits {
     exercise_directory_capture(c, rnd, TemplateEvicted(false))?
-    exercise_directory_capture(c, rnd, TemplateEvicted(true))
+    exercise_directory_capture(c, rnd, TemplateEvicted(true))?
+    exercise_directory_capture(c, rnd, ResolveReaped)
 }
 
 @test
@@ -662,6 +667,30 @@ fn lose_holder(mut r: Rig, holder: launcher.Child, clean: bool) waits {
     } else {
         crash(mut r, holder.group.name)
     }
+}
+
+/// Leaves the pinned fork `tag` as a host does that dies between the commit of
+/// its verification and that of its seat.
+fn verify_unseated(mut r: Rig, tag: Bytes, raw: Bytes) waits {
+    let made = store.run(
+        mut r.h.db,
+        None,
+        (store.copy_env(r.h.t), clone(tag), clone(raw)),
+        fn(mut tx, e) -> Result[(), Refused] {
+            let t = view e.0
+            let mut work = st(store.fetch(tx, t.directory_forks, e.1))? ?=> |_| Unknown
+            let job = st(store.fetch(tx, t.fork_jobs, work.target.name))? ?=> |_| Unknown
+            let line = fork_approval(tx, t, job.handoff.grant)? ?=> |_| Unknown
+            let DirPinned(head, plan) = clone(work.stage) else {
+                return Error(Unknown)
+            }
+            let source = SeenParent(work.source.group.incarnation)
+            let seat = verified_fork_seat(line, job, source, work.target, plan, e.2) ?=> |_| Unknown
+            work.stage = DirVerified(head, take plan, take seat)
+            st(store.put(mut tx, t.directory_forks, e.1, work))
+        },
+    )
+    must(decided(mut r.h, take made), "verified fork")
 }
 
 /// Runs the Catalog's next due work and starts the source if it was woken.
@@ -1017,6 +1046,10 @@ fn exercise_directory_capture(
             end_an_unasked_resolve(take r, holder, captured)
             return Ok(())
         },
+        ResolveReaped => {
+            resume_a_reaped_resolve(take r, holder)
+            return Ok(())
+        },
         EveryHolderLost(clean, resolving) => {
             refuse_a_source_every_capture_stops(take r, holder, clean, resolving)
             return Ok(())
@@ -1274,7 +1307,10 @@ fn exercise_directory_capture(
         repeats_ended_fork(take r, q, dest, runner.fork_refused_reply(Damaged))
         return Ok(())
     }
-    if let TemplateEvicted(restarted) = scenario {
+    if let TemplateEvicted(verified) = scenario {
+        if verified {
+            verify_unseated(mut r, tag, described)
+        }
         lose_holder(mut r, holder, true)
         place_must(retire_child_on(mut r, PLACE_R1), "remove the pinned fork's source")
         let hub = last(r, "hub")
@@ -1283,14 +1319,23 @@ fn exercise_directory_capture(
         feed(mut r, [PublishAssembled(a, bytes_of(32, 82u8), 19u64, 1u64, clone(described))])
         let row = option.unwrap(must(places_config_row(r.h, repos(r)), "configuration"))
         assert(option.is_none(held_template(row, clone(bytebuf.view_inline(recipe, 0, 32)))))
-        if restarted {
-            r = reopened_root(take r, 4)
+        let Serving(serving) = hub.role else {
+            fail("the root is not serving")
         }
-        turn_forks(mut r)
+        r = restart(take r, 4)
+        for _ in 0u64 .. 8 {
+            if option.is_none(fork_work(r, "r-2")) || option.is_none(timers(r.h).mono_ns) {
+                break
+            }
+            turn_forks(mut r)
+        }
         expect(
-            root_forks(mut r, q) == runner.fork_refused_reply(Denied),
-            "a pinned fork waited for a template that is no longer held",
+            option.is_none(fork_work(r, "r-2")),
+            "a fork waited for a template that is no longer held",
         )
+        idle_stop_child(mut r, "hub", serving)
+        let _ = serving_root(mut r)
+        assert(root_forks(mut r, q) == runner.fork_refused_reply(Denied))
         close_rig(take r)
         return Ok(())
     }
