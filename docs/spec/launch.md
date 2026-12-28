@@ -3995,6 +3995,10 @@ Place `HostFrontOpen(true)` when the first of its sessions begins and `HostFront
 the last one ends, and its own timer ends a session whose permission expires while nothing
 arrives. The Place then stops after its usual idle interval.
 
+An App's unanswered `publish` or `upgrade` counts in the same level, because the host does that
+work while the App only waits. It counts until the host answers or the App cancels the call.
+Cancelling the call does not cancel the work.
+
 Front traffic remains subject to the application's `Caller` policy. A Place can
 instead call an entry of another birth through a `Ref`, which does not use `Reach.base` or
 `Net`.
@@ -4337,15 +4341,32 @@ byte selecting ordinary publication (0), installed publication (1, followed by
 the revision), or readback (2, no further bytes). A submission continues with the
 length-prefixed asset handle and tree.
 
-Before dispatch the Catalog durably records the intent digest, the caller's birth and
-activation, the class line, installation guard, toolchain, package
-roots and file generation. One unresolved request excludes another publication
-of that class and a successor installation. `places.publication(p, intent)`
+Before dispatch the Catalog durably records the intent digest, the caller's birth, the class
+line, installation guard, toolchain, package
+roots and file generation. One admission at a time runs for a class, and it excludes another
+publication of that class and a successor installation. So does an installed publication that a
+host restart interrupted, until its request is repeated. `places.publication(p, intent)`
 returns `Gone` for an unknown ID, `InDoubt` for pending work, or the recorded
 answer. Another birth cannot use the receipt. Replay the
 identical request to resume pending admission. A changed request conflicts.
 The template and successful reply commit together. A lost reply never requires
-a new ID. A terminal refusal records the answer without changing the templates.
+a new ID.
+
+**A publication belongs to the App's birth**, not to the run or the version that sent it. The
+admission goes on when that run ends, idles or restarts, and when an update of the App commits.
+The next run repeats the request and joins the admission or reads the recorded answer. The
+commit checks the App and the class as they are then. It refuses with `Error(Denied(text))` when
+the App was replaced or is being removed, or when the class is closed or its line changed, and
+the text says which. Approving the same line again changes nothing. A new App version must serve
+every entry the template calls, as "The recipe" requires.
+
+Once a request is admitted, a refusal that concerns the code, the class or the permissions is
+final: the Catalog records it without changing the templates, and a repeated request gets the
+same answer. A refusal that can pass is never recorded as the answer: `Busy`, `Unavailable`, `Full` for the wall clock limit, the
+deploy rate, the held templates or the tenant's bytes, and an entry that a running cutover would
+stop serving. The request stays open, and repeating it admits it again. Until then it excludes
+no other publication and no successor installation.
+
 Installed publication also requires one reviewed member for the root, class,
 tree and staged generation. The tree payload starts at the package field and
 ends after the last file content. Counts and byte lengths are little-endian u64.
@@ -4399,7 +4420,8 @@ Each admission uses the following checks.
 `publish` answers `Ok(Published(template, describe, pins))`, with the describe answer's codec
 bytes ("Describe launch") and the checked usage for each exact package pin in the submission's
 lock, in receipt order. An asset-only change can reuse the checked backend. The Catalog rechecks
-the class line, binding approvals, toolchain and tenant quota at commit. A
+the class line, binding approvals, toolchain and tenant quota at commit. A toolchain that
+changed since the request answers `Error(Busy)`, and the repeated request builds with the new one. A
 tree whose template the class already holds answers from the class row and compiles
 nothing. Concurrent calls for the same request share one admission.
 
@@ -4493,8 +4515,8 @@ in the clearing check.
 whose cutover is running. A publication admitted earlier can still finish. If its template
 calls an entry that NEW does not export with the same codecs, the publication answers
 `Error(Denied(detail))` and nothing is published. So NEW, once installed, serves every
-entry that a held template calls. If the cutover ends at OLD, the same tree can be
-published again.
+entry that a held template calls. If the cutover ends at OLD, the same request can be
+repeated.
 
 **Bounds.** Each bound has one place where it is charged:
 
@@ -5172,7 +5194,8 @@ acknowledges its end, with its exit status, its report, the selection it was lau
 the last answer it gave before ending (a `PlaceCurrent` with any read it carries, a refusal or
 `PlaceStoreMismatch`), and the host applies that answer before the end. A **host restart** adopts the live children the
 inventory names, reconciles each pending deploy as "When the host starts" says above, and
-probes only the `Dirty` rows left without a child. A **launcher loss** is fenced by the
+probes only the `Dirty` rows left without a child. The launcher answers `InDoubt` to every
+management request that the ended session left open, so its App can repeat the operation. A **launcher loss** is fenced by the
 launcher lock. The child identities in the delegated cgroup tree are the process
 inventory left by the predecessor. A successor in the same delegation empties and removes
 those cgroups under the lock before it can answer `Hello`. It removes staging and
