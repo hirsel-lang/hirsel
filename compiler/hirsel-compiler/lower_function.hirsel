@@ -282,6 +282,10 @@ fn fresh(c: check.Checked, result: u32, take p: Program) -> Lower {
         routes: ir.empty_list(),
         route: "",
         core_body: false,
+        unplaced: false,
+        pin_site: false,
+        direct_calls: ir.empty_list(),
+        reached: ir.empty_list(),
         verifier_work: false,
         probe: false,
         calls: ir.empty_list(),
@@ -870,6 +874,7 @@ fn build_body(
         l.locals[row].rooted = true
     }
     l.inline_loans = lent_arrays(mut l.program, index)
+    l.unplaced = unplaced_function(m, c, mut l.program, index)
     if headers {
         let dest = unit(mut l, all, regs, word)
         l.view_out = dest.id
@@ -954,10 +959,16 @@ fn build_body(
         }
     }
     if let Some(target) = cleanup {
-        let start = source.syntax.expr_span(m, body).start
-        let site = check.source_site(m, mut l.program.lines, start)
-        stack_check(mut l, mark, target, Some(site))
+        let site = if l.unplaced {
+            None
+        } else {
+            let start = source.syntax.expr_span(m, body).start
+            Some(check.source_site(m, mut l.program.lines, start))
+        }
+        stack_check(mut l, mark, target, site)
     }
+    resolve_direct_calls(m, c, mut l, 0)
+    place_reached(mut l)
     if l.view_ptr {
         frame_not_returned(m, c, mut l) ?=> |why| ir.cat3(body_name(m, index), ": ", why)
     }
@@ -2809,6 +2820,9 @@ fn vary_params(b: ir.Body, block: u64, mut state: List[u8]) {
 }
 
 fn origin(mut l: Lower) -> u32 {
+    if l.unplaced {
+        return 0u32
+    }
     if l.program.tasks {
         return l.site
     }
@@ -2834,8 +2848,164 @@ fn written_from(mut l: Lower, start: u32) -> bool {
 fn body_start(mut l: Lower) {
     l.at = 1
     if l.program.tasks {
-        l.site = 1
+        l.site = if l.unplaced {
+            0
+        } else {
+            1
+        }
     }
+}
+
+fn unplaced_function(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut p: Program,
+    index: u64,
+) -> bool {
+    let nf = list.len(m.functions)
+    let id = if index < nf {
+        index
+    } else if let Some(owner) = check.literal_owner(m, c, index) {
+        owner
+    } else {
+        return false
+    }
+    let u = view m.units[int.widen(declared(m, mut p, id).unit)]
+    u.package == check.CORE_PACKAGE || u.name == check.STD_DERIVED
+}
+
+fn call_reaches_unplaced(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut p: Program,
+    first_helper: u64,
+    callee: ir.Callee,
+) -> bool {
+    match callee {
+        ir.Direct(f) => {
+            let at: u64 = int.widen(f)
+            if at < first_helper {
+                return unplaced_function(m, c, mut p, at)
+            }
+            let k = at - first_helper
+            if k >= list.len(p.helpers) {
+                return false
+            }
+            let (action, ty) = p.helpers[k]
+            if is_callback_variant(action) || adapts(action) {
+                return unplaced_function(m, c, mut p, int.widen(ty))
+            }
+            action == DISPATCH
+                || action == DATA_DECODE
+                || action == DATA_HOOK
+                || action == LIST_ORDER
+        }
+        ir.Indirect(..) | ir.Closure(..) => true,
+        ir.Runtime(..) | ir.TaskEntry(..) | ir.Import(..) => false,
+    }
+}
+
+fn resolve_direct_calls(m: source.syntax.Module, c: check.Checked, mut l: Lower, from: u64) {
+    if l.unplaced {
+        list.truncate(mut l.direct_calls, from)
+        return
+    }
+    let tasks = l.program.tasks && l.program.source_base != 0
+    let non_task_sited = !l.program.tasks && c.entry != None
+    if !tasks && !non_task_sited {
+        list.truncate(mut l.direct_calls, from)
+        return
+    }
+    for k in from .. list.len(l.direct_calls) {
+        let (b, inst_idx, cid) = l.direct_calls[k]
+        let idx: u64 = int.widen(cid)
+        if idx >= list.len(l.calls) {
+            continue
+        }
+        let row = l.calls[idx]
+        if row.fail == None || row.fail == l.loose {
+            continue
+        }
+        if !call_reaches_unplaced(m, c, mut l.program, l.first_helper, row.callee) {
+            continue
+        }
+        let orig = l.drafts[int.widen(b)].origins[int.widen(inst_idx)]
+        let call_at = ir.written_at(orig)
+        if call_at == 0 {
+            continue
+        }
+        if tasks {
+            if orig.site == 0 {
+                l.drafts[int.widen(b)].origins[
+                    int.widen(inst_idx)
+                ] = ir.origin(call_at, ir.cleaning(orig), call_at)
+            }
+            let site_word = ir.task_site(l.program.source_base, l.inlined, call_at)
+            if site_word != 0 {
+                ir.push(mut l.reached, (cid, site_word))
+            }
+        } else if orig.site == 0 && call_at > l.inline_row {
+            ir.push(mut l.sites, ir.empty_text())
+            ir.push(mut l.site_offsets, call_at)
+            let sid: u32 = ir.narrow(list.len(l.sites))
+            l.drafts[int.widen(b)].origins[
+                int.widen(inst_idx)
+            ] = ir.origin(sid, ir.cleaning(orig), call_at)
+        }
+    }
+    list.truncate(mut l.direct_calls, from)
+}
+
+fn place_reached(mut l: Lower) {
+    if !l.program.tasks || list.is_empty(l.reached) {
+        return
+    }
+    let reached = replace(mut l.reached, ir.empty_list())
+    let mut blocks: List[(u32, u64, ir.BlockId)] = ir.empty_list()
+    let prev_cur = l.cur
+    let prev_cleaning = l.cleaning
+    let prev_at = l.at
+    let prev_site = l.site
+    l.cleaning = false
+    l.at = 0
+    l.site = 0
+    for (cid, site) in reached {
+        let idx: u64 = int.widen(cid)
+        if idx >= list.len(l.calls) {
+            continue
+        }
+        let Some(to) = l.calls[idx].fail else {
+            continue
+        }
+        if Some(to) == l.loose {
+            continue
+        }
+        let mut target: Option[ir.BlockId] = None
+        for (old, word, reached_blk) in blocks {
+            if old == to.id && word == site {
+                target = Some(reached_blk)
+                break
+            }
+        }
+        let reached_blk = match target {
+            Some(found) => found,
+            None => {
+                let blk = block(mut l, 0)
+                l.cur = Some(blk)
+                let word = constant(mut l, site)
+                let _ = runtime1(mut l, "task_reached", word, 0, false)
+                jump0(mut l, to.id)
+                let bid = ir.BlockId(id: blk)
+                ir.push(mut blocks, (to.id, site, bid))
+                bid
+            }
+        }
+        l.calls[idx].fail = Some(reached_blk)
+    }
+    l.cur = prev_cur
+    l.cleaning = prev_cleaning
+    l.at = prev_at
+    l.site = prev_site
 }
 
 fn assemble(take l: Lower, mut p: Program) -> Result[ir.Body, String] {

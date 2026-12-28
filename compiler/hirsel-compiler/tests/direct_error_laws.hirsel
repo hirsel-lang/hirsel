@@ -515,3 +515,446 @@ fn object_references_refuse_a_corrupt_call_beside_packed_operations() {
             == Error((1, direct_check.Metadata(at: good[1].refs[0].insn))),
     )
 }
+
+fn normal_reachable_blocks(b: ir.Body) -> List[bool] {
+    let mut seen: List[bool] = list.new()
+    list.fill(mut seen, list.len(b.blocks), false)
+    if list.is_empty(b.blocks) {
+        return seen
+    }
+    let mut work: List[u64] = [0u64]
+    seen[0] = true
+    while let Some(id) = list.pop(mut work) {
+        match b.blocks[id].term {
+            ir.Jump(e) => {
+                let to: u64 = int.widen(b.edges[int.widen(e.id)].target.id)
+                if !seen[to] {
+                    seen[to] = true
+                    list.push(mut work, to)
+                }
+            }
+            ir.Branch(yes: y, no: n, ..) => {
+                for e in [y, n] {
+                    let to: u64 = int.widen(b.edges[int.widen(e.id)].target.id)
+                    if !seen[to] {
+                        seen[to] = true
+                        list.push(mut work, to)
+                    }
+                }
+            }
+            ir.Switch(arms: r, otherwise: o, ..) => {
+                for a in int.widen(r.start) .. ir.end(r) {
+                    let to: u64 = int.widen(b.edges[int.widen(b.arms[a].edge.id)].target.id)
+                    if !seen[to] {
+                        seen[to] = true
+                        list.push(mut work, to)
+                    }
+                }
+                let to: u64 = int.widen(b.edges[int.widen(o.id)].target.id)
+                if !seen[to] {
+                    seen[to] = true
+                    list.push(mut work, to)
+                }
+            }
+            ir.Return(..) | ir.Raise(..) | ir.Propagate | ir.Unreachable => {}
+        }
+    }
+    seen
+}
+
+fn block_calls_runtime(b: ir.Body, blk: u64, name: String) -> bool {
+    let r = b.blocks[blk].insts
+    for k in int.widen(r.start) .. ir.end(r) {
+        if let ir.Call(call: cid) = b.insts[k] {
+            let row = view b.calls[int.widen(cid.id)]
+            if let ir.Runtime(sp) = row.callee && ir.spelled(b, sp, name) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn is_core_unit(m: source.syntax.Module, unit: String) -> bool {
+    for u in m.units {
+        if u.name == unit && u.package == check.CORE_PACKAGE {
+            return true
+        }
+    }
+    false
+}
+
+fn check_with_core(
+    take core_src: String,
+    take main_src: String,
+) -> Result[(source.syntax.Module, check.Checked), String] {
+    let mut m = scope_read(
+        [scope_package("app@1", "app", [])],
+        ["core/helper.hirsel", "main.hirsel"],
+        [(check.CORE_PACKAGE, ["helper"], take core_src), (2u32, ["main"], take main_src)],
+    )?
+    let c = match check.check(mut m) {
+        Ok(take checked) => take checked,
+        Error(r) => return Error("check failed: \(r.message) at \(r.span.start)+\(r.span.len)"),
+    }
+    Ok((take m, take c))
+}
+
+@test
+fn core_reached_task_ir_is_cold_path_only_and_stamps_caller_site() -> Result[(), String] {
+    let core_src =
+        #|pub fn leaf(a: u64, b: u64) -> u64 {
+        #|    let mut acc = int.div_euclid(a, b)
+        #|    let mut i = 0u64
+        #|    while i < b {
+        #|        acc = acc + int.div_euclid(a + i, b)
+        #|        i = i + 1
+        #|    }
+        #|    acc
+        #|}
+        #|pub fn outer(a: u64, b: u64) -> u64 {
+        #|    let mut acc = leaf(a, b)
+        #|    let mut i = 0u64
+        #|    while i < b {
+        #|        acc = acc + leaf(a + i, b)
+        #|        i = i + 1
+        #|    }
+        #|    acc
+        #|}
+        #|pub fn tiny(a: u64, b: u64) -> u64 {
+        #|    int.div_euclid(a, b)
+        #|}
+        #|pub fn apply(f: fn(u64) -> u64, x: u64) -> u64 {
+        #|    let mut acc = f(x)
+        #|    let mut i = 0u64
+        #|    while i < x {
+        #|        acc = acc + f(x + i)
+        #|        i = i + 1
+        #|    }
+        #|    acc
+        #|}
+        #|
+    let task_src =
+        #|fn indirect_div(f: fn(u64, u64) -> u64, a: u64, b: u64) -> u64 {
+        #|    f(a, b)
+        #|}
+        #|fn user_cb(x: u64) -> u64 {
+        #|    int.div_euclid(x, 1u64)
+        #|}
+        #|fn spawn_div(d: u64) -> u64 {
+        #|    core.helper.outer(10u64, d)
+        #|}
+        #|fn user_calls(a: u64, b: u64, flag: bool, s: String) -> u64 {
+        #|    let q = core.helper.outer(a, b) + core.helper.tiny(a, b)
+        #|    let op: fn(u64, u64) -> u64 = if flag { core.helper.outer } else { int.rem_euclid }
+        #|    let r = indirect_div(op, a, b)
+        #|    let c = core.helper.apply(user_cb, b)
+        #|    let x = option.unwrap(if flag { Some(q) } else { None })
+        #|    let y = result.unwrap(if flag { Ok(r) } else { Error("bad") })
+        #|    let part = string.slice(s, 0, b)
+        #|    x + y + c + string.byte_len(part)
+        #|}
+        #|pub fn main(t: Tasks) -> Result[(), Exit] waits {
+        #|    let job = task.spawn(t, bytes 4096, 2u64, spawn_div)
+        #|    let _ = task.join(take job)
+        #|    let _ = user_calls(10, 2, true, "hello")
+        #|    Ok(())
+        #|}
+        #|
+    let (tm, tc) = check_with_core(clone(core_src), take task_src)?
+    let grants: List[native.Grant] = [option.unwrap(native.grant("Tasks"))]
+    let mut task_warm = native.session()
+    for target in [member.X86_64Linux, member.Aarch64Linux] {
+        let _ = native.standalone_target(mut task_warm, tm, tc, grants, target)
+            ?=> |why| "task standalone \(why)"
+    }
+    let mut darwin_warm = native.session()
+    let _ = native.shell_target(mut darwin_warm, tm, tc, grants, member.Aarch64Darwin, true)
+        ?=> |why| "task darwin \(why)"
+    win_pe_compiles(tm, tc, grants)?
+    let mut x86_warm = native.session()
+    let _ = native.standalone_target(mut x86_warm, tm, tc, grants, member.X86_64Linux)
+        ?=> |why| "task x86 \(why)"
+    let mut saw_user_reached = false
+    let mut saw_core_body = false
+    for i in 0u64 .. list.len(x86_warm.inputs.rows) {
+        let row = view x86_warm.inputs.rows[i]
+        let b = view native.input_body(row)
+        if let native.Named(unit: u, name: n) = native.input_definition(row) {
+            if n == "user_calls" || n == "indirect_div" || n == "spawn_div" {
+                let normal = normal_reachable_blocks(b)
+                let mut fail_targets: List[bool] = list.new()
+                list.fill(mut fail_targets, list.len(b.blocks), false)
+                for call in b.calls {
+                    if let Some(to) = call.fail {
+                        fail_targets[int.widen(to.id)] = true
+                    }
+                    if let ir.Runtime(sp) = call.callee && ir.spelled(b, sp, "task_reached") {
+                        assert(call.fail == None)
+                        assert(direct.is_clean(b, call))
+                    }
+                }
+                for blk in 0u64 .. list.len(b.blocks) {
+                    if block_calls_runtime(b, blk, "task_reached") {
+                        saw_user_reached = true
+                        assert(blk != 0)
+                        assert(!normal[blk])
+                        assert(fail_targets[blk])
+                    }
+                }
+            }
+            if is_core_unit(tm, u) {
+                saw_core_body = true
+                for blk in 0u64 .. list.len(b.blocks) {
+                    assert(!block_calls_runtime(b, blk, "task_reached"))
+                    if n == "leaf" || n == "outer" {
+                        assert(b.raises[blk] == 0)
+                    }
+                }
+                for o in b.origins {
+                    if n == "leaf" || n == "outer" {
+                        assert(o.site == 0)
+                    } else {
+                        assert(o.site == 0 || (int.widen::[u32, u64](o.site) >> ir.INLINE_SITE) > 0)
+                    }
+                }
+            }
+        }
+    }
+    assert(saw_user_reached)
+    assert(saw_core_body)
+
+    let plain_src =
+        #|fn indirect_div(f: fn(u64, u64) -> u64, a: u64, b: u64) -> u64 {
+        #|    f(a, b)
+        #|}
+        #|fn user_cb(x: u64) -> u64 {
+        #|    int.div_euclid(x, 1u64)
+        #|}
+        #|fn user_calls(a: u64, b: u64, flag: bool, s: String) -> u64 {
+        #|    let q = core.helper.outer(a, b) + core.helper.tiny(a, b)
+        #|    let op: fn(u64, u64) -> u64 = if flag { core.helper.outer } else { int.rem_euclid }
+        #|    let r = indirect_div(op, a, b)
+        #|    let c = core.helper.apply(user_cb, b)
+        #|    let x = option.unwrap(if flag { Some(q) } else { None })
+        #|    let y = result.unwrap(if flag { Ok(r) } else { Error("bad") })
+        #|    let part = string.slice(s, 0, b)
+        #|    x + y + c + string.byte_len(part)
+        #|}
+        #|pub fn main() -> Result[(), Exit] {
+        #|    let _ = user_calls(10, 2, true, "hello")
+        #|    Ok(())
+        #|}
+        #|
+    let (pm, pc) = check_with_core(take core_src, take plain_src)?
+    let mut plain_warm = native.session()
+    for target in [member.X86_64Linux, member.Aarch64Linux] {
+        let _ = native.standalone_target(mut plain_warm, pm, pc, [], target)
+            ?=> |why| "plain standalone \(why)"
+    }
+    let mut plain_darwin = native.session()
+    let _ = native.shell_target(mut plain_darwin, pm, pc, [], member.Aarch64Darwin, true)
+        ?=> |why| "plain darwin \(why)"
+    win_pe_compiles(pm, pc, [])?
+    let mut plain_x86 = native.session()
+    let _ = native.standalone_target(mut plain_x86, pm, pc, [], member.X86_64Linux)
+        ?=> |why| "plain x86 \(why)"
+    let mut saw_plain_user_sites = false
+    let mut saw_plain_core = false
+    for i in 0u64 .. list.len(plain_x86.inputs.rows) {
+        let row = view plain_x86.inputs.rows[i]
+        let b = view native.input_body(row)
+        if let native.Named(unit: u, name: n) = native.input_definition(row) {
+            if n == "user_calls" || n == "indirect_div" {
+                for blk in 0u64 .. list.len(b.blocks) {
+                    assert(!block_calls_runtime(b, blk, "task_reached"))
+                }
+                for site in b.sites {
+                    if !string.is_empty(site) {
+                        saw_plain_user_sites = true
+                        assert(!string.contains(site, "core/"))
+                        assert(!string.contains(site, "core@1/"))
+                        assert(!string.contains(site, "<std_codecs>"))
+                    }
+                }
+            }
+            if is_core_unit(pm, u) {
+                saw_plain_core = true
+                if n == "leaf" || n == "outer" {
+                    assert(list.is_empty(b.sites))
+                    for o in b.origins {
+                        assert(o.site == 0)
+                    }
+                } else {
+                    for site in b.sites {
+                        if !string.is_empty(site) {
+                            assert(!string.contains(site, "core/"))
+                            assert(!string.contains(site, "core@1/"))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert(saw_plain_user_sites)
+    assert(saw_plain_core)
+    Ok(())
+}
+
+fn isolate_first_site(work: fn()) -> Site {
+    let Ok(Error(causes)) = isolate(work) else {
+        fail("expected isolated failure")
+    }
+    for cause in causes {
+        assert(cause.site != unknown_site())
+        return cause.site
+    }
+    fail("expected at least one cause")
+}
+
+fn user_failing_order(a: u64, b: u64) -> Order {
+    if a != b {
+        fail("callback failure")
+    }
+    Equal
+}
+
+fn core_div_indirect(f: fn(u64, u64) -> u64, a: u64, b: u64) -> u64 {
+    f(a, b)
+}
+
+resource type CoreFailDrop {
+    d: u64
+} drop(b) {
+    let _ = int.div_euclid(1u64, b.d)
+}
+
+@test
+fn core_failure_reports_caller_site_across_direct_inlined_indirect_and_nested_calls() {
+    let opt_a = isolate_first_site(
+        fn() {
+            let v: Option[u64] = None
+            let _ = option.unwrap(v)
+        },
+    )
+    let opt_b = isolate_first_site(
+        fn() {
+            let v: Option[u64] = None
+            let _ = option.unwrap(v)
+        },
+    )
+    assert(opt_a != opt_b)
+
+    let res_a = isolate_first_site(
+        fn() {
+            let v: Result[u64, String] = Error("e1")
+            let _ = result.unwrap(v)
+        },
+    )
+    let res_b = isolate_first_site(
+        fn() {
+            let v: Result[u64, String] = Error("e2")
+            let _ = result.unwrap(v)
+        },
+    )
+    assert(res_a != res_b)
+
+    let div_a = isolate_first_site(
+        fn() {
+            let _ = int.div_euclid(1u64, 0u64)
+        },
+    )
+    let div_b = isolate_first_site(
+        fn() {
+            let _ = int.div_euclid(1u64, 0u64)
+        },
+    )
+    assert(div_a != div_b)
+
+    let slice_a = isolate_first_site(
+        fn() {
+            let _ = string.slice("ab", 0, 9)
+        },
+    )
+    let slice_b = isolate_first_site(
+        fn() {
+            let _ = string.slice("ab", 0, 9)
+        },
+    )
+    assert(slice_a != slice_b)
+
+    let bounds_a = isolate_first_site(
+        fn() {
+            let mut xs: List[u64] = [1, 2]
+            let _ = list.remove(mut xs, 5)
+        },
+    )
+    let bounds_b = isolate_first_site(
+        fn() {
+            let mut xs: List[u64] = [1, 2]
+            let _ = list.remove(mut xs, 5)
+        },
+    )
+    assert(bounds_a != bounds_b)
+
+    let ind_a = isolate_first_site(
+        fn() {
+            let f: fn(u64, u64) -> u64 = int.div_euclid
+            let _ = f(1u64, 0u64)
+        },
+    )
+    let ind_b = isolate_first_site(
+        fn() {
+            let f: fn(u64, u64) -> u64 = int.div_euclid
+            let _ = f(1u64, 0u64)
+        },
+    )
+    assert(ind_a != ind_b)
+
+    let wrap_a = isolate_first_site(
+        fn() {
+            let _ = core_div_indirect(int.div_euclid, 1u64, 0u64)
+        },
+    )
+    let wrap_b = isolate_first_site(
+        fn() {
+            let _ = core_div_indirect(int.div_euclid, 1u64, 0u64)
+        },
+    )
+    assert(wrap_a == wrap_b)
+
+    let cb_a = isolate_first_site(
+        fn() {
+            let mut xs: List[u64] = [2, 1]
+            list.sort_stable(mut xs, user_failing_order)
+        },
+    )
+    let cb_b = isolate_first_site(
+        fn() {
+            let mut xs: List[u64] = [2, 1]
+            list.sort_stable(mut xs, user_failing_order)
+        },
+    )
+    assert(cb_a == cb_b)
+}
+
+@test
+fn core_failure_in_cleanup_preserves_caller_sites() {
+    let Ok(Error(cleanup_causes)) = isolate(
+        fn() {
+            let _guard = match CoreFailDrop(d: 0) {
+                Ok(g) => g,
+                Error(_) => fail("guard alloc"),
+            }
+            fail("primary")
+        },
+    ) else {
+        fail("expected cleanup failure")
+    }
+    let mut sites: List[Site] = list.new()
+    for cause in cleanup_causes {
+        assert(cause.site != unknown_site())
+        list.push(mut sites, cause.site)
+    }
+    assert(list.len(sites) == 2 && sites[0] != sites[1])
+}
