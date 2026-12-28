@@ -16,15 +16,15 @@ fn fixture(d: Dir) -> Result[(), String] waits {
 }
 
 @test
-fn depot_s3_requires_https_and_a_numeric_tls_peer(root: Dir) -> Result[(), String] waits {
+fn depot_s3_validates_the_endpoint_and_numeric_peer(root: Dir) -> Result[(), String] waits {
     let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
     let d = std.dir.create_temp(root, mut name) ?=> |_| "cannot create fixture"
-    let output = depot_s3_requires_https_and_a_numeric_tls_peer_in(d)
+    let output = depot_s3_validates_the_endpoint_and_numeric_peer_in(d)
     std.dir.remove_all(root, name) ?=> |_| "cannot remove fixture"
     take output
 }
 
-fn depot_s3_requires_https_and_a_numeric_tls_peer_in(d: Dir) -> Result[(), String] waits {
+fn depot_s3_validates_the_endpoint_and_numeric_peer_in(d: Dir) -> Result[(), String] waits {
     fixture(d)?
     let c = load(host.read_only(d))?
     assert(
@@ -41,9 +41,9 @@ fn depot_s3_requires_https_and_a_numeric_tls_peer_in(d: Dir) -> Result[(), Strin
         file,
         value,
     ) in [
-        ("endpoint", b"http://objects.example.test"),
+        ("endpoint", b"not a URL"),
         ("endpoint", b"https://user@objects.example.test"),
-        ("endpoint", b"https://objects.example.test/path"),
+        ("endpoint", b"https://objects.example.test:65536"),
         ("s3.addr", b"192.0.2.1:80"),
         ("s3.addr", b"objects.example.test:443"),
         ("bucket", b"../elsewhere"),
@@ -131,7 +131,8 @@ fn depot_s3_path_style_sigv4_in(d: Dir) -> Result[(), String] waits {
         }
         assert(value == string.as_bytes(expected))
         let mut wire_data: Bytes = list.with_capacity(std.http_client.HEAD_BYTES)
-        let _ = std.http_client.encode_request(mut wire_data, c.name, req) ?=> |_| "request refused"
+        let _ = std.http_client.encode_request(mut wire_data, c.authority, req)
+            ?=> |_| "request refused"
         let raw = option.unwrap(string.view_utf8(wire_data))
         assert(string.contains(raw, "Host: objects.example.test\r\n"))
         if let Partial(_, _) = op {
@@ -143,6 +144,94 @@ fn depot_s3_path_style_sigv4_in(d: Dir) -> Result[(), String] waits {
         }
         assert(string.contains(raw, expected))
     }
+
+    // Independent known answers for the wire authority and request-target together.
+    for (
+        url,
+        peer,
+        authority,
+        target,
+        signature,
+    ) in [
+        (
+            "http://127.0.0.1:9000",
+            "127.0.0.1:9000",
+            "127.0.0.1:9000",
+            "/artifacts/p-abc",
+            "b6b4c09b6355593711b98810bfe8706141901d3ebd6ed17b22e20bc6fe3a36bf",
+        ),
+        (
+            "http://[::1]:8080/",
+            "[::1]:8080",
+            "[::1]:8080",
+            "/artifacts/p-abc",
+            "cb6e72caf86828b28b41e7184d39a797794ff1afe33b7a874186f21143a267e3",
+        ),
+        (
+            "http://s3",
+            "127.0.0.1:80",
+            "s3",
+            "/artifacts/p-abc",
+            "afcf86603cf55c600a494dabacf713ab2453f1aaaa041e9e291d4f39ec270d2e",
+        ),
+        (
+            "https://artifacts.s3:8443/root/",
+            "127.0.0.1:8443",
+            "artifacts.s3:8443",
+            "/root/p-abc",
+            "1a51d1533e077b47580e5061b31864ba26b6c412c114aee5a11ff7f5d7488516",
+        ),
+    ] {
+        std.file.replace(d, "endpoint", string.as_bytes(url)) ?=> |_| "cannot set endpoint"
+        std.file.replace(d, "s3.addr", string.as_bytes(peer)) ?=> |_| "cannot set peer"
+        let at = load(d)?
+        let req = signed_request(at, key, 0, "p-abc", b"", Read) ?=> |_| "cannot sign GET"
+        assert(req.target == target)
+        let mut wire_data: Bytes = list.with_capacity(std.http_client.HEAD_BYTES)
+        let _ = std.http_client.encode_request(mut wire_data, at.authority, req)
+            ?=> |_| "request refused"
+        let raw = option.unwrap(string.view_utf8(wire_data))
+        assert(string.contains(raw, "Host: \(authority)\r\n"))
+        assert(string.contains(raw, "Signature=\(signature)\r\n"))
+    }
+
+    // AWS Signature Version 4, S3 single chunk example, GET Object (2013-05-24).
+    for (
+        file,
+        value,
+    ) in [
+        ("endpoint", "https://examplebucket.s3.amazonaws.com"),
+        ("s3.addr", "192.0.2.1:443"),
+        ("region", "us-east-1"),
+        ("access_key_id", "AKIAIOSFODNN7EXAMPLE"),
+        ("bucket", "examplebucket"),
+    ] {
+        std.file.replace(d, file, string.as_bytes(value)) ?=> |_| "cannot write example"
+    }
+    let aws = load(d)?
+    let sample = result.unwrap(secret.seal(b"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "kdf"))
+    let get = signed_request(aws, sample, 1369353600000, "test.txt", b"", Partial(0, 10))
+        ?=> |_| "cannot sign AWS example"
+    assert(get.target == "/test.txt")
+    let mut encoded: Bytes = list.with_capacity(std.http_client.HEAD_BYTES)
+    let _ = std.http_client.encode_request(mut encoded, aws.authority, get)
+        ?=> |_| "invalid AWS example"
+    let text = option.unwrap(string.view_utf8(encoded))
+    assert(string.contains(text, "Host: examplebucket.s3.amazonaws.com\r\n"))
+    assert(string.contains(
+        text,
+        "Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41\r\n",
+    ))
+    let listing = signed_request(
+        aws,
+        sample,
+        1369353600000,
+        "",
+        b"",
+        List(prefix: "p-", after: "", keys: 10),
+    )
+        ?=> |_| "cannot sign listing"
+    assert(listing.target == "/?list-type=2&max-keys=10&prefix=p-")
     Ok(())
 }
 

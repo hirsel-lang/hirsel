@@ -37,6 +37,18 @@ from lower tiers and HEAD is separate. A connection serves at most 64
 reads with 500 ms for the next header. A write or a refusal other than 404
 closes it.
 
+## S3 addresses
+
+Set `CONFIG/endpoint` to an HTTP or HTTPS URL. Set `CONFIG/s3.addr` to the
+numeric peer with the same port (80 for HTTP and 443 for HTTPS when omitted).
+HTTPS checks the endpoint host against `CONFIG/roots.pem`. HTTP needs no roots.
+The App network grant is unchanged.
+
+With `artifacts` in `CONFIG/bucket`, `http://s3:9000/base` signs and requests
+`/base/artifacts/KEY`. Supply `http://artifacts.s3:9000/base` to use virtual
+hosting and request `/base/KEY`. In either case the signed Host includes the
+explicit port. Omit credentials, query and fragment from the endpoint.
+
 ## Removing abandoned packs
 
 The S3 entries leave every pack in place by default. To enable cleanup,

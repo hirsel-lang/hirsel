@@ -2,11 +2,13 @@
 // socket is separate, so the depot never needs a resolver grant.
 pub type Config: send {
     name: String,
+    authority: String,
+    root: String,
     aws_region: String,
     bucket: String,
     id: String,
     address: Addr,
-    trust: Trust,
+    trust: Option[Trust],
     sweep: bool,
 }
 
@@ -38,21 +40,44 @@ fn label(value: String, dots: bool) -> bool {
 
 pub fn load(d: Dir) -> Result[Config, String] waits {
     let endpoint = fleet.setting(d, "endpoint")?
-    let Some(base) = string.strip_prefix(endpoint, "https://") else {
-        return Error("S3 requires HTTPS")
+    let invalid = "invalid S3 endpoint URL"
+    let uri = std.uri.parse(endpoint) ?=> |_| invalid
+    let Some(scheme) = uri.scheme else {
+        return Error(invalid)
     }
-    let name = if let Some(hostname) = string.strip_suffix(base, "/") {
-        clone(hostname)
-    } else {
-        clone(base)
+    let secure = match string.slice(endpoint, scheme.start, scheme.end) {
+        "http" => false,
+        "https" => true,
+        _ => return Error("S3 endpoint needs HTTP or HTTPS"),
+    }
+    let host_span = match uri.host {
+        Some(Name(span)) | Some(Ip6(span)) => span,
+        None => return Error(invalid),
+    }
+    let name = string.slice(endpoint, host_span.start, host_span.end)
+    if name == "" || uri.userinfo != None || uri.query != None || uri.fragment != None {
+        return Error(invalid)
+    }
+    let authority = string.slice(endpoint, scheme.end + 3, uri.path.start)
+    if !std.http.valid_authority(string.as_bytes(authority)) {
+        return Error(invalid)
     }
     let aws_region = fleet.setting(d, "region")?
     let bucket = fleet.setting(d, "bucket")?
     let id = fleet.setting(d, "access_key_id")?
     let addr = std.net.parse_addr(fleet.setting(d, "s3.addr")?) ?=> |_| "invalid S3 address"
-    if addr.port != 443
-        || !label(name, true)
-        || !label(aws_region, false)
+    let port = option.unwrap_or(
+        std.uri.port_number(endpoint, uri),
+        if secure {
+            443
+        } else {
+            80
+        },
+    )
+    if addr.port != port || port == 0 {
+        return Error("s3.addr must use the S3 endpoint port")
+    }
+    if !label(aws_region, false)
         || !label(bucket, true)
         || string.byte_len(bucket) < 3
         || string.byte_len(bucket) > 63 {
@@ -69,10 +94,24 @@ pub fn load(d: Dir) -> Result[Config, String] waits {
             return Error("invalid S3 key identifier")
         }
     }
-    let mut roots: Bytes = []
-    std.file.read_bounded(d, mut roots, "roots.pem", 1048576) ?=> |_| "cannot read S3 roots"
-    if list.is_empty(roots) {
-        return Error("empty S3 roots")
+    let trust: Option[Trust] = if secure {
+        let mut roots: Bytes = []
+        std.file.read_bounded(d, mut roots, "roots.pem", 1048576) ?=> |_| "cannot read S3 roots"
+        if list.is_empty(roots) {
+            return Error("empty S3 roots")
+        }
+        Some(Roots(take roots))
+    } else {
+        None
+    }
+    // A virtual-host URL already names the bucket. Never repeat it in the target.
+    let path = string.slice(endpoint, uri.path.start, uri.path.end)
+    let mut root = match string.strip_suffix(path, "/") {
+        Some(base) => clone(base),
+        None => clone(path),
+    }
+    if !string.starts_with(name, "\(bucket).") {
+        string.push(mut root, "/\(bucket)")
     }
     let mut sweep_setting = string.new()
     let sweep = match std.file.read_string_bounded(d, mut sweep_setting, "s3.sweep", 32) {
@@ -93,11 +132,13 @@ pub fn load(d: Dir) -> Result[Config, String] waits {
     }
     Ok(Config(
         name: clone(name),
+        authority: clone(authority),
+        root: take root,
         aws_region: take aws_region,
         bucket: take bucket,
         id: take id,
         address: addr,
-        trust: Roots(take roots),
+        trust: take trust,
         sweep,
     ))
 }
@@ -166,14 +207,20 @@ fn signed_request(
         } else {
             "&start-after=\(after)"
         }
-        ("/\(c.bucket)", "list-type=2&max-keys=\(keys)&prefix=\(prefix)\(start)")
+        (
+            if c.root == "" {
+                "/"
+            } else {
+                clone(c.root)
+            }, "list-type=2&max-keys=\(keys)&prefix=\(prefix)\(start)",
+        )
     } else {
-        ("/\(c.bucket)/\(name)", "")
+        ("\(c.root)/\(name)", "")
     }
     let (day, stamp) = timestamp(ms)?
     let hash = std.sha256.hex(data)
     let mut names = "host;"
-    let mut fields = "host:\(c.name)\n"
+    let mut fields = "host:\(c.authority)\n"
     let mut headers: List[std.http_client.Header] = []
     if let Partial(lo, end) = op {
         let value = "bytes=\(lo)-\(end-1)"
@@ -231,10 +278,25 @@ fn exchange(
 ) -> Result[client.Response, u16] waits {
     let req = signed_request(c, key, host.wall_ms(clock), name, data, op)?
     let until = std.clock.deadline_after_ms(host.mono_ns(clock), 60000)
-    Ok(
-        client.send_https(n, clock, c.address, c.name, c.name, c.trust, req, data, limit, until)
-            ?=> |_| 502u16,
-    )
+    if let Some(trust) = c.trust {
+        return Ok(
+            client.send_https(
+                n,
+                clock,
+                c.address,
+                c.authority,
+                c.name,
+                trust,
+                req,
+                data,
+                limit,
+                until,
+            )
+                ?=> |_| 502u16,
+        )
+    }
+    let mut conn = std.http_client.dial(n, c.address, c.authority, clock, req, until) ?=> |_| 502u16
+    Ok(client.complete(mut conn, data, limit) ?=> |_| 502u16)
 }
 
 fn partial_reply(
