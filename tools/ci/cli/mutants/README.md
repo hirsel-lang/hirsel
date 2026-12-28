@@ -31,7 +31,7 @@ the full expected verdict transcript (including exact `InvalidCoreIr` reasons)
 and at least one acceptance flip per rule:
 
 - `set_prov` (`partial_loans.hirsel`): removes partial-source recovery.
-- `join_partial_prov` (`partial_loans.hirsel`): refuses identical direct roots with an empty field path.
+- `join_partial_prov` (`partial_loans.hirsel`): refuses to join direct origins of one parameter when the first has an empty field path.
 - `origin_anchored_for` (`partial_loans.hirsel`): compares only path lengths for swapped views.
 - `check_access_overlap` (`core_facts.hirsel`): ignores overlapping call arguments.
 
