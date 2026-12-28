@@ -15,12 +15,8 @@ JWK thumbprints ([RFC 7638](https://www.rfc-editor.org/rfc/rfc7638),
 ```
 pub type Alg: key = Hs256 | EdDsa | Es256 | Rs256 | Hs384 | Hs512 | Es384 | Ps256
 pub type KeySelection: key = UniqueKid | TryCandidates
-pub type CryptoOptions: shareable + send {
-    ed25519: ed25519.VerifyOptions, rsa: rsa.VerifyOptions
-}
 pub type Allow: shareable + send {
-    first: Alg, rest: List[Alg], selection: KeySelection, max_token: u64,
-    crypto: CryptoOptions
+    first: Alg, rest: List[Alg], selection: KeySelection, max_token: u64
 }
 pub type Claim: send = Iss | Aud | Exp
 pub opaque type PublicKey: shareable + send
@@ -32,11 +28,8 @@ pub type Error = Malformed(Fault) | UnsupportedAlg | UnsupportedCrit | WrongKey
     | BadKey | UnsupportedKey | PrivateKey | Denied | Sign(KeyError)
 pub fn alg_name(a: Alg) -> String noalloc
 pub fn parse_alg(s: String) -> Option[Alg] noalloc
-pub fn crypto_defaults() -> CryptoOptions noalloc
 pub fn allow(a: Alg) -> Allow noalloc
 pub fn allow_many(first: Alg, take rest: List[Alg]) -> Allow noalloc
-pub fn allow_with_options(a: Alg, take options: CryptoOptions) -> Allow noalloc
-pub fn allow_many_with_options(first: Alg, take rest: List[Alg], take options: CryptoOptions) -> Allow noalloc
 pub fn with_alg(take k: HmacKey, alg: Alg) -> Result[HmacKey, Error] noalloc
 pub fn p256_key(x: Bytes, y: Bytes) -> Result[PublicKey, Error]
 pub fn p384_key(x: Bytes, y: Bytes) -> Result[PublicKey, Error]
@@ -101,26 +94,13 @@ pub fn public_thumbprint(k: PublicKey) -> String
 | `Hs256` | `HS256` | `secret.jws_hmac_verify`, 32-byte tag | `secret.jws_hmac_sign`, key at least 32 bytes |
 | `Hs384` | `HS384` | `secret.jws_hmac_verify`, 48-byte tag | `secret.jws_hmac_sign`, key at least 48 bytes |
 | `Hs512` | `HS512` | `secret.jws_hmac_verify`, 64-byte tag | `secret.jws_hmac_sign`, key at least 64 bytes |
-| `EdDsa` | `EdDSA` (Ed25519 only, [RFC 8037](https://www.rfc-editor.org/rfc/rfc8037)) | `ed25519.verify_with_options`, 64-byte signature | `secret.sign` (`sign(ed25519)`, PKCS#8) |
+| `EdDsa` | `EdDSA` (Ed25519 only, [RFC 8037](https://www.rfc-editor.org/rfc/rfc8037)) | `ed25519.verify`, 64-byte signature | `secret.sign` (`sign(ed25519)`, PKCS#8) |
 | `Es256` | `ES256` | `p256.verify`, 64-byte P1363 `r‖s` | `secret.sign` (`sign(p256)`, PKCS#8) |
 | `Es384` | `ES384` | `p384.verify`, 96-byte P1363 `r‖s` | verification only (`UnsupportedAlg`) |
-| `Rs256` | `RS256` | `rsa.verify_with_options` with PKCS#1 SHA-256, signature as long as `n` | `secret.sign` (`sign(rs256)`, PKCS#8) |
-| `Ps256` | `PS256` | `rsa.verify_with_options` with PSS SHA-256, signature as long as `n` | verification only (`UnsupportedAlg`) |
+| `Rs256` | `RS256` | `rsa.verify_pkcs1_sha256`, signature as long as `n` | `secret.sign` (`sign(rs256)`, PKCS#8) |
+| `Ps256` | `PS256` | `rsa.verify_pss_sha256`, signature as long as `n` | verification only (`UnsupportedAlg`) |
 
 `RS384`, `RS512`, `PS384`, `PS512`, `ES512` and signing for `Es384`/`Ps256` follow [core Open item 3](../../../docs/spec/core.md).
-
-## Crypto profiles
-
-`allow` and `allow_many` carry the strict profile returned by `crypto_defaults`. It uses
-`ed25519.Strict`, RSA `min_modulus_bits: 2048`, `max_modulus_bits: 8192`,
-`max_exponent: 0xffffffff`, PKCS#1 `allow_missing_null: false` and digest-length PSS
-salts (`PssDigest`). Use `allow_with_options` or `allow_many_with_options` to carry an
-explicit `CryptoOptions` profile through direct, JWK and JWK Set verification. The
-Ed25519 profile may be `Strict` or `Zip215`. RSA profiles select inclusive modulus
-limits and an exponent ceiling, and may opt into a missing PKCS#1 `NULL` or an exact
-PSS salt length. The key readers retain structural checks only. They require a 32-byte
-Ed25519 key or a canonical unsigned, nonempty, odd RSA modulus and exponent with
-`e >= 3`. Signature length is checked against the modulus before RSA verification.
 
 ## Invariants
 
@@ -210,10 +190,9 @@ header has been fully admitted, and claims are read only after the signature ver
   a set holding one is refused as a whole: a published key set that leaks a private key is
   a configuration error, not a key to skip.
 - An `oct` key must be at least 32 bytes (RFC 7518 §3.2). A pinned `alg` outside the key's
-  family is `BadKey`. RSA moduli and exponents use minimal unsigned encodings. Moduli are nonempty and odd.
-  Exponents are nonempty, odd and at least 3. Their size and numeric limits are enforced
-  by the RSA profile at verification time. Ed25519 keys are exactly 32 bytes. `Strict`
-  rejects weak points while `Zip215` permits the encodings that its verifier accepts. P-256 and P-384 coordinates are validated by
+  family is `BadKey`. RSA moduli are odd, have 2048 to 8192 significant bits and
+  use minimal unsigned encodings. RSA exponents are odd and at least 3. Ed25519
+  keys with small order give `BadKey`. P-256 and P-384 coordinates are validated by
   `core.p256.valid_point` and `core.p384.valid_point` (below the field prime and on the
   curve, SEC 1 §3.2.2.1); any other pair gives `BadKey`.
 - Signing keys are `Secret[Bytes]`s: `signer(alg, random, key)` takes a sealed HMAC key or PKCS#8 private

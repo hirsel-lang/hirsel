@@ -6,21 +6,12 @@ pub type Alg: key = Hs256 | EdDsa | Es256 | Rs256 | Hs384 | Hs512 | Es384 | Ps25
 /// or all keys when the token has no kid. Both enforce algorithm and family.
 pub type KeySelection: key = UniqueKid | TryCandidates
 
-/// Signature verification profiles carried by an `Allow` policy. RSA digest
-/// selection follows the JWS algorithm; its bounds and padding exceptions are
-/// caller-configurable and default to the strict profile below.
-pub type CryptoOptions: shareable + send {
-    ed25519: ed25519.VerifyOptions,
-    rsa: rsa.VerifyOptions
-}
-
 /// Accepted algorithms, key selection and the compact token byte limit.
 pub type Allow: shareable + send {
     first: Alg,
     rest: List[Alg],
     selection: KeySelection,
-    max_token: u64,
-    crypto: CryptoOptions
+    max_token: u64
 }
 
 /// Why a structure was refused before any key was used.
@@ -143,24 +134,6 @@ pub const DEFAULT_MAX_TOKEN: u64 = 65536
 /// Default JWK or JWK Set document limit, in bytes.
 pub const DEFAULT_MAX_JWKS: u64 = 1048576
 
-fn default_crypto() -> CryptoOptions noalloc {
-    CryptoOptions(
-        ed25519: Strict,
-        rsa: rsa.VerifyOptions(
-            digest: Sha256,
-            padding: Pkcs1(allow_missing_null: false),
-            min_modulus_bits: 2048,
-            max_modulus_bits: 8192,
-            max_exponent: 0xffffffff,
-        ),
-    )
-}
-
-/// The strict public-key verification profile used by `allow` and `allow_many`.
-pub fn crypto_defaults() -> CryptoOptions noalloc {
-    default_crypto()
-}
-
 /// The JWS "alg" spelling, a static literal: the call allocates nothing.
 pub fn alg_name(a: Alg) -> String noalloc {
     match a {
@@ -244,33 +217,7 @@ pub fn allow(a: Alg) -> Allow noalloc {
 
 /// An allowlist of `first` together with any additional algorithms in `rest`.
 pub fn allow_many(first: Alg, take rest: List[Alg]) -> Allow noalloc {
-    Allow(
-        first: first,
-        rest: take rest,
-        selection: UniqueKid,
-        max_token: DEFAULT_MAX_TOKEN,
-        crypto: default_crypto(),
-    )
-}
-
-/// An allowlist with a caller-selected public-key verification profile.
-pub fn allow_with_options(a: Alg, take options: CryptoOptions) -> Allow noalloc {
-    allow_many_with_options(a, list.new(), take options)
-}
-
-/// An allowlist with a caller-selected public-key verification profile.
-pub fn allow_many_with_options(
-    first: Alg,
-    take rest: List[Alg],
-    take options: CryptoOptions,
-) -> Allow noalloc {
-    Allow(
-        first: first,
-        rest: take rest,
-        selection: UniqueKid,
-        max_token: DEFAULT_MAX_TOKEN,
-        crypto: take options,
-    )
+    Allow(first: first, rest: take rest, selection: UniqueKid, max_token: DEFAULT_MAX_TOKEN)
 }
 
 fn allowed(accept: Allow, a: Alg) -> bool noalloc {
@@ -282,14 +229,14 @@ pub fn hmac_key(take key: Secret[Bytes]) -> HmacKey noalloc {
     HmacKey(key: take key, alg: None, kid: None)
 }
 
-/// An Ed25519 public key: 32 bytes (RFC 8032 section 5.1.5). Small-order and
-/// noncanonical points are admitted here so an explicit Zip215 policy can use them.
+/// An Ed25519 public key: 32 bytes (RFC 8032 section 5.1.5), excluding the small-order and
+/// noncanonical points `ed25519.weak_point` names.
 pub fn ed25519_key(take x: Bytes) -> Result[PublicKey, Error] {
     Ok(PublicKey(material: ed25519_material(take x)?, alg: None, kid: None))
 }
 
 fn ed25519_material(take x: Bytes) -> Result[PublicMaterial, Error] {
-    if list.len(x) != 32 {
+    if ed25519.weak_point(x) {
         return Error(BadKey)
     }
     Ok(EdPoint(take x))
@@ -335,8 +282,8 @@ fn p384_material(x: Bytes, y: Bytes) -> Result[PublicMaterial, Error] {
     Ok(EcP384Point(take point))
 }
 
-/// An RSA public key with canonical unsigned big-endian modulus and exponent.
-/// Verification profiles choose the modulus and exponent limits.
+/// An RSA public key: minimal unsigned big-endian modulus of 2048 to 8192
+/// bits and exponent of at most 4 bytes (RFC 7518 sections 3.3 and 6.3.1).
 pub fn rsa_key(take n: Bytes, take e: Bytes) -> Result[PublicKey, Error] noalloc {
     Ok(PublicKey(material: rsa_material(take n, take e)?, alg: None, kid: None))
 }
@@ -344,10 +291,15 @@ pub fn rsa_key(take n: Bytes, take e: Bytes) -> Result[PublicKey, Error] noalloc
 fn rsa_material(take n: Bytes, take e: Bytes) -> Result[PublicMaterial, Error] noalloc {
     let n_len = list.len(n)
     let e_len = list.len(e)
-    if n_len == 0 || n[0] == 0 || (n[n_len - 1] & 1u8) == 0 {
+    if n_len < 256 || n_len > 1024 || n[0] == 0 || (n_len == 256 && n[0] < 128u8) {
         return Error(BadKey)
     }
-    if e_len == 0 || e[0] == 0 || (e[e_len - 1] & 1u8) == 0 || (e_len == 1 && e[0] < 3u8) {
+    if (n[n_len - 1] & 1u8) == 0
+        || e_len == 0
+        || e_len > 4
+        || e[0] == 0
+        || (e[e_len - 1] & 1u8) == 0
+        || (e_len == 1 && e[0] < 3u8) {
         return Error(BadKey)
     }
     Ok(RsaPublic(take n, take e))
@@ -700,7 +652,6 @@ fn verify_public_signature(
     k: PublicKey,
     token: String,
     parts: Compact,
-    crypto: CryptoOptions,
 ) -> Result[bool, Error] noalloc {
     let alg = parts.header.alg
     admit_key(alg, public_family(k.material), k.alg)?
@@ -708,59 +659,20 @@ fn verify_public_signature(
     let sig = view parts.signature
     Ok(
         match view k.material {
-            EdPoint(
-                x,
-            ) => list.len(sig) == 64 && ed25519.verify_with_options(x, input, sig, crypto.ed25519),
+            EdPoint(x) => list.len(sig) == 64 && ed25519.verify(x, input, sig),
             EcP256Point(point) => list.len(sig) == 64 && p256.verify(point, input, sig),
             EcP384Point(point) => list.len(sig) == 96 && p384.verify(point, input, sig),
             RsaPublic(n, e) => list.len(sig) == list.len(n)
                 && match alg {
-                    Rs256 => rsa.verify_with_options(
-                        n,
-                        e,
-                        input,
-                        sig,
-                        rsa.VerifyOptions(
-                            digest: Sha256,
-                            padding: match crypto.rsa.padding {
-                                Pkcs1(
-                                    allow_missing_null: allow,
-                                ) => Pkcs1(allow_missing_null: allow),
-                                PssDigest | PssExact(_) => Pkcs1(allow_missing_null: false),
-                            },
-                            min_modulus_bits: crypto.rsa.min_modulus_bits,
-                            max_modulus_bits: crypto.rsa.max_modulus_bits,
-                            max_exponent: crypto.rsa.max_exponent,
-                        ),
-                    ),
-                    Ps256 => rsa.verify_with_options(
-                        n,
-                        e,
-                        input,
-                        sig,
-                        rsa.VerifyOptions(
-                            digest: Sha256,
-                            padding: match crypto.rsa.padding {
-                                Pkcs1(allow_missing_null: _) | PssDigest => PssDigest,
-                                PssExact(len) => PssExact(len),
-                            },
-                            min_modulus_bits: crypto.rsa.min_modulus_bits,
-                            max_modulus_bits: crypto.rsa.max_modulus_bits,
-                            max_exponent: crypto.rsa.max_exponent,
-                        ),
-                    ),
+                    Rs256 => rsa.verify_pkcs1_sha256(n, e, input, sig),
+                    Ps256 => rsa.verify_pss_sha256(n, e, input, sig),
                     Hs256 | EdDsa | Es256 | Hs384 | Hs512 | Es384 => false,
                 },
         },
     )
 }
 
-fn verify_hmac_signature(
-    k: HmacKey,
-    token: String,
-    parts: Compact,
-    _crypto: CryptoOptions,
-) -> Result[bool, Error] noalloc {
+fn verify_hmac_signature(k: HmacKey, token: String, parts: Compact) -> Result[bool, Error] noalloc {
     let alg = parts.header.alg
     let Some((mac, _)) = jws_mac(alg) else {
         return Error(WrongKey)
@@ -783,7 +695,7 @@ fn checked_jws(take parts: Compact, good: bool) -> Result[Jws, Error] noalloc {
 /// Alloc: the decoded parts.
 pub fn verify_jws_public(token: String, accept: Allow, k: PublicKey) -> Result[Jws, Error] {
     let parts = allowed_compact(token, accept)?
-    let good = verify_public_signature(k, token, parts, accept.crypto)?
+    let good = verify_public_signature(k, token, parts)?
     checked_jws(take parts, good)
 }
 
@@ -791,7 +703,7 @@ pub fn verify_jws_public(token: String, accept: Allow, k: PublicKey) -> Result[J
 /// Secret[Bytes]'s `jws_hmac_verify`. Alloc: the decoded parts.
 pub fn verify_jws_hmac(token: String, accept: Allow, k: HmacKey) -> Result[Jws, Error] {
     let parts = allowed_compact(token, accept)?
-    let good = verify_hmac_signature(k, token, parts, accept.crypto)?
+    let good = verify_hmac_signature(k, token, parts)?
     checked_jws(take parts, good)
 }
 
@@ -900,15 +812,14 @@ fn verify_set[T](
     accept: Allow,
     keys: List[T],
     by_kid: Option[Map[String, Option[u64]]],
-    crypto: CryptoOptions,
     matches: scoped fn(T, String) -> bool,
-    verify: scoped fn(T, String, Compact, CryptoOptions) -> Result[bool, Error],
+    verify: scoped fn(T, String, Compact) -> Result[bool, Error],
 ) -> Result[Jws, Error] {
     let parts = allowed_compact(token, accept)?
     match accept.selection {
         UniqueKid => {
             let i = find_index(keys, by_kid, parts.header.kid, matches)?
-            let good = verify(view keys[i], token, parts, crypto)?
+            let good = verify(view keys[i], token, parts)?
             checked_jws(take parts, good)
         },
         TryCandidates => {
@@ -921,7 +832,7 @@ fn verify_set[T](
                     }
                 }
                 matched = true
-                let verdict = verify(key, token, parts, crypto)
+                let verdict = verify(key, token, parts)
                 if let Error(WrongKey) = verdict {
                     continue
                 }
@@ -943,28 +854,12 @@ fn verify_set[T](
 
 /// Verifies a compact JWS with HMAC keys under accept.selection.
 pub fn verify_jws_hmac_set(token: String, accept: Allow, keys: HmacKeys) -> Result[Jws, Error] {
-    verify_set(
-        token,
-        accept,
-        keys.keys,
-        keys.by_kid,
-        accept.crypto,
-        hmac_has_kid,
-        verify_hmac_signature,
-    )
+    verify_set(token, accept, keys.keys, keys.by_kid, hmac_has_kid, verify_hmac_signature)
 }
 
 /// Verifies a compact JWS with public keys under accept.selection. Reaches no Secret[Bytes].
 pub fn verify_jws_public_set(token: String, accept: Allow, keys: PublicKeys) -> Result[Jws, Error] {
-    verify_set(
-        token,
-        accept,
-        keys.keys,
-        keys.by_kid,
-        accept.crypto,
-        public_has_kid,
-        verify_public_signature,
-    )
+    verify_set(token, accept, keys.keys, keys.by_kid, public_has_kid, verify_public_signature)
 }
 
 type ClaimsSeen {
