@@ -1215,7 +1215,7 @@ chain of calls.
 The functions, by module:
 
 - `arc`: `new`;
-- `argon2`: `id`;
+- `argon2`: `id`, `derive`;
 - `box`: `new`, `unbox`;
 - `cell`: `new`, `into_inner`;
 - `clock`: `advance_common`;
