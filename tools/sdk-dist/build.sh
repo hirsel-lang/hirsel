@@ -130,7 +130,7 @@ if [[ ${1:-} == --install || ${1:-} == --smoke ]]; then
     for name in place changed; do
         if [[ $name == changed ]]; then cp http/edge_next.hirsel http/edge.hirsel; fi
         "$HIRSEL" build http --set place.n_place=16777216 -o "$name"
-        "./$name" --hirsel-n-place=16777216 --hirsel-describe >"$name.bin"
+        printf %s hirsel.sdk.entries | "./$name" --hirsel-n-place=16777216 --hirsel-preview >"$name.bin"
     done
     run_ready bindings "$tsc" "${TYPE_ROOTS:-$(dirname "$tsc")/../../@types}"
     if [[ -z ${3:-} ]]; then echo "not run: Apple Compute library (this compiler can't build it)"; fi

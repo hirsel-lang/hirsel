@@ -112,7 +112,7 @@ hirsel-sdk-dist dist gc ROOT_HEX MIRROR TAG HOST HOME
 hirsel-sdk-dist dist assemble apple STATICLIB_DIR PACKAGE OUTPUT
 hirsel-sdk-dist dist assemble darwin-arm64 RUNTIME_ARCHIVE OUTPUT
 hirsel-sdk-dist dist assemble wasm MODULE.wasm PACKAGE OUTPUT
-hirsel-sdk-dist sdk generate ts|js|rust DESCRIBE_FILE N_PLACE OUTPUT
+hirsel-sdk-dist sdk generate ts|js|rust SDK_RESPONSE N_PLACE OUTPUT
 hirsel-sdk-dist sdk client OUTPUT
 hirsel-sdk-dist sdk ts-protocol --output OUTPUT
 ```
@@ -150,7 +150,12 @@ replace `HOME/current` under the lock. If interrupted after the record update,
 repeat the same command to repair the link. The offline manager still
 requires its signed local mirror for each command.
 
-Generate the input once using `./place --hirsel-n-place=16777216 --hirsel-describe > describe.bin`.
+Ask the live executable for its SDK response. It pairs a layout-14 Describe with
+one argument limit per exported entry. A saved Store description has no limits.
+
+```sh
+printf %s hirsel.sdk.entries | ./place --hirsel-n-place=16777216 --hirsel-preview > sdk.bin
+```
 Use the same allowance in `sdk generate`. Both web commands publish an ES
 module package with TypeScript declarations and a shared sibling client.
 Rust packages share an offline content-addressed kernel with an optional Tap module.

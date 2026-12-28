@@ -20,8 +20,12 @@ pub type FrontRequest: codec + send =
     | SubscribePermission(PermissionContext, PermissionOffer, Bytes)
     | DescribeSlots(List[FrontExport])
 
+// The live Place supplies each ready slot's limit to the relay. The catalog
+// keeps only the operation identity and schemas in FrontExport.
+pub type FrontSlot: codec + send = SlotReady(u32, u64) | SlotGone
+
 pub type FrontResult: codec + send =
-    Slots(Frame, List[Entry])
+    Slots(Frame, List[FrontSlot])
     | Answer(Frame)
     | WritePaused
     | SlotManifest(Bytes)
@@ -39,8 +43,8 @@ fn ticket_cancelled(flag: Latest[bool]) -> bool {
 }
 
 type FrontPlan: send =
-    PlacedSlots(Frame, List[Entry])
-    | DescribedSlots(Describe)
+    PlacedSlots(Frame, List[FrontSlot])
+    | DescribedSlots(Describe, List[u64])
     | PausedWrite
     | InvokeLocal(u64, LocalSend, Option[store.GrantOrigin])
     | InvokeRecovered(Send, store.GrantOrigin)
@@ -134,8 +138,6 @@ fn front_registered[G: send, H: shareable + inert + send](
                 || described.args != selected.args
                 || described.result != selected.result
                 || described.recovery != selected.recovery
-                || described.args_max != selected.args_max
-                || described.reply_max != selected.reply_max
                 || item.revision != selected.revision
                 || item.args_fp != selected.args_fp
                 || item.result_fp != selected.result_fp {
@@ -185,7 +187,7 @@ fn front_slot_room(entry: Exported, caller: Caller) -> (u64, u64) {
         + 5u64
         + list.len(caller.subject)
         + 4u64
-        + 60u64
+        + 44u64
         + list.len(d.identity)
         + list.len(d.args)
         + list.len(d.result)
@@ -252,14 +254,17 @@ fn front_prepare[G: send, H: shareable + inert + send](
             description.host_entries = []
             description.exported = []
             let installed = front_exports(r.t.exported)
+            let limits = export_argument_limits(r) ?=> |_| Denied
+            let mut selected_limits: List[u64] = []
             for i in 0u64 .. list.len(installed) {
                 let entry = view installed[i]
                 if list.contains(permitted, entry)
                     && result.is_ok(front_registered(r, entry, entry.kind)) {
                     list.push(mut description.exported, clone(r.t.exported[i]))
+                    list.push(mut selected_limits, limits[i])
                 }
             }
-            Ok(DescribedSlots(take description))
+            Ok(DescribedSlots(take description, take selected_limits))
         },
         PlaceSlots(wants, window) => {
             if list.len(wants) > r.wire_wants_max || !valid_window_want(window) {
@@ -269,29 +274,31 @@ fn front_prepare[G: send, H: shareable + inert + send](
             let mut available = r.front_budget
             let mut largest_header = 0u64
             let mut reply_max = DEFAULT_REPLY_MAX
-            let mut placed: List[Entry] = list.with_capacity(list.len(wants))
+            let mut placed: List[FrontSlot] = list.with_capacity(list.len(wants))
             for i in 0u64 .. list.len(wants) {
                 let key = wire_key(wants[i])
                 let slot: u32 = int.narrow(i)
-                let entry: Entry = if wire_origin_allows(r, key, false) {
-                    answer_want(r, key, slot)
+                let entry = if wire_origin_allows(r, key, false) {
+                    registered_ordinal(r, key)
                 } else {
-                    Gone
+                    None
                 }
-                if let Ready(_) = entry {
-                    let at = registered_ordinal(r, key) ?=> |_| Denied
+                if let Some(at) = entry {
                     let exported = slot_exported_index(r.t.rows[at]) ?=> |_| Denied
                     let row = view r.t.exported[exported]
                     // A single Welcome covers every slot. Each must fit with its own schemas.
                     let (room, header) = front_slot_room(row, d.caller)
-                    if row.described.args_max > room {
+                    let check = r.arguments[at] ?=> |_| Denied
+                    if check.allowance > room {
                         available = order.min(available, room)
                     }
-                    args_max = order.max(args_max, row.described.args_max)
+                    args_max = order.max(args_max, check.allowance)
                     largest_header = order.max(largest_header, header)
                     reply_max = order.max(reply_max, row.described.reply_max)
+                    list.push(mut placed, SlotReady(slot, check.allowance))
+                } else {
+                    list.push(mut placed, SlotGone)
                 }
-                list.push(mut placed, take entry)
             }
             let sample = head_stream_time(db)
             let calls = order.min(32u64, int.widen(window.calls))
@@ -446,7 +453,8 @@ fn front_prepare[G: send, H: shareable + inert + send](
         },
         InvokeSlot(selected, item) => {
             let key = front_registered(r, selected, selected.kind)?
-            if list.len(item.arg) > order.min(selected.args_max, r.front_budget) {
+            let check = argument_check(r, key) ?=> |_| Denied
+            if list.len(item.arg) > order.min(check.allowance, r.front_budget) {
                 return Error(TooLarge)
             }
             let deadline_ms: u64 = int.widen(item.deadline_ms)
@@ -481,7 +489,8 @@ fn front_prepare[G: send, H: shareable + inert + send](
         },
         ReadSlot(selected, sub, arg) => {
             let key = front_registered(r, selected, Query)?
-            if list.len(arg) > order.min(selected.args_max, r.front_budget) {
+            let check = argument_check(r, key) ?=> |_| Denied
+            if list.len(arg) > order.min(check.allowance, r.front_budget) {
                 return Error(TooLarge)
             }
             Ok(ReadView(FrontRead(
@@ -810,8 +819,8 @@ fn front_answer(
         return Error(Deadline)
     }
     match take plan {
-        DescribedSlots(description) => {
-            let manifest = manifest_for(description, false, Some(clone(delivery.release)))
+        DescribedSlots(description, limits) => {
+            let manifest = manifest_for(description, limits, false, Some(clone(delivery.release)))
                 ?=> |_| Malformed
             Ok(SlotManifest(clone(string.as_bytes(manifest))))
         },

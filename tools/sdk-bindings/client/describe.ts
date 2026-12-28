@@ -149,7 +149,6 @@ export type DescribeEntry = Binding & {
   readonly name: string;
   readonly key: string;
   readonly want: Want;
-  readonly argsMax: bigint;
   readonly replyMax: bigint;
   readonly revision: Uint8Array;
   readonly args: DescribeSchema;
@@ -163,12 +162,12 @@ function entry(r: Reader, index: number): DescribeEntry {
   const recovery: Want['recovery'] = kind === 'transact'
     ? {tag: 'Some', value: {tag: r.tag('recovery', ['Recovered', 'Unrecovered', 'Participating'])}}
     : {tag: 'None'};
-  const argsMax = r.word(), replyMax = r.word();
+  const replyMax = r.word();
   if (r.count() !== Number(kind === 'query')) malformed('reads option');
   const reads = kind === 'query' && r.tag('reads', ['Primary', 'Follower']) === 'Follower'
     ? {tag: 'Follower', value: r.word()} as const : {tag: 'Primary'} as const;
   const want = {identity, recovery, args_fp: r.word(), result_fp: r.word()};
-  const common = {index, ...exportKey(identity), want, argsMax, replyMax, revision: r.blob(), args: schema(args)};
+  const common = {index, ...exportKey(identity), want, replyMax, revision: r.blob(), args: schema(args)};
   if (kind === 'compute' || kind === 'granted' || kind === 'transact')
     return {...common, kind, result: schema(result)};
 
@@ -279,11 +278,11 @@ export interface Describe {
   readonly sizing?: Uint8Array;
 }
 
-/** Decode one complete Describe v15. The returned identity, wants, kinds and stubs fit Client.open. */
+/** Decode one complete Describe v14. The returned identity, wants, kinds and stubs fit Client.open. */
 export function decodeDescribe(bytes: Uint8Array): Describe {
   if (!(bytes instanceof Uint8Array)) throw new TypeError('expected Uint8Array');
   const r = new Reader(stableSpan(bytes).slice());
-  if (r.count() !== 0xffffffff || r.count() !== 15) malformed('version');
+  if (r.count() !== 0xffffffff || r.count() !== 14) malformed('version');
   const identity = {digest: r.blob(), target: r.name(), n_place: r.word()};
   const revision = r.blob(), stubs = r.list(i => entry(r, i));
   if (new Set(stubs.map(e => e.key)).size !== stubs.length) malformed('duplicate export key');

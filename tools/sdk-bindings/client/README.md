@@ -73,7 +73,7 @@ the render thread samples ([Link in a Worker](../../../docs/spec/sdk.md#link-in-
 
 ## Dynamic bindings
 
-When the Place is only known at runtime, decode its binary Describe v15 once. The generated
+When the Place is only known at runtime, decode its binary Describe v14 once. The generated
 `sdk/client/` directory can be installed as `@hirsel/client`. In a browser serving the SDK
 directly, import the same exports from `./sdk/client/live.js`.
 
@@ -92,7 +92,7 @@ await client.close();
 
 `decodeDescribe` expects one complete `Uint8Array` and throws `Malformed` on invalid wire data.
 It returns the client options `identity`, `wants`, `kinds` and `stubs`, plus `revision`, `tables`,
-`bindings`, `hooks`, `hostEntries` and optional `sizing`. Each stub has its canonical export
+`bindings`, `hooks`, `hostEntries` and optional `sizing`. For a managed open, supply `argsMax` from the corresponding live manifest entry or use the generated stubs. The binary Describe omits this limit. Each stub has its canonical export
 `key`, argument and result codecs, and the original `want`. Query, event and room slots carry
 `disclosed`, ordered `key`, `keyJson` and `row` codecs. Use the stub's key verbatim for
 `call(key, args, options?)`, `subscribe(key, args)` (queries and events) or

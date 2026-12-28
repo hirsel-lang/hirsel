@@ -234,7 +234,6 @@ function slots(r) {
   readonly name: string;
   readonly key: string;
   readonly want: Want;
-  readonly argsMax: bigint;
   readonly replyMax: bigint;
   readonly revision: Uint8Array;
   readonly args: DescribeSchema;
@@ -257,7 +256,7 @@ function entry(r, index) {
     const recovery = kind === 'transact'
         ? { tag: 'Some', value: { tag: r.tag('recovery', ['Recovered', 'Unrecovered', 'Participating']) } }
         : { tag: 'None' };
-    const argsMax = r.word(), replyMax = r.word();
+    const replyMax = r.word();
     if (r.count() !== Number(kind === 'query'))
         malformed('reads option');
     const reads = kind === 'query' && r.tag('reads', ['Primary', 'Follower']) === 'Follower'
@@ -269,7 +268,7 @@ function entry(r, index) {
      */
     ({ tag: 'Primary' }));
     const want = { identity, recovery, args_fp: r.word(), result_fp: r.word() };
-    const common = { index, ...exportKey(identity), want, argsMax, replyMax, revision: r.blob(), args: schema(args) };
+    const common = { index, ...exportKey(identity), want, replyMax, revision: r.blob(), args: schema(args) };
     if (kind === 'compute' || kind === 'granted' || kind === 'transact')
         return { ...common, kind, result: schema(result) };
     const nested = new Reader(result);
@@ -366,7 +365,7 @@ function placementKey({ identity, args_fp, result_fp }) {
  * @typedef {{ readonly identity: Identity; readonly revision: Uint8Array; readonly wants: Want[]; readonly kinds: readonly EntryKind[]; readonly stubs: readonly DescribeEntry[]; readonly tables: readonly {name: string; id: number; owner: number;
     kind: 'table' | 'index' | 'cell' | 'log' | 'blobs' | 'seqtable'}[]; readonly bindings: readonly DescribeHttpBinding[]; readonly hooks: readonly DescribeHook[]; readonly hostEntries: readonly DescribeHostEntry[]; readonly sizing?: Uint8Array }} Describe
  */
-/** Decode one complete Describe v15. The returned identity, wants, kinds and stubs fit Client.open. */
+/** Decode one complete Describe v14. The returned identity, wants, kinds and stubs fit Client.open. */
 /**
  * @param {Uint8Array} bytes
  * @returns {Describe}
@@ -375,7 +374,7 @@ export function decodeDescribe(bytes) {
     if (!(bytes instanceof Uint8Array))
         throw new TypeError('expected Uint8Array');
     const r = new Reader(stableSpan(bytes).slice());
-    if (r.count() !== 0xffffffff || r.count() !== 15)
+    if (r.count() !== 0xffffffff || r.count() !== 14)
         malformed('version');
     const identity = { digest: r.blob(), target: r.name(), n_place: r.word() };
     const revision = r.blob(), stubs = r.list(i => entry(r, i));
