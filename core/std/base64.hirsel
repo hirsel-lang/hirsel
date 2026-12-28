@@ -69,7 +69,6 @@ pub fn encode_bytes(mut out: Bytes, b: Bytes) {
     string.append_base64_bytes(b, mut out)
 }
 
-// RFC 4648 section 5's alphabet in value order.
 const URL_BYTES: Inline[
     u8,
     64,
@@ -140,43 +139,7 @@ const URL_BYTES: Inline[
     b'_',
 ]
 
-const ENCODE_PICK: Inline[
-    u8,
-    32,
-] = [
-    5,
-    4,
-    6,
-    5,
-    8,
-    7,
-    9,
-    8,
-    11,
-    10,
-    12,
-    11,
-    14,
-    13,
-    15,
-    14,
-    17,
-    16,
-    18,
-    17,
-    20,
-    19,
-    21,
-    20,
-    23,
-    22,
-    24,
-    23,
-    26,
-    25,
-    27,
-    26,
-]
+const ENCODE_PICK_16: Inline[u8, 16] = [5, 4, 6, 5, 8, 7, 9, 8, 11, 10, 12, 11, 14, 13, 15, 14]
 
 const ENCODE_ROLL_URL: Inline[
     u8,
@@ -185,6 +148,132 @@ const ENCODE_ROLL_URL: Inline[
 
 fn push_ascii_bytes(mut out: String, raw: Bytes) {
     string.push(mut out, option.unwrap(string.view_utf8(raw)))
+}
+
+fn encode_chunk_32[A: byte_array](
+    b: Bytes,
+    start: u64,
+    blocks: u64,
+    roll_tbl: Inline[u8, 16],
+    mut buf: A,
+    dst0: u64,
+) noalloc {
+    let roll: Simd[u8, 16] = simd.from(roll_tbl)
+    let edge: Simd[i8, 32] = simd.splat(25)
+    let sub51: Simd[u8, 32] = simd.splat(51)
+    let mask15: Simd[u8, 32] = simd.splat(15)
+    let m_bd: Simd[u32, 8] = simd.splat(0x003f03f0)
+    let mul_bd: Simd[u16, 16] = simd.cast((simd.splat(0x01000010) : Simd[u32, 8]))
+    let mut src = start
+    let mut dst = dst0
+    let end = start + blocks * 24
+    while src < end {
+        let lo: Simd[u8, 16] = list.lanes(b, src - 4)
+        let hi: Simd[u8, 16] = list.lanes(b, src + 8)
+        let raw = simd.join(lo, hi)
+        let t: Simd[
+            u32,
+            8,
+        ] = simd
+            .cast(simd.shuffle(
+            raw,
+            raw,
+            [
+                5,
+                4,
+                6,
+                5,
+                8,
+                7,
+                9,
+                8,
+                11,
+                10,
+                12,
+                11,
+                14,
+                13,
+                15,
+                14,
+                21,
+                20,
+                22,
+                21,
+                24,
+                23,
+                25,
+                24,
+                27,
+                26,
+                28,
+                27,
+                30,
+                29,
+                31,
+                30,
+            ],
+        ))
+        let ac: Simd[u16, 16] = simd.cast((t >> 6) & m_bd)
+        let bd: Simd[u16, 16] = simd.cast(t & m_bd)
+        let t0: Simd[u32, 8] = simd.cast(simd.wrapping_mul(ac, mul_bd) >> 8)
+        let t1: Simd[u32, 8] = simd.cast(simd.wrapping_mul(bd, mul_bd))
+        let digits: Simd[u8, 32] = simd.cast(t0 | t1)
+        let signed: Simd[i8, 32] = simd.cast(digits)
+        let above_upper: Simd[u8, 32] = simd.cast(simd.lt(edge, signed))
+        let class = simd.wrapping_sub(simd.saturating_sub(digits, sub51), above_upper) & mask15
+        inline.set_lanes(mut buf, dst, simd.wrapping_add(digits, simd.swizzle(roll, class)))
+        src += 24
+        dst += 32
+    }
+}
+
+fn encode_tail_into[A: byte_array](
+    b: Bytes,
+    start: u64,
+    full: u64,
+    tail: u64,
+    alpha: Inline[u8, 64],
+    padded: bool,
+    mut buf: A,
+    dst0: u64,
+) -> u64 noalloc {
+    let mut src = start
+    let mut dst = dst0
+    while src < full {
+        let x: u64 = int.widen(b[src])
+        let y: u64 = int.widen(b[src + 1])
+        let z: u64 = int.widen(b[src + 2])
+        let w = (x << 16) | (y << 8) | z
+        buf[dst] = alpha[(w >> 18) & 63]
+        buf[dst + 1] = alpha[(w >> 12) & 63]
+        buf[dst + 2] = alpha[(w >> 6) & 63]
+        buf[dst + 3] = alpha[w & 63]
+        src += 3
+        dst += 4
+    }
+    if tail != 0 {
+        let first: u64 = int.widen(b[full])
+        let second: u64 = if tail == 2 {
+            int.widen(b[full + 1])
+        } else {
+            0
+        }
+        let w = (first << 16) | (second << 8)
+        buf[dst] = alpha[(w >> 18) & 63]
+        buf[dst + 1] = alpha[(w >> 12) & 63]
+        dst += 2
+        if tail == 2 {
+            buf[dst] = alpha[(w >> 6) & 63]
+            dst += 1
+        }
+        if padded {
+            for _ in 0 .. 3 - tail {
+                buf[dst] = b'='
+                dst += 1
+            }
+        }
+    }
+    dst
 }
 
 fn encode_url_long(mut out: String, b: Bytes, padded: bool) {
@@ -200,10 +289,7 @@ fn encode_url_long(mut out: String, b: Bytes, padded: bool) {
             tail + 1
         }
     string.reserve(mut out, size)
-    // Restoring an owned byte buffer checks the entire string. Bound that scan
-    // when appending repeatedly by buffering only the new suffix for long prefixes.
-    let direct = string.byte_len(out) <= 64
-    let mut buf: Inline[u8, 1024] = [0; 1024]
+    let mut buf: Inline[u8, 2048] = [0; 2048]
     let first: u64 = list.word_be(b, 0)
     buf[0] = URL_BYTES[(first >> 58) & 63]
     buf[1] = URL_BYTES[(first >> 52) & 63]
@@ -214,77 +300,38 @@ fn encode_url_long(mut out: String, b: Bytes, padded: bool) {
     buf[6] = URL_BYTES[(first >> 22) & 63]
     buf[7] = URL_BYTES[(first >> 16) & 63]
     let mut src = 6u64
-    let pick: Simd[u8, 32] = simd.from(ENCODE_PICK)
-    let roll: Simd[u8, 16] = simd.from(ENCODE_ROLL_URL)
-    let edge: Simd[i8, 32] = simd.splat(25)
-    let m_a: Simd[u32, 8] = simd.splat(0x0000003f)
-    let m_b: Simd[u32, 8] = simd.splat(0x00003f00)
-    let m_c: Simd[u32, 8] = simd.splat(0x003f0000)
-    let m_d: Simd[u32, 8] = simd.splat(0x3f000000)
-    let sub51: Simd[u8, 32] = simd.splat(51)
-    if direct {
-        let mut raw = string.into_bytes(replace(mut out, string.new()))
-        let _ = bytebuf.append_inline(mut raw, buf, 0, 8)
-        let pair_end = n - 51
-        while src < pair_end {
-            let first = src - 4
-            let chunk = list.slice(b, first, first + 56)
-            let i0: Simd[u8, 32] = list.lanes(chunk, 0)
-            let i1: Simd[u8, 32] = list.lanes(chunk, 24)
-            let t0: Simd[u32, 8] = simd.cast(simd.swizzle(i0, pick))
-            let t1: Simd[u32, 8] = simd.cast(simd.swizzle(i1, pick))
-            let d0: Simd[
-                u8,
-                32,
-            ] = simd.cast(
-                ((t0 >> 10) & m_a) | ((t0 << 4) & m_b) | ((t0 >> 6) & m_c) | ((t0 << 8) & m_d),
-            )
-            let d1: Simd[
-                u8,
-                32,
-            ] = simd.cast(
-                ((t1 >> 10) & m_a) | ((t1 << 4) & m_b) | ((t1 >> 6) & m_c) | ((t1 << 8) & m_d),
-            )
-            let s0: Simd[i8, 32] = simd.cast(d0)
-            let s1: Simd[i8, 32] = simd.cast(d1)
-            let u0: Simd[u8, 32] = simd.cast(simd.lt(edge, s0))
-            let u1: Simd[u8, 32] = simd.cast(simd.lt(edge, s1))
-            let c0 = simd.wrapping_sub(simd.saturating_sub(d0, sub51), u0)
-            let c1 = simd.wrapping_sub(simd.saturating_sub(d1, sub51), u1)
-            list.put_lanes(mut raw, simd.wrapping_add(d0, simd.swizzle(roll, c0)), 32)
-            list.put_lanes(mut raw, simd.wrapping_add(d1, simd.swizzle(roll, c1)), 32)
-            src += 48
-        }
-        out = result.unwrap(string.from_utf8(take raw))
+    let mut rem_blocks = (n - 6) / 24
+    let first_blocks = if rem_blocks > 63 {
+        63
     } else {
-        let mut dst = 8u64
-        let single_end = n - 27
-        while src < single_end {
-            if dst > 992 {
-                push_ascii_bytes(mut out, bytebuf.view_inline(buf, 0, dst))
-                dst = 0
-            }
-            let input: Simd[u8, 32] = list.lanes(b, src - 4)
-            let triples: Simd[u32, 8] = simd.cast(simd.swizzle(input, pick))
-            let digits: Simd[
-                u8,
-                32,
-            ] = simd.cast(
-                ((triples >> 10) & m_a)
-                    | ((triples << 4) & m_b)
-                    | ((triples >> 6) & m_c)
-                    | ((triples << 8) & m_d),
-            )
-            let signed_digits: Simd[i8, 32] = simd.cast(digits)
-            let above_upper: Simd[u8, 32] = simd.cast(simd.lt(edge, signed_digits))
-            let class = simd.wrapping_sub(simd.saturating_sub(digits, sub51), above_upper)
-            inline.set_lanes(mut buf, dst, simd.wrapping_add(digits, simd.swizzle(roll, class)))
-            dst += 32
-            src += 24
+        rem_blocks
+    }
+    if first_blocks != 0 {
+        encode_chunk_32(b, src, first_blocks, ENCODE_ROLL_URL, mut buf, 8)
+        src += first_blocks * 24
+        rem_blocks -= first_blocks
+    }
+    let mut dst = 8 + first_blocks * 32
+    while rem_blocks > 0 {
+        push_ascii_bytes(mut out, bytebuf.view_inline(buf, 0, dst))
+        let blocks = if rem_blocks > 64 {
+            64
+        } else {
+            rem_blocks
         }
+        encode_chunk_32(b, src, blocks, ENCODE_ROLL_URL, mut buf, 0)
+        src += blocks * 24
+        rem_blocks -= blocks
+        dst = blocks * 32
+    }
+    if dst + 32 > 2048 {
+        push_ascii_bytes(mut out, bytebuf.view_inline(buf, 0, dst))
+        dst = 0
+    }
+    dst = encode_tail_into(b, src, full, tail, URL_BYTES, padded, mut buf, dst)
+    if dst != 0 {
         push_ascii_bytes(mut out, bytebuf.view_inline(buf, 0, dst))
     }
-    encode_url_short(mut out, list.slice(b, src, n), padded)
 }
 
 /// Appends RFC 4648 section 5, with '=' padding when padded is true. Fails: Capacity, with out
@@ -310,18 +357,16 @@ fn encode_url_short(mut out: String, b: Bytes, padded: bool) {
     let mut src: u64 = 0
     let mut dst: u64 = 0
     if n >= 16 {
-        // The first load looks ahead four bytes. Later loads overlap the preceding group.
-        let overlap: Simd[u8, 16] = inline.lanes(ENCODE_PICK, 0)
+        let overlap: Simd[u8, 16] = simd.from(ENCODE_PICK_16)
         let four: Simd[u8, 16] = simd.splat(4)
         let mut pick = simd.wrapping_sub(overlap, four)
         let mut start = 0u64
         let roll: Simd[u8, 16] = simd.from(ENCODE_ROLL_URL)
         let edge: Simd[i8, 16] = simd.splat(25)
-        let m_a: Simd[u32, 4] = simd.splat(0x0000003f)
-        let m_b: Simd[u32, 4] = simd.splat(0x00003f00)
-        let m_c: Simd[u32, 4] = simd.splat(0x003f0000)
-        let m_d: Simd[u32, 4] = simd.splat(0x3f000000)
         let sub51: Simd[u8, 16] = simd.splat(51)
+        let mask15: Simd[u8, 16] = simd.splat(15)
+        let m_bd: Simd[u32, 4] = simd.splat(0x003f03f0)
+        let mul_bd: Simd[u16, 8] = simd.cast((simd.splat(0x01000010) : Simd[u32, 4]))
         while src < full {
             if full - src < 12 {
                 if full < 16 {
@@ -332,16 +377,15 @@ fn encode_url_short(mut out: String, b: Bytes, padded: bool) {
                 start = src - 4
             }
             let input: Simd[u8, 16] = list.lanes(b, start)
-            let t: Simd[u32, 4] = simd.cast(simd.swizzle(input, pick))
-            let digits: Simd[
-                u8,
-                16,
-            ] = simd.cast(
-                ((t >> 10) & m_a) | ((t << 4) & m_b) | ((t >> 6) & m_c) | ((t << 8) & m_d),
-            )
+            let t: Simd[u32, 4] = simd.cast(simd.swizzle(input, pick & mask15))
+            let ac: Simd[u16, 8] = simd.cast((t >> 6) & m_bd)
+            let bd: Simd[u16, 8] = simd.cast(t & m_bd)
+            let t0: Simd[u32, 4] = simd.cast(simd.wrapping_mul(ac, mul_bd) >> 8)
+            let t1: Simd[u32, 4] = simd.cast(simd.wrapping_mul(bd, mul_bd))
+            let digits: Simd[u8, 16] = simd.cast(t0 | t1)
             let signed: Simd[i8, 16] = simd.cast(digits)
             let above_upper: Simd[u8, 16] = simd.cast(simd.lt(edge, signed))
-            let class = simd.wrapping_sub(simd.saturating_sub(digits, sub51), above_upper)
+            let class = simd.wrapping_sub(simd.saturating_sub(digits, sub51), above_upper) & mask15
             inline.set_lanes(mut buf, dst, simd.wrapping_add(digits, simd.swizzle(roll, class)))
             src += 12
             dst += 16
@@ -349,90 +393,14 @@ fn encode_url_short(mut out: String, b: Bytes, padded: bool) {
             pick = overlap
         }
     }
-    while src < full {
-        let x: u64 = int.widen(b[src])
-        let y: u64 = int.widen(b[src + 1])
-        let z: u64 = int.widen(b[src + 2])
-        let w = x << 16 | y << 8 | z
-        buf[dst] = URL_BYTES[(w >> 18) & 63]
-        buf[dst + 1] = URL_BYTES[(w >> 12) & 63]
-        buf[dst + 2] = URL_BYTES[(w >> 6) & 63]
-        buf[dst + 3] = URL_BYTES[w & 63]
-        src += 3
-        dst += 4
-    }
-    if tail != 0 {
-        let first: u64 = int.widen(b[full])
-        let second: u64 = if tail == 2 {
-            int.widen(b[full + 1])
-        } else {
-            0
-        }
-        let w = first << 16 | second << 8
-        buf[dst] = URL_BYTES[(w >> 18) & 63]
-        buf[dst + 1] = URL_BYTES[(w >> 12) & 63]
-        dst += 2
-        if tail == 2 {
-            buf[dst] = URL_BYTES[(w >> 6) & 63]
-            dst += 1
-        }
-        if padded {
-            for _ in 0 .. 3 - tail {
-                buf[dst] = b'='
-                dst += 1
-            }
-        }
-    }
+    dst = encode_tail_into(b, src, full, tail, URL_BYTES, padded, mut buf, dst)
     push_ascii_bytes(mut out, bytebuf.view_inline(buf, 0, dst))
 }
 
-// Offset by high nibble. Digit 63 ('/' or '_') takes entry zero.
 const ROLL: Inline[u8, 16] = [16, 0, 19, 4, 191, 191, 185, 185, 0, 0, 0, 0, 0, 0, 0, 0]
 
 const URL_ROLL: Inline[u8, 16] = [224, 0, 17, 4, 191, 191, 185, 185, 0, 0, 0, 0, 0, 0, 0, 0]
 
-// Each u32 lane holds 24 output bits in its low three bytes, high byte first.
-const PACK: Inline[
-    u8,
-    32,
-] = [
-    2,
-    1,
-    0,
-    6,
-    5,
-    4,
-    10,
-    9,
-    8,
-    14,
-    13,
-    12,
-    18,
-    17,
-    16,
-    22,
-    21,
-    20,
-    26,
-    25,
-    24,
-    30,
-    29,
-    28,
-    255,
-    255,
-    255,
-    255,
-    255,
-    255,
-    255,
-    255,
-]
-
-// Intersect the class of the high nibble with the forbidden low-nibble
-// classes. Bits 0..3 represent +/, 0..9, A..O/a..o and P..Z/p..z.
-// Bit 4 rejects all lows. URL uses bit 5 for '-' and bit 6 for P..Z plus '_'.
 const HIGH_CLASS: Inline[u8, 16] = [16, 16, 1, 2, 4, 8, 4, 8, 16, 16, 16, 16, 16, 16, 16, 16]
 
 const URL_HIGH_CLASS: Inline[u8, 16] = [16, 16, 32, 2, 4, 64, 4, 8, 16, 16, 16, 16, 16, 16, 16, 16]
@@ -442,42 +410,136 @@ const LOW_FORBIDDEN: Inline[
     16,
 ] = [53, 49, 49, 49, 49, 49, 49, 49, 49, 49, 51, 122, 123, 91, 123, 58]
 
-fn decode_blocks(b: Bytes, end: u64, mut out: Bytes, url: bool) -> bool {
-    let class_table = if url {
-        URL_HIGH_CLASS
-    } else {
-        HIGH_CLASS
-    }
-    let roll_table = if url {
-        URL_ROLL
-    } else {
-        ROLL
-    }
-    let last_byte = if url {
-        b'_'
-    } else {
-        b'/'
-    }
-    let classes: Simd[u8, 16] = simd.from(class_table)
-    let offsets: Simd[u8, 16] = simd.from(roll_table)
-    let last: Simd[u8, 32] = simd.splat(last_byte)
-    let mut src: u64 = 0
+fn decode_chunk_32[A: byte_array](
+    b: Bytes,
+    start: u64,
+    blocks: u64,
+    url: bool,
+    mut stage: A,
+) -> bool noalloc {
+    let classes: Simd[u8, 16] = simd.from(
+        if url {
+            URL_HIGH_CLASS
+        } else {
+            HIGH_CLASS
+        },
+    )
+    let offsets: Simd[u8, 16] = simd.from(
+        if url {
+            URL_ROLL
+        } else {
+            ROLL
+        },
+    )
+    let low_forb: Simd[u8, 16] = simd.from(LOW_FORBIDDEN)
+    let last: Simd[u8, 32] = simd.splat(
+        if url {
+            b'_'
+        } else {
+            b'/'
+        },
+    )
+    let mask15: Simd[u8, 32] = simd.splat(15)
+    let w8: Simd[i8, 32] = simd.cast((simd.splat(0x0140) : Simd[u16, 16]))
+    let w16: Simd[i16, 16] = simd.cast((simd.splat(0x00011000) : Simd[u32, 8]))
+    let mut err: Simd[u8, 32] = simd.splat(0)
+    let mut src = start
+    let mut dst = 0u64
+    let end = start + blocks * 32
     while src < end {
         let v: Simd[u8, 32] = list.lanes(b, src)
         let high = v >> 4
-        let lo = simd.swizzle(simd.from(LOW_FORBIDDEN), v & simd.splat(15))
-        if simd.any(simd.swizzle(classes, high) & lo) {
+        let lo = simd.swizzle(low_forb, v & mask15)
+        err = err | (simd.swizzle(classes, high) & lo)
+        let roll = simd.swizzle(offsets, simd.saturating_sub(high, simd.eq(v, last)) & mask15)
+        let d = simd.wrapping_add(v, roll)
+        let pairs = simd.madd_saturating_u8_i8(d, w8)
+        let words: Simd[u8, 32] = simd.cast(simd.madd_i16(pairs, w16))
+        let packed = simd.shuffle(
+            words,
+            words,
+            [
+                2,
+                1,
+                0,
+                6,
+                5,
+                4,
+                10,
+                9,
+                8,
+                14,
+                13,
+                12,
+                0,
+                0,
+                0,
+                0,
+                18,
+                17,
+                16,
+                22,
+                21,
+                20,
+                26,
+                25,
+                24,
+                30,
+                29,
+                28,
+                16,
+                16,
+                16,
+                16,
+            ],
+        )
+        inline.set_lanes(mut stage, dst, packed)
+        src += 32
+        dst += 32
+    }
+    !simd.any(err)
+}
+
+fn compact_decoded[A: byte_array](mut stage: A, blocks: u64) noalloc {
+    let mut s = 0u64
+    let mut d = 0u64
+    let s_end = blocks * 32
+    while s < s_end {
+        let v0: Simd[u8, 16] = inline.lanes(stage, s)
+        let v1: Simd[u8, 16] = inline.lanes(stage, s + 16)
+        inline.set_lanes(mut stage, d, v0)
+        inline.set_lanes(mut stage, d + 12, v1)
+        s += 32
+        d += 24
+    }
+}
+
+fn decode_blocks(b: Bytes, end: u64, mut out: Bytes, url: bool) -> bool {
+    if end <= 1536 {
+        let blocks = end / 32
+        let mut stage: Inline[u8, 1536] = [0; 1536]
+        if !decode_chunk_32(b, 0, blocks, url, mut stage) {
             return false
         }
-        let roll = simd.swizzle(offsets, simd.saturating_sub(high, simd.eq(v, last)))
-        let d = simd.wrapping_add(v, roll)
-        // Four digits of six bits make two of twelve, then one of twenty-four.
-        let pairs = simd.madd_saturating_u8_i8(d, simd.cast((simd.splat(0x0140) : Simd[u16, 16])))
-        let packed_weights: Simd[u32, 8] = simd.splat(0x00011000)
-        let weights: Simd[i16, 16] = simd.cast(packed_weights)
-        let words: Simd[u8, 32] = simd.cast(simd.madd_i16(pairs, weights))
-        list.put_lanes(mut out, simd.swizzle(words, simd.from(PACK)), 24)
-        src += 32
+        compact_decoded(mut stage, blocks)
+        let _ = bytebuf.append_inline(mut out, stage, 0, blocks * 24)
+        return true
+    }
+    let mut stage: Inline[u8, 4096] = [0; 4096]
+    let mut src = 0u64
+    while src < end {
+        let avail = (end - src) / 32
+        let blocks = if avail > 128 {
+            128
+        } else {
+            avail
+        }
+        if !decode_chunk_32(b, src, blocks, url, mut stage) {
+            return false
+        }
+        compact_decoded(mut stage, blocks)
+        let _ = bytebuf.append_inline(mut out, stage, 0, blocks * 24)
+        src += blocks * 32
     }
     true
 }
