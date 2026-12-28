@@ -692,8 +692,7 @@ is core's record `{ steps: u64, site: Site }`: the original budget and the site 
 - **Hooks of a document.** A decode that runs a type's hooks
   ([hdata](hdata.md)) takes one step on entry to each hook. The hook's own work takes no
   task step and does not advance the turn countdown, on any engine, however the engine runs
-  it: `validation_steps` bounds that work instead. A recipe that runs hooks through an
-  evaluator does so in a scope apart
+  it. The hook spends `validation_steps`. A recipe runs each compiled hook in a scope apart
   ([PACK-12](packing.md#pack-12-fused-scope-rows)), whose limit follows from
   `validation_steps` and lies beyond it, so the decode reports `Limit(validation_steps)` and
   never `OutOfTime`. This gives a recipe written by hand no more than source code has: any

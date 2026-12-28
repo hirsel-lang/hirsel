@@ -1,0 +1,334 @@
+fn local_charge(_: u64) {}
+
+fn compiled_frame(
+    signature: u32,
+    price: u64,
+    take params: List[u32],
+    take sizes: List[u64],
+    take slot_rows: List[u64],
+    take slot_is_row: List[bool],
+    take kinds: Bytes,
+    take tags: Bytes,
+    take widths: List[u64],
+    take rows: List[u64],
+    take sizes_at: List[u64],
+    take rows_at: List[u64],
+    take row_at: List[bool],
+    take addresses: List[closed_ops.AddrSpec],
+) -> DecodedBody {
+    let mut values: List[closed_ops.ValueType] = list.new()
+    list.fill(mut values, list.len(kinds), closed_ops.ScalarVal(0))
+    let entry = closed_ops.TypedBlock(params: take params, insts: [], term: closed_ops.Unreachable)
+    DecodedBody(
+        code: closed_ops.TypedBody(
+            signature: signature,
+            frame_bytes: price,
+            values: take values,
+            slots: [],
+            addresses: take addresses,
+            blocks: [take entry],
+            inst_sites: [],
+            term_sites: [],
+        ),
+        slot_sizes: take sizes,
+        slot_rows: take slot_rows,
+        slot_is_row: take slot_is_row,
+        value_kinds: take kinds,
+        value_tags: take tags,
+        value_widths: take widths,
+        value_rows: take rows,
+        addr_sizes: take sizes_at,
+        addr_rows: take rows_at,
+        addr_is_row: take row_at,
+    )
+}
+
+fn compiled_signature(sig: u32) -> DecodedBody {
+    compiled_frame(sig, 0, [], [], [], [], b"", b"", [], [], [], [], [], [])
+}
+
+fn compiled_jump(mut f: Frame, mut a: Account, block: u64) -> Result[(), Refusal] {
+    if !meter.debit(mut a.instructions, 1) {
+        return Error(Steps)
+    }
+    f.block = block
+    f.failure = None
+    Ok(())
+}
+
+fn compiled_start(
+    src: Bytes,
+    mut r: Rule,
+    mut h: Heap,
+    mut a: Account,
+    mut st: ExecState,
+    mut input: List[Block],
+    mut check: List[Block],
+    mut sink: Cell,
+    layout: scoped fn(u64) -> DecodedBody,
+    body: scoped fn(
+        Bytes,
+        Rule,
+        mut Heap,
+        mut Account,
+        mut ExecState,
+        mut Frame,
+    ) -> Result[Action, Refusal],
+) -> Result[(), Refusal] {
+    install(src, r, mut h)?
+    let value = image(mut h, mut input)?
+    sink = image(mut h, mut check)?
+    let args: List[Cell] = if list.len(r.decoded[0].code.blocks[0].params) == 1 {
+        [sink]
+    } else {
+        [value, sink]
+    }
+    let mut f = enter(local_charge, r, mut h, mut a, mut st, 0, 0, args)?
+    let mut callers: List[Frame] = []
+    loop {
+        let action = match body(src, r, mut h, mut a, mut st, mut f) {
+            Ok(take action) => take action,
+            Error(e) => {
+                if e != Failed {
+                    return Error(e)
+                }
+                if let Some(target) = f.failure {
+                    compiled_jump(mut f, mut a, target)?
+                    continue
+                }
+                Propagate
+            },
+        }
+        match take action {
+            Enter(target, arguments) => {
+                if r.decoded[target].code.frame_bytes == 0 {
+                    r.decoded[target] = layout(target)
+                }
+                let depth = list.len(callers) + 1
+                let child = enter(local_charge, r, mut h, mut a, mut st, depth, target, arguments)?
+                list.push(mut callers, replace(mut f, take child))
+            },
+            Return(take answers) => {
+                leave(r, mut h, mut a, mut st, f)?
+                let Some(take parent) = list.pop(mut callers) else {
+                    return Ok(())
+                }
+                f = take parent
+                if f.writer {
+                    f.writer = false
+                    accept_stream(src, r, mut h)?
+                }
+                assign_ids(f.result_dsts, mut f.values, answers)?
+                f.failure = None
+            },
+            Propagate => loop {
+                leave(r, mut h, mut a, mut st, f)?
+                let Some(take parent) = list.pop(mut callers) else {
+                    return Error(Failed)
+                }
+                f = take parent
+                if f.writer {
+                    f.writer = false
+                    abort_stream(mut h)?
+                }
+                if let Some(target) = f.failure {
+                    compiled_jump(mut f, mut a, target)?
+                    break
+                }
+            },
+            Next => {
+                f.failure = None
+            },
+            Admit => return Error(Malformed(f.block)),
+        }
+    }
+}
+
+fn compiled_run(
+    src: Bytes,
+    take r: Rule,
+    canonical: u64,
+    steps: u64,
+    cap: u64,
+    take input: List[Block],
+    take check: List[Block],
+    layout: scoped fn(u64) -> DecodedBody,
+    body: scoped fn(
+        Bytes,
+        Rule,
+        mut Heap,
+        mut Account,
+        mut ExecState,
+        mut Frame,
+    ) -> Result[Action, Refusal],
+) -> Run {
+    let mut a = account(steps - canonical, cap, false)
+    let mut st = exec_state(HookPolicy, cap)
+    let _ = meter.reserve(mut a.bytes, canonical)
+    let mut h = empty_heap()
+    let mut sink = number(0)
+    let mut outcome = compiled_start(
+        src,
+        mut r,
+        mut h,
+        mut a,
+        mut st,
+        mut input,
+        mut check,
+        mut sink,
+        layout,
+        body,
+    )
+    if a.work.spent > meter.left(a.instructions) {
+        outcome = Error(Steps)
+    }
+    Run(
+        heap: take h,
+        sink: sink,
+        outcome: take outcome,
+        spent: canonical + committed(a),
+        instructions: a.instructions.spent,
+        work: a.work.spent,
+        peak: a.bytes.peak,
+    )
+}
+
+fn word_block(h: Heap, p: Cell, write: bool) -> Result[u64, Refusal] {
+    let serial = p.bits >> 32
+    let at = offset(p)
+    if serial > 0 && serial <= list.len(h.blocks) {
+        let block = view h.blocks[serial - 1]
+        if block.id == serial
+            && p.kind == 2
+            && at % 8 == 0
+            && at + 8 <= list.len(block.bytes)
+            && block.kind != LocalDead
+            && (!write || block.kind != FixedBlock) {
+            return Ok(serial - 1)
+        }
+    }
+    access(h, p, 8, 8, write)
+}
+
+fn compiled_load(
+    db: DecodedBody,
+    h: Heap,
+    mut f: Frame,
+    dst: u64,
+    address: u64,
+    mode: u8,
+) -> Result[(), Refusal] {
+    let p = f.addresses[address]
+    let n = db.value_widths[dst]
+    let kind = db.value_kinds[dst]
+    let x = if mode == 4 || mode == 5 {
+        let loc = locator(h, p)?
+        number(
+            if mode == 4 {
+                loc.at
+            } else {
+                loc.width
+            },
+        )
+    } else if mode == 1 {
+        let relative = load(h, p, 8, false)?
+        cell(int.wrapping_add(p.bits, relative.bits), 3)
+    } else if kind == 0 && n == 8 && !f.packed[address] {
+        let i = word_block(h, p, false)?
+        number(list.word_le(h.blocks[i].bytes, offset(p)))
+    } else if kind == 2 {
+        load_lanes(h, p, n)?
+    } else if f.packed[address] && kind == 0 {
+        number(packed_read(h, p, 0, n, n)?)
+    } else {
+        load(h, p, n, kind == 1)?
+    }
+    f.values[dst] = x
+    Ok(())
+}
+
+fn compiled_store(
+    db: DecodedBody,
+    mut h: Heap,
+    f: Frame,
+    address: u64,
+    v: u64,
+) -> Result[(), Refusal] {
+    let p = f.addresses[address]
+    let x = f.values[v]
+    let n = db.value_widths[v]
+    let kind = db.value_kinds[v]
+    if kind == 0 && n == 8 && !f.packed[address] {
+        let i = word_block(h, p, true)?
+        let at = offset(p)
+        invalidate(mut h.blocks[i], at, 8)
+        list.set_word_le(mut h.blocks[i].bytes, at, x.bits)
+    } else if kind == 2 {
+        store_lanes(mut h, p, x, n)?
+    } else if f.packed[address] && kind == 0 {
+        packed_write(mut h, p, 0, n, x.bits)?
+    } else {
+        store(mut h, p, n, x)?
+    }
+    Ok(())
+}
+
+fn compiled_slot(
+    db: DecodedBody,
+    f: Frame,
+    mut h: Heap,
+    slot: u64,
+    live: bool,
+) -> Result[(), Refusal] {
+    let i = slot_index(h, f.slots[slot])?
+    h.blocks[i].bytes = if live {
+        zeros(db.slot_sizes[slot])?
+    } else {
+        list.new()
+    }
+    h.blocks[i].pointers = list.new()
+    h.blocks[i].kind = if live {
+        LIVE_SLOT
+    } else {
+        LocalDead
+    }
+    Ok(())
+}
+
+fn compiled_charge(
+    mut f: Frame,
+    mut a: Account,
+    addr: u64,
+    admitted: u64,
+    available: u64,
+    charge: closed_ops.ChargeSpec,
+) -> Result[(), Refusal] {
+    let Some(price) = reserve_charge_spec(charge, f, mut a, false)? else {
+        return Error(Capacity)
+    }
+    let old = f.charges[addr]
+    if old.kind == 1 {
+        meter.release(mut a.bytes, old.bits)
+    }
+    f.charges[addr] = number(price)
+    f.values[admitted] = number(1)
+    f.values[available] = number(0)
+    Ok(())
+}
+
+fn compiled_unary(s: u8, op: u8, x: u64) -> Result[Cell, Refusal] {
+    if s >= 10 {
+        return Ok(number(unary_float(s, 7, x)?))
+    }
+    let m = mask(s)?
+    if op == 0 && x == sign_bit(s, m) && x != 0 {
+        return Error(Failed)
+    }
+    Ok(number(
+        match op {
+            0 => int.wrapping_sub(0u64, x) & m,
+            1 => x ^ 1,
+            _ => x ^ m,
+        },
+    ))
+}
