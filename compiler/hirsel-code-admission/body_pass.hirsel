@@ -4,10 +4,34 @@
 // body again itself. So the first error, and what it reports, never depend on
 // how many threads there were.
 
+pub type BodyNotes {
+    encode: fn(Bytes, DecodedBody, Debit) -> Bytes,
+    budget: Debit,
+    rows: List[Option[Bytes]],
+}
+
+pub fn body_notes(
+    c: Candidate,
+    d: Debit,
+    encode: fn(Bytes, DecodedBody, Debit) -> Bytes,
+) -> BodyNotes {
+    let mut rows: List[Option[Bytes]] = []
+    for _ in c.recipe.bodies {
+        list.push(mut rows, None)
+    }
+    BodyNotes(encode: encode, budget: debit_copy(d), rows: take rows)
+}
+
+fn note_body(mut notes: Option[BodyNotes], i: u64, raw: Bytes, body: DecodedBody) {
+    if let Some(mut out) = notes {
+        assert(option.is_none(out.rows[i]))
+        out.rows[i] = Some((out.encode)(raw, body, out.budget))
+    }
+}
+
 /// How the caller lets a recipe's bodies be checked.
 scoped type BodyPass {
-    // Sees each body the joining thread checks.
-    read: scoped fn(u64, Bytes, DecodedBody),
+    notes: Option[BodyNotes],
     workers: u64,
     across: scoped fn(u64, scoped fn(u64) -> Bytes) -> Option[List[Bytes]],
     seen: CheckedBodies,
@@ -382,29 +406,50 @@ fn body_work(pair: BodyRef, known: bool) -> u64 {
     int.saturating_add(int.saturating_add(flat, deep), 512)
 }
 
-// Most work first, each to the thread with the least.
+// Keep a pack's layout tables on one worker where possible. Divide a large pack
+// into consecutive runs of at most one worker's share, then assign heaviest first.
 fn body_owners(r: Recipe, rows: List[(u64, u64)], known: List[bool], workers: u64) -> List[u64] {
     let n = list.len(rows)
-    let mut rank: List[(u64, u64)] = list.with_capacity(n)
-    let mut owner: List[u64] = list.with_capacity(n)
+    let mut owner = list.filled(n, 0u64)
+    if workers == 1 {
+        return take owner
+    }
+    let mut weights: List[u64] = list.with_capacity(n)
+    let mut total = 0u64
     for k in 0u64 .. n {
-        let (_, i) = rows[k]
-        list.push(mut rank, (int.U64_MAX - body_work(r.bodies[i], known[k]), k))
-        list.push(mut owner, 0)
+        let cost = body_work(r.bodies[rows[k].1], known[k])
+        list.push(mut weights, cost)
+        total = int.saturating_add(total, cost)
+    }
+    let share = total / workers
+    let mut rank: List[(u64, u64, u64)] = []
+    let mut start = 0u64
+    while start < n {
+        let pack = rows[start].0
+        let mut stop = start + 1
+        let mut load = weights[start]
+        while stop < n
+            && pack != 0
+            && rows[stop].0 == pack
+            && int.saturating_add(load, weights[stop]) <= share {
+            load += weights[stop]
+            stop += 1
+        }
+        list.push(mut rank, (int.U64_MAX - load, start, stop))
+        start = stop
     }
     list.sort_ordered(mut rank)
-    let mut load: List[u64] = list.with_capacity(workers)
-    for _ in 0u64 .. workers {
-        list.push(mut load, 0)
-    }
-    for (rest, k) in rank {
+    let mut load = list.filled(workers, 0u64)
+    for (rest, first, end) in rank {
         let mut best = 0u64
         for w in 1u64 .. workers {
             if load[w] < load[best] {
                 best = w
             }
         }
-        owner[k] = best
+        for k in first .. end {
+            owner[k] = best
+        }
         load[best] = int.saturating_add(load[best], int.U64_MAX - rest)
     }
     take owner
@@ -524,7 +569,7 @@ fn check_ahead(
         let mut start = clone(held)
         start.decoded = starts[w]
         start.slots = 0
-        clean_bodies(c, g, foreign, values, first, packs, rows, known, owner, w, start)
+        clean_bodies(c, g, foreign, values, first, packs, rows, known, owner, w, start, pass.notes)
     }
     let mut parts: List[Bytes] = []
     if workers == 1 {
@@ -568,12 +613,14 @@ fn clean_bodies(
     owner: List[u64],
     w: u64,
     start: Debit,
+    notes: Option[BodyNotes],
 ) -> Bytes {
     let codec: std.codec.Codec[CleanBody] = std.codec.of()
     let mut memo = pack_memo(None, walk_memo())
     let mut of = int.U64_MAX
     let mut out: Bytes = []
     let mut row: Bytes = []
+    let mut spare = no_spare()
     for k in 0u64 .. list.len(rows) {
         if owner[k] != w {
             continue
@@ -593,13 +640,36 @@ fn clean_bodies(
             }
         }
         list.clear(mut row)
-        if let Some(clean) = clean_body(c, g, foreign, values, loaded, i, mut memo, start) {
+        let mut note: Bytes = []
+        let checked = if let Some(out) = view notes {
+            clean_body(
+                c,
+                g,
+                foreign,
+                values,
+                loaded,
+                i,
+                mut memo,
+                start,
+                mut spare,
+                scoped fn(_: u64, raw: Bytes, body: DecodedBody) {
+                    note = (out.encode)(raw, body, out.budget)
+                },
+            )
+        } else {
+            clean_body(c, g, foreign, values, loaded, i, mut memo, start, mut spare, unread)
+        }
+        if let Some(clean) = checked {
             if let Error(_) = std.codec.encode(codec, mut row, clean) {
                 list.clear(mut row)
             }
         }
         std.codec.put_u64(mut out, list.len(row))
         list.append(mut out, row)
+        if option.is_some(notes) && !list.is_empty(row) {
+            std.codec.put_u64(mut out, list.len(note))
+            list.append(mut out, note)
+        }
     }
     take out
 }
@@ -613,8 +683,11 @@ fn clean_body(
     i: u64,
     mut memo: PackMemo,
     start: Debit,
+    mut spare: Spare,
+    read: scoped fn(u64, Bytes, DecodedBody),
 ) -> Option[CleanBody] {
-    let mut d = clone(start)
+    let mut d = debit_copy(start)
+    d.spare = replace(mut spare, no_spare())
     let mut late = nothing_deferred()
     let mut engine: Option[AdmissionError] = None
     let mut used = filled(list.len(values.objects), 0)
@@ -630,13 +703,14 @@ fn clean_body(
         mut memo,
         values,
         mut used,
-        unread,
+        read,
         mut engine,
         mut late,
         mut d,
     ) else {
         return None
     }
+    spare = replace(mut d.spare, no_spare())
     if !is_clean(late) || option.is_some(engine) {
         return None
     }
@@ -675,6 +749,7 @@ fn next_clean(
     foreign: ForeignIndex,
     i: u64,
     mut seen: CheckedBodies,
+    mut notes: Option[BodyNotes],
     late: Deferred,
     d: Debit,
 ) -> Option[CleanBody] {
@@ -683,13 +758,18 @@ fn next_clean(
     let part = view a.parts[w]
     let mut at = a.read[w]
     let n = result.ok(std.codec.take_u64(part, mut at))?
-    a.read[w] = at
+    let mut end = if n == SEEN {
+        at
+    } else {
+        at + n
+    }
+    let mut begin = end
+    if n != 0 && n != SEEN && option.is_some(notes) {
+        let size = result.ok(std.codec.take_u64(part, mut begin))?
+        end = begin + size
+    }
+    a.read[w] = end
     if n == 0 || d.decoded > a.starts[w] {
-        a.read[w] = if n == SEEN {
-            at
-        } else {
-            at + n
-        }
         return None
     }
     let codec: std.codec.Codec[CleanBody] = std.codec.of()
@@ -714,7 +794,6 @@ fn next_clean(
         )
         take body
     } else {
-        a.read[w] = at + n
         let row = list.slice(part, at, at + n)
         let body = result.ok(std.codec.decode(codec, row))?
         if shareable(c.recipe, body.summary) && !binds_foreign(g, foreign, i) {
@@ -739,6 +818,12 @@ fn next_clean(
     if body.slots > d.limits.edges - d.slots
         || (body.summary.constants != 0 && option.is_some(late.value)) {
         return None
+    }
+    if n != SEEN {
+        if let Some(mut out) = notes {
+            assert(option.is_none(out.rows[i]))
+            out.rows[i] = Some(clone(list.slice(part, begin, end)))
+        }
     }
     Some(take body)
 }

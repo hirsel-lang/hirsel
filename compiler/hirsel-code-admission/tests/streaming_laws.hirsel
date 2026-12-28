@@ -111,6 +111,175 @@ fn sc_layout_changes(raw: Bytes, packed: PackedIds, warm: LayoutMemo) -> Result[
     Ok(())
 }
 
+fn sc_body_note(raw: Bytes, body: DecodedBody, _: Debit) -> Bytes {
+    assert(list.len(body.module.tables.types) == 48)
+    let hash = result.unwrap(object_hash(0, raw))
+    let mut out: Bytes = []
+    for i in 0u64 .. 32 {
+        list.push(mut out, hash[i])
+    }
+    take out
+}
+
+fn sc_joined_facts(
+    c: Candidate,
+    start: Debit,
+    expected: List[Option[Bytes]],
+) -> Result[(), String] {
+    let mut bad = clone(c)
+    bad.recipe.bodies[20].body.len += 1
+    let mut fresh = clone(start)
+    let mut single = BodyPass(notes: None, workers: 0, across: no_threads, seen: checked_bodies())
+    let mut packs = PackHandoff(room: 0, rows: [])
+    let Error(refused) = project_with_packs(bad, [], mut single, mut packs, mut fresh) else {
+        return Error("accepted wrong packed body size")
+    }
+    let mut record: Bytes = []
+    for workers in [4u64, 2u64, 1u64, 0u64] {
+        let mut pass = BodyPass(
+            notes: Some(body_notes(c, start, sc_body_note)),
+            workers: workers,
+            across: in_turn,
+            seen: checked_bodies(),
+        )
+        let mut d = clone(start)
+        let _ = project_with_packs(c, [], mut pass, mut packs, mut d) ?=> |e| publication_error(e)
+        assert(option.unwrap(replace(mut pass.notes, None)).rows == expected)
+        let mut plain = BodyPass(
+            notes: None,
+            workers: workers,
+            across: in_turn,
+            seen: checked_bodies(),
+        )
+        let mut base = clone(start)
+        let _ = project_with_packs(c, [], mut plain, mut packs, mut base)
+            ?=> |e| publication_error(e)
+        assert(base.decoded == d.decoded && base.slots == d.slots && base.members == d.members)
+        assert(body_record(plain.seen) == body_record(pass.seen))
+        if workers == 4 {
+            record = option.unwrap(body_record(pass.seen))
+        }
+        pass.seen = recalled_bodies(record)
+        assert(!map.is_empty(pass.seen.rows))
+        pass.notes = Some(body_notes(c, start, sc_body_note))
+        let mut again = clone(start)
+        let _ = project_with_packs(c, [], mut pass, mut packs, mut again)
+            ?=> |e| publication_error(e)
+        let joined = option.unwrap(replace(mut pass.notes, None))
+        let mut hits = 0u64
+        for i in 0u64 .. list.len(expected) {
+            if option.is_none(joined.rows[i]) {
+                assert(map.contains(pass.seen.rows, shared_key(c.recipe, i)))
+                hits += 1
+            } else {
+                assert(joined.rows[i] == expected[i])
+            }
+        }
+        assert((workers == 0) == (hits == 0))
+        pass.seen = recalled_bodies(record)
+        pass.notes = Some(body_notes(bad, start, sc_body_note))
+        let mut run = clone(start)
+        let Error(why) = project_with_packs(bad, [], mut pass, mut packs, mut run) else {
+            return Error("recalled a damaged body")
+        }
+        assert(publication_error(why) == publication_error(refused))
+    }
+    // A row that doesn't decode must lose its note as well. Only the joining
+    // check can supply the missing facts, and later rows still have to line up.
+    let mut rejected = false
+    let reject = scoped fn(n: u64, work: scoped fn(u64) -> Bytes) -> Option[List[Bytes]] {
+        let mut parts = in_turn(n, work)?
+        let mut at = 0u64
+        let len = result.unwrap(std.codec.take_u64(parts[0], mut at))
+        assert(len > 0 && len != SEEN)
+        for i in at .. at + len {
+            parts[0][i] = 255
+        }
+        at += len
+        let size = result.unwrap(std.codec.take_u64(parts[0], mut at))
+        assert(size == 32)
+        parts[0][at] ^= 1
+        rejected = true
+        Some(take parts)
+    }
+    let mut retry = BodyPass(
+        notes: Some(body_notes(c, start, sc_body_note)),
+        workers: 4,
+        across: scoped fn(n: u64, work: scoped fn(u64) -> Bytes) -> Option[List[Bytes]] {
+            reject(n, work)
+        },
+        seen: checked_bodies(),
+    )
+    let mut rerun = clone(start)
+    let _ = project_with_packs(c, [], mut retry, mut packs, mut rerun) ?=> |e| publication_error(e)
+    assert(option.unwrap(replace(mut retry.notes, None)).rows == expected)
+    drop(take retry)
+    assert(rejected)
+    Ok(())
+}
+
+fn sc_tight_join(c: Candidate, start: Debit, expected: List[Option[Bytes]]) -> Result[(), String] {
+    let run = scoped fn(limit: u64, mut pass: BodyPass) -> Result[(), String] {
+        let mut d = debit_copy(start)
+        d.limits.decoded_bytes = limit
+        let mut packs = PackHandoff(room: 0, rows: [])
+        let _ = project_with_packs(c, [], mut pass, mut packs, mut d) ?=> |e| publication_error(e)
+        Ok(())
+    }
+    let mut plain = BodyPass(notes: None, workers: 0, across: no_threads, seen: checked_bodies())
+    let mut low = start.decoded
+    let mut high = start.limits.decoded_bytes
+    while low + 1 < high {
+        let mid = low + (high - low) / 2
+        if result.is_ok(run(mid, mut plain)) {
+            high = mid
+        } else {
+            low = mid
+        }
+    }
+    let refusal = run(low, mut plain)
+    assert(result.is_err(refusal))
+    let mut rechecked = false
+    let inspect = scoped fn(n: u64, work: scoped fn(u64) -> Bytes) -> Option[List[Bytes]] {
+        let parts = in_turn(n, work)?
+        for part in parts {
+            let mut at = 0u64
+            while at < list.len(part) {
+                let size = result.unwrap(std.codec.take_u64(part, mut at))
+                if size == 0 {
+                    rechecked = true
+                } else {
+                    at += size
+                    let count = result.unwrap(std.codec.take_u64(part, mut at))
+                    at += count
+                }
+            }
+        }
+        Some(take parts)
+    }
+    for workers in [1u64, 2u64, 4u64] {
+        let mut pass = BodyPass(
+            notes: Some(body_notes(c, start, sc_body_note)),
+            workers: workers,
+            across: scoped fn(n: u64, work: scoped fn(u64) -> Bytes) -> Option[List[Bytes]] {
+                inspect(n, work)
+            },
+            seen: checked_bodies(),
+        )
+        run(high, mut pass)?
+        assert(option.unwrap(replace(mut pass.notes, None)).rows == expected)
+        let mut refused = BodyPass(
+            notes: Some(body_notes(c, start, sc_body_note)),
+            workers: workers,
+            across: in_turn,
+            seen: checked_bodies(),
+        )
+        assert(run(low, mut refused) == refusal)
+    }
+    assert(rechecked)
+    Ok(())
+}
+
 @test
 fn packed_members_share_only_unchanged_layout_walks() -> Result[(), String] {
     let mut fixture = sc_chain_fixture(1)
@@ -124,22 +293,37 @@ fn packed_members_share_only_unchanged_layout_walks() -> Result[(), String] {
     let mut d = debit(limits, root)
     let c = result.unwrap(decode_recipe_bundle(take frame, mut d))
     let mut run = clone(d)
-    let mut seen = 0u64
-    let read = scoped fn(i: u64, raw: Bytes, body: DecodedBody) {
-        assert(i == seen && list.len(body.module.tables.types) == 48)
-        assert(result.unwrap(object_hash(0, raw)) == c.recipe.bodies[i].body.hash)
-        seen += 1
-    }
     let mut reuse = PackHandoff(room: limits.decoded_bytes, rows: [])
     let mut pass = BodyPass(
-        read: scoped fn(i: u64, raw: Bytes, body: DecodedBody) {
-            read(i, raw, body)
-        },
+        notes: Some(body_notes(c, d, sc_body_note)),
         workers: 0,
         across: no_threads,
         seen: checked_bodies(),
     )
     let entry = project_with_packs(c, [], mut pass, mut reuse, mut run) ?=> |e| publication_error(e)
+    let expected = option.unwrap(replace(mut pass.notes, None))
+    let seen = list.len(expected.rows)
+    for i in 0u64 .. seen {
+        let Some(row) = view expected.rows[i] else {
+            return Error("missing body facts")
+        }
+        for k in 0u64 .. 32 {
+            assert(row[k] == c.recipe.bodies[i].body.hash[k])
+        }
+    }
+    sc_joined_facts(c, d, expected.rows)?
+    let (other_packs, other_pairs) = sc_pack_chunks(mut store, fixture.items, 11)
+    fixture.recipe.packs = take other_packs
+    fixture.recipe.bodies = take other_pairs
+    let other = sc_put_object(mut store, 3, sc_encode_recipe(fixture.recipe)).hash
+    let mut opening = debit(limits, other)
+    let uneven = result
+        .unwrap(decode_recipe_bundle(
+        result.unwrap(sc_bundle_from_store(store, other, limits)),
+        mut opening,
+    ))
+    sc_joined_facts(uneven, opening, expected.rows)?
+    sc_tight_join(uneven, opening, expected.rows)?
     assert(seen == 40 && entry.main_body == fixture.entry && list.len(entry.exports[0]) == seen)
     assert(list.len(reuse.rows) == 1 && reuse.rows[0].digest == c.recipe.packs[0].hash)
     let g = result.unwrap(group_index(c, mut d))
