@@ -817,6 +817,7 @@ fn compile_step(
     }
     let session = Session(
         clock,
+        id: "",
         launcher: clone(launcher),
         json: parsed.json,
         out,
@@ -888,6 +889,7 @@ fn apart(
 }
 
 type Session {
+    id: String,
     clock: Clock,
     launcher: prepared_run.Launcher,
     json: bool,
@@ -1037,32 +1039,58 @@ fn address_path(key: String) -> String {
     "members/\(hex_id(key))"
 }
 
-fn write_addresses(
-    d: Dir,
+fn write_address(
     session: Session,
-    places: List[app_cli.DevPlace],
-    id: String,
+    key: String,
+    program: Option[String],
+) -> Result[(), String] waits {
+    let (pid, _) = option.unwrap_or(process("self"), (0, 0))
+    let at = address_path(key)
+    let dir = host.open_dir(session.root, at) ?=> |_| "cannot open \(session.state)/\(at)"
+    let address = match map.get(session.addresses, key) {
+        Some(value) => clone(value),
+        None => "",
+    }
+    let status = match program {
+        Some(health) => ",\"program\":\(std.json.quote(health))",
+        None => "",
+    }
+    let text = "{\"place\":\(std.json.quote(key)),\"public\":\"\(address)\",\"link\":null,\"edges\":{},\"session\":\"\(session.id)\",\"pid\":\(pid)\(status)}\n"
+    std.file.replace(dir, "addresses.json", string.as_bytes(text))
+        ?=> |_| "cannot write \(session.state)/\(at)/addresses.json"
+    Ok(())
+}
+
+fn write_addresses(
+    session: Session,
+    keys: List[String],
+    place_count: u64,
 ) -> Result[(), String] waits {
     let root = session.root
-    let (pid, _) = option.unwrap_or(process("self"), (0, 0))
     match prepared_run.private_dir(root, "members") {
         Ok(()) | Error(Exists) => {},
         Error(
             NotFound | Denied | Closed | Other(..) | NoSpace,
         ) => return Error("cannot create \(session.state)/members"),
     }
-    for place in places {
-        let at = "members/\(hex_id(place.key))"
+    for i in 0u64 .. list.len(keys) {
+        let key = view keys[i]
+        let at = address_path(key)
         match prepared_run.private_dir(root, at) {
             Ok(()) | Error(Exists) => {},
             Error(
                 NotFound | Denied | Closed | Other(..) | NoSpace,
             ) => return Error("cannot create \(session.state)/\(at)"),
         }
-        let dir = host.open_dir(root, at) ?=> |_| "cannot open \(session.state)/\(at)"
-        let text = "{\"place\":\(std.json.quote(place.key)),\"public\":\"\(place_address(session, place.key))\",\"link\":null,\"edges\":{},\"session\":\"\(id)\",\"pid\":\(pid)}\n"
-        std.file.replace(dir, "addresses.json", string.as_bytes(text))
-            ?=> |_| "cannot write \(session.state)/\(at)/addresses.json"
+        write_address(
+            session,
+            key,
+            if i >= place_count {
+                Some("NotStarted")
+            } else {
+                None
+            },
+        )?
     }
     Ok(())
 }
@@ -1071,9 +1099,9 @@ fn place_address(session: Session, key: String) -> String {
     clone(option.unwrap(map.get(session.addresses, key)))
 }
 
-fn remove_addresses(d: Dir, session: Session, places: List[app_cli.DevPlace]) waits {
-    for place in places {
-        let _ = std.file.remove(session.root, "\(address_path(place.key))/addresses.json")
+fn remove_addresses(d: Dir, session: Session, keys: List[String]) waits {
+    for key in keys {
+        let _ = std.file.remove(session.root, "\(address_path(key))/addresses.json")
     }
     for name in [DEV_EDIT, DEV_STOP, DEV_REQUEST] {
         let _ = std.file.remove(session.root, name)
@@ -1133,8 +1161,34 @@ fn session_members(
             map.insert(mut seen, clone(path), clone(body))
         }
         let mut args: List[String] = []
-        for provider in place.arguments {
-            list.push(mut args, "http://\(place_address(session, provider))")
+        let mut endpoint_args = clone(place.arguments)
+        // The catalog knows only the Places. If any argument names a process
+        // supervised here, resolve this prefix together to preserve its order.
+        let mut local = false
+        if let Some(mut refs) = endpoint_args {
+            for i in 0u64 .. list.len(refs) {
+                let key = clone(refs[i].provider)
+                let Some(listen) = map.get(session.addresses, key) else {
+                    return Error("\(place.key)/\(refs[i].slot) needs the address of \(key)")
+                }
+                refs[i].listen = clone(listen)
+                for program in app.hosted {
+                    local = local || program.key == key
+                }
+            }
+        }
+        if local {
+            for arg in option.unwrap(take endpoint_args) {
+                list.push(
+                    mut args,
+                    if arg.address == "" {
+                        "http://\(arg.listen)"
+                    } else {
+                        clone(arg.address)
+                    },
+                )
+            }
+            endpoint_args = None
         }
         if !session.foreground {
             for word in release_input.place_args(session.arguments, address) {
@@ -1146,7 +1200,7 @@ fn session_members(
         list.push(
             mut members,
             release_input.Member(
-                endpoint_args: None,
+                endpoint_args: take endpoint_args,
                 name: clone(place.key),
                 tenant: clone(place.key),
                 trusted: true,
@@ -1382,7 +1436,7 @@ fn report(
             },
             DevServing => {
                 if !list.contains(announced, place.key) {
-                    announce(session, place)?
+                    announce(session, place.key)?
                     if !session.json && list.contains(starters, place.key) {
                         sign_in(d, session, place_dir(app, place), place)?
                     }
@@ -1395,20 +1449,20 @@ fn report(
     Ok(take refused)
 }
 
-fn announce(session: Session, place: app_cli.DevPlace) -> Result[(), Exit] waits {
-    let address = place_address(session, place.key)
+fn announce(session: Session, key: String) -> Result[(), Exit] waits {
+    let address = place_address(session, key)
     if session.foreground && !session.json {
         stderr.write(
-            session.err, "hirsel dev listen service=public address=\(address) place=\(place.key)\n",
+            session.err, "hirsel dev listen service=public address=\(address) place=\(key)\n",
         )
             ?=> main.stderr_exit
         return Ok(())
     }
     let line = if session.json {
-        let at = std.json.quote(place.key)
+        let at = std.json.quote(key)
         "{\"v\":2,\"kind\":\"address\",\"subject\":{\"kind\":\"dev\",\"place\":\(at)},\"payload\":{\"service\":\"public\",\"address\":\"\(address)\"}}\n"
     } else {
-        "hirsel dev listen service=public address=\(address) place=\(place.key)\n"
+        "hirsel dev listen service=public address=\(address) place=\(key)\n"
     }
     stdout.write(session.out, line) ?=> main.stdout_exit
     Ok(())
@@ -1811,6 +1865,11 @@ fn watched(app: app_cli.DevApp, starters: List[String]) -> List[String] {
             watch_cli.add_unique(mut files, "\(app_cli.app_join_rel(ws, directory))/")
         }
     }
+    for program in app.hosted {
+        for file in program.files {
+            watch_cli.add_unique(mut files, app_cli.app_join_rel(ws, file.path))
+        }
+    }
     if let Some(entry) = view app.entry {
         for file in entry.files {
             watch_cli.add_unique(mut files, app_cli.app_join_rel(ws, file.path))
@@ -1840,29 +1899,39 @@ fn build_entry(
     }
     let base = dev_launch_core.dev_run_request(session.commands, session.packages, entry.package)
     let command = view session.commands[base.command]
-    let mut given = clone(session.arguments)
-    for word in entry.arguments {
-        list.push(mut given, clone(word))
+    let mut given = clone(entry.arguments)
+    let mut bindings = clone(entry.bindings)
+    // The compile-only worker has no listeners and never starts the program.
+    if !map.is_empty(session.addresses) {
+        for (index, slot, provider) in entry.inputs {
+            let Some(address) = map.get(session.addresses, provider) else {
+                return Error("\(entry.key)/\(slot) needs the address of \(provider)")
+            }
+            if let Some(i) = index {
+                given[i - 1] = "http://\(address)"
+            } else {
+                for j in 0u64 .. list.len(bindings) {
+                    if bindings[j].0 == slot {
+                        bindings[j] = (clone(slot), Some("http://\(address)"))
+                    }
+                }
+            }
+        }
     }
-    let address = match view entry.origin {
-        Some(place) => place_address(session, place),
-        None => clone(session.address),
-    }
-    if address != "" {
-        given = release_input.place_args(given, address)
+    let foreground = entry_key(app) == Some(clone(entry.key))
+    if foreground {
+        let extra = if session.address == "" {
+            clone(session.arguments)
+        } else {
+            release_input.place_args(session.arguments, session.address)
+        }
+        for word in extra {
+            list.push(mut given, clone(word))
+        }
     }
     let mut words: List[Bytes] = []
     for word in given {
         list.push(mut words, clone(string.as_bytes(word)))
-    }
-    let mut bindings: List[(String, Option[String])] = []
-    for (name, value) in entry.bindings {
-        let bound = match value {
-            Some("{origin}") => Some("http://\(address)"),
-            Some(text) => Some(clone(text)),
-            None => None,
-        }
-        list.push(mut bindings, (clone(name), take bound))
     }
     let mut request = clone(base)
     request.program = take words
@@ -1888,7 +1957,7 @@ fn build_entry(
     app_cfg.program = clone(entry.function)
     app_cfg.withheld = clone(entry.withheld)
     app_cfg.reviewed = clone(entry.reviewed)
-    if !list.is_empty(app.helpers) {
+    if foreground && !list.is_empty(app.helpers) {
         let (
             take starts,
             take images,
@@ -1958,14 +2027,23 @@ fn built_entry(
     build_entry(d, t, session, app, entry)
 }
 
-fn start_entry(
+fn start_foreground(
     mut tails: List[DevTelemetry],
     session: Session,
     key: String,
     p: prepared_run.Prepared,
 ) -> Result[Proc, String] waits {
     let sink = dev_sink(session, p, mut tails)?
-    let e = match prepared_run.start_member(p, sink) {
+    start_entry(key, p, sink, None)
+}
+
+fn start_entry(
+    key: String,
+    p: prepared_run.Prepared,
+    sink: Option[String],
+    hosted: Option[u64],
+) -> Result[Proc, String] waits {
+    let e = match prepared_run.start_member(p, sink, hosted) {
         Ok(take started) => return Ok(take started),
         Error(e) => e,
     }
@@ -2030,8 +2108,8 @@ fn refusal(parsed: dev_launch_core.DevParsed, app: app_cli.DevApp) -> Option[Str
     if app.entry != None {
         return None
     }
-    if list.is_empty(app.places) {
-        return Some("the App selects no local Place to serve")
+    if list.is_empty(app.places) && list.is_empty(app.hosted) {
+        return Some("the App selects no local member to serve")
     }
     if !list.is_empty(parsed.arguments) && list.len(app.places) != 1 {
         return Some("arguments after -- need exactly one selected Place; choose it with --member")
@@ -2045,6 +2123,28 @@ fn dev_host_installed() -> Result[(), String] {
     prepared_run.require_programs(started)
 }
 
+// BindListener's socket address, including the first member's explicit --listen IP.
+fn dev_socket(address: String) -> Result[Bytes, String] {
+    let at = std.net.parse_addr(address) ?=> |_| "cannot bind \(address)"
+    let mut raw: Bytes = [2u8, 0u8, int.truncate(at.port >> 8), int.truncate(at.port)]
+    match at.ip {
+        V4(a, b, c, d) => {
+            list.append(mut raw, [a, b, c, d])
+            list.append(mut raw, [0u8; 8])
+        },
+        V6(a, b, c, d, e, f, g, h) => {
+            raw[0] = 10
+            list.append(mut raw, [0u8; 4])
+            for word in [a, b, c, d, e, f, g, h] {
+                list.push(mut raw, int.truncate(word >> 8))
+                list.push(mut raw, int.truncate(word))
+            }
+            list.append(mut raw, [0u8; 4])
+        },
+    }
+    Ok(take raw)
+}
+
 /// Starts host-run beside the CLI for the App state directory `state`, which is absolute.
 /// It takes that directory's lock, so the caller has released it. `rights` holds the App's
 /// sealed values, or nothing. A stop signal sent to the CLI reaches the host.
@@ -2052,7 +2152,9 @@ fn start_dev_host(
     launcher: prepared_run.Launcher,
     state: String,
     settings: String,
-    ports: List[u64],
+    ingress: u64,
+    places: List[app_cli.DevPlace],
+    addresses: Map[String, String],
     rights: Bytes,
 ) -> Result[Proc, String] waits {
     let main = prepared_run.serving_pin("platform_main")?
@@ -2064,9 +2166,10 @@ fn start_dev_host(
     let control = prepared_run.serving_pin("store_control")?
     let pins = "\(std.hex.encode(main))\(prepared_run.compiler_hex(launcher))\(std.hex.encode(worker))\(std.hex.encode(packed))\(std.hex.encode(publisher))\(std.hex.encode(control))"
     // The ingress port followed by all the Place listeners, reserved before the first publish.
-    let mut listeners = "\(ports[list.len(ports) - 1])"
-    for i in 0u64 .. list.len(ports) - 1 {
-        string.push(mut listeners, ",\(ports[i])")
+    let mut listeners = "\(ingress)"
+    for place in places {
+        let socket = dev_socket(option.unwrap(map.get(addresses, place.key)))?
+        string.push(mut listeners, ",\(std.hex.encode(socket))")
     }
     let words: List[
         String,
@@ -2212,7 +2315,7 @@ fn serve_app(
     let blocked = fn(why: String) -> render.Output {
         dev_launch_core.dev_blocked(json, why)
     }
-    if !list.is_empty(first.places) {
+    if !list.is_empty(first.places) || !list.is_empty(first.hosted) {
         if let Error(why) = dev_host_installed() {
             return Ok(blocked(why))
         }
@@ -2300,15 +2403,24 @@ fn serve_app(
     let recorded = dev_ports(dir)
     let mut ports: List[u64] = []
     let mut addresses: Map[String, String] = map.new()
-    let serves = !list.is_empty(app.places)
-    for i in 0 .. list.len(app.places) + 1 {
+    let serves = !list.is_empty(app.places) || !list.is_empty(app.hosted)
+    let mut keys: List[String] = []
+    for place in app.places {
+        list.push(mut keys, clone(place.key))
+    }
+    for program in app.hosted {
+        if program.listener {
+            list.push(mut keys, clone(program.key))
+        }
+    }
+    for i in 0 .. list.len(keys) + 1 {
         if !serves {
             break
         }
-        let asked = if i == 0 && parsed.port != 0 {
+        let asked = if i == 0 && !list.is_empty(keys) && parsed.port != 0 {
             parsed.port
-        } else if i < list.len(app.places) {
-            option.unwrap_or(option.copied(map.get(recorded, app.places[i].key)), 0)
+        } else if i < list.len(keys) {
+            option.unwrap_or(option.copied(map.get(recorded, keys[i])), 0)
         } else {
             0
         }
@@ -2320,13 +2432,13 @@ fn serve_app(
             },
         }
         list.push(mut ports, port)
-        if i < list.len(app.places) {
+        if i < list.len(keys) {
             let ip = if i == 0 {
                 clone(parsed.listen)
             } else {
                 "127.0.0.1"
             }
-            map.insert(mut addresses, clone(app.places[i].key), "\(ip):\(port)")
+            map.insert(mut addresses, clone(keys[i]), "\(ip):\(port)")
         }
     }
     if serves && !json {
@@ -2340,8 +2452,16 @@ fn serve_app(
                 ?=> main.stderr_exit
         }
     }
+    for program in app.hosted {
+        if !program.listener {
+            list.push(mut keys, clone(program.key))
+        }
+    }
+    let mut seed: Bytes = list.with_capacity(16)
+    host.random(random, mut seed)
     let session = Session(
         clock,
+        id: std.hex.encode(seed),
         launcher: clone(launcher),
         json: parsed.json,
         out,
@@ -2350,7 +2470,7 @@ fn serve_app(
         state: take state,
         store: take store,
         ports: clone(ports),
-        address: if serves {
+        address: if !map.is_empty(addresses) {
             "\(parsed.listen):\(ports[0])"
         } else {
             ""
@@ -2362,7 +2482,6 @@ fn serve_app(
         packages: dev_launch_core.dev_package_source(parsed),
         again: step_words(ask),
     )
-    let places = clone(app.places)
     if option.is_some(session.store) {
         if let Error(why) = remember_source(d, session, app) {
             secret_crypto.zero_bytes(mut sealed)
@@ -2376,7 +2495,15 @@ fn serve_app(
     let mut ready = Continue()
     if serves {
         let settings = clone(parsed.host_settings)
-        let started = start_dev_host(launcher, session.state, settings, ports, sealed)
+        let started = start_dev_host(
+            launcher,
+            session.state,
+            settings,
+            ports[list.len(ports) - 1],
+            app.places,
+            session.addresses,
+            sealed,
+        )
         secret_crypto.zero_bytes(mut sealed)
         match take started {
             Ok(take host) => {
@@ -2384,24 +2511,22 @@ fn serve_app(
                 ready = wait_ready(session, mut child)
             },
             Error(why) => {
-                remove_addresses(d, session, places)
+                remove_addresses(d, session, keys)
                 return Ok(blocked(why))
             },
         }
     } else {
         secret_crypto.zero_bytes(mut sealed)
     }
-    let mut seed: Bytes = list.with_capacity(16)
-    host.random(random, mut seed)
     let ended = match take ready {
         Ended(take code) => {
-            remove_addresses(d, session, places)
+            remove_addresses(d, session, keys)
             take code
         },
-        Continue => match write_addresses(d, session, places, std.hex.encode(seed)) {
+        Continue => match write_addresses(session, keys, list.len(app.places)) {
             Error(why) => {
                 stop(mut child)
-                remove_addresses(d, session, places)
+                remove_addresses(d, session, keys)
                 Error(why)
             },
             Ok(_) => {
@@ -2409,7 +2534,7 @@ fn serve_app(
                 if let Error(_) | Ok(Ok(Some(_))) = view answer {
                     stop(mut child)
                 }
-                remove_addresses(d, session, places)
+                remove_addresses(d, session, keys)
                 answer?
             },
         },
@@ -2498,7 +2623,15 @@ fn paused_checkpoint(
         return Error(take why)
     }
     let _ = host.close(take lock)
-    let started = start_dev_host(session.launcher, session.state, settings, session.ports, sealed)
+    let started = start_dev_host(
+        session.launcher,
+        session.state,
+        settings,
+        session.ports[list.len(session.ports) - 1],
+        app.places,
+        session.addresses,
+        sealed,
+    )
     secret_crypto.zero_bytes(mut sealed)
     list.push(mut child, (take started)?)
     if let Ended(_) = wait_ready(session, mut child) {
@@ -2567,6 +2700,135 @@ fn service_checkpoint(
     Ok(())
 }
 
+// The supervisor retains the program image across crashes and the socket across
+// both crashes and edits. The host still owns every Place and the session lock.
+resource type Hosted {
+    listener: u64,
+    child: List[Proc],
+    current: Option[prepared_run.Prepared],
+    source: Option[app_cli.DevEntry],
+}
+
+fn bind_programs(
+    d: Dir,
+    session: Session,
+    app: app_cli.DevApp,
+    mut programs: List[Hosted],
+) -> Result[(), String] waits {
+    for entry in app.hosted {
+        let mut listener = 0u64
+        if entry.listener {
+            let socket = dev_socket(place_address(session, entry.key))?
+            listener = prepared_run.dev_listener(d, socket)
+            if listener == 0 {
+                return Error("cannot bind the listener of \(entry.key)")
+            }
+        }
+        let made = Hosted(listener, child: list.with_capacity(1), current: None, source: None)
+        let Ok(take held) = take made else {
+            prepared_run.close_dev_listener(d, listener)
+            return Error("cannot supervise \(entry.key)")
+        }
+        list.push(mut programs, take held)
+    }
+    Ok(())
+}
+
+fn stop_programs(d: Dir, mut programs: List[Hosted]) waits {
+    for i in 0u64 .. list.len(programs) {
+        stop(mut programs[i].child)
+        if let Some(take p) = replace(mut programs[i].current, None) {
+            prepared_run.unstage(take p)
+        }
+        prepared_run.close_dev_listener(d, programs[i].listener)
+    }
+}
+
+fn update_program(
+    d: Dir,
+    t: Dir,
+    session: Session,
+    app: app_cli.DevApp,
+    entry: app_cli.DevEntry,
+    mut program: Hosted,
+    mut seen: Map[String, Bytes],
+    mut stale: bool,
+) -> Result[bool, String] waits {
+    if let Some(prior) = view program.source && prior == entry && !list.is_empty(program.child) {
+        return Ok(false)
+    }
+    for file in entry.files {
+        let path = app_cli.app_join_rel(app.secrets.workspace, file.path)
+        let body = app_cli.dev_file(d, path)?
+        if app_cli.dev_stale(file, body) {
+            stale = true
+            map.insert(mut seen, clone(path), [])
+            return Error("\(path) changed while dev read it")
+        }
+        map.insert(mut seen, take path, take body)
+    }
+    let p = build_entry(d, t, session, app, entry)?
+    stop(mut program.child)
+    let proc = match start_entry(entry.key, p, None, Some(program.listener)) {
+        Ok(take proc) => take proc,
+        Error(why) => {
+            prepared_run.unstage(take p)
+            write_address(session, entry.key, Some("NotStarted"))?
+            return Error(clone(why))
+        },
+    }
+    list.push(mut program.child, take proc)
+    if let Some(take older) = replace(mut program.current, Some(take p)) {
+        prepared_run.unstage(take older)
+    }
+    program.source = Some(clone(entry))
+    write_address(session, entry.key, Some("Serving"))?
+    Ok(true)
+}
+
+// A startup refusal waits for another edit. Other exits restart the retained image.
+fn check_program(
+    session: Session,
+    key: String,
+    mut program: Hosted,
+) -> Result[Option[String], Exit] waits {
+    if list.is_empty(program.child) || !prepared_run.ended_within(program.child, 0) {
+        return Ok(None)
+    }
+    let end = exec.wait(mut program.child[0], Never)
+    list.clear(mut program.child)
+    let (why, restart) = match end {
+        Ok(Exited(code)) => ("exited with status \(code)", code != 103),
+        Ok(Signalled(signal)) => ("stopped on signal \(signal)", true),
+        Error(_) => ("cannot wait for the hosted program", false),
+    }
+    if let Error(why) = write_address(session, key, Some("NotStarted")) {
+        dev_problem(session, why)?
+    }
+    let state = if restart {
+        "PlaceCrashed"
+    } else {
+        "NotStarted"
+    }
+    dev_event(session, key, "{\"state\":\"\(state)\",\"message\":\(std.json.quote(why))}", why)?
+    if restart {
+        if let Some(p) = view program.current {
+            match start_entry(key, p, None, Some(program.listener)) {
+                Ok(take proc) => {
+                    list.push(mut program.child, take proc)
+                    if let Error(reason) = write_address(session, key, Some("Serving")) {
+                        return Ok(Some(take reason))
+                    }
+                    dev_event(session, key, "{\"state\":\"Restarted\"}", "restarted")?
+                    return Ok(None)
+                },
+                Error(reason) => return Ok(Some("\(key): \(reason)")),
+            }
+        }
+    }
+    Ok(Some("\(key): \(why)"))
+}
+
 /// Publishes each version of the App, and starts its program once every Place serves, until
 /// the program or the host ends. The inner result says how.
 fn follow(
@@ -2581,6 +2843,7 @@ fn follow(
     let mut ready: Option[prepared_run.Prepared] = None
     let mut started: Option[prepared_run.Prepared] = None
     let mut tails: List[DevTelemetry] = []
+    let mut hosted: List[Hosted] = []
     let ended = follow_app(
         mut tails,
         d,
@@ -2590,9 +2853,11 @@ fn follow(
         parsed,
         take first,
         mut child,
+        mut hosted,
         mut ready,
         mut started,
     )
+    stop_programs(d, mut hosted)
     if let Some(take unstarted) = take ready {
         prepared_run.unstage(take unstarted)
     }
@@ -2614,10 +2879,15 @@ fn follow_app(
     parsed: dev_launch_core.DevParsed,
     take first: app_cli.DevApp,
     mut child: List[Proc],
+    mut hosted: List[Hosted],
     mut ready: Option[prepared_run.Prepared],
     mut started: Option[prepared_run.Prepared],
 ) -> Result[Result[Option[Termination], String], Exit] waits {
     let mut app = take first
+    if let Error(why) = bind_programs(d, session, app, mut hosted) {
+        stop(mut child)
+        return Ok(Error(clone(why)))
+    }
     let mut held: Option[app_cli.DevApp] = None
     let mut starters = starter_places(d, app)
     let mut files = watched(app, starters)
@@ -2687,6 +2957,35 @@ fn follow_app(
                 )
             }
         }
+        let mut hosted_failure: Option[String] = None
+        for i in 0u64 .. list.len(hosted) {
+            let entry = view app.hosted[i]
+            match update_program(
+                d,
+                t,
+                session,
+                app,
+                entry,
+                mut hosted[i],
+                mut seen,
+                mut entry_stale,
+            ) {
+                Ok(changed) => {
+                    if entry.listener && !list.contains(announced, entry.key) {
+                        announce(session, entry.key)?
+                        list.push(mut announced, clone(entry.key))
+                    }
+                    if changed {
+                        dev_event(session, entry.key, "{\"state\":\"Serving\"}", "serving")?
+                    }
+                },
+                Error(why) => {
+                    let message = "\(entry.key): \(why)"
+                    dev_problem(session, message)?
+                    hosted_failure = Some(take message)
+                },
+            }
+        }
         let mut snap = watch_cli.build_snapshot(d, files, watch_dirs(files), seen)
         let snap_digest = watch_cli.snapshot_digest(clone(snap))
         let unserved = match view published {
@@ -2720,6 +3019,10 @@ fn follow_app(
                 placed = false
             },
             None => {},
+        }
+        let hosted_ready = option.is_none(hosted_failure)
+        if let Some(take why) = take hosted_failure {
+            failure = Some(take why)
         }
         if let Some(take over) = take lost {
             return Ok(take over)
@@ -2763,9 +3066,9 @@ fn follow_app(
                 },
                 None => {},
             }
-            if served && list.is_empty(program) {
+            if served && hosted_ready && list.is_empty(program) {
                 if let Some(take p) = replace(mut ready, None) {
-                    match start_entry(mut tails, session, entry.key, p) {
+                    match start_foreground(mut tails, session, entry.key, p) {
                         Ok(take started) => list.push(mut program, take started),
                         Error(why) => {
                             stop(mut child)
@@ -2802,9 +3105,9 @@ fn follow_app(
                     (DevActive, "")
                 },
             }
-            record_edit(d, session, app, files, Some(take snap_digest), state, said)?
+            record_edit(d, session, app, files, Some(clone(snap_digest)), state, said)?
         }
-        if parsed.no_reload && list.is_empty(program) && !(served && built) {
+        if parsed.no_reload && list.is_empty(program) && !(served && hosted_ready && built) {
             stop(mut child)
             return Ok(Error(
                 if served {
@@ -2828,6 +3131,16 @@ fn follow_app(
                 stop(mut program)
                 stop(mut child)
                 return Ok(Error(why))
+            }
+            for i in 0u64 .. list.len(hosted) {
+                if let Some(why) = check_program(session, app.hosted[i].key, mut hosted[i])? {
+                    record_edit(d, session, app, files, Some(clone(snap_digest)), DevFailed, why)?
+                    if parsed.no_reload {
+                        stop(mut program)
+                        stop(mut child)
+                        return Ok(Error(clone(why)))
+                    }
+                }
             }
             polls += 1
             if parsed.no_reload {
@@ -2938,6 +3251,14 @@ fn reload_grants(
 
 // The addresses, the state directory and the sealed values are fixed when a session starts.
 fn same_places(a: app_cli.DevApp, b: app_cli.DevApp, starters: List[String]) -> bool {
+    if list.len(a.hosted) != list.len(b.hosted) {
+        return false
+    }
+    for i in 0u64 .. list.len(a.hosted) {
+        if a.hosted[i].key != b.hosted[i].key || a.hosted[i].listener != b.hosted[i].listener {
+            return false
+        }
+    }
     entry_key(a) == entry_key(b)
         && same_sealed(a.secrets, b.secrets)
         && same_hosts(a.places, b.places, starters)

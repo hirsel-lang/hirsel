@@ -1619,22 +1619,23 @@ hirsel call --url "$URL" --set cli.call_timeout_ms=60000 -- "$ENTRY"
 
 At a project or workspace root, [`app.hirsel`](app.md#app-2-discovery-and-selection) declares
 the App's runnable entries (`app.entry`, `app.default`), hosted and local services (`app.host`,
-`app.local`, `app.local_program`), endpoints, and
+`app.host_program`, `app.local`, `app.local_program`), endpoints, and
 HTTP sites (`http.site`, `http.site_path`, `http.publish`).
 
 Selection follows [APP-2](app.md#app-2-discovery-and-selection) and the checked App plan
 ([APP-3](app.md#app-3-one-checker-four-independent-decisions)): when entries exist, `hirsel dev`
 selects the explicit `--member`, the declared `app.default`, or the sole entry and starts its
-required local providers; with no entries, it serves the declared service members (`app.host`
-and `app.local`). Repeat `--member NAME` to select App keys (several services and at most one
+required local providers. With no entries, it serves the declared service members (`app.host`,
+`app.host_program` and `app.local`). Repeat `--member NAME` to select App keys (several services and at most one
 foreground entry). A serving member with a valid Place key is reachable on its public listener
 at `/place/<key>/hirsel`. Dev edges (lowered from published HTTP sites) also route
 `/place/<key>/` to selected Places unless the site declares a route at that prefix.
 A more specific site route takes precedence.
 
 For an App, dev starts one development host beside itself and publishes the selected
-Places to it as one release. Each edit that changes the checked plan's inputs publishes the
-next release. A failed check or a refused release is reported and the last release keeps
+Places to it as one release. Dev starts each selected `app.host_program` as a separate
+process and holds its HTTP listener across edits and restarts. An edit rebuilds the
+affected programs and republishes any changed Places. A failed check or a refused release is reported and the last release keeps
 serving. `--no-reload` publishes once, and exits 1 when that release does not serve.
 HUP, INT, QUIT and TERM stop the host. When it stops cleanly, dev exits 0. With a foreground
 program the signals go to that program, and dev stops the host and exits with its status when it
@@ -1658,15 +1659,13 @@ it. A release carries the policy file with the Place. Its recipe binds the exact
 path and selected profiles. A change to the file changes the release, and a cached assembly or
 a restart uses the policy of that release. A Packed room cannot supply `Exec`.
 
-An App session takes `--member`, `--port`, `--no-reload`, `--json` and program arguments. It
-refuses the other options, a selected job or local program, a site, a policy and a readiness
-rule before it starts the host. A Place can take the HTTP origins of other selected Places
-through `app.argument`. A foreground program
-starts in the App's workspace directory, as under `hirsel run`, and
-can take the HTTP address of one Place. Dev refuses any other address it asks for.
+An App session refuses a selected job or `app.local_program`, a site, a policy and a readiness
+rule before it starts the host. A foreground program starts in the App's workspace directory,
+as under `hirsel run`. Both foreground and hosted programs can take the HTTP origins of
+several selected members.
 It refuses an entry function other than `main.main`, and an `app.root_limit` that the Place's own
 manifest does not set.
-Dev builds each Place and the foreground program with only the grants the App permits, as
+Dev builds each Place and program with only the grants the App permits, as
 `hirsel run` does. It refuses a program whose entry takes a grant the App leaves out, and names
 that grant.
 
@@ -1703,6 +1702,8 @@ grant that permits port 0. Dev reports each address in three places:
   `STATE` is `building`, `active`, `failed` or `restart`, and `CAUSE` is the first cause of a
   failed edit. `HEALTH` and `ROW` are the session host's own answer for that Place: `Unknown`
   when the host does not answer, `NotInstalled` before the first release takes effect.
+  For a hosted program, dev reports `Serving` while the process runs and `NotStarted`
+  otherwise, with a null workload. The program counts toward `--ready`.
 
 For `dev trace`, `dev calls` and `dev replay`, `--state DIR` selects the session
 and `--member KEY` selects one of its Places. The host lists the keys of App
@@ -1748,10 +1749,11 @@ ends its connection, so the browser's next request is routed again. Dev reports 
 - **Dev state and status.** The `addresses` object of every member an edge routes to
   carries `"edges":{NAME:ADDRESS}`. A member with no edge has `"edges":{}`.
 
-Dev binds all selected Place listeners before starting a member. Each `app.argument`
-delivers the provider's HTTP origin in declaration order. The same addresses apply after
-an edit. Dev refuses an unserved required endpoint by name before launch. It does not yet
-deliver environment bindings to Places or arguments to hosted programs.
+Dev binds all selected listeners before starting a member. Each `app.argument` for a Place
+and `app.program_argument` for a program delivers the provider's HTTP origin in declaration
+order. A program can also receive an origin in its Env through `app.program_input`.
+The same addresses apply after an edit. Dev refuses an unserved required endpoint by
+name before launch. It still refuses `app.private_env` for Places.
 Program arguments after `--` require one selected Place and follow its member arguments.
 Among them, an argument that is exactly `{listen}` becomes the Place's own public address
 and one that is exactly `{origin}` becomes `http://` followed by it. In an App session with a

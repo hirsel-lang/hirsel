@@ -836,8 +836,8 @@ fn dist_metadata(
 /// `made` holds the root manifest and the lock of the workspace that the Place needs on its own.
 pub type DevPlace: key {
     key: String,
-    // Provider keys in the checked argv order. The listener addresses belong to the session.
-    arguments: List[String],
+    // The host resolves these ordered references against the dev listeners.
+    arguments: Option[List[release_input.EndpointArgument]],
     selector: String,
     entry: Option[String],
     exec: List[String],
@@ -854,13 +854,12 @@ pub type DevPlace: key {
     asset_dirs: List[(String, String)],
 }
 
-/// The program that runs in the foreground. `{origin}` in an argument or a binding stands for
-/// the address of the Place in `origin`, or of the first Place without one, and `package` is a
-/// path from the App's workspace.
+/// A program that the session launches from the App's workspace.
 pub type DevEntry: key {
     key: String,
-    // The Place whose session address the program takes. `dev_unbound` refuses more than one.
-    origin: Option[String],
+    // A one-based argument index or an environment slot, and its session provider.
+    inputs: List[(Option[u64], String, String)],
+    listener: bool,
     package: String,
     files: List[CapturedFile],
     arguments: List[String],
@@ -883,6 +882,7 @@ pub type DevApp {
     inputs: List[(String, Bytes)],
     secrets: SecretApp,
     places: List[DevPlace],
+    hosted: List[DevEntry],
     assembly: dev_launch_core.AssemblyPackages,
     entry: Option[DevEntry],
     // The helper programs that the entry ships, each with what its review read, and the `Exec` its
@@ -960,7 +960,7 @@ fn app_member_kind(kind: std.app.Kind) -> bool {
 }
 
 // Facts a single host serves without help, or that only a deployment uses.
-fn dev_serves(kind: std.app.Kind, place: bool) -> bool {
+fn dev_serves(kind: std.app.Kind, program: bool) -> bool {
     match kind {
         std.app.Host
             | std.app.Local
@@ -978,7 +978,8 @@ fn dev_serves(kind: std.app.Kind, place: bool) -> bool {
             | std.app.AssetBytes
             | std.app.PlaceAssets
             | std.app.RootLimit => true,
-        std.app.Argument => place,
+        std.app.Argument | std.app.ProgramExport => true,
+        std.app.ProgramInput => program,
         std.app.Entry
             | std.app.Assets
             | std.app.Bundle
@@ -991,8 +992,6 @@ fn dev_serves(kind: std.app.Kind, place: bool) -> bool {
             | std.app.Policy
             | std.app.PrivateEnv
             | std.app.ProtocolSdk
-            | std.app.ProgramInput
-            | std.app.ProgramExport
             | std.app.RouteTool
             | std.app.LocalProgram
             | std.app.Publication
@@ -1041,27 +1040,6 @@ fn dev_delivers(kind: std.app.Kind) -> bool {
             | std.app.Surface
             | std.app.AssetBytes => false,
     }
-}
-
-// The first address that `entry` takes from the session and a session cannot give it.
-fn dev_unbound(plan: AppPlan, entry: DevEntry) -> Option[String] {
-    let mut provider = ""
-    for b in plan.checked.bindings {
-        if b.consumer != entry.key || b.source != app_review_core.Session {
-            continue
-        }
-        if b.protocol != std.app.Http {
-            let protocol = app_review_core.proto_json(b.protocol)
-            return Some(
-                "the \(protocol) address that \(std.json.quote(entry.key)) takes as \(b.slot)",
-            )
-        }
-        if provider != "" && provider != b.provider {
-            return Some("the addresses of several Places to \(std.json.quote(entry.key))")
-        }
-        provider = clone(b.provider)
-    }
-    None
 }
 
 fn dev_captured(plan: AppPlan, package: AppPackage) -> List[CapturedFile] {
@@ -1216,7 +1194,6 @@ fn dev_app(
     let mut foreground = ""
     if let Some(program) = view entry {
         foreground = clone(program.key)
-        unsupported = dev_unbound(plan, program)
     }
     let facts = service_commands.release_facts(plan.checked.provenance)
     let review = service_commands.review_release(
@@ -1231,25 +1208,39 @@ fn dev_app(
         packages: clone(packages),
         assembly: Some(dev_launch_core.assembly_packages()),
     )
-    let mut place_keys: List[String] = []
-    for r in plan.rows {
-        if r.kind == std.app.Local || (r.kind == std.app.Host && !r.program) {
-            list.push(mut place_keys, clone(r.key))
+    let mut hosted: List[DevEntry] = []
+    let mut program_keys: List[String] = []
+    for member in session.members {
+        if member.foreground || member.runtime != evaluator.dev_session_plan.RUNTIME_PROGRAM {
+            continue
         }
+        let key = result.unwrap(string.from_utf8(clone(member.key)))
+        let mut program = dev_entry(plan, key, map.new())?
+        if !list.is_empty(member.exports) {
+            let endpoint = view member.exports[0]
+            if endpoint.protocol != source.app_archive.proto_to_u8(std.app.Http) {
+                let name = result.unwrap(string.from_utf8(clone(endpoint.name)))
+                return Error("hirsel dev cannot serve \(key)/\(name)")
+            }
+            program.listener = true
+        }
+        list.push(mut hosted, take program)
+        list.push(mut program_keys, take key)
     }
     let mut places: List[DevPlace] = []
     for r in plan.rows {
         if list.contains(others, r.key) {
             continue
         }
-        if !dev_serves(r.kind, list.contains(place_keys, r.key))
+        if !dev_serves(r.kind, list.contains(program_keys, r.key))
             && (r.key != foreground || !dev_delivers(r.kind)) {
             if unsupported == None || dev_place_files(r) {
                 unsupported = Some(dev_unserved(r))
             }
             continue
         }
-        if r.kind != std.app.Host && r.kind != std.app.Local {
+        if (r.kind != std.app.Host && r.kind != std.app.Local)
+            || list.contains(program_keys, r.key) {
             continue
         }
         let Some(package) = map.get(plan.packages, r.package) else {
@@ -1264,9 +1255,11 @@ fn dev_app(
                 )
             }
         }
+        let mut arguments: Option[List[release_input.EndpointArgument]] = None
         let mut fronts: List[release_input.Front] = []
         for m in review.members {
             if m.key == r.key {
+                arguments = clone(m.endpoint_args)
                 fronts = member_fronts(m)?
                 for front in fronts {
                     match view front.forward {
@@ -1318,25 +1311,6 @@ fn dev_app(
             }
         }
         list.sort_ordered(mut assets)
-        let mut arguments: List[String] = []
-        for member in session.members {
-            if member.key != string.as_bytes(r.key) {
-                continue
-            }
-            for endpoint in member.args {
-                let provider = result.unwrap(string.from_utf8(clone(endpoint.provider)))
-                if endpoint.source != app_review_core.binding_source_tag(app_review_core.Session)
-                    || endpoint.protocol != source.app_archive.proto_to_u8(std.app.Http)
-                    || !list.contains(place_keys, provider) {
-                    let slot = result.unwrap(string.from_utf8(clone(endpoint.slot)))
-                    let name = result.unwrap(string.from_utf8(clone(endpoint.export)))
-                    return Error(
-                        "\(r.key)/\(slot) needs \(provider)/\(name), which dev cannot serve",
-                    )
-                }
-                list.push(mut arguments, take provider)
-            }
-        }
         list.push(
             mut places,
             DevPlace(
@@ -1378,6 +1352,7 @@ fn dev_app(
             required: take required,
         ),
         places: take places,
+        hosted: take hosted,
         assembly: option.unwrap(take assembly),
         entry: take entry,
         helpers: [],
