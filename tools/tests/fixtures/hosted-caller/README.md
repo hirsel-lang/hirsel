@@ -103,7 +103,7 @@ def run(mode, plan):
                "HIRSEL_HOST_IMAGE": hashlib.sha256(Path("../../caller").read_bytes()).hexdigest()}
         os.chdir("guest")
         if mode == "Process":
-            pid = spawn("../../caller", args, env, [(control, 4), (front, 7), (places, 8)])
+            pid = spawn("../../caller", args, env | {"HIRSEL_LOG": "0000000000000001"}, [(control, 4), (front, 7), (places, 8)])
             places.close()
             guest_status = wait(pid)
         else:

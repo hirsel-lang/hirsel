@@ -278,16 +278,16 @@ packed: serving-layout-guard
 	        grep -Fxq "pack-check: $$grant requires a dedicated process" messages
 	    done
 	    for message in 'tcp options' 'shared sockets' 'network 16' 'provider replies' 'staged packets' 'one sealed key' 'redaction' '100 100 100 250 250 250' 'finished samples'; do
-	        test "$$(grep -Fxc "packed[000000000000004b] stdout: $$message" messages)" = 2
+	        test "$$(grep -Fxc "place[000000000000004b] stdout: $$message" messages)" = 2
 	    done
 	    for id in 4c 4e; do
-	        sed -n "s/^packed\[00000000000000$$id\] stdout: //p" messages | diff state/http.want -
+	        sed -n "s/^place\[00000000000000$$id\] stdout: //p" messages | diff state/http.want -
 	    done
-	    test "$$(grep -F 'packed[000000000000004d] stdout: ' messages)" = 'packed[000000000000004d] stdout: abandoned 200 7'
+	    test "$$(grep -F 'place[000000000000004d] stdout: ' messages)" = 'place[000000000000004d] stdout: abandoned 200 7'
 	    for id in 41 42; do
 	        letter=a
 	        if [[ $$id == 42 ]]; then letter=b; fi
-	        prefix="packed[00000000000000$$id]"
+	        prefix="place[00000000000000$$id]"
 	        grep -Fxq "$$prefix stdout: $$letter" messages
 	        grep -Fxq "$$prefix stderr: $$letter" messages
 	    done
@@ -327,7 +327,7 @@ packed-rounds:
 	    while read -r -t 3600 -u "$$channel" line; do
 	        case "$$line" in
 	        P5) passed=1; break ;;
-	        packed\[*|'Cancelled at 0') ;;
+	        place\[*|'Cancelled at 0') ;;
 	        *) echo "$$line" >&2 ;;
 	        esac
 	    done
@@ -728,10 +728,10 @@ sealed-start:
 	}
 	trap cleanup_entries EXIT
 	src=tools/tests/fixtures/operator-lifecycle
-	sed 's/_input: Stdin,/early: Secret[Bytes], late: Secret[Bytes], login: Cred,/; /runner.serve_checked(/i\    check_entries(early, late, login)?' "$$src/place.hirsel" > "$$root/main.hirsel"
+	sed 's/_input: Stdin,/early: Secret[Bytes], late: Secret[Bytes], login: Cred, out: Stdout,/; /runner.serve_checked(/i\    check_entries(early, late, login, out)?' "$$src/place.hirsel" > "$$root/main.hirsel"
 	cat $(HERE)/entries.hirsel >> "$$root/main.hirsel"
 	sed -e 's/536870912/1073741824/' \
-	    -e 's/Stdin/Secret(parameter: "early", source: Sealed("before"), policy: "mac"), Secret(parameter: "late", source: Sealed("after"), policy: "mac"), Cred(parameter: "login", source: "sealed:account", policy: "kdf")/' \
+	    -e 's/Stdin/Secret(parameter: "early", source: Sealed("before"), policy: "mac stdout_plain"), Secret(parameter: "late", source: Sealed("after"), policy: "mac"), Cred(parameter: "login", source: "sealed:account", policy: "kdf"), Stdout, Disclose("stdout_plain from vault")/' \
 	    "$$src/place.hdata" > "$$root/hirsel.hdata"
 	cd "$$root"
 	mkdir state config operator
@@ -779,7 +779,12 @@ sealed-start:
 	sudo -n systemctl stop "$$unit"
 	wait "$$parent"
 	parent=
-	echo "Live host pre-boot Secret, post-boot rotation, Cred and empty table update passed"
+	# Each start logs the disclosed Secret once, after its own ID, and nothing else.
+	grep -F ' stdout: ' host.log | cut -c1-22 | sort >told
+	test "$$(wc -l <told)" -ge 2
+	test -z "$$(uniq -d told)"
+	test "$$(grep -Ec '^place\[[0-9a-f]{16}\] stdout: early=<Jefe>$$' host.log)" = "$$(wc -l <told)"
+	echo "Live host pre-boot Secret, post-boot rotation, Cred, disclosed output and empty table update passed"
 
 # A host with certificate settings runs `certs@1` and serves HTTPS (certs.md, CERT-9). The kit
 # also needs certs_host. The host and a private CA share a network namespace that has loopback

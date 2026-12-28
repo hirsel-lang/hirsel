@@ -144,6 +144,7 @@ static const unsigned char fields[] = {
 
 // Not the digest of this program: the Place reports what its launcher checked.
 #define IMAGE "a5" "000000000000000000000000000000000000000000000000000000000000" "5a"
+#define OP "00000000000004d2"
 #define GENERATION "3c" "00000000000000000000000000000000000000000000000000000000000000"
 static unsigned char want[sizeof fields + 104];
 static size_t want_len;
@@ -169,7 +170,7 @@ static uint8_t serve(Word ctx, Word cfg, Word ignored) {
     (void)cfg, (void)ignored;
     entered++;
     assert((fcntl(4, F_GETFD) & FD_CLOEXEC) && (fcntl(7, F_GETFD) & FD_CLOEXEC));
-    assert(!getenv("HIRSEL_CONTROL_FD") && !getenv("HIRSEL_HOST_IMAGE"));
+    assert(!getenv("HIRSEL_CONTROL_FD") && !getenv("HIRSEL_HOST_IMAGE") && !getenv("HIRSEL_LOG"));
     Word transfer_at = (Word)&transfer_word, out[2] = {0};
     Bytes view;
     uint8_t factory = 9;
@@ -334,6 +335,33 @@ static uint8_t links(Word ctx, Word cfg, Word ignored) {
     return hirsel_core_place_leave(ctx);
 }
 
+// Its declared output is a record for each line on the host's error stream, and so is a Secret
+// that a rule lets out. A Place without the grant writes nothing.
+static bool declared;
+static uint8_t says(Word ctx, Word cfg, Word ignored) {
+    (void)ignored;
+    entered++;
+    uint8_t factory;
+    assert(!enter(ctx, &factory) && factory);
+    int ends[2], stream = dup(2);
+    assert(!pipe(ends) && dup2(ends[1], 2) == 2);
+    Bytes text = {(unsigned char *)"one\nt\033wo", 8, 8}, wire = {(unsigned char *)"<>", 2, 2};
+    Outcome said = hirsel_core_host_io(ctx, 12, 5, (Word)&text, 0, 0), sent[2];
+    for (Word i = 0; i < 2; i++) {
+        Word secret = hirsel_core_entry_grant(cfg, 11, i), mark = 1;
+        Bytes ids = {(unsigned char *)&secret, 1, 1}, marks = {(unsigned char *)&mark, 1, 1};
+        Word words[] = {(Word)&wire, (Word)&ids, (Word)&marks, 0, 0, 0};
+        sent[i] = hirsel_core_host_io(ctx, 254, 5, (Word)words, 13, 7);
+    }
+    assert(dup2(stream, 2) == 2 && !close(stream) && !close(ends[1]));
+    char got[256] = {0};
+    const char *want = declared ? "place[" OP "] stdout: one\nplace[" OP "] stdout: t.wo\nplace[" OP "] stdout: <marker>\n" : "";
+    assert(read(ends[0], got, sizeof got) == (ssize_t)strlen(want) && !strcmp(got, want));
+    close(ends[0]);
+    assert(!said.status && !said.error == declared && !sent[0].error == declared && sent[1].error == 1);
+    return hirsel_core_place_leave(ctx);
+}
+
 static uint8_t leaf(Word ctx, Word cfg, Word ignored) {
     (void)ignored;
     entered++;
@@ -465,7 +493,7 @@ static void bootstrap(enum Scenario mode, const char *diagnostic) {
         Word args[] = {(Word)plain[0], strlen(plain[0]), (Word)plain[1], strlen(plain[1])};
         if (serving) {
             close(life[0]), close(dns[0]);
-            assert(!setenv("HIRSEL_CONTROL_FD", "4", 1) && !setenv("HIRSEL_HOST_IMAGE", IMAGE, 1));
+            assert(!setenv("HIRSEL_CONTROL_FD", "4", 1) && !setenv("HIRSEL_HOST_IMAGE", IMAGE, 1) && !setenv("HIRSEL_LOG", OP, 1));
             assert(!setenv("HIRSEL_RESOLVER_INSTANCE", "00112233445566778899aabbccddeeff", 1));
             input[1] = (Word)args, input[2] = 2, input[28] = 1;
         } else {
@@ -495,6 +523,7 @@ static void bootstrap(enum Scenario mode, const char *diagnostic) {
     close(other[0]);
 }
 
+static const char *log_op = OP;
 static void launch(Entry entry, const char *fd, const char *host, const char **argv, uint8_t expected) {
     static uint8_t revision[32] = {0x7f, [31] = 0xff};
     int a[2], b[2];
@@ -507,6 +536,7 @@ static void launch(Entry entry, const char *fd, const char *host, const char **a
     close(left), close(right);
     if (fd) setenv("HIRSEL_CONTROL_FD", fd, 1); else unsetenv("HIRSEL_CONTROL_FD");
     if (host) setenv("HIRSEL_HOST_IMAGE", host, 1); else unsetenv("HIRSEL_HOST_IMAGE");
+    if (fd && log_op) setenv("HIRSEL_LOG", log_op, 1); else unsetenv("HIRSEL_LOG");
     Word views[24], count = 0;
     for (; argv[count]; count++) {
         views[2 * count] = (Word)argv[count];
@@ -517,8 +547,18 @@ static void launch(Entry entry, const char *fd, const char *host, const char **a
     Word dirs[] = {(Word)".", 1};
     if (entry == prepares) input[3] = (Word)dirs, input[4] = 1;
     if (entry == leaf) input[7] = (Word)params, input[8] = 1;
+    Word held[][2] = {{11, 0}, {11, 0}, {4, 0}}, names[] = {(Word)"k", 1, (Word)"m", 1, (Word)"out", 3};
+    Word bound[] = {(Word)"k", 1, (Word)"file:key", 8, (Word)"stdout_plain", 12,
+                    (Word)"m", 1, (Word)"file:key", 8, (Word)"mac", 3};
+    struct { uint32_t recipient, sources; Word role[3]; } rule = {1, 64, {0}};
+    Word rules[] = {1, (Word)&rule};
+    if (entry == says) {
+        input[5] = (Word)1 << 57 | (Word)declared << 4, input[6] = 1 | (Word)2 << 32;
+        input[7] = (Word)held, input[8] = declared ? 3 : 2;
+        input[16] = (Word)bound, input[17] = 2, input[29] = (Word)rules;
+    }
     entered = released = dropped = 0;
-    assert(hirsel_core_os_run(input, 0, entry) == expected && entered == (expected != 103));
+    assert(hirsel_core_os_run(input, entry == says ? (Word)names : 0, entry) == expected && entered == (expected != 103));
     if (fd && !strcmp(fd, "4") && host) assert(!open_end(front) && !open_end(control));
     close(4), close(7), close(front), close(control);
 }
@@ -573,6 +613,12 @@ int main(void) {
     assert(released == 1 && dropped == 1);
     refusal = 0;
     launch(ordinary, NULL, NULL, plain, 0);
+    int key = open("key", O_WRONLY | O_CREAT | O_EXCL, 0600);
+    assert(key >= 0 && write(key, "marker", 6) == 6 && !close(key));
+    launch(says, "4", IMAGE, plain, 0);
+    declared = true;
+    launch(says, "4", IMAGE, plain, 0);
+    assert(!unlink("key"));
     char cwd[4096];
     assert(getcwd(cwd, sizeof cwd));
     launch(prepares, "4", IMAGE, (const char *[]){"--hirsel-n-place=321", "--hirsel-prepare", cwd,
@@ -610,6 +656,12 @@ int main(void) {
 
     launch(serve, "5", IMAGE, plain, 103);
     launch(serve, "4", NULL, plain, 103);
+    const char *wrong[] = {NULL, "", "0000000000000000", "4d2", OP "0"};
+    for (unsigned i = 0; i < sizeof wrong / sizeof *wrong; i++) {
+        log_op = wrong[i];
+        launch(serve, "4", IMAGE, plain, 103);
+    }
+    log_op = OP;
     char digits[] = IMAGE "0";
     launch(serve, "4", digits, plain, 103);
     digits[63] = 0;

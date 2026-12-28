@@ -411,16 +411,17 @@ carry `exec.send_secret`, so `hirsel dev` and `hirsel deploy` refuse an App whos
 and name the call.
 
 **Warning: in an App, `stdout_plain` puts the secret in the host's log.** The log is on disk, and
-anyone who can read it can read the secret. A Place in a pack worker has no output stream of its
-own. The worker writes each line of its standard output to the error stream of the host, after
-`stdout: `. It replaces control bytes with `.` and splits a line into records of 4 KiB. That stream
-is the terminal under `hirsel dev`, and the journal of the host's unit on an installed host.
+anyone who can read it can read the secret. A Place has no output stream of its own, in a pack
+worker or in a process of its own. Each line of its standard output goes to the error stream of the
+host as one record, after `place[ID] stdout: `, where `ID` names that start of the Place. Control
+bytes become `.`, and a line is split into records of 4 KiB. The end of a write ends its record.
+That stream is the terminal under `hirsel dev`, and the journal of the host's unit on an installed
+host. A write waits while that stream is full. Only the Place that writes waits, and the host holds
+none of the output.
 
-A Place that serves in a process of its own has the null device as standard output, so there a send
-reaches nobody. A Place has its own process when its manifest binds a `Secret`, a
-`Cred` or another grant that a pack worker cannot supply, and when it is created in the Process
-room. So a secret bound from the vault does not reach the host's log. A secret that a packed Place
-seals itself does.
+So a secret bound from the vault reaches the host's log when a rule lets it out, as one that the
+Place seals itself does. Only output that the Place itself sends through `Stdout` or `Stderr` goes
+there. A child process that inherits the standard output of its Place writes to the null device.
 
 `hirsel logs`, `hirsel tail` and the telemetry export never carry standard output. A log collector
 that the operator adds to the host sends the secret wherever it sends the rest of the journal. The

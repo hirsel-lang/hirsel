@@ -78,7 +78,9 @@ require or extract a constant argument.
   launch; later mutation of the embedder's input cannot change them.
 - For a dedicated Place, the launcher supplies the digest in the start, as
   `HIRSEL_HOST_IMAGE`, and the Place never reads its own image. A start with a
-  lifecycle stream and no well-formed digest is refused. The launcher checks the SHA-256 of
+  lifecycle stream and no well-formed digest is refused. The start also names its custody
+  operation in `HIRSEL_LOG`, which the Place puts before each record of its declared output
+  in the host's log ([secret.md](secret.md)). The launcher checks the SHA-256 of
   the opened, read-only content-addressed image and executes that same file by
   descriptor. A running host does not read an image again for its later starts
   while the name holds the same file with the same size and change time. Replacing
@@ -5530,7 +5532,8 @@ a catalog command nor a new Store claim.
 
 **Dedicated child lifecycle.** The launcher starts the image directly in a
 new session, enters its working directory by descriptor, and passes only its mode's
-descriptors. Standard streams use files or `/dev/null`. The runtime consumes the
+descriptors. Standard input and output use files or `/dev/null`, and
+standard error is the host's log. The runtime consumes the
 verified image descriptor at entry. A serving child receives its private control endpoint (descriptor 4),
 and connected Front stream (7). HTTP and SSE reach its router through host ingress. A dedicated
 raw protocol service may receive a separate listener under its declared network grants.

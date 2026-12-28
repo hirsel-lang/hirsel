@@ -177,6 +177,13 @@ type KernelConfig {
     settings: u64
 }
 
+// Where a Place that the host runs writes its declared output: the host's log. `op` is the custody
+// operation that started the Place, and 0 in a run that has standard streams of its own.
+type LogTarget {
+    op: u64,
+    lock: u64
+}
+
 type LiveConfig {
     base: KernelConfig,
     run_lock: u64,
@@ -212,6 +219,7 @@ type LiveConfig {
     file_count: u64,
     free_file: u64,
     handover: u64,
+    log: LogTarget,
     live_launch: bool
 }
 
