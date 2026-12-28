@@ -1229,17 +1229,31 @@ def _native_tasks_shell(root: Path, dest: Path) -> bytes | None:
 
 def _stage_from_seed(dest: Path, *, root: Path, seed: Path, **pins) -> dict:
     project = (seed.parent / "core-packages/git_core-1.hpkg").is_file()
+    first_error: Refused | None = None
     if not project:
         try:
             return stage_hirsel(dest, root=root, seed=seed, **pins)
-        except Refused:
+        except Refused as err:
+            first_error = err
             # A seed can read the store but still carry earlier toolchain pins.
             if not (seed.parent / "revision").is_file():
                 if not pins:
                     raise
+                print(
+                    f"compiler-cycle: direct stage with pins refused ({err}); "
+                    "retrying bare kit before applying pins",
+                    file=sys.stderr,
+                    flush=True,
+                )
                 # It may not take every pin. The bare kit it stages does.
                 stage_hirsel(dest, root=root, seed=seed)
                 return stage_hirsel(dest, root=root, seed=dest / "hirsel", **pins)
+    reason = f"after direct stage refused ({first_error})" if first_error is not None else "for project seed"
+    print(
+        f"compiler-cycle: switching to bootstrap_zero_rust.sh --reader {reason}",
+        file=sys.stderr,
+        flush=True,
+    )
     (root / "target").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=root / "target", prefix="reader-") as work:
         reader = Path(work) / "kit"
@@ -1247,5 +1261,12 @@ def _stage_from_seed(dest: Path, *, root: Path, seed: Path, **pins) -> dict:
                                str(seed.resolve()), str(reader.resolve()), *(["--project"] if project else [])],
                               cwd=root, capture_output=True, text=True)
         if proc.returncode:
-            raise Refused(f"bootstrap reader failed ({proc.returncode}): {proc.stderr.strip()}")
+            detail = proc.stderr.strip() or proc.stdout.strip()
+            prefix = f"direct stage refused ({first_error}); " if first_error is not None else ""
+            raise Refused(f"{prefix}bootstrap reader failed ({proc.returncode}): {detail}")
+        print(
+            "compiler-cycle: bootstrap_zero_rust.sh --reader succeeded; staging kit from reader",
+            file=sys.stderr,
+            flush=True,
+        )
         return stage_hirsel(dest, root=root, seed=reader / "hirsel", **pins)
