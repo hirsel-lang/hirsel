@@ -459,14 +459,21 @@ fn transmit(mut w: std.wsock.Writer, mut out: std.wsock.Outbound, c: Clock, f: r
     result.unwrap(runner.wire_client.send(mut w, mut out, 2, raw, c))
 }
 
+type QueryStep: send = DropBeforeImage | Once | Follow | Resume | Mcp
+
 // `image` is the digest the manifest names.
-fn observe(take listen: Listener, clock: Clock, take image: Bytes) -> u64 waits {
+fn observe(
+    take listen: Listener,
+    clock: Clock,
+    take image: Bytes,
+    take steps: List[QueryStep],
+) -> u64 waits {
     let mut listener = take listen
     let history = store.StoreId(hi: 72, lo: 53)
     let mut calls = 0u64
     let config = std.wsock.defaults(std.http_origin.native_origin())
     let pool = result.unwrap(std.wsock.pending(config))
-    for i in 0u64 .. 4 {
+    for step in steps {
         let until = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 15000))
         let (take socket, remote) = result.unwrap(host.accept(mut listener, until))
         let pending = option.unwrap(result.unwrap(std.wsock.acquire(pool)))
@@ -497,7 +504,7 @@ fn observe(take listen: Listener, clock: Clock, take image: Bytes) -> u64 waits 
         ) = result.unwrap(runner.wire_client.receive(mut r, mut w, mut out, clock, until)) else {
             fail("expected Hello")
         }
-        if i == 2 {
+        if let Resume = step {
             let Some(pos) = position else {
                 fail("missing reconnect bookmark")
             }
@@ -507,7 +514,7 @@ fn observe(take listen: Listener, clock: Clock, take image: Bytes) -> u64 waits 
         }
         assert(
             list.len(wants)
-                == if i == 3 {
+                == if let Mcp = step {
                     2u64
                 } else {
                     1u64
@@ -546,14 +553,17 @@ fn observe(take listen: Listener, clock: Clock, take image: Bytes) -> u64 waits 
                     assert(!read && list.is_empty(arg))
                     assert(
                         slot
-                            == if i == 3 {
+                            == if let Mcp = step {
                                 1u32
                             } else {
                                 0u32
                             },
                     )
                     read = true
-                    let version = if i == 2 {
+                    if let DropBeforeImage = step {
+                        break
+                    }
+                    let version = if let Resume = step {
                         43u64
                     } else {
                         41u64
@@ -574,7 +584,7 @@ fn observe(take listen: Listener, clock: Clock, take image: Bytes) -> u64 waits 
                             None,
                         ),
                     )
-                    if i == 1 {
+                    if let Follow = step {
                         transmit(
                             mut w,
                             mut out,
@@ -594,7 +604,10 @@ fn observe(take listen: Listener, clock: Clock, take image: Bytes) -> u64 waits 
                     }
                 },
                 Ok(Call(items, _)) => {
-                    assert(i == 3 && calls == 0 && list.len(items) == 1)
+                    let Mcp = step else {
+                        fail("unexpected call on a query connection")
+                    }
+                    assert(calls == 0 && list.len(items) == 1)
                     let StreamStart(_, item) = items[0] else {
                         fail("unexpected local call")
                     }
@@ -646,6 +659,50 @@ fn observe(take listen: Listener, clock: Clock, take image: Bytes) -> u64 waits 
     calls
 }
 
+fn pre_image_disconnects(h: Host, m: Manifest) waits {
+    let i = option.unwrap(cli.place_description.entry_index(m, "main/read_value"))
+    let mut direct = clone(h)
+    direct.trust = System
+    let cases: List[(u64, bool)] = [(1, false), (2, false), (3, false), (4, false), (1, true)]
+    for (drops, follow) in cases {
+        let (take socket, addr) = result.unwrap(host.listen(h.network, std.net.localhost(0), 4))
+        direct.url = "ws://127.0.0.1:\(addr.port)/hirsel"
+        let mut steps: List[QueryStep] = list.filled(drops, DropBeforeImage)
+        let recovers = !follow && drops < 4
+        if recovers {
+            list.push(mut steps, Once)
+        }
+        let peer = task.spawn(
+            h.tasks,
+            bytes 33554432,
+            take socket,
+            h.clock,
+            clone(m.digest),
+            take steps,
+            observe,
+        )
+        let mut lines: List[String] = []
+        let status = query(
+            direct,
+            m,
+            m.entries[i],
+            [],
+            follow,
+            scoped fn(line: String) -> bool waits {
+                list.push(mut lines, clone(line))
+                true
+            },
+        )
+        if recovers {
+            assert(status == Ok(0) && list.len(lines) == 1)
+            assert(string.contains(lines[0], "\"version\":41,\"complete\":true,\"value\":37,"))
+        } else {
+            assert(status == Error("Place disconnected before query image") && list.is_empty(lines))
+        }
+        assert(std.task.value(take peer) == 0)
+    }
+}
+
 @test
 fn live_wire_recovery(
     n: Net,
@@ -662,9 +719,18 @@ fn live_wire_recovery(
         take manifest,
         take m,
     ) = route_fixture(n, tasks, random, clock)
+    pre_image_disconnects(h, m)
     let (drop, cut): (Sender[()], Receiver[()]) = channel.new(1)
     let (take direct, upstream) = result.unwrap(host.listen(n, std.net.localhost(0), 4))
-    let peer = task.spawn(tasks, bytes 33554432, take direct, clock, clone(m.digest), observe)
+    let peer = task.spawn(
+        tasks,
+        bytes 33554432,
+        take direct,
+        clock,
+        clone(m.digest),
+        [Once, Follow, Resume, Mcp],
+        observe,
+    )
     let server = task.spawn(
         tasks,
         bytes 8388608,
