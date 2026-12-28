@@ -113,17 +113,95 @@ fn finish_registration[R](
     }
 }
 
+type SeatRefresh = SameSeat | ChangedSeat(PlaceRow, PlaceRow) | InvalidSeat(String)
+
+// The registration and its edge are one commit. A delayed packet from an earlier
+// holder must not change either, even if the group has since moved back.
+fn refresh_endpoint(
+    mut tx: store.Tx,
+    t: ControlTables,
+    orders: DeliveryTables,
+    node: u64,
+    incarnation: u64,
+    group: String,
+    seat: Option[(u64, u64, Option[u64])],
+) -> Result[SeatRefresh, store.Error] {
+    let Some((place, generation, anchor)) = seat else {
+        return Ok(SameSeat)
+    }
+    let stale = "stale endpoint registration for \(group) at Place \(place) generation \(generation)"
+    let Some(current) = store.fetch(tx, t.places, place)? else {
+        return Ok(InvalidSeat(take stale))
+    }
+    let Some(sent) = store.fetch(tx, orders.orders, place)? else {
+        return Ok(InvalidSeat(take stale))
+    }
+    let winner = store.fetch(tx, t.incumbent_generations, place)?
+    if current.kernel.incumbent_node != node
+        || current.kernel.incumbent_incarnation != incarnation
+        || sent.order.group != group
+        || sent.order.place != place
+        || option.unwrap_or(winner, sent.order.generation) != generation
+        || option.is_some(store.fetch(tx, t.removals, place)?) {
+        return Ok(InvalidSeat(take stale))
+    }
+    let mut next = clone(current)
+    if let Some(target) = anchor {
+        let Some(peer) = store.fetch(tx, t.places, target)? else {
+            return Ok(InvalidSeat("\(group) requires missing endpoint anchor Place \(target)"))
+        }
+        let Some(order) = store.fetch(tx, orders.orders, target)? else {
+            return Ok(InvalidSeat("\(group) requires unassigned endpoint anchor Place \(target)"))
+        }
+        if target == place
+            || peer.kernel.incumbent_node != node
+            || peer.kernel.incumbent_incarnation != incarnation
+            || option.is_some(store.fetch(tx, t.removals, target)?) {
+            return Ok(InvalidSeat(
+                "endpoint groups \(group) and \(order.order.group) must share a host",
+            ))
+        }
+        if let Some(edge) = view current.affinity {
+            if edge.anchor == target && is_hard_affinity(edge.kind) {
+                // This includes an independently requested operator edge. Do not claim it.
+                return Ok(SameSeat)
+            }
+            if !current.endpoint_owns_affinity {
+                return Ok(InvalidSeat(
+                    "endpoint groups \(group) and \(order.order.group) conflict with a manual affinity",
+                ))
+            }
+        }
+        if !list.is_empty(peer.kernel.open_permits) {
+            return Ok(InvalidSeat("endpoint anchor \(order.order.group) of \(group) is moving"))
+        }
+        next.affinity = Some(platform.operator.PlaceAffinity(kind: RequireSameHost, anchor: target))
+        next.endpoint_owns_affinity = true
+    } else if current.endpoint_owns_affinity {
+        next.affinity = None
+        next.endpoint_owns_affinity = false
+    } else {
+        return Ok(SameSeat)
+    }
+    if !list.is_empty(current.kernel.open_permits) {
+        return Ok(InvalidSeat("endpoint group \(group) is moving"))
+    }
+    store.put(mut tx, t.places, place, clone(next))?
+    Ok(ChangedSeat(take current, take next))
+}
+
 fn register_host(
+    mut c: Control,
+    d: Deliveries,
     mut db: store.Db,
-    tables: ControlTables,
     node: u64,
     incarnation: u64,
     row: platform.operator.RegistrationRow,
-) -> Result[(), String] waits {
-    if let Some(old) = registered(db, tables, node, row.at) ?=> |e| placement_store_kind(e) {
+) -> Result[Option[String], String] waits {
+    if let Some(old) = registered(db, c.tables, node, row.at) ?=> |e| placement_store_kind(e) {
         if old.incarnation > incarnation
             || old.incarnation == incarnation && old.version >= row.version {
-            return Ok(())
+            return Ok(None)
         }
     }
     let readers = if let (
@@ -142,20 +220,43 @@ fn register_host(
         readers: take readers,
         admission: clone(row.admission),
     )
+    let GroupRegistration(name) = view row.at
     let ran = store.run(
         mut db,
         None,
         (
-            store.copy_env(tables.registrations),
+            store.copy_env(c.tables),
             registration_key(node, row.at),
             store.copy_env(entry),
+            store.copy_env(d.tables),
+            node,
+            clone(name),
+            clone(row.endpoint_seat),
         ),
-        fn(mut tx, e) -> Result[(), store.Error] {
-            store.put(mut tx, e.0, e.1, clone(e.2))
+        fn(mut tx, e) -> Result[SeatRefresh, store.Error] {
+            let change = refresh_endpoint(mut tx, e.0, e.3, e.4, e.2.incarnation, e.5, e.6)?
+            if let InvalidSeat(_) = change {
+                return Ok(take change)
+            }
+            store.put(mut tx, e.0.registrations, e.1, clone(e.2))?
+            Ok(take change)
         },
     )
         ?=> |e| placement_store_kind(e)
-    finish_registration(mut db, take ran)
+    match finish_registration(mut db, take ran)? {
+        InvalidSeat(take why) => return Ok(Some(take why)),
+        SameSeat => (),
+        ChangedSeat(before, take after) => {
+            let place = before.kernel.place_id
+            charge_affinity(mut c, before, false)
+            charge_affinity(mut c, after, true)
+            if let Some(Hot(_)) = map.get(c.places, place) {
+                put_hot_row(mut c, place, take after)
+            }
+            c.routes.version += 1
+        },
+    }
+    Ok(None)
 }
 
 const REGISTRATION_PART: u64 = 960u64
@@ -288,7 +389,8 @@ fn receive_registration(
     let Ok(take row) = std.codec.decode(co, raw) else {
         return Ok(0)
     }
-    accept_registration(mut c, mut d, mut db, node, incarnation, row) ?=> |_| Storage
+    // Acknowledge receipt of stale offers too. Only a store failure stops the stream.
+    let _ = accept_registration(mut c, mut d, mut db, node, incarnation, row) ?=> |_| Storage
     Ok(size)
 }
 
@@ -299,9 +401,13 @@ fn accept_registration(
     node: u64,
     incarnation: u64,
     row: platform.operator.RegistrationRow,
-) -> Result[(), String] waits {
-    register_host(mut db, c.tables, node, incarnation, row)
-        ?=> |why| "host registration failed: \(why)"
+) -> Result[Option[String], String] waits {
+    if let Some(
+        take why,
+    ) = register_host(mut c, d, mut db, node, incarnation, row)
+        ?=> |why| "host registration failed: \(why)" {
+        return Ok(Some(take why))
+    }
     if let (
         GroupRegistration(group),
         Some(RegisteredGroup(generation, _)),
@@ -312,7 +418,7 @@ fn accept_registration(
                 ?=> |_| "Place order renewal failed"
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 fn renew_place_order(
@@ -360,7 +466,7 @@ fn founder_registration(
         }
         if let Some((seq, row)) = due {
             let node = c.me
-            accept_registration(mut c, mut d, mut db, node, incarnation, row)?
+            let _ = accept_registration(mut c, mut d, mut db, node, incarnation, row)?
             let _ = local_catalog(clock, net, RegistrationDoneAsk(seq))
             return Ok(())
         }
@@ -372,7 +478,7 @@ fn founder_registration(
         ) = local_catalog(clock, net, RegistrationAsk(clone(d.registration_cursor))) {
             if let Some(row) = next {
                 let node = c.me
-                accept_registration(mut c, mut d, mut db, node, incarnation, row)?
+                let _ = accept_registration(mut c, mut d, mut db, node, incarnation, row)?
                 d.registration_cursor = Some(clone(row.at))
                 if !d.founder_desk.registration_all {
                     d.founder_desk.registration = false
