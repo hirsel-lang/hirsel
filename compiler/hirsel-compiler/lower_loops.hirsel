@@ -4301,6 +4301,293 @@ fn loop_size(b: ir.Body, q: Turning) -> u64 {
 
 // `starts` gets the head of each loop split in a task, and the block its tests start in.
 fn split_loops(b: ir.Body, mut known: Known, mut starts: List[(u64, u64)]) -> Option[ir.Body] {
+    if let Some(take w) = anchored_places(b, mut known) {
+        let notes = replace(mut known.notes, None)
+        let noted = option.is_some(view notes)
+        let mut began: List[(u64, u64)] = ir.empty_list()
+        let split = split_closed(w, mut known, mut began)
+        known.notes = take notes
+        if let Some(take done) = split && pack_calls(done) > pack_calls(w) {
+            if noted {
+                return split_closed(w, mut known, mut starts)
+            }
+            starts = take began
+            return Some(take done)
+        }
+    }
+    split_closed(b, mut known, mut starts)
+}
+
+fn pack_calls(b: ir.Body) -> u64 {
+    let mut n = 0u64
+    for k in 0u64 .. list.len(b.insts) {
+        if machine.pack_call(b, k) != None {
+            n += 1
+        }
+    }
+    n
+}
+
+// An address `base + (start + count) * width` that instruction `at` computes, with `scale` the
+// name of `width`, or PR_NONE for a width of one.
+type Anchor: plain {
+    at: u64,
+    result: ir.ValueId,
+    base: ir.ValueId,
+    start: ir.ValueId,
+    count: ir.ValueId,
+    scale: u64,
+    width: u64
+}
+
+type Operands: plain {
+    left: ir.ValueId,
+    right: ir.ValueId
+}
+
+// The instruction behind each constant and each result of plain arithmetic.
+fn sum_defs(b: ir.Body) -> List[u64] {
+    let mut defs: List[u64] = ir.empty_list()
+    ir.fill(mut defs, ir.names(b), PR_NONE)
+    for i in 0u64 .. list.len(b.insts) {
+        match b.insts[i] {
+            ir.Const(result: r, ..) | ir.Binary(result: r, ..) => {
+                defs[ir.value_name(r)] = i
+            }
+            ir.Literal(..)
+                | ir.Compare(..)
+                | ir.Place(..)
+                | ir.Read(..)
+                | ir.Locate(..)
+                | ir.Store(..)
+                | ir.Drop(..)
+                | ir.Tick(..)
+                | ir.Call(..) => {}
+        }
+    }
+    take defs
+}
+
+fn word_binary(b: ir.Body, defs: List[u64], v: ir.ValueId, want: ir.BinaryOp) -> Option[Operands] {
+    let i = defs[ir.value_name(v)]
+    if i == PR_NONE {
+        return None
+    }
+    if let ir.Binary(
+        op: op,
+        ty: ir.I64 | ir.U64,
+        left: l,
+        right: r,
+        ..,
+    ) = b.insts[i] && op == want {
+        return Some(Operands(left: l, right: r))
+    }
+    None
+}
+
+fn word_const(b: ir.Body, defs: List[u64], v: ir.ValueId) -> Option[u64] {
+    let i = defs[ir.value_name(v)]
+    if i == PR_NONE {
+        return None
+    }
+    if let ir.Const(bits: bits, ..) = b.insts[i] {
+        return Some(bits)
+    }
+    None
+}
+
+// The addresses that scale a sum of two names, whichever of the two a loop counts.
+fn summed_places(b: ir.Body) -> List[Anchor] {
+    let mut found: List[Anchor] = ir.empty_list()
+    let mut defs: List[u64] = ir.empty_list()
+    for row in b.addresses {
+        let ir.ValueBase(place) = row.base else {
+            continue
+        }
+        if list.is_empty(defs) {
+            defs = sum_defs(b)
+        }
+        let Some(outer) = word_binary(b, defs, place, ir.Add) else {
+            continue
+        }
+        for (base, moved) in [(outer.left, outer.right), (outer.right, outer.left)] {
+            let mut index = moved
+            let mut scale = PR_NONE
+            let mut width = 1u64
+            if let Some(scaled) = word_binary(b, defs, moved, ir.Mul) {
+                if let Some(bits) = word_const(b, defs, scaled.right) {
+                    index = scaled.left
+                    scale = ir.value_name(scaled.right)
+                    width = bits
+                }
+            }
+            let Some(sum) = word_binary(b, defs, index, ir.Add) else {
+                continue
+            }
+            for (start, count) in [(sum.left, sum.right), (sum.right, sum.left)] {
+                if word_const(b, defs, start) == None && word_const(b, defs, count) == None {
+                    ir.push(
+                        mut found,
+                        Anchor(
+                            at: defs[ir.value_name(place)],
+                            result: place,
+                            base: base,
+                            start: start,
+                            count: count,
+                            scale: scale,
+                            width: width,
+                        ),
+                    )
+                }
+            }
+        }
+    }
+    found
+}
+
+// Adds `start * width` to the base before the loop, which leaves lanes an address that only their
+// count moves. Words wrap, so the address is the same.
+fn anchored_places(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    if b.packed.len != 0 {
+        return None
+    }
+    let places = summed_places(b)
+    if list.is_empty(places) || !know_flow(b, mut known) || !looping(known) || !single_words(b) {
+        return None
+    }
+    let Some(f) = view known.flow else {
+        return None
+    }
+    let s = body_sums(follow_word_sums(b, f), call_memory(b))
+    let loops = turning_loops(b, f, s, true, true)
+    let keep_origins = list.len(b.origins) == list.len(b.insts)
+    let mut owned: Option[ir.Body] = None
+    for q in view loops {
+        if list.len(q.into) != 1 {
+            continue
+        }
+        let before = f.src[q.into[0]]
+        let ir.Jump(_) = b.blocks[before].term else {
+            continue
+        }
+        let u = turned(b, s, q)
+        let Some(c) = counted(b, s, q, u) else {
+            continue
+        }
+        let mut ahead: List[ir.Inst] = ir.empty_list()
+        let mut made: List[(Anchor, ir.ValueId)] = ir.empty_list()
+        for t in q.blocks {
+            let span = b.blocks[t].insts
+            let mut out: List[ir.Inst] = ir.empty_list()
+            let mut origins: List[ir.Origin] = ir.empty_list()
+            let mut any = false
+            for i in int.widen(span.start) .. ir.end(span) {
+                let mut taken: Option[Anchor] = None
+                for a in places {
+                    if a.at == i
+                        && ir.value_name(a.count) == c.count
+                        && !u.within[ir.value_name(a.start)]
+                        && !u.within[ir.value_name(a.base)] {
+                        taken = Some(a)
+                        break
+                    }
+                }
+                let Some(a) = taken else {
+                    ir.push(mut out, b.insts[i])
+                    if keep_origins {
+                        ir.push(mut origins, b.origins[i])
+                    }
+                    continue
+                }
+                any = true
+                if option.is_none(view owned) {
+                    owned = Some(ir.dup(b))
+                }
+                if let Some(mut w) = owned {
+                    let mut anchor: Option[ir.ValueId] = None
+                    for (m, v) in made {
+                        if m.base == a.base && m.start == a.start && m.width == a.width {
+                            anchor = Some(v)
+                        }
+                    }
+                    let from = match anchor {
+                        Some(v) => v,
+                        None => {
+                            let v = anchor_before(mut w, a, mut ahead)
+                            ir.push(mut made, (a, v))
+                            v
+                        }
+                    }
+                    let mut moved = a.count
+                    if a.scale != PR_NONE {
+                        moved = fresh_value(mut w)
+                        ir.push(mut out, word_op(ir.Mul, moved, a.count, value_of(a.scale)))
+                        if keep_origins {
+                            ir.push(mut origins, b.origins[i])
+                        }
+                    }
+                    ir.push(mut out, word_op(ir.Add, a.result, from, moved))
+                    if keep_origins {
+                        ir.push(mut origins, b.origins[i])
+                    }
+                }
+            }
+            if any {
+                if let Some(mut w) = owned {
+                    set_block_insts(mut w, t, out, origins)
+                }
+            }
+        }
+        if list.is_empty(ahead) {
+            continue
+        }
+        if let Some(mut w) = owned {
+            let span = b.blocks[before].insts
+            let mut out: List[ir.Inst] = ir.empty_list()
+            let mut origins: List[ir.Origin] = ir.empty_list()
+            for i in int.widen(span.start) .. ir.end(span) {
+                ir.push(mut out, b.insts[i])
+                if keep_origins {
+                    ir.push(mut origins, b.origins[i])
+                }
+            }
+            for inst in ahead {
+                ir.push(mut out, inst)
+                if keep_origins {
+                    ir.push(mut origins, ir.origin(0, false, 0))
+                }
+            }
+            set_block_insts(mut w, before, out, origins)
+        }
+    }
+    // Leaves out the instructions the rewritten blocks no longer hold.
+    let Some(take w) = owned else {
+        return None
+    }
+    Some(keep_reached(w, reached_blocks(w)))
+}
+
+fn anchor_before(mut w: ir.Body, a: Anchor, mut ahead: List[ir.Inst]) -> ir.ValueId {
+    let mut skipped = a.start
+    if a.scale != PR_NONE {
+        let width = fresh_value(mut w)
+        ir.push(mut ahead, ir.Const(result: width, bits: a.width))
+        skipped = fresh_value(mut w)
+        ir.push(mut ahead, word_op(ir.Mul, skipped, a.start, width))
+    }
+    let from = fresh_value(mut w)
+    ir.push(mut ahead, word_op(ir.Add, from, a.base, skipped))
+    from
+}
+
+fn set_block_insts(mut w: ir.Body, t: u64, insts: List[ir.Inst], origins: List[ir.Origin]) {
+    let first = list.len(w.insts)
+    list.append(mut w.insts, insts)
+    list.append(mut w.origins, origins)
+    w.blocks[t].insts = pk_range(first, list.len(w.insts))
+}
+
+fn split_closed(b: ir.Body, mut known: Known, mut starts: List[(u64, u64)]) -> Option[ir.Body] {
     let mut closed: Option[ir.Body] = None
     let split = split_or_close(b, mut known, mut starts, true, mut closed)
     let Some(take w) = closed else {
