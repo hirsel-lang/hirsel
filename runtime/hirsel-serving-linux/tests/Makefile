@@ -31,6 +31,7 @@ packed-tree:
 	cp $(OUT)/direct/exec.shell $(OUT)/state/exec-shell
 	cp $(KIT)/toolchain/runtime/linux-x86_64/*/hirsel-exec-helper $(OUT)/state/
 	printf 'exec_v1.Policy(profiles: [("tool", Profile(image: "%s", argv0: "true", args: [[]], env: [], dirs: [("work", "/tmp")]))])\n' "$$(readlink -f "$$(type -P true)")" > $(OUT)/state/host.hdata
+	mkdir -m700 $(OUT)/state/objects
 	mkdir -p $(OUT)/state/objects/{bodies,annexes,groups,recipes,archives,values,images,assemblies} $(OUT)/project
 	cp -R tools/pack-host/{check/.,mod} $(HERE)/fixture \
 	    compiler/{hirsel-compiler,hirsel-guest-eval,hirsel-unicode-text,hirsel-body-edits,hirsel-macho-input,hirsel-code-admission,hirsel-contained-code,hirsel-contained-guest,hirsel-read-source,hirsel-native-archive,hirsel-source,hirsel-packed-place} $(OUT)/project/
