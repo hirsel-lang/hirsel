@@ -2159,6 +2159,7 @@ fn pk_exit_calls(
     exits: List[PkExit],
     show: List[u8],
     mags: List[PkMag],
+    exact: List[bool],
 ) -> List[(u64, ir.Inst, ir.Origin)] {
     let mut calls: List[(u64, ir.Inst, ir.Origin)] = []
     let mut made: Map[(u64, u64), ir.ValueId] = map.new()
@@ -2166,7 +2167,8 @@ fn pk_exit_calls(
     for e in exits {
         if show[e.value] & e.width != 0
             || e.via != PR_NONE && show[e.via] & e.width == 0
-            || pk_finite(mags, e.value, e.width == PK_NAN64) {
+            || pk_finite(mags, e.value, e.width == PK_NAN64)
+            || exact[e.value] {
             continue
         }
         let raw = value_of(e.value)
@@ -2777,9 +2779,9 @@ fn pk_mag_inst(w: ir.Body, f: PkMags, k: u64) -> Option[(u64, PkMag)] {
 
 // Bounds from above for every value, or none if the flow is unknown. A value starts at zero
 // and rises to what reaches it. A parameter still rising after a few rounds has no bound.
-fn pk_magnitudes(w: ir.Body) -> List[PkMag] {
+fn pk_magnitudes(w: ir.Body) -> PkMags {
     let Some(flow) = pr_flow(pr_exits(w)) else {
-        return []
+        return PkMags(def: [], consts: [], masks: PkMasks(uniform: [], zero: []), at: [])
     }
     let n = ir.names(w)
     let into = pk_incoming_edges(w, flow)
@@ -2850,11 +2852,152 @@ fn pk_magnitudes(w: ir.Body) -> List[PkMag] {
         }
         round += 1
     }
-    core.replace(mut f.at, [])
+    f
 }
 
 fn pk_finite(mags: List[PkMag], v: u64, wide: bool) -> bool {
     v < list.len(mags) && pk_mag_finite(pk_mag_lane(mags[v], wide), wide)
+}
+
+// Whether arithmetic makes no NaN of its own from `v` and any other operand. Only infinities
+// that cancel, zero by infinity and zero over zero do.
+fn pk_tame(w: ir.Body, f: PkMags, op: machine.PackOp, v: u64, wide: bool) -> bool {
+    if op == machine.PackAddF32
+        || op == machine.PackAddF64
+        || op == machine.PackSubF32
+        || op == machine.PackSubF64 {
+        return pk_finite(f.at, v, wide)
+    }
+    if op == machine.PackMulF32
+        || op == machine.PackMulF64
+        || op == machine.PackDivF32
+        || op == machine.PackDivF64 {
+        return !list.is_empty(f.def) && pk_mag_divisors(w, f, v, wide) != None
+    }
+    false
+}
+
+// The operand whose NaNs are the only ones the arithmetic at `k` can give. They pass through
+// both x86-64 and AArch64 arithmetic as they are.
+fn pk_nan_source(w: ir.Body, f: PkMags, k: u64) -> Option[u64] {
+    let op = machine.inline_pack(w, k)?
+    let wide = machine.pack_math(op)?
+    let ir.Call(call: c) = w.insts[k] else {
+        return None
+    }
+    let row = w.calls[int.widen(c.id)]
+    if row.args.len != 2 {
+        return None
+    }
+    let (x, y) = (pk_arg(w, row, 0), pk_arg(w, row, 1))
+    if pk_tame(w, f, op, y, wide) {
+        Some(x)
+    } else if pk_tame(w, f, op, x, wide) {
+        Some(y)
+    } else {
+        None
+    }
+}
+
+type PkExact {
+    // Whether each value has exactly the bits the source gives it. A float among them has only
+    // canonical NaNs, wherever it was loaded from. Others may come from a NaN left raw.
+    at: List[bool],
+    // Whether each arithmetic result has them before any normalization.
+    raw: List[bool]
+}
+
+fn pk_exact_call(w: ir.Body, show: List[u8], f: PkMags, e: PkExact, k: u64, r: u64) -> bool {
+    let Some(op) = machine.inline_pack(w, k) else {
+        return false
+    }
+    if let Some(wide) = machine.pack_math(op) {
+        return show[r] & pk_nan_width(wide) != 0 || pk_finite(f.at, r, wide) || e.raw[r]
+    }
+    let ir.Call(call: c) = w.insts[k] else {
+        return false
+    }
+    let row = w.calls[int.widen(c.id)]
+    if op == machine.PackCanonicalF32 || op == machine.PackCanonicalF64 {
+        // Without demand it goes, and what it read may be an integer.
+        let wide = op == machine.PackCanonicalF64
+        return show[r] & pk_nan_width(wide) != 0 || pk_finite(f.at, pk_arg(w, row, 0), wide)
+    }
+    for i in 0u64 .. int.widen(row.args.len) {
+        let x = pk_arg(w, row, i)
+        if x == PR_NONE || !e.at[x] {
+            return false
+        }
+    }
+    true
+}
+
+// Assumes every loaded, constant and packed value exact, then drops those that are not.
+fn pk_exact(w: ir.Body, show: List[u8], f: PkMags) -> PkExact {
+    let n = ir.names(w)
+    let mut e = PkExact(at: [], raw: [])
+    ir.fill(mut e.at, n, false)
+    ir.fill(mut e.raw, n, false)
+    let mut packs: List[(u64, u64)] = []
+    let mut from: List[(u64, u64)] = []
+    for k in 0u64 .. list.len(w.insts) {
+        if let ir.Read(result: r, ..) | ir.Const(result: r, ..) = w.insts[k] {
+            e.at[ir.value_name(r)] = true
+        } else if let ir.Call(call: c) = w.insts[k] && machine.inline_pack(w, k) != None {
+            let results = w.calls[int.widen(c.id)].results
+            if results.len != 1 {
+                continue
+            }
+            let r = ir.value_name(w.pool[int.widen(results.start)])
+            e.at[r] = true
+            ir.push(mut packs, (k, r))
+            if let Some(x) = pk_nan_source(w, f, k) {
+                e.raw[r] = true
+                ir.push(mut from, (r, x))
+            }
+        }
+    }
+    if list.is_empty(from) {
+        ir.fill(mut e.at, n, false)
+        return e
+    }
+    for edge in w.edges {
+        let t: u64 = int.widen(edge.target.id)
+        for j in 0u64 .. int.widen(w.blocks[t].params.len) {
+            e.at[ir.value_name(ir.param(w, t, j))] = t != 0
+        }
+    }
+    let mut changed = true
+    while changed {
+        changed = false
+        for edge in w.edges {
+            let t: u64 = int.widen(edge.target.id)
+            for j in 0u64 .. int.widen(w.blocks[t].params.len) {
+                let d = ir.value_name(ir.param(w, t, j))
+                if e.at[d]
+                    && (
+                        j >= int.widen(edge.args.len)
+                            || !e.at[ir.value_name(w.pool[int.widen(edge.args.start) + j])]
+                    ) {
+                    e.at[d] = false
+                    changed = true
+                }
+            }
+        }
+        for (r, x) in from {
+            if e.raw[r] && !e.at[x] {
+                e.raw[r] = false
+                changed = true
+            }
+        }
+        for (k, r) in packs {
+            if e.at[r] && !pk_exact_call(w, show, f, e, k, r) {
+                e.at[r] = false
+                changed = true
+            }
+        }
+    }
+    e
 }
 
 fn pk_canonical(mut w: ir.Body, scalar: bool, depth: List[u64]) -> bool {
@@ -2878,8 +3021,10 @@ fn pk_canonical(mut w: ir.Body, scalar: bool, depth: List[u64]) -> bool {
     }
     let mut exits: List[PkExit] = []
     let show = pk_nan_demand(w, depth, mut exits)
-    let mags = pk_magnitudes(w)
-    let calls = pk_exit_calls(mut w, exits, show, mags)
+    let bounds = pk_magnitudes(w)
+    let exact = pk_exact(w, show, bounds)
+    let mags = view bounds.at
+    let calls = pk_exit_calls(mut w, exits, show, mags, exact.at)
     let mut changed = false
     if !list.is_empty(sites) {
         let mut to: List[u64] = []
@@ -2937,7 +3082,9 @@ fn pk_canonical(mut w: ir.Body, scalar: bool, depth: List[u64]) -> bool {
             let at: u64 = int.widen(w.calls[int.widen(c.id)].results.start)
             let result = w.pool[at]
             let name = ir.value_name(result)
-            if show[name] & pk_nan_width(wide) == 0 || pk_finite(mags, name, wide) {
+            if show[name] & pk_nan_width(wide) == 0
+                || pk_finite(mags, name, wide)
+                || exact.raw[name] {
                 continue
             }
             let raw = fresh_value(mut w)

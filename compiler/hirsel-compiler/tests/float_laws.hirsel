@@ -1837,10 +1837,11 @@ fn only_lanes_known_finite_escape_without_canonicalization() {
             ("w: \(ints), y: \(v)", "\(from)\n    simd.min(x, y)", true),
             ("w: \(ints), y: \(v)", "\(from)\n    simd.div(x, y)", true),
             ("w: \(ints)", "\(from)\n    simd.sqrt(x)", true),
-            ("y: \(v)", "simd.mul(y, simd.splat(1.5))", true),
+            ("y: \(v)", "simd.mul(y, simd.splat(1.5))", false),
+            ("y: \(v)", "simd.mul(simd.mul(y, y), simd.splat(1.5))", true),
             // A value that grows on every turn has no bound, and one chosen again does.
             (
-                "w: \(ints), n: u64", "\(from)\n    let mut s = x\n    for _ in 0u64 .. n { s = simd.add(s, x) }\n    s",
+                "w: \(ints), n: u64", "\(from)\n    let mut s = x\n    for _ in 0u64 .. n { s = simd.add(s, x) }\n    simd.sub(s, s)",
                 true,
             ),
             (
@@ -2121,6 +2122,384 @@ fn halves_compared_and_finite_lanes_stored_in_a_loop_stay_raw() {
             "fn f(mut kept: List[\(ty)], seed: Simd[i32, 4], step: Simd[i32, 4], n: u64) {\n    let scale: Simd[\(ty), 4] = simd.splat(0.000030517578125)\n    let mut w = seed\n    for i in 0u64 .. n {\n        let x: Simd[\(ty), 4] = simd.from_int(w)\n        list.set_lanes(mut kept, (i % 8) * 4, simd.mul(x, scale))\n        w = simd.wrapping_add(w, step)\n    }\n}\n",
         )
         assert(canonical_packs(finite) == 0, graph.print(finite))
+    }
+}
+
+// The word in memory of each operand of `nan_cases` in one batch: `x` and `y` are loaded floats,
+// `b` is `from_bits` of a loaded word, and `k`, `z` and `h` are constants, all finite and nonzero,
+// with a zero, and with an infinity.
+fn nan_word(name: String, wide: bool, batch: u64, lane: u64) -> u64 {
+    let (raw, payload, w): (List[u64], List[u64], u64) = if wide {
+        (specials64(), [0xfff8000000001234, 0x7ff8000000001234], 64)
+    } else {
+        (specials32(), [0xffc01234, 0x7f800001, 0x7fc01234, 0xff800001], 32)
+    }
+    let n = list.len(raw)
+    let at = batch * list.len(payload) + lane
+    match name {
+        "x" => check.float_from_bits(w, raw[at % n]),
+        "y" => check.float_from_bits(w, raw[(at * 5 + 3 + batch) % n]),
+        "b" => if batch % 2 == 0 {
+            payload[lane]
+        } else {
+            raw[at % n]
+        },
+        _ => nan_constant(name, wide)[lane],
+    }
+}
+
+fn nan_constant(name: String, wide: bool) -> List[u64] {
+    match (name, wide) {
+        ("k", false) => [0x3e800000u64, 0xc0400000u64, 0x00000001u64, 0x7f7fffffu64],
+        ("z", false) => [0x3e800000u64, 0x00000000u64, 0x80000000u64, 0x40400000u64],
+        ("h", false) => [0x7f800000u64, 0x3f800000u64, 0xff800000u64, 0x40400000u64],
+        ("k", true) => [0xc008000000000000u64, 0x7fefffffffffffffu64],
+        ("z", true) => [0x3fd0000000000000u64, 0x8000000000000000u64],
+        ("h", true) => [0x7ff0000000000000u64, 0x3ff0000000000000u64],
+        _ => fail("unknown constant \(name)"),
+    }
+}
+
+// Every operation on every pair of operands, and whether a NaN it gives can only be one it was
+// given. Of IEEE 754's invalid sums, products and quotients, none has a finite operand or a
+// finite nonzero one respectively.
+fn nan_cases() -> List[(u8, String, String, String, bool)] {
+    let mut out: List[(u8, String, String, String, bool)] = []
+    for (
+        code,
+        name,
+        scales,
+    ) in [
+        (source.syntax.ADD, "add", false),
+        (source.syntax.SUB, "sub", false),
+        (source.syntax.MUL, "mul", true),
+        (source.syntax.DIV, "div", true),
+    ] {
+        for (
+            a,
+            c,
+        ) in [
+            ("x", "k"),
+            ("k", "x"),
+            ("x", "z"),
+            ("z", "x"),
+            ("x", "h"),
+            ("h", "x"),
+            ("x", "y"),
+            ("b", "k"),
+            ("k", "b"),
+        ] {
+            let other = if a == "x" {
+                clone(c)
+            } else {
+                clone(a)
+            }
+            let passes = a != "b" && c != "b" && (other == "k" || other == "z" && !scales)
+            list.push(mut out, (code, clone(name), clone(a), clone(c), passes))
+        }
+    }
+    take out
+}
+
+fn nan_function(name: String, wide: bool, value: String) -> String {
+    let (ty, word, n) = if wide {
+        ("f64", "u64", 2u64)
+    } else {
+        ("f32", "u32", 4u64)
+    }
+    let v = "Simd[\(ty), \(n)]"
+    let mut lets = ""
+    for c in ["k", "z", "h"] {
+        let mut lanes = ""
+        for bits in nan_constant(c, wide) {
+            string.push(
+                mut lanes,
+                if wide {
+                    "float.from_bits64(\(bits)u64), "
+                } else {
+                    "float.from_bits32(\(bits)u32), "
+                },
+            )
+        }
+        if string.contains(value, "(\(c),") || string.contains(value, " \(c))") {
+            string.push(mut lets, "    let \(c): \(v) = simd.from([\(lanes)])\n")
+        }
+    }
+    if string.contains(value, "(b,") || string.contains(value, " b)") {
+        string.push(mut lets, "    let b: \(v) = simd.from_bits(r)\n")
+    }
+    "fn \(name)(x: \(v), y: \(v), r: Simd[\(word), \(n)]) -> \(v) noalloc {\n\(lets)    \(value)\n}\n"
+}
+
+@test
+fn only_operations_that_make_no_nan_skip_its_normalization() {
+    for wide in [false, true] {
+        for (_, op, a, c, passes) in nan_cases() {
+            let b = compiled_packed_body(nan_function("f", wide, "simd.\(op)(\(a), \(c))"))
+            assert((canonical_packs(b) == 0) == passes, "\(op) \(a) \(c)\n\(graph.print(b))")
+        }
+        for (
+            value,
+            count,
+        ) in [
+            ("simd.add(simd.mul(x, k), k)", 0u64),
+            ("simd.add(simd.mul(x, z), k)", 1u64),
+            ("simd.sub(simd.sqrt(x), k)", 1u64),
+            ("simd.div(simd.neg(x), k)", 1u64),
+            ("simd.mul(simd.select(simd.lt(x, y), x, y), k)", 0u64),
+        ] {
+            let b = compiled_packed_body(nan_function("f", wide, value))
+            assert(canonical_packs(b) == count, "\(value)\n\(graph.print(b))")
+        }
+        let (ty, n) = if wide {
+            ("f64", 2u64)
+        } else {
+            ("f32", 4u64)
+        }
+        let stores = compiled_packed_body(
+            "fn f(mut cells: List[Simd[\(ty), \(n)]], n: u64) {\n    let step: Simd[\(ty), \(n)] = simd.splat(0.25)\n    for i in 0u64 .. n { cells[(i + 1) % 64] = simd.add(cells[i % 64], step) }\n}\n",
+        )
+        assert(canonical_packs(stores) == 0, graph.print(stores))
+    }
+}
+
+fn nan_halves(wide: bool, lanes: scoped fn(u64) -> u64) -> (u64, u64) {
+    if wide {
+        (lanes(0), lanes(1))
+    } else {
+        (lanes(0) | (lanes(1) << 32), lanes(2) | (lanes(3) << 32))
+    }
+}
+
+fn nan_code(op: machine.PackOp) -> Option[u64] {
+    let codes: List[
+        (machine.PackOp, u64),
+    ] = [
+        (machine.PackAddF32, 0x58),
+        (machine.PackAddF64, 0x58),
+        (machine.PackSubF32, 0x5C),
+        (machine.PackSubF64, 0x5C),
+        (machine.PackMulF32, 0x59),
+        (machine.PackMulF64, 0x59),
+        (machine.PackDivF32, 0x5E),
+        (machine.PackDivF64, 0x5E),
+        (machine.PackSqrtF32, 0x51),
+        (machine.PackSqrtF64, 0x51),
+    ]
+    for (one, code) in codes {
+        if one == op {
+            return Some(code)
+        }
+    }
+    None
+}
+
+// What one block of vector operations returns when each does what its x86-64 instruction does,
+// given the vector each parameter points at.
+fn nan_shown(b: ir.Body, wide: bool, memory: List[(u64, u64)]) -> (u64, u64) {
+    let mut v: List[(u64, u64)] = list.filled(ir.names(b), (0u64, 0u64))
+    for k in 0u64 .. list.len(b.insts) {
+        if let ir.Const(result: r, bits: n) = b.insts[k] {
+            v[ir.value_name(r)] = (n, 0)
+        } else if let ir.Read(result: r, address: a) = b.insts[k] {
+            let row = b.addresses[int.widen(a.id)]
+            let ir.ValueBase(from) = row.base else {
+                fail(graph.print(b))
+            }
+            assert(b.steps[int.widen(row.steps.start)] == ir.Field(0), graph.print(b))
+            v[ir.value_name(r)] = memory[ir.value_name(from)]
+        } else if let ir.Call(call: c) = b.insts[k] {
+            let row = b.calls[int.widen(c.id)]
+            let op = option.unwrap(machine.inline_pack(b, k))
+            let x = v[nan_arg(b, row, 0)]
+            let y = if row.args.len == 2 {
+                v[nan_arg(b, row, 1)]
+            } else {
+                x
+            }
+            let gives = if op == machine.PackJoin {
+                (x.0, y.0)
+            } else if op == machine.PackSplatI64 {
+                (x.0, x.0)
+            } else if op == machine.PackLow {
+                (x.0, 0u64)
+            } else if op == machine.PackHigh {
+                (x.1, 0u64)
+            } else if op == machine.PackXor {
+                (x.0 ^ y.0, x.1 ^ y.1)
+            } else if op == machine.PackCanonicalF32 || op == machine.PackCanonicalF64 {
+                let fixed = fn(p: u64, _: u64) -> u64 {
+                    if fp_nan(wide, p) {
+                        nan_only(wide)
+                    } else {
+                        p
+                    }
+                }
+                (each_lane(wide, x.0, 0, fixed), each_lane(wide, x.1, 0, fixed))
+            } else if let Some(code) = nan_code(op) {
+                let math = fn(p: u64, q: u64) -> u64 {
+                    xf_arith(wide, code, p, q)
+                }
+                (each_lane(wide, x.0, y.0, math), each_lane(wide, x.1, y.1, math))
+            } else {
+                fail(graph.print(b))
+            }
+            v[ir.value_name(b.pool[int.widen(row.results.start)])] = gives
+        }
+    }
+    let ir.Return(r) = b.blocks[0].term else {
+        fail(graph.print(b))
+    }
+    let at: u64 = int.widen(r.start)
+    (v[ir.value_name(b.pool[at])].0, v[ir.value_name(b.pool[at + 1])].0)
+}
+
+fn nan_arg(b: ir.Body, row: ir.CallRow, i: u64) -> u64 {
+    let ir.ByValue(x) = b.args[int.widen(row.args.start) + i] else {
+        fail(graph.print(b))
+    }
+    ir.value_name(x)
+}
+
+// SEM-2's one NaN of each width.
+fn nan_only(wide: bool) -> u64 {
+    if wide {
+        0x7ff8000000000000
+    } else {
+        0x7fc00000
+    }
+}
+
+// x86-64 keeps the payload of a NaN it is given and sets the sign of one it makes. SEM-2 has
+// neither, so a normalization left out where one is owed gives other bits.
+@test
+fn lanes_show_no_nan_but_the_canonical_one_on_x86() {
+    for wide in [false, true] {
+        let (w, sign) = if wide {
+            (64u64, 1u64 << 63)
+        } else {
+            (32u64, 1u64 << 31)
+        }
+        let nan = nan_only(wide)
+        let mut cases: List[(u8, String, String, String, String)] = []
+        for (code, op, a, c, _) in nan_cases() {
+            list.push(mut cases, (code, clone(a), clone(c), "", "simd.\(op)(\(a), \(c))"))
+        }
+        for (a, c) in [("x", "y"), ("b", "k")] {
+            for after in ["neg", "sqrt"] {
+                list.push(
+                    mut cases,
+                    (
+                        source.syntax.SUB,
+                        clone(a),
+                        clone(c),
+                        clone(after), "simd.\(after)(simd.sub(\(a), \(c)))",
+                    ),
+                )
+            }
+        }
+        let mut nans = 0u64
+        for (code, a, c, after, value) in view cases {
+            let b = compiled_packed_body(nan_function("f", wide, value))
+            for batch in 0u64 .. 12 {
+                let memory: List[(u64, u64)] = [
+                    nan_halves(
+                        wide,
+                        fn(i) {
+                            nan_word("x", wide, batch, i)
+                        },
+                    ),
+                    nan_halves(
+                        wide,
+                        fn(i) {
+                            nan_word("y", wide, batch, i)
+                        },
+                    ),
+                    nan_halves(
+                        wide,
+                        fn(i) {
+                            nan_word("b", wide, batch, i)
+                        },
+                    ),
+                ]
+                let want = nan_halves(
+                    wide,
+                    fn(i) {
+                        let x = check.float_from_bits(w, nan_word(a, wide, batch, i))
+                        let y = check.float_from_bits(w, nan_word(c, wide, batch, i))
+                        let v = check.float_operation(code, w, x, y)
+                        if after == "" || v == nan {
+                            v
+                        } else if after == "neg" {
+                            v ^ sign
+                        } else if v & sign != 0 && v != sign {
+                            nan
+                        } else {
+                            xf_arith(wide, 0x51, 0, v)
+                        }
+                    },
+                )
+                if fp_nan(wide, want.0) {
+                    nans += 1
+                }
+                assert(nan_shown(b, wide, memory) == want, "\(value) \(batch)\n\(graph.print(b))")
+            }
+        }
+        assert(nans > 50)
+    }
+}
+
+// The three loops differ in their types only, as in the law above, but take a constant step.
+@test
+fn a_loop_of_constant_steps_owes_a_normalization_only_to_raw_words() {
+    for (
+        ty,
+        n,
+        add,
+        canon,
+    ) in [
+        ("f32", 4u64, machine.PackAddF32, machine.PackCanonicalF32),
+        ("f64", 2u64, machine.PackAddF64, machine.PackCanonicalF64),
+    ] {
+        let float = "Simd[\(ty), \(n)]"
+        let bits = "Simd[u\(128 / n), \(n)]"
+        let (lo, hi, nan) = float_seed_bits(n == 2)
+        let head = "    let step: \(float) = simd.splat(0.25)\n"
+        let converted = "fn f(seed: \(bits), n: u64) -> \(float) noalloc {\n\(head)    let mut v: \(float) = simd.from_bits(seed)\n    for _ in 0u64 .. n { v = simd.add(v, step) }\n    v\n}\n"
+        let direct = "fn f(seed: \(float), n: u64) -> \(float) noalloc {\n\(head)    let mut v = seed\n    for _ in 0u64 .. n { v = simd.add(v, step) }\n    v\n}\n"
+        let integer = "fn f(seed: \(bits), n: u64) -> \(bits) noalloc {\n\(head)    let mut v = seed\n    for _ in 0u64 .. n { v = simd.to_bits(simd.add(simd.from_bits(v), step)) }\n    v\n}\n"
+        for (
+            text,
+            low,
+            high,
+            idle_low,
+            idle_high,
+            count,
+        ) in [
+            (converted, lo, hi, nan, nan, 1u64),
+            (direct, nan, nan, nan, nan, 0u64),
+            (integer, lo, hi, lo, hi, 1u64),
+        ] {
+            let b = compiled_packed_body(text)
+            assert(float_loop_op(b, add) && !float_loop_op(b, canon), graph.print(b))
+            assert(count_pack_op(b, canon) == count, graph.print(b))
+            let link = lane_image(b)
+            for trips in [0u64, 1u64, 2u64, 19u64] {
+                let x = returned(execute_with(
+                    link.image,
+                    [low, high],
+                    link.starts[0],
+                    [HEAP, trips],
+                    2000,
+                ))
+                let want = if trips == 0 {
+                    (idle_low, idle_high)
+                } else {
+                    (nan, nan)
+                }
+                assert(x[1] == 0 && (x[0], x[2]) == want, "\(trips)\n\(graph.print(b))")
+            }
+        }
     }
 }
 
