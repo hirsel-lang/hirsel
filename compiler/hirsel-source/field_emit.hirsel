@@ -24,8 +24,9 @@ pub const FIELD_MUL4: u64 = 4
 // As FIELD_MUL4, for `limbs` limbs, a multiple of four.
 pub const FIELD_MUL: u64 = 5
 
-// dst = the entry of the 16-entry table at a that the word at b numbers. The repeat byte is
-// the size of an entry in 16-byte units.
+// dst = the entry of the table at a that the word at b numbers. The low seven bits of the repeat
+// byte are the size of an entry in 16-byte units. The table has 32 entries when its top bit is
+// set and otherwise 16.
 pub const FIELD_LOOKUP: u64 = 6
 
 // The 96 bytes at dst become those at b when the four limbs at a are zero.
@@ -197,6 +198,9 @@ const TURNS: u64 = 176
 const BIAS: u64 = 184
 
 const MODULUS_ROW: u64 = 192
+
+// The program counter while blocks of eight limbs run.
+const BLOCK_PC: u64 = 200
 
 // The encoders below that end in `return` are kept apart from their callers, which use them
 // hundreds of times.
@@ -2086,9 +2090,7 @@ const ED_ROWS: u64 = 20 * 32
 const ED_DIGITS: u64 = 20 * 32 + 8
 
 fn x86_ymm_word(mut code: Bytes, op: u8, to: u8, left: u8, base: u8, disp: u64) {
-    list.push(mut code, 0xC5)
-    list.push(mut code, 0xFD - left * 8)
-    list.push(mut code, op)
+    list.append(mut code, [0xC5, 0xFD - to / 8 * 0x80 - left * 8, op])
     x86_mem(mut code, to, base, int.narrow(disp))
 }
 
@@ -2381,8 +2383,179 @@ fn x86_scratch(mut code: Bytes) {
     list.append(mut code, b"\x4e\x8d\x34\xe0") // lea r14,[rax+8*r12]
 }
 
-// The scratch rows = the square of the row at rsi. Uses MULX and ADX.
-fn x86_square_rows(mut code: Bytes) {
+// Sixteen limbs run by blocks of eight, which takes fewer instructions than whole rows but more
+// additions with carry, and so for longer rows more time on some CPUs. The window r8 to r15
+// holds the eight limbs above those already stored, turning by one register a row. Adds rdx
+// times the words `from` to 8 of the block at rdi to the window of row `row`, whose lowest
+// register is spent and takes the highest limb. rbp is zero and the carry flags are clear.
+// Clearing them again for each row lets the CPU start one before the last ends. The rows are
+// those of s2n-bignum's bignum_emontredc_8n.
+fn x86_block_row(mut code: Bytes, row: u8, from: u8) {
+    for j in from .. 8u8 {
+        let low = 8 + (row + j) % 8
+        let high = 8 + (row + j + 1) % 8
+        let last = j == 7
+        x86_mulx(
+            mut code,
+            if last {
+                high
+            } else {
+                RBX
+            },
+            RAX,
+            RDI,
+            int.widen(j) * 8,
+        )
+        x86_carry_reg(mut code, ADCX, low, RAX)
+        x86_carry_reg(
+            mut code,
+            ADOX,
+            high,
+            if last {
+                RBP
+            } else {
+                RBX
+            },
+        )
+        if last {
+            x86_carry_reg(mut code, ADCX, high, RBP)
+        }
+    }
+}
+
+// rcx and rdi to the next block, with the flags kept.
+fn x86_block_next(mut code: Bytes) {
+    x86_word(mut code, LEA, RCX, RCX, 64)
+    x86_word(mut code, LEA, RDI, RDI, 64)
+}
+
+fn x86_window(mut code: Bytes, op: u8) {
+    for i in 0u8 .. 8u8 {
+        x86_word(mut code, op, 8 + i, RCX, int.widen(i) * 8)
+    }
+}
+
+// A call target: adds the block at rsi times the block at rdi, and the window, to the block at
+// rcx, and goes to the next blocks of rdi and rcx.
+fn x86_block(mut code: Bytes) {
+    for i in 0u8 .. 8u8 {
+        x86_word(mut code, MOV_LOAD, RDX, RSI, int.widen(i) * 8)
+        x86_zero(mut code, RBP)
+        list.push(mut code, ADOX)
+        list.append(mut code, b"\x4c\x0f\x38\xf6") // adox r8+i,[rcx+8i]
+        x86_mem(mut code, 8 + i, RCX, int.narrow(int.widen::[u8, u64](i) * 8))
+        x86_mulx(mut code, RBX, RAX, RDI, 0)
+        x86_carry_reg(mut code, ADCX, 8 + i, RAX)
+        x86_carry_reg(mut code, ADOX, 8 + (i + 1) % 8, RBX)
+        x86_word(mut code, MOV_STORE, 8 + i, RCX, int.widen(i) * 8)
+        x86_block_row(mut code, i, 1)
+    }
+    x86_block_next(mut code)
+    list.push(mut code, 0xC3)
+}
+
+// Adds the products of unlike words of the block at rsi and the window to the zero words at rcx,
+// and goes to the next block of rcx.
+fn x86_block_unlike(mut code: Bytes) {
+    x86_reg(mut code, MOV_LOAD, RDI, RSI)
+    for i in 0u8 .. 8u8 {
+        x86_word(mut code, MOV_STORE, 8 + i, RCX, int.widen(i) * 8)
+        if i < 7 {
+            x86_word(mut code, MOV_LOAD, RDX, RSI, int.widen(i) * 8)
+            x86_zero(mut code, RBP)
+            x86_block_row(mut code, i, i + 1)
+        }
+    }
+    x86_zero(mut code, 15)
+    x86_block_next(mut code)
+}
+
+fn x86_window_zero(mut code: Bytes) {
+    for i in 8u8 .. 16u8 {
+        x86_zero(mut code, i)
+    }
+}
+
+// The product of rsi and rbp, of 16 limbs, in the scratch rows, or for a square that of the
+// unlike words once, with rsi at LEFT_ARG. Adds the places that call x86_block and returns the
+// jump taken after a square. Uses MULX and ADX.
+fn x86_block_product(mut code: Bytes, mut calls: List[u64]) -> u64 {
+    x86_store(mut code, RBX, BLOCK_PC)
+    x86_store(mut code, RBP, LEFT_ARG)
+    x86_load(mut code, RCX, ARENA)
+    x86_small(mut code, 5, RCX, 0x80)
+    x86_window_zero(mut code)
+    for i in 8u64 .. 16u64 {
+        x86_word(mut code, MOV_STORE, 8, RCX, i * 8)
+    }
+    x86_reg(mut code, 0x39, RSI, RBP)
+    let square = x86_ahead(mut code, b"\x0f\x84")
+    x86_window(mut code, MOV_STORE)
+    for turn in 0u8 .. 2u8 {
+        if turn > 0 {
+            x86_window_zero(mut code)
+            x86_small(mut code, 5, RCX, 64)
+            x86_small(mut code, 0, RSI, 64)
+        }
+        x86_load(mut code, RDI, LEFT_ARG)
+        for _ in 0u8 .. 2u8 {
+            list.push(mut calls, x86_ahead(mut code, b"\xe8"))
+        }
+        x86_window(mut code, MOV_STORE)
+    }
+    let product = x86_ahead(mut code, b"\xe9")
+    x86_land(mut code, square)
+    x86_block_unlike(mut code)
+    list.push(mut calls, x86_ahead(mut code, b"\xe8"))
+    x86_small(mut code, 0, RSI, 64)
+    x86_block_unlike(mut code)
+    x86_window(mut code, MOV_STORE)
+    let squared = x86_ahead(mut code, b"\xe9")
+    x86_land(mut code, product)
+    squared
+}
+
+// Montgomery reduction of the scratch rows of 16 limbs. Leaves r14 at the upper row and its
+// carry in rbp. Uses MULX and ADX.
+fn x86_block_reduce(mut code: Bytes, mut calls: List[u64]) {
+    x86_load(mut code, RCX, ARENA)
+    x86_small(mut code, 5, RCX, 0x80)
+    for turn in 0u8 .. 2u8 {
+        x86_window(mut code, MOV_LOAD)
+        x86_load(mut code, RDI, ARENA)
+        x86_reg(mut code, MOV_LOAD, RSI, RCX)
+        for i in 0u8 .. 8u8 {
+            x86_reg(mut code, MOV_LOAD, RDX, 8 + i)
+            x86_mem_two(mut code, 0xAF, RDX, RSP, INV)
+            x86_word(mut code, MOV_STORE, RDX, RCX, int.widen(i) * 8)
+            x86_zero(mut code, RBP)
+            x86_block_row(mut code, i, 0)
+        }
+        x86_block_next(mut code)
+        list.push(mut calls, x86_ahead(mut code, b"\xe8"))
+        if turn == 0 {
+            x86_zero(mut code, RBP)
+        } else {
+            x86_load(mut code, RBP, LEFT_ARG)
+            x86_small(mut code, 0, RBP, 0xFF)
+        }
+        x86_window(mut code, 0x13)
+        x86_word32(mut code, RBP, 0)
+        x86_small(mut code, 2, RBP, 0)
+        x86_window(mut code, MOV_STORE)
+        if turn == 0 {
+            x86_store(mut code, RBP, LEFT_ARG)
+            x86_small(mut code, 5, RCX, 64)
+        }
+    }
+    x86_reg(mut code, MOV_LOAD, 14, RCX)
+    x86_small(mut code, 5, 14, 64)
+    x86_load(mut code, RBX, BLOCK_PC)
+}
+
+// The scratch rows = the square of the row at rsi. The jump `unlike` comes with the products of
+// unlike words there. Uses MULX and ADX.
+fn x86_square_rows(mut code: Bytes, unlike: Option[u64]) {
     x86_store(mut code, RSI, LEFT_ARG)
     x86_scratch(mut code)
     x86_reg(mut code, MOV_LOAD, RDI, 14)
@@ -2458,6 +2631,9 @@ fn x86_square_rows(mut code: Bytes) {
         x86_word(mut code, MOV_STORE, RAX, RDI, 136 + i * 8)
     }
     x86_land(mut code, single)
+    if let Some(at) = unlike {
+        x86_land(mut code, at)
+    }
 
     // Twice that, with the squares of the words.
     x86_scratch(mut code)
@@ -2481,7 +2657,8 @@ fn x86_square_rows(mut code: Bytes) {
 }
 
 // Schoolbook division of a * 2^(64 * limbs), kept complemented so that each quotient digit
-// adds its multiple of the modulus. A digit is at most two too large.
+// adds its multiple of the modulus. A digit is at most two too large, and a third correction
+// is never made: with a wrong reciprocal the answer is wrong instead of the loop endless.
 fn x86_field_raise(mut code: Bytes, wide: bool) {
     let complement = b"\x48\xf7\xd0"
     x86_store(mut code, RDI, DST)
@@ -2540,6 +2717,7 @@ fn x86_field_raise(mut code: Bytes, wide: bool) {
     x86_reg(mut code, MOV_LOAD, 8, RAX)
     x86_small(mut code, 7, 8, 0xFF)
     let exact = x86_ahead(mut code, b"\x0f\x84")
+    x86_word32(mut code, 9, 2)
     let over = list.len(code)
     x86_load(mut code, RDX, ARENA)
     x86_reg(mut code, MOV_LOAD, RSI, 14)
@@ -2548,7 +2726,10 @@ fn x86_field_raise(mut code: Bytes, wide: bool) {
     x86_less(mut code)
     x86_small(mut code, 3, 8, 0)
     x86_small(mut code, 7, 8, 0xFF)
+    let once = x86_ahead(mut code, b"\x0f\x84")
+    x86_decrement(mut code, 9)
     x86_jne(mut code, over)
+    x86_land(mut code, once)
     x86_land(mut code, exact)
     x86_small(mut code, 0, 14, 0xF8)
     x86_decrement(mut code, 15)
@@ -2565,18 +2746,42 @@ fn x86_field_raise(mut code: Bytes, wide: bool) {
     x86_jne(mut code, copy_out)
 }
 
-// The whole product at the scratch rows, then one Montgomery row for each limb.
-fn x86_field_mul(mut code: Bytes, wide: bool, next: u64) {
+// The whole product at the scratch rows, then one Montgomery row for each limb. `blocks` adds
+// the code for 16 limbs.
+fn x86_field_mul(mut code: Bytes, wide: bool, blocks: bool, next: u64) {
     let again = list.len(code)
     x86_store(mut code, RDI, DST)
+    let sixteen = b"\x80\x7c\x24\x18\x10" // cmp byte [rsp+LIMBS],16
     let mut squared: Option[u64] = None
+    let mut reduced: Option[u64] = None
     if wide {
-        x86_reg(mut code, 0x39, RSI, RBP)
-        let different = x86_ahead(mut code, b"\x0f\x85")
         x86_load(mut code, RAX, WIDE)
         list.append(mut code, b"\x48\x85\xc0")
         let plain = x86_ahead(mut code, b"\x0f\x84")
-        x86_square_rows(mut code)
+        let mut unlike: Option[u64] = None
+        let mut reduce = 0u64
+        if blocks {
+            list.append(mut code, sixteen)
+            let other = x86_ahead(mut code, b"\x0f\x85")
+            let mut calls: List[u64] = list.new()
+            unlike = Some(x86_block_product(mut code, mut calls))
+            reduce = list.len(code)
+            x86_block_reduce(mut code, mut calls)
+            reduced = Some(x86_ahead(mut code, b"\xe9"))
+            for at in calls {
+                x86_land(mut code, at)
+            }
+            x86_block(mut code)
+            x86_land(mut code, other)
+        }
+        x86_reg(mut code, 0x39, RSI, RBP)
+        let different = x86_ahead(mut code, b"\x0f\x85")
+        x86_square_rows(mut code, unlike)
+        if blocks {
+            list.append(mut code, sixteen)
+            list.append(mut code, b"\x0f\x84")
+            list.put_word_le(mut code, -int.narrow::[u64, i32](list.len(code) + 4 - reduce))
+        }
         squared = Some(x86_ahead(mut code, b"\xe9"))
         x86_land(mut code, different)
         x86_land(mut code, plain)
@@ -2622,6 +2827,9 @@ fn x86_field_mul(mut code: Bytes, wide: bool, next: u64) {
     x86_small(mut code, 0, 15, 8)
     x86_decrement(mut code, 12)
     x86_jne(mut code, reduce)
+    if let Some(at) = reduced {
+        x86_land(mut code, at)
+    }
     x86_reduced(mut code)
     x86_again(mut code, again, next)
 }
@@ -2635,11 +2843,71 @@ fn x86_vector(mut code: Bytes, op: u8, reg: u8, rm: u8) {
     list.push(mut code, 0xC0 | (reg & 7) << 3 | rm & 7)
 }
 
-// Four, two or one of the 16-byte columns at a time, masking every entry.
-fn x86_field_lookup(mut code: Bytes) {
+// r9 = the entries of a table, rcx = the 16-byte units of one and r8 = its bytes.
+fn x86_table(mut code: Bytes) {
     list.append(mut code, b"\x0f\xb6\x4b\xf9") // movzx ecx,byte [rbx-7]
+    x86_reg(mut code, MOV_LOAD, 9, RCX)
+    x86_shift(mut code, false, 9, 3)
+    x86_small(mut code, 4, 9, 16)
+    x86_small(mut code, 0, 9, 16)
+    x86_small(mut code, 4, RCX, 0x7F)
     x86_reg(mut code, MOV_LOAD, 8, RCX)
     x86_shift(mut code, true, 8, 4)
+}
+
+// The entry that the word at rbp names. Four, two or one of the 32-byte columns at a time,
+// masking every entry. An entry has an even number of units. Uses AVX2.
+fn x86_field_lookup_wide(mut code: Bytes) {
+    x86_table(mut code)
+    x86_shift(mut code, false, RCX, 1)
+    list.append(mut code, b"\xc4\xe2\x7d\x58\x45\x00") // vpbroadcastd ymm0,[rbp]
+    list.append(mut code, x86_ymm(0x76, 1, 1, 1)) // all ones
+    for lanes in [4u8, 2u8, 1u8] {
+        let columns = list.len(code)
+        x86_reg(mut code, MOV_LOAD, RAX, RCX)
+        x86_small(
+            mut code,
+            4,
+            RAX,
+            if lanes == 4 {
+                0xFC
+            } else {
+                lanes
+            },
+        )
+        let none = x86_ahead(mut code, b"\x0f\x84")
+        for i in 2u8 .. 4 + lanes {
+            list.append(mut code, x86_ymm(0xEF, i, i, i))
+        }
+        x86_reg(mut code, MOV_LOAD, RAX, RSI)
+        x86_reg(mut code, MOV_LOAD, RDX, 9)
+        let entry = list.len(code)
+        list.append(mut code, x86_ymm(0x76, 3, 2, 0))
+        list.append(mut code, x86_ymm(0xFA, 2, 2, 1))
+        for i in 0u8 .. lanes {
+            x86_ymm_word(mut code, 0xDB, 8, 3, RAX, int.widen(i) * 32)
+            list.append(mut code, x86_ymm(0xEB, 4 + i, 8, 4 + i))
+        }
+        x86_reg(mut code, ADD, RAX, 8)
+        x86_decrement(mut code, RDX)
+        x86_jne(mut code, entry)
+        for i in 0u8 .. lanes {
+            x86_ymm_store(mut code, 4 + i, RDI, int.widen(i) * 32)
+        }
+        x86_word(mut code, LEA, RSI, RSI, int.widen(lanes) * 32)
+        x86_word(mut code, LEA, RDI, RDI, int.widen(lanes) * 32)
+        if lanes == 4 {
+            x86_small(mut code, 5, RCX, 4)
+            x86_back(mut code, columns)
+        }
+        x86_land(mut code, none)
+    }
+    list.append(mut code, b"\xc5\xf8\x77") // vzeroupper
+}
+
+// The same by columns of 16 bytes, with SSE2.
+fn x86_field_lookup(mut code: Bytes) {
+    x86_table(mut code)
     x86_word32(mut code, RAX, 0x01010101)
     x86_reg(mut code, MOV_LOAD, RDX, RAX)
     x86_mem_two(mut code, 0xAF, RDX, RBP, 0)
@@ -2666,7 +2934,7 @@ fn x86_field_lookup(mut code: Bytes) {
             x86_vector(mut code, 0xEF, 4 + i, 4 + i)
         }
         x86_reg(mut code, MOV_LOAD, RAX, RSI)
-        x86_word32(mut code, RDX, 16)
+        x86_reg(mut code, MOV_LOAD, RDX, 9)
         let entry = list.len(code)
         x86_vector(mut code, 0x6F, 3, 2)
         x86_vector(mut code, 0x74, 3, 0)
@@ -3021,6 +3289,18 @@ pub fn x86_field_run(mut code: Bytes, wide: bool, six: bool) {
     x86_step(mut code, next)
     list.push(mut ends, x86_ahead(mut code, b"\xe9"))
     x86_land(mut code, arms[6])
+    if six {
+        x86_load(mut code, RAX, WIDE)
+        list.append(mut code, b"\x48\x85\xc0")
+        let portable = x86_ahead(mut code, b"\x0f\x84")
+        list.append(mut code, b"\xf6\x43\xf9\x01") // test byte [rbx-7],1
+        let odd = x86_ahead(mut code, b"\x0f\x85")
+        x86_field_lookup_wide(mut code)
+        x86_step(mut code, next)
+        list.push(mut ends, x86_ahead(mut code, b"\xe9"))
+        x86_land(mut code, portable)
+        x86_land(mut code, odd)
+    }
     x86_field_lookup(mut code)
     x86_step(mut code, next)
     list.push(mut ends, x86_ahead(mut code, b"\xe9"))
@@ -3051,7 +3331,7 @@ pub fn x86_field_run(mut code: Bytes, wide: bool, six: bool) {
     for at in portable {
         x86_land(mut code, at)
     }
-    x86_field_mul(mut code, wide, next)
+    x86_field_mul(mut code, wide, six, next)
 
     for at in ends {
         x86_land(mut code, at)
@@ -3372,11 +3652,14 @@ fn arm_field_raise(mut code: Bytes) {
     arm_reg(mut code, ARM_ADDS, 22, 22, 12)
     arm_op(mut code, 0xB10006DF) // cmn x22, #1
     let exact = arm_ahead(mut code, ARM_EQ)
+    arm_op(mut code, 0xD2800051) // mov x17, #2
     let over = list.len(code)
     arm_less(mut code, 19)
     arm_reg(mut code, ARM_SBCS, 22, 22, ZR)
     arm_op(mut code, 0xB10006DF)
-    arm_branch(mut code, ARM_NE, over)
+    let once = arm_ahead(mut code, ARM_EQ)
+    arm_repeat(mut code, 17, over)
+    arm_land(mut code, once, ARM_EQ)
     arm_land(mut code, exact, ARM_EQ)
     arm_sub_small(mut code, 19, 19, 8)
     arm_repeat(mut code, 20, digit)
@@ -3435,12 +3718,16 @@ fn arm_field_mul(mut code: Bytes, next: u64) {
     arm_again(mut code, again, next)
 }
 
-// As x86_field_lookup. x9 = the size of an entry in 16-byte units.
+// As x86_field_lookup. x9 = the repeat byte.
 fn arm_field_lookup(mut code: Bytes) {
     for word in [
         0xB940010Au64, // ldr w10, [x8]
         0x4E040D40u64, // dup v0.4s, w10
         0x4F000421u64, // movi v1.4s, #1
+        0xD347FD2Eu64, // lsr x14, x9, #7
+        0x910005CEu64, // add x14, x14, #1
+        0xD37CEDCEu64, // lsl x14, x14, #4
+        0x92401929u64, // and x9, x9, #0x7f
         0xD37CED2Bu64, // lsl x11, x9, #4
     ] {
         arm_op(mut code, word)
@@ -3470,7 +3757,7 @@ fn arm_field_lookup(mut code: Bytes) {
             arm_op(mut code, 0x4F00E404 + i)
         }
         arm_move(mut code, 12, 7)
-        arm_op(mut code, 0xD280020D) // mov x13, #16
+        arm_move(mut code, 13, 14)
         let entry = list.len(code)
         arm_op(mut code, 0x6EA08C43) // cmeq v3.4s, v2.4s, v0.4s
         arm_op(mut code, 0x4EA18442) // add v2.4s, v2.4s, v1.4s

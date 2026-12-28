@@ -37,7 +37,7 @@
 #include <ucontext.h>
 #include <unistd.h>
 
-enum { KEY = 1824, TAPE = 8000000, STACK = 40000, TF = 0x100, SIGN = 2, LIVE = 4 };
+enum { KEY = 1824, TAPE = 16000000, STACK = 40000, TF = 0x100, SIGN = 2, LIVE = 4 };
 #define KEY_ERROR (9 | (8UL << 32))
 
 typedef struct { Word value, error, written; uint8_t status, family; Word hi, lo; uint16_t port; } Address;
@@ -66,8 +66,9 @@ static const struct { int bits; bool descending; } keys[] = {{2048, true}, {2048
 enum { KEYS = 4, TAPES = 4 };
 
 // The instructions of one private operation. The exponent loop of a half runs the same ones
-// for every word but the last, so the tape holds its first and last passes. A place counts
-// from one of the `base` instructions: the start and, for each half, those two passes.
+// for every sixteen digits but the first, which can be fewer, and the last. So the tape holds
+// its first, second and last passes. A place counts from one of the `base` instructions: the
+// start and, for each half, the second and the last pass.
 enum { BASES = 5 };
 typedef struct {
     int32_t at[TAPE], ordinal[TAPE];
@@ -160,13 +161,13 @@ static void inject(greg_t *g) {
         }
         for (Word i = goal.choice;; i = i * 0x5851f42d4c957f2d + 1) {
             at = g[REG_RSP] + 8 * ((i >> 32) % words);
-            if ((at < now.arena || at >= now.arena + 6784) && (at < part || at >= part + 256)) break;
+            if ((at < now.arena || at >= now.arena + 10880) && (at < part || at >= part + 256)) break;
         }
         flip(at, goal.flip % 64);
         return;
     }
     int pick = goal.choice % 16;
-    if (pick < 8 || (pick > 13 && goal.at < goal.tape->first)) flip(now.arena, goal.flip % (8 * (26 * n + 128)));
+    if (pick < 8 || (pick > 13 && goal.at < goal.tape->first)) flip(now.arena, goal.flip % (8 * (42 * n + 128)));
     else if (pick < 10) flip(now.out, goal.flip % (16 * n));
     else if (pick == 10) flip(part, goal.flip % (8 * n));
     else if (pick < 13) flip(now.key + 32 + 512 + 256 * (goal.flip % 5), (goal.flip >> 8) % (8 * n));
@@ -261,7 +262,7 @@ static void stepped(greg_t *g) {
     inject(g);
 }
 
-static int seen[2][0x3000];
+static int seen[2][0x3000], head[2];
 
 static void record(greg_t *g) {
     Tape *t = goal.tape;
@@ -271,17 +272,20 @@ static void record(greg_t *g) {
     }
     if ((char *)g[REG_RIP] == landing) return;
     if (t->n == TAPE) lost("the tape is too short");
-    // Back at an instruction of rsa_half after most of a pass: this is the head of its loop.
+    // Back at an instruction of rsa_half after most of a pass: this is the head of its loop. The
+    // second time there ends the second pass.
     int half = now.step == SECOND, i = (char *)g[REG_RIP] - rsa_half;
     if (now.depth && (now.step == 1 || half) && i >= 0 && i < 0x3000 && !t->visit[2 * half + 1]) {
-        if (seen[half][i] && t->n - seen[half][i] > 100000) {
+        bool back = seen[half][i] && t->n - seen[half][i] > 100000;
+        if (back && !head[half]) head[half] = i;
+        else if (back && head[half] == i) {
             t->head = place(g);
-            t->passes = now.n / 8;
+            t->passes = ((8 * now.n + 4) / 5 + 15) / 16;
             t->base[2 * half + 1] = seen[half][i] - 1;
             t->end[2 * half + 1] = t->base[2 * half + 2] = t->n;
-            t->visit[2 * half + 1] = half * (t->passes + 1) + 1;
+            t->visit[2 * half + 1] = half * (t->passes + 1) + 2;
             t->visit[2 * half + 2] = half * (t->passes + 1) + t->passes;
-            set_mark(t->head, t->passes - 1);
+            set_mark(t->head, t->passes - 2);
             g[REG_EFL] &= ~TF;
             return;
         }
@@ -531,6 +535,7 @@ static void make_tape(int i) {
     goal.kind = RECORD;
     goal.tape = &shared->tape[i];
     memset(seen, 0, sizeof seen);
+    memset(head, 0, sizeof head);
     portable = i & 1;
     Signed r = sign(k, 0);
     assert(r.ok && now.result && exact(k, r.sig) && goal.tape->visit[1] && goal.tape->visit[3]);
@@ -547,7 +552,7 @@ static void timed(int kind) {
     // Half anywhere, half where the two halves are joined.
     int join = t->n - t->joined + t->second - t->first, extra = 0, at;
     if (below(2)) {
-        int pass[] = {t->end[1] - t->base[1], t->end[3] - t->base[3]}, more = t->passes - 2;
+        int pass[] = {t->end[1] - t->base[1], t->end[3] - t->base[3]}, more = t->passes - 3;
         at = below(t->n + (Word)more * (pass[0] + pass[1]));
         if (at >= t->n) {
             int half = at - t->n >= more * pass[0], left = at - t->n - half * more * pass[0];

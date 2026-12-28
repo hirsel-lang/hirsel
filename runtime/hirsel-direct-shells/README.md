@@ -429,7 +429,7 @@ document that OpenSSL accepts and the signer refuses fails the check.
 | `d` not below `n` | RFC 8017 requires it, and `d` is read at the width of `n`. |
 | A prime wider than half the modulus | Each half runs at that fixed width. |
 | A prime that is 1 modulo 2^64 | The exponent check strips the factors of two from the low word of `p - 1` only. A random prime has this form with a chance near 2^-63. |
-| More than 2560 bytes | The size of the fixed buffer for the document. |
+| More than 2560 bytes | A two-prime key of 4096 bits fits. The run lock is held while the document is read. |
 | A PKCS#8 or RSA version above 0 | No separate public key and no third prime. |
 | An algorithm other than rsaEncryption with NULL | The signer does not apply the limits that an RSASSA-PSS key sets. |
 | Bytes that are not the DER of the key | One encoding per key. OpenSSL also reads BER. |

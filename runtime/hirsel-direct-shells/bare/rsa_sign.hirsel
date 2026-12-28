@@ -350,12 +350,9 @@ fn rsa_product(field: u64, arena: u64, to: u64, a: u64, b: u64, n: u64) noalloc 
     rsa_mul(field, to, to, to + 2 * n, 1)
 }
 
-// Parse a PKCS#8 document of at most 2560 bytes into the 1824 bytes at `key`, and check its
-// components against each other: n = pq, dP < p, dQ < q, d < n, ed = e dP = 1 mod p - 1, the
-// same for q, and qInv q = 1 mod p. A composite p or q passes and fails in rsa_private.
+// Parse a PKCS#8 document of at most 2560 bytes into the 1824 bytes at `key`.
 @private_kernel
-fn rsa_load(doc: u64, size: u64, key: u64) -> bool noalloc {
-    let spans = rt.stack_alloc(144, 8)
+fn rsa_parse(doc: u64, size: u64, key: u64, spans: u64) -> bool noalloc {
     let mut ok = size != 0
         && size <= 2560
         && rsa_document(doc, size, spans)
@@ -368,7 +365,29 @@ fn rsa_load(doc: u64, size: u64, key: u64) -> bool noalloc {
                 <= ((r.bits + 15) & 0xfffffffffffffff0)
         i = i + 1
     }
-    if ok && rt.load64(spans + 40) - rt.load64(spans + 32) <= r.size {
+    ok = ok && rt.load64(spans + 40) - rt.load64(spans + 32) <= r.size
+    if ok {
+        let modulus = key + bytes[RsaKey]
+        rsa_words(modulus, 512, rt.load64(spans), r.size)
+        i = 3
+        while i < 8 {
+            let at = rt.load64(spans + 16 * i)
+            rsa_words(modulus + 256 * i - 256, 256, at, rt.load64(spans + 16 * i + 8) - at)
+            i = i + 1
+        }
+    }
+    ok
+}
+
+// Parse a document and check its components against each other: n = pq, dP < p, dQ < q,
+// d < n, ed = e dP = 1 mod p - 1, the same for q, and qInv q = 1 mod p. A composite p or q
+// passes and fails in rsa_private.
+@private_kernel
+fn rsa_load(doc: u64, size: u64, key: u64) -> bool noalloc {
+    let spans = rt.stack_alloc(144, 8)
+    let mut ok = rsa_parse(doc, size, key, spans)
+    if ok {
+        let r = rt.borrow(RsaKey, key)
         let n = r.half
         let modulus = key + bytes[RsaKey]
         let p = modulus + 512
@@ -376,14 +395,7 @@ fn rsa_load(doc: u64, size: u64, key: u64) -> bool noalloc {
         let d = rt.stack_alloc(512, 8)
         let arena = rt.stack_alloc(2560, 8)
         let field = rt.stack_alloc(bytes[RsaField], 8)
-        rsa_words(modulus, 512, rt.load64(spans), r.size)
         rsa_words(d, 512, rt.load64(spans + 32), rt.load64(spans + 40) - rt.load64(spans + 32))
-        i = 3
-        while i < 8 {
-            let at = rt.load64(spans + 16 * i)
-            rsa_words(modulus + 256 * i - 256, 256, at, rt.load64(spans + 16 * i + 8) - at)
-            i = i + 1
-        }
         let mut bad = (rt.load64(p) & rt.load64(q) & 1) ^ 1
         let bits = (r.bits + 1) >> 1
         if (bits & 63) != 0 {
@@ -391,7 +403,7 @@ fn rsa_load(doc: u64, size: u64, key: u64) -> bool noalloc {
             bad = bad | ((rt.load64(p + top) | rt.load64(q + top)) >> (bits & 63))
         }
         rsa_product(field, arena, 6 * n, p, q, n)
-        i = 0
+        let mut i = 0
         while i < 2 * n {
             bad = bad | (rt.load64(arena + 6 * n + i) ^ rt.load64(modulus + i))
             i = i + 8
@@ -423,8 +435,6 @@ fn rsa_load(doc: u64, size: u64, key: u64) -> bool noalloc {
         rt.wipe(field, bytes[RsaField])
         wipe_frames()
         ok = rsa_nonzero(bad) == 0
-    } else {
-        ok = false
     }
     ok
 }
@@ -443,7 +453,7 @@ fn rsa_half(field: u64, arena: u64, key: u64, prime: u64, exponent: u64, wide: u
     let acc = 8 * n
     let entry = 9 * n
     let table = 10 * n
-    let digits = 26 * n
+    let digits = 42 * n
     rt.copy(arena, prime, n)
     rsa_field(field, arena, n)
     rsa_constant(field, square, ((r.bits + 1) >> 1) - 2)
@@ -461,40 +471,53 @@ fn rsa_half(field: u64, arena: u64, key: u64, prime: u64, exponent: u64, wide: u
     rsa_one(field, t)
     rsa_mul(field, t, t, square, 1)
     let mut i = 0
-    while i < 16 {
+    while i < 32 {
         rt.copy(arena + table + n * i, arena + t, n)
         rsa_mul(field, t, t, acc, 1)
         i = i + 1
     }
     rsa_one(field, acc)
     rsa_mul(field, acc, acc, square, 1)
-    // One exponent word: each digit from the top multiplies, and all but the last of the
-    // exponent then square four times.
+    // Sixteen digits of five bits: each from the top multiplies, and all but the last of the
+    // exponent then square five times.
     let program = rt.stack_alloc(256, 8)
     i = 0
     while i < 16 {
         rt.store64(
             program + 16 * i,
-            6 | ((n >> 4) << 8) | (entry << 16) | (table << 32) | ((digits + 8 * i) << 48),
+            0x8006 | ((n >> 4) << 8) | (entry << 16) | (table << 32) | ((digits + 8 * i) << 48),
         )
-        rt.store64(program + 16 * i + 8, 0x505 | (acc << 16) | (acc << 32) | (entry << 48))
+        rt.store64(program + 16 * i + 8, 0x605 | (acc << 16) | (acc << 32) | (entry << 48))
         i = i + 1
     }
-    let mut at = n
-    while at > 0 {
-        at = at - 8
-        let mut word = rt.load64(exponent + at)
-        if at == 0 {
-            word = word & 0xfffffffffffffffe
+    let mut left = (8 * n + 4) / 5
+    while left > 0 {
+        let first = 15 - ((left - 1) & 15)
+        i = 16
+        while i > first {
+            i = i - 1
+            left = left - 1
+            let bit = 5 * left
+            let at = (bit >> 6) << 3
+            let next = if at + 8 < n {
+                rt.load64(exponent + at + 8)
+            } else {
+                0
+            }
+            let word = (rt.load64(exponent + at) >> (bit & 63)) | ((next << 1) << (63 - (bit & 63)))
+            rt.store64(arena + digits + 8 * (first + 15 - i), word & 31)
+        }
+        if left == 0 {
+            rt.store64(arena + digits + 120, rt.load64(arena + digits + 120) & 30)
             rt.store64(program + 248, 0x105 | (acc << 16) | (acc << 32) | (entry << 48))
         }
-        i = 16
-        while i > 0 {
-            i = i - 1
-            rt.store64(arena + digits + 8 * i, word & 15)
-            word = word >> 4
-        }
-        field_run(arena, program, 0x100000020, n >> 3, rt.borrow(RsaField, field).inverse)
+        field_run(
+            arena,
+            program + 16 * first,
+            0x100000020 - 2 * first,
+            n >> 3,
+            rt.borrow(RsaField, field).inverse,
+        )
     }
     rsa_mul(field, acc, acc, tail, 1)
 }
@@ -508,7 +531,7 @@ fn rsa_private(key: u64, input: u64, out: u64) -> bool noalloc {
     let modulus = key + bytes[RsaKey]
     let p = modulus + 512
     let q = p + 256
-    let arena = rt.stack_alloc(6784, 32)
+    let arena = rt.stack_alloc(10880, 32)
     let field = rt.stack_alloc(bytes[RsaField], 8)
     let part = rt.stack_alloc(256, 8)
     let tail = 7 * n
@@ -542,7 +565,7 @@ fn rsa_private(key: u64, input: u64, out: u64) -> bool noalloc {
         bad = bad | (rt.load64(arena + 6 * w + i) ^ rt.load64(input + i))
         i = i + 8
     }
-    rt.wipe(arena, 6784)
+    rt.wipe(arena, 10880)
     rt.wipe(part, 256)
     wipe_frames()
     let ok = bad == 0
@@ -628,37 +651,39 @@ fn rsa_sign(key: u64, scheme: u64, data: u64, len: u64, out: u64) -> bool noallo
     ok
 }
 
-// A copy of the key document, so that its checks run outside the secret lock.
+// The caller holds the run lock. A backing never changes its bytes, so the components of
+// its key are checked against each other once.
 @private_kernel
-fn rsa_snapshot(h: u64, doc: u64) -> u64 noalloc {
-    let size = rt.load64(h + 24)
-    if size <= 2560 {
-        rt.copy(doc, material(h), size)
-        size
+fn load_rsa_signer(p: u64, key: u64) -> bool noalloc {
+    let doc = material(p)
+    let size = rt.load64(p + 24)
+    let held = rt.borrow_mut(SecretBacking, secret_backing(p))
+    let spans = rt.stack_alloc(144, 8)
+    if held.cached == 1 {
+        rsa_parse(doc, size, key, spans)
     } else {
-        0
+        let ok = rsa_load(doc, size, key)
+        if ok {
+            held.cached = 1
+        }
+        ok
     }
 }
 
 @private_kernel
 fn rsa_signature(ctx: u64, id: u64, msg: u64, out: u64, site: u64) -> Outcome noalloc {
     let cfg = config_of(ctx)
-    let doc = rt.stack_alloc(2560, 8)
     let key = rt.stack_alloc(1824, 8)
     acquire(cfg)
     let h = secret_at(cfg, id)
     let allowed = signing_authority(h, 2, false)
-    let size = if allowed {
-        rsa_snapshot(h, doc)
-    } else {
-        0
-    }
+    let valid = allowed && load_rsa_signer(h, key)
     release(cfg)
     let mut answer = denied()
     if allowed {
         if !signing_work(ctx, 2, rt.load64(msg + 8), site) {
             answer = cancelled()
-        } else if !rsa_load(doc, size, key) {
+        } else if !valid {
             answer = result(0, 2, 0)
         } else {
             let k = rt.borrow(RsaKey, key).size
@@ -672,18 +697,18 @@ fn rsa_signature(ctx: u64, id: u64, msg: u64, out: u64, site: u64) -> Outcome no
             }
         }
     }
-    rt.wipe(doc, 2560)
     rt.wipe(key, 1824)
     answer
 }
 
-// The DER RSAPublicKey of the key in `doc`, or zero when the key is not valid.
+// The DER RSAPublicKey of a key, or zero when the key is not valid. The caller holds the
+// run lock.
 @private_kernel
-fn rsa_public_key(doc: u64, size: u64, out: u64) -> u64 noalloc {
+fn rsa_public_key(p: u64, out: u64) -> u64 noalloc {
     let key = rt.stack_alloc(1824, 8)
     let spans = rt.stack_alloc(144, 8)
     let mut n = 0
-    if rsa_load(doc, size, key) && rsa_document(doc, size, spans) {
+    if load_rsa_signer(p, key) && rsa_document(material(p), rt.load64(p + 24), spans) {
         let at = rt.load64(spans + 128)
         n = rt.load64(spans + 136) - at
         big_endian(out, 4, 0x30820000 | n)
