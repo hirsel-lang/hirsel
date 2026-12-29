@@ -390,7 +390,7 @@ pub opaque type Db {
     accounting: txn.AccountingState,
     call_streams: txn.CallStreamState,
     projectors: List[DeclaredProjector],   // root: registrations name root-typed StaticFns (§3.3)
-    frame_seq: u64,
+    frame_seq: FrameSeq,
     disk: Option[DiskState]
 }
 
@@ -433,7 +433,7 @@ L2 adds the root-owned follower list described in §3.5. Replacing or deleting a
 | 3 | `limits` | `StoreLimits` | **`store` (stays on `Db`)** | Initialized from `named_limits(o.limits)` on memory open (`store.hirsel:609`) and overwritten with the selected MANIFEST's recorded limits on durable open (`store.hirsel:3919`, `store-object-writer.hirsel:218`). Immutable after open finishes. |
 | 4 | `disk` | `Option[DiskState]` | **`store` (stays on `Db`)** | `None` iff `memory@1`; `Some` iff `log@1`/`objects@1`/`sim@1`. |
 | 5 | `attention_seq` | `u64` | **`store` (stays on `Db`)** | Monotonic sequence bumped via `bump_attention(mut db)` on any operator-visible signal change across `indexes` (`count_drift`), `object_writer` (reclaim), or `transfer` (activation). |
-| 6 | `frame_seq` | `u64` | **`store` (stays on `Db`)** | Minted on durable commit/fork installation BEFORE `handoff` (`store-commit.hirsel:228`); `0` on `memory@1` (memory tickets use `AccountingState.changes`, `store-commit.hirsel:254`). The empty-commit skip does not increment it. `backend.journaled <= frame_seq`. |
+| 6 | `frame_seq` | `FrameSeq` | **`store` (stays on `Db`)** | Minted on durable commit/fork installation BEFORE `handoff` (`store-commit.hirsel:228`); `0` on `memory@1` (memory tickets use `AccountingState.changes`, `store-commit.hirsel:254`). The empty-commit skip does not increment it. `backend.journaled <= frame_seq`. |
 | 7 | `pager` | `Option[Sender[TieredPagerMessage]]` | `pager.PagerState` | `Some` iff Tiered pager is active; paired with `pager_writer` and `park_notices`. |
 | 8 | `pager_writer` | `Option[Sender[TieredPagerMessage]]` | `pager.PagerState` | One-slot writer demand channel into the same pager worker. |
 | 9 | `park_notices` | `Option[Receiver[()]]` | `pager.PagerState` | Coalescing wake receiver handed out at most once via `park_notices(mut db)`; taking it leaves `None` while the pager (and `pager`/`pager_writer`) stays live. |
@@ -551,7 +551,7 @@ The root is the only foreground coordinator.
    - update `CallStreamState`;
    - admit `tiered_dirty`;
    - advance the backend offset;
-   - **on disk opens only**, mint `frame_seq += 1`;
+   - **on disk opens only**, mint the next `frame_seq`;
    - stash `pending`;
    - install holder roots;
    - update `AccountingState`;

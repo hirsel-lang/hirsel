@@ -863,7 +863,8 @@ pub fn find_next[J, K, V, P](read_handle: Reader, s: Snapshot, ix: Index[J, K, V
 The ID returned inside a transaction is provisional. The commit ticket covers the row, indexes and counter together, including a counter advance whose row was deleted in the same commit. Recovery and follower apply observe one such prefix. A repeated keyed call returns its recorded reply under the usual durability rules.
 
 ```hirsel signatures store/store
-pub type Mark = Journal(u64, u32, u64) | Cut(u64)   // journal frame sequence with the commit's branch id and version (§12.5); or checkpoint generation
+pub type Mark = Journal(FrameSeq, u32, u64) | Cut(u64)   // journal frame sequence with the commit's branch id and version (§12.5); or checkpoint generation
+pub type FrameSeq: plain + codec + key + ordered + shareable + send + cross { n: u64 }      // the number of a commit frame in this open
 pub type Ticket { store: StoreId, open: u64, mark: Mark }
 pub fn durable(mut db: Db, t: Ticket) -> Result[(), Error] waits
 pub fn acknowledge(mut db: Db) -> Result[(), Error]
@@ -3175,7 +3176,7 @@ The harnesses are §5's. **S1** is the store's law functions (`law_*`, `disk_law
 pub opaque type Scrub
 pub type ScrubMode: key + send = Device | Buffered
 pub type ScrubRead: codec + key + shareable + send = Direct | BufferedFallback | Buffered
-pub type ScrubReport: send { generation: u64, checked: u64, next: Option[u64], provenance: Option[ScrubRead], faults: List[Fault] }
+pub type ScrubReport: send { generation: u64, checked: u64, next: Option[format.FileSeq], provenance: Option[ScrubRead], faults: List[Fault] }
 pub fn begin_scrub_with_mode(mut db: Db, mode: ScrubMode) -> Result[Scrub, Error]
 pub fn begin_scrub(mut db: Db) -> Result[Scrub, Error]
 pub fn scrub_step(mut tour: Scrub, budget: u64) -> Result[ScrubReport, Error] waits
@@ -3350,9 +3351,9 @@ pub fn sim_authority(take c: s3.Client, declared: SimLevels, take sync: LevelSyn
 pub type SimLevels: send { weak: List[String], strongest: String }   // weakest first; each weak level survives 0, the strongest 2
 pub opaque type LevelWorld                  // a law's weak barriers and their ground-truth log
 pub opaque type LevelSync: send             // one open's endpoint to its LevelWorld
-pub type LevelUntil: send = Never | At(u64) | AfterSynced(String, u64)   // sim-clock ns; another level's synced position
+pub type LevelUntil: send = Never | At(u64) | AfterSynced(String, pages.EntrySeq)   // sim-clock ns; another level's synced position
 pub type LevelHold: send { level: String, until: LevelUntil }
-pub type LevelKind: send = Requested(u64) | Synced(u64) | Mark(u64)            // a position, or the law's label
+pub type LevelKind: send = Requested(pages.EntrySeq) | Synced(pages.EntrySeq) | Mark(u64)            // a position, or the law's label
 pub type LevelEvent: send { level: String, epoch: ClaimEpoch, kind: LevelKind, at_ns: u64 }
 pub fn level_world(tasks: Tasks, clock: Clock, take holds: List[LevelHold], world_bytes: u64) -> Result[LevelWorld, Error] waits   // clock: the sim's
 pub fn level_sync(mut w: LevelWorld) -> Result[LevelSync, Error]                // one per open, and one per law that marks
@@ -6226,17 +6227,18 @@ pub fn cell_get[V](r: Reader, s: Snapshot, c: Cell[V]) -> Result[Option[V], Erro
 ### 14.4 Log
 
 ```hirsel signatures store/store
-pub type LogBounds: shareable + send { first: u64, next: u64 }
-pub fn append[V](mut tx: Tx, l: Log[V], v: V) -> Result[u64, Error]                               // the seq it takes; no lookup; records nothing
-pub fn trim_before[V](mut tx: Tx, l: Log[V], seq: u64) -> Result[(), Error]                      // records nothing
-pub fn log_fetch[V](tx: Tx, l: Log[V], seq: u64) -> Result[Option[V], Error]                     // records Point(id ‖ seq)
-pub fn last[V](tx: Tx, l: Log[V]) -> Result[Option[(u64, V)], Error]                             // O(height)
+pub type LogSeq: plain + codec + key + ordered + shareable + send + cross { n: u64 }          // the number of a Log row
+pub type LogBounds: shareable + send { first: LogSeq, next: LogSeq }
+pub fn append[V](mut tx: Tx, l: Log[V], v: V) -> Result[LogSeq, Error]                               // the seq it takes; no lookup; records nothing
+pub fn trim_before[V](mut tx: Tx, l: Log[V], seq: LogSeq) -> Result[(), Error]                      // records nothing
+pub fn log_fetch[V](tx: Tx, l: Log[V], seq: LogSeq) -> Result[Option[V], Error]                     // records Point(id ‖ seq)
+pub fn last[V](tx: Tx, l: Log[V]) -> Result[Option[(LogSeq, V)], Error]                             // O(height)
 pub fn bounds[V](tx: Tx, l: Log[V]) -> Result[LogBounds, Error]                                  // O(map height)
-pub fn log_range[V](tx: Tx, l: Log[V], lo: Bound[u64], hi: Bound[u64]) -> Result[TxRows[u64, V], Error] in tx   // stepped by next_in (§13.4)
-pub fn log_get[V](r: Reader, s: Snapshot, l: Log[V], seq: u64) -> Result[Option[V], Error] waits
-pub fn log_last[V](r: Reader, s: Snapshot, l: Log[V]) -> Result[Option[(u64, V)], Error] waits
+pub fn log_range[V](tx: Tx, l: Log[V], lo: Bound[LogSeq], hi: Bound[LogSeq]) -> Result[TxRows[LogSeq, V], Error] in tx   // stepped by next_in (§13.4)
+pub fn log_get[V](r: Reader, s: Snapshot, l: Log[V], seq: LogSeq) -> Result[Option[V], Error] waits
+pub fn log_last[V](r: Reader, s: Snapshot, l: Log[V]) -> Result[Option[(LogSeq, V)], Error] waits
 pub fn log_bounds[V](r: Reader, s: Snapshot, l: Log[V]) -> Result[LogBounds, Error] waits
-pub fn log_scan[V](r: Reader, s: Snapshot, l: Log[V], lo: Bound[u64], hi: Bound[u64]) -> Result[Rows[u64, V], Error] waits   // read with §13.4's `next`
+pub fn log_scan[V](r: Reader, s: Snapshot, l: Log[V], lo: Bound[LogSeq], hi: Bound[LogSeq]) -> Result[Rows[LogSeq, V], Error] waits   // read with §13.4's `next`
 ```
 
 **The Tx's Log state.** On a Tx's first write to a Log, the Tx reads that Log's descriptor from its head (O(map height)) and keeps (first, next) for it. Then:
@@ -6562,13 +6564,13 @@ pub type BackupManifest: codec + key + shareable + send {
     end: u64,
     suite: u8,
     epoch: KeyEpoch,
-    sequence: u64,
+    sequence: BackupSeq,
     previous: Inline[u8, 48],
     objects: u32,
     rows: Inline[u8, 48]
 }
 pub type SignedBackupManifest: codec + key + shareable + send { manifest: BackupManifest, signature: Bytes }
-pub type BackupPointer: codec + key + shareable + send { sequence: u64, manifest: Inline[u8, 48] }
+pub type BackupPointer: codec + key + shareable + send { sequence: BackupSeq, manifest: Inline[u8, 48] }
 ```
 
 - The *message* is ASCII `hirsel store backup manifest v1`, one zero byte, then the manifest's encoding. `signature` is the 64-byte Ed25519 signature of the message under the checkpoint key. `BACKUP` holds the encoding of `SignedBackupManifest`.
@@ -6589,7 +6591,7 @@ For the object at ordinal o, Store gives `hse1.open` the object's header fields 
 pub type BackupAnchor: codec + key + shareable + send {
     store_hi: u64,
     store_lo: u64,
-    sequence: u64,
+    sequence: BackupSeq,
     epoch: KeyEpoch,
     manifest: Inline[u8, 48]
 }
@@ -6613,6 +6615,7 @@ pub type BackupOpenObjectFn = fn(Secret[Bytes], hse1.Object, u64, hse1.Commitmen
 pub type BackupOpenChunkFn = fn(mut hse1.Opening, u64, Bytes, mut Bytes) -> Result[(), KeyError] noalloc
 pub type BackupShareSecretFn = fn(Secret[Bytes]) -> Secret[Bytes] noalloc
 pub type KeyEpoch: plain + codec + key + ordered + shareable + send { n: u64 }
+pub type BackupSeq: plain + codec + key + ordered + shareable + send + cross { n: u64 }
 pub type BackupSeal: send { deployment: Bytes, tenant: Bytes, signer: Bytes, recipients: List[Bytes], epoch: KeyEpoch, key: Secret[Bytes], sign: BackupSignFn }
 pub type BackupOpen: send { deployment: Bytes, tenant: Bytes, signer: Bytes, opener: Secret[Bytes], recipient: BackupRecipientFn, open_object: BackupOpenObjectFn, open_chunk: BackupOpenChunkFn, share_secret: BackupShareSecretFn, expect: format.BackupPointer, ledger: Dir, random: Random }
 ```

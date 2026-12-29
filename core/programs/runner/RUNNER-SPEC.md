@@ -89,7 +89,7 @@ A `wire` binding takes a static function of its grant and credential bytes and d
 | --- | --- | --- |
 | Table | Declared key | `cover`, `cover_window` |
 | Cell | Unit | `cover_cell` |
-| Log | u64 sequence | `cover_log`, `cover_tail` |
+| Log | `store.LogSeq` | `cover_log`, `cover_tail` |
 | Groups | Group key | `cover_groups` |
 | SeqTable | u64 row ID | `cover_seq` |
 
