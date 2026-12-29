@@ -177,6 +177,12 @@ and does not follow a constant word through it, so a caller that hands on one wo
 result returns that word. `SlotConstants` says so. A result that is returned whole keeps its
 constants (`return_laws.hirsel`).
 
+The plan also visits a function whose result fits one or two registers, to leave out a constant that
+every return gives. In these programs that is `aside`. `TraceCompilerPlan` takes its visit once in
+each build, after the first visits of `f` and `g`. It accepts a replayed one only if neither the body
+nor the words `f` had settled then have changed since the last build, and `aside` must return its
+word.
+
 The trace does not cover the image (`Lower` after the words are fixed), nor the saved rows of
 `CompilerReuse`, `CompilerOutput` and `CompilerShared`.
 
