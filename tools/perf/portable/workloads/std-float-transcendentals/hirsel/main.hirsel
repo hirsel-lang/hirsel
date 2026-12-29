@@ -1,0 +1,187 @@
+fn perf_ctl(d: Dir, dir: Option[String], command: String) -> Result[(), String] waits {
+    let Some(at) = dir else {
+        return Ok(())
+    }
+    let mut ctl = std.file.open(d, "\(at)/perf.ctl", Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    let mut ack = std.file.open(d, "\(at)/perf.ack", Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+fn counted(d: Dir, argv: Args, at: u64) -> Option[String] waits {
+    let Some(dir) = args.get(argv, at) else {
+        return None
+    }
+    if result.is_ok(std.dir.stat(d, "\(dir)/perf.ctl")) {
+        Some(clone(dir))
+    } else {
+        None
+    }
+}
+
+fn word_at(argv: Args, at: u64) -> String {
+    match args.get(argv, at) {
+        Some(text) => clone(text),
+        None => "",
+    }
+}
+
+fn read_raw(d: Dir, path: String) -> Result[Bytes, String] waits {
+    let mut raw: Bytes = []
+    std.file.read(d, mut raw, path) ?=> |_| "cannot read \(path)"
+    Ok(take raw)
+}
+
+fn decode(raw: Bytes) -> List[f64] {
+    let mut xs: List[f64] = list.with_capacity(list.len(raw) / 8)
+    for i in 0u64 .. list.len(raw) / 8 {
+        list.push(mut xs, float.from_bits64(list.word_le(raw, i * 8)))
+    }
+    xs
+}
+
+fn encode(xs: List[f64]) -> Bytes {
+    let mut raw: Bytes = list.with_capacity(list.len(xs) * 8)
+    for x in xs {
+        list.put_word_le(mut raw, float.to_bits64(x))
+    }
+    raw
+}
+
+type Routine = Exp | Exp2 | Ln | Log2 | Pow
+
+fn routine(name: String) -> Result[Routine, String] {
+    match name {
+        "exp" => Ok(Exp),
+        "exp2" => Ok(Exp2),
+        "ln" => Ok(Ln),
+        "log2" => Ok(Log2),
+        "pow" => Ok(Pow),
+        _ => Error("unknown routine \(name)"),
+    }
+}
+
+fn sweep(op: Routine, xs: List[f64], mut dst: List[f64]) noalloc {
+    let n = list.len(dst)
+    match op {
+        Exp => {
+            for i in 0u64 .. n {
+                dst[i] = std.float.exp(xs[i])
+            }
+        },
+        Exp2 => {
+            for i in 0u64 .. n {
+                dst[i] = std.float.exp2(xs[i])
+            }
+        },
+        Ln => {
+            for i in 0u64 .. n {
+                dst[i] = std.float.ln(xs[i])
+            }
+        },
+        Log2 => {
+            for i in 0u64 .. n {
+                dst[i] = std.float.log2(xs[i])
+            }
+        },
+        Pow => {
+            for i in 0u64 .. n {
+                dst[i] = std.float.pow(xs[i * 2], xs[i * 2 + 1])
+            }
+        },
+    }
+}
+
+fn inputs(d: Dir, name: String) -> Result[List[f64], String] waits {
+    let raw = read_raw(d, "\(name).inputs")?
+    let width = if name == "pow" {
+        16u64
+    } else {
+        8u64
+    }
+    if list.len(raw) != COUNT * width {
+        return Error("wrong input size for \(name)")
+    }
+    Ok(decode(raw))
+}
+
+fn output_buffer(n: u64) -> List[f64] {
+    let mut dst: List[f64] = list.with_capacity(n)
+    list.fill(mut dst, n, std.float.NAN)
+    dst
+}
+
+fn special_outputs(op: Routine, pairs: List[f64]) -> Bytes {
+    let n = list.len(pairs) / 2
+    let mut dst = output_buffer(n)
+    match op {
+        Pow => sweep(op, pairs, mut dst),
+        Exp | Exp2 | Ln | Log2 => {
+            let mut xs: List[f64] = list.with_capacity(n)
+            for i in 0u64 .. n {
+                list.push(mut xs, pairs[2 * i])
+            }
+            sweep(op, xs, mut dst)
+        },
+    }
+    encode(dst)
+}
+
+fn dump(d: Dir) -> Result[(), String] waits {
+    let pairs = decode(read_raw(d, "special.inputs")?)
+    for name in NAMES {
+        let op = routine(name)?
+        let xs = inputs(d, name)?
+        let mut dst = output_buffer(COUNT)
+        sweep(op, xs, mut dst)
+        std.file.write(d, "\(name).bits", encode(dst)) ?=> |_| "cannot write \(name)"
+        std.file.write(d, "\(name).special", special_outputs(op, pairs))
+            ?=> |_| "cannot write specials"
+    }
+    Ok(())
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    match word_at(argv, 0) {
+        "generate" => return generate(d),
+        "check" => return dump(d),
+        "run" => (),
+        _ => return Error("expected generate, check or run"),
+    }
+    let name = word_at(argv, 1)
+    let op = routine(name)?
+    let passes = std.int.parse_uint(word_at(argv, 2), 10) ?=> |_| "invalid pass count"
+    if passes == 0 || passes > 10000 {
+        return Error("expected 1 to 10000 passes")
+    }
+    let dir = counted(d, argv, 3)
+    let xs = inputs(d, name)?
+    let mut dst = output_buffer(COUNT)
+    let mut guard = 0u64
+    perf_ctl(d, dir, "enable\n")?
+    let start = host.mono_ns(clock)
+    for p in 0u64 .. passes {
+        sweep(op, xs, mut dst)
+        guard = guard ^ float.to_bits64(dst[p])
+    }
+    let ns = host.mono_ns(clock) - start
+    perf_ctl(d, dir, "disable\n")?
+    let digest = std.sha256.hex(encode(dst))
+    stdout.write(
+        out, "{\"routine\":\"\(name)\",\"elements\":\(COUNT * passes),\"passes\":\(passes),\"digest\":\"\(digest)\",\"guard\":\"\(guard)\",\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
