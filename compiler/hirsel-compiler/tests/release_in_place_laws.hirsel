@@ -804,6 +804,125 @@ fn overwriting_a_sum_with_a_scalar_variant_calls_no_release() {
     }
 }
 
+// The blocks that `at` leads to.
+fn rip_targets(b: ir.Body, at: u64) -> List[u64] {
+    let mut edges: List[ir.EdgeId] = list.new()
+    match b.blocks[at].term {
+        ir.Jump(e) => list.push(mut edges, e),
+        ir.Branch(yes: y, no: n, ..) => {
+            list.push(mut edges, y)
+            list.push(mut edges, n)
+        },
+        ir.Switch(arms: arms, otherwise: o, ..) => {
+            for i in int.widen(arms.start) .. ir.end(arms) {
+                list.push(mut edges, b.arms[i].edge)
+            }
+            list.push(mut edges, o)
+        },
+        ir.Raise(..) | ir.Return(..) | ir.Propagate | ir.Unreachable => {},
+    }
+    let mut targets: List[u64] = list.new()
+    for e in edges {
+        list.push(mut targets, int.widen(b.edges[int.widen(e.id)].target.id))
+    }
+    targets
+}
+
+// The words read by the loops of `b` that write nothing and call nothing.
+fn rip_quiet_reads(b: ir.Body) -> u64 {
+    let mut reads: List[Option[u64]] = list.new()
+    for block in b.blocks {
+        let mut n: Option[u64] = Some(0)
+        for i in int.widen(block.insts.start) .. ir.end(block.insts) {
+            match b.insts[i] {
+                ir.Read(..) => {
+                    if let Some(k) = n {
+                        n = Some(k + 1)
+                    }
+                },
+                ir.Store(..) | ir.Call(..) | ir.Drop(..) => {
+                    n = None
+                },
+                ir.Const(..)
+                    | ir.Literal(..)
+                    | ir.Binary(..)
+                    | ir.Compare(..)
+                    | ir.Place(..)
+                    | ir.Locate(..)
+                    | ir.Tick(..) => {},
+            }
+        }
+        list.push(mut reads, n)
+    }
+    let mut total = 0u64
+    for from in 0u64 .. list.len(b.blocks) {
+        let Some(n) = reads[from] else {
+            continue
+        }
+        let mut seen: List[u64] = rip_targets(b, from)
+        let mut next = 0u64
+        while next < list.len(seen) && seen[next] != from {
+            if reads[seen[next]] != None {
+                for to in rip_targets(b, seen[next]) {
+                    if !list.contains(seen, to) {
+                        list.push(mut seen, to)
+                    }
+                }
+            }
+            next += 1
+        }
+        if next < list.len(seen) {
+            total += n
+        }
+    }
+    total
+}
+
+// A row that owns nothing costs the walk of a recursive owner only the words that tell so: its
+// tag, and in a map also its hash. The header is neither read nor written again for it, and no
+// release is called.
+@test
+fn a_release_walk_passes_rows_that_own_nothing_without_the_header() {
+    for (
+        val,
+        reads,
+    ) in [
+        ("Num(u64) | Seq(List[Val])", 1u64),
+        ("Empty | Num(u64) | Seq(List[Val]) | Flag(bool) | Text(String)", 1u64),
+        ("Seq(List[Val]) | Wide(Inline[u64, 5])", 1u64),
+        ("Num(u64) | Fields(Map[u64, Val])", 2u64),
+        ("Num(u64) | Seq(List[Val]) | Fields(Map[u64, Val])", 3u64),
+    ] {
+        let source = "type Val = \(val)\nfn end(take v: Val) {}\nfn main() -> u64 { end(Seq0); 0 }\n"
+        let made = if string.contains(val, "Seq(") {
+            "Seq(list.new())"
+        } else {
+            "Num(3)"
+        }
+        let mut m = read_single(swap(source, "Seq0", made))
+        let c = match check.check(mut m) {
+            Ok(take c) => take c,
+            Error(r) => fail("check failed: \(r.message)"),
+        }
+        let mut shared = lower.program(m, c)
+        for i in 0u64 .. list.len(c.signatures) {
+            let _ = result.unwrap(lower.core(m, c, int.narrow(i), mut shared))
+        }
+        let mut walks = 0u64
+        let mut k = 0u64
+        while k < list.len(shared.helpers) {
+            let kind = shared.helpers[k].0
+            let body = result.unwrap(lower.helper_body(m, c, k, mut shared))
+            if kind == lower.RELEASE_WALK {
+                walks += 1
+                assert(rip_quiet_reads(body) == reads, "\(val): \(rip_quiet_reads(body))")
+            }
+            k += 1
+        }
+        assert(walks == 1, val)
+    }
+}
+
 // Each of the four texts of a record is a literal or on the heap, in every combination. A test
 // that misses one header leaks its text, and one that takes a literal for owned frees static bytes.
 @test
