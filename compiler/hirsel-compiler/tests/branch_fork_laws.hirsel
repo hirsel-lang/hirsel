@@ -1017,3 +1017,187 @@ fn loop_exit_threading_keeps_short_circuit_reads_guarded() {
     assert(rn_body(mut vm, done, 0, [empty, 0, 1]) == None)
     assert(vm.status == int.widen(direct.cause_code(ir.Bounds)))
 }
+
+@test
+fn load_width_advances_the_cursor_on_the_selected_arm() {
+    let src =
+        #|fn hash(data: Bytes) -> u64 noalloc {
+        #|    let size = list.len(data)
+        #|    let (mut hash, mut i) = (size, 0u64)
+        #|    while i < size {
+        #|        let part: u64 = if size - i >= 8 {
+        #|            list.word_le(data, i)
+        #|        } else {
+        #|            int.widen(data[i])
+        #|        }
+        #|        hash = int.wrapping_mul(hash ^ part ^ (hash >> 32), 0x9e3779b97f4a7c15)
+        #|        i += if size - i >= 8 {
+        #|            8
+        #|        } else {
+        #|            1
+        #|        }
+        #|    }
+        #|    hash
+        #|}
+        #|
+    let raw = cost_bodies(src)
+    let done = led_loops(raw)
+    let b = view done[0]
+    assert(ir.validate(b, ir.After) == Ok(()))
+    let plans = x86_selections(b)
+    let (bits, picks, _) = plan_counts(plans[1])
+    let mut advances: List[u64] = []
+    for block in view plans[1].blocks {
+        for op in view block.ops {
+            if let machine.ArithImm(op: machine.Add, imm: k, ..) = op {
+                if k == 1 || k == 8 {
+                    list.push(
+                        mut advances,
+                        if k == 1 {
+                            1
+                        } else {
+                            8
+                        },
+                    )
+                }
+            }
+        }
+    }
+    list.sort_ordered(mut advances)
+    assert(bits == 0 && picks == 0 && advances == [1, 8] && add_checks(b) == 0, graph.print(b))
+    let mut data: Bytes = []
+    for n in 0u64 .. 65 {
+        let mut vm = rn_vm()
+        let input = rn_make_bytes(mut vm, data)
+        let expected = rn_body(mut vm, raw, 0, [input])
+        assert(expected != None && vm.status == 0)
+        assert(rn_body(mut vm, done, 0, [input]) == expected && vm.status == 0, "length \(n)")
+        list.push(mut data, int.truncate(n * 17 + 231))
+    }
+}
+
+fn bf_stride() -> String {
+    #|graph v1
+    #|values 17
+    #|b0(v0, v1, v2):
+    #|  v3 = const 8
+    #|  v4 = const 1
+    #|  v5 = lt u64 v0, v1
+    #|  branch v5, b1, b9
+    #|b1:
+    #|  v6 = sub v1, v0
+    #|  v7 = ge u64 v6, v3
+    #|  branch v7, b2, b3
+    #|b2:
+    #|  v8 = add u64 v2, v4 fail b8
+    #|  jump b4(v8)
+    #|b3:
+    #|  jump b4(v2)
+    #|b4(v9):
+    #|  v10 = shr u64 v9, v4
+    #|  branch v7, b7(v3), b7(v4)
+    #|b5:
+    #|  v11 = const 8
+    #|  jump b7(v11)
+    #|b6:
+    #|  v12 = const 1
+    #|  jump b7(v12)
+    #|b7(v13):
+    #|  v14 = add u64 v0, v13 fail b8
+    #|  v15 = bitxor v14, v10
+    #|  return v15
+    #|b8:
+    #|  propagate
+    #|b9:
+    #|  return v0
+    #|
+}
+
+@test
+fn paired_strides_join_direct_mixed_and_indirect_edges() {
+    let m = int.U64_MAX
+    let args: List[
+        List[u64],
+    ] = [[0, 7, 41], [0, 8, 41], [m - 8, m, 41], [m - 1, m, 41], [m, m, 41], [0, 8, m]]
+    let want: List[
+        BfEnd,
+    ] = [
+        BfEnd(value: 1 ^ 20, cause: 0),
+        BfEnd(value: 8 ^ 21, cause: 0),
+        BfEnd(value: m ^ 21, cause: 0),
+        BfEnd(value: m ^ 20, cause: 0),
+        BfEnd(value: m, cause: 0),
+        BfEnd(value: 0, cause: OVER),
+    ]
+    for yes in ["b7(v3)", "b5"] {
+        for no in ["b7(v4)", "b6"] {
+            let text = swap(bf_stride(), "b7(v3), b7(v4)", "\(yes), \(no)")
+            let w = tag_choices(text)
+            assert(
+                branch_count(w) == 2
+                    && !calls_runtime(w, machine.SELECT_WORD)
+                    && add_checks(w) == 1,
+                graph.print(w),
+            )
+            bf_agrees(w, text, args, want)
+        }
+    }
+}
+
+@test
+fn paired_strides_keep_overflow_for_both_widths_and_changed_cursors() {
+    let m = int.U64_MAX
+    let reversed = swap(bf_stride(), "v5, b1, b9", "v5, b9, b1")
+    let w = tag_choices(reversed)
+    assert(!calls_runtime(w, machine.SELECT_WORD) && add_checks(w) == 2, graph.print(w))
+    bf_agrees(
+        w,
+        reversed,
+        [[m - 7, 0, 41], [m, m, 41], [m - 1, m - 1, 41], [m - 8, 0, 41]],
+        [
+            BfEnd(value: 0, cause: OVER),
+            BfEnd(value: 0, cause: OVER),
+            BfEnd(value: m ^ 20, cause: 0),
+            BfEnd(value: m ^ 21, cause: 0),
+        ],
+    )
+    let changed = swap(
+        swap(bf_stride(), "v10 = shr", "v16 = add v0, v4\n  v10 = shr"),
+        "v0, v13",
+        "v16, v13",
+    )
+    let moved = tag_choices(changed)
+    bf_agrees(
+        moved,
+        changed,
+        [[m - 8, m, 41], [m - 1, m, 41], [1, 9, 41]],
+        [
+            BfEnd(value: 0, cause: OVER),
+            BfEnd(value: 0, cause: OVER),
+            BfEnd(value: 10 ^ 21, cause: 0),
+        ],
+    )
+}
+
+@test
+fn paired_choices_leave_dependent_edges_effects_and_unproved_shifts_in_order() {
+    let src = bf_stride()
+    for text in [
+        swap(src, "b7(v3)", "b7(v10)"),
+        swap(src, "b7(v4)", "b7(v9)"),
+        swap(src, "v9, v4", "v9, v2"),
+        swap(src, "v10 = shr u64 v9, v4", "v16 = const 64\n  v10 = shr u64 v9, v16"),
+        swap(src, "v9, v4", "v9, v2 fail b8"),
+        swap(src, "v10 = shr", "v16 = call f1 (v9) fail b8\n  v10 = shr"),
+    ] {
+        let raw = rv_finish(load(text))
+        let mut known = lower.nothing_known()
+        let w = option.unwrap_or(lower.choices(raw, mut known), clone(raw))
+        assert(
+            ir.validate(w, ir.After) == Ok(()) && calls_runtime(w, machine.SELECT_WORD),
+            graph.print(w),
+        )
+    }
+    let pure = tag_choices(swap(src, "add u64 v2, v4 fail b8", "add v2, v4"))
+    assert(branch_count(pure) == 1 && calls_runtime(pure, machine.SELECT_WORD), graph.print(pure))
+}

@@ -5,7 +5,7 @@ type ChoiceArm: plain {
     second: Option[ir.ValueId]
 }
 
-fn choice_shift(b: ir.Body, mut def: List[u64], by: ir.ValueId, ty: ir.Int) -> bool {
+fn choice_defs(b: ir.Body, mut def: List[u64]) {
     if list.is_empty(def) {
         ir.fill(mut def, int.widen(b.values), PR_NONE)
         for i in 0u64 .. list.len(b.insts) {
@@ -16,6 +16,10 @@ fn choice_shift(b: ir.Body, mut def: List[u64], by: ir.ValueId, ty: ir.Int) -> b
             }
         }
     }
+}
+
+fn choice_shift(b: ir.Body, mut def: List[u64], by: ir.ValueId, ty: ir.Int) -> bool {
+    choice_defs(b, mut def)
     let k = def[ir.value_name(by)]
     if k == PR_NONE {
         return false
@@ -59,6 +63,54 @@ fn choice_shift(b: ir.Body, mut def: List[u64], by: ir.ValueId, ty: ir.Int) -> b
     }
 }
 
+fn choice_work(b: ir.Body, block: ir.Block, mut def: List[u64]) -> bool {
+    for k in int.widen(block.insts.start) .. ir.end(block.insts) {
+        match b.insts[k] {
+            ir.Const(..) | ir.Compare(..) => {}
+            ir.Binary(op: ir.Shl | ir.Shr, ty: ty, right: by, fail: None, ..) => {
+                if !choice_shift(b, mut def, by, ty) {
+                    return false
+                }
+            }
+            ir.Binary(
+                op: ir.BitAnd | ir.BitOr | ir.BitXor | ir.Add | ir.Sub | ir.Mul,
+                fail: None,
+                ..,
+            ) => {}
+            ir.Const(..)
+                | ir.Literal(..)
+                | ir.Binary(
+                    op: ir.Add
+                        | ir.Sub
+                        | ir.Mul
+                        | ir.Div
+                        | ir.Rem
+                        | ir.Shl
+                        | ir.Shr
+                        | ir.BitAnd
+                        | ir.BitOr
+                        | ir.BitXor
+                        | ir.Min
+                        | ir.Max,
+                    ty: _,
+                    result: _,
+                    left: _,
+                    right: _,
+                    fail: None | Some(..),
+                )
+                | ir.Compare(..)
+                | ir.Place(..)
+                | ir.Read(..)
+                | ir.Locate(..)
+                | ir.Store(..)
+                | ir.Drop(..)
+                | ir.Tick(..)
+                | ir.Call(..) => return false,
+        }
+    }
+    true
+}
+
 fn choice_arm(b: ir.Body, f: PrFlow, e: ir.EdgeId, mut def: List[u64]) -> Option[ChoiceArm] {
     let mut edge = b.edges[int.widen(e.id)]
     let mut arm = PR_NONE
@@ -71,49 +123,8 @@ fn choice_arm(b: ir.Body, f: PrFlow, e: ir.EdgeId, mut def: List[u64]) -> Option
         let ir.Jump(out) = block.term else {
             return None
         }
-        for k in int.widen(block.insts.start) .. ir.end(block.insts) {
-            match b.insts[k] {
-                ir.Const(..) | ir.Compare(..) => {}
-                ir.Binary(op: ir.Shl | ir.Shr, ty: ty, right: by, fail: None, ..) => {
-                    if !choice_shift(b, mut def, by, ty) {
-                        return None
-                    }
-                }
-                ir.Binary(
-                    op: ir.BitAnd | ir.BitOr | ir.BitXor | ir.Add | ir.Sub | ir.Mul,
-                    fail: None,
-                    ..,
-                ) => {}
-                ir.Const(..)
-                    | ir.Literal(..)
-                    | ir.Binary(
-                        op: ir.Add
-                            | ir.Sub
-                            | ir.Mul
-                            | ir.Div
-                            | ir.Rem
-                            | ir.Shl
-                            | ir.Shr
-                            | ir.BitAnd
-                            | ir.BitOr
-                            | ir.BitXor
-                            | ir.Min
-                            | ir.Max,
-                        ty: _,
-                        result: _,
-                        left: _,
-                        right: _,
-                        fail: None | Some(..),
-                    )
-                    | ir.Compare(..)
-                    | ir.Place(..)
-                    | ir.Read(..)
-                    | ir.Locate(..)
-                    | ir.Store(..)
-                    | ir.Drop(..)
-                    | ir.Tick(..)
-                    | ir.Call(..) => return None,
-            }
+        if !choice_work(b, block, mut def) {
+            return None
         }
         edge = b.edges[int.widen(out.id)]
     }
@@ -580,9 +591,11 @@ fn choice_can_wait(b: ir.Body, f: PrFlow, t: u64, join: u64) -> bool {
     let mut uses: List[u64] = ir.empty_list()
     for block in f.order {
         if block == t {
-            continue
+            ir.clear(mut uses)
+            ir.terminator_uses(b, t, mut uses)
+        } else {
+            block_uses(b, block, mut uses)
         }
-        block_uses(b, block, mut uses)
         for v in uses {
             if list.contains(names, v) && !pr_dominates(f.idom, join, block) {
                 return false
@@ -592,10 +605,115 @@ fn choice_can_wait(b: ir.Body, f: PrFlow, t: u64, join: u64) -> bool {
     true
 }
 
-// Two choices of a word test the same SSA value. Connect matching arms
-// and join both words together, keeping the arithmetic between them once.
-// Word reuse can now see the checks and reads of the first arm in the second. A choice that
-// selects its word needs no arm to share, and a branch would take that away from it.
+fn second_word_edge(b: ir.Body, f: PrFlow, arm: ir.EdgeId) -> Option[u64] {
+    let e: u64 = int.widen(arm.id)
+    if b.edges[e].args.len == 1 {
+        return Some(e)
+    }
+    choice_word_edge(b, f, arm)
+}
+
+fn choice_word(b: ir.Body, e: u64) -> ir.ValueId {
+    b.pool[int.widen(b.edges[e].args.start)]
+}
+
+// The entry guard makes the subtraction exact and leaves room for one.
+// On the wide arm the remaining length also covers that arm's whole step.
+fn choice_advance(
+    b: ir.Body,
+    f: PrFlow,
+    h: u64,
+    j: u64,
+    test: ir.ValueId,
+    yes: u64,
+    no: u64,
+    mut def: List[u64],
+) -> Option[(ir.ValueId, ir.ValueId)] {
+    let r = b.blocks[j].insts
+    if r.len == 0 || h == 0 || !f.tested[h] {
+        return None
+    }
+    let ir.Binary(
+        op: ir.Add,
+        ty: ir.U64,
+        result: next,
+        left: i,
+        right: step,
+        ..,
+    ) = b.insts[int.widen(r.start)] else {
+        return None
+    }
+    if step != ir.param(b, j, 0) {
+        return None
+    }
+    let ir.Branch(condition: guard, yes: enter, ..) = b.blocks[f.preds[h][0]].term else {
+        return None
+    }
+    choice_defs(b, mut def)
+    let ir.Compare(
+        op: ir.Lt,
+        ty: ir.U64,
+        left: cursor,
+        right: size,
+        ..,
+    ) = room_inst(b, def, guard)? else {
+        return None
+    }
+    let ir.Compare(
+        op: ir.Ge,
+        ty: ir.U64,
+        left: rest,
+        right: width,
+        ..,
+    ) = room_inst(b, def, test)? else {
+        return None
+    }
+    let ir.Binary(
+        op: ir.Sub,
+        ty: ir.U64 | ir.I64,
+        left: end,
+        right: start,
+        ..,
+    ) = room_inst(b, def, rest)? else {
+        return None
+    }
+    if lane_target(b, enter) != h
+        || cursor != i
+        || start != i
+        || end != size
+        || word_const(b, def, choice_word(b, yes))? > word_const(b, def, width)?
+        || word_const(b, def, choice_word(b, no))? > 1
+        || pr_uses(b)[ir.value_name(step)] != 1 {
+        return None
+    }
+    Some((i, next))
+}
+
+fn advance_arm(
+    b: ir.Body,
+    mut w: ir.Body,
+    arm: u64,
+    i: ir.ValueId,
+    step: ir.ValueId,
+    origin: ir.Origin,
+) -> ir.ValueId {
+    let r = b.blocks[arm].insts
+    let start = list.len(w.insts)
+    for k in int.widen(r.start) .. ir.end(r) {
+        ir.push(mut w.insts, b.insts[k])
+        ir.push(mut w.origins, b.origins[k])
+    }
+    let next = fresh_value(mut w)
+    ir.push(
+        mut w.insts,
+        ir.Binary(op: ir.Add, ty: ir.I64, result: next, left: i, right: step, fail: None),
+    )
+    ir.push(mut w.origins, origin)
+    w.blocks[arm].insts = pk_range(start, list.len(w.insts))
+    next
+}
+
+// Share the first choice's branch, keeping the arithmetic between choices once.
 fn pair_choices(b: ir.Body, f: PrFlow) -> Option[ir.Body] {
     let mut def: List[u64] = ir.empty_list()
     for t in f.order {
@@ -610,7 +728,7 @@ fn pair_choices(b: ir.Body, f: PrFlow) -> Option[ir.Body] {
         let ir.Branch(condition: c, yes: a, no: d) = b.blocks[h].term else {
             continue
         }
-        if c != v || h == t || blk.insts.len > 6 || !pure_choice_work(b, blk) {
+        if c != v || h == t || blk.insts.len > 6 || !choice_work(b, blk, mut def) {
             continue
         }
         let Some(left) = choice_word_edge(b, f, a) else {
@@ -622,10 +740,10 @@ fn pair_choices(b: ir.Body, f: PrFlow) -> Option[ir.Body] {
         if int.widen(b.edges[left].target.id) != t || int.widen(b.edges[right].target.id) != t {
             continue
         }
-        let Some(yes) = choice_word_edge(b, f, y) else {
+        let Some(yes) = second_word_edge(b, f, y) else {
             continue
         }
-        let Some(no) = choice_word_edge(b, f, n) else {
+        let Some(no) = second_word_edge(b, f, n) else {
             continue
         }
         let j: u64 = int.widen(b.edges[yes].target.id)
@@ -638,27 +756,42 @@ fn pair_choices(b: ir.Body, f: PrFlow) -> Option[ir.Body] {
             || int.widen(b.edges[no].target.id) != j
             || !single_words(b)
             || selects(b, f, a, d, mut def)
-            || selects(b, f, y, n, mut def)
             || !choice_can_wait(b, f, t, j) {
             continue
         }
         let mut w = ir.dup(b)
-        for (incoming, arm, out) in [(left, y, yes), (right, n, no)] {
-            w.edges[incoming] = b.edges[int.widen(arm.id)]
-            let args = pk_pool(
-                mut w,
-                [
-                    b.pool[int.widen(b.edges[incoming].args.start)],
-                    b.pool[int.widen(b.edges[out].args.start)],
-                ],
-            )
-            w.edges[out] = ir.Edge(target: b.edges[incoming].target, args: args)
+        let advance = choice_advance(b, f, h, j, c, yes, no, mut def)
+        let mut param = ir.param(b, j, 0)
+        if let Some((_, next)) = advance {
+            param = next
+            w.blocks[j].insts.start += 1
+            w.blocks[j].insts.len -= 1
         }
-        let params = pr_append(mut w, blk.params, Some(ir.param(b, j, 0)))
+        for (incoming, arm, out) in [(left, y, yes), (right, n, no)] {
+            let mut last = incoming
+            if int.widen(arm.id) != out {
+                w.edges[incoming] = b.edges[int.widen(arm.id)]
+                last = out
+            }
+            let mut value = choice_word(b, out)
+            if let Some((i, _)) = advance {
+                value = advance_arm(
+                    b,
+                    mut w,
+                    f.src[last],
+                    i,
+                    value,
+                    b.origins[int.widen(b.blocks[j].insts.start)],
+                )
+            }
+            let args = pk_pool(mut w, [choice_word(b, incoming), value])
+            w.edges[last] = ir.Edge(target: b.edges[incoming].target, args: args)
+        }
+        let params = pr_append(mut w, blk.params, Some(param))
         w.blocks[t].params = params
         w.blocks[j].params = ir.Range(start: 0, len: 0)
-        w.edges[int.widen(y.id)].target = b.edges[yes].target
-        w.blocks[t].term = ir.Jump(y)
+        let exit = fresh_edge(mut w, j, [])
+        w.blocks[t].term = ir.Jump(exit)
         return Some(keep_reached(w, reached_blocks(w)))
     }
     None
