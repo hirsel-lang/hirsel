@@ -70,17 +70,29 @@ type EdgeRefBucket: send {
     refill: u64,
 }
 
-type EdgeRefOp: send {
-    kind: u64, // 0 = claim, 1 = release oldest live slot
-    key_id: u64,
-    client_id: u64,
-    dt_kind: u64, // 0: 0, 1: 1, 2: dt-1, 3: dt, 4: dt+1, 5: large, 6: backward
-    requests: u64,
-    window_ms: u64,
-    burst: u64,
-    clients_max: u64,
-    conc_cap: u64, // 0 = None, 1..2 = Some(cap)
-}
+type EdgeRefDt: send + readable + buildable =
+    EdgeDtZero
+    | EdgeDtOne
+    | EdgeDtBefore
+    | EdgeDtExact
+    | EdgeDtAfter
+    | EdgeDtLarge
+    | EdgeDtBackward
+
+type EdgeRefConc: send + readable + buildable = EdgeConcNone | EdgeConcOne | EdgeConcTwo
+
+type EdgeRefOp: send + readable + buildable =
+    EdgeClaim(
+        second_key: bool,
+        client: u8,
+        dt: EdgeRefDt,
+        requests: u8,
+        two_ms: bool,
+        burst: u8,
+        two_clients: bool,
+        conc: EdgeRefConc,
+    )
+    | EdgeRelease
 
 fn edge_ref_ip(client_id: u64) -> Ip {
     V4(10u8, 0u8, 0u8, int.narrow(client_id + 1u64))
@@ -94,20 +106,31 @@ fn edge_ref_key(key_id: u64) -> Arc[EdgeQuotaKey] {
     }
 }
 
+fn edge_ref_conc_cap(conc: EdgeRefConc) -> u64 {
+    match conc {
+        EdgeConcNone => 0u64,
+        EdgeConcOne => 1u64,
+        EdgeConcTwo => 2u64,
+    }
+}
+
 fn edge_ref_step(
     mut buckets: List[EdgeRefBucket],
     mut active_keys: List[u64],
-    op: EdgeRefOp,
+    key_id: u64,
+    client_id: u64,
+    rate: EdgeRate,
+    conc_cap: u64,
     now: u64,
 ) -> Result[(), u16] {
-    if op.conc_cap != 0u64 {
+    if conc_cap != 0u64 {
         let mut live = 0u64
         for k in active_keys {
-            if k == op.key_id {
+            if k == key_id {
                 live += 1u64
             }
         }
-        if live >= order.min(op.conc_cap, EDGE_QUOTA_MAX) {
+        if live >= order.min(conc_cap, EDGE_QUOTA_MAX) {
             return Error(503u16)
         }
     }
@@ -115,8 +138,8 @@ fn edge_ref_step(
     for b in buckets {
         effective = order.max(effective, b.at)
     }
-    let unit = op.window_ms * 1000000u64
-    let capacity = int.saturating_mul(op.burst + 1u64, unit)
+    let unit = rate.window_ms * 1000000u64
+    let capacity = int.saturating_mul(rate.burst + 1u64, unit)
     let mut kept: List[EdgeRefBucket] = list.new()
     let mut found: Option[u64] = None
     let mut clients = 0u64
@@ -133,9 +156,9 @@ fn edge_ref_step(
             debt: b.debt - paid,
             refill: b.refill,
         )
-        if next_b.key_id == op.key_id {
+        if next_b.key_id == key_id {
             clients += 1u64
-            if next_b.client_id == op.client_id {
+            if next_b.client_id == client_id {
                 found = Some(list.len(kept))
             }
         }
@@ -147,24 +170,18 @@ fn edge_ref_step(
             return Error(429u16)
         }
         buckets[idx].debt += unit
-        buckets[idx].refill = op.requests
+        buckets[idx].refill = rate.requests
     } else {
-        if clients >= order.min(op.clients_max, EDGE_QUOTA_MAX) {
+        if clients >= order.min(rate.clients_max, EDGE_QUOTA_MAX) {
             return Error(429u16)
         }
         list.push(
             mut buckets,
-            EdgeRefBucket(
-                key_id: op.key_id,
-                client_id: op.client_id,
-                at: effective,
-                debt: unit,
-                refill: op.requests,
-            ),
+            EdgeRefBucket(key_id, client_id, at: effective, debt: unit, refill: rate.requests),
         )
     }
-    if op.conc_cap != 0u64 {
-        list.push(mut active_keys, op.key_id)
+    if conc_cap != 0u64 {
+        list.push(mut active_keys, key_id)
     }
     Ok(())
 }
@@ -196,49 +213,6 @@ fn edge_ref_matches(
     Ok(())
 }
 
-fn edge_ref_draw_op(mut src: std.prop.Source) -> EdgeRefOp {
-    std.prop.span(
-        mut src,
-        10u64,
-        fn(mut s: std.prop.Source) -> EdgeRefOp {
-            let kind = if std.prop.below(mut s, 5u64) == 0u64 {
-                1u64
-            } else {
-                0u64
-            }
-            let key_id = std.prop.below(mut s, 2u64)
-            let client_id = std.prop.below(mut s, 3u64)
-            let dt_kind = std.prop.below(mut s, 7u64)
-            let requests = 1u64 + std.prop.below(mut s, 4u64)
-            let window_ms = 1u64 + std.prop.below(mut s, 2u64)
-            let burst = std.prop.below(mut s, 3u64)
-            let clients_max = 1u64 + std.prop.below(mut s, 2u64)
-            let conc_cap = std.prop.below(mut s, 3u64)
-            EdgeRefOp(
-                kind,
-                key_id,
-                client_id,
-                dt_kind,
-                requests,
-                window_ms,
-                burst,
-                clients_max,
-                conc_cap,
-            )
-        },
-    )
-}
-
-fn edge_ref_show_op(op: EdgeRefOp, mut out: String) {
-    if op.kind == 1u64 {
-        string.push(mut out, "Release")
-    } else {
-        string.push(
-            mut out, "Claim(k=\(op.key_id),c=\(op.client_id),dt=\(op.dt_kind),req=\(op.requests),win=\(op.window_ms),b=\(op.burst),cmax=\(op.clients_max),conc=\(op.conc_cap))",
-        )
-    }
-}
-
 fn edge_ref_trial(ops: List[EdgeRefOp]) -> Result[(), String] {
     let mut counters = edge_counters()
     let mut guards: List[EdgeGuard] = list.new()
@@ -247,8 +221,16 @@ fn edge_ref_trial(ops: List[EdgeRefOp]) -> Result[(), String] {
     let mut now = 10000000u64
 
     for step in 0u64 .. list.len(ops) {
-        let op = ops[step]
-        if op.kind == 1u64 {
+        let EdgeClaim(
+            second_key,
+            client,
+            dt,
+            requests: requests_raw,
+            two_ms,
+            burst: burst_raw,
+            two_clients,
+            conc: conc_mode,
+        ) = ops[step] else {
             if list.len(guards) > 0u64 {
                 let take dropped = list.remove(mut guards, 0u64)
                 drop(take dropped)
@@ -256,48 +238,70 @@ fn edge_ref_trial(ops: List[EdgeRefOp]) -> Result[(), String] {
             }
             continue
         }
-        let unit = op.window_ms * 1000000u64
-        let step_dt = (unit + op.requests - 1u64) / op.requests
-        let call_now = match op.dt_kind {
-            0u64 => now,
-            1u64 => {
+        let key_id = if second_key {
+            1u64
+        } else {
+            0u64
+        }
+        let client_id = int.widen::[u8, u64](client) % 3u64
+        let requests = 1u64 + (int.widen::[u8, u64](requests_raw) % 4u64)
+        let window_ms = if two_ms {
+            2u64
+        } else {
+            1u64
+        }
+        let burst = int.widen::[u8, u64](burst_raw) % 3u64
+        let clients_max = if two_clients {
+            2u64
+        } else {
+            1u64
+        }
+        let conc_cap = edge_ref_conc_cap(conc_mode)
+        let unit = window_ms * 1000000u64
+        let step_dt = (unit + requests - 1u64) / requests
+        let call_now = match dt {
+            EdgeDtZero => now,
+            EdgeDtOne => {
                 now += 1u64
                 now
             },
-            2u64 => {
+            EdgeDtBefore => {
                 now += int.saturating_sub(step_dt, 1u64)
                 now
             },
-            3u64 => {
+            EdgeDtExact => {
                 now += step_dt
                 now
             },
-            4u64 => {
+            EdgeDtAfter => {
                 now += step_dt + 1u64
                 now
             },
-            5u64 => {
+            EdgeDtLarge => {
                 now += 3u64 * unit
                 now
             },
-            _ => int.saturating_sub(now, step_dt),
+            EdgeDtBackward => int.saturating_sub(now, step_dt),
         }
-        let rate = EdgeRate(
-            requests: op.requests,
-            window_ms: op.window_ms,
-            burst: op.burst,
-            clients_max: op.clients_max,
-        )
-        let conc: Option[u64] = if op.conc_cap == 0u64 {
+        let rate = EdgeRate(requests, window_ms, burst, clients_max)
+        let conc: Option[u64] = if conc_cap == 0u64 {
             None
         } else {
-            Some(op.conc_cap)
+            Some(conc_cap)
         }
-        let ref_res = edge_ref_step(mut ref_buckets, mut ref_active_keys, op, call_now)
+        let ref_res = edge_ref_step(
+            mut ref_buckets,
+            mut ref_active_keys,
+            key_id,
+            client_id,
+            rate,
+            conc_cap,
+            call_now,
+        )
         let prod_res = edge_law_claim(
             mut counters,
-            edge_ref_key(op.key_id),
-            edge_ref_ip(op.client_id),
+            edge_ref_key(key_id),
+            edge_ref_ip(client_id),
             call_now,
             Some(rate),
             conc,
@@ -320,8 +324,7 @@ fn edge_ref_trial(ops: List[EdgeRefOp]) -> Result[(), String] {
 
 @test
 fn edge_rate_differential_model() -> Result[(), String] {
-    let op_gen = std.prop.make(edge_ref_draw_op, edge_ref_show_op)
-    let ops_gen = std.prop.list_of(take op_gen, 1u64, 36u64)
+    let ops_gen = std.prop.list_of(std.prop.any::[EdgeRefOp](), 1u64, 36u64)
     let mut cfg = std.prop.config()
     cfg.seed = 0x30590e1u64
     cfg.cases = 64u64
