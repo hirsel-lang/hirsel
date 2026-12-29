@@ -2,7 +2,7 @@ SHELL := /bin/bash
 .ONESHELL:
 .SHELLFLAGS := -euo pipefail -c
 MAKEFLAGS += --no-print-directory
-HIRSEL ?= $(HOME)/.cache/hirsel/self-host/hirsel
+HIRSEL ?= $(HOME)/.cache/hirsel/compiler-kit/hirsel
 BUILD ?= $(HOME)/.cache/hirsel-scratch/place-objects
 ifndef COMMIT
 ifdef BUNDLE
