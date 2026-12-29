@@ -81,28 +81,33 @@ pub type CostsResult {
     rows: prof_export.Table[CostRow],
 }
 
+type CompactCost {
+    remark: u64,
+    static_count: u64,
+    copied_excess: u64,
+    site_count: u64,
+    unmapped_sites: u64,
+    obs_period: u64,
+    sum: u32,
+    matched: bool,
+    required: bool,
+    direct_result: bool,
+    has_observed: bool,
+    caller: bool,
+    tier: u8,
+    rank_tier: u8,
+}
+
 type CostTable {
     // Rows by position, by a checksum of their texts, and by how many unequal rows share both.
     // A second copy of each text would take as much memory as the rows.
     index: Map[(u32, u32, u32, u32), u64],
-    rows: List[CostRow],
+    rows: List[CompactCost],
 }
 
 // Code without a line is told apart by the function that holds it.
-fn unplaced(r: CostRow) -> bool noalloc {
-    r.line == 0 && option.is_none(r.cost.body)
-}
-
-fn same_cost(a: CostRow, b: CostRow) -> bool {
-    a.line == b.line
-        && a.col == b.col
-        && a.file == b.file
-        && a.kind == b.kind
-        && a.outcome == b.outcome
-        && a.reason == b.reason
-        && a.fact == b.fact
-        && a.cost == b.cost
-        && (!unplaced(a) || a.sites[0].definition == b.sites[0].definition)
+fn unplaced_cost(line: u32, cost: image.CostDetails) -> bool noalloc {
+    line == 0 && option.is_none(cost.body)
 }
 
 fn add_text(mut sum: u32, text: String) {
@@ -110,84 +115,115 @@ fn add_text(mut sum: u32, text: String) {
     sum = std.crc32.update(sum, raw, 0, list.len(raw))
 }
 
-fn cost_sum(r: CostRow) -> u32 {
+fn add_field_text(mut sum: u32, text: String) {
+    add_text(mut sum, text)
+    sum = std.crc32.update(sum, b"\xff", 0, 1)
+}
+
+fn add_opt_text(mut sum: u32, text: Option[String]) {
+    match text {
+        Some(s) => {
+            sum = std.crc32.update(sum, b"\x01", 0, 1)
+            add_field_text(mut sum, s)
+        },
+        None => {
+            sum = std.crc32.update(sum, b"\x00", 0, 1)
+        },
+    }
+}
+
+fn cost_sum_fields(
+    file: String,
+    kind: String,
+    reason: Option[String],
+    cost: image.CostDetails,
+    line: u32,
+    definition: String,
+) -> u32 {
     let mut sum = 0u32
-    add_text(mut sum, r.file)
-    add_text(mut sum, r.kind)
-    if let Some(reason) = r.reason {
-        add_text(mut sum, reason)
-    }
-    if let Some(expression) = r.cost.expression {
-        add_text(mut sum, expression)
-    }
-    if let Some(body) = r.cost.body {
-        add_text(mut sum, body)
-    }
-    if let Some(callee) = r.cost.callee {
-        add_text(mut sum, callee)
-    }
-    if unplaced(r) {
-        add_text(mut sum, r.sites[0].definition)
+    add_field_text(mut sum, file)
+    add_field_text(mut sum, kind)
+    add_opt_text(mut sum, reason)
+    add_opt_text(mut sum, cost.expression)
+    add_opt_text(mut sum, cost.body)
+    add_opt_text(mut sum, cost.callee)
+    if unplaced_cost(line, cost) {
+        add_field_text(mut sum, definition)
     }
     sum
 }
 
-fn add_cost(
-    mut t: CostTable,
+fn cost_def_of(p: hprof_format.Hprof, function_id: u64) -> String {
+    match prof_export.function_row(p, function_id) {
+        Some(f) => option.unwrap_or(clone(f.def_path), clone(f.name)),
+        None => "",
+    }
+}
+
+fn same_cost_in_hprof(
+    p: hprof_format.Hprof,
+    mut cache: RemarkCache,
+    existing_remark: u64,
+    r: hprof_format.CodegenRemarkRow,
     definition: String,
-    file: String,
-    line: u32,
-    col: u32,
-    kind: String,
-    outcome: String,
-    count: u64,
-    take details: image.RemarkDetails,
-) {
-    let image.RemarkDetails(
-        cost: take known,
-        reason: take reason,
-        fact: take fact,
-        inlined_at: take inlined_at,
-        emitted: take emitted,
-        ..,
-    ) = take details
-    let Some(take cost) = take known else {
-        return
+    reason: Option[String],
+    fact: Option[image.RemarkFact],
+    cost: image.CostDetails,
+) -> Result[bool, String] {
+    let a = view p.codegen_remarks[existing_remark]
+    if a.line != r.line
+        || a.col != r.col
+        || a.file != r.file
+        || a.kind != r.kind
+        || a.outcome != r.outcome {
+        return Ok(false)
     }
-    let row = CostRow(
-        file: clone(file),
-        line: line,
-        col: col,
-        kind: clone(kind),
-        outcome: clone(outcome),
-        reason: take reason,
-        fact: take fact,
-        cost: take cost,
-        sites: [
-            CostSiteRow(
-                definition: clone(definition),
-                inlined_at: take inlined_at,
-                emitted: take emitted,
-            ),
-        ],
-        static_count: count,
-        observed: None,
-    )
-    let sum = cost_sum(row)
-    let mut turn = 0u32
-    while let Some(at) = option.copied(map.get(t.index, (line, col, sum, turn))) {
-        if same_cost(t.rows[at], row) {
-            let CostRow(sites: take sites, ..) = take row
-            t.rows[at].static_count += count
-            for take site in take sites {
-                list.push(mut t.rows[at].sites, take site)
-            }
-            return
+    if unplaced_cost(r.line, cost) && a.function_id != r.function_id {
+        if cost_def_of(p, a.function_id) != definition {
+            return Ok(false)
         }
-        turn += 1
     }
-    map.insert(mut t.index, (line, col, sum, turn), list.len(t.rows))
-    list.push(mut t.rows, take row)
+    if a.details == r.details {
+        return Ok(true)
+    }
+    let ad = remark_details(mut cache, a.details)?
+    let Some(ac) = view ad.cost else {
+        return Ok(false)
+    }
+    Ok(ad.reason == reason && ad.fact == fact && ac == cost)
+}
+
+fn same_cost_in_static(
+    remarks: List[image.SourceRemark],
+    existing_remark: u64,
+    r: image.SourceRemark,
+    reason: Option[String],
+    fact: Option[image.RemarkFact],
+    cost: image.CostDetails,
+) -> Result[bool, String] {
+    let a = view remarks[existing_remark]
+    if a.line != r.line
+        || a.col != r.col
+        || a.file != r.file
+        || a.kind != r.kind
+        || a.outcome != r.outcome {
+        return Ok(false)
+    }
+    if unplaced_cost(r.line, cost) && a.def_path != r.def_path {
+        return Ok(false)
+    }
+    if a.details == r.details {
+        return Ok(true)
+    }
+    let ad = image.validate_direct_remark(a)?
+    let Some(ac) = view ad.cost else {
+        return Ok(false)
+    }
+    Ok(ad.reason == reason && ad.fact == fact && ac == cost)
+}
+
+fn cost_matches_filter(filter: String, kind: String, definition: String) -> bool {
+    filter == "*" || glob_match(filter, kind) || glob_match(filter, definition)
 }
 
 // Work the program could do without first, then what the compiler could not decide,
@@ -210,79 +246,83 @@ fn known_or_zero(a: image.Amount) -> u64 noalloc {
     }
 }
 
-// The observed time that ranks a row. What a call's result costs is not what the call does.
-fn observed_period(r: CostRow, o: CostObservation) -> u64 {
-    if r.kind == "direct_result" {
-        o.own.period
-    } else {
-        o.with_callees.period
+fn compact_cost_weight(c: CompactCost) -> u64 noalloc {
+    int.saturating_mul(int.saturating_add(c.copied_excess, 1), c.static_count)
+}
+
+fn remark_reason_only(raw: String) -> Option[String] {
+    match image.parse_remark_details(raw) {
+        Ok(d) => clone(d.reason),
+        Error(_) => None,
     }
 }
 
-// Orders rows only. It is never printed, so an unknown size may count as nothing here.
-fn cost_weight(r: CostRow) -> u64 {
-    let copied = int.saturating_sub(
-        known_or_zero(r.cost.copied_bytes),
-        known_or_zero(r.cost.needed_bytes),
-    )
-    int.saturating_mul(int.saturating_add(copied, 1), r.static_count)
-}
-
-fn sort_costs(mut rows: List[CostRow]) {
-    std.list.sort_stable(
-        mut rows,
-        scoped fn(a: CostRow, b: CostRow) -> Order {
-            let mut o = order.compare(cost_tier(a.outcome), cost_tier(b.outcome))
-            if o != Equal {
-                return o
-            }
-            if let (Some(x), Some(y)) = (view a.observed, view b.observed) {
-                o = order.compare(observed_period(b, y), observed_period(a, x))
-                if o != Equal {
-                    return o
-                }
-            }
-            o = order.compare(cost_weight(b), cost_weight(a))
-            if o != Equal {
-                return o
-            }
-            o = order.compare(a.file, b.file)
-            if o != Equal {
-                return o
-            }
-            o = std.order.then(order.compare(a.line, b.line), order.compare(a.col, b.col))
-            if o != Equal {
-                return o
-            }
-            std.order.then(order.compare(a.kind, b.kind), order.compare(a.reason, b.reason))
-        },
-    )
-}
-
-fn cost_outcomes(rows: List[CostRow]) -> List[CostOutcome] {
-    let mut out: List[CostOutcome] = list.new()
-    for r in rows {
-        let mut found = false
-        for i in 0u64 .. list.len(out) {
-            if out[i].kind == r.kind && out[i].outcome == r.outcome {
-                out[i].expressions += 1
-                out[i].static_count += r.static_count
-                found = true
-                break
-            }
-        }
-        if !found {
-            list.push(
-                mut out,
-                CostOutcome(
-                    kind: clone(r.kind),
-                    outcome: clone(r.outcome),
-                    expressions: 1,
-                    static_count: r.static_count,
-                ),
-            )
+fn compare_compact_costs(
+    a: CompactCost,
+    b: CompactCost,
+    a_file: String,
+    b_file: String,
+    a_line: u32,
+    b_line: u32,
+    a_col: u32,
+    b_col: u32,
+    a_kind: String,
+    b_kind: String,
+    a_details: String,
+    b_details: String,
+) -> Order {
+    let mut o = order.compare(a.rank_tier, b.rank_tier)
+    if o != Equal {
+        return o
+    }
+    if a.has_observed && b.has_observed {
+        o = order.compare(b.obs_period, a.obs_period)
+        if o != Equal {
+            return o
         }
     }
+    o = order.compare(compact_cost_weight(b), compact_cost_weight(a))
+    if o != Equal {
+        return o
+    }
+    o = order.compare(a_file, b_file)
+    if o != Equal {
+        return o
+    }
+    o = std.order.then(order.compare(a_line, b_line), order.compare(a_col, b_col))
+    if o != Equal {
+        return o
+    }
+    o = order.compare(a_kind, b_kind)
+    if o != Equal {
+        return o
+    }
+    if a_details == b_details {
+        return Equal
+    }
+    order.compare(remark_reason_only(a_details), remark_reason_only(b_details))
+}
+
+fn push_cost_outcome(mut out: List[CostOutcome], kind: String, outcome: String, static_count: u64) {
+    for i in 0u64 .. list.len(out) {
+        if out[i].kind == kind && out[i].outcome == outcome {
+            out[i].expressions += 1
+            out[i].static_count += static_count
+            return
+        }
+    }
+    list.push(
+        mut out,
+        CostOutcome(
+            kind: clone(kind),
+            outcome: clone(outcome),
+            expressions: 1,
+            static_count: static_count,
+        ),
+    )
+}
+
+fn sort_cost_outcomes(mut out: List[CostOutcome]) {
     std.list.sort_stable(
         mut out,
         scoped fn(a: CostOutcome, b: CostOutcome) -> Order {
@@ -295,55 +335,6 @@ fn cost_outcomes(rows: List[CostRow]) -> List[CostOutcome] {
             )
         },
     )
-    take out
-}
-
-fn finish_costs(
-    take t: CostTable,
-    take misses: Misses,
-    remarks: u64,
-    take context: Option[RemarksDynamicContext],
-    memory_recorded: bool,
-    incomplete_allocations: u64,
-    take warnings: List[String],
-    take unclaimed: List[UnclaimedFunction],
-    limit: u64,
-    filter: String,
-) -> CostsResult {
-    let CostTable(rows: take merged, ..) = take t
-    let mut rows = take merged
-    if filter != "*" {
-        std.list.retain(
-            mut rows,
-            scoped fn(row: CostRow) -> bool {
-                if glob_match(filter, row.kind) {
-                    return true
-                }
-                for site in row.sites {
-                    if glob_match(filter, site.definition) {
-                        return true
-                    }
-                }
-                false
-            },
-        )
-    }
-    let outcomes = if remarks == 0 {
-        None
-    } else {
-        Some(cost_outcomes(rows))
-    }
-    sort_costs(mut rows)
-    CostsResult(
-        misses: take misses,
-        outcomes: take outcomes,
-        dynamic_context: take context,
-        memory_recorded: memory_recorded,
-        incomplete_allocations: incomplete_allocations,
-        warnings: take warnings,
-        unclaimed_by_function: prof_export.capped(take unclaimed, limit),
-        rows: prof_export.capped(take rows, limit),
-    )
 }
 
 type CostSpan {
@@ -352,44 +343,139 @@ type CostSpan {
     // The furthest end of this span and every one before it.
     reach: u64,
     row: u64,
+    order: u64,
     caller: bool,
     tier: u8,
 }
 
-fn add_spans(mut out: List[CostSpan], sites: List[CostSiteRow], row: u64, caller: bool, tier: u64) {
-    for site in sites {
-        if let Some(ranges) = site.emitted {
-            for (start, end) in ranges {
-                list.push(
-                    mut out,
-                    CostSpan(
-                        start: start,
-                        end: end,
-                        reach: 0,
-                        row: row,
-                        caller: caller,
-                        tier: int.narrow(tier),
-                    ),
-                )
-            }
+fn sort_unique_u64(mut values: List[u64]) {
+    if list.len(values) <= 1 {
+        return
+    }
+    std.list.sort_stable(
+        mut values,
+        scoped fn(a: u64, b: u64) -> Order {
+            order.compare(a, b)
+        },
+    )
+    let mut write = 1u64
+    for i in 1u64 .. list.len(values) {
+        if values[i] != values[write - 1] {
+            values[write] = values[i]
+            write += 1
+        }
+    }
+    list.truncate(mut values, write)
+}
+
+fn has_pc_in_range(pcs: List[u64], start: u64, end: u64) -> bool {
+    let mut lo = 0u64
+    let mut hi = list.len(pcs)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if pcs[mid] < start {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo < list.len(pcs) && pcs[lo] < end
+}
+
+fn add_active_emitted_spans(
+    mut out: List[CostSpan],
+    emitted: Option[List[(u64, u64)]],
+    active_pcs: List[u64],
+    row: u64,
+    order_id: u64,
+    caller: bool,
+    tier: u8,
+) {
+    if list.is_empty(active_pcs) {
+        return
+    }
+    let Some(ranges) = view emitted else {
+        return
+    }
+    for (start, end) in ranges {
+        if has_pc_in_range(active_pcs, start, end) {
+            list.push(
+                mut out,
+                CostSpan(
+                    start: start,
+                    end: end,
+                    reach: 0,
+                    row: row,
+                    order: order_id,
+                    caller: caller,
+                    tier: tier,
+                ),
+            )
         }
     }
 }
 
-fn cost_spans(rows: List[CostRow]) -> List[CostSpan] {
-    let mut out: List[CostSpan] = list.new()
-    for i in 0u64 .. list.len(rows) {
-        let r = view rows[i]
-        add_spans(
+fn add_all_emitted_spans(
+    mut out: List[CostSpan],
+    emitted: Option[List[(u64, u64)]],
+    row: u64,
+    order_id: u64,
+    caller: bool,
+    tier: u8,
+) {
+    let Some(ranges) = view emitted else {
+        return
+    }
+    for (start, end) in ranges {
+        list.push(
             mut out,
-            r.sites,
-            i,
-            answers_for_callees(r.kind, r.cost.mechanism),
-            shared_tier(r),
+            CostSpan(
+                start: start,
+                end: end,
+                reach: 0,
+                row: row,
+                order: order_id,
+                caller: caller,
+                tier: tier,
+            ),
         )
     }
-    index_spans(mut out)
-    take out
+}
+
+fn collect_stack_pcs(
+    p: hprof_format.Hprof,
+    bases: Map[u64, u64],
+    weights: Map[u64, (u64, u64)],
+    mut seen_cs: Map[u64, ()],
+    mut pcs: List[u64],
+) {
+    if map.is_empty(bases) {
+        return
+    }
+    for (first, _) in weights {
+        let mut next = Some(first)
+        for _ in 0u64 .. 4096 {
+            let Some(id) = next else {
+                break
+            }
+            if map.contains(seen_cs, id) {
+                break
+            }
+            map.insert(mut seen_cs, id, ())
+            let Some(site) = prof_export.callsite_row(p, id) else {
+                break
+            }
+            next = site.parent_id
+            let Some(frame) = prof_export.frame_row(p, site.frame_id) else {
+                continue
+            }
+            if let (Some(mapping), Some(rel)) = (frame.mapping_id, frame.rel_pc) {
+                if let Some(base) = map.get(bases, mapping) {
+                    list.push(mut pcs, int.wrapping_add(base, rel))
+                }
+            }
+        }
+    }
 }
 
 fn index_spans(mut out: List[CostSpan]) {
@@ -427,10 +513,18 @@ fn rows_at(spans: List[CostSpan], address: u64, mut found: List[u64]) {
 }
 
 type CostHits {
-    own: List[(u64, u64)],
-    with_callees: List[(u64, u64)],
-    exclusive: List[(u64, u64)],
+    own: Map[u64, (u64, u64)],
+    with_callees: Map[u64, (u64, u64)],
+    exclusive: Map[u64, (u64, u64)],
     unclaimed: Map[String, (u64, u64)],
+}
+
+fn empty_cost_hits() -> CostHits {
+    CostHits(own: map.new(), with_callees: map.new(), exclusive: map.new(), unclaimed: map.new())
+}
+
+fn hit_get(hits: Map[u64, (u64, u64)], row: u64) -> (u64, u64) {
+    option.unwrap_or(option.copied(map.get(hits, row)), (0u64, 0u64))
 }
 
 // Without its cost, a call that was not inlined or resolved would still run its callee.
@@ -458,13 +552,13 @@ fn part_of_other_work(kind: String, mechanism: String) -> bool {
         || (kind == "direct_cost" && (mechanism == "forwarding" || mechanism == "inline_mul_wide"))
 }
 
-fn shared_tier(r: CostRow) -> u64 {
-    let part = if part_of_other_work(r.kind, r.cost.mechanism) {
+fn shared_tier_of(kind: String, outcome: String, mechanism: String) -> u8 {
+    let part = if part_of_other_work(kind, mechanism) {
         4u64
     } else {
         0
     }
-    part + cost_tier(r.outcome)
+    int.narrow(part + cost_tier(outcome))
 }
 
 // The row that one frame's samples belong to: the narrowest span, then a cost that is all of
@@ -483,7 +577,7 @@ fn claimant(spans: List[CostSpan], found: List[u64], leaf: bool) -> Option[u64] 
             order.compare(spans[i].end - spans[i].start, spans[j].end - spans[j].start),
             std.order.then(
                 order.compare(spans[i].tier, spans[j].tier),
-                order.compare(spans[i].row, spans[j].row),
+                order.compare(spans[i].order, spans[j].order),
             ),
         )
         if o == Less {
@@ -496,9 +590,9 @@ fn claimant(spans: List[CostSpan], found: List[u64], leaf: bool) -> Option[u64] 
     }
 }
 
-fn add_hit(mut hits: List[(u64, u64)], row: u64, count: u64, weight: u64) {
-    let (n, w) = hits[row]
-    hits[row] = (n + count, w + weight)
+fn add_hit(mut hits: Map[u64, (u64, u64)], row: u64, count: u64, weight: u64) {
+    let (n, w) = hit_get(hits, row)
+    map.insert(mut hits, row, (n + count, w + weight))
 }
 
 fn cost_leaf(p: hprof_format.Hprof, id: u64) -> Option[String] {
@@ -527,17 +621,12 @@ fn join_stacks(
     p: hprof_format.Hprof,
     bases: Map[u64, u64],
     spans: List[CostSpan],
-    rows: List[CostRow],
+    rows: List[CompactCost],
     weights: Map[u64, (u64, u64)],
     complete_cpu: Map[u64, (u64, u64)],
 ) -> CostHits {
-    let mut hits = CostHits(
-        own: std.list.filled(list.len(rows), (0u64, 0u64)),
-        with_callees: std.list.filled(list.len(rows), (0u64, 0u64)),
-        exclusive: std.list.filled(list.len(rows), (0u64, 0u64)),
-        unclaimed: map.new(),
-    )
-    let mut seen: List[u64] = std.list.filled(list.len(rows), 0u64)
+    let mut hits = empty_cost_hits()
+    let mut seen: Map[u64, u64] = map.new()
     let mut walk = 0u64
     for (first, (count, weight)) in weights {
         walk += 1
@@ -573,10 +662,10 @@ fn join_stacks(
                     }
                     for i in found {
                         let row = spans[i].row
-                        if seen[row] == walk {
+                        if option.copied(map.get(seen, row)) == Some(walk) {
                             continue
                         }
-                        seen[row] = walk
+                        map.insert(mut seen, row, walk)
                         add_hit(mut hits.with_callees, row, count, weight)
                         if leaf {
                             add_hit(mut hits.own, row, count, weight)
@@ -588,7 +677,7 @@ fn join_stacks(
         if !intact || option.is_some(next) {
             continue
         }
-        if let Some(row) = owner && rows[row].outcome != "required" {
+        if let Some(row) = owner && !rows[row].required {
             continue
         }
         let (Some(id), Some((samples, period))) = (function, map.get(complete_cpu, first)) else {
@@ -623,126 +712,282 @@ fn cost_samples(hit: (u64, u64), total: u64) -> CostSamples {
     )
 }
 
-fn observe_costs(
-    memory_recorded: bool,
+fn materialize_hprof_costs(
     p: hprof_format.Hprof,
-    mut rows: List[CostRow],
+    mut cache: RemarkCache,
+    table: CostTable,
+    winners: List[u64],
+    has_bases: bool,
+    memory_recorded: bool,
+    sampled: CostHits,
+    allocated: CostHits,
     context: RemarksDynamicContext,
-    apart: StacksApart,
-) -> Result[List[UnclaimedFunction], String] {
-    let mut bases: Map[u64, u64] = map.new()
-    for base in p.code.bases {
-        map.insert(mut bases, base.mapping_id, base.address)
-    }
-    let spans = cost_spans(rows)
-    let mut cpu: Map[u64, (u64, u64)] = map.new()
-    let mut whole: Map[u64, (u64, u64)] = map.new()
-    for s in p.cpu_samples {
-        if s.event == context.primary_event {
-            add_weight(mut cpu, s.callsite_id, 1, s.period)?
-            if context.incomplete.samples != 0 && stack_end(apart, s) == Whole {
-                add_weight(mut whole, s.callsite_id, 1, s.period)?
-            }
-        }
-    }
-    let complete = if context.incomplete.samples == 0 {
-        view cpu
-    } else {
-        view whole
-    }
-    let sampled = join_stacks(p, bases, spans, rows, cpu, complete)
-    let mut unclaimed: List[UnclaimedFunction] = []
-    for (name, (samples, period)) in sampled.unclaimed {
+) -> Result[List[CostRow], String] {
+    let mut rows: List[CostRow] = list.with_capacity(list.len(winners))
+    let mut need_pos: Map[(u32, u32), ()] = map.new()
+    let mut need_index: Map[(u32, u32, u32, u32), u64] = map.new()
+    for w in 0u64 .. list.len(winners) {
+        let entry = view table.rows[winners[w]]
+        let r = view p.codegen_remarks[entry.remark]
+        let parsed = remark_details(mut cache, r.details)?
+        let image.RemarkDetails(
+            cost: take known,
+            reason: take reason,
+            fact: take fact,
+            inlined_at: take inlined_at,
+            emitted: take emitted,
+            ..,
+        ) = take parsed
+        let cost = option.unwrap(take known)
+        let definition = cost_def_of(p, r.function_id)
         list.push(
-            mut unclaimed,
-            UnclaimedFunction(function: clone(name), samples: samples, period: period),
+            mut rows,
+            CostRow(
+                file: clone(r.file),
+                line: r.line,
+                col: r.col,
+                kind: clone(r.kind),
+                outcome: clone(r.outcome),
+                reason: take reason,
+                fact: take fact,
+                cost: take cost,
+                sites: [
+                    CostSiteRow(
+                        definition: take definition,
+                        inlined_at: take inlined_at,
+                        emitted: take emitted,
+                    ),
+                ],
+                static_count: entry.static_count,
+                observed: None,
+            ),
         )
-    }
-    std.list.sort_stable(
-        mut unclaimed,
-        scoped fn(a: UnclaimedFunction, b: UnclaimedFunction) -> Order {
-            std.order.then(order.compare(b.period, a.period), order.compare(a.function, b.function))
-        },
-    )
-    // Without the main image's load address no sample can be placed in the build's code.
-    if list.is_empty(p.code.bases) {
-        return Ok(take unclaimed)
-    }
-    let mut heap: Map[u64, (u64, u64)] = map.new()
-    for a in p.mem_alloc_agg {
-        add_weight(mut heap, a.callsite_id, a.observed_count, a.observed_bytes)?
-    }
-    let allocated = join_stacks(p, bases, spans, rows, heap, map.new())
-    let mut counted: Map[u64, Option[u64]] = map.new()
-    for c in p.runtime_counters {
-        if c.entity_kind == "code_address" && c.counter == "executions" {
-            let value = if map.contains(counted, c.entity_id) {
-                None
-            } else {
-                Some(c.value)
+        if entry.site_count > 1 {
+            map.insert(mut need_pos, (r.line, r.col), ())
+            let mut turn = 0u32
+            while map.contains(need_index, (r.line, r.col, entry.sum, turn)) {
+                turn += 1
             }
-            map.insert(mut counted, c.entity_id, value)
+            map.insert(mut need_index, (r.line, r.col, entry.sum, turn), w)
         }
     }
-    for i in 0u64 .. list.len(rows) {
-        let mut unmapped = 0u64
-        let mut executions = Some(0u64)
-        // Several costs of one expression share its first instruction. A visit there runs the
-        // expression once, and each copy among them once.
-        let mut visits = Some(0u64)
-        let mut starts: List[u64] = []
-        for site in rows[i].sites {
-            let Some(ranges) = view site.emitted else {
-                unmapped += 1
-                executions = None
-                visits = None
+    if !map.is_empty(need_pos) {
+        for idx in 0u64 .. list.len(p.codegen_remarks) {
+            let r = view p.codegen_remarks[idx]
+            if !map.contains(need_pos, (r.line, r.col)) {
                 continue
             }
-            let (start, _) = ranges[0]
-            let Some(Some(n)) = map.get(counted, start) else {
-                executions = None
-                visits = None
+            let parsed = remark_details(mut cache, r.details)?
+            let image.RemarkDetails(
+                cost: take known,
+                reason: take reason,
+                fact: take fact,
+                inlined_at: take inlined_at,
+                emitted: take emitted,
+                ..,
+            ) = take parsed
+            let Some(take cost) = take known else {
                 continue
             }
-            visits = if let Some(sum) = visits {
-                int.checked_add(sum, n)
-            } else {
-                None
-            }
-            if list.contains(starts, start) {
-                continue
-            }
-            list.push(mut starts, start)
-            executions = if let Some(sum) = executions {
-                int.checked_add(sum, n)
-            } else {
-                None
+            let definition = cost_def_of(p, r.function_id)
+            let sum = cost_sum_fields(r.file, r.kind, reason, cost, r.line, definition)
+            let mut turn = 0u32
+            while let Some(w) = option.copied(map.get(need_index, (r.line, r.col, sum, turn))) {
+                let entry = view table.rows[winners[w]]
+                if same_cost_in_hprof(
+                    p,
+                    mut cache,
+                    entry.remark,
+                    r,
+                    definition,
+                    reason,
+                    fact,
+                    cost,
+                )? {
+                    if idx > entry.remark {
+                        list.push(
+                            mut rows[w].sites,
+                            CostSiteRow(
+                                definition: take definition,
+                                inlined_at: take inlined_at,
+                                emitted: take emitted,
+                            ),
+                        )
+                    }
+                    break
+                }
+                turn += 1
             }
         }
-        if unmapped == list.len(rows[i].sites) {
-            continue
-        }
-        let copied = if let (Some(n), Known(size)) = (visits, rows[i].cost.copied_bytes) {
-            int.checked_mul(n, size)
-        } else {
-            None
-        }
-        rows[i]
-            .observed = Some(CostObservation(
-            own: cost_samples(sampled.own[i], context.total_period),
-            with_callees: cost_samples(sampled.with_callees[i], context.total_period),
-            exclusive: cost_samples(sampled.exclusive[i], context.total_period),
-            allocations: if memory_recorded {
-                Some(allocated.with_callees[i])
-            } else {
-                None
-            },
-            executions: executions,
-            copied_bytes: copied,
-            unmapped_sites: unmapped,
-        ))
     }
-    Ok(take unclaimed)
+    if has_bases && !list.is_empty(rows) {
+        let mut counted: Map[u64, Option[u64]] = map.new()
+        for c in p.runtime_counters {
+            if c.entity_kind == "code_address" && c.counter == "executions" {
+                let value = if map.contains(counted, c.entity_id) {
+                    None
+                } else {
+                    Some(c.value)
+                }
+                map.insert(mut counted, c.entity_id, value)
+            }
+        }
+        for w in 0u64 .. list.len(winners) {
+            let orig = winners[w]
+            let mut unmapped = 0u64
+            let mut executions = Some(0u64)
+            let mut visits = Some(0u64)
+            let mut starts: List[u64] = []
+            for site in rows[w].sites {
+                let Some(ranges) = view site.emitted else {
+                    unmapped += 1
+                    executions = None
+                    visits = None
+                    continue
+                }
+                let (start, _) = ranges[0]
+                let Some(Some(n)) = map.get(counted, start) else {
+                    executions = None
+                    visits = None
+                    continue
+                }
+                visits = if let Some(sum) = visits {
+                    int.checked_add(sum, n)
+                } else {
+                    None
+                }
+                if list.contains(starts, start) {
+                    continue
+                }
+                list.push(mut starts, start)
+                executions = if let Some(sum) = executions {
+                    int.checked_add(sum, n)
+                } else {
+                    None
+                }
+            }
+            if unmapped == list.len(rows[w].sites) {
+                continue
+            }
+            let copied = if let (Some(n), Known(size)) = (visits, rows[w].cost.copied_bytes) {
+                int.checked_mul(n, size)
+            } else {
+                None
+            }
+            rows[w]
+                .observed = Some(CostObservation(
+                own: cost_samples(hit_get(sampled.own, orig), context.total_period),
+                with_callees: cost_samples(
+                    hit_get(sampled.with_callees, orig),
+                    context.total_period,
+                ),
+                exclusive: cost_samples(hit_get(sampled.exclusive, orig), context.total_period),
+                allocations: if memory_recorded {
+                    Some(hit_get(allocated.with_callees, orig))
+                } else {
+                    None
+                },
+                executions: executions,
+                copied_bytes: copied,
+                unmapped_sites: unmapped,
+            ))
+        }
+    }
+    Ok(take rows)
+}
+
+fn materialize_static_costs(
+    remarks: List[image.SourceRemark],
+    table: CostTable,
+    winners: List[u64],
+) -> Result[List[CostRow], String] {
+    let mut rows: List[CostRow] = list.with_capacity(list.len(winners))
+    let mut need_pos: Map[(u32, u32), ()] = map.new()
+    let mut need_index: Map[(u32, u32, u32, u32), u64] = map.new()
+    for w in 0u64 .. list.len(winners) {
+        let entry = view table.rows[winners[w]]
+        let r = view remarks[entry.remark]
+        let parsed = image.validate_direct_remark(r)?
+        let image.RemarkDetails(
+            cost: take known,
+            reason: take reason,
+            fact: take fact,
+            inlined_at: take inlined_at,
+            emitted: take emitted,
+            ..,
+        ) = take parsed
+        let cost = option.unwrap(take known)
+        list.push(
+            mut rows,
+            CostRow(
+                file: clone(r.file),
+                line: r.line,
+                col: r.col,
+                kind: clone(r.kind),
+                outcome: clone(r.outcome),
+                reason: take reason,
+                fact: take fact,
+                cost: take cost,
+                sites: [
+                    CostSiteRow(
+                        definition: clone(r.def_path),
+                        inlined_at: take inlined_at,
+                        emitted: take emitted,
+                    ),
+                ],
+                static_count: entry.static_count,
+                observed: None,
+            ),
+        )
+        if entry.site_count > 1 {
+            map.insert(mut need_pos, (r.line, r.col), ())
+            let mut turn = 0u32
+            while map.contains(need_index, (r.line, r.col, entry.sum, turn)) {
+                turn += 1
+            }
+            map.insert(mut need_index, (r.line, r.col, entry.sum, turn), w)
+        }
+    }
+    if !map.is_empty(need_pos) {
+        for idx in 0u64 .. list.len(remarks) {
+            let r = view remarks[idx]
+            if !map.contains(need_pos, (r.line, r.col)) {
+                continue
+            }
+            let parsed = image.validate_direct_remark(r)?
+            let image.RemarkDetails(
+                cost: take known,
+                reason: take reason,
+                fact: take fact,
+                inlined_at: take inlined_at,
+                emitted: take emitted,
+                ..,
+            ) = take parsed
+            let Some(take cost) = take known else {
+                continue
+            }
+            let sum = cost_sum_fields(r.file, r.kind, reason, cost, r.line, r.def_path)
+            let mut turn = 0u32
+            while let Some(w) = option.copied(map.get(need_index, (r.line, r.col, sum, turn))) {
+                let entry = view table.rows[winners[w]]
+                if same_cost_in_static(remarks, entry.remark, r, reason, fact, cost)? {
+                    if idx > entry.remark {
+                        list.push(
+                            mut rows[w].sites,
+                            CostSiteRow(
+                                definition: clone(r.def_path),
+                                inlined_at: take inlined_at,
+                                emitted: take emitted,
+                            ),
+                        )
+                    }
+                    break
+                }
+                turn += 1
+            }
+        }
+    }
+    Ok(take rows)
 }
 
 /// The source costs a capture carries, with what it observed at each one's instructions.
@@ -773,36 +1018,230 @@ fn costs_for(
     let misses = if include_misses {
         missed(p, mut ctx.remarks, context.primary_event, limit)?
     } else {
-        rank_decisions(DecisionTable(index: map.new(), rows: []), false, limit)
+        empty_misses(false, limit)
+    }
+    let memory_recorded = meta_get(ctx.joins.meta, "memory_enabled") == Some("1")
+    let has_bases = !list.is_empty(p.code.bases)
+    let mut bases: Map[u64, u64] = map.new()
+    for base in p.code.bases {
+        map.insert(mut bases, base.mapping_id, base.address)
+    }
+    let mut cpu: Map[u64, (u64, u64)] = map.new()
+    let mut whole: Map[u64, (u64, u64)] = map.new()
+    for s in p.cpu_samples {
+        if s.event == context.primary_event {
+            add_weight(mut cpu, s.callsite_id, 1, s.period)?
+            if context.incomplete.samples != 0 && stack_end(ctx.apart, s) == Whole {
+                add_weight(mut whole, s.callsite_id, 1, s.period)?
+            }
+        }
+    }
+    let mut heap: Map[u64, (u64, u64)] = map.new()
+    if has_bases {
+        for a in p.mem_alloc_agg {
+            add_weight(mut heap, a.callsite_id, a.observed_count, a.observed_bytes)?
+        }
+    }
+    let mut active_pcs: List[u64] = []
+    if has_bases {
+        let mut seen_cs: Map[u64, ()] = map.new()
+        collect_stack_pcs(p, bases, cpu, mut seen_cs, mut active_pcs)
+        if memory_recorded && map.len(heap) > 0 {
+            collect_stack_pcs(p, bases, heap, mut seen_cs, mut active_pcs)
+        }
+        sort_unique_u64(mut active_pcs)
     }
     let mut t = CostTable(index: map.new(), rows: list.new())
-    for r in p.codegen_remarks {
+    let mut spans: List[CostSpan] = list.new()
+    for idx in 0u64 .. list.len(p.codegen_remarks) {
+        let r = view p.codegen_remarks[idx]
         let parsed = remark_details(mut ctx.remarks, r.details)?
-        if option.is_none(parsed.cost) {
+        let Some(cost) = view parsed.cost else {
             continue
         }
         if parsed.scope != Some("static") {
             return Error("source cost scope must be 'static'")
         }
-        let definition = match prof_export.function_row(p, r.function_id) {
-            Some(f) => option.unwrap_or(clone(f.def_path), clone(f.name)),
-            None => "",
+        let definition = cost_def_of(p, r.function_id)
+        let sum = cost_sum_fields(r.file, r.kind, parsed.reason, cost, r.line, definition)
+        let matched = cost_matches_filter(filter, r.kind, definition)
+        let unmapped = if option.is_none(parsed.emitted) {
+            1u64
+        } else {
+            0u64
         }
-        add_cost(mut t, definition, r.file, r.line, r.col, r.kind, r.outcome, r.count, take parsed)
+        let mut turn = 0u32
+        let mut found: Option[u64] = None
+        while let Some(at) = option.copied(map.get(t.index, (r.line, r.col, sum, turn))) {
+            if same_cost_in_hprof(
+                p,
+                mut ctx.remarks,
+                t.rows[at].remark,
+                r,
+                definition,
+                parsed.reason,
+                parsed.fact,
+                cost,
+            )? {
+                found = Some(at)
+                break
+            }
+            turn += 1
+        }
+        let at = match found {
+            Some(at) => {
+                t.rows[at].static_count += r.count
+                t.rows[at].site_count += 1
+                t.rows[at].unmapped_sites += unmapped
+                if matched {
+                    t.rows[at].matched = true
+                }
+                at
+            },
+            None => {
+                let at = list.len(t.rows)
+                let caller = answers_for_callees(r.kind, cost.mechanism)
+                let tier = shared_tier_of(r.kind, r.outcome, cost.mechanism)
+                let rank_tier: u8 = int.narrow(cost_tier(r.outcome))
+                let excess = int.saturating_sub(
+                    known_or_zero(cost.copied_bytes),
+                    known_or_zero(cost.needed_bytes),
+                )
+                map.insert(mut t.index, (r.line, r.col, sum, turn), at)
+                list.push(
+                    mut t.rows,
+                    CompactCost(
+                        remark: idx,
+                        static_count: r.count,
+                        copied_excess: excess,
+                        site_count: 1,
+                        unmapped_sites: unmapped,
+                        obs_period: 0,
+                        sum: sum,
+                        matched: matched,
+                        required: r.outcome == "required",
+                        direct_result: r.kind == "direct_result",
+                        has_observed: false,
+                        caller: caller,
+                        tier: tier,
+                        rank_tier: rank_tier,
+                    ),
+                )
+                at
+            },
+        }
+        add_active_emitted_spans(
+            mut spans,
+            parsed.emitted,
+            active_pcs,
+            at,
+            t.rows[at].remark,
+            t.rows[at].caller,
+            t.rows[at].tier,
+        )
     }
-    let memory_recorded = meta_get(ctx.joins.meta, "memory_enabled") == Some("1")
-    let unclaimed = observe_costs(memory_recorded, p, mut t.rows, context, ctx.apart)?
-    Ok(finish_costs(
-        take t,
-        take misses,
-        list.len(p.codegen_remarks),
-        Some(take context),
+    t.index = map.new()
+    index_spans(mut spans)
+    let complete = if context.incomplete.samples == 0 {
+        view cpu
+    } else {
+        view whole
+    }
+    let sampled = join_stacks(p, bases, spans, t.rows, cpu, complete)
+    let mut unclaimed: List[UnclaimedFunction] = []
+    for (name, (samples, period)) in sampled.unclaimed {
+        list.push(
+            mut unclaimed,
+            UnclaimedFunction(function: clone(name), samples: samples, period: period),
+        )
+    }
+    std.list.sort_stable(
+        mut unclaimed,
+        scoped fn(a: UnclaimedFunction, b: UnclaimedFunction) -> Order {
+            std.order.then(order.compare(b.period, a.period), order.compare(a.function, b.function))
+        },
+    )
+    let allocated = if has_bases && memory_recorded && map.len(heap) > 0 {
+        join_stacks(p, bases, spans, t.rows, heap, map.new())
+    } else {
+        empty_cost_hits()
+    }
+    if has_bases {
+        for i in 0u64 .. list.len(t.rows) {
+            if t.rows[i].unmapped_sites < t.rows[i].site_count {
+                t.rows[i].has_observed = true
+                let hit = if t.rows[i].direct_result {
+                    hit_get(sampled.own, i)
+                } else {
+                    hit_get(sampled.with_callees, i)
+                }
+                t.rows[i].obs_period = hit.1
+            }
+        }
+    }
+    let mut matched_ids: List[u64] = list.new()
+    let mut outcome_rows: List[CostOutcome] = list.new()
+    for i in 0u64 .. list.len(t.rows) {
+        if !t.rows[i].matched {
+            continue
+        }
+        list.push(mut matched_ids, i)
+        let r = view p.codegen_remarks[t.rows[i].remark]
+        push_cost_outcome(mut outcome_rows, r.kind, r.outcome, t.rows[i].static_count)
+    }
+    let outcomes = if list.is_empty(p.codegen_remarks) {
+        None
+    } else {
+        sort_cost_outcomes(mut outcome_rows)
+        Some(take outcome_rows)
+    }
+    std.list.sort_stable(
+        mut matched_ids,
+        scoped fn(ia: u64, ib: u64) -> Order {
+            let a = view t.rows[ia]
+            let b = view t.rows[ib]
+            let ra = view p.codegen_remarks[a.remark]
+            let rb = view p.codegen_remarks[b.remark]
+            compare_compact_costs(
+                a,
+                b,
+                ra.file,
+                rb.file,
+                ra.line,
+                rb.line,
+                ra.col,
+                rb.col,
+                ra.kind,
+                rb.kind,
+                ra.details,
+                rb.details,
+            )
+        },
+    )
+    let total_rows = list.len(matched_ids)
+    if limit < total_rows {
+        list.truncate(mut matched_ids, limit)
+    }
+    let rows = materialize_hprof_costs(
+        p,
+        mut ctx.remarks,
+        t,
+        matched_ids,
+        has_bases,
         memory_recorded,
-        memory_incomplete(p, ctx)?,
-        clone(ctx.quality.warnings),
-        take unclaimed,
-        limit,
-        filter,
+        sampled,
+        allocated,
+        context,
+    )?
+    Ok(CostsResult(
+        misses: take misses,
+        outcomes: take outcomes,
+        dynamic_context: Some(take context),
+        memory_recorded: memory_recorded,
+        incomplete_allocations: memory_incomplete(p, ctx)?,
+        warnings: clone(ctx.quality.warnings),
+        unclaimed_by_function: prof_export.capped(take unclaimed, limit),
+        rows: prof_export.Table(rows: take rows, limit: limit, total: total_rows),
     ))
 }
 
@@ -824,11 +1263,122 @@ pub fn filtered_static_costs(
     }
     let misses = static_misses(remarks, limit)?
     let mut t = CostTable(index: map.new(), rows: list.new())
-    for r in remarks {
+    for idx in 0u64 .. list.len(remarks) {
+        let r = view remarks[idx]
         let parsed = image.validate_direct_remark(r)?
-        add_cost(mut t, r.def_path, r.file, r.line, r.col, r.kind, r.outcome, r.count, take parsed)
+        let Some(cost) = view parsed.cost else {
+            continue
+        }
+        let sum = cost_sum_fields(r.file, r.kind, parsed.reason, cost, r.line, r.def_path)
+        let matched = cost_matches_filter(filter, r.kind, r.def_path)
+        let mut turn = 0u32
+        let mut found: Option[u64] = None
+        while let Some(at) = option.copied(map.get(t.index, (r.line, r.col, sum, turn))) {
+            if same_cost_in_static(
+                remarks,
+                t.rows[at].remark,
+                r,
+                parsed.reason,
+                parsed.fact,
+                cost,
+            )? {
+                found = Some(at)
+                break
+            }
+            turn += 1
+        }
+        match found {
+            Some(at) => {
+                t.rows[at].static_count += r.count
+                t.rows[at].site_count += 1
+                if matched {
+                    t.rows[at].matched = true
+                }
+            },
+            None => {
+                let at = list.len(t.rows)
+                let excess = int.saturating_sub(
+                    known_or_zero(cost.copied_bytes),
+                    known_or_zero(cost.needed_bytes),
+                )
+                map.insert(mut t.index, (r.line, r.col, sum, turn), at)
+                list.push(
+                    mut t.rows,
+                    CompactCost(
+                        remark: idx,
+                        static_count: r.count,
+                        copied_excess: excess,
+                        site_count: 1,
+                        unmapped_sites: 0,
+                        obs_period: 0,
+                        sum: sum,
+                        matched: matched,
+                        required: r.outcome == "required",
+                        direct_result: r.kind == "direct_result",
+                        has_observed: false,
+                        caller: false,
+                        tier: 0,
+                        rank_tier: int.narrow(cost_tier(r.outcome)),
+                    ),
+                )
+            },
+        }
     }
-    Ok(finish_costs(take t, take misses, list.len(remarks), None, false, 0, [], [], limit, filter))
+    t.index = map.new()
+    let mut matched_ids: List[u64] = list.new()
+    let mut outcome_rows: List[CostOutcome] = list.new()
+    for i in 0u64 .. list.len(t.rows) {
+        if !t.rows[i].matched {
+            continue
+        }
+        list.push(mut matched_ids, i)
+        let r = view remarks[t.rows[i].remark]
+        push_cost_outcome(mut outcome_rows, r.kind, r.outcome, t.rows[i].static_count)
+    }
+    let outcomes = if list.is_empty(remarks) {
+        None
+    } else {
+        sort_cost_outcomes(mut outcome_rows)
+        Some(take outcome_rows)
+    }
+    std.list.sort_stable(
+        mut matched_ids,
+        scoped fn(ia: u64, ib: u64) -> Order {
+            let a = view t.rows[ia]
+            let b = view t.rows[ib]
+            let ra = view remarks[a.remark]
+            let rb = view remarks[b.remark]
+            compare_compact_costs(
+                a,
+                b,
+                ra.file,
+                rb.file,
+                ra.line,
+                rb.line,
+                ra.col,
+                rb.col,
+                ra.kind,
+                rb.kind,
+                ra.details,
+                rb.details,
+            )
+        },
+    )
+    let total_rows = list.len(matched_ids)
+    if limit < total_rows {
+        list.truncate(mut matched_ids, limit)
+    }
+    let rows = materialize_static_costs(remarks, t, matched_ids)?
+    Ok(CostsResult(
+        misses: take misses,
+        outcomes: take outcomes,
+        dynamic_context: None,
+        memory_recorded: false,
+        incomplete_allocations: 0,
+        warnings: [],
+        unclaimed_by_function: prof_export.capped([], limit),
+        rows: prof_export.Table(rows: take rows, limit: limit, total: total_rows),
+    ))
 }
 
 fn write_amount(mut doc: std.json.Builder, key: String, a: image.Amount) {
@@ -1354,10 +1904,6 @@ pub fn costs_text(r: CostsResult) -> String {
     take out
 }
 
-type DecisionKey: key =
-    Identified(String, String, String, String, u32, u32)
-    | AtSource(String, String, Option[String], Option[String], String, u32, u32)
-
 pub type Decision {
     def_path: String,
     instance: String,
@@ -1374,9 +1920,22 @@ pub type Decision {
     period: u64,
 }
 
+type DecisionEntry {
+    remark: u64,
+    sites: u64,
+    count: u64,
+    samples: u64,
+    period: u64,
+    sum: u32,
+    missed: bool,
+    caller: bool,
+    selected: bool,
+}
+
 type DecisionTable {
-    index: Map[DecisionKey, u64],
-    rows: List[Decision],
+    index: Map[(u32, u32, u32, u32), u64],
+    rows: List[DecisionEntry],
+    reasons: List[u64],
 }
 
 pub type Misses {
@@ -1385,123 +1944,214 @@ pub type Misses {
     rows: prof_export.Table[Decision],
 }
 
-fn decision_key(r: Decision, comparing: bool) -> DecisionKey {
-    let owner = if comparing {
-        clone(r.def_path)
-    } else {
-        clone(r.instance)
-    }
-    if let Some(id) = r.details.decision_id {
-        return Identified(take owner, clone(r.kind), clone(id), clone(r.file), r.line, r.col)
-    }
-    AtSource(
-        take owner,
-        clone(r.kind),
-        clone(r.details.pass),
-        clone(r.details.reason),
-        clone(r.file),
-        r.line,
-        r.col,
-    )
-}
+const blocker_row: u64 = 0xffffffffffffffffu64
 
-fn add_decision(mut t: DecisionTable, take r: Decision, comparing: bool) {
-    let key = decision_key(r, comparing)
-    let site = CostSiteRow(
-        definition: clone(r.def_path),
-        inlined_at: clone(r.details.inlined_at),
-        emitted: clone(r.details.emitted),
-    )
-    if let Some(i) = option.copied(map.get(t.index, key)) {
-        if t.rows[i].outcome == r.outcome {
-            list.push(mut t.rows[i].sites, take site)
-        }
-        return
-    }
-    let i = list.len(t.rows)
-    map.insert(mut t.index, take key, i)
-    list.push(mut t.rows, take r)
-    list.push(mut t.rows[i].sites, take site)
-}
-
-fn rank_decisions(take table: DecisionTable, available: bool, limit: u64) -> Misses {
-    let DecisionTable(rows: take found, ..) = take table
-    let mut rows = take found
-    let mut duplicates = 0u64
-    for row in rows {
-        duplicates += list.len(row.sites) - 1
-    }
-    std.list.sort_stable(
-        mut rows,
-        scoped fn(a: Decision, b: Decision) -> Order {
-            std.order.then(order.compare(b.period, a.period), order.compare(b.count, a.count))
-        },
-    )
+fn empty_misses(available: bool, limit: u64) -> Misses {
     Misses(
         available: available,
-        deduped_sites: duplicates,
-        rows: prof_export.capped(take rows, limit),
+        deduped_sites: 0,
+        rows: prof_export.Table(rows: [], limit: limit, total: 0),
     )
 }
 
-fn static_misses(remarks: List[image.SourceRemark], limit: u64) -> Result[Misses, String] {
-    let mut t = DecisionTable(index: map.new(), rows: [])
-    for r in remarks {
-        if r.outcome == "missed" {
-            add_decision(
-                mut t,
-                Decision(
-                    def_path: clone(r.def_path),
-                    instance: clone(r.instance),
-                    owner: 0,
-                    file: clone(r.file),
-                    line: r.line,
-                    col: r.col,
-                    kind: clone(r.kind),
-                    outcome: clone(r.outcome),
-                    count: r.count,
-                    details: image.validate_direct_remark(r)?,
-                    sites: [],
-                    samples: 0,
-                    period: 0,
-                ),
-                false,
-            )
-        }
-    }
-    Ok(rank_decisions(take t, !list.is_empty(remarks), limit))
+fn empty_decision_table() -> DecisionTable {
+    DecisionTable(index: map.new(), rows: [], reasons: [0u64, 0, 0, 0, 0])
 }
 
-fn decisions(
-    mut cache: RemarkCache,
-    p: hprof_format.Hprof,
-    event: String,
-    comparing: bool,
-    base: Map[DecisionKey, u64],
-) -> Result[DecisionTable, String] {
-    let mut t = DecisionTable(index: map.new(), rows: [])
-    if !cache.available {
-        return Ok(take t)
+fn reason_slot(reason_kind: Option[String]) -> u64 {
+    match reason_kind {
+        Some("safety_limit") => 0,
+        Some("profitability") => 1,
+        Some("unsupported") => 2,
+        Some("unavailable_data") => 3,
+        None | Some(_) => 4,
     }
-    for outcome in ["missed", "applied"] {
-        if outcome == "applied" && map.is_empty(base) {
-            break
+}
+
+fn add_decision_owner(mut sum: u32, f: hprof_format.FunctionRow, comparing: bool) {
+    if comparing {
+        match f.def_path {
+            Some(dp) => add_field_text(mut sum, dp),
+            None => add_field_text(mut sum, f.name),
         }
-        for r in p.codegen_remarks {
-            if r.outcome != outcome {
-                continue
-            }
-            let Some(f) = prof_export.function_row(p, r.function_id) else {
-                return Error("missing compiler decision function")
-            }
-            let details = remark_details(mut cache, r.details)?
-            if let Some(scope) = details.scope {
-                if scope != "static" {
-                    return Error("remark scope must be 'static'")
-                }
-            }
-            let row = Decision(
-                def_path: option.unwrap_or(clone(f.def_path), clone(f.name)),
+    } else {
+        add_field_text(mut sum, f.instance_label)
+    }
+}
+
+fn same_decision_owner(
+    a: hprof_format.FunctionRow,
+    b: hprof_format.FunctionRow,
+    comparing: bool,
+) -> bool {
+    if !comparing {
+        return a.instance_label == b.instance_label
+    }
+    match (a.def_path, b.def_path) {
+        (Some(x), Some(y)) => x == y,
+        (Some(x), None) => x == b.name,
+        (None, Some(y)) => a.name == y,
+        (None, None) => a.name == b.name,
+    }
+}
+
+fn decision_sum_parts(start: u32, kind: String, file: String, details: image.RemarkDetails) -> u32 {
+    let mut sum = start
+    add_field_text(mut sum, kind)
+    add_field_text(mut sum, file)
+    if let Some(id) = details.decision_id {
+        sum = std.crc32.update(sum, b"\x01", 0, 1)
+        add_field_text(mut sum, id)
+    } else {
+        sum = std.crc32.update(sum, b"\x00", 0, 1)
+        add_opt_text(mut sum, details.pass)
+        add_opt_text(mut sum, details.reason)
+    }
+    sum
+}
+
+fn decision_sum_hprof(
+    f: hprof_format.FunctionRow,
+    kind: String,
+    file: String,
+    details: image.RemarkDetails,
+    comparing: bool,
+) -> u32 {
+    let mut sum = 0u32
+    add_decision_owner(mut sum, f, comparing)
+    decision_sum_parts(sum, kind, file, details)
+}
+
+fn decision_sum_static(r: image.SourceRemark, details: image.RemarkDetails) -> u32 {
+    let mut sum = 0u32
+    add_field_text(mut sum, r.instance)
+    decision_sum_parts(sum, r.kind, r.file, details)
+}
+
+fn same_decision_key_details(a: image.RemarkDetails, b: image.RemarkDetails) -> bool {
+    if option.is_some(b.decision_id) {
+        a.decision_id == b.decision_id
+    } else {
+        option.is_none(a.decision_id) && a.pass == b.pass && a.reason == b.reason
+    }
+}
+
+fn same_decision_hprof(
+    pa: hprof_format.Hprof,
+    mut cache_a: RemarkCache,
+    existing_remark: u64,
+    rb: hprof_format.CodegenRemarkRow,
+    fb: hprof_format.FunctionRow,
+    db: image.RemarkDetails,
+    comparing: bool,
+    same_profile: bool,
+) -> Result[bool, String] {
+    let ra = view pa.codegen_remarks[existing_remark]
+    if ra.line != rb.line || ra.col != rb.col || ra.kind != rb.kind || ra.file != rb.file {
+        return Ok(false)
+    }
+    if !(same_profile && ra.function_id == rb.function_id) {
+        let Some(fa) = prof_export.function_row(pa, ra.function_id) else {
+            return Error("missing compiler decision function")
+        }
+        if !same_decision_owner(fa, fb, comparing) {
+            return Ok(false)
+        }
+    }
+    if ra.details == rb.details {
+        return Ok(true)
+    }
+    let da = remark_details(mut cache_a, ra.details)?
+    Ok(same_decision_key_details(da, db))
+}
+
+fn same_decision_static(
+    remarks: List[image.SourceRemark],
+    existing_remark: u64,
+    rb: image.SourceRemark,
+    db: image.RemarkDetails,
+) -> Result[bool, String] {
+    let ra = view remarks[existing_remark]
+    if ra.line != rb.line
+        || ra.col != rb.col
+        || ra.kind != rb.kind
+        || ra.file != rb.file
+        || ra.instance != rb.instance {
+        return Ok(false)
+    }
+    if ra.details == rb.details {
+        return Ok(true)
+    }
+    let da = image.validate_direct_remark(ra)?
+    Ok(same_decision_key_details(da, db))
+}
+
+fn decision_caller(kind: String, details: image.RemarkDetails) -> bool {
+    match details.cost {
+        Some(c) => answers_for_callees(kind, c.mechanism),
+        None => answers_for_callees(kind, ""),
+    }
+}
+
+fn lookup_decision(
+    pa: hprof_format.Hprof,
+    mut cache_a: RemarkCache,
+    table_a: DecisionTable,
+    rb: hprof_format.CodegenRemarkRow,
+    fb: hprof_format.FunctionRow,
+    db: image.RemarkDetails,
+    sum: u32,
+    comparing: bool,
+    same_profile: bool,
+) -> Result[Option[u64], String] {
+    let mut turn = 0u32
+    while let Some(i) = option.copied(map.get(table_a.index, (rb.line, rb.col, sum, turn))) {
+        if same_decision_hprof(
+            pa,
+            mut cache_a,
+            table_a.rows[i].remark,
+            rb,
+            fb,
+            db,
+            comparing,
+            same_profile,
+        )? {
+            return Ok(Some(i))
+        }
+        turn += 1
+    }
+    Ok(None)
+}
+
+fn materialize_hprof_decisions(
+    p: hprof_format.Hprof,
+    mut cache: RemarkCache,
+    entries: List[DecisionEntry],
+    winners: List[u64],
+    comparing: bool,
+) -> Result[List[Decision], String] {
+    let mut rows: List[Decision] = list.with_capacity(list.len(winners))
+    let mut need_pos: Map[(u32, u32), ()] = map.new()
+    let mut need_index: Map[(u32, u32, u32, u32), u64] = map.new()
+    let mut need_missed = false
+    let mut need_applied = false
+    for w in 0u64 .. list.len(winners) {
+        let entry = view entries[winners[w]]
+        let r = view p.codegen_remarks[entry.remark]
+        let Some(f) = prof_export.function_row(p, r.function_id) else {
+            return Error("missing compiler decision function")
+        }
+        let details = remark_details(mut cache, r.details)?
+        let def_path = option.unwrap_or(clone(f.def_path), clone(f.name))
+        let site = CostSiteRow(
+            definition: clone(def_path),
+            inlined_at: clone(details.inlined_at),
+            emitted: clone(details.emitted),
+        )
+        list.push(
+            mut rows,
+            Decision(
+                def_path: take def_path,
                 instance: clone(f.instance_label),
                 owner: r.function_id,
                 file: clone(r.file),
@@ -1509,30 +2159,252 @@ fn decisions(
                 col: r.col,
                 kind: clone(r.kind),
                 outcome: clone(r.outcome),
-                count: r.count,
+                count: entry.count,
                 details: take details,
-                sites: [],
-                samples: 0,
-                period: 0,
-            )
-            if outcome == "missed" || map.contains(base, decision_key(row, comparing)) {
-                add_decision(mut t, take row, comparing)
+                sites: [take site],
+                samples: entry.samples,
+                period: entry.period,
+            ),
+        )
+        if entry.sites > 1 {
+            if entry.missed {
+                need_missed = true
+            } else {
+                need_applied = true
+            }
+            map.insert(mut need_pos, (r.line, r.col), ())
+            let mut turn = 0u32
+            while map.contains(need_index, (r.line, r.col, entry.sum, turn)) {
+                turn += 1
+            }
+            map.insert(mut need_index, (r.line, r.col, entry.sum, turn), w)
+        }
+    }
+    if !map.is_empty(need_pos) {
+        for idx in 0u64 .. list.len(p.codegen_remarks) {
+            let r = view p.codegen_remarks[idx]
+            let is_missed = r.outcome == "missed"
+            if is_missed {
+                if !need_missed {
+                    continue
+                }
+            } else if r.outcome == "applied" {
+                if !need_applied {
+                    continue
+                }
+            } else {
+                continue
+            }
+            if !map.contains(need_pos, (r.line, r.col)) {
+                continue
+            }
+            let Some(f) = prof_export.function_row(p, r.function_id) else {
+                return Error("missing compiler decision function")
+            }
+            let details = remark_details(mut cache, r.details)?
+            let sum = decision_sum_hprof(f, r.kind, r.file, details, comparing)
+            let mut turn = 0u32
+            while let Some(w) = option.copied(map.get(need_index, (r.line, r.col, sum, turn))) {
+                let entry = view entries[winners[w]]
+                if entry.missed == is_missed
+                    && same_decision_hprof(
+                        p,
+                        mut cache,
+                        entry.remark,
+                        r,
+                        f,
+                        details,
+                        comparing,
+                        true,
+                    )? {
+                    if idx > entry.remark {
+                        let def_path = option.unwrap_or(clone(f.def_path), clone(f.name))
+                        list.push(
+                            mut rows[w].sites,
+                            CostSiteRow(
+                                definition: take def_path,
+                                inlined_at: clone(details.inlined_at),
+                                emitted: clone(details.emitted),
+                            ),
+                        )
+                    }
+                    break
+                }
+                turn += 1
             }
         }
     }
-    if !list.is_empty(t.rows) && cache.cpu_enabled {
-        measure_decisions(p, event, mut t.rows)?
-    }
-    Ok(take t)
+    Ok(take rows)
 }
 
-fn missed(
+fn rank_hprof_decisions(
     p: hprof_format.Hprof,
     mut cache: RemarkCache,
-    event: String,
+    table: DecisionTable,
+    only_selected: bool,
+    available: bool,
     limit: u64,
 ) -> Result[Misses, String] {
-    Ok(rank_decisions(decisions(mut cache, p, event, false, map.new())?, cache.available, limit))
+    let mut ids: List[u64] = list.new()
+    let mut duplicates = 0u64
+    for i in 0u64 .. list.len(table.rows) {
+        if only_selected && !table.rows[i].selected {
+            continue
+        }
+        duplicates += table.rows[i].sites - 1
+        list.push(mut ids, i)
+    }
+    std.list.sort_stable(
+        mut ids,
+        scoped fn(ia: u64, ib: u64) -> Order {
+            let a = view table.rows[ia]
+            let b = view table.rows[ib]
+            std.order.then(order.compare(b.period, a.period), order.compare(b.count, a.count))
+        },
+    )
+    let total = list.len(ids)
+    if limit < total {
+        list.truncate(mut ids, limit)
+    }
+    let rows = materialize_hprof_decisions(p, mut cache, table.rows, ids, false)?
+    Ok(Misses(
+        available: available,
+        deduped_sites: duplicates,
+        rows: prof_export.Table(rows: take rows, limit: limit, total: total),
+    ))
+}
+
+fn static_misses(remarks: List[image.SourceRemark], limit: u64) -> Result[Misses, String] {
+    let mut t = empty_decision_table()
+    for idx in 0u64 .. list.len(remarks) {
+        let r = view remarks[idx]
+        if r.outcome != "missed" {
+            continue
+        }
+        let details = image.validate_direct_remark(r)?
+        let sum = decision_sum_static(r, details)
+        let mut turn = 0u32
+        let mut found: Option[u64] = None
+        while let Some(i) = option.copied(map.get(t.index, (r.line, r.col, sum, turn))) {
+            if same_decision_static(remarks, t.rows[i].remark, r, details)? {
+                found = Some(i)
+                break
+            }
+            turn += 1
+        }
+        match found {
+            Some(i) => {
+                t.rows[i].sites += 1
+            },
+            None => {
+                let i = list.len(t.rows)
+                map.insert(mut t.index, (r.line, r.col, sum, turn), i)
+                list.push(
+                    mut t.rows,
+                    DecisionEntry(
+                        remark: idx,
+                        sites: 1,
+                        count: r.count,
+                        samples: 0,
+                        period: 0,
+                        sum: sum,
+                        missed: true,
+                        caller: false,
+                        selected: true,
+                    ),
+                )
+            },
+        }
+    }
+    t.index = map.new()
+    let mut duplicates = 0u64
+    let mut ids: List[u64] = list.with_capacity(list.len(t.rows))
+    for i in 0u64 .. list.len(t.rows) {
+        duplicates += t.rows[i].sites - 1
+        list.push(mut ids, i)
+    }
+    std.list.sort_stable(
+        mut ids,
+        scoped fn(ia: u64, ib: u64) -> Order {
+            order.compare(t.rows[ib].count, t.rows[ia].count)
+        },
+    )
+    let total = list.len(ids)
+    if limit < total {
+        list.truncate(mut ids, limit)
+    }
+    let mut rows: List[Decision] = list.with_capacity(list.len(ids))
+    let mut need_pos: Map[(u32, u32), ()] = map.new()
+    let mut need_index: Map[(u32, u32, u32, u32), u64] = map.new()
+    for w in 0u64 .. list.len(ids) {
+        let entry = view t.rows[ids[w]]
+        let r = view remarks[entry.remark]
+        let details = image.validate_direct_remark(r)?
+        let site = CostSiteRow(
+            definition: clone(r.def_path),
+            inlined_at: clone(details.inlined_at),
+            emitted: clone(details.emitted),
+        )
+        list.push(
+            mut rows,
+            Decision(
+                def_path: clone(r.def_path),
+                instance: clone(r.instance),
+                owner: 0,
+                file: clone(r.file),
+                line: r.line,
+                col: r.col,
+                kind: clone(r.kind),
+                outcome: clone(r.outcome),
+                count: r.count,
+                details: take details,
+                sites: [take site],
+                samples: 0,
+                period: 0,
+            ),
+        )
+        if entry.sites > 1 {
+            map.insert(mut need_pos, (r.line, r.col), ())
+            let mut turn = 0u32
+            while map.contains(need_index, (r.line, r.col, entry.sum, turn)) {
+                turn += 1
+            }
+            map.insert(mut need_index, (r.line, r.col, entry.sum, turn), w)
+        }
+    }
+    if !map.is_empty(need_pos) {
+        for idx in 0u64 .. list.len(remarks) {
+            let r = view remarks[idx]
+            if r.outcome != "missed" || !map.contains(need_pos, (r.line, r.col)) {
+                continue
+            }
+            let details = image.validate_direct_remark(r)?
+            let sum = decision_sum_static(r, details)
+            let mut turn = 0u32
+            while let Some(w) = option.copied(map.get(need_index, (r.line, r.col, sum, turn))) {
+                let entry = view t.rows[ids[w]]
+                if same_decision_static(remarks, entry.remark, r, details)? {
+                    if idx > entry.remark {
+                        list.push(
+                            mut rows[w].sites,
+                            CostSiteRow(
+                                definition: clone(r.def_path),
+                                inlined_at: clone(details.inlined_at),
+                                emitted: clone(details.emitted),
+                            ),
+                        )
+                    }
+                    break
+                }
+                turn += 1
+            }
+        }
+    }
+    Ok(Misses(
+        available: !list.is_empty(remarks),
+        deduped_sites: duplicates,
+        rows: prof_export.Table(rows: take rows, limit: limit, total: total),
+    ))
 }
 
 type DecisionLine: key {
@@ -1561,14 +2433,30 @@ fn decision_at_line(
     }
 }
 
-fn credit_decision(
-    mut rows: List[Decision],
+fn register_decision_line(
+    mut lines: Map[DecisionLine, LineDecisions],
+    owner: u64,
+    file: String,
+    line: u32,
+    row: u64,
+    caller: bool,
+) {
+    let key = DecisionLine(owner: owner, file: clone(file), line: line)
+    let mut found = map.get_or(lines, key, LineDecisions(leaf: row, caller: None))
+    if option.is_none(found.caller) && caller {
+        found.caller = Some(row)
+    }
+    map.insert(mut lines, take key, found)
+}
+
+fn credit_entry(
+    mut rows: List[DecisionEntry],
     at: Option[u64],
     count: u64,
     period: u64,
 ) -> Result[(), String] {
     if let Some(i) = at {
-        if count > 0 && period > 0 {
+        if i != blocker_row && count > 0 && period > 0 {
             rows[i].samples = profile_sum(rows[i].samples, count)?
             rows[i].period = profile_sum(rows[i].period, period)?
         }
@@ -1576,45 +2464,82 @@ fn credit_decision(
     Ok(())
 }
 
-fn measure_decisions(
+fn prepare_decision_measure(
     p: hprof_format.Hprof,
     event: String,
-    mut rows: List[Decision],
-) -> Result[(), String] {
-    let mut spans: List[CostSpan] = []
-    let mut lines: Map[DecisionLine, LineDecisions] = map.new()
+) -> Result[(Map[u64, u64], Map[u64, (u64, u64)], List[u64], Map[(u64, u32), ()]), String] {
     let mut bases: Map[u64, u64] = map.new()
     for base in p.code.bases {
         map.insert(mut bases, base.mapping_id, base.address)
     }
-    for i in 0u64 .. list.len(rows) {
-        let r = view rows[i]
-        let caller = match r.details.cost {
-            Some(c) => answers_for_callees(r.kind, c.mechanism),
-            None => answers_for_callees(r.kind, ""),
-        }
-        add_spans(mut spans, r.sites, i, caller, 0)
-        if r.line > 0 {
-            let key = DecisionLine(owner: r.owner, file: clone(r.file), line: r.line)
-            let mut found = map.get_or(lines, key, LineDecisions(leaf: i, caller: None))
-            if option.is_none(found.caller) && caller {
-                found.caller = Some(i)
-            }
-            map.insert(mut lines, take key, found)
-        }
-    }
-    index_spans(mut spans)
     let mut weights: Map[u64, (u64, u64)] = map.new()
     for s in p.cpu_samples {
         if s.event == event {
             add_weight(mut weights, s.callsite_id, 1, s.period)?
         }
     }
+    let mut active_pcs: List[u64] = []
+    let mut need_lines: Map[(u64, u32), ()] = map.new()
+    if map.len(weights) == 0 {
+        for s in p.line_cpu_summary {
+            if s.event == event && s.line > 0 {
+                map.insert(mut need_lines, (s.function_id, s.line), ())
+            }
+        }
+    } else {
+        let mut seen_cs: Map[u64, ()] = map.new()
+        for (first, _) in weights {
+            let mut next = Some(first)
+            for _ in 0u64 .. 4096 {
+                let Some(id) = next else {
+                    break
+                }
+                if map.contains(seen_cs, id) {
+                    break
+                }
+                map.insert(mut seen_cs, id, ())
+                let Some(site) = prof_export.callsite_row(p, id) else {
+                    break
+                }
+                next = site.parent_id
+                let Some(f) = prof_export.frame_row(p, site.frame_id) else {
+                    continue
+                }
+                if let (Some(mapping), Some(rel)) = (f.mapping_id, f.rel_pc) {
+                    if let Some(base) = map.get(bases, mapping) {
+                        list.push(mut active_pcs, int.wrapping_add(base, rel))
+                    }
+                }
+                if let (Some(owner), Some(line)) = (f.function_id, f.line) {
+                    if line > 0 {
+                        map.insert(mut need_lines, (owner, line), ())
+                    }
+                }
+            }
+        }
+        sort_unique_u64(mut active_pcs)
+    }
+    Ok((take bases, take weights, take active_pcs, take need_lines))
+}
+
+fn finish_decision_measure(
+    p: hprof_format.Hprof,
+    event: String,
+    bases: Map[u64, u64],
+    weights: Map[u64, (u64, u64)],
+    mut spans: List[CostSpan],
+    lines: Map[DecisionLine, LineDecisions],
+    mut rows: List[DecisionEntry],
+) -> Result[(), String] {
+    if list.is_empty(rows) {
+        return Ok(())
+    }
+    index_spans(mut spans)
     if map.len(weights) == 0 {
         for s in p.line_cpu_summary {
             if s.event == event {
                 let key = DecisionLine(owner: s.function_id, file: clone(s.file), line: s.line)
-                credit_decision(
+                credit_entry(
                     mut rows,
                     decision_at_line(lines, key, true),
                     s.sample_count,
@@ -1660,9 +2585,490 @@ fn measure_decisions(
                 }
             }
         }
-        credit_decision(mut rows, winner, count, period)?
+        credit_entry(mut rows, winner, count, period)?
     }
     Ok(())
+}
+
+fn decisions(
+    mut cache: RemarkCache,
+    p: hprof_format.Hprof,
+    event: String,
+    comparing: bool,
+) -> Result[DecisionTable, String] {
+    let mut t = empty_decision_table()
+    if !cache.available {
+        return Ok(take t)
+    }
+    let (bases, weights, active_pcs, need_lines) = if cache.cpu_enabled {
+        prepare_decision_measure(p, event)?
+    } else {
+        (map.new(), map.new(), [], map.new())
+    }
+    let mut spans: List[CostSpan] = []
+    let mut lines: Map[DecisionLine, LineDecisions] = map.new()
+    for idx in 0u64 .. list.len(p.codegen_remarks) {
+        let r = view p.codegen_remarks[idx]
+        if r.outcome != "missed" {
+            continue
+        }
+        let Some(f) = prof_export.function_row(p, r.function_id) else {
+            return Error("missing compiler decision function")
+        }
+        let details = remark_details(mut cache, r.details)?
+        if let Some(scope) = details.scope {
+            if scope != "static" {
+                return Error("remark scope must be 'static'")
+            }
+        }
+        let sum = decision_sum_hprof(f, r.kind, r.file, details, comparing)
+        let mut turn = 0u32
+        let mut found: Option[u64] = None
+        while let Some(i) = option.copied(map.get(t.index, (r.line, r.col, sum, turn))) {
+            if same_decision_hprof(
+                p,
+                mut cache,
+                t.rows[i].remark,
+                r,
+                f,
+                details,
+                comparing,
+                true,
+            )? {
+                found = Some(i)
+                break
+            }
+            turn += 1
+        }
+        let at = match found {
+            Some(i) => {
+                t.rows[i].sites += 1
+                i
+            },
+            None => {
+                let i = list.len(t.rows)
+                let caller = decision_caller(r.kind, details)
+                map.insert(mut t.index, (r.line, r.col, sum, turn), i)
+                list.push(
+                    mut t.rows,
+                    DecisionEntry(
+                        remark: idx,
+                        sites: 1,
+                        count: r.count,
+                        samples: 0,
+                        period: 0,
+                        sum: sum,
+                        missed: true,
+                        caller: caller,
+                        selected: true,
+                    ),
+                )
+                t.reasons[reason_slot(details.reason_kind)] += 1
+                if cache.cpu_enabled
+                    && r.line > 0
+                    && map.contains(need_lines, (r.function_id, r.line)) {
+                    register_decision_line(mut lines, r.function_id, r.file, r.line, i, caller)
+                }
+                i
+            },
+        }
+        if cache.cpu_enabled {
+            add_active_emitted_spans(
+                mut spans,
+                details.emitted,
+                active_pcs,
+                at,
+                t.rows[at].remark,
+                t.rows[at].caller,
+                0,
+            )
+        }
+    }
+    if cache.cpu_enabled {
+        finish_decision_measure(p, event, bases, weights, mut spans, lines, mut t.rows)?
+    }
+    Ok(take t)
+}
+
+fn decisions_against(
+    mut cache: RemarkCache,
+    mut base_cache: RemarkCache,
+    base: hprof_format.Hprof,
+    before: DecisionTable,
+    head: hprof_format.Hprof,
+    event: String,
+) -> Result[DecisionTable, String] {
+    let mut t = empty_decision_table()
+    if !cache.available {
+        return Ok(take t)
+    }
+    let (bases, weights, active_pcs, need_lines) = if cache.cpu_enabled {
+        prepare_decision_measure(head, event)?
+    } else {
+        (map.new(), map.new(), [], map.new())
+    }
+    let mut spans: List[CostSpan] = []
+    let mut lines: Map[DecisionLine, LineDecisions] = map.new()
+    for outcome in ["missed", "applied"] {
+        let is_missed = outcome == "missed"
+        if !is_missed && map.is_empty(before.index) {
+            break
+        }
+        for idx in 0u64 .. list.len(head.codegen_remarks) {
+            let r = view head.codegen_remarks[idx]
+            if r.outcome != outcome {
+                continue
+            }
+            let Some(f) = prof_export.function_row(head, r.function_id) else {
+                return Error("missing compiler decision function")
+            }
+            let details = remark_details(mut cache, r.details)?
+            if let Some(scope) = details.scope {
+                if scope != "static" {
+                    return Error("remark scope must be 'static'")
+                }
+            }
+            let sum = decision_sum_hprof(f, r.kind, r.file, details, true)
+            let mut turn = 0u32
+            let mut found: Option[u64] = None
+            while let Some(i) = option.copied(map.get(t.index, (r.line, r.col, sum, turn))) {
+                if same_decision_hprof(
+                    head,
+                    mut cache,
+                    t.rows[i].remark,
+                    r,
+                    f,
+                    details,
+                    true,
+                    true,
+                )? {
+                    found = Some(i)
+                    break
+                }
+                turn += 1
+            }
+            let at = match found {
+                Some(i) => {
+                    if t.rows[i].missed != is_missed {
+                        continue
+                    }
+                    t.rows[i].sites += 1
+                    i
+                },
+                None => {
+                    if !is_missed {
+                        let matched = lookup_decision(
+                            base,
+                            mut base_cache,
+                            before,
+                            r,
+                            f,
+                            details,
+                            sum,
+                            true,
+                            false,
+                        )?
+                        if option.is_none(matched) {
+                            continue
+                        }
+                    }
+                    let i = list.len(t.rows)
+                    let caller = decision_caller(r.kind, details)
+                    map.insert(mut t.index, (r.line, r.col, sum, turn), i)
+                    list.push(
+                        mut t.rows,
+                        DecisionEntry(
+                            remark: idx,
+                            sites: 1,
+                            count: r.count,
+                            samples: 0,
+                            period: 0,
+                            sum: sum,
+                            missed: is_missed,
+                            caller: caller,
+                            selected: true,
+                        ),
+                    )
+                    if is_missed {
+                        t.reasons[reason_slot(details.reason_kind)] += 1
+                    }
+                    if cache.cpu_enabled
+                        && r.line > 0
+                        && map.contains(need_lines, (r.function_id, r.line)) {
+                        register_decision_line(mut lines, r.function_id, r.file, r.line, i, caller)
+                    }
+                    i
+                },
+            }
+            if cache.cpu_enabled {
+                add_active_emitted_spans(
+                    mut spans,
+                    details.emitted,
+                    active_pcs,
+                    at,
+                    t.rows[at].remark,
+                    t.rows[at].caller,
+                    0,
+                )
+            }
+        }
+    }
+    if cache.cpu_enabled {
+        finish_decision_measure(head, event, bases, weights, mut spans, lines, mut t.rows)?
+    }
+    Ok(take t)
+}
+
+fn missed(
+    p: hprof_format.Hprof,
+    mut cache: RemarkCache,
+    event: String,
+    limit: u64,
+) -> Result[Misses, String] {
+    let mut table = decisions(mut cache, p, event, false)?
+    table.index = map.new()
+    rank_hprof_decisions(p, mut cache, table, false, cache.available, limit)
+}
+
+fn remark_selected(r: hprof_format.CodegenRemarkRow, selected: Selection) -> bool {
+    match selected.line {
+        Some(ln) => r.file == selected.file && r.line == ln,
+        None => map.contains(selected.functions, r.function_id),
+    }
+}
+
+fn selected_misses(
+    p: hprof_format.Hprof,
+    mut cache: RemarkCache,
+    event: String,
+    selected: Selection,
+    limit: u64,
+) -> Result[Misses, String] {
+    if !cache.available {
+        return Ok(empty_misses(false, limit))
+    }
+    let mut sel_fns: Map[u64, ()] = map.new()
+    for r in p.codegen_remarks {
+        if r.outcome == "missed" && remark_selected(r, selected) {
+            map.insert(mut sel_fns, r.function_id, ())
+        }
+    }
+    if map.is_empty(sel_fns) {
+        return Ok(empty_misses(true, limit))
+    }
+    let mut t = empty_decision_table()
+    let mut spans: List[CostSpan] = []
+    let mut lines: Map[DecisionLine, LineDecisions] = map.new()
+    for idx in 0u64 .. list.len(p.codegen_remarks) {
+        let r = view p.codegen_remarks[idx]
+        if r.outcome != "missed" || !map.contains(sel_fns, r.function_id) {
+            continue
+        }
+        let Some(f) = prof_export.function_row(p, r.function_id) else {
+            return Error("missing compiler decision function")
+        }
+        let details = remark_details(mut cache, r.details)?
+        if let Some(scope) = details.scope {
+            if scope != "static" {
+                return Error("remark scope must be 'static'")
+            }
+        }
+        let sum = decision_sum_hprof(f, r.kind, r.file, details, false)
+        let mut turn = 0u32
+        let mut found: Option[u64] = None
+        while let Some(i) = option.copied(map.get(t.index, (r.line, r.col, sum, turn))) {
+            if same_decision_hprof(p, mut cache, t.rows[i].remark, r, f, details, false, true)? {
+                found = Some(i)
+                break
+            }
+            turn += 1
+        }
+        let at = match found {
+            Some(i) => {
+                t.rows[i].sites += 1
+                i
+            },
+            None => {
+                let i = list.len(t.rows)
+                let caller = decision_caller(r.kind, details)
+                let is_sel = remark_selected(r, selected)
+                map.insert(mut t.index, (r.line, r.col, sum, turn), i)
+                list.push(
+                    mut t.rows,
+                    DecisionEntry(
+                        remark: idx,
+                        sites: 1,
+                        count: r.count,
+                        samples: 0,
+                        period: 0,
+                        sum: sum,
+                        missed: true,
+                        caller: caller,
+                        selected: is_sel,
+                    ),
+                )
+                if cache.cpu_enabled && r.line > 0 {
+                    register_decision_line(mut lines, r.function_id, r.file, r.line, i, caller)
+                }
+                i
+            },
+        }
+        if cache.cpu_enabled {
+            add_all_emitted_spans(
+                mut spans,
+                details.emitted,
+                at,
+                t.rows[at].remark,
+                t.rows[at].caller,
+                0,
+            )
+        }
+    }
+    t.index = map.new()
+    if cache.cpu_enabled {
+        let mut bases: Map[u64, u64] = map.new()
+        for base in p.code.bases {
+            map.insert(mut bases, base.mapping_id, base.address)
+        }
+        let mut weights: Map[u64, (u64, u64)] = map.new()
+        for s in p.cpu_samples {
+            if s.event == event {
+                add_weight(mut weights, s.callsite_id, 1, s.period)?
+            }
+        }
+        if map.len(weights) == 0 {
+            finish_decision_measure(p, event, bases, weights, mut spans, lines, mut t.rows)?
+        } else {
+            index_spans(mut spans)
+            let mut relevant: Map[u64, (u64, u64)] = map.new()
+            let mut active_pcs: List[u64] = []
+            let mut need_lines: Map[(u64, u32), ()] = map.new()
+            for (first, (count, period)) in weights {
+                let mut next = Some(first)
+                let mut hit_selected = false
+                let mut stop_depth = 4096u64
+                for depth in 0u64 .. 4096 {
+                    let Some(id) = next else {
+                        break
+                    }
+                    let Some(site) = prof_export.callsite_row(p, id) else {
+                        break
+                    }
+                    next = site.parent_id
+                    let Some(f) = prof_export.frame_row(p, site.frame_id) else {
+                        continue
+                    }
+                    let leaf = depth == 0
+                    if let (Some(mapping), Some(rel)) = (f.mapping_id, f.rel_pc) {
+                        if let Some(base) = map.get(bases, mapping) {
+                            let mut found: List[u64] = []
+                            rows_at(spans, int.wrapping_add(base, rel), mut found)
+                            if let Some(row) = claimant(spans, found, leaf) {
+                                if t.rows[row].selected {
+                                    hit_selected = true
+                                }
+                                stop_depth = depth
+                                break
+                            }
+                        }
+                    }
+                    if let (
+                        Some(owner),
+                        Some(file),
+                        Some(line),
+                    ) = (f.function_id, clone(f.file), f.line) {
+                        let key = DecisionLine(owner: owner, file: take file, line: line)
+                        if let Some(row) = decision_at_line(lines, key, leaf) {
+                            if t.rows[row].selected {
+                                hit_selected = true
+                            }
+                        }
+                    }
+                }
+                if !hit_selected {
+                    continue
+                }
+                map.insert(mut relevant, first, (count, period))
+                let mut next2 = Some(first)
+                for depth in 0u64 .. 4096 {
+                    if depth > stop_depth {
+                        break
+                    }
+                    let Some(id) = next2 else {
+                        break
+                    }
+                    let Some(site) = prof_export.callsite_row(p, id) else {
+                        break
+                    }
+                    next2 = site.parent_id
+                    let Some(f) = prof_export.frame_row(p, site.frame_id) else {
+                        continue
+                    }
+                    if let (Some(mapping), Some(rel)) = (f.mapping_id, f.rel_pc) {
+                        if let Some(base) = map.get(bases, mapping) {
+                            list.push(mut active_pcs, int.wrapping_add(base, rel))
+                        }
+                    }
+                    if let (Some(owner), Some(line)) = (f.function_id, f.line) {
+                        if line > 0 && !map.contains(sel_fns, owner) {
+                            map.insert(mut need_lines, (owner, line), ())
+                        }
+                    }
+                }
+            }
+            if map.len(relevant) > 0 {
+                sort_unique_u64(mut active_pcs)
+                if !list.is_empty(active_pcs) || !map.is_empty(need_lines) {
+                    for idx in 0u64 .. list.len(p.codegen_remarks) {
+                        let r = view p.codegen_remarks[idx]
+                        if r.outcome != "missed" || map.contains(sel_fns, r.function_id) {
+                            continue
+                        }
+                        let line_hit = r.line > 0
+                            && map.contains(need_lines, (r.function_id, r.line))
+                        let may_emit = !list.is_empty(active_pcs)
+                            && string.contains(r.details, "emitted")
+                        if !line_hit && !may_emit {
+                            continue
+                        }
+                        let Some(_) = prof_export.function_row(p, r.function_id) else {
+                            return Error("missing compiler decision function")
+                        }
+                        let details = remark_details(mut cache, r.details)?
+                        if let Some(scope) = details.scope {
+                            if scope != "static" {
+                                return Error("remark scope must be 'static'")
+                            }
+                        }
+                        let caller = decision_caller(r.kind, details)
+                        if may_emit {
+                            add_active_emitted_spans(
+                                mut spans,
+                                details.emitted,
+                                active_pcs,
+                                blocker_row,
+                                idx,
+                                caller,
+                                0,
+                            )
+                        }
+                        if line_hit {
+                            register_decision_line(
+                                mut lines,
+                                r.function_id,
+                                r.file,
+                                r.line,
+                                blocker_row,
+                                caller,
+                            )
+                        }
+                    }
+                }
+                finish_decision_measure(p, event, bases, relevant, mut spans, lines, mut t.rows)?
+            }
+        }
+    }
+    rank_hprof_decisions(p, mut cache, t, true, true, limit)
 }
 
 fn decision_command(path: String, r: Decision) -> String {

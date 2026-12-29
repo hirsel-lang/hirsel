@@ -2818,3 +2818,223 @@ fn unattributed_time_limits_cause_confidence_and_names_the_withheld_gap() {
         option.unwrap_or(clone(r_wh_off.withheld), "none"),
     )
 }
+
+// Memory for a limited `prof costs` or function-selected `prof annotate` query must not grow with
+// a materialized row per unselected decision, while preserving totals, deduplicated site counts,
+// ranking, tie order, callee attribution, and unclaimed sample conservation.
+@test
+fn limited_and_selected_decision_queries_fit_without_materializing_unselected_rows() {
+    let mut b = prof_import.new_builder(100)
+    let tid = prof_import.intern_thread(mut b, 100, "main", 0)
+    let mapping = result
+        .unwrap(prof_import.add_mapping(mut b, 0x7000000, 0x7040000, 0, "/app", None, None, 0))
+    let hot = prof_import.intern_function(mut b, Some("app/hot"), "h", "app/hot", "hirsel")
+    let cold = prof_import.intern_function(mut b, Some("app/cold"), "c", "app/cold", "hirsel")
+    let callee = prof_import.intern_function(mut b, Some("app/callee"), "k", "app/callee", "hirsel")
+    let mut at = scoped fn(parent: Option[u64], func: u64, rel: u64) -> u64 {
+        let frame = prof_import.intern_frame(
+            mut b,
+            Some(mapping),
+            Some(rel),
+            Some(func),
+            None,
+            None,
+            None,
+            false,
+        )
+        prof_import.intern_callsite(mut b, parent, frame)
+    }
+
+    // Samples (all 6 conserved, total period = 70 + 50 + 20 + 90 + 35 + 80 + 80 = 425):
+    // 1. app/hot line 10 own (0x104): 70 -> claimed by app/hot line 10 (direct_reload).
+    // 2. app/hot line 10 caller (0x108) -> app/callee (0x800): 50 -> direct_reload is
+    //    instruction-only, so callee samples stay off it and land in unclaimed_by_function.
+    // 3. app/hot line 20 own (0x204): 20 -> claimed by app/hot line 20 (direct_copy).
+    // 4. app/hot line 20 caller (0x208) -> app/callee (0x800): 90 -> direct_copy answers for
+    //    callees, so app/hot line 20 gets 20 + 90 = 110 (2 samples).
+    // 5. app/hot line 20 caller (0x20c) -> app/cold line 1001 (0x3014): 35 -> app/cold line 1001
+    //    is nearer the leaf and blocks app/hot line 20 from claiming it.
+    // 6. app/cold line 1007 own (0x3074): 80 -> ties with line 1008; line 1007 orders first.
+    // 7. app/cold line 1008 own (0x3084): 80 -> ties with line 1007; line 1008 orders second.
+    let hot_reload_own = at(None, hot, 0x104)
+    let hot_reload_caller = at(None, hot, 0x108)
+    let under_reload = at(Some(hot_reload_caller), callee, 0x800)
+    let hot_copy_own = at(None, hot, 0x204)
+    let hot_copy_caller = at(None, hot, 0x208)
+    let under_copy = at(Some(hot_copy_caller), callee, 0x800)
+    let hot_copy_blocked = at(None, hot, 0x20c)
+    let cold_blocker = at(Some(hot_copy_blocked), cold, 0x3014)
+    let cold_tie_a = at(None, cold, 0x3074)
+    let cold_tie_b = at(None, cold, 0x3084)
+
+    let mut id = 0u64
+    for (
+        site,
+        period,
+    ) in [
+        (hot_reload_own, 70u64),
+        (under_reload, 50u64),
+        (hot_copy_own, 20u64),
+        (under_copy, 90u64),
+        (cold_blocker, 35u64),
+        (cold_tie_a, 80u64),
+        (cold_tie_b, 80u64),
+    ] {
+        id += 1
+        list.push(
+            mut b.hprof.cpu_samples,
+            hprof_format.CpuSampleRow(
+                id: id,
+                ts_ns: id,
+                thread_id: tid,
+                cpu: Some(0),
+                task_id: None,
+                callsite_id: site,
+                raw_pc: 0,
+                event: "cycles",
+                period: period,
+                stack_root: "host",
+                unwind_status: "ok",
+                class: hprof_format.UserClass,
+                evidence: hprof_format.ModeEvidence,
+            ),
+        )
+    }
+
+    // Two sites for app/hot line 10 merge into one decision (dedup keeps first count = 2, 1 deduped site).
+    for (lo, hi, cnt) in [(4198656u64, 4198672u64, 2u64), (4198672u64, 4198688u64, 3u64)] {
+        list.push(
+            mut b.hprof.codegen_remarks,
+            hprof_format.CodegenRemarkRow(
+                function_id: hot,
+                file: "src/hot.hirsel",
+                line: 10,
+                col: 5,
+                kind: "direct_reload",
+                outcome: "missed",
+                evidence_level: "source_remark",
+                count: cnt,
+                details: "{\"scope\":\"static\",\"pass\":\"spill\",\"decision_id\":\"reload.across_call\",\"reason_kind\":\"profitability\",\"reason\":\"registers_full_across_call\",\"emitted\":[\(lo),\(hi)],\"cost\":{\"mechanism\":\"frame_to_register\"}}",
+            ),
+        )
+    }
+    // One decision for app/hot line 20 (direct_copy / inline_copy).
+    list.push(
+        mut b.hprof.codegen_remarks,
+        hprof_format.CodegenRemarkRow(
+            function_id: hot,
+            file: "src/hot.hirsel",
+            line: 20,
+            col: 5,
+            kind: "direct_copy",
+            outcome: "missed",
+            evidence_level: "source_remark",
+            count: 1,
+            details: "{\"scope\":\"static\",\"pass\":\"lower\",\"decision_id\":\"copy.inline\",\"reason_kind\":\"unsupported\",\"reason\":\"source_unchanged_while_used\",\"emitted\":[4198912,4198944],\"cost\":{\"mechanism\":\"inline_copy\",\"copied_bytes\":256,\"needed_bytes\":8}}",
+        ),
+    )
+
+    // 4096 distinct unselected decisions in app/cold (+ 1 duplicate site on i=0 -> 1 deduped site).
+    let cold_count: u32 = 4096
+    for i in 0u32 .. cold_count {
+        let base_pc: u64 = 0x404000u64 + (int.widen(i) : u64) * 16u64
+        let details = "{\"scope\":\"static\",\"pass\":\"lower\",\"decision_id\":\"copy.cold\",\"reason_kind\":\"unsupported\",\"reason\":\"source_unchanged_while_used\",\"decision_evidence\":{\"slot\":\(i),\"detail\":\"unselected_cold_site\"},\"inlined_at\":[{\"function\":\"app/wrap\",\"file\":\"src/wrap.hirsel\",\"line\":42,\"col\":5}],\"emitted\":[\(base_pc),\(base_pc + 8)],\"cost\":{\"mechanism\":\"inline_copy\",\"copied_bytes\":64,\"needed_bytes\":8,\"expression\":\"copy_field_buffer(state, slot, cursor)\"}}"
+        list.push(
+            mut b.hprof.codegen_remarks,
+            hprof_format.CodegenRemarkRow(
+                function_id: cold,
+                file: "src/cold.hirsel",
+                line: 1000u32 + i,
+                col: 9,
+                kind: "direct_copy",
+                outcome: "missed",
+                evidence_level: "source_remark",
+                count: 1,
+                details: clone(details),
+            ),
+        )
+        if i == 0 {
+            list.push(
+                mut b.hprof.codegen_remarks,
+                hprof_format.CodegenRemarkRow(
+                    function_id: cold,
+                    file: "src/cold.hirsel",
+                    line: 1000u32,
+                    col: 9,
+                    kind: "direct_copy",
+                    outcome: "missed",
+                    evidence_level: "source_remark",
+                    count: 1,
+                    details: take details,
+                ),
+            )
+        }
+    }
+
+    let mut p = result.unwrap(prof_import.finalize(take b, run_meta(1000)))
+    p
+        .code = hprof_format.CodeSection(
+        arch: "x86_64",
+        bases: [hprof_format.CodeBase(mapping_id: mapping, address: 0x401000)],
+        rows: [],
+        omitted: 0,
+    )
+
+    // 1. Function-selected `prof annotate` on app/hot must not allocate a decision row for any of
+    //    the 4096 unselected app/cold decisions (old code materializes all 4098 rows, >10 MiB).
+    let ann_fits = bound bytes 1048576 {
+        let ann = result.unwrap(prof_query.query_annotate(p, "app/hot", 2))
+        assert(ann.misses.available)
+        assert(ann.misses.rows.total == 2)
+        assert(ann.misses.deduped_sites == 1)
+        assert(list.len(ann.misses.rows.rows) == 2)
+        let first = view ann.misses.rows.rows[0]
+        assert(first.def_path == "app/hot" && first.line == 20)
+        assert(first.samples == 2 && first.period == 110)
+        let second = view ann.misses.rows.rows[1]
+        assert(second.def_path == "app/hot" && second.line == 10)
+        assert(second.count == 2 && list.len(second.sites) == 2)
+        assert(second.samples == 1 && second.period == 70)
+        true
+    }
+    assert(result.unwrap(ann_fits))
+
+    // 2. Limited `prof costs` with --limit 3 must fit well under what full row materialization
+    //    needs (old code exceeds 10 MiB for 4098 full Decision + CostRow + CostSiteRow rows).
+    let costs_fits = bound bytes 4194304 {
+        let r = result.unwrap(prof_query.query_costs(p, 3))
+        assert(r.misses.available)
+        assert(r.misses.rows.total == 4098)
+        assert(r.misses.deduped_sites == 2)
+        assert(list.len(r.misses.rows.rows) == 3)
+        assert(r.misses.rows.rows[0].def_path == "app/hot" && r.misses.rows.rows[0].line == 20)
+        assert(r.misses.rows.rows[0].samples == 2 && r.misses.rows.rows[0].period == 110)
+        assert(r.misses.rows.rows[1].def_path == "app/cold" && r.misses.rows.rows[1].line == 1007)
+        assert(r.misses.rows.rows[1].samples == 1 && r.misses.rows.rows[1].period == 80)
+        assert(r.misses.rows.rows[2].def_path == "app/cold" && r.misses.rows.rows[2].line == 1008)
+        assert(r.misses.rows.rows[2].samples == 1 && r.misses.rows.rows[2].period == 80)
+        assert(r.rows.total == 4098 && list.len(r.rows.rows) == 3)
+        assert(r.rows.rows[0].line == 20)
+        let hot_obs = option.unwrap(clone(r.rows.rows[0].observed))
+        assert(
+            hot_obs.own.period == 20
+                && hot_obs.exclusive.period == 110
+                && hot_obs.with_callees.period == 145,
+        )
+        assert(r.rows.rows[1].line == 10)
+        let reload_obs = option.unwrap(clone(r.rows.rows[1].observed))
+        assert(
+            reload_obs.own.period == 70
+                && reload_obs.exclusive.period == 70
+                && reload_obs.with_callees.period == 120,
+        )
+        assert(r.rows.rows[2].line == 1007)
+        assert(option.unwrap(clone(r.rows.rows[2].observed)).with_callees.period == 80)
+        assert(r.unclaimed_by_function.total == 1)
+        assert(r.unclaimed_by_function.rows[0].function == "app/callee")
+        assert(r.unclaimed_by_function.rows[0].samples == 1)
+        assert(r.unclaimed_by_function.rows[0].period == 50)
+        true
+    }
+    assert(result.unwrap(costs_fits))
+}

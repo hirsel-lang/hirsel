@@ -612,22 +612,7 @@ fn query_annotate_with(
         )
     }
     let event = option.unwrap_or(meta_get(meta, "primary_event"), "")
-    let all = decisions(mut cache, p, event, false, map.new())?
-    let mut selected_rows: List[Decision] = []
-    for r in all.rows {
-        let hit = match line_target {
-            Some(ln) => r.file == file_target && r.line == ln,
-            None => map.contains(match_fns, r.owner),
-        }
-        if hit {
-            list.push(mut selected_rows, clone(r))
-        }
-    }
-    let misses = rank_decisions(
-        DecisionTable(index: map.new(), rows: take selected_rows),
-        cache.available,
-        limit,
-    )
+    let misses = selected_misses(p, mut cache, event, selected, limit)?
     Ok(Annotation(rows: take lines, limit: limit, total: kn, misses: take misses))
 }
 
@@ -2482,40 +2467,115 @@ pub type MissDiff {
     groups: List[(String, prof_export.Table[MissChange])],
 }
 
-fn decision_changed(a: Decision, z: Decision) -> bool {
-    a.samples != z.samples
-        || a.period != z.period
-        || a.count != z.count
-        || a.details.pass != z.details.pass
-        || a.details.reason_kind != z.details.reason_kind
-        || a.details.reason != z.details.reason
-        || a.details.estimated_upside != z.details.estimated_upside
-        || a.details.next_step != z.details.next_step
-        || a.details.decision_evidence != z.details.decision_evidence
-        || a.details.fact != z.details.fact
-        || a.details.residual_cost != z.details.residual_cost
+type CompactMissChange {
+    base: Option[u64],
+    head: Option[u64],
+    weight: u64,
 }
 
-fn reason_total(t: DecisionTable, reason: String) -> u64 {
-    let mut total = 0u64
-    for r in t.rows {
-        if r.outcome == "missed"
-            && option.unwrap_or(clone(r.details.reason_kind), "unclassified") == reason {
-            total += 1
-        }
+fn decision_entry_changed(
+    base: hprof_format.Hprof,
+    mut base_cache: RemarkCache,
+    head: hprof_format.Hprof,
+    mut head_cache: RemarkCache,
+    a: DecisionEntry,
+    z: DecisionEntry,
+) -> Result[bool, String] {
+    if a.samples != z.samples || a.period != z.period || a.count != z.count {
+        return Ok(true)
     }
-    total
+    let ra = view base.codegen_remarks[a.remark]
+    let rz = view head.codegen_remarks[z.remark]
+    if ra.details == rz.details {
+        return Ok(false)
+    }
+    let da = remark_details(mut base_cache, ra.details)?
+    let dz = remark_details(mut head_cache, rz.details)?
+    Ok(
+        da.pass != dz.pass
+            || da.reason_kind != dz.reason_kind
+            || da.reason != dz.reason
+            || da.estimated_upside != dz.estimated_upside
+            || da.next_step != dz.next_step
+            || da.decision_evidence != dz.decision_evidence
+            || da.fact != dz.fact
+            || da.residual_cost != dz.residual_cost,
+    )
 }
 
-fn ranked_changes(take changes: List[MissChange], limit: u64) -> prof_export.Table[MissChange] {
+fn lookup_entry_in(
+    src: hprof_format.Hprof,
+    mut src_cache: RemarkCache,
+    entry: DecisionEntry,
+    dst: hprof_format.Hprof,
+    mut dst_cache: RemarkCache,
+    dst_table: DecisionTable,
+) -> Result[Option[u64], String] {
+    let r = view src.codegen_remarks[entry.remark]
+    if !map.contains(dst_table.index, (r.line, r.col, entry.sum, 0)) {
+        return Ok(None)
+    }
+    let Some(f) = prof_export.function_row(src, r.function_id) else {
+        return Error("missing compiler decision function")
+    }
+    let details = remark_details(mut src_cache, r.details)?
+    lookup_decision(dst, mut dst_cache, dst_table, r, f, details, entry.sum, true, false)
+}
+
+fn materialize_miss_changes(
+    base: hprof_format.Hprof,
+    mut base_cache: RemarkCache,
+    before: List[DecisionEntry],
+    head: hprof_format.Hprof,
+    mut head_cache: RemarkCache,
+    after: List[DecisionEntry],
+    take changes: List[CompactMissChange],
+    limit: u64,
+) -> Result[prof_export.Table[MissChange], String] {
     let mut rows = take changes
     std.list.sort_stable(
         mut rows,
-        scoped fn(a: MissChange, b: MissChange) -> Order {
+        scoped fn(a: CompactMissChange, b: CompactMissChange) -> Order {
             order.compare(b.weight, a.weight)
         },
     )
-    prof_export.capped(take rows, limit)
+    let total = list.len(rows)
+    if limit < total {
+        list.truncate(mut rows, limit)
+    }
+    let mut base_ids: List[u64] = []
+    let mut head_ids: List[u64] = []
+    for c in rows {
+        if let Some(i) = c.base {
+            list.push(mut base_ids, i)
+        }
+        if let Some(i) = c.head {
+            list.push(mut head_ids, i)
+        }
+    }
+    let base_rows = materialize_hprof_decisions(base, mut base_cache, before, base_ids, true)?
+    let head_rows = materialize_hprof_decisions(head, mut head_cache, after, head_ids, true)?
+    let mut out: List[MissChange] = list.with_capacity(list.len(rows))
+    let mut bi = 0u64
+    let mut hi = 0u64
+    for c in rows {
+        let b_row = if option.is_some(c.base) {
+            let r = clone(base_rows[bi])
+            bi += 1
+            Some(take r)
+        } else {
+            None
+        }
+        let h_row = if option.is_some(c.head) {
+            let r = clone(head_rows[hi])
+            hi += 1
+            Some(take r)
+        } else {
+            None
+        }
+        list.push(mut out, MissChange(base: take b_row, head: take h_row, weight: c.weight))
+    }
+    Ok(prof_export.Table(rows: take out, limit: limit, total: total))
 }
 
 fn compare_misses(
@@ -2529,48 +2589,85 @@ fn compare_misses(
     if !base_cache.available || !head_cache.available {
         return Ok(None)
     }
-    let before = decisions(mut base_cache, base, event, true, map.new())?
-    let after = decisions(mut head_cache, head, event, true, before.index)?
-    let mut resolved: List[MissChange] = []
-    let mut added: List[MissChange] = []
-    let mut changed: List[MissChange] = []
-    for a in before.rows {
-        let Some(i) = map.get(after.index, decision_key(a, true)) else {
-            list.push(mut resolved, MissChange(base: Some(clone(a)), head: None, weight: a.period))
+    let before = decisions(mut base_cache, base, event, true)?
+    let after = decisions_against(mut head_cache, mut base_cache, base, before, head, event)?
+    let mut resolved: List[CompactMissChange] = []
+    let mut added: List[CompactMissChange] = []
+    let mut changed: List[CompactMissChange] = []
+    for ai in 0u64 .. list.len(before.rows) {
+        let a = view before.rows[ai]
+        let Some(zi) = lookup_entry_in(base, mut base_cache, a, head, mut head_cache, after)? else {
+            list.push(mut resolved, CompactMissChange(base: Some(ai), head: None, weight: a.period))
             continue
         }
-        let z = view after.rows[i]
-        if z.outcome == "applied" {
+        let z = view after.rows[zi]
+        if !z.missed {
             list.push(
                 mut resolved,
-                MissChange(base: Some(clone(a)), head: Some(clone(z)), weight: a.period),
+                CompactMissChange(base: Some(ai), head: Some(zi), weight: a.period),
             )
-        } else if decision_changed(a, z) {
+        } else if decision_entry_changed(base, mut base_cache, head, mut head_cache, a, z)? {
             list.push(
                 mut changed,
-                MissChange(
-                    base: Some(clone(a)),
-                    head: Some(clone(z)),
+                CompactMissChange(
+                    base: Some(ai),
+                    head: Some(zi),
                     weight: std.order.max(a.period, z.period),
                 ),
             )
         }
     }
-    for z in after.rows {
-        if z.outcome == "missed" && !map.contains(before.index, decision_key(z, true)) {
-            list.push(mut added, MissChange(base: None, head: Some(clone(z)), weight: z.period))
+    for zi in 0u64 .. list.len(after.rows) {
+        let z = view after.rows[zi]
+        if !z.missed {
+            continue
+        }
+        let matched = lookup_entry_in(head, mut head_cache, z, base, mut base_cache, before)?
+        if option.is_none(matched) {
+            list.push(mut added, CompactMissChange(base: None, head: Some(zi), weight: z.period))
         }
     }
+    let names = ["safety_limit", "profitability", "unsupported", "unavailable_data", "unclassified"]
     let mut reasons: List[(String, u64, u64)] = []
-    for k in ["safety_limit", "profitability", "unsupported", "unavailable_data", "unclassified"] {
-        list.push(mut reasons, (clone(k), reason_total(before, k), reason_total(after, k)))
+    for slot in 0u64 .. 5 {
+        list.push(mut reasons, (clone(names[slot]), before.reasons[slot], after.reasons[slot]))
     }
+    let resolved_table = materialize_miss_changes(
+        base,
+        mut base_cache,
+        before.rows,
+        head,
+        mut head_cache,
+        after.rows,
+        take resolved,
+        limit,
+    )?
+    let added_table = materialize_miss_changes(
+        base,
+        mut base_cache,
+        before.rows,
+        head,
+        mut head_cache,
+        after.rows,
+        take added,
+        limit,
+    )?
+    let changed_table = materialize_miss_changes(
+        base,
+        mut base_cache,
+        before.rows,
+        head,
+        mut head_cache,
+        after.rows,
+        take changed,
+        limit,
+    )?
     Ok(Some(MissDiff(
         reasons: take reasons,
         groups: [
-            ("resolved_misses", ranked_changes(take resolved, limit)),
-            ("new_misses", ranked_changes(take added, limit)),
-            ("changed_misses", ranked_changes(take changed, limit)),
+            ("resolved_misses", take resolved_table),
+            ("new_misses", take added_table),
+            ("changed_misses", take changed_table),
         ],
     )))
 }
