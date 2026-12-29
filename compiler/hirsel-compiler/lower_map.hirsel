@@ -23,6 +23,14 @@ const FOLD_C0: u64 = 0x243F6A8885A308D3
 
 const FOLD_C1: u64 = 0xE7037ED1A0B529DB
 
+const FAST_KEY_P0: u64 = 0x9E3779B97F4A7C15
+
+const FAST_KEY_P1: u64 = 0xC2B2AE3D27D4EB4F
+
+const FAST_KEY_P2: u64 = 0x165667B19E3779F9
+
+const FAST_KEY_P3: u64 = 0x85EBCA77C2B2AE63
+
 type Sip {
     a: ir.ValueId,
     b: ir.ValueId,
@@ -76,9 +84,48 @@ fn map_hash_kind(c: check.Checked, k: u32) -> u32 {
     k
 }
 
-fn is_fast_key(c: check.Checked, k: u32) -> bool {
+fn append_fast_key_fields(
+    m: source.syntax.Module,
+    c: check.Checked,
+    t: u32,
+    mut fields: List[u32],
+    ancestors: List[u32],
+) -> bool {
+    let t = types.shown_type(c.tys, t)
+    if types.is_integer(t) || t == types.BOOL || t == types.CHAR {
+        ir.push(mut fields, t)
+        return true
+    }
+    if !types.is_product(c.tys, t) {
+        return false
+    }
+    if list.contains(ancestors, t) {
+        return false
+    }
+    let mut next = ir.dup(ancestors)
+    ir.push(mut next, t)
+    for field in types.payload(m, c.tys, c.field_ty, t, 0) {
+        if !append_fast_key_fields(m, c, field, mut fields, next) {
+            return false
+        }
+    }
+    true
+}
+
+fn fast_key_fields(m: source.syntax.Module, c: check.Checked, k: u32) -> Option[List[u32]] {
+    let mut fields: List[u32] = ir.empty_list()
+    if !append_fast_key_fields(m, c, k, mut fields, []) {
+        return None
+    }
+    if list.len(fields) < 2 || list.len(fields) > 4 {
+        return None
+    }
+    Some(take fields)
+}
+
+fn is_fast_key(m: source.syntax.Module, c: check.Checked, k: u32) -> bool {
     let kind = map_hash_kind(c, k)
-    kind == types.U64 || kind == types.STRING
+    kind == types.U64 || kind == types.STRING || fast_key_fields(m, c, k) != None
 }
 
 fn fold_mul(mut l: Lower, a: ir.ValueId, b: ir.ValueId) -> ir.ValueId {
@@ -154,7 +201,72 @@ fn byte_pair(
     (first, last)
 }
 
-fn fast_live_hash(c: check.Checked, mut l: Lower, k: u32, key: List[ir.ValueId]) -> ir.ValueId {
+fn fast_scalar_word(mut l: Lower, t: u32, word: ir.ValueId) -> ir.ValueId {
+    if t == types.BOOL {
+        let mask = constant(mut l, 1)
+        return wrap(mut l, ir.BitAnd, word, mask)
+    }
+    if t == types.CHAR {
+        return truncate(mut l, word, types.U32)
+    }
+    if types.is_integer(t) && types.width(t) < 64 {
+        return truncate(mut l, word, t)
+    }
+    word
+}
+
+fn fast_composite_hash(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    k: u32,
+    key: List[ir.ValueId],
+) -> ir.ValueId {
+    let fields = option.unwrap(fast_key_fields(m, c, k))
+    let seed = static_addr(mut l, native.MAP_SEED - check.STATIC)
+    let k0 = read_word(mut l, seed, 0)
+    let k1 = read_word(mut l, seed, 1)
+    let c0 = constant(mut l, FOLD_C0)
+    let c1 = constant(mut l, FOLD_C1)
+    let unit = constant(mut l, 1)
+    let mut acc = wrap(mut l, ir.BitXor, k0, c0)
+    for i in 0u64 .. list.len(fields) {
+        let position = constant(
+            mut l,
+            if i == 0 {
+                FAST_KEY_P0
+            } else if i == 1 {
+                FAST_KEY_P1
+            } else if i == 2 {
+                FAST_KEY_P2
+            } else {
+                FAST_KEY_P3
+            },
+        )
+        let word = fast_scalar_word(mut l, fields[i], key[i])
+        let lane_seed = wrap(mut l, ir.BitXor, k0, position)
+        let factor_seed = wrap(mut l, ir.BitXor, c1, position)
+        let factor_raw = wrap(mut l, ir.BitXor, k1, factor_seed)
+        let factor = wrap(mut l, ir.BitOr, factor_raw, unit)
+        let keyed = wrap(mut l, ir.BitXor, word, lane_seed)
+        let lane = fold_mul(mut l, keyed, factor)
+        acc = wrap(mut l, ir.BitXor, acc, lane)
+        acc = wrap(mut l, ir.BitXor, acc, position)
+    }
+    let tail = wrap(mut l, ir.BitXor, acc, k1)
+    live_row_hash(mut l, tail)
+}
+
+fn fast_live_hash(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    k: u32,
+    key: List[ir.ValueId],
+) -> ir.ValueId {
+    if let Some(_) = fast_key_fields(m, c, k) {
+        return fast_composite_hash(m, c, mut l, k, key)
+    }
     if map_hash_kind(c, k) == types.U64 {
         return fast_word_hash(mut l, key[0])
     }
@@ -288,7 +400,7 @@ fn key_hash_for_mode(
     let join = block(mut l, 1)
     branch(mut l, is_fast, fast_blk, strong_blk)
     l.cur = Some(fast_blk)
-    let fh = fast_live_hash(c, mut l, k, key)
+    let fh = fast_live_hash(m, c, mut l, k, key)
     jump1(mut l, join, fh)
     l.cur = Some(strong_blk)
     let sh = live_hash(m, c, mut l, k, key)
@@ -1613,7 +1725,7 @@ fn map_walk_or_append(
     let v_width = words(m, c, v)
     let field: u32 = ir.narrow(k_width + v_width)
     let size = (k_width + v_width + 1) * 8
-    let fast = is_fast_key(c, k)
+    let fast = is_fast_key(m, c, k)
     let stride_val = constant(mut l, size)
     let zero = constant(mut l, 0)
     let unit = constant(mut l, 1)
@@ -2096,7 +2208,7 @@ fn map_reserve_op(
     let more = compare(mut l, ir.Gt, types.U64, needed, base)
     let target = select(mut l, more, needed, base)
     let zero = constant(mut l, 0)
-    let fast_flag = if is_fast_key(c, k) {
+    let fast_flag = if is_fast_key(m, c, k) {
         let fast_bit = constant(mut l, MAP_FAST_MODE)
         let old_raw = read_word(mut l, ptr, 3)
         let old_fast = wrap(mut l, ir.BitAnd, old_raw, fast_bit)
@@ -2332,7 +2444,7 @@ fn map_update_or_insert_op(
     if l.program.tasks {
         task_tick(mut l)
     }
-    let fixed_hash = if is_fast_key(c, k) {
+    let fixed_hash = if is_fast_key(m, c, k) {
         None
     } else {
         Some(live_hash(m, c, mut l, k, key))
@@ -2417,7 +2529,7 @@ fn map_insert_values(
     if l.program.tasks {
         task_tick(mut l)
     }
-    let fixed_hash = if is_fast_key(c, k) {
+    let fixed_hash = if is_fast_key(m, c, k) {
         None
     } else {
         Some(live_hash(m, c, mut l, k, key))
@@ -2510,7 +2622,7 @@ fn map_seek(
     found: u32,
     miss: u32,
 ) -> Result[(), String] {
-    if !is_fast_key(c, k) {
+    if !is_fast_key(m, c, k) || fast_key_fields(m, c, k) != None {
         let _ = map_seek_walk(m, c, mut l, k, v, ptr, key, found, miss, false)?
         return Ok(())
     }
@@ -2553,7 +2665,7 @@ fn map_seek_walk(
     let search = block(mut l, 0)
     branch_empty(mut l, ptr, miss, search)
     l.cur = Some(search)
-    if !need_bucket && is_fast_key(c, k) {
+    if !need_bucket && is_fast_key(m, c, k) && fast_key_fields(m, c, k) == None {
         // A single live key can follow a hole. Only a single used row in a
         // nonempty map proves that row zero holds the key to compare.
         let used = read_word(mut l, ptr, 5)
@@ -2576,7 +2688,7 @@ fn map_seek_walk(
         l.cur = Some(many)
     }
     let stride = constant(mut l, (int.widen(field) + 1) * 8)
-    let (hash, table) = if is_fast_key(c, k) {
+    let (hash, table) = if is_fast_key(m, c, k) {
         let (h, indexed, _) = key_hash_for_mode(m, c, mut l, ptr, k, key)?
         (h, map_table_indexed(mut l, ptr, stride, indexed))
     } else {
@@ -2608,7 +2720,7 @@ fn copied_table(
     l.cur = Some(some)
     let refused = block(mut l, 2)
     let size = (words(m, c, k) + words(m, c, v) + 1) * 8
-    let fast_flag = if is_fast_key(c, k) {
+    let fast_flag = if is_fast_key(m, c, k) {
         let fast_bit = constant(mut l, MAP_FAST_MODE)
         let old_raw = read_word(mut l, ptr, 3)
         wrap(mut l, ir.BitAnd, old_raw, fast_bit)

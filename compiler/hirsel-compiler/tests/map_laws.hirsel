@@ -49,6 +49,143 @@ fn map_keys_are_checked_in_declarations_templates_and_calls() -> Result[(), ()] 
     Ok(())
 }
 
+fn composite_fold_mul(a: u64, b: u64) -> u64 {
+    let (high, low) = int.mul_wide(a, b)
+    high ^ low
+}
+
+fn composite_fast_hash(a: u64, b: u64) -> u64 {
+    let c0 = 0x243F6A8885A308D3u64
+    let c1 = 0xE7037ED1A0B529DBu64
+    let p0 = 0x9E3779B97F4A7C15u64
+    let p1 = 0xC2B2AE3D27D4EB4Fu64
+    let mut acc = c0
+    for (word, position) in [(a, p0), (b, p1)] {
+        let factor = (c1 ^ position) | 1
+        let keyed = word ^ position
+        let lane = composite_fold_mul(keyed, factor)
+        acc = acc ^ lane ^ position
+    }
+    acc | source.plan.MAP_LIVE_ROW
+}
+
+@test
+fn small_scalar_composite_keys_keep_fast_lookup_and_rehash_semantics() {
+    let ran = rn_run_object(
+        #|type PairKey: key { a: u32, b: u32 }
+        #|type TripleKey: key { a: i64, b: u16, c: bool }
+        #|type NestedKey: key { a: u32, tail: (bool, char) }
+        #|type StrongKey: key = Pair(u64, u64) | Text(String)
+        #|fn main() -> i64 {
+        #|    let mut pairs: Map[(u64, u64), u64] = map.new()
+        #|    let mut narrow: Map[(u32, u32), u64] = map.new()
+        #|    let mut triples: Map[TripleKey, u64] = map.new()
+        #|    let mut records: Map[PairKey, u64] = map.new()
+        #|    let mut nested: Map[NestedKey, u64] = map.new()
+        #|    let mut strong: Map[StrongKey, u64] = map.new()
+        #|    for i in 0u64 .. 96 {
+        #|        map.insert(mut pairs, (i, i ^ 0xA5), i)
+        #|        map.insert(mut narrow, (int.narrow(i), int.narrow(i ^ 0x5A)), i)
+        #|        map.insert(mut triples, TripleKey(a: int.truncate(i), b: int.truncate(i), c: i & 1 != 0), i)
+        #|        map.insert(mut records, PairKey(a: int.narrow(i), b: int.narrow(i ^ 0x5A)), i)
+        #|        map.insert(mut nested, NestedKey(a: int.narrow(i), tail: (i & 1 != 0, option.unwrap(char.from_u32(int.narrow(65 + (i & 3)))))), i)
+        #|    }
+        #|    map.reserve(mut pairs, 256)
+        #|    map.reserve(mut narrow, 256)
+        #|    map.reserve(mut triples, 256)
+        #|    map.reserve(mut records, 256)
+        #|    map.reserve(mut nested, 256)
+        #|    if map.len(pairs) != 96 || map.len(narrow) != 96 || map.len(triples) != 96 || map.len(records) != 96 || map.len(nested) != 96 { return 1 }
+        #|    if option.copied(map.get(pairs, (17u64, 17u64 ^ 0xA5))) != Some(17) { return 2 }
+        #|    if option.copied(map.get(pairs, (17u64 ^ 0xA5, 17u64))) != None { return 3 }
+        #|    if option.copied(map.get(narrow, (17u32, 17u32 ^ 0x5A))) != Some(17) { return 4 }
+        #|    if option.copied(map.get(triples, TripleKey(a: 17, b: 17, c: true))) != Some(17) { return 5 }
+        #|    if option.copied(map.get(records, PairKey(a: 17, b: 17 ^ 0x5A))) != Some(17) { return 6 }
+        #|    if option.copied(map.get(nested, NestedKey(a: 17, tail: (true, 'B')))) != Some(17) { return 7 }
+        #|    map.insert(mut strong, Pair(9, 10), 90)
+        #|    map.insert(mut strong, Text(clone("fallback")), 91)
+        #|    if option.copied(map.get(strong, Pair(9, 10))) != Some(90) { return 8 }
+        #|    if option.copied(map.get(strong, Text(clone("fallback")))) != Some(91) { return 9 }
+        #|    for i in 0u64 .. 96 {
+        #|        if i % 3 == 0 && map.remove(mut pairs, (i, i ^ 0xA5)) != Some(i) { return 10 }
+        #|    }
+        #|    if map.len(pairs) != 64 || map.contains(pairs, (0u64, 0xA5)) { return 11 }
+        #|    42
+        #|}
+        #|
+        ,
+    )
+    assert(ran.result == Some([42]) && ran.leaked == 0)
+}
+
+@test
+fn small_scalar_composite_keys_use_inline_hashing_and_upgrade_without_loss() {
+    let source =
+        #|fn put(mut m: Map[(u64, u64), u64], a: u64, b: u64, value: u64) {
+        #|    map.insert(mut m, (a, b), value)
+        #|}
+        #|fn get(m: Map[(u64, u64), u64], a: u64, b: u64) -> Option[u64] {
+        #|    option.copied(map.get(m, (a, b)))
+        #|}
+        #|fn release(take m: Map[(u64, u64), u64]) { drop(take m) }
+        #|
+    let (checked, bodies) = result.unwrap(encode_map_program(source))
+    let mut vm = rn_vm()
+    rn_statics(mut vm, checked)
+    rn_store(mut vm, native.MAP_SEED, 0)
+    rn_store(mut vm, native.MAP_SEED + 8, 0)
+    assert(composite_fast_hash(7, 11) != composite_fast_hash(11, 7))
+    let mut keys: List[(u64, u64)] = list.new()
+    let home = composite_fast_hash(0, 0) & 255
+    for i in 0u64 .. 1000000 {
+        if list.len(keys) >= 129 {
+            break
+        }
+        let b = i ^ 0xA5
+        if composite_fast_hash(i, b) & 255 == home {
+            list.push(mut keys, (i, b))
+        }
+    }
+    assert(list.len(keys) == 129)
+    let cell = rn_alloc_words(mut vm, [native.EMPTY_MAP])
+    for i in 0u64 .. list.len(keys) {
+        let key = keys[i]
+        assert(rn_body(mut vm, bodies, 0, [cell, key.0, key.1, i]) == Some([]))
+        if i == 0 {
+            let first_table = rn_load(vm, cell)
+            assert(rn_load(vm, first_table + 24) & (1u64 << 63) != 0)
+        }
+    }
+    let table = rn_load(vm, cell)
+    assert(rn_load(vm, table + 24) == 256)
+    for i in 0u64 .. list.len(keys) {
+        let key = keys[i]
+        assert(rn_body(mut vm, bodies, 1, [table, key.0, key.1]) == Some([1, i]))
+    }
+    assert(rn_body(mut vm, bodies, 2, [table]) == Some([]))
+    rn_free(mut vm, cell)
+    assert(map.is_empty(vm.live))
+}
+
+@test
+fn small_scalar_composite_key_lowering_keeps_the_adaptive_strong_fallback() -> Result[(), ()] {
+    let fast =
+        "fn main() -> i64 { let mut m: Map[(u64, u64), u64] = map.new()\n map.insert(mut m, (1, 2), 3)\n 42 }\n"
+    let (c, _, helpers) = match encode_map_program_details(fast) {
+        Ok(value) => value,
+        Error(why) => fail("fast: (why)"),
+    }
+    assert(has_helper_kind(helpers, 2))
+    let strong =
+        "fn main() -> i64 { let mut m: Map[(String, u64), u64] = map.new()\n map.insert(mut m, (\"a\", 2), 3)\n 42 }\n"
+    let (c, _, helpers) = match encode_map_program_details(strong) {
+        Ok(value) => value,
+        Error(why) => fail("strong: (why)"),
+    }
+    assert(has_helper_kind(helpers, 2))
+    Ok(())
+}
+
 @test
 fn a_borrowed_map_row_keeps_both_result_payloads_live_across_a_call() {
     let code =
@@ -350,6 +487,44 @@ fn encode_map_program(text: String) -> Result[(check.Checked, List[ir.Body]), St
         }
     }
     Ok((take c, take bodies))
+}
+
+fn encode_map_program_details(
+    text: String,
+) -> Result[(check.Checked, List[ir.Body], List[(u8, u32)]), String] {
+    let mut raw: Bytes = list.new()
+    list.append(mut raw, string.as_bytes(text))
+    let mut m = match check.read(take raw, 1048576) {
+        Ok(take m) => m,
+        Error(source.syntax.Syntax(..)) => return Error("read syntax failed"),
+        Error(source.syntax.Lexical(..)) => return Error("read lexical failed"),
+    }
+    let c = match check.check(mut m) {
+        Ok(take c) => c,
+        Error(r) => return Error(clone(r.message)),
+    }
+    let mut shared = lower.program(m, c)
+    let mut bodies: List[ir.Body] = list.new()
+    for i in 0u64 .. list.len(c.signatures) {
+        let lower.Core(body: take body, ..) = lower.core(m, c, int.narrow(i), mut shared)?
+        list.push(mut bodies, take body)
+    }
+    let mut k = 0u64
+    while k < list.len(shared.helpers) {
+        list.push(mut bodies, result.unwrap(lower.helper_body(m, c, k, mut shared)))
+        k += 1
+    }
+    let helpers = clone(shared.helpers)
+    Ok((take c, take bodies, take helpers))
+}
+
+fn has_helper_kind(helpers: List[(u8, u32)], kind: u8) -> bool {
+    for i in 0u64 .. list.len(helpers) {
+        if helpers[i].0 == kind {
+            return true
+        }
+    }
+    false
 }
 
 fn calls_runtime(b: ir.Body, want: String) -> bool {
