@@ -33,7 +33,7 @@ the program repeats the same batch for 1.8 seconds to collect samples.
 Profiles cover the full process, including setup for each maintenance pass.
 
 `package/vector.hpkg` is packed from `hirsel-lang/vector` at
-`e3058dba80036fe674a0a156c62278280c0e8fbd`. The [peer build](../../ann/Makefile)
+`3b3488c3381da23bf60a05a20a70d2743c58f2dc`. The [peer build](../../ann/Makefile)
 uses the three upstream headers and Apache 2.0 license from
 [`USearch v2.26.6`](https://github.com/unum-cloud/usearch/tree/v2.26.6)
 in `../../ann/third_party/usearch`. The shared peer cache keys the binary
