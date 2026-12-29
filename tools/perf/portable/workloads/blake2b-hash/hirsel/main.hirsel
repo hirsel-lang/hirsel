@@ -1,0 +1,332 @@
+fn perf_ctl(d: Dir, dir: Option[String], command: String) -> Result[(), String] waits {
+    let Some(at) = dir else {
+        return Ok(())
+    }
+    let mut ctl = std.file.open(d, "\(at)/perf.ctl", Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    let mut ack = std.file.open(d, "\(at)/perf.ack", Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+fn counted(d: Dir, argv: Args, at: u64) -> Option[String] waits {
+    let Some(dir) = args.get(argv, at) else {
+        return None
+    }
+    if result.is_ok(std.dir.stat(d, "\(dir)/perf.ctl")) {
+        Some(clone(dir))
+    } else {
+        None
+    }
+}
+
+const SEED: u64 = 0x424c3242
+
+const SHORT: u64 = 262144
+
+const STREAMS: u64 = 32768
+
+const LARGE: Inline[u64, 4] = [65536, 262144, 1048576, 16777216]
+
+const KEYED: u64 = 65536
+
+const BULK: u64 = 16777216
+
+const MIB: u64 = 1048576
+
+fn next(mut state: u64) -> u64 noalloc {
+    state = int.wrapping_add(state, 0x9e3779b97f4a7c15)
+    let mut z = state
+    z = int.wrapping_mul(z ^ (z >> 30), 0xbf58476d1ce4e5b9)
+    z = int.wrapping_mul(z ^ (z >> 27), 0x94d049bb133111eb)
+    z ^ (z >> 31)
+}
+
+// The first `n` bytes of the message stream; `n` is a multiple of 8.
+fn stream(n: u64) -> Bytes {
+    let mut state = SEED + 1
+    let mut data: Bytes = list.with_capacity(n)
+    for _ in 0u64 .. n / 8 {
+        list.put_word_le(mut data, next(mut state))
+    }
+    data
+}
+
+fn slices(mut state: u64, size: u64, mut out: List[u64]) {
+    let mut left = size
+    while left > 0 {
+        let cut = std.order.min(left, 37 + next(mut state) % 215)
+        list.push(mut out, cut)
+        left -= cut
+    }
+}
+
+// Every length in the order of the messages, and the bytes of them all. A stream's length is followed by its slices.
+fn lengths() -> (List[u64], u64) {
+    let mut state = SEED
+    let mut out: List[u64] = []
+    let mut total = 0u64
+    for _ in 0u64 .. SHORT {
+        let n = next(mut state) % 129
+        list.push(mut out, n)
+        total += n
+    }
+    for _ in 0u64 .. STREAMS {
+        let base = 512u64 << (next(mut state) % 4)
+        let n = base + next(mut state) % (base + 1)
+        list.push(mut out, n)
+        slices(mut state, n, mut out)
+        total += n
+    }
+    for n in LARGE {
+        list.push(mut out, n)
+        total += n
+    }
+    for _ in 0u64 .. KEYED {
+        let key = 16u64 << (next(mut state) % 3)
+        let n = next(mut state) % 129
+        list.push(mut out, key)
+        list.push(mut out, n)
+        total += key + n
+    }
+    (take out, total)
+}
+
+fn put(mut out: Bytes, s: public_crypto.blake2b.State) {
+    let digest = public_crypto.blake2b.finish(s)
+    list.append(mut out, list.slice(inline.as_list(digest), 0, public_crypto.blake2b.width(s)))
+}
+
+fn start(width: u64, key: Bytes) -> public_crypto.blake2b.State {
+    result.unwrap(public_crypto.blake2b.start_keyed(width, key))
+}
+
+// Hashes `data[from .. from + n]`, where `n` is the sum of the slice lengths `cuts[first .. last]`.
+fn sliced(
+    mut out: Bytes,
+    width: u64,
+    data: Bytes,
+    from: u64,
+    cuts: List[u64],
+    first: u64,
+    last: u64,
+) {
+    let mut s = start(width, b"")
+    let mut at = from
+    for k in first .. last {
+        let end = at + cuts[k]
+        public_crypto.blake2b.update(mut s, list.slice(data, at, end))
+        at = end
+    }
+    put(mut out, s)
+}
+
+fn keyed(mut out: Bytes, width: u64, key: Bytes, message: Bytes) {
+    let mut s = start(width, key)
+    public_crypto.blake2b.update(mut s, message)
+    put(mut out, s)
+}
+
+fn once(mut out: Bytes, message: Bytes) {
+    list.append(mut out, inline.as_list(public_crypto.blake2b.hash256(message)))
+    list.append(mut out, inline.as_list(public_crypto.blake2b.hash512(message)))
+}
+
+// 0 for accepted, 1 for a refused width and 2 for a refused key.
+fn verdict(width: u64, key: Bytes) -> u8 {
+    let refused = match public_crypto.blake2b.start_keyed(width, key) {
+        Ok(_) => 0u8,
+        Error(Width) => 1u8,
+        Error(KeyLength) => 2u8,
+    }
+    let mut out: Bytes = []
+    let same = match public_crypto.blake2b.hash(width, key, key, mut out) {
+        Ok(_) => 0u8,
+        Error(Width) => 1u8,
+        Error(KeyLength) => 2u8,
+    }
+    assert(refused == same)
+    refused
+}
+
+fn save(d: Dir, name: String, mut out: Bytes) -> Result[(), String] waits {
+    std.file.write(d, "hirsel.\(name)", out) ?=> |_| "cannot write \(name)"
+    list.clear(mut out)
+    Ok(())
+}
+
+fn check(d: Dir) -> Result[(), String] waits {
+    let (sizes, total) = lengths()
+    let data = stream((total + 7) / 8 * 8)
+    let mut out: Bytes = list.with_capacity(96 * SHORT)
+    for n in sizes {
+        let word: u32 = int.truncate(n)
+        list.put_word_le(mut out, word)
+    }
+    list.append(mut out, inline.as_list(std.sha256.hash(data)))
+    save(d, "corpus", mut out)?
+    let mut at = 0u64
+    let mut k = 0u64
+    for _ in 0u64 .. SHORT {
+        let message = list.slice(data, at, at + sizes[k])
+        let from = list.len(out)
+        once(mut out, message)
+        keyed(mut out, 32, b"", message)
+        keyed(mut out, 64, b"", message)
+        if list.slice(out, from, from + 96) != list.slice(out, from + 96, from + 192) {
+            return Error("hash256 or hash512 differs from the state")
+        }
+        list.truncate(mut out, from + 96)
+        at += sizes[k]
+        k += 1
+    }
+    save(d, "short", mut out)?
+    for _ in 0u64 .. STREAMS {
+        let end = at + sizes[k]
+        let first = k + 1
+        let mut sum = 0u64
+        k = first
+        while at + sum < end {
+            sum += sizes[k]
+            k += 1
+        }
+        sliced(mut out, 32, data, at, sizes, first, k)
+        sliced(mut out, 64, data, at, sizes, first, k)
+        at = end
+    }
+    save(d, "streams", mut out)?
+    for n in LARGE {
+        once(mut out, list.slice(data, at, at + n))
+        at += n
+        k += 1
+    }
+    save(d, "large", mut out)?
+    for _ in 0u64 .. KEYED {
+        let middle = at + sizes[k]
+        let end = middle + sizes[k + 1]
+        for width in [32u64, 64u64] {
+            let from = list.len(out)
+            let key = list.slice(data, at, middle)
+            let message = list.slice(data, middle, end)
+            keyed(mut out, width, key, message)
+            let mut whole: Bytes = []
+            result.unwrap(public_crypto.blake2b.hash(width, key, message, mut whole))
+            if whole != list.slice(out, from, from + width) {
+                return Error("hash differs from the state")
+            }
+        }
+        at = end
+        k += 2
+    }
+    save(d, "keyed", mut out)?
+    for width in 0u64 .. 67 {
+        for size in 0u64 .. 67 {
+            let key = list.slice(data, 0, size)
+            let refused = verdict(width, key)
+            list.push(mut out, refused)
+            if refused == 0 {
+                keyed(mut out, width, key, list.slice(data, 0, 3 * size))
+            }
+        }
+    }
+    save(d, "widths", mut out)
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let op = match args.get(argv, 0) {
+        Some(text) => clone(text),
+        None => "",
+    }
+    if op == "check" {
+        return check(d)
+    }
+    let dir = counted(d, argv, 1)
+    let data = stream(BULK)
+    let mut answer: Bytes = list.with_capacity(BULK)
+    let mut units = 0u64
+    let mut begin = 0u64
+    let mut end = 0u64
+    if op == "short-256" {
+        units = BULK / 64
+        perf_ctl(d, dir, "enable\n")?
+        begin = host.mono_ns(clock)
+        for i in 0u64 .. BULK / 64 {
+            let digest = public_crypto.blake2b.hash256(list.slice(data, 64 * i, 64 * i + 64))
+            list.append(mut answer, inline.as_list(digest))
+        }
+        end = host.mono_ns(clock)
+        perf_ctl(d, dir, "disable\n")?
+    } else if op == "short-512" {
+        units = BULK / 64
+        perf_ctl(d, dir, "enable\n")?
+        begin = host.mono_ns(clock)
+        for i in 0u64 .. BULK / 64 {
+            let digest = public_crypto.blake2b.hash512(list.slice(data, 64 * i, 64 * i + 64))
+            list.append(mut answer, inline.as_list(digest))
+        }
+        end = host.mono_ns(clock)
+        perf_ctl(d, dir, "disable\n")?
+    } else if op == "keyed-256" {
+        units = BULK / 128
+        perf_ctl(d, dir, "enable\n")?
+        begin = host.mono_ns(clock)
+        for i in 0u64 .. BULK / 128 {
+            let at = 128 * i
+            keyed(
+                mut answer,
+                32,
+                list.slice(data, at, at + 32),
+                list.slice(data, at + 64, at + 128),
+            )
+        }
+        end = host.mono_ns(clock)
+        perf_ctl(d, dir, "disable\n")?
+    } else if op == "sliced-512" {
+        let mut state = SEED + 2
+        let mut cuts: List[u64] = []
+        let mut ends: List[u64] = []
+        for _ in 0u64 .. BULK / 4096 {
+            slices(mut state, 4096, mut cuts)
+            list.push(mut ends, list.len(cuts))
+        }
+        units = BULK
+        perf_ctl(d, dir, "enable\n")?
+        begin = host.mono_ns(clock)
+        let mut first = 0u64
+        for i in 0u64 .. BULK / 4096 {
+            sliced(mut answer, 64, data, 4096 * i, cuts, first, ends[i])
+            first = ends[i]
+        }
+        end = host.mono_ns(clock)
+        perf_ctl(d, dir, "disable\n")?
+    } else if op == "long-512" {
+        units = BULK
+        perf_ctl(d, dir, "enable\n")?
+        begin = host.mono_ns(clock)
+        for i in 0u64 .. BULK / MIB {
+            let digest = public_crypto.blake2b.hash512(list.slice(data, MIB * i, MIB * i + MIB))
+            list.append(mut answer, inline.as_list(digest))
+        }
+        end = host.mono_ns(clock)
+        perf_ctl(d, dir, "disable\n")?
+    } else {
+        return Error("unknown row")
+    }
+    let digest = std.sha256.hex(answer)
+    stdout.write(
+        out, "{\"op\":\"\(op)\",\"units\":\(units),\"digest\":\"\(digest)\",\"kernel_ns\":\(end - begin)}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
