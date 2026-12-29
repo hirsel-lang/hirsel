@@ -6,7 +6,8 @@
 // task's wait word once (SeqCst) before reading `expected`, `predicate`, or
 // dereferencing the wait word. A zero word means runnable. A changed word makes
 // a waiter runnable even if its dispatcher has not resumed it yet. Predicate 2
-// waits on work outside the run, so the run is not quiet until it ends.
+// waits on work outside the run, so the run is not quiet until it ends. A hand
+// waits for quiet with predicate 4, and a simulated server with predicate 5.
 @private_kernel
 fn idle_task(ctx: u64) -> u64 noalloc {
     ctx + rt.offset_of(DirectContext, idle)
@@ -285,13 +286,18 @@ fn word_holds(ctx: u64) -> u64 noalloc {
     }
 }
 
+@private_kernel
+fn idle_round(predicate: u64) -> bool noalloc {
+    predicate == 4 || predicate == 5
+}
+
 // Whether nothing outside the run can end the wait. `word` is the non-zero wait
 // word returned by `word_holds` / `waiting_word` while `guard(ctx)` is held.
 @private_kernel
 fn predicate_holds(ctx: u64, word: u64) -> bool noalloc {
     let node = rt.borrow(IdleTask, idle_task(ctx))
     node.predicate == 0
-        || node.predicate == 4
+        || idle_round(node.predicate)
         || ((node.predicate == 1 || node.predicate == 3) && !predicate_ready(word))
 }
 
@@ -384,6 +390,75 @@ fn busy_held(root: u64, skip: u64) -> u64 noalloc {
     found
 }
 
+// Whether a task waits to join the task of `ctx`, alone or in a set. The caller
+// holds the registry lock, and `ctx` is parked or is the caller, so its own task
+// has not completed and stays allocated. A joiner's wait word is only compared
+// with an address and never read through. The task lock keeps the set and its
+// slot, which leave the task under that lock.
+@private_kernel
+fn joined(root: u64, ctx: u64) -> bool noalloc {
+    let t = rt.atomic_load64(ctx + rt.offset_of(DirectContext, task), Relaxed)
+    let mut found = false
+    if t != 0 {
+        let mutex = task_lock(root)
+        lock(mutex)
+        let slot = rt.atomic_load64(t + rt.offset_of(DirectTask, completion_slot), Acquire)
+        if slot != 0 {
+            let owner = rt.borrow(PendingCompletion, slot + rt.offset_of(CompletionSlot, links)).owner
+            found = rt.borrow(CompletionSet, owner).waiter != 0
+        }
+        unlock(mutex)
+        let state = t + rt.offset_of(DirectTask, completion_state)
+        let mut at = root
+        while !found && at != 0 {
+            let idle = idle_task(at)
+            found = rt.atomic_load64(idle + rt.offset_of(IdleTask, word), SeqCst) == state
+            at = rt.load64(idle)
+        }
+    }
+    found
+}
+
+// The server that ends next: the first parked one that a task waits to join, so
+// that a join does not close the ports of other servers, or `first` if there is
+// none. The caller holds the idle and registry locks.
+@private_kernel
+fn ending_server(root: u64, first: u64) -> u64 noalloc {
+    let mut at = first
+    let mut found = 0
+    while found == 0 && at != 0 {
+        let w = rt.borrow(Idling, at)
+        if w.kind == 2 && joined(root, w.ctx) {
+            found = at
+        }
+        at = w.next
+    }
+    if found == 0 {
+        first
+    } else {
+        found
+    }
+}
+
+// The same choice in simulation, where each server looks for itself. The caller
+// holds every guard and has found the run quiet.
+@private_kernel
+fn yields_end(root: u64, ctx: u64) -> bool noalloc {
+    let mut found = false
+    if !joined(root, ctx) {
+        let mut at = root
+        while !found && at != 0 {
+            let idle = idle_task(at)
+            found = at != ctx
+                && rt.atomic_load64(idle + rt.offset_of(IdleTask, word), SeqCst) != 0
+                && rt.borrow(IdleTask, idle).predicate == 5
+                && joined(root, at)
+            at = rt.load64(idle)
+        }
+    }
+    found
+}
+
 // While a hand or server is parked, the root names one busy task, or 1 for any.
 // A task turns quiet by publishing a wait or completing, both seen here under the
 // registry lock, or when its unit finishes a poll, which takes no lock. The scan
@@ -392,7 +467,8 @@ fn busy_held(root: u64, skip: u64) -> u64 noalloc {
 // after the scan passed it asks for another. One waiter is answered at a time and
 // is then the busy task itself. Hands come before servers, but if nothing has
 // happened in the run since a hand was answered, a server that may end has the
-// next turn. Returns the pool to notify once the lock is free.
+// next turn, and `ending_server` chooses it. Returns the pool to notify once the lock
+// is free.
 @private_kernel
 fn wake_idling(root: u64, ctx: u64) -> u64 noalloc {
     lock_registry(root)
@@ -455,6 +531,7 @@ fn wake_idling(root: u64, ctx: u64) -> u64 noalloc {
                     at = server
                     answer = 1
                 } else if !clocks {
+                    server = ending_server(root, server)
                     at = server
                     answer = 2
                 }
@@ -660,7 +737,7 @@ fn run_deadlocked_state(root: u64, sim: bool) -> u64 noalloc {
                 if !finished(at) {
                     live = live + 1
                     let word = waiting_word(at)
-                    if word == 0 || node.predicate == 4 {
+                    if word == 0 || idle_round(node.predicate) {
                         state = 0
                     } else if node.predicate == 2 {
                         state = if sim {
@@ -752,6 +829,7 @@ fn run_quiet(ctx: u64, provider: bool) -> bool noalloc {
                     || (!active_io(ctx) && rt.atomic_load64(active_timers(root), Acquire) == 0)
             )
                 && busy_held(root, ctx) == 0
+                && !(provider && yields_end(root, ctx))
             release_waits(root, 0)
         } else {
             quiet = false
@@ -790,7 +868,16 @@ fn quiet_round(ctx: u64, provider: bool) -> bool noalloc {
     let epoch = activity(ctx)
     let before = rt.atomic_load64(epoch, Acquire)
     let q = queue(ctx)
-    wait_for(ctx, epoch, before, 4)
+    wait_for(
+        ctx,
+        epoch,
+        before,
+        if provider {
+            5
+        } else {
+            4
+        },
+    )
     if rt.borrow(DirectContext, ctx).task != 0 {
         turn(ctx)
     } else {

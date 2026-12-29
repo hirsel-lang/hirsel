@@ -7,12 +7,11 @@ order. Collection ends at run quiescence. Writes withdrawn before reply add
 no bytes.
 
 Dropping the stream does not end its collector. Joining the collector waits for
-run quiescence, which can also end other idle served ports, including a
-simulated disk from `sim.fs.mount`. Later operations on that disk answer
-`Closed`, and a Store open on it is poisoned. Close the Store and finish with
-the disk before the join. To stop reading a stream earlier, serve its port from
-a task that returns on a message or a known count of writes: that closes only
-its own port.
+run quiescence and ends it before the served ports that no task waits to join,
+so a simulated disk from `sim.fs.mount` stays open. Finish the writes of other
+tasks before the join: later ones find the stream closed. To stop reading a
+stream earlier, serve its port from a task that returns on a message or a known
+count of writes.
 
 Use `capture` or `capture_stderr` with `collect` only when the test controls
 when service begins, for example to withhold write replies until another task

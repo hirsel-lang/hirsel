@@ -293,8 +293,10 @@ its port, not on the host, so it is never an outstanding provider operation: a t
 calls its own server, or two that wait on each other through ports, stop with `Deadlock`.
 A timer of a virtual `Clock` is pending only while some task waits in `clock.idle` on its
 hand. Before the run stops with `Deadlock`, each task waiting in `clock.idle` is woken with
-the earliest pending deadline of its clock, and if none of them advances time, each server
-waiting in `provide.next` with no queued call is woken with `None`. A task waiting in
+the earliest pending deadline of its clock, and if none of them advances time, one server
+waiting in `provide.next` with no queued call is woken with `None`: one whose task another
+task waits to join, alone, with a deadline or in a set, or any one of them if there is none.
+The next is woken only when the run is quiet again. A task waiting in
 `clock.idle_armed` is woken only when its clock has a pending deadline; otherwise it stays
 waiting, and if nothing else is woken the run stops with `Deadlock`.
 These wakes are the run's, across all its units ([CONC-15](tasks.md#conc-15-units)): they

@@ -7,8 +7,9 @@ rights and host-path rights `DiscoverCwd` / `ReadRoot` with `Denied`). The port
 is charged to the caller; the server runs on its own explicit task budget.
 Finish using the directory and its file handles before joining the task. The
 server returns the image and closes its port at run quiescence; the old handles
-cannot reach a later mount. Joining any other task that ends only at quiescence,
-such as a stream collector, can end this server too.
+cannot reach a later mount. Joining the server of one mount leaves the other
+mounts open. When every task waits and none of them joins an idle server, the
+run ends one of the idle servers, which can be this one.
 
 `power_cut` joins that task and applies `crash` with the supplied plan. Mount
 the returned image to inspect what survived. For I/O faults or a cut while an
