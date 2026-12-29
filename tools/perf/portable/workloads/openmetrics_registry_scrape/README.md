@@ -1,6 +1,6 @@
 # OpenMetrics registry and scrape
 
-The [Hirsel metrics library](https://github.com/hirsel-lang/metrics/tree/1bead7a71735a25b2242ecaf57eaa8df79b269cf)
+The [Hirsel metrics library](https://github.com/hirsel-lang/metrics/tree/3c9e2885fe09f2350b0e6f05cd498151a63c3149)
 and [client_rust 0.26.0](https://github.com/prometheus/client_rust/tree/5801bff0efa0b517f90c69e27b7aa1f118844894)
 record the same observations and write both text formats. The Rust client
 has encoders only. Its text tests call Python. The [parser adapter](parser)
@@ -92,7 +92,10 @@ code generation unit. Python uses the host interpreter in isolated mode.
 
 ## Smoke on 29 December 2026
 
-On an AMD EPYC 7401P, the two releases took turns with one warm-up pair
+### Before the lookup change
+
+With [metrics 1bead7a](https://github.com/hirsel-lang/metrics/tree/1bead7a71735a25b2242ecaf57eaa8df79b269cf)
+on an AMD EPYC 7401P, the two releases took turns with one warm-up pair
 and five measured pairs per row. The starting engine alternated. The CPU
 mask used the first 1, 4 or 8 entries of `44,28,24,2,32,21,36,39` on
 distinct physical cores. The cores were 90–100% idle at selection. The
@@ -123,3 +126,66 @@ to [series lookup](https://github.com/hirsel-lang/metrics/blob/1bead7a71735a25b2
 The recent-series map keys are lists of string pairs. Its indirect probe
 and string hashing were the two largest self costs. The Rust update profile
 also spent 33.4% of its instruction samples in the string hasher.
+
+### Registry lookup
+
+[The change](https://github.com/hirsel-lang/metrics/commit/3c9e2885fe09f2350b0e6f05cd498151a63c3149)
+reuses the parser's XXH3 label hash to find a candidate point among
+unsorted series. A hit still requires equality of the complete labels.
+A different key with the same hash goes in a full-key map. Both maps
+contribute to the number of pending points and are cleared at scrape.
+A law forces three unequal keys into one hash in each of two batches.
+Removing the equality check leaves one point where the law requires three.
+The change leaves label validation, parsing limits and synchronization intact.
+
+In three alternating pairs on one core, the original and modified builds
+produced identical totals. Median instructions for two million updates fell
+from 5,899,700,715 to 4,642,096,112 (21.3%). Median cycles were 5,890,782,007
+and 3,431,215,300. The elapsed medians were 2,408.057 and 1,376.831 ms.
+The host was shared. Neither these timings nor the shorter encoding profiles
+establish a cause for any encoding gap.
+
+### After pinning metrics 3c9e288
+
+The same host, kit, peer revisions and alternating protocol gave the
+following smoke results on the first 1, 4 or 8 cores of
+`32,10,7,24,3,19,9,46`. They were 83–99% idle at selection. One-minute
+load was 37.38 at the start and 38.66 at the end. Every counter ran for
+the entire window. Setup and all timed outputs matched the same reference
+answers. The instruction reduction held at every width. One-worker wall
+time rose between runs, so these results cannot establish a speedup.
+
+| Row | Engine | Median ms | Median instructions | Median cycles | Range ms |
+|---|---|---:|---:|---:|---:|
+| encode-open | hirsel | 5.228 | 13,835,907 | 10,790,710 | 3.096–8.543 |
+| encode-open | rust | 5.734 | 12,972,282 | 10,885,753 | 4.514–5.852 |
+| encode-prom | hirsel | 5.880 | 13,726,645 | 12,768,341 | 4.173–8.607 |
+| encode-prom | rust | 4.714 | 14,404,453 | 9,613,656 | 3.685–13.971 |
+| parse | hirsel | 154.116 | 572,286,612 | 287,505,186 | 132.036–266.255 |
+| parse | python | 3294.527 | 9,001,668,884 | 7,942,838,946 | 2595.452–3458.306 |
+| update-1 | hirsel | 2582.889 | 4,642,096,987 | 5,279,933,677 | 1887.164–3526.203 |
+| update-1 | rust | 638.385 | 1,651,415,522 | 1,561,282,569 | 582.152–706.104 |
+| update-4 | hirsel | 846.964 | 4,676,949,762 | 5,857,967,849 | 531.928–1189.506 |
+| update-4 | rust | 315.607 | 1,652,361,147 | 2,137,826,416 | 271.111–700.735 |
+| update-8 | hirsel | 566.712 | 4,723,155,325 | 6,305,539,766 | 392.158–791.609 |
+| update-8 | rust | 305.753 | 1,652,764,510 | 3,658,581,916 | 259.459–367.725 |
+
+The new `hirsel prof exec ./hirsel --out update.hprof -- update-1 check`
+capture still placed 61 of 140 cycle samples in
+[series lookup](https://github.com/hirsel-lang/metrics/blob/3c9e2885fe09f2350b0e6f05cd498151a63c3149/registry.hirsel#L426),
+including 39 in the recent-series lookup. Looking up the family by name
+accounted for another 32 samples at
+[registry.hirsel:260](https://github.com/hirsel-lang/metrics/blob/3c9e2885fe09f2350b0e6f05cd498151a63c3149/registry.hirsel#L260).
+These costs remain even with one worker. This profile gives no evidence
+of a runtime lock bottleneck.
+
+A single Prometheus scrape yielded too few samples for attribution.
+For profiling only, both drivers encoded 64 times inside the same FIFO
+window, each time into a new string. The first call included the snapshot.
+The last output on both sides still matched the Prometheus answer.
+With `perf record -D -1 -e cycles:u -c 2500039`, Hirsel spent 23 of 109
+samples in [histogram formatting](https://github.com/hirsel-lang/metrics/blob/3c9e2885fe09f2350b0e6f05cd498151a63c3149/encode.hirsel#L200)
+and 14 in [escaping](https://github.com/hirsel-lang/metrics/blob/3c9e2885fe09f2350b0e6f05cd498151a63c3149/validate.hirsel#L64).
+Rust spent 30 of 161 in label encoding and 22 in histogram encoding.
+These repeated encodes omit the initial snapshot cost on 63 calls.
+They locate work but cannot explain the single-scrape timing difference.
