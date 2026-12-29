@@ -1,0 +1,472 @@
+const REFUSE_PASSES: u64 = 16
+
+fn perf_ctl(d: Dir, dir: Option[String], command: String) -> Result[(), String] waits {
+    let Some(at) = dir else {
+        return Ok(())
+    }
+    let mut ctl = std.file.open(d, "\(at)/perf.ctl", Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    let mut ack = std.file.open(d, "\(at)/perf.ack", Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+fn counted(d: Dir, argv: Args, at: u64) -> Option[String] waits {
+    let Some(dir) = args.get(argv, at) else {
+        return None
+    }
+    if result.is_ok(std.dir.stat(d, "\(dir)/perf.ctl")) {
+        Some(clone(dir))
+    } else {
+        None
+    }
+}
+
+fn mix64(h: u64, x: u64) -> u64 {
+    int.wrapping_mul(h ^ x, 1099511628211)
+}
+
+fn fold_bytes(acc: u64, b: Bytes) -> u64 {
+    let len = list.len(b)
+    let mut h = mix64(acc, len)
+    if len > 0 {
+        h = mix64(h, int.widen(b[0]))
+        h = mix64(h, int.widen(b[len / 2]))
+        h = mix64(h, int.widen(b[len - 1]))
+    }
+    h
+}
+
+fn alphabet_of(code: u8) -> Result[encodings.base58.Alphabet, String] {
+    if code == 0 {
+        Ok(encodings.base58.Bitcoin)
+    } else if code == 1 {
+        Ok(encodings.base58.Flickr)
+    } else {
+        Error("unknown alphabet code")
+    }
+}
+
+type TaggedBytes {
+    alpha: encodings.base58.Alphabet,
+    data: Bytes,
+}
+
+type TaggedString {
+    alpha: encodings.base58.Alphabet,
+    text: String,
+}
+
+fn read_file(d: Dir, path: String) -> Result[Bytes, String] waits {
+    let mut data: Bytes = []
+    std.file.read_bounded(d, mut data, path, 134217728) ?=> |_| "cannot read \(path)"
+    Ok(take data)
+}
+
+fn load_fixed_bin(d: Dir, path: String, item_len: u64) -> Result[List[Bytes], String] waits {
+    let raw = read_file(d, path)?
+    if list.len(raw) < 4 {
+        return Error("short fixed file \(path)")
+    }
+    let count: u64 = int.widen(list.word_le::[u32](raw, 0))
+    if list.len(raw) != 4 + count * item_len {
+        return Error("bad fixed size \(path)")
+    }
+    let mut out: List[Bytes] = list.with_capacity(count)
+    for i in 0u64 .. count {
+        let start = 4 + i * item_len
+        list.push(mut out, clone(list.slice(raw, start, start + item_len)))
+    }
+    Ok(take out)
+}
+
+fn load_len_prefixed(d: Dir, path: String) -> Result[List[String], String] waits {
+    let raw = read_file(d, path)?
+    if list.len(raw) < 4 {
+        return Error("short len-prefixed file \(path)")
+    }
+    let count: u64 = int.widen(list.word_le::[u32](raw, 0))
+    let mut at = 4u64
+    let mut out: List[String] = list.with_capacity(count)
+    for _ in 0u64 .. count {
+        if list.len(raw) - at < 4 {
+            return Error("truncated length in \(path)")
+        }
+        let len: u64 = int.widen(list.word_le::[u32](raw, at))
+        at += 4
+        if len > list.len(raw) - at {
+            return Error("truncated payload in \(path)")
+        }
+        let buf = clone(list.slice(raw, at, at + len))
+        let text = string.from_utf8(take buf) ?=> |_| "invalid utf8 in \(path)"
+        list.push(mut out, take text)
+        at += len
+    }
+    if at != list.len(raw) {
+        return Error("trailing bytes in \(path)")
+    }
+    Ok(take out)
+}
+
+fn load_tagged_bytes(d: Dir, path: String) -> Result[List[TaggedBytes], String] waits {
+    let raw = read_file(d, path)?
+    if list.len(raw) < 4 {
+        return Error("short tagged file \(path)")
+    }
+    let count: u64 = int.widen(list.word_le::[u32](raw, 0))
+    let mut at = 4u64
+    let mut out: List[TaggedBytes] = list.with_capacity(count)
+    for _ in 0u64 .. count {
+        if list.len(raw) - at < 5 {
+            return Error("truncated header in \(path)")
+        }
+        let alpha = alphabet_of(raw[at])?
+        let len: u64 = int.widen(list.word_le::[u32](raw, at + 1))
+        at += 5
+        if len > list.len(raw) - at {
+            return Error("truncated payload in \(path)")
+        }
+        let buf = clone(list.slice(raw, at, at + len))
+        list.push(mut out, TaggedBytes(alpha: alpha, data: take buf))
+        at += len
+    }
+    if at != list.len(raw) {
+        return Error("trailing bytes in \(path)")
+    }
+    Ok(take out)
+}
+
+fn load_tagged_strings(d: Dir, path: String) -> Result[List[TaggedString], String] waits {
+    let raw = load_tagged_bytes(d, path)?
+    let mut out: List[TaggedString] = list.with_capacity(list.len(raw))
+    for take item in raw {
+        let TaggedBytes(alpha: a, data: take data) = take item
+        let text = string.from_utf8(take data) ?=> |_| "invalid utf8 in \(path)"
+        list.push(mut out, TaggedString(alpha: a, text: take text))
+    }
+    Ok(take out)
+}
+
+fn sha_add_u32_le(mut s: std.sha256.Sha256, v: u64) {
+    std.sha256.add_byte(mut s, int.narrow(v & 255))
+    std.sha256.add_byte(mut s, int.narrow((v >> 8) & 255))
+    std.sha256.add_byte(mut s, int.narrow((v >> 16) & 255))
+    std.sha256.add_byte(mut s, int.narrow((v >> 24) & 255))
+}
+
+fn check_short_tier(
+    d: Dir,
+    label: String,
+    bin_path: String,
+    b58_path: String,
+    item_len: u64,
+    mut report: String,
+) -> Result[(), String] waits {
+    let items = load_fixed_bin(d, bin_path, item_len)?
+    let pre = load_len_prefixed(d, b58_path)?
+    if list.len(items) != list.len(pre) {
+        return Error("\(label) count mismatch")
+    }
+    let mut h_e_btc = std.sha256.start()
+    let mut h_d_btc = std.sha256.start()
+    let mut h_e_flk = std.sha256.start()
+    let mut h_d_flk = std.sha256.start()
+    for i in 0u64 .. list.len(items) {
+        let raw = view items[i]
+        let eb = encodings.base58.encode(raw, encodings.base58.Bitcoin)
+        if eb != pre[i] {
+            return Error("\(label) btc encode mismatch at \(i)")
+        }
+        let db = encodings.base58.decode(eb, encodings.base58.Bitcoin)
+            ?=> |_| "\(label) btc decode err"
+        if db != raw {
+            return Error("\(label) btc decode mismatch at \(i)")
+        }
+        let eb_bytes = string.as_bytes(eb)
+        std.sha256.add(mut h_e_btc, eb_bytes, 0, list.len(eb_bytes))
+        std.sha256.add_byte(mut h_e_btc, b'\n')
+        std.sha256.add(mut h_d_btc, db, 0, list.len(db))
+
+        let ef = encodings.base58.encode(raw, encodings.base58.Flickr)
+        let df = encodings.base58.decode(ef, encodings.base58.Flickr)
+            ?=> |_| "\(label) flk decode err"
+        if df != raw {
+            return Error("\(label) flk decode mismatch at \(i)")
+        }
+        let ef_bytes = string.as_bytes(ef)
+        std.sha256.add(mut h_e_flk, ef_bytes, 0, list.len(ef_bytes))
+        std.sha256.add_byte(mut h_e_flk, b'\n')
+        std.sha256.add(mut h_d_flk, df, 0, list.len(df))
+    }
+    let he_btc = std.sha256.hex_of(std.sha256.finish(h_e_btc))
+    let hd_btc = std.sha256.hex_of(std.sha256.finish(h_d_btc))
+    let he_flk = std.sha256.hex_of(std.sha256.finish(h_e_flk))
+    let hd_flk = std.sha256.hex_of(std.sha256.finish(h_d_flk))
+    string.push(mut report, "\(label)_btc_enc\t\(he_btc)\n")
+    string.push(mut report, "\(label)_btc_dec\t\(hd_btc)\n")
+    string.push(mut report, "\(label)_flk_enc\t\(he_flk)\n")
+    string.push(mut report, "\(label)_flk_dec\t\(hd_flk)\n")
+    Ok(())
+}
+
+fn pad2(n: u64) -> String {
+    if n < 10 {
+        "0\(n)"
+    } else {
+        "\(n)"
+    }
+}
+
+fn check(d: Dir) -> Result[(), String] waits {
+    let mut report = string.new()
+    check_short_tier(d, "short20", "short20.bin", "short20.b58", 20, mut report)?
+    check_short_tier(d, "short32", "short32.bin", "short32.b58", 32, mut report)?
+    check_short_tier(d, "short64", "short64.bin", "short64.b58", 64, mut report)?
+
+    let large = load_tagged_bytes(d, "large.bin")?
+    let large_b58 = load_tagged_strings(d, "large.b58")?
+    if list.len(large) != list.len(large_b58) {
+        return Error("large count mismatch")
+    }
+    let mut h_le = std.sha256.start()
+    let mut h_ld = std.sha256.start()
+    for i in 0u64 .. list.len(large) {
+        let a = large[i].alpha
+        let raw = view large[i].data
+        let e = encodings.base58.encode(raw, a)
+        if e != large_b58[i].text {
+            return Error("large encode mismatch at \(i)")
+        }
+        let dec = encodings.base58.decode(e, a) ?=> |_| "large decode err"
+        if dec != raw {
+            return Error("large decode mismatch at \(i)")
+        }
+        let eb = string.as_bytes(e)
+        std.sha256.add(mut h_le, eb, 0, list.len(eb))
+        std.sha256.add_byte(mut h_le, b'\n')
+        std.sha256.add(mut h_ld, dec, 0, list.len(dec))
+    }
+    let hle = std.sha256.hex_of(std.sha256.finish(h_le))
+    let hld = std.sha256.hex_of(std.sha256.finish(h_ld))
+    string.push(mut report, "large_enc\t\(hle)\n")
+    string.push(mut report, "large_dec\t\(hld)\n")
+
+    let boundary = load_tagged_bytes(d, "boundary.bin")?
+    let mut h_be = std.sha256.start()
+    let mut h_bd = std.sha256.start()
+    for i in 0u64 .. list.len(boundary) {
+        let a = boundary[i].alpha
+        let raw = view boundary[i].data
+        let e = encodings.base58.encode(raw, a)
+        let dec = encodings.base58.decode(e, a) ?=> |_| "boundary decode err"
+        if dec != raw {
+            return Error("boundary decode mismatch at \(i)")
+        }
+        let eb = string.as_bytes(e)
+        std.sha256.add(mut h_be, eb, 0, list.len(eb))
+        std.sha256.add_byte(mut h_be, b'\n')
+        std.sha256.add(mut h_bd, dec, 0, list.len(dec))
+    }
+    let hbe = std.sha256.hex_of(std.sha256.finish(h_be))
+    let hbd = std.sha256.hex_of(std.sha256.finish(h_bd))
+    string.push(mut report, "boundary_enc\t\(hbe)\n")
+    string.push(mut report, "boundary_dec_rt\t\(hbd)\n")
+
+    let boundary_dec = load_tagged_strings(d, "boundary_dec.b58")?
+    let mut h_bde = std.sha256.start()
+    for i in 0u64 .. list.len(boundary_dec) {
+        let a = boundary_dec[i].alpha
+        let s = view boundary_dec[i].text
+        let dec = encodings.base58.decode(s, a) ?=> |_| "boundary_dec err"
+        let rt = encodings.base58.encode(dec, a)
+        if rt != s {
+            return Error("boundary_dec canonical mismatch at \(i)")
+        }
+        sha_add_u32_le(mut h_bde, list.len(dec))
+        std.sha256.add(mut h_bde, dec, 0, list.len(dec))
+    }
+    let hbde = std.sha256.hex_of(std.sha256.finish(h_bde))
+    string.push(mut report, "boundary_dec_explicit\t\(hbde)\n")
+
+    let invalid = load_tagged_strings(d, "invalid.bin")?
+    let mut refused = 0u64
+    let mut verdicts = string.new()
+    for i in 0u64 .. list.len(invalid) {
+        let res = encodings.base58.decode(invalid[i].text, invalid[i].alpha)
+        match res {
+            Ok(_) => return Error("invalid input \(i) accepted"),
+            Error(e) => match e {
+                encodings.base58.InvalidDigit() => {
+                    refused += 1
+                    if i < 64 {
+                        let tag = pad2(i)
+                        string.push(mut verdicts, "utf8_\(tag)\trefused:InvalidDigit\n")
+                    }
+                },
+            },
+        }
+    }
+    let nonutf8 = load_tagged_bytes(d, "invalid_nonutf8.bin")?
+    let mut nonutf8_refused = 0u64
+    for i in 0u64 .. list.len(nonutf8) {
+        let raw_copy = clone(nonutf8[i].data)
+        match string.from_utf8(take raw_copy) {
+            Ok(_) => return Error("non-utf8 input \(i) unexpectedly valid utf8"),
+            Error(_) => {
+                nonutf8_refused += 1
+                let tag = pad2(i)
+                string.push(mut verdicts, "nonutf8_\(tag)\trefused:NotUtf8\n")
+            },
+        }
+    }
+    string.push(mut report, "invalid_refused\t\(refused)\n")
+    string.push(mut report, "nonutf8_refused\t\(nonutf8_refused)\n")
+    std.file.write(d, "hirsel.answers", string.as_bytes(report)) ?=> |_| "cannot write answers"
+    std.file.write(d, "hirsel.verdicts", string.as_bytes(verdicts)) ?=> |_| "cannot write verdicts"
+    Ok(())
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let Some(op) = args.get(argv, 0) else {
+        return Error("missing operation")
+    }
+    if op == "check" {
+        return check(d)
+    }
+    let dir = counted(d, argv, 1)
+    let mut units = 0u64
+    let mut acc = 14695981039346656037u64
+    let mut ns = 0u64
+
+    if op == "encode-20" {
+        let items = load_fixed_bin(d, "short20.bin", 20)?
+        perf_ctl(d, dir, "enable\n")?
+        let begin = host.mono_ns(clock)
+        for i in 0u64 .. list.len(items) {
+            let s = encodings.base58.encode(items[i], encodings.base58.Bitcoin)
+            acc = fold_bytes(acc, string.as_bytes(s))
+            units += 1
+        }
+        ns = host.mono_ns(clock) - begin
+        perf_ctl(d, dir, "disable\n")?
+    } else if op == "decode-20" {
+        let items = load_len_prefixed(d, "short20.b58")?
+        perf_ctl(d, dir, "enable\n")?
+        let begin = host.mono_ns(clock)
+        for i in 0u64 .. list.len(items) {
+            let v = encodings.base58.decode(items[i], encodings.base58.Bitcoin)
+                ?=> |_| "decode-20 err"
+            acc = fold_bytes(acc, v)
+            units += 1
+        }
+        ns = host.mono_ns(clock) - begin
+        perf_ctl(d, dir, "disable\n")?
+    } else if op == "encode-32" || op == "encode-32-onto" {
+        let items = load_fixed_bin(d, "short32.bin", 32)?
+        perf_ctl(d, dir, "enable\n")?
+        let begin = host.mono_ns(clock)
+        for i in 0u64 .. list.len(items) {
+            let s = encodings.base58.encode(items[i], encodings.base58.Bitcoin)
+            acc = fold_bytes(acc, string.as_bytes(s))
+            units += 1
+        }
+        ns = host.mono_ns(clock) - begin
+        perf_ctl(d, dir, "disable\n")?
+    } else if op == "decode-32" || op == "decode-32-onto" {
+        let items = load_len_prefixed(d, "short32.b58")?
+        perf_ctl(d, dir, "enable\n")?
+        let begin = host.mono_ns(clock)
+        for i in 0u64 .. list.len(items) {
+            let v = encodings.base58.decode(items[i], encodings.base58.Bitcoin)
+                ?=> |_| "decode-32 err"
+            acc = fold_bytes(acc, v)
+            units += 1
+        }
+        ns = host.mono_ns(clock) - begin
+        perf_ctl(d, dir, "disable\n")?
+    } else if op == "encode-64" {
+        let items = load_fixed_bin(d, "short64.bin", 64)?
+        perf_ctl(d, dir, "enable\n")?
+        let begin = host.mono_ns(clock)
+        for i in 0u64 .. list.len(items) {
+            let s = encodings.base58.encode(items[i], encodings.base58.Bitcoin)
+            acc = fold_bytes(acc, string.as_bytes(s))
+            units += 1
+        }
+        ns = host.mono_ns(clock) - begin
+        perf_ctl(d, dir, "disable\n")?
+    } else if op == "decode-64" {
+        let items = load_len_prefixed(d, "short64.b58")?
+        perf_ctl(d, dir, "enable\n")?
+        let begin = host.mono_ns(clock)
+        for i in 0u64 .. list.len(items) {
+            let v = encodings.base58.decode(items[i], encodings.base58.Bitcoin)
+                ?=> |_| "decode-64 err"
+            acc = fold_bytes(acc, v)
+            units += 1
+        }
+        ns = host.mono_ns(clock) - begin
+        perf_ctl(d, dir, "disable\n")?
+    } else if op == "encode-large" {
+        let items = load_tagged_bytes(d, "large.bin")?
+        perf_ctl(d, dir, "enable\n")?
+        let begin = host.mono_ns(clock)
+        for i in 0u64 .. list.len(items) {
+            let s = encodings.base58.encode(items[i].data, items[i].alpha)
+            acc = fold_bytes(acc, string.as_bytes(s))
+            units += list.len(items[i].data)
+        }
+        ns = host.mono_ns(clock) - begin
+        perf_ctl(d, dir, "disable\n")?
+    } else if op == "decode-large" {
+        let items = load_tagged_strings(d, "large.b58")?
+        perf_ctl(d, dir, "enable\n")?
+        let begin = host.mono_ns(clock)
+        for i in 0u64 .. list.len(items) {
+            let v = encodings.base58.decode(items[i].text, items[i].alpha)
+                ?=> |_| "decode-large err"
+            acc = fold_bytes(acc, v)
+            units += list.len(v)
+        }
+        ns = host.mono_ns(clock) - begin
+        perf_ctl(d, dir, "disable\n")?
+    } else if op == "refuse" {
+        let items = load_tagged_strings(d, "invalid.bin")?
+        perf_ctl(d, dir, "enable\n")?
+        let begin = host.mono_ns(clock)
+        for _ in 0u64 .. REFUSE_PASSES {
+            for i in 0u64 .. list.len(items) {
+                match encodings.base58.decode(items[i].text, items[i].alpha) {
+                    Ok(_) => return Error("invalid input accepted during refuse"),
+                    Error(e) => match e {
+                        encodings.base58.InvalidDigit() => {},
+                    },
+                }
+                acc = mix64(acc, i)
+                units += 1
+            }
+        }
+        ns = host.mono_ns(clock) - begin
+        perf_ctl(d, dir, "disable\n")?
+    } else {
+        return Error("unknown operation \(op)")
+    }
+
+    let digest = std.sha256.hex(string.as_bytes("\(units):\(acc)"))
+    stdout.write(
+        out, "{\"op\":\"\(op)\",\"units\":\(units),\"digest\":\"\(digest)\",\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| "cannot write output"
+    Ok(())
+}
