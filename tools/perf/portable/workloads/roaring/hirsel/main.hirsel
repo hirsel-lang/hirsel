@@ -34,6 +34,8 @@ type Set = collections.roaring.Roaring
 
 type Op = And | Or | Xor | Diff
 
+type Work = Combine(Op) | Lookup(List[List[u32]])
+
 fn apply(a: Set, b: Set, op: Op) -> Set {
     match op {
         And => collections.roaring.intersect(a, b),
@@ -115,6 +117,56 @@ fn check(d: Dir, path: String, sets: List[Set], op: Op) -> Result[u64, String] w
     Ok(live)
 }
 
+// Each set's values in a fixed stride order, to look up in the set before it.
+fn probes(sets: List[Set]) -> List[List[u32]] {
+    let mut out: List[List[u32]] = []
+    for i in 1u64 .. list.len(sets) {
+        let xs = collections.roaring.to_list(sets[i])
+        let mut row: List[u32] = list.with_capacity(list.len(xs))
+        for j in 0u64 .. list.len(xs) {
+            list.push(mut row, xs[j * 2654435761 % list.len(xs)])
+        }
+        list.push(mut out, take row)
+    }
+    take out
+}
+
+// The intersection answers hold exactly the values every lookup must find.
+fn shared_values(d: Dir, path: String, pairs: u64) -> Result[u64, String] waits {
+    let mut raw: Bytes = []
+    std.file.read(d, mut raw, path) ?=> |_| string.from("answers")
+    let mut at = 0u64
+    let mut total = 0u64
+    for _ in 0u64 .. pairs {
+        let n: u64 = int.widen(word(raw, mut at)?)
+        if n > (list.len(raw) - at) / 4 {
+            return Error("answer length")
+        }
+        total += n
+        at += n * 4
+    }
+    if at != list.len(raw) {
+        return Error("extra answers")
+    }
+    Ok(total)
+}
+
+fn look_up(sets: List[Set], rows: List[List[u32]], passes: u64) -> u64 {
+    let mut hits = 0u64
+    for _ in 0u64 .. passes {
+        for i in 0u64 .. list.len(rows) {
+            for x in rows[i] {
+                hits += if collections.roaring.contains(sets[i], x) {
+                    1
+                } else {
+                    0
+                }
+            }
+        }
+    }
+    hits
+}
+
 fn measure(sets: List[Set], op: Op, passes: u64) -> u64 {
     let mut live = 0u64
     for _ in 0u64 .. passes {
@@ -138,19 +190,23 @@ fn run(argv: Args, d: Dir, c: Clock, out: Stdout) -> Result[(), String] waits {
     let Some(text) = args.get(argv, 2) else {
         return Error("passes")
     }
-    let op = match name {
-        "and" => And,
-        "or" => Or,
-        "xor" => Xor,
-        "diff" => Diff,
-        _ => return Error("operation"),
-    }
     let passes: u64 = int.parse(text) ?=> |_| string.from("passes")
     if passes == 0 || passes > 1000000 {
         return Error("passes")
     }
     let sets = load(d, path)?
-    let expected = check(d, "\(path).\(name)", sets, op)?
+    let work = match name {
+        "and" => Combine(And),
+        "or" => Combine(Or),
+        "xor" => Combine(Xor),
+        "diff" => Combine(Diff),
+        "contains" => Lookup(probes(sets)),
+        _ => return Error("operation"),
+    }
+    let expected = match work {
+        Combine(op) => check(d, "\(path).\(name)", sets, op)?,
+        Lookup(_) => shared_values(d, "\(path).and", list.len(sets) - 1)?,
+    }
     let mut fifo = false
     if let Some(dir) = args.get(argv, 3) {
         fifo = result.is_ok(std.dir.stat(d, "\(dir)/perf.ctl"))
@@ -159,7 +215,10 @@ fn run(argv: Args, d: Dir, c: Clock, out: Stdout) -> Result[(), String] waits {
         }
     }
     let start = host.mono_ns(c)
-    let live = measure(sets, op, passes)
+    let live = match work {
+        Combine(op) => measure(sets, op, passes),
+        Lookup(rows) => look_up(sets, rows, passes),
+    }
     let ns = host.mono_ns(c) - start
     if fifo {
         let dir = option.unwrap(args.get(argv, 3))
@@ -169,8 +228,17 @@ fn run(argv: Args, d: Dir, c: Clock, out: Stdout) -> Result[(), String] waits {
     if live != expected * passes {
         return Error("iteration mismatch")
     }
-    stdout.write(out, "{\"pairs\":\(pairs),\"nonempty\":\(live),\"kernel_ns\":\(ns)}\n")
-        ?=> |_| string.from("stdout")
+    let line = match work {
+        Combine(_) => "{\"pairs\":\(pairs),\"nonempty\":\(live),\"kernel_ns\":\(ns)}\n",
+        Lookup(rows) => {
+            let mut each = 0u64
+            for row in rows {
+                each += list.len(row)
+            }
+            "{\"lookups\":\(each * passes),\"hits\":\(live),\"kernel_ns\":\(ns)}\n"
+        },
+    }
+    stdout.write(out, line) ?=> |_| string.from("stdout")
     Ok(())
 }
 

@@ -123,6 +123,18 @@ static row read_row(FILE *f) {
     return x;
 }
 
+// Each value once, in a fixed stride order.
+static row probes(const roaring_bitmap_t *b) {
+    row x = {NULL, (uint32_t)roaring_bitmap_get_cardinality(b)};
+    uint32_t *v = malloc(((size_t)x.n + 1) * 4);
+    x.v = malloc(((size_t)x.n + 1) * 4);
+    require(v && x.v, "allocation");
+    roaring_bitmap_to_uint32_array(b, v);
+    for (uint64_t j = 0; j < x.n; ++j) x.v[j] = v[j * 2654435761u % x.n];
+    free(v);
+    return x;
+}
+
 static uint64_t now(void) {
     struct timespec t;
     require(!clock_gettime(CLOCK_MONOTONIC, &t), "clock");
@@ -141,8 +153,8 @@ int main(int argc, char **argv) {
         return 0;
     }
     require(argc == 4 || argc == 6, "input op passes [ctl ack]");
-    int op = 0;
-    while (op < 4 && strcmp(names[op], argv[2])) ++op;
+    int op = 0, lookup = !strcmp(argv[2], "contains");
+    while (!lookup && op < 4 && strcmp(names[op], argv[2])) ++op;
     require(op < 4, "operation");
     int passes = atoi(argv[3]);
     require(passes > 0 && passes <= 1000000, "passes");
@@ -160,11 +172,13 @@ int main(int argc, char **argv) {
     }
     require(fgetc(input) == EOF && !fclose(input), "end of input");
     char path[4096];
-    require(snprintf(path, sizeof(path), "%s.%s", argv[1], argv[2]) < 4096, "path");
+    require(snprintf(path, sizeof(path), "%s.%s", argv[1], names[op]) < 4096, "path");
     FILE *answers = fopen(path, "rb");
     require(answers != NULL, "answers");
     operation apply = ops[op];
-    uint64_t expected = 0;
+    uint64_t expected = 0, lookups = 0;
+    row *rows = calloc(n, sizeof(*rows));
+    require(rows != NULL, "allocation");
     for (uint32_t i = 1; i < n; ++i) {
         row want = read_row(answers);
         roaring_bitmap_t *r = apply(sets[i - 1], sets[i]);
@@ -173,7 +187,11 @@ int main(int argc, char **argv) {
         require(got != NULL, "allocation");
         roaring_bitmap_to_uint32_array(r, got);
         require(!memcmp(want.v, got, want.n * 4ull), "value mismatch");
-        expected += want.n != 0;
+        expected += lookup ? want.n : want.n != 0;
+        if (lookup) {
+            rows[i] = probes(sets[i]);
+            lookups += rows[i].n;
+        }
         roaring_bitmap_free(r);
         free(got);
         free(want.v);
@@ -184,7 +202,10 @@ int main(int argc, char **argv) {
     if (fifo) require(!perf_toggle(argv[4], argv[5], "enable\n"), "enable");
     uint64_t start = now();
     for (int pass = 0; pass < passes; ++pass) {
-        for (uint32_t i = 1; i < n; ++i) {
+        for (uint32_t i = 1; i < n && lookup; ++i)
+            for (uint32_t j = 0; j < rows[i].n; ++j)
+                live += roaring_bitmap_contains(sets[i - 1], rows[i].v[j]);
+        for (uint32_t i = 1; i < n && !lookup; ++i) {
             roaring_bitmap_t *r = apply(sets[i - 1], sets[i]);
             live += !roaring_bitmap_is_empty(r);
             roaring_bitmap_free(r);
@@ -193,8 +214,15 @@ int main(int argc, char **argv) {
     uint64_t ns = now() - start;
     if (fifo) require(!perf_toggle(argv[4], argv[5], "disable\n"), "disable");
     require(live == expected * passes, "iteration mismatch");
-    printf("{\"pairs\":%" PRIu64 ",\"nonempty\":%" PRIu64 ",\"kernel_ns\":%" PRIu64 "}\n",
+    if (lookup)
+        printf("{\"lookups\":%" PRIu64 ",\"hits\":%" PRIu64 ",\"kernel_ns\":%" PRIu64 "}\n",
+               lookups * passes, live, ns);
+    else printf("{\"pairs\":%" PRIu64 ",\"nonempty\":%" PRIu64 ",\"kernel_ns\":%" PRIu64 "}\n",
            (uint64_t)(n - 1) * passes, live, ns);
-    for (uint32_t i = 0; i < n; ++i) roaring_bitmap_free(sets[i]);
+    for (uint32_t i = 0; i < n; ++i) {
+        roaring_bitmap_free(sets[i]);
+        free(rows[i].v);
+    }
+    free(rows);
     free(sets);
 }

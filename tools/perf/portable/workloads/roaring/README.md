@@ -2,7 +2,7 @@
 
 Run `bash hirsel-perf/run --rows roaring` in the unpacked x86-64 Linux bundle.
 GCC, GNU Make and coreutils are required. The driver uses
-[collections](https://github.com/hirsel-lang/collections/tree/7c4e288163ca65586e291dcf74976091ecdac19b)
+[collections](https://github.com/hirsel-lang/collections/tree/39f6ee6e9faf1e6a2f771c2331d9771d44abd19b)
 from the bundled `hirsel/collections.hpkg`. Setup pins the archive by root in
 the isolated driver before the frozen build. The shared performance workspace
 keeps its existing collections dependency. To refresh the archive, run
@@ -17,7 +17,10 @@ eight original files from its `benchmarks/realdata` are under the upstream
 [license](third_party/croaring/LICENSE).
 
 The sample includes one adjacent pair per dataset. Setup also checks empty,
-dense, run and sparse inputs across 65535 and 65536. To use the full corpus,
+dense, run and sparse inputs across 65535 and 65536. The upstream samples hold
+at most 92 values per set, so the `contains` rows use three generated pairs of
+sixteen chunks each: `arrays`, `bitmaps` and `spans`, named after the containers
+they build. To use the full corpus,
 set `data` to the pinned checkout's absolute `benchmarks/realdata` directory
 and run the following in the setup directory under Bash.
 
@@ -27,7 +30,7 @@ for d in census-income census-income_srt weather_sept_85 weather_sept_85_srt; do
     files=("$data/$d/$d.csv"{0..199}.txt)
     sha256sum "${files[@]}"
     ./croaring prepare "$d" "${files[@]}"
-    for op in and or xor diff; do
+    for op in and or xor diff contains; do
         ./croaring "$d" "$op" 10
         ./hirsel "$d" "$op" 10
     done
@@ -41,5 +44,7 @@ merging the two sorted lists. Each program builds and run-optimizes all inputs,
 then checks the length and every ascending value against these answers before
 starting its clock or enabling counters. Each pass materializes and disposes
 one result per pair, counting nonempty results. Operations are intersection,
-union, exclusive-or and left difference. Both engines use one thread.
+union, exclusive-or and left difference. `contains` looks up every value of the
+second set in the first, in a fixed stride order, and must find as many as the
+intersection answer holds. Both engines use one thread.
 Hirsel retains bounds and arithmetic checks. C uses upstream release settings.

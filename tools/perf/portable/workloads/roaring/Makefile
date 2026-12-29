@@ -4,6 +4,10 @@ sources := $(wildcard $(peer)/src/*.c $(peer)/src/containers/*.c)
 croaring: $(root)peer.c $(sources)
 	gcc -O3 -DNDEBUG -I$(peer)/include -I$(peer)/src $^ -o $@
 
+# Two sets over sixteen chunks: a value joins both, the first or the second set with chance 1/rate each.
+draw = awk -v rate=$(1) 'BEGIN { x = 1; for (v = 0; v < 1048576; ++v) { x = x * 16807 % 2147483647; k = x % rate; \
+	if (k < 2) print v > "$(2).1"; if (k == 0 || k == 2) print v > "$(2).2" } }'
+
 .PHONY: samples
 samples: croaring
 	./croaring prepare census-income $(root)samples/census-income.csv1.txt $(root)samples/census-income.csv2.txt
@@ -15,3 +19,10 @@ samples: croaring
 	seq 65000 67000 > runs
 	printf '%s\n' 1 65535 65536 65537 4294967295 > sparse
 	./croaring prepare shapes empty dense runs sparse empty
+	$(call draw,64,arrays)
+	./croaring prepare arrays arrays.1 arrays.2
+	$(call draw,16,bitmaps)
+	./croaring prepare bitmaps bitmaps.1 bitmaps.2
+	awk 'BEGIN { x = 1; for (v = 0; v < 1048576; ++v) { x = x * 16807 % 2147483647; on = x % 128 ? on : !on; \
+		if (on) { print v > "spans.1"; print v + 64 > "spans.2" } } }'
+	./croaring prepare spans spans.1 spans.2
