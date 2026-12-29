@@ -324,6 +324,34 @@ def catalog(op, args):
         return list(signing['required_jobs']().values())
     if op == 'check-workflows':
         return signing['check_workflow_jobs'](Path(args[0]) if args else None)
+    if op == 'parse-workflow':
+        return signing['_parse_workflow_jobs'](Path(args[0]))
+    if op == 'receipt-zip-bomb':
+        import struct
+        import zipfile
+        expanded_size = int(args[0]) if args else 16385
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+            info = zipfile.ZipInfo('qualified.json', date_time=(2026, 1, 1, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            zf.writestr(info, b'\x00' * expanded_size)
+        raw = bytearray(buf.getvalue())
+        assert len(raw) <= 65536
+        # Spoof uncompressed_size in both the local file header and central directory header to 100.
+        assert raw[0:4] == b'PK\x03\x04'
+        raw[22:26] = struct.pack('<I', 100)
+        cd = raw.index(b'PK\x01\x02')
+        raw[cd + 24:cd + 28] = struct.pack('<I', 100)
+        bomb = bytes(raw)
+        with zipfile.ZipFile(io.BytesIO(bomb)) as check_zf:
+            assert check_zf.namelist() == ['qualified.json']
+            assert check_zf.infolist()[0].file_size == 100
+        signing['api'] = lambda _path: {
+            'artifacts': [{'id': 9, 'name': 'qualified-v1.2.3-attempt-1', 'expired': False, 'size_in_bytes': len(bomb)}]
+        }
+        signing['api_bytes'] = lambda _path: bomb
+        return signing['receipt'](42, 'qualified-v1.2.3-attempt-1', '.github/workflows/release.yml',
+                                  'refs/tags/v1.2.3', 'a' * 40)
     if op == 'evidence':
         signing.update(api=settings['api'].__getitem__, receipt=lambda *words: trace(*words) or settings['receipt'])
         return signing['evidence'](args[0], args[1], int(args[2]))
@@ -624,8 +652,233 @@ def archive(op, args):
                            limit=int(limit), expanded_limit=int(expanded[0]) if expanded else pack["MAX_HOST_EXPANDED_BYTES"])
         return len(gzip.decompress(Path(name).read_bytes()))
     elif op == 'docs':
+        verifier = None
+        if len(args) > 2:
+            verifier = Path(os.environ['HIRSEL_RELEASE_TOOL']) if args[2] == 'release' else Path(args[2])
         pack['verify_docs_sidecar'](prefix, json.loads(args[0]), args[1], require_signed=True,
-                                    verifier=Path(args[2]) if len(args) > 2 else None)
+                                    verifier=verifier)
+    elif op == 'docs-cli':
+        proc = subprocess.run([sys.executable, '-B', str(DIST / 'pack-release'), *args],
+                              capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise ValueError((proc.stderr or proc.stdout).strip())
+        return proc.stdout.strip()
+    elif op == 'member-checks':
+        import io
+        import release_record
+
+        def make_tar(members):
+            path = Path('members.tar.gz')
+            with tarfile.open(path, 'w:gz') as tf:
+                for name, body, mode in members:
+                    info = tarfile.TarInfo(name)
+                    info.size = len(body)
+                    info.mode = mode
+                    tf.addfile(info, io.BytesIO(body))
+            return path
+
+        kind = args[0]
+        if kind == 'valid-prefix':
+            arc = make_tar([
+                ('././bin/tool', b'#!/bin/sh\n', 0o755),
+                ('././LICENSE', b'MIT\n', 0o644),
+                ('././licenses/NOTICES.md', b'Attribution\n', 0o644),
+            ])
+            release_record.check_archive_executables(arc, ['bin/tool'])
+            release_record.check_notices(arc, {'LICENSE': b'MIT\n', 'licenses/NOTICES.md': b'Attribution\n'})
+            return 'ok'
+        if kind == 'dup-exec-exact':
+            arc = make_tar([('bin/tool', b'a', 0o755), ('bin/tool', b'b', 0o755)])
+            release_record.check_archive_executables(arc, ['bin/tool'])
+        elif kind == 'dup-exec-prefix':
+            arc = make_tar([('./bin/tool', b'a', 0o755), ('././bin/tool', b'b', 0o755)])
+            release_record.check_archive_executables(arc, ['bin/tool'])
+        elif kind == 'dup-exec-empty-expected':
+            arc = make_tar([('./a', b'1', 0o644), ('././a', b'2', 0o644)])
+            release_record.check_archive_executables(arc, [])
+        elif kind == 'dup-notice-prefix':
+            arc = make_tar([
+                ('LICENSE', b'MIT\n', 0o644),
+                ('././LICENSE', b'OTHER\n', 0o644),
+                ('licenses/NOTICES.md', b'Attribution\n', 0o644),
+            ])
+            release_record.check_notices(arc, {'LICENSE': b'MIT\n', 'licenses/NOTICES.md': b'Attribution\n'})
+        else:
+            raise ValueError(kind)
+    elif op == 'pack-fallback-repro':
+        import tempfile
+        kind, target = args
+        with tempfile.TemporaryDirectory() as raw:
+            td = Path(raw)
+            tree = td / 'tree'
+            (tree / 'bin').mkdir(parents=True)
+            (tree / 'bin/tool').write_bytes(b'#!/bin/sh\necho hi\n')
+            os.chmod(tree / 'bin/tool', 0o775)
+            (tree / 'data.txt').write_bytes(b'hello world\n')
+            os.chmod(tree / 'data.txt', 0o664)
+            os.symlink('tool', tree / 'bin/link')
+            os.chmod(tree, 0o775)
+            out1, out2 = td / 'one.tar.gz', td / 'two.tar.gz'
+            old_tar_opt, old_gzip = os.environ.get('TAR_OPTIONS'), os.environ.get('GZIP')
+            try:
+                os.environ['TAR_OPTIONS'] = '--invalid-poisoned-option'
+                os.environ['GZIP'] = '-9 --invalid-poisoned-option'
+                pack['pack_asset'](tree, out1, pack[kind], target, archive_cache=None, limit=1048576)
+                os.utime(tree / 'data.txt', (1700000100, 1700000100))
+                os.utime(tree / 'bin/tool', (1700000200, 1700000200))
+                os.chmod(tree / 'data.txt', 0o666)
+                os.environ['TAR_OPTIONS'] = '--verbose'
+                os.environ['GZIP'] = '-1'
+                pack['pack_asset'](tree, out2, pack[kind], target, archive_cache=None, limit=1048576)
+            finally:
+                if old_tar_opt is None:
+                    os.environ.pop('TAR_OPTIONS', None)
+                else:
+                    os.environ['TAR_OPTIONS'] = old_tar_opt
+                if old_gzip is None:
+                    os.environ.pop('GZIP', None)
+                else:
+                    os.environ['GZIP'] = old_gzip
+            b1, b2 = out1.read_bytes(), out2.read_bytes()
+            if b1 != b2:
+                raise ValueError('fallback pack_asset output is not deterministic')
+            with tarfile.open(out1, 'r:gz') as tf:
+                for member in tf.getmembers():
+                    if member.uid != 0 or member.gid != 0 or member.mtime != 0:
+                        raise ValueError(f'non-normalized tar metadata on {member.name}')
+                    if not member.issym() and (member.mode & 0o022):
+                        raise ValueError(f'unsafe tar mode {oct(member.mode)} on {member.name}')
+            return 'ok'
+    elif op == 'validate-install':
+        import base64
+        import tempfile
+        mode = args[0]
+        tag = 'v1.2.3'
+        target = 'x86_64-unknown-linux-gnu'
+        archive_name = f'hirsel-{tag}-{target}.tar.gz'
+        archive_sha = hashlib.sha256(b'linux-archive').hexdigest()
+        other_sha = hashlib.sha256(b'other-archive').hexdigest()
+        mac_sha = hashlib.sha256(b'mac-archive').hexdigest()
+        launcher_body = b'#!/bin/sh\nprintf "hirsel 1.2.3 (0123456789)\\n"\n'
+        launcher_sha = hashlib.sha256(launcher_body).hexdigest()
+        with tempfile.TemporaryDirectory() as raw:
+            td = Path(raw)
+            mock_bin = td / 'bin'
+            assets = td / 'assets'
+            home = td / 'home'
+            mock_bin.mkdir()
+            assets.mkdir()
+            home.mkdir()
+            (mock_bin / 'uname').write_text(
+                '#!/bin/sh\ncase "$1" in -s) echo Linux;; -m) echo x86_64;; *) exit 1;; esac\n'
+            )
+            os.chmod(mock_bin / 'uname', 0o755)
+            (mock_bin / 'gh').write_text(
+                '#!/bin/sh\nset -eu\nshift 3\ndir=""\nwhile [ "$#" -gt 0 ]; do\n'
+                '  case "$1" in\n'
+                '    --repo) shift 2;;\n'
+                '    --dir) dir=$2; shift 2;;\n'
+                '    -p) name=$2; shift 2\n'
+                '        [ -f "$MOCK_ASSETS/$name" ] || exit 1\n'
+                '        cp "$MOCK_ASSETS/$name" "$dir/$name";;\n'
+                '    *) shift;;\n'
+                '  esac\ndone\n'
+            )
+            os.chmod(mock_bin / 'gh', 0o755)
+            has_darwin = mode in ('dual-inventory', 'mutated-dual-inventory', 'missing-macos-sums')
+            hosts = [{
+                'host': target,
+                'name': archive_name,
+                'sha256': archive_sha,
+                'assets': [{'role': 'launcher', 'name': f'hirsel-launcher-{target}', 'sha256': launcher_sha}],
+            }]
+            if has_darwin:
+                hosts.append({
+                    'host': 'aarch64-apple-darwin',
+                    'name': f'hirsel-{tag}-aarch64-apple-darwin.tar.gz',
+                    'sha256': mac_sha,
+                    'assets': [{'role': 'launcher', 'name': 'hirsel-launcher-aarch64-apple-darwin', 'sha256': launcher_sha}],
+                })
+            installer_body = (
+                '#!/bin/sh\nset -eu\n'
+                'mkdir -p "$HIRSEL_INSTALL_DIR/.install" "$HIRSEL_INSTALL_DIR/bin" '
+                f'"$HIRSEL_INSTALL_DIR/toolchains/{tag}/{target}/{archive_sha}"\n'
+                'cp "$MOCK_ASSETS/default.json" "$HIRSEL_INSTALL_DIR/.install/default.json"\n'
+                'cp "$MOCK_ASSETS/record.json" "$HIRSEL_INSTALL_DIR/.install/record-$(cat "$MOCK_ASSETS/record.sha").json"\n'
+                'cp "$MOCK_ASSETS/launcher" "$HIRSEL_INSTALL_DIR/bin/hirsel"\n'
+                'chmod 755 "$HIRSEL_INSTALL_DIR/bin/hirsel"\n'
+            ).encode()
+            installer_sha = hashlib.sha256(installer_body).hexdigest()
+            linux_sums = (
+                f'{installer_sha}  install.sh\n'
+                f'{archive_sha}  {archive_name}\n'
+                f'{other_sha}  hirsel-{tag}-aarch64-unknown-linux-gnu.tar.gz\n'
+            ).encode()
+            macos_sums = f'{mac_sha}  hirsel-{tag}-aarch64-apple-darwin.tar.gz\n'.encode()
+            signed_sums = linux_sums + macos_sums if has_darwin else linux_sums
+            payload = json.dumps({
+                'schema': 3,
+                'tag': tag,
+                'commit': 'a' * 40,
+                'published_at': 1700000000,
+                'sums_sha256': hashlib.sha256(signed_sums).hexdigest(),
+                'hosts': hosts,
+            }, separators=(',', ':')).encode()
+            rec_sha = hashlib.sha256(payload).hexdigest()
+            (assets / 'install.sh').write_bytes(installer_body)
+            (assets / 'launcher').write_bytes(launcher_body)
+            (assets / 'default.json').write_text(json.dumps({'record': rec_sha}))
+            (assets / 'record.sha').write_text(rec_sha)
+            (assets / 'record.json').write_text(json.dumps({'payload': base64.b64encode(payload).decode()}))
+            if mode in ('mutated-linux-only', 'mutated-dual-inventory'):
+                # Host archive and install.sh lines still match; only another line is tampered.
+                tampered_sha = hashlib.sha256(b'tampered-other-archive').hexdigest()
+                linux_sums = (
+                    f'{installer_sha}  install.sh\n'
+                    f'{archive_sha}  {archive_name}\n'
+                    f'{tampered_sha}  hirsel-{tag}-aarch64-unknown-linux-gnu.tar.gz\n'
+                ).encode()
+            (assets / 'SHA256SUMS').write_bytes(linux_sums)
+            if has_darwin and mode != 'missing-macos-sums':
+                (assets / 'SHA256SUMS-macos').write_bytes(macos_sums)
+            env = dict(os.environ, HOME=str(home), MOCK_ASSETS=str(assets),
+                       PATH=f'{mock_bin}:{os.environ["PATH"]}')
+            for var in ('HIRSEL_RELEASE_DIR', 'HIRSEL_CANDIDATE', 'HIRSEL_VALIDATION_RECEIPT'):
+                env.pop(var, None)
+            proc = subprocess.run(['sh', str(DIST / 'validate-install'), tag],
+                                  capture_output=True, text=True, env=env)
+            if proc.returncode != 0:
+                raise ValueError((proc.stderr or proc.stdout).strip())
+            return proc.stdout.strip()
+    elif op == 'check-installer-prev-tag':
+        import tempfile
+        raw_json = args[0]
+        with tempfile.TemporaryDirectory() as raw:
+            td = Path(raw)
+            release = td / 'release'
+            candidate = td / 'candidate'
+            (candidate / 'release').mkdir(parents=True)
+            release.mkdir()
+            (candidate / 'previous.json').write_text(raw_json)
+            recorded = td / 'recorded'
+            stub_hirsel = td / 'hirsel'
+            stub_hirsel.write_text(
+                '#!/bin/sh\nset -eu\nout=""\nwhile [ "$#" -gt 0 ]; do\n'
+                '  if [ "$1" = -o ]; then out=$2; shift 2; else shift; fi\ndone\n'
+                f'cat > "$out" <<\'EOF\'\n#!/bin/sh\nprintf \'%s\\n\' "$@" > "{recorded}"\nEOF\n'
+                'chmod 755 "$out"\n'
+            )
+            os.chmod(stub_hirsel, 0o755)
+            env = dict(os.environ, HIRSEL_BIN=str(stub_hirsel))
+            proc = subprocess.run(
+                ['sh', str(DIST / 'check-installer'), '--qualify', 'v1.2.3', str(release), str(candidate)],
+                capture_output=True, text=True, env=env,
+            )
+            if proc.returncode != 0:
+                raise ValueError((proc.stderr or proc.stdout).strip())
+            lines = recorded.read_text().splitlines()
+            # gate args: --hirsel-exec=... --qualify <work> <candidate> <prev_tag> <tag> <host>
+            return lines[4]
     elif op == 'seed-programs':
         from tools.compiler_cycle import cache
         product = hdata.release_product()

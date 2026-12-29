@@ -671,3 +671,206 @@ fn notices_collect_retains_texts_and_refuses_stale_or_missing_sources(
     assert(string.contains(bad_path, "invalid notice path"))
     Ok(())
 }
+
+fn tar_octal(mut raw: Bytes, start: u64, width: u64, value: u64) {
+    let mut n = value
+    for i in 1u64 .. width {
+        raw[start + width - 1 - i] = b'0' + int.narrow(n % 8)
+        n /= 8
+    }
+    assert(n == 0)
+}
+
+fn tar_entry(mut out: Bytes, path: String, tag: u8, mode: u64, target: String, body: Bytes) {
+    let base = list.len(out)
+    list.fill(mut out, 512, 0)
+    let name = string.as_bytes(path)
+    for i in 0u64 .. order.min(list.len(name), 100u64) {
+        out[base + i] = name[i]
+    }
+    let link = string.as_bytes(target)
+    for i in 0u64 .. order.min(list.len(link), 100u64) {
+        out[base + 157 + i] = link[i]
+    }
+    tar_octal(mut out, base + 100, 8, mode)
+    tar_octal(mut out, base + 108, 8, 0)
+    tar_octal(mut out, base + 116, 8, 0)
+    tar_octal(mut out, base + 124, 12, list.len(body))
+    tar_octal(mut out, base + 136, 12, 0)
+    out[base + 156] = tag
+    for i in 0u64 .. 8 {
+        out[base + 257 + i] = b"ustar\000"[i]
+    }
+    let mut sum = 0u64
+    for i in 0u64 .. 512 {
+        sum += if i >= 148 && i < 156 {
+            32u64
+        } else {
+            int.widen(out[base + i])
+        }
+    }
+    tar_octal(mut out, base + 148, 7, sum)
+    out[base + 155] = 32
+    if !list.is_empty(body) {
+        let len = list.len(body)
+        list.append(mut out, body)
+        let pad = (512 - len % 512) % 512
+        list.fill(mut out, pad, 0)
+    }
+}
+
+fn tar_gz(take tar: Bytes) -> Bytes {
+    let mut buf = take tar
+    list.fill(mut buf, 1024, 0)
+    let mut wire: Bytes = []
+    std.flate.encode(mut wire, Gzip, buf, option.unwrap(std.flate.checked_level(0)))
+    take wire
+}
+
+fn scan_sealed(
+    work: Dir,
+    wire: Bytes,
+    take notices: Map[String, String],
+) -> Result[(), String] waits {
+    std.file.write(work, "parity.tar.gz", wire) ?=> |_| "cannot write parity archive"
+    let mut f = std.file.open(work, "parity.tar.gz", Read) ?=> |_| "cannot open parity archive"
+    let mut s = Sealed(
+        notices: take notices,
+        files: Files(paths: [], modes: map.new()),
+        seen: map.new(),
+        link: "link/host.json",
+        metadata: [],
+        identities: [],
+        sidecar: [],
+        manifest: Null,
+    )
+    let _ = dist.archive.scan(mut f, dist.archive.DEFAULT, mut s, capture, record_member)?
+    Ok(())
+}
+
+fn parity_notices() -> Map[String, String] {
+    let mut notices: Map[String, String] = map.new()
+    map.insert(mut notices, "LICENSE", std.sha256.hex(b"license"))
+    map.insert(mut notices, "licenses/NOTICES.md", std.sha256.hex(b"notice"))
+    take notices
+}
+
+@test
+fn sealed_archive_parity_with_installer(work: Dir) -> Result[(), String] waits {
+    // Baseline valid archive: accepted by both dist.archive.verify and sealed scan.
+    let mut good: Bytes = []
+    tar_entry(mut good, ".", b'5', 493, "", b"")
+    tar_entry(mut good, "./LICENSE", b'0', 420, "", b"license")
+    tar_entry(mut good, "./licenses", b'5', 493, "", b"")
+    tar_entry(mut good, "./licenses/NOTICES.md", b'0', 420, "", b"notice")
+    tar_entry(mut good, "./bin", b'5', 493, "", b"")
+    tar_entry(mut good, "./bin/tool", b'0', 493, "", b"bin")
+    tar_entry(mut good, "./bin/alias", b'2', 511, "tool", b"")
+    let good_wire = tar_gz(take good)
+    let _ = dist.archive.verify(clone(good_wire), std.sha256.hash(good_wire), dist.archive.DEFAULT)?
+    scan_sealed(work, good_wire, parity_notices())?
+
+    // Unsafe modes, duplicate directories/symlinks, and symlink shadowing:
+    // both dist.archive.verify and sealed scan must reject every case.
+    let mut cases: List[(String, Bytes)] = []
+
+    // 1. Unsafe modes (setuid, group-writable, world-writable, symlink > 0o777)
+    for (
+        label,
+        tag,
+        mode,
+        target,
+        body,
+    ) in [
+        ("suid regular", b'0', 2541u64, "", b"bin"),
+        ("group-writable regular", b'0', 436u64, "", b"bin"),
+        ("world-writable dir", b'5', 511u64, "", b""),
+        ("sticky symlink", b'2', 1023u64, "tool", b""),
+    ] {
+        let mut tar: Bytes = []
+        tar_entry(mut tar, "./tool", b'0', 420, "", b"ok")
+        tar_entry(mut tar, "./bad", tag, mode, target, body)
+        list.push(mut cases, (clone(label), tar_gz(take tar)))
+    }
+
+    // 2. Duplicate root directory
+    let mut dup_root: Bytes = []
+    tar_entry(mut dup_root, ".", b'5', 493, "", b"")
+    tar_entry(mut dup_root, "./", b'5', 493, "", b"")
+    list.push(mut cases, ("duplicate root dir", tar_gz(take dup_root)))
+
+    // 3. Duplicate directory
+    let mut dup_dir: Bytes = []
+    tar_entry(mut dup_dir, "./bin", b'5', 493, "", b"")
+    tar_entry(mut dup_dir, "./bin", b'5', 493, "", b"")
+    list.push(mut cases, ("duplicate dir", tar_gz(take dup_dir)))
+
+    // 4. Duplicate symlink
+    let mut dup_link: Bytes = []
+    tar_entry(mut dup_link, "./tool", b'0', 493, "", b"ok")
+    tar_entry(mut dup_link, "./alias", b'2', 511, "tool", b"")
+    tar_entry(mut dup_link, "./alias", b'2', 511, "tool", b"")
+    list.push(mut cases, ("duplicate symlink", tar_gz(take dup_link)))
+
+    // 5. Symlink before regular file at same path
+    let mut link_then_reg: Bytes = []
+    tar_entry(mut link_then_reg, "./other", b'0', 420, "", b"ok")
+    tar_entry(mut link_then_reg, "./tool", b'2', 511, "other", b"")
+    tar_entry(mut link_then_reg, "./tool", b'0', 493, "", b"bin")
+    list.push(mut cases, ("symlink before regular", tar_gz(take link_then_reg)))
+
+    // 6. Regular file before symlink at same path
+    let mut reg_then_link: Bytes = []
+    tar_entry(mut reg_then_link, "./other", b'0', 420, "", b"ok")
+    tar_entry(mut reg_then_link, "./tool", b'0', 493, "", b"bin")
+    tar_entry(mut reg_then_link, "./tool", b'2', 511, "other", b"")
+    list.push(mut cases, ("regular before symlink", tar_gz(take reg_then_link)))
+
+    // 7. Directory shadowing regular file (both orders)
+    let mut dir_then_reg: Bytes = []
+    tar_entry(mut dir_then_reg, "./tool", b'5', 493, "", b"")
+    tar_entry(mut dir_then_reg, "./tool", b'0', 493, "", b"bin")
+    list.push(mut cases, ("dir before regular", tar_gz(take dir_then_reg)))
+
+    let mut reg_then_dir: Bytes = []
+    tar_entry(mut reg_then_dir, "./tool", b'0', 493, "", b"bin")
+    tar_entry(mut reg_then_dir, "./tool", b'5', 493, "", b"")
+    list.push(mut cases, ("regular before dir", tar_gz(take reg_then_dir)))
+
+    // 8. Symlink shadowing a required notice (both orders)
+    let mut notice_then_link: Bytes = []
+    tar_entry(mut notice_then_link, "./other", b'0', 420, "", b"ok")
+    tar_entry(mut notice_then_link, "./LICENSE", b'0', 420, "", b"license")
+    tar_entry(mut notice_then_link, "./LICENSE", b'2', 511, "other", b"")
+    list.push(mut cases, ("notice before symlink", tar_gz(take notice_then_link)))
+
+    let mut link_then_notice: Bytes = []
+    tar_entry(mut link_then_notice, "./other", b'0', 420, "", b"ok")
+    tar_entry(mut link_then_notice, "./LICENSE", b'2', 511, "other", b"")
+    tar_entry(mut link_then_notice, "./LICENSE", b'0', 420, "", b"license")
+    list.push(mut cases, ("symlink before notice", tar_gz(take link_then_notice)))
+
+    // 9. Symlink at parent directory shadowing child notice (both orders)
+    let mut link_parent_first: Bytes = []
+    tar_entry(mut link_parent_first, "./other", b'0', 420, "", b"ok")
+    tar_entry(mut link_parent_first, "./licenses", b'2', 511, "other", b"")
+    tar_entry(mut link_parent_first, "./licenses/NOTICES.md", b'0', 420, "", b"notice")
+    list.push(mut cases, ("symlink parent before child", tar_gz(take link_parent_first)))
+
+    let mut child_before_link_parent: Bytes = []
+    tar_entry(mut child_before_link_parent, "./other", b'0', 420, "", b"ok")
+    tar_entry(mut child_before_link_parent, "./licenses/NOTICES.md", b'0', 420, "", b"notice")
+    tar_entry(mut child_before_link_parent, "./licenses", b'2', 511, "other", b"")
+    list.push(mut cases, ("child before symlink parent", tar_gz(take child_before_link_parent)))
+
+    for (label, wire) in cases {
+        let digest = std.sha256.hash(wire)
+        if result.is_ok(dist.archive.verify(clone(wire), digest, dist.archive.DEFAULT)) {
+            return Error("dist.archive.verify accepted \(label)")
+        }
+        if result.is_ok(scan_sealed(work, clone(wire), parity_notices())) {
+            return Error("sealed scan accepted \(label)")
+        }
+    }
+    Ok(())
+}

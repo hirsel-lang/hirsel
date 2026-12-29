@@ -20,6 +20,7 @@ import tempfile
 from urllib.parse import quote
 from urllib.request import urlopen
 from zipfile import BadZipFile, ZipFile
+import zlib
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -60,8 +61,38 @@ def required_jobs():
     return jobs
 
 
-def _unquote(value):
+def _strip_yaml_comment(value):
     value = value.strip()
+    if not value:
+        return value
+    if value[0] == "'":
+        i = 1
+        while i < len(value):
+            if value[i] == "'":
+                if i + 1 < len(value) and value[i + 1] == "'":
+                    i += 2
+                    continue
+                return value[:i + 1]
+            i += 1
+        return value
+    if value[0] == '"':
+        i = 1
+        while i < len(value):
+            if value[i] == "\\" and i + 1 < len(value):
+                i += 2
+                continue
+            if value[i] == '"':
+                return value[:i + 1]
+            i += 1
+        return value
+    for i, ch in enumerate(value):
+        if ch == "#" and (i == 0 or value[i - 1] in (" ", "\t")):
+            return value[:i].rstrip()
+    return value
+
+
+def _unquote(value):
+    value = _strip_yaml_comment(value)
     if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
         return value[1:-1]
     return value
@@ -73,14 +104,14 @@ def _parse_workflow_jobs(path):
     in_with = False
     current = None
     for line in Path(path).read_text().splitlines():
-        if line == "jobs:":
+        if re.match(r"^jobs:\s*(?:#.*)?$", line):
             in_jobs = True
             continue
-        if in_jobs and line and not line.startswith(" "):
+        if in_jobs and line and not line.startswith((" ", "#")):
             break
-        if not in_jobs:
+        if not in_jobs or line.lstrip().startswith("#"):
             continue
-        if match := re.match(r"^  ([A-Za-z0-9_-]+):\s*$", line):
+        if match := re.match(r"^  ([A-Za-z0-9_-]+):\s*(?:#.*)?$", line):
             current = {"id": match.group(1), "release_cut": False}
             jobs.append(current)
             in_with = False
@@ -88,12 +119,13 @@ def _parse_workflow_jobs(path):
             if match := re.match(r"^    (name|uses|if):\s*(.+)$", line):
                 in_with = False
                 key = match.group(1)
-                current[key] = _unquote(match.group(2)) if key in ("name", "uses") else match.group(2).strip()
-            elif re.match(r"^    with:\s*$", line):
+                raw = _strip_yaml_comment(match.group(2))
+                current[key] = _unquote(raw) if key in ("name", "uses") else raw
+            elif re.match(r"^    with:\s*(?:#.*)?$", line):
                 in_with = True
             elif re.match(r"^    [A-Za-z0-9_-]+:", line):
                 in_with = False
-            elif in_with and re.match(r"^      release_cut:\s*true\s*$", line):
+            elif in_with and re.match(r"^      release_cut:\s*true\s*(?:#.*)?$", line):
                 current["release_cut"] = True
     return jobs
 
@@ -144,11 +176,17 @@ def receipt(run_id, name, workflow, ref, commit):
     matches = [a for a in artifacts if a["name"] == name and not a["expired"]]
     check(len(matches) == 1 and matches[0]["size_in_bytes"] <= 65536, "missing qualification receipt artifact")
     blob = api_bytes(f"actions/artifacts/{matches[0]['id']}/zip")
-    with ZipFile(io.BytesIO(blob)) as archive:
-        check(len(blob) <= 65536 and archive.namelist() == ["qualified.json"]
-              and archive.infolist()[0].file_size <= 16384,
-              "unexpected qualification artifact inventory")
-        raw = archive.read("qualified.json")
+    check(len(blob) <= 65536, "unexpected qualification artifact inventory")
+    try:
+        with ZipFile(io.BytesIO(blob)) as archive:
+            check(archive.namelist() == ["qualified.json"]
+                  and archive.infolist()[0].file_size <= 16384,
+                  "unexpected qualification artifact inventory")
+            with archive.open("qualified.json") as member:
+                raw = member.read(16384 + 1)
+            check(len(raw) <= 16384, "unexpected qualification artifact inventory")
+    except (BadZipFile, zlib.error) as error:
+        raise ValueError("unexpected qualification artifact inventory") from error
     with tempfile.TemporaryDirectory(prefix="hirsel-qualification-", dir=scratch_parent()) as directory:
         path = Path(directory) / "qualified.json"
         path.write_bytes(raw)

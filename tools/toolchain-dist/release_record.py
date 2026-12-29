@@ -77,14 +77,21 @@ def archive_notices(commit):
     return result
 
 
+def _normalize_member_name(name):
+    while name.startswith('./'):
+        name = name[2:]
+    return '.' if name == '' else name
+
+
 def check_archive_executables(path, required_executables):
     expected = set(required_executables)
-    if not expected:
-        return
     seen = set()
+    seen_members = set()
     with tarfile.open(path, 'r|gz') as archive:
         for member in archive:
-            name = member.name.removeprefix('./')
+            name = _normalize_member_name(member.name)
+            check(name not in seen_members, f"duplicate archive member: {name}")
+            seen_members.add(name)
             if name in expected:
                 check(member.isreg() and (member.mode & 0o100) != 0,
                       f"required executable {name} must be an executable regular file in archive")
@@ -100,7 +107,7 @@ def check_notices(path, notices, *, seed=False, required_executables=()):
     seen_execs = set()
     with tarfile.open(path, 'r|gz') as archive:
         for member in archive:
-            name = member.name.removeprefix('./')
+            name = _normalize_member_name(member.name)
             check(name not in seen_members, f"duplicate archive member: {name}")
             seen_members.add(name)
             check(member.offset_data + member.size <= MAX_HOST_EXPANDED_BYTES, "oversized archive")
