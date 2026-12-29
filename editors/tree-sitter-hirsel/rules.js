@@ -98,6 +98,7 @@ module.exports = (name, entry, data = false) => grammar({
   conflicts: $ => [
     [$.let_statement, $._pattern_atom],
     [$.binding_pattern],
+    [$.wildcard_pattern],
   ],
 
   rules: {
@@ -345,8 +346,8 @@ module.exports = (name, entry, data = false) => grammar({
     binding_pattern: $ => prec(1, seq(
       optional(seq('take', optional('mut'))), field('name', choice($.identifier, alias('bound', $.identifier))),
     )),
-    mut_pattern: $ => seq('mut', field('name', $.identifier)),
-    wildcard_pattern: _ => '_',
+    mut_pattern: $ => seq('mut', choice(field('name', $.identifier), '_')),
+    wildcard_pattern: $ => prec(1, seq(optional(seq('take', optional('mut'))), '_')),
     literal_pattern: $ => $._scalar,
     range_pattern: $ => seq(field('start', $._scalar), '..=', field('end', $._scalar)),
     tuple_pattern: $ => seq('(', commaList($._pattern), ')'),
