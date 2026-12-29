@@ -246,6 +246,7 @@ builds.
 | `hirsel optimize select DRAFT [--proof FILE] -o SELECTION [--json]` | Writes the edited code to `SELECTION`, for [`hirsel build --selection`](cli.md#selected-assembly). An unchanged draft and code that can't be used exit 1 and write no file. |
 | `hirsel optimize pack EXPORT --shared EXPORT -o PROOF [--json]` | Writes a Lean export as [a proof](#the-files-of-a-proof) for `--proof`. `--shared` names the export that every such proof starts with. |
 | `hirsel optimize fetch PROOF --from PLACE [--json]` | Gets the [missing or damaged parts](#getting-the-parts-of-a-proof) of a proof from a directory or an `https://` URL. |
+| `hirsel optimize compare --before FILE --after FILE --function NAME [--json]` | Compares the value that `NAME` returns in two source files for every input. Reads both files, needs no package and writes nothing. |
 
 `extract` needs a function with code of its own. It refuses one that the program doesn't use and
 one that is only embedded in its callers, and says which it is.
@@ -1735,7 +1736,7 @@ Library and compiler authors can compare the value that a function returns in an
 CI. It reads the two files, needs no package and writes nothing.
 
 ```sh
-hirsel verify --before old.hirsel --after new.hirsel --function low --json
+hirsel optimize compare --before old.hirsel --after new.hirsel --function low --json
 ```
 
 | Exit | Verdict | Meaning |

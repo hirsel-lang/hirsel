@@ -36,7 +36,7 @@ where nothing was judged.
 
 ## Comparing two source files
 
-`hirsel verify --before FILE --after FILE --function NAME` compares one function in two source
+`hirsel optimize compare --before FILE --after FILE --function NAME` compares one function in two source
 files. It uses no claim file, prover or compiled body.
 [CLI tools](spec/cli-tools.md#optimizing-a-function-without-changing-it) defines its fragment,
 report and exit codes.
