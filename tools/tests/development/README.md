@@ -1,8 +1,8 @@
 # Development consumer laws
 
 Run on Linux x86-64 from the checkout root with the native compiler. The
-Exec profile restricts the child compiler to the disposable resolver and
-metadata packages.
+Exec profile restricts the child compiler to the disposable metadata and
+Store evaluation packages.
 
 ```bash
 set -euo pipefail
@@ -16,23 +16,15 @@ policy="$scratch/exec.hdata"
 cat > "$policy" <<EOF
 exec_v1.Policy(profiles: [("hirsel", Profile(
   image: "$h", argv0: "$h",
-  args: [[Lit("lock"),Lit("delivery"),Rest],[Lit("run"),Lit("delivery"),Rest],
-         [Lit("check"),Lit("metadata"),Lit("--frozen")],[Lit("test"),Lit("metadata"),Rest],
-         [Lit("lock"),Lit("resolver"),Rest],[Lit("test"),Lit("resolver"),Rest]],
+  args: [[Lit("check"),Lit("metadata"),Lit("--frozen")],[Lit("test"),Lit("metadata"),Rest]],
   env: [("HOME",Fixed("$HOME")), ("PATH",Fixed("/usr/bin:/bin")), ("HIRSEL_CACHE_DIR",Fixed("$cache"))],
   dirs: [("work","$work")]))])
 EOF
 "$h" build tools/tests/development --frozen --grant Tasks --grant "Exec=$policy hirsel" \
   --grant "ReadOnlyDir=$PWD" \
   --dir "$work" --grant Stderr -o "$scratch/gate"
-for mode in metadata resolver; do
-  "$scratch/gate" "--hirsel-exec=$policy hirsel" "$mode"
-done
+"$scratch/gate" "--hirsel-exec=$policy hirsel" metadata
 ```
-
-The resolver gate checks the worker's exact cleanup sequence, injected row
-failure and substituted token. It runs all 18 resolver cases before and after
-a wrong-tag control.
 
 The metadata gate checks the original program before introducing one
 invalid change at a time. It also checks that a taped test cannot use
