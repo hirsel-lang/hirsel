@@ -1,0 +1,172 @@
+const USAGE: String = "usage: registry-deny-ack POLICY_FILE WRITER_ORIGIN..."
+
+const TIMEOUT_NS: u64 = 30000000000
+
+const MAX_REPLY_BYTES: u64 = 256
+
+fn parse_positive_u64_str(s: String) -> Result[String, String] {
+    let raw = string.as_bytes(s)
+    let n = list.len(raw)
+    if n == 0 || n > 20 || raw[0] == b'0' {
+        return Error("expected [positive version string, rows]")
+    }
+    let mut value = 0u64
+    for b in raw {
+        if b < b'0' || b > b'9' {
+            return Error("expected [positive version string, rows]")
+        }
+        let digit: u64 = int.widen(b - b'0')
+        if value > (18446744073709551615u64 - digit) / 10u64 {
+            return Error("expected [positive version string, rows]")
+        }
+        value = value * 10u64 + digit
+    }
+    if value == 0u64 {
+        return Error("expected [positive version string, rows]")
+    }
+    Ok(clone(s))
+}
+
+pub fn parse_policy(raw: Bytes) -> Result[(String, String), String] {
+    let text = string.from_utf8(clone(raw)) ?=> |_| "policy file is not UTF-8"
+    let parsed = doc.json.parse(text) ?=> |_| "expected [positive version string, rows]"
+    let Arr(items) = parsed else {
+        return Error("expected [positive version string, rows]")
+    }
+    if list.len(items) != 2 {
+        return Error("expected [positive version string, rows]")
+    }
+    let Str(version_raw) = items[0] else {
+        return Error("expected [positive version string, rows]")
+    }
+    let Arr(_) = items[1] else {
+        return Error("expected [positive version string, rows]")
+    }
+    let version = parse_positive_u64_str(clone(version_raw))?
+    let digest = std.digest.sha256_hex(raw)
+    Ok((version, digest))
+}
+
+pub fn validate_writers(writers: List[String]) -> Result[(), String] {
+    if list.is_empty(writers) {
+        return Error(clone(USAGE))
+    }
+    let mut seen: List[String] = list.new()
+    for writer in writers {
+        if list.contains(seen, writer) {
+            return Error("each writer must have its own direct origin URL")
+        }
+        list.push(mut seen, clone(writer))
+    }
+    for writer in writers {
+        let Ok(u) = std.uri.parse(writer) else {
+            return Error("expected a direct writer origin URL: \(writer)")
+        }
+        let Some(scheme_span) = u.scheme else {
+            return Error("expected a direct writer origin URL: \(writer)")
+        }
+        let scheme = string.slice(writer, scheme_span.start, scheme_span.end)
+        let scheme_ok = scheme == "http"
+            || scheme == "https"
+            || scheme == "HTTP"
+            || scheme == "HTTPS"
+        let host_ok = match u.host {
+            Some(Name(s)) => s.end > s.start,
+            Some(Ip6(s)) => s.end > s.start,
+            None => false,
+        }
+        if !scheme_ok
+            || !host_ok
+            || u.userinfo != None
+            || u.path.start != u.path.end
+            || u.query != None
+            || u.fragment != None {
+            return Error("expected a direct writer origin URL: \(writer)")
+        }
+    }
+    Ok(())
+}
+
+pub fn check_reply(take body: Bytes, version: String, digest: String) -> Result[(), String] {
+    let text = string.from_utf8(body) ?=> |_| "writer did not enforce the requested policy bytes"
+    let parsed = doc.json.parse(text) ?=> |_| "writer did not enforce the requested policy bytes"
+    let Arr(items) = parsed else {
+        return Error("writer did not enforce the requested policy bytes")
+    }
+    if list.len(items) != 2 {
+        return Error("writer did not enforce the requested policy bytes")
+    }
+    let Str(got_version) = items[0] else {
+        return Error("writer did not enforce the requested policy bytes")
+    }
+    let Str(got_digest) = items[1] else {
+        return Error("writer did not enforce the requested policy bytes")
+    }
+    if got_version != version || got_digest != digest {
+        return Error("writer did not enforce the requested policy bytes")
+    }
+    Ok(())
+}
+
+pub fn acknowledge(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+    raw: Bytes,
+    writers: List[String],
+) -> Result[String, String] waits {
+    let (version, digest) = parse_policy(raw)?
+    validate_writers(writers)?
+    let mut cfg = std.http_client.limits(MAX_REPLY_BYTES)
+    cfg.redirects = Return
+    let pool = std.http_client.pool(n, c, tasks, System, PublicWeb1, cfg)
+        ?=> |_| "cannot initialize HTTP client pool"
+    let cl = std.http_client.handle(pool)
+    for writer in writers {
+        let url = "\(writer)/v1/deny-version/\(version)"
+        let mut body: Bytes = list.with_capacity(MAX_REPLY_BYTES)
+        let deadline = host.mono_ns(c) + TIMEOUT_NS
+        let status = std.http_client.get(cl, mut body, url, deadline)
+            ?=> |_| "\(writer): request failed"
+        if status != 200u16 {
+            return Error("\(writer): writer did not enforce the requested policy bytes")
+        }
+        check_reply(take body, clone(version), clone(digest)) ?=> |msg| "\(writer): \(msg)"
+    }
+    Ok("Deny policy \(version) acknowledged by \(list.len(writers)) writers")
+}
+
+pub fn main(
+    argv: Args,
+    out: Stdout,
+    err: Stderr,
+    tasks: Tasks,
+    c: Clock,
+    n: Net,
+    root: Dir,
+) -> Result[(), Exit] waits {
+    if args.len(argv) < 2 {
+        let _ = stderr.write_line(err, USAGE)
+        return Error(Exit(status: 2))
+    }
+    let policy_path = clone(option.unwrap(args.get(argv, 0)))
+    let mut writers: List[String] = list.new()
+    for i in 1u64 .. args.len(argv) {
+        list.push(mut writers, clone(option.unwrap(args.get(argv, i))))
+    }
+    let mut raw: Bytes = list.new()
+    if result.is_err(std.file.read(root, mut raw, policy_path)) {
+        let _ = stderr.write_line(err, "registry-deny-ack: cannot read \(policy_path)")
+        return Error(Exit(status: 2))
+    }
+    match acknowledge(n, c, tasks, raw, writers) {
+        Ok(line) => {
+            stdout.write_line(out, line) ?=> |_| Exit(status: 74)
+            Ok(())
+        },
+        Error(msg) => {
+            let _ = stderr.write_line(err, msg)
+            Error(Exit(status: 1))
+        },
+    }
+}

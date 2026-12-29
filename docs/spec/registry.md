@@ -361,7 +361,8 @@ accepted version in force. A writer refuses older versions and different bytes a
 version. Denials leave existing releases verifiable and preserve public reads and legal
 takedowns.
 
-For an operator acknowledgement, run `tools/registry-deny-ack POLICY_FILE WRITER_ORIGIN...`
+For an operator acknowledgement, run
+`hirsel run tools/ci/registry_deny_ack --frozen -- POLICY_FILE WRITER_ORIGIN...`
 with the exact bytes written to the bucket and the direct loopback origin of every serving
 writer, using individual tunnels if needed. Keep the writer roster and policy fixed during
 the check. Each `GET /v1/deny-version/<version>` is uncached. A writer returns its version
