@@ -3184,6 +3184,210 @@ fn transfer_at(mut tx: Tx, accounts: Table[u32, u64], a: u32, b: u32) -> Result[
     put(mut tx, accounts, b, to + 1)
 }
 
+@test
+fn inline_tiered_charges_follow_collection_runs() -> Result[(), Error] {
+    let mut base = pages.new_page_tree(CollectionMap, 1024)
+    let mut ids = 100u64
+    for id in 1u32 ..= 3u32 {
+        let leaf = l63_edit_leaf(1, 2, (8u64, 8u64), int.widen(id))?
+        let residency: page_descriptor.Residency = if id == 2 {
+            ResidentMemory
+        } else {
+            ResidentTiered
+        }
+        let descriptor = pages.rooted_collection_record(leaf, 1, residency, true)?
+        pages
+            .page_result(page_layout.insert(
+            mut base.root,
+            catalog.prefix(id)?,
+            descriptor,
+            Some(take leaf),
+            1024,
+            0,
+            mut ids,
+        ))?
+    }
+    pages.canonical_tree(mut base)?
+    assert(page_layout.has_tiered_roots(page_layout.image_of(base.root)))
+    let mut ops = pages.new_data_rows()
+    for row in [2u64, 1u64] {
+        for id in [3u32, 1u32, 2u32] {
+            pages.push_data_row(
+                mut ops,
+                format.DataOp(
+                    key: pager.log_key(id, row)?,
+                    value: Some(PageValue(types.key_word(row))),
+                    trim: None,
+                    prior: None,
+                ),
+            )
+        }
+    }
+    let order = types.capacity(pages.data_order(ops))?
+    let mut plan = page_layout.inline_plan(0)
+    let mut charge = 0u64
+    assert(txn.inline_rows(base, ops, order, mut plan, mut charge))
+    let mut proposed = pages.share_page_tree(base)
+    txn.materialize_ordered_rows(mut proposed, ops, order, false, 0, mut ids)?
+    for retained in [false, true] {
+        let exact = txn.settled_tiered_bytes(344, retained, base, proposed, ops)?
+        let inline = txn.settled_inline_tiered_bytes(344, retained, base, plan, ops, order)?
+        let expected = if retained {
+            688u64
+        } else {
+            344u64
+        }
+        assert(inline == exact && inline == expected)
+    }
+    for row in [1u64, 2u64] {
+        pages.push_data_row(
+            mut ops,
+            format.DataOp(
+                key: pager.log_key(4, row)?,
+                value: Some(PageValue(types.key_word(row))),
+                trim: None,
+                prior: None,
+            ),
+        )
+    }
+    let extended = types.capacity(pages.data_order(ops))?
+    assert(txn.settled_inline_tiered_bytes(344, true, base, plan, ops, extended)? == 688)
+    Ok(())
+}
+
+@test
+fn direct_overwrite_flushes_at_the_owed_fold_boundary(c: Clock) -> Result[(), Error] waits {
+    for tight in [true, false] {
+        for general in [false, true] {
+            let mut db = test_db(c, 67108864)
+            let birth = keyed_time(db)
+            let (rows, queues) = settling_queues(mut db, birth)?
+            // Admitting a queue polls the journal and folds prior runs.
+            let digest = request_digest(b"ordered", types.key_word(2))
+            let QueueRun(
+                take complete,
+            ) = admit_queue(mut db, queues[3u64], 0, digest, b"ordered", 64)? else {
+                fail("ordered admission refused")
+            }
+            let mut pinned: Option[Arc[pages.OwedStreams]] = None
+            for p in 0u64 .. 2 {
+                let _ = begin_turn_batch(mut db)?
+                let spec = TbCallSpec(
+                    q: 0,
+                    p,
+                    ack: None,
+                    entry: clone(b"ordered"),
+                    reply_max: 64,
+                    n_e: 131072,
+                    s_e: 1u64 << 24,
+                    kind: TbTransfer(1, 2, types.key_word(p)),
+                )
+                let (
+                    TbCommitted(_, _),
+                    _,
+                    _,
+                ) = tb_run_batched(mut db, rows, queues[0u64], spec)? else {
+                    fail("ordered transfer refused")
+                }
+                if p == 0 {
+                    end_turn_batch(mut db)?
+                    pinned = pages.share_owed(pages.holder_heads(db.holders)[0u64].roots.owed)
+                }
+            }
+            let DraftedCall(
+                stage: take stage,
+                next_id: high,
+                ..,
+            ) = draft_call(
+                db,
+                complete,
+                next_call_info(db),
+                Plan(n_e: 131072, s_e: 1u64 << 24, reply_max: 64, trace: None),
+                None,
+                map.new(),
+                scoped fn(mut tx: Tx) -> Result[Bytes, Bytes] {
+                    let a = option.unwrap(result.unwrap(fetch(tx, rows, 1u64)))
+                    result.unwrap(put(mut tx, rows, 1u64, a - 1))
+                    Ok(types.key_word(2))
+                },
+            )
+            let Ran(RanCommit(Ok(_), mut draft)) = take stage else {
+                fail("ordered transfer did not stage")
+            }
+            pages.set_next_node(mut db.holders, high)
+            assert(txn.streams_deferred(draft.draft.pages))
+            if general {
+                replan_general(db, mut draft)?
+            }
+            let BatchActive(active) = view db.turn_batch else {
+                fail("lost turn batch")
+            }
+            let held = pages.stream_index_rows(active.streams)
+            let roots = pages.holder_heads(db.holders)[0u64].roots
+            let Some(owed) = view roots.owed else {
+                fail("lost the shared run")
+            }
+            assert(option.is_some(pinned) && owed.rows > 0 && held > 0)
+            let need = 4096u64
+                + int.widen(active.stream_copy_bound)
+                + (held + pages.data_row_count(draft.draft.stream_ops)) * 256u64
+            let total = need + pages.owed_fold_bytes(roots.streams, owed.rows, owed.bytes)
+            let available = if tight {
+                total - 1
+            } else {
+                total
+            }
+            let mut reserves = empty_inline_reserves()
+            let mut publication = NoSnapshot
+            if tight && !general {
+                let probe = bound bytes need {
+                    try_admit_direct_overwrite(mut db, 0, mut draft, mut reserves)
+                }
+                let Ok(None) = probe else {
+                    fail("direct admission ignored owed streams")
+                }
+            }
+            let admitted = bound bytes available {
+                if !general && !tight {
+                    option.unwrap(try_admit_direct_overwrite(mut db, 0, mut draft, mut reserves))
+                } else {
+                    admit_draft_step(mut db, 0, mut draft, mut reserves, mut publication)
+                }
+            }
+            let Ok(CommitReady(take room)) = take admitted else {
+                fail("overwrite refused at the fold boundary")
+            }
+            assert(turn_batch_active(db) == !tight)
+            assert(txn.streams_deferred(draft.draft.pages) == !tight)
+            let (
+                take committed,
+                take handoff_item,
+            ) = install_admitted_draft(
+                mut db,
+                0,
+                mut draft,
+                mut reserves,
+                mut publication,
+                take room,
+            )
+            recycle_ran_draft(mut db, take draft)
+            stamp_window_reply(mut db, committed.ticket, committed.window_slot)
+            deliver_commit_handoff(mut db, take handoff_item, HandoffTurnBatch)?
+            free_stream_reservation(mut db, complete.stream, 0, Some(complete.reservation))
+            flush_turn_batch(mut db)?
+            assert(tb_read_account(db, snapshot(db), rows, 1)? == 99997)
+            let QueueDuplicate(
+                0u8,
+                raw,
+            ) = admit_queue(mut db, queues[3u64], 0, digest, b"ordered", 64)? else {
+                fail("lost the ordered reply after flushing")
+            }
+            assert(raw == types.key_word(2))
+        }
+    }
+    Ok(())
+}
+
 fn require_direct_transfer(mut db: Db, take staged: RanDraft) -> Result[(), Error] waits {
     let mut draft = take staged
     let mut reserves = empty_inline_reserves()

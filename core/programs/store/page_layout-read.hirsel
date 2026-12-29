@@ -2,8 +2,12 @@ pkg fn has_tiered_roots(image: Image) -> bool noalloc {
     if image.domain != CollectionMap || level(image) != 0 {
         return false
     }
-    for slot in 0u64 .. count(image) {
-        if let Some(_) = tiered_root_at(image, slot) {
+    let n = count(image)
+    let start = list.len(image.raw) - 2 * n
+    for slot in 0u64 .. n {
+        let at = u16_at(image.raw, start + 2 * slot)
+        let descriptor = at + 5 + u16_at(image.raw, at)
+        if image.raw[descriptor + 53] == 1 {
             return true
         }
     }
@@ -464,10 +468,10 @@ pkg fn charge_before(root: Arc[Page], key: Bytes) -> u64 noalloc {
     let mut total = 0u64
     for i in 0 .. stop {
         let (_, charged) = stored_totals(root.image, i)
-        total += charged
+        total = int.saturating_add(total, charged)
     }
     if let Some(slot) = child {
-        total += charge_before(hot_child(root.kids[slot]), key)
+        total = int.saturating_add(total, charge_before(hot_child(root.kids[slot]), key))
     }
     total
 }
@@ -495,52 +499,12 @@ fn leaf_at_rank_from(
         return Some((view root, base))
     }
     let kids = count(root.image)
-    if ordinal < root.rows / 2 {
-        let mut pos = base
-        let mut remaining = ordinal
-        for slot in 0 .. kids {
-            let (rows, _) = stored_totals(root.image, slot)
-            if remaining < rows {
-                let HotPage(kid) = view root.kids[slot] else {
-                    return None
-                }
-                return leaf_at_rank_from(kid, remaining, pos)
-            }
-            pos += rows
-            remaining -= rows
-        }
-        return None
-    }
-    let mut tail_end = base + root.rows
-    let mut remaining = root.rows - 1 - ordinal
-    for i in 0 .. kids {
-        let slot = kids - 1 - i
-        let (rows, _) = stored_totals(root.image, slot)
-        tail_end -= rows
-        if remaining < rows {
-            let HotPage(kid) = view root.kids[slot] else {
-                return None
-            }
-            return leaf_at_rank_from(kid, rows - 1 - remaining, tail_end)
-        }
-        remaining -= rows
-    }
-    None
-}
-
-pkg fn leaf_at_rank(root: Arc[Page], ordinal: u64) -> Option[View[Arc[Page]]] in root noalloc {
-    if ordinal >= root.rows {
-        return None
-    }
-    if level(root.image) == 0 {
-        return Some(view root)
-    }
-    let kids = count(root.image)
     let forward = ordinal < root.rows / 2
+    let mut available = root.rows
     let mut remaining = if forward {
         ordinal
     } else {
-        root.rows - 1 - ordinal
+        int.checked_sub(root.rows - 1, ordinal)?
     }
     for i in 0 .. kids {
         let slot = if forward {
@@ -549,22 +513,30 @@ pkg fn leaf_at_rank(root: Arc[Page], ordinal: u64) -> Option[View[Arc[Page]]] in
             kids - 1 - i
         }
         let (rows, _) = stored_totals(root.image, slot)
+        let rest = int.checked_sub(available, rows)?
         if remaining < rows {
             let HotPage(kid) = view root.kids[slot] else {
                 return None
             }
-            return leaf_at_rank(
-                kid,
-                if forward {
-                    remaining
-                } else {
-                    rows - 1 - remaining
-                },
-            )
+            if rows != kid.rows {
+                return None
+            }
+            let (local, offset) = if forward {
+                (remaining, int.checked_sub(root.rows, available)?)
+            } else {
+                (int.checked_sub(rows - 1, remaining)?, rest)
+            }
+            return leaf_at_rank_from(kid, local, int.checked_add(base, offset)?)
         }
-        remaining -= rows
+        remaining = int.checked_sub(remaining, rows)?
+        available = rest
     }
     None
+}
+
+pkg fn leaf_at_rank(root: Arc[Page], ordinal: u64) -> Option[View[Arc[Page]]] in root noalloc {
+    let (leaf, _) = leaf_at_rank_with_start(root, ordinal)?
+    Some(leaf)
 }
 
 // Pack the last up to seven bytes into a big-endian, zero-padded word.
@@ -1447,22 +1419,6 @@ pkg fn raw_blob_body(raw: Bytes, cell: u64) -> u16 noalloc {
     ref_at(raw, cell + 1).body
 }
 
-pkg fn raw_tiered_root_at(raw: Bytes, domain: Domain, slot: u64) -> Option[PagePtr] noalloc {
-    if domain != CollectionMap || raw[0u64] != 0 || slot >= raw_count(raw) {
-        return None
-    }
-    let at = raw_entry_at(raw, slot)
-    let descriptor = at + 5 + u16_at(raw, at)
-    let Ok(fields) = page_descriptor.fields(raw, descriptor, u16_at(raw, descriptor - 2)) else {
-        fail("unwrap of error")
-    }
-    if fields.residency == ResidentTiered {
-        Some(ptr_at(raw, descriptor))
-    } else {
-        None
-    }
-}
-
 pkg fn ptr_from_descriptor(desc: Bytes) -> PagePtr noalloc {
     ptr_at(desc, 0)
 }
@@ -1473,6 +1429,9 @@ pkg fn raw_leaf_stop(
     stop: Option[Bytes],
     reverse: bool,
 ) -> (u64, bool) noalloc {
+    if n == 0 {
+        return (0, false)
+    }
     let edge = if reverse {
         0u64
     } else {
