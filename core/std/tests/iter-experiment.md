@@ -23,7 +23,8 @@ The run used bazelbox-05, the shared self-host kit at revision
 
 cpu_atom was <not counted> for every run. The score and byte rows were
 interleaved direct/push/direct/push for three pairs. Values below are the
-middle of the three counter readings. Wall values are the consumer's own
+middle of the three direct/push counter readings. The peer rows are one
+matching counter run. Wall values are the consumer's own
 mono_ns reading in nanoseconds.
 
 | consumer and shape | instructions | cycles | branch misses | wall ns |
