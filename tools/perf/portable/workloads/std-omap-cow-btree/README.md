@@ -81,8 +81,8 @@ pool construction, oracle checks, output hashing and final teardown are outside.
 ## Measurement on 29 December 2026
 
 The shared kit was `6ceb70bdeb91ae8cd796d9d9a77a6328f0fe34a1` and rustc was
-`1.99.0 (b940084d7)`. Both release binaries built on bazelbox-03 ran unchanged
-on bazelbox-04, an Intel Core i9-13900, with `taskset -c 0` and the powersave
+`1.99.0 (b940084d7)`. Both release binaries ran unchanged on a separate
+Intel Core i9-13900 benchmark host with `taskset -c 0` and the powersave
 governor. CPU 0 is in the performance set 0–15. Both Atom events reported
 `<not counted>` throughout. Each cell lists Hirsel / imbl median totals over
 five interleaved pairs after one warm-up pair. The ratio uses instructions.
@@ -101,7 +101,7 @@ Wall times varied with shared-host load, especially on the byte rows.
 
 ## Compiler evidence
 
-Separate FIFO-controlled instruction profiles on CPU 0 of bazelbox-05
+Separate FIFO-controlled instruction profiles on CPU 0 of a third host
 sampled five replays of each mutation regime. In the byte unique-owner
 loop, `upper_child` and `leaf_find` accounted for 1,170 of 2,334 mapped
 samples. In byte snapshot churn those searches accounted for 1,198 of
@@ -117,7 +117,7 @@ There was no isolated indirect callback cost to report. A separate sampled
 `hirsel prof exec --mem=sampled --no-cpu` capture attributed retained bytes
 to the input pool, replay, cell allocation and leaf packing.
 
-The reductions below used seven pairs per size on bazelbox-04 CPU 0 with
+The reductions below used seven pairs per size on the benchmark host’s CPU 0 with
 GCC 15.2.0 at `-O3 -ffp-contract=off` and the same Hirsel kit. Ratios divide
 the difference of the outer medians by the corresponding C difference.
 Linearity is the smaller adjacent median delta divided by the larger.

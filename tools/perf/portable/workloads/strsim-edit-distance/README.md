@@ -64,7 +64,7 @@ other distances. Long searches with a restrictive cutoff keep the banded
 algorithm. All 16,384 unrestricted distances matched RapidFuzz exactly,
 including the frozen single-pass digest. All 64 ranked results still agreed.
 
-On a quiet P-core of bazelbox-04 (Core i9-13900), one 16,384-pair sweep
+On a quiet P-core of a Core i9-13900, one 16,384-pair sweep
 fell from **1,095.810 ms** at `1ebd48c9` to **30.766 ms** at `e3e90ab4`.
 These are independent medians of five interleaved old/new pairs after one
 warmup pair. The median within-pair ratios were **0.0281×** time,
@@ -84,7 +84,7 @@ covers only the sweeps. Startup, generation, input decoding by the harness,
 oracle checks, hashing and output are outside the window. Any scalar decoding
 inside the public Hirsel functions remains part of their cost.
 
-Measured on `bazelbox-05` (Core i9-13900, `taskset -c 9`, `setarch x86_64 -R`,
+Measured on a second host (Core i9-13900, `taskset -c 9`, `setarch x86_64 -R`,
 `HIRSEL_NO_RESIDENT=1`), Hirsel `de506201b406d9cdf4c83efb5ad59bc731839387`
 and GCC 15.2.0. All 48 invocations reported `cpu_atom` as `<not counted>` and
 100% coverage on `cpu_core`. Each cell below is the median of five samples

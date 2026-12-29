@@ -82,8 +82,8 @@ checks fix both the sums and section counts across engines.
 
 On 2026-12-29 the shared kit at `6ceb70bdeb91ae8cd796d9d9a77a6328f0fe34a1`
 built the driver with `--release --target-cpu x86-64-v3`. GCC 15.2 built the
-peer. Setup on bazelbox-05 passed both directions, all vectors and all four
-digests. The same images and inputs ran on bazelbox-04, a Core i9-13900.
+peer. Setup on the build host passed both directions, all vectors and all four
+digests. The same images and inputs ran on a separate Core i9-13900 host.
 CPU 3 was idle during the immediately preceding one-second observation.
 Its sibling was 56.57% idle. The governor was powersave and load1 was
 4.43 at the start and 4.39 at the end. Wall times describe this shared host.
@@ -120,7 +120,7 @@ instruction samples put 20 of 59 in libc's `memcmp` at 16 KiB and 5 of 36 at
 For H3, run `hirsel prof exec "$out/hirsel" --set host.prof.cpu_hz=199 --out
 decode.hprof -- decode profile` with a new profile path per capture. The last
 argument repeats the normal batch 32 times. At 999 Hz the profiler withheld
-rankings because of throttling. At 199 Hz on bazelbox-05 CPU 6, eleven healthy
+rankings because of throttling. At 199 Hz on CPU 6 of the build host, eleven healthy
 static decode captures had 3,003 samples, four incomplete stacks and no lost
 samples. The Huffman pair decoder `decode_symbols` appeared in 2,247 samples
 and accounted for 75.3% of retained cycle weight by self time. The static

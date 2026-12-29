@@ -81,7 +81,7 @@ selected version including `NONE`, respectively.
 
 ## Baseline on 29 December 2026
 
-Intel Core i9-13900, `bazelbox-04`, `taskset -c 2`, `setarch x86_64 -R`,
+Intel Core i9-13900, `taskset -c 2`, `setarch x86_64 -R`,
 Hirsel kit `de506201b406d9cdf4c83efb5ad59bc731839387` and rustc 1.93.1
 (`01f6ddf75`), both targeting x86-64-v3. Each value is the median total
 per invocation over five interleaved pairs after one warm-up pair. All four
@@ -110,7 +110,7 @@ the same for `patch`. GCC branches directly on a mismatch in the isolated
 [C twin](../../../mine/veins/x64-option-equality-materialized/twin.c).
 
 The [reproducer](../../../mine/veins/x64-option-equality-materialized/baseline.hdata)
-used GCC 15.2.0 and the same Hirsel kit on `bazelbox-03`, P-core 11. Seven
+used GCC 15.2.0 and the same Hirsel kit on P-core 11 of a second host. Seven
 pairs per size alternated execution order. Each pair produced identical output,
 and swapping the minor and patch operands changed the result at all three sizes.
 Both counters ran at 100% on `cpu_core` with `cpu_atom` reporting `<not counted>`.

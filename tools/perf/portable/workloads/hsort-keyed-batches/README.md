@@ -5,7 +5,7 @@ Sub-128-row field-2 keyed TSV batch sorting in pure Hirsel (`hirsel.ai/sort.sort
 ## Pinned Sources & Toolchains
 
 - **Hirsel subject:** `hirsel-lang/htools` commit `dd9972757ac2381f8862655c838b092a93cb63f9`, `packages/sort/sort.hirsel` (`sha256: 118d8dc563b9cc350391275c2c0a93c3ab69af33f94764fd4dd004522330879d`), vendored verbatim at `hirsel/sort.hirsel` with zero external dependencies beyond `std@1`. Exercises the sub-128-row `sort_run` path passing a scoped comparator capturing input bytes and runtime `Options` through `sort_slice`, `partition_rows`, and `insertion_sort_rows`.
-- **Rust peer:** `peer.rs` built with `rustc --edition 2021 -C opt-level=3 -C lto=fat -C codegen-units=1 -C target-cpu=x86-64-v3` (target spec `rustc 1.94.0` `4a4ef493e3a1488c6e321570238084b38948f6db`; baseline measured on `bazelbox-04` with installed `rustc 1.93.1 (01f6ddf75 2026-02-11)` and cached at `$HOME/.cache/hirsel-bench-peers/hsort-keyed-batches`).
+- **Rust peer:** `peer.rs` built with `rustc --edition 2021 -C opt-level=3 -C lto=fat -C codegen-units=1 -C target-cpu=x86-64-v3` (target spec `rustc 1.94.0` `4a4ef493e3a1488c6e321570238084b38948f6db`; baseline measured on the benchmark host with installed `rustc 1.93.1 (01f6ddf75 2026-02-11)` and cached at `$HOME/.cache/hirsel-bench-peers/hsort-keyed-batches`).
 - **Build flags:** Both Hirsel (`--release --frozen --target-cpu x86-64-v3`) and Rust (`-C opt-level=3 -C lto=fat -C codegen-units=1 -C target-cpu=x86-64-v3`) target matched `x86-64-v3`.
 
 ## Frozen Corpus
@@ -36,7 +36,7 @@ Sort options for all cases: field 2 only (`first = 2`, `last = 2`, `separator = 
 
 Single process per engine, pinned to a single P-core (`taskset -c 2 setarch x86_64 -R`), `perf stat --delay=-1 --control=fifo` windowing preloaded batches (timing row construction, prefix extraction, comparison sort, and LF-terminated byte rendering together; excluding startup, corpus generation, and oracle checks).
 
-Measured on `bazelbox-04` (13th Gen Intel Core i9-13900, P-core 2, `cpu_atom` `<not counted>` on all 16 runs; `rustc 1.93.1`):
+Measured on the benchmark host (13th Gen Intel Core i9-13900, P-core 2, `cpu_atom` `<not counted>` on all 16 runs; `rustc 1.93.1`):
 
 | Row | Iters | Total Rows | Hirsel insns | Rust insns | Insn Ratio | Hirsel cycles | Rust cycles | Cycle Ratio | Hirsel bmiss | Rust bmiss |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|

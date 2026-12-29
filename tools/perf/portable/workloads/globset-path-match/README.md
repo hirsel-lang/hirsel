@@ -69,8 +69,8 @@ require a missing UTF-8 byte pair or final byte. The matcher still checks
 all candidates that survive the filter. All 4,196,352 comparisons and eight
 malformed inputs agreed with ripgrep, including the frozen output digest.
 
-We compared `b312eb76` with `965edbf8` on a quiet P-core of bazelbox-04
-(Core i9-13900). Both used the same release driver and x86-64-v3 kit
+We compared `b312eb76` with `965edbf8` on a quiet Core i9-13900
+P-core. Both used the same release driver and x86-64-v3 kit
 `6ceb70bdeb91ae8cd796d9d9a77a6328f0fe34a1`. After a warmup pair, five
 interleaved old/new pairs ran with ASLR disabled and counters gated by
 the driver. All 36 processes reported 100% P-core coverage and
@@ -88,7 +88,7 @@ operations returned the same checksums as before.
 
 ## P-core baseline at `b312eb76`
 
-Measured on bazelbox-05, Intel Core i9-13900, with Hirsel
+Measured on a second Intel Core i9-13900 host with Hirsel
 `de506201b406d9cdf4c83efb5ad59bc731839387`, rustc 1.99.0 (b940084d7) and
 `HIRSEL_NO_RESIDENT=1`. Each engine preloads the strings, builds one set
 and reserves space for 256 indices. The compile row builds and drops 64

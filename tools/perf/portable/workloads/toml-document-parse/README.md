@@ -88,7 +88,7 @@ the contribution of any one loop to the end-to-end difference.
 
 ## Single-core results
 
-On 2026-12-29, `bazelbox-05` (Core i9-13900) ran both release binaries
+On 2026-12-29, the benchmark host (Core i9-13900) ran both release binaries
 on P-core CPU 5 with `taskset -c 5 setarch x86_64 -R`. The binaries were
 built with compiler kit `de506201b406d9cdf4c83efb5ad59bc731839387`
 and GCC 15.2.0, both targeting x86-64-v3. The host was shared. Its

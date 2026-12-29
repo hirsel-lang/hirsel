@@ -76,7 +76,7 @@ count, total rows and digest against the frozen values.
 
 ## P-core measurements
 
-Measured on 29 December 2026 on `bazelbox-04`, Intel Core i9-13900, CPU 0
+Measured on 29 December 2026 on CPU 0 of an Intel Core i9-13900
 (`cpu_core` 0–15), Linux `performance` governor. Shared kit
 `6ceb70bdeb91ae8cd796d9d9a77a6328f0fe34a1`, driver `0d77e47d70e2`,
 GCC 15.2.0. H is Hirsel and C is SQLite 3.54.1. Each value is the median

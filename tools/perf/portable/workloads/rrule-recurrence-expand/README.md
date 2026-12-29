@@ -85,7 +85,7 @@ afterward. [workload.json](workload.json) pins the three output digests.
 
 ## 29 December 2026 measurements
 
-`bazelbox-04`, Intel Core i9-13900, Linux 7.0.0-48-generic, CPU 6 in the
+Intel Core i9-13900, Linux 7.0.0-48-generic, CPU 6 in the
 isolated performance slice. The single-core job used a transient unit.
 CPU 6 and sibling 7 were 100% idle immediately before the run. Sibling 7
 recorded zero busy ticks and 637 idle ticks during it. The rest of the

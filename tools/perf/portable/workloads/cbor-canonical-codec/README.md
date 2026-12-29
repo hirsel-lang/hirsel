@@ -76,7 +76,7 @@ preserves the already canonical order. Neither side copies the prebuilt trees.
 
 ## P-core results
 
-On 2026-12-29, bazelbox-03 (Core i9-13900, CPU 0) ran the portable setup
+On 2026-12-29, the benchmark host (Core i9-13900, CPU 0) ran the portable setup
 using the shared Hirsel kit `6ceb70bdeb91ae8cd796d9d9a77a6328f0fe34a1`
 and GCC 15.2.0. Both targeted x86-64-v3. The C driver and static library
 used `-O3 -DNDEBUG -march=x86-64-v3` with CMake release LTO disabled.
@@ -108,7 +108,7 @@ two rows is sensitive to frequency and host load.
 The 199 Hz `hirsel prof exec` captures were short. Decode and validation
 had 18 samples each and the encoder capture included the prebuild. We used
 eight separate FIFO-controlled `perf record` runs per engine and operation
-on bazelbox-04, CPU 0, with the same two release images. The sampling
+on CPU 0 of a second host, with the same two release images. The sampling
 periods ranged from 11,999,989 to 18,999,997 retired user instructions.
 The counts below locate code for inspection. Sampling and skid limit their
 precision.
