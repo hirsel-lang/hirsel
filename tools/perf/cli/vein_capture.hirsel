@@ -5,9 +5,17 @@ const CAPTURE_VEINS: String =
     #|    cd "$1"
     #|    cp ../vein.hdata hirsel.hdata
     #|    bash build >build.log 2>&1 || tail -c 500 build.log >failed
+    #|    if test ! -f failed && test -f build-evidence; then
+    #|        if bash build-evidence >evidence.log 2>&1; then
+    #|            dbg=$(find .build-id -name '*.debug' 2>/dev/null | head -n 1 || true)
+    #|            if test -n "$dbg" && command -v objcopy >/dev/null 2>&1; then
+    #|                objcopy --dump-section .debug_hirsel_remarks=remarks.json "$dbg" /dev/null 2>/dev/null || rm -f remarks.json
+    #|            fi
+    #|        fi
+    #|    fi
     #|)
     #|export -f build_one
-    #|printf '%s\n' */ | xargs -P 4 -n1 bash -c 'build_one "$1"' _
+    #|printf '%s\n' */ | xargs -P 8 -n1 bash -c 'build_one "$1"' _
     #|sample_one() (
     #|    set -eo pipefail
     #|    cd "$1"
@@ -45,6 +53,11 @@ const CAPTURE_VEINS: String =
     #|        END {for(i=1;i<=n;i++) if(i in keep) {if(!(i-1 in keep)) print "-"; print rows[i]}}
     #|    ' ips -
     #|    printf '@done\n'
+    #|    if test -s remarks.json; then
+    #|        printf '@remarks %s\n' "$1"
+    #|        cat remarks.json
+    #|        printf '\n@remarks_end\n'
+    #|    fi
     #|)
     #|set +e
     #|for id in */; do sample_one "${id%/}" </dev/null; done
@@ -109,15 +122,44 @@ fn prepare_capture(root: Dir, m: Machine, box: String, cpu: u64) -> Result[Strin
         string.push(
             mut script, "mkdir -- \(dir)\nprintf %s \(shell_quote(repro.source)) >\(dir)/main.hirsel\nprintf %s \(shell_quote(repro.twin)) >\(dir)/twin.c\nprintf %s \(shell_quote(build)) >\(dir)/build\necho '\(b.geometry_sha256) \(b.n1) \(b.n2) \(b.n3)' >\(dir)/geometry\n",
         )
+        if let Some(ev) = mine.veins.evidence_build_flags(b.target_cpu, repro.source) {
+            let ev_build = "set -e\n\"$h\"\(flag_words(ev)) >/dev/null\n"
+            string.push(mut script, "printf %s \(shell_quote(ev_build)) >\(dir)/build-evidence\n")
+        }
     }
     string.push(mut script, CAPTURE_VEINS)
     string.push(mut script, "\n")
     Ok(take script)
 }
 
+fn resolve_veins_dir(env: RuntimeEnv, repo: Option[String]) -> Result[Dir, Fail] waits {
+    match repo {
+        Some(r) => {
+            let rel = data_path(env.data, r)?
+            let base = std.dir.narrow(env.data, rel) ?=> |_| Unavailable("missing repo \(r)")
+            Ok(
+                std.dir.narrow(base, "tools/perf/mine/veins")
+                    ?=> |_| Unavailable("missing tools/perf/mine/veins in \(r)"),
+            )
+        },
+        None => vein_sources(env.data),
+    }
+}
+
 fn capture_open_veins(
     env: RuntimeEnv,
     d: Dir,
+    boxes: List[String],
+    machines: Map[String, Machine],
+    kit: String,
+) -> Result[String, Fail] waits {
+    capture_open_veins_from(env, d, vein_sources(env.data)?, boxes, machines, kit)
+}
+
+fn capture_open_veins_from(
+    env: RuntimeEnv,
+    d: Dir,
+    veins_root: Dir,
     boxes: List[String],
     machines: Map[String, Machine],
     kit: String,
@@ -136,7 +178,7 @@ fn capture_open_veins(
         return Error(Unavailable("missing counter host"))
     }
     let pin = mine.pcore.select_pcore(m.topo, m.busy) ?=> |why| Unavailable(clone(why))
-    let script = prepare_capture(vein_sources(env.data)?, m, box, pin.cpu_id)?
+    let script = prepare_capture(veins_root, m, box, pin.cpu_id)?
     check_open(env, box) ?=> |why| Unavailable(clone(why))
     let spec = portable_spec(box, "bash -s", PORTABLE_OUTPUT_MAX)
     let request = Launch(
@@ -179,7 +221,13 @@ fn capture_open_veins(
     Ok("Measured open veins on \(box) CPU \(pin.cpu_id) at \(m.kit_sha)")
 }
 
-fn measure_veins(env: RuntimeEnv, path: String, boxes: List[String]) -> Result[Report, Fail] waits {
+fn measure_veins(
+    env: RuntimeEnv,
+    path: String,
+    boxes: List[String],
+    apply_retire: bool,
+    repo: Option[String],
+) -> Result[Report, Fail] waits {
     let d = mine_dir(env.data, path, true)?
     let mut machines: Map[String, Machine] = map.new()
     let mut hosts: List[String] = []
@@ -211,8 +259,21 @@ fn measure_veins(env: RuntimeEnv, path: String, boxes: List[String]) -> Result[R
             }
         }
     }
-    let note = capture_open_veins(env, d, hosts, machines, "")?
-    let (_, files) = runtime_board(env, d, path, rows, true)?
+    let veins_dir = resolve_veins_dir(env, repo)?
+    let note = capture_open_veins_from(env, d, veins_dir, hosts, machines, "")?
+    let (_, files) = runtime_board_with_veins(env, d, path, rows, true, veins_dir)?
     publish_recurring(d, files)?
-    Ok(said("\(note)\n\(files.markdown)"))
+    let mut summary = "\(note)\n"
+    if apply_retire {
+        let retired = mine.veins.apply_lifecycle(veins_dir, clone(files.lifecycle))
+            ?=> |why| Producer(clone(why))
+        if list.is_empty(retired) {
+            string.push(mut summary, "Auto-retired 0 veins.\n")
+        } else {
+            string.push(
+                mut summary, "Auto-retired \(list.len(retired)) veins to RetiredToRegressionGuard: \(join_mine(retired, ", "))\n",
+            )
+        }
+    }
+    Ok(said("\(summary)\(files.markdown)"))
 }

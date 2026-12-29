@@ -1,5 +1,9 @@
 const VEINS_AT: String = ":(glob)tools/perf/mine/veins/*/baseline.hdata"
 
+pub const CURRENT_KIT_BASELINE_FILE: String = "current_kit_baseline.json"
+
+pub const PRIOR_KIT_BASELINE_FILE: String = "prior_kit_baseline.json"
+
 pub fn yield_grep(repo: String, rev: String, text: String, path: String) -> List[String] {
     ["-C", clone(repo), "grep", "-l", "-F", "-e", clone(text), clone(rev), "--", clone(path)]
 }
@@ -42,18 +46,219 @@ fn count_files(
     Ok(n)
 }
 
-/// Writes `yield.json` and `baseline_anchor.json` beside the receipts they are built from.
-fn emit_yield(
-    env: RuntimeEnv,
-    root: String,
-    mca: Option[String],
-    source: Option[String],
-) -> Result[Report, Fail] waits {
-    let d = open_dir_flex(env.data, root, false)?
-    let receipts = match mca {
-        Some(path) => open_dir_flex(env.data, path, false)?,
-        None => clone(d),
+fn sidecar_code_bytes(d: Dir, id: String) -> u64 waits {
+    let mut candidates: List[String] = ["whole_stack_\(id).json"]
+    let alt = portable_row_id(id)
+    if alt != id {
+        list.push(mut candidates, "whole_stack_\(alt).json")
     }
+    for name in candidates {
+        let raw = read_optional_file(d, name, EVIDENCE_OUTPUT_MAX)
+        if string.byte_len(string.trim(raw)) == 0u64 {
+            continue
+        }
+        if let Ok(rows) = model.whole_stack.parse(raw) {
+            let mut total = 0u64
+            for row in rows {
+                total = int.saturating_add(total, row.code_bytes)
+            }
+            if total > 0u64 {
+                return total
+            }
+        }
+    }
+    0u64
+}
+
+fn compile_summary_from_dir(
+    d: Dir,
+    compile_speed_json: String,
+) -> List[mine.yield_report.CompileMetric] waits {
+    let reports = compile_reports(d)
+    if !list.is_empty(reports) {
+        let mut totals: Map[(String, String), u64] = map.new()
+        for r in reports {
+            if string.trim(r.project) == "" || r.wall_ns == 0u64 {
+                continue
+            }
+            let kind = model.compile_speed.edit_kind_name(r.edit_kind)
+            let key = (clone(r.project), clone(kind))
+            let prev = std.map.get_or(totals, key, 0u64)
+            map.put(mut totals, take key, int.saturating_add(prev, r.wall_ns))
+        }
+        let mut out: List[mine.yield_report.CompileMetric] = []
+        for ((project, edit_kind), wall_ns) in totals {
+            list.push(
+                mut out,
+                mine.yield_report.CompileMetric(
+                    project: clone(project),
+                    edit_kind: clone(edit_kind),
+                    wall_ns,
+                ),
+            )
+        }
+        list.sort(
+            mut out,
+            fn(a: mine.yield_report.CompileMetric, b: mine.yield_report.CompileMetric) -> Order {
+                if a.project != b.project {
+                    return order.compare(a.project, b.project)
+                }
+                order.compare(a.edit_kind, b.edit_kind)
+            },
+        )
+        if !list.is_empty(out) {
+            return take out
+        }
+    }
+    let board_json = if string.byte_len(string.trim(compile_speed_json)) > 0u64 {
+        clone(compile_speed_json)
+    } else {
+        read_optional_file(d, "compile_speed.json", 67108864u64)
+    }
+    mine.yield_report.compile_metrics_from_board_c(board_json)
+}
+
+/// Summarizes clean workload cycles, code sizes, and Board C compile wall times for `kit_sha`
+/// so subsequent promoted-kit sweeps compute exact two-kit yield deltas automatically.
+pub fn summarize_snapshot(
+    d: Dir,
+    rows: List[MineReceipt],
+    kit_sha: String,
+    now: u64,
+    compile_speed_json: String,
+) -> Option[mine.yield_report.KitSummary] waits {
+    if !model.wire.is_commit(kit_sha) || now == 0u64 {
+        return None
+    }
+    let mut workloads: List[mine.yield_report.WorkloadMetric] = []
+    let mut seen: Map[String, bool] = map.new()
+    for row in rows {
+        if string.trim(row.id) == "" || map.contains(seen, row.id) {
+            continue
+        }
+        map.put(mut seen, clone(row.id), true)
+        let cycles = if row_is_healthy(row) && clean_timing(row) {
+            match row.candidate {
+                Some(c) => option.unwrap_or(c.cycles_median, 0u64),
+                None => 0u64,
+            }
+        } else {
+            0u64
+        }
+        let code_bytes = sidecar_code_bytes(d, row.id)
+        if cycles > 0u64 || code_bytes > 0u64 {
+            list.push(
+                mut workloads,
+                mine.yield_report.WorkloadMetric(
+                    id: clone(row.id),
+                    cycles_median: cycles,
+                    code_bytes: code_bytes,
+                ),
+            )
+        }
+    }
+    list.sort(
+        mut workloads,
+        fn(a: mine.yield_report.WorkloadMetric, b: mine.yield_report.WorkloadMetric) -> Order {
+            order.compare(a.id, b.id)
+        },
+    )
+    let compiles = compile_summary_from_dir(d, compile_speed_json)
+    Some(mine.yield_report.KitSummary(
+        schema: mine.yield_report.KIT_SUMMARY_SCHEMA,
+        kit_sha: clone(kit_sha),
+        measured_at: now,
+        workloads: take workloads,
+        compiles: take compiles,
+    ))
+}
+
+fn coverage_kit_from_dir(d: Dir) -> String waits {
+    let raw = read_optional_file(d, "coverage.json", 67108864u64)
+    if string.byte_len(string.trim(raw)) == 0u64 {
+        return ""
+    }
+    region g {
+        let Ok(doc) = std.json.parse(g, raw) else {
+            return ""
+        }
+        result.unwrap_or(std.json.text_field(doc, "kit_sha"), "")
+    }
+}
+
+fn read_kit_summary(d: Dir, name: String) -> Option[mine.yield_report.KitSummary] waits {
+    let raw = read_optional_file(d, name, 16777216u64)
+    if string.byte_len(string.trim(raw)) == 0u64 {
+        return None
+    }
+    result.ok(mine.yield_report.decode_kit_summary(raw))
+}
+
+/// Loads `current_kit_baseline.json` from `d` when it matches `coverage.json`, or synthesizes
+/// a `KitSummary` directly from `d`'s on-disk receipts, whole-stack sidecars, and Board C files.
+pub fn snapshot_summary_from_dir(d: Dir, now: u64) -> Option[mine.yield_report.KitSummary] waits {
+    let cov_kit = coverage_kit_from_dir(d)
+    if let Some(saved) = read_kit_summary(d, CURRENT_KIT_BASELINE_FILE) {
+        if cov_kit == "" || saved.kit_sha == cov_kit {
+            return Some(take saved)
+        }
+    }
+    if !model.wire.is_commit(cov_kit) {
+        return None
+    }
+    let rows = merge_prior_unrun_rows(d, [])
+    let board_c = read_optional_file(d, "compile_speed.json", 67108864u64)
+    summarize_snapshot(d, rows, cov_kit, now, board_c)
+}
+
+/// Preserves the published snapshot's `KitSummary` as `prior_kit_baseline.json` inside `stage_dir`
+/// whenever a sweep transitions to a new `next_kit`, and carries forward any existing prior
+/// baseline when re-sweeping the same kit.
+pub fn seed_prior_kit_baseline(out_dir: Dir, stage_dir: Dir, next_kit: String, now: u64) waits {
+    if !model.wire.is_commit(next_kit) {
+        return
+    }
+    if let Some(cur) = snapshot_summary_from_dir(out_dir, now) && cur.kit_sha != next_kit {
+        if let Ok(encoded) = mine.yield_report.encode_kit_summary(cur) {
+            let _ = put(stage_dir, PRIOR_KIT_BASELINE_FILE, encoded)
+            return
+        }
+    }
+    if let Some(
+        prev,
+    ) = read_kit_summary(out_dir, PRIOR_KIT_BASELINE_FILE) && prev.kit_sha != next_kit {
+        if let Ok(encoded) = mine.yield_report.encode_kit_summary(prev) {
+            let _ = put(stage_dir, PRIOR_KIT_BASELINE_FILE, encoded)
+        }
+    }
+}
+
+fn resolve_mca_text(d: Dir, mca: Option[Dir]) -> Result[String, Fail] waits {
+    if let Some(receipts) = mca {
+        return need_text(receipts, "mca_gaps.json", PORTABLE_OUTPUT_MAX)
+    }
+    if let Ok(Some(direct)) = read_text(d, "mca_gaps.json", PORTABLE_OUTPUT_MAX) {
+        if string.byte_len(string.trim(direct)) > 0u64 {
+            return Ok(direct)
+        }
+    }
+    if let Ok(live_dir) = std.dir.narrow(d, "mca_live_check") {
+        if let Ok(Some(live)) = read_text(live_dir, "mca_gaps.json", PORTABLE_OUTPUT_MAX) {
+            if string.byte_len(string.trim(live)) > 0u64 {
+                return Ok(live)
+            }
+        }
+    }
+    Error(Invalid("mca_gaps.json does not exist"))
+}
+
+fn refresh_yield_in_dir(
+    env: RuntimeEnv,
+    d: Dir,
+    mca: Option[Dir],
+    source: Option[String],
+    prior_dir: Option[Dir],
+) -> Result[(mine.yield_report.YieldReport, mine.yield_report.BaselineAnchor), Fail] waits {
     let repo = match source {
         Some(path) => clone(path),
         None => source_mirror(env.environment)?,
@@ -69,30 +274,70 @@ fn emit_yield(
         "",
         120u64,
     )?
+    let current = snapshot_summary_from_dir(d, env.now)
+    let prior = match prior_dir {
+        Some(pd) => snapshot_summary_from_dir(pd, env.now),
+        None => read_kit_summary(d, PRIOR_KIT_BASELINE_FILE),
+    }
     let (
         report,
         anchor,
-    ) = mine
-        .yield_report
-        .build(mine.yield_report.Evidence(
-        now: env.now,
-        coverage: need_text(d, "coverage.json", 67108864u64)?,
-        mca: need_text(receipts, "mca_gaps.json", PORTABLE_OUTPUT_MAX)?,
-        status: read_optional_file(d, SWEEP_STATUS_FILE, 1048576u64),
-        vein_log: log,
-        screened: count_files(
-            env,
-            repo,
-            rev,
-            "\"state\": \"admitted\"",
-            "tools/perf/mine/candidates",
-        )?,
-        controls: count_files(env, repo, rev, "role: \"control\"", "tools/perf/discovery/cases")?,
-    ))
+    ) = mine.yield_report.build_with_kits(
+        mine.yield_report.Evidence(
+            now: env.now,
+            coverage: need_text(d, "coverage.json", 67108864u64)?,
+            mca: resolve_mca_text(d, mca)?,
+            status: read_optional_file(d, SWEEP_STATUS_FILE, 1048576u64),
+            vein_log: log,
+            screened: count_files(
+                env,
+                repo,
+                rev,
+                "\"state\": \"admitted\"",
+                "tools/perf/mine/candidates",
+            )?,
+            controls: count_files(
+                env,
+                repo,
+                rev,
+                "role: \"control\"",
+                "tools/perf/discovery/cases",
+            )?,
+        ),
+        prior,
+        current,
+    )
         ?=> |why| Invalid(clone(why))
-    let yielded = mine.yield_report.encode_yield(report) ?=> |why| Invalid(clone(why))
-    let anchored = mine.yield_report.encode_anchor(anchor) ?=> |why| Invalid(clone(why))
+    let yielded = mine.yield_report.encode_yield(clone(report)) ?=> |why| Invalid(clone(why))
+    let anchored = mine.yield_report.encode_anchor(clone(anchor)) ?=> |why| Invalid(clone(why))
     put(d, "yield.json", yielded)?
     put(d, "baseline_anchor.json", anchored)?
-    Ok(said("Wrote yield.json and baseline_anchor.json to \(root)\n"))
+    Ok((report, anchor))
+}
+
+/// Writes `yield.json` and `baseline_anchor.json` beside the receipts they are built from.
+fn emit_yield(
+    env: RuntimeEnv,
+    root: String,
+    mca: Option[String],
+    source: Option[String],
+    prior: Option[String],
+) -> Result[Report, Fail] waits {
+    let d = open_dir_flex(env.data, root, false)?
+    let receipts = match mca {
+        Some(path) => Some(open_dir_flex(env.data, path, false)?),
+        None => None,
+    }
+    let prior_dir = match prior {
+        Some(path) => Some(open_dir_flex(env.data, path, false)?),
+        None => None,
+    }
+    let (report, _) = refresh_yield_in_dir(env, d, receipts, source, prior_dir)?
+    let note = match report.prior_kit_sha {
+        Some(
+            prev,
+        ) => "Wrote yield.json and baseline_anchor.json to \(root) (kit \(report.kit_sha) vs prior \(prev))\n",
+        None => "Wrote yield.json and baseline_anchor.json to \(root)\n",
+    }
+    Ok(said(note))
 }

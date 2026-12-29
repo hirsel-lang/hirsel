@@ -345,8 +345,8 @@ pub fn markdown(c: Census, has_md: bool) -> String {
         title,
     ) in [
         (DefectLive, "Live defects by measured cycles"),
-        (DefectGoneButSlow, "Needs Re-Diagnosis · defect gone, cycles ≥1.30x C"),
-        (DefectGoneAndFast, "Closure candidates · verify before retirement"),
+        (DefectGoneButSlow, "Needs Re-Diagnosis · secondary root-cause analysis (cycles ≥1.30x C)"),
+        (DefectGoneAndFast, "Closure candidates · auto-retire to RetiredToRegressionGuard"),
         (InstructionOnly, "Instruction only · cycles withheld"),
         (Unchecked, "Unchecked · no verdict"),
     ] {
@@ -368,6 +368,165 @@ pub fn markdown(c: Census, has_md: bool) -> String {
         }
     }
     take page
+}
+
+pub const LIFECYCLE_SCHEMA: String = "hirsel.perf.mine.vein_lifecycle/1"
+
+pub type ActionKind: codec + key = AutoRetireToRegressionGuard | RetagSecondaryRootCause | KeepOpen
+
+pub type LifecycleAction: codec + key {
+    id: String,
+    action: ActionKind,
+    state: State,
+    cycle_ratio_ppm: u64,
+    insn_ratio_ppm: u64,
+    witness: String,
+    subsuming_track: Option[String],
+    reason: String,
+}
+
+pub type SubsumedVein: codec + key {
+    id: String,
+    track: String,
+    state: State,
+}
+
+pub type LifecycleReport: codec + key {
+    schema: String,
+    kit_sha: String,
+    auto_retire: List[LifecycleAction],
+    retag_secondary: List[LifecycleAction],
+    subsumed_by_track: List[SubsumedVein],
+    kept_open: u64,
+}
+
+pub fn plan_lifecycle(baselines: List[veins.Baseline], c: Census) -> LifecycleReport {
+    let mut open_ids: List[String] = []
+    for b in baselines {
+        if b.state == veins.Open && !list.contains(open_ids, b.id) {
+            list.push(mut open_ids, clone(b.id))
+        }
+    }
+    let mut auto_retire: List[LifecycleAction] = []
+    let mut retag_secondary: List[LifecycleAction] = []
+    let mut subsumed_by_track: List[SubsumedVein] = []
+    let mut kept_open = 0u64
+    for r in c.rows {
+        if !list.contains(open_ids, r.id) {
+            continue
+        }
+        let track = vein_remarks.super_parity_track(r.id)
+        if r.state == DefectGoneAndFast
+            && r.evidence.verdict == defect_probes.Cleared
+            && r.evidence.samples > 0u64
+            && r.cycle_ratio_ppm > 0u64
+            && r.cycle_ratio_ppm < SLOW_PPM
+            && r.insn_ratio_ppm > 0u64 {
+            list.push(
+                mut auto_retire,
+                LifecycleAction(
+                    id: clone(r.id),
+                    action: AutoRetireToRegressionGuard,
+                    state: r.state,
+                    cycle_ratio_ppm: r.cycle_ratio_ppm,
+                    insn_ratio_ppm: r.insn_ratio_ppm,
+                    witness: clone(r.evidence.witness),
+                    subsuming_track: clone(track),
+                    reason: "defect probe cleared and cycles < 1.30x C; auto-retire to RetiredToRegressionGuard (keep CI probe)",
+                ),
+            )
+        } else if r.state == DefectGoneButSlow
+            && r.evidence.verdict == defect_probes.Cleared
+            && r.evidence.samples > 0u64 {
+            list.push(
+                mut retag_secondary,
+                LifecycleAction(
+                    id: clone(r.id),
+                    action: RetagSecondaryRootCause,
+                    state: r.state,
+                    cycle_ratio_ppm: r.cycle_ratio_ppm,
+                    insn_ratio_ppm: r.insn_ratio_ppm,
+                    witness: clone(r.evidence.witness),
+                    subsuming_track: clone(track),
+                    reason: "original defect probe cleared but cycles >= 1.30x C; re-tag for secondary root-cause analysis",
+                ),
+            )
+        } else {
+            kept_open += 1u64
+            if let Some(t) = track {
+                list.push(
+                    mut subsumed_by_track,
+                    SubsumedVein(id: clone(r.id), track: clone(t), state: r.state),
+                )
+            }
+        }
+    }
+    list.sort(
+        mut auto_retire,
+        fn(a: LifecycleAction, b: LifecycleAction) -> Order {
+            order.compare(a.id, b.id)
+        },
+    )
+    list.sort(
+        mut retag_secondary,
+        fn(a: LifecycleAction, b: LifecycleAction) -> Order {
+            if a.cycle_ratio_ppm != b.cycle_ratio_ppm {
+                return order.compare(b.cycle_ratio_ppm, a.cycle_ratio_ppm)
+            }
+            order.compare(a.id, b.id)
+        },
+    )
+    list.sort(
+        mut subsumed_by_track,
+        fn(a: SubsumedVein, b: SubsumedVein) -> Order {
+            let by_track = order.compare(a.track, b.track)
+            if by_track != Equal {
+                return by_track
+            }
+            order.compare(a.id, b.id)
+        },
+    )
+    LifecycleReport(
+        schema: LIFECYCLE_SCHEMA,
+        kit_sha: clone(c.kit),
+        auto_retire: take auto_retire,
+        retag_secondary: take retag_secondary,
+        subsumed_by_track: take subsumed_by_track,
+        kept_open,
+    )
+}
+
+pub fn lifecycle_markdown(report: LifecycleReport) -> String {
+    let mut out = "\n## Vein lifecycle actions\n\n"
+    string.push(
+        mut out, "Kit `\(report.kit_sha)` · auto-retire: \(list.len(report.auto_retire)) · secondary root-cause re-tag: \(list.len(report.retag_secondary)) · subsumed by Super-Parity tracks: \(list.len(report.subsumed_by_track)) · kept open: \(report.kept_open).\n",
+    )
+    if !list.is_empty(report.auto_retire) {
+        string.push(mut out, "\n### Auto-retire to RetiredToRegressionGuard\n\n")
+        for a in report.auto_retire {
+            string.push(
+                mut out, "- `\(a.id)` · \(display(a.cycle_ratio_ppm)) cycles/C · \(display(a.insn_ratio_ppm)) insns/C · \(a.reason)\n",
+            )
+        }
+    }
+    if !list.is_empty(report.retag_secondary) {
+        string.push(mut out, "\n### Re-tagged for secondary root-cause analysis\n\n")
+        for a in report.retag_secondary {
+            string.push(
+                mut out, "- `\(a.id)` · \(display(a.cycle_ratio_ppm)) cycles/C · \(display(a.insn_ratio_ppm)) insns/C · \(a.reason)\n",
+            )
+        }
+    }
+    if !list.is_empty(report.subsumed_by_track) {
+        string.push(
+            mut out,
+            "\n### Subsumed by Super-Parity Tracks 1-6 (hold piecemeal patches)\n\n",
+        )
+        for s in report.subsumed_by_track {
+            string.push(mut out, "- `\(s.id)` → \(s.track) (\(label(s.state)))\n")
+        }
+    }
+    take out
 }
 
 pub fn controls(raw: String) -> List[mca.VerificationControl] {

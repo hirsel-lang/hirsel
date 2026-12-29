@@ -175,12 +175,19 @@ pub fn rank_board(
             if c.rows[i].state == mine.vein_liveness.DefectLive {
                 list.push(mut targets, take target)
             }
+            let tag = match c.rows[i].state {
+                mine.vein_liveness.DefectGoneButSlow => "secondary_root_cause_required · \(why)",
+                mine.vein_liveness.DefectGoneAndFast => "auto_retire_to_regression_guard · \(why)",
+                mine.vein_liveness.DefectLive
+                    | mine.vein_liveness.InstructionOnly
+                    | mine.vein_liveness.Unchecked => take why,
+            }
             list.push(
                 mut missing,
                 model.whole_stack.NoEvidence(
                     vein: clone(b.id),
                     workload,
-                    why: "\(mine.vein_liveness.label(c.rows[i].state)) · \(why)",
+                    why: "\(mine.vein_liveness.label(c.rows[i].state)) · \(tag)",
                 ),
             )
         }
@@ -203,6 +210,10 @@ pub type RecurringFiles {
     liveness: String,
     markdown: String,
     dispatch: String,
+    clusters_json: String,
+    clusters_md: String,
+    lifecycle_json: String,
+    lifecycle: mine.vein_liveness.LifecycleReport,
     measured: bool,
 }
 
@@ -230,7 +241,98 @@ fn discovery_inputs(env: RuntimeEnv, d: Dir, path: String) -> Dir waits {
 fn publish_recurring(target: Dir, files: RecurringFiles) -> Result[(), Fail] waits {
     put(target, "vein_liveness.json", clone(files.liveness))?
     put(target, "vein_liveness.md", clone(files.markdown))?
+    put(target, "mechanism_clusters.json", clone(files.clusters_json))?
+    put(target, "mechanism_clusters.md", clone(files.clusters_md))?
+    put(target, "vein_lifecycle.json", clone(files.lifecycle_json))?
     put(target, "hirsel-perf-mine.json", clone(files.receipt))
+}
+
+fn vein_consumer_weights(
+    baselines: List[mine.veins.Baseline],
+    rows: List[MineReceipt],
+    c: mine.vein_liveness.Census,
+) -> Map[String, mine.vein_remarks.VeinWeight] {
+    let mut workload_share_ppm: Map[String, u64] = map.new()
+    let mut workload_ratio_ppm: Map[String, u64] = map.new()
+    for r in rows {
+        let key = portable_row_id(r.id)
+        let mut top_share: f64 = 0.0
+        for f in r.findings {
+            if let Some(s) = f.cycle_share && s > top_share && float.is_finite(s) {
+                top_share = s
+            }
+        }
+        if top_share > 0.0 {
+            let share_ppm: u64 = result.unwrap_or(
+                float.to_int(float.round(top_share * 1000000.0)),
+                1u64,
+            )
+            map.put(mut workload_share_ppm, clone(key), order.max(share_ppm, 1u64))
+        }
+        if let Some(
+            t,
+        ) = r.timing && t.cycles_qualification == Qualified && t.median_cycle_ratio > 0.0 {
+            let ratio_ppm: u64 = result.unwrap_or(
+                float.to_int(float.round(t.median_cycle_ratio * 1000000.0)),
+                1000000u64,
+            )
+            map.put(mut workload_ratio_ppm, take key, order.max(ratio_ppm, 1u64))
+        }
+    }
+    let mut live_ratio_ppm: Map[String, u64] = map.new()
+    for row in c.rows {
+        if row.cycle_ratio_ppm > 0u64 {
+            map.put(mut live_ratio_ppm, clone(row.id), row.cycle_ratio_ppm)
+        }
+    }
+    let mut out: Map[String, mine.vein_remarks.VeinWeight] = map.new()
+    for b in baselines {
+        let mut sum_weight = 0u64
+        let mut max_share: Option[u64] = None
+        let mut max_wl_ratio = 0u64
+        let mut seen: List[String] = []
+        for o in b.origins {
+            let key = portable_row_id(o.workload_id)
+            if list.contains(seen, key) {
+                continue
+            }
+            list.push(mut seen, clone(key))
+            if let Some(s) = map.get(workload_share_ppm, key) {
+                sum_weight += s
+                let prev = option.unwrap_or(max_share, 0u64)
+                if s >= prev {
+                    max_share = Some(s)
+                }
+            }
+            if let Some(r) = map.get(workload_ratio_ppm, key) && r > max_wl_ratio {
+                max_wl_ratio = r
+            }
+        }
+        let gap_ratio_ppm = if let Some(live) = map.get(live_ratio_ppm, b.id) {
+            live
+        } else if b.cycle_ratio_ppm > 0u64 {
+            b.cycle_ratio_ppm
+        } else if max_wl_ratio > 0u64 {
+            max_wl_ratio
+        } else {
+            1000000u64
+        }
+        let consumer_cycle_weight = if sum_weight > 0u64 {
+            sum_weight
+        } else {
+            order.max(list.len(seen), 1u64) * 100000u64
+        }
+        map.put(
+            mut out,
+            clone(b.id),
+            mine.vein_remarks.VeinWeight(
+                consumer_cycle_weight,
+                gap_ratio_ppm,
+                consumer_share_ppm: max_share,
+            ),
+        )
+    }
+    take out
 }
 
 fn runtime_board(
@@ -240,8 +342,19 @@ fn runtime_board(
     rows: List[MineReceipt],
     measured: bool,
 ) -> Result[(List[model.whole_stack.RuntimeRank], RecurringFiles), Fail] waits {
+    runtime_board_with_veins(env, d, path, rows, measured, vein_sources(env.data)?)
+}
+
+fn runtime_board_with_veins(
+    env: RuntimeEnv,
+    d: Dir,
+    path: String,
+    rows: List[MineReceipt],
+    measured: bool,
+    veins_root: Dir,
+) -> Result[(List[model.whole_stack.RuntimeRank], RecurringFiles), Fail] waits {
     let mut baselines: List[mine.veins.Baseline] = []
-    let (repros, invalid) = open_repros(vein_sources(env.data)?)?
+    let (repros, invalid) = open_repros(veins_root)?
     for r in repros {
         list.push(mut baselines, clone(r.baseline))
     }
@@ -273,6 +386,16 @@ fn runtime_board(
         c,
         read_optional_file(d, "mca_gaps.md", PORTABLE_OUTPUT_MAX) != "",
     )
+    let remark_reports = mine.vein_remarks.parse_captured_remarks(raw)
+    let clusters = mine.vein_remarks.cluster(
+        clone(c.kit),
+        baselines,
+        remark_reports,
+        vein_consumer_weights(baselines, rows, c),
+    )
+    let clusters_md = mine.vein_remarks.cluster_markdown(clusters)
+    let lifecycle = mine.vein_liveness.plan_lifecycle(baselines, c)
+    let lifecycle_md = mine.vein_liveness.lifecycle_markdown(lifecycle)
     Ok((
         ranked,
         RecurringFiles(
@@ -280,7 +403,11 @@ fn runtime_board(
             measured: c.kit != "",
             dispatch: model.measurement.json(recurring.ranking),
             liveness: model.measurement.json(c),
-            markdown: "\(dispatch)\n\(live)",
+            clusters_json: mine.vein_remarks.cluster_json(clusters),
+            clusters_md: clone(clusters_md),
+            lifecycle_json: model.measurement.json(lifecycle),
+            lifecycle: take lifecycle,
+            markdown: "\(dispatch)\n\(live)\(clusters_md)\(lifecycle_md)",
         ),
     ))
 }

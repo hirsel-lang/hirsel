@@ -143,6 +143,395 @@ pub fn json(report: Report) -> String {
     model.measurement.json(report)
 }
 
+pub const CLUSTER_SCHEMA: String = "hirsel.perf.mine.mechanism_clusters/1"
+
+pub const COLD_TAIL_GAP_PPM: u64 = 1020000
+
+pub const COLD_TAIL_SHARE_PPM: u64 = 20000
+
+pub type VeinWeight: codec + key {
+    consumer_cycle_weight: u64,
+    gap_ratio_ppm: u64,
+    consumer_share_ppm: Option[u64],
+}
+
+pub type Cluster: codec + key {
+    pass: String,
+    reason_kind: String,
+    reason: String,
+    veins: List[String],
+    consumers: List[String],
+    consumer_weight: u64,
+    value_score: u64,
+    subsuming_tracks: List[String],
+    parked_cold_tail: bool,
+    park_reason: Option[String],
+    decision_ids: List[String],
+    missed_count: u64,
+    sample_next_step: String,
+}
+
+pub type ClusterReport: codec + key {
+    schema: String,
+    kit_sha: String,
+    open_veins: u64,
+    veins_with_remarks: u64,
+    active_clusters: u64,
+    parked_clusters: u64,
+    clusters: List[Cluster],
+}
+
+/// Maps open veins that are symptoms of queued Super-Parity Tracks 1-6 so clusters and
+/// lifecycle reports fold them into the structural pass instead of patching piecemeal.
+pub fn super_parity_track(vein_id: String) -> Option[String] {
+    if vein_id == "enum-field-widens-record"
+        || vein_id == "inline-field-widens-record"
+        || string.contains(vein_id, "widens-record")
+        || string.contains(vein_id, "enum-layout")
+        || string.contains(vein_id, "option-layout")
+        || string.contains(vein_id, "niche-")
+        || string.contains(vein_id, "-niche")
+        || string.contains(vein_id, "struct-padding")
+        || string.contains(vein_id, "columns-") {
+        return Some("Track 1 / E8")
+    }
+    if string.ends_with(vein_id, "-reloads-header")
+        || string.contains(vein_id, "reloads-header")
+        || string.contains(vein_id, "header-hop")
+        || string.contains(vein_id, "closed-world")
+        || string.contains(vein_id, "redundant-header")
+        || string.contains(vein_id, "stale-header") {
+        return Some("Track 2 / E5")
+    }
+    if string.starts_with(vein_id, "clone-")
+        || string.contains(vein_id, "-clone-")
+        || string.ends_with(vein_id, "-clone")
+        || string.contains(vein_id, "cow-")
+        || string.contains(vein_id, "unique-region")
+        || string.contains(vein_id, "unnecessary-copy") {
+        return Some("Track 3 / E2")
+    }
+    if vein_id == "call-result-copied-into-enum"
+        || vein_id == "cold-call-packs-records"
+        || string.contains(vein_id, "call-packs")
+        || string.contains(vein_id, "call-result-copied")
+        || string.contains(vein_id, "abi-pack")
+        || string.contains(vein_id, "spills-across-call")
+        || string.contains(vein_id, "ipra") {
+        return Some("Track 4 / E7")
+    }
+    if vein_id == "codec-closure-per-scalar"
+        || string.contains(vein_id, "codec-closure")
+        || string.contains(vein_id, "comptime-codec")
+        || string.contains(vein_id, "schema-dispatch") {
+        return Some("Track 5 / comptime-partial-eval")
+    }
+    if string.contains(vein_id, "bounds-check")
+        || string.contains(vein_id, "range-check")
+        || string.contains(vein_id, "nan-guard")
+        || string.contains(vein_id, "step-charge")
+        || string.contains(vein_id, "metering-") {
+        return Some("Track 6 / E4")
+    }
+    None
+}
+
+pub fn parse_captured_remarks(raw: String) -> List[Report] {
+    let mut out: List[Report] = []
+    let mut seen: List[String] = []
+    let mut at = 0u64
+    while let Some(pos) = string.find(raw, at, "@remarks ") {
+        let Some((head, body_start)) = string.next_line(raw, pos) else {
+            break
+        }
+        let Some(id_raw) = string.strip_prefix(head, "@remarks ") else {
+            at = body_start
+            continue
+        }
+        let id = string.from(string.trim(id_raw))
+        let Some(end_pos) = string.find(raw, body_start, "@remarks_end") else {
+            break
+        }
+        at = end_pos + string.byte_len("@remarks_end")
+        if id == "" || list.contains(seen, id) {
+            continue
+        }
+        let body = string.trim(string.slice(raw, body_start, end_pos))
+        if body == "" {
+            continue
+        }
+        if let Ok(rep) = parse(clone(id), string.from(body)) {
+            list.push(mut seen, clone(id))
+            list.push(mut out, take rep)
+        }
+    }
+    take out
+}
+
+fn resolved_weight(b: veins.Baseline, weights: Map[String, VeinWeight]) -> VeinWeight {
+    if let Some(w) = map.get(weights, b.id) && w.consumer_cycle_weight > 0u64 {
+        let ratio = if w.gap_ratio_ppm > 0u64 {
+            w.gap_ratio_ppm
+        } else {
+            order.max(b.cycle_ratio_ppm, 1000000u64)
+        }
+        return VeinWeight(
+            consumer_cycle_weight: w.consumer_cycle_weight,
+            gap_ratio_ppm: ratio,
+            consumer_share_ppm: w.consumer_share_ppm,
+        )
+    }
+    let mut consumers: List[String] = []
+    for o in b.origins {
+        if !list.contains(consumers, o.workload_id) {
+            list.push(mut consumers, clone(o.workload_id))
+        }
+    }
+    let n = order.max(list.len(consumers), 1u64)
+    let ratio = order.max(b.cycle_ratio_ppm, 1000000u64)
+    VeinWeight(consumer_cycle_weight: n * 100000u64, gap_ratio_ppm: ratio, consumer_share_ppm: None)
+}
+
+fn vein_value_score(w: VeinWeight) -> u64 {
+    if w.consumer_cycle_weight == 0u64 || w.gap_ratio_ppm == 0u64 {
+        return 0u64
+    }
+    let scaled = if w.consumer_cycle_weight <= 1000000000000u64 {
+        (w.consumer_cycle_weight * w.gap_ratio_ppm) / 1000000u64
+    } else {
+        (w.consumer_cycle_weight / 1000u64) * (w.gap_ratio_ppm / 1000u64)
+    }
+    order.max(scaled, 1u64)
+}
+
+fn is_arm64_vein(id: String) -> bool {
+    string.starts_with(id, "a64-") || string.starts_with(id, "arm64-")
+}
+
+pub fn cluster(
+    kit_sha: String,
+    baselines: List[veins.Baseline],
+    reports: List[Report],
+    weights: Map[String, VeinWeight],
+) -> ClusterReport {
+    let mut open_map: Map[String, veins.Baseline] = map.new()
+    for b in baselines {
+        if b.state == veins.Open {
+            map.put(mut open_map, clone(b.id), clone(b))
+        }
+    }
+    let mut index: Map[(String, String, String), u64] = map.new()
+    let mut clusters: List[Cluster] = []
+    let mut max_gap_ppm: List[u64] = []
+    let mut max_share_ppm: List[Option[u64]] = []
+    let mut any_arm64: List[bool] = []
+    let mut remarked_veins: List[String] = []
+    for rep in reports {
+        let Some(b) = map.get(open_map, rep.vein) else {
+            continue
+        }
+        if !list.is_empty(rep.missed) && !list.contains(remarked_veins, rep.vein) {
+            list.push(mut remarked_veins, clone(rep.vein))
+        }
+        let w = resolved_weight(b, weights)
+        let score = vein_value_score(w)
+        let track = super_parity_track(rep.vein)
+        let arm64 = is_arm64_vein(rep.vein)
+        for m in rep.missed {
+            let key = (clone(m.pass), clone(m.reason_kind), clone(m.reason))
+            let idx = if let Some(existing) = map.get(index, key) {
+                existing
+            } else {
+                let next_idx = list.len(clusters)
+                map.put(mut index, take key, next_idx)
+                list.push(
+                    mut clusters,
+                    Cluster(
+                        pass: clone(m.pass),
+                        reason_kind: clone(m.reason_kind),
+                        reason: clone(m.reason),
+                        veins: [],
+                        consumers: [],
+                        consumer_weight: 0u64,
+                        value_score: 0u64,
+                        subsuming_tracks: [],
+                        parked_cold_tail: false,
+                        park_reason: None,
+                        decision_ids: [],
+                        missed_count: 0u64,
+                        sample_next_step: "",
+                    ),
+                )
+                list.push(mut max_gap_ppm, 0u64)
+                list.push(mut max_share_ppm, None)
+                list.push(mut any_arm64, false)
+                next_idx
+            }
+            clusters[idx]
+                .missed_count = option.unwrap_or(
+                int.checked_add(clusters[idx].missed_count, m.count),
+                clusters[idx].missed_count,
+            )
+            if !list.contains(clusters[idx].decision_ids, m.decision_id) {
+                list.push(mut clusters[idx].decision_ids, clone(m.decision_id))
+            }
+            if clusters[idx].sample_next_step == "" && !list.is_empty(m.sites) {
+                clusters[idx].sample_next_step = clone(m.sites[0].next_step)
+            }
+            if !list.contains(clusters[idx].veins, rep.vein) {
+                list.push(mut clusters[idx].veins, clone(rep.vein))
+                clusters[idx]
+                    .consumer_weight = option.unwrap_or(
+                    int.checked_add(clusters[idx].consumer_weight, w.consumer_cycle_weight),
+                    clusters[idx].consumer_weight,
+                )
+                clusters[idx]
+                    .value_score = option.unwrap_or(
+                    int.checked_add(clusters[idx].value_score, score),
+                    clusters[idx].value_score,
+                )
+                if w.gap_ratio_ppm > max_gap_ppm[idx] {
+                    max_gap_ppm[idx] = w.gap_ratio_ppm
+                }
+                if let Some(share) = w.consumer_share_ppm {
+                    let prev = option.unwrap_or(max_share_ppm[idx], 0u64)
+                    if share >= prev {
+                        max_share_ppm[idx] = Some(share)
+                    }
+                }
+                if arm64 {
+                    any_arm64[idx] = true
+                }
+                if let Some(t) = track && !list.contains(clusters[idx].subsuming_tracks, t) {
+                    list.push(mut clusters[idx].subsuming_tracks, clone(t))
+                }
+                for o in b.origins {
+                    if !list.contains(clusters[idx].consumers, o.workload_id) {
+                        list.push(mut clusters[idx].consumers, clone(o.workload_id))
+                    }
+                }
+            }
+        }
+    }
+    let mut active_clusters = 0u64
+    let mut parked_clusters = 0u64
+    for i in 0u64 .. list.len(clusters) {
+        list.sort_ordered(mut clusters[i].veins)
+        list.sort_ordered(mut clusters[i].consumers)
+        list.sort_ordered(mut clusters[i].decision_ids)
+        list.sort_ordered(mut clusters[i].subsuming_tracks)
+        let single_workload = list.len(clusters[i].consumers) <= 1u64
+        let small_gap = max_gap_ppm[i] > 0u64 && max_gap_ppm[i] < COLD_TAIL_GAP_PPM
+        let small_share = match max_share_ppm[i] {
+            Some(s) => s < COLD_TAIL_SHARE_PPM,
+            None => false,
+        }
+        if single_workload
+            && list.is_empty(clusters[i].subsuming_tracks)
+            && !any_arm64[i]
+            && (small_gap || small_share) {
+            clusters[i].parked_cold_tail = true
+            clusters[i]
+                .park_reason = Some(
+                "parked cold tail: <2% impact on a single x86-64 workload without cross-workload generalization",
+            )
+            parked_clusters += 1u64
+        } else {
+            active_clusters += 1u64
+        }
+    }
+    list.sort(
+        mut clusters,
+        fn(a: Cluster, b: Cluster) -> Order {
+            if a.parked_cold_tail != b.parked_cold_tail {
+                return if a.parked_cold_tail {
+                    Greater
+                } else {
+                    Less
+                }
+            }
+            if a.value_score != b.value_score {
+                return order.compare(b.value_score, a.value_score)
+            }
+            if a.consumer_weight != b.consumer_weight {
+                return order.compare(b.consumer_weight, a.consumer_weight)
+            }
+            if list.len(a.consumers) != list.len(b.consumers) {
+                return order.compare(list.len(b.consumers), list.len(a.consumers))
+            }
+            if list.len(a.veins) != list.len(b.veins) {
+                return order.compare(list.len(b.veins), list.len(a.veins))
+            }
+            if a.missed_count != b.missed_count {
+                return order.compare(b.missed_count, a.missed_count)
+            }
+            let by_pass = order.compare(a.pass, b.pass)
+            if by_pass != Equal {
+                return by_pass
+            }
+            let by_kind = order.compare(a.reason_kind, b.reason_kind)
+            if by_kind != Equal {
+                return by_kind
+            }
+            order.compare(a.reason, b.reason)
+        },
+    )
+    ClusterReport(
+        schema: CLUSTER_SCHEMA,
+        kit_sha: clone(kit_sha),
+        open_veins: map.len(open_map),
+        veins_with_remarks: list.len(remarked_veins),
+        active_clusters,
+        parked_clusters,
+        clusters: take clusters,
+    )
+}
+
+pub fn cluster_json(report: ClusterReport) -> String {
+    model.measurement.json(report)
+}
+
+fn join_csv(items: List[String]) -> String {
+    let mut out = ""
+    for i in 0u64 .. list.len(items) {
+        if i > 0u64 {
+            string.push(mut out, ", ")
+        }
+        string.push(mut out, items[i])
+    }
+    take out
+}
+
+pub fn cluster_markdown(report: ClusterReport) -> String {
+    let mut out = "\n## Refusal-remark mechanism clusters\n\n"
+    string.push(
+        mut out, "Kit `\(report.kit_sha)` · \(report.veins_with_remarks)/\(report.open_veins) open veins emitted missed DecisionNotes · \(report.active_clusters) active clusters · \(report.parked_clusters) parked cold-tail clusters (ranked by sum(consumer_cycle_weight × gap_ratio)).\n\n",
+    )
+    if list.is_empty(report.clusters) {
+        return take out
+    }
+    string.push(
+        mut out,
+        "| Status | Pass | Reason kind | Reason | Value | Track | Consumers | Veins | Missed | Next step |\n|---|---|---|---|---:|---|---:|---:|---:|---|\n",
+    )
+    for c in report.clusters {
+        let status = if c.parked_cold_tail {
+            "parked (<2% tail)"
+        } else {
+            "active"
+        }
+        let tracks = if list.is_empty(c.subsuming_tracks) {
+            "—"
+        } else {
+            join_csv(c.subsuming_tracks)
+        }
+        string.push(
+            mut out, "| \(status) | \(model.mine.cell(c.pass)) | \(model.mine.cell(c.reason_kind)) | \(model.mine.cell(c.reason)) | \(c.value_score) | \(model.mine.cell(tracks)) | \(list.len(c.consumers)) | \(list.len(c.veins)) (\(model.mine.cell(join_csv(c.veins)))) | \(c.missed_count) | \(model.mine.cell(c.sample_next_step)) |\n",
+        )
+    }
+    take out
+}
+
 pub fn markdown(report: Report) -> String {
     if list.is_empty(report.missed) {
         return ""

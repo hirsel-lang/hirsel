@@ -141,3 +141,156 @@ fn abbreviated_stack_strings_are_not_decisions_and_receipts_must_match() -> Resu
     assert(result.is_err(vein_remarks.parse("case", receipt)))
     Ok(())
 }
+
+fn mock_baseline(
+    id: String,
+    consumers: List[String],
+    ratio: u64,
+    state: veins.State,
+) -> veins.Baseline {
+    let mut origins: List[veins.Origin] = []
+    for c in consumers {
+        list.push(
+            mut origins,
+            veins.Origin(
+                workload_id: clone(c),
+                workload_entry: "main",
+                reproduce: "run",
+                site: None,
+            ),
+        )
+    }
+    veins.Baseline(
+        id: clone(id),
+        origins: take origins,
+        compiler_revision: "6ceb70bdeb91ae8cd796d9d9a77a6328f0fe34a1",
+        peer_compiler: "gcc",
+        target_cpu: veins.X64V3,
+        geometry_sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        n1: 1000,
+        n2: 2000,
+        n3: 3000,
+        ordered_stdout: ["1", "2", "3"],
+        insn_ratio_ppm: ratio,
+        cycle_ratio_ppm: ratio,
+        state: state,
+    )
+}
+
+@test
+fn refusal_remark_clustering_ranks_by_value_tags_tracks_and_parks_cold_tail() -> Result[
+    (),
+    String,
+] {
+    // Subsumption mapping for Super-Parity Tracks 1-6.
+    assert(vein_remarks.super_parity_track("enum-field-widens-record") == Some("Track 1 / E8"))
+    assert(vein_remarks.super_parity_track("inline-field-widens-record") == Some("Track 1 / E8"))
+    assert(vein_remarks.super_parity_track("loop-reloads-header") == Some("Track 2 / E5"))
+    assert(vein_remarks.super_parity_track("call-result-copied-into-enum") == Some("Track 4 / E7"))
+    assert(vein_remarks.super_parity_track("cold-call-packs-records") == Some("Track 4 / E7"))
+    assert(
+        vein_remarks.super_parity_track("codec-closure-per-scalar")
+            == Some("Track 5 / comptime-partial-eval"),
+    )
+    assert(vein_remarks.super_parity_track("byte-peephole-x64") == None)
+
+    let r_many = changed("loop_reach_exceeded", "many_small_veins")
+    let r_high = changed("loop_reach_exceeded", "high_value_single")
+    let r_cold = changed("loop_reach_exceeded", "cold_micro_peephole")
+    let r_arm = changed("loop_reach_exceeded", "arm64_single")
+    let raw = "@kit 6ceb70bdeb91ae8cd796d9d9a77a6328f0fe34a1 box 0\n@remarks enum-field-widens-record\n[\(r_high),\(r_high)]\n@remarks_end\n@remarks loop-reloads-header\n[\(r_many)]\n@remarks_end\n@remarks second-small-vein\n[\(r_many)]\n@remarks_end\n@remarks x64-cold-peephole\n[\(r_cold)]\n@remarks_end\n@remarks a64-small-probe\n[\(r_arm)]\n@remarks_end\n@remarks v-retired\n[\(r_high)]\n@remarks_end\n@end\n"
+    let parsed = vein_remarks.parse_captured_remarks(raw)
+    assert(list.len(parsed) == 6u64)
+    let baselines: List[
+        veins.Baseline,
+    ] = [
+        mock_baseline("enum-field-widens-record", ["consumer-a"], 2500000u64, veins.Open),
+        mock_baseline("loop-reloads-header", ["consumer-b"], 1200000u64, veins.Open),
+        mock_baseline("second-small-vein", ["consumer-c"], 1200000u64, veins.Open),
+        mock_baseline("x64-cold-peephole", ["consumer-d"], 1015000u64, veins.Open),
+        mock_baseline("a64-small-probe", ["consumer-e"], 1015000u64, veins.Open),
+        mock_baseline("v-retired", ["consumer-z"], 5000000u64, veins.RetiredToRegressionGuard),
+    ]
+    let mut weights: Map[String, vein_remarks.VeinWeight] = map.new()
+    // Single high-value vein: 500000 * 2.5x = 1,250,000 -> beats 2-vein cluster (2 * 100000 * 1.2x = 240,000)
+    map.put(
+        mut weights,
+        "enum-field-widens-record",
+        vein_remarks.VeinWeight(
+            consumer_cycle_weight: 500000u64,
+            gap_ratio_ppm: 2500000u64,
+            consumer_share_ppm: Some(500000u64),
+        ),
+    )
+    map.put(
+        mut weights,
+        "loop-reloads-header",
+        vein_remarks.VeinWeight(
+            consumer_cycle_weight: 100000u64,
+            gap_ratio_ppm: 1200000u64,
+            consumer_share_ppm: Some(100000u64),
+        ),
+    )
+    map.put(
+        mut weights,
+        "second-small-vein",
+        vein_remarks.VeinWeight(
+            consumer_cycle_weight: 100000u64,
+            gap_ratio_ppm: 1200000u64,
+            consumer_share_ppm: Some(100000u64),
+        ),
+    )
+    // Cold <2% single-workload x86-64 micro-peephole: parked even with large raw weight.
+    map.put(
+        mut weights,
+        "x64-cold-peephole",
+        vein_remarks.VeinWeight(
+            consumer_cycle_weight: 900000u64,
+            gap_ratio_ppm: 1015000u64,
+            consumer_share_ppm: Some(15000u64),
+        ),
+    )
+    // ARM64 probe is never parked as x86-64 cold tail.
+    map.put(
+        mut weights,
+        "a64-small-probe",
+        vein_remarks.VeinWeight(
+            consumer_cycle_weight: 50000u64,
+            gap_ratio_ppm: 1015000u64,
+            consumer_share_ppm: Some(15000u64),
+        ),
+    )
+    let report = vein_remarks.cluster(
+        "6ceb70bdeb91ae8cd796d9d9a77a6328f0fe34a1",
+        baselines,
+        parsed,
+        weights,
+    )
+    assert(report.schema == vein_remarks.CLUSTER_SCHEMA)
+    assert(report.open_veins == 5u64 && report.veins_with_remarks == 5u64)
+    assert(report.active_clusters == 3u64 && report.parked_clusters == 1u64)
+    assert(list.len(report.clusters) == 4u64)
+    // #0: 1-vein high value_score (1,250,000) beats 2-vein cluster (240,000), tagged Track 1 / E8.
+    let c0 = view report.clusters[0]
+    assert(c0.reason == "high_value_single" && c0.value_score == 1250000u64)
+    assert(!c0.parked_cold_tail && c0.subsuming_tracks == ["Track 1 / E8"])
+    assert(!list.contains(c0.veins, "v-retired"))
+    // #1: 2-vein cluster (240,000), tagged Track 2 / E5.
+    let c1 = view report.clusters[1]
+    assert(c1.reason == "many_small_veins" && c1.value_score == 240000u64)
+    assert(!c1.parked_cold_tail && c1.subsuming_tracks == ["Track 2 / E5"])
+    // #2: a64-* probe stays active.
+    let c2 = view report.clusters[2]
+    assert(c2.reason == "arm64_single" && !c2.parked_cold_tail)
+    // #3: x64 cold <2% single-workload micro-peephole is parked and sorted after active clusters.
+    let c3 = view report.clusters[3]
+    assert(c3.reason == "cold_micro_peephole" && c3.parked_cold_tail)
+    assert(option.is_some(c3.park_reason))
+    let decoded: vein_remarks.ClusterReport = model
+        .measurement
+        .decode(vein_remarks.cluster_json(clone(report)))?
+    assert(decoded == report)
+    let md = vein_remarks.cluster_markdown(report)
+    assert(string.contains(md, "Track 1 / E8") && string.contains(md, "parked (<2% tail)"))
+    Ok(())
+}

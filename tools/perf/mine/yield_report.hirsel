@@ -2,6 +2,36 @@ pub const SCHEMA: String = "hirsel.perf.mine.yield/1"
 
 pub const ANCHOR_SCHEMA: String = "hirsel.perf.mine.baseline_anchor/1"
 
+pub const KIT_SUMMARY_SCHEMA: String = "hirsel.perf.mine.kit_summary/1"
+
+pub type WorkloadMetric: codec + key {
+    id: String,
+    cycles_median: u64,
+    code_bytes: u64,
+}
+
+pub type CompileMetric: codec + key {
+    project: String,
+    edit_kind: String,
+    wall_ns: u64,
+}
+
+pub type KitSummary: codec + key {
+    schema: String,
+    kit_sha: String,
+    measured_at: u64,
+    workloads: List[WorkloadMetric],
+    compiles: List[CompileMetric],
+}
+
+pub type KitDelta: codec {
+    prior_kit_sha: String,
+    app_cycles_saved_dedup: Option[u64],
+    distinct_consumers_improved: Option[u64],
+    compile_delta_pct: Option[f64],
+    size_delta_pct: Option[f64],
+}
+
 // Facts which can be consumed as yield.  None means that the current evidence
 // did not establish the fact.  It is deliberately different from a measured
 // zero.
@@ -582,5 +612,208 @@ pub fn build(e: Evidence) -> Result[(YieldReport, BaselineAnchor), String] {
     )
     validate_yield(report)?
     validate_anchor(anchor)?
+    Ok((report, anchor))
+}
+
+pub fn validate_kit_summary(summary: KitSummary) -> Result[(), String] {
+    if summary.schema != KIT_SUMMARY_SCHEMA {
+        return Error("wrong kit summary schema")
+    }
+    if summary.measured_at == 0u64 || !valid_sha(summary.kit_sha) {
+        return Error("kit summary needs a timestamp and full kit SHA")
+    }
+    Ok(())
+}
+
+pub fn encode_kit_summary(summary: KitSummary) -> Result[String, String] {
+    validate_kit_summary(summary)?
+    Ok(model.measurement.json(summary))
+}
+
+pub fn decode_kit_summary(raw: String) -> Result[KitSummary, String] {
+    let summary: KitSummary = model.measurement.decode(raw) ?=> |_| "invalid kit summary JSON"
+    validate_kit_summary(summary)?
+    Ok(summary)
+}
+
+/// Aggregates Board C `compile_speed.json` rows by `(project, edit_kind)` summing
+/// `critical_path_ns` so legacy snapshots without `report-phases_*.json` still yield
+/// matched-pair compile-speed deltas.
+pub fn compile_metrics_from_board_c(raw: String) -> List[CompileMetric] {
+    if string.byte_len(string.trim(raw)) == 0u64 {
+        return []
+    }
+    let mut totals: Map[(String, String), u64] = map.new()
+    region g {
+        let Ok(doc) = std.json.parse(g, raw) else {
+            return []
+        }
+        let n = option.unwrap_or(std.json.array_len(doc), 0u64)
+        for i in 0u64 .. n {
+            let Some(row) = std.json.array_get(doc, i) else {
+                continue
+            }
+            let Ok(project) = std.json.text_field(row, "project") else {
+                continue
+            }
+            let Ok(edit_kind) = std.json.text_field(row, "edit_kind") else {
+                continue
+            }
+            let Ok(ns) = std.json.u64_field(row, "critical_path_ns") else {
+                continue
+            }
+            if string.trim(project) == "" || string.trim(edit_kind) == "" || ns == 0u64 {
+                continue
+            }
+            let key = (clone(project), clone(edit_kind))
+            let prev = std.map.get_or(totals, key, 0u64)
+            map.put(mut totals, take key, int.saturating_add(prev, ns))
+        }
+        ()
+    }
+    let mut out: List[CompileMetric] = []
+    for ((project, edit_kind), wall_ns) in totals {
+        list.push(
+            mut out,
+            CompileMetric(project: clone(project), edit_kind: clone(edit_kind), wall_ns),
+        )
+    }
+    list.sort(
+        mut out,
+        fn(a: CompileMetric, b: CompileMetric) -> Order {
+            if a.project != b.project {
+                return order.compare(a.project, b.project)
+            }
+            order.compare(a.edit_kind, b.edit_kind)
+        },
+    )
+    take out
+}
+
+fn delta_pct(prior_total: u64, current_total: u64) -> Option[f64] {
+    if prior_total == 0u64 {
+        return None
+    }
+    let p: f64 = float.from_int(prior_total)
+    let c: f64 = float.from_int(current_total)
+    let pct = (c - p) / p * 100.0
+    if std.float.is_finite(pct) {
+        Some(pct)
+    } else {
+        None
+    }
+}
+
+/// Computes deduplicated two-kit yield deltas across matched workloads and matched
+/// Board C `(project, edit_kind)` compile pairs. Returns `Ok(None)` when both summaries
+/// name the same `kit_sha`.
+pub fn compare_kits(prior: KitSummary, current: KitSummary) -> Result[Option[KitDelta], String] {
+    validate_kit_summary(prior)?
+    validate_kit_summary(current)?
+    if prior.kit_sha == current.kit_sha {
+        return Ok(None)
+    }
+    let mut prior_workloads: Map[String, WorkloadMetric] = map.new()
+    for w in prior.workloads {
+        if string.trim(w.id) != "" && !map.contains(prior_workloads, w.id) {
+            map.put(mut prior_workloads, clone(w.id), clone(w))
+        }
+    }
+    let mut seen_workloads: Map[String, bool] = map.new()
+    let mut matched_cycles = 0u64
+    let mut saved_cycles = 0u64
+    let mut improved_consumers = 0u64
+    let mut prior_bytes = 0u64
+    let mut current_bytes = 0u64
+    for w in current.workloads {
+        if string.trim(w.id) == "" || map.contains(seen_workloads, w.id) {
+            continue
+        }
+        map.put(mut seen_workloads, clone(w.id), true)
+        let Some(old) = map.get(prior_workloads, w.id) else {
+            continue
+        }
+        if old.cycles_median > 0u64 && w.cycles_median > 0u64 {
+            matched_cycles += 1u64
+            if w.cycles_median < old.cycles_median {
+                saved_cycles = int.saturating_add(saved_cycles, old.cycles_median - w.cycles_median)
+                improved_consumers += 1u64
+            }
+        }
+        if old.code_bytes > 0u64 && w.code_bytes > 0u64 {
+            prior_bytes = int.saturating_add(prior_bytes, old.code_bytes)
+            current_bytes = int.saturating_add(current_bytes, w.code_bytes)
+        }
+    }
+    let mut prior_compiles: Map[(String, String), u64] = map.new()
+    for c in prior.compiles {
+        if string.trim(c.project) != "" && c.wall_ns > 0u64 {
+            let key = (clone(c.project), clone(c.edit_kind))
+            if !map.contains(prior_compiles, key) {
+                map.put(mut prior_compiles, take key, c.wall_ns)
+            }
+        }
+    }
+    let mut seen_compiles: Map[(String, String), bool] = map.new()
+    let mut prior_compile_ns = 0u64
+    let mut current_compile_ns = 0u64
+    for c in current.compiles {
+        if string.trim(c.project) == "" || c.wall_ns == 0u64 {
+            continue
+        }
+        let key = (clone(c.project), clone(c.edit_kind))
+        if map.contains(seen_compiles, key) {
+            continue
+        }
+        map.put(mut seen_compiles, clone(key), true)
+        if let Some(old_ns) = map.get(prior_compiles, key) {
+            prior_compile_ns = int.saturating_add(prior_compile_ns, old_ns)
+            current_compile_ns = int.saturating_add(current_compile_ns, c.wall_ns)
+        }
+    }
+    Ok(Some(KitDelta(
+        prior_kit_sha: clone(prior.kit_sha),
+        app_cycles_saved_dedup: if matched_cycles > 0u64 {
+            Some(saved_cycles)
+        } else {
+            None
+        },
+        distinct_consumers_improved: if matched_cycles > 0u64 {
+            Some(improved_consumers)
+        } else {
+            None
+        },
+        compile_delta_pct: delta_pct(prior_compile_ns, current_compile_ns),
+        size_delta_pct: delta_pct(prior_bytes, current_bytes),
+    )))
+}
+
+/// Builds `YieldReport` and `BaselineAnchor`, populating two-kit yield deltas whenever
+/// `prior` and `current` summaries establish a transition into the snapshot's `kit_sha`.
+pub fn build_with_kits(
+    e: Evidence,
+    prior: Option[KitSummary],
+    current: Option[KitSummary],
+) -> Result[(YieldReport, BaselineAnchor), String] {
+    let (mut report, anchor) = build(e)?
+    if let Some(p) = prior {
+        validate_kit_summary(p)?
+        if p.kit_sha != report.kit_sha {
+            report.prior_kit_sha = Some(clone(p.kit_sha))
+            if let Some(c) = current {
+                validate_kit_summary(c)?
+                if c.kit_sha == report.kit_sha {
+                    if let Some(delta) = compare_kits(p, c)? {
+                        report.prior_kit_sha = Some(clone(delta.prior_kit_sha))
+                        report.app_cycles_saved_dedup = delta.app_cycles_saved_dedup
+                        report.distinct_consumers_improved = delta.distinct_consumers_improved
+                        report.compile_delta_pct = delta.compile_delta_pct
+                        report.size_delta_pct = delta.size_delta_pct
+                    }
+                }
+            }
+        }
+    }
+    validate_yield(report)?
     Ok((report, anchor))
 }

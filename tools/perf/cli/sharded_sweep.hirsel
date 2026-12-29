@@ -230,6 +230,9 @@ fn stage_sweep(
 ) -> Result[Report, Fail] waits {
     let d = std.dir.narrow(env.data, stage) ?=> |_| Unavailable("cannot open \(stage)")
     let seed = mine.shard.seed(env.data, out, d) ?=> |why| Unavailable(clone(why))
+    if let Ok(out_dir) = std.dir.narrow(env.data, out) {
+        seed_prior_kit_baseline(out_dir, d, cohort.cpu.kit, env.now)
+    }
     let staged = "\(data_root(path))\(stage)"
     let kept = kept_inputs(env, staged)?
     let mut expected: List[String] = []
@@ -417,6 +420,14 @@ fn stage_sweep(
             merged[i].timing = None
             merged[i].status = "non-native screen"
             merged[i].findings = []
+            list.push(mut queue, clone(merged[i].id))
+        } else if is_load_contaminated(merged[i]) {
+            merged[
+                i
+            ] = reject_contaminated_timing(
+                clone(merged[i]),
+                "withheld contaminated timing before publish",
+            )
             list.push(mut queue, clone(merged[i].id))
         } else if worth_a_quiet_run(merged[i]) {
             list.push(mut queue, clone(merged[i].id))
@@ -685,19 +696,21 @@ fn join_host(take env: RuntimeEnv, take req: JoinRequest) -> ShardEvent waits {
     if list.contains(all_reserved, box) {
         return HostDeferred(clone(box), "busy or reserved", false, Some(m.load))
     }
-    let quiet = idle_machine(m)
     let acquired = if req.drain && list.len(all_reserved) < 2 {
         acquire_shard_lease(env, clone(box), clone(req.lease_owner))
     } else {
         false
     }
-    if !acquired && !quiet {
-        return HostDeferred(clone(box), "busy or reserved", false, Some(m.load))
+    if !acquired {
+        return HostDeferred(
+            clone(box),
+            "busy or reserved (shard lease unavailable)",
+            false,
+            Some(m.load),
+        )
     }
     let mut upload_env = clone(env)
-    if acquired {
-        upload_env.window = Some((clone(box), clone(req.lease_owner)))
-    }
+    upload_env.window = Some((clone(box), clone(req.lease_owner)))
     if req.archive != "" {
         let u = Upload(
             box: clone(box),
@@ -812,6 +825,7 @@ fn run_rows(
     let mut loads: Map[String, u64] = map.new()
     let mut drain_failures: Map[String, u64] = map.new()
     let mut elsewhere_retries: Map[String, u64] = map.new()
+    let mut clean_retries: Map[String, u64] = map.new()
     let mut supported: Map[String, List[String]] = map.new()
     let mut after: Map[String, u64] = map.new()
     let mut candidates: List[String] = []
@@ -884,10 +898,11 @@ fn run_rows(
                 tick,
             )
             for box in mine.shard.prioritize_candidates(eligible_join, loads, drain_failures) {
-                if list.len(ready) + list.len(joining) >= 3 {
+                if list.len(ready) + list.len(joining) >= 2
+                    || list.len(all_reserved) + list.len(joining_drain) >= 2 {
                     break
                 }
-                let drain = list.len(all_reserved) + list.len(joining_drain) < 2
+                let drain = true
                 let lease_owner = "\(owner)\(box)"
                 let req = JoinRequest(
                     drain: drain,
@@ -1088,7 +1103,24 @@ fn run_rows(
             for missed in waiting {
                 if let Some(take screen) = map.remove(mut screens, missed.job.workload_id) {
                     let wall = std.map.get_or(elapsed, missed.job.workload_id, 0u64)
-                    record_row(d, mut rows, mut evidence, take screen, missed.job, None, "", wall)?
+                    let final_row = if is_load_contaminated(screen) {
+                        reject_contaminated_timing(
+                            take screen,
+                            "withheld contaminated screen after sweep stall",
+                        )
+                    } else {
+                        take screen
+                    }
+                    record_row(
+                        d,
+                        mut rows,
+                        mut evidence,
+                        take final_row,
+                        missed.job,
+                        None,
+                        "",
+                        wall,
+                    )?
                     continue
                 }
                 unknown_row(
@@ -1200,18 +1232,46 @@ fn run_rows(
                 let mut row = finish_mine(env, d, run, work_case(plan, j.id)?)
                 cost.collect_ns = core.host.mono_ns(env.c) - done
                 list.push(mut costs, take cost)
+                if is_load_contaminated(row) {
+                    if let Some((lo, _)) = map.remove(mut owned_leases, j.box) {
+                        release_shard_lease(env, clone(j.box), lo)
+                    }
+                    drop_host(mut ready, j.box)
+                    drop_host(mut confirmed_quiet, j.box)
+                    let fails = std.map.get_or(drain_failures, j.box, 0u64) + 1
+                    map.put(mut drain_failures, clone(j.box), fails)
+                    map.put(mut after, clone(j.box), done + mine.shard.drain_backoff_ns(fails))
+                    let retries = std.map.get_or(clean_retries, j.id, 0u64) + 1
+                    map.put(mut clean_retries, clone(j.id), retries)
+                    if retries <= 3u64 {
+                        let mut again = clone(retry)
+                        if list.len(again.attempted) >= list.len(candidates) {
+                            again.attempted = []
+                        }
+                        clear_remote(env, j.box, j.scratch)
+                        mine.shard.enqueue(mut waiting, take again)
+                        continue
+                    }
+                    row = reject_contaminated_timing(
+                        take row, "exhausted quiet retries on \(j.box)",
+                    )
+                }
                 if let Some(take screen) = map.remove(mut screens, j.id) {
-                    if !row_is_healthy(row) && row_is_healthy(screen) {
+                    if !row_is_healthy(row)
+                        && row_is_healthy(screen)
+                        && !is_load_contaminated(screen) {
                         row = take screen
                         list.push(mut row.diagnostics, "clean retry unavailable on \(j.box)")
-                    } else {
+                    } else if !is_load_contaminated(row) {
                         list.push(mut row.diagnostics, "retried after noise on \(screen.host)")
                     }
                 } else if worth_a_quiet_run(row)
+                    && !is_load_contaminated(row)
                     && row_is_healthy(row)
                     && (!j.portable || string.contains(run.portable_raw, PORTABLE_PAIR_PEAK)) {
                     // One fresh attempt, never pool samples. Try an untried peer,
                     // or reuse this host's prepared binaries if it is the only one.
+                    drop_host(mut confirmed_quiet, j.box)
                     map.put(mut screens, clone(j.id), take row)
                     let mut again = clone(retry)
                     if list.len(again.attempted) >= list.len(again.eligible) {
