@@ -2574,6 +2574,8 @@ fn emit_hook_fn(
     f: source.closed_ops.TypedBody,
     ctx: ir.ValueId,
     callee: ir.Callee,
+    fn_id: u32,
+    nf: u64,
     vals_ptr: ir.ValueId,
     vecs_ptr: ir.ValueId,
     addrs_ptr: ir.ValueId,
@@ -2876,18 +2878,28 @@ fn emit_hook_fn(
                             store_word(mut l, vals_ptr, res_regs[k], answers[k])
                         }
                     } else {
-                        let fn_v = if let DirectCall(direct_fn) = target {
+                        let (fn_v, call_target) = if let DirectCall(direct_fn) = target {
                             for k in 0u64 .. list.len(call_args) {
                                 store_word(mut l, ctx, CTX_ARG0 + ir.narrow(k), call_args[k])
                             }
-                            constant(mut l, int.widen(direct_fn))
+                            let idx: u64 = int.widen(direct_fn)
+                            let direct_callee = if idx < nf {
+                                helper(
+                                    mut l,
+                                    DATA_HOOK_PART_FIRST + ir.narrow(hook_part_of(idx, nf)),
+                                    fn_id,
+                                )
+                            } else {
+                                callee
+                            }
+                            (constant(mut l, idx), direct_callee)
                         } else if let IndirectCall(target_reg) = target {
                             for k in 0u64 .. list.len(call_args) {
                                 store_word(mut l, ctx, CTX_ARG0 + ir.narrow(k), call_args[k])
                             }
                             let tok = read_word(mut l, vals_ptr, target_reg)
                             let _v270 = constant(mut l, 4096)
-                            wrap(mut l, ir.Sub, tok, _v270)
+                            (wrap(mut l, ir.Sub, tok, _v270), callee)
                         } else {
                             let ClosureCall(target_reg) = target else {
                                 return Error("expected a closed hook closure")
@@ -2904,9 +2916,9 @@ fn emit_hook_fn(
                                 store_word(mut l, ctx, CTX_ARG0 + ir.narrow(k + 1), call_args[k])
                             }
                             let _v271 = constant(mut l, 4096)
-                            wrap(mut l, ir.Sub, tok, _v271)
+                            (wrap(mut l, ir.Sub, tok, _v271), callee)
                         }
-                        let stop = call_hook_fn(mut l, callee, ctx, fn_v)
+                        let stop = call_hook_fn(mut l, call_target, ctx, fn_v)
                         let is_ok = compare(mut l, ir.Eq, types.U64, stop, zero)
                         let ok_bb = block(mut l, 0)
                         let err_bb = block(mut l, 0)
@@ -3504,7 +3516,7 @@ fn data_hook_body(
     for u in m.units {
         ir.push(mut paths, ir.dup(u.name))
     }
-    let row = match closed.hook_program(m, c, paths, fn_id, 0, "") {
+    let row = match closed.hook_program_summary(m, c, paths, fn_id, 0, "") {
         Ok(take r) => take r,
         Error(_) => return Error("failed to compile static validation hook"),
     }
@@ -3514,8 +3526,13 @@ fn data_hook_body(
     for id in row.members {
         note(mut l.program, EMBEDDED, int.widen(id))
     }
-    let closed.HookProgram(header: take header, bodies: take bodies, ..) = take row
-    let r = hook_tables(take header, list.len(bodies))?
+    let closed.HookSummary(
+        header: take header,
+        total: nf,
+        entry_signature: entry_sig,
+        ..,
+    ) = take row
+    let r = hook_tables(take header, nf)?
     if l.program.tasks {
         let source_base = task_base(task_number_of(m, c, mut l.program, int.widen(fn_id)))
         l.program.source_base = source_base
@@ -3527,6 +3544,122 @@ fn data_hook_body(
     let ctx = ps[0]
     let fn_idx = ps[1]
     let self_callee = helper(mut l, DATA_HOOK, fn_id)
+
+    let parts = hook_part_count(nf)
+    let mut part_bbs: List[u32] = ir.empty_list()
+    for _ in 0u64 .. parts {
+        ir.push(mut part_bbs, block(mut l, 0))
+    }
+    let mut keys: List[u64] = ir.empty_list()
+    let mut bbs: List[u32] = ir.empty_list()
+    for fi in 0u64 .. nf {
+        ir.push(mut keys, fi)
+        ir.push(mut bbs, part_bbs[hook_part_of(fi, nf)])
+    }
+    let alloc_bb = block(mut l, 0)
+    let free_bb = block(mut l, 0)
+    let clean_bb = block(mut l, 0)
+    let inst_bb = block(mut l, 0)
+    let entry_bb = block(mut l, 0)
+    let entry_fn0_bb = block(mut l, 0)
+    let bad_bb = block(mut l, 0)
+    ir.push(mut keys, HOOK_FN_ALLOC)
+    ir.push(mut bbs, alloc_bb)
+    ir.push(mut keys, HOOK_FN_FREE)
+    ir.push(mut bbs, free_bb)
+    ir.push(mut keys, HOOK_FN_CLEANUP)
+    ir.push(mut bbs, clean_bb)
+    ir.push(mut keys, HOOK_FN_INSTALL)
+    ir.push(mut bbs, inst_bb)
+    ir.push(mut keys, HOOK_FN_ENTRY)
+    ir.push(mut bbs, entry_bb)
+    emit_switch_u64(mut l, fn_idx, keys, bbs, bad_bb)
+
+    l.cur = Some(bad_bb)
+    let _v381 = constant(mut l, STOP_WITNESS)
+    emit_ret1(mut l, _v381)
+
+    l.cur = Some(alloc_bb)
+    emit_hook_alloc_arm(mut l, ctx)
+
+    l.cur = Some(free_bb)
+    emit_hook_free_arm(mut l, ctx)
+
+    l.cur = Some(inst_bb)
+    emit_hook_install_arm(mut l, r, ctx, self_callee)?
+
+    l.cur = Some(clean_bb)
+    emit_hook_cleanup_arm(mut l, r, ctx, self_callee)?
+
+    l.cur = Some(entry_fn0_bb)
+    let entry_part = helper(mut l, DATA_HOOK_PART_FIRST, fn_id)
+    let zero_fn = constant(mut l, 0)
+    let entry_stop = call_hook_fn(mut l, entry_part, ctx, zero_fn)
+    emit_ret1(mut l, entry_stop)
+
+    l.cur = Some(entry_bb)
+    emit_hook_entry_arm(mut l, r, entry_sig, ctx, self_callee, entry_fn0_bb)?
+
+    for part in 0u64 .. parts {
+        l.cur = Some(part_bbs[part])
+        let target = helper(mut l, DATA_HOOK_PART_FIRST + ir.narrow(part), fn_id)
+        let stop = call_hook_fn(mut l, target, ctx, fn_idx)
+        emit_ret1(mut l, stop)
+    }
+
+    helper_stack_check(c, mut l, mark, DATA_HOOK)
+    assemble(take l, mut p)
+}
+
+fn data_hook_part_body(
+    m: source.syntax.Module,
+    c: check.Checked,
+    fn_id: u32,
+    part: u64,
+    mut p: Program,
+) -> Result[ir.Body, String] {
+    let mut paths: List[String] = ir.empty_list()
+    for u in m.units {
+        ir.push(mut paths, ir.dup(u.name))
+    }
+    let row = match closed.hook_program_slice(
+        m,
+        c,
+        paths,
+        fn_id,
+        0,
+        "",
+        part,
+        DATA_HOOK_PART_LIMIT,
+    ) {
+        Ok(take r) => take r,
+        Error(_) => return Error("failed to compile static validation hook part"),
+    }
+    let mut l = fresh(c, types.U64, replace(mut p, blank()))
+    let start_bb = block(mut l, 2)
+    l.cur = Some(start_bb)
+    for id in row.members {
+        note(mut l.program, EMBEDDED, int.widen(id))
+    }
+    let closed.HookSlice(
+        header: take header,
+        total: nf,
+        start: first_fi,
+        bodies: take bodies,
+        ..,
+    ) = take row
+    let r = hook_tables(take header, nf)?
+    if l.program.tasks {
+        let source_base = task_base(task_number_of(m, c, mut l.program, int.widen(fn_id)))
+        l.program.source_base = source_base
+        body_start(mut l)
+    }
+    task_stack_check(mut l)
+    let mark = stack_mark(l)
+    let ps = params_of(l, start_bb)
+    let ctx = ps[0]
+    let fn_idx = ps[1]
+    let dispatch_callee = helper(mut l, DATA_HOOK, fn_id)
 
     let mut max_vals = 1u64
     let mut max_vecs = 0u64
@@ -3589,59 +3722,18 @@ fn data_hook_body(
         constant(mut l, 0)
     }
 
-    let nf = list.len(bodies)
-    let mut keys: List[u64] = ir.empty_list()
-    let mut bbs: List[u32] = ir.empty_list()
-    for fi in 0u64 .. nf {
-        ir.push(mut keys, fi)
-        ir.push(mut bbs, block(mut l, 0))
-    }
-    let alloc_bb = block(mut l, 0)
-    let free_bb = block(mut l, 0)
-    let clean_bb = block(mut l, 0)
-    let inst_bb = block(mut l, 0)
-    let entry_bb = block(mut l, 0)
-    let bad_bb = block(mut l, 0)
-    ir.push(mut keys, HOOK_FN_ALLOC)
-    ir.push(mut bbs, alloc_bb)
-    ir.push(mut keys, HOOK_FN_FREE)
-    ir.push(mut bbs, free_bb)
-    ir.push(mut keys, HOOK_FN_CLEANUP)
-    ir.push(mut bbs, clean_bb)
-    ir.push(mut keys, HOOK_FN_INSTALL)
-    ir.push(mut bbs, inst_bb)
-    ir.push(mut keys, HOOK_FN_ENTRY)
-    ir.push(mut bbs, entry_bb)
-    emit_switch_u64(mut l, fn_idx, keys, bbs, bad_bb)
-
-    l.cur = Some(bad_bb)
-    let _v381 = constant(mut l, STOP_WITNESS)
-    emit_ret1(mut l, _v381)
-
-    l.cur = Some(alloc_bb)
-    emit_hook_alloc_arm(mut l, ctx)
-
-    l.cur = Some(free_bb)
-    emit_hook_free_arm(mut l, ctx)
-
-    l.cur = Some(inst_bb)
-    emit_hook_install_arm(mut l, r, ctx, self_callee)?
-
-    l.cur = Some(clean_bb)
-    emit_hook_cleanup_arm(mut l, r, ctx, self_callee)?
-
-    l.cur = Some(entry_bb)
-    emit_hook_entry_arm(mut l, r, bodies[0].signature, ctx, self_callee, bbs[0])?
-
-    for fi in 0u64 .. nf {
+    let count = list.len(bodies)
+    if count == 1 {
         emit_hook_fn(
             m,
             c,
             mut l,
             r,
-            bodies[fi],
+            bodies[0],
             ctx,
-            self_callee,
+            dispatch_callee,
+            fn_id,
+            nf,
             vals_ptr,
             vecs_ptr,
             addrs_ptr,
@@ -3651,11 +3743,48 @@ fn data_hook_body(
             true,
             stack_slot_mem,
             stack_slot_cap,
-            bbs[fi],
+            start_bb,
         )?
+    } else {
+        let mut keys: List[u64] = ir.empty_list()
+        let mut bbs: List[u32] = ir.empty_list()
+        for k in 0u64 .. count {
+            ir.push(mut keys, first_fi + k)
+            ir.push(mut bbs, block(mut l, 0))
+        }
+        let bad_bb = block(mut l, 0)
+        emit_switch_u64(mut l, fn_idx, keys, bbs, bad_bb)
+
+        l.cur = Some(bad_bb)
+        let _v381 = constant(mut l, STOP_WITNESS)
+        emit_ret1(mut l, _v381)
+
+        for k in 0u64 .. count {
+            emit_hook_fn(
+                m,
+                c,
+                mut l,
+                r,
+                bodies[k],
+                ctx,
+                dispatch_callee,
+                fn_id,
+                nf,
+                vals_ptr,
+                vecs_ptr,
+                addrs_ptr,
+                slots_ptr,
+                charges_ptr,
+                charge_live_ptr,
+                true,
+                stack_slot_mem,
+                stack_slot_cap,
+                bbs[k],
+            )?
+        }
     }
 
-    helper_stack_check(c, mut l, mark, DATA_HOOK)
+    helper_stack_check(c, mut l, mark, DATA_HOOK_PART_FIRST + ir.narrow(part))
     assemble(take l, mut p)
 }
 

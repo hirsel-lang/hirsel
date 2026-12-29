@@ -2347,3 +2347,308 @@ fn rv_divide_residue(take kernel: String, expected: String) {
         fail(report)
     }
 }
+
+fn rv_hook_std_data() -> String {
+    #|pub opaque scoped type Check[T] { room: u64, hits: u64 }
+    #|pub fn note[T](mut c: Check[T], delta: u64) {
+    #|    c.hits += delta
+    #|}
+    #|
+}
+
+fn rv_hook_data_image() -> String {
+    #|pub fn hook_int_op(s: u64, op: u64, mode: u64, x: u64, y: u64, mut status: u64) -> u64 {
+    #|    status = 0
+    #|    match op {
+    #|        0 => int.wrapping_add(x, y),
+    #|        1 => int.wrapping_sub(x, y),
+    #|        2 => int.wrapping_mul(x, y),
+    #|        7 => x & y,
+    #|        8 => x | y,
+    #|        9 => x ^ y,
+    #|        _ => 0,
+    #|    }
+    #|}
+    #|
+}
+
+type RvHookCompiled {
+    c: check.Checked,
+    bodies: List[ir.Body],
+    hook_body_id: u64,
+    dispatcher_insts: u64,
+    part_count: u64,
+    max_part_insts: u64,
+    total_part_insts: u64,
+    simplify_ns: u64,
+}
+
+fn rv_hook_compile(source_text: String) -> RvHookCompiled {
+    let Ok(
+        take parsed,
+    ) = scope_read(
+        [
+            scope_package("local/app@1", "app", []),
+            scope_package("data@1/guest_eval", "data_image", []),
+        ],
+        ["std@1/data.hirsel", "data_image.hirsel", "app.hirsel"],
+        [
+            (check.STD_PACKAGE, ["data"], rv_hook_std_data()),
+            (3u32, ["data_image"], rv_hook_data_image()),
+            (2u32, ["app"], clone(source_text)),
+        ],
+    ) else {
+        fail("rv_hook_compile: parse failed")
+    }
+    let mut m = take parsed
+    let c = match check.check(mut m) {
+        Ok(take checked) => take checked,
+        Error(e) => fail("rv_hook_compile: check failed: \(e.message)"),
+    }
+    let hook_fn: u32 = int.narrow(wf_fn_index(m, "check_site"))
+    let mut p = lower.program(m, c)
+    let base = list.len(c.signatures)
+    let mut bodies: List[ir.Body] = list.new()
+    for i in 0u64 .. base {
+        let lower.Core(body: take b, ..) = result.unwrap(lower.core(m, c, int.narrow(i), mut p))
+        list.push(mut bodies, take b)
+    }
+    // Request DATA_HOOK (action 81) for `check_site` and lower every helper it transitively names.
+    let hook_helper_idx = list.len(p.helpers)
+    list.push(mut p.helpers, (81u8, hook_fn))
+    let mut k = 0u64
+    while k < list.len(p.helpers) {
+        let id: u32 = int.narrow(base + k)
+        let lower.Core(body: take b, ..) = result.unwrap(lower.core(m, c, id, mut p))
+        list.push(mut bodies, take b)
+        k += 1
+    }
+    let mut part_count = 0u64
+    let mut dispatcher_insts = 0u64
+    let mut max_part_insts = 0u64
+    let mut total_part_insts = 0u64
+    let mut work = lower.no_passes()
+    let start_ns = native.clock_ns()
+    for hi in 0u64 .. list.len(p.helpers) {
+        let (action, _) = p.helpers[hi]
+        let idx = base + hi
+        let raw_body = clone(bodies[idx])
+        let opt = match lower.compiled_body(raw_body, mut work, native.clock_ns) {
+            Ok(Some(take w)) => take w,
+            Ok(None) => clone(bodies[idx]),
+            Error(
+                fault,
+            ) => fail("rv_hook_compile: simplify failed: \(lower.rewrite_diagnostic(take fault))"),
+        }
+        let n_insts = list.len(opt.insts)
+        if action == 81 {
+            dispatcher_insts = n_insts
+        } else if lower.is_data_hook_part(action) {
+            part_count += 1
+            total_part_insts += n_insts
+            if n_insts > max_part_insts {
+                max_part_insts = n_insts
+            }
+        }
+        let _ = match native.compile_target(opt, int.narrow(idx), member.X86_64Linux) {
+            Ok(take mem) => take mem,
+            Error(why) => fail("rv_hook_compile: select/encode failed: \(why)"),
+        }
+        bodies[idx] = take opt
+    }
+    let simplify_ns = native.clock_ns() - start_ns
+    RvHookCompiled(
+        c: take c,
+        bodies: take bodies,
+        hook_body_id: base + hook_helper_idx,
+        dispatcher_insts: dispatcher_insts,
+        part_count: part_count,
+        max_part_insts: max_part_insts,
+        total_part_insts: total_part_insts,
+        simplify_ns: simplify_ns,
+    )
+}
+
+fn rv_hook_exec(compiled: RvHookCompiled, n: u64, threshold: u64) -> (u64, u64) {
+    let mut vm = rn_vm()
+    let floor = vm.sp - 7864320
+    let limits = rn_state(vm, native.STACK_FLOOR)
+    rn_store(mut vm, limits, floor)
+    rn_store(mut vm, limits + 8, floor - 262144)
+    rn_statics(mut vm, compiled.c)
+
+    // Hook execution context (58 words), zeroed.
+    let ctx = rn_alloc(mut vm, 58 * 8)
+    for w in 0u64 .. 58 {
+        rn_store(mut vm, ctx + w * 8, 0)
+    }
+    // CTX_INST_LIMIT = 1, CTX_BYTES_CAP = 4.
+    rn_store(mut vm, ctx + 1 * 8, 10000000)
+    rn_store(mut vm, ctx + 4 * 8, 4194304)
+
+    // Site value block: 48-byte hook header + 16 bytes { n, threshold }.
+    let val_raw = rn_alloc(mut vm, 48 + 16)
+    for w in 0u64 .. 6 {
+        rn_store(mut vm, val_raw + w * 8, 0)
+    }
+    rn_store(mut vm, val_raw + 5 * 8, 16)
+    let val_ptr = val_raw + 48
+    rn_store(mut vm, val_ptr, n)
+    rn_store(mut vm, val_ptr + 8, threshold)
+
+    // Check[Site] sink block: 48-byte hook header + 16 bytes { room, hits }.
+    let sink_raw = rn_alloc(mut vm, 48 + 16)
+    for w in 0u64 .. 6 {
+        rn_store(mut vm, sink_raw + w * 8, 0)
+    }
+    rn_store(mut vm, sink_raw + 1 * 8, val_raw)
+    rn_store(mut vm, sink_raw + 5 * 8, 16)
+    rn_store(mut vm, val_raw + 0 * 8, sink_raw)
+    // Link sink_raw -> val_raw into CTX_HEAD (word 7).
+    rn_store(mut vm, ctx + 7 * 8, sink_raw)
+    let sink_ptr = sink_raw + 48
+    rn_store(mut vm, sink_ptr, 16)
+    rn_store(mut vm, sink_ptr + 8, 0)
+
+    // CTX_ARG0 = word 26 (val_ptr), word 27 (sink_ptr).
+    rn_store(mut vm, ctx + 26 * 8, val_ptr)
+    rn_store(mut vm, ctx + 27 * 8, sink_ptr)
+
+    // HOOK_FN_ENTRY = 0xffffffff, HOOK_FN_CLEANUP = 0xfffffffc.
+    let Some(
+        entry_out,
+    ) = rn_resource_entry(
+        mut vm,
+        compiled.bodies,
+        compiled.hook_body_id,
+        [ctx, 0xffffffffu64],
+    ) else {
+        fail("rv_hook_exec: hook entry trapped")
+    }
+    assert(list.len(entry_out) == 1)
+    let stop = entry_out[0]
+    let hits = rn_load(vm, sink_ptr + 8)
+
+    // Mirror `emit_free_hook_ctx`: walk CTX_HEAD and free statics/descriptors/cleanup stack.
+    let mut cur = rn_load(vm, ctx + 7 * 8)
+    while cur != 0 {
+        let nxt = rn_load(vm, cur + 8)
+        rn_free(mut vm, cur)
+        cur = nxt
+    }
+    for fld in [8u64, 9u64, 15u64] {
+        let p = rn_load(vm, ctx + fld * 8)
+        if p != 0 {
+            rn_free(mut vm, p)
+        }
+    }
+    rn_free(mut vm, ctx)
+    assert(map.len(vm.live) == 0, "rv_hook_exec: leaked hook allocations")
+    (stop, hits)
+}
+
+/// Regression for the 5-minute `simplify(a generated helper)` compile timeout on large `@validate`
+/// hooks: lowering all transitive hook functions into one monolithic `DATA_HOOK` body caused
+/// super-linear pass work and single-worker starvation. Splitting each hook into a thin `DATA_HOOK`
+/// dispatcher plus per-part `DATA_HOOK_PART` helpers keeps every body small, fast to simplify and
+/// select, and preserves direct, indirect, and closure call semantics with zero leaks.
+@test
+fn multi_function_validation_hook_splits_into_bounded_helpers_and_simplifies_fast() {
+    let mut src = string.from(
+        #|@validate(check_site)
+        #|type Site { n: u64, threshold: u64 }
+        #|fn ind_double(x: u64) -> u64 { x * 2 + 1 }
+        #|fn apply_fn(f: fn(u64) -> u64, x: u64) -> u64 { f(x) }
+        #|fn apply_closure(x: u64, bias: u64) -> u64 {
+        #|    let f = scoped fn(v: u64) -> u64 { v + bias }
+        #|    f(x)
+        #|}
+        #|
+        ,
+    )
+    // 20 loop-bearing helper functions mirroring a multi-helper validation graph like std.lock.
+    for i in 0u64 .. 20 {
+        string.push(
+            mut src, "fn step_\(i)(x: u64) -> u64 {\n    let mut acc = x\n    for k in 0u64 .. 4 {\n        if (k & 1) == 0 { acc += k + \(i + 1) } else { acc += 1 }\n    }\n    acc\n}\n",
+        )
+    }
+    string.push(
+        mut src,
+        "fn check_site(s: Site, mut c: std.data.Check[Site]) {\n    let mut total = 0u64\n",
+    )
+    for i in 0u64 .. 20 {
+        string.push(mut src, "    total += step_\(i)(s.n)\n")
+    }
+    string.push(
+        mut src,
+        #|    let fp: fn(u64) -> u64 = ind_double
+        #|    total += apply_fn(fp, s.n)
+        #|    total += apply_closure(s.n, 10)
+        #|    if total > s.threshold {
+        #|        std.data.note(mut c, total)
+        #|    }
+        #|}
+        #|
+        ,
+    )
+
+    let compiled = rv_hook_compile(src)
+    // Thin dispatcher + one part per hook function (20 helpers + entry + indirect/closure + note).
+    assert(compiled.part_count >= 24)
+    assert(compiled.dispatcher_insts < 2000)
+    assert(compiled.max_part_insts < 5000)
+    assert(compiled.max_part_insts * 4 < compiled.total_part_insts)
+    assert(compiled.simplify_ns < 5000000000)
+
+    // Expected total for n = 3, threshold = 10:
+    // Each step_i(3): 3 + (0+i+1) + 1 + (2+i+1) + 1 = 9 + 2*i; sum_{i=0..19}(9 + 2*i) = 180 + 380 = 560.
+    // ind_double(3) = 7; apply_closure(3, 10) = 13 => total = 580.
+    let (stop_hit, hits_hit) = rv_hook_exec(compiled, 3, 10)
+    assert(stop_hit == 0)
+    assert(hits_hit == 580)
+    let (stop_ok, hits_ok) = rv_hook_exec(compiled, 3, 1000)
+    assert(stop_ok == 0)
+    assert(hits_ok == 0)
+}
+
+/// Hooks with more than `DATA_HOOK_PART_LIMIT` (120) transitive functions partition across 120
+/// bounded multi-function part helpers using a local switch, keeping per-part IR size small and
+/// preserving exact dispatch across every function index.
+@test
+fn large_validation_hook_partitions_above_part_limit_and_executes_cleanly() {
+    let mut src = string.from(
+        #|@validate(check_site)
+        #|type Site { n: u64, threshold: u64 }
+        #|
+        ,
+    )
+    for i in 0u64 .. 125 {
+        string.push(mut src, "fn h_\(i)(x: u64) -> u64 { x + \(i + 1) }\n")
+    }
+    for g in 0u64 .. 5 {
+        string.push(mut src, "fn g_\(g)(x: u64) -> u64 {\n    let mut s = 0u64\n")
+        for k in 0u64 .. 25 {
+            string.push(mut src, "    s += h_\(g * 25 + k)(x)\n")
+        }
+        string.push(mut src, "    s\n}\n")
+    }
+    string.push(
+        mut src,
+        "fn check_site(s: Site, mut c: std.data.Check[Site]) {\n    let mut total = 0u64\n",
+    )
+    for g in 0u64 .. 5 {
+        string.push(mut src, "    total += g_\(g)(s.n)\n")
+    }
+    string.push(mut src, "    std.data.note(mut c, total)\n}\n")
+
+    let compiled = rv_hook_compile(src)
+    assert(compiled.part_count == 120)
+    assert(compiled.dispatcher_insts < 3000)
+    assert(compiled.max_part_insts < 5000)
+    assert(compiled.max_part_insts * 6 < compiled.total_part_insts)
+    assert(compiled.simplify_ns < 5000000000)
+
+    // Sum_{i=0..124} (2 + i + 1) = 125 * 2 + 125 * 126 / 2 = 250 + 7875 = 8125.
+    let (stop, hits) = rv_hook_exec(compiled, 2, 0)
+    assert(stop == 0 && hits == 8125)
+}
