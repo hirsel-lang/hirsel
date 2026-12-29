@@ -72,16 +72,16 @@ assert.equal(least('steps', [[256, 3, 1]]) - steps, 512n);
 const stopped = run([[256, 1, 1]], {}, {...ample, steps: steps - 1n});
 assert.deepEqual([stopped.tag, stopped.causes?.[0].kind], ['Failed', 'OutOfTime']);
 
-// Once module memory is nearly used up, a hash fits exactly where an ordinary list of its size
-// fits, and 16 bytes less is an answer that leaves the module usable, not a stop.
+// A hash fits exactly where a plain workspace fits. With one step less room the
+// call reports Capacity and can still complete a smaller hash.
 const at = (hole, held, plain = false) => {
     const outcome = squeezed(hole, held, 256, plain, ample);
     return outcome.tag === 'Returned' ? outcome.value.map(([code]) => code) : outcome.tag;
 };
 const full = 256n * KIB, step = 16n;
-// The most `16 * n` below `high` for which `fits(16 * n)` holds.
-const most = (high, fits) => {
-    let low = 0n;
+// The last multiple of step in [low, high) for which fits holds.
+const most = (low, high, fits) => {
+    low /= step;
     high /= step;
     while (high - low > 1n) {
         const mid = (low + high) / 2n;
@@ -90,16 +90,21 @@ const most = (high, fits) => {
     return low * step;
 };
 const pages = BigInt(guests[0].exports.memory.buffer.byteLength);
-const top = most(pages, held => at(0n, held)[0] === 0n);
-assert.equal(top, most(pages, held => Array.isArray(at(0n, held, true))));
+const mostHeld = plain => most(0n, pages, held => at(0n, held, plain)[0] === 0n);
+const top = mostHeld(true);
+assert.equal(mostHeld(false), top);
 const refusal = squeezed(0n, top + step, 256, false, ample);
 assert.deepEqual(refusal.value, [[2n, full, 0n], done, [top + step, 0n, 0n]]);
-// Here the top has 128 KiB, so only the freed block below can hold the hash.
-const held = top - 128n * KIB;
-const short = most(full, hole => at(hole, held)[0] === 2n);
-assert.deepEqual(squeezed(short, held, 256, false, ample).value, [[2n, full, 0n], done, [held, 0n, 0n]]);
-assert.deepEqual(at(short + step, held), [0n, 0n, held]);
-assert.deepEqual(at(full, held), [0n, 0n, held]);
+// Leave only half a buffer above the held bytes when the hole is a full buffer.
+const held = top - full / 2n;
+const smallestHole = plain => most(full - step, full + full / 2n,
+    hole => at(hole, held, plain)[0] === 2n) + step;
+const hole = smallestHole(true);
+assert.equal(smallestHole(false), hole);
+assert.deepEqual(squeezed(hole, held, 256, true, ample).value, [[0n, full, 0n]]);
+assert.deepEqual(squeezed(hole - step, held, 256, true, ample).value, [[2n, full, 0n]]);
+assert.deepEqual(at(hole, held), [0n, 0n, held]);
+assert.deepEqual(squeezed(hole - step, held, 256, false, ample).value, [[2n, full, 0n], done, [held, 0n, 0n]]);
 
 // RFC 9106 section 5.3 prints these last words of the working memory. A buffer freed without
 // being erased leaves them in the module.
