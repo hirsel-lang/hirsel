@@ -1,0 +1,209 @@
+fn perf_ctl(d: Dir, dir: Option[String], command: String) -> Result[(), String] waits {
+    let Some(at) = dir else {
+        return Ok(())
+    }
+    let mut ctl = std.file.open(d, "\(at)/perf.ctl", Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    let mut ack = std.file.open(d, "\(at)/perf.ack", Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+fn counted(d: Dir, argv: Args, at: u64) -> Option[String] waits {
+    let Some(dir) = args.get(argv, at) else {
+        return None
+    }
+    if result.is_ok(std.dir.stat(d, "\(dir)/perf.ctl")) {
+        Some(clone(dir))
+    } else {
+        None
+    }
+}
+
+fn word_at(argv: Args, at: u64) -> String {
+    match args.get(argv, at) {
+        Some(text) => clone(text),
+        None => "",
+    }
+}
+
+type TextOp = Norm(std.string.NormalizationForm) | Fold
+
+type Op = Text(TextOp) | Validate | Lossy
+
+fn operation(op: String) -> Result[Op, String] {
+    match op {
+        "nfc" => Ok(Text(Norm(NFC))),
+        "nfd" => Ok(Text(Norm(NFD))),
+        "nfkc" => Ok(Text(Norm(NFKC))),
+        "nfkd" => Ok(Text(Norm(NFKD))),
+        "casefold" => Ok(Text(Fold)),
+        "validate" => Ok(Validate),
+        "lossy" => Ok(Lossy),
+        _ => Error("unknown operation"),
+    }
+}
+
+fn transform(mut out: String, input: String, op: TextOp) {
+    string.clear(mut out)
+    match op {
+        Norm(form) => std.string.push_normalized(mut out, input, form),
+        Fold => std.string.push_case_fold(mut out, input),
+    }
+}
+
+fn validation(input: Bytes) -> u64 noalloc {
+    match std.utf8.validate(input) {
+        Ok(_) => 0,
+        Error(e) => ((e.valid_up_to + 1) << 8) | option.unwrap_or(e.error_len, 0),
+    }
+}
+
+fn read_text(d: Dir) -> Result[List[String], String] waits {
+    let mut raw = string.new()
+    std.file.read_string(d, mut raw, "text.bin") ?=> |_| "cannot read text"
+    if string.byte_len(raw) != corpus.WIDTH * corpus.ROWS {
+        return Error("wrong text size")
+    }
+    let mut rows: List[String] = list.with_capacity(corpus.ROWS)
+    for i in 0u64 .. corpus.ROWS {
+        list.push(
+            mut rows,
+            string.from(string.slice(raw, i * corpus.WIDTH, (i + 1) * corpus.WIDTH)),
+        )
+    }
+    Ok(take rows)
+}
+
+fn read_bad(d: Dir) -> Result[Bytes, String] waits {
+    let mut raw: Bytes = list.new()
+    std.file.read(d, mut raw, "bad.bin") ?=> |_| "cannot read malformed inputs"
+    if list.len(raw) != corpus.BAD_WIDTH * corpus.BAD_ROWS {
+        return Error("wrong malformed corpus size")
+    }
+    Ok(take raw)
+}
+
+fn bad_row(raw: Bytes, i: u64) -> View[Bytes] in raw {
+    list.slice(raw, i * corpus.BAD_WIDTH, (i + 1) * corpus.BAD_WIDTH)
+}
+
+fn oracle(d: Dir) -> Result[(), String] waits {
+    let rows = read_text(d)?
+    let mut vectors = string.new()
+    std.file.read_string(d, mut vectors, "vectors.txt") ?=> |_| "cannot read normalization vectors"
+    let lines = string.split_lines(vectors)
+    if string.piece_count(lines) != 20171 * 5 {
+        return Error("wrong vector count")
+    }
+    let mut out = string.with_capacity(4 * corpus.WIDTH)
+    let mut records = string.with_capacity(3 * corpus.WIDTH * corpus.ROWS)
+    for name in ["nfc", "nfd", "nfkc", "nfkd", "casefold"] {
+        let Text(op) = operation(name)? else {
+            return Error("expected text operation")
+        }
+        string.clear(mut records)
+        for i in 0u64 .. string.piece_count(lines) {
+            let input = option.unwrap(string.piece(lines, i))
+            transform(mut out, input, op)
+            string.push(mut records, out)
+            string.push_char(mut records, '\n')
+        }
+        for input in rows {
+            transform(mut out, input, op)
+            if name == "casefold" && !std.string.eq_ignore_case(input, out) {
+                return Error("folded text differs under caseless comparison")
+            }
+            string.push(mut records, out)
+            string.push_char(mut records, '\n')
+        }
+        std.file.write(d, "\(name).hirsel", string.as_bytes(records)) ?=> |_| "write text oracle"
+    }
+    let bad = read_bad(d)?
+    string.clear(mut records)
+    for i in 0u64 .. corpus.BAD_ROWS {
+        let input = bad_row(bad, i)
+        string.push(mut records, "\(validation(input))\n")
+        string.push(mut records, std.utf8.lossy(input))
+        string.push_char(mut records, '\n')
+    }
+    std.file.write(d, "bad.hirsel", string.as_bytes(records)) ?=> |_| "write malformed oracle"
+    Ok(())
+}
+
+fn observe(s: String) -> u64 noalloc {
+    let n = string.byte_len(s)
+    let data = string.as_bytes(s)
+    (n << 16) | (int.widen(data[0]) << 8) | int.widen(data[n - 1])
+}
+
+fn measure(op: Op, passes: u64, rows: List[String], bad: Bytes, mut buffer: String) -> u64 {
+    let mut guard = 0u64
+    for _ in 0u64 .. passes {
+        match op {
+            Validate => {
+                for i in 0u64 .. corpus.BAD_ROWS {
+                    guard += validation(bad_row(bad, i))
+                }
+            },
+            Lossy => {
+                for i in 0u64 .. corpus.BAD_ROWS {
+                    guard += observe(std.utf8.lossy(bad_row(bad, i)))
+                }
+            },
+            Text(kind) => {
+                for input in rows {
+                    transform(mut buffer, input, kind)
+                    guard += observe(buffer)
+                }
+            },
+        }
+    }
+    guard
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let name = word_at(argv, 0)
+    if name == "generate" {
+        return corpus.generate(d)
+    }
+    if name == "oracle" {
+        return oracle(d)
+    }
+    let op = operation(name)?
+    let passes: u64 = int.parse(word_at(argv, 1)) ?=> |_| "pass count"
+    if passes == 0 || passes > 64 {
+        return Error("expected 1 to 64 passes")
+    }
+    let mut rows: List[String] = list.new()
+    let mut bad: Bytes = list.new()
+    if name == "validate" || name == "lossy" {
+        bad = read_bad(d)?
+    } else {
+        rows = read_text(d)?
+    }
+    let units = (list.len(rows) * corpus.WIDTH + list.len(bad)) * passes
+    let mut buffer = string.with_capacity(4 * corpus.WIDTH)
+    let dir = counted(d, argv, 2)
+    perf_ctl(d, dir, "enable\n")?
+    let start = host.mono_ns(clock)
+    let guard = measure(op, passes, rows, bad, mut buffer)
+    let ns = host.mono_ns(clock) - start
+    perf_ctl(d, dir, "disable\n")?
+    stdout.write(
+        out, "{\"op\":\"\(name)\",\"passes\":\(passes),\"units\":\(units),\"digest\":\"\(guard)\",\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
