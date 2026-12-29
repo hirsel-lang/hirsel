@@ -452,19 +452,166 @@ type Dropped {
     result: u8
 }
 
+// Packs the exact 64-byte std.telemetry.annotate record for a Runner span with label
+// `component=runner` and single Uint field `0`, avoiding Scope/Labels/Field churn.
+fn emit_runner_trace_bytes(t: Telemetry, b: Inline[u8, 25], name: u32) noalloc {
+    let b0: u64 = inline.word_le(b, 0)
+    let b1: u64 = inline.word_le(b, 8)
+    let b2: u64 = inline.word_le(b, 16)
+    let flags: u64 = int.widen(b[24])
+    let comp_key: u64 = int.widen(store.COMPONENT_NAME & 0x7fffffffu32)
+    let comp_val: u64 = int.widen(RUNNER_NAME & 0x7fffffffu32)
+    let mut record: Inline[u64, 8] = [0; 8]
+    record[0] = 0x0104u64 | (b0 << 24u64)
+    record[1] = (b0 >> 40u64) | (b1 << 24u64)
+    record[2] = (b1 >> 40u64) | (b2 << 24u64)
+    record[
+        3
+    ] = (b2 >> 40u64) | (flags << 24u64) | (1u64 << 32u64) | ((comp_key & 0xFFFFFFu64) << 40u64)
+    record[4] = (comp_key >> 24u64) | (comp_val << 8u64) | (2u64 << 40u64)
+    telemetry.emit(t, telemetry.Name(id: name), record)
+}
+
 resource type CallSpan: send {
     active: HeldSpan
 } drop(s) {
     abandon_held_span(Some(s.active))
 }
 
+// Reusable turn-scoped call span guard: allocated once per WriterTurn batch instead of
+// once per transaction, storing only the compact close fields while preserving the exact
+// drop-to-ABANDONED finalizer on cancel.
+resource type TurnCallSpan: send {
+    t: Telemetry,
+    span_id: u64,
+    name: u32,
+    active: bool,
+} drop(s) {
+    if s.active {
+        telemetry.close(
+            s.t,
+            telemetry.SpanId(id: s.span_id),
+            std.telemetry.failed(telemetry.Name(id: s.name)),
+            Dropped(result: ABANDONED),
+        )
+    }
+}
+
+fn open_turn_span_guard(sink: Option[Telemetry]) -> Option[TurnCallSpan] {
+    let t = sink?
+    match TurnCallSpan(t, span_id: 0u64, name: WIRE_CALL, active: false) {
+        Ok(guard) => Some(guard),
+        Error(_) => None,
+    }
+}
+
+fn begin_turn_root(
+    mut g: Ids,
+    mut guard: Option[TurnCallSpan],
+    sink: Telemetry,
+    name: u32,
+) -> std.telemetry.Context noalloc {
+    let mut hi = std.rand.next(mut g.pcg)
+    while hi == 0 forever {
+        hi = std.rand.next(mut g.pcg)
+    }
+    let mut lo = std.rand.next(mut g.pcg)
+    while lo == 0 forever {
+        lo = std.rand.next(mut g.pcg)
+    }
+    let mut span = std.rand.next(mut g.pcg)
+    while span == 0 forever {
+        span = std.rand.next(mut g.pcg)
+    }
+    let sampled: u8 = if lo & LOW_56 < g.threshold {
+        1
+    } else {
+        0
+    }
+    let mut b: Inline[u8, 25] = [0; 25]
+    inline.set_word_be(mut b, 0, hi)
+    inline.set_word_be(mut b, 8, lo)
+    inline.set_word_be(mut b, 16, span)
+    b[24] = sampled
+    let at = match std.telemetry.from_w3c(b) {
+        Ok(ctx) => ctx,
+        Error(_) => trace_root(mut g),
+    }
+    if let Some(mut slot) = guard {
+        slot.span_id = span
+        slot.name = name
+        slot.active = true
+        telemetry.open(sink, telemetry.SpanId(id: span))
+        emit_runner_trace_bytes(sink, b, name)
+    }
+    at
+}
+
+fn end_turn_call(
+    t: Option[Telemetry],
+    mut guard: Option[TurnCallSpan],
+    facts: CallFacts,
+    tag: CallTag,
+    number: u32,
+    version: u64,
+) noalloc {
+    if let Some(sink) = t {
+        telemetry.add(sink, telemetry.Cell(index: int.narrow(telemetry.dim(tag))), 1)
+    }
+    if let Some(mut slot) = guard {
+        if !slot.active {
+            return
+        }
+        slot.active = false
+        let named = if let Returned = tag {
+            telemetry.Name(id: slot.name)
+        } else {
+            std.telemetry.failed(telemetry.Name(id: slot.name))
+        }
+        telemetry.close(
+            slot.t,
+            telemetry.SpanId(id: slot.span_id),
+            named,
+            CallRecord(
+                result: int.narrow(telemetry.dim(tag)),
+                number,
+                entry: facts.entry,
+                arg_bytes: facts.arg_bytes,
+                version,
+                deadline: facts.deadline,
+                replayed: false,
+            ),
+        )
+    }
+}
+
+fn park_turn_span(
+    mut guard: Option[TurnCallSpan],
+    at: Option[std.telemetry.Context],
+    name: u32,
+    facts: CallFacts,
+) -> Option[HeldSpan] noalloc {
+    if let Some(mut slot) = guard {
+        if !slot.active {
+            return None
+        }
+        slot.active = false
+        let ctx = at?
+        let held = Some(HeldSpan(t: slot.t, at: ctx, name: slot.name))
+        note_held_park(held, name, facts)
+        return take held
+    }
+    None
+}
+
 fn open_span(sink: Option[Telemetry], at: std.telemetry.Context, name: u32) -> Option[CallSpan] {
     let t = sink?
-    let id = std.telemetry.span_id(at)
+    let b = std.telemetry.w3c(at)
+    let id = telemetry.SpanId(id: inline.word_be(b, 16))
     match CallSpan(active: HeldSpan(t, at, name)) {
         Ok(span) => {
             telemetry.open(t, id)
-            std.telemetry.annotate(runner_scope(t, Some(at)), telemetry.Name(id: name), Uint(0))
+            emit_runner_trace_bytes(t, b, name)
             Some(span)
         },
         Error(_) => None,
@@ -620,7 +767,7 @@ fn end_held_call(
     tag: CallTag,
     number: u32,
     version: u64,
-) {
+) noalloc {
     if let Some(sink) = t {
         telemetry.add(sink, telemetry.Cell(index: int.narrow(telemetry.dim(tag))), 1)
     }

@@ -44,28 +44,25 @@ fn queue_stream(live: txn.LiveQueue) -> Arc[Bytes] noalloc {
     arc.share(live.stream)
 }
 
-fn current_live_queue(db: Db, owner: QueueOwner) -> Option[View[txn.LiveQueue]] in db {
-    if db.store != owner.store || open_token(db) != owner.opened {
-        return None
-    }
+fn current_live_queue(db: Db, owner: QueueOwner) -> Option[View[txn.LiveQueue]] in db noalloc {
     if owner.slot >= list.len(db.call_streams.slots) {
         return None
     }
     let Some(live) = view db.call_streams.slots[owner.slot] else {
         return None
     }
+    // `live.generation` is a fresh `Unique` per slot installation and `QueueOwner` is opaque
+    // with a single constructor copying `store`, `opened`, `epoch`, `claim`, and `binding`.
     if owner.generation == Some(live.generation)
         && live.epoch == owner.epoch
-        && live.claim == owner.claim
-        && live.header.binding == owner.binding
-        && live.header.epoch == owner.epoch {
+        && live.claim == owner.claim {
         Some(live)
     } else {
         None
     }
 }
 
-fn queue_is_current(db: Db, owner: QueueOwner) -> bool {
+fn queue_is_current(db: Db, owner: QueueOwner) -> bool noalloc {
     option.is_some(current_live_queue(db, owner))
 }
 
@@ -145,6 +142,55 @@ pub fn queue_owner_hash(owner: QueueOwner) -> u64 noalloc {
 
 pub fn queue_issue_position(issue: QueueIssue) -> (QueueOwner, u64) {
     (clone(issue.owner), issue.position)
+}
+
+pub fn queue_issue_matches(issue: QueueIssue, owner: QueueOwner, position: u64) -> bool noalloc {
+    issue.position == position
+        && issue.owner.generation == owner.generation
+        && issue.owner.slot == owner.slot
+        && issue.owner.epoch == owner.epoch
+        && issue.owner.claim == owner.claim
+}
+
+pub fn queue_issue_extends(first: QueueIssue, count: u64, next: QueueIssue) -> bool noalloc {
+    if first.visibility != 0u64 || next.visibility != 0u64 {
+        return false
+    }
+    if next.position != first.position + count {
+        return false
+    }
+    if first.owner.generation != next.owner.generation
+        || first.owner.slot != next.owner.slot
+        || first.owner.epoch != next.owner.epoch
+        || first.owner.claim != next.owner.claim {
+        return false
+    }
+    let Journal(seq, 0u32, first_v) = first.ticket.mark else {
+        return false
+    }
+    let Journal(next_seq, 0u32, next_v) = next.ticket.mark else {
+        return false
+    }
+    next_seq == seq + count
+        && next_v == first_v + count
+        && first.ticket.open == next.ticket.open
+        && first.ticket.store == next.ticket.store
+}
+
+pub fn queue_issue_step(first: QueueIssue, offset: u64) -> QueueIssue {
+    let Journal(seq, branch, version) = first.ticket.mark else {
+        fail("store: expected journal ticket mark for contiguous queue issue run")
+    }
+    QueueIssue(
+        owner: clone(first.owner),
+        position: first.position + offset,
+        ticket: Ticket(
+            store: first.ticket.store,
+            open: first.ticket.open,
+            mark: Journal(seq + offset, branch, version + offset),
+        ),
+        visibility: first.visibility,
+    )
 }
 
 pub fn queue_owner_epoch(owner: QueueOwner) -> u64 {
@@ -667,6 +713,72 @@ pub fn queue_issue_status(mut db: Db, issue: QueueIssue) -> Result[QueueIssueSta
     } else {
         return Ok(OwnerLost)
     }
+}
+
+pub fn queue_issue_status_run(
+    mut db: Db,
+    first: QueueIssue,
+    count: u64,
+) -> Result[(QueueIssueStatus, u64), Error] {
+    if count == 0u64 {
+        return Ok((Issued, 0u64))
+    }
+    if count == 1u64 {
+        let status = queue_issue_status(mut db, first)?
+        return Ok(
+            if status == Issued {
+                (Issued, 1u64)
+            } else {
+                (status, 0u64)
+            },
+        )
+    }
+    if !queue_owner_active(db, first.owner)? {
+        return Ok((OwnerLost, 0u64))
+    }
+    let Journal(seq0, 0u32, v0) = first.ticket.mark else {
+        return Ok((NotYetIssued, 0u64))
+    }
+    let last_offset = count - 1u64
+    let last_ticket = Ticket(
+        store: first.ticket.store,
+        open: first.ticket.open,
+        mark: Journal(seq0 + last_offset, 0u32, v0 + last_offset),
+    )
+    let all_acked = first.visibility == 0u64 && ticket_acknowledged(db, last_ticket)?
+    if all_acked {
+        if let Some(mut live) = db.call_streams.slots[first.owner.slot] {
+            if !txn.prefix_below(
+                txn.latest_position(live.header),
+                Some(first.position + last_offset),
+            ) {
+                for k in 0u64 .. count {
+                    let p = first.position + k
+                    if let Some((seq, version)) = txn.reply_mark(live, p) {
+                        if seq != seq0 + k || version != v0 + k {
+                            return Ok((NotYetIssued, k))
+                        }
+                    }
+                    if txn.prefix_below(live.issued, Some(p)) {
+                        if txn.next_position(live.issued) != Some(p) {
+                            return Ok((NotYetIssued, k))
+                        }
+                        live.issued = Some(p)
+                    }
+                }
+                return Ok((Issued, count))
+            }
+        } else {
+            return Ok((OwnerLost, 0u64))
+        }
+    }
+    for k in 0u64 .. count {
+        let status = queue_issue_status(mut db, queue_issue_step(first, k))?
+        if status != Issued {
+            return Ok((status, k))
+        }
+    }
+    Ok((Issued, count))
 }
 
 pub fn queue_issued(mut db: Db, issue: QueueIssue) -> Result[bool, Error] {

@@ -36,25 +36,20 @@ type SpanWatch {
     abandoned: Arc[Option[(TxnResult, u64)]]
 }
 
-// An open attempt span. Dropped on a failure or cancellation edge, it closes Abandoned.
-resource type AttemptSpan {
-    t: Option[Telemetry],
-    id: u64,
+// A watched attempt span used by store commit-disposition laws to verify
+// drop-to-Abandoned behavior without allocating a resource on every live tx.
+resource type WatchedAttempt {
     attempt: u32,
-    watch: Option[SpanWatch]
+    watch: SpanWatch
 } drop(s) {
-    if let Some(watch) = s.watch {
-        latest.publish(watch.closed, arc.share(watch.abandoned))
-    }
-    if let Some(sink) = s.t {
-        telemetry.close(
-            sink,
-            telemetry.SpanId(id: s.id),
-            std.telemetry.failed(telemetry.Name(id: TXN_NAME)),
-            TxnRecord(result: result_tag(Abandoned), attempt: s.attempt, version: 0),
-        )
-    }
+    latest.publish(s.watch.closed, arc.share(s.watch.abandoned))
 }
+
+// An open attempt span. Live transactions use the stack-allocated DirectAttempt
+// variant (zero resource allocation per tx); watched law tests use WatchedAttemptSpan.
+type AttemptSpan =
+    DirectAttempt(t: Telemetry, id: u64, attempt: u32)
+    | WatchedAttemptSpan(WatchedAttempt)
 
 fn result_tag(r: TxnResult) -> u8 noalloc {
     match r {
@@ -70,19 +65,24 @@ fn result_tag(r: TxnResult) -> u8 noalloc {
 
 // The scope of attempt n of the call traced by call: the call's trace and flags with a
 // span id derived from the call's span id and n, never zero.
-fn attempt_scope(call: Option[std.telemetry.Scope], n: u64) -> Option[std.telemetry.Context] {
+fn attempt_scope(
+    call: Option[std.telemetry.Scope],
+    n: u64,
+) -> Option[std.telemetry.Context] noalloc {
     let Some(s) = call else {
         return None
     }
     let Some(parent) = std.telemetry.current(s) else {
         return None
     }
-    let (hi, lo) = std.telemetry.trace_id(parent)
-    let mut id = splitmix64(std.telemetry.span_id(parent).id ^ splitmix64(n))
+    let mut b = std.telemetry.w3c(parent)
+    let parent_span: u64 = inline.word_be(b, 16)
+    let mut id = splitmix64(parent_span ^ splitmix64(n))
     if id == 0 {
         id = 1
     }
-    match std.telemetry.context(hi, lo, id, std.telemetry.flags(parent)) {
+    inline.set_word_be(mut b, 16, id)
+    match std.telemetry.from_w3c(b) {
         Ok(child) => Some(child),
         Error(_) => None,
     }
@@ -96,46 +96,60 @@ fn plan_sink(plan: Plan) -> Option[Telemetry] noalloc {
     }
 }
 
-// Opens attempt n's span, context at, on the plan's sink. A refused span block leaves the
-// attempt's record unwritten.
-fn open_attempt(plan: Plan, at: Option[std.telemetry.Context], n: u64) -> Option[AttemptSpan] {
-    let Some(t) = plan_sink(plan) else {
+// Opens attempt n's span, context at, on the plan's sink, packing the exact 64-byte
+// `std.telemetry.annotate` record for `store.txn` (`component=store`, `parent_id`).
+fn open_attempt(
+    plan: Plan,
+    at: Option[std.telemetry.Context],
+    n: u64,
+) -> Option[AttemptSpan] noalloc {
+    let Some(scope) = plan.trace else {
         return None
     }
     let Some(x) = at else {
         return None
     }
-    let parent = std.telemetry.current(plan.trace?)?
-    let id = std.telemetry.span_id(x)
+    let Some(parent) = std.telemetry.current(scope) else {
+        return None
+    }
+    let t = std.telemetry.sink(scope)
+    let b = std.telemetry.w3c(x)
+    let id: u64 = inline.word_be(b, 16)
+    let parent_id: u64 = std.telemetry.span_id(parent).id
     let attempt: u32 = if n > 0xFFFFFFFF {
         0xFFFFFFFF
     } else {
         int.narrow(n)
     }
-    match AttemptSpan(t: Some(t), id: id.id, attempt, watch: None) {
-        Ok(span) => {
-            telemetry.open(t, id)
-            std.telemetry.annotate(
-                transaction_scope(t, Some(x)),
-                telemetry.Name(id: TXN_NAME),
-                Uint(std.telemetry.span_id(parent).id),
-            )
-            Some(span)
-        },
-        Error(_) => None,
-    }
+    telemetry.open(t, telemetry.SpanId(id))
+    let b0: u64 = inline.word_le(b, 0)
+    let b1: u64 = inline.word_le(b, 8)
+    let b2: u64 = inline.word_le(b, 16)
+    let flags: u64 = int.widen(b[24])
+    let comp_key: u64 = int.widen(COMPONENT_NAME & 0x7fffffffu32)
+    let comp_val: u64 = int.widen(STORE_NAME & 0x7fffffffu32)
+    let mut record: Inline[u64, 8] = [0; 8]
+    record[0] = 0x0104u64 | (b0 << 24u64)
+    record[1] = (b0 >> 40u64) | (b1 << 24u64)
+    record[2] = (b1 >> 40u64) | (b2 << 24u64)
+    record[
+        3
+    ] = (b2 >> 40u64) | (flags << 24u64) | (1u64 << 32u64) | ((comp_key & 0xFFFFFFu64) << 40u64)
+    record[4] = (comp_key >> 24u64) | (comp_val << 8u64) | (2u64 << 40u64) | (parent_id << 48u64)
+    record[5] = parent_id >> 16u64
+    telemetry.emit(t, telemetry.Name(id: TXN_NAME), record)
+    Some(DirectAttempt(t, id, attempt))
 }
 
 fn open_watched_attempt(id: u64) -> (Option[AttemptSpan], Latest[Option[(TxnResult, u64)]]) {
+    let _ = id
     let closed: Latest[Option[(TxnResult, u64)]] = latest.new(arc.new(None))
     let abandoned: Arc[Option[(TxnResult, u64)]] = arc.new(Some((Abandoned, 0u64)))
-    let span = match AttemptSpan(
-        t: None,
-        id,
+    let span = match WatchedAttempt(
         attempt: 1u32,
-        watch: Some(SpanWatch(closed: latest.handle(closed), abandoned: take abandoned)),
+        watch: SpanWatch(closed: latest.handle(closed), abandoned: take abandoned),
     ) {
-        Ok(take s) => Some(take s),
+        Ok(take s) => Some(WatchedAttemptSpan(take s)),
         Error(_) => fail("store: could not open watched attempt span"),
     }
     (take span, take closed)
@@ -146,27 +160,28 @@ fn end_attempt(take span: Option[AttemptSpan], r: TxnResult, committed: u64) {
     let Some(take s) = take span else {
         return
     }
-    let AttemptSpan(t: t, id: id, attempt: attempt, watch: take watch) = take s
-    if let Some(record) = take watch {
-        latest.publish(record.closed, arc.new(Some((r, committed))))
+    match take s {
+        DirectAttempt(t, id, attempt) => {
+            let name = telemetry.Name(id: TXN_NAME)
+            let named = match r {
+                Committed => name,
+                Kept => name,
+                Rerun => name,
+                Parked => name,
+                store.Conflict | store.Stopped | store.Abandoned => std.telemetry.failed(name),
+            }
+            telemetry.close(
+                t,
+                telemetry.SpanId(id),
+                named,
+                TxnRecord(result: result_tag(r), attempt, version: committed),
+            )
+        },
+        WatchedAttemptSpan(take watched) => {
+            let WatchedAttempt(watch: take watch, ..) = take watched
+            latest.publish(watch.closed, arc.new(Some((r, committed))))
+        },
     }
-    let Some(sink) = t else {
-        return
-    }
-    let name = telemetry.Name(id: TXN_NAME)
-    let named = match r {
-        Committed => name,
-        Kept => name,
-        Rerun => name,
-        Parked => name,
-        store.Conflict | store.Stopped | store.Abandoned => std.telemetry.failed(name),
-    }
-    telemetry.close(
-        sink,
-        telemetry.SpanId(id),
-        named,
-        TxnRecord(result: result_tag(r), attempt: attempt, version: committed),
-    )
 }
 
 /// The scope of the attempt this transaction body runs in: its sink and the attempt's

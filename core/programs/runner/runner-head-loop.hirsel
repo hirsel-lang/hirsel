@@ -1971,10 +1971,12 @@ type TurnOwner {
 }
 
 type TurnEntry {
-    ordinal: Option[u64],
-    recovery: Option[Recovery],
+    ordinal: u64,
+    slot_index: u64,
     reply_max: u64,
+    recovery: Option[Recovery],
     writer: bool,
+    send_ok: bool,
 }
 
 // The ordinal addresses the registration's key, argument codec and installed handler
@@ -2002,7 +2004,7 @@ fn writer_binding[G: send, H: shareable + inert + send](
     if let Some(i) = ordinal {
         let bucket = i % count
         if let Some(slot) = table.slots[bucket] {
-            if slot.ordinal == ordinal {
+            if slot.ordinal == i {
                 return slot
             }
         }
@@ -2020,10 +2022,8 @@ fn turn_entry[G: send, H: shareable + inert + send](
     mut cached: Option[TurnEntry],
 ) -> TurnEntry {
     if let Some(entry) = cached {
-        if let Some(i) = entry.ordinal {
-            if key_matches(r.t.rows[i].key, key) {
-                return entry
-            }
+        if entry.ordinal != int.U64_MAX && key_matches(r.t.rows[entry.ordinal].key, key) {
+            return entry
         }
     }
     let entry = registered_turn_entry(r, resolved_ordinal(r, key, hint))
@@ -2036,17 +2036,27 @@ fn registered_turn_entry[G: send, H: shareable + inert + send](
     ordinal: Option[u64],
 ) -> TurnEntry {
     let Some(i) = ordinal else {
-        return TurnEntry(ordinal: None, recovery: None, reply_max: REFUSAL_ROW_BYTES, writer: false)
+        return TurnEntry(
+            ordinal: int.U64_MAX,
+            slot_index: int.U64_MAX,
+            reply_max: REFUSAL_ROW_BYTES,
+            recovery: None,
+            writer: false,
+            send_ok: true,
+        )
     }
-    let writer = match r.t.rows[i].index {
-        Writer(at) => at < list.len(r.writers),
-        CheckedSlot(_) => false,
+    let (writer, slot_index): (bool, u64) = match r.t.rows[i].index {
+        Writer(at) => (at < list.len(r.writers), int.U64_MAX),
+        CheckedSlot(at) => (false, at),
     }
+    let recovery = ordinal_recovery(r, ordinal)
     TurnEntry(
-        ordinal,
-        recovery: ordinal_recovery(r, ordinal),
+        ordinal: i,
+        slot_index,
         reply_max: r.t.rows[i].reply_max,
+        recovery,
         writer,
+        send_ok: recovery == Some(Unrecovered) || recovery == Some(Participating),
     )
 }
 
@@ -2262,10 +2272,14 @@ scoped type TurnRun {
     entry: TurnEntry,
     clock: Clock,
     timeline: bool,
+    delayed: bool,
     owner: u64,
     active: bool,
     seen: bool,
-    stream: Option[(StreamId, Bytes)],
+    sent_by: Option[SessionId],
+    verified_queue_id: u64,
+    verified_stream: Option[StreamId],
+    verified_valid: bool,
 }
 
 fn consume_turn_call[G: send, H: shareable + inert + send](
@@ -2275,22 +2289,22 @@ fn consume_turn_call[G: send, H: shareable + inert + send](
     mut cached: TurnOwner,
     mut dest: TurnDestination,
     mut run: TurnRun,
+    mut turn_span: Option[TurnCallSpan],
+    has_sink: bool,
+    has_recorder: bool,
+    hold: bool,
     call: CrossCall,
     arg: Bytes,
     arrival: prof.Word,
 ) -> Result[bool, store.Error] waits {
-    let hold = writes_delayed(state)
-    let delayed = state.closed || hold || (hd.r.event_width != 0u64 && held_events(hd.held) != 0u64)
-    let owned = delayed
+    let owned = run.delayed
         || run.timeline
         || match view call.recovered {
-            Some(_) => match view call.ordered {
-                Some(_) => false,
-                None => true,
-            },
+            Some(_) => option.is_none(call.ordered),
             None => run.entry.writer,
         }
     if owned {
+        run.verified_valid = false
         bind_turn_queue(hd.ports, run.row_id, call, mut cached.queue)
         let origin = turn_call_origin(run.row_id, dest.work, call, cached.queue, arrival)
         let item = retain_turn_item(
@@ -2316,13 +2330,18 @@ fn consume_turn_call[G: send, H: shareable + inert + send](
             dest.to,
             state.closed,
             hold,
-            option.is_some(hd.tel.t),
+            has_sink,
+            mut turn_span,
             mut cached,
             mut current,
         )
         if let Some(saved) = start {
             history_decide(mut hd, saved)
         }
+        run
+            .delayed = state.closed
+            || hold
+            || (hd.r.event_width != 0u64 && held_events(hd.held) != 0u64)
         return take result
     }
     if let Some(_) = view call.recovered {
@@ -2344,17 +2363,9 @@ fn consume_turn_call[G: send, H: shareable + inert + send](
     let owner = if run.owner != 0u64 {
         run.owner
     } else {
-        let had_seed = match view dest.seed {
-            Some(_) => true,
-            None => false,
-        }
+        let had_seed = option.is_some(dest.seed)
         let minted = owner_number(mut hd, dest.identity, mut dest.seed)
-        if had_seed
-            && match view dest.seed {
-                Some(_) => false,
-                None => true,
-            }
-            && !latest.read(dest.live).active {
+        if had_seed && option.is_none(dest.seed) && !latest.read(dest.live).active {
             if prof.enabled() {
                 request_dropped(prof.value(arrival))
             }
@@ -2379,17 +2390,29 @@ fn consume_turn_call[G: send, H: shareable + inert + send](
             activation: call.activation,
         )
         if let Some(ordered) = view call.ordered {
+            let current = match row_queue(hd.ports, run.row_id, ordered.queue_id) {
+                Some(binding) => match dest.authority {
+                    ClaimedSession => claimed_owner_current(hd.db, binding.owner, owner)?,
+                    CheckRequest => store.queue_session_matches(
+                        hd.db,
+                        binding.owner,
+                        run.caller,
+                        owner,
+                    )?,
+                },
+                None => false,
+            }
             execute_cross_in_turn(
                 mut hd,
                 mut queued,
                 send,
                 run.row_id,
                 ordered,
-                dest.work,
-                owner,
+                current,
+                run.sent_by,
                 run.entry,
                 mut cached.now_ns,
-                dest.authority,
+                has_recorder,
             )?
         } else {
             execute_local_in_turn(
@@ -2407,21 +2430,73 @@ fn consume_turn_call[G: send, H: shareable + inert + send](
     let Some(ordered) = view call.ordered else {
         fail("runner: recovered turn call without a queue")
     }
-    bind_turn_queue(hd.ports, run.row_id, call, mut cached.queue)
-    let reuse = match view run.stream {
-        Some((prior, _)) => prior == stream_id,
-        None => false,
+    let queue_hit = run.verified_valid
+        && run.verified_queue_id == ordered.queue_id
+        && run.verified_stream == Some(stream_id)
+    if !queue_hit {
+        bind_turn_queue(hd.ports, run.row_id, call, mut cached.queue)
     }
-    if !reuse {
-        run.stream = Some((stream_id, wire_stream(run.caller, stream_id)))
+    let queue_owner: Option[View[store.QueueOwner]] = if queue_hit {
+        match view cached.queue {
+            Some((_, _, held)) => Some(queue_owner_view(held)),
+            None => None,
+        }
+    } else {
+        turn_queue_owner(cached.queue, call)
     }
-    let Some((_, stream)) = view run.stream else {
-        fail("runner: missing bound stream")
+    let queue_verified = if queue_hit && option.is_some(queue_owner) {
+        true
+    } else if let Some(current_owner) = queue_owner {
+        let ok = match dest.authority {
+            ClaimedSession => claimed_owner_current(hd.db, current_owner, owner)?,
+            CheckRequest => {
+                let stream = wire_stream(run.caller, stream_id)
+                stream_queue_current(hd.db, current_owner, stream, run.caller, stream_id, owner)?
+            },
+        }
+        if ok && store.turn_batch_active(hd.db) {
+            run.verified_queue_id = ordered.queue_id
+            run.verified_stream = Some(stream_id)
+            run.verified_valid = true
+        }
+        if !ok {
+            let mut input = OrderedTurn(
+                flight: flight_dispatched(Some(call.dispatch_ns)),
+                caller: run.caller,
+                stream: None,
+                stream_id,
+                p: call.position,
+                key: run.key,
+                ordinal: call.ordinal,
+                arg: view arg,
+                digest,
+                deadline: call.deadline,
+                route: Some(TurnRoute(
+                    row_id: run.row_id,
+                    call: view call,
+                    ordered: view ordered,
+                    owner: queue_owner,
+                    work: view dest.work,
+                    request: arrival,
+                )),
+                live: view dest.live,
+                identity: view dest.identity,
+                activation: call.activation,
+            )
+            let mut kept: Option[Origin] = None
+            flush_queued_batch(mut hd, mut queued)
+            store.flush_turn_batch(mut hd.db)?
+            retire_wrong_queue(mut hd, retain_turn_request(input, mut kept))?
+            return Ok(true)
+        }
+        true
+    } else {
+        false
     }
     let mut input = OrderedTurn(
         flight: flight_dispatched(Some(call.dispatch_ns)),
         caller: run.caller,
-        stream: view stream,
+        stream: None,
         stream_id,
         p: call.position,
         key: run.key,
@@ -2433,7 +2508,7 @@ fn consume_turn_call[G: send, H: shareable + inert + send](
             row_id: run.row_id,
             call: view call,
             ordered: view ordered,
-            owner: turn_queue_owner(cached.queue, call),
+            owner: queue_owner,
             work: view dest.work,
             request: arrival,
         )),
@@ -2442,15 +2517,17 @@ fn consume_turn_call[G: send, H: shareable + inert + send](
         activation: call.activation,
     )
     let mut kept: Option[Origin] = None
-    let has_sink = option.is_some(hd.tel.t)
     begin_ordered_in_turn(
         mut hd,
         mut queued,
         mut input,
         mut kept,
         owner,
-        has_sink,
+        has_recorder,
+        mut turn_span,
         dest.authority,
+        queue_verified,
+        run.sent_by,
         mut cached.now_ns,
         run.entry,
     )?
@@ -2475,6 +2552,10 @@ fn consume_turn_runs[G: send, H: shareable + inert + send](
     timeline: bool,
 ) -> Result[(), store.Error] waits {
     let mut cached = TurnOwner(number: 0u64, queue: None, now_ns: None)
+    let has_sink = option.is_some(hd.tel.t)
+    let has_recorder = option.is_some(hd.ports.recorder)
+    let hold = writes_delayed(state)
+    let mut turn_span = open_turn_span_guard(hd.tel.t)
     let until = turn.next
         + order.min(list.len(turn.payload.calls) - turn.next, order.max(1u64, state.project_left))
     while turn.next < until && !hd.cut {
@@ -2501,6 +2582,13 @@ fn consume_turn_runs[G: send, H: shareable + inert + send](
         }
         let stop = order.min(run.end, until)
         let entry = writer_binding(hd.r, key, run.ordinal, mut state.bindings)
+        let sent_by = match view turn.destinations[i].work {
+            Some(work) => hooked_session(hd.r, Some(work.id)),
+            None => None,
+        }
+        let delayed = state.closed
+            || hold
+            || (hd.r.event_width != 0u64 && held_events(hd.held) != 0u64)
         let mut shared = TurnRun(
             row_id: run.row_id,
             caller: view caller,
@@ -2508,10 +2596,14 @@ fn consume_turn_runs[G: send, H: shareable + inert + send](
             entry,
             clock: turn.clock,
             timeline,
+            delayed,
             owner: 0u64,
             active: latest.read(turn.destinations[i].live).active,
             seen: false,
-            stream: None,
+            sent_by,
+            verified_queue_id: 0u64,
+            verified_stream: None,
+            verified_valid: false,
         )
         cached.queue = None
         while turn.next < stop && !hd.cut {
@@ -2522,6 +2614,7 @@ fn consume_turn_runs[G: send, H: shareable + inert + send](
             start = span.arg_end
             if !store.turn_batch_active(hd.db) {
                 cached.now_ns = None
+                shared.verified_valid = false
                 if at + 1u64 < until
                     && turn_batchable(call)
                     && turn_batchable(turn.payload.calls[at + 1u64].call)
@@ -2530,6 +2623,10 @@ fn consume_turn_runs[G: send, H: shareable + inert + send](
                 }
                 // The Store may have waited since the last read.
                 shared.active = latest.read(turn.destinations[i].live).active
+                shared
+                    .delayed = state.closed
+                    || hold
+                    || (hd.r.event_width != 0u64 && held_events(hd.held) != 0u64)
             }
             let mut arrival = prof.word(NO_REQUEST)
             if prof.enabled() {
@@ -2542,6 +2639,10 @@ fn consume_turn_runs[G: send, H: shareable + inert + send](
                 mut cached,
                 mut turn.destinations[i],
                 mut shared,
+                mut turn_span,
+                has_sink,
+                has_recorder,
+                hold,
                 call,
                 arg,
                 arrival,
@@ -2606,6 +2707,7 @@ fn run_requests_turn_item[G: send, H: shareable + inert + send](
     mut cached_owner: TurnOwner,
 ) -> Result[bool, store.Error] waits {
     let mut entry: Option[TurnEntry] = None
+    let mut turn_span = open_turn_span_guard(head.tel.t)
     run_cached_turn_item(
         mut head,
         mut queued_batch,
@@ -2614,6 +2716,7 @@ fn run_requests_turn_item[G: send, H: shareable + inert + send](
         closed,
         hold,
         has_sink,
+        mut turn_span,
         mut cached_owner,
         mut entry,
     )
@@ -2627,6 +2730,7 @@ fn run_cached_turn_item[G: send, H: shareable + inert + send](
     closed: bool,
     hold: bool,
     has_sink: bool,
+    mut turn_span: Option[TurnCallSpan],
     mut cached_owner: TurnOwner,
     mut cached_entry: Option[TurnEntry],
 ) -> Result[bool, store.Error] waits {
@@ -2774,7 +2878,7 @@ fn run_cached_turn_item[G: send, H: shareable + inert + send](
     let mut input = OrderedTurn(
         flight,
         caller: view caller,
-        stream: view stream,
+        stream: Some(view stream),
         stream_id,
         p,
         key: view key,
@@ -2787,15 +2891,20 @@ fn run_cached_turn_item[G: send, H: shareable + inert + send](
         identity: view identity,
         activation,
     )
+    let sent_by = reply_session(head.r, origin)
     let mut kept = Some(take origin)
+    let _ = has_sink
     begin_ordered_in_turn(
         mut head,
         mut queued_batch,
         mut input,
         mut kept,
         owner,
-        has_sink,
+        option.is_some(head.ports.recorder),
+        mut turn_span,
         CheckRequest,
+        false,
+        sent_by,
         mut cached_owner.now_ns,
         selected,
     )?
@@ -2815,6 +2924,7 @@ fn run_requests_turn_body[G: send, H: shareable + inert + send, M](
 ) -> Result[(), store.Error] waits {
     let mut cached_owner = TurnOwner(number: 0u64, queue: None, now_ns: None)
     let mut cached_entry: Option[TurnEntry] = None
+    let mut turn_span = open_turn_span_guard(head.tel.t)
     let mut ran_any = false
     while list.len(batch.items) != 0u64 {
         if head.cut || admission_closed(state, QueueAdmission) {
@@ -2850,6 +2960,7 @@ fn run_requests_turn_body[G: send, H: shareable + inert + send, M](
             state.closed,
             writes_delayed(state),
             has_sink,
+            mut turn_span,
             mut cached_owner,
             mut cached_entry,
         )
