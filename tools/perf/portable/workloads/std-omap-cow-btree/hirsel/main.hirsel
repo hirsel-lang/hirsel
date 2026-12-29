@@ -1,0 +1,311 @@
+fn perf_ctl(d: Dir, dir: Option[String], command: String) -> Result[(), String] waits {
+    let Some(at) = dir else {
+        return Ok(())
+    }
+    let mut ctl = std.file.open(d, "\(at)/perf.ctl", Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    let mut ack = std.file.open(d, "\(at)/perf.ack", Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+fn counted(d: Dir, argv: Args, at: u64) -> Option[String] waits {
+    let Some(dir) = args.get(argv, at) else {
+        return None
+    }
+    if result.is_ok(std.dir.stat(d, "\(dir)/perf.ctl")) {
+        Some(clone(dir))
+    } else {
+        None
+    }
+}
+
+fn word_at(argv: Args, at: u64) -> String {
+    match args.get(argv, at) {
+        Some(text) => clone(text),
+        None => "",
+    }
+}
+
+type History[T: ordered + shareable + send] {
+    live: std.omap.OMap[T, T],
+    past: List[std.omap.OMap[T, T]],
+}
+
+fn state_digest[T: ordered + shareable + send](
+    tree: std.omap.OMap[T, T],
+    emit: fn(mut Bytes, T),
+) -> u64 {
+    let mut buf: Bytes = list.new()
+    put(mut buf, std.omap.len(tree))
+    let mut cursor = std.omap.range(tree, Unbounded, Unbounded)
+    while let Some((key, value)) = std.omap.next(mut cursor) {
+        emit(mut buf, key)
+        emit(mut buf, value)
+    }
+    digest(buf)
+}
+
+fn point[T: ordered + shareable + send](
+    tree: std.omap.OMap[T, T],
+    key: T,
+    mut log: Bytes,
+    emit: fn(mut Bytes, T),
+) {
+    if let Some(value) = std.omap.get(tree, key) {
+        list.push(mut log, 1)
+        emit(mut log, value)
+    } else {
+        list.push(mut log, 0)
+    }
+}
+
+fn scan[T: ordered + shareable + send](
+    tree: std.omap.OMap[T, T],
+    keys: List[T],
+    query: u64,
+    mut pairs: List[(T, T)],
+) {
+    let lo = query % KEYS
+    let hi = lo + 1 + ((query >> 16) % 64)
+    let low: T = clone(keys[lo])
+    let high: T = clone(keys[hi])
+    let mut cursor = std.omap.range(tree, Included(take low), Excluded(take high))
+    while let Some(take pair) = std.omap.next(mut cursor) {
+        list.push(mut pairs, take pair)
+    }
+}
+
+fn log_scan[T: ordered + shareable + send](
+    pairs: List[(T, T)],
+    mut log: Bytes,
+    emit: fn(mut Bytes, T),
+) {
+    let mut buf: Bytes = list.new()
+    for pair in pairs {
+        emit(mut buf, pair.0)
+        emit(mut buf, pair.1)
+    }
+    put(mut log, list.len(pairs))
+    put(mut log, digest(buf))
+}
+
+fn replay[T: ordered + shareable + send](
+    trace: Trace,
+    keys: List[T],
+    values: List[T],
+    fork: bool,
+    check: bool,
+    mut log: Bytes,
+    emit: fn(mut Bytes, T),
+) -> History[T] {
+    let mut ids = 0u64
+    let mut tree: std.omap.OMap[T, T] = std.omap.new()
+    let mut past: List[std.omap.OMap[T, T]] = list.with_capacity(KEEP)
+    let mut saved: List[u64] = list.with_capacity(KEEP)
+    let mut start = 0u64
+    while start < list.len(trace.edits) {
+        let end = std.order.min(start + STEP, list.len(trace.edits))
+        for i in start .. end {
+            let op = trace.edits[i]
+            let k = op % KEYS
+            if (op >> 62) == 0 {
+                if check {
+                    point(tree, keys[k], mut log, emit)
+                }
+                tree = std.omap.remove_owned(mut ids, take tree, keys[k])
+            } else {
+                let key: T = clone(keys[k])
+                let value: T = clone(values[(op >> 16) % 65536])
+                let (
+                    take next_tree,
+                    take old,
+                ) = std.omap.insert_owned(mut ids, take tree, take key, take value)
+                tree = take next_tree
+                if check {
+                    if let Some(prev) = old {
+                        list.push(mut log, 1)
+                        emit(mut log, std.omap.replaced_value(prev))
+                    } else {
+                        list.push(mut log, 0)
+                    }
+                }
+            }
+        }
+        let epoch = start / STEP
+        let slot = epoch % KEEP
+        if check {
+            let current = state_digest(tree, emit)
+            put(mut log, std.omap.len(tree))
+            put(mut log, current)
+            for i in 0u64 .. list.len(past) {
+                let got = state_digest(past[i], emit)
+                if got != saved[i] {
+                    fail("snapshot \(i) changed at \(end)")
+                }
+                put(mut log, std.omap.len(past[i]))
+                put(mut log, got)
+            }
+            if fork && end - start == STEP {
+                if slot == list.len(saved) {
+                    list.push(mut saved, current)
+                } else {
+                    saved[slot] = current
+                }
+            }
+            for j in start * POINTS / MUTATIONS .. end * POINTS / MUTATIONS {
+                point(tree, keys[trace.points[j] % KEYS], mut log, emit)
+            }
+            for j in start * RANGES / MUTATIONS .. end * RANGES / MUTATIONS {
+                let mut pairs: List[(T, T)] = list.new()
+                scan(tree, keys, trace.ranges[j], mut pairs)
+                log_scan(pairs, mut log, emit)
+            }
+        }
+        if fork && end - start == STEP {
+            let snap = std.omap.snapshot(tree)
+            if slot == list.len(past) {
+                list.push(mut past, take snap)
+            } else {
+                let _ = list.set(mut past, slot, take snap)
+            }
+        }
+        start = end
+    }
+    History(live: take tree, past: take past)
+}
+
+fn run[T: ordered + shareable + send](
+    d: Dir,
+    clock: Clock,
+    out: Stdout,
+    dir: Option[String],
+    mode: String,
+    check: bool,
+    trace: Trace,
+    keys: List[T],
+    values: List[T],
+    emit: fn(mut Bytes, T),
+    word: fn(T) -> u64,
+) -> Result[(), String] waits {
+    let mut log: Bytes = list.new()
+    let fork = mode == "snapshot-cow"
+    let edit = mode == "unique-owner" || fork
+    let mut unit_count = MUTATIONS
+    let mut ns = 0u64
+    if edit && !check {
+        perf_ctl(d, dir, "enable\n")?
+    }
+    let before = host.mono_ns(clock)
+    let history = replay(trace, keys, values, fork, check, mut log, emit)
+    if edit && !check {
+        ns = host.mono_ns(clock) - before
+        perf_ctl(d, dir, "disable\n")?
+        put(mut log, state_digest(history.live, emit))
+        for m in history.past {
+            put(mut log, state_digest(m, emit))
+        }
+    }
+    if check {
+        for q in trace.points {
+            point(history.live, keys[q % KEYS], mut log, emit)
+        }
+        for q in trace.ranges {
+            let mut pairs: List[(T, T)] = list.new()
+            scan(history.live, keys, q, mut pairs)
+            log_scan(pairs, mut log, emit)
+        }
+        stdout.write_bytes(out, log) ?=> |_| "cannot write oracle log"
+        return Ok(())
+    }
+    if mode == "point-lookup" {
+        unit_count = POINTS
+        let mut sum = 0u64
+        let mut hits = 0u64
+        perf_ctl(d, dir, "enable\n")?
+        let start = host.mono_ns(clock)
+        for q in trace.points {
+            if let Some(v) = std.omap.get(history.live, keys[q % KEYS]) {
+                hits += 1
+                sum = int.wrapping_add(sum, word(v))
+            }
+        }
+        ns = host.mono_ns(clock) - start
+        perf_ctl(d, dir, "disable\n")?
+        put(mut log, hits)
+        put(mut log, sum)
+    } else if mode == "range-scan" {
+        unit_count = RANGES
+        let mut rows: List[(T, T)] = list.with_capacity(RANGES * 64)
+        let mut ends: List[u64] = list.with_capacity(RANGES)
+        perf_ctl(d, dir, "enable\n")?
+        let start = host.mono_ns(clock)
+        for q in trace.ranges {
+            scan(history.live, keys, q, mut rows)
+            list.push(mut ends, list.len(rows))
+        }
+        ns = host.mono_ns(clock) - start
+        perf_ctl(d, dir, "disable\n")?
+        for end in ends {
+            put(mut log, end)
+        }
+        log_scan(rows, mut log, emit)
+    } else if !edit {
+        return Error("unknown mode")
+    }
+    let size = std.omap.len(history.live)
+    let answer = digest(log)
+    stdout.write(
+        out, "{\"ops\":\(unit_count),\"len\":\(size),\"digest\":\"\(answer)\",\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let cmd = word_at(argv, 0)
+    if cmd == "generate" {
+        return generate(d)
+    }
+    let check = cmd == "check"
+    let mode = word_at(argv, 2)
+    if (!check && cmd != "run") || (check && mode != "unique-owner" && mode != "snapshot-cow") {
+        return Error("expected generate, check SHAPE REGIME or run SHAPE MODE")
+    }
+    let dir = counted(d, argv, 3)
+    let trace = Trace(
+        edits: read_words(d, "edits", MUTATIONS)?,
+        points: read_words(d, "points", POINTS)?,
+        ranges: read_words(d, "ranges", RANGES)?,
+    )
+    let keys = flat_keys()
+    let values = read_words(d, "pool", 65536)?
+    match word_at(argv, 1) {
+        "u64" => run(d, clock, out, dir, mode, check, trace, keys, values, put, identity),
+        "bytes" => run(
+            d,
+            clock,
+            out,
+            dir,
+            mode,
+            check,
+            trace,
+            byte_pool(keys, true),
+            byte_pool(values, false),
+            raw_bytes,
+            first_word,
+        ),
+        _ => Error("unknown shape"),
+    }
+}
