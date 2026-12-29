@@ -2405,10 +2405,259 @@ fn reduction_reads(
     Some((x, end, take reads))
 }
 
+// The same frame words can belong to another Inline on a disjoint path.
+// Walk the existing predecessor graph from both kinds of access. A common
+// predecessor is harmless, but neither kind may reach the other.
+fn sum_slot(
+    p: machine.Plan,
+    scratch: BackendScratch,
+    block: u64,
+    first: u64,
+    end: u64,
+    off: u64,
+) -> bool {
+    let mut reads: List[bool] = []
+    let mut seen: List[u8] = []
+    let mut left: List[(u64, u8)] = [(block, 1u8)]
+    list.fill(mut reads, list.len(p.blocks), false)
+    list.fill(mut seen, list.len(p.blocks), 0)
+    for i in 0u64 .. list.len(p.blocks) {
+        let ops = view p.blocks[i].ops
+        for k in 0u64 .. list.len(ops) {
+            if i == block && k >= first && k < end {
+                continue
+            }
+            if let machine.Lea(slot: s, ..) = ops[k] {
+                if s != off && s != off - 8 {
+                    continue
+                }
+            } else if !op_reads_slot(ops[k], off) && !op_reads_slot(ops[k], off - 8) {
+                continue
+            }
+            reads[i] = true
+            list.push(mut left, (i, 2u8))
+            break
+        }
+    }
+    while let Some((i, kind)) = list.pop(mut left) {
+        if seen[i] & kind != 0 {
+            continue
+        }
+        seen[i] |= kind
+        if kind == 1 && reads[i] || kind == 2 && i == block {
+            return false
+        }
+        let mut edge = scratch.links[i].first
+        while edge != int.U64_MAX {
+            list.push(mut left, (scratch.edges[edge].pred, kind))
+            edge = scratch.edges[edge].next
+        }
+        if i > 0 && !departs(p.blocks[i - 1].ops) {
+            list.push(mut left, (i - 1, kind))
+        }
+    }
+    true
+}
+
+// The high half of a wrapping sum can differ from a sum of sign-extended lanes.
+// Follow it only through copies and arithmetic whose low half is independent of
+// the high half, until all live uses truncate. Even a discarded add can set flags.
+fn truncated_sum(
+    p: machine.Plan,
+    ins: List[u64],
+    mut tail: LiveTail,
+    i: u64,
+    end: u64,
+    result: u8,
+) -> bool {
+    let ops = view p.blocks[i].ops
+    let mut high = reg_bit(result)
+    for k in end .. list.len(ops) {
+        if silent(ops[k]) {
+            continue
+        }
+        high &= live_at(p, ins, mut tail, i, k)
+        if high == 0 {
+            return true
+        }
+        if let machine.Extend(dst: d, width: w, ..) = ops[k] && w <= 4 {
+            high &= ~reg_bit(d)
+        } else if let machine.Move(
+            dst: machine.Reg(d),
+            src: machine.Reg(s),
+        ) = ops[k] && d < 16 && s < 16 {
+            if high & reg_bit(s) != 0 {
+                high |= reg_bit(d)
+            } else {
+                high &= ~reg_bit(d)
+            }
+        } else if let machine.Arith(dst: d, src: s, ..) = ops[k] {
+            if high & (reg_bit(d) | reg_bit(s)) != 0 {
+                if !flags_dead(ops, k) {
+                    return false
+                }
+                high |= reg_bit(d)
+            }
+        } else if let machine.ArithImm(dst: d, ..)
+            | machine.ShiftImm(op: machine.ShiftLeft, dst: d, ..) = ops[k] {
+            if high & reg_bit(d) != 0 && !flags_dead(ops, k) {
+                return false
+            }
+        } else {
+            return false
+        }
+        if high == 0 {
+            return true
+        }
+    }
+    false
+}
+
+// A vector stored in a local Inline and read back as four signed dwords. Track
+// the contributing lanes in each register, so any tree of three disjoint adds
+// can be reduced, but a repeated lane or a live partial sum cannot.
+fn wrapping_sum(p: machine.Plan, i: u64, j: u64) -> Option[(u64, u8, u8, u64)] {
+    let ops = view p.blocks[i].ops
+    let machine.Lea(dst: base, slot: off) = ops[j] else {
+        return None
+    }
+    if off < 8 || base == machine.R10 || base >= 16 {
+        return None
+    }
+    let mut at = j + 1
+    let mut field = next_op(ops, mut at)?
+    let mut copied: Option[(u8, u8)] = None
+    let mut gone = reg_bit(base)
+        | reg_bit(machine.R10)
+        | reg_bit(machine.XMM0)
+        | reg_bit(machine.XMM1)
+    if let machine.Pack(
+        op: machine.PackOr | machine.PackAnd,
+        count: None,
+        dst: d,
+        left: l,
+        right: r,
+    ) = ops[field] && l == r && d >= 16 {
+        copied = Some((d, l))
+        gone |= reg_bit(d)
+        field = next_op(ops, mut at)?
+    }
+    if let machine.Field(base: b, offset: 0) = ops[field] {
+        if b != base {
+            return None
+        }
+    } else if let machine.Lea(dst: d, slot: s) = ops[field] {
+        if d != machine.R10 || s != off {
+            return None
+        }
+    } else {
+        return None
+    }
+    let store = next_op(ops, mut at)?
+    let machine.StorePack(src: s) = ops[store] else {
+        return None
+    }
+    let x = if let Some((d, l)) = copied {
+        if s != d {
+            return None
+        }
+        l
+    } else {
+        s
+    }
+    if x < 18 {
+        return None
+    }
+    let mut lanes: Inline[u8, 16] = [0; 16]
+    let mut n = 0u64
+    let mut result = 0u8
+    for _ in 0u64 .. 7 {
+        let k = past_silent(ops, at)
+        if k >= list.len(ops) {
+            return None
+        }
+        if let machine.Arith(op: machine.Add, dst: d, src: r) = ops[k] {
+            if d >= 16 || r >= 16 || d == base && n < 4 {
+                return None
+            }
+            let a = lanes[int.widen(d)]
+            let b = lanes[int.widen(r)]
+            if a == 0 || b == 0 || a & b != 0 {
+                return None
+            }
+            lanes[int.widen(d)] = a | b
+            result = d
+            at = k + 1
+        } else {
+            if n == 4 {
+                return None
+            }
+            let read = lane_read(ops, i, mut at, base, ir.narrow(n * 4))?
+            gone |= reg_bit(read.dst)
+            lanes[int.widen(read.dst)] = 1u8 << ir.narrow(n)
+            n += 1
+        }
+    }
+    if lanes[int.widen(result)] != 15 || !flags_dead(ops, at - 1) {
+        return None
+    }
+    Some((at, x, result, gone & ~reg_bit(result)))
+}
+
+fn horizontal_sum(mut ops: List[machine.Op], first: u64, end: u64, x: u8, dst: u8) {
+    let a = machine.XMM0
+    let b = machine.XMM1
+    let mut at = first
+    for o in [
+        machine.Pack(
+            op: machine.PackPickI8,
+            count: Some(direct.PICK_WORDS + 0x4E),
+            dst: a,
+            left: x,
+            right: x,
+        ),
+        machine.Pack(op: machine.PackAddI32, count: None, dst: a, left: a, right: x),
+        machine.Pack(
+            op: machine.PackPickI8,
+            count: Some(direct.PICK_WORDS + 0xB1),
+            dst: b,
+            left: a,
+            right: a,
+        ),
+        machine.Pack(op: machine.PackAddI32, count: None, dst: a, left: a, right: b),
+        machine.Pack(op: machine.PackLow, count: None, dst: dst, left: a, right: a),
+    ] {
+        at = past_silent(ops, at)
+        ops[at] = o
+        at += 1
+    }
+    for k in at .. end {
+        if !silent(ops[k]) {
+            ops[k] = machine.Term
+        }
+    }
+}
+
 fn register_reductions(mut p: machine.Plan, mut scratch: BackendScratch) {
     let mut ins: List[u64] = []
     for i in 0u64 .. list.len(p.blocks) {
         for j in 0u64 .. list.len(p.blocks[i].ops) {
+            if let machine.Lea(dst: d, slot: off) = p.blocks[i].ops[j] && d != machine.R10 {
+                let Some((end, x, dst, gone)) = wrapping_sum(p, i, j) else {
+                    continue
+                }
+                if list.is_empty(ins) {
+                    find_live_ins(p, mut ins, mut scratch)
+                }
+                let mut tail = no_live_tail()
+                if live_at(p, ins, mut tail, i, end) & gone == 0
+                    && truncated_sum(p, ins, mut tail, i, end, dst)
+                    && sum_slot(p, scratch, i, j, end, off) {
+                    horizontal_sum(mut p.blocks[i].ops, j, end, x, dst)
+                    list.clear(mut ins)
+                }
+                continue
+            }
             let machine.Pack(op: machine.PackLow, ..) = p.blocks[i].ops[j] else {
                 continue
             }
