@@ -1322,6 +1322,7 @@ fn publish_mine(
         let prior = mine_dir(env.data, path, true)?
         put(prior, SWEEP_STATUS_FILE, need_text(d, SWEEP_STATUS_FILE, 1048576)?)?
         put(prior, "last_shard_attempt.json", need_text(d, "shards.json", 16777216)?)?
+        put(prior, "last_shard_costs.json", need_text(d, "shard-attempts.json", 16777216)?)?
     }
     let mut s = "mine · \(list.len(rows)) receipts, \(n) profile groups under \(path)\n"
     if let Withhold(reasons) = view commit {
@@ -2214,16 +2215,21 @@ pub fn portable_end(text: String, termination: Termination, budget: RowBudget) -
 
 // A dropped connection leaves the remote script running until its own limit. The second
 // attempt has its own directory, and waits for the first script's lock. Both share a deadline.
-fn portable_run(env: RuntimeEnv, j: MineJob, archive: String) -> PortableEnd waits {
+fn portable_run(
+    env: RuntimeEnv,
+    j: MineJob,
+    archive: String,
+    mut cost: AttemptCost,
+) -> PortableEnd waits {
     let deadline = j.deadline
-    let first = match portable_attempt(env, j, archive, j.scratch, deadline) {
+    let first = match portable_attempt(env, j, archive, j.scratch, deadline, mut cost) {
         Dropped(take why) => why,
         Finished(take text) => return Finished(take text),
         Refused(take why) => return Refused(take why),
         Busy(take why) => return Busy(take why),
     }
     std.clock.sleep_ns(env.c, RECONNECT_NS)
-    match portable_attempt(env, j, archive, "\(j.scratch)-again", deadline) {
+    match portable_attempt(env, j, archive, "\(j.scratch)-again", deadline, mut cost) {
         Dropped(take why) => Dropped("the connection dropped twice: \(first); \(why)"),
         Finished(take text) => Finished(take text),
         Refused(take why) => Refused(take why),
@@ -2237,6 +2243,7 @@ fn portable_attempt(
     archive: String,
     scratch: String,
     deadline: u64,
+    mut cost: AttemptCost,
 ) -> PortableEnd waits {
     let Ok(active) = reserved_now(env) else {
         return Refused("could not recheck host reservations")
@@ -2246,7 +2253,7 @@ fn portable_attempt(
         || list.contains(active, j.fleet_peer) {
         return Busy("host reserved before preparation")
     }
-    match portable_stream(env, j, archive, scratch, deadline) {
+    match portable_stream(env, j, archive, scratch, deadline, mut cost) {
         Ok(take reply) => {
             let transport.Reply(
                 termination: term,
@@ -2279,6 +2286,7 @@ fn portable_stream(
     archive: String,
     scratch: String,
     deadline: u64,
+    mut cost: AttemptCost,
 ) -> Result[transport.Reply, String] waits {
     let (
         _,
@@ -2304,9 +2312,10 @@ fn portable_stream(
         if j.fleet_peer != "" {
             check_open(env, j.fleet_peer)?
         }
-        open_window(env, j) ?=> |why| "\(WINDOW_UNAVAILABLE)\(why)"
+        wait_for_quiet(env, j, mut cost) ?=> |why| "\(WINDOW_UNAVAILABLE)\(why)"
         until = window_deadline(env, j, deadline)
     }
+    let at = core.host.mono_ns(env.c)
     let prepared = transport.capture(
         env.e,
         env.c,
@@ -2315,8 +2324,10 @@ fn portable_stream(
         until,
     )
     if product {
+        cost.timing_profile_ns += core.host.mono_ns(env.c) - at
         return prepared
     }
+    cost.prepare_ns += core.host.mono_ns(env.c) - at
     let prepared = prepared?
     let Exited(0) = prepared.termination else {
         return Ok(take prepared)
@@ -2329,9 +2340,16 @@ fn portable_stream(
     if j.builder != j.box {
         clear_remote(env, j.builder, scratch)
     }
-    let timed = match open_window(env, j) {
+    let timed = match wait_for_quiet(env, j, mut cost) {
         Ok(()) => {
-            timed_capture(env, j, "\(prefix)\(measure)", window_deadline(env, j, deadline))
+            let started = core.host.mono_ns(env.c)
+            let result = timed_capture(
+                env,
+                j, "\(prefix)\(measure)",
+                window_deadline(env, j, deadline),
+            )
+            cost.timing_profile_ns += core.host.mono_ns(env.c) - started
+            result
         },
         Error(why) => Error("\(WINDOW_UNAVAILABLE)\(why)"),
     }
@@ -3854,6 +3872,7 @@ fn wasm32_cmd(j: MineJob, f: Fixture, entry: mine.cross_isa.WasmEntry) -> String
 
 type RemoteRun: send {
     job: MineJob,
+    cost: AttemptCost,
     raw: String,
     profile: bool,
     arm: bool,
@@ -5025,6 +5044,16 @@ fn time_classic(
 fn remote_run(take env: RuntimeEnv, take j: MineJob) -> RemoteRun waits {
     let mut r = RemoteRun(
         job: clone(j),
+        cost: AttemptCost(
+            id: clone(j.id),
+            host: clone(j.box),
+            reservation_ns: 0,
+            prepare_ns: 0,
+            quiet_ns: 0,
+            timing_profile_ns: 0,
+            worker_ns: 0,
+            collect_ns: 0,
+        ),
         raw: "",
         profile: false,
         arm: false,
@@ -5046,7 +5075,15 @@ fn remote_run(take env: RuntimeEnv, take j: MineJob) -> RemoteRun waits {
         list.push(mut r.issues, "host reserved after planning")
         return take r
     }
-    run_held(env, hold_box(env, j), j, mut r)
+    let at = core.host.mono_ns(env.c)
+    let held = hold_box(env, j)
+    r.cost.reservation_ns = core.host.mono_ns(env.c) - at
+    if j.timing_box && option.is_none(held.window) {
+        r.elsewhere = true
+        list.push(mut r.issues, "no whole-box reservation available")
+    } else {
+        run_held(env, held, j, mut r)
+    }
     close_window(env, j)
     take r
 }
@@ -5054,7 +5091,7 @@ fn remote_run(take env: RuntimeEnv, take j: MineJob) -> RemoteRun waits {
 // `held` may use the box of the row while it is reserved for the row, `env` when it is not.
 fn run_held(env: RuntimeEnv, held: RuntimeEnv, j: MineJob, mut r: RemoteRun) waits {
     if j.portable {
-        match portable_run(held, j, j.portable_archive) {
+        match portable_run(held, j, j.portable_archive, mut r.cost) {
             Finished(take output) => {
                 r.portable_raw = take output
             },
@@ -5070,6 +5107,7 @@ fn run_held(env: RuntimeEnv, held: RuntimeEnv, j: MineJob, mut r: RemoteRun) wai
         list.push(mut r.issues, "No staged benchmark command for \(j.id)")
         return
     }
+    let preparing = core.host.mono_ns(env.c)
     let mut prep = clone(j)
     prep.box = clone(j.builder)
     if let Error(why) = stage_inputs(held, prep, j.kept) {
@@ -5099,12 +5137,15 @@ fn run_held(env: RuntimeEnv, held: RuntimeEnv, j: MineJob, mut r: RemoteRun) wai
         list.push(mut r.issues, clone(why))
         return
     }
-    if let Error(why) = open_window(held, j) {
+    r.cost.prepare_ns = core.host.mono_ns(env.c) - preparing
+    if let Error(why) = wait_for_quiet(held, j, mut r.cost) {
         r.elsewhere = true
         list.push(mut r.issues, "measurement: \(why)")
         return
     }
+    let measuring = core.host.mono_ns(env.c)
     let timed = time_classic(held, j, f, marked, mut r)
+    r.cost.timing_profile_ns = core.host.mono_ns(env.c) - measuring
     close_window(env, j)
     if !timed {
         return

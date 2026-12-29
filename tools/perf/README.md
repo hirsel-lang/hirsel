@@ -74,21 +74,25 @@ have separate columns.
 ### Hosts and snapshots
 
 With explicit `--hosts`, `mine --dry-run` probes unreserved machines and prints the
-planned split. A live sweep prefers idle machines and otherwise starts on the class of
-the least loaded one. It groups up to three machines by CPU signature, governor,
-cache line and resolved kits, stages one portable executable per machine and uses the
-previous measured durations or portfolio estimates to place long rows first.
-Each row asks for a reservation of its box before it is prepared, so the work already
-there ends meanwhile. When the pool has no reservation left, the row runs on the open
-box. A row timed beside other work is `LoadContaminated`: its cycles never rank. It
-gets one more run, then waits for the next sweep. The Process grant lets the miner
-release its own reservations on termination.
+initial split. A live sweep keeps the full requested native pool. It chooses one
+CPU model, signature, core type, governor, cache line and set of resolved kit
+revisions for the entire sweep. Up to three matching hosts can run at once.
+A busy or reserved peer can join later. The miner rechecks reservations at worker
+completions and every 20 seconds during a long row. It probes only open hosts and
+checks the fingerprint, current load and physical core again before admission.
+An admission runs alongside work on the other hosts. Each host gets one portable
+payload and can reuse it after a temporary reservation.
 
 The miner builds a sibling staging directory and checks each selected receipt before
 exchanging directories. `shards.json` records the planned and actual hosts, CPU class,
-affinity and elapsed times. A failed measurement is `Unknown` even when the previous
+affinity and elapsed times. `shard-attempts.json` records each attempt, including
+retries, in nanoseconds. Worker time includes reservation, preparation, quiet-window
+wait, timing and profiling, plus transport and cleanup. Controller collection is
+reported separately. A failed measurement is `Unknown` even when the previous
 healthy receipt remains on disk. A withheld publication records the attempt in
-`last_shard_attempt.json` beside the sweep status.
+`last_shard_attempt.json` and `last_shard_costs.json` beside the sweep status.
+When published shard timings are absent, the scheduler may use the last attempt's
+durations. Only published receipts can be reused.
 
 The miner loads one `mine_v1.Workload(...)` record from each
 `tools/perf/mine/portfolio/<slug>.hdata`. The slug is the workload's exact `id`.
@@ -170,26 +174,23 @@ and findings. With a single shared kit revision the miner checks portable receip
 assigning boxes. During a kit rollout it checks against the selected host's revision.
 The miner rebuilds the index, scores and snapshots from the entire selection.
 
-The longest waiting portable row goes to the emptiest eligible measurement box, breaking
-ties by load per CPU. The miner prefers the PMU boxes for timings and the least loaded
-eligible general box with the same kit for preparation. It streams the prepared tree
-between them, rechecking reservations and kit revisions. A single eligible host can do both.
-A reservation or failed timing lock returns the affected row to the queue, up to four times,
-and each attempt has the row's whole time limit. When no eligible host answers, the queue waits one second
-between probes and retries up to four times. Product rows run on general boxes.
+The shared queue orders rows by previous execution cost or the portfolio estimate,
+longest first. A free host takes the longest row it can run, even if the plan assigned
+that row elsewhere. A blocked or failed attempt can move to an untried compatible
+host. Fleet deployment requires an open companion. A sweep with no work in flight
+waits up to three more probe intervals for capacity before reporting missing work.
+A noisy result can get one fresh run. The two attempts never pool samples.
 
-Every other row waits up to 20 minutes for a reserved PMU box that fits it when no other PMU box
-that fits it is open. While a row is timed on a PMU box, the miner holds the box in `tools/pick-box.reserved` under
-an owner that starts with `hirsel-perf-mine:`, so no other work starts there. The hold covers one row
-and lasts at most 30 minutes. It starts after preparation. A box carries up to four rows: one is timed
-while the others are prepared elsewhere or wait, up to an hour, for their turn. A row waits up to 20
-minutes while someone else holds the box, then up to 10 minutes until the programs on it use at most
-1 CPU. `pick-box` holds two boxes at most. A box it will not hold is timed without a hold, after a wait
-of up to 2 minutes. A saved receipt whose
-cycles were withheld for load is measured again when a PMU box is open.
+A host runs one row at a time. Pinned microbenchmarks take no whole-box lease.
+Only rows marked `needs_idle_box` request a drain reservation before preparation,
+under a unique `hirsel-perf-mine:` owner. The picker allows at most two leases
+across the pool and each lasts at most 30 minutes. The miner releases its lease
+when the row finishes or the process stops. A quiet window is required even with
+a reservation. An open host has 15 seconds to become quiet and a held one has
+five minutes. A timeout refuses the attempt.
 
-Cycles count when programs other than the row used at most 1 CPU, on average, while it ran. The
-load average does not serve here, because the row itself raises it. Each timed row runs in a systemd
+Cycles count only when programs outside the row used at most one CPU in every
+measured pair. The one-minute load average includes the workload itself. Each timed row runs in a systemd
 user slice of its own, `hirsel_perf_row_*`, and the CPU time of that slice is the row's. A workload
 that starts more scopes has to inherit the slice (via `systemd-run --slice-inherit`), or their time counts as other programs'.
 A row measured in the current sweep is up to date on the kit of its box. A row carried over from an

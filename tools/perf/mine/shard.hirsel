@@ -51,38 +51,81 @@ fn compatible(
     take hosts
 }
 
-/// Keep input priority on ties, including when a single hybrid host and a generic host tie. With no
-/// idle host the sweep starts on the class of the least loaded one: each row drains its box, and one
-/// timed under load says so.
+/// Prefer the largest idle class. A tie goes to the class with more known peers and
+/// then to a verified hybrid P-core mask. A single generic host must not win merely
+/// by appearing first while the rest of the hybrid pool is reserved.
 pub fn select_cohort(probes: List[Probe], reserved: List[String]) -> Result[Cohort, String] {
     let mut best: Option[Cohort] = None
     let mut count = 0u64
+    let mut capacity = 0u64
+    let mut hybrid = false
+    let mut least = int.U64_MAX
     for p in probes {
-        if !complete(p.cpu) {
+        if !complete(p.cpu) || list.contains(reserved, p.host) {
             continue
         }
-        let hosts = compatible(probes, reserved, p.cpu, true)
-        if list.len(hosts) > count {
-            count = list.len(hosts)
-            best = Some(Cohort(hosts: clone(hosts), cpu: clone(p.cpu)))
-        }
-    }
-    if option.is_none(best) {
-        let mut least = int.U64_MAX
-        for p in probes {
-            if complete(p.cpu) && !list.contains(reserved, p.host) && p.load < least {
-                least = p.load
-                best = Some(Cohort(
-                    hosts: compatible(probes, reserved, p.cpu, false),
-                    cpu: clone(p.cpu),
-                ))
-            }
+        let idle = compatible(probes, reserved, p.cpu, true)
+        let all = compatible(probes, reserved, p.cpu, false)
+        let n = list.len(idle)
+        let size = list.len(all)
+        let masked = p.cpu.kind == pcore.HybridIntel
+        if n > count
+            || n == count
+                && (
+                    size > capacity
+                        || size == capacity
+                            && (masked && !hybrid || masked == hybrid && n == 0 && p.load < least)
+                ) {
+            count = n
+            capacity = size
+            hybrid = masked
+            least = p.load
+            best = Some(Cohort(
+                hosts: if n == 0 {
+                    take all
+                } else {
+                    take idle
+                },
+                cpu: clone(p.cpu),
+            ))
         }
     }
     let Some(c) = best else {
         return Error("no unreserved host with a complete P-core and kit probe")
     }
     Ok(clone(c))
+}
+
+/// The requested pool survives the initial plan. Only an unreserved, unoccupied native
+/// machine may be probed. A prepared host returning from a lease is probed again.
+pub fn candidates(
+    requested: List[String],
+    reserved: List[String],
+    ready: List[String],
+    joining: List[String],
+    after: Map[String, u64],
+    now: u64,
+) -> List[String] {
+    let mut out: List[String] = []
+    for name in requested {
+        if pcore.native_host(name)
+            && !list.contains(reserved, name)
+            && !list.contains(ready, name)
+            && !list.contains(joining, name)
+            && std.map.get_or(after, name, 0u64) <= now
+            && !list.contains(out, name) {
+            list.push(mut out, clone(name))
+        }
+    }
+    take out
+}
+
+pub fn admits(cpu: Fingerprint, probe: Probe, reserved: List[String]) -> bool {
+    pcore.native_host(probe.host)
+        && probe.idle
+        && complete(cpu)
+        && probe.cpu == cpu
+        && !list.contains(reserved, probe.host)
 }
 
 pub type Row: codec + key {
@@ -119,7 +162,14 @@ pub fn plan(
     weighted.hosts_override = Some(clone(cohort.hosts))
     for i in 0u64 .. list.len(weighted.workloads) {
         for row in history {
-            if row.id == weighted.workloads[i].id && row.wall_ns > 0 && row.status != "Unknown" {
+            // Contaminated timings do not qualify for ranking, but their execution
+            // cost is useful for scheduling. Fast setup failures are not estimates.
+            if row.id == weighted.workloads[i].id
+                && row.wall_ns > 0
+                && (
+                    row.status != "Unknown"
+                        || string.starts_with(row.detail, "queued for clean remeasurement:")
+                ) {
                 weighted.workloads[i].estimated_wall_s = 1 + (row.wall_ns - 1) / 1000000000
                 break
             }
@@ -128,54 +178,75 @@ pub fn plan(
     fanout.plan_fanout(weighted, "", 0)
 }
 
-/// One active row per host. A failed attempt can move only to a compatible survivor.
-/// Serialize requests for exclusive windows so this sweep cannot race itself for the last slot.
+/// The planned host is a tie-breaker within one row, never a private queue.
 pub type Pending {
     job: fanout.HostAssignment,
     eligible: List[String],
     attempted: List[String],
 }
 
+pub fn enqueue(mut waiting: List[Pending], take row: Pending) {
+    list.push(mut waiting, take row)
+    list.sort(
+        mut waiting,
+        fn(a: Pending, b: Pending) -> Order {
+            if a.job.estimated_wall_s > b.job.estimated_wall_s {
+                Less
+            } else if a.job.estimated_wall_s < b.job.estimated_wall_s {
+                Greater
+            } else if a.job.workload_id < b.job.workload_id {
+                Less
+            } else if a.job.workload_id > b.job.workload_id {
+                Greater
+            } else {
+                Equal
+            }
+        },
+    )
+}
+
+/// One timing per host. Count both active leases and in-flight requests, including
+/// those not yet visible to the picker. The picker enforces the global cap under lock.
 pub fn dispatch(
     waiting: List[Pending],
     running: List[fanout.HostAssignment],
     reserved: List[String],
 ) -> Option[(u64, String)] {
     let mut busy = clone(reserved)
-    let mut exclusive = false
+    let mut leases = list.len(reserved)
     for a in running {
-        list.push(mut busy, clone(a.host))
-        exclusive = exclusive || a.needs_idle_box
         if a.workload_id == "fleet-deploy-full" {
             return None
         }
+        if a.needs_idle_box && !list.contains(reserved, a.host) {
+            leases += 1
+        }
+        list.push(mut busy, clone(a.host))
     }
-    let mut steal: Option[(u64, String)] = None
     for i in 0u64 .. list.len(waiting) {
         let row = view waiting[i]
-        if row.job.needs_idle_box && (exclusive || list.len(reserved) >= 2) {
+        if row.job.needs_idle_box && leases >= 2 {
             continue
         }
-        if row.job.workload_id == "fleet-deploy-full" && !list.is_empty(running) {
-            continue
+        if row.job.workload_id == "fleet-deploy-full" {
+            if !list.is_empty(running) {
+                continue
+            }
+            let mut available = 0u64
+            for host in row.eligible {
+                if !list.contains(busy, host) {
+                    available += 1
+                }
+            }
+            if available < 2 {
+                continue
+            }
         }
         let preferred = view row.job.host
         if list.contains(row.eligible, preferred)
             && !list.contains(row.attempted, preferred)
-            && !list.contains(reserved, preferred) {
-            if !list.contains(busy, preferred) {
-                return Some((i, clone(preferred)))
-            }
-            // Defer stealing until there is no runnable job for its planned host.
-            if option.is_none(steal) {
-                for host in row.eligible {
-                    if !list.contains(busy, host) && !list.contains(row.attempted, host) {
-                        steal = Some((i, clone(host)))
-                        break
-                    }
-                }
-            }
-            continue
+            && !list.contains(busy, preferred) {
+            return Some((i, clone(preferred)))
         }
         for host in row.eligible {
             if !list.contains(busy, host) && !list.contains(row.attempted, host) {
@@ -183,7 +254,7 @@ pub fn dispatch(
             }
         }
     }
-    steal
+    None
 }
 
 pub fn validate(expected: List[String], snapshot: Snapshot) -> Result[(), String] {

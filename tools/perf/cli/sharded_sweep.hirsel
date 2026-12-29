@@ -14,7 +14,6 @@ type ProbeRequest: send {
     inputs: List[String],
     kit: String,
     base: String,
-    plan_only: bool,
 }
 
 fn idle_machine(m: Machine) -> bool {
@@ -22,16 +21,7 @@ fn idle_machine(m: Machine) -> bool {
 }
 
 fn probe_host(take env: RuntimeEnv, take req: ProbeRequest) -> Result[Machine, Fail] waits {
-    let mut m = cabinet(env, req.box, req.inputs, req.kit, req.base)?
-    if !req.plan_only {
-        for delay in window_delays_s() {
-            if delay > 0 && !idle_machine(m) {
-                std.clock.sleep_ns(env.c, delay * 1000000000u64)
-                m = cabinet(env, req.box, req.inputs, req.kit, req.base)?
-            }
-        }
-    }
-    Ok(take m)
+    cabinet(env, req.box, req.inputs, req.kit, req.base)
 }
 
 type Upload: send {
@@ -71,8 +61,8 @@ fn upload(take env: RuntimeEnv, take u: Upload) -> Result[(), String] waits {
     Ok(())
 }
 
-fn prior_shards(d: Dir) -> List[mine.shard.Row] waits {
-    let raw = read_optional_file(d, "shards.json", 16777216)
+fn prior_shards(d: Dir, name: String) -> List[mine.shard.Row] waits {
+    let raw = read_optional_file(d, name, 16777216)
     let parsed: Option[mine.shard.Snapshot] = result.ok(model.measurement.decode(raw))
     if let Some(s) = parsed {
         if s.schema == "hirsel.perf.shards/1" {
@@ -117,7 +107,6 @@ fn sweep(
                 inputs: clone(wanted),
                 kit: clone(planned.fanout.kit_path),
                 base: clone(planned.fanout.base_kit),
-                plan_only: plan_only,
             )
             task.spawn(env.tasks, bytes 33554432, clone(env), take req, probe_host)
         },
@@ -144,15 +133,25 @@ fn sweep(
     }
     let reserved = reserved_now(env) ?=> |why| Unavailable(clone(why))
     let out = data_path(env.data, path)?
-    let history = match std.dir.narrow(env.data, out) {
-        Ok(d) => prior_shards(d),
-        Error(_) => [],
+    // An unpublished run can inform scheduling when the prior snapshot has no
+    // shard timings. It must never supply a cache receipt or CPU identity.
+    let (history, costs) = match std.dir.narrow(env.data, out) {
+        Ok(d) => {
+            let published = prior_shards(d, "shards.json")
+            let weights = if list.is_empty(published) {
+                prior_shards(d, "last_shard_attempt.json")
+            } else {
+                clone(published)
+            }
+            (take published, take weights)
+        },
+        Error(_) => ([], []),
     }
     let available = mine.shard.select_cohort(probes, reserved)
-    let cohort = available ?=> |why| Unavailable("\(info)\(why)")
-    let plan = mine.driver.shard_plan(planned, cohort, history) ?=> |why| Invalid(clone(why))
+    let mut cohort = available ?=> |why| Unavailable("\(info)\(why)")
+    let plan = mine.driver.shard_plan(planned, cohort, costs) ?=> |why| Invalid(clone(why))
     string.push(
-        mut info, "P-core shards \(join_mine(cohort.hosts, ", ")) · kit \(cohort.cpu.kit)\n",
+        mut info, "Initial P-core shards \(join_mine(cohort.hosts, ", ")) · kit \(cohort.cpu.kit)\n",
     )
     if plan_only {
         string.push(mut info, mine.driver.render_sweep_plan(plan))
@@ -178,8 +177,9 @@ fn sweep(
     let result = stage_sweep(
         env,
         plan,
-        cohort,
-        machines,
+        mut cohort,
+        take machines,
+        wanted,
         path,
         out,
         stage,
@@ -209,8 +209,9 @@ fn sweep(
 fn stage_sweep(
     env: RuntimeEnv,
     plan: mine.driver.MineSweepPlan,
-    cohort: mine.shard.Cohort,
-    machines: Map[String, Machine],
+    mut cohort: mine.shard.Cohort,
+    take initial: Map[String, Machine],
+    wanted: List[String],
     path: String,
     out: String,
     stage: String,
@@ -233,7 +234,8 @@ fn stage_sweep(
             list.push(mut portable, clone(w))
         }
     }
-    let mut ready: List[String] = []
+    let mut machines = take initial
+    let mut source = ""
     let mut digests: Map[String, (String, String)] = map.new()
     let mut issues: List[String] = []
     let mut unstaged = "no matching workload in this kit"
@@ -250,37 +252,13 @@ fn stage_sweep(
                 if let Some(why) = archive.unstaged {
                     unstaged = clone(why)
                 }
-                let at = core.host.mono_ns(env.c)
-                let results = mine.shard.run_hosts(
-                    cohort.hosts,
-                    scoped fn(take box: String) -> Task[Result[(), String]] waits {
-                        let m = option.unwrap(map.get(machines, box))
-                        let u = Upload(
-                            box: take box,
-                            archive: clone(archive.archive),
-                            payload: clone(payload),
-                            kit: clone(m.kit),
-                            revision: clone(m.kit_sha),
-                        )
-                        task.spawn(env.tasks, bytes 67108864, clone(env), take u, upload)
-                    },
-                )
-                for i in 0u64 .. list.len(results) {
-                    let box = view cohort.hosts[i]
-                    map.put(mut starts, clone(box), at)
-                    map.put(mut ends, clone(box), core.host.mono_ns(env.c))
-                    match results[i] {
-                        Ok(()) => list.push(mut ready, clone(box)),
-                        Error(why) => list.push(mut issues, "\(box) staging failed: \(why)"),
-                    }
-                }
+                source = clone(archive.archive)
             },
         }
     }
     let mut rows: List[MineReceipt] = []
     let mut evidence: List[mine.shard.Row] = []
     let mut waiting: List[mine.shard.Pending] = []
-    let mut normal: List[mine.shard.Pending] = []
     let queued: List[
         String,
     ] = result.unwrap_or(
@@ -291,13 +269,9 @@ fn stage_sweep(
     let mut reused = 0u64
     for a in plan.fanout.assignments {
         let w = work_case(plan, a.workload_id)?
-        let mut eligible: List[String] = []
         let mut boxes: List[OpenBox] = []
         for box in cohort.hosts {
             let m = option.unwrap(map.get(machines, box))
-            if has_tools(m.inputs, w) && (!portable_workload(w) || list.contains(ready, box)) {
-                list.push(mut eligible, clone(box))
-            }
             list.push(
                 mut boxes,
                 OpenBox(
@@ -348,7 +322,7 @@ fn stage_sweep(
             )
         }
         let (prior, noisy) = prior_screen(read_optional_file(d, "\(w.id).json", 67108864), w.id)
-        if why == "" && !list.contains(queued, w.id) {
+        if why == "" && !noisy && !list.contains(queued, w.id) {
             if let Some(old) = reuse(d, w.id, key, env.now, force, prior) {
                 if let Some(meta) = cached_shard(old, history, cohort, a.host) {
                     list.push(mut evidence, take meta)
@@ -358,31 +332,23 @@ fn stage_sweep(
                 }
             }
         }
-        if why == "" && list.is_empty(eligible) {
-            why = "no compatible prepared host: \(join_mine(issues, ", "))"
-        }
         if why != "" {
             unknown_row(d, mut rows, mut evidence, a, why, env.now)?
             continue
         }
         map.put(mut keys, clone(w.id), take key)
-        let job = mine.shard.Pending(job: clone(a), eligible: take eligible, attempted: [])
-        if list.contains(queued, w.id) || noisy {
-            list.push(mut waiting, take job)
-        } else {
-            list.push(mut normal, take job)
-        }
-    }
-    // Preserve LPT order within both groups. The per-workload receipt is newer
-    // than a frozen coverage index and also covers newly added, unindexed rows.
-    for job in normal {
-        list.push(mut waiting, clone(job))
+        // A missing tool on the first machine need not be missing on a late peer.
+        // Assignments already have global LPT order, including the clean queue.
+        list.push(mut waiting, mine.shard.Pending(job: clone(a), eligible: [], attempted: []))
     }
     run_rows(
         env,
         plan,
-        cohort,
-        machines,
+        mut cohort,
+        mut machines,
+        wanted,
+        source,
+        mut issues,
         keys,
         staged,
         payload,
@@ -396,7 +362,8 @@ fn stage_sweep(
     )?
     let mut spans: List[mine.shard.Span] = []
     for box in cohort.hosts {
-        let wall = std.map.get_or(ends, box, began) - std.map.get_or(starts, box, began)
+        let start = std.map.get_or(starts, box, began)
+        let wall = std.map.get_or(ends, box, start) - start
         list.push(mut spans, mine.shard.Span(host: clone(box), wall_ns: wall))
     }
     let mut merged = merge_prior_unrun_rows(d, rows)
@@ -460,7 +427,8 @@ fn stage_sweep(
         Error(why) => string.push(mut report.text, "Veins unchecked · \(fail_text(why))\n"),
     }
     string.push(
-        mut report.text, "\(mca)\nReused \(reused) of \(list.len(rows)) workload receipts.\n",
+        mut report
+            .text, "P-core shards \(join_mine(cohort.hosts, ", "))\n\(mca)\nReused \(reused) of \(list.len(rows)) workload receipts.\n",
     )
     for issue in issues {
         string.push(mut report.text, "\(issue)\n")
@@ -609,11 +577,118 @@ fn pins(m: Machine, cpu: u64, whole: bool) -> String {
     join_mine(cpus, ",")
 }
 
+// Host discovery and staging run alongside timings on other boxes. Poll leases even
+// during a long row. Never start a second worker on a machine that is still joining.
+const RECHECK_NS: u64 = 20000000000
+
+type JoinRequest: send {
+    probe: ProbeRequest,
+    cpu: mine.shard.Fingerprint,
+    archive: String,
+    payload: String,
+}
+
+// Keep failed and repeated attempts separate. Worker time includes transport and
+// cleanup. Collection is serial controller work. Neither is PMU timing evidence.
+type AttemptCost: codec + send {
+    id: String,
+    host: String,
+    reservation_ns: u64,
+    prepare_ns: u64,
+    quiet_ns: u64,
+    timing_profile_ns: u64,
+    worker_ns: u64,
+    collect_ns: u64,
+}
+
+fn wait_for_quiet(env: RuntimeEnv, j: MineJob, mut cost: AttemptCost) -> Result[(), String] waits {
+    let at = core.host.mono_ns(env.c)
+    let result = open_window(env, j)
+    cost.quiet_ns += core.host.mono_ns(env.c) - at
+    result
+}
+
+type ShardEvent: send =
+    RowDone(RemoteRun)
+    | HostReady(String, Machine)
+    | HostDeferred(String, String, bool)
+
+fn join_host(take env: RuntimeEnv, take req: JoinRequest) -> ShardEvent waits {
+    let box = view req.probe.box
+    let m = match probe_host(clone(env), clone(req.probe)) {
+        Error(e) => return HostDeferred(clone(box), fail_text(e), false),
+        Ok(take m) => take m,
+    }
+    let probe = mine.shard.Probe(
+        host: clone(box),
+        cpu: clone(m.cpu),
+        idle: idle_machine(m),
+        load: m.load,
+    )
+    let Ok(reserved) = reserved_now(env) else {
+        return HostDeferred(clone(box), "reservation check failed", false)
+    }
+    if !mine.shard.admits(req.cpu, probe, reserved) {
+        if m.cpu != req.cpu {
+            return HostDeferred(clone(box), "CPU class or kit differs", true)
+        }
+        return HostDeferred(clone(box), "busy or reserved", false)
+    }
+    if req.archive != "" {
+        let u = Upload(
+            box: clone(box),
+            archive: clone(req.archive),
+            payload: clone(req.payload),
+            kit: clone(m.kit),
+            revision: clone(m.kit_sha),
+        )
+        if let Error(why) = upload(clone(env), take u) {
+            return HostDeferred(clone(box), "staging failed: \(why)", false)
+        }
+    }
+    HostReady(clone(box), take m)
+}
+
+fn run_shard_row(take env: RuntimeEnv, take j: MineJob) -> ShardEvent waits {
+    let at = core.host.mono_ns(env.c)
+    let mut run = remote_run(clone(env), take j)
+    run.cost.worker_ns = core.host.mono_ns(env.c) - at
+    RowDone(take run)
+}
+
+fn drop_host(mut hosts: List[String], box: String) {
+    for i in 0u64 .. list.len(hosts) {
+        if hosts[i] == box {
+            let _ = list.remove(mut hosts, i)
+            return
+        }
+    }
+}
+
+fn eligible_hosts(
+    id: String,
+    ready: List[String],
+    supported: Map[String, List[String]],
+) -> List[String] {
+    let mut out: List[String] = []
+    for box in ready {
+        if let Some(ids) = map.get(supported, box) {
+            if list.contains(ids, id) {
+                list.push(mut out, clone(box))
+            }
+        }
+    }
+    take out
+}
+
 fn run_rows(
     env: RuntimeEnv,
     plan: mine.driver.MineSweepPlan,
-    cohort: mine.shard.Cohort,
-    machines: Map[String, Machine],
+    mut cohort: mine.shard.Cohort,
+    mut machines: Map[String, Machine],
+    wanted: List[String],
+    source: String,
+    mut issues: List[String],
     keys: Map[String, Option[SweepInputs]],
     path: String,
     payload: String,
@@ -628,23 +703,85 @@ fn run_rows(
     let mut waiting = take jobs
     let mut running: List[mine.fanout.HostAssignment] = []
     let mut attempts: Map[String, mine.shard.Pending] = map.new()
-    let mut began: Map[String, u64] = map.new()
+    let mut costs: List[AttemptCost] = []
+    let mut elapsed: Map[String, u64] = map.new()
     let mut screens: Map[String, MineReceipt] = map.new()
     let mut pending: TaskSet[
-        RemoteRun,
-    ] = task.set(list.len(cohort.hosts)) ?=> |_| Unavailable("cannot schedule mining shards")
-    while !list.is_empty(waiting) || !list.is_empty(running) {
+        ShardEvent,
+    ] = task.set(4) ?=> |_| Unavailable("cannot schedule mining shards")
+    let mut ready: List[String] = []
+    let mut prepared: List[String] = []
+    let mut joining: List[String] = []
+    let mut supported: Map[String, List[String]] = map.new()
+    let mut after: Map[String, u64] = map.new()
+    let mut candidates: List[String] = []
+    for box in plan.fanout.candidate_hosts {
+        if let Some(m) = map.get(machines, box) {
+            if m.cpu != cohort.cpu {
+                continue
+            }
+        }
+        if mine.pcore.native_host(box) {
+            list.push(mut candidates, clone(box))
+        }
+    }
+    let mut stalled = 0u64
+    while !list.is_empty(waiting) || !list.is_empty(running) || !list.is_empty(joining) {
         let reserved = reserved_now(env) ?=> |why| Unavailable(clone(why))
+        let tick = core.host.mono_ns(env.c)
+        let mut occupied: List[String] = []
+        for active in running {
+            list.push(mut occupied, clone(active.host))
+        }
+        for box in reserved {
+            if !list.contains(occupied, box) {
+                drop_host(mut ready, box)
+            }
+        }
+        if !list.is_empty(waiting) {
+            for box in mine.shard.candidates(candidates, reserved, ready, joining, after, tick) {
+                if list.len(ready) + list.len(joining) >= 3 {
+                    break
+                }
+                let req = JoinRequest(
+                    probe: ProbeRequest(
+                        box: clone(box),
+                        inputs: clone(wanted),
+                        kit: clone(plan.fanout.kit_path),
+                        base: clone(plan.fanout.base_kit),
+                    ),
+                    cpu: clone(cohort.cpu),
+                    archive: if list.contains(prepared, box) {
+                        ""
+                    } else {
+                        clone(source)
+                    },
+                    payload: clone(payload),
+                )
+                if !list.contains(prepared, box) {
+                    map.put(mut starts, clone(box), tick)
+                }
+                list.push(mut joining, clone(box))
+                let _ = task.add(
+                    mut pending,
+                    task.spawn(env.tasks, bytes 67108864, clone(env), take req, join_host),
+                )
+            }
+        }
+        for i in 0u64 .. list.len(waiting) {
+            let allowed = eligible_hosts(waiting[i].job.workload_id, ready, supported)
+            waiting[i].eligible = take allowed
+        }
         while let Some((index, box)) = mine.shard.dispatch(waiting, running, reserved) {
             let mut next = list.remove(mut waiting, index)
             list.push(mut next.attempted, clone(box))
             let w = work_case(plan, next.job.workload_id)?
             let m = option.unwrap(map.get(machines, box))
-            let chosen = mine.pcore.select_pcore(m.topo, m.busy) ?=> |why| Unavailable(clone(why))
+            let chosen = mine.pcore.idle_core(m.topo, m.busy) ?=> |why| Unavailable(clone(why))
             let budget = row_budget(w, plan.selected_workloads)
             let now = core.host.mono_ns(env.c)
             let mut available: List[String] = []
-            for name in cohort.hosts {
+            for name in ready {
                 if !list.contains(reserved, name) {
                     list.push(mut available, clone(name))
                 }
@@ -683,23 +820,30 @@ fn run_rows(
                 fleet_peer: take peer,
                 out: clone(path),
             )
-            if !map.contains(starts, box) {
-                map.put(mut starts, clone(box), now)
-            }
-            map.put(mut began, clone(w.id), now)
             let mut active = clone(next.job)
             active.host = clone(box)
             list.push(mut running, take active)
             map.put(mut attempts, clone(w.id), take next)
             let _ = task.add(
                 mut pending,
-                task.spawn(env.tasks, bytes 134217728, clone(env), take j, remote_run),
+                task.spawn(env.tasks, bytes 134217728, clone(env), take j, run_shard_row),
             )
         }
-        if list.is_empty(running) {
+        if list.is_empty(running) && list.is_empty(joining) {
+            // No in-flight work to wake us. Bound the last wait for an unavailable
+            // peer, a whole-box lease or an idle core, even on a single-box sweep.
+            if stalled < 3 && (list.len(ready) < list.len(candidates) || list.len(reserved) >= 2) {
+                stalled += 1
+                std.clock.sleep_ns(env.c, RECHECK_NS)
+                continue
+            }
+            if list.is_empty(prepared) {
+                return Error(Unavailable("no quiet matching host: \(join_mine(issues, ", "))"))
+            }
             for missed in waiting {
                 if let Some(take screen) = map.remove(mut screens, missed.job.workload_id) {
-                    record_row(d, mut rows, mut evidence, take screen, missed.job, None, "", 0)?
+                    let wall = std.map.get_or(elapsed, missed.job.workload_id, 0u64)
+                    record_row(d, mut rows, mut evidence, take screen, missed.job, None, "", wall)?
                     continue
                 }
                 unknown_row(
@@ -707,16 +851,50 @@ fn run_rows(
                     mut rows,
                     mut evidence,
                     missed.job,
-                    "no unreserved shard or exclusive slot available",
+                    "no compatible quiet shard, companion or exclusive slot available",
                     env.now,
                 )?
             }
             break
         }
-        match task.next(mut pending, Never) {
-            Done(_, Ok(take run)) => {
+        match task.next(mut pending, At(env.c, core.host.mono_ns(env.c) + RECHECK_NS)) {
+            TimedOut => continue,
+            Done(_, Ok(HostDeferred(box, why, permanent))) => {
+                drop_host(mut joining, box)
+                if permanent {
+                    drop_host(mut candidates, box)
+                } else {
+                    map.put(mut after, clone(box), core.host.mono_ns(env.c) + RECHECK_NS)
+                }
+                let issue = "\(box): \(why)"
+                if !list.contains(issues, issue) {
+                    list.push(mut issues, take issue)
+                }
+            },
+            Done(_, Ok(HostReady(box, take m))) => {
+                drop_host(mut joining, box)
+                if !list.contains(cohort.hosts, box) {
+                    list.push(mut cohort.hosts, clone(box))
+                }
+                if !list.contains(prepared, box) {
+                    list.push(mut prepared, clone(box))
+                }
+                let mut ids: List[String] = []
+                for w in plan.selected_workloads {
+                    if has_tools(m.inputs, w) {
+                        list.push(mut ids, clone(w.id))
+                    }
+                }
+                map.put(mut supported, clone(box), take ids)
+                map.put(mut machines, clone(box), take m)
+                map.put(mut ends, clone(box), core.host.mono_ns(env.c))
+                list.push(mut ready, clone(box))
+            },
+            Done(_, Ok(RowDone(take run))) => {
+                stalled = 0
                 let j = view run.job
-                let retry = option.unwrap(map.remove(mut attempts, j.id))
+                let mut retry = option.unwrap(map.remove(mut attempts, j.id))
+                retry.eligible = eligible_hosts(j.id, ready, supported)
                 for i in 0u64 .. list.len(running) {
                     if running[i].workload_id == j.id {
                         let _ = list.remove(mut running, i)
@@ -725,14 +903,24 @@ fn run_rows(
                 }
                 let done = core.host.mono_ns(env.c)
                 map.put(mut ends, clone(j.box), done)
-                if run.elsewhere
-                    && !map.contains(screens, j.id)
-                    && list.len(retry.attempted) < list.len(retry.eligible) {
-                    clear_remote(env, j.box, j.scratch)
-                    list.push(mut waiting, clone(retry))
-                    continue
+                let wall = std.map.get_or(elapsed, j.id, 0u64) + run.cost.worker_ns
+                map.put(mut elapsed, clone(j.id), wall)
+                let mut cost = clone(run.cost)
+                if run.elsewhere {
+                    drop_host(mut ready, j.box)
+                    map.put(mut after, clone(j.box), done + RECHECK_NS)
+                    if !map.contains(screens, j.id)
+                        && list.len(retry.attempted) < list.len(candidates) {
+                        clear_remote(env, j.box, j.scratch)
+                        cost.collect_ns = core.host.mono_ns(env.c) - done
+                        list.push(mut costs, take cost)
+                        mine.shard.enqueue(mut waiting, take retry)
+                        continue
+                    }
                 }
                 let mut row = finish_mine(env, d, run, work_case(plan, j.id)?)
+                cost.collect_ns = core.host.mono_ns(env.c) - done
+                list.push(mut costs, take cost)
                 if let Some(take screen) = map.remove(mut screens, j.id) {
                     if !row_is_healthy(row) && row_is_healthy(screen) {
                         row = take screen
@@ -744,17 +932,15 @@ fn run_rows(
                     && row_is_healthy(row)
                     && (!j.portable || string.contains(run.portable_raw, PORTABLE_PAIR_PEAK)) {
                     // One fresh attempt, never pool samples. Try an untried peer,
-                    // or reuse this host's prepared binaries after the queue drains.
+                    // or reuse this host's prepared binaries if it is the only one.
                     map.put(mut screens, clone(j.id), take row)
                     let mut again = clone(retry)
-                    if list.len(again.attempted) == list.len(again.eligible) {
+                    if list.len(again.attempted) >= list.len(again.eligible) {
                         again.attempted = []
-                        again.eligible = [clone(j.box)]
                     }
-                    list.push(mut waiting, take again)
+                    mine.shard.enqueue(mut waiting, take again)
                     continue
                 }
-                let wall = done - std.map.get_or(began, j.id, done)
                 record_row(
                     d,
                     mut rows,
@@ -767,10 +953,8 @@ fn run_rows(
                 )?
             },
             Done(_, Error(Failed(causes))) => return Error(Producer(std.task.causes_text(causes))),
-            Done(_, Error(Cancelled(..)))
-                | Empty
-                | TimedOut => return Error(Producer("lost mining shard")),
+            Done(_, Error(Cancelled(..))) | Empty => return Error(Producer("lost mining shard")),
         }
     }
-    Ok(())
+    put(d, "shard-attempts.json", model.measurement.json(costs))
 }

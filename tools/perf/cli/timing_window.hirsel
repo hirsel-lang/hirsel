@@ -1,6 +1,3 @@
-// From its preparation until it is timed, `pick-box` keeps new work off a row's box. The timing boxes
-// also carry offload jobs, which end while the row is prepared. A window covers one row.
-
 const PICK_BOX: String = "pick-box"
 
 const WINDOW_UNAVAILABLE: String = "no timing window: "
@@ -14,37 +11,28 @@ fn window_owner(j: MineJob) -> String {
     "\(mine.fanout.MINER)\(j.scratch)"
 }
 
-// How long a row waits for the work already on its box to end. It is then timed as the box is, and
-// its receipt says what the other programs used. A longer wait here would cost every row of a sweep:
-// the box is held again for the next row, and a loaded row gets one more run.
-const DRAIN_S: u64 = 60
-
-// A row that needs the whole box waits longer. There are few of them.
+// A whole-box row can prevent new jobs while old work drains. A pinned
+// microbenchmark has no lease and can move to another quiet shard instead.
 const WHOLE_BOX_DRAIN_S: u64 = 300
 
-// `pick-box` would not hold the box, so new work keeps coming.
 const OPEN_BOX_S: u64 = 15
 
 const WINDOW_POLL_NS: u64 = 3000000000
 
-// A row with a longer limit is not timed on a busy box that cannot be held: it would end at the limit.
-const BUSY_BOX_LIMIT_S: u64 = 600
-
-// `pick-box` holds the box, and work is still running on it.
 const DRAINING_EXIT: u8 = 11
 
-fn drain_s(j: MineJob) -> u64 {
-    if j.timing_box {
-        WHOLE_BOX_DRAIN_S
-    } else {
-        DRAIN_S
+pub fn lease_minutes(whole: bool, limit_s: u64) -> u64 {
+    if !whole {
+        return 0
     }
+    order.min((2 * order.min(limit_s, 1800u64) + WHOLE_BOX_DRAIN_S + 119) / 60, 30)
 }
 
-/// Reserves the box of a row. The environment it gives may use that box until `close_window`. When
-/// `pick-box` has no reservation left, it is `env` and the row runs on the open box.
 fn hold_box(env: RuntimeEnv, j: MineJob) -> RuntimeEnv waits {
-    let minutes = order.min((2 * j.budget.limit_s + drain_s(j) + 119) / 60, 30)
+    let minutes = lease_minutes(j.timing_box, j.budget.limit_s)
+    if minutes == 0 {
+        return clone(env)
+    }
     let args: List[
         String,
     ] = [PICK_BOX_SCRIPT, "--drain-reserve", clone(j.box), "\(minutes)", window_owner(j)]
@@ -132,7 +120,7 @@ pub fn window_delays_s() -> List[u64] {
     [0, 1, 2, 4, 8]
 }
 
-/// Waits until nothing else runs beside the row, or until the wait for that is over.
+/// An expired wait is never permission to time a busy box.
 fn open_window(env: RuntimeEnv, j: MineJob) -> Result[(), String] waits {
     if !mine.pcore.native_host(j.box) {
         return Error("native timing requires a physical bazelbox")
@@ -141,7 +129,7 @@ fn open_window(env: RuntimeEnv, j: MineJob) -> Result[(), String] waits {
     let multi = j.timing_box || model.places.product(model.places.suite_of(j.id))
     let cmd = "cpu=\(j.cpu)\npin=\(kit_word(j.pin))\n\(QUIET_PROBE)"
     let wait_s = if held {
-        drain_s(j)
+        WHOLE_BOX_DRAIN_S
     } else {
         OPEN_BOX_S
     }
@@ -152,12 +140,9 @@ fn open_window(env: RuntimeEnv, j: MineJob) -> Result[(), String] waits {
             break
         }
         if core.host.mono_ns(env.c) >= until {
-            if !held && (j.timing_box || j.budget.limit_s > BUSY_BOX_LIMIT_S) {
-                return Error(
-                    "\(j.box) could not be held and stayed busy (busy, load1, runnable, hogs, SMT, CPUs): \(string.trim(raw))",
-                )
-            }
-            break
+            return Error(
+                "\(j.box) stayed busy (busy, load1, runnable, hogs, SMT, CPUs): \(string.trim(raw))",
+            )
         }
         std.clock.sleep_ns(env.c, WINDOW_POLL_NS)
     }
@@ -177,7 +162,7 @@ fn holder_of(env: RuntimeEnv, box: String) -> Result[Option[String], String] wai
 
 /// `pick-box --release` drops the box's entry whoever wrote it, so only a window still held is.
 fn close_window(env: RuntimeEnv, j: MineJob) waits {
-    if holder_of(env, j.box) == Ok(Some(window_owner(j))) {
+    if j.timing_box && holder_of(env, j.box) == Ok(Some(window_owner(j))) {
         let _ = spawn_bounded(
             env,
             PICK_BOX,

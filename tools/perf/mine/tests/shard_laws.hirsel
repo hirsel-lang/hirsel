@@ -175,7 +175,7 @@ fn runner_keeps_host_identity_across_a_failed_shard(tasks: Tasks) waits {
 }
 
 @test
-fn ready_hosts_can_finish_the_tail_without_overlapping_exclusive_rows() {
+fn whole_box_rows_count_live_and_in_flight_leases_once() {
     let active = fanout.HostAssignment(
         workload_id: "one",
         host: "03",
@@ -191,7 +191,15 @@ fn ready_hosts_can_finish_the_tail_without_overlapping_exclusive_rows() {
     waiting.job.needs_idle_box = true
     let mut held = clone(active)
     held.needs_idle_box = true
-    assert(shard.dispatch([clone(waiting)], [take held], []) == None)
+    assert(shard.dispatch([clone(waiting)], [clone(held)], []) == Some((0u64, "04")))
+    assert(shard.dispatch([clone(waiting)], [clone(held)], ["03"]) == Some((0u64, "04")))
+    assert(shard.dispatch([clone(waiting)], [clone(held)], ["other"]) == None)
+    assert(shard.dispatch([clone(waiting)], [clone(held)], ["03", "other"]) == None)
+    let mut second = clone(held)
+    second.host = "05"
+    assert(shard.dispatch([clone(waiting)], [clone(held), clone(second)], []) == None)
+    waiting.job.needs_idle_box = false
+    assert(shard.dispatch([clone(waiting)], [held, second], ["03", "05"]) == Some((0u64, "04")))
 }
 
 @test
@@ -209,4 +217,212 @@ fn native_shards_do_not_admit_boat_aliases_or_vm_fallbacks() -> Result[(), Strin
     assert(shard.select_cohort(probes, [clone(pool[3])])?.hosts == [clone(pool[1]), clone(pool[2])])
     assert(shard.select_cohort(probes, [clone(pool[3]), clone(pool[2])])?.hosts == [clone(pool[1])])
     Ok(())
+}
+
+@test
+fn released_native_peers_rejoin_only_on_a_fresh_matching_idle_probe(
+    root: Dir,
+) -> Result[(), String] waits {
+    let pool = pcore.NATIVE_HOSTS
+    let mut amd = intel()
+    amd.kind = pcore.HomogeneousAmd
+    amd.model = "EPYC"
+    let cpu = intel()
+    let mut req = driver.default_sweep_request("kit", "kit")
+    req.workloads = ["physics", "jpeg"]
+    let requested: List[
+        String,
+    ] = [clone(pool[0]), clone(pool[1]), clone(pool[2]), clone(pool[3]), "vm"]
+    req.hosts_override = Some(clone(requested))
+    let text = "\(pool[1]) 110 other\n\(pool[2]) 120 hirsel-perf-mine:another draining\n"
+    let held = fanout.active_reserved_hosts(fanout.parse_reservations(text, 100))
+    let initial = driver.mine(root, req, text, 100)?
+    let cohort = shard.select_cohort([machine(pool[0], amd), machine(pool[3], cpu)], held)?
+    assert(cohort.hosts == [clone(pool[3])])
+    let plan = driver.shard_plan(initial, cohort, [])?
+    assert(plan.fanout.candidate_hosts == requested)
+    let mut after: Map[String, u64] = map.new()
+    let known: List[String] = [clone(pool[0]), clone(pool[3])]
+    assert(list.is_empty(shard.candidates(requested, held, known, [], after, 100)))
+    let remaining = fanout.active_reserved_hosts(fanout.parse_reservations(text, 110))
+    let freed: List[String] = [clone(pool[1])]
+    assert(shard.candidates(requested, remaining, known, [], after, 110) == freed)
+    assert(list.is_empty(shard.candidates(requested, remaining, known, freed, after, 110)))
+    map.put(mut after, clone(pool[1]), 115u64)
+    assert(list.is_empty(shard.candidates(requested, remaining, known, [], after, 114)))
+    assert(shard.candidates(requested, remaining, known, [], after, 115) == freed)
+    let mut p = machine(pool[1], cpu)
+    assert(shard.admits(cohort.cpu, p, remaining))
+    assert(!shard.admits(cohort.cpu, p, held))
+    assert(!shard.admits(cohort.cpu, machine("vm", cpu), []))
+    assert(!shard.admits(cohort.cpu, machine(pool[0], amd), []))
+    p.idle = false
+    assert(!shard.admits(cohort.cpu, p, []))
+    p.idle = true
+    p.cpu.kit = "new"
+    assert(!shard.admits(cohort.cpu, p, []))
+    p.cpu = clone(cpu)
+    p.cpu.governor = "other"
+    assert(!shard.admits(cohort.cpu, p, []))
+    p.cpu = clone(cpu)
+    p.cpu.line_bytes = 128
+    assert(!shard.admits(cohort.cpu, p, []))
+    Ok(())
+}
+
+fn pending_row(id: String, host: String, seconds: u64) -> shard.Pending {
+    shard.Pending(
+        job: fanout.HostAssignment(
+            workload_id: clone(id),
+            host: clone(host),
+            needs_idle_box: false,
+            estimated_wall_s: seconds,
+            remote_cmd: "",
+        ),
+        eligible: ["first", "late", "third"],
+        attempted: [],
+    )
+}
+
+@test
+fn idle_peer_steals_the_longest_runnable_job_before_its_short_assignment() {
+    let mut waiting: List[shard.Pending] = []
+    shard.enqueue(mut waiting, pending_row("short", "late", 5))
+    shard.enqueue(mut waiting, pending_row("long", "first", 90))
+    let active = pending_row("busy", "first", 120)
+    assert(waiting[0].job.workload_id == "long")
+    assert(shard.dispatch(waiting, [clone(active.job)], []) == Some((0u64, "late")))
+    assert(shard.dispatch(waiting, [clone(active.job)], ["late"]) == Some((0u64, "third")))
+    waiting[0].attempted = ["late", "third"]
+    assert(shard.dispatch(waiting, [clone(active.job)], []) == Some((1u64, "late")))
+    assert(shard.dispatch(waiting, [clone(active.job)], ["late", "third"]) == None)
+    assert(shard.dispatch(waiting, [], []) == Some((0u64, "first")))
+}
+
+@test
+fn fleet_waits_for_a_free_companion_without_blocking_ordinary_work() {
+    let fleet = pending_row("fleet-deploy-full", "first", 900)
+    let ordinary = pending_row("short", "first", 5)
+    let waiting: List[shard.Pending] = [clone(fleet), clone(ordinary)]
+    assert(shard.dispatch(waiting, [], ["late", "third"]) == Some((1u64, "first")))
+    assert(shard.dispatch(waiting, [], ["third"]) == Some((0u64, "first")))
+    assert(shard.dispatch([clone(ordinary)], [clone(fleet.job)], []) == None)
+}
+
+// An event replay of 55 rows that reached timing in a single-host sweep. Durations
+// are rounded gross completion gaps, including noise and preparation. A fast setup
+// failure does not stand in for a timing. No timing qualification is inferred here.
+fn replay_seconds(hosts: List[String], released_at: u64) -> u64 {
+    let seconds: List[
+        u64,
+    ] = [
+        201,
+        175,
+        191,
+        131,
+        104,
+        53,
+        58,
+        36,
+        17,
+        50,
+        11,
+        11,
+        13,
+        15,
+        58,
+        16,
+        54,
+        25,
+        28,
+        28,
+        34,
+        38,
+        48,
+        8,
+        37,
+        30,
+        86,
+        162,
+        91,
+        95,
+        76,
+        392,
+        105,
+        69,
+        79,
+        128,
+        81,
+        174,
+        70,
+        77,
+        98,
+        86,
+        75,
+        70,
+        13,
+        42,
+        87,
+        74,
+        91,
+        136,
+        19,
+        55,
+        46,
+        32,
+        72,
+    ]
+    let mut waiting: List[shard.Pending] = []
+    for k in 0u64 .. 135 {
+        let i = k * list.len(seconds) / 135
+        let mut row = pending_row("\(k)", hosts[0], seconds[i])
+        row.eligible = clone(hosts)
+        row.job.needs_idle_box = list.contains([20u64, 25, 31, 32, 51], i)
+        shard.enqueue(mut waiting, take row)
+    }
+    let mut running: List[fanout.HostAssignment] = []
+    let mut ends: Map[String, u64] = map.new()
+    let mut now = 0u64
+    let mut completed = 0u64
+    while completed < 135 {
+        let mut held: List[String] = []
+        let mut next = int.U64_MAX
+        if now < released_at {
+            held = ["late", "third"]
+            next = released_at
+        }
+        while let Some((i, host)) = shard.dispatch(waiting, running, held) {
+            let item = list.remove(mut waiting, i)
+            let mut active = clone(item.job)
+            active.host = clone(host)
+            assert(!map.contains(ends, host))
+            map.put(mut ends, clone(host), now + active.estimated_wall_s)
+            list.push(mut running, take active)
+        }
+        for (_, end) in ends {
+            next = order.min(next, end)
+        }
+        assert(next != int.U64_MAX && next > now)
+        now = next
+        let mut i = 0u64
+        while i < list.len(running) {
+            if std.map.get_or(ends, running[i].host, 0u64) == now {
+                let ended = list.remove(mut running, i)
+                let _ = map.remove(mut ends, ended.host)
+                completed += 1
+            } else {
+                i += 1
+            }
+        }
+    }
+    // One observed staging interval, shared by every host.
+    now + 35
+}
+
+@test
+fn one_hundred_thirty_five_rows_finish_with_late_or_immediate_peers() {
+    assert(replay_seconds(["first"], 0) == 10131)
+    assert(replay_seconds(["first", "late"], 0) == 5087)
+    assert(replay_seconds(["first", "late", "third"], 0) == 3403)
+    assert(replay_seconds(["first", "late", "third"], 300) == 3605)
 }
