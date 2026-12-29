@@ -495,6 +495,39 @@ fn bool_word(b: ir.Body, defs: List[u64], v: ir.ValueId, depth: u64) -> bool {
     }
 }
 
+// The last edge on the way out of `e` through blocks that only jump on.
+fn settled_edge(b: ir.Body, f: PrFlow, e: u64) -> u64 {
+    let mut last = e
+    for _ in 0u64 .. 8 {
+        let t: u64 = int.widen(b.edges[last].target.id)
+        let blk = b.blocks[t]
+        let ir.Jump(out) = blk.term else {
+            break
+        }
+        if t == 0 || f.exc[t] || blk.insts.len != 0 || blk.params.len != 0 {
+            break
+        }
+        last = int.widen(out.id)
+    }
+    last
+}
+
+// Where both ways out of a branch arrive at one block with the same words.
+fn same_way(b: ir.Body, f: PrFlow, yes: ir.EdgeId, no: ir.EdgeId) -> Option[ir.EdgeId] {
+    let y = settled_edge(b, f, int.widen(yes.id))
+    let left = b.edges[y]
+    let right = b.edges[settled_edge(b, f, int.widen(no.id))]
+    if left.target != right.target || left.args.len != right.args.len {
+        return None
+    }
+    for i in 0u64 .. int.widen(left.args.len) {
+        if b.pool[int.widen(left.args.start) + i] != b.pool[int.widen(right.args.start) + i] {
+            return None
+        }
+    }
+    Some(ir.EdgeId(id: ir.narrow(y)))
+}
+
 // A pure arm that hands constant `want` to a single-parameter join block.
 fn bool_join_arm(
     b: ir.Body,
@@ -505,7 +538,7 @@ fn bool_join_arm(
     want: u64,
     single_pred: bool,
 ) -> Option[u64] {
-    let row = b.edges[int.widen(edge.id)]
+    let row = b.edges[settled_edge(b, f, int.widen(edge.id))]
     let target: u64 = int.widen(row.target.id)
     if target == 0 || f.exc[target] {
         return None
@@ -590,8 +623,14 @@ fn bool_value_joins(b: ir.Body, f: PrFlow) -> Option[ir.Body] {
     let mut bypass: List[u64] = ir.empty_list()
     ir.fill(mut bypass, list.len(b.blocks), PR_NONE)
     let mut direct: List[(u64, u64, ir.ValueId)] = ir.empty_list()
+    let mut same: List[(u64, ir.ValueId, ir.EdgeId)] = ir.empty_list()
     let mut any = false
     for (t, v, y, n) in candidates {
+        if let Some(e) = same_way(b, f, y, n) {
+            ir.push(mut same, (t, v, e))
+            any = true
+            continue
+        }
         let is_join = t != 0
             && b.blocks[t].insts.len == 0
             && b.blocks[t].params.len == 1
@@ -642,6 +681,20 @@ fn bool_value_joins(b: ir.Body, f: PrFlow) -> Option[ir.Body] {
         return None
     }
     let mut w = ir.dup(b)
+    for (t, v, e) in same {
+        let to = choice_exit(mut w, b.edges[int.widen(e.id)])
+        let id = ir.EdgeId(id: ir.narrow(list.len(w.edges)))
+        ir.push(mut w.edges, to)
+        w.blocks[t].term = ir.Jump(id)
+        // Without its test the block can be empty, so that a branch into it sees past it.
+        let insts = b.blocks[t].insts
+        if insts.len != 0
+            && uses[ir.value_name(v)] == 1
+            && defs[ir.value_name(v)] == ir.end(insts) - 1
+            && is_compare_word(b, defs, v) {
+            w.blocks[t].insts.len = insts.len - 1
+        }
+    }
     for e in 0u64 .. list.len(f.src) {
         let p = f.src[e]
         if p == PR_NONE || !f.reach[p] {
@@ -674,6 +727,122 @@ fn bool_value_joins(b: ir.Body, f: PrFlow) -> Option[ir.Body] {
         w.blocks[t].term = ir.Jump(out)
     }
     Some(keep_reached(w, reached_blocks(w)))
+}
+
+// `if a < b { true } else if a > b { false } else { rest }`, whichever way round, asks for
+// the order of two words before whether they differ. Asking whether they differ first leaves the
+// order as a word: keys seldom tie, while which of them is less is what a sort cannot predict.
+fn three_way_tests(b: ir.Body, f: PrFlow) -> Option[ir.Body] {
+    let mut defs: List[u64] = ir.empty_list()
+    let mut uses: List[u64] = ir.empty_list()
+    let mut changed: Option[ir.Body] = None
+    for t in f.order {
+        let ir.Branch(condition: v, yes: y, no: n) = b.blocks[t].term else {
+            continue
+        }
+        if f.exc[t] || b.blocks[t].insts.len == 0 {
+            continue
+        }
+        let ir.Compare(
+            op: op,
+            ty: ty,
+            result: r,
+            left: l,
+            right: x,
+        ) = b.insts[ir.end(b.blocks[t].insts) - 1] else {
+            continue
+        }
+        let (first, settles, rest) = match op {
+            ir.Lt | ir.Gt => (op, y, n),
+            ir.Le | ir.Ge => (ir.opposite(op), n, y),
+            ir.Eq | ir.Ne => continue,
+        }
+        let m: u64 = int.widen(b.edges[int.widen(rest.id)].target.id)
+        if r != v
+            || m == t
+            || m == 0
+            || f.exc[m]
+            || list.len(f.preds[m]) != 1
+            || b.blocks[m].params.len != 0
+            || b.blocks[m].insts.len != 1 {
+            continue
+        }
+        let ir.Branch(condition: v2, yes: y2, no: n2) = b.blocks[m].term else {
+            continue
+        }
+        let k: u64 = int.widen(b.blocks[m].insts.start)
+        let ir.Compare(op: op2, ty: ty2, result: r2, left: l2, right: x2) = b.insts[k] else {
+            continue
+        }
+        if r2 != v2 || ty2 != ty {
+            continue
+        }
+        let second = if l2 == l && x2 == x {
+            op2
+        } else if l2 == x && x2 == l {
+            mirrored(op2)
+        } else {
+            continue
+        }
+        let other = mirrored(first)
+        let (differs, same) = if second == other || second == ir.Ne {
+            (y2, n2)
+        } else if second == ir.opposite(other) || second == ir.Eq {
+            (n2, y2)
+        } else {
+            continue
+        }
+        if list.is_empty(uses) {
+            uses = pr_uses(b)
+            choice_defs(b, mut defs)
+        }
+        if uses[ir.value_name(v)] != 1 || uses[ir.value_name(v2)] != 1 {
+            continue
+        }
+        let mut asks = first
+        let mut join = bool_join_arm(b, f, defs, uses, settles, 1, false)
+        let mut rejoin = bool_join_arm(b, f, defs, uses, differs, 0, false)
+        if option.is_none(join) {
+            asks = other
+            join = bool_join_arm(b, f, defs, uses, settles, 0, false)
+            rejoin = bool_join_arm(b, f, defs, uses, differs, 1, false)
+        }
+        let Some(j) = join else {
+            continue
+        }
+        if rejoin != Some(j) || j == t || j == m {
+            continue
+        }
+        if option.is_none(view changed) {
+            if !single_words(b) {
+                return None
+            }
+            changed = Some(ir.dup(b))
+        }
+        if let Some(mut w) = changed {
+            if w.blocks[t].term != b.blocks[t].term || w.blocks[m].term != b.blocks[m].term {
+                continue
+            }
+            w.insts[
+                ir.end(b.blocks[t].insts) - 1
+            ] = ir.Compare(op: ir.Ne, ty: ty, result: v, left: l, right: x)
+            w.insts[k] = ir.Compare(op: asks, ty: ty, result: v2, left: l, right: x)
+            w.blocks[t].term = ir.Branch(condition: v, yes: rest, no: same)
+            let out = fresh_edge(mut w, j, [v2])
+            w.blocks[m].term = ir.Jump(out)
+        }
+    }
+    let Some(take w) = take changed else {
+        return None
+    }
+    Some(keep_reached(w, reached_blocks(w)))
+}
+
+fn bool_words(b: ir.Body, f: PrFlow) -> Option[ir.Body] {
+    if let Some(take w) = bool_value_joins(b, f) {
+        return Some(take w)
+    }
+    three_way_tests(b, f)
 }
 
 type CompareBranch {
@@ -1395,10 +1564,24 @@ pkg fn choices(b: ir.Body, mut known: Known) -> Option[ir.Body] {
         return None
     }
     let bypassed = match view known.flow {
-        Some(f) => bool_value_joins(b, f),
+        Some(f) => bool_words(b, f),
         None => None,
     }
-    if let Some(take w) = take bypassed {
+    if let Some(take first) = take bypassed {
+        let mut w = take first
+        for _ in 0u64 .. 7 {
+            if !know_flow(w, mut known) {
+                break
+            }
+            let next = match view known.flow {
+                Some(f) => bool_words(w, f),
+                None => None,
+            }
+            let Some(take stepped) = take next else {
+                break
+            }
+            w = take stepped
+        }
         if know_flow(w, mut known) {
             if let Some(take next) = choices_after_bool_joins(w, mut known) {
                 return Some(take next)
