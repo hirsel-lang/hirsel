@@ -154,6 +154,34 @@ fn stream(kind: String) -> Bytes {
     take out
 }
 
+fn encode_inputs(multiline: bool) -> List[Bytes] {
+    let mut items: List[Bytes] = list.new()
+    if !multiline {
+        for i in 0u64 .. TOKEN_EVENTS {
+            list.push(mut items, payload(64, false, i * 19))
+        }
+    } else {
+        for i in 0u64 .. HTML_EVENTS {
+            let mut body: Bytes = list.with_capacity(1024)
+            for j in 0u64 .. 8u64 {
+                if j > 0 {
+                    let sep = if (i + j) % 3 == 0 {
+                        b"\r\n"
+                    } else if (i + j) % 5 == 0 {
+                        b"\r"
+                    } else {
+                        b"\n"
+                    }
+                    list.append(mut body, sep)
+                }
+                list.append(mut body, payload(114, false, i * 19 + j))
+            }
+            list.push(mut items, take body)
+        }
+    }
+    take items
+}
+
 fn log_event(mut log: Bytes, name: Bytes, data: Bytes, id: Bytes) {
     let _ = list.append(mut log, name)
     let _ = list.push(mut log, b'|')
@@ -218,6 +246,211 @@ fn decode_once(wire: Bytes, chunk: u64, keep_log: bool) -> (Fold, Bytes, Option[
     (take f, take log, std.sse.retry_ms(d), events + sum - sum)
 }
 
+fn decode_harness(wire: Bytes, chunk: u64, events: u64) -> Fold {
+    let mut f = Fold(events: 0, bytes: 0, sum: 0, first: 0, last: 0)
+    let mut at = 0u64
+    while at < list.len(wire) {
+        let stop = std.order.min(at + chunk, list.len(wire))
+        let part = list.slice(wire, at, stop)
+        f.sum = int.wrapping_add(f.sum, list.len(part))
+        f.sum = int.wrapping_add(f.sum, int.widen(part[0]))
+        at = stop
+    }
+    let mut pos = 0u64
+    let span = std.order.min(list.len(wire), 8)
+    for _ in 0u64 .. events {
+        let data = list.slice(wire, pos, pos + span)
+        fold_event(mut f, b"message", data, b"")
+        pos += span
+        if pos + span > list.len(wire) {
+            pos = 0
+        }
+    }
+    take f
+}
+
+fn encode_once(items: List[Bytes]) -> (Fold, Bytes) {
+    let mut out = std.sse.buffer(512 * 1024)
+    let mut i = 0u64
+    for item in items {
+        let name = if i % 2 == 0 {
+            Some("delta")
+        } else {
+            Some("message")
+        }
+        let id = if i % 2 == 0 {
+            Some("alpha")
+        } else {
+            Some("beta")
+        }
+        if std.sse.event(mut out, name, id, item) != Ok(()) {
+            fail("encode failed")
+        }
+        i += 1
+    }
+    let raw = std.sse.into_bytes(take out)
+    let mut f = Fold(events: i, bytes: list.len(raw), sum: 0, first: 0, last: 0)
+    if list.len(raw) > 0 {
+        f.first = raw[0]
+        f.last = raw[list.len(raw) - 1]
+        f.sum = int.wrapping_add(int.widen(f.first), int.widen(f.last))
+        f.sum = int.wrapping_add(f.sum, list.len(raw))
+    }
+    (take f, take raw)
+}
+
+fn encode_harness(items: List[Bytes]) -> Fold {
+    let mut f = Fold(events: 0, bytes: 0, sum: 0, first: 0, last: 0)
+    for item in items {
+        f.events += 1
+        f.bytes += list.len(item)
+        if list.len(item) > 0 {
+            f.first = item[0]
+            f.last = item[list.len(item) - 1]
+            f.sum = int.wrapping_add(f.sum, int.widen(f.first))
+            f.sum = int.wrapping_add(f.sum, int.widen(f.last))
+        }
+    }
+    take f
+}
+
+fn decode_split(wire: Bytes, split: u64) -> (Bytes, Bytes, u64) {
+    let mut d = std.sse.decoder(2 * 1024 * 1024)
+    let mut log: Bytes = list.new()
+    for (lo, hi) in [(0u64, split), (split, list.len(wire))] {
+        let progress = result
+            .unwrap(std.sse.feed(
+            mut d,
+            list.slice(wire, lo, hi),
+            fn(name: Bytes, data: Bytes, id: Bytes) -> std.sse.FeedControl[()] {
+                log_event(mut log, name, data, id)
+                Continue
+            },
+        ))
+        let Consumed(n) = progress else {
+            fail("edge split unexpected stop")
+        }
+        if n != hi - lo {
+            fail("edge split short feed")
+        }
+    }
+    std.sse.finish(mut d)
+    let last_id = clone(std.sse.last_event_id(d))
+    let retry = option.unwrap_or(std.sse.retry_ms(d), 0)
+    (take log, take last_id, retry)
+}
+
+fn check_edge(out: Stdout) -> Result[(), String] waits {
+    let cases: Inline[
+        (String, Bytes, bool, Bytes, Bytes, u64),
+        13,
+    ] = [
+        ("bom-whole", b"\xef\xbb\xbfdata: hi\n\n", false, b"message|hi|;", b"", 0),
+        ("bom-split", b"\xef\xbb\xbfdata: hi\n\n", true, b"message|hi|;", b"", 0),
+        (
+            "bom-double",
+            b"\xef\xbb\xbf\xef\xbb\xbfdata: no\n\ndata: ok\n\n",
+            true,
+            b"message|ok|;",
+            b"",
+            0,
+        ),
+        (
+            "eol-splits",
+            b"data: a\r\ndata: b\rdata: c\n\r\ndata: d\r\r",
+            true,
+            b"message|a\nb\nc|;message|d|;",
+            b"",
+            0,
+        ),
+        (
+            "id-nul",
+            b"id: keep\ndata: 1\n\nid: bad\x00id\ndata: 2\n\n",
+            true,
+            b"message|1|keep;message|2|keep;",
+            b"keep",
+            0,
+        ),
+        (
+            "id-empty",
+            b"id: keep\ndata: 1\n\nid:\ndata: 2\n\nid\ndata: 3\n\n",
+            true,
+            b"message|1|keep;message|2|;message|3|;",
+            b"",
+            0,
+        ),
+        ("data-empty", b"data:\n\ndata:\ndata:\n\n", true, b"message||;message|\n|;", b"", 0),
+        ("data-no-colon", b"data\n\ndata\ndata\n\n", true, b"message||;message|\n|;", b"", 0),
+        ("two-spaces", b"data:  two\nevent:  ev\nid:  id\n\n", true, b" ev| two| id;", b" id", 0),
+        (
+            "unknown-fields",
+            b"foo: bar\nDATA: loud\n:comment\njustword\ndata: ok\n\n",
+            true,
+            b"message|ok|;",
+            b"",
+            0,
+        ),
+        (
+            "retry-invalid",
+            b"retry: 250\nretry: +5\nretry: -5\nretry: 10ms\nretry: \nretry: 99999999999999999999999999\ndata: ok\n\n",
+            true,
+            b"message|ok|;",
+            b"",
+            250,
+        ),
+        (
+            "utf8-invalid",
+            b"data: \x80\xff\xc3\xe2\x82\xf0\x9f\x98\xc0\xaf\xed\xa0\x80\xf4\x90\x80\x80\n\n",
+            true,
+            b"message|\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd|;",
+            b"",
+            0,
+        ),
+        (
+            "unfinished-last",
+            b"data: done\n\nid: drop\nretry: 500\ndata: half",
+            true,
+            b"message|done|;",
+            b"",
+            500,
+        ),
+    ]
+    for (name, wire, all_splits, want_log, want_id, want_retry) in cases {
+        let lo = if all_splits {
+            0u64
+        } else {
+            list.len(wire)
+        }
+        let hi = list.len(wire) + 1
+        for split in lo .. hi {
+            let (log, last_id, retry) = decode_split(wire, split)
+            if log != want_log || last_id != want_id || retry != want_retry {
+                return Error("edge \(name) split \(split) diverged from WHATWG")
+            }
+        }
+        let log_text = string.lossy_utf8(want_log)
+        let id_text = string.lossy_utf8(want_id)
+        stdout.write(
+            out, "\(name)\tsplits_ok\tok|\(log_text)|last=\(id_text)|retry=\(want_retry)\n",
+        )
+            ?=> |_| "stdout"
+    }
+    Ok(())
+}
+
+fn check_encode(out: Stdout) -> Result[(), String] waits {
+    for row in ["encode-1", "encode-8"] {
+        let items = encode_inputs(row == "encode-8")
+        let (f, wire) = encode_once(items)
+        let (decoded, log, retry, _) = decode_once(wire, 1460, true)
+        if decoded.events != list.len(items) {
+            return Error("\(row): decoded event count mismatch")
+        }
+        report(out, row, wire, list.len(wire), f, retry, 0, f.sum, log)?
+    }
+    Ok(())
+}
+
 fn row_kind(row: String) -> (String, u64) {
     if row == "tokens-64" {
         ("tokens", 64)
@@ -246,6 +479,7 @@ fn report(
     out: Stdout,
     row: String,
     wire: Bytes,
+    total_bytes: u64,
     base: Fold,
     retry: Option[u64],
     ns: u64,
@@ -257,7 +491,7 @@ fn report(
     let first: u64 = int.widen(base.first)
     let last: u64 = int.widen(base.last)
     stdout.write(
-        out, "{\"row\":\"\(row)\",\"events\":\(base.events),\"bytes\":\(list.len(wire)),\"wire_sha256\":\"\(wire_hash)\",\"event_sha256\":\"\(event_hash)\",\"retry\":\(option.unwrap_or(retry, 0)),\"sum\":\(timed_sum),\"first\":\(first),\"last\":\(last),\"kernel_ns\":\(ns)}\n",
+        out, "{\"row\":\"\(row)\",\"events\":\(base.events),\"bytes\":\(total_bytes),\"wire_sha256\":\"\(wire_hash)\",\"event_sha256\":\"\(event_hash)\",\"retry\":\(option.unwrap_or(retry, 0)),\"sum\":\(timed_sum),\"first\":\(first),\"last\":\(last),\"kernel_ns\":\(ns)}\n",
     )
         ?=> |_| "stdout"
     Ok(())
@@ -279,9 +513,43 @@ fn check_all(out: Stdout) -> Result[(), String] waits {
         let (kind, chunk) = row_kind(row)
         let wire = stream(kind)
         let (f, log, retry, _) = decode_once(wire, chunk, true)
-        report(out, row, wire, f, retry, 0, f.sum, log)?
+        report(out, row, wire, list.len(wire), f, retry, 0, f.sum, log)?
     }
     Ok(())
+}
+
+fn time_encode(
+    d: Dir,
+    clock: Clock,
+    out: Stdout,
+    argv: Args,
+    row: String,
+    repeats: u64,
+    harness: bool,
+) -> Result[(), String] waits {
+    let items = encode_inputs(row == "encode-8")
+    let (base, wire) = encode_once(items)
+    let (_, log, retry, _) = decode_once(wire, 1460, true)
+    let dir = counted(d, argv, 3)
+    perf_ctl(d, dir, "enable\n")?
+    let start = host.mono_ns(clock)
+    let mut f = Fold(events: 0, bytes: 0, sum: 0, first: 0, last: 0)
+    for _ in 0u64 .. repeats {
+        let next = if harness {
+            encode_harness(items)
+        } else {
+            let (ef, _) = encode_once(items)
+            take ef
+        }
+        f.events += next.events
+        f.bytes += next.bytes
+        f.sum = int.wrapping_add(f.sum, next.sum)
+        f.first = next.first
+        f.last = next.last
+    }
+    let ns = host.mono_ns(clock) - start
+    perf_ctl(d, dir, "disable\n")?
+    report(out, row, wire, list.len(wire) * repeats, base, retry, ns, f.sum, log)
 }
 
 fn time_row(
@@ -291,7 +559,11 @@ fn time_row(
     argv: Args,
     row: String,
     repeats: u64,
+    harness: bool,
 ) -> Result[(), String] waits {
+    if row == "encode-1" || row == "encode-8" {
+        return time_encode(d, clock, out, argv, row, repeats, harness)
+    }
     let (kind, chunk) = row_kind(row)
     let wire = stream(kind)
     let (base, log, retry, _) = decode_once(wire, chunk, true)
@@ -300,7 +572,12 @@ fn time_row(
     let start = host.mono_ns(clock)
     let mut f = Fold(events: 0, bytes: 0, sum: 0, first: 0, last: 0)
     for _ in 0u64 .. repeats {
-        let (next, _, _, _) = decode_once(wire, chunk, false)
+        let next = if harness {
+            decode_harness(wire, chunk, base.events)
+        } else {
+            let (df, _, _, _) = decode_once(wire, chunk, false)
+            take df
+        }
         f.events += next.events
         f.bytes += next.bytes
         f.sum = int.wrapping_add(f.sum, next.sum)
@@ -309,7 +586,7 @@ fn time_row(
     }
     let ns = host.mono_ns(clock) - start
     perf_ctl(d, dir, "disable\n")?
-    report(out, row, wire, base, retry, ns, f.sum, log)
+    report(out, row, wire, list.len(wire) * repeats, base, retry, ns, f.sum, log)
 }
 
 pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
@@ -317,7 +594,13 @@ pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String]
     if cmd == "check" {
         return check_all(out)
     }
+    if cmd == "check-edge" {
+        return check_edge(out)
+    }
+    if cmd == "check-encode" {
+        return check_encode(out)
+    }
     let row = word(argv, 1, "tokens-64")
-    let repeats: u64 = result.unwrap(int.parse(word(argv, 2, "8")))
-    time_row(d, clock, out, argv, row, repeats)
+    let repeats: u64 = result.unwrap(int.parse(word(argv, 2, "16")))
+    time_row(d, clock, out, argv, row, repeats, cmd == "harness")
 }

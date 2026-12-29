@@ -19,6 +19,13 @@ build:
 
 check: peer hirsel
 	./hirsel check > hirsel.check
-	./peer check > peer.check
-	cmp hirsel.check peer.check
-	rm -f hirsel.check peer.check
+	./peer check sse-core > core.check
+	cmp hirsel.check core.check
+	./peer check eventsource > eventsource.check
+	cmp hirsel.check eventsource.check
+	./hirsel check-encode > hirsel.encode
+	./hirsel check-edge > hirsel.edge
+	./peer check-edge sse-core > core.edge
+	cmp hirsel.edge core.edge
+	./peer check-edge eventsource > eventsource.edge
+	rm -f hirsel.check core.check eventsource.check hirsel.encode hirsel.edge core.edge eventsource.edge
