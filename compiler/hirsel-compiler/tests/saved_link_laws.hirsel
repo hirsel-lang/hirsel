@@ -1879,3 +1879,658 @@ fn saved_link_run_reuses_build_and_reverts_with_the_launch_digest() -> Result[()
     }
     Ok(())
 }
+
+// Editable assembly selection, saved-cache isolation, theorem, and renewal laws.
+
+// `one_bit` is called through a value, so it has code of its own. `twin` has two instances and
+// nothing uses `lost`.
+const AS_PROGRAM: String =
+    #|fn one_bit(x: u64) -> bool { return x != 0 && x & (x - 1) == 0 }
+    #|fn count(xs: List[u64], test: fn(u64) -> bool) -> u64 {
+    #|    let mut n = 0u64
+    #|    for x in xs { if test(x) { n = n + 1 } }
+    #|    return n
+    #|}
+    #|fn twin[T: plain](a: T, b: T, pick: fn(T) -> bool) -> T { return if pick(a) { a } else { b } }
+    #|fn is_odd(x: u64) -> bool { return x & 1 == 1 }
+    #|fn is_set(x: bool) -> bool { return x }
+    #|fn lost(x: u64) -> u64 { return x }
+    #|fn paths(n: u64) -> u64 { return if n < 2 { 1 } else { paths(n - 1) + paths(n - 2) } }
+    #|pub fn main() -> Result[(), Exit] {
+    #|    assert(count([0, 1, 2, 3, 64, 96], one_bit) == 3)
+    #|    assert(count([1, 2, 3], is_odd) == 2)
+    #|    assert(twin(2u64, 3, is_odd) == 3 && twin(true, false, is_set))
+    #|    assert(paths(9) == 55)
+    #|    Ok(())
+    #|}
+    #|
+
+fn as_link(
+    source: String,
+    request: Option[native.AssemblyRequest],
+) -> Result[native.Session, String] {
+    let (m, c) = result.unwrap(st_check_source(source))
+    let mut s = native.encoded_incremental(
+        code.describe(encode_body_key),
+        code.describe(decode_body_key),
+        native.empty_members(),
+    )
+    s.omit_frames = true
+    if let Some(r) = request {
+        native.request_assembly(mut s, clone(r), code.describe(encode_body_key))
+    }
+    native.standalone_link(mut s, m, c, [])?
+    Ok(take s)
+}
+
+fn as_image(s: native.Session) -> Bytes {
+    let Some(link) = native.checked_link(s) else {
+        fail("link")
+    }
+    ir.dup(link.image)
+}
+
+fn as_baseline(source: String, selector: String) -> Result[assembly.Baseline, String] {
+    let s = as_link(source, Some(native.ExtractFunction(clone(selector))))?
+    let Some(native.Extracted(baseline: b, ..)) = native.assembly_outcome(s) else {
+        fail("outcome")
+    }
+    assert(as_image(s) == as_image(as_link(source, None)?))
+    Ok(clone(b))
+}
+
+fn as_selection(b: assembly.Baseline, i: assembly.Implementation) -> assembly.Selection {
+    match assembly.select(b, clone(i), "test", []) {
+        Ok((take s, _)) => take s,
+        Error(f) => fail(assembly.fault_text(f)),
+    }
+}
+
+@test
+fn a_selection_changes_one_function_and_only_in_its_own_link() {
+    let stock = result.unwrap(as_link(AS_PROGRAM, None))
+    let b = result.unwrap(as_baseline(AS_PROGRAM, "one_bit"))
+    let codes = [
+        "lea rax, [rdi-1]; xor rdi, rax; cmp rax, rdi; setb al; movzx eax, al; xor edx, edx; ret",
+        "mov rcx, rdi; neg rcx; and rcx, rdi; xor eax, eax; cmp rcx, rdi; sete al; test rdi, rdi; setne dl; and al, dl; movzx eax, al; xor edx, edx; ret",
+    ]
+    for text in codes {
+        let code = as_code(text)
+        let one = as_selection(b, assembly.Written(ir.dup(code)))
+        let sent = result.unwrap(assembly.parse_selection(assembly.render_selection(one)))
+        let s = result
+            .unwrap(as_link(
+            AS_PROGRAM,
+            Some(native.ApplySelections(selections: [take sent], theorems: [])),
+        ))
+        let image = as_image(s)
+        let Some(native.Applied(rows: rows, ..)) = native.assembly_outcome(s) else {
+            fail("outcome")
+        }
+        assert(list.len(rows) == 1 && rows[0].len == list.len(code))
+        assert(list.slice(image, rows[0].start, rows[0].start + rows[0].len) == code)
+        assert(image != as_image(stock))
+        // A cache has nothing to take from this link.
+        assert(native.members_len(native.checkpoint(s)) == 0)
+    }
+    assert(native.members_len(native.checkpoint(stock)) > 0)
+    assert(as_image(result.unwrap(as_link(AS_PROGRAM, None))) == as_image(stock))
+}
+
+type AsSaved: codec {
+    members: native.Members,
+    lowering: native.Lowering,
+    proofs: check.Checkpoint,
+}
+
+// `saved` with a check whose rows are of other bodies.
+fn as_other_check(saved: Bytes) -> Bytes {
+    let codec: std.codec.Codec[AsSaved] = std.codec.of()
+    let mut held = result.unwrap(std.codec.decode(codec, saved))
+    assert(!list.is_empty(held.proofs.proofs))
+    for i in 0u64 .. list.len(held.proofs.proofs) {
+        held.proofs.proofs[i].key[0] = held.proofs.proofs[i].key[0] ^ 1
+    }
+    for i in 0u64 .. list.len(held.proofs.bodies) {
+        held.proofs.bodies[i][0] = held.proofs.bodies[i][0] ^ 1
+    }
+    let mut data: Bytes = []
+    result.unwrap(std.codec.encode(codec, mut data, held))
+    data
+}
+
+// A link that starts from what `saved` holds, with everything it gives to save and how many
+// bodies it checked.
+fn as_later_link(
+    source: String,
+    saved: Bytes,
+    request: Option[native.AssemblyRequest],
+) -> (native.Session, Bytes, u64) {
+    let codec: std.codec.Codec[AsSaved] = std.codec.of()
+    let AsSaved(
+        members: take members,
+        lowering: take lowering,
+        proofs: take proofs,
+    ) = if list.is_empty(saved) {
+        AsSaved(
+            members: native.empty_members(),
+            lowering: native.no_lowering(),
+            proofs: check.no_checkpoint(),
+        )
+    } else {
+        result.unwrap(std.codec.decode(codec, saved))
+    }
+    let mut m = inc_read_units([("", clone(source))])
+    let mut proofs = take proofs
+    let mut checked = 0u64
+    let c = result.unwrap(check.check_checkpoint_counted(mut proofs, mut m, None, mut checked))
+    let encode = code.describe(encode_body_key)
+    let mut s = native.encoded_incremental(encode, code.describe(decode_body_key), take members)
+    s.omit_frames = true
+    if let Some(r) = request {
+        native.request_assembly(mut s, clone(r), encode)
+    }
+    native.resume_lowering(mut s, c, take lowering)
+    result.unwrap(native.standalone_link(mut s, m, c, []))
+    let made = AsSaved(
+        members: native.checkpoint(s),
+        lowering: native.take_lowering(mut s),
+        proofs: take proofs,
+    )
+    let mut data: Bytes = []
+    result.unwrap(std.codec.encode(codec, mut data, made))
+    (take s, take data, checked)
+}
+
+// The image of a link that has nothing to start from and takes nothing.
+fn as_clean_image(source: String, request: Option[native.AssemblyRequest]) -> Bytes {
+    let (m, c) = result.unwrap(st_check_source(source))
+    let mut s = native.one_shot()
+    s.omit_frames = true
+    if let Some(r) = request {
+        native.request_assembly(mut s, clone(r), code.describe(encode_body_key))
+    }
+    result.unwrap(native.standalone_link(mut s, m, c, []))
+    as_image(s)
+}
+
+/// bug: A build takes a selection's code, or one with a selection takes other code than a clean
+/// bug: build, because both read one cache.
+@test
+fn selections_start_from_saved_code_and_leave_nothing_there() {
+    let (before, after) = option.unwrap(string.split_once(AS_PROGRAM, "x & 1 == 1"))
+    let edited = "\(before)x & 1 != 0\(after)"
+    let b = result.unwrap(as_baseline(AS_PROGRAM, "one_bit"))
+    let Error(two) = as_baseline(AS_PROGRAM, "twin") else {
+        fail("one instance")
+    }
+    let (_, rows) = option.unwrap(string.split_once(two, "\n  "))
+    let (twin, _) = option.unwrap(string.split_once(rows, "  "))
+    let written = fn(b: assembly.Baseline, text: String) -> assembly.Selection {
+        as_selection(b, assembly.Written(as_code(text)))
+    }
+    let (_, saved, all) = as_later_link(AS_PROGRAM, [], None)
+    let other = as_other_check(saved)
+    // How many functions a link of each program lowers and takes when it has no selection, from
+    // saved code and from none.
+    let starts: List[(Bytes, bool)] = [(take saved, true), (take other, false), ([], false)]
+    let mut own: List[(String, Bytes, u64, u64)] = []
+    for source in [clone(AS_PROGRAM), clone(edited)] {
+        for (start, proved) in starts {
+            let (s, _, checked) = as_later_link(source, start, None)
+            assert((checked < all) == proved, "\(checked) of \(all) bodies checked")
+            assert(as_image(s) == as_clean_image(source, None))
+            assert((s.inputs.reused == 0) == list.is_empty(start))
+            list.push(mut own, (clone(source), ir.dup(start), s.inputs.lowered, s.inputs.reused))
+        }
+    }
+    // Each with how many functions have its name.
+    for (
+        one,
+        count,
+    ) in [
+        (
+            written(
+                b,
+                "lea rax, [rdi-1]; xor rdi, rax; cmp rax, rdi; setb al; movzx eax, al; xor edx, edx; ret",
+            ),
+            1u64,
+        ),
+        (
+            written(
+                b,
+                "mov rcx, rdi; neg rcx; and rcx, rdi; xor eax, eax; cmp rcx, rdi; sete al; test rdi, rdi; setne dl; and al, dl; movzx eax, al; xor edx, edx; ret",
+            ),
+            1u64,
+        ),
+        (as_shorter(result.unwrap(as_baseline(AS_PROGRAM, "count"))), 1u64),
+        (as_shorter(result.unwrap(as_baseline(AS_PROGRAM, twin))), 2u64),
+        // It calls itself, so its check of the stack has to stay beside saved callers.
+        (as_shorter(result.unwrap(as_baseline(AS_PROGRAM, "paths"))), 1u64),
+    ] {
+        let request = native.ApplySelections(selections: [clone(one)], theorems: [])
+        for (source, start, lowered, reused) in own {
+            let (s, left, _) = as_later_link(source, start, Some(clone(request)))
+            assert(as_image(s) == as_clean_image(source, Some(clone(request))))
+            assert(as_image(s) != as_clean_image(source, None))
+            let again = if reused == 0 {
+                0
+            } else {
+                count
+            }
+            assert(s.inputs.lowered == lowered + again && s.inputs.reused == reused - again)
+            let (after, _, _) = as_later_link(source, left, None)
+            assert(as_image(after) == as_clean_image(source, None))
+            assert(after.inputs.reused == 0)
+        }
+    }
+}
+
+// The selection an attacker writes: everything it says about itself is true but that it is right.
+fn as_forged(b: assembly.Baseline, code: Bytes) -> assembly.Selection {
+    let implementation = assembly.Written(ir.dup(code))
+    let made = result.unwrap(assembly.made(b.member, implementation))
+    assembly.Selection(
+        contract: clone(b.contract),
+        compiler: "test",
+        implementation: take implementation,
+        selected: assembly.fragment_id(made),
+    )
+}
+
+@test
+fn a_link_judges_a_selection_again_whatever_it_says() {
+    let b = result.unwrap(as_baseline(AS_PROGRAM, "one_bit"))
+    let right =
+        "lea rax, [rdi-1]; xor rdi, rax; cmp rax, rdi; setb al; movzx eax, al; xor edx, edx; ret"
+    for (code, why) in [
+        // It takes zero for a power of two.
+        (
+            "lea rax, [rdi-1]; test rdi, rax; sete al; movzx eax, al; xor edx, edx; ret",
+            "for the arguments (0) the result is 1 and has to be 0",
+        ),
+        // The result is right and rbx is lost.
+        (
+            "lea rbx, [rdi-1]; xor rdi, rbx; cmp rbx, rdi; setb al; movzx eax, al; xor edx, edx; ret",
+            "register rbx, which the caller keeps",
+        ),
+    ] {
+        assert(result.is_err(assembly.select(b, assembly.Written(as_code(code)), "test", [])))
+        match as_link(
+            AS_PROGRAM,
+            Some(native.ApplySelections(selections: [as_forged(b, as_code(code))], theorems: [])),
+        ) {
+            Ok(_) => fail("a wrong selection was used"),
+            Error(said) => assert(string.contains(said, why), said),
+        }
+    }
+    let honest = as_forged(b, as_code(right))
+    assert(result
+        .is_ok(as_link(
+        AS_PROGRAM,
+        Some(native.ApplySelections(selections: [take honest], theorems: [])),
+    )))
+}
+
+/// bug: Code is used because of a theorem that is about other code, or about another function, or
+/// bug: about the function as it was before an update.
+@test
+fn a_theorem_admits_its_own_code_for_its_own_function() {
+    let b = result.unwrap(as_baseline(AS_PROGRAM, "one_bit"))
+    let code = as_code(
+        "lea rsi, [rdi-1]; xor rdi, rsi; xor eax, eax; xor edx, edx; cmp rsi, rdi; setb al; ret",
+    )
+    let proof = assembly.digest(b"proof")
+    let forged = fn(b: assembly.Baseline, code: Bytes, proof: String) -> assembly.Selection {
+        let mut out = as_forged(b, code)
+        out.implementation = assembly.Proved(code: ir.dup(code), proof: clone(proof))
+        out
+    }
+    let holds = assembly.Theorem(
+        proof: clone(proof),
+        subject: option.unwrap(assembly.subject_of(b)),
+        code: ir.dup(code),
+    )
+    let ask = fn(
+        source: String,
+        s: assembly.Selection,
+        theorems: List[assembly.Theorem],
+    ) -> Result[native.Session, String] {
+        let sent = result.unwrap(assembly.parse_selection(assembly.render_selection(s)))
+        let request = native.ApplySelections(selections: [take sent], theorems: clone(theorems))
+        as_link(source, Some(take request))
+    }
+    let one = forged(b, code, proof)
+    let image = as_image(result.unwrap(ask(AS_PROGRAM, one, [clone(holds)])))
+    assert(std.list.find_bytes(image, 0, code) != None)
+
+    // It takes zero for a power of two, and only the theorem's own code is known to be right.
+    let wrong = as_code(
+        "lea rax, [rdi-1]; test rdi, rax; sete al; movzx eax, al; xor edx, edx; ret",
+    )
+    // Another function of the same name.
+    let edited = swap(AS_PROGRAM, "x != 0 && x & (x - 1) == 0", "x == 0 || x & (x - 1) == 0")
+    let expecting = swap(edited, "one_bit) == 3", "one_bit) >= 3")
+    let next = result.unwrap(as_baseline(expecting, "one_bit"))
+    let mut elsewhere = clone(holds)
+    elsewhere.subject.function = "is_odd"
+    let mut foreign = clone(holds)
+    foreign.subject.target = "aarch64-unknown-linux-gnu"
+    let mut called = clone(holds)
+    called.subject.abi = "hirsel-x86-64-v0"
+    let mut unnamed = clone(holds)
+    unnamed.proof = assembly.digest(b"another")
+    let cases: List[
+        (String, assembly.Selection, List[assembly.Theorem], String),
+    ] = [
+        (AS_PROGRAM, clone(one), [], "its proof was not given"),
+        (AS_PROGRAM, clone(one), [take unnamed], "its proof was not given"),
+        (AS_PROGRAM, clone(one), [take elsewhere], "is about `is_odd`"),
+        (AS_PROGRAM, clone(one), [take foreign], "code for aarch64"),
+        (AS_PROGRAM, clone(one), [take called], "with hirsel-x86-64-v0"),
+        (AS_PROGRAM, forged(b, wrong, proof), [clone(holds)], "is about other code"),
+        (
+            clone(expecting),
+            forged(next, code, proof),
+            [clone(holds)],
+            "applied to another definition",
+        ),
+    ]
+    for (source, s, theorems, why) in cases {
+        match ask(source, s, theorems) {
+            Ok(_) => fail("used without a theorem: \(why)"),
+            Error(said) => assert(string.contains(said, why), said),
+        }
+    }
+    // An update keeps the code for as long as a given theorem is about the function as it is then.
+    let mut fresh = clone(holds)
+    fresh.proof = assembly.digest(b"fresh")
+    fresh.subject = option.unwrap(assembly.subject_of(next))
+    // The proof the code rests on, applied to the function as it is then.
+    let mut again = clone(fresh)
+    again.proof = clone(holds.proof)
+    let mut other = clone(fresh)
+    other.code = ir.dup(wrong)
+    let renewals: List[
+        (String, List[assembly.Theorem], Option[String]),
+    ] = [
+        (AS_PROGRAM, [], None),
+        (AS_PROGRAM, [clone(fresh), clone(holds)], Some(clone(holds.proof))),
+        (clone(expecting), [clone(holds)], None),
+        (clone(expecting), [clone(holds), take other], None),
+        (clone(expecting), [clone(holds), clone(fresh)], Some(clone(fresh.proof))),
+        (expecting, [clone(fresh), clone(holds), again], Some(clone(holds.proof))),
+    ]
+    for (source, theorems, kept) in renewals {
+        let about = native.DescribeSelections(selections: [clone(one)], renew: true)
+        let asked = result.unwrap(as_link(source, Some(take about)))
+        let now = result.unwrap(as_baseline(source, "one_bit"))
+        let Some(native.Described(rows)) = native.assembly_outcome(asked) else {
+            fail("outcome")
+        }
+        assert(rows == [(0u64, option.unwrap(assembly.subject_of(now)))])
+        let request = native.RenewSelections(selections: [clone(one)], theorems: clone(theorems))
+        let renewed = result.unwrap(as_link(source, Some(take request)))
+        let Some(native.Applied(rows: rows, ..)) = native.assembly_outcome(renewed) else {
+            fail("outcome")
+        }
+        let stock = as_image(result.unwrap(as_link(source, None)))
+        assert((as_image(renewed) == stock) == (kept == None))
+        assert(list.is_empty(rows) == (kept == None))
+        if let Some(name) = kept {
+            assert(
+                rows[0].selection.implementation
+                    == assembly.Proved(code: ir.dup(code), proof: clone(name)),
+            )
+        }
+    }
+}
+
+/// bug: An update keeps code that the edited function no longer computes, or drops code that it
+/// bug: still does.
+@test
+fn renewed_code_follows_what_the_edited_function_computes() {
+    let b = result.unwrap(as_baseline(AS_PROGRAM, "one_bit"))
+    let one = as_selection(
+        b,
+        assembly
+            .Written(as_code(
+            "lea rax, [rdi-1]; xor rdi, rax; cmp rax, rdi; setb al; movzx eax, al; xor edx, edx; ret",
+        )),
+    )
+    let from = "x != 0 && x & (x - 1) == 0"
+    for (
+        to,
+        kept,
+    ) in [("x != 0 && (x - 1) & x == 0", true), ("x == 0 || x & (x - 1) == 0", false)] {
+        // Its caller expects 3 of the first.
+        let edited = swap(swap(AS_PROGRAM, from, to), "one_bit) == 3", "one_bit) >= 3")
+        assert(result
+            .is_err(as_link(
+            edited,
+            Some(native.ApplySelections(selections: [clone(one)], theorems: [])),
+        )))
+        let s = result
+            .unwrap(as_link(
+            edited,
+            Some(native.RenewSelections(selections: [clone(one)], theorems: [])),
+        ))
+        let Some(native.Applied(rows: rows, refused: refused)) = native.assembly_outcome(s) else {
+            fail("outcome")
+        }
+        if kept && !list.is_empty(refused) {
+            fail(refused[0].1)
+        }
+        let stock = as_image(result.unwrap(as_link(edited, None)))
+        assert((as_image(s) == stock) != kept, to)
+        if kept {
+            assert(list.is_empty(refused) && list.len(rows) == 1, to)
+            let again = as_link(
+                edited,
+                Some(native.ApplySelections(selections: [clone(rows[0].selection)], theorems: [])),
+            )
+            assert(as_image(result.unwrap(again)) == as_image(s), to)
+        } else {
+            assert(list.is_empty(rows) && list.len(refused) == 1, to)
+            assert(string.contains(refused[0].1, "for the arguments (0)"), refused[0].1)
+        }
+    }
+}
+
+const AS_SUMS: String =
+    #|fn plus(a: u64, b: u64) -> u64 { return a + b }
+    #|fn fold(xs: List[u64], by: fn(u64, u64) -> u64) -> u64 {
+    #|    let mut n = 0u64
+    #|    for x in xs { n = by(n, x) }
+    #|    return n
+    #|}
+    #|pub fn main() -> Result[(), Exit] {
+    #|    assert(fold([1, 2, 3], plus) == 6)
+    #|    Ok(())
+    #|}
+    #|
+
+// What the draft of `b` asks for with `code` in place of its instructions and `records` in place
+// of the text after them, which is left as it was without that.
+fn as_edited(
+    b: assembly.Baseline,
+    code: String,
+    records: Option[String],
+) -> Result[assembly.Implementation, String] {
+    let mut texts: List[Option[String]] = []
+    for _ in result.unwrap(assembly.instructions(b)) {
+        list.push(mut texts, Some("nop"))
+    }
+    let lines = result.unwrap(assembly.listing(b, texts))
+    let mut out = assembly.render([], "id")
+    let mut at = 0u64
+    while let Some((line, after)) = string.next_split(code, at, "; ") {
+        at = after
+        out = "\(out)    \(line)\n"
+    }
+    match records {
+        Some(text) => {
+            out = "\(out)\(text)"
+        }
+        None => for l in lines {
+            if l.at >= b.member.sections[0].len {
+                out = "\(out)\(l.text)\n"
+            }
+        },
+    }
+    match assembly.propose(b, lines, "id", out) {
+        Ok(take i) => Ok(i),
+        Error(f) => Error(assembly.fault_text(f)),
+    }
+}
+
+@test
+fn a_function_that_can_fail_keeps_its_records_and_nothing_else() {
+    let b = result.unwrap(as_baseline(AS_SUMS, "plus"))
+    assert(b.member.exec.frame != 0)
+    let code = "mov rax, rdi; add rax, rsi; jc over; xor edx, edx; ret; \(AS_OVER)"
+    for records in ["", "; data\n.D1:\n    .byte 0x01, 0x01, 0x01\n"] {
+        let Error(why) = as_edited(b, code, Some(clone(records))) else {
+            fail("a draft without its records")
+        }
+        assert(string.contains(why, "the records after the code have to stay as they are"))
+    }
+    let Error(why) = as_edited(b, "lea rax, [rel .D9]; ret", None) else {
+        fail("a record that is not there")
+    }
+    assert(string.contains(why, ".D9"))
+    let made = result.unwrap(as_edited(b, code, None))
+    let selected = as_selection(b, made)
+    let assembly.Written(raw) = made else {
+        fail("a new sequence is not a choice of encodings")
+    }
+    let s = result
+        .unwrap(as_link(
+        AS_SUMS,
+        Some(native.ApplySelections(selections: [selected], theorems: [])),
+    ))
+    let Some(native.Applied(rows: rows, ..)) = native.assembly_outcome(s) else {
+        fail("outcome")
+    }
+    let image = as_image(s)
+    let end = rows[0].start + rows[0].len
+    let was = b.member.sections[0].len
+    assert(list.slice(image, rows[0].start, end) == raw && rows[0].records > 0)
+    assert(
+        list.slice(image, end, end + rows[0].records)
+            == list.slice(b.member.bytes, was, list.len(b.member.bytes)),
+    )
+}
+
+@test
+fn a_selection_is_refused_once_its_function_is_another() {
+    let b = result.unwrap(as_baseline(AS_PROGRAM, "one_bit"))
+    let one = as_selection(
+        b,
+        assembly
+            .Written(as_code(
+            "lea rax, [rdi-1]; xor rdi, rax; cmp rax, rdi; setb al; movzx eax, al; xor edx, edx; ret",
+        )),
+    )
+    for (
+        from,
+        to,
+        why,
+    ) in [
+        ("x != 0 && x & (x - 1) == 0", "x == 0 || x & (x - 1) == 0", "body"),
+        ("count([0, 1, 2, 3, 64, 96], one_bit) == 3", "true", "no code"),
+    ] {
+        let edited = swap(AS_PROGRAM, from, to)
+        match as_link(
+            edited,
+            Some(native.ApplySelections(selections: [clone(one)], theorems: [])),
+        ) {
+            Ok(_) => fail("a stale selection was used"),
+            Error(said) => assert(string.contains(said, why), said),
+        }
+    }
+    let twice = as_link(
+        AS_PROGRAM,
+        Some(native.ApplySelections(selections: [clone(one), clone(one)], theorems: [])),
+    )
+    assert(result.is_err(twice))
+}
+
+@test
+fn a_selector_names_one_function_with_code_of_its_own() {
+    for (
+        selector,
+        why,
+    ) in [
+        ("none", "no function"),
+        ("lost", "nothing in this program calls"),
+        ("twin", "2 functions"),
+        ("one_bit@zz", "no instance"),
+    ] {
+        match as_baseline(AS_PROGRAM, selector) {
+            Ok(b) => fail("\(selector) is \(b.contract.signature)"),
+            Error(said) => assert(string.contains(said, why), said),
+        }
+    }
+}
+
+// The members that the direct calls of member `k` reach.
+fn as_callees(link: layout.Link, k: u64) -> List[u64] {
+    let mut out: List[u64] = []
+    for r in link.members[k].refs {
+        if r.kind != member.CallRel32 {
+            continue
+        }
+        let at = link.starts[k] + r.field
+        let mut to = at + 4
+        for n in 0u64 .. 4 {
+            let byte: u64 = int.widen(link.image[at + n])
+            to += byte << 8 * n
+        }
+        for i in 0u64 .. list.len(link.starts) {
+            if link.starts[i] == to & 0xffff_ffff {
+                list.push(mut out, i)
+            }
+        }
+    }
+    take out
+}
+
+// Everything in the compiler's own code that has a shorter form, in that form.
+fn as_shorter(b: assembly.Baseline) -> assembly.Selection {
+    let mut choices: List[assembly.Choice] = []
+    for (at, _) in result.unwrap(assembly.instructions(b)) {
+        for operation in [assembly.ShortImmediate, assembly.ShortBranch] {
+            let one = assembly.Choice(operation: operation, at: at)
+            if result.is_ok(assembly.rebuild(b.member, [one])) {
+                list.push(mut choices, one)
+            }
+        }
+    }
+    assert(!list.is_empty(choices))
+    as_selection(b, assembly.Reencoded(take choices))
+}
+
+@test
+fn the_compilers_code_in_a_shorter_form_still_calls_the_same_functions() {
+    let b = result.unwrap(as_baseline(AS_PROGRAM, "count"))
+    let one = as_shorter(b)
+    let stock = result.unwrap(as_link(AS_PROGRAM, None))
+    let s = result
+        .unwrap(as_link(
+        AS_PROGRAM,
+        Some(native.ApplySelections(selections: [take one], theorems: [])),
+    ))
+    let Some(native.Applied(rows: rows, ..)) = native.assembly_outcome(s) else {
+        fail("outcome")
+    }
+    let (Some(was), Some(now)) = (native.checked_link(stock), native.checked_link(s)) else {
+        fail("link")
+    }
+    let mut k = 0u64
+    while now.starts[k] != rows[0].start {
+        k += 1
+    }
+    assert(rows[0].len < list.len(assembly.code_bytes(b.member)))
+    assert(!list.is_empty(as_callees(was, k)) && as_callees(now, k) == as_callees(was, k))
+}
