@@ -1,0 +1,207 @@
+const FNV_OFFSET: u64 = 1469598103934665603
+const FNV_PRIME: u64 = 1099511628211
+
+fn perf_toggle(d: Dir, ctl: String, ack: String, command: String) -> Result[(), String] waits {
+    let mut c = std.file.open(d, ctl, Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut c, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take c) ?=> |_| "cannot close perf.ctl"
+    let mut a = std.file.open(d, ack, Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut a, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0 { return Error("perf.ack closed") }
+    }
+    std.file.close(take a) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" { return Error("bad perf acknowledgement") }
+    Ok(())
+}
+
+fn word(h: u64, x: u64) -> u64 { int.wrapping_add(int.wrapping_mul(h, FNV_PRIME), x) }
+fn feed(h: u64, b: Bytes) -> u64 {
+    let mut out = word(h, list.len(b))
+    for x in b { out = word(out, int.widen(x)) }
+    out
+}
+fn span(h: u64, data: Bytes, s: std.http1.Span) -> u64 {
+    feed(h, clone(list.slice(data, s.start, s.end)))
+}
+fn optional_span(h: u64, data: Bytes, s: Option[std.http1.Span]) -> u64 {
+    match s {
+        Some(x) => span(word(h, 1), data, x),
+        None => word(h, 0),
+    }
+}
+fn set_digest(h: u64, data: Bytes, c: web.cookie.SetCookie) -> u64 {
+    let mut out = span(span(h, data, c.name), data, c.value)
+    out = optional_span(out, data, c.domain)
+    out = optional_span(out, data, c.path)
+    out = word(out, if c.secure { 1 } else { 0 })
+    out = word(out, if c.http_only { 1 } else { 0 })
+    out = word(out, if c.partitioned { 1 } else { 0 })
+    out = match c.same_site {
+        Some(std.http_cookie.Lax) => word(out, 1),
+        Some(std.http_cookie.Strict) => word(out, 2),
+        Some(std.http_cookie.SameSiteNone) => word(out, 3),
+        None => word(out, 0),
+    }
+    out = match c.max_age { Some(_) => word(out, 1), None => word(out, 0) }
+    match c.expires { Some(_) => word(out, 1), None => word(out, 0) }
+}
+fn next_line(data: Bytes, at: u64) -> (Bytes, u64) {
+    let n = list.len(data)
+    let end = match list.find_byte(data, at, n, 10) { Some(x) => x, None => n }
+    (clone(list.slice(data, at, end)), if end == n { n } else { end + 1 })
+}
+fn lines(data: Bytes) -> List[Bytes] {
+    let mut out: List[Bytes] = list.new()
+    let mut at = 0u64
+    while at < list.len(data) {
+        let (line, next) = next_line(data, at)
+        if list.len(line) > 0 { list.push(mut out, take line) }
+        at = next
+    }
+    take out
+}
+fn read_file(d: Dir, path: String) -> Result[Bytes, String] waits {
+    let mut out: Bytes = list.new()
+    std.file.read(d, mut out, path) ?=> |_| "cannot read corpus"
+    Ok(take out)
+}
+fn repeat_count(row: String) -> u64 {
+    match row {
+        "set-short" | "set-full" | "set-long-4k" | "owned-parse" => 20000,
+        "cookie-1" | "cookie-8" | "cookie-32" => 50000,
+        "write-set-noexpires" | "write-set-expires" | "write-cookie-8" => 50000,
+        _ => 1,
+    }
+}
+fn run_header(row: String, data: Bytes) -> (u64, u64, u64) {
+    let rows = lines(data)
+    let mut h = FNV_OFFSET
+    let mut ops = 0u64
+    let mut total = 0u64
+    let repeats = repeat_count(row)
+    for _ in 0u64 .. repeats {
+        for i in 0u64 .. list.len(rows) {
+            let raw = clone(rows[i])
+            total += list.len(raw)
+            if row == "set-short" || row == "set-full" || row == "set-long-4k" {
+                match web.cookie.parse_set_cookie(raw) {
+                    Ok(c) => { h = set_digest(h, raw, c); h = word(h, 1) },
+                    Error(_) => { h = word(h, 0) },
+                }
+            } else if row == "owned-parse" {
+                match web.cookie.parse_set_cookie_owned(raw) {
+                    Ok(c) => {
+                        h = feed(h, string.as_bytes(c.name))
+                        h = feed(h, string.as_bytes(c.value))
+                        h = word(h, 1)
+                    },
+                    Error(_) => { h = word(h, 0) },
+                }
+            } else {
+                let mut pairs: List[web.cookie.Pair] = list.new()
+                match web.cookie.parse_cookie(mut pairs, raw, 64) {
+                    Ok(()) => {
+                        let count = list.len(pairs)
+                        for p in pairs {
+                            h = span(span(h, raw, p.name), raw, p.value)
+                        }
+                        h = word(h, count)
+                    },
+                    Error(_) => { h = word(h, 0) },
+                }
+            }
+            ops += 1
+        }
+    }
+    (h, ops, total)
+}
+fn run_writer(row: String) -> Result[(u64, u64, u64), String] {
+    let mut h = FNV_OFFSET
+    let mut out: Bytes = list.with_capacity(512)
+    let repeats = repeat_count(row)
+    let mut ops = 0u64
+    for _ in 0u64 .. repeats {
+        list.clear(mut out)
+        if row == "write-cookie-8" {
+            let mut w = web.cookie.cookie_writer()
+            for i in 0u64 .. 8 {
+                let name = match i {
+                    0 => b"a", 1 => b"b", 2 => b"c", 3 => b"d",
+                    4 => b"e", 5 => b"f", 6 => b"g", _ => b"h",
+                }
+                web.cookie.write_cookie_pair(mut w, mut out, name, b"value-0123456789")
+                    ?=> |_| "cookie writer failed"
+            }
+        } else {
+            let expires: Option[std.time.Timestamp] = if row == "write-set-expires" {
+                Some(option.unwrap(std.time.timestamp(
+                    option.unwrap(std.time.at(option.unwrap(std.time.date(2035, 6, 7)), 12, 34, 56, 0)), 0,
+                )))
+            } else { None }
+            web.cookie.write_set_cookie(
+                mut out, b"session", b"alpha-0123456789", None, None,
+                expires, None, false, false, None, false,
+            ) ?=> |_| "Set-Cookie writer failed"
+        }
+        h = feed(h, out)
+        ops += 1
+    }
+    Ok((h, ops, list.len(out)))
+}
+fn run_jar(row: String, data: Bytes, now: i64) -> (u64, u64, u64) {
+    let headers = lines(data)
+    let mut j = web.cookie.jar()
+    let mut h = FNV_OFFSET
+    let mut ops = 0u64
+    let mut total = 0u64
+    for raw in headers {
+        total += list.len(raw)
+        let stored = match web.cookie.jar_store(mut j, "site42.example.test", "/app/index", true, now, raw) {
+            Ok(x) => x,
+            Error(_) => false,
+        }
+        h = word(h, if stored { 1 } else { 0 })
+        ops += 1
+    }
+    let rounds: u64 = if row == "jar-50" { 1000 } else { 30 }
+    for _ in 0u64 .. rounds {
+        let got = web.cookie.jar_match(j, "site42.example.test", "/app/index/detail", true, now)
+        h = word(h, list.len(got))
+        for (name, value) in got {
+            h = feed(feed(h, string.as_bytes(name)), string.as_bytes(value))
+        }
+        if row == "jar-header-3000" {
+            h = feed(h, string.as_bytes(web.cookie.jar_cookie_header(
+                j, "site42.example.test", "/app/index/detail", true, now,
+            )))
+        }
+        ops += 1
+    }
+    (h, ops, total)
+}
+fn run(row: String, d: Dir, c: Clock, out: Stdout, sample: Option[String]) -> Result[(), String] waits {
+    let data = read_file(d, "corpus/\(row).txt")?
+    let Some(sample_dir) = sample else { return Error("missing sample dir") }
+    let fifo = result.is_ok(std.dir.stat(d, "\(sample_dir)/perf.ctl"))
+    if fifo { perf_toggle(d, "\(sample_dir)/perf.ctl", "\(sample_dir)/perf.ack", "enable\n")? }
+    let start = host.mono_ns(c)
+    let (h, ops, total) = if string.starts_with(row, "write-") {
+        run_writer(row)?
+    } else if string.starts_with(row, "jar-") {
+        run_jar(row, data, 1700000000)
+    } else {
+        run_header(row, data)
+    }
+    let ns = host.mono_ns(c) - start
+    if fifo { perf_toggle(d, "\(sample_dir)/perf.ctl", "\(sample_dir)/perf.ack", "disable\n")? }
+    stdout.write(out, "{\"row\":\"\(row)\",\"digest\":\"\(h)\",\"ops\":\(ops),\"bytes\":\(total),\"kernel_ns\":\(ns)}\n") ?=> |_| "cannot write output"
+    Ok(())
+}
+pub fn main(argv: Args, d: Dir, c: Clock, out: Stdout, _: Tasks) -> Result[(), Exit] waits {
+    let Some(row) = args.get(argv, 0) else { return Error(Exit(status: 2)) }
+    let sample = match args.get(argv, 1) { Some(x) => Some(clone(x)), None => None }
+    if let Error(_) = run(row, d, c, out, sample) { return Error(Exit(status: 1)) }
+    Ok(())
+}

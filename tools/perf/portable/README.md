@@ -152,6 +152,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | `collections` | Original `List` and `Bytes` indexed writes, growing `push`, `push`/`pop`, `Bytes` append (fixed, dynamic, growth/shrink edges), and a held-out framed-log consumer |
 | `json.tools` | Reading and writing typed JSON: 4,096 records with `Option` fields, and with `Presence` fields that tell a missing key from `null` |
 | `jpeg` | Baseline and progressive JPEG to RGBA against libjpeg-turbo with and without SIMD |
+| [`web-cookie-jar-header-codec`](workloads/web-cookie-jar-header-codec/README.md) | HTTP Cookie and Set-Cookie parsing, writing, owned parsing and a domain-indexed jar against cookie-rs 0.18.4 and cookie_store 0.22.1 |
 | [`deep-parser`](workloads/deep-parser/README.md) | Full parses and reparses with `hirsel.ai/hgrep` against tree-sitter, plus region and packed storage for parsed identifiers |
 | [`cli-dispatch-startup`](workloads/cli-dispatch-startup/README.md) | Cold CLI process startup and in-process flag dispatch with `hirsel.ai/cli` against `clap` 4.6.10 over a frozen 200-vector argv schedule |
 | [`allocator-churn`](workloads/allocator-churn/README.md) | Allocating, growing and freeing owned buffers with up to 256, 4,096 and 65,536 of them alive, against mimalloc |
