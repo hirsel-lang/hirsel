@@ -1,0 +1,134 @@
+const FRAME: u64 = 57
+
+const WAVE: u64 = 2000
+
+fn produce(id: u64, n: u64, take tx: Client[u64], take ready: Client[Client[u64]]) -> u64 waits {
+    let (release, start) = result.unwrap(conn.new::[u64](1, bytes 0))
+    result.unwrap(conn.send(ready, take release))
+    let mut offered = 0u64
+    for wave in 0u64 .. EVENTS / WAVE {
+        let _ = result.unwrap(conn.receive(start))
+        for i in 0u64 .. WAVE / n {
+            result.unwrap(conn.try_send(tx, wave * WAVE + i * n + id))
+            offered += 1
+        }
+    }
+    offered
+}
+
+fn drain(mut q: trace.Queue, mut out: Bytes) {
+    let bytes_left = list.len(trace.pending(q))
+    list.append(mut out, trace.pending(q))
+    trace.advance(mut q, bytes_left)
+}
+
+fn canonical(take output: Bytes, n: u64, frames: Bytes) -> Result[Bytes, String] {
+    if list.len(output) != list.len(frames) || list.len(frames) % FRAME != 0 {
+        return Error("incomplete export")
+    }
+    let text = string.from_utf8(take output) ?=> |_| "damaged UTF-8"
+    let mut next: List[u64] = []
+    for i in 0u64 .. n {
+        list.push(mut next, i)
+    }
+    let mut ordered = list.filled(list.len(frames), 0u8)
+    for i in 0u64 .. list.len(frames) / FRAME {
+        let at = i * FRAME
+        let seq = std.int.parse_uint(string.slice(text, at + 12, at + 28), 16)
+            ?=> |_| "bad frame ID"
+        if seq == 0 || seq > list.len(frames) / FRAME {
+            return Error("bad frame ID")
+        }
+        let id = seq - 1
+        if id != next[id % n] {
+            return Error("duplicate or out of order frame")
+        }
+        next[id % n] += n
+        list.copy_from_slice(
+            mut ordered,
+            id * FRAME,
+            list.slice(string.as_bytes(text), at, at + FRAME),
+        )
+    }
+    if ordered != frames {
+        return Error("damaged frame")
+    }
+    Ok(take ordered)
+}
+
+fn queue(
+    t: Tasks,
+    c: Cores,
+    d: Dir,
+    clock: Clock,
+    timing: bool,
+    fifo: Option[(String, String)],
+    n: u64,
+    frames: Bytes,
+) -> Result[(u64, Bytes), String] waits {
+    let (tx, rx) = result.unwrap(conn.new::[u64](2048, bytes 0))
+    let (ready, inbox) = result.unwrap(conn.new::[Client[u64]](n, bytes 0))
+    let mut jobs: List[Task[u64]] = []
+    for i in 0u64 .. n {
+        let job = if i == 0 {
+            task.spawn_unit(t, bytes 1048576, i, n, conn.client(tx), conn.client(ready), produce)
+        } else {
+            task.spawn_unit_on(
+                t,
+                c,
+                bytes 1048576,
+                i,
+                n,
+                conn.client(tx),
+                conn.client(ready),
+                produce,
+            )
+        }
+        list.push(mut jobs, take job)
+    }
+    drop(take ready)
+    drop(take tx)
+    let mut go: List[Client[u64]] = []
+    for i in 0u64 .. n {
+        list.push(mut go, result.unwrap(conn.receive(inbox)))
+    }
+    let mut q = trace.queue(512 * FRAME)
+    let mut out: Bytes = list.with_capacity(list.len(frames))
+    toggle(d, fifo, "enable\n")?
+    let start = if timing {
+        host.mono_ns(clock)
+    } else {
+        0u64
+    }
+    for wave in 0u64 .. EVENTS / WAVE {
+        for release in go {
+            result.unwrap(conn.send(release, wave))
+        }
+        for i in 0u64 .. WAVE {
+            let at = result.unwrap(conn.receive(rx)) * FRAME
+            if !trace.offer(mut q, list.slice(frames, at, at + FRAME)) {
+                return Error("export queue overflow")
+            }
+            if list.len(trace.pending(q)) == 512 * FRAME {
+                drain(mut q, mut out)
+            }
+        }
+        drain(mut q, mut out)
+    }
+    let mut offered = 0u64
+    while let Some(take job) = list.pop(mut jobs) {
+        offered += result.unwrap(task.join(take job))
+    }
+    let ns = if timing {
+        host.mono_ns(clock) - start
+    } else {
+        0u64
+    }
+    toggle(d, fifo, "disable\n")?
+    let drained = list.len(out) / FRAME
+    let queued = list.len(trace.pending(q)) / FRAME
+    if offered != EVENTS || offered != drained + queued + trace.dropped(q) {
+        return Error("span accounting mismatch")
+    }
+    Ok((ns, canonical(take out, n, frames)?))
+}

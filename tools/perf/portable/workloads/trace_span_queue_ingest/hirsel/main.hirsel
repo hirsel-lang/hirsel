@@ -1,0 +1,193 @@
+const EVENTS: u64 = 500000
+
+type Answer {
+    wire: Inline[u8, 25],
+    parent: String,
+    state: String,
+}
+
+fn parse(parent: String, state: String) -> Option[Answer] {
+    let Ok(ctx) = trace.parse_traceparent(parent) else {
+        return None
+    }
+    let text = match trace.parse_tracestate(state, Level1) {
+        Ok(s) => trace.format_tracestate(s),
+        Error(_) => "!",
+    }
+    Some(Answer(
+        wire: telemetry.w3c(ctx),
+        parent: trace.format_traceparent(ctx, Level1),
+        state: take text,
+    ))
+}
+
+fn headers(text: String, all: bool) -> List[(String, String)] {
+    let mut batch: List[(String, String)] = []
+    let mut at = 0u64
+    while let Some((line, end)) = std.string.next_line(text, at) {
+        at = end
+        let (tag, fields) = option.unwrap(std.string.split_once(line, "|"))
+        let (parent, state) = option.unwrap(std.string.split_once(fields, "|"))
+        if all || tag == "common" {
+            list.push(mut batch, (string.from(parent), string.from(state)))
+        }
+    }
+    take batch
+}
+
+fn serialize(answers: List[Option[Answer]]) -> Bytes {
+    let mut out: Bytes = []
+    for answer in answers {
+        if let Some(a) = answer {
+            list.append(mut out, bytebuf.view_inline(a.wire, 0, 25))
+            list.append(mut out, string.as_bytes(a.parent))
+            list.push(mut out, b' ')
+            list.append(mut out, string.as_bytes(a.state))
+        } else {
+            list.push(mut out, b'!')
+        }
+        list.push(mut out, b'\n')
+    }
+    take out
+}
+
+fn fields(b: Bytes, i: u64) -> List[trace.Attribute] {
+    let count: i64 = int.widen(list.word_le::[i32](b, i + 2))
+    let ratio: f64 = float.from_int(b[i + 6] / 2) + 0.5
+    let route = if b[i + 7] < 128 {
+        "get"
+    } else {
+        "set"
+    }
+    [
+        trace.Attribute(key: "blob", value: Blob([b[i], b[i + 1]])),
+        trace.Attribute(key: "count", value: Int(count)),
+        trace.Attribute(key: "hit", value: Bool(b[i + 6] % 2 == 1)),
+        trace.Attribute(key: "ratio", value: Double(ratio)),
+        trace.Attribute(key: "route", value: Str(take route)),
+    ]
+}
+
+fn pair(mut out: Bytes, i: u64, take a: List[trace.Attribute], take b: List[trace.Attribute]) {
+    let t = i * 10
+    let ctx = result.unwrap(telemetry.context(0, i + 1, i * 2 + 1, 1))
+    let mut root = trace.root(ctx, t, "root", [])
+    result.unwrap(trace.event(mut root, trace.Event(unix_ns: t + 1, name: "step", fields: take a)))
+    let mut child = result.unwrap(trace.child(trace.context(root), i * 2 + 2, t + 2, "child", []))
+    result.unwrap(trace.event(mut child, trace.Event(unix_ns: t + 3, name: "step", fields: take b)))
+    trace.encode_line(mut out, t + 4, Info, Some(trace.context(child)), "ready", [])
+    result.unwrap(trace.export_span(mut out, take child, t + 5, Succeeded))
+    result.unwrap(trace.export_span(mut out, take root, t + 6, Succeeded))
+}
+
+fn run(
+    row: String,
+    t: Tasks,
+    c: Cores,
+    d: Dir,
+    clock: Clock,
+    timing: bool,
+    fifo: Option[(String, String)],
+) -> Result[(u64, Bytes), String] waits {
+    if row == "headers" || row == "vectors" {
+        if timing && row == "vectors" {
+            return Error("specification cases cannot be timed")
+        }
+        let mut text = string.new()
+        std.file.read_string_bounded(d, mut text, "headers", 16777216) ?=> |_| "header input"
+        let batch = headers(text, row == "vectors")
+        let mut answers: List[Option[Answer]] = list.with_capacity(list.len(batch))
+        toggle(d, fifo, "enable\n")?
+        let start = if timing {
+            host.mono_ns(clock)
+        } else {
+            0u64
+        }
+        for (parent, state) in batch {
+            list.push(mut answers, parse(parent, state))
+        }
+        let ns = if timing {
+            host.mono_ns(clock) - start
+        } else {
+            0u64
+        }
+        toggle(d, fifo, "disable\n")?
+        return Ok((ns, serialize(answers)))
+    }
+    let mut raw: Bytes = []
+    if row == "spans" {
+        std.file.read_bounded(d, mut raw, "spans", EVENTS * 8) ?=> |_| "span input"
+        if list.len(raw) != EVENTS * 8 {
+            return Error("short span batch")
+        }
+        let mut batch: List[List[trace.Attribute]] = list.with_capacity(EVENTS)
+        for i in 0u64 .. EVENTS {
+            list.push(mut batch, fields(raw, i * 8))
+        }
+        let mut out: Bytes = list.with_capacity(EVENTS * 560)
+        toggle(d, fifo, "enable\n")?
+        let start = if timing {
+            host.mono_ns(clock)
+        } else {
+            0u64
+        }
+        for i in 0u64 .. EVENTS / 2 {
+            let a = replace(mut batch[2 * i], [])
+            let b = replace(mut batch[2 * i + 1], [])
+            pair(mut out, i, take a, take b)
+        }
+        let ns = if timing {
+            host.mono_ns(clock) - start
+        } else {
+            0u64
+        }
+        toggle(d, fifo, "disable\n")?
+        return Ok((ns, take out))
+    }
+    let n = match row {
+        "queue-1" => 1u64,
+        "queue-4" => 4u64,
+        "queue-8" => 8u64,
+        _ => return Error("unknown row"),
+    }
+    std.file.read_bounded(d, mut raw, "frames", EVENTS * FRAME) ?=> |_| "frame input"
+    if list.len(raw) != EVENTS * FRAME {
+        return Error("short frame input")
+    }
+    queue(t, c, d, clock, timing, fifo, n, raw)
+}
+
+pub fn main(
+    argv: Args,
+    t: Tasks,
+    c: Cores,
+    d: Dir,
+    clock: Clock,
+    out: Stdout,
+) -> Result[(), String] waits {
+    let Some(row) = args.get(argv, 0) else {
+        return Error("missing row")
+    }
+    let timing = args.get(argv, 1) == Some("time")
+    let mut fifo: Option[(String, String)] = None
+    if args.get(argv, 2) == Some("--perf-fifo") {
+        let Some(ctl) = args.get(argv, 3) else {
+            return Error("missing perf control")
+        }
+        let Some(ack) = args.get(argv, 4) else {
+            return Error("missing perf acknowledgement")
+        }
+        fifo = Some((clone(ctl), clone(ack)))
+    }
+    let (ns, answer) = run(row, t, c, d, clock, timing, fifo)?
+    if timing {
+        let digest = std.sha256.hex(answer)
+        stdout.write(out, "{\"row\":\"\(row)\",\"kernel_ns\":\(ns),\"sha256\":\"\(digest)\"}\n")
+            ?=> |_| "sample output"
+    } else if args.get(argv, 1) == Some("check") {
+        stdout.write_bytes(out, answer) ?=> |_| "answer output"
+    } else {
+        stdout.write_line(out, std.sha256.hex(answer)) ?=> |_| "digest output"
+    }
+    Ok(())
+}

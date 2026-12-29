@@ -155,6 +155,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | [`range-alloc`](workloads/range-alloc/README.md) | Aligned buffer, staging and texture ranges retired after three frames, against Rust BTreeMap |
 | [`alloc-stress`](workloads/alloc-stress/README.md) | Allocating, handing over and freeing small blocks on one and four cores, against C and Rust with glibc's allocator |
 | [`openmetrics_registry_scrape`](workloads/openmetrics_registry_scrape/README.md) | Two million observations on 1, 4 and 8 workers plus OpenMetrics and Prometheus encoding against client_rust and parsing against client_python |
+| [`trace_span_queue_ingest`](workloads/trace_span_queue_ingest/README.md) | W3C context parsing and formatting, span and log JSONL, and bounded export with 1, 4 and 8 producers against OpenTelemetry Rust SDK 0.33.1 |
 | [`xz_lzma2_decode`](workloads/xz_lzma2_decode/README.md) | XZ decoding with LZMA2 and CRC64 on 32 MiB of generated source, metadata, binary and mixed data against liblzma 5.8.5 |
 | [`archive-compress`](workloads/archive-compress/README.md) | Writing and reading a ustar archive of 10,000 files, and zstd and gzip both ways, against C, libzstd and zlib |
 | [`llama2`](workloads/llama2/README.md) | Text generation with a small Llama 2 decoder in FP32 and Q8, with the same logits as llama2.c |
