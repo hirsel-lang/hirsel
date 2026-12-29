@@ -17,33 +17,292 @@ fn walk_cases(cases: List[Case], name: String) -> bool {
     false
 }
 
+fn walk_key_put(mut l: Lets, key: String, x: String) -> String {
+    if let Some(ks) = codec_primitive_shape(key) {
+        return codec_put(mut l, ks, x)
+    }
+    "std.codec.emit_with(\(x), \(codec_let(mut l, key)), d_out)?"
+}
+
+fn walk_field_suspends(targets: Map[String, u64], s: Shape) -> bool {
+    match s {
+        Seq(item: t)
+            | Table(value: t, ..)
+            | With(ty: t)
+            | Maybe(item: t) => map.contains(targets, t),
+        Outcome(ok: a, err: b) => map.contains(targets, a) || map.contains(targets, b),
+        check.Scalar(..) | check.Octets | check.Array(..) | check.Items(..) => false,
+    }
+}
+
+// The PC this field can resume its own parent at, or None when it either never suspends
+// or only tail-calls another target as the final field.
+fn walk_field_resume_pc(targets: Map[String, u64], s: Shape, k: u64, len: u64) -> Option[u64] {
+    match s {
+        Seq(item: t) | Table(value: t, ..) if map.contains(targets, t) => Some(2 * k + 1),
+        With(ty: t) | Maybe(item: t) if map.contains(targets, t) => if k + 1 == len {
+            None
+        } else {
+            Some(2 * k + 2)
+        },
+        Outcome(
+            ok: a,
+            err: b,
+        ) if map.contains(targets, a) || map.contains(targets, b) => if k + 1 == len {
+            None
+        } else {
+            Some(2 * k + 2)
+        },
+        check.Scalar(..)
+            | check.Octets
+            | check.Seq(..)
+            | check.Maybe(..)
+            | check.Table(..)
+            | check.Outcome(..)
+            | check.Array(..)
+            | check.Items(..)
+            | check.With(..) => None,
+    }
+}
+
+fn walk_case_suspends(targets: Map[String, u64], parts: List[Part]) -> bool {
+    for p in parts {
+        if walk_field_suspends(targets, p.shape) {
+            return true
+        }
+    }
+    false
+}
+
+fn walk_part_expr(parts: List[Part], k: u64, sum: bool) -> String {
+    if sum {
+        "d_p\(k)"
+    } else if string.is_empty(parts[k].label) {
+        "d_node"
+    } else {
+        "d_node.\(parts[k].label)"
+    }
+}
+
 // Keep the first continuation in locals. Further ones store the previous
 // node kind last, so the top kind always determines the width to pop.
 fn walk_save(parent: u64, field: u64, next: String) -> String {
     "if d_top == 0 {\nd_first\(parent) = Some(view d_node)\nd_field = \(field)\nd_item = \(next)\n} else {\nstd.codec.walk_push(mut d_stack, d_node, \(field), \(next), d_top)\n}\nd_top = \(parent)\n"
 }
 
-fn walk_visit(child: u64, value: String, save: String) -> String {
-    "\(save)d_at\(child) = Some(view \(value))\nd_kind = \(child)\nd_pc = 0\ncontinue\n"
+fn walk_visit(child: u64, value: String, save: String, single: bool) -> String {
+    let kind = if single {
+        ir.empty_text()
+    } else {
+        "d_kind = \(child)\n"
+    }
+    "\(save)d_at\(child) = Some(view \(value))\n\(kind)d_pc = 0\ncontinue 'd_walk\n"
 }
 
-fn walk_arm(mut l: Lets, targets: Map[String, u64], t: String, tag: u64, save: String) -> String {
+fn walk_arm(
+    mut l: Lets,
+    targets: Map[String, u64],
+    t: String,
+    tag: u64,
+    save: String,
+    single: bool,
+) -> String {
     let code = if let Some(child) = map.get(targets, t) {
-        walk_visit(child, "d_value", save)
+        walk_visit(child, "d_value", save, single)
     } else {
         "std.codec.emit_with(d_value, \(codec_let(mut l, t)), d_out)?\n"
     }
     "std.codec_sink.write_u32(\(tag), d_out)\n\(code)"
 }
 
+fn walk_inline_sum_body(
+    mut l: Lets,
+    targets: Map[String, u64],
+    target: Target,
+    elem: String,
+    child: u64,
+    save: String,
+    single: bool,
+    mut budget: u64,
+) -> Option[String] {
+    if !target.sum {
+        return None
+    }
+    let mut leaves = 0u64
+    let mut cost = 0u64
+    for v in target.cases {
+        if v.removed {
+            continue
+        }
+        if !walk_case_suspends(targets, v.parts) && codec_inline_leaf_parts(v.parts) {
+            leaves += 1
+            cost += 1 + list.len(v.parts)
+        }
+    }
+    if leaves == 0 || cost > CODEC_INLINE_SITE_BUDGET || cost > budget {
+        return None
+    }
+    budget -= cost
+    let mut out = "match \(elem) {\n"
+    for tag in 0u64 .. list.len(target.cases) {
+        let v = view target.cases[tag]
+        if v.removed || walk_case_suspends(targets, v.parts) || !codec_inline_leaf_parts(v.parts) {
+            continue
+        }
+        let mut binds: List[String] = ir.empty_list()
+        for j in 0u64 .. list.len(v.parts) {
+            let label = view v.parts[j].label
+            ir.push(
+                mut binds,
+                if string.is_empty(label) {
+                    "d_lp\(j)"
+                } else {
+                    "\(label): d_lp\(j)"
+                },
+            )
+        }
+        let pat = if list.is_empty(binds) {
+            ir.dup(v.name)
+        } else {
+            frame_fields("\(v.name)(", binds)
+        }
+        ir.put_text(mut out, "\(pat) => {\nstd.codec_sink.write_u32(\(tag), d_out)\n")
+        for j in 0u64 .. list.len(v.parts) {
+            ir.put_text(mut out, "\(codec_put(mut l, v.parts[j].shape, "d_lp\(j)"))\n")
+        }
+        ir.put_text(mut out, "},\n")
+    }
+    let mut fallback_pats = ir.empty_text()
+    for tag in 0u64 .. list.len(target.cases) {
+        let v = view target.cases[tag]
+        if v.removed
+            || (!walk_case_suspends(targets, v.parts) && codec_inline_leaf_parts(v.parts)) {
+            continue
+        }
+        let mut ignores: List[String] = ir.empty_list()
+        for j in 0u64 .. list.len(v.parts) {
+            let label = view v.parts[j].label
+            ir.push(
+                mut ignores,
+                if string.is_empty(label) {
+                    "_"
+                } else {
+                    "\(label): _"
+                },
+            )
+        }
+        let pat = if list.is_empty(ignores) {
+            ir.dup(v.name)
+        } else {
+            frame_fields("\(v.name)(", ignores)
+        }
+        if !string.is_empty(fallback_pats) {
+            ir.put_text(mut fallback_pats, " | ")
+        }
+        ir.put_text(mut fallback_pats, pat)
+    }
+    if !string.is_empty(fallback_pats) {
+        ir.put_text(mut out, "\(fallback_pats) => {\n\(walk_visit(child, elem, save, single))},\n")
+    }
+    ir.put_text(mut out, "}\n")
+    Some(take out)
+}
+
+fn walk_inline_record_body(
+    mut l: Lets,
+    targets: Map[String, u64],
+    target: Target,
+    elem: String,
+    child: u64,
+    save: String,
+    single: bool,
+    mut budget: u64,
+) -> Option[String] {
+    if target.sum || list.len(target.cases) != 1 {
+        return None
+    }
+    let rc = view target.cases[0]
+    if list.is_empty(rc.parts) {
+        return None
+    }
+    let mut cond = ir.empty_text()
+    let mut rec_fields = 0u64
+    for p in rc.parts {
+        if string.is_empty(p.label) {
+            return None
+        }
+        let check = match p.shape {
+            Seq(item: t) if map.contains(targets, t) => "list.is_empty(d_leaf.\(p.label))",
+            Maybe(item: t) if map.contains(targets, t) => "option.is_none(d_leaf.\(p.label))",
+            Table(value: t, ..) if map.contains(targets, t) => "map.is_empty(d_leaf.\(p.label))",
+            With(ty: t) if map.contains(targets, t) => return None,
+            Outcome(ok: a, err: b) if map.contains(targets, a) || map.contains(targets, b) => {
+                return None
+            },
+            check.Scalar(..)
+                | check.Octets
+                | check.Seq(..)
+                | check.Maybe(..)
+                | check.Table(..)
+                | check.Outcome(..)
+                | check.Array(..)
+                | check.Items(..)
+                | check.With(..) => continue,
+        }
+        rec_fields += 1
+        if !string.is_empty(cond) {
+            ir.put_text(mut cond, " && ")
+        }
+        ir.put_text(mut cond, check)
+    }
+    let cost = list.len(rc.parts) + rec_fields
+    if rec_fields == 0 || cost > CODEC_INLINE_SITE_BUDGET || cost > budget {
+        return None
+    }
+    budget -= cost
+    let mut out = "let d_leaf = view \(elem)\nif \(cond) {\n"
+    for p in rc.parts {
+        if walk_field_suspends(targets, p.shape) {
+            ir.put_text(mut out, "std.codec_sink.write_u32(0, d_out)\n")
+        } else {
+            ir.put_text(mut out, "\(codec_put(mut l, p.shape, "d_leaf.\(p.label)"))\n")
+        }
+    }
+    ir.put_text(mut out, "} else {\n\(walk_visit(child, elem, save, single))}\n")
+    Some(take out)
+}
+
+fn walk_inline_elem(
+    mut l: Lets,
+    loops: List[Target],
+    targets: Map[String, u64],
+    elem: String,
+    child: u64,
+    save: String,
+    single: bool,
+    mut budget: u64,
+) -> Option[String] {
+    let target = view loops[child - 1]
+    if target.sum {
+        walk_inline_sum_body(mut l, targets, target, elem, child, save, single, mut budget)
+    } else {
+        walk_inline_record_body(mut l, targets, target, elem, child, save, single, mut budget)
+    }
+}
+
 fn walk_field(
     mut l: Lets,
+    loops: List[Target],
     targets: Map[String, u64],
     parent: u64,
     field: u64,
     last: bool,
     s: Shape,
     x: String,
+    first_fused: bool,
+    prefix: String,
+    single: bool,
+    mut budget: u64,
 ) -> String {
     let tail = if last {
         ir.empty_text()
@@ -57,25 +316,73 @@ fn walk_field(
             if last {
                 save = "if d_index + 1 < d_len {\n\(save)}\n"
             }
-            let visit = walk_visit(child, "\(x)[d_index]", save)
-            return "let d_len = list.len(\(x))\nif d_pc < \(field) { std.codec_sink.write_u32(std.codec_sink.checked_count(d_len)?, d_out) }\nlet d_index = if d_pc == \(field) { d_pos } else { 0u64 }\nif d_index < d_len {\n\(visit)}\n"
+            let inline = walk_inline_elem(
+                mut l,
+                loops,
+                targets, "\(x)[d_index]",
+                child,
+                save,
+                single,
+                mut budget,
+            )
+            let binding = if option.is_some(inline) {
+                "let mut d_index"
+            } else {
+                "let d_index"
+            }
+            let count = "std.codec_sink.write_u32(std.codec_sink.checked_count(d_len)?, d_out)\n"
+            let index = if first_fused {
+                "\(binding) = if d_pc == 0 {\n\(prefix)\(count)0u64\n} else {\nd_pos\n}\n"
+            } else {
+                "\(binding) = if d_pc == \(field) {\nd_pos\n} else {\n\(count)0u64\n}\n"
+            }
+            if let Some(loop_body) = inline {
+                return "let d_len = list.len(\(x))\n\(index)while d_index < d_len {\n\(loop_body)d_index += 1\n}\n"
+            }
+            let visit = walk_visit(child, "\(x)[d_index]", save, single)
+            return "let d_len = list.len(\(x))\n\(index)if d_index < d_len {\n\(visit)}\n"
         }
         Table(key: k, value: t) if map.contains(targets, t) => {
             let child = option.unwrap(map.get(targets, t))
-            let visit = walk_visit(child, "d_value", walk_save(parent, field, "d_after"))
-            let key = codec_let(mut l, k)
-            return "if d_pc < \(field) { std.codec_sink.write_u32(std.codec_sink.checked_count(map.len(\(x)))?, d_out) }\nlet d_index = if d_pc == \(field) { d_pos } else { 0u64 }\nif let Some((d_after, d_key, d_value)) = std.codec.walk_entry(\(x), d_index) {\nstd.codec.emit_with(d_key, \(key), d_out)?\n\(visit)}\n"
+            let save = walk_save(parent, field, "d_after")
+            let inline = walk_inline_elem(
+                mut l,
+                loops,
+                targets,
+                "d_value",
+                child,
+                save,
+                single,
+                mut budget,
+            )
+            let binding = if option.is_some(inline) {
+                "let mut d_index"
+            } else {
+                "let d_index"
+            }
+            let count = "std.codec_sink.write_u32(std.codec_sink.checked_count(map.len(\(x)))?, d_out)\n"
+            let index = if first_fused {
+                "\(binding) = if d_pc == 0 {\n\(prefix)\(count)0u64\n} else {\nd_pos\n}\n"
+            } else {
+                "\(binding) = if d_pc == \(field) {\nd_pos\n} else {\n\(count)0u64\n}\n"
+            }
+            let key_put = walk_key_put(mut l, k, "d_key")
+            if let Some(loop_body) = inline {
+                return "\(index)loop {\nlet Some((d_after, d_key, d_value)) = std.codec.walk_entry(\(x), d_index) else { break }\n\(key_put)\n\(loop_body)d_index = d_after\n}\n"
+            }
+            let visit = walk_visit(child, "d_value", save, single)
+            return "\(index)if let Some((d_after, d_key, d_value)) = std.codec.walk_entry(\(x), d_index) {\n\(key_put)\n\(visit)}\n"
         }
         With(ty: t) if map.contains(targets, t) => {
-            return walk_visit(option.unwrap(map.get(targets, t)), x, tail)
+            return walk_visit(option.unwrap(map.get(targets, t)), x, tail, single)
         }
         Maybe(item: t) if map.contains(targets, t) => {
-            let some = walk_arm(mut l, targets, t, 1, tail)
+            let some = walk_arm(mut l, targets, t, 1, tail, single)
             return "match \(x) { Some(d_value) => {\n\(some)}, None => { std.codec_sink.write_u32(0, d_out) } }\n"
         }
         Outcome(ok: a, err: b) if map.contains(targets, a) || map.contains(targets, b) => {
-            let ok = walk_arm(mut l, targets, a, 0, tail)
-            let err = walk_arm(mut l, targets, b, 1, tail)
+            let ok = walk_arm(mut l, targets, a, 0, tail, single)
+            let err = walk_arm(mut l, targets, b, 1, tail, single)
             return "match \(x) { Ok(d_value) => {\n\(ok)}, Error(d_value) => {\n\(err)} }\n"
         }
         check.Scalar(..)
@@ -92,32 +399,156 @@ fn walk_field(
 }
 
 // Odd positions resume an item after the count. Even positions start a field.
+// Specialize guards against the exact resume PCs reachable in this case: leaf and
+// tail-only cases run straight-line, prefix fields fuse into the first resume's
+// `d_pc == 0` branch, and contiguous non-suspending runs share one (or zero) check.
 fn walk_fields(
     mut l: Lets,
+    loops: List[Target],
     targets: Map[String, u64],
     parent: u64,
     parts: List[Part],
     sum: bool,
+    tag: Option[u64],
+    single: bool,
+    mut budget: u64,
 ) -> String {
-    let mut body = ir.empty_text()
-    for k in 0u64 .. list.len(parts) {
-        let x = if sum {
-            "d_p\(k)"
-        } else if string.is_empty(parts[k].label) {
-            "d_node"
-        } else {
-            "d_node.\(parts[k].label)"
+    let len = list.len(parts)
+    let mut first_r = len
+    let mut max_pc = 0u64
+    for k in 0u64 .. len {
+        if let Some(pc) = walk_field_resume_pc(targets, parts[k].shape, k, len) {
+            if first_r == len {
+                first_r = k
+            }
+            if pc > max_pc {
+                max_pc = pc
+            }
         }
+    }
+    let mut body = ir.empty_text()
+    if max_pc == 0 {
+        if let Some(t) = tag {
+            ir.put_text(mut body, "std.codec_sink.write_u32(\(t), d_out)\n")
+        }
+        for k in 0u64 .. len {
+            let x = walk_part_expr(parts, k, sum)
+            let code = walk_field(
+                mut l,
+                loops,
+                targets,
+                parent,
+                2 * k + 1,
+                k + 1 == len,
+                parts[k].shape,
+                x,
+                false,
+                ir.empty_text(),
+                single,
+                mut budget,
+            )
+            ir.put_text(mut body, code)
+        }
+        return take body
+    }
+    let mut prefix = ir.empty_text()
+    if let Some(t) = tag {
+        ir.put_text(mut prefix, "std.codec_sink.write_u32(\(t), d_out)\n")
+    }
+    for k in 0u64 .. first_r {
+        let x = walk_part_expr(parts, k, sum)
+        ir.put_text(mut prefix, "\(codec_put(mut l, parts[k].shape, x))\n")
+    }
+    let first_pc = 2 * first_r + 1
+    let first_x = walk_part_expr(parts, first_r, sum)
+    let first_last = first_r + 1 == len
+    let first_shape = parts[first_r].shape
+    let first_seq_or_table = match first_shape {
+        Seq(item: t) | Table(value: t, ..) => map.contains(targets, t),
+        check.Scalar(..)
+            | check.Octets
+            | check.Maybe(..)
+            | check.Outcome(..)
+            | check.Array(..)
+            | check.Items(..)
+            | check.With(..) => false,
+    }
+    if first_seq_or_table {
         let code = walk_field(
             mut l,
+            loops,
             targets,
             parent,
-            2 * k + 1,
-            k + 1 == list.len(parts),
-            parts[k].shape,
-            x,
+            first_pc,
+            first_last,
+            first_shape,
+            first_x,
+            true,
+            prefix,
+            single,
+            mut budget,
         )
-        ir.put_text(mut body, "if d_pc <= \(2 * k + 1) {\n\(code)}\n")
+        if max_pc > first_pc {
+            ir.put_text(mut body, "if d_pc <= \(first_pc) {\n\(code)}\n")
+        } else {
+            ir.put_text(mut body, code)
+        }
+    } else {
+        let code = walk_field(
+            mut l,
+            loops,
+            targets,
+            parent,
+            first_pc,
+            first_last,
+            first_shape,
+            first_x,
+            false,
+            ir.empty_text(),
+            single,
+            mut budget,
+        )
+        ir.put_text(mut body, "if d_pc == 0 {\n\(prefix)\(code)}\n")
+    }
+    let mut k = first_r + 1
+    while k < len {
+        if walk_field_suspends(targets, parts[k].shape) {
+            let field_pc = 2 * k + 1
+            let x = walk_part_expr(parts, k, sum)
+            let code = walk_field(
+                mut l,
+                loops,
+                targets,
+                parent,
+                field_pc,
+                k + 1 == len,
+                parts[k].shape,
+                x,
+                false,
+                ir.empty_text(),
+                single,
+                mut budget,
+            )
+            if max_pc > field_pc {
+                ir.put_text(mut body, "if d_pc <= \(field_pc) {\n\(code)}\n")
+            } else {
+                ir.put_text(mut body, code)
+            }
+            k += 1
+        } else {
+            let start_pc = 2 * k + 1
+            let mut run = ir.empty_text()
+            while k < len && !walk_field_suspends(targets, parts[k].shape) {
+                let x = walk_part_expr(parts, k, sum)
+                ir.put_text(mut run, "\(codec_put(mut l, parts[k].shape, x))\n")
+                k += 1
+            }
+            if max_pc > start_pc {
+                ir.put_text(mut body, "if d_pc <= \(start_pc) {\n\(run)}\n")
+            } else {
+                ir.put_text(mut body, run)
+            }
+        }
     }
     body
 }
@@ -133,13 +564,18 @@ fn frame_encode(
     for t in others {
         ir.push(mut loops, ir.dup(t))
     }
+    let single = list.len(loops) == 1
+    let mut budget = CODEC_INLINE_TOTAL_BUDGET
     let mut targets: Map[String, u64] = map.new()
     for i in 0u64 .. list.len(loops) {
         ir.map_insert(mut targets, ir.dup(loops[i].ty), i + 1)
     }
-    let mut init =
+    let mut init = if single {
+        "let mut d_stack: List[u64] = []\nlet mut d_top = 0u64\nlet mut d_field = 0u64\nlet mut d_item = 0u64\nlet mut d_pc = 0u64\nlet mut d_pos = 0u64\n"
+    } else {
         "let mut d_stack: List[u64] = []\nlet mut d_top = 0u64\nlet mut d_field = 0u64\nlet mut d_item = 0u64\nlet mut d_kind = 1u64\nlet mut d_pc = 0u64\nlet mut d_pos = 0u64\n"
-    let mut body = "loop {\n"
+    }
+    let mut body = "'d_walk: loop {\n"
     let mut resume = "if d_top == 0 { return Ok(()) }\n"
     for i in 0u64 .. list.len(loops) {
         let id = i + 1
@@ -153,11 +589,27 @@ fn frame_encode(
         ir.put_text(
             mut init, "let mut d_at\(id): Option[View[\(ty)]] = \(first)\nlet mut d_first\(id): Option[View[\(ty)]] = \(first)\n",
         )
+        if !single {
+            ir.put_text(mut body, "if d_kind == \(id) {\n")
+        }
         ir.put_text(
-            mut body, "if d_kind == \(id) {\nlet Some(d_node) = d_at\(id) else { fail(\"missing codec node\") }\n",
+            mut body, "let Some(d_node) = d_at\(id) else { fail(\"missing codec node\") }\n",
         )
         if !loops[i].sum {
-            ir.put_text(mut body, walk_fields(mut l, targets, id, cases[0].parts, false))
+            ir.put_text(
+                mut body,
+                walk_fields(
+                    mut l,
+                    loops,
+                    targets,
+                    id,
+                    cases[0].parts,
+                    false,
+                    None,
+                    single,
+                    mut budget,
+                ),
+            )
         } else {
             ir.put_text(mut body, "match d_node {\n")
             for tag in 0u64 .. list.len(cases) {
@@ -182,18 +634,36 @@ fn frame_encode(
                 } else {
                     frame_fields("\(v.name)(", binds)
                 }
+                ir.put_text(mut body, "\(pat) => {\n")
                 ir.put_text(
-                    mut body, "\(pat) => {\nif d_pc == 0 { std.codec_sink.write_u32(\(tag), d_out) }\n",
+                    mut body,
+                    walk_fields(
+                        mut l,
+                        loops,
+                        targets,
+                        id,
+                        v.parts,
+                        true,
+                        Some(tag),
+                        single,
+                        mut budget,
+                    ),
                 )
-                ir.put_text(mut body, walk_fields(mut l, targets, id, v.parts, true))
                 ir.put_text(mut body, "},\n")
             }
             ir.put_text(mut body, "}\n")
         }
-        ir.put_text(mut body, "}\n")
-        ir.put_text(
-            mut resume, "if d_top == \(id) {\nif list.is_empty(d_stack) {\nd_at\(id) = d_first\(id)\nd_pc = d_field\nd_pos = d_item\nd_top = 0\n} else {\nlet (d_v, d_f, d_i, d_t) = std.codec.walk_pop::[\(ty), \(name)](mut d_stack, d_x)\nd_at\(id) = Some(view d_v)\nd_pc = d_f\nd_pos = d_i\nd_top = d_t\n}\nd_kind = \(id)\ncontinue\n}\n",
-        )
+        if !single {
+            ir.put_text(mut body, "}\n")
+        }
+        let restore = "if list.is_empty(d_stack) {\nd_at\(id) = d_first\(id)\nd_pc = d_field\nd_pos = d_item\nd_top = 0\n} else {\nlet (d_v, d_f, d_i, d_t) = std.codec.walk_pop::[\(ty), \(name)](mut d_stack, d_x)\nd_at\(id) = Some(view d_v)\nd_pc = d_f\nd_pos = d_i\nd_top = d_t\n}\n"
+        if single {
+            ir.put_text(mut resume, "\(restore)continue 'd_walk\n")
+        } else {
+            ir.put_text(
+                mut resume, "if d_top == \(id) {\n\(restore)d_kind = \(id)\ncontinue 'd_walk\n}\n",
+            )
+        }
     }
     ir.cat4(init, body, resume, "}\n")
 }

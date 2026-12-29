@@ -130,30 +130,38 @@ fn frame_tuple(xs: List[String]) -> String {
     }
 }
 
-fn frame_saved(k: u64) -> List[String] {
+fn frame_saved_named(prefix: String, k: u64) -> List[String] {
     let mut xs: List[String] = ir.empty_list()
     for j in 0u64 .. k {
-        ir.push(mut xs, ir.numbered("take d_p", j, ""))
+        ir.push(mut xs, ir.numbered(prefix, j, ""))
     }
     xs
 }
 
+fn frame_saved(k: u64) -> List[String] {
+    frame_saved_named("take d_p", k)
+}
+
 // A container's only case has no name: its one part is the whole value.
-fn frame_value(c: Case, sum: bool) -> String {
+fn frame_value_named(c: Case, sum: bool, prefix: String) -> String {
     if string.is_empty(c.name) {
-        return "take d_p0"
+        return ir.cat2(prefix, "0")
     }
     if sum && list.is_empty(c.parts) {
         return ir.dup(c.name)
     }
-    let mut fields = frame_saved(list.len(c.parts))
+    let mut fields = frame_saved_named(prefix, list.len(c.parts))
     for j in 0u64 .. list.len(fields) {
         let label = view c.parts[j].label
         if !string.is_empty(label) {
-            fields[j] = ir.cat3(label, ": take d_p", ir.int_text(j))
+            fields[j] = ir.cat4(label, ": ", prefix, ir.int_text(j))
         }
     }
     frame_fields(ir.cat2(c.name, "("), fields)
+}
+
+fn frame_value(c: Case, sum: bool) -> String {
+    frame_value_named(c, sum, "take d_p")
 }
 
 // One state of the loop: a record, a container or one case of a sum, whose finished value
@@ -175,30 +183,337 @@ type FrameEdge {
     error_arm: bool,
 }
 
-fn frame_push(r: u64, e: FrameEdge, values: List[String]) -> String {
+fn frame_push_frame(r: u64, values: List[String]) -> String {
     let mut s = ir.empty_text()
     if !list.is_empty(values) {
         ir.put_text5(mut s, "list.push(mut d_r", ir.int_text(r), ", ", frame_tuple(values), ")\n")
     }
-    ir.cat6(
-        s,
-        "list.push(mut d_ts, ",
-        ir.int_text(r),
-        "u64)\nd_pc = ",
-        ir.int_text(e.child),
-        "\ncontinue\n",
-    )
+    ir.cat4(s, "list.push(mut d_ts, ", ir.int_text(r), "u64)\n")
+}
+
+fn frame_push(r: u64, e: FrameEdge, values: List[String]) -> String {
+    ir.cat4(frame_push_frame(r, values), "d_pc = ", ir.int_text(e.child), "\ncontinue 'd_walk\n")
 }
 
 fn frame_key(mut l: Lets, key: String, table: String) -> String {
-    let c = codec_let(mut l, key)
+    let read = if let Some(ks) = codec_primitive_shape(key) {
+        take_part(mut l, ks)
+    } else {
+        ir.cat3("std.codec.take_with(d_b, mut d_at, ", codec_let(mut l, key), ")?")
+    }
     ir.cat5(
-        "let d_pos = d_at\nlet d_key = std.codec.take_with(d_b, mut d_at, ",
-        c,
-        ")?\nif map.contains(",
+        "let d_pos = d_at\nlet d_key = ",
+        read,
+        "\nif map.contains(",
         table,
         ", d_key) { return Error(std.codec.duplicate_at(d_pos)) }\n",
     )
+}
+
+fn frame_key_least(mut l: Lets, key: String) -> String {
+    if let Some(ks) = codec_primitive_shape(key) {
+        let w = match ks {
+            Scalar(width: n, ..) => n,
+            Octets => 4u64,
+            check.Seq(..)
+                | check.Maybe(..)
+                | check.Table(..)
+                | check.Outcome(..)
+                | check.Array(..)
+                | check.Items(..)
+                | check.With(..) => 0u64,
+        }
+        return ir.int_text(w)
+    }
+    ir.cat3("std.codec.least(", codec_let(mut l, key), ")")
+}
+
+fn frame_parts_never_empty(parts: List[Part]) -> bool {
+    for p in parts {
+        match p.shape {
+            With(..) | Items(..) | Outcome(..) => return false,
+            check.Scalar(..)
+                | check.Octets
+                | check.Seq(..)
+                | check.Maybe(..)
+                | check.Table(..)
+                | check.Array(..) => {},
+        }
+    }
+    true
+}
+
+fn frame_target_never_empty(
+    slots: List[FrameSlot],
+    root_sum: bool,
+    root_count: u64,
+    child: u64,
+) -> bool {
+    let is_sum = if child == 0 {
+        root_sum
+    } else {
+        slots[child - 1].tags > 0
+    }
+    if is_sum {
+        let start = if child == 0 {
+            0u64
+        } else {
+            child
+        }
+        let tag_count = if child == 0 {
+            root_count
+        } else {
+            slots[child - 1].tags
+        }
+        for tag in 0u64 .. tag_count {
+            let c = view slots[start + tag].case
+            if !c.removed && frame_parts_never_empty(c.parts) {
+                return true
+            }
+        }
+        return false
+    }
+    let v = if child == 0 {
+        0u64
+    } else {
+        child - 1
+    }
+    !slots[v].case.removed && frame_parts_never_empty(slots[v].case.parts)
+}
+
+fn frame_slot_has_edge(edges: List[FrameEdge], v: u64) -> bool {
+    for e in edges {
+        if e.parent == v {
+            return true
+        }
+    }
+    false
+}
+
+fn frame_edge_for(edges: List[FrameEdge], v: u64, field: u64) -> Option[u64] {
+    for i in 0u64 .. list.len(edges) {
+        if edges[i].parent == v && edges[i].field == field {
+            return Some(i)
+        }
+    }
+    None
+}
+
+// Inline leaf-element decode loop for Seq/Table elements whose target is a sum
+// with at least one leaf variant, or a named record with only Seq/Maybe recursive fields.
+fn frame_inline_elem_loop(
+    mut l: Lets,
+    slots: List[FrameSlot],
+    edges: List[FrameEdge],
+    root_sum: bool,
+    root_count: u64,
+    r: u64,
+    e: FrameEdge,
+    table_key: Option[String],
+    first_empty_check: Option[String],
+    mut budget: u64,
+) -> Option[String] {
+    let is_sum = if e.child == 0 {
+        root_sum
+    } else {
+        slots[e.child - 1].tags > 0
+    }
+    let mut parent_vals = frame_saved(e.field)
+    ir.push(mut parent_vals, "take d_x")
+    ir.push(mut parent_vals, "d_rem")
+    if option.is_some(table_key) {
+        ir.push(mut parent_vals, "take d_key")
+    }
+    let mut head = ir.empty_text()
+    if let Some(key) = table_key {
+        ir.put_text(mut head, frame_key(mut l, key, "d_x"))
+    }
+    if let Some(check) = first_empty_check {
+        ir.put_text(mut head, check)
+    }
+    if is_sum {
+        let start = if e.child == 0 {
+            0u64
+        } else {
+            e.child
+        }
+        let tag_count = if e.child == 0 {
+            root_count
+        } else {
+            slots[e.child - 1].tags
+        }
+        if tag_count == 0 {
+            return None
+        }
+        let mut leaves = 0u64
+        let mut fallbacks = 0u64
+        let mut cost = 0u64
+        for tag in 0u64 .. tag_count {
+            let v = start + tag
+            let c = view slots[v].case
+            if c.removed {
+                continue
+            }
+            if !frame_slot_has_edge(edges, v) && codec_inline_leaf_parts(c.parts) {
+                leaves += 1
+                cost += 1 + list.len(c.parts)
+            } else {
+                fallbacks += 1
+            }
+        }
+        if leaves == 0 || cost > CODEC_INLINE_SITE_BUDGET || cost > budget {
+            return None
+        }
+        budget -= cost
+        let mut body = "while d_rem > 0 {\n\(head)let d_elem_start = d_at\nlet d_etag = std.codec.take_tag(d_b, mut d_at, \(tag_count))?\nmatch d_etag {\n"
+        for tag in 0u64 .. tag_count {
+            let v = start + tag
+            let c = view slots[v].case
+            if c.removed || frame_slot_has_edge(edges, v) || !codec_inline_leaf_parts(c.parts) {
+                continue
+            }
+            ir.put_text(mut body, "\(tag)u32 => {\n")
+            if let Some(test) = empty_parts(mut l, c.parts) {
+                ir.put_text3(
+                    mut body,
+                    "if ",
+                    test,
+                    " { return Error(std.codec.invalid_at(d_elem_start)) }\n",
+                )
+            }
+            for j in 0u64 .. list.len(c.parts) {
+                ir.put_text5(
+                    mut body,
+                    "let d_lp",
+                    ir.int_text(j),
+                    " = ",
+                    take_part(mut l, c.parts[j].shape),
+                    "\n",
+                )
+            }
+            let val = frame_value_named(c, true, "take d_lp")
+            if option.is_some(table_key) {
+                ir.put_text3(mut body, "map.insert(mut d_x, take d_key, ", val, ")\n")
+            } else {
+                ir.put_text3(mut body, "list.push(mut d_x, ", val, ")\n")
+            }
+            ir.put_text(mut body, "},\n")
+        }
+        if fallbacks > 0 {
+            ir.put_text(
+                mut body, "_ => {\nd_at = d_elem_start\n\(frame_push(r, e, parent_vals))},\n",
+            )
+        } else {
+            ir.put_text(mut body, "_ => { return Error(std.codec.invalid_at(d_elem_start)) },\n")
+        }
+        ir.put_text(mut body, "}\nd_rem -= 1\n}\n")
+        return Some(take body)
+    }
+    let v_child = if e.child == 0 {
+        0u64
+    } else {
+        e.child - 1
+    }
+    let c_slot = view slots[v_child]
+    let c_case = view c_slot.case
+    if c_slot.sum
+        || c_slot.tags > 0
+        || c_case.removed
+        || string.is_empty(c_case.name)
+        || list.is_empty(c_case.parts) {
+        return None
+    }
+    let mut rec_edges = 0u64
+    for j in 0u64 .. list.len(c_case.parts) {
+        if let Some(_) = frame_edge_for(edges, v_child, j) {
+            match c_case.parts[j].shape {
+                Seq(..) | Maybe(..) => {
+                    rec_edges += 1
+                }
+                check.Scalar(..)
+                    | check.Octets
+                    | check.Table(..)
+                    | check.Outcome(..)
+                    | check.Array(..)
+                    | check.Items(..)
+                    | check.With(..) => return None,
+            }
+        }
+    }
+    let cost = list.len(c_case.parts) + rec_edges
+    if rec_edges == 0 || cost > CODEC_INLINE_SITE_BUDGET || cost > budget {
+        return None
+    }
+    budget -= cost
+    let mut body = "while d_rem > 0 {\n\(head)"
+    for j in 0u64 .. list.len(c_case.parts) {
+        let p = view c_case.parts[j]
+        if let Some(c_r) = frame_edge_for(edges, v_child, j) {
+            let c_edge = edges[c_r]
+            match p.shape {
+                Seq(item: t) => {
+                    let c_item = codec_let(mut l, t)
+                    let mut child_vals = frame_saved_named("take d_lp", j)
+                    ir.push(mut child_vals, ir.numbered("take d_cx", j, ""))
+                    ir.push(mut child_vals, ir.numbered("d_cn", j, ""))
+                    let c_check = if frame_target_never_empty(
+                        slots,
+                        root_sum,
+                        root_count,
+                        c_edge.child,
+                    ) {
+                        ir.empty_text()
+                    } else {
+                        "if std.codec.is_empty(\(c_item)) { return Error(std.codec.invalid_at(d_at)) }\n"
+                    }
+                    ir.put_text(
+                        mut body, "let d_cn\(j) = std.codec.take_count(d_b, mut d_at, std.codec.least(\(c_item)))?\nif d_cn\(j) > 0 {\n\(c_check)let d_cx\(j): \(p.text) = std.codec.room(d_cn\(j))\n\(frame_push_frame(r, parent_vals))\(frame_push(c_r, c_edge, child_vals))}\nlet d_lp\(j): \(p.text) = list.new()\n",
+                    )
+                },
+                Maybe(item: t) => {
+                    let c_item = codec_let(mut l, t)
+                    let child_vals = frame_saved_named("take d_lp", j)
+                    let c_check = if frame_target_never_empty(
+                        slots,
+                        root_sum,
+                        root_count,
+                        c_edge.child,
+                    ) {
+                        ir.empty_text()
+                    } else {
+                        "if std.codec.is_empty(\(c_item)) { return Error(std.codec.invalid_at(d_mpos\(j))) }\n"
+                    }
+                    ir.put_text(
+                        mut body, "let d_mpos\(j) = d_at\nif std.codec.take_tag(d_b, mut d_at, 2)? != 0 {\n\(c_check)\(frame_push_frame(r, parent_vals))\(frame_push(c_r, c_edge, child_vals))}\nlet d_lp\(j): \(p.text) = None\n",
+                    )
+                },
+                check.Scalar(..)
+                    | check.Octets
+                    | check.Table(..)
+                    | check.Outcome(..)
+                    | check.Array(..)
+                    | check.Items(..)
+                    | check.With(..) => return None,
+            }
+        } else {
+            ir.put_text5(
+                mut body,
+                "let d_lp",
+                ir.int_text(j),
+                " = ",
+                take_part(mut l, p.shape),
+                "\n",
+            )
+        }
+    }
+    let val = frame_value_named(c_case, false, "take d_lp")
+    if option.is_some(table_key) {
+        ir.put_text3(mut body, "map.insert(mut d_x, take d_key, ", val, ")\n")
+    } else {
+        ir.put_text3(mut body, "list.push(mut d_x, ", val, ")\n")
+    }
+    ir.put_text(mut body, "d_rem -= 1\n}\n")
+    Some(take body)
 }
 
 // Each recursive Result arm has its own continuation. Keep the tag's
@@ -248,12 +563,33 @@ fn frame_result(
     (take body, both)
 }
 
-fn frame_begin(mut l: Lets, p: Part, r: u64, e: FrameEdge) -> String {
+fn frame_begin(
+    mut l: Lets,
+    slots: List[FrameSlot],
+    edges: List[FrameEdge],
+    root_sum: bool,
+    root_count: u64,
+    p: Part,
+    r: u64,
+    e: FrameEdge,
+    mut budget: u64,
+) -> String {
     let k = e.field
     let mut values = frame_saved(k)
     match p.shape {
         With(..) => frame_push(r, e, values),
         Maybe(item: t) => {
+            if frame_target_never_empty(slots, root_sum, root_count, e.child) {
+                return ir.cat2(
+                    ir.cat4(
+                        "if std.codec.take_tag(d_b, mut d_at, 2)? != 0 {\n",
+                        frame_push(r, e, values),
+                        "}\nlet d_p",
+                        ir.int_text(k),
+                    ),
+                    ir.cat3(": ", p.text, " = None\n"),
+                )
+            }
             let item = codec_let(mut l, t)
             ir.cat2(
                 ir.cat6(
@@ -270,17 +606,53 @@ fn frame_begin(mut l: Lets, p: Part, r: u64, e: FrameEdge) -> String {
         Seq(item: t) | Table(value: t, ..) => {
             let item = codec_let(mut l, t)
             let mut least = ir.cat3("std.codec.least(", item, ")")
-            let check = ir.cat3(
-                "if std.codec.is_empty(",
-                item,
-                ") { return Error(std.codec.invalid_at(d_at)) }\n",
-            )
+            let never_empty = frame_target_never_empty(slots, root_sum, root_count, e.child)
+            let check = if never_empty {
+                ir.empty_text()
+            } else {
+                ir.cat3(
+                    "if std.codec.is_empty(",
+                    item,
+                    ") { return Error(std.codec.invalid_at(d_at)) }\n",
+                )
+            }
+            let table_key = if let Table(key: key, ..) = p.shape {
+                ir.put_text2(mut least, " + ", frame_key_least(mut l, key))
+                Some(ir.dup(key))
+            } else {
+                None
+            }
+            let first_check = if option.is_some(table_key) && !never_empty {
+                Some("if d_rem == d_n {\n\(check)}\n")
+            } else {
+                None
+            }
+            if let Some(
+                loop_body,
+            ) = frame_inline_elem_loop(
+                mut l,
+                slots,
+                edges,
+                root_sum,
+                root_count,
+                r,
+                e,
+                table_key,
+                first_check,
+                mut budget,
+            ) {
+                let (init, empty) = if option.is_some(table_key) {
+                    ("let mut d_x: \(p.text) = map.new()\nmap.reserve(mut d_x, d_n)\n", "map.new()")
+                } else {
+                    ("\(check)let mut d_x: \(p.text) = std.codec.room(d_n)\n", "list.new()")
+                }
+                return "let d_n = std.codec.take_count(d_b, mut d_at, \(least))?\nlet d_p\(k): \(p.text) = if d_n > 0 {\n\(init)let mut d_rem = d_n\n\(loop_body)take d_x\n} else {\n\(empty)\n}\n"
+            }
             let mut init = ir.cat4(check, "let d_x: ", p.text, " = std.codec.room(d_n)\n")
             let mut empty = "list.new()"
             ir.push(mut values, "take d_x")
             ir.push(mut values, "d_n")
             if let Table(key: key, ..) = p.shape {
-                ir.put_text3(mut least, " + std.codec.least(", codec_let(mut l, key), ")")
                 init = ir.cat5(
                     "let mut d_x: ",
                     p.text,
@@ -311,7 +683,18 @@ fn frame_begin(mut l: Lets, p: Part, r: u64, e: FrameEdge) -> String {
     }
 }
 
-fn frame_resume(mut l: Lets, c: Case, r: u64, e: FrameEdge, mut stacks: String) -> String {
+fn frame_resume(
+    mut l: Lets,
+    slots: List[FrameSlot],
+    edges: List[FrameEdge],
+    root_sum: bool,
+    root_count: u64,
+    c: Case,
+    r: u64,
+    e: FrameEdge,
+    mut stacks: String,
+    mut budget: u64,
+) -> String {
     let k = e.field
     let p = view c.parts[k]
     let mut types: List[String] = ir.empty_list()
@@ -351,25 +734,48 @@ fn frame_resume(mut l: Lets, c: Case, r: u64, e: FrameEdge, mut stacks: String) 
             ir.push(mut values, "d_left - 1")
             let mut add = "list.push(mut d_x, take d_child)"
             let mut next = ""
+            let mut table_key: Option[String] = None
             if let Table(key: key, ..) = p.shape {
                 ir.push(mut types, ir.dup(key))
                 ir.push(mut names, "d_old")
                 ir.push(mut values, "take d_key")
                 add = "map.insert(mut d_x, take d_old, take d_child)"
-                next = frame_key(mut l, key, "d_x")
+                table_key = Some(ir.dup(key))
             }
-            ir.put_text2(
-                mut body,
-                ir.cat6(
-                    "let mut d_x = take d_prev\n",
-                    add,
-                    "\nif d_left > 1 {\n",
-                    next,
-                    frame_push(r, e, values),
-                    "}\nlet d_p",
-                ),
-                ir.cat2(ir.int_text(k), " = take d_x\n"),
-            )
+            if let Some(
+                loop_body,
+            ) = frame_inline_elem_loop(
+                mut l,
+                slots,
+                edges,
+                root_sum,
+                root_count,
+                r,
+                e,
+                table_key,
+                None,
+                mut budget,
+            ) {
+                ir.put_text(
+                    mut body, "let mut d_x = take d_prev\n\(add)\nlet mut d_rem = d_left - 1\n\(loop_body)let d_p\(k) = take d_x\n",
+                )
+            } else {
+                if let Some(key) = table_key {
+                    next = frame_key(mut l, key, "d_x")
+                }
+                ir.put_text2(
+                    mut body,
+                    ir.cat6(
+                        "let mut d_x = take d_prev\n",
+                        add,
+                        "\nif d_left > 1 {\n",
+                        next,
+                        frame_push(r, e, values),
+                        "}\nlet d_p",
+                    ),
+                    ir.cat2(ir.int_text(k), " = take d_x\n"),
+                )
+            }
         },
     }
     if list.is_empty(names) {
@@ -407,10 +813,14 @@ fn frame_resume(mut l: Lets, c: Case, r: u64, e: FrameEdge, mut stacks: String) 
 
 fn frame_segment(
     mut l: Lets,
+    slots: List[FrameSlot],
+    root_sum: bool,
+    root_count: u64,
     slot: FrameSlot,
     v: u64,
     from: u64,
     edges: List[FrameEdge],
+    mut budget: u64,
 ) -> String {
     let c = view slot.case
     let mut s = ir.empty_text()
@@ -430,7 +840,10 @@ fn frame_segment(
                 }
                 continue
             }
-            ir.put_text(mut s, frame_begin(mut l, p, r, edges[r]))
+            ir.put_text(
+                mut s,
+                frame_begin(mut l, slots, edges, root_sum, root_count, p, r, edges[r], mut budget),
+            )
             if let With(..) = p.shape {
                 return take s
             }
@@ -461,11 +874,16 @@ fn frame_decode(
         "] = None\n",
     )
     let mut tagged = sum
-    let mut enter = if sum {
-        "if d_pc == 0 { d_pc = 1 + int.widen(std.codec.take_tag(d_b, mut d_at, \(count))?) }"
-    } else {
-        "if d_pc == 0 { d_pc = 1 }"
-    }
+    let mut enter_arms: List[(u64, String)] = [
+        (
+            0u64,
+            if sum {
+                "d_pc = 1 + int.widen(std.codec.take_tag(d_b, mut d_at, \(count))?)"
+            } else {
+                "d_pc = 1"
+            },
+        ),
+    ]
     for t in others {
         let pc = list.len(slots) + 1
         map.insert(mut targets, ir.dup(t.ty), pc)
@@ -476,8 +894,9 @@ fn frame_decode(
                 mut slots,
                 FrameSlot(case: frame_case("", ir.empty_list()), home: pc, sum: true, tags),
             )
-            ir.put_text(
-                mut enter, " else if d_pc == \(pc) { d_pc = \(pc + 1) + int.widen(std.codec.take_tag(d_b, mut d_at, \(tags))?) }",
+            ir.push(
+                mut enter_arms,
+                (pc, "d_pc = \(pc + 1) + int.widen(std.codec.take_tag(d_b, mut d_at, \(tags))?)"),
             )
         }
         for c in t.cases {
@@ -520,17 +939,28 @@ fn frame_decode(
             }
         }
     }
-    let mut body = "loop {\n"
+    let mut budget = CODEC_INLINE_TOTAL_BUDGET
+    let mut body = "'d_walk: loop {\n"
     if tagged {
         ir.put_text(mut body, "let d_start = d_at\n")
     }
-    ir.put_text2(mut body, enter, "\n")
+    if list.len(enter_arms) == 1 {
+        let (pc, action) = enter_arms[0]
+        ir.put_text(mut body, "if d_pc == \(pc) { \(action) }\n")
+    } else {
+        ir.put_text(mut body, "match d_pc {\n")
+        for (pc, action) in enter_arms {
+            ir.put_text(mut body, "\(pc)u64 => { \(action) },\n")
+        }
+        ir.put_text(mut body, "_ => {},\n}\n")
+    }
+    ir.put_text(mut body, "match d_pc {\n")
     for v in 0u64 .. list.len(slots) {
         let slot = view slots[v]
         if slot.tags > 0 {
             continue
         }
-        ir.put_text(mut body, ir.numbered("if d_pc == ", v + 1, " {\n"))
+        ir.put_text(mut body, ir.numbered("", v + 1, "u64 => {\n"))
         if slot.case.removed {
             ir.put_text(mut body, "return Error(std.codec.invalid_at(d_start))\n")
         } else {
@@ -544,22 +974,31 @@ fn frame_decode(
                     )
                 }
             }
-            ir.put_text(mut body, frame_segment(mut l, slot, v, 0, edges))
+            ir.put_text(
+                mut body,
+                frame_segment(mut l, slots, sum, count, slot, v, 0, edges, mut budget),
+            )
         }
-        ir.put_text(mut body, "} else ")
+        ir.put_text(mut body, "},\n")
     }
     for r in 0u64 .. list.len(edges) {
         let e = edges[r]
         let slot = view slots[e.parent]
-        ir.put_text(mut body, ir.numbered("if d_pc == ", list.len(slots) + 1 + r, " {\n"))
-        ir.put_text(mut body, frame_resume(mut l, slot.case, r, e, mut stacks))
-        ir.put_text(mut body, frame_segment(mut l, slot, e.parent, e.field + 1, edges))
-        ir.put_text(mut body, "} else ")
+        ir.put_text(mut body, ir.numbered("", list.len(slots) + 1 + r, "u64 => {\n"))
+        ir.put_text(
+            mut body,
+            frame_resume(mut l, slots, edges, sum, count, slot.case, r, e, mut stacks, mut budget),
+        )
+        ir.put_text(
+            mut body,
+            frame_segment(mut l, slots, sum, count, slot, e.parent, e.field + 1, edges, mut budget),
+        )
+        ir.put_text(mut body, "},\n")
     }
     ir.put_text(
         mut body,
         ir.numbered(
-            "{ return Error(std.codec.invalid_at(d_at)) }\nlet Some(d_r) = list.pop(mut d_ts) else { return Ok(option.unwrap(take d_ready0)) }\nd_pc = ",
+            "_ => { return Error(std.codec.invalid_at(d_at)) },\n}\nlet Some(d_r) = list.pop(mut d_ts) else { return Ok(option.unwrap(take d_ready0)) }\nd_pc = ",
             list.len(slots) + 1,
             " + d_r\n}\n",
         ),
