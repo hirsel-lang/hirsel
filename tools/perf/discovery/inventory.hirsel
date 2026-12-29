@@ -1,0 +1,427 @@
+type Snapshot: codec + key {
+    source: String,
+    revision: String,
+    total: u64
+}
+
+type UpstreamIndex: codec {
+    snapshot: Snapshot,
+    inventory_sha256: String,
+    mapped_blobs: Map[String, String]
+}
+
+type CoverageCache: codec {
+    upstream_index: Option[UpstreamIndex],
+    inventory: List[Family]
+}
+
+type Kit: codec {
+    digest: String
+}
+
+fn read_optional(root: Dir, path: String) -> Result[Option[String], String] waits {
+    let mut raw = string.new()
+    let result = std.file.read_string(root, mut raw, path)
+    if let Error(Io(NotFound)) = result {
+        return Ok(None)
+    }
+    result ?=> |_| "cannot read \(path)"
+    Ok(Some(take raw))
+}
+
+fn input_names(root: Dir, path: String, suffix: String) -> Result[List[String], String] waits {
+    let d = match std.dir.narrow(root, path) {
+        Ok(dir) => dir,
+        Error(NotFound) => return Ok([]),
+        Error(
+            Denied | Exists | Closed | Other(..) | NoSpace,
+        ) => return Error("cannot open \(path)"),
+    }
+    let mut entries: List[std.dir.Entry] = []
+    std.dir.list(d, mut entries, None) ?=> |_| "cannot list \(path)"
+    let mut names: List[String] = []
+    for e in entries {
+        if string.ends_with(e.name, suffix) {
+            list.push(
+                mut names,
+                string
+                    .from(string.slice(
+                    e.name,
+                    0,
+                    string.byte_len(e.name) - string.byte_len(suffix),
+                )),
+            )
+        }
+    }
+    list.sort_ordered(mut names)
+    Ok(take names)
+}
+
+fn family_files(root: Dir, mut notes: List[Notice]) -> List[Family] waits {
+    let mut families: List[Family] = []
+    let names = match input_names(root, "families", ".json") {
+        Ok(xs) => clone(xs),
+        Error(why) => {
+            note(mut notes, "families", "inventory", why)
+            return []
+        },
+    }
+    let fmt: std.json.Format[Family] = result.unwrap(std.json.interop(RejectUnknown))
+    let mut keys: Map[FamilyKey, bool] = map.new()
+    for name in names {
+        let path = "families/\(name).json"
+        let Ok(Some(raw)) = read_optional(root, path) else {
+            note(mut notes, path, "inventory", "cannot read family")
+            continue
+        }
+        let Ok(f) = std.json.from_string_in_scope(fmt, raw) else {
+            note(mut notes, path, "inventory", "invalid concept mapping")
+            continue
+        }
+        if !model.wire.is_commit(f.key.pinned_rev)
+            || !model.measurement.digest(Some(clone(f.key.blob_sha256)))
+            || !model.wire.is_commit(f.git_blob)
+            || string.trim(f.key.upstream_repo) == ""
+            || string.trim(f.key.family_id) == ""
+            || string.trim(f.path) == ""
+            || string.trim(f.mechanism) == ""
+            || string.trim(f.concept) == ""
+            || string.trim(f.law) == ""
+            || string.trim(f.workload) == "" {
+            note(mut notes, path, "inventory", "missing pin, concept, law or workload")
+            continue
+        }
+        if map.contains(keys, f.key) {
+            note(mut notes, path, "inventory", "ambiguous duplicate family pin")
+            std.list.retain(
+                mut families,
+                scoped fn(old: Family) -> bool {
+                    old.key != f.key
+                },
+            )
+            continue
+        }
+        map.insert(mut keys, clone(f.key), true)
+        list.push(mut families, take f)
+    }
+    take families
+}
+
+fn upstream_index(
+    root: Dir,
+    families: List[Family],
+    previous: Option[CoverageCache],
+    mut activity: Activity,
+) -> Result[Option[UpstreamIndex], String] waits {
+    let summary = read_optional(root, "summary.json")?
+    let inventory = read_optional(root, "inventory.tsv")?
+    if summary == None && inventory == None {
+        if let Some(p) = previous {
+            if let Some(_) = p.upstream_index {
+                return Error("upstream snapshot disappeared")
+            }
+        }
+        return Ok(None)
+    }
+    let (Some(text), Some(raw)) = (summary, inventory) else {
+        return Error("incomplete upstream snapshot")
+    }
+    let fmt: std.json.Format[Snapshot] = result.unwrap(std.json.interop(IgnoreUnknown))
+    let snap = std.json.from_string_in_scope(fmt, text) ?=> |_| "invalid upstream summary"
+    if !model.wire.is_commit(snap.revision) || string.trim(snap.source) == "" {
+        return Error("unversioned upstream inventory")
+    }
+    let digest = std.sha256.hex(string.as_bytes(raw))
+    let mut mapped: Map[String, String] = map.new()
+    for f in families {
+        map.insert(mut mapped, clone(f.path), "")
+    }
+    if let Some(old) = previous {
+        if let Some(idx) = old.upstream_index {
+            if idx.inventory_sha256 == digest
+                && idx.snapshot == snap
+                && map.len(idx.mapped_blobs) == map.len(mapped) {
+                let mut same = true
+                for (path, _) in mapped {
+                    same = same && map.contains(idx.mapped_blobs, path)
+                }
+                if same {
+                    return Ok(Some(clone(idx)))
+                }
+            }
+        }
+    }
+    activity.inventory_refreshes += 1
+    let mut at = 0u64
+    let mut count = 0u64
+    while let Some((line, end)) = string.next_line(raw, at) {
+        at = end
+        if count == 0 {
+            if line != "path\tblob\ttree\tdirectory_hint\tcoverage" {
+                return Error("invalid upstream inventory header")
+            }
+        } else {
+            let Some((path, tail)) = string.split_once(line, "\t") else {
+                return Error("missing upstream path")
+            }
+            let Some((oid, _)) = string.split_once(tail, "\t") else {
+                return Error("missing upstream Git object")
+            }
+            if let Some(old) = map.get(mapped, path) {
+                if old != "" || !model.wire.is_commit(oid) {
+                    return Error("ambiguous upstream Git object")
+                }
+                map.insert(mut mapped, string.from(path), string.from(oid))
+            }
+        }
+        count += 1
+    }
+    if count == 0 || count - 1 != snap.total {
+        return Error("incomplete upstream inventory")
+    }
+    Ok(Some(UpstreamIndex(snapshot: snap, inventory_sha256: digest, mapped_blobs: take mapped)))
+}
+
+fn current_family(c: CoverageLedger, key: FamilyKey, mechanism: String) -> bool {
+    for f in c.inventory {
+        if f.key == key && f.mechanism == mechanism {
+            if let Some(idx) = c.upstream_index {
+                return idx.snapshot.source == key.upstream_repo
+                    && idx.snapshot.revision == key.pinned_rev
+                    && match map.get(idx.mapped_blobs, f.path) {
+                        Some(oid) => oid == f.git_blob,
+                        None => false,
+                    }
+            }
+            return true
+        }
+    }
+    false
+}
+
+fn current_inputs(root: Dir) -> Result[Option[(String, String, String)], String] waits {
+    let kit = read_optional(root, "compiler-kit/record.json")?
+    let rev = read_optional(root, "compiler-kit/revision")?
+    let flags = read_optional(root, "compiler-flags.json")?
+    let (Some(record), Some(revision), Some(raw)) = (kit, rev, flags) else {
+        return Ok(None)
+    }
+    let fmt: std.json.Format[Kit] = result.unwrap(std.json.interop(IgnoreUnknown))
+    let current = std.json.from_string_in_scope(fmt, record) ?=> |_| "invalid kit record"
+    let argv: std.json.Format[List[List[String]]] = result.unwrap(std.json.interop(RejectUnknown))
+    let parsed = std.json.from_string_in_scope(argv, raw) ?=> |_| "invalid compiler flags"
+    if !model.measurement.digest(Some(clone(current.digest)))
+        || !model.wire.is_commit(string.trim(revision))
+        || list.is_empty(parsed) {
+        return Error("invalid kit or flags")
+    }
+    Ok(Some((string.from(string.trim(revision)), clone(current.digest), flags_digest(parsed))))
+}
+
+fn normalized_case(root: Dir, family: String, slug: String) -> Result[CoverageRow, String] waits {
+    let relative = "\(family)/\(slug)"
+    let reduced = "cases/\(relative).hdata"
+    let generated = "generated/\(relative).hdata"
+    let original = read_optional(root, generated)?
+    let saved = read_optional(root, reduced)?
+    let mut path = clone(generated)
+    let mut witness_path: Option[String] = None
+    let mut digest = string.new()
+    let candidate = match (original, saved) {
+        (Some(a), Some(b)) => {
+            let input = witness.decode(a, family, slug)?
+            let output = witness.decode(b, family, slug)?
+            if !witness.same_oracle(input, output) {
+                return Error(
+                    "reduction changed generation, mechanism, provenance, outcome or effects",
+                )
+            }
+            let pair = "\(std.sha256.hex(string.as_bytes(a)))\(std.sha256.hex(string.as_bytes(b)))"
+            digest = std.sha256.hex(string.as_bytes(pair))
+            witness_path = Some(clone(reduced))
+            take output
+        },
+        (Some(a), None) => {
+            digest = std.sha256.hex(string.as_bytes(a))
+            witness.decode(a, family, slug)?
+        },
+        (None, Some(b)) => {
+            path = clone(reduced)
+            witness_path = Some(clone(reduced))
+            digest = std.sha256.hex(string.as_bytes(b))
+            witness.decode(b, family, slug)?
+        },
+        (None, None) => return Error("case disappeared"),
+    }
+    let upstream = match candidate.upstream_ref {
+        Some(
+            (repo, rev, blob),
+        ) => Some(FamilyKey(
+            upstream_repo: clone(repo),
+            pinned_rev: clone(rev),
+            blob_sha256: clone(blob),
+            family_id: clone(family),
+        )),
+        None => None,
+    }
+    Ok(CoverageRow(
+        case_id: clone(candidate.case_id),
+        family: clone(family),
+        role: clone(candidate.role),
+        mechanism: clone(candidate.mechanism),
+        semantics: clone(candidate.semantics),
+        geometry_sha256: match candidate.peer_c {
+            Some(peer) => Some(std.sha256.hex(string.as_bytes("\(candidate.source)\x00\(peer)"))),
+            None => None,
+        },
+        case_path: take path,
+        reduced_witness_path: take witness_path,
+        seed: candidate.seed,
+        generator_version: candidate.generator_version,
+        expected: clone(candidate.expected),
+        effect_digest: candidate.effect_digest,
+        baseline: candidate.baseline,
+        case_digest: take digest,
+        upstream: take upstream,
+        fingerprint: None,
+        receipt_path: "coverage-receipts/\(relative).json",
+        status: Unknown,
+        reason: "missing or stale family pin, kit or flags",
+        hirsel_delta: None,
+        peer: None,
+        sites: [],
+    ))
+}
+
+fn apply_receipt(
+    root: Dir,
+    mut row: CoverageRow,
+    mut activity: Activity,
+) -> Result[(), String] waits {
+    let Some(raw) = read_optional(root, row.receipt_path)? else {
+        row.reason = "unmeasured"
+        return Ok(())
+    }
+    let fmt: std.json.Format[CoverageReceipt] = result.unwrap(std.json.interop(RejectUnknown))
+    let e = std.json.from_string_in_scope(fmt, raw) ?=> |_| "invalid coverage receipt"
+    if row.fingerprint != Some(clone(e.fingerprint))
+        || row.case_id != e.case_id
+        || row.role != e.role
+        || row.mechanism != e.mechanism
+        || e.schema_version != 1 {
+        row.reason = "stale or mismatched receipt"
+        return Ok(())
+    }
+    if let Some(_) = e.observed {
+        activity.cases_run += 1
+    }
+    let ablation = match e.peer {
+        Some(link) => {
+            activity.ablations_attempted += 1
+            Some(read_ablation(root, row, link)?)
+        },
+        None => None,
+    }
+    let (state, reason) = classify(row, e, ablation)
+    row.status = state
+    row.reason = reason
+    if row.status != Unknown && row.role == "target" {
+        if row.status == Demonstrated || row.status == Partial {
+            row.hirsel_delta = clone(e.hirsel_delta)
+        }
+        row.sites = clone(e.sites)
+    }
+    if let Some(peer) = ablation {
+        if peer.delta == None
+            || row.status == MissingProfitable
+            || row.status == MissingWithoutDemonstratedBenefit {
+            row.peer = Some(clone(peer))
+        }
+    }
+    Ok(())
+}
+
+fn discover_coverage(root: Dir, mut r: Report, previous: Option[CoverageCache]) waits {
+    let mut c = empty_coverage()
+    c.inventory = family_files(root, mut r.quarantine)
+    let mut valid = true
+    match upstream_index(root, c.inventory, previous, mut c.activity) {
+        Ok(idx) => {
+            c.upstream_index = take idx
+        },
+        Error(why) => {
+            valid = false
+            note(mut r.quarantine, "inventory.tsv", "inventory", why)
+            if let Some(p) = previous {
+                c.upstream_index = clone(p.upstream_index)
+            }
+        },
+    }
+    if !list.is_empty(c.inventory) && c.activity.inventory_refreshes == 0 {
+        if let Some(p) = previous {
+            if p.inventory != c.inventory {
+                c.activity.inventory_refreshes = 1
+            }
+        } else {
+            c.activity.inventory_refreshes = 1
+        }
+    }
+    let inputs = match current_inputs(root) {
+        Ok(current) => take current,
+        Error(why) => {
+            note(mut r.quarantine, "compiler-flags.json", "coverage", why)
+            None
+        },
+    }
+    for family in ["instcombine_cvp", "gvn_sroa", "loop_vector", "fuzzer_diff"] {
+        let mut names: Map[String, bool] = map.new()
+        for dir in ["cases", "generated"] {
+            let path = "\(dir)/\(family)"
+            match input_names(root, path, ".hdata") {
+                Ok(files) => for slug in files {
+                    map.insert(mut names, clone(slug), true)
+                },
+                Error(why) => note(mut r.quarantine, path, "witness", why),
+            }
+        }
+        let mut slugs: List[String] = []
+        for (slug, _) in names {
+            list.push(mut slugs, clone(slug))
+        }
+        list.sort_ordered(mut slugs)
+        for slug in slugs {
+            let mut item = match normalized_case(root, family, slug) {
+                Ok(v) => take v,
+                Error(why) => {
+                    note(mut r.quarantine, "\(family)/\(slug).hdata", "witness", why)
+                    continue
+                },
+            }
+            if let Some(_) = item.reduced_witness_path {
+                c.activity.witnesses_reduced += 1
+            }
+            if let (
+                Some(key),
+                Some((revision, kit, flags)),
+            ) = (clone(item.upstream), clone(inputs)) {
+                if valid && current_family(c, key, item.mechanism) {
+                    item
+                        .fingerprint = Some(Fingerprint(
+                        upstream: clone(key),
+                        kit_revision: clone(revision),
+                        kit_sha_or_digest: clone(kit),
+                        case_digest: clone(item.case_digest),
+                        compiler_flags_digest: clone(flags),
+                    ))
+                    if let Error(why) = apply_receipt(root, mut item, mut c.activity) {
+                        note(mut r.quarantine, item.receipt_path, "coverage", why)
+                        item.reason = clone(why)
+                    }
+                }
+            }
+            list.push(mut c.ledger, take item)
+        }
+    }
+    rank_coverage(mut c)
+    r.coverage = take c
+}

@@ -1,0 +1,301 @@
+type Coverage: codec + key =
+    Demonstrated
+    | Partial
+    | MissingProfitable
+    | MissingWithoutDemonstratedBenefit
+    | Inapplicable(reason: String)
+    | Unknown
+
+type FamilyKey: codec + key {
+    upstream_repo: String,
+    pinned_rev: String,
+    blob_sha256: String,
+    family_id: String
+}
+
+type Family: codec + key {
+    key: FamilyKey,
+    path: String,
+    git_blob: String,
+    mechanism: String,
+    concept: String,
+    law: String,
+    workload: String
+}
+
+type Fingerprint: codec + key {
+    upstream: FamilyKey,
+    kit_revision: String,
+    kit_sha_or_digest: String,
+    case_digest: String,
+    compiler_flags_digest: String
+}
+
+type Delta: codec + key {
+    cycles: Option[i64],
+    runtime_ns: i64,
+    compile_ns: i64,
+    code_bytes: i64
+}
+
+type Observation: codec + key = Active | Subset | Absent | Excluded(String) | Unobserved
+
+type Site: codec + key {
+    consumer: String,
+    function: String,
+    line: u64,
+    owner: String,
+    live: bool,
+    measured_savings: Option[Delta]
+}
+
+type CoverageReceipt: codec {
+    schema_version: u32,
+    case_id: String,
+    mechanism: String,
+    role: String,
+    fingerprint: Fingerprint,
+    observation: Observation,
+    observed: Option[witness.DoOutcome],
+    effect_digest: Option[u64],
+    noisy: bool,
+    confounded: bool,
+    hirsel_delta: Option[Delta],
+    peer: Option[PeerLink],
+    sites: List[Site]
+}
+
+type CoverageRow: codec {
+    case_id: String,
+    family: String,
+    role: String,
+    mechanism: String,
+    semantics: String,
+    geometry_sha256: Option[String],
+    case_path: String,
+    reduced_witness_path: Option[String],
+    seed: u64,
+    generator_version: u32,
+    expected: witness.DoOutcome,
+    effect_digest: Option[u64],
+    baseline: Option[(u64, u64, u64)],
+    case_digest: String,
+    upstream: Option[FamilyKey],
+    fingerprint: Option[Fingerprint],
+    receipt_path: String,
+    status: Coverage,
+    reason: String,
+    hirsel_delta: Option[Delta],
+    peer: Option[Ablation],
+    sites: List[Site]
+}
+
+type Activity: codec {
+    inventory_refreshes: u64,
+    cases_run: u64,
+    ablations_attempted: u64,
+    witnesses_reduced: u64
+}
+
+type Mechanism: codec {
+    mechanism: String,
+    case_ids: List[String],
+    consumers: List[String],
+    regression: bool,
+    actual_savings: Delta,
+    best_peer_runtime_ns: i64
+}
+
+type CoverageLedger: codec {
+    schema_version: u32,
+    upstream_index: Option[UpstreamIndex],
+    inventory: List[Family],
+    ledger: List[CoverageRow],
+    demonstrated: u64,
+    missing_profitable: u64,
+    actual_savings: Delta,
+    activity: Activity,
+    mechanism_queue: List[Mechanism]
+}
+
+fn zero_delta() -> Delta {
+    Delta(cycles: None, runtime_ns: 0, compile_ns: 0, code_bytes: 0)
+}
+
+fn empty_coverage() -> CoverageLedger {
+    CoverageLedger(
+        schema_version: 1,
+        upstream_index: None,
+        inventory: [],
+        ledger: [],
+        demonstrated: 0,
+        missing_profitable: 0,
+        actual_savings: zero_delta(),
+        activity: Activity(
+            inventory_refreshes: 0,
+            cases_run: 0,
+            ablations_attempted: 0,
+            witnesses_reduced: 0,
+        ),
+        mechanism_queue: [],
+    )
+}
+
+fn saving(d: Delta) -> bool {
+    d.runtime_ns > 0 || option.unwrap_or(d.cycles, 0) > 0 || d.compile_ns > 0 || d.code_bytes > 0
+}
+
+fn regression(d: Delta) -> bool {
+    d.runtime_ns < 0 || option.unwrap_or(d.cycles, 0) < 0 || d.compile_ns < 0 || d.code_bytes < 0
+}
+
+fn classify(
+    row: CoverageRow,
+    e: CoverageReceipt,
+    ablation: Option[Ablation],
+) -> (Coverage, String) {
+    if e.schema_version != 1
+        || e.case_id != row.case_id
+        || e.mechanism != row.mechanism
+        || e.role != row.role
+        || row.fingerprint != Some(clone(e.fingerprint)) {
+        return (Unknown, "stale or mismatched receipt")
+    }
+    if e.noisy || e.confounded {
+        return (Unknown, "noisy or confounded measurement")
+    }
+    if let Excluded(reason) = e.observation {
+        if string.trim(reason) == "" {
+            return (Unknown, "missing semantic exclusion reason")
+        }
+        return (Inapplicable(reason: clone(reason)), clone(reason))
+    }
+    if let Some(peer) = ablation {
+        if peer.delta == None {
+            return (Unknown, clone(peer.reason))
+        }
+    }
+    if row.role != "target" {
+        return (Unknown, "nonmatching control")
+    }
+    if e.observed != Some(clone(row.expected)) || e.effect_digest != row.effect_digest {
+        return (Unknown, "missing or mismatched outcome or effects")
+    }
+    match e.observation {
+        Active | Subset => {
+            let Some(delta) = e.hirsel_delta else {
+                return (Unknown, "missing Hirsel measurement")
+            }
+            if e.observation == Subset || !saving(delta) || regression(delta) {
+                return (Partial, "subset or limited measured benefit")
+            }
+            (Demonstrated, "active with measured Hirsel savings")
+        },
+        Absent => {
+            let Some(peer) = ablation else {
+                return (Unknown, "missing peer ablation")
+            }
+            if row.semantics != "matched_external" {
+                return (Unknown, "unmatched or inconclusive peer ablation")
+            }
+            if let Some(d) = peer.delta && d.runtime_ns > 0 {
+                return (MissingProfitable, "absent with profitable peer ablation")
+            }
+            (MissingWithoutDemonstratedBenefit, "absent without a demonstrated peer runtime win")
+        },
+        Unobserved | Excluded(..) => (Unknown, "no mechanism observation"),
+    }
+}
+
+fn add_savings(mut total: Delta, d: Delta) {
+    if let Some(n) = d.cycles {
+        total.cycles = Some(int.saturating_add(option.unwrap_or(total.cycles, 0), n))
+    }
+    total.runtime_ns = int.saturating_add(total.runtime_ns, d.runtime_ns)
+    total.compile_ns = int.saturating_add(total.compile_ns, d.compile_ns)
+    total.code_bytes = int.saturating_add(total.code_bytes, d.code_bytes)
+}
+
+fn mechanism_order(a: Mechanism, b: Mechanism) -> Order {
+    if a.regression != b.regression {
+        return order.compare(b.regression, a.regression)
+    }
+    if a.actual_savings.runtime_ns != b.actual_savings.runtime_ns {
+        if a.regression {
+            return order.compare(a.actual_savings.runtime_ns, b.actual_savings.runtime_ns)
+        }
+        return order.compare(b.actual_savings.runtime_ns, a.actual_savings.runtime_ns)
+    }
+    if a.best_peer_runtime_ns != b.best_peer_runtime_ns {
+        return order.compare(b.best_peer_runtime_ns, a.best_peer_runtime_ns)
+    }
+    if list.len(a.consumers) != list.len(b.consumers) {
+        return order.compare(list.len(b.consumers), list.len(a.consumers))
+    }
+    order.compare(a.mechanism, b.mechanism)
+}
+
+fn rank_coverage(mut c: CoverageLedger) {
+    let mut demonstrated: Map[String, bool] = map.new()
+    let mut missing: Map[String, bool] = map.new()
+    let mut queue: Map[String, Mechanism] = map.new()
+    let mut counted: Map[(String, String, String, u64), bool] = map.new()
+    for row in c.ledger {
+        let tag = view row.mechanism
+        match row.status {
+            Demonstrated => map.insert(mut demonstrated, clone(tag), true),
+            MissingProfitable => map.insert(mut missing, clone(tag), true),
+            Partial | MissingWithoutDemonstratedBenefit => (),
+            Unknown | Inapplicable(..) => continue,
+        }
+        let mut group = option.unwrap_or(
+            map.remove(mut queue, tag),
+            Mechanism(
+                mechanism: clone(tag),
+                case_ids: [],
+                consumers: [],
+                regression: false,
+                actual_savings: zero_delta(),
+                best_peer_runtime_ns: 0,
+            ),
+        )
+        list.push(mut group.case_ids, clone(row.case_id))
+        if let Some(d) = row.hirsel_delta {
+            group.regression = group.regression || regression(d)
+        }
+        if let Some(p) = row.peer {
+            if let Some(d) = p.delta {
+                group.best_peer_runtime_ns = order.max(group.best_peer_runtime_ns, d.runtime_ns)
+            }
+        }
+        for site in row.sites {
+            if !site.live
+                || string.trim(site.consumer) == ""
+                || string.trim(site.function) == ""
+                || site.line == 0
+                || string.trim(site.owner) == "" {
+                continue
+            }
+            if !list.contains(group.consumers, site.consumer) {
+                list.push(mut group.consumers, clone(site.consumer))
+            }
+            let key = (clone(tag), clone(site.consumer), clone(site.function), site.line)
+            if let Some(d) = site.measured_savings {
+                if (row.status == Demonstrated || row.status == Partial)
+                    && !map.contains(counted, key) {
+                    map.insert(mut counted, take key, true)
+                    group.regression = group.regression || regression(d)
+                    add_savings(mut group.actual_savings, d)
+                    add_savings(mut c.actual_savings, d)
+                }
+            }
+        }
+        map.insert(mut queue, clone(tag), take group)
+    }
+    c.demonstrated = map.len(demonstrated)
+    c.missing_profitable = map.len(missing)
+    for (_, group) in queue {
+        list.push(mut c.mechanism_queue, clone(group))
+    }
+    list.sort(mut c.mechanism_queue, mechanism_order)
+}

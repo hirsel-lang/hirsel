@@ -56,7 +56,7 @@ from shifts by 7, 14, 21 and 28 to a variable shift. Both roles use this test.
 
 ### Reading ablations.json
 
-The file is an array of [PeerReceipt](receipt.hirsel) records (version 1).
+The file is an array of [PeerReceipt](../model/ablation.hirsel) records (version 1).
 Join on `case_id`, `mechanism` and `role`. Check the kit revision, geometry,
 iterations and flags before reusing a result. The `artifacts` directory holds
 the disassembly and YAML for each case. Absent optional fields mean missing
