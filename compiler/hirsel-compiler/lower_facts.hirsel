@@ -2103,8 +2103,8 @@ fn guarded_below(
                                 }
                                 let a = pr_resolve(to, ir.value_name(l))
                                 let c = pr_resolve(to, ir.value_name(r))
-                                let up = a == x && caps(b, defs, c, cap)
-                                let down = c == x && caps(b, defs, a, cap)
+                                let up = caps(b, defs, a, Some(x)) && caps(b, defs, c, cap)
+                                let down = caps(b, defs, c, Some(x)) && caps(b, defs, a, cap)
                                 let ordered = match eff {
                                     ir.Lt => up,
                                     ir.Gt => down,
@@ -2195,6 +2195,62 @@ fn cursor_increment(b: ir.Body, to: List[u64], k: Facts, v: u64) -> Option[u64] 
 
 const CURSOR_LIMIT: u64 = 8
 
+fn cursor_add(b: ir.Body, to: List[u64], k: Facts, v: u64) -> Option[(u64, u64)] {
+    let i = k.cursor_at[v]
+    if i == PR_NONE {
+        return None
+    }
+    let ir.Binary(op: ir.Add, ty: ty, left: a, right: c, fail: target, ..) = b.insts[i] else {
+        return None
+    }
+    if ty != ir.U64 && !(ty == ir.I64 && target == None) {
+        return None
+    }
+    Some((pr_resolve(to, ir.value_name(a)), pr_resolve(to, ir.value_name(c))))
+}
+
+// Each increment of the smaller cursor must occur in the larger cursor's sum.
+// Only the larger sum needs to be exact: wrapping the smaller one can only lower it.
+fn advances_together(
+    b: ir.Body,
+    f: PrFlow,
+    idom: List[u64],
+    to: List[u64],
+    k: Facts,
+    p: u64,
+    j: u64,
+    i: u64,
+    out: u64,
+    next: u64,
+) -> bool {
+    let Some((base, step)) = cursor_add(b, to, k, out) else {
+        return false
+    }
+    if base != j || !back_edge(f, idom, k.enters[i].0, p) {
+        return false
+    }
+    let mut matched = false
+    let mut v = next
+    for _ in 0u64 .. FACT_DEPTH {
+        let Some((from, by)) = cursor_add(b, to, k, v) else {
+            return false
+        }
+        if exact_parts(b, to, k, v) == None
+            && !(
+                bits_made(b, k.cursor_at, by) == Some(1)
+                    && guarded_word(b, f, idom, to, k.cursor_at, from, p)
+            ) {
+            return false
+        }
+        matched = matched || caps(b, k.cursor_at, by, Some(step))
+        if from == i {
+            return matched
+        }
+        v = from
+    }
+    false
+}
+
 fn require_cursors(
     b: ir.Body,
     idom: List[u64],
@@ -2225,7 +2281,7 @@ fn require_cursors(
 
 // Prove the parameter pairs together by induction over incoming edges. Each
 // dependency names a pair already bound at the source, including nested loops.
-// Only the read cursor's strict guard licenses advancing either word.
+// The larger cursor must advance without wrapping.
 fn cursor_order(
     b: ir.Body,
     f: PrFlow,
@@ -2276,6 +2332,9 @@ fn cursor_order(
                     continue
                 }
             }
+            if advances_together(b, f, idom, to, k, p, j, i, out, next) {
+                continue
+            }
             let Some(x) = cursor_increment(b, to, k, next) else {
                 return false
             }
@@ -2324,6 +2383,49 @@ fn cursor_order(
     true
 }
 
+// The back edge may not have been visited yet. Only use the mask's already established
+// bound, and require the same limit on entry and every later turn.
+fn masked_cursor(
+    b: ir.Body,
+    f: PrFlow,
+    idom: List[u64],
+    s: WordView,
+    to: List[u64],
+    k: Facts,
+    q: Order,
+) -> bool {
+    let d = k.enters[q.low].0
+    if d == PR_NONE || list.is_empty(k.cursor_at) || !f.headers[d] {
+        return false
+    }
+    let ways = passed(b, f, to, k, q.low)
+    if list.is_empty(ways) {
+        return false
+    }
+    for (_, arg) in ways {
+        let i = k.cursor_at[arg]
+        if i == PR_NONE {
+            return false
+        }
+        let ir.Binary(op: ir.BitAnd, ty: ir.U64 | ir.I64, left: l, right: r, ..) = b.insts[i] else {
+            return false
+        }
+        let mut bounded = false
+        for part in [r, l] {
+            let mask = pr_resolve(to, ir.value_name(part))
+            let order = Order(low: mask, high: q.high, strict: q.strict)
+            if by_definition(b, f, idom, s, to, k, order, 1) {
+                bounded = true
+                break
+            }
+        }
+        if !bounded {
+            return false
+        }
+    }
+    precedes_all(b, f, idom, k, q.high, [q.low])
+}
+
 // Whether parameter `x` is at most `cap` wherever its block dominates. Every way into the
 // parameters that lead to `x` must pass one of them back, a word already at most `cap`, or
 // one more than a word tested below it, which can't wrap. `cap` must keep one value from
@@ -2351,7 +2453,7 @@ fn capped_cursor(
             return false
         }
         for (p, arg) in ways {
-            if list.contains(names, arg) || capped_way(b, f, idom, s, to, k, arg, cap, p) {
+            if list.contains(names, arg) || capped_way(b, f, idom, s, to, k, v, arg, cap, p) {
                 continue
             }
             if k.enters[arg].0 == PR_NONE || list.len(names) == CURSOR_LIMIT {
@@ -2370,6 +2472,7 @@ fn capped_way(
     s: WordView,
     to: List[u64],
     k: Facts,
+    cursor: u64,
     v: u64,
     cap: u64,
     p: u64,
@@ -2379,6 +2482,84 @@ fn capped_way(
     }
     if let Some(bits) = bits_made(b, k.cursor_at, v) {
         return bits <= option.unwrap_or(bits_made(b, k.cursor_at, cap), k.lo[cap])
+    }
+    if k.enters[v].0 != PR_NONE {
+        // A successful checked difference on the way in establishes the initial order.
+        let mut node = 2 * p + 1
+        for _ in 0u64 .. FACT_CLIMB {
+            if node % 2 == 1 {
+                let r = b.blocks[node / 2].insts
+                for i in int.widen(r.start) .. ir.end(r) {
+                    if let ir.Binary(
+                        op: ir.Sub,
+                        ty: ir.U64,
+                        left: l,
+                        right: x,
+                        fail: Some(_),
+                        ..,
+                    ) = b.insts[
+                        i
+                    ] && pr_resolve(to, ir.value_name(l)) == cap
+                        && pr_resolve(to, ir.value_name(x)) == v {
+                        return true
+                    }
+                }
+            }
+            if node == 0 || idom[node] == PR_NONE {
+                break
+            }
+            node = idom[node]
+        }
+    } else if let Some((base, step)) = cursor_add(b, to, k, v) && k.enters[base].0 != PR_NONE {
+        let r = b.blocks[k.enters[base].0].insts
+        for i in int.widen(r.start) .. ir.end(r) {
+            // Before commoning, the guard and the back edge can compute the same sum twice.
+            if let ir.Binary(op: ir.Add, result: sum, ..) = b.insts[i] {
+                let name = ir.value_name(sum)
+                if let Some(
+                    (from, by),
+                ) = cursor_add(
+                    b,
+                    to,
+                    k,
+                    name,
+                ) && from == base
+                    && caps(b, k.cursor_at, by, Some(step))
+                    && guarded_below(b, f, idom, to, k.cursor_at, name, Some(cap), false, p) {
+                    return true
+                }
+            }
+            // For an incoming endpoint the induction hypothesis makes cap - cursor
+            // exact. Keep computed endpoints intact for the later range pass, which
+            // uses the checked difference to relate a selected limit to its length.
+            if let ir.Binary(
+                op: ir.Sub,
+                ty: ir.U64 | ir.I64,
+                result: rem,
+                left: whole,
+                right: taken,
+                ..,
+            ) = b.insts[
+                i
+            ] && k.enters[cap].0 == 0
+                && base == cursor
+                && back_edge(f, idom, k.enters[base].0, p)
+                && pr_resolve(to, ir.value_name(whole)) == cap
+                && pr_resolve(to, ir.value_name(taken)) == base
+                && guarded_below(
+                    b,
+                    f,
+                    idom,
+                    to,
+                    k.cursor_at,
+                    step,
+                    Some(ir.value_name(rem)),
+                    false,
+                    p,
+                ) {
+                return true
+            }
+        }
     }
     if let Some(
         from,
@@ -3290,7 +3471,8 @@ fn below_with_bounds(
             }
         }
     }
-    if !q.strict && within_cap(b, f, idom, s, to, k, q.low, q.high) {
+    if masked_cursor(b, f, idom, s, to, k, q)
+        || !q.strict && within_cap(b, f, idom, s, to, k, q.low, q.high) {
         return true
     }
     // A word that moved by small steps since a test left it room.
@@ -4314,6 +4496,94 @@ fn halfway_fits(
 }
 
 // Whether a checked operation in block `t` always succeeds.
+// A field number alone says nothing about a length. Require the companion
+// data word to feed a packed element access indexed by this cursor. Views
+// and host buffers also span real storage. A zero-stride list does not.
+fn backed_length(b: ir.Body, to: List[u64], k: Facts, length: u64, cursor: u64) -> bool {
+    let defs = view k.cursor_at
+    let i = defs[length]
+    if i == PR_NONE {
+        return false
+    }
+    let ir.Read(address: a, ..) = b.insts[i] else {
+        return false
+    }
+    let Some(header) = mask_field(b, a, 1) else {
+        return false
+    }
+    for inst in b.insts {
+        let ir.Read(address: elem, ..) | ir.Store(address: elem, ..) = inst else {
+            continue
+        }
+        let row = b.addresses[int.widen(elem.id)]
+        if row.steps.len != 1 || !packed_step(b.steps[int.widen(row.steps.start)]) {
+            continue
+        }
+        let ir.ValueBase(ptr) = row.base else {
+            continue
+        }
+        let Some((data, offset)) = moved_from(b, defs, ir.value_name(ptr)) else {
+            continue
+        }
+        if defs[data] == PR_NONE {
+            continue
+        }
+        let ir.Read(address: first, ..) = b.insts[defs[data]] else {
+            continue
+        }
+        if mask_field(b, first, 0) != Some(header) {
+            continue
+        }
+        if pr_resolve(to, offset) == cursor {
+            return true
+        }
+        if defs[offset] != PR_NONE {
+            if let ir.Binary(
+                op: ir.Mul,
+                ty: ir.I64,
+                left: index,
+                right: scale,
+                fail: None,
+                ..,
+            ) = b.insts[
+                defs[offset]
+            ] && pr_resolve(to, ir.value_name(index)) == cursor
+                && option.unwrap_or(bits_made(b, defs, ir.value_name(scale)), 0) > 0 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn backed_step(
+    b: ir.Body,
+    f: PrFlow,
+    idom: List[u64],
+    s: WordView,
+    to: List[u64],
+    k: Facts,
+    t: u64,
+    cursor: u64,
+    sum: u64,
+) -> bool {
+    if list.is_empty(k.cursor_at) || k.enters[cursor].0 != t || !f.headers[t] {
+        return false
+    }
+    let ir.Branch(condition: test, ..) = b.blocks[t].term else {
+        return false
+    }
+    let Some(
+        ir.Compare(op: ir.Le | ir.Lt, ty: ir.U64, left: end, right: n, ..),
+    ) = mask_inst(b, k.cursor_at, test) else {
+        return false
+    }
+    let length = pr_resolve(to, ir.value_name(n))
+    pr_resolve(to, ir.value_name(end)) == sum
+        && capped_cursor(b, f, idom, s, to, k, cursor, length)
+        && backed_length(b, to, k, length, cursor)
+}
+
 fn never_fails(
     b: ir.Body,
     f: PrFlow,
@@ -4326,7 +4596,7 @@ fn never_fails(
     t: u64,
     mut _notes: Option[Asker],
 ) -> bool {
-    let ir.Binary(op: op, ty: ty, left: l, right: x, fail: Some(_), ..) = inst else {
+    let ir.Binary(op: op, ty: ty, left: l, right: x, result: r, fail: Some(_)) = inst else {
         return false
     }
     let a = pr_resolve(to, ir.value_name(l))
@@ -4404,6 +4674,12 @@ fn never_fails(
             if let Some(sum) = int.checked_add(left, right) && sum <= limit {
                 return true
             }
+            // Even at stride one, the backing must fit after rounding up to 16 bytes.
+            if ty == ir.U64
+                && right <= 15
+                && backed_step(b, f, idom, s, to, k, t, a, ir.value_name(r)) {
+                return true
+            }
             if ty == ir.U64 && halfway_fits(b, f, idom, s, to, k, a, c, t) {
                 return true
             }
@@ -4414,6 +4690,21 @@ fn never_fails(
                         let whole = room(b, f, idom, s, to, k, o, a, c)
                         if whole != PR_NONE && k.top[whole] <= limit {
                             return true
+                        }
+                        if ty == ir.U64 && !list.is_empty(k.cursor_at) && o.low == c {
+                            if let Some((ir.Sub, _, taken)) = exact_parts(b, to, k, o.high) {
+                                if let Some(
+                                    base,
+                                ) = cursor_increment(
+                                    b,
+                                    to,
+                                    k,
+                                    taken,
+                                ) && guarded_word(b, f, idom, to, k.cursor_at, base, t)
+                                    && cursor_order(b, f, idom, s, to, k, a, base) {
+                                    return true
+                                }
+                            }
                         }
                         if ty == ir.U64
                             && o.strict

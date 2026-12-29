@@ -2543,12 +2543,137 @@ fn settled_lengths(mut b: ir.Body, f: PrFlow, mut notes: Option[Asker]) -> bool 
     changed
 }
 
+// Walk back to the initializing store on every path, including subsequent turns
+// of the read's own block. The fill writes only through the element pointer.
+fn filled_length_kept(
+    b: ir.Body,
+    f: PrFlow,
+    s: Sums,
+    t: u64,
+    read: u64,
+    store: u64,
+    length: HeldWord,
+) -> bool {
+    let mut held: List[HeldWord] = [length]
+    let mut pending: List[(u64, u64)] = [(t, read)]
+    let mut seen: List[u64] = []
+    while let Some((block, end)) = list.pop(mut pending) {
+        let r = b.blocks[block].insts
+        let mut i = end
+        while i > int.widen(r.start) {
+            i -= 1
+            if i == store {
+                break
+            }
+            if let ir.Call(call: c) = b.insts[i] {
+                let row = b.calls[int.widen(c.id)]
+                if let ir.Runtime(
+                    name,
+                ) = row.callee && ir.spelled(b, name, "fill_bytes") && row.args.len == 3 {
+                    if let ir.ByValue(
+                        ptr,
+                    ) = b.args[int.widen(row.args.start)] && s.element[ir.value_name(ptr)] {
+                        continue
+                    }
+                }
+            }
+            disturb_forward(b, s, b.insts[i], mut held)
+            if list.is_empty(held) {
+                return false
+            }
+        }
+        if i == store && i < end {
+            continue
+        }
+        if f.exc[block] || block == 0 || list.is_empty(f.preds[block]) {
+            return false
+        }
+        for p in f.preds[block] {
+            if !list.contains(seen, p) {
+                if list.len(seen) == FACT_CLIMB {
+                    return false
+                }
+                ir.push(mut seen, p)
+                ir.push(mut pending, (p, ir.end(b.blocks[p].insts)))
+            }
+        }
+    }
+    true
+}
+
+fn filled_lengths(mut b: ir.Body, f: PrFlow) -> bool {
+    let mut made: List[u64] = []
+    for row in b.calls {
+        if let ir.Runtime(
+            name,
+        ) = row.callee && ir.spelled(b, name, "list_one_block") && row.results.len == 1 {
+            ir.push(mut made, ir.value_name(b.pool[int.widen(row.results.start)]))
+        }
+    }
+    if list.is_empty(made) {
+        return false
+    }
+    let Some(take defs) = bound_defs(b, f) else {
+        return false
+    }
+    let mut stores: List[(u64, u64, u64, u64)] = []
+    for t in f.order {
+        let r = b.blocks[t].insts
+        for i in int.widen(r.start) .. ir.end(r) {
+            let ir.Store(address: a, value: v) = b.insts[i] else {
+                continue
+            }
+            let Some(h) = mask_field(b, a, 1) else {
+                continue
+            }
+            if let Some(ir.Const(bits: n, ..)) = mask_inst(b, defs, v) && list.contains(made, h) {
+                ir.push(mut stores, (h, t, i, n))
+            }
+        }
+    }
+    if list.is_empty(stores) {
+        return false
+    }
+    let dom = pr_idoms(f, list.len(b.blocks))
+    let mut s = plain_sums(b)
+    follow_sums(b, f, mut s)
+    let mut changed = false
+    for t in f.order {
+        let r = b.blocks[t].insts
+        for i in int.widen(r.start) .. ir.end(r) {
+            let ir.Read(address: a, result: v) = b.insts[i] else {
+                continue
+            }
+            let Some(h) = mask_field(b, a, 1) else {
+                continue
+            }
+            let Some(at) = touched(b, s, a, v) else {
+                continue
+            }
+            for (handle, block, store, n) in stores {
+                if h == handle
+                    && pr_dominates(dom, block, t)
+                    && (block != t || store < i)
+                    && filled_length_kept(b, f, s, t, i, store, at) {
+                    b.insts[i] = ir.Const(result: v, bits: n)
+                    changed = true
+                    break
+                }
+            }
+        }
+    }
+    changed
+}
+
 fn masked_bounds(mut b: ir.Body, mut known: Known) -> bool {
     let mut notes = replace(mut known.notes, None)
     // Settling lengths only renames words, so the control still holds and the same round can go
     // on to the tests. No later round may come back for them.
     let settled = match view known.flow {
-        Some(f) => settled_lengths(mut b, f, mut notes),
+        Some(f) => {
+            let filled = filled_lengths(mut b, f)
+            settled_lengths(mut b, f, mut notes) || filled
+        }
         None => false,
     }
     let bounded = masked_bounds_noted(mut b, known, mut notes)

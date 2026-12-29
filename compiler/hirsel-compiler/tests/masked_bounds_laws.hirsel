@@ -573,3 +573,257 @@ fn a_tail_keeps_its_range_check_when_the_cursor_or_limit_can_break_the_order() {
         compare_tails("take b: Bytes", [(swap(owned, "i += 1", "i += 1\n\(change)"), 2)])
     }
 }
+
+fn range_run(bodies: List[ir.Body], data: Bytes, x: u64, y: u64) -> (Option[List[u64]], u64) {
+    let mut vm = rn_vm()
+    let h = rn_make_bytes(mut vm, data)
+    let result = rn_body(mut vm, bodies, 0, [h, x, y])
+    (take result, vm.status)
+}
+
+@test
+fn every_incoming_slot_needs_the_checked_length_mask() {
+    let text =
+        #|fn probe(xs: Bytes, hash: u64, turns: u64) -> u64 {
+        #|    let mask = list.len(xs) - 1
+        #|    let mut slot = hash & mask
+        #|    let mut sum = 0u64
+        #|    for _ in 0u64 .. turns {
+        #|        sum = int.wrapping_add(sum, int.widen(xs[slot]))
+        #|        slot = (slot + 1) & mask
+        #|    }
+        #|    sum
+        #|}
+    for (
+        code,
+        checks,
+    ) in [
+        (clone(text), 0u64),
+        (swap(text, "list.len(xs) - 1", "int.wrapping_sub(list.len(xs), 1)"), 1u64),
+        (swap(text, "hash & mask", "hash"), 1u64),
+        (swap(text, "(slot + 1) & mask", "slot + 1"), 1u64),
+    ] {
+        let raw = cost_bodies(code)
+        let done = do_rewrite_bodies("masked cursor", raw)
+        assert(bounds_tests(done[0]) == checks, graph.print(done[0]))
+        for n in [
+            0u64,
+            1u64,
+            2u64,
+            3u64,
+            4u64,
+            5u64,
+            7u64,
+            8u64,
+            9u64,
+            15u64,
+            16u64,
+            17u64,
+            31u64,
+            32u64,
+            33u64,
+        ] {
+            let mut data: Bytes = []
+            for i in 0u64 .. n {
+                list.push(mut data, int.truncate(i + 1))
+            }
+            for hash in [0u64, n, int.wrapping_sub(n, 1), 37u64, int.U64_MAX] {
+                for turns in [0u64, 1u64, 5u64] {
+                    assert(range_run(raw, data, hash, turns) == range_run(done, data, hash, turns))
+                }
+            }
+        }
+    }
+}
+
+@test
+fn filled_word_access_keeps_only_the_checks_after_possible_resizes() {
+    let text =
+        #|fn table(n: u64) -> u64 {
+        #|    let mut tbl: Bytes = list.new()
+        #|    list.fill(mut tbl, 4096, 0u8)
+        #|    let mut h = n
+        #|    for i in 0u64 .. n {
+        #|        let slot = (h >> 52) & 4092
+        #|        let prev: u32 = list.word_le(tbl, slot)
+        #|        list.set_word_le(mut tbl, slot, (int.truncate(i) : u32))
+        #|        h = int.wrapping_mul(h ^ int.widen(prev), 31)
+        #|    }
+        #|    h
+        #|}
+    for (
+        code,
+        safe,
+    ) in [
+        (clone(text), true),
+        (swap(text, "4092", "4095"), false),
+        (swap(text, "let mut h", "if n == 1 { list.clear(mut tbl) }\n    let mut h"), false),
+        (swap(text, "let slot", "if i == 1 { list.clear(mut tbl) }\n        let slot"), false),
+        (swap(text, "let slot", "list.truncate(mut tbl, n)\n        let slot"), false),
+    ] {
+        let (_, _, raw) = wf_lower(code)
+        let done = do_rewrite_bodies("filled word", raw)
+        assert((bounds_tests(done[0]) == 0) == safe, graph.print(done[0]))
+        for n in [0u64, 1u64, 2u64, 12u64] {
+            let mut before = rn_vm()
+            let mut after = rn_vm()
+            assert(rn_body(mut before, raw, 0, [n]) == rn_body(mut after, done, 0, [n]))
+            assert(before.status == after.status)
+        }
+    }
+}
+
+@test
+fn a_backed_slice_bounds_the_step_but_a_zero_stride_length_does_not() {
+    let text =
+        #|fn mix(row: List[u32]) -> u32 {
+        #|    let xs = list.slice(row, 0, list.len(row))
+        #|    let mut h = 7u32
+        #|    let mut j = 0u64
+        #|    while j + 4 <= list.len(xs) {
+        #|        h = int.wrapping_mul(h ^ xs[j], 31)
+        #|        j += 4
+        #|    }
+        #|    h
+        #|}
+    for (
+        code,
+        safe,
+    ) in [
+        (clone(text), true),
+        (swap(swap(text, "List[u32]", "List[()]"), "h ^ xs[j]", "h"), false),
+        (swap(text, "j += 4", "j += 5"), false),
+    ] {
+        let (m, c, raw) = wf_lower(code)
+        let Ok(arm) = native.bodies(m, c, member.Aarch64Linux) else {
+            fail("arm slice")
+        }
+        for bodies in [take raw, take arm] {
+            let done = do_rewrite_bodies("length guard", bodies)
+            assert((add_checks(done[0]) == 0) == safe, graph.print(done[0]))
+            for len in [0u64, 1u64, 3u64, 4u64, 5u64, 8u64, 17u64] {
+                let mut vm = rn_vm()
+                let data = rn_make_bytes(mut vm, std.list.filled(4 * len, 19u8))
+                let ptr = rn_load(vm, data)
+                let header = rn_alloc_words(mut vm, [ptr, len, len])
+                let expected = rn_body(mut vm, bodies, 0, [header])
+                assert(expected != None && rn_body(mut vm, done, 0, [header]) == expected)
+            }
+        }
+    }
+}
+
+@test
+fn a_host_string_has_backing_even_with_zero_capacity() {
+    let text =
+        #|fn mix(s: String) -> u64 {
+        #|    let xs = string.as_bytes(s)
+        #|    let (mut h, mut i) = (0u64, 0u64)
+        #|    while i + 4 <= list.len(xs) {
+        #|        h ^= int.widen(xs[i])
+        #|        i += 4
+        #|    }
+        #|    h
+        #|}
+    let (m, c, raw) = wf_lower(text)
+    let Ok(arm) = native.bodies(m, c, member.Aarch64Linux) else {
+        fail("arm host header")
+    }
+    for bodies in [take raw, take arm] {
+        let done = do_rewrite_bodies("host header", bodies)
+        assert(add_checks(done[0]) == 0, graph.print(done[0]))
+        for n in 0u64 .. 10 {
+            let mut vm = rn_vm()
+            let ptr = rn_alloc_words(mut vm, [0x6867666564636261, 0x6a69])
+            let input = rn_alloc_words(mut vm, [ptr, n, 0])
+            let expected = if n < 4 {
+                0u64
+            } else if n < 8 {
+                97u64
+            } else {
+                4u64
+            }
+            assert(rn_body(mut vm, done, 0, [input]) == Some([expected]))
+        }
+    }
+    let other =
+        #|type Row { xs: Bytes, limit: u64 }
+        #|fn mix(row: Row) -> u64 {
+        #|    let (mut h, mut i) = (0u64, 0u64)
+        #|    while i + 4 <= row.limit {
+        #|        h ^= int.widen(row.xs[i])
+        #|        i += 4
+        #|    }
+        #|    h
+        #|}
+    let done = do_rewrite_bodies("unrelated field", cost_bodies(other))
+    assert(add_checks(done[0]) > 0, graph.print(done[0]))
+}
+
+@test
+fn a_cursor_advances_only_within_the_checked_remainder() {
+    let text =
+        #|fn scan(buf: Bytes, start: u64, end: u64) -> u64 {
+        #|    let (mut h, mut at) = (end - start, start)
+        #|    while end - at > 16 {
+        #|        h ^= list.word_le::[u64](buf, at + 8) ^ list.word_le::[u64](buf, at)
+        #|        at += 16
+        #|    }
+        #|    h
+        #|}
+    for (
+        code,
+        checks,
+    ) in [
+        (clone(text), 1u64),
+        (swap(text, "at += 16", "at += 18"), 2u64),
+        (swap(text, "end - start", "int.wrapping_sub(end, start)"), 1u64),
+    ] {
+        let (_, _, raw) = wf_lower(code)
+        let done = do_rewrite_bodies("range subtraction", raw)
+        assert(sub_checks(done[0]) == checks, graph.print(done[0]))
+        let data = std.list.filled(48, 23u8)
+        for start in [0u64, 1u64, 16u64, int.U64_MAX] {
+            for end in [0u64, 1u64, 16u64, 17u64, 33u64, 48u64, 65u64, int.U64_MAX] {
+                assert(range_run(raw, data, start, end) == range_run(done, data, start, end))
+            }
+        }
+    }
+}
+
+@test
+fn running_totals_may_only_spend_the_read_cursors_advance() {
+    let text =
+        #|fn scan(buf: Bytes, initial: u64, extra: u64) -> u64 {
+        #|    let (end, mut pos, mut count, mut total) = (list.len(buf), 0u64, 0u64, 0u64)
+        #|    while pos < end {
+        #|        let step: u64 = int.widen(buf[pos])
+        #|        pos += 1
+        #|        if step > end - pos { break }
+        #|        pos += step
+        #|        total += step
+        #|        count += 1
+        #|    }
+        #|    int.wrapping_add(total << 16, count)
+        #|}
+    for (
+        code,
+        safe,
+    ) in [
+        (clone(text), true),
+        (swap(text, "0u64, 0u64, 0u64", "0u64, initial, 0u64"), false),
+        (swap(text, "total += step", "total += extra"), false),
+        (swap(text, "count += 1", "count += 2"), false),
+    ] {
+        let raw = cost_bodies(code)
+        let done = do_rewrite_bodies("running totals", raw)
+        assert((add_checks(done[0]) == 0) == safe, graph.print(done[0]))
+        let samples: List[Bytes] = [[0, 0, 3, 7], [1, 2, 1, 0], [255], []]
+        for data in samples {
+            assert(
+                range_run(raw, data, int.U64_MAX, int.U64_MAX)
+                    == range_run(done, data, int.U64_MAX, int.U64_MAX),
+            )
+        }
+    }
+}
