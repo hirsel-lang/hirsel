@@ -48,7 +48,11 @@ order and omitting entries whose KEK is absent or fail to unwrap.
 TLS 1.3 server handshake (TLS-9) using `tickets` for stateless session
 resumption with early data disabled, falling back to a full handshake with no
 tickets issued when `tickets` is empty. `accept` passes the keys of
-`with_tickets`. `serving_identities(server)` snapshots the installed certificates
+`with_tickets`. Both return the halves and the index in `alpn` of the chosen
+protocol: `accept` alone, and `accept_with_tickets` as `protocol` in a
+`tls.PeerEvidence`, whose `resumed` says whether the connection resumed a
+session. For both, a scripted Net must stage the receipt that
+[profiled handshakes](tls.md#profiled-handshakes) describe. `serving_identities(server)` snapshots the installed certificates
 with each key confined to `tls_serve` for transports such as QUIC / HTTP/3
 that select SNI identities dynamically.
 

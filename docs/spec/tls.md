@@ -2799,7 +2799,7 @@ pub fn server_name(h: Hello) -> View[String] in h
 pub fn alpn_offers(h: Hello) -> View[List[Bytes]] in h
 pub fn accept(take h: Hello, chain: List[Bytes], key: Secret[Bytes], alpn: List[String], until: Until) -> Result[(ReadHalf, WriteHalf, Option[u64]), NetError] waits
 pub type TicketKey: send { key: Secret[Bytes], issued_at: u64 }
-pub fn accept_with_tickets(take h: Hello, chain: List[Bytes], key: Secret[Bytes], alpn: List[String], keys: List[TicketKey], until: Until) -> Result[(ReadHalf, WriteHalf, Option[u64]), NetError] waits
+pub fn accept_with_tickets(take h: Hello, chain: List[Bytes], key: Secret[Bytes], alpn: List[String], keys: List[TicketKey], until: Until) -> Result[(ReadHalf, WriteHalf, PeerEvidence), NetError] waits
 pub type ClientIdentity: send = SingleSan | Expected(String)
 pub fn accept_verified(n: Net, take h: Hello, chain: List[Bytes], key: Secret[Bytes], roots: Bytes, identity: ClientIdentity, alpn: List[String], until: Until) -> Result[(ReadHalf, WriteHalf, Handshake), NetError] waits
 pub fn verified_name(w: WriteHalf) -> View[String] in w
@@ -2902,7 +2902,9 @@ name the program chooses whether to decline or to serve a default certificate.
   The server issues stateless tickets with the newest key aged less than 12 hours.
   It accepts tickets under a supplied key aged less than 24 hours, including
   after encryption rotates to a newer key. Future keys are ineligible. A missed
-  or expired ticket falls back to a full handshake. The server binds the ticket
+  or expired ticket falls back to a full handshake. Success returns the `PeerEvidence`
+  of `accept_profiled` with `PublicWeb1, Tls13Only, 8`. Its `resumed` comes from the
+  provider's receipt and says whether this connection resumed a session. The server binds the ticket
   to the leaf digest and key issuance timestamp. The TLS provider checks the SNI, suite and PSK binder. An empty
   snapshot, ordinary `accept`, and `accept_verified` issue no tickets.
   Key logging, stateful session storage and early data (0-RTT) are disabled. Once both
@@ -2939,7 +2941,7 @@ When the provider is asked to perform the handshake, these failures are possible
 | case | result |
 |---|---|
 | `key` is not PKCS#8 of a supported kind, its public key is not the leaf's, the leaf does not parse, or an RSA signature fails its check | `Tls(Key)`. A fatal `internal_error` alert is attempted, and no ServerHello is sent. |
-| the client's offer leaves no common version, cipher suite, group or signature scheme | `Tls(Protocol(0))` |
+| the client's offer leaves no common version, cipher suite, group or signature scheme | `Tls(Protocol(0))`. `accept_with_tickets` and the profiled forms give `Tls(UnsupportedProfile)` when no group is common, and a bridge profile also when no suite is. |
 | the client offered ALPN and nothing matched | `Tls(Protocol(120))`, after sending that alert |
 | the client sent a fatal alert | `Tls(Protocol(d))` |
 | the server detected any other protocol violation | `Tls(Protocol(0))` |
