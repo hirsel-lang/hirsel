@@ -10,6 +10,10 @@
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <libproc.h>
+#include <sys/proc_info.h>
+#endif
 
 typedef uintptr_t Word;
 typedef uint8_t (*Entry)(Word, Word, Word);
@@ -68,12 +72,25 @@ static void fill(int fd) {
 }
 
 static int mappings(const char *name) {
-    char line[4096];
     int n = 0;
+#ifdef __APPLE__
+    uint64_t addr = 0;
+    pid_t pid = getpid();
+    for (;;) {
+        struct proc_regionwithpathinfo info;
+        if (proc_pidinfo(pid, PROC_PIDREGIONPATHINFO, addr, &info, sizeof info) <= 0) break;
+        if (info.prp_vip.vip_path[0] && strstr(info.prp_vip.vip_path, name)) ++n;
+        uint64_t next = info.prp_prinfo.pri_address + info.prp_prinfo.pri_size;
+        if (next <= addr) break;
+        addr = next;
+    }
+#else
+    char line[4096];
     FILE *maps = fopen("/proc/self/maps", "r");
     assert(maps);
     while (fgets(line, sizeof line, maps)) n += strstr(line, name) != NULL;
     fclose(maps);
+#endif
     return n;
 }
 
@@ -81,9 +98,17 @@ static char *hole;
 static volatile sig_atomic_t segv, bus;
 
 // The program's own handler repairs the page, and the access runs again.
-static void prior(int sig) {
-    if (sig == SIGSEGV ? mprotect(hole, Step, PROT_READ) : ftruncate(cut_fd, Size)) abort();
-    if (sig == SIGSEGV) ++segv;
+static void prior(int sig, siginfo_t *info, void *uc) {
+    (void)uc;
+    uintptr_t at = (uintptr_t)info->si_addr;
+    int in_hole = hole && at >= (uintptr_t)hole && at < (uintptr_t)hole + Step;
+#ifdef __APPLE__
+    if (sig != SIGBUS) abort();
+#else
+    if (sig != (in_hole ? SIGSEGV : SIGBUS)) abort();
+#endif
+    if (in_hole ? mprotect(hole, Step, PROT_READ) : ftruncate(cut_fd, Size)) abort();
+    if (in_hole) ++segv;
     else ++bus;
 }
 
@@ -102,7 +127,7 @@ static void truncation(Word ctx, Word dir) {
         same(ctx, whole, 10 * Step + i, sizes[i]);
     }
     hole = mmap(NULL, Step, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    char *past = mmap(NULL, 2 * Step, PROT_READ, MAP_PRIVATE, cut_fd, 0);
+    char *past = mmap(NULL, 2 * Step, PROT_READ, MAP_SHARED, cut_fd, 0);
     assert(hole != MAP_FAILED && past != MAP_FAILED && !segv && !bus);
     assert(!*(volatile char *)hole && segv == 1 && !bus);
     lost(ctx, file, 10 * Step, 20);
@@ -114,6 +139,24 @@ static void truncation(Word ctx, Word dir) {
     assert(!hirsel_core_host_op(ctx, 3, file, NULL, 0, 0).error);
     hirsel_core_hostfile_drop(ctx, whole);
     assert(!mappings("mapped-cut") && !mappings("mapped-whole"));
+    char byte = 0;
+    assert(pread(cut_fd, &byte, 1, 10 * Step) == 1 && byte == want[10 * Step]);
+
+    // Unaligned range past a 16 KiB page boundary, truncated across a step boundary, then closed while another handle stays open.
+    Word extra = open_file(ctx, dir, "mapped-cut", 0), keeper = open_file(ctx, dir, "mapped-cut", 0);
+    Word start = Step + 16384 + 13, span = 60000;
+    assert(!map(ctx, extra, start, span));
+    same(ctx, extra, start, span);
+    assert(!ftruncate(cut_fd, 2 * Step));
+    same(ctx, extra, 2 * Step - 1, 1);
+    lost(ctx, extra, 2 * Step - 1, 2);
+    assert(!hirsel_core_host_op(ctx, 3, extra, NULL, 0, 0).error);
+    assert(!mappings("mapped-cut"));
+    Buffer kept = {got, 0, 16};
+    Outcome rd = hirsel_core_host_op(ctx, 1, keeper, &kept, 0, 0);
+    assert(!rd.status && !rd.error && rd.value == 16 && !memcmp(got, want, 16));
+    hirsel_core_hostfile_drop(ctx, keeper);
+    fill(cut_fd);
 }
 
 static void ranges(Word ctx, Word dir) {
@@ -138,15 +181,44 @@ static void ranges(Word ctx, Word dir) {
     hirsel_core_hostfile_drop(ctx, file);
 }
 
-typedef struct { pthread_barrier_t ready; Word dir; } Race;
+typedef struct {
+    pthread_mutex_t lock;
+    pthread_cond_t cond;
+    unsigned waiting, gen;
+} Barrier;
+
+static void barrier_init(Barrier *b) {
+    assert(!pthread_mutex_init(&b->lock, NULL) && !pthread_cond_init(&b->cond, NULL));
+    b->waiting = 0;
+    b->gen = 0;
+}
+
+static void barrier_wait(Barrier *b) {
+    assert(!pthread_mutex_lock(&b->lock));
+    unsigned gen = b->gen;
+    if (++b->waiting == 2) {
+        b->waiting = 0;
+        ++b->gen;
+        assert(!pthread_cond_broadcast(&b->cond));
+    } else {
+        while (b->gen == gen) assert(!pthread_cond_wait(&b->cond, &b->lock));
+    }
+    assert(!pthread_mutex_unlock(&b->lock));
+}
+
+static void barrier_destroy(Barrier *b) {
+    assert(!pthread_cond_destroy(&b->cond) && !pthread_mutex_destroy(&b->lock));
+}
+
+typedef struct { Barrier ready; Word dir; } Race;
 
 static uint8_t faulting(Word ctx, Word *result, Word *input) {
     Race *race = (Race *)*input;
     char few[64];
     Word file = open_file(ctx, race->dir, "mapped-cut", 0);
     assert(!map(ctx, file, 0, Size));
-    pthread_barrier_wait(&race->ready);
-    pthread_barrier_wait(&race->ready);
+    barrier_wait(&race->ready);
+    barrier_wait(&race->ready);
     for (int i = 0; i < Rounds; ++i)
         assert(fetch(ctx, file, (Word)(2 + i % 14) * Step, 20, &(Buffer){few, 0, sizeof few}) == Truncated);
     hirsel_core_hostfile_drop(ctx, file);
@@ -160,16 +232,17 @@ static void threads(Word ctx, Word dir) {
     Word input = (Word)&race, result = 0, file = open_file(ctx, dir, "mapped-whole", 0);
     Value word = {8, 8, 8, 0};
     Unit unit = {.bridge = faulting, .layout = {word, word}, .input = {8}, .output = {8}};
-    assert(!pthread_barrier_init(&race.ready, NULL, 2) && !map(ctx, file, 0, Size));
+    barrier_init(&race.ready);
+    assert(!map(ctx, file, 0, Size));
     UnitSpawn child = hirsel_core_spawn_unit(ctx, 10, 65536, &input, &unit, 1);
     assert(child.task && !child.status);
-    pthread_barrier_wait(&race.ready);
+    barrier_wait(&race.ready);
     assert(!ftruncate(cut_fd, Step));
-    pthread_barrier_wait(&race.ready);
+    barrier_wait(&race.ready);
     for (Word i = 0; i < Rounds; ++i) same(ctx, file, i * 4099 % (Size - 300), 1 + i % 300);
     assert(!hirsel_core_join(ctx, child.task, &result, 0).status && result == Rounds);
     hirsel_core_hostfile_drop(ctx, file);
-    pthread_barrier_destroy(&race.ready);
+    barrier_destroy(&race.ready);
 }
 
 static uint8_t exercise(Word ctx, Word cfg, Word out) {
@@ -188,7 +261,7 @@ static uint8_t die(Word ctx, Word cfg, Word out) {
     (void)out;
     Word file = open_file(ctx, hirsel_core_entry_grant(cfg, 0, 0), "mapped-cut", 0);
     hole = mmap(NULL, Step, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    char *past = mmap(NULL, 2 * Step, PROT_READ, MAP_PRIVATE, cut_fd, 0);
+    char *past = mmap(NULL, 2 * Step, PROT_READ, MAP_SHARED, cut_fd, 0);
     assert(hole != MAP_FAILED && past != MAP_FAILED && !map(ctx, file, 0, Size) && !ftruncate(cut_fd, Step));
     lost(ctx, file, 10 * Step, 20);
     if (fatal == Hole) (void)*(volatile char *)hole;
@@ -221,11 +294,15 @@ int main(void) {
             launch(die);
             _exit(0);
         }
-        assert(waitpid(child, &status, 0) == child && WIFSIGNALED(status));
+    assert(waitpid(child, &status, 0) == child && WIFSIGNALED(status));
+#ifdef __APPLE__
+        assert(WTERMSIG(status) == SIGBUS);
+#else
         assert(WTERMSIG(status) == (fatal == PastEnd ? SIGBUS : SIGSEGV));
+#endif
     }
     fill(cut_fd);
-    struct sigaction action = {.sa_handler = prior};
+    struct sigaction action = {.sa_sigaction = prior, .sa_flags = SA_SIGINFO};
     assert(!sigaction(SIGSEGV, &action, 0) && !sigaction(SIGBUS, &action, 0));
     launch(exercise);
     unlink("mapped-cut"), unlink("mapped-whole"), unlink("mapped-huge"), unlink("mapped-write");
