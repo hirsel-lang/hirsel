@@ -106,6 +106,13 @@ type TrieNode: shareable + send {
 }
 
 type MethodRoutes: shareable + send {
+    prefix: String,
+    skip: u64,
+    // A bit for the length of the last literal at each path depth. Both
+    // dimensions wrap, so collisions only admit extra walks. A capture
+    // accepts every length and a tail bypasses the mask at its minimum.
+    lengths: Inline[u64, 8],
+    tail_min: u64,
     nodes: List[TrieNode],
 }
 
@@ -532,7 +539,7 @@ fn literal_child(node: TrieNode, name: String) -> Option[u64] noalloc {
 fn empty_method_routes() -> MethodRoutes {
     let mut nodes: List[TrieNode] = list.with_capacity(4)
     list.push(mut nodes, empty_node())
-    MethodRoutes(nodes: take nodes)
+    MethodRoutes(prefix: "", skip: 0, lengths: [0; 8], tail_min: int.U64_MAX, nodes: take nodes)
 }
 
 fn trie_has_conflict(
@@ -598,6 +605,20 @@ fn trie_has_conflict(
 }
 
 fn trie_insert(mut routes: MethodRoutes, pattern: Pattern, key: u64) {
+    let n = list.len(pattern.pieces)
+    if option.is_some(pattern.tail) {
+        routes.tail_min = order.min(routes.tail_min, minimum(pattern))
+    } else {
+        let mask: u64 = if n == 0 {
+            1
+        } else {
+            match pattern.pieces[n - 1] {
+                Literal(last) => 1u64 << (string.byte_len(last) & 63),
+                Capture(_) => int.U64_MAX,
+            }
+        }
+        routes.lengths[n & 7] |= mask
+    }
     let mut idx = 0u64
     for piece in pattern.pieces {
         match piece {
@@ -634,6 +655,37 @@ fn trie_insert(mut routes: MethodRoutes, pattern: Pattern, key: u64) {
     }
 }
 
+// A single chain from the root was inserted by the first registration,
+// so node indices along it equal depths. Stop at any possible alternative
+// or decoded slash. Only then can we compare this prefix as one string.
+fn index_prefixes(mut index: RouteIndex) {
+    for i in 0 .. list.len(index.tables) {
+        let mut common = string.new()
+        let mut depth = 0u64
+        loop {
+            let node = view index.tables[i].nodes[depth]
+            if option.is_some(node.exact)
+                || option.is_some(node.tail)
+                || option.is_some(node.capture)
+                || !map.is_empty(node.literals) {
+                break
+            }
+            let Some((text, child)) = view node.first else {
+                break
+            }
+            if string.contains(text, "/") {
+                break
+            }
+            string.push(mut common, "/")
+            string.push(mut common, text)
+            assert(child == depth + 1)
+            depth = child
+        }
+        index.tables[i].prefix = take common
+        index.tables[i].skip = depth
+    }
+}
+
 pub fn build[S: send](take b: Builder[S]) -> Result[Router[S], RouteConflict] {
     let Builder(entries: take entries) = take b
     let mut index = RouteIndex(methods: map.new(), tables: list.new(), method_order: list.new())
@@ -650,6 +702,7 @@ pub fn build[S: send](take b: Builder[S]) -> Result[Router[S], RouteConflict] {
         }
         list.push(mut direct_by_entry, take direct_entry)
     }
+    index_prefixes(mut index)
     Ok(Router(
         entries: take entries,
         direct: take direct,
@@ -772,11 +825,191 @@ pub fn published_index(table: List[(String, String)]) -> Result[RouteIndex, AddE
         let pattern = method_pattern(method, text)?
         let _ = index_route(mut index, method, pattern, i, false)
     }
+    index_prefixes(mut index)
     Ok(take index)
 }
 
 pub fn registered_entry[S: send](r: Router[S], index: u64) -> View[Entry[S]] in r noalloc {
     view r.entries[index]
+}
+
+// Short paths borrow their UTF-8 bytes or own one decoded string. Segment
+// boundaries still come from raw slashes. Longer paths use the same owned
+// representation that handlers need. A pre-split lookup borrows that list.
+scoped type PathData =
+    Plain(View[String])
+    | Escaped(String)
+    | Decoded(List[String])
+    | Listed(View[List[String]])
+
+/// The decoded segments of a matched request, scoped to its raw path.
+pub opaque scoped type Path {
+    data: PathData,
+    ends: Inline[u8, 16],
+    count: u64,
+}
+
+fn segments(values: List[String]) -> Path in values noalloc {
+    Path(data: Listed(view values), ends: [0; 16], count: list.len(values))
+}
+
+pub fn path_len(path: Path) -> u64 noalloc {
+    path.count
+}
+
+/// Segment i, including a final empty segment after a trailing slash.
+pub fn part(path: Path, i: u64) -> View[String] in path noalloc {
+    let raw = match view path.data {
+        Plain(s) => view s,
+        Escaped(s) => view s,
+        Decoded(items) => return view items[i],
+        Listed(items) => return view items[i],
+    }
+    assert(i < path.count)
+    let start: u64 = if i == 0 {
+        1
+    } else {
+        int.widen::[u8, u64](path.ends[i - 1]) + 1
+    }
+    string.slice(raw, start, int.widen(path.ends[i]))
+}
+
+fn dot_segment(raw: Bytes, start: u64, end: u64) -> bool noalloc {
+    end > start
+        && raw[start] == b'.'
+        && (end - start == 1 || end - start == 2 && raw[start + 1] == b'.')
+}
+
+fn decoded_path(raw: Bytes) -> Result[Path, TargetError] in raw {
+    let mut values: List[String] = list.new()
+    request_segments(mut values, raw)?
+    let count = list.len(values)
+    Ok(Path(data: Decoded(take values), ends: [0; 16], count))
+}
+
+fn escaped_path(raw: Bytes) -> Result[Path, TargetError] in raw {
+    let n = list.len(raw)
+    let mut bytes_out: Bytes = list.new()
+    if let Error(c) = list.try_reserve(mut bytes_out, n) {
+        return Error(TargetCapacity(c.requested, c.available))
+    }
+    let mut ends: Inline[u8, 16] = [0; 16]
+    let mut count = 0u64
+    let mut at = 0u64
+    loop {
+        if count == 16 {
+            return decoded_path(raw)
+        }
+        let start = list.len(bytes_out) + 1
+        list.push(mut bytes_out, b'/')
+        at += 1
+        while at < n && raw[at] != b'/' {
+            if raw[at] == b'%' {
+                let Ok((byte, next)) = uri.decode_next(raw, at, n) else {
+                    return Error(BadTarget)
+                }
+                list.push(mut bytes_out, byte)
+                at = next
+            } else {
+                list.push(mut bytes_out, raw[at])
+                at += 1
+            }
+        }
+        let end = list.len(bytes_out)
+        if end == start && at < n || dot_segment(bytes_out, start, end) {
+            return Error(BadTarget)
+        }
+        ends[count] = int.narrow(end)
+        count += 1
+        if at == n {
+            break
+        }
+    }
+    let Ok(take text) = string.from_utf8(take bytes_out) else {
+        return Error(BadTarget)
+    }
+    Ok(Path(data: Escaped(take text), ends, count))
+}
+
+// At most 64 bytes. The two overlapping loads cover the path exactly.
+// A percent sign requires decoding even if the lookup will miss.
+fn separators(raw: Bytes) -> Option[u64] noalloc {
+    let n = list.len(raw)
+    if n >= 32 {
+        let a: Simd[u8, 32] = list.lanes(raw, 0)
+        let b: Simd[u8, 32] = list.lanes(raw, n - 32)
+        let percent: Simd[u8, 32] = simd.splat(b'%')
+        if simd.bitmask(simd.eq(a, percent) | simd.eq(b, percent)) != 0 {
+            return None
+        }
+        let slash: Simd[u8, 32] = simd.splat(b'/')
+        return Some(simd.bitmask(simd.eq(a, slash)) | (simd.bitmask(simd.eq(b, slash)) << (n - 32)))
+    }
+    if n >= 16 {
+        let a: Simd[u8, 16] = list.lanes(raw, 0)
+        let b: Simd[u8, 16] = list.lanes(raw, n - 16)
+        let percent: Simd[u8, 16] = simd.splat(b'%')
+        if simd.bitmask(simd.eq(a, percent) | simd.eq(b, percent)) != 0 {
+            return None
+        }
+        let slash: Simd[u8, 16] = simd.splat(b'/')
+        return Some(simd.bitmask(simd.eq(a, slash)) | (simd.bitmask(simd.eq(b, slash)) << (n - 16)))
+    }
+    let mut mask = 0u64
+    for i in 0u64 .. n {
+        if raw[i] == b'%' {
+            return None
+        }
+        if raw[i] == b'/' {
+            mask |= 1u64 << i
+        }
+    }
+    Some(mask)
+}
+
+fn request_path(raw: Bytes) -> Result[Path, TargetError] in raw {
+    let n = list.len(raw)
+    if n > 0 && raw[0] != b'/' {
+        return Error(BadTarget)
+    }
+    if n > 64 {
+        if n <= 255 && list.find_byte(raw, 0, n, b'%') != None {
+            return escaped_path(raw)
+        }
+        return decoded_path(raw)
+    }
+    let mut ends: Inline[u8, 16] = [0; 16]
+    let mut count = 0u64
+    if n > 1 {
+        let Some(slashes) = separators(raw) else {
+            return escaped_path(raw)
+        }
+        if slashes & (slashes >> 1) != 0 {
+            return Error(BadTarget)
+        }
+        let mut left = slashes
+        while left != 0 {
+            if count == 16 {
+                return decoded_path(raw)
+            }
+            let start: u64 = int.widen::[u32, u64](int.trailing_zeros(left)) + 1
+            left &= left - 1
+            let end: u64 = if left == 0 {
+                n
+            } else {
+                int.widen(int.trailing_zeros(left))
+            }
+            if dot_segment(raw, start, end) {
+                return Error(BadTarget)
+            }
+            ends[count] = int.narrow(end)
+            count += 1
+        }
+    }
+    let Some(text) = string.view_utf8(raw) else {
+        return Error(BadTarget)
+    }
+    Ok(Path(data: Plain(text), ends, count))
 }
 
 pub fn select[S: send](
@@ -788,16 +1021,46 @@ pub fn select[S: send](
     list.get(r.entries, i)
 }
 
+/// Looks up a raw origin path after validating and decoding all its segments.
+pub fn request_key(
+    index: RouteIndex,
+    method: Bytes,
+    raw: Bytes,
+) -> Result[Option[u64], TargetError] {
+    let path = request_path(raw)?
+    Ok(path_key(index, method, path))
+}
+
+/// Returns the registration and decoded path on a hit. On a miss appends the
+/// matching methods to allowed in the same order as allow.
+pub fn dispatch[S: send](
+    routes: Router[S],
+    method: Bytes,
+    raw: Bytes,
+    mut allowed: Bytes,
+) -> Result[Option[(u64, Path)], TargetError] in raw {
+    let path = request_path(raw)?
+    if let Some(key) = path_key(routes.index, method, path) {
+        return Ok(Some((key, take path)))
+    }
+    allow_path(routes, mut allowed, path)
+    Ok(None)
+}
+
 pub fn route_key(index: RouteIndex, method: Bytes, path: List[String]) -> Option[u64] noalloc {
+    path_key(index, method, segments(path))
+}
+
+fn path_key(index: RouteIndex, method: Bytes, path: Path) -> Option[u64] noalloc {
     if method == b"CONNECT" {
         let routes = view index.tables[method_slot(index, method)?]
         let root = view routes.nodes[0]
-        if list.len(path) == 1 {
-            let authority = string.as_bytes(path[0])
+        if path_len(path) == 1 {
+            let authority = string.as_bytes(part(path, 0))
             if http_connection_fields.authority_port(authority) == None {
                 return None
             }
-            if let Some(child) = literal_child(root, path[0]) {
+            if let Some(child) = literal_child(root, part(path, 0)) {
                 return routes.nodes[child].exact
             }
             if let Some((name, child)) = view root.first {
@@ -810,7 +1073,7 @@ pub fn route_key(index: RouteIndex, method: Bytes, path: List[String]) -> Option
                     return routes.nodes[child].exact
                 }
             }
-        } else if list.len(path) != 0 {
+        } else if path_len(path) != 0 {
             return None
         }
         return root.exact
@@ -818,24 +1081,19 @@ pub fn route_key(index: RouteIndex, method: Bytes, path: List[String]) -> Option
     if let Some(key) = method_key(index, method, path) {
         return Some(key)
     }
-    if method == string.as_bytes("HEAD") {
+    if method == b"HEAD" {
         return method_key(index, string.as_bytes("GET"), path)
     }
     None
 }
 
-fn trie_match(
-    nodes: List[TrieNode],
-    idx: u64,
-    path: List[String],
-    depth: u64,
-) -> Option[u64] noalloc {
+fn trie_match(nodes: List[TrieNode], idx: u64, path: Path, depth: u64) -> Option[u64] noalloc {
     let mut at = idx
     let mut pos = depth
     let mut fallback: Option[u64] = None
     loop {
         let node = view nodes[at]
-        if pos == list.len(path) {
+        if pos == path_len(path) {
             if let Some(key) = node.exact {
                 return Some(key)
             }
@@ -845,9 +1103,16 @@ fn trie_match(
                 fallback
             }
         }
-        let seg = view path[pos]
         if let Some(key) = node.tail {
             fallback = Some(key)
+        }
+        if option.is_none(node.first) && option.is_none(node.capture) {
+            return fallback
+        }
+        let seg = if let Listed(items) = view path.data {
+            view items[pos]
+        } else {
+            part(path, pos)
         }
         if let Some(child) = literal_child(node, seg) {
             if option.is_some(node.capture) && seg != "" {
@@ -880,14 +1145,9 @@ fn min_opt(a: Option[u64], b: Option[u64]) -> Option[u64] noalloc {
     }
 }
 
-fn trie_min_key(
-    nodes: List[TrieNode],
-    idx: u64,
-    path: List[String],
-    depth: u64,
-) -> Option[u64] noalloc {
+fn trie_min_key(nodes: List[TrieNode], idx: u64, path: Path, depth: u64) -> Option[u64] noalloc {
     let node = view nodes[idx]
-    let len = list.len(path)
+    let len = path_len(path)
     if depth == len {
         return if depth == 0 {
             min_opt(node.exact, node.tail)
@@ -896,7 +1156,10 @@ fn trie_min_key(
         }
     }
     let mut best = node.tail
-    let seg = view path[depth]
+    if option.is_none(node.first) && option.is_none(node.capture) {
+        return best
+    }
+    let seg = part(path, depth)
     if let Some(child) = literal_child(node, seg) {
         best = min_opt(best, trie_min_key(nodes, child, path, depth + 1))
     }
@@ -908,9 +1171,64 @@ fn trie_min_key(
     best
 }
 
-fn method_key(index: RouteIndex, method: Bytes, path: List[String]) -> Option[u64] noalloc {
+fn last_length_mask(path: Path) -> u64 noalloc {
+    if path.count == 0 {
+        return 1
+    }
+    let n = path.count
+    let size: u64 = match view path.data {
+        Listed(items) => string.byte_len(items[n - 1]),
+        Decoded(items) => string.byte_len(items[n - 1]),
+        Plain(..) | Escaped(..) => {
+            let from: u64 = if n == 1 {
+                1
+            } else {
+                int.widen::[u8, u64](path.ends[n - 2]) + 1
+            }
+            int.widen::[u8, u64](path.ends[n - 1]) - from
+        },
+    }
+    1u64 << (size & 63)
+}
+
+fn prefix_depth(routes: MethodRoutes, path: Path) -> Option[u64] noalloc {
+    let n = routes.skip
+    if n == 0 {
+        return Some(0)
+    }
+    if path.count < n {
+        return None
+    }
+    let text = match view path.data {
+        Plain(text) => view text,
+        Escaped(text) => view text,
+        Listed(items) | Decoded(items) => {
+            for i in 0 .. n {
+                let Some((literal, _)) = view routes.nodes[i].first else {
+                    return None
+                }
+                if items[i] != literal {
+                    return None
+                }
+            }
+            return Some(n)
+        },
+    }
+    if string.byte_len(routes.prefix) != int.widen(path.ends[n - 1])
+        || !string.starts_with(text, routes.prefix) {
+        return None
+    }
+    Some(n)
+}
+
+fn method_key(index: RouteIndex, method: Bytes, path: Path) -> Option[u64] noalloc {
     let routes = view index.tables[method_slot(index, method)?]
-    trie_match(routes.nodes, 0, path, 0)
+    if path.count < routes.tail_min
+        && (routes.lengths[path.count & 7] & last_length_mask(path)) == 0 {
+        return None
+    }
+    let at = prefix_depth(routes, path)?
+    trie_match(routes.nodes, at, path, at)
 }
 
 fn add_method(mut methods: Bytes, from: u64, method: String, mut head: bool) {
@@ -932,28 +1250,58 @@ fn add_method(mut methods: Bytes, from: u64, method: String, mut head: bool) {
 
 /// Appends the Allow value for `path`, or for every route when `all` is set.
 pub fn allow[S: send](r: Router[S], mut out: Bytes, path: List[String], all: bool) {
-    let from = list.len(out)
-    let mut head = false
     if all {
+        let from = list.len(out)
+        let mut head = false
         for method in r.index.method_order {
             add_method(mut out, from, method, mut head)
         }
         return
     }
-    let mut matched: List[(u64, u64)] = list.new()
+    allow_path(r, mut out, segments(path))
+}
+
+fn allow_path[S: send](r: Router[S], mut out: Bytes, path: Path) {
+    let from = list.len(out)
+    let mut head = false
+    let mask = last_length_mask(path)
+    // Order methods by the first matching registration, which may differ
+    // from the most specific one. Keep the usual short list on the stack.
+    let mut matched: List[u64] = list.new()
+    let mut keys: Inline[u64, 8] = [0; 8]
+    let mut n = 0u64
     for i in 0 .. list.len(r.index.method_order) {
         let method = view r.index.method_order[i]
         if method == "CONNECT" {
             continue
         }
-        if let Some(first_key) = trie_min_key(r.index.tables[i].nodes, 0, path, 0) {
-            list.push(mut matched, (first_key, i))
+        if path.count < r.index.tables[i].tail_min
+            && (r.index.tables[i].lengths[path.count & 7] & mask) == 0 {
+            continue
+        }
+        let Some(at) = prefix_depth(r.index.tables[i], path) else {
+            continue
+        }
+        if let Some(first_key) = trie_min_key(r.index.tables[i].nodes, at, path, at) {
+            if list.len(r.index.method_order) <= 8 {
+                let mut pos = n
+                while pos > 0 && keys[pos - 1] > first_key {
+                    keys[pos] = keys[pos - 1]
+                    pos -= 1
+                }
+                keys[pos] = first_key
+                n += 1
+            } else {
+                list.push(mut matched, first_key)
+            }
         }
     }
+    for i in 0 .. n {
+        add_method(mut out, from, r.entries[keys[i]].name.method, mut head)
+    }
     list.sort_ordered(mut matched)
-    for item in matched {
-        let method = view r.index.method_order[item.1]
-        add_method(mut out, from, method, mut head)
+    for key in matched {
+        add_method(mut out, from, r.entries[key].name.method, mut head)
     }
 }
 

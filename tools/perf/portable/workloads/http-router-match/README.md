@@ -23,8 +23,9 @@ and one successful probe per route are pinned by `corpus.sha256`.
 Both engines read the same method and raw path bytes before enabling counters.
 In the dispatch rows they validate the method and path, find a registration,
 extract decoded scalar and tail values in pattern order, and produce Allow
-on a method mismatch. Capture positions are resolved once per registration
-on the Hirsel side. The peer partitions registrations by method and uses
+on a method mismatch. Hirsel uses `dispatch`, reads the captured segments with
+`part` and resolves their positions once per registration. The match row
+uses `route_key` on lists prepared with `request_segments`. The peer partitions registrations by method and uses
 the original registration index as the value. The peer borrows plain input
 and reuses a byte buffer for decoding. A NUL represents an escaped slash
 inside matchit only. This alphabet excludes literal and encoded NUL.

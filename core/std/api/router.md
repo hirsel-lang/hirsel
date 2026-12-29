@@ -22,6 +22,19 @@ limits. `Some(0)` refuses the corresponding work on this route.
 per decoded payload byte for the selected request. A route starts with
 `http.DEFAULT_CHUNK_WORK`.
 
+`request_key(index, method, raw_path)` returns a registration index or
+`None` for a published table. Use `dispatch(router, method, raw_path,
+mut allowed)` to also obtain the decoded segments on a hit. It returns
+`Some((index, path))`. Read segment `i` with `part(path, i)` for
+`0 <= i < path_len(path)`. The path may borrow the request bytes. On a
+miss it returns `None` and appends the matching methods to `allowed`.
+An empty addition means 404. Both operations take a validated method
+and the path without a query. They check the entire path, even after
+a miss. Malformed input gives `BadTarget` and refused storage gives
+`TargetCapacity`. Handle CONNECT authorities and OPTIONS * separately.
+
+For an already decoded list, `route_key(index, method, path)` returns the
+registration index and `select(router, method, path)` returns the entry.
 `request_segments(mut out, raw_path)` splits a raw request path at slashes,
 percent-decodes each segment and appends the segments to `out`. An error
 leaves `out` at its entry length. `allow(router, mut out, path, all)` appends
