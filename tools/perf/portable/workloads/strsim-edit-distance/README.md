@@ -227,7 +227,7 @@ oracle checks, hashing and output are outside the window. Any scalar decoding
 inside the public Hirsel functions remains part of their cost.
 
 Measured on a second host (Core i9-13900, `taskset -c 9`, `setarch x86_64 -R`,
-`HIRSEL_NO_RESIDENT=1`), Hirsel `de506201b406d9cdf4c83efb5ad59bc731839387`
+resident workspace checkers disabled), Hirsel `de506201b406d9cdf4c83efb5ad59bc731839387`
 and GCC 15.2.0. All 48 invocations reported `cpu_atom` as `<not counted>` and
 100% coverage on `cpu_core`. Each cell below is the median of five samples
 after one warmup, alternating engine order. Values are totals for the listed

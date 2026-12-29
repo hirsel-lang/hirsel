@@ -1,6 +1,6 @@
 SHELL := /bin/bash
 export PATH := $(HOME)/.cargo/bin:$(PATH)
-export HIRSEL_NO_RESIDENT := 1
+export HIRSEL_RESIDENT_MAX := 0
 root := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
 cache := $(HOME)/.cache/hirsel-bench-peers/semver-req-resolve
 url := https://codeload.github.com/dtolnay/semver/tar.gz/7625c7aa3f0e8ba21e099d1765bcebcb72aa8816

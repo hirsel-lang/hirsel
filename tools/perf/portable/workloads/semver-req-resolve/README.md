@@ -19,7 +19,7 @@ The measurement target needs hybrid PMU support, user-space perf counters,
 alone to run the oracle without collecting counters.
 
 ```sh
-export HIRSEL_BIN="$HOME/.cache/hirsel/compiler-kit/hirsel" HIRSEL_NO_RESIDENT=1
+export HIRSEL_BIN="$HOME/.cache/hirsel/compiler-kit/hirsel" HIRSEL_RESIDENT_MAX=0
 w="$PWD/tools/perf/portable/workloads/semver-req-resolve"
 d=$(mktemp -d)
 "$HIRSEL_BIN" build "$w/hirsel" --release --frozen --package-store core/vendor \

@@ -4,7 +4,7 @@ SHELL := /bin/bash
 root := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
 export PATH := $(HOME)/.cargo/bin:$(PATH)
 export LC_ALL := C.UTF-8
-export HIRSEL_NO_RESIDENT := 1
+export HIRSEL_RESIDENT_MAX := 0
 export RUSTFLAGS := -C target-cpu=x86-64-v3 -C codegen-units=1
 export CARGO_PROFILE_RELEASE_LTO := fat
 rev := 3b464d115afddedf2271ff7b3d9564aa2103d752

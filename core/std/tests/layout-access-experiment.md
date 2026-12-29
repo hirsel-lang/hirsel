@@ -38,7 +38,7 @@ Times are per process. The counters cover user-mode execution.
 ## Release comparison
 
 A is the baseline from `69344da81b6`. B is the candidate. Both sides used
-the shared self-host kit `6ceb70bdeb91` with `HIRSEL_NO_RESIDENT=1`,
+the shared self-host kit `6ceb70bdeb91` with resident workspace checkers disabled,
 `--release` and `--libraries core`.
 The build command requires the library root to match the kit's capture.
 The scratch packages therefore used the matching core root and listed the

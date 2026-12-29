@@ -4,7 +4,7 @@ SHELL := /bin/bash
 .ONESHELL:
 root := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
 export PATH := $(HOME)/.cargo/bin:$(PATH)
-export HIRSEL_NO_RESIDENT := 1
+export HIRSEL_RESIDENT_MAX := 0
 export LC_ALL := C
 HIRSEL ?= $(HOME)/.cache/hirsel/compiler-kit/hirsel
 xan_rev := b2018678d390cb301c097698861e8184738a7fd3

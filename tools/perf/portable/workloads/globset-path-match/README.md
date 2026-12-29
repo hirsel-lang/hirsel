@@ -54,7 +54,7 @@ the workload. To run just the oracle from the repository root, use a scratch
 directory on the build host.
 
 ```bash
-export HIRSEL_NO_RESIDENT=1
+export HIRSEL_RESIDENT_MAX=0
 w=$PWD/tools/perf/portable/workloads/globset-path-match
 out=$(mktemp -d)
 "$HIRSEL_BIN" build "$w/hirsel" --release --frozen --package-store core/vendor \
@@ -142,7 +142,7 @@ operations returned the same checksums as before.
 
 Measured on a second Intel Core i9-13900 host with Hirsel
 `de506201b406d9cdf4c83efb5ad59bc731839387`, rustc 1.99.0 (b940084d7) and
-`HIRSEL_NO_RESIDENT=1`. Each engine preloads the strings, builds one set
+resident workspace checkers disabled. Each engine preloads the strings, builds one set
 and reserves space for 256 indices. The compile row builds and drops 64
 more sets. Each scan row reuses the first set for four passes. Startup,
 input construction, file reads, oracle work and JSON output lie outside

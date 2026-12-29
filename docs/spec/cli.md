@@ -3485,12 +3485,12 @@ resident workspace checker. Hirsel keeps a per-user registry below the cache
 directory and evicts the longest-idle workspace checker before exceeding the
 default cap of four. Publisher daemons use a separate key and are never evicted.
 
-`HIRSEL_NO_RESIDENT=1` disables resident workspace checkers. With or without them, a build hands
-what it saves to a publisher daemon, and saves it before it ends if no publisher takes it.
-`HIRSEL_RESIDENT_MAX`
-sets the cap, and `HIRSEL_MAX_RESIDENTS` is accepted as an equivalent name. Values
-are clamped to 16. A value of `0` disables new resident checkers. The cap applies
-per user and newly admitted workspaces evict the longest-idle entry when needed.
+With or without resident workspace checkers, a build hands what it saves to a
+publisher daemon, and saves it before it ends if no publisher takes it.
+`HIRSEL_RESIDENT_MAX` sets the cap, and `HIRSEL_MAX_RESIDENTS` is accepted as
+an equivalent name. Values are clamped to 16. A value of `0` disables resident
+workspace checkers. The cap applies per user and newly admitted workspaces
+evict the longest-idle entry when needed.
 
 `HIRSEL_RESIDENT_IDLE_MS` sets the idle timeout in milliseconds for a resident
 workspace checker. The default is 300000 ms and values are capped at 600000 ms.

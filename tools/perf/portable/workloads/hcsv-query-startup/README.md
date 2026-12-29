@@ -12,7 +12,7 @@ The peer build uses `RUSTFLAGS='-C target-cpu=x86-64-v3 -C lto=fat -C codegen-un
 
 ## Timed rows
 
-Cold rows launch 501 fresh processes over the 64 small fixtures. Warm rows stream the 23.9 MB table once after it is resident in page cache. Measurements were collected on 2026-12-29 on test host 5 (13th Gen Intel Core i9-13900, P-core `0` from `0-15`, governor `powersave`, kit `243a7f4e4a`, `HIRSEL_NO_RESIDENT=1`). The release image and `--prof-markers --emit-evidence --json` evidence twin reproduced byte-for-byte (SHA-256 `56644bd6e580bfeaae1fa285d409765e901eef34ffcd109c659ad6ca6f86808f`). Every counter row records `cpu_core=100.00%` with `cpu_atom=<not counted>` across 3 interleaved ABAB pairs in [`measurements.tsv`](measurements.tsv); medians are reported below.
+Cold rows launch 501 fresh processes over the 64 small fixtures. Warm rows stream the 23.9 MB table once after it is resident in page cache. Measurements were collected on 2026-12-29 on test host 5 (13th Gen Intel Core i9-13900, P-core `0` from `0-15`, governor `powersave`, kit `243a7f4e4a`, resident workspace checkers disabled). The release image and `--prof-markers --emit-evidence --json` evidence twin reproduced byte-for-byte (SHA-256 `56644bd6e580bfeaae1fa285d409765e901eef34ffcd109c659ad6ca6f86808f`). Every counter row records `cpu_core=100.00%` with `cpu_atom=<not counted>` across 3 interleaved ABAB pairs in [`measurements.tsv`](measurements.tsv); medians are reported below.
 
 | Row | hcsv wall | xan wall | hcsv instructions | xan instructions | hcsv cycles | xan cycles | hcsv IPC | xan IPC |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

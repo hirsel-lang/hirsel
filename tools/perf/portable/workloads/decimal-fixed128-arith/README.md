@@ -47,7 +47,7 @@ checked result and distinguishes zero divisors from overflow by the operand.
 ## Measurement
 
 Run `bash hirsel-perf/run --measure --rows decimal-fixed128-arith` from
-the extracted bundle on a single pinned P-core with `HIRSEL_NO_RESIDENT=1`.
+the extracted bundle on a single pinned P-core with `HIRSEL_RESIDENT_MAX=0`.
 Both drivers load the shared text array and parsed pairs before enabling the
 perf window. Each pass converts 131,072 texts in `parse-print` or performs
 65,536 operations in one of `add`, `sub`, `mul`, `div`, `rescale` and `compare`.

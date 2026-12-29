@@ -78,7 +78,7 @@ The median ratios of new to old were as follows.
 interleaved pairs (1–5). Each cell below is the independent median of
 the five totals divided by the unit count, rounded to the nearest integer.
 The run used Linux, Intel Core i9-13900 P-core 14, `taskset`,
-`HIRSEL_NO_RESIDENT=1`, Hirsel `243a7f4e4a1d802670a5996f8b933bb875595ead`
+resident workspace checkers disabled, Hirsel `243a7f4e4a1d802670a5996f8b933bb875595ead`
 and rustc 1.99.0. The sibling was idle at the start. The powersave governor
 remained active and other cores were busy, so elapsed times can vary.
 All 36 samples counted both user events at 100% on `cpu_core` with

@@ -3,7 +3,7 @@ SHELL := /bin/bash
 .DELETE_ON_ERROR:
 root := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
 export PATH := $(HOME)/.cargo/bin:$(PATH)
-export HIRSEL_NO_RESIDENT := 1
+export HIRSEL_RESIDENT_MAX := 0
 export LC_ALL := C
 rev := c14f744716272fadeb27a74443cdffa0af35f82f
 target := x86_64-unknown-linux-gnu

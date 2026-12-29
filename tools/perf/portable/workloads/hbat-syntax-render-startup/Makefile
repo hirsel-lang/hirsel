@@ -4,7 +4,7 @@ SHELL := /bin/bash
 root := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
 export PATH := $(HOME)/.cargo/bin:$(PATH)
 export LC_ALL := C
-export HIRSEL_NO_RESIDENT := 1
+export HIRSEL_RESIDENT_MAX := 0
 export RUSTFLAGS := -C target-cpu=x86-64-v3 -C lto=fat -C codegen-units=1
 export CARGO_PROFILE_RELEASE_LTO := fat
 target := x86_64-unknown-linux-gnu
