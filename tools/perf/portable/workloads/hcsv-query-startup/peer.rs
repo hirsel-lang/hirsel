@@ -188,6 +188,15 @@ fn verify(root: &Path, hcsv: &Path, xan: &Path) -> io::Result<()> {
             writeln!(h_answers, "fixture-{file_no:02}:{command}:{}", String::from_utf8_lossy(&ho).replace('\n', "\\n"))?;
             writeln!(x_answers, "fixture-{file_no:02}:{command}:{}", String::from_utf8_lossy(&xo).replace('\n', "\\n"))?;
         }
+        for stats_command in ["stats", "stats-c2"] {
+            let (hs, ho, he) = run(hcsv, &hcsv_args(stats_command, &file), root)?;
+            let (xs, xo, xe) = run(xan, &xan_args(stats_command, &file), root)?;
+            if hs != 0 || xs != 0 || !stats_match(&ho, &xo) {
+                return Err(io::Error::new(io::ErrorKind::Other, format!("fixture stats mismatch {stats_command} fixture={file_no} h={hs} x={xs} hstderr={} xstderr={}", String::from_utf8_lossy(&he), String::from_utf8_lossy(&xe))));
+            }
+            writeln!(h_answers, "fixture-{file_no:02}:{stats_command}:{}", String::from_utf8_lossy(&ho).replace('\n', "\\n"))?;
+            writeln!(x_answers, "fixture-{file_no:02}:{stats_command}:{}", String::from_utf8_lossy(&xo).replace('\n', "\\n"))?;
+        }
     }
     for command in ["count", "headers", "select", "slice", "filter-num", "filter-str"] {
         let (hs, ho, _) = run(hcsv, &hcsv_args(command, &warm), root)?;
