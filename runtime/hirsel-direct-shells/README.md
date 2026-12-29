@@ -1197,9 +1197,11 @@ Insufficient spare or working memory returns `(requested, 2, available)`
 in bytes. Cancellation or step exhaustion sets `status = 1`. All failures
 leave the output unchanged.
 
-The runtime charges one call step, including on refusal. It rounds
-`memory_kib` down to a multiple of `4 * lanes` for the working block count,
-admits `1024 * blocks` bytes, then charges `passes * blocks` additional steps.
+The runtime charges one call step, including on refusal. Invalid parameters and
+insufficient spare cost nothing more. It rounds `memory_kib` down to a multiple of
+`4 * lanes` for the working block count, charges `passes * blocks` additional steps,
+then admits `1024 * blocks` bytes. A call refused for working memory has therefore
+paid for its blocks, as mode 5 of op 236 has.
 The initial hash uses the original memory request. The runtime wipes the
 workspace after hashing and refunds the allocation before returning.
 

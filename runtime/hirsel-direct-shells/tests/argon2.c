@@ -128,7 +128,16 @@ static void refusals(Word ctx, Word *args) {
     hirsel_core_limit_exit(ctx);
 
     assert(hirsel_core_limit_enter(ctx, 32767).ptr);
-    refuse(ctx, 0, args, 0, 32768, 32767);
+    // Three passes over 32 blocks and the call's own step come before the memory.
+    Word bound[6];
+    assert(hirsel_core_step_enter(ctx, (Word)bound, 97));
+    check(hirsel_core_host_io(ctx, 236, 0, args, 0, 42), 32768, 2, 32767, 0);
+    assert(hirsel_core_step_remaining(ctx) == 0);
+    hirsel_core_step_leave(ctx);
+    // Short on both.
+    assert(hirsel_core_step_enter(ctx, (Word)bound, 96));
+    check(hirsel_core_host_io(ctx, 236, 0, args, 0, 42), 0, 0, 0, 1);
+    assert(hirsel_core_step_catch(ctx).caught == 1);
     hirsel_core_limit_exit(ctx);
     Word input = (Word)args, value = 0;
     Value word = {8, 8, 8, 0};
