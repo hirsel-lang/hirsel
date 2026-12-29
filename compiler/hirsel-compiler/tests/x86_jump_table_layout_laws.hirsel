@@ -1,0 +1,156 @@
+fn failing_switch(last: u64) -> ir.Body {
+    let text =
+        #|graph v1
+        #|values 5
+        #|b0(v0):
+        #|  switch v0 [20 -> b1, 21 -> b4, 22 -> b1, 23 -> b2, 25 -> b3, 26 -> b5, 27 -> b6, 28 -> b9, 22 -> b3, 31 -> b8] else b7
+        #|b1:
+        #|  raise bounds
+        #|b2:
+        #|  raise bounds
+        #|b3:
+        #|  raise unwrap
+        #|b4:
+        #|  v1 = const 17
+        #|  return v1
+        #|b5:
+        #|  v2 = const 81
+        #|  return v2
+        #|b6:
+        #|  v3 = const 1001
+        #|  return v3
+        #|b7:
+        #|  raise unwrap
+        #|b8:
+        #|  jump b7
+        #|b9:
+        #|  v4 = const 93
+        #|  return v4
+        #|
+    let mut b = rv_finish(load(text))
+    b.arms[list.len(b.arms) - 1].key = last
+    b.sites = ["keys.hirsel:4:5", "keys.hirsel:5:5", "keys.hirsel:6:5", "keys.hirsel:9:9"]
+    b.raises = [0, 1, 2, 3, 0, 0, 0, 4, 0, 0]
+    take b
+}
+
+// Selection uses Body for a raise. Exercise the same transfers with outlined
+// Fail blocks after checking the original plan, as well as the ordinary path.
+fn outlined_switch(b: ir.Body, v3: bool) -> member.Member {
+    let (take selected, _, take live) = result.unwrap(direct.native_selection(b))
+    assert(direct_check.native_plan(b, selected) == Ok(()))
+    let mut p = take selected
+    for t in [1u64, 2u64, 3u64, 7u64] {
+        let i = p.body[t]
+        let ops = replace(mut p.blocks[i].ops, [])
+        let machine.Term = ops[0] else {
+            fail("missing raise terminator")
+        }
+        p.blocks[i].kind = machine.Fail(inst: int.widen(b.raises[t]) - 1)
+        p.blocks[i].ops = clone(list.slice(ops, 1, list.len(ops)))
+    }
+    let m = result.unwrap(x86_64.encode_target(b, live, take p, 0, v3))
+    assert(direct_check.references([clone(m)], 0) == Ok(()))
+    take m
+}
+
+fn check_switch_result(m: member.Member, key: u64, jumps: u64) {
+    for base in [0x40_0000u64, 0x7F31_2345_6000u64] {
+        let (value, status, count) = byte_run(m, base, [key])
+        assert(count == jumps, "key \(key) made \(count) indirect jumps")
+        let (want, code, site): (u64, u64, String) = match key {
+            20 | 22 => (0u64, 3u64, "keys.hirsel:4:5"),
+            21 => (17, 0, ""),
+            23 => (0, 3, "keys.hirsel:5:5"),
+            25 => (0, 4, "keys.hirsel:6:5"),
+            26 => (81, 0, ""),
+            27 => (1001, 0, ""),
+            28 => (93, 0, ""),
+            _ => (0, 4, "keys.hirsel:9:9"),
+        }
+        assert(value == want && status & 255 == code, "key \(key) gave \(value), \(status)")
+        if code == 0 {
+            assert(status == 0)
+        } else {
+            assert(place_text(m.bytes, (status >> 8) - base) == string.as_bytes(site))
+        }
+    }
+}
+
+@test
+fn x86_dense_switch_keeps_failure_sites_and_trims_forwarded_default_slots() {
+    let b = failing_switch(31)
+    let table = option.unwrap(direct.jump_table(b, 0))
+    assert(direct_check.table_matches(b, table) && table.span == 11)
+    for v3 in [false, true] {
+        for m in [tier_member(b, v3), outlined_switch(b, v3)] {
+            let jump = table_jump(m)
+            let code = code_of(m)
+            let start = jump - 7 + int.widen::[u32, u64](list.word_le(code, jump - 11))
+            assert(start + 9 * 4 == list.len(m.bytes))
+            for key in 20u64 .. 29 {
+                check_switch_result(m, key, 1)
+            }
+            for key in [0u64, 19u64, 29u64, 30u64, 31u64, 32u64, int.U64_MAX] {
+                check_switch_result(m, key, 0)
+            }
+        }
+    }
+}
+
+@test
+fn x86_sparse_failure_arms_keep_the_compare_tree() {
+    let b = failing_switch(10000000)
+    assert(option.is_none(direct.jump_table(b, 0)))
+    let m = tier_member(b, false)
+    for insn in decoded(code_of(m)) {
+        assert(insn.opcode != 0xFF)
+    }
+    let keys: List[u64] = [0, 20, 21, 22, 23, 24, 25, 26, 27, 28, 9999999, 10000000, int.U64_MAX]
+    for key in keys {
+        check_switch_result(m, key, 0)
+    }
+}
+
+fn failing_dispatch(key: u64) -> u64 {
+    match key {
+        0 | 2 => fail("missing field"),
+        1 => 17,
+        3 => fail("invalid field"),
+        4 => 81,
+        5 => 1001,
+        6 => 93,
+        _ => fail("unknown key"),
+    }
+}
+
+@test
+fn x86_failure_dispatch_preserves_distinct_messages() {
+    for (
+        key,
+        message,
+    ) in [
+        (0u64, "missing field"),
+        (2u64, "missing field"),
+        (3u64, "invalid field"),
+        (7u64, "unknown key"),
+        (int.U64_MAX, "unknown key"),
+    ] {
+        let Ok(Error(causes)) = isolate(
+            fn() -> u64 {
+                failing_dispatch(key)
+            },
+        ) else {
+            fail("expected failure for \(key)")
+        }
+        let mut count = 0u64
+        for cause in causes {
+            let Fail(text) = cause.kind else {
+                fail("wrong failure for \(key)")
+            }
+            assert(text == message)
+            count += 1
+        }
+        assert(count == 1)
+    }
+}
