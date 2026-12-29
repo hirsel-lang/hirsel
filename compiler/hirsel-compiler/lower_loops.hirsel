@@ -878,94 +878,6 @@ fn value_of(v: u64) -> ir.ValueId {
     ir.ValueId(id: ir.narrow(v))
 }
 
-// A fixed read through a placed literal or a member pool names read-only image data.  The
-// literal header is initialized before any entry runs, and member.Pool symbols are emitted in
-// the read-only pool, so a load of that header can neither trap nor observe a write.  Keep the
-// key separate from ordinary values because a literal's address is not a HeldWord root.
-type ImmutableDataRef: plain {
-    key: (u64, u64),
-    literal_root: Option[u64]
-}
-
-fn literal_info(b: ir.Body, v: u64) -> Option[(u32, u32)] {
-    for inst in b.insts {
-        if let ir.Literal(result: r, literal: lit, placed: at) = inst
-            && ir.value_name(r) == v
-            && lit < FUNCTION_NUMBER
-            && at != check.NONE {
-            return Some((lit, at))
-        }
-    }
-    None
-}
-
-fn immutable_data_ref(b: ir.Body, a: ir.AddressId) -> Option[ImmutableDataRef] {
-    let row = b.addresses[int.widen(a.id)]
-    // The static table pointer is either the pool cell itself or its first header word.  Do not
-    // classify indexed, byte, lane, dereferenced or otherwise dynamic addresses as invariant.
-    let offset = if row.steps.len == 0 {
-        0u64
-    } else if row.steps.len == 1 {
-        if let ir.Field(n) = b.steps[int.widen(row.steps.start)] && n == 0 {
-            1u64
-        } else {
-            return None
-        }
-    } else {
-        return None
-    }
-    match row.base {
-        // The high range is the mutable shared-data arena.  Its cells are initialized and
-        // updated by runtime calls, so treating one as an image constant would be unsound.
-        ir.DataBase(d) if d < SHARED_DATA => Some(ImmutableDataRef(
-            key: (int.widen(d), offset),
-            literal_root: None,
-        )),
-        ir.DataBase(..) => None,
-        ir.ValueBase(v) => {
-            let (lit, _) = literal_info(b, ir.value_name(v))?
-            Some(ImmutableDataRef(
-                // DataBase ids are kept below the high bit, so literal keys cannot collide.
-                key: (1u64 << 63 | int.widen(lit), offset),
-                literal_root: Some(ir.value_name(v)),
-            ))
-        }
-        ir.SlotBase(..)
-            | ir.BaseAddress(..)
-            | ir.FunctionBase(..)
-            | ir.StackBase
-            | ir.ContextBase => None,
-    }
-}
-
-fn literal_def_in_loop(b: ir.Body, u: Turned, v: u64) -> u64 {
-    if v >= list.len(u.within) || !u.within[v] || v >= list.len(u.def) || u.def[v] == PR_NONE {
-        return PR_NONE
-    }
-    match b.insts[u.def[v]] {
-        ir.Literal(..) => u.def[v],
-        ir.Const(..)
-            | ir.Binary(..)
-            | ir.Compare(..)
-            | ir.Place(..)
-            | ir.Read(..)
-            | ir.Locate(..)
-            | ir.Store(..)
-            | ir.Drop(..)
-            | ir.Tick(..)
-            | ir.Call(..) => PR_NONE,
-    }
-}
-
-fn fresh_data_read(mut w: ir.Body, a: ir.AddressId, mut out: List[ir.Inst]) -> u64 {
-    let r = fresh_value(mut w)
-    ir.push(mut out, ir.Place(address: a, fail: None))
-    ir.push(mut out, ir.Read(result: r, address: a))
-    ir.value_name(r)
-}
-
-// Nested loop headers can choose the same existing preheader.  Coalesce any fixed image read
-// that two loop analyses queued there, keeping the first result and its address setup.
 // A read of the word `offset` bytes past `from`: its address, its place and the read.
 fn fresh_read(mut w: ir.Body, from: u64, offset: u64, mut out: List[ir.Inst]) -> u64 {
     let start = list.len(w.steps)
@@ -4846,8 +4758,6 @@ fn lead_reads(
         let mut hoisted_insts: List[ir.Inst] = ir.empty_list()
         let mut hoisted_origins: List[ir.Origin] = ir.empty_list()
         let mut hoisted_ops = 0u64
-        let mut pre_literals: Map[(u64, u64), u64] = map.new()
-        let mut data_reads: Map[(u64, u64), u64] = map.new()
         let can_hoist_pure = b.task_base == 0 || loop_still
         for t in q.blocks {
             for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
@@ -4879,72 +4789,6 @@ fn lead_reads(
                     }
                     ir.Read(result: r, address: a) => {
                         let name = ir.value_name(r)
-                        if let Some(data) = immutable_data_ref(b, a) {
-                            // A placed literal may itself be local to this conditional block.
-                            // Move that harmless address constant first, then make the single
-                            // fixed read available to every identical lookup in the loop.
-                            let mut root = data.literal_root
-                            if let Some(old_root) = root {
-                                let def = literal_def_in_loop(b, u, old_root)
-                                if def != PR_NONE {
-                                    let ir.Literal(
-                                        result: lr,
-                                        literal: lit,
-                                        placed: at,
-                                    ) = b.insts[def] else {
-                                        continue
-                                    }
-                                    let lit64: u64 = int.widen(lit)
-                                    let at64: u64 = int.widen(at)
-                                    let key: (u64, u64) = (lit64, at64)
-                                    if let Some(prev) = ir.map_get(pre_literals, key) {
-                                        to[old_root] = prev
-                                        gone[def] = true
-                                        hoisted_val[old_root] = true
-                                        root = Some(prev)
-                                        any = true
-                                    } else {
-                                        prepare_lead(b, mut w)
-                                        ir.map_insert(mut pre_literals, key, old_root)
-                                        ir.push(mut hoisted_insts, b.insts[def])
-                                        ir.push(mut hoisted_origins, b.origins[def])
-                                        gone[def] = true
-                                        hoisted_val[old_root] = true
-                                        any = true
-                                    }
-                                    // Keep the original value name when this is the first
-                                    // literal.  A duplicate literal is resolved above.
-                                    let _ = lr
-                                }
-                            }
-                            if let Some(prev) = ir.map_get(data_reads, data.key) {
-                                to[name] = prev
-                                gone[i] = true
-                                hoisted_val[name] = true
-                                any = true
-                                continue
-                            }
-                            // Keep a large loop from trading its existing register budget for
-                            // an unbounded set of cold immutable tables.
-                            if !can_hoist_pure || hoisted_ops >= HOIST_OPS {
-                                continue
-                            }
-                            prepare_lead(b, mut w)
-                            let value = match root {
-                                Some(v) => fresh_read(mut w, pr_resolve(to, v), 0, mut hoisted_insts),
-                                None => fresh_data_read(mut w, a, mut hoisted_insts),
-                            }
-                            ir.map_insert(mut data_reads, data.key, value)
-                            pr_grow(mut to, int.widen(w.values))
-                            to[name] = value
-                            gone[i] = true
-                            hoisted_val[name] = true
-                            any = true
-                            hoisted_ops += 1
-                            ir.push(mut hoisted_origins, ir.origin(0, false, 0))
-                            ir.push(mut hoisted_origins, ir.origin(0, false, 0))
-                            continue
-                        }
                         let mut root = PR_NONE
                         let mut found = lasting(b, s, u, r, a)
                         if let Some(at) = found {
