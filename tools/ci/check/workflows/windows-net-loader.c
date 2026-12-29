@@ -478,9 +478,13 @@ struct options {
     int recv, send, nodelay, enabled, idle, interval, count, exclusive;
 };
 static struct options opts[4];
-static WIN uint64_t open_socket(int family, int type, int protocol) {
-    CHECK(family == 2 && type == 1 && !protocol && created < 2);
+static WIN uint64_t open_socket(int family, int type, int protocol, void *info, unsigned group, unsigned flags) {
+    CHECK(family == 2 && type == 1 && !protocol && !info && !group && flags == 0x81 && created < 2);
     return ++created;
+}
+static WIN int socket_clear_inherit(uint64_t fd, int mask, int flags) {
+    CHECK(fd && fd <= 3 && mask == 1 && flags == 0);
+    return 1;
 }
 static WIN int nonblocking(uint64_t fd, unsigned mode, int *on) {
     CHECK(mode == 0x8004667e && *on == 1);
@@ -632,9 +636,14 @@ static int socket_reset(int fd, int code) {
     if (reset_fd[fd]) last_error = code;
     return reset_fd[fd];
 }
-static WIN uint64_t posix_open(int family, int type, int protocol) {
-    CHECK(family == AF_INET && (type == SOCK_STREAM || type == SOCK_DGRAM) && !protocol);
-    return track_fd(socket(family, type, 0));
+static WIN uint64_t posix_open(int family, int type, int protocol, void *info, unsigned group, unsigned flags) {
+    CHECK(family == AF_INET && (type == SOCK_STREAM || type == SOCK_DGRAM) && !protocol && !info && !group && flags == 0x81);
+    return track_fd(socket(family, type | SOCK_CLOEXEC, 0));
+}
+static WIN int posix_clear_inherit(uint64_t s, int mask, int flags) {
+    checked_fd(s);
+    CHECK(mask == 1 && flags == 0);
+    return 1;
 }
 static WIN int posix_nonblock(uint64_t s, unsigned mode, int *on) {
     CHECK(mode == 0x8004667e && *on == 1);
@@ -707,7 +716,7 @@ static WIN int posix_connect(uint64_t s, struct sockaddr_in *addr, int len) {
     return socket_result(connect(checked_fd(s), (struct sockaddr *)addr, len));
 }
 static WIN uint64_t posix_accept(uint64_t s, struct sockaddr *addr, socklen_t *len) {
-    int fd = socket_result(accept4(checked_fd(s), addr, len, SOCK_NONBLOCK));
+    int fd = socket_result(accept4(checked_fd(s), addr, len, SOCK_NONBLOCK | SOCK_CLOEXEC));
     ++accepts;
     return fd < 0 ? UINT64_MAX : track_fd(fd);
 }
@@ -790,10 +799,28 @@ static WIN int posix_select(int ignored, struct win_set *r, struct win_set *w,
     return rc;
 }
 
+struct nt_unicode_string {
+    uint16_t length, max_length;
+    uint32_t pad;
+    uint16_t *buffer;
+};
+struct nt_object_attributes {
+    uint32_t length, pad0;
+    uint64_t root_directory;
+    struct nt_unicode_string *object_name;
+    uint32_t attributes, pad1;
+    void *security_descriptor;
+    void *security_qos;
+};
+struct nt_io_status_block {
+    uint64_t status;
+    uint64_t information;
+};
+
 // Process tests share the PE mapper, heap and deterministic clock with Net.
 // Handles have distinct read/write ends. Child ends stay inheritable and the
 // parent ends must be cleared before CreateProcessW, even on a failed launch.
-enum kind { READ_END, WRITE_END, NUL_IN, NUL_OUT, PROCESS, THREAD };
+enum kind { READ_END, WRITE_END, NUL_IN, NUL_OUT, PROCESS, THREAD, PIN_DIR, PE_IMAGE };
 struct handle {
     enum kind kind;
     int live, inherit;
@@ -805,11 +832,19 @@ static uint64_t parent[3], process;
 static char echo[4];
 static unsigned written, consumed, peeks, nowait, cancelled_waits;
 static uint64_t blocked_at, reply_at;
+static void *active_attr_list;
+static uint64_t attr_handles[3];
+static int attr_updated;
 
 static uint64_t issue(enum kind kind) {
     CHECK(++issued < sizeof table / sizeof *table);
     table[issued] = (struct handle){kind, 1, 1, 0};
     return issued;
+}
+static uint64_t issue_noinherit(enum kind kind) {
+    uint64_t h = issue(kind);
+    table[h].inherit = 0;
+    return h;
 }
 static struct handle *live(uint64_t h) {
     CHECK(h && h <= issued && table[h].live);
@@ -826,7 +861,7 @@ static WIN int attributes(const char *path, int level, unsigned *out) {
     return 1;
 }
 static WIN int wide(unsigned cp, unsigned flags, char *src, int len, char *dst, int room) {
-    CHECK(cp == 65001 && flags == 8 && len > 0 && src[len - 1] == 0);
+    CHECK(cp == 65001 && flags == 8 && len > 0);
     iconv_t conv = iconv_open("UTF-16LE", "UTF-8");
     CHECK(conv != (iconv_t)-1);
     size_t left = len, avail = 2 * room;
@@ -834,15 +869,85 @@ static WIN int wide(unsigned cp, unsigned flags, char *src, int len, char *dst, 
     iconv_close(conv);
     return rc == (size_t)-1 ? 0 : room - avail / 2;
 }
+static WIN int wide_to_utf8(unsigned cp, unsigned flags, char *src, int wchars,
+                            char *dst, int room, const char *def, int *used) {
+    CHECK(cp == 65001 && flags == 0x80 && wchars > 0 && dst && room > 0 && !def && !used);
+    iconv_t conv = iconv_open("UTF-8", "UTF-16LE");
+    CHECK(conv != (iconv_t)-1);
+    size_t left = (size_t)wchars * 2, avail = (size_t)room;
+    size_t rc = iconv(conv, &src, &left, &dst, &avail);
+    iconv_close(conv);
+    return rc == (size_t)-1 ? 0 : (int)((size_t)room - avail);
+}
 static void security(const uint64_t *attr) {
     CHECK(attr && attr[0] == 24 && attr[1] == 0 && attr[2] == 1);
 }
 static WIN uint64_t nul(const char *path, unsigned access, unsigned share, uint64_t *attr,
                         unsigned disposition, unsigned flags, uint64_t tpl) {
+    if (flags == 0x02200000) {
+        CHECK(!attr && !tpl && share == 7 && disposition == 3 && access == 0x001000A1);
+        CHECK(!strcmp(path, ".") || !strcmp(path, ".\\sub"));
+        return issue_noinherit(PIN_DIR);
+    }
     security(attr);
     CHECK(!strcmp(path, "NUL") && share == 3 && disposition == 3 && !flags && !tpl);
     CHECK(access == 0x80000000 || access == 0x40000000);
     return issue(access == 0x80000000 ? NUL_IN : NUL_OUT);
+}
+static WIN int exec_dir_info(uint64_t h, unsigned *out) {
+    CHECK(live(h)->kind == PIN_DIR && out);
+    memset(out, 0, 52);
+    out[0] = 0x10;
+    return 1;
+}
+static WIN uint32_t exec_nt_open(uint64_t *out_h, uint32_t access, struct nt_object_attributes *oa,
+                                 struct nt_io_status_block *iosb, uint64_t *alloc_size, uint32_t attrs,
+                                 uint32_t share, uint32_t disp, uint32_t opts, void *ea, uint32_t ea_len) {
+    CHECK(out_h && oa && oa->length == 48 && oa->attributes == 0x1040 && iosb && !alloc_size && !ea && !ea_len);
+    CHECK(live(oa->root_directory)->kind == PIN_DIR && disp == 1 && share == 7 && (opts & 1));
+    CHECK(oa->object_name);
+    if (oa->object_name->length > 0) {
+        static const uint16_t sub_w[3] = {'s', 'u', 'b'};
+        CHECK(oa->object_name->length == 6 && !memcmp(oa->object_name->buffer, sub_w, 6));
+    }
+    *out_h = issue_noinherit(PIN_DIR);
+    return 0;
+}
+static WIN uint64_t exec_open_pe(const uint16_t *path, unsigned access, unsigned share, void *attr,
+                                 unsigned disposition, unsigned flags, uint64_t tpl) {
+    CHECK(path && access == 0x80000000 && share == 7 && !attr && disposition == 3 && flags == 0x80 && !tpl);
+    return issue_noinherit(PE_IMAGE);
+}
+static WIN int exec_seek(uint64_t h, int64_t to, int64_t *at, unsigned whence) {
+    struct handle *entry = live(h);
+    CHECK(entry->kind == PE_IMAGE && whence == 0 && to >= 0 && to <= 68);
+    entry->code = (unsigned)to;
+    if (at) *at = to;
+    return 1;
+}
+static WIN int exec_init_attr(void *list, unsigned count, unsigned flags, size_t *size) {
+    CHECK(count == 1 && !flags && size);
+    if (!list) {
+        *size = 64;
+        last_error = 122;
+        return 0;
+    }
+    CHECK(*size >= 64 && !active_attr_list);
+    active_attr_list = list;
+    attr_updated = 0;
+    return 1;
+}
+static WIN int exec_update_attr(void *list, unsigned flags, uint64_t attr, const uint64_t *val,
+                                size_t size, void *prev, size_t *ret_size) {
+    CHECK(list && list == active_attr_list && !flags && attr == 0x20002 && val && size == 24 && !prev && !ret_size);
+    memcpy(attr_handles, val, sizeof attr_handles);
+    attr_updated = 1;
+    return 1;
+}
+static WIN void exec_delete_attr(void *list) {
+    CHECK(list && list == active_attr_list);
+    active_attr_list = NULL;
+    attr_updated = 0;
 }
 static WIN int create_pipe(uint64_t *r, uint64_t *w, uint64_t *attr, unsigned size) {
     security(attr);
@@ -870,8 +975,9 @@ static WIN int launch_process(const char16_t *image, char16_t *cmd, void *pa, vo
     static const char16_t image_name[] = u"target/é child.exe";
     static const char16_t line[] = u"\"target/é child.exe\" \"go\" \"a b\" \"\" \"end\\\\\" \"x\\\\\\\"y\" \"é\"";
     static const char16_t block[] = u"FIXED=yes\0USER=value\0";
-    CHECK(!pa && !ta && inherit == 1 && flags == 0x400 && image != cmd);
-    CHECK(si[0] == 104 && si[7] == (UINT64_C(0x100) << 32));
+    CHECK(!pa && !ta && inherit == 1 && flags == 0x80400 && image != cmd);
+    CHECK(si[0] == 112 && si[7] == (UINT64_C(0x100) << 32));
+    CHECK(active_attr_list && attr_updated && (void *)si[13] == active_attr_list);
     if (task_guest) {
         CHECK(!memcmp(image, u"target/windows-pipe-child.exe", sizeof u"target/windows-pipe-child.exe"));
         CHECK(!memcmp(cmd, u"\"target/windows-pipe-child.exe\"", sizeof u"\"target/windows-pipe-child.exe\""));
@@ -890,7 +996,7 @@ static WIN int launch_process(const char16_t *image, char16_t *cmd, void *pa, vo
     for (unsigned i = 0; i < 3; i++) {
         uint64_t h = si[10 + i];
         struct handle *child = live(h);
-        CHECK(child->inherit);
+        CHECK(child->inherit && h == attr_handles[i]);
         if (task_guest ? i < 2 : smoke ? i == 1 : attempts < 2) {
             CHECK(child->kind == (i ? WRITE_END : READ_END));
             parent[i] = i ? h - 1 : h + 1;
@@ -942,7 +1048,24 @@ static WIN int peek_pipe(uint64_t h, void *buf, unsigned len, unsigned *n, unsig
     return 1;
 }
 static WIN int read_pipe(uint64_t h, char *dst, unsigned len, unsigned *n, void *over) {
-    CHECK(!over && live(h)->kind == READ_END);
+    struct handle *entry = live(h);
+    if (entry->kind == PE_IMAGE) {
+        static const unsigned char pe_hdr[68] = {
+            'M', 'Z', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 64, 0, 0, 0,
+            'P', 'E', 0, 0,
+        };
+        CHECK(!over && n && entry->code <= sizeof pe_hdr);
+        unsigned avail = (unsigned)(sizeof pe_hdr - entry->code);
+        unsigned take = len < avail ? len : avail;
+        memcpy(dst, pe_hdr + entry->code, take);
+        entry->code += take;
+        *n = take;
+        return 1;
+    }
+    CHECK(!over && entry->kind == READ_END);
     ++reads;
     if (task_guest) {
         CHECK(h == parent[1] && attempts == 1 && written == 1 && !consumed && len == 1);
@@ -995,7 +1118,7 @@ static WIN int terminate(uint64_t h, unsigned code) {
 static WIN void exec_finish(unsigned status) {
     if (status) { fprintf(stderr, "Exec guest exit %u (%u launches, %u handles open)\n",
                           status, attempts, issued - retired); exit(1); }
-    CHECK(issued == retired && clears == pipes);
+    CHECK(issued == retired && clears == pipes && !active_attr_list);
     if (smoke) {
         CHECK(attempts == 1 && pipes == 1 && waits == 1 && exits == 1 && reads == 2);
     } else {
@@ -2040,7 +2163,7 @@ static WIN void task_finish(unsigned status) {
     }
     if (exec_guest) {
         CHECK(fibers == 2 && deleted == fibers && attempts == 2 && exits == 1);
-        CHECK(pipes == 4 && clears == pipes && nowait == 2 && retired == issued);
+        CHECK(pipes == 4 && clears == pipes && nowait == 2 && retired == issued && !active_attr_list);
         CHECK(written == 2 && writes == 3 && reads == 1 && peeks >= 4);
         CHECK(kills == 1 && cancelled_waits && sleeps && ticks < 20000000);
         printf("Win64 Tasks+Exec: %u checks, %u switches, %u polls, %u peeks, "
@@ -2162,12 +2285,16 @@ static char *native_path(const char *path, char *out, int opening) {
     for (size_t i = cut; i <= n; ++i) out[base + i - cut] = path[i] == '\\' ? '/' : path[i];
     if (opening && out[base]) {
         char parent[PATH_MAX], real[PATH_MAX], root[PATH_MAX];
-        strcpy(parent, out);
-        *strrchr(parent, '/') = 0;
         CHECK(realpath(dir_mounts[at].grant, root));
-        if (realpath(parent, real)) {
-            size_t length = strlen(root);
-            CHECK(!strncmp(real, root, length) && (!real[length] || real[length] == '/'));
+        if (!strcmp(out, dir_mounts[at].grant)) {
+            if (realpath(out, real)) CHECK(!strcmp(real, root));
+        } else {
+            strcpy(parent, out);
+            *strrchr(parent, '/') = 0;
+            if (realpath(parent, real)) {
+                size_t length = strlen(root);
+                CHECK(!strncmp(real, root, length) && (!real[length] || real[length] == '/'));
+            }
         }
     }
     return out;
@@ -2204,25 +2331,81 @@ static WIN int dir_attributes(const char *path, int level, unsigned *out) {
     if (S_ISLNK(st.st_mode)) ++link_looks;
     return 1;
 }
+struct dir_fd_slot {
+    int active;
+    int is_dir;
+    int is_link;
+    char path[1024];
+    DIR *enum_dir;
+};
+static struct dir_fd_slot dir_slots[FD_SETSIZE];
+
+static uint32_t errno_to_ntstatus(int err) {
+    switch (err) {
+    case ENOENT: return 0xC0000034;
+    case ENOTDIR: return 0xC0000103;
+    case EISDIR: return 0xC00000BA;
+    case EEXIST: return 0xC0000035;
+    case ENOTEMPTY: return 0xC0000101;
+    case ELOOP: return 0xC000050B;
+    case ENAMETOOLONG: return 0xC0000106;
+    case ENOSPC: return 0xC000007F;
+    case EBADF: return 0xC0000008;
+    case EINVAL: return 0xC000000D;
+    default: return 0xC0000022;
+    }
+}
+static WIN uint32_t dir_nt_to_dos(uint32_t status) {
+    switch (status) {
+    case 0xC0000034: return 2;
+    case 0xC000003A: return 3;
+    case 0xC0000035: return 183;
+    case 0xC0000101: return 145;
+    case 0xC0000008: return 6;
+    default: return 5;
+    }
+}
+static void record_dir_slot(int fd, const char *path, int is_dir, int is_link) {
+    CHECK(fd >= 0 && fd < FD_SETSIZE && strlen(path) < sizeof dir_slots[fd].path);
+    dir_slots[fd].active = 1;
+    dir_slots[fd].is_dir = is_dir;
+    dir_slots[fd].is_link = is_link;
+    strcpy(dir_slots[fd].path, path);
+    dir_slots[fd].enum_dir = NULL;
+}
 static WIN uint64_t dir_open(const char *path, unsigned access, unsigned share, void *security,
                              unsigned disposition, unsigned flags, void *template) {
     char name[PATH_MAX];
     struct stat st;
-    CHECK(!security && !template && disposition >= 1 && disposition <= 4);
+    CHECK(!security && !template && disposition == 3 && (flags & 0x02200000) == 0x02200000);
     native_path(path, name, 1);
-    int found = !lstat(name, &st);
-    if (found && S_ISLNK(st.st_mode)) CHECK(flags & 0x200000);
-    if (found && S_ISDIR(st.st_mode) && !(flags & 0x2000000)) { last_error = 5; return -1; }
-    static const int how[] = {0, O_CREAT | O_EXCL, O_CREAT | O_TRUNC, 0, O_CREAT};
-    int mode = !access ? O_PATH | O_NOFOLLOW : how[disposition] |
-               ((access & 0x80000000) && !(access & 0x7fffffff) ? O_RDONLY : access & 0x80000000 ? O_RDWR : O_WRONLY);
-    int fd = open(name, mode | O_CLOEXEC, 0600);
+    if (lstat(name, &st)) { dos_error(); return -1; }
+    int fd;
+    if (S_ISLNK(st.st_mode)) {
+        ++link_looks;
+        fd = open(name, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    } else if (S_ISDIR(st.st_mode)) {
+        fd = open(name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    } else {
+        fd = open(name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    }
     if (fd < 0) { dos_error(); return -1; }
+    record_dir_slot(fd, name, S_ISDIR(st.st_mode), S_ISLNK(st.st_mode));
     ++files;
     return FILE_BASE + fd;
 }
 static WIN int dir_close(uint64_t h) {
-    CHECK(h >= FILE_BASE && !close(h - FILE_BASE));
+    CHECK(h >= FILE_BASE);
+    int fd = (int)(h - FILE_BASE);
+    if (fd >= 0 && fd < FD_SETSIZE && dir_slots[fd].active) {
+        if (dir_slots[fd].enum_dir) {
+            CHECK(!closedir(dir_slots[fd].enum_dir));
+            dir_slots[fd].enum_dir = NULL;
+            ++finds_closed;
+        }
+        dir_slots[fd].active = 0;
+    }
+    CHECK(!close(fd));
     ++files_closed;
     return 1;
 }
@@ -2231,7 +2414,9 @@ static WIN int dir_information(uint64_t h, unsigned *out) {
     CHECK(!fstat(h - FILE_BASE, &st));
     uint64_t time = dos_time(&st);
     memset(out, 0xaa, 52);
-    out[0] = S_ISLNK(st.st_mode) ? 0x410 : dos_attributes(NULL, &st);
+    out[0] = S_ISLNK(st.st_mode) ? 0x410
+        : S_ISDIR(st.st_mode) ? 0x10
+        : (st.st_mode & 0200) ? 0x80 : 0x01;
     memcpy(out + 5, &time, 8);
     out[7] = st.st_dev;
     out[8] = 0;
@@ -2258,50 +2443,237 @@ static WIN int dir_seek(uint64_t h, int64_t to, int64_t *at, unsigned whence) {
     if (at) *at = now;
     return 1;
 }
-static int next_name(DIR *d, unsigned *out) {
-    struct dirent *e = readdir(d);
-    if (!e) { last_error = 18; return 0; }
+static int decode_utf16_name(const uint16_t *buf, size_t byte_len, char *out, size_t room) {
+    if (!byte_len) { out[0] = 0; return 0; }
+    if (byte_len & 1) return -1;
+    iconv_t conv = iconv_open("UTF-8", "UTF-16LE");
+    CHECK(conv != (iconv_t)-1);
+    char *in = (char *)buf;
+    char *dst = out;
+    size_t left = byte_len, avail = room - 1;
+    size_t rc = iconv(conv, &in, &left, &dst, &avail);
+    iconv_close(conv);
+    if (rc == (size_t)-1 || left) return -1;
+    *dst = 0;
+    return (int)(dst - out);
+}
+static WIN uint32_t dir_nt_create_file(
+    uint64_t *out_handle, uint32_t access, struct nt_object_attributes *oa,
+    struct nt_io_status_block *iosb, uint64_t *alloc_size, uint32_t file_attrs,
+    uint32_t share, uint32_t disp, uint32_t opts, void *ea, uint32_t ea_len) {
+    CHECK(out_handle && oa && oa->length == 48 && oa->object_name && iosb && !alloc_size && !ea && !ea_len);
+    CHECK(oa->root_directory >= FILE_BASE);
+    int root_fd = (int)(oa->root_directory - FILE_BASE);
+    CHECK(root_fd >= 0 && root_fd < FD_SETSIZE && dir_slots[root_fd].active && dir_slots[root_fd].is_dir);
+
+    char rel[1024];
+    int rel_len = decode_utf16_name(oa->object_name->buffer, oa->object_name->length, rel, sizeof rel);
+    if (rel_len < 0) return 0xC0000033;
+
+    if (rel_len == 0) {
+        CHECK(disp == 1);
+        int fd = openat(root_fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (fd < 0) return errno_to_ntstatus(errno);
+        record_dir_slot(fd, dir_slots[root_fd].path, 1, 0);
+        ++files;
+        *out_handle = FILE_BASE + fd;
+        return 0;
+    }
+
+    int dont_reparse = (oa->attributes & 0x1000) != 0;
+    int open_reparse = (opts & 0x00200000) != 0;
+    int want_dir = (opts & 0x00000001) != 0;
+    int want_nondir = (opts & 0x00000040) != 0;
+
+    int cur_fd = root_fd;
+    char cur_path[1024];
+    strcpy(cur_path, dir_slots[root_fd].path);
+
+    char *p = rel;
+    while (1) {
+        char *sep = strchr(p, '\\');
+        if (!sep) break;
+        *sep = 0;
+        CHECK(*p && strcmp(p, ".") && strcmp(p, "..") && !strchr(p, '/'));
+        struct stat st;
+        if (fstatat(cur_fd, p, &st, AT_SYMLINK_NOFOLLOW)) {
+            int err = errno;
+            if (cur_fd != root_fd) close(cur_fd);
+            return err == ENOENT ? 0xC000003A : errno_to_ntstatus(err);
+        }
+        if (S_ISLNK(st.st_mode)) {
+            ++link_looks;
+            CHECK(dont_reparse);
+            if (cur_fd != root_fd) close(cur_fd);
+            return 0xC000050B;
+        }
+        if (!S_ISDIR(st.st_mode)) {
+            if (cur_fd != root_fd) close(cur_fd);
+            return 0xC0000103;
+        }
+        int next_fd = openat(cur_fd, p, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (cur_fd != root_fd) close(cur_fd);
+        if (next_fd < 0) return errno_to_ntstatus(errno);
+        cur_fd = next_fd;
+        CHECK(strlen(cur_path) + 1 + strlen(p) < sizeof cur_path);
+        strcat(cur_path, "/");
+        strcat(cur_path, p);
+        p = sep + 1;
+    }
+
+    CHECK(*p && strcmp(p, ".") && strcmp(p, "..") && !strchr(p, '/'));
+    CHECK(strlen(cur_path) + 1 + strlen(p) < sizeof cur_path);
+    char leaf_path[1024];
+    snprintf(leaf_path, sizeof leaf_path, "%s/%s", cur_path, p);
+
     struct stat st;
-    CHECK(!fstatat(dirfd(d), e->d_name, &st, AT_SYMLINK_NOFOLLOW) && strlen(e->d_name) < 260);
-    memset(out, 0, 320);
-    out[0] = S_ISLNK(st.st_mode) ? 0x410 : dos_attributes(NULL, &st);
-    strcpy((char *)out + 44, e->d_name);
-    return 1;
+    int exists = !fstatat(cur_fd, p, &st, AT_SYMLINK_NOFOLLOW);
+    if (exists && S_ISLNK(st.st_mode)) {
+        ++link_looks;
+        if (dont_reparse) {
+            if (cur_fd != root_fd) close(cur_fd);
+            return 0xC000050B;
+        }
+        CHECK(open_reparse);
+        if (disp == 2) {
+            if (cur_fd != root_fd) close(cur_fd);
+            return 0xC0000035;
+        }
+        int fd = openat(cur_fd, p, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+        int err = errno;
+        if (cur_fd != root_fd) close(cur_fd);
+        if (fd < 0) return errno_to_ntstatus(err);
+        record_dir_slot(fd, leaf_path, 0, 1);
+        ++files;
+        *out_handle = FILE_BASE + fd;
+        return 0;
+    }
+
+    uint32_t status = 0;
+    int fd = -1;
+    int is_dir = 0;
+    if (want_dir && disp == 2) {
+        if (mkdirat(cur_fd, p, 0700) < 0) status = errno_to_ntstatus(errno);
+        else {
+            fd = openat(cur_fd, p, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (fd < 0) status = errno_to_ntstatus(errno);
+            is_dir = 1;
+        }
+    } else if (want_dir) {
+        CHECK(disp == 1);
+        if (!exists) status = 0xC0000034;
+        else if (!S_ISDIR(st.st_mode)) status = 0xC0000103;
+        else {
+            fd = openat(cur_fd, p, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (fd < 0) status = errno_to_ntstatus(errno);
+            is_dir = 1;
+        }
+    } else if (exists && S_ISDIR(st.st_mode)) {
+        if (want_nondir) status = 0xC00000BA;
+        else if (disp == 2) status = 0xC0000035;
+        else {
+            fd = openat(cur_fd, p, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (fd < 0) status = errno_to_ntstatus(errno);
+            is_dir = 1;
+        }
+    } else {
+        int oflags = disp == 1 ? 0
+                   : disp == 2 ? (O_CREAT | O_EXCL)
+                   : disp == 3 ? O_CREAT
+                   : disp == 5 ? (O_CREAT | O_TRUNC) : -1;
+        CHECK(oflags >= 0);
+        int want_r = (access & 0x01) != 0;
+        int want_w = (access & 0x02) != 0;
+        int amode = (want_r && want_w) ? O_RDWR : want_w ? O_WRONLY : O_RDONLY;
+        mode_t mode = (file_attrs & 1) ? 0400 : 0600;
+        fd = openat(cur_fd, p, amode | oflags | O_NOFOLLOW | O_CLOEXEC, mode);
+        if (fd < 0) status = errno_to_ntstatus(errno);
+    }
+
+    if (cur_fd != root_fd) close(cur_fd);
+    if (status) return status;
+    record_dir_slot(fd, leaf_path, is_dir, 0);
+    ++files;
+    *out_handle = FILE_BASE + fd;
+    return 0;
 }
-static WIN DIR *dir_first(const char *pattern, unsigned *out) {
-    char name[PATH_MAX];
-    native_path(pattern, name, 1);
-    size_t n = strlen(name);
-    CHECK(n > 2 && !strcmp(name + n - 2, "/*"));
-    name[n - 2] = 0;
-    DIR *d = opendir(name);
-    if (!d) { dos_error(); return (DIR *)-1; }
-    ++finds;
-    CHECK(next_name(d, out));
-    return d;
+static WIN uint32_t dir_nt_query_dir(
+    uint64_t h, uint64_t event, void *apc, void *apc_ctx,
+    struct nt_io_status_block *iosb, void *buf, uint32_t buf_len,
+    uint32_t info_class, uint8_t single, void *mask, uint8_t restart) {
+    CHECK(!event && !apc && !apc_ctx && iosb && buf && buf_len >= 68 && info_class == 1 && single == 1 && !mask && !restart);
+    CHECK(h >= FILE_BASE);
+    int fd = (int)(h - FILE_BASE);
+    CHECK(fd >= 0 && fd < FD_SETSIZE && dir_slots[fd].active && dir_slots[fd].is_dir);
+    if (!dir_slots[fd].enum_dir) {
+        int dup_fd = dup(fd);
+        CHECK(dup_fd >= 0);
+        dir_slots[fd].enum_dir = fdopendir(dup_fd);
+        CHECK(dir_slots[fd].enum_dir);
+        ++finds;
+    }
+    struct dirent *e = readdir(dir_slots[fd].enum_dir);
+    if (!e) return 0x80000006;
+    struct stat st;
+    CHECK(!fstatat(fd, e->d_name, &st, AT_SYMLINK_NOFOLLOW));
+    memset(buf, 0, 64);
+    uint32_t attrs = S_ISLNK(st.st_mode) ? 0x410
+        : S_ISDIR(st.st_mode) ? 0x10
+        : (st.st_mode & 0200) ? 0x80 : 0x01;
+    int wchars = wide(65001, 8, e->d_name, (int)strlen(e->d_name), (char *)buf + 64, (int)(buf_len - 64) / 2);
+    CHECK(wchars > 0);
+    uint32_t name_bytes = (uint32_t)wchars * 2;
+    memcpy((char *)buf + 56, &attrs, 4);
+    memcpy((char *)buf + 60, &name_bytes, 4);
+    return 0;
 }
-static WIN int dir_next(DIR *d, unsigned *out) { return next_name(d, out); }
-static WIN int dir_done(DIR *d) { CHECK(!closedir(d)); ++finds_closed; return 1; }
+static WIN uint32_t dir_nt_set_info(
+    uint64_t h, struct nt_io_status_block *iosb, const void *buf, uint32_t buf_len, uint32_t info_class) {
+    CHECK(h >= FILE_BASE && iosb && buf);
+    int fd = (int)(h - FILE_BASE);
+    CHECK(fd >= 0 && fd < FD_SETSIZE && dir_slots[fd].active);
+    if (info_class == 4) { // FileBasicInformation
+        CHECK(buf_len >= 40);
+        uint32_t attrs;
+        memcpy(&attrs, (const char *)buf + 32, 4);
+        if (!(attrs & 1) && !dir_slots[fd].is_link) {
+            CHECK(!fchmod(fd, dir_slots[fd].is_dir ? 0700 : 0600));
+        }
+        return 0;
+    }
+    if (info_class == 13) { // FileDispositionInformation
+        CHECK(buf_len >= 1 && ((const uint8_t *)buf)[0] == 1 && !dir_slots[fd].is_link);
+        int rc = dir_slots[fd].is_dir ? rmdir(dir_slots[fd].path) : unlink(dir_slots[fd].path);
+        if (rc < 0) return errno_to_ntstatus(errno);
+        return 0;
+    }
+    if (info_class == 10) { // FileRenameInformation
+        CHECK(buf_len >= 20 && !dir_slots[fd].is_link);
+        uint8_t replace = ((const uint8_t *)buf)[0];
+        uint64_t dst_root_h;
+        uint32_t name_bytes;
+        memcpy(&dst_root_h, (const char *)buf + 8, 8);
+        memcpy(&name_bytes, (const char *)buf + 16, 4);
+        CHECK(dst_root_h >= FILE_BASE && name_bytes > 0 && 20 + name_bytes <= buf_len);
+        int dst_fd = (int)(dst_root_h - FILE_BASE);
+        CHECK(dst_fd >= 0 && dst_fd < FD_SETSIZE && dir_slots[dst_fd].active && dir_slots[dst_fd].is_dir);
+        char leaf[512];
+        int leaf_len = decode_utf16_name((const uint16_t *)((const char *)buf + 20), name_bytes, leaf, sizeof leaf);
+        CHECK(leaf_len > 0 && !strchr(leaf, '/') && !strchr(leaf, '\\') && strcmp(leaf, ".") && strcmp(leaf, ".."));
+        char dst_path[1024];
+        CHECK(strlen(dir_slots[dst_fd].path) + 1 + strlen(leaf) < sizeof dst_path);
+        snprintf(dst_path, sizeof dst_path, "%s/%s", dir_slots[dst_fd].path, leaf);
+        int rc = renameat2(AT_FDCWD, dir_slots[fd].path, AT_FDCWD, dst_path, replace ? 0 : RENAME_NOREPLACE);
+        if (rc < 0) return errno_to_ntstatus(errno);
+        strcpy(dir_slots[fd].path, dst_path);
+        return 0;
+    }
+    CHECK(0 && "unexpected NtSetInformationFile class");
+    return 0xC000000D;
+}
 static WIN int dir_make(const char *path, void *security) {
     char name[PATH_MAX];
     return !mkdir(native_path(path, name, 1), 0700) || dos_error();
-}
-static WIN int dir_unmake(const char *path) {
-    char name[PATH_MAX];
-    return !rmdir(native_path(path, name, 1)) || dos_error();
-}
-static WIN int dir_unlink(const char *path) {
-    char name[PATH_MAX];
-    return !unlink(native_path(path, name, 1)) || dos_error();
-}
-static WIN int dir_move(const char *from, const char *to, unsigned flags) {
-    char a[PATH_MAX], b[PATH_MAX];
-    return !rename(native_path(from, a, 1), native_path(to, b, 1)) || dos_error();
-}
-static WIN int dir_mark(const char *path, unsigned attributes) {
-    char name[PATH_MAX];
-    struct stat st;
-    return !lstat(native_path(path, name, 1), &st) || dos_error();
 }
 static unsigned entries_left(const char *path) {
     struct dirent *e;
@@ -2498,9 +2870,10 @@ static void *thunk(const char *name) {
     static const struct { const char *name; void *fn; } dir_imports[] = {
         {"GetFileAttributesExA", dir_attributes}, {"CreateFileA", dir_open}, {"CloseHandle", dir_close},
         {"GetFileInformationByHandle", dir_information}, {"ReadFile", dir_read}, {"WriteFile", dir_write},
-        {"SetFilePointerEx", dir_seek}, {"FindFirstFileA", dir_first}, {"FindNextFileA", dir_next},
-        {"FindClose", dir_done}, {"CreateDirectoryA", dir_make}, {"RemoveDirectoryA", dir_unmake},
-        {"DeleteFileA", dir_unlink}, {"MoveFileExA", dir_move}, {"SetFileAttributesA", dir_mark},
+        {"SetFilePointerEx", dir_seek}, {"CreateDirectoryA", dir_make},
+        {"MultiByteToWideChar", wide}, {"WideCharToMultiByte", wide_to_utf8},
+        {"NtCreateFile", dir_nt_create_file}, {"NtQueryDirectoryFile", dir_nt_query_dir},
+        {"NtSetInformationFile", dir_nt_set_info}, {"RtlNtStatusToDosError", dir_nt_to_dos},
         {"GetLastError", error}, {"ExitProcess", dir_finish},
     };
     if (ambient_host_guest && !strcmp(name, "GetStdHandle")) return std_handle;
@@ -2581,7 +2954,12 @@ static void *thunk(const char *name) {
             if (!strcmp(name, task_imports[i].name)) return task_imports[i].fn;
     static const struct { const char *name; void *fn; } exec_imports[] = {
         {"GetFileAttributesExA", attributes}, {"MultiByteToWideChar", wide},
-        {"CreateFileA", nul}, {"CreatePipe", create_pipe}, {"SetHandleInformation", clear_inherit},
+        {"CreateFileA", nul}, {"CreateFileW", exec_open_pe}, {"SetFilePointerEx", exec_seek},
+        {"GetFileInformationByHandle", exec_dir_info}, {"NtCreateFile", exec_nt_open},
+        {"InitializeProcThreadAttributeList", exec_init_attr},
+        {"UpdateProcThreadAttribute", exec_update_attr},
+        {"DeleteProcThreadAttributeList", exec_delete_attr},
+        {"CreatePipe", create_pipe}, {"SetHandleInformation", clear_inherit},
         {"SetNamedPipeHandleState", set_pipe_mode},
         {"CreateProcessW", launch_process}, {"ReadFile", read_pipe}, {"WriteFile", write_pipe},
         {"PeekNamedPipe", peek_pipe}, {"GetLastError", error}, {"CloseHandle", exec_close},
@@ -2598,7 +2976,8 @@ static void *thunk(const char *name) {
         if (!strcmp(name, "ExitProcess")) return direct_finish;
     }
     static const struct { const char *name; void *fn; } loop_imports[] = {
-        {"socket", posix_open}, {"ioctlsocket", posix_nonblock}, {"closesocket", posix_close},
+        {"WSASocketW", posix_open}, {"SetHandleInformation", posix_clear_inherit},
+        {"ioctlsocket", posix_nonblock}, {"closesocket", posix_close},
         {"setsockopt", posix_option}, {"getsockopt", posix_get_option}, {"bind", posix_bind},
         {"getsockname", posix_name}, {"getpeername", posix_peer}, {"listen", posix_listen},
         {"connect", posix_connect}, {"accept", posix_accept}, {"send", posix_send},
@@ -2615,7 +2994,8 @@ static void *thunk(const char *name) {
         {"CreateThread", create_thread}, {"WaitForSingleObject", wait_thread},
         {"CloseHandle", close_handle}, {"WSAStartup", startup}, {"WSACleanup", cleanup}, {"WSAGetLastError", error},
         {"inet_pton", literal}, {"getaddrinfo", lookup}, {"freeaddrinfo", free_result},
-        {"socket", open_socket}, {"ioctlsocket", nonblocking}, {"setsockopt", set_option},
+        {"WSASocketW", open_socket}, {"SetHandleInformation", socket_clear_inherit},
+        {"ioctlsocket", nonblocking}, {"setsockopt", set_option},
         {"getsockopt", get_option}, {"bind", bind_socket}, {"getsockname", socket_name},
         {"listen", listen_socket}, {"connect", connect_socket}, {"accept", accept_socket},
         {"send", send_bytes}, {"select", wait_socket}, {"closesocket", close_socket},

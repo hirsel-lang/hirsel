@@ -12,7 +12,7 @@ Hirsel is pre-1.0, so disk layouts, wire protocols, and CLI schemas can break cl
 | Fleet | Self-hosted on one or more hosts | [Fleet and scaling](https://hirsel.ai/docs/fleet-and-scaling/) |
 | Public registry | Single operator, witness quorum 0 | [Packages](https://hirsel.ai/docs/packages/) |
 | Native compute library for C and Swift | Experimental, no target qualified | [Native compute library](spec/sdk.md#native-compute-library) |
-| Windows WSL2 and iOS embed | Preview / early; native Windows not planned | [Install](https://hirsel.ai/docs/install/) · [Embed](spec/embed.md) |
+| Native Windows (`x86_64-pc-windows-msvc`), WSL2, and iOS embed | Native Windows PE32+ cross-compile and `windows-latest` smoke tests shipped; WSL2 and iOS embed preview / early | [Install](https://hirsel.ai/docs/install/) · [Embed](spec/embed.md) |
 
 ## Toward 1.0
 
