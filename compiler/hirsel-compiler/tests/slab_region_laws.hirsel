@@ -90,12 +90,46 @@ fn slab_region_only_in_fixed_x86_heap_programs() -> Result[(), ()] {
         for mem in link.members {
             if mem.header.origin == symbol {
                 assert(list.is_empty(mem.refs))
+                if name == "slab_drop" {
+                    slab_worker_unmaps(mem.bytes)
+                }
                 found = true
             }
         }
         assert(found, name)
     }
     Ok(())
+}
+
+// Both cache stores (growth and opening chunk) must be bypassed on a
+// worker. Follow the actual branch to munmap and the MAPPED debit.
+fn slab_worker_unmaps(code: Bytes) {
+    let ops = result.unwrap(direct_check.decode(code))
+    let mut unmap = 0u64
+    let mut stores = 0u64
+    for i in 0u64 .. list.len(ops) {
+        let op = ops[i]
+        let at = op.at
+        if op.len != 7 {
+            continue
+        }
+        let prefix = list.slice(code, at, at + 3)
+        let offset: u64 = int.widen(list.word_le::[u32](code, at + 3))
+        if prefix == b"\x49\x81\xfa" && offset == native.STATE {
+            let branch = ops[i + 1]
+            assert(branch.opcode == 0x0F85)
+            unmap = branch.at + branch.len + int.narrow::[i64, u64](option.unwrap(branch.rel))
+        } else if prefix == b"\x49\x89\xba" && offset == native.SLAB_CACHE - native.STATE {
+            assert(at < unmap)
+            assert(list.slice(code, unmap, unmap + 7) == b"\xb8\x0b\x00\x00\x00\x0f\x05")
+            assert(list.slice(code, unmap + 7, unmap + 10) == b"\x49\x29\xb2")
+            let debit: u64 = int.widen(list.word_le::[u32](code, unmap + 10))
+            assert(debit == native.MAPPED - native.STATE)
+            stores += 1
+            unmap = 0
+        }
+    }
+    assert(stores == 2)
 }
 
 fn slab_schema_rejects(field: String, extra: String) {
@@ -345,10 +379,16 @@ fn slab_region_decoded_children_outlive_the_scratch_table() {
         validation_bytes: 65536,
     )
     let source = b"sample.SlabDecoded(words: [\"left\", \"right\"], nested: [[], [37, 5]])"
+    slab_poison()
     let Ok(take saved) = std.data.decode(witness, source, limits) else {
         fail("unexpected refusal")
     }
     for _ in 0u64 .. 8 {
+        slab_poison()
+        let Ok(next) = std.data.decode(witness, source, limits) else {
+            fail("refused a valid image after scratch reuse")
+        }
+        assert(next.words == saved.words && next.nested == saved.nested)
         let bad = std.data.decode(witness, b"sample.SlabDecoded(words: [1])", limits)
         assert(result.is_err(bad))
         region r {
@@ -372,5 +412,94 @@ fn slab_region_builder_growth_preserves_prior_elements() {
         for i in 0u64 .. 4096 {
             assert(span.get(held, i) == Some(i))
         }
+    }
+}
+
+fn slab_poison() {
+    region r {
+        let mut b: SpanBuilder[u64, in r] = span.with_capacity(r, 4096)
+        for _ in 0u64 .. 4096 {
+            span.push(mut b, 0xAAAAAAAAAAAAAAAAu64)
+        }
+        let dirty = span.finish(take b)
+        assert(span.get(dirty, 4095) == Some(0xAAAAAAAAAAAAAAAAu64))
+    }
+}
+
+@test
+fn slab_region_reuse_clears_dirty_headers_before_growth() {
+    for k in 0u64 .. 16 {
+        slab_poison()
+        region r {
+            let empty: SpanBuilder[u64, in r] = span.builder(r)
+            let blank = span.finish(take empty)
+            assert(span.len(blank) == 0 && span.get(blank, 0) == None)
+            let mut b: SpanBuilder[u64, in r] = span.builder(r)
+            for i in 0u64 .. 33 {
+                span.push(mut b, k + i)
+            }
+            let clean = span.finish(take b)
+            assert(span.len(clean) == 33)
+            for i in 0u64 .. 33 {
+                assert(span.get(clean, i) == Some(k + i))
+            }
+        }
+    }
+}
+
+@test
+fn slab_region_nested_epochs_never_reuse_an_active_outer_chunk() {
+    region outer {
+        let keep = text.copy_in(outer, "outer")
+        for _ in 0u64 .. 32 {
+            region inner {
+                let t = text.copy_in(inner, "inner")
+                slab_poison()
+                assert(text.as_string(t) == "inner")
+            }
+            assert(text.as_string(keep) == "outer")
+        }
+    }
+}
+
+fn slab_grow() -> u64 {
+    region r {
+        let mut b: SpanBuilder[u64, in r] = span.with_capacity(r, 1)
+        for i in 0u64 .. 5 {
+            span.push(mut b, i)
+        }
+        let done = span.finish(take b)
+        assert(span.get(done, 4) == Some(4))
+        span.len(done)
+    }
+}
+
+@test
+fn slab_region_growth_keeps_abandoned_bytes_until_unwind() {
+    // Capacities 1, 4, 8 cost 16, 40 and 72 bytes including the counts.
+    for _ in 0u64 .. 8 {
+        let Ok(Error(causes)) = isolate(
+            fn() {
+                let _ = bound bytes 127 {
+                    slab_grow()
+                }
+            },
+        ) else {
+            fail("growth lost an earlier charge")
+        }
+        let mut refused = 0u64
+        for cause in causes {
+            if let Capacity(c) = cause.kind {
+                assert(c.requested == 72 && c.available == 71)
+                refused += 1
+            }
+        }
+        assert(refused == 1)
+        let ok = bound bytes 128 {
+            for _ in 0u64 .. 32 {
+                assert(slab_grow() == 5)
+            }
+        }
+        assert(result.is_ok(ok))
     }
 }

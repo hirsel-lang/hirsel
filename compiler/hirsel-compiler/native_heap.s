@@ -29,8 +29,8 @@
 
 # Freed direct mappings kept for reuse, oldest first: the bytes used of the slots, the
 # bytes they map, then (base, length) slots. A slot is at its end offset from CACHE.
-# Only the boot thread keeps any. HEAP_SCRATCH_1 counts the full lengths of larger
-# mappings lent to growing lists. Bit 0 of each such page-aligned length marks the loan.
+# Only the boot thread keeps any. HEAP_SCRATCH_1 reserves room for the idle slab
+# and larger mappings lent to growing lists. Bit 0 of a lent length marks the loan.
 .equ CACHE, 1552
 .equ CACHE_FULL, 512
 .equ CACHE_LIMIT, 96 << 20
@@ -66,7 +66,9 @@
 .equ WORKER_MAPS, 2120
 .equ SLAB_ACTIVE, 2880
 .equ SLAB_LIST, 2888
+.equ SLAB_CACHE, 2896
 .equ SLAB_FIRST, 65536
+.equ SLAB_MAX, 4194304
 .equ SLAB_CHUNKS, 8
 .equ SLAB_CURSOR, 16
 .equ SLAB_END, 24
@@ -77,6 +79,7 @@
 .equ SLAB_CHILD, 64
 .equ SLAB_EXTERNAL, 72
 .equ SLAB_INITIAL_LIMIT, 80
+.equ SLAB_LENGTH, 88
 .equ SLAB_DESCRIPTOR, 96
 
 # The empty shell has no kernel imports. Enter once with the text base in
@@ -643,15 +646,18 @@
     mov [r8 + CACHE + 8], rdx
 .endm
 
-# Zero ends the list. Only links in 1..65535 fail this unsigned range check. A
-# prefetch of zero does not fault.
+# Only links in 1..65535 fail. Avoid a page walk on the null link at the tail.
 .macro pop_free head
     mov rdx, [rax + 8]
+    test rdx, rdx
+    je .Lnext_ok\@
+    cmp rdx, 65535
+    jbe .Lbad_link\@
     prefetcht0 [rdx]
-    lea rcx, [rdx - 1]
-    cmp rcx, 65535
-    jae .Lnext_ok\@
+    .subsection 1
+.Lbad_link\@:
     ud2
+    .previous
 .Lnext_ok\@:
     mov [\head], rdx
 .endm
@@ -1541,11 +1547,27 @@
 .endm
 
 .macro slab_first
+    cmp r12, STATE
+    jne .Lslab_fresh\@
+    mov rax, [r12 + SLAB_CACHE]
+    test rax, rax
+    je .Lslab_fresh\@
+    mov qword ptr [r12 + SLAB_CACHE], 0
+    mov rsi, [rax + SLAB_LENGTH]
+    sub [r12 + HEAP_SCRATCH_1], rsi
+    pxor xmm0, xmm0
+    .irp offset, 0, 16, 32, 48, 64, 80
+    movups [rax + \offset], xmm0
+    .endr
+    jmp .Lslab_init\@
+.Lslab_fresh\@:
     mov esi, SLAB_FIRST
     slab_map
+.Lslab_init\@:
+    mov [rax + SLAB_LENGTH], rsi
     lea rdx, [rax + SLAB_DESCRIPTOR]
     mov [rax + SLAB_CURSOR], rdx
-    lea rdx, [rax + SLAB_FIRST]
+    lea rdx, [rax + rsi]
     mov [rax + SLAB_END], rdx
     mov [rax + SLAB_GROW], rsi
     mov rdx, [r12 + EPOCH - STATE]
@@ -1604,7 +1626,7 @@
     jbe .Lslab_fit\@
     mov rsi, [r13 + SLAB_GROW]
     add rsi, rsi
-    mov edx, 4194304
+    mov edx, SLAB_MAX
     cmp rsi, rdx
     cmova rsi, rdx
     lea rdx, [rbx + 32 + 4095]
@@ -1640,7 +1662,7 @@
     mov [r13 + SLAB_DIRECT], rax
     add rax, 16
 .Lslab_block\@:
-    # Fresh anonymous memory includes a zero charge word.
+    mov qword ptr [rax + 8], 0
     mov rcx, [r13 + SLAB_EPOCH]
     or rcx, SLAB_CLASS
     mov [rax], rcx
@@ -1691,6 +1713,34 @@
     ret
     host_memory
 
+# Only the boot thread retains a mapping. The newest growth chunk is the
+# largest (at most SLAB_MAX), so try it first as the next opening chunk.
+# Retained bytes stay in MAPPED. Direct mappings never enter this cache.
+.macro slab_return
+    cmp r10, STATE
+    jne .Lunmap_slab\@
+    cmp qword ptr [r10 + SLAB_CACHE], 0
+    jne .Lunmap_slab\@
+    cache_room r10, rax, rcx
+    mov ecx, CACHE_LIMIT
+    sub rcx, [r10 + HEAP_SCRATCH_1]
+    cmp rax, rcx
+    cmova rax, rcx
+    sub rax, [r10 + CACHE + 8]
+    jc .Lunmap_slab\@
+    cmp rax, rsi
+    jb .Lunmap_slab\@
+    mov [rdi + SLAB_LENGTH], rsi
+    mov [r10 + SLAB_CACHE], rdi
+    add [r10 + HEAP_SCRATCH_1], rsi
+    jmp .Lreturned_slab\@
+.Lunmap_slab\@:
+    mov eax, 11
+    syscall
+    sub [r10 + MAPPED], rsi
+.Lreturned_slab\@:
+.endm
+
 .section .text.slab_drop,"ax"
     mov r9, rdi
     load_state r11, rax
@@ -1711,19 +1761,21 @@
     je .Lslab_end_\head
     mov rdx, [rdi]
     mov rsi, [rdi + 8]
+    .ifc \head,SLAB_CHUNKS
+    slab_return
+    .else
     mov eax, 11
     syscall
     sub [r10 + MAPPED], rsi
+    .endif
     mov rdi, rdx
     jmp .Lslab_walk_\head
 .Lslab_end_\head:
     .endr
     mov rdi, r9
     mov r9, [rdi + SLAB_CHILD]
-    mov esi, SLAB_FIRST
-    mov eax, 11
-    syscall
-    sub [r10 + MAPPED], rsi
+    mov rsi, [rdi + SLAB_LENGTH]
+    slab_return
     mov r11, r10
     test r9, r9
     jne .Lslab_epoch
