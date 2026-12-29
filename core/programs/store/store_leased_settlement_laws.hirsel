@@ -9,8 +9,9 @@ fn leased_schema(mut db: Db, mode: Mode) -> Result[Table[u64, u64], Error] waits
     Ok(take rows)
 }
 
-// Rows {1: 10, 2: 20, 3: 30}, made Tiered, and the store reopened so the
-// table is Cold.
+// Cross a whole scan batch and reopen the Tiered table Cold.
+const LEASED_COUNT: u64 = SPAN_BATCH + 3
+
 fn leased_open(
     directory: Dir,
     c: Clock,
@@ -18,7 +19,7 @@ fn leased_open(
     tasks: Tasks,
     options: OpenPlan,
 ) -> Result[(Db, Table[u64, u64]), Error] waits {
-    let mut db = open_funded(tasks, directory, c, r, l70_source_plan(options, 1024))?
+    let mut db = open_funded(tasks, directory, c, r, l70_source_plan(options, LEASED_COUNT * 128))?
     let rows = leased_schema(mut db, Migrate)?
     let Committed(
         _,
@@ -27,7 +28,7 @@ fn leased_open(
         None,
         copy_env(rows),
         fn(mut tx: Tx, t: Table[u64, u64]) -> Result[(), Error] {
-            for k in 1 .. 4u64 {
+            for k in 1 .. LEASED_COUNT + 1 {
                 put(mut tx, t, k, k * 10u64)?
             }
             Ok(())
@@ -134,9 +135,9 @@ fn test_l110_leased_old_rows(
     let validated = validate_prepared(scratch)?
     let settled = import_settlement(db, validated, "leased")?
     let mut base: List[(u64, u64)] = list.new()
-    list.push(mut base, (1u64, 10u64))
-    list.push(mut base, (2u64, 20u64))
-    list.push(mut base, (3u64, 30u64))
+    for k in 1 .. LEASED_COUNT + 1 {
+        list.push(mut base, (k, k * 10u64))
+    }
     let mut rewrites: List[(u64, u64)] = list.new()
     list.push(mut rewrites, (1u64, 11u64))
     list.push(mut rewrites, (3u64, 33u64))
@@ -146,6 +147,33 @@ fn test_l110_leased_old_rows(
     if !transfer.deploy_result(leased_rows_are(rows, settled.rewrites, rewrites))? {
         fail("L110: the settlement's rewrites are the release's")
     }
+    let mut charged = 0u64
+    for (key, value) in settled.base {
+        charged += txn.entry_len(4 + list.len(key), list.len(value))
+    }
+    for limit in [1u64, charged - 1, charged] {
+        edit_disk(
+            mut db.mode,
+            scoped fn(mut state: DiskState) {
+                state.options.resident_limit = limit
+            },
+        )
+        let result = import_settlement(db, validated, "leased")
+        if limit == charged {
+            assert(result?.base == settled.base)
+        } else {
+            let Error(Store(Full(Resident(cap)))) = result else {
+                fail("leased rows escaped the settlement budget")
+            }
+            assert(cap.available == limit && cap.requested > limit)
+        }
+    }
+    edit_disk(
+        mut db.mode,
+        scoped fn(mut state: DiskState) {
+            state.options.resident_limit = options.resident_limit
+        },
+    )
     // Rewrite membership is the leased base's: 3 is still there, though
     // main removed it.
     let work = reserve_import(mut db, take validated)?

@@ -451,6 +451,49 @@ fn build_journal_activation_frame(
     )
 }
 
+// Frame one has no preceding group and always waits for durability. Submit
+// it directly so the normal queue's window test needs no speculative file end.
+fn submit_activation_frame(mut db: Db, take raw: Bytes, sequence: u64) -> Result[(), Error] waits {
+    let size = list.len(raw)
+    let appended = {
+        let DirJournal(directory) = view disk_state(db).backend else {
+            fail("activation frame requires a Directory journal")
+        }
+        if journal.trace_active(directory) {
+            journal.trace_event(directory, Enqueued(sequence, host.mono_ns(db.clock)))
+        }
+        journal.append_frame(
+            journal.draft_group(directory),
+            journal.dir_sender(directory),
+            take raw,
+            sequence,
+        )
+    }
+    if let Error(take problem) = take appended {
+        if let Poisoned(_) = view problem {
+            return failed_handoff(mut db)
+        }
+        return Error(take problem)
+    }
+    let _ = seal_dir_group(mut db, true, 0)?
+    db.frame_seq = sequence
+    edit_disk(
+        mut db.mode,
+        scoped fn(mut state: DiskState) {
+            advance_frame_offset(mut state, size)
+            edit_accounting(
+                mut state,
+                scoped fn(mut queue: journal.QueueAccounting) {
+                    queue.inflight += size
+                    queue.uncovered += size
+                    queue.since_cut += size
+                },
+            )
+        },
+    )
+    Ok(())
+}
+
 // `drop_pin` is the import pin an install removes in the same cut (§3.5a).
 // A plan with hot Tiered builds runs them first, and the cut drops the build
 // pin instead (§13.10a); an install's plan never queues one.
@@ -462,6 +505,7 @@ fn publish_schema_plan_binding(
     drop_pin: Option[u64],
     minimum_fence: u32,
 ) -> Result[Ticket, Error] waits {
+    healthy(db)?
     refuse_overlay(db)?
     settle_streams(mut db)?
     let mut prepared = take staged
@@ -519,7 +563,6 @@ fn publish_schema_plan_binding(
     )?
     // Stamps stay consumed on refusal. Table ids publish with the roots.
     pages.set_next_node(mut db.holders, ids)
-    indexes.install_bindings(mut db.indexes, take bindings)
     let previous = catalog.propose_fence(mut db.schema, required_fence)
     // Empty genesis Directory store: commit initial schema/activation as
     // Journal Frame #1 (0x0015) in j-1 instead of a full checkpoint cut.
@@ -554,26 +597,21 @@ fn publish_schema_plan_binding(
                     return Error(take problem)
                 },
             }
-            let size = list.len(raw)
-            let store = db.store
-            let opened = open_token(db)
-            db.frame_seq += 1u64
-            edit_disk(
-                mut db.mode,
-                scoped fn(mut state: DiskState) {
-                    advance_frame_offset(mut state, size)
-                },
-            )
+            let sequence = db.frame_seq + 1u64
             let commit_ticket = Ticket(
-                store,
-                open: opened,
-                mark: Journal(db.frame_seq, 0u32, replacement.head),
+                store: db.store,
+                open: open_token(db),
+                mark: Journal(sequence, 0u32, replacement.head),
             )
-            if let Error(take problem) = handoff(mut db, Some(Detached(take raw)), None) {
+            if let Error(take problem) = submit_activation_frame(mut db, take raw, sequence) {
                 catalog.restore_fence(mut db.schema, previous)
                 return Error(take problem)
             }
             if let Error(take problem) = durable(mut db, commit_ticket) {
+                // Frame one may be on disk. Only recovery can decide its fate.
+                if option.is_none(journal_poison(db)) {
+                    let _ = journal_ack(mut db, Broken(Closed))
+                }
                 catalog.restore_fence(mut db.schema, previous)
                 return Error(take problem)
             }
@@ -587,6 +625,7 @@ fn publish_schema_plan_binding(
             replace_main_head(mut db, take installed_roots, installed_head, installed_at)
             pages.install_bank(mut db.holders, 0, take bank)
             catalog.set_next_table(mut db.schema, installed_tables)
+            indexes.install_bindings(mut db.indexes, take bindings)
             db.accounting.resident = live_bytes
             db.accounting.page_resident = resident_pages
             db.accounting.changes += 1u64
@@ -603,6 +642,7 @@ fn publish_schema_plan_binding(
             return Error(take problem)
         },
     }
+    indexes.install_bindings(mut db.indexes, take bindings)
     publish(take publication)
     db.attention_seq = int.saturating_add(db.attention_seq, 1)
     Ok(commit_ticket)
@@ -680,15 +720,18 @@ pub type ImportSettlement: send {
 // The leased base's rows of collection `id`, each as (row key, stored
 // value), read by the collection's own descriptor in `lease.collections`
 // (§13.10a, L110): a Memory table from its resident pages, a Tiered one
-// through the pager from the lease's own inventory, one row per attempt on
-// OLD's writer partition.
+// through the pager from the lease's own inventory on OLD's writer partition.
 fn leased_table_rows(
     db: Db,
     tree: pages.PageTree,
     id: u32,
 ) -> Result[List[(Bytes, Bytes)], DeployError] waits {
+    let Some(after) = int.checked_add(id, 1) else {
+        return Error(Store(Limit(Ids)))
+    }
     let low = transfer.deploy_result(catalog.prefix(id))?
-    let high = transfer.deploy_result(catalog.prefix(id + 1))?
+    let high = transfer.deploy_result(catalog.prefix(after))?
+    let budget = disk_state(db).options.resident_limit
     let mut base: List[(Bytes, Bytes)] = list.new()
     let Some((_, desc)) = page_layout.collection_slot(tree.root, low) else {
         return Ok(take base)
@@ -705,10 +748,13 @@ fn leased_table_rows(
         } else {
             pages.share_page_tree(tree)
         }
+        let mut used = 0u64
         let mut rows = transfer.deploy_result(byte_cursor(resident, Included(low), high))?
         while let Some(
             (take logical, raw),
         ) = transfer.deploy_result(catalog.next_bytes(mut rows))? forever {
+            used = int.saturating_add(used, txn.entry(logical, raw))
+            transfer.deploy_result(catalog.over_ceiling(used, budget))?
             list.push(mut base, (clone(list.slice(logical, 4, list.len(logical))), clone(raw)))
         }
         return Ok(take base)
@@ -728,37 +774,44 @@ fn leased_table_rows(
         },
     ))?
     let root = txn.tiered_pin_root(open_token(db), 0u32, tree)
-    let mut from = low
-    loop forever {
-        let backend: pager.TieredPageBackend = match pager.pager_requests(db.pager) {
-            Some(sender) => PagerTask(pager.share_port(sender)),
-            None => PagerDirect(transfer.deploy_result(log_directory(db))?, db.store),
-        }
-        let empty_hint: Bytes = list.new()
-        let step = transfer
-            .deploy_result(retry_tiered_read_with(
-            backend,
-            std.omap.snapshot(inventory.packs),
-            inventory.next_stamp,
-            0,
-            grant,
-            root,
-            empty_hint,
-            None,
-            TieredForward,
-            scoped fn(
-                attempt: core.Cell[pager.TieredTouchSet],
-                visible: Map[pager.TieredCacheKey, Arc[format.TieredFrame]],
-            ) -> Result[Option[(Bytes, Arc[Bytes])], Error] {
-                pager.tiered_span_row(attempt, visible, tree, from, high)
-            },
-        ))?
-        let Some((take logical, take raw)) = take step else {
-            return Ok(take base)
-        }
-        from = transfer.deploy_result(pager.scan_page_after(logical))?
-        list.push(mut base, (clone(list.slice(logical, 4, list.len(logical))), clone(raw)))
+    let backend: pager.TieredPageBackend = match pager.pager_requests(db.pager) {
+        Some(sender) => PagerTask(pager.share_port(sender)),
+        None => PagerDirect(transfer.deploy_result(log_directory(db))?, db.store),
     }
+    let (
+        take batch,
+        complete,
+    ) = transfer
+        .deploy_result(index_rows_pinned(
+        tree,
+        backend,
+        inventory,
+        None,
+        grant,
+        root,
+        low,
+        high,
+        None,
+        budget,
+        budget,
+    ))?
+    if !complete {
+        return Error(Store(Full(Resident(Capacity(
+            requested: int.saturating_add(budget, 1),
+            available: budget,
+        )))))
+    }
+    // The scan admits a single oversized row for forward progress.
+    if list.len(batch) == 1 {
+        transfer.deploy_result(catalog.over_ceiling(txn.entry(batch[0].0, batch[0].1), budget))?
+    }
+    let mut rows = take batch
+    for i in 0 .. list.len(rows) {
+        let n = list.len(rows[i].0) - 4
+        list.copy_within(mut rows[i].0, 4, 0, n)
+        list.truncate(mut rows[i].0, n)
+    }
+    Ok(take rows)
 }
 
 // Streams the selected Tiered replacement table's rows directly from `PREPARED`

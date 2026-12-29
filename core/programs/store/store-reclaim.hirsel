@@ -344,15 +344,59 @@ fn live_range_dead(pass: object_writer.ReclaimPass, floor: u64, key: String) -> 
         && object_writer.history_dead_key(pass, key)
 }
 
-fn purge_chosen(
+fn purge_objects(
+    mut lane: object_writer.ObjectJournalSession,
     pass: object_writer.ReclaimPass,
-    selected: Option[Map[String, ()]],
-    item: ReclaimItem,
-) -> bool {
-    match selected {
-        Some(chosen) => map.contains(chosen, item.key),
-        None => object_writer.history_dead_key(pass, item.key),
+    items: List[ReclaimItem],
+    deadline: u64,
+) -> Result[Map[String, ()], Error] waits {
+    let mut chosen: Map[String, ()] = map.new()
+    let mut check_horizon = false
+    for item in items {
+        if let PendingUpload = item.kind {
+            continue
+        }
+        let eligible = match view pass.horizon {
+            Some(scope) => live_range_dead(pass, scope.head.floor, item.key),
+            None => object_writer.history_dead_key(pass, item.key),
+        }
+        if eligible {
+            types.capacity(map.try_reserve(mut chosen, 1))?
+            map.insert(mut chosen, clone(item.key), ())
+        } else {
+            check_horizon = true
+        }
     }
+    if let Some(scope) = view pass.horizon && check_horizon {
+        let cursor = object_writer.paused_sweep(lane)
+        let mut members = manifest.disk_allocation(
+            fn() -> Result[List[s3.Entry], Error] {
+                Ok(list.with_capacity(int.widen(s3.LIST_PAGE_MAX)))
+            },
+        )?
+        // The dry selector already records every match in seen. Request no
+        // preview rows and intersect by name, including late matches.
+        let mut sink = object_writer.horizon_sink(false, 0)
+        let _ = object_writer.horizon_reclaim_select(
+            mut lane,
+            pass,
+            scope,
+            cursor,
+            mut members,
+            mut sink,
+            deadline,
+        )?
+        for item in items {
+            if let PendingUpload = item.kind {
+                continue
+            }
+            if map.contains(sink.seen, item.key) {
+                types.capacity(map.try_reserve(mut chosen, 1))?
+                map.insert(mut chosen, clone(item.key), ())
+            }
+        }
+    }
+    Ok(take chosen)
 }
 
 fn purge_on_lane(
@@ -369,41 +413,7 @@ fn purge_on_lane(
     let mut freed_bytes = 0u64
     let mut planned_uploads: Map[String, u64] = map.new()
     let mut uploads_wanted = 0u64
-    // Under a HORIZON record a planned name is erased only if a fresh
-    // selection or the live-range rule chooses it again: `history_dead_key`
-    // alone would erase a name a retained base still reaches.
-    let mut selected: Option[Map[String, ()]] = None
-    if let Some(scope) = view pass.horizon {
-        let cursor = object_writer.paused_sweep(lane)
-        let mut members = manifest.disk_allocation(
-            fn() -> Result[List[s3.Entry], Error] {
-                Ok(list.with_capacity(int.widen(s3.LIST_PAGE_MAX)))
-            },
-        )?
-        let mut sink = object_writer.horizon_sink(false, 0xffffffffffffffffu64)
-        let _ = object_writer.horizon_reclaim_select(
-            mut lane,
-            pass,
-            scope,
-            cursor,
-            mut members,
-            mut sink,
-            deadline,
-        )?
-        let object_writer.HorizonSink(items: take items, ..) = take sink
-        let mut chosen: Map[String, ()] = map.new()
-        types.capacity(map.try_reserve(mut chosen, list.len(items)))?
-        for take (key, _) in take items {
-            map.insert(mut chosen, take key, ())
-        }
-        for item in plan.items {
-            if live_range_dead(pass, scope.head.floor, item.key) {
-                types.capacity(map.try_reserve(mut chosen, 1))?
-                map.insert(mut chosen, clone(item.key), ())
-            }
-        }
-        selected = Some(take chosen)
-    }
+    let mut chosen = purge_objects(mut lane, pass, plan.items, deadline)?
     for item in plan.items {
         if let PendingUpload = item.kind {
             if object_writer.history_dead_upload(pass, item.key) {
@@ -417,7 +427,7 @@ fn purge_on_lane(
             } else {
                 skipped += 1u64
             }
-        } else if purge_chosen(pass, selected, item) {
+        } else if let Some(_) = map.remove(mut chosen, item.key) {
             object_writer.erase_reclaim_object(mut lane, item.key, deadline)?
             deleted += 1u64
             freed_bytes = int.saturating_add(freed_bytes, item.size)

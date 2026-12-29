@@ -413,20 +413,56 @@ fn bucket_test_m2_reclaim_preview_and_purge(
     }
     let mut plan = reclaim_preview(mut writer, 1000u64)?
     assert(count_reclaim_item(plan.items, PendingUpload, p_dead_upload) == 18)
+    let abort_deadline = s3.deadline_after_ms(witness, BUCKET_LAW_OP_MS)
+    let listed = s3.list_multipart_uploads(
+        mut witness,
+        p_dead_upload,
+        None,
+        None,
+        None,
+        1,
+        abort_deadline,
+    )
+        ?=> Remote
+    let gone_upload = view listed.uploads[0]
+    for _ in 0u64 .. 2 {
+        s3.abort_multipart_upload(
+            mut witness,
+            gone_upload.key,
+            gone_upload.upload_id,
+            abort_deadline,
+        )
+            ?=> Remote
+    }
+    let dead_names = [p_sweep, p_live_range, p_manifest, p_pack]
+    for name in dead_names {
+        list.push(mut plan.items, ReclaimItem(kind: IndexObject, key: clone(name), size: 9999))
+    }
     list.push(mut plan.items, ReclaimItem(kind: LiveRangeEntry, key: clone(p_future), size: 6u64))
     let purged = match reclaim_purge(mut writer, plan) {
         Ok(report) => report,
         Error(_) => fail("reclaim_purge failed on a valid version-matched list"),
     }
     if purged.deleted != 4u64
-        || purged.aborted != 18u64
-        || purged.skipped != 1u64
+        || purged.aborted != 17u64
+        || purged.skipped != 6u64
         || purged.freed_bytes != p_bytes {
         fail("reclaim_purge report disagreed with hand-derived oracle")
     }
+    list.retain(
+        mut plan.items,
+        fn(item: ReclaimItem) -> bool {
+            item.kind == PendingUpload
+        },
+    )
+    let Ok(repeated) = reclaim_purge(mut writer, plan) else {
+        fail("replaying an exhausted upload plan failed")
+    }
+    assert(repeated.aborted == 0 && repeated.skipped == 18 && repeated.deleted == 0)
+    healthy(writer)?
     let deadline = s3.deadline_after_ms(witness, BUCKET_LAW_OP_MS)
     let mut ws = history.history_buffers(65536)?
-    for gone in [p_sweep, p_live_range, p_manifest, p_pack] {
+    for gone in dead_names {
         if let Error(
             Remote(NotFound),
         ) = history.history_fetch(mut witness, gone, mut ws.compare, deadline) {} else {
@@ -444,6 +480,15 @@ fn bucket_test_m2_reclaim_preview_and_purge(
     }
     close(take writer)?
     let purge_report = bucket_law_finish(take sim_purge)
+    for name in dead_names {
+        let mut deletes = 0u64
+        for req in purge_report.requests {
+            if req.method == "DELETE" && req.key == name {
+                deletes += 1
+            }
+        }
+        assert(deletes == 1)
+    }
     if list.len(purge_report.pending) != 1u64
         || list.contains(purge_report.pending, p_dead_upload)
         || !list.contains(purge_report.pending, p_live_upload) {
@@ -2374,4 +2419,53 @@ fn test_reclaim_upload_cursor_progress() -> Result[(), Error] {
     let _ = object_writer.reclaim_upload_cursor(cursor, Some("p-b"), Some("3"))?
     let _ = object_writer.reclaim_upload_cursor(cursor, Some("p-c"), Some("1"))?
     Ok(())
+}
+
+@test
+fn purge_carried_packs_follow_their_segment_lease(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let dir = disk_test_directory(d)
+    let mut options = journal_crash_options()
+    options.pack_bytes = 262144
+    let mut db = open_funded(tasks, dir, c, r, options)?
+    let mut schema = declare(db, Migrate)?
+    let files = declare_blobs(
+        mut schema,
+        "chunks",
+        std.codec.key_u64(),
+        BlobLimits(chunk: 4096, max: 8192),
+    )?
+    let _ = seal(mut db, take schema)?
+    let attempt = install_fixture_bytes(16, 29)
+    let lease = begin_export_copy(mut db, disk_test_directory(d), clone(attempt), 0)
+        ?=> |_| Missing("export lease")
+    let upload = blob_law_begin(mut db, files)?
+    let first = manifest.pack_allocation_next(disk_state(db).packs)
+    let _ = blob_law_append(mut db, files, upload, 0, 2, 4096)?
+    let _ = blob_law_attach(mut db, files, 7, upload)?
+    assert(blob_law_erase(mut db, files, 7)?)
+    assert(blob_law_sweep(mut db, files, 0, 100)? == 3)
+    let PurgeBlocked(reasons, None) = purge_open_to_completion(mut db, Reclaim)? else {
+        fail("journal-only lease must block pack retirement")
+    }
+    assert(list.contains(reasons, "export lease on packs and journal segments"))
+    let direct = leased_segment_packs(dir, db, journal.first_live(disk_state(db).retention))?
+    for seq in first .. first + 2 {
+        assert(!removal_leased(db, RemovePack(seq: seq)) && map.contains(direct, seq))
+        assert(list.contains(manifest.pack_carried(disk_state(db).packs), seq))
+        assert(law_file_exists(dir, manifest.paged_pack_path(seq)?)?)
+    }
+    drop(take lease)
+    release_export(mut db, attempt)
+    let PurgeVerified(_) = purge_open_to_completion(mut db, Reclaim)? else {
+        fail("release must let purge reclaim the journal-only packs")
+    }
+    for seq in first .. first + 2 {
+        assert(!law_file_exists(dir, manifest.paged_pack_path(seq)?)?)
+    }
+    close(take db)
 }

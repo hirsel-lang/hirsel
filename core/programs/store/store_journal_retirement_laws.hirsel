@@ -445,3 +445,198 @@ fn retirement_low_memory(
     let _ = sim_disk_unmount(take d, take worker)
     Ok(())
 }
+
+@test
+fn retirement_receipt_authority_round_trips(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let signer = l54r_signer(31)
+    for kind in [1u8, 2u8] {
+        let sim = s3.bucket.start(tasks, c, s3.bucket.spec(30513 + int.widen(kind)))
+        let mut world = level_world(tasks, sim.time, list.new(), 1048576)?
+        let grant = if kind == 1 {
+            bucket_law_authority(sim, tasks, "s3.test", 101)?
+        } else {
+            sim_authority(
+                bucket_law_client_with(sim, tasks, "s3.test", 101, true)?,
+                sim_law_declared("volatile", None),
+                level_sync(mut world)?,
+                BUCKET_LAW_OP_MS,
+            )
+        }
+        let writer = open_authority_funded(
+            tasks,
+            take grant,
+            sim.time,
+            r,
+            bucket_order_options(true),
+        )
+            ?=> |Refusal(error: take problem, ..)| take problem
+        close(take writer)?
+        let mut client = bucket_law_client_with(sim, tasks, "s3.test", 102, true)?
+        let deadline = s3.deadline_after_ms(client, BUCKET_LAW_OP_MS)
+        let mut observed = manifest.disk_read_buffer(history.HISTORY_HEAD_ROOM)?
+        let _ = history.history_fetch(mut client, "head", mut observed, deadline)?
+        let captured = history.history_decode_head(observed)?
+        let head = history_head_view(captured.head)?
+        assert(captured.head.authority_kind == kind)
+        let pair = Claim(epoch: head.claim.epoch + 1, holder: HolderId(hi: 15, lo: 27))
+        let order = l54r_sign_retirement(signer, r, b"retired", head, 0, None, L54R_T0)
+        let None = read_retirement_receipt(mut client, head.store, pair, BUCKET_LAW_OP_MS)? else {
+            fail("unexpected receipt before retirement")
+        }
+        write_retirement_receipt(mut client, captured.head, pair, observed, order, deadline)?
+        let Some(
+            receipt,
+        ) = read_retirement_receipt(mut client, head.store, pair, BUCKET_LAW_OP_MS)? else {
+            fail("missing signed receipt")
+        }
+        assert(
+            receipt.retirement == order && receipt.head_bytes == observed && receipt.pair == pair,
+        )
+        let raw = l54r_fetch_receipt_bytes(mut client, retirement_receipt_key(pair)?)?
+        let Error(
+            Foreign,
+        ) = retirement_receipt_view(
+            raw,
+            s3.bucket_config(client),
+            3u8 - kind,
+            head.store,
+            pair,
+        ) else {
+            fail("receipt crossed authorities")
+        }
+        let _ = take client
+        let _ = level_log(take world)?
+        let _ = bucket_law_finish(take sim)
+    }
+    Ok(())
+}
+
+fn activation_index_plan(db: Db) -> Result[SchemaPlan, Error] {
+    let mut d = declare(db, Migrate)?
+    let mut t = declare_table_with(mut d, "accounts", std.codec.key_u64(), std.codec.of_u64())?
+    let _ = aggregate(mut d, mut t, "totals", seq_group, std.codec.key_u64())?
+    let _ = finish(mut d, take t)?
+    let StagedMigration(plan: take plan, ..) = finish_migration(db, take d)?
+    Ok(take plan)
+}
+
+@test
+fn activation_publication_failure_boundaries(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    for fault in 0u64 .. 3 {
+        let (root, server, arm) = csim_gate_mount(tasks, c, std.sim.fs.new())
+        let dir = csim_publication_set_up(root, "store")?
+        let mut db = open_funded(tasks, dir, c, r, csim_publication_options())?
+        let plan = activation_index_plan(db)?
+        let initial_end = file_end(db)
+        let generation = db.accounting.checkpointed
+        let hit = if fault == 0 {
+            db.accounting.checkpointed = 18446744073709551615u64
+            None
+        } else if fault == 1 {
+            fixture_broken_handoff(mut db)
+            None
+        } else {
+            Some(csim_arm(arm, 0))
+        }
+        let Error(
+            problem,
+        ) = publish_schema_plan_binding(mut db, take plan, None, None, None, 1) else {
+            fail("activation published despite fault \(fault)")
+        }
+        assert(version(snapshot(db)) == 0 && !has_table(snapshot(db), "accounts")?)
+        assert(list.len(indexes.bound_tables(db.indexes)) == 0)
+        assert(catalog.next_table_id(db.schema) == 1 && fence_level(db) == 0)
+        if fault != 2 {
+            assert(db.frame_seq == 0 && file_end(db) == initial_end && accounts(db).journal == 0)
+        }
+        if fault == 0 {
+            let Limit(Ids) = view problem else {
+                fail("expected exhausted cut generation")
+            }
+            db.accounting.checkpointed = generation
+            let retry = activation_index_plan(db)?
+            let _ = publish_schema_plan_binding(mut db, take retry, None, None, None, 1)?
+            assert(version(snapshot(db)) == 1 && has_table(snapshot(db), "accounts")?)
+            assert(db.frame_seq == 1 && fence_level(db) == 1)
+            assert(list.contains(indexes.bound_tables(db.indexes), 1u32))
+            close(take db)?
+        } else {
+            let Poisoned(Closed) = view problem else {
+                fail("expected terminal journal failure")
+            }
+            if let Some(stopped) = view hit {
+                let Ok(true) = channel.try_receive(stopped) else {
+                    fail("journal write fault did not fire")
+                }
+                assert(db.frame_seq == 1 && file_end(db) > initial_end)
+            }
+            let Error(Poisoned(Closed)) = stage_current_layout(mut db) else {
+                fail("a failed journal admitted another activation")
+            }
+            trust_opt_out("journal/poison", mut db)
+            let Error(Poisoned(Closed)) = close(take db) else {
+                fail("closing a poisoned activation lost its error")
+            }
+        }
+        drop(take dir)
+        let _ = sim_disk_unmount(take root, take server)
+    }
+    Ok(())
+}
+
+@test
+fn activation_table_drop_is_atomic_on_refusal(c: Clock) -> Result[(), Error] waits {
+    let mut db = test_db(c, 1073741824)
+    let mut d = declare(db, Migrate)?
+    let handles = seq_bind_fixture(mut d)?
+    let _ = retirement_rows(mut d)?
+    let _ = seal(mut db, take d)?
+    let mut plan = schema_plan(db)
+    let other = view handles.other.rows
+    stage_drop_table_key(mut plan, other.catalog_key.key, other.id)?
+    let before = clone(plan.schema.superseded)
+    let live = plan.schema.live
+    let ids = plan.schema.next_node
+    let cap = plan.schema.ceiling
+    let table = view handles.events.rows
+    let key = view table.catalog_key.key
+    let old = catalog_entry_in(plan.schema.roots.catalog, key)?
+    let CatalogSeqTable(counter) = old.record else {
+        fail("missing counter")
+    }
+    let entries = index_catalog_in(plan.schema.roots.catalog, table.id)?
+    assert(list.len(entries) != 0 && list.len(before) != 0)
+    plan.schema.ceiling = 0
+    let Error(Full(Resident(_))) = stage_drop_table_key(mut plan, key, table.id) else {
+        fail("drop exceeded the lowered resident ceiling")
+    }
+    let Error(Limit(Ids)) = stage_drop_table_key(mut plan, key, 4294967295u32) else {
+        fail("drop accepted an unrepresentable upper bound")
+    }
+    assert(
+        plan.schema.superseded == before
+            && plan.schema.next_node == ids
+            && plan.schema.live == live,
+    )
+    assert(catalog_entry_in(plan.schema.roots.catalog, key)?.id == table.id)
+    plan.schema.ceiling = cap
+    stage_drop_table_key(mut plan, key, table.id)?
+    assert(list.len(plan.schema.superseded) == list.len(before) + 2 + list.len(entries))
+    for id in [table.id, counter] {
+        assert(list.contains(plan.schema.superseded, id))
+    }
+    for entry in entries {
+        assert(list.contains(plan.schema.superseded, entry.id))
+    }
+    let _ = publish_schema_plan(mut db, take plan)?
+    assert(has_table(snapshot(db), "rows")? && !has_table(snapshot(db), "events")?)
+    close(take db)
+}
