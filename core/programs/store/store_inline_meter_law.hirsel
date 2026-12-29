@@ -365,7 +365,7 @@ fn test_as_if_alone_page_edits(c: Clock) -> Result[(), Error] waits {
         let Ready(take publication) = prepare_run_commit(mut db, 0, mut ready, mut reserves)? else {
             return Error(Missing("prepare first transfer"))
         }
-        if let ReplaceDirectory(_) = ready.draft.directory {
+        if let UpdateDirectory(_) = ready.draft.directory {
             return Error(Missing("fresh stream rebuilt the data directory"))
         }
         let _ = commit_prepared(mut db, 0, take outcome, mut ready, take publication, mut reserves)
@@ -3714,6 +3714,288 @@ fn point_index_100k_hit_rate_law() -> Result[(), Error] waits {
         }
         assert(get(read, snap, accounts, a)? == Some(999999u64 + int.widen(a)))
         assert(get(read, snap, accounts, b)? == Some(1000001u64 + int.widen(b)))
+    }
+    Ok(())
+}
+
+fn bank_law_draft(
+    mut db: Db,
+    stream_id: u64,
+    key: u64,
+    put: bool,
+) -> Result[RanDraft, Error] waits {
+    let stream = law_stream_name(types.key_word(stream_id), keyed_time(db))
+    let Admitted(
+        take complete,
+    ) = admit(mut db, stream, 0, request_digest(b"bank", types.key_word(stream_id)))? else {
+        return Error(Missing("admit bank law stream"))
+    }
+    let DraftedCall(
+        stage: take decision,
+        next_id: high,
+        ..,
+    ) = draft_call(
+        db,
+        complete,
+        next_call_info(db),
+        Plan(n_e: 262144, s_e: 1u64 << 28, reply_max: 64, trace: None),
+        None,
+        map.new(),
+        scoped fn(mut tx: Tx) -> Result[Bytes, Bytes] {
+            if put {
+                let _ = put_bytes(mut tx, 1, types.key_word(key), types.key_word(key + 1000))
+            } else {
+                let _ = delete_bytes(mut tx, 1, types.key_word(key))
+            }
+            Ok(b"")
+        },
+    )
+    let Ran(RanCommit(Ok(_), take draft)) = take decision else {
+        return Error(Missing("bank law draft failed"))
+    }
+    pages.set_next_node(mut db.holders, high)
+    Ok(take draft)
+}
+
+@test
+fn test_bank_prepare_refusal_and_fork_isolation(c: Clock) -> Result[(), Error] waits {
+    let mut db = raw_test_db(c, 16777216)
+    // Seed 300 rows so head 0 uses a multi-group NarrowBank.
+    let seeded = execute(
+        mut db,
+        0,
+        10,
+        None,
+        fn(mut tx: Tx) -> Result[(), Error] {
+            for k in 1u64 .. 301 {
+                put_bytes(mut tx, 1, types.key_word(k), types.key_word(k + 1000))?
+            }
+            Ok(())
+        },
+    )?
+    if let Committed(_) = seeded {} else {
+        return Error(Missing("seed 300 rows"))
+    }
+    let reg = option.unwrap(pages.registry_increment(list.capacity(pages.holder_heads(db.holders))))
+    let dir_300 = pages.directory_allocated(db.holders)
+    if dir_300 != head_directory.allocated(pages.holder_heads(db.holders)[0u64].bank) + reg {
+        return Error(Missing("initial directory accounting mismatch"))
+    }
+    let hashes_300 = head_directory.row_hashes(pages.holder_heads(db.holders)[0u64].bank)
+
+    // 1a. Prepare a single-row insert and abort/drop without installing.
+    {
+        let mut draft = bank_law_draft(mut db, 701, 9999, true)?
+        let mut reserves = empty_inline_reserves()
+        let Ready(_) = prepare_run_commit(mut db, 0, mut draft, mut reserves)? else {
+            return Error(Missing("prepare aborted insert"))
+        }
+        if let UpdateDirectory(_) = draft.draft.directory {} else {
+            return Error(Missing("expected prepared directory edit on insert"))
+        }
+        drop(take reserves)
+        drop(take draft)
+    }
+    {
+        let h = pages.holder_heads(db.holders)[0u64]
+        let root = option
+            .unwrap(page_layout.collection_child(h.roots.collections.root, catalog.prefix(1)?))
+        if pages.directory_allocated(db.holders) != dir_300
+            || head_directory.row_hashes(h.bank) != hashes_300
+            || option.is_some(head_directory.lookup(h.bank, root, 1, types.key_word(9999)))
+            || option.is_none(head_directory.lookup(h.bank, root, 1, types.key_word(10))) {
+            return Error(Missing("aborted insert after prepare changed bank or accounting"))
+        }
+    }
+
+    // 1b. Prepare a single-row delete and abort/drop without installing.
+    {
+        let mut draft = bank_law_draft(mut db, 702, 10, false)?
+        let mut reserves = empty_inline_reserves()
+        let Ready(_) = prepare_run_commit(mut db, 0, mut draft, mut reserves)? else {
+            return Error(Missing("prepare aborted delete"))
+        }
+        if let UpdateDirectory(_) = draft.draft.directory {} else {
+            return Error(Missing("expected prepared directory edit on delete"))
+        }
+        drop(take reserves)
+        drop(take draft)
+    }
+    {
+        let h = pages.holder_heads(db.holders)[0u64]
+        let root = option
+            .unwrap(page_layout.collection_child(h.roots.collections.root, catalog.prefix(1)?))
+        if pages.directory_allocated(db.holders) != dir_300
+            || head_directory.row_hashes(h.bank) != hashes_300
+            || option.is_none(head_directory.lookup(h.bank, root, 1, types.key_word(10))) {
+            return Error(Missing("aborted delete after prepare changed bank or accounting"))
+        }
+    }
+
+    // Fill to 512 rows (exact 2-group boundary).
+    let filled = execute(
+        mut db,
+        0,
+        11,
+        None,
+        fn(mut tx: Tx) -> Result[(), Error] {
+            for k in 301u64 .. 513 {
+                put_bytes(mut tx, 1, types.key_word(k), types.key_word(k + 1000))?
+            }
+            Ok(())
+        },
+    )?
+    if let Committed(_) = filled {} else {
+        return Error(Missing("fill to 512 rows"))
+    }
+    let dir_512 = pages.directory_allocated(db.holders)
+    let hashes_512 = head_directory.row_hashes(pages.holder_heads(db.holders)[0u64].bank)
+
+    // 1c. Capacity refusal at 512->513 group boundary leaves lookups and accounting unchanged.
+    let refused = bound bytes 64 {
+        execute(
+            mut db,
+            0,
+            12,
+            None,
+            fn(mut tx: Tx) -> Result[(), Error] {
+                put_bytes(mut tx, 1, types.key_word(513), types.key_word(1513))
+            },
+        )
+    }
+    if let Ok(Ok(Refused(Allocation(_)))) = refused {} else {
+        return Error(Missing("expected capacity refusal at 512->513 boundary"))
+    }
+    // Also prepare a funded 512->513 group growth and drop without committing.
+    {
+        let mut draft = bank_law_draft(mut db, 703, 513, true)?
+        let mut reserves = empty_inline_reserves()
+        let Ready(_) = prepare_run_commit(mut db, 0, mut draft, mut reserves)? else {
+            return Error(Missing("prepare aborted group growth"))
+        }
+        drop(take reserves)
+        drop(take draft)
+    }
+    {
+        let h = pages.holder_heads(db.holders)[0u64]
+        let root = option
+            .unwrap(page_layout.collection_child(h.roots.collections.root, catalog.prefix(1)?))
+        if pages.directory_allocated(db.holders) != dir_512
+            || head_directory.row_hashes(h.bank) != hashes_512
+            || option.is_some(head_directory.lookup(h.bank, root, 1, types.key_word(513))) {
+            return Error(Missing("refused/aborted group growth changed bank or accounting"))
+        }
+    }
+
+    // 2. Live fork keeps its own view while main inserts (crossing 512->513) and deletes.
+    let base_snap = snapshot(db)
+    let (sibling, _) = fork(mut db, "forked", base_snap)?
+    let reg_fork = option
+        .unwrap(pages.registry_increment(list.capacity(pages.holder_heads(db.holders))))
+    if pages.directory_allocated(db.holders)
+        != head_directory.allocated(pages.holder_heads(db.holders)[0u64].bank) + reg_fork {
+        return Error(Missing("live fork double-counted shared bank"))
+    }
+    for k in 513u64 .. 533 {
+        let added = execute(
+            mut db,
+            0,
+            20 + k,
+            None,
+            fn(mut tx: Tx) -> Result[(), Error] {
+                put_bytes(mut tx, 1, types.key_word(k), types.key_word(k + 1000))
+            },
+        )?
+        if let Committed(_) = added {} else {
+            return Error(Missing("main insert with live fork"))
+        }
+    }
+    for k in 1u64 .. 21 {
+        let removed = execute(
+            mut db,
+            0,
+            600 + k,
+            None,
+            fn(mut tx: Tx) -> Result[(), Error] {
+                let _ = delete_bytes(mut tx, 1, types.key_word(k))?
+                Ok(())
+            },
+        )?
+        if let Committed(_) = removed {} else {
+            return Error(Missing("main delete with live fork"))
+        }
+    }
+    {
+        let main_head = pages.holder_heads(db.holders)[0u64]
+        let fork_head = pages.holder_heads(db.holders)[1u64]
+        let main_root = option
+            .unwrap(page_layout.collection_child(
+            main_head.roots.collections.root,
+            catalog.prefix(1)?,
+        ))
+        let fork_root = option
+            .unwrap(page_layout.collection_child(
+            fork_head.roots.collections.root,
+            catalog.prefix(1)?,
+        ))
+        if head_directory.row_hashes(fork_head.bank) != hashes_512 {
+            return Error(Missing("main edits mutated live fork bank"))
+        }
+        let Some(oracle_main) = head_directory.build(main_head.roots.collections.root) else {
+            return Error(Missing("oracle build main"))
+        }
+        if head_directory.row_hashes(main_head.bank) != head_directory.row_hashes(oracle_main) {
+            return Error(Missing("main bank diverged from tree"))
+        }
+        for k in 1u64 .. 21 {
+            if option
+                .is_some(head_directory.lookup(main_head.bank, main_root, 1, types.key_word(k)))
+                || value_at(snapshot(db), k) != 0 {
+                return Error(Missing("main still sees deleted key"))
+            }
+            if option
+                .is_none(head_directory.lookup(fork_head.bank, fork_root, 1, types.key_word(k)))
+                || value_at(snapshot_of(db, sibling)?, k) != k + 1000 {
+                return Error(Missing("fork lost pre-fork key"))
+            }
+        }
+        for k in 513u64 .. 533 {
+            if option
+                .is_none(head_directory.lookup(main_head.bank, main_root, 1, types.key_word(k)))
+                || value_at(snapshot(db), k) != k + 1000 {
+                return Error(Missing("main missing inserted key"))
+            }
+            if option
+                .is_some(head_directory.lookup(fork_head.bank, fork_root, 1, types.key_word(k)))
+                || value_at(snapshot_of(db, sibling)?, k) != 0 {
+                return Error(Missing("fork saw post-fork key"))
+            }
+        }
+    }
+
+    // Retire fork bank: allocated_banks must return to exact main bank size.
+    pages.retire_bank(mut db.holders, 1)
+    if pages.directory_allocated(db.holders)
+        != head_directory.allocated(pages.holder_heads(db.holders)[0u64].bank) + reg_fork {
+        return Error(Missing("directory accounting mismatch after retiring fork"))
+    }
+    // Commit one more insert now that main is sole owner again.
+    let solo = execute(
+        mut db,
+        0,
+        700,
+        None,
+        fn(mut tx: Tx) -> Result[(), Error] {
+            put_bytes(mut tx, 1, types.key_word(600), types.key_word(1600))
+        },
+    )?
+    if let Committed(_) = solo {} else {
+        return Error(Missing("sole-owner insert after retiring fork"))
+    }
+    if value_at(snapshot(db), 600) != 1600
+        || pages.directory_allocated(db.holders)
+            != head_directory.allocated(pages.holder_heads(db.holders)[0u64].bank) + reg_fork {
+        return Error(Missing("sole-owner commit after retiring fork broke lookup or accounting"))
     }
     Ok(())
 }

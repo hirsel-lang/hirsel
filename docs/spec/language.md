@@ -1312,7 +1312,7 @@ The functions, by module:
 - `compiler`: `export_abi`;
 - `core_decimal`: `add_digit`, `shift_right`, `shift_left`, `push_fixed64`, `push_zeros`;
 - `core_ryu`: `shortest64`, `shortest32`, `decimal_quotient`, `parse_factor`, `decimal_power`;
-- `hashbank`: `draft`, `seal`, `patch`;
+- `hashbank`: `draft`, `seal`, `prepare`, `prepare_one`;
 - `inline`: `lanes`;
 - `log`: `new`;
 - `mldsa65`: `verify`;

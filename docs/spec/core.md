@@ -602,22 +602,31 @@ Outcome: success.
   which never fails, so only `sort_stable` calls a caller's comparator. Both are core Hirsel
   code over `List`, checked as any other CoreIR is; no library module provides a deque or a
   heap.
-- **Hash bank.** A `hashbank.Bank` is a shared, immutable multiset of 64-bit key hashes.
+- **Hash bank.** A `hashbank.Bank` is a shared multiset of 64-bit key hashes.
   The caller hashes its keys; the module never sees one. `hashbank.holds(bank, hash)` is
   true for every hash the bank holds and may be true for another. A bank with fewer
   than 2^32 slots keeps and compares the low 32 bits of each hash. A bank with
   2^32 or more slots keeps all 64 bits.
-  `hashbank.patch(base, removed, added)` returns the bank that holds `base`'s hashes
-  without those of `removed` and with those of `added`, removals first; `base` is
-  unchanged and the two share every part the patch did not edit. Each hash of `removed`
-  must be in `base`, once for each time it is listed, or the patch fails. When the
-  result changes row width, `patch` returns `None` so the caller can rebuild from its
-  keys, with one exception. A wide bank can shrink directly to 1 through 256 flat
-  rows holding the low 32 bits of each hash, or to the empty bank at zero rows.
+  Edits happen in two phases so a caller can refuse on capacity before committing.
+  `hashbank.prepare(mut bank, take removed, take added)` prepares an edit that removes
+  `removed` and adds `added` (removals first) without changing `bank`; `hashbank.prepare_one(mut bank, hash, add)`
+  prepares a single-hash add or remove without heap lists. When `bank` has a sole owner,
+  `prepare` reserves only the new nodes needed for growth or a flat-row shrink; when another
+  handle shares `bank` (or a flat bank resizes), `prepare` builds a copy-on-write
+  replacement leaving shared holders untouched. Each hash of `removed` must be in `bank`,
+  once for each time it is listed, or the edit fails. When the result changes row width,
+  `prepare` returns `Ok(None)` so the caller can rebuild from its keys, with one exception:
+  a wide bank can shrink directly to 1 through 256 flat rows holding the low 32 bits of each
+  hash, or to the empty bank at zero rows. If the caller's byte scope cannot fund the
+  reservation or replacement, `prepare` returns `Error(Capacity)` and leaves `bank` unchanged.
+  `hashbank.apply(mut bank, take edit)` applies a prepared edit and returns `(added, freed)`:
+  when `bank` remained unshared since `prepare`, `apply` edits `bank` in place without
+  allocating or failing; if another handle holds a share, `apply` installs the replacement
+  and leaves other holders unchanged.
   `hashbank.draft(rows)` starts a bank of exactly `rows` hashes, `hashbank.add` gives it
   one and `hashbank.seal` shares it; `add` past `rows` and `seal` short of it fail.
   `hashbank.hashes(bank)` lists the hash each row keeps, in row order. The order is a
-  function of the drafts and patches that made the bank and nothing else, so it replays
+  function of the drafts and edits that made the bank and nothing else, so it replays
   ([SEM-8](semantics.md#sem-8-determinism)); it is not sorted and a caller that
   compares banks sorts it. `len` counts hashes. A bank is resident state: it has no
   encoding and nothing persists one.
@@ -625,25 +634,25 @@ Outcome: success.
   *Bytes.* `hashbank.capacity(rows)` is the slots a bank of `rows` hashes is priced at:
   the next power of two up to 256, the next multiple of 256 above. `bytes_for(rows)`
   is the bytes such a bank holds and `allocated(bank) == bytes_for(len(bank))` for every
-  bank, whatever made it. `introduced(bank)` is the part of those bytes that the bank
-  it was patched from does not hold (all of them for a sealed draft and for a bank of
-  at most 256 hashes), and `release(take bank)` drops the handle and returns the bytes
-  that frees: nothing while another handle shares the bank, and never a part another
-  bank shares. So a holder that adds `introduced(new)` and subtracts `release(old)` on
-  each replacement holds exactly `allocated` of the banks it keeps.
+  bank, whatever made it. `apply(mut bank, take edit)` returns `(added, freed)`, the exact
+  distinct bytes added and freed across all live banks, and `release(take bank)` drops the
+  handle and returns the bytes that frees: nothing while another handle shares the bank,
+  and never a part another bank shares. So a holder that updates its live total by
+  `- freed + added` on each `apply` and `- release(old)` on each drop holds the exact
+  distinct bytes of the banks it keeps.
 
   *Steps.* Hash bank bodies take ordinary [MEM-30](budgets.md#mem-30-step-bounds)
   steps for calls and loop iterations. Draft construction, listing hashes and
-  releasing owned nodes pay for the rows or nodes they visit. A lookup or patch
-  pays for the chains it walks. A small edit need only copy groups and paths it
-  writes to.
+  releasing owned nodes pay for the rows or nodes they visit. A lookup or edit
+  pays for the chains it walks. When sole-owned, an edit copies no group and frees
+  none unless the table grows or shrinks. When shared, a small edit copies only
+  groups and paths it writes to, at most once per edit.
 
   A bank of `n` rows has `n` buckets (linear hashing). Adding a row splits the
   partner of bucket `n`. Removal moves the last row into the hole and joins the
-  highest bucket into its partner. A patch copies all three lists of a bank at
-  or below 256 rows, and crossing that boundary copies between lists and one
-  group. Above 256 rows, a patch shares the base's radix tree and copies only a
-  shared node it needs to write. A node is copied at most once per patch.
+  highest bucket into its partner. Above 256 rows, a sole-owned bank edits its
+  radix tree in place; a shared bank shares its radix tree and lineage and copies
+  only shared nodes on edited paths.
 - **Maps.** `map.insert` inserts an absent key or replaces a present key's value; a
   present key admits nothing, and a refused growth takes neither the key nor the value. `map.update(mut m, k, f)`, where
   `f: scoped fn(mut V) -> R`, runs `f` once on the value of `k` in place and returns

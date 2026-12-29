@@ -113,9 +113,54 @@ fn trimmed(trims: Map[u32, Option[Bytes]], id: u32, key: Bytes) -> bool {
     }
 }
 
-type Changes {
-    gone: List[u64],
-    added: List[u64]
+// Keeps single-row commits off the heap and spills to lists only on the second hash.
+pkg type HashBatch: send {
+    one_add: Option[u64],
+    one_remove: Option[u64],
+    added: Option[List[u64]],
+    removed: Option[List[u64]]
+}
+
+fn empty_hash_batch() -> HashBatch noalloc {
+    HashBatch(one_add: None, one_remove: None, added: None, removed: None)
+}
+
+fn batch_add(mut batch: HashBatch, hash: u64) -> Result[(), Capacity] {
+    if let Some(mut xs) = batch.added {
+        list.try_reserve(mut xs, 1)?
+        list.push(mut xs, hash)
+        return Ok(())
+    }
+    if let Some(first) = batch.one_add {
+        let mut xs: List[u64] = list.new()
+        list.try_reserve(mut xs, 2)?
+        list.push(mut xs, first)
+        list.push(mut xs, hash)
+        batch.one_add = None
+        batch.added = Some(take xs)
+    } else {
+        batch.one_add = Some(hash)
+    }
+    Ok(())
+}
+
+fn batch_remove(mut batch: HashBatch, hash: u64) -> Result[(), Capacity] {
+    if let Some(mut xs) = batch.removed {
+        list.try_reserve(mut xs, 1)?
+        list.push(mut xs, hash)
+        return Ok(())
+    }
+    if let Some(first) = batch.one_remove {
+        let mut xs: List[u64] = list.new()
+        list.try_reserve(mut xs, 2)?
+        list.push(mut xs, first)
+        list.push(mut xs, hash)
+        batch.one_remove = None
+        batch.removed = Some(take xs)
+    } else {
+        batch.one_remove = Some(hash)
+    }
+    Ok(())
 }
 
 fn batch_hashes(mut hashes: List[u64], rows: pages.DataRows, id: u32) {
@@ -127,15 +172,14 @@ fn batch_hashes(mut hashes: List[u64], rows: pages.DataRows, id: u32) {
     }
 }
 
-fn changes(
+pkg fn collect_changes(
     base_root: Arc[page_layout.Page],
     root: Arc[page_layout.Page],
     rows: pages.DataRows,
-) -> Changes {
-    let mut out = Changes(gone: list.new(), added: list.new())
+) -> HashBatch {
     let count = pages.data_row_count(rows)
     if count == 0 {
-        return take out
+        return empty_hash_batch()
     }
     let op = pages.data_row(rows, 0)
     if let None = op.trim {
@@ -160,20 +204,52 @@ fn changes(
                 Some((after_tree, after_kind)),
             ) = (before, after) {
                 match infer_change(put, count, before_tree, before_kind, after_tree, after_kind) {
-                    InferredNoChange => return take out,
+                    InferredNoChange => return empty_hash_batch(),
                     InferredAdded => {
-                        batch_hashes(mut out.added, rows, id)
-                        return take out
+                        if count == 1 {
+                            let h = key_hash_whole(id, list.slice(op.key, 4, list.len(op.key)))
+                            return HashBatch(
+                                one_add: Some(h),
+                                one_remove: None,
+                                added: None,
+                                removed: None,
+                            )
+                        }
+                        let mut added: List[u64] = list.new()
+                        batch_hashes(mut added, rows, id)
+                        return HashBatch(
+                            one_add: None,
+                            one_remove: None,
+                            added: Some(take added),
+                            removed: None,
+                        )
                     },
                     InferredGone => {
-                        batch_hashes(mut out.gone, rows, id)
-                        return take out
+                        if count == 1 {
+                            let h = key_hash_whole(id, list.slice(op.key, 4, list.len(op.key)))
+                            return HashBatch(
+                                one_add: None,
+                                one_remove: Some(h),
+                                added: None,
+                                removed: None,
+                            )
+                        }
+                        let mut gone: List[u64] = list.new()
+                        batch_hashes(mut gone, rows, id)
+                        return HashBatch(
+                            one_add: None,
+                            one_remove: None,
+                            added: None,
+                            removed: Some(take gone),
+                        )
                     },
                     Fallback => (),
                 }
             }
         }
     }
+    let mut gone: List[u64] = list.new()
+    let mut added: List[u64] = list.new()
     let mut trims: Map[u32, Option[Bytes]] = map.new()
     for i in 0 .. count {
         let op = pages.data_row(rows, i)
@@ -185,7 +261,7 @@ fn changes(
                     Some((tree, _)) => Some(take tree),
                     None => None,
                 }
-                let kept = trimmed_rows(before, after, id, mut out.gone)
+                let kept = trimmed_rows(before, after, id, mut gone)
                 map.insert(mut trims, id, take kept)
             }
         }
@@ -224,12 +300,12 @@ fn changes(
                     InferredNoChange => continue,
                     InferredAdded => {
                         let key = list.slice(op.key, 4, list.len(op.key))
-                        list.push(mut out.added, key_hash_whole(id, key))
+                        list.push(mut added, key_hash_whole(id, key))
                         continue
                     },
                     InferredGone => {
                         let key = list.slice(op.key, 4, list.len(op.key))
-                        list.push(mut out.gone, key_hash_whole(id, key))
+                        list.push(mut gone, key_hash_whole(id, key))
                         continue
                     },
                     Fallback => (),
@@ -247,61 +323,157 @@ fn changes(
         }
         if was != now {
             if !was {
-                list.push(mut out.added, key_hash_whole(id, key))
+                list.push(mut added, key_hash_whole(id, key))
             } else if map.len(trims) == 0 || !trimmed(trims, id, key) {
-                list.push(mut out.gone, key_hash_whole(id, key))
+                list.push(mut gone, key_hash_whole(id, key))
             }
         }
     }
-    take out
+    let one_add = if list.len(added) == 1 {
+        Some(added[0u64])
+    } else {
+        None
+    }
+    let one_remove = if list.len(gone) == 1 {
+        Some(gone[0u64])
+    } else {
+        None
+    }
+    HashBatch(
+        one_add,
+        one_remove,
+        added: if list.len(added) > 1 {
+            Some(take added)
+        } else {
+            None
+        },
+        removed: if list.len(gone) > 1 {
+            Some(take gone)
+        } else {
+            None
+        },
+    )
 }
 
-// The bank of `root`, given the bank of `base_root` and the rows that turn one
-// head into the other. The inner None keeps the bank: no key came or went, or
-// the head runs without an index (`Absent`). The outer None is a row count
-// that no bank can hold.
-pkg fn patch(
-    bank: Bank,
+pkg type PreparedEdit: send = EditKeep | EditApply(Edit) | EditRebuild | EditOverflow
+
+fn take_batch_list(one: Option[u64], take many: Option[List[u64]]) -> Result[List[u64], Capacity] {
+    if let Some(take xs) = take many {
+        return Ok(take xs)
+    }
+    let mut out: List[u64] = list.new()
+    if let Some(h) = one {
+        list.try_reserve(mut out, 1)?
+        list.push(mut out, h)
+    }
+    Ok(take out)
+}
+
+pkg fn prepare_batch(mut bank: Bank, take batch: HashBatch) -> Result[PreparedEdit, Capacity] {
+    match bank {
+        Indexed(mut held) => prepare_batch_held(mut held, take batch),
+        Absent => Ok(EditKeep),
+    }
+}
+
+fn prepare_batch_held(
+    mut held: hashbank.Bank,
+    take batch: HashBatch,
+) -> Result[PreparedEdit, Capacity] {
+    let HashBatch(
+        one_add: one_add,
+        one_remove: one_remove,
+        added: take many_added,
+        removed: take many_removed,
+    ) = take batch
+    // Single-row fast path: zero heap lists.
+    if let (
+        Some(hash),
+        None,
+        None,
+        None,
+    ) = (one_add, one_remove, view many_added, view many_removed) {
+        let Some(count) = int.checked_add(hashbank.len(held), 1) else {
+            return Ok(EditOverflow)
+        }
+        if option.is_none(hashbank.capacity(count)) {
+            return Ok(EditOverflow)
+        }
+        return match hashbank.prepare_one(mut held, hash, true)? {
+            Some(take edit) => Ok(EditApply(ApplyEdit(take edit))),
+            None => Ok(EditRebuild),
+        }
+    }
+    if let (
+        None,
+        Some(hash),
+        None,
+        None,
+    ) = (one_add, one_remove, view many_added, view many_removed) {
+        let Some(count) = int.checked_sub(hashbank.len(held), 1) else {
+            return Ok(EditOverflow)
+        }
+        if option.is_none(hashbank.capacity(count)) {
+            return Ok(EditOverflow)
+        }
+        return match hashbank.prepare_one(mut held, hash, false)? {
+            Some(take edit) => Ok(EditApply(ApplyEdit(take edit))),
+            None => Ok(EditRebuild),
+        }
+    }
+    if let (None, None, None, None) = (one_add, one_remove, view many_added, view many_removed) {
+        return Ok(EditKeep)
+    }
+    let removed = take_batch_list(one_remove, take many_removed)?
+    let added = take_batch_list(one_add, take many_added)?
+    if list.len(removed) == 0 && list.len(added) == 0 {
+        return Ok(EditKeep)
+    }
+    let Some(after_rem) = int.checked_sub(hashbank.len(held), list.len(removed)) else {
+        return Ok(EditOverflow)
+    }
+    let Some(count) = int.checked_add(after_rem, list.len(added)) else {
+        return Ok(EditOverflow)
+    }
+    if option.is_none(hashbank.capacity(count)) {
+        return Ok(EditOverflow)
+    }
+    match hashbank.prepare(mut held, take removed, take added)? {
+        Some(take edit) => Ok(EditApply(ApplyEdit(take edit))),
+        None => Ok(EditRebuild),
+    }
+}
+
+// Prepare an edit for `bank` from `base_root` to `root` given the commit's `rows`.
+// Leaves `bank` untouched until `apply` runs.
+pkg fn prepare_edit(
+    mut bank: Bank,
     base_root: Arc[page_layout.Page],
     root: Arc[page_layout.Page],
     rows: pages.DataRows,
-) -> Option[Option[Bank]] {
-    let Indexed(held) = bank else {
-        return Some(None)
+) -> Result[PreparedEdit, Capacity] {
+    if !is_indexed(bank) {
+        return Ok(EditKeep)
     }
-    let Changes(gone: take removed, added: take added) = changes(base_root, root, rows)
-    if list.len(removed) == 0 && list.len(added) == 0 {
-        return Some(None)
-    }
-    let count = int.checked_add(
-        int.checked_sub(hashbank.len(held), list.len(removed))?,
-        list.len(added),
-    )?
-    let _ = hashbank.capacity(count)?
-    match hashbank.patch(held, removed, added) {
-        Some(take next) => Some(Some(Indexed(take next))),
-        // A row of one index width keeps the wrong part of its hash for the other.
-        None => Some(Some(build(root)?)),
-    }
+    let batch = collect_changes(base_root, root, rows)
+    prepare_batch(mut bank, take batch)
 }
 
-pkg type InlinePatch = InlinePatchKeep | InlinePatchReplace(Bank) | InlinePatchRebuild
-
-pkg fn patch_inline(
-    bank: Bank,
+pkg fn prepare_inline_edit(
+    mut bank: Bank,
     base_root: Arc[page_layout.Page],
     plan: page_layout.InlinePlan,
     rows: pages.DataRows,
     resolve_slot: scoped fn(u64) -> u64,
-) -> Option[InlinePatch] {
-    let Indexed(held) = bank else {
-        return Some(InlinePatchKeep)
+) -> Result[PreparedEdit, Capacity] {
+    if !is_indexed(bank) {
+        return Ok(EditKeep)
     }
     if page_layout.inline_is_direct(plan) {
-        return Some(InlinePatchKeep)
+        return Ok(EditKeep)
     }
-    let mut removed: List[u64] = list.new()
-    let mut added: List[u64] = list.new()
+    let mut batch = empty_hash_batch()
+    let mut failed: Option[Capacity] = None
     let _ = page_layout.inline_visit_collection_roots(
         base_root,
         plan,
@@ -310,6 +482,9 @@ pkg fn patch_inline(
             descriptor: View[Bytes],
             child_plan: page_layout.InlinePlan,
         ) -> bool {
+            if option.is_some(failed) {
+                return false
+            }
             let Ok(fields) = page_descriptor.collection_descriptor(descriptor) else {
                 return true
             }
@@ -319,32 +494,30 @@ pkg fn patch_inline(
             page_layout.inline_visit_membership(
                 child_plan,
                 scoped fn(ordered: u32, is_add: bool) {
+                    if option.is_some(failed) {
+                        return ()
+                    }
                     let raw_slot = resolve_slot(int.widen(ordered))
                     let op = pages.data_row(rows, raw_slot)
                     let id: u32 = list.word_be(op.key, 0)
                     let hash = key_hash_whole(id, list.slice(op.key, 4, list.len(op.key)))
-                    if is_add {
-                        list.push(mut added, hash)
+                    let res = if is_add {
+                        batch_add(mut batch, hash)
                     } else {
-                        list.push(mut removed, hash)
+                        batch_remove(mut batch, hash)
+                    }
+                    if let Error(cap) = res {
+                        failed = Some(cap)
                     }
                 },
             )
-            true
+            option.is_none(failed)
         },
     )
-    if list.len(removed) == 0 && list.len(added) == 0 {
-        return Some(InlinePatchKeep)
+    if let Some(cap) = failed {
+        return Error(cap)
     }
-    let count = int.checked_add(
-        int.checked_sub(hashbank.len(held), list.len(removed))?,
-        list.len(added),
-    )?
-    let _ = hashbank.capacity(count)?
-    match hashbank.patch(held, removed, added) {
-        Some(take next) => Some(InlinePatchReplace(Indexed(take next))),
-        None => Some(InlinePatchRebuild),
-    }
+    prepare_batch(mut bank, take batch)
 }
 
 // The hashes a bank holds, in ascending order: what two banks of one head share.

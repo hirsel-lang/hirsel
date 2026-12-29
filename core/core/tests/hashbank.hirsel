@@ -39,9 +39,18 @@ fn agrees(held: hashbank.Bank, model: List[u64]) -> bool {
     sorted(hashbank.hashes(held)) == sorted(model)
 }
 
-// Patch `held` to the model without `gone` of its hashes and with `more` new
-// ones. The bytes the old bank frees and the new one introduces account for
-// the difference between what the two hold.
+fn apply_edit(
+    mut held: hashbank.Bank,
+    take removed: List[u64],
+    take added: List[u64],
+) -> (u64, u64) {
+    let edit = option.unwrap(result.unwrap(hashbank.prepare(mut held, take removed, take added)))
+    hashbank.apply(mut held, take edit)
+}
+
+// Edit `held` to the model without `gone` of its hashes and with `more` new
+// ones. The bytes added and freed account for the difference between what the
+// bank held before and after.
 fn turn(
     mut held: hashbank.Bank,
     mut model: List[u64],
@@ -64,16 +73,14 @@ fn turn(
         list.push(mut added, hash)
         list.push(mut model, hash)
     }
-    let patched = option.unwrap(hashbank.patch(held, removed, added))
     let before = hashbank.allocated(held)
-    let introduced = hashbank.introduced(patched)
-    let freed = hashbank.release(replace(mut held, take patched))
-    before + introduced - freed == hashbank.allocated(held) && agrees(held, model)
+    let (added_bytes, freed_bytes) = apply_edit(mut held, take removed, take added)
+    before + added_bytes - freed_bytes == hashbank.allocated(held) && agrees(held, model)
 }
 
 // Bug law: a split, a join or a moved last row that loses or misplaces a row,
-// in lists, in a table, and where a patch passes 256 rows in either direction,
-// leaves the bank without a hash of the multiset it was patched to.
+// in lists, in a table, and where an edit passes 256 rows in either direction,
+// leaves the bank without a hash of the multiset it was edited to.
 @test
 fn patches_keep_the_multiset() {
     let mut state = 20261205u64
@@ -90,13 +97,13 @@ fn patches_keep_the_multiset() {
         let more = next(mut state) % 3
         assert(turn(mut held, mut model, mut state, gone, more))
     }
-    // One patch from no rows to a table, and one from a table to lists.
+    // One edit from no rows to a table, and one from a table to lists.
     assert(turn(mut held, mut model, mut state, 0, 300))
     assert(turn(mut held, mut model, mut state, 290, 0))
     assert(hashbank.release(take held) == option.unwrap(hashbank.bytes_for(10)))
 }
 
-// A bank a draft filled is the bank patches reach.
+// A bank a draft filled is the bank edits reach.
 @test
 fn draft_holds_its_hashes() {
     let mut state = 7u64
@@ -110,7 +117,6 @@ fn draft_holds_its_hashes() {
         }
         let mut held = hashbank.seal(take draft)
         assert(agrees(held, model))
-        assert(hashbank.introduced(held) == hashbank.allocated(held))
         assert(turn(mut held, mut model, mut state, smaller_count(rows, 2), 3))
     }
 }
@@ -124,7 +130,8 @@ fn spread(rows: u64) -> hashbank.Bank {
     hashbank.seal(take draft)
 }
 
-// A small patch fits a budget that could not visit every row of the large bank.
+// A small edit fits a budget that could not visit every row of the large bank,
+// both when shared (COW) and when sole-owned (in-place).
 @test
 fn small_patches_share_the_bank() {
     for rows in [0u64, 3u64, 200u64, 254u64, 256u64, 300u64, 16384u64] {
@@ -139,15 +146,21 @@ fn small_patches_share_the_bank() {
         for at in 0u64 .. 5 - list.len(removed) {
             list.push(mut added, (0x9e3779b9 * (at + 1)) & 0xffffffff)
         }
-        let patch = bound steps 4096 {
-            hashbank.patch(held, removed, added)
+        let rem_len = list.len(removed)
+        let add_len = list.len(added)
+        let prep = bound steps 4096 {
+            let mut probe = clone(held)
+            hashbank.prepare(mut probe, clone(removed), clone(added))
         }
-        let Ok(Some(take patched)) = take patch else {
+        let Ok(Ok(Some(take edit))) = take prep else {
             fail("unexpected result")
         }
-        if hashbank.len(patched) != rows + list.len(added) - list.len(removed)
+        let mut patched = clone(held)
+        let (added_bytes, freed_bytes) = hashbank.apply(mut patched, take edit)
+        if hashbank.len(patched) != rows + add_len - rem_len
             || hashbank.hashes(held) != kept
-            || (rows == 16384 && hashbank.introduced(patched) >= hashbank.allocated(held) / 4) {
+            || freed_bytes != 0
+            || (rows == 16384 && added_bytes >= hashbank.allocated(held) / 4) {
             fail("unexpected result")
         }
         for hash in added {
@@ -155,7 +168,8 @@ fn small_patches_share_the_bank() {
         }
         if rows == 16384 {
             let bulk = bound steps 4096 {
-                hashbank.patch(held, removed, kept)
+                let mut probe = clone(held)
+                hashbank.prepare(mut probe, clone(removed), clone(kept))
             }
             let Error(_) = take bulk else {
                 fail("unexpected result")
@@ -175,13 +189,11 @@ fn collision_walks_spend_steps() {
     }
     let held = hashbank.seal(take draft)
     let oldest = 1u64 << 20
-    let mut removed: List[u64] = list.new()
-    list.push(mut removed, oldest)
-    let added: List[u64] = list.new()
-    let patch = bound steps 256 {
-        hashbank.patch(held, removed, added)
+    let prep = bound steps 256 {
+        let mut probe = clone(held)
+        hashbank.prepare_one(mut probe, oldest, false)
     }
-    let Error(_) = take patch else {
+    let Error(_) = take prep else {
         fail("unexpected result")
     }
     let lookup = bound steps 256 {
@@ -190,15 +202,18 @@ fn collision_walks_spend_steps() {
     let Error(_) = lookup else {
         fail("unexpected result")
     }
-    let patch = bound steps 16384 {
-        hashbank.patch(held, removed, added)
+    let prep = bound steps 16384 {
+        let mut probe = clone(held)
+        hashbank.prepare_one(mut probe, oldest, false)
     }
-    let Ok(Some(take patched)) = take patch else {
+    let Ok(Ok(Some(take edit))) = take prep else {
         fail("unexpected result")
     }
-    assert(hashbank.len(patched) == 299)
-    assert(!hashbank.holds(patched, oldest))
-    assert(hashbank.holds(patched, 300u64 << 20))
+    let mut shared = clone(held)
+    let _ = hashbank.apply(mut shared, take edit)
+    assert(hashbank.len(shared) == 299)
+    assert(!hashbank.holds(shared, oldest))
+    assert(hashbank.holds(shared, 300u64 << 20))
     assert(hashbank.holds(held, oldest))
     assert(hashbank.len(held) == 300)
 }
@@ -255,12 +270,14 @@ fn bank_of(hashes: List[u64]) -> hashbank.Bank {
 }
 
 fn without(base: hashbank.Bank, hash: u64, expected: List[u64]) -> hashbank.Bank {
-    let result = option.unwrap(hashbank.patch(base, [hash], []))
+    let mut out = clone(base)
+    let edit = option.unwrap(result.unwrap(hashbank.prepare_one(mut out, hash, false)))
+    let _ = hashbank.apply(mut out, take edit)
     assert(hashbank.holds(base, hash))
-    assert(!hashbank.holds(result, hash))
-    assert(hashbank.hashes(result) == expected)
-    assert(agrees(result, expected))
-    take result
+    assert(!hashbank.holds(out, hash))
+    assert(hashbank.hashes(out) == expected)
+    assert(agrees(out, expected))
+    take out
 }
 
 @test
@@ -289,13 +306,19 @@ fn crossing_sixteen_groups_preserves_snapshots_and_prices() {
     let hashes = sequence(4097)
     let prefix = list.slice(hashes, 0, 4096)
     let base = bank_of(prefix)
-    let taller = option.unwrap(hashbank.patch(base, [], [4096]))
-    let shorter = option.unwrap(hashbank.patch(taller, [4096], []))
+    let mut taller = clone(base)
+    let add_edit = option.unwrap(result.unwrap(hashbank.prepare_one(mut taller, 4096, true)))
+    let (added_taller, freed_taller) = hashbank.apply(mut taller, take add_edit)
+    assert(freed_taller == 0)
+    let mut shorter = clone(taller)
+    let rem_edit = option.unwrap(result.unwrap(hashbank.prepare_one(mut shorter, 4096, false)))
+    let (added_shorter, freed_shorter) = hashbank.apply(mut shorter, take rem_edit)
+    assert(freed_shorter == 0)
     assert(hashbank.hashes(base) == prefix && agrees(base, prefix))
     assert(hashbank.hashes(taller) == hashes && agrees(taller, hashes))
     assert(hashbank.hashes(shorter) == prefix && agrees(shorter, prefix))
-    assert(hashbank.introduced(taller) < hashbank.allocated(base))
-    let cost = hashbank.allocated(base) + hashbank.introduced(taller) + hashbank.introduced(shorter)
+    assert(added_taller < hashbank.allocated(base))
+    let cost = hashbank.allocated(base) + added_taller + added_shorter
     let freed = hashbank.release(take taller) + hashbank.release(take base)
     assert(freed + hashbank.release(take shorter) == cost)
 }
@@ -303,17 +326,21 @@ fn crossing_sixteen_groups_preserves_snapshots_and_prices() {
 @test
 fn bulk_patches_cross_the_height_boundary_with_private_nodes() {
     let hashes = sequence(4353)
-    let whole = option.unwrap(hashbank.patch(hashbank.empty(), [], hashes))
+    let mut whole = hashbank.empty()
+    let (added_whole, freed_whole) = apply_edit(mut whole, [], clone(hashes))
+    assert(freed_whole == 0)
     assert(hashbank.hashes(whole) == hashes)
-    assert(hashbank.introduced(whole) == hashbank.allocated(whole))
+    assert(added_whole == hashbank.allocated(whole))
     let mut removed: List[u64] = list.new()
     for i in 0u64 .. 257 {
         list.push(mut removed, 4352 - i)
     }
-    let shrunk = option.unwrap(hashbank.patch(whole, removed, []))
+    let mut shrunk = clone(whole)
+    let (added_shrunk, freed_shrunk) = apply_edit(mut shrunk, take removed, [])
+    assert(freed_shrunk == 0)
     assert(hashbank.hashes(shrunk) == list.slice(hashes, 0, 4096))
     assert(hashbank.hashes(whole) == hashes)
-    let cost = hashbank.allocated(whole) + hashbank.introduced(shrunk)
+    let cost = hashbank.allocated(whole) + added_shrunk
     assert(hashbank.release(take whole) + hashbank.release(take shrunk) == cost)
 }
 
@@ -339,7 +366,8 @@ fn patch_to_flat_rows_keeps_only_low_words_and_all_multiplicities() {
     let base = bank_of(hashes)
     for n in [256u64, 1u64, 0u64] {
         let removed = list.slice(hashes, n, 257)
-        let flat = option.unwrap(hashbank.patch(base, removed, []))
+        let mut flat = clone(base)
+        let _ = apply_edit(mut flat, clone(removed), [])
         let mut expected = sequence(n)
         if n > 0 {
             expected[0] = 1
@@ -348,4 +376,479 @@ fn patch_to_flat_rows_keeps_only_low_words_and_all_multiplicities() {
         assert(agrees(flat, expected))
     }
     assert(hashbank.len(base) == 257)
+}
+
+// Model check bug law: random edits against a plain multiset with and without a
+// second holder, crossing 256 rows, new groups (512), and new tree levels
+// (4096 <-> 4097) in both directions. Verifies:
+// - edited bank matches model and keeps exact SEM-8 row order parity with COW;
+// - second holder's bank is never mutated (catches editing a shared node);
+// - dropping an unapplied Edit leaves the bank untouched (catches mutating in prepare);
+// - sole-owner within-group edits allocate zero bytes in both prepare and apply;
+// - accounted bytes equal a fresh count across sharing, growth, shrink and release.
+fn model_step(
+    take bank_in: hashbank.Bank,
+    take cow_in: hashbank.Bank,
+    mut model: List[u64],
+    live_in: u64,
+    mut state: u64,
+    shared: bool,
+    gone: u64,
+    more: u64,
+    check_full: bool,
+) -> (hashbank.Bank, hashbank.Bank, u64) {
+    let mut bank = take bank_in
+    let mut cow_bank = take cow_in
+    let mut live_bytes = live_in
+    let before_rows = list.len(model)
+    let before_cap = option.unwrap(hashbank.capacity(before_rows))
+    let mut removed: List[u64] = list.new()
+    for _ in 0 .. gone {
+        let at = next(mut state) % list.len(model)
+        let last = list.len(model) - 1
+        let hash = model[at]
+        model[at] = model[last]
+        let _ = list.pop(mut model)
+        list.push(mut removed, hash)
+    }
+    let mut added: List[u64] = list.new()
+    for _ in 0 .. more {
+        let hash = draw(mut state)
+        list.push(mut added, hash)
+        list.push(mut model, hash)
+    }
+    let after_rows = list.len(model)
+    let after_cap = option.unwrap(hashbank.capacity(after_rows))
+    let same_shape = before_rows > 0 && after_rows > 0 && before_cap == after_cap
+
+    let second: Option[(hashbank.Bank, List[u64])] = if shared {
+        let snap = clone(bank)
+        let snap_hashes = if check_full {
+            hashbank.hashes(snap)
+        } else {
+            list.new()
+        }
+        Some((take snap, take snap_hashes))
+    } else {
+        None
+    }
+
+    // Prepare without applying must leave `bank` completely untouched.
+    if gone == 0 && more == 1 {
+        let probe_before = hashbank.len(bank)
+        let probe_edit = option
+            .unwrap(result.unwrap(hashbank.prepare_one(mut bank, added[0u64], true)))
+        core.drop(take probe_edit)
+        assert(hashbank.len(bank) == probe_before)
+        if check_full {
+            assert(hashbank.hashes(bank) == hashbank.hashes(cow_bank))
+        }
+    }
+
+    // Prepare and apply: sole-owner same-shape single-row edits must allocate 0 bytes.
+    let (added_bytes, freed_bytes) = if !shared && same_shape && gone == 0 && more == 1 {
+        let h = added[0u64]
+        let Ok(Ok(Some(take edit))) = (
+            bound bytes 0 {
+                hashbank.prepare_one(mut bank, h, true)
+            }
+        ) else {
+            fail("sole-owner same-shape prepare_one allocated bytes")
+        }
+        let Ok((a, f)) = (
+            bound bytes 0 {
+                hashbank.apply(mut bank, take edit)
+            }
+        ) else {
+            fail("sole-owner same-shape apply allocated bytes")
+        }
+        assert(a == 0 && f == 0)
+        (a, f)
+    } else if !shared && same_shape && gone == 1 && more == 0 {
+        let h = removed[0u64]
+        let Ok(Ok(Some(take edit))) = (
+            bound bytes 0 {
+                hashbank.prepare_one(mut bank, h, false)
+            }
+        ) else {
+            fail("sole-owner same-shape prepare_one(remove) allocated bytes")
+        }
+        let Ok((a, f)) = (
+            bound bytes 0 {
+                hashbank.apply(mut bank, take edit)
+            }
+        ) else {
+            fail("sole-owner same-shape apply(remove) allocated bytes")
+        }
+        assert(a == 0 && f == 0)
+        (a, f)
+    } else if gone == 0 && more == 1 {
+        let edit = option.unwrap(result.unwrap(hashbank.prepare_one(mut bank, added[0u64], true)))
+        hashbank.apply(mut bank, take edit)
+    } else if gone == 1 && more == 0 {
+        let edit = option
+            .unwrap(result.unwrap(hashbank.prepare_one(mut bank, removed[0u64], false)))
+        hashbank.apply(mut bank, take edit)
+    } else {
+        apply_edit(mut bank, clone(removed), clone(added))
+    }
+    live_bytes = live_bytes - freed_bytes + added_bytes
+
+    // Apply the exact same edit to the always-shared COW shadow to check SEM-8 order parity.
+    let cow_pin = clone(cow_bank)
+    let _ = apply_edit(mut cow_bank, take removed, take added)
+    let _ = hashbank.release(take cow_pin)
+
+    assert(hashbank.len(bank) == after_rows)
+    assert(hashbank.allocated(bank) == option.unwrap(hashbank.bytes_for(after_rows)))
+    if check_full {
+        assert(agrees(bank, model))
+        assert(hashbank.hashes(bank) == hashbank.hashes(cow_bank))
+    }
+    if let Some((take snap, take snap_hashes)) = take second {
+        assert(hashbank.len(snap) == before_rows)
+        if check_full {
+            assert(hashbank.hashes(snap) == snap_hashes)
+        }
+        live_bytes -= hashbank.release(take snap)
+    }
+    // After the second holder is released (or when sole-owned), live_bytes equals fresh count.
+    assert(live_bytes == hashbank.allocated(bank))
+    assert(live_bytes == option.unwrap(hashbank.bytes_for(after_rows)))
+    (take bank, take cow_bank, live_bytes)
+}
+
+@test
+fn model_check_sole_owner_and_shared_across_boundaries() {
+    let mut state = 20261229u64
+    let mut bank = hashbank.empty()
+    let mut cow_bank = hashbank.empty()
+    let mut model: List[u64] = list.new()
+    let mut live_bytes = 0u64
+
+    // Phase 1: 0 -> 530 rows (flat growth, 256->257 flat-to-table, 512->513 new group),
+    // alternating sole-owner and shared steps, single-row and multi-row.
+    let mut p1_step = 0u64
+    while list.len(model) < 530 {
+        let shared = p1_step % 5 == 0
+        let gone = if list.len(model) > 0 && p1_step % 4 == 3 {
+            1u64
+        } else {
+            0u64
+        }
+        let more = if gone == 1 {
+            0u64
+        } else if p1_step % 7 == 0 {
+            3u64
+        } else {
+            1u64
+        }
+        let (
+            take b,
+            take c,
+            live,
+        ) = model_step(
+            take bank,
+            take cow_bank,
+            mut model,
+            live_bytes,
+            mut state,
+            shared,
+            gone,
+            more,
+            p1_step < 60
+                || list.len(model) >= 245 && list.len(model) <= 270
+                || list.len(model) >= 505 && list.len(model) <= 525,
+        )
+        bank = take b
+        cow_bank = take c
+        live_bytes = live
+        p1_step += 1
+    }
+
+    // Phase 1b: hold a persistent second holder alive across 20 consecutive edits
+    // (after the first COW edit, `bank`'s Table Arc is unique while its lineage and
+    // unedited groups are still shared with `pinned`; catches skipping the lineage check).
+    {
+        let pinned = clone(bank)
+        let pinned_hashes = hashbank.hashes(pinned)
+        for step in 0u64 .. 20 {
+            let (added_b, freed_b) = if step % 3 == 2 {
+                let at = next(mut state) % list.len(model)
+                let last = list.len(model) - 1
+                let h = model[at]
+                model[at] = model[last]
+                let _ = list.pop(mut model)
+                let edit = option.unwrap(result.unwrap(hashbank.prepare_one(mut bank, h, false)))
+                let res = hashbank.apply(mut bank, take edit)
+                let cow_pin = clone(cow_bank)
+                let _ = apply_edit(mut cow_bank, [h], [])
+                let _ = hashbank.release(take cow_pin)
+                res
+            } else {
+                let h = draw(mut state)
+                list.push(mut model, h)
+                let edit = option.unwrap(result.unwrap(hashbank.prepare_one(mut bank, h, true)))
+                let res = hashbank.apply(mut bank, take edit)
+                let cow_pin = clone(cow_bank)
+                let _ = apply_edit(mut cow_bank, [], [h])
+                let _ = hashbank.release(take cow_pin)
+                res
+            }
+            live_bytes = live_bytes - freed_b + added_b
+            assert(hashbank.hashes(pinned) == pinned_hashes)
+            assert(hashbank.hashes(bank) == hashbank.hashes(cow_bank))
+            assert(agrees(bank, model))
+        }
+        live_bytes -= hashbank.release(take pinned)
+        assert(live_bytes == hashbank.allocated(bank))
+    }
+
+    // Phase 2: climb to 4090 rows, then step one-by-one across 4096 <-> 4097
+    // (height 1 <-> height 2 tree level boundary) both sole-owned and shared.
+    while list.len(model) < 4090 {
+        let need = smaller_count(256, 4090 - list.len(model))
+        let (
+            take b,
+            take c,
+            live,
+        ) = model_step(
+            take bank,
+            take cow_bank,
+            mut model,
+            live_bytes,
+            mut state,
+            false,
+            0,
+            need,
+            false,
+        )
+        bank = take b
+        cow_bank = take c
+        live_bytes = live
+    }
+    // Cross 4096 -> 4097 -> 4102 (up across level boundary), alternating sole & shared.
+    for step in 0u64 .. 12 {
+        let (
+            take b,
+            take c,
+            live,
+        ) = model_step(
+            take bank,
+            take cow_bank,
+            mut model,
+            live_bytes,
+            mut state,
+            step == 6 || step == 9,
+            0,
+            1,
+            true,
+        )
+        bank = take b
+        cow_bank = take c
+        live_bytes = live
+    }
+    // Persistent second holder at 4102 rows (17 groups, height 2) across 10 consecutive
+    // edits: step 0 does COW leaving most groups shared with `pinned`; steps 1..9 have a
+    // unique `Arc[Table]` with shared `lineage` and shared groups (catches skipping lineage).
+    {
+        let pinned = clone(bank)
+        let pinned_hashes = hashbank.hashes(pinned)
+        for _ in 0u64 .. 10 {
+            let h = draw(mut state)
+            list.push(mut model, h)
+            let edit = option.unwrap(result.unwrap(hashbank.prepare_one(mut bank, h, true)))
+            let (added_b, freed_b) = hashbank.apply(mut bank, take edit)
+            let cow_pin = clone(cow_bank)
+            let _ = apply_edit(mut cow_bank, [], [h])
+            let _ = hashbank.release(take cow_pin)
+            live_bytes = live_bytes - freed_b + added_b
+            assert(hashbank.hashes(pinned) == pinned_hashes)
+            assert(hashbank.hashes(bank) == hashbank.hashes(cow_bank))
+        }
+        live_bytes -= hashbank.release(take pinned)
+        assert(live_bytes == hashbank.allocated(bank))
+    }
+
+    // Cross 4112 -> 4095 (down across level boundary), alternating sole & shared.
+    for step in 0u64 .. 17 {
+        let (
+            take b,
+            take c,
+            live,
+        ) = model_step(
+            take bank,
+            take cow_bank,
+            mut model,
+            live_bytes,
+            mut state,
+            step == 4,
+            1,
+            0,
+            true,
+        )
+        bank = take b
+        cow_bank = take c
+        live_bytes = live
+    }
+    // Refused capacity at level boundary (4096 -> 4097) must leave bank untouched.
+    let (
+        take b1,
+        take c1,
+        bytes1,
+    ) = model_step(take bank, take cow_bank, mut model, live_bytes, mut state, false, 0, 1, true)
+    bank = take b1
+    cow_bank = take c1
+    live_bytes = bytes1
+    assert(list.len(model) == 4096)
+    let snap_4096 = hashbank.hashes(bank)
+    let refused = bound bytes 64 {
+        hashbank.prepare_one(mut bank, 0xdeadbeef, true)
+    }
+    let Ok(Error(_)) = take refused else {
+        fail("expected capacity refusal at 4096->4097 group growth")
+    }
+    assert(hashbank.len(bank) == 4096 && hashbank.hashes(bank) == snap_4096)
+    assert(live_bytes == hashbank.allocated(bank))
+
+    // Phase 3: shrink back down across 512->511 (group drop), 257->256 (table-to-flat),
+    // and down to 0 (empty), verifying both sole-owned and shared.
+    while list.len(model) > 520 {
+        let drop_n = smaller_count(512, list.len(model) - 520)
+        let (
+            take b,
+            take c,
+            live,
+        ) = model_step(
+            take bank,
+            take cow_bank,
+            mut model,
+            live_bytes,
+            mut state,
+            false,
+            drop_n,
+            0,
+            false,
+        )
+        bank = take b
+        cow_bank = take c
+        live_bytes = live
+    }
+    // Step down across 512 -> 511 and 257 -> 256 -> 0.
+    let mut step = 0u64
+    while list.len(model) > 0 {
+        let n = list.len(model)
+        let drop_n = if (n >= 508 && n <= 520) || (n >= 250 && n <= 262) || n <= 10 {
+            1u64
+        } else if n > 262 {
+            smaller_count(37, n - 260)
+        } else {
+            smaller_count(37, n - 10)
+        }
+        let check_full = (n >= 508 && n <= 516) || (n >= 252 && n <= 260) || n <= 10
+        let (
+            take b,
+            take c,
+            live,
+        ) = model_step(
+            take bank,
+            take cow_bank,
+            mut model,
+            live_bytes,
+            mut state,
+            step % 4 == 0,
+            drop_n,
+            0,
+            check_full,
+        )
+        bank = take b
+        cow_bank = take c
+        live_bytes = live
+        step += 1
+    }
+    assert(live_bytes == 0)
+    assert(hashbank.release(take bank) == 0)
+    let _ = hashbank.release(take cow_bank)
+}
+
+// Adversarial check: if a second holder clones a bank after prepare (before apply),
+// apply falls back safely without mutating the second holder and keeps byte accounting exact.
+@test
+fn clone_between_prepare_and_apply_preserves_second_holder() {
+    let mut bank = spread(300)
+    let before = hashbank.allocated(bank)
+    let before_hashes = hashbank.hashes(bank)
+    let edit = option.unwrap(result.unwrap(hashbank.prepare_one(mut bank, 0xabcdef01, true)))
+    let second = clone(bank)
+    let (added, freed) = hashbank.apply(mut bank, take edit)
+    assert(freed == 0)
+    assert(hashbank.hashes(second) == before_hashes)
+    assert(hashbank.len(bank) == 301 && hashbank.holds(bank, 0xabcdef01))
+    let total = before + added
+    let f1 = hashbank.release(take second)
+    let f2 = hashbank.release(take bank)
+    assert(f1 + f2 == total)
+}
+
+@test
+fn draft_capacity_and_shared_edit_accounting() {
+    assert(hashbank.capacity(0) == Some(0))
+    assert(hashbank.capacity(3) == Some(4))
+    assert(hashbank.capacity(257) == Some(512))
+    assert(hashbank.capacity(18446744073709551615u64) == None)
+    assert(!hashbank.narrow_capacity(4294967296))
+    assert(hashbank.release(hashbank.empty()) == 0)
+    let refused = isolate(
+        fn() -> Result[(), Capacity] {
+            bound bytes 0 {
+                let _ = hashbank.draft(3)
+            }
+        },
+    )
+    let Ok(Error(take causes)) = take refused else {
+        fail("uncharged allocation")
+    }
+    let mut count = 0u64
+    for cause in causes {
+        let Capacity(c) = cause.kind else {
+            fail("wrong refusal")
+        }
+        assert(c.requested == 16 && c.available == 0)
+        count += 1
+    }
+    assert(count == 1)
+    for n in [3u64, 256u64, 257u64, 1024u64] {
+        let Ok(Some(take draft)) = (
+            bound steps 16384 {
+                hashbank.draft(n)
+            }
+        ) else {
+            fail("missing draft")
+        }
+        let mut d = take draft
+        for i in 0u64 .. n {
+            hashbank.add(mut d, i)
+        }
+        let base = hashbank.seal(take d)
+        let before = option.unwrap(hashbank.bytes_for(n))
+        assert(hashbank.allocated(base) == before)
+        let mut changed = clone(base)
+        let edit = option.unwrap(result.unwrap(hashbank.prepare(mut changed, [1u64], [n, n])))
+        let (added, freed) = hashbank.apply(mut changed, take edit)
+        assert(freed == 0)
+        assert(hashbank.len(changed) == n + 1)
+        assert(hashbank.holds(base, 1) && !hashbank.holds(changed, 1))
+        assert(!hashbank.holds(base, n) && hashbank.holds(changed, n))
+        let mut copies = 0u64
+        for h in hashbank.hashes(changed) {
+            if h == n {
+                copies += 1
+            }
+        }
+        assert(copies == 2)
+        let after = option.unwrap(hashbank.bytes_for(n + 1))
+        assert(hashbank.allocated(changed) == after)
+        assert(before + added == hashbank.release(take base) + after)
+        assert(hashbank.release(take changed) == after)
+    }
 }
