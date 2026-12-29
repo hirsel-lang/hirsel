@@ -1,0 +1,323 @@
+const TOKEN_EVENTS: u64 = 4096
+
+const FIELD_EVENTS: u64 = 2048
+
+const HTML_EVENTS: u64 = 256
+
+const COMMENT_EVENTS: u64 = 4096
+
+const LONG_EVENTS: u64 = 8
+
+const LONG_SIZE: u64 = 65536
+
+fn perf_ctl(d: Dir, dir: Option[String], command: String) -> Result[(), String] waits {
+    let Some(at) = dir else {
+        return Ok(())
+    }
+    let mut ctl = std.file.open(d, "\(at)/perf.ctl", Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    let mut ack = std.file.open(d, "\(at)/perf.ack", Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+fn counted(d: Dir, argv: Args, at: u64) -> Option[String] waits {
+    let Some(dir) = args.get(argv, at) else {
+        return None
+    }
+    if result.is_ok(std.dir.stat(d, "\(dir)/perf.ctl")) {
+        Some(clone(dir))
+    } else {
+        None
+    }
+}
+
+fn word(argv: Args, at: u64, fallback: String) -> String {
+    match args.get(argv, at) {
+        Some(value) => clone(value),
+        None => string.from(fallback)
+    }
+}
+
+fn append_line(mut out: Bytes, prefix: String, value: Bytes, ending: Bytes) {
+    let _ = list.append(mut out, string.as_bytes(prefix))
+    let _ = list.append(mut out, value)
+    let _ = list.append(mut out, ending)
+}
+
+fn ending(kind: String, i: u64) -> Bytes {
+    if kind == "crlf" || (kind != "lf" && i % 3 == 0) {
+        b"\r\n"
+    } else if kind == "cr" || (kind != "lf" && i % 5 == 0) {
+        b"\r"
+    } else {
+        b"\n"
+    }
+}
+
+fn payload(n: u64, unicode: bool, seed: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(n + 8)
+    let mut state = seed
+    while list.len(out) < n {
+        state = int.wrapping_add(state, 0x9e37_79b9_7f4a_7c15)
+        let mut z = state
+        z = int.wrapping_mul(z ^ (z >> 30), 0xbf58_476d_1ce4_e5b9)
+        z = int.wrapping_mul(z ^ (z >> 27), 0x94d0_49bb_1331_11eb)
+        z = z ^ (z >> 31)
+        if unicode {
+            let pick = z % 4
+            if pick == 0 && list.len(out) + 2 <= n {
+                list.append(mut out, b"\xc3\xa9")
+            } else if pick == 1 && list.len(out) + 3 <= n {
+                list.append(mut out, b"\xe2\x82\xac")
+            } else if pick == 2 && list.len(out) + 4 <= n {
+                list.append(mut out, b"\xf0\x9f\x98\x80")
+            } else {
+                list.push(mut out, b'a' + int.truncate(z & 15))
+            }
+        } else {
+            list.push(mut out, b'a' + int.truncate(z & 15))
+        }
+    }
+    list.truncate(mut out, n)
+    take out
+}
+
+fn stream(kind: String) -> Bytes {
+    let mut out: Bytes = list.with_capacity(2 * 1024 * 1024)
+    let (count, size, lines, unicode, ending_kind) = if kind == "tokens" {
+        (TOKEN_EVENTS, 64u64, 1u64, false, "lf")
+    } else if kind == "fields" {
+        (FIELD_EVENTS, 96u64, 1u64, false, "mixed")
+    } else if kind == "html" {
+        (HTML_EVENTS, 1024u64, 8u64, false, "mixed")
+    } else if kind == "unicode" {
+        (FIELD_EVENTS, 80u64, 2u64, true, "lf")
+    } else if kind == "comments" {
+        (COMMENT_EVENTS, 48u64, 0u64, false, "crlf")
+    } else {
+        (LONG_EVENTS, LONG_SIZE, 1u64, false, "crlf")
+    }
+    for i in 0u64 .. count {
+        let eol = ending(ending_kind, i)
+        if kind == "comments" {
+            append_line(mut out, ": ", payload(size, false, i + 99), eol)
+            let _ = list.append(mut out, eol)
+        } else {
+            if kind == "fields" || kind == "unicode" {
+                append_line(
+                    mut out,
+                    "event: ",
+                    if i % 2 == 0 {
+                        b"delta"
+                    } else {
+                        b"message"
+                    },
+                    eol,
+                )
+                append_line(
+                    mut out,
+                    "id: ",
+                    if i % 2 == 0 {
+                        b"alpha"
+                    } else {
+                        b"beta"
+                    },
+                    eol,
+                )
+                if i % 7 == 0 {
+                    append_line(mut out, "retry: ", b"1500", eol)
+                }
+            }
+            for j in 0u64 .. lines {
+                append_line(
+                    mut out,
+                    "data: ",
+                    payload(size / (lines + 1) + 1, unicode, i * 19 + j),
+                    eol,
+                )
+            }
+            let _ = list.append(mut out, eol)
+        }
+    }
+    take out
+}
+
+fn log_event(mut log: Bytes, name: Bytes, data: Bytes, id: Bytes) {
+    let _ = list.append(mut log, name)
+    let _ = list.push(mut log, b'|')
+    let _ = list.append(mut log, data)
+    let _ = list.push(mut log, b'|')
+    let _ = list.append(mut log, id)
+    let _ = list.push(mut log, b';')
+}
+
+type Fold {
+    events: u64,
+    bytes: u64,
+    sum: u64,
+    first: u8,
+    last: u8
+}
+
+fn fold_event(mut f: Fold, name: Bytes, data: Bytes, id: Bytes) {
+    let n = list.len(data)
+    f.events += 1
+    f.bytes += n + list.len(name) + list.len(id)
+    if n > 0 {
+        f.first = data[0]
+        f.last = data[n - 1]
+        f.sum = int.wrapping_add(f.sum, int.widen(data[0]))
+        f.sum = int.wrapping_add(f.sum, int.widen(data[n - 1]))
+    }
+    f.sum = int.wrapping_add(f.sum, list.len(name) * 31 + list.len(id))
+}
+
+fn decode_once(wire: Bytes, chunk: u64, keep_log: bool) -> (Fold, Bytes, Option[u64], u64) {
+    let mut d = std.sse.decoder(2 * 1024 * 1024)
+    let mut f = Fold(events: 0, bytes: 0, sum: 0, first: 0, last: 0)
+    let mut log: Bytes = list.new()
+    let mut at = 0u64
+    while at < list.len(wire) {
+        let stop = std.order.min(at + chunk, list.len(wire))
+        let part = list.slice(wire, at, stop)
+        let progress = result
+            .unwrap(std.sse.feed(
+            mut d,
+            part,
+            fn(name: Bytes, data: Bytes, id: Bytes) -> std.sse.FeedControl[()] {
+                fold_event(mut f, name, data, id)
+                if keep_log {
+                    log_event(mut log, name, data, id)
+                }
+                Continue
+            },
+        ))
+        let Consumed(n) = progress else {
+            fail("unexpected stop")
+        }
+        if n != stop - at {
+            fail("short feed")
+        }
+        at = stop
+    }
+    let events = f.events
+    let sum = f.sum
+    std.sse.finish(mut d)
+    (take f, take log, std.sse.retry_ms(d), events + sum - sum)
+}
+
+fn row_kind(row: String) -> (String, u64) {
+    if row == "tokens-64" {
+        ("tokens", 64)
+    } else if row == "tokens-1460" {
+        ("tokens", 1460)
+    } else if row == "tokens-16384" {
+        ("tokens", 16384)
+    } else if row == "fields-64" {
+        ("fields", 64)
+    } else if row == "fields-1460" {
+        ("fields", 1460)
+    } else if row == "html-1024" {
+        ("html", 1024)
+    } else if row == "html-8192" {
+        ("html", 8192)
+    } else if row == "unicode-512" {
+        ("unicode", 512)
+    } else if row == "comments-crlf-64" {
+        ("comments", 64)
+    } else {
+        ("long", 1460)
+    }
+}
+
+fn report(
+    out: Stdout,
+    row: String,
+    wire: Bytes,
+    base: Fold,
+    retry: Option[u64],
+    ns: u64,
+    timed_sum: u64,
+    log: Bytes,
+) -> Result[(), String] waits {
+    let wire_hash = std.sha256.hex(wire)
+    let event_hash = std.sha256.hex(log)
+    let first: u64 = int.widen(base.first)
+    let last: u64 = int.widen(base.last)
+    stdout.write(
+        out, "{\"row\":\"\(row)\",\"events\":\(base.events),\"bytes\":\(list.len(wire)),\"wire_sha256\":\"\(wire_hash)\",\"event_sha256\":\"\(event_hash)\",\"retry\":\(option.unwrap_or(retry, 0)),\"sum\":\(timed_sum),\"first\":\(first),\"last\":\(last),\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
+
+fn check_all(out: Stdout) -> Result[(), String] waits {
+    for row in [
+        "tokens-64",
+        "tokens-1460",
+        "tokens-16384",
+        "fields-64",
+        "fields-1460",
+        "html-1024",
+        "html-8192",
+        "unicode-512",
+        "comments-crlf-64",
+        "long-1460",
+    ] {
+        let (kind, chunk) = row_kind(row)
+        let wire = stream(kind)
+        let (f, log, retry, _) = decode_once(wire, chunk, true)
+        report(out, row, wire, f, retry, 0, f.sum, log)?
+    }
+    Ok(())
+}
+
+fn time_row(
+    d: Dir,
+    clock: Clock,
+    out: Stdout,
+    argv: Args,
+    row: String,
+    repeats: u64,
+) -> Result[(), String] waits {
+    let (kind, chunk) = row_kind(row)
+    let wire = stream(kind)
+    let (base, log, retry, _) = decode_once(wire, chunk, true)
+    let dir = counted(d, argv, 3)
+    perf_ctl(d, dir, "enable\n")?
+    let start = host.mono_ns(clock)
+    let mut f = Fold(events: 0, bytes: 0, sum: 0, first: 0, last: 0)
+    for _ in 0u64 .. repeats {
+        let (next, _, _, _) = decode_once(wire, chunk, false)
+        f.events += next.events
+        f.bytes += next.bytes
+        f.sum = int.wrapping_add(f.sum, next.sum)
+        f.first = next.first
+        f.last = next.last
+    }
+    let ns = host.mono_ns(clock) - start
+    perf_ctl(d, dir, "disable\n")?
+    report(out, row, wire, base, retry, ns, f.sum, log)
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let cmd = word(argv, 0, "check")
+    if cmd == "check" {
+        return check_all(out)
+    }
+    let row = word(argv, 1, "tokens-64")
+    let repeats: u64 = result.unwrap(int.parse(word(argv, 2, "8")))
+    time_row(d, clock, out, argv, row, repeats)
+}
