@@ -173,8 +173,9 @@ typedef struct {
     LineTable table;
     Shared left;
     Shared right;
-    VecU32 in_left;
-    VecU32 in_right;
+    VecU64 counts;
+    VecU32 old_back;
+    VecU32 fresh_back;
     VecU8 removed;
     VecU8 added;
     VecI64 front;
@@ -188,7 +189,7 @@ typedef struct {
     VecU32 left;
     VecU32 right;
     VecU64 counts;
-    VecU64 following;
+    VecU32 following;
     VecRegion regions;
     VecPair ties;
     VecU64 seats;
@@ -214,8 +215,9 @@ static void diff_scratch_free(DiffScratch *s) {
     VecU64_free(&s->search.left.lines);
     VecU32_free(&s->search.right.numbers);
     VecU64_free(&s->search.right.lines);
-    VecU32_free(&s->search.in_left);
-    VecU32_free(&s->search.in_right);
+    VecU64_free(&s->search.counts);
+    VecU32_free(&s->search.old_back);
+    VecU32_free(&s->search.fresh_back);
     VecU8_free(&s->search.removed);
     VecU8_free(&s->search.added);
     VecI64_free(&s->search.front);
@@ -226,7 +228,7 @@ static void diff_scratch_free(DiffScratch *s) {
     VecU32_free(&s->anchors.left);
     VecU32_free(&s->anchors.right);
     VecU64_free(&s->anchors.counts);
-    VecU64_free(&s->anchors.following);
+    VecU32_free(&s->anchors.following);
     VecRegion_free(&s->anchors.regions);
     VecPair_free(&s->anchors.ties);
     VecU64_free(&s->anchors.seats);
@@ -319,52 +321,72 @@ static uint64_t count_lf(const uint8_t *raw, uint64_t len) {
 
 static uint64_t line_room(const uint8_t *raw, uint64_t size) {
     if (size > COUNTED) {
-        return count_lf(raw, size) + 2;
+        return count_lf(raw, size) + 10;
     }
-    return size / 24 + 2;
+    return size / 24 + 10;
 }
 
-static void lines_after(VecU64 *offsets, const uint8_t *raw, uint64_t start, uint64_t end) {
+// The places of the line feeds among the 64 bytes at `text`.
+static inline uint64_t feeds(const uint8_t *text) {
     __m256i feed = _mm256_set1_epi8('\n');
+    __m256i low = _mm256_loadu_si256((const __m256i *)text);
+    __m256i high = _mm256_loadu_si256((const __m256i *)(text + 32));
+    return (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(low, feed))
+           | ((uint64_t)(uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(high, feed)) << 32);
+}
+
+// Appends where each line in `start .. end` stops.
+static void lines_after(VecU64 *offsets, const uint8_t *raw, uint64_t start, uint64_t end) {
+    if (start == end) {
+        return;
+    }
     uint64_t at = start;
-    while (at + 64 <= end) {
-        __m256i lo = _mm256_loadu_si256((const __m256i *)(raw + at));
-        __m256i hi = _mm256_loadu_si256((const __m256i *)(raw + at + 32));
-        uint64_t marks = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(lo, feed))
-                         | ((uint64_t)(uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(hi, feed)) << 32);
-        while (marks != 0) {
-            VecU64_push(offsets, at + (uint64_t)__builtin_ctzll(marks) + 1);
-            marks &= marks - 1;
+    while (end - at >= 64) {
+        uint64_t marks = feeds(raw + at);
+        uint64_t count = (uint64_t)__builtin_popcountll(marks);
+        VecU64_reserve(offsets, offsets->len + max_u64(count, 4));
+        uint64_t *to = offsets->d + offsets->len;
+        at++;
+        // Most blocks hold at most four, so four are always written.
+        for (int k = 0; k < 4; k++) {
+            to[k] = at + _tzcnt_u64(marks);
+            marks = _blsr_u64(marks);
         }
-        at += 64;
+        for (uint64_t k = 4; marks != 0; k++) {
+            to[k] = at + _tzcnt_u64(marks);
+            marks = _blsr_u64(marks);
+        }
+        offsets->len += count;
+        at += 63;
     }
-    __m128i feed16 = _mm_set1_epi8('\n');
-    while (at + 16 <= end) {
-        __m128i half = _mm_loadu_si128((const __m128i *)(raw + at));
-        uint32_t marks = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(half, feed16));
-        while (marks != 0) {
-            VecU64_push(offsets, at + (uint64_t)__builtin_ctz(marks) + 1);
-            marks &= marks - 1;
-        }
-        at += 16;
-    }
-    if (at < end && end >= 16) {
-        __m128i half = _mm_loadu_si128((const __m128i *)(raw + end - 16));
-        uint32_t marks = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(half, feed16));
-        marks >>= (unsigned)(16 - (end - at));
-        while (marks != 0) {
-            VecU64_push(offsets, at + (uint64_t)__builtin_ctz(marks) + 1);
-            marks &= marks - 1;
-        }
+    uint64_t marks = 0;
+    if (end >= 64) {
+        marks = at < end ? feeds(raw + end - 64) >> (64 - (end - at)) : 0;
     } else {
-        while (at < end) {
-            at++;
-            if (raw[at - 1] == '\n') {
-                VecU64_push(offsets, at);
+        __m128i feed = _mm_set1_epi8('\n');
+        uint64_t from = at;
+        while (end - from >= 16) {
+            __m128i part = _mm_loadu_si128((const __m128i *)(raw + from));
+            marks |= (uint64_t)(uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(part, feed)) << (from - at);
+            from += 16;
+        }
+        if (from < end) {
+            if (end >= 16) {
+                __m128i part = _mm_loadu_si128((const __m128i *)(raw + end - 16));
+                uint64_t found = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(part, feed));
+                marks |= found >> (16 - (end - from)) << (from - at);
+            } else {
+                for (; from < end; from++) {
+                    marks |= (uint64_t)(raw[from] == '\n') << (from - at);
+                }
             }
         }
     }
-    if (start < end && raw[end - 1] != '\n') {
+    while (marks != 0) {
+        VecU64_push(offsets, at + (uint64_t)__builtin_ctzll(marks) + 1);
+        marks &= marks - 1;
+    }
+    if (raw[end - 1] != '\n') {
         VecU64_push(offsets, end);
     }
 }
@@ -376,6 +398,14 @@ static uint64_t line_start_before(const uint8_t *raw, uint64_t pos) {
     return pos;
 }
 
+static inline __m256i same_32(const uint8_t *a, const uint8_t *b) {
+    return _mm256_cmpeq_epi8(
+        _mm256_loadu_si256((const __m256i *)a), _mm256_loadu_si256((const __m256i *)b)
+    );
+}
+
+static const uint64_t READABLE = 32;
+
 static inline bool equal_exact(
     const uint8_t *a,
     uint64_t a0,
@@ -384,42 +414,30 @@ static inline bool equal_exact(
     uint64_t b0,
     uint64_t b1
 ) {
-    uint64_t len = a1 - a0;
-    if (len != b1 - b0) {
+    uint64_t size = a1 - a0;
+    if (size != b1 - b0) {
         return false;
     }
-    if (len == 0) {
-        return true;
+    const uint8_t *left = a + a0;
+    const uint8_t *right = b + b0;
+    // Most lines have at most 32 bytes and take one comparison. The texts have READABLE bytes after them.
+    if (size <= READABLE) {
+        uint32_t same = (uint32_t)_mm256_movemask_epi8(same_32(left, right));
+        return (~same & (uint32_t)((1ULL << size) - 1)) == 0;
     }
-    if (len >= 8) {
-        if (load_u64_le(a + a0) != load_u64_le(b + b0)
-            || load_u64_le(a + a1 - 8) != load_u64_le(b + b1 - 8)) {
+    // Two pieces that overlap spare a loop whose end is hard to predict.
+    __m256i ends = _mm256_and_si256(
+        same_32(left, right), same_32(left + size - 32, right + size - 32)
+    );
+    if (_mm256_movemask_epi8(ends) != -1) {
+        return false;
+    }
+    for (uint64_t at = 32; at + 32 < size; at += 32) {
+        if (_mm256_movemask_epi8(same_32(left + at, right + at)) != -1) {
             return false;
         }
-        if (len <= 16) {
-            return true;
-        }
-        return memcmp(a + a0 + 8, b + b0 + 8, (size_t)(len - 16)) == 0;
     }
-    return memcmp(a + a0, b + b0, (size_t)len) == 0;
-}
-
-static inline bool equal_hashed(
-    const uint8_t *a,
-    uint64_t a0,
-    uint64_t a1,
-    const uint8_t *b,
-    uint64_t b0,
-    uint64_t b1
-) {
-    uint64_t len = a1 - a0;
-    if (len != b1 - b0) {
-        return false;
-    }
-    if (len <= 3) {
-        return true;
-    }
-    return equal_exact(a, a0, a1, b, b0, b1);
+    return true;
 }
 
 static inline bool equal_line(
@@ -433,41 +451,67 @@ static inline bool equal_line(
     return equal_exact(a, x[i], x[i + 1], b, y[j], y[j + 1]);
 }
 
-static inline uint64_t mixed(uint64_t v) {
-    v = (v ^ (v >> 30)) * 0xbf58476d1ce4e5b9ULL;
-    v = (v ^ (v >> 27)) * 0x94d049bb133111ebULL;
-    return v ^ (v >> 31);
+static const uint64_t SECOND_MIX = 0xa0761d6478bd642fULL;
+static const uint64_t THIRD_MIX = 0xe7037ed1a0b428dbULL;
+static const uint64_t LAST_MIX = 0x8ebc6af09c88c6e3ULL;
+
+static inline uint64_t folded(uint64_t a, uint64_t b) {
+    __uint128_t product = (__uint128_t)a * b;
+    return (uint64_t)(product >> 64) ^ (uint64_t)product;
 }
 
+static inline uint64_t mixed(uint64_t v) {
+    return folded(v ^ ODD, 0xd6e8feb86659fd93ULL);
+}
+
+// Joins sixteen bytes with a key that tells their place.
+static inline uint64_t pair_hash(const uint8_t *data, uint64_t key) {
+    return folded(load_u64_le(data) ^ key, load_u64_le(data + 8) ^ ODD);
+}
+
+static uint64_t long_hash(const uint8_t *line, uint64_t size) {
+    uint64_t hash = size;
+    for (uint64_t at = 0; at < size; at += 64) {
+        const uint8_t *block = line + (size - at > 64 ? at : size - 64);
+        hash = pair_hash(block, hash) ^ pair_hash(block + 16, SECOND_MIX)
+               ^ pair_hash(block + 32, THIRD_MIX) ^ pair_hash(block + 48, LAST_MIX);
+    }
+    return mixed(hash);
+}
+
+// The upper half tells lines of the same length apart when they have up to three bytes.
 static uint64_t line_hash(const uint8_t *data, uint64_t start, uint64_t end) {
+    const uint8_t *line = data + start;
     uint64_t size = end - start;
-    if (size >= 8) {
-        uint64_t hash = size;
-        uint64_t at = start;
-        while (end - at > 16) {
-            uint64_t w0 = load_u64_le(data + at);
-            uint64_t w1 = load_u64_le(data + at + 8);
-            __uint128_t prod = (__uint128_t)(hash ^ w0) * (__uint128_t)(w1 ^ ODD);
-            hash = (uint64_t)(prod >> 64) ^ (uint64_t)prod;
-            at += 16;
+    if (size > 64) {
+        return long_hash(line, size);
+    }
+    if (size >= 16) {
+        // The first and the last sixteen bytes, and those next to them in lines beyond 32. They may
+        // overlap, which spares a loop whose end is hard to predict.
+        uint64_t hash = pair_hash(line, size) ^ pair_hash(line + size - 16, LAST_MIX);
+        if (size > 32) {
+            hash ^= pair_hash(line + 16, SECOND_MIX) ^ pair_hash(line + size - 32, THIRD_MIX);
         }
-        uint64_t last = load_u64_le(data + end - 8);
-        uint64_t first = load_u64_le(data + min_u64(at, end - 8));
-        __uint128_t prod = (__uint128_t)(hash ^ first) * (__uint128_t)(last ^ ODD);
-        return mixed((uint64_t)(prod >> 64) ^ (uint64_t)prod);
+        return mixed(hash);
     }
     if (size >= 4) {
-        uint64_t first = load_u32_le(data + start);
-        uint64_t last = load_u32_le(data + end - 4);
-        return mixed(size ^ (first << 32) ^ last);
+        // Two pairs of four bytes, which overlap unless there are sixteen.
+        uint64_t step = size / 8 * 4;
+        uint64_t last = size - 4;
+        uint64_t a = load_u32_le(line);
+        uint64_t b = load_u32_le(line + step);
+        uint64_t c = load_u32_le(line + last - step);
+        uint64_t d = load_u32_le(line + last);
+        return mixed(folded(a << 32 ^ b ^ size, (c << 32 ^ d) ^ ODD));
     }
     if (size == 0) {
         return mixed(0);
     }
-    uint64_t first = data[start];
-    uint64_t mid = data[start + size / 2];
-    uint64_t last = data[end - 1];
-    uint64_t all = (first << 16) | (mid << 8) | last;
+    uint64_t first = line[0];
+    uint64_t middle = line[size / 2];
+    uint64_t last = line[size - 1];
+    uint64_t all = (first << 16) | (middle << 8) | last;
     return (all << 32) | (mixed(all) & LOW_HALF);
 }
 
@@ -521,6 +565,18 @@ static Area trim_area(
     return (Area){l, le, r, re};
 }
 
+// The index of the first stop at or after `place`, which is at most the last one.
+static uint64_t stop_at(const VecU64 *stops, uint64_t place) {
+    uint64_t from = 0;
+    uint64_t size = stops->len;
+    while (size > 1) {
+        uint64_t half = size / 2;
+        from += stops->d[from + half - 1] < place ? half : 0;
+        size -= half;
+    }
+    return from;
+}
+
 static Area split_lines(
     const uint8_t *a,
     uint64_t m,
@@ -541,25 +597,19 @@ static Area split_lines(
     }
 
     left->len = 0;
-    if (left->cap < m / 24 + 2) {
+    if (left->cap < m / 24 + 10) {
         VecU64_reserve(left, line_room(a, m));
     }
     VecU64_push(left, 0);
-    if (head > 0) {
-        lines_after(left, a, 0, head);
-    }
-    uint64_t first = left->len - 1;
-    lines_after(left, a, head, m - tail);
-    uint64_t end_left = left->len - 1;
-    if (tail > 0) {
-        lines_after(left, a, m - tail, m);
-    }
+    lines_after(left, a, 0, m);
+    uint64_t first = stop_at(left, head);
+    uint64_t end_left = stop_at(left, m - tail);
     uint64_t after = left->len - 1 - end_left;
 
     right->len = 0;
-    if (right->cap < n / 24 + 2) {
+    if (right->cap < n / 24 + 10) {
         uint64_t middle = line_room(b + head, (n - tail) - head);
-        VecU64_reserve(right, first + middle + after + 3);
+        VecU64_reserve(right, first + middle + after + 10);
     }
     VecU64_reserve(right, first + 1);
     memcpy(right->d, left->d, (size_t)(first + 1) * sizeof(uint64_t));
@@ -595,8 +645,8 @@ static uint64_t few_number(
         if (table->slots.d[id] == key) {
             uint64_t place = table->entries.d[id] & LOW_HALF;
             bool same = (place < split)
-                            ? equal_hashed(a, start, end, a, x[place], x[place + 1])
-                            : equal_hashed(a, start, end, b, y[place - split], y[place - split + 1]);
+                            ? equal_exact(a, start, end, a, x[place], x[place + 1])
+                            : equal_exact(a, start, end, b, y[place - split], y[place - split + 1]);
             if (same) {
                 return id;
             }
@@ -635,7 +685,7 @@ static bool number_few(
         while (id < table->slots.len) {
             if (table->slots.d[id] == key) {
                 uint64_t place = table->entries.d[id] & LOW_HALF;
-                if (equal_hashed(a, start, end, a, x[place], x[place + 1])) {
+                if (equal_exact(a, start, end, a, x[place], x[place + 1])) {
                     break;
                 }
             }
@@ -662,8 +712,8 @@ static bool number_few(
             if (table->slots.d[id] == key) {
                 uint64_t place = table->entries.d[id] & LOW_HALF;
                 bool same = (id < known)
-                                ? equal_hashed(b, start, end, a, x[place], x[place + 1])
-                                : equal_hashed(b, start, end, b, y[place - split], y[place - split + 1]);
+                                ? equal_exact(b, start, end, a, x[place], x[place + 1])
+                                : equal_exact(b, start, end, b, y[place - split], y[place - split + 1]);
                 if (same) {
                     break;
                 }
@@ -744,8 +794,8 @@ static void number_right(
                 id = (entry & LOW_HALF) - 1;
                 uint64_t place = table->entries.d[id] & LOW_HALF;
                 bool same = (id < known)
-                                ? equal_hashed(b, start, end, a, x[place], x[place + 1])
-                                : equal_hashed(b, start, end, b, y[place - split], y[place - split + 1]);
+                                ? equal_exact(b, start, end, a, x[place], x[place + 1])
+                                : equal_exact(b, start, end, b, y[place - split], y[place - split + 1]);
                 if (same) {
                     break;
                 }
@@ -780,35 +830,44 @@ static bool number_pair(
     uint64_t capacity = next_pow2(count + count / 2 + 1);
     uint64_t mask = capacity - 1;
     VecU64_fill_zero(&table->slots, capacity);
-    VecU64_fill_zero(&table->entries, height);
-    VecU32_fill_zero(old, height);
-    uint64_t used = 0;
+    VecU64_reserve(&table->entries, count);
+    VecU32_reserve(old, height);
+    old->len = height;
+    uint64_t *slots = table->slots.d;
+    uint64_t *entries = table->entries.d;
+    // The entries hold the hashes first, and at least as many of those are read as there are
+    // entries written.
     uint64_t start = x[area.left];
-    for (uint64_t i = area.left; i < area.left_end; i++) {
-        uint64_t end = x[i + 1];
-        uint64_t hash = line_hash(a, start, end);
+    for (uint64_t k = 0; k < height; k++) {
+        uint64_t end = x[area.left + k + 1];
+        entries[k] = line_hash(a, start, end);
+        start = end;
+    }
+    uint64_t used = 0;
+    for (uint64_t k = 0; k < height; k++) {
+        uint64_t i = area.left + k;
+        uint64_t hash = entries[k];
         uint64_t slot = hash & mask;
-        uint64_t id = 0;
+        uint64_t id;
         for (;;) {
-            uint64_t entry = table->slots.d[slot];
+            uint64_t entry = slots[slot];
             if (entry == 0) {
                 id = used++;
-                table->entries.d[id] = ONE_HIGH | i;
-                table->slots.d[slot] = (hash & ~LOW_HALF) | used;
+                entries[id] = ONE_HIGH | i;
+                slots[slot] = (hash & ~LOW_HALF) | used;
                 break;
             }
             if (((entry ^ hash) >> 32) == 0) {
                 id = (entry & LOW_HALF) - 1;
-                uint64_t j = table->entries.d[id] & LOW_HALF;
-                if (equal_hashed(a, start, end, a, x[j], x[j + 1])) {
-                    table->entries.d[id] += ONE_HIGH;
+                uint64_t j = entries[id] & LOW_HALF;
+                if (equal_exact(a, x[i], x[i + 1], a, x[j], x[j + 1])) {
+                    entries[id] += ONE_HIGH;
                     break;
                 }
             }
             slot = (slot + 1) & mask;
         }
-        old->d[i - area.left] = (uint32_t)id;
-        start = end;
+        old->d[k] = (uint32_t)id;
     }
     table->entries.len = used;
     number_right(table, a, x, x_len, b, y, area, old, fresh);
@@ -897,8 +956,8 @@ static uint64_t line_slot_exact(
             uint64_t id = (entry & LOW_HALF) - 1;
             uint64_t place = table->entries.d[id] & LOW_HALF;
             bool same = (place < split)
-                            ? equal_hashed(a, start, end, a, x[place], x[place + 1])
-                            : equal_hashed(a, start, end, b, y[place - split], y[place - split + 1]);
+                            ? equal_exact(a, start, end, a, x[place], x[place + 1])
+                            : equal_exact(a, start, end, b, y[place - split], y[place - split + 1]);
             if (same) {
                 return slot;
             }
@@ -907,19 +966,14 @@ static uint64_t line_slot_exact(
     }
 }
 
-static bool same_shared_order(
-    const VecU32 *old,
-    const VecU32 *fresh,
-    const VecU32 *in_left,
-    const VecU32 *in_right
-) {
+static bool same_shared_order(const VecU32 *old, const VecU32 *fresh, const VecU64 *counts) {
     uint64_t j = 0;
     for (uint64_t i = 0; i < old->len; i++) {
         uint32_t id = old->d[i];
-        if (in_right->d[id] == 0) {
+        if ((counts->d[id] & LOW_HALF) == 0) {
             continue;
         }
-        while (j < fresh->len && in_left->d[fresh->d[j]] == 0) {
+        while (j < fresh->len && counts->d[fresh->d[j]] < ONE_HIGH) {
             j++;
         }
         if (j == fresh->len || fresh->d[j] != id) {
@@ -927,7 +981,7 @@ static bool same_shared_order(
         }
         j++;
     }
-    while (j < fresh->len && in_left->d[fresh->d[j]] == 0) {
+    while (j < fresh->len && counts->d[fresh->d[j]] < ONE_HIGH) {
         j++;
     }
     return j == fresh->len;
@@ -943,58 +997,114 @@ static uint64_t occurrence_limit(uint64_t size) {
     return limit;
 }
 
-static bool isolated_match(const VecU32 *ids, const VecU32 *opposite, uint64_t at, uint64_t limit) {
-    uint64_t missing = 0;
-    uint64_t allowance = 6;
-    uint64_t left = at;
-    uint64_t start = at - min_u64(at, 100);
-    while (left > start) {
-        left--;
-        uint32_t count = opposite->d[ids->d[left]];
+// How far around a frequent line its neighbors count.
+static const uint64_t AROUND = 100ULL;
+
+// The neighbors of a frequent line. Those before it start at `low`, those after it are `next .. stop`,
+// and `before` and `after` of them are missing on the other side. All lines up to `seen` are counted.
+typedef struct {
+    uint64_t seen;
+    uint64_t low;
+    uint64_t before;
+    uint64_t next;
+    uint64_t stop;
+    uint64_t after;
+} Nearby;
+
+static bool between_changes(
+    const uint32_t *ids,
+    uint64_t total,
+    const uint64_t *counts,
+    unsigned half,
+    uint64_t limit,
+    uint64_t i,
+    Nearby *near
+) {
+    uint64_t first = i - min_u64(i, AROUND);
+    uint64_t at = i;
+    uint64_t before = 0;
+    while (at > near->seen && at > first) {
+        uint64_t count = (counts[ids[at - 1]] >> half) & LOW_HALF;
         if (count == 0) {
-            missing++;
-        } else if ((uint64_t)count >= limit) {
-            allowance += 3;
-        } else {
+            before++;
+        } else if (count < limit) {
             break;
         }
+        at--;
     }
-    if (missing == 0) {
+    if (at > near->seen) {
+        near->low = at;
+        near->before = before;
+    } else {
+        near->before += before;
+        while (near->low < first) {
+            near->before -= ((counts[ids[near->low]] >> half) & LOW_HALF) == 0;
+            near->low++;
+        }
+    }
+    near->seen = i;
+    if (near->before == 0) {
         return false;
     }
-    uint64_t before = missing;
-    uint64_t right = at + 1;
-    uint64_t stop = min_u64(ids->len, right + 100);
-    for (uint64_t i = right; i < stop; i++) {
-        uint32_t count = opposite->d[ids->d[i]];
+    if (near->stop <= i) {
+        near->next = i + 1;
+        near->stop = i + 1;
+        near->after = 0;
+    }
+    while (near->next <= i) {
+        near->after -= ((counts[ids[near->next]] >> half) & LOW_HALF) == 0;
+        near->next++;
+    }
+    while (near->stop < min_u64(total, near->next + AROUND)) {
+        uint64_t count = (counts[ids[near->stop]] >> half) & LOW_HALF;
         if (count == 0) {
-            missing++;
-        } else if ((uint64_t)count >= limit) {
-            allowance += 3;
-        } else {
+            near->after++;
+        } else if (count < limit) {
             break;
         }
+        near->stop++;
     }
-    return missing > before && missing > allowance;
+    uint64_t missing = near->before + near->after;
+    uint64_t frequent = (i - near->low) + (near->stop - near->next) - missing;
+    return near->after != 0 && missing > 6 + 3 * frequent;
 }
 
-static void usable_lines(Shared *sh, const VecU32 *opposite, uint64_t size, VecU8 *changed) {
+// Keeps the lines worth comparing. The half of `counts` from bit `half` on tells how often the other
+// side has a line.
+static void usable_lines(
+    Shared *sh,
+    const uint64_t *counts,
+    unsigned half,
+    uint64_t size,
+    VecU8 *changed
+) {
     uint64_t limit = occurrence_limit(size);
-    sh->lines.len = 0;
-    VecU64_reserve(&sh->lines, sh->numbers.len);
-    for (uint64_t i = 0; i < sh->numbers.len; i++) {
-        uint32_t id = sh->numbers.d[i];
-        uint32_t count = opposite->d[id];
-        if (count == 0 || ((uint64_t)count >= limit && isolated_match(&sh->numbers, opposite, i, limit))) {
-            changed->d[i] = 1;
-        } else {
-            VecU64_push(&sh->lines, i);
+    uint64_t total = sh->numbers.len;
+    uint32_t *ids = sh->numbers.d;
+    VecU64_reserve(&sh->lines, total);
+    uint64_t *lines = sh->lines.d;
+    Nearby near = {0};
+    uint64_t kept = 0;
+    // A line before `reach` has one that the other side lacks at most `AROUND` lines before it.
+    uint64_t reach = 0;
+    for (uint64_t at = 0; at < total; at++) {
+        uint64_t count = (counts[ids[at]] >> half) & LOW_HALF;
+        bool missing = count == 0;
+        if (count >= limit && at < reach) {
+            missing = between_changes(ids, total, counts, half, limit, at, &near);
         }
+        lines[kept] = at;
+        changed->d[at] = missing;
+        reach = count == 0 ? at + AROUND + 1 : reach;
+        kept += !missing;
     }
-    for (uint64_t i = 0; i < sh->lines.len; i++) {
-        sh->numbers.d[i] = sh->numbers.d[sh->lines.d[i]];
+    sh->lines.len = kept;
+    if (kept < total) {
+        for (uint64_t k = 0; k < kept; k++) {
+            ids[k] = ids[lines[k]];
+        }
+        sh->numbers.len = kept;
     }
-    sh->numbers.len = sh->lines.len;
 }
 
 static void shared_lines(
@@ -1008,38 +1118,32 @@ static void shared_lines(
     const LineTable *table,
     Shared *left,
     Shared *right,
-    VecU32 *in_left,
-    VecU32 *in_right,
+    VecU64 *counts,
     VecU8 *removed,
     VecU8 *added
 ) {
     uint64_t total = table->entries.len;
-    in_left->len = 0;
-    VecU32_reserve(in_left, total);
+    // How often the old text has each line, over how often the new one has it.
+    VecU64_reserve(counts, total);
+    counts->len = total;
     for (uint64_t i = 0; i < total; i++) {
-        in_left->d[i] = (uint32_t)(table->entries.d[i] >> 32);
+        counts->d[i] = table->entries.d[i] & ~LOW_HALF;
     }
-    in_left->len = total;
-    VecU32_fill_zero(in_right, total);
     uint64_t missing_right = 0;
     for (uint64_t i = 0; i < right->numbers.len; i++) {
-        uint32_t id = right->numbers.d[i];
-        in_right->d[id]++;
-        if (in_left->d[id] == 0) {
-            missing_right++;
-        }
+        missing_right += ++counts->d[right->numbers.d[i]] < ONE_HIGH;
     }
     uint64_t height = whole.left_end - whole.left;
     uint64_t around = height - left->numbers.len;
     if (missing_right < right->numbers.len && around > 0) {
         uint64_t missing_left = 0;
         for (uint64_t i = 0; i < left->numbers.len; i++) {
-            if (in_right->d[left->numbers.d[i]] == 0) {
+            if ((counts->d[left->numbers.d[i]] & LOW_HALF) == 0) {
                 missing_left++;
             }
         }
         if ((missing_left > 6 || missing_right > 6)
-            || !same_shared_order(&left->numbers, &right->numbers, in_left, in_right)) {
+            || !same_shared_order(&left->numbers, &right->numbers, counts)) {
             uint64_t head = area.left - whole.left;
             bool few = (left->numbers.len + right->numbers.len <= FEW_LINES);
             for (uint64_t j = 0; j < around; j++) {
@@ -1047,8 +1151,7 @@ static void shared_lines(
                 if (few) {
                     uint64_t id = few_number(table, a, x, x_len, b, y, i);
                     if (id < total) {
-                        in_left->d[id]++;
-                        in_right->d[id]++;
+                        counts->d[id] += ONE_HIGH + 1;
                     }
                     continue;
                 }
@@ -1056,15 +1159,13 @@ static void shared_lines(
                 uint64_t slot = line_slot_exact(table, a, x, x_len, b, y, i, hash);
                 uint64_t entry = table->slots.d[slot];
                 if (entry != 0) {
-                    uint64_t id = (entry & LOW_HALF) - 1;
-                    in_left->d[id]++;
-                    in_right->d[id]++;
+                    counts->d[(entry & LOW_HALF) - 1] += ONE_HIGH + 1;
                 }
             }
         }
     }
-    usable_lines(left, in_right, height, removed);
-    usable_lines(right, in_left, whole.right_end - whole.right, added);
+    usable_lines(left, counts->d, 0, height, removed);
+    usable_lines(right, counts->d, 32, whole.right_end - whole.right, added);
 }
 
 // --- Myers linear-space divide-and-conquer search ---
@@ -1091,9 +1192,35 @@ static inline Crossing path_point(
     return backward ? path_cut(box, true, y, x, complete) : path_cut(box, false, x, y, complete);
 }
 
+/* Free slots below the path without deletions, always OUTSIDE. */
+#define PAD 4
+
+static void step_paths(VecI64 *reach, uint64_t low) {
+    uint64_t at = reach->len;
+    int64_t *d = reach->d;
+    while (at > low + 1) {
+        __m256i same = _mm256_loadu_si256((const __m256i *)(d + at - 4));
+        __m256i below = _mm256_loadu_si256((const __m256i *)(d + at - 5));
+        __m256i more = _mm256_cmpgt_epi64(below, same);
+        _mm256_storeu_si256((__m256i *)(d + at - 4), _mm256_blendv_epi8(same, below, more));
+        at -= 4;
+    }
+    d[low] = OUTSIDE;
+}
+
 static uint64_t common_run(const uint32_t *a, uint64_t m, const uint32_t *b, uint64_t n, uint64_t x, uint64_t y) {
     uint64_t i = x;
     uint64_t j = y;
+    while (i + 8 <= m && j + 8 <= n) {
+        __m256i left = _mm256_loadu_si256((const __m256i *)(a + i));
+        __m256i right = _mm256_loadu_si256((const __m256i *)(b + j));
+        unsigned other = (unsigned)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(left, right))) ^ 0xff;
+        if (other != 0) {
+            return i - x + (uint64_t)__builtin_ctz(other);
+        }
+        i += 8;
+        j += 8;
+    }
     while (i < m && j < n && a[i] == b[j]) {
         i++;
         j++;
@@ -1101,40 +1228,39 @@ static uint64_t common_run(const uint32_t *a, uint64_t m, const uint32_t *b, uin
     return i - x;
 }
 
-static uint64_t walk_front(
+static uint64_t follow_runs(
     const uint32_t *a,
     uint64_t m,
     const uint32_t *b,
     uint64_t n,
     uint64_t edge,
     uint64_t from,
-    int64_t last,
-    int64_t *reach,
-    uint64_t slots,
-    int64_t *out_before
+    bool seek_run,
+    VecI64 *reach
 ) {
-    uint64_t at = from;
-    int64_t before = last;
-    while (at < slots) {
-        int64_t same = reach[at];
-        int64_t start = (same < before) ? before : same;
-        uint64_t matches = (uint64_t)start;
-        uint64_t x = (at - 1) + matches;
-        uint64_t y = (edge - at) + matches;
-        int64_t value = start;
+    uint64_t chosen = 0;
+    int64_t best = (int64_t)(2 * (edge - PAD));
+    int64_t *d = reach->d;
+    uint64_t slots = reach->len;
+    for (uint64_t at = from; at < slots; at++) {
+        uint64_t matches = (uint64_t)d[at];
+        uint64_t x = at - PAD + matches;
+        uint64_t y = edge - at + matches;
         if (x < m && y < n) {
             if (a[x] == b[y]) {
-                break;
+                uint64_t run = common_run(a, m, b, n, x, y);
+                int64_t value = (int64_t)(matches + run);
+                d[at] = value;
+                if (seek_run && run >= 21 && value >= best) {
+                    best = value;
+                    chosen = at;
+                }
             }
         } else if (x > m || y > n) {
-            value = OUTSIDE;
+            d[at] = OUTSIDE;
         }
-        reach[at] = value;
-        before = same;
-        at++;
     }
-    *out_before = before;
-    return at;
+    return chosen;
 }
 
 static uint64_t advance_front(
@@ -1149,30 +1275,9 @@ static uint64_t advance_front(
     if (depth <= m) {
         VecI64_push(reach, OUTSIDE);
     }
-    uint64_t low = depth - min_u64(depth, n);
-    uint64_t chosen = 0;
-    int64_t best = (int64_t)(depth * 2);
-    int64_t before = reach->d[low];
-    reach->d[low] = OUTSIDE;
-    uint64_t at = low + 1;
-    for (;;) {
-        int64_t last = 0;
-        uint64_t stop = walk_front(a, m, b, n, depth + 1, at, before, reach->d, reach->len, &last);
-        if (stop == reach->len) {
-            return chosen;
-        }
-        int64_t start = max_i64(last, reach->d[stop]);
-        before = reach->d[stop];
-        uint64_t matches = (uint64_t)start;
-        uint64_t run = common_run(a, m, b, n, (stop - 1) + matches, (depth + 1 - stop) + matches);
-        int64_t value = start + (int64_t)run;
-        if (seek_run && run >= 21 && value >= best) {
-            best = value;
-            chosen = stop;
-        }
-        reach->d[stop] = value;
-        at = stop + 1;
-    }
+    uint64_t low = PAD - 1 + depth - min_u64(depth, n);
+    step_paths(reach, low);
+    return follow_runs(a, m, b, n, depth + PAD, low + 1, seek_run, reach);
 }
 
 static uint64_t meeting(
@@ -1189,7 +1294,7 @@ static uint64_t meeting(
     }
     uint64_t meet = (distance + m - n) / 2;
     int64_t target = (int64_t)(m - meet);
-    uint64_t at = min_u64(depth, meet) + 1;
+    uint64_t at = min_u64(depth, meet) + PAD;
     uint64_t peer = at + other - meet;
     if (peer >= opposite->len) {
         uint64_t over = peer - opposite->len + 1;
@@ -1197,22 +1302,19 @@ static uint64_t meeting(
         peer = opposite->len - 1;
     }
     __m256i threshold = _mm256_set1_epi64x(target - 1);
-    while (at >= 4 && peer >= 4) {
+    while (at >= PAD && peer >= PAD) {
         __m256i f = _mm256_loadu_si256((const __m256i *)(reach->d + at - 3));
         __m256i r = _mm256_loadu_si256((const __m256i *)(opposite->d + peer - 3));
         __m256i gt = _mm256_cmpgt_epi64(_mm256_add_epi64(f, r), threshold);
         if (_mm256_movemask_epi8(gt) != 0) {
-            break;
+            while (reach->d[at] + opposite->d[peer] < target) {
+                at--;
+                peer--;
+            }
+            return at;
         }
         at -= 4;
         peer -= 4;
-    }
-    while (at > 0 && peer > 0) {
-        if (reach->d[at] + opposite->d[peer] >= target) {
-            return at;
-        }
-        at--;
-        peer--;
     }
     return 0;
 }
@@ -1233,19 +1335,19 @@ static bool extend_paths(
     uint64_t other = backward ? depth : (depth - 1);
     uint64_t hit = meeting(reach, opposite, m, n, depth, other);
     if (hit > 0) {
-        *out = path_point(box, backward, hit - 1, depth, reach->d[hit], true);
+        *out = path_point(box, backward, hit - PAD, depth, reach->d[hit], true);
         return true;
     }
     if (run > 0) {
-        *out = path_point(box, backward, run - 1, depth, reach->d[run], false);
+        *out = path_point(box, backward, run - PAD, depth, reach->d[run], false);
         return true;
     }
     return false;
 }
 
 static uint64_t farthest_slot(const VecI64 *reach) {
-    uint64_t best = 1;
-    for (uint64_t at = 2; at < reach->len; at++) {
+    uint64_t best = PAD;
+    for (uint64_t at = PAD + 1; at < reach->len; at++) {
         if (reach->d[at] >= reach->d[best]) {
             best = at;
         }
@@ -1346,10 +1448,10 @@ static Crossing bisect_paths(
     const uint32_t *left_rev = a_back + (a_total - (box.left + box.width));
     const uint32_t *right_rev = b_back + (b_total - (box.right + box.height));
     front->len = 0;
-    VecI64_push(front, OUTSIDE);
+    fill_outside(front, PAD);
     VecI64_push(front, 0);
     back->len = 0;
-    VecI64_push(back, OUTSIDE);
+    fill_outside(back, PAD);
     VecI64_push(back, 0);
 
     uint64_t depth = 1;
@@ -1365,9 +1467,9 @@ static Crossing bisect_paths(
             uint64_t f = farthest_slot(front);
             uint64_t r = farthest_slot(back);
             if (front->d[f] > back->d[r]) {
-                return path_point(box, false, f - 1, depth, front->d[f], false);
+                return path_point(box, false, f - PAD, depth, front->d[f], false);
             }
-            return path_point(box, true, r - 1, depth, back->d[r], false);
+            return path_point(box, true, r - PAD, depth, back->d[r], false);
         }
         depth++;
     }
@@ -1541,12 +1643,11 @@ static void shortest_runs(
     VecU8_fill_zero(&work->added, width);
     shared_lines(
         a, x, x_len, b, y, whole, area, &work->table,
-        &work->left, &work->right, &work->in_left, &work->in_right,
-        &work->removed, &work->added
+        &work->left, &work->right, &work->counts, &work->removed, &work->added
     );
     edit_regions(
         &work->left, &work->right, &work->removed, &work->added,
-        &work->in_left, &work->in_right, &work->front, &work->back, &work->remaining
+        &work->old_back, &work->fresh_back, &work->front, &work->back, &work->remaining
     );
     collect_runs(&work->removed, area.left, &work->old_runs);
     collect_runs(&work->added, area.left, &work->fresh_runs);
@@ -1561,7 +1662,7 @@ static void changed_runs(
 ) {
     uint64_t i = 0;
     uint64_t j = 0;
-    uint64_t before = first_left;
+    uint64_t before = 0;
     uint64_t after = first_right;
     while (i < old_runs->len || j < fresh_runs->len) {
         uint64_t left_rank = (i < old_runs->len) ? old_runs->d[i].rank : UINT64_MAX;
@@ -1575,7 +1676,7 @@ static void changed_runs(
         if (right_rank == rank) {
             added = fresh_runs->d[j++].size;
         }
-        VecChange_push(changes, (LineChange){rank + before - first_left, rank + after - first_right, removed, added});
+        VecChange_push(changes, (LineChange){rank + before, rank - first_left + after, removed, added});
         before += removed;
         after += added;
     }
@@ -1742,25 +1843,19 @@ static U64Pair sure_ends(
     return (U64Pair){0, 0};
 }
 
-static void chain_lines(
-    const uint32_t *old,
-    uint64_t l,
-    uint64_t m,
-    uint64_t *spots,
-    uint64_t *following
-) {
-    uint64_t i = m;
-    while (i > l) {
-        i--;
-        uint64_t id = old[i];
+// Counts the lines of `old` in the upper halves of `spots`. The lower halves and `following` lead
+// through the places of each line, counted from one.
+static void chain_lines(const uint32_t *old, uint64_t m, uint64_t *spots, uint32_t *following) {
+    for (uint64_t i = m; i > 0; i--) {
+        uint64_t id = old[i - 1];
         uint64_t spot = spots[id];
-        following[i] = spot & LOW_HALF;
-        spots[id] = (((spot >> 32) + 1) << 32) | (i + 1);
+        following[i - 1] = (uint32_t)spot;
+        spots[id] = (((spot >> 32) + 1) << 32) | i;
     }
 }
 
-static void forget_lines(const uint32_t *old, uint64_t l, uint64_t m, uint64_t *spots) {
-    for (uint64_t i = l; i < m; i++) {
+static void forget_lines(const uint32_t *old, uint64_t m, uint64_t *spots) {
+    for (uint64_t i = 0; i < m; i++) {
         spots[old[i]] = 0;
     }
 }
@@ -1772,21 +1867,25 @@ typedef struct {
     uint64_t length;
 } AnchorMatch;
 
+// The longest run of equal lines through the rarest line that both sides have. Puts the runs that come
+// before it in `ties` if several are that long and go through a single line.
 static AnchorMatch anchor_run(
     const uint32_t *old,
     const uint32_t *fresh,
-    Region reg,
-    const uint64_t *spots,
-    const uint64_t *following,
+    uint64_t m,
+    uint64_t n,
+    uint64_t *spots,
+    uint32_t *following,
     VecPair *ties
 ) {
+    chain_lines(old, m, spots, following);
     bool common = false;
     uint64_t rarity = 64;
     uint64_t length = 0;
-    uint64_t left = reg.l;
-    uint64_t right = reg.r;
-    uint64_t j = reg.r;
-    while (j < reg.n) {
+    uint64_t left = 0;
+    uint64_t right = 0;
+    uint64_t j = 0;
+    while (j < n) {
         uint64_t id = fresh[j];
         uint64_t next = j + 1;
         uint64_t spot = spots[id];
@@ -1802,17 +1901,15 @@ static AnchorMatch anchor_run(
                 uint64_t u = link - 1;
                 uint64_t v = j;
                 uint64_t rank = freq;
-                while (u > reg.l && v > reg.r && old[u - 1] == fresh[v - 1]) {
+                while (u > 0 && v > 0 && old[u - 1] == fresh[v - 1]) {
                     u--;
                     v--;
                     rank = min_u64(rank, spots[old[u]] >> 32);
                 }
                 uint64_t end = link;
                 uint64_t stop = j + 1;
-                while (end < reg.m && stop < reg.n && old[end] == fresh[stop]) {
-                    if (rank > 1) {
-                        rank = min_u64(rank, spots[old[end]] >> 32);
-                    }
+                while (end < m && stop < n && old[end] == fresh[stop]) {
+                    rank = min_u64(rank, spots[old[end]] >> 32);
                     end++;
                     stop++;
                 }
@@ -1841,19 +1938,19 @@ static AnchorMatch anchor_run(
 static uint64_t firm_anchors(
     const uint32_t *old,
     const uint32_t *fresh,
-    uint64_t fresh_len,
-    Region reg,
+    uint64_t m,
+    uint64_t n,
     const VecPair *anchors,
     uint64_t length,
     VecU64 *spots,
-    const uint64_t *following,
+    const uint32_t *following,
     VecU64 *seats,
     VecU64 *later
 ) {
     uint64_t firm = anchors->len;
     bool seated = false;
     VecU64 single = {0};
-    uint64_t at = reg.l;
+    uint64_t at = 0;
 
     for (uint64_t k = 0; k + 1 < anchors->len; k++) {
         uint64_t top = anchors->d[k].a + length;
@@ -1886,10 +1983,10 @@ static uint64_t firm_anchors(
                 seated = true;
                 if (seats->len == 0) {
                     VecU64_fill_zero(seats, spots->len);
-                    VecU64_fill_zero(later, fresh_len);
                 }
-                uint64_t j = reg.n;
-                while (j > reg.r) {
+                VecU64_reserve(later, n);
+                uint64_t j = n;
+                while (j > 0) {
                     j--;
                     uint64_t line = fresh[j];
                     later->d[j] = seats->d[line];
@@ -1910,7 +2007,7 @@ static uint64_t firm_anchors(
                         v--;
                     }
                     uint64_t end = 0;
-                    while (end <= length && u + end < reg.m && v + end < reg.n && old[u + end] == fresh[v + end]) {
+                    while (end <= length && u + end < m && v + end < n && old[u + end] == fresh[v + end]) {
                         end++;
                     }
                     if (end > length) {
@@ -1929,7 +2026,7 @@ static uint64_t firm_anchors(
         }
     }
     if (seated) {
-        for (uint64_t j = reg.r; j < reg.n; j++) {
+        for (uint64_t j = 0; j < n; j++) {
             seats->d[fresh[j]] = 0;
         }
     }
@@ -1977,7 +2074,7 @@ static void histogram_changes(
     anchors->regions.len = 0;
     VecRegion_push(&anchors->regions, (Region){0, m, 0, n});
     anchors->ties.len = 0;
-    VecU64_fill_zero(&anchors->following, anchors->left.len);
+    VecU32_fill_zero(&anchors->following, anchors->left.len);
     anchors->seats.len = 0;
     anchors->later.len = 0;
 
@@ -2005,18 +2102,19 @@ static void histogram_changes(
             continue;
         }
         work -= span;
-        chain_lines(anchors->left.d, reg.l, reg.m, anchors->counts.d, anchors->following.d);
+        const uint32_t *before = anchors->left.d + reg.l;
+        const uint32_t *after = anchors->right.d + reg.r;
+        uint64_t height = reg.m - reg.l;
+        uint64_t width = reg.n - reg.r;
         AnchorMatch best = anchor_run(
-            anchors->left.d, anchors->right.d, reg,
-            anchors->counts.d, anchors->following.d, &anchors->ties
+            before, after, height, width, anchors->counts.d, anchors->following.d, &anchors->ties
         );
         uint64_t left = best.left;
         uint64_t right = best.right;
         if (anchors->ties.len > 0) {
             VecPair_push(&anchors->ties, (U64Pair){left, right});
             uint64_t firm = firm_anchors(
-                anchors->left.d, anchors->right.d, anchors->right.len, reg,
-                &anchors->ties, best.length,
+                before, after, height, width, &anchors->ties, best.length,
                 &anchors->counts, anchors->following.d, &anchors->seats, &anchors->later
             );
             anchors->ties.len = firm;
@@ -2026,13 +2124,17 @@ static void histogram_changes(
                 right = last.b;
             }
         }
-        forget_lines(anchors->left.d, reg.l, reg.m, anchors->counts.d);
+        forget_lines(before, height, anchors->counts.d);
+        left += reg.l;
+        right += reg.r;
         if (best.length > 0) {
             if (left + best.length < reg.m || right + best.length < reg.n) {
                 VecRegion_push(&anchors->regions, (Region){left + best.length, reg.m, right + best.length, reg.n});
             }
             while (anchors->ties.len > 0) {
                 U64Pair prev = anchors->ties.d[--anchors->ties.len];
+                prev.a += reg.l;
+                prev.b += reg.r;
                 VecRegion_push(&anchors->regions, (Region){prev.a + best.length, left, prev.b + best.length, right});
                 left = prev.a;
                 right = prev.b;
@@ -2049,7 +2151,7 @@ static void histogram_changes(
     split_changes(changes, skipped, &scratch->old_runs, &scratch->fresh_runs);
 }
 
-// --- Run sliding and placement (matching hirsel-lang/git 835c8104) ---
+// --- Run sliding and placement ---
 
 typedef struct {
     uint64_t cursor;
@@ -2285,7 +2387,8 @@ static uint8_t *read_whole_file(const char *path, size_t *out_len) {
     }
     rewind(f);
     size_t len = (size_t)sz;
-    uint8_t *buf = (uint8_t *)xmalloc(len);
+    uint8_t *buf = (uint8_t *)xmalloc(len + READABLE);
+    memset(buf + len, 0, READABLE);
     if (len > 0 && fread(buf, 1, len, f) != len) {
         fprintf(stderr, "cannot read %s\n", path);
         exit(1);

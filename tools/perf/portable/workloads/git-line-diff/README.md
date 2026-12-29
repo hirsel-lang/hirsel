@@ -33,6 +33,8 @@ Inside each comparison, both sides perform the same work:
   slide change runs, and materialize the `LineChange` list.
 - Allocate and free all offset arrays, scratch tables, and the output change list
   on every call (matching `git.repository.compare_text`, which consumers call).
+- Compare lines of at most 32 bytes in one masked step. Hirsel first checks that both texts
+  hold 32 bytes there; the twin loads its file with 32 spare bytes after it instead.
 - Fold a cheap per-pair summary (`brief_sum`) inside each timed round and check
   that every round matches the checked pass.
 
