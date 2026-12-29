@@ -622,40 +622,97 @@ fn serve_installed_reader[G: send, H: shareable + inert + send, S: send, A: send
     take capture: Option[store.FollowerPlan],
 ) -> Result[Ended, StartError] waits {
     let mut config = take p
+    let explicit_share = option.is_some(config.backing.share)
     let tasks = config.tasks
     let time = config.clock
     let random = config.random
     let (take supplied, op_ms) = if let Seat(tuning, mut source) = config.backing.source {
-        let client = match source {
-            Inherited(_, _, _, None) => return Error(NoSeat),
-            Inherited(_, journal, _, Some(connect)) => {
-                if option.is_some(journal.frames)
-                    || option.is_some(journal.control)
-                    || option.is_some(journal.object) {
+        let client = match (
+            match source {
+                Inherited(_, _, _, None) => {
+                    send_place_startup_refusal(
+                        replace(mut config.startup, LocalStartup(None)),
+                        NoSeat,
+                        explicit_share,
+                    )
                     return Error(NoSeat)
-                }
-                connect(tasks, time, random, tuning.lanes, tuning.op_ms)
-            },
-            SimulatedSeat(mut sim, _, connect) => {
-                let supplied = option.unwrap(replace(mut sim, None))
-                connect(box.unbox(take supplied), tuning, tasks, time, random)
+                },
+                Inherited(_, journal, _, Some(connect)) => {
+                    if option.is_some(journal.frames)
+                        || option.is_some(journal.control)
+                        || option.is_some(journal.object) {
+                        send_place_startup_refusal(
+                            replace(mut config.startup, LocalStartup(None)),
+                            NoSeat,
+                            explicit_share,
+                        )
+                        return Error(NoSeat)
+                    }
+                    connect(tasks, time, random, tuning.lanes, tuning.op_ms)
+                },
+                SimulatedSeat(mut sim, _, connect) => {
+                    let supplied = option.unwrap(replace(mut sim, None))
+                    connect(box.unbox(take supplied), tuning, tasks, time, random)
+                },
+            }
+        ) {
+            Ok(take client) => take client,
+            Error(take problem) => {
+                let err: StartError = Open(Store(take problem))
+                send_place_startup_refusal(
+                    replace(mut config.startup, LocalStartup(None)),
+                    err,
+                    explicit_share,
+                )
+                return Error(take err)
             },
         }
-            ?=> |take problem| Open(Store(take problem))
         (store.object_authority(take client, tuning.level, tuning.op_ms), tuning.op_ms)
     } else {
+        send_place_startup_refusal(
+            replace(mut config.startup, LocalStartup(None)),
+            NoSeat,
+            explicit_share,
+        )
         return Error(NoSeat)
     }
     let mut authority = take supplied
     let plan = match take capture {
         Some(take fixed) => take fixed,
-        None => store.selected_follower_plan(mut authority, opening)
-            ?=> |take problem| Open(Store(take problem)),
+        None => match store.selected_follower_plan(mut authority, opening) {
+            Ok(take plan) => take plan,
+            Error(take problem) => {
+                let err: StartError = Open(Store(take problem))
+                send_place_startup_refusal(
+                    replace(mut config.startup, LocalStartup(None)),
+                    err,
+                    explicit_share,
+                )
+                return Error(take err)
+            },
+        },
     }
     let Some(budget) = store.service_bytes([clone(plan)]) else {
-        return Error(Missing("reader service budget"))
+        let err: StartError = Missing("reader service budget")
+        send_place_startup_refusal(
+            replace(mut config.startup, LocalStartup(None)),
+            err,
+            explicit_share,
+        )
+        return Error(take err)
     }
-    let service = store.follower_service(tasks, budget) ?=> |take problem| Open(Store(take problem))
+    let service = match store.follower_service(tasks, budget) {
+        Ok(take service) => take service,
+        Error(take problem) => {
+            let err: StartError = Open(Store(take problem))
+            send_place_startup_refusal(
+                replace(mut config.startup, LocalStartup(None)),
+                err,
+                explicit_share,
+            )
+            return Error(take err)
+        },
+    }
     let result = serve_reader_capture(
         take entries,
         settings,
@@ -728,42 +785,33 @@ fn installed_reader_wire[G: send, H: shareable + inert + send](
     let _ = channel.send(tail, TailClose)
 }
 
-fn serve_reader_capture[G: send, H: shareable + inert + send, S: send, A: send](
-    take entries: Registry[G, H],
-    settings: operator.BoundPlace,
-    take p: PlaceRun[G, H, S, A],
+fn prepare_reader_capture[G: send, H: shareable + inert + send](
+    entries: Registry[G, H],
+    fields: ServingFields,
+    selection: Selection,
+    schema: StaticFn[fn(mut store.Declare) -> Result[H, store.Error]],
+    session: WireConfig,
+    time: Clock,
+    max_sessions: u64,
     n_place: u64,
     service: store.FollowerService,
     plan: store.FollowerPlan,
     take authority: store.Authority,
     op_ms: u64,
-) -> Result[Ended, StartError] waits {
-    let (n_publisher, _) = place_app_reservation(settings, p.publisher_bytes, p.http)?
-    let PlaceRun(
-        startup: take initial,
-        selection: take selection,
-        schema,
-        session: take session,
-        clock: time,
-        tasks,
-        random,
-        place,
-        max_sessions,
-        grants: take given,
-        wire: take wire,
-        sizes,
-        ..,
-    ) = take p
-    let InstalledStartup(
-        ServingStartup(
-            fields: take fields,
-            front: take socket,
-            lifecycle: LifecycleStartup(stream: take control, ..),
-            ..,
-        ),
-    ) = take initial else {
-        return Error(NoSeat)
-    }
+) -> Result[
+    (
+        store.Follower,
+        store.Snapshot,
+        u64,
+        H,
+        store.Position,
+        FrontFunding,
+        u64,
+        Mailbox,
+        PlaceReady,
+    ),
+    StartError,
+] waits {
     let Current(expected) = selection else {
         return Error(Missing("reader activation"))
     }
@@ -824,6 +872,84 @@ fn serve_reader_capture[G: send, H: shareable + inert + send, S: send, A: send](
             None => list.new()
         },
     )
+    Ok((take f, take first, began, take h, position, funding, room, take mail, take ready))
+}
+
+fn serve_reader_capture[G: send, H: shareable + inert + send, S: send, A: send](
+    take entries: Registry[G, H],
+    settings: operator.BoundPlace,
+    take p: PlaceRun[G, H, S, A],
+    n_place: u64,
+    service: store.FollowerService,
+    plan: store.FollowerPlan,
+    take authority: store.Authority,
+    op_ms: u64,
+) -> Result[Ended, StartError] waits {
+    let explicit_share = option.is_some(p.backing.share)
+    let PlaceRun(
+        startup: take initial,
+        selection: take selection,
+        schema,
+        session: take session,
+        clock: time,
+        tasks,
+        random,
+        place,
+        max_sessions,
+        grants: take given,
+        wire: take wire,
+        sizes,
+        publisher_bytes,
+        http: take reader_http,
+        ..,
+    ) = take p
+    let (n_publisher, _) = match place_app_reservation(settings, publisher_bytes, reader_http) {
+        Ok(reserved) => reserved,
+        Error(take problem) => {
+            send_place_startup_refusal(take initial, problem, explicit_share)
+            return Error(take problem)
+        },
+    }
+    let InstalledStartup(
+        ServingStartup(
+            fields: take fields,
+            front: take socket,
+            lifecycle: LifecycleStartup(stream: take control, ..),
+            ..,
+        ),
+    ) = take initial else {
+        return Error(NoSeat)
+    }
+    let (
+        take f,
+        take first,
+        began,
+        take h,
+        position,
+        funding,
+        room,
+        take mail,
+        take ready,
+    ) = match prepare_reader_capture(
+        entries,
+        fields,
+        selection,
+        schema,
+        session,
+        time,
+        max_sessions,
+        n_place,
+        service,
+        plan,
+        take authority,
+        op_ms,
+    ) {
+        Ok(take prepared) => take prepared,
+        Error(take problem) => {
+            send_start_refusal(take control, problem, explicit_share)
+            return Error(take problem)
+        },
+    }
     let (take input, take output) = net.split(take control)
     let mut rd = take input
     let mut wr = take output

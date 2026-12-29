@@ -757,6 +757,207 @@ fn hosted_refusal_run(
     take ended
 }
 
+fn silent_start_schema_v1(mut d: store.Declare) -> Result[(), store.Error] {
+    let t = store.declare_table_with(mut d, "rows", std.codec.key_u32(), std.codec.of_u32())?
+    let _ = store.finish(mut d, take t)?
+    Ok(())
+}
+
+fn silent_start_schema_v2(mut d: store.Declare) -> Result[(), store.Error] {
+    let t = store.declare_table_with(mut d, "rows", std.codec.key_string(), std.codec.of_u32())?
+    let _ = store.finish(mut d, take t)?
+    Ok(())
+}
+
+fn capture_hosted_exit_line(tasks: Tasks, take problem: StartError) -> String waits {
+    let (err, take reported) = std.sim.io.start_capture_stderr(tasks, bytes 65536u64, 4096u64, None)
+    let Error(exit) = hosted_exit(Error(Start(take problem)), Some(err)) else {
+        fail("startup refusal was not an error")
+    }
+    assert(exit.status == 1u8)
+    let raw = result.unwrap(task.join(take reported))
+    result.unwrap(string.from_utf8(take raw))
+}
+
+@test
+fn non_http_failed_start_reports_reason(
+    scratch: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    n: Net,
+    tel: Telemetry,
+) waits {
+    // 1. Pre-loop failure in serve_place_until_end (grace_ms == 0).
+    {
+        let mut cfg = budget_config(disk_backing(scratch), c, r, tasks, n, tel)
+        cfg.stop.grace_ms = 0u64
+        assert(option.is_none(cfg.http))
+        let (take control, take host_end) = cold_control_pair(n)
+        let ended = hosted_refusal_run(take cfg, scratch, c, n, take control)
+        let Error(take problem) = take ended else {
+            fail("Place with zero grace_ms started")
+        }
+        let expected = "place: missing or invalid grace_ms"
+        let (take from, take _to) = net.split(take host_end)
+        let mut input = take from
+        let Some(PlaceRefused(reason)) = deploy_law_receive(mut input, c) else {
+            fail("no startup refusal on the lifecycle stream for grace_ms == 0")
+        }
+        if reason != expected {
+            fail("expected \(expected), got \(reason)")
+        }
+        let line = capture_hosted_exit_line(tasks, take problem)
+        if line != "\(expected)\n" {
+            fail("stderr line mismatch: got \(line)")
+        }
+    }
+
+    // 2a. Store journal_limit refusal in reserve_place_store reports the real shortage, not StartupConfig.
+    {
+        let mut cfg = budget_config(disk_backing(scratch), c, r, tasks, n, tel)
+        cfg.sizes.journal_limit = Some(1u64)
+        assert(option.is_none(cfg.http))
+        let (take control, take host_end) = cold_control_pair(n)
+        let ended = hosted_refusal_run(take cfg, scratch, c, n, take control)
+        let Error(take problem) = take ended else {
+            fail("Place with 1-byte journal_limit started")
+        }
+        let (take from, take _to) = net.split(take host_end)
+        let mut input = take from
+        let Some(PlaceRefused(reason)) = deploy_law_receive(mut input, c) else {
+            fail("no startup refusal on the lifecycle stream for journal_limit")
+        }
+        if !string.starts_with(reason, "Full(Journal(")
+            || option.is_some(string.find(reason, 0u64, "\n")) {
+            fail("unexpected journal_limit refusal: \(reason)")
+        }
+        let line = capture_hosted_exit_line(tasks, take problem)
+        if !string.starts_with(line, "place: store: store.journal_limit does not fit: ")
+            || !string.ends_with(line, "\n") {
+            fail("unexpected stderr line for journal_limit: \(line)")
+        }
+    }
+
+    // 2b. Exceeds limit refusal in reserve_place_store reports the real reason, not StartupLimit.
+    {
+        let mut cfg = budget_config(memory_backing(), c, r, tasks, n, tel)
+        cfg.sizes.cache_bytes = Some(1u64)
+        assert(option.is_none(cfg.http))
+        let (take control, take host_end) = cold_control_pair(n)
+        let ended = hosted_refusal_run(take cfg, scratch, c, n, take control)
+        let Error(take problem) = take ended else {
+            fail("Place with 1-byte cache_bytes started")
+        }
+        let (take from, take _to) = net.split(take host_end)
+        let mut input = take from
+        let Some(PlaceRefused(reason)) = deploy_law_receive(mut input, c) else {
+            fail("no startup refusal on the lifecycle stream for cache_bytes")
+        }
+        if !string.starts_with(reason, "place: store.cache_bytes: ")
+            || option.is_some(string.find(reason, 0u64, "\n")) {
+            fail("unexpected cache_bytes refusal: \(reason)")
+        }
+        let line = capture_hosted_exit_line(tasks, take problem)
+        if line != "\(reason)\n" {
+            fail("stderr line mismatch: expected \(reason)\\n, got \(line)")
+        }
+    }
+
+    // 3. Registration mismatch at serve_registration entry reports on the lifecycle stream.
+    {
+        let cfg = budget_config(disk_backing(scratch), c, r, tasks, n, tel)
+        assert(option.is_none(cfg.http))
+        let mut image = activate_place(code.describe(empty_place), cfg.n_place)
+        let activation = result.unwrap(activation_owners(mut image))
+        let (take control, take host_end) = cold_control_pair(n)
+        let (take front, take outside) = cold_control_pair(n)
+        let mut fields = standalone_fields(launch_env())
+        fields.n_place = Some(cfg.n_place + 4096u64)
+        let startup = ServingStartup(
+            front: take front,
+            lifecycle: LifecycleStartup(
+                stream: take control,
+                scratch,
+                read_control: code.describe(read_control),
+            ),
+            fields: take fields,
+            links: None,
+        )
+        let status = result.unwrap(status_root())
+        let mut run = local_place_run(take cfg)
+        run.listen = Attached
+        run.net = None
+        let ended = serve_registration(
+            ServingInputs(startup: take startup, activation: take activation, flight: None),
+            take run,
+            None,
+            status,
+            None,
+        )
+        release_activation(take image)
+        assert(startup_closed(take outside, c))
+        let Error(take problem) = take ended else {
+            fail("Place with mismatched n_place registration started")
+        }
+        let expected = "place: missing or invalid installed registration"
+        let (take from, take _to) = net.split(take host_end)
+        let mut input = take from
+        let Some(PlaceRefused(reason)) = deploy_law_receive(mut input, c) else {
+            fail("no startup refusal on the lifecycle stream for registration mismatch")
+        }
+        if reason != expected {
+            fail("expected \(expected), got \(reason)")
+        }
+        let line = capture_hosted_exit_line(tasks, take problem)
+        if line != "\(expected)\n" {
+            fail("stderr line mismatch: got \(line)")
+        }
+    }
+
+    // 4. Real Store schema mismatch on a non-HTTP Place reports the exact same reason.
+    {
+        let store_dir = triggers.law_directory(scratch)
+        let options = triggers.law_options()
+        let mut cfg = budget_config(disk_backing(store_dir), c, r, tasks, n, tel)
+        cfg.sizes = clone(options.settings)
+        let mut db = result.unwrap(store.open(tasks, store_dir, c, r, options))
+        let _ = result
+            .unwrap(head_prepare(
+            mut db,
+            Install(fate.none()),
+            true,
+            empty_place,
+            silent_start_schema_v1,
+            cfg.n_place,
+            tasks,
+        ))
+        result.unwrap(store.close(take db))
+
+        cfg.schema = code.describe(silent_start_schema_v2)
+        assert(option.is_none(cfg.http))
+        let (take control, take host_end) = cold_control_pair(n)
+        let ended = hosted_refusal_run(take cfg, scratch, c, n, take control)
+        let Error(take problem) = take ended else {
+            fail("Place with incompatible Store schema started")
+        }
+        let expected =
+            "place: store: a table's stored schema differs from this build's handles. Use --hirsel-install to migrate the Store with a compatible declaration."
+        let (take from, take _to) = net.split(take host_end)
+        let mut input = take from
+        let Some(PlaceRefused(reason)) = deploy_law_receive(mut input, c) else {
+            fail("no startup refusal on the lifecycle stream for schema mismatch")
+        }
+        if reason != expected {
+            fail("expected \(expected), got \(reason)")
+        }
+        let line = capture_hosted_exit_line(tasks, take problem)
+        if line != "\(expected)\n" {
+            fail("stderr line mismatch: got \(line)")
+        }
+    }
+}
+
 fn refuse_current_store(
     _dir: Dir,
     mut _name: String,

@@ -158,7 +158,7 @@ fn begin_serving(
     status: Latest[Status],
     n_place: u64,
     observer: Option[StatusObserver],
-    take startup: PlaceStartup,
+    mut startup_slot: Option[PlaceStartup],
 ) -> Result[ServingStart, StartError] waits {
     let mut wire_config = take supplied_config
     wire_config.wire_wants_max = operator.wire_wants_max(settings)
@@ -181,14 +181,14 @@ fn begin_serving(
     )?
     let watch = status_watch(take watching)?
     let mut current = copy_status(latest.read(status))
-    current.execution = match view startup {
-        InstalledStartup(
-            start,
+    current.execution = match view startup_slot {
+        Some(
+            InstalledStartup(start),
         ) if option.is_some(start.links) => match serving_evidence(start.fields) {
             Some(take proof) => Some(SupervisedExecution(evidence: take proof, opened: None)),
             None => None,
         },
-        runner.LocalStartup(..) | runner.InstalledStartup(..) => None,
+        None | Some(runner.LocalStartup(..) | runner.InstalledStartup(..)) => None,
     }
     let assets = arc.new(serving_assets(fields))
     current.digest = serving_executable(fields)
@@ -196,18 +196,23 @@ fn begin_serving(
     current.n_place = n_place
     publish_phase(status, watch, observer, mut current, Starting(Recovering))?
     let (to, inbox): (Sender[LifeEvent], Receiver[LifeEvent]) = channel.new(12u64)
-    let recording = match view startup {
-        LocalStartup(_) => Some(latest.new(arc.new(false))),
-        InstalledStartup(start) => match start.fields.role {
+    let recording = match view startup_slot {
+        Some(LocalStartup(_)) => Some(latest.new(arc.new(false))),
+        Some(InstalledStartup(start)) => match start.fields.role {
             DevSession => Some(latest.new(arc.new(false))),
             Unseated(..) | SeatedReader | SeatedWriter(_) => None,
         },
+        None => None,
     }
     let (
         head_to,
         inbox_head,
     ): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(SERVE_TO_HEAD_CAP)
-    let (take stream, take lifecycle, links) = match take startup {
+    let (
+        take stream,
+        take lifecycle,
+        links,
+    ) = match option.unwrap(replace(mut startup_slot, None)) {
         InstalledStartup(
             ServingStartup(front: take front, lifecycle: take control, links, ..),
         ) => (Some(take front), Some(take control), links),
@@ -238,7 +243,7 @@ fn start_serving_host(
     n_place: u64,
     backing: Backing,
     store_sizes: store.Settings,
-    take lifecycle: Option[LifecycleStartup],
+    mut lifecycle: Option[LifecycleStartup],
     tasks: Tasks,
     clock: Clock,
     head_to: Sender[HeadInput],
@@ -260,12 +265,19 @@ fn start_serving_host(
 ] {
     let funds = fund_granted_calls(call_funding(calls, live) ?=> hosting_shortage, listed)
         ?=> hosting_shortage
+    let transfer_bytes = host_transfer_bytes(backing, store_sizes) ?=> hosting_shortage
+    let _ = add_place_bytes(
+        control_reader_bytes(n_place, funds) ?=> hosting_shortage,
+        transfer_bytes,
+    )
+        ?=> hosting_shortage
+    check_room_shortage(rooms, wire_config, limit)?
     let hosting = start_host_control_with(
-        take lifecycle,
+        replace(mut lifecycle, None),
         tasks,
         clock,
         n_place,
-        host_transfer_bytes(backing, store_sizes) ?=> hosting_shortage,
+        transfer_bytes,
         funds,
         head_to,
         to,
@@ -288,7 +300,6 @@ fn start_serving_host(
         Sender[(Sender[FrontOut], u64, bool)],
         Receiver[(Sender[FrontOut], u64, bool)],
     ) = channel.new(1u64)
-    check_room_shortage(rooms, wire_config, limit)?
     Ok((take hosting, take first_write, take orders, take hint_to, take hint_from))
 }
 
@@ -704,6 +715,37 @@ fn reserve_serve_unit(
     Ok((root_call_grant, front_reserve, unit_extra))
 }
 
+fn fail_startup(
+    mut startup: Option[PlaceStartup],
+    take problem: StartError,
+    explicit_share: bool,
+) -> Result[Ended, StartError] waits {
+    if let Some(take raw) = replace(mut startup, None) {
+        send_place_startup_refusal(take raw, problem, explicit_share)
+    }
+    Error(take problem)
+}
+
+fn fail_lifecycle(
+    mut lifecycle: Option[LifecycleStartup],
+    take problem: StartError,
+    explicit_share: bool,
+) -> Result[Ended, StartError] waits {
+    send_lifecycle_refusal(replace(mut lifecycle, None), problem, explicit_share)
+    Error(take problem)
+}
+
+fn fail_hosting(
+    mut hosting: Option[HostControl],
+    take problem: StartError,
+    explicit_share: bool,
+) -> Result[Ended, StartError] waits {
+    if let Some(take control) = replace(mut hosting, None) {
+        let _ = finish_control(take control, hosted_open_refusal(problem, explicit_share))
+    }
+    Error(take problem)
+}
+
 fn serve_place_until_end[G: send, H: shareable + inert + send, S: send, A: send](
     take registries: ServingRegistries[G, H],
     settings: operator.BoundPlace,
@@ -732,46 +774,10 @@ fn serve_place_until_end[G: send, H: shareable + inert + send, S: send, A: send]
     ) = take registries
     let report_wake = serving_wake(fields)
     let front_generation = fields.generation
-    if p.idle == Some(0u64) {
-        return Error(Missing("idle"))
-    }
-    if p.stop.grace_ms == 0u64 {
-        return Error(Missing("grace_ms"))
-    }
-    if let Some(
-        take problem,
-    ) = check_configured_trigger_selector(
-        option.is_some(registry_trigger_binding(head_registry)),
-        p.triggers,
-    ) {
-        return Error(Open(take problem))
-    }
-    let app_funds: Option[HttpFunding] = match p.http {
-        Some(
-            routes,
-        ) => Some(
-            (routes.settings.services.app.ops.funding)(
-                settings,
-                place_http_allowances(p.publisher_bytes, routes),
-            )?,
-        ),
-        None => None,
-    }
-    let (
-        n_publisher,
-        app_bytes,
-    ) = if let (Some(routes), Some(selected)) = (view p.http, app_funds) {
-        (
-            selected.publisher_bytes,
-            (routes.settings.services.app.ops.server_bytes)(selected) ?=> hosting_shortage,
-        )
-    } else {
-        (wire_publisher_allowance(settings, p.publisher_bytes)?, 0u64)
-    }
     let PlaceRun(
         changes: take changes,
         worker_exit: take worker_exit,
-        startup: take startup,
+        startup: take raw_startup,
         front_sockets,
         backing: take backing,
         sizes: take store_sizes,
@@ -781,6 +787,7 @@ fn serve_place_until_end[G: send, H: shareable + inert + send, S: send, A: send]
         session: take supplied_config,
         max_sessions: limit,
         proxies: take proxies,
+        publisher_bytes: configured_publisher_bytes,
         listen: take listen,
         net: net,
         tasks: tasks,
@@ -796,9 +803,57 @@ fn serve_place_until_end[G: send, H: shareable + inert + send, S: send, A: send]
         members: take granted_members,
         ..,
     ) = take p
+    let explicit_share = option.is_some(backing.share)
     // Select topology from the actual socket and executable locations before any
     // starter is consumed.  The same choice is used by Serve and its Front.
-    let topology = choose_session_topology(view startup, view front_sockets, view listen)
+    let topology = choose_session_topology(view raw_startup, view front_sockets, view listen)
+    let mut pending_startup: Option[PlaceStartup] = Some(take raw_startup)
+    if configured_idle == Some(0u64) {
+        return fail_startup(mut pending_startup, Missing("idle"), explicit_share)
+    }
+    if stop_config.grace_ms == 0u64 {
+        return fail_startup(mut pending_startup, Missing("grace_ms"), explicit_share)
+    }
+    if let Some(
+        take problem,
+    ) = check_configured_trigger_selector(
+        option.is_some(registry_trigger_binding(head_registry)),
+        trigger_config,
+    ) {
+        return fail_startup(mut pending_startup, Open(take problem), explicit_share)
+    }
+    let app_funds: Option[HttpFunding] = match app_http {
+        Some(
+            routes,
+        ) => match (routes.settings.services.app.ops.funding)(
+            settings,
+            place_http_allowances(configured_publisher_bytes, routes),
+        ) {
+            Ok(take funds) => Some(take funds),
+            Error(take problem) => {
+                return fail_startup(mut pending_startup, take problem, explicit_share)
+            },
+        },
+        None => None,
+    }
+    let (
+        n_publisher,
+        app_bytes,
+    ) = if let (Some(routes), Some(selected)) = (view app_http, app_funds) {
+        match (routes.settings.services.app.ops.server_bytes)(selected) {
+            Ok(bytes_needed) => (selected.publisher_bytes, bytes_needed),
+            Error(cap) => {
+                return fail_startup(mut pending_startup, hosting_shortage(cap), explicit_share)
+            },
+        }
+    } else {
+        match wire_publisher_allowance(settings, configured_publisher_bytes) {
+            Ok(bytes_needed) => (bytes_needed, 0u64),
+            Error(take problem) => {
+                return fail_startup(mut pending_startup, take problem, explicit_share)
+            },
+        }
+    }
     let mut local_handles = take granted_members
     let mut charge_probe = take probe
     let ServingStart(
@@ -814,9 +869,9 @@ fn serve_place_until_end[G: send, H: shareable + inert + send, S: send, A: send]
         head_to: take head_to,
         inbox_head: take inbox_head,
         stream: take stream,
-        lifecycle: take lifecycle,
+        lifecycle: take raw_lifecycle,
         links,
-    ) = begin_serving(
+    ) = match begin_serving(
         take supplied_config,
         settings,
         configured_idle,
@@ -826,9 +881,20 @@ fn serve_place_until_end[G: send, H: shareable + inert + send, S: send, A: send]
         status,
         n_place,
         observer,
-        take startup,
-    )?
-    let _worker_watch = watch_serving_worker(take worker_exit, tasks, to)?
+        mut pending_startup,
+    ) {
+        Ok(take started) => take started,
+        Error(take problem) => {
+            return fail_startup(mut pending_startup, take problem, explicit_share)
+        },
+    }
+    let mut pending_lifecycle = take raw_lifecycle
+    let _worker_watch = match watch_serving_worker(take worker_exit, tasks, to) {
+        Ok(take watching_worker) => take watching_worker,
+        Error(take problem) => {
+            return fail_lifecycle(mut pending_lifecycle, take problem, explicit_share)
+        },
+    }
     let routes_to_readers = option.is_some(stream)
     let (
         stage_to,
@@ -850,19 +916,19 @@ fn serve_place_until_end[G: send, H: shareable + inert + send, S: send, A: send]
     ) = channel.new(1u64)
     let (unit_to, unit_from): (Sender[UnitPool[G, H]], Receiver[UnitPool[G, H]]) = channel.new(1u64)
     let (
-        take hosting,
+        take live_hosting,
         take first_write,
         take orders,
         take hint_to,
         take hint_from,
-    ) = start_serving_host(
+    ) = match start_serving_host(
         head_registry.t.host_entries,
         grants_list_granted(place_grants),
         live,
         n_place,
         backing,
         store_sizes,
-        take lifecycle,
+        mut pending_lifecycle,
         tasks,
         clock,
         head_to,
@@ -875,8 +941,14 @@ fn serve_place_until_end[G: send, H: shareable + inert + send, S: send, A: send]
             Some(flag) => Some(latest.handle(flag)),
             None => None,
         },
-    )?
-    let wire_total = place_wire_serving_bytes(
+    ) {
+        Ok(take started) => take started,
+        Error(take problem) => {
+            return fail_lifecycle(mut pending_lifecycle, take problem, explicit_share)
+        },
+    }
+    let mut hosting = take live_hosting
+    let wire_total = match place_wire_serving_bytes(
         wire_config,
         limit,
         rooms,
@@ -884,9 +956,14 @@ fn serve_place_until_end[G: send, H: shareable + inert + send, S: send, A: send]
         supplied_wire,
         has_listener(listen),
         option.is_some(links),
-    )
-        ?=> hosting_shortage
-    let serving_total = add_place_bytes(wire_total, app_bytes) ?=> hosting_shortage
+    ) {
+        Ok(bytes_needed) => bytes_needed,
+        Error(cap) => return fail_hosting(mut hosting, hosting_shortage(cap), explicit_share),
+    }
+    let serving_total = match add_place_bytes(wire_total, app_bytes) {
+        Ok(bytes_needed) => bytes_needed,
+        Error(cap) => return fail_hosting(mut hosting, hosting_shortage(cap), explicit_share),
+    }
     let ServingRegisters(
         drain: take drain,
         released: take released,
@@ -897,16 +974,25 @@ fn serve_place_until_end[G: send, H: shareable + inert + send, S: send, A: send]
         rounds: take pub_round_pub,
         round_reader: take pub_round_reader,
         stopping: take _stopping,
-    ) = start_serving_registers(front_generation, take stop, to, tasks)?
+    ) = match start_serving_registers(front_generation, take stop, to, tasks) {
+        Ok(take regs) => take regs,
+        Error(take problem) => return fail_hosting(mut hosting, take problem, explicit_share),
+    }
     let attempting = match place_grants {
         Some(g) => option.is_some(g.attempt),
         None => false,
     }
-    let base_head = hosted_head_bytes(n_publisher, place_grants, rooms, supplied_wire, park)?
+    let base_head = match hosted_head_bytes(n_publisher, place_grants, rooms, supplied_wire, park) {
+        Ok(bytes_needed) => bytes_needed,
+        Error(take problem) => return fail_hosting(mut hosting, take problem, explicit_share),
+    }
     let (
         head,
         operation_budget,
-    ) = reserve_head_operations(base_head, rooms, attempting, head_extra)?
+    ) = match reserve_head_operations(base_head, rooms, attempting, head_extra) {
+        Ok(reserved_head) => reserved_head,
+        Error(take problem) => return fail_hosting(mut hosting, take problem, explicit_share),
+    }
     let granting = place_grant_start(take place_grants, supplied_wire)
     let session_grants = match granting {
         Some(starting) => grant_calls(starting),
@@ -922,7 +1008,10 @@ fn serve_place_until_end[G: send, H: shareable + inert + send, S: send, A: send]
         Some(routes) => Some((wire_routes, clone(routes.settings.http))),
         None => None,
     }
-    let sockets_max = place_front_sockets(limit, app_sockets) ?=> hosting_shortage
+    let sockets_max = match place_front_sockets(limit, app_sockets) {
+        Ok(count) => count,
+        Error(cap) => return fail_hosting(mut hosting, hosting_shortage(cap), explicit_share),
+    }
     let (
         take head_http,
         take split_http,
@@ -998,10 +1087,12 @@ fn serve_place_until_end[G: send, H: shareable + inert + send, S: send, A: send]
         take activity,
         take cut,
         take recorder,
-    ) = fund_serving_head(head, claims, store_bytes, options, flight, hosting, clock)?
+    ) = match fund_serving_head(head, claims, store_bytes, options, flight, hosting, clock) {
+        Ok(take funded) => take funded,
+        Error(take problem) => return fail_hosting(mut hosting, take problem, explicit_share),
+    }
     let mut loan = take opening_loan
     let rebind: Option[(HttpRebind[A], PlaceHttpLink[G, H, A])] = None
-    let explicit_share = option.is_some(backing.share)
     let wm_pub = take initial_watermark
     let mut serving_registry = take head_registry
     serving_registry.front_budget = wire_config.budget
@@ -1072,7 +1163,10 @@ fn serve_place_until_end[G: send, H: shareable + inert + send, S: send, A: send]
         take head_job,
         head_run,
     )
-    let heading = settle_head_launch(take launched, mut loan)?
+    let heading = match settle_head_launch(take launched, mut loan) {
+        Ok(take handle) => take handle,
+        Error(take problem) => return fail_hosting(mut hosting, take problem, explicit_share),
+    }
     let mut unused_serve_inputs = Some((
         take proxies,
         take session_binds,

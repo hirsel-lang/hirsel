@@ -233,29 +233,102 @@ fn decode_serving_fields(raw: Bytes) -> Result[ServingFields, StartError] {
     Ok(take fields)
 }
 
+fn send_start_refusal(take control: Socket, problem: StartError, explicit_share: bool) waits {
+    let (take _input, take output) = net.split(take control)
+    let mut writer = take output
+    let _ = send_control(mut writer, hosted_open_refusal(problem, explicit_share))
+}
+
+fn send_lifecycle_refusal(
+    take lifecycle: Option[LifecycleStartup],
+    problem: StartError,
+    explicit_share: bool,
+) waits {
+    if let Some(LifecycleStartup(stream: take control, ..)) = take lifecycle {
+        send_start_refusal(take control, problem, explicit_share)
+    }
+}
+
+fn send_startup_refusal(
+    take startup: ServingStartup,
+    problem: StartError,
+    explicit_share: bool,
+) waits {
+    let ServingStartup(lifecycle: take lifecycle, ..) = take startup
+    send_lifecycle_refusal(Some(take lifecycle), problem, explicit_share)
+}
+
+fn send_place_startup_refusal(
+    take startup: PlaceStartup,
+    problem: StartError,
+    explicit_share: bool,
+) waits {
+    match take startup {
+        InstalledStartup(take serving) => {
+            send_startup_refusal(take serving, problem, explicit_share)
+        },
+        LocalStartup(take lifecycle) => {
+            send_lifecycle_refusal(take lifecycle, problem, explicit_share)
+        },
+    }
+}
+
+fn send_entry_refusal[G: send, H: shareable + inert + send](
+    take entry: ServingInputs[G, H],
+    problem: StartError,
+    explicit_share: bool,
+) waits {
+    let ServingInputs(startup: take startup, ..) = take entry
+    send_startup_refusal(take startup, problem, explicit_share)
+}
+
+fn refuse_designation(designation: places.ServingEntry, problem: StartError) waits {
+    if let Some(take control) = lifecycle_session(designation) {
+        send_start_refusal(take control, problem, false)
+    }
+}
+
 fn serving_entry[G: send, H: shareable + inert + send](
     designation: places.ServingEntry,
     a: Args,
     read: HostControlRead,
-) -> Result[ServingInputs[G, H], StartError] {
+) -> Result[ServingInputs[G, H], StartError] waits {
     let mut entry: ServingInputs[G, H] = serving_inputs(designation, read)?
-    entry.flight = flight_config(a)?
-    Ok(take entry)
+    match flight_config(a) {
+        Ok(flight) => {
+            entry.flight = flight
+            Ok(take entry)
+        },
+        Error(take problem) => {
+            send_entry_refusal(take entry, problem, false)
+            Error(take problem)
+        },
+    }
 }
 
 fn serving_inputs[G: send, H: shareable + inert + send](
     designation: places.ServingEntry,
     read: HostControlRead,
-) -> Result[ServingInputs[G, H], StartError] {
-    let fields = decode_serving_fields(serving_fields_view(designation))?
+) -> Result[ServingInputs[G, H], StartError] waits {
+    let fields = match decode_serving_fields(serving_fields_view(designation)) {
+        Ok(take fields) => take fields,
+        Error(take problem) => {
+            refuse_designation(designation, problem)
+            return Error(take problem)
+        },
+    }
     let Some(take front) = take_front_socket(designation) else {
-        return Error(Missing("Front stream"))
+        let problem: StartError = Missing("Front stream")
+        refuse_designation(designation, problem)
+        return Error(take problem)
     }
     let Some(take control) = lifecycle_session(designation) else {
         return Error(Missing("lifecycle stream"))
     }
     let Some(scratch) = startup_scratch(designation) else {
-        return Error(Missing("scratch"))
+        let problem: StartError = Missing("scratch")
+        send_start_refusal(take control, problem, false)
+        return Error(take problem)
     }
     let reader = reader_assignment(fields)
     let startup = ServingStartup(
@@ -410,8 +483,21 @@ pub fn serve_installed[G: send, H: shareable + inert + send, S: send, A: send, P
     status: Latest[Status],
     errors: Stderr,
 ) -> Result[Ended, StartError] waits {
-    let plan = selected_startup(a, bound_startup()) ?=> |_| Missing("startup configuration")
-    let cfg = installed_service(take base, plan, construct, take inputs)?
+    let plan = match selected_startup(a, bound_startup()) {
+        Ok(take plan) => take plan,
+        Error(_) => {
+            let problem: StartError = Missing("startup configuration")
+            refuse_designation(designation, problem)
+            return Error(take problem)
+        },
+    }
+    let cfg = match installed_service(take base, plan, construct, take inputs) {
+        Ok(take cfg) => take cfg,
+        Error(take problem) => {
+            refuse_designation(designation, problem)
+            return Error(take problem)
+        },
+    }
     serve_registration(
         serving_entry(designation, a, read_control)?,
         take cfg,
@@ -437,8 +523,21 @@ pub fn serve_installed_reattaching_front[
     status: Latest[Status],
     errors: Stderr,
 ) -> Result[Ended, StartError] waits {
-    let plan = selected_startup(a, bound_startup()) ?=> |_| Missing("startup configuration")
-    let cfg = installed_service(take base, plan, construct, take inputs)?
+    let plan = match selected_startup(a, bound_startup()) {
+        Ok(take plan) => take plan,
+        Error(_) => {
+            let problem: StartError = Missing("startup configuration")
+            refuse_designation(designation, problem)
+            return Error(take problem)
+        },
+    }
+    let cfg = match installed_service(take base, plan, construct, take inputs) {
+        Ok(take cfg) => take cfg,
+        Error(take problem) => {
+            refuse_designation(designation, problem)
+            return Error(take problem)
+        },
+    }
     serve_registration(
         serving_entry(designation, a, read_reattach_control)?,
         take cfg,
@@ -456,14 +555,34 @@ pub fn serve_checked[G: send, H: shareable + inert + send, S: send, A: send, P: 
     take inputs: P,
     telemetry: Option[Telemetry],
 ) -> Result[(), Exit] waits {
-    let plan = selected_startup(a, bound_startup())?
-    if !checked_member_limits(plan, base.session) {
-        return Error(Exit(status: 1u8))
+    let base_errors = base.errors
+    let plan = match selected_startup(a, bound_startup()) {
+        Ok(take plan) => take plan,
+        Error(_) => {
+            let problem: StartError = Missing("startup configuration")
+            refuse_designation(designation, problem)
+            return hosted_exit(Error(Start(take problem)), base_errors)
+        },
     }
-    let parts = startup_parts(plan, construct, take inputs)?
-    let errors = match view parts.http {
-        Some(app) => Some(app.err),
-        None => None,
+    if !checked_member_limits(plan, base.session) {
+        let problem: StartError = Missing("member limits")
+        refuse_designation(designation, problem)
+        return hosted_exit(Error(Start(take problem)), base_errors)
+    }
+    let parts = match startup_parts(plan, construct, take inputs) {
+        Ok(take parts) => take parts,
+        Error(_) => {
+            let problem: StartError = Missing("startup provider")
+            refuse_designation(designation, problem)
+            return hosted_exit(Error(Start(take problem)), base_errors)
+        },
+    }
+    let errors = match base_errors {
+        Some(err) => Some(err),
+        None => match view parts.http {
+            Some(app) => Some(app.err),
+            None => None,
+        },
     }
     let cfg = checked_hosted_place(take base, plan, take parts, telemetry)
     let entry: ServingInputs[
@@ -477,7 +596,11 @@ pub fn serve_checked[G: send, H: shareable + inert + send, S: send, A: send, P: 
     }
     let status = match status_root() {
         Ok(take status) => take status,
-        Error(cap) => return hosted_exit(Error(Start(hosting_shortage(cap))), errors),
+        Error(cap) => {
+            let problem = hosting_shortage(cap)
+            send_entry_refusal(take entry, problem, option.is_some(cfg.backing.share))
+            return hosted_exit(Error(Start(take problem)), errors)
+        },
     }
     let ended = serve_registration(take entry, take cfg, None, status, errors)
     match take ended {
@@ -938,8 +1061,11 @@ fn serve_registration[G: send, H: shareable + inert + send, S: send, A: send](
         registries: take registries,
         ..,
     ) = take activation
+    let explicit_share = option.is_some(cfg.backing.share)
     if let Some(take problem) = serving_grant_refusal(made, cfg) {
-        return Error(Open(take problem))
+        let err: StartError = Open(take problem)
+        send_startup_refusal(take startup, err, explicit_share)
+        return Error(take err)
     }
     if let Some(
         take problem,
@@ -947,13 +1073,16 @@ fn serve_registration[G: send, H: shareable + inert + send, S: send, A: send](
         option.is_some(registry_trigger_binding(registries.head)),
         cfg.triggers,
     ) {
-        return Error(Open(take problem))
+        let err: StartError = Open(take problem)
+        send_startup_refusal(take startup, err, explicit_share)
+        return Error(take err)
     }
     let n_place = option.unwrap_or(startup.fields.n_place, cfg.n_place)
     if place != cfg.place || registered_under != n_place {
-        return Error(Missing("installed registration"))
+        let err: StartError = Missing("installed registration")
+        send_startup_refusal(take startup, err, explicit_share)
+        return Error(take err)
     }
-    let explicit_share = option.is_some(cfg.backing.share)
     let supplied: ServingFields = clone(startup.fields)
     let mut config = take cfg
     config.startup = InstalledStartup(take startup)
@@ -993,124 +1122,11 @@ fn serve_registration[G: send, H: shareable + inert + send, S: send, A: send](
     ) {
         Ok(take funded) => take funded,
         Error(take problem) => {
-            // The lifecycle writer has not started yet. A hosted Place without
-            // HTTP has no Stderr, but already owns its private control stream.
-            if let InstalledStartup(
-                ServingStartup(lifecycle: LifecycleStartup(stream: take stream, ..), ..),
-            ) = replace(mut config.startup, LocalStartup(None)) {
-                let (take _input, take output) = net.split(take stream)
-                let mut writer = take output
-                let refusal = match problem {
-                    Full(_)
-                        | Open(
-                            Store(Full(OpeningShare(_))),
-                        ) => hosted_open_refusal(problem, explicit_share),
-                    Exceeds(_) => PlaceRefused("StartupLimit"),
-                    runner.Open(
-                        runner.Store(
-                            store.Held
-                                | store.NotFound
-                                | store.Corrupt(..)
-                                | store.Unsupported(..)
-                                | store.Io(..)
-                                | store.Poisoned(..)
-                                | store.JournalStopped(..)
-                                | store.Full(
-                                    store.Journal(..)
-                                        | store.Resident(..)
-                                        | store.Allocation(..)
-                                        | store.Cache(..)
-                                        | store.Slots(..)
-                                        | store.Pins(..)
-                                        | store.Register(..)
-                                        | store.OpeningShare(..)
-                                        | store.Workspace(..)
-                                        | store.Lanes(..),
-                                )
-                                | store.Limit(..)
-                                | store.Schema(..)
-                                | store.Stale(..)
-                                | store.Decode(..)
-                                | store.Exists(..)
-                                | store.Missing(..)
-                                | store.Changed(..)
-                                | store.Conflict(..)
-                                | store.Undeclared(..)
-                                | store.NoLevel(..)
-                                | store.Behind(..)
-                                | store.Gone(..)
-                                | store.Unseen(..)
-                                | store.Diverged(..)
-                                | store.Foreign
-                                | store.MigrationFault
-                                | store.BelowFloor
-                                | store.ExportDirectory
-                                | store.Fenced(..)
-                                | store.Lost
-                                | store.Superseded(..)
-                                | store.Undecided
-                                | store.Declared(..)
-                                | store.NotCurrent(..)
-                                | store.Endpoint(..)
-                                | store.HistoryMissing(..)
-                                | store.Reclaimed(..)
-                                | store.Retired
-                                | store.PlaceRemoved
-                                | store.Remote(..)
-                                | store.Missed
-                                | store.Tiered(..)
-                                | store.NotReady(..)
-                                | store.Drift(..)
-                                | store.LimitsDiffer(..)
-                                | store.Attached(..)
-                                | store.Stream(..)
-                                | store.Latched(..)
-                                | store.UnsupportedDescribeVersion(..)
-                                | store.PlanMismatch(..)
-                                | store.ValidationFailed(..)
-                                | store.NewStore(..)
-                                | store.WindowsBacked(..)
-                                | store.WindowOpen(..)
-                                | store.IndexRevision(..),
-                        )
-                            | runner.Place(..)
-                            | runner.Migrate(..)
-                            | runner.NotCurrent(..)
-                            | runner.IdentityUnknown
-                            | runner.StoreMismatch(..)
-                            | runner.PublisherStopped
-                            | runner.MailboxModeMismatch
-                            | runner.InstallVersion(..)
-                            | runner.PredecessorChanged(..)
-                            | runner.InstallUncertain(..)
-                            | runner.KeyedOpDropped(..)
-                            | runner.KeyedOpQuotaChanged(..)
-                            | runner.KeyedOpChanged(..)
-                            | runner.KeyedNoGrant(..)
-                            | runner.ReplyBoundOwed(..)
-                            | runner.BindNoGrant
-                            | runner.TriggerNoGrant(..)
-                            | runner.SessionCleanup(..)
-                            | runner.CallNotGranted(..)
-                            | runner.Unsettled(..)
-                            | runner.Operator(..)
-                            | runner.Refused(..)
-                            | runner.NewStore(..),
-                    )
-                        | runner.Listen(..)
-                        | runner.Missing(..)
-                        | runner.DuplicateSetting(..)
-                        | runner.InapplicableSetting(..)
-                        | runner.Exceeds(..)
-                        | runner.ServerReserve(..)
-                        | runner.Full(..)
-                        | Route(..)
-                        | runner.StopLost
-                        | runner.Seated
-                        | runner.NoSeat => PlaceRefused("StartupConfig"),
-                }
-                let _ = send_control(mut writer, refusal)
-            }
+            send_place_startup_refusal(
+                replace(mut config.startup, LocalStartup(None)),
+                problem,
+                explicit_share,
+            )
             return Error(take problem)
         },
     }
