@@ -21,6 +21,8 @@ type Ticking {
     // The blocks that write a counter back on the way to another: the counter, where it goes
     // on to, and the block.
     flushes: List[(u64, u64, ir.BlockId)],
+    // The task ticks already written once.
+    written: List[bool],
     // The word each name holds that only a tick in a loop reads.
     sites: Map[u64, u64],
     // The heads of loops with a copy, and the block each copy's tests start in.
@@ -108,6 +110,7 @@ fn ticking(b: ir.Body, starts: List[(u64, u64)]) -> Ticking {
         insts: list.with_capacity(list.len(b.blocks)),
         origins: list.with_capacity(list.len(b.blocks)),
         flushes: ir.empty_list(),
+        written: ir.empty_list(),
         sites: map.new(),
         starts: clone(starts),
     )
@@ -142,23 +145,15 @@ type Waiting {
     // The ways into each block, and whether a tick that waits at its start meets another.
     ways: List[u64],
     meets: List[Option[bool]],
-    // The ticks already written once.
-    written: List[bool],
     // The blocks that take the ticks a way out left waiting: the ticks, where it goes, the block.
     left: List[(List[u64], u64, ir.BlockId)]
 }
 
 fn waiting_ticks(b: ir.Body) -> Option[ir.Body] {
     let n = list.len(b.blocks)
-    let mut q = Waiting(
-        ways: ir.empty_list(),
-        meets: ir.empty_list(),
-        written: ir.empty_list(),
-        left: ir.empty_list(),
-    )
+    let mut q = Waiting(ways: ir.empty_list(), meets: ir.empty_list(), left: ir.empty_list())
     ir.fill(mut q.ways, n, 0)
     ir.fill(mut q.meets, n, None)
-    ir.fill(mut q.written, list.len(b.insts), false)
     count_ways(b, mut q.ways)
     let mut found = false
     for t in 0u64 .. n {
@@ -172,6 +167,7 @@ fn waiting_ticks(b: ir.Body) -> Option[ir.Body] {
     let uses = tick_uses(b)?
     let mut w = ir.dup(b)
     let mut k = ticking(b, [])
+    ir.fill(mut k.written, list.len(b.insts), false)
     for t in 0u64 .. n {
         note_sites(b, t, uses, mut k)
     }
@@ -284,7 +280,7 @@ fn wait_ticks(
         if step_tick(b, i) {
             ir.push(mut waits, i)
             if !meets_tick(b, mut q, t, i + 1) {
-                at = pay_waits(b, waits, mut w, mut k, mut q, at)
+                at = pay_waits(b, waits, mut w, mut k, at)
                 ir.clear(mut waits)
             }
             continue
@@ -353,10 +349,10 @@ fn leave_waits(
     let first = step_block(mut w, mut k)
     let mut last = first
     if often {
-        last = pay_waits(b, waits, mut w, mut k, mut q, first)
+        last = pay_waits(b, waits, mut w, mut k, first)
     } else {
         for i in waits {
-            write_tick(b, i, mut w, mut k, mut q, first)
+            write_tick(b, i, mut w, mut k, first)
         }
     }
     let on = step_edge(mut w, to, args)
@@ -368,67 +364,83 @@ fn leave_waits(
     out
 }
 
-// Takes the ticks that waited at the end of block `at`, and gives the block that goes on. The
-// counter is one more than the steps before a slow tick, so when it is more than the ticks
-// none of them would be slow. Otherwise each ticks as it always has.
-fn pay_waits(
-    b: ir.Body,
-    waits: List[u64],
-    mut w: ir.Body,
-    mut k: Ticking,
-    mut q: Waiting,
-    at: u64,
-) -> u64 {
-    if list.len(waits) == 1 {
-        write_tick(b, waits[0], mut w, mut k, mut q, at)
+// A positive remainder means no tick could suspend. Otherwise only the prefix before
+// the first slow tick is known to be quiet. Each resumed tick sees the new window.
+fn pay_waits(b: ir.Body, waits: List[u64], mut w: ir.Body, mut k: Ticking, at: u64) -> u64 {
+    let count = list.len(waits)
+    if count == 1 {
+        write_tick(b, waits[0], mut w, mut k, at)
         return at
     }
     let origin = b.origins[waits[0]]
     let from = step_place(mut w, mut k, at, origin)
     let before = fresh_value(mut w)
-    let steps = fresh_value(mut w)
-    let slow = fresh_value(mut w)
     ir.push(mut k.insts[at], ir.Read(result: before, address: from))
-    ir.push(mut k.insts[at], ir.Const(result: steps, bits: list.len(waits)))
+    ir.push(mut k.origins[at], origin)
+    let left = add_steps(mut w, mut k, at, ir.Sub, ir.value_name(before), count, origin)
+    store_steps(mut w, mut k, at, left, origin)
+    let zero = fresh_value(mut w)
+    let quiet = fresh_value(mut w)
+    ir.push(mut k.insts[at], ir.Const(result: zero, bits: 0))
     ir.push(
         mut k.insts[at],
-        ir.Compare(op: ir.Le, ty: ir.I64, result: slow, left: before, right: steps),
+        ir.Compare(op: ir.Gt, ty: ir.I64, result: quiet, left: value_of(left), right: zero),
     )
-    for _ in 0u64 .. 3 {
-        ir.push(mut k.origins[at], origin)
-    }
-    let quick = step_block(mut w, mut k)
-    let left = add_steps(
-        mut w,
-        mut k,
-        quick,
-        ir.Sub,
-        ir.value_name(before),
-        list.len(waits),
-        origin,
-    )
-    store_steps(mut w, mut k, quick, left, origin)
-    let each = step_block(mut w, mut k)
-    for i in waits {
-        write_tick(b, i, mut w, mut k, mut q, each)
-    }
+    ir.push(mut k.origins[at], origin)
+    ir.push(mut k.origins[at], origin)
     let on = step_block(mut w, mut k)
-    let none = ir.Range(start: 0, len: 0)
-    let to = ir.BlockId(id: ir.narrow(on))
-    let quick_on = step_edge(mut w, to, none)
-    let each_on = step_edge(mut w, to, none)
-    let yes = step_edge(mut w, ir.BlockId(id: ir.narrow(each)), none)
-    let no = step_edge(mut w, ir.BlockId(id: ir.narrow(quick)), none)
-    w.blocks[quick].term = ir.Jump(quick_on)
-    w.blocks[each].term = ir.Jump(each_on)
-    w.blocks[at].term = ir.Branch(condition: slow, yes: yes, no: no)
+    let slow = step_block(mut w, mut k)
+    let fast = fresh_edge(mut w, on, [])
+    let out = fresh_edge(mut w, slow, [])
+    w.blocks[at].term = ir.Branch(condition: quiet, yes: fast, no: out)
+
+    let one = fresh_value(mut w)
+    let early = fresh_value(mut w)
+    ir.push(mut k.insts[slow], ir.Const(result: one, bits: 1))
+    ir.push(
+        mut k.insts[slow],
+        ir.Compare(op: ir.Le, ty: ir.I64, result: early, left: before, right: one),
+    )
+    ir.push(mut k.origins[slow], origin)
+    ir.push(mut k.origins[slow], origin)
+    let first = step_block(mut w, mut k)
+    let skip = step_block(mut w, mut k)
+    let all = fresh_edge(mut w, first, [])
+    let part = fresh_edge(mut w, skip, [])
+    w.blocks[slow].term = ir.Branch(condition: early, yes: all, no: part)
+    store_steps(mut w, mut k, first, ir.value_name(before), origin)
+    write_tick(b, waits[0], mut w, mut k, first)
+    store_steps(mut w, mut k, skip, ir.value_name(one), origin)
+    let start = list.len(w.arms)
+    let mut prev = first
+    for i in 1u64 .. count {
+        let next = step_block(mut w, mut k)
+        let resume = fresh_edge(mut w, next, [])
+        w.blocks[prev].term = ir.Jump(resume)
+        let enter = fresh_edge(mut w, next, [])
+        if i + 1 == count {
+            w.blocks[skip].term = if i == 1 {
+                ir.Jump(enter)
+            } else {
+                ir.Switch(value: before, arms: pk_range(start, list.len(w.arms)), otherwise: enter)
+            }
+        } else {
+            ir.push(mut w.arms, ir.Arm(key: i + 1, edge: enter))
+        }
+        write_tick(b, waits[i], mut w, mut k, next)
+        prev = next
+    }
+    let back = fresh_edge(mut w, on, [])
+    w.blocks[prev].term = ir.Jump(back)
     on
 }
 
-// Writes tick `i` at the end of block `at`. Every one after the first is a call of its own.
-fn write_tick(b: ir.Body, i: u64, mut w: ir.Body, mut k: Ticking, mut q: Waiting, at: u64) {
-    if !q.written[i] {
-        q.written[i] = true
+// A task tick copied onto another path needs its own call and site definition.
+fn write_tick(b: ir.Body, i: u64, mut w: ir.Body, mut k: Ticking, at: u64) {
+    if b.task_base == 0 || !k.written[i] {
+        if b.task_base != 0 {
+            k.written[i] = true
+        }
         push_tick(b, mut k, at, b.insts[i], b.origins[i])
         return
     }
@@ -451,9 +463,6 @@ fn write_tick(b: ir.Body, i: u64, mut w: ir.Body, mut k: Ticking, mut q: Waiting
     ir.push(mut k.origins[at], b.origins[i])
 }
 
-// Pays at once for packed ticks with only words worked out between them. The counter is one more than
-// the steps before a slow tick, so when it is still positive none of them would be slow.
-// Otherwise it goes back to what it was, and each ticks as it always has.
 fn joined_ticks(b: ir.Body) -> Option[ir.Body] {
     if b.task_base != 0 {
         return waiting_ticks(b)
@@ -461,121 +470,55 @@ fn joined_ticks(b: ir.Body) -> Option[ir.Body] {
     let mut found: List[u64] = ir.empty_list()
     for t in 0u64 .. list.len(b.blocks) {
         let insts = b.blocks[t].insts
-        if option.is_some(ticks_together(b, int.widen(insts.start), ir.end(insts))) {
-            ir.push(mut found, t)
+        let mut waiting = false
+        for i in int.widen(insts.start) .. ir.end(insts) {
+            if step_tick(b, i) {
+                if waiting {
+                    ir.push(mut found, t)
+                    break
+                }
+                waiting = true
+            } else if !only_words(b.insts[i]) {
+                waiting = false
+            }
         }
     }
-    if list.is_empty(found) {
+    if list.is_empty(found) || !single_words(b) {
         return None
     }
-    let uses = tick_uses(b)?
     let mut w = ir.dup(b)
     let mut k = ticking(b, [])
     for t in found {
-        note_sites(b, t, uses, mut k)
         pay_together(b, t, mut w, mut k)
     }
     write_ticking(mut w, k)
     Some(w)
 }
 
+// Packed ticks carry their own sites. Keep each run within a single block of pure word operations.
 fn pay_together(b: ir.Body, t: u64, mut w: ir.Body, mut k: Ticking) {
     ir.clear(mut k.insts[t])
     ir.clear(mut k.origins[t])
-    let end = ir.end(b.blocks[t].insts)
-    let none = ir.Range(start: 0, len: 0)
+    let mut waits: List[u64] = ir.empty_list()
     let mut at = t
-    let mut i: u64 = int.widen(b.blocks[t].insts.start)
-    while let Some((first, last)) = ticks_together(b, i, end) {
-        for j in i .. first {
-            move_on(b, j, mut k, at)
+    for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+        if step_tick(b, i) {
+            ir.push(mut waits, i)
+            continue
         }
-        let origin = b.origins[first]
-        let mut steps = 0u64
-        for j in first .. last + 1 {
-            if step_tick(b, j) {
-                steps += 1
-            } else {
-                move_on(b, j, mut k, at)
-            }
+        if !list.is_empty(waits) && !only_words(b.insts[i]) {
+            at = pay_waits(b, waits, mut w, mut k, at)
+            ir.clear(mut waits)
         }
-        let from = step_place(mut w, mut k, at, origin)
-        let before = fresh_value(mut w)
-        ir.push(mut k.insts[at], ir.Read(result: before, address: from))
-        ir.push(mut k.origins[at], origin)
-        let left = add_steps(mut w, mut k, at, ir.Sub, ir.value_name(before), steps, origin)
-        store_steps(mut w, mut k, at, left, origin)
-        let zero = fresh_value(mut w)
-        ir.push(mut k.insts[at], ir.Const(result: zero, bits: 0))
-        ir.push(mut k.origins[at], origin)
-        let quiet = fresh_value(mut w)
-        ir.push(
-            mut k.insts[at],
-            ir.Compare(op: ir.Gt, ty: ir.I64, result: quiet, left: value_of(left), right: zero),
-        )
-        ir.push(mut k.origins[at], origin)
-        let slow = step_block(mut w, mut k)
-        store_steps(mut w, mut k, slow, ir.value_name(before), origin)
-        for j in first .. last + 1 {
-            if step_tick(b, j) {
-                push_tick(b, mut k, slow, b.insts[j], b.origins[j])
-            }
-        }
-        let on = step_block(mut w, mut k)
-        let to = ir.BlockId(id: ir.narrow(on))
-        let fast = step_edge(mut w, to, none)
-        let back = step_edge(mut w, to, none)
-        let slow_edge = step_edge(mut w, ir.BlockId(id: ir.narrow(slow)), none)
-        w.blocks[slow].term = ir.Jump(back)
-        w.blocks[at].term = ir.Branch(condition: quiet, yes: fast, no: slow_edge)
-        at = on
-        i = last + 1
+        ir.push(mut k.insts[at], b.insts[i])
+        ir.push(mut k.origins[at], b.origins[i])
     }
-    for j in i .. end {
-        move_on(b, j, mut k, at)
+    if !list.is_empty(waits) {
+        at = pay_waits(b, waits, mut w, mut k, at)
     }
     w.blocks[at].term = b.blocks[t].term
     w.raises[t] = 0
     w.raises[at] = b.raises[t]
-}
-
-// A packed tick already lowers to a memory decrement and a branch. Fewer
-// than four do not pay for loading, updating and storing the context word.
-fn ticks_together(b: ir.Body, start: u64, end: u64) -> Option[(u64, u64)] {
-    let mut count = 0u64
-    let mut first = PR_NONE
-    let mut last = PR_NONE
-    for i in start .. end {
-        if step_tick(b, i) {
-            if count == 0 {
-                first = i
-            }
-            last = i
-            count += 1
-        } else if !only_words(b.insts[i]) {
-            if count >= 4 {
-                break
-            }
-            count = 0
-        }
-    }
-    if count < 4 {
-        return None
-    }
-    Some((first, last))
-}
-
-// Copies instruction `i` to the end of block `at`, a site only with the tick that reads it.
-fn move_on(b: ir.Body, i: u64, mut k: Ticking, at: u64) {
-    if let ir.Const(result: r, ..) = b.insts[i] && map.contains(k.sites, ir.value_name(r)) {
-        return
-    }
-    if step_tick(b, i) {
-        push_tick(b, mut k, at, b.insts[i], b.origins[i])
-        return
-    }
-    ir.push(mut k.insts[at], b.insts[i])
-    ir.push(mut k.origins[at], b.origins[i])
 }
 
 // A stack check can call out too, but it never spends a step.
