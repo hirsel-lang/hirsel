@@ -1,0 +1,680 @@
+@test
+fn bare_variant_lists_keep_the_highest_tag_at_each_width() {
+    let program =
+        #|fn high(xs: List[V], i: u64) -> bool { if let LAST = xs[i] { true } else { false } }
+        #|fn put(mut x: V) { x = LAST }
+        #|pub fn main() -> u64 {
+        #|    let mut xs: List[V] = [V0, V1, V0, LAST, V0]
+        #|    put(mut xs[2])
+        #|    if !high(xs, 2) || !high(xs, 3) { return 1 }
+        #|    let V1 = xs[1] else { return 2 }
+        #|    let V0 = xs[4] else { return 3 }
+        #|    xs[3] = V0
+        #|    let Some(V0) = list.pop(mut xs) else { return 4 }
+        #|    if high(xs, 3) || !high(xs, 2) { return 5 }
+        #|    42
+        #|}
+    let boundaries: List[
+        (u64, u32, u64),
+    ] = [(256, types.U8, 1), (257, types.U16, 2), (65536, types.U16, 2), (65537, types.U32, 4)]
+    for (count, scalar, width) in boundaries {
+        let mut text = ci_enum("V", count)
+        string.push_replaced(mut text, program, "LAST", "V\(count - 1)")
+        let (m, c, bodies) = wf_lower(text)
+        let t = c.signatures[0].params[0]
+        let el = option.unwrap(types.element(c.tys, t))
+        let row = option.unwrap(data_schema.list_packing(m, c, el))
+        assert(row.stride == width && row.align == width && row.fields == [0])
+        assert(list.len(row.lanes) == 1 && row.lanes[0].ty == scalar)
+        assert(row.lanes[0].offset == 0 && row.lanes[0].width == width)
+        assert(types.logical_size(m, c.tys, c.field_ty, el) == Some(8))
+        let ran = rn_start(c, bodies)
+        assert(ran.result == Some([42]) && ran.leaked == 0, "\(count) cases: \(ci_code(ran))")
+    }
+}
+
+@test
+fn bare_variant_decode_nodes_describe_packed_tags_and_logical_words() {
+    let text =
+        #|type Flag = Off | On
+        #|type Payload = Empty | Wrapped(())
+        #|fn inspect(a: List[Flag], b: List[Wide], c: List[Payload], d: List[Option[Flag]]) {}
+    let mut m = read_single("\(ci_enum("Wide", 257))\(text)")
+    let c = result.unwrap(check.check(mut m))
+    let lists = view c.signatures[0].params
+    for (i, width, count) in [(0u64, 1u64, 2u64), (1u64, 2u64, 257u64)] {
+        let (nodes, root) = option.unwrap(data_schema.decode_nodes(m, c, lists[i]))
+        let Boxed(seq) = view nodes[int.widen(root)].body else {
+            fail("missing list")
+        }
+        let Sequence(item: id, graph: false) = view nodes[int.widen(seq)].body else {
+            fail("expected a plain sequence")
+        }
+        let item = view nodes[int.widen(id)]
+        assert(item.size == width && item.align == width && item.logical == 8)
+        let Sum(tag: Some(tag), cases: cases) = view item.body else {
+            fail("missing tag")
+        }
+        assert(tag.width == width && tag.offset == 0 && tag.niche == None)
+        assert(list.len(cases) == count)
+        assert(
+            cases[count - 1].name
+                == if i == 0 {
+                    "On"
+                } else {
+                    "Wide256"
+                },
+        )
+    }
+    for i in 2u64 .. 4 {
+        let el = option.unwrap(types.element(c.tys, lists[i]))
+        assert(option.is_none(data_schema.list_packing(m, c, el)))
+    }
+}
+
+type VpSwitch: plain + key = VpOn | VpOff
+
+fn vp_reserve(room: u64) -> Result[u64, Capacity] {
+    bound bytes room {
+        let mut xs: List[VpSwitch] = list.with_capacity(1000000)
+        list.push(mut xs, VpOff)
+        list.len(xs)
+    }
+}
+
+@test
+fn bare_variant_lists_charge_a_logical_word_per_element() {
+    assert(bytes[VpSwitch] == 8)
+    let Ok(1) = vp_reserve(8000000) else {
+        fail("exact reservation refused")
+    }
+    let short = isolate(
+        fn() -> Result[u64, Capacity] {
+            vp_reserve(7999999)
+        },
+    )
+    let Ok(Error(causes)) = take short else {
+        fail("short reservation accepted")
+    }
+    let mut count = 0u64
+    for cause in causes {
+        let Capacity(cap) = cause.kind else {
+            fail("wrong refusal")
+        }
+        assert(cap.requested == 8000000 && cap.available == 7999999)
+        count += 1
+    }
+    assert(count == 1)
+}
+
+@test
+fn bare_variant_lists_agree_in_guest_comptime_and_native_code() {
+    let body =
+        #|type Switch: plain + key = On | Off
+        #|fn flip(mut xs: List[Switch], i: u64) {
+        #|    let v = match xs[i] { On => Off, Off => On }
+        #|    let _ = list.set(mut xs, i, v)
+        #|}
+        #|fn second(xs: View[List[Switch]]) -> Switch {
+        #|    let s = view xs[1]
+        #|    copy s
+        #|}
+        #|fn compute() -> u64 {
+        #|    let mut xs: List[Switch] = list.new()
+        #|    for i in 0u64 .. 33 { list.push(mut xs, if i % 2 == 0 { On } else { Off }) }
+        #|    list.reserve(mut xs, 40)
+        #|    let mut ys: List[Switch] = list.with_capacity(1)
+        #|    list.append(mut ys, list.slice(xs, 1, 32))
+        #|    flip(mut ys, 1)
+        #|    if second(view ys) != Off || xs[2] != On { return 1 }
+        #|    if list.set(mut ys, 1, On) != Off { return 2 }
+        #|    let mut twin = clone(list.slice(xs, 1, 32))
+        #|    if twin != ys || list.pop(mut ys) != Some(Off) { return 3 }
+        #|    if twin == ys { return 4 }
+        #|    list.push(mut ys, Off)
+        #|    if twin != ys { return 5 }
+        #|    let _ = list.set(mut twin, 30, On)
+        #|    if twin == ys { return 6 }
+        #|    42
+        #|}
+    assert(do_verify_program("bare tags", body, false, true, true, false, false) == DoOk(42))
+}
+
+@test
+fn bare_variant_lists_keep_distinct_keys_after_fill_and_move() {
+    let xs = list.filled(259, VpOff)
+    let mut ys: List[VpSwitch] = list.new()
+    list.fill(mut ys, 259, VpOff)
+    let mut keys: Map[List[VpSwitch], u64] = map.new()
+    map.insert(mut keys, take xs, 1)
+    assert(map.get(keys, ys) == Some(1))
+    ys[258] = VpOn
+    map.insert(mut keys, clone(ys), 2)
+    assert(map.len(keys) == 2 && map.get(keys, ys) == Some(2))
+    ys[258] = VpOff
+    assert(map.get(keys, ys) == Some(1))
+    drop(take keys)
+}
+
+@test
+fn bare_variant_lists_round_trip_through_a_place_reference() {
+    let source =
+        #|type Switch: codec + key = On | Off
+        #|fn echo(r: places.Ref[List[Switch], List[Switch]]) -> u64 waits {
+        #|    let xs: List[Switch] = [Off, On, Off, Off, On]
+        #|    let Ok(take ys) = places.call(r, places.Wake, take xs, 100) else { return 1 }
+        #|    let want: List[Switch] = [Off, On, Off, Off, On]
+        #|    if ys == want { 42 } else { 2 }
+        #|}
+        #|pub fn main(r: places.Ref[List[Switch], List[Switch]]) -> Result[(), Exit] waits {
+        #|    let _ = echo(r)
+        #|    Ok(())
+        #|}
+    let mut m = inc_read_units([("std.head", ""), ("app", source)])
+    let c = match check.check(mut m) {
+        Ok(take c) => take c,
+        Error(r) => fail(r.message),
+    }
+    let bodies = match native.bodies(m, c, member.X86_64Linux) {
+        Ok(take bs) => take bs,
+        Error(why) => fail(why),
+    }
+    let mut vm = rn_vm()
+    rn_statics(mut vm, c)
+    assert(rn_body(mut vm, bodies, wf_fn_index(m, "echo"), [42]) == Some([42]))
+    assert(map.len(vm.live) == 0)
+}
+
+// Every way a library body can hold one element past the read that found it.
+fn vp_library() -> String {
+    #|fn enter[R](f: scoped fn() -> R) -> R { f() }
+    #|fn captured[T: key](xs: List[T], want: T) -> u64 {
+    #|    let mut n = 0u64
+    #|    for x in xs { n += enter(scoped fn() -> u64 { if x == want { 1 } else { 0 } }) }
+    #|    n
+    #|}
+    #|fn nested[T: key](xs: List[T], i: u64, want: T) -> bool {
+    #|    let x = view xs[i]
+    #|    enter(scoped fn() -> bool { enter(scoped fn() -> bool { x == want }) })
+    #|}
+    #|fn lent[T](xs: List[T], i: u64) -> View[T] in xs { view xs[i] }
+    #|fn joined[T: key](xs: List[T], i: u64, j: u64, first: bool, want: T) -> bool {
+    #|    let x = if first { view xs[i] } else { view xs[j] }
+    #|    x == want
+    #|}
+    #|fn found[T: key](xs: List[T], i: u64, want: T) -> bool {
+    #|    match list.get(xs, i) { Some(x) => enter(scoped fn() -> bool { x == want }), None => false }
+    #|}
+    #|fn passed[T](xs: List[T], f: scoped fn(T) -> bool) -> u64 {
+    #|    let mut n = 0u64
+    #|    for i in 0u64 .. list.len(xs) { if f(xs[i]) { n += 1 } }
+    #|    n
+    #|}
+    #|fn taken[T: key](take xs: List[T], want: T) -> u64 {
+    #|    let mut n = 0u64
+    #|    for take x in take xs { n += enter(scoped fn() -> u64 { if x == want { 1 } else { 0 } }) }
+    #|    n
+    #|}
+    #|fn put[T](mut x: T, take y: T) { x = take y }
+    #|fn exercise[T: key + plain](xs: List[T], a: T, b: T) -> u64 {
+    #|    if captured(xs, a) != 3 || captured(xs, b) != 2 { return 1 }
+    #|    if !nested(xs, 0, a) || !nested(xs, 1, b) || nested(xs, 4, b) { return 2 }
+    #|    if lent(xs, 1) != b || lent(xs, 3) != b || lent(xs, 2) != a { return 3 }
+    #|    if !joined(xs, 0, 1, true, a) || !joined(xs, 0, 1, false, b) { return 4 }
+    #|    if !found(xs, 3, b) || found(xs, 4, b) || found(xs, 5, a) { return 5 }
+    #|    if passed(xs, scoped fn(x: T) -> bool { x == a }) != 3 { return 6 }
+    #|    let mut ys = clone(xs)
+    #|    put(mut ys[0], b)
+    #|    list.swap(mut ys, 1, 2)
+    #|    if ys[0] != b || ys[1] != a || ys[2] != b { return 7 }
+    #|    if taken(clone(xs), b) != 2 { return 8 }
+    #|    let one: List[T] = [b]
+    #|    let none: List[T] = []
+    #|    if captured(one, b) != 1 || captured(none, a) != 0 { return 9 }
+    #|    42
+    #|}
+}
+
+fn vp_exercise(name: String, decl: String, a: String, b: String) {
+    let (
+        _,
+        c,
+        bodies,
+    ) = wf_lower(
+        "\(decl)\n\(vp_library())\npub fn main() -> u64 { exercise([\(a), \(b), \(a), \(b), \(a)], \(a), \(b)) }",
+    )
+    let ran = rn_start(c, bodies)
+    assert(ran.result == Some([42]) && ran.leaked == 0, "\(name): \(ci_code(ran))")
+}
+
+@test
+fn generic_bodies_read_bare_variants_at_each_width() {
+    let counts: List[u64] = [2, 256, 257, 65536, 65537]
+    for count in counts {
+        let mut decl = ""
+        string.push_replaced(mut decl, ci_enum("V", count), ": key", ": plain + key")
+        vp_exercise("\(count) cases", decl, "V0", "V\(count - 1)")
+    }
+}
+
+@test
+fn generic_bodies_read_carrying_variants_scalars_and_rows() {
+    for (
+        decl,
+        a,
+        b,
+    ) in [
+        ("type S: plain + key = Off | On(u8)", "Off", "On(7)"),
+        ("type S: plain + key = Off | On(u8)", "On(1)", "On(7)"),
+        ("type S: plain + key = Off | On(u64)", "Off", "On(7)"),
+        ("type S = Off | On(u8)", "3u16", "259u16"),
+        ("type S = Off | On(u8)", "(1u8, 300u16)", "(1u8, 44u16)"),
+    ] {
+        vp_exercise("\(decl) \(a) \(b)", decl, a, b)
+    }
+}
+
+// A literal list is laid out by the compiler, in the code or beside it as its length decides.
+@test
+fn a_predicate_sees_each_kind_of_a_literal_list() {
+    let program =
+        #|type Bind { kind: V, slot: u32 }
+        #|fn any[T](xs: List[T], f: scoped fn(T) -> bool) -> bool {
+        #|    for x in xs { if f(x) { return true } }
+        #|    false
+        #|}
+        #|fn bound(b: List[Bind], kind: V) -> bool { any(b, scoped fn(x: Bind) -> bool { x.kind == kind }) }
+        #|fn here(b: List[Bind]) -> u64 {
+        #|    let kinds: List[V] = KINDS
+        #|    let mut n = 0u64
+        #|    for kind in kinds { if any(b, scoped fn(x: Bind) -> bool { x.kind == kind }) { n += 1 } }
+        #|    n
+        #|}
+        #|fn given(b: List[Bind], kinds: List[V]) -> u64 {
+        #|    let mut n = 0u64
+        #|    for kind in kinds { if any(b, scoped fn(x: Bind) -> bool { x.kind == kind }) { n += 1 } }
+        #|    for i in 0u64 .. list.len(kinds) { if bound(b, kinds[i]) { n += 100 } }
+        #|    n
+        #|}
+        #|pub fn main() -> u64 {
+        #|    let b: List[Bind] = [Bind(kind: V0, slot: 0), Bind(kind: V3, slot: 7)]
+        #|    let kinds: List[V] = KINDS
+        #|    here(b) + 10000 * given(b, KINDS) + 100000000 * given(b, list.slice(kinds, 1, LENGTH))
+        #|}
+    let counts: List[u64] = [9, 300]
+    let lengths: List[u64] = [1, 2, 6, 9, 17, 33]
+    for count in counts {
+        for n in lengths {
+            let mut kinds = "["
+            let mut all = 0u64
+            let mut first = 0u64
+            for i in 0u64 .. n {
+                let k = (i * 5 + 3) % 9
+                string.push(mut kinds, "\(if i == 0 { "" } else { ", " })V\(k)")
+                if k == 0 || k == 3 {
+                    all += 1
+                    if i == 0 {
+                        first = 1
+                    }
+                }
+            }
+            string.push(mut kinds, "]")
+            let mut text = swap(program, "LENGTH", "\(n)")
+            for _ in 0u64 .. 3 {
+                text = swap(text, "KINDS", kinds)
+            }
+            let (_, c, bodies) = wf_lower("\(ci_enum("V", count))\(text)")
+            let ran = rn_start(c, bodies)
+            let want = all + 10000 * 101 * all + 100000000 * 101 * (all - first)
+            assert(ran.result == Some([want]), "\(n) of \(count): \(ci_code(ran)), not \(want)")
+        }
+    }
+}
+
+// What a grant of `rights` asks the host for, or nothing when it is refused before the host.
+fn vp_granted(rights: String) -> Option[u64] {
+    let mut m = inc_read_units([
+        (
+            "app", "fn grant() -> bool { result.is_ok(provide.dir_with_rights(bytes 4096, \(rights))) }\npub fn main() -> Result[(), Exit] { let _ = grant()\nOk(()) }",
+        ),
+    ])
+    let c = match check.check(mut m) {
+        Ok(take c) => take c,
+        Error(r) => fail(r.message),
+    }
+    let mut bodies = match native.bodies(m, c, member.X86_64Linux) {
+        Ok(take bs) => take bs,
+        Error(why) => fail(why),
+    }
+    // The interpreter has no host. It stops at the request, which stays in the frame.
+    let at = wf_fn_index(m, "grant")
+    let stop = "task_raise_unwrap"
+    let range = ir.Range(
+        start: ir.narrow(string.byte_len(bodies[at].spelling)),
+        len: ir.narrow(string.byte_len(stop)),
+    )
+    string.push(mut bodies[at].spelling, stop)
+    for i in 0u64 .. list.len(bodies[at].calls) {
+        if let ir.Runtime(
+            name,
+        ) = bodies[at].calls[i].callee && ir.spelled(bodies[at], name, "task_host_io") {
+            bodies[at].calls[i].callee = ir.Runtime(range)
+        }
+    }
+    let mut vm = rn_vm()
+    if let Some(ok) = rn_body(mut vm, bodies, at, []) {
+        assert(ok == [0])
+        return None
+    }
+    for (at, word) in vm.mem {
+        if word == 209 && map.get(vm.mem, at + 16) == Some(4096) {
+            return Some(rn_load(vm, at + 8))
+        }
+    }
+    fail("neither refused nor asked")
+}
+
+@test
+fn a_directory_grant_reads_each_right_from_its_list() {
+    let grants: List[
+        (String, Option[u64]),
+    ] = [
+        ("[]", Some(0)),
+        ("[host.ReadPosixMetadata]", Some(64)),
+        ("[host.ReadPosixMetadata, host.ReadLinkData]", Some(65)),
+        ("[host.ReadLinkData, host.ReadPosixMetadata]", Some(65)),
+        ("[host.ReadPosixMetadata, host.ClassifyExecutable]", Some(66)),
+        ("[host.ReadLinkData, host.ReadLinkData]", None),
+        ("[host.ReadPosixMetadata, host.ReadLinkData, host.ReadPosixMetadata]", None),
+        ("[host.ReadLinkData, host.DiscoverCwd]", None),
+    ]
+    for (rights, want) in grants {
+        assert(vp_granted(rights) == want, rights)
+    }
+}
+
+type VpWalk {
+    digits: List[u64],
+    at: u64,
+    value: u64
+}
+
+fn vp_walk_draw(mut s: std.prop.Source) -> VpWalk {
+    let mut digits: List[u64] = []
+    for _ in 0u64 .. 1 + std.prop.below(mut s, 16) {
+        list.push(mut digits, std.prop.below(mut s, 4))
+    }
+    let n = list.len(digits)
+    VpWalk(digits: take digits, at: std.prop.below(mut s, n), value: std.prop.below(mut s, 4))
+}
+
+fn vp_walk_show(x: VpWalk, mut out: String) {
+    for d in x.digits {
+        string.push(mut out, "\(d)")
+    }
+    string.push(mut out, ", then \(x.value) at \(x.at)")
+}
+
+fn vp_word(digits: List[u64]) -> u64 {
+    let mut word = 0u64
+    for i in 0u64 .. list.len(digits) {
+        word = word | digits[i] << 2 * i
+    }
+    word
+}
+
+// Lists of `decl`'s type `E`, whose four values are `values`, made by an app and then written, copied,
+// compared, sent to a Place, followed by std.model and consumed by code of other packages.
+fn vp_crossing(
+    library: List[(String, String)],
+    width: u64,
+    decl: String,
+    values: List[String],
+) -> (check.Checked, List[ir.Body], u64) {
+    let shape =
+        #|pub fn put[T](mut xs: List[T], i: u64, take x: T) { xs[i] = take x }
+        #|pub fn copied[T: plain](xs: List[T]) -> List[T] {
+        #|    let mut out: List[T] = []
+        #|    for x in xs { list.push(mut out, copy x) }
+        #|    out
+        #|}
+        #|pub fn same[T: key](a: List[T], b: List[T]) -> bool { a == b }
+        #|pub fn consumed[T: key](take xs: List[T], want: T) -> u64 {
+        #|    let mut n = 0u64
+        #|    for take x in take xs { if x == want { n += 1 } }
+        #|    n
+        #|}
+    let app =
+        #|fn pick(k: u64) -> E { match k { 0 => A0, 1 => A1, 2 => A2, _ => A3 } }
+        #|fn digit(x: E) -> u64 {
+        #|    for k in 0u64 .. 4 { if x == pick(k) { return k } }
+        #|    fail("no such value")
+        #|}
+        #|fn seen(k: u64) -> std.model.SometimesStep[u64, E] {
+        #|    std.model.SometimesStep(
+        #|        label: match k { 0 => "0", 1 => "1", 2 => "2", _ => "3" },
+        #|        holds: fn(_: u64, x: E, _: u64) -> bool { digit(x) == k },
+        #|    )
+        #|}
+        #|fn followed(xs: List[E]) -> u64 {
+        #|    let m: std.model.Model[u64, E] = std.model.Model(
+        #|        init: [0u64],
+        #|        start: pick(0),
+        #|        actions: fn(_: u64, mut out: List[E]) { for k in 0u64 .. 4 { list.push(mut out, pick(k)) } },
+        #|        step: fn(s: u64, x: E) -> u64 { (s + digit(x)) % 3 },
+        #|        done: fn(_: u64) -> bool { false },
+        #|        always: [],
+        #|        sometimes: [],
+        #|        sometimes_step: [seen(0), seen(1), seen(2), seen(3)],
+        #|        show: fn(_: E, mut out: String) { string.push(mut out, "E") },
+        #|    )
+        #|    let b = std.model.Bounds(depth: 64, states: 64, step_steps: 1000000, step_bytes: 65536)
+        #|    let std.model.FollowedTrace(hits) = std.model.follow(m, b, xs) else { fail("lost the trace") }
+        #|    let mut counts = 0u64
+        #|    for (label, n) in hits {
+        #|        for (k, name) in [(0u64, "0"), (1u64, "1"), (2u64, "2"), (3u64, "3")] {
+        #|            if label == name { counts += n << 5 * k }
+        #|        }
+        #|    }
+        #|    counts
+        #|}
+        #|fn crossed(r: PORT, word: u64, n: u64, at: u64, value: u64) -> u64 waits {
+        #|    let mut xs: List[E] = []
+        #|    for i in 0u64 .. n { list.push(mut xs, pick((word >> 2 * i) & 3)) }
+        #|    shape.put(mut xs, at, pick(value))
+        #|    let ys = SENT
+        #|    assert(shape.same(xs, ys))
+        #|    let mut back = 0u64
+        #|    for i in 0u64 .. n { back = back | digit(ys[i]) << 2 * i }
+        #|    let counts = followed(ys)
+        #|    back | counts << 32 | shape.consumed(take ys, pick(value)) << 52
+        #|}
+        #|fn no_limit(n: u64) -> (u64, u64) { (n | 1, n) }
+        #|fn no_exit() {}
+        #|pub fn main(r: PORT) -> Result[(), Exit] waits {
+        #|    let (entered, n) = no_limit(crossed(r, 0, 1, 0, 0))
+        #|    if entered == n { no_exit() }
+        #|    Ok(())
+        #|}
+    // The codec of 65537 cases is too much source for a build, so no Place takes that type.
+    let (port, sent) = if width == 4 {
+        ("Stdout", "shape.copied(xs)")
+    } else {
+        (
+            "places.Ref[List[E], List[E]]",
+            "result.unwrap(places.call(r, places.Wake, shape.copied(xs), 100))",
+        )
+    }
+    let mut text = clone(app)
+    for (name, value) in [("PORT", clone(port)), ("PORT", port), ("SENT", sent)] {
+        text = swap(text, name, value)
+    }
+    for i in 0u64 .. 4 {
+        text = swap(text, "A\(i)", values[i])
+    }
+    text = "\(decl)\n\(text)"
+    let mut names: List[String] = []
+    let mut owners: List[source.syntax.Owner] = []
+    let mut raw: Bytes = []
+    let mut ends: List[u64] = []
+    for (module, body) in library {
+        list.push(mut names, "std.\(module)")
+        list.push(
+            mut owners,
+            source.syntax.Owner(package: check.STD_PACKAGE, module: [clone(module)]),
+        )
+        list.append(mut raw, string.as_bytes(body))
+        list.push(mut ends, list.len(raw))
+    }
+    let mut packages = check.toolchain()
+    list.push(mut packages, scope_package("shape@1", "shape", []))
+    list.push(mut packages, scope_package("app@1", "app", [("shape", 2)]))
+    for (package, module, body) in [(2u32, "shape", shape), (3u32, "main", text)] {
+        list.push(mut names, "\(module).hirsel")
+        list.push(mut owners, source.syntax.Owner(package: package, module: [string.from(module)]))
+        list.append(mut raw, string.as_bytes(body))
+        list.push(mut ends, list.len(raw))
+    }
+    // The widest type alone is larger than the source that other laws read.
+    let Ok(
+        take mut m,
+    ) = check.read_graph(take raw, names, owners, ends, take packages, 4194304) else {
+        fail("unread")
+    }
+    let c = match check.check(mut m) {
+        Ok(take c) => take c,
+        Error(r) => fail("\(r.message) at \(r.span.start)"),
+    }
+    // This target allows the pair keys of std.model's state map.
+    let mut bodies = match native.bodies(m, c, member.X86_64Windows) {
+        Ok(take bs) => take bs,
+        Error(why) => fail(why),
+    }
+    // The interpreter has no task to charge, and no step here comes near its bounds.
+    let mut free: List[(String, u32)] = []
+    for (
+        name,
+        stand_in,
+    ) in [
+        ("task_limit_enter", "no_limit"),
+        ("task_isolate_enter", "no_limit"),
+        ("task_limit_exit", "no_exit"),
+        ("task_isolate_leave", "no_exit"),
+    ] {
+        list.push(mut free, (string.from(name), int.narrow(wf_fn_index(m, stand_in))))
+    }
+    for f in 0u64 .. list.len(bodies) {
+        for i in 0u64 .. list.len(bodies[f].calls) {
+            let ir.Runtime(range) = bodies[f].calls[i].callee else {
+                continue
+            }
+            for (name, to) in free {
+                if ir.spelled(bodies[f], range, name) {
+                    bodies[f].calls[i].callee = ir.Direct(to)
+                }
+            }
+        }
+    }
+    let xs = c.signatures[wf_fn_index(m, "followed")].params[0]
+    let row = option.unwrap(data_schema.list_packing(m, c, option.unwrap(types.element(c.tys, xs))))
+    assert(row.stride == width, "\(row.stride) bytes an element, not \(width)")
+    let at = wf_fn_index(m, "crossed")
+    (take c, take bodies, at)
+}
+
+fn vp_enum(count: u64) -> String {
+    swap(
+        ci_enum("V", count),
+        "type V: key", "type E: plain + key\(if count > 65536 { "" } else { " + codec" })",
+    )
+}
+
+@test
+fn packed_elements_keep_their_values_across_packages_places_and_models(
+    d: Dir,
+) -> Result[(), String] waits {
+    let mut library: List[(String, String)] = []
+    for file in [
+        "base64",
+        "base64-decode",
+        "char",
+        "cursor",
+        "int",
+        "list",
+        "map",
+        "model",
+        "order",
+        "string",
+        "string-find",
+        "string-unicode",
+        "task",
+        "utf8",
+    ] {
+        let mut text = ""
+        std.file.read_string(d, mut text, "\(file).hirsel") ?=> |_| "cannot read std.\(file)"
+        let module = string.slice(
+            file,
+            0,
+            option.unwrap_or(string.find(file, 0, "-"), string.byte_len(file)),
+        )
+        list.push(mut library, (string.from(module), take text))
+    }
+    let shapes: List[
+        (u64, String, List[String]),
+    ] = [
+        (1, vp_enum(256), ["V0", "V1", "V128", "V255"]),
+        (2, vp_enum(257), ["V0", "V1", "V255", "V256"]),
+        (4, vp_enum(65537), ["V0", "V255", "V65535", "V65536"]),
+        (
+            8,
+            "type E: plain + key + codec { a: u32, b: u32 }",
+            ["E(a: 0, b: 0)", "E(a: 1, b: 0)", "E(a: 0, b: 1)", "E(a: 4294967295, b: 4294967295)"],
+        ),
+    ]
+    for (width, decl, values) in shapes {
+        let (c, bodies, at) = vp_crossing(library, width, decl, values)
+        let mut config = std.prop.config()
+        config.seed = width
+        config.cases = 16
+        config.case_steps = 1000000000
+        config.case_bytes = 33554432
+        let checked = std.prop.check(
+            config,
+            std.prop.make(vp_walk_draw, vp_walk_show),
+            fn(x: VpWalk) -> Result[(), String] {
+                let mut digits = clone(x.digits)
+                let n = list.len(digits)
+                let mut vm = rn_vm()
+                rn_statics(mut vm, c)
+                rn_store(mut vm, RN_WINDOW, RN_FUEL)
+                rn_store(mut vm, RN_STEPS, RN_FUEL)
+                let mut args: List[u64] = if width == 4 {
+                    []
+                } else {
+                    [42]
+                }
+                list.append(mut args, [vp_word(digits), n, x.at, x.value])
+                let got = rn_body(mut vm, bodies, at, args)
+                digits[x.at] = x.value
+                let mut want = vp_word(digits)
+                for digit in digits {
+                    want += 1 << 32 + 5 * digit
+                    if digit == x.value {
+                        want += 1 << 52
+                    }
+                }
+                if got != Some([want]) {
+                    return Error("want \(want), got \(idl_word(got))")
+                }
+                if map.len(vm.live) != 0 {
+                    return Error("\(map.len(vm.live)) blocks left")
+                }
+                Ok(())
+            },
+        )
+        if result.is_err(checked) {
+            return Error("\(width) bytes an element")
+        }
+    }
+    Ok(())
+}
