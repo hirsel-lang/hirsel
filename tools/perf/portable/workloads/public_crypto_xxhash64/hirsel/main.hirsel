@@ -1,0 +1,319 @@
+const MAX_FILE_BYTES: u64 = 67108864
+
+type Entry {
+    off: u64,
+    end: u64,
+    seed: u64,
+}
+
+type Corpus {
+    raw: Bytes,
+    entries: List[Entry],
+    payload_bytes: u64,
+}
+
+fn read_u32(raw: Bytes, at: u64) -> u64 {
+    int.widen(list.word_le::[u32](raw, at))
+}
+
+fn read_u64(raw: Bytes, at: u64) -> u64 {
+    list.word_le::[u64](raw, at)
+}
+
+fn parse_corpus(take raw: Bytes) -> Result[Corpus, String] {
+    let total = list.len(raw)
+    if total < 16 {
+        return Error("short corpus header")
+    }
+    let count = read_u64(raw, 0)
+    let payload_bytes = read_u64(raw, 8)
+    let header_end = 16 + count * 16
+    if header_end > total || total - header_end != payload_bytes {
+        return Error("bad corpus length")
+    }
+    let mut entries: List[Entry] = list.with_capacity(count)
+    for i in 0u64 .. count {
+        let base = 16 + i * 16
+        let rel = read_u32(raw, base)
+        let size = read_u32(raw, base + 4)
+        let seed = read_u64(raw, base + 8)
+        if rel > payload_bytes || size > payload_bytes - rel {
+            return Error("slice out of bounds")
+        }
+        let off = header_end + rel
+        list.push(mut entries, Entry(off, end: off + size, seed))
+    }
+    Ok(Corpus(raw: take raw, entries: take entries, payload_bytes))
+}
+
+fn load_corpus(d: Dir, tier: String) -> Result[Corpus, String] waits {
+    let mut raw: Bytes = []
+    std.file.read_bounded(d, mut raw, "\(tier).bin", MAX_FILE_BYTES)
+        ?=> |_| "cannot load \(tier).bin"
+    parse_corpus(take raw)
+}
+
+fn page_slices(entries: List[Entry]) -> Result[List[Entry], String] {
+    let mut out: List[Entry] = list.with_capacity(list.len(entries))
+    for e in entries {
+        if e.end - e.off < 4096 {
+            return Error("page entry shorter than 4096 bytes")
+        }
+        list.push(mut out, Entry(off: e.off, end: e.off + 4096, seed: e.seed))
+    }
+    Ok(take out)
+}
+
+fn bulk_slices(entries: List[Entry]) -> Result[List[Entry], String] {
+    if list.len(entries) < 13 {
+        return Error("missing 16 MiB bulk entry")
+    }
+    let base = entries[12]
+    let chunk = 1048576u64
+    if base.end - base.off < chunk * 16 {
+        return Error("bulk entry shorter than 16 MiB")
+    }
+    let mut out: List[Entry] = list.with_capacity(16)
+    for k in 0u64 .. 16u64 {
+        let off = base.off + k * chunk
+        list.push(mut out, Entry(off, end: off + chunk, seed: base.seed ^ k))
+    }
+    Ok(take out)
+}
+
+fn digest_u64_pair(a: u64, b: u64) -> String {
+    let mut buf: Inline[u8, 16] = [0; 16]
+    inline.set_word_le(mut buf, 0, a)
+    inline.set_word_le(mut buf, 8, b)
+    std.sha256.hex(bytebuf.view_inline(buf, 0, 16))
+}
+
+fn digest_five_u64(a: u64, b: u64, c: u64, d: u64, e: u64) -> String {
+    let mut buf: Inline[u8, 40] = [0; 40]
+    inline.set_word_le(mut buf, 0, a)
+    inline.set_word_le(mut buf, 8, b)
+    inline.set_word_le(mut buf, 16, c)
+    inline.set_word_le(mut buf, 24, d)
+    inline.set_word_le(mut buf, 32, e)
+    std.sha256.hex(bytebuf.view_inline(buf, 0, 40))
+}
+
+fn hex_u64(x: u64) -> String {
+    let digits = "0123456789abcdef"
+    let mut out: Bytes = list.with_capacity(16)
+    let raw = string.as_bytes(digits)
+    for i in 0u64 .. 16u64 {
+        let shift = (15u64 - i) * 4u64
+        let nib = (x >> shift) & 0xfu64
+        list.push(mut out, raw[nib])
+    }
+    result.unwrap(string.from_utf8(take out))
+}
+
+fn run_xxh64(raw: Bytes, entries: List[Entry], passes: u64) -> (u64, u64) noalloc {
+    let mut sum = 0u64
+    let mut rot = 0u64
+    for pass in 0u64 .. passes {
+        for e in entries {
+            let h = public_crypto.xxhash.xxh64(e.seed ^ pass, list.slice(raw, e.off, e.end))
+            sum = int.wrapping_add(sum, h)
+            rot = int.rotate_left(rot, 7) ^ h
+        }
+    }
+    (sum, rot)
+}
+
+fn run_twox128(raw: Bytes, entries: List[Entry], passes: u64) -> (u64, u64, u64) noalloc {
+    let mut s0 = 0u64
+    let mut s1 = 0u64
+    let mut rot = 0u64
+    for _ in 0u64 .. passes {
+        for e in entries {
+            let out = public_crypto.xxhash.twox128(list.slice(raw, e.off, e.end))
+            let w0: u64 = inline.word_le(out, 0)
+            let w1: u64 = inline.word_le(out, 8)
+            s0 = int.wrapping_add(s0, w0)
+            s1 = int.wrapping_add(s1, w1)
+            rot = int.rotate_left(rot, 7) ^ w0 ^ w1
+        }
+    }
+    (s0, s1, rot)
+}
+
+fn run_twox256(raw: Bytes, entries: List[Entry], passes: u64) -> (u64, u64, u64, u64, u64) noalloc {
+    let mut s0 = 0u64
+    let mut s1 = 0u64
+    let mut s2 = 0u64
+    let mut s3 = 0u64
+    let mut rot = 0u64
+    for _ in 0u64 .. passes {
+        for e in entries {
+            let out = public_crypto.xxhash.twox256(list.slice(raw, e.off, e.end))
+            let w0: u64 = inline.word_le(out, 0)
+            let w1: u64 = inline.word_le(out, 8)
+            let w2: u64 = inline.word_le(out, 16)
+            let w3: u64 = inline.word_le(out, 24)
+            s0 = int.wrapping_add(s0, w0)
+            s1 = int.wrapping_add(s1, w1)
+            s2 = int.wrapping_add(s2, w2)
+            s3 = int.wrapping_add(s3, w3)
+            rot = int.rotate_left(rot, 7) ^ w0 ^ w1 ^ w2 ^ w3
+        }
+    }
+    (s0, s1, s2, s3, rot)
+}
+
+fn check(d: Dir) -> Result[(), String] waits {
+    let mut summary = string.new()
+    for tier in ["short", "medium", "page", "bulk"] {
+        let corpus = load_corpus(d, clone(tier))?
+        let count = list.len(corpus.entries)
+        let mut answers: Bytes = list.with_capacity(count * 64)
+        let mut total_bytes = 0u64
+        let mut x_xxh = 0u64
+        let mut x_t64 = 0u64
+        let mut x_t128_0 = 0u64
+        let mut x_t128_1 = 0u64
+        let mut x_t256_0 = 0u64
+        let mut x_t256_1 = 0u64
+        let mut x_t256_2 = 0u64
+        let mut x_t256_3 = 0u64
+        let mut word: Inline[u8, 8] = [0; 8]
+        for e in corpus.entries {
+            let input = list.slice(corpus.raw, e.off, e.end)
+            total_bytes += e.end - e.off
+            let h = public_crypto.xxhash.xxh64(e.seed, input)
+            let t64 = public_crypto.xxhash.twox64(input)
+            let t128 = public_crypto.xxhash.twox128(input)
+            let t256 = public_crypto.xxhash.twox256(input)
+            inline.set_word_le(mut word, 0, h)
+            list.append(mut answers, bytebuf.view_inline(word, 0, 8))
+            list.append(mut answers, bytebuf.view_inline(t64, 0, 8))
+            list.append(mut answers, bytebuf.view_inline(t128, 0, 16))
+            list.append(mut answers, bytebuf.view_inline(t256, 0, 32))
+            x_xxh ^= h
+            let v64: u64 = inline.word_le(t64, 0)
+            x_t64 ^= v64
+            let v128_0: u64 = inline.word_le(t128, 0)
+            let v128_1: u64 = inline.word_le(t128, 8)
+            x_t128_0 ^= v128_0
+            x_t128_1 ^= v128_1
+            let v256_0: u64 = inline.word_le(t256, 0)
+            let v256_1: u64 = inline.word_le(t256, 8)
+            let v256_2: u64 = inline.word_le(t256, 16)
+            let v256_3: u64 = inline.word_le(t256, 24)
+            x_t256_0 ^= v256_0
+            x_t256_1 ^= v256_1
+            x_t256_2 ^= v256_2
+            x_t256_3 ^= v256_3
+        }
+        let sha = std.sha256.hex(answers)
+        std.file.write(d, "hirsel.\(tier).answers", answers) ?=> |_| "cannot write \(tier) answers"
+        string.push(
+            mut summary, "\(tier)\t\(count)\t\(total_bytes)\t\(hex_u64(x_xxh))\t\(hex_u64(x_t64))\t\(hex_u64(x_t128_0))\(hex_u64(x_t128_1))\t\(hex_u64(x_t256_0))\(hex_u64(x_t256_1))\(hex_u64(x_t256_2))\(hex_u64(x_t256_3))\t\(sha)\n",
+        )
+    }
+    std.file.write(d, "hirsel.summary", string.as_bytes(summary)) ?=> |_| "cannot write summary"
+    Ok(())
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let op = word_at(argv, 0)
+    if op == "check" {
+        return check(d)
+    }
+    let fifo = counted(d, argv, 1)
+    let prof = word_at(argv, 1) == "profile"
+    let mult = if prof {
+        4u64
+    } else {
+        1u64
+    }
+    let (units, digest, ns) = match op {
+        "xxh64-short" => {
+            let corpus = load_corpus(d, "short")?
+            let passes = 16u64 * mult
+            let count = list.len(corpus.entries)
+            perf_ctl(d, fifo, "enable\n")?
+            let begin = host.mono_ns(clock)
+            let (sum, rot) = run_xxh64(corpus.raw, corpus.entries, passes)
+            let elapsed = host.mono_ns(clock) - begin
+            perf_ctl(d, fifo, "disable\n")?
+            (count * passes, digest_u64_pair(sum, rot), elapsed)
+        },
+        "xxh64-medium" => {
+            let corpus = load_corpus(d, "medium")?
+            let passes = 16u64 * mult
+            let mut slice_bytes = 0u64
+            for e in corpus.entries {
+                slice_bytes += e.end - e.off
+            }
+            perf_ctl(d, fifo, "enable\n")?
+            let begin = host.mono_ns(clock)
+            let (sum, rot) = run_xxh64(corpus.raw, corpus.entries, passes)
+            let elapsed = host.mono_ns(clock) - begin
+            perf_ctl(d, fifo, "disable\n")?
+            (slice_bytes * passes, digest_u64_pair(sum, rot), elapsed)
+        },
+        "xxh64-page" => {
+            let corpus = load_corpus(d, "page")?
+            let slices = page_slices(corpus.entries)?
+            let passes = 32u64 * mult
+            let slice_bytes = list.len(slices) * 4096u64
+            perf_ctl(d, fifo, "enable\n")?
+            let begin = host.mono_ns(clock)
+            let (sum, rot) = run_xxh64(corpus.raw, slices, passes)
+            let elapsed = host.mono_ns(clock) - begin
+            perf_ctl(d, fifo, "disable\n")?
+            (slice_bytes * passes, digest_u64_pair(sum, rot), elapsed)
+        },
+        "xxh64-bulk" => {
+            let corpus = load_corpus(d, "bulk")?
+            let slices = bulk_slices(corpus.entries)?
+            let passes = 32u64 * mult
+            let slice_bytes = list.len(slices) * 1048576u64
+            perf_ctl(d, fifo, "enable\n")?
+            let begin = host.mono_ns(clock)
+            let (sum, rot) = run_xxh64(corpus.raw, slices, passes)
+            let elapsed = host.mono_ns(clock) - begin
+            perf_ctl(d, fifo, "disable\n")?
+            (slice_bytes * passes, digest_u64_pair(sum, rot), elapsed)
+        },
+        "twox128" => {
+            let corpus = load_corpus(d, "medium")?
+            let passes = 8u64 * mult
+            let mut slice_bytes = 0u64
+            for e in corpus.entries {
+                slice_bytes += e.end - e.off
+            }
+            perf_ctl(d, fifo, "enable\n")?
+            let begin = host.mono_ns(clock)
+            let (s0, s1, rot) = run_twox128(corpus.raw, corpus.entries, passes)
+            let elapsed = host.mono_ns(clock) - begin
+            perf_ctl(d, fifo, "disable\n")?
+            (slice_bytes * passes, digest_five_u64(s0, s1, 0, 0, rot), elapsed)
+        },
+        "twox256" => {
+            let corpus = load_corpus(d, "medium")?
+            let passes = 8u64 * mult
+            let mut slice_bytes = 0u64
+            for e in corpus.entries {
+                slice_bytes += e.end - e.off
+            }
+            perf_ctl(d, fifo, "enable\n")?
+            let begin = host.mono_ns(clock)
+            let (s0, s1, s2, s3, rot) = run_twox256(corpus.raw, corpus.entries, passes)
+            let elapsed = host.mono_ns(clock) - begin
+            perf_ctl(d, fifo, "disable\n")?
+            (slice_bytes * passes, digest_five_u64(s0, s1, s2, s3, rot), elapsed)
+        },
+        _ => return Error(
+            "expected check, xxh64-short, xxh64-medium, xxh64-page, xxh64-bulk, twox128 or twox256",
+        ),
+    }
+    stdout.write(
+        out, "{\"op\":\"\(op)\",\"units\":\(units),\"digest\":\"\(digest)\",\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}

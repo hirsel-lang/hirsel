@@ -186,6 +186,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | [`ssh-openssh-sig-verify`](workloads/ssh-openssh-sig-verify/README.md) | OpenSSH key lines and blobs, fingerprints and detached SSHSIG verification with `hirsel.ai/ssh` against the Rust ssh-key crate 0.7.1. |
 | [`ristretto255-msm-sr25519`](workloads/ristretto255-msm-sr25519/README.md) | Ristretto255 encoding, products and multi-scalar sums, and sr25519 verification, with `hirsel.ai/public_crypto` against curve25519-dalek 4.2.0 and schnorrkel 0.11.5. |
 | [`keccak-sha3`](workloads/keccak-sha3/README.md) | Keccak-f[1600], SHA3-256, SHA3-512 and Keccak-256 on short messages, irregular slices and 64 MiB, with `hirsel.ai/public_crypto` against XKCP's plain 64-bit C and its AVX2 assembly. |
+| [`public_crypto_xxhash64`](workloads/public_crypto_xxhash64/README.md) | XXH64 across short-key, medium-record, 4 KiB page and 1 MiB bulk tiers, plus fused TwoX128 and TwoX256, with `hirsel.ai/public_crypto` against Cyan4973/xxHash 0.8.4. |
 | [`mime-multipart`](workloads/mime-multipart/README.md) | Flat multipart and streaming, nested messages and transfer decoding against mail-parser 0.11.1. |
 | [`unicode-grapheme-width-scan`](workloads/unicode-grapheme-width-scan/README.md) | Unicode 18 grapheme iteration, byte-offset recovery and terminal cell widths against Rust unicode-segmentation 1.14.0 and a UCD width oracle. |
 | [`semver-req-resolve`](workloads/semver-req-resolve/README.md) | Strict SemVer parsing, sorting and package resolution against dtolnay/semver 1.0.28. |
