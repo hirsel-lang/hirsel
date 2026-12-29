@@ -2897,6 +2897,41 @@
 .Lusw_ok:
     finish
 
+// Private test entry only. The launcher installs its held directory at 8.
+// Restore close-on-exec before any test code can run, then check the pin.
+.section .text.fixture_dir,"ax"
+    mov x9, x0
+    mov x10, x1
+    mov x0, #8
+    mov x1, #2                      // F_SETFD
+    mov x2, #1                      // FD_CLOEXEC
+    mov x8, #25                     // fcntl
+    svc #0
+    cbnz x0, .Lfixture_refuse
+    sub sp, sp, #128
+    mov x0, #8
+    mov x1, sp
+    mov x8, #80                     // fstat
+    svc #0
+    cbnz x0, .Lfixture_refuse
+    ldp x11, x12, [sp]              // st_dev, st_ino
+    cmp x11, x9
+    b.ne .Lfixture_refuse
+    cmp x12, x10
+    b.ne .Lfixture_refuse
+    ldp w11, w12, [sp, #16]         // st_mode, st_nlink
+    cbz w12, .Lfixture_refuse
+    and w11, w11, #0xf000
+    cmp w11, #0x4000
+    b.ne .Lfixture_refuse
+    add sp, sp, #128
+    mov x0, #8
+    finish
+.Lfixture_refuse:
+    mov x0, #103
+    mov x8, #94                     // exit_group
+    svc #0
+
 .section .text.host_random,"ax"
     keep 22
     mov x19, x0
