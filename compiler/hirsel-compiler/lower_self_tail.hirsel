@@ -402,9 +402,6 @@ fn loop_self_calls(
     let ir.Compare(op: op, ty: ty, left: here, right: floor, result: past) = b.insts[at + 1] else {
         return Ok(())
     }
-    let ir.Branch(condition: cond, yes: refused, no: rest_edge) = entry.term else {
-        return Ok(())
-    }
     let head = list.len(b.blocks)
     let mut carried: List[ir.ValueId] = []
     let mut initial: List[ir.ValueId] = []
@@ -435,112 +432,6 @@ fn loop_self_calls(
     let prefix = match floor_start {
         Some((p, _)) => p,
         None => at,
-    }
-    let refusal_id: u64 = int.widen(b.edges[int.widen(refused.id)].target.id)
-    let refusal = b.blocks[refusal_id]
-    let flat = (floor_start != None || prefix == 0)
-        && (
-            prefix == 0
-                || b.edges[int.widen(refused.id)].args.len == 0
-                    && refusal.insts.len == 0
-                    && refusal.term == ir.Raise(cause: ir.Stack, cleanup: None)
-        )
-    if flat {
-        let rest: u64 = int.widen(b.edges[int.widen(rest_edge.id)].target.id)
-        let absorb_rest = match pr_flow(pr_exits(b)) {
-            Some(
-                f,
-            ) => rest != 0
-                && rest != refusal_id
-                && !listed_in(sites, rest)
-                && list.len(f.preds[rest]) == 1
-                && f.preds[rest][0] == 0
-                && b.blocks[rest].params.len == 0
-                && b.edges[int.widen(rest_edge.id)].args.len == 0,
-            None => false,
-        }
-        let start = fresh_edge(mut b, head, initial)
-        let params = pk_pool(mut b, carried)
-        let begin = list.len(b.insts)
-        for k in 0u64 .. prefix {
-            let inst = b.insts[k]
-            let origin = b.origins[k]
-            ir.push(mut b.insts, inst)
-            ir.push(mut b.origins, origin)
-        }
-        let rest_range = b.blocks[rest].insts
-        let head_term = if absorb_rest {
-            for k in int.widen(rest_range.start) .. ir.end(rest_range) {
-                let inst = b.insts[k]
-                let origin = b.origins[k]
-                ir.push(mut b.insts, inst)
-                ir.push(mut b.origins, origin)
-            }
-            b.blocks[rest].term
-        } else {
-            ir.Jump(rest_edge)
-        }
-        let head_raise = if absorb_rest {
-            b.raises[rest]
-        } else {
-            0u32
-        }
-        let insts = pk_range(begin, list.len(b.insts))
-        ir.push(mut b.blocks, ir.Block(params: params, insts: insts, term: head_term))
-        ir.push(mut b.raises, head_raise)
-        b.blocks[0].term = ir.Branch(condition: cond, yes: refused, no: start)
-        if absorb_rest {
-            b.blocks[rest].term = ir.Unreachable
-            b.raises[rest] = 0u32
-        }
-        let mut calls: List[u64] = []
-        for t in sites {
-            let k = site_call(b, t)
-            ir.push(mut calls, k)
-            let ir.Call(call: c) = b.insts[k] else {
-                fail("lost self call")
-            }
-            let row = b.calls[int.widen(c.id)]
-            let mut args: List[ir.ValueId] = []
-            for j in changing {
-                let ir.ByValue(v) = b.args[int.widen(row.args.start) + j] else {
-                    fail("lost self argument")
-                }
-                ir.push(mut args, v)
-            }
-            if let ir.Jump(e) = b.blocks[t].term {
-                let sent = pk_pool(mut b, args)
-                b.edges[
-                    int.widen(e.id)
-                ] = ir.Edge(target: ir.BlockId(id: ir.narrow(head)), args: sent)
-            } else {
-                let edge = fresh_edge(mut b, head, args)
-                b.blocks[t].term = ir.Jump(edge)
-            }
-        }
-        let mut gone: List[bool] = []
-        ir.fill(mut gone, prefix, true)
-        ir.fill(mut gone, list.len(b.insts) - prefix, false)
-        if absorb_rest {
-            for k in int.widen(rest_range.start) .. ir.end(rest_range) {
-                gone[k] = true
-            }
-        }
-        for i in 0u64 .. list.len(sites) {
-            for k in calls[i] .. ir.end(b.blocks[sites[i]].insts) {
-                gone[k] = true
-            }
-        }
-        let _ = pr_compact(mut b, gone)
-        let _ = compact_calls(mut b)
-        if let Some(j) = scalar {
-            let ptr = ir.param(b, 0, j)
-            carry_tail_word(mut b, head, start, ptr)
-        }
-        if absorb_rest {
-            b = keep_reached(b, reached_blocks(b))
-        }
-        return ir.validate(b, ir.After)
     }
     let depth = fresh_value(mut b)
     let cost = fresh_value(mut b)
@@ -746,7 +637,7 @@ fn settle_tail_body(mut b: ir.Body, plain: TailPlain, inlined: bool) -> Result[(
     if dedup_dominated_narrows(mut b) {
         changed = true
     }
-    if inlined && hoist_spliced_stack_check(mut b) {
+    if inlined && hoist_spliced_stack_setup(mut b) {
         changed = true
     }
     if changed {
@@ -1507,405 +1398,142 @@ fn dedup_dominated_narrows(mut b: ir.Body) -> bool {
     changed
 }
 
-fn tail_cleanup_outside_loop(
-    b: ir.Body,
-    f: PrFlow,
-    q: Turning,
-    u: Turned,
-    start: u64,
-    allow_val: u64,
-) -> bool {
-    let n = list.len(b.blocks)
-    let mut seen: List[bool] = ir.empty_list()
-    ir.fill(mut seen, n, false)
-    let mut work: List[u64] = [start]
-    let mut uses: List[u64] = ir.empty_list()
-    let mut defs: List[u64] = ir.empty_list()
-    while let Some(t) = list.pop(mut work) {
-        if t >= n || seen[t] {
-            continue
+// Hoists the loop-invariant spliced stack setup (`STACK_FLOOR` read, `stack_pointer() - 16`,
+// and optional `TAIL_FRAME_BYTES` constant) out of a memory-safe outer loop into its preheader.
+// Leaves the inner `depth < floor` guard and per-iteration `depth -= 16` debit intact so every
+// activation still raises `ir.Stack` at the exact same recursion depth as unoptimized IR.
+fn hoist_spliced_stack_setup(mut b: ir.Body) -> bool {
+    let mut any_changed = false
+    for _ in 0u64 .. 8 {
+        let Some(f) = pr_flow(pr_exits(b)) else {
+            return any_changed
         }
-        if q.inside[t] {
-            return false
+        let loops = loop_groups(b, f, false, None)
+        if list.is_empty(loops) {
+            return any_changed
         }
-        seen[t] = true
-        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
-            ir.clear(mut uses)
-            ir.clear(mut defs)
-            ir.operands(b, b.insts[i], mut uses, mut defs)
-            for v in uses {
-                if v != allow_val && v < list.len(u.within) && u.within[v] {
-                    return false
-                }
-            }
-        }
-        match b.blocks[t].term {
-            ir.Return(r) => {
-                for j in int.widen(r.start) .. ir.end(r) {
-                    let v = ir.value_name(b.pool[j])
-                    if v != allow_val && v < list.len(u.within) && u.within[v] {
-                        return false
-                    }
-                }
-            }
-            ir.Branch(condition: cond, ..) => {
-                let v = ir.value_name(cond)
-                if v != allow_val && v < list.len(u.within) && u.within[v] {
-                    return false
-                }
-            }
-            ir.Switch(value: val, ..) => {
-                let v = ir.value_name(val)
-                if v != allow_val && v < list.len(u.within) && u.within[v] {
-                    return false
-                }
-            }
-            ir.Jump(..) | ir.Raise(..) | ir.Propagate | ir.Unreachable => {}
-        }
-        for e in 0u64 .. list.len(b.edges) {
-            if f.src[e] != t {
+        let s = plain_sums(b)
+        let (fresh, elem_ptr) = tail_local_lists(b, f, s)
+        let mut step_changed = false
+        for q in loops {
+            if !natural_loop(f, q) || list.is_empty(q.into) {
                 continue
             }
-            let edge = b.edges[e]
-            for j in int.widen(edge.args.start) .. ir.end(edge.args) {
-                let v = ir.value_name(b.pool[j])
-                if v != allow_val && v < list.len(u.within) && u.within[v] {
-                    return false
+            if !tail_blocks_mem_safe(b, q.blocks, fresh, elem_ptr) {
+                continue
+            }
+            let u = turn_defs(b, q, None)
+            let mut found: Option[(u64, u64)] = None
+            for t in q.blocks {
+                let r = b.blocks[t].insts
+                let start: u64 = int.widen(r.start)
+                let end = ir.end(r)
+                if end < start + 6 {
+                    continue
                 }
-            }
-            list.push(mut work, int.widen(edge.target.id))
-        }
-        if let ir.Raise(cleanup: Some(cb), ..) = b.blocks[t].term {
-            list.push(mut work, int.widen(cb.id))
-        }
-    }
-    true
-}
-
-fn tail_pure_prefix_inst(inst: ir.Inst) -> bool {
-    match inst {
-        ir.Const(..) | ir.Literal(..) | ir.Compare(..) | ir.Locate(..) => true,
-        ir.Binary(fail: fail, ..) | ir.Place(fail: fail, ..) => fail == None,
-        ir.Read(..) | ir.Store(..) | ir.Drop(..) | ir.Tick(..) | ir.Call(..) => false,
-    }
-}
-
-fn match_spliced_stack_check(
-    b: ir.Body,
-    start: u64,
-    end: u64,
-    past: ir.ValueId,
-) -> Option[(u64, u64)] {
-    if end < start + 4 {
-        return None
-    }
-    let at = end - 4
-    if !machine.inline_stack_pointer(b, at) {
-        return None
-    }
-    let ir.Call(call: sp) = b.insts[at] else {
-        return None
-    }
-    let ir.Const(result: cost, bits: bits) = b.insts[at + 1] else {
-        return None
-    }
-    if bits != TAIL_FRAME_BYTES {
-        return None
-    }
-    let ir.Binary(
-        op: ir.Sub,
-        ty: ir.I64,
-        result: depth,
-        left: here,
-        right: right,
-        fail: None,
-    ) = b.insts[at + 2] else {
-        return None
-    }
-    if here != b.pool[int.widen(b.calls[int.widen(sp.id)].results.start)] || right != cost {
-        return None
-    }
-    let ir.Compare(
-        op: ir.Lt,
-        ty: ir.U64,
-        result: cmp_res,
-        left: lhs,
-        right: floor,
-    ) = b.insts[at + 3] else {
-        return None
-    }
-    if lhs != depth || cmp_res != past {
-        return None
-    }
-    stack_floor_start(b, start, at, floor)
-}
-
-fn tail_count_val_uses_in_range(b: ir.Body, from: u64, end: u64, target: u64) -> u64 {
-    let mut n = 0u64
-    let mut uses: List[u64] = ir.empty_list()
-    let mut defs: List[u64] = ir.empty_list()
-    for i in from .. end {
-        ir.clear(mut uses)
-        ir.clear(mut defs)
-        ir.operands(b, b.insts[i], mut uses, mut defs)
-        for v in uses {
-            if v == target {
-                n += 1
-            }
-        }
-    }
-    n
-}
-
-fn hoist_spliced_stack_check(mut b: ir.Body) -> bool {
-    let Some(f) = pr_flow(pr_exits(b)) else {
-        return false
-    }
-    let loops = loop_groups(b, f, false, None)
-    if list.is_empty(loops) {
-        return false
-    }
-    let mut defs_cnt: List[u64] = ir.empty_list()
-    let uses_cnt = pr_counts_core(b, mut defs_cnt, false, true, false)
-    for q in loops {
-        if !natural_loop(f, q) || list.len(q.into) != 1 {
-            continue
-        }
-        let head = b.blocks[q.head]
-        let entry = q.into[0]
-        let args = b.edges[entry].args
-        if head.insts.len > 8 || head.params.len != args.len {
-            continue
-        }
-        let ir.Branch(condition: cond, yes: yes, no: no) = head.term else {
-            continue
-        }
-        let y: u64 = int.widen(b.edges[int.widen(yes.id)].target.id)
-        let n: u64 = int.widen(b.edges[int.widen(no.id)].target.id)
-        if q.inside[y] == q.inside[n] {
-            continue
-        }
-        let stay_edge = if q.inside[y] {
-            yes
-        } else {
-            no
-        }
-        let stay: u64 = int.widen(b.edges[int.widen(stay_edge.id)].target.id)
-        if stay == q.head
-            || list.len(f.preds[stay]) != 1
-            || b.edges[int.widen(stay_edge.id)].args.len != 0 {
-            continue
-        }
-        // Walk up to 4 single-pred pure blocks inside `q` to find the spliced stack check.
-        let mut cur = stay
-        let mut found: Option[(u64, u64, u64, u64, ir.EdgeId, ir.EdgeId, ir.ValueId)] = None
-        for _ in 0u64 .. 4 {
-            let blk = b.blocks[cur]
-            let r = blk.insts
-            let end = ir.end(r)
-            let start: u64 = int.widen(r.start)
-            if end >= start + 4 {
-                if let ir.Branch(condition: past, yes: refused, no: cont) = blk.term {
-                    if let Some(
-                        (chk_start, state_val),
-                    ) = match_spliced_stack_check(b, start, end, past) {
-                        let refusal: u64 = int.widen(b.edges[int.widen(refused.id)].target.id)
-                        let cont_blk: u64 = int.widen(b.edges[int.widen(cont.id)].target.id)
-                        let mut prefix_pure = true
-                        for i in start .. chk_start {
-                            if !tail_pure_prefix_inst(b.insts[i]) {
-                                prefix_pure = false
+                for sp_at in start + 3 .. end - 2 {
+                    if !machine.inline_stack_pointer(b, sp_at) {
+                        continue
+                    }
+                    let ir.Read(result: floor, ..) = b.insts[sp_at - 1] else {
+                        continue
+                    }
+                    let Some((floor_start, _)) = stack_floor_start(b, start, sp_at, floor) else {
+                        continue
+                    }
+                    let ir.Call(call: sp_call) = b.insts[sp_at] else {
+                        continue
+                    }
+                    let here = b.pool[int.widen(b.calls[int.widen(sp_call.id)].results.start)]
+                    let ir.Const(result: c1, bits: bits1) = b.insts[sp_at + 1] else {
+                        continue
+                    }
+                    if bits1 != TAIL_FRAME_BYTES {
+                        continue
+                    }
+                    let ir.Binary(
+                        op: ir.Sub,
+                        ty: ir.I64,
+                        left: lhs,
+                        right: rhs,
+                        fail: None,
+                        ..,
+                    ) = b.insts[sp_at + 2] else {
+                        continue
+                    }
+                    if lhs != here || rhs != c1 {
+                        continue
+                    }
+                    let mut move_end = sp_at + 3
+                    if move_end < end {
+                        if let ir.Const(bits: bits2, ..) = b.insts[move_end] {
+                            if bits2 == TAIL_FRAME_BYTES {
+                                move_end += 1
+                            }
+                        }
+                    }
+                    // Verify every operand in `floor_start .. move_end` is defined outside `q`
+                    // or earlier in `floor_start .. move_end`.
+                    let mut local_defs: List[bool] = ir.empty_list()
+                    ir.fill(mut local_defs, ir.names(b), false)
+                    let mut uses: List[u64] = ir.empty_list()
+                    let mut defs: List[u64] = ir.empty_list()
+                    let mut closed = true
+                    for i in floor_start .. move_end {
+                        ir.clear(mut uses)
+                        ir.clear(mut defs)
+                        ir.operands(b, b.insts[i], mut uses, mut defs)
+                        for v in uses {
+                            if v < list.len(u.within) && u.within[v] && !local_defs[v] {
+                                closed = false
                                 break
                             }
                         }
-                        let mut local_only = prefix_pure
-                        let mut chk_uses: List[u64] = ir.empty_list()
-                        let mut chk_defs: List[u64] = ir.empty_list()
-                        for i in chk_start .. end {
-                            ir.clear(mut chk_uses)
-                            ir.clear(mut chk_defs)
-                            ir.operands(b, b.insts[i], mut chk_uses, mut chk_defs)
-                            for d in chk_defs {
-                                if d == state_val {
-                                    let ref_r = b.blocks[refusal].insts
-                                    let allowed = tail_count_val_uses_in_range(
-                                        b,
-                                        chk_start,
-                                        end,
-                                        state_val,
-                                    )
-                                        + tail_count_val_uses_in_range(
-                                            b,
-                                            int.widen(ref_r.start),
-                                            ir.end(ref_r),
-                                            state_val,
-                                        )
-                                    if uses_cnt[d] != allowed {
-                                        local_only = false
-                                    }
-                                } else if uses_cnt[d] != 1 {
-                                    local_only = false
-                                }
+                        if !closed {
+                            break
+                        }
+                        for d in defs {
+                            if d < list.len(local_defs) {
+                                local_defs[d] = true
                             }
                         }
-                        if local_only
-                            && q.inside[cont_blk]
-                            && !q.inside[refusal]
-                            && list.len(f.preds[refusal]) == 1
-                            && b.blocks[refusal].params.len == 0
-                            && b.edges[int.widen(refused.id)].args.len == 0 {
-                            if let ir.Raise(cause: ir.Stack, ..) = b.blocks[refusal].term {
-                                let u = turn_defs(b, q, None)
-                                if tail_cleanup_outside_loop(b, f, q, u, refusal, state_val) {
-                                    found = Some((
-                                        cur,
-                                        chk_start,
-                                        end,
-                                        state_val,
-                                        refused,
-                                        cont,
-                                        past,
-                                    ))
-                                }
-                            }
-                        }
+                    }
+                    if closed {
+                        found = Some((floor_start, move_end))
                         break
                     }
                 }
-            }
-            let mut pure_blk = true
-            for i in start .. end {
-                if !tail_pure_prefix_inst(b.insts[i]) {
-                    pure_blk = false
+                if found != None {
                     break
                 }
             }
-            if !pure_blk {
-                break
+            let Some((move_start, move_end)) = found else {
+                continue
             }
-            let ir.Jump(next_e) = blk.term else {
-                break
+            let mut w = ir.dup(b)
+            let pre = make_preheader(q, mut w)
+            let begin = list.len(w.insts)
+            for i in move_start .. move_end {
+                let inst = w.insts[i]
+                let origin = w.origins[i]
+                ir.push(mut w.insts, inst)
+                ir.push(mut w.origins, origin)
             }
-            let next_edge = b.edges[int.widen(next_e.id)]
-            let next_blk: u64 = int.widen(next_edge.target.id)
-            if next_edge.args.len != 0
-                || next_blk == q.head
-                || !q.inside[next_blk]
-                || list.len(f.preds[next_blk]) != 1 {
-                break
+            w.blocks[pre].insts = pk_range(begin, list.len(w.insts))
+            let mut gone: List[bool] = ir.empty_list()
+            ir.fill(mut gone, list.len(w.insts), false)
+            for i in move_start .. move_end {
+                gone[i] = true
             }
-            cur = next_blk
+            let _ = pr_compact(mut w, gone)
+            b = take w
+            any_changed = true
+            step_changed = true
+            break
         }
-        let Some((chk_blk, chk_start, chk_end, state_val, refused, cont, past)) = found else {
-            continue
+        if !step_changed {
+            return any_changed
         }
-        // Verify `q.head` can be safely replayed before the loop (pure insts, ValueBase reads,
-        // and idempotent SlotBase cleanup stores like `store s3, output`).
-        let mut head_defs: List[u64] = ir.empty_list()
-        let mut head_uses: List[u64] = ir.empty_list()
-        let mut head_ok = true
-        for i in int.widen(head.insts.start) .. ir.end(head.insts) {
-            let inst = b.insts[i]
-            if !guard_pure_stay_inst(inst) {
-                if let ir.Read(address: a, ..) = inst {
-                    if let ir.ValueBase(_) = b.addresses[int.widen(a.id)].base {
-                        // ok
-                    } else {
-                        head_ok = false
-                        break
-                    }
-                } else if let ir.Store(address: a, ..) = inst {
-                    if tail_addr_base_slot(b, a) == None {
-                        head_ok = false
-                        break
-                    }
-                } else {
-                    head_ok = false
-                    break
-                }
-            }
-            ir.operands(b, inst, mut head_uses, mut head_defs)
-        }
-        if !head_ok {
-            continue
-        }
-        let mut chk_defs: List[u64] = ir.empty_list()
-        let mut chk_uses: List[u64] = ir.empty_list()
-        for i in chk_start .. chk_end {
-            ir.operands(b, b.insts[i], mut chk_uses, mut chk_defs)
-        }
-        let mut w = ir.dup(b)
-        let mut k = Copied(
-            value: ir.empty_list(),
-            address: ir.empty_list(),
-            block: ir.empty_list(),
-            out: ir.empty_list(),
-            flushes: PR_NONE,
-        )
-        pr_grow(mut k.value, int.widen(b.values))
-        pr_grow(mut k.address, list.len(b.addresses))
-        for j in 0u64 .. int.widen(args.len) {
-            k.value[
-                ir.value_name(ir.param(b, q.head, j))
-            ] = ir.value_name(b.pool[int.widen(args.start) + j])
-        }
-        for v in head_defs {
-            if v < int.widen(b.values) {
-                k.value[v] = ir.value_name(fresh_value(mut w))
-            }
-        }
-        for v in chk_defs {
-            if v < int.widen(b.values) {
-                k.value[v] = ir.value_name(fresh_value(mut w))
-            }
-        }
-        w.blocks[chk_blk].term = ir.Jump(cont)
-        let mut to: List[u64] = ir.empty_list()
-        pr_grow(mut to, int.widen(w.values))
-        to[state_val] = k.value[state_val]
-        let mut gone: List[bool] = ir.empty_list()
-        ir.fill(mut gone, list.len(w.insts), false)
-        for i in chk_start .. chk_end {
-            gone[i] = true
-        }
-        pr_apply(mut w, to, gone)
-        let pre = list.len(w.blocks)
-        let start_inst = list.len(w.insts)
-        for i in int.widen(head.insts.start) .. ir.end(head.insts) {
-            let inst = copied_inst(b, mut k, b.insts[i], None, mut w)
-            ir.push(mut w.insts, inst)
-            ir.push(mut w.origins, b.origins[i])
-        }
-        let none = ir.Range(start: 0, len: 0)
-        let check_edge = step_edge(mut w, ir.BlockId(id: ir.narrow(pre + 1)), none)
-        let skip = step_edge(mut w, ir.BlockId(id: ir.narrow(q.head)), args)
-        let pre_term = if q.inside[y] {
-            ir.Branch(condition: copied(k, cond), yes: check_edge, no: skip)
-        } else {
-            ir.Branch(condition: copied(k, cond), yes: skip, no: check_edge)
-        }
-        let mid = list.len(w.insts)
-        ir.push(
-            mut w.blocks,
-            ir.Block(params: none, insts: pk_range(start_inst, mid), term: pre_term),
-        )
-        ir.push(mut w.raises, 0)
-        for i in chk_start .. chk_end {
-            let inst = copied_inst(b, mut k, b.insts[i], None, mut w)
-            ir.push(mut w.insts, inst)
-            ir.push(mut w.origins, b.origins[i])
-        }
-        let pass = step_edge(mut w, ir.BlockId(id: ir.narrow(q.head)), args)
-        let chk_term = ir.Branch(condition: copied(k, past), yes: refused, no: pass)
-        ir.push(
-            mut w.blocks,
-            ir.Block(params: none, insts: pk_range(mid, list.len(w.insts)), term: chk_term),
-        )
-        ir.push(mut w.raises, 0)
-        w.edges[entry] = ir.Edge(target: ir.BlockId(id: ir.narrow(pre)), args: none)
-        let _ = compact_calls(mut w)
-        b = take w
-        return true
     }
-    false
+    any_changed
 }
