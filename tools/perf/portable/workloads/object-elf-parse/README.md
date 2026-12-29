@@ -81,3 +81,46 @@ add the XOR of each record's fields and the length and first byte of
 each byte string to a wrapping checksum. The expected total comes from
 the peer's per-image checksums. Startup, file I/O, generation, canonical
 serialization, SHA-256 and result printing stay outside the measured window.
+
+## Admission smoke run
+
+These are diagnostic measurements only. The shared i9-13900 started at
+1.21 one-minute load, above the mine's idle threshold. The run did not
+establish drift or freshness. In particular, section times varied by
+roughly a factor of two. Both drivers first matched all 112 digest and
+checksum pairs and all four refusals.
+
+The builds used Hirsel `6ceb70bdeb91` and rustc 1.99.0 with the flags above.
+Each row had one warmup pair and five measured pairs, alternating which
+engine ran first on logical CPU 0 (P-core) with ASLR disabled. Both drivers
+controlled `perf stat -D -1` through acknowledged FIFOs. All 48 processes
+reported 100% P-core counter coverage and no E-core counts.
+
+Each value is a median divided by the number of passes per process. One
+pass visits all 28 valid images. Ranges include every measured pair.
+
+| Row | Engine | Passes | Wall µs | Range µs | Instructions:u | Cycles:u |
+|---|---|---:|---:|---:|---:|---:|
+| Full | Hirsel | 12 | 6,816.09 | 6,772.75–6,893.98 | 186,995,843 | 35,158,453 |
+| Full | Rust | 12 | 1,412.11 | 1,405.63–1,414.33 | 32,156,640 | 7,439,554 |
+| Header | Hirsel | 20,000 | 0.551 | 0.548–0.553 | 12,387 | 2,902 |
+| Header | Rust | 20,000 | 0.254 | 0.253–0.255 | 4,515 | 1,335 |
+| Sections | Hirsel | 512 | 20.965 | 11.284–24.046 | 287,317 | 110,462 |
+| Sections | Rust | 512 | 1.957 | 1.951–3.468 | 53,875 | 10,184 |
+| Symbols | Hirsel | 12 | 5,921.86 | 5,810.87–6,213.52 | 167,180,908 | 30,268,469 |
+| Symbols | Rust | 12 | 1,019.03 | 1,006.38–1,030.69 | 25,667,220 | 5,373,139 |
+
+The median gap was 4.90 ms for the symbol scan and 5.40 ms for the
+full parse. A separate `hirsel prof exec` run on another
+host sampled the same binary for 384 full passes (3,199 cycle samples,
+92.85% coverage, no lost samples). [`parse_symbols`](hirsel/elf_tables.hirsel#L95)
+took 61.2% of sampled cycles including callees and
+21.9% directly. [Reading names](hirsel/elf_tables.hirsel#L119) calls
+[`object.cstring`](hirsel/object.hirsel#L53), which validates and copies
+each name. That function accounted for 29.2% including callees. Releasing
+the list of symbols took another 15.3%.
+
+The parser already reserves the exact list capacity. Its public result
+owns the symbols and names. Matching Rust's borrowed traversal would
+require a different API and changes to callers, so this workload keeps
+the pinned library and its validation intact.
