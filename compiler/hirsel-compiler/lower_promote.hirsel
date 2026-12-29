@@ -1843,32 +1843,6 @@ fn pr_live_into(mut live: List[u64], kill: List[u64], words: u64, s: u64, t: u64
     changed
 }
 
-// The slots written only with constants, and which values those are.
-fn pr_flags(
-    w: ir.Body,
-    slot_of: List[u64],
-    cand: List[u64],
-    m: u64,
-    mut fixed: List[bool],
-    mut flags: List[bool],
-) {
-    ir.fill(mut fixed, int.widen(w.values), false)
-    ir.fill(mut flags, m, true)
-    for inst in view w.insts {
-        if let ir.Const(result: r, ..) = inst {
-            fixed[ir.value_name(r)] = true
-        }
-    }
-    for inst in view w.insts {
-        if let ir.Store(value: v, ..) = inst {
-            let s = pr_slot(w, slot_of, inst)
-            if s != PR_NONE && cand[s] != PR_NONE && !fixed[ir.value_name(v)] {
-                flags[cand[s]] = false
-            }
-        }
-    }
-}
-
 // What each way into a cold block finds in the slots the block reads, as the block's parameter
 // and a value, and the last value recorded for each parameter.
 type PrArrived {
@@ -2143,10 +2117,10 @@ fn pr_promote_slots(
             only[t] = f.src[e]
         }
     }
-    // A failure passes no arguments. A flag can still leave memory when every way into the block
-    // a failure continues in finds the same constant in it, as for an owner not moved yet.
-    let mut flags: List[bool] = ir.empty_list()
-    let mut fixed: List[bool] = ir.empty_list()
+    // A failure passes no arguments. A slot can still leave memory when every way into the block
+    // a failure continues in finds the same original SSA value defined in a block that strictly
+    // dominates the cleanup block.
+    let mut def_blk: List[u64] = ir.empty_list()
     let mut cold: List[bool] = ir.empty_list()
     for t in 0u64 .. n {
         if t != 0 && (!f.reach[t] || !f.exc[t]) {
@@ -2154,13 +2128,32 @@ fn pr_promote_slots(
         }
         for j in 0u64 .. words {
             let mut bits = live[t * words + j]
-            if bits != 0 && list.is_empty(cold) {
-                pr_flags(w, slot_of, cand, m, mut fixed, mut flags)
+            if bits != 0 && t != 0 && list.is_empty(cold) {
+                let nv: u64 = int.widen(w.values)
+                ir.fill(mut def_blk, nv, PR_NONE)
+                let mut used_tmp: List[u64] = ir.empty_list()
+                let mut made_tmp: List[u64] = ir.empty_list()
+                for b_idx in 0u64 .. n {
+                    let ps = w.blocks[b_idx].params
+                    for pi in int.widen(ps.start) .. ir.end(ps) {
+                        def_blk[ir.value_name(w.pool[pi])] = b_idx
+                    }
+                    for k in int.widen(w.blocks[b_idx].insts.start) .. ir.end(w.blocks[b_idx].insts) {
+                        ir.clear(mut used_tmp)
+                        ir.clear(mut made_tmp)
+                        ir.operands(w, w.insts[k], mut used_tmp, mut made_tmp)
+                        for dv in made_tmp {
+                            if dv < nv {
+                                def_blk[dv] = b_idx
+                            }
+                        }
+                    }
+                }
                 ir.fill(mut cold, n, false)
             }
             while bits != 0 {
                 let c = (j << 6) | int.widen::[u32, u64](int.trailing_zeros(bits))
-                if t != 0 && flags[c] {
+                if t != 0 {
                     cold[t] = true
                 } else {
                     good[slots[c]] = false
@@ -2370,7 +2363,11 @@ fn pr_promote_slots(
             let (start, end) = joins[t]
             for j in start .. end {
                 let v = pr_resolve(to, base + j)
-                if good[slots[param[j]]] && (v >= base || !fixed[v]) {
+                let ok_cold = v < base
+                    && def_blk[v] != PR_NONE
+                    && def_blk[v] != t
+                    && pr_dominates(f.idom, def_blk[v], t)
+                if good[slots[param[j]]] && !ok_cold {
                     good[slots[param[j]]] = false
                     settled = false
                 }
@@ -4309,8 +4306,9 @@ fn pr_frame_tests(mut w: ir.Body) -> bool {
 }
 
 // Even an address-taken slot has a known value between consecutive accesses
-// in one block. A call, possible alias or exceptional exit ends the proof.
-// Keep the original SSA word instead of loading the copy back from the frame.
+// in one block. A call, possible alias store or exceptional exit ends the
+// forwarding proof; an indirect read ends dead-store elimination without
+// invalidating known slot values.
 fn pr_local_slots(mut w: ir.Body) -> bool {
     let n = pr_slots(w)
     if n == 0 {
@@ -4324,16 +4322,22 @@ fn pr_local_slots(mut w: ir.Body) -> bool {
     ir.fill(mut gone, list.len(w.insts), false)
     let mut changed = false
     for blk in w.blocks {
-        let mut start: u64 = int.widen(blk.insts.start)
-        for k in start .. ir.end(blk.insts) {
+        let mut val_start: u64 = int.widen(blk.insts.start)
+        let mut dse_start: u64 = val_start
+        for k in val_start .. ir.end(blk.insts) {
             let a = match view w.insts[k] {
                 ir.Read(address: a, result: v)
                     | ir.Store(address: a, value: v) if !machine.is_wide(w, v) => a,
                 ir.Const(..)
                     | ir.Literal(..)
                     | ir.Compare(..)
-                    | ir.Binary(fail: None, ..) => continue,
-                ir.Place(address: a, fail: None) if pr_plain(w, a) => continue,
+                    | ir.Binary(fail: None, ..)
+                    | ir.Place(fail: None, ..)
+                    | ir.Locate(..) => continue,
+                ir.Read(..) => {
+                    dse_start = k + 1
+                    continue
+                }
                 ir.Const(..)
                     | ir.Literal(..)
                     | ir.Binary(op: _, ty: _, result: _, left: _, right: _, fail: None | Some(..))
@@ -4345,23 +4349,34 @@ fn pr_local_slots(mut w: ir.Body) -> bool {
                     | ir.Drop(..)
                     | ir.Tick(..)
                     | ir.Call(..) => {
-                    start = k + 1
+                    val_start = k + 1
+                    dse_start = k + 1
                     continue
                 }
             }
             let row = w.addresses[int.widen(a.id)]
             let ir.SlotBase(slot) = row.base else {
-                start = k + 1
+                if let ir.Read(..) = view w.insts[k] {
+                    dse_start = k + 1
+                } else {
+                    val_start = k + 1
+                    dse_start = k + 1
+                }
                 continue
             }
             if row.steps.len != 0 {
-                start = k + 1
+                if let ir.Read(..) = view w.insts[k] {
+                    dse_start = k + 1
+                } else {
+                    val_start = k + 1
+                    dse_start = k + 1
+                }
                 continue
             }
             let s: u64 = int.widen(slot.id)
             let prev = last[s]
-            if prev != PR_NONE && prev >= start {
-                if let ir.Read(result: r, ..) = w.insts[k] {
+            if let ir.Read(result: r, ..) = w.insts[k] {
+                if prev != PR_NONE && prev >= val_start {
                     let v = if let ir.Store(value: x, ..)
                         | ir.Read(result: x, ..) = view w.insts[prev] {
                         x
@@ -4373,6 +4388,7 @@ fn pr_local_slots(mut w: ir.Body) -> bool {
                     changed = true
                     continue
                 }
+            } else if prev != PR_NONE && prev >= dse_start {
                 // Any intervening reads now use the earlier store's operand.
                 if let ir.Store(..) = w.insts[prev] {
                     gone[prev] = true

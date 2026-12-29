@@ -2496,7 +2496,7 @@ fn call_modifies_field(b: ir.Body, s: Sums, c_id: u64, word: HeldWord) -> bool {
     if s.pause[c_id] {
         return !(unshared(s, word) || param_of(s, word) != None || local_of(s, word) != None)
     }
-    if non_escaping_local(s, word) {
+    if non_escaping_local(s, word) || fixed_header(s, word) {
         return false
     }
     let row = b.calls[c_id]
@@ -2507,8 +2507,13 @@ fn call_modifies_field(b: ir.Body, s: Sums, c_id: u64, word: HeldWord) -> bool {
         return false
     }
     let reserve = list_reserve_target(b, s, row)
-    if reserve != PR_NONE && (outgrown(s, word, reserve) || outgrown_param(s, word, reserve)) {
-        return false
+    if reserve != PR_NONE {
+        if let ir.Runtime(r) = row.callee && makes_list(b, r) && word.root != reserve {
+            return false
+        }
+        if outgrown(s, word, reserve) || outgrown_param(s, word, reserve) {
+            return false
+        }
     }
     true
 }
@@ -2575,11 +2580,17 @@ fn lookup_field_index(mut index: Map[u64, u64], next_idx: u64, at: HeldWord) -> 
     PR_NONE
 }
 
+fn field_is_carried(x: RetainField) -> bool {
+    x.mutable || x.call_barriers > 0
+}
+
 fn field_score(x: RetainField) -> u64 {
     if x.mutable && x.reads > 0 {
         2000000 + x.reads + x.stores
     } else if x.mutable {
         1000000 + x.stores
+    } else if x.call_barriers == 0 {
+        500000 + x.reads
     } else {
         x.reads
     }
@@ -2892,8 +2903,7 @@ fn collect_retain_fields(
                         let mods = call_modifies_field(b, s, cid, word)
                         if !cand.mutable {
                             if mods {
-                                ok = false
-                                break
+                                cand.call_barriers += 1
                             }
                         } else if call_flushes_field(b, s, cid, has_fail, word) {
                             cand.call_barriers += 1
@@ -2913,9 +2923,18 @@ fn collect_retain_fields(
         if !ok {
             continue
         }
-        if cand.mutable && cand.call_barriers > 0 {
-            if !cand.has_call_free_op && cand.reads + cand.stores <= 2 * cand.call_barriers {
-                continue
+        if cand.call_barriers > 0 {
+            if cand.mutable {
+                if !cand.has_call_free_op && cand.reads + cand.stores <= 2 * cand.call_barriers {
+                    continue
+                }
+            } else {
+                if cand.root < SLOT_ROOTS && local_of(s, word) == None && !own_word(s, word) {
+                    continue
+                }
+                if !cand.has_call_free_op && cand.reads <= cand.call_barriers {
+                    continue
+                }
             }
         }
         ir.push(mut valid, cand)
@@ -2942,7 +2961,7 @@ fn collect_retain_fields(
             if picked[i] {
                 continue
             }
-            if valid[i].mutable && mut_used >= mut_cap {
+            if field_is_carried(valid[i]) && mut_used >= mut_cap {
                 continue
             }
             let sc = field_score(valid[i])
@@ -2955,7 +2974,7 @@ fn collect_retain_fields(
             break
         }
         picked[best] = true
-        if valid[best].mutable {
+        if field_is_carried(valid[best]) {
             mut_used += 1
         }
         ir.push(mut out, valid[best])
@@ -3379,9 +3398,15 @@ fn retain_fields_apply(
     let zero_orig = ir.origin(0, false, 0)
     let mut ro_fields: List[RetainField] = ir.empty_list()
     let mut mut_fields: List[RetainField] = ir.empty_list()
+    let mut dirty_mask: List[bool] = ir.empty_list()
+    let mut has_dirty = false
     for fld in fields {
-        if fld.mutable {
+        if field_is_carried(fld) {
             ir.push(mut mut_fields, fld)
+            ir.push(mut dirty_mask, fld.mutable)
+            if fld.mutable {
+                has_dirty = true
+            }
         } else {
             ir.push(mut ro_fields, fld)
         }
@@ -3485,7 +3510,68 @@ fn retain_fields_apply(
         let new_entry_args = retain_append_pool(mut w, old_entry_args, mut_init)
         w.edges[entry_edge].args = new_entry_args
     }
-    let no_mask: List[bool] = ir.empty_list()
+    let mut succ_read_mask: List[u64] = ir.empty_list()
+    if m > 0 && m <= 64 {
+        let mut blk_read_mask: List[u64] = ir.empty_list()
+        ir.fill(mut blk_read_mask, n, 0u64)
+        ir.fill(mut succ_read_mask, n, 0u64)
+        for t in q.blocks {
+            let mut mask = 0u64
+            for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+                if let ir.Read(result: r, address: a) = b.insts[i] {
+                    if let Some(at) = touched(b, s, a, r) {
+                        let midx = find_field_idx(mut_fields, at)
+                        if midx != PR_NONE {
+                            mask = mask | (1u64 << midx)
+                        }
+                    }
+                }
+            }
+            blk_read_mask[t] = mask
+        }
+        let mut changed = true
+        while changed {
+            changed = false
+            for t in q.blocks {
+                let mut m_next = succ_read_mask[t]
+                match b.blocks[t].term {
+                    ir.Jump(e) => {
+                        let dst: u64 = int.widen(b.edges[int.widen(e.id)].target.id)
+                        if q.inside[dst] {
+                            m_next = m_next | blk_read_mask[dst] | succ_read_mask[dst]
+                        }
+                    }
+                    ir.Branch(yes: y, no: n_e, ..) => {
+                        let dy: u64 = int.widen(b.edges[int.widen(y.id)].target.id)
+                        if q.inside[dy] {
+                            m_next = m_next | blk_read_mask[dy] | succ_read_mask[dy]
+                        }
+                        let dn: u64 = int.widen(b.edges[int.widen(n_e.id)].target.id)
+                        if q.inside[dn] {
+                            m_next = m_next | blk_read_mask[dn] | succ_read_mask[dn]
+                        }
+                    }
+                    ir.Switch(arms: arms, otherwise: other, ..) => {
+                        for ai in int.widen(arms.start) .. ir.end(arms) {
+                            let da: u64 = int.widen(b.edges[int.widen(b.arms[ai].edge.id)].target.id)
+                            if q.inside[da] {
+                                m_next = m_next | blk_read_mask[da] | succ_read_mask[da]
+                            }
+                        }
+                        let d_o: u64 = int.widen(b.edges[int.widen(other.id)].target.id)
+                        if q.inside[d_o] {
+                            m_next = m_next | blk_read_mask[d_o] | succ_read_mask[d_o]
+                        }
+                    }
+                    ir.Raise(..) | ir.Return(..) | ir.Propagate | ir.Unreachable => {}
+                }
+                if m_next != succ_read_mask[t] {
+                    succ_read_mask[t] = m_next
+                    changed = true
+                }
+            }
+        }
+    }
     for t in q.blocks {
         let mut cur: List[u64] = if m == 0 {
             ir.empty_list()
@@ -3521,7 +3607,7 @@ fn retain_fields_apply(
                 ir.Store(address: a, value: v) => {
                     if let Some(at) = touched(b, s, a, v) {
                         let midx = find_field_idx(mut_fields, at)
-                        if midx != PR_NONE {
+                        if midx != PR_NONE && mut_fields[midx].mutable {
                             cur[midx] = pr_resolve(to, ir.value_name(v))
                             continue
                         }
@@ -3531,7 +3617,7 @@ fn retain_fields_apply(
                 }
                 ir.Tick(..) => {
                     let mut emitted = inst
-                    if m > 0 {
+                    if has_dirty {
                         if let Some(fb) = ir.fail_of(w, inst) {
                             let flush = retain_fields_flush_block(
                                 mut w,
@@ -3539,7 +3625,7 @@ fn retain_fields_apply(
                                 mut blk_origins,
                                 mut_fields,
                                 cur,
-                                no_mask,
+                                dirty_mask,
                                 int.widen(fb.id),
                                 ir.Range(start: 0, len: 0),
                                 orig,
@@ -3547,14 +3633,16 @@ fn retain_fields_apply(
                             emitted = retain_rewrite_fail(mut w, inst, flush)
                         } else {
                             for k in 0u64 .. m {
-                                fresh_field_store(
-                                    mut w,
-                                    mut_fields[k],
-                                    cur[k],
-                                    mut next_is,
-                                    mut next_os,
-                                    orig,
-                                )
+                                if mut_fields[k].mutable {
+                                    fresh_field_store(
+                                        mut w,
+                                        mut_fields[k],
+                                        cur[k],
+                                        mut next_is,
+                                        mut next_os,
+                                        orig,
+                                    )
+                                }
                             }
                         }
                     }
@@ -3566,19 +3654,21 @@ fn retain_fields_apply(
                     let has_fail = ir.fail_of(w, inst) != None
                     if s.quiet[cid] || s.readonly[cid] {
                         let mut emitted = inst
-                        if let Some(fb) = ir.fail_of(w, inst) {
-                            let flush = retain_fields_flush_block(
-                                mut w,
-                                mut blk_insts,
-                                mut blk_origins,
-                                mut_fields,
-                                cur,
-                                no_mask,
-                                int.widen(fb.id),
-                                ir.Range(start: 0, len: 0),
-                                orig,
-                            )
-                            emitted = retain_rewrite_fail(mut w, inst, flush)
+                        if has_dirty {
+                            if let Some(fb) = ir.fail_of(w, inst) {
+                                let flush = retain_fields_flush_block(
+                                    mut w,
+                                    mut blk_insts,
+                                    mut blk_origins,
+                                    mut_fields,
+                                    cur,
+                                    dirty_mask,
+                                    int.widen(fb.id),
+                                    ir.Range(start: 0, len: 0),
+                                    orig,
+                                )
+                                emitted = retain_rewrite_fail(mut w, inst, flush)
+                            }
                         }
                         ir.push(mut next_is, emitted)
                         ir.push(mut next_os, orig)
@@ -3587,6 +3677,9 @@ fn retain_fields_apply(
                         ir.fill(mut flushed, m, false)
                         let mut any_unflushed = false
                         for k in 0u64 .. m {
+                            if !mut_fields[k].mutable {
+                                continue
+                            }
                             let word = field_as_word(mut_fields[k])
                             if call_flushes_field(b, s, cid, has_fail, word) {
                                 fresh_field_store(
@@ -3606,7 +3699,7 @@ fn retain_fields_apply(
                         if let Some(fb) = ir.fail_of(w, inst) && any_unflushed {
                             let mut fail_mask: List[bool] = ir.empty_list()
                             for k in 0u64 .. m {
-                                ir.push(mut fail_mask, !flushed[k])
+                                ir.push(mut fail_mask, mut_fields[k].mutable && !flushed[k])
                             }
                             let flush = retain_fields_flush_block(
                                 mut w,
@@ -3626,15 +3719,31 @@ fn retain_fields_apply(
                         for k in 0u64 .. m {
                             let word = field_as_word(mut_fields[k])
                             if call_modifies_field(b, s, cid, word) {
-                                cur[
-                                    k
-                                ] = fresh_field_read(
-                                    mut w,
-                                    mut_fields[k],
-                                    mut next_is,
-                                    mut next_os,
-                                    orig,
-                                )
+                                let mut need_reload = mut_fields[k].mutable
+                                    || list.is_empty(succ_read_mask)
+                                    || ((succ_read_mask[t] >> k) & 1u64) != 0
+                                if !need_reload {
+                                    for j in (i + 1) .. end {
+                                        if let ir.Read(result: rr, address: ra) = b.insts[j] {
+                                            if let Some(at) = touched(b, s, ra, rr)
+                                                && find_field_idx(mut_fields, at) == k {
+                                                need_reload = true
+                                                break
+                                            }
+                                        }
+                                    }
+                                }
+                                if need_reload {
+                                    cur[
+                                        k
+                                    ] = fresh_field_read(
+                                        mut w,
+                                        mut_fields[k],
+                                        mut next_is,
+                                        mut next_os,
+                                        orig,
+                                    )
+                                }
                             }
                         }
                         pr_grow(mut to, int.widen(w.values))
@@ -3649,14 +3758,14 @@ fn retain_fields_apply(
                     | ir.Drop(..)
                     | ir.Call(..) => {
                     let mut emitted = inst
-                    if let Some(fb) = ir.fail_of(w, inst) && m > 0 {
+                    if let Some(fb) = ir.fail_of(w, inst) && has_dirty {
                         let flush = retain_fields_flush_block(
                             mut w,
                             mut blk_insts,
                             mut blk_origins,
                             mut_fields,
                             cur,
-                            no_mask,
+                            dirty_mask,
                             int.widen(fb.id),
                             ir.Range(start: 0, len: 0),
                             orig,
@@ -3668,17 +3777,19 @@ fn retain_fields_apply(
                 }
             }
         }
-        if m > 0 {
+        if has_dirty {
             if let ir.Return(..) | ir.Raise(..) | ir.Propagate = w.blocks[t].term {
                 for k in 0u64 .. m {
-                    fresh_field_store(
-                        mut w,
-                        mut_fields[k],
-                        cur[k],
-                        mut next_is,
-                        mut next_os,
-                        zero_orig,
-                    )
+                    if mut_fields[k].mutable {
+                        fresh_field_store(
+                            mut w,
+                            mut_fields[k],
+                            cur[k],
+                            mut next_is,
+                            mut next_os,
+                            zero_orig,
+                        )
+                    }
                 }
             }
         }
@@ -3699,6 +3810,14 @@ fn retain_fields_apply(
             mut blk_insts,
             mut blk_origins,
         )
+        let mut dirty_fields: List[RetainField] = ir.empty_list()
+        if has_dirty {
+            for k in 0u64 .. m {
+                if mut_fields[k].mutable {
+                    ir.push(mut dirty_fields, mut_fields[k])
+                }
+            }
+        }
         let mut term_edges: List[u64] = ir.empty_list()
         for t in q.blocks {
             ir.clear(mut term_edges)
@@ -3724,7 +3843,13 @@ fn retain_fields_apply(
                         let new_args = retain_append_pool(mut w, old_args, out_vals[t])
                         w.edges[e].args = new_args
                     }
-                } else {
+                } else if has_dirty {
+                    let mut dirty_vals: List[u64] = ir.empty_list()
+                    for k in 0u64 .. m {
+                        if mut_fields[k].mutable {
+                            ir.push(mut dirty_vals, out_vals[t][k])
+                        }
+                    }
                     let exit_args = w.edges[e].args
                     let (
                         flush,
@@ -3734,8 +3859,8 @@ fn retain_fields_apply(
                         mut to,
                         mut blk_insts,
                         mut blk_origins,
-                        mut_fields,
-                        out_vals[t],
+                        dirty_fields,
+                        dirty_vals,
                         dst,
                         exit_args,
                         zero_orig,

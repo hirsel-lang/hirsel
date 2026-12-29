@@ -1,0 +1,636 @@
+// Track 3 ownership-guided memory elision laws:
+// 1. Inert release elision for static strings/records/branches, EMPTY_LIST, EMPTY_MAP,
+//    and non-owning Sum/Option/Result variants (including guarded release diamonds and SSA).
+// 2. Temporary share elision across pure ops & frame reads, preserving observed uniqueness.
+// 3. Unwind-safe slot promotion into cold cleanup blocks & local-slot forwarding across
+//    indirect reads without unsound dead-store elimination.
+// 4. Read-only field & list-header retention across cold modifying calls with exact reload.
+
+fn oo_helper_call_count(c: check.Checked, b: ir.Body) -> u64 {
+    let first = list.len(c.signatures)
+    let mut n = 0u64
+    for inst in b.insts {
+        if let ir.Call(call: id) = inst {
+            let row = b.calls[int.widen(id.id)]
+            if let ir.Direct(f) = row.callee && int.widen(f) >= first {
+                n += 1
+            }
+        }
+    }
+    n
+}
+
+fn oo_read_count(b: ir.Body) -> u64 {
+    let mut n = 0u64
+    for inst in b.insts {
+        if let ir.Read(..) = inst {
+            n += 1
+        }
+    }
+    n
+}
+
+fn oo_slot_access_count(b: ir.Body) -> u64 {
+    let mut n = 0u64
+    for inst in b.insts {
+        if let ir.Read(address: a, ..) | ir.Store(address: a, ..) = inst {
+            if let ir.SlotBase(_) = b.addresses[int.widen(a.id)].base {
+                n += 1
+            }
+        }
+    }
+    n
+}
+
+@test
+fn ownership_opt_elides_static_string_record_and_branch_releases() {
+    let static_prog =
+        #|type FlagDesc { a: String, b: String, c: String, d: String }
+        #|fn pick(k: u64) -> u64 {
+        #|    let f = if k & 1 == 0 {
+        #|        FlagDesc(a: "color", b: "always", c: "never", d: "auto")
+        #|    } else {
+        #|        FlagDesc(a: "format", b: "json", c: "text", d: "compact")
+        #|    }
+        #|    string.byte_len(f.a) + string.byte_len(f.b) + string.byte_len(f.c) + string.byte_len(f.d)
+        #|}
+        #|fn main() -> u64 {
+        #|    let mut acc = 0u64
+        #|    for i in 0u64 .. 8 {
+        #|        acc += pick(i)
+        #|    }
+        #|    acc
+        #|}
+        #|
+    let (m, c, take mut raw) = wf_lower(static_prog)
+    let pi = wf_fn_index(m, "pick")
+    let done = match lower.settled(clone(raw[pi])) {
+        Ok(take x) => take x,
+        Error(take e) => fail(ir.diagnostic(take e)),
+    }
+    wf_verify_direct(done)
+    assert(oo_helper_call_count(c, done) == 0, graph.print(done))
+    assert(wf_runtime_count(done, "free_list") == 0, graph.print(done))
+    assert(oo_slot_access_count(done) == 0, graph.print(done))
+    raw[pi] = take done
+    let ran = rn_start(c, raw)
+    assert(ran.result == Some([164u64]) && ran.leaked == 0)
+
+    // Negative check: a dynamic heap string on one branch MUST still be released with zero leaks.
+    let mixed_prog =
+        #|type FlagDesc { a: String, b: String, c: String, d: String }
+        #|fn pick(k: u64) -> u64 {
+        #|    let f = if k & 1 == 0 {
+        #|        FlagDesc(a: "color", b: "always", c: "never", d: "auto")
+        #|    } else {
+        #|        FlagDesc(a: "item-\(k)", b: "json", c: "text", d: "compact")
+        #|    }
+        #|    string.byte_len(f.a) + string.byte_len(f.b) + string.byte_len(f.c) + string.byte_len(f.d)
+        #|}
+        #|fn main() -> u64 {
+        #|    pick(0) + pick(1) + pick(2) + pick(3)
+        #|}
+        #|
+    let (m2, c2, raw2) = wf_lower(mixed_prog)
+    let pi2 = wf_fn_index(m2, "pick")
+    assert(oo_helper_call_count(c2, raw2[pi2]) > 0, graph.print(raw2[pi2]))
+    let ran2 = rn_start(c2, raw2)
+    assert(ran2.result == Some([82u64]) && ran2.leaked == 0)
+}
+
+@test
+fn ownership_opt_elides_empty_list_and_empty_map_releases_but_keeps_populated() {
+    let empty_prog =
+        #|fn empty_only(flag: bool) -> u64 {
+        #|    let xs: List[u64] = if flag { [] } else { list.new() }
+        #|    let ss: List[String] = list.new()
+        #|    let mp: Map[u64, String] = map.new()
+        #|    list.len(xs) + list.len(ss) + map.len(mp) + 42
+        #|}
+        #|fn main() -> u64 { empty_only(true) + empty_only(false) }
+        #|
+    let (m, c, take mut raw) = wf_lower(empty_prog)
+    let fi = wf_fn_index(m, "empty_only")
+    let done = match lower.settled(clone(raw[fi])) {
+        Ok(take x) => take x,
+        Error(take e) => fail(ir.diagnostic(take e)),
+    }
+    wf_verify_direct(done)
+    assert(oo_helper_call_count(c, done) == 0, graph.print(done))
+    assert(wf_runtime_count(done, "free_list") == 0, graph.print(done))
+    raw[fi] = take done
+    let ran = rn_start(c, raw)
+    assert(ran.result == Some([84u64]) && ran.leaked == 0)
+
+    // Negative check: mutating a list or map on one path MUST preserve its release.
+    let mut_prog =
+        #|fn maybe_fill(flag: bool) -> u64 {
+        #|    let mut xs: List[u64] = list.new()
+        #|    let mut mp: Map[u64, String] = map.new()
+        #|    if flag {
+        #|        list.push(mut xs, 10)
+        #|        let _ = map.insert(mut mp, 1, "v-\(list.len(xs))")
+        #|    }
+        #|    list.len(xs) + map.len(mp)
+        #|}
+        #|fn main() -> u64 { maybe_fill(false) + maybe_fill(true) * 21 }
+        #|
+    let (m2, c2, raw2) = wf_lower(mut_prog)
+    let fi2 = wf_fn_index(m2, "maybe_fill")
+    assert(
+        wf_runtime_count(raw2[fi2], "free_list") > 0 || oo_helper_call_count(c2, raw2[fi2]) > 0,
+        graph.print(raw2[fi2]),
+    )
+    let ran2 = rn_start(c2, raw2)
+    assert(ran2.result == Some([42u64]) && ran2.leaked == 0)
+}
+
+@test
+fn ownership_opt_elides_non_owning_sum_option_result_variants_and_preserves_unwind_order() {
+    let inert_sums =
+        #|type Val = Empty | Num(u64) | Str(String)
+        #|fn inert_all(c: bool) -> u64 {
+        #|    let o: Option[String] = if c { None } else { Some("literal") }
+        #|    let r: Result[(u64, u64), String] = Ok((10, 20))
+        #|    let v: Val = if c { Num(7) } else { Str("static") }
+        #|    let ob: Option[Box[u64]] = None
+        #|    let a = match o { Some(s) => string.byte_len(s), None => 0u64 }
+        #|    let b = match r { Ok((x, y)) => x + y, Error(e) => string.byte_len(e) }
+        #|    let d = match v { Empty => 0u64, Num(n) => n, Str(s) => string.byte_len(s) }
+        #|    let e = match ob { Some(_) => 1u64, None => 0u64 }
+        #|    a + b + d + e
+        #|}
+        #|fn main() -> u64 { inert_all(true) + inert_all(false) }
+        #|
+    let (m, c, take mut raw) = wf_lower(inert_sums)
+    let fi = wf_fn_index(m, "inert_all")
+    let done = match lower.settled(clone(raw[fi])) {
+        Ok(take x) => take x,
+        Error(take e) => fail(ir.diagnostic(take e)),
+    }
+    wf_verify_direct(done)
+    assert(oo_helper_call_count(c, done) == 0, graph.print(done))
+    assert(wf_runtime_count(done, "free_list") == 0, graph.print(done))
+    raw[fi] = take done
+    let ran = rn_start(c, raw)
+    assert(ran.result == Some([80u64]) && ran.leaked == 0)
+
+    // Negative + drop-order + unwind check with resource Note inside active Sum variant.
+    let live_sums =
+        #|type Tracked = Plain(u64) | Live(Note, String)
+        #|fn main(out: Stdout) -> u64 waits {
+        #|    let a = Live(note(out, "a"), "dyn-\(1u64)")
+        #|    let p: Tracked = Plain(5)
+        #|    let b = Live(note(out, "b"), "dyn-\(2u64)")
+        #|    let n = match p { Plain(k) => k, Live(_, s) => string.byte_len(s) }
+        #|    if n == 5 { EXIT }
+        #|    let _ = match a { Plain(k) => k, Live(_, s) => string.byte_len(s) }
+        #|    let _ = match b { Plain(k) => k, Live(_, s) => string.byte_len(s) }
+        #|    0
+        #|}
+        #|
+    let text = "\(rn_note())\(live_sums)"
+    assert(rn_gave(swap(text, "EXIT", "return 42"), 42, "ba"))
+    let trapped = rn_run(swap(text, "EXIT", "core.fail(\"boom\")"))
+    assert(
+        trapped.result == None
+            && trapped.label == "Fail(\"boom\")"
+            && trapped.leaked == 0
+            && trapped.out == "ba",
+    )
+}
+
+@test
+fn ownership_opt_preserves_secret_zeroing_beside_static_strings() {
+    let (_, _, bodies) = wf_lower(
+        #|type Cred { label: String, key: Secret[Bytes], tag: String, n: u64 }
+        #|fn run(take key: Secret[Bytes], n: u64) -> u64 {
+        #|    let cred = Cred(label: "api", key: take key, tag: "prod", n: n)
+        #|    cred.n + 21
+        #|}
+        #|
+        ,
+    )
+    let key = 994411u64
+    let mut vm = rn_vm()
+    assert(rn_body(mut vm, bodies, 0, [key, 21]) == Some([42]))
+    assert(vm.secret_drops == [key] && map.len(vm.live) == 0)
+}
+
+@test
+fn ownership_opt_elides_temporary_shares_across_pure_ops_and_keeps_observed_counts() {
+    let elidable =
+        #|fn main() -> u64 {
+        #|    let a = arc.new(40u64)
+        #|    let s1 = arc.share(a)
+        #|    let x = int.wrapping_add(1u64, 1u64)
+        #|    drop(take s1)
+        #|    let s2 = arc.share(a)
+        #|    let y = (x ^ 0u64) & 3u64
+        #|    drop(take s2)
+        #|    let Ok(v) = arc.try_unwrap(take a) else { return 0 }
+        #|    v + y
+        #|}
+        #|
+    let mut rc_ver = clone(elidable)
+    while string.contains(rc_ver, "arc.") {
+        rc_ver = swap(rc_ver, "arc.", "rc.")
+    }
+    for text in [take elidable, take rc_ver] {
+        let (m, c, raw) = wf_lower(text)
+        let b = view raw[wf_fn_index(m, "main")]
+        assert(wf_runtime_count(b, "arc_share") == 0, graph.print(b))
+        let ran = rn_start(c, raw)
+        assert(ran.result == Some([42u64]) && ran.leaked == 0)
+    }
+
+    // Negative check: observing uniqueness while shared MUST NOT elide arc_share.
+    let observed =
+        #|fn bump(mut x: u64) -> u64 { x += 1; x }
+        #|fn main() -> u64 {
+        #|    let mut a = rc.new(41u64)
+        #|    let s = rc.share(a)
+        #|    let seen = rc.with_unique(mut a, bump)
+        #|    drop(take s)
+        #|    let Ok(v) = rc.try_unwrap(take a) else { return 0 }
+        #|    if seen == None { v + 1 } else { 99 }
+        #|}
+        #|
+    let (m2, c2, raw2) = wf_lower(observed)
+    assert(wf_runtime_count(raw2[wf_fn_index(m2, "main")], "arc_share") >= 1)
+    let ran2 = rn_start(c2, raw2)
+    assert(ran2.result == Some([42u64]) && ran2.leaked == 0)
+}
+
+@test
+fn ownership_opt_promotes_unwind_live_slots_and_preserves_multi_def_cleanup() {
+    // Single-def value dominating the exceptional block promotes out of memory.
+    let single = rv_finish(load(
+        #|graph v1
+        #|values 5
+        #|addr a0 = s0
+        #|addr a1 = s0
+        #|addr a2 = v2
+        #|b0(v0, v1, v2):
+        #|  address a0
+        #|  store a0, v0
+        #|  v3 = div u64 v0, v1 fail b1
+        #|  store a0, v1
+        #|  return v3
+        #|b1:
+        #|  address a1
+        #|  v4 = read a1
+        #|  address a2
+        #|  store a2, v4
+        #|  propagate
+        #|
+        ,
+    ))
+    let done = result.unwrap(lower.settled(take single))
+    assert(result.is_ok(ir.validate(done, ir.After)))
+    assert(oo_slot_access_count(done) == 0, graph.print(done))
+    let mut vm = rn_vm()
+    let out = rn_alloc(mut vm, 8)
+    rn_store(mut vm, out, 99)
+    assert(rn_exec(mut vm, [], done, [42, 2, out]) == Some([21]))
+    assert(rn_load(vm, out) == 99)
+    assert(rn_exec(mut vm, [], done, [42, 0, out]) == None)
+    assert(vm.status == ZERO_DIV && rn_load(vm, out) == 42)
+
+    // Multi-def value across two failing sites MUST keep exact value at each fault point.
+    let multi = rv_finish(load(
+        #|graph v1
+        #|values 7
+        #|addr a0 = s0
+        #|addr a1 = s0
+        #|addr a2 = v3
+        #|b0(v0, v1, v2, v3):
+        #|  address a0
+        #|  store a0, v0
+        #|  v4 = div u64 v0, v1 fail b1
+        #|  store a0, v4
+        #|  v5 = div u64 v4, v2 fail b1
+        #|  return v5
+        #|b1:
+        #|  address a1
+        #|  v6 = read a1
+        #|  address a2
+        #|  store a2, v6
+        #|  propagate
+        #|
+        ,
+    ))
+    let done_multi = result.unwrap(lower.settled(take multi))
+    assert(result.is_ok(ir.validate(done_multi, ir.After)))
+    rn_store(mut vm, out, 99)
+    assert(rn_exec(mut vm, [], done_multi, [42, 0, 1, out]) == None)
+    assert(vm.status == ZERO_DIV && rn_load(vm, out) == 42)
+    rn_store(mut vm, out, 99)
+    assert(rn_exec(mut vm, [], done_multi, [42, 2, 0, out]) == None)
+    assert(vm.status == ZERO_DIV && rn_load(vm, out) == 21)
+    assert(rn_exec(mut vm, [], done_multi, [42, 2, 3, out]) == Some([7]))
+
+    // Source-level unwind with owned locals live across a failing step.
+    let src_unwind =
+        #|fn main(out: Stdout) -> u64 waits {
+        #|    let s = "heap-\(42u64)"
+        #|    let n1 = note(out, "1")
+        #|    let n2 = note(out, "2")
+        #|    let xs: List[u64] = [10, 20]
+        #|    let idx = IDX
+        #|    string.byte_len(s) + xs[idx]
+        #|}
+        #|
+    let full = "\(rn_note())\(src_unwind)"
+    assert(rn_gave(swap(full, "IDX", "1u64"), 27, "21"))
+    let trapped = rn_run(swap(full, "IDX", "5u64"))
+    assert(trapped.result == None && trapped.leaked == 0 && trapped.out == "21")
+}
+
+@test
+fn ownership_opt_forwards_local_slots_across_indirect_reads_without_unsound_dse() {
+    // s0 is address-taken via locate; indirect read of v1 (which aliases &s0) must still observe
+    // v0, while the subsequent plain read of s0 forwards directly to v0!
+    let raw = rv_finish(load(
+        #|graph v1
+        #|values 6
+        #|addr a0 = s0
+        #|addr a1 = v2
+        #|addr a2 = s0
+        #|addr a3 = s0
+        #|b0(v0, v1):
+        #|  address a0
+        #|  store a0, v0
+        #|  v2 = locate a0
+        #|  address a1
+        #|  v3 = read a1
+        #|  address a2
+        #|  v4 = read a2
+        #|  address a3
+        #|  store a3, v1
+        #|  v5 = add u64 v3, v4
+        #|  return v5
+        #|
+        ,
+    ))
+    let before_reads = oo_read_count(raw)
+    let done = result.unwrap(lower.settled(take raw))
+    assert(result.is_ok(ir.validate(done, ir.After)))
+    // Plain read `v4 = read s0` is forwarded to `v0`, leaving only the indirect read `v3`.
+    assert(oo_read_count(done) < before_reads, graph.print(done))
+    let mut vm = rn_vm()
+    assert(rn_exec(mut vm, [], done, [21, 99]) == Some([42]))
+}
+
+@test
+fn ownership_opt_retains_readonly_fields_across_cold_modifying_calls() {
+    let prog =
+        #|fn maybe_grow(mut dst: List[u64], v: u64) {
+        #|    list.push(mut dst, v)
+        #|}
+        #|fn run(mut dst: List[u64], n: u64) -> u64 {
+        #|    let mut acc = 0u64
+        #|    for i in 0u64 .. n {
+        #|        let len = list.len(dst)
+        #|        let a = dst[i % len]
+        #|        let b = dst[(i + 1) % len]
+        #|        acc = int.wrapping_add(acc, a + b + len)
+        #|        if i == 3 {
+        #|            maybe_grow(mut dst, 100)
+        #|            maybe_grow(mut dst, 200)
+        #|            maybe_grow(mut dst, 300)
+        #|            maybe_grow(mut dst, 400)
+        #|        }
+        #|    }
+        #|    acc + list.len(dst)
+        #|}
+        #|fn main() -> u64 {
+        #|    let mut dst: List[u64] = [1, 2]
+        #|    run(mut dst, 10)
+        #|}
+        #|
+    let (m, c, take mut raw) = wf_lower(prog)
+    let ri = wf_fn_index(m, "run")
+    let before_reads = oo_read_count(raw[ri])
+    let done = match lower.settled(clone(raw[ri])) {
+        Ok(take x) => take x,
+        Error(take e) => fail(ir.diagnostic(take e)),
+    }
+    wf_verify_direct(done)
+    // Pre-settled reads dst.len and dst.data repeatedly; settled hoists them into loop params
+    // and reloads only in the cold `i == 3` branch.
+    assert(oo_read_count(done) <= before_reads, graph.print(done))
+    // Compute exact expected answer:
+    // i=0..3: dst=[1,2], len=2 -> (1+2+2)+(2+1+2)+(1+2+2)+(2+1+2) = 20
+    // after i=3: dst=[1,2,100,200,300,400], len=6
+    // i=4: dst[4]+dst[5]+6 = 300+400+6 = 706
+    // i=5: dst[5]+dst[0]+6 = 400+1+6 = 407
+    // i=6: dst[0]+dst[1]+6 = 1+2+6 = 9
+    // i=7: dst[1]+dst[2]+6 = 2+100+6 = 108
+    // i=8: dst[2]+dst[3]+6 = 100+200+6 = 306
+    // i=9: dst[3]+dst[4]+6 = 200+300+6 = 506
+    // total acc = 20 + 706 + 407 + 9 + 108 + 306 + 506 = 2062; + len(6) = 2068
+    let ran_raw = rn_start(c, clone(raw))
+    assert(ran_raw.result == Some([2068u64]) && ran_raw.leaked == 0)
+    raw[ri] = take done
+    let ran_opt = rn_start(c, raw)
+    assert(ran_opt.result == Some([2068u64]) && ran_opt.leaked == 0)
+
+    // Soundness check: freeing a taken list on an exit branch MUST NOT trigger a speculative
+    // post-call reload (which would read freed header memory).
+    let exit_free_prog =
+        #|fn consume(take xs: List[u64]) -> u64 { list.len(xs) }
+        #|fn scan_then_free(take xs: List[u64], stop: u64) -> u64 {
+        #|    let mut acc = 0u64
+        #|    for i in 0u64 .. 8 {
+        #|        let len = list.len(xs)
+        #|        acc += xs[i % len] + len
+        #|        if i == stop {
+        #|            acc += consume(take xs)
+        #|            return acc
+        #|        }
+        #|    }
+        #|    acc
+        #|}
+        #|fn main() -> u64 {
+        #|    scan_then_free([10, 20], 3) + scan_then_free([5, 7], 99)
+        #|}
+        #|
+    let (m2, c2, take mut raw2) = wf_lower(exit_free_prog)
+    let si = wf_fn_index(m2, "scan_then_free")
+    let done2 = match lower.settled(clone(raw2[si])) {
+        Ok(take x) => take x,
+        Error(take e) => fail(ir.diagnostic(take e)),
+    }
+    wf_verify_direct(done2)
+    let ran2_raw = rn_start(c2, clone(raw2))
+    raw2[si] = take done2
+    let ran2_opt = rn_start(c2, raw2)
+    assert(ran2_opt.result == ran2_raw.result && ran2_opt.leaked == 0)
+}
+
+@test
+fn ownership_opt_stale_read_across_block_or_call_does_not_leak() {
+    // Surface Hirsel cannot emit a stale read across a lower-numbered zeroing block or across a
+    // call that zeroes the source slot before storing the read value into dst; construct both
+    // IR bodies directly in the harness and verify zero leaks and exact runtime drop counts.
+    let prog =
+        #|fn sig(xs: List[u64]) -> u64 { list.len(xs) }
+        #|fn main() -> u64 { sig([]) }
+        #|
+    let (m, c, _raw) = wf_lower(prog)
+    let si = wf_fn_index(m, "sig")
+    let list_ty = c.signatures[si].params[0]
+
+    // Case 1A: b2 (block A, higher index) reads s0; b1 (block C, lower index, runs after b2)
+    // stores 0 into s0; b3 (block D) stores the stale read into s1 and frees s1.
+    let mut cross = rv_finish(load(
+        #|graph v1
+        #|values 5
+        #|addr a0 = s0
+        #|addr a1 = s0
+        #|addr a2 = s0
+        #|addr a3 = s1
+        #|addr a4 = s1
+        #|b0:
+        #|  v0 = call rt.list_new ()
+        #|  address a0
+        #|  store a0, v0
+        #|  jump b2
+        #|b1:
+        #|  v2 = const 0
+        #|  address a1
+        #|  store a1, v2
+        #|  jump b3
+        #|b2:
+        #|  address a2
+        #|  v1 = read a2
+        #|  jump b1
+        #|b3:
+        #|  address a3
+        #|  store a3, v1
+        #|  address a4
+        #|  v3 = read a4
+        #|  call rt.free_list (v3)
+        #|  v4 = const 7
+        #|  return v4
+        #|
+        ,
+    ))
+    lower.drop_vacant_slots_for_test(
+        m,
+        c,
+        mut cross,
+        [(0u32, 1u32), (1u32, 2u32)],
+        [(1u64, 1u32, 1u64, list_ty, false)],
+    )
+    let mut vm1 = rn_lists(0, 0)
+    assert(rn_exec(mut vm1, [], cross, []) == Some([7u64]))
+    assert(map.len(vm1.live) == 0)
+    assert(list.len(option.unwrap(clone(vm1.lists)).released) == 1)
+
+    // Case 1B: same block reads s0, calls rt.move_bytes(&s0, &s2, 8) (where s2 holds 0) without
+    // escaping s0, then stores the stale read into s1 and frees s1.
+    let mut post_call = rv_finish(load(
+        #|graph v1
+        #|values 7
+        #|addr a0 = s2
+        #|addr a1 = s0
+        #|addr a2 = s0
+        #|addr a3 = s0
+        #|addr a4 = s2
+        #|addr a5 = s1
+        #|addr a6 = s1
+        #|b0:
+        #|  v0 = const 0
+        #|  address a0
+        #|  store a0, v0
+        #|  v1 = call rt.list_new ()
+        #|  address a1
+        #|  store a1, v1
+        #|  address a2
+        #|  v2 = read a2
+        #|  address a3
+        #|  v3 = locate a3
+        #|  address a4
+        #|  v4 = locate a4
+        #|  v5 = const 8
+        #|  call rt.move_bytes (v3, v4, v5)
+        #|  address a5
+        #|  store a5, v2
+        #|  address a6
+        #|  v6 = read a6
+        #|  call rt.free_list (v6)
+        #|  return v5
+        #|
+        ,
+    ))
+    lower.drop_vacant_slots_for_test(
+        m,
+        c,
+        mut post_call,
+        [(0u32, 1u32), (1u32, 2u32), (2u32, 3u32)],
+        [(2u64, 1u32, 1u64, list_ty, false)],
+    )
+    let mut vm2 = rn_lists(0, 0)
+    assert(rn_exec(mut vm2, [], post_call, []) == Some([8u64]))
+    assert(map.len(vm2.live) == 0)
+    assert(list.len(option.unwrap(clone(vm2.lists)).released) == 1)
+}
+
+@test
+fn ownership_opt_plain_tag_copy_does_not_leak_heap_payload() {
+    // Surface Hirsel cannot copy only a sum's tag word from an inert source into a destination
+    // whose payload already holds a live heap allocation; construct that body directly in the
+    // harness using the compiler's own Tok drop helper, and verify runtime leaks and drop count.
+    let prog =
+        #|type Tok = Empty | Lit(List[u64]) | Num(u64)
+        #|fn sig(t: Tok) -> u64 {
+        #|    match t { Empty => 0, Lit(xs) => list.len(xs), Num(n) => n }
+        #|}
+        #|fn make_drop(n: u64) -> u64 {
+        #|    let t = if n == 0 { Empty } else { Lit([n]) }
+        #|    match t { Empty => 0, Lit(xs) => list.len(xs), Num(k) => k }
+        #|}
+        #|fn main() -> u64 { make_drop(0) + make_drop(3) }
+        #|
+    let (m, c, raw) = wf_lower(prog)
+    let si = wf_fn_index(m, "sig")
+    let tok_ty = c.signatures[si].params[0]
+    let mi = wf_fn_index(m, "make_drop")
+    let first_helper = list.len(c.signatures)
+    let mut drop_fn = 0u64
+    let mut found = false
+    for row in raw[mi].calls {
+        if let ir.Direct(f) = row.callee {
+            let fi: u64 = int.widen(f)
+            if fi >= first_helper {
+                drop_fn = fi
+                found = true
+                break
+            }
+        }
+    }
+    assert(found && raw[drop_fn].blocks[0].params.len == 2)
+
+    // src = (s0 payload = 0 [inert], s1 tag = 1 [Lit]); dst = (s2 payload = heap list, s3 tag = read s1).
+    // Plain Store copies only the tag word from src into dst: dst MUST still release its heap list,
+    // while src's inert Lit(0) release is elided.
+    let text =
+        "graph v1\nvalues 9\naddr a0 = s0\naddr a1 = s1\naddr a2 = s2\naddr a3 = s1\naddr a4 = s3\naddr a5 = s3\naddr a6 = s2\naddr a7 = s1\naddr a8 = s0\nb0:\n  v0 = const 0\n  address a0\n  store a0, v0\n  v1 = const 1\n  address a1\n  store a1, v1\n  v2 = call rt.list_new ()\n  address a2\n  store a2, v2\n  address a3\n  v3 = read a3\n  address a4\n  store a4, v3\n  address a5\n  v4 = read a5\n  address a6\n  v5 = read a6\n  call f\(drop_fn) (v4, v5)\n  address a7\n  v6 = read a7\n  address a8\n  v7 = read a8\n  call f\(drop_fn) (v6, v7)\n  v8 = const 11\n  return v8\n"
+    let mut body = rv_finish(load(text))
+    lower.drop_vacant_slots_for_test(
+        m,
+        c,
+        mut body,
+        [(0u32, 2u32), (2u32, 4u32)],
+        [
+            (1u64, 3u32, 2u64, tok_ty, false),
+            (2u64, 1u32, 2u64, tok_ty, false),
+        ],
+    )
+    let mut vm = rn_lists(0, 0)
+    assert(rn_exec(mut vm, raw, body, []) == Some([11u64]))
+    assert(map.len(vm.live) == 0)
+    assert(list.len(option.unwrap(clone(vm.lists)).released) == 1)
+}
