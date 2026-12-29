@@ -1600,3 +1600,272 @@ fn portable_workload_makefiles_enforce_peer_fairness(root: Dir) -> Result[(), St
     }
     Ok(())
 }
+
+type LockedGitEntry {
+    root: String,
+    source: String,
+}
+
+fn extract_quoted_field(line: String, prefix: String) -> Option[String] {
+    let Some((_, after)) = string.split_once(line, prefix) else {
+        return None
+    }
+    let Some((value, _)) = string.split_once(string.from(after), "\"") else {
+        return None
+    }
+    Some(string.from(value))
+}
+
+fn is_lower_hex64(s: String) -> bool noalloc {
+    let raw = string.as_bytes(s)
+    if list.len(raw) != 64u64 {
+        return false
+    }
+    for b in raw {
+        if !((b >= b'0' && b <= b'9') || (b >= b'a' && b <= b'f')) {
+            return false
+        }
+    }
+    true
+}
+
+fn hex_nibble(v: u8) -> u8 noalloc {
+    if v < 10u8 {
+        b'0' + v
+    } else {
+        b'a' + (v - 10u8)
+    }
+}
+
+fn bytes_to_hex(raw: Bytes) -> String {
+    let mut out: Bytes = list.new()
+    list.reserve(mut out, list.len(raw) * 2u64)
+    for b in raw {
+        list.push(mut out, hex_nibble(b >> 4u8))
+        list.push(mut out, hex_nibble(b & 15u8))
+    }
+    match string.from_utf8(take out) {
+        Ok(take s) => s,
+        Error(_) => "",
+    }
+}
+
+fn parse_locked_git_entries(text: String) -> Result[List[LockedGitEntry], String] {
+    let mut out: List[LockedGitEntry] = list.new()
+    let mut current_root: Option[String] = None
+    let mut at = 0u64
+    while let Some((raw_line, next)) = string.next_line(text, at) {
+        at = next
+        let line = string.trim(raw_line)
+        if string.contains(line, "LockRow(") {
+            current_root = None
+        }
+        if let Some(root_val) = extract_quoted_field(string.from(line), "root: \"sha256:") {
+            if !is_lower_hex64(root_val) {
+                return Error("malformed sha256 root in lockfile: \(line)")
+            }
+            current_root = Some(take root_val)
+        }
+        if string.contains(line, "source: Git(") {
+            let Some(root_hex) = clone(current_root) else {
+                return Error("Git source without preceding root: \(line)")
+            }
+            let Some(url) = extract_quoted_field(string.from(line), "url: \"") else {
+                return Error("Git source missing url: \(line)")
+            }
+            let Some(rev) = extract_quoted_field(string.from(line), "rev: \"") else {
+                return Error("Git source missing rev: \(line)")
+            }
+            let canonical = match extract_quoted_field(string.from(line), "dir: Some(\"") {
+                Some(dir) => "git:\(url)#\(rev)/\(dir)",
+                None => {
+                    if string.contains(line, "dir:") && !string.contains(line, "dir: None") {
+                        return Error("Git source has unrecognized dir field: \(line)")
+                    }
+                    "git:\(url)#\(rev)"
+                },
+            }
+            list.push(mut out, LockedGitEntry(root: root_hex, source: canonical))
+        }
+    }
+    Ok(take out)
+}
+
+fn path_parent(path: String) -> String {
+    let raw = string.as_bytes(path)
+    let mut i = list.len(raw)
+    while i > 0u64 {
+        i -= 1u64
+        if raw[i] == b'/' {
+            return string.from(string.slice(path, 0u64, i))
+        }
+    }
+    ""
+}
+
+fn collect_workload_lockfiles(
+    root: Dir,
+    dir: String,
+    mut out: List[String],
+) -> Result[(), String] waits {
+    let mut entries: List[std.dir.Entry] = list.new()
+    std.dir.list(root, mut entries, Some(clone(dir))) ?=> |_| "cannot list \(dir)"
+    for e in entries {
+        if string.starts_with(e.name, ".") {
+            continue
+        }
+        let child = "\(dir)/\(e.name)"
+        match e.kind {
+            Directory => {
+                if e.name == "vendor"
+                    || e.name == "target"
+                    || e.name == "third_party"
+                    || e.name == "node_modules" {
+                    continue
+                }
+                collect_workload_lockfiles(root, child, mut out)?
+            },
+            File => {
+                if e.name == "hirsel.lock" {
+                    list.push(mut out, take child)
+                }
+            },
+            Symlink | Other => {},
+        }
+    }
+    Ok(())
+}
+
+fn lockfile_package_store(root: Dir, lock_path: String) -> Result[String, String] waits {
+    let prefix = "tools/perf/portable/workloads/"
+    let mut at = path_parent(lock_path)
+    while string.starts_with(at, prefix) {
+        let candidate = "\(at)/vendor"
+        match std.dir.stat(root, clone(candidate)) {
+            Ok(info) => {
+                if let Directory = info.kind {
+                    return Ok(take candidate)
+                }
+            },
+            Error(NotFound) => {},
+            Error(Denied | Exists | Closed | Other(_) | NoSpace) => {
+                return Error("cannot inspect \(candidate)")
+            },
+        }
+        let parent = path_parent(at)
+        if parent == at {
+            break
+        }
+        at = parent
+    }
+    Ok("core/vendor")
+}
+
+@test
+fn locked_git_entry_parser_handles_root_and_subdir_forms_and_rejects_malformed() -> Result[
+    (),
+    String,
+] {
+    let root_a = "16cccd6532af50fc89d7bb55f7e632fb2ba9633e1afd7856d5541f39e0a148d7"
+    let root_b = "1998c1016a7285280b31b5341a0c53e322ab3cab47be414c7cce407812f229c3"
+    let sample =
+        #|("hirsel.ai/vector@1", LockRow(
+        #|    kind: Published(
+        #|        version: "1.0.6",
+        #|        root: "sha256:16cccd6532af50fc89d7bb55f7e632fb2ba9633e1afd7856d5541f39e0a148d7",
+        #|        source: Git(url: "https://github.com/hirsel-lang/vector", rev: "3959c9a2de1023fe1e44ec2d953d9fa670bafd9d"),
+        #|    ),
+        #|)),
+        #|("hirsel.ai/tensor_gpu@1", LockRow(
+        #|    kind: Published(
+        #|        version: "1.0.0",
+        #|        root: "sha256:1998c1016a7285280b31b5341a0c53e322ab3cab47be414c7cce407812f229c3",
+        #|        source: Git(url: "https://github.com/hirsel-lang/math", rev: "d05e97e3ebaea2ab47fa70f814f66cc114d309c6", dir: Some("tensor_gpu")),
+        #|    ),
+        #|)),
+    let parsed = parse_locked_git_entries(sample)?
+    assert(list.len(parsed) == 2u64)
+    assert(parsed[0].root == root_a)
+    assert(
+        parsed[0].source
+            == "git:https://github.com/hirsel-lang/vector#3959c9a2de1023fe1e44ec2d953d9fa670bafd9d",
+    )
+    assert(parsed[1].root == root_b)
+    assert(
+        parsed[1].source
+            == "git:https://github.com/hirsel-lang/math#d05e97e3ebaea2ab47fa70f814f66cc114d309c6/tensor_gpu",
+    )
+    assert(result.is_err(parse_locked_git_entries("source: Git(url: \"u\", rev: \"r\"),")))
+    assert(result
+        .is_err(parse_locked_git_entries("root: \"sha256:\(root_a)\",\nsource: Git(url: \"u\"),")))
+    Ok(())
+}
+
+@test
+fn portable_workload_locked_git_sources_have_vendored_records(
+    root: Dir,
+) -> Result[(), String] waits {
+    let mut locks: List[String] = list.new()
+    collect_workload_lockfiles(root, "tools/perf/portable/workloads", mut locks)?
+    list.sort_ordered(mut locks)
+    assert(list.len(locks) >= 80u64)
+    let mut checked_git = 0u64
+    let mut failures: List[String] = list.new()
+    let mut text = string.new()
+    let mut raw: Bytes = list.new()
+    for lock_path in locks {
+        string.clear(mut text)
+        std.file.read_string(root, mut text, clone(lock_path)) ?=> |_| "cannot read \(lock_path)"
+        let entries = parse_locked_git_entries(text)?
+        if list.is_empty(entries) {
+            continue
+        }
+        let store = lockfile_package_store(root, lock_path)?
+        for entry in entries {
+            checked_git += 1u64
+            let git_hash = std.sha256.hex(string.as_bytes(entry.source))
+            let git_record = "\(store)/git/\(git_hash)"
+            list.clear(mut raw)
+            match std.file.read(root, mut raw, clone(git_record)) {
+                Ok(()) => {
+                    if list.len(raw) != 32u64 || bytes_to_hex(raw) != entry.root {
+                        list.push(
+                            mut failures, "\(lock_path): \(git_record) does not match locked root sha256:\(entry.root) for \(entry.source)",
+                        )
+                    }
+                },
+                Error(_) => {
+                    list.push(
+                        mut failures, "\(lock_path): missing vendored git record \(git_record) for \(entry.source) (sha256:\(entry.root))",
+                    )
+                },
+            }
+            let shard = string.from(string.slice(entry.root, 0u64, 2u64))
+            let rest = string.from(string.slice(entry.root, 2u64, 64u64))
+            let blob = "\(store)/\(shard)/\(rest)"
+            match std.dir.stat(root, clone(blob)) {
+                Ok(info) => {
+                    if let File = info.kind {
+                        ()
+                    } else {
+                        list.push(
+                            mut failures, "\(lock_path): vendored package blob \(blob) is not a regular file",
+                        )
+                    }
+                },
+                Error(_) => {
+                    list.push(
+                        mut failures, "\(lock_path): missing vendored package blob \(blob) for \(entry.source)",
+                    )
+                },
+            }
+        }
+    }
+    assert(checked_git >= 50u64)
+    if !list.is_empty(failures) {
+        let mut report = string.new()
+        string.join(mut report, failures, "\n")
+        return Error("missing vendored git records for portable workloads:\n\(report)")
+    }
+    Ok(())
+}
