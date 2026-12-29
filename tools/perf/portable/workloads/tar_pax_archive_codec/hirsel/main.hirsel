@@ -1,0 +1,290 @@
+fn perf_ctl(d: Dir, dir: Option[String], command: String) -> Result[(), String] waits {
+    let Some(at) = dir else {
+        return Ok(())
+    }
+    let mut ctl = std.file.open(d, "\(at)/perf.ctl", Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    let mut ack = std.file.open(d, "\(at)/perf.ack", Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+fn counted(d: Dir, argv: Args, at: u64) -> Option[String] waits {
+    let Some(dir) = args.get(argv, at) else {
+        return None
+    }
+    if result.is_ok(std.dir.stat(d, "\(dir)/perf.ctl")) {
+        Some(clone(dir))
+    } else {
+        None
+    }
+}
+
+type Inputs {
+    members: List[archive.tar.Member],
+    bodies: List[Bytes],
+}
+
+fn caps() -> archive.limits.Limits {
+    let mut limits = archive.limits.defaults()
+    limits.entries = 16384
+    limits.depth = 37
+    limits.input_bytes = 83886080
+    take limits
+}
+
+fn read(d: Dir, path: String) -> Result[Bytes, String] waits {
+    let mut data: Bytes = []
+    std.file.read_bounded(d, mut data, path, caps().input_bytes) ?=> |_| "cannot read \(path)"
+    Ok(take data)
+}
+
+fn marker(kind: archive.limits.Kind) -> u64 {
+    match kind {
+        Regular => 48,
+        Folder => 53,
+        SymbolicLink => 50,
+    }
+}
+
+fn reason(why: archive.limits.Error) -> String {
+    match why {
+        Truncated => "Truncated",
+        Invalid => "Invalid",
+        UnsafePath => "UnsafePath",
+        Checksum => "Checksum",
+        Unsupported => "Unsupported",
+        UnsafeLink => "UnsafeLink",
+        Missing
+            | NameConflict(_)
+            | Overlap
+            | InputLimit
+            | EntryLimit
+            | TotalLimit
+            | CountLimit
+            | RatioLimit
+            | DepthLimit
+            | StepLimit
+            | WindowLimit => "unexpected refusal",
+    }
+}
+
+fn collect(raw: Bytes, mut inputs: Inputs) -> Result[(), archive.limits.Error] waits {
+    let mut reader = archive.tar.reader(raw, caps(), 0)?
+    while archive.tar.next(
+        mut reader,
+        scoped fn(e: archive.tar.Entry, body: View[Bytes]) -> Result[(), archive.limits.Error] {
+            let mut m = archive.tar.file(clone(e.name), e.size, clone(e.mtime))
+            m.kind = clone(e.kind)
+            m.mode = e.mode
+            m.link_name = clone(e.link_name)
+            list.push(mut inputs.members, take m)
+            list.push(mut inputs.bodies, clone(body))
+            Ok(())
+        },
+    )? {}
+    Ok(())
+}
+
+fn table(d: Dir) -> Result[Inputs, String] waits {
+    let mut inputs = Inputs(members: [], bodies: [])
+    for name in ["stream.tar", "small.tar", "pax.tar"] {
+        collect(read(d, name)?, mut inputs) ?=> |why| reason(why)
+    }
+    Ok(take inputs)
+}
+
+fn manifest(inputs: Inputs) -> Bytes {
+    let mut out: Bytes = []
+    for i in 0u64 .. list.len(inputs.members) {
+        let m = view inputs.members[i]
+        let hash = std.sha256.hex(inputs.bodies[i])
+        list.append(mut out, m.name)
+        list.push(mut out, 9)
+        list.append(mut out, m.link_name)
+        list.append(
+            mut out,
+            string.as_bytes(
+                "\t\(marker(m.kind))\t\(m.size)\t\(m.mode)\t\(m.mtime.seconds)\t\(m.mtime.nanos)\t\(hash)\n",
+            ),
+        )
+    }
+    take out
+}
+
+fn decoded(raw: Bytes) -> Result[Bytes, String] waits {
+    let mut inputs = Inputs(members: [], bodies: [])
+    collect(raw, mut inputs) ?=> |why| reason(why)
+    Ok(manifest(inputs))
+}
+
+fn write(inputs: Inputs, mut out: Bytes) -> Result[(), String] waits {
+    let size = archive.tar.write(
+        inputs.members,
+        caps(),
+        scoped fn(
+            index: u64,
+            at: u64,
+            n: u64,
+            put: scoped fn(Bytes) -> Result[(), archive.limits.Error] waits,
+        ) -> Result[(), archive.limits.Error] waits {
+            put(list.slice(inputs.bodies[index], at, at + n))
+        },
+        mut out,
+        scoped fn(mut _bytes: Bytes) -> Result[(), archive.limits.Error] {
+            Ok(())
+        },
+    )
+        ?=> |why| reason(why)
+    if size != list.len(out) {
+        return Error("writer length mismatch")
+    }
+    Ok(())
+}
+
+fn scan(
+    raw: Bytes,
+    payload: bool,
+    mut out: Bytes,
+) -> Result[(u64, u64), archive.limits.Error] waits {
+    let mut reader = archive.tar.reader(raw, caps(), 0)?
+    let mut units = 0u64
+    let mut sum = 0u64
+    while archive.tar.next(
+        mut reader,
+        scoped fn(e: archive.tar.Entry, body: View[Bytes]) -> Result[(), archive.limits.Error] {
+            sum += list.len(e.name)
+                + list.len(e.link_name)
+                + int.widen(e.name[0])
+                + e.size
+                + e.mode
+                + marker(e.kind)
+                + int.narrow(e.mtime.seconds)
+                + int.widen(e.mtime.nanos)
+            if payload {
+                list.append(mut out, body)
+            }
+            units += 1
+            Ok(())
+        },
+    )? {}
+    Ok((units, sum))
+}
+
+fn verdict(raw: Bytes) -> String waits {
+    let mut out: Bytes = []
+    match scan(raw, false, mut out) {
+        Ok(_) => "accepted",
+        Error(why) => reason(why),
+    }
+}
+
+fn verdicts(frames: Bytes) -> Result[String, String] waits {
+    let mut text = string.new()
+    let mut at = 0u64
+    while at < list.len(frames) {
+        if list.len(frames) - at < 8 {
+            return Error("short frame header")
+        }
+        let name: u64 = int.widen(list.word_le::[u32](frames, at))
+        let size: u64 = int.widen(list.word_le::[u32](frames, at + 4))
+        at += 8
+        if name + size > list.len(frames) - at {
+            return Error("short frame")
+        }
+        let id = string.from_utf8(clone(list.slice(frames, at, at + name))) ?=> |_| "bad frame name"
+        at += name
+        let result = verdict(list.slice(frames, at, at + size))
+        string.push(mut text, "\(id)\t\(result)\n")
+        at += size
+    }
+    Ok(take text)
+}
+
+fn buffer(n: u64) -> Bytes {
+    let mut buf: Bytes = list.with_capacity(n)
+    list.fill(mut buf, n, 1)
+    list.clear(mut buf)
+    take buf
+}
+
+fn check(d: Dir) -> Result[(), String] waits {
+    let inputs = table(d)?
+    let expected = manifest(inputs)
+    std.file.write(d, "hirsel.manifest", expected) ?=> |_| "cannot save manifest"
+    if decoded(read(d, "peer.tar")?)? != expected {
+        return Error("Rust archive changed the sequence")
+    }
+    let mut wire = buffer(caps().input_bytes)
+    write(inputs, mut wire)?
+    if decoded(wire)? != expected {
+        return Error("Hirsel archive changed the sequence")
+    }
+    std.file.write(d, "hirsel.tar", wire) ?=> |_| "cannot save archive"
+    let text = verdicts(read(d, "cases.bin")?)?
+    std.file.write(d, "hirsel.verdicts", string.as_bytes(text)) ?=> |_| "cannot save refusals"
+    Ok(())
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let Some(op) = args.get(argv, 0) else {
+        return Error("missing operation")
+    }
+    if op == "check" {
+        return check(d)
+    }
+    let dir = counted(d, argv, 1)
+    let mut units = 0u64
+    let mut digest = string.new()
+    let mut ns = 0u64
+    if op == "write" {
+        let inputs = table(d)?
+        let mut wire = buffer(caps().input_bytes)
+        units = list.len(inputs.members)
+        perf_ctl(d, dir, "enable\n")?
+        let begin = host.mono_ns(clock)
+        write(inputs, mut wire)?
+        ns = host.mono_ns(clock) - begin
+        perf_ctl(d, dir, "disable\n")?
+        digest = std.sha256.hex(decoded(wire)?)
+    } else {
+        let name = match op {
+            "stream" => "stream.tar",
+            "metadata" => "small.tar",
+            "pax" => "pax.tar",
+            _ => return Error("unknown operation"),
+        }
+        let raw = read(d, name)?
+        let payload = op == "stream"
+        let mut data = buffer(
+            if payload {
+                list.len(raw)
+            } else {
+                0
+            },
+        )
+        perf_ctl(d, dir, "enable\n")?
+        let begin = host.mono_ns(clock)
+        let (count, sum) = scan(raw, payload, mut data) ?=> |why| reason(why)
+        ns = host.mono_ns(clock) - begin
+        perf_ctl(d, dir, "disable\n")?
+        units = count
+        digest = std.sha256.hex(string.as_bytes("\(sum):\(std.sha256.hex(data))"))
+    }
+    stdout.write(
+        out, "{\"op\":\"\(op)\",\"units\":\(units),\"digest\":\"\(digest)\",\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| "cannot write output"
+    Ok(())
+}

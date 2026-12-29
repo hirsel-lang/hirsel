@@ -159,6 +159,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | [`xz_lzma2_decode`](workloads/xz_lzma2_decode/README.md) | XZ decoding with LZMA2 and CRC64 on 32 MiB of generated source, metadata, binary and mixed data against liblzma 5.8.5 |
 | [`macho_archive_object_parse`](workloads/macho_archive_object_parse/README.md) | ARM64 Mach-O objects, BSD ranlib indexes and malformed inputs against Goblin 0.10.6 |
 | [`bitpack_varint_delta_stream`](workloads/bitpack_varint_delta_stream/README.md) | 16,384 packets against Yojimbo serialize for bits and bounded integers, with plain C++ loops for deltas, quantized floats, smallest-three quaternions and varints |
+| [`tar_pax_archive_codec`](workloads/tar_pax_archive_codec/README.md) | USTAR and PAX streaming, metadata and reserved-buffer writing over 16,384 members against tar-rs 0.4.47 |
 | [`zip_archive_codec`](workloads/zip_archive_codec/README.md) | ZIP listing, extraction, streaming, writing and refusals over 2,048 small members and 16 MiB of Store, Deflate and Zstd data against zip2 9.10.1 |
 | [`archive-compress`](workloads/archive-compress/README.md) | Writing and reading a ustar archive of 10,000 files, and zstd and gzip both ways, against C, libzstd and zlib |
 | [`llama2`](workloads/llama2/README.md) | Text generation with a small Llama 2 decoder in FP32 and Q8, with the same logits as llama2.c |
