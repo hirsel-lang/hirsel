@@ -22,6 +22,7 @@ pub type Profile {
     counters: model.mine.PmuCounters,
     rows: u64,
     unmapped_sites: u64,
+    unclaimed_truncated: bool,
     sites: List[HotSite]
 }
 
@@ -216,9 +217,39 @@ fn subtract(a: costs.Sampled, b: costs.Sampled) -> Result[costs.Sampled, String]
     Ok(costs.Sampled(samples: a.samples - b.samples, period: a.period - b.period))
 }
 
+/// These leaves already exclude every non-required claimant, even a caller.
+fn unclaimed_leaves(
+    mut sites: List[HotSite],
+    cap: costs.Capture,
+    mut left: costs.Sampled,
+    table: std.json.Json,
+) -> Result[(), String] {
+    let Arr(rows) = table else {
+        return Error("invalid unclaimed function table")
+    }
+    let mut seen: Map[String, bool] = map.new()
+    for row in rows {
+        unique(row)?
+        let Some(name) = field(row, "/function") else {
+            return Error("missing unclaimed function")
+        }
+        let hit = costs.Sampled(
+            samples: costs.count(row, "/samples")?,
+            period: costs.count(row, "/period")?,
+        )
+        if string.is_empty(name) || map.contains(seen, name) || hit.samples == 0 {
+            return Error("invalid unclaimed function row")
+        }
+        map.insert(mut seen, clone(name), true)
+        left = subtract(left, hit)?
+        list.push(mut sites, hot_site(Some("unmapped:\(name)"), cap, name, None, hit))
+    }
+    Ok(())
+}
+
 /// Top's sample_count includes callers. Only a leaf-only row has a known self count.
 /// A cost that includes callee samples cannot be subtracted from a caller's self time.
-fn residuals(
+fn top_residuals(
     mut sites: List[HotSite],
     cap: costs.Capture,
     residual: costs.Sampled,
@@ -344,12 +375,29 @@ pub fn prof_costs(raw: Bytes, top: Option[Bytes]) -> Result[Profile, String] {
                 return Error("missing primary event coverage")
             }
         }
-        let Some(Arr(rows)) = std.json.pointer(doc, "/result/result/rows") else {
+        let Some(result) = std.json.pointer(doc, "/result/result") else {
+            return Error("missing prof costs result")
+        }
+        unique(result)?
+        let Some(Arr(rows)) = std.json.field(result, "rows") else {
             return Error("missing cost rows")
         }
-        if costs.count(doc, "/result/result/returned_rows")? != seq.len(rows) {
+        if costs.count(result, "/returned_rows")? != seq.len(rows) {
             return Error("inconsistent prof costs row count")
         }
+        let leaves = std.json.field(result, "unclaimed_by_function")
+        let truncated = match (leaves, std.json.field(result, "unclaimed_by_function_truncated")) {
+            (None, None) => false,
+            (Some(_), Some(flag)) => {
+                let Some(cut) = std.json.as_bool(flag) else {
+                    return Error("invalid unclaimed function truncation flag")
+                }
+                cut
+            },
+            (Some(_), None)
+                | (None, Some(_)) => return Error("inconsistent unclaimed function metadata"),
+        }
+        let use_top = option.is_none(leaves) && option.is_some(top)
         let mut sites: List[HotSite] = []
         let mut left = cap.total
         let mut claimed: Weights = map.new()
@@ -397,22 +445,24 @@ pub fn prof_costs(raw: Bytes, top: Option[Bytes]) -> Result[Profile, String] {
             } else {
                 "[multiple definitions]"
             }
-            if hit.samples != 0 {
+            if use_top && hit.samples != 0 {
                 leaf_only = leaf_only
                     && same
                     && costs.count(data, "/dynamic/own/samples")?
                         == costs.count(data, "/dynamic/with_callees/samples")?
+                let w = map.get_or(claimed, name, costs.Sampled(samples: 0, period: 0))
+                map.put(
+                    mut claimed,
+                    clone(name),
+                    costs.Sampled(samples: w.samples + hit.samples, period: w.period + hit.period),
+                )
             }
-            let w = map.get_or(claimed, name, costs.Sampled(samples: 0, period: 0))
-            map.put(
-                mut claimed,
-                clone(name),
-                costs.Sampled(samples: w.samples + hit.samples, period: w.period + hit.period),
-            )
             list.push(mut sites, hot_site(Some(identity(data)), cap, name, Some(clone(row)), hit))
         }
-        if let Some(report) = view top {
-            left = residuals(mut sites, cap, left, claimed, leaf_only, q, report)?
+        if let Some(table) = leaves {
+            unclaimed_leaves(mut sites, cap, mut left, table)?
+        } else if let Some(report) = view top {
+            left = top_residuals(mut sites, cap, left, claimed, leaf_only, q, report)?
         }
         if left.samples == 0 && left.period != 0 {
             return Error("unclaimed period without samples")
@@ -433,6 +483,7 @@ pub fn prof_costs(raw: Bytes, top: Option[Bytes]) -> Result[Profile, String] {
             counters: counters(q)?,
             rows: list.len(cap.rows),
             unmapped_sites: unplaced,
+            unclaimed_truncated: truncated,
             sites: take sites,
         ))
     }
@@ -622,7 +673,7 @@ pub fn cost_profile(p: Profile) -> Result[model.mine.CostProfile, String] {
         event: event,
         total: model.mine.CostSamples(samples: p.total.samples, period: p.total.period),
         lost_samples: lost,
-        truncated: false,
+        truncated: p.unclaimed_truncated,
         sites: take sites,
     ))
 }

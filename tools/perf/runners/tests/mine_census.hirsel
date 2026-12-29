@@ -230,10 +230,28 @@ fn cost_row(kind: String, emitted: bool) -> String {
 }
 
 fn report(event: String, rows: List[String]) -> Bytes {
+    report_with_fields(event, rows, "")
+}
+
+fn report_with_fields(event: String, rows: List[String], fields: String) -> Bytes {
     let mut body = string.new()
     string.join(mut body, rows, ",")
     string.into_bytes(
-        "{\"exit_class\":\"ok\",\"result\":{\"quality\":{\"primary_event\":\"\(event)\",\"image_digest\":\"abc\",\"samples_lost\":\"3\",\"cpu_enabled\":1},\"result\":{\"measurement_separation\":\"static_and_dynamic_never_combined\",\"static\":{},\"dynamic\":{\"measurement_basis\":\"dynamic\",\"total_samples\":7,\"total_period\":90,\"primary_event\":\"\(event)\"},\"returned_rows\":\(list.len(rows)),\"rows\":[\(body)],\"truncated\":false}}}",
+        "{\"exit_class\":\"ok\",\"result\":{\"quality\":{\"primary_event\":\"\(event)\",\"image_digest\":\"abc\",\"samples_lost\":\"3\",\"cpu_enabled\":1},\"result\":{\"measurement_separation\":\"static_and_dynamic_never_combined\",\"static\":{},\"dynamic\":{\"measurement_basis\":\"dynamic\",\"total_samples\":7,\"total_period\":90,\"primary_event\":\"\(event)\"},\(fields)\"returned_rows\":\(list.len(rows)),\"rows\":[\(body)],\"truncated\":false}}}",
+    )
+}
+
+fn with_leaves(rows: List[String], leaves: String, truncated: bool) -> Bytes {
+    report_with_fields(
+        "cycles",
+        rows, "\"unclaimed_by_function\":[\(leaves)],\"unclaimed_by_function_truncated\":\(truncated),",
+    )
+}
+
+fn top_report() -> Bytes {
+    string.into_bytes(
+        #|{"exit_class":"ok","result":{"quality":{"primary_event":"cycles","image_digest":"abc","samples_lost":"3","cpu_enabled":1},"result":{"event":"cycles","coverage":{"total":{"samples":7,"period":90}},"truncated":false,"rows":[{"function":"f","self_total":90,"inclusive_total":90,"sample_count":7}]}}}
+        ,
     )
 }
 
@@ -310,11 +328,7 @@ fn exclusive_samples_partition_the_event_across_kinds_and_generated_positions() 
     Ok(())
 }
 
-@test
-fn ranker_preserves_exclusive_shares_unknown_pcs_and_loss_without_inventing_periods() -> Result[
-    (),
-    String,
-] {
+fn test_comparison() -> model.mine.PeerComparison {
     let receipt = model.mine.WorkloadReceipt(
         workload_id: "costs-test",
         axis: ScalarBitTwiddling,
@@ -335,7 +349,15 @@ fn ranker_preserves_exclusive_shares_unknown_pcs_and_loss_without_inventing_peri
         arm64_static: None,
         wasm32_digest: None,
     )
-    let comparison = model.mine.compare_peer(receipt, receipt)
+    model.mine.compare_peer(receipt, receipt)
+}
+
+@test
+fn ranker_preserves_exclusive_shares_unknown_pcs_and_loss_without_inventing_periods() -> Result[
+    (),
+    String,
+] {
+    let comparison = test_comparison()
     for event in ["cycles", "instructions"] {
         let p = mine_census.prof_costs(
             report(event, [cost_row("direct_reload", true), cost_row("direct_spill", false)]),
@@ -357,6 +379,100 @@ fn ranker_preserves_exclusive_shares_unknown_pcs_and_loss_without_inventing_peri
         assert(total == 7)
     }
     Ok(())
+}
+
+@test
+fn unclaimed_leaves_include_required_work_and_exclude_caller_claims() -> Result[(), String] {
+    let caller =
+        #|{"kind":"direct_reload","outcome":"missed","file":"core","sites":[{"definition":"f"}],"total_sites":1,"static":{"measurement_basis":"static","count":1},"dynamic":{"measurement_basis":"dynamic","scope":"emitted_instructions","own":{"samples":0,"period":0},"with_callees":{"samples":3,"period":28},"exclusive":{"samples":1,"period":10},"unmapped_sites":0}}
+    let required =
+        #|{"kind":"direct_allocation","outcome":"required","file":"core","sites":[{"definition":"g"}],"total_sites":1,"static":{"measurement_basis":"static","count":1},"dynamic":{"measurement_basis":"dynamic","scope":"emitted_instructions","own":{"samples":1,"period":5},"with_callees":{"samples":2,"period":18},"exclusive":{"samples":2,"period":18},"unmapped_sites":0}}
+    let leaves =
+        #|{"function":"hot","samples":3,"period":38},{"function":"f","samples":1,"period":5},{"function":"g","samples":1,"period":5}
+    let rows: List[String] = [caller, required]
+    let raw = with_leaves(rows, leaves, false)
+    let reports: List[Option[Bytes]] = [None, Some(top_report())]
+    for top in reports {
+        let p = mine_census.prof_costs(raw, top)?
+        let f = model.mine.from_costs(test_comparison(), mine_census.cost_profile(p)?, true)?
+        assert(list.len(f) == 5)
+        assert(f[0].function == "f" && option.is_some(f[0].remark))
+        assert(f[0].samples == 1 && f[0].exclusive_period == 10)
+        assert(f[1].function == "hot" && f[1].samples == 3 && f[1].exclusive_period == 38)
+        assert(f[2].function == "f" && f[2].samples == 1 && f[2].exclusive_period == 5)
+        assert(f[3].function == "g" && f[3].samples == 1 && f[3].exclusive_period == 5)
+        for i in 1u64 .. 4u64 {
+            assert(f[i].site_id == "unmapped:\(f[i].function)" && option.is_none(f[i].remark))
+        }
+        assert(f[4].function == "unmapped PCs" && f[4].samples == 1 && f[4].exclusive_period == 32)
+        assert(f[4].lost_samples == 3 && !f[4].omitted)
+    }
+    let old = mine_census.prof_costs(report("cycles", rows), Some(top_report()))?
+    assert(list.len(old.sites) == 2 && old.sites[1].site_id == None)
+    assert(old.sites[1].sample_count == 6 && old.sites[1].period == 80)
+    Ok(())
+}
+
+@test
+fn top_only_supplies_a_residual_when_the_leaf_table_is_absent() -> Result[(), String] {
+    let rows: List[String] = [cost_row("direct_reload", true)]
+    let old = mine_census.prof_costs(report("cycles", rows), Some(top_report()))?
+    assert(list.len(old.sites) == 2 && old.sites[1].site_id == Some("unmapped:f"))
+    assert(old.sites[1].sample_count == 6 && old.sites[1].period == 80)
+    let leaf =
+        #|{"function":"f","samples":2,"period":31}
+    let cases = [("", 1u64, 6u64, 80u64), (leaf, 2u64, 4u64, 49u64)]
+    for (cut, label) in [(false, "unmapped PCs"), (true, "omitted rows")] {
+        for (shown, last, n, w) in cases {
+            let raw = with_leaves(rows, shown, cut)
+            let p = mine_census.prof_costs(raw, Some(top_report()))?
+            let f = model.mine.from_costs(test_comparison(), mine_census.cost_profile(p)?, true)?
+            assert(list.len(f) == last + 1)
+            if last == 2 {
+                assert(f[1].site_id == "unmapped:f" && !f[1].omitted)
+                assert(f[1].samples == 2 && f[1].exclusive_period == 31)
+            }
+            let remainder = view f[last]
+            assert(remainder.omitted == cut && remainder.lost_samples == 3)
+            assert(
+                remainder.function == label
+                    && remainder.samples == n
+                    && remainder.exclusive_period == w,
+            )
+        }
+    }
+    Ok(())
+}
+
+@test
+fn unclaimed_weights_must_be_unique_and_fit_both_remaining_budgets() {
+    let rows: List[String] = [cost_row("direct_reload", true)]
+    for leaves in [
+        #|{"function":"f","samples":1,"period":1},{"function":"f","samples":2,"period":2}
+        ,
+        #|{"function":"","samples":1,"period":8}
+        ,
+        #|{"function":"f","samples":0,"period":8}
+        ,
+        #|{"function":"f","samples":7,"period":80}
+        ,
+        #|{"function":"f","samples":6,"period":81}
+        ,
+        #|{"function":"f","samples":6,"period":79}
+        ,
+        #|{"function":"f","samples":2,"period":44},{"function":"g","samples":2,"period":40}
+        ,
+    ] {
+        assert(result.is_err(mine_census.prof_costs(with_leaves(rows, leaves, true), None)))
+    }
+    for extra in [
+        "\"unclaimed_by_function\":[],\"unclaimed_by_function_truncated\":1,",
+        "\"unclaimed_by_function_truncated\":true,",
+        "\"unclaimed_by_function\":null,\"unclaimed_by_function_truncated\":false,",
+    ] {
+        let raw = report_with_fields("cycles", rows, extra)
+        assert(result.is_err(mine_census.prof_costs(raw, Some(top_report()))))
+    }
 }
 
 @test
