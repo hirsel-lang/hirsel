@@ -1,0 +1,459 @@
+pub type MechanismSignature: codec + key {
+    family: String,
+    mechanism_tag: String,
+    hot_shape_digest: String,
+    target_isa: String
+}
+
+pub type CaseInputs: codec {
+    paths: List[String],
+    flags: List[String]
+}
+
+pub type DiscoveryHit: codec {
+    family: String,
+    slug: String,
+    hot_shape_digest: String,
+    target_isa: String,
+    inputs: CaseInputs
+}
+
+pub type CaseStage: codec + key =
+    Unmeasured
+    | LiveOpportunity
+    | RetiredAsRegressionControl
+    | Rejected
+
+pub type RerunVerdict: codec + key =
+    ProfitableGap
+    | PresentAndFiring
+    | NoGain
+    | Confounded
+    | Inconclusive
+
+pub type TrackedCase: codec {
+    signature: MechanismSignature,
+    slug: String,
+    witness_digest: String,
+    inputs: CaseInputs,
+    hits: u64,
+    smallest_bytes: u64,
+    permanent: bool,
+    stage: CaseStage,
+    pending: bool,
+    kit_revision: String,
+    attempt: u64,
+    first_negative: Option[RerunVerdict]
+}
+
+pub type CaseRejection: codec {
+    fingerprint: String,
+    kit_revision: String,
+    reason: RerunVerdict,
+    epoch_s: u64
+}
+
+pub type Lifecycle: codec {
+    cases: Map[String, TrackedCase],
+    rejections: List[CaseRejection]
+}
+
+pub fn new_lifecycle() -> Lifecycle {
+    Lifecycle(cases: map.new(), rejections: [])
+}
+
+fn canonical_isa(name: String) -> String {
+    let platform = model.platform.measured("", "", name, "")
+    if platform.isa != "" {
+        return clone(platform.isa)
+    }
+    let mut isa = string.from(string.trim(name))
+    string.make_ascii_lower(mut isa)
+    take isa
+}
+
+fn mechanism_fingerprint(signature: MechanismSignature) -> String {
+    let mut raw = string.new()
+    result
+        .unwrap(std.json.push_typed(
+        mut raw,
+        result.unwrap(std.json.interop(RejectUnknown)),
+        signature,
+    ))
+    std.sha256.hex(string.as_bytes(raw))
+}
+
+fn invalidate_case(mut item: TrackedCase) {
+    item.pending = true
+    item.attempt += 1
+    item.first_negative = None
+}
+
+fn register_witness(
+    mut book: Lifecycle,
+    hit: DiscoveryHit,
+    raw: String,
+    permanent: bool,
+) -> Result[String, String] {
+    let candidate = witness.decode(raw, hit.family, hit.slug)?
+    let isa = canonical_isa(hit.target_isa)
+    if candidate.role != "target"
+        || !std.path.is_name(hit.slug)
+        || !model.wire.is_name(isa)
+        || !model.measurement.digest(Some(clone(hit.hot_shape_digest))) {
+        return Error("expected a target, slug, hot shape digest and target ISA")
+    }
+    let signature = MechanismSignature(
+        family: clone(hit.family),
+        mechanism_tag: clone(candidate.mechanism),
+        hot_shape_digest: clone(hit.hot_shape_digest),
+        target_isa: take isa,
+    )
+    let key = mechanism_fingerprint(signature)
+    let size = string.byte_len(candidate.source)
+    let digest = std.sha256.hex(string.as_bytes(raw))
+    let mut item = match map.remove(mut book.cases, key) {
+        None => TrackedCase(
+            signature: take signature,
+            slug: clone(hit.slug),
+            witness_digest: clone(digest),
+            inputs: clone(hit.inputs),
+            hits: 0,
+            smallest_bytes: size,
+            permanent: permanent,
+            stage: Unmeasured,
+            pending: true,
+            kit_revision: "",
+            attempt: 0,
+            first_negative: None,
+        ),
+        Some(take old) => take old,
+    }
+    let better = size < item.smallest_bytes
+        || (
+            size == item.smallest_bytes
+                && (hit.slug < item.slug || (hit.slug == item.slug && digest < item.witness_digest))
+        )
+    let updated = permanent
+        && item.permanent
+        && hit.slug == item.slug
+        && (
+            digest != item.witness_digest
+                || hit.inputs.paths != item.inputs.paths
+                || hit.inputs.flags != item.inputs.flags
+        )
+    if updated || (!item.permanent && (permanent || better)) {
+        item.slug = clone(hit.slug)
+        item.witness_digest = take digest
+        item.inputs = clone(hit.inputs)
+        item.permanent = permanent
+        invalidate_case(mut item)
+    }
+    if size < item.smallest_bytes {
+        item.smallest_bytes = size
+    }
+    if !permanent || item.hits == 0 {
+        item.hits += 1
+    }
+    map.insert(mut book.cases, clone(key), take item)
+    Ok(take key)
+}
+
+pub fn record_reduction(
+    mut book: Lifecycle,
+    hit: DiscoveryHit,
+    raw: String,
+) -> Result[String, String] {
+    register_witness(mut book, hit, raw, false)
+}
+
+pub fn index_permanent_case(
+    root: Dir,
+    mut book: Lifecycle,
+    hit: DiscoveryHit,
+) -> Result[String, String] waits {
+    if !std.path.is_name(hit.family) || !std.path.is_name(hit.slug) {
+        return Error("invalid saved case path")
+    }
+    let Some(raw) = read_optional(root, "cases/\(hit.family)/\(hit.slug).hdata")? else {
+        return Error("missing saved case")
+    }
+    register_witness(mut book, hit, raw, true)
+}
+
+pub type KitDelta: codec {
+    kit_revision: String,
+    paths: List[String],
+    flags: List[String],
+    target_isas: List[String],
+    families: List[String],
+    invalidated: List[String]
+}
+
+pub type CaseRerun: codec + key {
+    fingerprint: String,
+    case_id: String,
+    target_isa: String,
+    kit_revision: String,
+    attempt: u64
+}
+
+fn flag_name(flag: String) -> View[String] in flag {
+    match string.split_once(flag, "=") {
+        Some((name, _)) => name,
+        None => string.slice(flag, 0, string.byte_len(flag)),
+    }
+}
+
+fn affected_case(key: String, item: TrackedCase, delta: KitDelta) -> bool {
+    if list.contains(delta.invalidated, key)
+        || list.contains(delta.invalidated, "llvm-mine/\(item.signature.family)/\(item.slug)")
+        || list.contains(delta.families, item.signature.family) {
+        return true
+    }
+    for target in delta.target_isas {
+        if canonical_isa(target) == item.signature.target_isa {
+            return true
+        }
+    }
+    for path in delta.paths {
+        let scope = model.platform.scope(path)
+        if scope.isa != "" && scope.isa != item.signature.target_isa {
+            continue
+        }
+        for watch in item.inputs.paths {
+            if path == watch
+                || option.is_some(std.path.strip_base(path, watch))
+                || (string.ends_with(watch, "/") && string.starts_with(path, watch)) {
+                return true
+            }
+        }
+    }
+    for flag in delta.flags {
+        for watch in item.inputs.flags {
+            if flag_name(flag) == flag_name(watch) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn rerun_for(key: String, item: TrackedCase) -> CaseRerun {
+    CaseRerun(
+        fingerprint: clone(key),
+        case_id: "llvm-mine/\(item.signature.family)/\(item.slug)",
+        target_isa: clone(item.signature.target_isa),
+        kit_revision: clone(item.kit_revision),
+        attempt: item.attempt,
+    )
+}
+
+pub fn affected_reruns(mut book: Lifecycle, delta: KitDelta) -> List[CaseRerun] {
+    let mut keys: List[String] = []
+    for (key, item) in book.cases {
+        if item.pending || affected_case(key, item, delta) {
+            list.push(mut keys, clone(key))
+        }
+    }
+    list.sort_ordered(mut keys)
+    let mut runs: List[CaseRerun] = []
+    for key in keys {
+        let run = map.update(
+            mut book.cases,
+            key,
+            scoped fn(mut item: TrackedCase) -> CaseRerun {
+                if item.kit_revision != delta.kit_revision || affected_case(key, item, delta) {
+                    invalidate_case(mut item)
+                    item.kit_revision = clone(delta.kit_revision)
+                }
+                rerun_for(key, item)
+            },
+        )
+        list.push(mut runs, option.unwrap(take run))
+    }
+    take runs
+}
+
+fn finish_coverage_rerun(
+    mut book: Lifecycle,
+    run: CaseRerun,
+    row: CoverageRow,
+    receipt: CoverageReceipt,
+    peer: Option[Ablation],
+    epoch_s: u64,
+) -> Result[CaseStage, String] {
+    let Some(item) = map.get(book.cases, run.fingerprint) else {
+        return Error("untracked mechanism")
+    }
+    if row.case_id != run.case_id
+        || row.mechanism != item.signature.mechanism_tag
+        || row.family != item.signature.family
+        || receipt.fingerprint.case_digest != row.case_digest
+        || receipt.fingerprint.kit_revision != run.kit_revision {
+        return Error("receipt does not match the scheduled case and kit")
+    }
+    let (state, _) = classify(row, receipt, peer)
+    let verdict = match state {
+        MissingProfitable => ProfitableGap,
+        Demonstrated => PresentAndFiring,
+        MissingWithoutDemonstratedBenefit => NoGain,
+        Unknown if receipt.confounded
+            && !receipt.noisy
+            && receipt.schema_version == 1
+            && receipt.case_id == row.case_id
+            && receipt.mechanism == row.mechanism
+            && receipt.role == "target"
+            && row.role == "target"
+            && row.fingerprint == Some(clone(receipt.fingerprint))
+            && receipt.observed == Some(clone(row.expected))
+            && receipt.effect_digest == row.effect_digest => Confounded,
+        Unknown | Partial | Inapplicable(..) => Inconclusive,
+    }
+    finish_rerun(mut book, run, verdict, epoch_s)
+}
+
+pub fn finish_rerun(
+    mut book: Lifecycle,
+    run: CaseRerun,
+    verdict: RerunVerdict,
+    epoch_s: u64,
+) -> Result[CaseStage, String] {
+    let Some(old) = map.get(book.cases, run.fingerprint) else {
+        return Error("untracked mechanism")
+    }
+    if !old.pending || old.kit_revision == "" || rerun_for(run.fingerprint, old) != run {
+        return Error("stale or replayed rerun")
+    }
+    let mut item = option.unwrap(map.remove(mut book.cases, run.fingerprint))
+    let repeated = item.first_negative == Some(verdict)
+    item.first_negative = None
+    item.pending = false
+    item.attempt += 1
+    match verdict {
+        ProfitableGap => {
+            item.stage = LiveOpportunity
+        },
+        PresentAndFiring => {
+            item.stage = RetiredAsRegressionControl
+        },
+        Inconclusive => {
+            item.pending = true
+        },
+        NoGain | Confounded => {
+            if item.stage != Rejected && item.stage != RetiredAsRegressionControl {
+                if repeated {
+                    item.stage = Rejected
+                    list.push(
+                        mut book.rejections,
+                        CaseRejection(
+                            fingerprint: clone(run.fingerprint),
+                            kit_revision: clone(run.kit_revision),
+                            reason: verdict,
+                            epoch_s: epoch_s,
+                        ),
+                    )
+                } else {
+                    item.first_negative = Some(verdict)
+                    item.pending = true
+                }
+            }
+        },
+    }
+    let stage = item.stage
+    map.insert(mut book.cases, clone(run.fingerprint), take item)
+    Ok(stage)
+}
+
+pub fn rejections_24h(book: Lifecycle, now_s: u64) -> u64 {
+    let mut count = 0u64
+    for event in book.rejections {
+        if event.epoch_s <= now_s && now_s - event.epoch_s < 86400 {
+            count += 1
+        }
+    }
+    count
+}
+
+pub type PromotionEvidence: codec {
+    reduced: String,
+    observed: Option[witness.DoOutcome],
+    effect_digest: Option[u64],
+    minimized: bool,
+    control_slug: String,
+    llvm_dependencies: List[String]
+}
+
+fn write_new_case(root: Dir, path: String, raw: String) -> Result[(), String] waits {
+    let mut file = std.file.open(root, path, CreateNew) ?=> |_| "cannot create new case \(path)"
+    let written = std.file.write_all(mut file, string.as_bytes(raw))
+    let closed = std.file.close(take file)
+    if result.is_err(written) || result.is_err(closed) {
+        std.file.remove(root, path) ?=> |_| "incomplete case at \(path)"
+        return Error("cannot write case \(path)")
+    }
+    Ok(())
+}
+
+pub fn promote_case(
+    root: Dir,
+    mut book: Lifecycle,
+    key: String,
+    proof: PromotionEvidence,
+    limit_bytes: u64,
+) -> Result[String, String] waits {
+    let Some(item) = map.get(book.cases, key) else {
+        return Error("untracked mechanism")
+    }
+    if item.permanent {
+        return Error("mechanism already has a permanent case")
+    }
+    let family = clone(item.signature.family)
+    let slug = clone(item.slug)
+    if !std.path.is_name(slug)
+        || !std.path.is_name(proof.control_slug)
+        || proof.control_slug == slug
+        || std.sha256.hex(string.as_bytes(proof.reduced)) != item.witness_digest {
+        return Error("expected canonical reduction and distinct control")
+    }
+    let target = witness.decode(proof.reduced, family, slug)?
+    if !proof.minimized || string.byte_len(target.source) >= limit_bytes {
+        return Error("not minimized below the source byte limit")
+    }
+    if !list.is_empty(proof.llvm_dependencies) {
+        return Error("permanent witnesses must run without LLVM")
+    }
+    let Some(raw) = read_optional(root, "generated/\(family)/\(slug).hdata")? else {
+        return Error("missing generated input")
+    }
+    let input = witness.decode(raw, family, slug)?
+    if !witness.same_oracle(input, target)
+        || string.byte_len(target.source) > string.byte_len(input.source)
+        || proof.observed != Some(clone(target.expected))
+        || proof.effect_digest != target.effect_digest {
+        return Error("reduction failed semantic parity")
+    }
+    let Some(
+        control_raw,
+    ) = read_optional(root, "cases/\(family)/\(proof.control_slug).hdata")? else {
+        return Error("missing permanent negative control")
+    }
+    let control = witness.decode(control_raw, family, proof.control_slug)?
+    if control.role != "control"
+        || control.mechanism != target.mechanism
+        || control.semantics != target.semantics
+        || control.upstream_ref != target.upstream_ref
+        || control.source == target.source {
+        return Error("unpaired negative control")
+    }
+    let path = "cases/\(family)/\(slug).hdata"
+    write_new_case(root, path, proof.reduced)?
+    let _ = map.update(
+        mut book.cases,
+        key,
+        scoped fn(mut saved: TrackedCase) {
+            saved.permanent = true
+        },
+    )
+    Ok(take path)
+}
