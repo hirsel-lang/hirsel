@@ -1,7 +1,7 @@
 # Archives and compression
 
 Measures writing and reading a ustar archive with
-[`hirsel.ai/archive`](https://github.com/hirsel-lang/archive/tree/df29f156e6c3dad4f4c4b1b6c6acfe1f64cae298),
+[`hirsel.ai/archive`](https://github.com/hirsel-lang/archive/tree/c8abeb4fdd945baf6d54db111ddf85c49380bf27),
 and zstd and gzip both ways with the standard library, beside C. The C side has a small ustar
 writer and reader in `peer.c`, and calls the system's libzstd and zlib. It is built with GCC
 `-O3 -march=x86-64-v3`.
