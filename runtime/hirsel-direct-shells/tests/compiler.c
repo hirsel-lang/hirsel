@@ -415,7 +415,7 @@ static void module_store(Word ctx) {
     give(ctx, call, p, 17);
     settle(ctx);
     give(ctx, call, p + 17, 47);
-    unsigned char head[9], ack = 1, *seen = malloc(g.size);
+    unsigned char head[9], *seen = malloc(g.size);
     Word size;
     take(ctx, call, head, 9);
     memcpy(&size, head + 1, 8);
@@ -423,15 +423,16 @@ static void module_store(Word ctx) {
     take(ctx, call, seen, size);
     assert(!memcmp(seen, p + 96, size));
     free(seen);
-    give(ctx, call, &ack, 1);
-    take(ctx, call, &ack, 1);
-    assert(ack == 1);
     finish(ctx, call);
     Guest large = guest_of(72, 0, limits[OUTPUT_BYTES] - 100);
     call = submit(ctx, COMPILE, large);
     pass(arrive(&next));
-    reply(ctx, call, OUTPUT, "", 0);
-    reply(ctx, submit(ctx, COMPILE, g), 0, p, 96);
+    unsigned char *replacement = body(large.salt, large.size);
+    reply(ctx, call, 0, replacement, 96);
+    free(replacement);
+    call = ok(begin(ctx, ADMIT));
+    request(ctx, call, p, 64);
+    reply(ctx, call, 1, "", 0);
     free(p);
 }
 

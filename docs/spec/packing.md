@@ -663,8 +663,11 @@ ends.
 designation's `output_bytes`. Storing the same binding again consumes nothing. When
 a new reply needs room, the designation drops cached replies in least recently
 used order, where issuing a reply from the cache or admitting its module is a use.
-It never drops a module that a pool holds (PACK-6), or a reply it is still sending. A
-cached reply counts in whole pages of memory, and the supervisor keeps at most 1,024. A
+The supervisor keeps a reply until it finishes sending it. The pool installs its
+own verified copy (PACK-6), so admission leaves the stored module eligible for
+eviction once the transfer finishes.
+
+A cached reply counts in whole pages of memory, and the supervisor keeps at most 1,024. A
 reply that finds no room is delivered and not kept. A dropped module's reference
 answers `NotAdmitted` at `admit_module`, and compiling the same request again
 yields the same reference, which admits and loads. `Refused(Limit(Output))` is
@@ -922,17 +925,14 @@ entry whose `signature` digest equals the digest of `F`.
 7. **Unload.** When an image's count reaches zero it is handed to the loader, which
    retires it at its next reclaim and recycles its cohort when the cohort is dead
    (PACK-4 step 5). Until that reclaim, a load of the same digest installs a new image.
-8. **Guest modules.** `compiler.admit_module` binds a module that a designation stores
-   (PACK-3) into the pool's admission table. The pool **holds** that module from a
-   successful `admit_module` until the pool has recycled its last image of the digest,
-   or until the pool closes when it never loaded one. A held module is never dropped
-   from the designation's storage, so a `code.load` of its key and entry finds its
-   bytes for as long as the pool holds it. When no pool holds a module, the
-   designation may drop it for room, least recently used first. `admit_module` with
-   a dropped module's reference answers `NotAdmitted` and gives the pool no bytes.
-   Dropping changes no installed image, slot, count or handle. Compiling the same
-   request again yields a reference equal in `key`, `digest` and `entry`, which
-   admits and loads.
+8. **Guest modules.** `compiler.admit_module` sends the designation's stored bytes
+   (PACK-3) to the pool, which verifies and installs its own copy. After sending
+   the reply the designation may drop its bytes for room. A later `admit_module`
+   with a dropped reference answers `NotAdmitted` and gives the pool no bytes.
+   The pool can still `code.load` an installed image by its key and entry.
+   Eviction from the designation changes no image, slot, count or handle in the
+   pool. Compiling the same request again yields the same `key`, `digest` and
+   `entry` and makes the module available for admission again.
 
 ## PACK-7: The import mask
 
