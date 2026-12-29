@@ -287,7 +287,6 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | [`cbor-canonical-codec`](workloads/cbor-canonical-codec/README.md) | RFC 8949 decoding, deterministic encoding and validation of 2,048 telemetry documents with `hirsel.ai/cbor` against libcbor 0.15.2 |
 | [`toml-document-parse`](workloads/toml-document-parse/README.md) | TOML 1.0 tree construction and teardown, with a second row that looks up service routes across 256 configurations, against toml++ 3.5.2 |
 | [`ini-config-parse-codec`](workloads/ini-config-parse-codec/README.md) | INI configuration parse, canonical serialization and table teardown across 4,096 documents (~32.4 MiB) plus 256 rejected malformed inputs with `hirsel.ai/ini` against `zonyitoo/rust-ini` 0.21.3 |
-| [`aws-sigv4-canonical-sign`](workloads/aws-sigv4-canonical-sign/README.md) | AWS SigV4 canonical request, cached and cold signing-key derivation, and presigned URLs across 65,536 deterministic HTTP/S3/STS tasks against awslabs/aws-c-auth 1.2.1 |
 | [`hcsv-query-startup`](workloads/hcsv-query-startup/README.md) | Pure-Hirsel hcsv CSV cold startup and streaming select/filter/stats against medialab/xan 0.61.0 over 64 small fixtures, a 23.9 MB table, and 32 negative cases |
 | `opus-dsp` | CELT transforms, pitch, comb and LPC, SILK resampling and PVQ decoding against scalar and x86 libopus |
 | [GPT-2 training](workloads/gpt2-training/) | GPT-2 FP32 forward and training steps with `hirsel.ai/math`, bit-equal to llm.c built strict and with OpenMP |
