@@ -36,7 +36,7 @@ Under `PROG-9` (`docs/spec/programs.md`), `code.identity(code.describe(f))` is `
 - **R2 — Lower modules name the root's data and nothing else of it.**
   - The root's data is a transparent type of module `"store"` whose payloads, at every depth, are independent data: numbers, text, bytes, collections of data and other transparent data types. A lower module may name such a type, construct it and match on it.
   - A lower module never names a root function, constant, handle, capability or state, directly or through an alias or a nested payload. Operations on state belong to its owner, and the root calls down into them.
-  - The types that lower modules use are in files that hold only types: `store-errors.hirsel`, `store-identity.hirsel` and `store-data.hirsel`.
+  - The types that lower modules use are in files that hold only types: `store-errors.hirsel`, `store-identity.hirsel` and `store-data.hirsel`. The functions that make and read those numbers are in the module `numbers` (`store-numbers.hirsel`).
   - `tools/ci/store_layers` checks this rule over the production sources in ordinary CI.
   - A lower module declares its own type only when the fact differs from the public one. `transfer.PreparedBase`, the base in an AP1b frame, omits the export generation that the root's value carries. `txn.TxState` behind `Tx`, `read.ReaderState` behind `Reader` and `capture.SharedState` behind `SharedCapture` are the private state of opaque handles.
   - Public compound results that carry a handle (`Outcome`, `Page`, `Served`, `Pending`, `Parked` and the like) are built at the root from internal outcomes.
