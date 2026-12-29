@@ -3337,8 +3337,9 @@ Use a fresh request for each change to a birth. The controller refuses an unknow
 birth, and a scope that is neither a group nor a registered Place, with
 `PolicyInvalidScope`.
 
-The command submits `DecideHorizonPolicy` with the identity scope, `Some(DAYS)` and the
-request. It requires a nonempty prefix with consecutive revisions from 1, verifies every
+The command submits `DecideHorizonPolicy` with `FLEETKEY`, the identity scope, `Some(DAYS)`
+and the request. A controller with another Fleet key refuses with `PolicyWrongFleet` before
+it decides or records anything. The command requires a nonempty prefix with consecutive revisions from 1, verifies every
 signature against `FLEETKEY` and the exact scope, rejects repeated signed requests and
 adjacent equal day counts, and requires the last revision to match `DAYS`. A submitted
 request that appears earlier in the prefix is inconsistent with replay. Equal days record
