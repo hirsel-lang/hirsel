@@ -9,6 +9,9 @@ scalars. CLI display width is a separate calculation.
 
 `NonAsciiFill` and `WidthOverflow` leave the output unchanged. The operation
 reserves the entire suffix under the current memory limit before appending.
+For `ByteWidth` the suffix needs exactly the larger of `width` and
+`string.byte_len(text)` bytes. With that much spare capacity the call uses
+no additional allocation, even for centered text.
 
 `format.write(mut w, "received \(count) rows")?` streams a text literal to an
 `io.Out` without allocating a result string. Each expression is evaluated

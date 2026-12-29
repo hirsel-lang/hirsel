@@ -41,13 +41,28 @@ known.
   in `parse_int`; `Error(OutOfRange)` when the run exceeds the type. A run that reaches
   the end of `b` before `end` fails with `Bounds`; a run that stops inside `b` never reads
   past its separator.
-- **Cost.** O(run length). The run is found eight bytes at a time and parsed with
-  `parse_decimal_span`'s word-at-a-time digits. Neither scan allocates.
+- **Cost.** O(run length). Scanning accumulates eight digits at a time and
+  rechecks runs longer than 19 digits for overflow. Neither scan allocates.
 
-Writing needs no `int` helper: core's interpolation formats an integer straight into
-`Bytes` with the same word-at-a-time digits. `bytebuf.write(mut out, "\(v),")` appends to a
-growing buffer, and `bytebuf.put(tail, "\(v)")` writes into a fixed buffer and returns
-`false` when the token does not fit.
+`parse_decimal_span` accepts an empty span as zero. A reversed span gives
+`Invalid(start)`. Invalid positions are absolute byte offsets. The first
+invalid or overflowing digit wins, even if a later byte would be out of bounds.
+For a complete span of 8 to 20 digits the parser can combine overlapping
+eight-byte words when every proper prefix is guaranteed to fit the limit.
+
+## Writing decimal integers
+
+`int.format_u64(value, mut digits)` and `int.format_i64(value, mut digits)`
+write ordinary decimal into the suffix of an `Inline[u8, 64]` and return
+its start offset. The prefix stays intact. The suffix holds one to twenty
+ASCII bytes, including a minus sign for negative values. Both reuse
+`int.radix_digits` and its decimal pair table.
+
+`int.push_u64(mut out, value)` and `int.push_i64(mut out, value)` append
+to a preallocated `Bytes`. They return `false` if the complete number
+doesn't fit and leave the length, contents and capacity unchanged. All four
+functions declare `noalloc`. For a growing buffer, `bytebuf.write` can
+combine a number and punctuation in one append.
 
 ```hirsel
 fn sum_tokens(row: Bytes) -> Result[i64, ParseError] {
@@ -66,6 +81,10 @@ fn write_tokens(mut out: Bytes, values: List[i64]) {
     for v in values {
         bytebuf.write(mut out, "\(v) ")
     }
+}
+
+fn write_delta(mut out: Bytes, delta: i64) -> bool noalloc {
+    int.push_i64(mut out, delta)
 }
 ```
 

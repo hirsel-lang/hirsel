@@ -29,6 +29,22 @@ lowercase digits, including leading zeros.
 write, so a `Capacity` refusal leaves `out` unchanged. The operation handles
 empty input and a nonempty output prefix.
 
+`hex.encode_into(mut out, input)` has the same lowercase output and
+declares `noalloc`. It returns `true` for empty input. If fewer than
+two bytes per input byte are available, it returns `false` and preserves
+the entire destination, including its capacity.
+
+`hex.encode_fixed(value)` returns the sixteen lowercase ASCII digits of
+a `u64` in an `Inline[u8, 16]`, most significant first. It includes
+leading zeros and allocates nothing.
+
+```hirsel
+fn append_id(mut out: Bytes, id: u64) -> bool noalloc {
+    let digits = std.hex.encode_fixed(id)
+    bytebuf.append_inline(mut out, digits, 0, 16)
+}
+```
+
 ## Owned values and strings
 
 `encode(input)` and `encode_upper(input)` return lowercase and uppercase
