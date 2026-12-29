@@ -1,0 +1,150 @@
+fn load(d: Dir, name: String) -> Result[String, String] waits {
+    let mut raw = string.new()
+    std.file.read_string(d, mut raw, name) ?=> |_| "cannot read \(name)"
+    Ok(take raw)
+}
+
+fn ipv4(name: String, s: String) -> bool {
+    if name != "ipv4" {
+        return false
+    }
+    if let Ok(V4(..)) = std.net.parse_ip(s) {
+        return true
+    }
+    false
+}
+
+fn verdict(result: Result[(), jsonschema.Failure]) -> Result[u8, String] {
+    match result {
+        Ok(_) => Ok(b'1'),
+        Error(Violation(..)) => Ok(b'0'),
+        Error(Exceeded(..)) => Error("validation exceeded budget"),
+    }
+}
+
+fn suite_trace(raw: String, mut trace: Bytes) -> Result[(), String] {
+    region r {
+        let doc = std.json.parse(r, raw) ?=> |_| "suite JSON"
+        let Arr(groups) = doc else {
+            return Error("suite must be an array")
+        }
+        if seq.len(groups) != 493 {
+            return Error("suite group count")
+        }
+        for group in groups {
+            let name = std.json.text_field(group, "name") ?=> |_| "suite name"
+            let Some(schema) = std.json.field(group, "schema") else {
+                return Error("suite schema")
+            }
+            let formats = std.json.bool_field(group, "formats") ?=> |_| "suite format mode"
+            let validator = jsonschema.compile(schema, jsonschema.defaults())
+                ?=> |e| "\(name) \(e.path) \(e.reason)"
+            list.push(mut trace, b'1')
+            let Some(Arr(tests)) = std.json.field(group, "tests") else {
+                return Error("suite tests")
+            }
+            let mut j = 0u64
+            for pair in tests {
+                let Some(data) = std.json.array_get(pair, 0) else {
+                    return Error("suite data")
+                }
+                let Some(want) = std.json.array_get(pair, 1) else {
+                    return Error("suite verdict")
+                }
+                let got = if formats {
+                    verdict(jsonschema.check(validator, data, Some(ipv4)))?
+                } else {
+                    verdict(jsonschema.check(validator, data, None))?
+                }
+                if Some(got == b'1') != std.json.as_bool(want) {
+                    return Error("suite mismatch \(name) test \(j)")
+                }
+                list.push(mut trace, got)
+                j += 1
+            }
+        }
+    }
+    Ok(())
+}
+
+fn bounds_trace(raw: String, mut trace: Bytes) -> Result[(), String] {
+    region r {
+        let doc = std.json.parse(r, raw) ?=> |_| "limit JSON"
+        let Arr(groups) = doc else {
+            return Error("limit array")
+        }
+        if seq.len(groups) != 4 {
+            return Error("limit count")
+        }
+        let mut i = 0u64
+        for pair in groups {
+            let Some(schema) = std.json.array_get(pair, 0) else {
+                return Error("limit schema")
+            }
+            let Some(value) = std.json.array_get(pair, 1) else {
+                return Error("limit value")
+            }
+            let bounds = jsonschema.Bounds(depth: 64, work: 1024)
+            let validator = jsonschema.compile(schema, bounds) ?=> |_| "limit schema refused"
+            let Error(Exceeded(kind)) = jsonschema.check(validator, value, None) else {
+                return Error("missing refusal \(i)")
+            }
+            if (i == 3) != (kind == jsonschema.Work) {
+                return Error("wrong refusal \(i)")
+            }
+            list.push(mut trace, b'1')
+            i += 1
+        }
+    }
+    Ok(())
+}
+
+fn verify(
+    d: Dir,
+    out: Stdout,
+    schemas: IndexedSpan[std.json.Json],
+    cases: std.json.Json,
+) -> Result[(), String] waits {
+    let mut trace: Bytes = list.new()
+    let mut i = 0u64
+    for schema in schemas {
+        let validator = jsonschema.compile(schema, jsonschema.defaults())
+            ?=> |e| "schema \(i) \(e.path) \(e.reason)"
+        list.push(mut trace, b'1')
+        let Some(Arr(rows)) = std.json.array_get(cases, i) else {
+            return Error("instance array")
+        }
+        if seq.len(rows) != 256 {
+            return Error("instance count")
+        }
+        let mut j = 0u64
+        for value in rows {
+            let got = verdict(jsonschema.check(validator, value, None))?
+            if (got == b'1') != (j % 2 == 0) {
+                return Error("generated mismatch \(i)/\(j)")
+            }
+            list.push(mut trace, got)
+            j += 1
+        }
+        i += 1
+    }
+    let invalid = load(d, "invalid_schemas.jsonl")?
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(invalid, at) {
+        at = next
+        if string.is_empty(line) {
+            continue
+        }
+        region r {
+            let doc = std.json.parse(r, line) ?=> |_| "invalid negative JSON"
+            if let Ok(_) = jsonschema.compile(doc, jsonschema.defaults()) {
+                return Error("accepted invalid schema \(line)")
+            }
+            list.push(mut trace, b'0')
+        }
+    }
+    suite_trace(load(d, "suite.json")?, mut trace)?
+    bounds_trace(load(d, "limits.json")?, mut trace)?
+    stdout.write(out, "\(list.len(trace)) \(std.digest.sha256_hex(trace))\n") ?=> |_| "stdout"
+    Ok(())
+}

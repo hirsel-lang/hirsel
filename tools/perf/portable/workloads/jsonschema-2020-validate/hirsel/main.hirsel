@@ -1,0 +1,126 @@
+fn compile_batch(
+    schemas: IndexedSpan[std.json.Json],
+    mut compiled: List[jsonschema.Schema],
+) -> Result[(), String] {
+    for schema in schemas {
+        let v = jsonschema.compile(schema, jsonschema.defaults())
+            ?=> |e| "compile \(e.path) \(e.reason)"
+        list.push(mut compiled, take v)
+    }
+    Ok(())
+}
+
+fn check_batch(
+    cases: std.json.Json,
+    i: u64,
+    validator: jsonschema.Schema,
+    mut trace: Bytes,
+) -> Result[(), String] {
+    let Some(Arr(rows)) = std.json.array_get(cases, i) else {
+        return Error("instance array")
+    }
+    for value in rows {
+        list.push(mut trace, verdict(jsonschema.check(validator, value, None))?)
+    }
+    Ok(())
+}
+
+fn run(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let Some(mode) = args.get(argv, 0) else {
+        return Error("operation required")
+    }
+    let fifo = match (args.get(argv, 1), args.get(argv, 2)) {
+        (Some(ctl), Some(ack)) => perf_fifo_ready(d, Some((clone(ctl), clone(ack)))),
+        (None, None) => None,
+        _ => return Error("expected control and acknowledgement paths"),
+    }
+    let raw = load(d, "schemas.json")?
+    let inputs = if mode == "drop" {
+        "[]"
+    } else {
+        load(d, "instances.json")?
+    }
+    region r {
+        let doc = std.json.parse(r, raw) ?=> |_| "schema JSON"
+        let Arr(schemas) = doc else {
+            return Error("schema array")
+        }
+        if seq.len(schemas) != 32 {
+            return Error("schema count")
+        }
+        let cases = std.json.parse(r, inputs) ?=> |_| "instance JSON"
+        if mode == "verify" {
+            return verify(d, out, schemas, cases)
+        }
+        let operations = match mode {
+            "compile" | "drop" => 1024u64,
+            "check" => 8192u64,
+            "deep-ref" => 2048u64,
+            _ => return Error("unknown operation"),
+        }
+        let mut compiled: List[jsonschema.Schema] = list.with_capacity(1024)
+        if mode != "compile" {
+            let repeats = if mode == "drop" {
+                32u64
+            } else {
+                1u64
+            }
+            for _ in 0u64 .. repeats {
+                compile_batch(schemas, mut compiled)?
+            }
+        }
+        let mut trace: Bytes = list.with_capacity(operations)
+        toggle(d, fifo, "enable\n")?
+        let start = host.mono_ns(clock)
+        match mode {
+            "compile" => for _ in 0u64 .. 32 {
+                compile_batch(schemas, mut compiled)?
+            },
+            "drop" => list.clear(mut compiled),
+            "check" => for i in 0u64 .. 32 {
+                check_batch(cases, i, compiled[i], mut trace)?
+            },
+            "deep-ref" => for _ in 0u64 .. 8 {
+                check_batch(cases, 0, compiled[0], mut trace)?
+            },
+            _ => return Error("unknown operation"),
+        }
+        let elapsed = host.mono_ns(clock) - start
+        toggle(d, fifo, "disable\n")?
+        if mode == "compile" {
+            for i in 0u64 .. list.len(compiled) {
+                let Some(batch) = std.json.array_get(cases, i % 32) else {
+                    return Error("batch")
+                }
+                let Some(value) = std.json.array_get(batch, i % 2) else {
+                    return Error("instance")
+                }
+                list.push(mut trace, verdict(jsonschema.check(compiled[i], value, None))?)
+            }
+        }
+        let digest = if mode == "drop" {
+            if !list.is_empty(compiled) {
+                return Error("retained validators")
+            }
+            std.digest.sha256_hex(string.as_bytes(raw))
+        } else {
+            if list.len(trace) != operations {
+                return Error("wrong operation count")
+            }
+            std.digest.sha256_hex(trace)
+        }
+        stdout.write(
+            out, "{\"operations\":\(operations),\"digest\":\"\(digest)\",\"kernel_ns\":\(elapsed)}\n",
+        )
+            ?=> |_| "stdout"
+    }
+    Ok(())
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), Exit] waits {
+    if let Error(why) = run(argv, d, clock, out) {
+        let _ = stdout.write(out, "\(why)\n")
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}

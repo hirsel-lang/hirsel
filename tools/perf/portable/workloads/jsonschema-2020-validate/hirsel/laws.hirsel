@@ -1,0 +1,424 @@
+// Hand-derived laws adapted from hirsel-lang/jsonschema.
+type Got = Valid | Violated(String) | Spent(jsonschema.Bound) | Refused(String) | Unparsed
+
+fn run(
+    schema: String,
+    data: String,
+    bounds: jsonschema.Bounds,
+    format: Option[scoped fn(String, String) -> bool],
+) -> Got {
+    region r {
+        let Ok(document) = std.json.parse(r, schema) else {
+            return Unparsed
+        }
+        let Ok(value) = std.json.parse(r, data) else {
+            return Unparsed
+        }
+        let compiled = match jsonschema.compile(document, bounds) {
+            Ok(take s) => s,
+            Error(invalid) => return Refused(string.from(invalid.path)),
+        }
+        match jsonschema.check(compiled, value, format) {
+            Ok(_) => Valid,
+            Error(Violation(path: path, reason: _)) => Violated(string.from(path)),
+            Error(Exceeded(which)) => Spent(which),
+        }
+    }
+}
+
+fn show(got: Got) -> String {
+    match got {
+        Valid => "valid",
+        Violated(path) => "a violation at `\(path)`",
+        Spent(Depth) => "the depth bound",
+        Spent(Work) => "the work bound",
+        Refused(path) => "an invalid schema at `\(path)`",
+        Unparsed => "JSON that std.json refuses",
+    }
+}
+
+fn want(got: Got, wanted: Got, label: String) -> Result[(), String] {
+    let same = match (view got, view wanted) {
+        (Valid, Valid) => true,
+        (Violated(a), Violated(b)) => a == b,
+        (Spent(a), Spent(b)) => a == b,
+        (Refused(a), Refused(b)) => a == b,
+        (
+            Valid | Violated(..) | Spent(..) | Refused(..) | Unparsed,
+            Valid | Violated(..) | Spent(..) | Refused(..) | Unparsed
+        ) => false,
+    }
+    if same {
+        Ok(())
+    } else {
+        Error("\(label): got \(show(got)), want \(show(wanted))")
+    }
+}
+
+fn limits(depth: u64, work: u64) -> jsonschema.Bounds {
+    jsonschema.Bounds(depth, work)
+}
+
+/// JS-2. A `$ref` cycle that consumes no input stops at the depth bound. A recursive
+/// schema that consumes input needs one level for each `properties` and each `$ref`.
+@test
+fn js2_ref_cycle_stops_at_depth() -> Result[(), String] {
+    want(run("{\"$ref\":\"#\"}", "1", jsonschema.defaults(), None), Spent(Depth), "self reference")?
+    want(
+        run(
+            "{\"$defs\":{\"a\":{\"$ref\":\"#/$defs/b\"},\"b\":{\"$ref\":\"#/$defs/a\"}},\"$ref\":\"#/$defs/a\"}",
+            "1",
+            jsonschema.defaults(),
+            None,
+        ),
+        Spent(Depth),
+        "two-step cycle",
+    )?
+    // Not even `not` turns the bound into a verdict.
+    want(
+        run("{\"not\":{\"$ref\":\"#\"}}", "1", jsonschema.defaults(), None),
+        Spent(Depth),
+        "cycle under not",
+    )?
+    // Levels: root 1, `next` 2, `$ref` 3, `next` 4, `$ref` 5.
+    let list_schema = "{\"properties\":{\"next\":{\"$ref\":\"#\"}}}"
+    let two_links = "{\"next\":{\"next\":{}}}"
+    want(run(list_schema, two_links, limits(5, 1000), None), Valid, "depth 5")?
+    want(run(list_schema, two_links, limits(4, 1000), None), Spent(Depth), "depth 4")
+}
+
+/// JS-2. Ten nested `oneOf` keywords with two branches each apply 2^11 - 1 schemas to the
+/// value. With the unit for the value itself that is 2048 units. Both innermost branches
+/// accept, so every level fails.
+@test
+fn js2_nested_one_of_stops_at_work() -> Result[(), String] {
+    let mut schema: String = string.from("true")
+    let mut level: u64 = 0
+    while level < 10 {
+        let next = "{\"oneOf\":[\(schema),\(schema)]}"
+        schema = next
+        level += 1
+    }
+    want(run(schema, "null", limits(64, 2048), None), Violated(""), "work 2048")?
+    want(run(schema, "null", limits(64, 2047), None), Spent(Work), "work 2047")?
+    // The value alone costs one unit for each of its six values: two arrays and four numbers.
+    want(
+        run("true", "[1,[2,3],4]", limits(64, 6), None),
+        Spent(Work),
+        "six values, no application",
+    )?
+    want(run("true", "[1,[2,3],4]", limits(64, 7), None), Valid, "six values and one application")
+}
+
+/// JS-5. A `$ref` that names another document is an invalid schema at the keyword.
+@test
+fn js5_external_ref_is_refused() -> Result[(), String] {
+    want(
+        run("{\"$ref\":\"https://example.com/schema.json\"}", "1", jsonschema.defaults(), None),
+        Refused("/$ref"),
+        "absolute URI",
+    )?
+    want(
+        run(
+            "{\"properties\":{\"a\":{\"$ref\":\"other.json#/$defs/a\"}}}",
+            "1",
+            jsonschema.defaults(),
+            None,
+        ),
+        Refused("/properties/a/$ref"),
+        "relative URI",
+    )?
+    want(
+        run(
+            "{\"$id\":\"https://example.com/root\",\"$ref\":\"https://example.com/root\"}",
+            "1",
+            jsonschema.defaults(),
+            None,
+        ),
+        Refused("/$ref"),
+        "the root's own $id",
+    )?
+    want(
+        run("{\"$ref\":\"#/enum/0\",\"enum\":[true]}", "1", jsonschema.defaults(), None),
+        Refused("/$ref"),
+        "pointer to a value that is not a schema",
+    )?
+    want(
+        run(
+            "{\"$defs\":{\"a b\":{\"type\":\"null\"}},\"$ref\":\"#/$defs/a%20b\"}",
+            "1",
+            jsonschema.defaults(),
+            None,
+        ),
+        Violated(""),
+        "percent escape",
+    )?
+    // A malformed escape is refused, never read as the literal text that holds it: each
+    // `$defs` member below is named by the bytes of its `$ref`, so a lenient decoder resolves.
+    want(
+        run("{\"$defs\":{\"%2\":true},\"$ref\":\"#/$defs/%2\"}", "1", jsonschema.defaults(), None),
+        Refused("/$ref"),
+        "truncated escape",
+    )?
+    want(
+        run(
+            "{\"$defs\":{\"%ZZ\":true},\"$ref\":\"#/$defs/%ZZ\"}",
+            "1",
+            jsonschema.defaults(),
+            None,
+        ),
+        Refused("/$ref"),
+        "escape that is not hex",
+    )?
+    want(
+        run("{\"$defs\":{\"a\":true},\"$ref\":\"#/$defs/a%FF\"}", "1", jsonschema.defaults(), None),
+        Refused("/$ref"),
+        "escape that is not UTF-8",
+    )
+}
+
+/// JS-8. The first error is reported as a JSON Pointer, with `~0` and `~1` escapes.
+@test
+fn js8_first_error_path() -> Result[(), String] {
+    let nested =
+        "{\"properties\":{\"a/b\":{\"items\":{\"type\":\"string\"}},\"m~n\":{\"type\":\"null\"}}}"
+    want(
+        run(nested, "{\"a/b\":[\"x\",1,2]}", jsonschema.defaults(), None),
+        Violated("/a~1b/1"),
+        "second array element",
+    )?
+    want(
+        run(nested, "{\"m~n\":0,\"a/b\":[0]}", jsonschema.defaults(), None),
+        Violated("/m~0n"),
+        "first member in instance order",
+    )?
+    want(
+        run(
+            "{\"required\":[\"a\"],\"properties\":{\"b\":false}}",
+            "{\"b\":1}",
+            jsonschema.defaults(),
+            None,
+        ),
+        Violated(""),
+        "required before properties",
+    )?
+    want(
+        run("{\"additionalProperties\":false}", "{\"x\":1}", jsonschema.defaults(), None),
+        Violated("/x"),
+        "forbidden member",
+    )?
+    want(
+        run(
+            "{\"items\":{\"anyOf\":[{\"type\":\"null\"},{\"items\":false}]}}",
+            "[null,[],[1]]",
+            jsonschema.defaults(),
+            None,
+        ),
+        Violated("/2"),
+        "anyOf reports at its value",
+    )?
+    want(
+        run(
+            "{\"properties\":{\"a~b\":{\"allOf\":[true,{\"uniqueItems\":1}]}}}",
+            "1",
+            jsonschema.defaults(),
+            None,
+        ),
+        Refused("/properties/a~0b/allOf/1/uniqueItems"),
+        "non-boolean uniqueItems",
+    )?
+    want(
+        run(
+            "{\"type\":\"object\",\"minLength\":-1,\"maxItems\":1.5}",
+            "1",
+            jsonschema.defaults(),
+            None,
+        ),
+        Refused("/minLength"),
+        "first malformed keyword",
+    )?
+    want(
+        run("{\"$defs\":{\"a\":{\"type\":\"strin\"}}}", "1", jsonschema.defaults(), None),
+        Refused("/$defs/a/type"),
+        "unused definition",
+    )?
+    want(
+        run("{\"$defs\":{\"a\":{\"$id\":\"b\"}}}", "1", jsonschema.defaults(), None),
+        Refused("/$defs/a/$id"),
+        "nested $id",
+    )?
+    want(
+        run("{\"items\":{\"enum\":[1],\"enum\":[2]}}", "1", jsonschema.defaults(), None),
+        Refused("/items"),
+        "repeated keyword",
+    )?
+    want(
+        run("true", "{\"a\":[{\"b\":1,\"b\":2}]}", jsonschema.defaults(), None),
+        Violated("/a/0"),
+        "repeated member name in the instance",
+    )?
+    want(
+        run("true", "[0,1e-1234567890]", jsonschema.defaults(), None),
+        Violated("/1"),
+        "ten exponent digits",
+    )?
+    want(
+        run("{\"maximum\":1e-000000000999999999}", "[]", jsonschema.defaults(), None),
+        Valid,
+        "nine exponent digits",
+    )
+}
+
+fn custom_date(name: String, value: String) -> bool {
+    name == "custom-date" && value == "2026-02-28"
+}
+
+fn never(name: String, value: String) -> bool {
+    false
+}
+
+/// JS-6. `format` accepts every string without a check, and asks the caller's check with
+/// the keyword's value and the string when there is one.
+@test
+fn js6_format_is_the_callers_check() -> Result[(), String] {
+    let schema = "{\"properties\":{\"due\":{\"type\":\"string\",\"format\":\"custom-date\"}}}"
+    want(run(schema, "{\"due\":\"2026-02-30\"}", jsonschema.defaults(), None), Valid, "no check")?
+    want(
+        run(schema, "{\"due\":\"2026-02-30\"}", jsonschema.defaults(), Some(custom_date)),
+        Violated("/due"),
+        "check refuses",
+    )?
+    want(
+        run(schema, "{\"due\":\"2026-02-28\"}", jsonschema.defaults(), Some(custom_date)),
+        Valid,
+        "check accepts",
+    )?
+    want(
+        run("{\"format\":\"custom-date\"}", "20260228", jsonschema.defaults(), Some(never)),
+        Valid,
+        "not a string",
+    )?
+    want(
+        run("{\"not\":{\"format\":\"x\"}}", "\"a\"", jsonschema.defaults(), Some(never)),
+        Valid,
+        "check consulted under not",
+    )
+}
+
+/// JS-6a. A pattern the regex package refuses is invalid at the keyword, and so is one whose
+/// program passes the package's size limit. A search pays, for each started 256 bytes of
+/// string, one unit per started KiB of program; `a` and `^b` compile to under 1 KiB.
+@test
+fn js6a_pattern_refusals_and_charge() -> Result[(), String] {
+    want(
+        run("{\"items\":{\"pattern\":\"a(?=b)\"}}", "[]", jsonschema.defaults(), None),
+        Refused("/items/pattern"),
+        "look-ahead",
+    )?
+    want(
+        run("{\"pattern\":\"(a)\\\\1\"}", "1", jsonschema.defaults(), None),
+        Refused("/pattern"),
+        "backreference",
+    )?
+    want(
+        run("{\"pattern\":\"a{1000}{1000}\"}", "1", jsonschema.defaults(), None),
+        Refused("/pattern"),
+        "size limit",
+    )?
+    want(
+        run("{\"pattern\":7}", "1", jsonschema.defaults(), None),
+        Refused("/pattern"),
+        "not a string",
+    )?
+    want(run("{\"pattern\":\"b\"}", "\"abc\"", jsonschema.defaults(), None), Valid, "unanchored")?
+    want(
+        run("{\"items\":{\"pattern\":\"^b\"}}", "[\"abc\"]", jsonschema.defaults(), None),
+        Violated("/0"),
+        "anchored miss",
+    )?
+    // ECMA-262 word boundaries are ASCII: `é` is not a word character, so `\ba` matches
+    // in `éa`, and `\Ba` matches in `ba` but not in `éa`.
+    want(
+        run("{\"pattern\":\"\\\\ba\"}", "\"\\u00e9a\"", jsonschema.defaults(), None),
+        Valid,
+        "ASCII word boundary",
+    )?
+    want(
+        run("{\"pattern\":\"\\\\Ba\"}", "\"ba\"", jsonschema.defaults(), None),
+        Valid,
+        "ASCII non-boundary",
+    )?
+    want(
+        run("{\"pattern\":\"\\\\Ba\"}", "\"\\u00e9a\"", jsonschema.defaults(), None),
+        Violated(""),
+        "ASCII non-boundary after a non-ASCII letter",
+    )?
+    want(
+        run(
+            "{\"items\":{\"properties\":{\"a\":{\"pattern\":\"^[0-9]+$\"},\"b\":{\"pattern\":\"\u{e9}x\"}}}}",
+            "[{\"a\":\"1\",\"b\":\"\u{e9}x\"},{\"a\":\"22\",\"b\":\"a\u{e9}x\"},{\"b\":\"\u{e9}xx\",\"a\":\"3\"},{\"a\":\"4\",\"b\":\"ex\"}]",
+            jsonschema.defaults(),
+            None,
+        ),
+        Violated("/3/b"),
+        "each pattern over several strings",
+    )?
+    // One unit for the value and one for the application; the search costs the third.
+    want(run("{\"pattern\":\"a\"}", "\"a\"", limits(64, 3), None), Valid, "three units")?
+    want(run("{\"pattern\":\"a\"}", "\"a\"", limits(64, 2), None), Spent(Work), "two units")
+}
+
+/// JS-4. `$id` is accepted at the root only without `#`, so a fragment there is an invalid
+/// schema at the keyword, and the same `$id` without it compiles.
+@test
+fn js4_root_id_with_a_fragment_is_refused() -> Result[(), String] {
+    want(
+        run("{\"$id\":\"https://example.com/root#a\"}", "1", jsonschema.defaults(), None),
+        Refused("/$id"),
+        "named fragment",
+    )?
+    want(
+        run("{\"$id\":\"https://example.com/root#\"}", "1", jsonschema.defaults(), None),
+        Refused("/$id"),
+        "empty fragment",
+    )?
+    want(
+        run("{\"$id\":\"https://example.com/root\"}", "1", jsonschema.defaults(), None),
+        Valid,
+        "no fragment",
+    )
+}
+
+/// JS-2. `compile` holds the schema document to the depth bound: with depth 3 the root and
+/// two levels of `items` compile, and a third level is invalid at that subschema. The
+/// instance `1` never reaches `items`, so only `compile` can refuse.
+@test
+fn js2_compile_stops_at_depth() -> Result[(), String] {
+    let three = "{\"items\":{\"items\":true}}"
+    let four = "{\"items\":{\"items\":{\"items\":true}}}"
+    want(run(three, "1", limits(3, 1000), None), Valid, "three levels, depth 3")?
+    want(
+        run(four, "1", limits(3, 1000), None),
+        Refused("/items/items/items"),
+        "four levels, depth 3",
+    )?
+    want(run(four, "1", limits(4, 1000), None), Valid, "four levels, depth 4")
+}
+
+/// JS-6a. ECMA-262 `.` excludes all four line terminators: `\n`, `\r`, U+2028 and U+2029.
+/// The regex package's own `.` excludes only `\n`, so each of the other three needs the
+/// rewrite. A tab and U+0085 are not line terminators in ECMA-262.
+@test
+fn js6a_dot_excludes_every_line_terminator() -> Result[(), String] {
+    let schema = "{\"pattern\":\"^a.b$\"}"
+    want(run(schema, "\"a\\nb\"", jsonschema.defaults(), None), Violated(""), "LF")?
+    want(run(schema, "\"a\\rb\"", jsonschema.defaults(), None), Violated(""), "CR")?
+    want(run(schema, "\"a\\u2028b\"", jsonschema.defaults(), None), Violated(""), "LINE SEPARATOR")?
+    want(
+        run(schema, "\"a\\u2029b\"", jsonschema.defaults(), None),
+        Violated(""),
+        "PARAGRAPH SEPARATOR",
+    )?
+    want(run(schema, "\"a\\tb\"", jsonschema.defaults(), None), Valid, "tab")?
+    want(run(schema, "\"a\\u0085b\"", jsonschema.defaults(), None), Valid, "NEXT LINE")
+}

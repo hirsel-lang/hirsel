@@ -1,0 +1,310 @@
+// Additional 2020-12 applicators for the linked, single-resource corpus.
+fn draft_keyword(
+    k: String,
+    v: std.json.Json,
+    mut node: Node,
+    mut c: Compiler,
+    level: u64,
+) -> Result[(), Invalid] {
+    match k {
+        "uniqueItems" => {
+            let Some(flag) = std.json.as_bool(v) else {
+                return Error(bad(c, "expected boolean"))
+            }
+            node.unique = flag
+        },
+        "multipleOf" => {
+            let Some(n) = limit(v, c)? else {
+                return Error(bad(c, "expected number"))
+            }
+            if n.value.negative || list.is_empty(n.value.digits) || list.len(n.value.digits) > 18 {
+                return Error(bad(c, "expected positive divisor with up to 18 digits"))
+            }
+            node.multiple = Some(clone(n))
+        },
+        "minContains" => {
+            node.min_contains = count(v, c)?
+        },
+        "maxContains" => {
+            node.max_contains = count(v, c)?
+        },
+        "minProperties" => {
+            node.min_properties = count(v, c)?
+        },
+        "maxProperties" => {
+            node.max_properties = count(v, c)?
+        },
+        "contains" => {
+            node.contains = Some(build(v, mut c, level + 1)?)
+        },
+        "propertyNames" => {
+            node.names = Some(build(v, mut c, level + 1)?)
+        },
+        "unevaluatedItems" => {
+            node.unevaluated_items = Some(build(v, mut c, level + 1)?)
+        },
+        "unevaluatedProperties" => {
+            node.unevaluated_properties = Some(build(v, mut c, level + 1)?)
+        },
+        "if" => {
+            node.condition = Some(build(v, mut c, level + 1)?)
+        },
+        "then" => {
+            node.yes = Some(build(v, mut c, level + 1)?)
+        },
+        "else" => {
+            node.no = Some(build(v, mut c, level + 1)?)
+        },
+        "dependentSchemas" | "patternProperties" | "dependentRequired" => {
+            let Obj(ms) = v else {
+                return Error(bad(c, "expected object"))
+            }
+            for m in ms {
+                let key = text.as_string(m.key)
+                if k == "dependentRequired" {
+                    let Arr(names) = m.value else {
+                        return Error(bad(c, "expected array"))
+                    }
+                    for name in names {
+                        let Str(n) = name else {
+                            return Error(bad(c, "expected name"))
+                        }
+                        list.push(
+                            mut node.dependent_required,
+                            (string.from(key), string.from(text.as_string(n))),
+                        )
+                    }
+                } else {
+                    let base = string.byte_len(c.path)
+                    std.json_schema.pointer_token(mut c.path, key)
+                    let child = build(m.value, mut c, level + 1)?
+                    string.truncate(mut c.path, base)
+                    if k == "patternProperties" {
+                        let p = pattern(key, c)?
+                        list.push(mut node.pattern_properties, (list.len(c.patterns), child))
+                        list.push(mut c.patterns, take p)
+                    } else {
+                        list.push(mut node.dependencies, (string.from(key), child))
+                    }
+                }
+            }
+        },
+        _ => return Error(bad(c, "unsupported keyword \(k)")),
+    }
+    Ok(())
+}
+
+fn multiple(x: Decimal, d: Decimal, mut run: Run) -> Result[bool, Stop] {
+    if list.is_empty(x.digits) {
+        return Ok(true)
+    }
+    if x.scale < d.scale {
+        return Ok(false)
+    }
+    let divisor = result.unwrap(int.parse_decimal_span(d.digits, 0, list.len(d.digits), U64_MAX))
+    let mut remainder = 0u64
+    for digit in x.digits {
+        remainder = (remainder * 10 + int.widen(digit - b'0')) % divisor
+    }
+    for _ in d.scale .. x.scale {
+        if remainder == 0 {
+            break
+        }
+        spend(mut run, 1)?
+        remainder = remainder * 10 % divisor
+    }
+    Ok(remainder == 0)
+}
+
+// Annotations belong to one instance location. A failed trial must not
+// contribute evaluated names or indices to its parent.
+type Marks {
+    track: bool,
+    seen: List[u64],
+}
+
+fn mark(mut marks: Marks, i: u64) {
+    if marks.track {
+        list.push(mut marks.seen, i)
+    }
+}
+
+fn trial(
+    s: Schema,
+    at: u64,
+    x: std.json.Json,
+    mut marks: Marks,
+    format: Option[scoped fn(String, String) -> bool],
+    mut run: Run,
+    level: u64,
+) -> Result[bool, Stop] {
+    run.quiet += 1
+    let got = evaluate(s, at, x, mut marks, format, mut run, level)
+    run.quiet -= 1
+    match got {
+        Ok(_) => Ok(true),
+        Error(Failed) => Ok(false),
+        Error(Spent(bound)) => Error(Spent(bound)),
+    }
+}
+
+fn evaluate(
+    s: Schema,
+    at: u64,
+    x: std.json.Json,
+    mut parent: Marks,
+    format: Option[scoped fn(String, String) -> bool],
+    mut run: Run,
+    level: u64,
+) -> Result[(), Stop] {
+    if level > s.depth {
+        return Error(Spent(Depth))
+    }
+    spend(mut run, 1)?
+    let node = s.nodes[at]
+    let mut marks = Marks(
+        track: parent.track
+            || node.unevaluated_properties != None
+            || node.unevaluated_items != None,
+        seen: list.new(),
+    )
+    keywords(s, node, x, mut marks, format, mut run, level)?
+    if let Some(rule) = node.unevaluated_properties {
+        if let Obj(ms) = x {
+            let mut i = 0u64
+            for m in ms {
+                spend(mut run, list.len(marks.seen) + 1)?
+                if !list.contains(marks.seen, i) {
+                    apply(s, rule, m.value, format, mut run, level + 1)?
+                    mark(mut marks, i)
+                }
+                i += 1
+            }
+        }
+    }
+    if let Some(rule) = node.unevaluated_items {
+        if let Arr(xs) = x {
+            let mut i = 0u64
+            for item in xs {
+                spend(mut run, list.len(marks.seen) + 1)?
+                if !list.contains(marks.seen, i) {
+                    apply(s, rule, item, format, mut run, level + 1)?
+                    mark(mut marks, i)
+                }
+                i += 1
+            }
+        }
+    }
+    if parent.track {
+        list.extend(mut parent.seen, marks.seen)
+    }
+    Ok(())
+}
+
+fn check_items(
+    s: Schema,
+    node: Node,
+    xs: IndexedSpan[std.json.Json],
+    mut marks: Marks,
+    format: Option[scoped fn(String, String) -> bool],
+    mut run: Run,
+    level: u64,
+) -> Result[(), Stop] {
+    if node.unique {
+        let mut i = 0u64
+        for item in xs {
+            if i > 0 {
+                let value = own_value(item)
+                for j in 0u64 .. i {
+                    if equal(value, option.unwrap(indexed.get(xs, j)), mut run)? {
+                        return fails(mut run, "duplicate item")
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+    if let Some(test) = node.contains {
+        let mut found = 0u64
+        let mut i = 0u64
+        for item in xs {
+            if accepts(s, test, item, format, mut run, level + 1)? {
+                found += 1
+                mark(mut marks, i)
+            }
+            i += 1
+        }
+        if found < option.unwrap_or(node.min_contains, 1)
+            || found > option.unwrap_or(node.max_contains, U64_MAX) {
+            return fails(mut run, "contains count outside bounds")
+        }
+    }
+    Ok(())
+}
+
+fn check_members[in a](
+    s: Schema,
+    node: Node,
+    ms: IndexedSpan[std.json.Member] in a,
+    mut marks: Marks,
+    format: Option[scoped fn(String, String) -> bool],
+    mut run: Run,
+    level: u64,
+) -> Result[(), Stop] {
+    if seq.len(ms) < option.unwrap_or(node.min_properties, 0)
+        || seq.len(ms) > option.unwrap_or(node.max_properties, U64_MAX) {
+        return fails(mut run, "property count outside bounds")
+    }
+    for (name, required) in node.dependent_required {
+        spend(mut run, seq.len(ms) + 1)?
+        if option.is_some(std.json.find(ms, name)) && option.is_none(std.json.find(ms, required)) {
+            return fails(mut run, "missing dependent property")
+        }
+    }
+    if !node.has_properties
+        && node.additional == None
+        && node.names == None
+        && list.is_empty(node.pattern_properties) {
+        return Ok(())
+    }
+    let mut i = 0u64
+    for m in ms {
+        spend(mut run, 1)?
+        let key = text.as_string(m.key)
+        if let Some(rule) = node.names {
+            region r {
+                let name = result.unwrap(std.json.parse(r, std.json.quote(key)))
+                apply(s, rule, name, format, mut run, level + 1)?
+            }
+        }
+        let mut matched = false
+        for (index, rule) in node.pattern_properties {
+            let p = s.patterns[index]
+            spend(mut run, int.saturating_mul(p.cost, string.byte_len(key) / STRING_UNIT + 1))?
+            if searches(mut run, p.re, index, key) {
+                matched = true
+                apply(s, rule, m.value, format, mut run, level + 1)?
+            }
+        }
+        let named: Option[u64] = option.copied(map.get(node.properties, key))
+        let rule = if named != None || matched {
+            named
+        } else {
+            node.additional
+        }
+        if let Some(at) = rule {
+            matched = true
+            if let Error(stop) = apply(s, at, m.value, format, mut run, level + 1) {
+                if let (0, Failed) = (run.quiet, view stop) {
+                    std.json_schema.pointer_token(mut run.path, key)
+                }
+                return Error(stop)
+            }
+        }
+        if matched {
+            mark(mut marks, i)
+        }
+        i += 1
+    }
+    Ok(())
+}

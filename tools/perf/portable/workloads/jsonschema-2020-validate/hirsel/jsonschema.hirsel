@@ -1,0 +1,1480 @@
+//! Bounded JSON Schema 2020-12 validator for schemas loaded at run time.
+
+// JS-1 to JS-9 refer to the upstream design at the revision pinned in the workload README.
+const MAX_DEPTH: u64 = 64
+
+const DEFAULT_WORK: u64 = 1000000
+
+const U64_MAX: u64 = 18446744073709551615
+
+// Bytes of string that one work unit pays for (JS-2).
+const STRING_UNIT: u64 = 256
+
+// Bytes of compiled pattern program that one unit per searched block pays for (JS-2).
+const PROGRAM_UNIT: u64 = 1024
+
+const T_NULL: u8 = 1
+
+const T_BOOLEAN: u8 = 2
+
+const T_OBJECT: u8 = 4
+
+const T_ARRAY: u8 = 8
+
+const T_NUMBER: u8 = 16
+
+const T_STRING: u8 = 32
+
+const T_INTEGER: u8 = 64
+
+const KIND_OBJECT: u8 = 0
+
+const KIND_TRUE: u8 = 1
+
+const KIND_FALSE: u8 = 2
+
+/// JS-2. The limits of one schema. `depth` above 64 is read as 64.
+pub type Bounds {
+    depth: u64,
+    work: u64,
+}
+
+/// JS-8. An error in the schema document. `path` is a JSON Pointer into it.
+pub type Invalid {
+    path: String,
+    reason: String,
+}
+
+/// JS-2. The bound a check reached.
+pub type Bound: key = Depth | Work
+
+/// JS-8. Why a check did not accept a value. `Violation.path` is a JSON Pointer into the
+/// instance. `Exceeded` is not a verdict on the value.
+pub type Failure = Violation(path: String, reason: String) | Exceeded(Bound)
+
+// An exact decimal: digits without leading or trailing zeros, times ten to the `scale`.
+// `top` is the power of ten just above the first digit. Zero has no digits.
+type Decimal: shareable + send {
+    negative: bool,
+    digits: Bytes,
+    scale: i64,
+    top: i64,
+}
+
+type Limit: shareable + send {
+    spelling: String,
+    value: Decimal,
+}
+
+type Pair: shareable + send {
+    key: String,
+    value: Value,
+}
+
+// An owned copy of a `const` or `enum` value from the schema document.
+type Value: shareable + send =
+    VNull
+    | VFalse
+    | VTrue
+    | VNum(Decimal)
+    | VStr(String)
+    | VArr(List[Value])
+    | VObj(List[Pair])
+
+// One compiled subschema. Subschemas are named by their index in `Schema.nodes`.
+type Node: shareable + send {
+    kind: u8,
+    typed: bool,
+    types: u8,
+    constant: Option[Value],
+    choices: Option[List[Value]],
+    minimum: Option[Limit],
+    maximum: Option[Limit],
+    above: Option[Limit],
+    below: Option[Limit],
+    min_length: Option[u64],
+    max_length: Option[u64],
+    pattern: Option[u64],
+    format: Option[String],
+    min_items: Option[u64],
+    max_items: Option[u64],
+    prefix: List[u64],
+    items: Option[u64],
+    required: List[String],
+    has_properties: bool,
+    properties: Map[String, u64],
+    additional: Option[u64],
+    target: Option[u64],
+    all_of: List[u64],
+    any_of: List[u64],
+    one_of: List[u64],
+    negated: Option[u64],
+    unique: bool,
+    multiple: Option[Limit],
+    contains: Option[u64],
+    min_contains: Option[u64],
+    max_contains: Option[u64],
+    unevaluated_items: Option[u64],
+    unevaluated_properties: Option[u64],
+    min_properties: Option[u64],
+    max_properties: Option[u64],
+    names: Option[u64],
+    pattern_properties: List[(u64, u64)],
+    dependencies: List[(String, u64)],
+    dependent_required: List[(String, String)],
+    condition: Option[u64],
+    yes: Option[u64],
+    no: Option[u64],
+}
+
+// JS-6a. One compiled `pattern`. `cost` is the work units per started 256 bytes searched.
+type Pattern: shareable + send {
+    re: regex.Regex,
+    source: String,
+    cost: u64,
+}
+
+/// JS-1. A compiled schema. It owns its tables and borrows nothing from the document.
+pub opaque type Schema: shareable + send {
+    nodes: List[Node],
+    patterns: List[Pattern],
+    depth: u64,
+    work: u64,
+}
+
+type Pending {
+    node: u64,
+    target: String,
+    path: String,
+}
+
+type Compiler {
+    nodes: List[Node],
+    patterns: List[Pattern],
+    places: Map[String, u64],
+    pending: List[Pending],
+    path: String,
+    depth: u64,
+}
+
+type Scan = Clean | Flaw(String) | Tired
+
+type Stop = Failed | Spent(Bound)
+
+type Run {
+    path: String,
+    left: u64,
+    quiet: u64,
+    reason: String,
+    // One bit per pattern that has met a string; those from the 64th on share the last.
+    met: u64,
+    // The search scratch of each pattern that has met two.
+    scratch: List[Option[regex.Cache]],
+}
+
+/// JS-2. Depth 64 and one million work units.
+pub fn defaults() -> Bounds {
+    Bounds(depth: MAX_DEPTH, work: DEFAULT_WORK)
+}
+
+fn byte_at(s: String, i: u64) -> u8 {
+    string.as_bytes(s)[i]
+}
+
+// JS-7. Whether the exponent of a JSON number has at most nine significant digits.
+fn exponent_fits(s: String) -> bool {
+    let data = string.as_bytes(s)
+    let size = list.len(data)
+    let Some(marker) = list.find_byte2(data, 0, size, b'e', b'E') else {
+        return true
+    }
+    let mut i = marker + 1
+    if byte_at(s, i) == b'-' || byte_at(s, i) == b'+' {
+        i += 1
+    }
+    while i < size && byte_at(s, i) == b'0' {
+        i += 1
+    }
+    size - i <= 9
+}
+
+// JS-7. Reads a JSON number whose exponent fits.
+fn to_decimal(s: String) -> Decimal {
+    let size = string.byte_len(s)
+    let mut digits: Bytes = list.new()
+    let minus = byte_at(s, 0) == b'-'
+    let mut i: u64 = if minus {
+        1
+    } else {
+        0
+    }
+    let mut fractional = false
+    let mut scale: i64 = 0
+    while i < size && byte_at(s, i) != b'e' && byte_at(s, i) != b'E' {
+        let byte = byte_at(s, i)
+        if byte == b'.' {
+            fractional = true
+        } else {
+            if fractional {
+                scale -= 1
+            }
+            if byte != b'0' || list.len(digits) != 0 {
+                list.push(mut digits, byte)
+            }
+        }
+        i += 1
+    }
+    while list.len(digits) != 0 && digits[list.len(digits) - 1] == b'0' {
+        let _ = list.pop(mut digits)
+        scale += 1
+    }
+    if list.len(digits) == 0 {
+        return Decimal(negative: false, digits: take digits, scale: 0, top: 0)
+    }
+    if i < size {
+        i += 1
+        let mut sign: i64 = 1
+        if byte_at(s, i) == b'-' {
+            sign = -1
+            i += 1
+        } else if byte_at(s, i) == b'+' {
+            i += 1
+        }
+        let magnitude = result
+            .unwrap(int.parse_decimal_span(string.as_bytes(s), i, size, 999999999))
+        let exponent: i64 = int.narrow(magnitude)
+        scale += sign * exponent
+    }
+    let width: i64 = int.narrow(list.len(digits))
+    let top = scale + width
+    Decimal(negative: minus, digits: take digits, scale, top)
+}
+
+// JS-7. Exact order of two decimals.
+fn compare(a: Decimal, b: Decimal) -> Order {
+    if a.negative != b.negative {
+        return if a.negative {
+            Less
+        } else {
+            Greater
+        }
+    }
+    let a_zero = list.len(a.digits) == 0
+    let b_zero = list.len(b.digits) == 0
+    let size: Order = if a_zero || b_zero {
+        if a_zero && b_zero {
+            Equal
+        } else if a_zero {
+            Less
+        } else {
+            Greater
+        }
+    } else if a.top != b.top {
+        if a.top < b.top {
+            Less
+        } else {
+            Greater
+        }
+    } else {
+        list.compare_bytes(a.digits, b.digits)
+    }
+    if a.negative {
+        std.order.reverse(size)
+    } else {
+        size
+    }
+}
+
+// JS-7. A limit as a count: `None` unless the decimal is a non-negative integer. A value
+// above 2^64 - 1 is read as 2^64 - 1.
+fn to_count(d: Decimal) -> Option[u64] {
+    if d.negative || d.scale < 0 {
+        return None
+    }
+    if d.top > 20 {
+        return Some(U64_MAX)
+    }
+    let mut total = match int.parse_decimal_span(d.digits, 0, list.len(d.digits), U64_MAX) {
+        Ok(n) => n,
+        Error(_) => return Some(U64_MAX),
+    }
+    for _ in 0i64 .. d.scale {
+        total = int.saturating_mul(total, 10)
+    }
+    Some(total)
+}
+
+fn push_index(mut path: String, i: u64) {
+    string.push(mut path, "/\(i)")
+}
+
+fn forward_path(mut reversed: String) -> String {
+    let raw = string.as_bytes(reversed)
+    let mut end = list.len(raw)
+    if end == 0 || list.find_byte(raw, 1, end, b'/') == None {
+        return replace(mut reversed, string.new())
+    }
+    let mut path = string.with_capacity(end)
+    while let Some(start) = list.rfind_byte(raw, 0, end, b'/') {
+        string.push(mut path, string.slice(reversed, start, end))
+        end = start
+    }
+    take path
+}
+
+// Whether x is an object with two members of the same name. Up to 64 members go through a
+// table of ordinals, which compares names only where their slots meet.
+fn repeats(x: std.json.Json) -> bool {
+    let Obj(ms) = x else {
+        return false
+    }
+    if seq.len(ms) > 64 {
+        return std.json.has_duplicates(std.json.index(ms))
+    }
+    let mut slots: Inline[u8, 128] = [0; 128]
+    let mut seen: u8 = 0
+    for m in ms {
+        let name = string.as_bytes(text.as_string(m.key))
+        let size = list.len(name)
+        let mut hash = size
+        let mut i = 0u64
+        while i < size {
+            let part: u64 = if size - i >= 8 {
+                list.word_le(name, i)
+            } else {
+                int.widen(name[i])
+            }
+            hash = int.wrapping_mul(hash ^ part ^ (hash >> 32), 0x9e3779b97f4a7c15)
+            i += if size - i >= 8 {
+                8
+            } else {
+                1
+            }
+        }
+        let mut at = hash >> 57
+        while slots[at] != 0 {
+            if let Some(other) = indexed.get(ms, int.widen(slots[at] - 1)) {
+                if other.key == m.key {
+                    return true
+                }
+            }
+            at = (at + 1) & 127
+        }
+        seen += 1
+        slots[at] = seen
+    }
+    false
+}
+
+// JS-7. Finds the first value that cannot be judged and leaves its pointer tokens last first.
+// Each value costs one unit of `left`.
+fn scan(x: std.json.Json, mut path: String, mut left: u64) -> Scan {
+    if left == 0 {
+        return Tired
+    }
+    left -= 1
+    match x {
+        Num(n) => if exponent_fits(text.as_string(n)) {
+            Clean
+        } else {
+            Flaw("the number's exponent has more than nine digits")
+        },
+        Arr(xs) => {
+            let mut i: u64 = 0
+            for v in xs {
+                let inner = scan(v, mut path, mut left)
+                match take inner {
+                    Clean => {},
+                    Flaw(take why) => {
+                        push_index(mut path, i)
+                        return Flaw(take why)
+                    },
+                    Tired => return Tired,
+                }
+                i += 1
+            }
+            Clean
+        },
+        Obj(ms) => {
+            if repeats(x) {
+                return Flaw("the object has two members with the same name")
+            }
+            for m in ms {
+                let inner = scan(m.value, mut path, mut left)
+                match take inner {
+                    Clean => {},
+                    Flaw(take why) => {
+                        std.json_schema.pointer_token(mut path, text.as_string(m.key))
+                        return Flaw(take why)
+                    },
+                    Tired => return Tired,
+                }
+            }
+            Clean
+        },
+        std.json.Null | std.json.False | std.json.True | std.json.Str(..) => Clean,
+    }
+}
+
+fn own_value(x: std.json.Json) -> Value {
+    match x {
+        Null => VNull,
+        False => VFalse,
+        True => VTrue,
+        Num(n) => VNum(to_decimal(text.as_string(n))),
+        Str(s) => VStr(string.from(text.as_string(s))),
+        Arr(xs) => {
+            let mut out: List[Value] = list.new()
+            for v in xs {
+                list.push(mut out, own_value(v))
+            }
+            VArr(take out)
+        },
+        Obj(ms) => {
+            let mut out: List[Pair] = list.new()
+            for m in ms {
+                list.push(
+                    mut out,
+                    Pair(key: string.from(text.as_string(m.key)), value: own_value(m.value)),
+                )
+            }
+            VObj(take out)
+        },
+    }
+}
+
+fn blank() -> Node {
+    Node(
+        kind: KIND_OBJECT,
+        typed: false,
+        types: 0,
+        constant: None,
+        choices: None,
+        minimum: None,
+        maximum: None,
+        above: None,
+        below: None,
+        min_length: None,
+        max_length: None,
+        pattern: None,
+        format: None,
+        min_items: None,
+        max_items: None,
+        prefix: list.new(),
+        items: None,
+        required: list.new(),
+        has_properties: false,
+        properties: map.new(),
+        additional: None,
+        target: None,
+        all_of: list.new(),
+        any_of: list.new(),
+        one_of: list.new(),
+        negated: None,
+        unique: false,
+        multiple: None,
+        contains: None,
+        min_contains: None,
+        max_contains: None,
+        unevaluated_items: None,
+        unevaluated_properties: None,
+        min_properties: None,
+        max_properties: None,
+        names: None,
+        pattern_properties: list.new(),
+        dependencies: list.new(),
+        dependent_required: list.new(),
+        condition: None,
+        yes: None,
+        no: None,
+    )
+}
+
+fn bad(c: Compiler, reason: String) -> Invalid {
+    Invalid(path: string.from(c.path), reason: string.from(reason))
+}
+
+fn type_bit(name: String) -> u8 {
+    match name {
+        "null" => {
+            T_NULL
+        },
+        "boolean" => {
+            T_BOOLEAN
+        },
+        "object" => {
+            T_OBJECT
+        },
+        "array" => {
+            T_ARRAY
+        },
+        "number" => {
+            T_NUMBER
+        },
+        "string" => {
+            T_STRING
+        },
+        "integer" => {
+            T_INTEGER
+        },
+        _ => {
+            0
+        },
+    }
+}
+
+fn type_name(x: std.json.Json, c: Compiler) -> Result[u8, Invalid] {
+    let Str(name) = x else {
+        return Error(bad(c, "a type name must be a string"))
+    }
+    let bit = type_bit(text.as_string(name))
+    if bit == 0 {
+        return Error(bad(c, "`\(text.as_string(name))` is not a type name"))
+    }
+    Ok(bit)
+}
+
+fn limit(x: std.json.Json, c: Compiler) -> Result[Option[Limit], Invalid] {
+    let Num(n) = x else {
+        return Error(bad(c, "the value must be a number"))
+    }
+    Ok(Some(Limit(spelling: string.from(text.as_string(n)), value: to_decimal(text.as_string(n)))))
+}
+
+fn count(x: std.json.Json, c: Compiler) -> Result[Option[u64], Invalid] {
+    if let Num(n) = x {
+        if let Some(total) = to_count(to_decimal(text.as_string(n))) {
+            return Ok(Some(total))
+        }
+    }
+    Error(bad(c, "the value must be a non-negative integer"))
+}
+
+// A non-empty array of schemas (JS-3).
+fn schemas(x: std.json.Json, mut c: Compiler, level: u64) -> Result[List[u64], Invalid] {
+    let Arr(xs) = x else {
+        return Error(bad(c, "the value must be an array of schemas"))
+    }
+    if seq.len(xs) == 0 {
+        return Error(bad(c, "the array must hold at least one schema"))
+    }
+    let mut out: List[u64] = list.new()
+    let mut i: u64 = 0
+    for v in xs {
+        let base = string.byte_len(c.path)
+        push_index(mut c.path, i)
+        list.push(mut out, build(v, mut c, level + 1)?)
+        string.truncate(mut c.path, base)
+        i += 1
+    }
+    Ok(take out)
+}
+
+// JS-5. The JSON Pointer a `$ref` names inside this document.
+fn pointer(reference: String, c: Compiler) -> Result[String, Invalid] {
+    if !string.starts_with(reference, "#") {
+        return Error(bad(
+            c,
+            "`$ref` names another document; only references that start with `#` are supported",
+        ))
+    }
+    let fragment = std.http1.Span(start: 1, end: string.byte_len(reference))
+    let mut out: Bytes = list.new()
+    if let Error(_) = std.uri.decode(reference, fragment, mut out) {
+        return Error(bad(c, "`$ref` has a malformed percent escape"))
+    }
+    match string.from_utf8(take out) {
+        Ok(take decoded) => Ok(take decoded),
+        Error(_) => Error(bad(c, "`$ref` has a percent escape that is not UTF-8")),
+    }
+}
+
+fn push_range(mut out: String, p: String, from: u64, to: u64) {
+    if to > from {
+        string.push(mut out, string.slice(p, from, to))
+    }
+}
+
+// ECMA-262 WhiteSpace and LineTerminator, the members of `\s` (JS-6a).
+fn ecma_space() -> String {
+    "\\t\\n\\x0B\\x0C\\r\\x20\\x{A0}\\x{1680}\\x{2000}-\\x{200A}\\x{2028}\\x{2029}\\x{202F}\\x{205F}\\x{3000}\\x{FEFF}"
+}
+
+// JS-6a. The regex package text of an ECMA-262 escape `\e` whose meaning differs, or "".
+fn ecma_escape(e: u8, class: bool) -> String {
+    if e == b'd' {
+        "[0-9]"
+    } else if e == b'D' {
+        "[^0-9]"
+    } else if e == b'w' {
+        "[0-9A-Za-z_]"
+    } else if e == b'W' {
+        "[^0-9A-Za-z_]"
+    } else if e == b's' {
+        "[\(ecma_space())]"
+    } else if e == b'S' {
+        "[^\(ecma_space())]"
+    } else if e == b'b' && class {
+        "\\x08"
+    } else if e == b'b' {
+        "(?-u:\\b)"
+    } else if e == b'B' && !class {
+        "(?-u:\\B)"
+    } else {
+        ""
+    }
+}
+
+// JS-6a. Rewrite constructs whose meaning differs between ECMA-262 and the regex package.
+fn translate(p: String) -> String {
+    let n = string.byte_len(p)
+    let mut out: String = string.new()
+    let mut class = false
+    let mut run: u64 = 0
+    let mut i: u64 = 0
+    while i < n {
+        let b = byte_at(p, i)
+        if b == b'\\' && i + 1 < n {
+            let e = byte_at(p, i + 1)
+            if e == b'c' && i + 2 < n && int.is_ascii_alpha(byte_at(p, i + 2)) {
+                push_range(mut out, p, run, i)
+                let (hi, lo) = std.hex.encode_byte(byte_at(p, i + 2) % 32, true)
+                string.push(mut out, "\\x")
+                string.push_char(mut out, option.unwrap(char.from_u32(int.widen(hi))))
+                string.push_char(mut out, option.unwrap(char.from_u32(int.widen(lo))))
+                i += 3
+                run = i
+                continue
+            }
+            let swap = ecma_escape(e, class)
+            if string.byte_len(swap) != 0 {
+                push_range(mut out, p, run, i)
+                string.push(mut out, swap)
+                i += 2
+                run = i
+                continue
+            }
+            i += 2
+            continue
+        }
+        if class {
+            if b == b']' {
+                class = false
+            } else if b == b'[' || b == b'&' || b == b'~' {
+                push_range(mut out, p, run, i)
+                string.push(mut out, "\\")
+                run = i
+            }
+            i += 1
+            continue
+        }
+        if b == b'[' {
+            let negated = i + 1 < n && byte_at(p, i + 1) == b'^'
+            let first = if negated {
+                i + 2
+            } else {
+                i + 1
+            }
+            if first < n && byte_at(p, first) == b']' {
+                // `[]` matches nothing and `[^]` matches every code point.
+                push_range(mut out, p, run, i)
+                string.push(
+                    mut out,
+                    if negated {
+                        "[\\x{0}-\\x{10FFFF}]"
+                    } else {
+                        "[^\\x{0}-\\x{10FFFF}]"
+                    },
+                )
+                i = first + 1
+                run = i
+                continue
+            }
+            class = true
+            i = first
+            continue
+        }
+        if b == b'.' {
+            push_range(mut out, p, run, i)
+            string.push(mut out, "[^\\n\\r\\x{2028}\\x{2029}]")
+            run = i + 1
+        }
+        i += 1
+    }
+    push_range(mut out, p, run, n)
+    take out
+}
+
+// JS-6a. Compiles a `pattern` once, or names why the regex package refuses it.
+fn pattern(source: String, c: Compiler) -> Result[Pattern, Invalid] {
+    let re = match regex.new(translate(source)) {
+        Ok(take re) => take re,
+        Error(
+            TooBig(most),
+        ) => return Error(bad(
+            c, "the pattern compiles larger than the regex size limit of \(most) bytes",
+        )),
+        Error(Syntax(e)) => {
+            let why = match e.kind {
+                UnsupportedLookAround => "look-around is not supported",
+                UnsupportedBackreference => "backreferences are not supported",
+                UnicodePropertyNotFound => "the Unicode property is not supported",
+                UnicodePropertyValueNotFound => "the Unicode property is not supported",
+                regex.CaptureLimitExceeded
+                    | regex.ClassEscapeInvalid
+                    | regex.ClassNameInvalid
+                    | regex.ClassRangeInvalid
+                    | regex.ClassRangeLiteral
+                    | regex.ClassUnclosed
+                    | regex.DecimalEmpty
+                    | regex.DecimalInvalid
+                    | regex.EscapeHexEmpty
+                    | regex.EscapeHexInvalid
+                    | regex.EscapeHexInvalidDigit
+                    | regex.EscapeUnexpectedEof
+                    | regex.EscapeUnrecognized
+                    | regex.FlagDanglingNegation
+                    | regex.FlagDuplicate
+                    | regex.FlagRepeatedNegation
+                    | regex.FlagUnexpectedEof
+                    | regex.FlagUnrecognized
+                    | regex.GroupNameDuplicate
+                    | regex.GroupNameEmpty
+                    | regex.GroupNameInvalid
+                    | regex.GroupNameUnexpectedEof
+                    | regex.GroupUnclosed
+                    | regex.GroupUnopened
+                    | regex.NestLimitExceeded
+                    | regex.RepetitionCountInvalid
+                    | regex.RepetitionCountDecimalEmpty
+                    | regex.RepetitionCountUnclosed
+                    | regex.RepetitionMissing
+                    | regex.SpecialWordBoundaryUnclosed
+                    | regex.SpecialWordBoundaryUnrecognized
+                    | regex.SpecialWordOrRepetitionUnexpectedEof
+                    | regex.UnicodeClassInvalid
+                    | regex.UnicodeNotAllowed
+                    | regex.UnsupportedCollation
+                    | regex.InvalidUtf8 => "the pattern is not valid regex syntax",
+            }
+            return Error(bad(c, "`pattern`: \(why)"))
+        },
+    }
+    let cost = regex.size(re) / PROGRAM_UNIT + 1
+    Ok(Pattern(re: take re, source: string.from(source), cost))
+}
+
+// JS-3, JS-4. Compiles one member of a schema object into `node`.
+fn keyword(
+    k: String,
+    v: std.json.Json,
+    mut node: Node,
+    mut c: Compiler,
+    here: u64,
+    level: u64,
+) -> Result[(), Invalid] {
+    match k {
+        "type" => {
+            node.typed = true
+            if let Arr(names) = v {
+                for name in names {
+                    node.types = node.types | type_name(name, c)?
+                }
+            } else {
+                node.types = type_name(v, c)?
+            }
+        },
+        "const" => {
+            node.constant = Some(own_value(v))
+        },
+        "enum" => {
+            let Arr(xs) = v else {
+                return Error(bad(c, "the value must be an array"))
+            }
+            let mut out: List[Value] = list.new()
+            for x in xs {
+                list.push(mut out, own_value(x))
+            }
+            node.choices = Some(take out)
+        },
+        "minimum" => {
+            node.minimum = limit(v, c)?
+        },
+        "maximum" => {
+            node.maximum = limit(v, c)?
+        },
+        "exclusiveMinimum" => {
+            node.above = limit(v, c)?
+        },
+        "exclusiveMaximum" => {
+            node.below = limit(v, c)?
+        },
+        "minLength" => {
+            node.min_length = count(v, c)?
+        },
+        "maxLength" => {
+            node.max_length = count(v, c)?
+        },
+        "minItems" => {
+            node.min_items = count(v, c)?
+        },
+        "maxItems" => {
+            node.max_items = count(v, c)?
+        },
+        "pattern" => {
+            let Str(source) = v else {
+                return Error(bad(c, "the value must be a string"))
+            }
+            let compiled = pattern(text.as_string(source), c)?
+            node.pattern = Some(list.len(c.patterns))
+            list.push(mut c.patterns, take compiled)
+        },
+        "format" => {
+            let Str(name) = v else {
+                return Error(bad(c, "the value must be a string"))
+            }
+            node.format = Some(string.from(text.as_string(name)))
+        },
+        "prefixItems" => {
+            node.prefix = schemas(v, mut c, level)?
+        },
+        "allOf" => {
+            node.all_of = schemas(v, mut c, level)?
+        },
+        "anyOf" => {
+            node.any_of = schemas(v, mut c, level)?
+        },
+        "oneOf" => {
+            node.one_of = schemas(v, mut c, level)?
+        },
+        "items" => {
+            node.items = Some(build(v, mut c, level + 1)?)
+        },
+        "additionalProperties" => {
+            node.additional = Some(build(v, mut c, level + 1)?)
+        },
+        "not" => {
+            node.negated = Some(build(v, mut c, level + 1)?)
+        },
+        "required" => {
+            let Arr(names) = v else {
+                return Error(bad(c, "the value must be an array of strings"))
+            }
+            for name in names {
+                let Str(text_name) = name else {
+                    return Error(bad(c, "the value must be an array of strings"))
+                }
+                list.push(mut node.required, string.from(text.as_string(text_name)))
+            }
+        },
+        "properties" | "$defs" | "definitions" => {
+            let Obj(ms) = v else {
+                return Error(bad(c, "the value must be an object whose values are schemas"))
+            }
+            for m in ms {
+                let base = string.byte_len(c.path)
+                std.json_schema.pointer_token(mut c.path, text.as_string(m.key))
+                let child = build(m.value, mut c, level + 1)?
+                string.truncate(mut c.path, base)
+                if k == "properties" {
+                    map.insert(mut node.properties, string.from(text.as_string(m.key)), child)
+                }
+            }
+            if k == "properties" {
+                node.has_properties = true
+            }
+        },
+        "$anchor" | "$dynamicAnchor" => {
+            let Str(anchor) = v else {
+                return Error(bad(c, "expected anchor name"))
+            }
+            map.insert(mut c.places, string.from(text.as_string(anchor)), here)
+        },
+        "$ref" | "$dynamicRef" => {
+            let Str(reference) = v else {
+                return Error(bad(c, "the value must be a string"))
+            }
+            let target = pointer(text.as_string(reference), c)?
+            list.push(
+                mut c.pending,
+                Pending(node: here, target: take target, path: string.from(c.path)),
+            )
+        },
+        "$schema" => {
+            if level != 1 {
+                return Error(bad(c, "`$schema` is supported at the root only"))
+            }
+            let Str(dialect) = v else {
+                return Error(bad(c, "the value must be a string"))
+            }
+            if text.as_string(dialect) != "https://json-schema.org/draft/2020-12/schema" {
+                return Error(bad(
+                    c,
+                    "only the dialect https://json-schema.org/draft/2020-12/schema is supported",
+                ))
+            }
+        },
+        "$id" => {
+            if level != 1 {
+                return Error(bad(c, "`$id` is supported at the root only"))
+            }
+            let Str(id) = v else {
+                return Error(bad(c, "the value must be a string"))
+            }
+            if let Some(_) = std.string.find(text.as_string(id), 0, "#") {
+                return Error(bad(c, "`$id` must not have a fragment"))
+            }
+        },
+        "title"
+            | "description"
+            | "$comment"
+            | "default"
+            | "examples"
+            | "deprecated"
+            | "readOnly"
+            | "writeOnly"
+            | "contentEncoding"
+            | "contentMediaType"
+            | "contentSchema" => (),
+        _ => draft_keyword(k, v, mut node, mut c, level)?,
+    }
+    Ok(())
+}
+
+// Compiles the subschema at `c.path` and returns its index.
+fn build(x: std.json.Json, mut c: Compiler, level: u64) -> Result[u64, Invalid] {
+    if level > c.depth {
+        return Error(bad(c, "the schema nests deeper than the depth bound of \(c.depth)"))
+    }
+    let here = list.len(c.nodes)
+    list.push(mut c.nodes, blank())
+    map.insert(mut c.places, string.from(c.path), here)
+    let mut node = blank()
+    match x {
+        True => {
+            node.kind = KIND_TRUE
+        },
+        False => {
+            node.kind = KIND_FALSE
+        },
+        Obj(ms) => {
+            for m in ms {
+                let base = string.byte_len(c.path)
+                std.json_schema.pointer_token(mut c.path, text.as_string(m.key))
+                keyword(text.as_string(m.key), m.value, mut node, mut c, here, level)?
+                string.truncate(mut c.path, base)
+            }
+        },
+        std.json.Null
+            | std.json.Num(..)
+            | std.json.Str(..)
+            | std.json.Arr(..) => return Error(bad(c, "a schema must be an object or a boolean")),
+    }
+    let _ = list.set(mut c.nodes, here, take node)
+    Ok(here)
+}
+
+/// JS-1. Checks a whole schema document once and compiles it. The result is `Invalid` for
+/// every document JS-3 to JS-5 do not fully support.
+pub fn compile(schema: std.json.Json, bounds: Bounds) -> Result[Schema, Invalid] {
+    let depth = if bounds.depth > MAX_DEPTH {
+        MAX_DEPTH
+    } else {
+        bounds.depth
+    }
+    let mut c = Compiler(
+        nodes: list.new(),
+        patterns: list.new(),
+        places: map.new(),
+        pending: list.new(),
+        path: string.new(),
+        depth,
+    )
+    let mut unlimited: u64 = U64_MAX
+    let found = scan(schema, mut c.path, mut unlimited)
+    match take found {
+        Flaw(take why) => return Error(Invalid(path: forward_path(mut c.path), reason: take why)),
+        Clean | Tired => {},
+    }
+    let _ = build(schema, mut c, 1)?
+    let mut i: u64 = 0
+    while i < list.len(c.pending) {
+        let Some(target) = option.copied(map.get(c.places, c.pending[i].target)) else {
+            return Error(Invalid(
+                path: string.from(c.pending[i].path),
+                reason: "`$ref` does not name a subschema of this document",
+            ))
+        }
+        let at = c.pending[i].node
+        c.nodes[at].target = Some(target)
+        i += 1
+    }
+    Ok(Schema(
+        nodes: replace(mut c.nodes, list.new()),
+        patterns: replace(mut c.patterns, list.new()),
+        depth,
+        work: bounds.work,
+    ))
+}
+
+fn spend(mut run: Run, units: u64) -> Result[(), Stop] {
+    if run.left < units {
+        run.left = 0
+        return Error(Spent(Work))
+    }
+    run.left -= units
+    Ok(())
+}
+
+// Records the first violation at the current path, unless a branch is being tried.
+fn fails(mut run: Run, reason: String) -> Result[(), Stop] {
+    if run.quiet == 0 {
+        run.reason = string.from(reason)
+    }
+    Error(Failed)
+}
+
+// JS-7. Whether a compiled `const` or `enum` value equals an instance value.
+fn equal(v: Value, x: std.json.Json, mut run: Run) -> Result[bool, Stop] {
+    spend(mut run, 1)?
+    match (view v, view x) {
+        (VNull, Null) => Ok(true),
+        (VFalse, False) => Ok(true),
+        (VTrue, True) => Ok(true),
+        (VNum(d), Num(n)) => Ok(compare(d, to_decimal(text.as_string(n))) == Equal),
+        (VStr(a), Str(b)) => {
+            spend(mut run, string.byte_len(a) / STRING_UNIT)?
+            Ok(a == text.as_string(b))
+        },
+        (VArr(vs), Arr(xs)) => {
+            if list.len(vs) != seq.len(xs) {
+                return Ok(false)
+            }
+            let mut i: u64 = 0
+            for item in xs {
+                if !equal(vs[i], item, mut run)? {
+                    return Ok(false)
+                }
+                i += 1
+            }
+            Ok(true)
+        },
+        (VObj(ps), Obj(ms)) => {
+            if list.len(ps) != seq.len(ms) {
+                return Ok(false)
+            }
+            spend(mut run, seq.len(ms))?
+            let lookup = std.json.index(ms)
+            for p in ps {
+                let Some(member) = std.json.get(lookup, p.key) else {
+                    return Ok(false)
+                }
+                if !equal(p.value, member, mut run)? {
+                    return Ok(false)
+                }
+            }
+            Ok(true)
+        },
+        _ => Ok(false),
+    }
+}
+
+// JS-7. A spelling without a fraction or an exponent is an integer; another one is read.
+fn is_integer(s: String) -> bool {
+    for byte in string.as_bytes(s) {
+        if byte == b'.' || byte == b'e' || byte == b'E' {
+            return to_decimal(s).scale >= 0
+        }
+    }
+    true
+}
+
+fn has_type(mask: u8, x: std.json.Json) -> bool {
+    match x {
+        Null => mask & T_NULL != 0,
+        False => mask & T_BOOLEAN != 0,
+        True => mask & T_BOOLEAN != 0,
+        Obj(_) => mask & T_OBJECT != 0,
+        Arr(_) => mask & T_ARRAY != 0,
+        Str(_) => mask & T_STRING != 0,
+        Num(n) => mask & T_NUMBER != 0 || mask & T_INTEGER != 0 && is_integer(text.as_string(n)),
+    }
+}
+
+fn type_word(mut out: String, mask: u8, bit: u8, word: String) {
+    if mask & bit != 0 {
+        if !std.string.ends_with(out, " ") {
+            string.push(mut out, " or ")
+        }
+        string.push(mut out, word)
+    }
+}
+
+fn type_reason(mask: u8) -> String {
+    if mask == 0 {
+        return "the schema allows no type"
+    }
+    let mut out: String = string.from("the value is not of type ")
+    type_word(mut out, mask, T_NULL, "null")
+    type_word(mut out, mask, T_BOOLEAN, "boolean")
+    type_word(mut out, mask, T_OBJECT, "object")
+    type_word(mut out, mask, T_ARRAY, "array")
+    type_word(mut out, mask, T_NUMBER, "number")
+    type_word(mut out, mask, T_STRING, "string")
+    type_word(mut out, mask, T_INTEGER, "integer")
+    out
+}
+
+// Tries a branch of `anyOf`, `oneOf` or `not`. A bound still ends the whole check (JS-2).
+fn accepts(
+    s: Schema,
+    at: u64,
+    x: std.json.Json,
+    format: Option[scoped fn(String, String) -> bool],
+    mut run: Run,
+    level: u64,
+) -> Result[bool, Stop] {
+    run.quiet += 1
+    let got = apply(s, at, x, format, mut run, level)
+    run.quiet -= 1
+    match got {
+        Ok(_) => Ok(true),
+        Error(Failed) => Ok(false),
+        Error(Spent(which)) => Error(Spent(which)),
+    }
+}
+
+fn numbers(node: Node, spelling: String, mut run: Run) -> Result[(), Stop] {
+    if option.is_none(node.minimum)
+        && option.is_none(node.maximum)
+        && option.is_none(node.above)
+        && option.is_none(node.below)
+        && option.is_none(node.multiple) {
+        return Ok(())
+    }
+    let value = to_decimal(spelling)
+    if let Some(divisor) = node.multiple {
+        if !multiple(value, divisor.value, mut run)? {
+            return fails(mut run, "not a multiple")
+        }
+    }
+    if let Some(low) = node.minimum {
+        if compare(value, low.value) == Less {
+            return fails(mut run, "the number is below the minimum \(low.spelling)")
+        }
+    }
+    if let Some(high) = node.maximum {
+        if compare(value, high.value) == Greater {
+            return fails(mut run, "the number is above the maximum \(high.spelling)")
+        }
+    }
+    if let Some(floor) = node.above {
+        if compare(value, floor.value) != Greater {
+            return fails(mut run, "the number is not above the exclusive minimum \(floor.spelling)")
+        }
+    }
+    if let Some(ceiling) = node.below {
+        if compare(value, ceiling.value) != Less {
+            return fails(
+                mut run, "the number is not below the exclusive maximum \(ceiling.spelling)",
+            )
+        }
+    }
+    Ok(())
+}
+
+// The least scratch holds few of a pattern's states. On a string this long, building them again
+// and again can cost 20 times the scratch that keeps them.
+const LONG_STRING: u64 = 512
+
+// JS-6a. Whether pattern `at` matches in `s`. The least scratch is the cheapest for one short
+// string; a second one pays for scratch that keeps the pattern's states between strings.
+fn searches(mut run: Run, re: regex.Regex, at: u64, s: String) -> bool {
+    let bit = 1u64 << order.min(at, 63)
+    let first = run.met & bit == 0
+    run.met |= bit
+    if first && string.byte_len(s) < LONG_STRING {
+        let mut once = regex.cache_with_budget(re, 0)
+        return regex.is_match(re, mut once, s, 0)
+    }
+    while list.len(run.scratch) <= at {
+        list.push(mut run.scratch, None)
+    }
+    if let Some(mut kept) = run.scratch[at] {
+        return regex.is_match(re, mut kept, s, 0)
+    }
+    let mut fresh = regex.cache(re)
+    let found = regex.is_match(re, mut fresh, s, 0)
+    run.scratch[at] = Some(take fresh)
+    found
+}
+
+fn strings(
+    schema: Schema,
+    node: Node,
+    s: String,
+    format: Option[scoped fn(String, String) -> bool],
+    mut run: Run,
+) -> Result[(), Stop] {
+    if node.min_length != None || node.max_length != None {
+        spend(mut run, string.byte_len(s) / STRING_UNIT)?
+        let points = string.scalar_count(s)
+        if let Some(least) = node.min_length {
+            if points < least {
+                return fails(mut run, "the string has \(points) code points; minLength is \(least)")
+            }
+        }
+        if let Some(most) = node.max_length {
+            if points > most {
+                return fails(mut run, "the string has \(points) code points; maxLength is \(most)")
+            }
+        }
+    }
+    if let Some(at) = node.pattern {
+        let p = schema.patterns[at]
+        let blocks = string.byte_len(s) / STRING_UNIT + 1
+        let units = if blocks > U64_MAX / p.cost {
+            U64_MAX
+        } else {
+            blocks * p.cost
+        }
+        spend(mut run, units)?
+        if !searches(mut run, p.re, at, s) {
+            return fails(mut run, "the string does not match the pattern `\(p.source)`")
+        }
+    }
+    if let Some(name) = node.format {
+        if let Some(valid) = format {
+            if !valid(name, s) {
+                return fails(mut run, "the string is not a valid `\(name)`")
+            }
+        }
+    }
+    Ok(())
+}
+
+fn arrays(
+    s: Schema,
+    node: Node,
+    xs: IndexedSpan[std.json.Json],
+    mut marks: Marks,
+    format: Option[scoped fn(String, String) -> bool],
+    mut run: Run,
+    level: u64,
+) -> Result[(), Stop] {
+    let size = seq.len(xs)
+    if let Some(least) = node.min_items {
+        if size < least {
+            return fails(mut run, "the array has \(size) items; minItems is \(least)")
+        }
+    }
+    if let Some(most) = node.max_items {
+        if size > most {
+            return fails(mut run, "the array has \(size) items; maxItems is \(most)")
+        }
+    }
+    check_items(s, node, xs, mut marks, format, mut run, level)?
+    let covered = list.len(node.prefix)
+    if covered == 0 && node.items == None {
+        return Ok(())
+    }
+    let mut i: u64 = 0
+    for item in xs {
+        let rule: Option[u64] = if i < covered {
+            Some(node.prefix[i])
+        } else {
+            node.items
+        }
+        let Some(at) = rule else {
+            return Ok(())
+        }
+        mark(mut marks, i)
+        if let Error(stop) = apply(s, at, item, format, mut run, level + 1) {
+            if let (0, Failed) = (run.quiet, view stop) {
+                push_index(mut run.path, i)
+            }
+            return Error(stop)
+        }
+        i += 1
+    }
+    Ok(())
+}
+
+fn objects(
+    s: Schema,
+    node: Node,
+    x: std.json.Json,
+    mut marks: Marks,
+    format: Option[scoped fn(String, String) -> bool],
+    mut run: Run,
+    level: u64,
+) -> Result[(), Stop] {
+    let Obj(ms) = x else {
+        return Ok(())
+    }
+    if list.len(node.required) != 0 {
+        spend(mut run, seq.len(ms))?
+        // Sorting the members pays only for a long list of names.
+        let lookup = if list.len(node.required) > 16 {
+            Some(std.json.index(ms))
+        } else {
+            None
+        }
+        for name in node.required {
+            spend(mut run, 1)?
+            let found = match lookup {
+                Some(members) => option.is_some(std.json.get(members, name)),
+                None => option.is_some(std.json.find(ms, name)),
+            }
+            if !found {
+                return fails(mut run, "the required member `\(name)` is missing")
+            }
+        }
+    }
+    for (name, rule) in node.dependencies {
+        spend(mut run, seq.len(ms) + 1)?
+        if option.is_some(std.json.find(ms, name)) {
+            evaluate(s, rule, x, mut marks, format, mut run, level + 1)?
+        }
+    }
+    check_members(s, node, ms, mut marks, format, mut run, level)
+}
+
+fn keywords(
+    s: Schema,
+    node: Node,
+    x: std.json.Json,
+    mut marks: Marks,
+    format: Option[scoped fn(String, String) -> bool],
+    mut run: Run,
+    level: u64,
+) -> Result[(), Stop] {
+    if node.kind == KIND_TRUE {
+        return Ok(())
+    }
+    if node.kind == KIND_FALSE {
+        return fails(mut run, "the schema accepts no value here")
+    }
+    if node.typed && !has_type(node.types, x) {
+        return fails(mut run, type_reason(node.types))
+    }
+    if let Some(wanted) = node.constant {
+        if !equal(wanted, x, mut run)? {
+            return fails(mut run, "the value is not the const value")
+        }
+    }
+    if let Some(choices) = node.choices {
+        let mut found = false
+        let mut i: u64 = 0
+        while i < list.len(choices) && !found {
+            found = equal(choices[i], x, mut run)?
+            i += 1
+        }
+        if !found {
+            return fails(mut run, "the value is not one of the enum values")
+        }
+    }
+    match x {
+        Num(n) => numbers(node, text.as_string(n), mut run)?,
+        Str(t) => strings(s, node, text.as_string(t), format, mut run)?,
+        Arr(xs) => arrays(s, node, xs, mut marks, format, mut run, level)?,
+        Obj(_) => objects(s, node, x, mut marks, format, mut run, level)?,
+        std.json.Null | std.json.False | std.json.True => {},
+    }
+    if let Some(target) = node.target {
+        evaluate(s, target, x, mut marks, format, mut run, level + 1)?
+    }
+    for branch in node.all_of {
+        evaluate(s, branch, x, mut marks, format, mut run, level + 1)?
+    }
+    if let Some(test) = node.condition {
+        let ok = trial(s, test, x, mut marks, format, mut run, level + 1)?
+        let chosen = if ok {
+            node.yes
+        } else {
+            node.no
+        }
+        if let Some(branch) = chosen {
+            evaluate(s, branch, x, mut marks, format, mut run, level + 1)?
+        }
+    }
+    if !list.is_empty(node.any_of) {
+        let mut found = false
+        for branch in node.any_of {
+            if trial(s, branch, x, mut marks, format, mut run, level + 1)? {
+                found = true
+                if !marks.track {
+                    break
+                }
+            }
+        }
+        if !found {
+            return fails(mut run, "no anyOf schema accepts the value")
+        }
+    }
+    if !list.is_empty(node.one_of) {
+        let mut matched: u64 = 0
+        for branch in node.one_of {
+            if trial(s, branch, x, mut marks, format, mut run, level + 1)? {
+                matched += 1
+            }
+        }
+        if matched != 1 {
+            return fails(mut run, "\(matched) oneOf schemas accept the value; exactly one must")
+        }
+    }
+    if let Some(refused) = node.negated {
+        if accepts(s, refused, x, format, mut run, level + 1)? {
+            return fails(mut run, "the `not` schema accepts the value")
+        }
+    }
+    Ok(())
+}
+
+// JS-2. One application of the subschema `at` to a value, at `level`.
+fn apply(
+    s: Schema,
+    at: u64,
+    x: std.json.Json,
+    format: Option[scoped fn(String, String) -> bool],
+    mut run: Run,
+    level: u64,
+) -> Result[(), Stop] {
+    let mut marks = Marks(track: false, seen: list.new())
+    evaluate(s, at, x, mut marks, format, mut run, level)
+}
+
+/// JS-1. Applies a compiled schema to one value and reports the first error (JS-8).
+/// `format` decides every `format` keyword; with `None` they accept every string (JS-6).
+pub fn check(
+    schema: Schema,
+    value: std.json.Json,
+    format: Option[scoped fn(String, String) -> bool],
+) -> Result[(), Failure] {
+    let mut run = Run(
+        path: string.new(),
+        left: schema.work,
+        quiet: 0,
+        reason: string.new(),
+        met: 0,
+        scratch: list.new(),
+    )
+    let found = scan(value, mut run.path, mut run.left)
+    match take found {
+        Clean => {},
+        Flaw(
+            take why,
+        ) => return Error(Violation(path: forward_path(mut run.path), reason: take why)),
+        Tired => return Error(Exceeded(Work)),
+    }
+    match apply(schema, 0, value, format, mut run, 1) {
+        Ok(_) => Ok(()),
+        Error(
+            Failed,
+        ) => Error(Violation(
+            path: forward_path(mut run.path),
+            reason: replace(mut run.reason, string.new()),
+        )),
+        Error(Spent(which)) => Error(Exceeded(which)),
+    }
+}
