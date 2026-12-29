@@ -26,10 +26,17 @@ mark deltas, and a cache of independently wrapped rich paragraphs. It calls
 `crdt.project` over each changed mark range with a limit of 16 results.
 The projected scalar endpoints are absolute. An oversized result fails the
 sample. These edits preserve paragraph boundaries and use fixed line spacing.
-At open, the editor keeps the styled spans that produced each paragraph layout.
-On each edit it passes the affected layout, its prior spans and the new runs
+Opening the editor builds the paragraph layouts and discards the styled runs.
+Before the first change to each affected paragraph in an edit batch, the
+editor reconstructs its old runs from the current text and marks. A keystroke
+needs just the caret paragraph. For a peer batch a map keyed by paragraph
+index keeps the first snapshot across later changes to the same paragraph.
+Peer deltas use the shared writer's `external_splice` and `external_marks`
+operations. Projected spans reuse byte offsets at the window boundaries.
+The editor passes each affected layout, its prior spans and the new runs
 to [`ui_text.text.relayout_rich_text`](https://github.com/hirsel-lang/ui/tree/d6b583e2657226cf9c543b513e6851cc8187f4ed/ui_text)
-with the same font registry. The library updates both layout and spans. It can
+with the same font registry. The library updates both layout and spans.
+The editor releases the map and updated spans before drawing. The library can
 reuse matching printable ASCII glyphs for independent faces, then breaks and
 places the whole paragraph. Contextual shaping, hard breaks and Unicode
 fall back to fresh layout.
@@ -37,7 +44,8 @@ fall back to fresh layout.
 The full oracle reads the entire text and all spans, uses a separate font
 registry and calls `layout_rich_text` for every paragraph after each edit.
 Both use the same geometric fallback font and emit the visible glyphs into a
-600 × 480 UI scene. After each edit the harness compares text, marks, byte
+600 × 480 UI scene. Both reserve space for 20 lines of instances using the
+first visible line's glyph count. After each edit the harness compares text, marks, byte
 offsets, lines, glyphs, stops and scene words. It also checks the opposite
 delivery order and a duplicate. The mixed-direction law includes Hebrew,
 combining marks, emoji and a non-BMP insertion.
@@ -58,14 +66,15 @@ their totals by two edits. The `local_` and `peer_` fields are per event.
 |---|---|
 | `prefix_read_ns` | Time inside `byte_at` building prefixes for scalar-to-byte conversions. Local typing already has its byte caret. |
 | `span_materialize_ns` | Only `crdt.project` on incremental mark changes or `crdt.spans` on the full path. The local insertion has no mark change. |
+| `local_prior_capture_ns`, `peer_prior_capture_ns` | Looking up affected paragraphs and saving their old runs before mutation, inside the incremental timing. Full recomputation takes no snapshots. |
 | `run_construction_ns` | Converting the editor's marks and text into UI styled runs, averaged over both edits |
 | `shaping_ns` | The complete reflow or fresh layout call, including line breaking, placement and allocation |
 | `local_glyphs_shaped`, `peer_glyphs_shaped` | Changes in the selected font registry's shaped glyph count, excluding glyphs reused during reflow |
 
 These intervals exclude other work such as applying CRDT operations, editing
 the UI model and emitting the scene. The full path pays for a set of clock
-reads per paragraph. Epoch 3 measures in-place reflow and drops the former
-eviction timers. Compare absolute incremental and full times across versions.
+reads per paragraph. Epoch 4 charges prior capture to each edit and avoids
+retaining runs for every paragraph. Compare absolute incremental and full times across versions.
 Each full draw follows its incremental counterpart, so allocation effects can
 also change the full time and the resulting ratio.
 
