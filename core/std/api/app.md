@@ -12,8 +12,7 @@ creation capabilities, publications, Place assets or private Env. `group` flatte
 without widening its declared grants, and `root_limit` and
 `program_root_limit` set a positive per-member root allowance.
 
-`assets` binds a read-only Dir parameter and `bundle` names an existing
-Exec profile. A site input uses `optional` or `require` and needs a matching
+`assets` binds a read-only Dir parameter. A site input uses `optional` or `require` and needs a matching
 [HTTP publication](http.md). For a private service, use `endpoint` or
 `program_endpoint`, declare the export with `expose` and name the consumer
 input with `argument`, `program_argument`, `program_input` or `private_env`. An address supplies
@@ -31,7 +30,7 @@ share its namespace and must state one limit.
 its `grants` declaration is the whole ceiling of the code published into it.
 
 A configuration requires `memory`. `rooms` lists the rooms a birth may select and
-both are allowed without it. `network` and `asset_bytes` add resources. Publish a
+both are allowed without it. `asset_bytes` sets the staged asset ceiling. Publish a
 wildcard [HTTP site](http.md) owned by the configuration to give each birth its own
 browser origin, in either room. `surface` then lets exact HTTPS origins reach one
 Wire surface or one immutable asset directory. An origin is `Fixed("https://studio.example")`,
@@ -45,8 +44,7 @@ a package. A grant ceiling alone cannot authorize a created Place. Use
 captured Place with an exposed Runner interface. Declare the source with `local`. It cannot be hosted. A publication binds the source tree,
 requested grants, immutable assets and its checked offers. A source with a
 registered Runner operation may omit `app_permissions` or return an empty list.
-Both forms expose zero operations through consent. Use `sdk_from` to generate an
-SDK from a separate source package.
+Both forms expose zero operations through consent.
 
 `project` takes the App key from `hirsel.hdata` separately from the list,
 checks all declarations and returns decisions referring to
