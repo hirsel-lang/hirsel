@@ -23,3 +23,8 @@ produces three replacements because `A0` cannot follow `ED`.
 complete input. Bytes outside the range never complete a partial scalar.
 Both operations take linear time, produce at most three bytes per input
 byte and can raise Capacity.
+
+To reuse a string, call `string.append_utf8_lossy(mut out, input)`. It
+repairs each input independently and appends the result directly to `out`.
+Use `list.slice(input, lo, hi)` for a subrange. Call `string.clear(mut out)`
+first to replace the previous contents while keeping the allocation.

@@ -40,7 +40,13 @@ past the end or inside a scalar.
 
 `string.each_line` visits the same spans as `string.next_line`. LF and CRLF end a
 line, a lone CR stays in its line, and a final line ending adds no empty line.
-`string.next_split` treats a trailing separator as a final empty piece.
+
+`string.each_split(s, sep, visit)` scans once, reusing the search state for
+`sep`. Each field borrows from `s` for the duration of the call. The scan
+allocates nothing. Like `string.next_split`, it consumes nonoverlapping
+matches, visits a final empty field after a trailing separator and raises
+Fail for an empty separator. Empty input yields one empty field.
+Use `next_split` to stop early and `split` for indexed access.
 
 `string.push_char_upper` and `string.push_char_lower` append one scalar's full Unicode 18.0.0
 case mapping; `string.push_upper(mut out, s)` and `string.push_lower(mut out, s)` append the

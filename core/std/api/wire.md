@@ -9,6 +9,8 @@ would fit but whose payload would not.
 |---|---|
 | `new(max)` | Start an empty writer that holds at most `max` bytes. Allocates nothing. |
 | `len(w)`, `finish(take w)` | Number of bytes written; transfer the bytes to the caller. |
+| `as_bytes(w)` | Borrow all written bytes. The view freezes the writer through its last use. |
+| `clear(mut w)` | Reset the length to zero, retaining the allocation and the original maximum. |
 | `put_raw(mut w, data)` | Append `data` unchanged. Use it for magic numbers. |
 | `put_le(mut w, x)`, `put_be(mut w, x)` | Append an integer of type `T` in the named byte order. Signed types use two's complement. |
 | `put_bool(mut w, b)` | Append 1 for `true`, 0 for `false`. |
@@ -22,6 +24,12 @@ would fit but whose payload would not.
 `Full` means the write would take the writer past its maximum. `Limit` means
 a length is above the caller's `max` or too wide for the prefix, such as
 70000 under `U16Le`.
+
+For repeated messages, pass `as_bytes(w)` directly to a synchronous sink or
+to `std.cursor.new`. After the last use of the borrowed bytes, call
+`clear(mut w)` before writing the next message. Both operations take constant
+time and allocate nothing. A frame reserves room for its prefix and payload
+together. Use `finish(take w)` when the receiver needs to own the bytes.
 
 `frame_need` drives a stream reader. A result no greater than the bytes
 already buffered means the first frame is complete. A larger result is the
