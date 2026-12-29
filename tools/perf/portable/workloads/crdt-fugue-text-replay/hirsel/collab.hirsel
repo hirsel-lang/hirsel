@@ -1,0 +1,1112 @@
+// A small collaboration layer over the Fugue kernel.  The kernel remains the only
+// source of ordering and merge semantics.  This layer records which local bytes are
+// still awaiting an explicit outcome and keeps a separate confirmed value.
+
+pub type Batch: send {
+    id: u64,
+    ops: List[Op]
+}
+
+pub type Gap: codec + send {
+    batch: u64,
+    epoch: u64
+}
+
+pub type RichRange: send {
+    from: u64,
+    to: u64,
+    key: String,
+    value: Bytes
+}
+
+pub type Projection: send {
+    from: u64,
+    to: u64,
+    limit: u64,
+    scalars: u64,
+    units: u64,
+    ranges: List[RichRange]
+}
+
+pub type ProjectionMeasure: codec + send {
+    bounded_ranges: u64,
+    full_ranges: u64,
+    bounded_scalars: u64,
+    full_scalars: u64,
+    full_units: u64
+}
+
+pub type ProjectionError: send = Range | TooLarge
+
+pub type RichEdit: send =
+    TextInserted(at: u64, at16: u64, text: String)
+    | TextDeleted(at: u64, at16: u64, count: u64, count16: u64)
+    | StyleChanged(from: u64, to: u64, key: String, value: Option[Bytes])
+
+pub type ReplicaError: send =
+    Edit(EditError)
+    | Apply(ApplyError)
+    | InFlight
+    | UnknownBatch(u64)
+    | Mismatch(u64)
+    | ReplayGap(u64)
+    | Lost(u64)
+    | UndoEmpty
+    | Epoch
+    | Structure(StructureError)
+
+pub type Replica: send {
+    confirmed: Text,
+    optimistic: Text,
+    author: Author,
+    next_batch: u64,
+    pending: List[Batch],
+    flight: List[Batch],
+    rejected: List[Batch],
+    loss: bool,
+    gaps: List[Gap],
+    undo: List[UndoStep]
+}
+
+const UNDO_SCALARS: u64 = 65536
+
+// `rank` orders the scalars of the history that share a `place`, the least first.
+type Removed: send {
+    id: Id,
+    ch: char,
+    place: Anchor,
+    rank: u64
+}
+
+const LAST_RANK: u64 = 0xffff_ffff_ffff_ffff
+
+type UndoStep: send {
+    batch: u64,
+    inserts: List[IdSpan],
+    removed: List[Removed]
+}
+
+pub fn new_replica(site: u32, at_epoch: u64) -> Replica {
+    let t = new(at_epoch)
+    Replica(
+        confirmed: clone(t),
+        optimistic: t,
+        author: Author(site: site, counter: 0),
+        next_batch: 1,
+        pending: list.new(),
+        flight: list.new(),
+        rejected: list.new(),
+        loss: false,
+        gaps: list.new(),
+        undo: list.new(),
+    )
+}
+
+pub fn confirmed(r: Replica) -> Text {
+    clone(r.confirmed)
+}
+
+pub fn optimistic(r: Replica) -> Text {
+    clone(r.optimistic)
+}
+
+pub fn pending(r: Replica) -> List[Batch] {
+    clone(r.pending)
+}
+
+pub fn in_flight(r: Replica) -> List[Batch] {
+    clone(r.flight)
+}
+
+pub fn rejected(r: Replica) -> List[Batch] {
+    clone(r.rejected)
+}
+
+pub fn gaps(r: Replica) -> List[Gap] {
+    clone(r.gaps)
+}
+
+pub fn can_undo(r: Replica) -> bool noalloc {
+    list.len(r.undo) > 0
+}
+
+pub fn project(t: Text, from: u64, to: u64, limit: u64) -> Result[Projection, ProjectionError] {
+    if from > to || to > len(t) {
+        return Error(Range)
+    }
+    let mut ranges: List[RichRange] = list.new()
+    if from != to {
+        let w = window_of(t, from, to)
+        let Some(found) = visible_ranges(t, Some(w), limit) else {
+            return Error(TooLarge)
+        }
+        for item in found {
+            list.push(mut ranges, rich_range(t, item))
+        }
+    }
+    Ok(Projection(
+        from,
+        to,
+        limit,
+        scalars: to - from,
+        units: option.unwrap(to16(t, to)) - option.unwrap(to16(t, from)),
+        ranges,
+    ))
+}
+
+fn rich_range(t: Text, item: (u64, u64, u64)) -> RichRange {
+    let (from, to, w) = item
+    let p = piece_at(t.marks, w)
+    let mut key = string.new()
+    if let Some(s) = string.view_utf8(list.slice(t.marks, p.key_at, p.value_at)) {
+        string.push(mut key, s)
+    }
+    RichRange(from, to, key, value: clone(list.slice(t.marks, p.value_at, p.end_at)))
+}
+
+fn by_start(a: RichRange, b: RichRange) -> Order {
+    if a.from < b.from {
+        Less
+    } else if a.from > b.from {
+        Greater
+    } else {
+        list.compare_bytes(string.as_bytes(a.key), string.as_bytes(b.key))
+    }
+}
+
+fn refresh_key(t: Text, p: Projection, key: String, w: Window) -> Result[Projection, RichError] {
+    let found = key_spans(t, t.marks, string.as_bytes(key), Some(w))
+    let mut ranges: List[RichRange] = list.new()
+    for r in p.ranges {
+        if r.key != key {
+            list.push(mut ranges, clone(r))
+        }
+    }
+    if list.len(ranges) + list.len(found) > p.limit {
+        return Error(Project(TooLarge))
+    }
+    for item in found {
+        list.push(mut ranges, rich_range(t, item))
+    }
+    list.sort(mut ranges, by_start)
+    Ok(Projection(
+        from: p.from,
+        to: p.to,
+        limit: p.limit,
+        scalars: p.scalars,
+        units: p.units,
+        ranges,
+    ))
+}
+
+pub fn rich_apply(
+    mut t: Text,
+    mut p: Projection,
+    mut out: List[RichEdit],
+    op: Op,
+) -> Result[(), RichError] {
+    if p.from > p.to || p.to > len(t) {
+        return Error(Project(Range))
+    }
+    let mut next = clone(t)
+    let mut edits: List[Edit] = list.new()
+    let fresh = match op {
+        Mark(x) => {
+            let w = window_of(t, p.from, p.to)
+            apply_mark_in(mut next, mut edits, x, Some(w)) ?=> |e| Apply(e)
+            if list.is_empty(edits) {
+                t = next
+                return Ok(())
+            }
+            refresh_key(next, p, x.key, w)?
+        },
+        Insert(_) | Delete(_) => {
+            apply(mut next, mut edits, op) ?=> |e| Apply(e)
+            if after(edits, p.to) {
+                clone(p)
+            } else {
+                let n = len(next)
+                project(next, order.min(p.from, n), order.min(p.to, n), p.limit) ?=> |e| Project(e)
+            }
+        },
+    }
+    for e in edits {
+        match e {
+            Inserted(at, at16, text) => {
+                list.push(mut out, TextInserted(at, at16, text: clone(text)))
+                let end = at + measure(string.as_bytes(text)).scalars
+                for r in fresh.ranges {
+                    let lo = order.max(at, r.from)
+                    let hi = order.min(end, r.to)
+                    if lo < hi {
+                        style(mut out, lo, hi, r.key, Some(clone(r.value)))
+                    }
+                }
+            },
+            Deleted(
+                at,
+                at16,
+                count,
+                count16,
+            ) => list.push(mut out, TextDeleted(at, at16, count, count16)),
+            Marked(from, to, from16: _, to16: _, key) => {
+                let mut at = from
+                for r in fresh.ranges {
+                    if r.from >= to {
+                        break
+                    }
+                    if r.key == key && r.to > at {
+                        if at < r.from {
+                            style(mut out, at, r.from, key, None)
+                        }
+                        let end = order.min(to, r.to)
+                        style(mut out, order.max(at, r.from), end, key, Some(clone(r.value)))
+                        at = end
+                    }
+                }
+                if at < to {
+                    style(mut out, at, to, key, None)
+                }
+            },
+        }
+    }
+    t = next
+    p = fresh
+    Ok(())
+}
+
+// Whether every text edit stands at or after `at`, so that nothing before it changed.
+fn after(edits: List[Edit], at: u64) -> bool {
+    for e in edits {
+        let from = match e {
+            Inserted(at: x, at16: _, text: _) => x,
+            Deleted(at: x, at16: _, count: _, count16: _) => x,
+            Marked(..) => 0,
+        }
+        if from < at {
+            return false
+        }
+    }
+    true
+}
+
+fn style(mut out: List[RichEdit], from: u64, to: u64, key: String, take value: Option[Bytes]) {
+    list.push(mut out, StyleChanged(from, to, key: clone(key), value))
+}
+
+pub type RichError: send = Apply(ApplyError) | Project(ProjectionError)
+
+pub type EpochChange: send = Compact(u64)
+
+pub fn projection_matches(t: Text, p: Projection) -> bool {
+    if p.from > p.to
+        || p.to > len(t)
+        || p.scalars != p.to - p.from
+        || p.units != option.unwrap(to16(t, p.to)) - option.unwrap(to16(t, p.from))
+        || list.len(p.ranges) > p.limit {
+        return false
+    }
+    let mut all: List[Span] = list.new()
+    spans(t, mut all)
+    let mut expected: List[RichRange] = list.new()
+    for s in all {
+        let from = order.max(p.from, s.from)
+        let to = order.min(p.to, s.to)
+        if from < to {
+            list.push(mut expected, RichRange(from, to, key: clone(s.key), value: clone(s.value)))
+        }
+    }
+    list.sort(mut expected, by_start)
+    if list.len(expected) != list.len(p.ranges) {
+        return false
+    }
+    for i in 0u64 .. list.len(expected) {
+        let a = expected[i]
+        let b = p.ranges[i]
+        if a.from != b.from || a.to != b.to || a.key != b.key || a.value != b.value {
+            return false
+        }
+    }
+    true
+}
+
+pub fn projection_measure(
+    t: Text,
+    from: u64,
+    to: u64,
+    limit: u64,
+) -> Result[ProjectionMeasure, ProjectionError] {
+    let p = project(t, from, to, limit)?
+    let mut all: List[Span] = list.new()
+    spans(t, mut all)
+    Ok(ProjectionMeasure(
+        bounded_ranges: list.len(p.ranges),
+        full_ranges: list.len(all),
+        bounded_scalars: p.scalars,
+        full_scalars: len(t),
+        full_units: len16(t),
+    ))
+}
+
+pub fn optimistic_projection(
+    r: Replica,
+    from: u64,
+    to: u64,
+    limit: u64,
+) -> Result[Projection, ProjectionError] {
+    project(r.optimistic, from, to, limit)
+}
+
+pub fn confirmed_projection(
+    r: Replica,
+    from: u64,
+    to: u64,
+    limit: u64,
+) -> Result[Projection, ProjectionError] {
+    project(r.confirmed, from, to, limit)
+}
+
+pub fn apply_epoch(mut r: Replica, change: EpochChange) -> Result[(), ReplicaError] {
+    match change {
+        Compact(at_epoch) => replica_compact(mut r, at_epoch),
+    }
+}
+
+// A local operation is visible immediately, but it is not confirmed until settle is
+// called with the explicit operation bytes that the writer accepted.  In particular,
+// receive never retires a batch merely because an echoed ID appears in a row.
+pub fn local_insert(mut r: Replica, at: u64, text: String) -> Result[u64, ReplicaError] {
+    let before = len(r.optimistic)
+    let mut ops: List[Op] = list.new()
+    match insert(mut r.optimistic, mut r.author, mut ops, at, text) {
+        Error(e) => Error(Edit(e)),
+        Ok(()) => {
+            if list.len(ops) == 0 {
+                return Ok(0)
+            }
+            let id = fresh_batch(mut r)
+            let mut inserted: List[IdSpan] = list.new()
+            match ops[0] {
+                Insert(x) => {
+                    let n = len(r.optimistic) - before
+                    list.push(mut inserted, IdSpan(id: x.id, count: int.narrow(n)))
+                },
+                Delete(_) | Mark(_) => {},
+            }
+            push_pending(mut r, id, take ops)
+            push_undo(mut r, UndoStep(batch: id, inserts: take inserted, removed: list.new()))
+            Ok(id)
+        },
+    }
+}
+
+pub fn local_delete(mut r: Replica, at: u64, count: u64) -> Result[u64, ReplicaError] {
+    let n = len(r.optimistic)
+    if at > n || count > n - at {
+        return Error(Edit(Range))
+    }
+    if count == 0 {
+        return Ok(0)
+    }
+    let mut text = string.new()
+    if count <= UNDO_SCALARS && !read(r.optimistic, mut text, at, at + count) {
+        return Error(Edit(Range))
+    }
+    let mut ops: List[Op] = list.new()
+    delete(mut r.optimistic, mut ops, at, count) ?=> |e| Edit(e)
+    let id = fresh_batch(mut r)
+    if count > UNDO_SCALARS {
+        r.undo = list.new()
+    } else {
+        let mut removed: List[Removed] = list.with_capacity(count)
+        let mut off: u64 = 0
+        if let Delete(d) = ops[0] {
+            for span in d.spans {
+                let first = widen(span.id.counter)
+                for i in 0u64 .. widen(span.count) {
+                    let x = make_id(span.id.site, first + i)
+                    let (ch, end) = option.unwrap(string.next_scalar(text, off))
+                    list.push(mut removed, Removed(id: x, ch, place: Before(x), rank: LAST_RANK))
+                    off = end
+                }
+            }
+        }
+        push_undo(mut r, UndoStep(batch: id, inserts: list.new(), removed))
+    }
+    push_pending(mut r, id, take ops)
+    Ok(id)
+}
+
+pub fn local_mark(
+    mut r: Replica,
+    from: u64,
+    to: u64,
+    key: String,
+    value: Option[Bytes],
+    expand: Expand,
+) -> Result[u64, ReplicaError] {
+    let mut ops: List[Op] = list.new()
+    match mark(mut r.optimistic, mut r.author, mut ops, from, to, key, value, expand) {
+        Error(e) => Error(Edit(e)),
+        Ok(()) => {
+            if list.len(ops) == 0 {
+                return Ok(0)
+            }
+            let id = fresh_batch(mut r)
+            push_pending(mut r, id, take ops)
+            // A mark's inverse is deliberately not synthesized from visible offsets.
+            // The caller can issue a new explicit mark, while text undo stays ID-scoped.
+            Ok(id)
+        },
+    }
+}
+
+pub fn submit(mut r: Replica, mut out: List[Op], id: u64) -> Result[(), ReplicaError] {
+    if r.loss || batch_index(r.flight, id) != None {
+        return Error(InFlight)
+    }
+    let Some(i) = batch_index(r.pending, id) else {
+        return Error(UnknownBatch(id))
+    }
+    let batch = list.remove(mut r.pending, i)
+    for op in batch.ops {
+        list.push(mut out, clone(op))
+    }
+    insert_batch_ordered(mut r.flight, take batch)
+    Ok(())
+}
+
+pub fn settle(mut r: Replica, id: u64, accepted: List[Op]) -> Result[(), ReplicaError] {
+    let Some(i) = batch_index(r.flight, id) else {
+        return Error(UnknownBatch(id))
+    }
+    if !same_ops(r.flight[i].ops, accepted) {
+        return Error(Mismatch(id))
+    }
+    deliver_all(mut r.confirmed, accepted) ?=> |e| Apply(e)
+    let _ = list.remove(mut r.flight, i)
+    finish_loss(mut r)
+    Ok(())
+}
+
+pub fn refuse(mut r: Replica, id: u64) -> Result[(), ReplicaError] {
+    reject(mut r, id, Malformed)
+}
+
+pub fn reject(mut r: Replica, id: u64, reason: ApplyError) -> Result[(), ReplicaError] {
+    let Some(i) = batch_index(r.flight, id) else {
+        return Error(UnknownBatch(id))
+    }
+    let batch = list.remove(mut r.flight, i)
+    match reason {
+        Stale(_) | Missing(_) | Ahead(_) => insert_batch_ordered(mut r.pending, take batch),
+        Malformed => {
+            forget_batch(mut r.undo, batch)
+            list.push(mut r.rejected, take batch)
+            r.loss = true
+        },
+    }
+    finish_loss(mut r)
+    Ok(())
+}
+
+// The optimistic text remains the placement source until every sent call has an outcome.
+fn finish_loss(mut r: Replica) {
+    if r.loss && list.is_empty(r.flight) {
+        let base = clone(r.confirmed)
+        let from = clone(r.optimistic)
+        move_batches(mut r, take base, from)
+        r.loss = false
+    }
+}
+
+pub fn replica_compact(mut r: Replica, at_epoch: u64) -> Result[(), ReplicaError] {
+    if !list.is_empty(r.flight) {
+        return Error(InFlight)
+    }
+    if at_epoch <= epoch(r.confirmed) {
+        return Error(Epoch)
+    }
+    let mut carried = clone(r.confirmed)
+    for b in r.pending {
+        let mut edits: List[Edit] = list.new()
+        for op in b.ops {
+            match op {
+                Insert(_) | Mark(_) => {
+                    apply(mut carried, mut edits, op) ?=> |_| ReplayGap(b.id)
+                },
+                Delete(_) => {},
+            }
+        }
+    }
+    let mut history = clone(r.undo)
+    rank_all(mut history, carried)
+    let mut near = Living(before: list.new(), after: list.new())
+    for i in 0u64 .. list.len(history) {
+        for j in 0u64 .. list.len(history[i].removed) {
+            let at = history[i].removed[j].place
+            history[i].removed[j].place = reanchor_by(carried, at, mut near)
+        }
+    }
+    compact(mut carried, at_epoch) ?=> |e| Structure(e)
+    compact(mut r.confirmed, at_epoch) ?=> |e| Structure(e)
+    r.undo = history
+    let base = clone(r.confirmed)
+    move_batches(mut r, take base, carried)
+    Ok(())
+}
+
+pub fn rebase_pending(mut r: Replica) -> Result[(), ReplicaError] {
+    if !list.is_empty(r.flight) {
+        return Error(InFlight)
+    }
+    let base = clone(r.confirmed)
+    let from = clone(r.optimistic)
+    move_batches(mut r, take base, from)
+    Ok(())
+}
+
+fn move_batches(mut r: Replica, take base: Text, from: Text) {
+    let mut next = base
+    let clock = next.clock
+    let mut pending: List[Batch] = list.new()
+    for b in r.pending {
+        let mut ops: List[Op] = list.new()
+        rebase_at(mut next, mut ops, from, b.ops, clock)
+        if list.is_empty(ops) {
+            list.push(mut r.gaps, Gap(batch: b.id, epoch: next.epoch))
+            forget_batch(mut r.undo, b)
+            list.push(mut r.rejected, clone(b))
+        } else {
+            list.push(mut pending, Batch(id: b.id, ops))
+        }
+    }
+    keep_places(mut r.undo, from, next)
+    r.pending = pending
+    r.optimistic = next
+}
+
+// A compaction can leave deleted text in front of a pending insert. If that insert is gone from
+// `to`, its place is before the next element of `from` that is not.
+fn keep_places(mut history: List[UndoStep], from: Text, to: Text) {
+    rank_all(mut history, from)
+    let mut last: Option[(Id, Anchor)] = None
+    for i in 0u64 .. list.len(history) {
+        for j in 0u64 .. list.len(history[i].removed) {
+            let Before(x) = history[i].removed[j].place else {
+                continue
+            }
+            if find(to, x) != None {
+                continue
+            }
+            let place = match last {
+                Some((y, known)) => if y.site == x.site && y.counter == x.counter {
+                    known
+                } else {
+                    kept_after(from, to, x)
+                },
+                None => kept_after(from, to, x),
+            }
+            last = Some((x, place))
+            history[i].removed[j].place = place
+        }
+    }
+}
+
+fn kept_after(from: Text, to: Text, x: Id) -> Anchor {
+    let Some((r, k)) = find(from, x) else {
+        return Before(x)
+    }
+    let end = stop(from)
+    let mut q = r
+    let mut at = k + 1
+    while q < end {
+        let y = run(from, q)
+        while at < y.ids {
+            let z = make_id(y.site, y.counter + at)
+            if find(to, z) != None {
+                return Before(z)
+            }
+            at += 1
+        }
+        q = next(from, q)
+        at = 0
+    }
+    End
+}
+
+pub fn lost(r: Replica, id: u64) -> Result[(), ReplicaError] {
+    if batch_index(r.flight, id) != None {
+        Error(Lost(id))
+    } else {
+        Error(UnknownBatch(id))
+    }
+}
+
+fn deliver(mut t: Text, ops: List[Op]) -> Result[(), ApplyError] {
+    let mut edits: List[Edit] = list.new()
+    for op in ops {
+        apply(mut t, mut edits, op)?
+    }
+    Ok(())
+}
+
+// All of the operations or none. One that is refused changes nothing, so a lone one needs no
+// copy to fall back on.
+fn deliver_all(mut t: Text, ops: List[Op]) -> Result[(), ApplyError] {
+    if list.len(ops) <= 1 {
+        return deliver(mut t, ops)
+    }
+    let mut next = clone(t)
+    deliver(mut next, ops)?
+    t = next
+    Ok(())
+}
+
+pub fn receive(mut r: Replica, ops: List[Op]) -> Result[(), ReplicaError] {
+    if list.is_empty(r.flight) && list.is_empty(r.pending) {
+        // Both hold the same text, so both accept or neither does.
+        deliver_all(mut r.confirmed, ops) ?=> |e| Apply(e)
+        deliver_all(mut r.optimistic, ops) ?=> |e| Apply(e)
+    } else {
+        let mut next = clone(r.confirmed)
+        deliver(mut next, ops) ?=> |e| Apply(e)
+        deliver_all(mut r.optimistic, ops) ?=> |e| Apply(e)
+        r.confirmed = next
+    }
+    for op in ops {
+        if let Delete(d) = op {
+            exclude_removed(mut r.undo, d.spans)
+        }
+    }
+    Ok(())
+}
+
+pub fn replace_confirmed(mut r: Replica, take t: Text) -> Result[(), ReplicaError] {
+    if r.loss {
+        return Error(InFlight)
+    }
+    let mut visible = clone(t)
+    let mut i: u64 = 0
+    let mut j: u64 = 0
+    while i < list.len(r.flight) || j < list.len(r.pending) {
+        if j == list.len(r.pending)
+            || (i < list.len(r.flight) && r.flight[i].id < r.pending[j].id) {
+            deliver(mut visible, r.flight[i].ops) ?=> |_| ReplayGap(r.flight[i].id)
+            i += 1
+        } else {
+            deliver(mut visible, r.pending[j].ops) ?=> |_| ReplayGap(r.pending[j].id)
+            j += 1
+        }
+    }
+    for step in r.undo {
+        for entry in step.removed {
+            if resolve(visible, entry.place) == None {
+                return Error(ReplayGap(step.batch))
+            }
+            // The confirmed text lacks a scalar whose insert is still in flight.
+            match (locate(r.confirmed, entry.id), locate(t, entry.id)) {
+                (Live(_) | Absent, Dead(_)) => return Error(ReplayGap(step.batch)),
+                (Dead(_), _) | (_, Live(_) | Absent) => {},
+            }
+        }
+    }
+    r.confirmed = take t
+    r.optimistic = visible
+    Ok(())
+}
+
+// Where a deleted scalar stands in a text, and its entry in the history.
+type Seat {
+    at: u64,
+    rank: u64,
+    step: u64,
+    entry: u64
+}
+
+fn seat_of(t: Text, x: Removed, step: u64, entry: u64) -> Seat {
+    let at = match x.place {
+        Before(y) => slot_of(t, Some(y)),
+        Start | After(_) => 0,
+        End => 0xffff_ffff_ffff_ffff,
+    }
+    Seat(at, rank: x.rank, step, entry)
+}
+
+fn by_seat(a: Seat, b: Seat) -> Order {
+    match order.compare(a.at, b.at) {
+        Equal => order.compare(a.rank, b.rank),
+        Less => Less,
+        Greater => Greater,
+    }
+}
+
+// Orders the whole history before its places in `t` move and can meet.
+fn rank_all(mut history: List[UndoStep], t: Text) {
+    let mut all: List[Seat] = list.new()
+    for i in 0u64 .. list.len(history) {
+        for j in 0u64 .. list.len(history[i].removed) {
+            list.push(mut all, seat_of(t, history[i].removed[j], i, j))
+        }
+    }
+    list.sort(mut all, by_seat)
+    for n in 0u64 .. list.len(all) {
+        history[all[n].step].removed[all[n].entry].rank = n
+    }
+}
+
+// Restored text stands in front of the gap's deleted text. The scalars of the first `steps`
+// steps in the gap at `at` of `from` get places on the side of it they were deleted from. The
+// restored scalars are those of the next step from `start` to `end`, and `first` is the ID
+// counter of the first of them in `to`.
+fn part_gap(
+    mut history: List[UndoStep],
+    steps: u64,
+    from: Text,
+    to: Text,
+    at: u64,
+    start: u64,
+    end: u64,
+    site: u32,
+    first: u64,
+) {
+    let mut held: List[Seat] = list.new()
+    for i in 0u64 .. steps {
+        let n = list.len(history[i].removed)
+        // A step's scalars are in order, and those already given a place are not in `from`.
+        if n == 0
+            || option.unwrap_or(resolve(from, history[i].removed[0].place), at) > at
+            || option.unwrap_or(resolve(from, history[i].removed[n - 1].place), at) < at {
+            continue
+        }
+        for j in 0u64 .. n {
+            if resolve(from, history[i].removed[j].place) == Some(at) {
+                list.push(mut held, seat_of(from, history[i].removed[j], i, j))
+            }
+        }
+    }
+    if list.is_empty(held) {
+        return
+    }
+    list.sort(mut held, by_seat)
+    let mut fresh: List[Seat] = list.with_capacity(end - start)
+    for j in start .. end {
+        list.push(mut fresh, seat_of(from, history[steps].removed[j], steps, j))
+    }
+    let last = make_id(site, first + list.len(fresh) - 1)
+    let beyond = match successor(to, last) {
+        Some(x) => Before(x),
+        None => End,
+    }
+    let mut k: u64 = 0
+    for n in 0u64 .. list.len(held) {
+        let x = held[n]
+        while k < list.len(fresh) && by_seat(fresh[k], x) != Greater {
+            k += 1
+        }
+        let place = if k < list.len(fresh) {
+            Before(make_id(site, first + k))
+        } else {
+            beyond
+        }
+        history[x.step].removed[x.entry].rank = n
+        history[x.step].removed[x.entry].place = place
+    }
+}
+
+pub fn undo(mut r: Replica) -> Result[u64, ReplicaError] {
+    if r.loss {
+        return Error(InFlight)
+    }
+    let n = list.len(r.undo)
+    if n == 0 {
+        return Error(UndoEmpty)
+    }
+    let step = view r.undo[n - 1]
+    let mut ops: List[Op] = list.new()
+    if !list.is_empty(step.inserts) {
+        let mut spans: List[IdSpan] = list.new()
+        for span in step.inserts {
+            let mut c = widen(span.id.counter)
+            let end = c + widen(span.count)
+            while c < end {
+                let Some((row, k)) = find(r.optimistic, make_id(span.id.site, c)) else {
+                    c += 1
+                    continue
+                }
+                let y = run(r.optimistic, row)
+                let n = order.min(y.ids - k, end - c)
+                if y.flags & DEAD == 0 {
+                    push_span(mut spans, span.id.site, c, n)
+                }
+                c += n
+            }
+        }
+        if !list.is_empty(spans) {
+            let inverse: Op = Delete(Delete(epoch: epoch(r.optimistic), spans))
+            let mut edits: List[Edit] = list.new()
+            apply(mut r.optimistic, mut edits, inverse) ?=> |e| Apply(e)
+            list.push(mut ops, take inverse)
+        }
+    } else {
+        let mut next = clone(r.optimistic)
+        let mut author = r.author
+        let first = widen(author.counter)
+        let mut i: u64 = 0
+        let mut parts: List[(u64, u64, u64)] = list.new()
+        let mut found: Option[u64] = None
+        if !list.is_empty(step.removed) {
+            found = resolve(r.optimistic, step.removed[0].place)
+        }
+        while i < list.len(step.removed) {
+            let Some(at) = found else {
+                return Error(ReplayGap(step.batch))
+            }
+            let mut part = string.new()
+            let start = i
+            while i < list.len(step.removed) && found == Some(at) {
+                string.push_char(mut part, step.removed[i].ch)
+                i += 1
+                if i < list.len(step.removed) {
+                    found = resolve(r.optimistic, step.removed[i].place)
+                }
+            }
+            insert(mut next, mut author, mut ops, at + start, part) ?=> |e| Edit(e)
+            list.push(mut parts, (at, start, i))
+        }
+        // The author's own restored IDs, each stretch with the ID it now begins at.
+        let mut moved: List[(u64, u64, u64)] = list.new()
+        for j in 0u64 .. list.len(step.removed) {
+            let x = step.removed[j].id
+            if x.site == author.site {
+                let c = widen(x.counter)
+                let m = list.len(moved)
+                if m > 0 {
+                    let (lo, hi, to) = moved[m - 1]
+                    if hi == c && to + (hi - lo) == first + j {
+                        moved[m - 1] = (lo, c + 1, to)
+                        continue
+                    }
+                }
+                list.push(mut moved, (c, c + 1, first + j))
+            }
+        }
+        for k in 0u64 .. n - 1 {
+            follow_restored(mut r.undo[k].inserts, moved, author.site)
+        }
+        for (at, start, end) in parts {
+            part_gap(
+                mut r.undo,
+                n - 1,
+                r.optimistic,
+                next,
+                at,
+                start,
+                end,
+                author.site,
+                first + start,
+            )
+        }
+        r.author = author
+        r.optimistic = next
+    }
+    let _ = list.pop(mut r.undo)
+    if list.is_empty(ops) {
+        return Ok(0)
+    }
+    let id = fresh_batch(mut r)
+    push_pending(mut r, id, take ops)
+    Ok(id)
+}
+
+// Restored local text still belongs to the older insertion's undo step.
+fn follow_restored(mut spans: List[IdSpan], moved: List[(u64, u64, u64)], site: u32) {
+    let mut added: List[IdSpan] = list.new()
+    for (from, end, to) in moved {
+        let mut j: u64 = 0
+        while j < list.len(spans) {
+            let lo = widen(spans[j].id.counter)
+            let hi = lo + widen(spans[j].count)
+            let a = order.max(lo, from)
+            let b = order.min(hi, end)
+            if spans[j].id.site != site || a >= b {
+                j += 1
+                continue
+            }
+            let _ = list.remove(mut spans, j)
+            if a > lo {
+                push_span(mut spans, site, lo, a - lo)
+            }
+            if b < hi {
+                push_span(mut spans, site, b, hi - b)
+            }
+            push_span(mut added, site, to + (a - from), b - a)
+        }
+    }
+    for a in added {
+        push_span(mut spans, a.id.site, widen(a.id.counter), widen(a.count))
+    }
+}
+
+fn forget_batch(mut history: List[UndoStep], batch: Batch) {
+    for k in 0u64 .. list.len(history) {
+        if history[k].batch == batch.id {
+            let _ = list.remove(mut history, k)
+            break
+        }
+    }
+    for op in batch.ops {
+        if let Insert(x) = op {
+            let count: u32 = int.narrow(measure(string.as_bytes(x.text)).scalars)
+            exclude_removed(mut history, [IdSpan(id: x.id, count)])
+        }
+    }
+}
+
+fn exclude_removed(mut history: List[UndoStep], spans: List[IdSpan]) {
+    if list.is_empty(history) || list.is_empty(spans) {
+        return
+    }
+    let mut ranges: List[(u64, u64)] = list.new()
+    for s in spans {
+        let id = key_of(s.id.site, widen(s.id.counter))
+        list.push(mut ranges, (id, id + widen(s.count)))
+    }
+    list.sort_ordered(mut ranges)
+    let mut starts: List[u64] = list.new()
+    // The furthest end of any range up to this one, for ranges may overlap.
+    let mut ends: List[u64] = list.new()
+    let mut far: u64 = 0
+    for (a, b) in ranges {
+        far = order.max(far, b)
+        list.push(mut starts, a)
+        list.push(mut ends, far)
+    }
+    let mut k = list.len(history)
+    while k > 0 {
+        k -= 1
+        if list.is_empty(history[k].removed) {
+            continue
+        }
+        let mut kept: u64 = 0
+        for j in 0u64 .. list.len(history[k].removed) {
+            let entry = history[k].removed[j]
+            let id = key_of(entry.id.site, widen(entry.id.counter))
+            if id < starts[0] || id >= far || ends[lower(starts, id + 1) - 1] <= id {
+                if kept != j {
+                    history[k].removed[kept] = entry
+                }
+                kept += 1
+            }
+        }
+        if kept == 0 {
+            let _ = list.remove(mut history, k)
+        } else {
+            list.truncate(mut history[k].removed, kept)
+        }
+    }
+}
+
+fn fresh_batch(mut r: Replica) -> u64 {
+    let id = r.next_batch
+    r.next_batch += 1
+    id
+}
+
+fn push_pending(mut r: Replica, id: u64, take ops: List[Op]) {
+    list.push(mut r.pending, Batch(id: id, ops: take ops))
+}
+
+fn push_undo(mut r: Replica, take step: UndoStep) {
+    let mut retained = list.len(step.removed)
+    for old in r.undo {
+        retained += list.len(old.removed)
+    }
+    while list.len(r.undo) >= 64 || retained > UNDO_SCALARS {
+        retained -= list.len(r.undo[0].removed)
+        let _ = list.remove(mut r.undo, 0)
+    }
+    list.push(mut r.undo, take step)
+}
+
+fn batch_index(batches: List[Batch], id: u64) -> Option[u64] {
+    for i in 0u64 .. list.len(batches) {
+        if batches[i].id == id {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn insert_batch_ordered(mut batches: List[Batch], take batch: Batch) {
+    let mut at: u64 = 0
+    while at < list.len(batches) && batches[at].id < batch.id {
+        at += 1
+    }
+    list.insert(mut batches, at, take batch)
+}
+
+fn same_ops(a: List[Op], b: List[Op]) -> bool {
+    if list.len(a) != list.len(b) {
+        return false
+    }
+    let mut i: u64 = 0
+    while i < list.len(a) {
+        if !same_op(a[i], b[i]) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn same_op(a: Op, b: Op) -> bool {
+    match (a, b) {
+        (
+            Insert(x),
+            Insert(y),
+        ) => x.epoch == y.epoch
+            && x.id.site == y.id.site
+            && x.id.counter == y.id.counter
+            && same(x.left, y.left)
+            && same(x.right, y.right)
+            && x.text == y.text,
+        (Delete(x), Delete(y)) => {
+            if x.epoch != y.epoch || list.len(x.spans) != list.len(y.spans) {
+                return false
+            }
+            let mut i: u64 = 0
+            while i < list.len(x.spans) {
+                let a0 = x.spans[i]
+                let b0 = y.spans[i]
+                if a0.id.site != b0.id.site
+                    || a0.id.counter != b0.id.counter
+                    || a0.count != b0.count {
+                    return false
+                }
+                i += 1
+            }
+            true
+        },
+        (
+            Mark(x),
+            Mark(y)
+        ) => x.epoch == y.epoch
+            && x.id.site == y.id.site
+            && x.id.counter == y.id.counter
+            && x.stamp == y.stamp
+            && x.key == y.key
+            && same_bytes_option(x.value, y.value)
+            && code(x.start) == code(y.start)
+            && code(x.end) == code(y.end),
+        _ => false,
+    }
+}
+
+fn same_bytes_option(a: Option[Bytes], b: Option[Bytes]) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => list.compare_bytes(x, y) == Equal,
+        (None, Some(_)) | (Some(_), None) => false,
+    }
+}
