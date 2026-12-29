@@ -1633,73 +1633,36 @@ fn normal_paths_reach_store(
     true
 }
 
-fn param_index(b: ir.Body, blk: u64, v: ir.ValueId) -> Option[u64] {
-    let r = b.blocks[blk].params
-    for i in 0u64 .. int.widen(r.len) {
-        if b.pool[int.widen(r.start) + i].id == v.id {
-            return Some(i)
-        }
-    }
-    None
-}
+type SinkValue: plain = SinkParam(u64) | SinkConstant(u64) | SinkOuter(ir.ValueId)
 
-fn pure_return_sink_match(
-    b: ir.Body,
-    info: BodyInfo,
-    out: u32,
-    join_blk: u64,
-    edge: u32,
-    vals: List[ir.ValueId],
-) -> Option[u32] {
-    if join_blk == 0 {
-        return None
-    }
-    let blk = b.blocks[join_blk]
-    let ir.Return(ret_vals) = blk.term else {
-        return None
-    }
-    if ret_vals.len != 0 {
-        return None
-    }
-    let n = list.len(vals)
-    let er = b.edges[int.widen(edge)].args
-    if er.len != blk.params.len {
-        return None
-    }
-    let mut const_in_join: List[ir.ValueId] = ir.empty_list()
-    let mut placed_in_join: List[u32] = ir.empty_list()
-    let mut store_fields: List[u32] = ir.empty_list()
-    let mut store_vals: List[ir.ValueId] = ir.empty_list()
-    for k in int.widen(blk.insts.start) .. ir.end(blk.insts) {
+// A pure return join has the same stores on every incoming edge. Resolve their sources
+// once, in store order. An empty list cannot cover a result and caches a refusal too.
+fn return_stores(b: ir.Body, info: BodyInfo, out: u32, join: ir.Block) -> List[(u32, SinkValue)] {
+    let mut sources: Map[u32, SinkValue] = map.new()
+    let mut stores: List[(u32, ir.ValueId)] = []
+    let start: u64 = int.widen(join.insts.start)
+    for k in start .. ir.end(join.insts) {
         match b.insts[k] {
             ir.Const(result: r, ..) | ir.Literal(result: r, ..) => {
-                ir.push(mut const_in_join, r)
+                ir.map_insert(mut sources, r.id, SinkConstant(k))
             }
             ir.Place(address: a, fail: None) => {
-                if addr_out_field(b, a, out) == None {
-                    return None
-                }
                 let aid: u64 = int.widen(a.id)
-                if info.addr_defs[aid] != 1 || info.addr_uses[aid] != 1 {
-                    return None
+                if addr_out_field(b, a, out) == None
+                    || info.addr_defs[aid] != 1
+                    || info.addr_uses[aid] != 1 {
+                    return []
                 }
-                ir.push(mut placed_in_join, a.id)
             }
             ir.Store(address: a, value: v) => {
                 let Some(f) = addr_out_field(b, a, out) else {
-                    return None
+                    return []
                 }
-                let mut ok_addr = false
-                for p in 0u64 .. list.len(placed_in_join) {
-                    if placed_in_join[p] == a.id {
-                        ok_addr = true
-                    }
+                let place = info.addr_def_inst[int.widen(a.id)]
+                if place < start || place >= k {
+                    return []
                 }
-                if !ok_addr {
-                    return None
-                }
-                ir.push(mut store_fields, f)
-                ir.push(mut store_vals, v)
+                ir.push(mut stores, (f, v))
             }
             ir.Const(..)
                 | ir.Literal(..)
@@ -1711,50 +1674,95 @@ fn pure_return_sink_match(
                 | ir.Store(..)
                 | ir.Drop(..)
                 | ir.Tick(..)
-                | ir.Call(..) => return None,
+                | ir.Call(..) => return [],
         }
     }
+    // A parameter takes precedence over a constant, with the first parameter winning.
+    let mut i: u64 = int.widen(join.params.len)
+    while i > 0 {
+        i -= 1
+        let v = b.pool[int.widen(join.params.start) + i]
+        ir.map_insert(mut sources, v.id, SinkParam(i))
+    }
+    let mut resolved: List[(u32, SinkValue)] = list.with_capacity(list.len(stores))
+    for (field, v) in stores {
+        let source = option.unwrap_or(ir.map_get(sources, v.id), SinkOuter(v))
+        ir.push(mut resolved, (field, source))
+    }
+    take resolved
+}
+
+fn forward_arg_positions(b: ir.Body, args: ir.Range) -> Map[u32, u64] {
+    let mut positions: Map[u32, u64] = map.new()
+    for i in 0u64 .. int.widen(args.len) {
+        let v = b.pool[int.widen(args.start) + i]
+        let pos = if ir.map_contains(positions, v.id) {
+            NO_INDEX
+        } else {
+            i
+        }
+        ir.map_insert(mut positions, v.id, pos)
+    }
+    take positions
+}
+
+fn pure_return_sink_match(
+    b: ir.Body,
+    info: BodyInfo,
+    out: u32,
+    join_blk: u64,
+    edge: u32,
+    vals: List[ir.ValueId],
+    mut joins: Map[u64, List[(u32, SinkValue)]],
+) -> Option[u32] {
+    if join_blk == 0 {
+        return None
+    }
+    let blk = b.blocks[join_blk]
+    let ir.Return(ret_vals) = blk.term else {
+        return None
+    }
+    let er = b.edges[int.widen(edge)].args
+    if ret_vals.len != 0 || er.len != blk.params.len {
+        return None
+    }
+    if !ir.map_contains(joins, join_blk) {
+        ir.map_insert(mut joins, join_blk, return_stores(b, info, out, blk))
+    }
+    let stores = view map.get(joins, join_blk)?
+    if list.is_empty(stores) {
+        return None
+    }
+    let positions = forward_arg_positions(b, er)
+    let n = list.len(vals)
     let mut offset = 0u32
     for j in 0u64 .. n {
-        let mut pos = NO_INDEX
-        for m in 0u64 .. int.widen(er.len) {
-            if b.pool[int.widen(er.start) + m].id == vals[j].id {
-                if pos != NO_INDEX {
-                    return None
-                }
-                pos = m
-            }
-        }
+        let pos = ir.map_get(positions, vals[j].id)?
         if pos == NO_INDEX {
             return None
         }
-        let param_v = ir.param(b, join_blk, pos)
-        if info.val_uses[ir.value_name(param_v)] != 1 {
+        let param = ir.value_name(ir.param(b, join_blk, pos))
+        let st = info.val_store[param]
+        if info.val_uses[param] != 1 || st == NO_INDEX || info.inst_block[st] != join_blk {
             return None
         }
-        let mut found_field = check.NONE
-        for s in 0u64 .. list.len(store_vals) {
-            if store_vals[s].id == param_v.id {
-                found_field = store_fields[s]
-            }
-        }
-        if found_field == check.NONE {
+        let ir.Store(address: a, ..) = b.insts[st] else {
             return None
         }
+        let field = addr_out_field(b, a, out)?
         if j == 0 {
-            let ff_u: u64 = int.widen(found_field)
-            if ff_u + n > 4294967295 {
+            if int.widen::[u32, u64](field) + n > 4294967295 {
                 return None
             }
-            offset = found_field
-        } else if found_field != offset + ir.narrow(j) {
+            offset = field
+        } else if field != offset + ir.narrow(j) {
             return None
         }
     }
     let lo: u64 = int.widen(offset)
     let mut covered = 0u64
-    for s in 0u64 .. list.len(store_fields) {
-        let fi: u64 = int.widen(store_fields[s])
+    for (field, _) in stores {
+        let fi: u64 = int.widen(field)
         if fi >= lo && fi < lo + n {
             covered += 1
         }
@@ -2544,6 +2552,7 @@ fn try_candidate(
     call_id: u32,
     width: u64,
     mut walk: ForwardWalk,
+    mut joins: Map[u64, List[(u32, SinkValue)]],
     mut log: ForwardLog,
 ) -> CandidateResult {
     let row = b.calls[int.widen(call_id)]
@@ -2761,24 +2770,15 @@ fn try_candidate(
             if er.len != b.blocks[target].params.len {
                 return refuse_forward(mut log, Some(NoSingleStore), "chain_arity_mismatch")
             }
+            let args = forward_arg_positions(b, er)
             let mut positions: List[u64] = ir.empty_list()
             let mut next_vals: List[ir.ValueId] = ir.empty_list()
             for j in 0u64 .. n {
-                let mut pos = NO_INDEX
-                for m in 0u64 .. int.widen(er.len) {
-                    if b.pool[int.widen(er.start) + m].id == cur_vals[j].id {
-                        if pos != NO_INDEX {
-                            return refuse_forward(
-                                mut log,
-                                Some(NoSingleStore),
-                                "chain_arg_duplicate",
-                            )
-                        }
-                        pos = m
-                    }
+                let Some(pos) = ir.map_get(args, cur_vals[j].id) else {
+                    return refuse_forward(mut log, Some(NoSingleStore), "chain_arg_missing")
                 }
                 if pos == NO_INDEX {
-                    return refuse_forward(mut log, Some(NoSingleStore), "chain_arg_missing")
+                    return refuse_forward(mut log, Some(NoSingleStore), "chain_arg_duplicate")
                 }
                 let pv = ir.param(b, target, pos)
                 if info.val_uses[ir.value_name(pv)] != 1 {
@@ -2793,7 +2793,9 @@ fn try_candidate(
             steps += 1
             continue
         }
-        let Some(off) = pure_return_sink_match(b, info, out, target, edge_id.id, cur_vals) else {
+        let Some(
+            off,
+        ) = pure_return_sink_match(b, info, out, target, edge_id.id, cur_vals, mut joins) else {
             return refuse_forward(mut log, Some(NoSingleStore), "sink_shape_mismatch")
         }
         dst_opt = Some(DstOut(offset: off))
@@ -4488,6 +4490,7 @@ fn forward_pass(
     let mut claimed_join: List[bool] = ir.empty_list()
     ir.fill(mut claimed_join, nb, false)
     let mut out_ranges: List[(u64, u64, u64)] = ir.empty_list()
+    let mut joins: Map[u64, List[(u32, SinkValue)]] = map.new()
     let mut plans: List[ForwardPlan] = ir.empty_list()
     let mut tagged_candidates: List[(ForwardSite, TaggedPlan)] = ir.empty_list()
     let mut walk = ForwardWalk(
@@ -4520,6 +4523,7 @@ fn forward_pass(
                 c.id,
                 widths[int.widen(c.id)],
                 mut walk,
+                mut joins,
                 mut log,
             ) {
                 DirectPlan(take plan) => plan,
@@ -4605,7 +4609,7 @@ fn forward_pass(
         }
         return Ok(false)
     }
-    apply_plans(mut b, out, info, take plans, mut slot_groups)?
+    apply_plans(mut b, out, info, joins, take plans, mut slot_groups)?
     Ok(true)
 }
 
@@ -4622,11 +4626,18 @@ fn apply_plans(
     mut b: ir.Body,
     out: u32,
     info: BodyInfo,
+    joins: Map[u64, List[(u32, SinkValue)]],
     take plans: List[ForwardPlan],
     mut slot_groups: List[(u32, u32)],
 ) -> Result[(), ir.Invalid] {
-    let before = ir.dup(b)
-    let ni = list.len(b.insts)
+    // Validation always compares the original operations and origins. Keep the two
+    // tables we replace outright and copy only the rest of the body.
+    let insts = replace(mut b.insts, [])
+    let origins = replace(mut b.origins, [])
+    let mut before = ir.dup(b)
+    before.insts = take insts
+    before.origins = take origins
+    let ni = list.len(before.insts)
     let nb = list.len(b.blocks)
     let mut deleted: List[bool] = ir.empty_list()
     ir.fill(mut deleted, ni, false)
@@ -4691,58 +4702,37 @@ fn apply_plans(
             }
         }
         if let Some(sk) = plan.sink {
-            let join = b.blocks[sk.join_blk]
+            let stores = view option.unwrap(map.get(joins, sk.join_blk))
             let er = b.edges[int.widen(sk.edge)].args
-            let mut join_consts: List[(u32, ir.Inst)] = ir.empty_list()
-            for m in int.widen(join.insts.start) .. ir.end(join.insts) {
-                if let ir.Const(result: r, ..) | ir.Literal(result: r, ..) = b.insts[m] {
-                    ir.push(mut join_consts, (r.id, b.insts[m]))
-                }
-            }
             let lo: u64 = int.widen(sk.offset)
-            for m in int.widen(join.insts.start) .. ir.end(join.insts) {
-                if let ir.Store(address: a, value: v) = b.insts[m] {
-                    let Some(f) = addr_out_field(b, a, out) else {
-                        continue
-                    }
-                    let fi: u64 = int.widen(f)
-                    if fi >= lo && fi < lo + plan.words {
-                        continue
-                    }
-                    let sv = match param_index(b, sk.join_blk, v) {
-                        Some(pi) => b.pool[int.widen(er.start) + pi],
-                        None => {
-                            let mut found_const: Option[ir.Inst] = None
-                            for ci in 0u64 .. list.len(join_consts) {
-                                if join_consts[ci].0 == v.id {
-                                    found_const = Some(join_consts[ci].1)
-                                }
-                            }
-                            match found_const {
-                                Some(made) => {
-                                    let nv = ir.ValueId(id: b.values)
-                                    b.values += 1
-                                    ir.push(mut extra_insts[sk.from_blk], constant_as(made, nv))
-                                    nv
-                                }
-                                None => v,
-                            }
-                        }
-                    }
-                    let step_start: u32 = ir.narrow(list.len(b.steps))
-                    ir.push(mut b.steps, ir.Field(f))
-                    let aid: u32 = ir.narrow(list.len(b.addresses))
-                    ir.push(
-                        mut b.addresses,
-                        ir.AddressRow(
-                            base: ir.ValueBase(ir.ValueId(id: out)),
-                            steps: ir.Range(start: step_start, len: 1),
-                        ),
-                    )
-                    let fa = ir.AddressId(id: aid)
-                    ir.push(mut extra_insts[sk.from_blk], ir.Place(address: fa, fail: None))
-                    ir.push(mut extra_insts[sk.from_blk], ir.Store(address: fa, value: sv))
+            for (f, source) in stores {
+                let fi: u64 = int.widen(f)
+                if fi >= lo && fi < lo + plan.words {
+                    continue
                 }
+                let sv = match source {
+                    SinkParam(pi) => b.pool[int.widen(er.start) + pi],
+                    SinkConstant(ci) => {
+                        let nv = ir.ValueId(id: b.values)
+                        b.values += 1
+                        ir.push(mut extra_insts[sk.from_blk], constant_as(before.insts[ci], nv))
+                        nv
+                    }
+                    SinkOuter(v) => v,
+                }
+                let step_start: u32 = ir.narrow(list.len(b.steps))
+                ir.push(mut b.steps, ir.Field(f))
+                let aid: u32 = ir.narrow(list.len(b.addresses))
+                ir.push(
+                    mut b.addresses,
+                    ir.AddressRow(
+                        base: ir.ValueBase(ir.ValueId(id: out)),
+                        steps: ir.Range(start: step_start, len: 1),
+                    ),
+                )
+                let fa = ir.AddressId(id: aid)
+                ir.push(mut extra_insts[sk.from_blk], ir.Place(address: fa, fail: None))
+                ir.push(mut extra_insts[sk.from_blk], ir.Store(address: fa, value: sv))
             }
             term_return[sk.from_blk] = true
             touched_joins[sk.join_blk] = true
@@ -4751,11 +4741,11 @@ fn apply_plans(
             }
         }
     }
-    let mut new_insts: List[ir.Inst] = ir.empty_list()
-    let mut origins: List[ir.Origin] = ir.empty_list()
+    b.insts = list.with_capacity(ni)
+    b.origins = list.with_capacity(list.len(before.origins))
     let generated = ir.origin(0, false, 0)
     for t in 0u64 .. nb {
-        let start: u32 = ir.narrow(list.len(new_insts))
+        let start: u32 = ir.narrow(list.len(b.insts))
         if touched_joins[t] && live_preds[t] == 0 {
             b.blocks[t].params = ir.Range(start: 0, len: 0)
             b.blocks[t].insts = ir.Range(start: start, len: 0)
@@ -4765,35 +4755,33 @@ fn apply_plans(
         let blk = b.blocks[t]
         for k in int.widen(blk.insts.start) .. ir.end(blk.insts) {
             if insert_place[k] != check.NONE {
-                if !list.is_empty(b.origins) {
-                    ir.push(mut origins, generated)
+                if !list.is_empty(before.origins) {
+                    ir.push(mut b.origins, generated)
                 }
                 ir.push(
-                    mut new_insts,
+                    mut b.insts,
                     ir.Place(address: ir.AddressId(id: insert_place[k]), fail: None),
                 )
             }
             if !deleted[k] {
-                if !list.is_empty(b.origins) {
-                    ir.push(mut origins, b.origins[k])
+                if !list.is_empty(before.origins) {
+                    ir.push(mut b.origins, before.origins[k])
                 }
-                ir.push(mut new_insts, b.insts[k])
+                ir.push(mut b.insts, before.insts[k])
             }
         }
         for e in 0u64 .. list.len(extra_insts[t]) {
-            if !list.is_empty(b.origins) {
-                ir.push(mut origins, generated)
+            if !list.is_empty(before.origins) {
+                ir.push(mut b.origins, generated)
             }
-            ir.push(mut new_insts, extra_insts[t][e])
+            ir.push(mut b.insts, extra_insts[t][e])
         }
         b.blocks[t]
-            .insts = ir.Range(start: start, len: ir.narrow(list.len(new_insts) - int.widen(start)))
+            .insts = ir.Range(start: start, len: ir.narrow(list.len(b.insts) - int.widen(start)))
         if term_return[t] {
             b.blocks[t].term = ir.Return(ir.Range(start: 0, len: 0))
         }
     }
-    b.origins = take origins
-    b.insts = take new_insts
     let names = compact_body(mut b, mut elim_ranges, drop_param_blk, drop_edge_arg)
     for p in 0u64 .. list.len(plans) {
         if let DstSlot(first: first) = plans[p].dst {
@@ -4865,6 +4853,17 @@ fn mark_addr_live(
     }
 }
 
+fn dropped_positions(positions: List[u64], count: u32) -> List[bool] {
+    let mut dropped: List[bool] = []
+    if !list.is_empty(positions) {
+        ir.fill(mut dropped, int.widen(count), false)
+        for i in positions {
+            dropped[i] = true
+        }
+    }
+    take dropped
+}
+
 fn mark_edge_live(
     b: ir.Body,
     mut live_val: List[bool],
@@ -4873,8 +4872,9 @@ fn mark_edge_live(
 ) {
     let eid: u64 = int.widen(e.id)
     let r = b.edges[eid].args
+    let dropped = dropped_positions(drop_edge_arg[eid], r.len)
     for i in 0u64 .. int.widen(r.len) {
-        if !is_in_list(drop_edge_arg[eid], i) {
+        if list.is_empty(dropped) || !dropped[i] {
             live_val[ir.value_name(b.pool[int.widen(r.start) + i])] = true
         }
     }
@@ -4913,8 +4913,9 @@ fn compact_body(
     ir.fill(mut live_addr, na, false)
     for t in 0u64 .. nb {
         let blk = b.blocks[t]
+        let dropped = dropped_positions(drop_param_blk[t], blk.params.len)
         for i in 0u64 .. int.widen(blk.params.len) {
-            if !is_in_list(drop_param_blk[t], i) {
+            if list.is_empty(dropped) || !dropped[i] {
                 live_val[ir.value_name(b.pool[int.widen(blk.params.start) + i])] = true
             }
         }
@@ -5141,8 +5142,9 @@ fn compact_body(
     for t in 0u64 .. nb {
         let r = b.blocks[t].params
         let p_start: u32 = ir.narrow(list.len(new_pool))
+        let dropped = dropped_positions(drop_param_blk[t], r.len)
         for i in 0u64 .. int.widen(r.len) {
-            if !is_in_list(drop_param_blk[t], i) {
+            if list.is_empty(dropped) || !dropped[i] {
                 let v = b.pool[int.widen(r.start) + i]
                 ir.push(mut new_pool, ir.ValueId(id: val_map[ir.value_name(v)]))
             }
@@ -5235,8 +5237,9 @@ fn compact_body(
         edge_map[e] = ir.narrow(list.len(new_edges))
         let edge = b.edges[e]
         let e_start: u32 = ir.narrow(list.len(new_pool))
+        let dropped = dropped_positions(drop_edge_arg[e], edge.args.len)
         for i in 0u64 .. int.widen(edge.args.len) {
-            if !is_in_list(drop_edge_arg[e], i) {
+            if list.is_empty(dropped) || !dropped[i] {
                 let v = b.pool[int.widen(edge.args.start) + i]
                 ir.push(mut new_pool, ir.ValueId(id: val_map[ir.value_name(v)]))
             }
