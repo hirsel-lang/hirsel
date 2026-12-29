@@ -6469,18 +6469,6 @@ be symbolic links. A separately encrypted copy of the root can be
 opened only with the operator's recovery key. Recovery uses its own authenticated
 purpose and atomically installs a machine seal for the replacement host.
 
-#### Secret rights for bundled helpers
-
-A bundled helper with entry rights receives
-a separate pipe alongside the working-directory descriptor over the private Exec channel.
-The supervisor passes the read end as descriptor 4 only for the pinned helper image.
-The owner writes the descriptor below from its live bindings, with the sealed `Cred`
-record (set 5) first, followed by `Secret` records (set 4) in helper manifest order.
-The 64 KiB limit includes the header and policies. Neither arguments nor the environment
-carry values or select sources. Startup matches each record to its typed entry parameter,
-checks its policy and requires the exact end of the pipe. It closes the pipe before `main`.
-A missing, extra or malformed record refuses the start. An outside launcher gets no pipe.
-
 **Secret rights.** A process the launcher starts may receive `Secret`s outside its entry
 grants. An entry grant binds one source to one `main` parameter
 ([CAP-4](capabilities.md), [TLS-5](tls.md)), so it cannot carry a list whose length the
