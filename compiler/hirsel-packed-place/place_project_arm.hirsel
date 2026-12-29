@@ -216,6 +216,186 @@ fn arm_float_test(
     )
 }
 
+// These two inputs are often remade at the conversion. Only exact
+// powers of two permit replacing the floating bounds with an extension.
+fn arm_conversion(
+    ops: List[hcompiler.machine.Op],
+    k: u64,
+    lo: u64,
+) -> Option[(u64, bool, u64, bool)] {
+    let hcompiler.machine.Imm(dst: d, bits: hi) = ops[k] else {
+        return None
+    }
+    if d != hcompiler.machine.R10 {
+        return None
+    }
+    let mut at = k + 1
+    let j = hcompiler.x86_64.next_op(ops, mut at)?
+    let hcompiler.machine.Wide(op: x) = ops[j] else {
+        return None
+    }
+    if x != hcompiler.machine.F32ToInt && x != hcompiler.machine.F64ToInt {
+        return None
+    }
+    for width in [8u64, 16u64, 32u64, 64u64] {
+        let signed = lo != 0
+        let exponent = if signed {
+            width - 1
+        } else {
+            width
+        }
+        if hi == (1023 + exponent) << 52 && (!signed || lo == (hi | (1u64 << 63))) {
+            return Some((j, x == hcompiler.machine.F64ToInt, width, signed))
+        }
+    }
+    None
+}
+
+// FCVTZS saturates at either end of i64, both outside any smaller lane.
+// A NaN converts to zero, which passes extension but sets V in FCMP.
+fn arm_narrow_float(
+    mut a: hcompiler.aarch64.Asm,
+    wide: bool,
+    width: u64,
+    signed: bool,
+) -> Result[(), hcompiler.aarch64.Placed] {
+    let p = if wide {
+        hcompiler.aarch64.F64
+    } else {
+        hcompiler.aarch64.F32
+    }
+    let ext = if signed {
+        hcompiler.aarch64.Sbfm
+    } else {
+        hcompiler.aarch64.Ubfm
+    }
+    let x = hcompiler.aarch64.X64
+    arm_vector_word(mut a, true, 2, hcompiler.machine.XMM0)?
+    for insn in [
+        hcompiler.aarch64.FInt(op: hcompiler.aarch64.Fcvtzs, width: x, prec: p, rd: 6, rn: 0),
+        hcompiler.aarch64.Bitfield(op: ext, width: x, rd: 2, rn: 6, immr: 0, imms: width - 1),
+        arm_cmp(6, 2),
+        hcompiler.aarch64.Select(
+            op: hcompiler.aarch64.Csinc,
+            width: x,
+            cond: hcompiler.aarch64.Eq,
+            rd: 6,
+            rn: 6,
+            rm: 31,
+        ),
+        hcompiler.direct_aarch64.cset(2, hcompiler.aarch64.Ne),
+        hcompiler.aarch64.FCompare(prec: p, rn: 0, rm: 0),
+        hcompiler.aarch64.Select(
+            op: hcompiler.aarch64.Csinc,
+            width: x,
+            cond: hcompiler.aarch64.Vc,
+            rd: 2,
+            rn: 2,
+            rm: 31,
+        ),
+    ] {
+        hcompiler.aarch64.emit(mut a, insn)?
+    }
+    Ok(())
+}
+
+// The fixed inputs are x2 (source), x6 and x10 (inclusive lower and
+// exclusive upper bounds). With known 64-bit bounds, test the original
+// float directly: there are no fractions next to +/-2^63 or 2^64, and
+// (-1, 0) truncates to unsigned zero. Otherwise check the truncated value.
+fn arm_float_integer(
+    mut a: hcompiler.aarch64.Asm,
+    wide: bool,
+    signed: Option[bool],
+) -> Result[(), hcompiler.aarch64.Placed] {
+    let d = hcompiler.aarch64.F64
+    let x = hcompiler.aarch64.X64
+    arm_vector_word(mut a, true, 2, hcompiler.machine.XMM0)?
+    if !wide {
+        hcompiler.aarch64.emit(mut a, hcompiler.aarch64.FConvert(to: d, rd: 0, rn: 0))?
+    }
+    if let Some(s) = signed {
+        let limit = if s {
+            0x43e0000000000000u64
+        } else {
+            0x43f0000000000000u64
+        }
+        arm_const(mut a, 10, limit)?
+        let _ = arm_float_input(mut a, hcompiler.machine.R10, 2)?
+        let lower = if s {
+            hcompiler.aarch64.FUnary(op: hcompiler.aarch64.Fneg, prec: d, rd: 1, rn: 2)
+        } else {
+            // -1.0 is a floating immediate.
+            hcompiler.aarch64.FMoveImm(prec: d, rd: 1, imm8: 0xf0)
+        }
+        hcompiler.aarch64.emit(mut a, lower)?
+    } else {
+        let _ = arm_float_input(mut a, hcompiler.machine.RAX, 1)?
+        let _ = arm_float_input(mut a, hcompiler.machine.R10, 2)?
+        hcompiler.aarch64.emit(
+            mut a,
+            hcompiler.aarch64.FUnary(op: hcompiler.aarch64.Frintz, prec: d, rd: 0, rn: 0),
+        )?
+    }
+    let op = if signed == Some(false) {
+        hcompiler.aarch64.Fcvtzu
+    } else {
+        hcompiler.aarch64.Fcvtzs
+    }
+    hcompiler.aarch64.emit(mut a, hcompiler.aarch64.FInt(op: op, width: x, prec: d, rd: 6, rn: 0))?
+    if signed == None {
+        hcompiler.aarch64.emit(
+            mut a,
+            hcompiler.aarch64.FInt(op: hcompiler.aarch64.Fcvtzu, width: x, prec: d, rd: 2, rn: 0),
+        )?
+        hcompiler.aarch64.emit(mut a, hcompiler.aarch64.FCompareZero(prec: d, rn: 0))?
+        hcompiler.aarch64.emit(
+            mut a,
+            hcompiler.aarch64.Select(
+                op: hcompiler.aarch64.Csel,
+                width: x,
+                cond: hcompiler.aarch64.Mi,
+                rd: 6,
+                rn: 6,
+                rm: 2,
+            ),
+        )?
+    }
+    let below = if signed == Some(false) {
+        hcompiler.aarch64.Ls
+    } else {
+        hcompiler.aarch64.Mi
+    }
+    // MI on the second comparison means strictly below and ordered.
+    // Otherwise fail, returning tag zero on unordered and one on overflow.
+    for insn in [
+        hcompiler.aarch64.FCompare(prec: d, rn: 0, rm: 1),
+        hcompiler.direct_aarch64.cset(2, below),
+        hcompiler.aarch64.FCompare(prec: d, rn: 0, rm: 2),
+        hcompiler.aarch64.Select(
+            op: hcompiler.aarch64.Csinc,
+            width: x,
+            cond: hcompiler.aarch64.Mi,
+            rd: 2,
+            rn: 2,
+            rm: 31,
+        ),
+        hcompiler.direct_aarch64.cset(16, hcompiler.aarch64.Vc),
+        arm_cmp(2, 31),
+        hcompiler.aarch64.Select(
+            op: hcompiler.aarch64.Csel,
+            width: x,
+            cond: hcompiler.aarch64.Eq,
+            rd: 6,
+            rn: 6,
+            rm: 16,
+        ),
+    ] {
+        hcompiler.aarch64.emit(mut a, insn)?
+    }
+    Ok(())
+}
+
 fn arm_float(
     mut a: hcompiler.aarch64.Asm,
     op: hcompiler.machine.FloatOp,
@@ -1704,6 +1884,17 @@ fn arm_block(
             }
             let mut cursor = pos
             if let Some(k) = hcompiler.x86_64.next_op(ops, mut cursor) {
+                if d == hcompiler.machine.RAX {
+                    if let Some((end, wide, width, signed)) = arm_conversion(ops, k, bits) {
+                        if width == 64 {
+                            arm_float_integer(mut a, wide, Some(signed))?
+                        } else {
+                            arm_narrow_float(mut a, wide, width, signed)?
+                        }
+                        pos = end + 1
+                        continue
+                    }
+                }
                 if bits == 0 {
                     if let Some((end, cond, target)) = arm_answer(p, mut uses, i, k, d, flags) {
                         if let Some(to) = target {
@@ -1808,8 +1999,12 @@ fn arm_block(
                 }
             },
             hcompiler.machine.Wide(
-                op: x,
-            ) if x != hcompiler.machine.F32ToInt && x != hcompiler.machine.F64ToInt => {
+                op: hcompiler.machine.F32ToInt,
+            ) => arm_float_integer(mut a, false, None)?,
+            hcompiler.machine.Wide(
+                op: hcompiler.machine.F64ToInt,
+            ) => arm_float_integer(mut a, true, None)?,
+            hcompiler.machine.Wide(op: x) => {
                 hcompiler.aarch64.emit(
                     mut a,
                     hcompiler.aarch64.Divide(
