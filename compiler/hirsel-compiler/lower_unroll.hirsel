@@ -1,4 +1,6 @@
-const UNROLL_MAX_TRIP: u64 = 8
+const UNROLL_GENERAL_TRIP: u64 = 8
+
+const UNROLL_MAX_TRIP: u64 = 16
 
 const UNROLL_MAX_INSTS: u64 = 192
 
@@ -10,6 +12,7 @@ type UnrollPlan: plain {
     step: u64,
     start: u64,
     trip: u64,
+    cap: u64,
     stay: u64,
     leave: u64
 }
@@ -37,6 +40,57 @@ fn unroll_head_place(b: ir.Body, q: Turning) -> u32 {
         }
     }
     0
+}
+
+// Count the whole turn, including the test and increment. A vector operation
+// can also move its halves through local slots before whole_vectors runs.
+fn tiny_unroll(b: ir.Body, q: Turning, trip: u64) -> bool {
+    if b.task_base != 0 || list.len(q.back) != 1 || list.len(q.blocks) > 3 {
+        return false
+    }
+    let mut raw = 0u64
+    let mut packs = 0u64
+    let mut slots = false
+    for t in q.blocks {
+        let block = b.blocks[t]
+        if t != q.head {
+            let ir.Jump(..) = block.term else {
+                return false
+            }
+        }
+        raw += int.widen(block.insts.len)
+        if raw > 16 {
+            return false
+        }
+        for i in int.widen(block.insts.start) .. ir.end(block.insts) {
+            let inst = view b.insts[i]
+            if ir.fail_of(b, inst) != None {
+                return false
+            }
+            match inst {
+                ir.Const(..) | ir.Binary(..) | ir.Compare(..) => {}
+                ir.Call(..) if machine.pack_call(b, i) != None => {
+                    packs += 1
+                }
+                ir.Place(address: a, ..) | ir.Read(address: a, ..) | ir.Store(address: a, ..) => {
+                    if pr_slot_base(b, a) == PR_NONE {
+                        return false
+                    }
+                    slots = true
+                }
+                ir.Call(..)
+                    | ir.Literal(..)
+                    | ir.Locate(..)
+                    | ir.Tick(..)
+                    | ir.Drop(..) => return false,
+            }
+        }
+    }
+    if packs == 0 {
+        !slots && raw <= 5
+    } else {
+        packs * trip <= SHORT_PACKS && loop_size(b, q) * trip <= SHORT_INSTS
+    }
 }
 
 fn unroll_plan(
@@ -166,7 +220,12 @@ fn unroll_plan(
     if trip == 0 {
         return None
     }
-    if trip > UNROLL_MAX_TRIP {
+    let cap = if trip > UNROLL_MAX_TRIP || trip > UNROLL_GENERAL_TRIP && tiny_unroll(b, q, trip) {
+        UNROLL_MAX_TRIP
+    } else {
+        UNROLL_GENERAL_TRIP
+    }
+    if trip > cap {
         if option.is_some(view notes) {
             note_decision(
                 mut notes,
@@ -176,7 +235,7 @@ fn unroll_plan(
                 "loops",
                 "unroll_trip_too_large",
                 Profitability,
-                evidence_cap("trip", trip, UNROLL_MAX_TRIP),
+                evidence_cap("trip", trip, cap),
                 0,
                 0,
                 0,
@@ -200,6 +259,7 @@ fn unroll_plan(
         step: step,
         start: start,
         trip: trip,
+        cap: cap,
         stay: stay,
         leave: leave,
     ))
@@ -355,7 +415,7 @@ fn unroll_body_cost(
     b: ir.Body,
     q: Turning,
     leaf_exits: List[u64],
-    count: u64,
+    plan: UnrollPlan,
     test_inst: u64,
     mut notes: Option[Asker],
 ) -> Option[(u64, u64)] {
@@ -373,7 +433,7 @@ fn unroll_body_cost(
             known_const[ir.value_name(r)] = true
         }
     }
-    known_const[count] = true
+    known_const[plan.count] = true
     let mut propagated = true
     while propagated {
         propagated = false
@@ -424,7 +484,11 @@ fn unroll_body_cost(
                     }
                     return None
                 }
-                ir.Call(..) if !machine.inline_call(b, i) && !is_tick(b, i) => {
+                ir.Call(
+                    ..,
+                ) if !machine.inline_call(b, i)
+                    && !is_tick(b, i)
+                    && !(plan.trip > UNROLL_GENERAL_TRIP && machine.pack_call(b, i) != None) => {
                     if option.is_some(view notes) {
                         note_decision(
                             mut notes,
@@ -870,7 +934,7 @@ fn unroll_loops(b: ir.Body, mut known: Known) -> Option[ir.Body] {
         let test_inst = head_test(b, q, u)
         let Some(
             (body_insts, raw_insts),
-        ) = unroll_body_cost(b, q, leaf_exits, plan.count, test_inst, mut notes) else {
+        ) = unroll_body_cost(b, q, leaf_exits, plan, test_inst, mut notes) else {
             continue
         }
         let total = plan.trip * body_insts
@@ -907,7 +971,7 @@ fn unroll_loops(b: ir.Body, mut known: Known) -> Option[ir.Body] {
                 "loops",
                 "constant_trip_unroll",
                 Profitability,
-                evidence_cap("trip", plan.trip, UNROLL_MAX_TRIP),
+                evidence_cap("trip", plan.trip, plan.cap),
                 0,
                 0,
                 0,

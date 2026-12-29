@@ -1,0 +1,196 @@
+fn uw2_notes(b: ir.Body) -> lower.Notes {
+    let Ok((_, take notes)) = lower.noted_body(b) else {
+        fail("unroll pass refused test body")
+    }
+    notes
+}
+
+fn uw2_saw(notes: lower.Notes, outcome: String, reason: String) -> bool {
+    for d in notes.decisions {
+        if d.kind == "direct_unroll" && d.outcome == outcome && d.reason == reason {
+            return true
+        }
+    }
+    false
+}
+
+@test
+fn trip_sixteen_unrolls_only_a_tiny_straight_line_body() {
+    let tiny =
+        #|fn tiny(seed: u64) -> u64 {
+        #|    let mut out = seed
+        #|    for i in 0u64 .. 16u64 {
+        #|        out = int.wrapping_add(out, i)
+        #|    }
+        #|    out
+        #|}
+        #|
+    let raw = cost_bodies(tiny)
+    let notes = uw2_notes(raw[0])
+    assert(uw2_saw(notes, "applied", "constant_trip_unroll"))
+    let done = led_loops(raw)
+    assert(!unroll_limit_has_cycle(done[0]))
+    let mut vm = rn_vm()
+    assert(rn_body(mut vm, done, 0, [0]) == Some([120]))
+
+    let large =
+        #|fn large(seed: u64) -> u64 {
+        #|    let mut out = seed
+        #|    for i in 0u64 .. 16u64 {
+        #|        let a = int.wrapping_add(out, i)
+        #|        let b = int.wrapping_mul(a, 3)
+        #|        let c = int.wrapping_add(b, i)
+        #|        let d = int.wrapping_mul(c, 5)
+        #|        let e = int.wrapping_add(d, a)
+        #|        let f = int.wrapping_mul(e, 7)
+        #|        let g = int.wrapping_add(f, c)
+        #|        let h = int.wrapping_mul(g, 11)
+        #|        out = int.wrapping_add(out, h)
+        #|    }
+        #|    out
+        #|}
+        #|
+    let large_raw = cost_bodies(large)
+    let large_done = led_loops(large_raw)
+    assert(unroll_limit_has_cycle(large_done[0]))
+    assert(list.len(large_done[0].insts) <= list.len(large_raw[0].insts) + 32)
+}
+
+@test
+fn unroll_preserves_zero_dynamic_and_over_limit_trips() {
+    let source =
+        #|fn sum(n: u64) -> u64 {
+        #|    let mut out = 0u64
+        #|    for i in 0u64 .. LIMIT {
+        #|        out = int.wrapping_add(out, i)
+        #|    }
+        #|    out
+        #|}
+        #|
+    for limit in ["0u64", "n", "9u64", "17u64"] {
+        let raw = cost_bodies(swap(source, "LIMIT", limit))
+        let done = led_loops(raw)
+        let notes = uw2_notes(raw[0])
+        assert(uw2_saw(notes, "applied", "constant_trip_unroll") == (limit == "9u64"))
+        assert(unroll_limit_has_cycle(done[0]) == (limit == "n" || limit == "17u64"))
+        for n in [0u64, 1u64, 8u64, 16u64, 23u64] {
+            let mut a = rn_vm()
+            let mut b = rn_vm()
+            assert(rn_body(mut a, raw, 0, [n]) == rn_body(mut b, done, 0, [n]))
+        }
+    }
+}
+
+@test
+fn sixteen_vector_adds_preserve_the_extracted_lane() {
+    let source =
+        #|fn lanes(seed: u32) -> u32 {
+        #|    let mut v: Simd[u32, 4] = simd.splat(seed)
+        #|    let step = simd.from([1u32, 3u32, 5u32, 7u32])
+        #|    for _ in 0u64 .. 16 {
+        #|        v = simd.wrapping_add(v, step)
+        #|    }
+        #|    simd.extract(v, 3)
+        #|}
+        #|
+    let raw = cost_bodies(source)
+    let done = led_loops(raw)
+    assert(!unroll_limit_has_cycle(done[0]), graph.print(done[0]))
+    let large = swap(
+        source,
+        "v = simd.wrapping_add(v, step)",
+        "v = simd.wrapping_add(v, step) ^ step\n        v = simd.wrapping_add(v, step)",
+    )
+    let large_done = led_loops(cost_bodies(large))
+    assert(unroll_limit_has_cycle(large_done[0]))
+    for n in [0u64, 1u64, 4294967295u64] {
+        let mut vm = rn_vm()
+        assert(rn_body(mut vm, done, 0, [n]) == Some([(n + 112) & 4294967295]))
+    }
+}
+
+fn unroll_row_run(bodies: List[ir.Body], n: u64, q: u64) -> (Option[List[u64]], u64, List[u64]) {
+    let mut vm = rn_vm()
+    let storage = rn_alloc_words(mut vm, [int.U64_MAX; 16])
+    let data = loop_list(mut vm, storage, n)
+    let slot = rn_alloc_words(mut vm, [data])
+    let factors = rn_alloc_words(mut vm, [3; 16])
+    let m = loop_list(mut vm, factors, 16)
+    let result = rn_body(mut vm, bodies, 0, [slot, m, q])
+    let mut words: List[u64] = []
+    for i in 0u64 .. 16 {
+        list.push(mut words, rn_load(vm, storage + 8 * i))
+    }
+    (take result, vm.status, take words)
+}
+
+@test
+fn checked_product_rows_stay_rolled_and_keep_partial_writes_before_bounds_failure() {
+    let source =
+        #|fn row(mut w: List[u64], m: List[u64], q: u64) noalloc {
+        #|    let xs = list.slice(m, 0, 16)
+        #|    let mut c = 0u64
+        #|    for i in 0u64 .. 16 {
+        #|        let (hi, lo) = int.mul_wide(q, xs[i])
+        #|        let (s, a) = int.add_carry(lo, c, false)
+        #|        let t = int.add_carry(hi, 0, a).0
+        #|        let (word, b) = int.add_carry(w[i], s, false)
+        #|        w[i] = word
+        #|        c = int.add_carry(t, 0, b).0
+        #|    }
+        #|}
+        #|
+    let raw = cost_bodies(source)
+    let done = led_loops(raw)
+    assert(unroll_limit_has_cycle(done[0]))
+    assert(!uw2_saw(uw2_notes(raw[0]), "applied", "constant_trip_unroll"))
+    assert(count_mul_wide(done[0]) < 16)
+    for n in 0u64 .. 17 {
+        for q in [1u64, 1u64 << 63, int.U64_MAX] {
+            let want = unroll_row_run(raw, n, q)
+            let got = unroll_row_run(done, n, q)
+            assert(got == want)
+            assert(option.is_some(got.0) == (n == 16))
+            if n < 16 {
+                assert(got.1 == int.widen(direct.cause_code(ir.Bounds)))
+                assert(got.2[n] == int.U64_MAX)
+            }
+        }
+    }
+}
+
+@test
+fn unroll_keeps_early_returns_before_stores_and_bounds_checks() {
+    let source =
+        #|fn stores(mut xs: List[u64], stop: u64) -> u64 {
+        #|    for i in 0u64 .. 16u64 {
+        #|        if i == stop { return i }
+        #|        xs[i] = i
+        #|    }
+        #|    16
+        #|}
+        #|
+    let raw = cost_bodies(source)
+    let done = led_loops(raw)
+    assert(unroll_limit_has_cycle(done[0]))
+    for stop in [0u64, 3u64, 8u64, 16u64] {
+        let mut vm = rn_vm()
+        let storage = rn_alloc_words(mut vm, [99; 16])
+        let data = loop_list(mut vm, storage, 8)
+        let slot = rn_alloc_words(mut vm, [data])
+        let got = rn_body(mut vm, done, 0, [slot, stop])
+        if stop <= 8 {
+            assert(got == Some([stop]))
+        } else {
+            assert(got == None && vm.status == int.widen(direct.cause_code(ir.Bounds)))
+        }
+        for i in 0u64 .. 16 {
+            let want = if i < stop && i < 8 {
+                i
+            } else {
+                99u64
+            }
+            assert(rn_load(vm, storage + 8 * i) == want)
+        }
+    }
+}
