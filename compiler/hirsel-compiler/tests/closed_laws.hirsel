@@ -2318,6 +2318,150 @@ fn integer_lane_order_and_vector_halves_hold_in_a_guest_and_natively() {
 }
 
 @test
+fn guest_list_lane_prefixes_match_native_and_check_bounds() {
+    let program =
+        #|pub fn run(input: Bytes) -> Bytes {
+        #|    let n: u64 = int.widen(input[0])
+        #|    let raw: Simd[u8, WIDTH] = list.lanes(input, 1)
+        #|    let v: Simd[LANE, COUNT] = PACKET
+        #|    let mut xs: List[LANE] = []
+        #|    list.put_lanes(mut xs, v, n)
+        #|    if n != 0 {
+        #|        list.put_lanes(mut xs, v, COUNT)
+        #|        let back: Simd[LANE, COUNT] = list.lanes(xs, n)
+        #|        if simd.bitmask(simd.eq(v, back)) != (1u64 << COUNT) - 1 { fail("lane load") }
+        #|    }
+        #|    let mut out: Bytes = []
+        #|    for x in xs { list.put_word_le(mut out, WORD) }
+        #|    out
+        #|}
+        #|
+    let mut input: Bytes = [0]
+    for i in 0u64 .. 32 {
+        list.push(mut input, int.narrow(129 + i))
+    }
+    for (
+        lane,
+        size,
+    ) in [
+        ("u8", 1u64),
+        ("i8", 1u64),
+        ("u16", 2u64),
+        ("i16", 2u64),
+        ("u32", 4u64),
+        ("i32", 4u64),
+        ("f32", 4u64),
+        ("u64", 8u64),
+        ("i64", 8u64),
+        ("f64", 8u64),
+    ] {
+        let floating = lane == "f32" || lane == "f64"
+        let packet = if floating {
+            "simd.from_bits((simd.cast(raw) : Simd[u\(8 * size), COUNT]))"
+        } else if lane == "u8" {
+            "raw"
+        } else {
+            "simd.cast(raw)"
+        }
+        let word = if floating {
+            "float.to_bits\(8 * size)(x)"
+        } else {
+            "x"
+        }
+        let typed = written(swap(swap(program, "PACKET", packet), "WORD", word), "LANE", lane)
+        for width in [16u64, 32u64] {
+            let count = width / size
+            let src = written(swap(typed, "WIDTH", "\(width)"), "COUNT", "\(count)")
+            let Ok(take image) = compiled_guest(src) else {
+                fail("lower \(lane)x\(count)")
+            }
+            let Ok(g) = evaluator.hook_ops.guest(take image) else {
+                fail("open \(lane)x\(count)")
+            }
+            input[0] = int.narrow(count + 1)
+            let bad = evaluator.hook_ops.evaluate(g, clone(input), 100000, 1048576)
+            assert(bad.outcome == Error(Failed) && bad.causes == ["Bounds"])
+            input[0] = 0
+            let empty = evaluator.hook_ops.evaluate(g, clone(input), 100000, bad.peak)
+            assert(empty.outcome == Ok(b"") && empty.peak == bad.peak)
+            for n in 1u64 .. count + 1 {
+                input[0] = int.narrow(n)
+                let mut want: Bytes = []
+                if width == 16 {
+                    let raw: Simd[u8, 16] = list.lanes(input, 1)
+                    list.put_lanes(mut want, raw, n * size)
+                } else {
+                    let raw: Simd[u8, 32] = list.lanes(input, 1)
+                    list.put_lanes(mut want, raw, n * size)
+                }
+                assert(want == list.slice(input, 1, 1 + n * size))
+                list.append(mut want, list.slice(input, 1, 1 + width))
+                let r = evaluator.hook_ops.evaluate(g, clone(input), 100000, 1048576)
+                assert(r.outcome == Ok(want), "\(lane)x\(count) prefix \(n)")
+                if n == count {
+                    assert(
+                        evaluator.hook_ops.evaluate(g, clone(input), r.spent, r.peak).outcome
+                            == r.outcome,
+                    )
+                    assert(
+                        evaluator.hook_ops.evaluate(g, clone(input), r.spent - 1, r.peak).outcome
+                            == Error(Steps),
+                    )
+                    assert(
+                        evaluator.hook_ops.evaluate(g, clone(input), r.spent, r.peak - 1).outcome
+                            == Error(Capacity),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@test
+fn guest_derived_list_decoder_reads_whole_packets_and_the_scalar_tail() {
+    let text =
+        #|type Row[T]: codec { words: List[T] }
+        #|pub fn run(input: Bytes) -> Bytes {
+        #|    let c: std.codec.Codec[Row[u16]] = std.codec.of()
+        #|    let Ok(row) = std.codec.decode(c, input) else { return b"invalid" }
+        #|    let mut out: Bytes = []
+        #|    for word in row.words { list.put_word_le(mut out, word) }
+        #|    out
+        #|}
+        #|
+    let mut m = inc_read_units([("std.float", ""), ("app", text)])
+    let c = match check.check(mut m) {
+        Ok(take c) => take c,
+        Error(e) => fail(e.message),
+    }
+    let entry = wf_fn_index(m, "run")
+    let code = match closed.guest(
+        m,
+        c,
+        hirsel_compiler.eval_unit_paths(m),
+        int.narrow(entry),
+        [0u8; 32],
+    ) {
+        Ok(take code) => take code,
+        Error(e) => fail(hirsel_compiler.closed_issue_message(m, c, e)),
+    }
+    let Ok(g) = evaluator.hook_ops.guest(take code) else {
+        fail("open derived list decoder")
+    }
+    let codec: std.codec.Codec[List[u16]] = std.codec.of()
+    let mut words: List[u16] = []
+    for i in 0u64 .. 33 {
+        list.push(mut words, int.narrow(0x8102 + i))
+    }
+    let mut wire: Bytes = []
+    result.unwrap(std.codec.encode(codec, mut wire, words))
+    let r = evaluator.hook_ops.evaluate(g, clone(wire), 1000000, 1048576)
+    assert(r.outcome == Ok(clone(list.slice(wire, 4, list.len(wire)))))
+    list.truncate(mut wire, list.len(wire) - 1)
+    assert(evaluator.hook_ops.evaluate(g, take wire, 1000000, 1048576).outcome == Ok(b"invalid"))
+}
+
+@test
 fn closed_simd_float_ops_match_native_and_normalize() -> Result[(), ()] {
     let guest_src =
         #|pub fn run(_input: Bytes) -> Bytes {
