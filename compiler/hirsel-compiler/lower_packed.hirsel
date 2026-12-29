@@ -79,6 +79,16 @@ pkg fn whole_vectors(b: ir.Body, mut known: Known) -> Option[ir.Body] {
             }
         }
     }
+    if !any && list.len(b.calls) >= 4 && list.len(b.addresses) >= 12 {
+        if let Some(take lanes) = pk_adjacent_stores(b) {
+            let mut fresh = nothing_known()
+            return pk_whole(lanes, mut fresh, true, any_canon)
+        }
+    }
+    pk_whole(b, mut known, any, any_canon)
+}
+
+fn pk_whole(b: ir.Body, mut known: Known, any: bool, any_canon: bool) -> Option[ir.Body] {
     if !any && !pk_copy_candidate(b) {
         if !any_canon {
             return None
@@ -112,6 +122,134 @@ pkg fn whole_vectors(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     }
     pk_early(mut w)
     Some(w)
+}
+
+// A straight run of independent scalar stores can share the loop vectorizer's
+// arithmetic and normalization. Keep the original path for overlapping inputs.
+fn pk_adjacent_stores(b: ir.Body) -> Option[ir.Body] {
+    if b.task_base != 0 || list.len(b.blocks) < 2 || b.blocks[0].insts.len != 0 {
+        return None
+    }
+    let mut ops: List[u64] = []
+    let mut t = 0u64
+    // Dead checks are pruned later. Follow only the live straight-line path.
+    loop {
+        let block = b.blocks[t]
+        if t != 0 && block.params.len != 0 {
+            return None
+        }
+        for k in int.widen(block.insts.start) .. ir.end(block.insts) {
+            if let ir.Place(fail: None, ..) = b.insts[k] {
+                continue
+            }
+            ir.push(mut ops, k)
+        }
+        if let ir.Return(r) = block.term && r.len == 0 {
+            break
+        }
+        let ir.Jump(e) = block.term else {
+            return None
+        }
+        let next = lane_target(b, e)
+        if next <= t {
+            return None
+        }
+        t = next
+    }
+    if list.is_empty(ops) || list.len(ops) % 16 != 0 {
+        return None
+    }
+    let mut left = PR_NONE
+    let mut right = PR_NONE
+    let mut math: List[machine.FloatOp] = []
+    for i in 0u64 .. list.len(ops) / 4 {
+        let pos = i * 4
+        let ir.Read(address: a, result: x) = b.insts[ops[pos]] else {
+            return None
+        }
+        let ir.Read(address: d, result: y) = b.insts[ops[pos + 1]] else {
+            return None
+        }
+        let k = ops[pos + 2]
+        let Some((op, false)) = machine.inline_float(b, k) else {
+            return None
+        }
+        if op != machine.FAdd && op != machine.FSub && op != machine.FMul && op != machine.FDiv {
+            return None
+        }
+        let ir.Call(call: c) = b.insts[k] else {
+            return None
+        }
+        let row = b.calls[int.widen(c.id)]
+        let ir.Store(address: dst, value: z) = b.insts[ops[pos + 3]] else {
+            return None
+        }
+        if pk_arg(b, row, 0) != ir.value_name(x)
+            || pk_arg(b, row, 1) != ir.value_name(y)
+            || b.pool[int.widen(row.results.start)] != z {
+            return None
+        }
+        let l = address_word(b, None, a)?
+        let r = address_word(b, None, d)?
+        let target = address_word(b, None, dst)?
+        if i == 0 {
+            left = l.root
+            right = r.root
+        }
+        if l.root != left
+            || r.root != right
+            || target.root != left
+            || l.width != 4
+            || r.width != 4
+            || target.width != 4
+            || l.offset != pos
+            || r.offset != pos
+            || target.offset != pos {
+            return None
+        }
+        if i % 4 == 0 {
+            ir.push(mut math, op)
+        } else if math[i / 4] != op {
+            return None
+        }
+    }
+    let mut inputs: List[u64] = []
+    for i in 0u64 .. int.widen(b.blocks[0].params.len) {
+        ir.push(mut inputs, ir.value_name(ir.param(b, 0, i)))
+    }
+    if left == right || !listed_in(inputs, left) || !listed_in(inputs, right) {
+        return None
+    }
+    let mut w = ir.dup(b)
+    let entry = Turning(head: 0, blocks: [], inside: [], into: [], back: [])
+    let mut g = fresh_front(b, entry)
+    g.origin = b.origins[ops[0]]
+    let guard = list.len(w.blocks)
+    let into = fresh_edge(mut w, guard, [])
+    w.blocks[0].term = ir.Jump(into)
+    let span = front_constant(mut w, mut g, list.len(ops))
+    let forward = front_word(mut w, mut g, ir.Sub, left, right)
+    let backward = front_word(mut w, mut g, ir.Sub, right, left)
+    let mut apart = PR_NONE
+    front_less(mut w, mut g, span, forward, mut apart)
+    front_less(mut w, mut g, span, backward, mut apart)
+    let yes = fresh_edge(mut w, guard + 1, [])
+    let ir.Jump(no) = b.blocks[0].term else {
+        return None
+    }
+    close_block(mut w, mut g, ir.Branch(condition: value_of(apart), yes: yes, no: no))
+    for j in 0u64 .. list.len(math) {
+        let off: u32 = ir.narrow(16 * j)
+        let x = lane_pair(mut w)
+        let y = lane_pair(mut w)
+        lane_memory(mut w, mut g, left, off, x, false)
+        lane_memory(mut w, mut g, right, off, y, false)
+        let map = FloatMap(op: math[j], reverse: false)
+        let z = lane_apply(mut w, mut g, map, 4, x, y)
+        lane_memory(mut w, mut g, left, off, z, true)
+    }
+    close_block(mut w, mut g, ir.Return(ir.Range(start: 0, len: 0)))
+    Some(take w)
 }
 
 fn pk_scalar_only(b: ir.Body) -> Option[ir.Body] {
