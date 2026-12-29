@@ -222,6 +222,17 @@ static void sampled_lifetimes(Word rate) {
             cursor += sizeof rec;
         }
     }
+    /* A list in one block is seen like any other, also where it takes and leaves a free block. */
+    state[CACHE_W] = state[CACHE_W + 1] = 0;
+    for (int turn = 0; rate == 1 && turn < 2; turn++) {
+        Word *at = (Word *)list_one_block(8, 13, 8, 8).value;
+        assert(pread(fd, &rec, sizeof rec, cursor) == sizeof rec);
+        assert(rec.ptr == (Word)at && rec.size == 144 && rec.cls == 9);
+        free_list(at);
+        assert(pread(fd, &rec, sizeof rec, cursor + sizeof rec) == sizeof rec);
+        assert(rec.ptr == (Word)at && rec.cls == 256);
+        cursor += 2 * sizeof rec;
+    }
     assert(lseek(fd, 0, SEEK_CUR) == (off_t)cursor);
     close(fd);
     close(198);
@@ -615,6 +626,8 @@ static void contend(Word workers) {
             boot[i] = take_list(16, 13, i << 32);
             push(boot + i, 1 + i);
             push(boot + i, 40);
+        } else if (i % 4 == 2) {
+            boot[i] = take_full(8, 8, 1 + i % 60, 8, i << 32);
         } else {
             boot[i] = take(i % 16 ? some_size(&seed) : SLAB_LIMIT + 4096 * i + 1, 100 + i, i << 32);
         }
@@ -1305,6 +1318,67 @@ static void become_boot(void) {
     state[BOOT_TID_W] = self();
 }
 
+/* The boot thread leaves a list's one block free, and the next list of its class takes it. */
+static void one_block_reuse(void) {
+    reset_state(state);
+    state[EPOCH_W] = 0x300;
+    for (Word size = 1; size <= 480; size += size < 40 ? 1 : 11) {
+        const Word class = (32 + size + 15) / 16, charge = rounded(size, 8);
+        Word *at = (Word *)list_one_block(1, size, 1, 1).value;
+        at[3] = 7;
+        for (int turn = 0; turn < 2; turn++) {
+            free_list(at);
+            assert(state[FREE_W + class] == (Word)(at - 2) && at[-2] == class + DEAD);
+            assert(!at[-1] && !state[LIMIT_W]);
+            const struct Out got = list_one_block(1, size, 1, 1);
+            assert(!got.status && got.value == (Word)at && !state[FREE_W + class]);
+            assert(at[-2] == (0x300 | class) && at[-1] == charge && state[LIMIT_W] == charge);
+            assert(at[0] == (Word)(at + 4) && at[1] == size && at[2] == size && !at[3]);
+        }
+        free_list(at);
+    }
+
+    /* A list from before a scope goes back to the limit outside it. */
+    Word *at = (Word *)list_one_block(8, 13, 8, 8).value;
+    Word outer[] = {1000, 0, 0x400};
+    state[LIMIT_W] = 500;
+    state[EPOCH_W] = 0x400;
+    state[BOUND_W] = (Word)outer;
+    free_list(at);
+    assert(outer[0] == 1000 - 104 && state[LIMIT_W] == 500);
+    state[BOUND_W] = 0;
+
+    /* A limit never goes below zero, and a region keeps its lists. */
+    at = (Word *)list_one_block(8, 13, 8, 8).value;
+    state[LIMIT_W] = 10;
+    free_list(at);
+    assert(!state[LIMIT_W]);
+    _Alignas(16) Word kept[8] = {0x400 | 254, 24, (Word)(kept + 6), 3, 3};
+    state[LIMIT_W] = 100;
+    free_list(kept + 2);
+    assert(kept[0] == (0x400 | 254) && kept[1] == 24 && state[LIMIT_W] == 100);
+
+    /* What the boot thread keeps mapped gives way to a list as to any other block. */
+    state[LIMIT_W] = 0;
+    heap_free((void *)map_alloc(300000, 0).value);
+    assert(state[CACHE_W] == 16 && state[FREE_W + 9]);
+    state[LIMIT_W] = ~200;
+    at = (Word *)list_one_block(8, 13, 8, 8).value;
+    assert(!state[CACHE_W] && state[LIMIT_W] == ~200 + 104);
+    free_list(at);
+
+    /* A worker takes nothing the boot thread left. */
+    open_worker(1);
+    become(1);
+    const Word left = state[LIMIT_W];
+    Word *theirs = (Word *)list_one_block(8, 13, 8, 8).value;
+    assert(theirs != at && state[FREE_W + 9] == (Word)(at - 2) && state[LIMIT_W] == left);
+    assert(worker_page(1)[LIMIT_W] == 104);
+    free_list(theirs);
+    become_boot();
+    empty_boot();
+}
+
 static void borrowed_growth(void) {
     struct Object owner = take_list(24, 12, 12);
     push(&owner, 16384);
@@ -1370,6 +1444,14 @@ static void low_next_small(void) {
 
 static void low_next_stepped(void) {
     low_next(5000);
+}
+
+static void low_next_list(void) {
+    Word *at = (Word *)list_one_block(8, 4, 8, 8).value;
+    free_list(at);
+    at[-1] = 8;
+    arm();
+    list_one_block(8, 4, 8, 8);
 }
 
 static void low_next_header(void) {
@@ -1574,6 +1656,7 @@ static void misuse(void) {
         CASE(finished),
         CASE(low_next_small),
         CASE(low_next_stepped),
+        CASE(low_next_list),
         CASE(low_next_header),
         CASE(other_worker_small),
         CASE(other_worker_large),
@@ -1850,6 +1933,7 @@ int main(void) {
     dispatched_mappings();
     growth_charges();
     one_block_lists();
+    one_block_reuse();
     shared_growth();
     refuse_syscall(SYS_mmap);
     refuse_syscall(SYS_mremap);

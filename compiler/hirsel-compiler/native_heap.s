@@ -1935,6 +1935,58 @@
 .section .text.list_one_block,"ax"
     # list_one_block(stride=rdi, count=rsi, logical=rdx, alignment=rcx) -> a list of count items
     # as list_new and list_reserve leave it, with its storage in the header's block if it fits.
+.ifndef HIRSEL_DEBUG_HEAP
+    # Most lists take a block the boot thread freed before, for items as wide as their charge.
+    # Threads, a profiler, kept mappings and every refusal are left to the code below.
+    cmp rdi, rdx
+    jne .Lone_other
+    cmp rcx, 16
+    ja .Lone_other
+    mov rax, rsi
+    mul rdi
+    mov rdx, rdi
+    jo .Lone_other
+    lea r9, [rax - 1]
+    cmp r9, LIST_STORAGE_LIMIT
+    jae .Lone_other
+    mov r8, [STATE + MT_FLAG]
+    or r8, [OBSERVE]
+    or r8, [STATE + CACHE]
+    jne .Lone_other
+    lea r9, [rax + 7]
+    and r9, -8
+    mov r11, [LIMIT]
+    add r11, r9
+    jc .Lone_other
+    lea r10, [rax + LIST_STORAGE + 15]
+    shr r10, 4
+    mov rax, [FREE + 8*r10]
+    test rax, rax
+    je .Lone_other
+    mov r8, [rax + 8]
+    test r8, r8
+    je .Lone_last
+    cmp r8, 65535
+    jbe .Lone_bad_link
+    prefetcht0 [r8]
+.Lone_last:
+    mov [FREE + 8*r10], r8
+    mov [LIMIT], r11
+    or r10, [EPOCH]
+    mov [rax], r10
+    mov [rax + 8], r9
+    lea rcx, [rax + 16 + LIST_STORAGE]
+    add rax, 16
+    xor edx, edx
+    mov [rax], rcx
+    mov [rax + 8], rsi
+    mov [rax + 16], rsi
+    mov [rax + 24], rdx
+    ret
+.Lone_bad_link:
+    ud2
+.Lone_other:
+.endif
     push r15
     push r13
     sub rsp, 24
@@ -2143,6 +2195,33 @@
 .section .text.free_list,"ax"
     test rdi, rdi
     je .Lempty
+.ifndef HIRSEL_DEBUG_HEAP
+    # A list still in its one block, which the boot thread charged to no scope.
+    lea rax, [rdi + LIST_STORAGE]
+    cmp [rdi], rax
+    jne .Lfree_other
+    movzx ecx, byte ptr [rdi - 16]
+    cmp ecx, RETURN_CLASS
+    jae .Lfree_other
+    mov rdx, [STATE + MT_FLAG]
+    or rdx, [OBSERVE]
+    or rdx, [BOUND]
+    jne .Lfree_other
+    mov rdx, [LIMIT]
+    sub rdx, [rdi - 8]
+    jb .Lfree_other
+    mov [LIMIT], rdx
+    movabs rax, 0x7f000000000000ff
+    and [rdi - 16], rax
+    mov rdx, [FREE + 8*rcx]
+    mov [rdi - 8], rdx
+    sub rdi, 16
+    mov [FREE + 8*rcx], rdi
+    xor eax, eax
+    xor edx, edx
+    ret
+.Lfree_other:
+.endif
     movzx edx, byte ptr [rdi - 16]
     cmp edx, SLAB_CLASS
     je .Lempty
