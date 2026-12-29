@@ -181,6 +181,7 @@ Each configuration belongs to the App's installation. The host registers it once
 
 One hosted creator's release carries the declaration for a connected set of configurations, where connections include creation, management and publication. The packer picks the smallest member key, so the order of declarations changes nothing, and a later release can name another member without changing the registration. Only the parameters a caller uses need to be bound in its program. Carrying a declaration gives no rights over the other configurations in a chain.
 
+- A member can start before the one whose release carries the declaration is installed. Until then a request answers `Busy` if the declaration gives the caller that right, and `Denied` if it does not. Repeat a request that answered `Busy`.
 - The host checks the active configuration on every request. It identifies the serving member or live birth and checks its own rights, independently of the rights of its creator. A grant to a configuration applies to every live birth of that configuration.
 - `app.create` permits ensuring. `List` permits listing and inspection. `Link` opens a link and `Refer` confirms a reference.
 - `Control` exposes a service or reopens its route, `Grant` issues an instance, `End` ends it and `Status` reads its status or resolves its endpoint. The member whose release carries the declaration handles admission for a surface that requests it.
