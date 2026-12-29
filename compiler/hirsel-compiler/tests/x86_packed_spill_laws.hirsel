@@ -5519,3 +5519,206 @@ fn x86_field_addresses_preserve_exact_bits_only_in_unclobbered_registers() {
         }
     }
 }
+
+fn is_gpr(loc: machine.Loc) -> bool {
+    match loc {
+        machine.Reg(r) => r < 16 && r != machine.R10,
+        machine.Slot(_) => false,
+    }
+}
+
+@test
+fn x86_next_row_nested_loop_keeps_outer_iv_and_next_index_in_registers() {
+    let src =
+        #|fn step(row: List[u32], col: List[u32], w: List[u32], x: List[u32], mut y: List[u32]) noalloc {
+        #|    let cols = list.slice(col, 0, list.len(w))
+        #|    let mut k = 0u64
+        #|    for u in 0 .. list.len(row) - 1 {
+        #|        let (end, mut sum): (u64, u32) = (int.widen(row[u + 1]), 0)
+        #|        while k < end && k < list.len(w) {
+        #|            sum = int.wrapping_add(sum, int.wrapping_mul(w[k], x[int.widen(cols[k])]))
+        #|            k += 1
+        #|        }
+        #|        y[u] = sum
+        #|    }
+        #|}
+    let mut m = read_single(src)
+    let c = result.unwrap(check.check(mut m))
+    let mut shared = lower.program(m, c)
+    let lower.Core(body: take raw, ..) = result.unwrap(lower.core(m, c, 0, mut shared))
+    let b = auto_body(raw)
+    let (p, h, live) = result.unwrap(direct.native_selection(clone(b)))
+    assert(direct_check.native_plan(clone(b), clone(p)) == Ok(()))
+    let encoded = result.unwrap(x86_64.encode_target(clone(b), clone(live), clone(p), 0, false))
+    assert(member.validate(encoded) == Ok(()))
+    assert(!list.is_empty(decoded(code_of(encoded))))
+    // Every block-closing branch-only compare stays in RAX instead of taking a pool register.
+    let mut branch_cmps = 0u64
+    for t in 0u64 .. list.len(b.blocks) {
+        let blk = view b.blocks[t]
+        let ir.Branch(condition: cond, ..) = blk.term else {
+            continue
+        }
+        if blk.insts.len == 0 {
+            continue
+        }
+        let k = ir.end(blk.insts) - 1
+        let ir.Compare(result: r, ..) = b.insts[k] else {
+            continue
+        }
+        if r == cond {
+            branch_cmps += 1
+            assert(h.locs[ir.value_name(r)] == machine.Reg(machine.RAX))
+        }
+    }
+    assert(branch_cmps >= 3)
+    // Both the outer-loop IV `u` and its live-across-inner-loop `u + 1` stay in GPRs.
+    let depths = direct.loop_depths(clone(b))
+    let mut outer_iv_checked = 0u64
+    for t in 0u64 .. list.len(b.blocks) {
+        if depths[t] != 1 {
+            continue
+        }
+        for j in 0u64 .. int.widen(b.blocks[t].params.len) {
+            let x = ir.value_name(ir.param(b, t, j))
+            assert(is_gpr(h.locs[x]))
+        }
+        for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            if let ir.Binary(op: ir.Add, result: r, left: l, ..) = b.insts[k] {
+                let lx = ir.value_name(l)
+                let rx = ir.value_name(r)
+                if is_gpr(h.locs[lx]) {
+                    assert(is_gpr(h.locs[rx]))
+                    outer_iv_checked += 1
+                }
+            }
+        }
+    }
+    assert(outer_iv_checked != 0)
+}
+
+@test
+fn x86_task_cursor_chunked_loop_keeps_cursor_and_bounds_in_registers() {
+    let src =
+        #|fn map(s: Bytes, mut d: Bytes, mut ids: List[u32], mut old: List[u32], r: Inline[u64, 4]) -> u64 {
+        #|    let (mut at, mut next, end, bias) = (r[0] * 4, r[2], (r[0] + r[1]) * 4, 7u64 - r[2])
+        #|    while at < end {
+        #|        let v = int.wrapping_sub((int.widen(list.word_le::[u32](s, at)) : u64), r[3])
+        #|        let mut id = ids[v]
+        #|        if id == 0xffffffffu32 {
+        #|            id = int.truncate(int.wrapping_add(next, bias))
+        #|            ids[v] = id
+        #|            old[next] = int.truncate(v)
+        #|            next += 1
+        #|        }
+        #|        list.set_word_le(mut d, at, id)
+        #|        at += 4
+        #|    }
+        #|    next
+        #|}
+        #|pub fn main(_: Tasks) -> Result[(), Exit] waits {
+        #|    let (s, mut d): (Bytes, Bytes) = ([0u8, 0, 0, 0], [0u8, 0, 0, 0])
+        #|    let (mut ids, mut old): (List[u32], List[u32]) = ([0xffffffffu32], [0u32])
+        #|    let _ = map(s, mut d, mut ids, mut old, [0, 1, 0, 0])
+        #|    Ok(())
+        #|}
+    let mut m = read_single(src)
+    let c = result.unwrap(check.check(mut m))
+    let mut shared = lower.program(m, c)
+    let lower.Core(body: take raw, ..) = result.unwrap(lower.core(m, c, 0, mut shared))
+    let b = auto_body(raw)
+    assert(b.task_base != 0)
+    let (p, h, live) = result.unwrap(direct.native_selection(clone(b)))
+    assert(direct_check.native_plan(clone(b), clone(p)) == Ok(()))
+    let encoded = result.unwrap(x86_64.encode_target(clone(b), clone(live), clone(p), 0, true))
+    assert(member.validate(encoded) == Ok(()))
+    assert(!list.is_empty(decoded(code_of(encoded))))
+    // The fast inner chunked loop (deepest weight) keeps its cursor, next cursor,
+    // chunk bound, and ids.len bound all in GPRs.
+    let weights = direct.use_weights(clone(b))
+    let mut max_w = 0u64
+    for w in view weights {
+        if w > max_w {
+            max_w = w
+        }
+    }
+    let mut hot_header_cmps = 0u64
+    for t in 0u64 .. list.len(b.blocks) {
+        if weights[t] != max_w {
+            continue
+        }
+        for j in 0u64 .. int.widen(b.blocks[t].params.len) {
+            assert(is_gpr(h.locs[ir.value_name(ir.param(b, t, j))]))
+        }
+        for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            if let ir.Compare(op: ir.Lt, left: l, right: r, ..) = b.insts[k] {
+                assert(is_gpr(h.locs[ir.value_name(l)]))
+                assert(is_gpr(h.locs[ir.value_name(r)]))
+                hot_header_cmps += 1
+            }
+        }
+    }
+    assert(hot_header_cmps >= 2)
+    // Verify the task guard slow path is present and properly structured.
+    let mut guards = 0u64
+    for blk in view p.blocks {
+        for op in view blk.ops {
+            if let machine.TaskGuard(..) = op {
+                guards += 1
+            }
+        }
+    }
+    assert(guards >= 2)
+}
+
+@test
+fn x86_loop_branch_compares_preserve_soundness_under_calls_and_high_pressure() {
+    // 1. Interior call inside a loop clobbers caller-saved registers: values live across the call
+    //    must survive in callee-saved registers or frame homes, while branch-only compares stay safe.
+    let call_loop = load(
+        "graph v1\nvalues 16\nb0(v0, v1, v2, v3, v4):\n  v5 = const 0\n  jump b1(v5, v1)\nb1(v6, v7):\n  v8 = lt u64 v6, v0\n  branch v8, b2, b3\nb2:\n  v9 = call f1 (v6, v2) fail b4\n  v10 = add v7, v9\n  v11 = add v10, v3\n  v12 = add v11, v4\n  v13 = const 1\n  v14 = add v6, v13\n  v15 = lt u64 v14, v0\n  branch v15, b1(v14, v12), b3\nb3:\n  return v7\nb4:\n  propagate\n",
+    )
+    let (cp, ch, clive) = result.unwrap(direct.native_selection(clone(call_loop)))
+    assert(direct_check.native_plan(clone(call_loop), clone(cp)) == Ok(()))
+    assert(ch.locs[8] == machine.Reg(machine.RAX))
+    assert(ch.locs[15] == machine.Reg(machine.RAX))
+    let cenc = result
+        .unwrap(x86_64.encode_target(clone(call_loop), clone(clive), clone(cp), 0, false))
+    assert(member.validate(cenc) == Ok(()))
+    assert(!list.is_empty(decoded(code_of(cenc))))
+
+    // 2. Nested loop with genuine register pressure (> 11 live GPRs) and branch-only compares:
+    //    spilling remains sound and all selections match exact arithmetic differentially.
+    let mut init = ""
+    let mut fold = ""
+    for i in 0u64 .. 14 {
+        let name = 4 + i
+        let prev = if i == 0 {
+            1u64
+        } else {
+            name - 1
+        }
+        string.push(mut init, "  v\(name) = add v1, v\(prev)\n")
+    }
+    let mut prev_sum = 22u64
+    for i in 0u64 .. 14 {
+        let next = 25 + i
+        string.push(mut fold, "  v\(next) = add v\(prev_sum), v\(4 + i)\n")
+        prev_sum = next
+    }
+    let nested = load(
+        "graph v1\nvalues 43\nb0(v0, v1, v2):\n  v3 = const 0\n\(init)  jump b1(v3, v3)\nb1(v18, v19):\n  v20 = lt u64 v18, v0\n  branch v20, b2(v3, v19), b5\nb2(v21, v22):\n  v23 = lt u64 v21, v2\n  branch v23, b3, b4\nb3:\n  v24 = const 1\n\(fold)  v39 = add v21, v24\n  jump b2(v39, v38)\nb4:\n  v40 = const 1\n  v41 = add v18, v40\n  v42 = add v22, v41\n  jump b1(v41, v42)\nb5:\n  return v19\n",
+    )
+    let (np, nh) = native_test_plan(clone(nested))
+    assert(direct_check.native_plan(clone(nested), clone(np)) == Ok(()))
+    assert(nh.locs[20] == machine.Reg(machine.RAX))
+    assert(nh.locs[23] == machine.Reg(machine.RAX))
+    assert(!list.is_empty(nh.unhoused))
+    for q in x86_selections(clone(nested)) {
+        for (outer, inner, step) in [(0u64, 3u64, 7u64), (1u64, 0u64, 5u64), (4u64, 5u64, 3u64)] {
+            // Each of the 14 live values is (i + 2) * step for i in 0..14 -> sum = 119 * step.
+            let expected = outer * inner * 119 * step + outer * (outer + 1) / 2
+            assert(x86_run(q, [outer, step, inner]) == (expected, 0))
+        }
+    }
+}

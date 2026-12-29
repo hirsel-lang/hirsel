@@ -765,8 +765,18 @@ fn register_limits(
     } else {
         []
     }
-    let weight = weights_in(b, graph, up, consts, true, convention == X86Native, mut live.layout)
-    let defined = count_uses(b, graph, names, weight, saving, mut m)
+    let mut rare: List[bool] = ir.empty_list()
+    let weight = weights_in(
+        b,
+        graph,
+        up,
+        consts,
+        true,
+        convention == X86Native,
+        mut live.layout,
+        mut rare,
+    )
+    let defined = count_uses(b, graph, names, weight, rare, saving, mut m)
     if saving {
         let w = ways(b, take graph, take up, weight, take defined)
         m.worth = register_worth(b, live, f, w, m.value, m.operands, mut m.spills, mut notes)
@@ -1187,6 +1197,7 @@ fn count_uses(
     graph: Flow,
     names: u64,
     weight: List[u64],
+    rare: List[bool],
     saving: bool,
     mut m: Limits,
 ) -> List[u64] {
@@ -1292,10 +1303,38 @@ fn count_uses(
                 }
             }
         }
-        ir.terminator_uses(b, t, mut uses)
-        for x in uses {
-            m.cost[x] += 1
-            m.value[x] += w
+        if let ir.Branch(condition: c, yes: y, no: n) = view blk.term {
+            let cx = ir.value_name(c)
+            m.cost[cx] += 1
+            m.value[cx] += w
+            let yt: u64 = int.widen(b.edges[int.widen(y.id)].target.id)
+            let nt: u64 = int.widen(b.edges[int.widen(n.id)].target.id)
+            let y_rare = yt < list.len(rare) && rare[yt]
+            let n_rare = nt < list.len(rare) && rare[nt]
+            for (e, is_rare, other_rare) in [(y, y_rare, n_rare), (n, n_rare, y_rare)] {
+                let ew = if is_rare && !other_rare {
+                    let r = w / RARE
+                    if r > 0 {
+                        r
+                    } else {
+                        1
+                    }
+                } else {
+                    w
+                }
+                let args = b.edges[int.widen(e.id)].args
+                for i in int.widen(args.start) .. ir.end(args) {
+                    let x = ir.value_name(b.pool[i])
+                    m.cost[x] += 1
+                    m.value[x] += ew
+                }
+            }
+        } else {
+            ir.terminator_uses(b, t, mut uses)
+            for x in uses {
+                m.cost[x] += 1
+                m.value[x] += w
+            }
         }
     }
     take defined
@@ -3010,6 +3049,40 @@ pkg fn allocation_noted(
     Ok((take homes, take live))
 }
 
+// A block-closing integer comparison whose sole reader is that block's branch
+// stays in the accumulator until `branch_on_flags` folds it into hardware flags,
+// rather than claiming a pool register across the block.
+fn branch_compares(b: ir.Body, f: frame.Frame, m: Limits) -> List[u64] {
+    let mut out: List[u64] = ir.empty_list()
+    if m.convention != X86Native || list.is_empty(m.cost) {
+        return take out
+    }
+    for t in 0u64 .. list.len(b.blocks) {
+        let blk = view b.blocks[t]
+        let ir.Branch(condition: c, ..) = blk.term else {
+            continue
+        }
+        if blk.insts.len == 0 {
+            continue
+        }
+        let k = ir.end(blk.insts) - 1
+        let ir.Compare(result: r, ..) = b.insts[k] else {
+            continue
+        }
+        if r != c {
+            continue
+        }
+        let x = ir.value_name(r)
+        if x < list.len(m.cost)
+            && m.cost[x] == 2
+            && f.homes[x] == frame.NO_HOME
+            && !in_range(m.wides, x) {
+            ir.push(mut out, x)
+        }
+    }
+    take out
+}
+
 fn allocate_with_scratch(
     b: ir.Body,
     regs: List[u8],
@@ -3053,6 +3126,20 @@ fn allocate_with_scratch(
         limits.remade = clone(folded)
     } else {
         remake_constants(b, edge_immediates, weight, consts, mut f, mut live, mut limits, mut notes)
+    }
+    let branch_conds = if !list.is_empty(regs) {
+        branch_compares(b, f, limits)
+    } else {
+        ir.empty_list()
+    }
+    if !list.is_empty(branch_conds) {
+        let mut gone: List[bool] = ir.empty_list()
+        ir.fill(mut gone, live.names, false)
+        for x in view branch_conds {
+            limits.remade[x] = true
+            gone[x] = true
+        }
+        forget_names(mut live, gone)
     }
     // A guarded return leaves before anything is saved.
     if let Some(_) = entry_guard(b, live) {
@@ -3103,6 +3190,10 @@ fn allocate_with_scratch(
             mut notes,
             mut scratch.clash,
         )
+    }
+    for x in view branch_conds {
+        limits.remade[x] = false
+        homes.locs[x] = machine.Reg(machine.RAX)
     }
     if saves {
         if b.task_base != 0 {
