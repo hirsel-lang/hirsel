@@ -46,16 +46,16 @@ install:
 	RANLIB_BIN="$$(command -v llvm-ranlib || find /usr/lib -name llvm-ranlib 2>/dev/null | head -n 1)"
 	mkdir -p "$(PREFIX)" "$(BUILD_ROOT)"
 	COMMON_ARGS=(
-	  -DCMAKE_BUILD_TYPE=Release
-	  -DCMAKE_C_COMPILER=clang
-	  -DCMAKE_AR="$$AR_BIN"
-	  -DCMAKE_RANLIB="$$RANLIB_BIN"
-	  -DCMAKE_C_FLAGS_RELEASE="-O3 -DNDEBUG -march=x86-64-v3 -flto"
-	  -DCMAKE_EXE_LINKER_FLAGS="-flto"
-	  -DCMAKE_INSTALL_PREFIX="$(PREFIX)"
-	  -DCMAKE_PREFIX_PATH="$(PREFIX)"
-	  -DBUILD_TESTING=OFF
-	  -DBUILD_SHARED_LIBS=OFF
+	  "-DCMAKE_BUILD_TYPE=Release"
+	  "-DCMAKE_C_COMPILER=clang"
+	  "-DCMAKE_AR=$$AR_BIN"
+	  "-DCMAKE_RANLIB=$$RANLIB_BIN"
+	  "-DCMAKE_C_FLAGS_RELEASE=-O3 -DNDEBUG -march=x86-64-v3 -flto"
+	  "-DCMAKE_EXE_LINKER_FLAGS=-flto"
+	  "-DCMAKE_INSTALL_PREFIX=$(PREFIX)"
+	  "-DCMAKE_PREFIX_PATH=$(PREFIX)"
+	  "-DBUILD_TESTING=OFF"
+	  "-DBUILD_SHARED_LIBS=OFF"
 	)
 	build_one() {
 	  local name="$$1"
