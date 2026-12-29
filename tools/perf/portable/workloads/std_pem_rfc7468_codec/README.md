@@ -17,7 +17,7 @@ The deterministic corpus uses SplitMix64 seed `0x50454d37` and is represented by
 
 All 256 negative status bytes are zero for both engines.
 
-```
+```text
 3b5494059b43a89a9e0fba5e1f4e77970864ba28742c163758d9c9d150fe03fc  bundles.pack
 9f2bc80c891f2047f7672c76bf8ad6b0a866fc69346bc07ace2ee9bc135476ee  singles.pack
 3fdc51e00a9f5bc0df1b02bc7a8bbf0574e8fb040421feb6433f18392035f020  encodes.pack

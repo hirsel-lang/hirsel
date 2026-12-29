@@ -23,7 +23,7 @@ outside each timed window.
 
 On 2026-12-29, test host 5 core 0 ran five interleaved pairs per row with
 `taskset -c 0`, `performance` during timing and an exit trap restoring
-`powersave`. The kit was `/home/ops/.cache/hirsel/compiler-kit/hirsel` with
+`powersave`. The kit was the shared compiler kit with
 SHA-256 `4f5223fe7624b2cebce566fb1b318c3f50caed55d088afd38cf041e00a04ae28`.
 Every sample reported 100% `cpu_core` event coverage and `<not counted>` for
 both `cpu_atom` events.

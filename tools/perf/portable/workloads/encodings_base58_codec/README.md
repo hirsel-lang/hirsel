@@ -69,7 +69,7 @@ The short encoder used to test each limb for leading zeros and move its write po
 
 To close the remaining allocation gap against caller-buffer codecs (`bs58::onto` and `five8`) on fixed-size keys and signatures without changing existing signatures:
 
-```hirsel
+```text
 pub fn encode_into(mut out: Bytes, data: Bytes, kind: Alphabet) -> u64
 pub fn decode_into(mut out: Bytes, text: String, kind: Alphabet) -> Result[u64, Error]
 ```
