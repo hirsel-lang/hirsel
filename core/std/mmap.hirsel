@@ -1,0 +1,285 @@
+// Read-only random access to a large file through a memory map. The runtime copies the
+// bytes out under a guard, so no value ever points into the mapped file: another process can
+// change the file at any time, and an immutable Bytes must not change with it.
+//
+// Where the runtime cannot map a file (a served or simulated file, a recorded run, an embedded
+// runtime, a file system without maps) the same calls read pages with host.read_at. The
+// answers are the same and each call costs a host read.
+
+/// How the map will be read. WillNeed asks the system to start reading the range now.
+pub type Hint: key = Normal | Sequential | Random | WillNeed
+
+/// WrongKind: not a regular file. TooLarge: over MAX_BYTES, or no address space is left.
+/// OutOfBounds: the range is outside the file or the map. Truncated: the file was cut short
+/// and no longer reaches the page that was read.
+pub type Error = Io(IoError) | WrongKind | TooLarge | OutOfBounds | Truncated | Closed
+
+/// The largest range one map covers, 1 TiB.
+pub const MAX_BYTES: u64 = 1099511627776
+
+const SCRATCH_BYTES: u64 = 256
+
+const PAGE_BYTES: u64 = 4096
+
+/// A mapped range of one open file. Dropping it unmaps the range and closes the file.
+pub opaque type Map: send {
+    file: HostFile,
+    start: u64,
+    size: u64,
+    mapped: bool,
+    scratch: Bytes,
+    page: Bytes
+}
+
+/// Maps all of f, whose size is fixed for the map at this moment. f must be open for reading.
+/// An empty file gives an empty map. On failure f is closed.
+/// Ex: `let mut m = std.mmap.open(take f, Random)?`
+pub fn open(take f: HostFile, hint: Hint) -> Result[Map, Error] waits {
+    let mut file = take f
+    let size = regular_size(mut file)?
+    map(take file, 0, size, hint)
+}
+
+/// Maps `[offset, offset + length)` of f. The offset needs no alignment. Offsets in every
+/// other call count from it. A range that ends past the file fails OutOfBounds.
+pub fn open_range(
+    take f: HostFile,
+    offset: u64,
+    length: u64,
+    hint: Hint,
+) -> Result[Map, Error] waits {
+    let mut file = take f
+    let size = regular_size(mut file)?
+    if !inside(size, offset, length) {
+        return Error(OutOfBounds)
+    }
+    map(take file, offset, length, hint)
+}
+
+/// The size of the mapped range. It stays the same when the file changes.
+pub fn len(m: Map) -> u64 noalloc {
+    m.size
+}
+
+/// Unmaps the range, closes the file and reports the close error.
+pub fn close(take m: Map) -> Result[(), Error] waits {
+    let Map(file: take file, ..) = take m
+    match host.close(take file) {
+        Ok(()) => Ok(()),
+        Error(e) => Error(failure(e)),
+    }
+}
+
+/// Appends exactly count bytes from offset to out, which must have that much spare capacity
+/// or this fails Io(NoSpace). On any failure out is unchanged. Alloc: nothing.
+///
+/// A page that is not in memory stops the worker thread until the disk answers. Bytes past
+/// the end of a file that was cut short read as zero up to the end of its last page. A
+/// write by another process during the read can give a mix of old and new bytes.
+/// Ex: `list.clear(mut out); std.mmap.read_exact(mut m, at, 4096, mut out)?`
+pub fn read_exact(
+    mut m: Map,
+    offset: u64,
+    count: u64,
+    mut out: Bytes,
+) -> Result[(), Error] waits noalloc {
+    if !inside(m.size, offset, count) {
+        return Error(OutOfBounds)
+    }
+    if m.mapped {
+        copy_mapped(mut m.file, m.start + offset, count, mut out)
+    } else {
+        copy_pages(mut m.file, mut m.page, m.start + offset, count, mut out)
+    }
+}
+
+/// Reads the big-endian integer in the 4 bytes at offset. Fails like read_exact.
+pub fn read_u32_be(mut m: Map, offset: u64) -> Result[u32, Error] waits noalloc {
+    fetch(mut m, offset, 4)?
+    Ok(list.word_be(m.scratch, 0))
+}
+
+/// Reads the big-endian integer in the 8 bytes at offset. Fails like read_exact.
+pub fn read_u64_be(mut m: Map, offset: u64) -> Result[u64, Error] waits noalloc {
+    fetch(mut m, offset, 8)?
+    Ok(list.word_be(m.scratch, 0))
+}
+
+/// Orders the len(needle) mapped bytes at offset against needle, by unsigned byte. Less means
+/// the mapped bytes sort first. It stops at the first 256-byte piece that differs. Fails
+/// like read_exact.
+/// Ex: `match std.mmap.compare_at(mut m, 20 * mid, id)? { Less => .., Equal => .., Greater => .. }`
+pub fn compare_at(mut m: Map, offset: u64, needle: Bytes) -> Result[Order, Error] waits noalloc {
+    let count = list.len(needle)
+    if !inside(m.size, offset, count) {
+        return Error(OutOfBounds)
+    }
+    let mut done = 0u64
+    while done < count {
+        let n = order.min(count - done, SCRATCH_BYTES)
+        fetch(mut m, offset + done, n)?
+        match list.compare_bytes(m.scratch, list.slice(needle, done, done + n)) {
+            Equal => {
+                done += n
+            },
+            Less => return Ok(Less),
+            Greater => return Ok(Greater),
+        }
+    }
+    Ok(Equal)
+}
+
+/// Tells the system how `[offset, offset + length)` of the map will be read. It changes no
+/// answer. WillNeed starts reading the range from the disk and returns at once.
+pub fn advise(mut m: Map, offset: u64, length: u64, hint: Hint) -> Result[(), Error] waits noalloc {
+    if !inside(m.size, offset, length) {
+        return Error(OutOfBounds)
+    }
+    if !m.mapped || length == 0 {
+        return Ok(())
+    }
+    let advice = match hint {
+        Normal => 0u64,
+        Random => 1u64,
+        Sequential => 2u64,
+        WillNeed => 3u64,
+    }
+    match host.advise_map(mut m.file, m.start + offset, length, advice) {
+        Ok(()) => Ok(()),
+        Error(e) => Error(failure(e)),
+    }
+}
+
+fn inside(size: u64, offset: u64, count: u64) -> bool noalloc {
+    offset <= size && count <= size - offset
+}
+
+fn failure(e: IoError) -> Error noalloc {
+    match e {
+        Closed => Closed,
+        Other(code) if code == host.MAP_TRUNCATED => Truncated,
+        NotFound | Denied | Exists | Other(_) | NoSpace => Io(e),
+    }
+}
+
+fn regular_size(mut f: HostFile) -> Result[u64, Error] waits {
+    match host.stat_file(mut f) {
+        Ok(Stat(kind: File, size, ..)) => Ok(size),
+        Ok(Stat(kind: Directory | Symlink | Other, ..)) => Error(WrongKind),
+        Error(e) => Error(failure(e)),
+    }
+}
+
+fn map(take file: HostFile, start: u64, size: u64, hint: Hint) -> Result[Map, Error] waits {
+    if size > MAX_BYTES {
+        return Error(TooLarge)
+    }
+    let mut m = Map(
+        file: take file,
+        start: start,
+        size: size,
+        mapped: false,
+        scratch: list.with_capacity(SCRATCH_BYTES),
+        page: list.new(),
+    )
+    if size == 0 {
+        return Ok(take m)
+    }
+    match host.map_file(mut m.file, start, size) {
+        Ok(()) => {
+            m.mapped = true
+            if hint != Normal {
+                advise(mut m, 0, size, hint)?
+            }
+        },
+        Error(e) => {
+            match e {
+                Other(code) if code == host.MAP_UNAVAILABLE => (),
+                Other(12) => return Error(TooLarge),
+                NotFound
+                    | Denied
+                    | Exists
+                    | Closed
+                    | Other(_)
+                    | NoSpace => return Error(failure(e)),
+            }
+            m.page = list.with_capacity(PAGE_BYTES)
+            // A map needs a file open for reading, so its replacement asks for the same.
+            if let Error(denied) = host.read_at(mut m.file, start, mut m.page) {
+                return Error(failure(denied))
+            }
+        },
+    }
+    Ok(take m)
+}
+
+fn fetch(mut m: Map, offset: u64, count: u64) -> Result[(), Error] waits noalloc {
+    if !inside(m.size, offset, count) {
+        return Error(OutOfBounds)
+    }
+    list.clear(mut m.scratch)
+    if m.mapped {
+        copy_mapped(mut m.file, m.start + offset, count, mut m.scratch)
+    } else {
+        copy_pages(mut m.file, mut m.page, m.start + offset, count, mut m.scratch)
+    }
+}
+
+fn copy_mapped(
+    mut file: HostFile,
+    at: u64,
+    count: u64,
+    mut out: Bytes,
+) -> Result[(), Error] waits noalloc {
+    if count == 0 {
+        return Ok(())
+    }
+    match host.mapped_read(mut file, at, count, mut out) {
+        Ok(()) => Ok(()),
+        Error(e) => Error(failure(e)),
+    }
+}
+
+// Gives what a map gives: zeros after the end of the file in its last page, and
+// Truncated for a page wholly past it.
+fn copy_pages(
+    mut file: HostFile,
+    mut page: Bytes,
+    at: u64,
+    count: u64,
+    mut out: Bytes,
+) -> Result[(), Error] waits noalloc {
+    let before = list.len(out)
+    if list.capacity(out) - before < count {
+        return Error(Io(NoSpace))
+    }
+    let mut done = 0u64
+    while done < count {
+        let from = (at + done) & (PAGE_BYTES - 1)
+        let n = order.min(count - done, PAGE_BYTES - from)
+        if let Error(e) = load_page(mut file, mut page, at + done - from) {
+            list.truncate(mut out, before)
+            return Error(e)
+        }
+        let _ = list.append_within(mut out, list.slice(page, from, from + n))
+        done += n
+    }
+    Ok(())
+}
+
+fn load_page(mut file: HostFile, mut page: Bytes, at: u64) -> Result[(), Error] waits noalloc {
+    list.clear(mut page)
+    while list.len(page) < PAGE_BYTES {
+        match host.read_at(mut file, at + list.len(page), mut page) {
+            Ok(0) => {
+                if list.is_empty(page) {
+                    return Error(Truncated)
+                }
+                let _ = list.fill_within(mut page, PAGE_BYTES - list.len(page), 0)
+            },
+            Ok(_) => (),
+            Error(e) => return Error(failure(e)),
+        }
+    }
+    Ok(())
+}

@@ -1003,7 +1003,7 @@ Outcome: success.
   range and changes no answer. A range outside the map gives `Other(22)`, and any error leaves `out`
   unchanged. Served and simulated files, recorded runs, embedded runtimes and file systems
   without maps give `Other(host.MAP_UNAVAILABLE)`, and a Windows build of a program that reaches these
-  operations is refused.
+  operations is refused. [`std.mmap`](../../core/std/api/mmap.md) reads with `host.read_at` there.
   `host.sync(mut f)` and `host.sync_dir(d)` are the two sync barriers. `host.sync(f)` returns `Ok(())` once every byte of `f`'s file written
   before its issue, through any handle, survives a host crash, with the file's length and
   whatever else reading those bytes back needs; it makes no name durable. `host.sync_dir(d)`
