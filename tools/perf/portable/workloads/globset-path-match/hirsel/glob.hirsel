@@ -95,6 +95,12 @@ type State: plain + key =
     | StAnyNonSlash(u64)
     | StClass(u64, u64, bool, u64)
 
+type PathScope: shareable + send =
+    WholePath
+    | FileName(u64, u64)
+    | Directory(String)
+    | RequiredRun(String, bool)
+
 /// A compiled, immutable, ReDoS-proof glob matcher.
 pub opaque type Glob: shareable + send {
     source: String,
@@ -105,6 +111,7 @@ pub opaque type Glob: shareable + send {
     accept: u64,
     match_strategy: MatchStrategy,
     required_pairs: u64,
+    scope: PathScope,
 }
 
 /// Default matching options: case-sensitive, wildcards may match `/`,
@@ -1222,6 +1229,120 @@ fn compute_strategy(tokens: List[Token], opts: MatchOptions) -> MatchStrategy {
     General
 }
 
+fn can_cross_separator(token: Token, ranges: List[CharRange], opts: MatchOptions) -> bool noalloc {
+    match token {
+        TokLiteral(code) => code == 47,
+        TokAny | TokZeroOrMore => !opts.literal_separator,
+        TokClass(
+            lo,
+            hi,
+            negated,
+        ) => !opts.literal_separator && ranges_contain_raw(ranges, lo, hi, 47) != negated,
+        TokAlternates(..) => false,
+        TokRecursivePrefix | TokRecursiveSuffix | TokRecursiveZeroOrMore => true,
+    }
+}
+
+// A literal sequence outside alternations must occur intact. A final
+// run must end at the last byte, even if a wildcard precedes it.
+fn required_run(tokens: List[Token]) -> PathScope {
+    let n = list.len(tokens)
+    let mut start = 0u64
+    let mut length = 0u64
+    let mut current = 0u64
+    for i in 0u64 .. n {
+        if let TokLiteral(_) = tokens[i] {
+            current += 1
+            if current > length || (current == length && i + 1 == n) {
+                length = current
+                start = i + 1 - current
+            }
+        } else {
+            current = 0
+        }
+    }
+    let at_end = start + length == n
+    if length == 0 || (length == 1 && !at_end) {
+        return WholePath
+    }
+    let mut needle = string.with_capacity(length)
+    for i in start .. start + length {
+        if let TokLiteral(code) = tokens[i] {
+            string.push_char(mut needle, option.unwrap(char.from_u32(code)))
+        }
+    }
+    RequiredRun(take needle, at_end)
+}
+
+// A terminal alternation can reject a name before looking for its
+// last separator. An empty branch or a nonliteral ending lifts the filter.
+fn ending_bytes(last: Token, pool: List[Token], spans: List[Span]) -> u64 noalloc {
+    let TokAlternates(lo, hi) = last else {
+        return 0
+    }
+    let mut mask = 0u64
+    for i in lo .. hi {
+        let span = spans[i]
+        if span.start == span.end {
+            return 0
+        }
+        let TokLiteral(code) = pool[span.end - 1] else {
+            return 0
+        }
+        let ch = option.unwrap(char.from_u32(code))
+        let b = char.utf8_byte(ch, char.utf8_len(ch) - 1)
+        mask |= 1u64 << int.widen(b & 63)
+    }
+    mask
+}
+
+fn path_scope(
+    start: State,
+    tokens: List[Token],
+    pool: List[Token],
+    spans: List[Span],
+    ranges: List[CharRange],
+    opts: MatchOptions,
+) -> PathScope {
+    let n = list.len(tokens)
+    if n < 2 || opts.case_insensitive || opts.require_literal_leading_dot {
+        return WholePath
+    }
+    let TokRecursivePrefix = tokens[0] else {
+        return required_run(tokens)
+    }
+    if let TokRecursiveSuffix = tokens[n - 1] {
+        let mut needle = string.from("/")
+        for i in 1u64 .. n - 1 {
+            let TokLiteral(code) = tokens[i] else {
+                return WholePath
+            }
+            string.push_char(mut needle, option.unwrap(char.from_u32(code)))
+        }
+        string.push_char(mut needle, '/')
+        return Directory(take needle)
+    }
+
+    // After **/ the rest can only match the basename if no branch
+    // consumes a slash. Nested alternatives also live in the token pool.
+    for i in 1u64 .. n {
+        if can_cross_separator(tokens[i], ranges, opts) {
+            return required_run(tokens)
+        }
+    }
+    for token in pool {
+        if can_cross_separator(token, ranges, opts) {
+            return WholePath
+        }
+    }
+    // A recursive prefix starts with a split. Its empty arm enters
+    // the suffix directly, after the last separator in the path.
+    let StSplit(_, tail) = start else {
+        return WholePath
+    }
+    FileName(tail, ending_bytes(tokens[n - 1], pool, spans))
+}
+
 const BOUNDARY: u64 = 256
 
 fn pair_bit(left: u64, right: u64) -> u64 noalloc {
@@ -1436,6 +1557,13 @@ pub fn compile_with(pat: String, opts: MatchOptions) -> Result[Glob, Error] {
         accept,
         accept,
     )
+    let scope = match strat {
+        General
+            | RequiredExtension(
+                ..,
+            ) => path_scope(states[start], top, p.pool_tokens, p.pool_spans, p.ranges, opts),
+        Literal(..) | BasenameLiteral(..) | Extension(..) | Prefix(..) | Suffix(..) => WholePath,
+    }
     let ParseState(ranges: ranges, ..) = take p
     Ok(Glob(
         source: string.from(pat),
@@ -1445,6 +1573,7 @@ pub fn compile_with(pat: String, opts: MatchOptions) -> Result[Glob, Error] {
         start: start,
         accept: accept,
         required_pairs: required_pairs(top, opts, strat),
+        scope: take scope,
         match_strategy: take strat,
     ))
 }
@@ -1620,7 +1749,7 @@ fn epsilon_closure(g: Glob, mut run: Run, targets: u64) {
     run.targets = targets
 }
 
-fn start_run(g: Glob) -> Run {
+fn start_run(g: Glob, entry: u64) -> Run {
     let n = list.len(g.states)
     let mut run = Run(
         active: 0,
@@ -1638,11 +1767,11 @@ fn start_run(g: Glob) -> Run {
         at_component_start: true,
         fold: CaseScratch(scalar: string.new(), left: string.new(), right: string.new()),
     )
-    let start = if g.start < 64 {
-        1u64 << g.start
+    let start = if entry < 64 {
+        1u64 << entry
     } else {
         if let Some(mut spill) = run.spill {
-            list.push(mut spill.pending, g.start)
+            list.push(mut spill.pending, entry)
         }
         0u64
     }
@@ -1733,13 +1862,58 @@ pub fn is_match(g: Glob, path: String) -> bool {
         Extension(ext) => string.ends_with(path, ext),
         Prefix(prefix) => string.starts_with(path, prefix),
         Suffix(suffix, component) => suffix_matches(path, suffix, component),
-        RequiredExtension(ext) => string.ends_with(path, ext) && nfa_is_match(g, path),
-        General => nfa_is_match(g, path),
+        RequiredExtension(ext) => string.ends_with(path, ext) && candidate_matches(g, path),
+        General => candidate_matches(g, path),
+    }
+}
+
+pkg fn path_basename(path: String) -> View[String] in path noalloc {
+    let bs = string.as_bytes(path)
+    let n = list.len(bs)
+    let mut i = n
+    while i > 0 {
+        i -= 1
+        if bs[i] == b'/' {
+            return string.slice(path, i + 1, n)
+        }
+    }
+    string.slice(path, 0, n)
+}
+
+pkg fn candidate_matches(g: Glob, path: String) -> bool {
+    match g.scope {
+        WholePath => nfa_is_match(g, path),
+        RequiredRun(needle, at_end) => {
+            let present = if at_end {
+                string.ends_with(path, needle)
+            } else {
+                string.contains(path, needle)
+            }
+            present && nfa_is_match(g, path)
+        },
+        FileName(tail, endings) => {
+            if endings != 0 {
+                let bs = string.as_bytes(path)
+                if list.is_empty(bs)
+                    || (endings & (1u64 << int.widen(bs[list.len(bs) - 1] & 63))) == 0 {
+                    return false
+                }
+            }
+            run_from(g, path_basename(path), tail)
+        },
+        Directory(
+            needle,
+        ) => string.starts_with(path, string.slice(needle, 1, string.byte_len(needle)))
+            || string.contains(path, needle),
     }
 }
 
 pkg fn nfa_is_match(g: Glob, path: String) -> bool {
-    let mut run = start_run(g)
+    run_from(g, path, g.start)
+}
+
+fn run_from(g: Glob, path: String, entry: u64) -> bool {
+    let mut run = start_run(g, entry)
     let mut at: u64 = 0
     while let Some((c, next_pos)) = string.next_scalar(path, at) {
         if !advance(g, mut run, c) {
@@ -1754,7 +1928,7 @@ pkg fn nfa_is_match(g: Glob, path: String) -> bool {
 /// `ends[k]` bytes of `path`, reading `path` once. `ends` holds ascending scalar
 /// boundaries.
 pkg fn mark_prefixes(g: Glob, path: String, ends: List[u64], rank: u64, mut best: List[u64]) {
-    let mut run = start_run(g)
+    let mut run = start_run(g, g.start)
     let mut at: u64 = 0
     for k in 0u64 .. list.len(ends) {
         while at < ends[k] {

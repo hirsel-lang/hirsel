@@ -8,11 +8,11 @@ does not apply ignore-file precedence or negation.
 
 ## Pinned implementations
 
-* [hirsel-lang/glob at 965edbf8](https://github.com/hirsel-lang/glob/tree/965edbf8b6624977d397cc424177e826295cf08b)
+* [hirsel-lang/glob at d2038481](https://github.com/hirsel-lang/glob/tree/d2038481aebddc09bddf1fa101ce67f1eb2cd9b4)
   supplies the unmodified [glob compiler](hirsel/glob.hirsel) and
   [set matcher](hirsel/globset.hirsel), with their [MIT license](hirsel/LICENSE).
-  Their SHA-256 digests are `b0bcb4346db7f640ad85645dc567d791a696224b23c9b3816ee68c04059e978f`
-  and `84f6e223c0fa5797d1bb5ec25914edd705f7c1dcf3baa9f20e7c154b51713fe7`.
+  Their SHA-256 digests are `1f96d4892fb9aad44eff451b3f255ec013b7debb866394a974d64afbe7c1fa22`
+  and `83a2215dd13fd3f20a3ef4cf6ac43c5ced94200bd740c6b63655386c8f920d2e`.
   Build flags are `--release --frozen --target-cpu x86-64-v3`.
 * [ripgrep globset 0.4.21](https://github.com/BurntSushi/ripgrep/tree/55f2f69ab9f07eeca80b483668e9d7d4beca8e10/crates/globset)
   supplies `GlobBuilder`, `GlobSetBuilder` and `GlobSet`. The [Makefile](Makefile)
@@ -61,6 +61,33 @@ out=$(mktemp -d)
   --target-cpu x86-64-v3 --grant Args --grant Clock --grant Stdout --dir "$out" -o "$out/hirsel"
 make -C "$out" -f "$w/Makefile" check
 ```
+
+## Directory literals and basename matching at `d2038481`
+
+The compiled matcher recognizes literal directory components such as
+`**/src/**`. For a leading `**/` followed by a pattern that cannot cross
+a slash, the automaton can start directly at the basename. A terminal
+alternation with literal endings can reject a path by its last byte.
+Other patterns can rule out a path by an absent required literal run.
+The unfiltered Thompson automaton remains the differential oracle for
+these shortcuts.
+
+The table reports median milliseconds and median within-pair changes
+relative to `965edbf8`. One warmup and five interleaved rounds each ran
+the baseline, four candidates and ripgrep globset on a quiet Core
+i9-13900 P-core. Hirsel used `243a7f4e4a1d` and the peer used Rust 1.99.0.
+All 108 x86-64-v3 runs used disabled ASLR and driver-controlled counters
+with 100% P-core coverage and `cpu_atom` as `<not counted>`.
+
+| Operation | `965edbf8` | `d2038481` | ripgrep | Time | Instructions | Cycles |
+|---|---:|---:|---:|---:|---:|---:|
+| Compile 64 sets | 4.800 | 5.105 | 72.133 | 1.0641× | 1.0652× | 1.0676× |
+| 65,568 boolean tests | 17.629 | 3.510 | 4.248 | 0.1991× | 0.1826× | 0.1987× |
+| 65,568 index queries | 107.298 | 23.536 | 166.569 | 0.2191× | 0.1862× | 0.2189× |
+
+Compilation cost about 4.8 µs more per 256-pattern set. Every timed
+scan reproduced 39,960 positive booleans or 149,684 matching indices.
+All 4,196,352 comparisons and eight malformed inputs agreed with ripgrep.
 
 ## Required byte pairs at `965edbf8`
 
