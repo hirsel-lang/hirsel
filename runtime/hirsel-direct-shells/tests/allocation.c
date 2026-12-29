@@ -1869,11 +1869,18 @@ static void link_list_routines(void) {
 
 static bool one_block(const uint64_t *list) { return list[0] == (uint64_t)(list + 4); }
 
+/* Growth leaves the first storage behind until the list is dropped, so it may start in the header's
+ * block only while its bytes are within the charge at the least next capacity (MEM-28). */
+static bool starts_inside(uint64_t stride, uint64_t count, uint64_t width) {
+    const uint64_t next = count < 2 ? 4 : 2 * count;
+    return count && stride * count <= 480 && stride * count <= ((next * width + 7) & ~7UL);
+}
+
 static uint64_t *full_list(Context *ctx, uint64_t stride, uint64_t count, uint64_t logical) {
     Answer made = CALL(ctx, task_list_one_block, stride, count, logical, 8);
     uint64_t *list = (uint64_t *)made.value;
     assert(!made.status && list[1] == count && list[2] == count);
-    assert(one_block(list) == (count && stride * count <= 480));
+    assert(one_block(list) == starts_inside(stride, count, logical));
     for (uint64_t i = 0; i < stride * count; ++i) ((unsigned char *)list[0])[i] = (unsigned char)(i * 7);
     return list;
 }

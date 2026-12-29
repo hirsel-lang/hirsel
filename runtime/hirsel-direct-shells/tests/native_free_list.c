@@ -325,13 +325,20 @@ static int inside(const struct Object *o) {
     return o->at[0] == (Word)(o->at + 4);
 }
 
+/* Growth leaves the first storage behind until the list is dropped, so it may start in the header's
+ * block only while its bytes are within the charge at the least next capacity (MEM-28). */
+static int starts_inside(Word stride, Word count, Word width) {
+    const Word next = count < 2 ? 4 : 2 * count;
+    return count && stride * count <= 480 && stride * count <= rounded(next * width, 8);
+}
+
 /* A full list of `items` made in one call. */
 static struct Object take_full(Word stride, Word width, Word items, Word first) {
     struct Out got = list_one_block(stride, items, width, 8);
     assert(got.status == 0);
     struct Object o = {(Word *)got.value, 0, rounded(items * width, 8), first, stride, width, items};
     assert(o.at[1] == items && o.at[2] == items);
-    assert(inside(&o) == (items && items * stride <= 480));
+    assert(inside(&o) == starts_inside(stride, items, width));
     stamp((Word *)o.at[0], items * (stride / 8), first);
     return o;
 }
