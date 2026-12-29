@@ -7,9 +7,9 @@ Append `/sequential`, `/remote-apply`, `/materialize`, `/snapshot-save` or
 
 [crdt.hirsel](hirsel/crdt.hirsel) and [collab.hirsel](hirsel/collab.hirsel)
 are exact copies from `hirsel-lang/crdt` at
-`6a41054c4d35f8607dbe417ab24792d632f683c6` (`packages/crdt/{crdt,collab}.hirsel`).
+`c0ddb8746b9d4922962934f6b7a7be3e6e1cf6f4` (`packages/crdt/{crdt,collab}.hirsel`).
 Their SHA-256 digests are
-`3d5494138bd726f40bf93cf21bbcbb7f013c0e1a97300520b4e758c7b39d5da4` and
+`7bb0064d3ba0196ee3c8aa6ff844305d086d146e359f29f4ef32b8caf17d7fe2` and
 `4660ae5475dbb563ae6cc76f514ef08542d30e7821a11c73ee7013609c85d9bb`.
 
 [The Rust driver](peer.rs) builds [y-crdt 0.28.2](https://github.com/y-crdt/y-crdt/tree/1c77e8b456828535ed7e71284cd43a14c5d9c237)
@@ -87,63 +87,55 @@ decodes and rebuilds the full document from the snapshot 32 times.
 
 [Raw pairs](measurements.tsv) were collected on 2026-12-29 on test host 5,
 an Intel Core i9-13900 (`CPU=0`, Linux 7.0.0-22-generic, perf 7.0.14), Hirsel
-kit `243a7f4e4a1d802670a5996f8b933bb875595ead` and `rustc 1.99.1`. Each pair
+kit `1af6fe6e6c1e7445b58a7b16ed99ea2d4a27f993` and `rustc 1.99.1`. Each pair
 ran Hirsel then `y-crdt`, with pair 0 as warmup and pairs 1–5 summarized as
 independent medians (totals per row). Every `cpu_core` counter ran at 100.00%
-and `cpu_atom` stayed `<not counted>`. The box was shared (load 15 to 27), so
+and `cpu_atom` stayed `<not counted>`. The box was shared (load 13 to 28), so
 instructions repeat but cycles and times vary between pairs. Use the paired
 ratios below to compare cycles.
 
 | Row | Units | Engine | Instructions | Cycles | Kernel ns | Branch misses |
 |---|---:|---|---:|---:|---:|---:|
-| `sequential` | 259,000 | Hirsel | 420,672,765 | 171,375,657 | 50,160,563 | 457,277 |
-| `sequential` | 259,000 | `y-crdt` | 12,233,064,050 | 12,566,859,990 | 3,473,906,469 | 7,979,267 |
-| `remote-apply` | 64,000 | Hirsel | 303,555,521 | 142,986,557 | 36,575,765 | 757,673 |
-| `remote-apply` | 64,000 | `y-crdt` | 347,209,560 | 225,813,747 | 59,371,059 | 457,301 |
-| `materialize` | 256 | Hirsel | 19,592,721 | 5,576,584 | 1,446,066 | 2,852 |
-| `materialize` | 256 | `y-crdt` | 39,746,783 | 38,592,383 | 9,459,471 | 135,827 |
-| `snapshot-save` | 128 | Hirsel | 532,337,373 | 127,288,694 | 46,305,371 | 775,456 |
-| `snapshot-save` | 128 | `y-crdt` | 337,296,620 | 113,993,630 | 31,434,417 | 1,490,059 |
-| `snapshot-load` | 32 | Hirsel | 286,318,857 | 90,530,248 | 35,744,103 | 1,127,133 |
-| `snapshot-load` | 32 | `y-crdt` | 809,460,486 | 330,999,252 | 94,872,417 | 4,005,901 |
+| `sequential` | 259,000 | Hirsel | 419,956,158 | 145,925,888 | 44,284,172 | 423,895 |
+| `sequential` | 259,000 | `y-crdt` | 12,233,063,688 | 10,468,803,116 | 2,979,884,258 | 10,165,048 |
+| `remote-apply` | 64,000 | Hirsel | 309,394,304 | 116,345,684 | 36,439,827 | 638,655 |
+| `remote-apply` | 64,000 | `y-crdt` | 347,209,551 | 198,261,065 | 51,854,758 | 451,173 |
+| `materialize` | 256 | Hirsel | 19,631,141 | 5,504,401 | 1,307,941 | 2,437 |
+| `materialize` | 256 | `y-crdt` | 39,746,783 | 39,840,363 | 8,816,323 | 137,520 |
+| `snapshot-save` | 128 | Hirsel | 459,529,939 | 101,931,677 | 23,870,389 | 231,397 |
+| `snapshot-save` | 128 | `y-crdt` | 337,296,614 | 110,377,655 | 24,300,082 | 1,413,600 |
+| `snapshot-load` | 32 | Hirsel | 243,410,186 | 63,331,468 | 15,188,755 | 537,371 |
+| `snapshot-load` | 32 | `y-crdt` | 809,460,454 | 322,466,967 | 83,519,435 | 4,022,029 |
 
 A second comparison on the same box ran the previous pin
-(`ad2d62d59fb09c0c81545a1dc480470185d8a9c8`), this pin and `y-crdt` in rotated
-order, 13 rounds for the snapshot rows and 9 for the others, each on one
-P-core. Medians of the paired cycle ratios:
+(`6a41054c4d35f8607dbe417ab24792d632f683c6`), this pin and `y-crdt` in
+alternating order, 13 rounds for the snapshot rows, 9 for `remote-apply` and
+`materialize` and 5 for `sequential`, each on one P-core. Medians of the paired
+cycle ratios:
 
 | Row | This pin / previous | This pin / `y-crdt` | Previous / `y-crdt` |
 |---|---:|---:|---:|
-| `sequential` | 0.997 | 0.010 | 0.010 |
-| `remote-apply` | 0.986 | 0.564 | 0.570 |
-| `materialize` | 1.004 | 0.141 | 0.142 |
-| `snapshot-save` | 0.843 | 1.132 | 1.353 |
-| `snapshot-load` | 0.996 | 0.280 | 0.275 |
+| `sequential` | 1.005 | 0.013 | 0.016 |
+| `remote-apply` | 0.988 | 0.575 | 0.565 |
+| `materialize` | 0.998 | 0.127 | 0.125 |
+| `snapshot-save` | 0.825 | 0.918 | 1.123 |
+| `snapshot-load` | 0.991 | 0.199 | 0.198 |
 
-Only `save` changed. It picks the short way to the next run and the width of a
-counter by selects, and looks for a resumed run's right origin among the runs
-that were resumed around it. Instructions fall by 1.6% and branch misses by
-half. The saved bytes are the same.
+Only `save` changed. Each pass over the runs is a loop without calls that stops
+at the first run that needs more than the common case. Instructions fall by 12%
+and branch misses by 70 to 80%. The saved bytes are the same.
 
 ## Compiler findings
 
-Hirsel leads `y-crdt` on every row but `snapshot-save` (1.13× cycles). One open
-compiler defect remains in the timed regions, and one was found in an earlier
-pin:
+Hirsel leads `y-crdt` on every row in cycles. `snapshot-save` still takes 1.36×
+the instructions. Two compiler defects were found here, of which one is open:
 
 * **`snapshot-load` → [x64-utf8-view-mixed-scalar](../../../mine/veins/x64-utf8-view-mixed-scalar/)**:
-  [crdt.load](hirsel/crdt.hirsel#L719) calls `string.view_utf8` once on the
-  saved text, and `utf8_valid` takes about 17% of the timed kernel. (Pin
-  `f000b51` called it on each leaf in `crdt.read`, where it was ~85% of
-  `materialize`.) Its AVX2 fast path checks only for all-ASCII; on the first
-  non-ASCII byte it executes `vzeroupper` and falls into a branchy scalar
-  byte-by-byte cascade (`lea -0xc2(%rax)`, `lea -0xe0(%rax)`,
-  `lea -0xf0(%rax)`) for every multi-byte scalar, never returning to AVX2.
-  `string.is_utf8` runs core's vector validator instead, so the two public
-  checks of one property differ in speed. The isolated vein compares
-  `string.view_utf8` against a 30-line AVX2 Keiser-Lemire UTF-8 validator in C:
-  **3.677× instructions** (7,318.00 vs 1,990.00/iter) and **3.922× cycles**
-  (2,762.62 vs 704.44/iter).
+  fixed, and kept as a regression guard.
+  [crdt.load](hirsel/crdt.hirsel#L815) calls `string.view_utf8` once on the
+  saved text, which left AVX2 for a branchy scalar cascade at the first
+  non-ASCII byte. Against an AVX2 Keiser-Lemire validator in C it took 3.922×
+  the cycles; on kit `1af6fe6e6c1e` it takes 1.027×.
 * **`snapshot-save` → [x64-reverse-strided-mul](../../../mine/veins/x64-reverse-strided-mul/)**:
   up to `ad2d62d`, `crdt.backwards` read 40-byte records back to front, and
   with its inlined `crdt.long` reads took 26.4% of total binary cycle samples.
