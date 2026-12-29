@@ -16,7 +16,7 @@ matches the empty string. All alternatives have leftmost-first semantics.
 | dfa-branches | Twelve alternatives with disjoint starts and no shared literal |
 | dfa-bounded | Three bounded repetitions with many possible starting positions |
 | dfa-churn | `[ab]*a[ab]{14}` on bursts of random bits among long runs, forcing repeated cache clears |
-| dfa-reverse | Long matches whose starts require walking back over the whole run |
+| dfa-reverse | Long runs of lowercase letters and digits followed by a bounded uppercase run |
 | pike-nested | Overlapping repetitions, nested groups and a nonparticipating capture |
 | pike-optional | Sixteen captured optional a's followed by sixteen mandatory a's on sixteen bytes |
 | pike-unicode | Overlapping Greek and Letter classes spanning multiple UTF-8 bytes |
@@ -41,7 +41,7 @@ matches the empty string. All alternatives have leftmost-first semantics.
 | pcre-partitions | A failing nested repetition enumerates partitions before the other branch succeeds |
 | compile-branches | Compile the twelve alternatives repeatedly and search with the final program |
 
-The portable runner uses [regex 2.8.6](https://github.com/hirsel-lang/regex/tree/7dcc224e27aad442a1b86d58fd087dae409ae0c6).
+The portable runner uses [regex 2.8.7](https://github.com/hirsel-lang/regex/tree/d6f82640c1c65116eef070622b15ac37b711c19d).
 Its [workspace](package/workspace.hdata) pins the library and its Unicode
 dependency in `package/regex.hpkg`. The [aggregate workspace](../../../hirsel.hdata)
 keeps the regex root shared by AWK and the query evaluator.
@@ -53,9 +53,10 @@ probes. The four DFA, three Pike, boundary and classes patterns had
 lead literal, final literal, literal-only path or follow sieve.
 
 - DFA uses `find` with a 256 KiB budget shared by the two tables and scratch.
-  The forward search finds the end and the reverse search finds the start.
-  Every hit used both directions without fallback. Rust's hybrid regex uses
-  128 KiB per direction, no prefilter and the same two searches. The churn
+  The original diagnostic build used both directions on every hit. On
+  `dfa-reverse`, regex 2.8.7 finds the boundary between the two disjoint
+  ASCII classes directly. Rust's hybrid regex still uses a forward and a
+  reverse search with 128 KiB per direction and no prefilter. The churn
   input cleared both implementations' forward caches repeatedly.
 - Pike uses `captures` with the default cache. Hirsel locates the match and then
   retraces it for the groups; none of these inputs enters its Pike VM. The
