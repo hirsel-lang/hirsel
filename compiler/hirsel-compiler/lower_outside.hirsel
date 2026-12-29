@@ -29,7 +29,13 @@ pub const LEAF: u8 = 8
 /// Whether a function is ever named as a value.
 pub const NAMED_VALUE: u8 = 9
 
-/// Flags for facts outside a body's own row that are not one of the 10 keyed facts.
+/// Whether a function is proven not to raise, trap, allocate-fail, or call a failing operation.
+pub const NON_FAILING: u8 = 10
+
+/// Whether a function is proven to terminate without an unbounded loop or recursion cycle.
+pub const WILL_RETURN: u8 = 11
+
+/// Flags for facts outside a body's own row that are not keyed by a slot.
 pub const OUTSIDE_READS_POOL: u8 = 1
 
 pub const OUTSIDE_UNCACHEABLE: u8 = 2
@@ -98,6 +104,13 @@ fn root_limit(c: check.Checked, mut p: Program) -> u64 {
 
 pkg fn normalize_outside(take raw: List[FactSlot]) -> List[FactSlot] {
     let mut raw = take raw
+    // The persistent cache already knows how to validate a checked body. Control reads
+    // name every body in the proof, so even an edit several calls away invalidates it.
+    for i in 0u64 .. list.len(raw) {
+        if raw[i].kind == NON_FAILING || raw[i].kind == WILL_RETURN {
+            raw[i].kind = EMBEDDED
+        }
+    }
     if list.len(raw) <= 1 {
         return take raw
     }
@@ -390,6 +403,312 @@ pub fn leaf_facts_only(m: source.syntax.Module, c: check.Checked, mut p: Program
         }
     }
     p.leaves[f]
+}
+
+// The first n bytes of p.leaves belong to the inliner (including all three cost
+// bits). Only a control query or the wall builds the second n bytes.
+const NO_FAILURE: u8 = 1
+
+const RETURNS: u8 = 2
+
+const CALLS_DIRECT: u8 = 4
+
+fn control_word(t: u32) -> bool {
+    types.is_integer(t) || types.is_float(t) || t == types.BOOL || t == types.UNIT
+}
+
+fn control_intrinsic(kind: u8, arity: u32) -> bool {
+    kind == check.WRAPPING
+        || kind == check.WRAPPING_NEG
+        || kind == check.SATURATING
+        || kind == check.UNSIGNED_ABS
+        || kind == check.TRUNCATE
+        || kind == check.ROTATE
+        || kind == check.COUNT_ONES
+        || kind == check.LEADING_ZEROS
+        || kind == check.TRAILING_ZEROS
+        || kind == check.ORDER && arity == 2
+}
+
+fn control_literal(m: source.syntax.Module, c: check.Checked, e: source.syntax.ExprId) -> bool {
+    if let Literal(..) = source.syntax.expr(m, e) {
+        return c.constant[int.widen(e.index)]
+    }
+    false
+}
+
+fn control_nodes(
+    m: source.syntax.Module,
+    c: check.Checked,
+    nodes: check.BodyNodes,
+    tasks: bool,
+    mut calls: List[u64],
+) -> u8 {
+    // Stay within scalar slots, with room for temporaries below the stack check.
+    if list.len(nodes.exprs) > 256 {
+        return 0
+    }
+    for raw in nodes.stmts {
+        if let Assign(op: op, ..) = m.stmts[int.widen(raw)] && op != source.syntax.SET {
+            return 0
+        }
+    }
+    let mut bits = NO_FAILURE | RETURNS
+    for raw in nodes.exprs {
+        let at: u64 = int.widen(raw)
+        let e = source.syntax.ExprId(index: raw)
+        match source.syntax.expr(m, e) {
+            Call(args: args, ..) => {
+                let kind = c.kind[at]
+                if kind == check.FUNCTION {
+                    let target: u64 = int.widen(c.target[at])
+                    if target >= list.len(c.signatures) {
+                        return 0
+                    }
+                    list.push(mut calls, target)
+                } else if !control_intrinsic(kind, args.len)
+                    && !(kind == check.SAME_WORDS && types.is_integer(c.types[at])) {
+                    return 0
+                }
+            },
+            Unary(op: op, ..) => {
+                if op == source.syntax.NEG && !types.is_float(c.types[at]) {
+                    return 0
+                }
+            },
+            Binary(op: op, left: x, right: y, ..) => {
+                let t = c.types[int.widen(x.index)]
+                if !control_word(t) {
+                    return 0
+                }
+                if op == source.syntax.SHL || op == source.syntax.SHR {
+                    if !control_literal(m, c, y) || c.bits[int.widen(y.index)] >= types.width(t) {
+                        return 0
+                    }
+                } else if op <= source.syntax.SUB && !types.is_float(t) {
+                    return 0
+                }
+            },
+            For(iter: it, ..) => {
+                let Interval(
+                    low: lo,
+                    high: hi,
+                    inclusive: false,
+                    ..,
+                ) = source.syntax.expr(m, it) else {
+                    return 0
+                }
+                if tasks || !control_literal(m, c, lo) || !control_literal(m, c, hi) {
+                    return 0
+                }
+            },
+            Loop(limit: limit, ..) | While(limit: limit, ..) => {
+                if tasks || limit != None {
+                    return 0
+                }
+                bits = NO_FAILURE
+            },
+            Index(..)
+                | Try(..)
+                | TryMap(..)
+                | Elements(..)
+                | Repeat(..)
+                | Format(..)
+                | Tuple(..)
+                | Closure(..)
+                | Bound(..)
+                | StepBound(..)
+                | RegionBlock(..)
+                | Entered(..)
+                | Update(..) => return 0,
+            Name(..) | Field(..) | Literal(..) => {
+                if !control_word(c.types[at]) && c.types[at] != types.NO_TYPE {
+                    return 0
+                }
+            },
+            Unit(..)
+                | If(..)
+                | Block(..)
+                | Return(..)
+                | Interval(..)
+                | Break(..)
+                | Continue(..)
+                | Match(..)
+                | Ascribe(..)
+                | Moved(..)
+                | Explicit(..)
+                | SizeOf(..)
+                | Unset(..) => {},
+        }
+    }
+    bits
+}
+
+fn local_control(
+    m: source.syntax.Module,
+    c: check.Checked,
+    p: Program,
+    f: u64,
+    mut calls: List[u64],
+) -> u8 {
+    if f >= list.len(m.functions) || p.check_all || p.component_headers != None {
+        return 0
+    }
+    let row = m.functions[f]
+    if row.waits
+        || row.generics.len != 0
+        || row.private_kernel
+        || row.secret_fn
+        || row.codec_value
+        || row.test
+        || row.body.index == source.syntax.NO_BODY
+        || check.signature_only(row)
+        || check.left_unread(m, c, f)
+        || check.runs_check(c, f)
+        || p.tasks && !check.unchecked_leaf(m, c, f) {
+        return 0
+    }
+    let sig = view c.signatures[f]
+    if !control_word(sig.result) || list.len(sig.params) > 16 {
+        return 0
+    }
+    for t in sig.params {
+        if !control_word(t) {
+            return 0
+        }
+    }
+    if f < list.len(c.body_nodes) {
+        if let Some(nodes) = view c.body_nodes[f] {
+            return control_nodes(m, c, nodes, p.tasks, mut calls)
+        }
+    }
+    control_nodes(m, c, check.written_nodes(m, row.body), p.tasks, mut calls)
+}
+
+// Discharge one pending edge per proven callee. Cycles and their callers never
+// reach zero, even when every operation local to a cycle looks harmless.
+fn prepare_control(m: source.syntax.Module, c: check.Checked, mut p: Program) {
+    let n = list.len(c.signatures)
+    if list.len(p.leaves) > n {
+        return
+    }
+    if list.is_empty(p.leaves) {
+        ir.fill(mut p.leaves, n, 0)
+    }
+    let mut users: List[List[u64]] = []
+    let mut pending: List[u64] = []
+    let mut ready: List[u64] = []
+    for _ in 0u64 .. n {
+        list.push(mut users, [])
+    }
+    let mut calls: List[u64] = []
+    for f in 0u64 .. n {
+        list.clear(mut calls)
+        let bits = local_control(m, c, p, f, mut calls)
+        if bits == 0 {
+            list.clear(mut calls)
+        }
+        list.push(mut p.leaves, bits)
+        list.push(mut pending, list.len(calls))
+        if list.is_empty(calls) {
+            list.push(mut ready, f)
+        } else {
+            p.leaves[n + f] |= CALLS_DIRECT
+            for target in calls {
+                list.push(mut users[target], f)
+            }
+        }
+    }
+    while let Some(done) = list.pop(mut ready) {
+        for f in view users[done] {
+            let from = p.leaves[n + done] | CALLS_DIRECT
+            p.leaves[n + f] &= from
+            pending[f] -= 1
+            if pending[f] == 0 {
+                list.push(mut ready, f)
+            }
+        }
+    }
+    for f in 0u64 .. n {
+        if pending[f] != 0 {
+            p.leaves[n + f] = CALLS_DIRECT
+        }
+    }
+}
+
+fn note_control(m: source.syntax.Module, c: check.Checked, mut p: Program, kind: u8, id: u64) {
+    note(mut p, kind, id)
+    note(mut p, SIGNATURE, id)
+    if check.left_unread(m, c, id) {
+        need_body(mut p.needed_bodies, list.len(m.functions), id)
+    }
+}
+
+fn control_targets(
+    m: source.syntax.Module,
+    c: check.Checked,
+    exprs: List[u32],
+    mut reached: List[u64],
+    mut seen: Map[u64, bool],
+) {
+    for raw in exprs {
+        let at: u64 = int.widen(raw)
+        if c.kind[at] != check.FUNCTION {
+            continue
+        }
+        let target: u64 = int.widen(c.target[at])
+        let e = source.syntax.ExprId(index: raw)
+        if let Call(..) = source.syntax.expr(m, e) && !map.contains(seen, target) {
+            map.insert(mut seen, target, true)
+            list.push(mut reached, target)
+        }
+    }
+}
+
+fn control_read(m: source.syntax.Module, c: check.Checked, mut p: Program, f: u64, kind: u8) -> u8 {
+    let n = list.len(c.signatures)
+    if f >= n {
+        return 0
+    }
+    prepare_control(m, c, mut p)
+    let bits = p.leaves[n + f]
+    note_outside_flag(mut p, OUTSIDE_READS_LAUNCH)
+    if bits & CALLS_DIRECT == 0 {
+        note_control(m, c, mut p, kind, f)
+        return bits
+    }
+    // A cached answer still owes this caller its own dependency list.
+    let mut reached: List[u64] = [f]
+    let mut seen: Map[u64, bool] = map.new()
+    map.insert(mut seen, f, true)
+    let mut i = 0u64
+    while i < list.len(reached) {
+        let id = reached[i]
+        i += 1
+        note_control(m, c, mut p, kind, id)
+        if p.leaves[n + id] & CALLS_DIRECT == 0 {
+            continue
+        }
+        if id < list.len(c.body_nodes) {
+            if let Some(nodes) = view c.body_nodes[id] {
+                control_targets(m, c, nodes.exprs, mut reached, mut seen)
+                continue
+            }
+        }
+        let root = embedded_body(m, mut p, id)
+        control_targets(m, c, check.body_expressions(m, root), mut reached, mut seen)
+    }
+    bits
+}
+
+/// True only if neither the body nor any direct callee can raise or trap.
+pkg fn non_failing(m: source.syntax.Module, c: check.Checked, mut p: Program, f: u64) -> bool {
+    control_read(m, c, mut p, f, NON_FAILING) & NO_FAILURE != 0
+}
+
+/// True only if every path returns without suspension or unbounded iteration.
+pkg fn will_return(m: source.syntax.Module, c: check.Checked, mut p: Program, f: u64) -> bool {
+    control_read(m, c, mut p, f, WILL_RETURN) & RETURNS != 0
 }
 
 // Whether the body of `f` may stand in its callers, and whether it can fail there.
