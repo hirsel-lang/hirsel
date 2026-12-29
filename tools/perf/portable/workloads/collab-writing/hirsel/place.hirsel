@@ -126,6 +126,7 @@ type Launch: send {
     stream: Socket,
     queued: Sender[()],
     release: Receiver[()],
+    wait_trace: store.journal.WaitOutput,
 }
 
 fn child(take launch: Launch) waits {
@@ -138,6 +139,7 @@ fn child(take launch: Launch) waits {
         stream: take stream,
         queued: take queued,
         release: take release,
+        wait_trace: take wait_trace,
     ) = take launch
     let mut settings = store.default_settings()
     settings.create = Some(true)
@@ -145,12 +147,13 @@ fn child(take launch: Launch) waits {
     settings.pack_bytes = Some(65536)
     settings.resident_limit = Some(25165824)
     let db = result
-        .unwrap(store.open(
+        .unwrap(store.open_wait_trace(
         tasks,
         dir,
         clock,
         random,
         store.writer_opening(Directory, 67108864, settings),
+        take wait_trace,
     ))
     let image = runner.ReleaseImage(
         digest: list.filled(32, 7u8),
@@ -189,6 +192,82 @@ type Session {
     end: u64,
     queued: Receiver[()],
     release: Sender[()],
+}
+
+fn synced_journal_bytes(events: Inbox[store.journal.WaitEvent]) -> u64 {
+    let mut total = 0u64
+    while let Ok(event) = conn.try_receive(events) forever {
+        if let Synced(group) = event {
+            total += group.bytes
+        }
+    }
+    total
+}
+
+fn dev_inspect_raw(
+    mut s: Session,
+    ask: u64,
+    command: String,
+    selector: String,
+    json: bool,
+) -> (bool, Result[String, String]) waits {
+    let frame = runner.dev_query_request(1u64, command, selector, false, json)
+    let _ = send(mut s, HostDesk(ask, DeskOperator, 0u64, take frame))
+    let PlaceDesk(reply_ask, _, raw, note) = receive(mut s) else {
+        fail("expected PlaceDesk answer")
+    }
+    assert(reply_ask == ask)
+    (note.refused, runner.dev_query_answer(raw))
+}
+
+fn dev_inspect(
+    mut s: Session,
+    ask: u64,
+    command: String,
+    selector: String,
+    json: bool,
+) -> String waits {
+    let (refused, reply) = dev_inspect_raw(mut s, ask, command, selector, json)
+    assert(!refused)
+    result.unwrap(take reply)
+}
+
+fn parse_view_counters(raw: String) -> (u64, u64, u64, u64) {
+    for secret in ["reader", "writer", "editor", "proof", "This line"] {
+        assert(!string.contains(raw, secret))
+    }
+    region r {
+        let doc = result.unwrap(std.json.parse(r, raw))
+        assert(
+            result.unwrap(std.json.u64_field(doc, "capacity")) == 16
+                && result.unwrap(std.json.u64_field(doc, "evicted")) == 0
+                && result.unwrap(std.json.u64_field(doc, "retained")) == 5,
+        )
+        let Some(counts) = std.json.field(doc, "counts") else {
+            fail("missing dev views counts")
+        }
+        let read_hits = result.unwrap(std.json.u64_field(counts, "read_hit"))
+        let cover_patches = result.unwrap(std.json.u64_field(counts, "cover_patch"))
+        let permission_rechecks = result.unwrap(std.json.u64_field(counts, "permission_recheck"))
+        let resets = result.unwrap(std.json.u64_field(counts, "reset"))
+        let unchanged = result.unwrap(std.json.u64_field(counts, "unchanged"))
+        let ended = result.unwrap(std.json.u64_field(counts, "ended"))
+        let packed_bytes = result.unwrap(std.json.u64_field(doc, "bytes"))
+        let emitted_bytes = result.unwrap(std.json.u64_field(doc, "emitted_bytes"))
+        let fanout = result.unwrap(std.json.u64_field(doc, "fanout"))
+        assert(
+            read_hits == 3
+                && cover_patches == 0
+                && permission_rechecks == 2
+                && resets == 0
+                && unchanged == 1
+                && ended == 0
+                && packed_bytes > 0
+                && emitted_bytes == packed_bytes
+                && fanout == 4,
+        )
+        (permission_rechecks, unchanged, fanout, packed_bytes)
+    }
 }
 
 fn send(mut s: Session, take command: runner.HostCommand) -> u64 waits {
@@ -343,14 +422,21 @@ fn acknowledged(raw: Bytes) -> (u64, u64) {
 type Receipt {
     peak_wire: u64,
     peak_row: u64,
+    peak_journal: u64,
     lag: u64,
     early: u64,
     rechecks: u64,
     unchanged: u64,
+    fanout: u64,
+    view_bytes: u64,
     revoked: bool,
 }
 
-fn drive(mut s: Session, edits: List[Bytes]) -> Receipt waits {
+fn drive(
+    mut s: Session,
+    wait_events: Inbox[store.journal.WaitEvent],
+    edits: List[Bytes],
+) -> Receipt waits {
     let PlaceOpened(ready) = receive(mut s) else {
         fail("opening Place")
     }
@@ -374,14 +460,22 @@ fn drive(mut s: Session, edits: List[Bytes]) -> Receipt waits {
     }
     let initial = project(frame, true)
     assert(sub == ticket(2) && initial.image.readable && list.is_empty(initial.rows))
+    let (off_refused, off_reply) = dev_inspect_raw(mut s, 1u64, "dev views", "", true)
+    assert(off_refused && result.is_err(off_reply))
+    let _ = dev_inspect(mut s, 2u64, "dev trace", "16", false)
     let mut last_check = initial.image.checked_ms
+    let mut observed_rechecks = 0u64
+    let mut observed_unchanged = 0u64
     let mut proof = Receipt(
         peak_wire: 0,
         peak_row: 0,
+        peak_journal: 0,
         lag: 0,
         early: 0,
         rechecks: 0,
         unchanged: 0,
+        fanout: 0,
+        view_bytes: 0,
         revoked: false,
     )
     for step in 0u64 .. 6 {
@@ -393,6 +487,7 @@ fn drive(mut s: Session, edits: List[Bytes]) -> Receipt waits {
             4 => Append(3, clone(edits[0])),
             _ => Access(1, Revoked),
         }
+        let _ = synced_journal_bytes(wait_events)
         std.clock.sleep_ns(s.clock, 2000000)
         let wire = request(mut s, description, ready.version, n, encoded(change), false)
         let mut ack: Option[(u64, u64, u64)] = None
@@ -432,9 +527,12 @@ fn drive(mut s: Session, edits: List[Bytes]) -> Receipt waits {
             }
             let payload: Bytes = decoded(body)
             assert(payload == edits[step] && row.slot == 0)
+            let journal_bytes = synced_journal_bytes(wait_events)
+            assert(journal_bytes > 0)
             proof.peak_row = order.max(proof.peak_row, size + list.len(row.key))
+            proof.peak_journal = order.max(proof.peak_journal, journal_bytes)
             proof.peak_wire = order.max(proof.peak_wire, wire)
-            proof.rechecks += 1
+            observed_rechecks += 1
             if at < start {
                 proof.early += 1
             } else {
@@ -444,7 +542,7 @@ fn drive(mut s: Session, edits: List[Bytes]) -> Receipt waits {
             assert(!view_now.image.readable)
             if step == 3 {
                 assert(list.len(view_now.rows) == 2)
-                proof.unchanged += 1
+                observed_unchanged += 1
             }
             for row in view_now.rows {
                 assert(option.is_none(row.value))
@@ -454,7 +552,17 @@ fn drive(mut s: Session, edits: List[Bytes]) -> Receipt waits {
             }
         }
     }
-    assert(proof.revoked && proof.rechecks == 2 && proof.unchanged == 1)
+    let views_json = dev_inspect(mut s, 3u64, "dev views", "", true)
+    let _ = dev_inspect(mut s, 4u64, "dev trace", "off", false)
+    let (after_refused, after_reply) = dev_inspect_raw(mut s, 5u64, "dev views", "", true)
+    assert(after_refused && result.is_err(after_reply))
+    let (rechecks, unchanged, fanout, view_bytes) = parse_view_counters(views_json)
+    assert(rechecks == observed_rechecks && unchanged == observed_unchanged)
+    proof.rechecks = rechecks
+    proof.unchanged = unchanged
+    proof.fanout = fanout
+    proof.view_bytes = view_bytes
+    assert(proof.revoked && proof.rechecks == 2 && proof.unchanged == 1 && proof.fanout == 4)
     let _ = send(mut s, HostCallCancel(sub))
     let PlaceCallAnswer(id, stopped) = receive(mut s) else {
         fail("reader still receiving edits")
@@ -482,6 +590,11 @@ fn place(
     let dir = result.unwrap(host.mkdtemp(d, mut name))
     let (queued, held): (Sender[()], Receiver[()]) = channel.new(1)
     let (go, release): (Sender[()], Receiver[()]) = channel.new(1)
+    let (
+        take wait_trace,
+        take wait_events,
+        take wait_counts,
+    ) = result.unwrap(store.journal.capture_wait(64u64))
     let job = task.spawn(
         tasks,
         bytes 134217728u64,
@@ -494,6 +607,7 @@ fn place(
             stream: take stream,
             queued: take queued,
             release: take release,
+            wait_trace: take wait_trace,
         ),
         child,
     )
@@ -507,9 +621,15 @@ fn place(
         queued: take held,
         release: take go,
     )
-    let proof = drive(mut session, edits)
+    let proof = drive(mut session, wait_events, edits)
     drop(take session)
     result.unwrap(task.join(take job))
+    let _ = synced_journal_bytes(wait_events)
+    let mut lost = 0u64
+    while let Ok(count) = conn.try_receive(wait_counts) forever {
+        lost += count.lost
+    }
+    assert(lost == 0)
     result.unwrap(std.dir.remove_all(d, name))
     take proof
 }

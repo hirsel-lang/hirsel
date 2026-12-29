@@ -99,7 +99,11 @@ increments `visible_before_ack`. Sizes are maxima over the two edits. The
 operation bound is 512 bytes, the full framed request bound is 4,096 bytes
 and the stored row bound is 1,024 bytes (tree key plus the staged value,
 including its schema tag). TCP headers, replies, journal framing, indexes
-and recovery receipts are outside those byte counts.
+and recovery receipts are outside `store_bytes_per_edit`. Actual synced
+Store journal bytes per edit are captured separately via Store's bounded
+wait trace (`store.journal.capture_wait` + `store.open_wait_trace`) and
+reported as `journal_bytes_per_edit`, strictly separate from the stored
+payload size (`store_bytes_per_edit`).
 
 Each edit hits a cover without touching the membership read. The query
 returns its bound grant's check time. A fresh stamp proves a real recheck
@@ -109,9 +113,11 @@ Switching from direct to team access preserves the prior visible value and
 rows. The subsequent team-only revocation must reach that same subscription
 and retract both rows. This proves the earlier silent read-set change and
 counts one unchanged rerun. A third write must stay hidden through a later
-membership update and clean subscription close. These counts describe the
-controlled events in the workload. Runner exposes no general per-view
-invalidation or fanout counters here.
+membership update and clean subscription close. Opt-in bounded Runner dev
+inspection (`HostDesk` `dev trace` / `dev views`, disabled by default and
+turned off after reading) reports the real per-view `permission_recheck`,
+`unchanged_reruns`, and `view_fanout` counters with zero payload or caller
+secret leakage.
 
 ## Shared writer Place
 
