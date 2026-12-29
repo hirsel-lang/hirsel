@@ -1,7 +1,7 @@
 # HTTP cookie and cookie-jar codec
 
 This workload measures the public `hirsel.ai/web` cookie API at commit
-`e0086aac1870b6ceed2e7eda2c594563066136bb` against `cookie` (cookie-rs)
+`1c2272d30bcb367d518385472063728fafaf5e0e` against `cookie` (cookie-rs)
 0.18.4 at `583059dead6d14ccbc31ce4941047a7bb8c7601e` and the real
 `cookie_store` client store 0.22.1 at `f29b1cf2cce8bd906ce4acec93d48dc9040b2b6d`.
 The Rust peer is built with rustc edition 2021, `-C opt-level=3 -C lto=fat
@@ -35,8 +35,7 @@ rows therefore use the shared wire classes with no conflicting attributes,
 including a standalone `Expires` row. Percent-encoded names and values are
 excluded because Hirsel's plain writer deliberately does not encode them.
 
-The package keeps one local Set-Cookie parser for strict public parsing and the
-jar's relaxed first-pair rule. `std.http_cookie` still owns the server parser,
-request parser and writers. The two engines have different jobs until the
-published std interface can express the jar's relaxed rule without making the
-CI seed stale.
+The package implements the RFC 6265 / 6265bis cookie parsers, writers, single-
+buffer owned `Cookie`, and sorted per-domain `CookieJar` directly, staying
+compatible with the `min_hirsel: "0.5.0"` CI seed while remaining verified
+against `std.http_cookie` in the package laws.
