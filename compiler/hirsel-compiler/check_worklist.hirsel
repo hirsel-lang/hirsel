@@ -50,6 +50,109 @@ fn exact_outline(next: Checkpoint, prior: Checkpoint) -> Option[String] {
     None
 }
 
+// Match the old function rows to their current rows without trusting dense item
+// numbers. New private functions may be inserted anywhere, while old functions
+// must remain in their relative order.
+fn private_function_positions(m: source.syntax.Module, r: Recording) -> Option[List[u64]] {
+    let prior = view r.previous
+    let old = list.len(prior.fn_names)
+    let now = list.len(m.functions)
+    if now <= old
+        || list.len(prior.fn_units) != old
+        || list.len(prior.fn_ordinals) != old
+        || list.len(r.next.fn_units) != now
+        || list.len(r.next.fn_names) != now
+        || list.len(r.next.fn_ordinals) != now
+        || list.len(prior.texts) != list.len(m.units)
+        || list.len(r.next.texts) != list.len(m.units) {
+        return None
+    }
+    let mut used: List[bool] = []
+    ir.fill(mut used, now, false)
+    let mut positions: List[u64] = []
+    for i in 0u64 .. old {
+        let mut found: u64 = int.widen(NONE)
+        for j in 0u64 .. now {
+            if !used[j]
+                && r.next.fn_units[j] == prior.fn_units[i]
+                && r.next.fn_names[j] == prior.fn_names[i]
+                && r.next.fn_ordinals[j] == prior.fn_ordinals[i] {
+                found = j
+                break
+            }
+        }
+        if found == int.widen(NONE)
+            || !list.is_empty(positions) && found <= positions[list.len(positions) - 1] {
+            return None
+        }
+        used[found] = true
+        ir.push(mut positions, found)
+    }
+    for i in 0u64 .. now {
+        if used[i] {
+            continue
+        }
+        let f = m.functions[i]
+        if f.visibility != source.syntax.MODULE || f.generics.len != 0 || signature_only(f) {
+            return None
+        }
+    }
+    Some(take positions)
+}
+
+// An appended module-private function changes the source outline and the dense
+// function table, but cannot change a different module's declarations. Keep the
+// old schedule in that one case. The changed unit is still replayed below, so a
+// private name that shadows an import cannot pass through an old header.
+fn private_function_append(m: source.syntax.Module, r: Recording) -> Option[List[bool]] {
+    let prior = view r.previous
+    let old = list.len(prior.fn_names)
+    let now = list.len(m.functions)
+    let Some(positions) = private_function_positions(m, r) else {
+        return None
+    }
+    let mut counts: List[u64] = []
+    for kind in 0u8 .. 5u8 {
+        let mut count = 0u64
+        for row in prior.names.rows {
+            if row.kind == kind {
+                count += 1
+            }
+        }
+        list.push(mut counts, count)
+    }
+    if counts[1] != list.len(m.constants)
+        || counts[2] != list.len(m.records)
+        || counts[3] != list.len(m.sums)
+        || counts[4] != list.len(m.aliases) {
+        return None
+    }
+    let mut changed: List[bool] = []
+    ir.fill(mut changed, now, false)
+    for i in 0u64 .. now {
+        let mut old_row: u64 = int.widen(NONE)
+        for k in 0u64 .. old {
+            if positions[k] == i {
+                old_row = k
+                break
+            }
+        }
+        if old_row == int.widen(NONE) {
+            changed[i] = true
+            continue
+        }
+        let u: u64 = int.widen(m.functions[i].unit)
+        changed[i] = prior.texts[u] != r.next.texts[u]
+        if !changed[i]
+            && i < list.len(r.next.bodies)
+            && old_row < list.len(prior.bodies)
+            && r.next.bodies[i] != prior.bodies[old_row] {
+            changed[i] = true
+        }
+    }
+    Some(take changed)
+}
+
 fn has_body(f: source.syntax.Function) -> bool {
     return !signature_only(f) && (f.generics.len == 0 || f.codec_value)
 }
@@ -273,7 +376,11 @@ fn pack_copies(m: source.syntax.Module, c: Ctx) -> Result[Bytes, String] {
     Ok(take buf)
 }
 
-fn unpack_copies(m: source.syntax.Module, buf: Bytes) -> Option[(List[types.TypeRow], Instances)] {
+fn unpack_copies(
+    m: source.syntax.Module,
+    buf: Bytes,
+    positions: Option[List[u64]],
+) -> Option[(List[types.TypeRow], Instances)] {
     let mut pos = 0u64
     let mut ok = true
     let mut tys: List[types.TypeRow] = ir.empty_list()
@@ -294,7 +401,19 @@ fn unpack_copies(m: source.syntax.Module, buf: Bytes) -> Option[(List[types.Type
     let mut start = 0u64
     for i in 0u64 .. n {
         let kind = par_rd_u8(buf, mut pos, mut ok)
-        let template = rd_var(buf, mut pos, mut ok)
+        let saved_template = rd_var(buf, mut pos, mut ok)
+        let template = if kind == GENERIC_FUNCTION {
+            if let Some(p) = view positions {
+                if saved_template >= list.len(p) {
+                    return None
+                }
+                p[saved_template]
+            } else {
+                saved_template
+            }
+        } else {
+            saved_template
+        }
         let len = rd_var(buf, mut pos, mut ok)
         let maker = rd_var(buf, mut pos, mut ok)
         let parent = rd_var(buf, mut pos, mut ok)
@@ -547,6 +666,7 @@ fn read_bound_headers(
     m: source.syntax.Module,
     c: Ctx,
     buf: Bytes,
+    positions: Option[List[u64]],
 ) -> Option[(List[types.TypeRow], List[u32], List[Signature], bool, List[String], BoundLoans)] {
     let mut pos = 0u64
     let mut ok = true
@@ -587,7 +707,7 @@ fn read_bound_headers(
     let boxed = par_rd_bool(buf, mut pos, mut ok)
     let fields = rd_rows(buf, mut pos, mut ok)
     let n = rd_count(buf, mut pos, mut ok)
-    if !ok || list.len(fields) != list.len(m.fields) || n != list.len(m.functions) {
+    if !ok || list.len(fields) != list.len(m.fields) || n > list.len(m.functions) {
         return None
     }
     let mut signatures: List[Signature] = list.with_capacity(n)
@@ -622,7 +742,12 @@ fn read_bound_headers(
     let mut contracts: LoanDictionary = []
     for i in c.generic.functions .. n {
         let slot: u64 = int.widen(rd_row(buf, mut pos, mut ok))
-        let f = m.functions[i]
+        let current = if let Some(p) = view positions {
+            p[i]
+        } else {
+            i
+        }
+        let f = m.functions[current]
         if !ok || slot > list.len(contracts) {
             return None
         }
@@ -696,8 +821,12 @@ fn bind_saved_headers(
     }
     let Some(
         (take extra, take fields, take signatures, boxed, take names, take loans),
-    ) = read_bound_headers(m, c, saved.data) else {
+    ) = read_bound_headers(m, c, saved.data, private_function_positions(m, r)) else {
         return Ok(())
+    }
+    let mut signatures = take signatures
+    while list.len(signatures) < list.len(m.functions) {
+        ir.push(mut signatures, no_signature())
     }
     type_names(m, mut c) ?=> |_| "type_names"
     compile_stats.enter(mut timed)
@@ -709,7 +838,6 @@ fn bind_saved_headers(
     ir.extend(mut c.tys, extra)
     reserve_types(c.tys, mut c.type_slots)
     c.field_ty = take fields
-    c.signatures = take signatures
     let BoundLoans(layouts: take layouts, slots: take slots, contracts: take contracts) = take loans
     headers.layout_hashes = take layouts
     // resume_copies discards these rows if a written contract changes.
@@ -738,6 +866,50 @@ fn bind_saved_headers(
             Some(row.row)
         },
     )
+    if let Some(changed) = private_function_append(m, r) {
+        let Some(positions) = private_function_positions(m, r) else {
+            return Ok(())
+        }
+        let old_signatures = take signatures
+        let mut reordered: List[Signature] = list.with_capacity(list.len(m.functions))
+        for i in 0u64 .. list.len(m.functions) {
+            let mut old_row: u64 = int.widen(NONE)
+            for k in 0u64 .. list.len(positions) {
+                if positions[k] == i {
+                    old_row = k
+                    break
+                }
+            }
+            if old_row == int.widen(NONE) {
+                ir.push(mut reordered, no_signature())
+            } else {
+                ir.push(mut reordered, clone(old_signatures[old_row]))
+            }
+        }
+        signatures = take reordered
+        let mut rows: List[List[bool]] = []
+        for n in [
+            list.len(m.records),
+            list.len(m.sums),
+            list.len(m.functions),
+            list.len(m.constants),
+            list.len(m.aliases),
+            c.generic.functions,
+            c.generic.records,
+            c.generic.sums,
+        ] {
+            let mut row: List[bool] = []
+            ir.fill(mut row, n, false)
+            list.push(mut rows, take row)
+        }
+        for i in 0u64 .. list.len(changed) {
+            if changed[i] {
+                rows[int.widen(READ_FUNCTION)][i] = true
+            }
+        }
+        headers.again = Some(Repeats(rows: take rows))
+    }
+    c.signatures = take signatures
     for i in 0u64 .. list.len(r.templates.states) {
         if r.templates.states[i] == SAVED {
             r.templates.states[i] = ALONE
@@ -770,7 +942,9 @@ fn unresumable(m: source.syntax.Module, r: Recording, own: u64) -> Option[String
         return Some("no_schedule")
     }
     if let Some(why) = exact_outline(r.next, r.previous) {
-        return Some(why)
+        if private_function_append(m, r) == None {
+            return Some(why)
+        }
     }
     if list.len(r.next.bodies) != own {
         return Some("function_count")
@@ -824,7 +998,9 @@ fn resume_build(
         return
     }
     let part = ir.dup(schedule.rows)
-    let Some((take tys, take saved)) = unpack_copies(m, part) else {
+    let Some(
+        (take tys, take saved),
+    ) = unpack_copies(m, part, private_function_positions(m, s.recording)) else {
         return discover_again(mut s.stats.sections, "schedule_rows")
     }
     // Capture the unit directory before instance syntax extends the declaration lists.
@@ -951,11 +1127,43 @@ fn resume_copies(
     } else {
         open_bodies(m, mut c, mut r.work.opened) ?=> |_| "open_body"
     }
+    if let Some(positions) = private_function_positions(m, s.recording) {
+        for i in 0u64 .. own.0 {
+            let mut old = false
+            for k in 0u64 .. list.len(positions) {
+                if positions[k] == i {
+                    old = true
+                    break
+                }
+            }
+            if !old {
+                r.work.opened[i] = false
+            }
+        }
+    }
     if requested(c) {
         return Error("open_copies")
     }
+    let mut old_for_current: List[u64] = []
+    ir.fill(mut old_for_current, own.0, int.widen(NONE))
+    if list.len(s.recording.previous.bodies) == own.0 {
+        for i in 0u64 .. own.0 {
+            old_for_current[i] = i
+        }
+    }
+    if let Some(positions) = private_function_positions(m, s.recording) {
+        for old in 0u64 .. list.len(positions) {
+            old_for_current[positions[old]] = old
+        }
+    }
     for i in 0u64 .. own.0 {
-        if s.recording.next.bodies[i] == s.recording.previous.bodies[i] {
+        let old = old_for_current[i]
+        if old == int.widen(NONE) {
+            continue
+        }
+        if old != int.widen(NONE)
+            && old < list.len(s.recording.previous.bodies)
+            && s.recording.next.bodies[i] == s.recording.previous.bodies[old] {
             continue
         }
         if !has_body(m.functions[i])
