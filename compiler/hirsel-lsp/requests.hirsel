@@ -1,20 +1,17 @@
-type ClosedSource {
-    path: String,
-    found: bool,
+type IndexedSource {
     raw: Bytes,
     lines: List[text.LineSpan]
 }
 
-// Closed sources read while answering one request. Each path is read and
-// indexed at most once and released with the response; open documents are
-// always read in place and never copied here.
+// Reuse the open line index only when it describes the bytes that produced the facts.
 pub type Sources {
-    closed: List[ClosedSource],
+    locations: Map[String, Located],
+    closed: List[IndexedSource],
     builds: u64
 }
 
 pub fn new_sources() -> Sources {
-    Sources(closed: list.new(), builds: 0u64)
+    Sources(locations: map.new(), closed: [], builds: 0u64)
 }
 
 type Located = OpenDoc(u64) | ClosedDoc(u64) | Missing
@@ -26,43 +23,27 @@ fn locate(
     mut src: Sources,
     abs_path: String,
 ) -> Located {
-    for i in 0u64 .. list.len(docs) {
-        if docs[i].path == abs_path {
+    if let Some(at) = map.get(src.locations, abs_path) {
+        return clone(at)
+    }
+    let raw = workspace.snapshot_file(prov, root_path, abs_path)
+    let open = text.find_doc(docs, abs_path)
+    let at = if let Some(content) = raw {
+        if let Some(i) = open && docs[i].text == content {
+            map.insert(mut src.locations, clone(abs_path), OpenDoc(i))
             return OpenDoc(i)
         }
+        let lines = text.compute_lines(content)
+        src.builds += 1
+        list.push(mut src.closed, IndexedSource(raw: clone(content), lines: take lines))
+        ClosedDoc(list.len(src.closed) - 1)
+    } else if let Some(i) = open {
+        OpenDoc(i)
+    } else {
+        Missing
     }
-    for i in 0u64 .. list.len(src.closed) {
-        if src.closed[i].path == abs_path {
-            return if src.closed[i].found {
-                ClosedDoc(i)
-            } else {
-                Missing
-            }
-        }
-    }
-    match workspace.source_bytes(prov, root_path, abs_path) {
-        Some(take raw) => {
-            let lines = text.compute_lines(raw)
-            src.builds += 1u64
-            list.push(
-                mut src.closed,
-                ClosedSource(path: clone(abs_path), found: true, raw: take raw, lines: take lines),
-            )
-            ClosedDoc(list.len(src.closed) - 1u64)
-        },
-        None => {
-            list.push(
-                mut src.closed,
-                ClosedSource(
-                    path: clone(abs_path),
-                    found: false,
-                    raw: list.new(),
-                    lines: list.new(),
-                ),
-            )
-            Missing
-        },
-    }
+    map.insert(mut src.locations, clone(abs_path), clone(at))
+    take at
 }
 
 fn point_at(
@@ -364,31 +345,144 @@ pub fn hover_for_path(
     take out
 }
 
-pub fn definition_at_params(
+pub type Navigation =
+    NoDefinition
+    | Definition(String, facts.DefinitionFact)
+    | References(List[facts.SiteFact])
+
+pub fn navigation(
+    method: String,
     params: std.json.Json,
     prov: workspace.Provider,
     root_path: String,
     docs: List[text.Document],
+    mut src: Sources,
+    path: String,
     enc: u8,
-) -> Option[(String, facts.DefinitionFact)] {
-    let mut src = new_sources()
-    let path = text.text_doc_path(params)?
-    let off = position_offset(params, prov, root_path, docs, mut src, clone(path), enc)?
-    let d = workspace.definition_at(prov, root_path, clone(path), off)?
-    Some((take path, take d))
+) -> Result[Navigation, (i64, String)] {
+    let point = position_offset(params, prov, root_path, docs, mut src, path, enc)
+    if method == "textDocument/definition" {
+        if let Some(off) = point {
+            if let Some(d) = workspace.definition_at(prov, root_path, path, off) {
+                return Ok(Definition(clone(path), take d))
+            }
+        }
+        return Ok(NoDefinition)
+    }
+    if string.is_empty(path) {
+        return Error((-32602, "Invalid document parameters"))
+    }
+    let Some(off) = point else {
+        return Ok(References([]))
+    }
+    if list.is_empty(prov.cached) {
+        return Ok(References([]))
+    }
+    if let Some(bad) = workspace.incomplete_member(prov, root_path) {
+        return Error((-32803, "Incomplete reference scope at \(bad)"))
+    }
+    let include = if let Some(ctx) = protocol.jfield(params, "context") {
+        if let Some(True) = protocol.jfield(ctx, "includeDeclaration") {
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    Ok(References(option.unwrap_or(
+        workspace.references_at(prov, root_path, path, off, include),
+        [],
+    )))
 }
 
-pub fn format_definition_json(
+pub fn published_path(root_path: String, path: String) -> bool {
+    string.starts_with(path, diagnostics.join_path(root_path, "published@"))
+}
+
+fn target_uri(
     prov: workspace.Provider,
     root_path: String,
     docs: List[text.Document],
+    path: String,
+    materialized: Map[String, String],
+) -> Result[String, (i64, String)] {
+    if published_path(root_path, path) {
+        let Some(file) = map.get(materialized, path) else {
+            return Error((-32803, "Published source is unavailable"))
+        }
+        return Ok(text.file_uri(file))
+    }
+    if string.starts_with(path, diagnostics.join_path(root_path, "std@1/")) {
+        return match std_source.path(prov, root_path, path) {
+            Some(Ok(installed)) => Ok(text.file_uri(installed)),
+            Some(Error(why)) => Error((-32803, why)),
+            None => Error((-32803, "Standard library source is unavailable")),
+        }
+    }
+    Ok(uri_for(docs, path))
+}
+
+pub fn navigation_json(
+    result: Navigation,
+    prov: workspace.Provider,
+    root_path: String,
+    docs: List[text.Document],
+    mut src: Sources,
+    enc: u8,
+    link_support: bool,
+    materialized: Map[String, String],
+) -> Result[String, (i64, String)] {
+    let sites = match view result {
+        NoDefinition => return Ok("null"),
+        Definition(origin, d) => {
+            let uri = target_uri(prov, root_path, docs, d.target_path, materialized)?
+            return Ok(format_definition_json(
+                prov,
+                root_path,
+                docs,
+                mut src,
+                origin,
+                d,
+                uri,
+                enc,
+                link_support,
+            ))
+        },
+        References(sites) => view sites,
+    }
+    let mut out = "["
+    let mut i = 0u64
+    while i < list.len(sites) {
+        let file = view sites[i].path
+        let at = locate(prov, root_path, docs, mut src, file)
+        let uri = std.json.quote(target_uri(prov, root_path, docs, file, materialized)?)
+        while i < list.len(sites) && sites[i].path == file {
+            if i > 0 {
+                string.push(mut out, ",")
+            }
+            let s = view sites[i]
+            string.push(mut out, "{\"uri\":\(uri),\"range\":")
+            push_range(mut out, docs, src, at, s.selection_start, s.selection_end, enc)
+            string.push(mut out, "}")
+            i += 1
+        }
+    }
+    string.push(mut out, "]")
+    Ok(take out)
+}
+
+fn format_definition_json(
+    prov: workspace.Provider,
+    root_path: String,
+    docs: List[text.Document],
+    mut src: Sources,
     origin_path: String,
     d: facts.DefinitionFact,
     target_uri: String,
     enc: u8,
     link_support: bool,
 ) -> String {
-    let mut src = new_sources()
     let sel = range_json(
         prov,
         root_path,
@@ -495,112 +589,22 @@ pub fn respond(
         string.push(mut out, "},\"range\":\(r)}")
         return Some(Ok(take out))
     }
-    if method == "textDocument/definition" {
-        let Some(path) = text.text_doc_path(params) else {
-            return Some(Ok("null"))
+    if method == "textDocument/definition" || method == "textDocument/references" {
+        let path = option.unwrap_or(text.text_doc_path(params), "")
+        let result = match navigation(method, params, prov, root_path, docs, mut src, path, enc) {
+            Ok(take found) => take found,
+            Error(take why) => return Some(Error(take why)),
         }
-        let Some(
-            off,
-        ) = position_offset(params, prov, root_path, docs, mut src, clone(path), enc) else {
-            return Some(Ok("null"))
-        }
-        let Some(d) = workspace.definition_at(prov, root_path, clone(path), off) else {
-            return Some(Ok("null"))
-        }
-        let u = match std_source.path(prov, root_path, d.target_path) {
-            Some(Ok(installed)) => text.file_uri(installed),
-            Some(Error(why)) => return Some(Error((-32803, why))),
-            None => uri_for(docs, clone(d.target_path)),
-        }
-        let sel = range_json(
+        return Some(navigation_json(
+            result,
             prov,
             root_path,
             docs,
             mut src,
-            clone(d.target_path),
-            d.selection_start,
-            d.selection_end,
             enc,
-        )
-        if link_support {
-            let orig = range_json(
-                prov,
-                root_path,
-                docs,
-                mut src,
-                path,
-                d.origin_start,
-                d.origin_end,
-                enc,
-            )
-            let decl = range_json(
-                prov,
-                root_path,
-                docs,
-                mut src,
-                d.target_path,
-                d.target_start,
-                d.target_end,
-                enc,
-            )
-            let mut out = "[{\"originSelectionRange\":\(orig),\"targetUri\":"
-            std.json.push_quoted(mut out, u)
-            string.push(mut out, ",\"targetRange\":\(decl),\"targetSelectionRange\":\(sel)}]")
-            return Some(Ok(take out))
-        }
-        let mut out = "[{\"uri\":"
-        std.json.push_quoted(mut out, u)
-        string.push(mut out, ",\"range\":\(sel)}]")
-        return Some(Ok(take out))
-    }
-    if method == "textDocument/references" {
-        let Some(path) = text.text_doc_path(params) else {
-            return Some(Error((-32602, "Invalid document parameters")))
-        }
-        let Some(
-            off,
-        ) = position_offset(params, prov, root_path, docs, mut src, clone(path), enc) else {
-            return Some(Ok("[]"))
-        }
-        let mut inc = false
-        if let Some(ctx) = protocol.jfield(params, "context") {
-            if let Some(iv) = protocol.jfield(ctx, "includeDeclaration") {
-                if let True = iv {
-                    inc = true
-                }
-            }
-        }
-        if list.is_empty(prov.cached) {
-            return Some(Ok("[]"))
-        }
-        if let Some(bad) = workspace.incomplete_member(prov, clone(root_path)) {
-            return Some(Error((-32803, "Incomplete reference scope at \(bad)")))
-        }
-        let Some(sites) = workspace.references_at(prov, root_path, clone(path), off, inc) else {
-            return Some(Ok("[]"))
-        }
-        let mut out = "["
-        let mut i = 0u64
-        while i < list.len(sites) {
-            let file = view sites[i].path
-            let at = locate(prov, root_path, docs, mut src, file)
-            let uri = match at {
-                OpenDoc(j) => std.json.quote(docs[j].uri),
-                ClosedDoc(_) | Missing => std.json.quote(text.file_uri(file)),
-            }
-            while i < list.len(sites) && sites[i].path == file {
-                if i > 0 {
-                    string.push(mut out, ",")
-                }
-                let s = view sites[i]
-                string.push(mut out, "{\"uri\":\(uri),\"range\":")
-                push_range(mut out, docs, src, at, s.selection_start, s.selection_end, enc)
-                string.push(mut out, "}")
-                i += 1
-            }
-        }
-        string.push(mut out, "]")
-        return Some(Ok(take out))
+            link_support,
+            map.new(),
+        ))
     }
     if method == "textDocument/documentHighlight" {
         let Some(path) = text.text_doc_path(params) else {
@@ -787,7 +791,10 @@ pub fn respond(
         std.json.push_quoted(mut out, sig.label)
         string.push(mut out, ",\"parameters\":[")
         let label_bytes = string.as_bytes(sig.label)
-        let mut search_from = 0u64
+        let mut search_from = match string.find(sig.label, 0, "(") {
+            Some(open) => open + 1,
+            None => list.len(label_bytes),
+        }
         for i in 0u64 .. list.len(sig.params) {
             if i > 0 {
                 string.push(mut out, ",")

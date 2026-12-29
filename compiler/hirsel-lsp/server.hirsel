@@ -57,6 +57,7 @@ pub type State {
     schemas: config.SchemaStore,
     trace: bool,
     dirty: List[String],
+    pending_refresh: Refresh,
     // The generation whose declarations the projects have, while its complete check is due.
     declared: Option[u64],
     cache: materialize.Cache,
@@ -94,6 +95,7 @@ pub fn initial() -> State {
         schemas: config.empty_store(),
         trace: false,
         dirty: list.new(),
+        pending_refresh: Overlay,
         declared: None,
         cache: materialize.empty(),
         pending_publish: false,
@@ -1357,25 +1359,92 @@ fn answer_config_request(
     None
 }
 
-type RequestOutcome =
-    RequestDone(Option[Result[String, (i64, String)]])
-    | RequestMaterialize(
-        proj_idx: Option[u64],
-        proj_key: String,
-        root_path: String,
-        orig_path: String,
-        def: facts.DefinitionFact,
-        unit_name: String,
-        content: Bytes,
-    )
+fn navigation_answer(
+    write: materialize.WriteSource,
+    root: Option[Dir],
+    cwd: Option[String],
+    mut cache: materialize.Cache,
+    method: String,
+    params: std.json.Json,
+    prov: workspace.Provider,
+    key: String,
+    root_path: String,
+    docs: List[text.Document],
+    enc: u8,
+    link_support: bool,
+    partial: Option[String],
+) -> Result[String, (i64, String)] waits {
+    let path = request_path(params)
+    if method == "textDocument/references" {
+        if let Some(msg) = view partial {
+            return Error((-32803, "Incomplete reference scope: \(msg)"))
+        }
+    }
+    let logical = match materialize.lookup_abs(cache, path) {
+        Some((_, take original)) => take original,
+        None => clone(path),
+    }
+    let mut src = requests.new_sources()
+    let found = requests.navigation(method, params, prov, root_path, docs, mut src, logical, enc)?
+    let mut needed: List[String] = []
+    match view found {
+        NoDefinition => {
+            if !string.is_empty(path) {
+                if let Some(msg) = view partial {
+                    return Error((-32803, clone(msg)))
+                }
+            }
+        },
+        Definition(_, d) => {
+            if requests.published_path(root_path, d.target_path) {
+                list.push(mut needed, clone(d.target_path))
+            }
+        },
+        References(sites) => {
+            for i in 0u64 .. list.len(sites) {
+                if (i == 0 || sites[i - 1].path != sites[i].path)
+                    && requests.published_path(root_path, sites[i].path) {
+                    list.push(mut needed, clone(sites[i].path))
+                }
+            }
+        },
+    }
+    let mut materialized: Map[String, String] = map.new()
+    for file in needed {
+        let Some(dir) = root else {
+            return Error((-32803, "no workspace root"))
+        }
+        let Some(base) = view cwd else {
+            return Error((-32803, "the language server's directory is not known yet"))
+        }
+        let Some((unit, content)) = workspace.published_unit_source(prov, root_path, file) else {
+            return Error((-32803, "Published source is unavailable"))
+        }
+        let installed = materialize.ensure_source(
+            write,
+            dir,
+            base,
+            mut cache,
+            key,
+            file,
+            unit,
+            content,
+        )
+            ?=> |why| (-32803, why)
+        map.insert(mut materialized, clone(file), take installed)
+    }
+    requests.navigation_json(found, prov, root_path, docs, mut src, enc, link_support, materialized)
+}
 
 fn answer_request(
+    write: materialize.WriteSource,
+    root: Option[Dir],
     method: String,
     pv: std.json.Json,
-    st: State,
+    mut st: State,
     proj_idx: Option[u64],
     empty: workspace.Provider,
-) -> RequestOutcome {
+) -> Option[Result[String, (i64, String)]] waits {
     let (proj_key, root_path, items, partial_notice) = match proj_idx {
         Some(
             i,
@@ -1388,75 +1457,47 @@ fn answer_request(
         None => ("", "", list.new(), None),
     }
     let req_path = request_path(pv)
-    if method == "textDocument/definition" && !config.is_config(req_path) {
-        let found = {
-            let prov = match proj_idx {
-                Some(i) => view st.projects[i].prov,
-                None => view empty,
-            }
-            match requests.definition_at_params(pv, prov, root_path, st.docs, state_encoding(st)) {
-                Some((orig_path, def)) => {
-                    let pub_src = workspace.published_unit_source(prov, root_path, def.target_path)
-                    Some((orig_path, def, pub_src))
-                },
-                None => None,
-            }
-        }
-        let Some((orig_path, def, pub_src)) = take found else {
-            if option.is_some(text.text_doc_path(pv)) {
-                if let Some(take partial_msg) = take partial_notice {
-                    return RequestDone(Some(Error((-32803, take partial_msg))))
-                }
-            }
-            return RequestDone(Some(Ok("null")))
-        }
-        if let Some((take unit_name, take content)) = take pub_src {
-            return RequestMaterialize(
-                proj_idx: proj_idx,
-                proj_key: take proj_key,
-                root_path: take root_path,
-                orig_path: take orig_path,
-                def: take def,
-                unit_name: take unit_name,
-                content: take content,
-            )
-        }
-        let prov3 = match proj_idx {
-            Some(i) => view st.projects[i].prov,
-            None => view empty,
-        }
-        return RequestDone(requests.handle_request_opts(
-            method,
-            pv,
-            prov3,
-            root_path,
-            st.docs,
-            state_encoding(st),
-            st.link_support,
-            st.sig_label_offsets,
-        ))
-    }
+    let enc = state_encoding(st)
+
     let prov = match proj_idx {
         Some(i) => view st.projects[i].prov,
         None => view empty,
+    }
+    if (method == "textDocument/definition" || method == "textDocument/references")
+        && !config.is_config(req_path) {
+        return Some(navigation_answer(
+            write,
+            root,
+            st.cwd,
+            mut st.cache,
+            method,
+            pv,
+            prov,
+            proj_key,
+            root_path,
+            st.docs,
+            enc,
+            st.link_support,
+            partial_notice,
+        ))
     }
     if let Some((_, logical_abs)) = materialize.lookup_abs(st.cache, req_path) {
         if method == "textDocument/formatting"
             || method == "textDocument/rangeFormatting"
             || method == "textDocument/codeAction" {
-            return RequestDone(Some(Ok("[]")))
+            return Some(Ok("[]"))
         }
         if method == "textDocument/prepareRename" {
-            return RequestDone(Some(Ok("null")))
+            return Some(Ok("null"))
         }
         if method == "textDocument/rename" {
-            return RequestDone(Some(Error((
+            return Some(Error((
                 -32602,
                 "Rename requires a writable, unambiguous binding and complete scope",
-            ))))
+            )))
         }
         if method == "textDocument/hover" {
-            return RequestDone(Some(Ok(requests.hover_for_path(
+            return Some(Ok(requests.hover_for_path(
                 pv,
                 prov,
                 root_path,
@@ -1464,54 +1505,42 @@ fn answer_request(
                 logical_abs,
                 req_path,
                 state_encoding(st),
-            ))))
+            )))
         }
     }
     if config.is_config(req_path) {
         if method == "textDocument/formatting" || method == "textDocument/rangeFormatting" {
-            return RequestDone(editor.handle(
-                method,
-                pv,
-                prov,
-                root_path,
-                st.docs,
-                state_encoding(st),
-            ))
+            return editor.handle(method, pv, prov, root_path, st.docs, state_encoding(st))
         }
         if let Some(take r) = answer_config_request(method, pv, st, req_path) {
-            return RequestDone(Some(r))
-        }
-    }
-    if method == "textDocument/references" {
-        if let Some(partial_msg) = view partial_notice {
-            return RequestDone(Some(Error((-32803, "Incomplete reference scope: \(partial_msg)"))))
+            return Some(r)
         }
     }
     if method == "textDocument/prepareRename" {
         if option.is_some(view partial_notice) {
-            return RequestDone(Some(Ok("null")))
+            return Some(Ok("null"))
         }
     }
     if method == "textDocument/rename" {
         if let Some(partial_msg) = view partial_notice {
-            return RequestDone(Some(Error((
+            return Some(Error((
                 -32602, "Rename requires complete workspace discovery: \(partial_msg)",
-            ))))
+            )))
         }
     }
     if method == "hirsel/ownership" {
         let Some(idx) = text.find_doc(st.docs, req_path) else {
-            return RequestDone(Some(Error((-32602, "Ownership requires an open document"))))
+            return Some(Error((-32602, "Ownership requires an open document")))
         }
         let doc = view st.docs[idx]
         let Some(offset) = range_point(doc, pv, "position", state_encoding(st)) else {
-            return RequestDone(Some(Error((-32602, "Invalid ownership position"))))
+            return Some(Error((-32602, "Invalid ownership position")))
         }
         if let Some(td) = protocol.jfield(pv, "textDocument") {
             if let Some(
                 v,
             ) = protocol.jfield(td, "version") && std.json.as_i64(v) != Some(doc.version) {
-                return RequestDone(Some(Error((-32801, "Content modified"))))
+                return Some(Error((-32801, "Content modified")))
             }
         }
         let answer = if !list.is_empty(st.dirty) {
@@ -1520,12 +1549,12 @@ fn answer_request(
             workspace.ownership_at(prov, root_path, req_path, doc.text, offset)
         }
         let hcompiler.driver.OwnershipAnswer(json: take json, ..) = take answer
-        RequestDone(Some(Ok(take json)))
+        Some(Ok(take json))
     } else if method == "hirsel/eval" {
-        RequestDone(Some(eval_answer(pv, prov, root_path, st.docs, state_encoding(st))))
+        Some(eval_answer(pv, prov, root_path, st.docs, state_encoding(st)))
     } else if method == "textDocument/codeAction" {
         let verify = !st.caps.defer_code_action_edits || st.verified_gen == st.generation
-        RequestDone(Some(editor.code_actions_opts(
+        Some(editor.code_actions_opts(
             pv,
             prov,
             root_path,
@@ -1535,32 +1564,30 @@ fn answer_request(
             st.caps,
             st.generation,
             verify,
-        )))
+        ))
     } else if method == "codeAction/resolve" {
-        RequestDone(Some(editor.resolve_code_action(
+        Some(editor.resolve_code_action(
             pv,
             prov,
             root_path,
             st.docs,
             state_encoding(st),
             st.generation,
-        )))
+        ))
     } else {
-        RequestDone(
-            match editor.handle(method, pv, prov, root_path, st.docs, state_encoding(st)) {
-                Some(take r) => Some(r),
-                None => requests.handle_request_opts(
-                    method,
-                    pv,
-                    prov,
-                    root_path,
-                    st.docs,
-                    state_encoding(st),
-                    st.link_support,
-                    st.sig_label_offsets,
-                ),
-            },
-        )
+        match editor.handle(method, pv, prov, root_path, st.docs, state_encoding(st)) {
+            Some(take r) => Some(r),
+            None => requests.handle_request_opts(
+                method,
+                pv,
+                prov,
+                root_path,
+                st.docs,
+                state_encoding(st),
+                st.link_support,
+                st.sig_label_offsets,
+            ),
+        }
     }
 }
 
@@ -1987,19 +2014,7 @@ fn step_one_project_watch(mut st: State) -> bool {
 
 pub type StepEnd: key = RunningStep | Exited(u8)
 
-type FrameStep =
-    FrameRunning
-    | FrameExited(u8)
-    | FrameMaterialize(
-        id_raw: String,
-        proj_idx: Option[u64],
-        proj_key: String,
-        root_path: String,
-        orig_path: String,
-        def: facts.DefinitionFact,
-        unit_name: String,
-        content: Bytes,
-    )
+type FrameStep = FrameRunning | FrameExited(u8)
 
 pub type InProcess {
     st: State,
@@ -2043,6 +2058,17 @@ pub fn drain_in_process_with_root(mut sess: InProcess, root: Dir) -> Result[Step
     drain_in_process_root(mut sess, Some(root))
 }
 
+fn no_source_writes(
+    _root: Dir,
+    _cwd: String,
+    mut _cache: materialize.Cache,
+    _parent: String,
+    _leaf: String,
+    _content: Bytes,
+) -> Result[String, String] waits {
+    Error("no editor source cache writer")
+}
+
 fn drain_in_process_root(mut sess: InProcess, root: Option[Dir]) -> Result[StepEnd, String] waits {
     if let Some(code) = sess.exited {
         return Ok(Exited(code))
@@ -2069,6 +2095,7 @@ fn drain_in_process_root(mut sess: InProcess, root: Option[Dir]) -> Result[StepE
             Error(take msg) => return Error(take msg),
         }
         match dispatch_frame(
+            no_source_writes,
             root,
             None,
             mut sess.outbox,
@@ -2084,19 +2111,12 @@ fn drain_in_process_root(mut sess: InProcess, root: Option[Dir]) -> Result[StepE
                 sess.exited = Some(code)
                 return Ok(Exited(code))
             },
-            FrameMaterialize(id_raw: take id_raw, ..) => {
-                emit_frame(
-                    None,
-                    mut sess.outbox,
-                    protocol.json_error(id_raw, -32803, "no workspace root"),
-                )
-                    ?=> |_| "stdout write failed"
-            },
         }
     }
 }
 
 fn dispatch_frame(
+    write: materialize.WriteSource,
     root: Option[Dir],
     out: Option[Stdout],
     mut sent: List[String],
@@ -2230,90 +2250,56 @@ fn dispatch_frame(
                         ?=> |_| "stdout write failed"
                 } else if let Some(pv) = protocol.jfield(msg, "params") {
                     let pidx = project_for(st, request_path(pv))
-                    let outcome = if method == "hirsel/merge" {
-                        RequestDone(
-                            match (root, input) {
-                                (
-                                    Some(root_dir),
-                                    Some(in_stream),
-                                ) => Some(merge_request(
-                                    root_dir,
-                                    pv,
-                                    st,
-                                    pidx,
-                                    in_stream,
-                                    mut r,
-                                    id_raw,
-                                )),
-                                (Some(_), None)
-                                    | (None, Some(_))
-                                    | (None, None) => Some(Error((-32601, "Method not found"))),
-                            },
-                        )
+                    let answer = if method == "hirsel/merge" {
+                        match (root, input) {
+                            (
+                                Some(root_dir),
+                                Some(in_stream),
+                            ) => Some(merge_request(
+                                root_dir,
+                                pv,
+                                st,
+                                pidx,
+                                in_stream,
+                                mut r,
+                                id_raw,
+                            )),
+                            (Some(_), None)
+                                | (None, Some(_))
+                                | (None, None) => Some(Error((-32601, "Method not found"))),
+                        }
                     } else {
-                        answer_request(method, pv, st, pidx, empty)
+                        answer_request(write, root, method, pv, mut st, pidx, empty)
                     }
-                    match take outcome {
-                        RequestMaterialize(
-                            proj_idx: m_proj_idx,
-                            proj_key: take m_proj_key,
-                            root_path: take m_root_path,
-                            orig_path: take m_orig_path,
-                            def: take m_def,
-                            unit_name: take m_unit_name,
-                            content: take m_content,
-                        ) => {
-                            return Ok(FrameMaterialize(
-                                id_raw: clone(id_raw),
-                                proj_idx: m_proj_idx,
-                                proj_key: take m_proj_key,
-                                root_path: take m_root_path,
-                                orig_path: take m_orig_path,
-                                def: take m_def,
-                                unit_name: take m_unit_name,
-                                content: take m_content,
-                            ))
+                    let _ = poll_input(input, mut r)
+                    if protocol.cancel_pending(r, id_raw) {
+                        emit_frame(
+                            out,
+                            mut sent,
+                            protocol.json_error(id_raw, -32800, "Request cancelled"),
+                        )
+                            ?=> |_| "stdout write failed"
+                        return Ok(FrameRunning)
+                    }
+                    match answer {
+                        Some(Ok(take res_json)) => {
+                            if method == "textDocument/codeAction" {
+                                st.verified_gen = st.generation
+                            }
+                            emit_frame(out, mut sent, protocol.json_result(id_raw, res_json))
+                                ?=> |_| "stdout write failed"
                         },
-                        RequestDone(take answer) => {
-                            let _ = poll_input(input, mut r)
-                            if protocol.cancel_pending(r, id_raw) {
-                                emit_frame(
-                                    out,
-                                    mut sent,
-                                    protocol.json_error(id_raw, -32800, "Request cancelled"),
-                                )
-                                    ?=> |_| "stdout write failed"
-                                return Ok(FrameRunning)
-                            }
-                            match answer {
-                                Some(Ok(take res_json)) => {
-                                    if method == "textDocument/codeAction" {
-                                        st.verified_gen = st.generation
-                                    }
-                                    emit_frame(
-                                        out,
-                                        mut sent,
-                                        protocol.json_result(id_raw, res_json),
-                                    )
-                                        ?=> |_| "stdout write failed"
-                                },
-                                Some(Error((code, take emsg))) => {
-                                    emit_frame(
-                                        out,
-                                        mut sent,
-                                        protocol.json_error(id_raw, code, emsg),
-                                    )
-                                        ?=> |_| "stdout write failed"
-                                },
-                                None => {
-                                    emit_frame(
-                                        out,
-                                        mut sent,
-                                        protocol.json_error(id_raw, -32601, "Method not found"),
-                                    )
-                                        ?=> |_| "stdout write failed"
-                                },
-                            }
+                        Some(Error((code, take emsg))) => {
+                            emit_frame(out, mut sent, protocol.json_error(id_raw, code, emsg))
+                                ?=> |_| "stdout write failed"
+                        },
+                        None => {
+                            emit_frame(
+                                out,
+                                mut sent,
+                                protocol.json_error(id_raw, -32601, "Method not found"),
+                            )
+                                ?=> |_| "stdout write failed"
                         },
                     }
                 } else {
@@ -2528,7 +2514,7 @@ fn dispatch_frame(
                                             st.projects[i].published = take kept_uris
                                         }
                                     }
-                                    let _ = sync(root, out, mut sent, input, mut r, mut st, Overlay)
+                                    let _ = sync(root, out, mut sent, input, mut r, mut st, Saved)
                                         ?=> |_| "stdout write failed"
                                 }
                             }
@@ -2665,6 +2651,7 @@ pub fn run_with_idle(
             },
         }
         match dispatch_frame(
+            materialize.write_source,
             Some(root),
             Some(out),
             mut sent,
@@ -2679,70 +2666,6 @@ pub fn run_with_idle(
             FrameExited(code) => {
                 materialize.cleanup(root, mut st.cache)
                 return Ok(code)
-            },
-            FrameMaterialize(
-                id_raw: take id_raw,
-                proj_idx: m_proj_idx,
-                proj_key: take m_proj_key,
-                root_path: take m_root_path,
-                orig_path: take m_orig_path,
-                def: take m_def,
-                unit_name: take m_unit_name,
-                content: take m_content,
-            ) => {
-                let mat_answer: Result[String, (i64, String)] = match clone(st.cwd) {
-                    None => Error((-32803, "the language server's directory is not known yet")),
-                    Some(
-                        cwd,
-                    ) => match materialize.ensure_source(
-                        root,
-                        cwd,
-                        mut st.cache,
-                        m_proj_key,
-                        clone(m_def.target_path),
-                        m_unit_name,
-                        m_content,
-                    ) {
-                        Ok(abs_path) => {
-                            let u = text.file_uri(abs_path)
-                            let prov2 = match m_proj_idx {
-                                Some(i) => view st.projects[i].prov,
-                                None => view empty,
-                            }
-                            Ok(requests.format_definition_json(
-                                prov2,
-                                m_root_path,
-                                st.docs,
-                                m_orig_path,
-                                m_def,
-                                u,
-                                state_encoding(st),
-                                st.link_support,
-                            ))
-                        },
-                        Error(why) => Error((-32803, why)),
-                    },
-                }
-                let _ = poll_input(Some(input), mut r)
-                if protocol.cancel_pending(r, id_raw) {
-                    emit_frame(
-                        Some(out),
-                        mut sent,
-                        protocol.json_error(id_raw, -32800, "Request cancelled"),
-                    )
-                        ?=> |_| "stdout write failed"
-                } else {
-                    match take mat_answer {
-                        Ok(take res_json) => {
-                            emit_frame(Some(out), mut sent, protocol.json_result(id_raw, res_json))
-                                ?=> |_| "stdout write failed"
-                        },
-                        Error((code, take emsg)) => {
-                            emit_frame(Some(out), mut sent, protocol.json_error(id_raw, code, emsg))
-                                ?=> |_| "stdout write failed"
-                        },
-                    }
-                }
             },
         }
     }
