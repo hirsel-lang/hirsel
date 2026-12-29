@@ -175,6 +175,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | [`clickbench`](workloads/clickbench/README.md) | Ten ClickBench queries over one Parquet file with `hirsel.ai/parquet`, against DuckDB on one thread |
 | [`orderbook`](workloads/orderbook/README.md) | Matching ten million orders by price and time, as a stream and one at a time, against C++ |
 | [`fft-f64`](workloads/fft-f64/README.md) | Planned complex and real Fourier transforms with RustFFT and realfft |
+| [`dense-linalg-f64`](workloads/dense-linalg-f64/README.md) | Dense f64 products, factorizations and solves with faer |
 | [`http-router-match`](workloads/http-router-match/README.md) | Build HTTP route tables and dispatch method and path pairs with decoded captures against matchit 0.9.2. |
 | [`gltf-glb-scene-decode`](workloads/gltf-glb-scene-decode/README.md) | Decoding and refusing GLB scenes with `hirsel.ai/gltf` against cgltf 1.15, and building rigs, clips and hashes |
 | [`http1-head-parse`](workloads/http1-head-parse/README.md) | Request and response heads, pipelines, partial feeds and rejections against httparse 1.10.1. |
