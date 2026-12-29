@@ -185,16 +185,20 @@ fn request_line(b: Bytes, limit: u64, mut h: Head, mut cur: Cursor) -> Step noal
         cur.line = at + 1
         return Invalid
     }
-    let (stop, scanned) = scan_token(b, at + 1, limit, b' ')
-    if scanned == Partial {
+    let method = at
+    at += 1
+    while at < limit && TOKEN_MAP[b[at]] != 0 {
+        at += 1
+    }
+    if at == limit {
         return Short
     }
-    if scanned == Bad {
-        cur.line = stop
+    if b[at] != b' ' {
+        cur.line = at + 1
         return Invalid
     }
-    h.method = Span(start: at, end: stop - 1)
-    at = stop
+    h.method = Span(start: method, end: at)
+    at += 1
     let start = at
     let mut uri_stop = false
     let lo_uri32: Simd[u8, 32] = simd.splat(33)
@@ -452,6 +456,27 @@ cold fn invalid_field_line(
     Invalid
 }
 
+// Reject unrelated names before taking a view or passing the rules to the judge.
+// Lengths that collide modulo 32 still go through a full name comparison.
+const RULE_LENGTHS: Inline[u32, 256] = rule_lengths()
+
+fn rule_lengths() -> Inline[u32, 256] noalloc {
+    let mut m: Inline[u32, 256] = [0; 256]
+    for name in [
+        "host",
+        "connection",
+        "content-length",
+        "expect",
+        "te",
+        "transfer-encoding",
+        "upgrade",
+    ] {
+        let n: u32 = int.narrow(string.byte_len(name))
+        m[string.as_bytes(name)[0]] |= 1u32 << n
+    }
+    m
+}
+
 // Field lines until the blank line. Each completed field line commits.
 fn field_lines(
     b: Bytes,
@@ -461,12 +486,11 @@ fn field_lines(
     mut cur: Cursor,
     fields_max: u64,
 ) -> Step noalloc {
-    let v_sp32: Simd[u8, 32] = simd.splat(32)
+    let control_max: Simd[u8, 32] = simd.splat(31)
     let v_del32: Simd[u8, 32] = simd.splat(127)
-    let v_sp16: Simd[u8, 16] = simd.splat(32)
-    let v_del16: Simd[u8, 16] = simd.splat(127)
-    let a_vec: Simd[u8, 16] = simd.splat(b'a')
-    let alpha_span: Simd[u8, 16] = simd.splat(26)
+    // Bias folded 'a' to -128, so one signed comparison recognizes a..z.
+    let bias: Simd[u8, 16] = simd.splat(225)
+    let alpha_end: Simd[i8, 16] = simd.splat(-102)
     let lower_bit: Simd[u8, 16] = simd.splat(0x20)
     let hyphen: Simd[u8, 16] = simd.splat(b'-')
     let mut at = cur.line
@@ -496,98 +520,89 @@ fn field_lines(
             return Full
         }
         let name_start = at
-        let mut next = at
-        let mut name_done = false
-        while limit - next >= 16 {
-            let chunk: Simd[u8, 16] = list.lanes(b, next)
+        let mut name_end = at
+        let mut start = at
+        let mut next_line = 0u64
+        // In the same window, find the end of a letters-and-hyphens name
+        // and the first control or DEL. The fallback handles all tchar and OWS.
+        if limit - at >= 32 {
+            let block: Simd[u8, 32] = list.lanes(b, at)
+            let chunk = simd.low(block)
             let lower = chunk | lower_bit
-            let is_fast = simd.lt(simd.wrapping_sub(lower, a_vec), alpha_span)
-                | simd.eq(chunk, hyphen)
-            let mask = simd.bitmask(is_fast) ^ 0xffffu64
-            if mask != 0 {
-                let offset: u64 = int.widen(int.trailing_zeros(mask))
-                next += offset
-                let c = b[next]
-                if c == b':' && next > name_start {
-                    at = next + 1
-                    name_done = true
-                    break
+            let letters: Simd[i8, 16] = simd.cast(simd.wrapping_sub(lower, bias))
+            let alpha: Simd[u8, 16] = simd.cast(simd.lt(letters, alpha_end))
+            let bad = simd.bitmask(alpha | simd.eq(chunk, hyphen)) ^ 0xffffu64
+            let special = simd.eq(simd.saturating_sub(block, control_max), simd.splat(0))
+                | simd.eq(block, v_del32)
+            // Sentinel bits bound both offsets, even for an all-letter prefix
+            // or a value that runs through the end of the block.
+            let n: u64 = int.widen(int.trailing_zeros(bad | 0x10000))
+            let e: u64 = int.widen(int.trailing_zeros(simd.bitmask(special) | 0x100000000))
+            if n > 0 && list.word_le::[u16](b, at + n) == 0x203a {
+                name_end = at + n
+                start = name_end + 2
+                at += e
+                if e < 31 && list.word_le::[u16](b, at) == 0x0a0d {
+                    next_line = at + 2
                 }
-                if TOKEN_MAP[c] == 0 {
-                    return invalid_field_line(b, limit, capped, next, mut cur)
+            }
+        } else if limit >= 32 {
+            // At the tail, end the window at the limit and discard earlier lanes.
+            let block: Simd[u8, 32] = list.lanes(b, limit - 32)
+            let offset = 32 - (limit - at)
+            let letters: Simd[
+                i8,
+                32,
+            ] = simd.cast(simd.wrapping_sub(block | simd.splat(32), simd.splat(225)))
+            let alpha: Simd[u8, 32] = simd.cast(simd.lt(letters, simd.splat(-102)))
+            let bad = simd.bitmask(alpha | simd.eq(block, simd.splat(b'-'))) ^ 0xffffffffu64
+            let special = simd.eq(simd.saturating_sub(block, control_max), simd.splat(0))
+                | simd.eq(block, v_del32)
+            let n: u64 = int.widen(int.trailing_zeros((bad | 0x100000000) >> offset))
+            let e: u64 = int
+                .widen(int.trailing_zeros((simd.bitmask(special) | 0x100000000) >> offset))
+            if n > 0 && n + 1 < limit - at && list.word_le::[u16](b, at + n) == 0x203a {
+                name_end = at + n
+                start = name_end + 2
+                at += e
+                if at + 1 < limit && list.word_le::[u16](b, at) == 0x0a0d {
+                    next_line = at + 2
                 }
-                next += 1
-            } else {
-                next += 16
             }
         }
-        if !name_done {
-            if next == name_start {
-                if TOKEN_MAP[first] == 0 {
-                    return invalid_field_line(b, limit, capped, at, mut cur)
-                }
-                next += 1
+        if name_end == name_start {
+            if TOKEN_MAP[first] == 0 {
+                return invalid_field_line(b, limit, capped, at, mut cur)
             }
-            let (stop, scanned) = scan_token_scalar(b, next, limit, b':')
+            let (after, scanned) = scan_name(b, at + 1, limit)
             if scanned == Partial {
                 return Short
             }
             if scanned == Bad {
-                return invalid_field_line(b, limit, capped, stop - 1, mut cur)
+                return invalid_field_line(b, limit, capped, after - 1, mut cur)
             }
-            at = stop
+            name_end = after - 1
+            start = after
+            at = start
         }
-        let name = Span(start: name_start, end: at - 1)
-        // Skip leading OWS (typically a single space).
-        if at < limit && b[at] == b' ' {
-            at += 1
-            if at < limit && (b[at] == b' ' || b[at] == 9) {
-                while at < limit && (b[at] == b' ' || b[at] == 9) {
-                    at += 1
+        let name = Span(start: name_start, end: name_end)
+        if next_line == 0 {
+            while limit - at >= 32 {
+                let chunk: Simd[u8, 32] = list.lanes(b, at)
+                let special = simd.eq(simd.saturating_sub(chunk, control_max), simd.splat(0))
+                    | simd.eq(chunk, v_del32)
+                let mask = simd.bitmask(special)
+                if mask == 0 {
+                    at += 32
+                    continue
                 }
-            }
-        } else if at < limit && b[at] == 9 {
-            while at < limit && (b[at] == b' ' || b[at] == 9) {
-                at += 1
-            }
-        }
-        let start = at
-        let mut val_done = false
-        while limit - at >= 32 {
-            let chunk: Simd[u8, 32] = list.lanes(b, at)
-            let stop = simd.lt(chunk, v_sp32) | simd.eq(chunk, v_del32)
-            let mask = simd.bitmask(stop)
-            if mask != 0 {
-                let offset: u64 = int.widen(int.trailing_zeros(mask))
-                at += offset
+                at += int.widen(int.trailing_zeros(mask))
                 if b[at] == 9 {
                     at += 1
                     continue
                 }
-                val_done = true
                 break
             }
-            at += 32
-        }
-        if !val_done {
-            while limit - at >= 16 {
-                let chunk: Simd[u8, 16] = list.lanes(b, at)
-                let stop = simd.lt(chunk, v_sp16) | simd.eq(chunk, v_del16)
-                let mask = simd.bitmask(stop)
-                if mask != 0 {
-                    let offset: u64 = int.widen(int.trailing_zeros(mask))
-                    at += offset
-                    if b[at] == 9 {
-                        at += 1
-                        continue
-                    }
-                    val_done = true
-                    break
-                }
-                at += 16
-            }
-        }
-        if !val_done {
             while at < limit {
                 let c = b[at]
                 if c >= 32 && c != 127 || c == 9 {
@@ -596,46 +611,79 @@ fn field_lines(
                     break
                 }
             }
-        }
-        if at == limit {
-            return Short
-        }
-        let term = b[at]
-        let next_line = if term == 13 {
-            if at + 1 == limit {
+            if at == limit {
                 return Short
             }
-            if b[at + 1] != 10 {
-                return invalid_field_line(b, limit, capped, at + 1, mut cur)
+            let term = b[at]
+            if term == 13 {
+                if at + 1 == limit {
+                    return Short
+                }
+                if b[at + 1] != 10 {
+                    return invalid_field_line(b, limit, capped, at + 1, mut cur)
+                }
+                next_line = at + 2
+            } else if term == 10 {
+                next_line = at + 1
+            } else {
+                return invalid_field_line(b, limit, capped, at, mut cur)
             }
-            at + 2
-        } else if term == 10 {
-            at + 1
-        } else {
-            return invalid_field_line(b, limit, capped, at, mut cur)
         }
         let mut end = at
-        while end > start && (b[end - 1] == b' ' || b[end - 1] == 9) {
-            end -= 1
+        if start < end {
+            if b[start] == 32 || b[start] == 9 {
+                start += 1
+                while start < end && (b[start] == 32 || b[start] == 9) {
+                    start += 1
+                }
+            }
+            while end > start && (b[end - 1] == b' ' || b[end - 1] == 9) {
+                end -= 1
+            }
         }
         cur.line = next_line
         let value = Span(start: start, end: end)
         if h.count < 64 {
             h.fields[h.count] = Header(name, value)
         }
-        if cur.request {
-            http_connection_fields.judge_field(mut h.rules, b, name, value, h.count, h.version)
+        let length = name_end - name_start
+        if cur.request && (RULE_LENGTHS[first | 32] & (1u32 << int.truncate(length & 31))) != 0 {
+            if length == 4
+                && http_connection_fields.host_at(b, name_start)
+                && h.rules.host.end == 0
+                && http_connection_fields.plain_host(b, start, end) {
+                h.rules.host = value
+            } else if length == 14 && http_connection_fields.content_length_at(b, name_start) {
+                h.rules.framing.lengths += 1
+                h.rules.framing.length = value
+            } else {
+                http_connection_fields.judge_field(mut h.rules, b, name, value, h.count, h.version)
+            }
         }
         h.count += 1
         at = next_line
     }
 }
 
+// Shared by complete buffers and cursors with a known line boundary.
+fn head_lines(b: Bytes, limit: u64, mut h: Head, mut cur: Cursor, fields_max: u64) -> Step noalloc {
+    let step = if cur.phase == RequestLine {
+        request_line(b, limit, mut h, mut cur)
+    } else {
+        status_line(b, limit, mut h, mut cur)
+    }
+    if step == Next {
+        field_lines(b, limit, true, mut h, mut cur, fields_max)
+    } else {
+        step
+    }
+}
+
 /// Resumes over a growing buffer whose earlier bytes have not changed.
 /// Initialize h with head() and cur with cursor() or response_cursor() per head. Terminal
 /// results are sticky. A line is parsed once its LF is in view, so a malformed
-/// line is Bad when its LF arrives, or TooLarge at HEAD_MAX. Each head byte is
-/// read at most twice; no allocation or I/O. Ex: `http1.resume(b, mut h, mut cur)`.
+/// line is Bad when its LF arrives, or TooLarge at HEAD_MAX. Linear in the head
+/// and number of feeds, with no allocation or I/O. Ex: `http1.resume(b, mut h, mut cur)`.
 pub fn resume(b: Bytes, mut h: Head, mut cur: Cursor) -> Progress noalloc {
     resume_limited(b, mut h, mut cur, HEAD_MAX, 64)
 }
@@ -667,7 +715,13 @@ pkg fn resume_limited(
                 return Partial
             }
         } else if cur.probed > cur.line {
-            if let None = list.find_byte(b, cur.probed, limit, 10) {
+            let no_lf = if limit - cur.probed == 16 {
+                let last: Simd[u8, 16] = list.lanes(b, cur.probed)
+                !simd.any(simd.eq(last, simd.splat(10)))
+            } else {
+                option.is_none(list.find_byte(b, cur.probed, limit, 10))
+            }
+            if no_lf {
                 cur.probed = limit
                 return Partial
             }
@@ -677,14 +731,7 @@ pkg fn resume_limited(
     if cur.phase == FieldLines {
         step = field_lines(b, limit, trusted_lf, mut h, mut cur, fields_max)
     } else if trusted_lf {
-        step = if cur.phase == RequestLine {
-            request_line(b, limit, mut h, mut cur)
-        } else {
-            status_line(b, limit, mut h, mut cur)
-        }
-        if step == Next {
-            step = field_lines(b, limit, true, mut h, mut cur, fields_max)
-        }
+        step = head_lines(b, limit, mut h, mut cur, fields_max)
     } else {
         loop {
             let floor = order.max(cur.line, cur.probed)
@@ -727,9 +774,8 @@ pkg fn resume_limited(
     result
 }
 
-// The component owns its token run until a separator, invalid byte, or
-// fragment boundary.
-fn scan_token(b: Bytes, start: u64, limit: u64, separator: u8) -> (u64, Progress) noalloc {
+// General tchar scan for names outside the common window.
+fn scan_name(b: Bytes, start: u64, limit: u64) -> (u64, Progress) noalloc {
     let mut next = start
     if limit - next >= 16 {
         let a_vec: Simd[u8, 16] = simd.splat(b'a')
@@ -746,7 +792,7 @@ fn scan_token(b: Bytes, start: u64, limit: u64, separator: u8) -> (u64, Progress
                 let offset: u64 = int.widen(int.trailing_zeros(mask))
                 next += offset
                 let c = b[next]
-                if c == separator {
+                if c == b':' {
                     return (next + 1, Complete)
                 }
                 if TOKEN_MAP[c] == 0 {
@@ -758,16 +804,11 @@ fn scan_token(b: Bytes, start: u64, limit: u64, separator: u8) -> (u64, Progress
             }
         }
     }
-    scan_token_scalar(b, next, limit, separator)
-}
-
-fn scan_token_scalar(b: Bytes, start: u64, limit: u64, separator: u8) -> (u64, Progress) noalloc {
-    let mut next = start
     while next < limit {
         let c = b[next]
         next += 1
         if TOKEN_MAP[c] == 0 {
-            if c == separator {
+            if c == b':' {
                 return (next, Complete)
             }
             return (next, Bad)
@@ -793,23 +834,32 @@ pub fn head() -> Head noalloc {
     )
 }
 
-pkg fn reset_head(mut h: Head) noalloc {
+fn reset_start(mut h: Head) noalloc {
     let z = Span(start: 0, end: 0)
     h.method = z
     h.target = z
     h.version = 0
     h.status = 0
     h.reason = z
-    let used = order.min(h.count, 64)
-    if used != 0 {
-        let empty = Header(name: z, value: z)
-        for i in 0u64 .. used {
-            h.fields[i] = empty
-        }
-    }
     h.count = 0
     h.end = 0
     h.rules = http_connection_fields.request_rules()
+}
+
+// A reused slot is overwritten by the parser. Zero only the old suffix,
+// including on Partial and rejection.
+fn clear_unused(mut h: Head, previous: u64) noalloc {
+    let z = Span(start: 0, end: 0)
+    let empty = Header(name: z, value: z)
+    for i in h.count .. order.min(previous, 64) {
+        h.fields[i] = empty
+    }
+}
+
+pkg fn reset_head(mut h: Head) noalloc {
+    let used = h.count
+    reset_start(mut h)
+    clear_unused(mut h, used)
 }
 
 pkg fn copy_head(mut dst: Head, src: Head) noalloc {
@@ -822,15 +872,11 @@ pkg fn copy_head(mut dst: Head, src: Head) noalloc {
     for i in 0u64 .. n {
         dst.fields[i] = src.fields[i]
     }
-    let prev = order.min(dst.count, 64)
-    if prev > n {
-        let z = Span(start: 0, end: 0)
-        let empty = Header(name: z, value: z)
-        for i in n .. prev {
-            dst.fields[i] = empty
-        }
-    }
+    let prev = dst.count
     dst.count = src.count
+    if prev > dst.count {
+        clear_unused(mut dst, prev)
+    }
     dst.end = src.end
     dst.rules = src.rules
 }
@@ -1033,17 +1079,36 @@ pub fn valid_field(name: Bytes, value: Bytes) -> bool noalloc {
 /// head sets h.end; any read-ahead remains in b[h.end..]. O(head), no allocation.
 /// Partial keeps the fields of complete lines. Ex: `http1.request(b, mut h)`.
 pub fn request(b: Bytes, mut h: Head) -> Progress noalloc {
-    reset_head(mut h)
-    let mut cur = cursor()
-    resume(b, mut h, mut cur)
+    whole(b, mut h, cursor())
 }
 
 /// Bounded status-head parser for HTTP clients and the WebSocket 101 check.
 /// Same offsets, limits and strict header rules as request. Ex: `http1.response(b, mut h)`.
 pub fn response(b: Bytes, mut h: Head) -> Progress noalloc {
-    reset_head(mut h)
-    let mut cur = response_cursor()
-    resume(b, mut h, mut cur)
+    whole(b, mut h, response_cursor())
+}
+
+fn whole(b: Bytes, mut h: Head, initial: Cursor) -> Progress noalloc {
+    let used = h.count
+    reset_start(mut h)
+    let mut cur = initial
+    let n = list.len(b)
+    // The final LF makes the last visible line decidable. All other
+    // buffers need the cursor's prefix and size checks.
+    let result = if n > 0 && n < HEAD_MAX && b[n - 1] == 10 {
+        match head_lines(b, n, mut h, mut cur, 64) {
+            End => Complete,
+            Invalid => Bad,
+            Full => TooLarge,
+            Next | Short => Partial,
+        }
+    } else {
+        resume(b, mut h, mut cur)
+    }
+    if h.count < used {
+        clear_unused(mut h, used)
+    }
+    result
 }
 
 // Branchless 8-byte SWAR fold of exact ASCII uppercase b'A'..=b'Z' to b'a'..=b'z'.
