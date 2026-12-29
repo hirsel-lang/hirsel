@@ -228,6 +228,61 @@ fn repeated_base(ops: List[Op], j: u64, mut base: Option[u64]) -> bool {
     false
 }
 
+fn unsigned_field(
+    mut ops: List[Op],
+    b: ir.Body,
+    s: Sel,
+    uses: List[u64],
+    folded: List[u64],
+    k: u64,
+    end: u64,
+) -> Option[u64] {
+    let ir.Binary(
+        op: ir.Shr,
+        ty: ir.U64,
+        left: x,
+        right: count,
+        result: shifted,
+        ..,
+    ) = b.insts[k] else {
+        return None
+    }
+    let shift = constant_of(s, ir.value_name(count))?
+    if shift >= 64 || uses[ir.value_name(shifted)] != 1 {
+        return None
+    }
+    let at = next_unfolded(b, uses, folded, k + 1, end)
+    if at >= end {
+        return None
+    }
+    let ir.Binary(ty: ir.U64, ..) = b.insts[at] else {
+        return None
+    }
+    let (word, result, mask) = bit_mask_const(s, b.insts[at])?
+    if word != shifted || mask == 0 || mask == int.U64_MAX || mask & (mask + 1) != 0 {
+        return None
+    }
+    let width: u64 = int.widen(int.trailing_zeros(mask + 1))
+    if shift + width > 64 {
+        return None
+    }
+    let lhs = operand(mut ops, s, T0, ir.value_name(x))
+    let dst = destination(s, ir.value_name(result))
+    emit(
+        mut ops,
+        aarch64.Bitfield(
+            op: aarch64.Ubfm,
+            width: aarch64.X64,
+            rd: dst,
+            rn: lhs,
+            immr: shift,
+            imms: shift + width - 1,
+        ),
+    )
+    result_to(mut ops, s, ir.value_name(result), dst)
+    Some(at + 1)
+}
+
 fn shifted_logic(mut ops: List[Op], b: ir.Body, s: Sel, uses: List[u64], k: u64, end: u64) -> bool {
     let ir.Binary(op: shift, ty: ty, left: x, right: count, result: shifted, ..) = b.insts[k] else {
         return false
@@ -969,10 +1024,17 @@ fn call_argument(ops: List[Op], j: u64) -> Option[Op] {
     }
 }
 
+fn independent_move(op: Op, src: u8) -> bool {
+    let Do(aarch64.LogicReg(rd: d, rm: r, ..)) = op else {
+        return false
+    }
+    d < 31 && d != src && !loop_scratch(d) && op == Do(aarch64.mov(d, r))
+}
+
 fn simplify_loads(mut ops: List[Op], mut from: List[Option[u64]]) {
     let mut at = 0u64
     let mut j = drop_loads(mut ops, mut from)
-    let mut stored: Option[(u64, u8)] = None
+    let mut stored: Option[(u64, u8, bool)] = None
     while j < list.len(ops) {
         let prev = stored
         stored = None
@@ -991,7 +1053,7 @@ fn simplify_loads(mut ops: List[Op], mut from: List[Option[u64]]) {
         }
         if let Some((side, r, load, end)) = memory_word(ops, j) {
             if load {
-                if let Some((slot, src)) = prev && side.base == aarch64.SP && side.off == slot {
+                if let Some((slot, src, _)) = prev && side.base == aarch64.SP && side.off == slot {
                     if r != src {
                         ops[at] = Do(aarch64.mov(r, src))
                         from[at] = from[j]
@@ -1001,7 +1063,7 @@ fn simplify_loads(mut ops: List[Op], mut from: List[Option[u64]]) {
                     continue
                 }
             } else if side.base == aarch64.SP {
-                stored = Some((side.off, r))
+                stored = Some((side.off, r, end == j + 1 && side.off % 8 == 0))
             }
             while j < end {
                 if at != j {
@@ -1012,6 +1074,15 @@ fn simplify_loads(mut ops: List[Op], mut from: List[Option[u64]]) {
                 j += 1
             }
             continue
+        }
+        if let Some(
+            (slot, src, true),
+        ) = prev && j + 1 < list.len(ops) && independent_move(ops[j], src) {
+            if let Do(
+                aarch64.Scaled(access: aarch64.Load, rn: base, ..),
+            ) = ops[j + 1] && base == aarch64.SP {
+                stored = Some((slot, src, false))
+            }
         }
         if at != j {
             ops[at] = ops[j]
@@ -1700,9 +1771,8 @@ fn multiply_add(
         return 0
     }
     // Scaled shift/mul (2/4/8) + (Place(Byte) | Add+Place | Add).
-    if let Some(
-        (idx_val, product, sh, scale),
-    ) = scale_shift(b, s, b.insts[k]) && uses[ir.value_name(product)] == 1 {
+    let scaled = scale_shift(b, s, b.insts[k])
+    if let Some((idx_val, product, sh, scale)) = scaled && uses[ir.value_name(product)] == 1 {
         let k_next = next_unfolded(b, uses, folded, k + 1, end)
         if k_next < end {
             if let ir.Place(address: a, ..) = b.insts[k_next] {
@@ -1785,15 +1855,14 @@ fn multiply_add(
                 }
             }
         }
-        return 0
     }
     let ir.Binary(
         op: ir.Mul,
+        ty: ty,
         left: x,
         right: y,
         result: product,
         fail: None,
-        ..,
     ) = b.insts[k] else {
         return 0
     }
@@ -1804,37 +1873,66 @@ fn multiply_add(
     if k_next >= end {
         return 0
     }
-    let ir.Binary(op: ir.Add, left: l, right: r, result: v, fail: None, ..) = b.insts[k_next] else {
+    let ir.Binary(
+        op: op,
+        ty: sum_ty,
+        left: l,
+        right: r,
+        result: v,
+        fail: None,
+    ) = b.insts[k_next] else {
         return 0
     }
-    let base = if r == product && embedded(b.insts[k_next], s.consts) == None {
+    let sub = op == ir.Sub
+    if op != ir.Add && !sub {
+        return 0
+    }
+    if sub && (ty != sum_ty || direct.width_of(ty) != 64) {
+        return 0
+    }
+    if embedded(b.insts[k_next], s.consts) != None {
+        return 0
+    }
+    let base = if r == product {
         l
-    } else if l == product && embedded(b.insts[k_next], s.consts) == None {
+    } else if op == ir.Add && l == product {
         r
     } else {
         return 0
     }
-    let lhs = operand(mut ops, s, T0, ir.value_name(x))
+    let shifted = if let Some((idx, _, sh, _)) = scaled {
+        Some((idx, sh))
+    } else if let Some(n) = constant_of(s, ir.value_name(y)) && n != 0 && n & (n - 1) == 0 {
+        Some((x, int.widen::[u32, u64](int.trailing_zeros(n))))
+    } else {
+        None
+    }
     let addend = operand(mut ops, s, T2, ir.value_name(base))
     let dst = destination(s, ir.value_name(v))
-    if let Some(n) = constant_of(s, ir.value_name(y)) && n != 0 && n & (n - 1) == 0 {
+    if let Some((idx, sh)) = shifted {
+        let lhs = operand(mut ops, s, T0, ir.value_name(idx))
         emit(
             mut ops,
             aarch64.ArithReg(
-                op: aarch64.Add,
+                op: if sub {
+                    aarch64.Sub
+                } else {
+                    aarch64.Add
+                },
                 width: aarch64.X64,
                 rd: dst,
                 rn: addend,
                 rm: lhs,
                 shift: aarch64.Lsl,
-                amount: int.widen(int.trailing_zeros(n)),
+                amount: sh,
             ),
         )
     } else {
+        let lhs = operand(mut ops, s, T0, ir.value_name(x))
         let rhs = operand(mut ops, s, T1, ir.value_name(y))
         emit(
             mut ops,
-            aarch64.MulAdd(sub: false, width: aarch64.X64, rd: dst, rn: lhs, rm: rhs, ra: addend),
+            aarch64.MulAdd(sub: sub, width: aarch64.X64, rd: dst, rn: lhs, rm: rhs, ra: addend),
         )
     }
     result_to(mut ops, s, ir.value_name(v), dst)
