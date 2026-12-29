@@ -1,0 +1,857 @@
+const MAX_FRAME: u64 = 2097152
+
+const FLUSH_THRESHOLD: u64 = 131072
+
+const SINK_CAP: u64 = 262144
+
+type Span {
+    is_text: bool,
+    lo: u64,
+    hi: u64
+}
+
+type Pack {
+    raw: Bytes,
+    items: List[Span]
+}
+
+type NegCase {
+    role: u8,
+    expect_peer: u8,
+    hirsel_code: u16,
+    lo: u64,
+    hi: u64
+}
+
+type NegPack {
+    raw: Bytes,
+    cases: List[NegCase]
+}
+
+type Sink {
+    buf: Bytes,
+    wire_bytes: u64,
+    wire_fold: u64
+}
+
+type ChaCha12 {
+    key: Inline[u32, 8],
+    counter: u64,
+    block: Inline[u32, 16],
+    pos: u64
+}
+
+fn mix(acc: u64, v: u64) -> u64 noalloc {
+    int.wrapping_mul(acc ^ v, 0x100000001b3u64)
+}
+
+fn fold_msg(acc: u64, opcode: u8, data: Bytes) -> u64 noalloc {
+    let n = list.len(data)
+    let first: u64 = if n > 0 {
+        int.widen(data[0])
+    } else {
+        0
+    }
+    let last: u64 = if n > 0 {
+        int.widen(data[n - 1])
+    } else {
+        0
+    }
+    let op: u64 = int.widen(opcode)
+    let tag = (op << 56) ^ (n << 16) ^ (first << 8) ^ last
+    mix(acc, tag)
+}
+
+fn fold_control(acc: u64, opcode: u8, c: std.websocket.Control) -> u64 noalloc {
+    let n = c.len
+    let first: u64 = if n > 0 {
+        int.widen(c.data[0])
+    } else {
+        0
+    }
+    let last: u64 = if n > 0 {
+        int.widen(c.data[n - 1])
+    } else {
+        0
+    }
+    let op: u64 = int.widen(opcode)
+    let tag = (op << 56) ^ (n << 16) ^ (first << 8) ^ last
+    mix(acc, tag)
+}
+
+fn new_sink() -> Sink {
+    Sink(buf: list.with_capacity(SINK_CAP), wire_bytes: 0, wire_fold: 0xcbf29ce484222325u64)
+}
+
+fn sink_write(mut s: Sink, data: Bytes) {
+    let n = list.len(data)
+    if n == 0 {
+        return
+    }
+    let mut off = 0u64
+    while off < n {
+        let take_n = order.min(n - off, SINK_CAP)
+        if list.len(s.buf) + take_n > SINK_CAP {
+            list.clear(mut s.buf)
+        }
+        list.append(mut s.buf, list.slice(data, off, off + take_n))
+        off += take_n
+    }
+    s.wire_bytes += n
+    let first: u64 = int.widen(data[0])
+    let last: u64 = int.widen(data[n - 1])
+    s.wire_fold = mix(s.wire_fold, (n << 16) ^ (first << 8) ^ last)
+}
+
+fn quarter_round(mut st: Inline[u32, 16], a: u64, b: u64, c: u64, d: u64) noalloc {
+    st[a] = int.wrapping_add(st[a], st[b])
+    st[d] = int.rotate_left(st[d] ^ st[a], 16)
+    st[c] = int.wrapping_add(st[c], st[d])
+    st[b] = int.rotate_left(st[b] ^ st[c], 12)
+    st[a] = int.wrapping_add(st[a], st[b])
+    st[d] = int.rotate_left(st[d] ^ st[a], 8)
+    st[c] = int.wrapping_add(st[c], st[d])
+    st[b] = int.rotate_left(st[b] ^ st[c], 7)
+}
+
+fn chacha12_refill(mut rng: ChaCha12) noalloc {
+    let mut st: Inline[
+        u32,
+        16,
+    ] = [
+        0x61707865u32,
+        0x3320646eu32,
+        0x79622d32u32,
+        0x6b206574u32,
+        rng.key[0],
+        rng.key[1],
+        rng.key[2],
+        rng.key[3],
+        rng.key[4],
+        rng.key[5],
+        rng.key[6],
+        rng.key[7],
+        int.truncate(rng.counter),
+        int.truncate(rng.counter >> 32),
+        0x57533634u32,
+        0x13579bdfu32,
+    ]
+    let init = st
+    for _ in 0u64 .. 6 {
+        quarter_round(mut st, 0, 4, 8, 12)
+        quarter_round(mut st, 1, 5, 9, 13)
+        quarter_round(mut st, 2, 6, 10, 14)
+        quarter_round(mut st, 3, 7, 11, 15)
+        quarter_round(mut st, 0, 5, 10, 15)
+        quarter_round(mut st, 1, 6, 11, 12)
+        quarter_round(mut st, 2, 7, 8, 13)
+        quarter_round(mut st, 3, 4, 9, 14)
+    }
+    for i in 0u64 .. 16 {
+        rng.block[i] = int.wrapping_add(st[i], init[i])
+    }
+    rng.counter += 1
+    rng.pos = 0
+}
+
+fn new_chacha12(seed: u64) -> ChaCha12 noalloc {
+    let mut key: Inline[u32, 8] = [0; 8]
+    for i in 0u64 .. 8 {
+        let w = std.rand.derive(seed, i)
+        key[i] = int.truncate(w)
+    }
+    ChaCha12(key, counter: 0, block: [0; 16], pos: 16)
+}
+
+fn chacha12_mask(mut rng: ChaCha12) -> Inline[u8, 4] noalloc {
+    if rng.pos >= 16 {
+        chacha12_refill(mut rng)
+    }
+    let w = rng.block[rng.pos]
+    rng.pos += 1
+    let mut out: Inline[u8, 4] = [0; 4]
+    inline.set_word_le(mut out, 0, w)
+    out
+}
+
+fn perf_ctl(d: Dir, dir: Option[String], command: String) -> Result[(), String] waits {
+    let Some(at) = dir else {
+        return Ok(())
+    }
+    let mut ctl = std.file.open(d, "\(at)/perf.ctl", Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    let mut ack = std.file.open(d, "\(at)/perf.ack", Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+fn counted(d: Dir, argv: Args, at: u64) -> Option[String] waits {
+    let Some(dir) = args.get(argv, at) else {
+        return None
+    }
+    if result.is_ok(std.dir.stat(d, "\(dir)/perf.ctl")) {
+        Some(clone(dir))
+    } else {
+        None
+    }
+}
+
+fn read_file(d: Dir, name: String, max: u64) -> Result[Bytes, String] waits {
+    let mut raw: Bytes = []
+    std.file.read_bounded(d, mut raw, clone(name), max) ?=> |_| "cannot read \(name)"
+    Ok(take raw)
+}
+
+fn write_file(d: Dir, name: String, data: Bytes) -> Result[(), String] waits {
+    std.file.write(d, clone(name), data) ?=> |_| "cannot write \(name)"
+    Ok(())
+}
+
+fn parse_pack(take raw: Bytes) -> Result[Pack, String] {
+    let n = list.len(raw)
+    if n < 4 {
+        return Error("short pack")
+    }
+    let count: u64 = int.widen(list.word_le::[u32](raw, 0))
+    let header = 4 + 4 * count
+    if header > n {
+        return Error("truncated pack")
+    }
+    let mut items: List[Span] = list.with_capacity(count)
+    let mut off = header
+    for i in 0 .. count {
+        let tag = list.word_le::[u32](raw, 4 + 4 * i)
+        let is_text = (tag & 0x80000000u32) != 0
+        let len: u64 = int.widen(tag & 0x7fffffffu32)
+        if len > n - off {
+            return Error("truncated pack item")
+        }
+        list.push(mut items, Span(is_text, lo: off, hi: off + len))
+        off += len
+    }
+    if off != n {
+        return Error("trailing pack bytes")
+    }
+    Ok(Pack(raw: take raw, items: take items))
+}
+
+fn parse_neg_pack(take raw: Bytes) -> Result[NegPack, String] {
+    let n = list.len(raw)
+    if n < 4 {
+        return Error("short neg pack")
+    }
+    let count: u64 = int.widen(list.word_le::[u32](raw, 0))
+    let header = 4 + 8 * count
+    if header > n {
+        return Error("truncated neg pack")
+    }
+    let mut cases: List[NegCase] = list.with_capacity(count)
+    let mut off = header
+    for i in 0 .. count {
+        let h = 4 + 8 * i
+        let role = raw[h]
+        let expect_peer = raw[h + 1]
+        let hirsel_code = list.word_le::[u16](raw, h + 2)
+        let len: u64 = int.widen(list.word_le::[u32](raw, h + 4))
+        if len > n - off {
+            return Error("truncated neg item")
+        }
+        list.push(mut cases, NegCase(role, expect_peer, hirsel_code, lo: off, hi: off + len))
+        off += len
+    }
+    if off != n {
+        return Error("trailing neg bytes")
+    }
+    Ok(NegPack(raw: take raw, cases: take cases))
+}
+
+fn decode_row_timed(
+    wire: Bytes,
+    role: std.websocket.Role,
+    chunk_size: u64,
+    rounds: u64,
+) -> (u64, u64, u64) {
+    let total = list.len(wire)
+    let mut units = 0u64
+    let mut payload_bytes = 0u64
+    let mut acc = 0xcbf29ce484222325u64
+    let mut rx: Bytes = list.with_capacity(chunk_size)
+    let mut pong_buf: Bytes = list.with_capacity(125)
+    let mut pong_out: Bytes = list.with_capacity(140)
+    let mut sink = new_sink()
+    for _ in 0 .. rounds {
+        let mut dec = std.websocket.decoder(role, MAX_FRAME)
+        let mut pong_enc = std.websocket.server_encoder(MAX_FRAME)
+        let mut pos = 0u64
+        while pos < total {
+            let take_n = order.min(chunk_size, total - pos)
+            list.clear(mut rx)
+            list.append(mut rx, list.slice(wire, pos, pos + take_n))
+            pos += take_n
+            let mut cursor = 0u64
+            loop {
+                match std.websocket.next(mut dec, rx, mut cursor) {
+                    Need => break,
+                    Text(b) => {
+                        acc = fold_msg(acc, 1, b)
+                        units += 1
+                        payload_bytes += list.len(b)
+                    },
+                    Message(b) => {
+                        acc = fold_msg(acc, 2, b)
+                        units += 1
+                        payload_bytes += list.len(b)
+                    },
+                    Ping(c) => {
+                        acc = fold_control(acc, 9, c)
+                        units += 1
+                        payload_bytes += c.len
+                        list.clear(mut pong_buf)
+                        std.websocket.control(c, mut pong_buf)
+                        list.clear(mut pong_out)
+                        let _ = std.websocket.encode_server(
+                            mut pong_enc,
+                            mut pong_out,
+                            true,
+                            10,
+                            pong_buf,
+                        )
+                        sink_write(mut sink, pong_out)
+                    },
+                    Pong(c) => {
+                        acc = fold_control(acc, 10, c)
+                        units += 1
+                        payload_bytes += c.len
+                    },
+                    Closed(_) => break,
+                    Reject(code) => fail("unexpected decode reject \(code)"),
+                    Ended => break,
+                }
+            }
+        }
+    }
+    if sink.wire_bytes == 0xffffffffffffffffu64 {
+        acc ^= sink.wire_fold
+    }
+    (units, payload_bytes, acc)
+}
+
+fn add_u64_le(mut h: std.sha256.Sha256, v: u64) noalloc {
+    let mut b: Inline[u8, 8] = [0; 8]
+    inline.set_word_le(mut b, 0, v)
+    for i in 0u64 .. 8 {
+        std.sha256.add_byte(mut h, b[i])
+    }
+}
+
+fn decode_stream_sha256(
+    wire: Bytes,
+    role: std.websocket.Role,
+    chunk_size: u64,
+) -> (String, u64, u64) {
+    let total = list.len(wire)
+    let mut h = std.sha256.start()
+    let mut units = 0u64
+    let mut payload_bytes = 0u64
+    let mut rx: Bytes = list.with_capacity(chunk_size)
+    let mut ctrl: Bytes = list.with_capacity(125)
+    let mut dec = std.websocket.decoder(role, MAX_FRAME)
+    let mut pos = 0u64
+    while pos < total {
+        let take_n = order.min(chunk_size, total - pos)
+        list.clear(mut rx)
+        list.append(mut rx, list.slice(wire, pos, pos + take_n))
+        pos += take_n
+        let mut cursor = 0u64
+        loop {
+            match std.websocket.next(mut dec, rx, mut cursor) {
+                Need => break,
+                Text(b) => {
+                    std.sha256.add_byte(mut h, 1)
+                    add_u64_le(mut h, list.len(b))
+                    std.sha256.add(mut h, b, 0, list.len(b))
+                    units += 1
+                    payload_bytes += list.len(b)
+                },
+                Message(b) => {
+                    std.sha256.add_byte(mut h, 2)
+                    add_u64_le(mut h, list.len(b))
+                    std.sha256.add(mut h, b, 0, list.len(b))
+                    units += 1
+                    payload_bytes += list.len(b)
+                },
+                Ping(c) => {
+                    list.clear(mut ctrl)
+                    std.websocket.control(c, mut ctrl)
+                    std.sha256.add_byte(mut h, 9)
+                    add_u64_le(mut h, list.len(ctrl))
+                    std.sha256.add(mut h, ctrl, 0, list.len(ctrl))
+                    units += 1
+                    payload_bytes += list.len(ctrl)
+                },
+                Pong(c) => {
+                    list.clear(mut ctrl)
+                    std.websocket.control(c, mut ctrl)
+                    std.sha256.add_byte(mut h, 10)
+                    add_u64_le(mut h, list.len(ctrl))
+                    std.sha256.add(mut h, ctrl, 0, list.len(ctrl))
+                    units += 1
+                    payload_bytes += list.len(ctrl)
+                },
+                Closed(_) => break,
+                Reject(code) => fail("unexpected decode reject \(code)"),
+                Ended => break,
+            }
+        }
+    }
+    (std.sha256.hex_of(std.sha256.finish(h)), units, payload_bytes)
+}
+
+fn encode_srv_timed(pack: Pack, rounds: u64) -> (u64, u64, u64, u64) {
+    let mut units = 0u64
+    let mut payload_bytes = 0u64
+    let mut wire_bytes = 0u64
+    let mut wire_fold = 0xcbf29ce484222325u64
+    let mut out: Bytes = list.with_capacity(FLUSH_THRESHOLD + 65550)
+    let mut sink = new_sink()
+    for _ in 0 .. rounds {
+        let mut enc = std.websocket.server_encoder(MAX_FRAME)
+        list.clear(mut sink.buf)
+        sink.wire_bytes = 0
+        sink.wire_fold = 0xcbf29ce484222325u64
+        list.clear(mut out)
+        for span in pack.items {
+            let op: u8 = if span.is_text {
+                1
+            } else {
+                2
+            }
+            let body = list.slice(pack.raw, span.lo, span.hi)
+            let Ok(()) = std.websocket.encode_server(mut enc, mut out, true, op, body) else {
+                fail("encode_server failed")
+            }
+            if list.len(out) > FLUSH_THRESHOLD {
+                sink_write(mut sink, out)
+                list.clear(mut out)
+            }
+            units += 1
+            payload_bytes += span.hi - span.lo
+        }
+        if list.len(out) > 0 {
+            sink_write(mut sink, out)
+            list.clear(mut out)
+        }
+        wire_bytes += sink.wire_bytes
+        wire_fold = mix(wire_fold, sink.wire_fold)
+    }
+    (units, payload_bytes, wire_bytes, wire_fold)
+}
+
+fn encode_cli_timed(pack: Pack, rounds: u64) -> (u64, u64, u64, u64) {
+    let mut units = 0u64
+    let mut payload_bytes = 0u64
+    let mut wire_bytes = 0u64
+    let mut wire_fold = 0xcbf29ce484222325u64
+    let mut out: Bytes = list.with_capacity(FLUSH_THRESHOLD + 65550)
+    let mut sink = new_sink()
+    let mut rng = new_chacha12(0x57533634u64)
+    for _ in 0 .. rounds {
+        let mut enc = std.websocket.client_encoder(MAX_FRAME)
+        list.clear(mut sink.buf)
+        sink.wire_bytes = 0
+        sink.wire_fold = 0xcbf29ce484222325u64
+        list.clear(mut out)
+        for span in pack.items {
+            let op: u8 = if span.is_text {
+                1
+            } else {
+                2
+            }
+            let body = list.slice(pack.raw, span.lo, span.hi)
+            let mask = chacha12_mask(mut rng)
+            let Ok(()) = std.websocket.encode_client(mut enc, mut out, true, op, body, mask) else {
+                fail("encode_client failed")
+            }
+            if list.len(out) > FLUSH_THRESHOLD {
+                sink_write(mut sink, out)
+                list.clear(mut out)
+            }
+            units += 1
+            payload_bytes += span.hi - span.lo
+        }
+        if list.len(out) > 0 {
+            sink_write(mut sink, out)
+            list.clear(mut out)
+        }
+        wire_bytes += sink.wire_bytes
+        wire_fold = mix(wire_fold, sink.wire_fold)
+    }
+    (units, payload_bytes, wire_bytes, wire_fold)
+}
+
+fn encode_pack_wire(pack: Pack, is_client: bool) -> Bytes {
+    let mut out: Bytes = list.with_capacity(list.len(pack.raw) + list.len(pack.items) * 14)
+    if is_client {
+        let mut enc = std.websocket.client_encoder(MAX_FRAME)
+        let mut rng = new_chacha12(0x57533634u64)
+        for span in pack.items {
+            let op: u8 = if span.is_text {
+                1
+            } else {
+                2
+            }
+            let mask = chacha12_mask(mut rng)
+            let Ok(
+                (),
+            ) = std.websocket.encode_client(
+                mut enc,
+                mut out,
+                true,
+                op,
+                list.slice(pack.raw, span.lo, span.hi),
+                mask,
+            ) else {
+                fail("encode_client failed")
+            }
+        }
+    } else {
+        let mut enc = std.websocket.server_encoder(MAX_FRAME)
+        for span in pack.items {
+            let op: u8 = if span.is_text {
+                1
+            } else {
+                2
+            }
+            let Ok(
+                (),
+            ) = std.websocket.encode_server(
+                mut enc,
+                mut out,
+                true,
+                op,
+                list.slice(pack.raw, span.lo, span.hi),
+            ) else {
+                fail("encode_server failed")
+            }
+        }
+    }
+    take out
+}
+
+fn pack_payload_sha256(pack: Pack) -> String {
+    let mut h = std.sha256.start()
+    for span in pack.items {
+        let op: u8 = if span.is_text {
+            1
+        } else {
+            2
+        }
+        std.sha256.add_byte(mut h, op)
+        add_u64_le(mut h, span.hi - span.lo)
+        std.sha256.add(mut h, pack.raw, span.lo, span.hi)
+    }
+    std.sha256.hex_of(std.sha256.finish(h))
+}
+
+fn run_check(d: Dir) -> Result[(), String] waits {
+    let cases: List[
+        (String, String, std.websocket.Role, u64),
+    ] = [
+        ("decode-srv-small-text", "srv_small_text.ws", Server, 16384),
+        ("decode-cli-small-text", "cli_small_text.ws", Client, 16384),
+        ("decode-srv-json-1k", "srv_json_1k.ws", Server, 16384),
+        ("decode-srv-utf8-multi", "srv_utf8_multi.ws", Server, 16384),
+        ("decode-srv-bin-64k", "srv_bin_64k.ws", Server, 65536),
+        ("decode-srv-bin-1m", "srv_bin_1m.ws", Server, 65536),
+        ("decode-cli-bin-64k", "cli_bin_64k.ws", Client, 65536),
+        ("decode-srv-frag-1m-pings", "srv_frag_1m_pings.ws", Server, 16384),
+        ("decode-srv-mtu-1460", "srv_mtu_1460.ws", Server, 1460),
+    ]
+    let mut dec_out = string.new()
+    for (name, file, role, chunk) in cases {
+        let wire = read_file(d, clone(file), 64 * 1024 * 1024)?
+        let (sha, units, nbytes) = decode_stream_sha256(wire, role, chunk)
+        string.push(mut dec_out, "\(name) \(units) \(nbytes) \(sha)\n")
+    }
+    write_file(d, "hirsel.decode.sha256", string.as_bytes(dec_out))?
+
+    let mut enc_out = string.new()
+    let small_pack = parse_pack(read_file(d, "write_small.pack", 16 * 1024 * 1024)?)?
+    let small_wire = encode_pack_wire(small_pack, false)
+    let small_sha = std.sha256.hex(small_wire)
+    string.push(
+        mut enc_out, "encode-srv-small \(list.len(small_pack.items)) \(list.len(small_wire)) \(small_sha)\n",
+    )
+    let large_pack = parse_pack(read_file(d, "write_large.pack", 64 * 1024 * 1024)?)?
+    let large_wire = encode_pack_wire(large_pack, false)
+    let large_sha = std.sha256.hex(large_wire)
+    string.push(
+        mut enc_out, "encode-srv-large \(list.len(large_pack.items)) \(list.len(large_wire)) \(large_sha)\n",
+    )
+    write_file(d, "hirsel.encode_srv.sha256", string.as_bytes(enc_out))?
+
+    let cli_wire = encode_pack_wire(large_pack, true)
+    write_file(d, "hirsel.cli_large.ws", cli_wire)?
+    let (cli_sha, cli_units, cli_bytes) = decode_stream_sha256(cli_wire, Server, 65536)
+    let orig_sha = pack_payload_sha256(large_pack)
+    if cli_sha != orig_sha {
+        return Error("client write roundtrip mismatch")
+    }
+    let cli_line = "encode-cli-large \(cli_units) \(cli_bytes) \(list.len(cli_wire)) \(cli_sha)\n"
+    write_file(d, "hirsel.encode_cli.sha256", string.as_bytes(cli_line))?
+
+    let neg = parse_neg_pack(read_file(d, "negative.pack", 4 * 1024 * 1024)?)?
+    let mut ref_out = string.new()
+    for i in 0 .. list.len(neg.cases) {
+        let c = neg.cases[i]
+        let role: std.websocket.Role = if c.role == 0 {
+            Server
+        } else {
+            Client
+        }
+        let mut dec = std.websocket.decoder(role, MAX_FRAME)
+        let mut at = 0u64
+        let wire = list.slice(neg.raw, c.lo, c.hi)
+        let mut got_code = 0u16
+        loop {
+            match std.websocket.next(mut dec, wire, mut at) {
+                Need => break,
+                Reject(code) => {
+                    got_code = code
+                    break
+                },
+                Closed(_) => {
+                    got_code = 8
+                    break
+                },
+                Text(_) | Message(_) | Ping(_) | Pong(_) => {},
+                Ended => break,
+            }
+        }
+        if got_code != c.hirsel_code {
+            return Error("neg case \(i) expected \(c.hirsel_code), got \(got_code)")
+        }
+        string.push(mut ref_out, "\(i) \(c.expect_peer) \(got_code)\n")
+    }
+    write_file(d, "hirsel.refusals.txt", string.as_bytes(ref_out))?
+    Ok(())
+}
+
+fn run_cross_decode(d: Dir, wire_file: String) -> Result[(), String] waits {
+    let wire = read_file(d, clone(wire_file), 64 * 1024 * 1024)?
+    let (sha, units, _nbytes) = decode_stream_sha256(wire, Server, 65536)
+    let large_pack = parse_pack(read_file(d, "write_large.pack", 64 * 1024 * 1024)?)?
+    let orig_sha = pack_payload_sha256(large_pack)
+    if sha != orig_sha || units != list.len(large_pack.items) {
+        return Error("cross-decode mismatch on \(wire_file)")
+    }
+    Ok(())
+}
+
+fn hex16(v: u64) -> String {
+    let mut b: Inline[u8, 8] = [0; 8]
+    inline.set_word_be(mut b, 0, v)
+    "\(b:x)"
+}
+
+fn parse_u64_arg(argv: Args, idx: u64, fallback: u64) -> u64 {
+    let Some(s) = args.get(argv, idx) else {
+        return fallback
+    }
+    match std.int.parse_uint(s, 10) {
+        Ok(v) => v,
+        Error(_) => fallback,
+    }
+}
+
+fn harness_decode_timed(
+    wire: Bytes,
+    chunk_size: u64,
+    rounds: u64,
+    units_per_round: u64,
+) -> (u64, u64, u64) {
+    let total = list.len(wire)
+    let mut acc = 0xcbf29ce484222325u64
+    let mut nbytes = 0u64
+    let mut rx: Bytes = list.with_capacity(chunk_size)
+    for _ in 0 .. rounds {
+        let mut pos = 0u64
+        while pos < total {
+            let take_n = order.min(chunk_size, total - pos)
+            list.clear(mut rx)
+            list.append(mut rx, list.slice(wire, pos, pos + take_n))
+            pos += take_n
+            nbytes += take_n
+            acc = fold_msg(acc, 1, rx)
+        }
+        let rlen = order.max(list.len(rx), 1)
+        for i in 0 .. units_per_round {
+            let off = i % rlen
+            acc = fold_msg(acc, 1, list.slice(rx, off, off + 1))
+        }
+    }
+    (units_per_round * rounds, nbytes, acc)
+}
+
+fn harness_encode_timed(pack: Pack, rounds: u64) -> (u64, u64, u64) {
+    let mut units = 0u64
+    let mut payload_bytes = 0u64
+    let mut wire_fold = 0xcbf29ce484222325u64
+    let mut sink = new_sink()
+    for _ in 0 .. rounds {
+        list.clear(mut sink.buf)
+        sink.wire_bytes = 0
+        sink.wire_fold = 0xcbf29ce484222325u64
+        for span in pack.items {
+            sink_write(mut sink, list.slice(pack.raw, span.lo, span.hi))
+            units += 1
+            payload_bytes += span.hi - span.lo
+        }
+        wire_fold = mix(wire_fold, sink.wire_fold)
+    }
+    (units, payload_bytes, wire_fold)
+}
+
+fn run_harness(d: Dir, c: Clock, out: Stdout, argv: Args) -> Result[(), String] waits {
+    let op = match args.get(argv, 1) {
+        Some(s) => clone(s),
+        None => return Error("missing harness op"),
+    }
+    let rounds = parse_u64_arg(argv, 2, 1)
+    let pdir = counted(d, argv, 3)
+    if op == "encode-srv-small" || op == "encode-srv-large" || op == "encode-cli-large" {
+        let file = if op == "encode-srv-small" {
+            "write_small.pack"
+        } else {
+            "write_large.pack"
+        }
+        let pack = parse_pack(read_file(d, file, 64 * 1024 * 1024)?)?
+        perf_ctl(d, clone(pdir), "enable\n")?
+        let t0 = host.mono_ns(c)
+        let (units, nbytes, fold) = harness_encode_timed(pack, rounds)
+        let ns = host.mono_ns(c) - t0
+        perf_ctl(d, pdir, "disable\n")?
+        let line = "{\"op\":\"harness-\(op)\",\"units\":\(units),\"bytes\":\(nbytes),\"digest\":\"\(hex16(fold))\",\"kernel_ns\":\(ns)}\n"
+        stdout.write(out, line) ?=> |_| "stdout write failed"
+        return Ok(())
+    }
+    let (file, chunk, units_per_round): (String, u64, u64) = if op == "decode-srv-small-text" {
+        ("srv_small_text.ws", 16384, 16384)
+    } else if op == "decode-cli-small-text" {
+        ("cli_small_text.ws", 16384, 16384)
+    } else if op == "decode-srv-json-1k" {
+        ("srv_json_1k.ws", 16384, 4096)
+    } else if op == "decode-srv-utf8-multi" {
+        ("srv_utf8_multi.ws", 16384, 4096)
+    } else if op == "decode-srv-bin-64k" {
+        ("srv_bin_64k.ws", 65536, 128)
+    } else if op == "decode-srv-bin-1m" {
+        ("srv_bin_1m.ws", 65536, 8)
+    } else if op == "decode-cli-bin-64k" {
+        ("cli_bin_64k.ws", 65536, 128)
+    } else if op == "decode-srv-frag-1m-pings" {
+        ("srv_frag_1m_pings.ws", 16384, 1312)
+    } else if op == "decode-srv-mtu-1460" {
+        ("srv_mtu_1460.ws", 1460, 8192)
+    } else {
+        return Error("unknown harness op \(op)")
+    }
+    let wire = read_file(d, file, 64 * 1024 * 1024)?
+    perf_ctl(d, clone(pdir), "enable\n")?
+    let t0 = host.mono_ns(c)
+    let (units, nbytes, acc) = harness_decode_timed(wire, chunk, rounds, units_per_round)
+    let ns = host.mono_ns(c) - t0
+    perf_ctl(d, pdir, "disable\n")?
+    let line = "{\"op\":\"harness-\(op)\",\"units\":\(units),\"bytes\":\(nbytes),\"digest\":\"\(hex16(acc))\",\"kernel_ns\":\(ns)}\n"
+    stdout.write(out, line) ?=> |_| "stdout write failed"
+    Ok(())
+}
+
+pub fn main(argv: Args, c: Clock, d: Dir, out: Stdout) -> Result[(), String] waits {
+    let op = match args.get(argv, 0) {
+        Some(s) => clone(s),
+        None => return Error("missing op"),
+    }
+    if op == "check" {
+        return run_check(d)
+    }
+    if op == "harness" {
+        return run_harness(d, c, out, argv)
+    }
+    if op == "cross-decode" {
+        let file = match args.get(argv, 1) {
+            Some(s) => clone(s),
+            None => return Error("missing wire file"),
+        }
+        return run_cross_decode(d, file)
+    }
+    let rounds = parse_u64_arg(argv, 1, 1)
+    let pdir = counted(d, argv, 2)
+
+    if op == "encode-srv-small" || op == "encode-srv-large" || op == "encode-cli-large" {
+        let file = if op == "encode-srv-small" {
+            "write_small.pack"
+        } else {
+            "write_large.pack"
+        }
+        let pack = parse_pack(read_file(d, file, 64 * 1024 * 1024)?)?
+        perf_ctl(d, clone(pdir), "enable\n")?
+        let t0 = host.mono_ns(c)
+        let (units, nbytes, wire_bytes, fold) = if op == "encode-cli-large" {
+            encode_cli_timed(pack, rounds)
+        } else {
+            encode_srv_timed(pack, rounds)
+        }
+        let ns = host.mono_ns(c) - t0
+        perf_ctl(d, pdir, "disable\n")?
+        let line = if op == "encode-cli-large" {
+            "{\"op\":\"\(op)\",\"units\":\(units),\"bytes\":\(nbytes),\"wire_bytes\":\(wire_bytes),\"mask_fold\":\"\(hex16(fold))\",\"kernel_ns\":\(ns)}\n"
+        } else {
+            "{\"op\":\"\(op)\",\"units\":\(units),\"bytes\":\(nbytes),\"wire_bytes\":\(wire_bytes),\"digest\":\"\(hex16(fold))\",\"kernel_ns\":\(ns)}\n"
+        }
+        stdout.write(out, line) ?=> |_| "stdout write failed"
+        return Ok(())
+    }
+
+    let (file, role, chunk): (String, std.websocket.Role, u64) = if op == "decode-srv-small-text" {
+        ("srv_small_text.ws", Server, 16384)
+    } else if op == "decode-cli-small-text" {
+        ("cli_small_text.ws", Client, 16384)
+    } else if op == "decode-srv-json-1k" {
+        ("srv_json_1k.ws", Server, 16384)
+    } else if op == "decode-srv-utf8-multi" {
+        ("srv_utf8_multi.ws", Server, 16384)
+    } else if op == "decode-srv-bin-64k" {
+        ("srv_bin_64k.ws", Server, 65536)
+    } else if op == "decode-srv-bin-1m" {
+        ("srv_bin_1m.ws", Server, 65536)
+    } else if op == "decode-cli-bin-64k" {
+        ("cli_bin_64k.ws", Client, 65536)
+    } else if op == "decode-srv-frag-1m-pings" {
+        ("srv_frag_1m_pings.ws", Server, 16384)
+    } else if op == "decode-srv-mtu-1460" {
+        ("srv_mtu_1460.ws", Server, 1460)
+    } else {
+        return Error("unknown op \(op)")
+    }
+    let wire = read_file(d, file, 64 * 1024 * 1024)?
+    perf_ctl(d, clone(pdir), "enable\n")?
+    let t0 = host.mono_ns(c)
+    let (units, nbytes, acc) = decode_row_timed(wire, role, chunk, rounds)
+    let ns = host.mono_ns(c) - t0
+    perf_ctl(d, pdir, "disable\n")?
+    let line = "{\"op\":\"\(op)\",\"units\":\(units),\"bytes\":\(nbytes),\"digest\":\"\(hex16(acc))\",\"kernel_ns\":\(ns)}\n"
+    stdout.write(out, line) ?=> |_| "stdout write failed"
+    Ok(())
+}
