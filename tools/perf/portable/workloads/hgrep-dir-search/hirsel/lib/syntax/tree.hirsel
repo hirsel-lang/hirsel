@@ -1,0 +1,859 @@
+pub type Point: key {
+    row: u32,
+    column: u32,
+}
+
+type Length: key {
+    bytes: u32,
+    row: u32,
+    column: u32,
+}
+
+type Branch {
+    refs: u32,
+    kids: u32,
+    count: u32,
+    padding: Length,
+    size: Length,
+    lookahead: u32,
+    cost: u32,
+    visible_children: u32,
+    named_children: u32,
+    descendants: u32,
+    precedence: i32,
+    symbol: u16,
+    state: u16,
+    flags: u16,
+    depth: u16,
+    production: u16,
+    leaf_symbol: u16,
+    leaf_state: u16,
+}
+
+type Pool {
+    nodes: List[Branch],
+    vacant: u32,
+    kids: List[u64],
+    blocks: Inline[u32, 32],
+    work: List[u64],
+    edits: List[Reshape],
+}
+
+type Reshape {
+    slot: u64,
+    start: Length,
+    old_end: Length,
+    new_end: Length,
+}
+
+const VISIBLE: u16 = 2
+
+const NAMED: u16 = 4
+
+const EXTRA: u16 = 8
+
+const CHANGED: u16 = 16
+
+const MISSING: u16 = 32
+
+const KEYWORD: u16 = 64
+
+const FRAGILE_LEFT: u16 = 256
+
+const FRAGILE_RIGHT: u16 = 512
+
+const FRAGILE: u16 = 768
+
+const COST_RECOVERY: u32 = 500
+
+const COST_MISSING: u32 = 110
+
+const COST_TREE: u32 = 100
+
+const COST_LINE: u32 = 30
+
+const COST_CHAR: u32 = 1
+
+const ROOT_SLOT: u64 = 0
+
+fn zero() -> Length {
+    Length(bytes: 0, row: 0, column: 0)
+}
+
+fn add(a: Length, b: Length) -> Length {
+    if b.row > 0 {
+        Length(bytes: a.bytes + b.bytes, row: a.row + b.row, column: b.column)
+    } else {
+        Length(bytes: a.bytes + b.bytes, row: a.row, column: a.column + b.column)
+    }
+}
+
+fn sub(a: Length, b: Length) -> Length {
+    let span = int.saturating_sub(a.bytes, b.bytes)
+    if a.row > b.row {
+        Length(bytes: span, row: a.row - b.row, column: a.column)
+    } else {
+        Length(bytes: span, row: 0, column: int.saturating_sub(a.column, b.column))
+    }
+}
+
+fn past(a: Length, b: Length) -> Length {
+    if a.bytes > b.bytes {
+        sub(a, b)
+    } else {
+        zero()
+    }
+}
+
+fn shorter(a: Length, b: Length) -> Length {
+    if a.bytes < b.bytes {
+        a
+    } else {
+        b
+    }
+}
+
+fn blank() -> Branch {
+    Branch(
+        refs: 1,
+        kids: 0,
+        count: 0,
+        padding: zero(),
+        size: zero(),
+        lookahead: 0,
+        cost: 0,
+        visible_children: 0,
+        named_children: 0,
+        descendants: 0,
+        precedence: 0,
+        symbol: 0,
+        state: 0,
+        flags: 0,
+        depth: 0,
+        production: 0,
+        leaf_symbol: 0,
+        leaf_state: 0,
+    )
+}
+
+fn new_pool() -> Pool {
+    let mut nodes: List[Branch] = list.with_capacity(256)
+    list.push(mut nodes, blank())
+    let mut kids: List[u64] = list.with_capacity(1024)
+    list.push(mut kids, 0)
+    Pool(
+        nodes: take nodes,
+        vacant: 0,
+        kids: take kids,
+        blocks: [0; 32],
+        work: list.new(),
+        edits: list.new(),
+    )
+}
+
+fn is_leaf_word(t: u64) -> bool {
+    t & 1 != 0
+}
+
+fn node_word(at: u64) -> u64 {
+    at << 1
+}
+
+fn allocate(mut p: Pool, node: Branch) -> u64 {
+    let at = wide(p.vacant)
+    if at != 0 {
+        p.vacant = p.nodes[at].kids
+        p.nodes[at] = node
+        return node_word(at)
+    }
+    let fresh = list.len(p.nodes)
+    list.push(mut p.nodes, node)
+    node_word(fresh)
+}
+
+fn block_class(count: u64) -> u64 {
+    if count < 2 {
+        0
+    } else {
+        int.widen(64 - int.leading_zeros(count - 1))
+    }
+}
+
+fn block(mut p: Pool, count: u64) -> u64 {
+    if count == 0 {
+        return 0
+    }
+    let class = block_class(count)
+    let at = wide(p.blocks[class])
+    if at != 0 {
+        p.blocks[class] = int.narrow(p.kids[at])
+        return at
+    }
+    let fresh = list.len(p.kids)
+    list.fill(mut p.kids, 1u64 << class, 0)
+    fresh
+}
+
+fn release_block(mut p: Pool, at: u64, count: u64) {
+    if count > 0 {
+        let class = block_class(count)
+        p.kids[at] = wide(p.blocks[class])
+        p.blocks[class] = int.narrow(at)
+    }
+}
+
+fn release_shell(mut p: Pool, at: u64) {
+    let kids = wide(p.nodes[at].kids)
+    let count = wide(p.nodes[at].count)
+    release_block(mut p, kids, count)
+    p.nodes[at].kids = p.vacant
+    p.vacant = int.narrow(at)
+}
+
+fn retain(mut p: Pool, t: u64) {
+    if !is_leaf_word(t) {
+        p.nodes[t >> 1].refs += 1
+    }
+}
+
+fn release(mut p: Pool, t: u64) {
+    if is_leaf_word(t) {
+        return
+    }
+    let at = t >> 1
+    p.nodes[at].refs -= 1
+    if p.nodes[at].refs > 0 {
+        return
+    }
+    list.clear(mut p.work)
+    list.push(mut p.work, at)
+    while let Some(dead) = list.pop(mut p.work) {
+        let start = wide(p.nodes[dead].kids)
+        for i in start .. start + wide(p.nodes[dead].count) {
+            let child = p.kids[i]
+            if !is_leaf_word(child) {
+                let below = child >> 1
+                p.nodes[below].refs -= 1
+                if p.nodes[below].refs == 0 {
+                    list.push(mut p.work, below)
+                }
+            }
+        }
+        release_shell(mut p, dead)
+    }
+}
+
+fn symbol(p: Pool, t: u64) -> u16 {
+    if is_leaf_word(t) {
+        int.truncate((t >> 8) & 255)
+    } else {
+        p.nodes[t >> 1].symbol
+    }
+}
+
+fn flags(p: Pool, t: u64) -> u16 {
+    if is_leaf_word(t) {
+        int.truncate(t & 126)
+    } else {
+        p.nodes[t >> 1].flags
+    }
+}
+
+fn has(p: Pool, t: u64, flag: u16) -> bool {
+    flags(p, t) & flag != 0
+}
+
+fn parse_state(p: Pool, t: u64) -> u16 {
+    if is_leaf_word(t) {
+        int.truncate(t >> 16)
+    } else {
+        p.nodes[t >> 1].state
+    }
+}
+
+fn lookahead_bytes(p: Pool, t: u64) -> u32 {
+    if is_leaf_word(t) {
+        int.truncate((t >> 44) & 15)
+    } else {
+        p.nodes[t >> 1].lookahead
+    }
+}
+
+fn padding(p: Pool, t: u64) -> Length {
+    if is_leaf_word(t) {
+        Length(
+            bytes: int.truncate((t >> 48) & 255),
+            row: int.truncate((t >> 40) & 15),
+            column: int.truncate((t >> 32) & 255),
+        )
+    } else {
+        p.nodes[t >> 1].padding
+    }
+}
+
+fn size(p: Pool, t: u64) -> Length {
+    if is_leaf_word(t) {
+        let span: u32 = int.truncate(t >> 56)
+        Length(bytes: span, row: 0, column: span)
+    } else {
+        p.nodes[t >> 1].size
+    }
+}
+
+fn total(p: Pool, t: u64) -> Length {
+    add(padding(p, t), size(p, t))
+}
+
+fn child_count(p: Pool, t: u64) -> u32 {
+    if is_leaf_word(t) {
+        0
+    } else {
+        p.nodes[t >> 1].count
+    }
+}
+
+fn child_slot(p: Pool, t: u64, i: u32) -> u64 {
+    wide(p.nodes[t >> 1].kids) + wide(i)
+}
+
+fn child(p: Pool, t: u64, i: u32) -> u64 {
+    p.kids[child_slot(p, t, i)]
+}
+
+fn repeat_depth(p: Pool, t: u64) -> u16 {
+    if is_leaf_word(t) {
+        0
+    } else {
+        p.nodes[t >> 1].depth
+    }
+}
+
+fn descendants(p: Pool, t: u64) -> u32 {
+    if child_count(p, t) == 0 {
+        0
+    } else {
+        p.nodes[t >> 1].descendants
+    }
+}
+
+fn error_cost(p: Pool, t: u64) -> u32 {
+    if has(p, t, MISSING) {
+        COST_MISSING + COST_RECOVERY
+    } else if is_leaf_word(t) {
+        0
+    } else {
+        p.nodes[t >> 1].cost
+    }
+}
+
+fn precedence(p: Pool, t: u64) -> i32 {
+    if child_count(p, t) == 0 {
+        0
+    } else {
+        p.nodes[t >> 1].precedence
+    }
+}
+
+fn production(p: Pool, t: u64) -> u16 {
+    if child_count(p, t) == 0 {
+        0
+    } else {
+        p.nodes[t >> 1].production
+    }
+}
+
+fn leaf_symbol(p: Pool, t: u64) -> u16 {
+    if child_count(p, t) == 0 {
+        symbol(p, t)
+    } else {
+        p.nodes[t >> 1].leaf_symbol
+    }
+}
+
+fn leaf_state(p: Pool, t: u64) -> u16 {
+    if child_count(p, t) == 0 {
+        parse_state(p, t)
+    } else {
+        p.nodes[t >> 1].leaf_state
+    }
+}
+
+fn fragile(p: Pool, t: u64, side: u16) -> bool {
+    !is_leaf_word(t) && p.nodes[t >> 1].flags & side != 0
+}
+
+fn is_error(p: Pool, t: u64) -> bool {
+    symbol(p, t) == ERROR
+}
+
+fn fits_word(padding: Length, size: Length, lookahead: u32) -> bool {
+    padding.bytes < 255
+        && padding.row < 16
+        && padding.column < 255
+        && size.bytes < 255
+        && size.row == 0
+        && size.column < 255
+        && lookahead < 16
+}
+
+fn leaf_word(low: u64, padding: Length, size: Length, lookahead: u32) -> u64 {
+    low
+        | wide(padding.column) << 32
+        | wide(padding.row) << 40
+        | wide(lookahead) << 44
+        | wide(padding.bytes) << 48
+        | wide(size.bytes) << 56
+}
+
+fn new_leaf(
+    mut p: Pool,
+    g: Grammar,
+    symbol: u16,
+    padding: Length,
+    size: Length,
+    lookahead: u32,
+    state: u16,
+    extra_flags: u16,
+) -> u64 {
+    let mut bits = traits(g, symbol) | extra_flags
+    if symbol == 0 {
+        bits |= EXTRA
+    }
+    if symbol <= 255 && fits_word(padding, size, lookahead) {
+        let low = 1 | index(bits) | index(symbol) << 8 | index(state) << 16
+        return leaf_word(low, padding, size, lookahead)
+    }
+    let base = blank()
+    let node = take base with {
+        padding: padding,
+        size: size,
+        lookahead: lookahead,
+        symbol: symbol,
+        state: state,
+        flags: bits,
+    }
+    allocate(mut p, node)
+}
+
+fn new_node(mut p: Pool, g: Grammar, symbol: u16, children: List[u64], production: u16) -> u64 {
+    let count = list.len(children)
+    let kids = block(mut p, count)
+    list.copy_from_slice(mut p.kids, kids, children)
+    let broken = symbol >= ERROR_REPEAT
+    let base = blank()
+    let node = take base with {
+        kids: int.narrow(kids),
+        count: int.narrow(count),
+        symbol: symbol,
+        flags: traits(g, symbol)
+            | if broken {
+                FRAGILE
+            } else {
+                0
+            },
+        production: production,
+    }
+    let t = allocate(mut p, node)
+    summarize(mut p, g, t)
+    t
+}
+
+fn summarize(mut p: Pool, g: Grammar, t: u64) {
+    let at = t >> 1
+    let node_symbol = p.nodes[at].symbol
+    let production = p.nodes[at].production
+    let children = p.nodes[at].kids
+    let count = p.nodes[at].count
+    let mut node_flags = p.nodes[at].flags
+    let broken = node_symbol >= ERROR_REPEAT
+    let mut node_padding = zero()
+    let mut node_size = zero()
+    let mut node_cost = 0u32
+    let mut node_visible_children = 0u32
+    let mut node_named_children = 0u32
+    let mut node_descendants = 0u32
+    let mut node_precedence = 0i32
+    let mut node_depth = 0u16
+    let mut node_state = p.nodes[at].state
+    let mut node_leaf_symbol = 0u16
+    let mut node_leaf_state = 0u16
+    let mut structural = 0u32
+    let mut reach = 0u32
+    let start = wide(children)
+    let count = wide(count)
+    for i in 0u64 .. count {
+        let child = p.kids[start + i]
+        let mut bits: u16 = int.truncate(child & 126)
+        let mut kind: u16 = int.truncate(child >> 8 & 255)
+        let mut grandchildren = 0u32
+        let mut gap = Length(
+            bytes: int.truncate(child >> 48 & 255),
+            row: int.truncate(child >> 40 & 15),
+            column: int.truncate(child >> 32 & 255),
+        )
+        let span: u32 = int.truncate(child >> 56)
+        let mut extent = Length(bytes: span, row: 0, column: span)
+        let mut child_lookahead: u32 = int.truncate(child >> 44 & 15)
+        let mut child_cost = if bits & MISSING != 0 {
+            COST_MISSING + COST_RECOVERY
+        } else {
+            0u32
+        }
+        let mut child_precedence = 0i32
+        let mut child_descendants = 0u32
+        let mut child_visible_children = 0u32
+        let mut child_named_children = 0u32
+        if !is_leaf_word(child) {
+            let child_at = child >> 1
+            bits = p.nodes[child_at].flags
+            kind = p.nodes[child_at].symbol
+            grandchildren = p.nodes[child_at].count
+            gap = p.nodes[child_at].padding
+            extent = p.nodes[child_at].size
+            child_lookahead = p.nodes[child_at].lookahead
+            child_cost = if bits & MISSING != 0 {
+                COST_MISSING + COST_RECOVERY
+            } else {
+                p.nodes[child_at].cost
+            }
+            child_precedence = p.nodes[child_at].precedence
+            child_descendants = p.nodes[child_at].descendants
+            child_visible_children = p.nodes[child_at].visible_children
+            child_named_children = p.nodes[child_at].named_children
+        }
+        if i == 0 {
+            node_padding = gap
+            node_size = extent
+        } else {
+            node_size = add(node_size, add(gap, extent))
+        }
+        let end = node_padding.bytes + node_size.bytes + child_lookahead
+        if end > reach {
+            reach = end
+        }
+        if kind != ERROR_REPEAT {
+            node_cost += child_cost
+        }
+        if broken && bits & EXTRA == 0 && !(kind == ERROR && grandchildren == 0) {
+            if bits & VISIBLE != 0 {
+                node_cost += COST_TREE
+            } else if grandchildren > 0 {
+                node_cost += COST_TREE * child_visible_children
+            }
+        }
+        node_precedence += child_precedence
+        node_descendants += child_descendants
+        let alias = if bits & EXTRA == 0 && kind != 0 {
+            alias_at(g, production, structural)
+        } else {
+            0u16
+        }
+        if alias != 0 {
+            node_descendants += 1
+            node_visible_children += 1
+            if traits(g, alias) & NAMED != 0 {
+                node_named_children += 1
+            }
+        } else if bits & VISIBLE != 0 {
+            node_descendants += 1
+            node_visible_children += 1
+            if bits & NAMED != 0 {
+                node_named_children += 1
+            }
+        } else if grandchildren > 0 {
+            node_visible_children += child_visible_children
+            node_named_children += child_named_children
+        }
+        if kind == ERROR {
+            node_flags |= FRAGILE
+            node_state = NO_STATE
+        }
+        if bits & EXTRA == 0 {
+            structural += 1
+        }
+    }
+    let node_lookahead = int.wrapping_sub(
+        int.wrapping_sub(reach, node_size.bytes),
+        node_padding.bytes,
+    )
+    if broken {
+        node_cost += COST_RECOVERY + COST_CHAR * node_size.bytes + COST_LINE * node_size.row
+    }
+    if count > 0 {
+        let first = p.kids[start]
+        let last = p.kids[start + count - 1]
+        node_leaf_symbol = leaf_symbol(p, first)
+        node_leaf_state = leaf_state(p, first)
+        if fragile(p, first, FRAGILE_LEFT) {
+            node_flags |= FRAGILE_LEFT
+        }
+        if fragile(p, last, FRAGILE_RIGHT) {
+            node_flags |= FRAGILE_RIGHT
+        }
+        if count >= 2 && node_flags & (VISIBLE | NAMED) == 0 && symbol(p, first) == node_symbol {
+            let left = repeat_depth(p, first)
+            let right = repeat_depth(p, last)
+            node_depth = 1
+                + if left > right {
+                    left
+                } else {
+                    right
+                }
+        }
+    }
+    p.nodes[at].padding = node_padding
+    p.nodes[at].size = node_size
+    p.nodes[at].lookahead = node_lookahead
+    p.nodes[at].cost = node_cost
+    p.nodes[at].visible_children = node_visible_children
+    p.nodes[at].named_children = node_named_children
+    p.nodes[at].descendants = node_descendants
+    p.nodes[at].precedence = node_precedence
+    p.nodes[at].state = node_state
+    p.nodes[at].flags = node_flags
+    p.nodes[at].depth = node_depth
+    p.nodes[at].leaf_symbol = node_leaf_symbol
+    p.nodes[at].leaf_state = node_leaf_state
+}
+
+fn make_unique(mut p: Pool, t: u64) -> u64 {
+    if is_leaf_word(t) || p.nodes[t >> 1].refs == 1 {
+        return t
+    }
+    let mut node = p.nodes[t >> 1]
+    let count = wide(node.count)
+    let from = wide(node.kids)
+    let kids = block(mut p, count)
+    for i in 0u64 .. count {
+        let child = p.kids[from + i]
+        retain(mut p, child)
+        p.kids[kids + i] = child
+    }
+    node.refs = 1
+    node.kids = int.narrow(kids)
+    let fresh = allocate(mut p, node)
+    release(mut p, t)
+    fresh
+}
+
+fn set_flag(mut p: Pool, t: u64, flag: u16, on: bool) -> u64 {
+    if is_leaf_word(t) {
+        return if on {
+            t | index(flag)
+        } else {
+            t & (index(flag) ^ int.U64_MAX)
+        }
+    }
+    let at = t >> 1
+    if on {
+        p.nodes[at].flags |= flag
+    } else {
+        p.nodes[at].flags &= flag ^ int.U16_MAX
+    }
+    t
+}
+
+fn rename(mut p: Pool, g: Grammar, t: u64, symbol: u16) -> u64 {
+    let bits = traits(g, symbol)
+    if is_leaf_word(t) {
+        return t & 0xFFFF_FFFF_FFFF_00F9 | index(symbol) << 8 | index(bits)
+    }
+    let at = t >> 1
+    p.nodes[at].symbol = symbol
+    p.nodes[at].flags = p.nodes[at].flags & (int.U16_MAX ^ (VISIBLE | NAMED)) | bits
+    t
+}
+
+fn compare(mut p: Pool, left: u64, right: u64) -> Order {
+    list.clear(mut p.work)
+    list.push(mut p.work, left)
+    list.push(mut p.work, right)
+    while let Some(b) = list.pop(mut p.work) {
+        let a = option.unwrap(list.pop(mut p.work))
+        let a_symbol = symbol(p, a)
+        let b_symbol = symbol(p, b)
+        if a_symbol != b_symbol {
+            return if a_symbol < b_symbol {
+                Less
+            } else {
+                Greater
+            }
+        }
+        let a_count = child_count(p, a)
+        let b_count = child_count(p, b)
+        if a_count != b_count {
+            return if a_count < b_count {
+                Less
+            } else {
+                Greater
+            }
+        }
+        let mut i = a_count
+        while i > 0 {
+            i -= 1
+            let a_child = child(p, a, i)
+            let b_child = child(p, b, i)
+            list.push(mut p.work, a_child)
+            list.push(mut p.work, b_child)
+        }
+    }
+    Equal
+}
+
+fn splits(p: Pool, t: u64, kind: u16) -> bool {
+    !is_leaf_word(t)
+        && p.nodes[t >> 1].count >= 2
+        && p.nodes[t >> 1].refs == 1
+        && p.nodes[t >> 1].symbol == kind
+}
+
+fn compress(mut p: Pool, g: Grammar, t: u64, count: u32) {
+    let base = list.len(p.work)
+    let kind = symbol(p, t)
+    let mut top = t
+    for _ in 0u32 .. count {
+        if !splits(p, top, kind) {
+            break
+        }
+        let middle = child(p, top, 0)
+        if !splits(p, middle, kind) {
+            break
+        }
+        let low = child(p, middle, 0)
+        if !splits(p, low, kind) {
+            break
+        }
+        let top_first = child_slot(p, top, 0)
+        let middle_first = child_slot(p, middle, 0)
+        let low_last = child_slot(p, low, p.nodes[low >> 1].count - 1)
+        p.kids[top_first] = low
+        p.kids[middle_first] = p.kids[low_last]
+        p.kids[low_last] = middle
+        list.push(mut p.work, top)
+        top = low
+    }
+    while list.len(p.work) > base {
+        let upper = option.unwrap(list.pop(mut p.work))
+        let low = child(p, upper, 0)
+        let middle = child(p, low, p.nodes[low >> 1].count - 1)
+        summarize(mut p, g, middle)
+        summarize(mut p, g, low)
+        summarize(mut p, g, upper)
+    }
+}
+
+fn balance(mut p: Pool, g: Grammar, root: u64) {
+    list.clear(mut p.work)
+    if child_count(p, root) > 0 && p.nodes[root >> 1].refs == 1 {
+        list.push(mut p.work, root)
+    }
+    while !list.is_empty(p.work) {
+        let t = p.work[list.len(p.work) - 1]
+        if p.nodes[t >> 1].depth > 0 {
+            let first: u32 = int.widen(repeat_depth(p, child(p, t, 0)))
+            let last: u32 = int.widen(repeat_depth(p, child(p, t, child_count(p, t) - 1)))
+            if first > last {
+                let mut step = (first - last) / 2
+                while step > 0 {
+                    compress(mut p, g, t, step)
+                    step /= 2
+                }
+            }
+        }
+        let _ = list.pop(mut p.work)
+        let start = wide(p.nodes[t >> 1].kids)
+        for i in start .. start + wide(p.nodes[t >> 1].count) {
+            let below = p.kids[i]
+            if child_count(p, below) > 0 && p.nodes[below >> 1].refs == 1 {
+                list.push(mut p.work, below)
+            }
+        }
+    }
+}
+
+fn reshape(mut p: Pool, root: u64, start: Length, old_end: Length, new_end: Length) -> u64 {
+    p.kids[ROOT_SLOT] = root
+    list.clear(mut p.edits)
+    list.push(
+        mut p.edits,
+        Reshape(slot: ROOT_SLOT, start: start, old_end: old_end, new_end: new_end),
+    )
+    while let Some(edit) = list.pop(mut p.edits) {
+        let t = p.kids[edit.slot]
+        let insertion = edit.old_end.bytes == edit.start.bytes
+        let noop = insertion && edit.new_end.bytes == edit.start.bytes
+        let mut extent = size(p, t)
+        let mut gap = padding(p, t)
+        let whole = add(gap, extent)
+        let lookahead = lookahead_bytes(p, t)
+        let end = whole.bytes + lookahead
+        if edit.start.bytes > end || noop && edit.start.bytes == end {
+            continue
+        }
+        if edit.old_end.bytes <= gap.bytes {
+            gap = add(edit.new_end, sub(gap, edit.old_end))
+        } else if edit.start.bytes < gap.bytes {
+            extent = past(extent, sub(edit.old_end, gap))
+            gap = edit.new_end
+        } else if edit.start.bytes < whole.bytes || edit.start.bytes == whole.bytes && insertion {
+            extent = add(sub(edit.new_end, gap), past(whole, edit.old_end))
+        }
+        let mut result = make_unique(mut p, t)
+        if !is_leaf_word(result) {
+            p.nodes[result >> 1].padding = gap
+            p.nodes[result >> 1].size = extent
+        } else if fits_word(gap, extent, lookahead) {
+            result = leaf_word(result & 0xFFFF_FFFF, gap, extent, lookahead)
+        } else {
+            let base = blank()
+            let node = take base with {
+                padding: gap,
+                size: extent,
+                lookahead: lookahead,
+                symbol: symbol(p, result),
+                state: parse_state(p, result),
+                flags: flags(p, result) & (CHANGED ^ int.U16_MAX),
+            }
+            result = allocate(mut p, node)
+        }
+        result = set_flag(mut p, result, CHANGED, true)
+        p.kids[edit.slot] = result
+        spread(mut p, result, edit, insertion)
+    }
+    p.kids[ROOT_SLOT]
+}
+
+fn spread(mut p: Pool, t: u64, edit: Reshape, insertion: bool) {
+    let mut new_end = edit.new_end
+    let mut right = zero()
+    for i in 0u32 .. child_count(p, t) {
+        let slot = child_slot(p, t, i)
+        let below = p.kids[slot]
+        let extent = total(p, below)
+        let left = right
+        right = add(left, extent)
+        if right.bytes + lookahead_bytes(p, below) < edit.start.bytes {
+            continue
+        }
+        if left.bytes > edit.old_end.bytes
+            || left.bytes == edit.old_end.bytes && extent.bytes > 0 && i > 0 {
+            break
+        }
+        let start = past(edit.start, left)
+        let touches = right.bytes > edit.start.bytes || right.bytes == edit.start.bytes && insertion
+        let inner = if touches {
+            Reshape(
+                slot: slot,
+                start: start,
+                old_end: past(edit.old_end, left),
+                new_end: past(new_end, left),
+            )
+        } else {
+            Reshape(slot: slot, start: start, old_end: start, new_end: start)
+        }
+        if touches {
+            new_end = edit.start
+        }
+        list.push(mut p.edits, inner)
+    }
+}

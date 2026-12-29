@@ -1,0 +1,1124 @@
+type Reused {
+    tree: u64,
+    child: u32,
+    count: u32,
+    at: u32,
+}
+
+type Reduction {
+    symbol: u16,
+    count: u32,
+    precedence: i32,
+    production: u16,
+}
+
+type Standing {
+    cost: u32,
+    progress: u32,
+    precedence: i32,
+    broken: bool,
+}
+
+type Preference: key = TakeLeft | PreferLeft | Same | PreferRight | TakeRight
+
+type State {
+    pool: Pool,
+    stack: Stack,
+    lexer: Lexer,
+    popped: Popped,
+    skipped: Popped,
+    children: List[u64],
+    reductions: List[Reduction],
+    reusable: List[Reused],
+    differences: List[Range],
+    difference: u64,
+    cached: u64,
+    cached_at: u32,
+    finished: u64,
+    accepted: u32,
+    root: u64,
+    root_ranges: List[Range],
+    epoch: u32,
+}
+
+const MAX_VERSIONS: u64 = 6
+
+const EXTRA_VERSIONS: u64 = 4
+
+const MAX_SUMMARY_DEPTH: u32 = 16
+
+const MAX_COST_DIFFERENCE: u32 = 1800
+
+fn new_state() -> State {
+    State(
+        pool: new_pool(),
+        stack: new_stack(),
+        lexer: new_lexer(),
+        popped: new_popped(),
+        skipped: new_popped(),
+        children: list.new(),
+        reductions: list.new(),
+        reusable: list.new(),
+        differences: list.new(),
+        difference: 0,
+        cached: 0,
+        cached_at: 0,
+        finished: 0,
+        accepted: 0,
+        root: 0,
+        root_ranges: [everything()],
+        epoch: 0,
+    )
+}
+
+fn versions(s: State) -> u64 {
+    list.len(s.stack.heads)
+}
+
+fn push(mut s: State, version: u64, tree: u64, state: u16) {
+    push_tree(mut s.stack, s.pool, version, tree, false, state)
+}
+
+fn drop_version(mut s: State, version: u64) {
+    remove_version(mut s.stack, mut s.pool, version)
+}
+
+fn merge_versions(mut s: State, a: u64, b: u64) -> bool {
+    merge(mut s.stack, mut s.pool, a, b)
+}
+
+fn release_popped(mut s: State, start: u64, end: u64) {
+    for i in start .. end {
+        release(mut s.pool, s.popped.trees[i])
+    }
+}
+
+fn without_extras(p: Pool, trees: List[u64], start: u64, end: u64) -> u64 {
+    let mut last = end
+    while last > start && has(p, trees[last - 1], EXTRA) {
+        last -= 1
+    }
+    last
+}
+
+fn rewind_reusable(mut s: State, root: u64) {
+    list.clear(mut s.reusable)
+    list.push(mut s.reusable, Reused(tree: root, child: 0, count: child_count(s.pool, root), at: 0))
+    if !descend_reusable(mut s) {
+        list.clear(mut s.reusable)
+    }
+}
+
+fn descend_reusable(mut s: State) -> bool {
+    let top = s.reusable[list.len(s.reusable) - 1]
+    if child_count(s.pool, top.tree) == 0 {
+        return false
+    }
+    let first = child(s.pool, top.tree, 0)
+    list.push(
+        mut s.reusable,
+        Reused(tree: first, child: 0, count: child_count(s.pool, first), at: top.at),
+    )
+    true
+}
+
+fn advance_reusable(mut s: State) {
+    let top = s.reusable[list.len(s.reusable) - 1]
+    let at = top.at + total(s.pool, top.tree).bytes
+    while let Some(done) = list.pop(mut s.reusable) {
+        if list.is_empty(s.reusable) {
+            return
+        }
+        let parent = s.reusable[list.len(s.reusable) - 1].tree
+        let next = done.child + 1
+        if next < s.reusable[list.len(s.reusable) - 1].count {
+            let tree = child(s.pool, parent, next)
+            list.push(
+                mut s.reusable,
+                Reused(tree: tree, child: next, count: child_count(s.pool, tree), at: at),
+            )
+            return
+        }
+    }
+}
+
+fn advance_past_leaf(mut s: State) {
+    while descend_reusable(mut s) {}
+    advance_reusable(mut s)
+}
+
+fn can_reuse_leaf(g: Grammar, p: Pool, state: u16, tree: u64, found: Entry) -> bool {
+    let symbol = leaf_symbol(p, tree)
+    let origin = leaf_state(p, tree)
+    let mode = g.lex_states[index(state)]
+    if mode == NO_LEXER {
+        return false
+    }
+    let same_mode = origin != NO_STATE
+        && g.lex_states[index(origin)] == mode
+        && g.reserved_sets[index(origin)] == g.reserved_sets[index(state)]
+    if found.count > 0
+        && same_mode
+        && (symbol != g.word || !has(p, tree, KEYWORD) && parse_state(p, tree) == state) {
+        return true
+    }
+    if size(p, tree).bytes == 0 && symbol != 0 {
+        return false
+    }
+    found.reusable
+}
+
+fn break_top(mut s: State, g: Grammar, version: u64) -> bool {
+    let mut broke = false
+    loop {
+        pop_pending(mut s.stack, mut s.pool, mut s.popped, version)
+        if list.is_empty(s.popped.slices) {
+            return broke
+        }
+        broke = true
+        let mut pending = false
+        for i in 0u64 .. list.len(s.popped.slices) {
+            let slice = s.popped.slices[i]
+            let mut state = state_of(s.stack, slice.version)
+            let parent = s.popped.trees[slice.start]
+            for k in 0u32 .. child_count(s.pool, parent) {
+                let tree = child(s.pool, parent, k)
+                pending = child_count(s.pool, tree) > 0
+                if is_error(s.pool, tree) {
+                    state = 0
+                } else if !has(s.pool, tree, EXTRA) {
+                    state = next_state(g, state, symbol(s.pool, tree))
+                }
+                retain(mut s.pool, tree)
+                push_tree(mut s.stack, s.pool, slice.version, tree, pending, state)
+            }
+            for k in slice.start + 1 .. slice.end {
+                let tree = s.popped.trees[k]
+                push(mut s, slice.version, tree, state)
+            }
+            release(mut s.pool, parent)
+        }
+        if !pending {
+            return true
+        }
+    }
+}
+
+fn break_lookahead(mut s: State, lookahead: u64, state: u16) -> u64 {
+    let mut tree = s.reusable[list.len(s.reusable) - 1].tree
+    let mut descended = false
+    while child_count(s.pool, tree) > 0 && parse_state(s.pool, tree) != state {
+        descended = descend_reusable(mut s)
+        tree = s.reusable[list.len(s.reusable) - 1].tree
+    }
+    if !descended {
+        return lookahead
+    }
+    release(mut s.pool, lookahead)
+    retain(mut s.pool, tree)
+    tree
+}
+
+fn prefer(a: Standing, b: Standing) -> Preference {
+    if a.broken != b.broken {
+        return if b.broken {
+            if a.cost < b.cost {
+                TakeLeft
+            } else {
+                PreferLeft
+            }
+        } else if b.cost < a.cost {
+            TakeRight
+        } else {
+            PreferRight
+        }
+    }
+    if a.cost < b.cost {
+        return if int.wrapping_mul(b.cost - a.cost, 1 + a.progress) > MAX_COST_DIFFERENCE {
+            TakeLeft
+        } else {
+            PreferLeft
+        }
+    }
+    if b.cost < a.cost {
+        return if int.wrapping_mul(a.cost - b.cost, 1 + b.progress) > MAX_COST_DIFFERENCE {
+            TakeRight
+        } else {
+            PreferRight
+        }
+    }
+    if a.precedence > b.precedence {
+        PreferLeft
+    } else if b.precedence > a.precedence {
+        PreferRight
+    } else {
+        Same
+    }
+}
+
+fn standing(mut s: State, version: u64) -> Standing {
+    let paused = s.stack.heads[version].status == Paused
+    let mut cost = stack_cost(s.stack, version)
+    if paused {
+        cost += COST_TREE
+    }
+    Standing(
+        cost: cost,
+        progress: progress_since_error(mut s.stack, version),
+        precedence: stack_precedence(s.stack, version),
+        broken: paused || state_of(s.stack, version) == 0,
+    )
+}
+
+fn better_exists(mut s: State, version: u64, cost: u32) -> bool {
+    if s.finished != 0 && error_cost(s.pool, s.finished) <= cost {
+        return true
+    }
+    let at = position(s.stack, version).bytes
+    let here = Standing(
+        cost: cost,
+        progress: progress_since_error(mut s.stack, version),
+        precedence: stack_precedence(s.stack, version),
+        broken: false,
+    )
+    for i in 0u64 .. versions(s) {
+        if i == version || s.stack.heads[i].status != Active || position(s.stack, i).bytes < at {
+            continue
+        }
+        let other = standing(mut s, i)
+        match prefer(here, other) {
+            TakeRight => return true,
+            PreferRight => if can_merge(s.stack, i, version) {
+                return true
+            },
+            TakeLeft => {},
+            PreferLeft => {},
+            Same => {},
+        }
+    }
+    false
+}
+
+fn lex(mut s: State, g: Grammar, input: Bytes, version: u64, state: u16) -> u64 {
+    let mut mode = g.lex_states[index(state)]
+    if mode == NO_LEXER {
+        return 0
+    }
+    let start = position(s.stack, version)
+    let mut recovering = state == 0
+    let mut reach = 0u32
+    rewind(mut s.lexer, start)
+    loop {
+        begin(mut s.lexer, input)
+        let found = scan(mut s.lexer, g.tokens, input, mode)
+        reach = finish(mut s.lexer, reach)
+        if found {
+            return token_leaf(mut s, g, input, state, start, reach)
+        }
+        if recovering {
+            break
+        }
+        recovering = true
+        mode = g.lex_states[0]
+        rewind(mut s.lexer, start)
+    }
+    let error_start = s.lexer.start
+    let mut error_end = s.lexer.start
+    loop {
+        if s.lexer.at.bytes == error_end.bytes {
+            if at_end(s.lexer) {
+                break
+            }
+            advance_lexer(mut s.lexer, input, false)
+        }
+        error_end = s.lexer.at
+        begin(mut s.lexer, input)
+        let found = scan(mut s.lexer, g.tokens, input, mode)
+        reach = finish(mut s.lexer, reach)
+        if found {
+            break
+        }
+    }
+    new_leaf(
+        mut s.pool,
+        g,
+        ERROR,
+        sub(error_start, start),
+        sub(error_end, error_start),
+        reach - error_end.bytes,
+        state,
+        FRAGILE,
+    )
+}
+
+fn token_leaf(
+    mut s: State,
+    g: Grammar,
+    input: Bytes,
+    state: u16,
+    start: Length,
+    reach: u32,
+) -> u64 {
+    let mut symbol = s.lexer.token
+    let padding = sub(s.lexer.start, start)
+    let size = sub(s.lexer.end, s.lexer.start)
+    let end = s.lexer.end.bytes
+    let mut bits = 0u16
+    if symbol == g.word && symbol != 0 {
+        let word = s.lexer.start
+        rewind(mut s.lexer, word)
+        begin(mut s.lexer, input)
+        if scan(mut s.lexer, g.keywords, input, 0) {
+            bits = KEYWORD
+            let keyword = s.lexer.token
+            if s.lexer.end.bytes == end
+                && (has_actions(g, state, keyword) || is_reserved(g, state, keyword)) {
+                symbol = keyword
+            }
+        }
+    }
+    new_leaf(mut s.pool, g, symbol, padding, size, reach - end, state, bits)
+}
+
+type Next {
+    tree: u64,
+    state: u16,
+    entry: Entry,
+    reused: bool,
+}
+
+fn range_differs(s: State, start: u32, end: u32) -> bool {
+    intersects(s.differences, s.difference, start, end)
+}
+
+fn reuse(mut s: State, g: Grammar, version: u64, initial: u16, at: u32) -> Next {
+    let mut next = Next(tree: 0, state: initial, entry: no_actions(), reused: false)
+    while !list.is_empty(s.reusable) {
+        let top = s.reusable[list.len(s.reusable) - 1]
+        let tree = top.tree
+        let end = if symbol(s.pool, tree) == 0 {
+            int.U32_MAX
+        } else {
+            top.at + total(s.pool, tree).bytes
+        }
+        if top.at > at {
+            break
+        }
+        if top.at < at {
+            if end <= at || !descend_reusable(mut s) {
+                advance_reusable(mut s)
+            }
+            continue
+        }
+        if has(s.pool, tree, CHANGED | MISSING)
+            || is_error(s.pool, tree)
+            || fragile(s.pool, tree, FRAGILE)
+            || range_differs(s, top.at, end) {
+            if !descend_reusable(mut s) {
+                advance_reusable(mut s)
+                let _ = break_top(mut s, g, version)
+                next.state = state_of(s.stack, version)
+            }
+            continue
+        }
+        let found = entry(g, next.state, leaf_symbol(s.pool, tree))
+        if !can_reuse_leaf(g, s.pool, next.state, tree, found) {
+            advance_past_leaf(mut s)
+            break
+        }
+        retain(mut s.pool, tree)
+        next.tree = tree
+        next.entry = found
+        next.reused = true
+        break
+    }
+    next
+}
+
+fn cache(mut s: State, at: u32, tree: u64) {
+    if tree != 0 {
+        retain(mut s.pool, tree)
+    }
+    if s.cached != 0 {
+        release(mut s.pool, s.cached)
+    }
+    s.cached = tree
+    s.cached_at = at
+}
+
+fn select_tree(mut p: Pool, left: u64, right: u64) -> bool {
+    let left_cost = error_cost(p, left)
+    let right_cost = error_cost(p, right)
+    if left_cost != right_cost {
+        return right_cost < left_cost
+    }
+    let left_weight = precedence(p, left)
+    let right_weight = precedence(p, right)
+    if left_weight != right_weight {
+        return right_weight > left_weight
+    }
+    left_cost > 0 || compare(mut p, left, right) == Greater
+}
+
+fn popped_node(mut s: State, g: Grammar, kind: u16, start: u64, end: u64, production: u16) -> u64 {
+    new_node(mut s.pool, g, kind, list.slice(s.popped.trees, start, end), production)
+}
+
+fn select_children(mut s: State, g: Grammar, left: u64, start: u64, end: u64) -> bool {
+    let kind = symbol(s.pool, left)
+    let trial = popped_node(mut s, g, kind, start, end, 0)
+    let better = select_tree(mut s.pool, left, trial)
+    release_shell(mut s.pool, trial >> 1)
+    better
+}
+
+fn reduce(
+    mut s: State,
+    g: Grammar,
+    version: u64,
+    r: Reduction,
+    unstable: bool,
+    ends_extra: bool,
+) -> Option[u64] {
+    let initial = versions(s)
+    pop_trees(mut s.stack, mut s.pool, mut s.popped, version, r.count)
+    let halted = halted_count(s.stack)
+    let count = list.len(s.popped.slices)
+    let mut removed = 0u64
+    let mut i = 0u64
+    while i < count {
+        let slice = s.popped.slices[i]
+        i += 1
+        let target = slice.version - removed
+        if target > MAX_VERSIONS + EXTRA_VERSIONS + halted {
+            drop_version(mut s, target)
+            removed += 1
+            release_popped(mut s, slice.start, slice.end)
+            while i < count && s.popped.slices[i].version == slice.version {
+                let next = s.popped.slices[i]
+                release_popped(mut s, next.start, next.end)
+                i += 1
+            }
+            continue
+        }
+        let mut end = without_extras(s.pool, s.popped.trees, slice.start, slice.end)
+        let mut extras_end = slice.end
+        let mut parent = popped_node(mut s, g, r.symbol, slice.start, end, r.production)
+        while i < count && s.popped.slices[i].version == slice.version {
+            let next = s.popped.slices[i]
+            i += 1
+            let next_end = without_extras(s.pool, s.popped.trees, next.start, next.end)
+            if select_children(mut s, g, parent, next.start, next_end) {
+                release_popped(mut s, end, extras_end)
+                release(mut s.pool, parent)
+                end = next_end
+                extras_end = next.end
+                parent = popped_node(mut s, g, r.symbol, next.start, end, r.production)
+            } else {
+                release_popped(mut s, next.start, next.end)
+            }
+        }
+        let state = state_of(s.stack, target)
+        let next = next_state(g, state, r.symbol)
+        let at = parent >> 1
+        if ends_extra && next == state {
+            s.pool.nodes[at].flags |= EXTRA
+        }
+        if unstable || count > 1 || initial > 1 {
+            s.pool.nodes[at].flags |= FRAGILE
+            s.pool.nodes[at].state = NO_STATE
+        } else {
+            s.pool.nodes[at].state = state
+        }
+        s.pool.nodes[at].precedence += r.precedence
+        push(mut s, target, parent, next)
+        for k in end .. extras_end {
+            let tree = s.popped.trees[k]
+            push(mut s, target, tree, next)
+        }
+        for k in 0u64 .. target {
+            if k != version && merge_versions(mut s, k, target) {
+                removed += 1
+                break
+            }
+        }
+    }
+    if versions(s) > initial {
+        Some(initial)
+    } else {
+        None
+    }
+}
+
+fn accept(mut s: State, g: Grammar, version: u64, lookahead: u64) {
+    push(mut s, version, lookahead, 1)
+    walk(mut s.stack, mut s.pool, mut s.popped, version, Everything, true, 0)
+    for i in 0u64 .. list.len(s.popped.slices) {
+        let slice = s.popped.slices[i]
+        let at = without_extras(s.pool, s.popped.trees, slice.start, slice.end) - 1
+        let tree = s.popped.trees[at]
+        list.clear(mut s.children)
+        list.append(mut s.children, list.slice(s.popped.trees, slice.start, at))
+        for k in 0u32 .. child_count(s.pool, tree) {
+            let below = child(s.pool, tree, k)
+            retain(mut s.pool, below)
+            list.push(mut s.children, below)
+        }
+        list.append(mut s.children, list.slice(s.popped.trees, at + 1, slice.end))
+        let kind = symbol(s.pool, tree)
+        let made_by = production(s.pool, tree)
+        let root = new_node(mut s.pool, g, kind, s.children, made_by)
+        release(mut s.pool, tree)
+        s.accepted += 1
+        if s.finished == 0 {
+            s.finished = root
+        } else if select_tree(mut s.pool, s.finished, root) {
+            release(mut s.pool, s.finished)
+            s.finished = root
+        } else {
+            release(mut s.pool, root)
+        }
+    }
+    drop_version(mut s, s.popped.slices[0].version)
+    halt(mut s.stack, version)
+}
+
+fn collect_reductions(mut s: State, g: Grammar, state: u16, lookahead: u16) -> bool {
+    list.clear(mut s.reductions)
+    let mut shifts = false
+    let first = if lookahead == 0 {
+        1u16
+    } else {
+        lookahead
+    }
+    let end = if lookahead == 0 {
+        g.token_count
+    } else if lookahead == ERROR {
+        0u16
+    } else {
+        lookahead + 1
+    }
+    for kind in first .. end {
+        let found = entry(g, state, kind)
+        for k in found.at .. found.at + found.count {
+            match action(g, k) {
+                Shift(state: _, extra: extra, repetition: repetition) => if !extra && !repetition {
+                    shifts = true
+                },
+                Recover => {
+                    shifts = true
+                },
+                Accept => {},
+                Reduce(
+                    symbol: symbol,
+                    count: count,
+                    precedence: weight,
+                    production: production,
+                ) => {
+                    let r = Reduction(
+                        symbol: symbol,
+                        count: int.narrow(count),
+                        precedence: weight,
+                        production: production,
+                    )
+                    if r.count > 0 && !known_reduction(s.reductions, r) {
+                        list.push(mut s.reductions, r)
+                    }
+                },
+            }
+        }
+    }
+    shifts
+}
+
+fn known_reduction(rs: List[Reduction], r: Reduction) -> bool {
+    for old in rs {
+        if old.symbol == r.symbol && old.count == r.count {
+            return true
+        }
+    }
+    false
+}
+
+fn reduce_everything(mut s: State, g: Grammar, start: u64, lookahead: u16) -> bool {
+    let initial = versions(s)
+    let mut can_shift = false
+    let mut version = start
+    let mut rounds = 0u64
+    'rounds: loop {
+        let count = versions(s)
+        if version >= count {
+            return can_shift
+        }
+        rounds += 1
+        for k in initial .. version {
+            if merge_versions(mut s, k, version) {
+                continue 'rounds
+            }
+        }
+        let shifts = collect_reductions(mut s, g, state_of(s.stack, version), lookahead)
+        let mut made: Option[u64] = None
+        for k in 0u64 .. list.len(s.reductions) {
+            let r = s.reductions[k]
+            made = reduce(mut s, g, version, r, true, false)
+        }
+        if shifts {
+            can_shift = true
+        } else {
+            match made {
+                Some(fresh) if rounds <= MAX_VERSIONS => {
+                    renumber(mut s.stack, mut s.pool, fresh, version)
+                    continue
+                },
+                Some(_) | None => if lookahead != 0 {
+                    drop_version(mut s, version)
+                },
+            }
+        }
+        version = if version == start {
+            count
+        } else {
+            version + 1
+        }
+    }
+}
+
+fn recover_to(mut s: State, g: Grammar, version: u64, depth: u32, goal: u16) -> bool {
+    pop_trees(mut s.stack, mut s.pool, mut s.popped, version, depth)
+    let mut previous: Option[u64] = None
+    for i in 0u64 .. list.len(s.popped.slices) {
+        let slice = s.popped.slices[i]
+        if previous == Some(slice.version) {
+            release_popped(mut s, slice.start, slice.end)
+            continue
+        }
+        if state_of(s.stack, slice.version) != goal {
+            halt(mut s.stack, slice.version)
+            release_popped(mut s, slice.start, slice.end)
+            continue
+        }
+        pop_skipped(mut s.stack, mut s.pool, mut s.skipped, slice.version)
+        list.clear(mut s.children)
+        if !list.is_empty(s.skipped.trees) {
+            let old = s.skipped.trees[0]
+            for k in 0u32 .. child_count(s.pool, old) {
+                let below = child(s.pool, old, k)
+                retain(mut s.pool, below)
+                list.push(mut s.children, below)
+            }
+            release(mut s.pool, old)
+        }
+        list.append(mut s.children, list.slice(s.popped.trees, slice.start, slice.end))
+        let count = list.len(s.children)
+        let end = without_extras(s.pool, s.children, 0, count)
+        if end > 0 {
+            let wrapped = new_node(mut s.pool, g, ERROR, list.slice(s.children, 0, end), 0)
+            s.pool.nodes[wrapped >> 1].flags |= EXTRA
+            push(mut s, slice.version, wrapped, goal)
+        }
+        for k in end .. count {
+            let tree = s.children[k]
+            push(mut s, slice.version, tree, goal)
+        }
+        previous = Some(slice.version)
+    }
+    previous != None
+}
+
+fn occupied(s: State, count: u64, state: u16, at: u32) -> bool {
+    for i in 0u64 .. count {
+        if state_of(s.stack, i) == state && position(s.stack, i).bytes == at {
+            return true
+        }
+    }
+    false
+}
+
+fn recover_from_summary(mut s: State, g: Grammar, version: u64, lookahead: u64) -> bool {
+    let count = versions(s)
+    let here = position(s.stack, version)
+    let summary = wide(s.stack.heads[version].summary)
+    let skipped = progress_since_error(mut s.stack, version) > 0
+    let cost = stack_cost(s.stack, version)
+    if summary == 0 || is_error(s.pool, lookahead) {
+        return false
+    }
+    let kind = symbol(s.pool, lookahead)
+    for i in 0u64 .. list.len(s.stack.summaries[summary]) {
+        let seen = s.stack.summaries[summary][i]
+        if seen.state == 0
+            || seen.at.bytes == here.bytes
+            || occupied(s, count, seen.state, here.bytes) {
+            continue
+        }
+        let skip = sub(here, seen.at)
+        let bill = cost + seen.depth * COST_TREE + skip.bytes * COST_CHAR + skip.row * COST_LINE
+        if better_exists(mut s, version, bill) {
+            return false
+        }
+        let depth = if skipped {
+            seen.depth + 1
+        } else {
+            seen.depth
+        }
+        if has_actions(g, seen.state, kind) && recover_to(mut s, g, version, depth, seen.state) {
+            return true
+        }
+    }
+    false
+}
+
+fn recover(mut s: State, g: Grammar, version: u64, token: u64) {
+    let count = versions(s)
+    let skipped = progress_since_error(mut s.stack, version) > 0
+    let cost = stack_cost(s.stack, version)
+    let recovered = recover_from_summary(mut s, g, version, token)
+    let mut i = count
+    while i < versions(s) {
+        if s.stack.heads[i].status != Active {
+            drop_version(mut s, i)
+        } else {
+            i += 1
+        }
+    }
+    if symbol(s.pool, token) == 0 {
+        let nothing = new_node(mut s.pool, g, ERROR, list.new(), 0)
+        push(mut s, version, nothing, 1)
+        accept(mut s, g, version, token)
+        return
+    }
+    let extent = total(s.pool, token)
+    let bill = cost + COST_TREE + extent.bytes * COST_CHAR + extent.row * COST_LINE
+    if recovered && versions(s) > MAX_VERSIONS || better_exists(mut s, version, bill) {
+        halt(mut s.stack, version)
+        release(mut s.pool, token)
+        return
+    }
+    let mut lookahead = token
+    if shifts_extra(g, symbol(s.pool, token)) {
+        lookahead = make_unique(mut s.pool, token)
+        lookahead = set_flag(mut s.pool, lookahead, EXTRA, true)
+    }
+    list.clear(mut s.children)
+    list.push(mut s.children, lookahead)
+    let mut wrapped = new_node(mut s.pool, g, ERROR_REPEAT, s.children, 0)
+    if skipped {
+        pop_trees(mut s.stack, mut s.pool, mut s.popped, version, 1)
+        let first = s.popped.slices[0]
+        for k in 1u64 .. list.len(s.popped.slices) {
+            let slice = s.popped.slices[k]
+            release_popped(mut s, slice.start, slice.end)
+        }
+        while versions(s) > first.version + 1 {
+            drop_version(mut s, first.version + 1)
+        }
+        renumber(mut s.stack, mut s.pool, first.version, version)
+        list.clear(mut s.children)
+        list.append(mut s.children, list.slice(s.popped.trees, first.start, first.end))
+        list.push(mut s.children, wrapped)
+        wrapped = new_node(mut s.pool, g, ERROR_REPEAT, s.children, 0)
+    }
+    push(mut s, version, wrapped, 0)
+}
+
+fn shifts_extra(g: Grammar, kind: u16) -> bool {
+    let found = entry(g, 1, kind)
+    if found.count == 0 {
+        return false
+    }
+    match action(g, found.at + found.count - 1) {
+        Shift(state: _, extra: extra, repetition: _) => extra,
+        Reduce(symbol: _, count: _, precedence: _, production: _) => false,
+        Accept => false,
+        Recover => false,
+    }
+}
+
+fn insert_missing(mut s: State, g: Grammar, version: u64, at: Length, lookahead: u64) -> bool {
+    let state = state_of(s.stack, version)
+    let follow = leaf_symbol(s.pool, lookahead)
+    for kind in 1u16 .. g.token_count {
+        let after = next_state(g, state, kind)
+        if after == 0 || after == state || !reduces_first(g, after, follow) {
+            continue
+        }
+        rewind(mut s.lexer, at)
+        mark_end(mut s.lexer)
+        let gap = sub(s.lexer.end, at)
+        let reach = total(s.pool, lookahead).bytes + lookahead_bytes(s.pool, lookahead)
+        let trial = copy_version(mut s.stack, version)
+        let leaf = new_leaf(mut s.pool, g, kind, gap, zero(), reach, 0, MISSING)
+        push(mut s, trial, leaf, after)
+        if reduce_everything(mut s, g, trial, follow) {
+            return true
+        }
+    }
+    false
+}
+
+fn handle_error(mut s: State, g: Grammar, version: u64, token: u64) {
+    let previous = versions(s)
+    let _ = reduce_everything(mut s, g, version, 0)
+    let count = versions(s)
+    let at = position(s.stack, version)
+    let mut inserted = false
+    let mut v = version
+    while v < count {
+        if !inserted {
+            inserted = insert_missing(mut s, g, v, at, token)
+        }
+        push(mut s, v, 0, 0)
+        v = if v == version {
+            previous
+        } else {
+            v + 1
+        }
+    }
+    for _ in previous .. count {
+        assert(merge_versions(mut s, version, previous))
+    }
+    record_summary(mut s.stack, mut s.pool, mut s.popped, version, MAX_SUMMARY_DEPTH)
+    let mut lookahead = token
+    if child_count(s.pool, token) > 0 {
+        lookahead = break_lookahead(mut s, token, 0)
+    }
+    recover(mut s, g, version, lookahead)
+}
+
+fn shift(mut s: State, version: u64, state: u16, lookahead: u64, extra: bool) {
+    let leaf = child_count(s.pool, lookahead) == 0
+    let mut tree = lookahead
+    if leaf && extra != has(s.pool, lookahead, EXTRA) {
+        tree = make_unique(mut s.pool, tree)
+        tree = set_flag(mut s.pool, tree, EXTRA, extra)
+    }
+    push_tree(mut s.stack, s.pool, version, tree, !leaf, state)
+}
+
+fn advance(mut s: State, g: Grammar, input: Bytes, version: u64, reusing: bool) {
+    let at = position(s.stack, version).bytes
+    let initial = state_of(s.stack, version)
+    let mut next = Next(tree: 0, state: initial, entry: no_actions(), reused: false)
+    if reusing {
+        next = reuse(mut s, g, version, initial, at)
+    }
+    if next.tree == 0 && s.cached != 0 && s.cached_at == at {
+        let found = entry(g, next.state, symbol(s.pool, s.cached))
+        if can_reuse_leaf(g, s.pool, next.state, s.cached, found) {
+            retain(mut s.pool, s.cached)
+            next.tree = s.cached
+            next.entry = found
+        }
+    }
+    let mut needs_token = next.tree == 0
+    'actions: loop {
+        if needs_token {
+            needs_token = false
+            next.tree = lex(mut s, g, input, version, next.state)
+            if next.tree != 0 {
+                cache(mut s, at, next.tree)
+                next.entry = entry(g, next.state, symbol(s.pool, next.tree))
+            } else {
+                next.entry = entry(g, next.state, 0)
+            }
+        }
+        let mut reduced = false
+        let mut made: Option[u64] = None
+        for k in next.entry.at .. next.entry.at + next.entry.count {
+            match action(g, k) {
+                Shift(state: goal, extra: extra, repetition: repetition) => {
+                    if repetition {
+                        continue
+                    }
+                    let mut target = if extra {
+                        next.state
+                    } else {
+                        goal
+                    }
+                    if child_count(s.pool, next.tree) > 0 {
+                        next.tree = break_lookahead(mut s, next.tree, next.state)
+                        target = next_state(g, next.state, symbol(s.pool, next.tree))
+                    }
+                    shift(mut s, version, target, next.tree, extra)
+                    if next.reused {
+                        advance_reusable(mut s)
+                    }
+                    return
+                },
+                Reduce(
+                    symbol: symbol,
+                    count: count,
+                    precedence: weight,
+                    production: production,
+                ) => {
+                    let r = Reduction(
+                        symbol: symbol,
+                        count: int.narrow(count),
+                        precedence: weight,
+                        production: production,
+                    )
+                    reduced = true
+                    if let Some(
+                        fresh,
+                    ) = reduce(mut s, g, version, r, next.entry.count > 1, next.tree == 0) {
+                        made = Some(fresh)
+                    }
+                },
+                Accept => {
+                    accept(mut s, g, version, next.tree)
+                    return
+                },
+                Recover => {
+                    if child_count(s.pool, next.tree) > 0 {
+                        next.tree = break_lookahead(mut s, next.tree, 0)
+                    }
+                    recover(mut s, g, version, next.tree)
+                    if next.reused {
+                        advance_reusable(mut s)
+                    }
+                    return
+                },
+            }
+        }
+        if let Some(fresh) = made {
+            renumber(mut s.stack, mut s.pool, fresh, version)
+            next.state = state_of(s.stack, version)
+            if next.tree == 0 {
+                needs_token = true
+            } else {
+                next.entry = entry(g, next.state, leaf_symbol(s.pool, next.tree))
+            }
+            continue
+        }
+        if reduced {
+            if next.tree != 0 {
+                release(mut s.pool, next.tree)
+            }
+            halt(mut s.stack, version)
+            return
+        }
+        let kind = symbol(s.pool, next.tree)
+        if has(s.pool, next.tree, KEYWORD) && kind != g.word && !is_reserved(g, next.state, kind) {
+            next.entry = entry(g, next.state, g.word)
+            if next.entry.count > 0 {
+                next.tree = make_unique(mut s.pool, next.tree)
+                next.tree = rename(mut s.pool, g, next.tree, g.word)
+                continue
+            }
+        }
+        if break_top(mut s, g, version) {
+            next.state = state_of(s.stack, version)
+            release(mut s.pool, next.tree)
+            needs_token = true
+            continue
+        }
+        pause(mut s.stack, version, next.tree)
+        return
+    }
+}
+
+fn condense(mut s: State, g: Grammar) -> u32 {
+    let mut cheapest = int.U32_MAX
+    let mut i = 0u64
+    'versions: while i < versions(s) {
+        if s.stack.heads[i].status == Halted {
+            drop_version(mut s, i)
+            continue
+        }
+        let right = standing(mut s, i)
+        if !right.broken && right.cost < cheapest {
+            cheapest = right.cost
+        }
+        let mut k = 0u64
+        while k < i {
+            let left = standing(mut s, k)
+            match prefer(left, right) {
+                TakeLeft => {
+                    drop_version(mut s, i)
+                    continue 'versions
+                },
+                PreferLeft | Same => if merge_versions(mut s, k, i) {
+                    continue 'versions
+                },
+                PreferRight => {
+                    if merge_versions(mut s, k, i) {
+                        continue 'versions
+                    }
+                    list.swap(mut s.stack.heads, i, k)
+                },
+                TakeRight => {
+                    drop_version(mut s, k)
+                    i -= 1
+                    continue
+                },
+            }
+            k += 1
+        }
+        i += 1
+    }
+    while versions(s) > MAX_VERSIONS {
+        drop_version(mut s, MAX_VERSIONS)
+    }
+    let mut running = false
+    let mut count = versions(s)
+    let mut at = 0u64
+    while at < count {
+        if s.stack.heads[at].status == Paused {
+            if !running && wide(s.accepted) < MAX_VERSIONS {
+                cheapest = stack_cost(s.stack, at)
+                let lookahead = resume(mut s.stack, at)
+                handle_error(mut s, g, at, lookahead)
+                running = true
+            } else {
+                drop_version(mut s, at)
+                count -= 1
+                continue
+            }
+        } else {
+            running = true
+        }
+        at += 1
+    }
+    cheapest
+}
+
+fn run(mut s: State, g: Grammar, input: Bytes) -> u64 {
+    seek(mut s.lexer, zero())
+    s.difference = 0
+    let mut at = 0u32
+    let mut last = 0u32
+    loop {
+        let mut version = 0u64
+        let mut count = versions(s)
+        while version < count {
+            while s.stack.heads[version].status == Active {
+                advance(mut s, g, input, version, count == 1)
+                at = position(s.stack, version).bytes
+                if at > last || version > 0 && at == last {
+                    last = at
+                    break
+                }
+            }
+            version += 1
+            count = versions(s)
+        }
+        let cheapest = condense(mut s, g)
+        if s.finished != 0 && error_cost(s.pool, s.finished) < cheapest {
+            break
+        }
+        while s.difference < list.len(s.differences) && s.differences[s.difference].end_byte <= at {
+            s.difference += 1
+        }
+        if count == 0 {
+            break
+        }
+    }
+    clear_stack(mut s.stack, mut s.pool)
+    let root = s.finished
+    balance(mut s.pool, g, root)
+    s.finished = 0
+    s.accepted = 0
+    cache(mut s, 0, 0)
+    list.clear(mut s.reusable)
+    root
+}

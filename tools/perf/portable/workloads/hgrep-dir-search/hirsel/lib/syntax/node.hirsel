@@ -1,0 +1,235 @@
+/// An incremental parser for one grammar. It owns the current tree.
+pub opaque type Parser {
+    grammar: Grammar,
+    state: State,
+}
+
+/// A replacement of the bytes `start_byte .. old_end_byte` by text ending at `new_end_byte`.
+pub type Edit: key {
+    start_byte: u32,
+    old_end_byte: u32,
+    new_end_byte: u32,
+    start: Point,
+    old_end: Point,
+    new_end: Point,
+}
+
+/// A node of a parser's current tree, valid until that parser next parses or edits.
+pub opaque type Node: key {
+    tree: u64,
+    at: Length,
+    alias: u16,
+    epoch: u32,
+}
+
+/// A parser with no tree yet.
+pub fn parser(take g: Grammar) -> Parser {
+    let mut grammar = take g
+    list.push(mut grammar.names, "ERROR")
+    if list.is_empty(grammar.direct) {
+        grammar.direct = expand(grammar)
+    }
+    Parser(grammar: take grammar, state: new_state())
+}
+
+/// Limits the next parses to `ranges`, which must be ordered and disjoint. An empty list
+/// selects the whole input. Returns false and changes nothing when the order is wrong.
+pub fn set_ranges(mut p: Parser, ranges: List[Range]) -> bool {
+    let mut last = 0u32
+    for r in ranges {
+        if r.start_byte < last || r.end_byte < r.start_byte {
+            return false
+        }
+        last = r.end_byte
+    }
+    list.clear(mut p.state.lexer.ranges)
+    if list.is_empty(ranges) {
+        list.push(mut p.state.lexer.ranges, everything())
+    } else {
+        list.append(mut p.state.lexer.ranges, ranges)
+    }
+    true
+}
+
+fn install(mut s: State, root: u64) {
+    s.root = root
+    s.epoch = int.wrapping_add(s.epoch, 1)
+    list.clear(mut s.root_ranges)
+    list.append(mut s.root_ranges, s.lexer.ranges)
+}
+
+/// Parses `input` from scratch and replaces the current tree.
+pub fn parse(mut p: Parser, input: Bytes) {
+    clear(mut p)
+    list.clear(mut p.state.differences)
+    let root = run(mut p.state, p.grammar, input)
+    install(mut p.state, root)
+}
+
+/// Drops the current tree and keeps its storage for the next parse.
+pub fn clear(mut p: Parser) {
+    if p.state.root != 0 {
+        release(mut p.state.pool, p.state.root)
+        p.state.root = 0
+        p.state.epoch = int.wrapping_add(p.state.epoch, 1)
+    }
+}
+
+/// Moves the current tree over a text change. Follow the last edit with `reparse`.
+pub fn edit(mut p: Parser, e: Edit) {
+    if p.state.root == 0 {
+        return
+    }
+    shift_ranges(mut p.state.root_ranges, e)
+    p
+        .state
+        .root = reshape(
+        mut p.state.pool,
+        p.state.root,
+        Length(bytes: e.start_byte, row: e.start.row, column: e.start.column),
+        Length(bytes: e.old_end_byte, row: e.old_end.row, column: e.old_end.column),
+        Length(bytes: e.new_end_byte, row: e.new_end.row, column: e.new_end.column),
+    )
+    p.state.epoch = int.wrapping_add(p.state.epoch, 1)
+}
+
+/// Parses `input`, reusing every node that the edits since the last parse left valid.
+/// `changes` receives the ranges whose syntactic structure differs from the edited tree.
+pub fn reparse(mut p: Parser, input: Bytes, mut changes: List[Range]) {
+    let old = p.state.root
+    if old == 0 {
+        list.clear(mut changes)
+        parse(mut p, input)
+        return
+    }
+    range_differences(p.state.root_ranges, p.state.lexer.ranges, mut p.state.differences)
+    rewind_reusable(mut p.state, old)
+    let root = run(mut p.state, p.grammar, input)
+    tree_differences(p.state.pool, p.grammar, old, root, p.state.differences, mut changes)
+    release(mut p.state.pool, old)
+    install(mut p.state, root)
+}
+
+/// The root of the current tree, or `None` before the first parse.
+pub fn root(p: Parser) -> Option[Node] {
+    if p.state.root == 0 {
+        return None
+    }
+    let tree = p.state.root
+    Some(Node(tree: tree, at: padding(p.state.pool, tree), alias: 0, epoch: p.state.epoch))
+}
+
+fn tree_of(p: Parser, n: Node) -> u64 {
+    if n.epoch != p.state.epoch {
+        fail("this node belongs to a tree that was replaced")
+    }
+    n.tree
+}
+
+/// Appends the visible children of `n` in source order.
+pub fn children(p: Parser, n: Node, mut out: List[Node]) {
+    push_children(p, tree_of(p, n), n.at, mut out)
+}
+
+fn push_children(p: Parser, tree: u64, start: Length, mut out: List[Node]) {
+    let pool = view p.state.pool
+    let made_by = production(pool, tree)
+    let mut at = start
+    let mut structural = 0u32
+    for i in 0u32 .. child_count(pool, tree) {
+        let below = child(pool, tree, i)
+        let mut alias = 0u16
+        if !has(pool, below, EXTRA) {
+            alias = alias_at(p.grammar, made_by, structural)
+            structural += 1
+        }
+        if i > 0 {
+            at = add(at, padding(pool, below))
+        }
+        if alias != 0 || has(pool, below, VISIBLE) {
+            list.push(mut out, Node(tree: below, at: at, alias: alias, epoch: p.state.epoch))
+        } else if child_count(pool, below) > 0 && pool.nodes[below >> 1].visible_children > 0 {
+            push_children(p, below, at, mut out)
+        }
+        at = add(at, size(pool, below))
+    }
+}
+
+/// The grammar's name for `n`, or `ERROR` for skipped input.
+pub fn kind(p: Parser, n: Node) -> View[String] in p {
+    let own = symbol(p.state.pool, tree_of(p, n))
+    let name = if n.alias != 0 {
+        index(n.alias)
+    } else if own == ERROR {
+        list.len(p.grammar.names) - 1
+    } else {
+        index(own)
+    }
+    view p.grammar.names[name]
+}
+
+/// The bytes and points that `n` covers, without the space before it.
+pub fn range(p: Parser, n: Node) -> Range {
+    let end = add(n.at, size(p.state.pool, tree_of(p, n)))
+    Range(
+        start: Point(row: n.at.row, column: n.at.column),
+        end: Point(row: end.row, column: end.column),
+        start_byte: n.at.bytes,
+        end_byte: end.bytes,
+    )
+}
+
+/// Whether a grammar rule names `n`, as opposed to literal text.
+pub fn is_named(p: Parser, n: Node) -> bool {
+    let tree = tree_of(p, n)
+    if n.alias != 0 {
+        traits(p.grammar, n.alias) & NAMED != 0
+    } else {
+        has(p.state.pool, tree, NAMED)
+    }
+}
+
+/// Whether `n` may appear anywhere, like a comment.
+pub fn is_extra(p: Parser, n: Node) -> bool {
+    has(p.state.pool, tree_of(p, n), EXTRA)
+}
+
+/// Whether recovery inserted `n` for a token the input lacks.
+pub fn is_missing(p: Parser, n: Node) -> bool {
+    has(p.state.pool, tree_of(p, n), MISSING)
+}
+
+/// Whether `n` covers input that fits no rule.
+pub fn is_skipped(p: Parser, n: Node) -> bool {
+    is_error(p.state.pool, tree_of(p, n))
+}
+
+/// Whether `n` or anything below it is skipped or missing.
+pub fn has_error(p: Parser, n: Node) -> bool {
+    error_cost(p.state.pool, tree_of(p, n)) > 0
+}
+
+/// Appends every skipped and missing node of the current tree in source order.
+pub fn errors(p: Parser, mut out: List[Node]) {
+    let mut pending: List[Node] = list.new()
+    if let Some(top) = root(p) {
+        list.push(mut pending, top)
+    }
+    while let Some(n) = list.pop(mut pending) {
+        if !has_error(p, n) {
+            continue
+        }
+        if is_skipped(p, n) || is_missing(p, n) {
+            list.push(mut out, n)
+        }
+        let start = list.len(pending)
+        children(p, n, mut pending)
+        let mut lo = start
+        let mut hi = list.len(pending)
+        while lo + 1 < hi {
+            hi -= 1
+            list.swap(mut pending, lo, hi)
+            lo += 1
+        }
+    }
+}

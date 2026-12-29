@@ -1,0 +1,350 @@
+pub type Options: key {
+    fixed: bool,
+    ignore_case: bool,
+    word: bool,
+    whole: bool,
+}
+
+pub fn defaults() -> Options {
+    Options(fixed: false, ignore_case: false, word: false, whole: false)
+}
+
+type Engine = Literal(String, list.ByteHits) | Pattern(regex.Regex, regex.Cache)
+
+pub opaque type Matcher {
+    engine: Engine,
+    blocks: bool,
+    // The bytes a pattern may still read with the cache it has, or 0 once that is settled.
+    grow_after: u64,
+}
+
+pub type Span: key {
+    start: u64,
+    end: u64,
+}
+
+fn special(c: char) -> bool {
+    match c {
+        '\\' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | '$' | '|' => true,
+        _ => false,
+    }
+}
+
+fn quote(mut out: String, pattern: String) {
+    let mut at = 0u64
+    while let Some((c, next)) = string.next_scalar(pattern, at) {
+        if special(c) {
+            string.push_char(mut out, '\\')
+        }
+        string.push_char(mut out, c)
+        at = next
+    }
+}
+
+pub fn is_literal(pattern: String) -> bool {
+    let mut at = 0u64
+    while let Some((c, next)) = string.next_scalar(pattern, at) {
+        if special(c) {
+            return false
+        }
+        at = next
+    }
+    true
+}
+
+fn group_stays_in_line(rest: String) -> bool {
+    for open in ["(?:", "(?i)", "(?i:", "(?P<", "(?<"] {
+        if string.starts_with(rest, open) {
+            return true
+        }
+    }
+    !string.starts_with(rest, "(?")
+}
+
+fn follows(pattern: String, at: u64, c: u8) -> bool {
+    at < string.byte_len(pattern) && string.as_bytes(pattern)[at] == c
+}
+
+// Writes the pattern so that nothing in it can match a line break. Then a search over many
+// lines finds what a search of each line would. Gives up on what it does not know.
+fn stay_in_line(mut out: String, pattern: String) -> bool {
+    let n = string.byte_len(pattern)
+    let mut depth = 0u64
+    let mut last = ' '
+    let mut at = 0u64
+    while let Some((c, end)) = string.next_scalar(pattern, at) {
+        let rest = string.slice(pattern, at, n)
+        let (after, escaped) = match string.next_scalar(pattern, end) {
+            Some(next) => next,
+            None => ('\0', end),
+        }
+        if c < ' ' {
+            return false
+        }
+        if c == '\\' {
+            let mut stop = escaped
+            let class = after == 's' || after == 'W' || after == 'D' || after == 'p' || after == 'P'
+            if class && depth > 0 && (last == '-' || follows(pattern, stop, b'-')) {
+                return false
+            }
+            if after == 's' {
+                string.push(mut out, "[^\\S\\n]")
+            } else if after == 'W' {
+                string.push(mut out, "[^\\w\\n]")
+            } else if after == 'D' {
+                string.push(mut out, "[^\\d\\n]")
+            } else if after == 'p' || after == 'P' {
+                if !follows(pattern, stop, b'{') {
+                    return false
+                }
+                let Some(close) = string.find(pattern, stop, "}") else {
+                    return false
+                }
+                stop = close + 1
+                if follows(pattern, stop, b'-') {
+                    return false
+                }
+                string.push(mut out, "[")
+                string.push(mut out, string.slice(pattern, at, stop))
+                string.push(mut out, "&&[^\\n]]")
+            } else if after == 'S'
+                || after == 'w'
+                || after == 'd'
+                || (
+                    after > ' '
+                        && after <= '~'
+                        && !char.is_ascii_alpha(after)
+                        && (after < '0' || after > '9')
+                )
+                || (depth == 0 && (after == 'b' || after == 'B' || after == 't')) {
+                string.push(mut out, string.slice(pattern, at, stop))
+            } else {
+                return false
+            }
+            last = ' '
+            at = stop
+            continue
+        }
+        at = end
+        if c == '[' {
+            if depth > 0 && (last == '-' || after == ':') {
+                return false
+            }
+            depth += 1
+            string.push(mut out, "[")
+            if after == '^' {
+                string.push(mut out, "^\\n")
+                at += 1
+            }
+            // Dashes that open a class are characters, and so is a bracket in the first place.
+            if follows(pattern, at, b']') {
+                string.push(mut out, "\\]")
+                at += 1
+            } else {
+                while follows(pattern, at, b'-') {
+                    string.push(mut out, "\\-")
+                    at += 1
+                }
+            }
+            last = ' '
+            continue
+        }
+        if depth > 0 {
+            if c == last && (c == '&' || c == '-' || c == '~') {
+                return false
+            }
+            if c == ']' {
+                depth -= 1
+            }
+        } else if c == '(' && !group_stays_in_line(rest) {
+            return false
+        }
+        string.push_char(mut out, c)
+        last = c
+    }
+    depth == 0
+}
+
+pub fn can_search_block(m: Matcher) -> bool {
+    m.blocks
+}
+
+pub fn compile(patterns: List[String], options: Options) -> Result[Matcher, String] {
+    if list.is_empty(patterns) {
+        return Error("missing pattern")
+    }
+    for p in patterns {
+        if string.contains(p, "\n") {
+            return Error("a pattern may not contain a line break")
+        }
+    }
+    if list.len(patterns) == 1
+        && !options.word
+        && !options.whole
+        && !options.ignore_case
+        && (options.fixed || is_literal(patterns[0])) {
+        let lit = string.from(patterns[0])
+        let hits = list.byte_hits(string.as_bytes(lit))
+        return Ok(Matcher(engine: Literal(take lit, hits), blocks: true, grow_after: 0))
+    }
+    let mut source = string.new()
+    if join(mut source, patterns, options, true) {
+        if let Ok(take m) = matcher(source, options.ignore_case, true) {
+            return Ok(take m)
+        }
+    }
+    string.clear(mut source)
+    let _ = join(mut source, patterns, options, false)
+    matcher(source, options.ignore_case, false)
+}
+
+// Joins the patterns into one, for blocks of lines or for single lines. False when a pattern
+// could match across lines.
+fn join(mut source: String, patterns: List[String], options: Options, blocks: bool) -> bool {
+    if options.whole {
+        string.push(
+            mut source,
+            if blocks {
+                "^(?:"
+            } else {
+                "\\A(?:"
+            },
+        )
+    } else if options.word {
+        string.push(mut source, "\\b{start-half}(?:")
+    }
+    for i in 0u64 .. list.len(patterns) {
+        if i > 0 {
+            string.push(mut source, "|")
+        }
+        if list.len(patterns) > 1 {
+            string.push(mut source, "(?:")
+        }
+        if options.fixed {
+            quote(mut source, patterns[i])
+        } else if !blocks {
+            string.push(mut source, patterns[i])
+        } else if !stay_in_line(mut source, patterns[i]) {
+            return false
+        }
+        if list.len(patterns) > 1 {
+            string.push(mut source, ")")
+        }
+    }
+    if options.whole {
+        string.push(
+            mut source,
+            if blocks {
+                ")$"
+            } else {
+                ")\\z"
+            },
+        )
+    } else if options.word {
+        string.push(mut source, ")\\b{end-half}")
+    }
+    true
+}
+
+const SMALL_READ: u64 = 16384
+
+const LARGEST_CACHE: u64 = 33554432
+
+// A counted repeat such as .{300,} passes through as many automaton states as it counts,
+// each as long as its count. With too few of them every line restarts on the slow engine.
+fn grown_cache(re: regex.Regex) -> Option[regex.Cache] {
+    if regex.cache_bytes(re) <= regex.DEFAULT_CACHE_BUDGET / 2 {
+        return None
+    }
+    let size = regex.size(re)
+    let budget = order.min(size * size / 8192, LARGEST_CACHE)
+    if budget <= regex.cache_bytes(re) {
+        return None
+    }
+    Some(regex.cache_with_budget(re, budget))
+}
+
+fn matcher(source: String, ignore_case: bool, blocks: bool) -> Result[Matcher, String] {
+    let flags = regex.Options(syntax: Perl, longest: false, ignore_case, newline: blocks)
+    match regex.new_with(source, flags) {
+        Ok(take re) => {
+            let cache = regex.cache(re)
+            Ok(Matcher(engine: Pattern(take re, take cache), blocks, grow_after: SMALL_READ))
+        },
+        Error(Syntax(e)) => Error("invalid regex at byte \(e.at): \(source)"),
+        Error(TooBig(_)) => Error("regular expression too large"),
+    }
+}
+
+pub fn find(mut m: Matcher, line: Bytes, at: u64) -> Option[Span] {
+    if at > list.len(line) {
+        return None
+    }
+    match m.engine {
+        Literal(lit, hits) => {
+            let mut fresh = hits
+            match list.next_hit(line, string.as_bytes(lit), mut fresh, at) {
+                Some(start) => Some(Span(start: start, end: start + string.byte_len(lit))),
+                None => None,
+            }
+        },
+        Pattern(re, mut cache) => {
+            if m.grow_after != 0 {
+                m.grow_after = int.saturating_sub(m.grow_after, list.len(line) - at)
+                if m.grow_after == 0 {
+                    if let Some(take larger) = grown_cache(re) {
+                        cache = take larger
+                    }
+                }
+            }
+            match regex.find_bytes(re, mut cache, line, at) {
+                Some(hit) => Some(Span(start: hit.start, end: hit.end)),
+                None => None,
+            }
+        },
+    }
+}
+
+pub opaque type Cursor {
+    at: u64,
+    previous_end: Option[u64],
+}
+
+// The end of a match on the first line that has one, which need not be the first match there.
+pub fn find_end(mut m: Matcher, block: Bytes, at: u64) -> Option[u64] {
+    if let Pattern(re, mut cache) = m.engine {
+        if m.grow_after == 0 && at <= list.len(block) {
+            return regex.find_end_bytes(re, mut cache, block, at)
+        }
+    }
+    Some(find(mut m, block, at)?.end)
+}
+
+pub fn cursor() -> Cursor {
+    Cursor(at: 0, previous_end: None)
+}
+
+/// The cursor that has just returned `hit`.
+pub fn after(hit: Span) -> Cursor {
+    let at = if hit.start == hit.end {
+        hit.end + 1
+    } else {
+        hit.end
+    }
+    Cursor(at, previous_end: Some(hit.end))
+}
+
+pub fn next(mut m: Matcher, line: Bytes, mut c: Cursor) -> Option[Span] {
+    while let Some(hit) = find(mut m, line, c.at) {
+        c.at = hit.end
+        if hit.start == hit.end {
+            c.at += 1
+            if c.previous_end == Some(hit.end) {
+                continue
+            }
+        }
+        c.previous_end = Some(hit.end)
+        return Some(hit)
+    }
+    None
+}
