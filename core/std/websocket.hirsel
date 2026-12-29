@@ -521,8 +521,68 @@ fn fresh_utf8() -> Utf8 noalloc {
     Utf8(tail: [0; 3])
 }
 
+fn is_ascii(b: Bytes) -> bool noalloc {
+    let n = list.len(b)
+    if n == 0 {
+        return true
+    }
+    if n >= 32 {
+        let first: Simd[u8, 32] = list.lanes(b, 0)
+        if simd.bitmask(first) != 0 {
+            return false
+        }
+        if n < 128 {
+            let mut acc: Simd[u8, 32] = list.lanes(b, n - 32)
+            if n > 64 {
+                let mid0: Simd[u8, 32] = list.lanes(b, 32)
+                let mid1: Simd[u8, 32] = list.lanes(b, n - 64)
+                acc |= mid0 | mid1
+            }
+            return simd.bitmask(acc) == 0
+        }
+        let blocks = n / 128
+        for k in 0u64 .. blocks {
+            let i = k * 128
+            let a: Simd[u8, 32] = list.lanes(b, i)
+            let c: Simd[u8, 32] = list.lanes(b, i + 32)
+            let d: Simd[u8, 32] = list.lanes(b, i + 64)
+            let e: Simd[u8, 32] = list.lanes(b, i + 96)
+            if simd.bitmask((a | c) | (d | e)) != 0 {
+                return false
+            }
+        }
+        let mut i = blocks * 128
+        let mut acc: Simd[u8, 32] = list.lanes(b, n - 32)
+        while n - i >= 32 {
+            let v: Simd[u8, 32] = list.lanes(b, i)
+            acc |= v
+            i += 32
+        }
+        return simd.bitmask(acc) == 0
+    }
+    if n >= 8 {
+        let mut acc: u64 = list.word_le(b, 0) | list.word_le(b, n - 8)
+        if n > 16 {
+            acc |= list.word_le(b, 8) | list.word_le(b, n - 16)
+        }
+        return (acc & 0x8080_8080_8080_8080u64) == 0
+    }
+    if n >= 4 {
+        let acc: u32 = list.word_le(b, 0) | list.word_le(b, n - 4)
+        return (acc & 0x8080_8080u32) == 0
+    }
+    let mut acc: u8 = b[0] | b[n - 1]
+    if n == 3 {
+        acc |= b[1]
+    }
+    (acc & 0x80u8) == 0
+}
+
 fn validate_fragment(utf: Utf8, b: Bytes) -> Option[Utf8] noalloc {
     let n = list.len(b)
+    if utf.tail[0] == 0 && is_ascii(b) {
+        return Some(utf)
+    }
     let mut used: u64 = 0
     if utf.tail[0] != 0 {
         let prior: u64 = if utf.tail[2] != 0 {
@@ -576,35 +636,33 @@ fn valid_code(code: u16) -> bool noalloc {
     code >= 1000 && code <= 1003 || code >= 1007 && code <= 1014 || code >= 3000 && code < 5000
 }
 
-fn close_error(c: Control) -> u16 noalloc {
-    if c.len == 0 {
+fn close_error_bytes(b: Bytes) -> u16 noalloc {
+    let n = list.len(b)
+    if n == 0 {
         return 0
     }
-    if c.len == 1 {
+    if n == 1 {
         return 1002
     }
-    let hi: u16 = int.widen(c.data[0])
-    let lo: u16 = int.widen(c.data[1])
-    if !valid_code((hi << 8) | lo) {
+    let code: u16 = list.word_be(b, 0)
+    if !valid_code(code) {
         return 1002
     }
-    let mut i: u64 = 2
-    while i < c.len {
-        let Some(head) = string.utf8_head(c.data[i]) else {
-            return 1007
-        }
-        if let Error(_) = string.utf8_tail(
-            head,
-            c.len - i,
-            fn(offset: u64) -> u8 {
-                c.data[i + offset]
-            },
-        ) {
-            return 1007
-        }
-        i += head.width
+    if n == 2 {
+        return 0
     }
-    0
+    let reason = list.slice(b, 2, n)
+    if is_ascii(reason) {
+        return 0
+    }
+    match utf8.validate(reason) {
+        Ok(()) => 0,
+        Error(_) => 1007,
+    }
+}
+
+fn close_error(c: Control) -> u16 noalloc {
+    close_error_bytes(bytebuf.view_inline(c.data, 0, c.len))
 }
 
 /// Releases an incomplete message when its reader stops decoding.
@@ -715,42 +773,203 @@ fn room(mut d: Decoder, arriving: u64, max: u64) {
     }
 }
 
-fn append_masked(mut out: Bytes, input: Bytes, mask: u32) {
+fn append_masked_short_within(mut out: Bytes, input: Bytes, mask: u32) -> bool noalloc {
     let n = list.len(input)
+    let low: u64 = int.widen(mask)
+    let word = low | (low << 32)
     let mut i: u64 = 0
+    let mut ascii: u64 = 0
+    while n - i >= 8 {
+        let w = list.word_le(input, i) ^ word
+        ascii |= w
+        assert(list.put_word_le_within(mut out, w))
+        i += 8
+    }
+    if n - i >= 4 {
+        let w4: u32 = list.word_le(input, i) ^ mask
+        ascii |= int.widen(w4)
+        assert(list.put_word_le_within(mut out, w4))
+        i += 4
+    }
+    let mut rem = mask
+    while i < n {
+        let byte: u8 = input[i] ^ int.truncate(rem)
+        ascii |= int.widen(byte)
+        assert(list.push_within(mut out, byte))
+        rem >>= 8
+        i += 1
+    }
+    (ascii & 0x8080_8080_8080_8080u64) == 0
+}
+
+fn xor_copy_chunk(mut out: Bytes, out_off: u64, input: Bytes, mask: u32) noalloc {
+    let n = list.len(input)
+    let out_len = list.len(out)
+    if out_off > out_len || n > out_len - out_off {
+        return
+    }
     let words: Simd[u32, 8] = simd.splat(mask)
     let key: Simd[u8, 32] = simd.cast(words)
-    while n - i >= 64 {
+    let blocks = n / 128
+    for k in 0u64 .. blocks {
+        let i = k * 128
+        let j = out_off + i
         let a: Simd[u8, 32] = list.lanes(input, i)
         let b: Simd[u8, 32] = list.lanes(input, i + 32)
-        list.put_lanes(mut out, a ^ key, 32)
-        list.put_lanes(mut out, b ^ key, 32)
-        i += 64
+        let c: Simd[u8, 32] = list.lanes(input, i + 64)
+        let d: Simd[u8, 32] = list.lanes(input, i + 96)
+        list.set_lanes(mut out, j, a ^ key)
+        list.set_lanes(mut out, j + 32, b ^ key)
+        list.set_lanes(mut out, j + 64, c ^ key)
+        list.set_lanes(mut out, j + 96, d ^ key)
     }
-    if n - i >= 32 {
-        let block: Simd[u8, 32] = list.lanes(input, i)
-        list.put_lanes(mut out, block ^ key, 32)
+    let mut i = blocks * 128
+    while i + 32 <= n {
+        let v: Simd[u8, 32] = list.lanes(input, i)
+        list.set_lanes(mut out, out_off + i, v ^ key)
         i += 32
     }
-    if n - i >= 16 {
-        let half: Simd[u32, 4] = simd.splat(mask)
-        let key16: Simd[u8, 16] = simd.cast(half)
-        let block: Simd[u8, 16] = list.lanes(input, i)
-        list.put_lanes(mut out, block ^ key16, 16)
+    if i + 16 <= n {
+        let v: Simd[u8, 16] = list.lanes(input, i)
+        list.set_lanes(mut out, out_off + i, v ^ simd.low(key))
         i += 16
     }
     let low: u64 = int.widen(mask)
-    let mut word = low | (low << 32)
-    if n - i >= 8 {
-        list.put_word_le(mut out, list.word_le(input, i) ^ word)
+    let word = low | (low << 32)
+    if i + 8 <= n {
+        list.set_word_le(mut out, out_off + i, list.word_le(input, i) ^ word)
         i += 8
     }
+    if i + 4 <= n {
+        list.set_word_le(mut out, out_off + i, list.word_le(input, i) ^ mask)
+        i += 4
+    }
+    let mut rem = mask
     while i < n {
-        let byte: u8 = int.truncate(word)
-        list.push(mut out, input[i] ^ byte)
-        word >>= 8
+        let byte: u8 = int.truncate(rem)
+        out[out_off + i] = input[i] ^ byte
+        rem >>= 8
         i += 1
     }
+}
+
+fn xor_copy_chunk_ascii(mut out: Bytes, out_off: u64, input: Bytes, mask: u32) -> bool noalloc {
+    let n = list.len(input)
+    let out_len = list.len(out)
+    if out_off > out_len || n > out_len - out_off {
+        return false
+    }
+    let words: Simd[u32, 8] = simd.splat(mask)
+    let key: Simd[u8, 32] = simd.cast(words)
+    let mut acc: Simd[u8, 32] = simd.splat(0u8)
+    let blocks = n / 128
+    for k in 0u64 .. blocks {
+        let i = k * 128
+        let j = out_off + i
+        let a: Simd[u8, 32] = (list.lanes(input, i) : Simd[u8, 32]) ^ key
+        let b: Simd[u8, 32] = (list.lanes(input, i + 32) : Simd[u8, 32]) ^ key
+        let c: Simd[u8, 32] = (list.lanes(input, i + 64) : Simd[u8, 32]) ^ key
+        let d: Simd[u8, 32] = (list.lanes(input, i + 96) : Simd[u8, 32]) ^ key
+        list.set_lanes(mut out, j, a)
+        list.set_lanes(mut out, j + 32, b)
+        list.set_lanes(mut out, j + 64, c)
+        list.set_lanes(mut out, j + 96, d)
+        acc |= (a | b) | (c | d)
+    }
+    let mut i = blocks * 128
+    while i + 32 <= n {
+        let v: Simd[u8, 32] = (list.lanes(input, i) : Simd[u8, 32]) ^ key
+        list.set_lanes(mut out, out_off + i, v)
+        acc |= v
+        i += 32
+    }
+    let mut hi_bits = simd.bitmask(acc)
+    if i + 16 <= n {
+        let v: Simd[u8, 16] = (list.lanes(input, i) : Simd[u8, 16]) ^ simd.low(key)
+        list.set_lanes(mut out, out_off + i, v)
+        hi_bits |= simd.bitmask(v)
+        i += 16
+    }
+    let low: u64 = int.widen(mask)
+    let word = low | (low << 32)
+    let mut tail_ascii: u64 = 0
+    if i + 8 <= n {
+        let w: u64 = list.word_le(input, i) ^ word
+        list.set_word_le(mut out, out_off + i, w)
+        tail_ascii |= w
+        i += 8
+    }
+    if i + 4 <= n {
+        let w4: u32 = list.word_le(input, i) ^ mask
+        list.set_word_le(mut out, out_off + i, w4)
+        tail_ascii |= int.widen(w4)
+        i += 4
+    }
+    let mut rem = mask
+    while i < n {
+        let byte: u8 = input[i] ^ int.truncate(rem)
+        out[out_off + i] = byte
+        tail_ascii |= int.widen(byte)
+        rem >>= 8
+        i += 1
+    }
+    hi_bits == 0 && (tail_ascii & 0x8080_8080_8080_8080u64) == 0
+}
+
+const MASK_CHUNK: u64 = 8192
+
+fn append_masked(mut out: Bytes, input: Bytes, mask: u32) {
+    let n = list.len(input)
+    if n == 0 {
+        return
+    }
+    if list.capacity(out) - list.len(out) < n {
+        list.reserve(mut out, n)
+    }
+    if n < 128 {
+        let _ = append_masked_short_within(mut out, input, mask)
+        return
+    }
+    let mut offset: u64 = 0
+    while offset < n {
+        let chunk = order.min(MASK_CHUNK, n - offset)
+        let out_off = list.len(out)
+        assert(list.fill_within(mut out, chunk, 0u8))
+        xor_copy_chunk(mut out, out_off, list.slice(input, offset, offset + chunk), mask)
+        offset += chunk
+    }
+}
+
+fn append_masked_ascii(mut out: Bytes, input: Bytes, mask: u32) -> bool {
+    let n = list.len(input)
+    if n == 0 {
+        return true
+    }
+    if list.capacity(out) - list.len(out) < n {
+        list.reserve(mut out, n)
+    }
+    if n < 128 {
+        return append_masked_short_within(mut out, input, mask)
+    }
+    let mut all_ascii = true
+    let mut offset: u64 = 0
+    while offset < n {
+        let chunk = order.min(MASK_CHUNK, n - offset)
+        let out_off = list.len(out)
+        assert(list.fill_within(mut out, chunk, 0u8))
+        if all_ascii {
+            all_ascii = xor_copy_chunk_ascii(
+                mut out,
+                out_off,
+                list.slice(input, offset, offset + chunk),
+                mask,
+            )
+        } else {
+            xor_copy_chunk(mut out, out_off, list.slice(input, offset, offset + chunk), mask)
+        }
+        offset += chunk
+    }
+    all_ascii
 }
 
 fn finish_frame(mut d: Decoder) -> Event noalloc {
@@ -826,6 +1045,100 @@ fn decode_next(
     if d.ended {
         return Ended
     }
+    if !d.ready && d.have == 0 && !d.fragmented && !check_admission {
+        let n_in = list.len(b)
+        if cursor <= n_in && n_in - cursor >= 2 {
+            let a = b[cursor]
+            let b1 = b[cursor + 1]
+            let op = a & 15u8
+            let masked = (b1 & 128u8) != 0
+            let role_ok = (d.role == Server) == masked
+            if (a & 240u8) == 128u8 && (op == 1 || op == 2) && role_ok {
+                let tag = b1 & 127u8
+                let mut plen: u64 = 0
+                let mut hlen: u64 = 0
+                let mut ok = false
+                if tag < 126 {
+                    plen = int.widen(tag)
+                    hlen = if masked {
+                        6u64
+                    } else {
+                        2u64
+                    }
+                    ok = plen <= d.max && n_in - cursor >= hlen + plen
+                } else if tag == 126 && n_in - cursor >= 4 {
+                    let short: u16 = list.word_be(b, cursor + 2)
+                    plen = int.widen(short)
+                    hlen = if masked {
+                        8u64
+                    } else {
+                        4u64
+                    }
+                    ok = plen >= 126 && plen <= d.max && n_in - cursor >= hlen + plen
+                }
+                if ok {
+                    let payload = list.slice(b, cursor + hlen, cursor + hlen + plen)
+                    if masked {
+                        let mask: u32 = list.word_le(b, cursor + hlen - 4)
+                        let mut msg: Bytes = if plen == 0 {
+                            list.new()
+                        } else {
+                            list.with_capacity(plen)
+                        }
+                        if op == 1 {
+                            let ascii = append_masked_ascii(mut msg, payload, mask)
+                            if !ascii {
+                                let checked = validate_fragment(fresh_utf8(), msg)
+                                let Some(validated) = checked else {
+                                    cursor += hlen
+                                    return reject(mut d, 1007)
+                                }
+                                if validated.tail[0] != 0 {
+                                    cursor += hlen + plen
+                                    d.frames += 1
+                                    return reject(mut d, 1007)
+                                }
+                            }
+                            cursor += hlen + plen
+                            d.frames += 1
+                            return Text(take msg)
+                        } else {
+                            append_masked(mut msg, payload, mask)
+                            cursor += hlen + plen
+                            d.frames += 1
+                            return Message(take msg)
+                        }
+                    } else {
+                        if op == 1 && !is_ascii(payload) {
+                            let checked = validate_fragment(fresh_utf8(), payload)
+                            let Some(validated) = checked else {
+                                cursor += hlen
+                                return reject(mut d, 1007)
+                            }
+                            if validated.tail[0] != 0 {
+                                cursor += hlen + plen
+                                d.frames += 1
+                                return reject(mut d, 1007)
+                            }
+                        }
+                        let mut msg: Bytes = if plen == 0 {
+                            list.new()
+                        } else {
+                            let mut buf: Bytes = list.with_capacity(plen)
+                            list.append(mut buf, payload)
+                            take buf
+                        }
+                        cursor += hlen + plen
+                        d.frames += 1
+                        if op == 1 {
+                            return Text(take msg)
+                        }
+                        return Message(take msg)
+                    }
+                }
+            }
+        }
+    }
     loop {
         if !d.ready {
             while d.have < d.need {
@@ -854,13 +1167,27 @@ fn decode_next(
         let remaining = d.length - d.received
         let count = order.min(available, remaining)
         if d.opcode >= 8 {
-            for i in 0 .. count {
-                let mask: u8 = if d.masked {
-                    d.header[d.length_end + ((d.received + i) % 4)]
-                } else {
-                    0
+            if d.masked {
+                let mask: u32 = inline.word_le(d.header, d.length_end)
+                let shift: u32 = int.truncate((d.received & 3) * 8)
+                let rot = int.rotate_right(mask, shift)
+                let mut i: u64 = 0
+                while count - i >= 4 {
+                    let w: u32 = list.word_le(b, cursor + i) ^ rot
+                    inline.set_word_le(mut d.control.data, d.received + i, w)
+                    i += 4
                 }
-                d.control.data[d.received + i] = b[cursor + i] ^ mask
+                let mut rem = rot
+                while i < count {
+                    let byte: u8 = int.truncate(rem)
+                    d.control.data[d.received + i] = b[cursor + i] ^ byte
+                    rem >>= 8
+                    i += 1
+                }
+            } else {
+                for i in 0 .. count {
+                    d.control.data[d.received + i] = b[cursor + i]
+                }
             }
         } else {
             let start = list.len(d.message)
@@ -897,20 +1224,45 @@ fn decode_next(
             let input = list.slice(b, cursor, cursor + count)
             if d.masked {
                 let mask: u32 = inline.word_le(d.header, d.length_end)
-                let shift: u32 = int.truncate((d.received % 4) * 8)
-                append_masked(mut d.message, input, int.rotate_right(mask, shift))
+                let shift: u32 = int.truncate((d.received & 3) * 8)
+                let rot = int.rotate_right(mask, shift)
+                if d.text && d.utf8.tail[0] == 0 {
+                    let ascii = append_masked_ascii(mut d.message, input, rot)
+                    if !ascii {
+                        let checked = validate_fragment(
+                            d.utf8,
+                            list.slice(d.message, start, list.len(d.message)),
+                        )
+                        let Some(validated) = checked else {
+                            return reject(mut d, 1007)
+                        }
+                        d.utf8 = validated
+                    }
+                } else {
+                    append_masked(mut d.message, input, rot)
+                    if d.text {
+                        let checked = validate_fragment(
+                            d.utf8,
+                            list.slice(d.message, start, list.len(d.message)),
+                        )
+                        let Some(validated) = checked else {
+                            return reject(mut d, 1007)
+                        }
+                        d.utf8 = validated
+                    }
+                }
             } else {
                 list.append(mut d.message, input)
-            }
-            if d.text {
-                let checked = validate_fragment(
-                    d.utf8,
-                    list.slice(d.message, start, list.len(d.message)),
-                )
-                let Some(validated) = checked else {
-                    return reject(mut d, 1007)
+                if d.text {
+                    let checked = validate_fragment(
+                        d.utf8,
+                        list.slice(d.message, start, list.len(d.message)),
+                    )
+                    let Some(validated) = checked else {
+                        return reject(mut d, 1007)
+                    }
+                    d.utf8 = validated
                 }
-                d.utf8 = validated
             }
         }
         d.received += count
@@ -1033,11 +1385,7 @@ fn encode_frame(
         return Error(1009)
     }
     if opcode == 8 {
-        let mut c = Control(data: [0; 125], len: n)
-        for i in 0 .. n {
-            c.data[i] = payload[i]
-        }
-        let code = close_error(c)
+        let code = close_error_bytes(payload)
         if code != 0 {
             return Error(code)
         }
