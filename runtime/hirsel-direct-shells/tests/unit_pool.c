@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <sched.h>
 #include <signal.h>
 #include <time.h>
@@ -2187,8 +2188,105 @@ static uint8_t handoff_test(Word ctx, Word config, Word out) {
     return 0;
 }
 
+static unsigned read_fdsize(void) {
+    int fd = open("/proc/self/status", O_RDONLY | O_CLOEXEC);
+    assert(fd >= 0);
+    char buf[4096];
+    size_t n = 0;
+    for (;;) {
+        ssize_t got = read(fd, buf + n, sizeof buf - 1 - n);
+        if (got < 0 && errno == EINTR) continue;
+        assert(got >= 0);
+        if (got == 0 || n + (size_t)got == sizeof buf - 1) {
+            n += (size_t)got;
+            break;
+        }
+        n += (size_t)got;
+    }
+    close(fd);
+    buf[n] = '\0';
+    const char *p = strstr(buf, "FDSize:\t");
+    assert(p);
+    return (unsigned)strtoul(p + 8, NULL, 10);
+}
+
+static unsigned fd_table_case;
+
+static uint8_t fd_table_worker(Word ctx, Word *result, Word *input) {
+    (void)ctx;
+    *result = *input;
+    return 0;
+}
+
+static uint8_t fd_table_entry(Word ctx, Word config, Word out) {
+    (void)config;
+    (void)out;
+    // Before any extra thread starts, the process has not grown its descriptor table.
+    unsigned before = read_fdsize();
+    assert(!created && before < 1024);
+    if (fd_table_case == 2) {
+        assert(fcntl(0, F_GETFD) == -1 && errno == EBADF);
+    }
+    Word task = launch(ctx, fd_table_worker, 42, 4096);
+    assert(collect(ctx, task) == 42 && created == 1);
+    unsigned after = read_fdsize();
+    unsigned open_count = 600;
+    if (fd_table_case == 1) {
+        assert(after >= 200 && after < 1024);
+        open_count = 180;
+    } else {
+        assert(after >= 1024);
+    }
+    if (fd_table_case == 2) {
+        assert(fcntl(0, F_GETFD) == -1 && errno == EBADF);
+        assert(fcntl(1023, F_GETFD) == -1 && errno == EBADF);
+    }
+    int fds[600];
+    for (unsigned i = 0; i < open_count; ++i) {
+        fds[i] = open("/dev/null", O_RDONLY | O_CLOEXEC);
+        assert(fds[i] >= 0);
+    }
+    assert(read_fdsize() == after);
+    for (unsigned i = 0; i < open_count; ++i) close(fds[i]);
+    return 0;
+}
+
+static void fd_table_grow(void) {
+    struct rlimit base;
+    assert(!getrlimit(RLIMIT_NOFILE, &base));
+    for (unsigned c = 0; c < 3; ++c) {
+        if (c != 1 && base.rlim_max < 1024) continue;
+        pid_t child = fork();
+        assert(child >= 0);
+        if (!child) {
+            alarm(30);
+            struct rlimit rl = base;
+            if (c == 1) {
+                rl.rlim_cur = 200;
+                rl.rlim_max = 200;
+            } else {
+                // Start below 1024 so the test also proves growth happens after nofile_raise.
+                rl.rlim_cur = 256;
+            }
+            assert(!setrlimit(RLIMIT_NOFILE, &rl));
+            if (c == 2) close(0);
+            Word params[] = {9, 0};
+            Word input[40] = {1048576, [5]=1 << 9, [7]=(Word)params, [8]=1, [35]=1};
+            fd_table_case = c;
+            width = 1;
+            created = joined = 0;
+            assert(!hirsel_core_os_run_with_units(input, 0, 0, fd_table_entry, false));
+            assert(created == 1 && joined == 1);
+            _exit(0);
+        }
+        int status = 0;
+        assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+}
+
 int main(void) {
     initial_thread = pthread_self();
+    fd_table_grow();
     unmapped();
     startup();
     core_grants();
