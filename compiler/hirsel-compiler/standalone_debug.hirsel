@@ -575,7 +575,22 @@ fn member_frames(
     take out
 }
 
+const CALLBACK_SUFFIX: String = "[callback "
+
+fn callback_name(base: String, action: u8) -> String {
+    ir.cat4(base, CALLBACK_SUFFIX, ir.int_text(action - lower.CALLBACK_FIRST), "]")
+}
+
 fn helper_origin_name(m: source.syntax.Module, c: check.Checked, action: u8, ty: u32) -> String {
+    if lower.is_callback_variant(action) {
+        let i: u64 = int.widen(ty)
+        if i < list.len(m.functions) {
+            return callback_name(debug_path(m, i), action)
+        }
+        if i < list.len(c.signatures) {
+            return callback_name(closure_name(m, c, i - list.len(m.functions)), action)
+        }
+    }
     let typed = match action {
         0 => Some("release"),
         1 => Some("copy"),
@@ -613,6 +628,11 @@ fn helper_origin_name(m: source.syntax.Module, c: check.Checked, action: u8, ty:
         25 => "{fail_note}",
         26 => "{dispatch}",
         64 => "{bound_adapter}",
+        65 => "{flow_stage}",
+        68 => "{capture_walk}",
+        81 => "{data_hook}",
+        82 => "{guest_import}",
+        83 => "{secret_call}",
         _ => ir.numbered("{helper#", action, "}"),
     }
 }
@@ -646,6 +666,18 @@ fn definition_site(
                 m.functions,
             ) => (m.functions[i].name, Some(int.widen::[u32, u64](m.functions[i].unit))),
         native.Lifted(k) if k < list.len(c.lifted) => (c.lifted[k].token, None),
+        // A copy can be the only emitted body. Its helper ID is not a named
+        // function index, even when it points back to a named declaration.
+        native.Helper(action: a, ty: t) if lower.is_callback_variant(a) => {
+            let original: u64 = int.widen(t)
+            if original < list.len(m.functions) {
+                (m.functions[original].name, None)
+            } else if original - list.len(m.functions) < list.len(c.lifted) {
+                (c.lifted[original - list.len(m.functions)].token, None)
+            } else {
+                return None
+            }
+        }
         native.Named(..)
             | native.Lifted(..)
             | native.Helper(..)
@@ -706,7 +738,14 @@ fn def_origin(
                     let at = definition_offset(m, c, s, sym)
                     (closure_name(m, c, k), at)
                 }
-                native.Helper(action: a, ty: t) => (helper_origin_name(m, c, a, t), None),
+                native.Helper(action: a, ty: t) => {
+                    let at = if lower.is_callback_variant(a) {
+                        definition_offset(m, c, s, sym)
+                    } else {
+                        None
+                    }
+                    (helper_origin_name(m, c, a, t), at)
+                }
                 native.EntryWrapper => ("{entry}", None),
                 // The number of a type counts what was checked beside the tests.
                 native.EntryReport(t) if c.test_entry => {
@@ -729,7 +768,14 @@ fn census_name(
 ) -> String {
     if let member.Function(id) = sym {
         if let Some(slot) = ir.map_get(s.inputs.index, id) {
-            if let native.Named(unit: u, name: n) = native.input_definition(s.inputs.rows[slot]) {
+            let def = native.input_definition(s.inputs.rows[slot])
+            if let native.Helper(action: a, ty: t) = def && lower.is_callback_variant(a) {
+                let i: u64 = int.widen(t)
+                if i < list.len(m.functions) {
+                    return callback_name(written_name(m, i), a)
+                }
+            }
+            if let native.Named(unit: u, name: n) = def {
                 return if string.is_empty(u) {
                     ir.dup(n)
                 } else {
@@ -4255,23 +4301,27 @@ fn debug_abbrev() -> Bytes {
     // 2 and 3 with children. 6: an embedded definition's name, inline mark and udata
     // declaration file and line, or 7 without a declaration. 8: an embedded call's
     // ref_udata definition, low_pc, udata length, file, line and column, or 9 without the
-    // place. 10 and 11 are 8 and 9 with children.
+    // place. 10 and 11 are 8 and 9 with children. 12 through 15 are 2 through 5
+    // with an additional strp linkage name for a callback instance.
     let unit = b"\x01\x11\x01\x25\x08\x03\x08\x1b\x08\x10\x17\x11\x01\x55\x17\0\0"
     let named = b"\x03\x0e\x11\x01\x12\x0f"
     let declared = b"\x3a\x0f\x3b\x0f"
     let mut abbrev: Bytes = ir.empty_list()
     ir.put_bytes(mut abbrev, unit)
-    for code in 2u8 .. 6 {
+    for code in [2u8, 3u8, 4u8, 5u8, 12u8, 13u8, 14u8, 15u8] {
         ir.put_bytes3(
             mut abbrev,
             code,
             0x2E,
-            if code >= 4 {
+            if code == 4 || code == 5 || code >= 14 {
                 1u8
             } else {
                 0u8
             },
         )
+        if code >= 12 {
+            ir.put_bytes(mut abbrev, b"\x6e\x0e")
+        }
         ir.put_bytes(mut abbrev, named)
         if code & 1 == 0 {
             ir.put_bytes(mut abbrev, declared)
@@ -4352,6 +4402,13 @@ fn debug_unit(d: ImageDebug, sites: List[CodeSite]) -> DebugUnit {
     }
     for f in d.functions {
         let name = debug_string(mut strs, mut str_at, f.name)
+        // Profilers group DW_AT_name by definition and keep DW_AT_linkage_name
+        // as the instance. Size reports also sum the ranges with one DW_AT_name.
+        let definition = if let Some((base, _)) = string.split_once(f.name, CALLBACK_SUFFIX) {
+            debug_string(mut strs, mut str_at, base)
+        } else {
+            name
+        }
         let mut holds = false
         for r in f.rows {
             holds = holds || r.within != 0
@@ -4364,9 +4421,16 @@ fn debug_unit(d: ImageDebug, sites: List[CodeSite]) -> DebugUnit {
         if holds {
             code += 2
         }
+        if definition != name {
+            code += 10
+        }
         ir.put_byte(mut info, code)
+        if definition != name {
+            ir.push(mut names, list.len(info))
+            ir.put_word_le(mut info, name)
+        }
         ir.push(mut names, list.len(info))
-        ir.put_word_le(mut info, name)
+        ir.put_word_le(mut info, definition)
         ir.push(mut addresses, list.len(info))
         ir.put_word_le(mut info, f.start)
         member.put_uleb(mut info, f.len)
