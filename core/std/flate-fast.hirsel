@@ -614,8 +614,8 @@ fn repeat_masks() -> Inline[u8, 256] noalloc {
 
 const REPEAT_MASKS: Inline[u8, 256] = repeat_masks()
 
-// Advance by whole periods, at most one vector, so overlapping stores agree.
-const REPEAT_STEP: Inline[u8, 16] = [0, 16, 16, 15, 16, 15, 12, 14, 16, 9, 10, 11, 12, 13, 14, 15]
+// The least multiple of each distance that is a vector or more, less a vector.
+const REPEAT_BACK: Inline[u8, 16] = [0, 0, 0, 2, 0, 4, 2, 5, 0, 2, 4, 6, 8, 10, 12, 14]
 
 type Reading {
     bits: u64,
@@ -642,11 +642,228 @@ fn subentry_dist(entries: View[Inline[u8, 9472]], d: u64, w: u64) -> u64 noalloc
     read_dist(entries, int.wrapping_add(d >> 17, w & ((d >> 8) & 127)))
 }
 
-// One source, two loops: K is u8 for fixed blocks and u16 for dynamic ones, whose loop then
-// carries nothing of the fixed step.
-fn decode_symbols[K: integer](
+// The byte after the last whole one of the 63 bits from bit on.
+fn next_byte(bit: u64) -> u64 noalloc {
+    int.wrapping_add(bit, 63) >> 3
+}
+
+// The pair table's entry for the next ten bits is one step of the loop for dynamic blocks: a
+// whole match, or a length whose distance follows, or the distance of the length before, or a
+// literal. An entry of zero stops the loop, as do the few codes that it leaves to the others.
+// Every entry has the same shape, so that a step needs no branch on its kind:
+//
+//   0-5 the bits it takes, 6-10 the distance symbol, 11 whether the next entry is a distance,
+//   12-19 a literal's byte or how many bits come before the distance's extra ones, 20-25 the
+//   bytes to copy, 26-31 a length kept for the next step.
+//
+// From PAIR_DISTS each distance symbol has 64 bytes: its base, the mask of its extra bits and
+// how far a literal moves the output. Symbols below 8 stop the loop. From PAIR_WIDTHS a byte
+// for each length has the bits that it took, and from PAIR_HELD are the entries that follow a
+// kept length, which are of distances alone.
+type Pairs: send {
+    entries: Inline[u8, 12288]
+}
+
+fn empty_pairs() -> Pairs noalloc {
+    Pairs(entries: [0; 12288])
+}
+
+// What the loops that read no pairs are given.
+const NO_PAIRS: Inline[u8, 8] = [0; 8]
+
+const PAIR_ROOT: u64 = 10
+
+const PAIR_MASK: u64 = 1023
+
+const PAIR_DISTS: u64 = 4096
+
+const PAIR_WIDTHS: u64 = 6144
+
+const PAIR_HELD: u64 = 8192
+
+// The places of the distance symbol, in PAIR_DISTS too, and of the next entry's table.
+const P_SYM: u64 = 31 << 6
+
+const P_HOLD: u64 = 1 << 11
+
+// The symbols of a kept length and of a literal, which copy bytes that no one keeps.
+const P_KEPT: u64 = 30 << 6
+
+const P_LIT: u64 = 31 << 6
+
+// Far enough back that no store still waits there, and seldom before the output.
+const P_READ_BACK: u64 = 1100
+
+// The longest match that three vectors copy, and the most that a pair does.
+const PAIR_LENGTH: u64 = 48
+
+// A block with less input than this left is over before a pair table has paid for itself.
+const PAIR_INPUT: u64 = 2048
+
+fn held_width[P: byte_array](pairs: View[P], held: u64) -> u64 noalloc {
+    let v: u64 = inline.word_le(pairs, PAIR_WIDTHS + (held & 56))
+    int.wrapping_shr(v, int.truncate((held & 7) << 3)) & 255
+}
+
+fn pair_entry[P: byte_array](pairs: View[P], idx: u64) -> u64 noalloc {
+    let v: u32 = inline.word_le(pairs, idx << 2)
+    int.widen(v)
+}
+
+fn leading[K: integer, P: byte_array](
+    entries: View[Inline[u8, 9472]],
+    pairs: View[P],
+    data: u64,
+) -> u64 noalloc {
+    if bytes[K] == 4 {
+        pair_entry(pairs, data & PAIR_MASK)
+    } else {
+        read_lit(entries, data & LIT_MASK)
+    }
+}
+
+// Join a dynamic block's tables into its pairs.
+fn build_pairs(
+    entries: View[Inline[u8, 9472]],
+    max_distance: u64,
+    mut pairs: Inline[u8, 12288],
+) noalloc {
+    for sym in 0u64 .. 32 {
+        let (base, mask) = if sym < 8 {
+            (1u64 << 62, 0u64)
+        } else if sym < 30 {
+            (PACKED_DIST[sym] >> 32, PACKED_DIST[sym] >> 16 & 0xffff)
+        } else {
+            (P_READ_BACK, 0u64)
+        }
+        let at = PAIR_DISTS + (sym << 6)
+        inline.set_word_le(mut pairs, at, base)
+        inline.set_word_le(mut pairs, at + 8, mask)
+        inline.set_word_le(
+            mut pairs,
+            at + 16,
+            if sym == 31 {
+                1u64
+            } else {
+                0
+            },
+        )
+    }
+    let none: Simd[u32, 8] = simd.splat(0)
+    let one: Simd[u32, 8] = simd.splat(1)
+    let byte: Simd[u32, 8] = simd.splat(255)
+    let width_of: Simd[u32, 8] = simd.splat(63)
+    // What a distance adds to an entry, and at 12 the width of its code. One nearer than 17
+    // needs its bytes repeated, one that may be past the window needs a check, and a code
+    // longer than the table's index is not known: they stop the loop.
+    let root: Simd[u32, 8] = simd.splat(int.truncate(DIST_ROOT))
+    let sym_two: Simd[u32, 8] = simd.splat(2 << 6)
+    let sym_one: Simd[u32, 8] = simd.splat(1 << 6)
+    let near: Simd[i32, 8] = simd.splat(16)
+    let most: Simd[i32, 8] = simd.splat(int.narrow(max_distance))
+    let mut dists: Inline[u32, 256] = [0; 256]
+    for i in 0u64 .. 32 {
+        let at = DIST_FAST_BYTES + (i << 6)
+        let a: Simd[u8, 32] = inline.lanes(entries, at)
+        let b: Simd[u8, 32] = inline.lanes(entries, at + 32)
+        let a4: Simd[u32, 8] = simd.cast(a)
+        let b4: Simd[u32, 8] = simd.cast(b)
+        let low = simd.shuffle(a4, b4, [0, 2, 4, 6, 8, 10, 12, 14])
+        let base = simd.shuffle(a4, b4, [1, 3, 5, 7, 9, 11, 13, 15])
+        let mask = low >> 16
+        let total = low & byte
+        let code = (low >> 8) & width_of
+        // Symbol 2x + 2 or 2x + 3 has x extra bits, and the second of them the higher base.
+        let extra = simd.wrapping_sub(total, code)
+        let upper = simd.wrapping_sub(base, one) & simd.wrapping_add(mask, one)
+        let lower: Simd[u32, 8] = simd.cast(simd.eq(upper, none))
+        let sym = simd.wrapping_add(simd.wrapping_add(extra << 7, sym_two), sym_one & ~lower)
+        let far: Simd[u32, 8] = simd.cast(simd.lt(near, (simd.cast(base) : Simd[i32, 8])))
+        let end: Simd[i32, 8] = simd.cast(simd.wrapping_add(base, mask))
+        let past: Simd[u32, 8] = simd.cast(simd.lt(most, end))
+        let unknown: Simd[u32, 8] = simd.cast(simd.eq(base, none))
+        let width = (code & ~unknown) | (root & unknown)
+        let v = ((sym | total) & far & ~past) | (width << 12)
+        inline.set_lanes(mut dists, i << 3, v)
+        let v8: Simd[u8, 32] = simd.cast(v)
+        inline.set_lanes(mut pairs, PAIR_HELD + (i << 5), v8)
+    }
+    inline.copy_within(mut pairs, PAIR_HELD, PAIR_HELD + 1024, 1024)
+    inline.copy_within(mut pairs, PAIR_HELD, PAIR_HELD + 2048, 2048)
+    // Literals, and lengths as if none had its distance here. A code of w bits is first met
+    // below 2^w, which gives each length's first place.
+    let last_lit: Simd[i32, 8] = simd.splat(0xffff)
+    let too_long: Simd[i32, 8] = simd.splat(int.narrow((PAIR_LENGTH + 1) << 22))
+    let lit_of: Simd[u32, 8] = simd.splat(0xff00)
+    let lit_sym: Simd[u32, 8] = simd.splat(int.truncate(P_LIT))
+    let length_of: Simd[u32, 8] = simd.splat(63 << 26)
+    let kept: Simd[u32, 8] = simd.splat(int.truncate(P_HOLD | P_KEPT))
+    let mut firsts: Inline[u32, 64] = [0; 64]
+    let mut count = 0u64
+    let mut least: Simd[i32, 8] = simd.from([0i32, 0, 1, 1, 2, 2, 2, 2])
+    let mut i = 0u64
+    while i < 1 << PAIR_ROOT {
+        let v: Simd[u8, 32] = inline.lanes(entries, i << 2)
+        let e: Simd[u32, 8] = simd.cast(v)
+        let signed: Simd[i32, 8] = simd.cast(v)
+        let width = e & width_of
+        // Entries that are not ready are negative.
+        let slow: Simd[u32, 8] = simd.cast(simd.lt(signed, (simd.cast(none) : Simd[i32, 8])))
+        let above: Simd[u32, 8] = simd.cast(simd.lt(last_lit, signed))
+        let below: Simd[u32, 8] = simd.cast(simd.lt(signed, too_long))
+        let is_length = above & below
+        let lit = (width | ((e & lit_of) << 4) | lit_sym) & ~(above | slow)
+        let length = (width | ((e << 4) & length_of) | kept) & is_length
+        let v8: Simd[u8, 32] = simd.cast(lit | length)
+        inline.set_lanes(mut pairs, i << 2, v8)
+        let first: Simd[u32, 8] = simd.cast(simd.lt(least, (simd.cast(width) : Simd[i32, 8])))
+        let mut found = simd.bitmask((simd.cast(is_length & first) : Simd[u8, 32])) & 0x11111111
+        while found != 0 {
+            let lane: u64 = int.widen(int.trailing_zeros(found) >> 2)
+            firsts[count & 63] = int.truncate(int.wrapping_add(i, lane))
+            count = int.wrapping_add(count, 1)
+            found &= int.wrapping_sub(found, 1)
+        }
+        i = int.wrapping_add(i, 8)
+        least = simd.splat(int.truncate(63 - int.widen(int.leading_zeros(i))))
+    }
+    // Then the distances that the rest of the ten bits hold.
+    let mut n = 0u64
+    while n < count {
+        let mut at: u64 = int.widen(firsts[n & 63])
+        n = int.wrapping_add(n, 1)
+        let e = read_lit(entries, at & LIT_MASK)
+        let width = e & 63
+        let length = (e >> 22) & 63
+        pairs[PAIR_WIDTHS + length] = int.truncate(width)
+        // One more bit seldom holds a distance.
+        if width > 8 {
+            continue
+        }
+        let whole = (length << 20) | (width << 12) | width
+        let alone = (length << 26) | P_HOLD | P_KEPT | width
+        let room = (PAIR_ROOT - width) << 12
+        let mut j = 0u64
+        while at < 1 << PAIR_ROOT {
+            let d: u64 = int.widen(dists[j & 255])
+            let v = if (d & (63 << 12)) <= room {
+                int.wrapping_add(whole, d)
+            } else {
+                alone
+            }
+            inline.set_word_le(mut pairs, at << 2, (int.truncate(v) : u32))
+            j = int.wrapping_add(j, 1)
+            at = int.wrapping_add(at, 1 << width)
+        }
+    }
+}
+
+// One source, three loops: K is u8 for fixed blocks, u32 for dynamic ones with pairs and u16
+// for the rest. Each then carries nothing of the others' steps.
+fn decode_symbols[K: integer, P: byte_array](
     input: Bytes,
     entries: View[Inline[u8, 9472]],
+    pairs: View[P],
     _kind: K,
     origin: u64,
     reach: u64,
@@ -665,18 +882,84 @@ fn decode_symbols[K: integer](
     if at0 > last8 || pos > last {
         return start
     }
-    let shift0 = p0 & 7
-    let mut data: u64 = list.word_le(input, at0) >> shift0
-    // Each refill covers the entire group. The remaining count fits in six
-    // bits, so masking after subtraction discards the packed entry metadata.
-    let mut count: u64 = int.wrapping_sub(56, shift0)
+    let mut data: u64 = list.word_le(input, at0) >> (p0 & 7)
+    // Data holds the stream from bit on, complete up to byte at. A turn first completes
+    // it to 56 bits or more, which cover a literal and a whole match.
+    let mut bit = p0
     let mut at = int.wrapping_add(at0, 7)
-    let mut e = read_lit(entries, data & LIT_MASK)
+    let mut e = leading::[K, P](entries, pairs, data)
+    // The bytes of a length whose distance is next, not yet in pos.
+    let mut held = 0u64
     while pos <= last && at <= last8 {
         let word: u64 = list.word_le(input, at)
-        data = data | (word << (count & 63))
-        at = int.wrapping_add(at, int.wrapping_sub(63, count) >> 3)
-        count = count | 56
+        data = data | (word << (int.wrapping_sub(at << 3, bit) & 63))
+        at = next_byte(bit)
+        if bytes[K] == 4 {
+            // Copy whatever the entry is, from a distance that is only read when it has none.
+            // A step takes at most 23 bits, so the word covers two and the entry after them.
+            let place = e & P_SYM
+            let base: u64 = inline.word_le(pairs, PAIR_DISTS + place)
+            let mask: u64 = inline.word_le(pairs, PAIR_DISTS + 8 + place)
+            let src = int.wrapping_sub(pos, int.wrapping_add(spent(data, e >> 12) & mask, base))
+            if src >= origin && src <= last {
+                let a: Simd[u8, 16] = list.lanes(out, src)
+                list.set_lanes(mut out, pos, a)
+                let b: Simd[u8, 16] = list.lanes(out, int.wrapping_add(src, 16))
+                list.set_lanes(mut out, int.wrapping_add(pos, 16), b)
+                let c: Simd[u8, 16] = list.lanes(out, int.wrapping_add(src, 32))
+                list.set_lanes(mut out, int.wrapping_add(pos, 32), c)
+                bit = int.wrapping_add(bit, e & 63)
+                data = spent(data, e)
+                // One of the two lengths is zero, and a literal's byte lands after both.
+                pos = int.wrapping_add(pos, int.wrapping_add(e >> 20, held) & 63)
+                list.set_word_le(mut out, pos, e >> 12)
+                let literal: u64 = inline.word_le(pairs, PAIR_DISTS + 16 + place)
+                pos = int.wrapping_add(pos, literal)
+                held = e >> 26
+                e = pair_entry(pairs, (data & PAIR_MASK) | (e & P_HOLD))
+                if pos <= last {
+                    let place = e & P_SYM
+                    let base: u64 = inline.word_le(pairs, PAIR_DISTS + place)
+                    let mask: u64 = inline.word_le(pairs, PAIR_DISTS + 8 + place)
+                    let src = int.wrapping_sub(
+                        pos,
+                        int.wrapping_add(spent(data, e >> 12) & mask, base),
+                    )
+                    if src >= origin && src <= last {
+                        let a: Simd[u8, 16] = list.lanes(out, src)
+                        list.set_lanes(mut out, pos, a)
+                        let b: Simd[u8, 16] = list.lanes(out, int.wrapping_add(src, 16))
+                        list.set_lanes(mut out, int.wrapping_add(pos, 16), b)
+                        let c: Simd[u8, 16] = list.lanes(out, int.wrapping_add(src, 32))
+                        list.set_lanes(mut out, int.wrapping_add(pos, 32), c)
+                        bit = int.wrapping_add(bit, e & 63)
+                        data = spent(data, e)
+                        pos = int.wrapping_add(pos, int.wrapping_add(e >> 20, held) & 63)
+                        list.set_word_le(mut out, pos, e >> 12)
+                        let literal: u64 = inline.word_le(pairs, PAIR_DISTS + 16 + place)
+                        pos = int.wrapping_add(pos, literal)
+                        held = e >> 26
+                        e = pair_entry(pairs, (data & PAIR_MASK) | (e & P_HOLD))
+                    }
+                }
+                // Whether or not the second step could copy, the next needs a full word.
+                continue
+            }
+            if held != 0 {
+                // The code below reads a match from its length on, so go back to that.
+                bit = int.wrapping_sub(bit, held_width(pairs, held))
+                held = 0
+                e = 0
+                let from = bit >> 3
+                if from > last8 {
+                    break
+                }
+                data = list.word_le(input, from) >> (bit & 7)
+                at = int.wrapping_add(from, 7)
+                continue
+            }
+            e = read_lit(entries, data & LIT_MASK)
+        }
         if e < E_LIT_END {
             if bytes[K] == 1 {
                 // A zero width leaves data unchanged, so the final lookup alone
@@ -693,11 +976,20 @@ fn decode_symbols[K: integer](
                     let third = fixed_pair(entries, tail, read_lit(entries, tail & 511))
                     list.set_word_le(mut out, pos, first | (second << 16) | (third << 32))
                     pos = int.wrapping_add(pos, 6)
-                    count = int.wrapping_sub(count, int.wrapping_add(int.wrapping_add(a, b), c))
+                    bit = int.wrapping_add(bit, int.wrapping_add(int.wrapping_add(a, b), c))
                     data = rest
-                    e = read_lit(entries, data & LIT_MASK)
+                    e = leading::[K, P](entries, pairs, data)
                     continue
                 }
+            }
+            if bytes[K] == 4 {
+                // A literal gets here when the bytes that its step copies are out of reach.
+                list.set_word_le(mut out, pos, e >> 8)
+                pos = int.wrapping_add(pos, 1)
+                bit = int.wrapping_add(bit, e & 63)
+                data = spent(data, e)
+                e = leading::[K, P](entries, pairs, data)
+                continue
             }
             let next = spent(data, e)
             let second = read_lit(entries, next & LIT_MASK)
@@ -713,7 +1005,7 @@ fn decode_symbols[K: integer](
                 if (third | fourth) >= E_LIT_END {
                     list.set_word_le(mut out, pos, pair)
                     pos = int.wrapping_add(pos, 2)
-                    count = int.wrapping_sub(count, used) & 63
+                    bit = int.wrapping_add(bit, used & 255)
                     data = mid
                     e = third
                     continue
@@ -722,34 +1014,29 @@ fn decode_symbols[K: integer](
                 list.set_word_le(mut out, pos, run)
                 pos = int.wrapping_add(pos, 4)
                 let total = int.wrapping_add(used, int.wrapping_add(third, fourth))
-                count = int.wrapping_sub(count, total) & 63
+                bit = int.wrapping_add(bit, total & 255)
                 data = spent(tail, fourth)
-                e = read_lit(entries, data & LIT_MASK)
+                e = leading::[K, P](entries, pairs, data)
                 continue
             }
             list.set_word_le(mut out, pos, e >> 8)
             pos = int.wrapping_add(pos, 1)
-            count = int.wrapping_sub(count, e) & 63
+            bit = int.wrapping_add(bit, e & 63)
             data = next
             e = second
-        }
-        if e > E_READY_MAX {
+            if e > E_READY_MAX {
+                continue
+            }
+        } else if e > E_READY_MAX {
             if (e & E_SUBTABLE) != 0 {
-                if at > last8 {
-                    break
-                }
-                let wsub: u64 = list.word_le(input, at)
-                data = data | (wsub << (count & 63))
-                at = int.wrapping_add(at, int.wrapping_sub(63, count) >> 3)
-                count = count | 56
                 e = subentry_lit(entries, e, data >> LIT_ROOT)
                 if e < E_LIT_END {
                     list.set_word_le(mut out, pos, e >> 8)
                     pos = int.wrapping_add(pos, 1)
                     let width = int.wrapping_add(e & 63, LIT_ROOT)
                     data = spent(data, width)
-                    count = int.wrapping_sub(count, width) & 63
-                    e = read_lit(entries, data & LIT_MASK)
+                    bit = int.wrapping_add(bit, width)
+                    e = leading::[K, P](entries, pairs, data)
                     continue
                 }
                 // Both widths now count from the start of the code.
@@ -762,38 +1049,29 @@ fn decode_symbols[K: integer](
                 e = (length_value(e, data) << 22) | (e & 63)
             }
         }
-        let mut rest = spent(data, e)
+        let rest = spent(data, e)
         let mut d: u64 = inline.word_le(entries, DIST_FAST_BYTES + ((rest & DIST_MASK) << 3))
         let mut d_base = d >> 32
         if d_base == 0 {
-            if (d & DIST_SUBTABLE) == 0 || at > last8 {
-                break
+            if (d & DIST_SUBTABLE) != 0 {
+                d = int.wrapping_add(
+                    subentry_dist(entries, d, rest >> DIST_ROOT),
+                    DIST_ROOT * 0x101,
+                )
+                d_base = d >> 32
             }
-            // Everything before the distance fits in the 56 bits already here;
-            // reload from its first bit so the longest distance does too.
-            let dist_bit = int.wrapping_add(int.wrapping_sub(at << 3, count), e & 63)
-            if dist_bit >> 3 > last8 {
-                break
-            }
-            let wdsub: u64 = list.word_le(input, dist_bit >> 3)
-            rest = wdsub >> (dist_bit & 7)
-            d = int.wrapping_add(subentry_dist(entries, d, rest >> DIST_ROOT), DIST_ROOT * 0x101)
-            d_base = d >> 32
             if d_base == 0 {
                 break
             }
-            // Refill from there: the count is of the bits the reload holds.
-            at = int.wrapping_add(dist_bit >> 3, 7)
-            count = int.wrapping_add(int.wrapping_sub(56, dist_bit & 7), e & 63)
         }
+        let total = int.wrapping_add(e, d) & 255
         let distance = dist_value(d_base, d, rest)
         let src = int.wrapping_sub(pos, distance)
         if int.wrapping_sub(distance, 16) <= reach {
             if src >= origin && src <= last {
-                count = int.wrapping_sub(int.wrapping_sub(count, e), d) & 63
+                bit = int.wrapping_add(bit, total)
                 let length = e >> 22
-                data = spent(rest, d)
-                e = read_lit(entries, data & LIT_MASK)
+                data = spent(data, total)
                 let a: Simd[u8, 16] = list.lanes(out, src)
                 list.set_lanes(mut out, pos, a)
                 let b: Simd[u8, 16] = list.lanes(out, int.wrapping_add(src, 16))
@@ -803,63 +1081,111 @@ fn decode_symbols[K: integer](
                     list.set_lanes(mut out, int.wrapping_add(pos, 32), third)
                 }
                 if length > 48 {
-                    let mut i: u64 = 48
-                    while i < length && i < 258 {
-                        let c: Simd[u8, 16] = list.lanes(out, int.wrapping_add(src, i))
-                        list.set_lanes(mut out, int.wrapping_add(pos, i), c)
-                        i = int.wrapping_add(i, 16)
+                    let v48: Simd[u8, 16] = list.lanes(out, int.wrapping_add(src, 48))
+                    list.set_lanes(mut out, int.wrapping_add(pos, 48), v48)
+                    let v64: Simd[u8, 16] = list.lanes(out, int.wrapping_add(src, 64))
+                    list.set_lanes(mut out, int.wrapping_add(pos, 64), v64)
+                    let v80: Simd[u8, 16] = list.lanes(out, int.wrapping_add(src, 80))
+                    list.set_lanes(mut out, int.wrapping_add(pos, 80), v80)
+                    let v96: Simd[u8, 16] = list.lanes(out, int.wrapping_add(src, 96))
+                    list.set_lanes(mut out, int.wrapping_add(pos, 96), v96)
+                    if length > 112 {
+                        let from = int.wrapping_add(src, 112)
+                        if from > list.len(out) - 192 {
+                            break
+                        }
+                        let t112: Simd[u8, 16] = list.lanes(out, from)
+                        list.set_lanes(mut out, int.wrapping_add(pos, 112), t112)
+                        let t128: Simd[u8, 16] = list.lanes(out, int.wrapping_add(from, 16))
+                        list.set_lanes(mut out, int.wrapping_add(pos, 128), t128)
+                        let t144: Simd[u8, 16] = list.lanes(out, int.wrapping_add(from, 32))
+                        list.set_lanes(mut out, int.wrapping_add(pos, 144), t144)
+                        let t160: Simd[u8, 16] = list.lanes(out, int.wrapping_add(from, 48))
+                        list.set_lanes(mut out, int.wrapping_add(pos, 160), t160)
+                        let t176: Simd[u8, 16] = list.lanes(out, int.wrapping_add(from, 64))
+                        list.set_lanes(mut out, int.wrapping_add(pos, 176), t176)
+                        let t192: Simd[u8, 16] = list.lanes(out, int.wrapping_add(from, 80))
+                        list.set_lanes(mut out, int.wrapping_add(pos, 192), t192)
+                        let t208: Simd[u8, 16] = list.lanes(out, int.wrapping_add(from, 96))
+                        list.set_lanes(mut out, int.wrapping_add(pos, 208), t208)
+                        let t224: Simd[u8, 16] = list.lanes(out, int.wrapping_add(from, 112))
+                        list.set_lanes(mut out, int.wrapping_add(pos, 224), t224)
+                        let t240: Simd[u8, 16] = list.lanes(out, int.wrapping_add(from, 128))
+                        list.set_lanes(mut out, int.wrapping_add(pos, 240), t240)
+                        let t256: Simd[u8, 16] = list.lanes(out, int.wrapping_add(from, 144))
+                        list.set_lanes(mut out, int.wrapping_add(pos, 256), t256)
                     }
                 }
                 pos = int.wrapping_add(pos, length)
+                e = leading::[K, P](entries, pairs, data)
                 continue
             }
         } else if distance < 16 && src >= origin && src <= last {
-            count = int.wrapping_sub(int.wrapping_sub(count, e), d) & 63
-            let length = e >> 22
-            data = spent(rest, d)
-            e = read_lit(entries, data & LIT_MASK)
-            if length > 258 {
+            // Where the bytes a whole number of periods back, at least a vector away, will be
+            // once the first are written. A literal may have left pos itself past last.
+            let from = int.wrapping_sub(pos, int.widen(REPEAT_BACK[distance & 15]))
+            if from > last {
                 break
             }
-            if distance == 1 {
-                let v: Simd[u8, 16] = simd.splat(out[src])
-                list.set_lanes(mut out, pos, v)
-                list.set_lanes(mut out, int.wrapping_add(pos, 16), v)
-                if length > 32 {
-                    let mut i: u64 = 32
-                    while i < length {
-                        list.set_lanes(mut out, int.wrapping_add(pos, i), v)
-                        i = int.wrapping_add(i, 16)
-                    }
-                }
-            } else {
-                let seed: Simd[u8, 16] = list.lanes(out, src)
-                if length <= distance << 1 {
-                    list.set_lanes(mut out, pos, seed)
-                    list.set_lanes(mut out, int.wrapping_add(pos, distance), seed)
-                } else {
-                    let mask: Simd[u8, 16] = inline.lanes(REPEAT_MASKS, distance << 4)
-                    let repeat = simd.swizzle(seed, mask)
-                    let step: u64 = int.widen(REPEAT_STEP[distance])
-                    list.set_lanes(mut out, pos, repeat)
-                    let mut i = step
-                    while i < length {
-                        list.set_lanes(mut out, int.wrapping_add(pos, i), repeat)
-                        i = int.wrapping_add(i, step)
+            bit = int.wrapping_add(bit, total)
+            let length = e >> 22
+            data = spent(data, total)
+            e = leading::[K, P](entries, pairs, data)
+            let seed: Simd[u8, 16] = list.lanes(out, src)
+            let mask: Simd[u8, 16] = inline.lanes(REPEAT_MASKS, distance << 4)
+            list.set_lanes(mut out, pos, simd.swizzle(seed, mask))
+            if length > 16 {
+                let v0: Simd[u8, 16] = list.lanes(out, from)
+                list.set_lanes(mut out, int.wrapping_add(pos, 16), v0)
+                let v16: Simd[u8, 16] = list.lanes(out, int.wrapping_add(from, 16))
+                list.set_lanes(mut out, int.wrapping_add(pos, 32), v16)
+                if length > 48 {
+                    let v32: Simd[u8, 16] = list.lanes(out, int.wrapping_add(from, 32))
+                    list.set_lanes(mut out, int.wrapping_add(pos, 48), v32)
+                    let v48: Simd[u8, 16] = list.lanes(out, int.wrapping_add(from, 48))
+                    list.set_lanes(mut out, int.wrapping_add(pos, 64), v48)
+                    let v64: Simd[u8, 16] = list.lanes(out, int.wrapping_add(from, 64))
+                    list.set_lanes(mut out, int.wrapping_add(pos, 80), v64)
+                    let v80: Simd[u8, 16] = list.lanes(out, int.wrapping_add(from, 80))
+                    list.set_lanes(mut out, int.wrapping_add(pos, 96), v80)
+                    if length > 112 {
+                        let v96: Simd[u8, 16] = list.lanes(out, int.wrapping_add(from, 96))
+                        list.set_lanes(mut out, int.wrapping_add(pos, 112), v96)
+                        let v112: Simd[u8, 16] = list.lanes(out, int.wrapping_add(from, 112))
+                        list.set_lanes(mut out, int.wrapping_add(pos, 128), v112)
+                        let v128: Simd[u8, 16] = list.lanes(out, int.wrapping_add(from, 128))
+                        list.set_lanes(mut out, int.wrapping_add(pos, 144), v128)
+                        let v144: Simd[u8, 16] = list.lanes(out, int.wrapping_add(from, 144))
+                        list.set_lanes(mut out, int.wrapping_add(pos, 160), v144)
+                        let v160: Simd[u8, 16] = list.lanes(out, int.wrapping_add(from, 160))
+                        list.set_lanes(mut out, int.wrapping_add(pos, 176), v160)
+                        let v176: Simd[u8, 16] = list.lanes(out, int.wrapping_add(from, 176))
+                        list.set_lanes(mut out, int.wrapping_add(pos, 192), v176)
+                        let v192: Simd[u8, 16] = list.lanes(out, int.wrapping_add(from, 192))
+                        list.set_lanes(mut out, int.wrapping_add(pos, 208), v192)
+                        let v208: Simd[u8, 16] = list.lanes(out, int.wrapping_add(from, 208))
+                        list.set_lanes(mut out, int.wrapping_add(pos, 224), v208)
+                        let v224: Simd[u8, 16] = list.lanes(out, int.wrapping_add(from, 224))
+                        list.set_lanes(mut out, int.wrapping_add(pos, 240), v224)
+                        let v240: Simd[u8, 16] = list.lanes(out, int.wrapping_add(from, 240))
+                        list.set_lanes(mut out, int.wrapping_add(pos, 256), v240)
                     }
                 }
             }
             pos = int.wrapping_add(pos, length)
             continue
         }
-        let mark = int.wrapping_sub(at << 3, count)
-        list.set_word_le(mut out, pos, int.wrapping_add(mark, int.wrapping_add(e & 63, d & 63)))
+        list.set_word_le(mut out, pos, int.wrapping_add(bit, total))
         list.set_word_le(mut out, int.wrapping_add(pos, 8), distance)
         list.set_word_le(mut out, int.wrapping_add(pos, 16), e >> 22)
-        list.set_word_le(mut out, int.wrapping_add(pos, 24), mark)
+        list.set_word_le(mut out, int.wrapping_add(pos, 24), bit)
         return pos
     }
-    list.set_word_le(mut out, pos, int.wrapping_sub(at << 3, count))
+    // A length without its distance is read again.
+    if held != 0 {
+        bit = int.wrapping_sub(bit, held_width(pairs, held))
+    }
+    list.set_word_le(mut out, pos, bit)
     list.set_word_le(mut out, int.wrapping_add(pos, 8), 0)
     pos
 }
@@ -893,7 +1219,9 @@ fn copy_from_window(
 
 fn burst_loop(
     fixed: bool,
+    paired: bool,
     entries: View[Inline[u8, 9472]],
+    pairs: List[Pairs],
     window: Bytes,
     input: Bytes,
     limit: u64,
@@ -931,7 +1259,20 @@ fn burst_loop(
                     decode_symbols(
                         input,
                         entries,
+                        NO_PAIRS,
                         0u8,
+                        contig_start,
+                        max_distance - 16,
+                        mut out,
+                        st.bits,
+                        st.dst,
+                    )
+                } else if paired {
+                    decode_symbols(
+                        input,
+                        entries,
+                        pairs[0].entries,
+                        0u32,
                         contig_start,
                         max_distance - 16,
                         mut out,
@@ -942,6 +1283,7 @@ fn burst_loop(
                     decode_symbols(
                         input,
                         entries,
+                        NO_PAIRS,
                         0u16,
                         contig_start,
                         max_distance - 16,
@@ -1097,16 +1439,18 @@ fn burst_loop(
 }
 
 fn burst(mut d: Decoder, input: Bytes, limit: u64, mut out: Bytes) {
-    let base_size = d.size
     let fixed = if let Fixed = d.phase {
         true
     } else {
         false
     }
+    let base_size = d.size
     let (produced, eob) = if fixed {
         burst_loop(
             true,
+            false,
             FIXED_ENTRIES,
+            d.pairs,
             d.window,
             input,
             limit,
@@ -1117,9 +1461,18 @@ fn burst(mut d: Decoder, input: Bytes, limit: u64, mut out: Bytes) {
             mut d.bits,
         )
     } else {
+        if !d.paired && list.len(input) - d.bits.at >= PAIR_INPUT {
+            if list.is_empty(d.pairs) {
+                alloc_pairs(mut d)
+            }
+            build_pairs(d.fast[0].entries, d.max_distance, mut d.pairs[0].entries)
+            d.paired = true
+        }
         burst_loop(
             false,
+            d.paired,
             d.fast[0].entries,
+            d.pairs,
             d.window,
             input,
             limit,
@@ -1172,20 +1525,91 @@ fn bulk(mut d: Decoder, input: Bytes, limit: u64, mut out: Bytes) {
     }
 }
 
-// Centre each weight on 32 so that the four rows of pair sums fit in i16.
-const ADLER_ROW_0: Inline[i8, 16] = [32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17]
-
-const ADLER_ROW_1: Inline[i8, 16] = [16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1]
-
-const ADLER_ROW_2: Inline[
+// Weights of the bytes of a 64-byte group, less 32 so that a pair's sum of products from both
+// halves fits in i16.
+const ADLER_HIGH: Inline[
     i8,
+    32,
+] = [
+    32,
+    31,
+    30,
+    29,
+    28,
+    27,
+    26,
+    25,
+    24,
+    23,
+    22,
+    21,
+    20,
+    19,
+    18,
+    17,
     16,
-] = [0, -1, -2, -3, -4, -5, -6, -7, -8, -9, -10, -11, -12, -13, -14, -15]
+    15,
+    14,
+    13,
+    12,
+    11,
+    10,
+    9,
+    8,
+    7,
+    6,
+    5,
+    4,
+    3,
+    2,
+    1,
+]
 
-const ADLER_ROW_3: Inline[
+const ADLER_LOW: Inline[
     i8,
-    16,
-] = [-16, -17, -18, -19, -20, -21, -22, -23, -24, -25, -26, -27, -28, -29, -30, -31]
+    32,
+] = [
+    0,
+    -1,
+    -2,
+    -3,
+    -4,
+    -5,
+    -6,
+    -7,
+    -8,
+    -9,
+    -10,
+    -11,
+    -12,
+    -13,
+    -14,
+    -15,
+    -16,
+    -17,
+    -18,
+    -19,
+    -20,
+    -21,
+    -22,
+    -23,
+    -24,
+    -25,
+    -26,
+    -27,
+    -28,
+    -29,
+    -30,
+    -31,
+]
+
+const ADLER_TAIL: Inline[i8, 16] = [16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1]
+
+fn sum_u64x4(v: Simd[u64, 4]) -> u64 noalloc {
+    let mut words: Inline[u64, 4] = [0; 4]
+    inline.set_lanes(mut words, 0, v)
+    int.wrapping_add(int.wrapping_add(words[0], words[1]), int.wrapping_add(words[2], words[3]))
+}
 
 fn sum_u64x2(v: Simd[u64, 2]) -> u64 noalloc {
     let mut words: Inline[u64, 2] = [0; 2]
@@ -1197,48 +1621,46 @@ fn adler(mut a: u32, mut b: u32, out: Bytes, lo: u64, hi: u64) noalloc {
     let mut at = lo
     let mut a64: u64 = int.widen(a)
     let mut b64: u64 = int.widen(b)
-    let zero: Simd[u8, 16] = simd.splat(0)
-    let ones: Simd[i16, 8] = simd.splat(1)
-    let row0: Simd[i8, 16] = simd.from(ADLER_ROW_0)
-    let row1: Simd[i8, 16] = simd.from(ADLER_ROW_1)
-    let row2: Simd[i8, 16] = simd.from(ADLER_ROW_2)
-    let row3: Simd[i8, 16] = simd.from(ADLER_ROW_3)
+    let zeros: Simd[u8, 32] = simd.splat(0)
+    let units: Simd[i16, 16] = simd.splat(1)
+    let high: Simd[i8, 32] = simd.from(ADLER_HIGH)
+    let low: Simd[i8, 32] = simd.from(ADLER_LOW)
     while hi - at >= 64 {
         let n = order.min((hi - at) / 64, 1024) * 64
         if list.len(out) < 64 || at > list.len(out) - 64 {
             break
         }
-        let last = list.len(out) - 64
-        let end = at + n
-        let mut total: Simd[u64, 2] = simd.splat(0)
-        let mut prior: Simd[u64, 2] = simd.splat(0)
+        // One bound, so that the loop has one test.
+        let last = order.min(list.len(out), at + n) - 64
+        let mut total: Simd[u64, 4] = simd.splat(0)
+        let mut prior: Simd[u64, 4] = simd.splat(0)
         // Bias each signed lane for the unsigned reduction. At most 1024 groups
         // contribute less than 2^16 each, so no sum carries into the next lane.
-        let mut weighted: Simd[i32, 4] = simd.splat(0x10000000)
-        while at <= last && at < end {
+        let mut weighted: Simd[i32, 8] = simd.splat(0x10000000)
+        while at <= last {
             prior = simd.wrapping_add(prior, total)
-            let x0: Simd[u8, 16] = list.lanes(out, at)
-            let mut sums = simd.sad_u8(x0, zero)
-            let mut pairs = simd.madd_saturating_u8_i8(x0, row0)
-            let x1: Simd[u8, 16] = list.lanes(out, int.wrapping_add(at, 16))
-            sums = simd.wrapping_add(sums, simd.sad_u8(x1, zero))
-            pairs = simd.wrapping_add(pairs, simd.madd_saturating_u8_i8(x1, row1))
-            let x2: Simd[u8, 16] = list.lanes(out, int.wrapping_add(at, 32))
-            sums = simd.wrapping_add(sums, simd.sad_u8(x2, zero))
-            pairs = simd.wrapping_add(pairs, simd.madd_saturating_u8_i8(x2, row2))
-            let x3: Simd[u8, 16] = list.lanes(out, int.wrapping_add(at, 48))
-            sums = simd.wrapping_add(sums, simd.sad_u8(x3, zero))
-            pairs = simd.wrapping_add(pairs, simd.madd_saturating_u8_i8(x3, row3))
-            total = simd.wrapping_add(total, sums)
-            weighted = simd.wrapping_add(weighted, simd.madd_i16(pairs, ones))
+            let x: Simd[u8, 32] = list.lanes(out, at)
+            let y: Simd[u8, 32] = list.lanes(out, int.wrapping_add(at, 32))
+            total = simd.wrapping_add(
+                total,
+                simd.wrapping_add(simd.sad_u8(x, zeros), simd.sad_u8(y, zeros)),
+            )
+            let pairs = simd.wrapping_add(
+                simd.madd_saturating_u8_i8(x, high),
+                simd.madd_saturating_u8_i8(y, low),
+            )
+            weighted = simd.wrapping_add(weighted, simd.madd_i16(pairs, units))
             at = int.wrapping_add(at, 64)
         }
-        let halves = sum_u64x2(simd.cast(weighted))
-        let within = (halves & 0xffffffff) + (halves >> 32)
-        let sum = sum_u64x2(total)
-        b64 = (b64 + a64 * n + sum_u64x2(prior) * 64 + within + sum * 32 - (1u64 << 30)) % 65521
+        let halves: Simd[u64, 4] = simd.cast(weighted)
+        let within = sum_u64x4(halves & simd.splat(0xffffffff)) + sum_u64x4(halves >> 32)
+        let sum = sum_u64x4(total)
+        b64 = (b64 + a64 * n + sum_u64x4(prior) * 64 + within + sum * 32 - (1u64 << 31)) % 65521
         a64 = (a64 + sum) % 65521
     }
+    let zero: Simd[u8, 16] = simd.splat(0)
+    let ones: Simd[i16, 8] = simd.splat(1)
+    let row1: Simd[i8, 16] = simd.from(ADLER_TAIL)
     while hi - at >= 16 {
         let v: Simd[u8, 16] = list.lanes(out, at)
         let pairs = simd.madd_saturating_u8_i8(v, row1)
