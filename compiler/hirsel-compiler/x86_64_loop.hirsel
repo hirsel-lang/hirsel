@@ -360,6 +360,7 @@ fn private_spills(p: machine.Plan) -> u64 {
     let stack = reg_bit(machine.RBP) | reg_bit(machine.RSP)
     let mut written = 0u64
     let mut repeated = 0u64
+    let mut read = 0u64
     let mut shared: List[(u64, u64)] = []
     for block in view p.blocks {
         for j in 0u64 .. list.len(block.ops) {
@@ -384,25 +385,45 @@ fn private_spills(p: machine.Plan) -> u64 {
             } else if reg_effect(p, block.ops, j).0 & stack != 0 {
                 return 0
             }
-            if let machine.Move(
-                dst: machine.Slot(s),
-                ..,
-            ) = o && s >= frame.HOMES && s < p.frame && s != p.status {
-                let bit = spill_bit(s)
-                repeated = repeated | (written & bit)
-                written = written | bit
+            read = read | read_bits(o)
+            let bits = if let machine.Move(dst: machine.Slot(s), ..) = o {
+                spill_bit(s)
+            } else if let machine.MovePack(dst: machine.Slot(s), ..) = o {
+                spill_bit(s) | spill_bit(s - 8)
+            } else {
+                0
             }
+            repeated = repeated | (written & bits)
+            written = written | bits
         }
     }
-    let mut left = repeated
+    // A word written once and read somewhere is seldom dead.
+    let mut private = repeated | (written & ~read)
+    let mut left = private
     while left != 0 {
         let bit = left & int.wrapping_neg(left)
-        if exposed(shared, int.widen::[u32, u64](int.trailing_zeros(left)) * 8) {
-            repeated = repeated ^ bit
+        let s = int.widen::[u32, u64](int.trailing_zeros(left)) * 8
+        if s < frame.HOMES || s >= p.frame || s == p.status || exposed(shared, s) {
+            private = private ^ bit
         }
         left = left ^ bit
     }
-    repeated
+    private
+}
+
+// The near words of the frame that an op reads by name.
+fn read_bits(o: machine.Op) -> u64 {
+    if let machine.MovePack(src: machine.Slot(s), ..) = o {
+        return spill_bit(s) | spill_bit(s - 8)
+    }
+    if let machine.Move(src: machine.Slot(s), ..)
+        | machine.TaskGuard(site: machine.Slot(s), ..) = o {
+        return spill_bit(s)
+    }
+    if let Some((s, _)) = read_home(o) {
+        return spill_bit(s)
+    }
+    0
 }
 
 // Scan backwards after layout and spill promotion. A word is dead only
@@ -431,20 +452,21 @@ pkg fn drop_spill_stores(mut p: machine.Plan) {
             } else if let machine.Jump(to: t) = o {
                 dead = before[t]
             } else if let machine.Branch(to: t, ..) | machine.TaskGuard(to: t, ..) = o {
-                dead = dead & before[t]
-                if let machine.TaskGuard(site: machine.Slot(s), ..) = o {
-                    dead = dead & ~spill_bit(s)
-                }
+                dead = dead & before[t] & ~read_bits(o)
             } else if let machine.Move(dst: machine.Slot(s), src: machine.Reg(_)) = o {
                 let bit = spill_bit(s) & private
                 if dead & bit != 0 {
                     p.blocks[i].ops[j] = machine.Term
                 }
                 dead = dead | bit
-            } else if let machine.MovePack(src: machine.Slot(s), ..) = o {
-                dead = dead & ~(spill_bit(s) | spill_bit(s - 8))
-            } else if let Some((s, _)) = read_home(o) {
-                dead = dead & ~spill_bit(s)
+            } else if let machine.MovePack(dst: machine.Slot(s), src: machine.Reg(_)) = o {
+                let bits = spill_bit(s) | spill_bit(s - 8)
+                if s < 512 && dead & bits == bits {
+                    p.blocks[i].ops[j] = machine.Term
+                }
+                dead = dead | (bits & private)
+            } else {
+                dead = dead & ~read_bits(o)
             }
         }
         before[i] = dead
