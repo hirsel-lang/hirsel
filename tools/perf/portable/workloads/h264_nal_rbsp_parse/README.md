@@ -22,3 +22,10 @@ Frozen digests are recorded in corpus.sha256 and answers.sha256. The generated
 corpus SHA-256 is 3bc219abba534ec2efc5b63d5bff6f48c9209360bcc4e343d50232c7a04696aa.
 The parsed metadata transcript SHA-256 is
 8f40688c4e78e915ab3c416dee6692cce6ea33efecc12742b1247579b0f0522f.
+
+The checked-in first-use measurement cut is in measurements.tsv. It used six
+interleaved ABAB pairs on taskset CPU 0 of an AMD Ryzen 9 5950X. This host has
+no cpu_core/cpu_atom hybrid PMUs, so the required cpu_atom uncounted assertion
+could not be executed and is recorded as unavailable. The measurements include
+process startup and corpus scan overhead because the local host cannot run the
+physical-box FIFO harness.
