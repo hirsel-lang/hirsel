@@ -3545,17 +3545,30 @@ fn halfway(b: ir.Body, defs: List[u64], v: u64) -> List[(u64, u64)] {
     []
 }
 
-// The made word that `v` is at most half of.
-fn halved(b: ir.Body, defs: List[u64], v: u64) -> Option[ir.ValueId] {
-    if defs[v] == PR_NONE {
-        return None
-    }
-    let ir.Binary(op: op, ty: ir.U64, left: l, right: r, ..) = b.insts[defs[v]] else {
+fn divided_word(b: ir.Body, defs: List[u64], v: u64) -> Option[(ir.ValueId, u64)] {
+    let ir.Binary(
+        op: op,
+        ty: ir.U64,
+        left: l,
+        right: r,
+        ..,
+    ) = mask_inst(b, defs, value_of(v))? else {
         return None
     }
     let by = bits_made(b, defs, ir.value_name(r))?
-    let halves = op == ir.Shr && by >= 1 && by < 64 || op == ir.Div && by >= 2
-    if halves && defs[ir.value_name(l)] != PR_NONE {
+    if op == ir.Shr && by >= 1 && by < 64 {
+        Some((l, 1u64 << by))
+    } else if op == ir.Div && by >= 2 {
+        Some((l, by))
+    } else {
+        None
+    }
+}
+
+// The made word that `v` is at most half of.
+fn halved(b: ir.Body, defs: List[u64], v: u64) -> Option[ir.ValueId] {
+    let (l, _) = divided_word(b, defs, v)?
+    if defs[ir.value_name(l)] != PR_NONE {
         Some(l)
     } else {
         None
@@ -3581,6 +3594,157 @@ fn kept_below(b: ir.Body, f: PrFlow, q: RoomFacts, x: u64, y: u64, t: u64) -> Op
     best
 }
 
+// Every entry starts with base + remaining == whole. Each turn takes half from
+// remaining and adds at most that much to base. Even unchecked word arithmetic
+// is exact here, and a positive remainder stays positive.
+fn shrinking_room(
+    b: ir.Body,
+    f: PrFlow,
+    q: RoomFacts,
+    probe: u64,
+    base: u64,
+    half: u64,
+    whole: u64,
+    room: u64,
+    t: u64,
+) -> bool {
+    let head = q.home[base]
+    if room > 1
+        || q.defs[base] != PR_NONE
+        || head == PR_NONE
+        || head == 0
+        || list.is_empty(f.headers)
+        || !f.headers[head]
+        || f.exc[head]
+        || q.home[whole] == PR_NONE
+        || !pr_dominates(q.dom, q.home[whole] * 2 + 1, head * 2) {
+        return false
+    }
+    let Some((l, 2)) = divided_word(b, q.defs, half) else {
+        return false
+    }
+    let remaining = ir.value_name(l)
+    if q.home[remaining] != head
+        || room > 0 && floor_at(b, f, q, remaining, t) == 0 && floor_at(b, f, q, whole, t) == 0 {
+        return false
+    }
+    let i = pr_param_index(b, head, value_of(base))
+    let j = pr_param_index(b, head, l)
+    if i == PR_NONE || j == PR_NONE || i == j {
+        return false
+    }
+    let mut started = false
+    for e in 0u64 .. list.len(b.edges) {
+        let edge = b.edges[e]
+        if f.src[e] == PR_NONE || int.widen::[u32, u64](edge.target.id) != head {
+            continue
+        }
+        let at: u64 = int.widen(edge.args.start)
+        let next = ir.value_name(b.pool[at + i])
+        let rest = b.pool[at + j]
+        if ir.value_name(rest) == whole && bits_made(b, q.defs, next) == Some(0) {
+            started = true
+            continue
+        }
+        let Some(
+            ir.Binary(op: ir.Sub, ty: ir.U64 | ir.I64, left: from, right: step, ..),
+        ) = mask_inst(b, q.defs, rest) else {
+            return false
+        }
+        if from != l
+            || ir.value_name(step) != half
+            || !pr_dominates(q.dom, head * 2, f.src[e] * 2) {
+            return false
+        }
+        if next == base || next == probe {
+            continue
+        }
+        let Some(ir.Call(call: c)) = mask_inst(b, q.defs, value_of(next)) else {
+            return false
+        }
+        if !machine.inline_select(b, q.defs[next]) {
+            return false
+        }
+        let row = b.calls[int.widen(c.id)]
+        let (yes, no) = (pk_arg(b, row, 1), pk_arg(b, row, 2))
+        if !(yes == base && no == probe || no == base && yes == probe) {
+            return false
+        }
+    }
+    started
+}
+
+fn index_product(b: ir.Body, defs: List[u64], x: u64) -> Option[(u64, u64)] {
+    let ir.Binary(
+        op: op,
+        ty: ir.U64 | ir.I64,
+        left: l,
+        right: r,
+        ..,
+    ) = mask_inst(b, defs, value_of(x))? else {
+        return None
+    }
+    let (a, c) = (ir.value_name(l), ir.value_name(r))
+    if op == ir.Add && a == c {
+        return Some((a, 2))
+    }
+    if op == ir.Mul {
+        if let Some(scale) = bits_made(b, defs, a) {
+            return Some((c, scale))
+        }
+        return Some((a, bits_made(b, defs, c)?))
+    }
+    if op == ir.Shl {
+        let shift = bits_made(b, defs, c)?
+        if shift < 64 {
+            return Some((a, 1u64 << shift))
+        }
+    }
+    None
+}
+
+// i < n / d leaves at least d words after i * scale when scale <= d.
+fn scaled_room(
+    b: ir.Body,
+    f: PrFlow,
+    q: RoomFacts,
+    x: u64,
+    whole: u64,
+    room: u64,
+    t: u64,
+    mut claims: List[RoomClaim],
+    mut left: u64,
+) -> bool {
+    let mut index = x
+    let mut scale = 1u64
+    for _ in 0u64 .. 4 {
+        let Some((word, by)) = index_product(b, q.defs, index) else {
+            return false
+        }
+        let Some(product) = int.checked_mul(scale, by) else {
+            return false
+        }
+        index = word
+        scale = product
+        let mut d = t
+        for _ in 0u64 .. ROOM_STEPS {
+            if let Some(o) = entry_order(b, f, q.defs, d) && o.low == index && o.strict {
+                if let Some((n, divisor)) = divided_word(b, q.defs, o.high) && divisor >= scale {
+                    let rest = int.saturating_sub(room, divisor)
+                    if has_room(b, f, q, ir.value_name(n), whole, rest, t, mut claims, mut left) {
+                        return true
+                    }
+                }
+            }
+            if d == 0 || q.dom[d * 2] == PR_NONE {
+                break
+            }
+            d = q.dom[d * 2] / 2
+        }
+    }
+    false
+}
+
 fn made_room(
     b: ir.Body,
     f: PrFlow,
@@ -3594,6 +3758,9 @@ fn made_room(
 ) -> bool {
     if q.defs[x] == PR_NONE {
         return passed_room(b, f, q, x, whole, room, mut claims, mut left)
+    }
+    if scaled_room(b, f, q, x, whole, room, t, mut claims, mut left) {
+        return true
     }
     // Halfway from `lo` to a greater `hi` is below `hi`. That holds for half of a sum that
     // wraps too, as `hi` is then at least 2^63.
@@ -3614,9 +3781,12 @@ fn made_room(
             }
             false
         }
-        ir.Binary(op: ir.Add, ty: ir.U64 | ir.I64, left: l, right: r, ..) => {
+        ir.Binary(op: ir.Add | ir.BitOr, ty: ir.U64 | ir.I64, left: l, right: r, ..) => {
             let (u, v) = (ir.value_name(l), ir.value_name(r))
             for (base, step) in [(u, v), (v, u)] {
+                if shrinking_room(b, f, q, x, base, step, whole, room, t) {
+                    return true
+                }
                 if let Some(end) = int.checked_add(most_made(b, q.defs, step, 4), room) {
                     if has_room(b, f, q, base, whole, end, t, mut claims, mut left) {
                         return true
@@ -3700,11 +3870,18 @@ fn order_leaves(
     let Some(o) = order else {
         return false
     }
+    let mut extra = 0u64
     if o.low != x {
-        return false
+        let Some((from, plus)) = constant_sum(b, q, o.low) else {
+            return false
+        }
+        if from != x || !failed_below(b, q.defs[o.low]) {
+            return false
+        }
+        extra = plus
     }
     match room_under(b, f, q, o, whole, t) {
-        Some(least) => least >= room,
+        Some(least) => added(least, extra) >= room,
         None => false,
     }
 }

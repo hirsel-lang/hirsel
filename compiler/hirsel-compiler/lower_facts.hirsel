@@ -284,6 +284,14 @@ fn record_span(mut k: Facts, x: u64, lo: i64, hi: i64) {
     }
 }
 
+fn signed_offset(op: ir.BinaryOp, a: (i64, i64), b: (i64, i64)) -> Option[(i64, i64)] {
+    if op == ir.Sub {
+        Some((int.checked_sub(a.0, b.1)?, int.checked_sub(a.1, b.0)?))
+    } else {
+        Some((int.checked_add(a.0, b.0)?, int.checked_add(a.1, b.1)?))
+    }
+}
+
 fn signed_product(a: (i64, i64), b: (i64, i64)) -> Option[(i64, i64)] {
     let ll = int.checked_mul(a.0, b.0)?
     let lh = int.checked_mul(a.0, b.1)?
@@ -720,6 +728,9 @@ fn learn_word(
                 && (op == ir.Add || op == ir.Mul || op == ir.Div || op == ir.Rem || op == ir.Shr) {
                 hi = fewer(hi, limit)
             }
+            if ty == ir.I64 && (op == ir.Add || op == ir.Sub) && hi > limit {
+                span = signed_offset(op, signed_bounds(k, la), signed_bounds(k, y))
+            }
             refine(mut k, name, lo, hi, z, o)
             if let Some((start, end)) = span {
                 record_span(mut k, name, start, end)
@@ -748,6 +759,8 @@ fn learn_call(
         let Some(op) = machine.inline_bit_count(b, i) else {
             return
         }
+        let name = ir.value_name(b.pool[int.widen(row.results.start)])
+        k.at[name] = i
         let arg = call_word(b, to, row, 0)
         // Narrow inputs already carry the stop bit (clz/ctz) or low mask (popcnt).
         let set = k.ones[arg]
@@ -758,8 +771,6 @@ fn learn_call(
             machine.Popcnt => (int.count_ones(set), int.count_ones(possible)),
             machine.ClzNonZero | machine.CtzNonZero | machine.SwapBytes => return,
         }
-        let name = ir.value_name(b.pool[int.widen(row.results.start)])
-        k.at[name] = i
         refine(mut k, name, int.widen(lo), int.widen(hi), 0, 0)
     } else if machine.inline_narrow(b, i) {
         let x = call_word(b, to, row, 0)
@@ -2827,6 +2838,71 @@ fn last_byte_fits(
     false
 }
 
+// Straight-line code skips the loop pass. Use the same product and divisor
+// here, with the path's exact subtraction supplying any extra room.
+fn scaled_offset_fits(
+    b: ir.Body,
+    s: WordView,
+    to: List[u64],
+    k: Facts,
+    edges: List[Order],
+    q: Order,
+) -> bool {
+    let mut index = q.low
+    let mut room = step_over(q.strict)
+    if let Some(
+        ir.Binary(op: ir.Add | ir.BitOr, ty: ir.U64 | ir.I64, left: l, right: r, ..),
+    ) = mask_inst(b, k.at, value_of(index)) {
+        let step = pr_resolve(to, ir.value_name(r))
+        if s.root[step] == PR_NONE {
+            let Some(sum) = int.checked_add(room, s.offset[step]) else {
+                return false
+            }
+            room = sum
+            index = pr_resolve(to, ir.value_name(l))
+        }
+    }
+    let mut scale = 1u64
+    for _ in 0u64 .. 4 {
+        let Some((word, by)) = index_product(b, k.at, index) else {
+            return false
+        }
+        let Some(product) = int.checked_mul(scale, by) else {
+            return false
+        }
+        index = pr_resolve(to, word)
+        scale = product
+        for o in edges {
+            if !o.strict || !equal_words(s, o.low, index) {
+                continue
+            }
+            let Some((n, divisor)) = divided_word(b, k.at, o.high) else {
+                continue
+            }
+            if scale > divisor {
+                continue
+            }
+            let end = pr_resolve(to, ir.value_name(n))
+            if equal_words(s, end, q.high) && room <= divisor {
+                return true
+            }
+            if let Some(
+                (from, less),
+            ) = edge_proves_sub_safe(
+                b,
+                s,
+                to,
+                k,
+                edges,
+                end,
+            ) && equal_words(s, from, q.high) && room <= added(divisor, k.lo[less]) {
+                return true
+            }
+        }
+    }
+    false
+}
+
 fn edge_proves_sub_safe(
     b: ir.Body,
     s: WordView,
@@ -3312,7 +3388,8 @@ fn below_with_bounds(
     }
     let edges = ir.slice_list(all, 0, fewer(list.len(all), FACT_EDGES))
     if !list.is_empty(edges) {
-        if last_byte_fits(b, s, to, k, edges, q, bounds.cap) {
+        if last_byte_fits(b, s, to, k, edges, q, bounds.cap)
+            || scaled_offset_fits(b, s, to, k, edges, q) {
             return true
         }
         let high_sub = edge_proves_sub_safe(b, s, to, k, edges, q.high)
@@ -4640,6 +4717,18 @@ fn never_fails(
     let right = word_max(b, f, idom, s, to, k, c, t)
     if op == ir.Shl || op == ir.Shr {
         let bits = direct_bits(ty)
+        if bits == 64 && right == 64 && k.at[c] != PR_NONE {
+            let at = k.at[c]
+            if let (
+                ir.Call(call: call),
+                Some(machine.Ctz | machine.Clz),
+            ) = (b.insts[at], machine.inline_bit_count(b, at)) {
+                let arg = call_word(b, to, b.calls[int.widen(call.id)], 0)
+                if k.lo[arg] > 0 || guard_proves_ne(b, f, idom, s, to, k, arg, 0, false, t) {
+                    return true
+                }
+            }
+        }
         return right < bits || dominated_shift_count(b, idom, to, bits, c, t, i)
     }
     if op != ir.Mul && dominated_checked_binary(b, f, idom, s, to, k, op, ty, a, c, t) {
@@ -4651,7 +4740,7 @@ fn never_fails(
     }
     let left = word_max(b, f, idom, s, to, k, a, t)
     if rw_signed(ty) && more(left, right) > limit {
-        if op == ir.Mul {
+        if op == ir.Add || op == ir.Sub || op == ir.Mul {
             let lhs = if rw_si(left) >= 0 {
                 (0i64, rw_si(left))
             } else {
@@ -4662,7 +4751,12 @@ fn never_fails(
             } else {
                 signed_bounds(k, c)
             }
-            if let Some((lo, hi)) = signed_product(lhs, rhs) {
+            let span = if op == ir.Mul {
+                signed_product(lhs, rhs)
+            } else {
+                signed_offset(op, lhs, rhs)
+            }
+            if let Some((lo, hi)) = span {
                 return lo >= rw_si(~limit) && hi <= rw_si(limit)
             }
         }
