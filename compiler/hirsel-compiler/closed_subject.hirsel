@@ -632,6 +632,14 @@ fn local_part(m: source.syntax.Module, c: check.Checked, x: source.syntax.ExprId
     if c.kind[int.widen(x.index)] == check.LOCAL {
         return true
     }
+    if let Block(label: l, ..) = source.syntax.expr(m, x) && l != source.syntax.NO_TOKEN {
+        for y in check.block_ends(m, x) {
+            if local_part(m, c, y) {
+                return true
+            }
+        }
+        return false
+    }
     if let Field(base: b, ..)
         | Index(base: b, ..)
         | Ascribe(value: b, ..)
@@ -1736,8 +1744,12 @@ fn block_value(
     x: source.syntax.ExprId,
     stmts: source.syntax.Range,
     tail: Option[source.syntax.ExprId],
+    label: u32,
     output: u32,
 ) -> Result[u32, Issue] {
+    if label != source.syntax.NO_TOKEN {
+        return labeled_block_value(m, c, ids, mut w, x, stmts, tail, label, output)
+    }
     let t = c.types[int.widen(x.index)]
     let outer = w.output_live
     let saved_view = w.view_expr
@@ -1807,6 +1819,198 @@ fn block_value(
     let made = given(m, c, ids, mut w, t, v, output)?
     end_since(c, mut w, from, made, check.NONE)
     Ok(made)
+}
+
+// Run a labeled block `x`, joining any `break 'label` exits with its normal fallthrough.
+fn labeled_block_value(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    stmts: source.syntax.Range,
+    tail: Option[source.syntax.ExprId],
+    label: u32,
+    output: u32,
+) -> Result[u32, Issue] {
+    let t = c.types[int.widen(x.index)]
+    let outer = w.output_live
+    let saved_view = w.view_expr
+    let viewing = saved_view == x.index
+    let mark = list.len(w.owned_text)
+    let scope_mark = list.len(w.scopes)
+    let from = floor(w)
+    let yields_value = !empty_type(t)
+    let yield_at = list.len(w.yields)
+    let mut dest = output
+    let mut scalar_view = false
+    if yields_value {
+        let j = join(m, c, ids, mut w, x, output)?
+        dest = leg_output(w, j)
+        if let ScalarJoin(..) = j.kind {
+            scalar_view = true
+        }
+        ir.push(
+            mut w.yields,
+            Yield(site: x.index, first: w.base + int.truncate(list.len(w.locals)), join: j),
+        )
+    }
+    if viewing {
+        w.view_expr = check.NONE
+    }
+    let frame = Iteration(
+        head: check.NONE,
+        for_step: false,
+        exit: check.NONE,
+        mark: mark,
+        scope_mark: scope_mark,
+        limit_counter: check.NONE,
+        limit_bound: check.NONE,
+        floor: from,
+    )
+    ir.push(
+        mut w.loops,
+        LoopTarget(
+            label: label,
+            body: check.NONE,
+            frame: Some(frame),
+            yield_at: yield_at,
+            is_block: true,
+        ),
+    )
+    let mut terminated_stmt = false
+    for s in check.low(stmts) .. check.high(stmts) {
+        statement(m, c, ids, mut w, s, check.high(stmts), tail)?
+        if w.terminated {
+            ir.truncate(mut w.owned_text, mark)
+            terminated_stmt = true
+            break
+        }
+    }
+    let mut v = check.NONE
+    let mut copied_tail = false
+    if !terminated_stmt {
+        let before = list.len(w.owned_text)
+        let mut row: Option[u32] = None
+        let mut held = check.NONE
+        if let Some(y) = tail {
+            if viewing || scalar_view {
+                w.view_expr = y.index
+            }
+            let whole = leaves_owner(m, c, w, y, mark)
+            let copies = !whole && copied_out(m, c, ids, w, x)
+            let split = releases_fallible(w, mark) && owns_error(m, c, ids, w, y)
+            let named = if split || copies && !fresh_owner_expr(m, c, ids, w, y, true) {
+                check.NONE
+            } else {
+                dest
+            }
+            let value = if whole {
+                take_local(m, c, ids, mut w, y, named)?
+            } else if gives_payload(c, w, y, t) {
+                held_content(m, c, ids, mut w, y, t)?
+            } else {
+                callable_as(m, c, ids, mut w, y, t, named)?
+            }
+            let value = if list.len(w.owned_text) <= mark {
+                value
+            } else if types.plain(m, c.tys, c.field_ty, c.types[int.widen(y.index)]) {
+                plain_out(m, c, ids, mut w, y, value, dest)
+            } else if whole || copies || fresh_owner_expr(m, c, ids, w, y, true) {
+                value
+            } else {
+                view_out(c, ids, mut w, t, value, dest, mark)
+            }
+            w.view_expr = saved_view
+            if copies && !w.terminated && !fresh_owner_expr(m, c, ids, w, y, true) {
+                v = copy_out(m, c, ids, mut w, x, value, dest, mark)?
+                copied_tail = true
+            } else {
+                if !w.output_live || !points_at(w, value, w.output) {
+                    let (from_held, owned) = leaving(m, c, ids, mut w, y, value, mark)
+                    held = from_held
+                    row = owned
+                }
+                v = value
+            }
+        }
+        w.view_expr = saved_view
+        if !copied_tail {
+            if yields_value && w.yields[yield_at].join.block != None {
+                if !w.terminated {
+                    if let Some(y) = tail {
+                        kept_inside(m, c, ids, w, y, mark)?
+                        if w.normal
+                            && !ir.map_contains(ids.given_views, y.index)
+                            && (may_show(m, c, t) || !fresh_owner_expr(m, c, ids, w, y, true)) {
+                            let lent = shown_by(m, c, ids, w, y)
+                            for at in mark .. before {
+                                let owner = w.owned_text[at]
+                                if list.contains(lent, owner)
+                                    || list.contains(lent, check.NONE) && !is_ending(w, owner) {
+                                    return Error(Expression(y.index))
+                                }
+                            }
+                        }
+                        if w.normal
+                            && owns(m, c, c.types[int.widen(y.index)])
+                            && leaving_row(m, c, ids, w, y) == None {
+                            ir.map_insert(mut w.lent_values, x.index, true)
+                        }
+                    }
+                }
+                release_leaving(mut w, mark, held, row)
+            } else {
+                leave_block(m, c, ids, mut w, tail, mark, before, held, row)?
+            }
+        }
+    }
+    w.view_expr = saved_view
+    w.output_live = outer
+    let Some(ended) = ir.pop(mut w.loops) else {
+        return Error(Expression(x.index))
+    }
+    if !yields_value {
+        if let Some(left) = ended.frame && left.exit != check.NONE {
+            if !w.terminated {
+                jump(mut w, left.exit)
+            }
+            start(mut w, left.exit, 0)
+        }
+        if !w.terminated {
+            end_since(c, mut w, from, check.NONE, check.NONE)
+        }
+        return Ok(check.NONE)
+    }
+    let Some(mut last) = ir.pop(mut w.yields) else {
+        return Error(Expression(x.index))
+    }
+    if last.join.block == None {
+        if w.terminated {
+            return Ok(check.NONE)
+        }
+        let made = given(m, c, ids, mut w, t, v, output)?
+        end_since(c, mut w, from, made, check.NONE)
+        return Ok(made)
+    }
+    if !w.terminated {
+        let end_expr = option.unwrap_or(tail, x)
+        let tail_val = if !w.normal {
+            let kept = kept_copy(c, ids, mut w, t, v)
+            end_since(c, mut w, from, kept, check.NONE)
+            kept
+        } else if copied_tail {
+            v
+        } else {
+            branch_value(m, c, ids, mut w, end_expr, t, v, dest)
+        }
+        if w.normal {
+            give_leg(m, c, ids, mut w, mut last.join, end_expr, tail_val)?
+        } else {
+            leg(mut w, mut last.join, tail_val)?
+        }
+    }
+    joined(m, c, ids, mut w, last.join)
 }
 
 // Record the owners above `mark` that the new `local` reads and does not own, with those that the

@@ -779,3 +779,283 @@ fn record_lent_to_a_callback_keeps_what_its_views_show() -> Result[(), String] {
     let _ = verify_destructure_recipe(do_recipe_wrapper(body))?
     Ok(())
 }
+
+// Labeled blocks in packed/closed lowering support early `break 'label` (both unit and
+// value-producing with owned-local cleanup), preserve dead/live tails, and never capture
+// unlabeled `break` or `continue` meant for an enclosing loop.
+@test
+fn recipe_supports_labeled_blocks_and_loop_targeting() -> Result[(), String] {
+    let body =
+        #|type Pair { first: String, second: String }
+        #|fn unit_block(skip: bool) -> u64 {
+        #|    let mut acc = 1u64
+        #|    'step: {
+        #|        let owned = string.from("temp-unit")
+        #|        if skip {
+        #|            acc += string.byte_len(owned)
+        #|            break 'step
+        #|        }
+        #|        acc += 3
+        #|    }
+        #|    acc
+        #|}
+        #|fn build_pair(take a: Option[String], take b: Option[String]) -> Option[Pair] {
+        #|    'finish: {
+        #|        let first = match take a {
+        #|            Some(take s) => take s,
+        #|            None => break 'finish None,
+        #|        }
+        #|        let second = match take b {
+        #|            Some(take s) => take s,
+        #|            None => break 'finish None,
+        #|        }
+        #|        Some(Pair(first: take first, second: take second))
+        #|    }
+        #|}
+        #|fn nested_and_dead_tail(mode: u64) -> u64 {
+        #|    let outer_val: u64 = 'outer: {
+        #|        let s1 = string.from("outer-owned")
+        #|        let inner_val: u64 = 'inner: {
+        #|            let s2 = string.from("inner-owned")
+        #|            if mode == 0 {
+        #|                break 'outer string.byte_len(s1) + string.byte_len(s2)
+        #|            }
+        #|            if mode == 1 {
+        #|                break 'inner 7u64
+        #|            }
+        #|            break 'inner 13u64
+        #|        }
+        #|        inner_val + 1
+        #|    }
+        #|    outer_val
+        #|}
+        #|fn loop_targeting() -> u64 {
+        #|    let mut sum = 0u64
+        #|    for i in 0u64 .. 10 {
+        #|        'iter: {
+        #|            let held = string.from("loop-item")
+        #|            if i == 1 {
+        #|                sum += 100
+        #|                break 'iter
+        #|            }
+        #|            if i == 2 {
+        #|                continue
+        #|            }
+        #|            if i == 5 {
+        #|                break
+        #|            }
+        #|            sum += i + string.byte_len(held) - string.byte_len(held)
+        #|        }
+        #|        sum += 1
+        #|    }
+        #|    let found: u64 = loop {
+        #|        'probe: {
+        #|            let held = string.from("probe")
+        #|            if sum > 0 {
+        #|                break string.byte_len(held)
+        #|            }
+        #|            break 'probe
+        #|        }
+        #|    }
+        #|    sum + found
+        #|}
+        #|fn compute() -> u64 {
+        #|    let u = unit_block(true) + unit_block(false)
+        #|    let p1 = match build_pair(Some(string.from("ab")), Some(string.from("cde"))) {
+        #|        Some(p) => string.byte_len(p.first) + string.byte_len(p.second),
+        #|        None => 0,
+        #|    }
+        #|    let p2 = match build_pair(Some(string.from("dropped")), None) {
+        #|        Some(_) => 999u64,
+        #|        None => 1u64,
+        #|    }
+        #|    let n = nested_and_dead_tail(0) + nested_and_dead_tail(1) + nested_and_dead_tail(2)
+        #|    let l = loop_targeting()
+        #|    u + p1 + p2 + n + l
+        #|}
+        #|
+    // u = (1 + 9) + (1 + 3) = 14
+    // p1 = 2 + 3 = 5, p2 = 1
+    // n = (11 + 11) + (7 + 1) + (13 + 1) = 22 + 8 + 14 = 44
+    // l: i=0 -> +0 +1; i=1 -> +100 (break 'iter) +1; i=2 -> continue; i=3 -> +3 +1; i=4 -> +4 +1;
+    //    i=5 -> break; sum = 111; found = 5 -> l = 116
+    // total = 14 + 5 + 1 + 44 + 116 = 180
+    let ran = rn_run(do_native_wrapper(body))
+    let Some(ws) = clone(ran.result) else {
+        fail("native failed: \(ran.label)")
+    }
+    if ws[0] != 180 || ran.leaked != 0 {
+        fail("got \(ws[0]), leaked \(ran.leaked)")
+    }
+    let _ = verify_destructure_recipe(do_recipe_wrapper(body))?
+    let eval = do_eval_probe("labeled_block", body)
+    if let DoOk(got) = eval {
+        if got != 180 {
+            return Error("packed VM got \(got), want 180")
+        }
+    } else {
+        return Error("packed VM did not return a value")
+    }
+    Ok(())
+}
+
+fn verify_destructure_recipe_with_std(d: Dir, source_text: String) -> Result[u64, String] waits {
+    let mut manifest = string.new()
+    std.file.read_string(d, mut manifest, "hirsel.hdata") ?=> |_| "cannot read hirsel.hdata"
+
+    let mut raw: Bytes = list.new()
+    let mut names: List[String] = list.new()
+    let mut ends: List[u64] = list.new()
+    let mut rest = string.from(manifest)
+    while let Some((_, after)) = string.split_once(rest, "        (\"") {
+        let Some((path, mid)) = string.split_once(after, "\", \"") else {
+            return Error("std manifest row lacks module")
+        }
+        let Some((module, following)) = string.split_once(mid, "\"") else {
+            return Error("std manifest row does not end")
+        }
+        if string.ends_with(path, ".hirsel") && fl_keep_std_module(module) {
+            let mut body = string.new()
+            std.file.read_string(d, mut body, path) ?=> |_| "cannot read \(path)"
+            list.push(mut names, "std.\(module)")
+            list.append(mut raw, string.as_bytes(body))
+            list.push(mut ends, list.len(raw))
+        }
+        rest = string.from(following)
+    }
+    list.push(mut names, string.from("app"))
+    list.append(mut raw, string.as_bytes(source_text))
+    list.push(mut ends, list.len(raw))
+
+    let mut reads = check.recipe_reads()
+    let mut m = match check.read_resident(
+        take raw,
+        names,
+        ends,
+        16777216,
+        false,
+        check.source_reads(false),
+        mut reads,
+    ) {
+        Ok(take read) => take read,
+        Error(_) => return Error("cannot read the recipe's sources"),
+    }
+    let mut c = match check.check(mut m) {
+        Ok(take checked) => take checked,
+        Error(r) => return Error("check(\(r.span.start)): \(r.message)"),
+    }
+    check.link_recipe_ops(m, mut c)?
+    let Some(entry) = c.entry else {
+        return Error("missing entry")
+    }
+    let groups = match closed.normalized_program(m, c, entry) {
+        Ok(take gs) => take gs,
+        Error(why) => return Error("normalized_program: \(why)"),
+    }
+    let limits = admission.publication.Limits(
+        recipe_bytes: 268435456,
+        closure_objects: 4096,
+        object_bytes: 67108864,
+        decoded_bytes: 67108864,
+        members: 8192,
+        edges: 65536,
+        nesting: 128,
+    )
+    let mut count = 0u64
+    for g in 0u64 .. list.len(groups) {
+        let ga = view groups[g]
+        for i in 0u64 .. list.len(ga) {
+            if list.len(ga[i].body) < 10
+                || list.slice(ga[i].body, 0, 10) != b"HIRBODY\x00\x17\x00" {
+                return Error("expected v23 HIRBODY magic")
+            }
+            let mut d_admit = admission.publication.debit(limits, [0; 32])
+            if let Error(e) = admission.publication.verify_body(ga[i].body, mut d_admit) {
+                return Error("verify_body: \(admission.publication.publication_error(e))")
+            }
+            count += 1
+        }
+    }
+    if count == 0 {
+        return Error("expected at least one normalized member")
+    }
+    Ok(count)
+}
+
+// End-to-end packed-program admission law for structural std.json codecs:
+// exercises json-output omit-if-absent `continue` inside `for f in c.fields()`,
+// json-direct `slots.finish()` on both opaque and non-opaque owned types,
+// and `std.json.Plan[T]` / `std.json.mapped`.
+@test
+fn recipe_admits_std_json_typed_and_mapped_structural_codecs(d: Dir) -> Result[(), String] waits {
+    let body =
+        #|pub opaque type Token: codec + readable + buildable via String(to: expose_token, from: admit_token) {
+        #|    value: String,
+        #|}
+        #|fn expose_token(x: Token) -> View[String] in x { view x.value }
+        #|fn admit_token(take s: String) -> Result[Token, ()] {
+        #|    if string.byte_len(s) == 0 { Error(()) } else { Ok(Token(value: take s)) }
+        #|}
+        #|pub type Action: codec = Ping | Deploy(target: Token, tag: Option[String])
+        #|pub type Envelope: codec {
+        #|    id: Token,
+        #|    action: Action,
+        #|    note: Option[String],
+        #|    retry_count: u64,
+        #|}
+        #|fn roundtrip(fmt: std.json.Format[Envelope], x: Envelope) -> Result[(String, Envelope), ()] {
+        #|    let mut out = string.new()
+        #|    let Ok(()) = std.json.push_typed(mut out, fmt, x) else { return Error(()) }
+        #|    let Ok(take decoded) = std.json.from_string(fmt, out, 65536) else { return Error(()) }
+        #|    Ok((take out, take decoded))
+        #|}
+        #|fn compute() -> u64 {
+        #|    let Ok(take tok) = admit_token(string.from("tok-1")) else { return 1 }
+        #|    let Ok(take tgt) = admit_token(string.from("srv-a")) else { return 2 }
+        #|    let env_omitted = Envelope(
+        #|        id: clone(tok),
+        #|        action: Deploy(target: clone(tgt), tag: None),
+        #|        note: None,
+        #|        retry_count: 3,
+        #|    )
+        #|    let env_full = Envelope(
+        #|        id: take tok,
+        #|        action: Deploy(target: take tgt, tag: Some(string.from("v2"))),
+        #|        note: Some(string.from("ready")),
+        #|        retry_count: 7,
+        #|    )
+        #|    let Ok(fmt_typed) = std.json.typed::[Envelope]() else { return 3 }
+        #|    let Ok((_, dec_typed)) = roundtrip(fmt_typed, clone(env_full)) else { return 4 }
+        #|    if dec_typed.retry_count != 7 { return 5 }
+        #|    let Ok(fmt_interop) = std.json.interop::[Envelope](RejectUnknown) else { return 6 }
+        #|    let Ok((wire_omitted, dec_omitted)) = roundtrip(fmt_interop, clone(env_omitted)) else {
+        #|        return 7
+        #|    }
+        #|    if string.contains(wire_omitted, "\"note\"") { return 8 }
+        #|    if dec_omitted.note != None || dec_omitted.retry_count != 3 { return 9 }
+        #|    let plan: std.json.Plan[Envelope] = std.json.checked::[Envelope](
+        #|        CamelCase,
+        #|        [Rename(owner: "Envelope", member: "note", external: "remark")],
+        #|    )
+        #|    let Ok(fmt_mapped) = std.json.mapped(RejectUnknown, plan) else { return 10 }
+        #|    let Ok((wire_mapped, dec_mapped)) = roundtrip(fmt_mapped, env_full) else {
+        #|        return 11
+        #|    }
+        #|    if !string.contains(wire_mapped, "\"remark\":\"ready\"") { return 12 }
+        #|    if !string.contains(wire_mapped, "\"retryCount\":7") { return 13 }
+        #|    if dec_mapped.note != Some(string.from("ready")) { return 14 }
+        #|    let bad = "{\"id\":\"\",\"action\":\"Ping\",\"retryCount\":1}"
+        #|    if let Ok(_) = std.json.from_string(fmt_mapped, bad, 65536) { return 15 }
+        #|    42
+        #|}
+        #|
+    let ran = fl_run_with_std(d, "", do_native_wrapper(clone(body)))?
+    let Some(ws) = clone(ran.result) else {
+        fail("native failed: \(ran.label)")
+    }
+    if ws[0] != 42 || ran.leaked != 0 {
+        fail("got \(ws[0]), leaked \(ran.leaked)")
+    }
+    let _ = verify_destructure_recipe_with_std(d, do_recipe_wrapper(body))?
+    Ok(())
+}
