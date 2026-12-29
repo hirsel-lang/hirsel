@@ -1664,6 +1664,20 @@
     lea r9, [rax - 1]
     cmp r9, LIST_STORAGE_LIMIT
     jae .Lapart
+    # MEM-28: the first storage stays behind on growth to at least max(2*count, 4).
+    # Only a narrower logical width needs checking, so the product is at most 4*480.
+    cmp rdi, r8
+    jbe .Lone_fits
+    lea r10, [rsi+rsi]
+    mov r11d, 4
+    cmp r10, r11
+    cmovb r10, r11
+    imul r10, r8
+    add r10, 7
+    and r10, -8
+    cmp rax, r10
+    ja .Lapart
+.Lone_fits:
     lea r9, [rax + LIST_STORAGE]
     mov rax, rsi
     mul r8

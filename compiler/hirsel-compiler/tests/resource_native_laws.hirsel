@@ -49,8 +49,8 @@ type RnVm {
     lists: Option[RnLists]
 }
 
-// Set, a new list keeps up to RN_INSIDE bytes of elements behind its header, as one block of
-// the native heap does. `detaches` more of them may move apart before memory runs out. A freed
+// Set, a new list may keep its elements behind its header as on the native heap.
+// `detaches` more of them may move apart before memory runs out. A freed
 // header leaves whether it held its elements, its capacity and its charge in `released`, and a
 // sent item its first `width` words in `sent`.
 type RnLists {
@@ -60,6 +60,7 @@ type RnLists {
     released: List[(bool, u64, u64)]
 }
 
+// Extra room for the handover tests that also force separate list_new and reserve calls together.
 const RN_INSIDE: u64 = 256
 
 // The charge word of a list whose elements are inside, which only the runtime may write.
@@ -90,19 +91,21 @@ fn rn_one_block(
     }
     if ir.spelled(b, r, "list_reserve") {
         assert(list.len(args) == 6)
-        if rn_load(vm, args[0]) == 0 && args[2] * args[1] <= RN_INSIDE {
+        let capacity = RN_INSIDE / order.max(1, args[1])
+        if rn_load(vm, args[0]) == 0
+            && args[2] <= capacity
+            && lower.list_storage_fits(args[1], capacity, args[3]) {
             let data = args[0] + native.LIST_STORAGE
-            for (i, word) in [(0u64, data), (1u64, args[2]), (2u64, RN_INSIDE / args[1])] {
+            for (i, word) in [(0u64, data), (1u64, args[2]), (2u64, capacity)] {
                 rn_store(mut vm, args[0] + 8 * i, word)
             }
             rn_store(mut vm, args[0] + 24, RN_INSIDE_CHARGE)
             return Some(Some([data]))
         }
     }
-    if ir.spelled(b, r, "list_one_block") && args[1] != 0 && args[0] <= RN_INSIDE / args[1] {
-        if args[0] == 0 {
-            return None
-        }
+    if ir.spelled(b, r, "list_one_block")
+        && args[3] <= 32
+        && lower.list_storage_fits(args[0], args[1], args[2]) {
         let header = rn_alloc(mut vm, native.LIST_STORAGE + args[0] * args[1])
         for (
             i,
@@ -587,7 +590,9 @@ fn rn_runtime(mut vm: RnVm, b: ir.Body, r: ir.Range, args: List[u64]) -> Option[
             let charge = (grown * args[3] + 7) / 8 * 8
             at = rn_charged(mut vm, grown * size, charge)?[0]
             rn_copy(mut vm, at, data, len * size)
-            if cap > 0 {
+            if rn_inside(vm, l) {
+                assert(cap * size <= charge)
+            } else if cap > 0 {
                 rn_free(mut vm, data)
             }
             rn_store(mut vm, l, at)
@@ -3326,6 +3331,100 @@ fn native_list_reserve_keeps_the_prefix_and_propagates_capacity() -> Result[(), 
         #|}
     assert(twins(swap(held, "reserve(mut b", "reserve(mut a"), held, "`a` is viewed"))
     Ok(())
+}
+
+@test
+fn list_storage_sharing_changes_at_the_first_charge_covering_the_bytes() {
+    // The last insufficient charge is the multiple of eight strictly below the storage.
+    for stride in 1u64 .. 481 {
+        for n in 1u64 .. 480 / stride + 1 {
+            let below = (stride * n - 1) / 8 * 8
+            let last = below / order.max(4, n + n)
+            assert(!lower.list_storage_fits(stride, n, last))
+            assert(lower.list_storage_fits(stride, n, last + 1))
+        }
+        assert(!lower.list_storage_fits(stride, 480 / stride + 1, stride))
+    }
+    assert(!lower.list_storage_fits(0, 1, 1))
+    assert(!lower.list_storage_fits(1, 0, 1))
+    assert(!lower.list_storage_fits(int.U64_MAX, 2, 1))
+    assert(!lower.list_storage_fits(2, int.U64_MAX, 1))
+}
+
+@test
+fn native_list_first_storage_is_covered_after_push_reserve_and_append() {
+    let source =
+        #|type Flags: plain {
+        #|    ver: Option[u64],
+        #|    a1: bool, a2: bool, a3: bool, a4: bool, a5: bool, a6: bool, a7: bool, a8: bool,
+        #|    b1: bool, b2: bool, b3: bool, b4: bool, b5: bool, b6: bool, b7: bool, b8: bool,
+        #|    c1: bool, c2: bool, c3: bool, c4: bool, c5: bool, c6: bool, c7: bool, c8: bool,
+        #|    d1: bool, d2: bool, d3: bool, d4: bool, d5: bool, d6: bool, d7: bool, d8: bool
+        #|}
+        #|fn one() -> List[Option[Ip]] { list.with_capacity(1) }
+        #|fn six() -> List[Option[Ip]] { list.with_capacity(6) }
+        #|fn flags() -> List[Flags] { list.with_capacity(1) }
+        #|fn narrow() -> Bytes { list.with_capacity(480) }
+        #|fn wide(n: u64) -> List[Flags] { list.with_capacity(n) }
+        #|fn ips(n: u64, op: u64) -> List[Option[Ip]] {
+        #|    let mut xs: List[Option[Ip]] = list.with_capacity(n)
+        #|    let x = Some(V4(1u8, 2u8, 3u8, 4u8))
+        #|    for _ in 0u64 .. n { list.push(mut xs, x) }
+        #|    if op == 1 { list.push(mut xs, x) }
+        #|    if op == 2 { list.reserve(mut xs, 1) }
+        #|    if op == 3 { list.append(mut xs, [x]) }
+        #|    take xs
+        #|}
+        #|fn main() -> u64 { 0 }
+        #|
+    let (m, c, bodies) = wf_lower(source)
+    for (name, shared) in [("one", true), ("six", false), ("flags", false), ("narrow", true)] {
+        let b = view bodies[wf_fn_index(m, name)]
+        assert(rn_has_runtime(b, "list_one_block") == shared, name)
+        assert(rn_has_runtime(b, "list_reserve") != shared, name)
+    }
+    let mut flags = rn_lists(0, 0)
+    rn_statics(mut flags, c)
+    let h = option.unwrap(rn_body(mut flags, bodies, wf_fn_index(m, "wide"), [1]))[0]
+    assert(!rn_inside(flags, h) && map.len(flags.live) == 2)
+    assert(option.copied(map.get(flags.live, rn_load(flags, h) - 16)) == Some(16 + 272))
+    assert(rn_load(flags, native.LIMIT) == 48)
+    let ips = wf_fn_index(m, "ips")
+    for (
+        n,
+        next,
+        charge,
+        held,
+    ) in [(1u64, 4u64, 128u64, 80u64), (2u64, 4u64, 128u64, 0u64), (6u64, 12u64, 384u64, 0u64)] {
+        for op in 0u64 .. 4 {
+            let mut vm = rn_lists(0, 0)
+            rn_statics(mut vm, c)
+            let header = option.unwrap(rn_body(mut vm, bodies, ips, [n, op]))[0]
+            let inside = op == 0 && held != 0
+            let blocks = if inside {
+                1u64
+            } else {
+                2u64
+            }
+            let len = if op == 1 || op == 3 {
+                n + 1
+            } else {
+                n
+            }
+            let cap = if op == 0 {
+                n
+            } else {
+                next
+            }
+            assert(rn_inside(vm, header) == inside && map.len(vm.live) == blocks)
+            assert(rn_load(vm, header + 8) == len && rn_load(vm, header + 16) == cap)
+            let size = option.unwrap(option.copied(map.get(vm.live, header)))
+            assert(int.saturating_sub(size, native.LIST_STORAGE) == held)
+            if op != 0 {
+                assert(rn_load(vm, native.LIMIT) == charge && held <= charge)
+            }
+        }
+    }
 }
 
 @test
