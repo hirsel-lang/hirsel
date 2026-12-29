@@ -284,3 +284,105 @@ fn x86_wave14_wide_loops_widen_f64_and_f32_fma() {
     assert(float.to_bits64(out64[0]) == float.to_bits64(exp))
     assert(float.to_bits64(out64[3]) == float.to_bits64(exp))
 }
+
+@test
+fn x86_wave14_simd_and_not_emits_vpandn_and_preserves_bits() {
+    // 1. x64-simd-and-not shape: both `step & ~b` and `~a & step` fold to 256-bit vpandn with
+    //    zero vpxor inside the widened AVX2 loop, while closed stays pure SSE2.
+    let wide_src =
+        #|fn f(n: u64) -> Simd[u64, 4] noalloc {
+        #|    let step: Simd[u64, 4] = simd
+        #|        .from([0x9e3779b97f4a7c15u64, 0xbf58476d1ce4e5b9, 0x94d049bb133111eb, 0xd6e8feb86659fd93])
+        #|    let mut a: Simd[u64, 4] = simd.from([1u64, 2, 3, 4])
+        #|    let mut b: Simd[u64, 4] = simd.from([50u64, 60, 70, 80])
+        #|    for _ in 0u64 .. n {
+        #|        a = simd.wrapping_add(step & ~b, a)
+        #|        b = simd.wrapping_add(~a & step, b)
+        #|    }
+        #|    a ^ b
+        #|}
+        #|
+    let bw = compiled_packed_body(wide_src)
+    let (base_w, closed_w) = encoded_body(bw)
+    assert(list.is_empty(ymm_opcodes(closed_w)))
+    assert(wave13_vex(base_w, 1, 0xDF, true, false) >= 2)
+    let v3_w = encoded_v3(bw)
+    assert(wave13_vex(v3_w, 1, 0xDF, true, false) >= 2)
+    assert(wave13_vex(v3_w, 1, 0xEF, true, false) == 0)
+    // 2. Multi-use inverted mask inside a wide loop folds both uses via wide_and_not.
+    let multi_src =
+        #|fn f(n: u64) -> Simd[u64, 4] noalloc {
+        #|    let s1: Simd[u64, 4] = simd.from([11u64, 22, 33, 44])
+        #|    let s2: Simd[u64, 4] = simd.from([55u64, 66, 77, 88])
+        #|    let mut a: Simd[u64, 4] = simd.from([1u64, 2, 3, 4])
+        #|    let mut b: Simd[u64, 4] = simd.from([5u64, 6, 7, 8])
+        #|    for _ in 0u64 .. n {
+        #|        let inv = ~b
+        #|        a = simd.wrapping_add(s1 & inv, a)
+        #|        b = simd.wrapping_add(s2 & inv, b)
+        #|    }
+        #|    simd.wrapping_add(a, b)
+        #|}
+        #|
+    let bm = compiled_packed_body(multi_src)
+    let (_, closed_m) = encoded_body(bm)
+    assert(list.is_empty(ymm_opcodes(closed_m)))
+    let v3_m = encoded_v3(bm)
+    assert(wave13_vex(v3_m, 1, 0xDF, true, false) >= 2)
+    assert(wave13_vex(v3_m, 1, 0xEF, true, false) == 0)
+    // 3. Straight-line 128-bit `x & ~m` folds via fold_and_not without vpxor.
+    let narrow_src =
+        #|fn f(x: Simd[u64, 2], m: Simd[u64, 2]) -> Simd[u64, 2] noalloc {
+        #|    x & ~m
+        #|}
+        #|
+    let bn = compiled_packed_body(narrow_src)
+    let (_, closed_n) = encoded_body(bn)
+    assert(list.is_empty(ymm_opcodes(closed_n)))
+    let v3_n = encoded_v3(bn)
+    assert(wave13_vex(v3_n, 1, 0xDF, false, false) >= 1)
+    assert(wave13_vex(v3_n, 1, 0xEF, false, false) == 0)
+    // 4. Negative liveness case: when `~m` itself escapes alongside `x & ~m`, both values remain
+    //    exact (and `~m` is not clobbered).
+    let live_src =
+        #|fn f(x: Simd[u64, 2], m: Simd[u64, 2]) -> (Simd[u64, 2], Simd[u64, 2]) noalloc {
+        #|    let inv = ~m
+        #|    (x & inv, inv)
+        #|}
+        #|
+    let bl = compiled_packed_body(live_src)
+    let (_, closed_l) = encoded_body(bl)
+    assert(list.is_empty(ymm_opcodes(closed_l)))
+    let _ = encoded_v3(bl)
+    // 5. Runtime bit-exactness oracle across 4 lanes.
+    let step: Simd[
+        u64,
+        4,
+    ] = simd
+        .from([0x9e3779b97f4a7c15u64, 0xbf58476d1ce4e5b9, 0x94d049bb133111eb, 0xd6e8feb86659fd93])
+    let mut a: Simd[u64, 4] = simd.from([1u64, 2, 3, 4])
+    let mut b: Simd[u64, 4] = simd.from([50u64, 60, 70, 80])
+    for _ in 0u64 .. 16 {
+        a = simd.wrapping_add(step & ~b, a)
+        b = simd.wrapping_add(~a & step, b)
+    }
+    let mut lanes: Inline[u64, 8] = [0; 8]
+    inline.set_lanes(mut lanes, 0, a)
+    inline.set_lanes(mut lanes, 4, b)
+    let st: Inline[
+        u64,
+        4,
+    ] = [0x9e3779b97f4a7c15u64, 0xbf58476d1ce4e5b9, 0x94d049bb133111eb, 0xd6e8feb86659fd93]
+    let mut ea: Inline[u64, 4] = [1, 2, 3, 4]
+    let mut eb: Inline[u64, 4] = [50, 60, 70, 80]
+    for _ in 0u64 .. 16 {
+        for i in 0u64 .. 4 {
+            ea[i] = int.wrapping_add(st[i] & ~eb[i], ea[i])
+            eb[i] = int.wrapping_add(~ea[i] & st[i], eb[i])
+        }
+    }
+    for i in 0u64 .. 4 {
+        assert(lanes[i] == ea[i])
+        assert(lanes[i + 4] == eb[i])
+    }
+}

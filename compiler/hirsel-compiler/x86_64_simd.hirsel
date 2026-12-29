@@ -2096,6 +2096,111 @@ fn interleave_halves(mut p: machine.Plan, mut scratch: BackendScratch) {
             scratch.tail.block = int.U64_MAX
         }
     }
+    fold_and_not(mut p, mut into, mut ins, mut scratch)
+}
+
+// Fold `and(other, xor(mask, ones))` into `andnot(mask, other)` when `mask` stays intact up to
+// the `and` and nothing else reads the inverted temporary.
+fn fold_and_not(
+    mut p: machine.Plan,
+    mut into: List[Option[HalfFacts]],
+    mut ins: List[u64],
+    mut scratch: BackendScratch,
+) {
+    let mut facts_ready = false
+    for i in 0u64 .. list.len(p.blocks) {
+        let mut changed = false
+        for j in 0u64 .. list.len(p.blocks[i].ops) {
+            let ops = view p.blocks[i].ops
+            let machine.Pack(
+                op: machine.PackXor,
+                count: None,
+                dst: x,
+                left: l,
+                right: r,
+            ) = ops[j] else {
+                continue
+            }
+            if x < 16 || l < 16 || r < 16 {
+                continue
+            }
+            if !facts_ready {
+                into = half_facts(p)
+                facts_ready = true
+            }
+            let Some(start) = into[i] else {
+                break
+            }
+            let f = half_facts_before(p, ops, start, j)
+            let mask = if f.ones & reg_bit(r) != 0 {
+                l
+            } else if f.ones & reg_bit(l) != 0 {
+                r
+            } else {
+                continue
+            }
+            let xbit = reg_bit(x)
+            let mbit = reg_bit(mask)
+            let mut found: Option[(u64, u8, u8)] = None
+            let mut m = j + 1
+            while m < list.len(ops) {
+                let o = ops[m]
+                if silent(o) {
+                    m += 1
+                    continue
+                }
+                if let machine.Pack(
+                    op: machine.PackAnd,
+                    count: None,
+                    dst: d,
+                    left: u,
+                    right: v,
+                ) = o && d >= 16 && u >= 16 && v >= 16 && ((u == x) != (v == x)) {
+                    let other = if u == x {
+                        v
+                    } else {
+                        u
+                    }
+                    found = Some((m, d, other))
+                    break
+                }
+                if leaves_registers(o) {
+                    break
+                }
+                if let machine.Branch(..) | machine.Jump(..) | machine.Ret | machine.Trap = o {
+                    break
+                }
+                let (reads, _) = reg_effect(p, ops, m)
+                let writes = scratched(p, ops, m)
+                if (reads | writes) & xbit != 0 || writes & mbit != 0 {
+                    break
+                }
+                m += 1
+            }
+            let Some((k, d, other)) = found else {
+                continue
+            }
+            if d != x {
+                if list.is_empty(ins) {
+                    find_live_ins(p, mut ins, mut scratch)
+                    scratch.tail.block = int.U64_MAX
+                }
+                if live_at(p, ins, mut scratch.tail, i, k + 1) & xbit != 0 {
+                    continue
+                }
+            }
+            p.blocks[i].ops[j] = machine.Term
+            p.blocks[i].ops[
+                k
+            ] = machine.Pack(op: machine.PackAndNot, count: None, dst: d, left: mask, right: other)
+            scratch.tail.block = int.U64_MAX
+            changed = true
+        }
+        if changed {
+            remove_terms(mut p.blocks[i].ops)
+            scratch.tail.block = int.U64_MAX
+        }
+    }
 }
 
 fn pack_step(
@@ -2320,10 +2425,12 @@ type HalfFacts: plain + key {
     zip_low: u64,
     zip_high: u64,
     zip: u64,
+    // Every bit of the register is set (all 64 bits for a GPR, all 128 bits for a vector).
+    ones: u64,
 }
 
 fn no_half_facts() -> HalfFacts {
-    HalfFacts(short: 0, zero: 0, full: 0, first: 0, zip_low: 0, zip_high: 0, zip: 0)
+    HalfFacts(short: 0, zero: 0, full: 0, first: 0, zip_low: 0, zip_high: 0, zip: 0, ones: 0)
 }
 
 // Whether `o` may change registers its own operands do not name.
@@ -2479,12 +2586,15 @@ fn half_facts_after(p: machine.Plan, f: HalfFacts, ops: List[machine.Op], j: u64
         zip_low: f.zip_low & ~gone,
         zip_high: f.zip_high & ~gone,
         zip: f.zip & ~gone,
+        ones: f.ones & ~gone,
     )
     if let machine.Imm(dst: d, bits: n) = ops[j] {
         if n == 0x0B0A030209080100 {
             out.zip_low |= reg_bit(d)
         } else if n == 0x0F0E07060D0C0504 {
             out.zip_high |= reg_bit(d)
+        } else if d < 16 && n == int.U64_MAX {
+            out.ones |= reg_bit(d)
         }
     } else if let machine.Move(dst: machine.Reg(d), src: machine.Reg(s))
         | machine.MovePack(dst: machine.Reg(d), src: machine.Reg(s)) = ops[j] {
@@ -2494,17 +2604,38 @@ fn half_facts_after(p: machine.Plan, f: HalfFacts, ops: List[machine.Op], j: u64
         if f.zip_high & reg_bit(s) != 0 {
             out.zip_high |= reg_bit(d)
         }
-        if let machine.MovePack(..) = ops[j] && f.zip & reg_bit(s) != 0 {
+        if let machine.MovePack(..) = ops[j] {
+            if f.zip & reg_bit(s) != 0 {
+                out.zip |= reg_bit(d)
+            }
+            if d >= 16 && s >= 16 && f.ones & reg_bit(s) != 0 {
+                out.ones |= reg_bit(d)
+            }
+        } else if d < 16 && s < 16 && f.ones & reg_bit(s) != 0 {
+            out.ones |= reg_bit(d)
+        }
+    } else if let machine.Pack(op: machine.PackOnes, dst: d, ..) = ops[j] && d >= 16 {
+        out.ones |= reg_bit(d)
+    } else if let machine.Pack(op: op, count: None, dst: d, left: l, right: r) = ops[j] && d >= 16 {
+        if (op == machine.PackJoin || op == machine.PackLowLow)
+            && f.zip_low & reg_bit(l) != 0
+            && f.zip_high & reg_bit(r) != 0 {
             out.zip |= reg_bit(d)
         }
-    } else if let machine.Pack(
-        op: machine.PackJoin | machine.PackLowLow,
-        count: None,
-        dst: d,
-        left: l,
-        right: r,
-    ) = ops[j] && f.zip_low & reg_bit(l) != 0 && f.zip_high & reg_bit(r) != 0 {
-        out.zip |= reg_bit(d)
+        if op == machine.PackJoin && f.ones & reg_bit(l) != 0 && f.ones & reg_bit(r) != 0 {
+            out.ones |= reg_bit(d)
+        } else if (
+            op == machine.PackSplatI8
+                || op == machine.PackSplatI16
+                || op == machine.PackSplatI32
+                || op == machine.PackSplatI64
+        )
+            && l < 16
+            && f.ones & reg_bit(l) != 0 {
+            out.ones |= reg_bit(d)
+        } else if op == machine.PackSplatI64 && l >= 16 && f.ones & reg_bit(l) != 0 {
+            out.ones |= reg_bit(d)
+        }
     }
     if let machine.Move(dst: machine.Reg(d), src: machine.Reg(s)) = ops[j] {
         if f.first & reg_bit(s) != 0 {
@@ -2552,6 +2683,7 @@ fn half_facts_reach(
         zip_low: old.zip_low & next.zip_low,
         zip_high: old.zip_high & next.zip_high,
         zip: old.zip & next.zip,
+        ones: old.ones & next.ones,
     )
     if common == old {
         return false
@@ -4773,6 +4905,38 @@ fn mask_end(ops: List[machine.Op], start: u64) -> Option[MaskEnd] {
     Some(MaskEnd(lo: l, hi: h, dst: d, temp: s, end: at))
 }
 
+fn ymm_ones(halves: List[HalfValue], x: u64, ones: u64) -> bool {
+    match halves[x] {
+        IncomingHalf(r) => ones & reg_bit(r + 16) != 0,
+        ComputeHalf(machine.PackOnes, None, _, _) => true,
+        ConstHalf(op, _, bits) => {
+            op == machine.PackSplatI8 && bits & 0xFF == 0xFF
+                || op == machine.PackSplatI16 && bits & 0xFFFF == 0xFFFF
+                || op == machine.PackSplatI32 && bits & 0xFFFFFFFF == 0xFFFFFFFF
+                || op == machine.PackSplatI64 && bits == int.U64_MAX
+        }
+        x86_64.SlotHalf(..)
+            | x86_64.ReadHalf(..)
+            | x86_64.ReadWord(..)
+            | x86_64.ExtractWord(..)
+            | x86_64.SplatHalf(..)
+            | x86_64.ComputeHalf(..) => false,
+    }
+}
+
+fn ymm_not(halves: List[HalfValue], x: u64, ones: u64) -> Option[u64] {
+    let ComputeHalf(machine.PackXor, None, a, b) = halves[x] else {
+        return None
+    }
+    if ymm_ones(halves, b, ones) {
+        Some(a)
+    } else if ymm_ones(halves, a, ones) {
+        Some(b)
+    } else {
+        None
+    }
+}
+
 fn ymm_schedule(
     raw: List[machine.Op],
     live: u64,
@@ -4781,6 +4945,7 @@ fn ymm_schedule(
     words: bool,
     info: FrameInfo,
     mask: Option[MaskEnd],
+    ones: u64,
 ) -> Option[YmmPlan] {
     let mut y = YmmPlan(
         halves: [],
@@ -5255,6 +5420,18 @@ fn ymm_schedule(
                 if op == machine.PackOr && left == right {
                     regs[int.widen(d)] = left
                     continue
+                }
+                if op == machine.PackAnd && n == None && left != NO_YMM && right != NO_YMM {
+                    if let Some(m) = ymm_not(y.halves, left, ones) {
+                        regs[int.widen(d)] = list.len(y.halves)
+                        ir.push(mut y.halves, ComputeHalf(machine.PackAndNot, None, m, right))
+                        continue
+                    }
+                    if let Some(m) = ymm_not(y.halves, right, ones) {
+                        regs[int.widen(d)] = list.len(y.halves)
+                        ir.push(mut y.halves, ComputeHalf(machine.PackAndNot, None, m, left))
+                        continue
+                    }
                 }
                 regs[int.widen(d)] = list.len(y.halves)
                 let n = if op == machine.PackCanonicalF32 || op == machine.PackCanonicalF64 {
@@ -6765,6 +6942,7 @@ fn scan_ymm(
         YMM_CLEAR
     }
     let mut tail = no_live_tail()
+    let mut into: List[Option[HalfFacts]] = []
     let mut j = 0u64
     // Before `plain` a region ends at a constant, since the one that went on past it had to split.
     let mut plain = 0u64
@@ -7196,7 +7374,25 @@ fn scan_ymm(
                     info.isolated = false
                 }
                 let turned = frame && shuffle && stores > 2
-                if let Some(take y) = ymm_schedule(raw, live, keeps, turned, words, info, mask) {
+                let mut start_ones = 0u64
+                let mut has_and = false
+                for o in view raw {
+                    if let machine.Pack(op: machine.PackAnd, count: None, ..) = o {
+                        has_and = true
+                        break
+                    }
+                }
+                if has_and {
+                    if list.is_empty(into) {
+                        into = half_facts(p)
+                    }
+                    if let Some(entry) = into[i] {
+                        start_ones = half_facts_before(p, ops, entry, first).ones
+                    }
+                }
+                if let Some(
+                    take y,
+                ) = ymm_schedule(raw, live, keeps, turned, words, info, mask, start_ones) {
                     for k in before_mask .. end {
                         if !silent(ops[k]) {
                             ir.push(mut raw, ops[k])
