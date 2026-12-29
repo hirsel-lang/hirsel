@@ -213,27 +213,34 @@ pub fn enqueue(mut waiting: List[Pending], take row: Pending) {
 
 /// One timing per host. Count both active leases and in-flight requests, including
 /// those not yet visible to the picker. The picker enforces the global cap under lock.
-pub fn dispatch(
+/// Hosts in `owned_leases` are already reserved and paused by this sweep, so any row
+/// (whole-box or pinned) can run on them without consuming an additional lease.
+pub fn dispatch_sharded(
     waiting: List[Pending],
     running: List[fanout.HostAssignment],
-    reserved: List[String],
+    foreign_reserved: List[String],
+    owned_leases: List[String],
 ) -> Option[(u64, String)] {
-    let mut busy = clone(reserved)
-    let mut leases = list.len(reserved)
+    let mut busy = clone(foreign_reserved)
+    let mut leases = list.len(foreign_reserved)
+    for host in owned_leases {
+        if !list.contains(foreign_reserved, host) {
+            leases += 1
+        }
+    }
     for a in running {
         if a.workload_id == "fleet-deploy-full" {
             return None
         }
-        if a.needs_idle_box && !list.contains(reserved, a.host) {
+        if a.needs_idle_box
+            && !list.contains(foreign_reserved, a.host)
+            && !list.contains(owned_leases, a.host) {
             leases += 1
         }
         list.push(mut busy, clone(a.host))
     }
     for i in 0u64 .. list.len(waiting) {
         let row = view waiting[i]
-        if row.job.needs_idle_box && leases >= 2 {
-            continue
-        }
         if row.job.workload_id == "fleet-deploy-full" {
             if !list.is_empty(running) {
                 continue
@@ -251,16 +258,51 @@ pub fn dispatch(
         let preferred = view row.job.host
         if list.contains(row.eligible, preferred)
             && !list.contains(row.attempted, preferred)
-            && !list.contains(busy, preferred) {
+            && !list.contains(busy, preferred)
+            && (!row.job.needs_idle_box || list.contains(owned_leases, preferred) || leases < 2) {
             return Some((i, clone(preferred)))
         }
         for host in row.eligible {
-            if !list.contains(busy, host) && !list.contains(row.attempted, host) {
+            if !list.contains(busy, host)
+                && !list.contains(row.attempted, host)
+                && (!row.job.needs_idle_box || list.contains(owned_leases, host) || leases < 2) {
                 return Some((i, clone(host)))
             }
         }
     }
     None
+}
+
+pub fn dispatch(
+    waiting: List[Pending],
+    running: List[fanout.HostAssignment],
+    reserved: List[String],
+) -> Option[(u64, String)] {
+    dispatch_sharded(waiting, running, reserved, [])
+}
+
+/// Distinguish bounded transient contention (two foreign reservations or cooling-down
+/// cohort peers) from permanent unavailability (no candidates left, or every candidate
+/// already ready with no dispatchable job).
+pub fn should_wait_contention(
+    waiting_empty: bool,
+    candidates: List[String],
+    ready: List[String],
+    foreign_reserved: List[String],
+    stall_ns: u64,
+    foreign_budget_ns: u64,
+    idle_budget_ns: u64,
+) -> bool {
+    if waiting_empty || list.is_empty(candidates) {
+        return false
+    }
+    if list.len(foreign_reserved) >= 2 {
+        return stall_ns < foreign_budget_ns
+    }
+    if list.len(ready) < list.len(candidates) {
+        return stall_ns < idle_budget_ns
+    }
+    false
 }
 
 pub fn validate(expected: List[String], snapshot: Snapshot) -> Result[(), String] {
@@ -279,12 +321,16 @@ pub fn validate(expected: List[String], snapshot: Snapshot) -> Result[(), String
             if row.detail == "" || option.is_some(row.cpu) {
                 return Error("unattributed failure required for \(row.id)")
             }
-        } else if (row.status != "Measured" && row.status != "Cached")
-            || row.cpu != Some(clone(c.cpu))
-            || !list.contains(c.hosts, row.host)
-            || row.pinned == ""
-            || row.wall_ns == 0 {
-            return Error("inconsistent shard measurement for \(row.id)")
+        } else {
+            let host_ok = list.contains(c.hosts, row.host)
+                || (row.status == "Cached" && pcore.native_host(row.host))
+            if (row.status != "Measured" && row.status != "Cached")
+                || row.cpu != Some(clone(c.cpu))
+                || !host_ok
+                || row.pinned == ""
+                || row.wall_ns == 0 {
+                return Error("inconsistent shard measurement for \(row.id)")
+            }
         }
         list.push(mut seen, clone(row.id))
     }

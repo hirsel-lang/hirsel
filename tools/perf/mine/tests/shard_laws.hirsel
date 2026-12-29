@@ -444,3 +444,130 @@ fn only_a_whole_box_row_can_prepare_to_drain_a_busy_unreserved_machine() {
     p.host = "vm"
     assert(!shard.can_prepare(intel(), p, [], true))
 }
+
+@test
+fn owned_shard_leases_run_all_workloads_within_two_lease_cap() {
+    let mut whole = pending_row("http", "first", 120)
+    whole.job.needs_idle_box = true
+    whole.eligible = ["first", "late", "third"]
+    let mut pinned = pending_row("json", "late", 60)
+    pinned.eligible = ["first", "late", "third"]
+    // Two owned shard leases (`first`, `late`): both whole-box and pinned dispatch
+    // onto owned leases without exceeding the 2-lease cap.
+    assert(
+        shard.dispatch_sharded([clone(whole), clone(pinned)], [], [], ["first", "late"])
+            == Some((0u64, "first")),
+    )
+    let mut running_whole = clone(whole.job)
+    running_whole.host = "first"
+    assert(
+        shard.dispatch_sharded([clone(pinned)], [clone(running_whole)], [], ["first", "late"])
+            == Some((0u64, "late")),
+    )
+    // With 2 leases held (1 foreign + 1 owned), a whole-box row still runs on the owned
+    // lease, never on an unleased 3rd peer; a pinned row may still use a naturally idle 3rd peer.
+    let mut whole_third = clone(whole)
+    whole_third.eligible = ["third"]
+    assert(shard.dispatch_sharded([take whole_third], [], ["late"], ["first"]) == None)
+    assert(shard.dispatch_sharded([clone(whole)], [], ["late"], ["first"]) == Some((0u64, "first")))
+    let mut pinned_third = clone(pinned)
+    pinned_third.eligible = ["third"]
+    assert(
+        shard.dispatch_sharded([take pinned_third], [take running_whole], ["late"], ["first"])
+            == Some((0u64, "third")),
+    )
+}
+
+@test
+fn contention_wait_bounds_foreign_cap_and_stops_on_permanent_unavailability() {
+    let cands: List[String] = ["bazelbox-03", "bazelbox-04", "bazelbox-05"]
+    // Two foreign reservations: wait up to foreign budget (30m).
+    assert(shard.should_wait_contention(
+        false,
+        cands,
+        [],
+        ["bazelbox-03", "bazelbox-04"],
+        0,
+        1800,
+        600,
+    ))
+    assert(shard.should_wait_contention(
+        false,
+        cands,
+        [],
+        ["bazelbox-03", "bazelbox-04"],
+        1799,
+        1800,
+        600,
+    ))
+    assert(
+        !shard.should_wait_contention(
+            false,
+            cands,
+            [],
+            ["bazelbox-03", "bazelbox-04"],
+            1800,
+            1800,
+            600,
+        ),
+    )
+    // Partial readiness (< candidates): wait up to idle budget (10m).
+    assert(shard.should_wait_contention(false, cands, ["bazelbox-05"], [], 599, 1800, 600))
+    assert(!shard.should_wait_contention(false, cands, ["bazelbox-05"], [], 600, 1800, 600))
+    // Every candidate already ready or no candidates left: stop immediately.
+    assert(!shard.should_wait_contention(false, cands, cands, [], 0, 1800, 600))
+    assert(
+        !shard.should_wait_contention(false, [], [], ["bazelbox-03", "bazelbox-04"], 0, 1800, 600),
+    )
+    assert(
+        !shard.should_wait_contention(
+            true,
+            cands,
+            [],
+            ["bazelbox-03", "bazelbox-04"],
+            0,
+            1800,
+            600,
+        ),
+    )
+}
+
+@test
+fn validate_accepts_cached_row_from_identical_cpu_peer_outside_initial_cohort() {
+    let pool = pcore.NATIVE_HOSTS
+    let cpu = intel()
+    let cohort = shard.Cohort(cpu: clone(cpu), hosts: [clone(pool[1])])
+    let cached = shard.Snapshot(
+        schema: "hirsel.perf.shards/1",
+        cohort: clone(cohort),
+        total_wall_ns: 100,
+        shards: [shard.Span(host: clone(pool[1]), wall_ns: 100)],
+        rows: [
+            shard.Row(
+                id: "http",
+                assigned: clone(pool[1]),
+                host: clone(pool[2]),
+                cpu: Some(clone(cpu)),
+                pinned: "0",
+                wall_ns: 50,
+                status: "Cached",
+                detail: "sig",
+            ),
+        ],
+    )
+    assert(result.is_ok(shard.validate(["http"], clone(cached))))
+    // A Measured row from a host outside cohort.hosts is still rejected.
+    let mut bad_measured = clone(cached)
+    bad_measured.rows[0].status = "Measured"
+    assert(result.is_err(shard.validate(["http"], bad_measured)))
+    // A Cached row from a non-native host is rejected.
+    let mut bad_vm = clone(cached)
+    bad_vm.rows[0].host = "vm-host"
+    assert(result.is_err(shard.validate(["http"], bad_vm)))
+    // A Cached row from a different CPU fingerprint is rejected.
+    let mut amd = intel()
+    amd.signature = "AuthenticAMD:23:1:2"
+    let mut bad_cpu = clone(cached)
+    bad_cpu.rows[0].cpu = Some(take amd)
+    assert(result.is_err(shard.validate(["http"], bad_cpu)))
+}

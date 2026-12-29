@@ -1286,6 +1286,12 @@ fn publish_mine(
         put(d, "shards.json", model.measurement.json(snapshot))?
     }
     if commit == Commit {
+        match core.host.remove_tree(d, "reusable-cache") {
+            Ok(()) | Error(NotFound) => (),
+            Error(Denied | Exists | Closed | Other(_) | NoSpace) => {
+                return Error(Unavailable("cannot clear reusable-cache"))
+            },
+        }
         let mut current_ids: List[String] = []
         for row in rows {
             list.push(mut current_ids, clone(row.id))
@@ -1318,11 +1324,60 @@ fn publish_mine(
             )?
         }
     }
-    if let (Withhold(_), Some(_)) = (view commit, view publication) {
+    if let (Withhold(_), Some(pub_data)) = (view commit, view publication) {
         let prior = mine_dir(env.data, path, true)?
         put(prior, SWEEP_STATUS_FILE, need_text(d, SWEEP_STATUS_FILE, 1048576)?)?
         put(prior, "last_shard_attempt.json", need_text(d, "shards.json", 16777216)?)?
         put(prior, "last_shard_costs.json", need_text(d, "shard-attempts.json", 16777216)?)?
+        // Preserve verified clean receipts from a withheld sweep in a private cache
+        // subdir so the next retry sweep reuses them without altering published files.
+        match core.host.remove_tree(prior, "reusable-cache") {
+            Ok(()) | Error(NotFound) => (),
+            Error(Denied | Exists | Closed | Other(_) | NoSpace) => {
+                return Error(Unavailable("cannot clear prior reusable-cache"))
+            },
+        }
+        let mut has_measured = false
+        for meta in pub_data.snapshot.rows {
+            if (meta.status == "Measured" || meta.status == "Cached") && option.is_some(meta.cpu) {
+                has_measured = true
+                break
+            }
+        }
+        if has_measured {
+            let cache_dir = subdir(prior, "reusable-cache")?
+            for meta in pub_data.snapshot.rows {
+                if (meta.status == "Measured" || meta.status == "Cached")
+                    && option.is_some(meta.cpu) {
+                    if let Ok(raw) = need_text(d, "\(meta.id).json", 67108864) {
+                        put(cache_dir, "\(meta.id).json", raw)?
+                    }
+                    if model.places.product(model.places.suite_of(meta.id)) {
+                        if let Ok(
+                            res_raw,
+                        ) = need_text(d, "\(meta.id).result.json", PORTABLE_OUTPUT_MAX) {
+                            put(cache_dir, "\(meta.id).result.json", clone(res_raw))?
+                            if meta.id != "actor-churn" {
+                                if let Ok(arm) = model.places.current(res_raw, meta.id, "hirsel") {
+                                    let prev_file = "\(product_prefix(meta.id, arm)).previous.json"
+                                    if let Ok(
+                                        prev_raw,
+                                    ) = need_text(d, prev_file, PORTABLE_OUTPUT_MAX) {
+                                        put(cache_dir, prev_file, prev_raw)?
+                                    }
+                                }
+                            }
+                        }
+                        if let Ok(
+                            live_raw,
+                        ) = need_text(d, "live/\(meta.id).json", PORTABLE_OUTPUT_MAX) {
+                            let cache_live = subdir(cache_dir, "live")?
+                            put(cache_live, "\(meta.id).json", live_raw)?
+                        }
+                    }
+                }
+            }
+        }
     }
     let mut s = "mine · \(list.len(rows)) receipts, \(n) profile groups under \(path)\n"
     if let Withhold(reasons) = view commit {
@@ -1694,6 +1749,7 @@ fn portable_archive(
     env: RuntimeEnv,
     path: String,
     rev: String,
+    product_rev: String,
     workloads: List[mine.manifest.Workload],
 ) -> Result[PortableStage, Fail] waits {
     if !is_hex_revision(rev) {
@@ -1709,9 +1765,32 @@ fn portable_archive(
             clear_stage(env, "\(rel)/\(e.name)")?
         }
     }
-    let made = stage_archive(env, rel, root, stage, rev, workloads)
+    let made = stage_archive(env, rel, root, stage, rev, product_rev, workloads)
     clear_stage(env, stage)?
     made
+}
+
+/// In-repo Durable Places product workload directories that run against `FULL_KIT`
+/// (`self-host/hirsel`). When `FULL_KIT` lags behind `compiler-kit`, staging these
+/// directories from `product_rev` keeps their workspace manifests compatible with
+/// the kit that actually compiles and runs them.
+pub fn product_workload_dirs(workloads: List[mine.manifest.Workload]) -> List[String] {
+    let mut out: List[String] = []
+    for w in workloads {
+        if !model.places.product(w.family) || option.is_some(mine.manifest.sibling_suite(w)) {
+            continue
+        }
+        let Some(dir) = string.strip_suffix(w.entry, "/workload.json") else {
+            continue
+        }
+        let Some(leaf) = string.strip_prefix(dir, "tools/perf/portable/workloads/") else {
+            continue
+        }
+        if !string.contains(leaf, "/") && !list.contains(out, leaf) {
+            list.push(mut out, string.from(leaf))
+        }
+    }
+    take out
 }
 
 // The exec policy names these paths, in this order.
@@ -1787,6 +1866,7 @@ fn stage_archive(
     root_prefix: String,
     stage: String,
     rev: String,
+    product_rev: String,
     workloads: List[mine.manifest.Workload],
 ) -> Result[PortableStage, Fail] waits {
     let source = "\(rel)/portable-source.tar.gz"
@@ -1822,6 +1902,69 @@ fn stage_archive(
         ?=> |e| Unavailable("stage portable host: \(host.durable.io_text(e))")
     core.host.rename_dir(env.data, "\(stage)/core/vendor", "\(stage)/runner/vendor")
         ?=> |e| Unavailable("stage portable vendor: \(host.durable.io_text(e))")
+    let product_dirs = product_workload_dirs(workloads)
+    if product_rev != ""
+        && product_rev != rev
+        && is_hex_revision(product_rev)
+        && !list.is_empty(product_dirs) {
+        let pstage = "\(rel)/\(STAGE)product-\(env.now)"
+        let psource = "\(rel)/portable-product.tar.gz"
+        let abs_psource = archive_absolute_path(root_prefix, psource)
+        clear_stage(env, pstage)?
+        let overlaid = match exec(
+            env,
+            GIT,
+            staged_source_archive(
+                mirror,
+                abs_psource,
+                clone(product_rev),
+                archive_leaf(pstage),
+                portable_sources(),
+            ),
+            "",
+            1200u64,
+        ) {
+            Ok(
+                _,
+            ) => match exec(
+                env,
+                TAR,
+                ["-xf", clone(abs_psource), "-C", clone(abs_parent)],
+                "",
+                1200u64,
+            ) {
+                Ok(_) => {
+                    for leaf in product_dirs {
+                        let from = "\(pstage)/tools/perf/portable/workloads/\(leaf)"
+                        let to = "\(stage)/runner/portable/workloads/\(leaf)"
+                        if result.is_ok(core.host.stat(env.data, from)) {
+                            match core.host.remove_tree(env.data, to) {
+                                Ok(()) | Error(NotFound) => (),
+                                Error(Denied | Exists | Closed | Other(_) | NoSpace) => {
+                                    return Error(Unavailable(
+                                        "cannot replace product workload \(leaf)",
+                                    ))
+                                },
+                            }
+                            core.host.rename_dir(env.data, from, to)
+                                ?=> |e| Unavailable(
+                                    "overlay product workload \(leaf): \(host.durable.io_text(e))",
+                                )
+                        }
+                    }
+                    Ok(())
+                },
+                Error(e) => Error(e),
+            },
+            Error(e) => Error(e),
+        }
+        let _ = clear_stage(env, pstage)
+        match std.file.remove(env.data, psource) {
+            Ok(()) | Error(NotFound) => (),
+            Error(Denied | Exists | Closed | Other(_) | NoSpace) => (),
+        }
+        let _ = overlaid
+    }
     let runner = subdir(env.data, "\(stage)/runner")?
     let mut wanted: List[String] = ["portable/netload", "portable/ann/hirsel"]
     for w in workloads {
@@ -2386,12 +2529,18 @@ fn clear_remote(env: RuntimeEnv, box: String, scratch: String) waits {
     let _ = on_box(env, box, "rm -rf -- \"$HOME/.cache/hirsel-scratch/\(scratch)\"", 15)
 }
 
-fn reserved_now(env: RuntimeEnv) -> Result[List[String], String] waits {
+fn active_reservations(env: RuntimeEnv) -> Result[List[mine.fanout.Reservation], String] waits {
     let text = need_text(env.briefs, "tools/pick-box.reserved", 1048576)
         ?=> |_| "could not recheck host reservations"
+    Ok(mine.fanout.parse_reservations(text, core.host.wall_ms(env.c) / 1000))
+}
+
+fn reserved_now(env: RuntimeEnv) -> Result[List[String], String] waits {
     let mut foreign: List[mine.fanout.Reservation] = []
-    for r in mine.fanout.parse_reservations(text, core.host.wall_ms(env.c) / 1000) {
-        if env.window != Some((clone(r.host), clone(r.reason))) {
+    for r in active_reservations(env)? {
+        let own_window = env.window == Some((clone(r.host), clone(r.reason)))
+        let own_prefix = env.lease_prefix != "" && string.starts_with(r.reason, env.lease_prefix)
+        if !own_window && !own_prefix {
             list.push(mut foreign, clone(r))
         }
     }
@@ -5075,8 +5224,13 @@ fn remote_run(take env: RuntimeEnv, take j: MineJob) -> RemoteRun waits {
         list.push(mut r.issues, "host reserved after planning")
         return take r
     }
+    let shard_held = option.is_some(env.window)
     let at = core.host.mono_ns(env.c)
-    let held = hold_box(env, j)
+    let held = if shard_held {
+        clone(env)
+    } else {
+        hold_box(env, j)
+    }
     r.cost.reservation_ns = core.host.mono_ns(env.c) - at
     if j.timing_box && option.is_none(held.window) {
         r.elsewhere = true
@@ -5084,7 +5238,9 @@ fn remote_run(take env: RuntimeEnv, take j: MineJob) -> RemoteRun waits {
     } else {
         run_held(env, held, j, mut r)
     }
-    close_window(env, j)
+    if !shard_held {
+        close_window(env, j)
+    }
     take r
 }
 
@@ -5146,7 +5302,9 @@ fn run_held(env: RuntimeEnv, held: RuntimeEnv, j: MineJob, mut r: RemoteRun) wai
     let measuring = core.host.mono_ns(env.c)
     let timed = time_classic(held, j, f, marked, mut r)
     r.cost.timing_profile_ns = core.host.mono_ns(env.c) - measuring
-    close_window(env, j)
+    if option.is_none(env.window) {
+        close_window(env, j)
+    }
     if !timed {
         return
     }
