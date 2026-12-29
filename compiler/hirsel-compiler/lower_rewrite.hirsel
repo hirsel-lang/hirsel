@@ -139,6 +139,10 @@ pub fn settled(take b: ir.Body) -> Result[ir.Body, ir.Invalid] {
         b = take w
         changed = true
     }
+    if let Some(take w) = rw_scalar_words(b, mut known) {
+        b = take w
+        changed = true
+    }
     if let Some(take w) = expand_const_div(b, mut known) {
         b = take w
         changed = true
@@ -466,10 +470,20 @@ fn passed_body(
         clock,
         mut known,
     )
-    let pruned = rw_replaced(
+    let words = rw_replaced(
         b,
         off,
         take threaded,
+        rw_scalar_words,
+        PASS_REWRITE,
+        mut work,
+        clock,
+        mut known,
+    )
+    let pruned = rw_replaced(
+        b,
+        off,
+        take words,
         without_unreached,
         PASS_VECTORS,
         mut work,
@@ -2198,6 +2212,90 @@ pkg fn check_rewrites(a: ir.Body, b: ir.Body, applied: List[Rewrite]) -> Result[
     Ok(())
 }
 
+fn rw_swapped(b: ir.Body, at: u64) -> Option[ir.ValueId] {
+    if at == PR_NONE || machine.inline_bit_count(b, at) != Some(machine.SwapBytes) {
+        return None
+    }
+    let ir.Call(call: c) = b.insts[at] else {
+        return None
+    }
+    let ir.ByValue(x) = b.args[int.widen(b.calls[int.widen(c.id)].args.start)] else {
+        return None
+    }
+    Some(x)
+}
+
+// Byte reversal is a bijection on whole words. Keep each load, guard and
+// other consumer in place, including comparisons that depend on byte order.
+fn rw_equal_words(b: ir.Body) -> Option[ir.Body] {
+    if !string.contains(b.spelling, "u64_swap_bytes") {
+        return None
+    }
+    let mut defs: List[u64] = []
+    let mut uses = pr_count(b, mut defs)
+    if !pr_single(b, take defs) {
+        return None
+    }
+    let def = made_at(b)
+    let mut owned: Option[ir.Body] = None
+    let mut gone: List[bool] = []
+    for i in 0u64 .. list.len(b.insts) {
+        let ir.Compare(op: op, ty: ty, result: r, left: l, right: h) = b.insts[i] else {
+            continue
+        }
+        if (op != ir.Eq && op != ir.Ne) || (ty != ir.U64 && ty != ir.I64) {
+            continue
+        }
+        let a = rw_swapped(b, def[ir.value_name(l)])
+        let d = rw_swapped(b, def[ir.value_name(h)])
+        let (x, y) = match (a, d) {
+            (Some(x), Some(y)) => (x, y),
+            (Some(x), None) | (None, Some(x)) => {
+                let (s, c) = if option.is_some(a) {
+                    (l, h)
+                } else {
+                    (h, l)
+                }
+                let Some(bits) = bits_made(b, def, ir.value_name(c)) else {
+                    continue
+                }
+                let v = if uses[ir.value_name(c)] == 1 {
+                    c
+                } else if uses[ir.value_name(s)] == 1 {
+                    s
+                } else {
+                    continue
+                }
+                set_inst(
+                    b,
+                    mut owned,
+                    def[ir.value_name(v)],
+                    ir.Const(result: v, bits: int.swap_bytes(bits)),
+                )
+                (x, v)
+            }
+            (None, None) => continue,
+        }
+        set_inst(b, mut owned, i, ir.Compare(op: op, ty: ty, result: r, left: x, right: y))
+        for v in [l, h] {
+            if v != x && v != y {
+                let n = ir.value_name(v)
+                uses[n] -= 1
+                if uses[n] == 0 {
+                    if list.is_empty(gone) {
+                        ir.fill(mut gone, list.len(b.insts), false)
+                    }
+                    gone[def[n]] = true
+                }
+            }
+        }
+    }
+    if let Some(mut w) = owned && !list.is_empty(gone) {
+        pr_remove(mut w, [], gone)
+    }
+    take owned
+}
+
 fn rw_next_test(b: ir.Body, start: ir.EdgeId) -> Option[u64] {
     let mut e = start
     for _ in 0u64 .. 12 {
@@ -2293,4 +2391,404 @@ fn rw_repeat_tests(b: ir.Body, mut known: Known) -> Option[ir.Body] {
         w.edges[e].target = target
     }
     Some(take w)
+}
+
+fn rw_scalar_words(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    if b.packed.len != 0 {
+        return None
+    }
+    let mut current = rw_equal_words(b)
+    for pass in [rw_local_words, rw_mirrored_selects, rw_byte_pairs] {
+        let next = match view current {
+            Some(w) => pass(w, mut known),
+            None => pass(b, mut known),
+        }
+        if option.is_some(view next) {
+            current = take next
+        }
+    }
+    take current
+}
+
+fn rw_single_uses(b: ir.Body, mut uses: List[u64]) -> bool {
+    if !list.is_empty(uses) {
+        return true
+    }
+    let mut defs: List[u64] = []
+    uses = pr_count(b, mut defs)
+    pr_single(b, take defs)
+}
+
+fn rw_used_once(b: ir.Body, uses: List[u64], start: u64, end: u64) -> bool {
+    for i in start .. end {
+        let v = word_result(b, b.insts[i])
+        if v == PR_NONE || uses[v] != 1 {
+            return false
+        }
+    }
+    true
+}
+
+// The wrapping subtraction and unsigned test emitted by fuse_emit_val.
+fn rw_byte_interval(b: ir.Body, t: u64) -> Option[(ir.ValueId, u64, u64, ir.EdgeId, ir.EdgeId)] {
+    let blk = b.blocks[t]
+    let ir.Branch(condition: v, yes: y, no: n) = blk.term else {
+        return None
+    }
+    if blk.insts.len < 4 {
+        return None
+    }
+    let end = ir.end(blk.insts)
+    let ir.Compare(op: ir.Le, ty: ir.U64, result: r, left: d, right: c) = b.insts[end - 1] else {
+        return None
+    }
+    let ir.Const(result: span, bits: size) = b.insts[end - 2] else {
+        return None
+    }
+    let ir.Binary(
+        op: ir.Sub,
+        ty: ir.I64,
+        result: diff,
+        left: x,
+        right: a,
+        fail: None,
+    ) = b.insts[end - 3] else {
+        return None
+    }
+    let ir.Const(result: base, bits: lo) = b.insts[end - 4] else {
+        return None
+    }
+    if r != v || d != diff || c != span || a != base || lo > 255 || size > 255 - lo {
+        return None
+    }
+    Some((x, lo, size, y, n))
+}
+
+// Both intervals must stay inside one run of the differing bit. Otherwise
+// setting that bit can admit a gap or lose an endpoint.
+fn rw_byte_pairs(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    if list.len(b.blocks) < 3 {
+        return None
+    }
+    let mut uses: List[u64] = []
+    let mut owned: Option[ir.Body] = None
+    for t in 0u64 .. list.len(b.blocks) {
+        let Some((x, lo, size, yes, next)) = rw_byte_interval(b, t) else {
+            continue
+        }
+        let mid = lane_target(b, next)
+        if mid == t || b.blocks[mid].insts.len != 4 {
+            continue
+        }
+        let Some((other, low, span, hit, miss)) = rw_byte_interval(b, mid) else {
+            continue
+        }
+        let mask = lo ^ low
+        if x != other
+            || size != span
+            || mask == 0
+            || (mask & (mask - 1)) != 0
+            || (lo & (mask - 1)) + size >= mask
+            || !fuse_same_edge(b, yes, hit) {
+            continue
+        }
+        if list.is_empty(uses) {
+            if !rw_single_uses(b, mut uses) || !know_flow(b, mut known) {
+                return None
+            }
+        }
+        let Some(f) = view known.flow else {
+            return None
+        }
+        if !f.reach[t] || crc_next(b, f, next) != Some(mid) {
+            continue
+        }
+        let end = ir.end(b.blocks[t].insts)
+        let tail = ir.end(b.blocks[mid].insts)
+        if !rw_used_once(b, uses, end - 4, end) || !rw_used_once(b, uses, tail - 4, tail) {
+            continue
+        }
+        let mut w = match replace(mut owned, None) {
+            Some(take w) => take w,
+            None => ir.dup(b),
+        }
+        let range = b.blocks[t].insts
+        let start = list.len(w.insts)
+        for k in int.widen(range.start) .. ir.end(range) - 4 {
+            fuse_push_inst(mut w, b.insts[k], b.origins[k], true)
+        }
+        let origin = b.origins[ir.end(range) - 1]
+        let bit = fresh_value(mut w)
+        let folded = fresh_value(mut w)
+        fuse_push_inst(mut w, ir.Const(result: bit, bits: mask), origin, true)
+        fuse_push_inst(mut w, word_op(ir.BitOr, folded, x, bit), origin, true)
+        let plan = SubCmp(op: ir.Le, sub: lo | low, rhs: size)
+        let test = fuse_emit_val(mut w, folded, plan, origin, true)
+        w.blocks[t].insts = pk_range(start, list.len(w.insts))
+        w.blocks[t].term = ir.Branch(condition: test, yes: yes, no: miss)
+        owned = Some(take w)
+    }
+    let Some(w) = view owned else {
+        return None
+    }
+    Some(keep_reached(w, reached_blocks(w)))
+}
+
+// x & ~a, with the inversion used only by the intersection.
+fn rw_exclusion(b: ir.Body, i: u64) -> Option[(ir.ValueId, ir.ValueId, ir.ValueId)] {
+    let ir.Binary(
+        op: ir.BitAnd,
+        ty: ir.U64,
+        result: r,
+        left: x,
+        right: y,
+        fail: None,
+    ) = b.insts[i] else {
+        return None
+    }
+    let ir.Binary(
+        op: ir.BitXor,
+        ty: ir.U64,
+        result: inv,
+        left: a,
+        right: c,
+        fail: None,
+    ) = b.insts[i - 1] else {
+        return None
+    }
+    let ir.Const(result: k, bits: bits) = b.insts[i - 2] else {
+        return None
+    }
+    if bits != int.U64_MAX || c != k || inv != y {
+        return None
+    }
+    Some((r, x, a))
+}
+
+// A masked loop-carried word can deduct a + b at once in the wrapping ring.
+// The intermediate subtraction must be private and neither may have a failure.
+fn rw_budget(b: ir.Body, t: u64, start: u64, i: u64) -> Option[(u64, ir.ValueId, ir.ValueId)] {
+    let ir.Binary(op: ir.BitAnd, result: masked, left: diff, ..) = b.insts[i] else {
+        return None
+    }
+    let ir.Binary(
+        op: ir.Sub,
+        ty: ir.I64,
+        result: r,
+        left: tmp,
+        fail: None,
+        ..,
+    ) = b.insts[i - 2] else {
+        return None
+    }
+    if r != diff {
+        return None
+    }
+    let ir.Jump(out) = b.blocks[t].term else {
+        return None
+    }
+    let mut edge = b.edges[int.widen(out.id)]
+    if edge.args.len == 0 {
+        let ir.Jump(back) = b.blocks[int.widen(edge.target.id)].term else {
+            return None
+        }
+        edge = b.edges[int.widen(back.id)]
+    }
+    if edge.args.len == 0 {
+        return None
+    }
+    let head: u64 = int.widen(edge.target.id)
+    let mut j = i - 2
+    while j > start && i - j <= 12 {
+        j -= 1
+        if let ir.Binary(
+            op: ir.Sub,
+            ty: ir.I64,
+            result: v,
+            left: x,
+            right: a,
+            fail: None,
+        ) = b.insts[j] && v == tmp {
+            let p = pr_param_index(b, head, x)
+            if p < int.widen(edge.args.len) && b.pool[int.widen(edge.args.start) + p] == masked {
+                return Some((j, x, a))
+            }
+            return None
+        }
+    }
+    None
+}
+
+fn rw_local_words(b: ir.Body, mut _known: Known) -> Option[ir.Body] {
+    let mut uses: List[u64] = []
+    let mut gone: List[bool] = []
+    let mut owned: Option[ir.Body] = None
+    for t in 0u64 .. list.len(b.blocks) {
+        let range = b.blocks[t].insts
+        let mut start: u64 = int.widen(range.start)
+        for i in start + 5 .. ir.end(range) {
+            if i < start + 5 {
+                continue
+            }
+            let ir.Binary(op: ir.BitAnd, ..) = b.insts[i] else {
+                continue
+            }
+            if let (
+                Some((r, prev, y)),
+                Some((p, x, a)),
+            ) = (rw_exclusion(b, i), rw_exclusion(b, i - 3)) && prev == p {
+                if !rw_single_uses(b, mut uses) {
+                    return None
+                }
+                if !rw_used_once(b, uses, i - 5, i) {
+                    continue
+                }
+                if list.is_empty(gone) {
+                    ir.fill(mut gone, list.len(b.insts), false)
+                }
+                gone[i - 5] = true
+                gone[i - 4] = true
+                set_inst(b, mut owned, i - 3, word_op(ir.BitOr, p, a, y))
+                let ir.Binary(result: inv, right: c, ..) = b.insts[i - 1] else {
+                    return None
+                }
+                set_inst(b, mut owned, i - 1, word_op(ir.BitXor, inv, p, c))
+                set_inst(b, mut owned, i, word_op(ir.BitAnd, r, x, inv))
+                start = i + 1
+            } else if let Some((j, x, a)) = rw_budget(b, t, start, i) {
+                if !rw_single_uses(b, mut uses) {
+                    return None
+                }
+                let ir.Binary(result: r, left: tmp, right: y, ..) = b.insts[i - 2] else {
+                    return None
+                }
+                if uses[ir.value_name(tmp)] != 1 {
+                    continue
+                }
+                let mut w = match replace(mut owned, None) {
+                    Some(take w) => take w,
+                    None => ir.dup(b),
+                }
+                list.copy_within(mut w.insts, j + 1, j, i - 3 - j)
+                list.copy_within(mut w.origins, j + 1, j, i - 3 - j)
+                w.insts[i - 3] = word_op(ir.Add, tmp, a, y)
+                w.origins[i - 3] = b.origins[j]
+                w.insts[i - 2] = word_op(ir.Sub, r, x, tmp)
+                owned = Some(take w)
+                start = i + 1
+            }
+        }
+    }
+    if let Some(mut w) = owned && !list.is_empty(gone) {
+        pr_remove(mut w, [], gone)
+    }
+    take owned
+}
+
+fn rw_select(b: ir.Body, i: u64) -> Option[(ir.ValueId, ir.ValueId, ir.ValueId)] {
+    if i == PR_NONE || !machine.inline_select(b, i) {
+        return None
+    }
+    let ir.Call(call: c) = b.insts[i] else {
+        return None
+    }
+    let row = b.calls[int.widen(c.id)]
+    Some((value_of(pk_arg(b, row, 0)), value_of(pk_arg(b, row, 1)), value_of(pk_arg(b, row, 2))))
+}
+
+// select(p, (select(p, a, b) | k), select(p, a, b)) needs only the
+// outer select. The two comparisons may spell the order in opposite directions.
+fn rw_mirrored_selects(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    if !string.contains(b.spelling, machine.SELECT_WORD) {
+        return None
+    }
+    let mut defs: List[u64] = []
+    let mut uses: List[u64] = []
+    let mut owned: Option[ir.Body] = None
+    for blk in view b.blocks {
+        let start: u64 = int.widen(blk.insts.start)
+        for i in start + 3 .. ir.end(blk.insts) {
+            let Some((cond, yes, no)) = rw_select(b, i) else {
+                continue
+            }
+            let ir.Binary(
+                op: ir.BitOr,
+                ty: ty,
+                result: r,
+                left: x,
+                right: k,
+                fail: None,
+            ) = b.insts[i - 1] else {
+                continue
+            }
+            if r != yes || x != no {
+                continue
+            }
+            let ir.Const(result: c, ..) = b.insts[i - 2] else {
+                continue
+            }
+            let ir.Compare(
+                op: op,
+                ty: width,
+                result: test,
+                left: l,
+                right: h,
+            ) = b.insts[i - 3] else {
+                continue
+            }
+            if k != c || test != cond {
+                continue
+            }
+            if list.is_empty(defs) {
+                if !rw_single_uses(b, mut uses) || !know_flow(b, mut known) {
+                    return None
+                }
+                defs = made_at(b)
+            }
+            if uses[ir.value_name(no)] != 2
+                || uses[ir.value_name(yes)] != 1
+                || uses[ir.value_name(cond)] != 1 {
+                continue
+            }
+            let Some((earlier, a, d)) = rw_select(b, defs[ir.value_name(no)]) else {
+                continue
+            }
+            let first = defs[ir.value_name(earlier)]
+            if first == PR_NONE || uses[ir.value_name(earlier)] != 1 {
+                continue
+            }
+            let ir.Compare(op: prior, ty: other, left: u, right: v, ..) = b.insts[first] else {
+                continue
+            }
+            if other != width || prior != mirrored(op) || u != h || v != l {
+                continue
+            }
+            let ir.Call(call: id) = b.insts[i] else {
+                continue
+            }
+            let row = b.calls[int.widen(id.id)]
+            let mut w = match replace(mut owned, None) {
+                Some(take w) => take w,
+                None => ir.dup(b),
+            }
+            w.insts[i - 3] = b.insts[i - 2]
+            w.insts[
+                i - 2
+            ] = ir.Binary(op: ir.BitOr, ty: ty, result: r, left: a, right: k, fail: None)
+            w.insts[i - 1] = b.insts[i - 3]
+            w.origins[i - 3] = b.origins[i - 2]
+            w.origins[i - 2] = b.origins[i - 1]
+            w.origins[i - 1] = b.origins[i - 3]
+            let result = b.pool[int.widen(row.results.start)]
+            let selected = pk_call(mut w, row.callee, [cond, yes, d], result)
+            w.insts[i] = selected
+            owned = Some(take w)
+        }
+    }
+    if let Some(mut w) = owned {
+        if let Some(f) = view known.flow {
+            let _ = drop_unused(mut w, f)
+        }
+    }
+    take owned
 }
