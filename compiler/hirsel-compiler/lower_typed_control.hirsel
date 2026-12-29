@@ -1410,6 +1410,212 @@ fn native_loan_result(
     Ok(NativeValue(id: out, guard: guard))
 }
 
+fn native_static_address(w: Writer, addr: u32, depth: u32) -> bool {
+    if depth >= 8 || int.widen(addr) >= list.len(w.addresses) {
+        return false
+    }
+    let a = view w.addresses[int.widen(addr)]
+    for step in a.steps {
+        let source.closed_ops.FieldStep(_) | source.closed_ops.VariantFieldStep(_, _) = step else {
+            return false
+        }
+    }
+    if a.base_kind == 1 {
+        return native_static_pointer(w, a.base_id, depth + 1)
+    }
+    if a.base_kind == 2 {
+        return native_static_address(w, a.base_id, depth + 1)
+    }
+    false
+}
+
+fn native_static_pointer(w: Writer, v: u32, depth: u32) -> bool {
+    if depth >= 8 || int.widen(v) >= list.len(w.values) {
+        return false
+    }
+    let source.closed_ops.PointerVal(_) = w.values[int.widen(v)] else {
+        return false
+    }
+    for b in 0u64 .. list.len(w.blocks) {
+        if b != 0 {
+            for p in 0u64 .. list.len(w.blocks[b].params) {
+                if w.blocks[b].params[p] == v {
+                    let mut incoming = false
+                    for k in 0u64 .. list.len(w.blocks) {
+                        if k >= list.len(w.sealed) || !w.sealed[k] {
+                            continue
+                        }
+                        match w.blocks[k].term {
+                            source.closed_ops.Jump(edge) if int.widen(edge.target) == b => {
+                                if p >= list.len(edge.args)
+                                    || !native_static_pointer(w, edge.args[p], depth + 1) {
+                                    return false
+                                }
+                                incoming = true
+                            },
+                            source.closed_ops.Branch(_, yes, no) => {
+                                if int.widen(yes.target) == b {
+                                    if p >= list.len(yes.args)
+                                        || !native_static_pointer(w, yes.args[p], depth + 1) {
+                                        return false
+                                    }
+                                    incoming = true
+                                }
+                                if int.widen(no.target) == b {
+                                    if p >= list.len(no.args)
+                                        || !native_static_pointer(w, no.args[p], depth + 1) {
+                                        return false
+                                    }
+                                    incoming = true
+                                }
+                            },
+                            source.closed_ops.Switch(_, cases, fallback) => {
+                                for arm in cases {
+                                    if int.widen(arm.edge.target) == b {
+                                        if p >= list.len(arm.edge.args)
+                                            || !native_static_pointer(
+                                                w,
+                                                arm.edge.args[p],
+                                                depth + 1,
+                                            ) {
+                                            return false
+                                        }
+                                        incoming = true
+                                    }
+                                }
+                                if int.widen(fallback.target) == b {
+                                    if p >= list.len(fallback.args)
+                                        || !native_static_pointer(w, fallback.args[p], depth + 1) {
+                                        return false
+                                    }
+                                    incoming = true
+                                }
+                            },
+                            source.closed_ops.Return(..)
+                                | source.closed_ops.Raise(..)
+                                | source.closed_ops.Propagate
+                                | source.closed_ops.Unreachable
+                                | source.closed_ops.Jump(..) => {},
+                        }
+                    }
+                    return incoming
+                }
+            }
+        }
+        for inst in w.blocks[b].insts {
+            if let source.closed_ops.Call(
+                source.closed_ops.PrimitiveCall(code, _),
+                _,
+                args,
+                results,
+                None,
+            ) = inst {
+                if code == NATIVE_CONSTANT
+                    && list.is_empty(args)
+                    && list.len(results) == 1
+                    && results[0] == v {
+                    return true
+                }
+            } else if let source.closed_ops.Address(dst, addr) = inst && dst == v {
+                return native_static_address(w, addr, depth + 1)
+            }
+        }
+    }
+    false
+}
+
+fn native_static_storage(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    w: Writer,
+    x: source.syntax.ExprId,
+    expected: u32,
+) -> bool {
+    let i: u64 = int.widen(x.index)
+    let t = c.types[i]
+    if t == types.NEVER {
+        return true
+    }
+    if t != expected || !types.plain(m, c.tys, c.field_ty, t) {
+        return false
+    }
+    if c.kind[i] == check.CONSTANT {
+        return ir.map_contains(c.const_static, c.target[i])
+    }
+    if c.kind[i] == check.LOCAL {
+        let id = c.target[i]
+        if c.local_binding[int.widen(id)] != check.Immutable {
+            return false
+        }
+        let Ok(v) = local(w, id) else {
+            return false
+        }
+        return native_static_pointer(w, v, 0)
+    }
+    if let Block(
+        tail: Some(v),
+        label: label,
+        ..,
+    ) = source.syntax.expr(m, x) && label == source.syntax.NO_TOKEN {
+        return native_static_storage(m, c, ids, w, v, expected)
+    }
+    if let Ascribe(value: v, ..) = source.syntax.expr(m, x) {
+        return native_static_storage(m, c, ids, w, v, expected)
+    }
+    if let Moved(mode: md, operand: v, ..) = source.syntax.expr(m, x) && md == source.syntax.VIEW {
+        return native_static_storage(m, c, ids, w, v, expected)
+    }
+    if let Field(base: b, ..) = source.syntax.expr(m, x) {
+        let bt = c.types[int.widen(b.index)]
+        return types.is_product(c.tys, bt) && native_static_storage(m, c, ids, w, b, bt)
+    }
+    if let If(yes: y, no: Some(n), ..) = source.syntax.expr(m, x) {
+        return native_static_storage(m, c, ids, w, y, expected)
+            && native_static_storage(m, c, ids, w, n, expected)
+    }
+    if let Match(arms: arms, ..) = source.syntax.expr(m, x) {
+        for k in check.low(arms) .. check.high(arms) {
+            if !native_static_storage(m, c, ids, w, m.arms[k].body, expected) {
+                return false
+            }
+        }
+        return true
+    }
+    false
+}
+
+fn native_static_join(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    w: Writer,
+    x: source.syntax.ExprId,
+) -> bool {
+    let t = c.types[int.widen(x.index)]
+    if t == types.NEVER || !types.plain(m, c.tys, c.field_ty, t) {
+        return false
+    }
+    if let If(yes: y, no: Some(n), ..) = source.syntax.expr(m, x) {
+        return native_static_storage(m, c, ids, w, y, t)
+            && native_static_storage(m, c, ids, w, n, t)
+    }
+    if let Match(arms: arms, ..) = source.syntax.expr(m, x) {
+        let mut reached = false
+        for k in check.low(arms) .. check.high(arms) {
+            let body = m.arms[k].body
+            if c.types[int.widen(body.index)] != types.NEVER {
+                reached = true
+            }
+            if !native_static_storage(m, c, ids, w, body, t) {
+                return false
+            }
+        }
+        return reached
+    }
+    false
+}
+
 fn native_join(
     m: source.syntax.Module,
     c: check.Checked,
@@ -1427,6 +1633,11 @@ fn native_join(
         w.output
     } else {
         check.NONE
+    }
+    if output == check.NONE && native_static_join(m, c, ids, w, x) {
+        if let Some(layout) = declared(c, ids, c.types[int.widen(x.index)]) {
+            return Ok(scalar_join(None, pointer(mut w, layout.row)))
+        }
     }
     let mut j = join(m, c, ids, mut w, x, output)?
     if let AggregateJoin(result: result, row: row, site: site, ..) = j.kind {
@@ -3156,6 +3367,14 @@ fn native_storage(
     let mut at = x
     loop {
         let root = native_root(m, c, at)
+        if root == check.NONE
+            && native_static_storage(m, c, ids, w, at, c.types[int.widen(at.index)]) {
+            return if written {
+                Some(places)
+            } else {
+                Some([])
+            }
+        }
         if root == check.NONE && ir.map_contains(ids.given_views, at.index) {
             if let Some(arms) = native_arms(m, c, at) {
                 for arm in arms {
