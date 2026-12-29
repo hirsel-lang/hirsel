@@ -1764,6 +1764,24 @@ no other row has the same ones. Those rows and a call that was not inlined or re
 only samples in their own instructions, because the callees would run either way.
 Samples multiplied by a static size are not traffic.
 
+`prof costs --json` also reports `/result/result/unclaimed_by_function`. Each row gives
+`function`, `samples` and `period` for primary-event samples whose stack has no
+`exclusive` claimant or whose claimant has outcome `required`. This is the remainder
+when the cost miner sets required work aside. A required row keeps its own `exclusive`
+counts. Add these function totals only to the exclusive totals of **non-required**
+rows. A caller that claims a sample counts exactly once, even if a filter or the row
+limit hides it.
+
+The function is the sampled leaf's definition path, falling back to its instance label
+and then its symbol name. An unnamed or missing leaf, an incomplete stack or a stack
+the query cannot finish walking contributes no function row. Its weight stays in the
+capture totals. Neither a caller nor a file and line can supply a missing name. Static
+inputs and summaries without raw samples give an empty array.
+
+The array covers the capture before `--filter`, ordered by descending period and then
+ascending function name. It has its own `--limit`. `unclaimed_by_function_truncated`
+says whether more functions were left out. Their weight stays in the remainder.
+
 `hirsel prof run` and native Linux `hirsel prof exec` accept up to four
 `--count FILE:LINE[:COL]` positions. With `exec`, supply the matching
 `--debug PATH` from a build with `--prof-markers`. Hardware breakpoints

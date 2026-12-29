@@ -60,6 +60,12 @@ pub type CostOutcome {
     static_count: u64,
 }
 
+pub type UnclaimedFunction {
+    function: String,
+    samples: u64,
+    period: u64,
+}
+
 pub type CostsResult {
     misses: Misses,
     // None when the file carries no compiler remarks, so nothing is known about its costs.
@@ -71,6 +77,7 @@ pub type CostsResult {
     incomplete_allocations: u64,
     // Why the observations may be incomplete, as `prof summary` reports it.
     warnings: List[String],
+    unclaimed_by_function: prof_export.Table[UnclaimedFunction],
     rows: prof_export.Table[CostRow],
 }
 
@@ -299,6 +306,7 @@ fn finish_costs(
     memory_recorded: bool,
     incomplete_allocations: u64,
     take warnings: List[String],
+    take unclaimed: List[UnclaimedFunction],
     limit: u64,
     filter: String,
 ) -> CostsResult {
@@ -333,6 +341,7 @@ fn finish_costs(
         memory_recorded: memory_recorded,
         incomplete_allocations: incomplete_allocations,
         warnings: take warnings,
+        unclaimed_by_function: prof_export.capped(take unclaimed, limit),
         rows: prof_export.capped(take rows, limit),
     )
 }
@@ -398,6 +407,7 @@ type CostHits {
     own: List[(u64, u64)],
     with_callees: List[(u64, u64)],
     exclusive: List[(u64, u64)],
+    unclaimed: Map[String, (u64, u64)],
 }
 
 // Without its cost, a call that was not inlined or resolved would still run its callee.
@@ -471,6 +481,25 @@ fn add_hit(mut hits: List[(u64, u64)], row: u64, count: u64, weight: u64) {
     hits[row] = (n + count, w + weight)
 }
 
+fn cost_leaf(p: hprof_format.Hprof, id: u64) -> Option[String] {
+    let f = prof_export.function_row(p, id)?
+    if f.module_kind == "unknown"
+        || f.name == hprof_format.MISSING_RUNTIME_FRAME
+        || f.name == "[kernel]" {
+        return None
+    }
+    if let Some(path) = view f.def_path && !string.is_empty(path) {
+        return Some(clone(path))
+    }
+    if !string.is_empty(f.instance_label) {
+        return Some(clone(f.instance_label))
+    }
+    if string.is_empty(f.name) {
+        return None
+    }
+    Some(clone(f.name))
+}
+
 // Give each row the weights of the stacks that end in its instructions, and of those that
 // pass through them. `exclusive` gives each stack to the first row met from its leaf. A
 // caller's address already names its call, not the return address.
@@ -480,11 +509,13 @@ fn join_stacks(
     spans: List[CostSpan],
     rows: List[CostRow],
     weights: Map[u64, (u64, u64)],
+    complete_cpu: Map[u64, (u64, u64)],
 ) -> CostHits {
     let mut hits = CostHits(
         own: std.list.filled(list.len(rows), (0u64, 0u64)),
         with_callees: std.list.filled(list.len(rows), (0u64, 0u64)),
         exclusive: std.list.filled(list.len(rows), (0u64, 0u64)),
+        unclaimed: map.new(),
     )
     let mut seen: List[u64] = std.list.filled(list.len(rows), 0u64)
     let mut walk = 0u64
@@ -492,7 +523,9 @@ fn join_stacks(
         walk += 1
         let mut next = Some(first)
         let mut leaf = true
-        let mut claimed = false
+        let mut owner: Option[u64] = None
+        let mut intact = true
+        let mut function: Option[u64] = None
         let mut steps = 0u64
         while steps < 4096 {
             let Some(id) = next else {
@@ -504,15 +537,19 @@ fn join_stacks(
             }
             next = site.parent_id
             let Some(frame) = prof_export.frame_row(p, site.frame_id) else {
+                intact = false
                 continue
+            }
+            if leaf {
+                function = frame.function_id
             }
             if let (Some(mapping), Some(rel)) = (frame.mapping_id, frame.rel_pc) {
                 if let Some(base) = map.get(bases, mapping) {
                     let mut found: List[u64] = []
                     rows_at(spans, int.wrapping_add(base, rel), mut found)
-                    if !claimed {
+                    if option.is_none(owner) {
                         if let Some(row) = claimant(rows, spans, found, leaf) {
-                            claimed = true
+                            owner = Some(row)
                             add_hit(mut hits.exclusive, row, count, weight)
                         }
                     }
@@ -531,6 +568,20 @@ fn join_stacks(
             }
             leaf = false
         }
+        if !intact || option.is_some(next) {
+            continue
+        }
+        if let Some(row) = owner && rows[row].outcome != "required" {
+            continue
+        }
+        let (Some(id), Some((samples, period))) = (function, map.get(complete_cpu, first)) else {
+            continue
+        }
+        let Some(name) = cost_leaf(p, id) else {
+            continue
+        }
+        let (n, w) = map.get_or(hits.unclaimed, name, (0u64, 0u64))
+        map.insert(mut hits.unclaimed, take name, (n + samples, w + period))
     }
     take hits
 }
@@ -560,28 +611,51 @@ fn observe_costs(
     p: hprof_format.Hprof,
     mut rows: List[CostRow],
     context: RemarksDynamicContext,
-) -> Result[(), String] {
-    // Without the main image's load address no sample can be placed in the build's code.
-    if list.is_empty(p.code.bases) {
-        return Ok(())
-    }
+    apart: StacksApart,
+) -> Result[List[UnclaimedFunction], String] {
     let mut bases: Map[u64, u64] = map.new()
     for base in p.code.bases {
         map.insert(mut bases, base.mapping_id, base.address)
     }
     let spans = cost_spans(rows)
     let mut cpu: Map[u64, (u64, u64)] = map.new()
+    let mut whole: Map[u64, (u64, u64)] = map.new()
     for s in p.cpu_samples {
         if s.event == context.primary_event {
             add_weight(mut cpu, s.callsite_id, 1, s.period)?
+            if context.incomplete.samples != 0 && stack_end(apart, s) == Whole {
+                add_weight(mut whole, s.callsite_id, 1, s.period)?
+            }
         }
     }
-    let sampled = join_stacks(p, bases, spans, rows, cpu)
+    let complete = if context.incomplete.samples == 0 {
+        view cpu
+    } else {
+        view whole
+    }
+    let sampled = join_stacks(p, bases, spans, rows, cpu, complete)
+    let mut unclaimed: List[UnclaimedFunction] = []
+    for (name, (samples, period)) in sampled.unclaimed {
+        list.push(
+            mut unclaimed,
+            UnclaimedFunction(function: clone(name), samples: samples, period: period),
+        )
+    }
+    std.list.sort_stable(
+        mut unclaimed,
+        scoped fn(a: UnclaimedFunction, b: UnclaimedFunction) -> Order {
+            std.order.then(order.compare(b.period, a.period), order.compare(a.function, b.function))
+        },
+    )
+    // Without the main image's load address no sample can be placed in the build's code.
+    if list.is_empty(p.code.bases) {
+        return Ok(take unclaimed)
+    }
     let mut heap: Map[u64, (u64, u64)] = map.new()
     for a in p.mem_alloc_agg {
         add_weight(mut heap, a.callsite_id, a.observed_count, a.observed_bytes)?
     }
-    let allocated = join_stacks(p, bases, spans, rows, heap)
+    let allocated = join_stacks(p, bases, spans, rows, heap, map.new())
     let mut counted: Map[u64, Option[u64]] = map.new()
     for c in p.runtime_counters {
         if c.entity_kind == "code_address" && c.counter == "executions" {
@@ -651,7 +725,7 @@ fn observe_costs(
             unmapped_sites: unmapped,
         ))
     }
-    Ok(())
+    Ok(take unclaimed)
 }
 
 /// The source costs a capture carries, with what it observed at each one's instructions.
@@ -700,7 +774,7 @@ fn costs_for(
         add_cost(mut t, definition, r.file, r.line, r.col, r.kind, r.outcome, r.count, take parsed)
     }
     let memory_recorded = meta_get(ctx.joins.meta, "memory_enabled") == Some("1")
-    observe_costs(memory_recorded, p, mut t.rows, context)?
+    let unclaimed = observe_costs(memory_recorded, p, mut t.rows, context, ctx.apart)?
     Ok(finish_costs(
         take t,
         take misses,
@@ -709,6 +783,7 @@ fn costs_for(
         memory_recorded,
         memory_incomplete(p, ctx)?,
         clone(ctx.quality.warnings),
+        take unclaimed,
         limit,
         filter,
     ))
@@ -736,7 +811,7 @@ pub fn filtered_static_costs(
         let parsed = image.validate_direct_remark(r)?
         add_cost(mut t, r.def_path, r.file, r.line, r.col, r.kind, r.outcome, r.count, take parsed)
     }
-    Ok(finish_costs(take t, take misses, list.len(remarks), None, false, 0, [], limit, filter))
+    Ok(finish_costs(take t, take misses, list.len(remarks), None, false, 0, [], [], limit, filter))
 }
 
 fn write_amount(mut doc: std.json.Builder, key: String, a: image.Amount) {
@@ -928,14 +1003,17 @@ fn write_cost_row(mut doc: std.json.Builder, row: CostRow) {
     std.json.end_object(mut doc)
 }
 
-fn write_cost_report(
-    mut doc: std.json.Builder,
-    r: CostsResult,
-    include_misses: bool,
-    mut gaps: Gaps,
-) {
+fn write_unclaimed(mut doc: std.json.Builder, row: UnclaimedFunction) {
     std.json.begin_object(mut doc)
-    if include_misses {
+    std.json.builder_field_str(mut doc, "function", row.function)
+    write_count_field(mut doc, "samples", row.samples)
+    write_count_field(mut doc, "period", row.period)
+    std.json.end_object(mut doc)
+}
+
+fn write_cost_report(mut doc: std.json.Builder, r: CostsResult, standalone: bool, mut gaps: Gaps) {
+    std.json.begin_object(mut doc)
+    if standalone {
         write_misses(mut doc, r.misses, "", mut gaps)
     }
     std.json.builder_field_str(
@@ -972,6 +1050,20 @@ fn write_cost_report(
     if r.incomplete_allocations != 0 {
         std.json.builder_key(mut doc, "incomplete_allocation_stacks")
         prof_export.write_count(mut doc, r.incomplete_allocations)
+    }
+    if standalone {
+        std.json.builder_field_array(mut doc, "unclaimed_by_function")
+        if !leave_gap(mut gaps, doc) {
+            for row in r.unclaimed_by_function.rows {
+                write_unclaimed(mut doc, row)
+            }
+        }
+        std.json.end_array(mut doc)
+        std.json.builder_field_bool(
+            mut doc,
+            "unclaimed_by_function_truncated",
+            prof_export.truncated(r.unclaimed_by_function),
+        )
     }
     std.json.builder_field_array(mut doc, "warnings")
     for w in r.warnings {
