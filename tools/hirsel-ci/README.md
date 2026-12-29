@@ -107,11 +107,6 @@ tools/hirsel-ci/build.sh workspace target/ci-laws
   For a workspace member tracked as a symbolic link, the graph resolves
   the indexed target relative to the link and requires a tracked package
   inside the checkout. The package keeps its original workspace and lock.
-* This tree has no `hirsel.toml`. Graph discovery also reads a TOML subset
-  with `[package].name`, `[workspace].members`, inline path dependencies,
-  `[dependencies.name].path` and inline dev paths. Use literal strings
-  without escapes. There is no registry resolver for TOML. Native gates
-  require native HDATA manifests.
 * `affected [BASE]` uses `git diff --no-renames --name-only -z BASE --`.
   The default is HEAD. Use a two-revision range for a committed comparison.
   Both rename endpoints participate. Stage new manifests first. The longest
