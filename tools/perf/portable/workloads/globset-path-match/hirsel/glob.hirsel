@@ -198,42 +198,39 @@ pub fn matches_with(pat: String, path: String, opts: MatchOptions) -> Result[boo
     Ok(is_match(g, path))
 }
 
-type ParseState {
+pkg opaque type ParseState: shareable + send {
     pos: u64,
     prev_slash: bool,
     cur_slash: bool,
     found_unclosed_class: bool,
     opts: MatchOptions,
     alt_stack: List[u64],
-    branches: List[List[Token]],
+    tokens: List[Token],
+    branches: List[u64],
     pool_tokens: List[Token],
     pool_spans: List[Span],
     ranges: List[CharRange],
 }
 
 fn push_tok(mut p: ParseState, tok: Token) {
-    let idx = list.len(p.branches) - 1
-    list.push(mut p.branches[idx], tok)
-}
-
-fn pop_tok(mut p: ParseState) -> Token noalloc {
-    let idx = list.len(p.branches) - 1
-    option.unwrap(list.pop(mut p.branches[idx]))
-}
-
-fn last_tok(p: ParseState) -> Option[Token] noalloc {
-    let idx = list.len(p.branches) - 1
-    let n = list.len(p.branches[idx])
-    if n == 0 {
-        None
-    } else {
-        Some(p.branches[idx][n - 1])
-    }
+    list.push(mut p.tokens, tok)
 }
 
 fn cur_branch_empty(p: ParseState) -> bool noalloc {
-    let idx = list.len(p.branches) - 1
-    list.len(p.branches[idx]) == 0
+    let n = list.len(p.branches)
+    if n == 0 {
+        list.is_empty(p.tokens)
+    } else {
+        list.len(p.tokens) == p.branches[n - 1]
+    }
+}
+
+fn last_tok(p: ParseState) -> Option[Token] noalloc {
+    if cur_branch_empty(p) {
+        None
+    } else {
+        Some(p.tokens[list.len(p.tokens) - 1])
+    }
 }
 
 fn push_star_token(mut p: ParseState) {
@@ -305,7 +302,7 @@ fn parse_star(src: String, mut p: ParseState) {
             return
         }
     }
-    let popped = pop_tok(mut p)
+    let popped = option.unwrap(list.pop(mut p.tokens))
     match popped {
         TokRecursivePrefix => {
             push_tok(mut p, TokRecursivePrefix)
@@ -787,7 +784,7 @@ fn push_alternate(mut p: ParseState) -> Result[(), Error] {
         return Error(TooManyNestedAlternates)
     }
     list.push(mut p.alt_stack, list.len(p.branches))
-    list.push(mut p.branches, list.new())
+    list.push(mut p.branches, list.len(p.tokens))
     Ok(())
 }
 
@@ -795,17 +792,26 @@ fn pop_alternate(mut p: ParseState) -> Result[(), Error] {
     let Some(start_branch) = list.pop(mut p.alt_stack) else {
         return Error(UnopenedAlternates)
     }
-    let total_branches = list.len(p.branches)
+    // A group occupies one suffix of the token stack. Move it to
+    // the pool as a unit and rebase its branch offsets, including empty arms.
+    let first = p.branches[start_branch]
+    let end = list.len(p.tokens)
+    let base = list.len(p.pool_tokens)
+    list.append(mut p.pool_tokens, list.slice(p.tokens, first, end))
     let span_start = list.len(p.pool_spans)
-    for b in start_branch .. total_branches {
-        let tok_start = list.len(p.pool_tokens)
-        let blen = list.len(p.branches[b])
-        for i in 0u64 .. blen {
-            list.push(mut p.pool_tokens, p.branches[b][i])
+    let total = list.len(p.branches)
+    for b in start_branch .. total {
+        let next = if b + 1 == total {
+            end
+        } else {
+            p.branches[b + 1]
         }
-        let tok_end = list.len(p.pool_tokens)
-        list.push(mut p.pool_spans, Span(start: tok_start, end: tok_end))
+        list.push(
+            mut p.pool_spans,
+            Span(start: base + (p.branches[b] - first), end: base + (next - first)),
+        )
     }
+    list.truncate(mut p.tokens, first)
     let span_end = list.len(p.pool_spans)
     list.truncate(mut p.branches, start_branch)
     push_tok(mut p, TokAlternates(span_start, span_end))
@@ -828,7 +834,7 @@ fn parse_all(src: String, mut p: ParseState) -> Result[(), Error] {
                 b'{' if p.opts.brace_expansion => push_alternate(mut p)?,
                 b'}' if p.opts.brace_expansion => pop_alternate(mut p)?,
                 b',' if p.opts.brace_expansion && list.len(p.alt_stack) > 0 => {
-                    list.push(mut p.branches, list.new())
+                    list.push(mut p.branches, list.len(p.tokens))
                 },
                 b'\\' => {
                     if p.opts.backslash_escape {
@@ -865,7 +871,7 @@ fn parse_all(src: String, mut p: ParseState) -> Result[(), Error] {
             push_tok(mut p, TokLiteral(char.to_u32(c)))
         }
     }
-    if list.len(p.branches) > 1 {
+    if !list.is_empty(p.alt_stack) {
         return Error(UnclosedAlternates)
     }
     Ok(())
@@ -1476,8 +1482,12 @@ fn compile_seq(
             },
             TokClass(r_lo, r_hi, negated) => emit(mut states, StClass(r_lo, r_hi, negated, next)),
             TokAlternates(s_lo, s_hi) => {
-                let mut entries: List[u64] = list.new()
-                for b in s_lo .. s_hi {
+                // Build the split chain from right to left. Every arm
+                // still exits at next, including empty arms when enabled.
+                let mut entry: Option[u64] = None
+                let mut b = s_hi
+                while b > s_lo {
+                    b -= 1
                     let sp = pool_spans[b]
                     if sp.start == sp.end && !opts.empty_alternates {
                         continue
@@ -1493,21 +1503,16 @@ fn compile_seq(
                         next,
                         accept,
                     )
-                    list.push(mut entries, e)
+                    entry = Some(
+                        match entry {
+                            None => e,
+                            Some(rest) => emit(mut states, StSplit(e, rest)),
+                        },
+                    )
                 }
-                let m = list.len(entries)
-                if m == 0 {
-                    next
-                } else if m == 1 {
-                    entries[0]
-                } else {
-                    let mut acc = entries[m - 1]
-                    let mut k = m - 1
-                    while k > 0 {
-                        k -= 1
-                        acc = emit(mut states, StSplit(entries[k], acc))
-                    }
-                    acc
+                match entry {
+                    None => next,
+                    Some(first) => first,
                 }
             },
         }
@@ -1515,42 +1520,71 @@ fn compile_seq(
     next
 }
 
-/// Compiles `pat` into a non-backtracking Thompson NFA matcher using `opts`.
-pub fn compile_with(pat: String, opts: MatchOptions) -> Result[Glob, Error] {
+pkg fn parser() -> ParseState noalloc {
+    ParseState(
+        pos: 0,
+        prev_slash: false,
+        cur_slash: false,
+        found_unclosed_class: false,
+        opts: default_options(),
+        alt_stack: list.new(),
+        tokens: list.new(),
+        branches: list.new(),
+        pool_tokens: list.new(),
+        pool_spans: list.new(),
+        ranges: list.new(),
+    )
+}
+
+// Reuse the token and branch buffers across patterns in a set. Reset
+// everything on entry so a rejected pattern cannot affect the next one.
+fn parse_pattern(mut p: ParseState, pat: String, opts: MatchOptions) -> Result[(), Error] {
+    p.pos = 0
+    p.prev_slash = false
+    p.cur_slash = false
+    p.found_unclosed_class = false
+    p.opts = opts
+    list.clear(mut p.alt_stack)
+    list.clear(mut p.tokens)
+    list.clear(mut p.branches)
+    list.clear(mut p.pool_tokens)
+    list.clear(mut p.pool_spans)
+    list.clear(mut p.ranges)
     let pat_len = string.byte_len(pat)
     let init_cap = if pat_len > 64 {
         64u64
     } else {
         pat_len
     }
-    let mut branches: List[List[Token]] = list.with_capacity(1)
-    list.push(mut branches, list.with_capacity(init_cap))
-    let mut p = ParseState(
-        pos: 0,
-        prev_slash: false,
-        cur_slash: false,
-        found_unclosed_class: false,
-        opts: opts,
-        alt_stack: list.new(),
-        branches: take branches,
-        pool_tokens: list.new(),
-        pool_spans: list.new(),
-        ranges: list.new(),
-    )
+    list.reserve(mut p.tokens, init_cap)
     parse_all(pat, mut p)?
-    let top = option.unwrap(list.pop(mut p.branches))
-    if list.len(p.pool_spans) > 0 {
-        let _ = check_expansions(top, 0, list.len(top), p.pool_tokens, p.pool_spans, opts)?
+    if !list.is_empty(p.pool_spans) {
+        let _ = check_expansions(
+            p.tokens,
+            0,
+            list.len(p.tokens),
+            p.pool_tokens,
+            p.pool_spans,
+            opts,
+        )?
     }
-    let strat = compute_strategy(top, opts)
+    Ok(())
+}
 
-    let mut states: List[State] = list.with_capacity(list.len(top) + 1)
+fn compile_automaton(pat: String, mut p: ParseState, take strat: MatchStrategy) -> Glob {
+    let opts = p.opts
+    let ranges = replace(mut p.ranges, list.new())
+    // Count pooled branch tokens alongside top-level tokens. The
+    // extra slots cover the accept state and a leading recursive prefix.
+    let mut states: List[
+        State,
+    ] = list.with_capacity(list.len(p.tokens) + list.len(p.pool_tokens) + 4)
     let accept = emit(mut states, StMatch)
     let start = compile_seq(
         mut states,
-        top,
+        p.tokens,
         0,
-        list.len(top),
+        list.len(p.tokens),
         p.pool_tokens,
         p.pool_spans,
         opts,
@@ -1561,21 +1595,47 @@ pub fn compile_with(pat: String, opts: MatchOptions) -> Result[Glob, Error] {
         General
             | RequiredExtension(
                 ..,
-            ) => path_scope(states[start], top, p.pool_tokens, p.pool_spans, p.ranges, opts),
+            ) => path_scope(states[start], p.tokens, p.pool_tokens, p.pool_spans, ranges, opts),
         Literal(..) | BasenameLiteral(..) | Extension(..) | Prefix(..) | Suffix(..) => WholePath,
     }
-    let ParseState(ranges: ranges, ..) = take p
-    Ok(Glob(
+    Glob(
         source: string.from(pat),
         opts: opts,
         states: take states,
         ranges: take ranges,
         start: start,
         accept: accept,
-        required_pairs: required_pairs(top, opts, strat),
+        required_pairs: required_pairs(p.tokens, opts, strat),
         scope: take scope,
         match_strategy: take strat,
-    ))
+    )
+}
+
+/// Compiles `pat` into a non-backtracking Thompson NFA matcher using `opts`.
+pub fn compile_with(pat: String, opts: MatchOptions) -> Result[Glob, Error] {
+    let mut p = parser()
+    parse_pattern(mut p, pat, opts)?
+    let strategy = compute_strategy(p.tokens, opts)
+    Ok(compile_automaton(pat, mut p, take strategy))
+}
+
+// GlobSet stores direct keys in its indexes. Only the two strategies
+// that keep a matcher need to emit the Thompson automaton.
+pkg fn compile_for_set(
+    mut p: ParseState,
+    pat: String,
+    opts: MatchOptions,
+) -> Result[(MatchStrategy, Option[Glob]), Error] {
+    parse_pattern(mut p, pat, opts)?
+    let strategy = compute_strategy(p.tokens, opts)
+    let matcher = match strategy {
+        General
+            | RequiredExtension(
+                ..,
+            ) => Some(compile_automaton(pat, mut p, clone_strategy(strategy))),
+        Literal(..) | BasenameLiteral(..) | Extension(..) | Prefix(..) | Suffix(..) => None,
+    }
+    Ok((take strategy, take matcher))
 }
 
 fn fold_ascii_lower(v: u32) -> u32 noalloc {

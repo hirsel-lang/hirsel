@@ -8,11 +8,11 @@ does not apply ignore-file precedence or negation.
 
 ## Pinned implementations
 
-* [hirsel-lang/glob at d2038481](https://github.com/hirsel-lang/glob/tree/d2038481aebddc09bddf1fa101ce67f1eb2cd9b4)
+* [hirsel-lang/glob at 12346a48](https://github.com/hirsel-lang/glob/tree/12346a488894989a6d88f7ca8b7945e19fa4f23b)
   supplies the unmodified [glob compiler](hirsel/glob.hirsel) and
   [set matcher](hirsel/globset.hirsel), with their [MIT license](hirsel/LICENSE).
-  Their SHA-256 digests are `1f96d4892fb9aad44eff451b3f255ec013b7debb866394a974d64afbe7c1fa22`
-  and `83a2215dd13fd3f20a3ef4cf6ac43c5ced94200bd740c6b63655386c8f920d2e`.
+  Their SHA-256 digests are `edf9f7574c227eaf5b2656e04d309425f8b7b42785bd2d1907a4f17f66fe5964`
+  and `1fcb3861bf33377b7f2719a68b60b6249df5b3e795cd4fd70d315a2e5cfae4ea`.
   Build flags are `--release --frozen --target-cpu x86-64-v3`.
 * [ripgrep globset 0.4.21](https://github.com/BurntSushi/ripgrep/tree/55f2f69ab9f07eeca80b483668e9d7d4beca8e10/crates/globset)
   supplies `GlobBuilder`, `GlobSetBuilder` and `GlobSet`. The [Makefile](Makefile)
@@ -61,6 +61,31 @@ out=$(mktemp -d)
   --target-cpu x86-64-v3 --grant Args --grant Clock --grant Stdout --dir "$out" -o "$out/hirsel"
 make -C "$out" -f "$w/Makefile" check
 ```
+
+## Reused parser buffers at `12346a48`
+
+The builder parses each pattern into one token stack that it keeps for the
+next pattern. It indexes extensions, literals, prefixes and suffixes without
+building the automaton it used to discard. Brace alternatives move to the
+pool as one slice, with no list per branch.
+
+The table reports median milliseconds and median within-pair changes
+relative to `d2038481`. One warmup and eleven interleaved rounds ran both
+builds, `965edbf8`, three other candidates and ripgrep globset on one
+Core i9-13900 P-core whose sibling was idle. One unrelated single-threaded
+process ran on another core. Hirsel used `243a7f4e4a1d`. Every run
+reported 100% P-core coverage and `cpu_atom` as `<not counted>`.
+
+| Operation | `d2038481` | `12346a48` | ripgrep | Time | Instructions | Cycles |
+|---|---:|---:|---:|---:|---:|---:|
+| Compile 64 sets | 5.770 | 3.949 | 81.758 | 0.6751× | 0.7033× | 0.6725× |
+| 65,568 boolean tests | 4.103 | 4.239 | 4.775 | 1.0302× | 0.9999× | 1.0157× |
+| 65,568 index queries | 27.527 | 27.187 | 194.024 | 0.9816× | 0.9999× | 0.9982× |
+
+Compilation won all eleven pairs. Boolean tests ran the same instructions
+in 1.6% more cycles. All 4,196,352 comparisons and eight malformed inputs
+agreed with ripgrep. A rejected pattern leaves the builder usable, which
+the driver laws check with each malformed input.
 
 ## Directory literals and basename matching at `d2038481`
 
