@@ -1000,3 +1000,165 @@ fn capture_export_prefix_boundaries(d: Dir) -> Result[(), Error] waits {
     assert(file == "segment" && offset == list.len(source))
     Ok(())
 }
+
+@test
+fn capture_blob_wire_does_not_narrow(d: Dir) -> Result[(), Error] waits {
+    let mut walk = capture.CheckWalk(
+        packs: list.new(),
+        marks: list.new(),
+        visits: capture.CheckVisits(
+            visited: list.new(),
+            repeated: list.new(),
+            repeats: 0,
+            pages: 0,
+        ),
+        locations: list.new(),
+        locate: false,
+        single_pass: false,
+        open_files: list.new(),
+        open_cursor: 0,
+        seen_locations: map.new(),
+        verified_frames: list.new(),
+        dir: d,
+        id: StoreId(hi: 7, lo: 2),
+        next_stamp: 2,
+        zstd: manifest.zstd_slot(),
+    )
+    for wire in [
+        manifest.BLOB_LIMIT - 8,
+        manifest.BLOB_LIMIT - 7,
+        4294967296u64,
+        18446744073709551615u64,
+    ] {
+        let ref = page_layout.BlobRef(
+            stamp: 1,
+            len: 1,
+            wire,
+            checksum: 0,
+            pack: 1,
+            offset: 72,
+            body: 0,
+        )
+        let Error(Corrupt(Fault(why, ..))) = check_blob(ignore_frame, mut walk, ref, 4) else {
+            fail("a blob in an unlisted pack was accepted")
+        }
+        let expected = if let Dangling(1) = why {
+            wire == manifest.BLOB_LIMIT - 8
+        } else if let Malformed = why {
+            wire > manifest.BLOB_LIMIT - 8
+        } else {
+            false
+        }
+        assert(expected)
+    }
+    Ok(())
+}
+
+@test
+fn describe_rejects_bad_activation_catalog_slots() -> Result[(), Error] waits {
+    let ctx = format.DiskContext(store: StoreId(hi: 7, lo: 2), role: 2, seq: 1)
+    let delta = capture.DescribeDelta(rows: 0, charge: 0, next: 0, floor: 0, out: 0)
+    let deltas: List[capture.DescribeDelta] = [delta, delta]
+    for id in [1u32, 2u32, 77u32] {
+        let record = indexes.Catalog(
+            record: CatalogTable,
+            id,
+            owner: 0,
+            epoch: 1,
+            key: list.new(),
+            schemas: list.new(),
+            next: 1,
+            by: list.new(),
+            revision: list.new(),
+        )
+        let key = catalog.table_key("rows")?
+        let value = encode_catalog(record)?
+        let act = format.JournalActivation(
+            at: 1,
+            next_table: 2,
+            fence: 0,
+            catalog: [(take key, take value)],
+            collections: list.new(),
+            payload: 0,
+        )
+        let sealed = types.capacity(format.encode_activation_frame(ctx, 72, act))?
+        let decoded = format.journal_decode_activation(
+            "j-1",
+            list.slice(sealed, 16, list.len(sealed)),
+        )?
+        let outcome = describe_activation_lines(
+            decoded,
+            deltas,
+            256,
+            false,
+            fn(_line: DescribeLine) -> Result[(), Error] {
+                Ok(())
+            },
+        )
+        if id == 1 {
+            outcome?
+        } else {
+            let Error(Corrupt(Fault(file, offset, why: Malformed))) = take outcome else {
+                fail("bad activation catalog slot accepted")
+            }
+            assert(file == "j-1" && offset == 72)
+        }
+    }
+    Ok(())
+}
+
+@test
+fn transfer_checks_collection_map_envelopes(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let mut db = open_funded(tasks, d, c, r, law_small_directory_options(true))?
+    let _ = law_table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let rows = table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    retirement_put(mut db, rows, 1)?
+    let id = db.store
+    let cut = checkpoint(mut db)?
+    durable(mut db, cut)?
+    close(take db)?
+    let (_, _, take m) = capture.read_only_manifest(d)?
+    let ptr = m.branches[0].roots.collections
+    let path = manifest.paged_pack_path(ptr.pack)?
+    let (take base, _) = transfer.read_export_base_descriptors(d, id)?
+    assert(map.len(base) != 0)
+    let raw = manifest.disk_read_file(d, path, 16777216)?
+    for at in [8u64, ptr.offset + 8, ptr.offset + 16, ptr.offset + 2] {
+        let mut bad = clone(raw)
+        bad[at] = bad[at] ^ 1
+        if at == ptr.offset + 2 {
+            bad[at] = 3
+            format.seal_frame_borrowing(
+                mut bad,
+                ptr.offset,
+                ptr.offset + 16 + int.widen(ptr.wire),
+                format.DiskContext(store: id, role: 3, seq: ptr.pack),
+                ptr.offset,
+            )
+        }
+        manifest.disk_write_synced(d, path, bad)?
+        let Error(Corrupt(_)) = transfer.read_export_base_descriptors(d, id) else {
+            fail("invalid CollectionMap pack or frame accepted")
+        }
+    }
+    Ok(())
+}
+
+@test
+fn transfer_steps_reject_trailing_bytes(d: Dir) -> Result[(), DeployError] waits {
+    let id = StoreId(hi: 3, lo: 2)
+    transfer.deploy_result(transfer.write_steps(d, 4096, id, 1, 1, 72, list.new()))?
+    assert(list.is_empty(transfer.read_steps(d, id, 1, 1, 72)?))
+    let mut raw = transfer.deploy_result(manifest.disk_read_file(d, "STEPS", 4096))?
+    list.push(mut raw, 1u8)
+    transfer.deploy_result(manifest.disk_write_synced(d, "STEPS", raw))?
+    let Error(ImportMalformed) = transfer.read_steps(d, id, 1, 1, 72) else {
+        fail("STEPS accepted trailing bytes")
+    }
+    Ok(())
+}

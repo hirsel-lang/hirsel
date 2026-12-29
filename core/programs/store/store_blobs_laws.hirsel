@@ -592,6 +592,79 @@ fn blob_adoption_law(mut db: Db) -> Result[(Blobs[u64], BlobInfo), Error] waits 
     Ok((take files, take named))
 }
 
+// A reader can register after the residency event has been prepared. Its
+// own checkpoint and inventory must survive publication and the next reclaim.
+fn capture_interleaved_reader(
+    mut db: Db,
+    files: Blobs[u64],
+    named: BlobInfo,
+) -> Result[(), Error] waits {
+    let main = main_branch(db)
+    let subscription = follow(mut db, main)?
+    let head = view pages.holder_heads(db.holders)[0]
+    let (_, collection) = blobs_identity(files)
+    let change = ProposedMain(
+        residency: ToMemory(collection),
+        roots: pages.share_roots(head.roots),
+        head: head.head,
+        at: head.at,
+        tables: collection + 1,
+        activation: None,
+        activation_horizon: None,
+        drop_pin: None,
+        superseded: list.new(),
+        chunk_freed: None,
+        step_rows: list.new(),
+        step_drift: false,
+    )
+    let watermark = pages.holder_next_node(db.holders) + 1
+    let stage = pager.TieredCutStage(
+        outcome: NoTieredChanges(roots: [pages.share_roots(head.roots)]),
+        next_pack: manifest.pack_next(disk_state(db).packs),
+        stamp_end: watermark,
+        queue: manifest.no_cut_queue(),
+        compaction: pager.no_tiered_compaction(),
+        direct: map.new(),
+        promoted_direct: map.new(),
+        journal_holders: map.new(),
+    )
+    let ObjectJournal(obj) = view disk_state(db).backend else {
+        fail("expected Bucket")
+    }
+    let selected = (obj.ops.installed_checkpoint)(obj.state)
+    let candidate = prepare_cut_publication(
+        db,
+        ReplaceMain(take change, None),
+        stage,
+        None,
+        db.accounting.checkpointed,
+        selected,
+        watermark,
+    )?
+    let Some(event) = view candidate else {
+        fail("missing publication")
+    }
+    assert(option.is_some(event.lease))
+    let _ = capture_protection(db)?
+    let reader_snapshot = snapshot(db)
+    assert(option.is_some(snapshot_lease(reader_snapshot)))
+    publish_cut_snapshot(db, take candidate)
+    let protection = capture_protection(db)?
+    let mut inventories = 0u64
+    for item in protection {
+        if let ReadPacks(_) = view item {
+            inventories += 1
+        }
+    }
+    assert(inventories >= 2)
+    let cut = checkpoint(mut db)?
+    durable(mut db, cut)?
+    reclaim_barrier(db)?
+    blob_law_reads(reader(db)?, reader_snapshot, files, named, blob_law_widths(2, 4096, 0))?
+    drop(take subscription)
+    Ok(())
+}
+
 @test
 fn direct_blob_bucket_cut_adopts_resident_edges(
     c: Clock,
@@ -608,6 +681,7 @@ fn direct_blob_bucket_cut_adopts_resident_edges(
     )
         ?=> |denied| clone(denied.error)
     let (take files, take named) = blob_adoption_law(mut db)?
+    capture_interleaved_reader(mut db, files, named)?
     close(take db)?
     let mut reopened = open_authority_funded(
         tasks,

@@ -64,14 +64,7 @@ fn capture_lease(
         return None
     }
     let token = arc.share(held.token)
-    let evicted = cell.with(
-        leases.live,
-        (take held, now, capture_generations(disk.options)),
-        register_capture,
-    )
-    if let Some(take next_floor) = take evicted {
-        latest.publish(leases.floor, take next_floor)
-    }
+    install_capture(leases, take held, now, capture_generations(disk.options), None)
     Some(take token)
 }
 
@@ -127,31 +120,35 @@ fn prune_captures(mut held: List[HeldCapture], now: u64) {
 fn register_capture(
     mut active: List[HeldCapture],
     take input: (HeldCapture, u64, u64),
-) -> Option[Arc[pages.LeaseFloor]] {
+) -> Option[u64] {
     let (take capture, now, limit) = take input
     prune_captures(mut active, now)
     if capture.token.deadline <= now {
         return None
     }
     let mut generations = 1u64
-    let mut previous = capture.token.generation
+    let mut slot = list.len(active)
     let mut k = list.len(active)
     while k != 0 limit k {
         k -= 1
-        if active[k].token.generation != previous {
-            previous = active[k].token.generation
+        let generation = active[k].token.generation
+        if generation > capture.token.generation {
+            slot = k
+        }
+        if generation != capture.token.generation
+            && (k + 1 == list.len(active) || active[k + 1].token.generation != generation) {
             generations += 1
         }
     }
-    list.push(mut active, take capture)
+    list.insert(mut active, slot, take capture)
     if generations > limit {
         let oldest = active[0u64].token.generation
-        let next_floor = arc.new(pages.LeaseFloor(generation: int.saturating_add(oldest, 1u64)))
+        let next_floor = int.saturating_add(oldest, 1u64)
         // `limit` is at least 1, so a second generation always stays held.
         while active[0u64].token.generation == oldest limit list.len(active) {
             let _ = list.remove(mut active, 0)
         }
-        return Some(take next_floor)
+        return Some(next_floor)
     }
     None
 }
@@ -205,10 +202,11 @@ fn copy_live_protection(
 }
 
 // A residency subscriber receives the sealed replacement at the accepted
-// checkpoint. Prepare its lease and any eviction privately before the CAS.
+// checkpoint. Admit the slot and floor before the CAS, then register against
+// the live set only after the cut succeeds.
 type CutPublication {
     event: Publication,
-    captures: Option[(List[HeldCapture], Option[Arc[pages.LeaseFloor]])]
+    lease: Option[(HeldCapture, Arc[pages.LeaseFloor])]
 }
 
 fn prepare_cut_publication(
@@ -233,9 +231,6 @@ fn prepare_cut_publication(
     }
     let Some(slot) = branch_follower_slot(db.followers, 0) else {
         return Ok(None)
-    }
-    let Some(registry) = view disk.leases else {
-        fail("Bucket writer owns capture leases")
     }
     let now = host.mono_ns(db.clock)
     manifest.disk_allocation(
@@ -272,49 +267,93 @@ fn prepare_cut_publication(
             let event = Publication(
                 followed: Some((latest.handle(db.followers[slot].latest), arc.new(take snap))),
             )
-            let captures = match take captured {
-                Some(take held) => {
-                    let mut active = cell.with(registry.live, now, copy_captures)
-                    let floor = register_capture(
-                        mut active,
-                        (take held, now, capture_generations(disk.options)),
-                    )
-                    Some((take active, take floor))
-                },
-                None => None,
+            let lease = if let Some(take held) = take captured {
+                let Some(registry) = view disk.leases else {
+                    fail("Bucket writer owns capture leases")
+                }
+                cell.with(
+                    registry.live,
+                    (),
+                    fn(mut active: List[HeldCapture], take _arg: ()) {
+                        list.reserve(mut active, 1)
+                    },
+                )
+                Some((take held, arc.new(pages.LeaseFloor(generation: 0))))
+            } else {
+                None
             }
-            Ok(Some(CutPublication(event: take event, captures: take captures)))
+            Ok(Some(CutPublication(event: take event, lease: take lease)))
         },
     )
 }
 
-fn copy_captures(mut active: List[HeldCapture], take now: u64) -> List[HeldCapture] {
-    prune_captures(mut active, now)
-    let mut kept: List[HeldCapture] = list.with_capacity(list.len(active))
-    for cap in active {
-        list.push(
-            mut kept,
-            HeldCapture(
-                token: arc.share(cap.token),
-                checkpoint: cap.checkpoint,
-                inventories: clone(cap.inventories),
+fn install_capture(
+    registry: HolderLeases,
+    take held: HeldCapture,
+    now: u64,
+    limit: u64,
+    take reserved: Option[Arc[pages.LeaseFloor]],
+) {
+    cell.with(
+        registry.live,
+        (take held, now, limit, latest.handle(registry.floor), take reserved),
+        fn(
+            mut active: List[HeldCapture],
+            take input: (
+                HeldCapture,
+                u64,
+                u64,
+                Latest[pages.LeaseFloor],
+                Option[Arc[pages.LeaseFloor]],
             ),
-        )
-    }
-    take kept
+        ) {
+            let (take capture, at, bound_generations, take floor, take spare) = take input
+            let current = latest.read(floor)
+            if capture.token.generation < current.generation {
+                return
+            }
+            // An intervening reader must leave the cut's slot available.
+            if option.is_none(spare) {
+                list.reserve(mut active, 2)
+            }
+            if let Some(
+                next_floor,
+            ) = register_capture(mut active, (take capture, at, bound_generations)) {
+                if next_floor > current.generation {
+                    let advanced = if let Some(take slot) = take spare {
+                        let mut ready = take slot
+                        let _ = option
+                            .unwrap(arc.with_unique(
+                            mut ready,
+                            scoped fn(mut value: pages.LeaseFloor) {
+                                value.generation = next_floor
+                            },
+                        ))
+                        take ready
+                    } else {
+                        arc.new(pages.LeaseFloor(generation: next_floor))
+                    }
+                    latest.publish(floor, take advanced)
+                }
+            }
+        },
+    )
 }
 
 fn publish_cut_snapshot(db: Db, take candidate: Option[CutPublication]) {
-    if let Some(CutPublication(event: take event, captures: take captures)) = take candidate {
-        if let Some((take retained_captures, take floor)) = take captures {
+    if let Some(CutPublication(event: take event, lease: take lease)) = take candidate {
+        if let Some((take held, take spare)) = take lease {
             let state = disk_state(db)
             let Some(registry) = view state.leases else {
                 fail("Bucket writer owns capture leases")
             }
-            cell.set(registry.live, take retained_captures)
-            if let Some(take advanced) = take floor {
-                latest.publish(registry.floor, take advanced)
-            }
+            install_capture(
+                registry,
+                take held,
+                host.mono_ns(db.clock),
+                capture_generations(state.options),
+                Some(take spare),
+            )
         }
         publish(take event)
     }

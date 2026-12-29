@@ -173,9 +173,9 @@ pkg fn retained_segment_packs(
     Ok(take retained)
 }
 
-// Validate the indexed envelopes on one open descriptor. The final digest
-// pass copies the bytes it hashes, keeping only an input window and an index
-// frame in the checker's scratch. Only resident replay requests a body.
+// One pass checks the frames, the whole-pack digest and the named blob. A
+// copy takes the pack's name only once all three hold. Only resident replay
+// requests a body.
 pkg fn read_directory_direct(
     dir: Dir,
     id: store.StoreId,
@@ -210,79 +210,133 @@ pkg fn read_directory_direct(
     if d.epoch != 0 {
         return Error(format.disk_fault(path, 0, Header))
     }
-    let header = disk_read_header(
-        path,
-        journal_prefix(mut input, path, 0, 72)?,
-        3,
-        Some(d.pack),
-        Some(id),
-    )?
-    let mut expected: List[page_layout.LocatedFrame] = list.with_capacity(1)
-    list.push(
-        mut expected,
-        page_layout.LocatedFrame(
-            pack: d.pack,
-            offset: d.offset,
-            logical: int.truncate(d.len + 8),
-            wire: int.truncate(d.len + 8),
-            checksum: d.checksum,
-            stamp: d.stamp,
-        ),
-    )
-    let scan = pack_scan_indexed(ColdBlobPack, 18446744073709551615u64, d.pack_len)
-    let mut reading = scrub_input(
-        take input,
-        string.from(path),
-        header.context,
-        take scan,
-        take expected,
-    )?
-    let mut at = 72u64
-    let mut spent = 0u64
-    loop forever {
-        if at < reading.checked_pack.index {
-            let head = journal_prefix(mut reading.input, path, at, 16)?
-            if format.read_le(head, 0, 2) == int.widen(PACK_INDEX_KIND) {
-                reading.checked_pack.index = at
-            }
-        }
-        let count = reading.checked_pack.frames
-        let Some(next) = scrub_frame(mut reading, count, d.pack_len, at, mut spent)? else {
-            break
-        }
-        at = next
+    if d.len > BLOB_LIMIT - 8
+        || d.offset < 72
+        || d.offset > d.pack_len
+        || d.pack_len - d.offset < 24 + d.len {
+        return Error(format.disk_fault(path, d.offset, Malformed))
     }
-    let value = if resident {
-        journal_prefix(mut reading.input, path, d.offset + 24, d.len)?
-    } else {
-        list.new()
+    let Some(to) = target else {
+        return stream_direct_pack(mut input, path, id, d, resident)
     }
-    let mut output = match target {
-        Some(to) => Some(disk_io(host.open(to, path, Write))?),
-        None => None,
+    let mut temporary = string.with_capacity(8 + host.TEMP_NAME_SPARE_BYTES)
+    string.push(mut temporary, "p-copy-")
+    let file = disk_io(host.mkstemp(to, mut temporary))?
+    format.journal_input_copy_to(mut input, take file)
+    let result = stream_direct_pack(mut input, path, id, d, resident)
+    let output = option.unwrap(format.take_journal_copy(take input))
+    let installed = match take result {
+        Ok(take body) => match disk_sync_written(take output, d.pack_len) {
+            Ok(()) => match disk_io(host.rename(to, temporary, path)) {
+                Ok(()) => {
+                    disk_io(host.sync_dir(to))?
+                    return Ok(take body)
+                },
+                Error(take problem) => take problem,
+            },
+            Error(take problem) => take problem,
+        },
+        Error(take problem) => {
+            let _ = host.close(take output)
+            take problem
+        },
     }
+    let _ = host.remove(to, temporary)
+    Error(take installed)
+}
+
+// Fold the raw pack, frame envelopes and requested value over the same
+// forward-only reads. The copy sink receives each refill exactly once.
+fn stream_direct_pack(
+    mut input: format.JournalInput,
+    path: String,
+    id: store.StoreId,
+    d: format.DirectBlob,
+    resident: bool,
+) -> Result[Bytes, store.Error] waits {
+    let prefix = journal_prefix(mut input, path, 0, 72)?
+    let ctx = disk_read_header(path, prefix, 3, Some(d.pack), Some(id))?.context
     let mut digest = std.check.start()
-    at = 0
+    std.check.add(mut digest, prefix, 0, 72)
+    let scan = pack_scan_indexed(ColdBlobPack, 18446744073709551615u64, d.pack_len)
+    let mut chain = pack_chain_state(string.from(path), ctx, take scan)?
+    let mut value: Bytes = list.new()
+    let mut found = false
+    let mut at = 72u64
     while at < d.pack_len limit d.pack_len {
-        let start = format.refill_journal_chunk(mut reading.input, path, at)?
-        let chunk = format.journal_input_chunk(reading.input)
-        let width = order.min(list.len(chunk) - start, d.pack_len - at)
-        std.check.add(mut digest, chunk, start, start + width)
-        if let Some(mut file) = output {
-            match host.write(mut file, list.slice(chunk, start, start + width)) {
-                Ok(()) => (),
-                Error(problem) => return Error(Io(problem.error)),
-            }
+        let head = journal_prefix(mut input, path, at, 16)?
+        let frame = disk_read_pack_frame_head(path, head, at, 4)?
+        std.check.add(mut digest, head, 0, 16)
+        if frame.size > d.pack_len - at - 16 {
+            return Error(format.disk_fault(path, at, Truncated))
         }
-        at += width
+        if frame.kind == PACK_INDEX_KIND {
+            chain.checked_pack.index = order.min(chain.checked_pack.index, at)
+            let payload = journal_prefix(mut input, path, at + 16, frame.size)?
+            std.check.add(mut digest, payload, 0, frame.size)
+            if types.capacity(format.disk_check(ctx, at, head, payload))? != frame.checksum {
+                return Error(format.disk_fault(path, at, Checksum))
+            }
+            at = scrub_pack_index(
+                mut chain.checked_pack,
+                mut chain.named,
+                path,
+                at,
+                frame,
+                payload,
+            )?
+            continue
+        }
+        if frame.kind != 0x0022 || frame.size < 8 || at >= chain.checked_pack.index {
+            return Error(format.disk_fault(path, at, Malformed))
+        }
+        if frame.flags & 2 != 0 {
+            let wire = journal_prefix(mut input, path, at + 16, frame.size)?
+            std.check.add(mut digest, wire, 0, frame.size)
+            at = pack_chain_payload(mut chain, at, head, frame, wire)?
+            continue
+        }
+        let stamp = journal_prefix(mut input, path, at + 16, 8)?
+        let end = pack_chain_scan(mut chain, at, frame, stamp)?
+        let mut envelope = types.capacity(format.disk_check_start(ctx, at, head))?
+        std.check.add(mut envelope, stamp, 0, 8)
+        std.check.add(mut digest, stamp, 0, 8)
+        let mut plain = std.check.start()
+        let keep = at == d.offset && resident
+        if keep {
+            value = disk_read_buffer(frame.size - 8)?
+        }
+        let mut pos = at + 24
+        while pos < end limit end {
+            let start = format.refill_journal_chunk(mut input, path, pos)?
+            let chunk = format.journal_input_chunk(input)
+            let width = order.min(list.len(chunk) - start, end - pos)
+            std.check.add(mut digest, chunk, start, start + width)
+            std.check.add(mut envelope, chunk, start, start + width)
+            if at == d.offset {
+                std.check.add(mut plain, chunk, start, start + width)
+            }
+            if keep {
+                list.append(mut value, list.slice(chunk, start, start + width))
+            }
+            pos += width
+        }
+        if std.check.finish(envelope) != frame.checksum {
+            return Error(format.disk_fault(path, at, Checksum))
+        }
+        if at == d.offset {
+            if list.word_le(stamp, 0) != d.stamp
+                || frame.size - 8 != d.len
+                || std.check.finish(plain) != d.checksum {
+                return Error(format.disk_fault(path, at, Checksum))
+            }
+            found = true
+        }
+        at = end
     }
-    if std.check.finish(digest) != d.digest {
+    pack_chain_finish(chain, chain.checked_pack.frames, d.pack_len, at)?
+    if !found || std.check.finish(digest) != d.digest {
         return Error(format.disk_fault(path, 0, Checksum))
-    }
-    if let Some(take finished) = take output {
-        let mut file = take finished
-        disk_io(host.sync(mut file))?
-        disk_io(host.close(take file))?
     }
     Ok(take value)
 }

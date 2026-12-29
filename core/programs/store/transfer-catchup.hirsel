@@ -182,19 +182,33 @@ fn patch_entries(
     let mut live_bytes = plan.live
     let mut first = catalog.stamp_after(plan.next_node)?
     let mut next_stamp = first
-    let mut additions: List[(u64, Bytes, Bytes, Bytes)] = list.new()
+    let mut by_owner: Map[u32, List[u64]] = map.new()
+    for slot in 0 .. list.len(rows) {
+        if list.len(rows[slot].tree_key) >= 4 {
+            let owner: u32 = list.word_be(rows[slot].tree_key, 0)
+            types.capacity(map.try_reserve(mut by_owner, 1))?
+            map.update_or_insert(
+                mut by_owner,
+                owner,
+                list.new(),
+                scoped fn(mut matches: List[u64]) -> Result[(), store.Error] {
+                    types.capacity(list.try_reserve(mut matches, 1))?
+                    list.push(mut matches, slot)
+                    Ok(())
+                },
+            )?
+        }
+    }
+    let mut additions: List[(u64, bool, Bytes, Bytes, Bytes)] = list.new()
     for i in 0 .. list.len(shipped) {
         let target = view shipped[i]
+        let Some(matches) = map.get(by_owner, target.record.owner) else {
+            continue
+        }
         let target_tiered = table_is_tiered(roots.collections, target.record.id)?
         let extractor = indexes.binding_at(bindings, target.binding)
-        for row in rows {
-            if list.len(row.tree_key) < 4 {
-                continue
-            }
-            let owner: u32 = list.word_be(row.tree_key, 0)
-            if owner != target.record.owner {
-                continue
-            }
+        for slot in matches {
+            let row = view rows[slot]
             let primary = list.slice(row.tree_key, 4, list.len(row.tree_key))
             let old_keys: List[Bytes] = match view row.before {
                 Some(raw) => {
@@ -228,7 +242,7 @@ fn patch_entries(
                     continue
                 }
                 let Some(
-                    charge,
+                    take prior,
                 ) = owned_entry_direct(
                     ctx,
                     opened,
@@ -239,10 +253,11 @@ fn patch_entries(
                 )? else {
                     continue
                 }
+                let charge = txn.entry(key, prior)
                 if !target_tiered && !plan.retained {
                     live_bytes = int.saturating_sub(live_bytes, charge)
                 }
-                note_touch_direct(mut touched, ctx, opened, roots.collections, key)?
+                note_touch_direct(mut touched, key, Some(take prior))?
                 if target_tiered {
                     child_apply_tiered_op(
                         ctx.dir,
@@ -280,24 +295,25 @@ fn patch_entries(
             if let Some(take value) = take current {
                 let indexes.IndexValue(keys: take keys, payload: take payload, ..) = take value
                 for take key in take keys {
-                    list.push(mut additions, (i, take key, clone(payload), clone(primary)))
+                    list.push(
+                        mut additions,
+                        (i, target_tiered, take key, clone(payload), clone(primary)),
+                    )
                 }
             }
         }
     }
-    for (i, key, payload, primary) in additions {
+    for (i, target_tiered, key, payload, primary) in additions {
         let target = view shipped[i]
-        let target_tiered = table_is_tiered(roots.collections, target.record.id)?
-        if let Some(
-            prior,
-        ) = child_get_row(
+        let prior = child_get_row(
             ctx.dir,
             ctx.store,
             ctx.writer_pin_bytes,
             opened,
             roots.collections,
             key,
-        )? {
+        )?
+        if let Some(prior) = view prior {
             if let Unique = target.kind {
                 if list.slice(prior, 4, indexes.unique_owner_end(prior)?) != primary {
                     return Error(Conflict(catalog.named(target.name)?))
@@ -311,7 +327,7 @@ fn patch_entries(
             live_bytes = int.saturating_add(live_bytes, txn.entry(key, payload))
             catalog.over_ceiling(live_bytes, plan.ceiling)?
         }
-        note_touch_direct(mut touched, ctx, opened, roots.collections, key)?
+        note_touch_direct(mut touched, key, take prior)?
         if target_tiered {
             child_apply_tiered_op(
                 ctx.dir,
@@ -345,7 +361,7 @@ fn patch_entries(
     Ok((take roots, live_bytes, next_stamp - 1))
 }
 
-// The charge of `key`'s entry when it belongs to `primary`. A Unique entry
+// The value of `key`'s entry when it belongs to `primary`. A Unique entry
 // another row holds is that row's, and stays.
 fn owned_entry_direct(
     ctx: ChildCutContext,
@@ -354,7 +370,7 @@ fn owned_entry_direct(
     key: Bytes,
     kind: store.IndexKind,
     primary: Bytes,
-) -> Result[Option[u64], store.Error] waits {
+) -> Result[Option[Bytes], store.Error] waits {
     let Some(
         prior,
     ) = child_get_row(ctx.dir, ctx.store, ctx.writer_pin_bytes, opened, tree, key)? else {
@@ -365,17 +381,14 @@ fn owned_entry_direct(
             return Ok(None)
         }
     }
-    Ok(Some(txn.entry(key, prior)))
+    Ok(Some(take prior))
 }
 
 fn note_touch_direct(
     mut touched: List[Touch],
-    ctx: ChildCutContext,
-    opened: store.OpenToken,
-    tree: pages.PageTree,
     key: Bytes,
-) -> Result[(), store.Error] waits {
-    let prior = child_get_row(ctx.dir, ctx.store, ctx.writer_pin_bytes, opened, tree, key)?
+    take prior: Option[Bytes],
+) -> Result[(), store.Error] {
     let seq = list.len(touched)
     let note = Touch(key: clone(key), seq: seq, prior: take prior)
     types.capacity(list.try_reserve(mut touched, 1))?
