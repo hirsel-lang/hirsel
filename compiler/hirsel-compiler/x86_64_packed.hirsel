@@ -252,30 +252,86 @@ fn canonical_lanes(mut a: Asm, wide: bool, d: u8, s: u8) -> Result[(), EncodeFau
     vector_pair(mut a, true, 0xEB, d, 1, None)
 }
 
-// Clear the lanes that are NaN out of line. `r` is 0 after either way.
+// The canonical operations at `at.op` and right after it, tested by one branch. Returns the index
+// past them.
+fn canonical_group(mut a: Asm, at: At, ops: List[machine.Op]) -> Result[u64, EncodeFault] {
+    let machine.Pack(op: op, count: Some(n), dst: d, left: l, ..) = ops[at.op] else {
+        return Error(Shape(block: at.block, op: at.op))
+    }
+    let most: u64 = if a.v3 {
+        NAN_GROUP
+    } else {
+        2
+    }
+    let mut pairs: List[(u8, u8)] = [(d - 16, l - 16)]
+    let mut end = at.op + 1
+    while list.len(pairs) < most {
+        let k = past_silent(ops, end)
+        if k >= list.len(ops) {
+            break
+        }
+        let machine.Pack(op: other, count: Some(_), dst: e, left: t, ..) = ops[k] else {
+            break
+        }
+        if other != op {
+            break
+        }
+        ir.push(mut pairs, (e - 16, t - 16))
+        end = k + 1
+    }
+    canonical_branch(mut a, at, op == machine.PackCanonicalF64, pairs, int.truncate(n))?
+    Ok(end)
+}
+
+// Copy each pair's second register to its first, and clear the lanes there that are NaN out of
+// line. One comparison covers two registers. `r` is 0 after either way.
 fn canonical_branch(
     mut a: Asm,
     at: At,
     wide: bool,
-    d: u8,
-    s: u8,
+    pairs: List[(u8, u8)],
     r: u8,
 ) -> Result[(), EncodeFault] {
-    if a.v3 {
-        let pp: u8 = if wide {
+    let pp: u8 = if wide {
+        1
+    } else {
+        0
+    }
+    for (d, s) in pairs {
+        if !a.v3 {
+            xmm_copy(mut a, d, s)?
+        } else if d != s {
+            vex_rr(mut a, 0, 1, false, 0x28, d, 0, s, None)?
+        }
+    }
+    let n = list.len(pairs)
+    let mut more = 0u16
+    for k in 0u64 .. (n + 1) / 2 {
+        let x = pairs[2 * k].0
+        let y = if 2 * k + 1 < n {
+            pairs[2 * k + 1].0
+        } else {
+            x
+        }
+        more = more | (1u16 << int.widen(x)) | (1u16 << int.widen(y))
+        let into: u8 = if k == 0 {
             1
         } else {
             0
         }
-        if d != s {
-            vex_rr(mut a, 0, 1, false, 0x28, d, 0, s, None)?
+        if a.v3 {
+            vex_rr(mut a, pp, 1, false, 0xC2, into, x, y, Some(3))?
+            if k != 0 {
+                vex_rr(mut a, 1, 1, false, 0xEB, 1, 1, 0, None)?
+            }
+        } else {
+            xmm_copy(mut a, 1, x)?
+            vector_pair(mut a, wide, 0xC2, 1, y, Some(3))?
         }
-        vex_rr(mut a, pp, 1, false, 0xC2, 1, d, d, Some(3))?
+    }
+    if a.v3 {
         vex_rr(mut a, pp, 1, false, 0x50, r, 0, 1, None)?
     } else {
-        xmm_copy(mut a, d, s)?
-        xmm_copy(mut a, 1, d)?
-        vector_pair(mut a, wide, 0xC2, 1, d, Some(3))?
         vector_pair(mut a, wide, 0x50, r, 1, None)?
     }
     zero_or_test(mut a, 0x85, r)?
@@ -290,8 +346,20 @@ fn canonical_branch(
         } else {
             CANONICAL_F32
         }
+    let x = pairs[0].0
     let row = a.rows[list.len(a.rows) - 1].at
-    ir.push(mut a.lookups, LookupStub(at: at, x: d, y: y, row: row, field: field, back: field + 4))
+    ir.push(
+        mut a.lookups,
+        LookupStub(
+            at: at,
+            x: x,
+            y: y,
+            more: more & ~(1u16 << int.widen(x)),
+            row: row,
+            field: field,
+            back: field + 4,
+        ),
+    )
     Ok(())
 }
 
@@ -305,10 +373,15 @@ fn close_lookup(mut a: Asm, s: LookupStub) -> Result[(), EncodeFault] {
         return scalar_lookup(mut a, s.x, s.y)
     }
     let wide = s.y >= CANONICAL_F64
-    if a.v3 {
-        canonical_lanes_v3(mut a, wide, 0, s.x, s.x)?
-    } else {
-        canonical_lanes(mut a, wide, s.x, s.x)?
+    for x in 0u8 .. 16 {
+        if x != s.x && (s.more >> int.widen(x)) & 1 == 0 {
+            continue
+        }
+        if a.v3 {
+            canonical_lanes_v3(mut a, wide, 0, x, x)?
+        } else {
+            canonical_lanes(mut a, wide, x, x)?
+        }
     }
     zero_or_test(mut a, 0x31, s.y & 15)
 }
@@ -350,8 +423,7 @@ fn pack_insns(
             mut a,
             at,
             op == machine.PackCanonicalF64,
-            dst - 16,
-            left - 16,
+            [(dst - 16, left - 16)],
             int.truncate(n),
         )
     }
@@ -2781,6 +2853,11 @@ fn register_reductions(mut p: machine.Plan, mut scratch: BackendScratch) {
     branch_on_nans(mut p, mut ins, mut scratch)
 }
 
+const NAN_WORDS: Inline[
+    u8,
+    6,
+] = [machine.RDX, machine.RCX, machine.RSI, machine.RDI, machine.R8, machine.R9]
+
 // Name in `count` a register that each canonical operation may leave 0, where one is dead
 // after it and nothing reads the flags past it. The encoder then clears NaN lanes out of line.
 // No rewrite may follow this pass: `reg_effect` does not report that register as written, so
@@ -2807,14 +2884,7 @@ fn branch_on_nans(mut p: machine.Plan, mut ins: List[u64], mut scratch: BackendS
                 find_live_ins(p, mut ins, mut scratch)
             }
             let live = live_at(p, ins, mut tail, i, j + 1)
-            for free in [
-                machine.RDX,
-                machine.RCX,
-                machine.RSI,
-                machine.RDI,
-                machine.R8,
-                machine.R9,
-            ] {
+            for free in NAN_WORDS {
                 if live & reg_bit(free) == 0 {
                     p.blocks[i].ops[
                         j
@@ -2829,5 +2899,236 @@ fn branch_on_nans(mut p: machine.Plan, mut ins: List[u64], mut scratch: BackendS
                 }
             }
         }
+        group_nans(mut p, mut ins, mut scratch, i)
     }
+}
+
+// How many registers one branch tests for NaN lanes.
+const NAN_GROUP: u64 = 4
+
+// A float operation whose answer has a NaN wherever an input has one, canonical or not.
+fn reads_loose(o: machine.Op) -> bool {
+    if let machine.Pack(
+        op: machine.PackAddF32
+            | machine.PackSubF32
+            | machine.PackMulF32
+            | machine.PackDivF32
+            | machine.PackSqrtF32
+            | machine.PackAddF64
+            | machine.PackSubF64
+            | machine.PackMulF64
+            | machine.PackDivF64
+            | machine.PackSqrtF64,
+        count: None,
+        ..,
+    ) = o {
+        return true
+    }
+    false
+}
+
+fn copied_vector(d: u8, s: u8) -> machine.Op {
+    if d == s {
+        return machine.Term
+    }
+    machine.Pack(op: machine.PackOr, count: None, dst: d, left: s, right: s)
+}
+
+// Bring canonical operations of a block together, so that one branch tests them. One moves up to
+// the operation that makes its lanes, and those before it move down there, past operations that
+// only do float arithmetic on their lanes. A loop on one block is left to the wide loops, which
+// group their own.
+fn group_nans(mut p: machine.Plan, mut ins: List[u64], mut scratch: BackendScratch, i: u64) {
+    let mut found = 0u64
+    for o in view p.blocks[i].ops {
+        if let machine.Pack(
+            op: machine.PackCanonicalF32 | machine.PackCanonicalF64,
+            count: Some(_),
+            ..,
+        ) = o {
+            found += 1
+        } else if let machine.Branch(to: t, ..) | machine.Jump(to: t) = o && t == i {
+            return
+        }
+    }
+    if found < 2 {
+        return
+    }
+    let mut tail = no_live_tail()
+    let mut at = 0u64
+    while at < list.len(p.blocks[i].ops) {
+        let machine.Pack(op: op, count: Some(_), dst: first, ..) = p.blocks[i].ops[at] else {
+            at += 1
+            continue
+        }
+        if op != machine.PackCanonicalF32 && op != machine.PackCanonicalF64 {
+            at += 1
+            continue
+        }
+        // The group is the `n` operations from `at`.
+        let mut n = 1u64
+        let mut group = reg_bit(first)
+        let mut seen = false
+        let mut k = at + 1
+        let mut budget = 64u64
+        while n < NAN_GROUP && budget != 0 && k < list.len(p.blocks[i].ops) {
+            budget -= 1
+            let ops = view p.blocks[i].ops
+            let o = ops[k]
+            if silent(o) {
+                k += 1
+                continue
+            }
+            if let machine.Pack(op: other, count: Some(_), dst: e, left: t, ..) = o && other == op {
+                if list.is_empty(ins) {
+                    find_live_ins(p, mut ins, mut scratch)
+                }
+                let kept = e != t && live_at(p, ins, mut tail, i, k + 1) & reg_bit(t) != 0
+                let meeting = if kept {
+                    None
+                } else {
+                    nan_meeting(p, i, at + n, k, group, t, seen)
+                }
+                if let Some(m) = meeting {
+                    if m == at + n {
+                        let machine.Pack(count: free, ..) = ops[at] else {
+                            return
+                        }
+                        p.blocks[i].ops[k] = copied_vector(e, t)
+                        list.insert(
+                            mut p.blocks[i].ops,
+                            m,
+                            machine.Pack(op: op, count: free, dst: t, left: t, right: t),
+                        )
+                        n += 1
+                    } else if let Some(free) = nan_register(p, ins, mut tail, i, m) {
+                        p.blocks[i].ops[k] = copied_vector(e, t)
+                        let mut moved: List[u8] = [t]
+                        for x in at .. at + n {
+                            let machine.Pack(dst: d, left: s, ..) = p.blocks[i].ops[x] else {
+                                return
+                            }
+                            list.push(mut moved, d)
+                            p.blocks[i].ops[x] = copied_vector(d, s)
+                        }
+                        for d in moved {
+                            list.insert(
+                                mut p.blocks[i].ops,
+                                m,
+                                machine.Pack(op: op, count: Some(free), dst: d, left: d, right: d),
+                            )
+                        }
+                        at = m
+                        n += 1
+                    } else {
+                        break
+                    }
+                    group = group | reg_bit(t)
+                    seen = false
+                    tail = no_live_tail()
+                    k = at + n
+                    continue
+                }
+            }
+            let machine.Pack(..)
+                | machine.LoadPack(..)
+                | machine.StorePack(..)
+                | machine.MovePack(..)
+                | machine.Move(..)
+                | machine.Imm(..)
+                | machine.Literal(..)
+                | machine.Lea(..)
+                | machine.Field(..)
+                | machine.Address(..)
+                | machine.Arith(..)
+                | machine.ArithImm(..)
+                | machine.ArithSlot(..)
+                | machine.ShiftImm(..)
+                | machine.Extend(..)
+                | machine.Load(..)
+                | machine.LoadAt(..)
+                | machine.LoadNarrow(..)
+                | machine.Store(..)
+                | machine.StoreAt(..)
+                | machine.StoreNarrow(..) = o else {
+                break
+            }
+            let (reads, writes) = reg_effect(p, ops, k)
+            seen = seen || writes & group != 0 || reads & group != 0 && !reads_loose(o)
+            k += 1
+        }
+        at += n
+    }
+}
+
+// Where the lanes that operation `k` makes canonical in `t` can already be made so: at `start`,
+// right after the group before it, or right after the operation that makes them when no member of
+// the group is `seen` by then. None where another operation needs them as they were.
+fn nan_meeting(
+    p: machine.Plan,
+    i: u64,
+    start: u64,
+    k: u64,
+    group: u64,
+    t: u8,
+    seen: bool,
+) -> Option[u64] {
+    let ops = view p.blocks[i].ops
+    if group & reg_bit(t) != 0 {
+        return None
+    }
+    let mut m = k
+    while m > start {
+        let o = ops[m - 1]
+        if !silent(o) {
+            let (reads, writes) = reg_effect(p, ops, m - 1)
+            if writes & reg_bit(t) != 0 {
+                if seen && group_seen(p, i, start, m, group)
+                    || !reads_loose(o)
+                    || !flags_dead(ops, m - 1) {
+                    return None
+                }
+                return Some(m)
+            }
+            if reads & reg_bit(t) != 0 && !reads_loose(o) {
+                return None
+            }
+        }
+        m -= 1
+    }
+    Some(start)
+}
+
+fn group_seen(p: machine.Plan, i: u64, from: u64, to: u64, group: u64) -> bool {
+    let ops = view p.blocks[i].ops
+    for k in from .. to {
+        if !silent(ops[k]) {
+            let (reads, writes) = reg_effect(p, ops, k)
+            if writes & group != 0 || reads & group != 0 && !reads_loose(ops[k]) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// A register that a branch on NaN lanes may leave 0 before operation `m`, where the vectors it
+// works in hold nothing either.
+fn nan_register(
+    p: machine.Plan,
+    ins: List[u64],
+    mut tail: LiveTail,
+    i: u64,
+    m: u64,
+) -> Option[u64] {
+    let live = live_at(p, ins, mut tail, i, m)
+    if live & (reg_bit(machine.XMM0) | reg_bit(machine.XMM1)) != 0 {
+        return None
+    }
+    for free in NAN_WORDS {
+        if live & reg_bit(free) == 0 {
+            return Some(int.widen(free))
+        }
+    }
+    None
 }

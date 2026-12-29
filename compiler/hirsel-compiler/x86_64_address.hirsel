@@ -2026,14 +2026,22 @@ fn only_predecessor(p: machine.Plan, scratch: BackendScratch, t: u64) -> Option[
         || scratch.edges[edge].next != int.U64_MAX {
         return None
     }
+    if flows_into(p, t) {
+        return None
+    }
+    Some(scratch.edges[edge].pred)
+}
+
+// Whether control reaches block `t` without a branch.
+fn flows_into(p: machine.Plan, t: u64) -> bool {
+    if t == 0 {
+        return true
+    }
     let mut prev = t - 1
     while prev > 0 && list.is_empty(p.blocks[prev].ops) {
         prev -= 1
     }
-    if !departs(p.blocks[prev].ops) {
-        return None
-    }
-    Some(scratch.edges[edge].pred)
+    !departs(p.blocks[prev].ops)
 }
 
 fn guarded_use(
@@ -2523,6 +2531,175 @@ fn sink_address(
         }
     }
     false
+}
+
+// Compute the address op `j` puts in `d` in every access that uses it, on all the ways that part
+// after it and meet again. A block is entered once every way into it has come from the address, so
+// one that another word reaches, or that a loop comes back to, keeps the register. So does an address
+// in the frame, which the wide pass follows to tell the stores through it from its rows.
+fn fold_forked(
+    mut p: machine.Plan,
+    ins: List[u64],
+    mut scratch: BackendScratch,
+    i: u64,
+    j: u64,
+    d: u8,
+    x: machine.Sum,
+) -> bool {
+    let own = sum_regs(x)
+    let bit = reg_bit(d)
+    if d >= 16
+        || d == machine.RSP
+        || own & (bit | reg_bit(machine.R10) | reg_bit(machine.RBP)) != 0
+        || x.index == machine.RSP
+        || x.shift > 3 {
+        return false
+    }
+    let mut edits: List[(u64, u64, machine.Op)] = [(i, j, machine.Term)]
+    // The blocks that want the address, and how many ways into each are still to come.
+    let mut due: List[(u64, u64)] = []
+    let mut at = i
+    let mut k = j + 1
+    let mut wanted = live_at(p, ins, mut scratch.tail, i, k) & bit != 0
+    let mut budget = 64u64
+    let mut uses = 0u64
+    while true {
+        while wanted {
+            let ops = view p.blocks[at].ops
+            let Some(m) = next_op(ops, mut k) else {
+                return false
+            }
+            if budget == 0 {
+                return false
+            }
+            budget -= 1
+            let o = ops[m]
+            if let machine.Branch(to: t, ..) | machine.Jump(to: t) = o {
+                if entry_live(ins, t) & bit != 0 && !reached(p, scratch, i, t, mut due) {
+                    return false
+                }
+                if let machine.Jump(..) = o {
+                    break
+                }
+                wanted = live_at(p, ins, mut scratch.tail, at, k) & bit != 0
+                continue
+            }
+            let (reads, first) = reg_effect(p, ops, m)
+            let mut writes = first
+            if reads & bit != 0 {
+                let mut access = m
+                let mut made: Option[machine.Op] = None
+                if let machine.Field(base: b, offset: off) = o && b == d {
+                    let Some(after) = next_op(ops, mut k) else {
+                        return false
+                    }
+                    let (_, second) = reg_effect(p, ops, after)
+                    writes = writes | second
+                    list.push(mut edits, (at, m, machine.Term))
+                    access = after
+                    if let Some(sum) = shifted(x, int.widen(off)) {
+                        made = access_at(ops[after], sum)
+                    }
+                } else if let machine.LoadAt(dst: r, at: y, width: w, signed: signed) = o {
+                    if let Some(sum) = guarded_sum(x, d, y) {
+                        made = Some(machine.LoadAt(dst: r, at: sum, width: w, signed: signed))
+                    }
+                } else if let machine.StoreAt(src: s, at: y, width: w) = o {
+                    if let Some(sum) = guarded_sum(x, d, y) {
+                        made = Some(machine.StoreAt(src: s, at: sum, width: w))
+                    }
+                }
+                let Some(new) = made else {
+                    return false
+                }
+                // Vector accesses are paired later by the address they share.
+                if let machine.StoreAt(src: s, width: w, ..) = new && (s == d || w == 16) {
+                    return false
+                }
+                if let machine.LoadAt(width: 16, ..) = new {
+                    return false
+                }
+                uses += 1
+                if uses > 4 {
+                    return false
+                }
+                list.push(mut edits, (at, access, new))
+            } else if !safe_intervening(o) {
+                let machine.Field(..)
+                    | machine.Load(..)
+                    | machine.LoadNarrow(..)
+                    | machine.Store(..)
+                    | machine.StoreNarrow(..) = o else {
+                    return false
+                }
+            }
+            if writes & bit != 0 {
+                break
+            }
+            if reads & bit != 0 || writes & own != 0 {
+                wanted = live_at(p, ins, mut scratch.tail, at, k) & bit != 0
+                if wanted && writes & own != 0 {
+                    return false
+                }
+            }
+        }
+        let mut next: Option[u64] = None
+        for n in 0u64 .. list.len(due) {
+            if due[n].1 == 0 {
+                next = Some(n)
+                break
+            }
+        }
+        let Some(n) = next else {
+            break
+        }
+        at = due[n].0
+        let last = option.unwrap(list.pop(mut due))
+        if n < list.len(due) {
+            due[n] = last
+        }
+        k = 0
+        wanted = true
+    }
+    if !list.is_empty(due) {
+        return false
+    }
+    for (b, n, made) in edits {
+        p.blocks[b].ops[n] = made
+        scratch.links[b].dirty = true
+    }
+    true
+}
+
+// Count one more way into block `t` from the address in block `i`. False where another word can be
+// in the register there.
+fn reached(
+    p: machine.Plan,
+    scratch: BackendScratch,
+    i: u64,
+    t: u64,
+    mut due: List[(u64, u64)],
+) -> bool {
+    for n in 0u64 .. list.len(due) {
+        if due[n].0 == t {
+            due[n].1 -= 1
+            return true
+        }
+    }
+    if t == i || t >= list.len(scratch.links) || flows_into(p, t) {
+        return false
+    }
+    let mut ways = 0u64
+    let mut edge = scratch.links[t].first
+    while edge < list.len(scratch.edges) {
+        ways += 1
+        edge = scratch.edges[edge].next
+    }
+    if ways == 0 || ways > 8 {
+        return false
+    }
+    list.push(mut due, (t, ways - 1))
+    true
 }
 
 // A variable shift ties its count to CL. Once that count dies, the masked
@@ -3096,7 +3273,8 @@ fn fold_updates(
                 continue
             }
             let Some(take edits) = update_at(p, ins, mut scratch.tail, i, j, d, x) else {
-                if sink_address(mut p, ins, mut scratch, i, j, d, x) {
+                if sink_address(mut p, ins, mut scratch, i, j, d, x)
+                    || fold_forked(mut p, ins, mut scratch, i, j, d, x) {
                     ir.clear(mut ins)
                     scratch.tail.block = int.U64_MAX
                     changed = true
