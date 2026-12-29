@@ -560,9 +560,13 @@ pub type Roll: codec {
 }
 
 pub fn build_flags(cpu: TargetCpu, source: String) -> (List[String], List[String]) {
+    build_outputs(cpu, source, "vein")
+}
+
+fn build_outputs(cpu: TargetCpu, source: String, output: String) -> (List[String], List[String]) {
     let mut h: List[
         String,
-    ] = ["build", ".", "--release", "--grant", "Args", "--grant", "Stdout", "-o", "vein"]
+    ] = ["build", ".", "--release", "--grant", "Args", "--grant", "Stdout", "-o", clone(output)]
     // Specs may opt in explicitly with `grants: Tasks`, useful when the entry
     // point is generated instead of spelling a Tasks parameter.
     if string.contains(source, ": Tasks") || string.contains(source, "grants: Tasks") {
@@ -582,6 +586,109 @@ pub fn build_flags(cpu: TargetCpu, source: String) -> (List[String], List[String
         },
     }
     (h, ["-O3", march, "-ffp-contract=off", "twin.c", "-o", "twin"])
+}
+
+pkg fn evidence_flags_for(
+    arch: target.Arch,
+    os: target.Os,
+    cpu: TargetCpu,
+    source: String,
+) -> Option[List[String]] {
+    if arch != (X86_64 : target.Arch) || os != (Linux : target.Os) {
+        return None
+    }
+    let (mut h, _) = build_outputs(cpu, source, "vein-evidence")
+    for arg in ["--target", model.census.TARGET, "--prof-markers", "--emit-evidence", "--json"] {
+        list.push(mut h, clone(arg))
+    }
+    Some(take h)
+}
+
+pub fn evidence_build_flags(cpu: TargetCpu, source: String) -> Option[List[String]] {
+    evidence_flags_for(target.arch, target.os, cpu, source)
+}
+
+fn artifact(d: Dir, file: String) -> Result[Bytes, String] waits {
+    let mut raw: Bytes = []
+    std.file.read_bounded(d, mut raw, file, 67108864) ?=> |_| "cannot read \(file)"
+    Ok(take raw)
+}
+
+pub fn evidence(
+    root: Dir,
+    scratch: Dir,
+    tasks: Tasks,
+    programs: Exec,
+    clock: Clock,
+    id: String,
+) -> Result[vein_remarks.Report, String] waits {
+    let repro = load(root, id)?
+    let Some(flags) = evidence_build_flags(repro.baseline.target_cpu, repro.source) else {
+        return Ok(vein_remarks.Report(vein: clone(id), missed: []))
+    }
+    let path = "\(id)/evidence"
+    let d = std.dir.create_dir_all(scratch, path) ?=> |_| "cannot create \(path)"
+    let package = read(root, "vein.hdata")?
+    std.file.write(d, "hirsel.hdata", string.as_bytes(package)) ?=> |_| "cannot stage manifest"
+    std.file.write(d, "main.hirsel", string.as_bytes(repro.source)) ?=> |_| "cannot stage main"
+    let (receipt, _) = execute(tasks, programs, clock, path, "hirsel", flags, [], "")?
+    let image = artifact(d, "vein-evidence")?
+    vein_remarks.check_build(receipt, image)?
+    let Some(key) = runners.census.build_id(image)? else {
+        return Error("missing evidence build ID")
+    }
+    if string.byte_len(key) <= 2 {
+        return Error("invalid evidence build ID")
+    }
+    let file = ".build-id/\(string.slice(key, 0, 2))/\(string.slice(key, 2, string.byte_len(key))).debug"
+    let debug = artifact(d, file)?
+    let _ = runners.census.matched_debug(image, debug)?
+    if !runners.remarks.has_remarks_section(debug)? {
+        return Error("missing compiler remarks section")
+    }
+    std.file.write(d, "remarks.json", []) ?=> |_| "cannot reset remarks"
+    let _ = execute(
+        tasks,
+        programs,
+        clock,
+        path,
+        "objcopy",
+        ["--dump-section", ".debug_hirsel_remarks=remarks.json", file, "/dev/null"],
+        [],
+        "",
+    )?
+    let mut raw = string.new()
+    std.file.read_string_bounded(d, mut raw, "remarks.json", 67108864) ?=> |_| "cannot read remarks"
+    vein_remarks.parse(id, raw)
+}
+
+/// Opt in with --entry local/perf_mine@1/veins/evidence_main and run with ID [--json].
+/// Grant the veins directory, then scratch. Both hirsel and objcopy Exec profiles
+/// must bind their "scratch" directory to that same scratch root.
+pub fn evidence_main(
+    root: Dir,
+    scratch: Dir,
+    tasks: Tasks,
+    programs: Exec,
+    clock: Clock,
+    argv: Args,
+    out: Stdout,
+) -> Result[(), String] waits {
+    let Some(id) = args.get(argv, 0) else {
+        return Error("expected a vein id and optional --json")
+    }
+    let json = args.get(argv, 1) == Some("--json")
+    if args.len(argv) != 1 && !(args.len(argv) == 2 && json) {
+        return Error("expected a vein id and optional --json")
+    }
+    let report = evidence(root, scratch, tasks, programs, clock, id)?
+    let body = if json {
+        "\(vein_remarks.json(report))\n"
+    } else {
+        vein_remarks.markdown(report)
+    }
+    stdout.write(out, body) ?=> |_| "cannot write vein evidence"
+    Ok(())
 }
 
 fn build(
