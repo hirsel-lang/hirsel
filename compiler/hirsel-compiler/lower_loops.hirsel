@@ -2963,7 +2963,7 @@ fn pick_loops(b: ir.Body, mut known: Known) -> Option[ir.Body] {
             out = Some(ir.dup(b))
         }
         if let Some(mut w) = out {
-            copy_picked(b, q, pick, mut w)
+            copy_picked(b, f, q, pick, mut w)
         }
     }
     out
@@ -3185,6 +3185,12 @@ fn head_repeats(b: ir.Body, f: PrFlow, q: Turning) -> bool {
     for i in int.widen(insts.start) .. ir.end(insts) {
         match b.insts[i] {
             ir.Read(..) | ir.Locate(..) => {}
+            // A successful subtraction with the very same operands cannot fail on replay.
+            ir.Binary(op: ir.Sub, ty: ir.U64, fail: Some(to), ..) => {
+                if !fails_outside(b, f, q, turn_defs(b, q, None), int.widen(to.id)) {
+                    return false
+                }
+            }
             ir.Const(..)
                 | ir.Literal(..)
                 | ir.Binary(..)
@@ -3444,6 +3450,9 @@ fn pick_arms(
     }
     for i in 0u64 .. list.len(pick.arms) {
         keep_arm(b, q, mut pick, i)
+        if arm_constants(b, pick.arms[i]) {
+            pick.size += 1
+        }
     }
     if pick.size > PICK_COPIES {
         return None
@@ -3510,13 +3519,94 @@ fn picked_edge(b: ir.Body, pick: Pick, i: u64, t: u64) -> Option[ir.EdgeId] {
     None
 }
 
-fn copy_picked(b: ir.Body, q: Turning, pick: Pick, mut w: ir.Body) {
+// Vector packing places a splat at the nearest loop-free dominator of its use.
+// Give the chosen arm such a block below the dispatch, away from the other arms.
+fn arm_constants(b: ir.Body, arm: PickArm) -> bool {
+    let t: u64 = int.widen(b.edges[int.widen(arm.edge.id)].target.id)
+    let span = b.blocks[t].insts
+    for i in int.widen(span.start) .. ir.end(span) {
+        if let ir.Const(bits: bits, ..) = b.insts[i] && bits >> 32 != 0 && !licm_s32_const(bits) {
+            return true
+        }
+    }
+    false
+}
+
+// A plain return that takes its result as an argument can be reached directly
+// from each copy. Going back through the head would put the first turn, and
+// the constants of both choices, inside a loop again.
+fn return_from_copies(b: ir.Body, f: PrFlow, q: Turning, heads: List[u64], mut w: ir.Body) {
+    let ir.Branch(yes: y, no: n, ..) = b.blocks[q.head].term else {
+        return
+    }
+    let yes = q.inside[int.widen(b.edges[int.widen(y.id)].target.id)]
+    if yes == q.inside[int.widen(b.edges[int.widen(n.id)].target.id)] {
+        return
+    }
+    let Some(e) = clamp_follow_exit(
+        b,
+        f,
+        if yes {
+            n
+        } else {
+            y
+        },
+    ) else {
+        return
+    }
+    let edge = b.edges[int.widen(e.id)]
+    let t: u64 = int.widen(edge.target.id)
+    let exit = b.blocks[t]
+    let ir.Return(out) = exit.term else {
+        return
+    }
+    if exit.insts.len != 0
+        || exit.params.len != 1
+        || out.len != 1
+        || b.pool[int.widen(out.start)] != ir.param(b, t, 0) {
+        return
+    }
+    for j in 0u64 .. int.widen(b.blocks[q.head].params.len) {
+        if ir.param(b, q.head, j) != b.pool[int.widen(edge.args.start)] {
+            continue
+        }
+        for head in heads {
+            let ir.Branch(yes: cy, no: cn, ..) = w.blocks[head].term else {
+                continue
+            }
+            let k: u64 = if yes {
+                int.widen(cn.id)
+            } else {
+                int.widen(cy.id)
+            }
+            if int.widen(w.edges[k].target.id) == q.head {
+                let start = int.widen(w.edges[k].args.start) + j
+                w.edges[k] = ir.Edge(target: edge.target, args: pk_range(start, start + 1))
+            }
+        }
+        return
+    }
+}
+
+fn copy_picked(b: ir.Body, f: PrFlow, q: Turning, pick: Pick, mut w: ir.Body) {
     let u = turn_defs(b, pick.all, None)
     let made = list.len(w.edges)
     let mut heads: List[u64] = []
+    let mut separate = false
     for i in 0u64 .. list.len(pick.arms) {
         ir.push(mut heads, list.len(w.blocks))
         copy_arm(b, q, u, pick, i, mut w)
+        separate = separate || arm_constants(b, pick.arms[i])
+    }
+    if separate && !pick.entry {
+        return_from_copies(b, f, q, heads, mut w)
+    }
+    if separate {
+        for i in 0u64 .. list.len(pick.arms) {
+            if arm_constants(b, pick.arms[i]) {
+                heads[i] = loop_preheader(mut w, heads[i])
+            }
+        }
     }
     let mut params: List[ir.ValueId] = []
     for _ in 0u64 .. int.widen(b.blocks[q.head].params.len) {
@@ -3695,12 +3785,14 @@ fn arm_edge(
 // A loop that stops when its count meets a limit it otherwise leaves alone tests for the
 // limit on every turn. Where the loop turns fewer times than the words left before the
 // limit, a copy without that test and all it leads to does the same.
+type LoopRoomTest =
+    RoomForTurns(count: ir.ValueId, turns: Option[(ir.ValueId, ir.ValueId)])
+    | RoomForEnd(end: ir.ValueId)
+
 type Room {
     pick: Pick,
-    count: ir.ValueId,
     limit: ir.ValueId,
-    // Turns left: `end - start`, or no more than the bits of a word.
-    turns: Option[(ir.ValueId, ir.ValueId)]
+    test: LoopRoomTest
 }
 
 fn room_loops(b: ir.Body, mut known: Known) -> Option[ir.Body] {
@@ -3788,7 +3880,11 @@ fn loop_room(b: ir.Body, f: PrFlow, q: Turning) -> Option[Room] {
             let Some(turns) = most_turns(b, f, q, u, pick) else {
                 continue
             }
-            return Some(Room(pick: pick, count: count, limit: limit, turns: turns))
+            return Some(Room(
+                pick: pick,
+                limit: limit,
+                test: RoomForTurns(count: count, turns: turns),
+            ))
         }
     }
     None
@@ -3965,6 +4061,93 @@ fn most_turns(
     Some(Some((count, end)))
 }
 
+// The continuing arm proves a strict unsigned upper bound on this exact SSA word.
+fn turn_limit(b: ir.Body, q: Turning, u: Turned, t: u64) -> Option[(u64, u64, ir.EdgeId, u64)] {
+    let ir.Branch(condition: v, yes: yes, no: no) = b.blocks[t].term else {
+        return None
+    }
+    let at = u.def[ir.value_name(v)]
+    if at == PR_NONE {
+        return None
+    }
+    let ir.Compare(op: op, ty: ir.U64, left: l, right: r, ..) = b.insts[at] else {
+        return None
+    }
+    let y: u64 = int.widen(b.edges[int.widen(yes.id)].target.id)
+    let n: u64 = int.widen(b.edges[int.widen(no.id)].target.id)
+    if q.inside[y] == q.inside[n] {
+        return None
+    }
+    let (index, end, strict) = ordered(op, ir.value_name(l), ir.value_name(r), q.inside[n])?
+    if !strict || u.within[end] || !u.within[index] {
+        return None
+    }
+    if q.inside[y] {
+        Some((index, end, yes, n))
+    } else {
+        Some((index, end, no, y))
+    }
+}
+
+// Even without a fixed stride, index < end <= length suffices on every visit.
+// A short list takes the original loop: it may leave before the first bad index.
+fn room_for_index(b: ir.Body, f: PrFlow, q: Turning, u: Turned) -> Option[Room] {
+    if b.task_base != 0 || !natural_loop(f, q) || !head_repeats(b, f, q) {
+        return None
+    }
+    for t in q.blocks {
+        if t == q.head {
+            continue
+        }
+        let Some((index, limit, edge, trap)) = turn_limit(b, q, u, t) else {
+            continue
+        }
+        if stopped_by(b, trap) != Some(ir.Bounds) {
+            continue
+        }
+        let mut at = t
+        while at != q.head {
+            at = f.idom[at]
+            if at == PR_NONE || !q.inside[at] {
+                break
+            }
+            let Some((cursor, end, _, _)) = turn_limit(b, q, u, at) else {
+                continue
+            }
+            if cursor != index || end == limit {
+                continue
+            }
+            if pick_cost(b, q)? > PICK_LOOP {
+                return None
+            }
+            let all = with_exits(b, f, q)?
+            if option.is_none(pick_cost(b, all)) || !calls_copy(b, all, turn_defs(b, all, None)) {
+                return None
+            }
+            let mut pick = Pick(
+                all: take all,
+                at: t,
+                value: pick_word(b, t)?,
+                arms: [PickArm(edge: edge, key: None, keep: [])],
+                keys: [],
+                otherwise: 0,
+                entry: false,
+                size: 0,
+            )
+            keep_arm(b, q, mut pick, 0)
+            if pick.size > PICK_COPIES {
+                return None
+            }
+            return Some(Room(
+                pick: take pick,
+                limit: value_of(limit),
+                test: RoomForEnd(end: value_of(end)),
+            ))
+        }
+    }
+    None
+}
+
 fn copy_roomy(b: ir.Body, q: Turning, found: Room, mut w: ir.Body) {
     let u = turn_defs(b, found.pick.all, None)
     let head = list.len(w.blocks)
@@ -3980,18 +4163,23 @@ fn copy_roomy(b: ir.Body, q: Turning, found: Room, mut w: ir.Body) {
     }
     let at = list.len(w.blocks)
     let mut insts: List[ir.Inst] = []
-    let least = if let Some((count, end)) = found.turns {
-        room_word(end, count, given, mut insts, mut w)
-    } else {
-        let bits = fresh_value(mut w)
-        ir.push(mut insts, ir.Const(result: bits, bits: 64))
-        bits
+    let (spare, least) = match found.test {
+        RoomForEnd(end: end) => (found.limit, end),
+        RoomForTurns(count: count, turns: turns) => {
+            let least = if let Some((start, end)) = turns {
+                room_word(end, start, given, mut insts, mut w)
+            } else {
+                let bits = fresh_value(mut w)
+                ir.push(mut insts, ir.Const(result: bits, bits: 64))
+                bits
+            }
+            (room_word(found.limit, count, given, mut insts, mut w), least)
+        }
     }
-    let spare = room_word(found.limit, found.count, given, mut insts, mut w)
     let fits = fresh_value(mut w)
     ir.push(mut insts, ir.Compare(op: ir.Ge, ty: ir.U64, result: fits, left: spare, right: least))
     let start = list.len(w.insts)
-    let origin = b.origins[int.widen(b.blocks[q.head].insts.start)]
+    let origin = b.origins[u.def[ir.value_name(found.pick.value)]]
     for inst in insts {
         ir.push(mut w.insts, inst)
         ir.push(mut w.origins, origin)
@@ -4091,7 +4279,14 @@ fn licm_inv_or_const(
     hoisted_val: List[bool],
     v: u64,
 ) -> bool {
-    licm_is_inv(u, gone, hoisted_val, v) || option.is_some(licm_const_bits(b, u, v))
+    if licm_is_inv(u, gone, hoisted_val, v) {
+        return true
+    }
+    // A wide constant left in a conditional block must not be remade for a hoisted use.
+    let Some(bits) = licm_const_bits(b, u, v) else {
+        return false
+    }
+    bits >> 32 == 0 || licm_s32_const(bits)
 }
 
 fn licm_operand(
@@ -4135,20 +4330,29 @@ fn licm_small_const(b: ir.Body, u: Turned, s: Sums, v: u64) -> bool {
     }
 }
 
-fn make_preheader(b: ir.Body, q: Turning, mut w: ir.Body) -> u64 {
+fn loop_preheader(mut w: ir.Body, head: u64) -> u64 {
     let pre = list.len(w.blocks)
-    let count: u64 = int.widen(b.blocks[q.head].params.len)
+    let count: u64 = int.widen(w.blocks[head].params.len)
     let mut params: List[ir.ValueId] = list.with_capacity(count)
     for _ in 0u64 .. count {
         ir.push(mut params, fresh_value(mut w))
     }
     let opening = pk_pool(mut w, params)
-    let to_head = fresh_edge(mut w, q.head, params)
+    let to_head = fresh_edge(mut w, head, params)
     ir.push(
         mut w.blocks,
-        ir.Block(params: opening, insts: ir.Range(start: 0, len: 0), term: ir.Jump(to_head)),
+        ir.Block(
+            params: opening,
+            insts: pk_range(list.len(w.insts), list.len(w.insts)),
+            term: ir.Jump(to_head),
+        ),
     )
     ir.push(mut w.raises, 0)
+    pre
+}
+
+fn make_preheader(q: Turning, mut w: ir.Body) -> u64 {
+    let pre = loop_preheader(mut w, q.head)
     for e in q.into {
         w.edges[e].target = ir.BlockId(id: ir.narrow(pre))
     }
@@ -4243,6 +4447,12 @@ fn given_roots(b: ir.Body, s: Sums, mut roots: List[u64]) {
     }
 }
 
+fn prepare_lead(b: ir.Body, mut w: ir.Body) {
+    if list.is_empty(w.blocks) {
+        w = ir.dup(b)
+    }
+}
+
 fn lead_reads(
     b: ir.Body,
     f: PrFlow,
@@ -4251,7 +4461,7 @@ fn lead_reads(
     mut notes: Option[Asker],
     mut retain: bool,
 ) -> Option[ir.Body] {
-    let mut w = ir.dup(b)
+    let mut w = ir.empty()
     let b_values: u64 = int.widen(b.values)
     let mut to: List[u64] = ir.empty_list()
     pr_grow(mut to, b_values)
@@ -4431,7 +4641,10 @@ fn lead_reads(
                 }
                 match b.insts[i] {
                     ir.Const(result: r, bits: bits) => {
-                        if !can_hoist_pure || bits >> 32 == 0 || licm_s32_const(bits) {
+                        if !can_hoist_pure
+                            || bits >> 32 == 0
+                            || licm_s32_const(bits)
+                            || !settled_early(f, q, t) {
                             continue
                         }
                         let name = ir.value_name(r)
@@ -4501,10 +4714,11 @@ fn lead_reads(
                             if !listed_in(known_roots, word.root) {
                                 continue
                             }
+                            if is_slot && word.offset != 0 {
+                                continue
+                            }
+                            prepare_lead(b, mut w)
                             if is_slot {
-                                if word.offset != 0 {
-                                    continue
-                                }
                                 value = fresh_slot_read(
                                     mut w,
                                     at.root - SLOT_ROOTS,
@@ -4549,6 +4763,7 @@ fn lead_reads(
                             || !licm_inv_or_const(b, u, gone, hoisted_val, xv) {
                             continue
                         }
+                        prepare_lead(b, mut w)
                         let nl = licm_operand(
                             b,
                             u,
@@ -4594,6 +4809,7 @@ fn lead_reads(
                             || !licm_inv_or_const(b, u, gone, hoisted_val, xv) {
                             continue
                         }
+                        prepare_lead(b, mut w)
                         let nl = licm_operand(
                             b,
                             u,
@@ -4650,6 +4866,7 @@ fn lead_reads(
                         if !all_inv {
                             continue
                         }
+                        prepare_lead(b, mut w)
                         for j in int.widen(row.args.start) .. ir.end(row.args) {
                             if let ir.ByValue(v) = b.args[j] {
                                 let nv = licm_operand(
@@ -4698,8 +4915,9 @@ fn lead_reads(
             }
         }
         if !list.is_empty(hoisted_insts) {
+            prepare_lead(b, mut w)
             if pre == PR_NONE {
-                pre = make_preheader(b, q, mut w)
+                pre = make_preheader(q, mut w)
                 pr_grow(mut to, int.widen(w.values))
             }
             if list.len(index) < list.len(w.blocks) {
@@ -4718,6 +4936,7 @@ fn lead_reads(
     if !any {
         return None
     }
+    prepare_lead(b, mut w)
     let mut insts: List[ir.Inst] = list.with_capacity(list.len(b.insts))
     let mut origins: List[ir.Origin] = list.with_capacity(list.len(b.insts))
     for t in 0u64 .. list.len(w.blocks) {
@@ -5227,6 +5446,9 @@ fn hoist_one_loop_guard(b: ir.Body, f: PrFlow, idom: List[u64], q: Turning) -> O
         }
         let mut pure = true
         for i in int.widen(b.blocks[cur].insts.start) .. ir.end(b.blocks[cur].insts) {
+            if let ir.Read(..) = b.insts[i] {
+                continue
+            }
             if !guard_pure_stay_inst(b.insts[i]) {
                 pure = false
                 break
@@ -5308,7 +5530,7 @@ fn hoist_one_loop_guard(b: ir.Body, f: PrFlow, idom: List[u64], q: Turning) -> O
         return None
     }
     let trap_blk: u64 = int.widen(b.edges[int.widen(trap_e.id)].target.id)
-    if exit == trap_blk {
+    if exit == trap_blk || !fails_outside(b, f, q, u, trap_blk) {
         return None
     }
     let b_vals: u64 = int.widen(b.values)
@@ -6032,6 +6254,7 @@ fn split_or_close(
     }
     let mut owned: Option[ir.Body] = None
     let mut any = false
+    let mut room = PICK_BODY
     for q in view loops {
         let size = loop_size(b, q)
         if size > SPLIT_INSTS {
@@ -6043,14 +6266,29 @@ fn split_or_close(
             continue
         }
         let u = turned(b, s, q)
-        let Some(c) = counted_noted(b, s, q, u, mut notes) else {
+        let count = counted_noted(b, s, q, u, mut notes)
+        let alone = option.is_some(count) && leaves_alone(b, f, q, u)
+        if !alone && room > 0 {
+            if let Some(found) = room_for_index(b, f, q, u) && found.pick.size <= room {
+                room -= found.pick.size
+                if option.is_none(view owned) {
+                    owned = Some(ir.dup(b))
+                }
+                if let Some(mut w) = owned {
+                    copy_roomy(b, q, found, mut w)
+                    any = true
+                }
+                continue
+            }
+        }
+        let Some(c) = count else {
             if option.is_some(view notes) {
                 let ways = evidence_kv_str("back_edges", ir.int_text(list.len(q.back)))
                 note_loop_miss(b, q, "loop_not_counted", Unsupported, ways, mut notes)
             }
             continue
         }
-        if !leaves_alone(b, f, q, u) {
+        if !alone {
             if option.is_some(view notes) {
                 note_lane_miss(b, q, u, "early_exit", mut notes)
             }
