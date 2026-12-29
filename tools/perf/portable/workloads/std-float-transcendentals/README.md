@@ -38,19 +38,21 @@ each positive base with its independently drawn exponent.
 | Row | Input interval | Exact matches to public Arm | 1 ULP | Max ULP |
 |---|---|---:|---:|---:|
 | exp | [−10, 10) | 1,048,576 | 0 | 0 |
-| exp2 | [−10, 10) | 1,048,197 | 379 | 1 |
-| ln | [0.000001, 1000000) | 1,048,534 | 42 | 1 |
-| log2 | [0.000001, 1000000) | 1,048,535 | 41 | 1 |
+| exp2 | [−10, 10) | 1,048,576 | 0 | 0 |
+| ln | [0.000001, 1000000) | 1,048,576 | 0 | 0 |
+| log2 | [0.000001, 1000000) | 1,048,576 | 0 | 0 |
 | pow | [0.125, 8) × [−8, 8) | 1,048,576 | 0 | 0 |
 
-All 5,242,880 interior results must also match the shared table and polynomial
-evaluation bit for bit. For `exp` and `pow` this is the public Arm routine.
-For `ln` and `log2`, Hirsel uses the two-part logarithm from Arm's `pow.c`,
-with split base conversion for `log2`. For `exp2`, Hirsel uses the
-`exp` polynomial after base-two reduction. [shared.c](shared.c) exposes these
-three evaluations only to the oracle. Arm's standalone functions use other
-polynomials. Their independent outputs must stay within one ULP and match
-their own pinned SHA-256 digests. Both engines consume the full corpus.
+All 5,242,880 interior results match the public Arm routines bit for bit.
+Both engines check their own pinned SHA-256 digests. The untimed check in
+[shared.c](shared.c) also uses Arm’s internal `log_inline` for `ln` on
+[0.125, 8), where Hirsel keeps extra precision for its 0.501 ULP contract.
+Outside this range the magnitude of the logarithm exceeds 2, so a binary64
+ULP is at least 2⁻⁵¹. At that spacing Arm’s 128-cell reduction and degree-six
+polynomial fit the 0.001 ULP budget before final rounding. The 64-cell
+`log2` uses a split product for the linear term and a dedicated polynomial
+near one. The `exp2` kernel rounds directly to multiples of 1/128 and shares
+the scale table with `exp`.
 
 The separate edge file contains 46 pairs. Unary rows use the first word.
 The cases cover both zeros, subnormal and normal boundaries, the largest
@@ -66,6 +68,26 @@ counters. Each timed pass overwrites the full contiguous buffer and XORs
 one result word into a guard. The clock stops before disabling counters,
 hashing the final buffer and writing JSON. The portable runner uses one
 warmup and five interleaved samples per engine, eight passes per sample.
+
+### Dedicated logarithm and exp2 kernels
+
+Each cell gives medians per result in order of shared kit `6ceb70bdeb91`,
+the updated `std@1` staged from `04405632949f` with these changes, and Arm
+v26.07. The two checkouts had identical float math source before the edit.
+All three binaries ran interleaved on the same i9-13900 P-core (CPU 0) under
+`setarch x86_64 -R`. GCC 15.2.0 built the Arm peer. In all 90 launches the
+digests and guards matched, the core counters covered 100% of the measured
+region, and the Atom counters reported `<not counted>`.
+
+| Row | ns | Instructions | Cycles | Hirsel speedup |
+|---|---:|---:|---:|---:|
+| exp | 2.82 / 2.75 / 2.01 | 69 / 54 / 47 | 14.87 / 14.49 / 10.60 | 1.03× |
+| exp2 | 2.85 / 2.34 / 1.60 | 65 / 55 / 44 | 15.03 / 12.34 / 8.42 | 1.22× |
+| ln | 9.50 / 4.52 / 2.41 | 215 / 123 / 57 | 50.11 / 23.84 / 12.69 | 2.10× |
+| log2 | 10.82 / 5.24 / 2.63 | 241 / 133 / 63 | 57.15 / 27.61 / 13.85 | 2.07× |
+| pow | 19.11 / 18.50 / 7.46 | 384 / 371 / 121 | 100.96 / 97.71 / 39.36 | 1.03× |
+
+### Original admission
 
 The admission run used an i9-13900 P-core (CPU 0), `setarch x86_64 -R`,
 Hirsel `6ceb70bdeb` and GCC 15.2.0. FIFO-controlled `perf stat` recorded
