@@ -16,8 +16,9 @@
 // each handle's one cleanup message fits and a cleanup never waits unless `flush`es have
 // filled the queue. `slots` holds one Option[T] per issued handle (capacity reserved at
 // `new`); the owner merges a handle's messages into its slot in that handle's send order.
-// The handle's partial is a plain T, never empty, so `update` tests no tag; its cleanup and
-// `flush` put a fresh `start()` in its place.
+// The handle's partial is stored in an Option[T] so cleanup moves it out without calling
+// `start()` in a finalizer (keeping cleanup non-allocating and non-failing); `flush` puts
+// a fresh `start()` in its place.
 //
 // Rules a caller sees:
 // - A handle dropped by a failing or cancelled task is cleaned there (FAIL-8): its partial
@@ -40,12 +41,12 @@ pub opaque type Tally[T: send] {
 pub opaque resource type Handle[T: send]: send {
     tx: Sender[(u64, T)],
     index: u64,
-    local: T,
+    local: Option[T],
     start: fn() -> T
 } drop(h) {
-    let f = h.start
-    let p = replace(mut h.local, f())
-    let _ = channel.send(h.tx, (h.index, take p))
+    if let Some(take p) = replace(mut h.local, None) {
+        let _ = channel.send(h.tx, (h.index, take p))
+    }
 }
 
 /// Why `handle` refused. Exhausted: `capacity` handles were already issued.
@@ -81,7 +82,7 @@ pub fn handle[T: send](mut t: Tally[T]) -> Result[Handle[T], HandleError] {
     let f = t.start
     let first = f()
     list.push(mut t.slots, None)
-    match Handle(tx: channel.sender(t.tx), index: next, local: take first, start: f) {
+    match Handle(tx: channel.sender(t.tx), index: next, local: Some(take first), start: f) {
         Ok(take h) => Ok(take h),
         Error((c, _)) => {
             let _ = list.pop(mut t.slots)
@@ -101,7 +102,10 @@ pub fn index[T: send](h: Handle[T]) -> u64 noalloc {
 /// changed and is delivered at the handle's cleanup. Cost: one call of f.
 /// Ex: `std.tally.update(mut h, fn(mut n: u64) { n += 1 })`
 pub fn update[T: send, R](mut h: Handle[T], f: scoped fn(mut T) -> R) -> R {
-    f(mut h.local)
+    match h.local {
+        Some(mut local) => f(mut local),
+        None => fail("tally: missing handle partial"),
+    }
 }
 
 /// Sends the partial so far to the owner and starts a fresh one with start(), so a later
@@ -112,8 +116,10 @@ pub fn update[T: send, R](mut h: Handle[T], f: scoped fn(mut T) -> R) -> R {
 /// schedule.
 pub fn flush[T: send](mut h: Handle[T]) waits {
     let f = h.start
-    let p = replace(mut h.local, f())
-    let _ = channel.send(h.tx, (h.index, take p))
+    let fresh = f()
+    if let Some(take p) = replace(mut h.local, Some(take fresh)) {
+        let _ = channel.send(h.tx, (h.index, take p))
+    }
 }
 
 /// start() folded with what has arrived so far, in handle order: a live reading of flushed
