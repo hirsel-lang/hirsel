@@ -23,6 +23,7 @@ pkg fn history_witness(
     mut observed: Bytes,
     deadline: u64,
 ) -> Result[HistoryWitness, store.Error] waits {
+    let mut scratch: Bytes = list.new()
     while s3.deadline_after_ms(client, 0) < deadline forever {
         let _ = history_fetch_serving_head(mut client, mut observed, deadline)?
         if let Some((pair, _)) = claim {
@@ -43,17 +44,19 @@ pkg fn history_witness(
             witness_entry_release(witness.head, file, seq)?
             return Ok(HistoryEvicted(take witness))
         }
-        let marker = history_checkpoint(mut client, witness.head, deadline)
-        let mark = match take marker {
-            Ok((take loaded, _)) => take loaded,
-            Error(take failure) => {
-                if let HistoryMissing(..) = view failure {
+        let name = history_read_key("e-", witness.head.checkpoint)?
+        witness_room(mut scratch, witness.head.checkpoint.len)?
+        match history_fetch(mut client, name, mut scratch, deadline) {
+            Ok(_) => (),
+            Error(take why) => {
+                if let Remote(NotFound) = view why {
                     continue
                 } else {
-                    return Error(take failure)
+                    return Error(take why)
                 }
             },
         }
+        let mark = checked_checkpoint(name, witness.head, scratch)?
         if history_ref_matches(witness.head.checkpoint, capture.checkpoint) {
             return Error(format.disk_fault(file, 0, Absent))
         }
@@ -154,22 +157,53 @@ pkg fn publish_checkpoint(
     Ok(())
 }
 
+fn witness_room(mut raw: Bytes, capacity: u64) -> Result[(), store.Error] {
+    if list.capacity(raw) != capacity {
+        raw = list.new()
+        raw = manifest.disk_read_buffer(capacity)?
+    } else {
+        list.clear(mut raw)
+    }
+    Ok(())
+}
+
 fn witness_bytes(
     opener: s3.Opener,
     name: String,
     capacity: u64,
+    mut raw: Bytes,
     due: u64,
-) -> Result[Bytes, store.Error] waits {
+) -> Result[(), store.Error] waits {
+    witness_room(mut raw, capacity)?
     let request = s3.GetRange(
         key: string.from(name),
         lo: 0,
         hi: 18446744073709551615u64,
         revision: Latest,
-        buffer: manifest.disk_read_buffer(capacity)?,
+        buffer: replace(mut raw, list.new()),
         deadline: due,
     )
-    let (take outcome, take raw) = s3.read_range(opener, take request)
-    checked_witness_bytes(name, take outcome, take raw)
+    let (take outcome, take buffer) = s3.read_range(opener, take request)
+    raw = take buffer
+    check_witness_result(name, take outcome, raw)
+}
+
+fn check_witness_result(
+    name: String,
+    take outcome: Result[s3.Meta, s3.Error],
+    raw: Bytes,
+) -> Result[(), store.Error] {
+    match take outcome {
+        Ok(meta) if meta.size == list.len(raw) && meta.etag.len != 0 => Ok(()),
+        Ok(_) => Error(format.disk_fault(name, 0, Truncated)),
+        Error(take problem) => {
+            if let TooLarge = view problem && name == "head" {
+                Error(format.disk_fault("head", 0, Malformed))
+            } else {
+                Error(Remote(take problem))
+            }
+        },
+    }
 }
 
 pkg fn checked_witness_bytes(
@@ -177,11 +211,8 @@ pkg fn checked_witness_bytes(
     take outcome: Result[s3.Meta, s3.Error],
     take raw: Bytes,
 ) -> Result[Bytes, store.Error] {
-    match take outcome {
-        Ok(meta) if meta.size == list.len(raw) && meta.etag.len != 0 => Ok(take raw),
-        Ok(_) => Error(format.disk_fault(name, 0, Truncated)),
-        Error(take problem) => Error(Remote(take problem)),
-    }
+    check_witness_result(name, take outcome, raw)?
+    Ok(take raw)
 }
 
 pkg fn retained_head(
@@ -214,23 +245,60 @@ pkg fn read_retained_checkpoints(
     observed: pages.BucketObservations,
     due: u64,
 ) -> Result[Arc[pages.RetainedCheckpoints], store.Error] waits {
+    let mut bytes_in: Bytes = list.new()
+    let mut raw: Bytes = list.new()
     while s3.opener_deadline_ms(opener, 0) < due forever {
-        let bytes_in = witness_bytes(opener, "head", HISTORY_HEAD_ROOM, due)?
+        witness_bytes(opener, "head", HISTORY_HEAD_ROOM, mut bytes_in, due)?
         let head = retained_head(owner, observed, bytes_in)?
         let name = history_read_key("e-", head.checkpoint)?
-        let raw = match witness_bytes(opener, name, head.checkpoint.len, due) {
-            Ok(take loaded) => take loaded,
-            Error(take problem) => {
-                if let Remote(NotFound) = view problem {
+        match witness_bytes(opener, name, head.checkpoint.len, mut raw, due) {
+            Ok(_) => (),
+            Error(take why) => {
+                if let Remote(NotFound) = view why {
                     continue
                 } else {
-                    return Error(take problem)
+                    return Error(take why)
                 }
             },
         }
         return retained_mark(name, head, raw)
     }
     Error(Remote(Retriable(Deadline)))
+}
+
+// A mount holds an opener and a pinned Store id, without a live client.
+fn check_mount_tombstone(raw: Bytes, owner: store.StoreId) -> Result[(), store.Error] {
+    if list.len(raw) < 74 || format.read_le(raw, 72, 2) != int.widen(format.TOMBSTONE_KIND) {
+        return Ok(())
+    }
+    let ctx = history_head_context(raw)?
+    let epoch = format.read_le(raw, 48, 8)
+    if !tombstone_header_valid(ctx, epoch) {
+        return Error(format.disk_fault("head", 0, Malformed))
+    }
+    let terminal = manifest.history_frame("head", ctx, raw, 72, format.TOMBSTONE_KIND)?
+    if terminal.end - terminal.payload != format.TOMBSTONE_PAYLOAD_BYTES {
+        return Error(format.disk_fault("head", 72, Malformed))
+    }
+    manifest.check_expected_store(Some(owner), ctx.store)?
+    let declaration = manifest.history_frame("head", ctx, raw, terminal.end, 0x00D0)?
+    if declaration.end - declaration.payload > AUTHORITY_LIMIT {
+        return Error(format.disk_fault("head", terminal.end, Malformed))
+    }
+    let _ = history_config(
+        list.slice(raw, declaration.payload, declaration.end),
+        terminal.end,
+        raw[29],
+    )?
+    let seal = manifest.history_frame("head", ctx, raw, declaration.end, 0x00E0)?
+    let origin = history_origin_decode(raw, seal, epoch, 1)?
+    let Permit = history_origin(origin).proof else {
+        return Error(format.disk_fault("head", declaration.end, Malformed))
+    }
+    if seal.end != list.len(raw) {
+        let _ = history_erase_gate_at(raw, ctx, seal.end)?
+    }
+    Error(PlaceRemoved)
 }
 
 // Re-reads `head` and its CHECKPOINT/MANIFEST through `opener` to decide
@@ -244,12 +312,12 @@ pkg fn place_mount_base_retained(
     base: pages.HistoryRef,
 ) -> Result[bool, store.Error] waits {
     let due = s3.opener_deadline_ms(opener, op_ms)
+    let mut bytes_in: Bytes = list.new()
+    let mut ck_raw: Bytes = list.new()
+    let mut m_raw: Bytes = list.new()
     while s3.opener_deadline_ms(opener, 0) < due forever {
-        let bytes_in = witness_bytes(opener, "head", HISTORY_HEAD_ROOM, due)?
-        if list.len(bytes_in) >= 74
-            && format.read_le(bytes_in, 72, 2) == int.widen(format.TOMBSTONE_KIND) {
-            return Error(PlaceRemoved)
-        }
+        witness_bytes(opener, "head", HISTORY_HEAD_ROOM, mut bytes_in, due)?
+        check_mount_tombstone(bytes_in, owner)?
         let (take capture, _) = history_decode_head_attach(bytes_in)?
         manifest.check_expected_store(Some(owner), capture.head.store)?
         let head = capture.head
@@ -257,13 +325,13 @@ pkg fn place_mount_base_retained(
             return Ok(true)
         }
         let ck_name = history_read_key("e-", head.checkpoint)?
-        let ck_raw = match witness_bytes(opener, ck_name, head.checkpoint.len, due) {
-            Ok(take loaded) => take loaded,
-            Error(take problem) => {
-                if let Remote(NotFound) = view problem {
+        match witness_bytes(opener, ck_name, head.checkpoint.len, mut ck_raw, due) {
+            Ok(_) => (),
+            Error(take why) => {
+                if let Remote(NotFound) = view why {
                     continue
                 } else {
-                    return Error(take problem)
+                    return Error(take why)
                 }
             },
         }
@@ -274,13 +342,13 @@ pkg fn place_mount_base_retained(
             }
         }
         let m_name = history_read_key("m-", mark.manifest)?
-        let m_raw = match witness_bytes(opener, m_name, mark.manifest.len, due) {
-            Ok(take loaded) => take loaded,
-            Error(take problem) => {
-                if let Remote(NotFound) = view problem {
+        match witness_bytes(opener, m_name, mark.manifest.len, mut m_raw, due) {
+            Ok(_) => (),
+            Error(take why) => {
+                if let Remote(NotFound) = view why {
                     continue
                 } else {
-                    return Error(take problem)
+                    return Error(take why)
                 }
             },
         }

@@ -75,6 +75,41 @@ pkg fn entry_direct_packs(
     Ok(take out)
 }
 
+type RetainedPack {
+    authority: u8,
+    epoch: u64,
+    len: u64,
+    blobs: Map[u64, (u64, u64, u64)]
+}
+
+// direct_pack_frame has checked the complete frame and index chain. Keep the
+// coordinates of each indexed BLOB, never the pack's payloads.
+fn retained_pack(raw: Bytes, first: format.DirectBlob) -> Result[RetainedPack, store.Error] {
+    let mut blobs: Map[u64, (u64, u64, u64)] = map.new()
+    let mut at = 72u64
+    while at < list.len(raw) && format.read_le(raw, at, 2) == 0x0022 limit list.len(raw) {
+        let end = at + 16 + format.read_le(raw, at + 4, 4)
+        if format.read_le(raw, at + 2, 2) == 1 {
+            let checksum = if at == first.offset {
+                first.checksum
+            } else {
+                std.check.xxh3(raw, at + 24, end)
+            }
+            types.capacity(map.try_reserve(mut blobs, 1))?
+            map.insert(mut blobs, at, (format.read_le(raw, at + 16, 8), end - at - 24, checksum))
+        }
+        at = end
+    }
+    Ok(RetainedPack(authority: raw[29], epoch: first.epoch, len: list.len(raw), blobs: take blobs))
+}
+
+fn retained_blob_matches(pack: RetainedPack, place: format.DirectBlob) -> bool {
+    let Some(frame) = map.get(pack.blobs, place.offset) else {
+        return false
+    }
+    pack.len == place.pack_len && frame == (place.stamp, place.len, place.checksum)
+}
+
 // Walk the predecessor bindings back to the selected MARK. Include GROUPs
 // overwritten later in the interval, and count shared names only once.
 pkg fn retained_entry_names(
@@ -89,12 +124,21 @@ pkg fn retained_entry_names(
 ) -> Result[Option[u64], store.Error] waits {
     let mut entry = newest
     let mut added = Some(0u64)
+    let mut verified: Map[String, RetainedPack] = map.new()
     while entry.seq > mark.seq limit int.saturating_sub(entry.seq, mark.seq) {
         let key = history_read_key("e-", entry)?
         let raw = history_read_object(mut client, key, entry, deadline)?
         history_object_digest(key, entry, raw)?
         let (ctx, pred) = history_entry_context(key, id, entry, raw)?
         for (name, pack, place) in entry_direct_packs(key, id, home, ctx, raw)? {
+            if let Some(cached) = map.get(verified, name) {
+                if retained_blob_matches(cached, place) {
+                    if cached.authority != raw[29] || cached.epoch > entry.epoch {
+                        return Error(format.disk_fault(name, 0, Header))
+                    }
+                    continue
+                }
+            }
             let packed = pack_read_object(
                 mut client,
                 home,
@@ -103,6 +147,9 @@ pkg fn retained_entry_names(
                 deadline,
             )?
             let _ = verify_group_pack(name, id, pack, place, packed, raw[29], entry.epoch)?
+            let cached = retained_pack(packed, place)?
+            types.capacity(map.try_reserve(mut verified, 1))?
+            map.insert(mut verified, clone(name), take cached)
             if !map.contains(live, name) && !map.contains(seen, name) {
                 types.capacity(map.try_reserve(mut seen, 1))?
                 map.insert(mut seen, clone(name), ())

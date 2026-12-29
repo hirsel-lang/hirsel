@@ -473,6 +473,106 @@ fn home_vector(payload: Bytes, spliced: Bytes) -> Result[Bytes, Error] {
 }
 
 @test
+fn bucket_claim_compares_complete_admitted_tails(
+    c: Clock,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let sim = s3.bucket.start(tasks, c, s3.bucket.spec(3301))
+    let mut client = bucket_law_client_with(sim, tasks, "s3.test", 9, true)?
+    let authority = history
+        .history_config_bytes(history.object_history_config(
+        s3.bucket_config(client),
+        Own,
+        "bucket",
+    ))?
+    let base = pages.HistoryRef(seq: 1, epoch: 1, len: 189, digest: 1)
+    let mut head = history.HistoryHead(
+        authority_kind: 2,
+        store: StoreId(hi: 9, lo: 10),
+        pair: Claim(epoch: 1, holder: HolderId(hi: 11, lo: 12)),
+        activation: 0,
+        entry: base,
+        checkpoint: base,
+        floor: 1,
+        binding: [0; 32],
+        origin: None,
+    )
+    let mut work = history.history_buffers(0)?
+    let deadline = s3.deadline_after_ms(client, BUCKET_LAW_OP_MS)
+    for epoch in 1u64 .. 3 {
+        let next = history_claim_head(
+            head,
+            HolderId(hi: 23, lo: epoch),
+            ClaimAuth(attempt: claim_law_attempt(int.narrow(epoch)), mode: Permit(head.pair, None)),
+        )?
+        for live in [false, true] {
+            let attach = format.Attach(
+                settles: 0,
+                live: if live {
+                    Some(bound_ref(1))
+                } else {
+                    None
+                },
+                sealed: list.new(),
+            )
+            history.history_encode_register_head(
+                mut work.witness,
+                head,
+                authority,
+                Some(clone(attach)),
+            )?
+            let (prior, _) = history.history_decode_head_attach(work.witness)?
+            let mut changed = clone(attach)
+            changed.settles = 1
+            history.history_encode_register_head(mut work.body, head, authority, Some(changed))?
+            witness_law_put(mut client, "head", clone(work.body))?
+            let HistoryClaimLost = history.replace_admitted_claim(
+                mut client,
+                prior.head,
+                next,
+                mut work,
+                deadline,
+                Some(clone(attach)),
+                true,
+            )? else {
+                fail("a change to ATTACH did not invalidate the admitted bytes")
+            }
+            history.history_encode_register_head(
+                mut work.witness,
+                head,
+                authority,
+                Some(clone(attach)),
+            )?
+            witness_law_put(mut client, "head", clone(work.witness))?
+            let HistoryClaimed(
+                _,
+            ) = history.replace_admitted_claim(
+                mut client,
+                prior.head,
+                next,
+                mut work,
+                deadline,
+                Some(clone(attach)),
+                true,
+            )? else {
+                fail("a stable admitted tail prevented the claim")
+            }
+            let _ = history.history_fetch_serving_head(mut client, mut work.witness, deadline)?
+            let (after, decoded) = history.history_decode_head_attach(work.witness)?
+            let Some(back) = decoded else {
+                fail("claim discarded ATTACH")
+            }
+            assert(after.head.pair == next.pair && after.head.origin == next.origin)
+            assert(option.is_some(back.live) == live && back.settles == 0)
+        }
+        head = next
+    }
+    let _ = take client
+    let _ = s3.bucket.finish(take sim)
+    Ok(())
+}
+
+@test
 fn bucket_tombstone_reseals_authority(c: Clock, tasks: Tasks) -> Result[(), Error] waits {
     let sim = s3.bucket.start(tasks, c, s3.bucket.spec(30217));
     let checked = bucket_tombstone_wire(sim, tasks)
@@ -530,6 +630,39 @@ fn bucket_tombstone_wire(sim: s3.bucket.Bucket, tasks: Tasks) -> Result[(), Erro
         || decoded.attempt != terminal.attempt {
         fail("terminal evidence changed the bound removal identity")
     }
+    let opener = s3.opener(client)
+    witness_law_put(mut client, "head", clone(raw))?
+    let Error(
+        PlaceRemoved,
+    ) = history.place_mount_base_retained(opener, DF_OP_MS, store, entry) else {
+        fail("mount missed the validated terminal head")
+    }
+    let Error(
+        Foreign,
+    ) = history.place_mount_base_retained(opener, DF_OP_MS, StoreId(hi: 9, lo: 11), entry) else {
+        fail("mount accepted a terminal head from a different Store")
+    }
+    for at in [8u64, 80u64, 88u64, 112u64, list.len(raw) - 1] {
+        let mut damaged = clone(raw)
+        damaged[at] ^= 1
+        witness_law_put(mut client, "head", take damaged)?
+        let Error(
+            Corrupt(_),
+        ) = history.place_mount_base_retained(opener, DF_OP_MS, store, entry) else {
+            fail("mount accepted a damaged terminal frame")
+        }
+    }
+    for size in [history.HISTORY_HEAD_LIMIT + 1, history.HISTORY_HEAD_ROOM + 1] {
+        let mut oversized = clone(raw)
+        list.fill(mut oversized, size - list.len(raw), 0u8)
+        witness_law_put(mut client, "head", take oversized)?
+        let Error(
+            Corrupt(Fault(offset: 0, why: Malformed, ..)),
+        ) = history.place_mount_base_retained(opener, DF_OP_MS, store, entry) else {
+            fail("mount did not classify an oversized head as malformed")
+        }
+    }
+    let _ = take opener
     let prefix = s3.set_prefix(mut client, string.from("pB/"))
     if let Error(Foreign) = history.history_decode_place_tombstone(raw, client) {} else {
         fail("a sibling prefix supplied terminal evidence")

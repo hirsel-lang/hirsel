@@ -51,7 +51,7 @@ pub fn cut_root_owned(root: String, lead: String, tag: Bytes) -> bool {
     }
     if end != ""
         || !cut_hex_tag(fleet)
-        || tenant != std.hex.encode(tag)
+        || !cut_tag_matches(tenant, tag)
         || !cut_hex_tag(key)
         || string.byte_len(generation) > 20
         || string.starts_with(generation, "0") {
@@ -59,6 +59,20 @@ pub fn cut_root_owned(root: String, lead: String, tag: Bytes) -> bool {
     }
     let parsed: Result[u64, ParseError] = int.parse(generation)
     result.is_ok(parsed)
+}
+
+fn cut_tag_matches(text: String, tag: Bytes) -> bool noalloc {
+    let raw = string.as_bytes(text)
+    if list.len(raw) != 2 * PACK_POOL_TAG {
+        return false
+    }
+    for i in 0 .. PACK_POOL_TAG {
+        let (hi, lo) = std.hex.encode_byte(tag[i], false)
+        if raw[2 * i] != hi || raw[2 * i + 1] != lo {
+            return false
+        }
+    }
+    true
 }
 
 fn cut_hex_tag(text: String) -> bool {
@@ -167,21 +181,59 @@ pub fn pool_reach_retired(
     receipt_len: u64,
     op_ms: u64,
 ) -> Result[PoolReach, DeployError] waits {
-    transfer
-        .deploy_result(history.history_check_endpoint(
-        mut client,
-        s3.deadline_after_ms(client, op_ms),
+    let deadline = s3.deadline_after_ms(client, op_ms)
+    transfer.deploy_result(history.history_check_endpoint(mut client, deadline))?
+    let mut raw = transfer.deploy_result(manifest.disk_read_buffer(history.HISTORY_HEAD_ROOM))?
+    match history.history_fetch_head(mut client, mut raw, deadline) {
+        Ok(_) => (),
+        Error(take why) => {
+            if let NotFound = view why {
+                return Error(Store(NotFound))
+            } else {
+                return Error(Store(Remote(take why)))
+            }
+        },
+    }
+    let Some(
+        tomb,
+    ) = transfer.deploy_result(history.history_decode_place_tombstone(raw, client))? else {
+        return Error(Store(Foreign))
+    }
+    if pair != tomb.pair {
+        return Error(Store(Foreign))
+    }
+    let key = transfer.deploy_result(retirement_receipt_key(pair))?
+    raw = transfer.deploy_result(manifest.disk_read_buffer(manifest.RETIRED_OBJECT_LIMIT))?
+    match history.history_fetch(mut client, key, mut raw, deadline) {
+        Ok(_) => (),
+        Error(take why) => {
+            if let Remote(NotFound) = view why {
+                return Error(Store(format.disk_fault(key, 0, Absent)))
+            } else if let Remote(TooLarge) = view why {
+                return Error(Store(format.disk_fault(key, 0, Malformed)))
+            } else {
+                return Error(Store(take why))
+            }
+        },
+    }
+    if pair.epoch < 2 {
+        return Error(Store(Missing("removal pair")))
+    }
+    let receipt = transfer
+        .deploy_result(history.history_decode_retirement_receipt(
+        key,
+        raw,
+        s3.bucket_config(client),
+        tomb.authority_kind,
+        tomb.store,
+        pair.epoch,
     ))?
-    let (
-        take at,
-        take home,
-        _,
-    ) = read_retired_place_head(mut client, pair, receipt_digest, receipt_len, op_ms)?
-    transfer
-        .deploy_result(object_writer.pool_reach_history(
-        mut client,
-        at,
-        take home,
-        s3.deadline_after_ms(client, op_ms),
-    ))
+    if list.len(raw) != receipt_len || std.check.xxh3(raw, 0, list.len(raw)) != receipt_digest {
+        return Error(Store(Lost))
+    }
+    let history.DecodedRetirementReceipt(
+        captured: history.HistoryCapture(head, config: history.HistoryConfig(home: take home, ..)),
+        ..,
+    ) = take receipt
+    transfer.deploy_result(object_writer.pool_reach_history(mut client, head, take home, deadline))
 }
