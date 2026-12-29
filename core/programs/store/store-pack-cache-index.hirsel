@@ -22,6 +22,12 @@ pkg type PackCacheKey = (u64, u64, u64, u64)
 
 // The index's S3-FIFO policy holds each tile's width, and its mark is the
 // tile's slot. `hashes` holds each held slot's descriptor xxh3.
+// Orders the descriptors a pack cache writes: the newer of two that name one
+// tile wins. An empty slot has 0.
+type SlotGeneration: plain + ordered + send {
+    n: u64
+}
+
 pkg type PackCacheIndex: send {
     cache: ObjectsCache,
     lock: HostFile,
@@ -31,10 +37,14 @@ pkg type PackCacheIndex: send {
     policy: S3Fifo[PackCacheKey],
     hashes: List[u64],
     free: List[u64],
-    generation: u64,
+    generation: SlotGeneration,
     first_write: u64,
     scratch: Bytes,
     head: Bytes
+}
+
+fn next_slot_generation(generation: SlotGeneration) -> SlotGeneration {
+    SlotGeneration(n: int.saturating_add(generation.n, 1))
 }
 
 // The slots `capacity_bytes` funds.
@@ -158,31 +168,33 @@ fn pack_cache_load(
         }
     }
     let mut hashes: List[u64] = list.new()
-    let mut gens: List[u64] = list.new()
+    let mut gens: List[SlotGeneration] = list.new()
     let mut free: List[u64] = list.new()
     types.capacity(list.try_reserve(mut hashes, slots))?
     types.capacity(list.try_reserve(mut gens, slots))?
     types.capacity(list.try_reserve(mut free, slots))?
     list.fill(mut hashes, slots, 0u64)
-    list.fill(mut gens, slots, 0u64)
+    list.fill(mut gens, slots, SlotGeneration(n: 0))
     let mut policy: S3Fifo[
         PackCacheKey,
     ] = s3fifo_new(slots * TIERED_GET_MIN / 10, slots, (slots + 2) / 3)
-    let mut newest = 0u64
+    let mut newest = SlotGeneration(n: 0)
     let complete = list.len(table) == table_bytes
     for slot in 0 .. slots {
         let at = slot * PACK_CACHE_DESCRIPTOR
-        let generation: u64 = if complete {
-            list.word_le(table, at + 40)
-        } else {
-            0u64
-        }
+        let generation = SlotGeneration(
+            n: if complete {
+                list.word_le(table, at + 40)
+            } else {
+                0
+            },
+        )
         let width: u32 = if complete {
             list.word_le(table, at + 28)
         } else {
             0u32
         }
-        if generation == 0 || width == 0 || int.widen(width) > TIERED_GET_MIN {
+        if generation.n == 0 || width == 0 || int.widen(width) > TIERED_GET_MIN {
             list.push(mut free, slot)
             continue
         }
@@ -225,7 +237,7 @@ fn pack_cache_load(
         policy: take policy,
         hashes: take hashes,
         free: take free,
-        generation: int.saturating_add(newest, 1),
+        generation: next_slot_generation(newest),
         first_write,
         scratch: take scratch,
         head: take head,
@@ -519,8 +531,8 @@ fn pack_cache_describe(
 ) -> bool waits {
     pack_cache_head(mut index.head, key, width)
     list.put_word_le(mut index.head, hash)
-    list.put_word_le(mut index.head, index.generation)
-    index.generation = int.saturating_add(index.generation, 1)
+    list.put_word_le(mut index.head, index.generation.n)
+    index.generation = next_slot_generation(index.generation)
     if prof.enabled() {
         prof.mark(
             types.PROF_STAGE_IO,
