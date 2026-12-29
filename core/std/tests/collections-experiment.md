@@ -87,7 +87,7 @@ and the three selected law modules therefore called the edited functions
 in a source module against the kit's matching libraries. All 12 laws
 executed. This checks the bodies separately from integration into the kit.
 
-On bazelbox-03 with `HIRSEL_NO_RESIDENT=1`, the counter prefix was
+On an x86-64 P-core runner with `HIRSEL_NO_RESIDENT=1`, the counter prefix was
 
     setarch -R taskset -c "$(head -1 /sys/devices/cpu_core/cpus)" taskset -c 10 perf stat --no-big-num -x ';' -e instructions:u
 

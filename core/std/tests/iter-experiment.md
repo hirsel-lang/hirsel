@@ -15,7 +15,7 @@ handwritten loop and the reference peers on the measured consumer shapes.
 
 ## Reproduction
 
-The run used bazelbox-05, the shared self-host kit at revision
+The run used an x86-64 P-core runner, the shared compiler kit at revision
 6ceb70bdeb91ae8cd796d9d9a77a6328f0fe34a1, and P-core affinity from
 /sys/devices/cpu_core/cpus. Every counter run used
 

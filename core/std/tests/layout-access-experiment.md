@@ -64,7 +64,7 @@ command to one P-core with `taskset -c`. Every `cpu_atom` event must
 read `<not counted>`. Shared-machine scheduling affects wall times and
 cache counts. These pairs do not establish small differences in speed.
 
-### Final comparison on bazelbox-05
+### Final comparison on primary P-core runner
 
 B contains the source changes in `b6af886797a`. All 96 runs used logical
 CPU 5 on an i9-13900. Each run recorded all four P-core counters for the
@@ -137,9 +137,9 @@ ordered-index executables differed by 103 ms in mean wall time.
 | join-index | BTreeMap | 1075.49 | 1480.96 | 3250.92 | 59938029 | 18547432 |
 | join-index | C | 1071.28 | 1499.79 | 3430.35 | 64214636 | 26890134 |
 
-### Initial comparison on bazelbox-03
+### Initial comparison on secondary P-core runner
 
-On bazelbox-03 the dense and gaps rows used P-core 10 after separating
+On the secondary x86-64 runner the dense and gaps rows used P-core 10 after separating
 the gap helper. The other cases used P-core 8. The first pairs for the
 other modules preceded that change and the removal of the experimental
 OMap lookup. The focused routines measured by those pairs stayed the same.
@@ -218,7 +218,7 @@ table matched its SHA-256.
   `plain`. This is a question for the generic checker. The experiment
   established no missing popcount or trailing-zero instruction.
 
-### Rejected variants on bazelbox-03
+### Rejected variants on secondary P-core runner
 
 These trials used the same A, variant, A, variant order followed by two
 runs per peer. The five-probe search saved about 3% of instructions, but

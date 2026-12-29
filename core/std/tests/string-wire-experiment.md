@@ -57,7 +57,7 @@ during timing.
 
 ## Paired release checks
 
-The comparison used x86-64-v3 on bazelbox-03 CPU 8. Each pair alternated
+The comparison used x86-64-v3 on an isolated P-core (CPU 8). Each pair alternated
 A then B six times. The numbers are medians per operation. Wall time is
 `perf stat` duration including process startup divided by repetitions.
 Instructions and cycles count user mode. All 180 samples had 100% P-core
@@ -83,7 +83,7 @@ opt-level 3 and g++ at -O3, both targeting x86-64-v3.
 
 An earlier implementation shared a scoped range callback between indexed
 and visiting splits. It raised indexed work from 3,572 to 3,633 instructions
-per row in a separate four-pair run on bazelbox-04 CPU 10. Wall time varied
+per row in a separate four-pair run on another P-core runner (CPU 10). Wall time varied
 with contention there. The indexed implementation stays unchanged. Borrowed
 frames still trail both peers, and C++ search wins on this needle. The
 search already passes byte views to `list.find_bytes`. These results do
