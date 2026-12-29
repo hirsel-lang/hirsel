@@ -6,36 +6,46 @@ const PICK_BOX: String = "pick-box"
 // Below the working directory that the profile gives.
 const PICK_BOX_SCRIPT: String = "tools/pick-box"
 
-const WINDOW_POLL_NS: u64 = 10000000000u64
-
-// The next row takes the box this soon after the last one, before the pool gives it other work.
-const HANDOVER_POLL_NS: u64 = 500000000u64
-
-// How long a row waits for the rows of this sweep that are timed before it.
-const WINDOW_WAIT_NS: u64 = 3600000000000u64
-
-// How long a held box may take to end the work already on it. The row is then timed as the box is,
-// and its receipt says what the other programs used.
-const DRAIN_NS: u64 = 600000000000u64
-
-// The same for a box that `pick-box` would not hold, where new work keeps coming.
-const OPEN_BOX_NS: u64 = 120000000000u64
-
-// A row with a longer limit is not run on a box that stays busy: it would end at the limit, with the
-// lane held until then.
-const BUSY_BOX_LIMIT_S: u64 = 600
-
-const DRAINING_EXIT: u8 = 11
-
-// The CPU that all programs use over two seconds, in thousandths of one CPU. The one-minute load
-// would still show the row that was timed before.
-const BOX_BUSY: String =
-    #|t() { awk -v hz="$(getconf CLK_TCK)" '$1 == "cpu" { print ($2 + $3 + $4 + $7 + $8 + $9) * 1000 / hz }' /proc/stat; }
-    #|a=$(t); sleep 2; b=$(t)
-    #|echo "$a $b" | awk '{ printf "%.0f\n", ($2 - $1) / 2 }'
-
 fn window_owner(j: MineJob) -> String {
     "\(mine.fanout.MINER)\(j.scratch)"
+}
+
+fn window_env(env: RuntimeEnv, j: MineJob) -> RuntimeEnv {
+    let mut scoped_env = clone(env)
+    if j.timing_box {
+        scoped_env.window = Some((clone(j.box), window_owner(j)))
+    }
+    take scoped_env
+}
+
+// A draining reservation is not permission to time. Never renew a lease in a retry loop.
+fn open_window(env: RuntimeEnv, j: MineJob) -> Result[(), String] waits {
+    check_open(env, j.box)?
+    if j.timing_box {
+        if list.len(reserved_now(env)?) >= 2 {
+            return Error("the pool already has two reservations")
+        }
+        let minutes = (j.budget.limit_s + 119) / 60
+        if minutes > 30 {
+            return Error("timing budget exceeds 30 minute reservation limit")
+        }
+        let args: List[String] = [PICK_BOX_SCRIPT, "--drain-reserve", clone(j.box), "\(minutes)", window_owner(j)]
+        let ran = spawn_bounded(env, PICK_BOX, args, "", 60, 65536) ?=> |e| fail_text(e)
+        let Exited(0) = ran.termination else {
+            return Error("pick-box refused or is still draining \(j.box)")
+        }
+        if holder_of(env, j.box)? != Some(window_owner(j)) {
+            return Error("lost timing reservation on \(j.box)")
+        }
+    }
+    let raw = on_box(window_env(env, j), j.box, INSTANT_LOAD_PROBE, 10) ?=> |e| fail_text(e)
+    let Some((load, _)) = parse_load(raw) else {
+        return Error("no load reading for \(j.box)")
+    }
+    if load > MAX_OTHERS_MILLI {
+        return Error("busy before timing on \(j.box): \(load) milli-CPUs")
+    }
+    Ok(())
 }
 
 fn holder_of(env: RuntimeEnv, box: String) -> Result[Option[String], String] waits {
@@ -47,73 +57,6 @@ fn holder_of(env: RuntimeEnv, box: String) -> Result[Option[String], String] wai
         }
     }
     Ok(None)
-}
-
-fn box_is_quiet(env: RuntimeEnv, box: String) -> bool waits {
-    let Ok(text) = on_box(env, box, BOX_BUSY, 15) else {
-        return false
-    }
-    match int.parse_uint(string.trim(text), 10) {
-        Ok(used) => used <= MAX_OTHERS_MILLI,
-        Error(_) => false,
-    }
-}
-
-/// Keeps new work off a timing box for one row, and waits for the work already there. A box that
-/// cannot be held is timed as it is, after a short wait.
-fn open_window(env: RuntimeEnv, j: MineJob) -> Result[(), String] waits {
-    if !j.timing_box {
-        return Ok(())
-    }
-    let owner = window_owner(j)
-    let minutes = order.min(j.budget.limit_s / 60 + 1, 30)
-    let args: List[
-        String,
-    ] = [PICK_BOX_SCRIPT, "--drain-reserve", clone(j.box), "\(minutes)", clone(owner)]
-    let began = core.host.mono_ns(env.c)
-    let mut ours_since: Option[u64] = None
-    loop {
-        let now = core.host.mono_ns(env.c)
-        if let Some(holder) = holder_of(env, j.box)? {
-            if holder != owner {
-                let (limit, pause) = if string.starts_with(holder, mine.fanout.MINER) {
-                    (WINDOW_WAIT_NS, HANDOVER_POLL_NS)
-                } else {
-                    (QUIET_WAIT_NS, WINDOW_POLL_NS)
-                }
-                if now >= began + limit {
-                    return Error("no timing window: the box belongs to \(holder)")
-                }
-                ours_since = None
-                std.clock.sleep_ns(env.c, pause)
-                continue
-            }
-        }
-        let since = option.unwrap_or(ours_since, now)
-        ours_since = Some(since)
-        let ran = spawn_bounded(env, PICK_BOX, args, "", 60, 65536) ?=> |e| fail_text(e)
-        let wait = match ran.termination {
-            Exited(0) => DRAIN_NS,
-            Exited(code) if code == DRAINING_EXIT => DRAIN_NS,
-            Exited(_) | Signalled(..) => {
-                // Another row may have taken the box since the look above.
-                if option.is_some(holder_of(env, j.box)?) {
-                    continue
-                }
-                OPEN_BOX_NS
-            },
-        }
-        if box_is_quiet(env, j.box) {
-            return Ok(())
-        }
-        if now >= since + wait {
-            if wait == OPEN_BOX_NS && j.budget.limit_s > BUSY_BOX_LIMIT_S {
-                return Error("no timing window: the box could not be held and stayed busy")
-            }
-            return Ok(())
-        }
-        std.clock.sleep_ns(env.c, WINDOW_POLL_NS)
-    }
 }
 
 /// `pick-box --release` drops the box's entry whoever wrote it, so only a window still held is.
@@ -129,12 +72,6 @@ fn close_window(env: RuntimeEnv, j: MineJob) waits {
         )
     }
 }
-
-// How long a sweep waits for a timing box that others hold. A row that got none is timed on another
-// box, and again in a later sweep.
-const QUIET_WAIT_NS: u64 = 1200000000000u64
-
-const QUIET_POLL_NS: u64 = 20000000000u64
 
 /// The reserved boxes worth a wait: timing boxes, and those that were reserved since before the
 /// sweep, which may be ones.

@@ -1,0 +1,626 @@
+// The CLI owns transports and receipt codecs. The miner owns cohort selection, the LPT
+// schedule, dispatch constraints and the single directory exchange.
+type Publication {
+    stage: String,
+    out: String,
+    expected: List[String],
+    snapshot: mine.shard.Snapshot,
+}
+
+type ProbeRequest: send {
+    box: String,
+    inputs: List[String],
+    kit: String,
+    base: String,
+}
+
+fn probe_host(take env: RuntimeEnv, take req: ProbeRequest) -> Result[Machine, Fail] waits {
+    cabinet(env, req.box, req.inputs, req.kit, req.base)
+}
+
+type Upload: send {
+    box: String,
+    archive: String,
+    payload: String,
+    kit: String,
+    revision: String,
+}
+
+fn upload(take env: RuntimeEnv, take u: Upload) -> Result[(), String] waits {
+    let path = data_path(env.data, u.archive) ?=> |e| fail_text(e)
+    let mut body = std.file.open(env.data, path, Read) ?=> |e| host.durable.io_text(e)
+    let (
+        stage,
+        _,
+        _,
+    ) = portable_scripts(
+        portable_path_prefix(), "$HOME/.cache/hirsel-scratch/\(u.payload)",
+        kit_word(remote_home_path(u.kit)),
+        "stage",
+        RowBudget(limit_s: 600, lock_wait_s: 0),
+    )
+    let cmd = "expected=\(kit_word(u.revision))\n\(stage)"
+    check_open(env, u.box)?
+    let reply = transport.stream(
+        env.e,
+        env.c,
+        portable_spec(u.box, cmd, PORTABLE_OUTPUT_MAX),
+        mut body,
+        PORTABLE_OUTPUT_MAX,
+        core.host.mono_ns(env.c) + 660000000000u64,
+    )?
+    let Exited(0) = reply.termination else {
+        return Error(portable_failure_summary(string.lossy_utf8(reply.stdout)))
+    }
+    Ok(())
+}
+
+fn prior_shards(d: Dir) -> List[mine.shard.Row] waits {
+    let raw = read_optional_file(d, "shards.json", 16777216)
+    let parsed: Option[mine.shard.Snapshot] = result.ok(model.measurement.decode(raw))
+    if let Some(s) = parsed {
+        if s.schema == "hirsel.perf.shards/1" {
+            return clone(s.rows)
+        }
+    }
+    []
+}
+
+fn sweep(
+    env: RuntimeEnv,
+    planned: mine.driver.MineSweepPlan,
+    path: String,
+    live: Option[Dir],
+    compare: bool,
+    plan_only: bool,
+    force: bool,
+) -> Result[Report, Fail] waits {
+    let began = core.host.mono_ns(env.c)
+    let mut wanted: List[String] = []
+    for w in planned.selected_workloads {
+        for need in workload_inputs(w, compare) {
+            if !list.contains(wanted, need) {
+                list.push(mut wanted, clone(need))
+            }
+        }
+    }
+    let hosts = view planned.fanout.available_hosts
+    let answers = mine.shard.run_hosts(
+        hosts,
+        scoped fn(take box: String) -> Task[Result[Machine, Fail]] waits {
+            let req = ProbeRequest(
+                box: take box,
+                inputs: clone(wanted),
+                kit: clone(planned.fanout.kit_path),
+                base: clone(planned.fanout.base_kit),
+            )
+            task.spawn(env.tasks, bytes 33554432, clone(env), take req, probe_host)
+        },
+    )
+    let mut machines: Map[String, Machine] = map.new()
+    let mut probes: List[mine.shard.Probe] = []
+    let mut info = ""
+    for i in 0u64 .. list.len(hosts) {
+        let box = view hosts[i]
+        match answers[i] {
+            Ok(m) => {
+                let idle = m.load <= MAX_OTHERS_MILLI
+                string.push(
+                    mut info, "\(box) \(m.cpu.model) \(m.cpu.signature) \(m.cpu.governor) \(m.cpu.line_bytes)B · \(m.load) milli-CPUs\n",
+                )
+                list.push(
+                    mut probes,
+                    mine.shard.Probe(host: clone(box), cpu: clone(m.cpu), idle: idle),
+                )
+                map.put(mut machines, clone(box), clone(m))
+            },
+            Error(e) => string.push(mut info, "\(box) excluded: \(fail_text(e))\n"),
+        }
+    }
+    let reserved = reserved_now(env) ?=> |why| Unavailable(clone(why))
+    let cohort = mine.shard.select_cohort(probes, reserved) ?=> |why| Unavailable("\(info)\(why)")
+    let out = data_path(env.data, path)?
+    let history = match std.dir.narrow(env.data, out) {
+        Ok(d) => prior_shards(d),
+        Error(_) => [],
+    }
+    let plan = mine.driver.shard_plan(planned, cohort, history) ?=> |why| Invalid(clone(why))
+    string.push(
+        mut info, "P-core shards \(join_mine(cohort.hosts, ", ")) · kit \(cohort.cpu.kit)\n",
+    )
+    if plan_only {
+        string.push(mut info, mine.driver.render_sweep_plan(plan))
+        return Ok(said(info))
+    }
+    if out == "" || out == "." || string.ends_with(out, "/") {
+        return Error(Invalid("mine --out must name a snapshot directory"))
+    }
+    if let Some((parent, _)) = string.rsplit_once(out, "/") {
+        let _ = subdir(env.data, string.from(parent))?
+    }
+    let stage = "\(out).staging.\(began)"
+    std.dir.create_dir(env.data, stage) ?=> |_| Unavailable("cannot create \(stage)")
+    let payload = "mine-shard-\(began)"
+    let result = stage_sweep(
+        env,
+        plan,
+        cohort,
+        machines,
+        path,
+        out,
+        stage,
+        live,
+        compare,
+        force,
+        history,
+        began,
+        payload,
+    )
+    // On success the stage now names the old snapshot. On failure it is only our partial copy.
+    let _ = core.host.remove_tree(env.data, stage)
+    for box in cohort.hosts {
+        clear_remote(env, box, payload)
+    }
+    let mut report = result?
+    string.push(mut report.text, info)
+    Ok(take report)
+}
+
+fn stage_sweep(
+    env: RuntimeEnv,
+    plan: mine.driver.MineSweepPlan,
+    cohort: mine.shard.Cohort,
+    machines: Map[String, Machine],
+    path: String,
+    out: String,
+    stage: String,
+    live: Option[Dir],
+    compare: bool,
+    force: bool,
+    history: List[mine.shard.Row],
+    began: u64,
+    payload: String,
+) -> Result[Report, Fail] waits {
+    let d = std.dir.narrow(env.data, stage) ?=> |_| Unavailable("cannot open \(stage)")
+    mine.shard.seed(env.data, out, d) ?=> |why| Unavailable(clone(why))
+    let staged = "\(data_root(path))\(stage)"
+    let kept = kept_inputs(env, staged)?
+    let mut expected: List[String] = []
+    let mut portable: List[mine.manifest.Workload] = []
+    for w in plan.selected_workloads {
+        list.push(mut expected, clone(w.id))
+        if portable_workload(w) {
+            list.push(mut portable, clone(w))
+        }
+    }
+    let mut ready: List[String] = []
+    let mut digests: Map[String, (String, String)] = map.new()
+    let mut issues: List[String] = []
+    let mut unstaged = "no matching workload in this kit"
+    clear_archives(env, staged)?
+    let mut starts: Map[String, u64] = map.new()
+    let mut ends: Map[String, u64] = map.new()
+    if !list.is_empty(portable) {
+        match portable_archive(env, staged, cohort.cpu.kit, portable) {
+            Error(e) => {
+                unstaged = fail_text(e)
+            },
+            Ok(archive) => {
+                digests = clone(archive.digests)
+                if let Some(why) = archive.unstaged {
+                    unstaged = clone(why)
+                }
+                let at = core.host.mono_ns(env.c)
+                let results = mine.shard.run_hosts(
+                    cohort.hosts,
+                    scoped fn(take box: String) -> Task[Result[(), String]] waits {
+                        let m = option.unwrap(map.get(machines, box))
+                        let u = Upload(
+                            box: take box,
+                            archive: clone(archive.archive),
+                            payload: clone(payload),
+                            kit: clone(m.kit),
+                            revision: clone(m.kit_sha),
+                        )
+                        task.spawn(env.tasks, bytes 67108864, clone(env), take u, upload)
+                    },
+                )
+                for i in 0u64 .. list.len(results) {
+                    let box = view cohort.hosts[i]
+                    map.put(mut starts, clone(box), at)
+                    map.put(mut ends, clone(box), core.host.mono_ns(env.c))
+                    match results[i] {
+                        Ok(()) => list.push(mut ready, clone(box)),
+                        Error(why) => list.push(mut issues, "\(box) staging failed: \(why)"),
+                    }
+                }
+            },
+        }
+    }
+    let mut rows: List[MineReceipt] = []
+    let mut evidence: List[mine.shard.Row] = []
+    let mut waiting: List[mine.shard.Pending] = []
+    let mut keys: Map[String, Option[SweepInputs]] = map.new()
+    let mut reused = 0u64
+    for a in plan.fanout.assignments {
+        let w = work_case(plan, a.workload_id)?
+        let mut eligible: List[String] = []
+        let mut boxes: List[OpenBox] = []
+        for box in cohort.hosts {
+            let m = option.unwrap(map.get(machines, box))
+            if has_tools(m.inputs, w) && (!portable_workload(w) || list.contains(ready, box)) {
+                list.push(mut eligible, clone(box))
+            }
+            list.push(
+                mut boxes,
+                OpenBox(
+                    name: clone(box),
+                    inputs: clone(m.inputs),
+                    taken: 0,
+                    load: m.load,
+                    cpus: list.len(m.topo.cores),
+                ),
+            )
+        }
+        let mut why = ""
+        let key = if portable_workload(w) {
+            let k = portable_key([clone(cohort.cpu.kit)], digests, w.id)
+            if option.is_none(k) {
+                why = clone(unstaged)
+            }
+            k
+        } else {
+            let name = kept_name(w, compare)
+            let have = option.is_some(kept_stamp(kept, name))
+            match place(w, compare, a.host, boxes, have) {
+                Holder(
+                    holder,
+                ) => if let Error(
+                    e,
+                ) = keep_inputs(env, holder, workload_inputs(w, compare), kept, name) {
+                    why = "cannot stage inputs: \(e)"
+                },
+                Staged(_) => (),
+                Nowhere => {
+                    why = "no input holder or kept copy"
+                },
+            }
+            classic_inputs(
+                w,
+                compare,
+                option.unwrap(map.get(machines, a.host)),
+                kept_stamp(kept, name),
+            )
+        }
+        if why == "" {
+            if let Some(old) = reuse(d, w.id, key, env.now, force) {
+                if let Some(meta) = cached_shard(old, history, cohort, a.host) {
+                    list.push(mut evidence, take meta)
+                    list.push(mut rows, clone(old))
+                    reused += 1
+                    continue
+                }
+            }
+        }
+        if why == "" && list.is_empty(eligible) {
+            why = "no compatible prepared host: \(join_mine(issues, ", "))"
+        }
+        if why != "" {
+            unknown_row(d, mut rows, mut evidence, a, why, env.now)?
+            continue
+        }
+        map.put(mut keys, clone(w.id), take key)
+        list.push(
+            mut waiting,
+            mine.shard.Pending(job: clone(a), eligible: take eligible, attempted: []),
+        )
+    }
+    run_rows(
+        env,
+        plan,
+        cohort,
+        machines,
+        keys,
+        staged,
+        payload,
+        d,
+        compare,
+        take waiting,
+        mut rows,
+        mut evidence,
+        mut starts,
+        mut ends,
+    )?
+    let mut spans: List[mine.shard.Span] = []
+    for box in cohort.hosts {
+        let wall = std.map.get_or(ends, box, began) - std.map.get_or(starts, box, began)
+        list.push(mut spans, mine.shard.Span(host: clone(box), wall_ns: wall))
+    }
+    let merged = merge_prior_unrun_rows(d, rows)
+    let probes = run_compile_probes(env, staged, d, plan.fanout.kit_path, cohort.hosts, machines)
+    let mca = run_mine_mca_stage(env, d, plan.fanout.kit_path)
+    let snapshot = mine.shard.Snapshot(
+        schema: "hirsel.perf.shards/1",
+        cohort: clone(cohort),
+        total_wall_ns: core.host.mono_ns(env.c) - began,
+        shards: take spans,
+        rows: take evidence,
+    )
+    mine.shard.validate(expected, snapshot) ?=> |why| Unavailable(clone(why))
+    verify_disk(d, snapshot)?
+    put(d, "shards.json", model.measurement.json(snapshot))?
+    let publication = Publication(
+        stage: clone(stage),
+        out: clone(out),
+        expected: take expected,
+        snapshot: take snapshot,
+    )
+    let mut report = publish_mine(env, path, d, live, merged, Some(take publication))?
+    string.push(
+        mut report.text, "\(mca)\nReused \(reused) of \(list.len(rows)) workload receipts.\n",
+    )
+    for issue in issues {
+        string.push(mut report.text, "\(issue)\n")
+    }
+    for issue in probes {
+        string.push(mut report.text, "\(issue)\n")
+    }
+    Ok(take report)
+}
+
+fn cached_shard(
+    row: MineReceipt,
+    prior: List[mine.shard.Row],
+    cohort: mine.shard.Cohort,
+    assigned: String,
+) -> Option[mine.shard.Row] {
+    if worth_a_quiet_run(row) || !list.contains(cohort.hosts, row.host) {
+        return None
+    }
+    for r in prior {
+        if r.id == row.id
+            && r.host == row.host
+            && r.cpu == Some(clone(cohort.cpu))
+            && r.status != "Unknown"
+            && r.wall_ns > 0
+            && r.pinned != "" {
+            let mut cached = clone(r)
+            cached.assigned = clone(assigned)
+            cached.status = "Cached"
+            return Some(take cached)
+        }
+    }
+    None
+}
+
+fn verify_disk(d: Dir, snapshot: mine.shard.Snapshot) -> Result[(), Fail] waits {
+    for meta in snapshot.rows {
+        let raw = need_text(d, "\(meta.id).json", 67108864)?
+        let row: MineReceipt = model.measurement.decode(raw)
+            ?=> |_| Producer("invalid shard receipt \(meta.id)")
+        if row.id != meta.id {
+            return Error(Producer("wrong workload in \(meta.id).json"))
+        }
+        // The guard retains last-good evidence in this file after a failed attempt.
+        // Never attach that evidence to the failed attempt or its CPU.
+        if meta.status == "Unknown" {
+            continue
+        }
+        if !row_is_healthy(row) || row.host != meta.host {
+            return Error(Producer("wrong host or unverified receipt for \(meta.id)"))
+        }
+        if let Some(c) = row.candidate {
+            if c.workload_id != meta.id
+                || c.kit_sha != snapshot.cohort.cpu.kit
+                || c.cpu_model != snapshot.cohort.cpu.model
+                || !list.contains(split_mine(meta.pinned, ","), "\(c.pinned_core)") {
+                return Error(Producer(
+                    "CPU, kit or workload changed on \(meta.host) for \(meta.id)",
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
+fn record_row(
+    d: Dir,
+    mut rows: List[MineReceipt],
+    mut evidence: List[mine.shard.Row],
+    take row: MineReceipt,
+    assignment: mine.fanout.HostAssignment,
+    cpu: Option[mine.shard.Fingerprint],
+    pin: String,
+    elapsed: u64,
+) -> Result[(), Fail] waits {
+    let measured = row_is_healthy(row)
+    let detail = if measured {
+        ""
+    } else {
+        "\(row.status) \(join_mine(row.diagnostics, ", "))"
+    }
+    list.push(
+        mut evidence,
+        mine.shard.Row(
+            id: clone(row.id),
+            assigned: clone(assignment.host),
+            host: clone(row.host),
+            cpu: if measured {
+                clone(cpu)
+            } else {
+                None
+            },
+            pinned: if measured {
+                clone(pin)
+            } else {
+                ""
+            },
+            wall_ns: elapsed,
+            status: if measured {
+                "Measured"
+            } else {
+                "Unknown"
+            },
+            detail: take detail,
+        ),
+    )
+    save_row_guarded(d, mut rows, take row)
+}
+
+fn unknown_row(
+    d: Dir,
+    mut rows: List[MineReceipt],
+    mut evidence: List[mine.shard.Row],
+    a: mine.fanout.HostAssignment,
+    why: String,
+    now: u64,
+) -> Result[(), Fail] waits {
+    let mut row = empty_receipt(a.workload_id, "", now)
+    list.push(mut row.diagnostics, "Unknown: \(why)")
+    record_row(d, mut rows, mut evidence, take row, a, None, "", 0)
+}
+
+fn pins(m: Machine, cpu: u64, whole: bool) -> String {
+    if !whole {
+        return "\(cpu)"
+    }
+    let mut cpus: List[String] = []
+    for c in m.topo.pcore_cpus {
+        list.push(mut cpus, "\(c)")
+    }
+    join_mine(cpus, ",")
+}
+
+fn run_rows(
+    env: RuntimeEnv,
+    plan: mine.driver.MineSweepPlan,
+    cohort: mine.shard.Cohort,
+    machines: Map[String, Machine],
+    keys: Map[String, Option[SweepInputs]],
+    path: String,
+    payload: String,
+    d: Dir,
+    compare: bool,
+    take jobs: List[mine.shard.Pending],
+    mut rows: List[MineReceipt],
+    mut evidence: List[mine.shard.Row],
+    mut starts: Map[String, u64],
+    mut ends: Map[String, u64],
+) -> Result[(), Fail] waits {
+    let mut waiting = take jobs
+    let mut running: List[mine.fanout.HostAssignment] = []
+    let mut attempts: Map[String, mine.shard.Pending] = map.new()
+    let mut began: Map[String, u64] = map.new()
+    let mut pending: TaskSet[
+        RemoteRun,
+    ] = task.set(list.len(cohort.hosts)) ?=> |_| Unavailable("cannot schedule mining shards")
+    while !list.is_empty(waiting) || !list.is_empty(running) {
+        let reserved = reserved_now(env) ?=> |why| Unavailable(clone(why))
+        while let Some((index, box)) = mine.shard.dispatch(waiting, running, reserved) {
+            let mut next = list.remove(mut waiting, index)
+            list.push(mut next.attempted, clone(box))
+            let w = work_case(plan, next.job.workload_id)?
+            let m = option.unwrap(map.get(machines, box))
+            let chosen = mine.pcore.idle_core(m.topo, m.busy) ?=> |why| Unavailable(clone(why))
+            let budget = row_budget(w, plan.selected_workloads)
+            let now = core.host.mono_ns(env.c)
+            let mut available: List[String] = []
+            for name in cohort.hosts {
+                if !list.contains(reserved, name) {
+                    list.push(mut available, clone(name))
+                }
+            }
+            let peer = if w.id == "fleet-deploy-full" {
+                mine.driver.companion(box, available)
+            } else {
+                ""
+            }
+            let j = MineJob(
+                box: clone(box),
+                builder: clone(box),
+                id: clone(w.id),
+                cpu: chosen.cpu_id,
+                cpu_model: clone(m.model),
+                load: m.load,
+                hybrid: m.topo.kind == mine.pcore.HybridIntel,
+                scratch: "mine-\(now)-\(w.id)",
+                kit: clone(m.kit),
+                base: clone(m.base),
+                timing_box: w.needs_idle_box,
+                pin: pins(m, chosen.cpu_id, w.needs_idle_box || model.places.product(w.family)),
+                kept: kept_name(w, compare),
+                compare: compare,
+                budget: budget,
+                deadline: now + portable_reply_s(budget) * 1000000000u64,
+                key: clone(option.unwrap(map.get(keys, w.id))),
+                rounds: MIN_INTERLEAVED_ROUNDS,
+                mirror: w.cross_isa_mirror,
+                portable: portable_workload(w),
+                portable_archive: clone(payload),
+                fleet_peer: take peer,
+                out: clone(path),
+            )
+            if !map.contains(starts, box) {
+                map.put(mut starts, clone(box), now)
+            }
+            map.put(mut began, clone(w.id), now)
+            let mut active = clone(next.job)
+            active.host = clone(box)
+            list.push(mut running, take active)
+            map.put(mut attempts, clone(w.id), take next)
+            let _ = task.add(
+                mut pending,
+                task.spawn(env.tasks, bytes 134217728, clone(env), take j, remote_run),
+            )
+        }
+        if list.is_empty(running) {
+            for missed in waiting {
+                unknown_row(
+                    d,
+                    mut rows,
+                    mut evidence,
+                    missed.job,
+                    "no unreserved shard or exclusive slot available",
+                    env.now,
+                )?
+            }
+            break
+        }
+        match task.next(mut pending, Never) {
+            Done(_, Ok(take run)) => {
+                let j = view run.job
+                let retry = option.unwrap(map.remove(mut attempts, j.id))
+                for i in 0u64 .. list.len(running) {
+                    if running[i].workload_id == j.id {
+                        let _ = list.remove(mut running, i)
+                        break
+                    }
+                }
+                let done = core.host.mono_ns(env.c)
+                map.put(mut ends, clone(j.box), done)
+                if run.elsewhere && list.len(retry.attempted) < list.len(retry.eligible) {
+                    clear_remote(env, j.box, j.scratch)
+                    list.push(mut waiting, clone(retry))
+                    continue
+                }
+                let row = finish_mine(env, d, run, work_case(plan, j.id)?)
+                let wall = done - std.map.get_or(began, j.id, done)
+                record_row(
+                    d,
+                    mut rows,
+                    mut evidence,
+                    take row,
+                    retry.job,
+                    Some(clone(cohort.cpu)),
+                    j.pin,
+                    wall,
+                )?
+            },
+            Done(_, Error(Failed(causes))) => return Error(Producer(std.task.causes_text(causes))),
+            Done(_, Error(Cancelled(..)))
+                | Empty
+                | TimedOut => return Error(Producer("lost mining shard")),
+        }
+    }
+    Ok(())
+}

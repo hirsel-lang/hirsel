@@ -1,0 +1,139 @@
+fn intel() -> shard.Fingerprint {
+    shard.Fingerprint(
+        model: "i9-13900",
+        signature: "GenuineIntel:6:183:1",
+        kind: pcore.HybridIntel,
+        governor: "powersave",
+        line_bytes: 64,
+        kit: "kit",
+        base: "kit",
+    )
+}
+
+fn machine(name: String, cpu: shard.Fingerprint) -> shard.Probe {
+    shard.Probe(host: clone(name), cpu: clone(cpu), idle: true)
+}
+
+@test
+fn largest_homogeneous_cohort_excludes_busy_and_reserved_hosts() -> Result[(), String] {
+    let mut amd = intel()
+    amd.signature = "AuthenticAMD:23:1:2"
+    let mut busy = machine("busy", intel())
+    busy.idle = false
+    let mut other = intel()
+    other.governor = "performance"
+    let mut line = intel()
+    line.line_bytes = 128
+    let probes: List[shard.Probe] = [
+        machine("02", amd),
+        machine("03", intel()),
+        machine("04", intel()),
+        machine("05", intel()),
+        busy,
+        machine("gov", other),
+        machine("line", line),
+    ]
+    assert(shard.select_cohort(probes, [])?.hosts == ["03", "04", "05"])
+    let held = fanout
+        .active_reserved_hosts(fanout.parse_reservations(
+        "03 100 expired\n05 110 hirsel-perf-mine:another draining\n02 110 other\n",
+        100,
+    ))
+    assert(shard.select_cohort(probes, held)?.hosts == ["03", "04"])
+    assert(shard.select_cohort(probes, ["02", "03", "04"])?.hosts == ["05"])
+    assert(result.is_err(shard.select_cohort(probes, ["02", "03", "04", "05", "gov", "line"])))
+    Ok(())
+}
+
+fn measured(id: String, seconds: u64) -> shard.Row {
+    shard.Row(
+        id: clone(id),
+        assigned: "a",
+        host: "a",
+        cpu: Some(intel()),
+        pinned: "2",
+        wall_ns: seconds * 1000000000,
+        status: "Measured",
+        detail: "",
+    )
+}
+
+@test
+fn previous_durations_drive_lpt_without_changing_budgets(root: Dir) -> Result[(), String] waits {
+    let mut req = driver.default_sweep_request("kit", "kit")
+    req.workloads = ["physics", "jpeg", "http"]
+    let initial = driver.mine(root, req, "", 100)?
+    let cohort = shard.Cohort(hosts: ["a", "b"], cpu: intel())
+    let plan = driver.shard_plan(
+        initial,
+        cohort,
+        [measured("physics", 4), measured("jpeg", 10), measured("http", 6)],
+    )?
+    assert(plan.fanout.estimated_wall_s == 10)
+    assert(plan.fanout.assignments[0].workload_id == "jpeg")
+    assert(plan.fanout.assignments[1].host == "b" && plan.fanout.assignments[2].host == "b")
+    assert(plan.selected_workloads == initial.selected_workloads)
+    let fallback = driver.shard_plan(initial, cohort, [])?
+    assert(fallback.fanout == driver.shard_plan(initial, cohort, [])?.fanout)
+    let mut p = shard.Pending(
+        job: clone(plan.fanout.assignments[0]),
+        eligible: ["a", "b"],
+        attempted: [],
+    )
+    assert(shard.dispatch([clone(p)], [], []) == Some((0u64, "a")))
+    p.attempted = ["a"]
+    assert(shard.dispatch([clone(p)], [], []) == Some((0u64, "b")))
+    assert(shard.dispatch([clone(p)], [], ["b"]) == None)
+    p.job.needs_idle_box = true
+    assert(shard.dispatch([clone(p)], [], ["c", "d"]) == None)
+    Ok(())
+}
+
+fn snapshot() -> shard.Snapshot {
+    shard.Snapshot(
+        schema: "hirsel.perf.shards/1",
+        cohort: shard.Cohort(hosts: ["a"], cpu: intel()),
+        shards: [shard.Span(host: "a", wall_ns: 2000000000)],
+        total_wall_ns: 3000000000,
+        rows: [measured("jpeg", 2)],
+    )
+}
+
+@test
+fn merge_validates_coverage_identity_and_unknowns() -> Result[(), String] {
+    let mut s = snapshot()
+    shard.validate(["jpeg"], s)?
+    assert(result.is_err(shard.validate(["jpeg", "http"], s)))
+    assert(result.is_err(shard.validate(["http"], s)))
+    list.push(mut s.rows, measured("jpeg", 2))
+    assert(result.is_err(shard.validate(["jpeg"], s)))
+    s = snapshot()
+    s.cohort.cpu.line_bytes = 128
+    assert(result.is_err(shard.validate(["jpeg"], s)))
+    s.rows[0].status = "Unknown"
+    s.rows[0].cpu = None
+    assert(result.is_err(shard.validate(["jpeg"], s)))
+    s.rows[0].detail = "worker disconnected"
+    shard.validate(["jpeg"], s)
+}
+
+@test
+fn atomic_merge_keeps_receipts(root: Dir) -> Result[(), String] waits {
+    let mut name = string.with_capacity(128)
+    let tmp = std.dir.create_temp(root, mut name) ?=> |_| "cannot open scratch"
+    let old = std.dir.create_dir_all(tmp, "mine/clang") ?=> |_| "cannot create snapshot"
+    std.file.write(old, "opt-record.json", string.as_bytes("retained"))
+        ?=> |_| "cannot write fixture"
+    let stage = std.dir.create_dir_all(tmp, "stage") ?=> |_| "cannot create stage"
+    shard.seed(tmp, "mine", stage)?
+    std.file.write(stage, "mca_gaps.md", string.as_bytes("new")) ?=> |_| "cannot write new data"
+    assert(result.is_err(shard.publish(tmp, "stage", "mine", ["jpeg", "http"], snapshot())))
+    assert(result.is_err(core.host.stat(tmp, "mine/mca_gaps.md")))
+    shard.publish(tmp, "stage", "mine", ["jpeg"], snapshot())?
+    let mut bytes_read: Bytes = []
+    std.file.read(tmp, mut bytes_read, "mine/clang/opt-record.json") ?=> |_| "lost receipt"
+    assert(string.lossy_utf8(bytes_read) == "retained")
+    assert(result.is_ok(core.host.stat(tmp, "mine/mca_gaps.md")))
+    core.host.remove_tree(root, name) ?=> |_| "cannot clean fixture"
+ Ok(())
+}

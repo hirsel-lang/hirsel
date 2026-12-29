@@ -1,0 +1,234 @@
+// A cohort shares the physical CPU class and both immutable kit revisions. Per-host cpusets
+// determine placement, not CPU identity (two equal machines may grant different P-core counts).
+pub type Fingerprint: codec + key + send {
+    model: String,
+    signature: String,
+    kind: pcore.CpuKind,
+    governor: String,
+    line_bytes: u64,
+    kit: String,
+    base: String,
+}
+
+pub type Probe {
+    host: String,
+    cpu: Fingerprint,
+    idle: bool,
+}
+
+pub type Cohort: codec + key {
+    hosts: List[String],
+    cpu: Fingerprint,
+}
+
+fn complete(cpu: Fingerprint) -> bool {
+    cpu.model != ""
+        && cpu.signature != ""
+        && cpu.governor != ""
+        && cpu.line_bytes > 0
+        && cpu.kit != ""
+        && cpu.base != ""
+}
+
+/// Keep input priority on ties, including when a single hybrid host and a generic host tie.
+pub fn select_cohort(probes: List[Probe], reserved: List[String]) -> Result[Cohort, String] {
+    let mut best: Option[Cohort] = None
+    let mut count = 0u64
+    for p in probes {
+        if !complete(p.cpu) {
+            continue
+        }
+        let mut hosts: List[String] = []
+        for other in probes {
+            if other.idle
+                && p.cpu == other.cpu
+                && !list.contains(reserved, other.host)
+                && !list.contains(hosts, other.host)
+                && list.len(hosts) < 3 {
+                list.push(mut hosts, clone(other.host))
+            }
+        }
+        if list.len(hosts) > count {
+            count = list.len(hosts)
+            best = Some(Cohort(hosts: take hosts, cpu: clone(p.cpu)))
+        }
+    }
+    let Some(c) = best else {
+        return Error("no idle, unreserved host with a complete P-core and kit probe")
+    }
+    Ok(clone(c))
+}
+
+pub type Row: codec + key {
+    id: String,
+    assigned: String,
+    host: String,
+    cpu: Option[Fingerprint],
+    pinned: String,
+    wall_ns: u64,
+    status: String,
+    detail: String,
+}
+
+pub type Span: codec + key {
+    host: String,
+    wall_ns: u64,
+}
+
+pub type Snapshot: codec + key {
+    schema: String,
+    cohort: Cohort,
+    total_wall_ns: u64,
+    shards: List[Span],
+    rows: List[Row],
+}
+
+/// Weight a private copy only. The manifest's budgets still govern actual row timeouts.
+pub fn plan(
+    req: fanout.FanoutRequest,
+    cohort: Cohort,
+    history: List[Row],
+) -> Result[fanout.FanoutPlan, String] {
+    let mut weighted = clone(req)
+    weighted.hosts_override = Some(clone(cohort.hosts))
+    for i in 0u64 .. list.len(weighted.workloads) {
+        for row in history {
+            if row.id == weighted.workloads[i].id && row.wall_ns > 0 && row.status != "Unknown" {
+                weighted.workloads[i].estimated_wall_s = 1 + (row.wall_ns - 1) / 1000000000
+                break
+            }
+        }
+    }
+    fanout.plan_fanout(weighted, "", 0)
+}
+
+/// One active row per host. A failed attempt can move only to a compatible survivor.
+/// Serialize requests for exclusive windows so this sweep cannot race itself for the last slot.
+pub type Pending {
+    job: fanout.HostAssignment,
+    eligible: List[String],
+    attempted: List[String],
+}
+
+pub fn dispatch(
+    waiting: List[Pending],
+    running: List[fanout.HostAssignment],
+    reserved: List[String],
+) -> Option[(u64, String)] {
+    let mut busy = clone(reserved)
+    let mut exclusive = false
+    for a in running {
+        list.push(mut busy, clone(a.host))
+        exclusive = exclusive || a.needs_idle_box
+        if a.workload_id == "fleet-deploy-full" {
+            return None
+        }
+    }
+    for i in 0u64 .. list.len(waiting) {
+        let row = view waiting[i]
+        if row.job.needs_idle_box && (exclusive || list.len(reserved) >= 2) {
+            continue
+        }
+        if row.job.workload_id == "fleet-deploy-full" && !list.is_empty(running) {
+            continue
+        }
+        let preferred = view row.job.host
+        if list.contains(row.eligible, preferred)
+            && !list.contains(row.attempted, preferred)
+            && !list.contains(reserved, preferred) {
+            if !list.contains(busy, preferred) {
+                return Some((i, clone(preferred)))
+            }
+            continue
+        }
+        for host in row.eligible {
+            if !list.contains(busy, host) && !list.contains(row.attempted, host) {
+                return Some((i, clone(host)))
+            }
+        }
+    }
+    None
+}
+
+pub fn validate(expected: List[String], snapshot: Snapshot) -> Result[(), String] {
+    let c = view snapshot.cohort
+    if list.is_empty(expected) || list.is_empty(c.hosts) || !complete(c.cpu) {
+        return Error("missing shard plan or CPU class")
+    }
+    let mut seen: List[String] = []
+    for row in snapshot.rows {
+        if !list.contains(expected, row.id)
+            || list.contains(seen, row.id)
+            || !list.contains(c.hosts, row.assigned) {
+            return Error("unexpected or duplicate shard row \(row.id)")
+        }
+        if row.status == "Unknown" {
+            if row.detail == "" || option.is_some(row.cpu) {
+                return Error("unattributed failure required for \(row.id)")
+            }
+        } else if (row.status != "Measured" && row.status != "Cached")
+            || row.cpu != Some(clone(c.cpu))
+            || !list.contains(c.hosts, row.host)
+            || row.pinned == ""
+            || row.wall_ns == 0 {
+            return Error("inconsistent shard measurement for \(row.id)")
+        }
+        list.push(mut seen, clone(row.id))
+    }
+    if list.len(seen) != list.len(expected) {
+        return Error("incomplete shard merge: \(list.len(seen)) of \(list.len(expected)) workloads")
+    }
+    let mut hosts: List[String] = []
+    for span in snapshot.shards {
+        if !list.contains(c.hosts, span.host) || list.contains(hosts, span.host) {
+            return Error("unexpected or duplicate shard \(span.host)")
+        }
+        list.push(mut hosts, clone(span.host))
+    }
+    if list.len(hosts) != list.len(c.hosts) {
+        return Error("incomplete shard wall times")
+    }
+    Ok(())
+}
+
+// The output is a directory, not a series of individually published files. Seed the staging
+// tree with every prior artifact, including independent LLVM, ablation and liveness receipts.
+// All new writers share that tree. Never follow links out of the snapshot.
+pub fn seed(root: Dir, path: String, stage: Dir) -> Result[(), String] waits {
+    match std.dir.narrow(root, path) {
+        Error(NotFound) => Ok(()),
+        Error(Denied | Exists | Closed | Other(..) | NoSpace) => Error("cannot open prior snapshot \(path)"),
+        Ok(src) => {
+            let limits = std.dir.CopyLimits(entries: 262144, bytes: 17179869184, links: Error)
+            let mut buf: Bytes = list.with_capacity(65536)
+            let _ = std.dir.copy_tree(src, stage, limits, mut buf)
+                ?=> |_| "cannot stage prior snapshot \(path)"
+            Ok(())
+        },
+    }
+}
+
+pub fn publish(
+    root: Dir,
+    stage: String,
+    path: String,
+    expected: List[String],
+    snapshot: Snapshot,
+) -> Result[(), String] waits {
+    validate(expected, snapshot)?
+    core.host.sync_dir_at(root, stage) ?=> |_| "cannot sync staged snapshot"
+    match core.host.exchange_dir(root, stage, path) {
+        Ok(()) => Ok(()),
+        Error(
+            NotFound,
+        ) => { core.host.rename_dir(root, stage, path)
+            ?=> |_| "cannot publish first snapshot \(path)"
+ Ok(()) },
+        Error(Denied | Exists | Closed | Other(..) | NoSpace) => Error("cannot atomically exchange snapshot \(path)"),
+    }
+}
+
+/// Start exactly one remote operation per host (probe or upload), with results in host order.
+pub fn run_hosts[R: send](hosts: List[String], start: scoped fn(take String) -> Task[R] waits) -> List[R] waits {
+    std.task.map(order.max(1u64, list.len(hosts)), clone(hosts), start)
+}
