@@ -3769,30 +3769,27 @@ pkg fn function_place(places: List[u64], index: Map[u32, u64], sym: member.Symbo
 }
 
 fn direct_branch(kind: member.RefKind) -> bool {
-    kind == member.CallRel32
-        || kind == member.JumpRel32
-        || kind == member.Call26
-        || kind == member.Jump26
+    match kind {
+        member.CallRel32 | member.JumpRel32 | member.Call26 | member.Jump26 => true,
+        member.Page21
+            | member.Low12Add
+            | member.Low12Load
+            | member.SlotRel32
+            | member.AddressRel32 => false,
+    }
 }
 
 const SHARED_ADDRESSED: u64 = 0x8000000000000000
 
-fn same_family(a: Definition, b: Definition) -> bool {
-    match (view a, view b) {
-        (Helper(action: x, ..), Helper(action: y, ..)) => x == y,
-        (Named(..), Named(..)) => a == b,
-        (
-            native.Named(..)
-                | native.Lifted(..)
-                | native.Helper(..)
-                | native.EntryWrapper
-                | native.EntryReport(..),
-            native.Named(..)
-                | native.Lifted(..)
-                | native.Helper(..)
-                | native.EntryWrapper
-                | native.EntryReport(..)
-        ) => false,
+fn mark_address(
+    mut rows: Bytes,
+    places: List[u64],
+    index: Map[u32, u64],
+    sym: member.Symbol,
+    n: u64,
+) {
+    if let Some(slot) = function_place(places, index, sym) && slot + 1 < n {
+        ir.put_word_le(mut rows, (slot + 1) | SHARED_ADDRESSED)
     }
 }
 
@@ -3813,46 +3810,75 @@ fn sharing_rows(
             list.prefetch(members[i + 12].defs, 0)
         }
         let item = view members[i]
-        for r in item.refs {
-            if !direct_branch(r.kind) {
-                if let Some(slot) = function_place(places, inputs.index, r.target) && slot + 1 < n {
-                    ir.put_word_le(mut rows, (slot + 1) | SHARED_ADDRESSED)
+        let sym = item.header.origin
+        let entry = sym == member.Runtime(START)
+            || i > 0
+                && i <= list.len(inputs.rows)
+                && match view inputs.rows[i - 1].definition {
+                    EntryWrapper | EntryReport(..) => true,
+                    Named(..) | Lifted(..) | Helper(..) => false,
                 }
+        let mut shape = list.len(item.refs)
+        for r in item.refs {
+            if entry || !direct_branch(r.kind) {
+                mark_address(mut rows, places, inputs.index, r.target, n)
+            }
+            let kind: u64 = match r.kind {
+                member.CallRel32 => 1,
+                member.JumpRel32 => 2,
+                member.Call26 => 3,
+                member.Jump26 => 4,
+                member.Page21 => 5,
+                member.Low12Add => 6,
+                member.Low12Load => 7,
+                member.SlotRel32 => 8,
+                member.AddressRel32 => 9,
+            }
+            shape = int.wrapping_mul(shape, 31) ^ kind ^ (r.field << 4)
+        }
+        for u in item.exec.literals {
+            if u.literal >= lower.FUNCTION_NUMBER {
+                let target = member.Function(u.literal ^ lower.FUNCTION_NUMBER)
+                mark_address(mut rows, places, inputs.index, target, n)
             }
         }
-        let sym = item.header.origin
         let Some(slot) = function_place(places, inputs.index, sym) else {
             continue
         }
         if slot + 1 != i
+            || slot >= list.len(inputs.rows)
             || list.len(item.defs) != 1
             || item.defs[0].symbol != sym
+            || item.defs[0].role != member.Code
             || item.defs[0].section != 0
             || item.defs[0].offset != 0
             || item.defs[0].extent != list.len(item.bytes)
             || list.len(item.sections) != 1 {
             continue
         }
-        let family = view inputs.rows[slot].definition
-        let tag: u64 = match view family {
-            Named(
-                unit: unit,
-                name: name,
-            ) => int
-                .widen(crc32c.update(
-                crc32c.update(0, string.as_bytes(unit)),
-                string.as_bytes(name),
-            )),
-            Helper(action: a, ..) => int.widen(a),
+        match view inputs.rows[slot].definition {
+            Named(..) => (),
+            Helper(action: action, ..) => {
+                if lower.is_callback(action) || lower.is_fn_helper(action) {
+                    continue
+                }
+            }
             native.Lifted(..) | native.EntryWrapper | native.EntryReport(..) => continue,
         }
         let hash = if list.len(facts) > list.len(inputs.rows) && i < list.len(facts) {
             int.widen::[u32, u64](facts[i].digest[0])
         } else {
-            0u64
+            int.widen::[u32, u64](crc32c.update(0, item.bytes))
         }
-        let key = (hash + tag + list.len(item.bytes) * 31 + list.len(item.refs)) % n
-        ir.set_word_le(mut rows, (i - start) * 8, key + 1)
+        let key = mixed(
+            (hash << 32)
+                ^ list.len(item.bytes)
+                ^ shape
+                ^ (item.exec.frame << 8)
+                ^ int.widen(form_flags(item))
+                ^ (list.len(item.exec.source.rows) << 16),
+        )
+        ir.set_word_le(mut rows, (i - start) * 8, (key % (SHARED_ADDRESSED - 1)) + 1)
     }
     take rows
 }
@@ -3860,7 +3886,7 @@ fn sharing_rows(
 // Each worker appends address uses after its own fixed-width bucket numbers.
 // Collect every use before admitting any member to a sharing class.
 pkg fn shared_bodies(inputs: Inputs, members: List[member.Member]) -> List[u64] {
-    sharing_classes(inputs, members, places_of(inputs.index), [])
+    sharing_classes(inputs, members, places_of(inputs.index), [], [])
 }
 
 fn sharing_classes(
@@ -3868,6 +3894,7 @@ fn sharing_classes(
     members: List[member.Member],
     places: List[u64],
     facts: List[layout.BodyFacts],
+    roots: List[u32],
 ) -> List[u64] {
     let n = list.len(members)
     let workers = par_width(n / 512, None)
@@ -3898,27 +3925,31 @@ fn sharing_classes(
             ir.set_word_le(mut keys, 8 * slot, old | SHARED_ADDRESSED)
         }
     }
+    for id in roots {
+        if let Some(
+            slot,
+        ) = function_place(places, inputs.index, member.Function(id)) && slot + 1 < n {
+            ir.set_word_le(mut keys, 8 * (slot + 1), SHARED_ADDRESSED)
+        }
+    }
     let mut classes: List[u64] = list.with_capacity(n)
     let mut heads: List[u64] = []
     let mut chain: List[u64] = []
     ir.fill(mut heads, n, n)
     ir.fill(mut chain, n, n)
     let mut candidates: List[u64] = []
+    // Image order is fixed before the parallel scan. The least slot in each
+    // class owns the code, independent of worker completion and bucket order.
     for i in 0u64 .. n {
         ir.push(mut classes, i)
         let marked: u64 = ir.word_le(keys, 8 * i)
         if marked == 0 || marked & SHARED_ADDRESSED != 0 {
             continue
         }
-        let bucket = marked
-        let key = bucket - 1
-        let item = view members[i]
-        let family = view inputs.rows[i - 1].definition
+        let key = marked % n
         let mut j = heads[key]
         while j != n {
-            if list.len(item.bytes) == list.len(members[j].bytes)
-                && list.len(item.refs) == list.len(members[j].refs)
-                && same_family(family, inputs.rows[j - 1].definition) {
+            if ir.word_le::[u64](keys, 8 * j) == marked {
                 classes[i] = j
                 ir.push(mut candidates, i)
                 break
@@ -3951,7 +3982,7 @@ fn sharing_classes(
                 heads[first]
             }
             let head = j
-            while j != n && !same_body(places, inputs.index, classes, members[i], members[j]) {
+            while j != n && !same_body(places, inputs, classes, members, i, j) {
                 j = chain[j]
             }
             if j == n {
@@ -3974,30 +4005,29 @@ fn sharing_classes(
     }
 }
 
-// Where the code was written does not decide what it does, so `source` stays out.
-fn same_exec(a: member.Exec, b: member.Exec) -> bool {
-    a.entry == b.entry
-        && a.frame == b.frame
-        && a.status == b.status
-        && a.leaf == b.leaf
-        && a.guarded == b.guarded
-        && a.counted == b.counted
-        && a.insns == b.insns
-        && a.calls == b.calls
-        && a.returns == b.returns
-        && a.fails == b.fails
+fn specializations(a: Definition, b: Definition) -> bool {
+    match view a {
+        Named(..) => a == b,
+        Helper(action: x, ..) => if let Helper(action: y, ..) = view b {
+            x == y
+        } else {
+            false
+        },
+        Lifted(..) | EntryWrapper | EntryReport(..) => false,
+    }
 }
 
 fn same_body(
     places: List[u64],
-    index: Map[u32, u64],
+    inputs: Inputs,
     classes: List[u64],
-    a: member.Member,
-    b: member.Member,
+    members: List[member.Member],
+    i: u64,
+    j: u64,
 ) -> bool {
-    let mut section = a.sections[0]
-    section.align = b.sections[0].align
-    if a.bytes != b.bytes || section != b.sections[0] || !same_exec(a.exec, b.exec) {
+    let a = view members[i]
+    let b = view members[j]
+    if list.len(a.refs) != list.len(b.refs) || !layout.same_code(a, b) {
         return false
     }
     for k in 0u64 .. list.len(a.refs) {
@@ -4013,14 +4043,17 @@ fn same_body(
             return false
         }
         if x.target != y.target {
-            // Only functions have a place.
-            let Some(u) = function_place(places, index, x.target) else {
+            // Only specializations of the same caller and callee can use the
+            // recursive class proof. Different names need identical targets.
+            let Some(u) = function_place(places, inputs.index, x.target) else {
                 return false
             }
-            let Some(v) = function_place(places, index, y.target) else {
+            let Some(v) = function_place(places, inputs.index, y.target) else {
                 return false
             }
-            if classes[u + 1] != classes[v + 1] {
+            if classes[u + 1] != classes[v + 1]
+                || !specializations(inputs.rows[i - 1].definition, inputs.rows[j - 1].definition)
+                || !specializations(inputs.rows[u].definition, inputs.rows[v].definition) {
                 return false
             }
             x.target = y.target
@@ -4045,7 +4078,7 @@ fn update_link(
         []
     }
     let owners = if inputs.object {
-        sharing_classes(inputs, members, places, s.features)
+        sharing_classes(inputs, members, places, s.features, s.roots)
     } else {
         []
     }
