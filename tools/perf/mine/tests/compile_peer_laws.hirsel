@@ -13,13 +13,22 @@ fn block(id: String, arm: bool, missing: u64) -> String {
     }
     let edition = if id == "join_index" {
         "2015"
+    } else if id == "proc_dag" {
+        "2021"
     } else {
         "2024"
     }
     let mut s = "@program \(id)\n@compiler hirsel --target \(own) | Hirsel\n"
     let peers = ["rustc", "clang", "gcc"]
+    let c_flags = if id == "proc_dag" {
+        "-O3 \(c) -std=c17 -pthread"
+    } else {
+        "-O3 \(c) -std=c17"
+    }
     let options = [
-        "--edition \(edition) -C opt-level=3 -C target-cpu=\(rust)", "-O3 \(c) -std=c17", "-O3 \(c) -std=c17",
+        "--edition \(edition) -C opt-level=3 -C target-cpu=\(rust)",
+        clone(c_flags),
+        c_flags,
     ]
     for i in 0u64 .. 3 {
         if (missing >> i) & 1 == 0 {
@@ -68,11 +77,12 @@ fn replaced(text: String, from: String, to: String) -> String {
 fn each_native_build_is_paired_only_with_its_program_and_compiler() -> Result[(), String] {
     for (header, isa, arm) in [(X86, "x86_64_v3_native", false), (ARM, "aarch64_native", true)] {
         let other = replaced(block("join_index", arm, 0), "hirsel 42000000", "hirsel 39000000")
-        let output = "\(header)\(block("speedtest", arm, 0))\(other)\(block("data_structures/btree", arm, 0))\n@others\n120\n"
+        let output = "\(header)\(block("speedtest", arm, 0))\(other)\(block("proc_dag", arm, 0))\(block("data_structures/btree", arm, 0))\n@others\n120\n"
         let found = compile_peer.read(output)?
-        assert(list.len(found) == 9)
+        assert(list.len(found) == 12)
         let mut keys: List[(String, String)] = []
-        for row in compile_peer.comparisons(output)? {
+        let report = compile_peer.comparisons(output)?
+        for row in report.peers {
             if row.target.isa != isa {
                 let Unknown(confound_reason: why) = row.outcome else {
                     fail("cross-ISA time")
@@ -80,7 +90,10 @@ fn each_native_build_is_paired_only_with_its_program_and_compiler() -> Result[()
                 assert(why == "native_target_unavailable")
                 continue
             }
-            if !list.contains(["speedtest", "join_index", "data_structures/btree"], row.workload) {
+            if !list.contains(
+                ["speedtest", "join_index", "proc_dag", "data_structures/btree"],
+                row.workload,
+            ) {
                 let Unknown(confound_reason: why) = row.outcome else {
                     fail("invented program")
                 }
@@ -107,16 +120,120 @@ fn each_native_build_is_paired_only_with_its_program_and_compiler() -> Result[()
             let key = (clone(row.workload), clone(row.compiler))
             assert(!list.contains(keys, key))
             list.push(mut keys, take key)
+            let pair = match row.compiler {
+                "clang" => " matched with gcc 1.0",
+                "gcc" => " matched with clang 1.0",
+                _ => "",
+            }
             assert(list.contains(
                 found,
                 compile_peer.ExternalCompile(
-                    compiler: "\(version) [\(row.workload) \(isa) \(row.compiler) \(row.flags)]",
+                    compiler: "\(version) [\(row.workload) \(isa) \(row.compiler) \(row.flags)]\(pair)",
                     hirsel_ns: base,
                     external_ns: expected,
                 ),
             ))
         }
-        assert(list.len(keys) == 9)
+        assert(list.len(keys) == 12)
+    }
+    Ok(())
+}
+
+@test
+fn a_wasm3_label_cannot_stand_in_for_two_native_builds() -> Result[(), String] {
+    for (
+        header,
+        isa,
+        own,
+        cpu,
+    ) in [
+        (
+            X86,
+            cross_isa.X86_NATIVE,
+            "x86_64-unknown-linux-gnu --target-cpu x86-64-v3",
+            "-march=x86-64-v3",
+        ),
+        (
+            ARM,
+            cross_isa.ARM_NATIVE,
+            "aarch64-unknown-linux-gnu --target-cpu baseline",
+            "-mcpu=neoverse-n2",
+        ),
+    ] {
+        let flags = "-O3 \(cpu) -std=c17 -D_GNU_SOURCE -Ithird_party/wasm3 -fomit-frame-pointer -fno-stack-check -fno-stack-protector -fno-asynchronous-unwind-tables -lm"
+        let mut sample = "\(header)@program wasm_interp\n@compiler hirsel --target \(own) | Hirsel\n@compiler clang \(flags) | Ubuntu clang version 21.1.8\n@compiler gcc \(flags) | gcc 15.2.0\n"
+        for _ in 0u64 .. 5 {
+            string.push(
+                mut sample, "@build hirsel 64000000\n@report \(COUNTERS)\n@build clang 80000000\n@build gcc 100000000\n",
+            )
+        }
+        string.push(
+            mut sample,
+            "@answer hirsel fib+integer\n@answer clang fib+integer\n@answer gcc fib+integer\n",
+        )
+        let label = replaced(sample, "Ubuntu clang version 21.1.8", "wasm3 (Clang and GCC -O3)")
+        let skew = replaced(sample, "@compiler gcc -O3", "@compiler gcc -O2")
+        for (
+            stream,
+            why,
+        ) in [
+            (sample, ""),
+            (label, "clang: compiler_mismatch"),
+            (skew, "gcc: unmatched_build_flags"),
+        ] {
+            let report = compile_peer.comparisons(stream)?
+            let mut observed = false
+            for record in report.c_pairs {
+                if record.workload != "wasm_interp" || record.target.isa != isa {
+                    let Unknown(..) = record.outcome else {
+                        fail("crossed host or program")
+                    }
+                    continue
+                }
+                assert(!observed && record.flags == flags)
+                observed = true
+                match record.outcome {
+                    Matched(
+                        clang_version: cv,
+                        gcc_version: gv,
+                        hirsel_ns: h,
+                        clang_ns: c,
+                        gcc_ns: g,
+                        clang_over_gcc: ratio,
+                    ) => {
+                        assert(
+                            why == "" && cv == "Ubuntu clang version 21.1.8" && gv == "gcc 15.2.0",
+                        )
+                        assert(
+                            h == 64000000
+                                && c == 80000000
+                                && g == 100000000
+                                && float.eq(ratio, 0.8),
+                        )
+                    },
+                    Unknown(confound_reason: reason) => {
+                        assert(why != "" && reason == why)
+                        let encoded = model.measurement.json(record)
+                        assert(
+                            !string.contains(encoded, "clang_over_gcc")
+                                && !string.contains(encoded, "_ns"),
+                        )
+                    },
+                }
+            }
+            assert(observed)
+            let found = compile_peer.read(stream)?
+            if why == "" {
+                assert(list.len(found) == 2)
+            } else {
+                assert(
+                    list.len(found) == 1
+                        && string.contains(
+                            found[0].compiler, "C pair Unknown confound_reason=\(why)",
+                        ),
+                )
+            }
+        }
     }
     Ok(())
 }
@@ -126,7 +243,25 @@ fn every_missing_compiler_is_unknown_and_keeps_its_siblings() -> Result[(), Stri
     for mask in 0u64 .. 8 {
         let output = "\(X86)\(block("speedtest", false, mask))"
         let mut found: List[String] = []
-        for row in compile_peer.comparisons(output)? {
+        let report = compile_peer.comparisons(output)?
+        for pair in report.c_pairs {
+            if pair.workload == "speedtest" && pair.target.isa == cross_isa.X86_NATIVE {
+                match pair.outcome {
+                    Matched(..) => assert(mask & 6 == 0),
+                    Unknown(confound_reason: reason) => {
+                        assert(mask & 6 != 0)
+                        assert(
+                            string.contains(reason, "clang: compiler_unavailable")
+                                == (mask & 2 != 0),
+                        )
+                        assert(
+                            string.contains(reason, "gcc: compiler_unavailable") == (mask & 4 != 0),
+                        )
+                    },
+                }
+            }
+        }
+        for row in report.peers {
             if row.workload != "speedtest" || row.target.isa != cross_isa.X86_NATIVE {
                 continue
             }
@@ -166,7 +301,8 @@ fn omitted_and_failed_compilers_do_not_disappear() -> Result[(), String] {
     let absent = replaced(s, "@Unknown rustc confound_reason=compiler_unavailable\n", "")
     let failed = replaced(s, "compiler_unavailable", "build_failed")
     for (text, want) in [(absent, "compiler_unavailable"), (failed, "build_failed")] {
-        let rows = compile_peer.comparisons(text)?
+        let report = compile_peer.comparisons(text)?
+        let rows = view report.peers
         let Unknown(confound_reason: why) = rows[0].outcome else {
             fail("invented Rust timing")
         }
@@ -185,7 +321,8 @@ fn incomplete_portfolios_keep_the_other_clean_programs() -> Result[(), String] {
         "@program shared_table\n@compiler hirsel --target x86_64-unknown-linux-gnu --target-cpu x86-64-v3 | Hirsel\n@Unknown rustc confound_reason=compiler_unavailable\n"
     let output = "\(X86)\(block("speedtest", false, 0))\(reused)\(missing)\(absent)\(block("data_structures/heap", false, 0))"
     let mut healthy: List[String] = []
-    for row in compile_peer.comparisons(output)? {
+    let report = compile_peer.comparisons(output)?
+    for row in report.peers {
         if row.target.isa != cross_isa.X86_NATIVE {
             continue
         }
@@ -223,7 +360,8 @@ fn complete_samples_cannot_override_missing_or_virtual_host_provenance() -> Resu
     ] {
         let output = "\(header)\(block("speedtest", false, 0))"
         assert(result.is_err(compile_peer.read(output)))
-        for row in compile_peer.comparisons(output)? {
+        let report = compile_peer.comparisons(output)?
+        for row in report.peers {
             let Unknown(confound_reason: why) = row.outcome else {
                 fail("unverified wall time")
             }
@@ -274,7 +412,8 @@ fn a_build_that_is_no_clean_compile_of_the_same_program_is_no_peer() {
 fn altered_flags_cannot_supply_a_matched_ratio() -> Result[(), String] {
     let s = "\(ARM)\(block("speedtest", true, 0))"
     let swapped = replaced(s, "| clang 1.0", "| gcc 1.0")
-    for row in compile_peer.comparisons(swapped)? {
+    let report = compile_peer.comparisons(swapped)?
+    for row in report.peers {
         if row.workload == "speedtest"
             && row.compiler == "clang"
             && row.target.isa == cross_isa.ARM_NATIVE {
@@ -297,7 +436,8 @@ fn altered_flags_cannot_supply_a_matched_ratio() -> Result[(), String] {
         ("gcc -O3 -mcpu=neoverse-n2", "gcc -O3 -march=x86-64-v3", "gcc"),
     ] {
         let changed = replaced(s, from, to)
-        for row in compile_peer.comparisons(changed)? {
+        let report = compile_peer.comparisons(changed)?
+        for row in report.peers {
             if row.workload == "speedtest"
                 && row.target.isa == cross_isa.ARM_NATIVE
                 && row.compiler == bad {
@@ -315,7 +455,8 @@ fn altered_flags_cannot_supply_a_matched_ratio() -> Result[(), String] {
 @test
 fn portfolio_entries_have_the_sources_the_compiler_job_uses(root: Dir) -> Result[(), String] waits {
     let portfolio = manifest.load_portfolio(root)?
-    let rows = compile_peer.comparisons("")?
+    let report = compile_peer.comparisons("")?
+    let rows = view report.peers
     let mut keys: List[(String, String, String)] = []
     for row in rows {
         let id = match string.split_once(row.workload, "/") {
@@ -339,6 +480,25 @@ fn portfolio_entries_have_the_sources_the_compiler_job_uses(root: Dir) -> Result
             } else {
                 list.push(mut files, "c/driver.c")
                 list.push(mut files, "c/\(name).c")
+            }
+        } else if id == "proc_dag" {
+            list.push(mut files, "node.c")
+            list.push(
+                mut files,
+                if row.compiler == "rustc" {
+                    "rust.rs"
+                } else {
+                    "posix.c"
+                },
+            )
+        } else if id == "wasm_interp" {
+            for file in [
+                "peer.c",
+                "third_party/wasm3/m3_core.c",
+                "corpus/fib.wasm",
+                "corpus/integer.wasm",
+            ] {
+                list.push(mut files, clone(file))
             }
         } else if row.compiler == "rustc" {
             list.push(
@@ -373,7 +533,13 @@ fn portfolio_entries_have_the_sources_the_compiler_job_uses(root: Dir) -> Result
         assert(why == "host_unavailable")
     }
     for isa in [cross_isa.X86_NATIVE, cross_isa.ARM_NATIVE] {
-        for program in ["speedtest", "join_index", "alloc_stress", "data_structures/rtree"] {
+        for program in [
+            "speedtest",
+            "join_index",
+            "proc_dag",
+            "alloc_stress",
+            "data_structures/rtree",
+        ] {
             for cc in ["rustc", "clang", "gcc"] {
                 assert(list.contains(keys, (clone(program), clone(isa), clone(cc))))
             }
@@ -387,12 +553,12 @@ fn portfolio_entries_have_the_sources_the_compiler_job_uses(root: Dir) -> Result
             assert(list.contains(keys, (clone(id), clone(isa), "rustc")))
             assert(!list.contains(keys, (clone(id), clone(isa), "gcc")))
         }
-        for id in ["wide_arith", "length_prefixed_scan"] {
+        for id in ["wide_arith", "length_prefixed_scan", "wasm_interp", "wal_commit"] {
             assert(list.contains(keys, (clone(id), clone(isa), "clang")))
             assert(list.contains(keys, (clone(id), clone(isa), "gcc")))
             assert(!list.contains(keys, (clone(id), clone(isa), "rustc")))
         }
     }
-    assert(list.len(keys) == 88)
+    assert(list.len(keys) == 102 && list.len(report.c_pairs) == 34)
     Ok(())
 }
