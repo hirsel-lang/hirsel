@@ -35,6 +35,7 @@ fn compare_index_guards(code: String, expected: u64, increments: bool) {
         (0, 3, 2),
         (0, 4, 19),
         (1, 3, 1),
+        (2, 1, 1),
         (2, 5, 6),
         (0, 9, 3),
         (0, 7, 19),
@@ -1069,5 +1070,155 @@ fn filled_word_rows_need_equal_lengths_across_reserve_and_loop_edges() {
                 }
             }
         }
+    }
+}
+
+@test
+fn unrolled_reads_require_an_exact_end_and_enough_trailing_bytes() {
+    let source =
+        #|fn probe(a: Bytes, at: u64, n: u64) -> u64 {
+        #|    if list.len(a) < 16 { return 0 }
+        #|    let room = list.len(a) - 16
+        #|    let mut x = 0u64
+        #|    let mut at = at
+        #|    for _ in 0u64 .. (n & 7) + 1 {
+        #|        let end = at + n
+        #|        if end > room { return x }
+        #|        x ^= list.word_le::[u64](a, at)
+        #|        if n > 16 {
+        #|            x ^= list.word_le::[u64](a, at + 16)
+        #|            if n > 32 {
+        #|                x ^= list.word_le::[u64](a, int.wrapping_add(at, 32))
+        #|            }
+        #|        }
+        #|        at = end
+        #|    }
+        #|    x
+        #|}
+    let wrapped = swap(source, "at + n", "int.wrapping_add(at, n)")
+    for (
+        code,
+        safe,
+    ) in [
+        (clone(source), true),
+        (swap(wrapped, "end > room", "end < at || end > room"), true),
+        (clone(wrapped), false),
+        (swap(source, "let room = list.len(a) - 16", "let room = list.len(a) - 7"), false),
+        (swap(source, "if end > room", "if n == 7 && end > room"), false),
+        (swap(source, "n > 16", "n > 6"), false),
+        (
+            swap(
+                swap(source, "if list.len(a) < 16 { return 0 }", ""),
+                "list.len(a) - 16",
+                "int.wrapping_sub(list.len(a), 16)",
+            ),
+            false,
+        ),
+    ] {
+        let raw = cost_bodies(code)
+        let done = do_rewrite_bodies("unrolled reads", raw)
+        assert((bounds_tests(done[0]) == 0) == safe, "\(code)\n\(graph.print(done[0]))")
+        let mut hit = false
+        for size in [0u64, 7u64, 15u64, 16u64, 23u64, 24u64, 40u64, 64u64, 80u64] {
+            let data = std.list.filled(size, 29u8)
+            for at in [0u64, 8u64, 16u64, 20u64, 41u64, int.U64_MAX - 4, int.U64_MAX] {
+                for n in [
+                    0u64,
+                    1u64,
+                    7u64,
+                    8u64,
+                    16u64,
+                    17u64,
+                    32u64,
+                    33u64,
+                    48u64,
+                    49u64,
+                    64u64,
+                    int.U64_MAX,
+                ] {
+                    let after = range_run(done, data, at, n)
+                    assert(
+                        range_run(raw, data, at, n)
+                            == after, "\(code) size \(size) at \(at) n \(n)",
+                    )
+                    hit = hit || after.1 == int.widen(direct.cause_code(ir.Bounds))
+                }
+            }
+        }
+        assert(hit == !safe, code)
+    }
+}
+
+@test
+fn steps_below_a_guarded_end_keep_equality_wrap_and_resize_faults() {
+    let code =
+        #|let end = c + n
+        #|if end > list.len(a) { return 0 }
+        #|let mut i = k
+        #|let mut x = 0u64
+        #|while i < n {
+        #|    x ^= int.widen(a[c + i])
+        #|    i += 1
+        #|}
+        #|x
+    compare_index_guards(code, 0, false)
+    compare_index_guards(swap(code, "i < n", "i <= n"), 1, false)
+    compare_index_guards(swap(code, "c + n", "int.wrapping_add(c, n)"), 1, false)
+    compare_index_guards(swap(code, "end > list.len(a)", "end > list.len(a) && k == 1"), 1, false)
+    compare_index_guards(swap(code, "x ^=", "list.clear(mut a)\n    x ^="), 2, false)
+    let raw = cost_bodies("fn probe(mut a: Bytes, c: u64, n: u64, k: u64) -> u64 {\n\(code)\n}\n")
+    let done = do_rewrite_bodies("checked offset", raw)
+    assert(add_checks(done[0]) == 1, graph.print(done[0]))
+}
+
+@test
+fn a_trailing_copy_source_needs_an_exact_distance_below_the_guarded_cursor() {
+    let code =
+        #|let end = c + n
+        #|if end > list.len(a) { return 0 }
+        #|let from = c - k
+        #|let mut i = 0u64
+        #|let mut x = 0u64
+        #|while i < n {
+        #|    x ^= int.widen(a[from + i])
+        #|    i += 1
+        #|}
+        #|x
+    let wraps = swap(code, "c - k", "int.wrapping_sub(c, k)")
+    compare_index_guards(code, 0, false)
+    compare_index_guards("if k > c { return 0 }\n\(wraps)", 0, false)
+    compare_index_guards(wraps, 1, false)
+    compare_index_guards("if k > n { return 0 }\n\(wraps)", 1, false)
+    compare_index_guards(swap(code, "c - k", "c + k"), 1, false)
+    compare_index_guards(swap(code, "c - k", "k - c"), 1, false)
+}
+
+@test
+fn a_variable_subtraction_keeps_its_fault_without_an_earlier_order() {
+    for (
+        code,
+        faults,
+    ) in [
+        ("if k > c { return 0 }\nc - k", 0u64),
+        ("let most = c - n\nif k > most { return 0 }\nc - k", 1u64),
+        ("if k > n { return 0 }\nc - k", 1u64),
+        ("if k < c { return 0 }\nc - k", 1u64),
+        ("let x = c - k\nif k > c { return 0 }\nx", 1u64),
+        ("let most = int.wrapping_sub(c, n)\nif k > most { return 0 }\nc - k", 1u64),
+    ] {
+        compare_index_guards(code, 0, false)
+        let raw = cost_bodies(
+            "fn probe(mut a: Bytes, mut b: Bytes, c: u64, n: u64, k: u64) -> u64 {\n\(code)\n}\n",
+        )
+        let done = do_rewrite_bodies("variable subtraction", raw)
+        let mut kept = 0u64
+        for block in done[0].blocks {
+            for i in int.widen(block.insts.start) .. ir.end(block.insts) {
+                if let ir.Binary(op: ir.Sub, fail: Some(_), ..) = done[0].insts[i] {
+                    kept += 1
+                }
+            }
+        }
+        assert(kept == faults, "\(code)\n\(graph.print(done[0]))")
     }
 }

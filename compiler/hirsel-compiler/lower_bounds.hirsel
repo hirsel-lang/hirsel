@@ -3224,7 +3224,7 @@ fn step_over(strict: bool) -> u64 {
 
 // The least `whole` can be, by a test of it or a subtraction from it that has not failed.
 fn floor_at(b: ir.Body, f: PrFlow, q: RoomFacts, whole: u64, t: u64) -> u64 {
-    let mut least = option.unwrap_or(bits_made(b, q.defs, whole), 0)
+    let mut least = tested_floor(b, f, q, whole, t)
     for row in q.taken {
         if row.whole == whole
             && row.less > least
@@ -3232,6 +3232,12 @@ fn floor_at(b: ir.Body, f: PrFlow, q: RoomFacts, whole: u64, t: u64) -> u64 {
             least = row.less
         }
     }
+    least
+}
+
+// Unlike floor_at, this bound is available before the first instruction of t.
+fn tested_floor(b: ir.Body, f: PrFlow, q: RoomFacts, whole: u64, t: u64) -> u64 {
+    let mut least = option.unwrap_or(bits_made(b, q.defs, whole), 0)
     let mut d = t
     for _ in 0u64 .. ROOM_STEPS {
         if let Some(o) = entry_order(b, f, q.defs, d) && o.high == whole {
@@ -3362,7 +3368,8 @@ fn has_room(
     }
     for claim in claims {
         if claim.word == x && claim.whole == whole {
-            return claim.room >= room
+            // A cursor at most at the end can advance on the strict arm.
+            return claim.room >= room || room == 1 && kept_below(b, f, q, x, whole, t) == Some(1)
         }
     }
     let mut d = t
@@ -3420,7 +3427,9 @@ fn word_between(
     }
     let mut under = o.high
     let mut less = step_over(o.strict)
-    if o.low != x {
+    if let Some(extra) = before_end(b, f, q, x, o.low, t) {
+        less = added(less, extra)
+    } else {
         let Some(from) = rest_of(b, f, q, o.high, x, t, mut claims, mut left) else {
             return false
         }
@@ -3890,6 +3899,117 @@ fn made_room(
     }
 }
 
+// The source of a copy may trail its destination by an exact subtraction.
+fn no_later(b: ir.Body, f: PrFlow, q: RoomFacts, x: u64, base: u64, t: u64) -> bool {
+    if x == base {
+        return true
+    }
+    let Some(
+        ir.Binary(op: ir.Sub, ty: ir.U64 | ir.I64, left: l, right: r, ..),
+    ) = mask_inst(b, q.defs, value_of(x)) else {
+        return false
+    }
+    ir.value_name(l) == base
+        && (
+            failed_below(b, q.defs[x])
+                || kept_below(b, f, q, ir.value_name(r), base, t) != None
+                || kept_below(b, f, q, x, base, t) != None
+        )
+}
+
+// How far a guarded end lies beyond a probe with no later base. A
+// wrapping sum is an end only on edges that also prove it did not wrap.
+fn before_end(b: ir.Body, f: PrFlow, q: RoomFacts, probe: u64, end: u64, t: u64) -> Option[u64] {
+    if probe == end {
+        return Some(0)
+    }
+    let ir.Binary(
+        op: ir.Add,
+        ty: ir.U64 | ir.I64,
+        left: l,
+        right: r,
+        ..,
+    ) = mask_inst(b, q.defs, value_of(end))? else {
+        return None
+    }
+    let (a, c) = (ir.value_name(l), ir.value_name(r))
+    for (base, count) in [(a, c), (c, a)] {
+        let mut step = PR_NONE
+        if !no_later(b, f, q, probe, base, t) {
+            let Some(
+                ir.Binary(op: ir.Add, ty: ir.U64 | ir.I64, left: p, right: v, ..),
+            ) = mask_inst(b, q.defs, value_of(probe)) else {
+                continue
+            }
+            if no_later(b, f, q, ir.value_name(p), base, t) {
+                step = ir.value_name(v)
+            } else if no_later(b, f, q, ir.value_name(v), base, t) {
+                step = ir.value_name(p)
+            } else {
+                continue
+            }
+        }
+        if !failed_below(b, q.defs[end])
+            && kept_below(b, f, q, base, end, t) == None
+            && kept_below(b, f, q, count, end, t) == None {
+            continue
+        }
+        if step == PR_NONE {
+            return Some(tested_floor(b, f, q, count, t))
+        }
+        if step == count {
+            return Some(0)
+        }
+        if let Some(by) = bits_made(b, q.defs, step) {
+            let least = tested_floor(b, f, q, count, t)
+            if least >= by {
+                return Some(least - by)
+            }
+        }
+        if let Some(extra) = kept_below(b, f, q, step, count, t) {
+            return Some(extra)
+        }
+    }
+    None
+}
+
+// Only a comparison on the way into t can justify dropping an arithmetic
+// trap. A later check in t may rely on this operation having succeeded.
+fn earlier_room(b: ir.Body, f: PrFlow, q: RoomFacts, i: u64, t: u64) -> bool {
+    let ir.Binary(
+        op: op,
+        ty: ir.U64,
+        result: v,
+        left: l,
+        right: r,
+        fail: Some(_),
+    ) = b.insts[i] else {
+        return false
+    }
+    if op != ir.Add && (op != ir.Sub || bits_made(b, q.defs, ir.value_name(r)) != None) {
+        return false
+    }
+    let probe = ir.value_name(v)
+    let mut d = t
+    for _ in 0u64 .. ROOM_STEPS {
+        if let Some(o) = entry_order(b, f, q.defs, d) {
+            if op == ir.Add && o.low != probe && before_end(b, f, q, probe, o.low, t) != None {
+                return true
+            }
+            if op == ir.Sub
+                && o.low == ir.value_name(r)
+                && no_later(b, f, q, o.high, ir.value_name(l), t) {
+                return true
+            }
+        }
+        if d == 0 || q.dom[d * 2] == PR_NONE {
+            break
+        }
+        d = q.dom[d * 2] / 2
+    }
+    false
+}
+
 fn order_leaves(
     b: ir.Body,
     f: PrFlow,
@@ -3903,15 +4023,8 @@ fn order_leaves(
     let Some(o) = order else {
         return false
     }
-    let mut extra = 0u64
-    if o.low != x {
-        let Some((from, plus)) = constant_sum(b, q, o.low) else {
-            return false
-        }
-        if from != x || !failed_below(b, q.defs[o.low]) {
-            return false
-        }
-        extra = plus
+    let Some(extra) = before_end(b, f, q, x, o.low, t) else {
+        return false
     }
     match room_under(b, f, q, o, whole, t) {
         Some(least) => added(least, extra) >= room,
@@ -4143,8 +4256,15 @@ fn settled_room(b: ir.Body, mut known: Known) -> Option[ir.Body] {
         return None
     }
     let q = room_facts(b, f, take defs)
+    let mut exact: List[u64] = []
     let mut ways: List[(u64, bool)] = []
     for t in f.order {
+        let range = b.blocks[t].insts
+        for i in int.widen(range.start) .. ir.end(range) {
+            if earlier_room(b, f, q, i, t) {
+                ir.push(mut exact, i)
+            }
+        }
         let Some(way) = range_way(b, t) else {
             continue
         }
@@ -4162,10 +4282,13 @@ fn settled_room(b: ir.Body, mut known: Known) -> Option[ir.Body] {
             ir.push(mut places, (row, block, inst))
         }
     }
-    if list.is_empty(ways) && list.is_empty(places) {
+    if list.is_empty(ways) && list.is_empty(places) && list.is_empty(exact) {
         return None
     }
     let mut w = ir.dup(b)
+    for i in exact {
+        rw_apply(mut w, Unchecked(inst: i))
+    }
     for (t, way) in ways {
         rw_apply(mut w, Decide(block: t, taken: way))
     }
