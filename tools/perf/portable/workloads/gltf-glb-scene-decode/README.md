@@ -124,7 +124,7 @@ What is left in decode:
 
 [sources.sha256](sources.sha256) has the digests of everything setup builds.
 
-- `package/gltf.hpkg` is [gltf at `7fe1b25f3f8c`](https://github.com/hirsel-lang/gltf/tree/7fe1b25f3f8c757a6dd2ba57510704a54bc84c7b),
+- `package/gltf.hpkg` is [gltf at `66b0af55b020`](https://github.com/hirsel-lang/gltf/tree/66b0af55b020514e1dbea2af35d9f107d55dcc4f),
   packed with `hirsel pack .`. `anim.hpkg` and `math3d.hpkg` are its
   dependencies. All are under the MIT licence, except the part of math3d that
   [LICENSE-MASKED-OCCLUSION](package/LICENSE-MASKED-OCCLUSION) covers.
