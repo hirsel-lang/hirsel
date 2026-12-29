@@ -462,6 +462,17 @@ fn staged(
 ) -> Option[(Bytes, u64)] {
     let mut vm = rn_vm()
     rn_statics(mut vm, c)
+    let (at, stage) = stage_views(mut vm, views, room)
+    let fuel = vm.fuel
+    let _ = rn_body(mut vm, bodies, function_named(m, name), [at])?
+    let mut got: Bytes = []
+    for i in 0u64 .. room {
+        list.push(mut got, int.narrow(rn_byte(vm, stage + i)))
+    }
+    Some((take got, fuel - vm.fuel))
+}
+
+fn stage_views(mut vm: RnVm, views: List[Bytes], room: u64) -> (u64, u64) {
     let at = rn_alloc(mut vm, 24 * (list.len(views) + 2))
     let mut blank: Bytes = []
     list.fill(mut blank, 1, 0)
@@ -479,13 +490,7 @@ fn staged(
             rn_store(mut vm, at + 24 * k + 8 * w, word)
         }
     }
-    let fuel = vm.fuel
-    let _ = rn_body(mut vm, bodies, function_named(m, name), [at])?
-    let mut got: Bytes = []
-    for i in 0u64 .. room {
-        list.push(mut got, int.narrow(rn_byte(vm, stage + i)))
-    }
-    Some((take got, fuel - vm.fuel))
+    (at, stage)
 }
 
 const STAGED: String =
@@ -568,6 +573,204 @@ fn a_secret_fn_reads_its_payloads_and_fills_its_stage() -> Result[(), String] {
         }
         assert(steps[0] == steps[1] && steps[1] == steps[2])
     }
+    Ok(())
+}
+
+// Give the task one step per window. Each refill then observes a single turn,
+// including the function entry before the operation checks its public shape.
+fn ct_turns(
+    mut vm: RnVm,
+    bodies: List[ir.Body],
+    f: u64,
+    args: List[u64],
+    budget: u64,
+    count: Option[u64],
+) -> Option[List[u64]] {
+    rn_store(mut vm, RN_WINDOW, 1)
+    rn_store(mut vm, RN_STEPS, 1)
+    rn_store(mut vm, RN_WINDOWS, budget)
+    let result = rn_body(mut vm, bodies, f, args)
+    let cost = 1 + option.unwrap_or(count, 0)
+    assert(rn_load(vm, RN_WINDOWS) == budget - order.min(budget, cost))
+    if budget < cost {
+        assert(result == None && vm.status == RN_STEPS)
+    } else if count == None {
+        assert(result == None && vm.status == int.widen(direct.cause_code(ir.Bounds)))
+    } else {
+        assert(result != None && vm.status == 0)
+    }
+    take result
+}
+
+@test
+fn ct_scans_take_one_turn_per_byte_and_only_branch_on_public_bounds() {
+    let text =
+        #|fn equal(a: Bytes, b: Bytes) -> u32 noalloc { ct.select_u32(ct.eq_fixed(a, b), 7, 9) }
+        #|fn lookup(table: Bytes, key: u8) -> u8 noalloc { ct.lookup_u8(table, key) }
+        #|fn main(_: Tasks) -> u64 waits { 0 }
+    let (m, _, bodies) = wf_lower(text)
+    let equal = function_named(m, "equal")
+    let lookup = function_named(m, "lookup")
+    for f in [equal, lookup] {
+        let b = view bodies[f]
+        let mut branches = 0u64
+        for blk in b.blocks {
+            if let ir.Branch(condition: v, ..) = blk.term {
+                let ir.Compare(result: r, op: op, ..) = b.insts[ir.end(blk.insts) - 1] else {
+                    fail("unexpected branch in a constant-time scan")
+                }
+                assert(r == v && (op == ir.Eq || op == ir.Lt))
+                branches += 1
+            }
+        }
+        assert(branches == 2 && calls_runtime(b, "ct_barrier") && !calls_runtime(b, "ct_eq_fixed"))
+    }
+    for (
+        a,
+        b,
+    ) in [
+        (b"", b""),
+        (b"x", b"x"),
+        (b"x", b"y"),
+        (b"12345678", b"12345678"),
+        (b"12345678", b"02345678"),
+        (b"12345678", b"12345670"),
+        (b"x", b""),
+        (b"x", b"12345678"),
+    ] {
+        let want = if a == b {
+            7u64
+        } else {
+            9u64
+        }
+        let count = if list.len(a) == list.len(b) {
+            Some(list.len(a))
+        } else {
+            None
+        }
+        for budget in 0u64 .. list.len(a) + 3 {
+            let mut vm = rn_vm()
+            let left = rn_bytes_at(mut vm, a)
+            let right = rn_bytes_at(mut vm, b)
+            if let Some(words) = ct_turns(mut vm, bodies, equal, [left, right], budget, count) {
+                assert(words == [want])
+            }
+        }
+    }
+    let mut table: Bytes = []
+    for i in 0u64 .. 257 {
+        list.push(mut table, int.truncate(i ^ 0xa5))
+    }
+    for n in [0u64, 1u64, 8u64, 255u64, 256u64, 257u64] {
+        let count = if n == 256 {
+            Some(n)
+        } else {
+            None
+        }
+        for index in [0u64, 127u64, 128u64, 255u64] {
+            for budget in [0u64, 1u64, 2u64, 128u64, 256u64, 257u64, 258u64] {
+                let mut vm = rn_vm()
+                let ptr = rn_bytes_at(mut vm, list.slice(table, 0, n))
+                if let Some(words) = ct_turns(mut vm, bodies, lookup, [ptr, index], budget, count) {
+                    assert(words == [index ^ 0xa5])
+                }
+            }
+        }
+    }
+}
+
+@test
+fn ct_sealed_pays_after_each_staged_byte() {
+    let text =
+        #|secret fn duplicate(key: Secret[Bytes], len: u64, uses: String) -> Secret[Bytes] {
+        #|    ct.sealed(key)
+        #|}
+        #|fn main(_: Tasks) -> u64 waits { 0 }
+    let (m, _, bodies) = wf_lower(text)
+    let f = function_named(m, "duplicate")
+    for raw in [b"", b"x", b"12345678"] {
+        for room in [0u64, 1u64, 7u64, 8u64, 9u64] {
+            let count = if room == list.len(raw) {
+                Some(room)
+            } else {
+                None
+            }
+            for budget in 0u64 .. room + 3 {
+                let mut vm = rn_vm()
+                let (at, stage) = stage_views(mut vm, [clone(raw), b"", b"", b""], room)
+                let _ = ct_turns(mut vm, bodies, f, [at], budget, count)
+                for i in 0u64 .. room {
+                    let written = count != None && i < budget
+                    assert(
+                        rn_byte(vm, stage + i)
+                            == if written {
+                                int.widen(raw[i])
+                            } else {
+                                0
+                            },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@test
+fn ct_native_turns_match_the_admitted_secret_byte_loops() -> Result[(), String] {
+    let text =
+        #|secret fn scan(key: Secret[Bytes], want: Bytes, table: Bytes, len: u64, uses: String) -> (u8, u32, Secret[Bytes]) {
+        #|    let picked = ct.lookup_u8(table, key[0])
+        #|    let same = ct.select_u32(ct.eq_fixed(key, want), 7, 9)
+        #|    (picked, same, ct.sealed(key))
+        #|}
+        #|pub fn main(_: Tasks) -> Result[(), Exit] waits {
+        #|    let key = result.unwrap(secret.seal(b"12345678", "mac"))
+        #|    let _ = scan(key, b"12345678", b"", 8, "mac")
+        #|    Ok(())
+        #|}
+    // Admission checks that no path around a secret loop skips its Step.
+    // Each scan stores its accumulator, and sealing stores the staged byte.
+    let mut sites = 0u64
+    for raw in borrowing_bodies(text) {
+        let mut d = borrowing_debit()
+        let decoded = admission.publication.verify_body(raw, mut d)
+            ?=> |e| admission.publication.publication_error(e)
+        let code = view decoded.module
+        if code.kernel == 0 {
+            continue
+        }
+        let Some(body) = view code.functions[int.widen(code.kernel)].body else {
+            return Error("missing packed secret body")
+        }
+        for block in body.blocks {
+            for i in block.insts.start .. block.insts.end {
+                if body.instructions[i].opcode == 37 {
+                    assert(i > block.insts.start && body.instructions[i - 1].opcode == 13)
+                    sites += 1
+                }
+            }
+        }
+    }
+    assert(sites == 3)
+    let (m, _, bodies) = wf_lower(text)
+    let mut table: Bytes = []
+    list.fill(mut table, 256, 42)
+    let mut spent: List[u64] = []
+    for want in [b"12345678", b"02345678", b"12345670"] {
+        let mut vm = rn_vm()
+        let (at, stage) = stage_views(mut vm, [b"12345678", b"", clone(want), clone(table)], 13)
+        let fuel = vm.fuel
+        let _ = ct_turns(mut vm, bodies, function_named(m, "scan"), [at], 273, Some(256 + 8 + 8))
+        list.push(mut spent, fuel - vm.fuel)
+        assert(rn_byte(vm, stage + 8) == 42)
+        let expected = if want == b"12345678" {
+            7u64
+        } else {
+            9u64
+        }
+        assert(rn_read_bytes(vm, stage + 9, 4) == expected)
+    }
+    assert(spent[0] == spent[1] && spent[1] == spent[2])
     Ok(())
 }
 
