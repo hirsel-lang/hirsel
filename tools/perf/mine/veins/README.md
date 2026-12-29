@@ -2,7 +2,8 @@
 
 A vein is one thing the compiler or runtime does worse than a native compiler, found by comparing a
 workload with its peer. Each has a directory named after the problem, such as
-`x64-variable-rotate`, that holds three files. The first two have at most 30 lines:
+`x64-variable-rotate`, that holds three files. The first two have at most 30 lines,
+not counting lines that hold a single number of a long list:
 
 - `main.hirsel`: ordinary Hirsel that shows the problem in one loop.
 - `twin.c`: the same loop in C. It does the same work without giving the C compiler anything the
