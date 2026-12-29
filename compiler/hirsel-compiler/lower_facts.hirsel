@@ -5332,9 +5332,27 @@ fn split_remainders(mut w: ir.Body, mut notes: Option[Asker]) -> bool {
     }
     let mut constants: List[Option[u64]] = ir.empty_list()
     ir.fill(mut constants, int.widen(w.values), None)
+    let mut rem_signed: List[Option[ir.Int]] = ir.empty_list()
+    ir.fill(mut rem_signed, int.widen(w.values), None)
     for inst in w.insts {
-        if let ir.Const(result: v, bits: bits) = inst {
-            constants[ir.value_name(v)] = Some(bits)
+        match inst {
+            ir.Const(result: v, bits: bits) => {
+                constants[ir.value_name(v)] = Some(bits)
+            }
+            ir.Binary(op: ir.Rem, ty: ty, result: v, ..) if rw_signed(ty) => {
+                rem_signed[ir.value_name(v)] = Some(ty)
+            }
+            ir.Const(..)
+                | ir.Literal(..)
+                | ir.Binary(..)
+                | ir.Compare(..)
+                | ir.Place(..)
+                | ir.Read(..)
+                | ir.Locate(..)
+                | ir.Store(..)
+                | ir.Drop(..)
+                | ir.Tick(..)
+                | ir.Call(..) => {}
         }
     }
     let mut any = false
@@ -5499,7 +5517,874 @@ fn split_remainders(mut w: ir.Body, mut notes: Option[Asker]) -> bool {
         w.insts = take insts
         w.origins = take origins
     }
-    any
+    let cmp_changed = simplify_compare_logic(mut w)
+    let sign_changed = fold_sign_adjust(mut w, rem_signed)
+    any || cmp_changed || sign_changed
+}
+
+type CmpForm: plain {
+    op: ir.CompareOp,
+    ty: ir.Int,
+    left: ir.ValueId,
+    right: ir.ValueId,
+}
+
+type SignTest: plain {
+    value: ir.ValueId,
+    ty: ir.Int,
+    is_neg: bool,
+    on_yes: bool,
+}
+
+type UnitAdjust: plain {
+    base: ir.ValueId,
+    add_one: bool,
+    narrow: Option[ir.Int],
+}
+
+type SignBranchPlan: plain {
+    test: SignTest,
+    adj: UnitAdjust,
+    join: u64,
+    join_param: Option[ir.ValueId],
+    origin: ir.Origin,
+}
+
+type SignSelectPlan: plain {
+    test: SignTest,
+    adj: UnitAdjust,
+    result: ir.ValueId,
+}
+
+fn cmp_mask(op: ir.CompareOp) -> u64 {
+    match op {
+        ir.Lt => 1,
+        ir.Eq => 2,
+        ir.Le => 3,
+        ir.Gt => 4,
+        ir.Ne => 5,
+        ir.Ge => 6,
+    }
+}
+
+fn mask_to_cmp(mask: u64) -> Option[ir.CompareOp] {
+    match mask {
+        1 => Some(ir.Lt),
+        2 => Some(ir.Eq),
+        3 => Some(ir.Le),
+        4 => Some(ir.Gt),
+        5 => Some(ir.Ne),
+        6 => Some(ir.Ge),
+        _ => None,
+    }
+}
+
+fn same_val_or_const(consts: List[Option[u64]], a: ir.ValueId, b: ir.ValueId) -> bool {
+    if a == b {
+        return true
+    }
+    let ca = consts[ir.value_name(a)]
+    ca != None && ca == consts[ir.value_name(b)]
+}
+
+fn fact_value_defs(w: ir.Body, mut defs: List[u64], mut consts: List[Option[u64]]) -> bool {
+    let nvals: u64 = int.widen(w.values)
+    ir.fill(mut defs, nvals, PR_NONE)
+    ir.fill(mut consts, nvals, None)
+    for i in 0u64 .. list.len(w.insts) {
+        let mut r: Option[ir.ValueId] = None
+        match w.insts[i] {
+            ir.Const(result: v, bits: bits) => {
+                r = Some(v)
+                consts[ir.value_name(v)] = Some(bits)
+            }
+            ir.Literal(result: v, ..)
+                | ir.Binary(result: v, ..)
+                | ir.Compare(result: v, ..)
+                | ir.Read(result: v, ..)
+                | ir.Locate(result: v, ..) => {
+                r = Some(v)
+            }
+            ir.Call(call: c) => {
+                let row = w.calls[int.widen(c.id)]
+                for j in int.widen(row.results.start) .. ir.end(row.results) {
+                    let vn = ir.value_name(w.pool[j])
+                    if defs[vn] != PR_NONE {
+                        return false
+                    }
+                    defs[vn] = i
+                }
+            }
+            ir.Place(..) | ir.Store(..) | ir.Drop(..) | ir.Tick(..) => {}
+        }
+        if let Some(v) = r {
+            let vn = ir.value_name(v)
+            if defs[vn] != PR_NONE {
+                return false
+            }
+            defs[vn] = i
+        }
+    }
+    true
+}
+
+fn combine_cmp_mask(
+    consts: List[Option[u64]],
+    is_and: bool,
+    c1: CmpForm,
+    c2: CmpForm,
+) -> Option[u64] {
+    if c1.ty != c2.ty {
+        return None
+    }
+    let op2 = if same_val_or_const(consts, c1.left, c2.left)
+        && same_val_or_const(consts, c1.right, c2.right) {
+        c2.op
+    } else if same_val_or_const(consts, c1.left, c2.right)
+        && same_val_or_const(consts, c1.right, c2.left) {
+        mirrored(c2.op)
+    } else {
+        return None
+    }
+    let m = if is_and {
+        cmp_mask(c1.op) & cmp_mask(op2)
+    } else {
+        cmp_mask(c1.op) | cmp_mask(op2)
+    }
+    Some(m)
+}
+
+fn unwrap_bool_cmp(
+    w: ir.Body,
+    defs: List[u64],
+    consts: List[Option[u64]],
+    is_eq: bool,
+    l: ir.ValueId,
+    r: ir.ValueId,
+    depth: u64,
+) -> Option[CmpForm] {
+    if depth == 0 {
+        return None
+    }
+    for (inner_v, const_v) in [(l, r), (r, l)] {
+        if let Some(bits) = consts[ir.value_name(const_v)] && (bits == 0 || bits == 1) {
+            if let Some(inner) = resolve_cmp_form(w, defs, consts, inner_v, depth - 1) {
+                let keep = is_eq == (bits == 1)
+                let eff = if keep {
+                    inner.op
+                } else {
+                    ir.opposite(inner.op)
+                }
+                return Some(CmpForm(op: eff, ty: inner.ty, left: inner.left, right: inner.right))
+            }
+        }
+    }
+    None
+}
+
+fn resolve_cmp_form(
+    w: ir.Body,
+    defs: List[u64],
+    consts: List[Option[u64]],
+    v: ir.ValueId,
+    depth: u64,
+) -> Option[CmpForm] {
+    let i = defs[ir.value_name(v)]
+    if i == PR_NONE {
+        return None
+    }
+    match w.insts[i] {
+        ir.Compare(op: op, ty: ty, left: l, right: r, ..) => {
+            if op == ir.Eq || op == ir.Ne {
+                if let Some(inner) = unwrap_bool_cmp(w, defs, consts, op == ir.Eq, l, r, depth) {
+                    return Some(inner)
+                }
+            }
+            Some(CmpForm(op: op, ty: ty, left: l, right: r))
+        }
+        ir.Binary(op: ir.BitAnd | ir.BitOr, left: l, right: r, fail: None, ..) if depth > 0 => {
+            let c1 = resolve_cmp_form(w, defs, consts, l, depth - 1)?
+            let c2 = resolve_cmp_form(w, defs, consts, r, depth - 1)?
+            let is_and = if let ir.Binary(op: ir.BitAnd, ..) = w.insts[i] {
+                true
+            } else {
+                false
+            }
+            let m = combine_cmp_mask(consts, is_and, c1, c2)?
+            let combined = mask_to_cmp(m)?
+            Some(CmpForm(op: combined, ty: c1.ty, left: c1.left, right: c1.right))
+        }
+        ir.Const(..)
+            | ir.Literal(..)
+            | ir.Binary(..)
+            | ir.Place(..)
+            | ir.Read(..)
+            | ir.Locate(..)
+            | ir.Store(..)
+            | ir.Drop(..)
+            | ir.Tick(..)
+            | ir.Call(..) => None,
+    }
+}
+
+// Normalizes boolean comparisons `(cmp) ==/!= 0/1` and absorbs same-operand
+// comparison conjunctions/disjunctions over the 3-bit total-order lattice.
+pkg fn simplify_compare_logic(mut w: ir.Body) -> bool {
+    let mut defs: List[u64] = ir.empty_list()
+    let mut consts: List[Option[u64]] = ir.empty_list()
+    if !fact_value_defs(w, mut defs, mut consts) {
+        return false
+    }
+    let mut changed = false
+    for i in 0u64 .. list.len(w.insts) {
+        match w.insts[i] {
+            ir.Compare(op: ir.Eq | ir.Ne, result: res, left: l, right: r, ..) => {
+                let is_eq = if let ir.Compare(op: ir.Eq, ..) = w.insts[i] {
+                    true
+                } else {
+                    false
+                }
+                if let Some(inner) = unwrap_bool_cmp(w, defs, consts, is_eq, l, r, 4) {
+                    w.insts[
+                        i
+                    ] = ir.Compare(
+                        op: inner.op,
+                        ty: inner.ty,
+                        result: res,
+                        left: inner.left,
+                        right: inner.right,
+                    )
+                    changed = true
+                }
+            }
+            ir.Binary(op: ir.BitAnd | ir.BitOr, result: res, left: l, right: r, fail: None, ..) => {
+                let Some(c1) = resolve_cmp_form(w, defs, consts, l, 4) else {
+                    continue
+                }
+                let Some(c2) = resolve_cmp_form(w, defs, consts, r, 4) else {
+                    continue
+                }
+                let is_and = if let ir.Binary(op: ir.BitAnd, ..) = w.insts[i] {
+                    true
+                } else {
+                    false
+                }
+                let Some(m) = combine_cmp_mask(consts, is_and, c1, c2) else {
+                    continue
+                }
+                if m == 0 {
+                    w.insts[i] = ir.Const(result: res, bits: 0)
+                    consts[ir.value_name(res)] = Some(0)
+                    changed = true
+                } else if m == 7 {
+                    w.insts[i] = ir.Const(result: res, bits: 1)
+                    consts[ir.value_name(res)] = Some(1)
+                    changed = true
+                } else if let Some(combined) = mask_to_cmp(m) {
+                    w.insts[
+                        i
+                    ] = ir.Compare(
+                        op: combined,
+                        ty: c1.ty,
+                        result: res,
+                        left: c1.left,
+                        right: c1.right,
+                    )
+                    changed = true
+                }
+            }
+            ir.Const(..)
+                | ir.Literal(..)
+                | ir.Binary(..)
+                | ir.Compare(..)
+                | ir.Place(..)
+                | ir.Read(..)
+                | ir.Locate(..)
+                | ir.Store(..)
+                | ir.Drop(..)
+                | ir.Tick(..)
+                | ir.Call(..) => {}
+        }
+    }
+    changed
+}
+
+fn is_sign_extended(
+    w: ir.Body,
+    defs: List[u64],
+    consts: List[Option[u64]],
+    rem_signed: List[Option[ir.Int]],
+    v: ir.ValueId,
+    ty: ir.Int,
+) -> bool {
+    if !rw_signed(ty) {
+        return false
+    }
+    if ty == ir.I64 {
+        return true
+    }
+    let vn = ir.value_name(v)
+    if vn < list.len(rem_signed) {
+        if let Some(rty) = rem_signed[vn] && rw_signed(rty) && direct_bits(rty) <= direct_bits(ty) {
+            return true
+        }
+    }
+    if let Some(bits) = consts[vn] {
+        return rw_extend(bits, ty) == bits
+    }
+    let at = defs[vn]
+    if at == PR_NONE {
+        return false
+    }
+    match w.insts[at] {
+        ir.Binary(op: ir.Div | ir.Rem, ty: rty, ..) => {
+            rw_signed(rty) && direct_bits(rty) <= direct_bits(ty)
+        }
+        ir.Binary(op: ir.Shl, ty: sty, right: by, fail: None, ..) => {
+            rw_signed(sty)
+                && direct_bits(sty) <= direct_bits(ty)
+                && consts[ir.value_name(by)] == Some(0)
+        }
+        ir.Const(..)
+            | ir.Literal(..)
+            | ir.Binary(..)
+            | ir.Compare(..)
+            | ir.Place(..)
+            | ir.Read(..)
+            | ir.Locate(..)
+            | ir.Store(..)
+            | ir.Drop(..)
+            | ir.Tick(..)
+            | ir.Call(..) => false,
+    }
+}
+
+fn is_signed_rem_of(
+    w: ir.Body,
+    defs: List[u64],
+    rem_signed: List[Option[ir.Int]],
+    v: ir.ValueId,
+    ty: ir.Int,
+) -> bool {
+    if !rw_signed(ty) {
+        return false
+    }
+    let vn = ir.value_name(v)
+    if vn < list.len(rem_signed) && rem_signed[vn] == Some(ty) {
+        return true
+    }
+    let at = defs[vn]
+    if at == PR_NONE {
+        return false
+    }
+    if let ir.Binary(op: ir.Rem, ty: rty, ..) = w.insts[at] {
+        rty == ty
+    } else {
+        false
+    }
+}
+
+fn match_sign_test(
+    w: ir.Body,
+    defs: List[u64],
+    consts: List[Option[u64]],
+    rem_signed: List[Option[ir.Int]],
+    cond: ir.ValueId,
+) -> Option[SignTest] {
+    let at = defs[ir.value_name(cond)]
+    if at == PR_NONE {
+        return None
+    }
+    let ir.Compare(op: op, ty: ty, left: l, right: r, ..) = w.insts[at] else {
+        return None
+    }
+    if !rw_signed(ty) {
+        return None
+    }
+    let lc = consts[ir.value_name(l)]
+    let rc = consts[ir.value_name(r)]
+    let st = if rc == Some(0) {
+        match op {
+            ir.Lt => Some(SignTest(value: l, ty: ty, is_neg: true, on_yes: true)),
+            ir.Ge => Some(SignTest(value: l, ty: ty, is_neg: true, on_yes: false)),
+            ir.Gt => Some(SignTest(value: l, ty: ty, is_neg: false, on_yes: true)),
+            ir.Le => Some(SignTest(value: l, ty: ty, is_neg: false, on_yes: false)),
+            ir.Eq | ir.Ne => None,
+        }
+    } else if lc == Some(0) {
+        match op {
+            ir.Gt => Some(SignTest(value: r, ty: ty, is_neg: true, on_yes: true)),
+            ir.Le => Some(SignTest(value: r, ty: ty, is_neg: true, on_yes: false)),
+            ir.Lt => Some(SignTest(value: r, ty: ty, is_neg: false, on_yes: true)),
+            ir.Ge => Some(SignTest(value: r, ty: ty, is_neg: false, on_yes: false)),
+            ir.Eq | ir.Ne => None,
+        }
+    } else if rc == Some(int.U64_MAX) {
+        match op {
+            ir.Le => Some(SignTest(value: l, ty: ty, is_neg: true, on_yes: true)),
+            ir.Gt => Some(SignTest(value: l, ty: ty, is_neg: true, on_yes: false)),
+            ir.Eq | ir.Ne | ir.Lt | ir.Ge => None,
+        }
+    } else if lc == Some(int.U64_MAX) {
+        match op {
+            ir.Ge => Some(SignTest(value: r, ty: ty, is_neg: true, on_yes: true)),
+            ir.Lt => Some(SignTest(value: r, ty: ty, is_neg: true, on_yes: false)),
+            ir.Eq | ir.Ne | ir.Le | ir.Gt => None,
+        }
+    } else {
+        None
+    }?
+    if !is_sign_extended(w, defs, consts, rem_signed, st.value, st.ty) {
+        return None
+    }
+    // `(-x) < 0` matches `x > 0` only when `x != I_MIN`. A signed remainder never equals `I_MIN`.
+    if !st.is_neg && !is_signed_rem_of(w, defs, rem_signed, st.value, st.ty) {
+        return None
+    }
+    Some(st)
+}
+
+fn match_unit_adjust(
+    w: ir.Body,
+    defs: List[u64],
+    consts: List[Option[u64]],
+    rem_signed: List[Option[ir.Int]],
+    adj_val: ir.ValueId,
+    base: ir.ValueId,
+) -> Option[UnitAdjust] {
+    let mut inner = adj_val
+    let mut narrow: Option[ir.Int] = None
+    let at = defs[ir.value_name(inner)]
+    if at == PR_NONE {
+        return None
+    }
+    if let ir.Binary(
+        op: ir.Shl,
+        ty: nty,
+        left: x,
+        right: by,
+        fail: None,
+        ..,
+    ) = w.insts[at] && rw_signed(nty) && nty != ir.I64 && consts[ir.value_name(by)] == Some(0) {
+        if !is_sign_extended(w, defs, consts, rem_signed, base, nty) {
+            return None
+        }
+        narrow = Some(nty)
+        inner = x
+    }
+    let inner_at = defs[ir.value_name(inner)]
+    if inner_at == PR_NONE {
+        return None
+    }
+    let ir.Binary(op: op, ty: ty, left: l, right: r, fail: None, ..) = w.insts[inner_at] else {
+        return None
+    }
+    if ty != ir.I64 && ty != ir.U64 {
+        return None
+    }
+    let add_one = if op == ir.Sub && l == base {
+        let rc = consts[ir.value_name(r)]
+        if rc == Some(1) {
+            false
+        } else if rc == Some(int.U64_MAX) {
+            true
+        } else {
+            return None
+        }
+    } else if op == ir.Add && (l == base || r == base) {
+        let other = if l == base {
+            r
+        } else {
+            l
+        }
+        let oc = consts[ir.value_name(other)]
+        if oc == Some(1) {
+            true
+        } else if oc == Some(int.U64_MAX) {
+            false
+        } else {
+            return None
+        }
+    } else {
+        return None
+    }
+    Some(UnitAdjust(base: base, add_one: add_one, narrow: narrow))
+}
+
+fn pure_adj_block(w: ir.Body, blk: u64) -> bool {
+    let range = w.blocks[blk].insts
+    if range.len > 4 {
+        return false
+    }
+    for i in int.widen(range.start) .. ir.end(range) {
+        match w.insts[i] {
+            ir.Const(..) => {}
+            ir.Binary(op: ir.Add | ir.Sub | ir.Shl, fail: None, ..) => {}
+            ir.Literal(..)
+                | ir.Binary(..)
+                | ir.Compare(..)
+                | ir.Place(..)
+                | ir.Read(..)
+                | ir.Locate(..)
+                | ir.Store(..)
+                | ir.Drop(..)
+                | ir.Tick(..)
+                | ir.Call(..) => return false,
+        }
+    }
+    true
+}
+
+fn sign_branch_arm(
+    w: ir.Body,
+    incoming: List[u64],
+    head: u64,
+    edge_id: ir.EdgeId,
+    allow_work: bool,
+) -> Option[(u64, u64, ir.ValueId)] {
+    let e = w.edges[int.widen(edge_id.id)]
+    if e.args.len == 1 {
+        let join: u64 = int.widen(e.target.id)
+        if join == head {
+            return None
+        }
+        return Some((PR_NONE, join, w.pool[int.widen(e.args.start)]))
+    }
+    if e.args.len != 0 {
+        return None
+    }
+    let arm: u64 = int.widen(e.target.id)
+    if arm == 0 || arm == head || incoming[arm] != 1 || w.blocks[arm].params.len != 0 {
+        return None
+    }
+    let ir.Jump(out) = w.blocks[arm].term else {
+        return None
+    }
+    if allow_work {
+        if !pure_adj_block(w, arm) {
+            return None
+        }
+    } else if w.blocks[arm].insts.len != 0 {
+        return None
+    }
+    let out_e = w.edges[int.widen(out.id)]
+    if out_e.args.len != 1 {
+        return None
+    }
+    let join: u64 = int.widen(out_e.target.id)
+    if join == head || join == arm {
+        return None
+    }
+    Some((arm, join, w.pool[int.widen(out_e.args.start)]))
+}
+
+fn fact_fresh(mut w: ir.Body) -> ir.ValueId {
+    let v = ir.ValueId(id: w.values)
+    w.values += 1
+    v
+}
+
+fn emit_sign_adjust(
+    mut w: ir.Body,
+    mut insts: List[ir.Inst],
+    mut origins: List[ir.Origin],
+    test: SignTest,
+    adj: UnitAdjust,
+    target: Option[ir.ValueId],
+    origin: ir.Origin,
+) -> ir.ValueId {
+    let src_word = if test.is_neg {
+        test.value
+    } else {
+        let zero = fact_fresh(mut w)
+        let neg = fact_fresh(mut w)
+        ir.push(mut insts, ir.Const(result: zero, bits: 0))
+        ir.push(mut origins, origin)
+        ir.push(
+            mut insts,
+            ir.Binary(
+                op: ir.Sub,
+                ty: ir.I64,
+                result: neg,
+                left: zero,
+                right: test.value,
+                fail: None,
+            ),
+        )
+        ir.push(mut origins, origin)
+        neg
+    }
+    let c63 = fact_fresh(mut w)
+    ir.push(mut insts, ir.Const(result: c63, bits: 63))
+    ir.push(mut origins, origin)
+    let shift_ty = if adj.add_one {
+        ir.U64
+    } else {
+        ir.I64
+    }
+    let delta = fact_fresh(mut w)
+    ir.push(
+        mut insts,
+        ir.Binary(op: ir.Shr, ty: shift_ty, result: delta, left: src_word, right: c63, fail: None),
+    )
+    ir.push(mut origins, origin)
+    let sum_res = match (adj.narrow, target) {
+        (None, Some(v)) => v,
+        (None, None) | (Some(_), _) => fact_fresh(mut w),
+    }
+    ir.push(
+        mut insts,
+        ir.Binary(
+            op: ir.Add,
+            ty: ir.I64,
+            result: sum_res,
+            left: adj.base,
+            right: delta,
+            fail: None,
+        ),
+    )
+    ir.push(mut origins, origin)
+    if let Some(nty) = adj.narrow {
+        let c0 = fact_fresh(mut w)
+        ir.push(mut insts, ir.Const(result: c0, bits: 0))
+        ir.push(mut origins, origin)
+        let out = option.unwrap_or(target, fact_fresh(mut w))
+        ir.push(
+            mut insts,
+            ir.Binary(op: ir.Shl, ty: nty, result: out, left: sum_res, right: c0, fail: None),
+        )
+        ir.push(mut origins, origin)
+        out
+    } else {
+        sum_res
+    }
+}
+
+// Folds signed sign-bit unit adjustments (`if r < 0 { q +- 1 } else { q }`, or
+// `select_word` of the same) into a branchless shift-by-63 and add.
+pkg fn fold_sign_adjust(mut w: ir.Body, rem_signed: List[Option[ir.Int]]) -> bool {
+    let mut defs: List[u64] = ir.empty_list()
+    let mut consts: List[Option[u64]] = ir.empty_list()
+    if !fact_value_defs(w, mut defs, mut consts) {
+        return false
+    }
+    let nblocks = list.len(w.blocks)
+    let mut incoming: List[u64] = ir.empty_list()
+    ir.fill(mut incoming, nblocks, 0)
+    let reach = reached_blocks(w)
+    if nblocks > 0 {
+        incoming[0] += 1
+    }
+    for t in 0u64 .. nblocks {
+        let blk = w.blocks[t]
+        match blk.term {
+            ir.Jump(e) => {
+                incoming[int.widen(w.edges[int.widen(e.id)].target.id)] += 1
+            }
+            ir.Branch(yes: y, no: n, ..) => {
+                incoming[int.widen(w.edges[int.widen(y.id)].target.id)] += 1
+                incoming[int.widen(w.edges[int.widen(n.id)].target.id)] += 1
+            }
+            ir.Switch(arms: r, otherwise: o, ..) => {
+                for j in int.widen(r.start) .. ir.end(r) {
+                    incoming[int.widen(w.edges[int.widen(w.arms[j].edge.id)].target.id)] += 1
+                }
+                incoming[int.widen(w.edges[int.widen(o.id)].target.id)] += 1
+            }
+            ir.Raise(cleanup: Some(c), ..) => {
+                incoming[int.widen(c.id)] += 1
+            }
+            ir.Raise(cleanup: None, ..) | ir.Return(..) | ir.Propagate | ir.Unreachable => {}
+        }
+        for i in int.widen(blk.insts.start) .. ir.end(blk.insts) {
+            if let Some(f) = ir.fail_of(w, w.insts[i]) {
+                incoming[int.widen(f.id)] += 1
+            }
+        }
+    }
+    let mut branch_plans: List[Option[SignBranchPlan]] = ir.empty_list()
+    ir.fill(mut branch_plans, nblocks, None)
+    let mut select_plans: List[Option[SignSelectPlan]] = ir.empty_list()
+    ir.fill(mut select_plans, list.len(w.insts), None)
+    let mut dropped: List[bool] = ir.empty_list()
+    ir.fill(mut dropped, nblocks, false)
+    let mut any = false
+    for t in 0u64 .. nblocks {
+        if !reach[t] {
+            continue
+        }
+        let blk = w.blocks[t]
+        for i in int.widen(blk.insts.start) .. ir.end(blk.insts) {
+            let ir.Call(call: c) = w.insts[i] else {
+                continue
+            }
+            let row = w.calls[int.widen(c.id)]
+            let ir.Runtime(r) = row.callee else {
+                continue
+            }
+            if row.results.len != 1
+                || row.args.len != 3
+                || row.fail != None
+                || !ir.spelled(w, r, machine.SELECT_WORD) {
+                continue
+            }
+            let from: u64 = int.widen(row.args.start)
+            let (
+                ir.ByValue(cond),
+                ir.ByValue(v_yes),
+                ir.ByValue(v_no),
+            ) = (w.args[from], w.args[from + 1], w.args[from + 2]) else {
+                continue
+            }
+            let Some(st) = match_sign_test(w, defs, consts, rem_signed, cond) else {
+                continue
+            }
+            let (adj_val, base_val) = if st.on_yes {
+                (v_yes, v_no)
+            } else {
+                (v_no, v_yes)
+            }
+            let Some(adj) = match_unit_adjust(w, defs, consts, rem_signed, adj_val, base_val) else {
+                continue
+            }
+            select_plans[
+                i
+            ] = Some(SignSelectPlan(
+                test: st,
+                adj: adj,
+                result: w.pool[int.widen(row.results.start)],
+            ))
+            any = true
+        }
+        let ir.Branch(condition: cond, yes: e_yes, no: e_no) = blk.term else {
+            continue
+        }
+        let Some(st) = match_sign_test(w, defs, consts, rem_signed, cond) else {
+            continue
+        }
+        let (e_adj, e_base) = if st.on_yes {
+            (e_yes, e_no)
+        } else {
+            (e_no, e_yes)
+        }
+        let Some((b_adj, j_adj, v_adj)) = sign_branch_arm(w, incoming, t, e_adj, true) else {
+            continue
+        }
+        let Some((b_base, j_base, v_base)) = sign_branch_arm(w, incoming, t, e_base, false) else {
+            continue
+        }
+        if j_adj != j_base || w.blocks[j_adj].params.len != 1 {
+            continue
+        }
+        if b_adj != PR_NONE && b_adj == b_base {
+            continue
+        }
+        if b_adj != PR_NONE {
+            let base_def = defs[ir.value_name(v_base)]
+            let arm_r = w.blocks[b_adj].insts
+            if base_def != PR_NONE
+                && base_def >= int.widen(arm_r.start)
+                && base_def < ir.end(arm_r) {
+                continue
+            }
+        }
+        let Some(adj) = match_unit_adjust(w, defs, consts, rem_signed, v_adj, v_base) else {
+            continue
+        }
+        let cond_at = defs[ir.value_name(cond)]
+        let origin = if cond_at != PR_NONE {
+            w.origins[cond_at]
+        } else {
+            ir.origin(0, false, 0)
+        }
+        let join_param = if j_adj != 0 && j_adj != t && incoming[j_adj] == 2 {
+            Some(ir.param(w, j_adj, 0))
+        } else {
+            None
+        }
+        branch_plans[
+            t
+        ] = Some(SignBranchPlan(
+            test: st,
+            adj: adj,
+            join: j_adj,
+            join_param: join_param,
+            origin: origin,
+        ))
+        if b_adj != PR_NONE {
+            dropped[b_adj] = true
+        }
+        if b_base != PR_NONE {
+            dropped[b_base] = true
+        }
+        any = true
+    }
+    if !any {
+        return false
+    }
+    let mut insts: List[ir.Inst] = ir.empty_list()
+    let mut origins: List[ir.Origin] = ir.empty_list()
+    for t in 0u64 .. nblocks {
+        let start = list.len(insts)
+        if dropped[t] {
+            w.blocks[t].insts = pk_range(start, start)
+            w.blocks[t].term = ir.Unreachable
+            continue
+        }
+        let range = w.blocks[t].insts
+        for i in int.widen(range.start) .. ir.end(range) {
+            if let Some(sp) = select_plans[i] {
+                let _ = emit_sign_adjust(
+                    mut w,
+                    mut insts,
+                    mut origins,
+                    sp.test,
+                    sp.adj,
+                    Some(sp.result),
+                    w.origins[i],
+                )
+            } else {
+                ir.push(mut insts, w.insts[i])
+                ir.push(mut origins, w.origins[i])
+            }
+        }
+        if let Some(bp) = branch_plans[t] {
+            let out = emit_sign_adjust(
+                mut w,
+                mut insts,
+                mut origins,
+                bp.test,
+                bp.adj,
+                bp.join_param,
+                bp.origin,
+            )
+            let edge = if option.is_some(bp.join_param) {
+                w.blocks[bp.join].params.len = 0
+                fresh_edge(mut w, bp.join, ir.empty_list())
+            } else {
+                fresh_edge(mut w, bp.join, [out])
+            }
+            w.blocks[t].term = ir.Jump(edge)
+        }
+        w.blocks[t].insts = pk_range(start, list.len(insts))
+    }
+    w.insts = take insts
+    w.origins = take origins
+    w = keep_reached(w, reached_blocks(w))
+    true
+}
+
+pkg fn simplify_sign_adjust(mut w: ir.Body) -> bool {
+    let mut rem_signed: List[Option[ir.Int]] = ir.empty_list()
+    ir.fill(mut rem_signed, int.widen(w.values), None)
+    for inst in w.insts {
+        if let ir.Binary(op: ir.Rem, ty: ty, result: v, ..) = inst && rw_signed(ty) {
+            rem_signed[ir.value_name(v)] = Some(ty)
+        }
+    }
+    let cmp_changed = simplify_compare_logic(mut w)
+    let sign_changed = fold_sign_adjust(mut w, rem_signed)
+    cmp_changed || sign_changed
 }
 
 fn rem_of(

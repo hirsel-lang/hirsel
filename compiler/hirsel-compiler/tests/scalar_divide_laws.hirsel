@@ -272,3 +272,321 @@ fn scalar_divide_zero_preserves_unknown_divisors_and_exceptional_edges() {
     let done = result.unwrap(lower.settled(take raw))
     assert(count_op(done, ir.Rem) == 1, graph.print(done))
 }
+
+fn floor_ref(x: i64, d: i64) -> i64 {
+    let q = x / d
+    let r = x % d
+    if r != 0 && (r < 0) != (d < 0) {
+        int.wrapping_sub(q, 1)
+    } else {
+        q
+    }
+}
+
+fn ceil_ref(x: i64, d: i64) -> i64 {
+    let q = x / d
+    let r = x % d
+    if r != 0 && (r < 0) == (d < 0) {
+        int.wrapping_add(q, 1)
+    } else {
+        q
+    }
+}
+
+fn euclid_ref(x: i64, d: i64) -> i64 {
+    let q = x / d
+    let r = x % d
+    if r < 0 {
+        if d > 0 {
+            int.wrapping_sub(q, 1)
+        } else {
+            int.wrapping_add(q, 1)
+        }
+    } else {
+        q
+    }
+}
+
+@test
+fn floor_and_ceil_divide_constants_fold_sign_adjust_at_all_signed_widths() {
+    let widths: List[
+        (String, i64, List[i64]),
+    ] = [
+        ("i8", 127i64, [-60i64, -7, -2, -1, 1, 2, 7, 60]),
+        ("i16", 32767i64, [-1440i64, -60, -7, -1, 1, 2, 7, 60, 1440]),
+        ("i32", 2147483647i64, [-146097i64, -1440, -60, -7, -1, 1, 2, 7, 60, 1440, 146097]),
+        ("i64", int.I64_MAX, [-146097i64, -1440, -60, -7, -1, 1, 2, 7, 60, 1440, 146097]),
+    ]
+    for (ty, top, divisors) in widths {
+        let low = -top - 1
+        for d in divisors {
+            for kind in ["div_floor", "div_ceil", "div_euclid"] {
+                let b = scalar_divide_body("fn f(x: \(ty)) -> \(ty) { int.\(kind)(x, \(d)) }\n")
+                if kind != "div_euclid" {
+                    assert(
+                        !has_select_word(b)
+                            && count_branches(b) == 0, "\(ty) \(kind)(\(d)):\n\(graph.print(b))",
+                    )
+                    if d != -1 && d != 1 {
+                        assert(
+                            count_compares(b) == 0
+                                && count_op(b, ir.Shr)
+                                    >= 1, "\(ty) \(kind)(\(d)):\n\(graph.print(b))",
+                        )
+                    }
+                }
+                let mut cases: List[(List[u64], u64, u64)] = []
+                for x in [
+                    low,
+                    low + 1,
+                    -61,
+                    -60,
+                    -59,
+                    -8,
+                    -7,
+                    -2,
+                    -1,
+                    0,
+                    1,
+                    2,
+                    7,
+                    59,
+                    60,
+                    61,
+                    top - 1,
+                    top,
+                ] {
+                    if x < low || x > top {
+                        continue
+                    }
+                    let word: u64 = int.truncate(x)
+                    if d == -1 && x == low {
+                        list.push(mut cases, ([word], 0, OVER))
+                    } else {
+                        let ans = if kind == "div_floor" {
+                            floor_ref(x, d)
+                        } else if kind == "div_ceil" {
+                            ceil_ref(x, d)
+                        } else {
+                            euclid_ref(x, d)
+                        }
+                        list.push(mut cases, ([word], int.truncate(ans), 0))
+                    }
+                }
+                scalar_divide_check(b, cases)
+            }
+        }
+    }
+}
+
+@test
+fn floor_divide_loop_shape_eliminates_branches_and_matches_oracle() {
+    let src =
+        #|fn f(n: u64) -> i64 {
+        #|    let mut acc = 0i64
+        #|    let mut x = -123456789i64
+        #|    for _i in 0u64 .. n {
+        #|        let m = int.div_floor(x, 60)
+        #|        let d = int.div_floor(x, 1440)
+        #|        let c = int.div_floor(x, 146097)
+        #|        acc = int.wrapping_add(acc, int.wrapping_add(int.wrapping_add(m, d), c))
+        #|        x = int.wrapping_add(x, 100003)
+        #|    }
+        #|    acc
+        #|}
+        #|
+    let b = scalar_divide_body(src)
+    assert(
+        count_compares(b) == 1
+            && !has_select_word(b)
+            && count_branches(b) == 1
+            && count_op(b, ir.Shr) >= 3,
+        graph.print(b),
+    )
+    let mut want = 0i64
+    let mut x = -123456789i64
+    for _ in 0u64 .. 17 {
+        want = int.wrapping_add(
+            want,
+            int.wrapping_add(
+                int.wrapping_add(floor_ref(x, 60), floor_ref(x, 1440)),
+                floor_ref(x, 146097),
+            ),
+        )
+        x = int.wrapping_add(x, 100003)
+    }
+    scalar_divide_check(b, [([0], 0, 0), ([17], int.truncate(want), 0)])
+}
+
+@test
+fn compare_logic_absorption_handles_order_lattice_and_preserves_mismatched_types() {
+    let cases = [
+        ("ne", "lt", "bitand", true, 1u64),
+        ("ne", "gt", "bitand", true, 1u64),
+        ("ne", "ne", "bitand", true, 1u64),
+        ("ge", "ne", "bitand", true, 1u64),
+        ("lt", "ge", "bitand", true, 0u64),
+        ("lt", "ge", "bitor", true, 0u64),
+    ]
+    for (op1, op2, comb, changed, want_cmps) in cases {
+        let mut w = rv_finish(load(
+            "graph v1\nvalues 5\nb0(v0):\n  v1 = const 0\n  v2 = \(op1) v0, v1\n  v3 = \(op2) v0, v1\n  v4 = \(comb) u64 v2, v3\n  return v4\n",
+        ))
+        let orig = clone(w)
+        assert(lower.simplify_compare_logic(mut w) == changed, graph.print(w))
+        assert(ir.validate(w, ir.After) == Ok(()), graph.print(w))
+        assert(count_op(w, ir.BitAnd) == 0 && count_op(w, ir.BitOr) == 0, graph.print(w))
+        if want_cmps == 0 {
+            assert(count_compares(w) == 2 || count_compares(w) == 0)
+        }
+        let samples: List[u64] = [MIN, minus(1), 0, 1, 42, int.truncate(int.I64_MAX)]
+        for sample in samples {
+            let mut vm1 = rn_vm()
+            let mut vm2 = rn_vm()
+            assert(
+                rn_body(mut vm1, [clone(orig)], 0, [sample])
+                    == rn_body(mut vm2, [clone(w)], 0, [sample]),
+            )
+        }
+    }
+    let mut swapped = rv_finish(load(
+        #|graph v1
+        #|values 5
+        #|b0(v0):
+        #|  v1 = const 0
+        #|  v2 = gt v1, v0
+        #|  v3 = ne v0, v1
+        #|  v4 = bitand u64 v2, v3
+        #|  return v4
+        #|
+        ,
+    ))
+    let swapped_orig = clone(swapped)
+    assert(lower.simplify_compare_logic(mut swapped))
+    assert(ir.validate(swapped, ir.After) == Ok(()) && count_op(swapped, ir.BitAnd) == 0)
+    let edge_samples: List[u64] = [MIN, minus(1), 0, 1]
+    for sample in edge_samples {
+        let mut vm1 = rn_vm()
+        let mut vm2 = rn_vm()
+        assert(
+            rn_body(mut vm1, [clone(swapped_orig)], 0, [sample])
+                == rn_body(mut vm2, [clone(swapped)], 0, [sample]),
+        )
+    }
+    let unwrap_cases: List[(String, u64)] = [("ne", 0), ("eq", 1), ("ne", 1), ("eq", 0)]
+    for (op, rhs) in unwrap_cases {
+        let mut b = rv_finish(load(
+            "graph v1\nvalues 5\nb0(v0):\n  v1 = const 0\n  v2 = lt v0, v1\n  v3 = const \(rhs)\n  v4 = \(op) u64 v2, v3\n  return v4\n",
+        ))
+        let b_orig = clone(b)
+        assert(lower.simplify_compare_logic(mut b))
+        assert(ir.validate(b, ir.After) == Ok(()))
+        for sample in edge_samples {
+            let mut vm1 = rn_vm()
+            let mut vm2 = rn_vm()
+            assert(
+                rn_body(mut vm1, [clone(b_orig)], 0, [sample])
+                    == rn_body(mut vm2, [clone(b)], 0, [sample]),
+            )
+        }
+    }
+    let mut mismatch = rv_finish(load(
+        #|graph v1
+        #|values 5
+        #|b0(v0):
+        #|  v1 = const 0
+        #|  v2 = lt i32 v0, v1
+        #|  v3 = ne v0, v1
+        #|  v4 = bitand u64 v2, v3
+        #|  return v4
+        #|
+        ,
+    ))
+    assert(!lower.simplify_compare_logic(mut mismatch))
+    assert(count_op(mismatch, ir.BitAnd) == 1)
+    let mut vm = rn_vm()
+    assert(rn_body(mut vm, [take mismatch], 0, [0x0000_0001_0000_0000]) == Some([0]))
+}
+
+@test
+fn sign_adjust_fold_rejects_unsigned_non_sign_extended_checked_and_general_gt_zero() {
+    for ty in ["u8", "u16", "u32", "u64"] {
+        let mut w = rv_finish(load(
+            "graph v1\nvalues 7\nb0(v0, v1):\n  v2 = const 0\n  v3 = lt \(ty) v0, v2\n  v4 = const 1\n  v5 = sub u64 v1, v4\n  v6 = call rt.select_word (v3, v5, v1)\n  return v6\n",
+        ))
+        assert(!lower.simplify_sign_adjust(mut w))
+        assert(has_select_word(w))
+    }
+    for ty in ["i8", "i16", "i32"] {
+        let mut w = rv_finish(load(
+            "graph v1\nvalues 7\nb0(v0, v1):\n  v2 = const 0\n  v3 = lt \(ty) v0, v2\n  v4 = const 1\n  v5 = sub v1, v4\n  v6 = call rt.select_word (v3, v5, v1)\n  return v6\n",
+        ))
+        assert(!lower.simplify_sign_adjust(mut w), "narrow \(ty) param is not sign-extended")
+        assert(has_select_word(w))
+        scalar_divide_check(w, [([minus(1), 10], 9, 0), ([1, 10], 10, 0)])
+    }
+    let mut gt_general = rv_finish(load(
+        #|graph v1
+        #|values 7
+        #|b0(v0, v1):
+        #|  v2 = const 0
+        #|  v3 = gt v0, v2
+        #|  v4 = const 1
+        #|  v5 = sub v1, v4
+        #|  v6 = call rt.select_word (v3, v5, v1)
+        #|  return v6
+        #|
+        ,
+    ))
+    assert(!lower.simplify_sign_adjust(mut gt_general), "general r > 0 fails at I64_MIN")
+    let mut vm_gt = rn_vm()
+    assert(rn_body(mut vm_gt, [take gt_general], 0, [MIN, 10]) == Some([10]))
+    let mut checked_sub = rv_finish(load(
+        #|graph v1
+        #|values 7
+        #|b0(v0, v1):
+        #|  v2 = const 0
+        #|  v3 = lt v0, v2
+        #|  v4 = const 1
+        #|  branch v3, b1, b2(v1)
+        #|b1:
+        #|  v5 = sub v1, v4 fail b3
+        #|  jump b2(v5)
+        #|b2(v6):
+        #|  return v6
+        #|b3:
+        #|  propagate
+        #|
+        ,
+    ))
+    assert(!lower.simplify_sign_adjust(mut checked_sub), "checked sub must keep trap")
+    let mut vm_chk = rn_vm()
+    assert(rn_body(mut vm_chk, [clone(checked_sub)], 0, [minus(1), MIN]) == None)
+    let mut vm_chk_ok = rn_vm()
+    assert(rn_body(mut vm_chk_ok, [take checked_sub], 0, [0, MIN]) == Some([MIN]))
+    let dyn_floor = scalar_divide_body("fn f(x: i64, d: i64) -> i64 { int.div_floor(x, d) }\n")
+    scalar_divide_check(
+        dyn_floor,
+        [
+            ([minus(7), 3], minus(3), 0),
+            ([7, minus(3)], minus(3), 0),
+            ([minus(7), minus(3)], 2, 0),
+            ([MIN, 60], int.truncate(floor_ref(int.I64_MIN, 60)), 0),
+            ([MIN, minus(60)], int.truncate(floor_ref(int.I64_MIN, -60)), 0),
+            ([7, 0], 0, ZERO_DIV),
+            ([MIN, ALL], 0, OVER),
+        ],
+    )
+    let dyn_ceil = scalar_divide_body("fn f(x: i64, d: i64) -> i64 { int.div_ceil(x, d) }\n")
+    scalar_divide_check(
+        dyn_ceil,
+        [
+            ([7, 3], 3, 0),
+            ([minus(7), 3], minus(2), 0),
+            ([7, minus(3)], minus(2), 0),
+            ([minus(7), minus(3)], 3, 0),
+            ([7, 0], 0, ZERO_DIV),
+            ([MIN, ALL], 0, OVER),
+        ],
+    )
+}
