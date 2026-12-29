@@ -8,11 +8,11 @@ row runs.
 
 [The Hirsel driver](hirsel/main.hirsel) imports the pinned `hirsel.ai/image_core`
 archive (`package/image_core.hpkg`, from `hirsel-lang/codecs` rev
-`2510f44cddfd4c77d0206d79f2c26faa01cf1235`, root
-`sha256:1c506b46e3f4c95b88eddcd4bf9fb44bf317ca52a9f74fd4f31e8c180fd84fba`) and
+`1b385057f2f1ff1ee8bec66bfeec8cb00c7c0b4d`, root
+`sha256:807b7d22a9f65274861a4bf8791f05f80560a1915ba3fb09727133356da122e7`) and
 exercises `encode_qoi` and `decode_qoi` (`image_core/qoi.hirsel`, SWAR 64-entry
-pixel hash `qoi_hash`, SIMD run scan, 8-byte unrolled RLE fill, and delta/luma
-op dispatch).
+pixel hash `qoi_hash`, SIMD run scan, 32-byte run fill, and delta/luma op
+dispatch).
 
 [The C driver](peer.c) calls
 [phoboslab/qoi](https://github.com/phoboslab/qoi/tree/ffb2d2cb74a1de60819b21b939f7209aa53e91c1)
@@ -68,23 +68,24 @@ file reads, corpus unpacking, output concatenation and SHA-256 hashing stay
 outside the counter window.
 
 Medians across measured pairs 1–5 in [measurements.tsv](measurements.tsv)
-(excluding warmup pair 0):
+(excluding warmup pair 0), on an i9-13900 P-core with the peer built by
+clang 21.1.8:
 
 | Row | Units | Hirsel insn/px | Peer insn/px | Hirsel cyc/px | Peer cyc/px | Hirsel ns/px | Peer ns/px |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `encode-ui` | 12,582,912 px | 15.09 | 55.63 | 4.86 | 19.17 | 1.60 | 6.12 |
-| `encode-gradient` | 12,582,912 px | 83.44 | 78.79 | 29.26 | 31.87 | 9.91 | 10.93 |
-| `encode-noisy` | 8,912,896 px | 84.59 | 79.68 | 25.95 | 26.25 | 8.56 | 8.86 |
-| `encode-sprites` | 7,864,320 px | 17.46 | 55.98 | 5.05 | 12.63 | 1.50 | 3.68 |
-| `decode-ui` | 12,582,912 px | 15.69 | 20.89 | 4.07 | 8.76 | 1.85 | 3.60 |
-| `decode-gradient` | 12,582,912 px | 72.44 | 55.26 | 27.29 | 21.69 | 9.37 | 7.84 |
-| `decode-noisy` | 8,912,896 px | 71.19 | 54.01 | 19.91 | 16.54 | 6.29 | 5.68 |
-| `decode-sprites` | 7,864,320 px | 17.32 | 21.98 | 7.13 | 9.96 | 2.36 | 3.88 |
+| `encode-ui` | 12,582,912 px | 14.99 | 55.63 | 3.48 | 11.16 | 1.10 | 3.48 |
+| `encode-gradient` | 12,582,912 px | 82.44 | 78.79 | 19.59 | 21.17 | 6.66 | 7.25 |
+| `encode-noisy` | 8,912,896 px | 83.59 | 79.68 | 14.60 | 15.95 | 4.94 | 5.54 |
+| `encode-sprites` | 7,864,320 px | 17.35 | 55.98 | 5.08 | 11.78 | 1.51 | 3.53 |
+| `decode-ui` | 12,582,912 px | 8.91 | 20.89 | 2.87 | 5.48 | 1.47 | 2.39 |
+| `decode-gradient` | 12,582,912 px | 39.88 | 55.26 | 11.56 | 13.99 | 4.03 | 4.94 |
+| `decode-noisy` | 8,912,896 px | 37.70 | 54.01 | 6.91 | 9.38 | 2.48 | 3.44 |
+| `decode-sprites` | 7,864,320 px | 10.17 | 21.98 | 2.73 | 6.43 | 0.84 | 2.25 |
 
 ## Admitted vein
 
-Profiling `qoi-image-codec/decode-gradient` (`1.311x` instructions, `1.258x`
-cycles vs `phoboslab/qoi`) and `qoi-image-codec/decode-noisy` (`1.318x`
+At `image_core` rev `2510f44`, profiling `qoi-image-codec/decode-gradient`
+(`1.311x` instructions, `1.258x` cycles vs `phoboslab/qoi`) and `qoi-image-codec/decode-noisy` (`1.318x`
 instructions, `1.204x` cycles) isolated `x64-u32-high-mask-wide-and`
 (`tools/perf/mine/veins/x64-u32-high-mask-wide-and/`), from `qoi_add` and
 `QOI_OP_RGB` inside `decode_qoi_inner`. On `x86-64`, `u32 & 0xff00ff00` and
