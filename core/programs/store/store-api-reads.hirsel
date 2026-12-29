@@ -33,7 +33,7 @@ pub opaque type ReadList: shareable + send {
 type LookupScope: shareable + send {
     store: StoreId,
     handles: List[ReadHandle],
-    catalog: pages.PageTree,
+    parents: Result[Map[u32, String], Error],
     per_row: u64,
     observe: bool
 }
@@ -238,6 +238,7 @@ fn charge_read(mut l: Lookup, store: StoreId, id: u32, kind: ReadKind) -> Result
             && held.kind == kind
             && types.same(held.store.hi, held.store.lo, store.hi, store.lo) {
             listed = true
+            break
         }
     }
     if !listed {
@@ -254,13 +255,17 @@ fn charge_read(mut l: Lookup, store: StoreId, id: u32, kind: ReadKind) -> Result
 // The scope of one statement's lookups: the staged roots now, which hold every
 // collection declared above it, and the base for former tables.
 fn lookup_scope(d: Declare, reads: ReadList) -> Arc[LookupScope] {
-    arc
-        .new(LookupScope(
+    let observe = d.plan.evolution.planning && d.plan.evolution.validate
+    arc.new(LookupScope(
         store: d.plan.store,
         handles: clone(reads.handles),
-        catalog: pages.share_page_tree(d.plan.schema.roots.catalog),
+        parents: if observe {
+            lookup_parents(d.plan.schema.roots.catalog, reads.handles)
+        } else {
+            Ok(map.new())
+        },
         per_row: reads.per_row,
-        observe: d.plan.evolution.planning && d.plan.evolution.validate,
+        observe,
     ))
 }
 
@@ -418,7 +423,7 @@ fn observe_evolution_lookup(
             let shown = if handle.id == handle.table {
                 take name
             } else {
-                let parent = index_parent_name(l.scope.catalog, handle.table)?
+                let parent = index_parent_name(l.scope, handle.table)?
                 string.from("\(parent).\(name)")
             }
             map.insert(mut l.observed, (take shown, clone(key)), ())
@@ -428,20 +433,51 @@ fn observe_evolution_lookup(
     Ok(())
 }
 
-fn index_parent_name(tree: pages.PageTree, id: u32) -> Result[String, Error] {
-    let found = catalog_descriptions(tree)?
-    for item in found {
-        if item.id == id {
-            return Ok(clone(item.name))
+fn lookup_parents(
+    tree: pages.PageTree,
+    handles: List[ReadHandle],
+) -> Result[Map[u32, String], Error] {
+    let mut names: Map[u32, String] = map.new()
+    for handle in handles {
+        if handle.table == handle.id || map.contains(names, handle.table) {
+            continue
         }
+        let Some(owner) = view handle.catalog_key.owner else {
+            return Error(Stale(handle.table))
+        }
+        let Some(raw) = pages.get_page_row(tree, owner.key) else {
+            return Error(Stale(handle.table))
+        }
+        if indexes.decode_catalog_row(owner.key, raw)?.id != handle.table {
+            return Error(Stale(handle.table))
+        }
+        map.insert(mut names, handle.table, catalog.catalog_collection_name(owner.key)?)
     }
-    Error(Stale(id))
+    Ok(take names)
 }
 
-fn count_lookup_row(mut lookup_counts: LookupCounts, reads: LookupReads) {
-    for ((name, key), _) in reads {
-        let n = option.copied(map.get(lookup_counts, (clone(name), clone(key))))
-        map.insert(mut lookup_counts, (clone(name), clone(key)), history.size_or(n, 0) + 1u64)
+fn index_parent_name(scope: LookupScope, id: u32) -> Result[View[String], Error] in scope {
+    match view scope.parents {
+        Ok(names) => match map.get(names, id) {
+            Some(name) => Ok(view name),
+            None => Error(Stale(id)),
+        },
+        Error(problem) => Error(clone(problem)),
+    }
+}
+
+fn count_lookup_row(mut lookup_counts: LookupCounts, take reads: LookupReads) {
+    for take (take key, _) in take reads {
+        let counted = map.update(
+            mut lookup_counts,
+            key,
+            scoped fn(mut n: u64) {
+                n += 1
+            },
+        )
+        if option.is_none(counted) {
+            map.insert(mut lookup_counts, take key, 1u64)
+        }
     }
 }
 
@@ -460,9 +496,9 @@ fn lookup_fan_in(lookup_counts: LookupCounts) -> List[LookupFanIn] {
             )
         }
     }
-    let mut found: List[LookupFanIn] = list.new()
-    for (_, peak) in peaks {
-        list.push(mut found, clone(peak))
+    let mut found: List[LookupFanIn] = list.with_capacity(map.len(peaks))
+    for take (_, take peak) in take peaks {
+        list.push(mut found, take peak)
     }
     list.sort(
         mut found,

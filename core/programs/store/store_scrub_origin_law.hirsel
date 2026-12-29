@@ -176,3 +176,285 @@ fn scrub_begun_mid_cut(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), 
     }
     close(take db)
 }
+
+@test
+fn scrub_retired_ranges_keep_round_evidence(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let path = disk_test_directory(d)
+    let options = io_options()
+    let mut db = open_funded(tasks, path, c, r, options)?
+    let _ = law_table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let t = table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    scrub_fill(mut db, t, 128, 0)?
+    let _ = checkpoint(mut db)?
+    let mut pace = begin_upkeep_scrub(db, 100, 1000, 1048576)?
+    let clean = scrub_pacer_step(mut pace, mut db, 100)?
+    let Some(row) = clean.completed else {
+        fail("expected one complete tour")
+    }
+    let Some(
+        ScrubRecord(progress: Some(take proof), ..),
+    ) = read_scrub_record(path, db.store)? else {
+        fail("expected a stored proof")
+    }
+    let mut cut = clone(proof)
+    for end in [2u64, 3u64, 5u64, 6u64, 8u64] {
+        let mut segments: List[(u64, u64)] = [(2u64, 72u64), (5u64, 72u64), (8u64, 100u64)]
+        cut.through = Some((end, 81))
+        let bounded = scrub_bound_segments(mut segments, cut)
+        if end == 2 {
+            assert(bounded && segments == [(2, 81)])
+        } else if end == 5 {
+            assert(bounded && segments == [(2, 72), (5, 81)])
+        } else {
+            assert(!bounded && segments == [(2, 72), (5, 72), (8, 100)])
+        }
+    }
+
+    // Retire the last survivors between selecting a recheck and starting it.
+    scrub_fill(mut db, t, 128, 1)?
+    let _ = checkpoint(mut db)?
+    let _ = checkpoint(mut db)?
+    let (packs, _, _, _) = scrub_inventory(db)?
+    let mut retired: List[u64] = list.new()
+    for i in 0 .. list.len(proof.blocks) {
+        let block = proof.blocks[i]
+        if block.kind == Pack {
+            let mut live = false
+            for pack in packs {
+                if pack.seq >= block.first && pack.seq <= block.last {
+                    live = true
+                }
+            }
+            if !live {
+                list.push(mut retired, i)
+            }
+        }
+    }
+    assert(list.len(retired) != 0)
+    pace.phase = Idle(RecheckRanges(ScrubRecheck(proof: take proof, ranges: take retired)))
+    pace.next_due_ms = 101
+    let refreshed = scrub_pacer_step(mut pace, mut db, 101)?
+    assert(refreshed.stepped && !refreshed.status.active && refreshed.completed == None)
+    close(take db)?
+    let mut reopened = open_funded(tasks, path, c, r, options)?
+    let mut rested = begin_upkeep_scrub(reopened, 102, 1000, 1)?
+    let step = scrub_pacer_step(mut rested, mut reopened, 102)?
+    assert(
+        !step.stepped && step.status.next_due_ms == 1100 && step.status.last_clean_ms == Some(100),
+    )
+    assert(option.unwrap(scrub_history(reopened)?).last_clean_round == Some(row))
+    close(take reopened)
+}
+
+@test
+fn scrub_upkeep_reports_repair_refusals(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let path = disk_test_directory(d)
+    let mut db = open_funded(tasks, path, c, r, io_options())?
+    let _ = law_table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let t = table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    scrub_fill(mut db, t, 128, 0)?
+    let _ = checkpoint(mut db)?
+    let (seq, _) = repair_listing(db, path)?
+    let _ = repair_damage_first_frame(path, seq)?
+    let generation = db.accounting.checkpointed
+    db.accounting.checkpointed = 18446744073709551615u64
+    let mut pace = begin_upkeep_scrub(db, 100, 1000, 1048576)?
+    let Error(Limit(Ids)) = scrub_pacer_step(mut pace, mut db, 100) else {
+        fail("a failed repairing cut must reach the upkeep caller")
+    }
+    assert(pace.total_faults != 0 && repair_status(mut db).damaged != 0)
+    db.accounting.checkpointed = generation
+    assert(option.is_some(scrub_repair(mut db)?))
+    close(take db)
+}
+
+type ScrubInjection: key + shareable + send = PassIo | FailStat | FailRead | FailJournal
+
+type ScrubIoProbe: send {
+    control: Latest[(ScrubInjection, bool)],
+    history: Option[u64],
+    closes: u64,
+    dropped: u64,
+}
+
+fn scrub_probe_receive(
+    mut server: core.Served[DirOp],
+    mut files: Map[u64, HostFile],
+    next_id: u64,
+    mut probe: ScrubIoProbe,
+) -> Option[Call[DirOp]] waits {
+    while let Some(take call) = provide.next(mut server) forever {
+        let op = provide.dir_op(call)
+        let control = latest.read(probe.control)
+        let fault = control.0
+        if let Open(path: width, mode: Read, ..) = op {
+            let mut raw: Bytes = list.with_capacity(width)
+            provide.payload(call, 1, mut raw)
+            let name = result.unwrap(string.from_utf8(take raw))
+            if name == "SCRUB" {
+                probe.history = Some(next_id)
+            } else if fault == FailJournal && string.starts_with(name, "j-") {
+                fd_proxy_reply(mut server, take call, Failed(Denied))
+                continue
+            }
+        }
+        if let StatFile(file: id) = op && fault == FailStat && probe.history == Some(id) {
+            fd_proxy_reply(mut server, take call, Failed(Denied))
+            continue
+        }
+        if let ReadAt(file: id, ..) = op && fault == FailRead && probe.history == Some(id) {
+            fd_proxy_reply(mut server, take call, Failed(Denied))
+            continue
+        }
+        if let Close(file: id) = op {
+            if probe.history == Some(id) {
+                probe.history = None
+            }
+            if control.1 {
+                probe.closes += 1
+            }
+        }
+        if let Released(id) = op && control.1 && map.contains(files, id) {
+            probe.dropped += 1
+        }
+        return Some(take call)
+    }
+    None
+}
+
+fn scrub_probe_run(take proxy: FdCountProxy, take input: ScrubIoProbe) -> (u64, u64) waits {
+    let mut probe = take input
+    serve_fd_proxy_with(take proxy, false, mut probe, scrub_probe_receive)
+    (probe.closes, probe.dropped)
+}
+
+@test
+fn scrub_and_recovery_close_failed_inputs(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let backing = disk_test_directory(d)
+    let (path, port) = provide.dir(bytes 2097152)
+    let counts = latest.new(arc.new((0u64, 0u64)))
+    let control = latest.new(arc.new((PassIo, false)))
+    let server = task.spawn(
+        tasks,
+        bytes 8388608,
+        FdCountProxy(backing, port: take port, counts: latest.handle(counts)),
+        ScrubIoProbe(control: latest.handle(control), history: None, closes: 0, dropped: 0),
+        scrub_probe_run,
+    )
+    let mut db = open_funded(tasks, path, c, r, io_options())?
+    let _ = law_table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let t = table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    scrub_fill(mut db, t, 128, 0)?
+    let _ = checkpoint(mut db)?
+    let mut pace = begin_upkeep_scrub(db, 100, 1, 1048576)?
+    for now in [100u64, 101u64] {
+        let step = scrub_pacer_step(mut pace, mut db, now)?
+        assert(option.is_some(step.completed) && step.status.last_clean_ms == Some(now))
+    }
+    let baseline = latest.read(counts).0
+    let original = manifest.disk_read_paged_file(
+        backing,
+        "SCRUB",
+        manifest.SCRUB_HISTORY_FILE_LIMIT,
+    )?
+    for fault in [FailStat, FailRead] {
+        latest.publish(control, arc.new((fault, true)))
+        let Error(Io(Denied)) = scrub_pacer_step(mut pace, mut db, 102) else {
+            fail("a failed SCRUB read must abort the save")
+        }
+        assert(latest.read(counts).0 == baseline)
+        let saved = manifest.disk_read_paged_file(
+            backing,
+            "SCRUB",
+            manifest.SCRUB_HISTORY_FILE_LIMIT,
+        )?
+        assert(saved == original)
+    }
+    latest.publish(control, arc.new((PassIo, true)))
+    let retry = scrub_pacer_step(mut pace, mut db, 102)?
+    assert(option.unwrap(retry.completed).round == 3)
+    let (seq, _) = repair_listing(db, backing)?
+    let name = manifest.paged_pack_path(seq)?
+    let saved = manifest.disk_read_paged_file(backing, name, 67108864)?
+    let ctx = format.DiskContext(store: db.store, role: 3, seq)
+    for bad in [
+        b"bad",
+        list.filled(72, 0u8),
+        result.unwrap(format.disk_header_bytes(ctx, 0, 0, 1)),
+    ] {
+        manifest.disk_write_synced(backing, name, bad)?
+        let mut tour = begin_scrub_with_mode(mut db, Buffered)?
+        for i in 0 .. list.len(tour.packs) {
+            if tour.packs[i].seq == seq {
+                tour.position = i
+                break
+            }
+        }
+        let mut spent = 0u64
+        let Error(Corrupt(fault)) = scrub_next(mut tour, mut spent) else {
+            fail("invalid pack header accepted")
+        }
+        assert(fault.file == name && fault.offset == 0 && latest.read(counts).0 == baseline)
+    }
+    manifest.disk_write_synced(backing, name, saved)?
+    latest.publish(control, arc.new((PassIo, false)))
+    drop(take pace)
+    close(take db)?
+    latest.publish(control, arc.new((PassIo, true)))
+    let (id, record) = read_page_manifest_file(backing)?
+    assert(option.is_some(record.checkpoint))
+    for stage in 0u64 .. 3 {
+        let mut m = clone(record)
+        if stage == 0 {
+            m.pack_root.offset += 1
+        } else if stage == 1 {
+            latest.publish(control, arc.new((FailJournal, true)))
+        } else {
+            latest.publish(control, arc.new((PassIo, true)))
+            m.branches[0].roots.catalog.offset += 1
+        }
+        let mut repaired: Map[u64, ()] = map.new()
+        let attempt = select_page_manifest_repairing(
+            path,
+            id,
+            take m,
+            c,
+            1000000,
+            list.new(),
+            None,
+            mut repaired,
+            true,
+        )
+        if stage == 1 {
+            let Error(Io(Denied)) = attempt else {
+                fail("journal prefix error lost")
+            }
+        } else {
+            let Error(Corrupt(_)) = attempt else {
+                fail("invalid checkpoint reference accepted")
+            }
+        }
+        assert(latest.read(counts).0 == 0)
+    }
+    drop(take path)
+    let Ok((closed, dropped)) = task.join(take server) else {
+        fail("scrub file probe failed")
+    }
+    assert(closed >= 8 && dropped == 0)
+    Ok(())
+}

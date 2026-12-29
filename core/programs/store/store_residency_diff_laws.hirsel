@@ -237,6 +237,7 @@ fn test_l109_differences_across_residency(
     r: Random,
     tasks: Tasks,
 ) -> Result[(), Error] waits {
+    tiered_diff_pin_limits(disk_test_directory(d), c, r, tasks)?
     let directory = disk_test_directory(d)
     let (opened, fixture) = residency_diff_open(directory, c, r, tasks)?
     let mut db = take opened
@@ -345,6 +346,69 @@ fn test_l109_tiered_pages_refuse_every_short_bound(
             expected,
             "L109: the first page that fits holds the literal difference",
         )?
+    }
+    close(take db)
+}
+
+fn diff_grant_proxy(
+    take inbox: Receiver[pager.PagerCommand],
+    take outlet: pager.PagerPort,
+    grant: pager.TieredReaderGrant,
+) waits {
+    while let Ok((take message, _)) = channel.receive(inbox) forever {
+        if let PagerReserve(_, answer) = view message {
+            let _ = channel.try_send(answer, Ok(arc.new(grant)))
+        } else {
+            let Ok(()) = pager.send_pager(outlet, take message) else {
+                fail("diff pager closed")
+            }
+        }
+    }
+}
+
+fn tiered_diff_pin_limits(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), Error] waits {
+    let mut db = tiered_repair_fill(tasks, d, c, r)?
+    let t = table(mut db, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+    let s = snapshot(db)
+    let low = catalog.prefix(t.id)?
+    let high = catalog.prefix(t.id + 1)?
+    let Error(
+        Full(Cache(leaf)),
+    ) = snapshot_collection_rows(DirectPages(d, db.store, 1), s, t.id, low, high, 1) else {
+        fail("one byte must not pin the leaf")
+    }
+    // Only the first value is inline. The next needs a separate blob frame.
+    let Some(real) = pager.pager_requests(db.pager) else {
+        fail("missing Tiered pager")
+    }
+    for room in [1u64, leaf.requested] {
+        let (port, inbox, _) = pager.pager_channel(1)
+        let proxy = task.spawn(
+            tasks,
+            bytes 1048576,
+            take inbox,
+            pager.share_port(real),
+            pager.TieredReaderGrant(store: db.store, opened: s.open, pin_bytes: room),
+            diff_grant_proxy,
+        )
+        let read_handle = open_reader(db.store, s.open, Some(take port), READER_PIN_MIN)?
+        let mut limit = 8u64
+        let result = tiered_diff_batch(ReaderPages(view read_handle), s, t.id, low, high, mut limit)
+        drop(take read_handle)
+        let Ok(()) = task.join(take proxy) else {
+            fail("diff grant proxy failed")
+        }
+        assert(limit == 1)
+        if room == 1 {
+            let Error(Full(Cache(cap))) = result else {
+                fail("the smallest diff batch must preserve a pin refusal")
+            }
+            assert(cap.requested == leaf.requested && cap.available == 1)
+        } else {
+            let (take rows, done) = result?
+            assert(!done && list.len(rows) == 1 && rows[0].0 == pager.log_key(t.id, 0)?)
+            assert(row_value(t.readers, t.id, rows[0].1)? == l96_blob_value(1, 32))
+        }
     }
     close(take db)
 }
