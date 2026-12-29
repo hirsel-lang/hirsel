@@ -262,8 +262,6 @@ type Catalog: send {
 
 type Sessions {
     catalog: Catalog,
-    by_id: Map[u64, Bytes],
-    by_key: Map[Bytes, u64],
     next_id: u64
 }
 
@@ -272,7 +270,6 @@ type Env {
     net: Net,
     options: store.Opening,
     sizing: PlaceSizing,
-    max_sessions: u64,
     sessions: u64,
     tasks: Tasks,
     clock: Clock,
@@ -1691,17 +1688,11 @@ fn declared[K, V](
     store.finish(mut d, take table)
 }
 
-fn open_sessions(
-    mut db: store.Db,
-    funded_records: u64,
-) -> Result[Option[(Sessions, platform.Tables)], platform.Refused] waits {
+fn open_sessions(mut db: store.Db) -> Result[(Sessions, platform.Tables), platform.Refused] waits {
     let mut d = store.declare_migrate(mut db) ?=> |e| Store(take e)
     let catalog = declare_sessions(mut d) ?=> |e| Store(take e)
     let tables = platform.declare_catalog(mut d, db)?
-    Ok(
-        load_sessions(mut db, take d, take catalog, take tables, funded_records)
-            ?=> |e| Store(take e),
-    )
+    Ok(load_sessions(mut db, take d, take catalog, take tables) ?=> |e| Store(take e))
 }
 
 /// The declaration of the host's session tables, without their handles.
@@ -1723,34 +1714,14 @@ fn load_sessions(
     take d: store.Declare,
     take catalog: Catalog,
     take tables: platform.Tables,
-    funded_records: u64,
-) -> Result[Option[(Sessions, platform.Tables)], store.Error] waits {
+) -> Result[(Sessions, platform.Tables), store.Error] waits {
     let _ = store.seal(mut db, take d)?
     let snap = store.snapshot(db)
     let next_id = match store.get(result.unwrap(store.reader(db)), snap, catalog.meta, NEXT_ID)? {
         Some(n) => n,
         None => 0u64
     }
-    let mut by_id: Map[u64, Bytes] = map.new()
-    let mut by_key: Map[Bytes, u64] = map.new()
-    let mut rows = store.scan(
-        result.unwrap(store.reader(db)),
-        snap,
-        catalog.sessions,
-        Unbounded,
-        Unbounded,
-    )?
-    while let Some((id, key)) = store.next(result.unwrap(store.reader(db)), mut rows)? {
-        if map.len(by_id) == funded_records {
-            return Ok(None)
-        }
-        map.insert(mut by_key, clone(key), id)
-        map.insert(mut by_id, id, clone(key))
-    }
-    Ok(Some((
-        Sessions(catalog: take catalog, by_id: take by_id, by_key: take by_key, next_id: next_id),
-        take tables,
-    )))
+    Ok((Sessions(catalog: take catalog, next_id: next_id), take tables))
 }
 
 fn open_host(
@@ -1771,81 +1742,21 @@ fn open_host(
         },
         Error(Denied | Exists | Closed | Other(..) | NoSpace) => return Error(Failed("host dir")),
     }
-    let Some(catalog) = catalog_options(options, platform.running_places_of(first)) else {
+    let Some(catalog) = catalog_options(options) else {
         return Error(LocalCapacity)
     }
     let mut db = match store.open(tasks, dir, clock, random, catalog) {
         Ok(take v) => take v,
-        Error(WindowsBacked(text)) => return Error(Failed(string.from(text))),
-        Error(
-            store.Held
-                | store.NotFound
-                | store.Corrupt(..)
-                | store.Unsupported(..)
-                | store.Io(..)
-                | store.Poisoned(..)
-                | store.JournalStopped(..)
-                | store.Full(..)
-                | store.Limit(..)
-                | store.Schema(..)
-                | store.Stale(..)
-                | store.Decode(..)
-                | store.Exists(..)
-                | store.Missing(..)
-                | store.Changed(..)
-                | store.Conflict(..)
-                | store.Undeclared(..)
-                | store.NoLevel(..)
-                | store.Behind(..)
-                | store.Gone(..)
-                | store.Unseen(..)
-                | store.Diverged(..)
-                | store.Foreign
-                | store.MigrationFault
-                | store.BelowFloor
-                | store.ExportDirectory
-                | store.Fenced(..)
-                | store.Lost
-                | store.Superseded(..)
-                | store.Undecided
-                | store.Declared(..)
-                | store.NotCurrent(..)
-                | store.Endpoint(..)
-                | store.HistoryMissing(..)
-                | store.Reclaimed(..)
-                | store.Retired
-                | store.PlaceRemoved
-                | store.Remote(..)
-                | store.Missed
-                | store.Tiered(..)
-                | store.NotReady(..)
-                | store.Drift(..)
-                | store.LimitsDiffer(..)
-                | store.Attached(..)
-                | store.Stream(..)
-                | store.Latched(..)
-                | store.UnsupportedDescribeVersion(..)
-                | store.PlanMismatch(..)
-                | store.ValidationFailed(..)
-                | store.NewStore(..)
-                | store.WindowOpen(..)
-                | store.IndexRevision(..),
-        ) => return Error(Failed(string.from("host store")))
+        Error(take e) => return Error(store_refused("host store: ", e)),
     }
-    let (sessions, tables) = match open_sessions(mut db, platform.running_places_of(first)) {
-        Ok(Some(take v)) => take v,
-        Ok(None) => {
-            let _ = store.close(take db);
-            return Error(Failed(
-                "host.places.running is below the number of sessions the catalog holds",
-            ))
-        },
+    let (sessions, tables) = match open_sessions(mut db) {
+        Ok(take v) => take v,
         Error(take why) => {
             let _ = store.close(take db);
             return Error(
                 match take why {
                     Invalid(take text) => Failed("host catalog: \(text)"),
-                    Store(e) => Failed(store_text("host catalog: ", e)),
+                    Store(e) => store_refused("host catalog: ", e),
                     platform.Full(..)
                         | platform.Busy(..)
                         | platform.QuotaBusy(..)
@@ -1901,7 +1812,7 @@ fn run_local[T: cross](take begin: Begin[T]) -> () waits {
         sessions: sessions,
         ..,
     ) = take partition
-    let funded_records = platform.running_places_of(host_policy)
+    let running_places = platform.running_places_of(host_policy)
     let (
         opened_host,
         listed_sessions,
@@ -1943,7 +1854,7 @@ fn run_local[T: cross](take begin: Begin[T]) -> () waits {
         seed,
         units,
         place_bytes,
-        funded_records,
+        running_places,
         shard_settings,
         tasks,
         clock,
@@ -1983,7 +1894,6 @@ fn run_local[T: cross](take begin: Begin[T]) -> () waits {
             net: net,
             options: take options,
             sizing,
-            max_sessions: funded_records,
             sessions: sessions,
             tasks: tasks,
             clock: clock,
