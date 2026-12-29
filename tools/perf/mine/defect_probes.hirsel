@@ -27,6 +27,8 @@ type Probe =
     | U32Sentinel
     | SentinelStore
     | DelimiterScan
+    | StringLengthRecheck
+    | ScalarEnumDrop
 
 fn pattern(bad: List[String], good: List[String]) -> Option[Probe] {
     Some(Sequence(bad: clone(bad), good: [clone(good)]))
@@ -46,6 +48,27 @@ fn split_width(op: String) -> Option[Probe] {
 
 fn probe(id: String) -> Option[Probe] {
     match id {
+        "x64-string-rechecks-length" => Some(StringLengthRecheck),
+        "x64-list-clone-shuffles" => pattern(
+            [
+                "movups&(%rbp,&),%xmm",
+                "!movups&(%rbp,&),%xmm",
+                "!shufps $0x4e,",
+                "!shufps $0x4e,",
+                "!movups %xmm&(%rbp,",
+                "!movups %xmm&(%rbp,",
+                "!add $0x20,",
+                "!sub $0x20,",
+                "!jne ",
+            ],
+            [
+                "vmovdqu 0x80(&),%ymm",
+                "!vmovdqu %ymm&,0x80(",
+                "!vmovdqu 0xa0(&),%ymm",
+                "!vmovdqu %ymm&,0xa0(",
+                "!cmpq $0x0,",
+            ],
+        ),
         "x64-utf8-tail-address" => pattern(
             ["lea 0x1(", "!cmp %", "!jae ", "!movzb& (%&,1)", "!and $0x3f,"],
             ["movzb& 0x1(%&,1)", "and $0x3f,"],
@@ -878,10 +901,7 @@ fn probe(id: String) -> Option[Probe] {
             ["mov&,%&8),%", "!mov 0x8(&),%", "!cmp ", "!jb "],
             ["shl $0x4", "mov&,%", "mov&,%"],
         ),
-        "scalar-enum-drop-call" => pattern(
-            ["cmpq $0x|test ", "je |jne ", "call ", "test %rdx"],
-            [],
-        ),
+        "scalar-enum-drop-call" => Some(ScalarEnumDrop),
         "scalar-list-decoded-by-call" => pattern(
             ["call ", "test %rdx", "add $0x1", "cmp "],
             ["rep movs|movdqu"],
@@ -1277,6 +1297,67 @@ fn called_body(rows: List[Instruction], call: u64, terms: List[String]) -> Optio
         return None
     }
     sequence(list.slice(rows, j, order.min(j + 12, list.len(rows))), terms, false)
+}
+
+fn scalar_enum_drop(rows: List[Instruction]) -> Option[(Verdict, String)] {
+    for i in 2u64 .. list.len(rows) {
+        if !string.starts_with(rows[i].text, "call ") || !sampled_near(rows, i - 2, i) {
+            continue
+        }
+        let Some(
+            stores,
+        ) = sequence(
+            list.slice(rows, i - 2, order.min(i + 5, list.len(rows))),
+            ["mov %&,%rdi", "!mov %&,%rsi", "!call ", "!mov %&,(", "!mov %&,0x8("],
+            false,
+        ) else {
+            continue
+        }
+        if let Some(
+            tag,
+        ) = called_body(
+            rows,
+            i,
+            ["push %rbp", "!mov %rsp,%rbp", "!sub $", "!cmp $0x2,%rdi", "!je "],
+        ) {
+            return Some((Present, "\(stores) → \(tag)"))
+        }
+    }
+    None
+}
+
+fn string_length_recheck(rows: List[Instruction]) -> Option[(Verdict, String)] {
+    for i in 5u64 .. list.len(rows) {
+        if !string.starts_with(rows[i].text, "call ") || !sampled_near(rows, i - 5, i) {
+            continue
+        }
+        let Some(
+            check,
+        ) = sequence(
+            list.slice(rows, i - 5, i),
+            ["mov 0x8(%rdi),", "!mov 0x8(%rsi),", "!cmp %", "!jne ", "!mov $0x1,%edx"],
+            false,
+        ) else {
+            continue
+        }
+        if let Some(
+            again,
+        ) = called_body(rows, i, ["mov 0x8(%rdi),%rcx", "!cmp %rcx,0x8(%rsi)", "!je "]) {
+            return Some((Present, "\(check) → \(rows[i].text) → \(again)"))
+        }
+    }
+    let direct = witness(
+        rows,
+        [
+            "mov 0x8(%rdi),%rdx",
+            "!cmp %rdx,0x8(%rsi)",
+            "!jne ",
+            "!mov (%rdi),%rdi",
+            "!mov (%rsi),%rsi",
+            "!call ",
+        ],
+    )?
+    Some((Cleared, take direct))
 }
 
 fn task_leaf(rows: List[Instruction]) -> Option[(Verdict, String)] {
@@ -1760,6 +1841,8 @@ fn detect(spec: Probe, rows: List[Instruction]) -> Option[(Verdict, String)] {
         U32Sentinel => u32_sentinel(rows),
         SentinelStore => sentinel_store(rows),
         DelimiterScan => delimiter_scan(rows),
+        StringLengthRecheck => string_length_recheck(rows),
+        ScalarEnumDrop => scalar_enum_drop(rows),
         LaneReserve => lane_reserve(rows),
         CacheLine => line_probe(rows),
         Sequence(bad: bad, good: good) => {

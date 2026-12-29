@@ -1,0 +1,225 @@
+fn perf_ctl(d: Dir, dir: Option[String], command: String) -> Result[(), String] waits {
+    let Some(at) = dir else {
+        return Ok(())
+    }
+    let mut ctl = std.file.open(d, "\(at)/perf.ctl", Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    let mut ack = std.file.open(d, "\(at)/perf.ack", Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+fn counted(d: Dir, argv: Args, at: u64) -> Option[String] waits {
+    let Some(dir) = args.get(argv, at) else {
+        return None
+    }
+    if result.is_ok(std.dir.stat(d, "\(dir)/perf.ctl")) {
+        Some(clone(dir))
+    } else {
+        None
+    }
+}
+
+fn word_at(argv: Args, at: u64) -> String {
+    match args.get(argv, at) {
+        Some(text) => clone(text),
+        None => "",
+    }
+}
+
+fn count(mut out: Bytes, n: u64) {
+    list.put_word_le(mut out, (int.truncate(n) : u32))
+}
+
+fn frame(mut out: Bytes, data: Bytes) {
+    count(mut out, list.len(data))
+    list.append(mut out, data)
+}
+
+fn limits() -> xlsx.Limits {
+    let mut caps = xlsx.defaults()
+    caps.archive_caps.entry_bytes = 134217728
+    caps.archive_caps.total_bytes = 268435456
+    caps.xml_caps.max_bytes = 134217728
+    caps.xml_caps.max_steps = 1073741824
+    caps.xml_caps.max_depth = 128
+    caps.max_cells = 800000
+    caps.index_bytes = 16777216
+    caps.text_bytes = 134217728
+    take caps
+}
+
+fn sheet_area(id: u64) -> workbook.Region {
+    let last = if id < 3 {
+        workbook.Address(row: 50000, column: 16)
+    } else if id < 10 {
+        workbook.Address(row: 12500, column: 16)
+    } else {
+        workbook.Address(row: 2048, column: 8)
+    }
+    workbook.Region(first: workbook.Address(row: 1, column: 1), last: last)
+}
+
+fn load(d: Dir, path: String) -> Result[Bytes, String] waits {
+    let mut data: Bytes = []
+    std.file.read(d, mut data, path) ?=> |_| "cannot read \(path)"
+    Ok(take data)
+}
+
+fn catalog(mut out: Bytes, names: List[xlsx.SheetInfo]) {
+    count(mut out, list.len(names))
+    for info in names {
+        count(mut out, info.sheet.index)
+        frame(mut out, string.as_bytes(info.sheet.name))
+    }
+}
+
+fn value(mut out: Bytes, v: workbook.Value) -> Result[(), String] {
+    match v {
+        Text(text) => {
+            list.push(mut out, b'S')
+            frame(mut out, string.as_bytes(text))
+        },
+        Numeric(Lexeme(token)) => {
+            list.push(mut out, b'N')
+            frame(mut out, string.as_bytes(token))
+        },
+        Boolean(b) => list.push(
+            mut out,
+            if b {
+                b'T'
+            } else {
+                b'F'
+            },
+        ),
+        ErrorValue(text) => {
+            list.push(mut out, b'E')
+            frame(mut out, string.as_bytes(text))
+        },
+        Numeric(Encoded(..)) | DateTime(_) | Duration(_) => return Error("unexpected value"),
+    }
+    Ok(())
+}
+
+fn content(mut out: Bytes, item: workbook.Content) -> Result[(), String] {
+    match item {
+        Absent | Blank | Follower => list.push(mut out, b'_'),
+        Literal(v) => value(mut out, v)?,
+        Calculated(formula) => match formula.cache {
+            Cached(v) => value(mut out, v)?,
+            CachedBlank => list.push(mut out, b'_'),
+            Missing => return Error("missing cache"),
+        },
+    }
+    Ok(())
+}
+
+fn grid(mut out: Bytes, selection: workbook.Selection) -> Result[(), String] {
+    count(mut out, list.len(selection.cells))
+    for cell in selection.cells {
+        count(mut out, cell.address.row)
+        count(mut out, cell.address.column)
+        content(mut out, cell.content)?
+    }
+    Ok(())
+}
+
+fn rejected(take data: Bytes) -> bool waits {
+    let Ok(take input) = xlsx.open(take data, limits()) else {
+        return true
+    }
+    let mut book = take input
+    !result.is_ok(xlsx.read(mut book, 0, result.unwrap(workbook.area("A1")), 1))
+}
+
+fn oracle(d: Dir) -> Result[(), String] waits {
+    let mut verdicts: Bytes = []
+    for i in 0u64 .. 32 {
+        if !rejected(load(d, "bad-\(i).xlsx")?) {
+            return Error("accepted bad-\(i)")
+        }
+        list.push(mut verdicts, 1)
+    }
+    std.file.write(d, "hirsel-rejected.bin", verdicts) ?=> |_| "write rejection vector"
+    let caps = limits()
+    for i in 0u64 .. 16 {
+        let data = load(d, "book-\(i).xlsx")?
+        let mut book = xlsx.open(take data, caps) ?=> |_| "open book-\(i)"
+        let names = xlsx.sheet_catalog(book)
+        let mut out: Bytes = []
+        catalog(mut out, names)
+        for info in names {
+            let sheet = info.sheet.index
+            let selection = xlsx.read(mut book, sheet, sheet_area(i), caps.max_cells)
+                ?=> |_| "read book-\(i) sheet \(sheet)"
+            grid(mut out, selection)?
+        }
+        std.file.write(d, "hirsel-grid-\(i).bin", out) ?=> |_| "write grid"
+    }
+    Ok(())
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let op = word_at(argv, 0)
+    if op == "verify" {
+        return oracle(d)
+    }
+    let dir = counted(d, argv, 1)
+    let mut answer: Bytes = []
+    let mut units = 16u64
+    let mut ns = 0u64
+    let caps = limits()
+    if op == "open" {
+        let mut inputs: List[Bytes] = list.with_capacity(units)
+        let mut books: List[xlsx.Book] = list.with_capacity(units)
+        for i in 0u64 .. units {
+            list.push(mut inputs, load(d, "book-\(i).xlsx")?)
+        }
+        perf_ctl(d, dir, "enable\n")?
+        let begin = host.mono_ns(clock)
+        for i in 0u64 .. units {
+            let data = replace(mut inputs[i], [])
+            list.push(mut books, xlsx.open(take data, caps) ?=> |_| "open book-\(i)")
+        }
+        ns = host.mono_ns(clock) - begin
+        perf_ctl(d, dir, "disable\n")?
+        for book in books {
+            catalog(mut answer, xlsx.sheet_catalog(book))
+        }
+    } else if op == "numeric" || op == "strings" {
+        let id = if op == "numeric" {
+            0u64
+        } else {
+            3u64
+        }
+        let data = load(d, "book-\(id).xlsx")?
+        let mut book = xlsx.open(take data, caps) ?=> |_| "open book-\(id)"
+        let area = sheet_area(id)
+        perf_ctl(d, dir, "enable\n")?
+        let begin = host.mono_ns(clock)
+        let selection = xlsx.read(mut book, 0, area, caps.max_cells) ?=> |_| "read book-\(id)"
+        ns = host.mono_ns(clock) - begin
+        perf_ctl(d, dir, "disable\n")?
+        units = list.len(selection.cells)
+        grid(mut answer, selection)?
+    } else {
+        return Error("unknown row")
+    }
+    let digest = std.sha256.hex(answer)
+    stdout.write(
+        out, "{\"op\":\"\(op)\",\"units\":\(units),\"digest\":\"\(digest)\",\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
