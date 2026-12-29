@@ -1,0 +1,164 @@
+const PATCH_CELLS: String =
+    #|fn seal(mut dst: Bytes, src: Bytes, patch: scoped fn(mut Bytes, u64)) {
+    #|    let mut at = 0u64
+    #|    for i in 0u64 .. 3 {
+    #|        let p: u64 = int.widen(list.word_le::[u16](src, list.len(src) - 6 + 2 * i))
+    #|        let size: u64 = int.widen(list.word_le::[u16](src, p)) - 1
+    #|        let (cell, dest) = (p + 3 + size, at + 2 + size)
+    #|        list.set_word_le(mut dst, at, (int.truncate(size) : u16))
+    #|        list.copy_from_slice(mut dst, at + 2, list.slice(src, p + 3, cell))
+    #|        list.copy_from_slice(mut dst, dest, list.slice(src, cell, cell + 3))
+    #|        patch(mut dst, dest)
+    #|        at = dest + 3
+    #|    }
+    #|}
+    #|fn run(mut dst: Bytes, src: Bytes, key: u64) {
+    #|    let patch = scoped fn(mut d: Bytes, p: u64) { d[p + 1] = int.truncate(p ^ key) }
+    #|    seal(mut dst, src, patch)
+    #|}
+    #|fn main() -> u64 {
+    #|    let mut dst: Bytes = [0u8; 18]
+    #|    run(mut dst, b"\x02\x00apX-Y\x00\x00\x00\x00\x00\x00", 1)
+    #|    if dst == b"\x01\x00pX\x02Y\x01\x00pX\x08Y\x01\x00pX\x0eY" { 42 } else { 0 }
+    #|}
+    #|
+
+@test
+fn list_callback_embeds_the_copy_loop_and_its_captured_patch() {
+    bracketed_inlined(PATCH_CELLS)
+    callback_matches(PATCH_CELLS, Some([42]), "")
+    bracketed_inlined(swap(
+        swap(PATCH_CELLS, "key: u64) {", "key: u64) waits {"),
+        "main() -> u64 {",
+        "main() -> u64 waits {",
+    ))
+    let (m, take mut c, _) = wf_lower(PATCH_CELLS)
+    c.observe_laws = true
+    let mut p = lower.program(m, c)
+    let run = result.unwrap(lower.core(m, c, int.narrow(wf_fn_index(m, "run")), mut p))
+    assert(!list.is_empty(calls_of(run.body, wf_fn_index(m, "seal"))))
+}
+
+@test
+fn list_callback_overlapping_copies_read_the_original_bytes() {
+    let source =
+        #|fn transfer(mut dst: Bytes, src: Bytes, patch: scoped fn(mut Bytes, u64)) {
+        #|    list.copy_from_slice(mut dst, 1, list.slice(src, 0, 3))
+        #|    patch(mut dst, 4)
+        #|}
+        #|fn run(mut dst: Bytes, src: Bytes) {
+        #|    transfer(mut dst, src, scoped fn(mut d: Bytes, p: u64) { d[p] = 33 })
+        #|}
+        #|
+    // OWN-9 forbids lending one local twice. Exercise overlapping storage at the lowered ABI.
+    for (from, to, expected) in [(0u64, 1u64, b"aabc!"), (1u64, 0u64, b"bcdd!")] {
+        let code = swap(
+            source,
+            "1, list.slice(src, 0, 3)", "\(to), list.slice(src, \(from), \(from + 3))",
+        )
+        bracketed_inlined(code)
+        let (m, _, bodies) = wf_lower(code)
+        let mut vm = rn_vm()
+        let header = rn_bytes_at(mut vm, b"abcde")
+        let place = rn_place_of(mut vm, header)
+        assert(rn_body(mut vm, bodies, wf_fn_index(m, "run"), [place, header]) == Some([]))
+        assert(rn_bytes_from(vm, rn_load(vm, header), 5) == expected)
+    }
+}
+
+@test
+fn list_callback_checks_each_range_before_patching() {
+    let source =
+        #|fn transfer(mut dst: Bytes, src: Bytes, patch: scoped fn(mut Bytes, u64)) {
+        #|    let cell = list.word_le::[u16](src, 0)
+        #|    list.set_word_le(mut dst, 0, cell)
+        #|    let p: u64 = int.widen(cell)
+        #|    list.copy_from_slice(mut dst, 2, list.slice(src, p, p + 3))
+        #|    patch(mut dst, 3)
+        #|}
+        #|fn run(mut dst: Bytes, src: Bytes) {
+        #|    transfer(mut dst, src, scoped fn(mut d: Bytes, p: u64) { d[p] = 33 })
+        #|}
+        #|
+    bracketed_inlined(source)
+    let (m, _, bodies) = wf_lower(source)
+    for (
+        src,
+        dst,
+        expected,
+    ) in [
+        (b"\x02", b"-----", b"-----"),
+        (b"\x02\x00abc", b"-", b"-"),
+        (b"\x02\x00ab", b"-----", b"\x02\x00---"),
+        (b"\x02\x00abc", b"----", b"\x02\x00--"),
+        (b"\x02\x00abc", b"-----", b"\x02\x00a!c"),
+    ] {
+        let mut vm = rn_vm()
+        let header = rn_bytes_at(mut vm, dst)
+        let place = rn_place_of(mut vm, header)
+        let input = rn_bytes_at(mut vm, src)
+        let result = rn_body(mut vm, bodies, wf_fn_index(m, "run"), [place, input])
+        if list.len(src) == 5 && list.len(dst) == 5 {
+            assert(result == Some([]))
+        } else {
+            assert(result == None && vm.status == 3)
+        }
+        assert(rn_bytes_from(vm, rn_load(vm, header), list.len(dst)) == expected)
+    }
+}
+
+@test
+fn list_callback_refuses_owned_elements_and_overlapping_lends() -> Result[(), String] {
+    let source =
+        #|fn transfer(mut dst: List[Bytes], src: List[Bytes], patch: scoped fn(mut List[Bytes], u64)) {
+        #|    list.copy_from_slice(mut dst, 0, src)
+        #|    patch(mut dst, 0)
+        #|}
+        #|
+    let plain = replaced_word(source, "Bytes", "u8")
+    rule_twins(
+        "LANG-12",
+        source,
+        plain,
+        "`list.copy_from_slice` requires a plain type, and `core@1/core/List[u8]` is not plain; set a clone of each element in a loop",
+    )?
+    own9_twins(
+        swap(plain, "0, src)", "0, list.slice(dst, 0, 3))"),
+        plain,
+        "`dst` is lent `mut` to this call",
+    )
+}
+
+@test
+fn list_callback_orders_plain_rows_with_a_captured_byte_tiebreak() {
+    let source =
+        #|fn sort(mut xs: List[(u64, u64)], cmp: scoped fn((u64, u64), (u64, u64)) -> Order) -> u64 {
+        #|    for i in 1u64 .. list.len(xs) {
+        #|        let mut j = i
+        #|        while j > 0 && cmp(xs[j], xs[j - 1]) == Less {
+        #|            list.swap(mut xs, j, j - 1)
+        #|            j -= 1
+        #|        }
+        #|    }
+        #|    xs[0].1 * 100 + xs[1].1 * 10 + xs[2].1
+        #|}
+        #|fn run(mut xs: List[(u64, u64)], data: Bytes) -> u64 {
+        #|    let cmp = scoped fn(a: (u64, u64), b: (u64, u64)) -> Order {
+        #|        if a.0 != b.0 { return order.compare(a.0, b.0) }
+        #|        list.compare_bytes(list.slice(data, a.1, a.1 + 1), list.slice(data, b.1, b.1 + 1))
+        #|    }
+        #|    sort(mut xs, cmp)
+        #|}
+        #|fn main() -> u64 {
+        #|    let mut xs: List[(u64, u64)] = [(1, 0), (2, 1), (1, 2)]
+        #|    run(mut xs, b"cab")
+        #|}
+        #|
+    bracketed_inlined(source)
+    callback_matches(source, Some([201]), "")
+    bracketed_inlined(swap(
+        swap(source, "data: Bytes) -> u64 {", "data: Bytes) -> u64 waits {"),
+        "main() -> u64 {",
+        "main() -> u64 waits {",
+    ))
+}
