@@ -1738,3 +1738,185 @@ fn waiting_room_part_has_only_subscription_and_reason(
     }
     Ok(())
 }
+
+@test
+fn room_live_ranges_survive_successive_filters() {
+    for skip in 0u32 .. 6u32 {
+        let mut buffer = room_live_buffer(512u64, 6u64)
+        for sub in 0u32 .. 6u32 {
+            room_live_full(
+                mut buffer,
+                RoomPartIdentity(sub, instance: 1u64, member_epoch: 0u32, admission: 0u64),
+                AdmissionIds,
+            )
+        }
+        assert(room_live_keep(
+            mut buffer,
+            scoped fn(p: RoomPartIdentity) -> bool {
+                p.sub != skip
+            },
+        ))
+        assert(room_live_keep(
+            mut buffer,
+            scoped fn(p: RoomPartIdentity) -> bool {
+                p.sub % 2u32 == 1u32
+            },
+        ))
+        let codec: std.codec.Codec[Frame] = std.codec.of()
+        let Ok(Live(parts)) = std.codec.decode(codec, buffer.data) else {
+            fail("bad compacted Live")
+        }
+        let mut next = 0u64
+        for sub in [1u32, 3u32, 5u32] {
+            if sub != skip {
+                let Waiting(id, AdmissionIds) = parts[next] else {
+                    fail("wrong part")
+                }
+                assert(id == sub && buffer.parts[next].identity.sub == id)
+                next += 1u64
+            }
+        }
+        assert(list.len(parts) == next && list.len(buffer.parts) == next)
+        assert(
+            !room_live_keep(
+                mut buffer,
+                scoped fn(_p: RoomPartIdentity) -> bool {
+                    false
+                },
+            ),
+        )
+        assert(list.is_empty(buffer.parts) && list.len(buffer.data) == ROOM_LIVE_PREFIX)
+    }
+}
+
+@test
+fn room_ring_preserves_every_wrap() {
+    let payload = b"abcdefghijklmnopqrstuvwxyz"
+    for start in 0 .. 64u64 {
+        for size in 0 .. list.len(payload) + 1u64 {
+            let mut ring = room_ring(64u64)
+            ring.head = start
+            assert(room_ring_append(
+                mut ring,
+                43u32,
+                int.U64_MAX,
+                9u32,
+                7u32,
+                true,
+                list.slice(payload, 0u64, size),
+            ))
+            let header = room_ring_message(ring, 0u64)
+            assert(
+                header.from_peer == 43u32
+                    && header.recv_adm == int.U64_MAX
+                    && header.from_slot == 9u32
+                    && header.room_slot == 7u32
+                    && header.direct
+                    && !header.consumed,
+            )
+            let mut out: Bytes = list.new()
+            room_ring_emit(ring, 0u64, header, mut out)
+            assert(
+                list.len(out) == 9u64 + size
+                    && list.slice(out, 9u64, list.len(out)) == list.slice(payload, 0u64, size),
+            )
+            room_ring_consume(mut ring, 0u64)
+            room_ring_reclaim(mut ring)
+            assert(ring.used == 0u64)
+        }
+    }
+}
+
+@test
+fn room_empty_full_slot_cannot_starve_other_rooms(trace_sink: Telemetry) {
+    let mut relay = room_relay_state(provide.random(0u64), 1048576u64, 1u64)
+    let rounds = latest.new(arc.new(std.http.ReleaseRound(at: 0u64)))
+    let policy = result
+        .unwrap(room_policy(RoomRelaySettings(
+        room_msg_blocks: None,
+        room_ring_bytes: None,
+        room_memberships: Some(3u32),
+        room_live_bytes: None,
+    )))
+    let (to, inbox): (Sender[RoomRelayIn], Receiver[RoomRelayIn]) = channel.new(policy.relay_tokens)
+    let (owner, _bells): (Sender[WireEvent], Receiver[WireEvent]) = channel.new(4u64)
+    let id = RoomSession(low: 1u64, high: 0u64)
+    let limit = ROOM_LIVE_PREFIX + room_part_fixed(Complete(None))
+    let mut desk = room_law_seed_sized(
+        mut relay,
+        rounds,
+        id,
+        to,
+        inbox,
+        wire_port(take owner),
+        (2u32, limit, Join),
+        (policy, 32u32),
+        trace_sink,
+    )
+    for sub in 1u32 .. 3u32 {
+        room_law_join(
+            mut relay,
+            rounds,
+            mut desk,
+            inbox,
+            (local_law_arg(sub), 32u32),
+            (2u32, limit, Watch),
+        )
+    }
+    for sub in 1u32 .. 3u32 {
+        let Some(Complete(got, None, _)) = room_law_part(mut relay, rounds, mut desk, None) else {
+            fail("a later slot was starved")
+        }
+        assert(got == sub)
+    }
+    assert(option.is_none(room_law_part(mut relay, rounds, mut desk, None)))
+}
+
+@test
+fn room_grants_keep_pinned_images_and_match_both_rounds() {
+    let root = latest.new(arc.new(empty_room_grants(1u64)))
+    let mut grants = result
+        .unwrap(reserve_room_grants(RoomGrants(
+        remote: None,
+        members: 1u64,
+        root: latest.handle(root),
+        hooks: room_hooks,
+    )))
+    let mut pinned: List[Arc[RoomGrantSet]] = list.new()
+    let codec: std.codec.Codec[Grant] = std.codec.of()
+    let variants: List[Grant] = [Watch, Join, Denied, Spoke]
+    for at in 1 .. 21u64 {
+        let next = variants[at % 4u64]
+        let mut encoded: Bytes = list.new()
+        result.unwrap(std.codec.encode(codec, mut encoded, next))
+        let grant = decode_room_grant(mut grants.decoded, encoded)
+        assert(grant == next)
+        grants.next[0] = room_grant_epoch(grants.current.latest[0], 1u32, 2u64, grant)
+        assert(publish_room_grants(mut grants, at))
+        list.push(mut pinned, latest.read(root))
+        assert(list.len(grants.spares) == 2u64)
+    }
+    for i in 0 .. list.len(pinned) {
+        assert(
+            pinned[i].seq == i + 1u64
+                && option.unwrap(pinned[i].latest[0]).grant == variants[(i + 1u64) % 4u64],
+        )
+    }
+    let (
+        reply,
+        _returned,
+    ): (core.Client[RoomAnswer], Inbox[RoomAnswer]) = result.unwrap(conn.new(2u64, bytes 2048u64))
+    let image: RoomGrantSet = clone(pinned[0])
+    let (_reg, posted_grants) = posted.new(shared.new(take image))
+    let (_a, a) = posted.new(shared.new(PubRoundState(round: 1u64)))
+    let (advance, b) = posted.new(shared.new(PubRoundState(round: 1u64)))
+    let sender = AcrossUnits(conn.client(reply), posted.reader(posted_grants), take a)
+    let recipient = AcrossUnits(take reply, take posted_grants, take b)
+    let rounds = latest.new(arc.new(std.http.ReleaseRound(at: 1u64)))
+    assert(option.is_some(room_grant_pair(rounds, sender, 1u32, recipient, 1u32)))
+    for at in [2u64, ROUND_HALTED] {
+        let _ = posted.publish(advance, shared.new(PubRoundState(round: at)))
+        assert(option.is_none(room_grant_pair(rounds, sender, 1u32, recipient, 1u32)))
+        assert(option.is_none(room_grant_pair(rounds, recipient, 1u32, sender, 1u32)))
+    }
+}

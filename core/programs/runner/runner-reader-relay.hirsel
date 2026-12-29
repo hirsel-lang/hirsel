@@ -145,8 +145,7 @@ fn reader_leg_send(
 
 type ReaderWriteCommand: send =
     WriteFrame(Frame)
-    | WriteCall(Frame, u64, u64)
-    | WritePong(std.websocket.Control)
+    | WriteCall(Frame, u64, u64, u64)
     | WriteCredit
     | WriteClose
 
@@ -158,6 +157,7 @@ type ReaderLegCreditState: shareable + send {
 
 type ReaderWriteLeg: send {
     to: Sender[ReaderWriteCommand],
+    dirty: bool,
 }
 
 type ReaderWriteLegOpenJob: send {
@@ -173,6 +173,7 @@ type ReaderWriteLegSend: send {
     input: Receiver[ReaderWriteCommand],
     credit_state: Latest[ReaderLegCreditState],
     credit_wake: Receiver[()],
+    pongs: Receiver[std.websocket.Control],
     to: WirePort,
     clock: Clock,
 }
@@ -200,6 +201,10 @@ fn reader_write_leg_start(take job: ReaderWriteLegOpenJob) -> () waits {
                 .new(arc
                 .new(ReaderLegCreditState(epoch: window.epoch, grant: window.grant, gone: false)))
             let (credit_wake_tx, credit_wake_rx): (Sender[()], Receiver[()]) = channel.new(1u64)
+            let (
+                ping,
+                pongs,
+            ): (Sender[std.websocket.Control], Receiver[std.websocket.Control]) = channel.new(1u64)
             let read = task.spawn(
                 tasks,
                 bytes (8192u64 + 2u64 * frame_bytes),
@@ -208,6 +213,7 @@ fn reader_write_leg_start(take job: ReaderWriteLegOpenJob) -> () waits {
                 latest.handle(credit_state),
                 take credit_wake_tx,
                 channel.sender(to_leg),
+                take ping,
                 reader_write_leg_receive,
             )
             let write = task.spawn(
@@ -220,12 +226,13 @@ fn reader_write_leg_start(take job: ReaderWriteLegOpenJob) -> () waits {
                     input: take commands,
                     credit_state: take credit_state,
                     credit_wake: take credit_wake_rx,
+                    pongs: take pongs,
                     to: copy_port(to),
                     clock,
                 ),
                 reader_write_leg_send,
             )
-            let leg = ReaderWriteLeg(to: take to_leg)
+            let leg = ReaderWriteLeg(to: take to_leg, dirty: true)
             if let Ok(
                 (),
             ) = port_send(to, reader_wire_event(ReaderNamedLegOpened(box.new(take leg)))) {
@@ -239,12 +246,29 @@ fn reader_write_leg_start(take job: ReaderWriteLegOpenJob) -> () waits {
     }
 }
 
+fn reader_queue_pong(
+    pongs: Sender[std.websocket.Control],
+    credit_wake: Sender[()],
+    control: Sender[ReaderWriteCommand],
+    take ping: std.websocket.Control,
+) -> bool waits {
+    if let Error(_) = channel.send(pongs, take ping) {
+        return false
+    }
+    // wake-only: the pong has its own slot, even while a call waits for credit.
+    let _ = channel.try_send(credit_wake, ())
+    // wake-only: a queued command also drains the pong slot.
+    let _ = channel.try_send(control, WriteCredit)
+    true
+}
+
 fn reader_write_leg_receive(
     take input: std.wsock.Reader,
     take to: WirePort,
     take credit_state: Latest[ReaderLegCreditState],
     take credit_wake: Sender[()],
     take control: Sender[ReaderWriteCommand],
+    take pongs: Sender[std.websocket.Control],
 ) waits {
     let mut socket = take input
     let initial = latest.read(credit_state)
@@ -307,7 +331,7 @@ fn reader_write_leg_receive(
                 }
             },
             Ok(Ping(take ping)) => {
-                if let Error(_) = channel.try_send(control, WritePong(take ping)) {
+                if !reader_queue_pong(pongs, credit_wake, control, take ping) {
                     break 1012u16
                 }
             },
@@ -349,6 +373,22 @@ fn reader_apply_leg_credit_state(
     !st.gone
 }
 
+fn reader_write_pongs(
+    pongs: Receiver[std.websocket.Control],
+    mut socket: std.wsock.Writer,
+    mut pack: std.wsock.Outbound,
+    clock: Clock,
+) -> bool waits {
+    if let Ok(ping) = channel.try_receive(pongs) {
+        let mut bytes_out: Bytes = list.new()
+        std.websocket.control(ping, mut bytes_out)
+        if let Error(_) = wire_client.send(mut socket, mut pack, 10u8, bytes_out, clock) {
+            return false
+        }
+    }
+    true
+}
+
 fn reader_write_leg_send(take job: ReaderWriteLegSend) waits {
     let ReaderWriteLegSend(
         writer: take writer,
@@ -357,6 +397,7 @@ fn reader_write_leg_send(take job: ReaderWriteLegSend) waits {
         input: take input,
         credit_state: take credit_state,
         credit_wake: take credit_wake,
+        pongs: take pongs,
         to: take to,
         clock,
     ) = take job
@@ -368,16 +409,12 @@ fn reader_write_leg_send(take job: ReaderWriteLegSend) waits {
         let Ok(take command) = channel.receive(input) else {
             return
         }
+        if !reader_write_pongs(pongs, mut socket, mut pack, clock) {
+            break
+        }
         match take command {
             WriteClose => return,
             WriteCredit => (),
-            WritePong(ping) => {
-                let mut bytes_out: Bytes = list.new()
-                std.websocket.control(ping, mut bytes_out)
-                if let Error(_) = wire_client.send(mut socket, mut pack, 10u8, bytes_out, clock) {
-                    break
-                }
-            },
             WriteFrame(frame) => {
                 let mut bytes_out: Bytes = list.new()
                 if let Error(_) = std.codec.encode(codec, mut bytes_out, frame) {
@@ -387,7 +424,7 @@ fn reader_write_leg_send(take job: ReaderWriteLegSend) waits {
                     break
                 }
             },
-            WriteCall(frame, calls_n, bytes_n) => {
+            WriteCall(frame, calls_n, bytes_n, deadline) => {
                 let mut lost = !reader_apply_leg_credit_state(mut window, credit_state)
                 if lost {
                     break
@@ -413,7 +450,9 @@ fn reader_write_leg_send(take job: ReaderWriteLegSend) waits {
                     }
                     let mut got_credit = false
                     while !got_credit {
-                        if !reader_apply_leg_credit_state(mut window, credit_state) {
+                        if host.mono_ns(clock) >= deadline
+                            || !reader_write_pongs(pongs, mut socket, mut pack, clock)
+                            || !reader_apply_leg_credit_state(mut window, credit_state) {
                             lost = true
                             break
                         }
@@ -422,7 +461,7 @@ fn reader_write_leg_send(take job: ReaderWriteLegSend) waits {
                             got_credit = true
                             break
                         }
-                        match channel.receive(credit_wake) {
+                        match channel.receive_until(credit_wake, At(clock, deadline)) {
                             Ok(()) => {},
                             Error(_) => {
                                 lost = true
@@ -435,6 +474,9 @@ fn reader_write_leg_send(take job: ReaderWriteLegSend) waits {
                     }
                 }
                 if lost {
+                    break
+                }
+                if host.mono_ns(clock) >= deadline {
                     break
                 }
                 window.spent_calls += calls_n
@@ -516,6 +558,112 @@ fn reader_remaining_ms(clock: Clock, deadline_ns: u64) -> u32 {
     }
 }
 
+fn reader_send_error(take problem: SendError[ReaderWriteCommand]) -> SendError[()] {
+    match take problem {
+        Full(_) => Full(()),
+        Closed(_) => Closed(()),
+    }
+}
+
+fn reader_retry_soon(mut named: NamedReaderWire, now: u64) {
+    if option.is_none(named.leg_retry_at) {
+        named.leg_retry_at = Some(clock.deadline_after_ms(now, 2u64))
+    }
+}
+
+fn reader_pending_command(mut named: NamedReaderWire) {
+    if let Some(mut leg) = named.leg {
+        leg.dirty = true
+    }
+}
+
+fn reader_dispatch_commands(
+    to_leg: Sender[ReaderWriteCommand],
+    mut named: NamedReaderWire,
+    clock: Clock,
+) -> Result[(), SendError[()]] {
+    while let Some(take next) = deque.pop_front(mut named.pending_frames) {
+        match channel.try_send(to_leg, WriteFrame(take next)) {
+            Ok(()) => (),
+            Error(Full(WriteFrame(take back))) => {
+                deque.push_front(mut named.pending_frames, take back)
+                return Error(Full(()))
+            },
+            Error(
+                Full(WriteCall(..) | WriteCredit | WriteClose) | Closed(..),
+            ) => return Error(Closed(())),
+        }
+    }
+    if let Some(leg) = named.leg {
+        if !leg.dirty {
+            return Ok(())
+        }
+    }
+    for i in 0 .. list.len(named.leg_subs.rows) {
+        if !named.leg_subs.rows[i].1.dispatched {
+            let sub_frame: Frame = Subscribe(
+                named.leg_subs.rows[i].1.sub,
+                named.leg_subs.rows[i].1.slot,
+                clone(named.leg_subs.rows[i].1.arg),
+                None,
+                named.leg_subs.rows[i].1.freshness,
+                None,
+            )
+            channel.try_send(to_leg, WriteFrame(take sub_frame)) ?=> reader_send_error
+            named.leg_subs.rows[i].1.dispatched = true
+        }
+    }
+    for i in 0 .. list.len(named.inflight_calls.rows) {
+        if !named.inflight_calls.rows[i].1.dispatched {
+            let rem = reader_remaining_ms(clock, named.inflight_calls.rows[i].1.deadline_ns)
+            let arg: Bytes = clone(named.inflight_calls.rows[i].1.arg)
+            let bytes_n = CALL_ITEM_HEADER_BYTES + list.len(arg)
+            let frame = single_call(
+                named.inflight_calls.rows[i].1.stream,
+                named.inflight_calls.rows[i].1.p,
+                named.inflight_calls.rows[i].1.slot,
+                rem,
+                take arg,
+            )
+            channel.try_send(
+                to_leg,
+                WriteCall(take frame, 1u64, bytes_n, named.inflight_calls.rows[i].1.deadline_ns),
+            )
+                ?=> reader_send_error
+            named.inflight_calls.rows[i].1.dispatched = true
+        }
+    }
+    for i in 0 .. list.len(named.inflight_locals.rows) {
+        if !named.inflight_locals.rows[i].1.dispatched {
+            let rem = reader_remaining_ms(clock, named.inflight_locals.rows[i].1.deadline_ns)
+            let arg: Bytes = clone(named.inflight_locals.rows[i].1.arg)
+            let bytes_n = LOCAL_ITEM_HEADER_BYTES + list.len(arg)
+            let mut locals: List[CallStart] = list.with_capacity(1u64)
+            list.push(
+                mut locals,
+                inline_local(LocalItem(
+                    id: named.inflight_locals.rows[i].1.id,
+                    slot: named.inflight_locals.rows[i].1.slot,
+                    deadline_ms: rem,
+                    arg: take arg,
+                    trace: None,
+                )),
+            )
+            let frame: Frame = Call(take locals, list.new())
+            channel.try_send(
+                to_leg,
+                WriteCall(take frame, 1u64, bytes_n, named.inflight_locals.rows[i].1.deadline_ns),
+            )
+                ?=> reader_send_error
+            named.inflight_locals.rows[i].1.dispatched = true
+        }
+    }
+    if let Some(mut leg) = named.leg {
+        leg.dirty = false
+    }
+    Ok(())
+}
+
 fn reader_named_pump_core(
     closing: bool,
     turn_route: WireDispatch,
@@ -537,87 +685,12 @@ fn reader_named_pump_core(
             None => None,
         }
         if let Some(to_leg) = take leg_to {
-            while let Some(take next) = deque.pop_front(mut named.pending_frames) {
-                if let Error(_) = channel.try_send(to_leg, WriteFrame(take next)) {
+            match reader_dispatch_commands(to_leg, mut named, clock) {
+                Ok(()) => (),
+                Error(Full(())) => reader_retry_soon(mut named, now),
+                Error(Closed(())) => {
                     send_lost = true
-                    break
-                }
-            }
-            if !send_lost {
-                for i in 0 .. list.len(named.leg_subs.rows) {
-                    if !named.leg_subs.rows[i].1.dispatched {
-                        let sub_frame: Frame = Subscribe(
-                            named.leg_subs.rows[i].1.sub,
-                            named.leg_subs.rows[i].1.slot,
-                            clone(named.leg_subs.rows[i].1.arg),
-                            None,
-                            named.leg_subs.rows[i].1.freshness,
-                            None,
-                        )
-                        if let Error(_) = channel.try_send(to_leg, WriteFrame(take sub_frame)) {
-                            send_lost = true
-                            break
-                        }
-                        named.leg_subs.rows[i].1.dispatched = true
-                    }
-                }
-            }
-            if !send_lost {
-                for i in 0 .. list.len(named.inflight_calls.rows) {
-                    if !named.inflight_calls.rows[i].1.dispatched {
-                        let rem = reader_remaining_ms(
-                            clock,
-                            named.inflight_calls.rows[i].1.deadline_ns,
-                        )
-                        let arg: Bytes = clone(named.inflight_calls.rows[i].1.arg)
-                        let bytes_n = CALL_ITEM_HEADER_BYTES + list.len(arg)
-                        let frame = single_call(
-                            named.inflight_calls.rows[i].1.stream,
-                            named.inflight_calls.rows[i].1.p,
-                            named.inflight_calls.rows[i].1.slot,
-                            rem,
-                            take arg,
-                        )
-                        if let Error(
-                            _,
-                        ) = channel.try_send(to_leg, WriteCall(take frame, 1u64, bytes_n)) {
-                            send_lost = true
-                            break
-                        }
-                        named.inflight_calls.rows[i].1.dispatched = true
-                    }
-                }
-            }
-            if !send_lost {
-                for i in 0 .. list.len(named.inflight_locals.rows) {
-                    if !named.inflight_locals.rows[i].1.dispatched {
-                        let rem = reader_remaining_ms(
-                            clock,
-                            named.inflight_locals.rows[i].1.deadline_ns,
-                        )
-                        let arg: Bytes = clone(named.inflight_locals.rows[i].1.arg)
-                        let bytes_n = LOCAL_ITEM_HEADER_BYTES + list.len(arg)
-                        let mut locals: List[CallStart] = list.with_capacity(1u64)
-                        list.push(
-                            mut locals,
-                            inline_local(LocalItem(
-                                id: named.inflight_locals.rows[i].1.id,
-                                slot: named.inflight_locals.rows[i].1.slot,
-                                deadline_ms: rem,
-                                arg: take arg,
-                                trace: None,
-                            )),
-                        )
-                        let frame: Frame = Call(take locals, list.new())
-                        if let Error(
-                            _,
-                        ) = channel.try_send(to_leg, WriteCall(take frame, 1u64, bytes_n)) {
-                            send_lost = true
-                            break
-                        }
-                        named.inflight_locals.rows[i].1.dispatched = true
-                    }
-                }
+                },
             }
             if send_lost {
                 named.leg = None
@@ -943,6 +1016,7 @@ fn reader_queue_call_core(
             WireHeld(stream, p, digest: sent_digest, forwarded: true, queued, owed: take sends),
         )
         if let Some(mut named) = work.state.writes.reader_named {
+            reader_pending_command(mut named)
             seat_store(
                 mut named.inflight_calls,
                 (stream, p),
@@ -1003,6 +1077,7 @@ fn reader_queue_local[G: send](
     let owner_credit = wire_owner_credit(mut work)
     map.insert(mut s.calls.local_inflight, id, take owner_credit)
     if let Some(mut named) = work.state.writes.reader_named {
+        reader_pending_command(mut named)
         seat_store(
             mut named.inflight_locals,
             id,
@@ -1079,6 +1154,7 @@ fn reader_plan_leg_subscribe(
     freshness: Option[Freshness],
 ) -> Result[(), u16] {
     if let Some(mut named) = work.state.writes.reader_named {
+        reader_pending_command(mut named)
         seat_store(
             mut named.leg_subs,
             sub,
@@ -1154,6 +1230,7 @@ fn reader_apply_read_decided[G: send](
         },
         Forward => {
             if let Some(mut named) = work.state.writes.reader_named {
+                reader_pending_command(mut named)
                 seat_store(
                     mut named.leg_subs,
                     sub,
@@ -1171,6 +1248,7 @@ fn reader_apply_read_decided[G: send](
         },
         Behind(applied) => {
             if let Some(mut named) = work.state.writes.reader_named {
+                reader_pending_command(mut named)
                 seat_store(
                     mut named.leg_subs,
                     sub,
@@ -1228,24 +1306,17 @@ fn reader_drain_held_core(
     let drain = copy_drain_handle(work.state.retained.drain)
     let keep_groups = option.is_some(up_to)
     let mut max_v = 0u64
-    let mut ready_items: List[ReaderHeldItem] = list.new()
-    if let Some(mut named) = work.state.writes.reader_named {
-        let mut kept: List[ReaderHeldItem] = list.new()
-        let old = replace(mut named.held, list.new())
-        for take item in take old {
-            let ready = match up_to {
-                Some(at) => item.version <= at,
-                None => true,
-            }
-            if ready {
-                list.push(mut ready_items, take item)
-            } else {
-                list.push(mut kept, take item)
-            }
-        }
-        named.held = take kept
+    let ready_items = match work.state.writes.reader_named {
+        Some(mut named) => replace(mut named.held, list.new()),
+        None => list.new(),
     }
     for take item in take ready_items {
+        if let Some(at) = up_to && item.version > at {
+            if let Some(mut named) = work.state.writes.reader_named {
+                list.push(mut named.held, take item)
+            }
+            continue
+        }
         let ReaderHeldItem(version, groups: take gs, done: take ds, local: take ls, ..) = take item
         max_v = order.max(max_v, version)
         if keep_groups {
@@ -1323,18 +1394,19 @@ fn reader_apply_leg_frame_core(
     }
     match take frame {
         Batch(version, _, _, take groups, take done, take local, _, _, _) => {
-            let mut filtered_groups: List[Group] = list.new()
+            let mut filtered_groups = take groups
             let mut cleared: List[u64] = list.new()
             let mut due = 0u64
             let mut local_subs = false
             let mut must_hold = false
             let mut reader_age = 0u64
             if let Some(mut named) = work.state.writes.reader_named {
-                for take g in take groups {
-                    if reader_has_leg_sub(named, group_sub(g)) {
-                        list.push(mut filtered_groups, take g)
-                    }
-                }
+                list.retain(
+                    mut filtered_groups,
+                    scoped fn(g: Group) -> bool {
+                        reader_has_leg_sub(named, group_sub(g))
+                    },
+                )
                 due = std.clock.deadline_after_ms(host.mono_ns(clock), named.head.config.upgrade_ms)
                 for i in 0 .. list.len(done) {
                     if let Some(
@@ -1363,6 +1435,34 @@ fn reader_apply_leg_frame_core(
                             || list.len(named.held) != 0u64
                     )
                 reader_age = named.reader_age_ms
+                if !must_hold
+                    && list.is_empty(named.held)
+                    && list.is_empty(done)
+                    && list.is_empty(local) {
+                    seat.last = order.max(seat.last, version)
+                    let (by, age) = if local_subs {
+                        (Reader, reader_age)
+                    } else {
+                        (Holder, 0u64)
+                    }
+                    wire_queue(
+                        mut work.state.writes.output,
+                        Batch(
+                            seat.last,
+                            by,
+                            age,
+                            take filtered_groups,
+                            take done,
+                            take local,
+                            list.new(),
+                            None,
+                            None,
+                        ),
+                        list.new(),
+                        list.new(),
+                    )
+                    return Ok(())
+                }
                 list.push(
                     mut named.held,
                     ReaderHeldItem(
@@ -1455,23 +1555,43 @@ fn reader_apply_leg_frame_core(
                     None,
                 ),
             )?;
-            let empty_held = match work.state.writes.reader_named {
-                Some(named) => list.len(named.held) == 0u64,
-                None => true,
+            let mut ignored: List[Group] = list.new()
+            let mut outcomes: List[Done] = list.new()
+            let mut locals: List[LocalDone] = list.new()
+            let mut marks: List[WireMark] = list.new()
+            let mut completed: List[u64] = list.new()
+            let covered = reader_drain_held_core(
+                seat,
+                clock,
+                mut held,
+                mut local_inflight,
+                mut stream_head_credits,
+                mut work,
+                None,
+                mut ignored,
+                mut outcomes,
+                mut locals,
+                mut marks,
+                mut completed,
+            )?
+            for id in completed {
+                wire_clear_deadline(mut work, id)
             }
-            if empty_held {
-                let target_v = order.max(seat.last, version)
-                wire_reset_rows_seat(
-                    mut seat,
-                    publisher,
-                    mut work.state.writes.output,
-                    target_v,
-                    list.new(),
-                    list.new(),
-                    list.new(),
-                )?;
+            seat.last = order.max(seat.last, order.max(version, covered))
+            if let Some(mut named) = work.state.writes.reader_named {
+                named.pending_sync = None
+                named.sync_requested = named.pub_version
+                named.pending_reads = map.new()
             }
-            Ok(())
+            wire_reset_rows_seat(
+                mut seat,
+                publisher,
+                mut work.state.writes.output,
+                seat.last,
+                take outcomes,
+                take locals,
+                take marks,
+            )
         },
         LatestPosition(id, take found) => {
             if let Some(mut named) = work.state.writes.reader_named {
@@ -1532,6 +1652,21 @@ fn reader_apply_leg_frame[G: send](
     )
 }
 
+fn reader_post_sync(mut named: NamedReaderWire, publisher: Option[PublisherPost], who: u64) {
+    let Some(target) = named.pending_sync else {
+        return
+    }
+    match try_input(wire_pub_post(publisher), ReaderSync(who, target)) {
+        Ok(()) | Error(Closed(())) => {
+            named.pending_sync = None
+        },
+        Error(Full(())) => {
+            let now = host.mono_ns(named.head.clock)
+            reader_retry_soon(mut named, now)
+        },
+    }
+}
+
 fn reader_apply_version_reached_core(
     mut seat: WireServiceSeat,
     origin: Arc[WireServiceGeneration],
@@ -1550,16 +1685,13 @@ fn reader_apply_version_reached_core(
     if let Some(mut named) = work.state.writes.reader_named {
         named.reader_age_ms = age_ms
     }
-    if let Some(who) = seat.joined {
+    if option.is_some(seat.joined) || seat_joining(seat) {
         if let Some(mut named) = work.state.writes.reader_named {
-            named.pending_sync = None
-        }
-        let _ = try_input(wire_pub_post(publisher), ReaderSync(who, version))
-        return Ok(())
-    }
-    if seat_joining(seat) {
-        if let Some(mut named) = work.state.writes.reader_named {
-            named.pending_sync = Some(version)
+            named
+                .pending_sync = Some(order.max(version, option.unwrap_or(named.pending_sync, 0u64)))
+            if let Some(who) = seat.joined {
+                reader_post_sync(mut named, publisher, who)
+            }
         }
         return Ok(())
     }

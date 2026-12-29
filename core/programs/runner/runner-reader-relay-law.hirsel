@@ -2067,3 +2067,229 @@ fn test_reader_b_l4_write_leg_dedup_and_rebind(
     let _ = s3.bucket.finish(take bucket)
     Ok(())
 }
+
+fn pressure_law_named(clock: Clock, random: Random, net: Net) -> NamedReaderWire {
+    let (tail, _asks): (Sender[TailInput], Receiver[TailInput]) = channel.new(1u64)
+    let (responses, _events): (Sender[FrontOut], Receiver[FrontOut]) = channel.new(1u64)
+    let cfg = wire_defaults(65536u64, std.http_origin.native_origin())
+    let id = store.StoreId(hi: 2u64, lo: 3u64)
+    let head = ReaderWireHead(
+        front: FrontFence(
+            row_bytes: 4096u64,
+            network: net,
+            generation: 1u64,
+            responses: take responses,
+            frame_limit: 65536u64,
+        ),
+        tail: take tail,
+        sample: StreamTime(
+            queue_limits: (0u64, 0u64),
+            now_ms: 0u64,
+            retention_ms: 0u64,
+            stream_max: 64u64,
+            caller_max: 64u64,
+            position: store.Position(store: id, branch: 1u32, version: 1u64),
+        ),
+        config: clone(cfg.socket),
+        clock,
+        random,
+    )
+    named_reader_wire(
+        take head,
+        b"",
+        list.new(),
+        65536u32,
+        ReaderLegIdentity(caller: law_caller(1u64), store: id, branch: 1u32),
+        1u64,
+        0u64,
+    )
+}
+
+@test
+fn reader_leg_backpressure_preserves_order_and_dispatch(
+    clock: Clock,
+    random: Random,
+    net: Net,
+) waits {
+    for capacity in [1u64, 2u64, 8u64, 32u64] {
+        let (
+            to,
+            commands,
+        ): (Sender[ReaderWriteCommand], Receiver[ReaderWriteCommand]) = channel.new(capacity)
+        let mut named = pressure_law_named(clock, random, net)
+        named.leg = Some(ReaderWriteLeg(to: channel.sender(to), dirty: true))
+        let deadline = std.clock.deadline_after_ms(host.mono_ns(clock), 10000u64)
+        let stream = store.StreamId(t: 8u64, n: 1u64)
+        seat_store(
+            mut named.inflight_calls,
+            (stream, 0u64),
+            ReaderLegCall(
+                stream,
+                p: 0u64,
+                slot: 1u32,
+                arg: b"one",
+                deadline_ns: deadline,
+                recovered: false,
+                dispatched: false,
+                generation: 1u64,
+            ),
+        )
+        seat_store(
+            mut named.inflight_locals,
+            7u64,
+            ReaderLegLocal(
+                id: 7u64,
+                slot: 2u32,
+                arg: b"two",
+                deadline_ns: deadline,
+                dispatched: false,
+            ),
+        )
+        seat_store(
+            mut named.leg_subs,
+            44u32,
+            ReaderLegSub(
+                sub: 44u32,
+                slot: 3u32,
+                arg: b"sub",
+                freshness: None,
+                behind: None,
+                dispatched: false,
+            ),
+        )
+        for sub in 0u32 .. 40u32 {
+            deque.push_back(mut named.pending_frames, Unsubscribe(sub))
+        }
+        let (
+            pings,
+            pongs,
+        ): (Sender[std.websocket.Control], Receiver[std.websocket.Control]) = channel.new(1u64)
+        let (wake, credit): (Sender[()], Receiver[()]) = channel.new(1u64)
+        for i in 0u32 .. 43u32 {
+            if let Error(Closed(_)) = reader_dispatch_commands(to, mut named, clock) {
+                fail("congestion was mistaken for a lost leg")
+            }
+            if channel.depth(commands) == capacity {
+                let key: u8 = int.narrow(i)
+                assert(reader_queue_pong(
+                    pings,
+                    wake,
+                    to,
+                    std.websocket.Control(data: [key; 125], len: 1u64),
+                ))
+                result.unwrap(channel.try_receive(credit))
+                let ping = result.unwrap(channel.try_receive(pongs))
+                assert(ping.len == 1u64 && ping.data[0] == key)
+            }
+            let Ok(take item) = channel.try_receive(commands) else {
+                fail("missing leg command")
+            }
+            if i < 40u32 {
+                let WriteFrame(Unsubscribe(got)) = item else {
+                    fail("command passed an unsubscribe")
+                }
+                assert(got == i)
+            } else if i == 40u32 {
+                let WriteFrame(Subscribe(44u32, ..)) = item else {
+                    fail("missing subscription")
+                }
+            } else {
+                let WriteCall(_, 1u64, width, end) = item else {
+                    fail("missing call")
+                }
+                assert(end == deadline)
+                if i == 41u32 {
+                    assert(width == CALL_ITEM_HEADER_BYTES + 3u64)
+                } else {
+                    assert(width == LOCAL_ITEM_HEADER_BYTES + 3u64)
+                }
+            }
+        }
+        result.unwrap(reader_dispatch_commands(to, mut named, clock))
+        assert(channel.depth(commands) == 0u64 && !reader_named_needs_leg(named))
+        assert(option.is_some(named.leg))
+    }
+}
+
+@test
+fn reader_reset_covers_every_held_outcome(clock: Clock, random: Random, tasks: Tasks, net: Net) {
+    for count in 0 .. 5u64 {
+        let (head, _requests): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(1u64)
+        let cfg = wire_defaults(65536u64, std.http_origin.native_origin())
+        let mut s = wire_service_seed(random, no_wire(), head, clock, tasks, cfg, string.new())
+        wire_law_open(mut s, law_caller(1u64))
+        list.push(mut s.seat.subs, (1u32, 1u64))
+        let mut work = wire_work()
+        work.state.writes.reader_named = Some(box.new(pressure_law_named(clock, random, net)))
+        for i in 0 .. count {
+            map.insert(mut s.calls.local_inflight, i, None)
+            result
+                .unwrap(reader_apply_leg_frame(
+                mut s,
+                mut work,
+                Batch(
+                    10u64 + i,
+                    Holder,
+                    0u64,
+                    list.new(),
+                    list.new(),
+                    [LocalDone(id: i, outcome: Refused(Overloaded))],
+                    list.new(),
+                    None,
+                    None,
+                ),
+            ))
+        }
+        assert(deque.len(work.state.writes.output.items) == 0u64)
+        result
+            .unwrap(reader_apply_leg_frame(
+            mut s,
+            mut work,
+            Reset(20u64, Holder, 0u64, list.new(), list.new(), list.new()),
+        ))
+        let Some(
+            WireOutput(frame: Reset(20u64, Holder, _, _, local, _), marks, ..),
+        ) = deque.pop_front(mut work.state.writes.output.items) else {
+            fail("holder reset was lost")
+        }
+        assert(list.len(local) == count && list.len(marks) == count)
+        for i in 0 .. count {
+            assert(local[i].id == i)
+        }
+        assert(list.is_empty(s.seat.subs) && deque.len(work.state.writes.output.items) == 0u64)
+        if let Some(named) = work.state.writes.reader_named {
+            assert(list.is_empty(named.held))
+        }
+    }
+}
+
+@test
+fn reader_sync_retries_the_highest_version_on_pressure(
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+) {
+    let (head, _requests): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(1u64)
+    let cfg = wire_defaults(65536u64, std.http_origin.native_origin())
+    let mut s = wire_service_seed(random, no_wire(), head, clock, tasks, cfg, string.new())
+    wire_law_open(mut s, law_caller(1u64))
+    let (take to, take inbox) = publisher_channel(1u64, RowsOnly)
+    result.unwrap(try_input(to, Drained))
+    s.publisher = Some(take to)
+    s.seat.joined = Some(77u64)
+    let mut work = wire_work()
+    work.state.writes.reader_named = Some(box.new(pressure_law_named(clock, random, net)))
+    for version in [3u64, 7u64, 5u64] {
+        result.unwrap(reader_apply_version_reached(mut s, mut work, version, 1u64))
+    }
+    let Ok(Command(Drained)) = channel.try_receive(plain_messages(inbox)) else {
+        fail("missing preload")
+    }
+    wire_poll_admit(mut s, mut work)
+    let Ok(Command(ReaderSync(77u64, 7u64))) = channel.try_receive(plain_messages(inbox)) else {
+        fail("lost sync")
+    }
+    wire_poll_admit(mut s, mut work)
+    assert(channel.depth(plain_messages(inbox)) == 0u64)
+}

@@ -308,7 +308,21 @@ fn publisher_of[G: send, H: shareable + inert + send](
                         }
                     }
                 },
-                SweepBoard => sweep_publication(mut b.subs, mut state.joined, mut topics),
+                SweepBoard => {
+                    sweep_publication(mut b.subs, mut state.joined, mut topics)
+                    let mut i = 0u64
+                    while i < list.len(state.joined) {
+                        if joiner_closed(state.joined[i]) {
+                            let who = state.joined[i].who
+                            if let Some(mut active) = topics {
+                                event_forget(mut active, b.subs, who)
+                            }
+                            forget(mut b.subs, mut state.joined, who)
+                        } else {
+                            i += 1u64
+                        }
+                    }
+                },
                 AddBoardSubscription(who, sub, generation, take input, plan) => {
                     if replaced_plan(plan, serving) {
                         reset_session(mut b.subs, mut state.owes, who, state.at)
@@ -480,7 +494,7 @@ type PublicationState {
     clock_dirty: bool,
     staged: Option[StagedRound],
     reader_round: Option[(store.CheckpointTuple, Fenced)],
-    sync_who: Option[u64],
+    sync_who: Map[u64, u64],
     owes: Owes,
     queued: List[QueueDelivery],
     cross: CrossPubBatch,
@@ -558,7 +572,7 @@ fn prepare_deliveries(
         if (
             option.is_some(older)
                 || list.len(state.owes.rows) != 0u64
-                || option.is_some(state.sync_who)
+                || !map.is_empty(state.sync_who)
         )
             && !reader_capture_retained(tracked, older) {
             state
@@ -571,6 +585,7 @@ fn prepare_deliveries(
                 tracked.observed_ns,
                 state.sync_who,
             )
+            map.clear(mut state.sync_who)
             retired_now = true
         }
         if let Some((_, take fenced)) = take reader_round {
@@ -580,38 +595,17 @@ fn prepare_deliveries(
             fence_round(mut state.joined, take fenced, state.at, mut rounds)
             latest.publish(tracked.published, arc.new(tracked.checkpoint))
         }
-        if !retired_now {
-            if let Some(who) = state.sync_who {
-                if !map.contains(state.owes.at, who) {
-                    let age = int.saturating_sub(host.mono_ns(tracked.clock), tracked.observed_ns)
-                        / 1000000u64
-                    for i in 0 .. list.len(state.joined) {
-                        if state.joined[i].who == who {
-                            if let Some(row_id) = cross_port_row(state.joined[i].to) {
-                                let _ = offer_cross_joined(
-                                    mut state.joined[i],
-                                    mut state.cross,
-                                    row_id,
-                                    Update(
-                                        version: state.at,
-                                        content: None,
-                                        outcomes: list.new(),
-                                        exact: false,
-                                        reader_age: Some(age),
-                                        slot: None,
-                                    ),
-                                )
-                            } else {
-                                let _ = offer_joined(
-                                    mut state.joined[i],
-                                    update_delivery(state.at, None, list.new(), false, Some(age)),
-                                )
-                            }
-                            break
-                        }
-                    }
-                }
-            }
+        if !retired_now && !map.is_empty(state.sync_who) {
+            let age = int.saturating_sub(host.mono_ns(tracked.clock), tracked.observed_ns)
+                / 1000000u64
+            settle_reader_syncs(
+                mut state.sync_who,
+                mut state.joined,
+                state.owes,
+                state.at,
+                age,
+                mut state.cross,
+            )
         }
     }
     stage_room_grants(subs, mut state.joined, state.at)
@@ -624,6 +618,48 @@ fn prepare_deliveries(
             int.saturating_sub(host.mono_ns(tracked.clock), tracked.observed_ns) / 1000000u64,
         ),
         None => None,
+    }
+}
+
+fn settle_reader_syncs(
+    mut pending: Map[u64, u64],
+    mut joined: List[Joiner],
+    owes: Owes,
+    at: u64,
+    age: u64,
+    mut cross: CrossPubBatch,
+) {
+    for (who, version) in replace(mut pending, map.new()) {
+        let Some(i) = joiner(joined, who) else {
+            continue
+        }
+        if at < version {
+            map.insert(mut pending, who, version)
+            continue
+        }
+        if map.contains(owes.at, who) {
+            continue
+        }
+        let offered = if let Some(row_id) = cross_port_row(joined[i].to) {
+            offer_cross_joined(
+                mut joined[i],
+                mut cross,
+                row_id,
+                Update(
+                    version: at,
+                    content: None,
+                    outcomes: list.new(),
+                    exact: false,
+                    reader_age: Some(age),
+                    slot: None,
+                ),
+            )
+        } else {
+            offer_joined(mut joined[i], update_delivery(at, None, list.new(), false, Some(age)))
+        }
+        if let Bounced(_) = offered {
+            map.insert(mut pending, who, version)
+        }
     }
 }
 
@@ -673,7 +709,7 @@ fn run_publisher(
         clock_dirty: false,
         staged: None,
         reader_round: None,
-        sync_who: None,
+        sync_who: map.new(),
         owes: owes_new(),
         queued: list.new(),
         cross: new_cross_pub_batch(None),
@@ -796,8 +832,11 @@ fn run_publisher(
             ReaderReleased(
                 take ready,
             ) => update_board(ApplyReader(take ready), mut state, mut rounds),
-            ReaderSync(who, _) => {
-                state.sync_who = Some(who)
+            ReaderSync(who, target) => {
+                if option.is_some(state.reader) {
+                    let prior = option.unwrap_or(option.copied(map.get(state.sync_who, who)), 0u64)
+                    map.insert(mut state.sync_who, who, order.max(prior, target))
+                }
             },
             Released(take rel) => {
                 let Release(version: v, snapshot: take snap, owed: take answers) = take rel
@@ -1052,11 +1091,14 @@ fn run_publisher(
             },
             Drained => {
                 settle = state.retry
+                if !settle {
+                    update_board(SweepBoard, mut state, mut rounds)
+                }
             },
         }
         if settle {
             update_board(SettleBoard, mut state, mut rounds)
-            state.sync_who = None
+            state.retry = state.retry || !map.is_empty(state.sync_who)
         }
         tell_relay(mut state.relay, state.at)
         queue_publish(mut state.queued, state.at)
@@ -1305,16 +1347,38 @@ fn reader_capture_retained(
             list.push(mut required, prior)
         }
     }
-    let due = clock.deadline_after_ms(host.mono_ns(p.clock), p.op_ms)
+    reader_retention_turn(
+        p.clock,
+        p.op_ms,
+        p.wait_ms,
+        scoped fn(due: u64) -> Option[bool] waits {
+            match store.observe_reader_holds(p.witness, required, due) {
+                Ok(mark) => Some(list.is_empty(mark.omitted)),
+                Error(_) => None,
+            }
+        },
+    )
+}
+
+fn reader_retention_turn(
+    time: Clock,
+    op_ms: u64,
+    wait_ms: u64,
+    observe: scoped fn(u64) -> Option[bool] waits,
+) -> bool waits {
+    let due = reader_turn_deadline(host.mono_ns(time), op_ms)
     loop {
-        if let Ok(mark) = store.observe_reader_holds(p.witness, required, due) {
-            return list.len(mark.omitted) == 0u64
+        if let Some(retained) = observe(due) {
+            return retained
         }
-        let now = host.mono_ns(p.clock)
+        let now = host.mono_ns(time)
         if now >= due {
             return false
         }
-        host.sleep_until(p.clock, order.min(due, clock.deadline_after_ms(now, p.wait_ms)))
+        host.sleep_until(
+            time,
+            order.min(due, clock.deadline_after_ms(now, order.max(1u64, wait_ms))),
+        )
     }
 }
 
@@ -1501,7 +1565,7 @@ fn retire_reader_content(
     at: u64,
     clock: Clock,
     observed_ns: u64,
-    sync_who: Option[u64],
+    sync_who: Map[u64, u64],
 ) -> Owes {
     let age = int.saturating_sub(host.mono_ns(clock), observed_ns) / 1000000u64
     let mut reset = owes_new()
@@ -1509,7 +1573,7 @@ fn retire_reader_content(
         let who = joined[i].who
         if option.is_some(seat_position(subs.by_session, who))
             || map.contains(owes.at, who)
-            || sync_who == Some(who) {
+            || map.contains(sync_who, who) {
             retire_read_failure(mut joined[i])
             end_session(mut subs, who)
             let mut reason = reset_reasons(false, true)
@@ -1552,6 +1616,15 @@ fn settle_with_audience(
     )
 }
 
+fn joiner_closed(owner: Joiner) -> bool {
+    if let JoinedChannels(boxed) = owner.signals {
+        if let Some(from) = boxed.closed {
+            return result.is_ok(channel.try_receive(from))
+        }
+    }
+    false
+}
+
 fn settle_retiring_cross(
     mut subs: Subscriptions,
     mut joined: List[Joiner],
@@ -1585,18 +1658,7 @@ fn settle_retiring_cross(
     let mut i = 0u64
     while i < list.len(joined) {
         let who = joined[i].who
-        let closed = if let JoinedChannels(boxed) = joined[i].signals {
-            match boxed.closed {
-                Some(from) => if let Ok(()) = channel.try_receive(from) {
-                    true
-                } else {
-                    false
-                },
-                None => false,
-            }
-        } else {
-            false
-        }
+        let closed = joiner_closed(joined[i])
         if closed || join_retired(joined[i].taken) {
             leaving(subs, who)
             forget(mut subs, mut joined, who)
@@ -1614,10 +1676,7 @@ fn settle_retiring_cross(
         let served = cross_port_row(joined[i].to)
         let number = progress_number(subs.progress, identity, served)
         if option.is_none(served) {
-            retry = retry || joined[i].due || option.is_some(joined[i].taken)
-        }
-        if let JoinedChannels(_) = joined[i].signals {
-            retry = true
+            retry = retry || joined[i].due
         }
         let bucket = if map.len(buckets) != 0u64 {
             map.remove(mut buckets, owner)
@@ -1861,6 +1920,22 @@ fn flush_publications(mut batch: CrossPubBatch, routes: ReplyRoutes, at: u64) wa
         return
     }
     let count = list.len(routes.workers)
+    if count == 1u64 {
+        for take (_, take ticket) in replace(mut batch.publications, list.new()) {
+            list.push(mut batch.published, take ticket)
+        }
+        let pool = replace(mut batch.blobs, list.new())
+        batch.round = Some(at)
+        flush_cross_pub_batch(mut batch, pool)
+        map.clear(mut batch.workers)
+        map.clear(mut batch.blob_index)
+        return
+    }
+    if list.is_empty(batch.publications) && !batch_concerns_worker(batch) {
+        batch.version = None
+        batch.round = None
+        return
+    }
     let mut parts: List[CrossPubBatch] = list.with_capacity(count)
     for route in routes.workers {
         let mut part = new_cross_pub_batch(Some(conn.client(route)))
@@ -1884,8 +1959,7 @@ fn flush_publications(mut batch: CrossPubBatch, routes: ReplyRoutes, at: u64) wa
         list.push(mut parts[worker].deliveries, take row)
     }
     for worker in 0 .. count {
-        // A sole Serve posts its reader hints on this wake, so it takes every release.
-        if count == 1u64 || batch_concerns_worker(parts[worker]) {
+        if batch_concerns_worker(parts[worker]) {
             // The worker may have been passed over since its last batch. Its rows refuse
             // to write anything newer than the round it holds.
             parts[worker].round = Some(at)
@@ -1898,6 +1972,23 @@ fn flush_publications(mut batch: CrossPubBatch, routes: ReplyRoutes, at: u64) wa
     map.clear(mut batch.blob_index)
     batch.version = None
     batch.round = None
+}
+
+fn cross_delivery_blob_bytes(
+    mut seen: Map[u32, ()],
+    delivery: CrossOwnerDeliveryPayload,
+    pool: List[Arc[Bytes]],
+) -> u64 {
+    let mut total = 0u64
+    if let Some(CrossOwePayload(body: CrossContent(c), ..)) = view delivery.content {
+        for group in c.groups {
+            if !map.contains(seen, group.blob) {
+                map.insert(mut seen, group.blob, ())
+                total = int.saturating_add(total, list.len(pool[int.widen(group.blob)]) + 8u64)
+            }
+        }
+    }
+    total
 }
 
 fn flush_cross_pub_batch(mut batch: CrossPubBatch, pool: List[Arc[Bytes]]) waits {
@@ -1924,19 +2015,7 @@ fn flush_cross_pub_batch(mut batch: CrossPubBatch, pool: List[Arc[Bytes]]) waits
         for take delivery in replace(mut deliveries, list.new()) {
             i += 1u64
             let base_size = result.unwrap(std.codec.encoded_len(codec, delivery))
-            let mut blob_size = 0u64
-            if list.len(pool) != 0u64 {
-                if let Some(CrossOwePayload(body: CrossContent(c), ..)) = view delivery.content {
-                    for g in c.groups {
-                        if !map.contains(chunk_seen, g.blob) {
-                            blob_size = int.saturating_add(
-                                blob_size,
-                                list.len(pool[int.widen(g.blob)]) + 8u64,
-                            )
-                        }
-                    }
-                }
-            }
+            let blob_size = cross_delivery_blob_bytes(mut chunk_seen, delivery, pool)
             let size = int.saturating_add(base_size, blob_size)
             if used != 0u64
                 && ((separate_last && i == n) || int.saturating_add(used, size) > limit) {
@@ -1948,36 +2027,13 @@ fn flush_cross_pub_batch(mut batch: CrossPubBatch, pool: List[Arc[Bytes]]) waits
                     ReleasedGroup(encode_cross_packet(list.new(), prefix, chunk_blobs, pool))
                 }
                 let _ = conn.send(to_serve, ViewPart(take body))
-                used = 0u64
                 map.clear(mut chunk_seen)
-                blob_size = 0u64
-                if list.len(pool) != 0u64 {
-                    if let Some(
-                        CrossOwePayload(body: CrossContent(c), ..),
-                    ) = view delivery.content {
-                        for g in c.groups {
-                            if !map.contains(chunk_seen, g.blob) {
-                                map.insert(mut chunk_seen, g.blob, ())
-                                blob_size = int.saturating_add(
-                                    blob_size,
-                                    list.len(pool[int.widen(g.blob)]) + 8u64,
-                                )
-                            }
-                        }
-                    }
-                }
-                used = int.saturating_add(base_size, blob_size)
+                used = int.saturating_add(
+                    base_size,
+                    cross_delivery_blob_bytes(mut chunk_seen, delivery, pool),
+                )
                 list.push(mut deliveries, take delivery)
                 continue
-            }
-            if list.len(pool) != 0u64 {
-                if let Some(CrossOwePayload(body: CrossContent(c), ..)) = view delivery.content {
-                    for g in c.groups {
-                        if !map.contains(chunk_seen, g.blob) {
-                            map.insert(mut chunk_seen, g.blob, ())
-                        }
-                    }
-                }
             }
             list.push(mut deliveries, take delivery)
             used = int.saturating_add(used, size)

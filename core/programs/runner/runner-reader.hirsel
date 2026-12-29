@@ -62,12 +62,19 @@ type Tail {
     published: Latest[store.CheckpointTuple],
     holder: Option[Sender[FrontOut]],
     waiting: List[ParkedRead],
+    next_due: u64,
+    next_version: u64,
+    pending: Option[Box[ReaderRelease]],
+    observed_this_turn: bool,
     stopped: Option[store.Error]
 }
 
 fn tail_applied(t: Tail) -> store.Position {
     match store.applied(t.f, t.trunk) {
-        Ok(p) => p,
+        Ok(mut p) => {
+            p.version = t.released
+            p
+        },
         Error(_) => fail("runner: a reader lost its main branch"),
     }
 }
@@ -130,66 +137,102 @@ fn tail_lost(problem: store.Error) -> bool {
     }
 }
 
-fn tail_release(mut t: Tail, take snapshot: store.Snapshot, observed_ns: u64) -> bool waits {
-    let version = store.version(snapshot)
-    let target = option.unwrap(store.follower_hold_scope(t.f))
-    if target.checkpoint != t.checkpoint {
-        list.push(mut t.needed, target.checkpoint)
+fn reader_try_release[E: send](
+    to: Sender[PublisherMessage[E]],
+    take ready: Box[ReaderRelease],
+) -> Result[(), Option[Box[ReaderRelease]]] {
+    match channel.try_send(to, Command(ReaderReleased(take ready))) {
+        Ok(()) => Ok(()),
+        Error(Full(Command(ReaderReleased(take pending)))) => Error(Some(take pending)),
+        Error(Full(..) | Closed(..)) => Error(None),
     }
-    tail_hold(mut t, target)
-    if version == t.released && target.checkpoint == t.checkpoint {
-        return true
-    }
-    if let Error(
-        _,
-    ) = send_input(
-        t.out,
-        ReaderReleased(box
-            .new(ReaderRelease(
-            snapshot: take snapshot,
-            checkpoint: target.checkpoint,
-            observed_ns,
-        ))),
-    ) {
-        return false
-    }
-    t.released = version
-    t.checkpoint = target.checkpoint
-    true
 }
 
-fn tail_hold(mut t: Tail, target: store.ReaderHoldScope) {
-    let floor = latest.read(t.published).seq
-    std.list.retain(
-        mut t.needed,
+fn tail_post_release(mut t: Tail, take ready: Box[ReaderRelease]) {
+    let version = store.version(ready.snapshot)
+    let checkpoint = ready.checkpoint
+    let began = ready.observed_ns
+    let result = match t.out {
+        PlainPost(to) => reader_try_release(to, take ready),
+        EventPost(to) => reader_try_release(to, take ready),
+        CrossPubPost(..) => Error(None),
+    }
+    if let Error(take pending) = take result {
+        if option.is_none(pending) {
+            t.stopped = Some(Retired)
+        }
+        t.pending = take pending
+        return
+    }
+    t.released = version
+    t.checkpoint = checkpoint
+    t.observed_ns = began
+}
+
+fn reader_capture_room(mut needed: List[store.CheckpointTuple], floor: u64) -> bool {
+    list.retain(
+        mut needed,
         scoped fn(item: store.CheckpointTuple) -> bool {
             item.seq >= floor
         },
     )
-    if let Some(front) = t.holder {
-        if list.len(t.needed) <= store.READER_HOLD_MAX {
-            offer_front_output(
-                front,
-                ReaderHold(front_seal(store.ReaderHoldRequest(
-                    scope: target,
-                    captures: clone(t.needed),
-                ))),
-            )
-        }
+    list.len(needed) < store.READER_HOLD_MAX
+}
+
+fn tail_hold(mut t: Tail, target: store.ReaderHoldScope) {
+    let room = reader_capture_room(mut t.needed, latest.read(t.published).seq)
+    if !list.contains(t.needed, target.checkpoint) {
+        assert(room)
+        list.push(mut t.needed, target.checkpoint)
     }
+    if let Some(front) = t.holder {
+        offer_front_output(
+            front,
+            ReaderHold(front_seal(store.ReaderHoldRequest(
+                scope: target,
+                captures: clone(t.needed),
+            ))),
+        )
+    }
+}
+
+fn reader_turn_deadline(began: u64, op_ms: u64) -> u64 {
+    clock.deadline_after_ms(began, order.min(op_ms, 250u64))
 }
 
 // One head observation. `t_obs` moves only when the result is applied and released, and it
 // moves to the time the call began (§16.4).
 fn tail_observe(mut t: Tail, deadline_ns: u64) waits {
+    if t.observed_this_turn {
+        return
+    }
+    t.observed_this_turn = true
+    if let Some(take pending) = replace(mut t.pending, None) {
+        tail_post_release(mut t, take pending)
+        return
+    }
+    if !reader_capture_room(mut t.needed, latest.read(t.published).seq) {
+        tail_hold(mut t, option.unwrap(store.follower_hold_scope(t.f)))
+        return
+    }
     let began = host.mono_ns(t.clock)
-    let due = order.min(deadline_ns, clock.deadline_after_ms(began, t.config.op_ms))
+    let due = order.min(deadline_ns, reader_turn_deadline(began, t.config.op_ms))
     match store.fresh(mut t.f, due) {
         Ok(take snapshot) => {
-            if tail_release(mut t, take snapshot, began) {
+            let target = option.unwrap(store.follower_hold_scope(t.f))
+            tail_hold(mut t, target)
+            if store.version(snapshot) == t.released && target.checkpoint == t.checkpoint {
                 t.observed_ns = began
             } else {
-                t.stopped = Some(Retired)
+                tail_post_release(
+                    mut t,
+                    box
+                        .new(ReaderRelease(
+                        snapshot: take snapshot,
+                        checkpoint: target.checkpoint,
+                        observed_ns: began,
+                    )),
+                )
             }
         },
         Error(take problem) => {
@@ -305,8 +348,8 @@ fn tail_ask_reply(
                 let applied = tail_applied(t)
                 tail_deliver(take reply, Behind(applied), applied, tail_age_ms(t))
             } else {
-                list.push(
-                    mut t.waiting,
+                tail_park(
+                    mut t,
                     ParkedRead(version: wanted, bound_ms, deadline_ns, reply: take reply),
                 )
             }
@@ -342,8 +385,8 @@ fn tail_await_version(mut t: Tail, wanted: u64, deadline_ns: u64, take to: WireP
         )
         return
     }
-    list.push(
-        mut t.waiting,
+    tail_park(
+        mut t,
         ParkedRead(
             version: wanted,
             bound_ms: 18446744073709551615u64,
@@ -369,12 +412,30 @@ fn tail_admit_wire(mut t: Tail, bookmark: Option[store.Position], due: u64) -> R
     Serve(ReadServed(at: tail_applied(t), by: Reader, age_ms: tail_age_ms(t)))
 }
 
+fn tail_park(mut t: Tail, take parked: ParkedRead) {
+    t.next_due = order.min(t.next_due, parked.deadline_ns)
+    t.next_version = order.min(t.next_version, parked.version)
+    list.push(mut t.waiting, take parked)
+}
+
 fn tail_settle(mut t: Tail) waits {
+    if list.is_empty(t.waiting)
+        || (
+            option.is_none(t.stopped)
+                && t.released < t.next_version
+                && host.mono_ns(t.clock) < t.next_due
+        ) {
+        return
+    }
+    t.next_due = int.U64_MAX
+    t.next_version = int.U64_MAX
     let mut i = 0u64
     while i < list.len(t.waiting) {
         let reached = tail_applied(t).version >= t.waiting[i].version
         let late = host.mono_ns(t.clock) >= t.waiting[i].deadline_ns || option.is_some(t.stopped)
         if !reached && !late {
+            t.next_due = order.min(t.next_due, t.waiting[i].deadline_ns)
+            t.next_version = order.min(t.next_version, t.waiting[i].version)
             i += 1u64
             continue
         }
@@ -383,7 +444,7 @@ fn tail_settle(mut t: Tail) waits {
             deadline_ns: deadline_ns,
             reply: take reply,
             ..,
-        ) = list.remove(mut t.waiting, i)
+        ) = list.swap_remove(mut t.waiting, i)
         let answer = if reached {
             tail_serve(mut t, bound_ms, deadline_ns)
         } else {
@@ -400,13 +461,13 @@ fn tail_run(mut t: Tail, inbox: Receiver[TailInput]) waits {
             tail_settle(mut t)
             return
         }
-        let mut wake = poll
-        if list.len(t.waiting) != 0u64 {
-            wake = order.min(wake, clock.deadline_after_ms(host.mono_ns(t.clock), t.config.wait_ms))
-            for i in 0 .. list.len(t.waiting) {
-                wake = order.min(wake, t.waiting[i].deadline_ns)
-            }
+        if !list.is_empty(t.waiting)
+            || option.is_some(t.pending)
+            || list.len(t.needed) >= store.READER_HOLD_MAX {
+            poll = order.min(poll, clock.deadline_after_ms(host.mono_ns(t.clock), t.config.wait_ms))
         }
+        let wake = order.min(poll, t.next_due)
+        t.observed_this_turn = false
         let observe = match channel.receive_until(inbox, At(t.clock, wake)) {
             Ok(Ask(take ask)) => {
                 tail_ask(mut t, take ask)
@@ -444,7 +505,7 @@ fn tail_run(mut t: Tail, inbox: Receiver[TailInput]) waits {
             Error(Closed) => return,
             Error(Empty) => true,
         }
-        if observe {
+        if observe || host.mono_ns(t.clock) >= poll {
             let began = host.mono_ns(t.clock)
             tail_observe(mut t, clock.deadline_after_ms(began, t.config.op_ms))
             poll = clock.deadline_after_ms(host.mono_ns(t.clock), t.config.poll_ms)
@@ -594,6 +655,10 @@ fn run_caught_up_reader[G: send, H: shareable + inert + send](
         published: take published,
         holder: None,
         waiting: list.new(),
+        next_due: int.U64_MAX,
+        next_version: int.U64_MAX,
+        pending: None,
+        observed_this_turn: false,
         stopped: None,
     )
     tail_run(mut t, inbox)

@@ -572,16 +572,10 @@ fn wire_stop_sub_seat(
 ) {
     wire_remove_sub_seat(mut seat, publisher, mut output, sub)
     if let Some(mut backlog) = seat.backlog {
-        let mut at = 0u64
-        while at < deque.len(backlog.deferred_subs) {
-            let matches = match deque.get(backlog.deferred_subs, at) {
-                Some(entry) => entry.sub == sub,
-                None => false,
-            }
-            if matches {
-                let _ = deque.remove(mut backlog.deferred_subs, at)
-            } else {
-                at += 1u64
+        for _ in 0 .. deque.len(backlog.deferred_subs) {
+            let item = option.unwrap(deque.pop_front(mut backlog.deferred_subs))
+            if item.sub != sub {
+                deque.push_back(mut backlog.deferred_subs, take item)
             }
         }
     }
@@ -638,12 +632,43 @@ fn wire_flush_subscriptions_seat(
         }
     }
     list.truncate(mut seat.pub_subs, write_at)
-    if let Some(mut backlog) = seat.backlog {
+    if wire_deferred_subs_len(seat) != 0u64 {
+        let post = wire_pub_post(publisher)
+        let cross = is_cross_pub_post(post)
+        if cross {
+            let prior = replace(mut owed, list.new())
+            for take input in take prior {
+                let Unsubscribed(id, sub) = input else {
+                    fail("only departures precede deferred subscriptions")
+                }
+                if !list.is_empty(owed) || result.is_err(try_input(post, Unsubscribed(id, sub))) {
+                    list.push(mut owed, Unsubscribed(id, sub))
+                }
+            }
+        }
+        let mut deferred = match seat.backlog {
+            Some(mut backlog) => replace(mut backlog.deferred_subs, deque.new()),
+            None => deque.new(),
+        }
         while let Some(
             DeferredSub(sub: sub, generation: generation, input: take input),
-        ) = deque.pop_front(mut backlog.deferred_subs) {
+        ) = deque.pop_front(mut deferred) {
             reserve_seat_entry(mut seat.pub_subs)
-            list.push(mut owed, WireSubscribed(who, sub, generation, take input))
+            let request = WireSubscribed(who, sub, generation, take input)
+            if cross {
+                if !list.is_empty(owed) || result.is_err(try_input(post, take request)) {
+                    wire_end_seat(
+                        mut seat,
+                        publisher,
+                        mut work.state.writes.output,
+                        sub,
+                        Refused(Overloaded),
+                    )
+                    continue
+                }
+            } else {
+                list.push(mut owed, take request)
+            }
             list.push(mut seat.pub_subs, sub)
         }
     }
@@ -674,83 +699,27 @@ fn wire_flush_post_retaining(
     to: PublisherPost,
     take owed: List[PubIn],
 ) -> (List[(u64, Option[u32])], bool) waits {
-    let mut left = take owed
-    list.reverse(mut left)
     let mut cleanup: List[(u64, Option[u32])] = list.new()
-    if is_cross_pub_post(to) {
-        let mut congested = false
-        while let Some(take input) = list.pop(mut left) {
-            if !congested {
-                let gone: Option[(u64, Option[u32])] = match input {
-                    Unsubscribed(who, sub) => Some((who, Some(sub))),
-                    Left(who) => Some((who, None)),
-                    Released(..)
-                        | RelayJoined(..)
-                        | RebindReader(..)
-                        | Staged(..)
-                        | Joined(..)
-                        | Subscribed(..)
-                        | WireSubscribed(..)
-                        | Halt
-                        | Drained
-                        | RoomRounds(..)
-                        | Regenerate
-                        | MeasurePublisher(..)
-                        | ReaderReleased(..)
-                        | ReaderSync(..)
-                        | CrossTaken(..)
-                        | CrossProgress(..)
-                        | CrossRowLeft(..)
-                        | SetCrossServe(..)
-                        | AttachCrossRow(..)
-                        | DevInspect(..)
-                        | DevCall(..)
-                        | HistoryWatch(..) => None,
-                }
-                match try_input(to, take input) {
-                    Ok(()) => (),
-                    Error(Full(())) => {
-                        congested = true
-                        if let Some(row) = gone {
-                            list.push(mut cleanup, row)
-                        }
-                    },
-                    Error(Closed(())) => return (take cleanup, true),
-                }
+    for take input in take owed {
+        if is_cross_pub_post(to) {
+            let gone = if let Unsubscribed(who, sub) = input {
+                (who, Some(sub))
+            } else if let Left(who) = input {
+                (who, None)
             } else {
-                match take input {
-                    Unsubscribed(who, sub) => list.push(mut cleanup, (who, Some(sub))),
-                    Left(who) => list.push(mut cleanup, (who, None)),
-                    Released(..)
-                        | RelayJoined(..)
-                        | RebindReader(..)
-                        | Staged(..)
-                        | Joined(..)
-                        | Subscribed(..)
-                        | WireSubscribed(..)
-                        | Halt
-                        | Drained
-                        | RoomRounds(..)
-                        | Regenerate
-                        | MeasurePublisher(..)
-                        | ReaderReleased(..)
-                        | ReaderSync(..)
-                        | CrossTaken(..)
-                        | CrossProgress(..)
-                        | CrossRowLeft(..)
-                        | SetCrossServe(..)
-                        | AttachCrossRow(..)
-                        | DevInspect(..)
-                        | DevCall(..)
-                        | HistoryWatch(..) => (),
-                }
+                fail("cross-unit admission must settle at the seat")
             }
-        }
-        return (take cleanup, false)
-    }
-    while let Some(take input) = list.pop(mut left) {
-        if let Error(_) = send_input(to, take input) {
-            return (take cleanup, false)
+            if !list.is_empty(cleanup) {
+                list.push(mut cleanup, gone)
+                continue
+            }
+            match try_input(to, take input) {
+                Ok(()) => (),
+                Error(Full(())) => list.push(mut cleanup, gone),
+                Error(Closed(())) => return (take cleanup, true),
+            }
+        } else if let Error(_) = send_input(to, take input) {
+            return (take cleanup, true)
         }
     }
     (take cleanup, false)
@@ -804,6 +773,11 @@ fn wire_poll_admit_seat(
         return
     }
     if !seat_joining(seat) {
+        if let Some(who) = seat.joined {
+            if let Some(mut named) = work.state.writes.reader_named {
+                reader_post_sync(mut named, publisher, who)
+            }
+        }
         return
     }
     // Cross-unit Joins drop `Join.told` in `encode_pub_in_to_cross` and receive
@@ -834,9 +808,7 @@ fn wire_poll_admit_seat(
             list.push(mut seat.subs, (sub, pending.generation))
             list.push(mut seat.pub_subs, sub)
             if let Some(mut named) = work.state.writes.reader_named {
-                if let Some(target_v) = replace(mut named.pending_sync, None) {
-                    let _ = try_input(wire_pub_post(publisher), ReaderSync(who, target_v))
-                }
+                reader_post_sync(mut named, publisher, who)
             }
         },
         None | Some(..) => {

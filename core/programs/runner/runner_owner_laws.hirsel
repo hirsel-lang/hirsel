@@ -3277,3 +3277,165 @@ fn front_withdrawal_keeps_sessions_and_transfers_backlog(
     result.unwrap(result.unwrap(task.join(take last)))
     Ok(())
 }
+
+@test
+fn cross_subscription_pressure_is_explicit(clock: Clock, random: Random, tasks: Tasks) waits {
+    for capacity in 1u64 .. 7u64 {
+        for busy in 0u64 .. capacity + 1u64 {
+            let (
+                to,
+                inbox,
+            ): (
+                core.Client[CrossPubIn],
+                Inbox[CrossPubIn],
+            ) = result.unwrap(conn.new(capacity, bytes 65536u64))
+            for _ in 0 .. busy {
+                result.unwrap(conn.try_send(to, CrossPubDrained))
+            }
+            let (head, _requests): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(1u64)
+            let config = wire_defaults(65536u64, std.http_origin.native_origin())
+            let mut s = wire_service_seed(
+                random,
+                no_wire(),
+                head,
+                clock,
+                tasks,
+                config,
+                string.new(),
+            )
+            wire_law_open(mut s, law_caller(1u64))
+            s
+                .publisher = Some(CrossPubPost(
+                take to,
+                latest.new(arc.new(std.http.ReleaseRound(at: 1u64))),
+                0u64,
+            ))
+            s.seat.joined = Some(19u64)
+            s.seat.pub_subs = [1u32, 2u32]
+            let mut work = wire_work()
+            for sub in 3u32 .. 7u32 {
+                wire_subscribed(mut s, mut work, sub, keyed_input(b"k", sub))
+            }
+            wire_stop_sub(mut s, mut work.state.writes.output, 4u32)
+            let owed = wire_flush_subscriptions(mut s, mut work)
+            let (take cleanup, closed) = wire_flush_post_retaining(wire_publisher(s), take owed)
+            assert(!closed)
+            let mut accepted: List[u32] = list.new()
+            let mut departed: List[Option[u32]] = list.new()
+            while let Ok(take item) = conn.try_receive(inbox) {
+                if let CrossPubSubscribed(19u64, sub, ..) = item {
+                    assert(departed == [Some(1u32), Some(2u32)])
+                    list.push(mut accepted, sub)
+                } else if let CrossPubUnsubscribed(19u64, sub) = item {
+                    list.push(mut departed, Some(sub))
+                } else if let CrossPubLeft(19u64) = item {
+                    list.push(mut departed, None)
+                } else if let CrossPubDrained = item {} else {
+                    fail("unexpected cross-unit message")
+                }
+            }
+            for (who, sub) in cleanup {
+                assert(who == 19u64)
+                list.push(mut departed, sub)
+            }
+            assert(s.seat.pub_subs == accepted && list.len(s.seat.subs) == list.len(accepted))
+            if list.is_empty(accepted) {
+                assert(departed == [Some(1u32), Some(2u32), None])
+            } else {
+                assert(departed == [Some(1u32), Some(2u32)])
+            }
+            for sub in [3u32, 5u32, 6u32] {
+                if !list.contains(accepted, sub) {
+                    let Some(
+                        WireOutput(frame: Ended(id, Refused(Overloaded)), ..),
+                    ) = deque.pop_front(mut work.state.writes.output.items) else {
+                        fail("a deferred subscription disappeared")
+                    }
+                    assert(id == sub)
+                }
+            }
+            assert(deque.len(work.state.writes.output.items) == 0u64)
+        }
+    }
+    let post = {
+        let (take to, _) = publisher_channel(1u64, RowsOnly)
+        take to
+    }
+    let (_, closed) = wire_flush_post_retaining(post, [Left(1u64)])
+    assert(closed)
+}
+
+@test
+fn bridge_retirement_is_per_desk() waits {
+    let policy = wire_defaults(0u64, std.http_origin.native_origin()).room_policy
+    let (to, created): (Sender[RoomRelayIn], Receiver[RoomRelayIn]) = channel.new(16u64)
+    let (bell, _events): (Sender[WireEvent], Receiver[WireEvent]) = channel.new(8u64)
+    let id = RoomSession(low: 1u64, high: 2u64)
+    let stale = RoomSession(low: 2u64, high: 2u64)
+    let owner = result
+        .unwrap(room_owner(
+        RoomLink(
+            remote: true,
+            policy,
+            relay: take to,
+            round_read: latest.new(arc.new(std.http.ReleaseRound(at: 1u64))),
+            max_message: 64u64,
+            live_limit: 512u64,
+            hooks: room_hooks,
+            t: None,
+        ),
+        id,
+        wire_port(take bell),
+    ))
+    let (
+        hub,
+        inputs,
+    ): (
+        core.Client[RoomTransfer],
+        Inbox[RoomTransfer],
+    ) = result.unwrap(conn.new(16u64, bytes 65536u64))
+    let (
+        replies,
+        _answers,
+    ): (core.Client[RoomAnswer], Inbox[RoomAnswer]) = result.unwrap(conn.new(16u64, bytes 65536u64))
+    let incoming = {
+        let (sender, inbox): (Sender[RoomRelayIn], Receiver[RoomRelayIn]) = channel.new(16u64)
+        result.unwrap(channel.try_send(sender, result.unwrap(channel.try_receive(created))))
+        for _ in 0 .. 3u64 {
+            result
+                .unwrap(channel.try_send(
+                sender,
+                FromRoomHub(RoomAnswer(id: stale, token: DeskRetired)),
+            ))
+            result
+                .unwrap(channel.try_send(
+                sender,
+                Back(stale, box.new(room_live_buffer(64u64, 1u64))),
+            ))
+            result.unwrap(channel.try_send(sender, Ring(stale, RoomBell(marker: 0u8))))
+        }
+        result
+            .unwrap(channel.try_send(
+            sender,
+            FromRoomHub(RoomAnswer(
+                id,
+                token: BufferReady(shared.new(room_live_buffer(512u64, 1u64))),
+            )),
+        ))
+        result.unwrap(channel.try_send(sender, FromRoomHub(RoomAnswer(id, token: DeskRetired))))
+        take inbox
+    }
+    bridge_room_inputs(take incoming, take hub, take replies, policy)
+    let Ok(OpenDesk(registered, ..)) = conn.try_receive(inputs) else {
+        fail("missing open")
+    }
+    assert(registered == id && result.is_err(conn.try_receive(inputs)))
+    let Ok(Fill(buffer)) = channel.try_receive(owner.lease.inbox) else {
+        fail("healthy desk lost")
+    }
+    assert(buffer.limit == 512u64)
+    let Ok(ClosedDesk(desk)) = channel.try_receive(owner.lease.inbox) else {
+        fail("missing retirement")
+    }
+    assert(desk.session == id)
+}
