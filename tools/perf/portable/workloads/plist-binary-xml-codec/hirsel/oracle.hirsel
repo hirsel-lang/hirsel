@@ -1,0 +1,164 @@
+const COUNT: u64 = 64
+
+fn same(a: plist.Value, b: plist.Value) -> bool {
+    match (a, b) {
+        (Text(x), Text(y)) => x == y,
+        (Integer(x), Integer(y)) => x == y,
+        (Unsigned(x), Unsigned(y)) => x == y,
+        (Real(x), Real(y)) => float.to_bits64(x) == float.to_bits64(y),
+        (Boolean(x), Boolean(y)) => x == y,
+        (Date(x), Date(y)) => x == y,
+        (Data(x), Data(y)) => x == y,
+        (Uid(x), Uid(y)) => x == y,
+        (Array(xs), Array(ys)) => {
+            if list.len(xs) != list.len(ys) {
+                return false
+            }
+            for i in 0u64 .. list.len(xs) {
+                if !same(xs[i], ys[i]) {
+                    return false
+                }
+            }
+            true
+        },
+        (Dict(xs), Dict(ys)) => {
+            if map.len(xs) != map.len(ys) {
+                return false
+            }
+            for (key, x) in xs {
+                let Some(y) = map.get(ys, key) else {
+                    return false
+                }
+                if !same(x, y) {
+                    return false
+                }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+fn read(d: Dir, path: String) -> Result[Bytes, String] waits {
+    let mut raw: Bytes = []
+    std.file.read_bounded(d, mut raw, path, 1048576) ?=> |_| "cannot read \(path)"
+    Ok(take raw)
+}
+
+fn decode(raw: Bytes, xml: bool) -> Result[plist.Value, String] {
+    if xml {
+        Ok(plist.decode_xml(raw, plist.defaults()) ?=> |_| "XML decode")
+    } else {
+        Ok(plist.decode_binary(raw, plist.defaults()) ?=> |_| "binary decode")
+    }
+}
+
+fn encode(v: plist.Value, xml: bool) -> Result[Bytes, String] {
+    if xml {
+        Ok(plist.encode_xml(v) ?=> |_| "XML encode")
+    } else {
+        Ok(plist.encode_binary(v) ?=> |_| "binary encode")
+    }
+}
+
+fn canonical(v: plist.Value, xml: bool) -> Result[Bytes, String] {
+    let wire = encode(v, xml)?
+    let back = decode(wire, xml)?
+    if !same(v, back) || wire != encode(back, xml)? {
+        return Error("round trip changed the value or canonical encoding")
+    }
+    Ok(take wire)
+}
+
+fn pair(bin: plist.Value, xml: plist.Value, i: u64) -> Result[(), String] {
+    let Dict(fields) = xml else {
+        return Error("missing XML dictionary")
+    }
+    let mut expected = clone(fields)
+    map.insert(mut expected, "uid", plist.Uid(0x1234567800000000 + i))
+    if !same(bin, plist.Dict(take expected)) {
+        return Error("binary and XML trees disagree")
+    }
+    let Error(UidRequiresBinary) = plist.encode_xml(bin) else {
+        return Error("expected binary-only UID")
+    }
+    Ok(())
+}
+
+fn verify(d: Dir) -> Result[(), String] waits {
+    for i in 0u64 .. COUNT {
+        let bin = decode(read(d, "\(i).bin")?, false) ?=> |e| "\(i): \(e)"
+        let xml = decode(read(d, "\(i).xml")?, true) ?=> |e| "\(i): \(e)"
+        let original = decode(read(d, "rust-\(i).bin")?, false)?
+        if !same(original, bin) {
+            return Error("f32 variation changed document \(i)")
+        }
+        pair(bin, xml, i) ?=> |e| "\(i): \(e)"
+        let b = canonical(bin, false) ?=> |e| "binary \(i): \(e)"
+        let x = canonical(xml, true) ?=> |e| "XML \(i): \(e)"
+        std.file.write(d, "h-\(i).bin", b) ?=> |_| "cannot write binary"
+        std.file.write(d, "h-\(i).xml", x) ?=> |_| "cannot write XML"
+    }
+    for i in 0u64 .. 7 {
+        if result.is_ok(plist.decode(read(d, "bad-\(i)")?, plist.defaults())) {
+            return Error("accepted bad-\(i)")
+        }
+    }
+    Ok(())
+}
+
+fn mix(h: u64, x: u64) -> u64 noalloc {
+    int.wrapping_mul(h ^ x, 0x100000001b3)
+}
+
+fn payload(h: u64, data: Bytes) -> u64 {
+    let mut state = mix(h, list.len(data))
+    for ch in data {
+        state = mix(state, int.widen(ch))
+    }
+    state
+}
+
+fn fold(h: u64, v: plist.Value) -> u64 {
+    match v {
+        Text(s) => payload(mix(h, 1), string.as_bytes(s)),
+        Integer(n) => mix(mix(h, 2), int.truncate(n)),
+        Unsigned(n) => mix(mix(h, 3), n),
+        Real(n) => mix(mix(h, 4), float.to_bits64(n)),
+        Boolean(b) => mix(
+            h,
+            if b {
+                5
+            } else {
+                6
+            },
+        ),
+        Date(
+            t,
+        ) => mix(
+            mix(mix(h, 7), int.truncate(std.time.unix_secs(t))),
+            int.widen(std.time.subsec_nanos(t)),
+        ),
+        Data(raw) => payload(mix(h, 8), raw),
+        Uid(n) => mix(mix(h, 9), n),
+        Array(items) => {
+            let mut state = mix(mix(h, 10), list.len(items))
+            for item in items {
+                state = fold(state, item)
+            }
+            state
+        },
+        Dict(m) => {
+            let mut names: List[String] = []
+            for (name, _) in m {
+                list.push(mut names, string.from(name))
+            }
+            list.sort_ordered(mut names)
+            let mut state = mix(mix(h, 11), list.len(names))
+            for name in names {
+                state = fold(payload(state, string.as_bytes(name)), option.unwrap(map.get(m, name)))
+            }
+            state
+        },
+    }
+}
