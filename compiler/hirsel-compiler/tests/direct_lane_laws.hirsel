@@ -8392,3 +8392,367 @@ fn x86_signed_divisions_by_a_constant_agree_at_every_length_of_divisor() {
         }
     }
 }
+
+fn pack_u32_pair(lo: u32, hi: u32) -> u64 {
+    int.widen(lo) | (int.widen(hi) << 32)
+}
+
+fn hash_words(words: List[u64]) -> u64 {
+    let mut h = 0u64
+    for w in words {
+        h = int.wrapping_add(int.wrapping_mul(h, 257), w)
+    }
+    h
+}
+
+// Ordered comparisons return false on any NaN lane, so a select whose true arm is one of the
+// compared operands (or whose false arm is guarded by `is_nan` / `ne(a, a)`) drops NaNs from
+// that arm and needs no canonical-NaN check before storing when the other arm is already canonical.
+@test
+fn ordered_select_elides_canonical_nan_when_false_arm_is_canonical() {
+    let shapes: List[
+        (String, u64, machine.PackOp, String),
+    ] = [
+        ("f32", 4, machine.PackCanonicalF32, "0.0f32"),
+        ("f32", 8, machine.PackCanonicalF32, "0.0f32"),
+        ("f64", 2, machine.PackCanonicalF64, "0.0f64"),
+        ("f64", 4, machine.PackCanonicalF64, "0.0f64"),
+    ]
+    for (lane, count, canon_op, zero) in shapes {
+        // Store of select(cmp(a, b), a, b) with non-canonical `a = x / y` and canonical/finite `b`.
+        for cmp in ["gt", "ge", "lt", "le"] {
+            let finite_b = "fn f(mut out: Simd[\(lane), \(count)], x: Simd[\(lane), \(count)], y: Simd[\(lane), \(count)]) noalloc {\n    let a = simd.div(x, y)\n    let b: Simd[\(lane), \(count)] = simd.splat(\(zero))\n    out = simd.select(simd.\(cmp)(a, b), a, b)\n}\n"
+            let b_fin = compiled_packed_body(finite_b)
+            assert(
+                count_pack_op(b_fin, canon_op)
+                    == 0, "\(lane)x\(count) \(cmp) finite b:\n\(graph.print(b_fin))",
+            )
+            assert(count_x86_canon_and_pack(b_fin, canon_op) == (0, 0), finite_b)
+
+            let param_b = "fn f(mut out: Simd[\(lane), \(count)], x: Simd[\(lane), \(count)], y: Simd[\(lane), \(count)], b: Simd[\(lane), \(count)]) noalloc {\n    let a = simd.sub(x, y)\n    out = simd.select(simd.\(cmp)(a, b), a, b)\n}\n"
+            let b_par = compiled_packed_body(param_b)
+            assert(
+                count_pack_op(b_par, canon_op)
+                    == 0, "\(lane)x\(count) \(cmp) param b:\n\(graph.print(b_par))",
+            )
+        }
+
+        // `eq(a, a)`, `ne(a, a)` (false arm), `is_nan(a)` (false arm), `is_finite(a)` (true arm),
+        // `select(gt(max(x, y), b), max(x, y), b)`, and double-sided clamp.
+        let idioms: List[
+            String,
+        ] = [
+            "fn f(mut out: Simd[\(lane), \(count)], x: Simd[\(lane), \(count)], y: Simd[\(lane), \(count)]) noalloc {\n    let a = simd.div(x, y)\n    let z: Simd[\(lane), \(count)] = simd.splat(\(zero))\n    out = simd.select(simd.eq(a, a), a, z)\n}\n", "fn f(mut out: Simd[\(lane), \(count)], x: Simd[\(lane), \(count)], y: Simd[\(lane), \(count)]) noalloc {\n    let a = simd.div(x, y)\n    let z: Simd[\(lane), \(count)] = simd.splat(\(zero))\n    out = simd.select(simd.ne(a, a), z, a)\n}\n", "fn f(mut out: Simd[\(lane), \(count)], x: Simd[\(lane), \(count)], y: Simd[\(lane), \(count)]) noalloc {\n    let a = simd.sub(x, y)\n    let z: Simd[\(lane), \(count)] = simd.splat(\(zero))\n    out = simd.select(simd.is_nan(a), z, a)\n}\n", "fn f(mut out: Simd[\(lane), \(count)], x: Simd[\(lane), \(count)], y: Simd[\(lane), \(count)]) noalloc {\n    let a = simd.div(x, y)\n    let z: Simd[\(lane), \(count)] = simd.splat(\(zero))\n    out = simd.select(simd.is_finite(a), a, z)\n}\n", "fn f(mut out: Simd[\(lane), \(count)], x: Simd[\(lane), \(count)], y: Simd[\(lane), \(count)], b: Simd[\(lane), \(count)]) noalloc {\n    let m = simd.max(x, y)\n    out = simd.select(simd.gt(m, b), m, b)\n}\n", "fn f(mut out: Simd[\(lane), \(count)], x: Simd[\(lane), \(count)], y: Simd[\(lane), \(count)], hi: Simd[\(lane), \(count)], lo: Simd[\(lane), \(count)]) noalloc {\n    let a = simd.sub(x, y)\n    let c1 = simd.select(simd.lt(a, hi), a, hi)\n    out = simd.select(simd.gt(c1, lo), c1, lo)\n}\n",
+        ]
+        for src in idioms {
+            let b = compiled_packed_body(src)
+            assert(count_pack_op(b, canon_op) == 0, "\(src)\n\(graph.print(b))")
+        }
+
+        // Occlusion-style loop: loop-carried `z = simd.add(z, step)` stored only through
+        // `simd.select(simd.gt(z, far), z, far)` needs zero canonicalization inside the loop.
+        let loop_src = "fn f(mut dst: Inline[\(lane), \(count * 4)], z0: Simd[\(lane), \(count)], step: Simd[\(lane), \(count)], far: Simd[\(lane), \(count)]) noalloc {\n    let mut z = z0\n    for i in 0u64 .. 4 {\n        let zt = simd.select(simd.gt(z, far), z, far)\n        inline.set_lanes(mut dst, i * \(count), zt)\n        z = simd.add(z, step)\n    }\n}\n"
+        let b_loop = compiled_packed_body(loop_src)
+        assert(count_pack_op(b_loop, canon_op) == 0, "\(loop_src)\n\(graph.print(b_loop))")
+    }
+
+    // Differential execution: `f32x4` and `f32x8` with `0.0/0.0`, `Inf-Inf`, `-0.0`, `+0.0`, finite values.
+    // Lane layout for `a = x / y`:
+    //   lane 0: 0.0 / 0.0 -> NaN (selects b = -0.0f32 -> 0x80000000)
+    //   lane 1: 6.0 / 2.0 -> 3.0 > 1.0 (selects a = 3.0 -> 0x40400000)
+    //   lane 2: -4.0 / 2.0 -> -2.0 <= 0.0 (selects b = 0.0 -> 0x00000000)
+    //   lane 3: +Inf / 1.0 -> +Inf > 1.0 (selects a = +Inf -> 0x7F800000)
+    let x0_32 = pack_u32_pair(0x00000000, 0x40C00000) // 0.0, 6.0
+    let x1_32 = pack_u32_pair(0xC0800000, 0x7F800000) // -4.0, +Inf
+    let y0_32 = pack_u32_pair(0x00000000, 0x40000000) // 0.0, 2.0
+    let y1_32 = pack_u32_pair(0x40000000, 0x3F800000) // 2.0, 1.0
+    let b0_32 = pack_u32_pair(0x80000000, 0x3F800000) // -0.0, 1.0
+    let b1_32 = pack_u32_pair(0x00000000, 0x3F800000) // +0.0, 1.0
+    let want0_32 = pack_u32_pair(0x80000000, 0x40400000)
+    let want1_32 = pack_u32_pair(0x00000000, 0x7F800000)
+
+    let exec_f32x4 =
+        #|fn f(x0: u64, x1: u64, y0: u64, y1: u64, b0: u64, b1: u64) -> u64 noalloc {
+        #|    let x: Simd[f32, 4] = simd.from_bits((simd.cast((simd.from([x0, x1]) : Simd[u64, 2])) : Simd[u32, 4]))
+        #|    let y: Simd[f32, 4] = simd.from_bits((simd.cast((simd.from([y0, y1]) : Simd[u64, 2])) : Simd[u32, 4]))
+        #|    let b: Simd[f32, 4] = simd.from_bits((simd.cast((simd.from([b0, b1]) : Simd[u64, 2])) : Simd[u32, 4]))
+        #|    let a = simd.div(x, y)
+        #|    let r = simd.select(simd.gt(a, b), a, b)
+        #|    let mut out: Inline[f32, 4] = [0.0; 4]
+        #|    inline.set_lanes(mut out, 0, r)
+        #|    let bits: Simd[u64, 2] = simd.cast(simd.to_bits((inline.lanes(out, 0) : Simd[f32, 4])))
+        #|    int.wrapping_add(int.wrapping_mul(simd.extract(bits, 0), 257), simd.extract(bits, 1))
+        #|}
+        #|
+    packet_result_oracle(
+        exec_f32x4,
+        [x0_32, x1_32, y0_32, y1_32, b0_32, b1_32],
+        hash_words([want0_32, want1_32]),
+    )
+
+    let exec_f32x8 =
+        #|fn f(x0: u64, x1: u64, y0: u64, y1: u64, b0: u64, b1: u64) -> u64 noalloc {
+        #|    let x: Simd[f32, 8] = simd.from_bits((simd.cast((simd.from([x0, x1, x1, x0]) : Simd[u64, 4])) : Simd[u32, 8]))
+        #|    let y: Simd[f32, 8] = simd.from_bits((simd.cast((simd.from([y0, y1, y1, y0]) : Simd[u64, 4])) : Simd[u32, 8]))
+        #|    let b: Simd[f32, 8] = simd.from_bits((simd.cast((simd.from([b0, b1, b1, b0]) : Simd[u64, 4])) : Simd[u32, 8]))
+        #|    let a = simd.div(x, y)
+        #|    let r = simd.select(simd.gt(a, b), a, b)
+        #|    let mut out: Inline[f32, 8] = [0.0; 8]
+        #|    inline.set_lanes(mut out, 0, r)
+        #|    let bits: Simd[u64, 4] = simd.cast(simd.to_bits((inline.lanes(out, 0) : Simd[f32, 8])))
+        #|    let mut h = 0u64
+        #|    h = int.wrapping_add(int.wrapping_mul(h, 257), simd.extract(bits, 0))
+        #|    h = int.wrapping_add(int.wrapping_mul(h, 257), simd.extract(bits, 1))
+        #|    h = int.wrapping_add(int.wrapping_mul(h, 257), simd.extract(bits, 2))
+        #|    int.wrapping_add(int.wrapping_mul(h, 257), simd.extract(bits, 3))
+        #|}
+        #|
+    packet_result_oracle(
+        exec_f32x8,
+        [x0_32, x1_32, y0_32, y1_32, b0_32, b1_32],
+        hash_words([want0_32, want1_32, want1_32, want0_32]),
+    )
+
+    // Differential execution: `f64x2` and `f64x4` with `Inf - Inf` and finite values.
+    // lane 0: +Inf - +Inf -> NaN (selects b = -0.0f64 -> 0x8000000000000000)
+    // lane 1: 5.0 - 1.0 -> 4.0 > 2.0 (selects a = 4.0 -> 0x4010000000000000)
+    let inf64 = 0x7FF0000000000000u64
+    let five64 = 0x4014000000000000u64
+    let one64 = 0x3FF0000000000000u64
+    let two64 = 0x4000000000000000u64
+    let four64 = 0x4010000000000000u64
+    let neg0_64 = 0x8000000000000000u64
+
+    let exec_f64x2 =
+        #|fn f(x0: u64, x1: u64, y0: u64, y1: u64, b0: u64, b1: u64) -> u64 noalloc {
+        #|    let x: Simd[f64, 2] = simd.from_bits((simd.from([x0, x1]) : Simd[u64, 2]))
+        #|    let y: Simd[f64, 2] = simd.from_bits((simd.from([y0, y1]) : Simd[u64, 2]))
+        #|    let b: Simd[f64, 2] = simd.from_bits((simd.from([b0, b1]) : Simd[u64, 2]))
+        #|    let a = simd.sub(x, y)
+        #|    let r = simd.select(simd.gt(a, b), a, b)
+        #|    let mut out: Inline[f64, 2] = [0.0; 2]
+        #|    inline.set_lanes(mut out, 0, r)
+        #|    let bits = simd.to_bits((inline.lanes(out, 0) : Simd[f64, 2]))
+        #|    int.wrapping_add(int.wrapping_mul(simd.extract(bits, 0), 257), simd.extract(bits, 1))
+        #|}
+        #|
+    packet_result_oracle(
+        exec_f64x2,
+        [inf64, five64, inf64, one64, neg0_64, two64],
+        hash_words([neg0_64, four64]),
+    )
+
+    let exec_f64x4 =
+        #|fn f(x0: u64, x1: u64, y0: u64, y1: u64, b0: u64, b1: u64) -> u64 noalloc {
+        #|    let x: Simd[f64, 4] = simd.from_bits((simd.from([x0, x1, x1, x0]) : Simd[u64, 4]))
+        #|    let y: Simd[f64, 4] = simd.from_bits((simd.from([y0, y1, y1, y0]) : Simd[u64, 4]))
+        #|    let b: Simd[f64, 4] = simd.from_bits((simd.from([b0, b1, b1, b0]) : Simd[u64, 4]))
+        #|    let a = simd.sub(x, y)
+        #|    let r = simd.select(simd.gt(a, b), a, b)
+        #|    let mut out: Inline[f64, 4] = [0.0; 4]
+        #|    inline.set_lanes(mut out, 0, r)
+        #|    let bits = simd.to_bits((inline.lanes(out, 0) : Simd[f64, 4]))
+        #|    let mut h = 0u64
+        #|    h = int.wrapping_add(int.wrapping_mul(h, 257), simd.extract(bits, 0))
+        #|    h = int.wrapping_add(int.wrapping_mul(h, 257), simd.extract(bits, 1))
+        #|    h = int.wrapping_add(int.wrapping_mul(h, 257), simd.extract(bits, 2))
+        #|    int.wrapping_add(int.wrapping_mul(h, 257), simd.extract(bits, 3))
+        #|}
+        #|
+    packet_result_oracle(
+        exec_f64x4,
+        [inf64, five64, inf64, one64, neg0_64, two64],
+        hash_words([neg0_64, four64, four64, neg0_64]),
+    )
+}
+
+// Soundness laws: when the false arm `b` (or any arm not zeroed on NaN by the mask) can hold a
+// non-canonical NaN (from `Inf - Inf`, `0.0 / 0.0`, or raw bits), `simd.select` must keep the
+// canonical-NaN pass and store Hirsel's canonical quiet NaN (`0x7FC00000` / `0x7FF8000000000000`).
+@test
+fn ordered_select_canonicalizes_noncanonical_false_arm_nans() {
+    let shapes: List[
+        (String, u64, machine.PackOp),
+    ] = [
+        ("f32", 4, machine.PackCanonicalF32),
+        ("f32", 8, machine.PackCanonicalF32),
+        ("f64", 2, machine.PackCanonicalF64),
+        ("f64", 4, machine.PackCanonicalF64),
+    ]
+    for (lane, count, canon_op) in shapes {
+        for cmp in ["gt", "ge", "lt", "le"] {
+            let false_arm_sub = "fn f(mut out: Simd[\(lane), \(count)], a: Simd[\(lane), \(count)], x: Simd[\(lane), \(count)], y: Simd[\(lane), \(count)]) noalloc {\n    let b = simd.sub(x, y)\n    out = simd.select(simd.\(cmp)(a, b), a, b)\n}\n"
+            let body = compiled_packed_body(false_arm_sub)
+            assert(
+                count_pack_op(body, canon_op)
+                    >= 1, "\(lane)x\(count) \(cmp) false-arm sub:\n\(graph.print(body))",
+            )
+        }
+        // Unsafe arm placements that must NOT elide canonicalization:
+        let must_keep: List[String] = [
+            // `a` is in the FALSE arm of `gt(a, b)`: when `a` is NaN, `a` is selected!
+            "fn f(mut out: Simd[\(lane), \(count)], x: Simd[\(lane), \(count)], y: Simd[\(lane), \(count)], b: Simd[\(lane), \(count)]) noalloc {\n    let a = simd.sub(x, y)\n    out = simd.select(simd.gt(a, b), b, a)\n}\n",
+            // `ne(a, b)` is TRUE when `a` is NaN, so `a` in the true arm is selected!
+            "fn f(mut out: Simd[\(lane), \(count)], x: Simd[\(lane), \(count)], y: Simd[\(lane), \(count)], b: Simd[\(lane), \(count)]) noalloc {\n    let a = simd.sub(x, y)\n    out = simd.select(simd.ne(a, b), a, b)\n}\n",
+            // `c` is not compared in `gt(a, b)`: `c` can be NaN while `a > b` is true!
+            "fn f(mut out: Simd[\(lane), \(count)], a: Simd[\(lane), \(count)], b: Simd[\(lane), \(count)], x: Simd[\(lane), \(count)], y: Simd[\(lane), \(count)]) noalloc {\n    let c = simd.div(x, y)\n    out = simd.select(simd.gt(a, b), c, b)\n}\n",
+            // Disjunction with an unrelated comparison: `c > d` can pick NaN `a`!
+            "fn f(mut out: Simd[\(lane), \(count)], x: Simd[\(lane), \(count)], y: Simd[\(lane), \(count)], b: Simd[\(lane), \(count)], c: Simd[\(lane), \(count)], d: Simd[\(lane), \(count)]) noalloc {\n    let a = simd.sub(x, y)\n    out = simd.select(simd.gt(a, b) | simd.gt(c, d), a, b)\n}\n",
+        ]
+        for src in must_keep {
+            let body = compiled_packed_body(src)
+            assert(
+                count_pack_op(body, canon_op)
+                    >= 1, "must keep canon:\n\(src)\n\(graph.print(body))",
+            )
+        }
+    }
+
+    // Hardware execution soundness: on x86-64, `Inf - Inf` and `0.0 / 0.0` produce negative qNaN
+    // (`0xFFC00000` / `0xFFF8000000000000`), and `from_bits` can receive raw non-canonical NaNs.
+    // Every stored NaN lane must equal Hirsel's canonical quiet NaN (`0x7FC00000` / `0x7FF8000000000000`).
+    let canon32 = 0x7FC00000u32
+    let canon64 = 0x7FF8000000000000u64
+
+    // f32x4 & f32x8: b = x - y with lane 0 = Inf - Inf (NaN), lane 1 = 5.0 - 2.0 (3.0),
+    // lane 2 = 1.0 - 1.0 (0.0), lane 3 = Inf - Inf (NaN); a = [2.0, 4.0, -1.0, 1.0].
+    // gt(a, b) selects: lane 0 -> b (canon NaN), lane 1 -> a (4.0), lane 2 -> b (0.0), lane 3 -> b (canon NaN).
+    let a0_32 = pack_u32_pair(0x40000000, 0x40800000) // 2.0, 4.0
+    let a1_32 = pack_u32_pair(0xBF800000, 0x3F800000) // -1.0, 1.0
+    let bx0_32 = pack_u32_pair(0x7F800000, 0x40A00000) // +Inf, 5.0
+    let bx1_32 = pack_u32_pair(0x3F800000, 0x7F800000) // 1.0, +Inf
+    let by0_32 = pack_u32_pair(0x7F800000, 0x40000000) // +Inf, 2.0
+    let by1_32 = pack_u32_pair(0x3F800000, 0x7F800000) // 1.0, +Inf
+    let w0_32 = pack_u32_pair(canon32, 0x40800000)
+    let w1_32 = pack_u32_pair(0x00000000, canon32)
+
+    for op in ["sub", "div"] {
+        let f32x4_false = "fn f(a0: u64, a1: u64, x0: u64, x1: u64, y0: u64, y1: u64) -> u64 noalloc {\n    let a: Simd[f32, 4] = simd.from_bits((simd.cast((simd.from([a0, a1]) : Simd[u64, 2])) : Simd[u32, 4]))\n    let x: Simd[f32, 4] = simd.from_bits((simd.cast((simd.from([x0, x1]) : Simd[u64, 2])) : Simd[u32, 4]))\n    let y: Simd[f32, 4] = simd.from_bits((simd.cast((simd.from([y0, y1]) : Simd[u64, 2])) : Simd[u32, 4]))\n    let b = simd.\(op)(x, y)\n    let r = simd.select(simd.gt(a, b), a, b)\n    let mut out: Inline[f32, 4] = [0.0; 4]\n    inline.set_lanes(mut out, 0, r)\n    let bits: Simd[u64, 2] = simd.cast(simd.to_bits((inline.lanes(out, 0) : Simd[f32, 4])))\n    int.wrapping_add(int.wrapping_mul(simd.extract(bits, 0), 257), simd.extract(bits, 1))\n}\n"
+        let f32x8_false = "fn f(a0: u64, a1: u64, x0: u64, x1: u64, y0: u64, y1: u64) -> u64 noalloc {\n    let a: Simd[f32, 8] = simd.from_bits((simd.cast((simd.from([a0, a1, a1, a0]) : Simd[u64, 4])) : Simd[u32, 8]))\n    let x: Simd[f32, 8] = simd.from_bits((simd.cast((simd.from([x0, x1, x1, x0]) : Simd[u64, 4])) : Simd[u32, 8]))\n    let y: Simd[f32, 8] = simd.from_bits((simd.cast((simd.from([y0, y1, y1, y0]) : Simd[u64, 4])) : Simd[u32, 8]))\n    let b = simd.\(op)(x, y)\n    let r = simd.select(simd.gt(a, b), a, b)\n    let mut out: Inline[f32, 8] = [0.0; 8]\n    inline.set_lanes(mut out, 0, r)\n    let bits: Simd[u64, 4] = simd.cast(simd.to_bits((inline.lanes(out, 0) : Simd[f32, 8])))\n    let mut h = 0u64\n    h = int.wrapping_add(int.wrapping_mul(h, 257), simd.extract(bits, 0))\n    h = int.wrapping_add(int.wrapping_mul(h, 257), simd.extract(bits, 1))\n    h = int.wrapping_add(int.wrapping_mul(h, 257), simd.extract(bits, 2))\n    int.wrapping_add(int.wrapping_mul(h, 257), simd.extract(bits, 3))\n}\n"
+        let (rx0, rx1, ry0, ry1, ew0, ew1) = if op == "sub" {
+            (bx0_32, bx1_32, by0_32, by1_32, w0_32, w1_32)
+        } else {
+            // div: lane 0 = 0/0 (NaN), lane 1 = 4/2 (2.0 < 4.0 -> a=4.0), lane 2 = 2/1 (2.0 > -1.0 -> b=2.0), lane 3 = 0/0 (NaN)
+            (
+                pack_u32_pair(0x00000000, 0x40800000),
+                pack_u32_pair(0x40000000, 0x00000000),
+                pack_u32_pair(0x00000000, 0x40000000),
+                pack_u32_pair(0x3F800000, 0x00000000),
+                pack_u32_pair(canon32, 0x40800000),
+                pack_u32_pair(0x40000000, canon32),
+            )
+        }
+        packet_result_oracle(
+            f32x4_false,
+            [a0_32, a1_32, rx0, rx1, ry0, ry1],
+            hash_words([ew0, ew1]),
+        )
+        packet_result_oracle(
+            f32x8_false,
+            [a0_32, a1_32, rx0, rx1, ry0, ry1],
+            hash_words([ew0, ew1, ew1, ew0]),
+        )
+    }
+
+    // Raw non-canonical NaN bit patterns in `b` (f32x4, f32x8): sNaN, negative qNaN, all-ones payload.
+    let raw_f32x4 =
+        #|fn f(a0: u64, a1: u64, b0: u64, b1: u64) -> u64 noalloc {
+        #|    let a: Simd[f32, 4] = simd.from_bits((simd.cast((simd.from([a0, a1]) : Simd[u64, 2])) : Simd[u32, 4]))
+        #|    let b: Simd[f32, 4] = simd.from_bits((simd.cast((simd.from([b0, b1]) : Simd[u64, 2])) : Simd[u32, 4]))
+        #|    let r = simd.select(simd.gt(a, b), a, b)
+        #|    let mut out: Inline[f32, 4] = [0.0; 4]
+        #|    inline.set_lanes(mut out, 0, r)
+        #|    let bits: Simd[u64, 2] = simd.cast(simd.to_bits((inline.lanes(out, 0) : Simd[f32, 4])))
+        #|    int.wrapping_add(int.wrapping_mul(simd.extract(bits, 0), 257), simd.extract(bits, 1))
+        #|}
+        #|
+    let raw_f32x8 =
+        #|fn f(a0: u64, a1: u64, b0: u64, b1: u64) -> u64 noalloc {
+        #|    let a: Simd[f32, 8] = simd.from_bits((simd.cast((simd.from([a0, a1, a1, a0]) : Simd[u64, 4])) : Simd[u32, 8]))
+        #|    let b: Simd[f32, 8] = simd.from_bits((simd.cast((simd.from([b0, b1, b1, b0]) : Simd[u64, 4])) : Simd[u32, 8]))
+        #|    let r = simd.select(simd.gt(a, b), a, b)
+        #|    let mut out: Inline[f32, 8] = [0.0; 8]
+        #|    inline.set_lanes(mut out, 0, r)
+        #|    let bits: Simd[u64, 4] = simd.cast(simd.to_bits((inline.lanes(out, 0) : Simd[f32, 8])))
+        #|    let mut h = 0u64
+        #|    h = int.wrapping_add(int.wrapping_mul(h, 257), simd.extract(bits, 0))
+        #|    h = int.wrapping_add(int.wrapping_mul(h, 257), simd.extract(bits, 1))
+        #|    h = int.wrapping_add(int.wrapping_mul(h, 257), simd.extract(bits, 2))
+        #|    int.wrapping_add(int.wrapping_mul(h, 257), simd.extract(bits, 3))
+        #|}
+        #|
+    for raw_nan in [0x7F800001u32, 0xFFC00123u32, 0xFFFFFFFFu32] {
+        let rb0 = pack_u32_pair(raw_nan, 0x3F800000) // raw NaN, 1.0 (< 4.0)
+        let rb1 = pack_u32_pair(0x00000000, raw_nan) // 0.0 (> -1.0), raw NaN
+        packet_result_oracle(raw_f32x4, [a0_32, a1_32, rb0, rb1], hash_words([w0_32, w1_32]))
+        packet_result_oracle(
+            raw_f32x8,
+            [a0_32, a1_32, rb0, rb1],
+            hash_words([w0_32, w1_32, w1_32, w0_32]),
+        )
+    }
+
+    // f64x2 & f64x4: `Inf - Inf`, `0.0 / 0.0`, and raw non-canonical 64-bit NaNs in false arm `b`.
+    let inf64 = 0x7FF0000000000000u64
+    let four64 = 0x4010000000000000u64
+    let two64 = 0x4000000000000000u64
+    let one64 = 0x3FF0000000000000u64
+    for op in ["sub", "div"] {
+        let f64x2_false = "fn f(a0: u64, a1: u64, x0: u64, x1: u64, y0: u64, y1: u64) -> u64 noalloc {\n    let a: Simd[f64, 2] = simd.from_bits((simd.from([a0, a1]) : Simd[u64, 2]))\n    let x: Simd[f64, 2] = simd.from_bits((simd.from([x0, x1]) : Simd[u64, 2]))\n    let y: Simd[f64, 2] = simd.from_bits((simd.from([y0, y1]) : Simd[u64, 2]))\n    let b = simd.\(op)(x, y)\n    let r = simd.select(simd.gt(a, b), a, b)\n    let mut out: Inline[f64, 2] = [0.0; 2]\n    inline.set_lanes(mut out, 0, r)\n    let bits = simd.to_bits((inline.lanes(out, 0) : Simd[f64, 2]))\n    int.wrapping_add(int.wrapping_mul(simd.extract(bits, 0), 257), simd.extract(bits, 1))\n}\n"
+        let f64x4_false = "fn f(a0: u64, a1: u64, x0: u64, x1: u64, y0: u64, y1: u64) -> u64 noalloc {\n    let a: Simd[f64, 4] = simd.from_bits((simd.from([a0, a1, a1, a0]) : Simd[u64, 4]))\n    let x: Simd[f64, 4] = simd.from_bits((simd.from([x0, x1, x1, x0]) : Simd[u64, 4]))\n    let y: Simd[f64, 4] = simd.from_bits((simd.from([y0, y1, y1, y0]) : Simd[u64, 4]))\n    let b = simd.\(op)(x, y)\n    let r = simd.select(simd.gt(a, b), a, b)\n    let mut out: Inline[f64, 4] = [0.0; 4]\n    inline.set_lanes(mut out, 0, r)\n    let bits = simd.to_bits((inline.lanes(out, 0) : Simd[f64, 4]))\n    let mut h = 0u64\n    h = int.wrapping_add(int.wrapping_mul(h, 257), simd.extract(bits, 0))\n    h = int.wrapping_add(int.wrapping_mul(h, 257), simd.extract(bits, 1))\n    h = int.wrapping_add(int.wrapping_mul(h, 257), simd.extract(bits, 2))\n    int.wrapping_add(int.wrapping_mul(h, 257), simd.extract(bits, 3))\n}\n"
+        let (rx0, rx1, ry0, ry1) = if op == "sub" {
+            (inf64, two64, inf64, one64) // lane 0: Inf-Inf=NaN, lane 1: 2-1=1.0 (< a=4.0)
+        } else {
+            (0u64, two64, 0u64, one64) // lane 0: 0/0=NaN, lane 1: 2/1=2.0 (< a=4.0)
+        }
+        packet_result_oracle(
+            f64x2_false,
+            [two64, four64, rx0, rx1, ry0, ry1],
+            hash_words([canon64, four64]),
+        )
+        packet_result_oracle(
+            f64x4_false,
+            [two64, four64, rx0, rx1, ry0, ry1],
+            hash_words([canon64, four64, four64, canon64]),
+        )
+    }
+
+    let raw_f64x2 =
+        #|fn f(a0: u64, a1: u64, b0: u64, b1: u64) -> u64 noalloc {
+        #|    let a: Simd[f64, 2] = simd.from_bits((simd.from([a0, a1]) : Simd[u64, 2]))
+        #|    let b: Simd[f64, 2] = simd.from_bits((simd.from([b0, b1]) : Simd[u64, 2]))
+        #|    let r = simd.select(simd.gt(a, b), a, b)
+        #|    let mut out: Inline[f64, 2] = [0.0; 2]
+        #|    inline.set_lanes(mut out, 0, r)
+        #|    let bits = simd.to_bits((inline.lanes(out, 0) : Simd[f64, 2]))
+        #|    int.wrapping_add(int.wrapping_mul(simd.extract(bits, 0), 257), simd.extract(bits, 1))
+        #|}
+        #|
+    let raw_f64x4 =
+        #|fn f(a0: u64, a1: u64, b0: u64, b1: u64) -> u64 noalloc {
+        #|    let a: Simd[f64, 4] = simd.from_bits((simd.from([a0, a1, a1, a0]) : Simd[u64, 4]))
+        #|    let b: Simd[f64, 4] = simd.from_bits((simd.from([b0, b1, b1, b0]) : Simd[u64, 4]))
+        #|    let r = simd.select(simd.gt(a, b), a, b)
+        #|    let mut out: Inline[f64, 4] = [0.0; 4]
+        #|    inline.set_lanes(mut out, 0, r)
+        #|    let bits = simd.to_bits((inline.lanes(out, 0) : Simd[f64, 4]))
+        #|    let mut h = 0u64
+        #|    h = int.wrapping_add(int.wrapping_mul(h, 257), simd.extract(bits, 0))
+        #|    h = int.wrapping_add(int.wrapping_mul(h, 257), simd.extract(bits, 1))
+        #|    h = int.wrapping_add(int.wrapping_mul(h, 257), simd.extract(bits, 2))
+        #|    int.wrapping_add(int.wrapping_mul(h, 257), simd.extract(bits, 3))
+        #|}
+        #|
+    for raw_nan in [0x7FF0000000000001u64, 0xFFF8000000000123u64, 0xFFFFFFFFFFFFFFFFu64] {
+        packet_result_oracle(
+            raw_f64x2,
+            [two64, four64, raw_nan, one64],
+            hash_words([canon64, four64]),
+        )
+        packet_result_oracle(
+            raw_f64x4,
+            [two64, four64, raw_nan, one64],
+            hash_words([canon64, four64, four64, canon64]),
+        )
+    }
+}

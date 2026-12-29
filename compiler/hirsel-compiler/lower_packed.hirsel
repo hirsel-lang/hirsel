@@ -2009,23 +2009,228 @@ fn pk_repeated_bits(w: ir.Body, def: List[u64], consts: List[Option[u64]], v: u6
     None
 }
 
-// A select copies entire lanes only for complementary arms of the same full-lane mask.
-fn pk_select_width(w: ir.Body, def: List[u64], consts: List[Option[u64]], mask: u64) -> u8 {
-    let k = def[mask]
-    if k != PR_NONE {
-        if let Some(op) = machine.inline_pack(w, k) {
-            if op == machine.PackSignI64 {
-                return PK_NAN64
+fn pk_is_zero_mask(w: ir.Body, def: List[u64], consts: List[Option[u64]], v: u64) -> bool {
+    let k = def[v]
+    if k != PR_NONE && machine.inline_pack(w, k) == Some(machine.PackZero) {
+        return true
+    }
+    pk_repeated_bits(w, def, consts, v) == Some(0)
+}
+
+fn pk_is_ones_mask(w: ir.Body, def: List[u64], consts: List[Option[u64]], v: u64) -> bool {
+    let k = def[v]
+    if k != PR_NONE && machine.inline_pack(w, k) == Some(machine.PackOnes) {
+        return true
+    }
+    pk_repeated_bits(w, def, consts, v) == Some(PK_ONES)
+}
+
+// Peels operations that preserve which lanes are NaN (abs, sign flip, canonicalization).
+fn pk_nan_root(w: ir.Body, def: List[u64], consts: List[Option[u64]], v: u64, wide: bool) -> u64 {
+    let width = pk_nan_width(wide)
+    let mut cur = v
+    for _ in 0u64 .. 8 {
+        let k = def[cur]
+        if k == PR_NONE {
+            break
+        }
+        let Some(op) = machine.inline_pack(w, k) else {
+            break
+        }
+        let ir.Call(call: c) = w.insts[k] else {
+            break
+        }
+        let row = w.calls[int.widen(c.id)]
+        if !wide && op == machine.PackCanonicalF32 || wide && op == machine.PackCanonicalF64 {
+            cur = pk_arg(w, row, 0)
+            continue
+        }
+        if op == machine.PackAnd || op == machine.PackXor {
+            let flip = op == machine.PackXor
+            let a = pk_arg(w, row, 0)
+            let b = pk_arg(w, row, 1)
+            if let Some(
+                bits,
+            ) = pk_repeated_bits(w, def, consts, a) && pk_sign_bits(bits, flip, true) & width != 0 {
+                cur = b
+                continue
             }
-            if let ir.Call(
-                call: c,
-            ) = w.insts[
-                k
-            ] && op == machine.PackSarI32
-                && consts[pk_arg(w, w.calls[int.widen(c.id)], 1)] == Some(31) {
-                return PK_NAN32
+            if let Some(
+                bits,
+            ) = pk_repeated_bits(w, def, consts, b) && pk_sign_bits(bits, flip, true) & width != 0 {
+                cur = a
+                continue
             }
         }
+        break
+    }
+    cur
+}
+
+// Whether every lane of `mask` is all-ones (`ones`) or all-zeros (`!ones`) whenever the
+// corresponding float lane of `root` is NaN.
+fn pk_mask_on_nan(
+    w: ir.Body,
+    def: List[u64],
+    consts: List[Option[u64]],
+    mask: u64,
+    root: u64,
+    wide: bool,
+    ones: bool,
+    limit: u64,
+) -> bool {
+    if limit == 0 {
+        return false
+    }
+    if ones {
+        if pk_is_ones_mask(w, def, consts, mask) {
+            return true
+        }
+    } else if pk_is_zero_mask(w, def, consts, mask) {
+        return true
+    }
+    let k = def[mask]
+    if k == PR_NONE {
+        return false
+    }
+    let Some(op) = machine.inline_pack(w, k) else {
+        return false
+    }
+    let ir.Call(call: c) = w.insts[k] else {
+        return false
+    }
+    let row = w.calls[int.widen(c.id)]
+    if !wide && op == machine.PackSarI32 && consts[pk_arg(w, row, 1)] == Some(31) {
+        return pk_mask_on_nan(w, def, consts, pk_arg(w, row, 0), root, false, ones, limit - 1)
+    }
+    if wide && op == machine.PackSignI64 {
+        return pk_mask_on_nan(w, def, consts, pk_arg(w, row, 0), root, true, ones, limit - 1)
+    }
+    if !ones {
+        let cmp = if wide {
+            op == machine.PackEqF64 || op == machine.PackLtF64 || op == machine.PackLeF64
+        } else {
+            op == machine.PackEqF32 || op == machine.PackLtF32 || op == machine.PackLeF32
+        }
+        if cmp {
+            return pk_nan_root(w, def, consts, pk_arg(w, row, 0), wide) == root
+                || pk_nan_root(w, def, consts, pk_arg(w, row, 1), wide) == root
+        }
+    }
+    if op == machine.PackXor {
+        let a = pk_arg(w, row, 0)
+        let b = pk_arg(w, row, 1)
+        if pk_is_ones_mask(w, def, consts, b) {
+            return pk_mask_on_nan(w, def, consts, a, root, wide, !ones, limit - 1)
+        }
+        if pk_is_ones_mask(w, def, consts, a) {
+            return pk_mask_on_nan(w, def, consts, b, root, wide, !ones, limit - 1)
+        }
+        return false
+    }
+    if op == machine.PackAnd {
+        let a = pk_arg(w, row, 0)
+        let b = pk_arg(w, row, 1)
+        if ones {
+            return pk_mask_on_nan(w, def, consts, a, root, wide, true, limit - 1)
+                && pk_mask_on_nan(w, def, consts, b, root, wide, true, limit - 1)
+        }
+        return pk_mask_on_nan(w, def, consts, a, root, wide, false, limit - 1)
+            || pk_mask_on_nan(w, def, consts, b, root, wide, false, limit - 1)
+    }
+    if op == machine.PackOr {
+        let a = pk_arg(w, row, 0)
+        let b = pk_arg(w, row, 1)
+        if ones {
+            return pk_mask_on_nan(w, def, consts, a, root, wide, true, limit - 1)
+                || pk_mask_on_nan(w, def, consts, b, root, wide, true, limit - 1)
+        }
+        return pk_mask_on_nan(w, def, consts, a, root, wide, false, limit - 1)
+            && pk_mask_on_nan(w, def, consts, b, root, wide, false, limit - 1)
+    }
+    if op == machine.PackAndNot {
+        let a = pk_arg(w, row, 0)
+        let b = pk_arg(w, row, 1)
+        if ones {
+            return pk_mask_on_nan(w, def, consts, a, root, wide, false, limit - 1)
+                && pk_mask_on_nan(w, def, consts, b, root, wide, true, limit - 1)
+        }
+        return pk_mask_on_nan(w, def, consts, a, root, wide, true, limit - 1)
+            || pk_mask_on_nan(w, def, consts, b, root, wide, false, limit - 1)
+    }
+    false
+}
+
+// Widths at which masking `val` by `mask` (or `~mask` when `ones`) zeros every NaN lane of `val`.
+fn pk_mask_drops_nan(
+    w: ir.Body,
+    def: List[u64],
+    consts: List[Option[u64]],
+    mask: u64,
+    val: u64,
+    ones: bool,
+) -> u8 {
+    let mut dropped = 0u8
+    let root32 = pk_nan_root(w, def, consts, val, false)
+    if pk_mask_on_nan(w, def, consts, mask, root32, false, ones, 6) {
+        dropped = dropped | PK_NAN32
+    }
+    let root64 = pk_nan_root(w, def, consts, val, true)
+    if pk_mask_on_nan(w, def, consts, mask, root64, true, ones, 6) {
+        dropped = dropped | PK_NAN64
+    }
+    dropped
+}
+
+// A select copies entire lanes only for complementary arms of the same full-lane mask.
+fn pk_select_width(
+    w: ir.Body,
+    def: List[u64],
+    consts: List[Option[u64]],
+    mask: u64,
+    limit: u64,
+) -> u8 {
+    if limit == 0 {
+        return 0
+    }
+    if pk_is_zero_mask(w, def, consts, mask) || pk_is_ones_mask(w, def, consts, mask) {
+        return PK_NAN_BOTH
+    }
+    let k = def[mask]
+    if k == PR_NONE {
+        return 0
+    }
+    let Some(op) = machine.inline_pack(w, k) else {
+        return 0
+    }
+    let ir.Call(call: c) = w.insts[k] else {
+        return 0
+    }
+    let row = w.calls[int.widen(c.id)]
+    if op == machine.PackSignI64
+        || op == machine.PackEqF64
+        || op == machine.PackLtF64
+        || op == machine.PackLeF64
+        || op == machine.PackEqI64
+        || op == machine.PackGtI64 {
+        return PK_NAN64
+    }
+    if op == machine.PackEqF32
+        || op == machine.PackLtF32
+        || op == machine.PackLeF32
+        || op == machine.PackEqI32
+        || op == machine.PackGtI32 {
+        return PK_NAN32
+    }
+    if op == machine.PackSarI32 && consts[pk_arg(w, row, 1)] == Some(31) {
+        return PK_NAN32
+    }
+    if op == machine.PackAnd
+        || op == machine.PackOr
+        || op == machine.PackXor
+        || op == machine.PackAndNot {
+        return pk_select_width(w, def, consts, pk_arg(w, row, 0), limit - 1)
+            & pk_select_width(w, def, consts, pk_arg(w, row, 1), limit - 1)
     }
     0
 }
@@ -2066,26 +2271,29 @@ fn pk_pack_carries(
             }
         }
     }
-    if op == machine.PackAnd || op == machine.PackAndNot {
-        return pk_select_width(w, def, consts, uses[0])
-    }
     if op == machine.PackOr {
+        if list.len(uses) == 2 && uses[0] == uses[1] {
+            return PK_NAN_BOTH
+        }
         let (a, b) = (def[uses[0]], def[uses[1]])
         if a == PR_NONE || b == PR_NONE {
             return 0
         }
-        if let (
-            ir.Call(call: x),
-            ir.Call(call: y),
-        ) = (
-            w.insts[a],
-            w.insts[b],
-        ) && machine.inline_pack(w, a) == Some(machine.PackAnd)
-            && machine.inline_pack(w, b) == Some(machine.PackAndNot) {
-            let mask = pk_arg(w, w.calls[int.widen(x.id)], 0)
-            if mask == pk_arg(w, w.calls[int.widen(y.id)], 0) {
-                return pk_select_width(w, def, consts, mask)
-            }
+        let (ir.Call(call: x), ir.Call(call: y)) = (w.insts[a], w.insts[b]) else {
+            return 0
+        }
+        let left = machine.inline_pack(w, a)
+        let right = machine.inline_pack(w, b)
+        let (yes, no) = if left == Some(machine.PackAnd) && right == Some(machine.PackAndNot) {
+            (w.calls[int.widen(x.id)], w.calls[int.widen(y.id)])
+        } else if left == Some(machine.PackAndNot) && right == Some(machine.PackAnd) {
+            (w.calls[int.widen(y.id)], w.calls[int.widen(x.id)])
+        } else {
+            return 0
+        }
+        let mask = pk_arg(w, no, 0)
+        if pk_arg(w, yes, 0) == mask || pk_arg(w, yes, 1) == mask {
+            return pk_select_width(w, def, consts, mask, 6)
         }
     }
     0
@@ -2431,7 +2639,7 @@ fn pk_nan_demand(w: ir.Body, depth: List[u64], mut exits: List[PkExit]) -> List[
     }
     let mut show: List[u8] = []
     ir.fill(mut show, n, 0)
-    let mut inputs: List[List[u64]] = list.with_capacity(n)
+    let mut inputs: List[List[(u64, u8)]] = list.with_capacity(n)
     for _ in 0u64 .. n {
         ir.push(mut inputs, [])
     }
@@ -2447,8 +2655,31 @@ fn pk_nan_demand(w: ir.Body, depth: List[u64], mut exits: List[PkExit]) -> List[
             if list.is_empty(uses) {
                 continue
             }
-            let (lanes, carries) = pk_nan_use(w, k, def, consts, uses)
-            for x in uses {
+            let (base_lanes, base_carries) = pk_nan_use(w, k, def, consts, uses)
+            let pack_op = machine.inline_pack(w, k)
+            for idx in 0u64 .. list.len(uses) {
+                let x = uses[idx]
+                let mut drop = if base_carries {
+                    0u8
+                } else {
+                    base_lanes
+                }
+                let mut carry = if base_carries {
+                    base_lanes
+                } else {
+                    0u8
+                }
+                if pack_op == Some(machine.PackAnd) && list.len(uses) == 2 {
+                    let other = uses[1 - idx]
+                    drop = drop | pk_mask_drops_nan(w, def, consts, other, x, false)
+                    carry = carry | pk_select_width(w, def, consts, other, 6)
+                } else if pack_op == Some(machine.PackAndNot) && list.len(uses) == 2 && idx == 1 {
+                    let mask = uses[0]
+                    drop = drop | pk_mask_drops_nan(w, def, consts, mask, x, true)
+                    carry = carry | pk_select_width(w, def, consts, mask, 6)
+                }
+                carry = carry & (PK_NAN_BOTH ^ drop)
+                let kept = drop | carry
                 let mut owed = (0u64, 0u8)
                 let mut count = PR_NONE
                 if !list.is_empty(source.at) {
@@ -2460,8 +2691,8 @@ fn pk_nan_demand(w: ir.Body, depth: List[u64], mut exits: List[PkExit]) -> List[
                 }
                 let (level, width) = owed
                 if let ir.Store(..) | ir.Call(..) = w.insts[k] && width != 0 && level > depth[t] {
-                    if lanes & width == 0 || carries {
-                        let via = if lanes & width != 0 {
+                    if kept & width != width || carry & width != 0 {
+                        let via = if kept & width == width {
                             defs[0]
                         } else {
                             PR_NONE
@@ -2480,9 +2711,9 @@ fn pk_nan_demand(w: ir.Body, depth: List[u64], mut exits: List[PkExit]) -> List[
                     }
                     continue
                 }
-                show[x] = show[x] | (PK_NAN_BOTH ^ lanes)
-                if carries {
-                    ir.push(mut inputs[defs[0]], x)
+                show[x] = show[x] | (PK_NAN_BOTH ^ kept)
+                if carry != 0 {
+                    ir.push(mut inputs[defs[0]], (x, carry))
                 }
             }
         }
@@ -2507,7 +2738,7 @@ fn pk_nan_demand(w: ir.Body, depth: List[u64], mut exits: List[PkExit]) -> List[
         let t: u64 = int.widen(e.target.id)
         for j in 0u64 .. int.widen(e.args.len) {
             let from = ir.value_name(w.pool[int.widen(e.args.start) + j])
-            ir.push(mut inputs[ir.value_name(ir.param(w, t, j))], from)
+            ir.push(mut inputs[ir.value_name(ir.param(w, t, j))], (from, PK_NAN_BOTH))
         }
     }
     // Each width reaches each name at most once, including around loop back edges.
@@ -2518,8 +2749,8 @@ fn pk_nan_demand(w: ir.Body, depth: List[u64], mut exits: List[PkExit]) -> List[
         }
     }
     while let Some(d) = list.pop(mut pending) {
-        for x in inputs[d] {
-            let next = show[x] | show[d]
+        for (x, mask) in inputs[d] {
+            let next = show[x] | (show[d] & mask)
             if next != show[x] {
                 show[x] = next
                 ir.push(mut pending, x)
@@ -3322,6 +3553,35 @@ type PkExact {
     raw: List[bool]
 }
 
+// Whether masking `val` by an exact `mask` (or `~mask` when `ones`) drops every raw NaN lane
+// that `val` could produce, leaving only exact bits.
+fn pk_exact_masked(w: ir.Body, f: PkMags, mask: u64, val: u64, ones: bool) -> bool {
+    if list.is_empty(f.def) {
+        return false
+    }
+    let dropped = pk_mask_drops_nan(w, f.def, f.consts, mask, val, ones)
+    if dropped == 0 {
+        return false
+    }
+    for wide in [false, true] {
+        if dropped & pk_nan_width(wide) == 0 {
+            continue
+        }
+        let root = pk_nan_root(w, f.def, f.consts, val, wide)
+        let k = f.def[root]
+        if k == PR_NONE {
+            continue
+        }
+        let Some(op) = machine.inline_pack(w, k) else {
+            continue
+        }
+        if machine.pack_math(op) == Some(wide) {
+            return true
+        }
+    }
+    false
+}
+
 fn pk_exact_call(w: ir.Body, show: List[u8], f: PkMags, e: PkExact, k: u64, r: u64) -> bool {
     let Some(op) = machine.inline_pack(w, k) else {
         return false
@@ -3337,6 +3597,30 @@ fn pk_exact_call(w: ir.Body, show: List[u8], f: PkMags, e: PkExact, k: u64, r: u
         // Without demand it goes, and what it read may be an integer.
         let wide = op == machine.PackCanonicalF64
         return show[r] & pk_nan_width(wide) != 0 || pk_finite(f.at, pk_arg(w, row, 0), wide)
+    }
+    if op == machine.PackEqF32
+        || op == machine.PackLtF32
+        || op == machine.PackLeF32
+        || op == machine.PackEqF64
+        || op == machine.PackLtF64
+        || op == machine.PackLeF64 {
+        return true
+    }
+    if op == machine.PackAnd && row.args.len == 2 {
+        let (a, b) = (pk_arg(w, row, 0), pk_arg(w, row, 1))
+        return a != PR_NONE
+            && b != PR_NONE
+            && (
+                e.at[a] && (e.at[b] || pk_exact_masked(w, f, a, b, false))
+                    || e.at[b] && pk_exact_masked(w, f, b, a, false)
+            )
+    }
+    if op == machine.PackAndNot && row.args.len == 2 {
+        let (mask, val) = (pk_arg(w, row, 0), pk_arg(w, row, 1))
+        return mask != PR_NONE
+            && val != PR_NONE
+            && e.at[mask]
+            && (e.at[val] || pk_exact_masked(w, f, mask, val, true))
     }
     for i in 0u64 .. int.widen(row.args.len) {
         let x = pk_arg(w, row, i)
