@@ -14,5 +14,4 @@ selection until per-target emitted-code evidence preserves private barriers
   `chacha20_poly1305_seal_to`, `chacha20_poly1305_open_to`.
 
 Seal and open append their result to the caller's list. A refusal leaves that
-list as it was. `aes_gcm_seal`, `aes_gcm_open`, `chacha20_poly1305_seal` and
-`chacha20_poly1305_open` return a new list.
+list as it was.
