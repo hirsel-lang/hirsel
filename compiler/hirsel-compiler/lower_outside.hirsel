@@ -35,6 +35,333 @@ pub const NON_FAILING: u8 = 10
 /// Whether a function is proven to terminate without an unbounded loop or recursion cycle.
 pub const WILL_RETURN: u8 = 11
 
+/// Closed-world callee effects. Each row is an immutable summary of one function or lifted
+/// closure. `unknown` is deliberately sticky so indirect, host and runtime calls fail closed.
+pub const EFFECT: u8 = 10
+
+pub type EffectSummary: plain + key {
+    mut_param_mask: u64,
+    heap_write: bool,
+    list_resize: bool,
+    unknown: bool,
+    noalloc: bool,
+    no_tasks: bool
+}
+
+type EffectLocal {
+    summary: EffectSummary,
+    calls: List[u64]
+}
+
+const EFFECT_KEY: u64 = 9223372036854775808
+
+fn effect_key(f: u64) -> u64 {
+    EFFECT_KEY | f
+}
+
+fn effect_bits(s: EffectSummary) -> List[u64] {
+    [
+        s.mut_param_mask,
+        if s.heap_write {
+            1
+        } else {
+            0
+        },
+        if s.list_resize {
+            1
+        } else {
+            0
+        },
+        if s.unknown {
+            1
+        } else {
+            0
+        },
+        if s.noalloc {
+            1
+        } else {
+            0
+        },
+        if s.no_tasks {
+            1
+        } else {
+            0
+        },
+    ]
+}
+
+fn effect_from_bits(bits: List[u64]) -> Option[EffectSummary] {
+    if list.len(bits) != 6 {
+        return None
+    }
+    Some(EffectSummary(
+        mut_param_mask: bits[0],
+        heap_write: bits[1] != 0,
+        list_resize: bits[2] != 0,
+        unknown: bits[3] != 0,
+        noalloc: bits[4] != 0,
+        no_tasks: bits[5] != 0,
+    ))
+}
+
+fn whole_write(paths: List[source.borrow_contract.FieldPath]) -> bool {
+    for path in paths {
+        if list.is_empty(path) {
+            return true
+        }
+    }
+    false
+}
+
+fn effect_type_is_resizable(c: check.Checked, t: u32) -> bool {
+    match c.tys[int.widen(t)] {
+        types.ListOf(..) | types.ColumnsOf(..) | types.MapOf(..) => true,
+        types.Fixed
+            | types.Formal(..)
+            | types.Applied(..)
+            | types.RecordOf(..)
+            | types.SumOf(..)
+            | types.SecretOf(..)
+            | types.ServedOf(..)
+            | types.CallOf(..)
+            | types.StaticFnOf(..)
+            | types.CodeOf(..)
+            | types.ViewParamOf(..)
+            | types.SenderOf(..)
+            | types.ReceiverOf(..)
+            | types.SharedOf(..)
+            | types.RegionParam
+            | types.Stream(..)
+            | types.CompactRef(..)
+            | types.CellOf(..)
+            | types.BoxOf(..)
+            | types.ArcOf(..)
+            | types.RcOf(..)
+            | types.ClientOf(..)
+            | types.InboxOf(..)
+            | types.TaskOf(..)
+            | types.TaskSetOf(..)
+            | types.LatestOf(..)
+            | types.PublisherOf(..)
+            | types.ReaderOf(..)
+            | types.FrozenBuffer
+            | types.SimdOf(..)
+            | types.InlineOf(..)
+            | types.OptionOf(..)
+            | types.OptionViewOf(..)
+            | types.ResultOf(..)
+            | types.TupleOf(..)
+            | types.CallableOf(..) => false,
+    }
+}
+
+fn effect_builtin_write(kind: u8) -> (bool, bool) {
+    let grows = kind == check.LIST_PUSH
+        || kind == check.LIST_POP
+        || kind == check.LIST_FILL
+        || kind == check.LIST_TRUNCATE
+        || kind == check.LIST_APPEND
+        || kind == check.LIST_CLEAR
+        || kind == check.LIST_INSERT
+        || kind == check.LIST_REMOVE
+        || kind == check.MAP_INSERT
+        || kind == check.STRING_RESERVE
+        || kind == check.SWAP_REMOVE
+    let writes = grows
+        || kind == check.WRITE_BYTES
+        || kind == check.FILL_SLICE
+        || kind == check.COPY_FROM_SLICE
+        || kind == check.LIST_SET
+        || kind == check.REPLACE
+        || kind == check.PUT_WORD_LE
+        || kind == check.DIGEST_BLOCK
+        || kind == check.DIGEST_BLOCKS
+        || kind == check.SET_WORD_LE
+        || kind == check.FILL_WITHIN
+    (writes, grows)
+}
+
+fn effect_unknown_call(kind: u8) -> bool {
+    kind == check.CALL_VALUE
+        || kind == check.FUNCTION_VALUE
+        || kind == check.LIBRARY_CALL
+        || kind == check.DECIMAL_CALL
+        || kind == check.STREAM_PROVIDER
+        || kind == check.STDIN_READ
+        || kind == check.ISOLATE
+        || kind == check.CODE_CALLABLE
+        || kind == check.CODE_REVISION
+        || kind == check.SIMD_CALL
+        || kind == check.LANES_CALL
+        || kind == check.CONNECTION_NEW
+        || kind == check.WORK_STEPS
+        || kind == check.STEP_BOUND
+        || kind == check.TELEMETRY
+        || kind == check.TELEMETRY_DIMS
+}
+
+fn effect_summary_local(m: source.syntax.Module, c: check.Checked, f: u64) -> EffectLocal {
+    let nf = list.len(m.functions)
+    let mut mut_mask = 0u64
+    let mut heap = false
+    let mut resize = false
+    let mut unknown = f >= list.len(c.signatures)
+    if f < list.len(c.signatures) {
+        let sig = c.signatures[f]
+        if f < list.len(c.borrow_contracts) {
+            let contract = c.borrow_contracts[f]
+            for k in 0u64 .. list.len(sig.params) {
+                if sig.modes[k] == source.syntax.MUT && k < 64 {
+                    mut_mask |= 1u64 << k
+                }
+                if k < list.len(contract.params) {
+                    let access = contract.params[k]
+                    if !list.is_empty(access.writes) {
+                        heap = true
+                        if k < 64 {
+                            mut_mask |= 1u64 << k
+                        }
+                        resize = resize
+                            || whole_write(access.writes)
+                                && effect_type_is_resizable(c, sig.params[k])
+                    }
+                }
+            }
+        } else {
+            unknown = true
+        }
+    }
+    let mut calls: List[u64] = ir.empty_list()
+    if f < nf {
+        let body = m.functions[f].body
+        for e in check.written_nodes(m, body).exprs {
+            if let source.syntax.Call(
+                callee: callee,
+                ..,
+            ) = source.syntax.expr(m, source.syntax.ExprId(index: e)) {
+                let kind = c.kind[int.widen(callee.index)]
+                let (writes, grows) = effect_builtin_write(kind)
+                heap = heap || writes
+                resize = resize || grows
+                if kind == check.FUNCTION {
+                    let target: u64 = int.widen(c.target[int.widen(callee.index)])
+                    if target < list.len(c.signatures)
+                        && !(target < nf && check.signature_only(m.functions[target]))
+                        && !list.contains(calls, target) {
+                        ir.push(mut calls, target)
+                    } else {
+                        unknown = true
+                    }
+                } else {
+                    unknown = unknown || effect_unknown_call(kind)
+                }
+            }
+        }
+    } else if f - nf < list.len(c.lifted) {
+        unknown = true
+    }
+    let mut summary = EffectSummary(
+        mut_param_mask: mut_mask,
+        heap_write: heap,
+        list_resize: resize,
+        unknown: unknown,
+        noalloc: f < nf && m.functions[f].noalloc,
+        no_tasks: f < nf && !m.functions[f].waits,
+    )
+    if summary.unknown {
+        summary.mut_param_mask = int.U64_MAX
+        summary.heap_write = true
+        summary.list_resize = true
+        summary.noalloc = false
+        summary.no_tasks = false
+    }
+    EffectLocal(summary: take summary, calls: take calls)
+}
+
+fn effect_combine(mut s: EffectSummary, callee: EffectSummary) {
+    if callee.mut_param_mask != 0 {
+        // The call's argument map is unavailable during the closed-world pass. Attribute a
+        // transitive mutable argument conservatively to every caller parameter.
+        s.mut_param_mask = int.U64_MAX
+    }
+    s.heap_write = s.heap_write || callee.heap_write
+    s.list_resize = s.list_resize || callee.list_resize
+    s.unknown = s.unknown || callee.unknown
+    s.noalloc = s.noalloc && callee.noalloc
+    s.no_tasks = s.no_tasks && callee.no_tasks
+}
+
+pkg fn prepare_effects(m: source.syntax.Module, c: check.Checked, mut p: Program) {
+    let n = list.len(c.signatures)
+    if n > 0 && map.get(p.callables, effect_key(0)) != None {
+        return
+    }
+    let mut locals: List[EffectLocal] = ir.empty_list()
+    let mut summaries: List[EffectSummary] = ir.empty_list()
+    for f in 0u64 .. n {
+        let local = effect_summary_local(m, c, f)
+        ir.push(mut summaries, local.summary)
+        ir.push(mut locals, take local)
+    }
+    for _ in 0u64 .. n + 1 {
+        let mut next: List[EffectSummary] = ir.empty_list()
+        for f in 0u64 .. n {
+            let mut row = locals[f].summary
+            for target in locals[f].calls {
+                if target < n {
+                    effect_combine(mut row, summaries[target])
+                } else {
+                    row.unknown = true
+                    row.heap_write = true
+                    row.list_resize = true
+                    row.noalloc = false
+                    row.no_tasks = false
+                }
+            }
+            ir.push(mut next, row)
+        }
+        if next == summaries {
+            summaries = take next
+            break
+        }
+        summaries = take next
+    }
+    for f in 0u64 .. n {
+        map.insert(mut p.callables, effect_key(f), effect_bits(summaries[f]))
+    }
+}
+
+pkg fn effect_summary(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut p: Program,
+    f: u64,
+) -> EffectSummary {
+    note(mut p, EFFECT, f)
+    prepare_effects(m, c, mut p)
+    match map.get(p.callables, effect_key(f)) {
+        Some(bits) => match effect_from_bits(bits) {
+            Some(found) => found,
+            None => EffectSummary(
+                mut_param_mask: int.U64_MAX,
+                heap_write: true,
+                list_resize: true,
+                unknown: true,
+                noalloc: false,
+                no_tasks: false,
+            ),
+        },
+        None => EffectSummary(
+            mut_param_mask: int.U64_MAX,
+            heap_write: true,
+            list_resize: true,
+            unknown: true,
+            noalloc: false,
+            no_tasks: false,
+        ),
+    }
+}
+
 /// Flags for facts outside a body's own row that are not keyed by a slot.
 pub const OUTSIDE_READS_POOL: u8 = 1
 
