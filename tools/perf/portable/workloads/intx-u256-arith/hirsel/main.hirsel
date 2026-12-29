@@ -1,0 +1,302 @@
+fn count(d: Dir, dir: Option[String], command: String) -> Result[(), String] waits {
+    let Some(at) = dir else {
+        return Ok(())
+    }
+    let mut ctl = std.file.open(d, "\(at)/perf.ctl", Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    let mut ack = std.file.open(d, "\(at)/perf.ack", Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+fn counted(d: Dir, argv: Args, at: u64) -> Option[String] waits {
+    let Some(dir) = args.get(argv, at) else {
+        return None
+    }
+    if result.is_ok(std.dir.stat(d, "\(dir)/perf.ctl")) {
+        Some(clone(dir))
+    } else {
+        None
+    }
+}
+
+fn word_at(argv: Args, at: u64) -> String {
+    match args.get(argv, at) {
+        Some(text) => clone(text),
+        None => "",
+    }
+}
+
+fn number(argv: Args, at: u64) -> Result[u64, String] {
+    let n: u64 = int.parse(word_at(argv, at)) ?=> |_| "argument \(at) is not a number"
+    Ok(n)
+}
+
+fn rounded(a: U, b: U, d: U, i: u64) -> (U, u8) {
+    let modes: Inline[ix.Rounding, 4] = [Floor, Ceil, HalfEven, HalfUp]
+    match ix.u256.mul_div(a, b, d, modes[i & 3]) {
+        Ok(v) => (v, 0),
+        Error(DivisionByZero) => (ix.u256.ZERO, 1),
+        Error(Overflow) => (ix.u256.ZERO, 2),
+        Error(Invalid) | Error(Precision) => {
+            assert(false)
+            (ix.u256.ZERO, 3)
+        }
+    }
+}
+
+fn multiply(a: List[U], b: List[U], mut y: List[U], chain: bool) {
+    let mut feed = 0u64
+    for i in 0u64 .. N {
+        let mut v = a[i]
+        if chain {
+            v.lo.lo ^= feed
+        }
+        let p = ix.u256.wrapping_mul(v, b[i])
+        if chain {
+            feed = p.hi.hi
+        }
+        y[i] = p
+    }
+}
+
+fn divide(a: List[U], ds: List[U], mut y: List[U], mut r: List[U], chain: bool) {
+    let mut feed = 0u64
+    for i in 0u64 .. N {
+        let mut v = a[i]
+        if chain {
+            v.lo.lo ^= feed
+        }
+        let (p, left) = result.unwrap(ix.u256.div_rem(v, ds[i]))
+        if chain {
+            feed = p.lo.lo ^ left.lo.lo
+        }
+        y[i] = p
+        r[i] = left
+    }
+}
+
+fn muldiv(a: List[U], b: List[U], ds: List[U], mut y: List[U], mut status: Bytes, chain: bool) {
+    let mut feed = 0u64
+    for i in 0u64 .. N {
+        let mut v = a[i]
+        if chain {
+            v.lo.lo ^= feed
+        }
+        let (p, code) = rounded(v, b[i], ds[i], i)
+        if chain {
+            feed = p.lo.lo ^ int.widen::[u8, u64](code)
+        }
+        y[i] = p
+        status[i] = code
+    }
+}
+
+fn multiply128(x: List[W], z: List[W], mut q: List[W], chain: bool) {
+    let mut feed = 0u64
+    for i in 0u64 .. N {
+        let mut v = x[i]
+        if chain {
+            v.lo ^= feed
+        }
+        let p = ix.u128.wrapping_mul(v, z[i])
+        if chain {
+            feed = p.hi
+        }
+        q[i] = p
+    }
+}
+
+fn divide128(x: List[W], z: List[W], mut q: List[W], mut t: List[W], chain: bool) {
+    let mut feed = 0u64
+    for i in 0u64 .. N {
+        let mut v = x[i]
+        if chain {
+            v.lo ^= feed
+        }
+        let (p, left) = result.unwrap(ix.u128.div_rem(v, z[i]))
+        if chain {
+            feed = p.lo ^ left.lo
+        }
+        q[i] = p
+        t[i] = left
+    }
+}
+
+fn parse(input: List[String], mut y: List[U], chain: bool) {
+    let mut feed = 0u64
+    for i in 0u64 .. N {
+
+        let p = result.unwrap(ix.u256.parse(input[i ^ feed]))
+        if chain {
+            feed = p.lo.lo & 1
+        }
+        y[i] = p
+    }
+}
+
+fn format(a: List[U], mut output: List[String], chain: bool) {
+    let mut feed = 0u64
+    for i in 0u64 .. N {
+        let mut v = a[i]
+        if chain {
+            v.lo.lo ^= feed
+        }
+        let p = ix.u256.to_decimal(v)
+        if chain {
+            feed = int.widen(string.as_bytes(p)[string.byte_len(p) - 1] & 1)
+        }
+        output[i] = take p
+    }
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let op = word_at(argv, 0)
+    let rounds = number(argv, 1)?
+    let chain = string.ends_with(op, "-chain")
+    let kind = string.from(string.slice(op, 0, string.byte_len(op) - 6))
+    let short = string.ends_with(kind, "short")
+    let narrow = string.starts_with(kind, "u128")
+    let div = string.starts_with(kind, "div")
+    let parsing = string.starts_with(kind, "parse")
+    let formatting = string.starts_with(kind, "format")
+    let mut log: Bytes = list.with_capacity(N * 224)
+    let mut a: List[U] = list.with_capacity(N)
+    let mut b: List[U] = list.with_capacity(N)
+    let mut ds: List[U] = list.with_capacity(N)
+    let mut x: List[W] = list.with_capacity(N)
+    let mut z: List[W] = list.with_capacity(N)
+    let mut y: List[U] = list.with_capacity(N)
+    let mut r: List[U] = list.with_capacity(N)
+    let mut q: List[W] = list.with_capacity(N)
+    let mut t: List[W] = list.with_capacity(N)
+    let mut status: List[u8] = list.with_capacity(N)
+    let mut output: List[String] = list.with_capacity(N)
+    let input: List[String] = if parsing || kind == "special" {
+        texts(
+            d,
+            if kind == "special" {
+                2
+            } else if short {
+                0
+            } else {
+                1
+            },
+        )?
+    } else {
+        []
+    }
+    let raw: Bytes = if formatting {
+        read_file(d, "numbers.bin")?
+    } else if parsing {
+        []
+    } else {
+        read_file(d, "operands.bin")?
+    }
+    for i in 0u64 .. N {
+        list.push(mut y, ix.u256.ZERO)
+        list.push(mut r, ix.u256.ZERO)
+        list.push(mut q, ix.u128.ZERO)
+        list.push(mut t, ix.u128.ZERO)
+        list.push(mut status, 0)
+        list.push(mut output, "")
+        if parsing {
+            continue
+        }
+        if formatting {
+            let at = if short {
+                64 * i
+            } else {
+                64 * i + 32
+            }
+            list.push(mut a, read_u(raw, at))
+            continue
+        }
+        let left = read_u(raw, 96 * i)
+        let right = read_u(raw, 96 * i + 32)
+        let den = read_u(raw, 96 * i + 64)
+        if kind == "special" {
+            special(mut log, left, den, input[i])
+            continue
+        }
+        list.push(mut a, left)
+        list.push(mut b, right)
+        list.push(mut ds, divisor(den, kind))
+        list.push(mut x, left.lo)
+        let mut w = right.lo
+        if kind == "u128div" {
+            if i & 1 == 0 {
+                w = ix.u128.from_u64(top(w.lo))
+            } else {
+                w.hi = top(w.hi)
+            }
+        }
+        list.push(mut z, w)
+    }
+    if kind == "special" {
+        stdout.write_bytes(out, log) ?=> |_| "stdout"
+        return Ok(())
+    }
+    let dir = counted(d, argv, 2)
+    count(d, dir, "enable\n")?
+    let start = host.mono_ns(clock)
+    for _ in 0u64 .. order.max(rounds, 1) {
+        if kind == "mul" {
+            multiply(a, b, mut y, chain)
+        } else if div {
+            divide(a, ds, mut y, mut r, chain)
+        } else if kind == "muldiv" {
+            muldiv(a, b, ds, mut y, mut status, chain)
+        } else if kind == "u128mul" {
+            multiply128(x, z, mut q, chain)
+        } else if kind == "u128div" {
+            divide128(x, z, mut q, mut t, chain)
+        } else if parsing {
+            parse(input, mut y, chain)
+        } else if formatting {
+            format(a, mut output, chain)
+        } else {
+            return Error("unknown operation")
+        }
+    }
+    let ns = host.mono_ns(clock) - start
+    count(d, dir, "disable\n")?
+    for i in 0u64 .. N {
+        if formatting {
+            list.append(mut log, string.as_bytes(output[i]))
+            list.push(mut log, 10)
+        } else if narrow {
+            put_w(mut log, q[i])
+            if kind == "u128div" {
+                put_w(mut log, t[i])
+            }
+        } else {
+            if kind == "muldiv" {
+                list.push(mut log, status[i])
+            }
+            put_u(mut log, y[i])
+            if div {
+                put_u(mut log, r[i])
+            }
+        }
+    }
+    if rounds == 0 {
+        stdout.write_bytes(out, log) ?=> |_| "stdout"
+    } else {
+        let hash = std.digest.sha256_hex(log)
+        stdout.write(out, "{\"ops\":\(N * rounds),\"kernel_ns\":\(ns),\"sha256\":\"\(hash)\"}\n")
+            ?=> |_| "stdout"
+    }
+    Ok(())
+}
