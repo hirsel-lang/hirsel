@@ -13,7 +13,7 @@ hirsel test hirsel --frozen --package-store vendor
 |---|---:|---:|---|
 | `100k_chars` | 100,000 | 1,000 | One wrapped paragraph |
 | `10k_short_paragraphs` | 100,000 | 10,000 | One short paragraph in a large line index |
-| `one_giant_paragraph` | 100,000 | 1 | The entire paragraph |
+| `one_giant_paragraph` | 100,000 | 1 | Line breaking and placement across the entire paragraph |
 
 Each sample starts with a bold range. One author types near the middle while
 another, still on the same initial revision, inserts text, clears part of the
@@ -25,12 +25,17 @@ The incremental path uses the UI line index and change note, Fugue insert and
 mark deltas, and a cache of independently wrapped rich paragraphs. It calls
 `crdt.project` over each changed mark range with a limit of 16 results.
 The projected scalar endpoints are absolute. An oversized result fails the
-sample. The oracle independently reads all spans. These edits preserve paragraph
-boundaries and use fixed line spacing. Before shaping a changed paragraph,
-the cache releases its invalidated layout. It moves the last entry into the
-gap temporarily and restores the original order in constant time. This
-avoids keeping two giant glyph arrays live while the replacement is built.
-The comparison reads the complete text and spans and reconstructs every layout.
+sample. These edits preserve paragraph boundaries and use fixed line spacing.
+At open, the editor keeps the styled spans that produced each paragraph layout.
+On each edit it passes the affected layout, its prior spans and the new runs
+to [`ui_text.text.relayout_rich_text`](https://github.com/hirsel-lang/ui/tree/d6b583e2657226cf9c543b513e6851cc8187f4ed/ui_text)
+with the same font registry. The library updates both layout and spans. It can
+reuse matching printable ASCII glyphs for independent faces, then breaks and
+places the whole paragraph. Contextual shaping, hard breaks and Unicode
+fall back to fresh layout.
+
+The full oracle reads the entire text and all spans, uses a separate font
+registry and calls `layout_rich_text` for every paragraph after each edit.
 Both use the same geometric fallback font and emit the visible glyphs into a
 600 × 480 UI scene. After each edit the harness compares text, marks, byte
 offsets, lines, glyphs, stops and scene words. It also checks the opposite
@@ -54,12 +59,15 @@ their totals by two edits. The `local_` and `peer_` fields are per event.
 | `prefix_read_ns` | Time inside `byte_at` building prefixes for scalar-to-byte conversions. Local typing already has its byte caret. |
 | `span_materialize_ns` | Only `crdt.project` on incremental mark changes or `crdt.spans` on the full path. The local insertion has no mark change. |
 | `run_construction_ns` | Converting the editor's marks and text into UI styled runs, averaged over both edits |
-| `shaping_ns` | Calls to `ui_text.text.layout_rich_text`, including allocations inside those calls |
-| `local_replace_ns`, `peer_replace_ns` | Evicting and replacing the touched cache entry, zero for the oracle |
+| `shaping_ns` | The complete reflow or fresh layout call, including line breaking, placement and allocation |
+| `local_glyphs_shaped`, `peer_glyphs_shaped` | Changes in the selected font registry's shaped glyph count, excluding glyphs reused during reflow |
 
 These intervals exclude other work such as applying CRDT operations, editing
 the UI model and emitting the scene. The full path pays for a set of clock
-reads per paragraph. Epoch 2 distinguishes these samples from older runs.
+reads per paragraph. Epoch 3 measures in-place reflow and drops the former
+eviction timers. Compare absolute incremental and full times across versions.
+Each full draw follows its incremental counterpart, so allocation effects can
+also change the full time and the resulting ratio.
 
 Before each timed sample, GNU time records peak RSS in three separate
 processes. `incremental_peak_rss_bytes` covers opening the document and

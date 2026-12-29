@@ -4,11 +4,11 @@ type Phases {
     spans: u64,
     runs: u64,
     shaping: u64,
-    replace: u64,
+    glyphs: u64,
 }
 
 fn phases(clock: Clock) -> Phases {
-    Phases(clock, prefix: 0, spans: 0, runs: 0, shaping: 0, replace: 0)
+    Phases(clock, prefix: 0, spans: 0, runs: 0, shaping: 0, glyphs: 0)
 }
 
 fn offset(mut times: Phases, doc: crdt.Text, scalar: u64) -> u64 {
@@ -21,6 +21,7 @@ fn offset(mut times: Phases, doc: crdt.Text, scalar: u64) -> u64 {
 type Page {
     edit: ui_edit.edit.TextEdit,
     paragraphs: List[ui_text.text.TextLayout],
+    prior: List[List[ui_text.text.StyledSpan]],
 }
 
 fn byte_at(doc: crdt.Text, scalar: u64) -> u64 {
@@ -66,13 +67,7 @@ fn run(text: String, start: u64, end: u64, bold: bool) -> ui_text.text.StyledSpa
     )
 }
 
-fn paragraph(
-    mut times: Phases,
-    mut fonts: ui_text.text.FontRegistry,
-    ed: ui_edit.edit.TextEdit,
-    i: u64,
-) -> ui_text.text.TextLayout {
-    let before = host.mono_ns(times.clock)
+fn paragraph_runs(ed: ui_edit.edit.TextEdit, i: u64) -> List[ui_text.text.StyledSpan] {
     let mut runs: List[ui_text.text.StyledSpan] = []
     let mut at = ui_edit.edit.line_start(ed, i)
     let end = ui_edit.edit.line_end(ed, i)
@@ -91,17 +86,16 @@ fn paragraph(
         list.push(mut runs, run(ed.text, order.max(m.start, at), next, true))
         at = next
     }
-    if at < end || list.is_empty(runs) {
+    if list.is_empty(runs) {
+        return [run(ed.text, at, end, false)]
+    }
+    if at < end {
         list.push(mut runs, run(ed.text, at, end, false))
     }
-    let ready = host.mono_ns(times.clock)
-    times.runs += ready - before
-    let layout = ui_text.text.layout_rich_text(mut fonts, runs, Some(580.0f32), Some(24.0f32))
-    times.shaping += host.mono_ns(times.clock) - ready
-    take layout
+    take runs
 }
 
-fn full_recompute(mut times: Phases, mut fonts: ui_text.text.FontRegistry, doc: crdt.Text) -> Page {
+fn read_document(mut times: Phases, doc: crdt.Text) -> ui_edit.edit.TextEdit {
     let mut body = string.new()
     assert(crdt.read(doc, mut body, 0, crdt.len(doc)))
     let mut ed = ui_edit.edit.new_rich(take body)
@@ -113,11 +107,38 @@ fn full_recompute(mut times: Phases, mut fonts: ui_text.text.FontRegistry, doc: 
         assert(span.key == "bold" && span.value == b"true")
         mark(mut times, mut ed, doc, span.from, span.to)
     }
+    take ed
+}
+
+fn open_page(mut times: Phases, mut fonts: ui_text.text.FontRegistry, doc: crdt.Text) -> Page {
+    let ed = read_document(mut times, doc)
+    let count = ui_edit.edit.line_count(ed)
+    let mut parts: List[ui_text.text.TextLayout] = list.with_capacity(count)
+    let mut prior: List[List[ui_text.text.StyledSpan]] = list.with_capacity(count)
+    for i in 0 .. count {
+        let runs = paragraph_runs(ed, i)
+        let layout = ui_text.text.layout_rich_text(mut fonts, runs, Some(580.0f32), Some(24.0f32))
+        list.push(mut parts, take layout)
+        list.push(mut prior, take runs)
+    }
+    Page(edit: take ed, paragraphs: take parts, prior: take prior)
+}
+
+fn full_recompute(mut times: Phases, mut fonts: ui_text.text.FontRegistry, doc: crdt.Text) -> Page {
+    let ed = read_document(mut times, doc)
+    let shaped = fonts.shaped
     let mut parts: List[ui_text.text.TextLayout] = list.with_capacity(ui_edit.edit.line_count(ed))
     for i in 0 .. ui_edit.edit.line_count(ed) {
-        list.push(mut parts, paragraph(mut times, mut fonts, ed, i))
+        let before = host.mono_ns(times.clock)
+        let runs = paragraph_runs(ed, i)
+        let ready = host.mono_ns(times.clock)
+        times.runs += ready - before
+        let layout = ui_text.text.layout_rich_text(mut fonts, runs, Some(580.0f32), Some(24.0f32))
+        times.shaping += host.mono_ns(times.clock) - ready
+        list.push(mut parts, take layout)
     }
-    Page(edit: take ed, paragraphs: take parts)
+    times.glyphs += fonts.shaped - shaped
+    Page(edit: take ed, paragraphs: take parts, prior: [])
 }
 
 fn refresh(
@@ -128,23 +149,28 @@ fn refresh(
     end: u64,
 ) -> u64 {
     assert(list.len(page.paragraphs) == ui_edit.edit.line_count(page.edit))
+    assert(list.len(page.prior) == list.len(page.paragraphs))
     let first = ui_edit.edit.line_of(page.edit, start)
     let last = ui_edit.edit.line_of(page.edit, end)
+    let shaped = fonts.shaped
     let mut count = 0u64
     for i in first .. last + 1 {
-        let eviction = host.mono_ns(times.clock)
-        let _ = std.list.swap_remove(mut page.paragraphs, i)
-        times.replace += host.mono_ns(times.clock) - eviction
-        let fresh = paragraph(mut times, mut fonts, page.edit, i)
         let before = host.mono_ns(times.clock)
-        let tail = list.len(page.paragraphs)
-        list.push(mut page.paragraphs, take fresh)
-        if i != tail {
-            list.swap(mut page.paragraphs, i, tail)
-        }
-        times.replace += host.mono_ns(times.clock) - before
+        let runs = paragraph_runs(page.edit, i)
+        let ready = host.mono_ns(times.clock)
+        times.runs += ready - before
+        ui_text.text.relayout_rich_text(
+            mut fonts,
+            mut page.paragraphs[i],
+            mut page.prior[i],
+            take runs,
+            Some(580.0f32),
+            Some(24.0f32),
+        )
+        times.shaping += host.mono_ns(times.clock) - ready
         count += 1
     }
+    times.glyphs += fonts.shaped - shaped
     count
 }
 
