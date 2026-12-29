@@ -291,6 +291,34 @@ class _SeedBuildFailed(Refused):
     """The seed couldn't read the compiler sources or build C1."""
 
 
+def _log_phase(phase: str, state: str, *, wall_s: float | None = None, detail: str = "") -> None:
+    ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    parts = [f"compiler-cycle: [{ts}] phase={phase} state={state}"]
+    if wall_s is not None:
+        parts.append(f"wall_s={wall_s:.1f}")
+    if detail:
+        parts.append(detail)
+    print(" ".join(parts), file=sys.stderr, flush=True)
+
+
+def _receipt_detail(receipt: object) -> str:
+    if not isinstance(receipt, dict):
+        return ""
+    parts: list[str] = []
+    if fixpoint := receipt.get("driver_fixpoint"):
+        parts.append(f"fixpoint={fixpoint}")
+    for key, label in (("c1_ms", "c1_s"), ("c2_ms", "c2_s"), ("c3_ms", "c3_s")):
+        raw = receipt.get(key)
+        if raw is not None:
+            try:
+                parts.append(f"{label}={float(raw) / 1000.0:.1f}")
+            except (TypeError, ValueError):
+                pass
+    if "launcher_hit" in receipt:
+        parts.append(f"launcher_hit={str(bool(receipt['launcher_hit'])).lower()}")
+    return " ".join(parts)
+
+
 def stage_hirsel(target: Path, *, root: Path, seed: Path, tasks_shell: bytes | None = None,
                  launcher_shell: bytes | None = None, exec_runtime: tuple[bytes, bytes] | None = None,
                  recording_shell: bytes | None = None, memory_shell: bytes | None = None,
@@ -654,8 +682,22 @@ def stage_shell_kit(dest: Path, *, root: Path = ROOT, seed: Path, reuse: Path | 
         guess = next(filter(None, (_held_shells(kit) for kit in (reuse, dest, seed.parent) if kit)), None)
     if guess is not None:
         try:
-            _stage_from_seed(dest, root=root, seed=seed, **_pins_known_to(seed, guess), **remote)
-            shells = link_shells(cli, root)
+            t_phase = time.monotonic()
+            _log_phase("seed_stage", "start")
+            try:
+                seed_receipt = _stage_from_seed(dest, root=root, seed=seed, **_pins_known_to(seed, guess), **remote)
+            except BaseException:
+                _log_phase("seed_stage", "failed", wall_s=time.monotonic() - t_phase)
+                raise
+            _log_phase("seed_stage", "done", wall_s=time.monotonic() - t_phase, detail=_receipt_detail(seed_receipt))
+            t_phase = time.monotonic()
+            _log_phase("shells", "start")
+            try:
+                shells = link_shells(cli, root)
+            except BaseException:
+                _log_phase("shells", "failed", wall_s=time.monotonic() - t_phase)
+                raise
+            _log_phase("shells", "done", wall_s=time.monotonic() - t_phase)
         except Refused as exc:
             # Either the seed refuses these shells, or it takes them and the CLI it stages refuses its own.
             if not any(why in str(exc) for why in ("invalid --tasks-shell: standalone.read_shell refused",
@@ -664,17 +706,68 @@ def stage_shell_kit(dest: Path, *, root: Path = ROOT, seed: Path, reuse: Path | 
             # These shells have another ABI. A CLI staged without shells cannot build the linker's driver, which
             # needs a Tasks shell; the seed has its own.
             shutil.rmtree(dest, ignore_errors=True)
-            guess = _link_shells_with_seed(seed, root)
-            _stage_from_seed(dest, root=root, seed=seed, **_pins_known_to(seed, guess), **remote)
-            shells = link_shells(cli, root)
+            t_phase = time.monotonic()
+            _log_phase("shells_seed", "start")
+            try:
+                guess = _link_shells_with_seed(seed, root)
+            except BaseException:
+                _log_phase("shells_seed", "failed", wall_s=time.monotonic() - t_phase)
+                raise
+            _log_phase("shells_seed", "done", wall_s=time.monotonic() - t_phase)
+            t_phase = time.monotonic()
+            _log_phase("seed_stage", "start", detail="mode=seed_shells")
+            try:
+                seed_receipt = _stage_from_seed(dest, root=root, seed=seed, **_pins_known_to(seed, guess), **remote)
+            except BaseException:
+                _log_phase("seed_stage", "failed", wall_s=time.monotonic() - t_phase, detail="mode=seed_shells")
+                raise
+            _log_phase("seed_stage", "done", wall_s=time.monotonic() - t_phase, detail=_receipt_detail(seed_receipt))
+            t_phase = time.monotonic()
+            _log_phase("shells", "start")
+            try:
+                shells = link_shells(cli, root)
+            except BaseException:
+                _log_phase("shells", "failed", wall_s=time.monotonic() - t_phase)
+                raise
+            _log_phase("shells", "done", wall_s=time.monotonic() - t_phase)
     else:
         shutil.rmtree(dest, ignore_errors=True)
-        _stage_from_seed(dest, root=root, seed=seed)
-        shells = link_shells(cli, root)
+        t_phase = time.monotonic()
+        _log_phase("seed_stage", "start", detail="mode=bare")
+        try:
+            seed_receipt = _stage_from_seed(dest, root=root, seed=seed)
+        except BaseException:
+            _log_phase("seed_stage", "failed", wall_s=time.monotonic() - t_phase, detail="mode=bare")
+            raise
+        _log_phase("seed_stage", "done", wall_s=time.monotonic() - t_phase, detail=_receipt_detail(seed_receipt))
+        t_phase = time.monotonic()
+        _log_phase("shells", "start")
+        try:
+            shells = link_shells(cli, root)
+        except BaseException:
+            _log_phase("shells", "failed", wall_s=time.monotonic() - t_phase)
+            raise
+        _log_phase("shells", "done", wall_s=time.monotonic() - t_phase)
     first = sha256_bytes(cli.read_bytes())
-    stage_hirsel(dest, root=root, seed=cli, **shells, **remote)
-    if (shells != guess or sha256_bytes(cli.read_bytes()) != first) and link_shells(cli, root) != shells:
-        raise Refused("the staged compiler does not link the shells it was staged with")
+    t_phase = time.monotonic()
+    _log_phase("fixpoint_stage", "start")
+    try:
+        fixpoint_receipt = stage_hirsel(dest, root=root, seed=cli, **shells, **remote)
+    except BaseException:
+        _log_phase("fixpoint_stage", "failed", wall_s=time.monotonic() - t_phase)
+        raise
+    _log_phase("fixpoint_stage", "done", wall_s=time.monotonic() - t_phase, detail=_receipt_detail(fixpoint_receipt))
+    if (shells != guess or sha256_bytes(cli.read_bytes()) != first):
+        t_phase = time.monotonic()
+        _log_phase("shells_verify", "start")
+        try:
+            verified_shells = link_shells(cli, root)
+        except BaseException:
+            _log_phase("shells_verify", "failed", wall_s=time.monotonic() - t_phase)
+            raise
+        _log_phase("shells_verify", "done", wall_s=time.monotonic() - t_phase)
+        if verified_shells != shells:
+            raise Refused("the staged compiler does not link the shells it was staged with")
     for held in (dest / KIT_PROGRAMS).iterdir():
         # An older seed also stages programs that a kit now gets on request.
         if held.name not in STAGE_PROGRAMS:
@@ -1240,8 +1333,10 @@ def stage_kit(out: Path, *programs: str, remote_client: Path | None = None, reus
         kit, archive = work / "kit", work / "archive"
         held_kits = [each for each in (reuse_core_kit, out, seed.parent) if each and _is_kit(each)]
         local = _key("core-kit", _files_digest(_cli_files(seed)), inputs, remote or b"")
+        t_cache = time.monotonic()
         if reuse_core_kit is not None:
             if (why := _reuse_core(reuse_core_kit, kit, inputs, remote, work)) is not None:
+                _log_phase("cache_check", "failed", wall_s=time.monotonic() - t_cache, detail="result=reuse_failed")
                 raise Refused(f"cannot reuse the core of {reuse_core_kit}: {why}")
             kept = f"reused from {reuse_core_kit}"
         elif _recall_kit(local, kit, inputs):
@@ -1251,27 +1346,50 @@ def stage_kit(out: Path, *programs: str, remote_client: Path | None = None, reus
                          and _reuse_core(each, kit, inputs, remote, work) is None), None)
         missed = (None if kept else "the checkout edits its sources" if key is None else OFFLINE if _offline()
                   else _fetch_kit(kit, key, root=root, seed=seed, compiler=compiler, archive=archive))
+        cache_result = "reused" if kept else ("fetched" if missed is None else "miss")
+        _log_phase("cache_check", "done", wall_s=time.monotonic() - t_cache, detail=f"result={cache_result}")
         unsent = None
         if missed is not None:
             stage_shell_kit(kit, root=root, seed=seed, reuse=out, remote_client=remote)
-            check_compiler_library(kit, root=root)
+            t_verify = time.monotonic()
+            _log_phase("verify_library", "start")
+            try:
+                check_compiler_library(kit, root=root)
+            except BaseException:
+                _log_phase("verify_library", "failed", wall_s=time.monotonic() - t_verify)
+                raise
+            _log_phase("verify_library", "done", wall_s=time.monotonic() - t_verify)
             if _kit_inputs(root) != inputs:
                 raise Refused("the kit's sources changed while it was staged")
+            t_pack = time.monotonic()
             atomic_write_bytes(kit / KIT_INPUTS, _input_list(kit, inputs), mode=0o400)
             _keep("core-kits", local, _tree_of(kit))
             if key is not None and not _offline():
                 unsent = _publish_kit(kit, key, root=root, compiler=compiler, archive=archive)
+            _log_phase("pack", "done", wall_s=time.monotonic() - t_pack,
+                       detail="published=no" if unsent else "published=yes")
         elif (kit / KIT_INPUTS).exists() and _read_regular_nofollow(kit / KIT_INPUTS) != _input_list(kit, inputs):
             raise Refused(f"the published kit {key} was not staged from this checkout's sources")
         images = release_images(work, kit / "hirsel") if programs or key is not None else None
         if key is not None:
             # A published kit serves every commit with its key, so only the copy here names this one.
+            t_stamp = time.monotonic()
             _restamp(kit, images, "stamp-commit", commit)
             atomic_write_bytes(kit / "revision", f"{commit}\n".encode(), mode=0o400)
+            _log_phase("stamp", "done", wall_s=time.monotonic() - t_stamp)
         if programs:
-            built = build_programs(kit, _host_target(), work / "programs", *programs, root=root,
-                                   shared=True, reuse=held_kits)
-            add_programs(kit, built, images=images, fetched=True)
+            t_prog = time.monotonic()
+            prog_detail = f"programs={','.join(programs)}"
+            _log_phase("programs", "start", detail=prog_detail)
+            try:
+                built = build_programs(kit, _host_target(), work / "programs", *programs, root=root,
+                                       shared=True, reuse=held_kits)
+                add_programs(kit, built, images=images, fetched=True)
+            except BaseException:
+                _log_phase("programs", "failed", wall_s=time.monotonic() - t_prog, detail=prog_detail)
+                raise
+            _log_phase("programs", "done", wall_s=time.monotonic() - t_prog, detail=prog_detail)
+        t_install = time.monotonic()
         _write_docs(kit, root, commit if key is not None else "0" * 40)
         if (kit / KIT_INPUTS).exists():
             # Its first line binds it to record.json, which now names the stamped CLI.
@@ -1282,9 +1400,10 @@ def stage_kit(out: Path, *programs: str, remote_client: Path | None = None, reus
             kit.rename(out)
         else:
             _install_kit(kit, out)
+        _log_phase("install", "done", wall_s=time.monotonic() - t_install)
     how = kept or "fetched" if missed is None else f"staged ({missed})"
     print(f"compiler-cycle: kit {key or 'uncommitted'} {how} in {time.monotonic() - start:.1f} s"
-          + (f"; not published: {unsent}" if unsent else ""), file=sys.stderr)
+          + (f"; not published: {unsent}" if unsent else ""), file=sys.stderr, flush=True)
     return out
 
 
@@ -1406,16 +1525,28 @@ def _stage_from_seed(dest: Path, *, root: Path, seed: Path, **pins) -> dict:
     (root / "target").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=root / "target", prefix="reader-") as work:
         reader = Path(work) / "kit"
+        t_reader = time.monotonic()
+        _log_phase("reader_bootstrap", "start")
         proc = subprocess.run(["bash", "tools/self-hosting/bootstrap_zero_rust.sh", "--reader",
                                str(seed.resolve()), str(reader.resolve()), *(["--project"] if project else [])],
                               cwd=root, capture_output=True, text=True)
         if proc.returncode:
+            _log_phase("reader_bootstrap", "failed", wall_s=time.monotonic() - t_reader, detail=f"rc={proc.returncode}")
             detail = proc.stderr.strip() or proc.stdout.strip()
             prefix = f"direct stage refused ({first_error}); " if first_error is not None else ""
             raise Refused(f"{prefix}bootstrap reader failed ({proc.returncode}): {detail}")
+        _log_phase("reader_bootstrap", "done", wall_s=time.monotonic() - t_reader)
         print(
             "compiler-cycle: bootstrap_zero_rust.sh --reader succeeded; staging kit from reader",
             file=sys.stderr,
             flush=True,
         )
-        return stage_hirsel(dest, root=root, seed=reader / "hirsel", **pins)
+        t_stage = time.monotonic()
+        _log_phase("reader_stage", "start")
+        try:
+            receipt = stage_hirsel(dest, root=root, seed=reader / "hirsel", **pins)
+        except BaseException:
+            _log_phase("reader_stage", "failed", wall_s=time.monotonic() - t_stage)
+            raise
+        _log_phase("reader_stage", "done", wall_s=time.monotonic() - t_stage, detail=_receipt_detail(receipt))
+        return receipt
