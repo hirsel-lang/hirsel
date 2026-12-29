@@ -226,7 +226,29 @@ type PackageTestMeta {
     file_modules: List[(String, String)],
     grouped_defs: List[String],
     dep_paths: List[String],
+    test_dir_grants: List[String],
     has_exec_grant: bool,
+}
+
+fn collect_dir_grants_with_prefix(line: String, prefix: String, mut out: List[String]) {
+    let mut rest = clone(line)
+    loop {
+        let Some((_, after)) = string.split_once(rest, prefix) else {
+            break
+        }
+        let Some((val, tail)) = string.split_once(after, "\"") else {
+            break
+        }
+        if val != "" {
+            push_unique(mut out, clone(val))
+        }
+        rest = clone(tail)
+    }
+}
+
+fn collect_dir_grants_from_line(line: String, mut out: List[String]) {
+    collect_dir_grants_with_prefix(line, "ReadOnlyDir(\"", mut out)
+    collect_dir_grants_with_prefix(line, "ReadWriteDir(\"", mut out)
 }
 
 fn extract_dep_path(line: String) -> Option[String] {
@@ -245,6 +267,7 @@ fn parse_package_test_meta(hdata_text: String) -> Result[PackageTestMeta, String
     let mut file_modules: List[(String, String)] = []
     let mut grouped_defs: List[String] = []
     let mut dep_paths: List[String] = []
+    let mut test_dir_grants: List[String] = []
     let mut has_exec_grant = false
     let mut in_tests = false
     let mut in_test_sources = false
@@ -267,8 +290,14 @@ fn parse_package_test_meta(hdata_text: String) -> Result[PackageTestMeta, String
             in_tests = true
             in_grants = false
         }
-        if in_tests && string.starts_with(line, "grants:") {
+        if in_tests && !in_runs && string.starts_with(line, "grants:") {
             in_grants = true
+        }
+        if in_grants {
+            collect_dir_grants_from_line(line, mut test_dir_grants)
+            if line == "]," || (string.starts_with(line, "grants:") && string.contains(line, "],")) {
+                in_grants = false
+            }
         }
         if in_tests && string.contains(line, "Exec(") {
             has_exec_grant = true
@@ -368,6 +397,7 @@ fn parse_package_test_meta(hdata_text: String) -> Result[PackageTestMeta, String
         file_modules: take file_modules,
         grouped_defs: take grouped_defs,
         dep_paths: take dep_paths,
+        test_dir_grants: take test_dir_grants,
         has_exec_grant,
     ))
 }
@@ -498,6 +528,30 @@ fn load_pkg_meta(
 fn file_exists(root: Dir, rel: String) -> bool waits {
     let mut raw = string.new()
     result.is_ok(std.file.read_string(root, mut raw, rel))
+}
+
+fn dir_exists(root: Dir, rel: String) -> bool waits {
+    result.is_ok(std.dir.narrow(root, rel))
+}
+
+fn is_known_linux_bound_fixture(package: String, dir_name: String) -> bool {
+    package == "compiler/hirsel-code-admission" && dir_name == "wasm_laws"
+}
+
+fn has_unbound_test_dir_grant(
+    root: Dir,
+    package: String,
+    test_dir_grants: List[String],
+) -> bool waits {
+    for g in test_dir_grants {
+        if g == "." || is_known_linux_bound_fixture(package, g) {
+            continue
+        }
+        if !dir_exists(root, g) && !dir_exists(root, "\(package)/\(g)") {
+            return true
+        }
+    }
+    false
 }
 
 fn resolve_rel_dir(base: String, rel: String) -> Option[String] {
@@ -709,11 +763,37 @@ fn find_module(meta: PackageTestMeta, test_file: String) -> Option[String] {
     None
 }
 
-pub fn extract_test_fn_names(source_text: String) -> List[String] {
-    let mut names: List[String] = []
+fn is_ident_byte(ch: u8) -> bool {
+    (ch >= b'a' && ch <= b'z')
+        || (ch >= b'A' && ch <= b'Z')
+        || (ch >= b'0' && ch <= b'9')
+        || ch == b'_'
+}
+
+fn params_take_dir(params: String) -> bool {
+    let mut rest = clone(params)
+    loop {
+        let Some((_, after_colon)) = string.split_once(rest, ":") else {
+            return false
+        }
+        let trimmed = string.trim(after_colon)
+        if string.starts_with(trimmed, "Dir") {
+            let raw = string.as_bytes(trimmed)
+            if list.len(raw) == 3 || !is_ident_byte(raw[3]) {
+                return true
+            }
+        }
+        rest = clone(after_colon)
+    }
+}
+
+fn extract_test_fns_with_dir_flag(source_text: String) -> List[(String, bool)] {
+    let lines = split_lines_list(source_text)
+    let n = list.len(lines)
+    let mut out: List[(String, bool)] = []
     let mut pending_test = false
-    for raw_line in split_lines_list(source_text) {
-        let line = string.trim(raw_line)
+    for i in 0u64 .. n {
+        let line = string.trim(lines[i])
         if line == "@test"
             || string.starts_with(line, "@test(")
             || string.starts_with(line, "@test ") {
@@ -750,10 +830,32 @@ pub fn extract_test_fn_names(source_text: String) -> List[String] {
             Some((head, _)) => clone(string.trim(head)),
             None => take name,
         }
+        let mut sig = clone(fn_rest)
+        let mut j = i + 1
+        while !string.contains(sig, ")") && j < n && j <= i + 20 {
+            let next_line = string.trim(lines[j])
+            sig = "\(sig) \(next_line)"
+            j += 1
+        }
+        let takes_dir = match string.split_once(sig, "(") {
+            Some((_, after_open)) => match string.split_once(after_open, ")") {
+                Some((params, _)) => params_take_dir(params),
+                None => params_take_dir(after_open),
+            },
+            None => false,
+        }
         if clean != "" {
-            list.push(mut names, take clean)
+            list.push(mut out, (take clean, takes_dir))
         }
         pending_test = false
+    }
+    take out
+}
+
+pub fn extract_test_fn_names(source_text: String) -> List[String] {
+    let mut names: List[String] = []
+    for (fn_name, _) in extract_test_fns_with_dir_flag(source_text) {
+        list.push(mut names, clone(fn_name))
     }
     take names
 }
@@ -767,6 +869,7 @@ pub fn resolve_selectors(
     let hdata_path = "\(package)/hirsel.hdata"
     std.file.read_string(root, mut hdata, hdata_path) ?=> |_| "cannot read \(hdata_path)"
     let meta = parse_package_test_meta(hdata)?
+    let skip_dir_tests = has_unbound_test_dir_grant(root, package, meta.test_dir_grants)
     let mut out: List[String] = []
     for tf in test_files {
         let Some(module_name) = find_module(meta, tf) else {
@@ -777,8 +880,11 @@ pub fn resolve_selectors(
         let Ok(()) = std.file.read_string(root, mut src, file_path) else {
             continue
         }
-        let fns = extract_test_fn_names(src)
-        for fn_name in fns {
+        let fns = extract_test_fns_with_dir_flag(src)
+        for (fn_name, takes_dir) in fns {
+            if skip_dir_tests && takes_dir {
+                continue
+            }
             let def = "\(meta.pkg_name)@\(meta.major)/\(module_name)/\(fn_name)"
             if !contains_str(meta.grouped_defs, def) && !contains_str(out, def) {
                 list.push(mut out, take def)
