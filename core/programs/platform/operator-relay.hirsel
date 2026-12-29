@@ -1,14 +1,7 @@
 // Carries the `places` stream of one command between the command and the host that runs its App.
-// The command frames with eight length bytes and the operator connection with four. Neither side
-// waits for the other: one loop moves what is ready, and reads no more from a side whose last
-// bytes have not left.
-
-/// How long one look at a quiet side lasts, and how long once nothing moved for `QUIET_TURNS`.
-const LOOK_MS: u64 = 5
-
-const QUIET_LOOK_MS: u64 = 50
-
-const QUIET_TURNS: u64 = 200
+// The command frames with eight length bytes and the operator connection with four. One loop waits
+// for both sides at once: small tasks do the socket calls and say when one has ended. Each task
+// holds one chunk or frame, and the loop reads no more from a side whose last bytes have not left.
 
 /// An empty operator frame this often keeps the connection of an idle command.
 const KEEP_NS: u64 = 10000000000
@@ -17,8 +10,15 @@ const WINDOW: u64 = 65536
 
 const INVALID_ANSWER: String = "the host sent an invalid Places answer"
 
+const HOST_ENDED: String = "the connection to the host ended"
+
 /// How long the last frames of a command that ended may take to reach the host.
 const LAST_NS: u64 = 1000000000
+
+/// More than the socket tasks can have on their way: one read and one write for each side.
+const SIGNALS: u64 = 8
+
+const TASK_BYTES: u64 = 67108864
 
 pub opaque type PlacesRelay {
     link: Link,
@@ -26,7 +26,7 @@ pub opaque type PlacesRelay {
     cap: u64,
 }
 
-/// Bytes on their way to one side.
+/// Bytes on their way to a wire connection.
 type Leaving {
     bytes: Bytes,
     at: u64,
@@ -37,6 +37,52 @@ type Crossing {
     header: Bytes,
     left: u64,
 }
+
+type Side = Command | Far
+
+/// What a socket task did. `Came` without bytes is the end of that side, and `Went` says whether
+/// the bytes left. `Arm` is for the waker alone: wake wait `tick` at `due`.
+type Signal: send = Came(Side, Bytes) | Went(Side, bool) | Arm(u64, u64)
+
+type Reader: send {
+    half: ReadHalf,
+    side: Side,
+    asked: Receiver[()],
+    to: Sender[Signal],
+}
+
+type Writer: send {
+    half: WriteHalf,
+    side: Side,
+    given: Receiver[Bytes],
+    to: Sender[Signal],
+}
+
+type Waker: send {
+    clock: Clock,
+    hand: ClockHand,
+    from: Receiver[Signal],
+    to: Sender[Signal],
+}
+
+/// One socket as the loop sees it.
+type Port {
+    ask: Sender[()],
+    asked: bool,
+    give: Sender[Bytes],
+    giving: bool,
+}
+
+type WireRelay {
+    stream: OperatorStream,
+    up: Leaving,
+    interrupt: Clock,
+    tick: u64,
+    arm: Sender[Signal],
+    kept: u64,
+}
+
+type FarSide = LocalFar(Port) | WireFar(WireRelay)
 
 /// Opens the Places of `member` of an installed App. The host's refusal is a `Refusal`.
 pub fn open_places(
@@ -71,120 +117,282 @@ pub fn open_places(
 }
 
 /// Moves the frames until the command or the host ends the stream, and returns what the host said.
-pub fn relay_places(take relay: PlacesRelay, take command: Socket) -> Option[String] waits {
+pub fn relay_places(
+    tasks: Tasks,
+    take relay: PlacesRelay,
+    take command: Socket,
+) -> Option[String] waits {
     let PlacesRelay(link: take opened, clock, cap) = take relay
-    let mut link = take opened
+    let (to, inbox): (Sender[Signal], Receiver[Signal]) = channel.new(SIGNALS)
+    let mut pumps: List[Task[()]] = list.new()
     let (take input, take output) = net.split(take command)
-    let mut rd = take input
-    let mut wr = take output
-    let mut up = Leaving(bytes: list.new(), at: 0)
-    let mut down = Leaving(bytes: list.new(), at: 0)
-    let mut crossing = Crossing(header: list.new(), left: 0)
-    let mut arrived: Bytes = list.new()
-    let mut parts = Parts(total: None, whole: list.new())
-    let mut quiet = 0u64
-    let mut kept = host.mono_ns(clock)
-    let said: Option[String] = loop {
-        let mut moved = false
-        if list.is_empty(up.bytes) {
-            let mut raw: Bytes = list.new()
-            match host.recv_bounded(mut rd, mut raw, WINDOW, looking(clock, quiet)) {
-                Ok(0) => {
-                    finish_link(mut link, clock)
-                    break None
-                },
-                Ok(_) => {
-                    if !cross(mut crossing, raw, mut up.bytes) {
-                        break Some("the command broke the Places protocol")
-                    }
-                    moved = true
-                },
-                Error(why) => if !waited(why) {
-                    break None
-                },
-            }
-        }
-        if !list.is_empty(up.bytes) {
-            let Some(went) = send_link(mut link, mut up, clock) else {
-                break Some("the connection to the host ended")
-            }
-            moved = moved || went
-        }
-        // A command that does not read must not stop the connection, so that turns either way.
-        let room = list.is_empty(down.bytes)
-        let Some(came) = read_link(mut link, mut arrived, room, clock) else {
-            break Some("the connection to the host ended")
-        }
-        moved = moved || came
-        if room {
-            let Ok(take came) = take_answer(mut arrived, mut parts, cap) else {
-                break Some(INVALID_ANSWER)
-            }
-            if let Some(take answer) = take came {
-                if let ErrorAnswer(_, why) = view answer {
-                    break Some(clone(why))
-                }
-                let PlacesFrameAnswer(body) = view answer else {
-                    break Some(INVALID_ANSWER)
-                }
-                if list.is_empty(body) {
-                    break Some(INVALID_ANSWER)
-                }
-                list.put_word_le(mut down.bytes, list.len(body))
-                list.append(mut down.bytes, body)
-            }
-        }
-        if !list.is_empty(down.bytes) {
-            let end = list.len(down.bytes)
-            match host.send_pair(
-                mut wr,
-                list.slice(down.bytes, down.at, end),
-                b"",
-                looking(clock, 0),
-            ) {
-                Ok(n) => {
-                    sent(mut down, n)
-                    moved = true
-                },
-                Error(why) => if !waited(why) {
-                    break None
-                },
-            }
-        }
-        quiet = if moved {
-            0
-        } else {
-            int.saturating_add(quiet, 1)
-        }
-        let now = host.mono_ns(clock)
-        if let WireLink(
-            _,
-        ) = view link && now - kept >= KEEP_NS
-            && list.is_empty(up.bytes)
-            && crossing.left == 0
-            && list.is_empty(crossing.header) {
-            std.codec.put_u32(mut up.bytes, 0)
-            kept = now
-        }
+    let mut far = match take opened {
+        UnixLink(
+            take rd,
+            take wr,
+        ) => LocalFar(open_port(tasks, take rd, take wr, Far, to, mut pumps)),
+        WireLink(take stream) => {
+            let (interrupt, take hand) = provide.clock(0, 0)
+            let (arm, take armed): (Sender[Signal], Receiver[Signal]) = channel.new(SIGNALS)
+            list.push(
+                mut pumps,
+                task.spawn(
+                    tasks,
+                    bytes TASK_BYTES,
+                    Waker(clock, hand: take hand, from: take armed, to: channel.sender(to)),
+                    wake,
+                ),
+            )
+            WireFar(WireRelay(
+                stream: take stream,
+                up: Leaving(bytes: list.new(), at: 0),
+                interrupt,
+                tick: 0,
+                arm: take arm,
+                kept: host.mono_ns(clock),
+            ))
+        },
     }
-    hang_up(take link)
+    let heard = match view far {
+        LocalFar(_) => channel.sender(to),
+        WireFar(w) => channel.sender(w.arm),
+    }
+    let mut near = open_port(tasks, take input, take output, Command, heard, mut pumps)
+    let said = carry(mut far, mut near, inbox, clock, cap)
+    for take pump in pumps {
+        let _ = task.cancel_join(take pump)
+    }
+    if let WireFar(take w) = take far {
+        let WireRelay(stream: take stream, ..) = take w
+        close_stream(take stream)
+    }
     take said
 }
 
-fn looking(clock: Clock, quiet: u64) -> Until waits {
-    let ms = if quiet < QUIET_TURNS {
-        LOOK_MS
-    } else {
-        QUIET_LOOK_MS
+fn carry(
+    mut far: FarSide,
+    mut near: Port,
+    inbox: Receiver[Signal],
+    clock: Clock,
+    cap: u64,
+) -> Option[String] waits {
+    let mut crossing = Crossing(header: list.new(), left: 0)
+    let mut arrived: Bytes = list.new()
+    let mut parts = Parts(total: None, whole: list.new())
+    let mut far_ended = false
+    // Set once the command ended: when to stop waiting for its last frames to leave.
+    let mut last: Option[u64] = None
+    loop {
+        if let Some(by) = last {
+            if far_ended || far_idle(far) || host.mono_ns(clock) >= by {
+                return None
+            }
+        } else if !near.giving {
+            let answer = take_answer(mut arrived, mut parts, cap)
+            match take answer {
+                Error(_) => return Some(INVALID_ANSWER),
+                Ok(Some(take answer)) => {
+                    if let ErrorAnswer(_, why) = view answer {
+                        return Some(clone(why))
+                    }
+                    let PlacesFrameAnswer(body) = view answer else {
+                        return Some(INVALID_ANSWER)
+                    }
+                    if list.is_empty(body) {
+                        return Some(INVALID_ANSWER)
+                    }
+                    let mut frame: Bytes = list.with_capacity(8 + list.len(body))
+                    list.put_word_le(mut frame, list.len(body))
+                    list.append(mut frame, body)
+                    give(mut near, take frame)
+                },
+                Ok(None) => if far_ended {
+                    return Some(HOST_ENDED)
+                },
+            }
+        }
+        let room = option.is_none(last) && !near.giving && !far_ended
+        if option.is_none(last) && far_free(far) {
+            ask(mut near)
+        }
+        let between = crossing.left == 0 && list.is_empty(crossing.header)
+        let mut turned = false
+        match far {
+            LocalFar(mut port) => if room {
+                ask(mut port)
+            },
+            WireFar(mut w) => if !far_ended {
+                far_ended = turn(mut w, clock, mut arrived, room, between, last)
+                turned = true
+            },
+        }
+        let mut signals: List[Signal] = list.new()
+        if !turned {
+            let until: Until = match last {
+                Some(by) => At(clock, by),
+                None => Never,
+            }
+            if let Ok(take signal) = channel.receive_until(inbox, until) {
+                list.push(mut signals, take signal)
+            }
+        }
+        while let Ok(take signal) = channel.try_receive(inbox) {
+            list.push(mut signals, take signal)
+        }
+        for take signal in signals {
+            match take signal {
+                Came(Command, raw) => {
+                    near.asked = false
+                    if list.is_empty(raw) {
+                        last = ending(last, clock)
+                        continue
+                    }
+                    let mut out: Bytes = list.new()
+                    if !cross(mut crossing, raw, mut out) {
+                        return Some("the command broke the Places protocol")
+                    }
+                    if !list.is_empty(out) {
+                        send_far(mut far, take out)
+                    }
+                },
+                Went(Command, left) => {
+                    near.giving = false
+                    if !left {
+                        last = ending(last, clock)
+                    }
+                },
+                Came(Far, raw) => {
+                    if let LocalFar(mut port) = far {
+                        port.asked = false
+                    }
+                    if list.is_empty(raw) {
+                        far_ended = true
+                    }
+                    list.append(mut arrived, raw)
+                },
+                // The reader finds the end, after what the host said before it.
+                Went(Far, _) => if let LocalFar(mut port) = far {
+                    port.giving = false
+                },
+                Arm(..) => (),
+            }
+        }
     }
-    At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), ms))
 }
 
-fn sent(mut leaving: Leaving, n: u64) {
-    leaving.at += n
-    if leaving.at == list.len(leaving.bytes) {
-        leaving.bytes = list.new()
-        leaving.at = 0
+fn ending(last: Option[u64], clock: Clock) -> Option[u64] waits {
+    if option.is_some(last) {
+        return last
+    }
+    Some(int.saturating_add(host.mono_ns(clock), LAST_NS))
+}
+
+fn open_port(
+    tasks: Tasks,
+    take rd: ReadHalf,
+    take wr: WriteHalf,
+    side: Side,
+    to: Sender[Signal],
+    mut pumps: List[Task[()]],
+) -> Port {
+    let (ask, take asked): (Sender[()], Receiver[()]) = channel.new(1)
+    let (give, take given): (Sender[Bytes], Receiver[Bytes]) = channel.new(1)
+    let reader = Reader(half: take rd, side, asked: take asked, to: channel.sender(to))
+    let writer = Writer(half: take wr, side, given: take given, to: channel.sender(to))
+    list.push(mut pumps, task.spawn(tasks, bytes TASK_BYTES, take reader, read_side))
+    list.push(mut pumps, task.spawn(tasks, bytes TASK_BYTES, take writer, write_side))
+    Port(ask: take ask, asked: false, give: take give, giving: false)
+}
+
+/// Lets the reader take one more chunk.
+fn ask(mut port: Port) {
+    if !port.asked {
+        port.asked = result.is_ok(channel.try_send(port.ask, ()))
+    }
+}
+
+fn give(mut port: Port, take body: Bytes) {
+    port.giving = result.is_ok(channel.try_send(port.give, take body))
+}
+
+fn read_side(take job: Reader) waits {
+    let mut r = take job
+    while let Ok(_) = channel.receive(r.asked) {
+        let mut raw: Bytes = list.with_capacity(WINDOW)
+        let ended = match host.recv_bounded(mut r.half, mut raw, WINDOW, Never) {
+            Ok(n) => n == 0,
+            Error(_) => true,
+        }
+        if ended {
+            list.clear(mut raw)
+        }
+        if result.is_err(channel.send(r.to, Came(r.side, take raw))) || ended {
+            return
+        }
+    }
+}
+
+fn write_side(take job: Writer) waits {
+    let mut w = take job
+    while let Ok(take body) = channel.receive(w.given) {
+        let left = result.is_ok(std.net.send_all(mut w.half, body, b"", Never))
+        if result.is_err(channel.send(w.to, Went(w.side, left))) {
+            return
+        }
+    }
+}
+
+/// Ends the wire loop's wait on its socket when a signal comes or the armed time is there. The
+/// loop may have looked at its inbox before a signal and armed after it, so that wait ends at once.
+fn wake(take job: Waker) waits {
+    let mut w = take job
+    let mut armed = 0u64
+    let mut fresh = false
+    let mut until: Until = Never
+    loop {
+        match channel.receive_until(w.from, until) {
+            Ok(take signal) => if let Arm(tick, due) = view signal {
+                armed = tick
+                until = At(w.clock, due)
+                if !fresh {
+                    continue
+                }
+                fresh = false
+            } else {
+                if let Error(_) = channel.send(w.to, take signal) {
+                    return
+                }
+                fresh = true
+            },
+            Error(Empty) => (),
+            Error(Closed) => return,
+        }
+        until = Never
+        core.clock.advance_to(mut w.hand, armed)
+    }
+}
+
+/// Whether the last bytes for the host left, so the command may send more.
+fn far_free(far: FarSide) -> bool {
+    match far {
+        LocalFar(port) => !port.giving,
+        WireFar(w) => list.is_empty(w.up.bytes),
+    }
+}
+
+/// Whether the host has everything. Closing a wire connection discards what it has not received.
+fn far_idle(far: FarSide) -> bool {
+    far_free(far)
+        && match far {
+            LocalFar(_) => true,
+            WireFar(w) => !quic.unacknowledged(w.stream.endpoint, w.stream.connection),
+        }
+}
+
+fn send_far(mut far: FarSide, take body: Bytes) {
+    match far {
+        LocalFar(mut port) => give(mut port, take body),
+        WireFar(mut w) => list.append(mut w.up.bytes, body),
     }
 }
 
@@ -239,107 +447,101 @@ fn take_answer(
     Ok(None)
 }
 
-/// Whether some of `up` left, or None when the connection ended.
-fn send_link(mut link: Link, mut up: Leaving, clock: Clock) -> Option[bool] waits {
-    let end = list.len(up.bytes)
-    let n = match link {
-        UnixLink(
-            _,
-            mut wr,
-        ) => match host.send_pair(
-            mut wr,
-            list.slice(up.bytes, up.at, end),
-            b"",
-            looking(clock, 0),
-        ) {
-            Ok(n) => n,
-            Error(why) => {
-                if !waited(why) {
-                    return None
-                }
-                0
-            },
-        },
-        WireLink(
-            mut s,
-        ) => result
-            .ok(quic.write(
-            mut s.endpoint,
-            s.connection,
-            s.stream,
-            list.slice(up.bytes, up.at, end),
+/// Sends what is waiting, then waits for the host, a signal or the next deadline. Reads into
+/// `arrived` only with `room`, so the host stops when the command does not read. True at the end.
+fn turn(
+    mut w: WireRelay,
+    clock: Clock,
+    mut arrived: Bytes,
+    room: bool,
+    between: bool,
+    last: Option[u64],
+) -> bool waits {
+    let now = host.mono_ns(clock)
+    let idle = between && list.is_empty(w.up.bytes)
+    if idle && now >= int.saturating_add(w.kept, KEEP_NS) {
+        std.codec.put_u32(mut w.up.bytes, 0)
+    }
+    let mut ended = false
+    let end = list.len(w.up.bytes)
+    if end != 0 {
+        match quic.write(
+            mut w.stream.endpoint,
+            w.stream.connection,
+            w.stream.stream,
+            list.slice(w.up.bytes, w.up.at, end),
             false,
-        ))?,
-    }
-    sent(mut up, n)
-    Some(n != 0)
-}
-
-/// Whether some bytes arrived, or None when the connection ended. Reads only with `room`.
-fn read_link(mut link: Link, mut arrived: Bytes, room: bool, clock: Clock) -> Option[bool] waits {
-    let before = list.len(arrived)
-    match link {
-        UnixLink(mut rd, _) => if room {
-            match host.recv_bounded(mut rd, mut arrived, WINDOW, looking(clock, 0)) {
-                Ok(0) => return None,
-                Ok(_) => (),
-                Error(why) => if !waited(why) {
-                    return None
-                },
-            }
-        },
-        WireLink(mut s) => {
-            let ended = turn(mut s, looking_ns(clock))
-            if room {
-                // What came before the end of the connection still counts.
-                let done = match quic.read(mut s.endpoint, s.connection, s.stream, mut arrived) {
-                    Ok(done) => done,
-                    Error(_) => true,
+        ) {
+            Ok(n) => {
+                w.up.at += n
+                if n != 0 {
+                    w.kept = now
                 }
-                if list.len(arrived) == before && (ended || done) {
-                    return None
+                if w.up.at == end {
+                    w.up = Leaving(bytes: list.new(), at: 0)
                 }
-            }
-        },
-    }
-    Some(list.len(arrived) != before)
-}
-
-/// Whether a call ended only because its short look was over.
-fn waited(why: NetError) -> bool {
-    if let TimedOut = why {
-        true
-    } else {
-        false
-    }
-}
-
-fn looking_ns(clock: Clock) -> u64 waits {
-    std.clock.deadline_after_ms(host.mono_ns(clock), LOOK_MS)
-}
-
-/// Drives the connection until `deadline`. True when it ended.
-fn turn(mut s: OperatorStream, deadline: u64) -> bool waits {
-    let mut events: List[quic.Event] = list.new()
-    if let Error(_) = quic.drive(mut s.endpoint, s.clock, mut s.socket, mut events, deadline) {
-        return true
-    }
-    for event in events {
-        if let Closed(..) | Reset(..) | Stopped(..) = event {
-            return true
+            },
+            Error(_) => {
+                ended = true
+            },
         }
     }
-    false
-}
-
-/// Closing a wire connection discards what the host has not received, so that goes first.
-fn finish_link(mut link: Link, clock: Clock) waits {
-    if let WireLink(mut s) = link {
-        let until = int.saturating_add(host.mono_ns(clock), LAST_NS)
-        while host.mono_ns(clock) < until && quic.unacknowledged(s.endpoint, s.connection) {
-            if turn(mut s, looking_ns(clock)) {
+    let before = list.len(arrived)
+    if room && !ended {
+        ended = read_wire(mut w, mut arrived)
+        if list.len(arrived) != before {
+            return false
+        }
+    }
+    if !ended {
+        let mut due = option.unwrap_or(last, int.U64_MAX)
+        if between && list.is_empty(w.up.bytes) {
+            due = order.min(due, int.saturating_add(w.kept, KEEP_NS))
+        }
+        w.tick += 1
+        let (tick, interrupt) = (w.tick, w.interrupt)
+        let arm = channel.sender(w.arm)
+        let mut events: List[quic.Event] = list.new()
+        let driven = quic.drive_with_wait(
+            mut w.stream.endpoint,
+            clock,
+            mut w.stream.socket,
+            mut events,
+            scoped fn(next: Option[u64]) -> Until waits {
+                let _ = channel.send(
+                    arm,
+                    Arm(tick, order.min(due, option.unwrap_or(next, int.U64_MAX))),
+                )
+                At(interrupt, tick)
+            },
+        )
+        ended = result.is_err(driven)
+        for event in events {
+            if let Closed(..) | Reset(..) | Stopped(..) = event {
+                ended = true
+            }
+        }
+    }
+    if ended {
+        // What came before the end of the connection still counts.
+        loop {
+            let had = list.len(arrived)
+            let _ = read_wire(mut w, mut arrived)
+            if list.len(arrived) == had {
                 break
             }
         }
+    }
+    ended
+}
+
+/// True when the stream ended and nothing is left of it.
+fn read_wire(mut w: WireRelay, mut arrived: Bytes) -> bool {
+    let before = list.len(arrived)
+    list.reserve(mut arrived, WINDOW)
+    let read = quic.read(mut w.stream.endpoint, w.stream.connection, w.stream.stream, mut arrived)
+    match read {
+        Ok(done) => done && list.len(arrived) == before,
+        Error(_) => true,
     }
 }

@@ -338,13 +338,15 @@ fn answer_and_end(take from: Receiver[platform.Input]) waits {
     }
 }
 
-@test
-fn a_remote_operator_gets_the_answer_its_connection_ends_with(
-    n: Net,
-    c: Clock,
-    r: Random,
-    tasks: Tasks,
-) waits {
+type WireKeys: send {
+    signing: Secret[Bytes],
+    transport: Secret[Bytes],
+    host_key: Bytes,
+    user: Secret[Bytes],
+    user_key: Bytes,
+}
+
+fn wire_keys() -> WireKeys {
     let mut seed: Bytes = list.with_capacity(32)
     list.fill(mut seed, 32, 7u8)
     let mut host_key: Bytes = list.with_capacity(32)
@@ -373,6 +375,17 @@ fn a_remote_operator_gets_the_answer_its_connection_ends_with(
         "sign(ed25519)",
         mut user_key,
     ))
+    WireKeys(signing, transport, host_key: take host_key, user, user_key: take user_key)
+}
+
+@test
+fn a_remote_operator_gets_the_answer_its_connection_ends_with(
+    n: Net,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) waits {
+    let WireKeys(signing, transport, host_key, user, user_key) = wire_keys()
     let catalog = operator.CatalogStore(hi: 15, lo: 22)
     let (
         take socket,
@@ -407,4 +420,201 @@ fn a_remote_operator_gets_the_answer_its_connection_ends_with(
     assert(lost == 0)
     let _ = task.cancel_join(take listening)
     let _ = task.cancel_join(take answering)
+}
+
+/// What the host's Catalog hears and says on one operator connection.
+type PlacesPeer: send {
+    from: Receiver[platform.Input],
+    joined: Sender[Sender[Bytes]],
+    heard: Sender[Bytes],
+}
+
+fn hear_places(take job: PlacesPeer) waits {
+    let peer = take job
+    while let Ok(take said) = channel.receive(peer.from) {
+        if let WireJoined(..) = view said {
+            let WireJoined(_, _, take frames) = take said else {
+                return
+            }
+            let _ = channel.send(peer.joined, take frames)
+        } else if let platform.Asked(..) = view said {
+            let platform.Asked(_, _, take body) = take said else {
+                return
+            }
+            let _ = channel.send(peer.heard, take body)
+        }
+    }
+}
+
+fn places_answer(answer: operator.Answer) -> Bytes {
+    option.unwrap(operator.encode_answer(answer, operator.MAX_FRAME))
+}
+
+type CommandRun: send {
+    network: Net,
+    random: Random,
+    host: Addr,
+    host_key: Bytes,
+    user: Secret[Bytes],
+    user_key: Bytes,
+    clock: Clock,
+    tasks: Tasks,
+    command: Socket,
+}
+
+fn run_command(take job: CommandRun) -> Option[String] waits {
+    let CommandRun(
+        network,
+        random,
+        host: addr,
+        host_key,
+        user,
+        user_key,
+        clock,
+        tasks,
+        command: take command,
+    ) = take job
+    let client = result
+        .unwrap(operator.wire_client(
+        network,
+        random,
+        addr,
+        host_key,
+        user_key,
+        user,
+        operator.CatalogStore(hi: 15, lo: 22),
+        operator.MAX_FRAME,
+    ))
+    let deadline = host.mono_ns(clock) + 60000000000
+    let relay = result
+        .unwrap(operator.open_places(client, "t", "site", "tool", [("leaf", 0)], clock, deadline))
+    operator.relay_places(tasks, take relay, take command)
+}
+
+fn command_writes(mut wr: WriteHalf, body: Bytes, until: Until) waits {
+    let mut frame: Bytes = list.new()
+    list.put_word_le(mut frame, list.len(body))
+    list.append(mut frame, body)
+    result.unwrap(std.net.send_all(mut wr, frame, b"", until))
+}
+
+fn command_reads(mut rd: ReadHalf, until: Until) -> Bytes waits {
+    let mut header: Bytes = list.new()
+    assert(result.unwrap(std.net.read_exact(mut rd, mut header, 8, until)))
+    let size: u64 = list.word_le(header, 0)
+    let mut body: Bytes = list.new()
+    assert(result.unwrap(std.net.read_exact(mut rd, mut body, size, until)))
+    take body
+}
+
+/// The command's clock stands still but where the law moves it, so every frame below that arrives
+/// was moved because it came, and not because a wait ran out.
+@test
+fn a_remote_command_moves_its_places_frames_as_they_come(
+    n: Net,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) waits {
+    let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 60000))
+    let WireKeys(
+        signing,
+        transport,
+        host_key: take host_key,
+        user,
+        user_key: take user_key,
+    ) = wire_keys()
+    let catalog = operator.CatalogStore(hi: 15, lo: 22)
+    let (
+        take socket,
+        addr,
+    ) = result.unwrap(host.udp_bind(n, std.net.localhost(0), net.udp_defaults()))
+    let (_, take requests): (Sender[Socket], Receiver[Socket]) = channel.new(1)
+    let (take to, take from): (Sender[platform.Input], Receiver[platform.Input]) = channel.new(64)
+    let (take joined, joins): (Sender[Sender[Bytes]], Receiver[Sender[Bytes]]) = channel.new(1)
+    let (take heard, asks): (Sender[Bytes], Receiver[Bytes]) = channel.new(64)
+    let hearing = task.spawn(
+        tasks,
+        bytes 16777216,
+        PlacesPeer(from: take from, joined: take joined, heard: take heard),
+        hear_places,
+    )
+    let listening = task.spawn(
+        tasks,
+        bytes 67108864,
+        OperatorListener(
+            socket: take socket,
+            requests: take requests,
+            catalog: catalog,
+            identity: pairing.Identity(signing, transport),
+            clock: c,
+            random: r,
+            to: take to,
+        ),
+        drive_operator_listener,
+    )
+    let (take accepting, at) = result.unwrap(host.listen(n, std.net.localhost(0), 1))
+    let mut listener = take accepting
+    let program = result.unwrap(host.connect(n, at, until))
+    let (take command, _) = result.unwrap(host.accept(mut listener, until))
+    let (take input, take output) = net.split(take program)
+    let mut rd = take input
+    let mut wr = take output
+    let (still, take hand) = provide.clock(1000000000, 1700000000000)
+    let mut time = take hand
+    let running = task.spawn(
+        tasks,
+        bytes 536870912,
+        CommandRun(
+            network: n,
+            random: r,
+            host: addr,
+            host_key: take host_key,
+            user,
+            user_key: take user_key,
+            clock: still,
+            tasks,
+            command: take command,
+        ),
+        run_command,
+    )
+    let frames = result.unwrap(channel.receive_until(joins, until))
+    assert(!list.is_empty(result.unwrap(channel.receive_until(asks, until))))
+    result.unwrap(channel.send(frames, places_answer(PlacesFrameAnswer(b""))))
+
+    // The host is quiet and the command speaks, then the other way round.
+    for i in 0u8 .. 5 {
+        command_writes(mut wr, [i, 1], until)
+    }
+    for i in 0u8 .. 5 {
+        assert(result.unwrap(channel.receive_until(asks, until)) == [i, 1])
+    }
+    for i in 0u8 .. 5 {
+        result.unwrap(channel.send(frames, places_answer(PlacesFrameAnswer([i, 2]))))
+    }
+    for i in 0u8 .. 5 {
+        assert(command_reads(mut rd, until) == [i, 2])
+    }
+
+    // Four times the interval is longer than the connection may be idle (30 s).
+    let mut now = 1000000000u64
+    for _ in 0u64 .. 4 {
+        now += 10000000000
+        clock.advance_to(mut time, now)
+        assert(list.is_empty(result.unwrap(channel.receive_until(asks, until))))
+    }
+    command_writes(mut wr, b"late", until)
+    assert(result.unwrap(channel.receive_until(asks, until)) == b"late")
+
+    // The host's last words come after its last frame, and end the command's stream.
+    result.unwrap(channel.send(frames, places_answer(PlacesFrameAnswer(b"last"))))
+    let end: operator.Answer = ErrorAnswer(DeniedClass, "operator key is not enrolled")
+    result.unwrap(channel.send(frames, places_answer(end)))
+    drop(take frames)
+    assert(command_reads(mut rd, until) == b"last")
+    let mut rest: Bytes = list.with_capacity(1)
+    assert(result.unwrap(host.recv_bounded(mut rd, mut rest, 1, until)) == 0)
+    assert(result.unwrap(task.join(take running)) == Some("operator key is not enrolled"))
+    let _ = task.cancel_join(take listening)
+    let _ = task.cancel_join(take hearing)
 }
