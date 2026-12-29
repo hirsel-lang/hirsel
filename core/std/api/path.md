@@ -23,7 +23,8 @@ of an empty, `.` or `..` component, or a NUL byte. For an empty argument it is 0
 
 The text functions `parent`, `name`, `extension`, `stem` and `strip_base` read bytes and do not
 check validity. On other text they still follow the same byte rules and never fail.
-Validation walks components with `string.next_split(p, at, "/")`.
+Validation uses `first_fault` to scan the raw bytes for NUL and check components at each
+slash and at the end of the input. It allocates nothing.
 
 ## Decisions
 

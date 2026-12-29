@@ -223,8 +223,10 @@ The operations are ordinary std code: their charges are the
   reservation raises `Capacity` with `out` unchanged. The appended text has at most three bytes
   for each byte of `s` (U+0390, two bytes, uppercases to six), so its length never overflows.
   Each takes O(`string.byte_len(s)` + 1) steps.
-- **`string.eq_ignore_case(a, b)`** admits both folded strings under the same rules as `push_case_fold` into new buffers
-  and compares them in O(`string.byte_len(a) + string.byte_len(b) + 1`) steps.
+- **`string.eq_ignore_case(a, b)`** compares ASCII case-insensitively without allocating.
+  At the first differing byte where either byte is non-ASCII, it backs up to the start of
+  that scalar and folds both remaining suffixes into new buffers under the rules of
+  `push_case_fold`. Comparing the strings takes O(`string.byte_len(a) + string.byte_len(b) + 1`) steps.
 - **`string.push_normalized(mut out, s, form)`** admits growth of `out` and scratch storage for the longest run of
   combining marks. Sorting a disordered run of `k` marks takes O(`k log k`) steps. The rest takes
   O(`string.byte_len(s) + 1`) steps.

@@ -251,18 +251,23 @@ accept both widths. `mul_add` rounds the exact product plus the addend once.
   remainder with x's sign, including a zero remainder. A finite dividend
   with an infinite divisor gives x. A zero divisor, infinite dividend or
   NaN operand gives canonical NaN.
-- `rem_euclid` adds abs(y) to the truncating remainder when that
-  remainder is negative. This can round to abs(y), including +∞.
-  `div_euclid` subtracts signum(y) from trunc(x / y) in that same case.
-  Both arithmetic steps use the input width. Both operations propagate the
-  invalid cases of `fmod` and preserve a negative zero remainder.
+- `div_euclid(x, y)` takes the floor of the exact quotient for positive y
+  and the ceiling for negative y, then rounds that integer once to the
+  input width (nearest, ties to even). A zero quotient has the sign of
+  x / y. With infinite y and finite x, the result is that signed zero
+  unless x is negative and nonzero, in which case it is −signum(y).
+- `rem_euclid` preserves the signed zero of `fmod` and adds abs(y) to a
+  negative remainder. This sum can round to abs(y), including +∞.
+  Both Euclidean operations give canonical NaN in the invalid cases of
+  `fmod`. Rounding the quotient or remainder can prevent exact
+  reconstruction of x.
 - `midpoint` rounds the exact mean, including subnormal ties. Same-sign
   infinities or one infinite endpoint yield that infinity. Opposite
   infinities yield NaN. Two −0 inputs produce −0. `recip(x)` rounds 1/x
   once in the input width.
 
-These operations allocate nothing. Only the integer reduction in `fmod`
-and its Euclidean callers loops. It reduces at most the exponent span in
+These operations allocate nothing. Only the integer reduction shared by
+`fmod` and `rem_euclid` loops. It reduces at most the exponent span in
 chunks of 40 bits for f32 or 11 bits for f64. All other algorithms use a
 fixed number of scalar operations. Scaling rounds the discarded
 significand bits once and can carry into the minimum normal. Midpoint

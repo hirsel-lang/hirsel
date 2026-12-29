@@ -103,11 +103,14 @@ caller. It allocates nothing.
 
 `ilog10(x: u64)` and `ilog(x: u64, base: u64)` return the floor of the
 logarithm as `Some(u32)`. Both return `None` for zero. `ilog` also
-returns `None` for a base below 2. The computation takes at most 63
-integer divisions, or 19 in base ten.
+returns `None` for a base below 2. `ilog10` is O(1), using `leading_zeros`
+and one comparison with `POW10`, with no division. `ilog` takes at most 63
+integer divisions.
 
 `isqrt(x: u64)` returns the largest integer whose square is at most x.
-It uses at most 32 binary digit steps. `gcd` returns the greatest common
+It estimates the root with `float.sqrt` on an `f64` and checks the
+neighboring integer squares to correct rounding. This takes O(1) time
+without division. `gcd` returns the greatest common
 divisor of two u64 magnitudes, including `gcd(0, n) = n`. `lcm` and
 `checked_lcm` return zero if either magnitude is zero. For nonzero
 arguments they divide by the gcd before multiplying. LCM overflow gives
