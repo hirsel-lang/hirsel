@@ -129,6 +129,7 @@ type WideLoop {
     refills: List[u64],
     // Ways out that come back to `entry`: the block each goes to, and the blocks on the way back.
     rejoins: List[(u64, List[u64])],
+    low_bits: List[(u64, u64)],
     events: List[(At, WideEvent)],
     masks: List[WideMasks],
     // The conditional exit the emitted loop ends with.
@@ -640,6 +641,7 @@ fn wide_trace(p: machine.Plan, lo: u64, hi: u64) -> Option[WideLoop] {
         leaves: [],
         refills: take refills,
         rejoins: [],
+        low_bits: [],
         events: [],
         masks: [],
         bottom: None,
@@ -3192,6 +3194,54 @@ fn wide_batch_stores(mut w: WideLoop) -> List[(u64, u64)] {
     take moved
 }
 
+// A carried sum can overwrite its old register after the last product
+// using that register. Only move independent arithmetic within one run.
+fn wide_accumulate(mut w: WideLoop) -> List[(u64, u64)] {
+    let mut moved: List[(u64, u64)] = []
+    for k in 0u64 .. list.len(w.turns) {
+        let (head, next) = w.turns[k]
+        let step = w.steps[next]
+        let WidePack(
+            machine.PackAddF32 | machine.PackAddF64 | machine.PackSubF32 | machine.PackSubF64,
+            None,
+        ) = step.op else {
+            continue
+        }
+        if !wide_reads(step, head) {
+            continue
+        }
+        let mut last = step.at
+        let mut used = false
+        for other in view w.steps {
+            if wide_reads(other, next) {
+                used = true
+                break
+            }
+            if wide_reads(other, head) && other.at > last {
+                last = other.at
+            }
+        }
+        if used || last == step.at || last + 1 >= list.len(w.events) {
+            continue
+        }
+        for (i, _) in view w.drains {
+            used = used || i == next
+        }
+        for e in step.at .. last + 1 {
+            if let WideRun(machine.Pack(..) | machine.MovePack(..)) = w.events[e].1 {
+                continue
+            }
+            used = true
+            break
+        }
+        if !used {
+            list.push(mut moved, (next, step.at))
+            w.steps[next].at = last + 1
+        }
+    }
+    take moved
+}
+
 // Give each pair a register for as long as it is read, an invariant one for the whole loop. Tables
 // of bytes get the registers left over. Without one a shuffle takes two instructions.
 fn wide_color(mut w: WideLoop) -> bool {
@@ -3202,12 +3252,16 @@ fn wide_color(mut w: WideLoop) -> bool {
             list.push(mut w.tables, (n, machine.NO_REG))
         }
     }
+    let sums = wide_accumulate(mut w)
     let moved = wide_batch_stores(mut w)
     if !list.is_empty(w.tables) && wide_paint(mut w, true) || wide_paint(mut w, false) {
         return true
     }
-    if list.is_empty(moved) {
+    if list.is_empty(moved) && list.is_empty(sums) {
         return false
+    }
+    for (i, at) in sums {
+        w.steps[i].at = at
     }
     // A longer live range need not cost the loop its wide implementation.
     for (i, at) in moved {
@@ -4039,15 +4093,65 @@ fn wide_results(p: machine.Plan, w: WideLoop, exit: u64, to: u64) -> Option[(Ymm
     Some((take y, j))
 }
 
+// A scalar detour may jump straight back to the body when the loop's only
+// head pairs are unchanged registers and no exit value must be put back.
+fn wide_stays(p: machine.Plan, w: WideLoop, exit: u64, k: u64) -> bool {
+    if w.single || !list.is_empty(w.exits[exit].moves) || !list.is_empty(w.exits[exit].keeps) {
+        return false
+    }
+    for (head, next) in view w.turns {
+        if head != next {
+            return false
+        }
+        let WideHead(HeadReg(_), HeadReg(_)) = w.steps[head].op else {
+            return false
+        }
+    }
+    for b in view w.rejoins[k].1 {
+        let ops = view p.blocks[b].ops
+        let mut j = 0u64
+        while j < list.len(ops) {
+            if silent(ops[j]) {
+                j += 1
+                continue
+            }
+            if let machine.Jump(..) | machine.Branch(..) | machine.BitCount(..) = ops[j] {
+                j += 1
+                continue
+            }
+            let Some((o, after)) = wide_access(ops, j) else {
+                return false
+            }
+            if !wide_scalar(o) || after > j + 1 && past_silent(ops, j + 1) != after - 1 {
+                return false
+            }
+            j = after
+        }
+    }
+    true
+}
+
 fn wide_leave(
     mut a: Asm,
     p: machine.Plan,
     w: WideLoop,
     exit: u64,
     heads: u64,
+    ready: u64,
 ) -> Result[Option[u64], EncodeFault] {
     let (at, WideLeave(_, to, tail)) = view w.events[w.exits[exit].at] else {
         return Ok(None)
+    }
+    if let Some(
+        k,
+    ) = wide_back(
+        w,
+        to,
+    ) && list.is_empty(tail) && !list.contains(w.refills, to) && wide_stays(p, w, exit, k) {
+        if !wide_return(mut a, p, w, k, ready, true)? {
+            return Ok(None)
+        }
+        return Ok(Some(0))
     }
     let before = list.len(a.insns)
     if let Some((take y, start)) = wide_results(p, w, exit, to) && list.is_empty(tail) {
@@ -4134,7 +4238,7 @@ fn wide_leave_halves(
         return Ok(true)
     }
     if let Some(k) = wide_back(w, to) {
-        return wide_return(mut a, p, w, k, heads)
+        return wide_return(mut a, p, w, k, heads, false)
     }
     start(mut a)
     byte(mut a, 0xE9)?
@@ -4142,13 +4246,14 @@ fn wide_leave_halves(
     Ok(true)
 }
 
-// Run way back `k` in halves, and enter the loop again at `heads`.
+// Run way back `k`. A scalar-only path can keep the upper halves until an external exit.
 fn wide_return(
     mut a: Asm,
     p: machine.Plan,
     w: WideLoop,
     k: u64,
     heads: u64,
+    dirty: bool,
 ) -> Result[bool, EncodeFault] {
     let arc = view w.rejoins[k].1
     let mut starts: List[u64] = []
@@ -4164,12 +4269,19 @@ fn wide_return(
             }
             if let machine.Branch(cond: c, to: t) = ops[j] {
                 wide_test(mut a, p, c, t)?
-                wide_send(mut a, w, arc, t, heads, mut sends)?
+                wide_send(mut a, w, arc, t, heads, dirty, mut sends)?
                 j += 1
                 continue
             }
             if let machine.Jump(..) = ops[j] {
                 break
+            }
+            if a.v3 && list.contains(w.low_bits, (arc[i], j)) {
+                if let Some(bits) = bmi_low_bit(ops, j) {
+                    bmi_op(mut a, bits)?
+                    j = bits.end
+                    continue
+                }
             }
             let Some((o, after)) = wide_access(ops, j) else {
                 return Ok(false)
@@ -4189,10 +4301,18 @@ fn wide_return(
         if i + 1 == list.len(arc) || arc[i + 1] != t {
             start(mut a)
             byte(mut a, 0xE9)?
-            wide_send(mut a, w, arc, t, heads, mut sends)?
+            wide_send(mut a, w, arc, t, heads, dirty, mut sends)?
         }
     }
     for (field, b) in sends {
+        if dirty && !list.contains(arc, b) {
+            ir.set_word_le(mut a.bytes, field, wide_far(field, list.len(a.bytes))?)
+            insn(mut a, b"\xc5\xf8\x77")?
+            start(mut a)
+            byte(mut a, 0xE9)?
+            label(mut a, b)?
+            continue
+        }
         for i in 0u64 .. list.len(arc) {
             if arc[i] == b {
                 ir.set_word_le(mut a.bytes, field, wide_far(field, starts[i])?)
@@ -4224,13 +4344,14 @@ fn wide_send(
     arc: List[u64],
     to: u64,
     heads: u64,
+    dirty: bool,
     mut sends: List[(u64, u64)],
 ) -> Result[(), EncodeFault] {
     if to == w.entry {
         let bits = wide_far(list.len(a.bytes), heads)?
         return le32(mut a, bits)
     }
-    if list.contains(arc, to) {
+    if dirty || list.contains(arc, to) {
         list.push(mut sends, (list.len(a.bytes), to))
         return le32(mut a, 0)
     }
@@ -4385,7 +4506,7 @@ fn wide_spent(
     close_task_guard(mut a, p, g)?
     for (field, way) in after {
         ir.set_word_le(mut a.bytes, field, wide_far(field, list.len(a.bytes))?)
-        if !wide_return(mut a, p, w, way, heads)? {
+        if !wide_return(mut a, p, w, way, heads, false)? {
             return Ok(false)
         }
     }
@@ -4483,6 +4604,7 @@ fn wide_body(
     if !wide_heads(mut a, home, w)? {
         return Ok(None)
     }
+    let ready = list.len(a.bytes)
     let n = list.len(w.events)
     let mut turns: List[(u8, u8, u8)] = []
     for (head, next) in view w.turns {
@@ -4647,14 +4769,14 @@ fn wide_body(
     let closed = list.len(a.insns)
     let mut most = 0u64
     if let Some(exit) = end {
-        let Some(cost) = wide_leave(mut a, p, w, exit, heads)? else {
+        let Some(cost) = wide_leave(mut a, p, w, exit, heads, ready)? else {
             return Ok(None)
         }
         most = cost
     }
     for (field, exit) in after {
         patch_stub(mut a, home, field, row)?
-        let Some(cost) = wide_leave(mut a, p, w, exit, heads)? else {
+        let Some(cost) = wide_leave(mut a, p, w, exit, heads, ready)? else {
             return Ok(None)
         }
         if cost > most {
@@ -5514,6 +5636,22 @@ fn wide_plan(
     if w.single && list.len(w.sinks) == 1 {
         if let WideSave(..) = w.sinks[0].1 {
             return Ok(None)
+        }
+    }
+    for (_, arc) in view w.rejoins {
+        for b in view arc {
+            let ops = view p.blocks[b].ops
+            for j in 0u64 .. list.len(ops) {
+                if let machine.Address(..)
+                    | machine.Move(dst: machine.Reg(_), src: machine.Reg(_))
+                    | machine.Imm(bits: 0, ..) = ops[j] {
+                    if let Some(bits) = bmi_low_bit(ops, j) {
+                        if live_at(p, ins, mut tail, b, bits.end) & bits.dead == 0 {
+                            list.push(mut w.low_bits, (b, j))
+                        }
+                    }
+                }
+            }
         }
     }
     w.save_rax = ins[w.entry] & reg_bit(machine.RAX) != 0
