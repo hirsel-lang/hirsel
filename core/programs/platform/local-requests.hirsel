@@ -258,10 +258,9 @@ fn janitor_group(a: Actor, asked: store.JanitorAsk) -> Option[String] waits {
         return None
     }
     let id = id_of(bare)?
-    if has_session(a, id) {
-        Some(string.from(bare))
-    } else {
-        None
+    match session_key_of(a, id) {
+        Ok(Some(_)) => Some(string.from(bare)),
+        Ok(None) | Error(_) => None,
     }
 }
 
@@ -442,10 +441,100 @@ fn session_id_of(a: Actor, key: Bytes) -> Result[Option[u64], Refused] waits {
     Ok(store.get(reader, snap, a.s.catalog.keys, key) ?=> |e| store_refused("catalog store: ", e))
 }
 
-fn has_session(a: Actor, id: u64) -> bool waits {
-    match session_key_of(a, id) {
-        Ok(Some(_)) => true,
-        Ok(None) | Error(_) => false,
+fn store_uncommitted(e: store.Error) -> bool noalloc {
+    match e {
+        store.Full(
+            store.Journal(..)
+                | store.Resident(..)
+                | store.Allocation(..)
+                | store.Cache(..)
+                | store.Slots(..)
+                | store.Pins(..)
+                | store.Register(..)
+                | store.OpeningShare(..)
+                | store.Workspace(..)
+                | store.Lanes(..),
+        )
+            | store.Limit(
+                store.Key
+                    | store.Value
+                    | store.Transaction
+                    | store.Name
+                    | store.Ids
+                    | store.Manifest
+                    | store.Triggers,
+            )
+            | store.Conflict(..)
+            | store.Drift(..)
+            | store.Schema(..)
+            | store.Decode(..)
+            | store.Exists(..)
+            | store.Missing(..)
+            | store.Changed(..)
+            | store.Undeclared(..)
+            | store.NoLevel(..)
+            | store.ValidationFailed(..)
+            | store.PlanMismatch(..)
+            | store.LimitsDiffer(..)
+            | store.Unsupported(..)
+            | store.UnsupportedDescribeVersion(..)
+            | store.BelowFloor
+            | store.PlaceRemoved
+            | store.Retired
+            | store.NotCurrent(..) => true,
+        store.Held
+            | store.NotFound
+            | store.Corrupt(..)
+            | store.Io(..)
+            | store.Poisoned(..)
+            | store.JournalStopped(..)
+            | store.Stale(..)
+            | store.Behind(..)
+            | store.Gone(..)
+            | store.Unseen(..)
+            | store.Diverged(..)
+            | store.Foreign
+            | store.MigrationFault
+            | store.ExportDirectory
+            | store.Fenced(..)
+            | store.Lost
+            | store.Superseded(..)
+            | store.Undecided
+            | store.Declared(..)
+            | store.Endpoint(..)
+            | store.HistoryMissing(..)
+            | store.Reclaimed(..)
+            | store.Remote(..)
+            | store.Missed
+            | store.Tiered(..)
+            | store.NotReady(..)
+            | store.Attached(..)
+            | store.Stream(..)
+            | store.Latched(..)
+            | store.NewStore(..)
+            | store.WindowsBacked(..)
+            | store.WindowOpen(..)
+            | store.IndexRevision(..) => false,
+    }
+}
+
+fn create_uncommitted(r: platform.Refused) -> bool noalloc {
+    match r {
+        platform.Full(..)
+            | platform.Busy(..)
+            | platform.QuotaBusy(..)
+            | platform.Invalid(..)
+            | platform.Unknown
+            | platform.Exists
+            | platform.Retiring
+            | platform.Denied(..)
+            | platform.FrontConfig(..)
+            | platform.WrongIncarnation(..)
+            | platform.Stale(..)
+            | platform.Place(..)
+            | platform.NoCredentials => true,
+        platform.Missing(..) => false,
+        platform.Store(e) => store_uncommitted(e),
     }
 }
 
@@ -469,12 +558,16 @@ fn on_create(mut a: Actor, take key: Bytes, take seed: Seed) -> Result[u64, Refu
     let reqs = match add_listed(mut a.h, a.s.catalog, id, key, claim) {
         Ok(take r) => take r,
         Error(r) => {
-            if let DiskStorage(..) = view a.storage {
-                let name = name_of(id)
-                forget_workdir(mut a, name)
-                if let Some(leaf) = launcher.group_leaf(name) {
-                    let _ = std.dir.remove_all(a.env.root, leaf)
+            if create_uncommitted(r) {
+                if let DiskStorage(..) = view a.storage {
+                    let name = name_of(id)
+                    forget_workdir(mut a, name)
+                    if let Some(leaf) = launcher.group_leaf(name) {
+                        let _ = std.dir.remove_all(a.env.root, leaf)
+                    }
                 }
+            } else {
+                a.s.next_id = id + 1u64
             }
             return Error(refused_of(r))
         },
@@ -517,18 +610,18 @@ fn on_delete(mut a: Actor, id: u64, take reply: std.request.Reply[Result[(), Ref
     refuse_routes(mut a, name, Unknown)
 }
 
-fn on_listing(a: Actor) -> List[u64] waits {
+fn on_listing(a: Actor) -> Result[List[u64], Refused] waits {
     let mut ids: List[u64] = list.new()
-    let Ok((reader, snap)) = platform.catalog_reader(a.h) else {
-        return ids
+    let (reader, snap) = platform.catalog_reader(a.h) ?=> |r| refused_of(r)
+    let mut rows = store.scan(reader, snap, a.s.catalog.sessions, Unbounded, Unbounded)
+        ?=> |e| store_refused("catalog store: ", e)
+    loop {
+        match store.next(reader, mut rows) {
+            Ok(Some((id, _))) => list.push(mut ids, id),
+            Ok(None) => return Ok(take ids),
+            Error(e) => return Error(store_refused("catalog store: ", e)),
+        }
     }
-    let Ok(mut rows) = store.scan(reader, snap, a.s.catalog.sessions, Unbounded, Unbounded) else {
-        return ids
-    }
-    while let Ok(Some((id, _))) = store.next(reader, mut rows) {
-        list.push(mut ids, id)
-    }
-    ids
 }
 
 fn listed(a: Actor, id: u64) -> Result[String, Refused] waits {
@@ -556,7 +649,7 @@ fn put_marks(mut a: Actor, id: u64, take m: Marks) {
 }
 
 fn count_up(mut a: Actor, id: u64) waits {
-    if !has_session(a, id) {
+    let Ok(Some(_)) = session_key_of(a, id) else {
         return
     }
     let m = marks_of(a, id)
@@ -564,7 +657,7 @@ fn count_up(mut a: Actor, id: u64) waits {
 }
 
 fn on_nudge(mut a: Actor, id: u64) waits {
-    if !has_session(a, id) {
+    let Ok(Some(_)) = session_key_of(a, id) else {
         return
     }
     let m = marks_of(a, id)
@@ -572,8 +665,17 @@ fn on_nudge(mut a: Actor, id: u64) waits {
 }
 
 fn count_down(mut a: Actor, id: u64) waits {
-    if !has_session(a, id) {
-        return
+    match session_key_of(a, id) {
+        Ok(Some(_)) => (),
+        Ok(None) => return,
+        Error(take why) => {
+            if let Some(take waiting) = map.remove(mut a.activity.waiters, id) {
+                for take (_, r) in take waiting {
+                    let _ = std.request.answer(take r, Error(clone(why)))
+                }
+            }
+            return
+        },
     }
     let m = marks_of(a, id)
     let n = m.downs + 1u64
@@ -595,8 +697,8 @@ fn count_down(mut a: Actor, id: u64) waits {
 }
 
 fn on_await(mut a: Actor, id: u64, after: u64, take reply: Downs) waits {
-    if !has_session(a, id) {
-        let _ = std.request.answer(take reply, Error(Unknown))
+    if let Error(take why) = listed(a, id) {
+        let _ = std.request.answer(take reply, Error(take why))
         return
     }
     let n = marks_of(a, id).downs
@@ -618,9 +720,9 @@ fn on_watch(
     take notify: Sender[()],
     take reply: std.request.Reply[Result[u64, Refused]],
 ) waits {
-    if !has_session(a, id) {
+    if let Error(take why) = listed(a, id) {
         let _ = take notify
-        let _ = std.request.answer(take reply, Error(Unknown))
+        let _ = std.request.answer(take reply, Error(take why))
         return
     }
     a.activity.next_watch += 1u64

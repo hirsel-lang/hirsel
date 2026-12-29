@@ -2462,3 +2462,309 @@ fn test_local_reopens_with_more_saved_than_running(
 ) -> Result[(), String] waits {
     law_local_reopens_with_more_saved_than_running(parent, clock, random, tasks, net, trace_sink)
 }
+
+type LocalSimMount: send {
+    image: std.sim.fs.Fs,
+    plan: std.sim.world.Plan,
+    clock: Clock,
+    port: Served[DirOp],
+    tap: Sender[std.sim.world.Receipt],
+    gates: Receiver[std.sim.fs.ServeGate],
+    ops: Latest[std.sim.fs.GateCounts],
+}
+
+fn local_sim_served(take m: LocalSimMount) -> std.sim.fs.Fs waits {
+    let LocalSimMount(
+        image: take saved,
+        plan: take scripted,
+        clock,
+        port: take port,
+        tap: take tap,
+        gates: take gates,
+        ops: take ops,
+    ) = take m
+    let mut image = take saved
+    let mut plan = take scripted
+    std.sim.fs.serve_tapped_gated(
+        mut image,
+        mut plan,
+        clock,
+        take port,
+        take tap,
+        take gates,
+        take ops,
+    )
+    take image
+}
+
+fn local_sim_unmount(
+    dir: Dir,
+    take gates: Sender[std.sim.fs.ServeGate],
+    take server: Task[std.sim.fs.Fs],
+) -> std.sim.fs.Fs waits {
+    let _ = channel.try_send(gates, Unmount)
+    let _ = std.dir.stat(dir, ".")
+    result.unwrap(task.join(take server))
+}
+
+fn seeded_entry(key: u64, value: u64) -> local.Seed {
+    fn(mut db: store.Db) -> Result[(), String] waits {
+        let mut d = store.declare_migrate(mut db) ?=> |_| "declare"
+        let h = schema(mut d) ?=> |_| "schema"
+        let _ = store.seal(mut db, take d) ?=> |_| "seal"
+        let outcome = store.run(
+            mut db,
+            None,
+            (clone(h.t), key, value),
+            fn(mut tx, env) -> Result[(), store.Error] {
+                store.put(mut tx, env.0, env.1, env.2)
+            },
+        )
+            ?=> |_| "run"
+        let store.Committed(store.Done(ticket, ..)) = outcome else {
+            return Error("seed did not commit")
+        }
+        store.durable(mut db, ticket) ?=> |_| "durable"
+        Ok(())
+    }
+}
+
+fn sim_local_settings() -> local.Settings {
+    local.Settings(
+        shards: None,
+        storage: Some(Disk),
+        place_bytes: Some(1048576u64),
+        front_bytes: Some(law_front_bytes(1u64, 1u64)),
+        units: Some(1u64),
+        sessions: Some(1u64),
+        host: platform.settings_of(Some(1u64), Some(60000u64)),
+    )
+}
+
+fn sim_local_config(
+    dir: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+) -> local.Config[()] {
+    local.Config(
+        root: dir,
+        options: disk_options(),
+        factory: local.factory(quick_place),
+        seed: (),
+        tasks: tasks,
+        clock: clock,
+        random: random,
+        net: net,
+        telemetry: trace_sink,
+    )
+}
+
+fn mount_local_sim(
+    tasks: Tasks,
+    clock: Clock,
+    take image: std.sim.fs.Fs,
+    take plan: std.sim.world.Plan,
+) -> (
+    Dir,
+    Sender[std.sim.fs.ServeGate],
+    Receiver[std.sim.world.Receipt],
+    Latest[std.sim.fs.GateCounts],
+    Task[std.sim.fs.Fs],
+) {
+    let (dir, port) = provide.dir(bytes 16777216u64)
+    let (
+        gates_tx,
+        gates_rx,
+    ): (Sender[std.sim.fs.ServeGate], Receiver[std.sim.fs.ServeGate]) = channel.new(4u64)
+    let (
+        tap_tx,
+        tap_rx,
+    ): (Sender[std.sim.world.Receipt], Receiver[std.sim.world.Receipt]) = channel.new(64u64)
+    let ops = latest
+        .new(arc
+        .new(std.sim.fs.GateCounts(all: 0u64, writes: 0u64, barriers: 0u64, sync_dirs: 0u64)))
+    let ops_read = latest.handle(ops)
+    let server = task.spawn(
+        tasks,
+        bytes 33554432u64,
+        LocalSimMount(
+            image: take image,
+            plan: take plan,
+            clock,
+            port: take port,
+            tap: take tap_tx,
+            gates: take gates_rx,
+            ops: take ops,
+        ),
+        local_sim_served,
+    )
+    (dir, take gates_tx, take tap_rx, take ops_read, take server)
+}
+
+pub fn law_local_create_unknown_commit_keeps_seed(
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    let (sim_clock, _) = provide.clock(1000u64, 1000u64)
+    let sim_rng = provide.random(77u64)
+    let (
+        base_dir,
+        base_gates,
+        _base_tap,
+        base_ops,
+        base_server,
+    ) = mount_local_sim(tasks, sim_clock, std.sim.fs.new(), std.sim.world.plan(0u64))
+    let base_host = match local.local(
+        local.doorway(),
+        sim_local_settings(),
+        sim_local_config(base_dir, sim_clock, sim_rng, tasks, net, trace_sink),
+    ) {
+        Ok(take made) => take made,
+        Error(_) => {
+            let _ = local_sim_unmount(base_dir, take base_gates, take base_server)
+            return Error("local: failed to open on simulated disk")
+        },
+    }
+    let start_op = latest.read(base_ops).all
+    let base_door = local.door(base_host)
+    let _ = match local.create(base_door, b"seeded", seeded_entry(7u64, 42u64)) {
+        Ok(id) => id,
+        Error(_) => {
+            let _ = local.stop(take base_host)
+            let _ = local_sim_unmount(base_dir, take base_gates, take base_server)
+            return Error("local: clean create failed on simulated disk")
+        },
+    }
+    let end_op = latest.read(base_ops).all
+    let _ = local.stop(take base_host)
+    let _ = local_sim_unmount(base_dir, take base_gates, take base_server)
+    let mut matched = false
+    let mut offset = 0u64
+    while start_op + offset < end_op {
+        let site = end_op - 1u64 - offset
+        offset += 1u64
+        let (run_clock, _) = provide.clock(1000u64, 1000u64)
+        let run_rng = provide.random(77u64)
+        let mut plan = std.sim.world.plan(0u64)
+        std.sim.world.script(mut plan, site, Eio)
+        let (
+            dir,
+            gates,
+            tap,
+            _ops,
+            server,
+        ) = mount_local_sim(tasks, run_clock, std.sim.fs.new(), take plan)
+        let host = match local.local(
+            local.doorway(),
+            sim_local_settings(),
+            sim_local_config(dir, run_clock, run_rng, tasks, net, trace_sink),
+        ) {
+            Ok(take made) => take made,
+            Error(_) => {
+                let _ = local_sim_unmount(dir, take gates, take server)
+                continue
+            },
+        }
+        let door = local.door(host)
+        let created = local.create(door, b"seeded", seeded_entry(7u64, 42u64))
+        let mut hit_catalog_barrier = false
+        while let Ok(take receipt) = channel.try_receive(tap) {
+            if string.starts_with(receipt.path, "/host/j-")
+                && !string.ends_with(receipt.path, ".end")
+                && receipt.len != 0u64
+                && (
+                    match receipt.outcome {
+                        Refused => true,
+                        std.sim.world.Barrier(..)
+                            | std.sim.world.Acknowledged
+                            | std.sim.world.DamagedRead
+                            | std.sim.world.Rotted
+                            | std.sim.world.Persisted
+                            | std.sim.world.Undelivered
+                            | std.sim.world.Torn(..) => false,
+                    }
+                ) {
+                hit_catalog_barrier = true
+            }
+        }
+        if !hit_catalog_barrier {
+            let _ = local.stop(take host)
+            let _ = local_sim_unmount(dir, take gates, take server)
+            continue
+        }
+        matched = true
+        if result.is_ok(created) {
+            let _ = local.stop(take host)
+            let _ = local_sim_unmount(dir, take gates, take server)
+            return Error("local: create succeeded despite uncertain catalog journal sync")
+        }
+        let _ = local.create(door, b"other", seeded_entry(7u64, 99u64))
+        let _ = local.stop(take host)
+        let image = local_sim_unmount(dir, take gates, take server)
+        let (re_clock, _) = provide.clock(2000u64, 2000u64)
+        let re_rng = provide.random(78u64)
+        let (
+            re_dir,
+            re_gates,
+            _re_tap,
+            _re_ops,
+            re_server,
+        ) = mount_local_sim(tasks, re_clock, take image, std.sim.world.plan(0u64))
+        let reopened = match local.local(
+            local.doorway(),
+            sim_local_settings(),
+            sim_local_config(re_dir, re_clock, re_rng, tasks, net, trace_sink),
+        ) {
+            Ok(take made) => take made,
+            Error(_) => {
+                let _ = local_sim_unmount(re_dir, take re_gates, take re_server)
+                return Error("local: reopen failed after uncertain create commit")
+            },
+        }
+        let re_door = local.door(reopened)
+        let id = match local.create(re_door, b"seeded", seeded_entry(7u64, 777u64)) {
+            Ok(found) => found,
+            Error(_) => {
+                let _ = local.stop(take reopened)
+                let _ = local_sim_unmount(re_dir, take re_gates, take re_server)
+                return Error("local: create with same key failed after reopen")
+            },
+        }
+        let read_back = cold_read_entry(re_door, id, 7u64)
+        let _ = local.stop(take reopened)
+        let _ = local_sim_unmount(re_dir, take re_gates, take re_server)
+        match read_back {
+            Ok((Some(42u64), _)) => break,
+            Ok(
+                (Some(other), ver),
+            ) => return Error(
+                "local: uncertain catalog commit lost session seed (got Some(\(other)), v\(ver))",
+            ),
+            Ok(
+                (None, ver),
+            ) => return Error(
+                "local: uncertain catalog commit lost session seed (got None, v\(ver))",
+            ),
+            Error(
+                why,
+            ) => return Error("local: uncertain catalog commit lost session seed (\(why))"),
+        }
+    }
+    if !matched {
+        return Error("local: could not hit catalog journal SyncUnknown during create")
+    }
+    Ok(())
+}
+
+@test
+fn test_local_create_unknown_commit_keeps_seed(
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    law_local_create_unknown_commit_keeps_seed(tasks, net, trace_sink)
+}
