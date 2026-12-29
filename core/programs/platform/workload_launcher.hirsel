@@ -206,6 +206,8 @@ pub opaque type State {
     link: Option[(u64, u64)],
     attempts: Map[launcher.Attempt, Admission],
     publishing: Map[launcher.Attempt, Publication],
+    // Package uploads that the assembly worker has not ended.
+    packages: std.set.Set[launcher.Attempt],
     // By the op of the helper that uploads it.
     records: Map[u64, RecordUpload],
     fetches: Map[u64, CodeFetch],
@@ -281,6 +283,7 @@ pub fn initial() -> State {
         link: None,
         attempts: map.new(),
         publishing: map.new(),
+        packages: std.set.new(),
         records: map.new(),
         fetches: map.new(),
         erases: list.new(),
@@ -2042,6 +2045,10 @@ fn assembly_lost(mut l: State, op: u64, why: String, mut out: List[Action]) {
         let _ = stop_publication(mut l, id, Forgotten, mut out)
         stop_fetch(mut l, id, mut out)
     }
+    let uploads = replace(mut l.packages, std.set.new())
+    for (id, _) in std.set.entries(uploads) {
+        tell(mut out, AssetsFailed(id, Failed(clone(why))))
+    }
     bucket_listing_lost(mut l, why, mut out)
     match l.sweep {
         Some(Fencing(_)) => {
@@ -2060,6 +2067,8 @@ fn assembly_event(mut l: State, op: u64, take event: launcher.Event, mut out: Li
     }
     let deliver = match view event {
         Need(a, ..) => map.contains(l.attempts, a),
+        AssetsNeed(a, ..) | AssetsAccepted(a) => std.set.contains(l.packages, a),
+        PackagesStaged(a) | AssetsFailed(a, _) => std.set.remove(mut l.packages, a),
         Admitted(a, recipe, ..) | PublishAdmitted(a, recipe, ..) => {
             match map.remove(mut l.attempts, a) {
                 Some(take held) => {
@@ -2131,9 +2140,7 @@ fn assembly_event(mut l: State, op: u64, take event: launcher.Event, mut out: Li
             | launcher.OperatorOffer(..)
             | launcher.RestoreResult(..)
             | launcher.SeatEraseEnded(..)
-            | launcher.AssetsNeed(..)
             | launcher.AssetsStaged(..)
-            | launcher.AssetsFailed(..)
             | launcher.CapturePart(..)
             | launcher.CaptureFailed(..)
             | launcher.WorkloadsSampled(..)
@@ -2155,8 +2162,6 @@ fn assembly_event(mut l: State, op: u64, take event: launcher.Event, mut out: Li
             | launcher.PlacesCancelled(..)
             | launcher.TelemetryTailed(..)
             | launcher.ForkLinkOffered(..)
-            | launcher.AssetsAccepted(..)
-            | launcher.PackagesStaged(..)
             | launcher.HandoverEnded(..)
             | launcher.HandoverClaimed(..)
             | launcher.HandoverRefused(..)
@@ -3452,10 +3457,19 @@ pub fn asked(mut l: State, take request: launcher.Request) -> List[Action] {
             forward_admission(mut l, id, HoldAdmission(id), mut out)
             let _ = map.remove(mut l.attempts, id)
         },
-        StagePackages(
-            id,
-            ..,
-        ) => tell(mut out, AssetsFailed(id, Failed("this host does not store packages"))),
+        StagePackages(id, take manifest, take held) => {
+            let op = assembly_worker(mut l, mut out)
+            let _ = std.set.insert(mut l.packages, id)
+            list.push(mut out, SendAssembly(op, StagePackages(id, take manifest, take held)))
+        },
+        StageAssetsData(id, take data) if std.set.contains(l.packages, id) => {
+            let op = assembly_worker(mut l, mut out)
+            list.push(mut out, SendAssembly(op, StageAssetsData(id, take data)))
+        },
+        StageAssetsEnd(id) if std.set.contains(l.packages, id) => {
+            let op = assembly_worker(mut l, mut out)
+            list.push(mut out, SendAssembly(op, StageAssetsEnd(id)))
+        },
         ReadCapture(id, ..) => tell(mut out, CaptureFailed(id, "no capture is held")),
         SampleWorkloads(conn, _) => tell(mut out, WorkloadsSampled(conn, list.new())),
         TailTelemetry(conn, ..) => tell(mut out, TelemetryTailed(conn, TailUnavailable)),
@@ -4191,6 +4205,7 @@ fn read_catalog(
     let mut raw: Bytes = list.new()
     let mut why = "the Catalog closed its request stream"
     let request_codec: std.codec.Codec[launcher.Request] = std.codec.of()
+    let mut packages: std.set.Set[launcher.Attempt] = std.set.new()
     while read_stdin(input, mut raw, 4) {
         let mut at = 0u64
         let Ok(size) = std.codec.take_u32(raw, mut at) else {
@@ -4215,7 +4230,19 @@ fn read_catalog(
         if let Release(a) = request {
             let _ = channel.send(assets, Ask(Release(a), None))
         }
-        if is_asset_request(request) {
+        // The supervisor sends the bytes of a package to the assembly worker.
+        if let StagePackages(id, ..) = view request {
+            let _ = std.set.insert(mut packages, id)
+        }
+        if let Release(id) = view request {
+            let _ = std.set.remove(mut packages, id)
+        }
+        let packaged = if let StageAssetsData(id, _) | StageAssetsEnd(id) = view request {
+            std.set.contains(packages, id)
+        } else {
+            false
+        }
+        if is_asset_request(request) && !packaged {
             let _ = channel.send(assets, Ask(take request, None))
             continue
         }
@@ -4239,6 +4266,9 @@ fn read_catalog(
             | Assemble(..)
             | AssembleDescribe(..)
             | HoldAdmission(_)
+            | StagePackages(..)
+            | StageAssetsData(..)
+            | StageAssetsEnd(_)
             | Release(_)
             | CollectBegin
             | CollectAbort = view request {

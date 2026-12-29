@@ -4409,7 +4409,8 @@ names one canonical library entry. The manager uses the same `need` and `put` ca
 requested entries, and the launcher verifies their package roots and encoding.
 Only roots held by that class can be skipped. The manager's next publication takes every
 package set it has completed, by the rules above. A held template also retains the staged roots it
-used as `SuppliedPure`. The launcher stores library entries in `STATE/packages`.
+used as `SuppliedPure`. The assembly worker stores library entries in
+`STATE/objects/cache/packages`, where its compiler reads them.
 Release files use the asset store.
 
 `Uncompiled` and `Red` carry the launcher's report of a refused check and of a red gate,
