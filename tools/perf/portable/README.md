@@ -217,6 +217,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | [`hsort-keyed-batches`](workloads/hsort-keyed-batches/README.md) | Sub-128-row field-2 keyed TSV batch sorting (`hirsel.ai/sort.sorted`, 4,096 batches × 8/32/96/127 rows, ascending and reverse) against Rust `slice::sort_unstable_by` (`x86-64-v3`) |
 | [`csv-streaming`](workloads/csv-streaming/README.md) | RFC 4180 reading into flat columns and quoted writing with `hirsel.ai/csv` across four 4 MiB profiles, one of them fed 4096 bytes at a time, against csv-core |
 | [`xml-pull-dom`](workloads/xml-pull-dom/README.md) | XML 1.0 trees and serialization with `hirsel.ai/xml` across S3 listings, SVG and Atom/RSS feeds against pugixml, and the pull reader on the same documents |
+| [`toml-document-parse`](workloads/toml-document-parse/README.md) | TOML 1.0 tree construction and teardown, with a second row that looks up service routes across 256 configurations, against toml++ 3.5.2 |
 | `opus-dsp` | CELT transforms, pitch, comb and LPC, SILK resampling and PVQ decoding against scalar and x86 libopus |
 | [GPT-2 training](workloads/gpt2-training/) | GPT-2 FP32 forward and training steps with `hirsel.ai/math`, bit-equal to llm.c built strict and with OpenMP |
 | `pinned` | Libraries at fixed revisions: DEFLATE, Zstd, vector search, HTTP/2, QUIC frames and recovery, protobuf and JPEG |

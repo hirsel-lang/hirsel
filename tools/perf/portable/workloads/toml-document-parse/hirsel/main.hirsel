@@ -1,0 +1,256 @@
+const USAGE: String = "usage: check|reject|parse|lookup PACK [--perf-fifo CTL ACK]"
+
+fn documents(d: Dir, path: String) -> Result[List[Bytes], String] waits {
+    let mut raw: Bytes = list.new()
+    std.file.read_bounded(d, mut raw, path, 33554432) ?=> |_| "cannot read \(path)"
+    if list.len(raw) < 8 {
+        return Error("missing document count")
+    }
+    let count: u64 = list.word_le(raw, 0)
+    if count == 0 || count > 1024 {
+        return Error("bad document count")
+    }
+    let mut docs: List[Bytes] = list.with_capacity(count)
+    let mut at = 8u64
+    for _ in 0u64 .. count {
+        if at + 8 > list.len(raw) {
+            return Error("missing document length")
+        }
+        let size: u64 = list.word_le(raw, at)
+        at += 8
+        if size > list.len(raw) - at || size > 1048576 {
+            return Error("bad document size")
+        }
+        list.push(mut docs, clone(list.slice(raw, at, at + size)))
+        at += size
+    }
+    if at != list.len(raw) {
+        return Error("trailing data")
+    }
+    Ok(take docs)
+}
+
+fn word(mut out: Bytes, n: u64) {
+    list.put_word_le(mut out, n)
+}
+
+fn field(mut out: Bytes, s: String) {
+    word(mut out, list.len(string.as_bytes(s)))
+    list.append(mut out, string.as_bytes(s))
+}
+
+fn date_fields(mut out: Bytes, d: std.time.Date) {
+    word(mut out, int.widen(std.time.year(d)))
+    word(mut out, int.widen(std.time.month(d)))
+    word(mut out, int.widen(std.time.day(d)))
+}
+
+fn time_fields(mut out: Bytes, t: toml.Time) {
+    word(mut out, int.widen(t.hour))
+    word(mut out, int.widen(t.minute))
+    word(mut out, int.widen(t.second))
+    word(mut out, int.widen(t.nanos))
+}
+
+fn canonical(mut out: Bytes, doc: toml.Document, index: u64) {
+    let Some(node) = toml.value(doc, index) else {
+        fail("missing TOML node")
+    }
+    match view node {
+        Table(entries) => {
+            list.push(mut out, b'T')
+            word(mut out, list.len(entries))
+            let mut sorted = clone(entries)
+            list.sort(
+                mut sorted,
+                fn(a: toml.Entry, b: toml.Entry) -> Order {
+                    list.compare_bytes(string.as_bytes(a.key), string.as_bytes(b.key))
+                },
+            )
+            for entry in sorted {
+                field(mut out, entry.key)
+                canonical(mut out, doc, entry.child)
+            }
+        },
+        Array(items) => {
+            list.push(mut out, b'A')
+            word(mut out, list.len(items))
+            for child in items {
+                canonical(mut out, doc, child)
+            }
+        },
+        Text(s) => {
+            list.push(mut out, b'S')
+            field(mut out, s)
+        },
+        Integer(n) => {
+            list.push(mut out, b'I')
+            let bits = int.unsigned_abs(n)
+            word(
+                mut out,
+                if n < 0 {
+                    int.wrapping_sub(0u64, bits)
+                } else {
+                    bits
+                },
+            )
+        },
+        Float(bits) => {
+            list.push(mut out, b'F')
+            word(mut out, bits)
+        },
+        Boolean(b) => list.push(
+            mut out,
+            if b {
+                b'1'
+            } else {
+                b'0'
+            },
+        ),
+        Date(d) => {
+            list.push(mut out, b'D')
+            date_fields(mut out, d)
+        },
+        LocalTime(t) => {
+            list.push(mut out, b't')
+            time_fields(mut out, t)
+        },
+        LocalDateTime(d, t) => {
+            list.push(mut out, b'L')
+            date_fields(mut out, d)
+            time_fields(mut out, t)
+        },
+        OffsetDateTime(d, t, offset) => {
+            list.push(mut out, b'O')
+            date_fields(mut out, d)
+            time_fields(mut out, t)
+            word(
+                mut out,
+                if offset.negative {
+                    1
+                } else {
+                    0
+                },
+            )
+            word(mut out, int.widen(offset.minutes))
+        },
+    }
+}
+
+fn answer(doc: toml.Document) -> String {
+    let mut out: Bytes = list.new()
+    canonical(mut out, doc, 0)
+    std.sha256.hex(out)
+}
+
+fn rejected(input: Bytes) -> bool {
+    match toml.parse(input, toml.limits()) {
+        Error(
+            Syntax(_) | InvalidEscape(_) | InvalidUtf8(_) | Redefined(_) | NumberRange(_),
+        ) => true,
+        Ok(..) | Error(Depth(..) | ByteLimit | StepLimit | Memory(..)) => false,
+    }
+}
+
+fn number(doc: toml.Document, index: u64) -> u64 {
+    let Some(Integer(n)) = toml.value(doc, index) else {
+        fail("expected integer")
+    }
+    int.narrow(n)
+}
+
+fn lookup(doc: toml.Document) -> u64 {
+    let services = option.unwrap(toml.child(doc, 0, "service"))
+    let Some(Array(items)) = toml.value(doc, services) else {
+        fail("expected services")
+    }
+    let mut h = 0u64
+    for item in items {
+        let route = option.unwrap(toml.child(doc, item, "route"))
+        let zone = option.unwrap(toml.child(doc, route, "zone"))
+        h = int.wrapping_add(int.wrapping_mul(h, 31), number(doc, zone))
+        let ports = option.unwrap(toml.child(doc, route, "ports"))
+        let Some(Array(values)) = toml.value(doc, ports) else {
+            fail("expected ports")
+        }
+        for port in values {
+            h = int.wrapping_add(int.wrapping_mul(h, 31), number(doc, port))
+        }
+    }
+    h
+}
+
+fn root_size(doc: toml.Document) -> u64 {
+    let Some(Table(entries)) = toml.value(doc, 0) else {
+        fail("missing root table")
+    }
+    list.len(entries)
+}
+
+fn run(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let (Some(mode), Some(path)) = (args.get(argv, 0), args.get(argv, 1)) else {
+        return Error(USAGE)
+    }
+    let docs = documents(d, path)?
+    if mode == "check" || mode == "reject" {
+        for i in 0u64 .. list.len(docs) {
+            let hash = if mode == "reject" {
+                if !rejected(docs[i]) {
+                    return Error("expected syntax rejection at \(i)")
+                }
+                string.from("rejected")
+            } else {
+                let tree = toml.parse(docs[i], toml.limits()) ?=> |_| "rejected document \(i)"
+                answer(tree)
+            }
+            stdout.write(out, "\(i) \(hash)\n") ?=> |_| "cannot write check"
+        }
+        return Ok(())
+    }
+    let walk = mode == "lookup"
+    if !walk && mode != "parse" {
+        return Error(USAGE)
+    }
+    let fifo = match (args.get(argv, 2), args.get(argv, 3), args.get(argv, 4)) {
+        (
+            Some("--perf-fifo"),
+            Some(ctl),
+            Some(ack),
+        ) => perf_fifo_ready(d, Some((clone(ctl), clone(ack)))),
+        (None, None, None) => None,
+        _ => return Error(USAGE),
+    }
+    let mut total = 0u64
+    for input in docs {
+        total += list.len(input)
+    }
+    let mut sum = 0u64
+    toggle(d, clone(fifo), "enable\n")?
+    let start = host.mono_ns(clock)
+    for input in docs {
+        let doc = toml.parse(input, toml.limits()) ?=> |_| "parse failed"
+        sum = int.wrapping_add(
+            sum,
+            if walk {
+                lookup(doc)
+            } else {
+                root_size(doc)
+            },
+        )
+    }
+    let ns = host.mono_ns(clock) - start
+    toggle(d, clone(fifo), "disable\n")?
+    stdout.write(
+        out, "{\"bytes\":\(total),\"docs\":\(list.len(docs)),\"digest\":\"\(sum)\",\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| "cannot write report"
+    Ok(())
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), Exit] waits {
+    if let Error(why) = run(argv, d, clock, out) {
+        let _ = stdout.write(out, "\(why)\n")
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}
