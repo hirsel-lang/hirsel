@@ -1,0 +1,158 @@
+const BATCH: u64 = 65536
+
+const RANGES: u64 = 16384
+
+const ITEMS: u64 = 327680
+
+fn input(d: Dir, path: String, n: u64) -> Result[Bytes, String] waits {
+    let mut raw: Bytes = []
+    std.file.read_bounded(d, mut raw, path, n + 1) ?=> |_| "cannot read \(path)"
+    if list.len(raw) != n {
+        return Error("unexpected size of \(path)")
+    }
+    Ok(take raw)
+}
+
+fn run_scene(
+    d: Dir,
+    clock: Clock,
+    fifo: Option[String],
+    op: String,
+    items: List[math3d.BvhItem],
+    rays: List[math3d.Ray],
+    ranges: List[math3d.Aabb],
+    distances: Bytes,
+    scene: u64,
+    mut out: Bytes,
+) -> Result[u64, String] waits {
+    let verify = op == "verify"
+    let mut ns = 0u64
+    let tree = if op == "build" {
+        perf_ctl(d, fifo, "enable\n")?
+        let begin = host.mono_ns(clock)
+        let built = math3d.bvh.build(items)
+        ns = host.mono_ns(clock) - begin
+        perf_ctl(d, fifo, "disable\n")?
+        built
+    } else {
+        math3d.bvh.build(items)
+    }
+    if verify || op == "build" {
+        let world = math3d.Aabb(
+            min: math3d.vec3.new(-11.0, -11.0, -11.0),
+            max: math3d.vec3.new(11.0, 11.0, 11.0),
+        )
+        let ids = math3d.bvh.query_aabb(tree, world)
+        assert(list.len(ids) == list.len(items))
+        record(mut out, ids)
+    }
+    if verify || op == "coherent" || op == "incoherent" {
+        let from = if op == "incoherent" {
+            BATCH
+        } else {
+            0u64
+        }
+        let end = if op == "coherent" {
+            BATCH
+        } else {
+            2 * BATCH
+        }
+        let mut nearest: List[Option[math3d.RayHit]] = list.with_capacity(end - from)
+        perf_ctl(d, fifo, "enable\n")?
+        let begin = host.mono_ns(clock)
+        for i in from .. end {
+            list.push(
+                mut nearest,
+                math3d.bvh.query_ray_closest(tree, rays[i], 0.0f32, math3d.INFINITY),
+            )
+        }
+        ns += host.mono_ns(clock) - begin
+        perf_ctl(d, fifo, "disable\n")?
+        for i in from .. end {
+            record_nearest(
+                mut out,
+                nearest[i - from],
+                scalar(distances, 4 * (scene * 2 * BATCH + i)),
+            )
+        }
+    }
+    let mut hits: List[List[math3d.RayHit]] = list.with_capacity(list.len(rays))
+    let mut overlaps: List[List[u32]] = list.with_capacity(list.len(ranges))
+    if verify || op == "all" {
+        perf_ctl(d, fifo, "enable\n")?
+        let begin = host.mono_ns(clock)
+        for r in rays {
+            list.push(mut hits, math3d.bvh.query_ray_all(tree, r, 0.0f32, math3d.INFINITY))
+        }
+        ns += host.mono_ns(clock) - begin
+        perf_ctl(d, fifo, "disable\n")?
+        for batch in hits {
+            record(mut out, by_id(batch, list.len(batch)))
+        }
+    }
+    if verify || op == "range" {
+        perf_ctl(d, fifo, "enable\n")?
+        let begin = host.mono_ns(clock)
+        for q in ranges {
+            list.push(mut overlaps, math3d.bvh.query_aabb(tree, q))
+        }
+        ns += host.mono_ns(clock) - begin
+        perf_ctl(d, fifo, "disable\n")?
+        for ids in overlaps {
+            record(mut out, ids)
+        }
+    }
+    if verify {
+        check_dynamic(items, rays, ranges, hits, overlaps)
+    }
+    Ok(ns)
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let op = word_at(argv, 0)
+    let fifo = counted(d, argv, 1)
+    let scenes = input(d, "scenes.bin", 24 * ITEMS)?
+    let beams = input(d, "rays.bin", 48 * BATCH)?
+    let queries = input(d, "ranges.bin", 24 * RANGES)?
+    let distances = input(d, "distances.bin", 32 * BATCH)?
+    if op == "verify" {
+        negatives(input(d, "negative.bin", 48 * 128)?)
+    }
+    let mut rays: List[math3d.Ray] = list.with_capacity(2 * BATCH)
+    for i in 0u64 .. 2 * BATCH {
+        list.push(mut rays, ray(beams, i * 24))
+    }
+    let mut ranges: List[math3d.Aabb] = list.with_capacity(RANGES)
+    for i in 0u64 .. RANGES {
+        list.push(mut ranges, bounds(queries, i * 24))
+    }
+    let mut ns = 0u64
+    let mut at = 0u64
+    let mut answer: Bytes = []
+    let sizes: List[u64] = [32768u64, 32768, 131072, 131072]
+    for scene in 0u64 .. list.len(sizes) {
+        let mut items: List[math3d.BvhItem] = list.with_capacity(sizes[scene])
+        for i in 0u64 .. sizes[scene] {
+            list.push(mut items, math3d.BvhItem(id: int.narrow(i), bounds: bounds(scenes, at)))
+            at += 24
+        }
+        ns += run_scene(d, clock, fifo, op, items, rays, ranges, distances, scene, mut answer)?
+    }
+    let units = match op {
+        "build" => ITEMS,
+        "coherent" | "incoherent" => BATCH * 4,
+        "all" => BATCH * 8,
+        "range" => RANGES * 4,
+        "verify" => {
+            std.file.write(d, "hirsel.bin", answer) ?=> |_| "cannot write oracle"
+            list.len(answer)
+        },
+        _ => return Error("unknown row"),
+    }
+    let digest = std.sha256.hex(answer)
+    stdout.write(
+        out, "{\"op\":\"\(op)\",\"units\":\(units),\"digest\":\"\(digest)\",\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
