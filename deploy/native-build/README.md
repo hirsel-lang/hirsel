@@ -1,12 +1,14 @@
 # Native build services
 
-Review the hosted Depot Program from the checkout root. Choose a new output
-path for each archive.
+The [native-build App](../../compiler/app.hirsel) uses the Depot Program in
+the [compiler workspace](../../compiler/hirsel.hdata). Run these commands
+from the checkout root and choose a new output path for each archive.
 
 ```sh
-hirsel inspect deploy/native-build/app.hirsel --json
-hirsel deploy deploy/native-build/app.hirsel --plan --offline --json
-hirsel pack deploy/native-build/app.hirsel --offline -o native-build.hpkg
+hirsel check compiler/hirsel-depot-server
+hirsel inspect compiler/app.hirsel --json
+hirsel deploy compiler/app.hirsel --plan --offline --json
+hirsel pack compiler/app.hirsel --offline -o native-build.hpkg
 hirsel inspect native-build.hpkg --json
 ```
 
@@ -14,11 +16,12 @@ hirsel inspect native-build.hpkg --json
 | --- | --- | --- |
 | depot | hirsel-depot-server | 0.0.0.0:17443 |
 
-Check its key under `release.roots`, its `Host` declaration with
-`program: true` in `provenance`, and its `connect.exports` row.
-The deployment manifest requests grants for the kit sources linked under
-`src/`. Pack from the checkout root so those links resolve. For standalone
-package checks, first materialize the workspace with its links dereferenced.
+In the inspection result, check the App key `native-build`, the `depot`
+root under `release.roots`, its `HostedProgram` declaration in `provenance`,
+and the listener under `connect.exports`.
+The [Depot manifest](../../compiler/hirsel-depot-server/hirsel.hdata)
+declares the Program's grants. Run `hirsel check compiler` to check the App
+and all workspace members together.
 Offline planning leaves the recipe binding to the operator. Archive review grants no permission to start a process.
 
 The socket listens on all IPv4 interfaces. The `0.0.0.0/0` listen rule
