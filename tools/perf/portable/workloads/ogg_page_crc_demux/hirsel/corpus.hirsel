@@ -1,0 +1,709 @@
+type PktMeta {
+    stream_idx: u32,
+    flags: u32,
+    granule: u64,
+    offset: u64,
+    length: u64
+}
+
+type PktFile {
+    stream_count: u32,
+    serials: List[u32],
+    pkts: List[PktMeta],
+    payload: Bytes
+}
+
+type ParsedHeader {
+    serial: u32,
+    sequence: u32,
+    granule: u64,
+    flags: u8,
+    payload_len: u32,
+    next_off: u64
+}
+
+type MuxStream {
+    serial: u32,
+    pageno: u32,
+    bos: bool,
+    eos: bool,
+    granulepos: u64,
+    body: Bytes,
+    body_head: u64,
+    laces: List[u16],
+    granules: List[u64],
+    lace_head: u64,
+    hdr_scratch: Bytes,
+    lace_scratch: Bytes
+}
+
+fn read_file(d: Dir, path: String) -> Result[Bytes, String] waits {
+    let mut b: Bytes = list.new()
+    std.file.read_bounded(d, mut b, path, 67108864) ?=> |_| "cannot read \(path)"
+    Ok(take b)
+}
+
+fn load_pkts(d: Dir, path: String) -> Result[PktFile, String] waits {
+    let raw = read_file(d, path)?
+    let total = list.len(raw)
+    if total < 24 || list.word_le(raw, 0) != 0x544b504fu32 {
+        return Error("bad pkts header: \(path)")
+    }
+    let stream_count: u32 = list.word_le(raw, 4)
+    let pkt_count: u64 = list.word_le(raw, 8)
+    let payload_len: u64 = list.word_le(raw, 16)
+    let mut serials: List[u32] = list.with_capacity(int.widen(stream_count))
+    let mut off = 24u64
+    for _ in 0u64 .. int.widen(stream_count) {
+        let s: u32 = list.word_le(raw, off)
+        list.push(mut serials, s)
+        off += 4
+    }
+    let mut pkts: List[PktMeta] = list.with_capacity(pkt_count)
+    let mut pay_off = 0u64
+    for _ in 0u64 .. pkt_count {
+        let sidx: u32 = list.word_le(raw, off)
+        let flags: u32 = list.word_le(raw, off + 4)
+        let granule: u64 = list.word_le(raw, off + 8)
+        let plen: u32 = list.word_le(raw, off + 16)
+        let plen64: u64 = int.widen(plen)
+        list.push(
+            mut pkts,
+            PktMeta(stream_idx: sidx, flags, granule, offset: pay_off, length: plen64),
+        )
+        pay_off += plen64
+        off += 24
+    }
+    if pay_off != payload_len || off + payload_len != total {
+        return Error("pkts length mismatch: \(path)")
+    }
+    let mut payload: Bytes = list.with_capacity(payload_len)
+    list.append(mut payload, list.slice(raw, off, total))
+    Ok(PktFile(stream_count, serials: take serials, pkts: take pkts, payload: take payload))
+}
+
+fn mux_stream_new(serial: u32) -> MuxStream {
+    MuxStream(
+        serial,
+        pageno: 0,
+        bos: false,
+        eos: false,
+        granulepos: 0,
+        body: list.with_capacity(65536),
+        body_head: 0,
+        laces: list.with_capacity(1024),
+        granules: list.with_capacity(1024),
+        lace_head: 0,
+        hdr_scratch: list.with_capacity(282),
+        lace_scratch: list.with_capacity(255),
+    )
+}
+
+fn mux_stream_reset(mut s: MuxStream, serial: u32) {
+    s.serial = serial
+    s.pageno = 0
+    s.bos = false
+    s.eos = false
+    s.granulepos = 0
+    list.clear(mut s.body)
+    s.body_head = 0
+    list.clear(mut s.laces)
+    list.clear(mut s.granules)
+    s.lace_head = 0
+}
+
+fn mux_packetin(mut s: MuxStream, data: Bytes, granule: u64, eos: bool) {
+    let n = list.len(data)
+    let nlaces = n / 255 + 1
+    if s.body_head > 0 {
+        let rem = list.len(s.body) - s.body_head
+        if rem == 0 {
+            list.clear(mut s.body)
+            s.body_head = 0
+        } else if s.body_head >= 65536 {
+            list.copy_within(mut s.body, s.body_head, 0, rem)
+            list.truncate(mut s.body, rem)
+            s.body_head = 0
+        }
+    }
+    if s.lace_head > 0 {
+        let rem = list.len(s.laces) - s.lace_head
+        if rem == 0 {
+            list.clear(mut s.laces)
+            list.clear(mut s.granules)
+            s.lace_head = 0
+        } else if s.lace_head >= 1024 {
+            list.copy_within(mut s.laces, s.lace_head, 0, rem)
+            list.truncate(mut s.laces, rem)
+            list.copy_within(mut s.granules, s.lace_head, 0, rem)
+            list.truncate(mut s.granules, rem)
+            s.lace_head = 0
+        }
+    }
+    list.append(mut s.body, data)
+    let start = list.len(s.laces)
+    let full = nlaces - 1
+    for _ in 0u64 .. full {
+        list.push(mut s.laces, 255u16)
+        list.push(mut s.granules, s.granulepos)
+    }
+    let tail: u16 = int.narrow(n % 255)
+    list.push(mut s.laces, tail)
+    s.granulepos = granule
+    list.push(mut s.granules, granule)
+    s.laces[start] = s.laces[start] | 0x100u16
+    if eos {
+        s.eos = true
+    }
+}
+
+fn mux_flush_one(mut s: MuxStream, mut out: Bytes, force_in: bool) -> Result[bool, String] {
+    let avail = list.len(s.laces) - s.lace_head
+    if avail == 0 {
+        return Ok(false)
+    }
+    let maxvals = if avail > 255 {
+        255u64
+    } else {
+        avail
+    }
+    let mut force = force_in
+    let mut vals = 0u64
+    let mut granule_pos = 0xffffffffffffffffu64
+    if !s.bos {
+        granule_pos = 0
+        while vals < maxvals {
+            let lv = s.laces[s.lace_head + vals] & 0xffu16
+            vals += 1
+            if lv < 255 {
+                break
+            }
+        }
+        force = true
+    } else {
+        let mut packets_done = 0u64
+        let mut packet_just_done = 0u64
+        let mut acc = 0u64
+        while vals < maxvals {
+            if acc > 4096 && packet_just_done >= 4 {
+                force = true
+                break
+            }
+            let lv: u64 = int.widen(s.laces[s.lace_head + vals] & 0xffu16)
+            acc += lv
+            if lv < 255 {
+                granule_pos = s.granules[s.lace_head + vals]
+                packets_done += 1
+                packet_just_done = packets_done
+            } else {
+                packet_just_done = 0
+            }
+            vals += 1
+        }
+        if vals == 255 {
+            force = true
+        }
+    }
+    if !force {
+        return Ok(false)
+    }
+    let continued = (s.laces[s.lace_head] & 0x100u16) == 0
+    let beginning = !s.bos
+    let ending = s.eos && avail == vals
+    s.bos = true
+    let seq = s.pageno
+    s.pageno = int.wrapping_add(s.pageno, 1)
+
+    list.clear(mut s.lace_scratch)
+    let mut body_bytes = 0u64
+    for i in 0u64 .. vals {
+        let lv: u8 = int.narrow(s.laces[s.lace_head + i] & 0xffu16)
+        list.push(mut s.lace_scratch, lv)
+        body_bytes += int.widen(lv)
+    }
+    let body_slice = list.slice(s.body, s.body_head, s.body_head + body_bytes)
+    let hdr = media_container.ogg.Header(
+        flags: media_container.ogg.Flags(continued, beginning, ending),
+        granule: granule_pos,
+        serial: s.serial,
+        sequence: seq,
+    )
+    let _ = media_container.ogg.write_page(mut s.hdr_scratch, hdr, s.lace_scratch, body_slice)
+        ?=> |_| "write_page failed"
+    list.append(mut out, s.hdr_scratch)
+    list.append(mut out, body_slice)
+    s.lace_head += vals
+    s.body_head += body_bytes
+    Ok(true)
+}
+
+fn mux_drain(mut s: MuxStream, mut out: Bytes, flush_now: bool) -> Result[u64, String] {
+    let mut pages = 0u64
+    if flush_now {
+        while mux_flush_one(mut s, mut out, true)? {
+            pages += 1
+        }
+    } else {
+        while true {
+            let rem = list.len(s.laces) - s.lace_head
+            let force = (s.eos && rem > 0) || (rem > 0 && !s.bos)
+            if !mux_flush_one(mut s, mut out, force)? {
+                break
+            }
+            pages += 1
+        }
+    }
+    Ok(pages)
+}
+
+fn mux_single_stream(pf: PktFile, mut s: MuxStream, mut out: Bytes) -> Result[u64, String] {
+    let mut pages = 0u64
+    for pm in pf.pkts {
+        let pkt = list.slice(pf.payload, pm.offset, pm.offset + pm.length)
+        let eos = (pm.flags & 2u32) != 0
+        let flush_now = (pm.flags & 1u32) != 0
+        mux_packetin(mut s, pkt, pm.granule, eos)
+        pages += mux_drain(mut s, mut out, flush_now)?
+    }
+    Ok(pages)
+}
+
+fn mux_four_streams(
+    pf: PktFile,
+    mut s0: MuxStream,
+    mut s1: MuxStream,
+    mut s2: MuxStream,
+    mut s3: MuxStream,
+    mut out: Bytes,
+) -> Result[u64, String] {
+    let mut pages = 0u64
+    for pm in pf.pkts {
+        let pkt = list.slice(pf.payload, pm.offset, pm.offset + pm.length)
+        let eos = (pm.flags & 2u32) != 0
+        let flush_now = (pm.flags & 1u32) != 0
+        match pm.stream_idx {
+            0 => {
+                mux_packetin(mut s0, pkt, pm.granule, eos)
+                pages += mux_drain(mut s0, mut out, flush_now)?
+            }
+            1 => {
+                mux_packetin(mut s1, pkt, pm.granule, eos)
+                pages += mux_drain(mut s1, mut out, flush_now)?
+            }
+            2 => {
+                mux_packetin(mut s2, pkt, pm.granule, eos)
+                pages += mux_drain(mut s2, mut out, flush_now)?
+            }
+            3 => {
+                mux_packetin(mut s3, pkt, pm.granule, eos)
+                pages += mux_drain(mut s3, mut out, flush_now)?
+            }
+            _ => return Error("bad stream index"),
+        }
+    }
+    Ok(pages)
+}
+
+fn scan_stream_into(input: Bytes, mut hdrs: List[ParsedHeader]) -> Result[u64, String] {
+    let n = list.len(input)
+    let mut at = 0u64
+    let mut count = 0u64
+    while at < n {
+        let page = media_container.ogg.read(input, at) ?=> |_| "scan read failed"
+        let h = media_container.ogg.header(page)
+        let next = media_container.ogg.next(page)
+        let nseg: u64 = int.widen(input[at + 26])
+        let payload_len: u32 = int.narrow(next - (at + 27 + nseg))
+        let f_cont: u8 = if h.flags.continued {
+            1
+        } else {
+            0
+        }
+        let f_bos: u8 = if h.flags.beginning {
+            2
+        } else {
+            0
+        }
+        let f_eos: u8 = if h.flags.ending {
+            4
+        } else {
+            0
+        }
+        list.push(
+            mut hdrs,
+            ParsedHeader(
+                serial: h.serial,
+                sequence: h.sequence,
+                granule: h.granule,
+                flags: f_cont | f_bos | f_eos,
+                payload_len,
+                next_off: next,
+            ),
+        )
+        at = next
+        count += 1
+    }
+    Ok(count)
+}
+
+fn hash_headers(hdrs: List[ParsedHeader]) -> String {
+    let mut sha = std.sha256.start()
+    let mut rec: Bytes = list.with_capacity(29)
+    for h in hdrs {
+        list.clear(mut rec)
+        list.put_word_le(mut rec, h.serial)
+        list.put_word_le(mut rec, h.sequence)
+        list.put_word_le(mut rec, h.granule)
+        list.push(mut rec, h.flags)
+        list.put_word_le(mut rec, h.payload_len)
+        list.put_word_le(mut rec, h.next_off)
+        std.sha256.add(mut sha, rec, 0, 29)
+    }
+    std.sha256.hex_of(std.sha256.finish(sha))
+}
+
+fn emit_packet(mut out: Bytes, sidx: u32, pkt: Bytes) {
+    let plen: u32 = int.narrow(list.len(pkt))
+    list.put_word_le(mut out, sidx)
+    list.put_word_le(mut out, plen)
+    list.append(mut out, pkt)
+}
+
+fn demux_single_stream(
+    input: Bytes,
+    serial: u32,
+    mut pending: Bytes,
+    mut out: Bytes,
+) -> Result[u64, String] {
+    let n = list.len(input)
+    let mut at = 0u64
+    let mut pages = 0u64
+    let mut stream = media_container.ogg.open_stream(serial)
+    list.clear(mut pending)
+    while at < n {
+        let page = media_container.ogg.demux(
+            mut stream,
+            input,
+            at,
+            scoped fn(frag: Bytes, starts: bool, ends: bool) {
+                if starts && ends {
+                    emit_packet(mut out, 0u32, frag)
+                } else if starts {
+                    list.clear(mut pending)
+                    list.append(mut pending, frag)
+                } else if ends {
+                    list.append(mut pending, frag)
+                    emit_packet(mut out, 0u32, pending)
+                    list.clear(mut pending)
+                } else {
+                    list.append(mut pending, frag)
+                }
+            },
+        )
+            ?=> |_| "demux failed"
+        at = media_container.ogg.next(page)
+        pages += 1
+    }
+    Ok(pages)
+}
+
+fn demux_four_streams(
+    input: Bytes,
+    serials: List[u32],
+    mut p0: Bytes,
+    mut p1: Bytes,
+    mut p2: Bytes,
+    mut p3: Bytes,
+    mut out: Bytes,
+) -> Result[u64, String] {
+    let n = list.len(input)
+    let mut at = 0u64
+    let mut pages = 0u64
+    let mut s0 = media_container.ogg.open_stream(serials[0])
+    let mut s1 = media_container.ogg.open_stream(serials[1])
+    let mut s2 = media_container.ogg.open_stream(serials[2])
+    let mut s3 = media_container.ogg.open_stream(serials[3])
+    list.clear(mut p0)
+    list.clear(mut p1)
+    list.clear(mut p2)
+    list.clear(mut p3)
+    while at < n {
+        if n - at < 27 {
+            return Error("truncated page in muxed stream")
+        }
+        let ser: u32 = list.word_le(input, at + 14)
+        let next = if ser == serials[0] {
+            let page = media_container.ogg.demux(
+                mut s0,
+                input,
+                at,
+                scoped fn(frag: Bytes, starts: bool, ends: bool) {
+                    if starts && ends {
+                        emit_packet(mut out, 0u32, frag)
+                    } else if starts {
+                        list.clear(mut p0)
+                        list.append(mut p0, frag)
+                    } else if ends {
+                        list.append(mut p0, frag)
+                        emit_packet(mut out, 0u32, p0)
+                        list.clear(mut p0)
+                    } else {
+                        list.append(mut p0, frag)
+                    }
+                },
+            )
+                ?=> |_| "demux stream 0 failed"
+            media_container.ogg.next(page)
+        } else if ser == serials[1] {
+            let page = media_container.ogg.demux(
+                mut s1,
+                input,
+                at,
+                scoped fn(frag: Bytes, starts: bool, ends: bool) {
+                    if starts && ends {
+                        emit_packet(mut out, 1u32, frag)
+                    } else if starts {
+                        list.clear(mut p1)
+                        list.append(mut p1, frag)
+                    } else if ends {
+                        list.append(mut p1, frag)
+                        emit_packet(mut out, 1u32, p1)
+                        list.clear(mut p1)
+                    } else {
+                        list.append(mut p1, frag)
+                    }
+                },
+            )
+                ?=> |_| "demux stream 1 failed"
+            media_container.ogg.next(page)
+        } else if ser == serials[2] {
+            let page = media_container.ogg.demux(
+                mut s2,
+                input,
+                at,
+                scoped fn(frag: Bytes, starts: bool, ends: bool) {
+                    if starts && ends {
+                        emit_packet(mut out, 2u32, frag)
+                    } else if starts {
+                        list.clear(mut p2)
+                        list.append(mut p2, frag)
+                    } else if ends {
+                        list.append(mut p2, frag)
+                        emit_packet(mut out, 2u32, p2)
+                        list.clear(mut p2)
+                    } else {
+                        list.append(mut p2, frag)
+                    }
+                },
+            )
+                ?=> |_| "demux stream 2 failed"
+            media_container.ogg.next(page)
+        } else if ser == serials[3] {
+            let page = media_container.ogg.demux(
+                mut s3,
+                input,
+                at,
+                scoped fn(frag: Bytes, starts: bool, ends: bool) {
+                    if starts && ends {
+                        emit_packet(mut out, 3u32, frag)
+                    } else if starts {
+                        list.clear(mut p3)
+                        list.append(mut p3, frag)
+                    } else if ends {
+                        list.append(mut p3, frag)
+                        emit_packet(mut out, 3u32, p3)
+                        list.clear(mut p3)
+                    } else {
+                        list.append(mut p3, frag)
+                    }
+                },
+            )
+                ?=> |_| "demux stream 3 failed"
+            media_container.ogg.next(page)
+        } else {
+            return Error("unknown serial in muxed stream")
+        }
+        at = next
+        pages += 1
+    }
+    Ok(pages)
+}
+
+fn verify_demux_matches_pkts(label: String, pf: PktFile, out: Bytes) -> Result[(), String] {
+    let mut next_idx: List[u64] = list.with_capacity(int.widen(pf.stream_count))
+    for _ in 0u64 .. int.widen(pf.stream_count) {
+        list.push(mut next_idx, 0u64)
+    }
+    let total = list.len(out)
+    let mut pos = 0u64
+    let mut seen = 0u64
+    let pkt_count = list.len(pf.pkts)
+    while pos < total {
+        let sidx: u32 = list.word_le(out, pos)
+        let plen: u32 = list.word_le(out, pos + 4)
+        let plen64: u64 = int.widen(plen)
+        let pdata = list.slice(out, pos + 8, pos + 8 + plen64)
+        pos += 8 + plen64
+        let si: u64 = int.widen(sidx)
+        let mut k = next_idx[si]
+        while k < pkt_count && pf.pkts[k].stream_idx != sidx {
+            k += 1
+        }
+        if k >= pkt_count {
+            return Error("\(label): extra packet on stream \(sidx)")
+        }
+        let pm = pf.pkts[k]
+        let expected = list.slice(pf.payload, pm.offset, pm.offset + pm.length)
+        if pm.length != plen64 || pdata != expected {
+            return Error("\(label): packet mismatch at \(k)")
+        }
+        next_idx[si] = k + 1
+        seen += 1
+    }
+    if seen != pkt_count {
+        return Error("\(label): packet count mismatch (\(seen) vs \(pkt_count))")
+    }
+    Ok(())
+}
+
+fn refusal_name(e: media_container.ogg.Error) -> String {
+    match e {
+        Truncated => "truncated",
+        InvalidCapture => "capture",
+        UnsupportedVersion => "version",
+        InvalidFlags => "flags",
+        BadChecksum => "checksum",
+        Discontinuity => "discontinuity",
+        InvalidLacing | ShortBuffer => "other",
+    }
+}
+
+fn kind_name(k: u32) -> String {
+    match k {
+        1 => "truncated",
+        2 => "capture",
+        3 => "version",
+        4 => "flags",
+        5 => "checksum",
+        6 => "discontinuity",
+        _ => "other",
+    }
+}
+
+fn classify_stream(input: Bytes, serial: u32) -> String {
+    let n = list.len(input)
+    if n == 0 {
+        return match media_container.ogg.read(input, 0) {
+            Ok(_) => "ok",
+            Error(e) => refusal_name(e),
+        }
+    }
+    let mut stream = media_container.ogg.open_stream(serial)
+    let mut at = 0u64
+    while at < n {
+        match media_container.ogg.demux(
+            mut stream,
+            input,
+            at,
+            scoped fn(_frag: Bytes, _starts: bool, _ends: bool) {},
+        ) {
+            Ok(page) => {
+                at = media_container.ogg.next(page)
+            }
+            Error(e) => return refusal_name(e),
+        }
+    }
+    "ok"
+}
+
+fn verify(d: Dir) -> Result[(), String] waits {
+    let mut report = string.new()
+    for name in ["small", "continued", "muxed"] {
+        let ogg_buf = read_file(d, "\(name).ogg")?
+        let pf = load_pkts(d, "\(name).pkts")?
+
+        let mut hdrs: List[ParsedHeader] = list.with_capacity(16384)
+        let pages = scan_stream_into(ogg_buf, mut hdrs)?
+        let hdr_sha = hash_headers(hdrs)
+
+        let mut dout: Bytes = list.with_capacity(list.len(pf.payload) + list.len(pf.pkts) * 8 + 64)
+        let demux_pages = if pf.stream_count == 1 {
+            let mut pending: Bytes = list.with_capacity(65536)
+            demux_single_stream(ogg_buf, pf.serials[0], mut pending, mut dout)?
+        } else {
+            let mut p0: Bytes = list.with_capacity(4096)
+            let mut p1: Bytes = list.with_capacity(4096)
+            let mut p2: Bytes = list.with_capacity(65536)
+            let mut p3: Bytes = list.with_capacity(65536)
+            demux_four_streams(ogg_buf, pf.serials, mut p0, mut p1, mut p2, mut p3, mut dout)?
+        }
+        if demux_pages != pages {
+            return Error("\(name): demux page count mismatch")
+        }
+        verify_demux_matches_pkts(name, pf, dout)?
+        let demux_sha = std.sha256.hex(dout)
+
+        let mut mout: Bytes = list.with_capacity(list.len(ogg_buf) + 65536)
+        let mux_pages = if pf.stream_count == 1 {
+            let mut ms = mux_stream_new(pf.serials[0])
+            mux_single_stream(pf, mut ms, mut mout)?
+        } else {
+            let mut ms0 = mux_stream_new(pf.serials[0])
+            let mut ms1 = mux_stream_new(pf.serials[1])
+            let mut ms2 = mux_stream_new(pf.serials[2])
+            let mut ms3 = mux_stream_new(pf.serials[3])
+            mux_four_streams(pf, mut ms0, mut ms1, mut ms2, mut ms3, mut mout)?
+        }
+        if mux_pages != pages || mout != ogg_buf {
+            return Error("\(name): muxed output differs from corpus")
+        }
+        let mux_sha = std.sha256.hex(mout)
+        string.push(
+            mut report, "stream \(name) pages=\(pages) bytes=\(list.len(ogg_buf)) pkts=\(list.len(pf.pkts)) hdr=\(hdr_sha) demux=\(demux_sha) mux=\(mux_sha)\n",
+        )
+    }
+
+    let base_buf = read_file(d, "base.bin")?
+    if list.len(base_buf) < 8 || list.word_le(base_buf, 0) != 0x5341424fu32 {
+        return Error("bad base.bin")
+    }
+    let base_count: u32 = list.word_le(base_buf, 4)
+    let mut off = 8u64
+    for i in 0u64 .. int.widen(base_count) {
+        let serial: u32 = list.word_le(base_buf, off)
+        let blen: u32 = list.word_le(base_buf, off + 4)
+        off += 8
+        let blen64: u64 = int.widen(blen)
+        let verdict = classify_stream(list.slice(base_buf, off, off + blen64), serial)
+        if verdict != "ok" {
+            return Error("base \(i) refused as \(verdict)")
+        }
+        string.push(mut report, "base \(i) \(verdict)\n")
+        off += blen64
+    }
+
+    let bad_buf = read_file(d, "bad.bin")?
+    if list.len(bad_buf) < 8 || list.word_le(bad_buf, 0) != 0x4441424fu32 {
+        return Error("bad bad.bin")
+    }
+    let bad_count: u32 = list.word_le(bad_buf, 4)
+    off = 8
+    for _ in 0u64 .. int.widen(bad_count) {
+        let cid: u32 = list.word_le(bad_buf, off)
+        let serial: u32 = list.word_le(bad_buf, off + 4)
+        let expected_kind: u32 = list.word_le(bad_buf, off + 8)
+        let clen: u32 = list.word_le(bad_buf, off + 12)
+        off += 16
+        let clen64: u64 = int.widen(clen)
+        let verdict = classify_stream(list.slice(bad_buf, off, off + clen64), serial)
+        let want = kind_name(expected_kind)
+        if verdict != want {
+            return Error("bad \(cid): expected \(want) got \(verdict)")
+        }
+        string.push(mut report, "bad \(cid) \(verdict)\n")
+        off += clen64
+    }
+
+    std.file.write(d, "hirsel.verdicts", string.as_bytes(report)) ?=> |_| "cannot write verdicts"
+    Ok(())
+}
