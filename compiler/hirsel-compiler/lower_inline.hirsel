@@ -2199,6 +2199,88 @@ fn callback_word(c: check.Checked, t: u32) -> bool {
     types.scoped_callable(c.tys, t) && !types.callable_waits(c.tys, t)
 }
 
+fn list_predicate(m: source.syntax.Module, c: check.Checked, sig: check.Signature) -> bool {
+    if sig.result != types.UNIT
+        || list.len(sig.params) != 2
+        || sig.modes[0] != source.syntax.MUT
+        || sig.modes[1] != source.syntax.PLAIN
+        || !callback_word(c, sig.params[1]) {
+        return false
+    }
+    let Some(t) = types.element(c.tys, sig.params[0]) else {
+        return false
+    }
+    let Some((args, result)) = types.callable_parts(c.tys, sig.params[1]) else {
+        return false
+    }
+    result == types.BOOL
+        && args == [t]
+        && types.callable_modes(c.tys, sig.params[1]) == [source.syntax.PLAIN]
+        && types.plain(m, c.tys, c.field_ty, t)
+}
+
+// A preselected variant normally bypasses the inliner. Let a small receiver with a literal
+// predicate reach the same callback facts and growth accounting as an embedded record.
+fn lower_predicate_calls(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    index: u64,
+) -> Result[(), String] {
+    if !l.embed
+        || l.program.tasks
+        || c.observe_laws
+        || map.is_empty(l.program.callbacks)
+        || index >= list.len(m.functions)
+        || inline_pass_disabled(l.program)
+        || !list.is_empty(l.callback_args)
+        || l.program.bodies == Planned {
+        return typed_function(m, c, mut l, index)
+    }
+    if index < list.len(c.body_nodes) {
+        if let Some(nodes) = view c.body_nodes[index] {
+            return predicate_body(m, c, mut l, index, nodes.exprs)
+        }
+    }
+    let ids = check.body_expressions(m, m.functions[index].body)
+    predicate_body(m, c, mut l, index, ids)
+}
+
+fn predicate_body(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    index: u64,
+    ids: List[u32],
+) -> Result[(), String] {
+    let mut held: List[(u32, List[check.CallbackVariant])] = []
+    for id in ids {
+        let k: u64 = int.widen(id)
+        if c.kind[k] != check.FUNCTION || !map.contains(l.program.callbacks, c.target[k]) {
+            continue
+        }
+        let f: u64 = int.widen(c.target[k])
+        let Call(args: args, ..) = source.syntax.expr(m, source.syntax.ExprId(index: id)) else {
+            continue
+        }
+        if args.len != 2
+            || !list_predicate(m, c, signature_of(c, mut l.program, f))
+            || c.kind[int.widen(check.arg(m, args, 1).value.index)] != check.CLOSURE
+            || callback_slot(m, c, mut l, c.target[k], args) == None
+            || callback_helper(m, c, mut l, f) == None {
+            continue
+        }
+        if let Some(take rows) = ir.map_remove(mut l.program.callbacks, c.target[k]) {
+            ir.push(mut held, (c.target[k], take rows))
+        }
+    }
+    let result = typed_function(m, c, mut l, index)
+    while let Some((id, take rows)) = ir.pop(mut held) {
+        ir.map_insert(mut l.program.callbacks, id, take rows)
+    }
+    take result
+}
+
 // The price of a helper that is handed a record of callbacks, or of a scoped literal reached
 // from one, or that builds such a record. A price covers the written body alone, so nested helpers share one budget.
 fn callback_helper(m: source.syntax.Module, c: check.Checked, mut l: Lower, f: u64) -> Option[u64] {
@@ -2222,7 +2304,8 @@ fn callback_helper(m: source.syntax.Module, c: check.Checked, mut l: Lower, f: u
             && (!types.plain(m, c.tys, c.field_ty, sig.result) || words(m, c, sig.result) > 16) {
         return None
     }
-    let mut carries = false
+    let predicate = !lifted && !l.program.tasks && list_predicate(m, c, sig)
+    let mut carries = predicate
     let mut first = 0u64
     let owner = if lifted {
         if list.is_empty(l.exits) {
@@ -2271,7 +2354,10 @@ fn callback_helper(m: source.syntax.Module, c: check.Checked, mut l: Lower, f: u
         || !numbered(m, c, mut l, f) {
         return None
     }
-    let (cost, _) = callback_body_cost(m, c, embedded_body_of(m, c, mut l.program, f), None)?
+    let (cost, invoked) = callback_body_cost(m, c, embedded_body_of(m, c, mut l.program, f), None)?
+    if predicate && !invoked {
+        return None
+    }
     Some(cost)
 }
 
@@ -2319,6 +2405,11 @@ fn callbacks_known(
         return true
     }
     let sig = signature_of(c, mut l.program, f)
+    if list_predicate(m, c, sig) {
+        return !indirect[1]
+            && list.len(values[1]) == 2
+            && known_callee_literal(c, mut l, values[1][0]) != None
+    }
     for i in 0u64 .. list.len(values) {
         if !callback_record(m, c, sig.params[i]) {
             continue
@@ -2631,6 +2722,8 @@ fn callback_body_cost(
                             )
                     )
                     && op != check.LIST_PUSH
+                    && op != check.LIST_SWAP
+                    && op != check.LIST_TRUNCATE
                     && op != check.LIST_CAPACITY
                     && op != check.PUT_WORD_LE
                     && op != check.CODE_CALLABLE

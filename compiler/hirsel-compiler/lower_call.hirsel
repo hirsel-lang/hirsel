@@ -1674,14 +1674,21 @@ fn apply_value(
     } else {
         known_callee_literal(c, mut l, callee[0])
     }
-    if known_exact == None && bound == None {
+    let mut choices: List[u64] = []
+    if known_exact == None
+        && bound == None
+        && !c.observe_laws
+        && l.program.addressing != NamedRoom {
+        choices = known_callee_targets(m, c, l, f)
+    }
+    if known_exact == None && bound == None && list.is_empty(choices) {
         let saved_dispatches = l.dispatches
         if let Some(word) = dispatch_word(m, c, mut l, ty, ft, callee, values) {
             return single_result(word)
         }
         l.dispatches = saved_dispatches
     }
-    let out = dispatch_to(m, c, mut l, ty, ft, callee, values, homes, indirect, bound)?
+    let out = dispatch_to(m, c, mut l, ty, ft, callee, values, homes, indirect, bound, choices)?
     if l.cur == None {
         return Ok(None)
     }
@@ -1771,6 +1778,161 @@ fn known_callee_literal(c: check.Checked, mut l: Lower, v: ir.ValueId) -> Option
         }
     }
     None
+}
+
+// The drafts can still be missing loop edges and stores. Follow the checked producers of a
+// join instead. An immutable binding has exactly one initializer, even when stored by address.
+fn known_callee_targets(
+    m: source.syntax.Module,
+    c: check.Checked,
+    l: Lower,
+    f: source.syntax.ExprId,
+) -> List[u64] {
+    let owner = if list.is_empty(l.exits) {
+        l.law_caller
+    } else {
+        l.exits[list.len(l.exits) - 1].target
+    }
+    let mut choices: List[u64] = []
+    let mut left = CALLBACK_SCAN
+    if !callback_choices(m, c, owner, f, None, 16, mut left, mut choices) {
+        return []
+    }
+    take choices
+}
+
+fn callback_initializer(
+    m: source.syntax.Module,
+    c: check.Checked,
+    owner: u64,
+    local: u32,
+    mut left: u64,
+) -> Option[source.syntax.ExprId] {
+    let k: u64 = int.widen(local)
+    if c.local_binding[k] != check.Immutable
+        || c.local_view[k]
+        || owner >= list.len(m.functions)
+        || local < c.local_base[owner] + m.functions[owner].params.len {
+        return None
+    }
+    if owner < list.len(c.body_nodes) {
+        if let Some(nodes) = view c.body_nodes[owner] {
+            return callback_binding(m, c, nodes.stmts, local, mut left)
+        }
+    }
+    callback_binding(m, c, check.written_nodes(m, m.functions[owner].body).stmts, local, mut left)
+}
+
+fn callback_binding(
+    m: source.syntax.Module,
+    c: check.Checked,
+    stmts: List[u32],
+    local: u32,
+    mut left: u64,
+) -> Option[source.syntax.ExprId] {
+    for s in stmts {
+        if left == 0 {
+            break
+        }
+        left -= 1
+        let i: u64 = int.widen(s)
+        if c.binds[i] == local {
+            if let Let(mutable: false, value: v, ..) = m.stmts[i] {
+                return Some(v)
+            }
+        }
+    }
+    None
+}
+
+fn callback_choices(
+    m: source.syntax.Module,
+    c: check.Checked,
+    owner: u64,
+    e: source.syntax.ExprId,
+    field: Option[u32],
+    depth: u64,
+    mut left: u64,
+    mut choices: List[u64],
+) -> bool {
+    if depth == 0 || left == 0 {
+        return false
+    }
+    left -= 1
+    let k: u64 = int.widen(e.index)
+    let kind = c.kind[k]
+    if field == None
+        && (kind == check.FUNCTION_VALUE || kind == check.CLOSURE && callback_word(c, c.types[k])) {
+        let id = int.widen::[u32, u64](c.target[k])
+            + if kind == check.CLOSURE {
+                list.len(m.functions)
+            } else {
+                0u64
+            }
+        if !list.contains(choices, id) {
+            if list.len(choices) == INLINE_TARGETS {
+                return false
+            }
+            ir.push(mut choices, id)
+        }
+        return true
+    }
+    let x = source.syntax.expr(m, e)
+    if let Name(..) = x && kind == check.LOCAL {
+        let Some(v) = callback_initializer(m, c, owner, c.target[k], mut left) else {
+            return false
+        }
+        return callback_choices(m, c, owner, v, field, depth - 1, mut left, mut choices)
+    }
+    if let Field(base: b, ..) = x && kind == check.FIELD && field == None {
+        return callback_choices(m, c, owner, b, Some(c.target[k]), depth - 1, mut left, mut choices)
+    }
+    if let Call(args: args, ..) = x && kind == check.RECORD && field != None {
+        for i in check.low(args) .. check.high(args) {
+            if left == 0 {
+                return false
+            }
+            left -= 1
+            if Some(c.arg_field[i]) == field {
+                return callback_choices(
+                    m,
+                    c,
+                    owner,
+                    m.args[i].value,
+                    None,
+                    depth - 1,
+                    mut left,
+                    mut choices,
+                )
+            }
+        }
+        return false
+    }
+    if let Block(tail: Some(t), label: label, ..) = x && label == source.syntax.NO_TOKEN {
+        return callback_choices(m, c, owner, t, field, depth - 1, mut left, mut choices)
+    }
+    if let If(yes: a, no: Some(b), ..) = x {
+        return callback_choices(m, c, owner, a, field, depth - 1, mut left, mut choices)
+            && callback_choices(m, c, owner, b, field, depth - 1, mut left, mut choices)
+    }
+    if let Match(arms: arms, ..) = x {
+        for i in check.low(arms) .. check.high(arms) {
+            if !callback_choices(
+                m,
+                c,
+                owner,
+                m.arms[i].body,
+                field,
+                depth - 1,
+                mut left,
+                mut choices,
+            ) {
+                return false
+            }
+        }
+        return arms.len > 0
+    }
+    false
 }
 
 // Recover a known target id in `NamedRoom` addressing where function words are ranked constants.
@@ -1869,7 +2031,7 @@ fn dispatch_value(
     homes: List[Place],
     indirect: List[bool],
 ) -> Result[List[ir.ValueId], String] {
-    dispatch_to(m, c, mut l, ty, ft, callee, values, homes, indirect, None)
+    dispatch_to(m, c, mut l, ty, ft, callee, values, homes, indirect, None, [])
 }
 
 fn dispatch_to(
@@ -1883,6 +2045,7 @@ fn dispatch_to(
     homes: List[Place],
     indirect: List[bool],
     known: Option[u32],
+    choices: List[u64],
 ) -> Result[List[ir.ValueId], String] {
     let n = if ty == types.NEVER {
         0u64
@@ -1901,6 +2064,17 @@ fn dispatch_to(
     if exact == None {
         targets = callable_targets(m, c, mut l, ft, list.len(callee) == 2)
         if !c.observe_laws {
+            if !list.is_empty(choices) && list.len(choices) < list.len(targets) {
+                let mut selected: List[u64] = []
+                for id in targets {
+                    if list.contains(choices, id) {
+                        ir.push(mut selected, id)
+                    }
+                }
+                if list.len(selected) == list.len(choices) {
+                    targets = take selected
+                }
+            }
             exact = match known_callee_target(l, callee[0], targets) {
                 Some(tid) => Some(tid),
                 None => if list.len(targets) == 1 {

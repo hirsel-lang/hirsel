@@ -983,7 +983,7 @@ fn checked_body(
     if check.runs_check(c, index) {
         run_store_check(c, mut l, index)?
     }
-    typed_function(m, c, mut l, index)?
+    lower_predicate_calls(m, c, mut l, index)?
     let checked = !whole && function_is_checked(mut l, index)
     let cleanup = refusal_cleanup(c, mut l, mark, checked)
     close_to(m, c, mut l, 0)
@@ -2116,6 +2116,117 @@ pub fn plan_bodies(
     plan_results(m, c, take start, previous, mut current, true)
 }
 
+// Keep handles, borrowed results and opaque evidence out of the register convention.
+fn register_result(m: source.syntax.Module, c: check.Checked, t: u32) -> bool {
+    if int.widen(t) < types.FIRST_COMPOSITE {
+        return types.is_integer(t)
+            || types.is_float(t)
+            || t == types.BOOL
+            || t == types.CHAR
+            || t == types.UNIT
+    }
+    let row = c.tys[int.widen(t)]
+    if let types.RecordOf(r) = row {
+        let def = view m.records[int.widen(r)]
+        if def.sealed || def.is_scoped || def.is_resource || def.finalizer != None {
+            return false
+        }
+        for i in check.low(def.fields) .. check.high(def.fields) {
+            if !register_result(m, c, c.field_ty[i]) {
+                return false
+            }
+        }
+        return true
+    }
+    if let types.TupleOf(head: x, rest: y) | types.ResultOf(ok: x, err: y) = row {
+        return register_result(m, c, x) && (y == types.NO_TYPE || register_result(m, c, y))
+    }
+    if let types.OptionOf(x) = row {
+        return register_result(m, c, x)
+    }
+    if let types.CallableOf(scope: s, ..) = row {
+        return s == source.syntax.PLAIN
+    }
+    if let types.StaticFnOf(_) = row {
+        return true
+    }
+    false
+}
+
+fn register_width(m: source.syntax.Module, c: check.Checked, mut p: Program, i: u64) -> u64 {
+    let f = view m.functions[i]
+    if c.entry == Some(ir.narrow(i))
+        || f.visibility == source.syntax.PUBLIC
+        || f.generics.len != 0
+        || f.test
+        || f.codec_value
+        || f.waits
+        || check.signature_only(f)
+        || f.secret_fn
+        || check.bound_bodies(m, int.widen(f.unit))
+        || check.foreign_unit(m, f.unit)
+        || p.header_counts[i] != 0
+        || p.addressing == NamedRoom
+        || c.observe_laws
+        || check.runs_check(c, i)
+        || check.left_unread(m, c, i)
+        || c.signatures[i].result == types.NEVER {
+        return 0
+    }
+    let t = c.signatures[i].result
+    let n = words(m, c, t)
+    if n == 0 || n > 2 || !register_result(m, c, t) {
+        return 0
+    }
+    if view_result(m, c, i, mut p) {
+        return 0
+    }
+    // A computed scalar or a changing local at the fallthrough exit is a poor probe:
+    // agreement cannot recover anything from an arithmetic instruction or a varying read.
+    if n == 1 {
+        if let Block(stmts: stmts, tail: tail, ..) = source.syntax.expr(m, f.body) {
+            let last = if let Some(x) = tail {
+                x
+            } else if stmts.len > 0 {
+                let Eval(x) = m.stmts[check.high(stmts) - 1] else {
+                    return 0
+                }
+                x
+            } else {
+                return 0
+            }
+            let value = if let Return(value: Some(x), ..) = source.syntax.expr(m, last) {
+                x
+            } else {
+                last
+            }
+            let at: u64 = int.widen(value.index)
+            if !c.constant[at] {
+                if let Binary(..) | Unary(..) | Index(..) = source.syntax.expr(m, value) {
+                    return 0
+                }
+                if c.kind[at] == check.LOCAL
+                    && c.local_binding[int.widen(c.target[at])] != check.Immutable {
+                    return 0
+                }
+            } else if f.params.len == 0
+                && p.single[i]
+                && (stmts.len == 0 || stmts.len == 1 && tail == None) {
+                // A zero-argument literal with one user is cheaper to inline. Giving the
+                // literal its own convention would invalidate that user on every edit.
+                return 0
+            }
+        }
+    }
+    n
+}
+
+fn result_probe_scope(base: Inline[u32, 8]) -> Inline[u32, 8] {
+    let mut buf: Bytes = [2]
+    lf_put_digest(mut buf, base)
+    check.digest_bytes(buf)
+}
+
 fn plan_results(
     m: source.syntax.Module,
     c: check.Checked,
@@ -2182,13 +2293,32 @@ fn plan_results(
     current.reads = body_reads(m, c, lidx, current.bodies, previous.reads, mut p.needed_bodies)
     p.read = demanded(m, c, p, width, current.reads)
     let mut open: List[bool] = ir.empty_list()
+    p.single = check.single_users(lidx)
+    let mut protected = check.secret_reach(m, c)
+    // An indirect caller uses the signature's complete result convention.
+    for (id, _) in c.called {
+        if int.widen(id) < list.len(protected) {
+            protected[int.widen(id)] = true
+        }
+    }
     for i in 0u64 .. n {
-        ir.push(
-            mut open,
-            width[i] > 2
-                && (width[i] < LARGE_ARGUMENT || few_read(p.read[i], width[i]))
-                && !(i < list.len(m.functions) && m.functions[i].secret_fn),
-        )
+        if i >= list.len(m.functions)
+            || protected[i]
+            || m.functions[i].private_kernel
+            || pinned(m, p, i)
+            || p.view_ptrs[i] {
+            ir.push(mut open, false)
+            continue
+        }
+        if width[i] == 0 {
+            // Narrow probes may only remove universal constants, even on replay or unseen calls.
+            width[i] = register_width(m, c, mut p, i)
+            p.read[i] = EVERY
+        }
+        let eligible = width[i] > 0
+            && (width[i] < LARGE_ARGUMENT || few_read(p.read[i], width[i]))
+            && !type_holds_secret(m, c, mut p, c.signatures[i].result)
+        ir.push(mut open, eligible)
     }
     for i in 0u64 .. n {
         ir.push(mut p.known, ir.empty_list())
@@ -2203,7 +2333,6 @@ fn plan_results(
         queue = reached_only(check.tests_reach(c, current.bodies), queue, mut open, mut queued)
     }
     plan_recursion(c, current.bodies, previous.bodies, previous.recursive, mut p)
-    p.single = check.single_users(lidx)
     ir.clear(mut p.leaves)
     current.recursive = if !p.check_all {
         ir.dup(p.recursive)
@@ -2224,8 +2353,8 @@ fn plan_results(
         0u64
     }
     let scope = match base {
-        Some(b) if testing => Some(b.shared),
-        Some(b) => Some(b.image),
+        Some(b) if testing => Some(result_probe_scope(b.shared)),
+        Some(b) => Some(result_probe_scope(b.image)),
         None => None,
     }
     if limit > 0 {
