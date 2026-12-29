@@ -21,7 +21,7 @@ is pinned separately in the lock files.
 | http_wire | [http_wire](https://github.com/hirsel-lang/http_wire/tree/295639a805a58e9aa93c3388214c38c1db159fca) |
 | multipath, path_keys | [iroh](https://github.com/hirsel-lang/iroh/tree/f949e5ce0adc7c741f22c00da2774a6e86eb9666) |
 | mime | [mime](https://github.com/hirsel-lang/mime/tree/275ca476b547d4a657f09f3e46d0e15fdf40dbd0) |
-| parquet | [parquet](https://github.com/hirsel-lang/parquet/tree/71ea2ff0265343feeb082c98fd4a319d38a96486) |
+| parquet | [parquet](https://github.com/hirsel-lang/parquet/tree/4fbe224b1bdb8ec1ccf9903c60c0c439ef8eddd0) |
 | quic | [quic](https://github.com/hirsel-lang/quic/tree/e6d37e8668e9e0b5617c3eb643ddbfdb1c4499b2) |
 | dtls, media_bits, media_container, media_record, moq, rtp, rtp_jitter, sframe, srtp, stun_ice, turn, webrtc_sfu, webtransport | [realtime](https://github.com/hirsel-lang/realtime/tree/109e10bc2ebffb2ee64c053da3d03d84266d6298) |
 | s3 | [s3](https://github.com/hirsel-lang/s3/tree/aa41ddf956f60272d00f19791487b61024389c98) |
