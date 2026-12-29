@@ -436,11 +436,17 @@ fn note_read(
     }
     let end = w.base + w.size
     if at.part == 0 && e.part == 0 {
-        let lo = int.wrapping_add(at.at, e.lo)
+        if at.at > OPEN_END - e.lo || e.hi != OPEN_END && at.at > OPEN_END - e.hi {
+            if any_live(st) {
+                open_fate(mut w, "wrapped_offset")
+            }
+            return
+        }
+        let lo = at.at + e.lo
         let hi = if e.hi == OPEN_END {
             OPEN_END
         } else {
-            int.wrapping_add(at.at, e.hi)
+            at.at + e.hi
         }
         let mut from = if lo > w.base {
             lo
@@ -493,8 +499,10 @@ fn note_read(
         note_looped(mut w)
         return
     }
-    let moved = shifted(mut a, at, e)
-    add_extent(mut w.fate.needs, moved)
+    match shifted(mut a, at, e) {
+        Some(moved) => add_extent(mut w.fate.needs, moved),
+        None => open_fate(mut w, "wrapped_offset"),
+    }
 }
 
 fn reader_definition(s: native.Session, target: u32) -> u32 {
@@ -548,6 +556,10 @@ fn overwrite(mut w: CopyWalk, mut st: CopyState, at: Spot, size: u64) {
         if at.hi > w.base && at.lo < end {
             mark_written(w, mut st)
         }
+        return
+    }
+    if at.at > OPEN_END - size {
+        mark_written(w, mut st)
         return
     }
     let hi = at.at + size
@@ -829,10 +841,21 @@ fn copy_step(
             continue
         }
         for e in u.writes {
-            let lo = int.wrapping_add(at.at, e.lo)
-            let hi = int.wrapping_add(at.at, e.hi)
-            if at.part != 0 || e.part != 0 || lo < w.base + w.size && hi > w.base {
+            if at.part != 0
+                || e.part != 0
+                || at.at > OPEN_END - e.lo
+                || e.hi != OPEN_END && at.at > OPEN_END - e.hi {
                 mark_written(w, mut st)
+            } else {
+                let lo = at.at + e.lo
+                let hi = if e.hi == OPEN_END {
+                    OPEN_END
+                } else {
+                    at.at + e.hi
+                }
+                if lo < w.base + w.size && hi > w.base {
+                    mark_written(w, mut st)
+                }
             }
         }
     }
@@ -1377,7 +1400,9 @@ fn handle_step(
         ir.Read(result: r, address: x) => {
             let at = spot_of(f, x)
             if at.root == FRAME {
-                let second = access_width(f.b, x, r) == 16 && list.contains(st.words, at.at + 8)
+                let second = access_width(f.b, x, r) == 16
+                    && at.at <= OPEN_END - 8
+                    && list.contains(st.words, at.at + 8)
                 if at.part == 0 && (second || list.contains(st.words, at.at)) {
                     let _ = hold(f, mut w, ir.value_name(r))
                 }
@@ -1390,13 +1415,16 @@ fn handle_step(
             let at = spot_of(f, x)
             let own = w.held[ir.value_name(v)]
             if at.root == FRAME && at.part == 0 {
-                let hi = at.at + access_width(f.b, x, v)
-                remove_words(mut st, at.at, hi)
-                if own {
-                    // Which word of a vector is the handle is not kept, so either may be.
-                    ir.push(mut st.words, at.at)
-                    if hi - at.at == 16 {
-                        ir.push(mut st.words, at.at + 8)
+                let width = access_width(f.b, x, v)
+                if at.at <= OPEN_END - width {
+                    let hi = at.at + width
+                    remove_words(mut st, at.at, hi)
+                    if own {
+                        // Which word of a vector is the handle is not kept, so either may be.
+                        ir.push(mut st.words, at.at)
+                        if width == 16 {
+                            ir.push(mut st.words, at.at + 8)
+                        }
                     }
                 }
             } else {
@@ -1470,7 +1498,9 @@ fn handle_step(
         if !own && at.root == FRAME && at.part == 0 {
             for x in st.words {
                 for e in u.reads {
-                    if at.at + e.lo <= x && (e.hi == OPEN_END || x < at.at + e.hi) {
+                    if at.at <= OPEN_END - e.lo
+                        && at.at + e.lo <= x
+                        && (e.hi == OPEN_END || at.at <= OPEN_END - e.hi && x < at.at + e.hi) {
                         inside = true
                     }
                 }
@@ -1553,7 +1583,11 @@ fn moved_handle(f: Facts, mut w: HandleWalk, mut st: HandleState, row: ir.CallRo
         for x in st.words {
             let n = option.unwrap_or(size, OPEN_END - src.at)
             if src.part != 0 || x >= src.at && x - src.at < n {
-                if dst.root == FRAME && dst.part == 0 && src.part == 0 && size != None {
+                if dst.root == FRAME
+                    && dst.part == 0
+                    && src.part == 0
+                    && size != None
+                    && dst.at <= OPEN_END - (x - src.at) {
                     ir.push(mut added, dst.at + (x - src.at))
                 } else {
                     w.fate.stored = true
@@ -1563,7 +1597,12 @@ fn moved_handle(f: Facts, mut w: HandleWalk, mut st: HandleState, row: ir.CallRo
     }
     if dst.root == FRAME && dst.part == 0 {
         if let Some(n) = size {
-            remove_words(mut st, dst.at, dst.at + n)
+            let hi = if dst.at > OPEN_END - n {
+                OPEN_END
+            } else {
+                dst.at + n
+            }
+            remove_words(mut st, dst.at, hi)
         }
     }
     for x in added {
@@ -2171,12 +2210,20 @@ fn copied_by_helper(
         let u = callee_use(mut a, s, row, target, 0)
         let mut words: List[u64] = ir.empty_list()
         if to.part == 0 && !u.wild {
+            let mut ok = true
             for e in u.writes {
                 if e.part == 0 {
+                    if e.hi == OPEN_END || to.at > OPEN_END - e.hi {
+                        ok = false
+                        break
+                    }
                     for q in e.lo / 8 .. e.hi / 8 {
                         ir.push(mut words, to.at + q * 8)
                     }
                 }
+            }
+            if !ok {
+                ir.clear(mut words)
             }
         }
         if !list.is_empty(words) {

@@ -1089,10 +1089,10 @@ fn held_pointer(f: Facts, whose: Map[u64, u64], root: u64) -> Option[(u64, Path)
 
 // The pointer at `path` of what `at` points to, where `at` was itself reached by `from`.
 fn path_under(from: Option[Path], at: Spot, path: Path) -> Path {
-    let first = if at.part != 0 || path.at == OPEN_END {
+    let first = if at.part != 0 || path.at == OPEN_END || at.at > OPEN_END - path.at {
         OPEN_END
     } else {
-        int.wrapping_add(at.at, path.at)
+        at.at + path.at
     }
     match from {
         None => Path(depth: path.depth, at: first, then: path.then),
@@ -1141,7 +1141,11 @@ fn set_open(mut u: ParamUse, reason: String) {
 }
 
 // Reading `e` of an object already displaced by `s` within a parameter.
-fn shifted(mut a: Analysis, s: Spot, e: Extent) -> Extent {
+// None when adding the offset would wrap past the address space.
+fn shifted(mut a: Analysis, s: Spot, e: Extent) -> Option[Extent] {
+    if e.lo > OPEN_END - s.at || e.hi != OPEN_END && e.hi > OPEN_END - s.at {
+        return None
+    }
     let part = if s.part == 0 {
         e.part
     } else if e.part == 0 {
@@ -1152,9 +1156,9 @@ fn shifted(mut a: Analysis, s: Spot, e: Extent) -> Extent {
     let hi = if e.hi == OPEN_END {
         OPEN_END
     } else {
-        int.wrapping_add(e.hi, s.at)
+        e.hi + s.at
     }
-    Extent(part: part, lo: int.wrapping_add(e.lo, s.at), hi: hi)
+    Some(Extent(part: part, lo: e.lo + s.at, hi: hi))
 }
 
 // The parameter an argument is read as, when the call passes one for one.
@@ -1210,17 +1214,22 @@ fn summarize(mut a: Analysis, s: native.Session, mut f: Facts) -> BodyUse {
         match f.b.insts[k] {
             ir.Read(result: v, address: x) => {
                 let at = spot_of(f, x)
+                let width = access_width(f.b, x, v)
                 if let Some(p) = ir.map_get(whose, at.root) {
-                    if element_repeats(mut f, at.part, NO_DEF) {
-                        set_open(mut out.params[p], LOOPED)
+                    if at.at > OPEN_END - width {
+                        set_open(mut out.params[p], "wrapped_offset")
+                    } else {
+                        if element_repeats(mut f, at.part, NO_DEF) {
+                            set_open(mut out.params[p], LOOPED)
+                        }
+                        let e = Extent(part: at.part, lo: at.at, hi: at.at + width)
+                        add_extent(mut out.params[p].reads, e)
                     }
-                    let e = Extent(part: at.part, lo: at.at, hi: at.at + access_width(f.b, x, v))
-                    add_extent(mut out.params[p].reads, e)
                 } else if let Some((p, held)) = held_pointer(f, whose, at.root) {
-                    let e = Extent(part: at.part, lo: at.at, hi: at.at + access_width(f.b, x, v))
-                    if element_repeats(mut f, at.part, NO_DEF) {
+                    if at.at > OPEN_END - width || element_repeats(mut f, at.part, NO_DEF) {
                         lose(mut out.params[p], held)
                     } else {
+                        let e = Extent(part: at.part, lo: at.at, hi: at.at + width)
                         read_beyond(mut out.params[p], held, e)
                     }
                 }
@@ -1228,8 +1237,13 @@ fn summarize(mut a: Analysis, s: native.Session, mut f: Facts) -> BodyUse {
             ir.Store(address: x, value: v) => {
                 let at = spot_of(f, x)
                 if let Some(p) = ir.map_get(whose, at.root) {
-                    let e = Extent(part: at.part, lo: at.at, hi: at.at + access_width(f.b, x, v))
-                    add_extent(mut out.params[p].writes, e)
+                    let width = access_width(f.b, x, v)
+                    if at.at > OPEN_END - width {
+                        out.params[p].wild = true
+                    } else {
+                        let e = Extent(part: at.part, lo: at.at, hi: at.at + width)
+                        add_extent(mut out.params[p].writes, e)
+                    }
                 } else if let Some(p) = ir.map_get(whose, outermost(f, at.root)) {
                     out.params[p].deep = true
                 }
@@ -1321,8 +1335,10 @@ fn call_use(
                     lose(mut out.params[q], held)
                 } else {
                     for e in u.reads {
-                        let moved = shifted(mut a, at, e)
-                        read_beyond(mut out.params[q], held, moved)
+                        match shifted(mut a, at, e) {
+                            Some(moved) => read_beyond(mut out.params[q], held, moved),
+                            None => lose(mut out.params[q], held),
+                        }
                     }
                 }
                 pass_pointers(mut out.params[q], Some(held), at, u, word != None)
@@ -1339,13 +1355,19 @@ fn call_use(
             set_open(mut out.params[p], LOOPED)
         }
         for e in u.reads {
-            let moved = shifted(mut a, at, e)
-            add_extent(mut out.params[p].reads, moved)
+            match shifted(mut a, at, e) {
+                Some(moved) => add_extent(mut out.params[p].reads, moved),
+                None => set_open(mut out.params[p], "wrapped_offset"),
+            }
         }
         pass_pointers(mut out.params[p], None, at, u, word != None)
         for e in u.writes {
-            let moved = shifted(mut a, at, e)
-            add_extent(mut out.params[p].writes, moved)
+            match shifted(mut a, at, e) {
+                Some(moved) => add_extent(mut out.params[p].writes, moved),
+                None => {
+                    out.params[p].wild = true
+                }
+            }
         }
         if !string.is_empty(u.open) {
             set_open(mut out.params[p], u.open)
@@ -1458,8 +1480,8 @@ fn write_change(f: Facts, at: Spot, width: u64, src: Spot, n: u64) -> u8 {
     }
     if at.root == src.root {
         if at.part != 0 && at.part == src.part {
-            let clear = at.at >= int.wrapping_add(src.at, n)
-                || src.at >= int.wrapping_add(at.at, width)
+            let clear = src.at <= OPEN_END - n && at.at >= src.at + n
+                || at.at <= OPEN_END - width && src.at >= at.at + width
             return if clear {
                 NO_REASON
             } else {
@@ -1592,11 +1614,11 @@ fn argument_change(f: Facts, at: Spot, u: ParamUse, src: Spot, n: u64) -> u8 {
             return worst
         }
         for e in u.writes {
-            let mut to = at
-            to.at = int.wrapping_add(at.at, e.lo)
-            let found = if e.part != 0 {
+            let found = if e.part != 0 || at.at > OPEN_END - e.lo {
                 POSSIBLE_ALIAS
             } else {
+                let mut to = at
+                to.at = at.at + e.lo
                 write_change(f, to, e.hi - e.lo, src, n)
             }
             if found > worst {
