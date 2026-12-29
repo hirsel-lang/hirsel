@@ -90,6 +90,23 @@ retry. Another lost reply keeps the same stream, position and argument.
 It refuses an in-flight intent with `NotRetained` and an absent ID with
 `UnknownIntent`.
 
+### Live images and progress
+
+Read a generated Live query's `*_confirmed(live, handle, queue)` to get its
+subscription state and `std.progress.Evidence` at the same pull. `*_evidence`
+reads just the proof and due flag. Read `pending` and
+`pending_arguments_authorized` separately. Generated images contain only
+published rows and values. A successful answer can precede a replacement
+image. Its delivery version gives no queue coverage.
+
+Use `kernel.evidence(state, handle, pending_item.queue)` with the SDK kernel.
+The queue token comes from the pending intent, independently of the current
+wire handle. A proof through a position covers that position even if the
+reply is still outstanding. An image marked due holds its proof until
+Complete. A restored image has no proof. Session-memory Live uses ordinary
+stream and local calls, so it reports due images but no queue attestation.
+See [CLIENT-SPEC §2](CLIENT-SPEC.md#2-ordered-publication).
+
 ## Rust remote
 
 Run `hirsel sdk rust-remote <program> --output remote_place` with a native Place or its
