@@ -1,0 +1,309 @@
+fn perf_ctl(d: Dir, dir: Option[String], command: String) -> Result[(), String] waits {
+    let Some(at) = dir else {
+        return Ok(())
+    }
+    let mut ctl = std.file.open(d, "\(at)/perf.ctl", Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    let mut ack = std.file.open(d, "\(at)/perf.ack", Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+fn counted(d: Dir, argv: Args, at: u64) -> Option[String] waits {
+    let Some(dir) = args.get(argv, at) else {
+        return None
+    }
+    if result.is_ok(std.dir.stat(d, "\(dir)/perf.ctl")) {
+        Some(clone(dir))
+    } else {
+        None
+    }
+}
+
+fn word_at(argv: Args, at: u64) -> String {
+    match args.get(argv, at) {
+        Some(text) => clone(text),
+        None => "",
+    }
+}
+
+type Route {
+    key: ip.prefix.Prefix,
+    id: u32,
+}
+
+fn address(raw: Bytes, at: u64, v4: bool) -> ip.addr.IpAddr {
+    if v4 {
+        ip.addr.v4(list.word_le(raw, at))
+    } else {
+        ip.addr.v6(list.word_le(raw, at + 8), list.word_le(raw, at))
+    }
+}
+
+fn read(d: Dir, file: String) -> Result[Bytes, String] waits {
+    let mut raw: Bytes = list.new()
+    std.file.read(d, mut raw, file) ?=> |_| "cannot read \(file)"
+    Ok(take raw)
+}
+
+fn queries(d: Dir, family: String, kind: String) -> Result[List[ip.addr.IpAddr], String] waits {
+    let raw = read(d, "\(family)-\(kind).bin")?
+    let mut q: List[ip.addr.IpAddr] = list.with_capacity(list.len(raw) / 16)
+    for i in 0u64 .. list.len(raw) / 16 {
+        list.push(mut q, address(raw, i * 16, family == "v4"))
+    }
+    Ok(take q)
+}
+
+fn build(rows: List[Route]) -> ip.trie.PrefixTrie[u32] {
+    let mut table: ip.trie.PrefixTrie[u32] = ip.trie.new()
+    for row in rows {
+        let _ = ip.trie.insert(mut table, row.key, row.id)
+    }
+    take table
+}
+
+fn lpm(t: ip.trie.PrefixTrie[u32], a: ip.addr.IpAddr) -> u32 {
+    match ip.trie.longest_prefix_match(t, a) {
+        Some(id) => id,
+        None => 0,
+    }
+}
+
+fn from4(a: ip.addr.Ipv4) -> ip.addr.IpAddr {
+    V4(a)
+}
+
+fn from6(a: ip.addr.Ipv6) -> ip.addr.IpAddr {
+    V6(a)
+}
+
+fn lookup[T](
+    t: ip.trie.PrefixTrie[u32],
+    q: List[T],
+    ip_of: scoped fn(T) -> ip.addr.IpAddr,
+    chain: bool,
+    mut ids: List[u32],
+) {
+    if chain {
+        let mut last = 0u32
+        let mask = list.len(q) - 1
+        for i in 0u64 .. list.len(q) {
+            last = lpm(t, ip_of(q[(i ^ int.widen(last)) & mask]))
+            list.push(mut ids, last)
+        }
+    } else {
+        for a in q {
+            list.push(mut ids, lpm(t, ip_of(a)))
+        }
+    }
+}
+
+fn routes(
+    d: Dir,
+    clock: Clock,
+    dir: Option[String],
+    family: String,
+    action: String,
+    count: u64,
+    mut log: Bytes,
+) -> Result[(u64, u64), String] waits {
+    let kind = match action {
+        "sorted" | "small" => clone(action),
+        _ => "shuffled",
+    }
+    let raw = read(d, "\(family)-\(kind).bin")?
+    let n = list.len(raw) / 21
+    let mut rows: List[Route] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        let at = i * 21
+        let a = address(raw, at, family == "v4")
+        let key = result.unwrap(ip.prefix.new(a, int.widen(raw[at + 16])))
+        list.push(mut rows, Route(key: take key, id: list.word_le(raw, at + 17)))
+    }
+    if action == "sorted" || action == "small" || action == "shuffled" {
+        let mut maps: List[ip.trie.PrefixTrie[u32]] = list.with_capacity(count)
+        perf_ctl(d, dir, "enable\n")?
+        let start = host.mono_ns(clock)
+        for _ in 0u64 .. count {
+            list.push(mut maps, build(rows))
+        }
+        let ns = host.mono_ns(clock) - start
+        perf_ctl(d, dir, "disable\n")?
+        for t in maps {
+            assert(ip.trie.len(t) == n)
+            for row in rows {
+                let id: u32 = option.unwrap(ip.trie.exact_match(t, row.key))
+                list.put_word_le(mut log, id)
+            }
+        }
+        return Ok((count * n, ns))
+    }
+    let mut t = build(rows)
+    if action == "remove" {
+        assert(count == 1)
+        let mut old: List[u32] = list.with_capacity(10000)
+        perf_ctl(d, dir, "enable\n")?
+        let start = host.mono_ns(clock)
+        for i in 0u64 .. 10000 {
+            list.push(mut old, option.unwrap(ip.trie.remove(mut t, rows[i].key)))
+        }
+        let ns = host.mono_ns(clock) - start
+        perf_ctl(d, dir, "disable\n")?
+        assert(ip.trie.len(t) == n - 10000)
+        for id in old {
+            list.put_word_le(mut log, id)
+        }
+        for kind in ["uniform", "zipf"] {
+            let q = queries(d, family, kind)?
+            for a in q {
+                list.put_word_le(mut log, lpm(t, a))
+            }
+        }
+        return Ok((10000, ns))
+    }
+    let stream = if string.starts_with(action, "zipf") {
+        "zipf"
+    } else {
+        "uniform"
+    }
+    let q = queries(d, family, stream)?
+    if stream == "zipf" {
+        let key = result.unwrap(ip.prefix.new(q[0], 0))
+        let _ = ip.trie.insert(mut t, key, 0xffffffffu32)
+    }
+    let chain = string.ends_with(action, "-chain")
+    let ops = count * list.len(q)
+    let mut v4: List[ip.addr.Ipv4] = list.new()
+    let mut v6: List[ip.addr.Ipv6] = list.new()
+    for a in q {
+        match a {
+            V4(x) => list.push(mut v4, clone(x)),
+            V6(x) => list.push(mut v6, clone(x)),
+        }
+    }
+    let mut ids: List[u32] = list.with_capacity(ops)
+    perf_ctl(d, dir, "enable\n")?
+    let start = host.mono_ns(clock)
+    for _ in 0u64 .. count {
+        if list.len(v4) != 0 {
+            lookup(t, v4, from4, chain, mut ids)
+        } else {
+            lookup(t, v6, from6, chain, mut ids)
+        }
+    }
+    let ns = host.mono_ns(clock) - start
+    perf_ctl(d, dir, "disable\n")?
+    for id in ids {
+        list.put_word_le(mut log, id)
+    }
+    Ok((ops, ns))
+}
+
+fn record(mut log: Bytes, value: Result[ip.addr.IpAddr, ip.addr.Error]) {
+    match value {
+        Ok(V4(a)) => {
+            list.push(mut log, 4)
+            list.put_word_be(mut log, a.bits)
+        },
+        Ok(V6(a)) => {
+            list.push(mut log, 6)
+            list.put_word_be(mut log, a.hi)
+            list.put_word_be(mut log, a.lo)
+        },
+        Error(_) => list.push(mut log, 0),
+    }
+}
+
+fn text(
+    d: Dir,
+    clock: Clock,
+    dir: Option[String],
+    family: String,
+    action: String,
+    count: u64,
+    mut log: Bytes,
+) -> Result[(u64, u64), String] waits {
+    let kind = if action == "invalid" {
+        "invalid"
+    } else {
+        "valid"
+    }
+    let mut raw = ""
+    std.file.read_string(d, mut raw, "\(family)-\(kind).txt") ?=> |_| "cannot read literals"
+    let parts = string.split(option.unwrap(string.strip_suffix(raw, "\n")), "\n")
+    let mut lines: List[String] = list.new()
+    for i in 0u64 .. string.piece_count(parts) {
+        list.push(mut lines, string.from(option.unwrap(string.piece(parts, i))))
+    }
+    let ops = count * list.len(lines)
+    if action == "format" {
+        let mut values: List[ip.addr.IpAddr] = list.with_capacity(list.len(lines))
+        for s in lines {
+            list.push(mut values, result.unwrap(ip.addr.parse(s)))
+        }
+        let mut results: List[String] = list.with_capacity(ops)
+        perf_ctl(d, dir, "enable\n")?
+        let start = host.mono_ns(clock)
+        for _ in 0u64 .. count {
+            for a in values {
+                list.push(mut results, ip.addr.format(a))
+            }
+        }
+        let ns = host.mono_ns(clock) - start
+        perf_ctl(d, dir, "disable\n")?
+        for s in results {
+            list.append(mut log, string.as_bytes(s))
+            list.push(mut log, 10)
+        }
+        return Ok((ops, ns))
+    }
+    let mut results: List[Result[ip.addr.IpAddr, ip.addr.Error]] = list.with_capacity(ops)
+    perf_ctl(d, dir, "enable\n")?
+    let start = host.mono_ns(clock)
+    for _ in 0u64 .. count {
+        for s in lines {
+            list.push(mut results, ip.addr.parse(s))
+        }
+    }
+    let ns = host.mono_ns(clock) - start
+    perf_ctl(d, dir, "disable\n")?
+    for value in results {
+        record(mut log, value)
+    }
+    Ok((ops, ns))
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let mode = word_at(argv, 0)
+    let (family, action) = option.unwrap(string.split_once(word_at(argv, 1), "-"))
+    let count = int.parse_uint(word_at(argv, 2), 10) ?=> |_| "expected passes"
+    let dir = counted(d, argv, 3)
+    let mut log: Bytes = list.new()
+    let (ops, ns) = match action {
+        "valid" | "invalid" | "format" => text(d, clock, dir, family, action, count, mut log)?,
+        _ => routes(d, clock, dir, family, action, count, mut log)?,
+    }
+    if mode == "log" {
+        stdout.write_bytes(out, log) ?=> |_| "stdout"
+    } else {
+        let mut sum = 0u64
+        for b in log {
+            sum = int.wrapping_add(int.wrapping_mul(sum, 31), int.widen(b))
+        }
+        stdout.write(out, "{\"ops\":\(ops),\"kernel_ns\":\(ns),\"digest\":\"\(sum:016x)\"}\n")
+            ?=> |_| "stdout"
+    }
+    Ok(())
+}

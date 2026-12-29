@@ -174,6 +174,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | [`std-argon2id-kdf`](workloads/std-argon2id-kdf/README.md) | Argon2id v19 derivation at 19 and 64 MiB with one or four lanes against phc-winner-argon2, with raw tag, PHC and verification checks |
 | [`std-base64`](workloads/std-base64/README.md) | RFC 4648 standard padded and URL-safe unpadded Base64 encode and strict decode with `std.base64` on 1 KiB, 64 KiB and 16 MiB payloads against `simdutf 7.3.0` (`haswell` / `x86-64-v3`) |
 | [`intx-u256-arith`](workloads/intx-u256-arith/README.md) | Fixed-width 128-bit and 256-bit multiplication, division, rounded products and decimal conversion against chfast/intx 0.16.1 |
+| [`ip-cidr-lpm-trie`](workloads/ip-cidr-lpm-trie/README.md) | Build, remove and query IPv4 and IPv6 routes against Rust `prefix-trie` 0.10.2, and parse and format literals against `std::net` |
 | [`wide-arith`](workloads/wide-arith/README.md) | Saturating `u64` arithmetic and wide multiply with constant `1e9`/`1e18` divisors, against C |
 | [`length-prefixed-scan`](workloads/length-prefixed-scan/README.md) | Compact length-prefixed byte-buffer scanning over valid 16B/64B and truncated 16B inputs, against C |
 | [`spatial-rtree`](workloads/spatial-rtree/README.md) | Nearest-point and radius searches of `hirsel.ai/spatial_rtree` in two and three dimensions, against nanoflann |
