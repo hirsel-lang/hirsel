@@ -252,6 +252,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | [`hsort-keyed-batches`](workloads/hsort-keyed-batches/README.md) | Sub-128-row field-2 keyed TSV batch sorting (`hirsel.ai/sort.sorted`, 4,096 batches × 8/32/96/127 rows, ascending and reverse) against Rust `slice::sort_unstable_by` (`x86-64-v3`) |
 | [`bdd-robdd-ite-solver`](workloads/bdd-robdd-ite-solver/README.md) | Compiler ROBDD construction, symbolic arithmetic proofs and satisfying assignments against OxiDD 0.13.0 |
 | [`bvh-sah-ray-traverse`](workloads/bvh-sah-ray-traverse/README.md) | Static SAH construction, closest and all-hit rays and AABB overlap in math3d against svenstaro/bvh 0.13.0 |
+| [`gif_lzw_frame_decode`](workloads/gif_lzw_frame_decode/README.md) | High-entropy, interlaced and animated GIFs to composited RGBA8 with `hirsel.ai/image_core` against image-gif 0.14.2, with 64 rejected streams |
 | [`encodings-streaming-text-decode`](workloads/encodings-streaming-text-decode/README.md) | One-shot and streaming UTF-8, UTF-16LE/BE and Windows-1252 decoding against encoding_rs 0.8.44, with additional UTF-32 and Latin-1 checks |
 | [`csv-streaming`](workloads/csv-streaming/README.md) | RFC 4180 reading into flat columns and quoted writing with `hirsel.ai/csv` across four 4 MiB profiles, one of them fed 4096 bytes at a time, against csv-core |
 | [`xml-pull-dom`](workloads/xml-pull-dom/README.md) | XML 1.0 trees and serialization with `hirsel.ai/xml` across S3 listings, SVG and Atom/RSS feeds against pugixml, and the pull reader on the same documents |
