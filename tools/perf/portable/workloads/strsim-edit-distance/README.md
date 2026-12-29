@@ -8,7 +8,7 @@ similarity functions. Suggestions exercise the same data in the untimed oracle.
 
 The [Hirsel driver](hirsel/main.hirsel) builds the unmodified `strsim.hirsel`,
 `suggest.hirsel` and `fuzzy.hirsel` from
-[hirsel-lang/strsim at ceb49953](https://github.com/hirsel-lang/strsim/tree/ceb499531c644fc831f0628a5d9cf43e088c9914)
+[hirsel-lang/strsim at a07909fa](https://github.com/hirsel-lang/strsim/tree/a07909fa378e02a1736c633f7c613b9e3075fcdf)
 as one module. The fuzzy matcher file supplies the shared ASCII check.
 See [LICENSE](LICENSE) and [NOTICES.md](NOTICES.md).
 
@@ -55,6 +55,36 @@ keeps distances at most three and orders distinct results by distance then
 Unicode scalar order. Ties cross the eighth place. All 64 ranked results
 matched byte for byte and `best_match` agreed with the first result for all
 eight queries.
+
+## Jaro queues and the Damerau band at `a07909fa`
+
+Jaro keeps a queue of unused positions for each scalar. The window only
+moves forward, so each column takes the first position still inside it
+without testing every candidate row. All-ASCII input indexes the queues
+by byte. Longer Unicode input looks up each scalar once in a table that
+packs its code and ID into one word.
+
+Unrestricted Damerau now starts equal-length pairs in the same diagonal
+band as the other two distances and keeps any score below 62. The band
+stores one 64-row mask per scalar. In this corpus, those pairs accounted
+for 60% of the word steps in the full matrix.
+
+Times are median milliseconds over the listed passes. Ratios are median
+within-pair changes from `ceb49953`. One warmup and seven interleaved
+rounds each ran both Hirsel builds and RapidFuzz on one Core i9-13900
+P-core. Its sibling thread was idle, while builds ran on other cores.
+
+| Kernel | Passes | `ceb49953` | `a07909fa` | RapidFuzz | Time | Instructions | Cycles |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Jaro–Winkler | 8 | 114.692 | 82.409 | 95.058 | 0.7190× | 0.7606× | 0.7178× |
+| Damerau | 2 | 61.173 | 33.632 | 36.856 | 0.5483× | 0.4839× | 0.5478× |
+| Levenshtein | 8 | 84.883 | 85.048 | 110.554 | 1.0023× | 1.0000× | 1.0024× |
+| OSA | 8 | 92.487 | 91.864 | 124.794 | 0.9948× | 1.0000× | 0.9945× |
+
+Hirsel used `243a7f4e4a1d` and x86-64-v3 release builds with ASLR disabled.
+All 96 invocations reported 100% P-core coverage and `cpu_atom` as
+`<not counted>`. The integer distances matched RapidFuzz exactly. The
+Jaro–Winkler results are bit-identical to `ceb49953`.
 
 ## Diagonal band and streaming OSA at `ceb49953`
 
