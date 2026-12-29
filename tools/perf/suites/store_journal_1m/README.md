@@ -6,7 +6,7 @@ It measures the journal alone: no transaction, encoding or publication runs. A r
 
 ## Build
 
-The entry is not part of the shipped package. In a scratch copy of `core/programs/store`, `core/programs/claim_rule` and `core/vendor`, add `("journal_bench.hirsel", "journal_bench")` to the store's `sources` and write a workspace with `members: ["claim_rule", "store"]`. Then:
+Copy `store`, `claim_rule` and `store-history` from `core/programs` into a scratch directory alongside a copy of `core/vendor` named `vendor`. Add `("journal_bench.hirsel", "journal_bench")` to the scratch Store package's `sources` and write a workspace with `members: ["claim_rule", "store", "store-history"]`. Run these commands from that directory.
 
 ```sh
 hirsel lock . --offline --package-store vendor

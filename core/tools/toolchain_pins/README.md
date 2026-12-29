@@ -10,7 +10,8 @@ toolchain_pins --add PACKAGE SOURCE...
 ```
 
 Run it from the repository root. It launches only `hirsel`, under an Exec policy that pins the
-image and names two directories: `repo`, the checkout, and `package`, the work copy `--add` edits.
+image and names two directories. `repo` is the checkout. `package` holds a workspace for
+`--add` with the selected member and the packages its source and test dependencies reach.
 Work files go under `target/toolchain-pins`.
 
 ```bash
