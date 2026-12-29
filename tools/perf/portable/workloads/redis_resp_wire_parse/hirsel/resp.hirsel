@@ -1,0 +1,624 @@
+/// Offsets of one argument in the command's source bytes.
+pub type Arg: plain {
+    lo: u64,
+    hi: u64,
+}
+
+pub type ProtocolError: key =
+    BigInline
+    | BigMultibulkCount
+    | BadMultibulkCount
+    | BigBulkCount
+    | ExpectedDollar(u8)
+    | BadBulkLength
+    | UnbalancedQuotes
+    | EmbeddedNul
+    | BadCrlf
+
+/// `Command` has its arguments in `args` and its bytes end at the offset. `Skip` has nothing to
+/// run up to the offset. `More` waits for input.
+pub type Parsed: key = Command(u64) | Skip(u64) | More | Refused(ProtocolError)
+
+/// Where the parser stopped inside one command, so more input never re-reads the start.
+/// Offsets count from the command's first byte.
+///
+/// Commands may be read ahead of being run: their arguments stay in `args` until `forget`, and
+/// those of the latest command start at `first`.
+pub type Parser {
+    args: List[Arg],
+    first: u64,
+    unescaped: Bytes,
+    inline: bool,
+    left: u64,
+    at: u64,
+    bulk: Option[u64],
+}
+
+const LINE_MAX: u64 = 65536
+
+// The first four and five bytes of a word.
+const LOW4: u64 = 0xffffffff
+
+const LOW5: u64 = 0xffffffffff
+
+const BULK_MAX: i64 = 536870912
+
+pub fn parser() -> Parser {
+    Parser(
+        args: list.with_capacity(16),
+        first: 0,
+        unescaped: list.new(),
+        inline: false,
+        left: 0,
+        at: 0,
+        bulk: None,
+    )
+}
+
+fn reset(mut p: Parser) noalloc {
+    p.left = 0
+    p.at = 0
+    p.bulk = None
+}
+
+/// Moves on to the next command, keeping the arguments read so far.
+pub fn next(mut p: Parser) noalloc {
+    p.first = list.len(p.args)
+}
+
+/// Drops the arguments of every command before the latest one.
+pub fn forget(mut p: Parser) noalloc {
+    let left = list.len(p.args) - p.first
+    list.copy_within(mut p.args, p.first, 0, left)
+    list.truncate(mut p.args, left)
+    list.truncate(mut p.unescaped, 0)
+    p.first = 0
+}
+
+/// Drops every command, the half-read one too, for the caller to give their bytes again.
+pub fn restart(mut p: Parser) noalloc {
+    list.truncate(mut p.args, 0)
+    p.first = 0
+    reset(mut p)
+}
+
+/// How many bytes past `at` the command certainly still needs.
+pub fn wanted(p: Parser) -> u64 noalloc {
+    match p.bulk {
+        Some(n) => p.at + n + 2,
+        None => 0,
+    }
+}
+
+// A count line held whole in one word, `lead` in the lowest byte: its value and length. The
+// length is 0 when the line is not short and plain, which `count_line` then reads.
+fn short_line(word: u64, lead: u64) -> (u64, u64) noalloc {
+    let text = word >> 8
+    let digits = text ^ 0x3030303030303030
+    let other = (int.wrapping_add(digits, 0x7676767676767676) | digits) & 0x8080808080808080
+    let bits: u64 = int.widen(int.trailing_zeros(other) & 56)
+    if word & 255 != lead || bits == 0 || text >> bits & 65535 != 2573 {
+        return (0, 0)
+    }
+    if digits & 255 == 0 && bits != 8 {
+        return (0, 0)
+    }
+    let ones = digits << 64 - bits
+    let twos = int.wrapping_mul(ones, 2561) >> 8 & 0x00ff00ff00ff00ff
+    let fours = int.wrapping_mul(twos, 6553601) >> 16 & 0x0000ffff0000ffff
+    (int.wrapping_mul(fours, 42949672960001) >> 32, (bits >> 3) + 3)
+}
+
+// `short_line` for the size of a bulk string, which mostly has one digit or two.
+fn size_line(word: u64) -> (u64, u64) noalloc {
+    let one = word & LOW4 ^ 0x0a0d3024
+    if one < 2560 && one & 255 == 0 {
+        return (one >> 8, 4)
+    }
+    let two = word & LOW5 ^ 0x0a0d303024
+    let tens = two >> 8 & 255
+    let ones = two >> 16
+    if ones < 10 && int.wrapping_sub(tens, 1) < 9 && two & 255 == 0 {
+        return (tens * 10 + ones, 5)
+    }
+    short_line(word, 36)
+}
+
+type Line: key = Whole(i64, u64) | Partial | Wrong(ProtocolError)
+
+// A count line such as "*3\r\n" at `at`. `lead` is checked only once the line is whole.
+cold fn count_line(
+    input: Bytes,
+    at: u64,
+    lead: u8,
+    big: ProtocolError,
+    bad: ProtocolError,
+) -> Line noalloc {
+    let end = list.len(input)
+    let Some(cr) = list.find_byte(input, at, end, 13) else {
+        return if end - at > LINE_MAX {
+            Wrong(big)
+        } else {
+            Partial
+        }
+    }
+    if cr + 1 >= end {
+        return Partial
+    }
+    if input[at] != lead {
+        return Wrong(ExpectedDollar(input[at]))
+    }
+    if input[cr + 1] != 10 {
+        return Wrong(BadCrlf)
+    }
+    match number.parse_i64(list.slice(input, at + 1, cr)) {
+        Some(n) => Whole(n, cr + 2),
+        None => Wrong(bad),
+    }
+}
+
+/// Reads one command from `input`, which starts at the command's first byte.
+pub fn parse(mut p: Parser, input: Bytes) -> Parsed {
+    let end = list.len(input)
+    if p.left == 0 {
+        if end == 0 {
+            return More
+        }
+        list.truncate(mut p.args, p.first)
+        if input[0] != 42 {
+            return parse_inline(mut p, input)
+        }
+        p.inline = false
+        let mut start: u32 = 0
+        if end >= 4 {
+            start = list.word_le(input, 0)
+        }
+        let one = int.wrapping_sub(start, 0x0a0d302a)
+        if one & 0xffff00ff == 0 && int.wrapping_sub(one >> 8, 1) < 9 {
+            p.left = int.widen(one >> 8)
+            p.at = 4
+        } else {
+            match count_line(input, 0, 42, BigMultibulkCount, BadMultibulkCount) {
+                Whole(n, next) => {
+                    if n > 2147483647 {
+                        return Refused(BadMultibulkCount)
+                    }
+                    if n <= 0 {
+                        return Skip(next)
+                    }
+                    p.left = int.narrow(n)
+                    p.at = next
+                },
+                Partial => return More,
+                Wrong(e) => return Refused(e),
+            }
+        }
+    }
+    let mut left = p.left
+    let mut at = p.at
+    let mut bulk = p.bulk
+    while left != 0 {
+        let mut size = 0u64
+        let mut known = false
+        if let Some(n) = bulk {
+            size = n
+            known = true
+        } else if at + 8 <= end {
+            let (n, width) = size_line(list.word_le(input, at))
+            if width != 0 {
+                size = n
+                at += width
+                known = true
+            }
+        }
+        if !known {
+            match count_line(input, at, 36, BigBulkCount, BadBulkLength) {
+                Whole(n, next) => {
+                    if n < 0 || n > BULK_MAX {
+                        return Refused(BadBulkLength)
+                    }
+                    at = next
+                    size = int.narrow(n)
+                },
+                Partial => {
+                    p.left = left
+                    p.at = at
+                    p.bulk = None
+                    return More
+                },
+                Wrong(e) => return Refused(e),
+            }
+        }
+        let stop = at + size
+        if stop + 2 > end {
+            p.left = left
+            p.at = at
+            p.bulk = Some(size)
+            return More
+        }
+        let crlf: u16 = list.word_le(input, stop)
+        if crlf != 2573 {
+            return Refused(BadCrlf)
+        }
+        list.push(mut p.args, Arg(lo: at, hi: stop))
+        at = stop + 2
+        bulk = None
+        left -= 1
+    }
+    reset(mut p)
+    Command(at)
+}
+
+fn is_space(b: u8) -> bool noalloc {
+    b == 32 || int.wrapping_sub(b, 9) < 5
+}
+
+fn hex(line: Bytes, at: u64) -> Option[u8] noalloc {
+    if at < list.len(line) {
+        int.ascii_digit(line[at], 16)
+    } else {
+        None
+    }
+}
+
+cold fn parse_inline(mut p: Parser, input: Bytes) -> Parsed {
+    let end = list.len(input)
+    let Some(newline) = list.find_byte(input, 0, end, 10) else {
+        return if end > LINE_MAX {
+            Refused(BigInline)
+        } else {
+            More
+        }
+    }
+    let stop = if newline != 0 && input[newline - 1] == 13 {
+        newline - 1
+    } else {
+        newline
+    }
+    if option.is_some(list.find_byte(input, 0, stop, 0)) {
+        return Refused(EmbeddedNul)
+    }
+    p.inline = true
+    if !split(mut p, list.slice(input, 0, stop)) {
+        return Refused(UnbalancedQuotes)
+    }
+    if list.len(p.args) == p.first {
+        Skip(newline + 1)
+    } else {
+        Command(newline + 1)
+    }
+}
+
+/// The words of a line, quoted as inline commands are.
+pub fn words(line: Bytes) -> Option[List[Bytes]] {
+    let mut p = parser()
+    if !split(mut p, line) {
+        return None
+    }
+    let mut out: List[Bytes] = list.new()
+    for a in p.args {
+        list.push(mut out, clone(list.slice(p.unescaped, a.lo, a.hi)))
+    }
+    Some(take out)
+}
+
+// Double quotes take \xHH, \n, \r, \t, \b, \a and a literal for any other escaped byte.
+// Single quotes take \' only. A quoted part joins the text beside it.
+fn split(mut p: Parser, line: Bytes) -> bool {
+    let n = list.len(line)
+    let mut at = 0u64
+    loop {
+        while at < n && is_space(line[at]) {
+            at += 1
+        }
+        if at == n {
+            return true
+        }
+        let lo = list.len(p.unescaped)
+        let mut quote: u8 = 0
+        loop {
+            if at == n {
+                if quote != 0 {
+                    return false
+                }
+                break
+            }
+            let b = line[at]
+            at += 1
+            if quote == 0 {
+                if b == 34 || b == 39 {
+                    quote = b
+                } else if b == 32 || b == 9 || b == 13 {
+                    break
+                } else {
+                    list.push(mut p.unescaped, b)
+                }
+            } else if b == quote {
+                quote = 0
+            } else if b != 92 || at == n {
+                list.push(mut p.unescaped, b)
+            } else if quote == 39 {
+                if line[at] == 39 {
+                    list.push(mut p.unescaped, 39)
+                    at += 1
+                } else {
+                    list.push(mut p.unescaped, b)
+                }
+            } else {
+                let escaped = line[at]
+                if escaped == 120 {
+                    if let Some(high) = hex(line, at + 1) {
+                        if let Some(low) = hex(line, at + 2) {
+                            list.push(mut p.unescaped, high * 16 + low)
+                            at += 3
+                            continue
+                        }
+                    }
+                }
+                at += 1
+                list.push(
+                    mut p.unescaped,
+                    match escaped {
+                        110 => 10,
+                        114 => 13,
+                        116 => 9,
+                        98 => 8,
+                        97 => 7,
+                        other => other,
+                    },
+                )
+            }
+        }
+        list.push(mut p.args, Arg(lo, hi: list.len(p.unescaped)))
+    }
+}
+
+pub cold fn append_protocol_error(mut out: Bytes, e: ProtocolError) {
+    list.append(mut out, b"-ERR Protocol error: ")
+    match e {
+        BigInline => list.append(mut out, b"too big inline request"),
+        BigMultibulkCount => list.append(mut out, b"too big mbulk count string"),
+        BadMultibulkCount => list.append(mut out, b"invalid multibulk length"),
+        BigBulkCount => list.append(mut out, b"too big bulk count string"),
+        ExpectedDollar(got) => {
+            list.append(mut out, b"expected '$', got '")
+            // The peer formats through a C string and maps line ends to spaces.
+            if got != 0 {
+                list.push(
+                    mut out,
+                    if got == 13 || got == 10 {
+                        32
+                    } else {
+                        got
+                    },
+                )
+                list.push(mut out, 39)
+            }
+        },
+        BadBulkLength => list.append(mut out, b"invalid bulk length"),
+        UnbalancedQuotes => list.append(mut out, b"unbalanced quotes in request"),
+        EmbeddedNul => list.append(mut out, b"embedded NUL byte in inline request"),
+        BadCrlf => list.append(mut out, b"invalid CRLF in request"),
+    }
+    list.append(mut out, b"\r\n")
+}
+
+pub type Version: key = Resp2 | Resp3
+
+pub fn crlf(mut out: Bytes) {
+    let end: u16 = 2573
+    list.put_word_le(mut out, end)
+}
+
+pub fn integer(mut out: Bytes, v: i64) {
+    if v >= 0 {
+        head(mut out, 58, int.narrow(v))
+        return
+    }
+    list.push(mut out, 58)
+    number.append_i64(mut out, v)
+    crlf(mut out)
+}
+
+pub fn count(mut out: Bytes, v: u64) {
+    head(mut out, 58, v)
+}
+
+/// One or zero.
+pub fn flag(mut out: Bytes, yes: bool) {
+    list.append(
+        mut out,
+        if yes {
+            b":1\r\n"
+        } else {
+            b":0\r\n"
+        },
+    )
+}
+
+/// A line of `kind`, a number below 100000 and CRLF, first byte lowest, and its length.
+pub fn short_head(kind: u8, n: u64) -> (u64, u64) noalloc {
+    let (text, width) = number.short(n)
+    let lead: u64 = int.widen(kind)
+    (lead | text << 8 | 2573 << width * 8 + 8, width + 3)
+}
+
+pub fn head(mut out: Bytes, kind: u8, n: u64) {
+    if n < 100000 {
+        let (line, width) = short_head(kind, n)
+        let end = list.len(out) + width
+        list.put_word_le(mut out, line)
+        list.truncate(mut out, end)
+    } else {
+        list.push(mut out, kind)
+        number.append_u64(mut out, n)
+        crlf(mut out)
+    }
+}
+
+pub fn array(mut out: Bytes, n: u64) {
+    head(mut out, 42, n)
+}
+
+pub fn map(mut out: Bytes, v: Version, pairs: u64) {
+    match v {
+        Resp2 => head(mut out, 42, pairs * 2),
+        Resp3 => head(mut out, 37, pairs),
+    }
+}
+
+pub fn set(mut out: Bytes, v: Version, n: u64) {
+    match v {
+        Resp2 => head(mut out, 42, n),
+        Resp3 => head(mut out, 126, n),
+    }
+}
+
+pub fn bulk(mut out: Bytes, data: Bytes) {
+    head(mut out, 36, list.len(data))
+    list.append(mut out, data)
+    crlf(mut out)
+}
+
+/// `bulk` of the `n` bytes from `at` on. A short run is copied at once.
+pub fn bulk_at(mut out: Bytes, data: Bytes, at: u64, n: u64) {
+    if n >= SHORT || at + 32 > list.len(data) {
+        bulk(mut out, list.slice(data, at, at + n))
+    } else {
+        bulk_short(mut out, data, at, n)
+    }
+}
+
+/// `bulk` of the `n` bytes from `at` on and then of the `m` bytes after them.
+pub fn bulk_pair(mut out: Bytes, data: Bytes, at: u64, n: u64, m: u64) {
+    let next = at + n
+    if n >= SHORT || next + 32 > list.len(data) {
+        bulk(mut out, list.slice(data, at, next))
+        bulk(mut out, list.slice(data, next, next + m))
+        return
+    }
+    bulk_short(mut out, data, at, n)
+    if m < SHORT {
+        bulk_short(mut out, data, next, m)
+    } else {
+        bulk(mut out, list.slice(data, next, next + m))
+    }
+}
+
+// The strings whose text and CRLF fit two vectors of 16 bytes.
+const SHORT: u64 = 31
+
+const SIZES: Inline[u64, 100] = sizes()
+
+fn sizes() -> Inline[u64, 100] noalloc {
+    let mut lines: Inline[u64, 100] = [0; 100]
+    for n in 0u64 .. 100 {
+        let (line, _) = short_head(36, n)
+        lines[n] = line
+    }
+    lines
+}
+
+/// The size line of a string of fewer than 100 bytes, first byte lowest, and its length.
+pub fn size_head(n: u64) -> (u64, u64) noalloc {
+    let line = SIZES[n]
+    if n < 10 {
+        (line, 4)
+    } else {
+        (line, 5)
+    }
+}
+
+fn bulk_short(mut out: Bytes, data: Bytes, at: u64, n: u64) {
+    let (line, width) = size_head(n)
+    let start = list.len(out) + width
+    let text: Simd[u8, 16] = list.lanes(data, at)
+    list.put_word_le(mut out, line)
+    list.truncate(mut out, start)
+    list.put_lanes(mut out, text, 16)
+    if n > 14 {
+        let rest: Simd[u8, 16] = list.lanes(data, at + 16)
+        list.put_lanes(mut out, rest, 16)
+    }
+    let end: u16 = 2573
+    list.truncate(mut out, start + n + 2)
+    list.set_word_le(mut out, start + n, end)
+}
+
+pub fn bulk_integer(mut out: Bytes, v: i64) {
+    head(mut out, 36, number.i64_len(v))
+    number.append_i64(mut out, v)
+    crlf(mut out)
+}
+
+pub fn null(mut out: Bytes, v: Version) {
+    match v {
+        Resp2 => list.append(mut out, b"$-1\r\n"),
+        Resp3 => list.append(mut out, b"_\r\n"),
+    }
+}
+
+pub fn null_array(mut out: Bytes, v: Version) {
+    match v {
+        Resp2 => list.append(mut out, b"*-1\r\n"),
+        Resp3 => list.append(mut out, b"_\r\n"),
+    }
+}
+
+pub fn double(mut out: Bytes, v: Version, x: f64) {
+    if x >= 0.0 && x < 100000.0 {
+        let whole: u64 = result.unwrap(float.to_int(x))
+        // The bits tell a fraction and the negative zero apart.
+        if float.to_bits64(float.from_int(whole)) == float.to_bits64(x) {
+            if v == Resp2 {
+                let (text, width) = number.short(whole)
+                let size: u32 = int.truncate(SIZES[width])
+                list.put_word_le(mut out, size)
+                let end = list.len(out) + width + 2
+                list.put_word_le(mut out, text | 2573 << width * 8)
+                list.truncate(mut out, end)
+            } else {
+                head(mut out, 44, whole)
+            }
+            return
+        }
+    }
+    match v {
+        Resp3 => {
+            list.push(mut out, 44)
+            number.append_f64(mut out, x)
+        },
+        Resp2 => {
+            // The text takes at most 24 bytes, so its length one digit or two.
+            list.append(mut out, b"$00\r\n")
+            let from = list.len(out)
+            number.append_f64(mut out, x)
+            let n = list.len(out) - from
+            if n < 10 {
+                list.copy_within(mut out, from, from - 1, n)
+                list.truncate(mut out, from + n - 1)
+            }
+            let (line, _) = short_head(36, n)
+            let start: u32 = int.truncate(line)
+            list.set_word_le(mut out, from - 5, start)
+        },
+    }
+    crlf(mut out)
+}
+
+pub fn ok(mut out: Bytes) {
+    list.append(mut out, b"+OK\r\n")
+}
+
+/// Plain text for a person to read.
+pub fn verbatim(mut out: Bytes, v: Version, text: Bytes) {
+    match v {
+        Resp2 => bulk(mut out, text),
+        Resp3 => {
+            head(mut out, b'=', list.len(text) + 4)
+            list.append(mut out, b"txt:")
+            list.append(mut out, text)
+            crlf(mut out)
+        },
+    }
+}

@@ -1,0 +1,497 @@
+const FRAMES: u64 = 1048576
+
+const SEED: u64 = 0x52455350
+
+const MIX: u64 = 0x9e3779b97f4a7c15
+
+const FNV: u64 = 0x100000001b3
+
+fn splitmix(x: u64) -> u64 noalloc {
+    let mut z = int.wrapping_add(x, MIX)
+    z = int.wrapping_mul(z ^ (z >> 30), 0xbf58476d1ce4e5b9)
+    z = int.wrapping_mul(z ^ (z >> 27), 0x94d049bb133111eb)
+    z ^ (z >> 31)
+}
+
+fn fold(h: u64, b: u8) -> u64 noalloc {
+    int.wrapping_mul(h ^ int.widen(b), FNV)
+}
+
+fn fold_bytes(h: u64, b: Bytes) -> u64 noalloc {
+    let mut acc = h
+    for x in b {
+        acc = fold(acc, x)
+    }
+    acc
+}
+
+fn num(mut out: Bytes, n: u64) {
+    number.append_u64(mut out, n)
+}
+
+fn key(i: u64) -> Bytes {
+    let mut out: Bytes = [b'k']
+    num(mut out, i & 65535)
+    take out
+}
+
+fn text(i: u64, salt: u64, lo: u64, span: u64) -> Bytes {
+    let n = lo + (splitmix(SEED ^ int.wrapping_mul(i, MIX) ^ salt) % span)
+    let mut out: Bytes = list.with_capacity(n)
+    let mut z = splitmix(SEED + i + salt)
+    for j in 0u64 .. n {
+        if j & 7 == 0 {
+            z = splitmix(z)
+        }
+        list.push(mut out, int.truncate(97 + ((z >> ((j & 7) * 8)) % 26)))
+    }
+    take out
+}
+
+type CommandFrame {
+    kind: u64,
+    key: Bytes,
+    value: Bytes,
+    score: Bytes,
+}
+
+fn command_frame(i: u64) -> CommandFrame {
+    let kind = i & 3
+    let k = key(i)
+    let mut value: Bytes = []
+    let mut score: Bytes = []
+    if kind == 1 {
+        value = text(i, 17, 4, 61)
+    } else if kind == 2 {
+        value = text(i, 29, 4, 61)
+    } else if kind == 3 {
+        num(mut score, i & 100000)
+        value = text(i, 41, 4, 61)
+    }
+    CommandFrame(kind: kind, key: take k, value: take value, score: take score)
+}
+
+fn encode_command(f: CommandFrame) -> Bytes {
+    let mut out: Bytes = list.with_capacity(128)
+    match f.kind {
+        0 => {
+            resp.array(mut out, 2)
+            resp.bulk(mut out, b"GET")
+            resp.bulk(mut out, f.key)
+        },
+        1 => {
+            resp.array(mut out, 3)
+            resp.bulk(mut out, b"SET")
+            resp.bulk(mut out, f.key)
+            resp.bulk(mut out, f.value)
+        },
+        2 => {
+            resp.array(mut out, 3)
+            resp.bulk(mut out, b"HGET")
+            resp.bulk(mut out, f.key)
+            resp.bulk(mut out, f.value)
+        },
+        _ => {
+            resp.array(mut out, 4)
+            resp.bulk(mut out, b"ZADD")
+            resp.bulk(mut out, f.key)
+            resp.bulk(mut out, f.score)
+            resp.bulk(mut out, f.value)
+        },
+    }
+    take out
+}
+
+fn command_inputs() -> List[CommandFrame] {
+    let mut out: List[CommandFrame] = list.with_capacity(FRAMES)
+    for i in 0u64 .. FRAMES {
+        list.push(mut out, command_frame(i))
+    }
+    take out
+}
+
+fn corpus() -> Bytes {
+    let mut out: Bytes = list.with_capacity(67108864)
+    for frame in command_inputs() {
+        list.append(mut out, encode_command(frame))
+    }
+    take out
+}
+
+type ReplyFrame {
+    kind: u64,
+    key: Bytes,
+    value: Bytes,
+    number: u64,
+    fraction: u64,
+}
+
+fn reply_frame(i: u64) -> ReplyFrame {
+    ReplyFrame(
+        kind: i & 3,
+        key: key(i),
+        value: if i & 3 == 1 {
+            text(i, 53, 4, 61)
+        } else {
+            []
+        },
+        number: i & 100000,
+        fraction: i & 9999,
+    )
+}
+
+fn encode_reply(f: ReplyFrame) -> Bytes {
+    let mut out: Bytes = list.with_capacity(128)
+    match f.kind {
+        0 => {
+            resp.array(mut out, 3)
+            resp.bulk(mut out, b"GET")
+            resp.bulk(mut out, f.key)
+            resp.integer(mut out, int.narrow(f.number))
+        },
+        1 => {
+            resp.map(mut out, resp.Resp3, 2)
+            resp.bulk(mut out, b"key")
+            resp.bulk(mut out, f.key)
+            resp.bulk(mut out, b"value")
+            resp.bulk(mut out, f.value)
+        },
+        2 => {
+            resp.set(mut out, resp.Resp3, 3)
+            resp.bulk(mut out, f.key)
+            resp.integer(mut out, int.narrow(f.number))
+            resp.double(mut out, resp.Resp3, float.from_int(f.fraction))
+        },
+        _ => resp.double(mut out, resp.Resp3, float.from_int(f.fraction)),
+    }
+    take out
+}
+
+fn reply_inputs() -> List[ReplyFrame] {
+    let mut out: List[ReplyFrame] = list.with_capacity(FRAMES)
+    for i in 0u64 .. FRAMES {
+        list.push(mut out, reply_frame(i))
+    }
+    take out
+}
+
+fn reply_corpus() -> Bytes {
+    let mut out: Bytes = list.with_capacity(67108864)
+    for frame in reply_inputs() {
+        list.append(mut out, encode_reply(frame))
+    }
+    take out
+}
+
+fn push_u32(mut out: Bytes, n: u64) {
+    list.fill(mut out, 4, 0)
+    let at = list.len(out) - 4
+    list.set_word_le(mut out, at, (int.truncate(n) : u32))
+}
+
+fn normalized(mut out: Bytes, p: resp.Parser, input: Bytes) {
+    let first = p.first
+    let count = list.len(p.args) - first
+    push_u32(mut out, count)
+    for i in first .. list.len(p.args) {
+        let a = p.args[i]
+        let part = list.slice(input, a.lo, a.hi)
+        push_u32(mut out, list.len(part))
+        list.append(mut out, part)
+    }
+}
+
+fn parse_full(input: Bytes, mut normalized_out: Bytes) -> (u64, u64) {
+    let mut p = resp.parser()
+    let mut at = 0u64
+    let mut count = 0u64
+    while at < list.len(input) {
+        match resp.parse(mut p, list.slice(input, at, list.len(input))) {
+            resp.Command(n) => {
+                normalized(mut normalized_out, p, list.slice(input, at, at + n))
+                at += n
+                count += 1
+                resp.next(mut p)
+                resp.forget(mut p)
+            },
+            resp.Skip(n) => {
+                at += n
+            },
+            resp.More => break,
+            resp.Refused(_) => break,
+        }
+    }
+    (count, at)
+}
+
+fn parse_full_timed(input: Bytes) -> (u64, u64) {
+    let mut p = resp.parser()
+    let mut at = 0u64
+    let mut count = 0u64
+    while at < list.len(input) {
+        match resp.parse(mut p, list.slice(input, at, list.len(input))) {
+            resp.Command(n) => {
+                at += n
+                count += 1
+                resp.next(mut p)
+                resp.forget(mut p)
+            },
+            resp.Skip(n) => {
+                at += n
+            },
+            resp.More | resp.Refused(_) => break,
+        }
+    }
+    (count, at)
+}
+
+fn fragment_widths(total: u64) -> List[u64] {
+    let mut out: List[u64] = list.new()
+    let mut at = 0u64
+    let mut chunk_no = 0u64
+    while at < total {
+        let width = 17 + (splitmix(SEED + chunk_no * 97) % 1444)
+        list.push(mut out, width)
+        at += width
+        chunk_no += 1
+    }
+    take out
+}
+
+fn parse_fragmented(input: Bytes, mut normalized_out: Bytes, widths: List[u64]) -> (u64, u64) {
+    let mut p = resp.parser()
+    let mut pending: Bytes = []
+    let mut source_at = 0u64
+    let mut count = 0u64
+    let mut chunk_no = 0u64
+    while source_at < list.len(input) {
+        let width = widths[chunk_no]
+        let stop = std.order.min(source_at + width, list.len(input))
+        list.append(mut pending, list.slice(input, source_at, stop))
+        source_at = stop
+        chunk_no += 1
+        let mut used = 0u64
+        while used < list.len(pending) {
+            match resp.parse(mut p, list.slice(pending, used, list.len(pending))) {
+                resp.Command(n) => {
+                    normalized(mut normalized_out, p, list.slice(pending, used, used + n))
+                    used += n
+                    count += 1
+                    resp.next(mut p)
+                    resp.forget(mut p)
+                },
+                resp.Skip(n) => {
+                    used += n
+                },
+                resp.More => break,
+                resp.Refused(_) => return (count, source_at),
+            }
+        }
+        if used != 0 {
+            let left = list.len(pending) - used
+            list.copy_within(mut pending, used, 0, left)
+            list.truncate(mut pending, left)
+        }
+    }
+    (count, source_at)
+}
+
+fn parse_fragmented_timed(input: Bytes, widths: List[u64]) -> (u64, u64) {
+    let mut p = resp.parser()
+    let mut pending: Bytes = []
+    let mut source_at = 0u64
+    let mut count = 0u64
+    let mut chunk_no = 0u64
+    while source_at < list.len(input) {
+        let width = widths[chunk_no]
+        let stop = std.order.min(source_at + width, list.len(input))
+        list.append(mut pending, list.slice(input, source_at, stop))
+        source_at = stop
+        chunk_no += 1
+        let mut used = 0u64
+        while used < list.len(pending) {
+            match resp.parse(mut p, list.slice(pending, used, list.len(pending))) {
+                resp.Command(n) => {
+                    used += n
+                    count += 1
+                    resp.next(mut p)
+                    resp.forget(mut p)
+                },
+                resp.Skip(n) => {
+                    used += n
+                },
+                resp.More => break,
+                resp.Refused(_) => return (count, source_at),
+            }
+        }
+        if used != 0 {
+            let left = list.len(pending) - used
+            list.copy_within(mut pending, used, 0, left)
+            list.truncate(mut pending, left)
+        }
+    }
+    (count, source_at)
+}
+
+fn malformed(i: u64) -> Bytes {
+    match i & 7 {
+        0 => b"*abc\r\n",
+        1 => b"*1\r\n$4x\r\nPING\r\n",
+        2 => b"*1\r\n$-2\r\n",
+        3 => b"*1\n$4\r\nPING\r\n",
+        4 => b"*1\r$4\r\nPING\r\n",
+        5 => b"*1\r\n$999999999999999999999999\r\n",
+        6 => b"*1\r\n$4\r\nPING",
+        _ => b"*2\r\n$3\r\nGET\r\n$-3\r\n",
+    }
+}
+
+fn check(d: Dir) -> Result[(), String] waits {
+    let wire = corpus()
+    let mut parsed: Bytes = []
+    let (n, used) = parse_full(wire, mut parsed)
+    if n != FRAMES || used != list.len(wire) {
+        return Error("full parser did not consume corpus")
+    }
+    std.file.write(d, "hirsel.wire", wire) ?=> |_| "cannot write hirsel.wire"
+    std.file.write(d, "hirsel.parsed", parsed) ?=> |_| "cannot write hirsel.parsed"
+    let mut frag: Bytes = []
+    let (fnn, fused) = parse_fragmented(wire, mut frag, fragment_widths(list.len(wire)))
+    if fnn != FRAMES || fused != list.len(wire) {
+        return Error("fragment parser did not consume corpus")
+    }
+    std.file.write(d, "hirsel.fragmented", frag) ?=> |_| "cannot write hirsel.fragmented"
+    let mut neg: Bytes = []
+    for i in 0u64 .. 256 {
+        let mut p = resp.parser()
+        let result = match resp.parse(mut p, malformed(i)) {
+            resp.Refused(_) => 2,
+            resp.More => 1,
+            resp.Command(..) | resp.Skip(..) => 0,
+        }
+        list.push(mut neg, int.truncate(result))
+    }
+    std.file.write(d, "hirsel.negative", neg) ?=> |_| "cannot write hirsel.negative"
+    let replies = reply_corpus()
+    std.file.write(d, "hirsel.replies", replies) ?=> |_| "cannot write hirsel.replies"
+    Ok(())
+}
+
+fn perf_ctl(d: Dir, dir: Option[String], command: String) -> Result[(), String] waits {
+    let Some(at) = dir else {
+        return Ok(())
+    }
+    let mut ctl = std.file.open(d, "\(at)/perf.ctl", Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    if command == "disable\n" {
+        return Ok(())
+    }
+    let mut ack = std.file.open(d, "\(at)/perf.ack", Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+fn counted(d: Dir, argv: Args) -> Option[String] waits {
+    let Some(dir) = args.get(argv, 1) else {
+        return None
+    }
+    if result.is_ok(std.dir.stat(d, "\(dir)/perf.ctl")) {
+        Some(clone(dir))
+    } else {
+        None
+    }
+}
+
+fn bench(
+    row: String,
+    d: Dir,
+    clock: Clock,
+    argv: Args,
+) -> Result[(u64, u64, u64, u64), String] waits {
+    let wire = corpus()
+    let replies = reply_corpus()
+    let command_frames = command_inputs()
+    let reply_frames = reply_inputs()
+    let widths = fragment_widths(list.len(wire))
+    let dir = counted(d, argv)
+    let mut scratch: Bytes = []
+    let mut units = 0u64
+    let begin: u64
+    perf_ctl(d, clone(dir), "enable\n")?
+    begin = host.mono_ns(clock)
+    if row == "parse-full" {
+        let (n, used) = parse_full_timed(wire)
+        units = n
+        if used != list.len(wire) {
+            return Error("parse-full stopped early")
+        }
+    } else if row == "parse-fragmented" {
+        let (n, used) = parse_fragmented_timed(wire, widths)
+        units = n
+        if used != list.len(wire) {
+            return Error("parse-fragmented stopped early")
+        }
+    } else if row == "encode-command" {
+        for frame in command_frames {
+            list.append(mut scratch, encode_command(frame))
+        }
+        units = FRAMES
+    } else if row == "encode-reply" {
+        for frame in reply_frames {
+            list.append(mut scratch, encode_reply(frame))
+        }
+        units = FRAMES
+    } else {
+        return Error("unknown row")
+    }
+    let ns = host.mono_ns(clock) - begin
+    perf_ctl(d, dir, "disable\n")?
+    let nbytes = if row == "parse-full" || row == "parse-fragmented" {
+        list.len(wire)
+    } else {
+        list.len(scratch)
+    }
+    Ok((
+        units,
+        nbytes,
+        ns,
+        int.wrapping_add(fold_bytes(0xcbf29ce484222325, scratch), list.len(replies)),
+    ))
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let Some(row) = args.get(argv, 0) else {
+        return Error("missing operation")
+    }
+    if row == "check" {
+        return check(d)
+    }
+    let (units, nbytes, ns, guard) = bench(row, d, clock, argv)?
+    let mut scratch: Bytes = []
+    if row == "parse-full" || row == "parse-fragmented" {
+        scratch = corpus()
+    } else if row == "encode-command" {
+        for frame in command_inputs() {
+            list.append(mut scratch, encode_command(frame))
+        }
+    } else {
+        scratch = reply_corpus()
+    }
+    let digest = std.sha256.hex(scratch)
+    stdout.write(
+        out, "{\"op\":\"\(row)\",\"units\":\(units),\"bytes\":\(nbytes),\"digest\":\"\(digest)\",\"kernel_ns\":\(ns),\"guard\":\"\(guard:016x)\"}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}

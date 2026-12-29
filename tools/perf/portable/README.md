@@ -171,6 +171,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | [`archive-compress`](workloads/archive-compress/README.md) | Writing and reading a ustar archive of 10,000 files, and zstd and gzip both ways, against C, libzstd and zlib |
 | [`llama2`](workloads/llama2/README.md) | Text generation with a small Llama 2 decoder in FP32 and Q8, with the same logits as llama2.c |
 | [`resp-kv`](workloads/resp-kv/README.md) | A key-value server for a subset of RESP with one and with 16 commands to a batch, against C |
+| [`redis_resp_wire_parse`](workloads/redis_resp_wire_parse/README.md) | RESP2/RESP3 command parsing and reply encoding with the Hirsel Redis parser against redis/hiredis v1.5.1 |
 | [`ws-fanout`](workloads/ws-fanout/README.md) | WebSocket messages from one publisher to 50 and 500 subscribers, against C |
 | [`dns`](workloads/dns/README.md) | An authoritative DNS server over UDP with `hirsel.ai/dns`, against C |
 | [`dns-message-codec`](workloads/dns-message-codec/README.md) | Owned decoding, compressed encoding, refusals, scans and DoH framing of DNS messages with `hirsel.ai/dns` against hickory-proto 0.26.4 |
