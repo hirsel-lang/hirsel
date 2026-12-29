@@ -1940,3 +1940,347 @@ fn x86_a_store_past_a_check_computes_its_address_itself() {
         assert(o.opcode != 0x8D, "an address computed at \(o.at)")
     }
 }
+
+fn dc_carry_row_step(a: Inline[u64, 4]) -> Inline[u64, 4] noalloc {
+    let (h01, l01) = int.mul_wide(a[0], a[1])
+    let (h02, l02) = int.mul_wide(a[0], a[2])
+    let (h03, l03) = int.mul_wide(a[0], a[3])
+    let (h12, l12) = int.mul_wide(a[1], a[2])
+    let (h13, l13) = int.mul_wide(a[1], a[3])
+    let (h23, l23) = int.mul_wide(a[2], a[3])
+    let (x2, g2) = int.add_carry(h01, l02, false)
+    let (y3, g3) = int.add_carry(h02, l03, g2)
+    let (y4, g4) = int.add_carry(h03, l13, g3)
+    let (y5, g5) = int.add_carry(h13, l23, g4)
+    let (y6, _) = int.add_carry(h23, 0, g5)
+    [l01 ^ y5 ^ l12, x2 ^ y6 ^ h12, y3, y4]
+}
+
+fn dc_carry_row_ref(a: Inline[u64, 4]) -> Inline[u64, 4] {
+    let (h01, l01) = int.mul_wide(a[0], a[1])
+    let (h02, l02) = int.mul_wide(a[0], a[2])
+    let (h03, l03) = int.mul_wide(a[0], a[3])
+    let (h12, l12) = int.mul_wide(a[1], a[2])
+    let (h13, l13) = int.mul_wide(a[1], a[3])
+    let (h23, l23) = int.mul_wide(a[2], a[3])
+    let (x2, g2) = limb_of(false, h01, l02, 0)
+    let (y3, g3) = limb_of(false, h02, l03, g2)
+    let (y4, g4) = limb_of(false, h03, l13, g3)
+    let (y5, g5) = limb_of(false, h13, l23, g4)
+    let (y6, _) = limb_of(false, h23, 0, g5)
+    [l01 ^ y5 ^ l12, x2 ^ y6 ^ h12, y3, y4]
+}
+
+// A carry row whose second limb starts by copying an earlier partial sum, adding the carry word,
+// and immediately comparing that earlier partial sum for carry-out must join its blocks so the
+// carry chain stays in CF (`adc`) instead of splitting through `setb`/`movzbl`.
+@test
+fn x86_direct_x86_copy_carry_row_joins_split_blocks_and_preserves_adc_chain() {
+    let source =
+        #|fn cross(a: Inline[u64, 4], n: u64) -> Inline[u64, 4] noalloc {
+        #|    let (mut a0, mut a1, mut a2, mut a3) = (a[0], a[1], a[2], a[3])
+        #|    for _ in 0u64 .. n {
+        #|        let (h01, l01) = int.mul_wide(a0, a1)
+        #|        let (h02, l02) = int.mul_wide(a0, a2)
+        #|        let (h03, l03) = int.mul_wide(a0, a3)
+        #|        let (h12, l12) = int.mul_wide(a1, a2)
+        #|        let (h13, l13) = int.mul_wide(a1, a3)
+        #|        let (h23, l23) = int.mul_wide(a2, a3)
+        #|        let (x2, g2) = int.add_carry(h01, l02, false)
+        #|        let (y3, g3) = int.add_carry(h02, l03, g2)
+        #|        let (y4, g4) = int.add_carry(h03, l13, g3)
+        #|        let (y5, g5) = int.add_carry(h13, l23, g4)
+        #|        let (y6, _) = int.add_carry(h23, 0, g5)
+        #|        a0 = l01 ^ y5 ^ l12
+        #|        a1 = x2 ^ y6 ^ h12
+        #|        a2 = y3
+        #|        a3 = y4
+        #|    }
+        #|    [a0, a1, a2, a3]
+        #|}
+        #|
+    let (_, _, _, compiled) = verify_full_native_selection(source)
+    let b = clone(compiled[0])
+    for v3 in [false, true] {
+        let Ok((take p, _, take live)) = direct.native_selection(b) else {
+            fail("no selection for carry row")
+        }
+        let code = code_of(result.unwrap(x86_64.encode_target(b, live, take p, 0, v3)))
+        let seen = carry_use(code)
+        assert(seen.adds >= 4, "expected >= 4 adc ops (v3=\(v3)), got \(seen.adds)")
+        assert(seen.sets == 0, "unexpected setcc in carry row (v3=\(v3)): \(seen.sets)")
+        for insn in result.unwrap(direct_check.decode(code)) {
+            assert(insn.opcode != 0x0FB6, "unexpected movzbl in carry row (v3=\(v3)) at \(insn.at)")
+        }
+    }
+
+    // Direct compact_jumps / splits_sum plan check: block 1 computes `r8 = rdi + rsi`; block 2
+    // copies `r8 -> r9`, adds carry `rdx`, and immediately compares `r8 < rsi` for carry-out.
+    // `splits_sum` must recognize `r8` in `parts` and join block 2 into block 1.
+    let p = machine.Plan(
+        sites: [],
+        blocks: [
+            machine.MBlock(kind: machine.Entry, ops: [machine.Jump(to: 1)]),
+            machine.MBlock(
+                kind: machine.Body(block: 0),
+                ops: [
+                    br_move(machine.R8, machine.RDI),
+                    machine.Arith(op: machine.Add, dst: machine.R8, src: machine.RSI),
+                ],
+            ),
+            machine.MBlock(
+                kind: machine.Body(block: 1),
+                ops: [
+                    br_move(machine.R9, machine.R8),
+                    machine.Arith(op: machine.Add, dst: machine.R9, src: machine.RDX),
+                    machine.Cmp(left: machine.R8, right: machine.RSI),
+                    machine.Imm(dst: machine.RCX, bits: 0),
+                    machine.Imm(dst: machine.R10, bits: 1),
+                    machine.Select(cond: machine.Below, dst: machine.RCX, src: machine.R10),
+                    machine.Cmp(left: machine.R9, right: machine.R8),
+                    machine.Imm(dst: machine.RAX, bits: 0),
+                    machine.Imm(dst: machine.R10, bits: 1),
+                    machine.Select(cond: machine.Below, dst: machine.RAX, src: machine.R10),
+                    machine.Arith(op: machine.Or, dst: machine.RAX, src: machine.RCX),
+                    machine.Arith(op: machine.Xor, dst: machine.RAX, src: machine.R9),
+                    machine.Imm(dst: machine.RDX, bits: 0),
+                    machine.Ret,
+                ],
+            ),
+        ],
+        body: [1, 2],
+        params: [],
+        homes: [],
+        frame: 0,
+        status: 0,
+    )
+    let mut tightened = clone(p)
+    x86_64.tighten(mut tightened)
+    assert(list.is_empty(tightened.blocks[2].ops), "carry block failed to join into predecessor")
+    let plan_code = operand_bytes_of(p)
+    for a in carry_edges() {
+        for b_word in carry_edges() {
+            for c in [0u64, 1u64] {
+                let args: List[u64] = [a, b_word, c]
+                let got = bytes_leave(plan_code, args)
+                assert(got == x86_run(p, args), "mismatch on (\(a), \(b_word), \(c))")
+                let (sum, carry) = limb_of(false, a, b_word, c)
+                assert(got.0 == (sum ^ carry), "carry-overflow mismatch on (\(a), \(b_word), \(c))")
+            }
+        }
+    }
+
+    // End-to-end carry-overflow edge cases including all-U64_MAX limbs.
+    let cases: List[
+        Inline[u64, 4],
+    ] = [
+        [0, 0, 0, 0],
+        [1, 1, 1, 1],
+        [3, 5, 7, 11],
+        [int.U64_MAX, int.U64_MAX, int.U64_MAX, int.U64_MAX],
+        [int.U64_MAX, 0, int.U64_MAX, 1],
+        [0x8000000000000000, int.U64_MAX, 0x7fffffffffffffff, int.U64_MAX],
+        [int.U64_MAX, 1, int.U64_MAX, int.U64_MAX],
+    ]
+    for seed in cases {
+        let mut cur = seed
+        let mut ref_cur = seed
+        for _ in 0u64 .. 4 {
+            cur = dc_carry_row_step(cur)
+            ref_cur = dc_carry_row_ref(ref_cur)
+            assert(cur == ref_cur, "carry row mismatch for seed \(seed[0]), \(seed[1])")
+        }
+    }
+}
+
+// Legitimate 3-register address sums (and non-carry branch comparisons on the earlier sum) must
+// remain split across blocks so the second addition still folds into memory addressing or LEA,
+// while an unrelated leading register move does not falsely trigger `splits_sum`.
+@test
+fn x86_direct_x86_copy_splits_sum_keeps_address_sums_and_branch_checks_apart() {
+    // 1. Classic 3-register address sum: block 1 computes `r8 = rdi + rsi`, block 2 adds `rdx`
+    //    and loads `[r8 + rdx]`. Keeping blocks apart lets the load fold `[r8 + rdx]` directly.
+    let addr_plan = machine.Plan(
+        sites: [],
+        blocks: [
+            machine.MBlock(kind: machine.Entry, ops: [machine.Jump(to: 1)]),
+            machine.MBlock(
+                kind: machine.Body(block: 0),
+                ops: [
+                    br_move(machine.R8, machine.RDI),
+                    machine.Arith(op: machine.Add, dst: machine.R8, src: machine.RSI),
+                ],
+            ),
+            machine.MBlock(
+                kind: machine.Body(block: 1),
+                ops: [
+                    br_move(machine.R9, machine.R8),
+                    machine.Arith(op: machine.Add, dst: machine.R9, src: machine.RDX),
+                    machine.Field(base: machine.R9, offset: 0),
+                    machine.Load(dst: machine.RAX),
+                    machine.Imm(dst: machine.RDX, bits: 0),
+                    machine.Ret,
+                ],
+            ),
+        ],
+        body: [1, 2],
+        params: [],
+        homes: [],
+        frame: 8,
+        status: 0,
+    )
+    let mut t_addr = clone(addr_plan)
+    x86_64.tighten(mut t_addr)
+    assert(!list.is_empty(t_addr.blocks[2].ops), "3-register address sum should stay split")
+    let mut folded_load = false
+    for op in view t_addr.blocks[2].ops {
+        if let machine.LoadAt(
+            dst,
+            at: sum,
+            width: 8,
+            ..,
+        ) = op && dst == machine.RAX
+            && sum.base == machine.R8
+            && sum.index == machine.RDX
+            && sum.shift == 0
+            && sum.offset == 0 {
+            folded_load = true
+        }
+    }
+    assert(folded_load, "second add failed to fold into indexed LoadAt([r8 + rdx])")
+    let addr_code = operand_bytes_of(addr_plan)
+    let mut regs: List[u64] = []
+    list.fill(mut regs, 16, 0)
+    regs[int.widen(machine.RDI)] = 4096
+    regs[int.widen(machine.RSI)] = 32
+    regs[int.widen(machine.RDX)] = 16
+    let mut mem: Map[u64, u64] = map.new()
+    map.insert(mut mem, 4144, 0xCAFEBABE12345678)
+    copy_exec(addr_code, mut regs, mut mem)
+    assert(regs[int.widen(machine.RAX)] == 0xCAFEBABE12345678)
+
+    // 2. 3-register sum followed by a bounds-style `Cmp` + `Branch` on the earlier sum `r8`:
+    //    NOT a carry-bit comparison, so blocks stay split and `mov r9, r8; add r9, rdx` folds
+    //    to `Address(r9, [r8 + rdx])` (`lea`).
+    let branch_plan = machine.Plan(
+        sites: [],
+        blocks: [
+            machine.MBlock(kind: machine.Entry, ops: [machine.Jump(to: 1)]),
+            machine.MBlock(
+                kind: machine.Body(block: 0),
+                ops: [
+                    br_move(machine.R8, machine.RDI),
+                    machine.Arith(op: machine.Add, dst: machine.R8, src: machine.RSI),
+                ],
+            ),
+            machine.MBlock(
+                kind: machine.Body(block: 1),
+                ops: [
+                    br_move(machine.R9, machine.R8),
+                    machine.Arith(op: machine.Add, dst: machine.R9, src: machine.RDX),
+                    machine.Cmp(left: machine.R8, right: machine.RCX),
+                    machine.Branch(cond: machine.AboveEq, to: 3),
+                    br_move(machine.RAX, machine.R9),
+                    machine.Imm(dst: machine.RDX, bits: 0),
+                    machine.Ret,
+                ],
+            ),
+            machine.MBlock(
+                kind: machine.Body(block: 2),
+                ops: [
+                    machine.Imm(dst: machine.RAX, bits: 0),
+                    machine.Imm(dst: machine.RDX, bits: 0),
+                    machine.Ret,
+                ],
+            ),
+        ],
+        body: [1, 2, 3],
+        params: [],
+        homes: [],
+        frame: 0,
+        status: 0,
+    )
+    let mut t_branch = clone(branch_plan)
+    x86_64.tighten(mut t_branch)
+    assert(
+        !list.is_empty(t_branch.blocks[2].ops),
+        "branch compare on earlier sum should stay split",
+    )
+    let mut has_lea = false
+    for op in view t_branch.blocks[2].ops {
+        if let machine.Address(
+            dst,
+            at: sum,
+        ) = op && (dst == machine.R9 || dst == machine.RAX)
+            && (
+                sum.base == machine.R8 && sum.index == machine.RDX
+                    || sum.base == machine.RDX && sum.index == machine.R8
+            )
+            && sum.shift == 0
+            && sum.offset == 0 {
+            has_lea = true
+        }
+    }
+    assert(has_lea, "mov+add before branch compare failed to fold into lea")
+    let branch_code = operand_bytes_of(branch_plan)
+    for (
+        a,
+        b_word,
+        c,
+        lim,
+    ) in [
+        (10u64, 20u64, 5u64, 100u64),
+        (10u64, 20u64, 5u64, 30u64),
+        (int.U64_MAX, 1u64, 7u64, 1u64),
+    ] {
+        let args: List[u64] = [a, b_word, c, lim]
+        assert(bytes_leave(branch_code, args) == x86_run(branch_plan, args))
+    }
+
+    // 3. Unrelated leading `Move` (`to != d && to != s`): `add rcx, rdx` does not read `r8`,
+    //    so `splits_sum` does not block merging.
+    let unrelated_plan = machine.Plan(
+        sites: [],
+        blocks: [
+            machine.MBlock(kind: machine.Entry, ops: [machine.Jump(to: 1)]),
+            machine.MBlock(
+                kind: machine.Body(block: 0),
+                ops: [
+                    br_move(machine.R8, machine.RDI),
+                    machine.Arith(op: machine.Add, dst: machine.R8, src: machine.RSI),
+                ],
+            ),
+            machine.MBlock(
+                kind: machine.Body(block: 1),
+                ops: [
+                    br_move(machine.RAX, machine.R8),
+                    machine.Arith(op: machine.Add, dst: machine.RCX, src: machine.RDX),
+                    machine.Arith(op: machine.Xor, dst: machine.RAX, src: machine.RCX),
+                    machine.Imm(dst: machine.RDX, bits: 0),
+                    machine.Ret,
+                ],
+            ),
+        ],
+        body: [1, 2],
+        params: [],
+        homes: [],
+        frame: 0,
+        status: 0,
+    )
+    let mut t_unrelated = clone(unrelated_plan)
+    x86_64.tighten(mut t_unrelated)
+    assert(
+        list.is_empty(t_unrelated.blocks[2].ops),
+        "unrelated leading move should not split blocks",
+    )
+    let unrelated_code = operand_bytes_of(unrelated_plan)
+    for (
+        a,
+        b_word,
+        c,
+        d_word,
+    ) in [(3u64, 5u64, 7u64, 11u64), (int.U64_MAX, 1u64, int.U64_MAX, 2u64)] {
+        let args: List[u64] = [a, b_word, c, d_word]
+        assert(bytes_leave(unrelated_code, args) == x86_run(unrelated_plan, args))
+    }
+}
