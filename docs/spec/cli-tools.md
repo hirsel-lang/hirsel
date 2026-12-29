@@ -95,7 +95,7 @@ reason, and it is the committed verdict for that seat. A `busy` answer, a lost c
 or an unrecognised reply carries no verdict and leaves the effect `possible`: `next` is
 the same command, and resending it is safe.
 
-`hirsel fleet places-approve --group NAME --tenant-limit N --operation-limit N --sponsor NAME --steward NAME [--approve DIGEST] [--context NAME|/FILE] [--json]`
+`hirsel fleet places-approve --group NAME --tenant-limit N --operation-limit N [--approve DIGEST] [--context NAME|/FILE] [--json]`
 prints the [terms](fleet.md#place-identity-and-the-registry) on which the group may create
 Places, and `next` is the same command with `--approve` and their digest. That command
 approves the terms and answers `PlacesApproved` with the namespace number under `result`. If

@@ -2209,7 +2209,7 @@ and nothing in either names a process, a host or an application.
 
 | Table | Row |
 | --- | --- |
-| `fleet.place_namespaces[generation]` | configuration (the approved deployment revision), tenant, sponsor, steward, admitted rooms, open, limit, held, operation limit and count, grant count, withdrawal count, revision |
+| `fleet.place_namespaces[generation]` | configuration (the approved deployment revision), tenant, admitted rooms, open, limit, held, operation limit and count, grant count, withdrawal count, revision |
 | `fleet.place_tenants[tenant]` | limit and held, over every namespace the tenant funds |
 | `fleet.place_grants[(generation, grant)]` | holder Place, rights, scope, ended |
 | `fleet.place_scopes[(generation, scope)]` | used, source scope, `ScopeOpen(limit)` or `ScopeClosed` |
@@ -2247,7 +2247,7 @@ and nothing in either names a process, a host or an application.
   its own grant, the other grants on its scope except the one the scope was made for, and
   every grant on a scope reserved from its own, directly or through others. Any other grant
   answers `PlacesUnknown`, as a missing one does.
-- **Lifetimes.** The charge, sponsor and steward belong to the namespace. A Place outlives
+- **Lifetimes.** The charge belongs to the namespace. A Place outlives
   the Place, process or grant that created it. Closing a namespace refuses new births and
   leaves live ones as they are.
 - **Fence.** A namespace has one fence: the controller incarnation plus the namespace's
@@ -2306,7 +2306,7 @@ and nothing in either names a process, a host or an application.
 An administrator manages namespaces on the founder, through the local context:
 
 ```text
-hirsel fleet places-approve --group NAME --tenant-limit N --operation-limit N --sponsor NAME --steward NAME [--approve DIGEST]
+hirsel fleet places-approve --group NAME --tenant-limit N --operation-limit N [--approve DIGEST]
 hirsel fleet places-limit --namespace N --tenant-limit N --limit N --operation-limit N --new-places open|closed
 hirsel fleet places-list --namespace N [--limit N] [--after KEY]
 hirsel fleet place-inspect --namespace N --birth BIRTH
@@ -2322,7 +2322,7 @@ reviewed. The namespace keeps it as a record of what was approved, and a later r
 does not change it. The rooms come from the release's Place classes, and the namespace
 limit is the sum of their child limits. The holder is the group's Place. The tenant is the
 release's, or `default` when it names none, as for an installed App. The administrator
-chooses the tenant limit, the operation limit, the sponsor and the steward.
+chooses the tenant limit and the operation limit.
 
 Without `--approve` the command prints these terms and their digest and changes nothing.
 With `--approve DIGEST` it reads them again and approves them only if the digest still
