@@ -187,9 +187,9 @@ Only the named counterexample with successful elaboration passes.
 
 ## Running
 
-External tools live outside the repository (`~/.local/opt/fleet-formal` for TLC and CommunityModules
-and a Veil checkout as the Exec policy's `veil` dir). `proofs/gate/check/host.hirsel` pins each: the
-TLC and CommunityModules jars by SHA-256 and Veil by commit (`VEIL_REV`); `formal-proofs.yml`
+External tools live outside the repository (`~/.local/opt/fleet-formal` for sTLA+ and CommunityModules
+and a Veil checkout as the Exec policy's `veil` dir). `proofs/gate/check/host.hirsel` pins each:
+`stla` and `CommunityModules-deps.jar` by SHA-256 and Veil by commit (`VEIL_REV`); `formal-proofs.yml`
 fetches them, and `proofs/gate/check/README.md` defines the local `proofs_check`. Building Veil
 from source on Linux also needs Clang and libc++ headers. Linux CI runs each module
 as its own `proofs-tla` cell when its verification inputs change since the

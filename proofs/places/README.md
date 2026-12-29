@@ -273,7 +273,7 @@ checked against the models without the harness:
 
 ```sh
 cd proofs/places
-TRACE_FILE=/abs/run.ndjson java -cp "$TOOLS/tla2tools-1.8.0.jar:$TOOLS/CommunityModules-deps.jar" \
+TRACE_FILE=/abs/run.ndjson "$TOOLS/stla" -cp "$TOOLS/CommunityModules-deps.jar" \
     tlc2.TLC -workers 2 -deadlock -noGenerateSpecTE -config TracePlaces.cfg TracePlaces.tla
 ```
 

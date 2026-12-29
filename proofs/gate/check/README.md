@@ -20,16 +20,16 @@ A run selects one area. `--list` prints every check as `check<TAB>module<TAB>nam
 
 `host.hirsel` pins each external tool, and the checker refuses any other bytes or revision:
 
-- `tla2tools-1.8.0.jar` and `CommunityModules-deps.jar`, by sha256, from a tools directory.
+- `stla` (sTLA+ v1.14.0) and `CommunityModules-deps.jar`, by sha256, from a tools directory.
 - Veil, by commit (`VEIL_REV`), in the `veil` policy dir.
 
-`.github/workflows/formal-proofs.yml` fetches the jars and clones Veil. A local run uses the same two jars in a directory of your choice, for example `~/.local/opt/fleet-formal`.
+`.github/workflows/formal-proofs.yml` fetches `stla` and `CommunityModules-deps.jar` and clones Veil. A local run uses the same two files in a directory of your choice, for example `~/.local/opt/fleet-formal`.
 
 ## Running it locally
 
-The checker launches only the programs an Exec policy approves: `java` for TLC, and `lake` and `git` for Lean and Veil. Each profile names the program's resolved image. It runs in the checkout (`repo`) or the Veil checkout (`veil`), and both directories must exist.
+The checker launches only the programs an Exec policy approves: `stla` for TLA+ models, and `lake` and `git` for Lean and Veil. Each profile names the program's resolved image. It runs in the checkout (`repo`) or the Veil checkout (`veil`), and both directories must exist.
 
-A served `hirsel run` reads grants only under its working directory. So run it from the checkout root, and keep the policy and a link to the jar directory under `target/`:
+A served `hirsel run` reads grants only under its working directory. So run it from the checkout root, and keep the policy and a link to the tools directory under `target/`:
 
 ```bash
 proofs_check() {
@@ -39,7 +39,13 @@ proofs_check() {
     ln -sfn "$tools" target/proofs-gate/tools
     {
         echo 'exec_v1.Policy(profiles: ['
-        for tool in java lake git; do
+        if [[ -f "$tools/stla" ]]; then
+            chmod 555 "$tools/stla" || return 1
+            image=$(realpath "$tools/stla")
+            echo "    (\"stla\", Profile(image: \"$image\", argv0: \"stla\", args: [[Rest]], env: [(\"PATH\", Fixed(\"$HOME/.elan/bin:/usr/bin:/bin\")), (\"HOME\", Fixed(\"$HOME\")), (\"TRACE_FILE\", Caller), (\"LEAN_PATH\", Caller), (\"LEAN_NUM_THREADS\", Caller)], dirs: [(\"repo\", \"$PWD\"), (\"veil\", \"$veil\")])),"
+            names+=(stla)
+        fi
+        for tool in lake git; do
             image=$(realpath "$(command -v "$tool")" 2>/dev/null) || continue
             if [[ $tool == lake ]]; then
                 install -m 555 "$image" target/proofs-gate/lake || return 1

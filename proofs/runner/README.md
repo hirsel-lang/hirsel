@@ -9,7 +9,7 @@ of the multi-store snapshot protocol. They are opt-in, not part of pre-push:
 proofs_check runner   # about 8 minutes on 8 workers; proofs/gate/check/README.md defines proofs_check
 ```
 
-TLC is the TLA+ `tla2tools.jar` built from tlaplus 5073dc59 plus `CommunityModules-deps.jar` under `~/.local/opt/fleet-formal`
+The model checker is sTLA+ v1.14.0 (`stla`) plus `CommunityModules-deps.jar` under `~/.local/opt/fleet-formal`
 (or `$FORMAL_TOOLS`), as for `proofs/store`; nothing is vendored here. `proofs/gate/check/host.hirsel`
 pins both by sha256 (`formal-proofs.yml` fetches them). `--module RunnerGate`, `--module RunnerCredit`, `--module RunnerWindow`, `--module RunnerRelay` or `--module RunnerCutGroup`
 runs one module's checks. Linux CI runs each `proofs-tla` cell (`proofs/gate`) when its verification

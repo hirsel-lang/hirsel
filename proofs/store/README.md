@@ -11,9 +11,9 @@ proofs_check store --deep         # also the fork and export-lease baselines (th
 proofs_check store --trace-only   # retention traces alone
 ```
 
-TLC is the TLA+ `tla2tools.jar` built from tlaplus 5073dc59 plus `CommunityModules-deps.jar` under `~/.local/opt/fleet-formal`
+The model checker is sTLA+ v1.14.0 (`stla`) plus `CommunityModules-deps.jar` under `~/.local/opt/fleet-formal`
 (or `$FORMAL_TOOLS`), as for `proofs/fleet`; nothing is vendored here. `proofs/gate/check/host.hirsel`
-pins both by sha256 and the checker refuses any other jar; `formal-proofs.yml` downloads them. The
+pins both by sha256 and the checker refuses any other bytes; `formal-proofs.yml` downloads them. The
 checker is `proofs/gate/check` (its README defines `proofs_check`). `--module M` runs one module's
 checks and `--list` names them all.
 Linux CI runs each `proofs-tla` cell (`proofs/gate`) when its verification inputs
