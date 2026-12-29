@@ -89,28 +89,37 @@ repeats a Hirsel batch 256 times for sampling only.
 
 ## First use
 
-On 2026-12-29 all seven rows passed on both engines. The [raw counts and
-run details](first-use/README.md) include all five pairs after warm-up.
+On 2026-12-29 all seven rows passed on both engines with the compiler at
+`1af6fe6e6c1`. The [raw counts and run details](first-use/README.md) include all five pairs after warm-up.
 H denotes Hirsel and K denotes Keats. The table shows medians per token.
 The ratio divides Hirsel instructions by Keats instructions. Lower is better.
 
 | Row | H instructions | K instructions | H/K | H cycles | K cycles | H ns | K ns |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| hs256 | 26,547 | 36,401 | 0.729 | 8,098 | 11,557 | 3,139 | 4,496 |
-| eddsa | 720,528 | 403,038 | 1.788 | 168,891 | 146,794 | 53,498 | 47,247 |
-| es256 | 686,401 | 2,140,860 | 0.321 | 212,674 | 587,559 | 66,773 | 179,204 |
-| sign-hs256 | 17,552 | 10,726 | 1.636 | 5,428 | 3,576 | 1,602 | 1,069 |
-| sign-eddsa | 111,633 | 371,232 | 0.301 | 36,282 | 104,556 | 10,855 | 31,071 |
-| sign-es256 | 142,128 | 1,781,159 | 0.080 | 49,815 | 439,979 | 15,748 | 139,627 |
-| reject | 218,962 | 423,130 | 0.517 | 60,882 | 122,355 | 19,167 | 38,893 |
+| hs256 | 25,287 | 36,350 | 0.696 | 7,787 | 11,345 | 1,831 | 2,649 |
+| eddsa | 620,242 | 402,921 | 1.539 | 141,848 | 147,465 | 32,914 | 34,104 |
+| es256 | 685,284 | 2,140,809 | 0.320 | 211,639 | 584,348 | 48,300 | 132,950 |
+| sign-hs256 | 15,337 | 10,622 | 1.444 | 4,792 | 3,512 | 1,131 | 818 |
+| sign-eddsa | 110,473 | 371,381 | 0.297 | 36,098 | 104,477 | 8,281 | 23,907 |
+| sign-es256 | 140,969 | 1,781,270 | 0.079 | 50,079 | 438,507 | 18,407 | 547,535 |
+| reject | 204,922 | 423,109 | 0.484 | 57,049 | 122,115 | 38,246 | 44,899 |
 
-Hirsel retired fewer instructions in five rows. It used 79% more for
-EdDSA verification and 64% more for HS256 signing. The pinned physical
-core was idle before measurement. Other cores were busy, so the cycles
-and elapsed times are provisional.
+Hirsel retired fewer instructions in five rows. It used 54% more for
+EdDSA verification and 44% more for HS256 signing. The sibling of the pinned
+core was idle and other cores were busy, so the cycles are provisional. The
+core's frequency changed between samples, most of all in `sign-es256` and
+`reject`, so the elapsed times support no comparison.
+
+In `eddsa`, `fe_sqr_into` and `fe_mul_into` of `core/verify_ed` take about 60%
+of the sampled cycles. The operand copies around each `mulx` are the open vein
+[x64-v3-mul-add-row](../../../mine/veins/x64-v3-mul-add-row/). In `sign-hs256`,
+`sha256_blocks` takes about 30%. Its state is widened and packed again around
+every call, which is the open vein
+[x64-sha256-state-widened](../../../mine/veins/x64-sha256-state-widened/).
 
 ## Profile and reduction
 
+This section describes the executable built with `6ceb70bdeb9`.
 A separate `sign-hs256 profile` run on bazelbox-04 (i9-13900, CPU 2) used
 `perf record -F 799 -e cycles:u` and the executable's DWARF line table.
 It recorded 5,669 samples with zero lost. Of 19,066,258,523 sampled periods,
@@ -141,7 +150,7 @@ All 21 pairs produced equal output. The endpoint slopes were 313 versus
 A separate 2,295-sample profile of the reduction put 88.7% of sampled
 periods at `0x7240..0x729e`, the same checked digit loop.
 
-An EdDSA verification profile on bazelbox-03 (CPU 6) used the same Hirsel
+An EdDSA verification profile on bazelbox-03 (CPU 6) used that same
 executable and 256 batches at 499 Hz. Of 51,325,618,678 periods over
 8,106 samples, 47,449,810,736 (92.45%) were in `core/verify_ed`. The peer
 uses a different implementation. These samples do not isolate another

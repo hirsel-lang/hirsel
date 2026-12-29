@@ -116,43 +116,42 @@ one encoding.
 ## Readings
 
 These are **smoke** readings and support no claim about time. The
-[raw counts](measurements.tsv) come from an i9-13900 P-core (CPU 8) on
-2026-12-29, while the machine had a load of 4 to 5. Hirsel runs the same code in
-`mul-base` and `mul-base-ct`, and its cycles in the first are 1.9 times those in
-the second, so only the instructions can be compared from row to row. The
-engines alternated over six passes. The table has the medians of passes 1 to 5,
-in user mode, per unit: a point in the `msm` rows, an operation in the others.
-All events ran for the whole window on `cpu_core`, with `cpu_atom` not counted.
-The compiler was main at `ee5e65555f6`. The peers were built with rustc 1.99.0.
+[raw counts](measurements.tsv) come from an i9-13900 P-core (CPU 10, its sibling
+idle) on 2026-12-29, while the machine had a load of 8 to 9. Hirsel runs the same
+code in `mul-base` and `mul-base-ct`, and its cycles in the two agree within
+0.2%. The engines alternated over six passes. The table has the medians of
+passes 1 to 5, in user mode, per unit: a point in the `msm` rows, an operation in
+the others. All events ran for the whole window on `cpu_core`, with `cpu_atom`
+not counted. The compiler was `1af6fe6e6c1`. The peers were built with rustc
+1.99.0.
 
 | Row | Instructions: Hirsel | AVX2 | Serial | Cycles: Hirsel | AVX2 | Serial |
 |---|---:|---:|---:|---:|---:|---:|
-| `decode-encode` | 91,037 | 70,679 | 70,676 | 28,284 | 27,495 | 27,521 |
-| `mul-base` | 299,098 | 244,553 | 368,812 | 115,362 | 104,711 | 98,503 |
-| `mul-base-ct` | 299,098 | 128,881 | 128,911 | 60,450 | 33,175 | 33,665 |
-| `mul` | 546,388 | 260,033 | 400,653 | 110,038 | 94,478 | 123,653 |
-| `mul-ct` | 546,388 | 285,782 | 462,198 | 137,500 | 98,499 | 185,536 |
-| `msm-32` | 128,813 | 57,937 | 99,207 | 54,869 | 21,719 | 47,131 |
-| `msm-128` | 119,342 | 53,172 | 92,255 | 27,911 | 20,046 | 26,999 |
-| `msm-512` | 88,847 | 48,568 | 81,976 | 31,884 | 20,962 | 31,538 |
-| `verify` | 580,020 | 380,485 | 536,369 | 236,319 | 171,162 | 218,970 |
+| `decode-encode` | 76,674 | 70,679 | 70,676 | 23,651 | 27,506 | 27,505 |
+| `mul-base` | 279,816 | 244,553 | 368,812 | 56,627 | 87,619 | 97,960 |
+| `mul-base-ct` | 279,816 | 128,881 | 128,911 | 56,689 | 33,160 | 33,290 |
+| `mul` | 511,167 | 260,033 | 400,653 | 102,485 | 94,480 | 106,350 |
+| `mul-ct` | 511,167 | 285,782 | 462,198 | 102,468 | 98,663 | 120,743 |
+| `msm-32` | 125,322 | 57,937 | 99,207 | 28,765 | 21,721 | 28,626 |
+| `msm-128` | 116,634 | 53,172 | 92,255 | 27,525 | 20,022 | 26,929 |
+| `msm-512` | 86,847 | 48,568 | 81,976 | 18,305 | 17,727 | 20,917 |
+| `verify` | 544,339 | 380,485 | 536,369 | 129,726 | 142,309 | 153,900 |
 
 ## Causes
 
 * **Field multiplication** is where most of the time goes. Dalek's AVX2 build
   works on four field elements at once. Its serial build does the same kind of
   arithmetic as Hirsel, so the rest is code shape:
-  * `field25519/squares` loses the carry flag in the first row of its cross
-    products. The compiler leaves the blocks of that row apart and moves each
-    carry through `cmp` and `setb`. One squaring takes 145 instructions. With
-    `38c3c7e070d` it took 122, and `decode-encode`, which squares about 500 times
-    per point, took 82,953 instead of 91,037. The open vein
+  * `field25519/squares` keeps its carries in the flags again. One squaring takes
+    119 instructions. With `ee5e65555f6` it took 145, because the first row of
+    cross products was left in separate blocks, and `decode-encode`, which squares
+    about 500 times per point, took 91,037 instead of 76,674. The vein
     [x64-carry-row-split-in-blocks](../../../mine/veins/x64-carry-row-split-in-blocks/)
-    isolates it.
-  * `field25519/mul` keeps its carries. It has 194 instructions, and had 263 with
-    `38c3c7e070d`, so every row but `decode-encode` takes fewer than before. 117
-    of the 194 are `mov`, because each `mulx` copies its operands
-    ([x64-v3-mul-add-row](../../../mine/veins/x64-v3-mul-add-row/)).
+    is now a regression guard.
+  * `field25519/mul` has 190 instructions, and 114 of them are `mov`, because each
+    `mulx` copies its operands. The open vein
+    [x64-v3-mul-add-row](../../../mine/veins/x64-v3-mul-add-row/) isolates it.
+    `mul` and the `msm` rows spend the largest share of their time here.
 * **`mul-base-ct`** compares different tables. Dalek adds from 32 tables of
   eight affine points and doubles four times. Hirsel has two tables of 32
   points and doubles 129 times. A table of Dalek's size is several hundred lines
