@@ -2,6 +2,7 @@
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 typedef uintptr_t Word;
@@ -34,6 +35,7 @@ extern Outcome hirsel_core_port_reply(Word, Word, Word, Word, Word, Word, Word, 
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <sys/ioctl.h>
 #include <time.h>
@@ -48,6 +50,7 @@ typedef struct { Word value, error, written; uint8_t status, family; Word hi, lo
 extern Address hirsel_core_host_listen(Word, Word, uint8_t, Word, Word, uint16_t, uint16_t, Word);
 extern Address hirsel_core_host_accept(Word, Word, uint8_t, Word, Word, Word);
 extern void hirsel_core_cancel(Word, Word);
+extern bool hirsel_core_direct_yield(Word);
 extern void hirsel_core_shared_pending(Word);
 extern Word hirsel_core_io_take(Word, Word *, bool, bool);
 extern Word __real_hirsel_core_io_watch(Word, Word, Word, Word, Word, Word);
@@ -56,6 +59,7 @@ extern Word __real_hirsel_core_host_poll(Word, Word, Word);
 extern Word __real_hirsel_core_host_recv(Word, Word, Word, Word);
 extern Word __real_hirsel_core_host_close(Word);
 extern Word __real_hirsel_core_shared_poll(Word, Word);
+extern Word __real_hirsel_core_dest_id(void);
 extern Channel hirsel_core_channel_new(Word, Word, Value, Word);
 extern uint8_t hirsel_core_try_receive(Word, Word *);
 extern uint8_t hirsel_core_try_send(Word, Word *);
@@ -830,7 +834,9 @@ Word __wrap_hirsel_core_host_close(Word fd) {
 
 Word __wrap_hirsel_core_shared_poll(Word ctx, Word pass) {
     if (pass == 1) {
-        ++passes;
+        // Not `++`: its barrier would hide a missing one between the clearing and the poll.
+        atomic_store_explicit(&passes, atomic_load_explicit(&passes, memory_order_relaxed) + 1,
+                              memory_order_relaxed);
         reach(POLLING);
     }
     return __real_hirsel_core_shared_poll(ctx, pass);
@@ -1238,6 +1244,87 @@ static void resting(Word ctx) {
     }
 }
 
+enum { OVERLAPS = 20000, HELD = 8, LINES = 1 << 20 };
+static struct { _Alignas(64) _Atomic unsigned at; } asked, armed, ended;
+typedef struct { _Alignas(64) _Atomic Word word; } Line;
+
+static void reached(_Atomic unsigned *at, unsigned k) {
+    for (unsigned n = 0; atomic_load_explicit(at, memory_order_acquire) != k;)
+        if (++n % 4096 == 0) sched_yield();
+}
+
+// Writes lines that no cache holds, so the writes after them wait.
+static void stall(Line *cold, Word k) {
+    for (Word i = 0; i < HELD; ++i)
+        atomic_store_explicit(&cold[(k * HELD + i) * 4097 % LINES].word, k, memory_order_relaxed);
+}
+
+static _Thread_local unsigned reporting;
+
+// A report asks for this id right before it fills the inbox.
+Word __wrap_hirsel_core_dest_id(void) {
+    if (reporting) {
+        atomic_store_explicit(&armed.at, reporting, memory_order_release);
+        for (volatile unsigned n = reporting % 256; n; --n) {}
+        reporting = 0;
+    }
+    return __real_hirsel_core_dest_id();
+}
+
+static void *overlap(void *ctx) {
+    for (unsigned k = 1; k <= OVERLAPS; ++k) {
+        reached(&asked.at, k);
+        reporting = k;
+        Word none[2] = {0};
+        assert(!hirsel_core_io_take((Word)ctx, none, true, false));
+        atomic_store_explicit(&ended.at, k, memory_order_release);
+    }
+    return NULL;
+}
+
+// A report from another thread meets a pass that has just cleared the pending word. The
+// pass reads the inbox after that write, and the report reads the word after it fills the
+// inbox. If both reads miss the other's write, nobody wakes the set.
+static void overlapping(Word ctx) {
+    Parked p = parked_set(ctx, 1);
+    pthread_t other;
+    int far;
+    Word told[2], note, value = 5, done, sock = whole(ctx, &far);
+    Line *cold = aligned_alloc(64, LINES * sizeof(Line));
+    assert(cold);
+    memset(cold, 1, LINES * sizeof(Line));
+    wire.what = BYTES;
+    assert(!pthread_create(&other, NULL, overlap, (void *)ctx));
+    for (unsigned k = 1; k <= OVERLAPS; ++k) {
+        given(p, sock, 5, UINTPTR_MAX);
+        while (!hirsel_core_try_receive(p.ch.receiver, &note)) {}
+        assert(parked(ctx, p.id, 27, 0, (Word)told, 0).error == 6);
+        wire.bytes = 0;
+        arrive();
+        Spawn s = hirsel_core_spawn(ctx, 10, 4096, &value, step, (Layout){word, word}, 0);
+        assert(!s.status && s.task);
+        hirsel_core_shared_pending(ctx);
+        atomic_store_explicit(&asked.at, k, memory_order_release);
+        reached(&armed.at, k);
+        stall(cold, k);
+        hirsel_core_direct_yield(ctx);
+        Join j = hirsel_core_join(ctx, s.task, &done, 0);
+        assert(!j.kind && !j.status && !j.causes);
+        reached(&ended.at, k);
+        turn(ctx);
+        turn(ctx);
+        assert(!hirsel_core_try_receive(p.ch.receiver, &note) && note == 9);
+        assert(next(p, 0, told) == sock);
+        char byte;
+        assert(recv(wire.near, &byte, 1, 0) == 1 && byte == 'a');
+    }
+    assert(!pthread_join(other, NULL));
+    free(cold);
+    wire.bytes = 0;
+    taken(ctx, sock);
+    drop_set(p);
+}
+
 static struct { Parked set; Word sock, task, told[2]; Point at; bool parks; } job;
 
 static void cancel_job(void) { hirsel_core_cancel(job.set.ctx, job.task); }
@@ -1515,6 +1602,7 @@ static uint8_t races(Word ctx, Word cfg, Word out) {
     crossings(ctx);
     unchanged(ctx);
     resting(ctx);
+    overlapping(ctx);
     cancels(ctx);
     listener_closes(ctx);
     reused(ctx);
