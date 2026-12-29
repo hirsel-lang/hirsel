@@ -134,6 +134,16 @@ fn next(
     expected: toolchain.RunnerAction,
     reply: toolchain.Response,
 ) -> toolchain.Progress waits {
+    step(mut session, plan, expected, reply, expected == toolchain.Cancel)
+}
+
+fn step(
+    mut session: toolchain.Session,
+    plan: toolchain.Plan,
+    expected: toolchain.RunnerAction,
+    reply: toolchain.Response,
+    cancel: bool,
+) -> toolchain.Progress waits {
     let c = clone(toolchain.cursor(session))
     let role = c.ticket.role
     let now = c.last_ms + 1
@@ -144,7 +154,7 @@ fn next(
         c.ticket.policy,
         frame(role),
         now,
-        expected == toolchain.Cancel,
+        cancel,
         scoped fn(row: toolchain.Cursor) -> bool waits {
             row.sequence == 1 && row.version > c.version
         },
@@ -158,6 +168,9 @@ fn next(
                 assert(row.phase == toolchain.Poll && octets == frame(role))
             } else {
                 assert(list.is_empty(octets))
+            }
+            if c.phase == toolchain.Reconcile(published: true) {
+                assert(action == toolchain.ReadDepot && row.phase == c.phase)
             }
             (now, clone(reply))
         },
@@ -191,7 +204,91 @@ fn finish(mut session: toolchain.Session, plan: toolchain.Plan) -> toolchain.Sta
 }
 
 @test
-fn publish_requires_admission_then_signed_depot_records() -> Result[(), ()] waits {
+fn records_cannot_acknowledge_an_upload() waits {
+    let ws = result.unwrap(toolchain.open(fixture()))
+    for role in [toolchain.Tester, toolchain.Builder] {
+        let op = if role == toolchain.Builder {
+            toolchain.Build(entry: "main")
+        } else {
+            toolchain.Test(first())
+        }
+        let p = result.unwrap(toolchain.plan(ws, request(take op)))
+        let mut s = start(p, role)
+        if role == toolchain.Builder {
+            let _ = next(mut s, p, toolchain.AdmissionProbe, http(204))
+        }
+        let refused = toolchain.Refused("unexpected runner reply")
+        assert(
+            next(mut s, p, toolchain.Submit, toolchain.Records([receipt()]))
+                == toolchain.Pending(toolchain.Delete(clone(refused)), 0),
+        )
+        assert(finish(mut s, p) == refused)
+    }
+}
+
+@test
+fn changed_policy_or_authority_durably_closes_an_active_attempt() waits {
+    let ws = result.unwrap(toolchain.open(fixture()))
+    let p = result.unwrap(toolchain.plan(ws, request(toolchain.Test(first()))))
+    let role = toolchain.Tester
+    let sub = submission(p, role)
+    for change_policy in [false, true] {
+        let mut s = start(p, role)
+        let _ = next(mut s, p, toolchain.Submit, http(202))
+        let mut policy = clone(sub.policy)
+        let auth = if change_policy {
+            policy.epoch += 1
+            permit(p, role)
+        } else {
+            toolchain.NoAuthority
+        }
+        let refused = toolchain.Refused("closed or changed session")
+        let mut expected = clone(toolchain.cursor(s))
+        expected.phase = toolchain.Closed(clone(refused))
+        expected.version += 1
+        let progress = toolchain.advance(
+            mut s,
+            p,
+            auth,
+            policy,
+            frame(role),
+            2,
+            false,
+            scoped fn(row: toolchain.Cursor) -> bool waits {
+                row == expected
+            },
+            scoped fn(
+                action: toolchain.RunnerAction,
+                row: toolchain.Cursor,
+                data: Bytes,
+            ) -> (u64, toolchain.Response) waits {
+                fail("exchange under changed authority")
+            },
+        )
+        let toolchain.Complete(ended) = progress else {
+            fail("changed session remained active")
+        }
+        assert(ended.status == refused && toolchain.cursor(s) == expected)
+        assert(result
+            .is_err(toolchain.resume(
+            p,
+            permit(p, role),
+            profile(role),
+            sub,
+            frame(role),
+            clone(expected),
+        )))
+    }
+}
+
+@test
+fn publish_requires_admission_then_signed_depot_records() waits {
+    for cancel in [false, true] {
+        published_build(cancel)
+    }
+}
+
+fn published_build(cancel: bool) waits {
     let ws = result.unwrap(toolchain.open(fixture()))
     let p = result.unwrap(toolchain.plan(ws, request(toolchain.Build(entry: "main"))))
     let mut s = start(p, toolchain.Builder)
@@ -213,14 +310,13 @@ fn publish_requires_admission_then_signed_depot_records() -> Result[(), ()] wait
     let toolchain.Pending(
         toolchain.Delete(_),
         0,
-    ) = next(mut s, p, toolchain.ReadDepot, records) else {
+    ) = step(mut s, p, toolchain.ReadDepot, records, cancel) else {
         fail("slot kept after reconciliation")
     }
     let toolchain.FreshExecuted(proof) = finish(mut s, p) else {
         fail("missing signed build")
     }
     assert(proof.signer == BUILDER_KEY && proof.executed == 1)
-    Ok(())
 }
 
 fn report(cached: bool, seed: Option[u64]) -> toolchain.Terminal {
