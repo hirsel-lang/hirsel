@@ -1117,12 +1117,11 @@ and [SQLite fixtures](https://github.com/hirsel-lang/sqlite/blob/main/VERIFICATI
 
 ## Contained foreign code
 
-FFI-10 to FFI-16 govern the **contained module**. Its code is
-shipped as one pinned sandboxed WebAssembly (Wasm) module, not as a static archive. The
-compiler ahead-of-time compiles that module to native machine code at build and embeds the
-compiled artifact in the output binary's native code section (FFI-15); at run time the embedded
-Wasmtime runtime loads that precompiled artifact — creating no writable executable pages and
-running no JIT or interpreter — and the module has no access to the process or the OS. Each
+FFI-10 to FFI-16 govern the **contained module**. Its code ships as one pinned,
+sandboxed WebAssembly (Wasm) module. Hirsel's [contained code generator](../../compiler/hirsel-contained-code/module.hirsel)
+compiles the validated program to native machine code at build time and embeds it in
+the output binary (FFI-15). The runtime loads that code without creating writable
+executable pages. The module has no direct access to the process or the OS. Each
 bodyless export header takes `Foreign[I]` and returns
 `Result[T, foreign.GuestStop]`. Handles use `foreign.Ptr[K]`. FFI-1 trusts an archive with the whole process. A contained module is trusted
 with nothing. Its time is bounded by the program's own `bound steps`, and its linear memory and
@@ -1196,9 +1195,8 @@ module imports, and both commands refuse rather than read `mut s: S` as a loan.
 **What containment promises.** A contained module runs in the program's process, beside its
 secrets (`Secret[T]`, TLS keys). Containment promises that the module reads and writes only its
 own linear memory and its loans. Its only host operations are the checked imports of FFI-12.
-Containment does not promise that the module cannot learn anything through timing: the guest has no clock, no threads and no
-shared memory, so it has no timer of its own, and Cranelift's heap Spectre mitigations stay on
-(FFI-15). Timing channels are outside the containment guarantee. A module that must not run beside the
+The guest has no clock, threads or shared memory, so it has no timer of its own.
+Timing channels are outside the containment guarantee. A module that must not run beside the
 program's secrets is not a case this section serves.
 
 ### FFI-11: A contained module is admitted by its pin and its shape
@@ -1215,7 +1213,7 @@ build. Sites and `P`, `F` and `S` are as in FFI-3.
 |---|---|
 | its SHA-256 equals the pin (first, before any byte is parsed) | `FFI-11: module F of P does not match its pin: expected sha256 E, found sha256 O` |
 | it starts with `\0asm` and has version 1: a core module, not a component (layer 1) | `FFI-11: module F of P is not a core WebAssembly module` |
-| it validates under exactly the **admitted features** (below), with Wasmtime's `wasmparser` at the pinned version (FFI-15) | `FFI-11: module F of P is not valid with the admitted features: D`, `D` being the validator's first error |
+| Hirsel's [contained Wasm validator](../../compiler/hirsel-code-admission/wasm.hirsel) accepts the module and its [function bodies](../../compiler/hirsel-code-admission/wasm_code.hirsel) under the **admitted features** below | `FFI-11: module F of P is not valid with the admitted features: D`, `D` being the validator's first error |
 | it defines one memory exported under its declared name `N`, or imports exactly the declared private memory (validation has already refused a second memory, a shared memory and a 64-bit memory) | `FFI-11: module F of P: X`, where `X` is `no memory`, `an imported memory` or `a memory not exported as N`, `missing declared memory import`, `incompatible private memory import` or `memory export name collision` |
 | every remaining import is a distinct function with an exact static binding, signature and checked body (FFI-12) | `FFI-11: module F of P imports (MOD, NAME): D` |
 | every defined function returns at most one result, since native code carries one result lane | `FFI-11: module F of P: function K returns unsupported lanes in T` |
@@ -1244,8 +1242,9 @@ table has one row per function import in binary order.
 
 **Admitted features.** Hirsel accepts the
 [WebAssembly 2.0 core instruction set](https://www.w3.org/TR/wasm-core-2/),
-tail calls and extended constants. Its validator excludes `GC_TYPES`, so
-`funcref` is the only reference type and `externref` is refused. Threads, shared
+tail calls and extended constants, with restrictions. Hirsel admits only
+`funcref` as a reference type. Untyped `select` accepts `i32`, `i64`, `f32` and
+`f64`. Hirsel requires typed `select` for `v128` and `funcref`. Threads, shared
 memory, atomics, relaxed SIMD, memory64, multi-memory, exception handling, GC,
 function references, stack switching, wide arithmetic, custom page sizes and
 components are outside the admitted set.
@@ -1256,8 +1255,12 @@ FFI-3 says for archives, and passes only the sealed bytes to the compiler (FFI-1
 
 ### FFI-12: The contained ABI
 
-**Calls.** A contained foreign function is called with Wasmtime's typed call on the calling
-task's own instance (FFI-13). Every contained export declares
+**Calls.** Hirsel's contained engine invokes the export with the signature
+checked at admission, on the instance selected by FFI-13. The
+[interpreter](../../compiler/hirsel-code-admission/wasm_run.hirsel) and the
+[native compilation path](../../compiler/hirsel-code-admission/wasm_program.hirsel)
+share the same function body decoder.
+Every contained export declares
 `Result[T, foreign.GuestStop]`, including explicit releases, unit exports,
 handle makers, stateless calls and import-free modules. Only T enters the
 Wasm signature, C declaration and ABI text. The export parameters
@@ -1472,7 +1475,7 @@ Refuse that combination before entry.
 Headers take no instance and cannot take or make handles.
 
 **Task.** A task's first call of a function of contained
-interface `I` instantiates `I`'s module in a new Wasmtime `Store` that belongs to the task.
+interface `I` creates an instance of `I`'s module for that task.
 Every later call by that task uses this **instance**, and no other task ever reaches it.
 Instantiation runs the selected initializer, if any. Its memory and fuel are charged to
 that first call, under the limit and step bound current at the call. A trap during
@@ -1558,9 +1561,9 @@ or one per element of a bulk table copy, fill, initialization or growth.
 A refused `table.grow` still costs fuel for the requested elements.
 `memory.grow` uses the byte admission rule above for its pages.
 
-**Fuel checks.** Fuel checks occur at function entry, loop headers and before
-bulk operations whose cost is dynamic or exceeds 128 fuel, as specified by
-[Wasmtime's `pre_translate_bulk_op`](https://docs.rs/crate/wasmtime-internal-cranelift/48.0.10/source/src/func_environ.rs#5002).
+**Fuel checks.** The [decoder](../../compiler/hirsel-code-admission/wasm_exec.hirsel)
+places fuel checks at function entry, loop headers and before bulk operations
+whose cost is dynamic or exceeds 128 fuel.
 A checked bulk operation must have its full fuel before it executes. A straight-line return
 or trap settles the charge under Bounds and FFI-14.
 
@@ -1634,31 +1637,23 @@ and its charged steps are deterministic for the same launch inputs within a buil
 
 ### FFI-14: Determinism, traps and replay
 
-**Determinism.** Every contained call is a function of these values: the module's bytes, the
-pinned Wasmtime and its configuration (FFI-15), the checked import closure,
+**Determinism.** Every contained call is a function of the module's bytes, the
+[engine and meter configuration](../../compiler/hirsel-code-admission/wasm_identity.hirsel) (FFI-15), the checked import closure,
 the instance's state, the arguments including host state, the Unit's budgets
 and its event order. The following engine rules preserve that property.
 
-- `cranelift_nan_canonicalization` is on. Wasmtime then canonicalizes NaNs, its docs say, "into
-  a particular, canonical NaN value", covering `f32`, `f64` and `v128`. In Wasmtime 48.0.10
-  that value is Cranelift's `Ieee32::NAN` and `Ieee64::NAN`: `0x7fc00000` and
-  `0x7ff8000000000000`, which are SEM-2's NaNs (`cranelift/codegen/src/nan_canonicalization.rs`,
-  `ir/immediates.rs`). A NaN result is still made canonical at the boundary, as FFI-5 says.
-- Relaxed SIMD and threads are refused by FFI-11, not made deterministic. Wasmtime's
-  deterministic-execution guide offers `relaxed_simd_deterministic` "at the cost of
-  performance" or turning the proposal off. Off is the smaller trusted surface.
+- Floating-point arithmetic that produces a NaN uses SEM-2's canonical value,
+  `0x7fc00000` for `f32` and `0x7ff8000000000000` for `f64`, including SIMD lanes.
+  The boundary also canonicalizes NaN results as FFI-5 requires.
+- FFI-11 refuses relaxed SIMD and threads.
 - Only the closed targets of FFI-12 execute. No callback has ambient inputs.
 - Fuel determines the work charged toward bounds and turn points (FFI-13).
-  `memory_init_cow` is off, because the guide warns that otherwise "instantiation can consume a different amount of fuel depending on
-  the host".
-- Growth is decided only by the program's limits. The guide warns that `memory.grow` may
-  otherwise "non-deterministically succeed or fail". Here a host refusal is a run stop, not an
-  answer (FFI-13).
+- The program's limits decide growth. A host refusal stops the run (FFI-13).
 
 **Guest stops.** On success return `Ok(value)`. An instruction trap during
 instantiation, initialization, loan-area execution or the export returns
 `Error(stop)`. In declaration order the `foreign.GuestStop` cases are
-`Unreachable` (Wasmtime `UnreachableCodeReached`), `MemoryOutOfBounds`,
+`Unreachable`, `MemoryOutOfBounds`,
 `TableOutOfBounds`, `IndirectCallToNull`, `BadSignature`, `IntegerOverflow`,
 `IntegerDivisionByZero`, `BadConversionToInteger`, `StackOverflow`,
 `RequestedExit(u32)` and `RequestedTrap`. The last two arise only from a
@@ -1671,7 +1666,7 @@ Settle fuel and check cancellation before publishing either result. Host and
 cleanup failures retain their cause and site. Cancellation, capacity,
 preflight, invalid protocol, bad loan areas and run stops retain their
 failure rules. `OutOfFuel` gives `OutOfTime` under a bound and
-`Fail("contained trap: out of fuel")` otherwise. Any other Wasmtime trap
+`Fail("contained trap: out of fuel")` otherwise. Any other engine trap
 requires a refused feature and aborts as a failed runtime invariant.
 
 **Fuel at a trap.** The engine's stored balance can lag a straight-line run.
@@ -1699,7 +1694,7 @@ string, or a recipe binding, like every other grant that is not `Foreign`. The g
 because one rule for `Foreign[I]` treats like things alike, and an ambient contained call would be
 the only call without a capability.
 
-### FFI-15: Wasmtime, compilation and caching
+### FFI-15: Contained compilation and caching
 
 The toolchain compiles contained modules for their selected target. The
 artifact carries the target CPU baseline, canonical NaN behavior and the
