@@ -1,5 +1,5 @@
 export {decodeDescribe, type Describe, type DescribeEntry, type DescribeHook, type DescribeHostEntry,
-  type DescribeHttpBinding, type DescribeSchema, type DescribeSlot} from './describe.js';
+  type DescribeHttpBinding, type DescribeRetention, type DescribeSchema, type DescribeSlot} from './describe.js';
 import type {EventTransport} from './client-api.js';
 import type {Describe, DescribeEntry, DescribeSlot} from './describe.js';
 import {equal, type CallOptions, type Subscription, type SubscriptionCodec} from './image.js';

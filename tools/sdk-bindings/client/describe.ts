@@ -48,6 +48,7 @@ class Reader {
     for (let i = 0; i < n; i++) items.push(read(i));
     return items;
   }
+  remaining() { return this.bytes.length - this.at; }
   done() { if (this.at !== this.bytes.length) malformed('trailing bytes'); }
 }
 
@@ -131,9 +132,26 @@ function slots(r: Reader): DescribeSlot[] {
   });
 }
 
+export type DescribeRetention =
+  | {readonly tag: 'Volatile'}
+  | {readonly tag: 'Cached'}
+  | {readonly tag: 'Pinnable'; readonly maxBytes: bigint};
+
+function retention(r: Reader): DescribeRetention {
+  if (r.remaining() === 0) return {tag: 'Cached'};
+  const tag = r.count();
+  if (tag === 0) return {tag: 'Volatile'};
+  if (tag === 2) {
+    const maxBytes = r.word();
+    if (maxBytes === 0n) malformed('retention max_bytes');
+    return {tag: 'Pinnable', maxBytes};
+  }
+  return malformed('retention tag');
+}
+
 interface Query {
   readonly slots: readonly DescribeSlot[];
-  readonly retention: {readonly tag: 'Cached'};
+  readonly retention: DescribeRetention;
 }
 type Binding =
   | {readonly kind: 'compute' | 'granted' | 'transact'}
@@ -178,8 +196,10 @@ function entry(r: Reader, index: number): DescribeEntry {
   }
   const value = schema(nested.blob());
   const rows = kind === 'room' ? new Reader(nested.blob()) : nested;
-  const query = {...common, result: value, slots: slots(rows), retention: {tag: 'Cached'} as const};
+  const listed = slots(rows);
   if (kind === 'room') rows.done();
+  const policy: DescribeRetention = kind === 'query' ? retention(nested) : {tag: 'Cached'};
+  const query = {...common, result: value, slots: listed, retention: policy};
   const binding: DescribeEntry = kind === 'query' ? {...query, kind, reads}
     : kind === 'event' ? {...query, kind, payload: schema(nested.blob())}
     : {...query, kind, room: {state: schema(nested.blob()), message: schema(nested.blob()),

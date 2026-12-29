@@ -3393,7 +3393,7 @@ export async function laws(codec, only, mutant, entries, http, corpus, generated
   };
   Object.assign(tests,signalLaws({signals:runtime.signals,setup,ready,want,bytes,row,complete,delta,batch,queueReply,settle,returned,entries,streamKey,Memory}));
   Object.assign(tests,tapLaws({runtime,setup,ready,settle,want,bytes,returned,batch,complete,row}));
-  Object.assign(tests,keptLaws({runtime,setup,ready,settle,wire:{want,batch,complete,delta,row,bytes}}));
+  Object.assign(tests,keptLaws({runtime,setup,ready,settle,wire:{want,batch,complete,delta,row,bytes,codec}}));
   if(corpus)Object.assign(tests,corpusTests({tap:runtime.tap,setup,ready,settle,streamKey,codec,corpus,caller,bytes,complete,delta,row,batch,want,returned,credential}));
   let cases=0;
   try {

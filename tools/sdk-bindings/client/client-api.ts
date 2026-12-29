@@ -31,7 +31,16 @@ export type State = 'Connecting' | 'Ready' | 'Backoff' | 'ConnectDenied' | 'Bind
 export interface Identity {digest: Uint8Array; target: string; n_place: bigint}
 // The generated bindings' `kind`, one per `want`. Only a transact call is stored, so only its
 // reply moves the stream position; a granted call's body is never re-sent once it may have run.
-export interface Stub { readonly argsMax?: bigint; readonly replyMax?: bigint; readonly key: string; readonly args: {decode(bytes: Uint8Array): unknown} }
+export type StubRetention =
+  | {readonly tag: 'Volatile'}
+  | {readonly tag: 'Cached'}
+  | {readonly tag: 'Pinnable'; readonly maxBytes: bigint};
+export interface Stub {
+  readonly argsMax?: bigint; readonly replyMax?: bigint; readonly key: string;
+  readonly args: {decode(bytes: Uint8Array): unknown};
+  readonly retention?: StubRetention;
+}
+export interface OfflineOptions { readonly release: readonly Artifact[] }
 export type EntryKind = 'compute' | 'transact' | 'query' | 'granted' | 'room' | 'event';
 // Each tuple gives the default and the largest exact value accepted by the host API.
 const clientFields = {
@@ -105,7 +114,7 @@ export interface Options {
   feeds?: FeedOptions;
   // The verified code this host boots offline: a pin names it and a cold reopen requires it. Without it
   // a pin answers Unsupported(offline-release) and no kept image reopens.
-  offline?: {readonly release: readonly Artifact[]};
+  offline?: OfflineOptions;
 }
 
 export class ClientError extends Error {

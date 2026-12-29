@@ -1,5 +1,12 @@
 pub type SlotKind: key + codec + send = Table() | Cell() | Log() | Groups() | SeqTable()
 
+// How a browser or client may retain a query's published view. Queries default to `Cached`
+// unless `retention` declares `Volatile` or `Pinnable(max_bytes)`.
+pub type QueryRetention: key + codec + shareable + send =
+    Volatile
+    | Cached
+    | Pinnable(max_bytes: u64)
+
 // `disclosed` publishes the slot's covers as its key boundaries (§3 "Coverage"). It is part of
 // the query key and Describe, and every slot starts opaque until `disclose` marks it.
 pub type SlotSchema: codec + shareable + send {
@@ -49,10 +56,11 @@ pub opaque type Slots[H: send]: send {
     numbers: Map[String, u16],
     // The key of the query these belong to, once registered.
     digest: Bytes,
+    retention: Option[QueryRetention],
 }
 
 pub fn slots[H: send]() -> Slots[H] {
-    Slots(declared: list.new(), numbers: map.new(), digest: list.new())
+    Slots(declared: list.new(), numbers: map.new(), digest: list.new(), retention: None)
 }
 
 fn declare_slot[H: send, K, V: codec](
@@ -340,6 +348,26 @@ pub fn disclose[H: send](mut s: Slots[H], name: String) -> Result[(), RegisterEr
     Ok(())
 }
 
+// Declares how clients may retain a query's published view. Only one retention policy may be
+// declared per query, and `Pinnable` requires a positive byte limit.
+pub fn retention[H: send](mut s: Slots[H], policy: QueryRetention) -> Result[(), RegisterError] {
+    if option.is_some(s.retention) {
+        return Error(AlreadyRegistered(clone(b"retention")))
+    }
+    if let Pinnable(max_bytes: 0u64) = policy {
+        return Error(Bounds)
+    }
+    s.retention = Some(policy)
+    Ok(())
+}
+
+fn slot_retention[H: send](s: Slots[H]) -> QueryRetention {
+    match s.retention {
+        Some(policy) => policy,
+        None => Cached,
+    }
+}
+
 fn canonical_http_key[K](
     ordered: std.codec.Key[K],
     value: std.codec.Codec[K],
@@ -370,7 +398,12 @@ pub fn seq_slot[H: send, V: codec](
 }
 
 fn map_slots[Outer: send, H: send](take input: Slots[H], select: fn(Outer) -> H) -> Slots[Outer] {
-    let Slots(declared: take definitions, numbers: take numbers, digest: take digest) = take input
+    let Slots(
+        declared: take definitions,
+        numbers: take numbers,
+        digest: take digest,
+        retention: retention,
+    ) = take input
     let mut declared: List[SlotDeclaration[Outer]] = list.with_capacity(list.len(definitions))
     for take definition in take definitions {
         let SlotDeclaration(
@@ -386,7 +419,7 @@ fn map_slots[Outer: send, H: send](take input: Slots[H], select: fn(Outer) -> H)
             SlotDeclaration(check: check, description: take description, bind: take projected),
         )
     }
-    Slots(declared: take declared, numbers: take numbers, digest: take digest)
+    Slots(declared: take declared, numbers: take numbers, digest: take digest, retention: retention)
 }
 
 fn bind_slots[H: send](s: Slots[H], h: H) -> Result[List[BoundSlot], RegisterError] {
@@ -907,19 +940,55 @@ fn slot_descriptions[H: send](s: Slots[H]) -> List[SlotSchema] {
     take descriptions
 }
 
-type QuerySchema = (Bytes, List[SlotSchema])
+type QuerySchemaPrefix = (Bytes, List[SlotSchema])
 
-fn decode_query_schema(raw: Bytes) -> Result[QuerySchema, std.codec.DecodeError] {
-    std.codec.decode((std.codec.of() : std.codec.Codec[QuerySchema]), raw)
+pub fn decode_query_schema(
+    raw: Bytes,
+) -> Result[(Bytes, List[SlotSchema], QueryRetention), std.codec.DecodeError] {
+    let mut at = 0u64
+    let codec: std.codec.Codec[QuerySchemaPrefix] = std.codec.of()
+    let (take value, take descriptions) = std.codec.take_with(raw, mut at, codec)?
+    if at == list.len(raw) {
+        return Ok((take value, take descriptions, Cached))
+    }
+    let tag_at = at
+    let policy = match std.codec.take_u32(raw, mut at)? {
+        0u32 => Volatile,
+        2u32 => {
+            let max_at = at
+            let max_bytes = std.codec.take_u64(raw, mut at)?
+            if max_bytes == 0u64 {
+                return Error(Invalid(max_at))
+            }
+            Pinnable(max_bytes: max_bytes)
+        },
+        _ => return Error(Invalid(tag_at)),
+    }
+    if at != list.len(raw) {
+        return Error(Trailing(at))
+    }
+    Ok((take value, take descriptions, policy))
 }
 
 pub fn encode_query_schema(
     take value: Bytes,
     take descriptions: List[SlotSchema],
+    policy: QueryRetention,
 ) -> Result[Bytes, std.codec.EncodeError] {
-    let codec: std.codec.Codec[QuerySchema] = std.codec.of()
+    let codec: std.codec.Codec[QuerySchemaPrefix] = std.codec.of()
     let mut result: Bytes = list.new()
     std.codec.encode(codec, mut result, (take value, take descriptions))?
+    match policy {
+        Cached => (),
+        Volatile => std.codec.put_u32(mut result, 0u32),
+        Pinnable(max_bytes: max_bytes) => {
+            if max_bytes == 0u64 {
+                return Error(CountOverflow(0u64))
+            }
+            std.codec.put_u32(mut result, 2u32)
+            std.codec.put_u64(mut result, max_bytes)
+        },
+    }
     Ok(take result)
 }
 
@@ -929,5 +998,5 @@ pub fn query_result_schema[H: send, R](
 ) -> Result[Bytes, std.codec.EncodeError] {
     let mut schema: Bytes = list.new()
     std.codec.schema(value, mut schema)?
-    encode_query_schema(take schema, slot_descriptions(s))
+    encode_query_schema(take schema, slot_descriptions(s), slot_retention(s))
 }

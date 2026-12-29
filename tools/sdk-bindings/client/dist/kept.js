@@ -25,6 +25,63 @@ import { decodeContent, encodeContent, normalizeContent } from './cover.js';
 /**
  * @typedef {{ readonly ref: CodeRef; readonly bytes: Uint8Array }} Artifact
  */
+/** Default code-cache bound in bytes when `openPlace` creates offline-enabled `BrowserStorage`. */
+export const DEFAULT_CODE_BYTES_MAX = 16 * 1024 * 1024;
+/** Builds one verified release `Artifact` from a module name and its bytes. */
+/**
+ * @param {string} name
+ * @param {Uint8Array} bytes
+ * @returns {Promise<Artifact>}
+ */
+export async function releaseArtifact(name, bytes) {
+    if (typeof name !== 'string' || !name.length)
+        throw new TypeError('InvalidArtifactName');
+    const copy = new Uint8Array(bytes);
+    return { ref: { name, bytes: copy.length, digest: await sha256(copy) }, bytes: copy };
+}
+/**
+ * Fetches and hashes release modules served under `base` into `Artifact[]` for `offline: {release}`.
+ * When `names` is omitted, reads `modules.json` under `base` and hashes every listed file.
+ */
+/**
+ * @param {string | URL} base
+ * @param {readonly string[]} [names]
+ * @param {typeof fetch} [fetcher]
+ * @returns {Promise<Artifact[]>}
+ */
+export async function fetchRelease(base, names, fetcher = fetch) {
+    const root = new URL(base);
+    /**
+     * @type {readonly string[]}
+     */
+    let files;
+    if (names !== undefined) {
+        files = names;
+    }
+    else {
+        const response = await fetcher(new URL('modules.json', root));
+        if (!response.ok)
+            throw new Error(`fetchRelease: modules.json returned HTTP ${response.status}`);
+        /**
+         * @type {unknown}
+         */
+        const parsed = await response.json();
+        if (!Array.isArray(parsed) || parsed.some(item => typeof item !== 'string' || !item.length)) {
+            throw new Error('fetchRelease: invalid modules.json');
+        }
+        files = (/**
+         * @type {string[]}
+         */
+        (parsed));
+    }
+    const unique = [...new Set(files)].sort();
+    return Promise.all(unique.map(async (name) => {
+        const response = await fetcher(new URL(name, root));
+        if (!response.ok)
+            throw new Error(`fetchRelease: ${name} returned HTTP ${response.status}`);
+        return releaseArtifact(name, new Uint8Array(await response.arrayBuffer()));
+    }));
+}
 /**
  * @typedef {'eligible' | 'suspended' | 'revoked'} KeptState
  */

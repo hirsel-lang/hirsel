@@ -364,8 +364,8 @@ pub fn browser_place_js() -> String {
     string.push_replaced(
         mut out,
         place_js(),
-        "import {BrowserStorage} from '../client/durable-browser.js';\\nimport {assertPlaceHttpDestination, placeHttpPrefix} from '../client/delivery.js';\\nimport {Client, ClientError} from '../client/live.js';",
-        "import {BrowserStorage, Client, ClientError, assertPlaceHttpDestination, placeHttpPrefix} from '../client/client.js';",
+        "import {BrowserStorage} from '../client/durable-browser.js';\\nimport {assertPlaceHttpDestination, placeHttpPrefix} from '../client/delivery.js';\\nimport {Client, ClientError, DEFAULT_CODE_BYTES_MAX, fetchRelease} from '../client/live.js';",
+        "import {BrowserStorage, Client, ClientError, DEFAULT_CODE_BYTES_MAX, assertPlaceHttpDestination, fetchRelease, placeHttpPrefix} from '../client/client.js';",
     )
     take out
 }

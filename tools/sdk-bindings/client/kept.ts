@@ -17,6 +17,46 @@ export interface Basis {
 }
 export interface CodeRef { readonly name: string; readonly digest: Uint8Array; readonly bytes: number }
 export interface Artifact { readonly ref: CodeRef; readonly bytes: Uint8Array }
+
+/** Default code-cache bound in bytes when `openPlace` creates offline-enabled `BrowserStorage`. */
+export const DEFAULT_CODE_BYTES_MAX = 16 * 1024 * 1024;
+
+/** Builds one verified release `Artifact` from a module name and its bytes. */
+export async function releaseArtifact(name: string, bytes: Uint8Array): Promise<Artifact> {
+  if (typeof name !== 'string' || !name.length) throw new TypeError('InvalidArtifactName');
+  const copy = new Uint8Array(bytes);
+  return {ref: {name, bytes: copy.length, digest: await sha256(copy)}, bytes: copy};
+}
+
+/**
+ * Fetches and hashes release modules served under `base` into `Artifact[]` for `offline: {release}`.
+ * When `names` is omitted, reads `modules.json` under `base` and hashes every listed file.
+ */
+export async function fetchRelease(
+  base: string | URL,
+  names?: readonly string[],
+  fetcher: typeof fetch = fetch,
+): Promise<Artifact[]> {
+  const root = new URL(base);
+  let files: readonly string[];
+  if (names !== undefined) {
+    files = names;
+  } else {
+    const response = await fetcher(new URL('modules.json', root));
+    if (!response.ok) throw new Error(`fetchRelease: modules.json returned HTTP ${response.status}`);
+    const parsed: unknown = await response.json();
+    if (!Array.isArray(parsed) || parsed.some(item => typeof item !== 'string' || !item.length)) {
+      throw new Error('fetchRelease: invalid modules.json');
+    }
+    files = parsed as string[];
+  }
+  const unique = [...new Set(files)].sort();
+  return Promise.all(unique.map(async name => {
+    const response = await fetcher(new URL(name, root));
+    if (!response.ok) throw new Error(`fetchRelease: ${name} returned HTTP ${response.status}`);
+    return releaseArtifact(name, new Uint8Array(await response.arrayBuffer()));
+  }));
+}
 export type KeptState = 'eligible' | 'suspended' | 'revoked';
 // One image record with its keep bit set. The header names its content by digest, so a
 // progress-only refresh rewrites the header alone. A revoked header holds no content.

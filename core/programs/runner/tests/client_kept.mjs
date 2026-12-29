@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
-import {mkdtemp, readdir, readFile, rm, stat, unlink, writeFile} from 'node:fs/promises';
-import {tmpdir} from 'node:os';
+import {once} from 'node:events';
+import {createServer} from 'node:http';
+import {access, mkdtemp, readdir, readFile, rm, stat, unlink, writeFile} from 'node:fs/promises';
+import {homedir, tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {pathToFileURL} from 'node:url';
 
 // Kept images on a real Node installation directory. Every expectation is read back from the
 // directory or from a fresh driver, never from the object that wrote it.
@@ -584,6 +587,368 @@ export function keptLaws({runtime, setup, ready, settle, wire}) {
       assert.deepEqual(await h.client.kept.list(h.caller), []);
       await h.client.close();
     } finally { await cleanup(); }
+  };
+
+  // Declared retention on stubs governs both direct `client.pin()` and `local(handle).pin()`:
+  // Pinnable enforces its declared bound (never raised to fit), Cached refuses pins, Volatile
+  // refuses pins and stores no ordinary snapshots, and a release mismatch refuses cold reopen.
+  tests.kept_declared_retention_stub_enforcement = async () => {
+    try {
+      const qPin = {...want, identity: bytes(10), recovery: {tag: 'None'}};
+      const qSmall = {...want, identity: bytes(11), recovery: {tag: 'None'}};
+      const qCached = {...want, identity: bytes(12), recovery: {tag: 'None'}};
+      const qVol = {...want, identity: bytes(13), recovery: {tag: 'None'}};
+      const dummyArg = {decode: x => x};
+      const stubs = [
+        {key: 'm/op', args: dummyArg},
+        {key: 'm/pin', args: dummyArg, retention: {tag: 'Pinnable', maxBytes: 4096n}},
+        {key: 'm/small', args: dummyArg, retention: {tag: 'Pinnable', maxBytes: 12n}},
+        {key: 'm/cached', args: dummyArg, retention: {tag: 'Cached'}},
+        {key: 'm/vol', args: dummyArg, retention: {tag: 'Volatile'}},
+      ];
+      const wants = [want, qPin, qSmall, qCached, qVol];
+      const kinds = ['transact', 'query', 'query', 'query', 'query'];
+      // Verify `fetchRelease` discovers modules from `modules.json` and hashes every artifact.
+      const filesMap = new Map([
+        ['modules.json', JSON.stringify(['entries.js', 'place.js'])],
+        ['entries.js', 'export const release = 1;'],
+        ['place.js', 'export function openPlace() {}'],
+      ]);
+      const fetched = await runtime.fetchRelease('https://app.test/sdk/', undefined, async input => {
+        const name = new URL(String(input)).pathname.split('/').at(-1);
+        const body = filesMap.get(name);
+        return body === undefined ? new Response(null, {status: 404}) : new Response(body, {status: 200});
+      });
+      assert.deepEqual(fetched.map(a => a.ref.name), ['entries.js', 'place.js']);
+      const otherRelease = [await runtime.releaseArtifact('entries.js', new TextEncoder().encode('export const release = 2;'))];
+
+      const openHost = async (extra = {}) => {
+        const dir = await mkdtemp(join(tmpdir(), 'hirsel-kept-'));
+        roots.push(dir);
+        crypto.subtle.digest = (...args) => track(SubtleCrypto.prototype.digest.apply(crypto.subtle, args));
+        const h = await setup(extra.storage, {
+          wants, kinds, stubs, offline: {release: extra.release ?? fetched},
+          prepare: server => { server.revision = new Uint8Array(32).fill(5); extra.prepare?.(server); },
+        });
+        if (!extra.storage) {
+          h.storage.durability = 'crash';
+          h.storage.kept = tracked(new runtime.NodeKept(dir, join(dir, 'images'), 1 << 16));
+        }
+        if (extra.online !== false) await ready(h);
+        h.dir = dir;
+        return h;
+      };
+
+      const h = await openHost();
+      const subFor = (client, q, retention) => {
+        const handle = client.subscribe(q, bytes(1), undefined,
+          {query: {want: q, slots: [{name: 0}], retention}, args: undefined, codec: {}});
+        const feed = client.feeds.feed(handle);
+        return {handle, feed};
+      };
+      const vPin = subFor(h.client, qPin, stubs[1].retention);
+      const vSmall = subFor(h.client, qSmall, stubs[2].retention);
+      const vCached = subFor(h.client, qCached, stubs[3].retention);
+      const vVol = subFor(h.client, qVol, stubs[4].retention);
+      await emit(h, batch(1n, [
+        complete(0, [row(0, 1, 71)], bytes(91)),
+        complete(1, [row(0, 1, 72)], bytes(92)),
+        complete(2, [row(0, 1, 73)], bytes(93)),
+        complete(3, [row(0, 1, 74)], bytes(94)),
+      ]));
+      await disk();
+      assert.deepEqual(h.client.currentCaller, h.storage.raw.caller);
+      await h.client.kept.setOffline(h.client.currentCaller, 'allow');
+
+      // 1. Undeclared (`Cached`) view refuses both `view.pin()` and direct `client.pin(handle, big)`.
+      assert.deepEqual(await vCached.feed.pin(), {tag: 'Refused'});
+      assert.deepEqual(await h.client.pin(vCached.handle, 1 << 20), {tag: 'Refused', reason: 'NotPinnable'});
+      assert.deepEqual(await h.client.pin(vCached.handle), {tag: 'Refused', reason: 'NotPinnable'});
+
+      // 2. `Volatile` view refuses pins AND stores no ordinary snapshot.
+      assert.deepEqual(await vVol.feed.pin(), {tag: 'Refused'});
+      assert.deepEqual(await h.client.pin(vVol.handle, 1 << 20), {tag: 'Refused', reason: 'NotPinnable'});
+      const volKey = await runtime.imageKey(h.client.currentCaller, qVol, bytes(1));
+      assert.equal(h.storage.images.has(volKey), false, 'Volatile query must not store an ordinary snapshot');
+
+      // 3. `Pinnable(maxBytes: 12n)` refuses over-size image and NEVER raises its limit to fit.
+      const smallView = await vSmall.feed.pin();
+      assert.deepEqual([smallView.tag, smallView.available], ['Capacity', 12n]);
+      const smallDirect = await h.client.pin(vSmall.handle, 1 << 20);
+      assert.deepEqual([smallDirect.tag, smallDirect.available], ['Capacity', 12]);
+      const smallDefault = await h.client.pin(vSmall.handle);
+      assert.deepEqual([smallDefault.tag, smallDefault.available], ['Capacity', 12]);
+      assert.deepEqual(await headers(h), [], 'refused pins write no kept headers');
+
+      // 4. Declared `Pinnable(maxBytes: 4096n)` pins with no explicit maxBytes and survives offline restart.
+      const okDirect = await h.client.pin(vPin.handle);
+      assert.equal(okDirect.tag, 'Ready');
+      const okView = await vPin.feed.pin();
+      assert.equal(okView.tag, 'Ready');
+      assert.equal((await h.client.kept.list(h.client.currentCaller)).length, 1);
+      await h.client.close();
+
+      // 5. Cold restart with mismatched release refuses to reopen and leaves the record intact.
+      const wrong = await openHost({storage: h.storage, online: false, release: otherRelease, prepare: s => { s.welcome = false; }});
+      const wrongSub = subFor(wrong.client, qPin, stubs[1].retention);
+      await disk();
+      assert.deepEqual(wrongSub.handle.value(), {tag: 'Pending'}, 'mismatched release reopens nothing');
+      assert.equal((await wrong.client.kept.list(h.storage.raw.caller)).length, 1, 'mismatched release leaves kept record');
+      await wrong.client.close();
+
+      // 6. Cold restart with matching release and no network opens the saved view; Volatile stays empty.
+      const cold = await openHost({storage: h.storage, online: false, release: fetched, prepare: s => { s.welcome = false; }});
+      const coldPin = subFor(cold.client, qPin, stubs[1].retention);
+      const coldVol = subFor(cold.client, qVol, stubs[4].retention);
+      await disk();
+      assert.deepEqual(coldPin.handle.value(), {tag: 'Ready', value: bytes(91)});
+      assert.deepEqual(coldPin.handle.get(0, bytes(1)), {tag: 'Ready', value: row(0, 1, 71)});
+      assert.deepEqual([coldPin.feed.current().tag, coldPin.feed.current().basis.freshness], ['Ready', 'saved']);
+      assert.deepEqual(coldVol.handle.value(), {tag: 'Pending'}, 'Volatile reopens nothing');
+      await cold.client.close();
+    } finally { await cleanup(); }
+  };
+
+  // Real Chromium browser App using `BrowserStorage`, Service Worker, `fetchRelease` (`modules.json`)
+  // and `Client.open` with `offline: {release}`: opens a saved view with no network after a restart,
+  // and refuses undeclared views, views over their declared size limit, and mismatched releases.
+  tests.kept_browser_app_offline_reopen = async () => {
+    const pwCandidates = [
+      process.env.PLAYWRIGHT_CORE,
+      join(homedir(), '.cache', 'hirsel', 'n1', 'node_modules', 'playwright-core', 'index.mjs'),
+      join(homedir(), '.cache', 'hirsel', 'n1', 'node_modules', 'playwright-core', 'index.js'),
+    ].filter(Boolean);
+    let pwPath = null;
+    for (const p of pwCandidates) {
+      try { await access(p); pwPath = p; break; } catch {}
+    }
+    if (!pwPath) {
+      console.error('client kept_browser_app_offline_reopen: SKIP (playwright-core not installed)');
+      return;
+    }
+    const {chromium} = await import(pathToFileURL(pwPath).href);
+    const frameCodec = wire.codec;
+    const revision = new Uint8Array(32).fill(9);
+    const browserCaller = {issuer: 1, subject: new Uint8Array(16).fill(11)};
+
+    // Minimal RFC 6455 binary WebSocket frame encoder/decoder for `hirsel.17`.
+    const wsSend = (sock, payload) => {
+      const len = payload.length;
+      const head = len < 126 ? Buffer.from([0x82, len])
+        : len < 65536 ? Buffer.from([0x82, 126, len >> 8, len & 0xff])
+        : Buffer.from([0x82, 127, 0, 0, 0, 0, (len >>> 24) & 0xff, (len >>> 16) & 0xff, (len >>> 8) & 0xff, len & 0xff]);
+      sock.write(Buffer.concat([head, Buffer.from(payload)]));
+    };
+    const attachWs = (sock, onMessage) => {
+      let buf = Buffer.alloc(0);
+      sock.on('data', chunk => {
+        buf = Buffer.concat([buf, chunk]);
+        while (buf.length >= 2) {
+          const opcode = buf[0] & 0x0f, masked = (buf[1] & 0x80) !== 0;
+          let len = buf[1] & 0x7f, off = 2;
+          if (len === 126) { if (buf.length < 4) return; len = buf.readUInt16BE(2); off = 4; }
+          else if (len === 127) { if (buf.length < 10) return; len = Number(buf.readBigUInt64BE(2)); off = 10; }
+          const need = off + (masked ? 4 : 0) + len;
+          if (buf.length < need) return;
+          const payload = Buffer.allocUnsafe(len);
+          if (masked) {
+            const mask = buf.subarray(off, off + 4);
+            for (let i = 0; i < len; i++) payload[i] = buf[off + 4 + i] ^ mask[i & 3];
+          } else buf.copy(payload, 0, off, off + len);
+          buf = buf.subarray(need);
+          if (opcode === 8) { sock.end(); return; }
+          if (opcode === 9) { sock.write(Buffer.concat([Buffer.from([0x8a, payload.length]), payload])); continue; }
+          if (opcode === 2) onMessage(new Uint8Array(payload));
+        }
+      });
+    };
+
+    const swScript = `
+self.addEventListener('activate', e => e.waitUntil(self.clients.claim()));
+self.addEventListener('fetch', e => e.respondWith((async () => {
+  const cache = await caches.open('kept-app-v1');
+  const saved = await cache.match(e.request);
+  if (saved) return saved;
+  const resp = await fetch(e.request);
+  await cache.put(e.request, resp.clone());
+  return resp;
+})()));
+`;
+    const sdkModules = ['entries.js'];
+    const entriesModule = `
+export const wants = [
+  {identity: new Uint8Array([21]), args_fp: 1n, result_fp: 2n, recovery: {tag: 'None'}},
+  {identity: new Uint8Array([22]), args_fp: 1n, result_fp: 2n, recovery: {tag: 'None'}},
+  {identity: new Uint8Array([23]), args_fp: 1n, result_fp: 2n, recovery: {tag: 'None'}},
+];
+export const kinds = ['query', 'query', 'query'];
+export const stubs = [
+  {key: 'app/pinnable', args: {decode: x => x}, retention: {tag: 'Pinnable', maxBytes: 4096n}},
+  {key: 'app/small', args: {decode: x => x}, retention: {tag: 'Pinnable', maxBytes: 12n}},
+  {key: 'app/cached', args: {decode: x => x}, retention: {tag: 'Cached'}},
+];
+`;
+    const server = createServer(async (req, res) => {
+      try {
+        if (req.url === '/') { res.setHeader('Content-Type', 'text/html'); return res.end('<!doctype html><title>KeptApp</title>'); }
+        if (req.url === '/sw.js') { res.setHeader('Content-Type', 'text/javascript'); return res.end(swScript); }
+        if (req.url === '/sdk/modules.json') { res.setHeader('Content-Type', 'application/json'); return res.end(JSON.stringify(sdkModules)); }
+        if (req.url === '/sdk/entries.js') { res.setHeader('Content-Type', 'text/javascript'); return res.end(entriesModule); }
+        if (req.url?.startsWith('/client/') && /^\/client\/(protocol\/)?[\w.-]+\.js$/.test(req.url)) {
+          const data = await readFile(join(runtime.dir, req.url.slice('/client/'.length)));
+          res.setHeader('Content-Type', 'text/javascript');
+          return res.end(data);
+        }
+        res.writeHead(404).end();
+      } catch { res.writeHead(500).end(); }
+    });
+    const sockets = new Set();
+    server.on('upgrade', (req, sock) => {
+      sockets.add(sock);
+      sock.on('close', () => sockets.delete(sock));
+      const key = req.headers['sec-websocket-key'];
+      const accept = createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+      sock.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\nSec-WebSocket-Protocol: hirsel.17\r\n\r\n`);
+      let epoch = 1n;
+      attachWs(sock, raw => {
+        const f = frameCodec.decode(raw);
+        if (f.tag === 'Hello') {
+          wsSend(sock, frameCodec.encode({tag: 'Welcome', values: [
+            browserCaller, epoch++, {calls: 8n, byte_count: 262144n, share_calls: 0, share_bytes: 0n},
+            262144, 262144n, revision, 'kept-app', 1024n, 14000000n, 5184000000n,
+            {hi: 0n, lo: 0n}, 0, {item_bytes: 262132, positions: 64, retained_bytes: 262144n},
+          ]}));
+          for (const _ of f.values[0]) wsSend(sock, frameCodec.encode({tag: 'Placed', value: {tag: 'Ready', value: 0}}));
+        } else if (f.tag === 'Subscribe') {
+          const [handle, slot] = f.values;
+          const val = slot === 0 ? bytes(101) : slot === 1 ? bytes(102) : bytes(103);
+          const rowVal = slot === 0 ? bytes(7, 7) : bytes(8, 8, 8, 8, 8, 8, 8, 8, 8, 8);
+          wsSend(sock, frameCodec.encode(batch(1n, [complete(handle, [row(0, 1, rowVal[0])], val)])));
+        }
+      });
+    });
+
+    let browser;
+    try {
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      const origin = `http://127.0.0.1:${server.address().port}`;
+      const wsUrl = `ws://127.0.0.1:${server.address().port}/app`;
+      browser = await chromium.launch();
+      const context = await browser.newContext();
+      const page = await context.newPage();
+      await page.goto(origin);
+      await page.evaluate(async () => {
+        await navigator.serviceWorker.register('/sw.js');
+        await navigator.serviceWorker.ready;
+        if (!navigator.serviceWorker.controller) await new Promise(r => { navigator.serviceWorker.oncontrollerchange = r; });
+      });
+      await page.reload();
+
+      const bootApp = async ({wsUrl, offline, mismatch}) => {
+        const {Client, DEFAULT_CODE_BYTES_MAX, fetchRelease, releaseArtifact} = await import('/client/live.js');
+        const {BrowserStorage} = await import('/client/durable-browser.js');
+        const {local} = await import('/client/local.js');
+        const {wants, kinds, stubs} = await import('/sdk/entries.js');
+        const release = mismatch
+          ? [await releaseArtifact('entries.js', new TextEncoder().encode('// mismatched release'))]
+          : await fetchRelease(new URL('/sdk/', location.href));
+        const storage = new BrowserStorage('kept-app-install', {codeBytesMax: DEFAULT_CODE_BYTES_MAX});
+        const client = await Client.open({
+          url: wsUrl, storage, crashDurable: true, wants, kinds, stubs,
+          credential: async () => new Uint8Array([1, 2, 3, 4]),
+          offline: {release},
+        });
+        try {
+          const openView = idx => {
+            const handle = client.subscribe(wants[idx], new Uint8Array([1]),
+              {value: x => x, slot: () => 'items', row: r => r.value, key: (_s, k) => k},
+              {query: {want: wants[idx], slots: [{name: 'items', kind: 'table', disclosed: true}], retention: stubs[idx].retention},
+                args: undefined, codec: {key: (_s, k) => k, row: (_s, _k, r) => r}});
+            return {handle, feed: local(handle)};
+          };
+          const pinV = openView(0);
+          const smallV = openView(1);
+          const cachedV = openView(2);
+          const seen = [];
+          await new Promise((resolve, reject) => {
+            const timer = setTimeout(() => reject(new Error('App view did not settle')), 10000);
+            const done = () => { clearTimeout(timer); setTimeout(resolve, offline ? 300 : 50); };
+            pinV.feed.watch(s => s.rows('items').map(rows => [...rows[0]]), undefined, row => {
+              if (row.tag === 'Ready') {
+                seen.push({freshness: row.observation.basis.freshness, value: row.observation.value});
+                if (!offline && row.observation.basis.freshness === 'live') done();
+              }
+            });
+            if (offline) {
+              const check = () => { if (client.state === 'Backoff') done(); };
+              client.observeState(check);
+              check();
+            }
+          });
+          if (!offline) {
+            await new Promise(resolve => {
+              const ok = () => smallV.handle.value().tag === 'Ready' && cachedV.handle.value().tag === 'Ready';
+              if (ok()) return resolve();
+              const stop = client.observe(() => { if (ok()) { stop(); resolve(); } });
+            });
+            await client.kept.setOffline(client.currentCaller, 'allow');
+            const pinOk = await client.pin(pinV.handle);
+            const pinViewOk = await pinV.feed.pin();
+            const pinSmall = await client.pin(smallV.handle, 1 << 20);
+            const pinSmallView = await smallV.feed.pin();
+            const pinCached = await client.pin(cachedV.handle, 1 << 20);
+            const pinCachedView = await cachedV.feed.pin();
+            const kept = (await client.kept.list(client.currentCaller)).length;
+            return {
+              seen, kept,
+              pinOk: pinOk.tag, pinViewOk: pinViewOk.tag,
+              pinSmall: {tag: pinSmall.tag, available: pinSmall.available},
+              pinSmallView: {tag: pinSmallView.tag, available: Number(pinSmallView.available)},
+              pinCached, pinCachedView,
+            };
+          }
+          const kept = (await client.kept.list(client.currentCaller)).length;
+          return {seen, kept, state: client.state};
+        } finally {
+          await client.close();
+        }
+      };
+
+      const online = await page.evaluate(bootApp, {wsUrl, offline: false, mismatch: false});
+      assert.deepEqual(online.seen.at(-1), {freshness: 'live', value: [7]});
+      assert.equal(online.pinOk, 'Ready');
+      assert.equal(online.pinViewOk, 'Ready');
+      assert.deepEqual(online.pinSmall, {tag: 'Capacity', available: 12});
+      assert.deepEqual(online.pinSmallView, {tag: 'Capacity', available: 12});
+      assert.deepEqual(online.pinCached, {tag: 'Refused', reason: 'NotPinnable'});
+      assert.deepEqual(online.pinCachedView, {tag: 'Refused'});
+      assert.equal(online.kept, 1);
+
+      // Tear down page and server completely, then restart with ZERO network.
+      await page.close();
+      for (const s of sockets) s.destroy();
+      await new Promise(resolve => server.close(resolve));
+
+      await context.setOffline(true);
+      const offlinePage = await context.newPage();
+      const resp = await offlinePage.goto(origin);
+      assert.ok(resp.fromServiceWorker(), 'restarted page must load from Service Worker offline');
+
+      const mismatched = await offlinePage.evaluate(bootApp, {wsUrl, offline: true, mismatch: true});
+      assert.deepEqual(mismatched.seen, [], 'mismatched release must not reopen saved view');
+      assert.equal(mismatched.kept, 1, 'mismatched release must keep record intact');
+
+      const saved = await offlinePage.evaluate(bootApp, {wsUrl, offline: true, mismatch: false});
+      assert.ok(saved.seen.length > 0, 'matching release offline restart must open saved view');
+      assert.deepEqual(saved.seen.at(-1), {freshness: 'saved', value: [7]});
+      assert.equal(saved.kept, 1);
+    } finally {
+      await browser?.close();
+      for (const s of sockets) s.destroy();
+      if (server.listening) await new Promise(resolve => server.close(resolve));
+      await cleanup();
+    }
   };
   return tests;
 }

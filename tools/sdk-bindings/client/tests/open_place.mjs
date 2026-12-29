@@ -178,3 +178,26 @@ await assert.rejects(openPlace('/hirsel', {credential: auth, http: {url: 'https:
   {code: 'InvalidPlaceOrigin'});
 await assert.rejects(openPlace(placePath, {credential: auth, http: {url: 'https://place.test/place/other/hirsel'}}),
   {code: 'InvalidPlaceOrigin'});
+
+// Offline option enables BrowserStorage code cache automatically and forwards release artifacts.
+const artifact = {ref: {name: 'entries.js', bytes: 2, digest: new Uint8Array(32).fill(1)}, bytes: Uint8Array.of(1, 2)};
+let seenOffline;
+Client.open = async ({offline, storage}) => {
+  seenOffline = {offline, codeBytesMax: storage.kept?.codeBytesMax ?? 0};
+  return {
+    ...connection,
+    currentCaller: {issuer: 1, subject: new Uint8Array(16).fill(5)},
+    kept: {tag: 'kept-proxy'},
+    pin: async (handle, maxBytes) => ({tag: 'Ready', handle, maxBytes}),
+    switchCaller: async next => { calls.push(['switchCaller', next.issuer]); },
+  };
+};
+const offlinePlace = await openPlace(placePath, {credential: auth, http: httpOptions, offline: {release: [artifact]}});
+assert.deepEqual(seenOffline.offline, {release: [artifact]});
+assert.ok(seenOffline.codeBytesMax > 0);
+assert.deepEqual(offlinePlace.currentCaller, {issuer: 1, subject: new Uint8Array(16).fill(5)});
+assert.deepEqual(offlinePlace.kept, {tag: 'kept-proxy'});
+assert.deepEqual(await offlinePlace.pin('h', 64), {tag: 'Ready', handle: 'h', maxBytes: 64});
+await offlinePlace.switchCaller({issuer: 7, subject: new Uint8Array(16).fill(9)});
+assert.deepEqual(calls.at(-1), ['switchCaller', 7]);
+await offlinePlace.close();

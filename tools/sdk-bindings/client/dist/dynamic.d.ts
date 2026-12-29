@@ -1,4 +1,4 @@
-export { decodeDescribe, type Describe, type DescribeEntry, type DescribeHook, type DescribeHostEntry, type DescribeHttpBinding, type DescribeSchema, type DescribeSlot } from './describe.js';
+export { decodeDescribe, type Describe, type DescribeEntry, type DescribeHook, type DescribeHostEntry, type DescribeHttpBinding, type DescribeRetention, type DescribeSchema, type DescribeSlot } from './describe.js';
 import type { EventTransport } from './client-api.js';
 import type { Describe } from './describe.js';
 import { type CallOptions, type Subscription } from './image.js';

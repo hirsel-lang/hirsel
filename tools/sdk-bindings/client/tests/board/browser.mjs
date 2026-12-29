@@ -48,26 +48,18 @@ const server = createServer(({url, headers}, res) => {
 // IndexedDB without one, `memory` is MemoryStorage. `release` is the verified code the host boots
 // offline: the served generated module, none, or bytes that are not the served module.
 async function boot({url, token, offline = false, storage: kind = 'kept', release: code = 'served', watchMs = 0}) {
-  const {BrowserStorage, Client, MemoryStorage, local} = await import('/client/client.js');
+  const {BrowserStorage, Client, MemoryStorage, local, releaseArtifact} = await import('/client/client.js');
   const {bind, identity, kind: kinds, stub, want} = await import('/generated/entries.js');
-  const artifact = async (name, bytes) => ({ref: {name, bytes: bytes.length,
-    digest: new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))}, bytes});
   const served = new Uint8Array(await (await fetch('/generated/entries.js')).arrayBuffer());
   const release = code === 'none' ? undefined
-    : [await artifact('entries.js', code === 'served' ? served : new TextEncoder().encode('// another release'))];
+    : [await releaseArtifact('entries.js', code === 'served' ? served : new TextEncoder().encode('// another release'))];
   const storage = kind === 'memory' ? new MemoryStorage()
     : new BrowserStorage('board', kind === 'kept' ? {codeBytesMax: 1 << 20} : {});
   const client = await Client.open({url, storage, crashDurable: kind !== 'memory', wants: want, kinds, stubs: stub, identity,
     credential: async () => Uint8Array.from(token), ...(release && {offline: {release}})});
-  // The board declares its own views Pinnable, as the Node laws do; the generator says Cached.
-  const pinnable = new Proxy(client, {get(target, key) {
-    if (key === 'subscribe') return (w, a, d, feed) =>
-      target.subscribe(w, a, d, feed && {...feed, query: {...feed.query, retention: {tag: 'Pinnable', maxBytes: 1n << 20n}}});
-    const value = Reflect.get(target, key, target);
-    return typeof value === 'function' ? value.bind(target) : value;
-  }});
   try {
-    const handle = bind(pinnable).subscribeDecoded.modules.main.entries.board_tally(1n);
+    const bound = bind(client);
+    const handle = bound.subscribeDecoded.modules.main.entries.board_tally(1n);
     const view = local(handle);
     const seen = [], states = [];
     const select = s => s.rows('tallies').map(rows => rows[0].value.value.value);
@@ -88,14 +80,29 @@ async function boot({url, token, offline = false, storage: kind = 'kept', releas
         settle();
       }
     });
-    const caller = kind === 'memory' ? null : (await storage.read())?.caller ?? null;
+    const caller = client.currentCaller;
     if (!offline && caller && kind === 'kept') await client.kept.setOffline(caller, 'allow');
-    const pin = await client.pin(handle, 1 << 20);
+    const pin = await client.pin(handle);
     const viewPin = await view.pin();
+    const overLimit = await client.pin(handle, 4);
+    let undeclaredPin = null;
+    if (!offline && kind === 'kept' && code === 'served') {
+      const effects = bound.subscribeDecoded.modules.main.entries.board_effects(undefined);
+      const effectsView = local(effects);
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('effects did not settle')), 10000);
+        const done = () => { clearTimeout(timer); resolve(); };
+        if (effects.value().tag === 'Ready') return done();
+        const stopEffects = client.observe(() => { if (effects.value().tag === 'Ready') { stopEffects(); done(); } });
+      });
+      undeclaredPin = {direct: await client.pin(effects, 1 << 20), view: await effectsView.pin()};
+      effectsView.close();
+    }
     const kept = caller ? (await client.kept.list(caller)).map(h => ({pin: h.pin, state: h.state})) : [];
     const result = {id: kind === 'memory' ? null : (await storage.read()).installation, kept, seen, states, state: client.state,
       pin: pin.tag === 'Ready' ? {tag: 'Ready', pin: pin.pin, bytes: pin.bytes} : pin,
-      viewPin: viewPin.tag === 'Ready' ? {tag: 'Ready', basis: viewPin.basis.id} : viewPin};
+      viewPin: viewPin.tag === 'Ready' ? {tag: 'Ready', basis: viewPin.basis.id} : viewPin,
+      overLimit, undeclaredPin};
     stop();
     view.close();
     return result;
@@ -171,6 +178,9 @@ try {
   assert.deepEqual(live.seen.at(-1), {basis: 'live', tally: 4n});
   assert.equal(live.pin.tag, 'Ready');
   assert.equal(live.viewPin.tag, 'Ready');
+  assert.equal(live.overLimit.tag, 'Capacity');
+  assert.equal(live.overLimit.available, 4);
+  assert.deepEqual(live.undeclaredPin, {direct: {tag: 'Refused', reason: 'NotPinnable'}, view: {tag: 'Refused'}});
   assert.ok(live.viewPin.basis.includes(`pin:${live.pin.pin.toString(16)}@`));
   assert.deepEqual(live.kept, [{pin: live.pin.pin, state: 'eligible'}]);
   // A release other than the one the image was pinned under reopens nothing and leaves the record.

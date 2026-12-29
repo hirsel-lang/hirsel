@@ -33,6 +33,15 @@ export interface Artifact {
     readonly ref: CodeRef;
     readonly bytes: Uint8Array;
 }
+/** Default code-cache bound in bytes when `openPlace` creates offline-enabled `BrowserStorage`. */
+export declare const DEFAULT_CODE_BYTES_MAX: number;
+/** Builds one verified release `Artifact` from a module name and its bytes. */
+export declare function releaseArtifact(name: string, bytes: Uint8Array): Promise<Artifact>;
+/**
+ * Fetches and hashes release modules served under `base` into `Artifact[]` for `offline: {release}`.
+ * When `names` is omitted, reads `modules.json` under `base` and hashes every listed file.
+ */
+export declare function fetchRelease(base: string | URL, names?: readonly string[], fetcher?: typeof fetch): Promise<Artifact[]>;
 export type KeptState = 'eligible' | 'suspended' | 'revoked';
 export interface KeptHeader {
     readonly key: string;

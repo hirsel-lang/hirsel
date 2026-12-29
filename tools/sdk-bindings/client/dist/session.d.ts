@@ -82,10 +82,12 @@ export declare abstract class Session {
     protected readonly snapshots: Snapshots;
     /** The installation's kept images: durable pins and their offline reopen policy. */
     get kept(): KeptImages;
+    /** The Caller currently bound to this installation, or null before the first Welcome. */
+    get currentCaller(): Caller | null;
     private basis;
-    /** Pins the image the handle's interest holds now, at most `maxBytes` of content, or refuses it
-     * when null: the query's declaration does not permit a durable pin. A released handle pins nothing. */
-    pin(handle: object, maxBytes: number | null): Promise<PinResult>;
+    /** Pins the image the handle's interest holds now, bounded by its declared `Pinnable(max_bytes)`
+     * and any tighter `maxBytes` passed here, or refuses it when undeclared or null. */
+    pin(handle: object, maxBytes?: number | null): Promise<PinResult>;
     /** The handle's committed value withdrew its scope (a Place's denial): its kept record becomes a
      * tombstone and no later image refreshes it. A released handle holds no record. */
     withdraw(handle: object): Promise<void>;

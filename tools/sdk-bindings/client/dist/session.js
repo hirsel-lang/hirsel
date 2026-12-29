@@ -284,6 +284,13 @@ export class Session {
     get kept() {
         return this.snapshots.kept;
     }
+    /** The Caller currently bound to this installation, or null before the first Welcome. */
+    /**
+     * @returns {Caller | null}
+     */
+    get currentCaller() {
+        return this.caller ? { issuer: this.caller.issuer, subject: new Uint8Array(this.caller.subject) } : null;
+    }
     /**
      * @returns {Basis | undefined}
      */
@@ -296,18 +303,30 @@ export class Session {
              */
             (this.release.deployment)), history: domain.store, branch: domain.branch, version: phase.version };
     }
-    /** Pins the image the handle's interest holds now, at most `maxBytes` of content, or refuses it
-     * when null: the query's declaration does not permit a durable pin. A released handle pins nothing. */
+    /** Pins the image the handle's interest holds now, bounded by its declared `Pinnable(max_bytes)`
+     * and any tighter `maxBytes` passed here, or refuses it when undeclared or null. */
     /**
      * @param {object} handle
-     * @param {number | null} maxBytes
+     * @param {number | null} [maxBytes]
      * @returns {Promise<PinResult>}
      */
     pin(handle, maxBytes) {
         const sub = this.subscriptions.held(handle);
         if (!sub)
             return Promise.resolve({ tag: 'Refused', reason: 'Released' });
-        return this.snapshots.pin(sub, maxBytes);
+        const binding = this.bindingFor(sub.want);
+        const retention = binding ? this.options.stubs?.[binding.slot]?.retention : undefined;
+        let limit = maxBytes ?? null;
+        if (retention !== undefined) {
+            if (retention.tag !== 'Pinnable')
+                limit = null;
+            else {
+                const declared = Number(retention.maxBytes < BigInt(Number.MAX_SAFE_INTEGER)
+                    ? retention.maxBytes : BigInt(Number.MAX_SAFE_INTEGER));
+                limit = maxBytes === undefined ? declared : maxBytes === null ? null : Math.min(maxBytes, declared);
+            }
+        }
+        return this.snapshots.pin(sub, limit);
     }
     /** The handle's committed value withdrew its scope (a Place's denial): its kept record becomes a
      * tombstone and no later image refreshes it. A released handle holds no record. */
@@ -456,7 +475,12 @@ export class Session {
             retry: (ms, fn) => this.clock.set(fn, ms), fail: () => this.incompatible(1008),
         }, nativeCodec);
         this.httpAuthority = new HttpAuthority(() => this.state, () => credential(this.phase), options.credential !== undefined, (cause, retried) => this.run({ tag: retried ? 'Unbound' : 'CredentialLost', cause }), work => this.enqueue(work));
-        this.snapshots = new Snapshots(options.storage, settings.imagesBytes, () => this.caller, sub => bindingFor(sub.want)?.kind === 'query', () => ({ caller: this.caller, generation: this.generation }), { release: options.offline?.release ?? [], basis: () => this.basis() });
+        this.snapshots = new Snapshots(options.storage, settings.imagesBytes, () => this.caller, sub => {
+            const binding = bindingFor(sub.want);
+            if (binding?.kind !== 'query' || sub.volatile)
+                return false;
+            return options.stubs?.[binding.slot]?.retention?.tag !== 'Volatile';
+        }, () => ({ caller: this.caller, generation: this.generation }), { release: options.offline?.release ?? [], basis: () => this.basis() });
         this.kernel = opened;
         this.subscriptions = this.makeSubscriptions();
         this.publications = new PublicationDriver(this.subscriptions, {

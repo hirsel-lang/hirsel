@@ -79,7 +79,9 @@ replaces only the boundaries it lists. `image.scope(binding.slots, arguments:)` 
 disclosure fixes which reads it accepts at compile time. A read answers `.known` only where the
 image's rows and boundary prove it, and `.needsData` with the slot otherwise. `scope` throws for a
 boundary on an opaque slot, a tail on a slot that is not a log, or a slot the query does not
-declare. `localCapability` reports scoped reads, and no offline reopen or local execution.
+declare. Query descriptors carry the declared retention (`volatile`, `cached`, or
+`pinnable(maxBytes:)`) from Describe; `localCapability` reports scoped reads and keeps
+`offlineReopen == false` (Swift and Hirsel clients continue to refuse saving views offline).
 `ObservableSession` folds each handle's groups into the same `QueryImage`, and
 `view(handle, binding).image()` returns the decoded value with that image, boundaries included.
 `image.rows` lists each slot's rows by codec key.
@@ -235,16 +237,22 @@ under `subscribe` and `subscribeDecoded`; rooms appear under `room`.
 For a browser connection, `openPlace(path, options)` in `place.js`
 returns every namespace from `bind` together with `http`, `state`, `observe`,
 `observeState`, `observeIntents`, `decodeIntent`, `reconnect`, `lastCloseCode`,
-`whenReady` and `close`. Under the
+`whenReady`, `close`, `kept`, `currentCaller`, `pin` and `switchCaller`. Under the
 [offline queue](#offline-queue) it also returns `whenOpen`, `pending` and
 `acknowledge`. `observeState` is the client's own: a page hears every
 connection state, such as `BindingRevoked` after Close 4402, with its code.
 It accepts the same options as `Client.open`, including `socket`, with browser
 storage, the generated bindings, `stubs: stub` and same-origin endpoints
-supplied by default, plus `profile`. Any other option name is a type error, and
+supplied by default, plus `profile` and `offline`. Passing `offline: {release}`
+or `offline: true` enables saved offline views on the default `BrowserStorage`
+(provisioning its code cache with `codeBytesMax`, defaulting to
+`DEFAULT_CODE_BYTES_MAX`, 16 MiB); when `release` is omitted, `openPlace`
+fetches the generated SDK's `./modules.json` inventory with `fetchRelease`. Any
+other option name is a type error, and
 at run time `openPlace` rejects with `ClientError` `UnknownOption` naming it,
 so a deleted callback is never silently ignored. `Client.open` takes `stubs`, one per Want, to decode stored
-intents for [L3 reconciliation](#l3-reconciliation), and refuses a list of
+intents for [L3 reconciliation](#l3-reconciliation) and enforce each query's declared
+retention, and refuses a list of
 another length with `InvalidBindings`. A client opened without `stubs` decodes no
 stored intent, so each of its intents shows only as pending.
 
@@ -925,16 +933,19 @@ both fingerprints, and both limits are decimal strings to preserve all 64 bits.
 `digest`, `identity`, and `revision` are arrays of byte integers.
 
 An entry's `args` and `result` are codec ASTs. For a query, `result` is the
-query's value codec, and its `slots` array supplies the rest of the query
-result schema in declaration order. Each slot has `name`, `kind` (`table`,
+query's value codec, `slots` supplies the rest of the query
+result schema in declaration order, and `retention` carries the query's
+`QueryRetention` policy: `{"tag":"volatile"}`, `{"tag":"cached"}` (the default
+when `runner.retention` was not called), or `{"max_bytes":"<decimal u64>","tag":"pinnable"}`.
+Each slot has `name`, `kind` (`table`,
 `cell`, `log`, `groups`, or `seqtable`), `key` (the ordered key codec), `key_json` (the matching
 value codec for an HTTP JSON projection), and `value` (the row codec). A
-cell has the ordered unit codec for `key`. Calls have an empty `slots` array.
-A room's `result` is its admission view's Grant codec and `slots` its declared
-slots, as for a query. Only a room has `room`: its `state` and `message` value
+cell has the ordered unit codec for `key`. Calls have an empty `slots` array and no `retention` field.
+A room's `result` is its admission view's Grant codec, `slots` its declared
+slots, and `retention` `{"tag":"cached"}`. Only a room has `room`: its `state` and `message` value
 codecs and the `peers`, `spokes`, `state_max`, and `message_max` bounds from
 `runner.room`. An event entry's `args` encodes its topic, `result` its projected
-value, and `slots` its declared rows. Its `event` object has one field,
+value, `slots` its declared rows, and `retention` `{"tag":"cached"}`. Its `event` object has one field,
 `payload`, the codec for an exact occurrence. Hook metadata is separate from callable entries.
 
 A codec AST has `key` (true for ordered keys, false for values), `root` (a
@@ -1366,7 +1377,21 @@ A kept image is an image record with its keep bit set.
 Only a crash-durable driver with a code cache keeps one: `new NodeStorage(dir,
 {codeBytesMax})` and `new BrowserStorage(name, {codeBytesMax})` store them, and
 Memory storage, or either without `codeBytesMax`, answers a pin with
-`Unsupported`. In the browser every kept write is one strict IndexedDB
+`Unsupported`. `Client.open` accepts `offline: {release: Artifact[]}` (equivalently
+`release` directly, or `openPlace`'s `offline: true | {release?, codeBytesMax?}`)
+to supply the release's code artifacts; `releaseArtifact(name, bytes)` builds one
+with its SHA-256 digest and `fetchRelease(base, names?, fetcher?)` loads the
+generated `modules.json` inventory (defaulting `codeBytesMax` to
+`DEFAULT_CODE_BYTES_MAX`, 16 MiB). Each query's declared `runner.retention`
+policy governs storage: a `Volatile` query neither writes nor restores ordinary
+snapshots and refuses `pin()` with `Refused('NotPinnable')`; an undeclared
+(`Cached`) query allows ordinary snapshots only and refuses `pin()` with
+`Refused('NotPinnable')`; a `Pinnable(max_bytes)` query allows `client.pin(handle,
+maxBytes?)` and `local(handle).pin()` bounded by the lesser of `max_bytes` and
+any caller-supplied `maxBytes`, never raising the limit to fit (an oversized
+image answers `Capacity`). Generated Swift and Hirsel clients carry the same
+retention metadata in their descriptors and continue to refuse saving views
+offline (`offlineReopen == false` / `offline_reopen == false`). In the browser every kept write is one strict IndexedDB
 transaction, and a header swap compares and replaces in the same transaction. Each key has one header, `HSK1`, a SHA-256 of its payload and the
 payload: the key, the Caller, a 128-bit pin identity, a generation, the state
 (`eligible`, `suspended` or `revoked`), the basis (deployment, history, branch,

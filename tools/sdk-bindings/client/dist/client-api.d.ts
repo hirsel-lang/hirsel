@@ -27,6 +27,14 @@ export interface Identity {
     target: string;
     n_place: bigint;
 }
+export type StubRetention = {
+    readonly tag: 'Volatile';
+} | {
+    readonly tag: 'Cached';
+} | {
+    readonly tag: 'Pinnable';
+    readonly maxBytes: bigint;
+};
 export interface Stub {
     readonly argsMax?: bigint;
     readonly replyMax?: bigint;
@@ -34,6 +42,10 @@ export interface Stub {
     readonly args: {
         decode(bytes: Uint8Array): unknown;
     };
+    readonly retention?: StubRetention;
+}
+export interface OfflineOptions {
+    readonly release: readonly Artifact[];
 }
 export type EntryKind = 'compute' | 'transact' | 'query' | 'granted' | 'room' | 'event';
 declare const clientFields: {
@@ -78,9 +90,7 @@ export interface Options {
     onRelease?: (booted: string, serving: string) => void;
     returnedError?: (want: Want, bytes: Uint8Array) => boolean;
     feeds?: FeedOptions;
-    offline?: {
-        readonly release: readonly Artifact[];
-    };
+    offline?: OfflineOptions;
 }
 export declare class ClientError extends Error {
     readonly code: string;

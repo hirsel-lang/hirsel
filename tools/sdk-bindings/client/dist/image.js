@@ -51,7 +51,7 @@ import { normalizeSpans, slotKey } from './cover.js';
  * @typedef {{ durable?: boolean; deadlineMs?: number; signal?: AbortSignal; queue?: string }} CallOptions
  */
 /**
- * @typedef {ImageState & { want: Want; args: Uint8Array; wireId?: number; handle: number; active: boolean; codec: SubscriptionCodec<unknown, ImageSlots, ImageSlots>; event?: EventFeed; restorable?: boolean; proof?: Proof; due?: boolean; cover?: ReadonlyMap<number, Cover> }} Sub
+ * @typedef {ImageState & { want: Want; args: Uint8Array; wireId?: number; handle: number; active: boolean; codec: SubscriptionCodec<unknown, ImageSlots, ImageSlots>; event?: EventFeed; restorable?: boolean; volatile?: boolean; proof?: Proof; due?: boolean; cover?: ReadonlyMap<number, Cover> }} Sub
  */
 /**
  * @typedef {ReadonlyMap<bigint, bigint | null>} Proof

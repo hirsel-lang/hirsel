@@ -121,17 +121,32 @@ export abstract class Session {
   get kept(): KeptImages {
     return this.snapshots.kept;
   }
+  /** The Caller currently bound to this installation, or null before the first Welcome. */
+  get currentCaller(): Caller | null {
+    return this.caller ? {issuer: this.caller.issuer, subject: new Uint8Array(this.caller.subject)} : null;
+  }
   private basis(): Basis | undefined {
     const phase = this.phase, domain = this.kernel.positionDomain;
     if (phase.tag !== 'Ready' || !this.socket || !domain || this.release.deployment?.length !== 32) return;
     return {deployment: this.release.deployment!, history: domain.store, branch: domain.branch, version: phase.version};
   }
-  /** Pins the image the handle's interest holds now, at most `maxBytes` of content, or refuses it
-   * when null: the query's declaration does not permit a durable pin. A released handle pins nothing. */
-  pin(handle: object, maxBytes: number | null): Promise<PinResult> {
+  /** Pins the image the handle's interest holds now, bounded by its declared `Pinnable(max_bytes)`
+   * and any tighter `maxBytes` passed here, or refuses it when undeclared or null. */
+  pin(handle: object, maxBytes?: number | null): Promise<PinResult> {
     const sub = this.subscriptions.held(handle);
     if (!sub) return Promise.resolve({tag: 'Refused', reason: 'Released'});
-    return this.snapshots.pin(sub, maxBytes);
+    const binding = this.bindingFor(sub.want);
+    const retention = binding ? this.options.stubs?.[binding.slot]?.retention : undefined;
+    let limit = maxBytes ?? null;
+    if (retention !== undefined) {
+      if (retention.tag !== 'Pinnable') limit = null;
+      else {
+        const declared = Number(retention.maxBytes < BigInt(Number.MAX_SAFE_INTEGER)
+          ? retention.maxBytes : BigInt(Number.MAX_SAFE_INTEGER));
+        limit = maxBytes === undefined ? declared : maxBytes === null ? null : Math.min(maxBytes, declared);
+      }
+    }
+    return this.snapshots.pin(sub, limit);
   }
   /** The handle's committed value withdrew its scope (a Place's denial): its kept record becomes a
    * tombstone and no later image refreshes it. A released handle holds no record. */
@@ -227,7 +242,11 @@ export abstract class Session {
       (cause, retried) => this.run({tag: retried ? 'Unbound' : 'CredentialLost', cause}),
       work => this.enqueue(work));
     this.snapshots = new Snapshots(options.storage, settings.imagesBytes, () => this.caller,
-      sub => bindingFor(sub.want)?.kind === 'query',
+      sub => {
+        const binding = bindingFor(sub.want);
+        if (binding?.kind !== 'query' || sub.volatile) return false;
+        return options.stubs?.[binding.slot]?.retention?.tag !== 'Volatile';
+      },
       () => ({caller: this.caller, generation: this.generation}),
       {release: options.offline?.release ?? [], basis: () => this.basis()});
     this.kernel = opened;

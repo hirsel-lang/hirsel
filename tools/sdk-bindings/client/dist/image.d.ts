@@ -72,6 +72,7 @@ export interface Sub extends ImageState {
     codec: SubscriptionCodec<unknown, ImageSlots, ImageSlots>;
     event?: EventFeed;
     restorable?: boolean;
+    volatile?: boolean;
     proof?: Proof;
     due?: boolean;
     cover?: ReadonlyMap<number, Cover>;

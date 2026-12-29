@@ -56,7 +56,15 @@
  * @typedef {{ digest: Uint8Array; target: string; n_place: bigint }} Identity
  */
 /**
- * @typedef {{ readonly argsMax?: bigint; readonly replyMax?: bigint; readonly key: string; readonly args: {decode(bytes: Uint8Array): unknown} }} Stub
+ * @typedef {| {readonly tag: 'Volatile'}
+  | {readonly tag: 'Cached'}
+  | {readonly tag: 'Pinnable'; readonly maxBytes: bigint}} StubRetention
+ */
+/**
+ * @typedef {{ readonly argsMax?: bigint; readonly replyMax?: bigint; readonly key: string; readonly args: {decode(bytes: Uint8Array): unknown}; readonly retention?: StubRetention }} Stub
+ */
+/**
+ * @typedef {{ readonly release: readonly Artifact[] }} OfflineOptions
  */
 /**
  * @typedef {'compute' | 'transact' | 'query' | 'granted' | 'room' | 'event'} EntryKind
@@ -114,7 +122,7 @@ export function resolveSettings(settings = {}) {
         imagesBytes: resolve('client.images.bytes_max') };
 }
 /**
- * @typedef {{ durable?: boolean; retain?: 'none' | 'transport-errors' | 'all'; settings?: ClientSettings; open?: Open; crashDurable?: boolean; url: string; storage: Storage; frame?: Codec<Frame>; wants: Want[]; kinds: readonly EntryKind[]; identity?: Identity; stubs?: readonly Stub[]; credential?: (reason: CredentialReason) => Promise<Uint8Array | undefined>; http?: HttpOptions; socket?: (url: string, protocols: string[]) => Socket; clock?: Clock; onPublication?: (unit: Publication) => void; onQueueCapacity?: (stream: string, position: bigint, requestBytes: bigint, replyBytes: bigint) => void; onRelease?: (booted: string, serving: string) => void; returnedError?: (want: Want, bytes: Uint8Array) => boolean; feeds?: FeedOptions; offline?: {readonly release: readonly Artifact[]} }} Options
+ * @typedef {{ durable?: boolean; retain?: 'none' | 'transport-errors' | 'all'; settings?: ClientSettings; open?: Open; crashDurable?: boolean; url: string; storage: Storage; frame?: Codec<Frame>; wants: Want[]; kinds: readonly EntryKind[]; identity?: Identity; stubs?: readonly Stub[]; credential?: (reason: CredentialReason) => Promise<Uint8Array | undefined>; http?: HttpOptions; socket?: (url: string, protocols: string[]) => Socket; clock?: Clock; onPublication?: (unit: Publication) => void; onQueueCapacity?: (stream: string, position: bigint, requestBytes: bigint, replyBytes: bigint) => void; onRelease?: (booted: string, serving: string) => void; returnedError?: (want: Want, bytes: Uint8Array) => boolean; feeds?: FeedOptions; offline?: OfflineOptions }} Options
  */
 /**
  * @extends {Error}

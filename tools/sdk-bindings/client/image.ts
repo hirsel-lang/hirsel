@@ -48,6 +48,8 @@ export interface Sub extends ImageState {
   event?: EventFeed;
   // No image has reached this handle in the session yet, so a snapshot may still be restored.
   restorable?: boolean;
+  // Query declared Volatile: neither ordinary snapshots nor kept pins may store or restore it.
+  volatile?: boolean;
   // The queue progress the image includes, by queue token: through the position, or no decision
   // when null. Absent for an image that proves none, like a restored one.
   proof?: Proof;

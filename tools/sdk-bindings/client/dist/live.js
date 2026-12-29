@@ -42,6 +42,7 @@ import { callHeader, SendWindow } from './credit.js';
  * @import {FeedSpec, LocalFeeds} from './local-feed.js'
  */
 import { localFeeds } from './local-feed.js';
+export { DEFAULT_CODE_BYTES_MAX, fetchRelease, releaseArtifact } from './kept.js';
 export { lookup } from './cover.js';
 /**
  * @import {CallItem, Done, Frame, LocalItem, Refusal, Want, WindowWant} from './protocol/frame.js'
@@ -1569,6 +1570,8 @@ export class Client extends Session {
      */
     subscribe(want, args, decode, feed) {
         const { handle, sub, fresh } = this.subscriptions.open(want, args, decode);
+        if (feed?.query.retention?.tag === 'Volatile')
+            sub.volatile = true;
         if (feed)
             this.feeds.attach(handle, feed);
         if (fresh)

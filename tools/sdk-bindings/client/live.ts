@@ -1,7 +1,7 @@
 export * from './dynamic.js';
 import {resolveSettings, ClientError, SavedCallUnavailable, StorageVersion, WindowRefused, connectionError, type EventTransport, type Transport, type Options, type State} from './client-api.js';
 export {Behind, ClientError, SavedCallUnavailable, StorageVersion, SubjectTooLong, WindowRefused} from './client-api.js';
-export type {CredentialReason, EntryKind, EventTransport, Identity, Options, State, Transport} from './client-api.js';
+export type {CredentialReason, EntryKind, EventTransport, Identity, OfflineOptions, Options, State, Stub, StubRetention, Transport} from './client-api.js';
 import {listenForBrowserWake} from './browser.js';
 import {aliasWants, copyWant, indexWants} from './bindings.js';
 import {applyQueue, claimStream, leaseIdleStream, leaseStreams, sameCaller, emptyStream, fresh, hex, maxU64, randomGeneration, streamHex,
@@ -26,7 +26,7 @@ import type {IntentPhase, Open} from './protocol/step.js';
 import {callHeader, queueHeader, startCost, SendWindow} from './credit.js';
 import {localFeeds, type FeedSpec, type LocalFeeds} from './local-feed.js';
 export type {RoundTrip} from './round-trip.js';
-export type {Artifact, Attestation, Basis, CodeRef, KeptHeader, KeptImages, OfflinePolicy, OpenResult, PinRequest, PinResult, Progress, QueueProof, Restored} from './kept.js';
+export {DEFAULT_CODE_BYTES_MAX, fetchRelease, releaseArtifact, type Artifact, type Attestation, type Basis, type CodeRef, type KeptHeader, type KeptImages, type OfflinePolicy, type OpenResult, type PinRequest, type PinResult, type Progress, type QueueProof, type Restored} from './kept.js';
 export {lookup, type Answer, type Cover, type SlotCover, type Span} from './cover.js';
 import {type CallItem, type Done, type Frame, type LocalItem, type Refusal, type Want, type WindowWant} from './protocol/frame.js';
 import type {Outcome} from './outcome.js';
@@ -872,6 +872,7 @@ export class Client extends Session implements EventTransport {
   subscribe<V, Slots extends object, Keys extends Record<keyof Slots, unknown>>(want: Want, args: Uint8Array, decode: SubscriptionCodec<V, Slots, Keys>, feed?: FeedSpec): Subscription<V, Slots, Keys>;
   subscribe<V, Slots extends object, Keys extends Record<keyof Slots, unknown>>(want: Want, args: Uint8Array, decode?: SubscriptionCodec<V, Slots, Keys>, feed?: FeedSpec): Subscription<V, Slots, Keys> {
     const {handle, sub, fresh} = this.subscriptions.open(want, args, decode);
+    if (feed?.query.retention?.tag === 'Volatile') sub.volatile = true;
     if (feed) this.feeds.attach(handle, feed);
     if (fresh) this.restoreImage(sub);
     return handle;

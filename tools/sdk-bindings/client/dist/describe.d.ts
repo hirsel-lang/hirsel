@@ -12,11 +12,17 @@ export interface DescribeSlot extends SlotDescriptor {
     readonly keyJson: DescribeSchema;
     readonly row: DescribeSchema;
 }
+export type DescribeRetention = {
+    readonly tag: 'Volatile';
+} | {
+    readonly tag: 'Cached';
+} | {
+    readonly tag: 'Pinnable';
+    readonly maxBytes: bigint;
+};
 interface Query {
     readonly slots: readonly DescribeSlot[];
-    readonly retention: {
-        readonly tag: 'Cached';
-    };
+    readonly retention: DescribeRetention;
 }
 type Binding = {
     readonly kind: 'compute' | 'granted' | 'transact';

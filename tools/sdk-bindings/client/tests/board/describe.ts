@@ -95,7 +95,18 @@ test('Describe refuses every truncated prefix, invalid flags, invalid UTF-8 and 
   }
   const before = golden.subarray(0, 147), after = golden.subarray(247);
   assert.throws(() => decodeDescribe(cat(before, blob(golden.subarray(151, 246)), after)), /truncated/);
-  assert.throws(() => decodeDescribe(cat(before, blob(golden.subarray(151, 247), b(0)), after)), /trailing/);
+  assert.throws(() => decodeDescribe(cat(before, blob(golden.subarray(151, 247), b(0)), after)), /truncated/);
+  assert.throws(() => decodeDescribe(cat(before, blob(golden.subarray(151, 247), u(0), b(0)), after)), /trailing/);
+  assert.throws(() => decodeDescribe(cat(before, blob(golden.subarray(151, 247), u(1)), after)), /retention tag/);
+  assert.throws(() => decodeDescribe(cat(before, blob(golden.subarray(151, 247), u(3)), after)), /retention tag/);
+  assert.throws(() => decodeDescribe(cat(before, blob(golden.subarray(151, 247), u(2), w(0n)), after)), /retention max_bytes/);
+  assert.throws(() => decodeDescribe(cat(before, blob(golden.subarray(151, 247), u(2), w(64n), b(0)), after)), /trailing/);
+  const vol = decodeDescribe(cat(before, blob(golden.subarray(151, 247), u(0)), after)).stubs[0];
+  assert.equal(vol.kind, 'query');
+  assert.deepEqual(vol.retention, {tag: 'Volatile'});
+  const pin = decodeDescribe(cat(before, blob(golden.subarray(151, 247), u(2), w(65536n)), after)).stubs[0];
+  assert.equal(pin.kind, 'query');
+  assert.deepEqual(pin.retention, {tag: 'Pinnable', maxBytes: 65536n});
   for (const at of [8, 97, 137, 161, 165]) {
     const broken = Buffer.from(golden);
     broken.writeUInt32LE(0xffffffff, at);
