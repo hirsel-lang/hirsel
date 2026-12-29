@@ -1849,6 +1849,8 @@ fn half_products(op: machine.PackOp, count: Option[u64]) -> bool {
 fn unpack_opcode(op: machine.PackOp, count: Option[u64]) -> Option[u8] {
     if op == machine.PackLowLow && count == Some(16) {
         Some(0x61)
+    } else if op == machine.PackHighHigh && count == Some(16) {
+        Some(0x69)
     } else if op == machine.PackLowLow && count == Some(8) {
         Some(0x60)
     } else if op == machine.PackHighHigh && count == Some(8) {
@@ -1895,7 +1897,7 @@ fn interleave_halves(mut p: machine.Plan, mut scratch: BackendScratch) {
             }
             let width = if n == Some(32) || n == Some(33) {
                 8u64
-            } else if n == None && half == machine.PackLowLow {
+            } else if n == None {
                 if list.is_empty(into) {
                     into = half_facts(p)
                 }
@@ -1977,6 +1979,110 @@ fn pack_step(
     vector_pair(mut a, true, 0xF4, dst - 16, r - 16, None)
 }
 
+fn signed_extreme(cmp: machine.PackOp, max: bool) -> Option[machine.PackOp] {
+    if cmp == machine.PackGtI32 {
+        Some(
+            if max {
+                machine.PackMaxI32
+            } else {
+                machine.PackMinI32
+            },
+        )
+    } else if cmp == machine.PackGtI16 {
+        Some(
+            if max {
+                machine.PackMaxI16
+            } else {
+                machine.PackMinI16
+            },
+        )
+    } else if cmp == machine.PackGtI8 {
+        Some(
+            if max {
+                machine.PackMaxI8
+            } else {
+                machine.PackMinI8
+            },
+        )
+    } else {
+        None
+    }
+}
+
+// base ^ ((a ^ b) & (a > b)) keeps base for equal lanes. The mask and
+// difference can be made in either order, but both must read the same inputs.
+fn fold_xor_extreme(
+    mut p: machine.Plan,
+    mut ins: List[u64],
+    mut scratch: BackendScratch,
+    i: u64,
+    j: u64,
+) {
+    let ops = view p.blocks[i].ops
+    let machine.Pack(op: first, count: None, dst: t, left: u, right: v) = ops[j] else {
+        return
+    }
+    if first != machine.PackXor && signed_extreme(first, false) == None
+        || t == u
+        || t == v
+        || u == v {
+        return
+    }
+    let k = past_silent(ops, j + 1)
+    let m = past_silent(ops, k + 1)
+    let n = past_silent(ops, m + 1)
+    if n >= list.len(ops) {
+        return
+    }
+    let machine.Pack(op: second, count: None, dst: s, left: a, right: b) = ops[k] else {
+        return
+    }
+    if s == t || !(a == u && b == v || a == v && b == u) {
+        return
+    }
+    let (cmp, l, r) = if first == machine.PackXor {
+        (second, a, b)
+    } else if second == machine.PackXor {
+        (first, u, v)
+    } else {
+        return
+    }
+    let machine.Pack(op: machine.PackAnd, count: None, dst: mask, left: x, right: y) = ops[m] else {
+        return
+    }
+    if !(x == t && y == s || x == s && y == t) {
+        return
+    }
+    let machine.Pack(op: machine.PackXor, count: None, dst: d, left: q, right: z) = ops[n] else {
+        return
+    }
+    let base = if q == mask {
+        z
+    } else if z == mask {
+        q
+    } else {
+        return
+    }
+    if base == mask || base == s || base != l && base != r {
+        return
+    }
+    let Some(op) = signed_extreme(cmp, base == r) else {
+        return
+    }
+    if list.is_empty(ins) {
+        find_live_ins(p, mut ins, mut scratch)
+    }
+    let live = live_at(p, ins, mut scratch.tail, i, n + 1) & ~reg_bit(d)
+    if live & (reg_bit(t) | reg_bit(s) | reg_bit(mask)) != 0 {
+        return
+    }
+    p.blocks[i].ops[j] = machine.Term
+    p.blocks[i].ops[k] = machine.Term
+    p.blocks[i].ops[m] = machine.Term
+    p.blocks[i].ops[n] = machine.Pack(op: op, count: None, dst: d, left: l, right: r)
+    scratch.tail.block = int.U64_MAX
+}
+
 // A vector copied so that one of the two can be shifted or shuffled in place, when only the next
 // operation reads either: with a separate destination the changed one takes the other register
 // and nothing is copied.
@@ -1988,6 +2094,7 @@ pkg fn fold_vector_copies(
 ) {
     scratch.tail.block = int.U64_MAX
     for j in 0u64 .. list.len(p.blocks[i].ops) {
+        fold_xor_extreme(mut p, mut ins, mut scratch, i, j)
         let ops = view p.blocks[i].ops
         let machine.MovePack(dst: machine.Reg(t), src: machine.Reg(s)) = ops[j] else {
             continue
