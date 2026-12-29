@@ -423,18 +423,49 @@ fn visit_scan_resident_checked[K, V, E](
     let HotPage(root) = edge else {
         return Error(Tiered(Scan))
     }
-    let walk = if reverse {
+    let mut walk = if reverse {
         page_layout.cursor_open_bounded(root, stop, false, true, take start)
     } else {
         page_layout.cursor_open_bounded(root, start, true, false, take stop)
     }
-    let result = page_layout.visit_leaf_rows(
-        take walk,
-        scoped fn(_first: bool, prefix: Bytes, suffix: Bytes, raw: Bytes) -> Result[bool, E] {
-            visit_row(t, LocalScratch(view scratch), prefix, suffix, raw, visit)
-        },
-    )
-    Ok(finish_visit(take result))
+    while let Some(take leaf) = page_layout.cursor_next_leaf(mut walk) forever {
+        let page = view leaf.page
+        let page_raw = page_layout.leaf_raw(page)
+        let prefix = list.slice(page_raw, page_layout.HEADER, page_layout.HEADER + leaf.prefix)
+        let offsets = leaf.offsets
+        let first = leaf.first
+        let remaining = leaf.remaining
+        for offset in 0 .. remaining {
+            let slot = if reverse {
+                first - offset
+            } else {
+                first + offset
+            }
+            let at: u64 = int.widen((list.word_le(page_raw, offsets + 2 * slot) : u16))
+            let suffix_len: u64 = int.widen((list.word_le(page_raw, at) : u16))
+            let cell = at + 2 + suffix_len
+            let suffix = list.slice(page_raw, at + 2, cell)
+            let raw = if page_raw[cell] == 0 {
+                let width: u16 = list.word_le(page_raw, cell + 1)
+                list.slice(page_raw, cell + 3, cell + 3 + int.widen(width))
+            } else {
+                page_layout.leaf_slot_value(page, cell)
+            }
+            let row = RowView(
+                prefix: view prefix,
+                suffix: view suffix,
+                raw: view raw,
+                scratch: LocalScratch(view scratch),
+                table: view t,
+            )
+            match visit(row) {
+                Ok(Continue) => (),
+                Ok(Stop) => return Ok(Ok(())),
+                Error(take problem) => return Ok(Error(take problem)),
+            }
+        }
+    }
+    Ok(Ok(()))
 }
 
 pub fn visit_range[K, V, E](
@@ -470,21 +501,203 @@ fn visit_range_ordered[K, V, E](
     let low = lower_bytes(t.id, typed_bound(t.key, lo)?, false)?
     let high = lower_bytes(t.id, typed_bound(t.key, hi)?, true)?
     let scratch: core.Cell[Bytes] = cell.new(list.new())
-    let result = txn.visit_range_rows(
-        tx.inner,
-        t.id,
-        take low,
-        take high,
-        reverse,
-        span_ops(),
-        scoped fn(_first: bool, prefix: Bytes, suffix: Bytes, raw: Bytes) -> Result[bool, E] {
-            visit_row(t, LocalScratch(view scratch), prefix, suffix, raw, visit)
+    let ops = span_ops()
+    let opened = txn.open_resident_range_cursor(tx.inner, t.id, low, high, reverse)?
+    match take opened {
+        FallbackRange => {
+            let result = txn.visit_range_rows(
+                tx.inner,
+                t.id,
+                take low,
+                take high,
+                reverse,
+                ops,
+                scoped fn(
+                    _first: bool,
+                    prefix: Bytes,
+                    suffix: Bytes,
+                    raw: Bytes,
+                ) -> Result[bool, E] {
+                    visit_row(t, LocalScratch(view scratch), prefix, suffix, raw, visit)
+                },
+            )?
+            Ok(finish_visit(take result))
         },
-    )?
-    Ok(finish_visit(take result))
+        EmptyRange => {
+            let mut scan = read.scan_span()
+            read.note_rest(txn.tx_reads(tx.inner), ops, mut scan, reverse, low, high)
+            Ok(Ok(()))
+        },
+        ResidentRange(take initial_walk) => {
+            let mut walk = take initial_walk
+            let reads = txn.tx_reads(tx.inner)
+            let mut scan = read.scan_span()
+            let edge = if reverse {
+                view high
+            } else {
+                view low
+            }
+            let extra = if reverse {
+                4u64
+            } else {
+                5u64
+            }
+            let mut stopped = false
+            let mut outcome: Result[(), E] = Ok(())
+            while let Some(take leaf) = page_layout.cursor_next_leaf(mut walk) forever {
+                let page = view leaf.page
+                let page_raw = page_layout.leaf_raw(page)
+                let prefix_len = leaf.prefix
+                let prefix = list.slice(
+                    page_raw,
+                    page_layout.HEADER,
+                    page_layout.HEADER + prefix_len,
+                )
+                let offsets = leaf.offsets
+                let first = leaf.first
+                let remaining = leaf.remaining
+                let base_needed = extra + prefix_len
+                let mut witness = read.begin_leaf(
+                    reads,
+                    ops,
+                    mut scan,
+                    page,
+                    t.id,
+                    reverse,
+                    edge,
+                    offsets,
+                    prefix_len,
+                    first,
+                    remaining,
+                )
+                let opened_first = read.leaf_witness_opened_first(witness)
+                let is_active = read.leaf_witness_is_active(witness)
+                let mut max_suffix = read.leaf_witness_max_suffix(witness, base_needed)
+                let active_slot = if is_active {
+                    match reads {
+                        Some(logged) => Some(read.active_slot_cell(logged)),
+                        None => None,
+                    }
+                } else {
+                    None
+                }
+                for offset in 0 .. remaining {
+                    let slot = if reverse {
+                        first - offset
+                    } else {
+                        first + offset
+                    }
+                    let at: u64 = int.widen((list.word_le(page_raw, offsets + 2 * slot) : u16))
+                    let suffix_len: u64 = int.widen((list.word_le(page_raw, at) : u16))
+                    let cell = at + 2 + suffix_len
+                    let suffix = list.slice(page_raw, at + 2, cell)
+                    if let Some(slot_cell) = active_slot {
+                        if suffix_len > max_suffix {
+                            if let Some(logged) = reads {
+                                max_suffix = read.grow_leaf_witness(
+                                    logged,
+                                    mut witness,
+                                    ops,
+                                    reverse,
+                                    base_needed + suffix_len,
+                                ) -
+                                    base_needed
+                            }
+                        }
+                        core.cell.set(slot_cell, slot)
+                    } else if (offset > 0 || !opened_first) {
+                        if let Some(logged) = reads {
+                            let tail = if offset == 0 {
+                                0u64
+                            } else {
+                                suffix_len
+                            }
+                            read.note_leaf_row(
+                                logged,
+                                ops,
+                                mut scan,
+                                reverse,
+                                edge,
+                                t.id,
+                                prefix,
+                                suffix,
+                                tail,
+                            )
+                        }
+                    }
+                    let raw = if page_raw[cell] == 0 {
+                        let width: u16 = list.word_le(page_raw, cell + 1)
+                        list.slice(page_raw, cell + 3, cell + 3 + int.widen(width))
+                    } else {
+                        page_layout.leaf_slot_value(page, cell)
+                    }
+                    let row = RowView(
+                        prefix: view prefix,
+                        suffix: view suffix,
+                        raw: view raw,
+                        scratch: LocalScratch(view scratch),
+                        table: view t,
+                    )
+                    match visit(row) {
+                        Ok(Continue) => (),
+                        Ok(Stop) => {
+                            stopped = true
+                            break
+                        },
+                        Error(take problem) => {
+                            outcome = Error(take problem)
+                            stopped = true
+                            break
+                        },
+                    }
+                }
+                read.end_leaf(reads, ops, mut scan, witness)
+                if stopped {
+                    break
+                }
+            }
+            if !stopped {
+                read.note_rest(reads, ops, mut scan, reverse, low, high)
+            }
+            Ok(take outcome)
+        },
+    }
 }
 
 type EntryRefusal[E] = Row(Error) | Visitor(E)
+
+cold fn shift_decode_error(e: std.codec.DecodeError, delta: u64) -> Error {
+    Decode(
+        match e {
+            Truncated(at) => Truncated(at + delta),
+            Invalid(at) => Invalid(at + delta),
+            Utf8(at) => Utf8(at + delta),
+            Duplicate(at) => Duplicate(at + delta),
+            Trailing(at) => Trailing(at + delta),
+            Schema(at) => Schema(at),
+            Value(at) => Value(at),
+        },
+    )
+}
+
+cold fn decode_unique_entry_parts[J, K](
+    index_key: std.codec.Key[J],
+    primary_codec: std.codec.Key[K],
+    key: Bytes,
+    raw: Bytes,
+) -> Result[(J, K, u64), Error] {
+    let mut at = 0u64
+    let j = match std.codec.take_key_with(key, mut at, index_key) {
+        Ok(take val) => take val,
+        Error(e) => return Error(shift_decode_error(e, 4)),
+    }
+    if at != list.len(key) {
+        return Error(pages.malformed(at + 4))
+    }
+    let payload_start = indexes.unique_owner_end(raw)?
+    let k = catalog.decoded(std.codec.decode_key(primary_codec, list.slice(raw, 4, payload_start)))?
+    Ok((take j, take k, payload_start))
+}
 
 /// Passes every entry of an index whose payload is `List[i8]` to `visit`, a leaf at a time.
 /// Rows, order, lending and the read set are those of `next_i8_entry` stepped as far. A Tiered
@@ -496,41 +709,356 @@ pub fn visit_i8_entries[K, V, E](
 ) -> Result[Result[(), E], Error] {
     check_index_read(tx, ix)?
     check_tx_visitor_residency(tx, ix.id)?
-    let mut key = catalog.prefix(ix.id)?
-    let result = txn.visit_range_rows(
-        tx.inner,
-        ix.id,
-        lower_bytes(ix.id, Unbounded, false)?,
-        lower_bytes(ix.id, Unbounded, true)?,
-        false,
-        span_ops(),
-        scoped fn(
-            first: bool,
-            prefix: Bytes,
-            suffix: Bytes,
-            raw: Bytes,
-        ) -> Result[bool, EntryRefusal[E]] {
-            set_entry_key(mut key, first, prefix, suffix)
-            let (
-                _,
-                take k,
-                start,
-            ) = read.entry_parts(ix.kind == Unique, ix.key, ix.primary, key, raw) ?=> Row
-            let passed = pass_i8_code(
-                ix.payload,
+    let low = lower_bytes(ix.id, Unbounded, false)?
+    let high = lower_bytes(ix.id, Unbounded, true)?
+    let ops = span_ops()
+    let opened = txn.open_resident_range_cursor(tx.inner, ix.id, low, high, false)?
+    match take opened {
+        FallbackRange => {
+            let mut key = catalog.prefix(ix.id)?
+            let result = txn.visit_range_rows(
+                tx.inner,
                 ix.id,
-                take k,
-                list.slice(raw, start, list.len(raw)),
-                visit,
-            )
-                ?=> Row
-            Ok((passed ?=> Visitor) == Continue)
+                take low,
+                take high,
+                false,
+                ops,
+                scoped fn(
+                    first: bool,
+                    prefix: Bytes,
+                    suffix: Bytes,
+                    raw: Bytes,
+                ) -> Result[bool, EntryRefusal[E]] {
+                    set_entry_key(mut key, first, prefix, suffix)
+                    let (
+                        _,
+                        take k,
+                        start,
+                    ) = read.entry_parts(ix.kind == Unique, ix.key, ix.primary, key, raw) ?=> Row
+                    let passed = pass_i8_code(
+                        ix.payload,
+                        ix.id,
+                        take k,
+                        list.slice(raw, start, list.len(raw)),
+                        visit,
+                    )
+                        ?=> Row
+                    Ok((passed ?=> Visitor) == Continue)
+                },
+            )?
+            match take result {
+                Ok(_) => Ok(Ok(())),
+                Error(Row(take problem)) => Error(take problem),
+                Error(Visitor(take problem)) => Ok(Error(take problem)),
+            }
         },
-    )?
-    match take result {
-        Ok(_) => Ok(Ok(())),
-        Error(Row(take problem)) => Error(take problem),
-        Error(Visitor(take problem)) => Ok(Error(take problem)),
+        EmptyRange => {
+            let mut scan = read.scan_span()
+            read.note_rest(txn.tx_reads(tx.inner), ops, mut scan, false, low, high)
+            Ok(Ok(()))
+        },
+        ResidentRange(take initial_walk) => {
+            let mut walk = take initial_walk
+            let reads = txn.tx_reads(tx.inner)
+            let mut scan = read.scan_span()
+            let unique = ix.kind == Unique
+            let (lendable, current_schema) = match view ix.payload {
+                VersionedPayload(registered, true) => (true, registered.current),
+                VersionedPayload(_, false) | DirectPayload(_) => (false, 0u16),
+            }
+            let mut key_buf: Inline[u8, 128] = [0u8; 128]
+            let mut long_key: Bytes = list.new()
+            let mut stopped = false
+            let mut outcome: Result[Result[(), E], Error] = Ok(Ok(()))
+            while let Some(take leaf) = page_layout.cursor_next_leaf(mut walk) forever {
+                let page = view leaf.page
+                let page_raw = page_layout.leaf_raw(page)
+                let prefix_len = leaf.prefix
+                let prefix = list.slice(
+                    page_raw,
+                    page_layout.HEADER,
+                    page_layout.HEADER + prefix_len,
+                )
+                let offsets = leaf.offsets
+                let first = leaf.first
+                let remaining = leaf.remaining
+                let base_needed = 5u64 + prefix_len
+                let mut witness = read.begin_leaf(
+                    reads,
+                    ops,
+                    mut scan,
+                    page,
+                    ix.id,
+                    false,
+                    low,
+                    offsets,
+                    prefix_len,
+                    first,
+                    remaining,
+                )
+                let opened_first = read.leaf_witness_opened_first(witness)
+                let is_active = read.leaf_witness_is_active(witness)
+                let mut max_suffix = read.leaf_witness_max_suffix(witness, base_needed)
+                let active_slot = if is_active {
+                    match reads {
+                        Some(logged) => Some(read.active_slot_cell(logged)),
+                        None => None,
+                    }
+                } else {
+                    None
+                }
+                if prefix_len > 0 && prefix_len <= 128 {
+                    copy_bytes_to_inline128(mut key_buf, 0, prefix)
+                }
+                let mut long_has_prefix = false
+                for offset in 0 .. remaining {
+                    let slot = first + offset
+                    let at: u64 = int.widen((list.word_le(page_raw, offsets + 2 * slot) : u16))
+                    let suffix_len: u64 = int.widen((list.word_le(page_raw, at) : u16))
+                    let cell = at + 2 + suffix_len
+                    if let Some(slot_cell) = active_slot {
+                        if suffix_len > max_suffix {
+                            if let Some(logged) = reads {
+                                max_suffix = read.grow_leaf_witness(
+                                    logged,
+                                    mut witness,
+                                    ops,
+                                    false,
+                                    base_needed + suffix_len,
+                                ) -
+                                    base_needed
+                            }
+                        }
+                        core.cell.set(slot_cell, slot)
+                    } else if (offset > 0 || !opened_first) {
+                        if let Some(logged) = reads {
+                            let tail = if offset == 0 {
+                                0u64
+                            } else {
+                                suffix_len
+                            }
+                            read.note_leaf_row(
+                                logged,
+                                ops,
+                                mut scan,
+                                false,
+                                low,
+                                ix.id,
+                                prefix,
+                                list.slice(page_raw, at + 2, cell),
+                                tail,
+                            )
+                        }
+                    }
+                    let raw = if page_raw[cell] == 0 {
+                        let width: u16 = list.word_le(page_raw, cell + 1)
+                        list.slice(page_raw, cell + 3, cell + 3 + int.widen(width))
+                    } else {
+                        page_layout.leaf_slot_value(page, cell)
+                    }
+                    let total_key = prefix_len + suffix_len
+                    let use_inline = prefix_len > 0 && total_key <= 128
+                    if use_inline {
+                        if suffix_len == 1 {
+                            key_buf[prefix_len] = page_raw[at + 2]
+                        } else if suffix_len == 2 {
+                            inline.set_word_le(
+                                mut key_buf,
+                                prefix_len,
+                                (list.word_le(page_raw, at + 2) : u16),
+                            )
+                        } else if suffix_len == 4 {
+                            inline.set_word_le(
+                                mut key_buf,
+                                prefix_len,
+                                (list.word_le(page_raw, at + 2) : u32),
+                            )
+                        } else if suffix_len == 8 {
+                            inline.set_word_le(
+                                mut key_buf,
+                                prefix_len,
+                                (list.word_le(page_raw, at + 2) : u64),
+                            )
+                        } else {
+                            copy_bytes_to_inline128(
+                                mut key_buf,
+                                prefix_len,
+                                list.slice(page_raw, at + 2, cell),
+                            )
+                        }
+                    } else if prefix_len > 0 {
+                        if !long_has_prefix {
+                            list.clear(mut long_key)
+                            list.reserve(mut long_key, total_key)
+                            list.append(mut long_key, prefix)
+                            long_has_prefix = true
+                        } else {
+                            list.truncate(mut long_key, prefix_len)
+                        }
+                        list.append(mut long_key, list.slice(page_raw, at + 2, cell))
+                    }
+                    if !unique {
+                        let mut pos = 0u64
+                        let k = if prefix_len == 0 {
+                            let suffix = list.slice(page_raw, at + 2, cell)
+                            if let Error(e) = std.codec.take_key_with(suffix, mut pos, ix.key) {
+                                outcome = Error(shift_decode_error(e, 4))
+                                stopped = true
+                                break
+                            }
+                            let primary = if pos == 0 {
+                                suffix
+                            } else {
+                                list.slice(suffix, pos, suffix_len)
+                            }
+                            match std.codec.decode_key(ix.primary, primary) {
+                                Ok(take val) => take val,
+                                Error(e) => {
+                                    outcome = Error(Decode(e))
+                                    stopped = true
+                                    break
+                                },
+                            }
+                        } else if use_inline {
+                            if let Error(
+                                e,
+                            ) = std.codec.take_key_with(
+                                bytebuf.view_inline(key_buf, 0, total_key),
+                                mut pos,
+                                ix.key,
+                            ) {
+                                outcome = Error(shift_decode_error(e, 4))
+                                stopped = true
+                                break
+                            }
+                            match std.codec.decode_key(
+                                ix.primary,
+                                bytebuf.view_inline(key_buf, pos, total_key),
+                            ) {
+                                Ok(take val) => take val,
+                                Error(e) => {
+                                    outcome = Error(Decode(e))
+                                    stopped = true
+                                    break
+                                },
+                            }
+                        } else {
+                            if let Error(e) = std.codec.take_key_with(long_key, mut pos, ix.key) {
+                                outcome = Error(shift_decode_error(e, 4))
+                                stopped = true
+                                break
+                            }
+                            let primary = if pos == 0 {
+                                view long_key
+                            } else {
+                                list.slice(long_key, pos, total_key)
+                            }
+                            match std.codec.decode_key(ix.primary, primary) {
+                                Ok(take val) => take val,
+                                Error(e) => {
+                                    outcome = Error(Decode(e))
+                                    stopped = true
+                                    break
+                                },
+                            }
+                        }
+                        if lendable && list.len(raw) >= 2 {
+                            let stored: u16 = list.word_le(raw, 0)
+                            if stored == current_schema {
+                                if let Some(lent) = std.codec.lend_byte_slice_at(raw, 2) {
+                                    match visit(take k, Lent(view lent)) {
+                                        Ok(Continue) => continue,
+                                        Ok(Stop) => {
+                                            stopped = true
+                                            break
+                                        },
+                                        Error(take problem) => {
+                                            outcome = Ok(Error(take problem))
+                                            stopped = true
+                                            break
+                                        },
+                                    }
+                                }
+                            }
+                        }
+                        match pass_i8_code(ix.payload, ix.id, take k, raw, visit) {
+                            Ok(Ok(Continue)) => (),
+                            Ok(Ok(Stop)) => {
+                                stopped = true
+                                break
+                            },
+                            Ok(Error(take problem)) => {
+                                outcome = Ok(Error(take problem))
+                                stopped = true
+                                break
+                            },
+                            Error(take problem) => {
+                                outcome = Error(take problem)
+                                stopped = true
+                                break
+                            },
+                        }
+                    } else {
+                        let decoded = if prefix_len == 0 {
+                            decode_unique_entry_parts(
+                                ix.key,
+                                ix.primary,
+                                list.slice(page_raw, at + 2, cell),
+                                raw,
+                            )
+                        } else if use_inline {
+                            decode_unique_entry_parts(
+                                ix.key,
+                                ix.primary,
+                                bytebuf.view_inline(key_buf, 0, total_key),
+                                raw,
+                            )
+                        } else {
+                            decode_unique_entry_parts(ix.key, ix.primary, long_key, raw)
+                        }
+                        let (_, take k, start) = match take decoded {
+                            Ok(take parts) => take parts,
+                            Error(take problem) => {
+                                outcome = Error(take problem)
+                                stopped = true
+                                break
+                            },
+                        }
+                        match pass_i8_code(
+                            ix.payload,
+                            ix.id,
+                            take k,
+                            list.slice(raw, start, list.len(raw)),
+                            visit,
+                        ) {
+                            Ok(Ok(Continue)) => (),
+                            Ok(Ok(Stop)) => {
+                                stopped = true
+                                break
+                            },
+                            Ok(Error(take problem)) => {
+                                outcome = Ok(Error(take problem))
+                                stopped = true
+                                break
+                            },
+                            Error(take problem) => {
+                                outcome = Error(take problem)
+                                stopped = true
+                                break
+                            },
+                        }
+                    }
+                }
+                read.end_leaf(reads, ops, mut scan, witness)
+                if stopped {
+                    break
+                }
+            }
+            if !stopped {
+                read.note_rest(reads, ops, mut scan, false, low, high)
+            }
+            take outcome
+        },
     }
 }
 
@@ -548,42 +1076,366 @@ pub fn visit_bytes_entries[J, K, V, E](
     check_tx_visitor_residency(tx, ix.id)?
     let low = index_bound(ix.id, ix.key, lo, false)?
     let high = index_bound(ix.id, ix.key, hi, true)?
-    let mut key = catalog.prefix(ix.id)?
-    let result = txn.visit_range_rows(
-        tx.inner,
-        ix.id,
-        take low,
-        take high,
-        false,
-        span_ops(),
-        scoped fn(
-            first: bool,
-            prefix: Bytes,
-            suffix: Bytes,
-            raw: Bytes,
-        ) -> Result[bool, EntryRefusal[E]] {
-            set_entry_key(mut key, first, prefix, suffix)
-            let (
-                take j,
-                take k,
-                start,
-            ) = read.entry_parts(ix.kind == Unique, ix.key, ix.primary, key, raw) ?=> Row
-            let passed = pass_bytes_entry(
-                ix.payload,
+    let ops = span_ops()
+    let opened = txn.open_resident_range_cursor(tx.inner, ix.id, low, high, false)?
+    match take opened {
+        FallbackRange => {
+            let mut key = catalog.prefix(ix.id)?
+            let result = txn.visit_range_rows(
+                tx.inner,
                 ix.id,
-                take j,
-                take k,
-                list.slice(raw, start, list.len(raw)),
-                visit,
-            )
-                ?=> Row
-            Ok((passed ?=> Visitor) == Continue)
+                take low,
+                take high,
+                false,
+                ops,
+                scoped fn(
+                    first: bool,
+                    prefix: Bytes,
+                    suffix: Bytes,
+                    raw: Bytes,
+                ) -> Result[bool, EntryRefusal[E]] {
+                    set_entry_key(mut key, first, prefix, suffix)
+                    let (
+                        take j,
+                        take k,
+                        start,
+                    ) = read.entry_parts(ix.kind == Unique, ix.key, ix.primary, key, raw) ?=> Row
+                    let passed = pass_bytes_entry(
+                        ix.payload,
+                        ix.id,
+                        take j,
+                        take k,
+                        list.slice(raw, start, list.len(raw)),
+                        visit,
+                    )
+                        ?=> Row
+                    Ok((passed ?=> Visitor) == Continue)
+                },
+            )?
+            match take result {
+                Ok(_) => Ok(Ok(())),
+                Error(Row(take problem)) => Error(take problem),
+                Error(Visitor(take problem)) => Ok(Error(take problem)),
+            }
         },
-    )?
-    match take result {
-        Ok(_) => Ok(Ok(())),
-        Error(Row(take problem)) => Error(take problem),
-        Error(Visitor(take problem)) => Ok(Error(take problem)),
+        EmptyRange => {
+            let mut scan = read.scan_span()
+            read.note_rest(txn.tx_reads(tx.inner), ops, mut scan, false, low, high)
+            Ok(Ok(()))
+        },
+        ResidentRange(take initial_walk) => {
+            let mut walk = take initial_walk
+            let reads = txn.tx_reads(tx.inner)
+            let mut scan = read.scan_span()
+            let unique = ix.kind == Unique
+            let (lendable, current_schema) = match view ix.payload {
+                VersionedPayload(registered, true) => (true, registered.current),
+                VersionedPayload(_, false) | DirectPayload(_) => (false, 0u16),
+            }
+            let mut key_buf: Inline[u8, 128] = [0u8; 128]
+            let mut long_key: Bytes = list.new()
+            let mut stopped = false
+            let mut outcome: Result[Result[(), E], Error] = Ok(Ok(()))
+            while let Some(take leaf) = page_layout.cursor_next_leaf(mut walk) forever {
+                let page = view leaf.page
+                let page_raw = page_layout.leaf_raw(page)
+                let prefix_len = leaf.prefix
+                let prefix = list.slice(
+                    page_raw,
+                    page_layout.HEADER,
+                    page_layout.HEADER + prefix_len,
+                )
+                let offsets = leaf.offsets
+                let first = leaf.first
+                let remaining = leaf.remaining
+                let base_needed = 5u64 + prefix_len
+                let mut witness = read.begin_leaf(
+                    reads,
+                    ops,
+                    mut scan,
+                    page,
+                    ix.id,
+                    false,
+                    low,
+                    offsets,
+                    prefix_len,
+                    first,
+                    remaining,
+                )
+                let opened_first = read.leaf_witness_opened_first(witness)
+                let is_active = read.leaf_witness_is_active(witness)
+                let mut max_suffix = read.leaf_witness_max_suffix(witness, base_needed)
+                let active_slot = if is_active {
+                    match reads {
+                        Some(logged) => Some(read.active_slot_cell(logged)),
+                        None => None,
+                    }
+                } else {
+                    None
+                }
+                if prefix_len > 0 && prefix_len <= 128 {
+                    copy_bytes_to_inline128(mut key_buf, 0, prefix)
+                }
+                let mut long_has_prefix = false
+                for offset in 0 .. remaining {
+                    let slot = first + offset
+                    let at: u64 = int.widen((list.word_le(page_raw, offsets + 2 * slot) : u16))
+                    let suffix_len: u64 = int.widen((list.word_le(page_raw, at) : u16))
+                    let cell = at + 2 + suffix_len
+                    if let Some(slot_cell) = active_slot {
+                        if suffix_len > max_suffix {
+                            if let Some(logged) = reads {
+                                max_suffix = read.grow_leaf_witness(
+                                    logged,
+                                    mut witness,
+                                    ops,
+                                    false,
+                                    base_needed + suffix_len,
+                                ) -
+                                    base_needed
+                            }
+                        }
+                        core.cell.set(slot_cell, slot)
+                    } else if (offset > 0 || !opened_first) {
+                        if let Some(logged) = reads {
+                            let tail = if offset == 0 {
+                                0u64
+                            } else {
+                                suffix_len
+                            }
+                            read.note_leaf_row(
+                                logged,
+                                ops,
+                                mut scan,
+                                false,
+                                low,
+                                ix.id,
+                                prefix,
+                                list.slice(page_raw, at + 2, cell),
+                                tail,
+                            )
+                        }
+                    }
+                    let raw = if page_raw[cell] == 0 {
+                        let width: u16 = list.word_le(page_raw, cell + 1)
+                        list.slice(page_raw, cell + 3, cell + 3 + int.widen(width))
+                    } else {
+                        page_layout.leaf_slot_value(page, cell)
+                    }
+                    let total_key = prefix_len + suffix_len
+                    let use_inline = prefix_len > 0 && total_key <= 128
+                    if use_inline {
+                        if suffix_len == 1 {
+                            key_buf[prefix_len] = page_raw[at + 2]
+                        } else if suffix_len == 2 {
+                            inline.set_word_le(
+                                mut key_buf,
+                                prefix_len,
+                                (list.word_le(page_raw, at + 2) : u16),
+                            )
+                        } else if suffix_len == 4 {
+                            inline.set_word_le(
+                                mut key_buf,
+                                prefix_len,
+                                (list.word_le(page_raw, at + 2) : u32),
+                            )
+                        } else if suffix_len == 8 {
+                            inline.set_word_le(
+                                mut key_buf,
+                                prefix_len,
+                                (list.word_le(page_raw, at + 2) : u64),
+                            )
+                        } else {
+                            copy_bytes_to_inline128(
+                                mut key_buf,
+                                prefix_len,
+                                list.slice(page_raw, at + 2, cell),
+                            )
+                        }
+                    } else if prefix_len > 0 {
+                        if !long_has_prefix {
+                            list.clear(mut long_key)
+                            list.reserve(mut long_key, total_key)
+                            list.append(mut long_key, prefix)
+                            long_has_prefix = true
+                        } else {
+                            list.truncate(mut long_key, prefix_len)
+                        }
+                        list.append(mut long_key, list.slice(page_raw, at + 2, cell))
+                    }
+                    if !unique {
+                        let mut pos = 0u64
+                        let (take j, take k) = if prefix_len == 0 {
+                            let suffix = list.slice(page_raw, at + 2, cell)
+                            let j_val = match std.codec.take_key_with(suffix, mut pos, ix.key) {
+                                Ok(take val) => take val,
+                                Error(e) => {
+                                    outcome = Error(shift_decode_error(e, 4))
+                                    stopped = true
+                                    break
+                                },
+                            }
+                            let primary = if pos == 0 {
+                                suffix
+                            } else {
+                                list.slice(suffix, pos, suffix_len)
+                            }
+                            let k_val = match std.codec.decode_key(ix.primary, primary) {
+                                Ok(take val) => take val,
+                                Error(e) => {
+                                    outcome = Error(Decode(e))
+                                    stopped = true
+                                    break
+                                },
+                            }
+                            (take j_val, take k_val)
+                        } else if use_inline {
+                            let j_val = match std.codec.take_key_with(
+                                bytebuf.view_inline(key_buf, 0, total_key),
+                                mut pos,
+                                ix.key,
+                            ) {
+                                Ok(take val) => take val,
+                                Error(e) => {
+                                    outcome = Error(shift_decode_error(e, 4))
+                                    stopped = true
+                                    break
+                                },
+                            }
+                            let k_val = match std.codec.decode_key(
+                                ix.primary,
+                                bytebuf.view_inline(key_buf, pos, total_key),
+                            ) {
+                                Ok(take val) => take val,
+                                Error(e) => {
+                                    outcome = Error(Decode(e))
+                                    stopped = true
+                                    break
+                                },
+                            }
+                            (take j_val, take k_val)
+                        } else {
+                            let j_val = match std.codec.take_key_with(long_key, mut pos, ix.key) {
+                                Ok(take val) => take val,
+                                Error(e) => {
+                                    outcome = Error(shift_decode_error(e, 4))
+                                    stopped = true
+                                    break
+                                },
+                            }
+                            let primary = if pos == 0 {
+                                view long_key
+                            } else {
+                                list.slice(long_key, pos, total_key)
+                            }
+                            let k_val = match std.codec.decode_key(ix.primary, primary) {
+                                Ok(take val) => take val,
+                                Error(e) => {
+                                    outcome = Error(Decode(e))
+                                    stopped = true
+                                    break
+                                },
+                            }
+                            (take j_val, take k_val)
+                        }
+                        if lendable && list.len(raw) >= 2 {
+                            let stored: u16 = list.word_le(raw, 0)
+                            if stored == current_schema {
+                                if let Some(lent) = std.codec.lend_byte_slice_at(raw, 2) {
+                                    match visit(take j, take k, LentBytes(view lent)) {
+                                        Ok(Continue) => continue,
+                                        Ok(Stop) => {
+                                            stopped = true
+                                            break
+                                        },
+                                        Error(take problem) => {
+                                            outcome = Ok(Error(take problem))
+                                            stopped = true
+                                            break
+                                        },
+                                    }
+                                }
+                            }
+                        }
+                        match pass_bytes_entry(ix.payload, ix.id, take j, take k, raw, visit) {
+                            Ok(Ok(Continue)) => (),
+                            Ok(Ok(Stop)) => {
+                                stopped = true
+                                break
+                            },
+                            Ok(Error(take problem)) => {
+                                outcome = Ok(Error(take problem))
+                                stopped = true
+                                break
+                            },
+                            Error(take problem) => {
+                                outcome = Error(take problem)
+                                stopped = true
+                                break
+                            },
+                        }
+                    } else {
+                        let decoded = if prefix_len == 0 {
+                            decode_unique_entry_parts(
+                                ix.key,
+                                ix.primary,
+                                list.slice(page_raw, at + 2, cell),
+                                raw,
+                            )
+                        } else if use_inline {
+                            decode_unique_entry_parts(
+                                ix.key,
+                                ix.primary,
+                                bytebuf.view_inline(key_buf, 0, total_key),
+                                raw,
+                            )
+                        } else {
+                            decode_unique_entry_parts(ix.key, ix.primary, long_key, raw)
+                        }
+                        let (take j, take k, start) = match take decoded {
+                            Ok(take parts) => take parts,
+                            Error(take problem) => {
+                                outcome = Error(take problem)
+                                stopped = true
+                                break
+                            },
+                        }
+                        match pass_bytes_entry(
+                            ix.payload,
+                            ix.id,
+                            take j,
+                            take k,
+                            list.slice(raw, start, list.len(raw)),
+                            visit,
+                        ) {
+                            Ok(Ok(Continue)) => (),
+                            Ok(Ok(Stop)) => {
+                                stopped = true
+                                break
+                            },
+                            Ok(Error(take problem)) => {
+                                outcome = Ok(Error(take problem))
+                                stopped = true
+                                break
+                            },
+                            Error(take problem) => {
+                                outcome = Error(take problem)
+                                stopped = true
+                                break
+                            },
+                        }
+                    }
+                }
+                read.end_leaf(reads, ops, mut scan, witness)
+                if stopped {
+                    break
+                }
+            }
+            if !stopped {
+                read.note_rest(reads, ops, mut scan, false, low, high)
+            }
+            take outcome
+        },
     }
 }
 
@@ -601,42 +1453,366 @@ pub fn visit_string_entries[J, K, V, E](
     check_tx_visitor_residency(tx, ix.id)?
     let low = index_bound(ix.id, ix.key, lo, false)?
     let high = index_bound(ix.id, ix.key, hi, true)?
-    let mut key = catalog.prefix(ix.id)?
-    let result = txn.visit_range_rows(
-        tx.inner,
-        ix.id,
-        take low,
-        take high,
-        false,
-        span_ops(),
-        scoped fn(
-            first: bool,
-            prefix: Bytes,
-            suffix: Bytes,
-            raw: Bytes,
-        ) -> Result[bool, EntryRefusal[E]] {
-            set_entry_key(mut key, first, prefix, suffix)
-            let (
-                take j,
-                take k,
-                start,
-            ) = read.entry_parts(ix.kind == Unique, ix.key, ix.primary, key, raw) ?=> Row
-            let passed = pass_string_entry(
-                ix.payload,
+    let ops = span_ops()
+    let opened = txn.open_resident_range_cursor(tx.inner, ix.id, low, high, false)?
+    match take opened {
+        FallbackRange => {
+            let mut key = catalog.prefix(ix.id)?
+            let result = txn.visit_range_rows(
+                tx.inner,
                 ix.id,
-                take j,
-                take k,
-                list.slice(raw, start, list.len(raw)),
-                visit,
-            )
-                ?=> Row
-            Ok((passed ?=> Visitor) == Continue)
+                take low,
+                take high,
+                false,
+                ops,
+                scoped fn(
+                    first: bool,
+                    prefix: Bytes,
+                    suffix: Bytes,
+                    raw: Bytes,
+                ) -> Result[bool, EntryRefusal[E]] {
+                    set_entry_key(mut key, first, prefix, suffix)
+                    let (
+                        take j,
+                        take k,
+                        start,
+                    ) = read.entry_parts(ix.kind == Unique, ix.key, ix.primary, key, raw) ?=> Row
+                    let passed = pass_string_entry(
+                        ix.payload,
+                        ix.id,
+                        take j,
+                        take k,
+                        list.slice(raw, start, list.len(raw)),
+                        visit,
+                    )
+                        ?=> Row
+                    Ok((passed ?=> Visitor) == Continue)
+                },
+            )?
+            match take result {
+                Ok(_) => Ok(Ok(())),
+                Error(Row(take problem)) => Error(take problem),
+                Error(Visitor(take problem)) => Ok(Error(take problem)),
+            }
         },
-    )?
-    match take result {
-        Ok(_) => Ok(Ok(())),
-        Error(Row(take problem)) => Error(take problem),
-        Error(Visitor(take problem)) => Ok(Error(take problem)),
+        EmptyRange => {
+            let mut scan = read.scan_span()
+            read.note_rest(txn.tx_reads(tx.inner), ops, mut scan, false, low, high)
+            Ok(Ok(()))
+        },
+        ResidentRange(take initial_walk) => {
+            let mut walk = take initial_walk
+            let reads = txn.tx_reads(tx.inner)
+            let mut scan = read.scan_span()
+            let unique = ix.kind == Unique
+            let (lendable, current_schema) = match view ix.payload {
+                VersionedPayload(registered, true) => (true, registered.current),
+                VersionedPayload(_, false) | DirectPayload(_) => (false, 0u16),
+            }
+            let mut key_buf: Inline[u8, 128] = [0u8; 128]
+            let mut long_key: Bytes = list.new()
+            let mut stopped = false
+            let mut outcome: Result[Result[(), E], Error] = Ok(Ok(()))
+            while let Some(take leaf) = page_layout.cursor_next_leaf(mut walk) forever {
+                let page = view leaf.page
+                let page_raw = page_layout.leaf_raw(page)
+                let prefix_len = leaf.prefix
+                let prefix = list.slice(
+                    page_raw,
+                    page_layout.HEADER,
+                    page_layout.HEADER + prefix_len,
+                )
+                let offsets = leaf.offsets
+                let first = leaf.first
+                let remaining = leaf.remaining
+                let base_needed = 5u64 + prefix_len
+                let mut witness = read.begin_leaf(
+                    reads,
+                    ops,
+                    mut scan,
+                    page,
+                    ix.id,
+                    false,
+                    low,
+                    offsets,
+                    prefix_len,
+                    first,
+                    remaining,
+                )
+                let opened_first = read.leaf_witness_opened_first(witness)
+                let is_active = read.leaf_witness_is_active(witness)
+                let mut max_suffix = read.leaf_witness_max_suffix(witness, base_needed)
+                let active_slot = if is_active {
+                    match reads {
+                        Some(logged) => Some(read.active_slot_cell(logged)),
+                        None => None,
+                    }
+                } else {
+                    None
+                }
+                if prefix_len > 0 && prefix_len <= 128 {
+                    copy_bytes_to_inline128(mut key_buf, 0, prefix)
+                }
+                let mut long_has_prefix = false
+                for offset in 0 .. remaining {
+                    let slot = first + offset
+                    let at: u64 = int.widen((list.word_le(page_raw, offsets + 2 * slot) : u16))
+                    let suffix_len: u64 = int.widen((list.word_le(page_raw, at) : u16))
+                    let cell = at + 2 + suffix_len
+                    if let Some(slot_cell) = active_slot {
+                        if suffix_len > max_suffix {
+                            if let Some(logged) = reads {
+                                max_suffix = read.grow_leaf_witness(
+                                    logged,
+                                    mut witness,
+                                    ops,
+                                    false,
+                                    base_needed + suffix_len,
+                                ) -
+                                    base_needed
+                            }
+                        }
+                        core.cell.set(slot_cell, slot)
+                    } else if (offset > 0 || !opened_first) {
+                        if let Some(logged) = reads {
+                            let tail = if offset == 0 {
+                                0u64
+                            } else {
+                                suffix_len
+                            }
+                            read.note_leaf_row(
+                                logged,
+                                ops,
+                                mut scan,
+                                false,
+                                low,
+                                ix.id,
+                                prefix,
+                                list.slice(page_raw, at + 2, cell),
+                                tail,
+                            )
+                        }
+                    }
+                    let raw = if page_raw[cell] == 0 {
+                        let width: u16 = list.word_le(page_raw, cell + 1)
+                        list.slice(page_raw, cell + 3, cell + 3 + int.widen(width))
+                    } else {
+                        page_layout.leaf_slot_value(page, cell)
+                    }
+                    let total_key = prefix_len + suffix_len
+                    let use_inline = prefix_len > 0 && total_key <= 128
+                    if use_inline {
+                        if suffix_len == 1 {
+                            key_buf[prefix_len] = page_raw[at + 2]
+                        } else if suffix_len == 2 {
+                            inline.set_word_le(
+                                mut key_buf,
+                                prefix_len,
+                                (list.word_le(page_raw, at + 2) : u16),
+                            )
+                        } else if suffix_len == 4 {
+                            inline.set_word_le(
+                                mut key_buf,
+                                prefix_len,
+                                (list.word_le(page_raw, at + 2) : u32),
+                            )
+                        } else if suffix_len == 8 {
+                            inline.set_word_le(
+                                mut key_buf,
+                                prefix_len,
+                                (list.word_le(page_raw, at + 2) : u64),
+                            )
+                        } else {
+                            copy_bytes_to_inline128(
+                                mut key_buf,
+                                prefix_len,
+                                list.slice(page_raw, at + 2, cell),
+                            )
+                        }
+                    } else if prefix_len > 0 {
+                        if !long_has_prefix {
+                            list.clear(mut long_key)
+                            list.reserve(mut long_key, total_key)
+                            list.append(mut long_key, prefix)
+                            long_has_prefix = true
+                        } else {
+                            list.truncate(mut long_key, prefix_len)
+                        }
+                        list.append(mut long_key, list.slice(page_raw, at + 2, cell))
+                    }
+                    if !unique {
+                        let mut pos = 0u64
+                        let (take j, take k) = if prefix_len == 0 {
+                            let suffix = list.slice(page_raw, at + 2, cell)
+                            let j_val = match std.codec.take_key_with(suffix, mut pos, ix.key) {
+                                Ok(take val) => take val,
+                                Error(e) => {
+                                    outcome = Error(shift_decode_error(e, 4))
+                                    stopped = true
+                                    break
+                                },
+                            }
+                            let primary = if pos == 0 {
+                                suffix
+                            } else {
+                                list.slice(suffix, pos, suffix_len)
+                            }
+                            let k_val = match std.codec.decode_key(ix.primary, primary) {
+                                Ok(take val) => take val,
+                                Error(e) => {
+                                    outcome = Error(Decode(e))
+                                    stopped = true
+                                    break
+                                },
+                            }
+                            (take j_val, take k_val)
+                        } else if use_inline {
+                            let j_val = match std.codec.take_key_with(
+                                bytebuf.view_inline(key_buf, 0, total_key),
+                                mut pos,
+                                ix.key,
+                            ) {
+                                Ok(take val) => take val,
+                                Error(e) => {
+                                    outcome = Error(shift_decode_error(e, 4))
+                                    stopped = true
+                                    break
+                                },
+                            }
+                            let k_val = match std.codec.decode_key(
+                                ix.primary,
+                                bytebuf.view_inline(key_buf, pos, total_key),
+                            ) {
+                                Ok(take val) => take val,
+                                Error(e) => {
+                                    outcome = Error(Decode(e))
+                                    stopped = true
+                                    break
+                                },
+                            }
+                            (take j_val, take k_val)
+                        } else {
+                            let j_val = match std.codec.take_key_with(long_key, mut pos, ix.key) {
+                                Ok(take val) => take val,
+                                Error(e) => {
+                                    outcome = Error(shift_decode_error(e, 4))
+                                    stopped = true
+                                    break
+                                },
+                            }
+                            let primary = if pos == 0 {
+                                view long_key
+                            } else {
+                                list.slice(long_key, pos, total_key)
+                            }
+                            let k_val = match std.codec.decode_key(ix.primary, primary) {
+                                Ok(take val) => take val,
+                                Error(e) => {
+                                    outcome = Error(Decode(e))
+                                    stopped = true
+                                    break
+                                },
+                            }
+                            (take j_val, take k_val)
+                        }
+                        if lendable && list.len(raw) >= 2 {
+                            let stored: u16 = list.word_le(raw, 0)
+                            if stored == current_schema {
+                                if let Some(lent) = std.codec.lend_string_at(raw, 2) {
+                                    match visit(take j, take k, LentString(view lent)) {
+                                        Ok(Continue) => continue,
+                                        Ok(Stop) => {
+                                            stopped = true
+                                            break
+                                        },
+                                        Error(take problem) => {
+                                            outcome = Ok(Error(take problem))
+                                            stopped = true
+                                            break
+                                        },
+                                    }
+                                }
+                            }
+                        }
+                        match pass_string_entry(ix.payload, ix.id, take j, take k, raw, visit) {
+                            Ok(Ok(Continue)) => (),
+                            Ok(Ok(Stop)) => {
+                                stopped = true
+                                break
+                            },
+                            Ok(Error(take problem)) => {
+                                outcome = Ok(Error(take problem))
+                                stopped = true
+                                break
+                            },
+                            Error(take problem) => {
+                                outcome = Error(take problem)
+                                stopped = true
+                                break
+                            },
+                        }
+                    } else {
+                        let decoded = if prefix_len == 0 {
+                            decode_unique_entry_parts(
+                                ix.key,
+                                ix.primary,
+                                list.slice(page_raw, at + 2, cell),
+                                raw,
+                            )
+                        } else if use_inline {
+                            decode_unique_entry_parts(
+                                ix.key,
+                                ix.primary,
+                                bytebuf.view_inline(key_buf, 0, total_key),
+                                raw,
+                            )
+                        } else {
+                            decode_unique_entry_parts(ix.key, ix.primary, long_key, raw)
+                        }
+                        let (take j, take k, start) = match take decoded {
+                            Ok(take parts) => take parts,
+                            Error(take problem) => {
+                                outcome = Error(take problem)
+                                stopped = true
+                                break
+                            },
+                        }
+                        match pass_string_entry(
+                            ix.payload,
+                            ix.id,
+                            take j,
+                            take k,
+                            list.slice(raw, start, list.len(raw)),
+                            visit,
+                        ) {
+                            Ok(Ok(Continue)) => (),
+                            Ok(Ok(Stop)) => {
+                                stopped = true
+                                break
+                            },
+                            Ok(Error(take problem)) => {
+                                outcome = Ok(Error(take problem))
+                                stopped = true
+                                break
+                            },
+                            Error(take problem) => {
+                                outcome = Error(take problem)
+                                stopped = true
+                                break
+                            },
+                        }
+                    }
+                }
+                read.end_leaf(reads, ops, mut scan, witness)
+                if stopped {
+                    break
+                }
+            }
+            if !stopped {
+                read.note_rest(reads, ops, mut scan, false, low, high)
+            }
+            take outcome
+        },
     }
 }
 

@@ -240,6 +240,28 @@ pkg fn open_range_bounds[Event: inert + shareable + send](
     Ok((take cursor, None, None))
 }
 
+pkg type ResidentRangeCursor: send = ResidentRange(page_layout.Cursor) | EmptyRange | FallbackRange
+
+pkg fn open_resident_range_cursor[Event: inert + shareable + send](
+    tx: TxState[Event],
+    id: u32,
+    low: Bytes,
+    high: Bytes,
+    reverse: bool,
+) -> Result[ResidentRangeCursor, store.Error] {
+    if option.is_some(tx.shared) || tx_tiered_descriptor(tx, id)? {
+        return Ok(FallbackRange)
+    }
+    let tree = transaction_collection_pages(tx)?
+    let opened = catalog.collection_cursor(tree, id, low, high, reverse)?
+    Ok(
+        match take opened {
+            Some(pages.CollectionCursor(walk: take walk, ..)) => ResidentRange(take walk),
+            None => EmptyRange,
+        },
+    )
+}
+
 pkg scoped type IndexRange {
     tree: pages.PageTree,
     cursor: Option[pages.CollectionCursor],
@@ -264,23 +286,23 @@ pkg fn visit_range_rows[Event: inert + shareable + send, E](
     } else {
         view low
     }
-    let noted = scoped fn(
-        first: bool,
-        prefix: Bytes,
-        suffix: Bytes,
-        raw: Bytes,
-    ) -> Result[bool, E] {
-        if let Some(logged) = reads {
-            let tail = if first {
-                0u64
-            } else {
-                list.len(suffix)
-            }
-            read.note_leaf_row(logged, ops, mut scan, reverse, edge, id, prefix, suffix, tail)
-        }
-        visit(first, prefix, suffix, raw)
-    }
     let result = if let Some(shared) = tx.shared {
+        let noted = scoped fn(
+            first: bool,
+            prefix: Bytes,
+            suffix: Bytes,
+            raw: Bytes,
+        ) -> Result[bool, E] {
+            if let Some(logged) = reads {
+                let tail = if first {
+                    0u64
+                } else {
+                    list.len(suffix)
+                }
+                read.note_leaf_row(logged, ops, mut scan, reverse, edge, id, prefix, suffix, tail)
+            }
+            visit(first, prefix, suffix, raw)
+        }
         capture.shared_visit_rows(shared, id, low, high, reverse, noted)?
     } else if let Some(take tiered_cursor) = tx_tiered_rows(tx, id, low, high, true, reverse)? {
         let mut cursor = take tiered_cursor
@@ -293,7 +315,11 @@ pkg fn visit_range_rows[Event: inert + shareable + send, E](
             tx.pins,
             mut cursor,
         )? forever {
-            let step = noted(true, b"", list.slice(key, 4, list.len(key)), raw)
+            let suffix = list.slice(key, 4, list.len(key))
+            if let Some(logged) = reads {
+                read.note_leaf_row(logged, ops, mut scan, reverse, edge, id, b"", suffix, 0)
+            }
+            let step = visit(true, b"", suffix, raw)
             if let Ok(true) = view step {
                 ()
             } else {
@@ -306,8 +332,117 @@ pkg fn visit_range_rows[Event: inert + shareable + send, E](
         let tree = transaction_collection_pages(tx)?
         let opened = catalog.collection_cursor(tree, id, low, high, reverse)?
         if let Some(take rows) = take opened {
-            let pages.CollectionCursor(walk: take walk, ..) = take rows
-            page_layout.visit_leaf_rows(take walk, noted)
+            let pages.CollectionCursor(walk: take initial_walk, ..) = take rows
+            let mut walk = take initial_walk
+            let mut outcome: Result[bool, E] = Ok(true)
+            let mut stopped = false
+            let extra = if reverse {
+                4u64
+            } else {
+                5u64
+            }
+            while let Some(take leaf) = page_layout.cursor_next_leaf(mut walk) forever {
+                let page = view leaf.page
+                let page_raw = page_layout.leaf_raw(page)
+                let prefix_len = leaf.prefix
+                let prefix = list.slice(
+                    page_raw,
+                    page_layout.HEADER,
+                    page_layout.HEADER + prefix_len,
+                )
+                let offsets = leaf.offsets
+                let first = leaf.first
+                let remaining = leaf.remaining
+                let base_needed = extra + prefix_len
+                let mut witness = read.begin_leaf(
+                    reads,
+                    ops,
+                    mut scan,
+                    page,
+                    id,
+                    reverse,
+                    edge,
+                    offsets,
+                    prefix_len,
+                    first,
+                    remaining,
+                )
+                let opened_first = read.leaf_witness_opened_first(witness)
+                let is_active = read.leaf_witness_is_active(witness)
+                let mut max_suffix = read.leaf_witness_max_suffix(witness, base_needed)
+                let active_slot = if is_active {
+                    match reads {
+                        Some(logged) => Some(read.active_slot_cell(logged)),
+                        None => None,
+                    }
+                } else {
+                    None
+                }
+                for offset in 0 .. remaining {
+                    let slot = if reverse {
+                        first - offset
+                    } else {
+                        first + offset
+                    }
+                    let at: u64 = int.widen((list.word_le(page_raw, offsets + 2 * slot) : u16))
+                    let suffix_len: u64 = int.widen((list.word_le(page_raw, at) : u16))
+                    let cell = at + 2 + suffix_len
+                    let suffix = list.slice(page_raw, at + 2, cell)
+                    if let Some(slot_cell) = active_slot {
+                        if suffix_len > max_suffix {
+                            if let Some(logged) = reads {
+                                max_suffix = read.grow_leaf_witness(
+                                    logged,
+                                    mut witness,
+                                    ops,
+                                    reverse,
+                                    base_needed + suffix_len,
+                                ) -
+                                    base_needed
+                            }
+                        }
+                        core.cell.set(slot_cell, slot)
+                    } else if (offset > 0 || !opened_first) {
+                        if let Some(logged) = reads {
+                            let tail = if offset == 0 {
+                                0u64
+                            } else {
+                                suffix_len
+                            }
+                            read.note_leaf_row(
+                                logged,
+                                ops,
+                                mut scan,
+                                reverse,
+                                edge,
+                                id,
+                                prefix,
+                                suffix,
+                                tail,
+                            )
+                        }
+                    }
+                    let raw = if page_raw[cell] == 0 {
+                        let width: u16 = list.word_le(page_raw, cell + 1)
+                        list.slice(page_raw, cell + 3, cell + 3 + int.widen(width))
+                    } else {
+                        page_layout.leaf_slot_value(page, cell)
+                    }
+                    let step = visit(offset == 0, prefix, suffix, raw)
+                    if let Ok(true) = view step {
+                        ()
+                    } else {
+                        outcome = take step
+                        stopped = true
+                        break
+                    }
+                }
+                read.end_leaf(reads, ops, mut scan, witness)
+                if stopped {
+                    break
+                }
+            }
+            take outcome
         } else {
             Ok(true)
         }
