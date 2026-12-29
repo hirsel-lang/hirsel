@@ -2,9 +2,148 @@ const RN_REGION_COPIES: u64 = RN_CONTEXT + 288
 
 const RN_REGION_CLOSES: u64 = RN_CONTEXT + 296
 
+const RN_REAL_SLAB: u64 = RN_CONTEXT + 304
+
+// Faithful model of x86-64 `native_heap.s` slab blocks (`SLAB_CLASS = 254`,
+// `[data - 8] = 0`, charges accumulated on descriptor `SLAB_CHARGED` at +40,
+// `SLAB_EPOCH` at +32, `SLAB_CHILD` at +64).
+fn rn_real_slab_alloc(mut vm: RnVm, owner: u64, physical: u64, charge: u64) -> Option[u64] {
+    let limit_addr = rn_state(vm, native.LIMIT)
+    let used = rn_load(vm, limit_addr)
+    if charge > RN_NONE - used {
+        rn_store(mut vm, rn_state(vm, native.CAUSE_REQ), charge)
+        rn_store(mut vm, rn_state(vm, native.CAUSE_REQ) + 8, RN_NONE - used)
+        return None
+    }
+    let epoch = rn_load(vm, rn_state(vm, native.EPOCH))
+    let desc = if rn_load(vm, owner + 32) == epoch {
+        owner
+    } else {
+        let first_child = rn_load(vm, owner + 64)
+        if first_child != 0 && rn_load(vm, first_child + 32) == epoch {
+            first_child
+        } else {
+            let child = rn_alloc(mut vm, 96)
+            rn_store(mut vm, child + 32, epoch)
+            rn_store(mut vm, child + 64, first_child)
+            rn_store(mut vm, owner + 64, child)
+            child
+        }
+    }
+    let raw = rn_alloc(mut vm, physical + 32)
+    rn_store(mut vm, raw, rn_load(vm, desc))
+    rn_store(mut vm, desc, raw)
+    rn_store(mut vm, raw + 16, epoch | 254)
+    rn_store(mut vm, raw + 24, 0)
+    rn_store(mut vm, limit_addr, used + charge)
+    rn_store(mut vm, desc + 40, rn_load(vm, desc + 40) + charge)
+    Some(raw + 32)
+}
+
+fn rn_real_slab(
+    mut vm: RnVm,
+    b: ir.Body,
+    r: ir.Range,
+    args: List[u64],
+) -> Option[Option[List[u64]]] {
+    if rn_load(vm, RN_REAL_SLAB) == 0 {
+        return None
+    }
+    if ir.spelled(b, r, "slab_open") {
+        let owner = rn_alloc(mut vm, 96)
+        rn_store(mut vm, owner + 32, rn_load(vm, rn_state(vm, native.EPOCH)))
+        rn_store(mut vm, owner + 40, 0)
+        rn_store(mut vm, owner + 64, 0)
+        rn_store(mut vm, owner + 80, rn_load(vm, rn_state(vm, native.LIMIT)))
+        return Some(Some([owner]))
+    }
+    if ir.spelled(b, r, "slab_alloc") {
+        let Some(p) = rn_real_slab_alloc(mut vm, args[0], args[1], args[2]) else {
+            return Some(None)
+        }
+        return Some(Some([p]))
+    }
+    if ir.spelled(b, r, "slab_drop") {
+        let mut d = args[0]
+        assert(rn_load(vm, d + 72) == 0)
+        while d != 0 {
+            let epoch = rn_load(vm, d + 32)
+            let charged = rn_load(vm, d + 40)
+            if charged != 0 {
+                let mut payer = rn_state(vm, native.LIMIT)
+                let mut frame = rn_load(vm, rn_state(vm, native.BOUND))
+                while frame != 0 && rn_load(vm, frame + 16) > epoch {
+                    payer = frame
+                    frame = rn_load(vm, frame + 8)
+                }
+                let cur = rn_load(vm, payer)
+                assert(
+                    cur >= charged, "slab_drop over-refunded payer: cur=\(cur) charged=\(charged)",
+                )
+                rn_store(mut vm, payer, cur - charged)
+            }
+            let mut p = rn_load(vm, d)
+            while p != 0 {
+                let next = rn_load(vm, p)
+                rn_free(mut vm, p)
+                p = next
+            }
+            let next_d = rn_load(vm, d + 64)
+            rn_free(mut vm, d)
+            d = next_d
+        }
+        return Some(Some([]))
+    }
+    if ir.spelled(b, r, "list_reserve")
+        && args[0] >= RN_HEAP + 32
+        && map.get(vm.live, args[0] - 32) != None
+        && (rn_load(vm, args[0] - 16) & 255) == 254 {
+        let (l, size, count) = (args[0], args[1], args[2])
+        let data = rn_load(vm, l)
+        let len = rn_load(vm, l + 8)
+        let cap = rn_load(vm, l + 16)
+        if count > RN_NONE - len {
+            return Some(None)
+        }
+        let need = len + count
+        let mut at = data
+        if need > cap {
+            let mut grown = if need > 2 * cap {
+                need
+            } else {
+                2 * cap
+            }
+            if grown < args[4] {
+                grown = args[4]
+            }
+            let charge = (grown * args[3] + 7) / 8 * 8
+            let owner = rn_load(vm, l + 24)
+            let Some(fresh) = rn_real_slab_alloc(mut vm, owner, grown * size, charge) else {
+                return Some(None)
+            }
+            rn_copy(mut vm, fresh, data, len * size)
+            rn_store(mut vm, l, fresh)
+            rn_store(mut vm, l + 16, grown)
+            at = fresh
+        }
+        rn_store(mut vm, l + 8, need)
+        return Some(Some([at + len * size]))
+    }
+    if (ir.spelled(b, r, "free") || ir.spelled(b, r, "free_list"))
+        && args[0] >= RN_HEAP + 32
+        && map.get(vm.live, args[0] - 32) != None
+        && (rn_load(vm, args[0] - 16) & 255) == 254 {
+        return Some(Some([]))
+    }
+    None
+}
+
 // Give each result its own checked block with a private link. Freeing the
 // interior pointer as a list, losing a link or closing twice fails the run.
 fn rn_region(mut vm: RnVm, b: ir.Body, r: ir.Range, args: List[u64]) -> Option[Option[List[u64]]] {
+    if let Some(take reply) = rn_real_slab(mut vm, b, r, args) {
+        return Some(take reply)
+    }
     if let Some(take reply) = rn_slab(mut vm, b, r, args) {
         return Some(take reply)
     }
@@ -187,4 +326,109 @@ fn native_region_refills_preserve_old_text_and_refund_the_payer() {
         }
     }
     assert(seen == 1)
+}
+
+@test
+fn slab_finish_trim_refunds_stream_tail_and_debits_slab_descriptor() {
+    let src =
+        #|fn room(n: u64) -> bool {
+        #|    let mut xs: List[u64] = list.new()
+        #|    match list.try_reserve(mut xs, n) { Ok(()) => true, Error(_) => false }
+        #|}
+        #|fn go(trim: u64) -> u64 {
+        #|    let result = bound bytes 80 {
+        #|        let inside = region r {
+        #|            let Ok(take b) = build_stream_in(r, bytes 64, fn(take w: Writer[Text, in r]) -> Result[Child[Text], BuildError] {
+        #|                emit(take w, "hello")
+        #|            }) else { return 0 }
+        #|            let t = if trim == 1 { finish_trim(take b) } else { finish(take b) }
+        #|            let mut xs: List[u64] = list.new()
+        #|            let extra: u64 = match list.try_reserve(mut xs, 8) {
+        #|                Ok(()) => 8,
+        #|                Error(_) => 90,
+        #|            }
+        #|            text.len(t) * 100 + extra
+        #|        }
+        #|        // After `slab_drop`, the outer bound must hold exactly 80 bytes (no double-refund).
+        #|        if !room(10) || room(11) { return 1 }
+        #|        inside
+        #|    }
+        #|    match result { Ok(v) => v, Error(_) => 0 }
+        #|}
+        #|fn nested_inner_trim() -> u64 {
+        #|    let out = bound bytes 80 {
+        #|        let ok = region r {
+        #|            let Ok(take b) = build_stream_in(r, bytes 64, fn(take w: Writer[Text, in r]) -> Result[Child[Text], BuildError] {
+        #|                emit(take w, "hello")
+        #|            }) else { return 0 }
+        #|            let inner = bound bytes 16 {
+        #|                let t = finish_trim(take b)
+        #|                let Error(_) = (bound bytes 17 { () }) else { return 0 }
+        #|                text.len(t)
+        #|            }
+        #|            let Ok(n) = inner else { return 0 }
+        #|            if !room(8) || room(9) { return 0 }
+        #|            n
+        #|        }
+        #|        if !room(10) || room(11) { return 0 }
+        #|        ok
+        #|    }
+        #|    match out { Ok(v) => v, Error(_) => 0 }
+        #|}
+        #|fn lent_multi_child_epoch_trim() -> u64 {
+        #|    let out = bound bytes 256 {
+        #|        let ok = region r {
+        #|            let _ = text.copy_in(r, "outer")
+        #|            let mid = bound bytes 160 {
+        #|                let Ok(take b) = build_stream_in(r, bytes 64, fn(take w: Writer[Text, in r]) -> Result[Child[Text], BuildError] {
+        #|                    emit(take w, "hello")
+        #|                }) else { return 0 }
+        #|                // Force a nested epoch child `C2`, then return to `E1` and create a
+        #|                // second `E1` child `C1'` holding only 16 bytes ahead of `C1` (64 bytes).
+        #|                let inner = bound bytes 32 {
+        #|                    text.len(text.copy_in(r, "nested"))
+        #|                }
+        #|                let Ok(k) = inner else { return 0 }
+        #|                let _ = text.copy_in(r, "small")
+        #|                let t = finish_trim(take b)
+        #|                // E1 spent 64 (stream) + 16 (nested) + 16 (small) - 48 (trim) = 48 -> 112 left (14 u64s).
+        #|                if !room(14) || room(15) { return 0 }
+        #|                text.len(t) + k
+        #|            }
+        #|            match mid { Ok(v) => v, Error(_) => 0 }
+        #|        }
+        #|        if !room(32) || room(33) { return 0 }
+        #|        ok
+        #|    }
+        #|    match out { Ok(v) => v, Error(_) => 0 }
+        #|}
+        #|fn main() -> i64 {
+        #|    let a = go(0)
+        #|    let b = go(1)
+        #|    let c = nested_inner_trim()
+        #|    let d = lent_multi_child_epoch_trim()
+        #|    if a == 590 && b == 508 && c == 5 && d == 11 {
+        #|        42
+        #|    } else {
+        #|        int.narrow(a * 1000000 + b * 1000 + c * 10 + d)
+        #|    }
+        #|}
+        #|
+    let (m, c) = result.unwrap(st_check_source(src))
+    let mut sx = native.session()
+    if let Error(
+        why,
+    ) = native.standalone_target(mut sx, m, c, ir.empty_list(), member.X86_64Linux) {
+        fail("standalone x86-64 link failed: \(why)")
+    }
+    let bodies = result.unwrap(native.bodies(m, c, member.X86_64Linux))
+    assert(slab_ops(bodies) == (true, true, true))
+    let mut vm = rn_vm()
+    rn_store(mut vm, RN_REAL_SLAB, 1)
+    let ran = rn_start_in(take vm, c, bodies)
+    let got = match ran.result {
+        Some(xs) if list.len(xs) == 1 => xs[0],
+        None | Some(..) => 0,
+    }
+    assert(got == 42u64 && ran.leaked == 0, "got=\(got) leaked=\(ran.leaked)")
 }
