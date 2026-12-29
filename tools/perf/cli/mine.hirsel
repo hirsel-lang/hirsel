@@ -1692,6 +1692,112 @@ pub fn declares_inherited_dependency(manifest: String) -> bool {
     false
 }
 
+pub type StagedSkip: key + send {
+    member: String,
+    reason: String,
+}
+
+pub fn staged_runner_workspace(workload_members: List[String]) -> String {
+    let mut members = string.from(
+        "pkg_v1.Workspace(members: [\"portable\", \"model\", \"host\", \"portable/netload\", \"portable/ann/hirsel\"",
+    )
+    for member in workload_members {
+        string.push(mut members, ", \"")
+        string.push(mut members, member)
+        string.push(mut members, "\"")
+    }
+    string.push(mut members, "])\n")
+    take members
+}
+
+/// Parses `PORTABLE_STAGE_SKIPPED <member> <reason>` lines emitted when remote workspace staging
+/// isolates broken workload members so the remaining shard workloads can still run.
+pub fn parse_staged_skips(text: String) -> List[StagedSkip] {
+    let mut out: List[StagedSkip] = []
+    let mut seen: List[String] = []
+    let mut at = 0u64
+    while let Some((raw_line, next)) = string.next_line(text, at) {
+        at = next
+        let line = string.trim(raw_line)
+        let Some(rest) = string.strip_prefix(line, "PORTABLE_STAGE_SKIPPED ") else {
+            continue
+        }
+        let rest_s = string.from(rest)
+        let (member, reason) = match string.split_once(rest_s, " ") {
+            Some((m, r)) => (string.from(m), string.from(string.trim(r))),
+            None => (clone(rest_s), "workspace lock failed"),
+        }
+        if member == "" || list.contains(seen, member) {
+            continue
+        }
+        list.push(mut seen, clone(member))
+        list.push(
+            mut out,
+            StagedSkip(
+                member: take member,
+                reason: if reason == "" {
+                    "workspace lock failed"
+                } else {
+                    take reason
+                },
+            ),
+        )
+    }
+    take out
+}
+
+pub fn staged_skip_matches_workload(member: String, w: mine.manifest.Workload) -> bool {
+    if let Some(pkg_rel) = string.strip_prefix(w.package_or_repo, "tools/perf/") {
+        if pkg_rel == member {
+            return true
+        }
+    }
+    let Some(rest) = string.strip_prefix(w.entry, "tools/perf/portable/workloads/") else {
+        return false
+    }
+    let Some(dir) = string.strip_suffix(rest, "/workload.json") else {
+        return false
+    }
+    let direct = "portable/workloads/\(dir)"
+    member == direct || member == "\(direct)/hirsel"
+}
+
+/// Removes only the waiting workloads whose staged workspace member was isolated during host
+/// staging, returning each removed item with its exact isolation diagnostic while leaving every
+/// other workload intact on the live shard queue.
+pub fn isolate_staged_skips(
+    mut waiting: List[mine.shard.Pending],
+    workloads: List[mine.manifest.Workload],
+    skips: List[StagedSkip],
+) -> List[(mine.shard.Pending, String)] {
+    if list.is_empty(skips) {
+        return []
+    }
+    let mut kept: List[mine.shard.Pending] = []
+    let mut isolated: List[(mine.shard.Pending, String)] = []
+    for item in waiting {
+        let mut matched: Option[String] = None
+        for w in workloads {
+            if w.id != item.job.workload_id {
+                continue
+            }
+            for s in skips {
+                if staged_skip_matches_workload(s.member, w) {
+                    matched = Some("staging failed (isolated): \(s.reason)")
+                    break
+                }
+            }
+            break
+        }
+        match matched {
+            Some(take why) => list.push(mut isolated, (clone(item), take why)),
+            None => list.push(mut kept, clone(item)),
+        }
+    }
+    waiting = take kept
+    take isolated
+}
+
 /// The package of a workload that belongs in the workspace at `perf`, which has the runner in
 /// `portable`. A workload with a workspace of its own (or inherited workspace dependencies that
 /// the staged runner workspace does not declare) has none: one such member would refuse the lock
@@ -2029,22 +2135,23 @@ fn stage_archive(
         let _ = overlaid
     }
     let runner = subdir(env.data, "\(stage)/runner")?
-    let mut wanted: List[String] = ["portable/netload", "portable/ann/hirsel"]
+    let mut workload_members: List[String] = []
     for w in workloads {
         if let Some(take member) = portable_member(runner, w) {
-            if !list.contains(wanted, member) {
-                list.push(mut wanted, take member)
+            if member != "portable/netload"
+                && member != "portable/ann/hirsel"
+                && !list.contains(workload_members, member) {
+                list.push(mut workload_members, take member)
             }
         }
     }
-    let mut members = string.from("pkg_v1.Workspace(members: [\"portable\", \"model\", \"host\"")
-    for member in wanted {
-        string.push(mut members, ", \"")
-        string.push(mut members, member)
-        string.push(mut members, "\"")
+    put(runner, "hirsel.hdata", staged_runner_workspace(workload_members))?
+    let mut member_lines = string.new()
+    for member in workload_members {
+        string.push(mut member_lines, member)
+        string.push(mut member_lines, "\n")
     }
-    string.push(mut members, "])\n")
-    put(runner, "hirsel.hdata", members)?
+    put(runner, "workload-members.txt", member_lines)?
     // Suites that cannot be staged cost only their own rows.
     let unstaged = match stage_suites(env, stage, root_prefix, workloads) {
         Ok(_) => None,
@@ -2269,7 +2376,60 @@ pub fn portable_job_scripts(
         #|ln -sfn "$kit_dir/revision" "$d/toolchain/revision"
         #|ln -sfn "$kit_dir/toolchain" "$d/toolchain/toolchain"
         #|cd "$d"
-        #|own lock "$h" lock runner/portable --package-store runner/vendor
+        #|write_ws() {
+        #|  local m out='pkg_v1.Workspace(members: ["portable", "model", "host", "portable/netload", "portable/ann/hirsel"'
+        #|  for m in "$@"; do
+        #|    out="$out, \"$m\""
+        #|  done
+        #|  printf '%s])\n' "$out" > runner/hirsel.hdata
+        #|}
+        #|lock_ok() {
+        #|  rm -f runner/hirsel.lock
+        #|  own lock "$h" lock runner/portable --package-store runner/vendor
+        #|}
+        #|if ! lock_ok 2>"$d/stage-lock.err"; then
+        #|  if test -f runner/workload-members.txt; then
+        #|    write_ws
+        #|    if ! lock_ok; then
+        #|      cat "$d/stage-lock.err" >&2
+        #|      exit 1
+        #|    fi
+        #|    mapfile -t all_members < runner/workload-members.txt
+        #|    kept_members=()
+        #|    bisect_members() {
+        #|      local n=$#
+        #|      if test "$n" -eq 0; then return 0; fi
+        #|      write_ws "$@"
+        #|      if lock_ok >/dev/null 2>"$d/bisect.err"; then
+        #|        kept_members+=("$@")
+        #|        return 0
+        #|      fi
+        #|      if test "$n" -eq 1; then
+        #|        local why
+        #|        why=$(grep -v '^$' "$d/bisect.err" | head -1 | tr '\r\n\t' '   ')
+        #|        test -n "$why" || why="workspace lock failed"
+        #|        printf 'PORTABLE_STAGE_SKIPPED %s %s\n' "$1" "$why"
+        #|        return 0
+        #|      fi
+        #|      local mid=$((n / 2))
+        #|      bisect_members "${@:1:$mid}"
+        #|      bisect_members "${@:$((mid + 1))}"
+        #|    }
+        #|    if test "${#all_members[@]}" -gt 0; then
+        #|      bisect_members "${all_members[@]}"
+        #|    fi
+        #|    if test "${#kept_members[@]}" -gt 0; then
+        #|      write_ws "${kept_members[@]}"
+        #|    else
+        #|      write_ws
+        #|    fi
+        #|    rm -f runner/hirsel.lock
+        #|    own lock "$h" lock runner/portable --package-store runner/vendor
+        #|  else
+        #|    cat "$d/stage-lock.err" >&2
+        #|    exit 1
+        #|  fi
+        #|fi
         #|own build "$h" build runner/portable --frozen --release --package-store runner/vendor --dir / --grant Args --grant Tasks --grant Clock --grant Stdout --grant Stderr --grant 'Exec=runner/portable/exec.policy shell' -o "$d/portable"
         #|trap - EXIT
     let prepare_template =

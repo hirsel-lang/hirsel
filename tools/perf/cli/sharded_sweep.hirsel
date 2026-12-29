@@ -32,7 +32,7 @@ type Upload: send {
     revision: String,
 }
 
-fn upload(take env: RuntimeEnv, take u: Upload) -> Result[(), String] waits {
+fn upload(take env: RuntimeEnv, take u: Upload) -> Result[List[StagedSkip], String] waits {
     let path = data_path(env.data, u.archive) ?=> |e| fail_text(e)
     let mut body = std.file.open(env.data, path, Read) ?=> |e| host.durable.io_text(e)
     let (
@@ -55,10 +55,11 @@ fn upload(take env: RuntimeEnv, take u: Upload) -> Result[(), String] waits {
         PORTABLE_OUTPUT_MAX,
         core.host.mono_ns(env.c) + 660000000000u64,
     )?
+    let stdout = string.lossy_utf8(reply.stdout)
     let Exited(0) = reply.termination else {
-        return Error(portable_failure_summary(string.lossy_utf8(reply.stdout)))
+        return Error(portable_failure_summary(stdout))
     }
-    Ok(())
+    Ok(parse_staged_skips(stdout))
 }
 
 fn prior_shards(d: Dir, name: String) -> List[mine.shard.Row] waits {
@@ -672,7 +673,7 @@ fn wait_for_quiet(env: RuntimeEnv, j: MineJob, mut cost: AttemptCost) -> Result[
 
 type ShardEvent: send =
     RowDone(RemoteRun)
-    | HostReady(String, Machine, Option[String])
+    | HostReady(String, Machine, Option[String], List[StagedSkip])
     | HostDeferred(String, String, bool, Option[u64])
 
 fn join_host(take env: RuntimeEnv, take req: JoinRequest) -> ShardEvent waits {
@@ -711,6 +712,7 @@ fn join_host(take env: RuntimeEnv, take req: JoinRequest) -> ShardEvent waits {
     }
     let mut upload_env = clone(env)
     upload_env.window = Some((clone(box), clone(req.lease_owner)))
+    let mut skipped: List[StagedSkip] = []
     if req.archive != "" {
         let u = Upload(
             box: clone(box),
@@ -719,11 +721,16 @@ fn join_host(take env: RuntimeEnv, take req: JoinRequest) -> ShardEvent waits {
             kit: clone(m.kit),
             revision: clone(m.kit_sha),
         )
-        if let Error(why) = upload(take upload_env, take u) {
-            if acquired {
-                release_shard_lease(env, clone(box), clone(req.lease_owner))
-            }
-            return HostDeferred(clone(box), "staging failed: \(why)", false, Some(m.load))
+        match upload(take upload_env, take u) {
+            Ok(take isolated) => {
+                skipped = take isolated
+            },
+            Error(why) => {
+                if acquired {
+                    release_shard_lease(env, clone(box), clone(req.lease_owner))
+                }
+                return HostDeferred(clone(box), "staging failed: \(why)", false, Some(m.load))
+            },
         }
     }
     let lease = if acquired {
@@ -731,7 +738,7 @@ fn join_host(take env: RuntimeEnv, take req: JoinRequest) -> ShardEvent waits {
     } else {
         None
     }
-    HostReady(clone(box), take m, take lease)
+    HostReady(clone(box), take m, take lease, take skipped)
 }
 
 fn run_shard_row(take env: RuntimeEnv, take j: MineJob) -> ShardEvent waits {
@@ -1175,7 +1182,7 @@ fn run_rows(
                     list.push(mut issues, take issue)
                 }
             },
-            Done(_, Ok(HostReady(box, take m, lease))) => {
+            Done(_, Ok(HostReady(box, take m, lease, skips))) => {
                 drop_host(mut joining, box)
                 drop_host(mut joining_drain, box)
                 let now = core.host.mono_ns(env.c)
@@ -1195,9 +1202,24 @@ fn run_rows(
                 if quiet && !list.contains(confirmed_quiet, box) {
                     list.push(mut confirmed_quiet, clone(box))
                 }
+                let isolated = isolate_staged_skips(mut waiting, plan.selected_workloads, skips)
+                for (missed, why) in isolated {
+                    let issue = "\(missed.job.workload_id): \(why)"
+                    if !list.contains(issues, issue) {
+                        list.push(mut issues, take issue)
+                    }
+                    unknown_row(d, mut rows, mut evidence, missed.job, why, env.now)?
+                }
                 let mut ids: List[String] = []
                 for w in plan.selected_workloads {
-                    if (leased || quiet) && has_tools(m.inputs, w) {
+                    let mut skipped_here = false
+                    for s in skips {
+                        if staged_skip_matches_workload(s.member, w) {
+                            skipped_here = true
+                            break
+                        }
+                    }
+                    if !skipped_here && (leased || quiet) && has_tools(m.inputs, w) {
                         list.push(mut ids, clone(w.id))
                     }
                 }
