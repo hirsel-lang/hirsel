@@ -257,7 +257,7 @@ static void lowered_operations(HirselCoreContext *ctx, word rw, word ro) {
         } else if (!second && op == 246) {
             // exchanges() below checks this one.
             r.status = 0;
-        } else if (!second && ((op >= 87 && op <= 91) || op >= 247)) {
+        } else if (!second && ((op >= 87 && op <= 91) || op == 96 || op >= 247)) {
             // Only the Direct shells serve these. An embedded program is refused.
             assert(io_err(hirsel_core_host_dir_entry(ctx,op,rw,&from,&into,0).error, 2, 0));
         } else {

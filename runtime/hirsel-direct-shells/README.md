@@ -57,7 +57,7 @@ A kind 0 directory slot carries a byte pointer and length. The explicit
 with one leading NUL byte. An `InstalledDir` slot uses `\0in:PATH` to pin
 a read-only directory beneath the executable. The writable `DirView` spelling is
 `\0view:rw:RIGHTS:PATH` and also takes `create_executable`, `create_link` and `set_mode`.
-Both take `discover_cwd`, `read_root`, `read_posix_metadata`, `read_effective_uid` and `read_host_processes` (1024). Any right may be omitted. The registry sets read-only
+Both take `discover_cwd`, `read_root`, `read_posix_metadata`, `read_effective_uid`, `read_volume` (512) and `read_host_processes` (1024). Any right may be omitted. The registry sets read-only
 (bit 16) for `ro`, and `DIR_RIGHT_VIEW_INSPECT` (bit 17) with the selected low bits.
 A plain path holds only `discover_cwd` (16), and a read-only view of it holds
 nothing. `\0ro:PATH` has none of these rights. `set_mode` or a create right in a read-only

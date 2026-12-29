@@ -89,6 +89,8 @@ HirselCoreHostOutcome hirsel_core_host_op(HirselCoreContext *, uint8_t op, uint6
    90 CreateMode and 91 SetMode take the mode, at most 0777, in place of data.
    92 SetTimes takes a name and [access tag, ns, modified tag, ns]. Tags 0 leave, 1 now, 2 exact.
    93 HardLink takes the source name and [destination Dir, destination name pointer].
+   96 DirVolume takes a Dir, NULL name and a 3-word buffer [total_bytes, available_bytes, flags]
+   where flags bit 0 is read_only and bit 1 is no_exec. Denied without ReadVolume (512).
    97 MkdirMode takes a relative path and the exact mode through 03777 in place of
    data. Requires SetMode. Existing names return Exists without a mode change.
    100 HostName takes an append buffer in name. 101 ProcessRuns takes a scalar process
