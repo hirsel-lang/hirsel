@@ -254,6 +254,18 @@ static void lowered_operations(HirselCoreContext *ctx, word rw, word ro) {
         } else if (!second && op == 86) {
             HirselCoreBuffer here = BUFFER(".");
             r = hirsel_core_host_dir_entry(ctx,op,ro,&here,NULL,0);
+        } else if (!second && op == 97) {
+            // mkdir_mode is Direct-only, even for a writable directory.
+            HirselCoreHostOutcome denied = hirsel_core_host_dir_entry(ctx,op,rw,&to,(void *)0700,0);
+            assert(io_err(denied.error, 2, 0) && !denied.status);
+            assert(access("scope/to",F_OK) && errno == ENOENT);
+        } else if (!second && op == 100) {
+            HirselCoreHostOutcome host = hirsel_core_host_dir_entry(ctx,op,rw,&into,NULL,0);
+            assert(io_err(host.error, 2, 0) && !host.status && !host.written && !into.len);
+        } else if (!second && op == 101) {
+            const void *pid = (const void *)(uintptr_t)getpid();
+            HirselCoreHostOutcome runs = hirsel_core_host_dir_entry(ctx,op,rw,pid,NULL,0);
+            assert(io_err(runs.error, 2, 0) && !runs.status && !runs.value);
         } else if (!second && op == 246) {
             // exchanges() below checks this one.
             r.status = 0;
