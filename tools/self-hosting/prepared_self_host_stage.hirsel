@@ -626,23 +626,47 @@ pub fn save_launcher_bodies(
 
 // This command carries the compiler that `boot` fixes, so it links the launcher itself.
 fn own_launcher(
+    cache: BuildCache,
     owner: List[(String, Bytes)],
     take raw: Bytes,
     triple: String,
     driver_digest: Bytes,
-    take pages: List[Bytes],
-) -> Result[(Bytes, List[Bytes]), String] {
+    linker_digest: Bytes,
+    fresh: bool,
+) -> Result[(Bytes, PendingMemberSave), String] waits {
+    let abi = member_cache_launcher_abi(driver_digest, linker_digest, triple)
+    let namespace = "launcher"
+    let prior = member_cache_load(cache, abi, clone(namespace), fresh)
+    let (take prior_members, source_indices) = member_cache_prior_members(abi, prior)
     let (take names, take ends) = unit_ends(owner)
-    let made = native.launcher_program_from(
+    let inc = native.launcher_program_incremental(
         names,
         take raw,
         take ends,
         triple,
         launcher_identity(triple, driver_digest),
-        take pages,
+        member_page_store.abi_to_digest(abi),
+        take prior_members,
     )
         ?=> |why| "launcher: \(why)"
-    Ok(take made)
+    let native.IncrementalObject(
+        object: take object,
+        kept_pages: take kept_pages,
+        fresh_pages: take fresh_pages,
+        reused: reused,
+        compiled: compiled,
+        ..,
+    ) = take inc
+    let pending = PendingMemberSave(
+        abi: take abi,
+        namespace: take namespace,
+        prior: take prior,
+        kept_pages: member_cache_remap_kept(kept_pages, source_indices),
+        fresh_pages: take fresh_pages,
+        reused: reused,
+        compiled: compiled,
+    )
+    Ok((take object, take pending))
 }
 
 // The same launcher, bound, with its functions and source lines in sections nothing loads.
@@ -671,6 +695,32 @@ fn named_launcher(
 }
 
 // The compiler moved, so a builder compiled by its fixed point links the launcher.
+fn sealed_launcher_argv(
+    boot: DriverBoot,
+    owner: List[(String, Bytes)],
+    triple: String,
+    bodies_len: Option[u64],
+    member_abi_hex: Option[String],
+    jobs: u64,
+) -> List[String] {
+    let mut argv: List[String] = ["launcher-builder"]
+    if jobs > 1 {
+        list.push(mut argv, "--jobs=\(jobs)")
+    }
+    if let Some(n) = bodies_len {
+        list.push(mut argv, "--bodies=\(n)")
+    }
+    if let Some(abi_hex) = view member_abi_hex {
+        list.push(mut argv, "--member-abi=\(abi_hex)")
+    }
+    list.push(mut argv, clone(triple))
+    list.push(mut argv, launcher_identity(triple, boot.digest))
+    for (name, data) in owner {
+        list.push(mut argv, "\(name):\(list.len(data))")
+    }
+    take argv
+}
+
 fn start_sealed_launcher(
     d: Dir,
     mut pool: prepared_run.SealedPool,
@@ -681,20 +731,14 @@ fn start_sealed_launcher(
     raw_sha: Bytes,
     triple: String,
     bodies: Option[Bytes],
+    member_abi_hex: Option[String],
     jobs: u64,
 ) -> Result[u64, String] waits {
-    let mut argv: List[String] = ["launcher-builder"]
-    if jobs > 1 {
-        list.push(mut argv, "--jobs=\(jobs)")
+    let bodies_len = match view bodies {
+        Some(held) => Some(list.len(held)),
+        None => None,
     }
-    if let Some(held) = view bodies {
-        list.push(mut argv, "--bodies=\(list.len(held))")
-    }
-    list.push(mut argv, clone(triple))
-    list.push(mut argv, launcher_identity(triple, boot.digest))
-    for (name, data) in owner {
-        list.push(mut argv, "\(name):\(list.len(data))")
-    }
+    let argv = sealed_launcher_argv(boot, owner, triple, bodies_len, member_abi_hex, jobs)
     let mut payload = clone(raw_sha)
     list.append(mut payload, raw)
     if let Some(held) = view bodies {
@@ -828,10 +872,21 @@ fn serve_stage_toolchain(
         Error(msg) => return sh_err(1, msg),
     }
     let mut pool = prepared_run.sealed_pool()
+    let mut member_stats = member_page_store.empty_stats()
     let (
         boot,
         take proof,
-    ) = match start_driver(d, mut pool, t, launcher, cache, clone(compiler_rel), false, false) {
+    ) = match start_driver(
+        d,
+        mut pool,
+        t,
+        launcher,
+        cache,
+        clone(compiler_rel),
+        false,
+        false,
+        mut member_stats,
+    ) {
         Ok(take b) => take b,
         Error(msg) => return sh_err(1, msg),
     }
@@ -848,11 +903,21 @@ fn serve_stage_toolchain(
         Ok(take s) => take s,
         Error(msg) => return sh_err(1, msg),
     }
-    let staged = match finish_toolchain(d, mut pool, cache, take started, clone(out_rel)) {
+    let staged = match finish_toolchain(
+        d,
+        mut pool,
+        cache,
+        take started,
+        clone(out_rel),
+        mut member_stats,
+    ) {
         Ok(take s) => take s,
         Error(msg) => return sh_err(1, msg),
     }
-    let (_, evidence) = match prove_driver(d, mut pool, cache, boot, compiler_rel, take proof) {
+    let (
+        _,
+        evidence,
+    ) = match prove_driver(d, mut pool, cache, boot, compiler_rel, take proof, mut member_stats) {
         Ok(take proven) => take proven,
         Error(msg) => return sh_err(1, msg),
     }
@@ -908,6 +973,9 @@ fn serve_stage_toolchain(
         } else {
             "false"
         },
+    )
+    string.push(
+        mut out, ",\"member_cache_reused\":\(member_stats.reused),\"member_cache_compiled\":\(member_stats.compiled),\"member_cache_kept_pages\":\(member_stats.kept_pages),\"member_cache_new_bytes\":\(member_stats.new_bytes)",
     )
     string.push(mut out, ",\"elapsed_ms\":\(sh_ms_str(elapsed_ns))}\n")
     render.Output(status: 0, out: take out, err: "")
@@ -1117,6 +1185,7 @@ pub fn serve_stage(
         }
     }
     let mut pool = prepared_run.sealed_pool()
+    let mut member_stats = member_page_store.empty_stats()
     let (
         boot,
         take proof,
@@ -1129,6 +1198,7 @@ pub fn serve_stage(
         clone(compiler_rel),
         fresh,
         compiler_kit,
+        mut member_stats,
     ) {
         Ok(take b) => take b,
         Error(msg) => return sh_err(1, msg),
@@ -1206,7 +1276,14 @@ pub fn serve_stage(
             Error(msg) => return sh_err(1, msg),
         }
     }
-    let staged = match finish_toolchain(d, mut pool, cache, take toolchain, clone(out_rel)) {
+    let staged = match finish_toolchain(
+        d,
+        mut pool,
+        cache,
+        take toolchain,
+        clone(out_rel),
+        mut member_stats,
+    ) {
         Ok(take s) => take s,
         Error(msg) => return sh_err(1, msg),
     }
@@ -1361,29 +1438,24 @@ pub fn serve_stage(
         []
     }
     let mut bodies: Option[List[Bytes]] = None
+    let mut launcher_pending_save: Option[PendingMemberSave] = None
+    let mut sealed_launcher_cache: Option[ActiveMemberCache] = None
     let mut framed = false
     if !launcher_hit {
-        let pages = if fresh || debug_info {
-            []
-        } else {
-            load_launcher_bodies(cache, linker, boot.digest, triple)
-        }
         if let Some(take run) = take builder {
             let (
                 take image,
                 worker_builder,
             ) = match finish_launcher_builder(
+                d,
                 mut pool,
                 cache,
                 boot,
                 host_launcher_shell,
                 take run,
+                mut member_stats,
             ) {
                 Ok(take built) => take built,
-                Error(msg) => return sh_err(1, msg),
-            }
-            framed = match builder_has_flag(d, b"--bodies=") {
-                Ok(yes) => yes,
                 Error(msg) => return sh_err(1, msg),
             }
             let accepts_jobs = match builder_has_flag(d, b"--jobs=") {
@@ -1395,24 +1467,80 @@ pub fn serve_stage(
             } else {
                 1u64
             }
-            linking = match start_sealed_launcher(
-                d,
-                mut pool,
-                boot,
-                image,
-                owner,
-                raw,
-                raw_sha,
-                triple,
-                if framed {
-                    Some(native.framed_pages(pages))
+            let accepts_member_abi = boot.member_cache
+                && match builder_has_flag(d, b"--member-abi=") {
+                    Ok(yes) => yes,
+                    Error(msg) => return sh_err(1, msg),
+                }
+            if accepts_member_abi {
+                let abi = member_cache_launcher_abi(boot.digest, linker, triple)
+                let namespace = "launcher"
+                let prior = member_cache_load(cache, abi, clone(namespace), fresh || debug_info)
+                let wire = member_cache_encode_wire(abi, prior)
+                let unframed_argv = sealed_launcher_argv(
+                    boot,
+                    owner,
+                    triple,
+                    None,
+                    None,
+                    builder_jobs,
+                )
+                let mut unframed_payload = clone(raw_sha)
+                list.append(mut unframed_payload, raw)
+                linking = match start_sealed_launcher(
+                    d,
+                    mut pool,
+                    boot,
+                    clone(image),
+                    owner,
+                    raw,
+                    raw_sha,
+                    triple,
+                    Some(wire),
+                    Some(member_page_store.abi_hex(abi)),
+                    builder_jobs,
+                ) {
+                    Ok(run) => Some(run),
+                    Error(msg) => return sh_err(1, msg),
+                }
+                sealed_launcher_cache = Some(ActiveMemberCache(
+                    abi: take abi,
+                    namespace: take namespace,
+                    prior: take prior,
+                    compiler: take image,
+                    unframed_argv: take unframed_argv,
+                    unframed_payload: take unframed_payload,
+                ))
+            } else {
+                let pages = if fresh || debug_info {
+                    []
                 } else {
-                    None
-                },
-                builder_jobs,
-            ) {
-                Ok(run) => Some(run),
-                Error(msg) => return sh_err(1, msg),
+                    load_launcher_bodies(cache, linker, boot.digest, triple)
+                }
+                framed = match builder_has_flag(d, b"--bodies=") {
+                    Ok(yes) => yes,
+                    Error(msg) => return sh_err(1, msg),
+                }
+                linking = match start_sealed_launcher(
+                    d,
+                    mut pool,
+                    boot,
+                    image,
+                    owner,
+                    raw,
+                    raw_sha,
+                    triple,
+                    if framed {
+                        Some(native.framed_pages(pages))
+                    } else {
+                        None
+                    },
+                    None,
+                    builder_jobs,
+                ) {
+                    Ok(run) => Some(run),
+                    Error(msg) => return sh_err(1, msg),
+                }
             }
         } else {
             if debug_info {
@@ -1421,10 +1549,10 @@ pub fn serve_stage(
                     Error(msg) => return sh_err(1, msg),
                 }
             } else {
-                match own_launcher(owner, take raw, triple, boot.digest, take pages) {
-                    Ok((take obj, take left)) => {
+                match own_launcher(cache, owner, take raw, triple, boot.digest, linker, fresh) {
+                    Ok((take obj, take pending)) => {
                         object = take obj
-                        bodies = Some(take left)
+                        launcher_pending_save = Some(take pending)
                     },
                     Error(msg) => return sh_err(1, msg),
                 }
@@ -1435,7 +1563,15 @@ pub fn serve_stage(
     let (
         _,
         evidence,
-    ) = match prove_driver(d, mut pool, cache, boot, clone(compiler_rel), take proof) {
+    ) = match prove_driver(
+        d,
+        mut pool,
+        cache,
+        boot,
+        clone(compiler_rel),
+        take proof,
+        mut member_stats,
+    ) {
         Ok(take proven) => take proven,
         Error(msg) => return sh_err(1, msg),
     }
@@ -1457,18 +1593,27 @@ pub fn serve_stage(
             libraries,
             out_rel,
             fresh,
+            mut member_stats,
         ) {
             Ok(take rows) => take rows,
             Error(msg) => return sh_err(1, msg),
         }
     }
     if let Some(run) = linking {
-        object = match finish_sealed(mut pool, "launcher", run) {
+        let raw_obj = match finish_sealed(mut pool, "launcher", run) {
             Ok(take obj) => take obj,
             Error(msg) => return sh_err(1, msg),
         }
-        if framed {
-            let mut parts = match native.unframed_pages(object) {
+        if let Some(take active) = take sealed_launcher_cache {
+            match member_cache_finish_sealed(d, "launcher", take raw_obj, take active) {
+                Ok((take obj, take pending)) => {
+                    object = take obj
+                    launcher_pending_save = take pending
+                },
+                Error(msg) => return sh_err(1, msg),
+            }
+        } else if framed {
+            let mut parts = match native.unframed_pages(raw_obj) {
                 Some(take framed_parts) => take framed_parts,
                 None => return sh_err(1, "the launcher builder returned a damaged reply"),
             }
@@ -1477,6 +1622,8 @@ pub fn serve_stage(
             }
             object = list.remove(mut parts, 0)
             bodies = Some(take parts)
+        } else {
+            object = take raw_obj
         }
     }
     let launcher_elf = if debug_info {
@@ -1511,7 +1658,10 @@ pub fn serve_stage(
         ) = store_built(cache, "launcher", (clone(l_scope), clone(l_key)), held, object) {
             return sh_err(1, msg)
         }
-        if let Some(pages) = view bodies {
+        if let Some(take pending) = take launcher_pending_save {
+            let s = persist_member_save(cache, take pending)
+            member_page_store.add_stats(mut member_stats, s)
+        } else if let Some(pages) = view bodies {
             if let Error(msg) = save_launcher_bodies(cache, linker, boot.digest, triple, pages) {
                 return sh_err(1, msg)
             }
@@ -1686,6 +1836,9 @@ pub fn serve_stage(
         } else {
             "false"
         },
+    )
+    string.push(
+        mut out, ",\"member_cache_reused\":\(member_stats.reused),\"member_cache_compiled\":\(member_stats.compiled),\"member_cache_kept_pages\":\(member_stats.kept_pages),\"member_cache_new_bytes\":\(member_stats.new_bytes)",
     )
     string.push(mut out, ",\"elapsed_ms\":\(sh_ms_str(elapsed_ns))}\n")
     render.Output(status: 0, out: take out, err: "")

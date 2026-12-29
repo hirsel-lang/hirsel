@@ -1,0 +1,689 @@
+// Persistent, Dir-owned per-body / per-unit native member-page disk store under
+// `<cache>/member-pages/<abi_hex>/<namespace>/`.
+//
+// Invariants:
+// 1. Atomic writes: every `.mpage` and `index.v1` is written via `std.file.replace`
+//    (`mkstemp` private temp file -> write_all -> sync -> close -> rename -> sync_dir).
+// 2. Sound ABI scoping: `<abi_hex>` is a 32-byte SHA-256 digest binding executing compiler
+//    binary digest, `MEMBER_ABI_VERSION`, target triple, `x86_v3`, `release`, and `disabled`.
+//    Any change to compiler binary or target/mode flags starts in a clean namespace.
+// 3. Fail-open: missing directory, corrupt/truncated `index.v1`, ABI mismatch, or corrupt
+//    `.mpage` file drops invalid pages cleanly and never breaks a build.
+// 4. Bounded size & GC: enforces strict per-namespace byte/page caps (within
+//    `native.CARRIED_BYTES` and `native.MAX_MEMBER_CACHE_WIRE_BYTES`), prunes unkept `.mpage`
+//    files on save, and evicts oldest inactive ABI directories beyond the total store cap.
+// 5. `--fresh` bypass: `load_pages(..., fresh: true, ...)` returns zero prior pages while
+//    `save_pages` still refreshes the store after verification succeeds.
+
+pub const ROOT_DIR: String = "member-pages"
+
+pub const INDEX_NAME: String = "index.v1"
+
+pub const PAGE_EXT: String = ".mpage"
+
+/// Per-namespace page byte cap (160 MiB, matching `native.CARRIED_BYTES`).
+pub const DEFAULT_NAMESPACE_MAX_BYTES: u64 = 167772160
+
+/// Total byte cap across all ABIs/namespaces under `<cache>/member-pages/` (640 MiB).
+pub const DEFAULT_TOTAL_MAX_BYTES: u64 = 671088640
+
+/// Maximum live pages per namespace (matches `native.PROGRAM_PAGES` = 192).
+pub const DEFAULT_MAX_PAGES: u64 = 192
+
+/// Maximum bytes accepted for any single `.mpage` file (64 MiB).
+pub const MAX_PAGE_BYTES: u64 = 67108864
+
+/// Maximum ABI directories kept under `<cache>/member-pages/`.
+pub const MAX_ABI_DIRS: u64 = 8
+
+const INDEX_MAGIC: u32 = 0x49504D48
+
+const INDEX_VERSION: u32 = 1
+
+const INDEX_HEADER_BYTES: u64 = 44
+
+const INDEX_ROW_BYTES: u64 = 40
+
+const INDEX_CHECKSUM_BYTES: u64 = 32
+
+const INDEX_MAX_BYTES: u64 = 65536
+
+pub const CLEAN_KEEPS: u8 = 0
+
+pub const CLEAN_REMOVES: u8 = 1
+
+pub const CLEAN_FOREIGN: u8 = 2
+
+/// Validated member pages loaded from disk in canonical index order.
+/// `kept_pages` returned by the compiler index directly into `pages` / `digests`.
+pub type LoadedPages {
+    pages: List[Bytes],
+    digests: List[Bytes],
+}
+
+/// Summary of one `save_pages` persistence + pruning pass.
+pub type SaveReport {
+    kept_pages: u64,
+    fresh_pages: u64,
+    total_pages: u64,
+    total_bytes: u64,
+    new_bytes: u64,
+    pruned_files: u64,
+}
+
+/// Cumulative member-cache counters surfaced in `self-host stage` output.
+pub type MemberCacheStats {
+    reused: u64,
+    compiled: u64,
+    kept_pages: u64,
+    new_bytes: u64,
+}
+
+pub fn empty_loaded() -> LoadedPages {
+    LoadedPages(pages: [], digests: [])
+}
+
+pub fn empty_stats() -> MemberCacheStats {
+    MemberCacheStats(reused: 0, compiled: 0, kept_pages: 0, new_bytes: 0)
+}
+
+pub fn add_stats(mut acc: MemberCacheStats, delta: MemberCacheStats) {
+    acc.reused += delta.reused
+    acc.compiled += delta.compiled
+    acc.kept_pages += delta.kept_pages
+    acc.new_bytes += delta.new_bytes
+}
+
+fn sha256_bytes(data: Bytes) -> Bytes {
+    let raw = std.sha256.hash(data)
+    let mut out: Bytes = list.with_capacity(32)
+    for i in 0u64 .. 32 {
+        list.push(mut out, raw[i])
+    }
+    take out
+}
+
+fn push_len_bytes(mut buf: Bytes, data: Bytes) {
+    list.put_word_le(mut buf, list.len(data))
+    list.append(mut buf, data)
+}
+
+/// Derives the 32-byte `member_abi` digest binding the exact executing compiler binary digest,
+/// `MEMBER_ABI_VERSION`, target triple, and codegen flags (`x86_v3`, `release`, `disabled`).
+pub fn derive_abi(
+    compiler_digest: Bytes,
+    abi_version: u64,
+    target_triple: String,
+    x86_v3: bool,
+    release: bool,
+    disabled: u64,
+) -> Bytes {
+    let mut buf: Bytes = list.with_capacity(128)
+    list.append(mut buf, b"hirsel.member_page_abi.v1\x00")
+    push_len_bytes(mut buf, compiler_digest)
+    list.put_word_le(mut buf, abi_version)
+    push_len_bytes(mut buf, string.as_bytes(target_triple))
+    list.push(
+        mut buf,
+        if x86_v3 {
+            1u8
+        } else {
+            0u8
+        },
+    )
+    list.push(
+        mut buf,
+        if release {
+            1u8
+        } else {
+            0u8
+        },
+    )
+    list.put_word_le(mut buf, disabled)
+    sha256_bytes(buf)
+}
+
+/// Derives the 32-byte `member_abi` digest for launcher linking, binding both `driver_digest`
+/// and `linker_digest` so any change to either starts a clean ABI namespace.
+pub fn derive_launcher_abi(
+    driver_digest: Bytes,
+    linker_digest: Bytes,
+    abi_version: u64,
+    target_triple: String,
+) -> Bytes {
+    let mut id: Bytes = list.with_capacity(96)
+    list.append(mut id, b"hirsel.launcher_compiler_id.v1\x00")
+    push_len_bytes(mut id, driver_digest)
+    push_len_bytes(mut id, linker_digest)
+    derive_abi(sha256_bytes(id), abi_version, target_triple, false, false, 0)
+}
+
+/// Encodes a 32-byte `member_abi` digest as 64 lowercase hex digits.
+pub fn abi_hex(abi: Bytes) -> String {
+    std.hex.encode(abi)
+}
+
+/// Converts a 32-byte `member_abi` digest to the little-endian `Inline[u32, 8]` layout used by
+/// `compiler/hirsel-compiler` (`native.Digest` and `--member-abi <64-hex>`).
+pub fn abi_to_digest(abi: Bytes) -> Inline[u32, 8] {
+    let mut out: Inline[u32, 8] = [0u32; 8]
+    if list.len(abi) != 32 {
+        return out
+    }
+    for k in 0u64 .. 8 {
+        out[k] = list.word_le::[u32](abi, 4 * k)
+    }
+    out
+}
+
+/// Normalizes a logical namespace label into a safe single directory component.
+pub fn sanitize_namespace(raw: String) -> String {
+    let raw_bytes = string.as_bytes(raw)
+    let mut out: Bytes = list.with_capacity(list.len(raw_bytes))
+    let limit = if list.len(raw_bytes) > 96 {
+        96u64
+    } else {
+        list.len(raw_bytes)
+    }
+    for i in 0u64 .. limit {
+        let b = raw_bytes[i]
+        let ok = (b >= b'a' && b <= b'z')
+            || (b >= b'A' && b <= b'Z')
+            || (b >= b'0' && b <= b'9')
+            || b == b'-'
+            || b == b'_'
+            || b == b'.'
+        if ok {
+            list.push(mut out, b)
+        } else {
+            list.push(mut out, b'-')
+        }
+    }
+    let mut start = 0u64
+    while start < list.len(out) && out[start] == b'.' {
+        start += 1
+    }
+    if start >= list.len(out) {
+        return "default"
+    }
+    let sliced = clone(list.slice(out, start, list.len(out)))
+    match string.from_utf8(take sliced) {
+        Ok(take s) if !string.is_empty(s) && s != "." && s != ".." => take s,
+        Ok(..) | Error(..) => "default",
+    }
+}
+
+fn page_filename(digest: Bytes) -> String {
+    "\(std.hex.encode(digest))\(PAGE_EXT)"
+}
+
+fn root_rel(cache_rel: String) -> String {
+    if string.is_empty(cache_rel) {
+        clone(ROOT_DIR)
+    } else {
+        "\(cache_rel)/\(ROOT_DIR)"
+    }
+}
+
+fn namespace_rel(cache_rel: String, abi: Bytes, namespace: String) -> String {
+    "\(root_rel(cache_rel))/\(abi_hex(abi))/\(sanitize_namespace(namespace))"
+}
+
+fn encode_index(abi: Bytes, entries: List[(Bytes, u64)]) -> Bytes {
+    let count = list.len(entries)
+    let body_len = INDEX_HEADER_BYTES + count * INDEX_ROW_BYTES
+    let mut buf: Bytes = list.with_capacity(body_len + INDEX_CHECKSUM_BYTES)
+    list.put_word_le(mut buf, INDEX_MAGIC)
+    list.put_word_le(mut buf, INDEX_VERSION)
+    list.append(mut buf, abi)
+    let count32: u32 = int.narrow(count)
+    list.put_word_le(mut buf, count32)
+    for (digest, size) in entries {
+        list.append(mut buf, digest)
+        list.put_word_le(mut buf, size)
+    }
+    let check = sha256_bytes(buf)
+    list.append(mut buf, check)
+    take buf
+}
+
+fn decode_index(raw: Bytes, expected_abi: Bytes) -> Option[List[(Bytes, u64)]] {
+    if list.len(expected_abi) != 32 {
+        return None
+    }
+    let total = list.len(raw)
+    if total < INDEX_HEADER_BYTES + INDEX_CHECKSUM_BYTES || total > INDEX_MAX_BYTES {
+        return None
+    }
+    let body_len = total - INDEX_CHECKSUM_BYTES
+    let body = list.slice(raw, 0, body_len)
+    let expected_sum = list.slice(raw, body_len, total)
+    if sha256_bytes(body) != expected_sum {
+        return None
+    }
+    if list.word_le::[u32](raw, 0) != INDEX_MAGIC || list.word_le::[u32](raw, 4) != INDEX_VERSION {
+        return None
+    }
+    if list.slice(raw, 8, 40) != expected_abi {
+        return None
+    }
+    let count: u64 = int.widen(list.word_le::[u32](raw, 40))
+    if count > DEFAULT_MAX_PAGES || body_len != INDEX_HEADER_BYTES + count * INDEX_ROW_BYTES {
+        return None
+    }
+    let mut out: List[(Bytes, u64)] = list.with_capacity(count)
+    for i in 0u64 .. count {
+        let at = INDEX_HEADER_BYTES + i * INDEX_ROW_BYTES
+        let digest = clone(list.slice(raw, at, at + 32))
+        let size: u64 = list.word_le(raw, at + 32)
+        list.push(mut out, (take digest, size))
+    }
+    Some(take out)
+}
+
+fn read_file_exact(d: Dir, name: String, max_bytes: u64) -> Option[Bytes] waits {
+    let mut buf: Bytes = []
+    match std.file.read_bounded(d, mut buf, name, max_bytes) {
+        Ok(()) => Some(take buf),
+        Error(_) => None,
+    }
+}
+
+/// Loads validated member pages for `(abi, namespace)` from `<cache>/member-pages/`.
+/// Fail-open: returns an empty set if `fresh` is true, the directory/index is missing or
+/// corrupt, `abi` mismatches, or individual page files fail SHA-256 or size checks.
+pub fn load_pages(
+    root: Dir,
+    cache_rel: String,
+    abi: Bytes,
+    namespace: String,
+    fresh: bool,
+    max_bytes: u64,
+) -> LoadedPages waits {
+    if fresh || list.len(abi) != 32 || max_bytes == 0 {
+        return empty_loaded()
+    }
+    let rel = namespace_rel(cache_rel, abi, namespace)
+    let Ok(ns_dir) = host.open_dir(root, rel) else {
+        return empty_loaded()
+    }
+    let Some(raw_index) = read_file_exact(ns_dir, clone(INDEX_NAME), INDEX_MAX_BYTES) else {
+        return empty_loaded()
+    }
+    let Some(rows) = decode_index(raw_index, abi) else {
+        return empty_loaded()
+    }
+    let mut pages: List[Bytes] = list.with_capacity(list.len(rows))
+    let mut digests: List[Bytes] = list.with_capacity(list.len(rows))
+    let mut total_bytes = 0u64
+    for (digest, size) in rows {
+        if size == 0 || size > MAX_PAGE_BYTES {
+            continue
+        }
+        if size > max_bytes || total_bytes > max_bytes - size {
+            break
+        }
+        if list.len(pages) >= DEFAULT_MAX_PAGES {
+            break
+        }
+        let name = page_filename(digest)
+        let Some(take data) = read_file_exact(ns_dir, name, size) else {
+            continue
+        }
+        if list.len(data) != size || sha256_bytes(data) != digest {
+            continue
+        }
+        total_bytes += size
+        list.push(mut pages, take data)
+        list.push(mut digests, clone(digest))
+    }
+    LoadedPages(pages: take pages, digests: take digests)
+}
+
+type PlannedPage {
+    digest: Bytes,
+    data: Bytes,
+    is_fresh: bool,
+}
+
+fn contains_digest(items: List[PlannedPage], digest: Bytes) -> bool {
+    for item in items {
+        if item.digest == digest {
+            return true
+        }
+    }
+    false
+}
+
+fn plan_next_generation(
+    prior: LoadedPages,
+    kept_pages: List[u64],
+    fresh_pages: List[Bytes],
+    max_bytes: u64,
+    max_pages: u64,
+) -> (List[PlannedPage], u64, u64) {
+    let mut kept: List[PlannedPage] = []
+    for idx in kept_pages {
+        if idx >= list.len(prior.pages) || idx >= list.len(prior.digests) {
+            continue
+        }
+        let size = list.len(prior.pages[idx])
+        if size == 0 || size > MAX_PAGE_BYTES {
+            continue
+        }
+        let digest = clone(prior.digests[idx])
+        if list.len(digest) != 32 || contains_digest(kept, digest) {
+            continue
+        }
+        list.push(
+            mut kept,
+            PlannedPage(digest: take digest, data: clone(prior.pages[idx]), is_fresh: false),
+        )
+    }
+
+    let mut fresh: List[PlannedPage] = []
+    for page in fresh_pages {
+        let size = list.len(page)
+        if size == 0 || size > MAX_PAGE_BYTES {
+            continue
+        }
+        let digest = sha256_bytes(page)
+        if contains_digest(kept, digest) || contains_digest(fresh, digest) {
+            continue
+        }
+        list.push(mut fresh, PlannedPage(digest: take digest, data: clone(page), is_fresh: true))
+    }
+
+    // Prioritize newly produced pages while keeping the newest kept pages within the cap.
+    let mut fresh_bytes = 0u64
+    let mut fresh_start = 0u64
+    for item in fresh {
+        fresh_bytes += list.len(item.data)
+    }
+    while fresh_start < list.len(fresh)
+        && (fresh_bytes > max_bytes || list.len(fresh) - fresh_start > max_pages) {
+        fresh_bytes -= list.len(fresh[fresh_start].data)
+        fresh_start += 1
+    }
+    let kept_fresh_count = list.len(fresh) - fresh_start
+    let remaining_bytes = if fresh_bytes <= max_bytes {
+        max_bytes - fresh_bytes
+    } else {
+        0u64
+    }
+    let remaining_pages = if kept_fresh_count <= max_pages {
+        max_pages - kept_fresh_count
+    } else {
+        0u64
+    }
+
+    let mut kept_bytes = 0u64
+    let mut kept_start = 0u64
+    for item in kept {
+        kept_bytes += list.len(item.data)
+    }
+    while kept_start < list.len(kept)
+        && (kept_bytes > remaining_bytes || list.len(kept) - kept_start > remaining_pages) {
+        kept_bytes -= list.len(kept[kept_start].data)
+        kept_start += 1
+    }
+
+    let kept_count = list.len(kept) - kept_start
+    let mut planned: List[PlannedPage] = list.with_capacity(kept_count + kept_fresh_count)
+    for i in kept_start .. list.len(kept) {
+        list.push(mut planned, clone(kept[i]))
+    }
+    for i in fresh_start .. list.len(fresh) {
+        list.push(mut planned, clone(fresh[i]))
+    }
+    (take planned, kept_count, kept_fresh_count)
+}
+
+fn dir_tree_stats(root: Dir, rel: String) -> (u64, i64) waits {
+    let mut total = 0u64
+    let mut newest = 0i64
+    let mut w = std.dir.walk(root, Some(clone(rel)))
+    loop {
+        match std.dir.next(mut w) {
+            Ok(Some(Entry(name: take name, kind: File))) => {
+                if let Ok(Stat(kind: File, size, modified_ns, ..)) = host.stat(root, name) {
+                    total += size
+                    if modified_ns > newest {
+                        newest = modified_ns
+                    }
+                }
+            },
+            Ok(Some(Entry(name: _, kind: Directory | Symlink | Other))) => {},
+            Ok(None) => break,
+            Error(_) => break,
+        }
+    }
+    (total, newest)
+}
+
+fn gc_abi_dirs(root: Dir, cache_rel: String, active_abi_hex: String, total_max_bytes: u64) waits {
+    let base_rel = root_rel(cache_rel)
+    let Ok(base_dir) = host.open_dir(root, base_rel) else {
+        return
+    }
+    let mut entries: List[std.dir.Entry] = []
+    if let Error(_) = std.dir.list(base_dir, mut entries, None) {
+        return
+    }
+    let mut total_bytes = 0u64
+    let mut dir_count = 0u64
+    let mut inactive: List[(i64, String, u64)] = []
+    for e in entries {
+        let Directory = e.kind else {
+            continue
+        }
+        dir_count += 1
+        let (dir_bytes, newest) = dir_tree_stats(base_dir, clone(e.name))
+        total_bytes += dir_bytes
+        if e.name != active_abi_hex {
+            list.push(mut inactive, (newest, clone(e.name), dir_bytes))
+        }
+    }
+    if dir_count <= MAX_ABI_DIRS && total_bytes <= total_max_bytes {
+        return
+    }
+    list.sort_ordered(mut inactive)
+    for (_, name, dir_bytes) in inactive {
+        if dir_count <= MAX_ABI_DIRS && total_bytes <= total_max_bytes {
+            break
+        }
+        let _ = std.dir.remove_all(base_dir, name)
+        dir_count = int.saturating_sub(dir_count, 1)
+        total_bytes = int.saturating_sub(total_bytes, dir_bytes)
+    }
+}
+
+/// Persists `(kept_pages, fresh_pages)` atomically under `<cache>/member-pages/<abi_hex>/<ns>/`,
+/// enforces per-namespace and total byte caps, and prunes unkept `.mpage` files.
+/// Fail-open: never returns an error that aborts a compilation.
+pub fn save_pages(
+    root: Dir,
+    cache_rel: String,
+    abi: Bytes,
+    namespace: String,
+    prior: LoadedPages,
+    kept_pages: List[u64],
+    fresh_pages: List[Bytes],
+    max_bytes: u64,
+    total_max_bytes: u64,
+) -> SaveReport waits {
+    let empty = SaveReport(
+        kept_pages: 0,
+        fresh_pages: 0,
+        total_pages: 0,
+        total_bytes: 0,
+        new_bytes: 0,
+        pruned_files: 0,
+    )
+    if list.len(abi) != 32 || max_bytes == 0 {
+        return empty
+    }
+    let (
+        planned,
+        kept_count,
+        fresh_count,
+    ) = plan_next_generation(prior, kept_pages, fresh_pages, max_bytes, DEFAULT_MAX_PAGES)
+    let rel = namespace_rel(clone(cache_rel), abi, namespace)
+    let Ok(ns_dir) = std.dir.create_dir_all(root, rel) else {
+        return empty
+    }
+    let mut index_rows: List[(Bytes, u64)] = list.with_capacity(list.len(planned))
+    let mut live_names: List[String] = list.with_capacity(list.len(planned))
+    let mut total_bytes = 0u64
+    let mut new_bytes = 0u64
+    for item in planned {
+        let name = page_filename(item.digest)
+        let size = list.len(item.data)
+        let need_write = if item.is_fresh {
+            true
+        } else {
+            match host.stat(ns_dir, clone(name)) {
+                Ok(Stat(kind: File, size: on_disk, ..)) => on_disk != size,
+                Ok(Stat(kind: Directory | Symlink | Other, size: _, modified_ns: _, inode: _))
+                    | Error(_) => true,
+            }
+        }
+        if need_write {
+            if let Error(_) = std.file.replace(ns_dir, clone(name), item.data) {
+                continue
+            }
+        }
+        if item.is_fresh {
+            new_bytes += size
+        }
+        total_bytes += size
+        list.push(mut index_rows, (clone(item.digest), size))
+        list.push(mut live_names, take name)
+    }
+
+    let index_bytes = encode_index(abi, index_rows)
+    if let Error(_) = std.file.replace(ns_dir, clone(INDEX_NAME), index_bytes) {
+        return empty
+    }
+
+    let mut pruned_files = 0u64
+    let mut existing: List[std.dir.Entry] = []
+    if let Ok(()) = std.dir.list(ns_dir, mut existing, None) {
+        for e in existing {
+            let File = e.kind else {
+                continue
+            }
+            if !string.ends_with(e.name, PAGE_EXT) {
+                continue
+            }
+            if !list.contains(live_names, e.name) {
+                if let Ok(()) = std.file.remove(ns_dir, clone(e.name)) {
+                    pruned_files += 1
+                }
+            }
+        }
+    }
+
+    gc_abi_dirs(root, cache_rel, abi_hex(abi), total_max_bytes)
+
+    SaveReport(
+        kept_pages: kept_count,
+        fresh_pages: fresh_count,
+        total_pages: list.len(live_names),
+        total_bytes: total_bytes,
+        new_bytes: new_bytes,
+        pruned_files: pruned_files,
+    )
+}
+
+fn is_lower_hex_len(text: String, want: u64) -> bool {
+    let b = string.as_bytes(text)
+    if list.len(b) != want {
+        return false
+    }
+    for c in b {
+        let ok = (c >= b'0' && c <= b'9') || (c >= b'a' && c <= b'f')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+fn is_safe_ns_dir(text: String) -> bool {
+    let b = string.as_bytes(text)
+    let n = list.len(b)
+    if n == 0 || n > 96 || text == "." || text == ".." || b[0] == b'.' {
+        return false
+    }
+    for c in b {
+        let ok = (c >= b'a' && c <= b'z')
+            || (c >= b'A' && c <= b'Z')
+            || (c >= b'0' && c <= b'9')
+            || c == b'-'
+            || c == b'_'
+            || c == b'.'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Classifies a path `below` inside a build cache directory under `member-pages` for `cache clean`.
+/// Returns `CLEAN_KEEPS` (0), `CLEAN_REMOVES` (1), or `CLEAN_FOREIGN` (2).
+pub fn clean_action(below: String, directory: bool) -> u8 {
+    if below == ROOT_DIR {
+        return if directory {
+            CLEAN_KEEPS
+        } else {
+            CLEAN_FOREIGN
+        }
+    }
+    let Some(rest) = string.strip_prefix(below, "\(ROOT_DIR)/") else {
+        return CLEAN_FOREIGN
+    }
+    let (abi_part, after_abi) = match string.split_once(rest, "/") {
+        Some((a, b)) => (clone(a), clone(b)),
+        None => (clone(rest), ""),
+    }
+    if !is_lower_hex_len(abi_part, 64) {
+        return CLEAN_FOREIGN
+    }
+    if string.is_empty(after_abi) {
+        return if directory {
+            CLEAN_KEEPS
+        } else {
+            CLEAN_FOREIGN
+        }
+    }
+    let (ns_part, leaf) = match string.split_once(after_abi, "/") {
+        Some((a, b)) => (clone(a), clone(b)),
+        None => (clone(after_abi), ""),
+    }
+    if !is_safe_ns_dir(ns_part) {
+        return CLEAN_FOREIGN
+    }
+    if string.is_empty(leaf) {
+        return if directory {
+            CLEAN_KEEPS
+        } else {
+            CLEAN_FOREIGN
+        }
+    }
+    if directory || string.contains(leaf, "/") {
+        return CLEAN_FOREIGN
+    }
+    if string.starts_with(leaf, ".hirsel-tmp-") {
+        return CLEAN_KEEPS
+    }
+    if leaf == INDEX_NAME {
+        return CLEAN_REMOVES
+    }
+    if let Some(stem) = string.strip_suffix(leaf, PAGE_EXT) {
+        if is_lower_hex_len(stem, 64) {
+            return CLEAN_REMOVES
+        }
+    }
+    CLEAN_FOREIGN
+}

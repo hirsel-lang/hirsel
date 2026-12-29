@@ -378,18 +378,115 @@ fn compile_c1_in_process(
     Ok(take body)
 }
 
-fn compile_c1_worker_in_process(
+fn compile_c1_in_process_cached(
+    cache: BuildCache,
+    compiler_pin: Bytes,
+    shell: Bytes,
+    descriptor_hex: String,
+    units: List[(String, Bytes)],
+    fresh: bool,
+) -> Result[(Bytes, Option[PendingMemberSave]), String] waits {
+    let (take payload, take unit_args) = bootstrap_payload(shell, units)
+    let words = bootstrap_words(shell, descriptor_hex, unit_args)
+    let mut extra: List[String] = list.with_capacity(list.len(words))
+    for i in 2u64 .. list.len(words) {
+        list.push(mut extra, clone(words[i]))
+    }
+    let abi = member_cache_abi(compiler_pin, standalone.shell_triple(shell), false, false, 0)
+    let ns = "c1-standalone"
+    let prior = member_cache_load(cache, abi, clone(ns), fresh)
+    let wire = member_cache_encode_wire(abi, prior)
+    let framed_extra = member_cache_prepend_extra(extra, list.len(wire), abi)
+    let framed_payload = member_cache_join_stdin(wire, payload)
+    let raw_out = driver_call.compile_once("standalone", framed_extra, take framed_payload)
+        ?=> |failed| "C1 in-process standalone failed (status \(failed.0)): \(failed.1)"
+    let (take body, take pending) = match native.decode_member_cache_output(raw_out) {
+        Some(take framed) => {
+            let native.FramedCompileOutput(
+                output: take output,
+                reused: reused,
+                compiled: compiled,
+                kept_pages: take kept_pages,
+                fresh_pages: take fresh_pages,
+            ) = take framed
+            let save = PendingMemberSave(
+                abi: take abi,
+                namespace: take ns,
+                prior: take prior,
+                kept_pages: take kept_pages,
+                fresh_pages: take fresh_pages,
+                reused: reused,
+                compiled: compiled,
+            )
+            (take output, Some(take save))
+        },
+        None => {
+            // Fail-open on malformed HMCW output: recompute unframed cleanly.
+            let fallback = driver_call.compile_once("standalone", extra, take payload)
+                ?=> |failed| "C1 in-process standalone failed (status \(failed.0)): \(failed.1)"
+            (take fallback, no_member_save())
+        },
+    }
+    if !matches_shell(shell, body, PRODUCER_LIMIT_BYTES) {
+        return Error(
+            "C1 output is not a whole program for this host within \(PRODUCER_LIMIT_BYTES / 1048576) MiB cap (\(list.len(body)) bytes)",
+        )
+    }
+    Ok((take body, take pending))
+}
+
+fn compile_c1_worker_in_process_cached(
+    cache: BuildCache,
     launcher_shell: Bytes,
     compiler_pin: Bytes,
     units: List[(String, Bytes)],
-) -> Result[Bytes, String] {
+    fresh: bool,
+) -> Result[(Bytes, Option[PendingMemberSave]), String] waits {
     let (words, take payload) = worker_object_words(units)
     let mut extra: List[String] = list.with_capacity(list.len(words))
     for i in 2u64 .. list.len(words) {
         list.push(mut extra, clone(words[i]))
     }
-    let obj = driver_call.compile_once("worker-object", extra, take payload)
+    let abi = member_cache_abi(
+        compiler_pin,
+        standalone.shell_triple(launcher_shell),
+        false,
+        false,
+        0,
+    )
+    let ns = "c1-worker-object"
+    let prior = member_cache_load(cache, abi, clone(ns), fresh)
+    let wire = member_cache_encode_wire(abi, prior)
+    let framed_extra = member_cache_prepend_extra(extra, list.len(wire), abi)
+    let framed_payload = member_cache_join_stdin(wire, payload)
+    let raw_out = driver_call.compile_once("worker-object", framed_extra, take framed_payload)
         ?=> |failed| "C1 in-process worker-object failed (status \(failed.0)): \(failed.1)"
+    let (take obj, take pending) = match native.decode_member_cache_output(raw_out) {
+        Some(take framed) => {
+            let native.FramedCompileOutput(
+                output: take output,
+                reused: reused,
+                compiled: compiled,
+                kept_pages: take kept_pages,
+                fresh_pages: take fresh_pages,
+            ) = take framed
+            let save = PendingMemberSave(
+                abi: take abi,
+                namespace: take ns,
+                prior: take prior,
+                kept_pages: take kept_pages,
+                fresh_pages: take fresh_pages,
+                reused: reused,
+                compiled: compiled,
+            )
+            (take output, Some(take save))
+        },
+        None => {
+            let fallback = driver_call.compile_once("worker-object", extra, take payload)
+                ?=> |failed| "C1 in-process worker-object failed (status \(failed.0)): \(failed.1)"
+            (take fallback, no_member_save())
+        },
+    }
     let body = bind_worker_elf(launcher_shell, obj, compiler_pin, native.WorkerArgs)
         ?=> |why| "C1 launcher-shell bind failed: \(why)"
     if !matches_shell(launcher_shell, body, PRODUCER_LIMIT_BYTES) {
@@ -397,7 +494,7 @@ fn compile_c1_worker_in_process(
             "C1 worker output is not a whole program for this host within \(PRODUCER_LIMIT_BYTES / 1048576) MiB cap (\(list.len(body)) bytes)",
         )
     }
-    Ok(take body)
+    Ok((take body, take pending))
 }
 
 // What a compiler reads to build `units` on `shell`, and the arguments that split it.
@@ -478,6 +575,102 @@ fn run_bootstrap_stage(
         )
     }
     Ok(take out_bytes)
+}
+
+fn run_bootstrap_stage_cached(
+    d: Dir,
+    cache: BuildCache,
+    stage: String,
+    compiler_image: Bytes,
+    compiler_digest: Bytes,
+    shell: Bytes,
+    descriptor_hex: String,
+    unit_args: List[String],
+    payload: Bytes,
+    jobs: u64,
+    namespace: String,
+    fresh: bool,
+    supports_member_cache: bool,
+) -> Result[(Bytes, Option[PendingMemberSave]), String] waits {
+    if !supports_member_cache {
+        let body = run_bootstrap_stage(
+            d,
+            stage,
+            compiler_image,
+            shell,
+            descriptor_hex,
+            unit_args,
+            payload,
+            jobs,
+        )?
+        return Ok((take body, None))
+    }
+    let unframed_argv = bootstrap_words_with_jobs(
+        shell,
+        clone(descriptor_hex),
+        clone(unit_args),
+        jobs,
+    )
+    let abi = member_cache_abi(compiler_digest, standalone.shell_triple(shell), false, false, 0)
+    let prior = member_cache_load(cache, abi, clone(namespace), fresh)
+    let wire = member_cache_encode_wire(abi, prior)
+    let Some(framed_argv) = member_cache_insert_argv(unframed_argv, list.len(wire), abi) else {
+        let body = run_bootstrap_stage(
+            d,
+            stage,
+            compiler_image,
+            shell,
+            descriptor_hex,
+            unit_args,
+            payload,
+            jobs,
+        )?
+        return Ok((take body, None))
+    }
+    let framed_payload = member_cache_join_stdin(wire, payload)
+    let (
+        status,
+        timed_out,
+        take out_bytes,
+        take err_bytes,
+    ) = match prepared_run.run_sealed_piped(
+        d,
+        clone(compiler_image),
+        framed_argv,
+        framed_payload,
+        STAGE_TIMEOUT_MS,
+    ) {
+        Ok(take res) => take res,
+        Error(_) => return Error("\(stage) sealed execution failed"),
+    }
+    if timed_out {
+        return Error("\(stage) timed out")
+    }
+    if status != 0u8 || !list.is_empty(err_bytes) {
+        let err_text = match string.from_utf8(take err_bytes) {
+            Ok(take s) => take s,
+            Error(_) => "non-utf8 stderr",
+        }
+        return Error("\(stage) layout failed (rc \(status)): \(err_text)")
+    }
+    let active = ActiveMemberCache(
+        abi: take abi,
+        namespace: clone(namespace),
+        prior: take prior,
+        compiler: clone(compiler_image),
+        unframed_argv: take unframed_argv,
+        unframed_payload: clone(payload),
+    )
+    let (
+        take body,
+        take pending,
+    ) = member_cache_finish_sealed(d, stage, take out_bytes, take active)?
+    if !matches_shell(shell, body, PRODUCER_LIMIT_BYTES) {
+        return Error(
+            "\(stage) output is not a whole program for this host within \(PRODUCER_LIMIT_BYTES / 1048576) MiB cap (\(list.len(body)) bytes)",
+        )
+    }
+    Ok((take body, take pending))
 }
 
 fn parse_opt_value(words: List[String], idx: u64, flag: String) -> Result[String, String] {
@@ -1385,15 +1578,17 @@ pub fn serve_stage_config_export(
             take cached
         },
         Ok(None) => {
-            let built = match compile_via_driver(
+            let built = match compile_via_driver_cached(
                 d,
+                cache,
                 "schema-generator",
-                boot.image,
+                boot,
                 empty_shell,
                 hex_encode(empty_desc),
                 empty_grants,
                 gen_units,
                 PRODUCER_LIMIT_BYTES,
+                false,
             ) {
                 Ok(take img) => take img,
                 Error(msg) => return sh_err(1, msg),
@@ -1465,15 +1660,17 @@ pub fn serve_stage_config_export(
             list.append(mut main_src, exp_entry_tail)
             let mut full_units = take exp_base_units
             list.push(mut full_units, ("main", take main_src))
-            let built = match compile_via_driver(
+            let built = match compile_via_driver_cached(
                 d,
+                cache,
                 "hirsel-config-export",
-                boot.image,
+                boot,
                 empty_shell,
                 hex_encode(empty_desc),
                 exp_grants,
                 full_units,
                 PRODUCER_LIMIT_BYTES,
+                false,
             ) {
                 Ok(take img) => take img,
                 Error(msg) => return sh_err(1, msg),
@@ -1598,8 +1795,52 @@ fn build_worker_image(
     let Some(ordered) = prepared_run.entry_grants(m, c, grants) else {
         return Error("unexpected build worker grants")
     }
-    let obj = native.worker_object(m, c, recipe, standalone.shell_target(shell), ordered)?
-    bind_worker_elf(shell, obj, prepared_run.compiler_digest(launcher), recipe.start)
+    let cache_opt = result.ok(cache_open_default(d, launcher, None, None, true))
+    let compiler_pin = prepared_run.compiler_digest(launcher)
+    let target = standalone.shell_target(shell)
+    let abi = member_cache_abi(compiler_pin, standalone.shell_triple(shell), false, false, 0)
+    let ns = "build-worker-\(member_page_store.sanitize_namespace(path))"
+    let prior = match view cache_opt {
+        Some(cache) => member_cache_load(cache, abi, clone(ns), false),
+        None => member_page_store.empty_loaded(),
+    }
+    let (take prior_members, source_indices) = member_cache_prior_members(abi, prior)
+    let inc = native.worker_object_incremental(
+        m,
+        c,
+        recipe,
+        target,
+        ordered,
+        false,
+        false,
+        member_page_store.abi_to_digest(abi),
+        take prior_members,
+    )?
+    let native.IncrementalObject(
+        object: take obj,
+        kept_pages: take raw_kept,
+        fresh_pages: take fresh_pages,
+        reused: reused,
+        compiled: compiled,
+        ..,
+    ) = take inc
+    let bound = bind_worker_elf(shell, obj, compiler_pin, recipe.start)?
+    if let Some(cache) = cache_opt {
+        let kept = member_cache_remap_kept(raw_kept, source_indices)
+        let _ = persist_member_save(
+            cache,
+            PendingMemberSave(
+                abi: take abi,
+                namespace: take ns,
+                prior: take prior,
+                kept_pages: take kept,
+                fresh_pages: take fresh_pages,
+                reused: reused,
+                compiled: compiled,
+            ),
+        )
+    }
+    Ok(take bound)
 }
 
 pub fn serve(

@@ -79,6 +79,7 @@ type Component {
     limit: u64,
     held: Option[Bytes],
     run: Option[u64],
+    member_cache: Option[ActiveMemberCache],
 }
 
 // Starts the build of a component unless the cache holds it. `request` gives the compiler's
@@ -89,6 +90,8 @@ fn start_component(
     cache: BuildCache,
     shell: Bytes,
     compiler: Bytes,
+    compiler_digest: Bytes,
+    member_cache_supported: bool,
     label: String,
     take key: (Bytes, Bytes),
     limit: u64,
@@ -103,11 +106,45 @@ fn start_component(
         held = Some(take cached)
     }
     let mut run: Option[u64] = None
+    let mut active_cache: Option[ActiveMemberCache] = None
     if fresh || held == None {
         let (argv, payload) = request()?
-        run = Some(start_sealed(d, mut pool, label, compiler, argv, payload)?)
+        let mut launch_argv = clone(argv)
+        let mut launch_payload = clone(payload)
+        if member_cache_supported {
+            let abi = member_cache_abi(
+                compiler_digest,
+                standalone.shell_triple(shell),
+                false,
+                false,
+                0,
+            )
+            let ns = "component-\(member_page_store.sanitize_namespace(label))"
+            let prior = member_cache_load(cache, abi, clone(ns), fresh)
+            let wire = member_cache_encode_wire(abi, prior)
+            if let Some(take framed_argv) = member_cache_insert_argv(argv, list.len(wire), abi) {
+                launch_payload = member_cache_join_stdin(wire, payload)
+                launch_argv = take framed_argv
+                active_cache = Some(ActiveMemberCache(
+                    abi: take abi,
+                    namespace: take ns,
+                    prior: take prior,
+                    compiler: clone(compiler),
+                    unframed_argv: take argv,
+                    unframed_payload: take payload,
+                ))
+            }
+        }
+        run = Some(start_sealed(d, mut pool, label, compiler, launch_argv, launch_payload)?)
     }
-    Ok(Component(label: clone(label), key: take key, limit, held: take held, run))
+    Ok(Component(
+        label: clone(label),
+        key: take key,
+        limit,
+        held: take held,
+        run,
+        member_cache: take active_cache,
+    ))
 }
 
 fn start_sealed(
@@ -146,13 +183,15 @@ fn finish_sealed(
 // The image of a component, its digest and whether the cache supplied it. A Mac helper is linked
 // here, and a new image is stored.
 fn finish_component(
+    d: Dir,
     mut pool: prepared_run.SealedPool,
     cache: BuildCache,
     shell: Bytes,
     link: Option[(Dir, List[(String, String)])],
     take c: Component,
+    mut member_stats: member_page_store.MemberCacheStats,
 ) -> Result[(Bytes, Bytes, bool), String] waits {
-    let Component(label, key, limit, held: take held, run) = take c
+    let Component(label, key, limit, held: take held, run, member_cache: take active_cache) = take c
     let Some(ticket) = run else {
         let Some(take image) = take held else {
             return Error("\(label) was neither held nor built")
@@ -160,7 +199,11 @@ fn finish_component(
         let digest = sha256_vec(image)
         return Ok((take image, take digest, true))
     }
-    let mut image = finish_sealed(mut pool, label, ticket)?
+    let raw_out = finish_sealed(mut pool, label, ticket)?
+    let (take mut image, take pending_save) = match take active_cache {
+        Some(take active) => member_cache_finish_sealed(d, label, take raw_out, take active)?,
+        None => (take raw_out, no_member_save()),
+    }
     if let Some((tools, pins)) = view link {
         let (
             take linked,
@@ -174,6 +217,10 @@ fn finish_component(
         return Error("\(label) output does not run on its target (\(list.len(image)) bytes)")
     }
     store_built(cache, label, key, held, image)?
+    if let Some(take save) = take pending_save {
+        let delta = persist_member_save(cache, take save)
+        member_page_store.add_stats(mut member_stats, delta)
+    }
     let digest = sha256_vec(image)
     Ok((take image, take digest, false))
 }
@@ -444,6 +491,54 @@ fn compile_via_driver(
     Ok(take out_bytes)
 }
 
+fn compile_via_driver_cached(
+    d: Dir,
+    cache: BuildCache,
+    label: String,
+    boot: DriverBoot,
+    shell: Bytes,
+    descriptor_hex: String,
+    grants: List[String],
+    units: List[(String, Bytes)],
+    limit: u64,
+    fresh: bool,
+) -> Result[Bytes, String] waits {
+    if !boot.member_cache {
+        return compile_via_driver(d, label, boot.image, shell, descriptor_hex, grants, units, limit)
+    }
+    let (argv, payload) = driver_words(shell, descriptor_hex, grants, units)
+    let abi = member_cache_abi(boot.digest, standalone.shell_triple(shell), false, false, 0)
+    let ns = "component-\(member_page_store.sanitize_namespace(label))"
+    let prior = member_cache_load(cache, abi, clone(ns), fresh)
+    let wire = member_cache_encode_wire(abi, prior)
+    let Some(framed_argv) = member_cache_insert_argv(argv, list.len(wire), abi) else {
+        return compile_via_driver(d, label, boot.image, shell, descriptor_hex, grants, units, limit)
+    }
+    let framed_payload = member_cache_join_stdin(wire, payload)
+    let raw_out = sealed_compile(d, label, clone(boot.image), framed_argv, framed_payload)?
+    let active = ActiveMemberCache(
+        abi: take abi,
+        namespace: take ns,
+        prior: take prior,
+        compiler: clone(boot.image),
+        unframed_argv: take argv,
+        unframed_payload: take payload,
+    )
+    let (
+        take out_bytes,
+        take pending,
+    ) = member_cache_finish_sealed(d, label, take raw_out, take active)?
+    if !matches_shell(shell, out_bytes, limit) {
+        return Error(
+            "\(label) output is not a valid ELF within \(limit)-byte limit (\(list.len(out_bytes)) bytes)",
+        )
+    }
+    if let Some(take save) = take pending {
+        let _ = persist_member_save(cache, take save)
+    }
+    Ok(take out_bytes)
+}
+
 fn start_helper(
     d: Dir,
     mut pool: prepared_run.SealedPool,
@@ -464,6 +559,8 @@ fn start_helper(
         cache,
         on.shell,
         boot.image,
+        boot.digest,
+        boot.member_cache,
         label,
         take key,
         limit,
@@ -858,6 +955,8 @@ fn start_hirsel_lsp(
         cache,
         on.shell,
         boot.image,
+        boot.digest,
+        boot.member_cache,
         "hirsel-lsp",
         take key,
         LSP_LIMIT_BYTES,
@@ -1244,6 +1343,7 @@ fn finish_toolchain(
     cache: BuildCache,
     take run: ToolchainRun,
     out_rel: String,
+    mut member_stats: member_page_store.MemberCacheStats,
 ) -> Result[ToolchainStaged, String] waits {
     let ToolchainRun(
         on,
@@ -1271,7 +1371,7 @@ fn finish_toolchain(
                 take data,
                 take digest,
                 hit,
-            ) = finish_component(mut pool, cache, shell, on.link, take comp)?
+            ) = finish_component(d, mut pool, cache, shell, on.link, take comp, mut member_stats)?
             (Some(take data), take digest, hit)
         },
         None => (None, [], false),
@@ -1286,7 +1386,7 @@ fn finish_toolchain(
                 take data,
                 take digest,
                 hit,
-            ) = finish_component(mut pool, cache, shell, on.link, take comp)?
+            ) = finish_component(d, mut pool, cache, shell, on.link, take comp, mut member_stats)?
             (Some(take data), take digest, hit)
         },
         None => (None, [], false),
@@ -1301,7 +1401,7 @@ fn finish_toolchain(
                 take data,
                 take digest,
                 hit,
-            ) = finish_component(mut pool, cache, shell, on.link, take comp)?
+            ) = finish_component(d, mut pool, cache, shell, on.link, take comp, mut member_stats)?
             (Some(take data), take digest, hit)
         },
         None => (None, [], false),
@@ -1316,7 +1416,7 @@ fn finish_toolchain(
                 take data,
                 take digest,
                 hit,
-            ) = finish_component(mut pool, cache, shell, on.link, take comp)?
+            ) = finish_component(d, mut pool, cache, shell, on.link, take comp, mut member_stats)?
             (Some(take data), take digest, hit)
         },
         None => (None, [], false),

@@ -1307,9 +1307,44 @@ fn start_launcher_builder(
             held = Some(take cached)
         }
         let mut run: Option[u64] = None
+        let mut member_cache: Option[ActiveMemberCache] = None
         if fresh || held == None {
             let (argv, payload) = worker_object_words(units)
-            run = Some(start_sealed(d, mut pool, "launcher-builder", boot.image, argv, payload)?)
+            if boot.member_cache {
+                let abi = member_cache_abi(boot.digest, "x86_64-unknown-linux-gnu", false, false, 0)
+                let namespace = "launcher-builder-worker-object"
+                let prior = member_cache_load(cache, abi, clone(namespace), fresh)
+                let wire = member_cache_encode_wire(abi, prior)
+                if let Some(framed_argv) = member_cache_insert_argv(argv, list.len(wire), abi) {
+                    let framed_payload = member_cache_join_stdin(wire, payload)
+                    run = Some(
+                        start_sealed(
+                            d,
+                            mut pool,
+                            "launcher-builder",
+                            boot.image,
+                            framed_argv,
+                            framed_payload,
+                        )?,
+                    )
+                    member_cache = Some(ActiveMemberCache(
+                        abi: take abi,
+                        namespace: take namespace,
+                        prior: take prior,
+                        compiler: clone(boot.image),
+                        unframed_argv: take argv,
+                        unframed_payload: take payload,
+                    ))
+                } else {
+                    run = Some(
+                        start_sealed(d, mut pool, "launcher-builder", boot.image, argv, payload)?,
+                    )
+                }
+            } else {
+                run = Some(
+                    start_sealed(d, mut pool, "launcher-builder", boot.image, argv, payload)?,
+                )
+            }
         }
         return Ok(WorkerBuilder(Component(
             label: "launcher-builder",
@@ -1317,6 +1352,7 @@ fn start_launcher_builder(
             limit: PRODUCER_LIMIT_BYTES,
             held: take held,
             run,
+            member_cache: take member_cache,
         )))
     }
     let on = HelperTarget(shell: clone(boot.shell), descriptor: clone(boot.descriptor), link: None)
@@ -1337,33 +1373,56 @@ fn start_launcher_builder(
 }
 
 fn finish_launcher_builder(
+    d: Dir,
     mut pool: prepared_run.SealedPool,
     cache: BuildCache,
     boot: DriverBoot,
     host_launcher_shell: Option[Bytes],
     take builder: LauncherBuilder,
+    mut member_stats: member_page_store.MemberCacheStats,
 ) -> Result[(Bytes, bool), String] waits {
     match take builder {
         StandaloneBuilder(take run) => {
-            let (take image, _, _) = finish_component(mut pool, cache, boot.shell, None, take run)?
+            let (
+                take image,
+                _,
+                _,
+            ) = finish_component(d, mut pool, cache, boot.shell, None, take run, mut member_stats)?
             Ok((take image, false))
         },
         WorkerBuilder(take run) => {
             let Some(shell) = view host_launcher_shell else {
                 return Error("missing host launcher shell for launcher-builder worker")
             }
-            let Component(label, key, limit, held: take held, run: ticket) = take run
+            let Component(
+                label,
+                key,
+                limit,
+                held: take held,
+                run: ticket,
+                member_cache: take active_cache,
+            ) = take run
             let obj = match ticket {
                 None => match take held {
                     Some(take cached) => take cached,
                     None => return Error("\(label) was neither held nor built"),
                 },
                 Some(id) => {
-                    let built = finish_sealed(mut pool, label, id)?
+                    let raw_built = finish_sealed(mut pool, label, id)?
+                    let (take built, take pending_save) = match take active_cache {
+                        Some(take active) => {
+                            member_cache_finish_sealed(d, label, take raw_built, take active)?
+                        },
+                        None => (take raw_built, no_member_save()),
+                    }
                     if !valid_worker_object(built, limit) {
                         return Error("\(label) worker object is invalid (\(list.len(built)) bytes)")
                     }
                     store_built(cache, label, key, held, built)?
+                    if let Some(take pending) = take pending_save {
+                        let s = persist_member_save(cache, take pending)
+                        member_page_store.add_stats(mut member_stats, s)
+                    }
                     take built
                 },
             }

@@ -1,0 +1,375 @@
+// Laws for persistent Dir-owned native member-page disk storage.
+
+fn sample_abi(seed: Bytes, x86_v3: bool, release: bool, disabled: u64) -> Bytes {
+    derive_abi(seed, 1, "x86_64-unknown-linux-gnu", x86_v3, release, disabled)
+}
+
+fn count_mpage_files(d: Dir, rel: String) -> u64 waits {
+    let Ok(dir) = host.open_dir(d, rel) else {
+        return 0
+    }
+    let mut entries: List[std.dir.Entry] = []
+    if let Error(_) = std.dir.list(dir, mut entries, None) {
+        return 0
+    }
+    let mut count = 0u64
+    for e in entries {
+        if let File = e.kind && string.ends_with(e.name, PAGE_EXT) {
+            count += 1
+        }
+    }
+    count
+}
+
+@test
+fn disk_roundtrip_kept_pages_and_prune_unkept(d: Dir) waits {
+    let abi = sample_abi(b"compiler-binary-v1", false, false, 0)
+    let p0: Bytes = b"member-page-zero-bytes"
+    let p1: Bytes = b"member-page-one-bytes-longer"
+    let p2: Bytes = b"member-page-two-fresh-delta"
+
+    // Cold save: two fresh pages.
+    let cold = load_pages(d, "cache", abi, "c1-standalone", false, DEFAULT_NAMESPACE_MAX_BYTES)
+    assert(list.is_empty(cold.pages))
+    let r1 = save_pages(
+        d,
+        "cache",
+        abi,
+        "c1-standalone",
+        cold,
+        [],
+        [clone(p0), clone(p1)],
+        DEFAULT_NAMESPACE_MAX_BYTES,
+        DEFAULT_TOTAL_MAX_BYTES,
+    )
+    assert(r1.kept_pages == 0)
+    assert(r1.fresh_pages == 2)
+    assert(r1.total_pages == 2)
+    assert(r1.new_bytes == list.len(p0) + list.len(p1))
+    assert(r1.pruned_files == 0)
+
+    // Warm load returns both pages in index order.
+    let warm1 = load_pages(d, "cache", abi, "c1-standalone", false, DEFAULT_NAMESPACE_MAX_BYTES)
+    assert(list.len(warm1.pages) == 2)
+    assert(warm1.pages[0] == p0)
+    assert(warm1.pages[1] == p1)
+
+    // Incremental update: keep only index 1 (`p1`), drop index 0 (`p0`), add `p2`.
+    let r2 = save_pages(
+        d,
+        "cache",
+        abi,
+        "c1-standalone",
+        warm1,
+        [1u64],
+        [clone(p2)],
+        DEFAULT_NAMESPACE_MAX_BYTES,
+        DEFAULT_TOTAL_MAX_BYTES,
+    )
+    assert(r2.kept_pages == 1)
+    assert(r2.fresh_pages == 1)
+    assert(r2.total_pages == 2)
+    assert(r2.new_bytes == list.len(p2))
+    assert(r2.pruned_files == 1)
+
+    let ns_rel = "cache/member-pages/\(abi_hex(abi))/c1-standalone"
+    assert(count_mpage_files(d, ns_rel) == 2)
+
+    // Reloading yields `[p1, p2]` and `p0` is gone from disk.
+    let warm2 = load_pages(d, "cache", abi, "c1-standalone", false, DEFAULT_NAMESPACE_MAX_BYTES)
+    assert(list.len(warm2.pages) == 2)
+    assert(warm2.pages[0] == p1)
+    assert(warm2.pages[1] == p2)
+}
+
+@test
+fn corrupt_or_truncated_page_and_index_fail_open_and_recover(d: Dir) waits {
+    let abi = sample_abi(b"compiler-binary-corrupt", false, false, 0)
+    let p0: Bytes = b"good-page-alpha-0000"
+    let p1: Bytes = b"good-page-beta-11111"
+    let p2: Bytes = b"recomputed-page-gamma"
+
+    let _ = save_pages(
+        d,
+        "cache",
+        abi,
+        "c2-standalone",
+        empty_loaded(),
+        [],
+        [clone(p0), clone(p1)],
+        DEFAULT_NAMESPACE_MAX_BYTES,
+        DEFAULT_TOTAL_MAX_BYTES,
+    )
+
+    let ns_rel = "cache/member-pages/\(abi_hex(abi))/c2-standalone"
+    let ns_dir = result.unwrap(host.open_dir(d, clone(ns_rel)))
+    let bad_name = "\(std.hex.encode(sha256_bytes(p0)))\(PAGE_EXT)"
+
+    // 1. Truncate p0 on disk: load_pages drops p0 cleanly and keeps p1.
+    result.unwrap(std.file.replace(ns_dir, clone(bad_name), b"short"))
+    let after_trunc = load_pages(
+        d,
+        "cache",
+        abi,
+        "c2-standalone",
+        false,
+        DEFAULT_NAMESPACE_MAX_BYTES,
+    )
+    assert(list.len(after_trunc.pages) == 1)
+    assert(after_trunc.pages[0] == p1)
+
+    // 2. Flip a byte inside p0 keeping exact length: SHA-256 mismatch drops p0 cleanly.
+    let mut flipped = clone(p0)
+    flipped[0] = flipped[0] ^ 0xffu8
+    result.unwrap(std.file.replace(ns_dir, clone(bad_name), flipped))
+    let after_flip = load_pages(
+        d,
+        "cache",
+        abi,
+        "c2-standalone",
+        false,
+        DEFAULT_NAMESPACE_MAX_BYTES,
+    )
+    assert(list.len(after_flip.pages) == 1)
+    assert(after_flip.pages[0] == p1)
+
+    // 3. Corrupt index.v1: fail-open returns empty set.
+    result.unwrap(std.file.replace(ns_dir, clone(INDEX_NAME), b"corrupt-index-bytes"))
+    let after_bad_index = load_pages(
+        d,
+        "cache",
+        abi,
+        "c2-standalone",
+        false,
+        DEFAULT_NAMESPACE_MAX_BYTES,
+    )
+    assert(list.is_empty(after_bad_index.pages))
+
+    // 4. Subsequent save recovers cleanly and prunes stale corrupt page files.
+    let recovered = save_pages(
+        d,
+        "cache",
+        abi,
+        "c2-standalone",
+        after_bad_index,
+        [],
+        [clone(p2)],
+        DEFAULT_NAMESPACE_MAX_BYTES,
+        DEFAULT_TOTAL_MAX_BYTES,
+    )
+    assert(recovered.total_pages == 1)
+    assert(recovered.pruned_files == 2)
+    let reloaded = load_pages(d, "cache", abi, "c2-standalone", false, DEFAULT_NAMESPACE_MAX_BYTES)
+    assert(list.len(reloaded.pages) == 1)
+    assert(reloaded.pages[0] == p2)
+}
+
+@test
+fn abi_mismatch_isolation_across_compiler_flags_and_targets(d: Dir) waits {
+    let base = derive_abi(b"compiler-A", 1, "x86_64-unknown-linux-gnu", false, false, 0)
+    let diff_bin = derive_abi(b"compiler-B", 1, "x86_64-unknown-linux-gnu", false, false, 0)
+    let diff_ver = derive_abi(b"compiler-A", 2, "x86_64-unknown-linux-gnu", false, false, 0)
+    let diff_triple = derive_abi(b"compiler-A", 1, "aarch64-unknown-linux-gnu", false, false, 0)
+    let diff_v3 = derive_abi(b"compiler-A", 1, "x86_64-unknown-linux-gnu", true, false, 0)
+    let diff_rel = derive_abi(b"compiler-A", 1, "x86_64-unknown-linux-gnu", false, true, 0)
+    let diff_dis = derive_abi(b"compiler-A", 1, "x86_64-unknown-linux-gnu", false, false, 4)
+
+    assert(base != diff_bin)
+    assert(base != diff_ver)
+    assert(base != diff_triple)
+    assert(base != diff_v3)
+    assert(base != diff_rel)
+    assert(base != diff_dis)
+
+    // Round-trip `abi_to_digest` matches little-endian 32-bit words of `abi`.
+    let words = abi_to_digest(base)
+    for k in 0u64 .. 8 {
+        assert(words[k] == list.word_le::[u32](base, 4 * k))
+    }
+
+    let page_a: Bytes = b"pages-from-compiler-A"
+    let _ = save_pages(
+        d,
+        "cache",
+        base,
+        "c1-worker-object",
+        empty_loaded(),
+        [],
+        [clone(page_a)],
+        DEFAULT_NAMESPACE_MAX_BYTES,
+        DEFAULT_TOTAL_MAX_BYTES,
+    )
+
+    // None of the altered ABIs can read `base`'s pages.
+    for other in [clone(diff_bin), diff_ver, diff_triple, diff_v3, diff_rel, diff_dis] {
+        let loaded = load_pages(
+            d,
+            "cache",
+            other,
+            "c1-worker-object",
+            false,
+            DEFAULT_NAMESPACE_MAX_BYTES,
+        )
+        assert(list.is_empty(loaded.pages))
+    }
+
+    // Even if an attacker/bug copies `base`'s index.v1 into `diff_bin`'s directory,
+    // `decode_index` rejects the embedded ABI mismatch.
+    let src_dir = result
+        .unwrap(host.open_dir(d, "cache/member-pages/\(abi_hex(base))/c1-worker-object"))
+    let dst_dir = result
+        .unwrap(std.dir.create_dir_all(
+        d, "cache/member-pages/\(abi_hex(diff_bin))/c1-worker-object",
+    ))
+    let raw_idx = option.unwrap(read_file_exact(src_dir, clone(INDEX_NAME), INDEX_MAX_BYTES))
+    result.unwrap(std.file.replace(dst_dir, clone(INDEX_NAME), raw_idx))
+    let copied_idx_load = load_pages(
+        d,
+        "cache",
+        diff_bin,
+        "c1-worker-object",
+        false,
+        DEFAULT_NAMESPACE_MAX_BYTES,
+    )
+    assert(list.is_empty(copied_idx_load.pages))
+}
+
+@test
+fn fresh_bypasses_disk_load_and_refreshes_on_save(d: Dir) waits {
+    let abi = sample_abi(b"compiler-fresh", false, false, 0)
+    let old_page: Bytes = b"stale-cached-member-page"
+    let fresh_page: Bytes = b"freshly-verified-member-page"
+
+    let _ = save_pages(
+        d,
+        "cache",
+        abi,
+        "launcher",
+        empty_loaded(),
+        [],
+        [clone(old_page)],
+        DEFAULT_NAMESPACE_MAX_BYTES,
+        DEFAULT_TOTAL_MAX_BYTES,
+    )
+
+    // With `fresh == true`, no prior pages are fed into compilation.
+    let bypassed = load_pages(d, "cache", abi, "launcher", true, DEFAULT_NAMESPACE_MAX_BYTES)
+    assert(list.is_empty(bypassed.pages))
+
+    // After verification succeeds, saving refreshes the cache and prunes the old page.
+    let report = save_pages(
+        d,
+        "cache",
+        abi,
+        "launcher",
+        bypassed,
+        [],
+        [clone(fresh_page)],
+        DEFAULT_NAMESPACE_MAX_BYTES,
+        DEFAULT_TOTAL_MAX_BYTES,
+    )
+    assert(report.total_pages == 1)
+    assert(report.pruned_files == 1)
+
+    let reloaded = load_pages(d, "cache", abi, "launcher", false, DEFAULT_NAMESPACE_MAX_BYTES)
+    assert(list.len(reloaded.pages) == 1)
+    assert(reloaded.pages[0] == fresh_page)
+}
+
+@test
+fn byte_cap_evicts_oldest_pages_and_total_gc_bounds_abi_dirs(d: Dir) waits {
+    let abi = sample_abi(b"compiler-cap", false, false, 0)
+    let p0: Bytes = b"0000000000"
+    let p1: Bytes = b"1111111111"
+    let p2: Bytes = b"2222222222"
+
+    // Per-namespace cap of 20 bytes holds p0 + p1.
+    let r1 = save_pages(
+        d,
+        "cache",
+        abi,
+        "c1-standalone",
+        empty_loaded(),
+        [],
+        [clone(p0), clone(p1)],
+        20,
+        DEFAULT_TOTAL_MAX_BYTES,
+    )
+    assert(r1.total_pages == 2)
+    assert(r1.total_bytes == 20)
+
+    // Keeping [0, 1] and adding p2 (10 bytes) under 20-byte cap drops oldest kept page (p0),
+    // retains p1 + p2 (20 bytes), and prunes p0's `.mpage` file from disk.
+    let loaded1 = load_pages(d, "cache", abi, "c1-standalone", false, 20)
+    let r2 = save_pages(
+        d,
+        "cache",
+        abi,
+        "c1-standalone",
+        loaded1,
+        [0u64, 1u64],
+        [clone(p2)],
+        20,
+        DEFAULT_TOTAL_MAX_BYTES,
+    )
+    assert(r2.total_pages == 2)
+    assert(r2.total_bytes == 20)
+    assert(r2.pruned_files == 1)
+
+    let loaded2 = load_pages(d, "cache", abi, "c1-standalone", false, 20)
+    assert(list.len(loaded2.pages) == 2)
+    assert(loaded2.pages[0] == p1)
+    assert(loaded2.pages[1] == p2)
+
+    // Total ABI directory cap: write 10 distinct ABIs with tiny total cap; active ABI survives
+    // and inactive ABI directories are evicted so total dir count <= MAX_ABI_DIRS.
+    let mut last_abi = abi
+    for i in 0u64 .. 10 {
+        let cur = derive_abi(
+            string.as_bytes("compiler-gc-\(i)"),
+            1,
+            "x86_64-unknown-linux-gnu",
+            false,
+            false,
+            i,
+        )
+        let _ = save_pages(
+            d,
+            "cache",
+            cur,
+            "c1-standalone",
+            empty_loaded(),
+            [],
+            [string.into_bytes("payload-for-abi-\(i)")],
+            1024,
+            1024,
+        )
+        last_abi = cur
+    }
+    let base = result.unwrap(host.open_dir(d, "cache/member-pages"))
+    let mut dirs: List[std.dir.Entry] = []
+    result.unwrap(std.dir.list(base, mut dirs, None))
+    assert(list.len(dirs) <= MAX_ABI_DIRS)
+    // Active ABI's page is intact.
+    let active = load_pages(d, "cache", last_abi, "c1-standalone", false, 1024)
+    assert(list.len(active.pages) == 1)
+}
+
+@test
+fn clean_action_classifies_member_pages_tree() {
+    let abi_h = abi_hex(sample_abi(b"clean", false, false, 0))
+    let page_h = std.hex.encode(sha256_bytes(b"page"))
+    assert(clean_action("member-pages", true) == CLEAN_KEEPS)
+    assert(clean_action("member-pages", false) == CLEAN_FOREIGN)
+    assert(clean_action("member-pages/\(abi_h)", true) == CLEAN_KEEPS)
+    assert(clean_action("member-pages/\(abi_h)/c1-standalone", true) == CLEAN_KEEPS)
+    assert(clean_action("member-pages/\(abi_h)/c1-standalone/index.v1", false) == CLEAN_REMOVES)
+    assert(
+        clean_action("member-pages/\(abi_h)/c1-standalone/\(page_h).mpage", false) == CLEAN_REMOVES,
+    )
+    assert(
+        clean_action("member-pages/\(abi_h)/c1-standalone/.hirsel-tmp-0abc", false) == CLEAN_KEEPS,
+    )
+    assert(clean_action("member-pages/not-hex", true) == CLEAN_FOREIGN)
+    assert(clean_action("member-pages/\(abi_h)/c1-standalone/rogue.txt", false) == CLEAN_FOREIGN)
+}

@@ -638,6 +638,7 @@ fn start_compiler_workers(
                 cache,
                 boot.image,
                 boot.digest,
+                boot.member_cache,
                 compiler_sha,
                 boot.shell,
                 boot.descriptor,
@@ -663,13 +664,18 @@ fn finish_compiler_workers(
     libraries: List[String],
     out_rel: String,
     fresh: bool,
+    mut member_stats: member_page_store.MemberCacheStats,
 ) -> Result[String, String] waits {
     let dir = "\(out_rel)/toolchain/libexec/hirsel"
     let mut rows = ""
     // The rows run from the source reader to the checker, whose build starts first.
     while let Some(take next) = list.pop(mut workers) {
         let worker = clone(next.label)
-        let (image, digest, _) = finish_component(mut pool, cache, boot.shell, None, take next)?
+        let (
+            image,
+            digest,
+            _,
+        ) = finish_component(d, mut pool, cache, boot.shell, None, take next, mut member_stats)?
         write_staged_rel(d, "\(dir)/\(worker)", image, MODE_STAGE_EXEC)?
         string.push(mut rows, "\"\(worker)\":\"\(hex_encode(digest))\",")
         if worker == CHECK_WORKER {
@@ -698,6 +704,7 @@ fn start_package(
     cache: BuildCache,
     driver: Bytes,
     driver_digest: Bytes,
+    member_cache_supported: bool,
     compiler_sha: Bytes,
     shell: Bytes,
     descriptor: Bytes,
@@ -728,6 +735,8 @@ fn start_package(
         cache,
         shell,
         driver,
+        driver_digest,
+        member_cache_supported,
         member,
         take key,
         limit,
@@ -786,6 +795,7 @@ type DriverBoot {
     digest: Bytes,
     shell: Bytes,
     descriptor: Bytes,
+    member_cache: bool,
 }
 
 // What makes a driver ready for staging: a cached verified fixed point, a cached C2 from
@@ -800,6 +810,8 @@ type DriverProof =
         c1_digest: Bytes,
         c1_ns: u64,
         c2_ns: u64,
+        c1_pending: Option[PendingMemberSave],
+        c2_pending: Option[PendingMemberSave],
     )
     | Comparing(
         run: u64,
@@ -810,6 +822,9 @@ type DriverProof =
         c1_digest: Bytes,
         c1_ns: u64,
         c2_ns: u64,
+        c1_pending: Option[PendingMemberSave],
+        c2_pending: Option[PendingMemberSave],
+        c3_cache: Option[ActiveMemberCache],
     )
 
 // Links the x86-64 program shell from this checkout's runtime builder. The input
@@ -826,8 +841,10 @@ fn native_shell(
     compiler_pin: Bytes,
     compiler_rel: String,
     snap: CompilerSnapshot,
+    member_cache_supported: bool,
     fresh: bool,
-) -> Result[(Bytes, Bytes, Option[(Bytes, u64, bool)]), String] waits {
+    mut member_stats: member_page_store.MemberCacheStats,
+) -> Result[(Bytes, Bytes, Option[(Bytes, u64, bool, Option[PendingMemberSave])]), String] waits {
     let role = "hirsel-runtime-build"
     let inputs_hex = st_inputs_fingerprint(d, compiler_rel, role, "", "")?
     let Some(
@@ -860,16 +877,36 @@ fn native_shell(
         }
     }
     let started_ns = prepared_run.now_ns()
-    let (take image, c1_worker) = match take held {
-        Some(take image) => (take image, false),
+    let (take image, c1_worker, take c1_pending) = match take held {
+        Some(take image) => (take image, false, no_member_save()),
         None => match view host_worker_shell {
-            Some(
-                worker_shell,
-            ) => (compile_c1_worker_in_process(worker_shell, compiler_pin, snap.units)?, true),
-            None => (
-                compile_c1_in_process(seed_shell, hex_encode(seed_descriptor), snap.units)?,
-                false,
-            ),
+            Some(worker_shell) => {
+                let (
+                    take built,
+                    take pending,
+                ) = compile_c1_worker_in_process_cached(
+                    cache,
+                    worker_shell,
+                    compiler_pin,
+                    snap.units,
+                    fresh,
+                )?
+                (take built, true, take pending)
+            },
+            None => {
+                let (
+                    take built,
+                    take pending,
+                ) = compile_c1_in_process_cached(
+                    cache,
+                    compiler_pin,
+                    seed_shell,
+                    hex_encode(seed_descriptor),
+                    snap.units,
+                    fresh,
+                )?
+                (take built, false, take pending)
+            },
         },
     }
     let image_ns = prepared_run.now_ns() - started_ns
@@ -880,6 +917,7 @@ fn native_shell(
         cache,
         image,
         sha256_vec(image),
+        member_cache_supported,
         snap.manifest_digest,
         seed_shell,
         seed_descriptor,
@@ -890,7 +928,11 @@ fn native_shell(
         SOURCE_TOOL_LIMIT_BYTES,
         fresh,
     )?
-    let (builder, _, _) = finish_component(mut pool, cache, seed_shell, None, take started)?
+    let (
+        builder,
+        _,
+        _,
+    ) = finish_component(d, mut pool, cache, seed_shell, None, take started, mut member_stats)?
     // The next compiler starts on this host, so its shell is this host's.
     let machine = if let member.Aarch64Linux = standalone.shell_target(seed_shell) {
         "arm64"
@@ -923,7 +965,7 @@ fn native_shell(
         }
     }
     let _ = cache_store(cache, scope, key, shell)?
-    Ok((take shell, take descriptor, Some((take image, image_ns, c1_worker))))
+    Ok((take shell, take descriptor, Some((take image, image_ns, c1_worker, take c1_pending))))
 }
 
 fn driver_cache_key(
@@ -988,14 +1030,25 @@ fn bootstrap_driver(
     fresh: bool,
 ) -> Result[(DriverBoot, String, BootEvidence), String] waits {
     let mut pool = prepared_run.sealed_pool()
+    let mut member_stats = member_page_store.empty_stats()
     let (
         take boot,
         take proof,
-    ) = start_driver(d, mut pool, t, launcher, cache, clone(compiler_rel), fresh, false)?
+    ) = start_driver(
+        d,
+        mut pool,
+        t,
+        launcher,
+        cache,
+        clone(compiler_rel),
+        fresh,
+        false,
+        mut member_stats,
+    )?
     let (
         take pack_rel,
         take evidence,
-    ) = prove_driver(d, mut pool, cache, boot, compiler_rel, take proof)?
+    ) = prove_driver(d, mut pool, cache, boot, compiler_rel, take proof, mut member_stats)?
     Ok((take boot, take pack_rel, take evidence))
 }
 
@@ -1011,6 +1064,7 @@ fn start_driver(
     compiler_rel: String,
     fresh: bool,
     skip_fixpoint: bool,
+    mut member_stats: member_page_store.MemberCacheStats,
 ) -> Result[(DriverBoot, DriverProof), String] waits {
     let (seed_shell, seed_descriptor) = match prepared_run.load_shell(t) {
         Ok(take pair) => take pair,
@@ -1018,6 +1072,9 @@ fn start_driver(
     }
     let compiler_pin = prepared_run.compiler_digest(launcher)
     let snap1 = load_compiler_snapshot(d, clone(compiler_rel))?
+    let supports_member_cache = compiler_supports_marker(snap1.units, b"--member-cache-in")
+        && compiler_supports_marker(snap1.units, b"--member-cache-out")
+        && compiler_supports_marker(snap1.units, b"--member-abi")
     let host_worker_shell: Option[
         Bytes,
     ] = if prepared_run.host_triple() == "x86_64-unknown-linux-gnu"
@@ -1046,7 +1103,9 @@ fn start_driver(
         compiler_pin,
         clone(compiler_rel),
         snap1,
+        supports_member_cache,
         fresh,
+        mut member_stats,
     )?
     let descriptor_hex = hex_encode(descriptor)
     let (fp_scope, fp_key) = fixed_point_key(compiler_pin, shell, descriptor, snap1)?
@@ -1073,6 +1132,7 @@ fn start_driver(
                 digest: take digest,
                 shell: take shell,
                 descriptor: take descriptor,
+                member_cache: supports_member_cache,
             )
             return Ok((take boot, Known(take pack_rel)))
         }
@@ -1099,6 +1159,7 @@ fn start_driver(
                     digest: take digest,
                     shell: take shell,
                     descriptor: take descriptor,
+                    member_cache: supports_member_cache,
                 )
                 return Ok((take boot, KnownSkipped(take pack_rel)))
             }
@@ -1109,19 +1170,43 @@ fn start_driver(
     }
 
     // What C1 builds does not depend on the shell C1 itself stands on.
-    let (take c1, c1_ns, c1_worker) = match take held {
+    let (take c1, c1_ns, c1_worker, take c1_pending) = match take held {
         Some(take made) => take made,
         None => {
             let t_c1 = prepared_run.now_ns()
-            let (take made, worker) = match view host_worker_shell {
-                Some(
-                    worker_shell,
-                ) => (compile_c1_worker_in_process(worker_shell, compiler_pin, snap1.units)?, true),
-                None => (compile_c1_in_process(shell, clone(descriptor_hex), snap1.units)?, false),
+            let (take made, worker, take pending) = match view host_worker_shell {
+                Some(worker_shell) => {
+                    let (
+                        take built,
+                        take save,
+                    ) = compile_c1_worker_in_process_cached(
+                        cache,
+                        worker_shell,
+                        compiler_pin,
+                        snap1.units,
+                        fresh,
+                    )?
+                    (take built, true, take save)
+                },
+                None => {
+                    let (
+                        take built,
+                        take save,
+                    ) = compile_c1_in_process_cached(
+                        cache,
+                        compiler_pin,
+                        shell,
+                        clone(descriptor_hex),
+                        snap1.units,
+                        fresh,
+                    )?
+                    (take built, false, take save)
+                },
             }
-            (take made, prepared_run.now_ns() - t_c1, worker)
+            (take made, prepared_run.now_ns() - t_c1, worker, take pending)
         },
     }
+    let c1_digest = sha256_vec(c1)
     let (take payload, take unit_args) = bootstrap_payload(shell, snap1.units)
 
     let t_c2 = prepared_run.now_ns()
@@ -1130,15 +1215,23 @@ fn start_driver(
     } else {
         1u64
     }
-    let c2 = run_bootstrap_stage(
+    let (
+        take c2,
+        take c2_pending,
+    ) = run_bootstrap_stage_cached(
         d,
+        cache,
         "c2",
         c1,
+        clone(c1_digest),
         shell,
         clone(descriptor_hex),
         unit_args,
         payload,
         c2_jobs,
+        "c2-standalone",
+        fresh,
+        supports_member_cache,
     )?
     let c2_ns = prepared_run.now_ns() - t_c2
     let digest = sha256_vec(c2)
@@ -1149,6 +1242,7 @@ fn start_driver(
             digest: take digest,
             shell: take shell,
             descriptor: take descriptor,
+            member_cache: supports_member_cache,
         )
         return Ok((
             take boot,
@@ -1156,21 +1250,47 @@ fn start_driver(
                 snap: take snap1,
                 prior: take prior,
                 key: (take store_scope, take store_key),
-                c1_digest: sha256_vec(c1),
+                c1_digest: take c1_digest,
                 c1_ns,
                 c2_ns,
+                c1_pending: take c1_pending,
+                c2_pending: take c2_pending,
             ),
         ))
     }
 
     let started_ns = prepared_run.now_ns()
-    let argv = bootstrap_words(shell, descriptor_hex, unit_args)
-    let run = start_sealed(d, mut pool, "c3", c2, argv, payload)?
+    let unframed_c3_argv = bootstrap_words(shell, descriptor_hex, unit_args)
+    let mut c3_argv = clone(unframed_c3_argv)
+    let mut c3_payload = clone(payload)
+    let mut c3_cache: Option[ActiveMemberCache] = None
+    if supports_member_cache {
+        let c3_abi = member_cache_abi(digest, standalone.shell_triple(shell), false, false, 0)
+        let c3_ns_name = "c3-standalone"
+        let c3_prior = member_cache_load(cache, c3_abi, clone(c3_ns_name), fresh)
+        let c3_wire = member_cache_encode_wire(c3_abi, c3_prior)
+        if let Some(
+            take framed,
+        ) = member_cache_insert_argv(unframed_c3_argv, list.len(c3_wire), c3_abi) {
+            c3_payload = member_cache_join_stdin(c3_wire, payload)
+            c3_argv = take framed
+            c3_cache = Some(ActiveMemberCache(
+                abi: take c3_abi,
+                namespace: take c3_ns_name,
+                prior: take c3_prior,
+                compiler: clone(c2),
+                unframed_argv: take unframed_c3_argv,
+                unframed_payload: take payload,
+            ))
+        }
+    }
+    let run = start_sealed(d, mut pool, "c3", c2, c3_argv, c3_payload)?
     let boot = DriverBoot(
         image: take c2,
         digest: take digest,
         shell: take shell,
         descriptor: take descriptor,
+        member_cache: supports_member_cache,
     )
     Ok((
         take boot,
@@ -1180,9 +1300,12 @@ fn start_driver(
             snap: take snap1,
             prior: take prior,
             key: (take store_scope, take store_key),
-            c1_digest: sha256_vec(c1),
+            c1_digest: take c1_digest,
             c1_ns,
             c2_ns,
+            c1_pending: take c1_pending,
+            c2_pending: take c2_pending,
+            c3_cache: take c3_cache,
         ),
     ))
 }
@@ -1196,6 +1319,7 @@ fn prove_driver(
     boot: DriverBoot,
     compiler_rel: String,
     take proof: DriverProof,
+    mut member_stats: member_page_store.MemberCacheStats,
 ) -> Result[(String, BootEvidence), String] waits {
     let (
         run,
@@ -1206,6 +1330,9 @@ fn prove_driver(
         take c1_digest,
         c1_ns,
         c2_ns,
+        take c1_pending,
+        take c2_pending,
+        take c3_cache,
     ) = match take proof {
         Known(take pack_rel) => return Ok((take pack_rel, Reused)),
         KnownSkipped(take pack_rel) => return Ok((take pack_rel, SkippedReused)),
@@ -1216,6 +1343,8 @@ fn prove_driver(
             c1_digest: take c1_digest,
             c1_ns,
             c2_ns,
+            c1_pending: take c1_pending,
+            c2_pending: take c2_pending,
         ) => {
             if !snapshots_equal(snap, load_compiler_snapshot(d, compiler_rel)?) {
                 return Error("compiler inputs changed during bootstrap")
@@ -1238,6 +1367,14 @@ fn prove_driver(
                 own_key,
             ) = c2_driver_key(boot.digest, boot.shell, boot.descriptor, snap)?
             let _ = cache_store(cache, own_scope, own_key, boot.image)?
+            if let Some(take save) = take c1_pending {
+                let delta = persist_member_save(cache, take save)
+                member_page_store.add_stats(mut member_stats, delta)
+            }
+            if let Some(take save) = take c2_pending {
+                let delta = persist_member_save(cache, take save)
+                member_page_store.add_stats(mut member_stats, delta)
+            }
             return Ok((
                 take pack_rel,
                 Skipped(cache: cache_disposition, c1_digest: take c1_digest, c1_ns, c2_ns),
@@ -1252,9 +1389,28 @@ fn prove_driver(
             c1_digest: take c1_digest,
             c1_ns,
             c2_ns,
-        ) => (run, started_ns, take snap, take prior, take pair, take c1_digest, c1_ns, c2_ns),
+            c1_pending: take c1_pending,
+            c2_pending: take c2_pending,
+            c3_cache: take c3_cache,
+        ) => (
+            run,
+            started_ns,
+            take snap,
+            take prior,
+            take pair,
+            take c1_digest,
+            c1_ns,
+            c2_ns,
+            take c1_pending,
+            take c2_pending,
+            take c3_cache,
+        ),
     }
-    let c3 = finish_sealed(mut pool, "c3", run)?
+    let raw_c3 = finish_sealed(mut pool, "c3", run)?
+    let (take c3, take c3_pending) = match take c3_cache {
+        Some(take active) => member_cache_finish_sealed(d, "c3", take raw_c3, take active)?,
+        None => (take raw_c3, no_member_save()),
+    }
     let c3_ns = prepared_run.now_ns() - started_ns
     if boot.image != c3 {
         let d3 = hex_encode(sha256_vec(c3))
@@ -1278,6 +1434,18 @@ fn prove_driver(
     // built by C3 looks up.
     let (own_scope, own_key) = fixed_point_key(boot.digest, boot.shell, boot.descriptor, snap)?
     let _ = cache_store(cache, own_scope, own_key, c3)?
+    if let Some(take save) = take c1_pending {
+        let delta = persist_member_save(cache, take save)
+        member_page_store.add_stats(mut member_stats, delta)
+    }
+    if let Some(take save) = take c2_pending {
+        let delta = persist_member_save(cache, take save)
+        member_page_store.add_stats(mut member_stats, delta)
+    }
+    if let Some(take save) = take c3_pending {
+        let delta = persist_member_save(cache, take save)
+        member_page_store.add_stats(mut member_stats, delta)
+    }
     Ok((
         take pack_rel,
         Compared(cache: cache_disposition, c1_digest: take c1_digest, c1_ns, c2_ns, c3_ns),

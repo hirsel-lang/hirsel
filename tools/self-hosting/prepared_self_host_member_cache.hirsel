@@ -1,0 +1,231 @@
+// Self-hosting integration glue for persistent Dir-owned native member-page caching.
+// Bridges `member_page_store` (disk I/O under `<cache>/member-pages/`) with
+// `compiler/hirsel-compiler`'s capability-pure `HMCP`/`HMCW` framed CLI wire and
+// incremental `native` APIs.
+
+type PendingMemberSave {
+    abi: Bytes,
+    namespace: String,
+    prior: member_page_store.LoadedPages,
+    kept_pages: List[u64],
+    fresh_pages: List[Bytes],
+    reused: u64,
+    compiled: u64,
+}
+
+fn no_member_save() -> Option[PendingMemberSave] {
+    None
+}
+
+type ActiveMemberCache {
+    abi: Bytes,
+    namespace: String,
+    prior: member_page_store.LoadedPages,
+    compiler: Bytes,
+    unframed_argv: List[String],
+    unframed_payload: Bytes,
+}
+
+fn member_cache_abi(
+    compiler_digest: Bytes,
+    target_triple: String,
+    x86_v3: bool,
+    release: bool,
+    disabled: u64,
+) -> Bytes {
+    member_page_store.derive_abi(
+        compiler_digest,
+        native.MEMBER_ABI_VERSION,
+        target_triple,
+        x86_v3,
+        release,
+        disabled,
+    )
+}
+
+fn member_cache_launcher_abi(
+    driver_digest: Bytes,
+    linker_digest: Bytes,
+    target_triple: String,
+) -> Bytes {
+    member_page_store.derive_launcher_abi(
+        driver_digest,
+        linker_digest,
+        native.MEMBER_ABI_VERSION,
+        target_triple,
+    )
+}
+
+fn member_cache_load(
+    cache: BuildCache,
+    abi: Bytes,
+    namespace: String,
+    fresh: bool,
+) -> member_page_store.LoadedPages waits {
+    member_page_store.load_pages(
+        cache.workspace,
+        cache.cache_rel,
+        abi,
+        namespace,
+        fresh,
+        member_page_store.DEFAULT_NAMESPACE_MAX_BYTES,
+    )
+}
+
+fn member_cache_encode_wire(abi: Bytes, prior: member_page_store.LoadedPages) -> Bytes {
+    if list.is_empty(prior.pages) {
+        return []
+    }
+    native.encode_member_cache_wire(member_page_store.abi_to_digest(abi), prior.pages)
+}
+
+fn member_cache_prepend_extra(extra: List[String], wire_len: u64, abi: Bytes) -> List[String] {
+    let mut out: List[String] = list.with_capacity(list.len(extra) + 5)
+    list.push(mut out, "--member-cache-in")
+    list.push(mut out, "\(wire_len)")
+    list.push(mut out, "--member-cache-out")
+    list.push(mut out, "--member-abi")
+    list.push(mut out, member_page_store.abi_hex(abi))
+    for w in extra {
+        list.push(mut out, clone(w))
+    }
+    take out
+}
+
+// Inserts `--member-cache-in <wire_len> --member-cache-out --member-abi <hex>` right after
+// the mode word (`"standalone"` or `"worker-object"`) in `argv`.
+fn member_cache_insert_argv(argv: List[String], wire_len: u64, abi: Bytes) -> Option[List[String]] {
+    let mut mode_idx: Option[u64] = None
+    for i in 1u64 .. list.len(argv) {
+        if argv[i] == "standalone" || argv[i] == "worker-object" {
+            mode_idx = Some(i)
+            break
+        }
+    }
+    let Some(at) = mode_idx else {
+        return None
+    }
+    let mut out: List[String] = list.with_capacity(list.len(argv) + 5)
+    for i in 0u64 .. at + 1 {
+        list.push(mut out, clone(argv[i]))
+    }
+    list.push(mut out, "--member-cache-in")
+    list.push(mut out, "\(wire_len)")
+    list.push(mut out, "--member-cache-out")
+    list.push(mut out, "--member-abi")
+    list.push(mut out, member_page_store.abi_hex(abi))
+    for i in at + 1 .. list.len(argv) {
+        list.push(mut out, clone(argv[i]))
+    }
+    Some(take out)
+}
+
+fn member_cache_join_stdin(wire: Bytes, payload: Bytes) -> Bytes {
+    if list.is_empty(wire) {
+        return clone(payload)
+    }
+    let mut out: Bytes = list.with_capacity(list.len(wire) + list.len(payload))
+    list.append(mut out, wire)
+    list.append(mut out, payload)
+    take out
+}
+
+fn member_cache_prior_members(
+    abi: Bytes,
+    prior: member_page_store.LoadedPages,
+) -> (native.Members, List[u64]) {
+    if list.is_empty(prior.pages) {
+        return (native.empty_members(), [])
+    }
+    let d = member_page_store.abi_to_digest(abi)
+    let wire = native.encode_member_cache_wire(d, prior.pages)
+    native.decode_member_cache_wire(wire, d)
+}
+
+fn member_cache_remap_kept(kept: List[u64], source_indices: List[u64]) -> List[u64] {
+    let mut out: List[u64] = list.with_capacity(list.len(kept))
+    for k in kept {
+        if k < list.len(source_indices) {
+            list.push(mut out, source_indices[k])
+        }
+    }
+    take out
+}
+
+fn persist_member_save(
+    cache: BuildCache,
+    take save: PendingMemberSave,
+) -> member_page_store.MemberCacheStats waits {
+    let PendingMemberSave(
+        abi: take abi,
+        namespace: take namespace,
+        prior: take prior,
+        kept_pages: take kept_pages,
+        fresh_pages: take fresh_pages,
+        reused: reused,
+        compiled: compiled,
+    ) = take save
+    if cache.lent {
+        return member_page_store.MemberCacheStats(
+            reused: reused,
+            compiled: compiled,
+            kept_pages: list.len(kept_pages),
+            new_bytes: 0,
+        )
+    }
+    let report = member_page_store.save_pages(
+        cache.workspace,
+        cache.cache_rel,
+        abi,
+        namespace,
+        prior,
+        kept_pages,
+        fresh_pages,
+        member_page_store.DEFAULT_NAMESPACE_MAX_BYTES,
+        member_page_store.DEFAULT_TOTAL_MAX_BYTES,
+    )
+    member_page_store.MemberCacheStats(
+        reused: reused,
+        compiled: compiled,
+        kept_pages: report.kept_pages,
+        new_bytes: report.new_bytes,
+    )
+}
+
+fn member_cache_finish_sealed(
+    d: Dir,
+    label: String,
+    take raw_out: Bytes,
+    take active: ActiveMemberCache,
+) -> Result[(Bytes, Option[PendingMemberSave]), String] waits {
+    let ActiveMemberCache(
+        abi: take abi,
+        namespace: take namespace,
+        prior: take prior,
+        compiler: take compiler,
+        unframed_argv: take unframed_argv,
+        unframed_payload: take unframed_payload,
+    ) = take active
+    if let Some(take framed) = native.decode_member_cache_output(raw_out) {
+        let native.FramedCompileOutput(
+            output: take output,
+            reused: reused,
+            compiled: compiled,
+            kept_pages: take kept_pages,
+            fresh_pages: take fresh_pages,
+        ) = take framed
+        let pending = PendingMemberSave(
+            abi: take abi,
+            namespace: take namespace,
+            prior: take prior,
+            kept_pages: take kept_pages,
+            fresh_pages: take fresh_pages,
+            reused: reused,
+            compiled: compiled,
+        )
+        return Ok((take output, Some(take pending)))
+    }
+    // Fail-open on malformed HMCW output: recompute unframed cleanly.
+    let fallback = sealed_compile(d, label, compiler, unframed_argv, unframed_payload)?
+    Ok((take fallback, None))
+}
