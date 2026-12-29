@@ -6,11 +6,11 @@ messages. Each row has an independent exact output check.
 
 ## Sources and reproduction
 
-[The upstream runtime](https://github.com/hirsel-lang/proto/tree/60f256f31c2d25254d7cbe0e351ad3af9fdc6f7f/proto)
+[The upstream runtime](https://github.com/hirsel-lang/proto/tree/fd767d9093b00adc7f907ad765ebf82e0e13d8dd/proto)
 supplies the wire, scalar and message helpers. From that checkout run
 `hirsel pack proto --frozen -o proto.hpkg` to reproduce the [archive](package/proto.hpkg).
 The [lock](hirsel.lock) pins proto 1.1.0 and bitpack 1.1.2. The archive SHA-256
-is `140abe48c8376c37fc45f4dbd4bfe5846491b8661a45bf49345431223cabd1cf`.
+is `4d083e0ecee187fba0ec7dd186b3538e8f0ff434f786c780ef4e3b6bc997f48b`.
 Build `protoc_gen` from the same commit with
 `hirsel build protoc_gen --frozen -o protoc-gen-hirsel`. With that plugin on
 PATH, run `protoc -I . --hirsel_out=hirsel telemetry.proto` in this directory
@@ -68,7 +68,21 @@ sides. Prost can skip well-formed unknown groups while Hirsel refuses groups.
 [Seven SHA-256 checks](answers.txt) cover the inputs, field dump, both
 canonical outputs and both ordered rejection vectors.
 
-## Matched counters
+## Decoder changes
+
+The decoder keeps the first eight varint groups when a ninth byte follows.
+Generated code merges each repeated child into a local message before
+appending it. The constructor uses `list.new()` for empty byte fields.
+In the original `batch` constructor the [empty byte literal](../../../mine/veins/empty-byte-literal-allocates/)
+called `list_one_block` while the other empty lists used a shared header.
+
+## Original measurements
+
+The counters, assembly and BMI1 reductions below describe the
+[initial workload](https://github.com/hirsel-lang/hirsel/tree/ce819f5c5d0593ede83dd4ff3d5185dcbb43d9e2/tools/perf/portable/workloads/proto3-wire-codec)
+with proto `60f256f31c2d`.
+
+### Matched counters
 
 With an available P-core under the performance governor, use
 `make -C "$out" -f "$w/Makefile" CPU=4 measure`. The two drivers preload
@@ -106,7 +120,7 @@ Both releases targeted x86-64-v3. The shared Hirsel kit was
 The peer's was
 `82421dc452eb34f61720a20a68988163944b09f90b2b8ebd95f7bf5cd0524361`.
 
-## Assembly and counters
+### Assembly and counters
 
 The short `hirsel prof exec` captures at 199 Hz yielded 16, 17 and 6
 samples for decode, encode and reject. They were throttled and too short
