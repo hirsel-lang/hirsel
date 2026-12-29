@@ -593,6 +593,288 @@ fn nested_cancellation_deadline_and_settle_storm(tasks: Tasks, c_grant: Cores, e
     assert(cores.available(c_grant) == cores_before)
 }
 
+type ExactTiePlan: cross {
+    depth: u64,
+    use_unit: bool,
+    due: u64,
+    shield_dur: u64,
+    base_tag: u64,
+}
+
+fn exact_tie_node(
+    tasks: Tasks,
+    c: Clock,
+    take plan: ExactTiePlan,
+    take log: Client[u64],
+    take ready: Option[Client[Client[u64]]],
+) -> u64 waits {
+    let my_tag = plan.base_tag
+    if plan.depth <= 1 {
+        let _w = result.unwrap(SyncDropWitness(log: take log, tag: my_tag))
+        let due = match take ready {
+            Some(take tx) => {
+                let (go_tx, go_rx) = result.unwrap(conn.new::[u64](1, bytes 0))
+                let _ = conn.try_send(tx, take go_tx)
+                match conn.receive(go_rx) {
+                    Ok(at) => at,
+                    Error(Closed | Capacity(..)) => plan.due,
+                }
+            },
+            None => plan.due,
+        }
+        return match host.wait_until(c, due) {
+            Ok(()) => 200u64 + my_tag,
+            Error(Aborted) => 300u64 + my_tag,
+        }
+    }
+    let _w = result
+        .unwrap(ShieldedDropWitness(
+        c: c,
+        delay: plan.shield_dur,
+        log: conn.client(log),
+        tag: my_tag,
+    ))
+    let child_plan = ExactTiePlan(
+        depth: plan.depth - 1,
+        use_unit: !plan.use_unit,
+        due: plan.due,
+        shield_dur: 0u64,
+        base_tag: my_tag + 1,
+    )
+    let child_budget = plan.depth * 131072u64
+    let child = if plan.use_unit {
+        task.spawn_unit(
+            tasks,
+            bytes child_budget,
+            tasks,
+            c,
+            take child_plan,
+            take log,
+            take ready,
+            exact_tie_node,
+        )
+    } else {
+        task.spawn(
+            tasks,
+            bytes child_budget,
+            tasks,
+            c,
+            take child_plan,
+            take log,
+            take ready,
+            exact_tie_node,
+        )
+    }
+    match task.join(take child) {
+        Ok(v) => v,
+        Error(Failed(take cs)) | Error(Cancelled(take cs)) => fail_causes(take cs),
+    }
+}
+
+fn exact_tie_drive(take hand: ClockHand) waits {
+    let mut h = take hand
+    let mut steps = 0u64
+    loop {
+        match clock.idle(mut h) {
+            Some(next_at) => {
+                clock.advance_to(mut h, next_at)
+                steps += 1
+                assert(steps <= 16)
+            },
+            None => break,
+        }
+    }
+}
+
+fn exact_tie_wrapper(
+    tasks: Tasks,
+    c: Clock,
+    take plan: ExactTiePlan,
+    take log: Client[u64],
+) -> (u64, u64) waits {
+    let due = plan.due
+    let budget = (plan.depth + 1) * 131072u64
+    let root = if plan.use_unit {
+        task.spawn_unit(tasks, bytes budget, tasks, c, take plan, take log, None, exact_tie_node)
+    } else {
+        task.spawn(tasks, bytes budget, tasks, c, take plan, take log, None, exact_tie_node)
+    }
+    storm_settle_result(c, due, take root)
+}
+
+fn check_exact_tie_result(depth: u64, kind: u64, val: u64, log_rx: Inbox[u64]) {
+    let leaf_tag = depth - 1
+    let want_ok = 200u64 + leaf_tag
+    let want_abort = 300u64 + leaf_tag
+    if kind == 1 {
+        assert(val == want_ok)
+    } else if kind == 4 {
+        assert(val == want_ok || (depth == 1 && val == want_abort))
+    } else if kind == 6 {
+        assert(depth > 1 && val == 1)
+    } else {
+        fail("unexpected exact tie outcome \(kind):\(val)")
+    }
+    let mut mask = 0u64
+    let mut seen = 0u64
+    while let Ok(tag) = conn.try_receive(log_rx) {
+        assert(tag < depth)
+        let bit = 1u64 << tag
+        assert((mask & bit) == 0)
+        mask = mask | bit
+        seen += 1
+    }
+    let Error(Closed) = conn.try_receive(log_rx) else {
+        fail("witness channel not closed")
+    }
+    assert(seen == depth && mask == (1u64 << depth) - 1u64)
+}
+
+// Exact deadline ties across depths 1-4, both spawn kinds, and both provided and entry clocks.
+// Takes no Cores grant so it runs under `hirsel test --sim`.
+@test
+fn nested_settle_exact_ties(tasks: Tasks, entry_clock: Clock) waits {
+    result.unwrap(
+        bound bytes 4194304 {
+            let before = spare_bytes(tasks)
+            for depth in 1u64 .. 5 {
+                for use_unit in [false, true] {
+                    for shield_dur in [0u64, 10u64] {
+                        result.unwrap(
+                            bound bytes 2097152 {
+                                let (clk, take h) = provide.clock(0, 0)
+                                let (log_tx, log_rx) = result.unwrap(conn.new::[u64](16, bytes 0))
+                                let plan = ExactTiePlan(
+                                    depth: depth,
+                                    use_unit: use_unit,
+                                    due: 100u64,
+                                    shield_dur: shield_dur,
+                                    base_tag: 0u64,
+                                )
+                                let root_settles = (depth + shield_dur) % 2 == 0
+                                let (kind, val) = if root_settles {
+                                    let driver = task.spawn(
+                                        tasks,
+                                        bytes SMALL_STACK,
+                                        take h,
+                                        exact_tie_drive,
+                                    )
+                                    let budget = (depth + 1) * 131072u64
+                                    let child = if use_unit {
+                                        task.spawn_unit(
+                                            tasks,
+                                            bytes budget,
+                                            tasks,
+                                            clk,
+                                            take plan,
+                                            take log_tx,
+                                            None,
+                                            exact_tie_node,
+                                        )
+                                    } else {
+                                        task.spawn(
+                                            tasks,
+                                            bytes budget,
+                                            tasks,
+                                            clk,
+                                            take plan,
+                                            take log_tx,
+                                            None,
+                                            exact_tie_node,
+                                        )
+                                    }
+                                    let settled = storm_settle_result(clk, 100u64, take child)
+                                    result.unwrap(task.join(take driver))
+                                    settled
+                                } else {
+                                    let mut hand = take h
+                                    let wrapper = task.spawn(
+                                        tasks,
+                                        bytes 786432,
+                                        tasks,
+                                        clk,
+                                        take plan,
+                                        take log_tx,
+                                        exact_tie_wrapper,
+                                    )
+                                    let mut steps = 0u64
+                                    loop {
+                                        match clock.idle(mut hand) {
+                                            Some(next_at) => {
+                                                clock.advance_to(mut hand, next_at)
+                                                steps += 1
+                                                assert(steps <= 16)
+                                            },
+                                            None => break,
+                                        }
+                                    }
+                                    let settled = result.unwrap(task.join(take wrapper))
+                                    assert(clock.idle(mut hand) == None)
+                                    settled
+                                }
+                                check_exact_tie_result(depth, kind, val, log_rx)
+                            },
+                        )
+                        assert(spare_bytes(tasks) == before)
+                    }
+                }
+                result.unwrap(
+                    bound bytes 2097152 {
+                        let use_unit = depth % 2 == 0
+                        let shield_dur = if depth % 2 == 1 {
+                            0u64
+                        } else {
+                            10u64
+                        }
+                        let (log_tx, log_rx) = result.unwrap(conn.new::[u64](16, bytes 0))
+                        let (
+                            ready_tx,
+                            ready_rx,
+                        ) = result.unwrap(conn.new::[Client[u64]](1, bytes 0))
+                        let plan = ExactTiePlan(
+                            depth: depth,
+                            use_unit: use_unit,
+                            due: 0u64,
+                            shield_dur: shield_dur,
+                            base_tag: 0u64,
+                        )
+                        let budget = (depth + 1) * 131072u64
+                        let child = if use_unit {
+                            task.spawn_unit(
+                                tasks,
+                                bytes budget,
+                                tasks,
+                                entry_clock,
+                                take plan,
+                                take log_tx,
+                                Some(take ready_tx),
+                                exact_tie_node,
+                            )
+                        } else {
+                            task.spawn(
+                                tasks,
+                                bytes budget,
+                                tasks,
+                                entry_clock,
+                                take plan,
+                                take log_tx,
+                                Some(take ready_tx),
+                                exact_tie_node,
+                            )
+                        }
+                        let go_tx = result.unwrap(conn.receive(ready_rx))
+                        let due = host.mono_ns(entry_clock) + 2000000u64
+                        result.unwrap(conn.try_send(go_tx, due))
+                        let (kind, val) = storm_settle_result(entry_clock, due, take child)
+                        check_exact_tie_result(depth, kind, val, log_rx)
+                    },
+                )
+                assert(spare_bytes(tasks) == before)
+            }
+        },
+    )
+}
+
 resource type FailingUnjoined: send {
     tag: u64,
     log: Client[u64],

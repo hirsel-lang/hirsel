@@ -29,6 +29,7 @@ type TestSim {
     epoch: u64,
     timers: u64,
     watching: u64,
+    root_priority: u64,
 }
 
 // HIRSEL_TEST_SIM_UNTIL_NS
@@ -388,7 +389,7 @@ fn test_priority(rng: u64) -> u64 noalloc {
 }
 
 @private_kernel
-fn test_pct(p: u64, head: u64) -> u64 noalloc {
+fn test_pct(p: u64, head: u64, with_root: bool) -> u64 noalloc {
     let sim = rt.borrow_mut(TestSim, p)
     let rng = p + rt.offset_of(TestSim, rng)
     let changes = p + rt.offset_of(TestSim, changes)
@@ -406,7 +407,7 @@ fn test_pct(p: u64, head: u64) -> u64 noalloc {
             if task.priority == 0 {
                 task.priority = test_priority(rng) | 0x8000000000000000
             }
-            if task.serial == sim.last {
+            if sim.step != 0 && task.serial == sim.last {
                 let mut j = 0
                 while j + 1 < sim.strategy {
                     let at = changes + j * 8
@@ -425,6 +426,26 @@ fn test_pct(p: u64, head: u64) -> u64 noalloc {
         }
         t = rt.borrow(Task, t).next
     }
+    if with_root {
+        if sim.root_priority == 0 {
+            sim.root_priority = test_priority(rng) | 0x8000000000000000
+        }
+        if sim.step != 0 && sim.last == 0 {
+            let mut j = 0
+            while j + 1 < sim.strategy {
+                let at = changes + j * 8
+                if rt.load64(at) != 0 && rt.load64(at) <= sim.step + 1 {
+                    sim.root_priority = 0x7fffffffffffffff - sim.step
+                    rt.store64(at, 0)
+                }
+                j = j + 1
+            }
+        }
+        if sim.root_priority > best {
+            best = sim.root_priority
+            index = i
+        }
+    }
     index
 }
 
@@ -432,17 +453,32 @@ fn test_pct(p: u64, head: u64) -> u64 noalloc {
 // even if a high-priority task keeps yielding while it waits for that peer.
 // Requeueing a yielded continuation puts it behind its peers. FIFO is the
 // progress-preserving default for a sparse script. Record all deviations.
-// Zero means that every queued task is blocked. Each kernel supplies
-// test_ready and test_marked, which decide the choices.
+// Zero means that every queued task is blocked (or, when `include_root` is
+// true, that the root task itself was chosen or is the sole runnable task).
+// Each kernel supplies test_ready and test_marked, which decide the choices.
 @private_kernel
 fn test_choose(p: u64, q: u64) -> u64 noalloc {
+    test_choose_from(p, q, false)
+}
+
+@private_kernel
+fn test_choose_from(p: u64, q: u64, include_root: bool) -> u64 noalloc {
     let head = rt.borrow(TaskQueue, q).head
-    let ctx = rt.borrow(Task, head).child
     let sim = rt.borrow_mut(TestSim, p)
     let script = p + rt.offset_of(TestSim, script)
     let s = rt.borrow_mut(TestScript, script)
     let rng = p + rt.offset_of(TestSim, rng)
-    let n = test_ready(p, q)
+    let mut n = if head == 0 {
+        0
+    } else {
+        test_ready(p, q)
+    }
+    let with_root = include_root && n != 0 && sim.watching == 0
+    if include_root && !with_root {
+        n = 0
+    } else if with_root {
+        n = n + 1
+    }
     let mut chosen = 0
     if n != 0 {
         let mut last = 0xffffffffffffffff
@@ -469,12 +505,21 @@ fn test_choose(p: u64, q: u64) -> u64 noalloc {
                     }
                     digits(choices, rt.borrow(SimTask, t).serial, 10)
                 }
-                if rt.borrow(SimTask, t).serial == sim.last {
+                if sim.step != 0 && rt.borrow(SimTask, t).serial == sim.last {
                     last = i
                 }
                 i = i + 1
             }
             t = rt.borrow(Task, t).next
+        }
+        if with_root {
+            if choices != 0 && !guarded {
+                literal(choices, 44, 1)
+                digits(choices, 0, 10)
+            }
+            if sim.step != 0 && sim.last == 0 {
+                last = i
+            }
         }
         if choices != 0 {
             literal(choices, 93, 1)
@@ -504,24 +549,31 @@ fn test_choose(p: u64, q: u64) -> u64 noalloc {
                     index = test_draw(rng, n)
                 }
             } else {
-                index = test_pct(p, head)
+                index = test_pct(p, head, with_root)
             }
         }
-        chosen = head
-        i = 0
-        while i < index || !test_marked(chosen) {
-            if test_marked(chosen) {
-                i = i + 1
-            }
-            chosen = rt.borrow(Task, chosen).next
-        }
-        let picked = rt.borrow_mut(SimTask, chosen)
-        if sim.watching != 0 {
-            picked.idle_round = sim.round << 1
-        } else {
+        let mut id = 0
+        if with_root && index == n - 1 {
+            chosen = 0
             sim.round = sim.round + 1
+            id = 0
+        } else {
+            chosen = head
+            i = 0
+            while i < index || !test_marked(chosen) {
+                if test_marked(chosen) {
+                    i = i + 1
+                }
+                chosen = rt.borrow(Task, chosen).next
+            }
+            let picked = rt.borrow_mut(SimTask, chosen)
+            if sim.watching != 0 {
+                picked.idle_round = sim.round << 1
+            } else {
+                sim.round = sim.round + 1
+            }
+            id = picked.serial
         }
-        let id = picked.serial
         if last < n && last != index {
             sim.switches = sim.switches + 1
         }
@@ -558,8 +610,10 @@ fn test_choose(p: u64, q: u64) -> u64 noalloc {
             }
             literal(sim.trace, id, 8)
             literal(sim.trace, sim.time, 8)
-            let ran = rt.borrow(TestBuffer, sim.tasks).data + id - 1
-            rt.store8(ran, rt.load8(ran) | 2)
+            if id != 0 {
+                let ran = rt.borrow(TestBuffer, sim.tasks).data + id - 1
+                rt.store8(ran, rt.load8(ran) | 2)
+            }
         }
     }
     chosen

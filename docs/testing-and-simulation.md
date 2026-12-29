@@ -64,7 +64,7 @@ Running `hirsel test --all --sim` links the test-only `sim-world` runtime (produ
 - **Crossing-point scheduling:** `SimCoordinator` intercepts every cross-Unit boundary (`spawn_unit`, `join`/`try_join`/`cancel`/`end`, `conn` send/receive/drop, `Shared` last-release refunds, `Posted` publish/read/release, world-provider ops, and deterministic `StepSlice` preemption) and holds cross-Unit arrivals in per-lane FIFO queues (`InFlightArrivals`), systematically exploring arrival visibility lag while preserving per-connection FIFO ([CONC-15](spec/tasks.md#conc-15-units), [CONC-17](spec/tasks.md#conc-17-connections)).
 - **Completion order.** The runtime simulation law `completion_orders` uses two `HelperEnd` lanes, two choices of first delivery and a cancellation branch. It opens the corresponding child gates and checks each take and removal against the remaining ids, including reuse of a retired slot. This bounds the model to two live members and three registrations.
 - **Entry parameters:** Under `--sim`, an entry `Clock` reads virtual time and an entry `Telemetry` is stamped with it. A test may also take `Tasks`, `Env`, `Stdout`, `Stderr` and a `places.Seed`, which holds the key and body its `TestRun` declares. Entry `Dir`, `Net`, `Random` and every other grant are refused, because the host would answer them. Build those inside the test with `provide.dir`, `provide.net` and a seeded `Random`.
-- **Whole-world virtual time & seeded clock skew:** Virtual time (`T_world`) advances only at whole-world quiescence across all Units, timers, and in-flight network/UDP/FS events, with Fisher–Yates seeded tie-breaking for simultaneous events. Multi-Unit runs also inject monotonic crossing-point jitter and rare preemption stalls (`SkewMode`), preserving causal monotonicity across shared clocks while exposing non-quiescent deadline races.
+- **Whole-world virtual time & seeded clock skew:** Virtual time (`T_world`) advances only when no task can run across all Units, timers, and in-flight network/UDP/FS events. When multiple tasks — including the root task — wait for the same instant on either the entry `Clock` or a `provide.clock`, every task whose wait ends at that instant is an eligible scheduler choice there (strictly earlier deadlines on a provided clock still resume before later ones). Multi-Unit runs also inject monotonic crossing-point jitter and rare preemption stalls (`SkewMode`), preserving causal monotonicity across shared clocks while exposing non-quiescent deadline races.
 
 ```sh
 hirsel test --all --sim --seeds 64
@@ -100,8 +100,13 @@ script replay and minimization cannot be combined with exploration.
 
 Each test starts in a fresh child for each path. The runner follows the
 ready queue by default. A task blocked on a wait is not a choice until its
-word is set, its deadline passes or it is cancelled. The runner records the
-eligible task identities in queue order at each choice, including the
+word is set, its deadline passes or it is cancelled. When several tasks —
+including the root task (`0`) on a timed wait — become ready at the same
+instant on the entry `Clock` or a `provide.clock`, every one of them is an
+eligible choice at that instant, while strictly earlier deadlines on a
+provided clock still run before later ones. The runner records the
+eligible task identities in queue order at each choice (with `0` after
+queued peers when the root task competes), including the
 oldest runnable task forced every 32nd turn. A replayed prefix must see
 exactly those identities again. The
 [in-process simulator](../runtime/hirsel-rt-sim/README.md) also offers

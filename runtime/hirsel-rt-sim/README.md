@@ -6,9 +6,16 @@ A simulated child schedules only tasks that can use a turn. The
 [scheduler](bare/test_schedule.hirsel) shares the native rule in
 [`sleeping`](../hirsel-direct-shells/kernel/wait.hirsel): a parked task is
 eligible once its word is set, its deadline passes or it is cancelled.
+On a provided clock, waits with strictly earlier deadlines still resume before
+later ones, while waits tied at the same deadline (or withdrawn together) are
+all eligible choices at that instant. When the root task (`0`) wakes from a
+timed wait alongside ready non-watching queued tasks, it competes in
+`test_choose_from` as the last eligible choice so the oldest-task guard every
+32nd turn still favors queued tasks.
 Draws, PCT priorities, change points, the oldest-task guard every 32nd turn
 and the recorded `eligible` rows all index that filtered set in queue
-order. A blocked task keeps its place in the queue.
+order (followed by `0` when the root task competes). A blocked task keeps its
+place in the queue.
 
 A task watching for a quiet run is eligible when activity changes. If only
 such watchers remain, each gets one turn a round. When every task and the

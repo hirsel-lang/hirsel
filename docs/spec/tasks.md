@@ -818,7 +818,10 @@ memory outside linearizable crossing primitives (`spawn_unit`, `join`/`try_join`
 providers), `hirsel test --all --sim` executes all units cooperatively on a single simulated worker
 (`SimCoordinator`), yielding at every crossing point and interleaving held cross-unit arrival
 lanes under a seeded scheduler (`PCT-d`, uniform, or adversarial delay) with monotonic
-crossing-point clock skew. For any closed test reaching no native `Foreign` code and using only
+crossing-point clock skew. When multiple tasks (including the root task) wait for the same instant
+on the entry `Clock` or a `provide.clock`, every task whose wait ends at that instant is an
+eligible choice at that instant, while strictly earlier deadlines on a provided clock still resume
+before later ones. For any closed test reaching no native `Foreign` code and using only
 simulated capabilities, every multi-core execution permitted by this clause is reachable by the
 single-worker simulator and every simulated execution is permitted by this clause, while
 whole-world quiescence with live parked units stops immediately with `SimDeadlock`. Failing runs capture and minimize their crossing-point
