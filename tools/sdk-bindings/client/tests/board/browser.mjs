@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
-import {readFileSync} from 'node:fs';
+import {existsSync, readFileSync} from 'node:fs';
 import {createServer} from 'node:http';
 import {once} from 'node:events';
+import path from 'node:path';
 import {Hirsel17, served} from './hirsel17.ts';
 
 const {chromium} = await import(process.argv[2]);
-const open = await Hirsel17.load(served());
+const place = served();
+const open = await Hirsel17.load(place);
 const net = open({project: 7n, cards: [], roster: {A: {read: true, write: true}}, tallies: [{counter: 1n, value: 4n}]});
 const worker = `
 self.addEventListener('activate', event => event.waitUntil(self.clients.claim()));
@@ -18,11 +20,27 @@ self.addEventListener('fetch', event => event.respondWith((async () => {
   return response;
 })()));
 `;
-const server = createServer(({url}, res) => {
+const server = createServer(({url, headers}, res) => {
   if (url === '/') return res.end('<!doctype html><title>Board</title>');
   res.setHeader('Content-Type', 'text/javascript');
   if (url === '/worker.js') return res.end(worker);
-  if (/^\/(client\/(protocol\/)?|generated\/)[\w-]+\.js$/.test(url)) return res.end(readFileSync('.' + url));
+  if (/^\/(client\/(protocol\/)?|generated\/)[\w-]+\.js$/.test(url)) {
+    const file = url.startsWith('/generated/') && !existsSync('.' + url) && place
+      ? path.join(place.sdk, url.slice('/generated/'.length))
+      : '.' + url;
+    const accept = String(headers['accept-encoding'] ?? '');
+    if (/\bbr\b/.test(accept) && existsSync(file + '.br')) {
+      res.setHeader('Content-Encoding', 'br');
+      res.setHeader('Vary', 'Accept-Encoding');
+      return res.end(readFileSync(file + '.br'));
+    }
+    if (/\bgzip\b/.test(accept) && existsSync(file + '.gz')) {
+      res.setHeader('Content-Encoding', 'gzip');
+      res.setHeader('Vary', 'Accept-Encoding');
+      return res.end(readFileSync(file + '.gz'));
+    }
+    return res.end(readFileSync(file));
+  }
   res.writeHead(404).end();
 });
 
@@ -30,10 +48,7 @@ const server = createServer(({url}, res) => {
 // IndexedDB without one, `memory` is MemoryStorage. `release` is the verified code the host boots
 // offline: the served generated module, none, or bytes that are not the served module.
 async function boot({url, token, offline = false, storage: kind = 'kept', release: code = 'served', watchMs = 0}) {
-  const {Client} = await import('/client/live.js');
-  const {BrowserStorage} = await import('/client/durable-browser.js');
-  const {MemoryStorage} = await import('/client/memory.js');
-  const {local} = await import('/client/local.js');
+  const {BrowserStorage, Client, MemoryStorage, local} = await import('/client/client.js');
   const {bind, identity, kind: kinds, stub, want} = await import('/generated/entries.js');
   const artifact = async (name, bytes) => ({ref: {name, bytes: bytes.length,
     digest: new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))}, bytes});
@@ -89,8 +104,7 @@ async function boot({url, token, offline = false, storage: kind = 'kept', releas
 
 // Revokes the installation's kept records as an account change does, then lists them.
 async function revoke() {
-  const {BrowserStorage} = await import('/client/durable-browser.js');
-  const {KeptImages, decodeHeader} = await import('/client/kept.js');
+  const {BrowserStorage, KeptImages, decodeHeader} = await import('/client/client.js');
   const storage = new BrowserStorage('board', {codeBytesMax: 1 << 20});
   const state = await storage.read();
   const kept = new KeptImages(storage, 1 << 24, () => ({caller: state.caller, generation: state.generation}));

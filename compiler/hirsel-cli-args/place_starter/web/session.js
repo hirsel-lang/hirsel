@@ -1,4 +1,4 @@
-import {MemoryStorage} from './sdk/client/memory.js';
+import {MemoryStorage} from './sdk/client/client.js';
 import {openPlace} from './sdk/main/place.js';
 
 const isLoopback = url =>

@@ -18,8 +18,16 @@ in the toolchain, generate the SDKs under a fresh parent. A minimal
 `package.json` marks the emitted JavaScript as ES modules for Node.
 Use `--browser-only` with native `sdk ts` or `sdk ts-protocol` for a plain ESM
 asset tree. It omits `package.json` and, for native bindings, the sibling client's
-`node.js`, `node.d.ts`, `node-kept.js`, and `node-kept.d.ts`. It leaves browser assets and their inventories unchanged.
-Generate into a separate tree from Node-enabled output. This option does not apply
+`node.js`, `node.d.ts`, `node-kept.js`, and `node-kept.d.ts`. For native bindings,
+`--browser-only` emits the shared browser runtime as one minified ES module
+`client.js` with precompressed `client.js.br` and `client.js.gz` siblings, a
+`client.js.map` source map, and `client.d.ts`, plus a separate opt-in `tap.js`
+(with `.br` and `.gz`). The generated `place.js`, `http.js`, and `codec.js`
+import directly from `../client/client.js`; all public entry paths (`live.js`,
+`memory.js`, `durable-browser.js`, `local.js`, `signals.js`, `protocol/codec.js`,
+and the rest) remain as one-line re-exports from `client.js`, and all `.d.ts`
+declarations remain intact. Old internal runtime `.js` files are omitted from
+browser output. Generate into a separate tree from Node-enabled output. This option does not apply
 to freestanding Wasm exports, which use `--package NAME` to add package metadata.
 The output contains `manifest.json` from the same Describe response.
 `--describe-out FILE` also writes that Describe response, the exact binary
@@ -29,7 +37,9 @@ describes once. `FILE` is published only after generation succeeds, so a failed 
 generation leaves no file. Freestanding Wasm exports refuse the option.
 Each generated directory has a `modules.json` array of its public asset paths.
 Paths are relative to that directory. A `hirsel.ai/assets` site with `sdk: true`
-serves those paths from the `sdk/` directory under `Site.path`.
+serves those paths from the `sdk/` directory under `Site.path`, negotiating
+precompressed `.br` and `.gz` siblings by `Accept-Encoding` (and never serving
+`.br` or `.gz` URLs directly).
 [Embedding](embed.md#emb-5-swift-bindings-and-the-xcframework) specifies the Swift bindings
 from the same manifest, over the C embed ABI instead of WebSocket.
 

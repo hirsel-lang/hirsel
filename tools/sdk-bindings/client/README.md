@@ -133,11 +133,14 @@ Never substitute a new operation or request to recover.
 
 ## Runtime development
 
-The `.ts` sources generate the runtime modules in `dist/`. For a source change,
-run `node emit-runtime.mjs` here with TypeScript 5.9.3, `@types/node` 22.19.1,
-and `undici-types` 6.21.0 in the development tool directory `node_modules/`.
-Regenerate the shared protocol with
-`hirsel sdk ts-protocol --output protocol` from the matching toolchain.
+The `.ts` sources generate the Node runtime modules and the single minified
+browser bundle (`dist/client.js`, `dist/client.js.br`, `dist/client.js.gz`,
+`dist/client.js.map`, `dist/client.d.ts`, plus the opt-in `dist/tap.browser.js`
+and its `.br`/`.gz` copies). For a source change, install the pinned tools in
+`package.json` (`npm ci` or `npm install`), run `node emit-runtime.mjs`, and
+regenerate the embedded Hirsel modules with `node emit-web.mjs`. Regenerate the
+shared protocol with `hirsel sdk ts-protocol --output protocol` from the
+matching toolchain.
 
 The [client contract](../../../docs/spec/CLIENT-SPEC.md) defines the protocol.
 [Generated bindings](../../../docs/spec/sdk.md) describes the application API.
