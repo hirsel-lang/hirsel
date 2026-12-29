@@ -2262,6 +2262,27 @@ static void verify_retained_rows(Context *ctx, size_t count) {
     assert_room(ctx, room);
 }
 
+#ifndef NO_EMITTERS
+// The direct shell stores the block address two words before the count. No
+// bytes from the previous owner may survive around the header and payload.
+static void verify_shared_padding(Context *ctx, const unsigned char *value, size_t n) {
+    const uint64_t cross[5] = {n};
+    size_t size = n + (n <= 192 ? 32 : 80);
+    void *stale = hirsel_core_alloc_dirty(ctx, NULL, size, 8, 1, false, 0).pointer;
+    assert(stale);
+    memset(stale, 0xa6, size);
+    hirsel_core_free(stale, 1);
+    uint64_t *node = hirsel_core_shared_new(ctx, value, cross, n + 40).node;
+    assert(node && *node == 1 && !memcmp(node + 1, value, n));
+    const unsigned char *base = (const unsigned char *)node[-2];
+    const unsigned char *end = (const unsigned char *)(node + 1) + n;
+    assert(base <= (const unsigned char *)(node - 2) && end <= base + size);
+    for (const unsigned char *p = base; p < (const unsigned char *)(node - 2); ++p) assert(!*p);
+    for (const unsigned char *p = end; p < base + size; ++p) assert(!*p);
+    hirsel_core_shared_release(ctx, node);
+}
+#endif
+
 // Readers load a Shared node's payload while other cores count its shares, so no line that a
 // count is on may hold payload, of its own node or of a neighbour.
 static uint8_t counts_leave_payload_lines(Context *ctx, const HirselCoreProcessConfig *config, HirselCoreMainResult *out) {
@@ -2270,12 +2291,20 @@ static uint8_t counts_leave_payload_lines(Context *ctx, const HirselCoreProcessC
     verify_retained_rows(ctx, 64);
     verify_retained_rows(ctx, 160);
     enum { LINE = 64, EACH = 9 };
-    static const uint64_t sizes[] = {8, 16, 24, 64, 72, 80, 88, 192, 200, 480, 488, 3000, 4096, 5000};
+    static const uint64_t sizes[] = {8, 16, 24, 64, 72, 80, 88, 192, 193, 200, 480, 488, 3000, 4096, 5000};
     enum { KINDS = sizeof sizes / sizeof *sizes };
     static unsigned char value[5000];
     static uint64_t *nodes[KINDS][EACH];
     for (size_t i = 0; i < sizeof value; ++i) value[i] = (unsigned char)(i * 7 + 1);
     uint64_t room = hirsel_core_frame_admit(ctx, UINT64_MAX, false).capacity.available;
+#ifndef NO_EMITTERS
+    for (size_t k = 0; k < KINDS; ++k) verify_shared_padding(ctx, value, sizes[k]);
+    hirsel_core_refunds_drain(ctx);
+    const uint64_t cross[5] = {193};
+    HirselCoreSharedNew refused = hirsel_core_shared_new(ctx, NULL, cross, room + 1);
+    assert(!refused.node && refused.available == room);
+    assert_room(ctx, room);
+#endif
     uint64_t charged = 0;
     for (int n = 0; n < EACH; ++n) {
         for (size_t k = 0; k < KINDS; ++k) {
