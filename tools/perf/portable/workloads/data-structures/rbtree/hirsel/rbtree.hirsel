@@ -2,13 +2,14 @@
 // Cache-optimized hot/cold pool layout for x86-64 (64-byte cache lines, 32 MiB L3):
 // - 16-byte hot Node { key: i64, links: u64 }: 4 nodes/cache line, zero split lines,
 //   22.9 MiB for 1.5M nodes (fits wholly in 32 MiB L3).
-// - `links` bit-packing: bits 0..30 = left index, bit 31 = color (1=red, 0=black),
-//   bits 32..62 = right index. Slot 0 is a permanent black sentinel.
+// - `links` holds the left link in its low half and the right link in its high half.
+//   A link is a 31-bit index with the child's color in bit 31 (1=red), so a fixup
+//   learns a sibling's color without loading the sibling. The root is always black.
 // - Separate cold `vals: List[i64]` touched only on final hit/insert/range/2-child swap.
 // - No parent pointers: `u64` direction bitmask + scratch `Inline[u32, 64]` path stack
 //   with `& 63` indexing to eliminate bounds checks and per-call stack zeroing.
 // - Branchless `cmov` 50/50 search transitions via single 64-bit `links` load.
-// - Single-write combined rotation+recolor updates in insert/remove fixup.
+// - One write per node for a combined rotation and recolor in insert/remove fixup.
 // - Slab-offset anti-aliasing (skip 1 cache line per 4 KiB page) to prevent power-of-2
 //   L1d set-0 conflict thrashing on sequential insertion spines.
 // - Intrusive LIFO freelist + O(1) pool reset when emptied.
@@ -17,13 +18,11 @@ const RED_BIT: u64 = 0x80000000u64
 
 const PTR_MASK: u64 = 0x7FFFFFFFu64
 
-const LEFT_CLEAR: u64 = 0xFFFFFFFF80000000u64
-
-const RIGHT_CLEAR: u64 = 0x00000000FFFFFFFFu64
-
-const COLOR_CLEAR: u64 = 0xFFFFFFFF7FFFFFFFu64
+const LINK_MASK: u64 = 0xFFFFFFFFu64
 
 const HIGH_MASK: u64 = 0xFFFFFFFF00000000u64
+
+const BOTH_RED: u64 = 0x8000000080000000u64
 
 type Node {
     key: i64,
@@ -66,7 +65,7 @@ fn height_rec(t: RBTree, u: u64) -> u64 {
     }
     let links = t.nodes[u].links
     let lh = height_rec(t, links & PTR_MASK)
-    let rh = height_rec(t, links >> 32)
+    let rh = height_rec(t, (links >> 32) & PTR_MASK)
     if lh > rh {
         int.wrapping_add(lh, 1)
     } else {
@@ -78,20 +77,32 @@ pub fn height(t: RBTree) -> u64 {
     height_rec(t, int.widen(t.root))
 }
 
-fn is_red(t: RBTree, u: u64) -> bool {
-    (t.nodes[u].links & RED_BIT) != 0
+// The link on side `d` (0 left, 1 right) of a node's links.
+fn side(links: u64, d: u64) -> u64 {
+    (links >> ((d & 1) << 5)) & LINK_MASK
 }
 
-fn set_left(mut t: RBTree, u: u64, child: u64) {
-    t.nodes[u].links = (t.nodes[u].links & LEFT_CLEAR) | child
+fn with_side(links: u64, d: u64, link: u64) -> u64 {
+    let at = (d & 1) << 5
+    (links & (HIGH_MASK >> at)) | (link << at)
 }
 
-fn set_right(mut t: RBTree, u: u64, child: u64) {
-    t.nodes[u].links = (t.nodes[u].links & RIGHT_CLEAR) | (child << 32)
+// The link that reaches level `depth` of the path.
+fn link_at(t: RBTree, depth: u64, dirs: u64) -> u64 {
+    if depth == 0 {
+        return int.widen(t.root)
+    }
+    let p: u64 = int.widen(t.path[int.wrapping_sub(depth, 1) & 63])
+    side(t.nodes[p].links, dirs)
 }
 
-fn set_black(mut t: RBTree, u: u64) {
-    t.nodes[u].links = t.nodes[u].links & COLOR_CLEAR
+fn relink(mut t: RBTree, depth: u64, dirs: u64, link: u64) {
+    if depth == 0 {
+        t.root = int.truncate(link)
+        return
+    }
+    let p: u64 = int.widen(t.path[int.wrapping_sub(depth, 1) & 63])
+    t.nodes[p].links = with_side(t.nodes[p].links, dirs, link)
 }
 
 fn alloc_pad(mut t: RBTree, target: u64) {
@@ -101,12 +112,12 @@ fn alloc_pad(mut t: RBTree, target: u64) {
     }
 }
 
-fn alloc_node(mut t: RBTree, key: i64, value: i64, cbit: u64) -> u64 {
+fn alloc_node(mut t: RBTree, key: i64, value: i64) -> u64 {
     let fh = t.free_head
     if fh != 0 {
         let idx64: u64 = int.widen(fh)
         t.free_head = int.truncate(t.nodes[idx64].links >> 32)
-        t.nodes[idx64] = Node(key, links: cbit)
+        t.nodes[idx64] = Node(key, links: 0)
         t.vals[idx64] = value
         return idx64
     }
@@ -121,10 +132,10 @@ fn alloc_node(mut t: RBTree, key: i64, value: i64, cbit: u64) -> u64 {
     let idx64: u64 = int.widen(idx)
     t.pool_top = int.wrapping_add(idx, 1)
     if idx64 < list.len(t.nodes) {
-        t.nodes[idx64] = Node(key, links: cbit)
+        t.nodes[idx64] = Node(key, links: 0)
         t.vals[idx64] = value
     } else {
-        list.push(mut t.nodes, Node(key, links: cbit))
+        list.push(mut t.nodes, Node(key, links: 0))
         list.push(mut t.vals, value)
     }
     idx64
@@ -152,29 +163,20 @@ pub fn get(t: RBTree, key: i64) -> Option[i64] {
             return Some(t.vals[cur])
         }
         let links = n.links
-        let l = links & PTR_MASK
-        let r = links >> 32
-        cur = if key > nk {
-            r
+        let link = if key > nk {
+            links >> 32
         } else {
-            l
+            links
         }
+        cur = link & PTR_MASK
     }
     None
 }
 
 pub fn insert(mut t: RBTree, key: i64, value: i64) -> bool {
-    if t.root == 0 {
-        let idx = alloc_node(mut t, key, value, 0)
-        t.root = int.truncate(idx)
-        t.count = 1
-        return true
-    }
-
     let mut dirs: u64 = 0
     let mut depth: u64 = 0
     let mut cur: u64 = int.widen(t.root)
-    let mut parent: u64 = 0
     while cur != 0 {
         let n = t.nodes[cur]
         let nk = n.key
@@ -182,13 +184,10 @@ pub fn insert(mut t: RBTree, key: i64, value: i64) -> bool {
             t.vals[cur] = value
             return false
         }
-        parent = cur
         t.path[depth & 63] = int.truncate(cur)
         depth = int.wrapping_add(depth, 1)
         let links = n.links
         let go_right = key > nk
-        let l = links & PTR_MASK
-        let r = links >> 32
         dirs = (dirs << 1)
             | (
                 if go_right {
@@ -197,114 +196,62 @@ pub fn insert(mut t: RBTree, key: i64, value: i64) -> bool {
                     0u64
                 }
             )
-        cur = if go_right {
-            r
+        let link = if go_right {
+            links >> 32
         } else {
-            l
+            links
         }
+        cur = link & PTR_MASK
     }
 
-    let mut z = alloc_node(mut t, key, value, RED_BIT)
+    let z = alloc_node(mut t, key, value)
     t.count = int.wrapping_add(t.count, 1)
-    if (dirs & 1) == 0 {
-        set_left(mut t, parent, z)
-    } else {
-        set_right(mut t, parent, z)
+    if depth == 0 {
+        t.root = int.truncate(z)
+        return true
     }
+    relink(mut t, depth, dirs, z | RED_BIT)
 
-    while depth > 0 {
-        let p: u64 = int.widen(t.path[int.wrapping_sub(depth, 1) & 63])
-        let p_links = t.nodes[p].links
-        if (p_links & RED_BIT) == 0 {
-            break
+    while depth >= 2 {
+        let g: u64 = int.widen(t.path[int.wrapping_sub(depth, 2) & 63])
+        let g_links = t.nodes[g].links
+        let g_dir = (dirs >> 1) & 1
+        let p_link = side(g_links, g_dir)
+        if (p_link & RED_BIT) == 0 {
+            return true
         }
-        let gp: u64 = int.widen(t.path[int.wrapping_sub(depth, 2) & 63])
-        let gp_links = t.nodes[gp].links
-        let z_dir = dirs & 1
-        let p_dir = (dirs >> 1) & 1
-        if p_dir == 0 {
-            let uncle = gp_links >> 32
-            let u_links = t.nodes[uncle].links
-            if (u_links & RED_BIT) != 0 {
-                t.nodes[p].links = p_links & COLOR_CLEAR
-                t.nodes[uncle].links = u_links & COLOR_CLEAR
-                t.nodes[gp].links = gp_links | RED_BIT
-                z = gp
-                depth = int.wrapping_sub(depth, 2)
-                dirs = dirs >> 2
-            } else {
-                let mut new_top = p
-                if z_dir == 1 {
-                    let z_links = t.nodes[z].links
-                    let zl = z_links & PTR_MASK
-                    t.nodes[p].links = (p_links & RIGHT_CLEAR) | (zl << 32)
-                    t.nodes[z].links = (z_links & LEFT_CLEAR) | p
-                    new_top = z
-                }
-                let nt_links = t.nodes[new_top].links
-                let nr = nt_links >> 32
-                t.nodes[gp].links = (gp_links & HIGH_MASK) | RED_BIT | nr
-                t.nodes[new_top].links = (nt_links & PTR_MASK) | (gp << 32)
-                if depth == 2 {
-                    t.root = int.truncate(new_top)
-                } else {
-                    let ggp: u64 = int.widen(t.path[int.wrapping_sub(depth, 3) & 63])
-                    if ((dirs >> 2) & 1) == 0 {
-                        set_left(mut t, ggp, new_top)
-                    } else {
-                        set_right(mut t, ggp, new_top)
-                    }
-                }
-                break
+        depth = int.wrapping_sub(depth, 2)
+        if (g_links & BOTH_RED) == BOTH_RED {
+            t.nodes[g].links = g_links ^ BOTH_RED
+            dirs = dirs >> 2
+            if depth == 0 {
+                return true
             }
+            let gg: u64 = int.widen(t.path[int.wrapping_sub(depth, 1) & 63])
+            t.nodes[gg].links = t.nodes[gg].links | with_side(0, dirs, RED_BIT)
         } else {
-            let uncle = gp_links & PTR_MASK
-            let u_links = t.nodes[uncle].links
-            if (u_links & RED_BIT) != 0 {
-                t.nodes[p].links = p_links & COLOR_CLEAR
-                t.nodes[uncle].links = u_links & COLOR_CLEAR
-                t.nodes[gp].links = gp_links | RED_BIT
-                z = gp
-                depth = int.wrapping_sub(depth, 2)
-                dirs = dirs >> 2
+            let p = p_link & PTR_MASK
+            let p_links = t.nodes[p].links
+            let p_dir = dirs & 1
+            let mut top = p
+            if p_dir == g_dir {
+                t.nodes[g].links = with_side(g_links, g_dir, side(p_links, g_dir ^ 1))
+                t.nodes[p].links = with_side(p_links, g_dir ^ 1, g | RED_BIT)
             } else {
-                let mut new_top = p
-                if z_dir == 0 {
-                    let z_links = t.nodes[z].links
-                    let zr = z_links >> 32
-                    t.nodes[p].links = (p_links & LEFT_CLEAR) | zr
-                    t.nodes[z].links = (z_links & RIGHT_CLEAR) | (p << 32)
-                    new_top = z
-                }
-                let nt_links = t.nodes[new_top].links
-                let nl = nt_links & PTR_MASK
-                t.nodes[gp].links = (gp_links & PTR_MASK) | RED_BIT | (nl << 32)
-                t.nodes[new_top].links = (nt_links & HIGH_MASK) | gp
-                if depth == 2 {
-                    t.root = int.truncate(new_top)
-                } else {
-                    let ggp: u64 = int.widen(t.path[int.wrapping_sub(depth, 3) & 63])
-                    if ((dirs >> 2) & 1) == 0 {
-                        set_left(mut t, ggp, new_top)
-                    } else {
-                        set_right(mut t, ggp, new_top)
-                    }
-                }
-                break
+                top = side(p_links, p_dir) & PTR_MASK
+                let top_links = t.nodes[top].links
+                t.nodes[p].links = with_side(p_links, p_dir, side(top_links, g_dir))
+                t.nodes[g].links = with_side(g_links, g_dir, side(top_links, p_dir))
+                t.nodes[top].links = with_side(with_side(0, g_dir, p), p_dir, g) | BOTH_RED
             }
+            relink(mut t, depth, dirs >> 2, top)
+            return true
         }
     }
-
-    let root_u: u64 = int.widen(t.root)
-    set_black(mut t, root_u)
     true
 }
 
 pub fn remove(mut t: RBTree, key: i64) -> bool {
-    if t.root == 0 {
-        return false
-    }
-
     let mut dirs: u64 = 0
     let mut depth: u64 = 0
     let mut cur: u64 = int.widen(t.root)
@@ -318,8 +265,6 @@ pub fn remove(mut t: RBTree, key: i64) -> bool {
         depth = int.wrapping_add(depth, 1)
         let links = n.links
         let go_right = key > nk
-        let l = links & PTR_MASK
-        let r = links >> 32
         dirs = (dirs << 1)
             | (
                 if go_right {
@@ -328,213 +273,106 @@ pub fn remove(mut t: RBTree, key: i64) -> bool {
                     0u64
                 }
             )
-        cur = if go_right {
-            r
+        let link = if go_right {
+            links >> 32
         } else {
-            l
+            links
         }
+        cur = link & PTR_MASK
     }
     if cur == 0 {
         return false
     }
 
-    let mut del = cur
-    let del_links = t.nodes[cur].links
-    let del_left = del_links & PTR_MASK
-    let del_right = del_links >> 32
-    let mut child: u64 = 0
-    if del_left != 0 && del_right != 0 {
-        t.path[depth & 63] = int.truncate(del)
+    let own = link_at(t, depth, dirs)
+    let links = t.nodes[cur].links
+    let left = links & LINK_MASK
+    let right = links >> 32
+    let mut short = false
+    if left == 0 || right == 0 {
+        let child = left | right
+        short = ((own | child) & RED_BIT) == 0
+        relink(mut t, depth, dirs, child & PTR_MASK)
+    } else {
+        // The successor takes over the removed node's place and color.
+        let at = depth
+        let at_dirs = dirs
         depth = int.wrapping_add(depth, 1)
         dirs = (dirs << 1) | 1
-        let mut s = del_right
-        loop {
-            let sl = t.nodes[s].links & PTR_MASK
-            if sl == 0 {
-                break
-            }
+        let mut s = right & PTR_MASK
+        let mut s_links = t.nodes[s].links
+        while (s_links & PTR_MASK) != 0 {
             t.path[depth & 63] = int.truncate(s)
             depth = int.wrapping_add(depth, 1)
             dirs = dirs << 1
-            s = sl
+            s = s_links & PTR_MASK
+            s_links = t.nodes[s].links
         }
-        t.nodes[cur].key = t.nodes[s].key
-        t.vals[cur] = t.vals[s]
-        del = s
-        child = t.nodes[s].links >> 32
-    } else if del_left != 0 {
-        child = del_left
-    } else {
-        child = del_right
-    }
-
-    let del_was_black = !is_red(t, del)
-    if depth == 0 {
-        t.root = int.truncate(child)
-    } else {
-        let p: u64 = int.widen(t.path[int.wrapping_sub(depth, 1) & 63])
-        if (dirs & 1) == 0 {
-            set_left(mut t, p, child)
+        let s_right = s_links >> 32
+        t.path[at & 63] = int.truncate(s)
+        if depth == int.wrapping_add(at, 1) {
+            short = ((right | s_right) & RED_BIT) == 0
+            t.nodes[s].links = left | ((s_right & PTR_MASK) << 32)
         } else {
-            set_right(mut t, p, child)
+            let sp: u64 = int.widen(t.path[int.wrapping_sub(depth, 1) & 63])
+            let sp_links = t.nodes[sp].links
+            short = ((sp_links | s_right) & RED_BIT) == 0
+            t.nodes[sp].links = (sp_links & HIGH_MASK) | (s_right & PTR_MASK)
+            t.nodes[s].links = links
         }
+        relink(mut t, at, at_dirs, s | (own & RED_BIT))
     }
-    free_node(mut t, del)
-    if t.count == 0 || !del_was_black {
+    free_node(mut t, cur)
+    if t.count == 0 || !short {
         return true
     }
 
-    let mut x = child
-    while depth > 0 && !is_red(t, x) {
+    while depth > 0 {
         let p: u64 = int.widen(t.path[int.wrapping_sub(depth, 1) & 63])
         let mut p_links = t.nodes[p].links
-        let x_dir = dirs & 1
-        if x_dir == 0 {
-            let mut w = p_links >> 32
-            let mut w_links = t.nodes[w].links
-            if (w_links & RED_BIT) != 0 {
-                let wl0 = w_links & PTR_MASK
-                p_links = (p_links & PTR_MASK) | RED_BIT | (wl0 << 32)
-                t.nodes[p].links = p_links
-                t.nodes[w].links = (w_links & HIGH_MASK) | p
-                if depth == 1 {
-                    t.root = int.truncate(w)
-                } else {
-                    let gp: u64 = int.widen(t.path[int.wrapping_sub(depth, 2) & 63])
-                    if ((dirs >> 1) & 1) == 0 {
-                        set_left(mut t, gp, w)
-                    } else {
-                        set_right(mut t, gp, w)
-                    }
-                }
-                t.path[int.wrapping_sub(depth, 1) & 63] = int.truncate(w)
-                t.path[depth & 63] = int.truncate(p)
-                depth = int.wrapping_add(depth, 1)
-                dirs = dirs << 1
-                w = wl0
-                w_links = t.nodes[w].links
-            }
-            let wl = w_links & PTR_MASK
-            let wr = w_links >> 32
-            let wr_links = t.nodes[wr].links
-            if (wr_links & RED_BIT) != 0 {
-                // Case 4 (single left rotation): skips dereferencing near nephew `wl`.
-                let pc = p_links & RED_BIT
-                t.nodes[p].links = (p_links & PTR_MASK) | (wl << 32)
-                t.nodes[w].links = (w_links & HIGH_MASK) | pc | p
-                t.nodes[wr].links = wr_links & COLOR_CLEAR
-                if depth == 1 {
-                    t.root = int.truncate(w)
-                } else {
-                    let gp: u64 = int.widen(t.path[int.wrapping_sub(depth, 2) & 63])
-                    if ((dirs >> 1) & 1) == 0 {
-                        set_left(mut t, gp, w)
-                    } else {
-                        set_right(mut t, gp, w)
-                    }
-                }
+        let near = dirs & 1
+        let far = near ^ 1
+        let mut w = side(p_links, far)
+        if (w & RED_BIT) != 0 {
+            let red = w & PTR_MASK
+            let red_links = t.nodes[red].links
+            w = side(red_links, near)
+            p_links = with_side(p_links, far, w)
+            t.nodes[red].links = with_side(red_links, near, p | RED_BIT)
+            relink(mut t, int.wrapping_sub(depth, 1), dirs >> 1, red)
+            t.path[int.wrapping_sub(depth, 1) & 63] = int.truncate(red)
+            t.path[depth & 63] = int.truncate(p)
+            depth = int.wrapping_add(depth, 1)
+            dirs = (dirs << 1) | near
+        }
+        let w_links = t.nodes[w].links
+        depth = int.wrapping_sub(depth, 1)
+        dirs = dirs >> 1
+        let p_red = link_at(t, depth, dirs) & RED_BIT
+        if (w_links & BOTH_RED) == 0 {
+            t.nodes[p].links = with_side(p_links, far, w | RED_BIT)
+            if p_red != 0 {
+                relink(mut t, depth, dirs, p)
                 return true
             }
-            let wl_links = t.nodes[wl].links
-            if (wl_links & RED_BIT) != 0 {
-                // Combined Case 3 + Case 4 (RL double rotation)
-                let pc = p_links & RED_BIT
-                let wll = wl_links & PTR_MASK
-                let wlr = wl_links >> 32
-                t.nodes[p].links = (p_links & PTR_MASK) | (wll << 32)
-                t.nodes[w].links = (w_links & HIGH_MASK) | wlr
-                t.nodes[wl].links = p | pc | (w << 32)
-                if depth == 1 {
-                    t.root = int.truncate(wl)
-                } else {
-                    let gp: u64 = int.widen(t.path[int.wrapping_sub(depth, 2) & 63])
-                    if ((dirs >> 1) & 1) == 0 {
-                        set_left(mut t, gp, wl)
-                    } else {
-                        set_right(mut t, gp, wl)
-                    }
-                }
-                return true
-            }
-            t.nodes[w].links = w_links | RED_BIT
-            x = p
-            depth = int.wrapping_sub(depth, 1)
-            dirs = dirs >> 1
         } else {
-            let mut w = p_links & PTR_MASK
-            let mut w_links = t.nodes[w].links
-            if (w_links & RED_BIT) != 0 {
-                let wr0 = w_links >> 32
-                p_links = (p_links & HIGH_MASK) | RED_BIT | wr0
-                t.nodes[p].links = p_links
-                t.nodes[w].links = (w_links & PTR_MASK) | (p << 32)
-                if depth == 1 {
-                    t.root = int.truncate(w)
-                } else {
-                    let gp: u64 = int.widen(t.path[int.wrapping_sub(depth, 2) & 63])
-                    if ((dirs >> 1) & 1) == 0 {
-                        set_left(mut t, gp, w)
-                    } else {
-                        set_right(mut t, gp, w)
-                    }
-                }
-                t.path[int.wrapping_sub(depth, 1) & 63] = int.truncate(w)
-                t.path[depth & 63] = int.truncate(p)
-                depth = int.wrapping_add(depth, 1)
-                dirs = (dirs << 1) | 1
-                w = wr0
-                w_links = t.nodes[w].links
+            let near_link = side(w_links, near)
+            let far_link = side(w_links, far)
+            let mut top = w
+            if (far_link & RED_BIT) == 0 {
+                top = near_link & PTR_MASK
+                let top_links = t.nodes[top].links
+                t.nodes[p].links = with_side(p_links, far, side(top_links, near))
+                t.nodes[w].links = with_side(w_links, near, side(top_links, far))
+                t.nodes[top].links = with_side(with_side(0, near, p), far, w)
+            } else {
+                t.nodes[p].links = with_side(p_links, far, near_link)
+                t.nodes[w].links = with_side(with_side(0, near, p), far, far_link & PTR_MASK)
             }
-            let wl = w_links & PTR_MASK
-            let wr = w_links >> 32
-            let wl_links = t.nodes[wl].links
-            if (wl_links & RED_BIT) != 0 {
-                // Case 4 (single right rotation): skips dereferencing near nephew `wr`.
-                let pc = p_links & RED_BIT
-                t.nodes[p].links = (p_links & HIGH_MASK) | wr
-                t.nodes[w].links = wl | pc | (p << 32)
-                t.nodes[wl].links = wl_links & COLOR_CLEAR
-                if depth == 1 {
-                    t.root = int.truncate(w)
-                } else {
-                    let gp: u64 = int.widen(t.path[int.wrapping_sub(depth, 2) & 63])
-                    if ((dirs >> 1) & 1) == 0 {
-                        set_left(mut t, gp, w)
-                    } else {
-                        set_right(mut t, gp, w)
-                    }
-                }
-                return true
-            }
-            let wr_links = t.nodes[wr].links
-            if (wr_links & RED_BIT) != 0 {
-                // Combined Case 3 + Case 4 (LR double rotation)
-                let pc = p_links & RED_BIT
-                let wrl = wr_links & PTR_MASK
-                let wrr = wr_links >> 32
-                t.nodes[p].links = (p_links & HIGH_MASK) | wrr
-                t.nodes[w].links = wl | (wrl << 32)
-                t.nodes[wr].links = w | pc | (p << 32)
-                if depth == 1 {
-                    t.root = int.truncate(wr)
-                } else {
-                    let gp: u64 = int.widen(t.path[int.wrapping_sub(depth, 2) & 63])
-                    if ((dirs >> 1) & 1) == 0 {
-                        set_left(mut t, gp, wr)
-                    } else {
-                        set_right(mut t, gp, wr)
-                    }
-                }
-                return true
-            }
-            t.nodes[w].links = w_links | RED_BIT
-            x = p
-            depth = int.wrapping_sub(depth, 1)
-            dirs = dirs >> 1
+            relink(mut t, depth, dirs, top | p_red)
+            return true
         }
     }
-
-    set_black(mut t, x)
     true
 }
 
@@ -564,13 +402,12 @@ pub fn range(t: RBTree, lo: i64, hi: i64, mut out_keys: List[i64], mut out_vals:
         if nk == lo {
             break
         }
-        let l = links & PTR_MASK
-        let r = links >> 32
-        cur = if ge {
-            l
+        let link = if ge {
+            links
         } else {
-            r
+            links >> 32
         }
+        cur = link & PTR_MASK
     }
 
     let mut out_n: u64 = 0
@@ -589,7 +426,7 @@ pub fn range(t: RBTree, lo: i64, hi: i64, mut out_keys: List[i64], mut out_vals:
             if out_n == limit {
                 return out_n
             }
-            let mut r = n.links >> 32
+            let mut r = (n.links >> 32) & PTR_MASK
             if r == 0 {
                 break
             }
