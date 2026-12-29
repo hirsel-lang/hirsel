@@ -50,7 +50,7 @@ extern Outcome hirsel_core_provide_clock(Word, Word, Word, Word);
 extern Outcome hirsel_core_clock_idle(Word, Word, Word);
 extern Outcome hirsel_core_clock_advance_to(Word, Word, Word, Word);
 
-enum { LIMITS = 1, CHECK, LIBRARY, ARCHIVE, EVALUATE };
+enum { LIMITS = 1, CHECK, LIBRARY, ARCHIVE, EVALUATE, COMPILE, ADMIT = 8 };
 enum { INPUT = 3, CPU, WALL, MEMORY, OUTPUT, BUSY, UNAVAILABLE, INTERNAL };
 enum { RAW, TOTAL, PACKAGES, HISTORY, CPU_SECONDS, MEMORY_BYTES, WALL_MS, OUTPUT_BYTES, DIAGNOSTICS, WORKERS, QUEUE };
 static const Word base[13] = {
@@ -104,7 +104,7 @@ static socklen_t gate_name(struct sockaddr_un *name, uint32_t pid) {
     return offsetof(struct sockaddr_un, sun_path) + 1 + sprintf(name->sun_path + 1, "hirsel-compiler-%u", pid);
 }
 
-static int guest(const Guest *g) {
+static int guest(const Guest *g, Word op) {
     if (g->gate) {
         struct sockaddr_un name;
         socklen_t n = gate_name(&name, g->gate);
@@ -113,7 +113,7 @@ static int guest(const Guest *g) {
         if (connect(gate, (void *)&name, n)) return 99;
         full(gate, &byte, 1);
     }
-    return respond(g->tag, body(getpid(), g->size), g->size);
+    return respond(g->tag, body(op == COMPILE ? g->salt : getpid(), g->size), g->size);
 }
 
 // The first request byte picks what the worker does. A successful reply is every byte it
@@ -137,7 +137,7 @@ static int worker(int argc, char **argv) {
         for (Word i = 0; i < size; ++i) if (kit[i] != toolchain_byte(i)) return 98;
     }
     full(0, head, sizeof head);
-    const char *want = head[0] == ARCHIVE ? "__read-source" : head[0] == EVALUATE ? "__evaluate-guest" : "__check-library";
+    const char *want = head[0] == ARCHIVE ? "__read-source" : head[0] >= EVALUATE ? "__evaluate-guest" : "__check-library";
     if (argc != 2 || strcmp(argv[1], want) || head[12] != 77 || head[13] != 88) return 95;
     size_t n = head[14], cap = 1 << 21;
     unsigned char *seen = malloc(cap);
@@ -156,7 +156,7 @@ static int worker(int argc, char **argv) {
     case 'l': put(1, "\0\5\0\0\0\0\0\0\0abc", 12); return 0;
     case 'r': return 103;
     case 'n': return respond(1, "no", 2);
-    case 'k': return guest((Guest *)seen);
+    case 'k': return guest((Guest *)seen, head[0]);
     }
     if (head[0] == LIBRARY) put(1, "\377", 1);
     for (ssize_t r; (r = read(0, seen + n, cap - n)) != 0; n += r) if (r < 0) return 96;
@@ -298,11 +298,13 @@ static Guest guest_of(uint16_t salt, uint8_t tag, Word size) {
     return (Guest){'k', tag, salt, (uint32_t)getpid(), size};
 }
 
-static Word ask(Word ctx, Guest g) {
-    Word call = ok(begin(ctx, EVALUATE));
+static Word submit(Word ctx, uint8_t op, Guest g) {
+    Word call = ok(begin(ctx, op));
     claim(ctx, call, &g, &g, sizeof g);
     return call;
 }
+
+static Word ask(Word ctx, Guest g) { return submit(ctx, EVALUATE, g); }
 
 // The next worker to reach the gate.
 static int arrive(pid_t *pid) {
@@ -343,6 +345,61 @@ static pid_t fresh(Word ctx, Guest g) {
     pass(arrive(&pid));
     answered_by(ctx, call, g, pid);
     return pid;
+}
+
+static void module_store(Word ctx) {
+    Guest g = guest_of(70, 0, limits[OUTPUT_BYTES] / 2 - 100);
+    unsigned char *p = body(g.salt, g.size);
+    pid_t pid, next;
+    Word oversized = ok(begin(ctx, COMPILE));
+    give(ctx, oversized, &(Word){32 + limits[RAW] + 1}, 8);
+    reply(ctx, oversized, INPUT, "", 0);
+    Word call = submit(ctx, COMPILE, g);
+    int worker = arrive(&pid);
+    Word follow = submit(ctx, COMPILE, g);
+    pass(worker);
+    reply(ctx, call, 0, p, 96);
+    reply(ctx, follow, 0, p, 96);
+    reply(ctx, submit(ctx, COMPILE, g), 0, p, 96);
+    fresh(ctx, g);
+    for (int i = 0; i <= 32; i += 32) {
+        call = ok(begin(ctx, ADMIT));
+        p[i] ^= 1;
+        request(ctx, call, p, 64);
+        reply(ctx, call, 1, "", 0);
+        p[i] ^= 1;
+    }
+    fresh(ctx, guest_of(71, 0, g.size));
+    call = ok(begin(ctx, ADMIT));
+    request(ctx, call, p, 64);
+    reply(ctx, call, 1, "", 0);
+    call = submit(ctx, COMPILE, g);
+    pass(arrive(&next));
+    assert(next != pid);
+    reply(ctx, call, 0, p, 96);
+    call = ok(begin(ctx, ADMIT));
+    give(ctx, call, &(Word){64}, 8);
+    give(ctx, call, p, 17);
+    settle(ctx);
+    give(ctx, call, p + 17, 47);
+    unsigned char head[9], ack = 1, *seen = malloc(g.size);
+    Word size;
+    take(ctx, call, head, 9);
+    memcpy(&size, head + 1, 8);
+    assert(!head[0] && size == g.size - 96);
+    take(ctx, call, seen, size);
+    assert(!memcmp(seen, p + 96, size));
+    free(seen);
+    give(ctx, call, &ack, 1);
+    take(ctx, call, &ack, 1);
+    assert(ack == 1);
+    finish(ctx, call);
+    Guest large = guest_of(72, 0, limits[OUTPUT_BYTES] - 100);
+    call = submit(ctx, COMPILE, large);
+    pass(arrive(&next));
+    reply(ctx, call, OUTPUT, "", 0);
+    reply(ctx, submit(ctx, COMPILE, g), 0, p, 96);
+    free(p);
 }
 
 static uint8_t shared(Word ctx, Word cfg, Word out) {
@@ -535,6 +592,7 @@ static uint8_t shared(Word ctx, Word cfg, Word out) {
     pid = fresh(ctx, late);
     assert(pid != other);
     answered_by(ctx, ask(ctx, late), late, pid);
+    module_store(ctx);
     return 0;
 }
 
@@ -638,7 +696,7 @@ static uint8_t alone(Word ctx, Word cfg, Word out) {
     (void)cfg, (void)out;
     ++runs;
     static const struct { Word handle, operand; uint8_t mode; } wrong[] = {
-        {16, 0, 0}, {16, 0, EVALUATE + 1}, {16, 1, CHECK}, {0, 0, CHECK}, {15, 0, CHECK}, {UINTPTR_MAX, 0, CHECK},
+        {16, 0, 0}, {16, 0, ADMIT + 1}, {16, 1, CHECK}, {0, 0, CHECK}, {15, 0, CHECK}, {UINTPTR_MAX, 0, CHECK},
     };
     for (unsigned i = 0; i < sizeof wrong / sizeof *wrong; ++i) {
         Outcome r = hirsel_core_host_io(ctx, 252, wrong[i].handle, wrong[i].operand, wrong[i].mode, 7);
@@ -951,5 +1009,5 @@ int main(int argc, char **argv) {
     limits[OUTPUT_BYTES] = 1 << 23;
     serve(argv[1], image, kit, crowded);
     assert(runs == 12);
-    puts("Compiler binding, idle clocks, calls, producer credits, worker failures, limits, queue, shared workers and kept replies passed");
+    puts("Compiler binding, idle clocks, calls, producer credits, worker failures, limits, queue, shared workers, kept replies and module storage passed");
 }

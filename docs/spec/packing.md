@@ -421,10 +421,6 @@ stores nothing. `compiler.compile_module` returns a reference to native code tha
 program admits, loads and calls as `Code[F]` (PACK-6). No evaluation is promoted to
 native code, and no compiled call falls back to interpretation.
 
-The compiled operation is not built yet. A call of `compiler.compile_module` or
-`compiler.admit_module` is refused, LANG-11. `code.load` compiles and always returns
-`Error(NotAdmitted)`, on every host.
-
 ```hirsel core
 pub opaque resource type Closure
 

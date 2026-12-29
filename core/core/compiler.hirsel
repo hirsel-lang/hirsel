@@ -150,7 +150,8 @@ pub type Refusal =
     | Internal(String)
 
 // Open a stream on which the launcher's compiler worker serves one operation:
-// 1 limits, 2 check, 4 archive, 5 evaluate.
+// 1 limits, 2 check, 4 archive, 5 evaluate, 6 native compile,
+// or 8 module admission.
 fn open_call(c: Compiler, operation: u64) -> Result[Socket, ()] waits
 
 // Open the producer stream and the call stream of one staged admission.
@@ -181,6 +182,16 @@ fn exchange(take call: Socket, head: Bytes, body: Bytes, mut reply: Bytes) -> u6
     let (take reading, take writing) = net.split(take call)
     let mut input = take reading
     let mut output = take writing
+    exchange_open(mut input, mut output, head, body, mut reply)
+}
+
+fn exchange_open(
+    mut input: ReadHalf,
+    mut output: WriteHalf,
+    head: Bytes,
+    body: Bytes,
+    mut reply: Bytes,
+) -> u64 waits {
     let mut first: Bytes = list.with_capacity(8 + list.len(head))
     list.put_word_le(mut first, list.len(head) + list.len(body))
     list.append(mut first, head)
@@ -967,9 +978,49 @@ pub type Report {
 
 pub type CompileError = Diagnostics(Report) | Refused(Refusal)
 
-fn compile(c: Compiler, request: Bytes, mut reply: Bytes) -> u64 waits
+fn compile(c: Compiler, operation: u64, request: Bytes, mut reply: Bytes) -> u64 waits {
+    let Ok(take call) = compiler.open_call(c, operation) else {
+        return no_reply(mut reply)
+    }
+    exchange(take call, request_key(request), request, mut reply)
+}
 
-fn admit(c: Compiler, pool: Loader, key: Inline[u8, 32], digest: Inline[u8, 32]) -> u64 waits
+fn admit(c: Compiler, pool: Loader, key: Inline[u8, 32], digest: Inline[u8, 32]) -> u64 waits {
+    let mut request: Bytes = list.with_capacity(64)
+    for b in key {
+        list.push(mut request, b)
+    }
+    for b in digest {
+        list.push(mut request, b)
+    }
+    let mut reply: Bytes = list.new()
+    let Ok(take call) = compiler.open_call(c, 8) else {
+        return 9
+    }
+    let (take reading, take writing) = net.split(take call)
+    let mut input = take reading
+    let mut output = take writing
+    let tag = exchange_open(mut input, mut output, b"", request, mut reply)
+    if tag == 0 {
+        let rc = code.admit_image(pool, reply, digest, key)
+        if rc == 0 {
+            let Ok(1) = host.send_pair(mut output, b"\x01", b"", Never) else {
+                return 9
+            }
+            list.clear(mut reply)
+            let Ok(()) = receive_reply(mut input, mut reply, 1) else {
+                return 9
+            }
+            0
+        } else if rc == 0xfffffffffffffff4u64 {
+            6
+        } else {
+            4
+        }
+    } else {
+        tag
+    }
+}
 
 /// Admit the issuing designation's module bytes to the granted pool for code.load.
 pub fn admit_module[F](
@@ -1057,8 +1108,11 @@ pub fn compile_module[F](
 ) -> Result[ExportRef[F], CompileError] waits {
     let input = guest_request(k, guest, abi) ?=> |r| Refused(take r)
     let mut reply: Bytes = list.new()
-    let tag = compile(k.compiler, input, mut reply)
+    let tag = compile(k.compiler, 6, input, mut reply)
     if tag == 0 {
+        if list.len(reply) != 96 {
+            return Error(Refused(Internal("malformed compiler reply")))
+        }
         return Ok(compiler_reply.export_ref(reply))
     }
     if tag == 11 {
