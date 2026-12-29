@@ -1644,11 +1644,11 @@ fn direct_lowering_commits_known_words_in_order_across_parallel_probes() {
     let (b, hits, probes) = lowering_revision(source, a)
     assert(hits >= 195 && probes == 0)
     let edit = swap(source, "c: 18", "c: 19")
-    let (_, changed, prefix) = lowering_revision(edit, b)
-    // One leaf changed, so only it, its two callers and `main` lower again. Each of the 195
-    // functions has a probe. The caller planned before the leaf never read its words, so only
-    // the leaf and its later caller lose theirs.
-    assert(changed + 4 == hits && prefix == 193)
+    let (_, changed, reused) = lowering_revision(edit, b)
+    // Only the leaf, its two callers and `main` lower again. Of 195 first probes only the
+    // leaf and its later caller lose theirs. All 65 early callers are probed again after
+    // their leaves settle, and 64 still see the same words on that second visit.
+    assert(changed + 4 == hits && reused == 193 + 64)
 }
 
 @test
@@ -3820,4 +3820,148 @@ fn appended_duplicate_function_matches_the_clean_diagnostic() {
         fail("clean accepted duplicate function")
     }
     assert(got[0].span == want.span && got[0].message == want.message)
+}
+
+fn private_additions(app: String, copies: u64) {
+    let mut saved = check.no_checkpoint()
+    let leaf = "fn leaf(x: u64) -> u64 { x + 1 }\n"
+    let before = "fn before(x: bool) -> bool { !x }\n"
+    let after = "fn after(x: u64) -> u64 { leaf(x) }\n"
+    for (
+        text,
+        edited,
+    ) in [(clone(leaf), 1u64), ("\(before)\(leaf)", 2u64), ("\(before)\(leaf)\(after)", 3u64)] {
+        let files: List[String] = [clone(text), clone(app)]
+        let mut m = header_module(files)
+        let declared = list.len(m.functions)
+        let warm = barrier_turn(mut saved, mut m)
+        let Some(ScheduleFacts(bound: Some(_), ..)) = view saved.facts.schedule else {
+            fail("missing bound headers")
+        }
+        assert(list.len(m.functions) == declared + copies, "function copies")
+        if text == leaf {
+            continue
+        }
+        let mut fresh = header_module(files)
+        let mut empty = check.no_checkpoint()
+        let cold = barrier_turn(mut empty, mut fresh)
+        barrier_parity(warm, cold)
+        assert(saved.schedule == empty.schedule, "copy schedule")
+        assert(saved.facts.schedule == empty.facts.schedule, "saved signatures and loans")
+        same_loan_pages(saved.region, empty.region)
+        assert(barrier_count(warm, "borrow_table_matches") >= declared - edited, "retained loans")
+        assert(barrier_count(warm, "bound_headers") == declared + copies, "bound headers")
+        assert(barrier_count(warm, "schedule_matched") > 0, "resumed schedule")
+        assert(compile_stats.rechecked_bodies(warm.stats) > 0, "new private body")
+        assert(
+            compile_stats.stage_count(warm.stats, compile_stats.HEADERS) == edited,
+            "only edited headers",
+        )
+        for i in declared .. declared + copies {
+            assert(list.len(warm.signatures[i].params) == 3)
+            assert(warm.borrow_contracts[i].results[0].param == 0)
+        }
+    }
+    if copies > 0 {
+        let files: List[
+            String,
+        ] = ["\(before)\(leaf)\(after)", swap(app, "view p.left", "view p.right")]
+        let mut m = header_module(files)
+        let mut fresh = header_module(files)
+        let mut empty = check.no_checkpoint()
+        let warm = barrier_turn(mut saved, mut m)
+        let cold = barrier_turn(mut empty, mut fresh)
+        barrier_parity(warm, cold)
+        same_loan_pages(saved.region, empty.region)
+    }
+}
+
+@test
+fn private_additions_rebind_headers_without_function_copies() {
+    private_additions(
+        #|type Cell[T] { value: T }
+        #|pub fn main() -> Result[(), Exit] { let _ = Cell(value: 1u64); Ok(()) }
+        #|
+        ,
+        0,
+    )
+}
+
+@test
+fn private_additions_preserve_shared_copy_loan_slots() {
+    private_additions(
+        #|type Pair { left: Bytes, right: Bytes }
+        #|fn first(p: Pair) -> View[Bytes] in p { view p.left }
+        #|fn relay(p: Pair) -> View[Bytes] in p { first(p) }
+        #|fn pick[T: plain](a: Bytes, b: Bytes, x: T) -> View[Bytes] in a { let _ = x; view a }
+        #|pub fn main() -> Result[(), Exit] {
+        #|    let a: Bytes = [1]
+        #|    let b: Bytes = [2]
+        #|    let _ = pick(a, b, 1u64)
+        #|    let _ = pick(a, b, true)
+        #|    Ok(())
+        #|}
+        #|
+        ,
+        2,
+    )
+}
+
+@test
+fn private_additions_load_sparse_pages_without_certifying_the_old_outline() {
+    let app =
+        "fn identity[T: plain](take x: T) -> T { take x }\npub fn main() -> Result[(), Exit] { let _ = identity(1u64); Ok(()) }\n"
+    let leaf = "fn leaf() -> bool { true }\n"
+    let mut saved = check.no_checkpoint()
+    let mut base = header_module([clone(leaf), clone(app)])
+    let _ = barrier_turn(mut saved, mut base)
+    let m = header_module(["\(leaf)fn added() -> u64 { 2 }\n", clone(app)])
+    let next = check.build_input(m, Some(resumed_entry(m, 16777216)), Some([1; 8]), saved)
+    assert(check.outline_differs(next, saved) != None)
+    saved.names.rows = []
+    saved.header_group.program = None
+    for i in 0u64 .. list.len(saved.header_group.units) {
+        saved.header_group.units[i] = None
+    }
+    for i in 0u64 .. list.len(saved.checked_pages.ranges) {
+        saved.checked_pages.ranges[i].index = None
+        saved.checked_pages.ranges[i].rest = check.UnreadRows
+    }
+    assert(check.outline_differs(next, saved) == None, "request saved pages")
+    saved.checked_pages.ranges[0].rest = check.StoredRows([1; 32], 1)
+    assert(check.outline_differs(next, saved) != None, "revalidate loaded pages")
+}
+
+@test
+fn private_additions_reject_short_bound_tables_with_and_without_a_remap() {
+    let app =
+        "type Cell[T] { value: T }\npub fn main() -> Result[(), Exit] { let _ = Cell(value: 1u64); Ok(()) }\n"
+    let leaf = "fn leaf() -> bool { true }\n"
+    let both = "\(leaf)fn other() -> u64 { 1 }\n"
+    let mut old = check.no_checkpoint()
+    let mut base = header_module([clone(leaf), clone(app)])
+    let _ = barrier_turn(mut old, mut base)
+    let Some(ScheduleFacts(bound: Some(short), ..)) = view old.facts.schedule else {
+        fail("missing shorter table")
+    }
+    let mut saved = check.no_checkpoint()
+    let mut larger = header_module([clone(both), clone(app)])
+    let _ = barrier_turn(mut saved, mut larger)
+    let Some(mut rows) = replace(mut saved.facts.schedule, None) else {
+        fail("missing schedule")
+    }
+    rows.bound = Some(clone(short))
+    saved.facts.schedule = Some(take rows)
+    for text in [clone(both), "\(both)fn added() -> u64 { 2 }\n"] {
+        let files: List[String] = [clone(text), clone(app)]
+        let mut m = header_module(files)
+        let mut prior = clone(saved)
+        let warm = barrier_turn(mut prior, mut m)
+        let mut fresh = header_module(files)
+        let mut empty = check.no_checkpoint()
+        let cold = barrier_turn(mut empty, mut fresh)
+        barrier_parity(warm, cold)
+        assert(barrier_count(warm, "bound_headers") == 0)
+        assert(prior.facts.schedule == empty.facts.schedule)
+    }
 }
