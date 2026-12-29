@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -154,7 +155,12 @@ int main(int argc, char **argv) {
     set_timeouts(life[0]);
     set_timeouts(front[0]);
 
-    const int fds[] = {channel[1], life[1], scratch, front[1], image_fd};
+    int plan_fd = memfd_create("plan", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    if (plan_fd < 0 || write(plan_fd, file, file_size) != (ssize_t)file_size
+        || fcntl(plan_fd, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL)) {
+        die("failed to seal checked plan");
+    }
+    const int fds[] = {channel[1], life[1], scratch, front[1], image_fd, plan_fd};
     uint64_t order[7] = {
         68,
         0,
@@ -188,9 +194,9 @@ int main(int argc, char **argv) {
     close(front[1]);
     close(scratch);
     close(image_fd);
+    close(plan_fd);
 
-    if (send_all(channel[0], file + 16, (size_t)plan_size) != 0
-        || send_all(channel[0], image, sizeof image) != 0
+    if (send_all(channel[0], image, sizeof image) != 0
         || send_all(channel[0], words, (size_t)words_len) != 0) {
         uint64_t ack = 0;
         if (recv_all(channel[0], &ack, sizeof ack) == 0 && ack != 0) {

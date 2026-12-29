@@ -11,6 +11,7 @@
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include "plan_head.h"
@@ -34,6 +35,16 @@ enum { MAPPED = 10 | 10 << 8, REFUSED = 11 };
 static int pool;
 static int image_fd;
 
+static int sealed_plan(const void *plan, size_t n) {
+    const uint64_t framing[2] = {1 << 20, n};
+    int fd = memfd_create("plan", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    assert(fd >= 0);
+    assert(write(fd, framing, sizeof framing) == sizeof framing);
+    assert(write(fd, plan, n) == (ssize_t)n);
+    assert(!fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL));
+    return fd;
+}
+
 static uint64_t send_plan_opts(
     const uint64_t *head,
     const uint32_t *fixes,
@@ -55,13 +66,14 @@ static uint64_t send_plan_opts(
     int extra_pair[2] = {-1, -1};
     int extra_dir = -1;
     int seat_fds[3] = {-1, -1, -1};
-    int fds[10];
-    size_t nfds = 5;
+    int fds[11];
+    size_t nfds = 6;
     fds[0] = channel[1];
     fds[1] = other[0];
     fds[2] = scratch;
     fds[3] = other[1];
     fds[4] = img_fd;
+    fds[5] = sealed_plan(raw, n);
     if (with_all_fds) {
         assert(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, extra_pair));
         extra_dir = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -70,12 +82,12 @@ static uint64_t send_plan_opts(
             seat_fds[i] = memfd_create("seat", MFD_CLOEXEC);
             assert(seat_fds[i] >= 0);
         }
-        fds[5] = extra_pair[1];
-        fds[6] = extra_dir;
-        fds[7] = seat_fds[0];
-        fds[8] = seat_fds[1];
-        fds[9] = seat_fds[2];
-        nfds = 10;
+        fds[6] = extra_pair[1];
+        fds[7] = extra_dir;
+        fds[8] = seat_fds[0];
+        fds[9] = seat_fds[1];
+        fds[10] = seat_fds[2];
+        nfds = 11;
     }
     uint64_t order[] = {
         1,
@@ -100,7 +112,8 @@ static uint64_t send_plan_opts(
         close(extra_pair[0]), close(extra_pair[1]), close(extra_dir);
         for (int i = 0; i < 3; ++i) close(seat_fds[i]);
     }
-    assert(send(channel[0], raw, total, MSG_NOSIGNAL) == (ssize_t)total);
+    close(fds[5]);
+    assert(send(channel[0], raw + n, total - n, MSG_NOSIGNAL) == (ssize_t)(total - n));
     uint64_t code = 0;
     if (recv(channel[0], &code, 8, MSG_WAITALL) != 8) code = UINT64_MAX;
     close(channel[0]);
@@ -185,7 +198,7 @@ IMAGE static uint8_t prepares(Word ctx, Word cfg, Word out) {
     return joined.status || joined.kind ? 6 : answer ? 7 : 0;
 }
 
-typedef struct { int text, channel, lifecycle, front; Word base; char name[16]; } Image;
+typedef struct { int text, plan, channel, lifecycle, front; Word base; char name[16]; } Image;
 
 static void put(int fd, const void *from, size_t n, off_t at) {
     assert(pwrite(fd, from, n, at) == (ssize_t)n);
@@ -231,7 +244,8 @@ static uint64_t launch_image(Image *image, Word op, const Protected *own, const 
     assert(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, front));
     const int scratch = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     assert(scratch >= 0);
-    const int fds[] = {channel[1], lifecycle[1], scratch, front[1], image->text};
+    if (image->plan < 0) image->plan = sealed_plan(raw, n);
+    const int fds[] = {channel[1], lifecycle[1], scratch, front[1], image->text, image->plan};
     uint64_t order[] = {op, 0, n, sizeof words, 6, 0, 0};
     union { struct cmsghdr align; char raw[CMSG_SPACE(sizeof fds)]; } control = {0};
     struct iovec part = {order, sizeof order};
@@ -243,7 +257,7 @@ static uint64_t launch_image(Image *image, Word op, const Protected *own, const 
     memcpy(CMSG_DATA(c), fds, sizeof fds);
     assert(sendmsg(pool, &message, MSG_NOSIGNAL) == sizeof order);
     close(channel[1]), close(lifecycle[1]), close(front[1]), close(scratch);
-    assert(send(channel[0], raw, total, MSG_NOSIGNAL) == (ssize_t)total);
+    assert(send(channel[0], raw + n, total - n, MSG_NOSIGNAL) == (ssize_t)(total - n));
     free(raw);
     uint64_t code = 0;
     if (recv(channel[0], &code, 8, MSG_WAITALL) != 8) code = UINT64_MAX;
@@ -253,12 +267,15 @@ static uint64_t launch_image(Image *image, Word op, const Protected *own, const 
     return code;
 }
 
-static void drop_image(const Image *image) {
+static void drop_image(Image *image) {
     close(image->channel), close(image->lifecycle), close(image->front);
+    close(image->plan);
+    image->plan = -1;
 }
 
 static void open_image(Image *image, const char *name) {
     strcpy(image->name, name);
+    image->plan = -1;
     image->text = memfd_create(name, MFD_CLOEXEC);
     assert(image->text >= 0 && !ftruncate(image->text, TEXT_OFF + TEXT));
     const size_t size = __stop_image - __start_image;
@@ -274,10 +291,14 @@ static Word mapped_at(pid_t worker, const char *name) {
     FILE *maps = fopen(path, "r");
     assert(maps);
     Word base = 0;
-    while (!base && fgets(line, sizeof line, maps))
-        if (strstr(line, want)) base = strtoull(line, 0, 16);
+    while (fgets(line, sizeof line, maps)) {
+        if (!strstr(line, want)) continue;
+        Word start, end;
+        assert(sscanf(line, "%lx-%lx", &start, &end) == 2);
+        assert(!base && end - start == TEXT && strstr(line, " r-x"));
+        base = start;
+    }
     fclose(maps);
-    assert(base);
     return base;
 }
 
@@ -304,7 +325,7 @@ static void two_images(pid_t worker) {
         .key = "kkkkkkkkkkkkkkkk", .right = "kernel(t@0/m.f)",
     };
     if (mkdir("export", 0700)) assert(errno == EEXIST);
-    Image images[2];
+    Image images[2], peer;
     for (int i = 0; i < 2; ++i) {
         open_image(&images[i], i ? "second" : "first");
         own.tag = 0x5a + i;
@@ -312,19 +333,50 @@ static void two_images(pid_t worker) {
         if (code) fprintf(stderr, "image %d: worker answered %#lx\n", i, (unsigned long)code);
         assert(!code);
         images[i].base = mapped_at(worker, images[i].name);
+        assert(images[i].base);
+        if (!i) {
+            peer = images[i];
+            peer.plan = dup(images[i].plan);
+            assert(peer.plan >= 0);
+            assert(!launch_image(&peer, 102, &own, fixes, 4));
+            assert(mapped_at(worker, peer.name) == peer.base);
+            Image bad = peer;
+            bad.plan = -1;
+            const uint32_t overlap[] = {fixes[0], fixes[0], fixes[2], fixes[3]};
+            assert(launch_image(&bad, 103, &own, overlap, 4) == REFUSED);
+            drop_image(&bad);
+        }
     }
+    Image swapped = peer;
+    swapped.plan = dup(peer.plan);
+    swapped.text = images[1].text;
+    assert(swapped.plan >= 0);
+    assert(launch_image(&swapped, 104, &own, fixes, 4) == REFUSED);
+    drop_image(&swapped);
     for (int i = 0; i < 2; ++i) {
         const Word other = images[!i].base + TEXT + row_offset();
         put(images[i].text, &other, 8, TEXT_OFF + OTHERS_ROW);
     }
+    // The test patched the peer addresses in place. Force a distinct modification time
+    // even on coarse clocks and refuse another start against the earlier checked plan.
+    const struct timespec times[2] = {{0, UTIME_OMIT}, {1, 0}};
+    assert(!futimens(peer.text, times));
+    Image changed = peer;
+    changed.plan = dup(peer.plan);
+    assert(changed.plan >= 0);
+    assert(launch_image(&changed, 105, &own, fixes, 4) == REFUSED);
+    drop_image(&changed);
     const uint64_t confirm = 0;
-    for (int i = 0; i < 2; ++i) assert(send(images[i].channel, &confirm, 8, MSG_NOSIGNAL) == 8);
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < 3; ++i) {
+        Image *run = i == 2 ? &peer : &images[i];
+        assert(send(run->channel, &confirm, 8, MSG_NOSIGNAL) == 8);
         uint64_t end[3];
         assert(recv(pool, end, sizeof end, 0) == sizeof end);
         if (end[1] || end[2]) fprintf(stderr, "image %lu ended with %lu\n", (unsigned long)end[0] - 100, (unsigned long)end[2]);
-        assert((end[0] == 100 || end[0] == 101) && !end[1] && !end[2]);
+        assert(end[0] == 100u + i && !end[1] && !end[2]);
+        assert(mapped_at(worker, peer.name) == (i == 2 ? 0 : peer.base));
     }
+    drop_image(&peer);
     for (int i = 0; i < 2; ++i) drop_image(&images[i]);
 
     // Every part of the table lies in its image and has the current shape.
@@ -393,7 +445,7 @@ int main(int argc, char **argv) {
     expect(head, fixes, 0, MAPPED, "no fixups", 0);
     const uint64_t all_fds_got = send_plan_opts(head, fixes, 0, image_fd, 1);
     if (all_fds_got != MAPPED) {
-        fprintf(stderr, "10-fd order (places+tree+seat): worker answered %#lx, not %#lx\n", (unsigned long)all_fds_got, (unsigned long)MAPPED);
+        fprintf(stderr, "11-fd order (places+tree+seat): worker answered %#lx, not %#lx\n", (unsigned long)all_fds_got, (unsigned long)MAPPED);
         exit(1);
     }
     const uint64_t bad_versions[] = {0, PLAN_VERSION + 1, 99};
@@ -486,5 +538,5 @@ int main(int argc, char **argv) {
     close(image_fd);
     kill(worker, SIGKILL);
     assert(waitpid(worker, &status, 0) == worker);
-    puts("Packed plans: version, file mapping, 10-fd order, fixup sites, entry offsets and wrapped counts refused, each image its own secret fn, one worker throughout");
+    puts("Packed plans: version, shared file mapping, 11-fd order, fixup sites, entry offsets and wrapped counts refused, each image its own secret fn, one worker throughout");
 }

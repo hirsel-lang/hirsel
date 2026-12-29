@@ -249,8 +249,8 @@ packed: serving-layout-guard
 	            test "$$(awk '$$2 == "r-xs" { all++; if ($$6 ~ /\/objects\/images\/[0-9a-f]{64}$$/) { n++; seen[$$5] = 1 } } END { print all + 0, n + 0, length(seen) }' "/proc/$${line:1}/maps")" = '2 2 2'
 	            touch state/keys-read ;;
 	        S[0-9]*)
-	            # Two Places of one image run now. Both map the same objects/images inode.
-	            test "$$(awk '$$2 == "r-xs" { all++; if ($$6 ~ /\/objects\/images\/[0-9a-f]{64}$$/) { n++; seen[$$5] = 1 } } END { print all + 0, n + 0, length(seen) }' "/proc/$${line:1}/maps")" = '2 2 1'
+	            # Both Places execute the same read-only mapping of the checked inode.
+	            test "$$(awk '$$2 == "r-xs" { all++; if ($$6 ~ /\/objects\/images\/[0-9a-f]{64}$$/) { n++; seen[$$5] = 1 } } END { print all + 0, n + 0, length(seen) }' "/proc/$${line:1}/maps")" = '1 1 1'
 	            img=$$(awk '$$2 == "r-xs" { print $$6; exit }' "/proc/$${line:1}/maps")
 	            rm -f "$$img"
 	            printf 'replaced-garbage' > "$$img"
