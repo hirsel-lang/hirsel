@@ -875,15 +875,19 @@ int main(void) {
     input[5] &= ~(1UL << 13);
     assert(hirsel_core_os_run(input,0,live) == 103);
     input[5] |= 1UL << 13;
-    // A recipe whose image record is missing, or ends in the middle of a line, does not start.
+    // A native program (bit 52) or recipe (bit 54) whose image record is missing, or ends in the
+    // middle of a line, does not start. Bit 55 leaves the record as the only reason: it skips the
+    // comparison of a recipe's approval argument.
     static const unsigned char cut[] = "\1\0\0\0\1\0\0\0\17\0\0\0exec: x: image ";
-    input[5] |= 1UL << 54;
-    assert(hirsel_core_os_run(input,0,live) == 103);
-    binding[8] = (Word)cut;
-    binding[9] = sizeof cut - 1;
-    assert(hirsel_core_os_run(input,0,live) == 103);
-    binding[8] = binding[9] = 0;
-    input[5] &= ~(1UL << 54);
+    for (unsigned bit = 52; bit <= 54; bit += 2) {
+        input[5] |= 1UL << bit | 1UL << 55;
+        assert(hirsel_core_os_run(input,0,live) == 103);
+        binding[8] = (Word)cut;
+        binding[9] = sizeof cut - 1;
+        assert(hirsel_core_os_run(input,0,live) == 103);
+        binding[8] = binding[9] = 0;
+        input[5] &= ~(1UL << bit | 1UL << 55);
+    }
     assert(!hirsel_core_os_run(input,0,live));
     no_children();
     {
