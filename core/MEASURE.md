@@ -19,8 +19,9 @@ beside the table.
 
 ## Artifacts
 
-Run `python3 core/tools/measurement_artifacts.py > /tmp/measurement-artifacts.json`.
-The tool uses the native kit selected by `HIRSEL_BIN` or `hirsel` on PATH, and stops if
+Run `hirsel run core/tools/measurement_artifacts > /tmp/measurement-artifacts.json`
+(or pass `-- --compiler "$HIRSEL_BIN"` when the kit is not on PATH).
+The tool uses the native kit selected by `--compiler` or `hirsel` on PATH, and stops if
 that kit has no runtime archive. It pins the executable with its adjacent toolchain and the kit's
 `lib/libhirsel_core_rt.a` under `target/measurement`. Use the returned `compiler`
 and `runtime` paths for archive-based measurements. Native package builds use

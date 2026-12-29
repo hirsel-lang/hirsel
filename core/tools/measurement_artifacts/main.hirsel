@@ -1,0 +1,513 @@
+// Pin and verify the compiler and shipping runtime from a native Hirsel kit.
+
+type Host {
+    work: Dir,
+    fs: Dir,
+    vars: Env,
+    cwd: String
+}
+
+fn fs_rel(abs: String) -> Option[String] {
+    let Some(stripped) = string.strip_prefix(abs, "/") else {
+        return None
+    }
+    if stripped == "" {
+        None
+    } else {
+        Some(string.from(stripped))
+    }
+}
+
+fn read_abs_bytes(h: Host, abs: String) -> Result[Bytes, String] waits {
+    let Some(rel) = fs_rel(abs) else {
+        return Error("cannot read \(abs)")
+    }
+    let mut data: Bytes = list.new()
+    std.file.read(h.fs, mut data, rel) ?=> |_| "cannot read \(abs)"
+    Ok(take data)
+}
+
+fn sha256_abs(h: Host, abs: String) -> Result[String, String] waits {
+    let data = read_abs_bytes(h, abs)?
+    Ok(std.sha256.hex(data))
+}
+
+fn sha256_work(work: Dir, rel: String) -> Result[String, String] waits {
+    let mut data: Bytes = list.new()
+    std.file.read(work, mut data, rel) ?=> |_| "cannot read \(rel)"
+    Ok(std.sha256.hex(data))
+}
+
+fn is_dir_abs(h: Host, abs: String) -> bool waits {
+    let Some(rel) = fs_rel(abs) else {
+        return abs == "/"
+    }
+    match std.dir.stat(h.fs, rel) {
+        Ok(s) => match s.kind {
+            Directory => true,
+            File | Symlink | Other => false,
+        },
+        Error(_) => false,
+    }
+}
+
+fn exists_work(work: Dir, rel: String) -> bool waits {
+    match std.dir.stat(work, rel) {
+        Ok(_) => true,
+        Error(_) => false,
+    }
+}
+
+fn is_dir_work(work: Dir, rel: String) -> bool waits {
+    match std.dir.stat(work, rel) {
+        Ok(s) => match s.kind {
+            Directory => true,
+            File | Symlink | Other => false,
+        },
+        Error(_) => false,
+    }
+}
+
+/// Resolves symlinks component by component below `/`, up to 40 link hops.
+/// When `strict` is true, fails if the resolved path does not exist.
+fn resolve_abs(h: Host, raw: String, strict: bool) -> Result[String, String] waits {
+    let mut current = abs_path(h.cwd, raw)
+    let mut hops = 0u64
+    while true {
+        let mut built = "/"
+        let mut at = 0u64
+        let mut restarted = false
+        while let Some((part, next)) = std.host_path.next_component(current, at) {
+            at = next
+            if part == "/" || part == "" || part == "." {
+                continue
+            }
+            let candidate = if built == "/" {
+                "/\(part)"
+            } else {
+                "\(built)/\(part)"
+            }
+            let Some(rel) = fs_rel(candidate) else {
+                return Error("invalid path \(candidate)")
+            }
+            match std.dir.stat(h.fs, rel) {
+                Ok(st) => match st.kind {
+                    Symlink => {
+                        hops += 1
+                        if hops > 40 {
+                            return Error("too many symlink levels resolving \(raw)")
+                        }
+                        let raw_p = std.dir.raw_path(string.into_bytes(clone(rel)))
+                            ?=> |_| "invalid symlink path \(candidate)"
+                        let mut buf: Bytes = list.new()
+                        list.fill(mut buf, 4096, 0u8)
+                        let n = std.dir.read_link(h.fs, raw_p, mut buf)
+                            ?=> |_| "cannot read symlink \(candidate)"
+                        list.truncate(mut buf, n)
+                        let target_str = string.from_utf8(take buf)
+                            ?=> |_| "non-UTF-8 symlink target at \(candidate)"
+                        let rest = if at < string.byte_len(current) {
+                            string.from(string.slice(current, at, string.byte_len(current)))
+                        } else {
+                            ""
+                        }
+                        let base = if std.host_path.is_absolute(target_str) {
+                            take target_str
+                        } else {
+                            let mut j = string.new()
+                            std.host_path.join(mut j, built, target_str)
+                            take j
+                        }
+                        let next_path = if rest == "" {
+                            take base
+                        } else {
+                            "\(base)/\(rest)"
+                        }
+                        let mut norm = string.new()
+                        std.host_path.normalize(mut norm, next_path)
+                        current = take norm
+                        restarted = true
+                        break
+                    },
+                    Directory | File | Other => {
+                        built = take candidate
+                    },
+                },
+                Error(_) => {
+                    if strict {
+                        return Error("path does not exist: \(candidate)")
+                    }
+                    let rest = if at < string.byte_len(current) {
+                        string.from(string.slice(current, at, string.byte_len(current)))
+                    } else {
+                        ""
+                    }
+                    if rest == "" {
+                        return Ok(take candidate)
+                    }
+                    let mut out = string.new()
+                    std.host_path.normalize(mut out, "\(candidate)/\(rest)")
+                    return Ok(take out)
+                },
+            }
+        }
+        if !restarted {
+            return Ok(take built)
+        }
+    }
+    Ok(take current)
+}
+
+fn is_executable_abs(h: Host, abs: String) -> bool waits {
+    let Some(rel) = fs_rel(abs) else {
+        return false
+    }
+    let Ok(raw_p) = std.dir.raw_path(string.into_bytes(take rel)) else {
+        return false
+    }
+    let Ok(mut f) = std.dir.open_regular(h.fs, raw_p) else {
+        return false
+    }
+    match std.dir.classify_executable(mut f) {
+        Ok(yes) => yes,
+        Error(_) => false,
+    }
+}
+
+fn which_hirsel(h: Host) -> Option[String] waits {
+    let Ok(Some(path_env)) = env.get(h.vars, "PATH") else {
+        return None
+    }
+    let mut at = 0u64
+    let text = string.from(path_env)
+    while let Some((dir, next)) = string.next_split(text, at, ":") {
+        at = next
+        if dir == "" {
+            continue
+        }
+        let candidate = abs_path(h.cwd, "\(dir)/hirsel")
+        if is_executable_abs(h, candidate) {
+            return Some(take candidate)
+        }
+    }
+    None
+}
+
+fn write_mode_file(dir: Dir, rel: String, data: Bytes, mode: u16) -> Result[(), String] waits {
+    let raw_p = std.dir.raw_path(string.into_bytes(clone(rel))) ?=> |_| "invalid path \(rel)"
+    let mut f = std.file.create_mode(dir, raw_p, 0o600u16) ?=> |_| "cannot create \(rel)"
+    std.file.write_all(mut f, data) ?=> |_| "cannot write \(rel)"
+    std.file.set_mode(mut f, mode) ?=> |_| "cannot set mode on \(rel)"
+    std.file.close(take f) ?=> |_| "cannot close \(rel)"
+    Ok(())
+}
+
+/// Copies a directory tree from `src_dir` to `dst_dir`, preserving POSIX file modes and symlinks.
+fn copy_tree_preserve(src_dir: Dir, dst_dir: Dir) -> Result[(), String] waits {
+    let mut w = std.dir.walk(src_dir, None)
+    while let Some(entry) = std.dir.next(mut w) ?=> |_| "cannot walk kit directory" {
+        match entry.kind {
+            Directory => {
+                std.dir.create_dir(dst_dir, entry.name)
+                    ?=> |_| "cannot create directory \(entry.name)"
+            },
+            Symlink => {
+                let raw_p = std.dir.raw_path(string.into_bytes(clone(entry.name)))
+                    ?=> |_| "invalid link path \(entry.name)"
+                let mut buf: Bytes = list.new()
+                list.fill(mut buf, 4096, 0u8)
+                let n = std.dir.read_link(src_dir, raw_p, mut buf)
+                    ?=> |_| "cannot read symlink \(entry.name)"
+                list.truncate(mut buf, n)
+                let dst_raw = std.dir.raw_path(string.into_bytes(clone(entry.name)))
+                    ?=> |_| "invalid link path \(entry.name)"
+                std.dir.create_link(dst_dir, dst_raw, buf)
+                    ?=> |_| "cannot create symlink \(entry.name)"
+            },
+            File => {
+                let mut data: Bytes = list.new()
+                std.file.read(src_dir, mut data, entry.name) ?=> |_| "cannot read \(entry.name)"
+                let meta = std.dir.posix_metadata(src_dir, entry.name)
+                    ?=> |_| "cannot read metadata for \(entry.name)"
+                let mode = meta.mode & 0o777u16
+                write_mode_file(dst_dir, entry.name, data, mode)?
+            },
+            Other => return Error("unsupported special file in kit: \(entry.name)"),
+        }
+    }
+    Ok(())
+}
+
+fn pin_file(
+    h: Host,
+    source_abs: String,
+    kind: String,
+    stem: String,
+    suffix: String,
+    mode: u16,
+) -> Result[(String, String), String] waits {
+    let data = read_abs_bytes(h, source_abs)?
+    let digest = std.sha256.hex(data)
+    let dir_rel = "\(PINS_REL)/\(kind)"
+    let dir = std.dir.create_dir_all(h.work, dir_rel) ?=> |_| "cannot create \(dir_rel)"
+    let file_name = "\(stem)-\(digest)\(suffix)"
+    let target_rel = "\(dir_rel)/\(file_name)"
+    let target_abs = "\(h.cwd)/\(target_rel)"
+    if exists_work(h.work, target_rel) {
+        if sha256_work(h.work, target_rel)? != digest {
+            return Error("pinned \(target_abs) no longer matches its name; move it aside and rerun")
+        }
+        return Ok((take target_abs, take digest))
+    }
+    let mut temp_name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES + 16)
+    string.push(mut temp_name, ".pin-")
+    let mut staged = std.file.create_temp(dir, mut temp_name)
+        ?=> |_| "cannot create temp file in \(dir_rel)"
+    if let Error(_) = std.file.write_all(mut staged, data) {
+        let _ = std.file.close(take staged)
+        let _ = std.file.remove(dir, temp_name)
+        return Error("cannot write staged pin file in \(dir_rel)")
+    }
+    if let Error(_) = std.file.set_mode(mut staged, mode) {
+        let _ = std.file.close(take staged)
+        let _ = std.file.remove(dir, temp_name)
+        return Error("cannot set mode on staged pin file in \(dir_rel)")
+    }
+    std.file.close(take staged) ?=> |_| "cannot close staged pin file"
+    if let Error(_) = host.rename(dir, temp_name, file_name) {
+        let _ = std.file.remove(dir, temp_name)
+        return Error("cannot rename staged pin to \(target_abs)")
+    }
+    Ok((take target_abs, take digest))
+}
+
+fn pin_all(
+    h: Host,
+    compiler_abs: String,
+    runtime_abs: String,
+    id: Identity,
+) -> Result[(String, String), String] waits {
+    let digest = clone(id.compiler_sha256)
+    let runtime_sha = clone(id.runtime_archive_sha256)
+    let parent_rel = "\(PINS_REL)/compiler/\(digest)"
+    let dir_rel = "\(parent_rel)/\(runtime_sha)"
+    let pinned_compiler_rel = "\(dir_rel)/hirsel"
+    let Some(kit_dir_view) = std.host_path.parent(compiler_abs) else {
+        return Error("compiler path has no parent directory: \(compiler_abs)")
+    }
+    let kit_dir_abs = string.from(kit_dir_view)
+
+    if !exists_work(h.work, dir_rel) {
+        let parent_dir = std.dir.create_dir_all(h.work, parent_rel)
+            ?=> |_| "cannot create \(parent_rel)"
+        let mut temp_name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES + 16)
+        string.push(mut temp_name, ".kit-")
+        let stage_dir = std.dir.create_temp(parent_dir, mut temp_name)
+            ?=> |_| "cannot create staging dir in \(parent_rel)"
+        let compiler_bytes = read_abs_bytes(h, compiler_abs)?
+        if let Error(why) = write_mode_file(stage_dir, "hirsel", compiler_bytes, 0o500u16) {
+            let _ = std.dir.remove_all(parent_dir, temp_name)
+            return Error(take why)
+        }
+        for sub in ["toolchain", "lib", "libexec", "runtime"] {
+            let sub_abs = "\(kit_dir_abs)/\(sub)"
+            if is_dir_abs(h, sub_abs) {
+                let Some(sub_rel) = fs_rel(sub_abs) else {
+                    let _ = std.dir.remove_all(parent_dir, temp_name)
+                    return Error("invalid kit subdirectory \(sub_abs)")
+                }
+                let src = match std.dir.narrow(h.fs, sub_rel) {
+                    Ok(d) => d,
+                    Error(_) => {
+                        let _ = std.dir.remove_all(parent_dir, temp_name)
+                        return Error("cannot open \(sub_abs)")
+                    },
+                }
+                let dst = match std.dir.create_dir_all(stage_dir, sub) {
+                    Ok(d) => d,
+                    Error(_) => {
+                        let _ = std.dir.remove_all(parent_dir, temp_name)
+                        return Error("cannot create staged \(sub)")
+                    },
+                }
+                if let Error(why) = copy_tree_preserve(src, dst) {
+                    let _ = std.dir.remove_all(parent_dir, temp_name)
+                    return Error(take why)
+                }
+            }
+        }
+        let staged_sha = match sha256_work(stage_dir, "hirsel") {
+            Ok(s) => take s,
+            Error(why) => {
+                let _ = std.dir.remove_all(parent_dir, temp_name)
+                return Error(take why)
+            },
+        }
+        if staged_sha != digest {
+            let _ = std.dir.remove_all(parent_dir, temp_name)
+            return Error("compiler changed during pinning")
+        }
+        if let Error(_) = host.rename_dir(parent_dir, temp_name, runtime_sha) {
+            let _ = std.dir.remove_all(parent_dir, temp_name)
+            if !is_dir_work(h.work, dir_rel) {
+                return Error("cannot publish pinned kit at \(dir_rel)")
+            }
+        }
+    }
+
+    let compiler_digest = sha256_work(h.work, pinned_compiler_rel)?
+    let kit_runtime_abs = resolve_abs(h, "\(kit_dir_abs)/\(RUNTIME_REL)", false)?
+    if runtime_abs == kit_runtime_abs {
+        if sha256_work(h.work, "\(dir_rel)/\(RUNTIME_REL)")? != runtime_sha {
+            return Error("pinned kit runtime differs from its measured archive")
+        }
+    }
+    let (
+        pinned_runtime_abs,
+        runtime_digest,
+    ) = pin_file(
+        h,
+        runtime_abs,
+        "runtime", "libhirsel_core_rt-\(id.runtime_archive_profile)",
+        ".a",
+        0o444u16,
+    )?
+    if compiler_digest != digest || runtime_digest != runtime_sha {
+        return Error("a live artifact changed while it was pinned; rerun")
+    }
+    Ok(("\(h.cwd)/\(pinned_compiler_rel)", take pinned_runtime_abs))
+}
+
+fn run_check(h: Host, check_path: String, identity_path: String) -> Result[String, String] waits {
+    let id_abs = abs_path(h.cwd, identity_path)
+    let id_bytes = read_abs_bytes(h, id_abs)?
+    let id_text = string.from_utf8(take id_bytes) ?=> |_| "identity file is not valid UTF-8"
+    let recorded = parse_recorded_identity(id_text)?
+    let (target_abs, wanted) = expected_digest(h.cwd, check_path, recorded)?
+    let actual = sha256_abs(h, target_abs)?
+    if actual != wanted {
+        return Error("\(target_abs) hashes to \(actual), the recorded identity is \(wanted)")
+    }
+    Ok("ok \(actual) \(check_path)\n")
+}
+
+fn run_pin(
+    h: Host,
+    compiler_opt: Option[String],
+    runtime_opt: Option[String],
+    compiler_profile_opt: Option[String],
+    runtime_profile_opt: Option[String],
+    diagnostic: bool,
+) -> Result[String, String] waits {
+    let compiler_raw = match compiler_opt {
+        Some(p) => clone(p),
+        None => match which_hirsel(h) {
+            Some(take p) => take p,
+            None => return Error(
+                "pass --compiler PATH or put hirsel on PATH from a native Hirsel kit",
+            ),
+        },
+    }
+    let compiler_abs = resolve_abs(h, compiler_raw, true)?
+    let Some(kit_dir_view) = std.host_path.parent(compiler_abs) else {
+        return Error("compiler path has no parent directory: \(compiler_abs)")
+    }
+    let kit_dir_abs = string.from(kit_dir_view)
+    let (runtime_abs, compiler_profile) = match runtime_opt {
+        None => {
+            let rt = resolve_abs(h, "\(kit_dir_abs)/\(RUNTIME_REL)", true)?
+            let cp = match compiler_profile_opt {
+                Some(p) => clone(p),
+                None => "release",
+            }
+            (take rt, take cp)
+        },
+        Some(rt_raw) => {
+            let rt = resolve_abs(h, rt_raw, true)?
+            let cp = match compiler_profile_opt {
+                Some(p) => clone(p),
+                None => "unknown",
+            }
+            (take rt, take cp)
+        },
+    }
+    let compiler_sha = sha256_abs(h, compiler_abs)?
+    let runtime_sha = sha256_abs(h, runtime_abs)?
+    let kit_has_toolchain = is_dir_abs(h, "\(kit_dir_abs)/toolchain")
+    let kit_runtime_abs = resolve_abs(h, "\(kit_dir_abs)/\(RUNTIME_REL)", false)?
+    let id = build_identity(
+        compiler_sha,
+        runtime_sha,
+        runtime_abs,
+        kit_has_toolchain,
+        runtime_abs == kit_runtime_abs,
+        compiler_profile,
+        runtime_profile_opt,
+        diagnostic,
+    )?
+    let (pinned_compiler, pinned_runtime) = pin_all(h, compiler_abs, runtime_abs, id)?
+    Ok(format_identity_json(
+        id,
+        pinned_compiler,
+        pinned_runtime,
+        compiler_abs,
+        runtime_abs, "\(h.cwd)/\(PINS_REL)",
+        host_target(),
+    ))
+}
+
+pub fn main(
+    argv: Args,
+    out: Stdout,
+    err: Stderr,
+    vars: Env,
+    work: Dir,
+    fs: Dir,
+) -> Result[(), Exit] waits {
+    let mut words: List[String] = list.new()
+    for i in 0u64 .. args.len(argv) {
+        list.push(mut words, clone(option.unwrap(args.get(argv, i))))
+    }
+    let cmd = match parse_args(words) {
+        Ok(take c) => take c,
+        Error(why) => {
+            let _ = stderr.write_line(err, "measurement_artifacts: error: \(why)")
+            return Error(Exit(status: 2))
+        },
+    }
+    if let Help = cmd {
+        let _ = stdout.write(out, "\(USAGE)\n")
+        return Ok(())
+    }
+    let cwd = match std.dir.root(work) {
+        Ok(take p) => take p,
+        Error(_) => {
+            let _ = stderr.write_line(err, "measurement_artifacts: error: cannot resolve cwd")
+            return Error(Exit(status: 2))
+        },
+    }
+    let h = Host(work: work, fs: fs, vars: vars, cwd: take cwd)
+    let output = match cmd {
+        Help => Ok(""),
+        Check(check_path, identity_path) => run_check(h, check_path, identity_path),
+        Pin(
+            compiler,
+            runtime,
+            compiler_profile,
+            runtime_profile,
+            diagnostic,
+        ) => run_pin(h, compiler, runtime, compiler_profile, runtime_profile, diagnostic),
+    }
+    match output {
+        Ok(text) => {
+            if let Error(_) = stdout.write(out, text) {
+                return Error(Exit(status: 1))
+            }
+            Ok(())
+        },
+        Error(why) => {
+            let _ = stderr.write_line(err, "measurement_artifacts: error: \(why)")
+            Error(Exit(status: 2))
+        },
+    }
+}
