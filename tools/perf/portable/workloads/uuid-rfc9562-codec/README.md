@@ -35,8 +35,7 @@ bytes and its SHA-256 is
 ## Timed rows
 
 The drivers preload all immutable tables and UUID values. Each row brackets only
-the parse or format loop with the perf FIFO. The measured pairs ran on
-`bazelbox-03`, Intel Core i9-13900, P-core 2, with `cpu_core` at 100 percent
+the parse or format loop with the perf FIFO. The measured pairs ran on an Intel Core i9-13900, P-core 2, with `cpu_core` at 100 percent
 and `cpu_atom` not counted. Medians use pairs 1 through 5.
 
 | Row | Units | Hirsel instructions | uuid-rs instructions | Hirsel cycles | uuid-rs cycles | Hirsel ns | uuid-rs ns |
