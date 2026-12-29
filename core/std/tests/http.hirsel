@@ -935,3 +935,149 @@ fn chunk_resource_envelope() {
         }
     }
 }
+
+fn response_frame_case(
+    raw: Bytes,
+    head_request: bool,
+    limit: u64,
+    expected: Result[std.http.Framing, std.http.BodyError],
+) -> bool {
+    let mut h = std.http1.head()
+    std.http1.response(raw, mut h) == Complete
+        && std.http.response_framing(raw, view h, head_request, limit) == expected
+}
+
+// RFC 9112 §6.1 & §6.3: Transfer-Encoding is forbidden on 1xx/204 and HTTP/1.0,
+// and malformed/unknown Transfer-Encoding on 304/HEAD must not be ignored.
+@test
+fn response_metadata_transfer_encoding_and_overflow_bounds() {
+    let cases: Inline[
+        (Bytes, bool, u16),
+        11,
+    ] = [
+        (b"HTTP/1.1 100 Continue\r\nTransfer-Encoding: chunked\r\n\r\n", false, 400u16),
+        (b"HTTP/1.0 100 Continue\r\nTransfer-Encoding: chunked\r\n\r\n", false, 400u16),
+        (b"HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n", false, 400u16),
+        (b"HTTP/1.0 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n", false, 400u16),
+        (b"HTTP/1.1 204 No Content\r\nTransfer-Encoding: bogus\r\n\r\n", false, 400u16),
+        (b"HTTP/1.0 304 Not Modified\r\nTransfer-Encoding: chunked\r\n\r\n", false, 400u16),
+        (b"HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: bogus\r\n\r\n", false, 501u16),
+        (
+            b"HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: chunked, chunked\r\n\r\n",
+            false,
+            400u16,
+        ),
+        (b"HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", true, 400u16),
+        (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: bogus\r\n\r\n", true, 501u16),
+        (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip\r\n\r\n", true, 400u16),
+    ]
+    for (raw, head_request, status) in cases {
+        assert(response_frame_case(raw, head_request, 1024, refused(status)))
+    }
+    // Valid HTTP/1.1 chunked on HEAD still frames as Empty per RFC 9112 §6.3(1).
+    assert(response_frame_case(
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+        true,
+        1024,
+        Ok(Empty),
+    ))
+
+    // 65-header response heads scan past inline fields[0..64] via http1.next_field without OOB panic.
+    let mut wide_prefix: Bytes = list.new()
+    list.append(mut wide_prefix, b"HTTP/1.1 200 OK\r\n")
+    for _ in 0u64 .. 64 {
+        list.append(mut wide_prefix, b"X-A: 1\r\n")
+    }
+    let mut wide_cl = clone(wide_prefix)
+    list.append(mut wide_cl, b"Content-Length: 42\r\n\r\n")
+    let mut h65_cl = std.http1.head()
+    assert(std.http1.response(wide_cl, mut h65_cl) == TooLarge && h65_cl.count == 64)
+    h65_cl.count = 65
+    assert(std.http.response_framing(wide_cl, view h65_cl, false, 1024) == Ok(ContentLength(42)))
+
+    let mut wide_te = clone(wide_prefix)
+    list.append(mut wide_te, b"Transfer-Encoding: chunked\r\n\r\n")
+    let mut h65_te = std.http1.head()
+    assert(std.http1.response(wide_te, mut h65_te) == TooLarge && h65_te.count == 64)
+    h65_te.count = 65
+    assert(std.http.response_framing(wide_te, view h65_te, false, 1024) == Ok(Chunked))
+
+    let mut wide_bad = clone(wide_prefix)
+    list.append(mut wide_bad, b"Transfer-Encoding: bogus\r\n\r\n")
+    let mut h65_bad = std.http1.head()
+    assert(std.http1.response(wide_bad, mut h65_bad) == TooLarge && h65_bad.count == 64)
+    h65_bad.count = 65
+    assert(std.http.response_framing(wide_bad, view h65_bad, false, 1024) == refused(501))
+
+    // 20-digit u64 Content-Length on responses: leading zeros parse, >body_max gives 413, >u64::MAX gives 400.
+    assert(response_frame_case(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 00000000000000000001\r\n\r\n",
+        false,
+        1024,
+        Ok(ContentLength(1)),
+    ))
+    assert(response_frame_case(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 10000000000000000000\r\n\r\n",
+        false,
+        1024,
+        refused(413),
+    ))
+    assert(response_frame_case(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551616\r\n\r\n",
+        false,
+        18446744073709551615,
+        refused(400),
+    ))
+}
+
+@test
+fn config_rejects_zero_capacities() {
+    let base = std.http.defaults()
+    assert(std.http.supervisor_bytes(base, 0, 0, 1, 0, 0, 0, 0, None, None) != None)
+    let mut wide = std.http.defaults()
+    wide.head_max = 65536
+    wide.fields_max = 69
+    assert(std.http.supervisor_bytes(wide, 0, 0, 1, 0, 0, 0, 0, None, None) != None)
+    for idx in 0u64 .. 4 {
+        let mut cfg = std.http.defaults()
+        match idx {
+            0 => {
+                cfg.conns_max = 0
+            },
+            1 => {
+                cfg.http_max = 0
+            },
+            2 => {
+                cfg.sockets_max = 0
+            },
+            _ => {
+                cfg.out_cap = 0
+            },
+        }
+        assert(std.http.supervisor_bytes(cfg, 0, 0, 1, 0, 0, 0, 0, None, None) == None)
+    }
+}
+
+@test
+fn advance_body_payload_guards_bounds() {
+    let h = std.http1.head()
+    let mut fixed = std.http.decoder(ContentLength(5), h, 10, std.http1.HEAD_MAX)
+    std.http.advance_body_payload(mut fixed, 10)
+    assert(fixed.decoded == 5)
+    assert(std.http.body_payload(fixed) == None)
+    assert(std.http.body_eof(mut fixed) == Ok(()))
+
+    let mut eof = std.http.decoder(CloseDelimited, h, 10, std.http1.HEAD_MAX)
+    std.http.advance_body_payload(mut eof, 15)
+    assert(eof.decoded == 10)
+    assert(std.http.body_payload(eof) == None)
+    assert(std.http.body_eof(mut eof) == Error(std.http.BodyError(status: 413, close: true)))
+
+    let mut chunked = std.http.decoder(Chunked, h, 10, std.http1.HEAD_MAX)
+    assert(std.http.decode(mut chunked, b"3\r\n") == More)
+    assert(std.http.body_payload(chunked) == Some(3u64))
+    std.http.advance_body_payload(mut chunked, 10)
+    assert(chunked.decoded == 3)
+    assert(std.http.body_payload(chunked) == None)
+    assert(std.http.decode(mut chunked, b"\r\n0\r\n\r\n") == Done)
+}

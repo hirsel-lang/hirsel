@@ -336,7 +336,7 @@ Applications can supply Idempotent-Outcome and Hirsel-* fields. Invalid status a
 the fields out for any number of responses; `header_ready(mut response, fields)` adds that
 set after the response's other fields without copying them. A response takes one set. A
 field that takes a single value, such as Content-Type or ETag, is `HeaderInvalid` twice in
-a set or in both the set and the response. Tagged runner routes use `mark_committed` to
+a response, twice in a set, or in both the set and the response. Tagged runner routes use `mark_committed` to
 report a committed reply and `mark_refused` to echo the request's
 Idempotency-Key with a terminal refusal kind.
 While encoding the response head, HTTP returns `DateInvalid` at the Date

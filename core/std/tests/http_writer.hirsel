@@ -1187,3 +1187,171 @@ fn chunk_after_orderly_close_reports_reset(n: Net, c: Clock) waits {
         fail("second chunk after EOF must report Reset")
     }
 }
+
+fn empty_trailer_writer(
+    mut _buf: Bytes,
+    _flush: scoped fn(Bytes) -> bool waits,
+    mut _sink: std.http.TrailerSink,
+) -> bool waits {
+    true
+}
+
+// Duplicate single-valued response headers via header() / content_type() / header_ready()
+// return HeaderInvalid, append_field refuses CR/LF injection, and 1xx statuses have no body.
+@test
+fn duplicate_single_headers_append_field_and_informational_body() {
+    let mut r1 = result.unwrap(std.http.response(200, list.new(), false))
+    result.unwrap(std.http.header(mut r1, b"ETag", b"\"v1\""))
+    let Error(HeaderInvalid) = std.http.header(mut r1, b"etag", b"\"v2\"") else {
+        fail("duplicate ETag via header must return HeaderInvalid")
+    }
+
+    let mut r2 = result.unwrap(std.http.response(200, list.new(), false))
+    result.unwrap(std.http.header(mut r2, b"content-type", b"text/plain"))
+    let Error(HeaderInvalid) = std.http.header(mut r2, b"Content-Type", b"application/json") else {
+        fail("duplicate Content-Type after fast-path media must return HeaderInvalid")
+    }
+
+    let mut r3 = result.unwrap(std.http.response(200, list.new(), false))
+    result.unwrap(std.http.header(mut r3, b"content-type", b"text/plain"))
+    let ready_ct = result.unwrap(std.http.ready_fields([(b"Content-Type", b"text/html")]))
+    let Error(HeaderInvalid) = std.http.header_ready(mut r3, ready_ct) else {
+        fail("header_ready Content-Type after fast-path media must return HeaderInvalid")
+    }
+
+    let mut r4 = result.unwrap(std.http.response(200, list.new(), false))
+    result.unwrap(std.http.content_type(mut r4, TextPlain))
+    let Error(HeaderInvalid) = std.http.content_type(mut r4, ApplicationJson) else {
+        fail("duplicate content_type must return HeaderInvalid")
+    }
+
+    // List-valued headers may still repeat.
+    let mut r5 = result.unwrap(std.http.response(200, list.new(), false))
+    result.unwrap(std.http.header(mut r5, b"Vary", b"Accept"))
+    result.unwrap(std.http.header(mut r5, b"Vary", b"Origin"))
+
+    // append_field refuses CR/LF injection, invalid names, and leading/trailing whitespace.
+    let mut out: Bytes = list.with_capacity(64)
+    list.append(mut out, b"PRE:")
+    for (
+        name,
+        value,
+    ) in [
+        (b"X-Test", b"ok\r\nInjected: 1"),
+        (b"X-Test", b"ok\nInjected: 1"),
+        (b"X-Test", b"ok\rInjected"),
+        (b"X-Test\r\nBad", b"ok"),
+        (b"", b"ok"),
+        (b"X-Test", b" leading"),
+        (b"X-Test", b"trailing "),
+    ] {
+        let Error(HeaderInvalid) = std.http_writer.append_field(mut out, name, value) else {
+            fail("append_field accepted invalid field")
+        }
+        assert(out == b"PRE:")
+    }
+    result.unwrap(std.http_writer.append_field(mut out, b"X-Good", b"ok"))
+    assert(out == b"PRE:X-Good: ok\r\n")
+
+    // Informational statuses 100..199 have no body (http_writer.has_body(status) == false).
+    let mut names: List[Bytes] = list.with_capacity(1)
+    list.push(mut names, std.http.copy_bytes(b"X-Sum"))
+    let limits = std.http.TrailerLimits(bytes: 64, fields: 1)
+    for status in [100u16, 101u16, 102u16, 103u16, 199u16, 204u16, 304u16] {
+        let plan = result.unwrap(std.http.trailer_plan(names, limits))
+        let Error(
+            InvalidStream,
+        ) = std.http.response_trailered(status, take plan, empty_trailer_writer) else {
+            fail("status without body must be refused as InvalidStream")
+        }
+    }
+}
+
+// RFC 9112 §3.2.2: origin-server absolute-form accepts only http/https schemes and
+// HTTP/1.0 absolute-form does not require a Host header.
+@test
+fn request_policy_absolute_form_schemes_and_http10() {
+    for (
+        raw,
+        status,
+    ) in [
+        (b"GET ftp://example.com/a HTTP/1.1\r\nHost: example.com\r\n\r\n", 400u16),
+        (b"GET file://example.com/etc/passwd HTTP/1.1\r\nHost: example.com\r\n\r\n", 400u16),
+        (b"GET javascript://example.com/x HTTP/1.1\r\nHost: example.com\r\n\r\n", 400u16),
+        (b"GET foo///bar HTTP/1.1\r\nHost: example.com\r\n\r\n", 501u16),
+        (b"GET http://example.com/a HTTP/1.1\r\n\r\n", 400u16),
+    ] {
+        assert(request_refused(raw, status))
+    }
+
+    for raw in [
+        b"GET HTTP://example.com/a?x=1 HTTP/1.1\r\nHost: other\r\n\r\n",
+        b"GET https://example.com:8443/a?x=1 HTTP/1.1\r\nHost: other\r\n\r\n",
+        b"GET http://example.com/a?x=1 HTTP/1.0\r\n\r\n",
+        b"GET HTTPS://example.com/a?x=1 HTTP/1.0\r\n\r\n",
+    ] {
+        let mut h = std.http1.head()
+        assert(std.http1.request(raw, mut h) == Complete)
+        let meta = result.unwrap(std.http_connection_fields.request_policy(raw, view h))
+        assert(option.is_some(meta.authority))
+        assert(list.slice(raw, meta.path.start, meta.path.end) == b"/a")
+        assert(list.slice(raw, meta.query.start, meta.query.end) == b"x=1")
+    }
+}
+
+fn mark_refused_route(
+    req: std.http.Request,
+    _scratch: Region,
+    _state: (),
+) -> Result[std.http.Response, std.http.HandlerError] {
+    let mut reply = std.http.response(409, b"refused", true)?
+    let Error(HeaderInvalid) = std.http.mark_refused(mut reply, req, b"") else {
+        fail("empty mark_refused kind must return HeaderInvalid")
+    }
+    std.http.mark_refused(mut reply, req, b"conflict")?
+    Ok(take reply)
+}
+
+@test
+fn mark_refused_rejects_empty_kind(tasks: Tasks) waits {
+    let ok = coalesced_wire_with_draws(
+        tasks,
+        4096,
+        fn(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+            let mut routes: std.router.Builder[()] = std.router.builder()
+            result
+                .unwrap(std.router.add_tagged(
+                mut routes,
+                "POST",
+                "/op",
+                7,
+                std.router.direct(mark_refused_route, 10000),
+            ))
+            let (
+                _server,
+                addr,
+            ) = listen_requests(
+                n,
+                c,
+                tasks,
+                discard_diagnostics(),
+                request_config(),
+                take routes,
+                (),
+            )
+            let reply = exchange_within(
+                n,
+                c,
+                addr,
+                b"POST /op HTTP/1.1\r\nHost: a\r\nIdempotency-Key: k1\r\nConnection: close\r\n\r\n",
+                b"",
+                4096,
+            )
+            let mut head = std.http1.head()
+            assert(std.http1.response(reply, mut head) == Complete && head.status == 409)
+            assert(reply_field(reply, head, b"hirsel-refused") == b"conflict;key=k1")
+            true
+        },
+    )
+    assert(ok)
+}

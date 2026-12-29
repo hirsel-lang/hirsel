@@ -13,6 +13,10 @@ The guarded writers take the reply's release gate as `release`. They check it af
 wait and directly before each send until one byte has left, and a blocked first send returns
 every 100 ms to check again. A superseded reply returns with `started` false and no byte sent.
 
+`append_field` validates the field name and value (refusing CR/LF, control bytes,
+invalid token names, and leading/trailing whitespace with `HeaderInvalid`) and
+appends the formatted header line atomically within `out`'s spare capacity.
+
 `refusal_head(status)` returns the HTTP/1.1 status line for 400, 401, 403, 404,
 405, 408, 413, 414, 417, 421, 426, 429, 431, 501 and 503. For 426 it also
 includes `Upgrade: websocket` and `Sec-WebSocket-Version: 13`. Every other
