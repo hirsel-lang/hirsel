@@ -46,7 +46,7 @@ within its package. The laws of both live in
 
 **Naming std from another package.** There are no imports. A module that extends core
 (`arc`, `argon2`, `char`, `check`, `clock`, `crc32`, `cred`, `exec`, `float`, `int`, `list`, `map`,
-`net`, `order`, `process`, `result`, `sha1`, `sha256`, `sha512`, `string`, `task`, `telemetry` —
+`net`, `order`, `process`, `rc`, `result`, `sha1`, `sha256`, `sha512`, `string`, `task`, `telemetry` —
 see the `Extends` column in [API-INDEX.md](API-INDEX.md)) merges into core's name, so `list.sort` and
 `string.find` are written bare everywhere. Core collections use bare names: `Deque[T]`, `deque.push_back`, `Heap[T]`,
 `heap.pop`, `list.swap` and `list.sort_stable`. The stable sort's scratch is specified
@@ -135,7 +135,7 @@ size is returned by value as `Inline[u8, n]`.
 ## Files
 
 A module with a core module's name **extends** it: `list.push` is core's and `list.sort`
-the seed's, read through one name. No extension declares a core member's name.
+`std`'s, read through one name. No extension declares a core member's name.
 
 The generated [operation index](API-INDEX.md) lists every module and operation.
 Module contracts live in [api/](api/), one file per module named `<module>.md`.
