@@ -2182,9 +2182,46 @@ static void verify_isolations(Context *ctx) {
     }
 }
 
+#ifndef NO_EMITTERS
+// Before a unit opens the narrower slabs it must still be able to reuse a small
+// block, even across a limit. Its neighbour stays live through both handovers.
+static void verify_first_slab_reuse(void) {
+    const size_t sizes[] = {32, 33, 96, 97, 224, 225, 512};
+    for (size_t i = 0; i < sizeof sizes / sizeof *sizes; ++i) {
+        size_t n = sizes[i];
+        Context *ctx = block_context(1024);
+        hirsel_core_task_bind(ctx);
+        uint64_t *held = stamped(ctx, 224, 0x1234);
+        void *first = hirsel_core_alloc(ctx, NULL, n, 32, 17, false, 0).pointer;
+        assert(first && hirsel_core_limit_enter(ctx, 41).pointer);
+        assert(hirsel_core_free_small(ctx, first, 17));
+        assert_room(ctx, 41);
+        assert(!hirsel_core_alloc_small(ctx, n, 42));
+        void *dirty = hirsel_core_alloc_dirty(ctx, NULL, n, 32, 41, false, 0).pointer;
+        assert(dirty == first);
+        memset(dirty, 0xa5, n);
+        assert_room(ctx, 0);
+        hirsel_core_limit_exit(ctx);
+        assert_room(ctx, 1024 - 224 - 41);
+        assert(hirsel_core_free_small(ctx, dirty, 41));
+        assert_room(ctx, 1024 - 224);
+        unsigned char *clean = hirsel_core_alloc_small(ctx, n, 0);
+        assert(clean == first);
+        for (size_t k = 0; k < n; ++k) assert(!clean[k]);
+        hirsel_core_free(clean, 0);
+        free_stamped(held, 224, 0x1234);
+        assert_room(ctx, 1024);
+        hirsel_core_context_free(ctx);
+    }
+}
+#endif
+
 static uint8_t blocks_in_a_run(Context *ctx, const HirselCoreProcessConfig *config, HirselCoreMainResult *out) {
     assert(config && out);
     observed = false;
+#ifndef NO_EMITTERS
+    verify_first_slab_reuse();
+#endif
     verify_blocks();
     hirsel_core_task_bind(ctx);
     Allocation probe = hirsel_core_frame_admit(ctx, (1UL << 20) + 1, false);
