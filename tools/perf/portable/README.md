@@ -272,6 +272,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | [`xml-pull-dom`](workloads/xml-pull-dom/README.md) | XML 1.0 trees and serialization with `hirsel.ai/xml` across S3 listings, SVG and Atom/RSS feeds against pugixml, and the pull reader on the same documents |
 | [`cbor-canonical-codec`](workloads/cbor-canonical-codec/README.md) | RFC 8949 decoding, deterministic encoding and validation of 2,048 telemetry documents with `hirsel.ai/cbor` against libcbor 0.15.2 |
 | [`toml-document-parse`](workloads/toml-document-parse/README.md) | TOML 1.0 tree construction and teardown, with a second row that looks up service routes across 256 configurations, against toml++ 3.5.2 |
+| [`ini-config-parse-codec`](workloads/ini-config-parse-codec/README.md) | INI configuration parse, canonical serialization and table teardown across 4,096 documents (~32.4 MiB) plus 256 rejected malformed inputs with `hirsel.ai/ini` against `zonyitoo/rust-ini` 0.21.3 |
 | `opus-dsp` | CELT transforms, pitch, comb and LPC, SILK resampling and PVQ decoding against scalar and x86 libopus |
 | [GPT-2 training](workloads/gpt2-training/) | GPT-2 FP32 forward and training steps with `hirsel.ai/math`, bit-equal to llm.c built strict and with OpenMP |
 | `pinned` | Libraries at fixed revisions: DEFLATE, Zstd, vector search, HTTP/2, QUIC frames and recovery, protobuf and JPEG |

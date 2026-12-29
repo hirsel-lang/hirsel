@@ -1,0 +1,186 @@
+fn read_file(d: Dir, path: String) -> Result[Bytes, String] waits {
+    let mut raw: Bytes = []
+    std.file.read_bounded(d, mut raw, path, 64 * 1024 * 1024) ?=> |_| "cannot read \(path)"
+    Ok(take raw)
+}
+
+fn verify(d: Dir, out: Stdout) -> Result[(), String] waits {
+    let multi_raw = parse_pack(read_file(d, "multisection.pack")?, MULTISECTION_COUNT)?
+    let quoted_raw = parse_pack(read_file(d, "quoted-escapes.pack")?, QUOTED_COUNT)?
+    let flat_raw = parse_pack(read_file(d, "flat-manifest.pack")?, FLAT_COUNT)?
+    let negatives = parse_negatives(read_file(d, "negative.pack")?)?
+
+    let multi_docs = parse_all(multi_raw)?
+    let quoted_docs = parse_all(quoted_raw)?
+    let flat_docs = parse_all(flat_raw)?
+
+    let d_multi = digest_documents(multi_docs)
+    let d_quoted = digest_documents(quoted_docs)
+    let d_flat = digest_documents(flat_docs)
+
+    let rt_multi = roundtrip_digest(multi_docs)?
+    let rt_quoted = roundtrip_digest(quoted_docs)?
+    let rt_flat = roundtrip_digest(flat_docs)?
+
+    if d_multi != rt_multi {
+        return Error("multisection roundtrip mismatch: \(d_multi) != \(rt_multi)")
+    }
+    if d_quoted != rt_quoted {
+        return Error("quoted-escapes roundtrip mismatch: \(d_quoted) != \(rt_quoted)")
+    }
+    if d_flat != rt_flat {
+        return Error("flat-manifest roundtrip mismatch: \(d_flat) != \(rt_flat)")
+    }
+
+    let mut all_h = std.sha256.start()
+    hash_u32(mut all_h, TOTAL_VALID_COUNT)
+    for doc in multi_docs {
+        hash_document(mut all_h, doc)
+    }
+    for doc in quoted_docs {
+        hash_document(mut all_h, doc)
+    }
+    for doc in flat_docs {
+        hash_document(mut all_h, doc)
+    }
+    let d_all = std.sha256.hex_of(std.sha256.finish(all_h))
+
+    let rejected = verify_negatives(negatives)?
+    if rejected != NEGATIVE_COUNT {
+        return Error("expected \(NEGATIVE_COUNT) rejected negatives, got \(rejected)")
+    }
+
+    let report = "multisection \(d_multi)\nquoted-escapes \(d_quoted)\nflat-manifest \(d_flat)\nall \(d_all)\nnegatives \(rejected)\n"
+    std.file.write(d, "answers.hirsel.txt", string.as_bytes(report))
+        ?=> |_| "cannot write answers.hirsel.txt"
+    stdout.write(
+        out, "{\"op\":\"verify\",\"documents\":\(TOTAL_VALID_COUNT),\"negatives\":\(rejected),\"digest\":\"\(d_all)\"}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
+
+fn run(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let Some(mode) = args.get(argv, 0) else {
+        return Error("missing operation")
+    }
+    if mode == "verify" {
+        return verify(d, out)
+    }
+    let fifo = match (args.get(argv, 1), args.get(argv, 2), args.get(argv, 3)) {
+        (
+            Some("--perf-fifo"),
+            Some(ctl),
+            Some(ack),
+        ) => perf_fifo_ready(d, Some((clone(ctl), clone(ack)))),
+        (None, None, None) => None,
+        _ => return Error("invalid perf arguments"),
+    }
+
+    match mode {
+        "parse-multisection" | "parse-quoted-escapes" | "parse-flat-manifest" => {
+            let (pack_file, count) = match mode {
+                "parse-multisection" => ("multisection.pack", MULTISECTION_COUNT),
+                "parse-quoted-escapes" => ("quoted-escapes.pack", QUOTED_COUNT),
+                _ => ("flat-manifest.pack", FLAT_COUNT),
+            }
+            let inputs = parse_pack(read_file(d, pack_file)?, count)?
+            let byte_count = total_bytes(inputs)
+            let mut parsed: List[ini.Document] = list.with_capacity(count)
+            toggle(d, fifo, "enable\n")?
+            let start = host.mono_ns(clock)
+            for raw in inputs {
+                let doc = ini.parse_bytes(raw) ?=> |_| "timed parse_bytes failed"
+                list.push(mut parsed, take doc)
+            }
+            let elapsed = host.mono_ns(clock) - start
+            toggle(d, fifo, "disable\n")?
+            let digest = digest_documents(parsed)
+            stdout.write(
+                out, "{\"op\":\"\(mode)\",\"documents\":\(count),\"bytes\":\(byte_count),\"digest\":\"\(digest)\",\"kernel_ns\":\(elapsed)}\n",
+            )
+                ?=> |_| "stdout"
+            Ok(())
+        },
+        "format-canonical" => {
+            let multi_raw = parse_pack(read_file(d, "multisection.pack")?, MULTISECTION_COUNT)?
+            let quoted_raw = parse_pack(read_file(d, "quoted-escapes.pack")?, QUOTED_COUNT)?
+            let flat_raw = parse_pack(read_file(d, "flat-manifest.pack")?, FLAT_COUNT)?
+            let byte_count = total_bytes(multi_raw)
+                + total_bytes(quoted_raw)
+                + total_bytes(flat_raw)
+            let mut docs: List[ini.Document] = list.with_capacity(TOTAL_VALID_COUNT)
+            for raw in multi_raw {
+                list.push(mut docs, ini.parse_bytes(raw) ?=> |_| "preload parse failed")
+            }
+            for raw in quoted_raw {
+                list.push(mut docs, ini.parse_bytes(raw) ?=> |_| "preload parse failed")
+            }
+            for raw in flat_raw {
+                list.push(mut docs, ini.parse_bytes(raw) ?=> |_| "preload parse failed")
+            }
+            let mut formatted: List[Bytes] = list.with_capacity(TOTAL_VALID_COUNT)
+            toggle(d, fifo, "enable\n")?
+            let start = host.mono_ns(clock)
+            for doc in docs {
+                let encoded = ini.format_bytes(doc) ?=> |_| "timed format_bytes failed"
+                list.push(mut formatted, take encoded)
+            }
+            let elapsed = host.mono_ns(clock) - start
+            toggle(d, fifo, "disable\n")?
+            let mut h = std.sha256.start()
+            hash_u32(mut h, list.len(formatted))
+            for raw in formatted {
+                let reparsed = ini.parse_bytes(raw) ?=> |_| "post-format parse failed"
+                hash_document(mut h, reparsed)
+            }
+            let digest = std.sha256.hex_of(std.sha256.finish(h))
+            stdout.write(
+                out, "{\"op\":\"format-canonical\",\"documents\":\(TOTAL_VALID_COUNT),\"bytes\":\(byte_count),\"digest\":\"\(digest)\",\"kernel_ns\":\(elapsed)}\n",
+            )
+                ?=> |_| "stdout"
+            Ok(())
+        },
+        "drop-tables" => {
+            let multi_raw = parse_pack(read_file(d, "multisection.pack")?, MULTISECTION_COUNT)?
+            let quoted_raw = parse_pack(read_file(d, "quoted-escapes.pack")?, QUOTED_COUNT)?
+            let flat_raw = parse_pack(read_file(d, "flat-manifest.pack")?, FLAT_COUNT)?
+            let byte_count = total_bytes(multi_raw)
+                + total_bytes(quoted_raw)
+                + total_bytes(flat_raw)
+            let mut docs: List[ini.Document] = list.with_capacity(TOTAL_VALID_COUNT)
+            for raw in multi_raw {
+                list.push(mut docs, ini.parse_bytes(raw) ?=> |_| "preload parse failed")
+            }
+            for raw in quoted_raw {
+                list.push(mut docs, ini.parse_bytes(raw) ?=> |_| "preload parse failed")
+            }
+            for raw in flat_raw {
+                list.push(mut docs, ini.parse_bytes(raw) ?=> |_| "preload parse failed")
+            }
+            let digest = digest_documents(docs)
+            toggle(d, fifo, "enable\n")?
+            let start = host.mono_ns(clock)
+            list.clear(mut docs)
+            let elapsed = host.mono_ns(clock) - start
+            toggle(d, fifo, "disable\n")?
+            if !list.is_empty(docs) {
+                return Error("documents were retained")
+            }
+            stdout.write(
+                out, "{\"op\":\"drop-tables\",\"documents\":\(TOTAL_VALID_COUNT),\"bytes\":\(byte_count),\"digest\":\"\(digest)\",\"kernel_ns\":\(elapsed)}\n",
+            )
+                ?=> |_| "stdout"
+            Ok(())
+        },
+        _ => Error("unknown operation \(mode)"),
+    }
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), Exit] waits {
+    if let Error(why) = run(argv, d, clock, out) {
+        let _ = stdout.write(out, "\(why)\n")
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}
