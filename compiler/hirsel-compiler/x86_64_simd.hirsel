@@ -3185,13 +3185,20 @@ fn pair_memory_code(op: machine.PackOp, count: Option[u64]) -> Option[(u8, u8)] 
     if half_products(op, count) {
         return Some((1, 0xF4))
     }
+    if let Some(code) = unpack_opcode(op, count) {
+        return Some((1, code))
+    }
     if count != None {
         return None
     }
     if let Some(code) = extended_pair_code(op) {
         return Some((2, code))
     }
-    if let machine.PackAddI8
+    if let machine.PackLowI32
+        | machine.PackHighI32
+        | machine.PackLowLow
+        | machine.PackHighHigh
+        | machine.PackAddI8
         | machine.PackAddI16
         | machine.PackAddI32
         | machine.PackAddI64
@@ -3471,7 +3478,7 @@ fn step_reads_frame_off(op: YmmOp, off: i32) -> bool {
     }
 }
 
-fn color_ymm(mut y: YmmPlan, live: u64, info: FrameInfo) -> bool {
+fn color_ymm(mut y: YmmPlan, live: u64, info: FrameInfo, vex: bool) -> bool {
     let scratch = ymm_scratch(y.steps)
     let busy = (live >> 16) | y.pinned
     if scratch & busy != 0 {
@@ -3588,8 +3595,8 @@ fn color_ymm(mut y: YmmPlan, live: u64, info: FrameInfo) -> bool {
             ir.map_insert(mut pending, x.offset, NO_YMM)
         }
         // A single use in the very next instruction can read the pair directly.
-        // Keep separate loads in the one-group frame plan used by repeated_sse2.
-        if let LoadPair(x) = y.steps[i].op && (coalesced || !frame_pair(x)) && memory_rhs(y, i) {
+        // Only the repeated SSE2 kernel needs separate frame loads.
+        if let LoadPair(_) = y.steps[i].op && vex && memory_rhs(y, i) {
             y.steps[i].emit = false
             y.steps[i].reg = machine.NO_REG
             continue
@@ -3978,7 +3985,7 @@ fn repeated_sse2(mut a: Asm, at: At, y: YmmPlan, live: u64) -> Result[bool, Enco
         mask: None,
         words: [],
     )
-    if !color_ymm(mut kernel, live, no_frame_info()) {
+    if !color_ymm(mut kernel, live, no_frame_info(), false) {
         return Ok(false)
     }
     let saves = reg_bit(machine.RAX) | reg_bit(machine.RCX) | reg_bit(machine.R10)
@@ -4323,7 +4330,7 @@ fn settle_ymm(mut y: YmmPlan, live: u64, info: FrameInfo) -> bool {
     for (_, step, _) in view y.exits {
         y.steps[step].last = list.len(y.steps)
     }
-    color_ymm(mut y, live, info)
+    color_ymm(mut y, live, info, true)
 }
 
 fn pair_wanted(mut y: YmmPlan, wants: List[(machine.Loc, u64)], i: u64) -> Option[()] {
@@ -5398,11 +5405,11 @@ fn ymm_runs(
     while let Some(take r) = list.pop(mut rev) {
         let next = r.first
         let end = r.end
-        scan_const_vecs(p, i, pos, next, v3, mut ins, mut scratch, mut runs)?
+        scan_vector_gaps(p, i, pos, next, v3, mut ins, mut scratch, mut runs)?
         ir.push(mut runs, take r)
         pos = end
     }
-    scan_const_vecs(p, i, pos, list.len(p.blocks[i].ops), v3, mut ins, mut scratch, mut runs)?
+    scan_vector_gaps(p, i, pos, list.len(p.blocks[i].ops), v3, mut ins, mut scratch, mut runs)?
     Ok(())
 }
 
@@ -5495,44 +5502,43 @@ fn push_const_bytes(mut data: Bytes, bits: u64) {
 
 // A load and its only reader, with no intervening access or control edge.
 // Reading a smaller element as a dword could fault at the end of the slice.
-fn broadcast_load(
+fn packed_load(
     ops: List[machine.Op],
     j: u64,
     to: u64,
-) -> Option[(u64, machine.Sum, u8, u8, u64)] {
-    let mut at = j
-    let mut dead = 0u64
-    let (src, x, width) = if let machine.LoadAt(dst: r, at: x, width: w, ..) = ops[j] {
-        (r, x, w)
-    } else {
-        let x = if let machine.Field(base: b, offset: offset) = ops[j] {
-            machine.Sum(base: b, index: machine.NO_REG, shift: 0, offset: int.try_narrow(offset)?)
-        } else if let machine.Lea(dst: r, slot: slot) = ops[j] && r == machine.R10 {
-            pack_slot(slot)?
-        } else {
-            return None
-        }
-        at = past_silent(ops, j + 1)
-        if at >= to {
-            return None
-        }
-        dead = reg_bit(machine.R10)
-        if let machine.LoadNarrow(dst: r, width: w, ..) = ops[at] {
-            (r, x, w)
-        } else if let machine.Load(dst: r) = ops[at] {
-            (r, x, 8u8)
-        } else {
-            return None
-        }
+) -> Option[(u64, machine.Sum, u8, u8, u8, u8, u64)] {
+    let (machine.LoadAt(dst: src, at: x, width: width, ..), after) = wide_access(ops, j)? else {
+        return None
     }
-    let use = past_silent(ops, at + 1)
+    if after > j + 1 && past_silent(ops, j + 1) != after - 1 {
+        return None
+    }
+    let use = past_silent(ops, after)
     if use >= to {
         return None
     }
-    let machine.Pack(op: op, count: None, dst: d, left: l, ..) = ops[use] else {
+    let machine.Pack(op: op, count: n, dst: d, left: l, right: r) = ops[use] else {
         return None
     }
-    if l != src || d < 16 {
+    if d < 16 {
+        return None
+    }
+    let mut dead = reg_bit(src) & ~reg_bit(d)
+    if after > j + 1 {
+        dead |= reg_bit(machine.R10)
+    }
+    if width == 16 && l >= 16 && r >= 16 && l != r {
+        let other = if src == r {
+            l
+        } else if src == l && wide_swaps(op) {
+            r
+        } else {
+            return None
+        }
+        let (mm, code) = pair_memory_code(op, n)?
+        return Some((use + 1, x, d - 16, mm, code, 1 | ((~other & 15) << 3), dead))
+    }
+    if l != src || n != None {
         return None
     }
     let code = if width == 4 && op == machine.PackSplatI32 {
@@ -5542,10 +5548,10 @@ fn broadcast_load(
     } else {
         return None
     }
-    Some((use + 1, x, d - 16, code, (dead | reg_bit(src)) & ~reg_bit(d)))
+    Some((use + 1, x, d - 16, 2, code, 0x79, dead))
 }
 
-fn scan_const_vecs(
+fn scan_vector_gaps(
     p: machine.Plan,
     i: u64,
     from: u64,
@@ -5558,15 +5564,9 @@ fn scan_const_vecs(
     let ops = view p.blocks[i].ops
     let mut candidate = false
     for k in from .. to {
-        if let machine.Pack(op: machine.PackJoin, ..) = ops[k] {
+        if let machine.Pack(op: op, ..) = ops[k] && (v3 || op == machine.PackJoin) {
             candidate = true
             break
-        }
-        if v3 {
-            if let machine.Pack(op: machine.PackSplatI32 | machine.PackSplatI64, ..) = ops[k] {
-                candidate = true
-                break
-            }
         }
     }
     if !candidate {
@@ -5576,13 +5576,13 @@ fn scan_const_vecs(
     let mut j = from
     while j < to {
         if v3 {
-            if let Some((end, x, d, code, dead)) = broadcast_load(ops, j, to) {
+            if let Some((end, x, d, mm, code, prefix, dead)) = packed_load(ops, j, to) {
                 if list.is_empty(ins) {
                     find_live_ins(p, mut ins, mut scratch)
                 }
                 if live_at(p, ins, mut tail, i, end) & dead == 0 {
                     let mut a = assembler(p.frame, Cached, true)
-                    ymm_memory(mut a, 2, code, d, 0x79, x)?
+                    ymm_memory(mut a, mm, code, d, prefix, x)?
                     ir.push(
                         mut runs,
                         YmmRun(
@@ -7016,7 +7016,8 @@ fn scan_ymm(
         }
         let test = flags_dead(ops, end - 1)
         let mut run: Option[YmmRun] = None
-        if (stores >= 2 || option.is_some(mask)) && packed >= 2 && (v3 || test) {
+        let fill = v3 && !words && frame && stores >= 8 && stores == list.len(raw)
+        if (stores >= 2 || option.is_some(mask)) && (packed >= 2 || fill) && (v3 || test) {
             if let Some(keeps) = region_keeps(p, i, first, end, raw, words, spills) {
                 if list.is_empty(ins) {
                     find_live_ins(p, mut ins, mut scratch)
