@@ -1195,7 +1195,7 @@
 .endm
 
 # Only a release with give=1 looks whether to give pages back. The others count for it.
-.macro release known=0, give=0, resolved=0, header=0, caller=0
+.macro release known=0, give=0, resolved=0, header=0, caller=0, slab=1
     .if \known == 0
     test rdi, rdi
     je .Ldone\@
@@ -1205,9 +1205,11 @@
     debug_live rdi
 .endif
     mov rax, [rdi]
+    .if \slab
     movzx edx, al
     cmp edx, SLAB_CLASS
     je .Ldone\@
+    .endif
     .if !\resolved
     mov r11d, STATE
     .endif
@@ -2271,7 +2273,7 @@
     pop r11
 .Lheader:
     mov rdi, r9
-    release known=1, resolved=1, header=1
+    release known=1, resolved=1, header=1, slab=0
 .Lempty:
     xor eax, eax
     xor edx, edx

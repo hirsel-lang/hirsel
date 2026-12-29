@@ -1141,6 +1141,7 @@ type MapNear {
     held: u32,
     unused: u32,
     odd: u32,
+    long: Option[u32],
 }
 
 // Taking the key's own high hash bits off a bucket leaves a row index below the capacity only
@@ -1166,6 +1167,11 @@ fn map_near(
     let unused = block(mut l, 0)
     let advance = block(mut l, 0)
     let odd = block(mut l, 0)
+    let long = if map_hash_kind(c, k) == types.STRING {
+        Some(block(mut l, 0))
+    } else {
+        None
+    }
     let raw = read_word(mut l, ptr, 3)
     // Only a fast map has the sign bit, and it always has buckets to read.
     let past = constant(mut l, MAP_FAST_MODE + source.plan.MAP_COMPACT_INDEX + 1)
@@ -1179,7 +1185,7 @@ fn map_near(
         let offset = wrap(mut l, ir.Sub, len, width)
         let fits = compare(mut l, ir.Le, types.U64, offset, width)
         let load_key = block(mut l, 0)
-        branch(mut l, fits, load_key, odd)
+        branch(mut l, fits, load_key, option.unwrap(long))
         l.cur = Some(load_key)
         let (first, last) = byte_pair(mut l, key[0], offset, 8)
         pair = Some((len, offset, first, last))
@@ -1264,6 +1270,7 @@ fn map_near(
         held: held,
         unused: unused,
         odd: odd,
+        long: long,
     ))
 }
 
@@ -1320,7 +1327,7 @@ fn map_walk_body(
     let (
         hash,
         table,
-    ) = map_seek_walk(m, c, mut l, types.U64, v, ptr, [args[1]], found, miss, unlink)?
+    ) = map_seek_walk(m, c, mut l, types.U64, v, ptr, [args[1]], found, miss, unlink, None)?
     l.cur = Some(miss)
     ret(m, c, mut l, [zero])
     l.cur = Some(found)
@@ -2281,7 +2288,7 @@ fn map_remove_op(
         map_walk_call(mut l, MAP_UNLINK, v, ptr, key, near.odd, unlinked, miss)
     } else {
         let found = block(mut l, 4)
-        let (hash, table) = map_seek_walk(m, c, mut l, k, v, ptr, key, found, miss, true)?
+        let (hash, table) = map_seek_walk(m, c, mut l, k, v, ptr, key, found, miss, true, None)?
         l.cur = Some(found)
         let fp = params_of(l, found)
         map_unlink(mut l, ptr, table, field, hash, fp[0], fp[1], fp[2], Some(fp[3]))
@@ -2621,7 +2628,7 @@ fn map_seek(
     miss: u32,
 ) -> Result[(), String] {
     if !is_fast_key(m, c, k) || fast_key_fields(m, c, k) != None {
-        let _ = map_seek_walk(m, c, mut l, k, v, ptr, key, found, miss, false)?
+        let _ = map_seek_walk(m, c, mut l, k, v, ptr, key, found, miss, false, None)?
         return Ok(())
     }
     let near = map_near(m, c, mut l, ptr, (words(m, c, v) + 2) * 8, k, key, false)?
@@ -2631,7 +2638,7 @@ fn map_seek(
     jump0(mut l, miss)
     if map_hash_kind(c, k) == types.STRING {
         l.cur = Some(near.odd)
-        let _ = map_seek_walk(m, c, mut l, k, v, ptr, key, found, miss, false)?
+        let _ = map_seek_walk(m, c, mut l, k, v, ptr, key, found, miss, false, near.long)?
     } else {
         map_walk_call(mut l, MAP_SEEK, v, ptr, key, near.odd, found, miss)
     }
@@ -2652,6 +2659,7 @@ fn map_seek_walk(
     found: u32,
     miss: u32,
     need_bucket: bool,
+    long_entry: Option[u32],
 ) -> Result[(ir.ValueId, MapBlock), String] {
     let field: u32 = ir.narrow(words(m, c, k) + words(m, c, v))
     let early = if l.program.tasks && types.holds_recursive_key(m, c.tys, c.field_ty, k) {
@@ -2659,7 +2667,6 @@ fn map_seek_walk(
     } else {
         None
     }
-    let zero = constant(mut l, 0)
     let search = block(mut l, 0)
     branch_empty(mut l, ptr, miss, search)
     l.cur = Some(search)
@@ -2685,14 +2692,35 @@ fn map_seek_walk(
         close(mut l, ir.Branch(condition: same, yes: yes, no: no))
         l.cur = Some(many)
     }
-    let stride = constant(mut l, (int.widen(field) + 1) * 8)
-    let (hash, table) = if is_fast_key(m, c, k) {
+    let stride_bytes: u64 = (int.widen(field) + 1) * 8
+    let (hash, table) = if let Some(long) = long_entry {
         let (h, indexed, _) = key_hash_for_mode(m, c, mut l, ptr, k, key)?
+        let probe = block(mut l, 2)
+        jump2(mut l, probe, h, indexed)
+        // `map_near` already proved fast compact mode and `len < 8 || len > 16`.
+        l.cur = Some(long)
+        let long_search = block(mut l, 0)
+        branch_empty(mut l, ptr, miss, long_search)
+        l.cur = Some(long_search)
+        let lh = fast_bytes_hash_call(mut l, key[0])
+        let raw_indexed = read_word(mut l, ptr, 3)
+        let index_mask = constant(mut l, MAP_INDEX_MASK)
+        let lindexed = wrap(mut l, ir.BitAnd, raw_indexed, index_mask)
+        jump2(mut l, probe, lh, lindexed)
+        l.cur = Some(probe)
+        let pp = params_of(l, probe)
+        let stride = constant(mut l, stride_bytes)
+        (pp[0], map_table_indexed(mut l, ptr, stride, pp[1]))
+    } else if is_fast_key(m, c, k) {
+        let (h, indexed, _) = key_hash_for_mode(m, c, mut l, ptr, k, key)?
+        let stride = constant(mut l, stride_bytes)
         (h, map_table_indexed(mut l, ptr, stride, indexed))
     } else {
         let h = fixed_or_live_hash(m, c, mut l, k, key, early)
+        let stride = constant(mut l, stride_bytes)
         (h, map_table(mut l, ptr, stride))
     }
+    let zero = constant(mut l, 0)
     map_probe(m, c, mut l, table, hash, k, field, key, miss, found, false, need_bucket, None, zero)?
     Ok((hash, table))
 }
