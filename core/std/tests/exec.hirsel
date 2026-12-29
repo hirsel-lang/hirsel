@@ -49,7 +49,9 @@ fn run_until_escalates_seeded(tasks: Tasks, seed: u64) -> bool waits {
     let Spawned(take proc, _, _, _) = result.unwrap(exec.spawn(e, l))
     let mut child = take proc
     let mut stops = host.stops(parent)
-    let Interrupt = host.next_stop(mut stops) else { return false }
+    let Interrupt = host.next_stop(mut stops) else {
+        return false
+    }
     let stopped = if let Ok(outcome) = std.exec.run_until(mut child, time, deadline, grace) {
         if let (
             Killed,
@@ -505,4 +507,141 @@ fn undying(tasks: Tasks, session: bool) -> bool waits {
     let sent = result.unwrap(task.join(take server))
     result.unwrap(task.join(take driver))
     unknown && finished == 7 + KILL_WAIT_NS && sent.kills == 1 && sent.others == 0
+}
+
+type PipeCase: key + send = EmptyReply | ExtraByte | ZeroFrame | ZeroInput
+
+// Hold the first read until stdin is attempted. A second send would succeed,
+// so retrying a zero write fails the law without hanging the suite.
+fn frame_worker(take served: Served[ExecOp], take scenario: PipeCase) -> u64 waits {
+    let mut port = take served
+    let mut waiting: Option[Call[ExecOp]] = None
+    let mut read: Option[Call[ExecOp]] = None
+    let mut sends = 0u64
+    let mut closed = false
+    let mut header = false
+    while let Some(take call) = provide.next(mut port) {
+        match provide.exec_op(call) {
+            Spawn(..) => {
+                let started: ExecReply = Started(proc: 1, stdin: 2, stdout: 3, stderr: 0)
+                result.unwrap(provide.reply(mut port, take call, provide.exec_reply(started)))
+            },
+            Await(..) => {
+                waiting = Some(take call)
+            },
+            Send(prefix, tail, ..) => {
+                sends += 1
+                let n = if sends == 1 && (scenario == ZeroFrame || scenario == ZeroInput) {
+                    0u64
+                } else {
+                    prefix + tail
+                }
+                result.unwrap(provide.reply(mut port, take call, provide.exec_reply(Count(n))))
+            },
+            Recv(..) => {
+                read = Some(take call)
+            },
+            Signal(..) => {
+                closed = true
+                let _ = provide.reply(mut port, take call, provide.exec_reply(Done))
+            },
+            Released(id: 2, part: Write) => {
+                closed = true
+            },
+            Released(..) => (),
+            Resize(..) => fail("unexpected resize"),
+        }
+        if let Some(take pending) = replace(mut read, None) {
+            let mut r = take pending
+            if scenario == ZeroInput || (closed && scenario == EmptyReply) {
+                let _ = provide.reply(mut port, take r, provide.exec_reply(Count(0)))
+            } else if sends != 0 && !header {
+                let n = if scenario == ZeroFrame {
+                    provide.fill(mut port, mut r, b"\x00\x00\x00\x01")
+                } else {
+                    provide.fill(mut port, mut r, b"\x00\x00\x00\x00")
+                }
+                assert(n == 4)
+                result.unwrap(provide.reply(mut port, take r, provide.exec_reply(Count(n))))
+                header = true
+            } else if header && scenario != EmptyReply {
+                let n = provide.fill(mut port, mut r, b"x")
+                result.unwrap(provide.reply(mut port, take r, provide.exec_reply(Count(n))))
+            } else {
+                read = Some(take r)
+            }
+        }
+        if closed {
+            if let Some(take waiter) = replace(mut waiting, None) {
+                let _ = provide.reply(mut port, take waiter, provide.exec_reply(Ended(Exited(0))))
+            }
+        }
+    }
+    sends
+}
+
+fn check_pipes(tasks: Tasks, scenario: PipeCase, session_by: u64, request_by: u64) waits {
+    let (world, time) = std.sim.world.new(0, 0, 0)
+    let driver = task.spawn(tasks, bytes 0, take world, drive)
+    let (e, port) = provide.exec(bytes 256)
+    let server = task.spawn(tasks, bytes 4096, take port, scenario, frame_worker)
+    let launch = Launch(
+        program: "frames",
+        args: list.new(),
+        env: list.new(),
+        dir: "work",
+        path: "",
+        io: Streams(stdin: Piped, stdout: Piped, stderr: Discard),
+    )
+    if scenario == ZeroInput {
+        let x = result
+            .unwrap(std.exec.exchange(tasks, e, launch, b"abc", bytes 8, bytes 0, time, request_by))
+        let (Refused, 0, None) = (x.input, x.written, x.stop) else {
+            fail("zero input write was retried or counted")
+        }
+    } else {
+        let mut s = result
+            .unwrap(std.exec.open(tasks, e, launch, bytes 8, bytes 0, time, session_by))
+        let reply = std.exec.request(mut s, b"abc", request_by)
+        let at = host.mono_ns(time)
+        if scenario == EmptyReply {
+            assert(list.is_empty(result.unwrap(take reply)))
+            assert(at == std.order.min(1000000, std.order.min(session_by, request_by)))
+        } else {
+            if scenario == ExtraByte {
+                let Error(Unexpected) = reply else {
+                    fail("accepted a surplus byte")
+                }
+            } else {
+                let Error(Pipe(Reset)) = reply else {
+                    fail("zero frame write was retried")
+                }
+            }
+            let Error(Closed) = std.exec.request(mut s, b"", request_by) else {
+                fail("failed session stayed open")
+            }
+        }
+        let _ = std.exec.finish(take s, session_by)
+    }
+    drop(take e)
+    assert(result.unwrap(task.join(take server)) == 1)
+    result.unwrap(task.join(take driver))
+}
+
+@test
+fn empty_reply_probe_obeys_both_deadlines(tasks: Tasks) waits {
+    check_pipes(tasks, EmptyReply, 2000000, 7)
+    check_pipes(tasks, EmptyReply, 7, 2000000)
+    check_pipes(tasks, EmptyReply, 2000000, 3000000)
+}
+
+@test
+fn empty_reply_with_a_surplus_byte_ends_the_session(tasks: Tasks) waits {
+    check_pipes(tasks, ExtraByte, 2000000, 1000000)
+}
+
+@test
+fn zero_writes_stop_both_input_paths(tasks: Tasks) waits {
+    check_pipes(tasks, ZeroInput, 2000000, 1000000)
+    check_pipes(tasks, ZeroFrame, 2000000, 1000000)
 }

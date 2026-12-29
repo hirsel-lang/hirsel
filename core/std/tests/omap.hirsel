@@ -2282,6 +2282,176 @@ fn owned_remove_reuses_nodes() {
     owned_drain_allocates_nothing(boxed_key, same_word)
 }
 
+fn decoded_map(widths: List[u64]) -> std.omap.OMap[Bytes, u64] {
+    let mut lows: List[Bytes] = list.new()
+    let mut leaves: List[Arc[std.omap.Node[Bytes, u64]]] = list.new()
+    for i in 0 .. list.len(widths) {
+        let mut keys: List[Bytes] = list.new()
+        let mut values: List[u64] = list.new()
+        list.push(mut lows, byte_key(i * 32))
+        for j in 0 .. widths[i] {
+            list.push(mut keys, byte_key(i * 32 + j))
+            list.push(mut values, i * 32 + j)
+        }
+        list.push(mut leaves, std.omap.leaf(i + 1, keys, values))
+    }
+    std.omap.from_root(Some(std.omap.branch(5, lows, leaves)))
+}
+
+// Keep the row width constant and increase the charge per decoded key by eight.
+fn decoded_count(m: std.omap.OMap[Bytes, u64]) -> u64 {
+    (std.omap.storage_charge(m, 32, 0) - std.omap.storage_charge(m, 24, 8)) / 8
+}
+
+@test
+fn owned_delete_matches_decoded_minima_and_storage() {
+    let kind: Kind[Bytes, u64] = Kind(key: byte_key, value: same_word, word: same_word)
+    let cases: List[
+        (List[u64], u64, u64),
+    ] = [
+        ([16, 16, 16, 16], 1, 2),
+        ([16, 16, 16, 16], 64, 2),
+        ([24, 16, 16, 16], 33, 2),
+        ([16, 24, 16, 16], 0, 2),
+        ([16, 24, 16, 16], 32, 3),
+        ([16, 24, 16, 16], 33, 4),
+        ([16, 1, 16, 16], 32, 0),
+        ([1, 1, 1, 1], 96, 0),
+    ]
+    for (widths, gone, remaining) in cases {
+        let original = decoded_map(widths)
+        let draft = decoded_map(widths)
+        let mut ids = 5u64
+        let mut owned_ids = 5u64
+        let expected = std.omap.remove(mut ids, original, byte_key(gone))
+        let actual = std.omap.remove_owned(mut owned_ids, take draft, byte_key(gone))
+        assert(ids == owned_ids && same_map(expected, actual, kind))
+        assert(decoded_count(original) == 4 && has_u64(original, byte_key(gone), gone))
+        assert(missing_u64(actual, byte_key(gone)))
+        assert(decoded_count(expected) == remaining && decoded_count(actual) == remaining)
+        assert(charge_ok(actual, 24, 8) && charge_ok(expected, 24, 8))
+        assert(std.omap.storage_charge(actual, 24, 8) == std.omap.storage_charge(expected, 24, 8))
+    }
+}
+
+fn overwrite_flat_key[V: shareable + send](kind: Kind[u64, V]) {
+    let value = kind.value
+    let word = kind.word
+    let mut ids = 0u64
+    let mut owned_ids = 0u64
+    let mut kept: std.omap.OMap[u64, V] = std.omap.new()
+    let mut owned: std.omap.OMap[u64, V] = std.omap.new()
+    for i in 0u64 .. 32 {
+        let (take a, _) = std.omap.insert(mut ids, kept, whole_key(i), value(i))
+        let (take b, _) = std.omap.insert_owned(mut owned_ids, take owned, whole_key(i), value(i))
+        kept = take a
+        owned = take b
+    }
+    for i in 0u64 .. 32 {
+        let k = whole_key(i)
+        let (take a, take old) = std.omap.insert(mut ids, kept, k, value(i + 100))
+        let (
+            take b,
+            take prior,
+        ) = std.omap.insert_owned(mut owned_ids, take owned, k, value(i + 100))
+        kept = take a
+        owned = take b
+        assert(word(std.omap.replaced_value(option.unwrap(take old))) == i)
+        assert(word(std.omap.replaced_value(option.unwrap(take prior))) == i)
+        assert(same_map(kept, owned, kind))
+        let leaf = option.unwrap(std.omap.root(owned))
+        assert(option.unwrap(std.omap.node_key(leaf, i)) == k)
+        assert(word(option.unwrap(std.omap.node_value(leaf, i))) == i + 100)
+    }
+}
+
+@test
+fn equal_key_overwrites_match_for_flat_and_shared_values() {
+    overwrite_flat_key(whole_kind())
+    overwrite_flat_key(Kind(key: whole_key, value: text_value, word: text_word))
+}
+
+// Narrow intermediate levels let a four-row subtree reach the spill.
+fn cursor_half(mut id: u64, depth: u64, first: u64) -> Arc[std.omap.Node[u64, u64]] {
+    if depth == 0 {
+        id += 1
+        return std.omap.leaf(id, [first], [first + 100])
+    }
+    let left = cursor_half(mut id, depth - 1, first)
+    if depth > 2 {
+        id += 1
+        return std.omap.branch(id, [first], [take left])
+    }
+    let mid = first + (1u64 << (depth - 1))
+    let right = cursor_half(mut id, depth - 1, mid)
+    id += 1
+    std.omap.branch(id, [first, mid], [take left, take right])
+}
+
+@test
+fn cursor_crosses_inline_and_spilled_frames_in_both_directions() {
+    for depth in 8u64 .. 12 {
+        let mut id = 0u64
+        let left = cursor_half(mut id, depth - 1, 0)
+        let right = cursor_half(mut id, depth - 1, 4)
+        let root = std.omap.branch(id + 1, [0, 4], [take left, take right])
+        let m = std.omap.from_root(Some(take root))
+        assert(std.omap.node_level(option.unwrap(std.omap.root(m))) == depth)
+        let mut up = std.omap.range(m, Excluded(0), Included(6))
+        let mut down = std.omap.range_reverse(m, Included(1), Excluded(7))
+        drop(take m)
+        for i in 1u64 .. 7 {
+            assert(std.omap.next(mut up) == Some((i, 100 + i)))
+            assert(std.omap.next(mut down) == Some((7 - i, 107 - i)))
+        }
+        assert(std.omap.next(mut up) == None && std.omap.next(mut down) == None)
+    }
+}
+
+@test
+fn sorted_sweep_joins_short_neighbours_at_occupancy_boundaries() {
+    let mut keys: List[u64] = list.new()
+    for i in 0u64 .. 96 {
+        list.push(mut keys, i)
+    }
+    let mut ids = 0u64
+    let m = std.omap.from_sorted(mut ids, keys, keys)
+    for (
+        middle,
+        last,
+        left,
+        right,
+    ) in [
+        (14u64, 16u64, 31u64, 0u64),
+        (14u64, 17u64, 32u64, 0u64),
+        (14u64, 18u64, 16u64, 17u64),
+        (15u64, 16u64, 16u64, 16u64),
+        (15u64, 15u64, 31u64, 0u64),
+    ] {
+        let keep = [1u64, middle, last]
+        let mut gone: List[u64] = list.new()
+        let mut expected: List[(u64, u64)] = list.new()
+        for i in keys {
+            if i % 32 < keep[i / 32] {
+                list.push(mut expected, (i, i))
+            } else {
+                list.push(mut gone, i)
+            }
+        }
+        let after = std.omap.remove_sorted(mut ids, m, gone)
+        assert(equal(after, expected) && charge_ok(after, 8, 8))
+        let root = option.unwrap(std.omap.root(after))
+        assert(nodes(root, true))
+        if right == 0 {
+            assert(std.omap.node_level(root) == 0 && std.omap.node_count(root) == left)
+        } else {
+            assert(std.omap.node_level(root) == 1 && std.omap.node_count(root) == 2)
+            assert(std.omap.node_count(option.unwrap(std.omap.node_child(root, 0))) == left)
+            assert(std.omap.node_count(option.unwrap(std.omap.node_child(root, 1))) == right)
+        }
+    }
+}
+
 // Verify leaf_find and upper_child across every leaf size 1..32 and branch fanout 2..32
 // using lexicographic Bytes keys, including exact separator boundaries.
 @test

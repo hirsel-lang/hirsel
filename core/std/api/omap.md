@@ -24,7 +24,7 @@ Splits and merges copy or move flat entries and share row holders. Resources fai
 Versions are sendable; last-holder release frees unreachable nodes and payloads
 through the existing constant-stack Arc worklist.
 
-`insert(mut ids,m,k,v)` and `remove(mut ids,m,k)` path-copy, split, merge or
+`insert(mut ids,m,take k,take v)` and `remove(mut ids,m,k)` path-copy, split, merge or
 redistribute O(log n) nodes, at most 32 holders per node. `ids` is the writer's
 last issued u64, shared across all branches. Every new node receives the next
 id after its children; an exhausted counter raises checked Overflow. Both forms
@@ -33,9 +33,10 @@ may consume ids, which must never be reused. Insertion moves the key and value
 into the leaf's lists or into one shared row.
 
 `remove_sorted(mut ids,m,keys)` removes every key of a strictly increasing
-list in one pass and borrows m. A node on the path of several removed keys is
-rebuilt once and then joined to a short neighbour at most once. Each changed
-leaf uses a removal mask to copy contiguous runs of surviving entries in order.
+list in one pass and borrows m. Each changed leaf uses a removal mask to copy
+contiguous runs of surviving entries in order. At each level `join_level`
+merges or redistributes short neighbours as it packs the surviving siblings.
+The last packed node may be joined again when the next sibling is short.
 Absent keys are ignored. When all are absent the result shares m's root and
 issues no ids. Capacity leaves m valid.
 
@@ -50,14 +51,17 @@ their shared separator block while boundaries stay unchanged and rebuild it when
 Capacity consumes the draft m. Keep an independent snapshot for rollback.
 Every held version and its node ids stay unchanged.
 
-`remove_owned(mut ids,take m,k)` is the consuming delete. It issues the ids and
-builds the shape `remove` does. Unique nodes on the search path are edited in
-place through `arc.with_unique`, and a short node trades or joins entries in
-place with a unique sibling. When every node it touches is unique, only a list
-that must grow or a shared separator block allocates. A shared node is path
-copied, and a short node beside a shared sibling is rebuilt with it, so every
-held version stays unchanged. A missing key issues no id. Capacity consumes the
-draft m. Keep an independent snapshot for rollback.
+`remove_owned(mut ids,take m,k)` consumes the map and produces the same ids,
+shape and separators as `remove`. While the tree contains decoded separators,
+it calls `remove` to match both the separator holders and the list capacities
+charged to the result.
+
+Otherwise it edits unique nodes on the search path through `arc.with_unique`.
+A short node trades or joins entries in place with a unique sibling. When
+every touched node is unique, only a list that must grow or a shared separator
+block allocates. A shared node is path copied, and a short node beside a shared
+sibling is rebuilt with it. Held versions stay unchanged. A missing key issues
+no id. Capacity consumes the draft m. Keep an independent snapshot for rollback.
 
 Both insert forms return `(map, Option[Replaced[K,V]])`. New keys return
 `None`. Replacements return the value that was stored before the update, from
@@ -75,10 +79,12 @@ uninterested in the entry can drop the second tuple field.
 | remove_owned | taken | new map | draft consumed | in-place edits through arc.with_unique |
 
 `range(m, lower, take upper)` accepts `Unbounded`, `Included(k)` or
-`Excluded(k)` endpoints and returns an owned, sendable `Cursor`. It reserves one
-Arc frame per level, seeks recursively in O(log n), and pins the version from
-which it was made. `range_reverse(m, take lower, upper)` seeks from the upper
-bound and walks the same interval in descending order. `next(mut cursor)`
+`Excluded(k)` endpoints and returns an owned, sendable `Cursor` that pins its
+version. Its `CursorPath` holds eight ancestor frames inline. Deeper trees
+reserve space for the remaining frames once. The cursor seeks in O(log n)
+and uses iterative loops for both seeking and walking between leaves.
+`range_reverse(m, take lower, upper)` seeks from the upper bound and walks the
+same interval in descending order. `next(mut cursor)`
 returns `Option[(K, V)]`. It copies just that row. A raised Capacity leaves
 the row unconsumed. Traversing k rows costs O(k + log n) node work and the cost
 of copying their payloads. Inverted bounds yield an empty cursor. A cursor
@@ -107,15 +113,23 @@ those payloads again. Consuming updates reserve spare leaf slots explicitly; fan
 Checkpoint views expose keys and values independently of how a leaf holds them.
 
 A checkpoint cutoff can skip a whole subtree whose id is already persisted.
-`leaf(id,take keys,take values)` and `branch(id,take low_keys,take children)`
-construct decoded nodes with recorded ids, without rechecking tree invariants.
-The decoder must provide the documented shape. On Capacity they return their
-input lists. `from_root(take optional_root)` publishes them in O(1). Loading is
-eager and bottom-up, O(n) nodes plus payload bytes. There are no disk, codec or
-unloaded-child operations in omap.
+`leaf(id,keys,values)` and `branch(id,low_keys,children)` borrow the input
+lists and construct decoded nodes with recorded ids, without rechecking tree
+invariants. The decoder must provide the documented shape. Capacity leaves the
+input lists unchanged. `from_root(take optional_root)` publishes the tree in
+O(1). Loading is eager and bottom-up, O(n) nodes plus payload bytes. There are
+no disk, codec or unloaded-child operations in omap.
 
 `from_sorted(mut ids,keys,values)` builds bottom-up in O(n) payload work without
 path copies. Its borrowed input lists stay unchanged on Capacity. Like the
 node constructors, callers supply the invariant: strictly increasing keys
 and equally many values. It balances the last groups to retain minimum
 occupancy 16, stamps children before parents, and preserves the same node views.
+
+`graft(mut ids,base,lo,hi,replacement)` replaces `[lo, hi)` with a sorted tree
+whose keys are all in that interval. Both trees are borrowed. Unchanged subtrees
+stay shared. The caller supplies ids after every root it passes. Fresh paths
+receive new ids and Capacity leaves the input trees valid.
+
+`scan_storage_charge(m,key_bytes,value_bytes)` traverses a tree without allocation
+and computes the same MEM-24 total as the cached `storage_charge` in O(n) node work.
