@@ -1702,6 +1702,8 @@ type YmmPlan {
     shuffle: bool,
     apart_reads: bool,
     exits: List[(machine.Loc, u64, u8)],
+    // The register receiving the byte sign bits of the last pair, when the region ends in a mask.
+    mask: Option[u8],
     // The constants the region leaves in word registers.
     words: List[(u8, u64)],
 }
@@ -2927,6 +2929,13 @@ fn byte_rotation(halves: List[HalfValue], x: u64) -> Option[(u64, u8)] {
     None
 }
 
+fn loaded_pair(y: YmmPlan, l: u64, h: u64) -> bool {
+    if let (ReadHalf(x, _), ReadHalf(z, _)) = (y.halves[l], y.halves[h]) {
+        return adjacent_halves(x, z)
+    }
+    false
+}
+
 fn pair_halves(mut y: YmmPlan, lo: u64, hi: u64, depth: u64) -> Option[u64] {
     if let Some(i) = ir.map_get(y.pairs, (lo, hi)) {
         return Some(i)
@@ -2999,6 +3008,11 @@ fn pair_halves(mut y: YmmPlan, lo: u64, hi: u64, depth: u64) -> Option[u64] {
                 let left = pair_halves(mut y, al, bl, depth + 1)?
                 let right = pair_halves(mut y, ar, br, depth + 1)?
                 ymm_step(mut y, DotBytes, left, right)
+            } else if n == None && wide_swaps(op) && loaded_pair(y, a, c) && !loaded_pair(y, b, d) {
+                // Put the load beside its consumer, where the memory operand goes.
+                let l = pair_halves(mut y, b, d, depth + 1)?
+                let r = pair_halves(mut y, a, c, depth + 1)?
+                ymm_step(mut y, ComputePair(op, n), l, r)
             } else {
                 let l = if a == NO_YMM {
                     NO_YMM
@@ -3758,6 +3772,9 @@ fn ymm_body(mut a: Asm, at: At, y: YmmPlan, test: bool) -> Result[List[YmmMend],
     for (r, bits) in view y.words {
         mov_imm(mut a, bits > 0xFFFFFFFF, r, bits)?
     }
+    if let Some(d) = y.mask {
+        ymm_mask(mut a, machine.PackMaskI8, d, y.steps[list.len(y.steps) - 1].reg)?
+    }
     for (to, value, half) in view y.exits {
         if let machine.Slot(s) = to {
             keep_half(mut a, at, s, y.steps[value].reg, half)?
@@ -3864,6 +3881,7 @@ fn repeated_sse2(mut a: Asm, at: At, y: YmmPlan, live: u64) -> Result[bool, Enco
         shuffle: false,
         apart_reads: false,
         exits: [],
+        mask: None,
         words: [],
     )
     if !color_ymm(mut kernel, live, no_frame_info()) {
@@ -3960,6 +3978,46 @@ const YMM_CLEAR: u64 = 3
 // so it gains only the moves saved and pays the entry again: a region 8 shorter costs it 7 cycles.
 const YMM_TURN: u64 = 12
 
+fn ymm_fallback(
+    mut a: Asm,
+    p: machine.Plan,
+    at: At,
+    y: YmmPlan,
+    sunk: List[machine.Op],
+    raw: List[machine.Op],
+    live: u64,
+) -> Result[(), EncodeFault] {
+    probe_cmp(mut a, native.AVX2_PROBE, 1)?
+    insn(mut a, b"\x0f\x84")?
+    let fallback = list.len(a.bytes)
+    le32(mut a, 0)?
+    avx2_probe(mut a)?
+    jump_back(mut a, 0)?
+    patch_stub(mut a, at, fallback, 0)?
+    for o in view sunk {
+        op(mut a, p, at, o)?
+    }
+    if !repeated_sse2(mut a, at, y, live)? {
+        for o in view raw {
+            op(mut a, p, at, o)?
+        }
+    }
+    // The caller takes the region's bytes alone, so its stubs are closed here.
+    let stubs = replace(mut a.lookups, [])
+    if !list.is_empty(stubs) {
+        insn(mut a, b"\xe9")?
+        let over = list.len(a.bytes)
+        le32(mut a, 0)?
+        for s in stubs {
+            patch_stub(mut a, at, s.field, 0)?
+            close_lookup(mut a, s)?
+            jump_back(mut a, s.back)?
+        }
+        patch_stub(mut a, at, over, 0)?
+    }
+    Ok(())
+}
+
 fn ymm_code(
     p: machine.Plan,
     at: At,
@@ -3992,6 +4050,23 @@ fn ymm_code(
             ymm_mends(mut a, at, mends)?
             patch_stub(mut a, at, over, 0)?
         }
+    } else if option.is_some(y.mask) {
+        // Put short mask sequences last so the guarded path pays only one branch.
+        probe_cmp(mut a, native.AVX2_PROBE, 3)?
+        insn(mut a, b"\x0f\x84")?
+        let fast = list.len(a.bytes)
+        le32(mut a, 0)?
+        ymm_fallback(mut a, p, at, y, sunk, raw, live)?
+        insn(mut a, b"\xe9")?
+        let done = list.len(a.bytes)
+        le32(mut a, 0)?
+        patch_stub(mut a, at, fast, 0)?
+        let start = list.len(a.insns)
+        let _ = ymm_body(mut a, at, y, false)?
+        if list.len(a.insns) - start + 2 + clear >= list.len(halves.insns) {
+            return Ok(None)
+        }
+        patch_stub(mut a, at, done, 0)?
     } else {
         probe_cmp(mut a, native.AVX2_PROBE, 3)?
         insn(mut a, b"\x0f\x85")?
@@ -4007,34 +4082,7 @@ fn ymm_code(
         le32(mut a, 0)?
         ymm_mends(mut a, at, mends)?
         patch_stub(mut a, at, slow, 0)?
-        probe_cmp(mut a, native.AVX2_PROBE, 1)?
-        insn(mut a, b"\x0f\x84")?
-        let fallback = list.len(a.bytes)
-        le32(mut a, 0)?
-        avx2_probe(mut a)?
-        jump_back(mut a, 0)?
-        patch_stub(mut a, at, fallback, 0)?
-        for o in view sunk {
-            op(mut a, p, at, o)?
-        }
-        if !repeated_sse2(mut a, at, y, live)? {
-            for o in view raw {
-                op(mut a, p, at, o)?
-            }
-        }
-        // The caller takes the region's bytes alone, so its stubs are closed here.
-        let stubs = replace(mut a.lookups, [])
-        if !list.is_empty(stubs) {
-            insn(mut a, b"\xe9")?
-            let over = list.len(a.bytes)
-            le32(mut a, 0)?
-            for s in stubs {
-                patch_stub(mut a, at, s.field, 0)?
-                close_lookup(mut a, s)?
-                jump_back(mut a, s.back)?
-            }
-            patch_stub(mut a, at, over, 0)?
-        }
+        ymm_fallback(mut a, p, at, y, sunk, raw, live)?
         patch_stub(mut a, at, done, 0)?
     }
     Ok(Some(YmmRun(
@@ -4418,6 +4466,48 @@ fn splats_word(o: machine.Op) -> bool {
     false
 }
 
+// The last use of a pair may be a scalar mask instead of two stores.
+// The upper mask and the flags of the final OR must both die here.
+type MaskEnd: plain {
+    lo: u8,
+    hi: u8,
+    dst: u8,
+    temp: u8,
+    end: u64,
+}
+
+fn mask_end(ops: List[machine.Op], start: u64) -> Option[MaskEnd] {
+    let mut at = start
+    let a = next_op(ops, mut at)?
+    let machine.Pack(op: machine.PackMaskI8, dst: d, left: l, ..) = ops[a] else {
+        return None
+    }
+    let b = next_op(ops, mut at)?
+    let machine.Pack(op: machine.PackMaskI8, dst: s, left: h, ..) = ops[b] else {
+        return None
+    }
+    let c = next_op(ops, mut at)?
+    let machine.ShiftImm(op: machine.ShiftLeft, dst: t, count: 16) = ops[c] else {
+        return None
+    }
+    let k = next_op(ops, mut at)?
+    let machine.Arith(op: machine.Or, dst: x, src: y) = ops[k] else {
+        return None
+    }
+    if d == s
+        || d >= 16
+        || s >= 16
+        || l < 16
+        || h < 16
+        || s != t
+        || x != d
+        || y != s
+        || !flags_dead(ops, k) {
+        return None
+    }
+    Some(MaskEnd(lo: l, hi: h, dst: d, temp: s, end: at))
+}
+
 fn ymm_schedule(
     raw: List[machine.Op],
     live: u64,
@@ -4425,6 +4515,7 @@ fn ymm_schedule(
     shuffle: bool,
     words: bool,
     info: FrameInfo,
+    mask: Option[MaskEnd],
 ) -> Option[YmmPlan] {
     let mut y = YmmPlan(
         halves: [],
@@ -4435,6 +4526,7 @@ fn ymm_schedule(
         shuffle: shuffle,
         apart_reads: !info.loops,
         exits: [],
+        mask: None,
         words: [],
     )
     // A constant is made again wherever a pair needs it, so nothing else may read its register.
@@ -4976,7 +5068,18 @@ fn ymm_schedule(
     if scalars & live != 0 {
         return None
     }
-    finish_group(mut y, mut regs, stores, false, written & live, kept)?
+    if let Some(m) = mask {
+        if written & live != 0
+            || !list.is_empty(kept)
+            || live & reg_bit(m.temp) != 0
+            || scalars & (reg_bit(m.lo) | reg_bit(m.hi)) != 0 {
+            return None
+        }
+        let _ = pair_halves(mut y, regs[int.widen(m.lo)], regs[int.widen(m.hi)], 0)?
+        y.mask = Some(m.dst)
+    } else {
+        finish_group(mut y, mut regs, stores, false, written & live, kept)?
+    }
     for r in 0u8 .. 16 {
         if let Some(n) = bits[int.widen(r)] && live & reg_bit(r) != 0 {
             ir.push(mut y.words, (r, n))
@@ -6726,9 +6829,18 @@ fn scan_ymm(
         }
         j = end
         list.truncate(mut raw, kept)
+        let mask = if !words && stores == 0 && !spills && !mixed && packed >= 2 {
+            mask_end(ops, end)
+        } else {
+            None
+        }
+        let before_mask = end
+        if let Some(m) = mask {
+            end = m.end
+        }
         let test = flags_dead(ops, end - 1)
         let mut run: Option[YmmRun] = None
-        if stores >= 2 && packed >= 2 && (v3 || test) {
+        if (stores >= 2 || option.is_some(mask)) && packed >= 2 && (v3 || test) {
             if let Some(keeps) = region_keeps(p, i, first, end, raw, words, spills) {
                 if list.is_empty(ins) {
                     find_live_ins(p, mut ins, mut scratch)
@@ -6743,7 +6855,12 @@ fn scan_ymm(
                     info.isolated = false
                 }
                 let turned = frame && shuffle && stores > 2
-                if let Some(take y) = ymm_schedule(raw, live, keeps, turned, words, info) {
+                if let Some(take y) = ymm_schedule(raw, live, keeps, turned, words, info, mask) {
+                    for k in before_mask .. end {
+                        if !silent(ops[k]) {
+                            ir.push(mut raw, ops[k])
+                        }
+                    }
                     let start = if stores > 2 {
                         sunk_from(p, i, free, first, end, raw, mut ins, mut scratch)
                     } else {
@@ -6762,6 +6879,7 @@ fn scan_ymm(
         }
         if let Some(take run) = run {
             free = run.end
+            j = free
             ir.push(mut runs, take run)
         } else if mixed && end > plain_mixed {
             j = first
