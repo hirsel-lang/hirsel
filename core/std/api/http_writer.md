@@ -12,6 +12,7 @@ absolute deadline and applicable stop and authorization guards. See
 The guarded writers take the reply's release gate as `release`. They check it after every
 wait and directly before each send until one byte has left, and a blocked first send returns
 every 100 ms to check again. A superseded reply returns with `started` false and no byte sent.
+A `forwarded` gate is checked until the first send only, and that send sets `started`.
 
 `append_field` validates the field name and value (refusing CR/LF, control bytes,
 invalid token names, and leading/trailing whitespace with `HeaderInvalid`) and

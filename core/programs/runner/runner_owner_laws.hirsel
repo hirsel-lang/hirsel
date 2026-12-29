@@ -1880,6 +1880,162 @@ fn front_sessions_keep_credit_and_writes_with_their_exchange(
     Ok(())
 }
 
+type SupersededExchange: send {
+    exchanges: Receiver[std.http.Exchange],
+    clock: Clock,
+    tasks: Tasks,
+    round: Latest[std.http.ReleaseRound],
+    fence: Latest[std.http.ReleaseFence],
+}
+
+type SupersededGate: send {
+    round: Latest[std.http.ReleaseRound],
+    fence: Latest[std.http.ReleaseFence],
+}
+
+fn superseded_exchange_reply(
+    _req: std.http.Request,
+    _scratch: Region,
+    mut _out: std.http.Responder,
+    gate: SupersededGate,
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let mut body: Bytes = list.with_capacity(300u64)
+    list.fill(mut body, 300u64, b'x')
+    let mut reply = std.http.response(200u16, take body, false)?
+    std.http.guard_response(mut reply, gate.round, gate.fence, 1u64, 3u64)
+    Ok(Reply(take reply))
+}
+
+fn serve_superseded_exchange(take job: SupersededExchange) waits {
+    let SupersededExchange(
+        exchanges: take exchanges,
+        clock,
+        tasks,
+        round: take round,
+        fence: take fence,
+    ) = take job
+    let mut routes: std.router.Builder[SupersededGate] = std.router.builder()
+    result
+        .unwrap(std.router.add(
+        mut routes,
+        "GET",
+        "/value",
+        std.router.raw(superseded_exchange_reply),
+    ))
+    let (
+        published,
+        _table,
+    ): (Sender[List[(String, String)]], Receiver[List[(String, String)]]) = channel.new(1u64)
+    result
+        .unwrap(std.http.serve_connection_ingress(
+        Exchanges(take published, take exchanges, None),
+        clock,
+        tasks,
+        http_law_log(),
+        http_law_config(),
+        result.unwrap(std.router.build(take routes)),
+        1024u64,
+        fn() -> std.http.ConnectionPlan[SupersededGate, ()] {
+            std.http.ConnectionPlan(
+                state: SupersededGate(round: latest.handle(round), fence: latest.handle(fence)),
+                retire: None,
+            )
+        },
+        fn(_s: SupersededGate, _e: std.http.RequestEnd) {},
+        fn(_r: ()) -> bool {
+            false
+        },
+        fn(take _r: ()) {},
+        fn(_k: u64, _c: Option[()]) -> Option[std.upgrade.Session[()]] {
+            None
+        },
+        None,
+    ))
+}
+
+// The Front sends a write on before its receipt comes, so a release that passes the reply
+// meanwhile can no longer take it back.
+@test
+fn front_finishes_a_reply_superseded_before_its_first_receipt(tasks: Tasks, clock: Clock) waits {
+    let LawFrontService(
+        network,
+        service: take service,
+        deliverer: take control,
+        events,
+        notices: take notices,
+    ) = law_front_service(tasks, 64u64, 0u64, 2u64)
+    let mut control_input = take control
+    open_law_front(mut control_input, 1u64, list.new())
+    let round = latest.new(arc.new(std.http.ReleaseRound(at: 1u64)))
+    let fence = latest.new(arc.new(std.http.ReleaseFence(prior: 0u64, latest: 1u64)))
+    let (
+        exchanges,
+        incoming,
+    ): (Sender[std.http.Exchange], Receiver[std.http.Exchange]) = channel.new(1u64)
+    let server = task.spawn(
+        tasks,
+        bytes 4194304u64,
+        SupersededExchange(
+            exchanges: take incoming,
+            clock,
+            tasks,
+            round: latest.handle(round),
+            fence: latest.handle(fence),
+        ),
+        serve_superseded_exchange,
+    )
+    let notice = std.http.ExchangeNotice(
+        session: 1u64,
+        responses: take notices,
+        acknowledge: acknowledge_front_decision,
+        whole_max: 0u64,
+        reply: queue_front_final,
+    )
+    let exchange = std.http.Exchange(
+        peer: std.net.localhost(8000u16),
+        target: std.http.ExchangeTarget(
+            method: std.http.copy_bytes(b"GET"),
+            target: std.http.copy_bytes(b"/value"),
+            notice: take notice,
+        ),
+        stream: result.unwrap(front_virtual_socket(network)),
+        accepted_ns: host.mono_ns(clock),
+    )
+    assert(result.is_ok(channel.send(exchanges, take exchange)))
+    let Credit(1u64, _) = result.unwrap(channel.receive(events)) else {
+        fail("the server never read its exchange")
+    }
+    let ask = b"GET /value HTTP/1.1\r\nHost: a\r\n\r\n"
+    send_law_front_frame(mut control_input, Chunk([(1u64, list.len(ask))], clone(ask)))
+    let mut seen: Bytes = list.new()
+    let until = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 5000u64))
+    let mut whole = false
+    while !whole {
+        let message = result.unwrap(channel.receive_until(events, until))
+        if let Close(..) = message {
+            fail("the reply ended after the client had its first bytes")
+        }
+        let Frames(_, part) = view message else {
+            continue
+        }
+        if list.is_empty(seen) {
+            let next = std.http.ReleaseFence(prior: 2u64, latest: 2u64)
+            latest.publish(fence, arc.new(take next))
+            // Longer than the 100 ms after which a blocked first send is checked again.
+            host.sleep_until(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 250u64))
+        }
+        list.append(mut seen, part)
+        send_law_front_frame(mut control_input, Written(1u64, list.len(part)))
+        if let Some(head) = list.find_bytes(seen, 0u64, b"\r\n\r\n") {
+            whole = list.len(seen) == head + 304u64
+        }
+    }
+    assert(list.starts_with(seen, b"HTTP/1.1 200 "))
+    let _ = std.task.cancel_join(take server)
+    let _ = take control_input
+    result.unwrap(task.join(take service))
+}
+
 type RepeatedFrontWrite: send {
     stream: Socket,
     clock: Clock,
