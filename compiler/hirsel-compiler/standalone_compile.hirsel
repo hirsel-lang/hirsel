@@ -363,7 +363,7 @@ fn compile_with_sources(
             return Error(EmptyMembers)
         }
         if s.recording {
-            recording_references(link, c, option.is_some(foreign), grants)?
+            recording_references(link, s, m, c, option.is_some(foreign), grants)?
             if c.bindings.unit_pool {
                 recording_units(m, c, link)?
             }
@@ -686,33 +686,89 @@ fn recording_has_process_grant(grants: List[native.Grant]) -> bool {
     false
 }
 
+// A callback copy can be the only linked version of its function. Finalizers have
+// their own helpers. A generic instance has its own checked body.
+fn recording_process_body(
+    s: native.Session,
+    m: source.syntax.Module,
+    c: check.Checked,
+    sym: member.Symbol,
+) -> Option[source.syntax.ExprId] {
+    let member.Function(id) = sym else {
+        return None
+    }
+    let mut i: u64 = int.widen(id)
+    if i >= list.len(c.signatures) {
+        let slot = native.function_place(s.places, s.inputs.index, sym)?
+        let native.Helper(
+            action: action,
+            ty: ty,
+        ) = native.input_definition(s.inputs.rows[slot]) else {
+            return None
+        }
+        if lower.is_finalizer_helper(action) {
+            let types.RecordOf(r) = c.tys[int.widen(ty)] else {
+                return None
+            }
+            let dropper = m.records[int.widen(r)].finalizer?
+            return Some(dropper.body)
+        }
+        if !lower.is_callback_variant(action) {
+            return None
+        }
+        i = int.widen(ty)
+    }
+    if i < list.len(m.functions) && !check.signature_only(m.functions[i]) {
+        return Some(m.functions[i].body)
+    }
+    if i >= list.len(m.functions) && i < list.len(c.signatures) {
+        return Some(c.lifted[i - list.len(m.functions)].body)
+    }
+    None
+}
+
+// Process ID queries and signals share an adapter. The inliner excludes these
+// host calls, so inspect the checked operations of the adapter's linked caller.
+fn recording_process_calls(
+    s: native.Session,
+    m: source.syntax.Module,
+    c: check.Checked,
+    sym: member.Symbol,
+) -> Result[(), Fault] {
+    let Some(body) = recording_process_body(s, m, c, sym) else {
+        return Error(CompileFailed(reason: "missing recording process caller"))
+    }
+    for e in check.body_expressions(m, body) {
+        let i: u64 = int.widen(e)
+        if c.kind[i] == check.HOST_CALL
+            && (
+                c.target[i] == check.STOPS
+                    || c.target[i] == check.NEXT_STOP
+                    || c.target[i] == check.END_BY
+            ) {
+            return Error(CompileFailed(reason: "recording refuses process signals"))
+        }
+    }
+    Ok(())
+}
+
 // `contained` says that the image holds foreign code and can enter only contained modules.
 fn recording_references(
     link: layout.Link,
+    s: native.Session,
+    m: source.syntax.Module,
     c: check.Checked,
     contained: bool,
     grants: List[native.Grant],
 ) -> Result[(), Fault] {
-    // The host's Process is admitted for ID queries only: a tape cannot reproduce the wait
-    // for its signals. A provided Process takes its stops from the program itself.
-    if recording_has_process_grant(grants) {
-        for i in 0u64 .. list.len(c.kind) {
-            if c.kind[i] == check.HOST_CALL
-                && (
-                    c.target[i] == check.STOPS
-                        || c.target[i] == check.NEXT_STOP
-                        || c.target[i] == check.END_BY
-                ) {
-                return Error(CompileFailed(reason: "recording refuses process signals"))
-            }
-        }
-    }
+    let host_process = recording_has_process_grant(grants)
     let units = c.bindings.unit_pool
     let stdout = check.served_has(c.served, check.ServedStreams)
     let routines = direct.runtime_names()
     let adapters = direct.task_names()
     let decimals = direct.FIRST_RUNTIME + ir.narrow(list.len(routines))
     for item in link.members {
+        let mut check_process = host_process
         let reports = if let member.Function(id) = item.header.origin {
             lower.entry_member(id)
         } else {
@@ -815,7 +871,14 @@ fn recording_references(
                 // Local servers and their clients run again on the recorded turns.
                 // The helper signature check excludes passing a port to another unit.
                 match name {
-                    "task_cores_io" | "task_parallelism_io" | "task_provide_process" => continue,
+                    "task_cores_io" | "task_parallelism_io" => continue,
+                    "task_provide_process" => {
+                        if check_process {
+                            recording_process_calls(s, m, c, item.header.origin)?
+                            check_process = false
+                        }
+                        continue
+                    }
                     "task_host_dir_entry" if recording_has_dir_grant(grants) => continue,
                     "task_provide_stdout"
                         | "task_provide_dir"
