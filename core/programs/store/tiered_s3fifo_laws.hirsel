@@ -876,7 +876,9 @@ fn test_s3fifo_ghost_capacity_survives_tombstones() -> Result[(), Error] waits {
     pager.s3fifo_ghost(mut policy, 100u64)
     for key in 0u64 .. 4 {
         pager.s3fifo_ghost(mut policy, key)
-        let _ = map.remove(mut policy.ghost_numbers, key)
+        pager.s3fifo_admit(mut policy, key, 1, key)?
+        assert(policy.small_slots == 0)
+        assert(pager.s3fifo_forget(mut policy, key) == Some(1))
     }
     for key in 200u64 .. 203 {
         pager.s3fifo_ghost(mut policy, key)
@@ -884,7 +886,7 @@ fn test_s3fifo_ghost_capacity_survives_tombstones() -> Result[(), Error] waits {
     if map.len(policy.ghost_numbers) != 4 || !map.contains(policy.ghost_numbers, 100u64) {
         fail("ghost tombstones consumed live ghost capacity")
     }
-    if pager.tiered_fifo_len(policy.ghosts) > 4 {
+    if list.len(policy.ghosts) > 4 {
         fail("ghost queue retained tombstones")
     }
     Ok(())
@@ -968,6 +970,227 @@ fn test_s3fifo_overlap_refresh_before_eviction() -> Result[(), Error] waits {
             fail("L62(f): unexpected cache accounting after evicting one live frame")
         }
         let _ = take held
+    }
+    Ok(())
+}
+
+@test
+fn test_s3fifo_full_ghost_churn_reuses_the_unlinked_row() -> Result[(), Error] waits {
+    for limit_keys in [1u64, 2u64, 7u64, 257u64] {
+        let mut policy: pager.S3Fifo[u64] = pager.s3fifo_new(0, 2, limit_keys)
+        let mut fifo: List[u64] = list.new()
+        for k in 0u64 .. limit_keys {
+            pager.s3fifo_ghost(mut policy, k)
+            list.push(mut fifo, k)
+        }
+        let capacity = list.capacity(policy.ghosts)
+        for turn in 0u64 .. 4 * limit_keys {
+            let at = match turn % 3 {
+                0 => 0u64,
+                1 => limit_keys / 2,
+                _ => limit_keys - 1,
+            }
+            let key = fifo[at]
+            let fresh = limit_keys + turn
+            pager.s3fifo_admit(mut policy, key, 2, key)?
+            let freed = policy.ghost_free
+            assert(freed != 0 && policy.small_slots == 0)
+            assert(pager.s3fifo_pin(mut policy, key))
+            pager.s3fifo_admit(mut policy, fresh, 3, fresh)?
+            let Evicted(
+                victim,
+                size,
+                mark,
+            ) = pager.s3fifo_evict_one(
+                mut policy,
+                scoped fn(_key: u64) -> Result[(), Error] waits {
+                    Ok(())
+                },
+            )? else {
+                fail("missing small victim")
+            }
+            assert(victim == fresh && size == 3 && mark == fresh)
+            assert(policy.used == 2 && policy.pinned == 1 && policy.small_slots == 0)
+            assert(pager.s3fifo_forget(mut policy, key) == Some(2))
+            assert(policy.used == 0 && policy.pinned == 0 && pager.s3fifo_check_counters(policy))
+            assert(policy.ghost_tail == freed && policy.ghost_free == 0)
+            assert(
+                list.len(policy.ghosts) == limit_keys && list.capacity(policy.ghosts) == capacity,
+            )
+            list.copy_within(mut fifo, at + 1, at, limit_keys - at - 1)
+            fifo[limit_keys - 1] = fresh
+            assert(policy.ghosts[policy.ghost_head - 1].0 == fifo[0])
+        }
+        for k in fifo {
+            assert(policy.ghosts[policy.ghost_head - 1].0 == k)
+            pager.s3fifo_admit(mut policy, k, 1, k)?
+            assert(policy.small_slots == 0 && pager.s3fifo_forget(mut policy, k) == Some(1))
+        }
+        assert(map.len(policy.ghost_numbers) == 0 && pager.s3fifo_check_counters(policy))
+    }
+    Ok(())
+}
+
+@test
+fn test_postings_reject_empty_masks_and_noncanonical_bases() {
+    let term = std.codec.key_u8()
+    for prefix in [0u8, 64u8, 128u8, 192u8] {
+        let mut key: Bytes = [0u8, 0, 0, 1, 7, prefix]
+        assert(disk_corrupt(posting_group(term, PostingMask, key, b"")))
+        assert(disk_corrupt(posting_group(term, PostingMask, key, b"\0\0\0\0\0\0\0\0")))
+        assert(disk_corrupt(posting_group(term, PostingSingleton, key, b"\x01")))
+        for low in 1u8 .. 64 {
+            key[5] = prefix | low
+            assert(disk_corrupt(posting_group(term, PostingMask, key, b"\x00\x3f")))
+        }
+        list.truncate(mut key, 5)
+        assert(disk_corrupt(posting_group(term, PostingMask, key, b"\x3f")))
+    }
+}
+
+@test
+fn test_postings_full_blocks_and_sparse_edges_match_rows(c: Clock) -> Result[(), String] waits {
+    let mut db = cut_law_db(c, StoreId(hi: 72, lo: 9))
+    let (rows, p) = csim_posting_schema(mut db) ?=> |_| "posting schema"
+    let mut model: Map[u64, Bytes] = map.new()
+    for block in 0u64 .. 4 {
+        let mut edits: List[(u64, Option[Bytes])] = list.new()
+        let lo = block * 64
+        csim_posting_put(mut edits, lo, lo + 63, b"\x00\x07\x07\xff")
+        csim_posting_commit(mut db, rows, mut model, take edits)?
+    }
+    csim_posting_expect(db, p, model, "all 64 members of each block")?
+    for block in 0u64 .. 4 {
+        let mut edits: List[(u64, Option[Bytes])] = list.new()
+        let lo = block * 64
+        for bit in 1u64 .. 63 {
+            if bit != 17 {
+                list.push(mut edits, (lo + bit, None))
+            }
+        }
+        csim_posting_commit(mut db, rows, mut model, take edits)?
+    }
+    csim_posting_expect(db, p, model, "sparse blocks including bits 0 and 63")
+}
+
+@test
+fn test_pack_index_cursor_preserves_front_coded_keys() -> Result[(), Error] {
+    let ctx = format.DiskContext(store: StoreId(hi: 7, lo: 9), role: 3, seq: 1)
+    let mut long: Bytes = list.new()
+    list.fill(mut long, 4096, 0xffu8)
+    let keys: List[
+        Bytes,
+    ] = [b"", b"shared", b"shared-a", b"shared-b", b"shared-b", b"sha", b"", take long, b"x"]
+    let mut rows: List[manifest.PackIndexRow] = list.new()
+    for count in 0u64 .. list.len(keys) + 1 {
+        let mut wire: Bytes = list.new()
+        list.fill(mut wire, 1024, 0u8)
+        let at = manifest.append_pack_index(mut wire, ctx, rows)?
+        if count == 0 {
+            assert(list.len(wire) == at)
+            let mut empty: Bytes = list.new()
+            list.fill(mut empty, manifest.PACK_INDEX_PREFIX, 0u8)
+            assert(disk_corrupt(manifest.start_pack_index("p-1", at, empty, 0)))
+        } else {
+            let frame = manifest.disk_read_frame("p-1", ctx, wire, at, 0)?
+            let raw = list.slice(wire, frame.payload, frame.end)
+            let (prev, take initial) = manifest.start_pack_index("p-1", at, raw, 0)?
+            let mut cursor = take initial
+            let mut seen: List[Bytes] = list.new()
+            for want in rows {
+                let Some(take row) = manifest.next_pack_index("p-1", at, raw, mut cursor)? else {
+                    fail("early end of pack index")
+                }
+                assert(row.offset == want.offset && row.kind == want.kind && row.len == want.len)
+                assert(row.collection == want.collection && row.stamp == want.stamp)
+                let manifest.PackIndexRow(key: take key, ..) = take row
+                list.push(mut seen, take key)
+            }
+            assert(prev == 0 && seen == list.slice(keys, 0, count))
+            assert(cursor.at == list.len(raw) && list.capacity(cursor.prior_key) == 0)
+            assert(option.is_none(manifest.next_pack_index("p-1", at, raw, mut cursor)?))
+        }
+        if count < list.len(keys) {
+            list.push(
+                mut rows,
+                manifest.PackIndexRow(
+                    offset: 72 + 64 * count,
+                    len: 32,
+                    kind: if count % 2 == 0 {
+                        format.PageFrame
+                    } else {
+                        format.BlobFrame
+                    },
+                    collection: int.truncate(count + 1),
+                    stamp: 10 + count,
+                    key: clone(keys[count]),
+                ),
+            )
+        }
+    }
+    Ok(())
+}
+
+@test
+fn test_pack_cache_direct_reads_and_damage(d: Dir) -> Result[(), Error] waits {
+    let unit = pager.TIERED_GET_MIN
+    for tiles in 1u64 .. 5 {
+        let local = pager.ObjectsCache(
+            dir: disk_test_directory(d),
+            capacity_bytes: 6 * pager.PACK_CACHE_SLOT_STRIDE,
+            warmup_budget_bytes: 0,
+        )
+        let n = (tiles - 1) * unit + 137
+        let (item, payload) = gap_pack(tiles, n)
+        let mut index = option.unwrap(pager.pack_cache_open_index(Some(local)))
+        pager.pack_cache_write_pack(mut index, item, payload)
+        let mut raw: Bytes = list.with_capacity(n)
+        assert(pager.pack_cache_read_pack(mut index, item, mut raw) && raw == payload)
+        assert(list.is_empty(index.scratch))
+        let mut range: Bytes = list.with_capacity(n)
+        assert(pager.pack_cache_read_into(mut index, item, 0, n, mut range) && range == payload)
+        assert(list.is_empty(index.scratch))
+        assert(pager.pack_cache_read_into(mut index, item, 5, n - 7, mut range))
+        assert(range == list.slice(payload, 5, n - 7))
+        for k in 0u64 .. tiles {
+            let key = pager.pack_cache_tile_key(item, k)
+            let slot = option.unwrap(pager.s3fifo_mark_of(index.policy, key))
+            let at = pager.pack_cache_offset(index, slot)
+            let tile = pager.tiered_tile(n, k)
+            let damage: Bytes = [payload[tile.lo] ^ 1u8]
+            result.unwrap(host.write_at(mut index.slab, at, damage))
+            // A partial request must check the rest of the tile as well.
+            assert(!pager.pack_cache_read_into(mut index, item, tile.lo + 1, tile.hi, mut range))
+            assert(list.is_empty(range) && !pager.pack_cache_holds(index, item, k))
+            assert(pager.pack_cache_write_tile(mut index, item, k, payload, tile.lo))
+            result.unwrap(host.write_at(mut index.slab, at, damage))
+            assert(!pager.pack_cache_read_pack(mut index, item, mut raw))
+            assert(list.is_empty(raw) && pager.pack_cache_tiles(index) == 0)
+            pager.pack_cache_write_pack(mut index, item, payload)
+            assert(pager.pack_cache_read_pack(mut index, item, mut raw) && raw == payload)
+        }
+        let last = pager.pack_cache_tile_key(item, tiles - 1)
+        let slot = option.unwrap(pager.s3fifo_mark_of(index.policy, last))
+        let bad_hash = index.hashes[slot] ^ 1u64
+        let mut bytes_of: Bytes = list.new()
+        list.put_word_le(mut bytes_of, bad_hash)
+        result.unwrap(host.write_at(mut index.slab, slot * 48 + 32, bytes_of))
+        drop(take index)
+        let mut reopened = option.unwrap(pager.pack_cache_open_index(Some(local)))
+        assert(!pager.pack_cache_read_pack(mut reopened, item, mut raw))
+        assert(list.is_empty(raw) && !pager.pack_cache_holds(reopened, item, tiles - 1))
+        list.push(mut raw, 99u8)
+        assert(!pager.pack_cache_read_tile(mut reopened, item, tiles - 1, mut raw))
+        assert(raw == b"\x63")
+        assert(pager.pack_cache_write_tile(
+            mut reopened,
+            item,
+            tiles - 1,
+            payload,
+            (tiles - 1) * unit,
+        ))
+        assert(pager.pack_cache_read_tile(mut reopened, item, tiles - 1, mut raw))
+        assert(list.slice(raw, 1, list.len(raw)) == list.slice(payload, (tiles - 1) * unit, n))
     }
     Ok(())
 }

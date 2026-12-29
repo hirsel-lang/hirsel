@@ -32,6 +32,7 @@ pkg type PackCacheIndex: send {
     hashes: List[u64],
     free: List[u64],
     generation: u64,
+    first_write: u64,
     scratch: Bytes,
     head: Bytes
 }
@@ -210,6 +211,9 @@ fn pack_cache_load(
         let _ = list.set(mut gens, slot, generation)
         newest = order.max(newest, generation)
     }
+    // Pop adjacent empty slots in file order so a pack can be read in one call.
+    std.list.reverse(mut free)
+    let first_write = policy.serial
     let scratch = manifest.disk_read_buffer(TIERED_GET_MIN)?
     let head = manifest.disk_read_buffer(PACK_CACHE_DESCRIPTOR)?
     Ok(PackCacheIndex(
@@ -222,6 +226,7 @@ fn pack_cache_load(
         hashes: take hashes,
         free: take free,
         generation: int.saturating_add(newest, 1),
+        first_write,
         scratch: take scratch,
         head: take head,
     ))
@@ -309,42 +314,112 @@ pkg fn pack_cache_offset(index: PackCacheIndex, slot: u64) -> u64 {
     index.data_base + slot * TIERED_GET_MIN
 }
 
-// Loads a held tile into `scratch` and checks its width and descriptor xxh3.
-// A tile that fails is discarded: a miss, never a corrupt pack.
-fn pack_cache_load_tile(mut index: PackCacheIndex, item: pages.HistoryRef, k: u64) -> bool waits {
-    let key = pack_cache_tile_key(item, k)
-    let Some(slot) = s3fifo_mark_of(index.policy, key) else {
+fn pack_cache_read_bytes(mut slab: HostFile, at: u64, width: u64, mut out: Bytes) -> bool waits {
+    let start = list.len(out)
+    while list.len(out) - start < width limit width {
+        match host.read_at(mut slab, at + (list.len(out) - start), mut out) {
+            Ok(0) | Error(_) => return false,
+            Ok(_) => (),
+        }
+    }
+    list.truncate(mut out, start + width)
+    true
+}
+
+fn pack_cache_hash(mut head: Bytes, key: PackCacheKey, raw: Bytes, from: u64, width: u64) -> u64 {
+    pack_cache_head(mut head, key, width)
+    let mut check = std.check.start()
+    std.check.add(mut check, head, 0, PACK_CACHE_DESCRIPTOR_KEY)
+    std.check.add(mut check, raw, from, from + width)
+    std.check.finish(check)
+}
+
+// read_at fills all spare capacity. Only the contiguous suffix of whole
+// tiles fits directly into an exactly sized destination. Check residency
+// before issuing I/O, even when the first missing tile is the last one.
+fn pack_cache_append(
+    mut index: PackCacheIndex,
+    item: pages.HistoryRef,
+    lo: u64,
+    hi: u64,
+    whole: bool,
+    mut raw: Bytes,
+) -> bool waits {
+    if lo >= hi || hi > item.len {
         return false
     }
-    let tile = tiered_tile(item.len, k)
-    let width = tile.hi - tile.lo
-    let at = pack_cache_offset(index, slot)
-    list.clear(mut index.scratch)
-    let mut whole = s3fifo_size(index.policy, key) == Some(width)
-    while whole && list.len(index.scratch) < width limit width {
-        match host.read_at(mut index.slab, at + list.len(index.scratch), mut index.scratch) {
-            Ok(0) => {
-                whole = false
-            },
-            Ok(_) => (),
-            Error(_) => {
-                whole = false
-            },
+    let first = lo / TIERED_GET_MIN
+    let last = (hi - 1) / TIERED_GET_MIN
+    let mut direct = first
+    let mut expected = 0u64
+    if first != last {
+        for k in first .. last + 1 {
+            let Some(slot) = s3fifo_mark_of(index.policy, pack_cache_tile_key(item, k)) else {
+                return false
+            }
+            if slot != expected {
+                direct = k
+            }
+            expected = slot + 1
         }
     }
-    if whole {
-        list.truncate(mut index.scratch, width)
-        pack_cache_head(mut index.head, key, width)
-        let mut check = std.check.start()
-        std.check.add(mut check, index.head, 0, PACK_CACHE_DESCRIPTOR_KEY)
-        std.check.add(mut check, index.scratch, 0, width)
-        if std.check.finish(check) == index.hashes[slot] {
-            s3fifo_touch(mut index.policy, key)
-            return true
+    let start = list.len(raw)
+    if let Error(_) = list.try_reserve(mut raw, hi - lo) {
+        return false
+    }
+    if list.capacity(raw) - start != hi - lo || hi != tiered_tile(item.len, last).hi {
+        direct = last + 1
+    } else if direct == first && lo % TIERED_GET_MIN != 0 {
+        direct += 1
+    }
+    for k in first .. last + 1 {
+        let key = pack_cache_tile_key(item, k)
+        let Some((slot, size, serial)) = s3fifo_touch_slot(mut index.policy, key) else {
+            return false
+        }
+        let tile = tiered_tile(item.len, k)
+        let width = tile.hi - tile.lo
+        let at = pack_cache_offset(index, slot)
+        if size != width {
+            pack_cache_discard(mut index, key)
+            return false
+        }
+        // Descriptors recovered from disk are untrusted. Only a multi-tile
+        // read checked against the pack digest can reuse our own writes.
+        let check = !whole || first == last || serial < index.first_write
+        if k >= direct {
+            if k == direct && !pack_cache_read_bytes(mut index.slab, at, hi - tile.lo, mut raw) {
+                let failed = (lo + (list.len(raw) - start)) / TIERED_GET_MIN
+                pack_cache_discard(mut index, pack_cache_tile_key(item, failed))
+                return false
+            }
+            if check
+                && pack_cache_hash(mut index.head, key, raw, start + (tile.lo - lo), width)
+                    != index.hashes[slot] {
+                pack_cache_discard(mut index, key)
+                return false
+            }
+        } else {
+            list.clear(mut index.scratch)
+            if !pack_cache_read_bytes(mut index.slab, at, width, mut index.scratch)
+                || (
+                    check
+                        && pack_cache_hash(mut index.head, key, index.scratch, 0, width)
+                            != index.hashes[slot]
+                ) {
+                pack_cache_discard(mut index, key)
+                return false
+            }
+            let from = order.max(lo, tile.lo) - tile.lo
+            let to = order.min(hi, tile.hi) - tile.lo
+            list.append(mut raw, list.slice(index.scratch, from, to))
         }
     }
-    pack_cache_discard(mut index, key)
-    false
+    if whole && std.check.xxh3(raw, start, list.len(raw)) != item.digest {
+        pack_cache_discard_pack(mut index, item)
+        return false
+    }
+    true
 }
 
 // Appends a held tile's bytes to `raw`.
@@ -354,11 +429,13 @@ pkg fn pack_cache_read_tile(
     k: u64,
     mut raw: Bytes,
 ) -> bool waits {
-    if !pack_cache_load_tile(mut index, item, k) {
-        return false
+    let start = list.len(raw)
+    let tile = tiered_tile(item.len, k)
+    if pack_cache_append(mut index, item, tile.lo, tile.hi, false, mut raw) {
+        return true
     }
-    list.append(mut raw, index.scratch)
-    true
+    list.truncate(mut raw, start)
+    false
 }
 
 // Appends the bytes [lo, hi) of `item` from its held tiles to `raw`. False
@@ -371,27 +448,11 @@ pkg fn pack_cache_read_into(
     mut raw: Bytes,
 ) -> bool waits {
     list.clear(mut raw)
-    if lo >= hi || hi > item.len {
-        return false
+    if pack_cache_append(mut index, item, lo, hi, false, mut raw) {
+        return true
     }
-    let first = lo / TIERED_GET_MIN
-    let last = (hi - 1) / TIERED_GET_MIN
-    for k in first .. last + 1 {
-        if !pack_cache_holds(index, item, k) {
-            return false
-        }
-    }
-    for k in first .. last + 1 {
-        if !pack_cache_load_tile(mut index, item, k) {
-            list.clear(mut raw)
-            return false
-        }
-        let tile = tiered_tile(item.len, k)
-        let from = order.max(lo, tile.lo) - tile.lo
-        let to = order.min(hi, tile.hi) - tile.lo
-        list.append(mut raw, list.slice(index.scratch, from, to))
-    }
-    true
+    list.clear(mut raw)
+    false
 }
 
 // The bytes [lo, hi) of `item` from its held tiles, or None.
@@ -422,19 +483,9 @@ pkg fn pack_cache_read_pack(
     mut raw: Bytes,
 ) -> bool waits {
     list.clear(mut raw)
-    if !pack_cache_holds_pack(index, item) {
-        return false
-    }
-    for k in 0 .. tiered_tile_count(item.len) {
-        if !pack_cache_read_tile(mut index, item, k, mut raw) {
-            list.clear(mut raw)
-            return false
-        }
-    }
-    if std.check.xxh3(raw, 0, list.len(raw)) == item.digest {
+    if pack_cache_append(mut index, item, 0, item.len, true, mut raw) {
         return true
     }
-    pack_cache_discard_pack(mut index, item)
     list.clear(mut raw)
     false
 }
@@ -515,8 +566,7 @@ pkg fn pack_cache_write_tile(
     from: u64,
 ) -> bool waits {
     let key = pack_cache_tile_key(item, k)
-    if s3fifo_size(index.policy, key) != None {
-        s3fifo_touch(mut index.policy, key)
+    if let Some(_) = s3fifo_touch_slot(mut index.policy, key) {
         return true
     }
     let tile = tiered_tile(item.len, k)
@@ -530,11 +580,7 @@ pkg fn pack_cache_write_tile(
     let at = pack_cache_offset(index, slot)
     let written = match host.write_at(mut index.slab, at, list.slice(raw, from, from + width)) {
         Ok(()) => {
-            pack_cache_head(mut index.head, key, width)
-            let mut check = std.check.start()
-            std.check.add(mut check, index.head, 0, PACK_CACHE_DESCRIPTOR_KEY)
-            std.check.add(mut check, raw, from, from + width)
-            let hash = std.check.finish(check)
+            let hash = pack_cache_hash(mut index.head, key, raw, from, width)
             if pack_cache_describe(mut index, slot, key, width, hash) {
                 let _ = list.set(mut index.hashes, slot, hash)
                 true
@@ -593,28 +639,24 @@ pkg fn pack_cache_write_pack(mut index: PackCacheIndex, item: pages.HistoryRef, 
 // discarded on a failed check from its replacement in the same slab slot.
 pkg type BatchPins = Map[PackCacheKey, u64]
 
-fn tile_admission(index: PackCacheIndex, key: PackCacheKey) -> Option[u64] {
-    Some(map.get(index.policy.slots, key)?.serial)
-}
-
 pkg fn pack_cache_pin_tiles(
     mut index: PackCacheIndex,
     mut pins: BatchPins,
     keys: List[PackCacheKey],
 ) -> Result[(), store.Error] {
     for key in keys {
-        let Some(serial) = tile_admission(index, key) else {
+        let previous: Option[u64] = match map.get(pins, key) {
+            Some(serial) => Some(serial),
+            None => None,
+        }
+        let Some(serial) = s3fifo_pin_once(mut index.policy, key, previous)? else {
             continue
         }
-        if let Some(previous) = map.get(pins, key) {
-            if previous == serial {
-                continue
+        if previous == None {
+            if let Error(problem) = map.try_reserve(mut pins, 1) {
+                s3fifo_unpin(mut index.policy, key)
+                return Error(Full(Allocation(problem)))
             }
-        } else {
-            types.capacity(map.try_reserve(mut pins, 1))?
-        }
-        if !s3fifo_pin(mut index.policy, key) {
-            return Error(Full(Cache(Capacity(requested: 4294967296, available: 4294967295))))
         }
         map.insert(mut pins, key, serial)
     }
@@ -623,19 +665,17 @@ pkg fn pack_cache_pin_tiles(
 
 pkg fn pack_cache_release_tiles(mut index: PackCacheIndex, pins: BatchPins) {
     for (key, serial) in pins {
-        if tile_admission(index, key) == Some(serial) {
-            s3fifo_unpin(mut index.policy, key)
-        }
+        s3fifo_unpin_admission(mut index.policy, key, Some(serial))
     }
 }
 
 // Frees a tile's slot and clears its descriptor (best effort: a stale
 // descriptor fails its check on a later read).
 pkg fn pack_cache_discard(mut index: PackCacheIndex, key: PackCacheKey) waits {
-    let Some(slot) = s3fifo_mark_of(index.policy, key) else {
+    let Some(removed) = s3fifo_forget_slot(mut index.policy, key) else {
         return
     }
-    let _ = s3fifo_forget(mut index.policy, key)
+    let slot = removed.mark
     list.clear(mut index.head)
     list.fill(mut index.head, PACK_CACHE_DESCRIPTOR, 0u8)
     let _ = host.write_at(mut index.slab, slot * PACK_CACHE_DESCRIPTOR, index.head)

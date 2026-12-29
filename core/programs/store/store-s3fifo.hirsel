@@ -58,7 +58,13 @@ pkg type S3Fifo[K: key + plain]: send {
     // key's slot was left by a forgotten entry and is skipped.
     small: TieredFifo[(K, u64)],
     main: TieredFifo[(K, u64)],
-    ghosts: TieredFifo[(K, u64)],
+    // One-based links, zero ends a chain. A live row holds (key, next)
+    // and ghost_numbers[key] is its predecessor. Hits recycle the same
+    // rows through ghost_free without moving any other keys.
+    ghosts: List[(K, u64)],
+    ghost_head: u64,
+    ghost_tail: u64,
+    ghost_free: u64,
     ghost_numbers: Map[K, u64],
     ghost_limit: u64,
     slot_limit: u64,
@@ -92,7 +98,10 @@ pkg fn s3fifo_new[K: key + plain](
         slots: map.new(),
         small: tiered_fifo(),
         main: tiered_fifo(),
-        ghosts: tiered_fifo(),
+        ghosts: list.new(),
+        ghost_head: 0,
+        ghost_tail: 0,
+        ghost_free: 0,
         ghost_numbers: map.new(),
         ghost_limit: ghost_limit,
         slot_limit: slot_limit,
@@ -113,13 +122,21 @@ pkg fn s3fifo_len[K: key + plain](policy: S3Fifo[K]) -> u64 {
 // O(1) conservation checks for queue and ghost counters.
 pkg fn s3fifo_check_counters[K: key + plain](policy: S3Fifo[K]) -> bool {
     let live = map.len(policy.slots)
+    let rows = list.len(policy.ghosts)
+    let ghosts = map.len(policy.ghost_numbers)
     policy.small_slots <= live
         && policy.pinned <= live
         && policy.small_pinned <= policy.small_slots
         && policy.small_pinned <= policy.pinned
         && policy.small_bytes <= policy.used
-        && tiered_fifo_len(policy.ghosts) <= policy.ghost_limit
-        && map.len(policy.ghost_numbers) <= policy.ghost_limit
+        && rows <= policy.ghost_limit
+        && ghosts <= rows
+        && (policy.ghost_head == 0) == (ghosts == 0)
+        && (policy.ghost_tail == 0) == (ghosts == 0)
+        && (policy.ghost_free == 0) == (rows == ghosts)
+        && policy.ghost_head <= rows
+        && policy.ghost_tail <= rows
+        && policy.ghost_free <= rows
 }
 
 pkg fn s3fifo_size[K: key + plain](policy: S3Fifo[K], key: K) -> Option[u64] {
@@ -138,13 +155,18 @@ pkg fn s3fifo_pinned[K: key + plain](policy: S3Fifo[K], key: K) -> bool {
 
 // A served hit counts toward the key's frequency, capped at 3.
 pkg fn s3fifo_touch[K: key + plain](mut policy: S3Fifo[K], key: K) {
-    let _ = map.update(
+    let _ = s3fifo_touch_slot(mut policy, key)
+}
+
+fn s3fifo_touch_slot[K: key + plain](mut policy: S3Fifo[K], key: K) -> Option[(u64, u64, u64)] {
+    map.update(
         mut policy.slots,
         key,
-        scoped fn(mut slot: S3Slot) {
+        scoped fn(mut slot: S3Slot) -> (u64, u64, u64) {
             if slot.frequency < 3 {
                 slot.frequency += 1
             }
+            (slot.mark, slot.size, slot.serial)
         },
     )
 }
@@ -152,51 +174,63 @@ pkg fn s3fifo_touch[K: key + plain](mut policy: S3Fifo[K], key: K) {
 // Adds one pin to a held key. False when the key is not held, or its count
 // is already at its 2^32 - 1 ceiling.
 pkg fn s3fifo_pin[K: key + plain](mut policy: S3Fifo[K], key: K) -> bool {
+    if let Ok(Some(_)) = s3fifo_pin_once(mut policy, key, None) {
+        true
+    } else {
+        false
+    }
+}
+
+// A batch that already holds this admission does not acquire a second pin.
+fn s3fifo_pin_once[K: key + plain](
+    mut policy: S3Fifo[K],
+    key: K,
+    previous: Option[u64],
+) -> Result[Option[u64], store.Error] {
     assert(s3fifo_check_counters(policy))
-    let fresh = map.update(
+    let pinned = map.update(
         mut policy.slots,
         key,
-        scoped fn(mut slot: S3Slot) -> Option[Option[bool]] {
+        scoped fn(mut slot: S3Slot) -> Result[Option[(u64, bool, bool)], store.Error] {
+            if previous == Some(slot.serial) {
+                return Ok(None)
+            }
             if slot.pin_count == 4294967295u32 {
-                return None
+                return Error(Full(Cache(Capacity(requested: 4294967296, available: 4294967295))))
             }
             slot.pin_count += 1
-            if slot.pin_count == 1u32 {
-                Some(Some(slot.small))
-            } else {
-                Some(None)
-            }
+            Ok(Some((slot.serial, slot.pin_count == 1u32, slot.small)))
         },
     )
-    match fresh {
-        Some(Some(Some(small))) => {
-            policy.pinned += 1
-            if small {
-                policy.small_pinned += 1
-            }
-            assert(s3fifo_check_counters(policy))
-            true
-        },
-        Some(Some(None)) => {
-            assert(s3fifo_check_counters(policy))
-            true
-        },
-        None | Some(None | Some(..)) => {
-            assert(s3fifo_check_counters(policy))
-            false
-        },
+    let Some(take result) = take pinned else {
+        return Ok(None)
     }
+    let Some((serial, first, small)) = (take result)? else {
+        return Ok(None)
+    }
+    if first {
+        policy.pinned += 1
+        if small {
+            policy.small_pinned += 1
+        }
+    }
+    assert(s3fifo_check_counters(policy))
+    Ok(Some(serial))
 }
 
 // Takes one pin away from a held key; its last pin's release makes it a
 // victim again. A key that is gone or unpinned is left as it is.
 pkg fn s3fifo_unpin[K: key + plain](mut policy: S3Fifo[K], key: K) {
+    s3fifo_unpin_admission(mut policy, key, None)
+}
+
+fn s3fifo_unpin_admission[K: key + plain](mut policy: S3Fifo[K], key: K, serial: Option[u64]) {
     assert(s3fifo_check_counters(policy))
     let released = map.update(
         mut policy.slots,
         key,
         scoped fn(mut slot: S3Slot) -> Option[bool] {
-            if slot.pin_count == 0u32 {
+            if slot.pin_count == 0u32 || (serial != None && serial != Some(slot.serial)) {
                 return None
             }
             slot.pin_count -= 1
@@ -227,13 +261,17 @@ pkg fn s3fifo_mark_of[K: key + plain](policy: S3Fifo[K], key: K) -> Option[u64] 
 // Drops a key and its charge without a victim choice (the owner discarded it,
 // or found it gone). Its queue row stays until a pass skips it.
 pkg fn s3fifo_forget[K: key + plain](mut policy: S3Fifo[K], key: K) -> Option[u64] {
+    Some(s3fifo_forget_slot(mut policy, key)?.size)
+}
+
+fn s3fifo_forget_slot[K: key + plain](mut policy: S3Fifo[K], key: K) -> Option[S3Slot] {
     assert(s3fifo_check_counters(policy))
     let Some(slot) = map.remove(mut policy.slots, key) else {
         return None
     }
     s3fifo_uncharge(mut policy, slot)
     assert(s3fifo_check_counters(policy))
-    Some(slot.size)
+    Some(slot)
 }
 
 fn s3fifo_uncharge[K: key + plain](mut policy: S3Fifo[K], slot: S3Slot) {
@@ -251,52 +289,59 @@ fn s3fifo_uncharge[K: key + plain](mut policy: S3Fifo[K], slot: S3Slot) {
     }
 }
 
+fn s3fifo_remove_ghost[K: key + plain](mut policy: S3Fifo[K], key: K) {
+    let prev = option.unwrap(map.remove(mut policy.ghost_numbers, key))
+    let at = if prev == 0 {
+        policy.ghost_head
+    } else {
+        policy.ghosts[prev - 1].1
+    }
+    let (_, next) = policy.ghosts[at - 1]
+    if prev == 0 {
+        policy.ghost_head = next
+    } else {
+        policy.ghosts[prev - 1].1 = next
+    }
+    if next == 0 {
+        policy.ghost_tail = prev
+    } else {
+        let successor = policy.ghosts[next - 1].0
+        map.insert(mut policy.ghost_numbers, successor, prev)
+    }
+    policy.ghosts[at - 1].1 = policy.ghost_free
+    policy.ghost_free = at
+}
+
 pkg fn s3fifo_ghost[K: key + plain](mut policy: S3Fifo[K], key: K) {
     if policy.ghost_limit == 0 {
         return
     }
-    // A ghost hit removes its live map entry before this call, while its old
-    // queue row remains as a tombstone. Compact once the queue reaches the
-    // live capacity so tombstones cannot consume future ghost slots.
-    if tiered_fifo_len(policy.ghosts) >= policy.ghost_limit
-        && map.len(policy.ghost_numbers) < policy.ghost_limit {
-        let mut kept = 0u64
-        let n = list.len(policy.ghosts.queue)
-        for at in policy.ghosts.head .. n {
-            let (queued, serial) = policy.ghosts.queue[at]
-            let live = match map.get(policy.ghost_numbers, queued) {
-                Some(mark) => mark == serial,
-                None => false,
-            }
-            if live {
-                policy.ghosts.queue[kept] = (queued, serial)
-                kept += 1
-            }
-        }
-        list.truncate(mut policy.ghosts.queue, kept)
-        policy.ghosts.head = 0
-    }
-    let serial = policy.serial
-    if map.len(policy.ghost_numbers) >= policy.ghost_limit {
-        let (old_key, earlier) = tiered_fifo_front(policy.ghosts)
-        tiered_fifo_remove(mut policy.ghosts)
-        let current = match map.get(policy.ghost_numbers, old_key) {
-            Some(number) => number == earlier,
-            None => false,
-        }
-        if current {
-            let _ = map.remove(mut policy.ghost_numbers, old_key)
-        }
-    }
-    if let Error(_) = tiered_fifo_space(mut policy.ghosts) {
-        return
+    if map.len(policy.ghost_numbers) == policy.ghost_limit {
+        let oldest = policy.ghosts[policy.ghost_head - 1].0
+        s3fifo_remove_ghost(mut policy, oldest)
     }
     if let Error(_) = map.try_reserve(mut policy.ghost_numbers, 1) {
         return
     }
-    policy.serial += 1
-    map.insert(mut policy.ghost_numbers, key, serial)
-    list.push(mut policy.ghosts.queue, (key, serial))
+    let at = if policy.ghost_free == 0 {
+        if let Error(_) = list.try_reserve(mut policy.ghosts, 1) {
+            return
+        }
+        list.push(mut policy.ghosts, (key, 0u64))
+        list.len(policy.ghosts)
+    } else {
+        let free = policy.ghost_free
+        policy.ghost_free = policy.ghosts[free - 1].1
+        policy.ghosts[free - 1] = (key, 0u64)
+        free
+    }
+    if policy.ghost_tail == 0 {
+        policy.ghost_head = at
+    } else {
+        policy.ghosts[policy.ghost_tail - 1].1 = at
+    }
+    map.insert(mut policy.ghost_numbers, key, policy.ghost_tail)
+    policy.ghost_tail = at
 }
 
 // Drops the queue rows forgotten keys left, once they outnumber the live rows,
@@ -369,7 +414,7 @@ pkg fn s3fifo_admit[K: key + plain](
     let serial = policy.serial
     policy.serial += 1
     if ghost {
-        let _ = map.remove(mut policy.ghost_numbers, key)
+        s3fifo_remove_ghost(mut policy, key)
         list.push(mut policy.main.queue, (key, serial))
     } else {
         policy.small_bytes += size
