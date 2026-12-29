@@ -46,7 +46,9 @@ scoped type WordView {
 }
 
 type Accesses {
+    // Loop retention hashes private. Above 128 slots a trailing bit tags the range encoding.
     private: List[bool],
+    private_range: Option[(u64, u64)],
     reads: bool,
     stores: bool
 }
@@ -394,7 +396,7 @@ fn bare_sums(b: ir.Body) -> Sums {
     body_sums(
         identity_word_sums(int.widen(b.values)),
         CallMemory(
-            access: Accesses(private: [], reads: false, stores: false),
+            access: Accesses(private: [], private_range: None, reads: false, stores: false),
             quiet: [],
             readonly: [],
             pause: [],
@@ -477,18 +479,53 @@ fn call_memory(b: ir.Body) -> CallMemory {
                 | ir.Call(..) => {}
         }
     }
-    let private = if reads || stores {
-        let mut slot_of: List[u64] = ir.empty_list()
-        pr_candidates(b, mut slot_of)
-    } else {
-        ir.empty_list()
-    }
     CallMemory(
-        access: Accesses(reads, stores, private: take private),
+        access: frame_accesses(b, reads, stores),
         quiet: quiet_calls(b),
         pause: take pause,
         readonly: take readonly,
     )
+}
+
+// A single exposed address rules out every lower slot. Most wide frames therefore
+// have one private suffix, even when the frame has tens of thousands of slots.
+fn frame_accesses(b: ir.Body, reads: bool, stores: bool) -> Accesses {
+    let mut access = Accesses(private: [], private_range: None, reads, stores)
+    if !reads && !stores {
+        return take access
+    }
+    let mut slot_of: List[u64] = []
+    let mut slots = pr_candidates(b, mut slot_of)
+    let n = list.len(slots)
+    if n == 0 {
+        return take access
+    }
+    if n > 128 {
+        let mut start = 0u64
+        while start < n && !slots[start] {
+            start += 1
+        }
+        if start == n {
+            return take access
+        }
+        let mut end = start
+        while end < n && slots[end] {
+            end += 1
+        }
+        if end == n {
+            access.private_range = Some((start, end))
+            for i in 0u64 .. 64 {
+                slots[i] = (start >> i) & 1 != 0
+                slots[64 + i] = (end >> i) & 1 != 0
+            }
+            slots[128] = true
+            ir.truncate(mut slots, 129)
+        } else {
+            list.push(mut slots, false)
+        }
+    }
+    access.private = take slots
+    take access
 }
 
 fn list_words(b: ir.Body, mut s: Sums, mut notes: Option[Asker]) -> AliasInfo {
@@ -2396,9 +2433,14 @@ fn within_slot(x: HeldWord) -> bool {
 }
 
 fn private_slot(s: Sums, x: HeldWord) -> bool {
-    x.root >= SLOT_ROOTS
-        && x.root - SLOT_ROOTS < list.len(s.access.private)
-        && s.access.private[x.root - SLOT_ROOTS]
+    if x.root < SLOT_ROOTS {
+        return false
+    }
+    let slot = x.root - SLOT_ROOTS
+    if let Some((start, end)) = s.access.private_range {
+        return slot >= start && slot < end
+    }
+    slot < list.len(s.access.private) && s.access.private[slot]
 }
 
 fn forget(mut held: List[HeldWord], s: Sums, at: HeldWord) {
@@ -5136,6 +5178,8 @@ fn read_slots(w: ir.Body, s: Sums) -> List[bool] {
     if !list.contains(read, false) {
         return take read
     }
+    // Slot numbers run downwards. Indirect reads cover nested prefixes of the frame.
+    let mut prefix = 0u64
     for i in 0u64 .. list.len(w.insts) {
         match w.insts[i] {
             ir.Read(result: r, address: a) => {
@@ -5151,21 +5195,21 @@ fn read_slots(w: ir.Body, s: Sums) -> List[bool] {
                     && at.root - SLOT_ROOTS < list.len(read) {
                     read[at.root - SLOT_ROOTS] = true
                 } else {
-                    read_up_from(mut read, frame_slot(w, s, a))
+                    read_up_from(mut prefix, frame_slot(w, s, a))
                 }
             }
-            ir.Drop(address: a, ..) => read_up_from(mut read, frame_slot(w, s, a)),
+            ir.Drop(address: a, ..) => read_up_from(mut prefix, frame_slot(w, s, a)),
             ir.Call(call: c) => {
                 let row = view w.calls[int.widen(c.id)]
                 match row.callee {
-                    ir.Closure(a) => read_up_from(mut read, frame_slot(w, s, a)),
-                    ir.Indirect(v) => read_up_from(mut read, value_slot(s, ir.value_name(v))),
+                    ir.Closure(a) => read_up_from(mut prefix, frame_slot(w, s, a)),
+                    ir.Indirect(v) => read_up_from(mut prefix, value_slot(s, ir.value_name(v))),
                     ir.Direct(..) | ir.TaskEntry(..) | ir.Runtime(..) | ir.Import(..) => {}
                 }
                 for k in int.widen(row.args.start) .. ir.end(row.args) {
                     match w.args[k] {
-                        ir.ByValue(v) => read_up_from(mut read, value_slot(s, ir.value_name(v))),
-                        ir.ByAddress(a) => read_up_from(mut read, frame_slot(w, s, a)),
+                        ir.ByValue(v) => read_up_from(mut prefix, value_slot(s, ir.value_name(v))),
+                        ir.ByAddress(a) => read_up_from(mut prefix, frame_slot(w, s, a)),
                     }
                 }
             }
@@ -5179,6 +5223,10 @@ fn read_slots(w: ir.Body, s: Sums) -> List[bool] {
                 | ir.Tick(..) => {}
         }
     }
+    if prefix > list.len(read) {
+        prefix = list.len(read)
+    }
+    list.fill_slice(mut read, 0, prefix, true)
     take read
 }
 
@@ -5235,14 +5283,9 @@ fn value_slot(s: Sums, v: u64) -> u64 {
     }
 }
 
-fn read_up_from(mut read: List[bool], slot: u64) {
-    if slot == PR_NONE {
-        return
-    }
-    for k in 0u64 .. list.len(read) {
-        if k <= slot {
-            read[k] = true
-        }
+fn read_up_from(mut prefix: u64, slot: u64) {
+    if slot != PR_NONE && slot >= prefix {
+        prefix = slot + 1
     }
 }
 
@@ -7349,6 +7392,7 @@ fn clone_call_memory(mem: CallMemory) -> CallMemory {
     CallMemory(
         access: Accesses(
             private: clone(mem.access.private),
+            private_range: mem.access.private_range,
             reads: mem.access.reads,
             stores: mem.access.stores,
         ),
