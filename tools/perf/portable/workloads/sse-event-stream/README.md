@@ -60,3 +60,28 @@ Peer revisions and builds are pinned by `Cargo.lock`. Rust uses edition 2021,
 `-C opt-level=3 -C lto=fat -C codegen-units=1 -C target-cpu=x86-64-v3` through
 Cargo and `RUSTFLAGS`. Hirsel uses the release `x86-64-v3` build from the
 portable runner.
+
+## Round 2 decoder measurement
+
+The new decoder reads each complete line once for field recognition and value
+handling, with one bounded append for `data` and its separator. Measurements
+below are medians from seven interleaved repetitions with the current compiler
+kit `1af6fe6e6c1e`, shown as instructions/B and cycles/B. `old` is the source at
+`68e1313e562`, `new` is this change, and `sse-core` is the pinned peer.
+
+| row | AMD old/new/peer | Intel old/new/peer |
+| --- | --- | --- |
+| tokens-64 | 26.19/12.23 · 21.38/9.62 · 17.51/10.53 | 26.19/4.51 · 23.75/4.20 · 17.51/3.74 |
+| tokens-1460 | 24.05/10.92 · 19.25/7.42 · 15.09/8.69 | 24.05/3.96 · 21.62/3.65 · 15.09/3.45 |
+| tokens-16384 | 23.99/12.04 · 19.18/9.04 · 14.99/8.62 | 23.99/3.90 · 21.55/3.50 · 14.99/3.37 |
+| fields-64 | 31.06/17.31 · 26.29/14.69 · 22.65/16.55 | 31.06/6.45 · 27.54/5.77 · 22.65/6.54 |
+| fields-1460 | 27.71/14.56 · 22.95/12.04 · 20.10/13.04 | 27.71/5.05 · 24.19/4.43 · 20.10/5.53 |
+| html-1024 | 7.81/3.99 · 6.42/3.05 · 3.93/2.39 | 7.81/1.53 · 6.99/1.44 · 3.94/1.04 |
+| html-8192 | 7.55/3.84 · 6.16/2.87 · 3.77/2.23 | 7.55/1.39 · 6.72/1.30 · 3.79/0.96 |
+| unicode-512 | 45.88/28.50 · 43.05/25.46 · 25.32/19.96 | 45.88/16.88 · 41.69/16.16 · 25.32/12.85 |
+| comments-crlf-64 | 10.83/5.05 · 10.87/4.80 · 5.96/2.90 | 10.83/3.07 · 10.87/2.04 · 5.96/1.45 |
+| long-1460 | 0.99/0.70 · 0.99/0.73 · 0.94/0.58 | 0.99/0.33 · 0.99/0.33 · 0.94/0.22 |
+
+The empty-decoder harness stayed below 15% of timed cycles on every row on
+both processors. The encoder rows are unchanged except for the shared source
+build and remain Hirsel-only.
