@@ -14,21 +14,23 @@ type Instruction {
 
 type Probe =
     Sequence(bad: List[String], good: List[List[String]])
-    | HotLoop(body: List[String], cost: List[String])
+    | HotLoop(body: List[String], feature: List[String], found: Verdict, absent: Verdict)
     | BoundedCopy
     | ChannelPoll
     | FloatSelfCompare
     | CacheLine
     | LaneReserve
     | VectorWidth(String)
+    | TaskLeaf
     | TaskMultiplier
+    | U32Sentinel
 
 fn pattern(bad: List[String], good: List[String]) -> Option[Probe] {
     Some(Sequence(bad: clone(bad), good: [clone(good)]))
 }
 
 fn repeated(body: List[String], cost: List[String]) -> Option[Probe] {
-    Some(HotLoop(body: clone(body), cost: clone(cost)))
+    Some(HotLoop(body: clone(body), feature: clone(cost), found: Present, absent: Cleared))
 }
 
 fn header_reads(body: List[String]) -> Option[Probe] {
@@ -405,8 +407,8 @@ fn probe(id: String) -> Option[Probe] {
             ["cmp $0x8|cmp $0x7", "jb |jae |jbe ", "cmp ", "jae "],
             [],
         ),
-        "short-task-loop"
-            | "task-leaf-entry" => pattern(
+        "task-leaf-entry" => Some(TaskLeaf),
+        "short-task-loop" => pattern(
             ["0x10(%r14)", "sub $0x1", "0x10(%r14)", "jle "],
             ["sub $0x10,", "0x10(%r14)"],
         ),
@@ -659,7 +661,7 @@ fn probe(id: String) -> Option[Probe] {
             ["mov &,4),%", "!imul %", "!mov %", "!add %"],
             ["shr $0x6,", "!and $0x3f,", "!mov &,4),%", "!imul %", "!add %", "!add $0x1,"],
         ),
-        "x64-u32-sentinel" => pattern(["mov $0xffffffff,", "cmp %"], ["cmp $0xffffffff,"]),
+        "x64-u32-sentinel" => Some(U32Sentinel),
         "x64-v3-mul-add-row" => pattern(["mov&),%", "mulx %", "mov %"], ["mulx&("]),
         "x64-variable-rotate" => pattern(
             ["shl %cl|shlx|shr %cl|shrx", "shr %cl|shrx|shl %cl|shlx", "or "],
@@ -782,7 +784,12 @@ fn probe(id: String) -> Option[Probe] {
             ],
         ),
         "x64-carryless-multiply-call" => pattern(["call ", "test %rdx", "xor "], ["pclmul"]),
-        "x64-crc32c-folds-only" => pattern(["pclmul", "pclmul"], ["crc32", "pclmul"]),
+        "x64-crc32c-folds-only" => Some(HotLoop(
+            body: ["pclmul", "pclmul"],
+            feature: ["crc32q "],
+            found: Cleared,
+            absent: Present,
+        )),
         "x64-large-byte-fill" => pattern(
             ["movdqu %xmm|movups %xmm|rep stos"],
             ["vmovdqu %ymm|vmovups %ymm"],
@@ -988,6 +995,24 @@ fn witness(rows: List[Instruction], terms: List[String]) -> Option[String] {
     sequence(rows, terms, true)
 }
 
+fn sampled_near(rows: List[Instruction], start: u64, end: u64) -> bool {
+    let mut first = start
+    while first > int.saturating_sub(start, 4)
+        && rows[first - 1].text != "int3"
+        && rows[first - 1].text != "ret" {
+        first -= 1
+    }
+    for j in first .. order.min(end + 5, list.len(rows)) {
+        if rows[j].text == "int3" || rows[j].text == "ret" && j > end {
+            break
+        }
+        if rows[j].hits > 0 {
+            return true
+        }
+    }
+    false
+}
+
 fn sequence(rows: List[Instruction], terms: List[String], need_sample: bool) -> Option[String] {
     if list.is_empty(terms) {
         return None
@@ -1020,24 +1045,8 @@ fn sequence(rows: List[Instruction], terms: List[String], need_sample: bool) -> 
                 end = j
             }
         }
-        if step == list.len(terms) {
-            if !need_sample {
-                return Some(take trace)
-            }
-            let mut first = i
-            while first > int.saturating_sub(i, 4)
-                && rows[first - 1].text != "int3"
-                && rows[first - 1].text != "ret" {
-                first -= 1
-            }
-            for j in first .. order.min(end + 5, list.len(rows)) {
-                if rows[j].text == "int3" || rows[j].text == "ret" && j > end {
-                    break
-                }
-                if rows[j].hits > 0 {
-                    return Some(take trace)
-                }
-            }
+        if step == list.len(terms) && (!need_sample || sampled_near(rows, i, end)) {
+            return Some(take trace)
         }
     }
     None
@@ -1046,9 +1055,11 @@ fn sequence(rows: List[Instruction], terms: List[String], need_sample: bool) -> 
 fn hot_loop(
     rows: List[Instruction],
     body: List[String],
-    cost: List[String],
+    feature: List[String],
+    found: Verdict,
+    absent: Verdict,
 ) -> Option[(Verdict, String)] {
-    let mut clean: Option[(Verdict, String)] = None
+    let mut fallback: Option[(Verdict, String)] = None
     let mut first = 0u64
     for end in 0u64 .. list.len(rows) {
         let Some((branch, target)) = string.split_once(rows[end].text, " ") else {
@@ -1076,8 +1087,8 @@ fn hot_loop(
         }
         // A later backedge can wrap the same accesses plus a cold slow path.
         first = end + 1
-        if let Some(extra) = sequence(turns, cost, false) {
-            return Some((Present, "\(trace) / \(extra)"))
+        if let Some(extra) = sequence(turns, feature, false) {
+            return Some((found, "\(trace) / \(extra)"))
         }
         let mut calls = false
         for r in turns {
@@ -1087,21 +1098,121 @@ fn hot_loop(
             }
         }
         if !calls {
-            clean = Some((Cleared, "\(trace) → \(rows[end].text)"))
+            fallback = Some((clone(absent), "\(trace) → \(rows[end].text)"))
         }
     }
-    take clean
+    take fallback
 }
 
-fn called_body(rows: List[Instruction], call: u64, terms: List[String]) -> Option[String] {
+fn call_target(rows: List[Instruction], call: u64) -> Option[u64] {
     let addr = string.strip_prefix(rows[call].text, "call ")?
     let target: u64 = result.ok(int.parse_uint(addr, 16))?
     for j in 0u64 .. list.len(rows) {
-        if rows[j].pc == target && matches(rows[j].text, terms[0]) {
-            return sequence(list.slice(rows, j, order.min(j + 12, list.len(rows))), terms, false)
+        if rows[j].pc == target {
+            return Some(j)
         }
     }
     None
+}
+
+fn called_body(rows: List[Instruction], call: u64, terms: List[String]) -> Option[String] {
+    let j = call_target(rows, call)?
+    if !matches(rows[j].text, terms[0]) {
+        return None
+    }
+    sequence(list.slice(rows, j, order.min(j + 12, list.len(rows))), terms, false)
+}
+
+fn task_leaf(rows: List[Instruction]) -> Option[(Verdict, String)] {
+    for i in 0u64 .. list.len(rows) {
+        let Some(start) = call_target(rows, i) else {
+            continue
+        }
+        let mut end = start
+        while end < list.len(rows)
+            && rows[end].text != "ret"
+            && rows[end].text != "int3"
+            && !string.starts_with(rows[end].text, "call ") {
+            end += 1
+        }
+        if end == list.len(rows) || rows[end].text != "ret" {
+            continue
+        }
+        let entry = list.slice(rows, start, end + 1)
+        let Some(
+            turn,
+        ) = sequence(entry, ["test $0x7,", "!je ", "!xor %", "!lea 0x5("], false) else {
+            continue
+        }
+        if !sampled_near(rows, i, i) && !sampled_near(entry, 0, end - start) {
+            continue
+        }
+        let trace = "\(rows[i].pc:x) \(rows[i].text) → \(turn)"
+        if let Some(check) = sequence(entry, ["0x18(%r14)|0x10(%r14)"], false) {
+            return Some((Present, "\(trace) / \(check)"))
+        }
+        return Some((Cleared, take trace))
+    }
+    None
+}
+
+fn dword_parent(reg: String) -> Option[String] {
+    match reg {
+        "%eax" | "%ebx" | "%ecx" | "%edx" | "%esi" | "%edi" | "%ebp" | "%esp" => {
+            let suffix = string.strip_prefix(reg, "%e")?
+            Some("%r\(suffix)")
+        },
+        "%r8d"
+            | "%r9d"
+            | "%r10d"
+            | "%r11d"
+            | "%r12d"
+            | "%r13d"
+            | "%r14d"
+            | "%r15d" => Some(string.from(string.strip_suffix(reg, "d")?)),
+        _ => None,
+    }
+}
+
+fn u32_sentinel(rows: List[Instruction]) -> Option[(Verdict, String)] {
+    let mut direct: Option[(Verdict, String)] = None
+    for i in 0u64 .. list.len(rows) {
+        let text = rows[i].text
+        if let Some(reg) = string.strip_prefix(text, "cmp $0xffffffff,") {
+            if option.is_some(dword_parent(reg)) && sampled_near(rows, i, i) {
+                direct = Some((Cleared, "\(rows[i].pc:x) \(text)"))
+            }
+            continue
+        }
+        let Some(reg) = string.strip_prefix(text, "mov $0xffffffff,") else {
+            continue
+        }
+        let Some(wide) = dword_parent(reg) else {
+            continue
+        }
+        for j in i + 1 .. order.min(i + 7, list.len(rows)) {
+            let op = rows[j].text
+            if let Some(args) = string.strip_prefix(op, "cmp ") {
+                let used = string.starts_with(args, "\(reg),")
+                    || string.ends_with(args, ",\(reg)")
+                    || string.starts_with(args, "\(wide),")
+                    || string.ends_with(args, ",\(wide)")
+                if used && sampled_near(rows, i, j) {
+                    return Some((Present, "\(rows[i].pc:x) \(text) → \(op)"))
+                }
+                break
+            }
+            if op == "int3"
+                || op == "ret"
+                || string.starts_with(op, "j")
+                || string.starts_with(op, "call ")
+                || string.contains(op, reg)
+                || string.contains(op, wide) {
+                break
+            }
+        }
+    }
+    take direct
 }
 
 fn bounded_copy(rows: List[Instruction]) -> Option[(Verdict, String)] {
@@ -1355,12 +1466,19 @@ fn line_probe(rows: List[Instruction]) -> Option[(Verdict, String)] {
 
 fn detect(spec: Probe, rows: List[Instruction]) -> Option[(Verdict, String)] {
     match spec {
-        HotLoop(body: body, cost: cost) => hot_loop(rows, body, cost),
+        HotLoop(
+            body: body,
+            feature: feature,
+            found: found,
+            absent: absent,
+        ) => hot_loop(rows, body, feature, found, absent),
         BoundedCopy => bounded_copy(rows),
         ChannelPoll => channel_poll(rows),
         FloatSelfCompare => float_self_compare(rows),
         VectorWidth(op) => vector_width(rows, op),
+        TaskLeaf => task_leaf(rows),
         TaskMultiplier => task_multiplier(rows),
+        U32Sentinel => u32_sentinel(rows),
         LaneReserve => lane_reserve(rows),
         CacheLine => line_probe(rows),
         Sequence(bad: bad, good: good) => {
