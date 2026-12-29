@@ -2862,19 +2862,64 @@ fn mirrored(op: ir.CompareOp) -> ir.CompareOp {
     }
 }
 
-// three_way produces 1 + (a > b) - (a < b). Only integer comparisons
-// participate, including the unsigned keys produced by float.total_order.
+// An ordering word is 0 (Less), 1 (Equal), or 2 (Greater). Any comparison against
+// one of those tags that accepts one or two outcomes is equivalent to `== tag` or `!= tag`.
+fn order_outcome(op: ir.CompareOp, k: u64) -> Option[(u64, bool)] {
+    match (op, k) {
+        (ir.Eq, 0) | (ir.Lt, 1) | (ir.Le, 0) => Some((0, false)),
+        (ir.Ne, 0) | (ir.Ge, 1) | (ir.Gt, 0) => Some((0, true)),
+        (ir.Eq, 1) => Some((1, false)),
+        (ir.Ne, 1) => Some((1, true)),
+        (ir.Eq, 2) | (ir.Gt, 1) | (ir.Ge, 2) => Some((2, false)),
+        (ir.Ne, 2) | (ir.Le, 1) | (ir.Lt, 2) => Some((2, true)),
+        _ => None,
+    }
+}
+
+// three_way produces 1 + (a > b) - (a < b), optionally reversed by `2 - order` for Desc[T].
+// Only integer comparisons participate, including the unsigned keys produced by float.total_order.
 fn order_predicate(
     w: ir.Body,
     s: Sums,
     to: List[u64],
     facts: Facts,
     at: u64,
-    op: ir.CompareOp,
     tag: u64,
+    negated: bool,
     result: ir.ValueId,
 ) -> Option[ir.Inst] {
-    let ir.Binary(op: ir.Sub, ty: ir.I64, left: sum, right: lt, fail: None, ..) = w.insts[at] else {
+    let mut cur = at
+    let mut tag = tag
+    for _ in 0u64 .. ORDER_FIELDS {
+        let ir.Binary(
+            op: ir.Sub,
+            ty: ir.I64,
+            left: two,
+            right: inner,
+            fail: None,
+            ..,
+        ) = w.insts[cur] else {
+            break
+        }
+        let k = pr_resolve(to, ir.value_name(two))
+        if s.root[k] != PR_NONE || s.offset[k] != 2 {
+            break
+        }
+        let next = facts.at[pr_resolve(to, ir.value_name(inner))]
+        if next == PR_NONE {
+            return None
+        }
+        cur = next
+        tag = 2 - tag
+    }
+    let ir.Binary(
+        op: ir.Sub,
+        ty: ir.I64,
+        left: sum,
+        right: lt,
+        fail: None,
+        ..,
+    ) = w.insts[cur] else {
         return None
     }
     let add = facts.at[pr_resolve(to, ir.value_name(sum))]
@@ -2882,30 +2927,47 @@ fn order_predicate(
     if add == PR_NONE || less == PR_NONE {
         return None
     }
-    let ir.Binary(
-        op: ir.Add,
-        ty: ir.I64,
-        left: one,
-        right: gt,
-        fail: None,
-        ..,
-    ) = w.insts[add] else {
+    let ir.Binary(op: ir.Add, ty: ir.I64, left: al, right: ar, fail: None, ..) = w.insts[add] else {
         return None
     }
-    let unit = pr_resolve(to, ir.value_name(one))
+    let al_r = pr_resolve(to, ir.value_name(al))
+    let ar_r = pr_resolve(to, ir.value_name(ar))
+    let gt = if s.root[al_r] == PR_NONE && s.offset[al_r] == 1 {
+        ar
+    } else if s.root[ar_r] == PR_NONE && s.offset[ar_r] == 1 {
+        al
+    } else {
+        return None
+    }
     let greater = facts.at[pr_resolve(to, ir.value_name(gt))]
-    if s.root[unit] != PR_NONE || s.offset[unit] != 1 || greater == PR_NONE {
+    if greater == PR_NONE {
         return None
     }
-    let ir.Compare(op: ir.Lt, ty: ty, left: a, right: b, ..) = w.insts[less] else {
+    let ir.Compare(op: lop, ty: ty, left: la, right: lb, ..) = w.insts[less] else {
         return None
     }
-    let ir.Compare(op: ir.Gt, ty: other, left: x, right: y, ..) = w.insts[greater] else {
+    let (a, b) = if lop == ir.Lt {
+        (la, lb)
+    } else if lop == ir.Gt {
+        (lb, la)
+    } else {
         return None
     }
+    let ir.Compare(op: gop, ty: other, left: gx, right: gy, ..) = w.insts[greater] else {
+        return None
+    }
+    let (x, y) = if gop == ir.Gt {
+        (gx, gy)
+    } else if gop == ir.Lt {
+        (gy, gx)
+    } else {
+        return None
+    }
+    let ra = pr_resolve(to, ir.value_name(a))
+    let rb = pr_resolve(to, ir.value_name(b))
     if ty != other
-        || pr_resolve(to, ir.value_name(a)) != pr_resolve(to, ir.value_name(x))
-        || pr_resolve(to, ir.value_name(b)) != pr_resolve(to, ir.value_name(y)) {
+        || ra != pr_resolve(to, ir.value_name(x))
+        || rb != pr_resolve(to, ir.value_name(y)) {
         return None
     }
     let test = match tag {
@@ -2913,18 +2975,23 @@ fn order_predicate(
         1 => ir.Eq,
         _ => ir.Gt,
     }
-    let direct = if op == ir.Eq {
-        test
-    } else {
+    let direct = if negated {
         ir.opposite(test)
+    } else {
+        test
     }
-    Some(ir.Compare(op: direct, ty: ty, result: result, left: a, right: b))
+    if s.root[ra] == PR_NONE && s.root[rb] != PR_NONE {
+        Some(ir.Compare(op: mirrored(direct), ty: ty, result: result, left: b, right: a))
+    } else {
+        Some(ir.Compare(op: direct, ty: ty, result: result, left: a, right: b))
+    }
 }
 
 // The fields an order over several of them settles: `later` where `tied`, and else `first`.
 type OrderNode: plain =
     ScalarOrder(ty: ir.Int, a: ir.ValueId, b: ir.ValueId)
     | TiedOrder(later: u64, first: u64)
+    | ReversedOrder(inner: u64)
 
 const ORDER_FIELDS: u64 = 8
 
@@ -2941,10 +3008,32 @@ fn order_const(b: ir.Body, def: List[u64], v: ir.ValueId) -> Option[u64] {
 }
 
 fn order_node(b: ir.Body, def: List[u64], v: u64) -> Option[OrderNode] {
-    if def[v] == PR_NONE {
+    let mut cur = v
+    let mut rev = false
+    for _ in 0u64 .. ORDER_FIELDS {
+        if def[cur] == PR_NONE {
+            return None
+        }
+        let ir.Binary(
+            op: ir.Sub,
+            ty: ir.I64,
+            left: two,
+            right: inner,
+            fail: None,
+            ..,
+        ) = view b.insts[def[cur]] else {
+            break
+        }
+        if order_const(b, def, two) != Some(2) {
+            break
+        }
+        cur = ir.value_name(inner)
+        rev = !rev
+    }
+    if def[cur] == PR_NONE {
         return None
     }
-    match view b.insts[def[v]] {
+    match view b.insts[def[cur]] {
         ir.Binary(op: ir.Sub, ty: ir.I64, left: sum, right: lt, fail: None, ..) => {
             let (add, less) = (def[ir.value_name(sum)], def[ir.value_name(lt)])
             if add == PR_NONE || less == PR_NONE {
@@ -2953,27 +3042,52 @@ fn order_node(b: ir.Body, def: List[u64], v: u64) -> Option[OrderNode] {
             let ir.Binary(
                 op: ir.Add,
                 ty: ir.I64,
-                left: one,
-                right: gt,
+                left: al,
+                right: ar,
                 fail: None,
                 ..,
             ) = b.insts[add] else {
                 return None
             }
+            let gt = if order_const(b, def, al) == Some(1) {
+                ar
+            } else if order_const(b, def, ar) == Some(1) {
+                al
+            } else {
+                return None
+            }
             let more = def[ir.value_name(gt)]
-            if order_const(b, def, one) != Some(1) || more == PR_NONE {
+            if more == PR_NONE {
                 return None
             }
-            let ir.Compare(op: ir.Lt, ty: ty, left: x, right: y, ..) = b.insts[less] else {
+            let ir.Compare(op: lop, ty: ty, left: lx, right: ly, ..) = b.insts[less] else {
                 return None
             }
-            let ir.Compare(op: ir.Gt, ty: of, left: p, right: q, ..) = b.insts[more] else {
+            let (x, y) = if lop == ir.Lt {
+                (lx, ly)
+            } else if lop == ir.Gt {
+                (ly, lx)
+            } else {
+                return None
+            }
+            let ir.Compare(op: gop, ty: of, left: gp, right: gq, ..) = b.insts[more] else {
+                return None
+            }
+            let (p, q) = if gop == ir.Gt {
+                (gp, gq)
+            } else if gop == ir.Lt {
+                (gq, gp)
+            } else {
                 return None
             }
             if ty != of || x != p || y != q {
                 return None
             }
-            Some(ScalarOrder(ty: ty, a: x, b: y))
+            if rev {
+                Some(ScalarOrder(ty: ty, a: y, b: x))
+            } else {
+                Some(ScalarOrder(ty: ty, a: x, b: y))
+            }
         }
         ir.Call(call: c) => {
             let row = view b.calls[int.widen(c.id)]
@@ -3012,7 +3126,11 @@ fn order_node(b: ir.Body, def: List[u64], v: u64) -> Option[OrderNode] {
                     return None
                 }
             }
-            Some(TiedOrder(later: ir.value_name(later), first: ir.value_name(first)))
+            if rev {
+                Some(ReversedOrder(inner: cur))
+            } else {
+                Some(TiedOrder(later: ir.value_name(later), first: ir.value_name(first)))
+            }
         }
         ir.Const(..)
             | ir.Literal(..)
@@ -3053,6 +3171,7 @@ fn order_width(b: ir.Body, def: List[u64], v: u64, left: u64) -> Option[u64] {
     }
     match order_node(b, def, v)? {
         ScalarOrder(..) => Some(1),
+        ReversedOrder(inner: inner) => order_width(b, def, inner, left - 1),
         TiedOrder(later: later, first: first) => {
             let n = order_width(b, def, first, left - 1)?
             let m = order_width(b, def, later, left - 1)?
@@ -3088,6 +3207,9 @@ fn order_test(
         fail("an order test lost its fields")
     }
     let inst = match node {
+        ReversedOrder(inner: inner) => {
+            return order_test(mut w, b, def, mut made, inner, 2 - tag, negated, result, origin)
+        }
         ScalarOrder(ty: ty, a: x, b: y) => {
             let test = match tag {
                 0 => ir.Lt,
@@ -3172,14 +3294,15 @@ fn fold_order_tests(b: ir.Body, mut known: Known) -> Option[ir.Body] {
         let ir.Compare(op: op, left: l, right: x, ..) = b.insts[i] else {
             continue
         }
-        if op != ir.Eq && op != ir.Ne {
-            continue
-        }
-        for (v, c) in [(l, x), (x, l)] {
-            if let Some(tag) = order_const(b, def, c) && tag <= 2 {
-                if let Some(TiedOrder(..)) = order_node(b, def, ir.value_name(v)) {
-                    ir.push(mut tests, (i, ir.value_name(v), tag, op == ir.Ne))
-                    break
+        for (v, c, cmp_op) in [(l, x, op), (x, l, mirrored(op))] {
+            if let Some(k) = order_const(b, def, c) {
+                if let Some((tag, negated)) = order_outcome(cmp_op, k) {
+                    if let Some(
+                        TiedOrder(..) | ReversedOrder(..),
+                    ) = order_node(b, def, ir.value_name(v)) {
+                        ir.push(mut tests, (i, ir.value_name(v), tag, negated))
+                        break
+                    }
                 }
             }
         }
@@ -3280,8 +3403,8 @@ fn plain_compare(
         (op, l, x, a, c)
     }
     if s.root[c] == PR_NONE && facts.at[a] != PR_NONE {
-        if (op == ir.Eq || op == ir.Ne) && s.offset[c] <= 2 {
-            if let Some(test) = order_predicate(w, s, to, facts, facts.at[a], op, s.offset[c], r) {
+        if let Some((tag, negated)) = order_outcome(op, s.offset[c]) {
+            if let Some(test) = order_predicate(w, s, to, facts, facts.at[a], tag, negated, r) {
                 return Some(test)
             }
         }
