@@ -8,8 +8,6 @@ fn tripped(got: Result[(), String], want: String) -> bool {
 fn refuse_all(
     views: List[fleet_kernel.placement.ScoreView],
     limits: fleet_kernel.placement.Limits,
-    plan: Option[fleet_kernel.placement.Plan],
-    now: u64,
 ) -> Option[u64] {
     None
 }
@@ -17,8 +15,6 @@ fn refuse_all(
 fn invent_other(
     views: List[fleet_kernel.placement.ScoreView],
     limits: fleet_kernel.placement.Limits,
-    plan: Option[fleet_kernel.placement.Plan],
-    now: u64,
 ) -> Option[u64] {
     Some(pollen.OTHER)
 }
@@ -211,14 +207,14 @@ fn fleet_replica_release_is_not_writer_authority() -> Result[(), ()] {
 
 type PlacementPage {
     views: List[fleet_kernel.placement.ScoreView],
-    plan: fleet_kernel.placement.Plan
+    plan: fleet_planner.placement.Plan
 }
 
 type PlacementPreview = fn(
     PlacementPage,
     List[fleet_kernel.placement.ScoreView],
-    Option[fleet_kernel.placement.DomainGoal],
-) -> fleet.live.EvaluatedDecision
+    Option[fleet_planner.placement.DomainGoal],
+) -> Option[u64]
 
 fn zone(id: u64) -> fleet_kernel.roster.Domain {
     option.unwrap(fleet_kernel.roster.parse_domain("zone-\(id)"))
@@ -251,48 +247,77 @@ fn placement_page(f: envoy.Fixture) -> PlacementPage {
             list.push(mut views, score)
         }
     }
-    let mut plan = fleet.scale_sim.triangle(targets, targets[0].node, 0)
+    let revision = fleet_planner.survival.Revision(snapshot: 1, policy: 1)
+    let tenure = fleet_planner.survival.Tenure(
+        store_id: (1, 2),
+        head: ports.genesis().pair,
+        holder: targets[0],
+    )
+    let mut tenures: Map[u64, fleet_planner.survival.Tenure] = map.new()
+    map.insert(mut tenures, 1, tenure)
+    let mut sites: Map[fleet_kernel.survival.Target, fleet_planner.survival.Site] = map.new()
     for target in targets {
-        let mut site = option.unwrap(map.remove(mut plan.sites, target))
-        site.domain = Some(f.upstream[ports.locality_of(f, target.node)].zone)
-        map.insert(mut plan.sites, target, take site)
+        let mut routes: Map[u64, fleet_planner.survival.StorePath] = map.new()
+        map.insert(
+            mut routes,
+            1,
+            fleet_planner.survival.StorePath(tenure, peer: tenure.holder, connection: Connected(1)),
+        )
+        let site = fleet_planner.survival.Site(
+            revision,
+            target,
+            domain: Some(f.upstream[ports.locality_of(f, target.node)].zone),
+            approved: true,
+            routes: take routes,
+            measured_at_ns: 0,
+            max_age_ns: 1,
+            legs: map.new(),
+            capacity: map.new(),
+        )
+        map.insert(mut sites, target, take site)
     }
+    let plan = fleet_planner.placement.Plan(
+        policy: fleet_planner.survival.Policy(
+            revision,
+            tenures: take tenures,
+            required: [],
+            host_loss: None,
+        ),
+        sites: take sites,
+        backups: map.new(),
+        window: None,
+        domains: None,
+    )
     PlacementPage(views: take views, plan: take plan)
 }
 
 fn preview(
     page: PlacementPage,
     views: List[fleet_kernel.placement.ScoreView],
-    goal: Option[fleet_kernel.placement.DomainGoal],
-) -> fleet.live.EvaluatedDecision {
+    goal: Option[fleet_planner.placement.DomainGoal],
+) -> Option[u64] {
     let mut plan = clone(page.plan)
     plan.domains = clone(goal)
-    let input = fleet.live.PlacementInput(
-        request_alias: 1,
-        plan_digest: 1,
-        command: fleet.scale_sim.placement_command(),
-        plan: take plan,
-    )
     let limits = fleet_kernel.placement.Limits(
         prefer_ppm: 0,
         max_ppm: fleet_kernel.placement.SCORE_ONE,
     )
-    fleet.live.preview_placement(input, views, limits, 0)
+    fleet_planner.placement.choose(views, limits, plan, 0)
 }
 
 fn skip_domain_goal(
     page: PlacementPage,
     views: List[fleet_kernel.placement.ScoreView],
-    goal: Option[fleet_kernel.placement.DomainGoal],
-) -> fleet.live.EvaluatedDecision {
+    goal: Option[fleet_planner.placement.DomainGoal],
+) -> Option[u64] {
     preview(page, views, None)
 }
 
 fn collapse_domains(
     page: PlacementPage,
     views: List[fleet_kernel.placement.ScoreView],
-    goal: Option[fleet_kernel.placement.DomainGoal],
-) -> fleet.live.EvaluatedDecision {
+    goal: Option[fleet_planner.placement.DomainGoal],
+) -> Option[u64] {
     let mut pooled = clone(views)
     let domain = zone(envoy.ZONE_A)
     for i in 0 .. list.len(pooled) {
@@ -308,7 +333,7 @@ fn check_domain_nodes(
 ) -> Result[(), String] {
     let mut actual: List[(u64, List[u64])] = list.new()
     for (id, _) in expected {
-        let goal = Some(fleet_kernel.placement.DomainGoal(
+        let goal = Some(fleet_planner.placement.DomainGoal(
             eligible_targets: [],
             mandatory: [zone(id)],
             recovery: [],
@@ -316,7 +341,7 @@ fn check_domain_nodes(
         ))
         let mut nodes: List[u64] = list.new()
         for v in page.views {
-            if let Selected(node, _, _) = project(page, [v], goal).outcome {
+            if let Some(node) = project(page, [v], goal) {
                 list.push(mut nodes, node)
             }
         }
@@ -328,18 +353,11 @@ fn check_domain_nodes(
     Ok(())
 }
 
-fn refused(decision: fleet.live.EvaluatedDecision) -> bool {
-    decision.outcome == Refused(TargetFull) && list.len(decision.candidates) == 0
-}
-
-fn check_recovery(decision: fleet.live.EvaluatedDecision, fits: bool) -> Result[(), String] {
-    if fits {
-        if let Selected(_, _, _) = decision.outcome {
-            return Ok(())
-        }
+fn check_recovery(picked: Option[u64], fits: bool) -> Result[(), String] {
+    if fits && picked == None {
         return Error("placement refused surviving capacity")
     }
-    if !refused(decision) {
+    if !fits && picked != None {
         return Error("placement admitted insufficient surviving capacity")
     }
     Ok(())
@@ -350,14 +368,13 @@ fn check_missing_domain(
     project: PlacementPreview,
     missing: u64,
 ) -> Result[(), String] {
-    let goal = Some(fleet_kernel.placement.DomainGoal(
+    let goal = Some(fleet_planner.placement.DomainGoal(
         eligible_targets: [],
         mandatory: [zone(missing)],
         recovery: [],
         simultaneous: [],
     ))
-    let decision = project(page, page.views, goal)
-    if !refused(decision) {
+    if project(page, page.views, goal) != None {
         return Error("placement admitted an unavailable mandatory domain")
     }
     Ok(())
@@ -370,16 +387,16 @@ fn check_envoy_domains(
     surviving: u64,
 ) -> Result[(), ()] {
     let page = placement_page(f)
-    let fits = Some(fleet_kernel.placement.DomainGoal(
+    let fits = Some(fleet_planner.placement.DomainGoal(
         eligible_targets: [],
         mandatory: [],
-        recovery: fleet_kernel.resources.recover_places(surviving),
+        recovery: fleet_planner.packing.recover_places(surviving),
         simultaneous: [],
     ))
-    let exceeds = Some(fleet_kernel.placement.DomainGoal(
+    let exceeds = Some(fleet_planner.placement.DomainGoal(
         eligible_targets: [],
         mandatory: [],
-        recovery: fleet_kernel.resources.recover_places(surviving + 1),
+        recovery: fleet_planner.packing.recover_places(surviving + 1),
         simultaneous: [],
     ))
     if let Error(why) = check_domain_nodes(page, preview, expected) {

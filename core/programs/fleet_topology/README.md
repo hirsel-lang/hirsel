@@ -77,12 +77,6 @@ free of invitation bytes, secrets and application data.
 * `Observation[S,A]` records state, reasons, deadline, independently observed
   effects, receipt, durable effect count, dependencies and charges by leg.
   Record no-effect and refusal rows. Result delivery gets its own row.
-* `PlacementDecision` compares the request and Place identity, revisions,
-  demand window, boot time, exact candidate page and verdict. Preview has
-  zero effects. Pass the original chosen record to
-  [live.scheduler_decision](../fleet/placement_evidence.hirsel) for reconciliation.
-  Intern full candidate pages separately from refusal reasons and plan digests.
-  A replay has no new page.
 * [Authority and admission](oracle.hirsel) check complete observations at use.
   Within one context and connection generation, join `WriteAdmitted` by
   `(id, intent)`. Match the intent at issue and the admission ID and full
@@ -103,8 +97,7 @@ free of invitation bytes, secrets and application data.
   After `Restarted`, supply `Reconciled` with the Catalog revision and the full
   result under the original key, including absence or refusal. Keep `Delivered`
   separate even for matching late replies. Receipt aliases are scoped by Catalog.
-* The [placement recovery checks](../fleet/topology_placement_laws.hirsel) consume
-  the shared Compute pool codec. The controller fixture checks both the exact
+* The [placement turn laws](../fleet/place_turn_laws.hirsel) check both the
   per-Place slot deltas and the balances after reopening the controller.
   Supply initial funding independently and retain the observer across crashes.
   [Offline cost](efficiency.hirsel) sees future inputs only to compute a lower

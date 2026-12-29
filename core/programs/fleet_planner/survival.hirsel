@@ -1,0 +1,188 @@
+pub type Operation: key = Session | Bootstrap | Renewal | Read | Write | Placement | Publication
+
+pub type Revision: key {
+    snapshot: u64,
+    policy: u64
+}
+
+// TenureChanged supplies the StoreId words, Place (the map key) and
+// fenced head. The controller resolves the holder to its roster target.
+pub type Tenure: key {
+    store_id: (u64, u64),
+    head: fleet_kernel.move_kernel.HeadPair,
+    holder: fleet_kernel.survival.Target
+}
+
+pub type Connection: key = Connected(u64) | Lost(u64)
+
+// Project only the connection for this verified context and peer pair.
+// A late loss cannot retire a different connection generation.
+pub type StorePath {
+    tenure: Tenure,
+    peer: fleet_kernel.survival.Target,
+    connection: Connection
+}
+
+pub fn lost(mut path: StorePath, generation: u64) {
+    if path.connection == Connected(generation) {
+        path.connection = Lost(generation)
+    }
+}
+
+fn reachable(policy: Policy, site: Site) -> bool {
+    if map.len(policy.tenures) == 0 {
+        return false
+    }
+    for (place, tenure) in policy.tenures {
+        if site.target == tenure.holder {
+            continue
+        }
+        let Some(path) = map.get(site.routes, place) else {
+            return false
+        }
+        if path.tenure != tenure || path.peer != tenure.holder {
+            return false
+        }
+        let Connected(_) = path.connection else {
+            return false
+        }
+    }
+    true
+}
+
+pub type Need {
+    operation: Operation,
+    leg: u64,
+    units: u64
+}
+
+pub type Scenario {
+    id: u64,
+    removed: List[fleet_kernel.survival.Dependency],
+    needs: List[Need]
+}
+
+pub type Leg {
+    measured_at_ns: u64,
+    max_age_ns: u64,
+    complete: bool,
+    dependencies: List[fleet_kernel.survival.Dependency],
+    reservation: u64
+}
+
+// The enclosing keys bind every leg to its revision, target, failure,
+// operation and leg identity. Capacity is residual after prior commitments.
+pub type Site {
+    revision: Revision,
+    target: fleet_kernel.survival.Target,
+    domain: Option[u64],
+    approved: bool,
+    routes: Map[u64, StorePath],
+    measured_at_ns: u64,
+    max_age_ns: u64,
+    legs: Map[(u64, Operation, u64), Leg],
+    capacity: Map[u64, u64]
+}
+
+pub type Policy {
+    revision: Revision,
+    tenures: Map[u64, Tenure],
+    required: List[Scenario],
+    host_loss: Option[Scenario]
+}
+
+pub type Assessment: key = Feasible | Unknown | Blocked
+
+pub fn fresh(now: u64, at: u64, bound: u64) -> bool noalloc {
+    now >= at && now - at < bound
+}
+
+fn survives(site: Site, scenario: Scenario, lost: List[u64], now: u64) -> Assessment {
+    if list.len(scenario.needs) == 0 {
+        return Unknown
+    }
+    if let Some(domain) = site.domain {
+        if std.list.contains(lost, domain)
+            || std.list.contains(scenario.removed, HostDomain(domain)) {
+            return Blocked
+        }
+    } else if !list.is_empty(lost) {
+        return Unknown
+    } else {
+        for removed in scenario.removed {
+            if let HostDomain(_) = removed {
+                return Unknown
+            }
+        }
+    }
+    let mut used: Map[u64, u64] = map.new()
+    for need in scenario.needs {
+        let key = (scenario.id, need.operation, need.leg)
+        let Some(leg) = map.get(site.legs, key) else {
+            return Unknown
+        }
+        if !leg.complete || !fresh(now, leg.measured_at_ns, leg.max_age_ns) {
+            return Unknown
+        }
+        for dependency in leg.dependencies {
+            if std.list.contains(scenario.removed, dependency) {
+                return Blocked
+            }
+            if let HostDomain(domain) = dependency {
+                if std.list.contains(lost, domain) {
+                    return Blocked
+                }
+            }
+        }
+        let Some(available) = map.get(site.capacity, leg.reservation) else {
+            return Unknown
+        }
+        let charged = map.get_or(used, leg.reservation, 0u64)
+        if need.units == 0 || need.units > available - charged {
+            return Blocked
+        }
+        map.insert(mut used, leg.reservation, charged + need.units)
+    }
+    Feasible
+}
+
+pub fn assess(
+    policy: Policy,
+    site: Site,
+    target: fleet_kernel.survival.Target,
+    now: u64,
+    lost: Option[u64],
+) -> Assessment {
+    if site.revision != policy.revision
+        || site.target != target
+        || !fresh(now, site.measured_at_ns, site.max_age_ns) {
+        return Unknown
+    }
+    if !site.approved || !reachable(policy, site) {
+        return Blocked
+    }
+    if let Some(domain) = lost {
+        let Some(scenario) = view policy.host_loss else {
+            return Unknown
+        }
+        let one: Inline[u64, 1] = [domain]
+        return survives(site, scenario, inline.as_list(one), now)
+    }
+    for scenario in policy.required {
+        let result = survives(site, scenario, [], now)
+        if result != Feasible {
+            return result
+        }
+    }
+    Feasible
+}
+
+pub fn after_loss(policy: Policy, site: Site, lost: List[u64], now: u64) -> bool {
+    if list.is_empty(lost) {
+        return true
+    }
+    let Some(base) = view policy.host_loss else {
+        return false
+    }
+    survives(site, base, lost, now) == Feasible
+}
