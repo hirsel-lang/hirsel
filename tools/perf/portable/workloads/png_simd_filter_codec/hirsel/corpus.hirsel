@@ -1,0 +1,160 @@
+const IMAGES: u64 = 24
+
+fn limits() -> image_core.image.Limits {
+    image_core.image.Limits(
+        max_bytes: 67108864,
+        max_header_bytes: 1048576,
+        max_pixels: 4194304,
+        max_frames: 1,
+        max_steps: 1099511627776,
+        max_scratch_bytes: 16777216,
+    )
+}
+
+fn read(d: Dir, path: String) -> Result[Bytes, String] waits {
+    let mut b: Bytes = list.new()
+    std.file.read_bounded(d, mut b, path, 67108864) ?=> |_| "cannot read \(path)"
+    Ok(take b)
+}
+
+type Frame {
+    png: Bytes,
+    src: image_core.image.Raster,
+    decoded: image_core.image.Raster,
+    encoded: Bytes,
+    above: Bytes,
+    lines: List[Bytes],
+    rows: Bytes
+}
+
+fn frame(d: Dir, i: u64, filter: u8, reverse: bool) -> Result[Frame, String] waits {
+    let png = read(d, "png\(i)")?
+    let rgba = read(d, "rgba\(i)")?
+    let width: u32 = list.word_be(png, 16)
+    let height: u32 = list.word_be(png, 20)
+    let n: u64 = 4 * int.widen(width)
+    let h: u64 = int.widen(height)
+    assert(list.len(rgba) == h * n)
+    let mut lines: List[Bytes] = list.with_capacity(h)
+    let mut rows: Bytes = list.new()
+    if filter != 0 {
+        let f: u64 = int.widen(filter)
+        rows = read(d, "rows\(100 * f + i)")?
+        assert(list.len(rows) == h * (n + 1))
+        if !reverse {
+            for _ in 0u64 .. h {
+                list.push(mut lines, list.filled(n + 1, 255u8))
+            }
+        }
+    }
+    Ok(Frame(
+        png: take png,
+        src: image_core.image.Raster(width, height, rgba: take rgba),
+        decoded: image_core.image.Raster(width: 0, height: 0, rgba: list.new()),
+        encoded: list.new(),
+        above: list.filled(n, 0u8),
+        lines: take lines,
+        rows: take rows,
+    ))
+}
+
+fn filter_rows(mut c: Frame, f: u8) {
+    let n = list.len(c.above)
+    for y in 0u64 .. list.len(c.lines) {
+        let at = y * n
+        let up = if y == 0 {
+            list.slice(c.above, 0, n)
+        } else {
+            list.slice(c.src.rgba, at - n, at)
+        }
+        let line = list.slice(c.src.rgba, at, at + n)
+        image_core.image.filter_rgba8(mut c.lines[y], line, up, f)
+    }
+}
+
+fn unfilter_rows(mut c: Frame, f: u8) {
+    let n = list.len(c.above)
+    for y in 0u64 .. int.widen(c.src.height) {
+        image_core.image.unfilter_rgba8(mut c.rows, y * (n + 1) + 1, n, y != 0, f)
+    }
+}
+
+fn check_rows(c: Frame, f: u8, reverse: bool, crc: u32) -> u32 {
+    let n = list.len(c.above)
+    let mut sum = crc
+    for y in 0u64 .. int.widen(c.src.height) {
+        let start = y * (n + 1)
+        assert(c.rows[start] == f)
+        if reverse {
+            assert(
+                list.slice(c.rows, start + 1, start + 1 + n)
+                    == list.slice(c.src.rgba, y * n, (y + 1) * n),
+            )
+        } else {
+            assert(c.lines[y] == list.slice(c.rows, start, start + 1 + n))
+            sum = std.crc32.update(sum, c.lines[y], 0, n + 1)
+        }
+    }
+    if reverse {
+        std.crc32.update(sum, c.rows, 0, list.len(c.rows))
+    } else {
+        sum
+    }
+}
+
+fn same(a: image_core.image.Raster, b: image_core.image.Raster) -> bool {
+    a.width == b.width && a.height == b.height && a.rgba == b.rgba
+}
+
+fn verify(d: Dir, out: Stdout) -> Result[(), String] waits {
+    for i in 0u64 .. IMAGES {
+        let c = frame(d, i, 0, false)?
+        for prefix in ["png", "peer-p", "peer-a"] {
+            let input = read(d, "\(prefix)\(i)")?
+            let decoded = image_core.image.decode_png(input, limits())
+                ?=> |_| "decode \(prefix)\(i)"
+            if !same(decoded, c.src) {
+                return Error("dimensions or RGBA8 differ for \(prefix)\(i)")
+            }
+        }
+        for (
+            prefix,
+            filter,
+        ) in [("hirsel-p", image_core.image.PngPaeth), ("hirsel-a", image_core.image.PngAdaptive)] {
+            let png = image_core.image.encode_png(c.src, 6, filter, limits())
+                ?=> |_| "encode \(prefix)\(i)"
+            std.file.write(d, "\(prefix)\(i)", png) ?=> |_| "write \(prefix)\(i)"
+        }
+        for f in 1u8 .. 5 {
+            let mut rows = frame(d, i, f, false)?
+            filter_rows(mut rows, f)
+            let _ = check_rows(rows, f, false, 0)
+            unfilter_rows(mut rows, f)
+            let _ = check_rows(rows, f, true, 0)
+        }
+    }
+    for i in 0u64 .. 32 {
+        let input = read(d, "bad\(i)")?
+        let Error(reason) = image_core.image.decode_png(input, limits()) else {
+            return Error("accepted bad\(i)")
+        }
+        if let image_core.image.PixelLimit = reason {
+            assert(i >= 28)
+        } else if let image_core.image.UnknownFormat = reason {
+            assert(i < 8)
+        } else if let image_core.image.Truncated = reason {
+            assert(i >= 16 && i < 24)
+        } else {
+            let image_core.image.Malformed = reason else {
+                fail("unexpected decoder refusal")
+            }
+            assert(i < 28)
+        }
+    }
+    stdout.write(
+        out,
+        "Hirsel matched 24 rasters, 48 libpng encodes and 96 row streams both ways. Rejected 32 controls.\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
