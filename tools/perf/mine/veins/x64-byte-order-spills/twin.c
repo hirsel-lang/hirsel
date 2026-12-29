@@ -1,9 +1,16 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 
 typedef struct { unsigned char *ptr; size_t len, cap; } Key;
+
+static inline int compare_key(Key a, Key b) {
+    for (size_t i = 0; i < 24; i++) {
+        if (a.ptr[i] < b.ptr[i]) return -1;
+        if (a.ptr[i] > b.ptr[i]) return 1;
+    }
+    return 0;
+}
 
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
@@ -16,8 +23,7 @@ int main(int argc, char **argv) {
     }
     for (uint64_t i = 0; i < n; i++) {
         Key a = *keys[h & 255], b = *keys[i & 255];
-        int cmp = memcmp(a.ptr, b.ptr, a.len < b.len ? a.len : b.len);
-        if (!cmp) cmp = (a.len > b.len) - (a.len < b.len);
+        int cmp = compare_key(a, b);
         h = h * 31 + 1 + (cmp > 0) - (cmp < 0);
     }
     printf("%llu\n", (unsigned long long)h);

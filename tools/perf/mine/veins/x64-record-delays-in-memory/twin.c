@@ -20,7 +20,6 @@ int main(int argc, char **argv) {
     double *ys = malloc(8 * sizeof *ys);
     for (uint64_t i = 0; i < n; i++) {
         ys[0] = step(&z, (double)(int64_t)(i % 5));
-        __asm__("" : : "r"(ys) : "memory");
         sum = (sum << 5 | sum >> 59) + bits(ys[0]);
     }
     line(&z, sum);

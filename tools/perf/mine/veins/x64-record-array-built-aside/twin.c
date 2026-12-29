@@ -14,8 +14,10 @@ static void step(Walk *w, uint64_t x) {
 int main(int argc, char **argv) {
     uint64_t n = strtoull(argv[1], 0, 10), x = 7;
     for (uint64_t i = 0; i < n; i++) {
-        Walk w = {.depth = 1};
-        for (int j = 0; j < 32; j++) w.waiting[j] = 1;
+        Walk w;
+        w.depth = 1;
+        w.waiting[i % 32] = 1;
+        w.far[i % 128] = 0.0;
         step(&w, x + i);
         step(&w, x ^ i);
         uint64_t bits;

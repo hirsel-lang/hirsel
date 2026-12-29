@@ -13,9 +13,8 @@ static Vec rotate(Vec q, float w, Vec v) { return add(v, 2.0f, cross(q, add(cros
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     Vec v = {1.0f, 2.0f, 3.0f};
-    volatile float qx = 0.48f, qy = 0.0f, qz = 0.6f, qw = 0.64f;
-    Vec q = {qx, qy, qz};
-    float w = qw;
+    const Vec q = {0.48f, 0.0f, 0.6f};
+    const float w = 0.64f;
     for (uint64_t n = strtoull(argv[1], NULL, 10); n > 0; n--) v = rotate(q, w, v);
     uint32_t b[3];
     memcpy(b, &v, sizeof b);
