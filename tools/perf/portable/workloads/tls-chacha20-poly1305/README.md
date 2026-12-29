@@ -21,9 +21,8 @@ Rows up to 64 bytes report per packet, the others per byte. Each round handles a
 batch of at most 64 packets and at most 1 MiB, with a new nonce for every packet
 as TLS 1.3 derives it. Associated data is 13 bytes, or 5 for 16,384 and 12 for
 1,048,576. Keys, nonces, associated data, input and output buffers exist before
-the window opens. The runtime writes into the caller's buffer, as libsodium does.
-`std.tls_aead` returns a new list for every packet, and that list is part of its
-time.
+the window opens. The runtime and `std.tls_aead` write into the caller's buffer,
+as libsodium does.
 
 ## Reproduce
 

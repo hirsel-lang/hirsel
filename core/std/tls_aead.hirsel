@@ -925,8 +925,10 @@ fn gcm_start(
     Ok(())
 }
 
-fn gcm_ctr(mut out: Bytes, len: u64, keys: AesKeys, nonce: Bytes, start: Inline[u64, 8]) noalloc {
-    let mut at = xor_words(mut out, 0, len, start, 4)
+// Encrypts `out` from `from` on.
+fn gcm_ctr(mut out: Bytes, from: u64, keys: AesKeys, nonce: Bytes, start: Inline[u64, 8]) noalloc {
+    let len = list.len(out)
+    let mut at = xor_words(mut out, from, len, start, 4)
     let mut n: u32 = 4
     if len - at > 64 {
         let lo_word: u64 = list.word_le(nonce, 0)
@@ -944,13 +946,6 @@ fn gcm_ctr(mut out: Bytes, len: u64, keys: AesKeys, nonce: Bytes, start: Inline[
     }
 }
 
-// A copy of b with room for a tag.
-fn copy_of(b: Bytes) -> Bytes {
-    let mut out: Bytes = list.with_capacity(list.len(b) + TAG_LEN)
-    list.append(mut out, b)
-    take out
-}
-
 fn put_tag(mut out: Bytes, tag: (u64, u64)) {
     let (lo, hi) = tag
     list.put_word_le(mut out, lo)
@@ -964,33 +959,51 @@ fn tag_matches(tag: (u64, u64), b: Bytes, at: u64) -> bool noalloc {
     ((lo ^ x) | (hi ^ y)) == 0
 }
 
-/// Seal plaintext under AES-128-GCM or AES-256-GCM (12-byte nonce, 16-byte tag appended).
+/// Seal plaintext under AES-128-GCM or AES-256-GCM (12-byte nonce), appending ciphertext+tag to `out`.
+pub fn aes_gcm_seal_to(
+    mut out: Bytes,
+    key: Bytes,
+    nonce: Bytes,
+    aad: Bytes,
+    plaintext: Bytes,
+) -> Result[(), AeadError] {
+    let mut keys = AesKeys(planes: [0; 120], rounds: 0)
+    let mut start: Inline[u64, 8] = [0; 8]
+    gcm_start(key, nonce, mut keys, mut start)?
+    let n = list.len(plaintext)
+    if n > 0x0fffffffe0u64 {
+        return Error(TooLong)
+    }
+    let at = list.len(out)
+    list.reserve(mut out, n + TAG_LEN)
+    list.append(mut out, plaintext)
+    gcm_ctr(mut out, at, keys, nonce, start)
+    let tag = gcm_tag(start, aad, list.slice(out, at, at + n))
+    put_tag(mut out, tag)
+    Ok(())
+}
+
+/// `aes_gcm_seal_to` into a new list.
 pub fn aes_gcm_seal(
     key: Bytes,
     nonce: Bytes,
     aad: Bytes,
     plaintext: Bytes,
 ) -> Result[Bytes, AeadError] {
-    let mut keys = AesKeys(planes: [0; 120], rounds: 0)
-    let mut start: Inline[u64, 8] = [0; 8]
-    gcm_start(key, nonce, mut keys, mut start)?
-    if list.len(plaintext) > 0x0fffffffe0u64 {
-        return Error(TooLong)
-    }
-    let mut out = copy_of(plaintext)
-    gcm_ctr(mut out, list.len(plaintext), keys, nonce, start)
-    let tag = gcm_tag(start, aad, out)
-    put_tag(mut out, tag)
-    Ok(take out)
+    let mut out: Bytes = []
+    aes_gcm_seal_to(mut out, key, nonce, aad, plaintext)?
+    Ok(out)
 }
 
-/// Open ciphertext+tag under AES-128-GCM or AES-256-GCM. Returns BadTag on authentication failure.
-pub fn aes_gcm_open(
+/// Open ciphertext+tag under AES-128-GCM or AES-256-GCM, appending the plaintext to `out`.
+/// Returns BadTag, with `out` as it was, on failure.
+pub fn aes_gcm_open_to(
+    mut out: Bytes,
     key: Bytes,
     nonce: Bytes,
     aad: Bytes,
     ciphertext_and_tag: Bytes,
-) -> Result[Bytes, AeadError] {
+) -> Result[(), AeadError] {
     let mut keys = AesKeys(planes: [0; 120], rounds: 0)
     let mut start: Inline[u64, 8] = [0; 8]
     gcm_start(key, nonce, mut keys, mut start)?
@@ -1002,9 +1015,22 @@ pub fn aes_gcm_open(
     if !tag_matches(gcm_tag(start, aad, ct), ciphertext_and_tag, n - TAG_LEN) {
         return Error(BadTag)
     }
-    let mut out = clone(ct)
-    gcm_ctr(mut out, n - TAG_LEN, keys, nonce, start)
-    Ok(take out)
+    let at = list.len(out)
+    list.append(mut out, ct)
+    gcm_ctr(mut out, at, keys, nonce, start)
+    Ok(())
+}
+
+/// `aes_gcm_open_to` into a new list.
+pub fn aes_gcm_open(
+    key: Bytes,
+    nonce: Bytes,
+    aad: Bytes,
+    ciphertext_and_tag: Bytes,
+) -> Result[Bytes, AeadError] {
+    let mut out: Bytes = []
+    aes_gcm_open_to(mut out, key, nonce, aad, ciphertext_and_tag)?
+    Ok(out)
 }
 
 // The input of ChaCha20 as little-endian words, checked for length.
@@ -1109,22 +1135,45 @@ fn turn7(x: Simd[u32, 8]) -> Simd[u32, 8] noalloc {
 
 type Rows8 = Inline[Simd[u32, 8], 4]
 
-// Eight blocks over the 512 bytes at `at`, one block a lane, from the state's counter on.
-fn xor_chacha8(mut out: Bytes, at: u64, s: Inline[u32, 16]) noalloc {
-    let count: Simd[
-        u32,
-        8,
-    ] = simd.wrapping_add(simd.splat(s[12]), simd.from([0u32, 1, 2, 3, 4, 5, 6, 7]))
-    let mut a: Rows8 = [simd.splat(s[0]), simd.splat(s[1]), simd.splat(s[2]), simd.splat(s[3])]
-    let mut b: Rows8 = [simd.splat(s[4]), simd.splat(s[5]), simd.splat(s[6]), simd.splat(s[7])]
-    let mut c: Rows8 = [simd.splat(s[8]), simd.splat(s[9]), simd.splat(s[10]), simd.splat(s[11])]
-    let mut d: Rows8 = [count, simd.splat(s[13]), simd.splat(s[14]), simd.splat(s[15])]
-    twenty_rounds(mut a, mut b, mut c, mut d)
-    finish(mut a, mut b, mut c, mut d, s, count)
-    for i in 0u64 .. 4 {
-        xor_halves(mut out, at + 64 * i, a[i], b[i])
-        xor_halves(mut out, at + 64 * i + 32, c[i], d[i])
+// Eight blocks a step over each 512 bytes from `at`, one block a lane. Returns the first byte not covered.
+fn xor_chacha8(mut out: Bytes, from: u64, len: u64, mut s: Inline[u32, 16]) -> u64 noalloc {
+    let mut s0: Rows8 = [simd.splat(s[0]), simd.splat(s[1]), simd.splat(s[2]), simd.splat(s[3])]
+    let mut s1: Rows8 = [simd.splat(s[4]), simd.splat(s[5]), simd.splat(s[6]), simd.splat(s[7])]
+    let mut s2: Rows8 = [simd.splat(s[8]), simd.splat(s[9]), simd.splat(s[10]), simd.splat(s[11])]
+    let mut s3: Rows8 = [
+        simd.wrapping_add(simd.splat(s[12]), simd.from([0u32, 1, 2, 3, 4, 5, 6, 7])),
+        simd.splat(s[13]),
+        simd.splat(s[14]),
+        simd.splat(s[15]),
+    ]
+    let mut a = s0
+    let mut b = s1
+    let mut c = s2
+    let mut d = s3
+    let mut at = from
+    while len - at >= 512 {
+        a = s0
+        b = s1
+        c = s2
+        d = s3
+        twenty_rounds(mut a, mut b, mut c, mut d)
+        finish(mut a, s0)
+        finish(mut b, s1)
+        finish(mut c, s2)
+        finish(mut d, s3)
+        xor_halves(mut out, at + 0, a[0], b[0])
+        xor_halves(mut out, at + 32, c[0], d[0])
+        xor_halves(mut out, at + 64, a[1], b[1])
+        xor_halves(mut out, at + 96, c[1], d[1])
+        xor_halves(mut out, at + 128, a[2], b[2])
+        xor_halves(mut out, at + 160, c[2], d[2])
+        xor_halves(mut out, at + 192, a[3], b[3])
+        xor_halves(mut out, at + 224, c[3], d[3])
+        s3[0] = simd.wrapping_add(s3[0], simd.splat(8))
+        s[12] = int.wrapping_add(s[12], 8)
+        at += 512
     }
+    at
 }
 
 fn twenty_rounds(mut a: Rows8, mut b: Rows8, mut c: Rows8, mut d: Rows8) noalloc {
@@ -1228,63 +1277,20 @@ fn twenty_rounds(mut a: Rows8, mut b: Rows8, mut c: Rows8, mut d: Rows8) noalloc
     b[3] = b3
 }
 
-// Adds the starting state and turns each four rows from a word a row to four words a block.
-fn finish(
-    mut a: Rows8,
-    mut b: Rows8,
-    mut c: Rows8,
-    mut d: Rows8,
-    s: Inline[u32, 16],
-    count: Simd[u32, 8],
-) noalloc {
-    d[0] = simd.wrapping_add(d[0], count)
-    a[0] = simd.wrapping_add(a[0], simd.splat(s[0]))
-    a[1] = simd.wrapping_add(a[1], simd.splat(s[1]))
-    a[2] = simd.wrapping_add(a[2], simd.splat(s[2]))
-    a[3] = simd.wrapping_add(a[3], simd.splat(s[3]))
-    let x0 = simd.shuffle(a[0], a[1], [0, 8, 1, 9, 4, 12, 5, 13])
-    let x1 = simd.shuffle(a[0], a[1], [2, 10, 3, 11, 6, 14, 7, 15])
-    let x2 = simd.shuffle(a[2], a[3], [0, 8, 1, 9, 4, 12, 5, 13])
-    let x3 = simd.shuffle(a[2], a[3], [2, 10, 3, 11, 6, 14, 7, 15])
+// Adds the starting rows and turns four rows from a word a row to four words a block.
+fn finish(mut a: Rows8, s: Rows8) noalloc {
+    let a0 = simd.wrapping_add(a[0], s[0])
+    let a1 = simd.wrapping_add(a[1], s[1])
+    let a2 = simd.wrapping_add(a[2], s[2])
+    let a3 = simd.wrapping_add(a[3], s[3])
+    let x0 = simd.shuffle(a0, a1, [0, 8, 1, 9, 4, 12, 5, 13])
+    let x1 = simd.shuffle(a0, a1, [2, 10, 3, 11, 6, 14, 7, 15])
+    let x2 = simd.shuffle(a2, a3, [0, 8, 1, 9, 4, 12, 5, 13])
+    let x3 = simd.shuffle(a2, a3, [2, 10, 3, 11, 6, 14, 7, 15])
     a[0] = simd.shuffle(x0, x2, [0, 1, 8, 9, 4, 5, 12, 13])
     a[1] = simd.shuffle(x0, x2, [2, 3, 10, 11, 6, 7, 14, 15])
     a[2] = simd.shuffle(x1, x3, [0, 1, 8, 9, 4, 5, 12, 13])
     a[3] = simd.shuffle(x1, x3, [2, 3, 10, 11, 6, 7, 14, 15])
-    b[0] = simd.wrapping_add(b[0], simd.splat(s[4]))
-    b[1] = simd.wrapping_add(b[1], simd.splat(s[5]))
-    b[2] = simd.wrapping_add(b[2], simd.splat(s[6]))
-    b[3] = simd.wrapping_add(b[3], simd.splat(s[7]))
-    let x0 = simd.shuffle(b[0], b[1], [0, 8, 1, 9, 4, 12, 5, 13])
-    let x1 = simd.shuffle(b[0], b[1], [2, 10, 3, 11, 6, 14, 7, 15])
-    let x2 = simd.shuffle(b[2], b[3], [0, 8, 1, 9, 4, 12, 5, 13])
-    let x3 = simd.shuffle(b[2], b[3], [2, 10, 3, 11, 6, 14, 7, 15])
-    b[0] = simd.shuffle(x0, x2, [0, 1, 8, 9, 4, 5, 12, 13])
-    b[1] = simd.shuffle(x0, x2, [2, 3, 10, 11, 6, 7, 14, 15])
-    b[2] = simd.shuffle(x1, x3, [0, 1, 8, 9, 4, 5, 12, 13])
-    b[3] = simd.shuffle(x1, x3, [2, 3, 10, 11, 6, 7, 14, 15])
-    c[0] = simd.wrapping_add(c[0], simd.splat(s[8]))
-    c[1] = simd.wrapping_add(c[1], simd.splat(s[9]))
-    c[2] = simd.wrapping_add(c[2], simd.splat(s[10]))
-    c[3] = simd.wrapping_add(c[3], simd.splat(s[11]))
-    let x0 = simd.shuffle(c[0], c[1], [0, 8, 1, 9, 4, 12, 5, 13])
-    let x1 = simd.shuffle(c[0], c[1], [2, 10, 3, 11, 6, 14, 7, 15])
-    let x2 = simd.shuffle(c[2], c[3], [0, 8, 1, 9, 4, 12, 5, 13])
-    let x3 = simd.shuffle(c[2], c[3], [2, 10, 3, 11, 6, 14, 7, 15])
-    c[0] = simd.shuffle(x0, x2, [0, 1, 8, 9, 4, 5, 12, 13])
-    c[1] = simd.shuffle(x0, x2, [2, 3, 10, 11, 6, 7, 14, 15])
-    c[2] = simd.shuffle(x1, x3, [0, 1, 8, 9, 4, 5, 12, 13])
-    c[3] = simd.shuffle(x1, x3, [2, 3, 10, 11, 6, 7, 14, 15])
-    d[1] = simd.wrapping_add(d[1], simd.splat(s[13]))
-    d[2] = simd.wrapping_add(d[2], simd.splat(s[14]))
-    d[3] = simd.wrapping_add(d[3], simd.splat(s[15]))
-    let x0 = simd.shuffle(d[0], d[1], [0, 8, 1, 9, 4, 12, 5, 13])
-    let x1 = simd.shuffle(d[0], d[1], [2, 10, 3, 11, 6, 14, 7, 15])
-    let x2 = simd.shuffle(d[2], d[3], [0, 8, 1, 9, 4, 12, 5, 13])
-    let x3 = simd.shuffle(d[2], d[3], [2, 10, 3, 11, 6, 14, 7, 15])
-    d[0] = simd.shuffle(x0, x2, [0, 1, 8, 9, 4, 5, 12, 13])
-    d[1] = simd.shuffle(x0, x2, [2, 3, 10, 11, 6, 7, 14, 15])
-    d[2] = simd.shuffle(x1, x3, [0, 1, 8, 9, 4, 5, 12, 13])
-    d[3] = simd.shuffle(x1, x3, [2, 3, 10, 11, 6, 7, 14, 15])
 }
 
 // The low halves over the 32 bytes at `at`, the high halves over the 32 bytes 256 on.
@@ -1480,10 +1486,8 @@ fn xor_keys(
 // The keystream from the state's counter on, over the text from `from` to `len`.
 fn chacha_ctr(mut out: Bytes, from: u64, len: u64, mut s: Inline[u32, 16]) noalloc {
     let mut at = from
-    while len - at >= 512 {
-        xor_chacha8(mut out, at, s)
-        s[12] = int.wrapping_add(s[12], 8)
-        at += 512
+    if len - at >= 512 {
+        at = xor_chacha8(mut out, at, len, mut s)
     }
     let mut keys: Inline[u64, 32] = [0; 32]
     while at < len {
@@ -1911,16 +1915,17 @@ pub fn poly1305_mac(key: Bytes, msg: Bytes) -> Result[Inline[u8, 16], AeadError]
     Ok(out)
 }
 
-// The text's keystream, whose first blocks are in `keys` after the one-time key's.
-fn chacha_text(mut out: Bytes, n: u64, mut s: Inline[u32, 16], keys: Inline[u64, 32]) noalloc {
-    let words: u64 = if n > 64 {
+// The text's keystream over `out` from `at` on. Its first blocks are in `keys` after the one-time key's.
+fn chacha_text(mut out: Bytes, at: u64, mut s: Inline[u32, 16], keys: Inline[u64, 32]) noalloc {
+    let end = list.len(out)
+    let words: u64 = if end - at > 64 {
         32
     } else {
         16
     }
-    let at = xor_keys(mut out, 0, n, keys, 8, words)
+    let next = xor_keys(mut out, at, end, keys, 8, words)
     s[12] = 4
-    chacha_ctr(mut out, at, n, mut s)
+    chacha_ctr(mut out, next, end, mut s)
 }
 
 // The one-time key is keystream block 0.
@@ -1932,48 +1937,79 @@ fn chacha_poly_tag(w: Inline[u64, 32], aad: Bytes, ct: Bytes) -> (u64, u64) noal
     poly_finish(st)
 }
 
-/// Seal plaintext under RFC 8439 AEAD_CHACHA20_POLY1305 (32-byte key, 12-byte nonce).
+/// Seal plaintext under RFC 8439 AEAD_CHACHA20_POLY1305 (32-byte key, 12-byte nonce), appending
+/// ciphertext+tag to `out`.
+pub fn chacha20_poly1305_seal_to(
+    mut out: Bytes,
+    key: Bytes,
+    nonce: Bytes,
+    aad: Bytes,
+    plaintext: Bytes,
+) -> Result[(), AeadError] {
+    let mut s: Inline[u32, 16] = [0; 16]
+    chacha_state(key, 0, nonce, mut s)?
+    let n = list.len(plaintext)
+    if n > 0x3fffffffc0u64 {
+        return Error(TooLong)
+    }
+    let mut keys: Inline[u64, 32] = [0; 32]
+    chacha_blocks(s, n > 64, mut keys)
+    let at = list.len(out)
+    list.reserve(mut out, n + TAG_LEN)
+    list.append(mut out, plaintext)
+    chacha_text(mut out, at, mut s, keys)
+    let tag = chacha_poly_tag(keys, aad, list.slice(out, at, at + n))
+    put_tag(mut out, tag)
+    Ok(())
+}
+
+/// `chacha20_poly1305_seal_to` into a new list.
 pub fn chacha20_poly1305_seal(
     key: Bytes,
     nonce: Bytes,
     aad: Bytes,
     plaintext: Bytes,
 ) -> Result[Bytes, AeadError] {
-    let mut s: Inline[u32, 16] = [0; 16]
-    chacha_state(key, 0, nonce, mut s)?
-    if list.len(plaintext) > 0x3fffffffc0u64 {
-        return Error(TooLong)
-    }
-    let n = list.len(plaintext)
-    let mut keys: Inline[u64, 32] = [0; 32]
-    chacha_blocks(s, n > 64, mut keys)
-    let mut out = copy_of(plaintext)
-    chacha_text(mut out, n, mut s, keys)
-    let tag = chacha_poly_tag(keys, aad, out)
-    put_tag(mut out, tag)
-    Ok(take out)
+    let mut out: Bytes = []
+    chacha20_poly1305_seal_to(mut out, key, nonce, aad, plaintext)?
+    Ok(out)
 }
 
-/// Open ciphertext+tag under RFC 8439 AEAD_CHACHA20_POLY1305. Returns BadTag on failure.
+/// Open ciphertext+tag under RFC 8439 AEAD_CHACHA20_POLY1305, appending the plaintext to `out`.
+/// Returns BadTag, with `out` as it was, on failure.
+pub fn chacha20_poly1305_open_to(
+    mut out: Bytes,
+    key: Bytes,
+    nonce: Bytes,
+    aad: Bytes,
+    ciphertext_and_tag: Bytes,
+) -> Result[(), AeadError] {
+    let mut s: Inline[u32, 16] = [0; 16]
+    chacha_state(key, 0, nonce, mut s)?
+    if list.len(ciphertext_and_tag) < TAG_LEN {
+        return Error(BadTag)
+    }
+    let n = list.len(ciphertext_and_tag) - TAG_LEN
+    let mut keys: Inline[u64, 32] = [0; 32]
+    chacha_blocks(s, n > 64, mut keys)
+    let ct = list.slice(ciphertext_and_tag, 0, n)
+    if !tag_matches(chacha_poly_tag(keys, aad, ct), ciphertext_and_tag, n) {
+        return Error(BadTag)
+    }
+    let at = list.len(out)
+    list.append(mut out, ct)
+    chacha_text(mut out, at, mut s, keys)
+    Ok(())
+}
+
+/// `chacha20_poly1305_open_to` into a new list.
 pub fn chacha20_poly1305_open(
     key: Bytes,
     nonce: Bytes,
     aad: Bytes,
     ciphertext_and_tag: Bytes,
 ) -> Result[Bytes, AeadError] {
-    let mut s: Inline[u32, 16] = [0; 16]
-    chacha_state(key, 0, nonce, mut s)?
-    let n = list.len(ciphertext_and_tag)
-    if n < TAG_LEN {
-        return Error(BadTag)
-    }
-    let mut keys: Inline[u64, 32] = [0; 32]
-    chacha_blocks(s, n > 64 + TAG_LEN, mut keys)
-    let ct = list.slice(ciphertext_and_tag, 0, n - TAG_LEN)
-    if !tag_matches(chacha_poly_tag(keys, aad, ct), ciphertext_and_tag, n - TAG_LEN) {
-        return Error(BadTag)
-    }
-    let mut out = clone(ct)
-    chacha_text(mut out, n - TAG_LEN, mut s, keys)
-    Ok(take out)
+    let mut out: Bytes = []
+    chacha20_poly1305_open_to(mut out, key, nonce, aad, ciphertext_and_tag)?
+    Ok(out)
 }
