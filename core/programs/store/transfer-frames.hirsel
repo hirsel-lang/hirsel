@@ -3,8 +3,12 @@ pkg type PreparedInput {
     ctx: format.DiskContext,
     offset: u64,
     digest: std.sha256.Sha256,
-    peek: Option[u8]
+    peek: PreparedLookahead
 }
+
+pkg type PreparedLookahead = None | Some(u8) | Buffered(Bytes, u64)
+
+const PREPARED_WINDOW: u64 = 65536
 
 // A scratch frame file (PREPARED, ROUND) written in batches
 // rather than a write per frame; the bytes are the same.
@@ -16,24 +20,18 @@ pkg type FrameFile {
     offset: u64
 }
 
-fn prepared_read_input(mut input: PreparedInput, n: u64) -> Result[Bytes, store.Error] waits {
-    if n == 0 {
-        return Ok(list.new())
-    }
-    if let Some(first_byte) = replace(mut input.peek, None) {
-        let mut out: Bytes = list.with_capacity(n)
-        list.push(mut out, first_byte)
-        if n > 1 {
-            let rest = prepared_read(mut input.file, n - 1)?
-            list.append(mut out, rest)
-        }
-        return Ok(take out)
-    }
-    prepared_read(mut input.file, n)
-}
-
 pkg fn prepared_read(mut file: HostFile, n: u64) -> Result[Bytes, store.Error] waits {
     let mut out: Bytes = list.with_capacity(n)
+    prepared_read_rest(mut file, mut out, n, 0)?
+    Ok(take out)
+}
+
+fn prepared_read_rest(
+    mut file: HostFile,
+    mut out: Bytes,
+    n: u64,
+    prefix: u64,
+) -> Result[(), store.Error] waits {
     while list.len(out) < n limit n {
         let room = n - list.len(out)
         // Keep the old temporary's admission before issuing the read.
@@ -48,10 +46,10 @@ pkg fn prepared_read(mut file: HostFile, n: u64) -> Result[Bytes, store.Error] w
                     available: c.available - charge,
                 ))))
             }
-            return Error(format.disk_fault("PREPARED", list.len(out), Truncated))
+            return Error(format.disk_fault("PREPARED", list.len(out) - prefix, Truncated))
         }
     }
-    Ok(take out)
+    Ok(())
 }
 
 pkg fn open_frames(
@@ -81,9 +79,95 @@ pkg fn write_prepared_frame[T](
     codec: std.codec.Codec[T],
     value: T,
 ) -> Result[(), store.Error] waits {
-    let mut encoded: Bytes = list.new()
-    std.codec.encode(codec, mut encoded, value) ?=> |_| Limit(Value)
-    write_prepared_payload(mut out, kind, encoded)
+    let limit = option.unwrap(manifest.disk_kind_limit(kind))
+    let start = list.len(out.pending)
+    let room = out.batch - start
+    let size = if room >= 16 {
+        list.fill(mut out.pending, 16, 0u8)
+        match std.codec.encode_bounded(codec, mut out.pending, value, order.min(limit, room - 16)) {
+            Ok(()) => return finish_pending_frame(mut out, start, kind),
+            Error(InsufficientSpace(n)) => {
+                list.truncate(mut out.pending, start)
+                n
+            },
+            Error(Unencodable(_)) => {
+                list.truncate(mut out.pending, start)
+                return Error(Limit(Value))
+            },
+        }
+    } else {
+        std.codec.encoded_len(codec, value) ?=> |_| Limit(Value)
+    }
+    if size > limit {
+        return Error(Limit(Value))
+    }
+    if size + 16 <= out.batch {
+        flush_frames(mut out)?
+        list.fill(mut out.pending, 16, 0u8)
+        std.codec.encode(codec, mut out.pending, value) ?=> |_| Limit(Value)
+        return finish_pending_frame(mut out, 0, kind)
+    }
+    let mut raw = manifest.disk_read_buffer(size + 16)?
+    list.fill(mut raw, 16, 0u8)
+    std.codec.encode(codec, mut raw, value) ?=> |_| Limit(Value)
+    seal_prepared(mut raw, 0, out.ctx, out.offset, kind)?
+    write_large_frame(mut out, raw)
+}
+
+fn seal_prepared(
+    mut raw: Bytes,
+    start: u64,
+    ctx: format.DiskContext,
+    offset: u64,
+    kind: u16,
+) -> Result[(), store.Error] {
+    let end = list.len(raw)
+    let size: u32 = int.narrow(end - start - 16)
+    list.set_word_le(mut raw, start, kind)
+    list.set_word_le(mut raw, start + 2, 1u16)
+    list.set_word_le(mut raw, start + 4, size)
+    if start >= format.BORROWED_BYTES {
+        format.seal_frame_borrowing(mut raw, start, end, ctx, offset)
+    } else {
+        let check = types
+            .capacity(format.disk_check(
+            ctx,
+            offset,
+            list.slice(raw, start, start + 8),
+            list.slice(raw, start + 16, end),
+        ))?
+        list.set_word_le(mut raw, start + 8, check)
+    }
+    Ok(())
+}
+
+fn finish_pending_frame(
+    mut out: FrameFile,
+    start: u64,
+    kind: u16,
+) -> Result[(), store.Error] waits {
+    let Some(end) = int.checked_add(out.offset, list.len(out.pending) - start) else {
+        list.truncate(mut out.pending, start)
+        return Error(Limit(Value))
+    }
+    seal_prepared(mut out.pending, start, out.ctx, out.offset, kind)?
+    out.offset = end
+    if list.len(out.pending) == out.batch {
+        flush_frames(mut out)?
+    }
+    Ok(())
+}
+
+fn write_large_frame(mut out: FrameFile, raw: Bytes) -> Result[(), store.Error] waits {
+    let Some(end) = int.checked_add(out.offset, list.len(raw)) else {
+        return Error(Limit(Value))
+    }
+    out.offset = end
+    flush_frames(mut out)?
+    if let Error(e) = host.write(mut out.file, raw) {
+        return Error(Io(e.error))
+    }
+    Ok(())
 }
 
 pkg fn write_prepared_payload(
@@ -94,25 +178,18 @@ pkg fn write_prepared_payload(
     if list.len(encoded) > option.unwrap(manifest.disk_kind_limit(kind)) {
         return Error(Limit(Value))
     }
-    let raw = types.capacity(format.disk_seal(out.ctx, out.offset, kind, 1, encoded))?
-    let Some(end) = int.checked_add(out.offset, list.len(raw)) else {
-        return Error(Limit(Value))
+    let size = 16 + list.len(encoded)
+    if size > out.batch {
+        let raw = types.capacity(format.disk_seal(out.ctx, out.offset, kind, 1, encoded))?
+        return write_large_frame(mut out, raw)
     }
-    out.offset = end
-    if list.len(raw) > int.saturating_sub(out.batch, list.len(out.pending)) {
+    if size > out.batch - list.len(out.pending) {
         flush_frames(mut out)?
     }
-    if list.len(raw) >= out.batch {
-        if let Error(e) = host.write(mut out.file, raw) {
-            return Error(Io(e.error))
-        }
-        return Ok(())
-    }
-    list.append(mut out.pending, raw)
-    if list.len(out.pending) >= out.batch {
-        flush_frames(mut out)?
-    }
-    Ok(())
+    let start = list.len(out.pending)
+    list.fill(mut out.pending, 16, 0u8)
+    list.append(mut out.pending, encoded)
+    finish_pending_frame(mut out, start, kind)
 }
 
 fn flush_frames(mut out: FrameFile) -> Result[(), store.Error] waits {
@@ -139,12 +216,122 @@ pkg fn prepared_frame[T](
     kind: u16,
     codec: std.codec.Codec[T],
 ) -> Result[T, store.DeployError] waits {
-    let raw = scratch_result(prepared_read_input(mut input, 16u64))?
+    // The source-map probe before rows and ROUND's final EOF probe read the
+    // file directly. Only rows (then REWRITE) and STEPS own the remaining input.
+    if kind == 0x0084 || kind == 0x0089 {
+        if let Buffered(..) = view input.peek {} else {
+            let mut buf: Bytes = list.new()
+            if let Ok(()) = list.try_reserve(mut buf, PREPARED_WINDOW) {
+                if let Some(first) = input.peek {
+                    list.push(mut buf, first)
+                }
+                input.peek = Buffered(take buf, 0)
+            }
+        }
+    }
+    let offset = input.offset
+    if let Buffered(mut buf, mut pos) = input.peek {
+        let prefix = if (pos == 0 && list.len(buf) == 1) || kind == 0x0085 {
+            1u64
+        } else {
+            0u64
+        }
+        prepared_fill(mut input.file, mut buf, mut pos, 16, prefix)?
+        let n = prepared_size(list.slice(buf, pos, pos + 16), kind)?
+        if n + 16 <= list.capacity(buf) {
+            prepared_fill(mut input.file, mut buf, mut pos, n + 16, 16)?
+            let start = pos
+            pos += n + 16
+            let payload = list.slice(buf, start + 16, pos)
+            prepared_verify(input.ctx, offset, list.slice(buf, start, start + 16), payload)?
+            std.sha256.add(mut input.digest, buf, start, pos)
+            input.offset += 16 + n
+            return prepared_decode(codec, payload, kind, offset)
+        }
+        let mut encoded: Bytes = list.with_capacity(n)
+        list.append(mut encoded, list.slice(buf, pos + 16, list.len(buf)))
+        scratch_result(prepared_read_rest(mut input.file, mut encoded, n, 0))?
+        let head = list.slice(buf, pos, pos + 16)
+        prepared_verify(input.ctx, offset, head, encoded)?
+        std.sha256.add(mut input.digest, head, 0, 16)
+        std.sha256.add(mut input.digest, encoded, 0, n)
+        input.offset += 16 + n
+        pos = list.len(buf)
+        return prepared_decode(codec, encoded, kind, offset)
+    }
+    let raw = if let Some(first) = replace(mut input.peek, None) {
+        let mut head: Bytes = list.with_capacity(16)
+        list.push(mut head, first)
+        scratch_result(prepared_read_rest(mut input.file, mut head, 16, 1))?
+        take head
+    } else {
+        scratch_result(prepared_read(mut input.file, 16))?
+    }
     let encoded = prepared_payload(mut input, kind, raw)?
+    prepared_decode(codec, encoded, kind, offset)
+}
+
+fn prepared_fill(
+    mut file: HostFile,
+    mut buf: Bytes,
+    mut pos: u64,
+    need: u64,
+    prefix: u64,
+) -> Result[(), store.DeployError] waits {
+    let have = list.len(buf) - pos
+    if have >= need {
+        return Ok(())
+    }
+    if pos != 0 {
+        list.copy_within(mut buf, pos, 0, have)
+        list.truncate(mut buf, have)
+        pos = 0
+    }
+    while list.len(buf) < need limit need {
+        if scratch_result(manifest.disk_io(host.read(mut file, mut buf)))? == 0 {
+            return Error(Scratch(format.disk_fault("PREPARED", list.len(buf) - prefix, Truncated)))
+        }
+    }
+    Ok(())
+}
+
+fn prepared_decode[T](
+    codec: std.codec.Codec[T],
+    encoded: Bytes,
+    kind: u16,
+    offset: u64,
+) -> Result[T, store.DeployError] {
     match std.codec.decode(codec, encoded) {
+        Error(
+            _,
+        ) if kind == 0x0085 => Error(Scratch(format.disk_fault("PREPARED", offset, Malformed))),
         Error(_) => Error(ImportMalformed),
         Ok(take value) => Ok(take value),
     }
+}
+
+fn prepared_size(raw: Bytes, kind: u16) -> Result[u64, store.DeployError] {
+    let n = format.read_le(raw, 4u64, 4u64)
+    if format.read_le(raw, 0u64, 2u64) != int.widen(kind)
+        || format.read_le(raw, 2u64, 2u64) != 1u64
+        || n > option.unwrap(manifest.disk_kind_limit(kind)) {
+        return Error(ImportMalformed)
+    }
+    Ok(n)
+}
+
+fn prepared_verify(
+    ctx: format.DiskContext,
+    offset: u64,
+    raw: Bytes,
+    encoded: Bytes,
+) -> Result[(), store.DeployError] {
+    let check = deploy_result(types
+        .capacity(format.disk_check(ctx, offset, list.slice(raw, 0, 8), encoded)))?
+    if check != format.read_le(raw, 8, 8) {
+        return Error(ImportMalformed)
+    }
+    Ok(())
 }
 
 fn prepared_payload(
@@ -152,48 +339,48 @@ fn prepared_payload(
     kind: u16,
     raw: Bytes,
 ) -> Result[Bytes, store.DeployError] waits {
-    let n = format.read_le(raw, 4u64, 4u64)
-    if format.read_le(raw, 0u64, 2u64) != int.widen(kind)
-        || format.read_le(raw, 2u64, 2u64) != 1u64
-        || n > option.unwrap(manifest.disk_kind_limit(kind)) {
-        return Error(ImportMalformed)
-    }
+    let n = prepared_size(raw, kind)?
     let encoded = scratch_result(prepared_read(mut input.file, n))?
-    let check = deploy_result(types
-        .capacity(format.disk_check(
-        input.ctx,
-        input.offset,
-        list.slice(raw, 0u64, 8u64),
-        encoded,
-    )))?
-    if check != format.read_le(raw, 8u64, 8u64) {
-        return Error(ImportMalformed)
-    }
-    std.sha256.add(mut input.digest, raw, 0u64, 16u64)
-    std.sha256.add(mut input.digest, encoded, 0u64, n)
-    input.offset += 16u64 + n
+    prepared_verify(input.ctx, input.offset, raw, encoded)?
+    std.sha256.add(mut input.digest, raw, 0, 16)
+    std.sha256.add(mut input.digest, encoded, 0, n)
+    input.offset += 16 + n
     Ok(take encoded)
+}
+
+fn prepared_peek(mut input: PreparedInput) -> Result[Option[u8], store.DeployError] waits {
+    if let Buffered(mut buf, mut pos) = input.peek {
+        if pos == list.len(buf) {
+            list.clear(mut buf)
+            pos = 0
+            if scratch_result(manifest.disk_io(host.read(mut input.file, mut buf)))? == 0 {
+                return Ok(None)
+            }
+        }
+        return Ok(Some(buf[pos]))
+    }
+    if let Some(b) = input.peek {
+        return Ok(Some(b))
+    }
+    let mut first: Bytes = list.with_capacity(1)
+    if scratch_result(manifest.disk_io(host.read(mut input.file, mut first)))? == 0 {
+        return Ok(None)
+    }
+    input.peek = Some(first[0])
+    Ok(Some(first[0]))
 }
 
 pkg fn read_rewrite_frame(
     mut input: PreparedInput,
 ) -> Result[List[ActivationRewrite], store.DeployError] waits {
-    let mut first: Bytes = list.with_capacity(1)
-    if let Some(peeked) = replace(mut input.peek, None) {
-        list.push(mut first, peeked)
-    } else if scratch_result(manifest.disk_io(host.read(mut input.file, mut first)))? == 0 {
+    let Some(tag) = prepared_peek(mut input)? else {
         return Ok(list.new())
     }
-    if first[0] != 0x85 {
+    if tag != 0x85 {
         return Error(ImportMalformed)
     }
-    let rest = scratch_result(prepared_read(mut input.file, 15))?
-    list.append(mut first, rest)
-    let offset = input.offset
-    let payload = prepared_payload(mut input, 0x0085, first)?
     let codec: std.codec.Codec[List[ActivationRewrite]] = std.codec.of()
-    let rewrites = std.codec.decode(codec, payload)
-        ?=> |_| Scratch(format.disk_fault("PREPARED", offset, Malformed))
+    let rewrites = prepared_frame(mut input, 0x0085, codec)?
     if list.len(rewrites) == 0 {
         return Error(ImportMalformed)
     }
@@ -204,8 +391,7 @@ pkg fn read_rewrite_frame(
             return Error(ImportMalformed)
         }
     }
-    list.clear(mut first)
-    if scratch_result(manifest.disk_io(host.read(mut input.file, mut first)))? != 0 {
+    if let Some(_) = prepared_peek(mut input)? {
         return Error(ImportMalformed)
     }
     Ok(take rewrites)

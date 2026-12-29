@@ -41,7 +41,7 @@ pkg fn copy_export_file(
     end: Option[u64],
 ) -> Result[(), store.Error] waits {
     let mut input = manifest.disk_io(host.open(from, name, Read))?
-    capture.copy_export_prefix(mut input, to, name, end, 16384)?;
+    capture.copy_export_prefix(mut input, to, name, end, format.REPLAY_CHUNK_BYTES)?
     manifest.disk_io(host.close(take input))
 }
 
@@ -50,12 +50,14 @@ fn object_export_fetch_via(
     health: Latest[store.Health],
     take object: journal.ExportObject,
     len: u64,
+    take spare: Bytes,
 ) -> Result[Bytes, store.Error] waits {
-    let buffer = manifest.disk_allocation(
-        scoped fn() -> Result[Bytes, store.Error] {
-            Ok(list.with_capacity(len))
-        },
-    )?
+    let mut buffer = take spare
+    if list.capacity(buffer) < len {
+        buffer = list.new()
+        buffer = manifest.disk_read_buffer(len)?
+    }
+    // Only the request owns a sender. A dropped request must wake the receiver.
     let (
         outlet,
         incoming,
@@ -74,21 +76,24 @@ fn object_export_fetch_via(
     Error(Io(Closed))
 }
 
-pkg fn object_export_fetch(
-    plan: ObjectExportCopy,
-    lead: String,
+fn object_export_fetch(
+    worker: Sender[object_writer.JournalMsg],
+    health: Latest[store.Health],
+    key: String,
     reference: pages.HistoryRef,
+    take spare: Bytes,
 ) -> Result[Bytes, store.Error] waits {
-    let key = manifest.disk_allocation(
-        scoped fn() -> Result[String, store.Error] {
-            Ok(history.history_key(lead, reference))
+    let name = types.capacity(
+        bound bytes format.round8(string.byte_len(key)) {
+            string.from(key)
         },
     )?
     object_export_fetch_via(
-        plan.journal,
-        plan.health,
-        ExportHistory(take key, reference),
+        worker,
+        health,
+        ExportHistory(take name, reference),
         reference.len,
+        take spare,
     )
 }
 
@@ -102,25 +107,7 @@ pkg fn object_export_pack(
     if !types.same(pack.writer.hi, pack.writer.lo, id.hi, id.lo) {
         return Error(Unsupported(0))
     }
-    object_export_fetch_via(journal_worker, health, ExportPack(pack), pack.len)
-}
-
-pkg fn object_tail_fetch(
-    plan: ObjectExportTail,
-    lead: String,
-    reference: pages.HistoryRef,
-) -> Result[Bytes, store.Error] waits {
-    let key = manifest.disk_allocation(
-        scoped fn() -> Result[String, store.Error] {
-            Ok(history.history_key(lead, reference))
-        },
-    )?
-    object_export_fetch_via(
-        plan.journal,
-        plan.health,
-        ExportHistory(take key, reference),
-        reference.len,
-    )
+    object_export_fetch_via(journal_worker, health, ExportPack(pack), pack.len, list.new())
 }
 
 pkg fn require_empty(d: Dir, take what: String) -> Result[(), store.DeployError] waits {
@@ -199,7 +186,7 @@ fn append_export_range(
     }
     let mut input = manifest.disk_io(host.open(from, name, Read))?
     let mut output = manifest.disk_io(host.open(to, name, Append))?
-    let mut chunk: Bytes = list.with_capacity(65536)
+    let mut chunk: Bytes = list.with_capacity(format.REPLAY_CHUNK_BYTES)
     let mut at = low
     while at < high limit high {
         list.clear(mut chunk)
@@ -265,8 +252,15 @@ fn object_export_manifest(
     to: Dir,
     id: store.StoreId,
 ) -> Result[(), store.DeployError] waits {
-    let fetched = deploy_result(object_export_fetch(plan, "m-", plan.manifest))?
-    let raw = object_export_local(id, "m-", plan.manifest, 1, take fetched)?
+    let key = deploy_result(history.history_read_key("m-", plan.manifest))?
+    let fetched = deploy_result(object_export_fetch(
+        plan.journal,
+        plan.health,
+        key,
+        plan.manifest,
+        list.new(),
+    ))?
+    let raw = object_export_local(id, key, plan.manifest, 1, take fetched)?
     let (
         _,
         take image,
@@ -279,19 +273,20 @@ fn object_export_manifest(
 
 fn object_export_local(
     id: store.StoreId,
-    lead: String,
+    key: String,
     reference: pages.HistoryRef,
     role: u8,
     take fetched: Bytes,
 ) -> Result[Bytes, store.DeployError] {
     let mut raw = take fetched
-    let key = history.history_key(lead, reference)
     let ctx = deploy_result(history.history_object_context(key, id, role, reference, raw))?
     deploy_result(history.history_object_digest(key, reference, raw))?
-    let header = deploy_result(types.capacity(format.disk_header_bytes(ctx, 0, 0, raw[30])))?
-    for i in 0u64 .. 72 {
-        raw[i] = header[i]
-    }
+    // The verified object header differs from the local header only in authority and epoch.
+    raw[29] = 0
+    list.set_word_le(mut raw, 48, 0u64)
+    let check = deploy_result(types
+        .capacity(format.disk_check(ctx, 0, list.slice(raw, 0, 8), list.slice(raw, 16, 72))))?
+    list.set_word_le(mut raw, 8, check)
     Ok(take raw)
 }
 
@@ -305,7 +300,9 @@ pkg fn object_export_copy(
     for pack in plan.packs {
         let local = scratch_result(manifest.paged_pack_path(pack.seq))?
         let raw = deploy_result(object_export_pack(plan.journal, plan.health, id, pack))?
-        let copied = object_export_local(id, "p-", pages.pack_history_ref(pack), 3, take raw)?
+        let reference = pages.pack_history_ref(pack)
+        let key = deploy_result(history.history_read_key("p-", reference))?
+        let copied = object_export_local(id, key, reference, 3, take raw)?
         scratch_result(manifest.disk_write_synced(to, local, copied))?
     }
     object_export_manifest(plan, to, id)?
@@ -316,47 +313,7 @@ pkg fn object_export_copy(
         mut output,
         deploy_result(types.capacity(format.disk_header_bytes(ctx, 0, 0, 0)))?,
     )?
-    let mut offset = 72u64
-    for item in plan.entries {
-        let key = history.history_key("e-", item)
-        let mut raw = deploy_result(object_export_fetch(plan, "e-", item))?
-        let (remote, _) = deploy_result(history.history_entry_context(key, id, item, raw))?
-        deploy_result(history.history_object_digest(key, item, raw))?
-        let first = deploy_result(manifest.disk_frame_bytes(key, remote, raw, 112))?
-        if first.kind == 0x0040 {
-            deploy_result(history.history_check_claim(key, item, raw, first))?
-            continue
-        }
-        let mut at = 112u64
-        while at < item.len limit item.len {
-            let frame = deploy_result(manifest.disk_frame_bytes(key, remote, raw, at))?
-            if frame.kind == 0x0090 || frame.kind == 0x00C0 {
-                return Error(Store(format.disk_fault(key, at, Malformed)))
-            }
-            deploy_result(manifest.disk_check_frame_kind(
-                key,
-                remote,
-                frame.kind,
-                frame.flags,
-                at,
-                0,
-            ))?
-            let check = deploy_result(types
-                .capacity(format.disk_check(
-                ctx,
-                offset,
-                list.slice(raw, at, frame.payload),
-                list.slice(raw, frame.payload, frame.end),
-            )))?
-            list.set_word_le(mut raw, at + 8, check)
-            offset += frame.end - at
-            at = frame.end
-        }
-        export_write(mut output, list.slice(raw, 112, item.len))?
-    }
-    if offset != end {
-        return Error(ExportMismatch)
-    }
+    export_entries(mut output, plan.journal, plan.health, plan.entries, ctx, 72, end, true)?
     scratch_result(manifest.disk_io(host.sync(mut output)))?
     scratch_result(manifest.disk_io(host.close(take output)))
 }
@@ -425,73 +382,113 @@ pkg fn copy_object_tail(
         return Ok(0u64)
     }
     let ctx = format.DiskContext(store: id, role: 2, seq: terminal)
-    let mut offset = end
-    for item in plan.entries {
-        let key = deploy_result(history.history_read_key("e-", item))?
-        let mut raw = match object_tail_fetch(plan, "e-", item) {
-            Ok(take bytes_in) => take bytes_in,
-            Error(take problem) => {
-                let _ = host.close(take output)
-                return Error(Store(take problem))
-            },
-        }
-        let remote = match history.history_entry_context(key, id, item, raw) {
-            Ok((ctx_in, _)) => ctx_in,
-            Error(take problem) => {
-                let _ = host.close(take output)
-                return Error(Store(take problem))
-            },
-        }
-        if let Error(take problem) = history.history_object_digest(key, item, raw) {
-            let _ = host.close(take output)
-            return Error(Store(take problem))
-        }
-        let mut at = 112u64
-        while at < item.len limit item.len {
-            let frame = match manifest.disk_frame_bytes(key, remote, raw, at) {
-                Ok(found) => found,
-                Error(take problem) => {
-                    let _ = host.close(take output)
-                    return Error(Store(take problem))
-                },
-            }
-            if frame.kind == 0x0040 || frame.kind == 0x0090 || frame.kind == 0x00C0 {
-                let _ = host.close(take output)
-                return Error(Store(format.disk_fault(key, at, Malformed)))
-            }
-            if let Error(
-                take problem,
-            ) = manifest.disk_check_frame_kind(key, remote, frame.kind, frame.flags, at, 0) {
-                let _ = host.close(take output)
-                return Error(Store(take problem))
-            }
-            let check = match types
-                .capacity(format.disk_check(
-                ctx,
-                offset,
-                list.slice(raw, at, frame.payload),
-                list.slice(raw, frame.payload, frame.end),
-            )) {
-                Ok(digest) => digest,
-                Error(take problem) => {
-                    let _ = host.close(take output)
-                    return Error(Store(take problem))
-                },
-            }
-            list.set_word_le(mut raw, at + 8, check)
-            offset += frame.end - at
-            at = frame.end
-        }
-        if let Error(take problem) = export_write(mut output, list.slice(raw, 112, item.len)) {
-            let _ = host.close(take output)
-            return Error(take problem)
-        }
-    }
-    if offset != last_end {
+    if let Error(
+        take problem,
+    ) = export_entries(
+        mut output,
+        plan.journal,
+        plan.health,
+        plan.entries,
+        ctx,
+        end,
+        last_end,
+        false,
+    ) {
         let _ = host.close(take output)
-        return Error(ExportMismatch)
+        return Error(take problem)
     }
     scratch_result(manifest.disk_io(host.sync(mut output)))?
     scratch_result(manifest.disk_io(host.close(take output)))?
     Ok(last_end - end)
+}
+
+fn export_entries(
+    mut output: HostFile,
+    worker: Sender[object_writer.JournalMsg],
+    health: Latest[store.Health],
+    entries: List[pages.HistoryRef],
+    ctx: format.DiskContext,
+    start: u64,
+    end: u64,
+    allow_claim: bool,
+) -> Result[(), store.DeployError] waits {
+    let mut offset = start
+    let mut spare: Bytes = list.new()
+    let mut pending: Bytes = list.new()
+    if list.len(entries) > 1 {
+        let room = order.min(format.REPLAY_CHUNK_BYTES, int.saturating_sub(end, start))
+        let _ = list.try_reserve(mut pending, room)
+    }
+    for item in entries {
+        let mut raw = match export_entry(
+            worker,
+            health,
+            item,
+            ctx,
+            mut offset,
+            allow_claim,
+            take spare,
+        ) {
+            Ok(take bytes_in) => take bytes_in,
+            Error(take problem) => {
+                if list.len(pending) != 0 {
+                    export_write(mut output, pending)?
+                }
+                return Error(Store(take problem))
+            },
+        }
+        if list.len(raw) > 112 {
+            let frame_bytes = list.slice(raw, 112, list.len(raw))
+            if !list.append_within(mut pending, frame_bytes) {
+                if list.len(pending) != 0 {
+                    export_write(mut output, pending)?
+                    list.clear(mut pending)
+                }
+                if !list.append_within(mut pending, frame_bytes) {
+                    export_write(mut output, frame_bytes)?
+                }
+            }
+        }
+        list.clear(mut raw)
+        spare = take raw
+    }
+    if list.len(pending) != 0 {
+        export_write(mut output, pending)?
+    }
+    if offset != end {
+        return Error(ExportMismatch)
+    }
+    Ok(())
+}
+
+fn export_entry(
+    worker: Sender[object_writer.JournalMsg],
+    health: Latest[store.Health],
+    item: pages.HistoryRef,
+    ctx: format.DiskContext,
+    mut offset: u64,
+    allow_claim: bool,
+    take spare: Bytes,
+) -> Result[Bytes, store.Error] waits {
+    let key = history.history_read_key("e-", item)?
+    let mut raw = object_export_fetch(worker, health, key, item, take spare)?
+    let (remote, _) = history.history_entry_context(key, ctx.store, item, raw)?
+    history.history_object_digest(key, item, raw)?
+    let mut at = 112u64
+    while at < item.len || (allow_claim && at == 112) limit item.len {
+        let frame = manifest.disk_frame_bytes(key, remote, raw, at)?
+        if frame.kind == 0x0040 && at == 112 && allow_claim {
+            history.history_check_claim(key, item, raw, frame)?
+            list.clear(mut raw)
+            return Ok(take raw)
+        }
+        if frame.kind == 0x0040 || frame.kind == 0x0090 || frame.kind == 0x00C0 {
+            return Error(format.disk_fault(key, at, Malformed))
+        }
+        manifest.disk_check_frame_kind(key, remote, frame.kind, frame.flags, at, 0)?
+        format.seal_frame_borrowing(mut raw, at, frame.end, ctx, offset)
+        offset += frame.end - at
+        at = frame.end
+    }
+    Ok(take raw)
 }

@@ -19,19 +19,18 @@ fn stream_follow_apply_sealed_range(
     ceiling: u64,
     deadline: u64,
 ) -> Result[bool, Error] waits {
-    let dir = host_stream.stream_key(root, host_stream.stream_dir(st.tail.sid))
     let mut seal_lane = host_stream.stream_reader_lane(st.tail.sid, authority_kind)?
-    seal_lane.dir = string.from(dir)
-    let mut seq = from_seq
-    while seq <= st.cutoff limit int.saturating_add(st.cutoff, 1) {
-        let skip: u64 = if seq == st.tail.from_seq {
-            int.widen(st.tail.from_frame)
-        } else {
-            0
-        }
-        let next = host_stream.stream_at_root(
-            mut client,
-            scoped fn(mut c: s3.Client) -> Result[Option[u64], Error] waits {
+    seal_lane.dir = host_stream.stream_key(root, host_stream.stream_dir(st.tail.sid))
+    host_stream.stream_at_root(
+        mut client,
+        scoped fn(mut c: s3.Client) -> Result[bool, Error] waits {
+            let mut seq = from_seq
+            while seq <= st.cutoff limit int.saturating_add(st.cutoff, 1) {
+                let skip: u64 = if seq == st.tail.from_seq {
+                    int.widen(st.tail.from_frame)
+                } else {
+                    0
+                }
                 match stream_tail_batch(
                     domain,
                     mut c,
@@ -52,24 +51,27 @@ fn stream_follow_apply_sealed_range(
                     Some(ceiling),
                     deadline,
                 )? {
-                    TailRead(_) => Ok(Some(seq + 1)),
-                    TailHeadMoved => Ok(None),
-                    TailSkipTo(low) if low > seq && low <= st.cutoff => Ok(Some(low)),
+                    TailRead(_) => {
+                        if seq == st.cutoff {
+                            return Ok(true)
+                        }
+                        seq += 1
+                    },
+                    TailHeadMoved => return Ok(false),
+                    TailSkipTo(low) if low > seq && low <= st.cutoff => {
+                        seq = low
+                    },
                     host_stream.TailAbsent
                         | host_stream.TailBeyond
                         | host_stream.TailTerm
                         | host_stream.TailSkipTo(
                             ..,
-                        ) => Error(format.disk_fault("batch", 0, Absent)),
+                        ) => return Error(format.disk_fault("batch", 0, Absent)),
                 }
-            },
-        )?
-        let Some(after) = next else {
-            return Ok(false)
-        }
-        seq = after
-    }
-    Ok(true)
+            }
+            Ok(true)
+        },
+    )
 }
 
 fn stream_follow_wrap_capture(
@@ -270,7 +272,6 @@ fn stream_follow_capture(
                     cur_head = old.current
                     cur_tag = old.tag
                     cur_attach = Some(take old_a)
-                    cur_bytes = clone(old.head_bytes)
                     scan_from = old.live_next_seq
                     advanced_anything = false
                     take initial
@@ -393,6 +394,7 @@ fn stream_follow_capture(
         },
     }
     // Follower round loop (§12.11.9) on `cur_head` with `cur_attach.live = Some(tail)`.
+    let mut cached_lane: Option[host_stream.StreamLane] = None
     let mut rounds = 0u64
     loop limit FOLLOW_ROUNDS + 1 {
         rounds += 1
@@ -416,9 +418,25 @@ fn stream_follow_capture(
         }
         let store = cur_head.store
         let epoch = cur_head.pair.epoch
-        let mut lane = host_stream.stream_reader_lane(tail.sid, source.authority_kind)?
-        lane.dir = host_stream.stream_key(root, host_stream.stream_dir(tail.sid))
+        let mut lane = match replace(mut cached_lane, None) {
+            Some(take held) if format.stream_same(held.sid, tail.sid) => take held,
+            Some(..) | None => {
+                let mut fresh = host_stream.stream_reader_lane(tail.sid, source.authority_kind)?
+                fresh.dir = host_stream.stream_key(root, host_stream.stream_dir(tail.sid))
+                take fresh
+            },
+        }
         let deadline = source.deadline
+        let witness = match view previous {
+            Some(prior) if !advanced_anything => {
+                let Some(old) = view prior.remote else {
+                    fail("stream follower missing remote head")
+                }
+                view old.head_bytes
+            },
+            Some(..) | None => view cur_bytes,
+        }
+        // §12.11.9: GET reg after the last batch, then GET head after reg.
         let (
             take slices,
             stop_seq,
@@ -428,25 +446,20 @@ fn stream_follow_capture(
             scoped fn(
                 mut c: s3.Client,
             ) -> Result[(List[host_stream.FollowSlice], u64, bool), Error] waits {
-                host_stream.stream_follow_scan_slices(
+                let scan = host_stream.stream_follow_scan_slices(
                     mut c,
                     mut lane,
                     mut buffers,
                     place_prefix,
-                    cur_bytes,
+                    witness,
                     tail,
                     store,
                     epoch,
                     scan_from,
                     deadline,
-                )
-            },
-        )?
-        // Ordering: GET `S/reg` after the last batch read, then GET `head` after `S/reg`.
-        host_stream.stream_at_root(
-            mut source.client,
-            scoped fn(mut c: s3.Client) -> Result[(), Error] waits {
-                host_stream.stream_reg_read(mut lane, mut c, deadline)
+                )?
+                host_stream.stream_reg_read(mut lane, mut c, deadline)?
+                Ok(take scan)
             },
         )?
         let (
@@ -462,7 +475,7 @@ fn stream_follow_capture(
         )?
         manifest.check_expected_store(expected, after_cap.head.store)?
         history.observe_follow_head(mut source, after_cap.head)?
-        if scratch == cur_bytes {
+        if scratch == witness {
             let clean = lane.reg.inc == tail.inc
                 && !lane.reg.collecting
                 && !host_stream.stream_follow_reg_has_row(lane.reg, store, epoch)
@@ -495,7 +508,7 @@ fn stream_follow_capture(
                         source.direct_floor,
                         mut source.client,
                         "",
-                        cur_bytes,
+                        scratch,
                         source.deadline,
                         item.key,
                         item.slice,
@@ -521,12 +534,20 @@ fn stream_follow_capture(
                     cur_head,
                     cur_tag,
                     take cur_attach,
-                    take cur_bytes,
+                    if advanced_anything {
+                        take cur_bytes
+                    } else {
+                        clone(scratch)
+                    },
                     stop_seq,
                     take replay,
                 )
             }
         }
+        // Reuse storage only. A new round starts with no observed register revision.
+        lane.reg.rev = 0
+        lane.reg.rows = list.new()
+        cached_lane = Some(take lane)
         // Head changed: check Case B (epoch > e with sealed containing (S, inc, ..., cutoff k)).
         let after_head = after_cap.head
         let mut case_b_idx: Option[u64] = None
@@ -541,7 +562,6 @@ fn stream_follow_capture(
             }
             let st_j = na.sealed[j]
             let cutoff = st_j.cutoff
-            let after_bytes = clone(scratch)
             let mut case_b_ok = true
             for item in slices {
                 if item.batch_seq <= cutoff {
@@ -550,7 +570,7 @@ fn stream_follow_capture(
                             source.direct_floor,
                             mut source.client,
                             "",
-                            after_bytes,
+                            scratch,
                             source.deadline,
                             item.key,
                             item.slice,
@@ -575,7 +595,7 @@ fn stream_follow_capture(
                     mut buffers,
                     root,
                     place_prefix,
-                    after_bytes,
+                    scratch,
                     source.authority_kind,
                     st_j,
                     stop_seq,
@@ -623,7 +643,7 @@ fn stream_follow_capture(
                         mut buffers,
                         root,
                         place_prefix,
-                        after_bytes,
+                        scratch,
                         source.authority_kind,
                         st,
                         store,
@@ -660,7 +680,7 @@ fn stream_follow_capture(
                     None => 0u64,
                 }
                 cur_attach = Some(take na)
-                cur_bytes = take after_bytes
+                cur_bytes = clone(scratch)
                 scan_from = next_live_seq
                 advanced_anything = true
                 continue

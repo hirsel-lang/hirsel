@@ -1409,3 +1409,105 @@ fn disk_test_activation_rewrites(
     rewrite_law_staged_range(mut db, d, c, tasks, rows)?
     transfer.deploy_result(close(take db))
 }
+
+fn prepared_law_input(d: Dir, ctx: format.DiskContext) -> transfer.PreparedInput waits {
+    let mut file = result.unwrap(host.open(d, "PREPARED", Read))
+    let header = result.unwrap(transfer.prepared_read(mut file, 72))
+    let mut digest = std.sha256.start()
+    std.sha256.add(mut digest, header, 0, 72)
+    transfer.PreparedInput(file: take file, ctx, offset: 72, digest: take digest, peek: None)
+}
+
+@test
+fn disk_test_prepared_frame_windows(d: Dir) -> Result[(), Error] waits {
+    let ctx = format.DiskContext(store: StoreId(hi: 15, lo: 21), role: 6, seq: 4)
+    let codec = std.codec.of_bytes()
+    let rewrite_codec: std.codec.Codec[List[transfer.ActivationRewrite]] = std.codec.of()
+    let mut rewrites: List[transfer.ActivationRewrite] = list.new()
+    list.push(
+        mut rewrites,
+        transfer.ActivationRewrite(catalog_key: [2u8], id: 3, key: [4u8], value: [5u8]),
+    )
+    let mut trailer: Bytes = list.new()
+    result.unwrap(std.codec.encode(rewrite_codec, mut trailer, rewrites))
+    for gap in [0u64, 1u64, 7u64, 15u64, 16u64, 17u64, 33u64, 64u64] {
+        let mut expected = types.capacity(format.disk_header_bytes(ctx, 0, 0, 0))?
+        let mut file = transfer.open_frames(d, "PREPARED", ctx, 65536)?
+        let widths = [65536u64 - 20 - gap, 37u64, 65517u64, 131111u64, 0u64, 3u64]
+        for width in widths {
+            let value = list.filled(width, 0x97u8)
+            let mut payload: Bytes = list.new()
+            result.unwrap(std.codec.encode(codec, mut payload, value))
+            let frame = types
+                .capacity(format.disk_seal(ctx, list.len(expected), 0x0084, 1, payload))?
+            list.append(mut expected, frame)
+            transfer.write_prepared_frame(mut file, 0x0084, codec, value)?
+        }
+        let last = types.capacity(format.disk_seal(ctx, list.len(expected), 0x0085, 1, trailer))?
+        list.append(mut expected, last)
+        transfer.write_prepared_payload(mut file, 0x0085, trailer)?
+        transfer.finish_frames(take file)?
+        let mut actual: Bytes = list.new()
+        result.unwrap(std.file.read(d, mut actual, "PREPARED"))
+        assert(actual == expected)
+        let mut input = prepared_law_input(d, ctx)
+        if gap % 2 == 1 {
+            assert(list.len(result.unwrap(transfer.read_optional_source_map(mut input))) == 0)
+        }
+        for width in widths {
+            let value = result.unwrap(transfer.prepared_frame(mut input, 0x0084, codec))
+            assert(value == list.filled(width, 0x97u8))
+        }
+        let found = result.unwrap(transfer.read_rewrite_frame(mut input))
+        assert(list.len(found) == 1 && found[0].id == 3 && found[0].value == [5u8])
+        assert(input.offset == list.len(expected))
+        assert(std.sha256.finish(input.digest) == std.sha256.hash(expected))
+        let transfer.PreparedInput(file: take done, ..) = take input
+        result.unwrap(host.close(take done))
+    }
+    Ok(())
+}
+
+@test
+fn disk_test_prepared_short_reads(d: Dir) -> Result[(), Error] waits {
+    let ctx = format.DiskContext(store: StoreId(hi: 5, lo: 7), role: 6, seq: 9)
+    let mut wire = types.capacity(format.disk_header_bytes(ctx, 0, 0, 0))?
+    let codec = std.codec.of_bytes()
+    let mut payload: Bytes = list.new()
+    result.unwrap(std.codec.encode(codec, mut payload, list.filled(43u64, 0x31u8)))
+    let frame = types.capacity(format.disk_seal(ctx, 72, 0x0084, 1, payload))?
+    list.append(mut wire, frame)
+    for n in 0 .. list.len(frame) {
+        result.unwrap(std.file.write(d, "PREPARED", list.slice(wire, 0, 72 + n)))
+        for peek in [false, true] {
+            let mut input = prepared_law_input(d, ctx)
+            if peek {
+                assert(list.len(result.unwrap(transfer.read_optional_source_map(mut input))) == 0)
+            }
+            let got = transfer.prepared_frame(mut input, 0x0084, codec)
+            let Error(Scratch(Corrupt(Fault(file, offset, why: Truncated)))) = take got else {
+                fail("short PREPARED frame lost its scratch truncation")
+            }
+            let missing = if n >= 16 {
+                n - 16
+            } else if peek && n != 0 {
+                n - 1
+            } else {
+                n
+            }
+            assert(file == "PREPARED" && offset == missing && input.offset == 72)
+            let transfer.PreparedInput(file: take done, ..) = take input
+            result.unwrap(host.close(take done))
+        }
+    }
+    let _ = list.set(mut wire, 88, 0xffu8)
+    result.unwrap(std.file.write(d, "PREPARED", wire))
+    let mut input = prepared_law_input(d, ctx)
+    if let Error(ImportMalformed) = transfer.prepared_frame(mut input, 0x0084, codec) {} else {
+        fail("corrupt PREPARED frame passed its checksum")
+    }
+    assert(input.offset == 72)
+    let transfer.PreparedInput(file: take done, ..) = take input
+    result.unwrap(host.close(take done))
+    Ok(())
+}
