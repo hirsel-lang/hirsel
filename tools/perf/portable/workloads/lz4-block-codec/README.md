@@ -1,6 +1,6 @@
 # `lz4-block-codec`
 
-Raw LZ4 blocks and dependent 64 KiB blocks with [`hirsel.ai/lz4`](https://github.com/hirsel-lang/formats/tree/main/packages/lz4) (pinned at `5959f6a767f69ea74ea5cc8e34f9b52e06f3ab19`) against [liblz4](https://github.com/lz4/lz4) 1.10.0 (pinned at `ebb370ca83af193212df4dcbadcc5d87bc0de2f0`).
+Raw LZ4 blocks and dependent 64 KiB blocks with [`hirsel.ai/lz4`](https://github.com/hirsel-lang/formats/tree/main/packages/lz4) (pinned at `2cf46961337ddda7d9bae5ebd75481cecc621b33`) against [liblz4](https://github.com/lz4/lz4) 1.10.0 (pinned at `ebb370ca83af193212df4dcbadcc5d87bc0de2f0`).
 
 ## Equal work
 
