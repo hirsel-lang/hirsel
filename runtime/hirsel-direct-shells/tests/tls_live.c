@@ -298,6 +298,7 @@ static void batch_cycles(Word ctx, Word reader, Stream *tx, Stream *rx) {
         Outcome r = hirsel_core_host_send_pair(ctx, client_read + 1, &first, &second, 1,3,1,0);
         assert(!cancel_batch);
         assert(ok(r) == 65536 && r.written == 65536 && tx->pending == 65536 + 4 * 22);
+        assert(r.kind == 1);
         assert(tx->sent && tx->sent < tx->pending && !tx->update);
         Word wire = tx->outgoing;
         assert(wire && (!saved || saved == wire));
@@ -325,7 +326,8 @@ static void batch_cycles(Word ctx, Word reader, Stream *tx, Stream *rx) {
         if (split % 16384) zero_tail(wire, 0, 65536 + 4 * 22);
         while (dst.len < 65536)
             assert(ok(hirsel_core_host_recv_bounded(ctx, reader, &dst, sizeof data, 0,0,0,0)) == 16384);
-        assert(ok(hirsel_core_host_send_pair(ctx, client_read + 1, &rest, &empty, 0,0,0,0)) == rest.len);
+        r = hirsel_core_host_send_pair(ctx, client_read + 1, &rest, &empty, 0,0,0,0);
+        assert(ok(r) == rest.len && !r.kind);
         while (dst.len < sizeof payload)
             assert(ok(hirsel_core_host_recv_bounded(ctx, reader, &dst, sizeof data, 0,0,0,0)));
         assert(!memcmp(payload, data, sizeof payload));
@@ -386,7 +388,8 @@ static void record_cycles(Word ctx, Word reader) {
         src.len = sizeof payload - 2048 * round;
         for (size_t i = 0; i < sizeof payload; i++) payload[i] = (i + round) % 251;
         Buffer dst = {data, 0, sizeof data};
-        assert(ok(hirsel_core_host_send_pair(ctx, client_read + 1, &src, &empty, 1,3,1,0)) == src.len);
+        Outcome held = hirsel_core_host_send_pair(ctx, client_read + 1, &src, &empty, 1,3,1,0);
+        assert(ok(held) == src.len && held.written == src.len && held.kind == 1);
         assert(tx->outgoing && tx->sent && tx->sent < tx->pending);
         zero_tail(tx->outgoing, tx->pending, 16648);
         Word wire = tx->outgoing, partial = 0;

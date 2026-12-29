@@ -16,7 +16,7 @@ address ([SEM-10](semantics.md#sem-10-codecs)); sockets and every other net reso
 
 Core declares `host.connect`, `host.connect_with`, `host.listen`, `host.listen_with`,
 `host.tcp_set_option`, `host.tcp_quick_ack`, `host.accept`, `host.recv_bounded`,
-`host.recv_stamped`, `host.recv_ready`, `host.send_pair` and `host.send_file`, alongside `net.tcp_defaults`,
+`host.recv_stamped`, `host.recv_ready`, `host.send_pair`, `host.send_pair_progress` and `host.send_file`, alongside `net.tcp_defaults`,
 `net.tcp_options`, `net.listener_options`, `net.udp_options`, `net.info`, `net.read_info` and `net.write_info`. Each I/O and query
 operation is `waits`. Run `hirsel inspect --core --interface` for their full signatures.
 
@@ -32,6 +32,7 @@ pub fn recv_bounded(mut r: ReadHalf, mut buf: Bytes, max_receive: u64, until: Un
 pub fn recv_stamped(mut r: ReadHalf, mut buf: Bytes, max_receive: u64, until: Until) -> Result[(u64, Option[RxStamp]), NetError] waits
 pub fn recv_ready(mut r: ReadHalf, until: Until) -> Result[(), NetError] waits
 pub fn send_pair(mut w: WriteHalf, prefix: Bytes, tail: Bytes, until: Until) -> Result[u64, NetError] waits
+pub fn send_pair_progress(mut w: WriteHalf, prefix: Bytes, tail: Bytes, until: Until) -> Result[(u64, bool), NetError] waits
 pub fn send_file(mut w: WriteHalf, head: Bytes, mut source: HostFile, at: u64, length: u64, until: Until) -> Result[u64, NetError] waits
 ```
 
@@ -44,6 +45,11 @@ pub fn info(s: Socket) -> Result[TcpInfo, NetError] waits noalloc
 pub fn read_info(r: ReadHalf) -> Result[TcpInfo, NetError] waits noalloc
 pub fn write_info(w: WriteHalf) -> Result[TcpInfo, NetError] waits noalloc
 ```
+
+`send_pair_progress` has the same behavior as `send_pair` and also returns whether
+the committed bytes need confirmation. If true, send the remaining input or make
+an empty send under the same deadline before reporting the full write complete.
+A served Net supplies a count alone, so its nonempty writes need confirmation.
 
 Receive appends at most `max_receive` bytes and cannot exceed the caller's
 spare capacity. A stream receive with no room, either no spare capacity or a
