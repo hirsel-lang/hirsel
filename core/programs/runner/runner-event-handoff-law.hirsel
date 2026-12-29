@@ -232,10 +232,24 @@ fn event_stale_route() -> GroupReply {
     )))
 }
 
+// The full inbox holds the Head in its send, so this reads what a Publisher could already see.
+fn watermark_at_blocked_handoff(
+    take inbox: PublisherInbox,
+    take watermark: core.Reader[ReleaseWatermark],
+) -> u64 waits {
+    let (_, take control) = provide.clock(0u64, 0u64)
+    let mut ticks = take control
+    let _ = clock.idle(mut ticks)
+    let seen = posted.read(watermark).value.durable_version
+    drop(take inbox)
+    seen
+}
+
 @test
-fn event_handoff_watermarks_follow_only_sent_prefixes(
+fn event_handoff_watermarks_lead_only_confirmed_prefixes(
     clock: Clock,
     random: Random,
+    tasks: Tasks,
     sink: Telemetry,
 ) -> Result[(), String] waits {
     for boundary in [false, true] {
@@ -246,7 +260,7 @@ fn event_handoff_watermarks_follow_only_sent_prefixes(
                 random,
                 store.writer_opening(Memory, 67108864u64, store.default_settings()),
             ))
-            let (take out, take inbox) = publisher_channel(4u64, WithEvents)
+            let (take out, take inbox) = publisher_channel(1u64, WithEvents)
             let mut hd: Head[
                 (),
                 (),
@@ -288,13 +302,12 @@ fn event_handoff_watermarks_follow_only_sent_prefixes(
                 assert(posted.read(reader).value.durable_version == base)
             }
             let second = event_law_commit(mut hd.db)
-            assert(store.main_commit_version(hd.db) > base)
+            let newest = store.main_commit_version(hd.db)
+            assert(newest > base)
             let mut group: List[
                 GroupReply,
             ] = [TriggerReply(TriggerAnswer(to: take to, reply: Ok(Returned(b"refused"))))]
-            if closed {
-                drop(take inbox)
-            } else {
+            if !closed {
                 list.push(mut group, event_stale_route())
             }
             if boundary {
@@ -306,14 +319,25 @@ fn event_handoff_watermarks_follow_only_sent_prefixes(
                 )
                 deque.push_back(mut hd.held, EventSealed(box.new(take pending)))
             } else {
-                deque.push_back(
-                    mut hd.held,
-                    Sealed(second, VersionAt(store.main_commit_version(hd.db)), take group),
-                )
+                deque.push_back(mut hd.held, Sealed(second, VersionAt(newest), take group))
             }
-            result.unwrap(release_held(mut hd, true))
-            assert(hd.cut && posted.read(reader).value.durable_version == base)
-            assert(released_at(latest.read(released)) == base)
+            let mut confirmed = base
+            if closed {
+                confirmed = newest
+                let publisher_end = task.spawn(
+                    tasks,
+                    bytes 1048576u64,
+                    take inbox,
+                    posted.reader(reader),
+                    watermark_at_blocked_handoff,
+                )
+                result.unwrap(release_held(mut hd, true))
+                assert(result.unwrap(task.join(take publisher_end)) == newest)
+            } else {
+                result.unwrap(release_held(mut hd, true))
+            }
+            assert(hd.cut && posted.read(reader).value.durable_version == confirmed)
+            assert(released_at(latest.read(released)) == confirmed)
             let Ok(Ok(Returned(raw))) = channel.try_receive(seen) else {
                 return Error("lost the prefix's trigger")
             }
