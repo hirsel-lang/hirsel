@@ -37,9 +37,12 @@ pub type SnapshotBundle {
     coverage_json: String,
 }
 
+const STAGED_MISSES: String = "pending_sweep_misses.json"
+
 pub type SweepStatusRecord: codec {
     schema: String,
     status: String,
+    clean: bool,
     kit_sha: String,
     recorded_at: u64,
     rows_total: u64,
@@ -47,6 +50,9 @@ pub type SweepStatusRecord: codec {
     previous: SnapshotHealth,
     candidate: SnapshotHealth,
     reasons: List[String],
+    misses: List[mine.digest_guard.Miss],
+    rejections_by_sweep: List[(u64, u64)],
+    rejections_24h: u64,
 }
 
 pub fn empty_coverage_health() -> CoverageHealth {
@@ -105,7 +111,7 @@ pub fn parse_coverage_health(raw: String) -> CoverageHealth {
         if let Ok(rk) = std.json.object_field(doc, "ranking") {
             ranked = result.unwrap_or(std.json.u64_field(rk, "ranked_count"), 0u64)
             let unranked = result.unwrap_or(std.json.u64_field(rk, "visible_unranked_count"), 0u64)
-            total = ranked + unranked
+            total = int.saturating_add(ranked, unranked)
         }
         CoverageHealth(
             active_workloads: active,
@@ -180,18 +186,19 @@ pub fn evaluate_snapshot_commit(prev: SnapshotHealth, next: SnapshotHealth) -> C
                 mut reasons, "coverage collapsed to 0 active workloads (prior had \(prev.coverage.active_workloads))",
             )
         } else if prev.coverage.active_workloads >= 4u64
-            && next.coverage.active_workloads * 2u64 < prev.coverage.active_workloads {
+            && int.saturating_mul(next.coverage.active_workloads, 2u64)
+                < prev.coverage.active_workloads {
             list.push(
                 mut reasons, "coverage active workloads dropped by >50% (\(prev.coverage.active_workloads) -> \(next.coverage.active_workloads))",
             )
         }
         if prev.coverage.covered_axes >= 4u64
-            && next.coverage.covered_axes * 2u64 < prev.coverage.covered_axes {
+            && int.saturating_mul(next.coverage.covered_axes, 2u64) < prev.coverage.covered_axes {
             list.push(
                 mut reasons, "covered axes dropped by >50% (\(prev.coverage.covered_axes) -> \(next.coverage.covered_axes))",
             )
         }
-        if next.coverage.unmeasured_axes > prev.coverage.unmeasured_axes + 3u64
+        if next.coverage.unmeasured_axes > int.saturating_add(prev.coverage.unmeasured_axes, 3u64)
             && next.coverage.active_workloads < prev.coverage.active_workloads {
             list.push(
                 mut reasons, "unmeasured axes spiked (\(prev.coverage.unmeasured_axes) -> \(next.coverage.unmeasured_axes)) while active workloads fell (\(prev.coverage.active_workloads) -> \(next.coverage.active_workloads))",
@@ -233,19 +240,204 @@ pub fn evaluate_snapshot_commit(prev: SnapshotHealth, next: SnapshotHealth) -> C
     }
 }
 
-/// True when `row` carries a verified measurement (or paired product result) worth preserving
-/// on disk over an unmeasured/failed retry.
-pub fn row_is_healthy(row: MineReceipt) -> bool {
+fn receipt_gap(row: MineReceipt) -> String {
+    if string.trim(row.host) == "" {
+        return "missing_host"
+    }
+    if string.trim(row.id) == "" || row.recorded == 0 {
+        return "missing_workload_or_time"
+    }
     if model.places.product(model.places.suite_of(row.id)) {
-        return row.status == "paired" || row.status == "measured"
+        if row.status != "paired" || row.case_name != model.places.selection(row.id) {
+            return "missing_product_pair"
+        }
+        let Some(inputs) = row.inputs else {
+            return "missing_product_provenance"
+        }
+        if !revision(inputs.kit_sha)
+            || !revision(inputs.peer_sha)
+            || !model.measurement.digest(Some(clone(inputs.workload_source_sha))) {
+            return "invalid_product_provenance"
+        }
+        return ""
     }
-    if row.status != "measured" {
-        return false
+    let Some(c) = row.candidate else {
+        if option.is_none(row.reference) {
+            return "missing_candidate_receipt,missing_peer_receipt"
+        }
+        return "missing_candidate_receipt"
     }
-    let Some(cand) = row.candidate else {
-        return false
+    let Some(p) = row.reference else {
+        return "missing_peer_receipt"
     }
-    model.mine.digest_gate(cand) == model.mine.DigestMatched
+    if row.status != "measured" || model.mine.pair_gate(c, p) != model.mine.DigestMatched {
+        return "unverified_consumer_peer_pair"
+    }
+    if result.is_err(model.mine.check_receipt(c)) || result.is_err(model.mine.check_receipt(p)) {
+        return "incomplete_consumer_or_peer_receipt"
+    }
+    if !revision(c.kit_sha) || (p.kit_sha != EXTERNAL_KIT && !revision(p.kit_sha)) {
+        return "missing_kit_sha"
+    }
+    if string.trim(c.cpu_model) == ""
+        || c.cpu_model != p.cpu_model
+        || c.pinned_core != p.pinned_core
+        || string.trim(c.source_sha) == ""
+        || c.source_sha != p.source_sha {
+        return "missing_or_mismatched_cpu_or_source"
+    }
+    if row.profile_samples == 0
+        || (list.is_empty(row.observations) && list.is_empty(row.findings)) {
+        return "missing_consumer_impact"
+    }
+    ""
+}
+
+/// A verified pair (including a profile without a timing window) is worth retaining.
+/// Publishing a clean sweep additionally requires the full timing and input evidence.
+pub fn row_is_healthy(row: MineReceipt) -> bool {
+    if model.places.product(model.places.suite_of(row.id))
+        || (
+            option.is_none(row.timing)
+                && list.is_empty(row.rounds)
+                && !list.is_empty(row.findings)
+                && row.case_name == ""
+        ) {
+        return receipt_gap(row) == ""
+    }
+    measurement_gap(row) == ""
+}
+
+fn measurement_gap(row: MineReceipt) -> String {
+    let gap = receipt_gap(row)
+    if gap != "" {
+        return gap
+    }
+    let (Some(c), Some(p), Some(inputs)) = (row.candidate, row.reference, row.inputs) else {
+        return "missing_sweep_inputs"
+    }
+    if c.workload_id != row.id
+        || inputs.kit_sha != c.kit_sha
+        || !revision(inputs.peer_sha)
+        || (p.kit_sha != EXTERNAL_KIT && p.kit_sha != c.kit_sha && p.kit_sha != inputs.peer_sha)
+        || !model.measurement.digest(Some(clone(inputs.workload_source_sha))) {
+        return "wrong_workload_or_input_provenance"
+    }
+    let Some(t) = row.timing else {
+        return "missing_timing"
+    }
+    if t.workload_id != row.id
+        || t.pcore_cpu != c.pinned_core
+        || !t.digests_matched
+        || list.is_empty(row.rounds)
+        || t.rounds < MIN_INTERLEAVED_ROUNDS {
+        return "missing_or_unmatched_rounds"
+    }
+    for i in 0u64 .. list.len(row.rounds) {
+        let r = view row.rounds[i]
+        if r.round != i
+            || r.a_digest != r.b_digest
+            || string.trim(r.a_digest) == ""
+            || r.a_cycles == 0
+            || r.b_cycles == 0
+            || r.a_instructions == 0
+            || r.b_instructions == 0 {
+            return "invalid_paired_round"
+        }
+    }
+    if string.trim(row.case_name) == ""
+        || option.is_none(row.profile_case)
+        || row.profile_case != row.peer_case {
+        return "missing_or_mismatched_profile_peer"
+    }
+    if string.starts_with(row.case_name, PORTABLE_CASE) {
+        if option.is_none(profile_pair(row)) {
+            return "missing_profiled_case_pair"
+        }
+    } else if row.profile_case != Some(clone(row.case_name)) {
+        return "mismatched_consumer_case"
+    } else if list.len(row.rounds) != t.rounds {
+        return "truncated_paired_rounds"
+    }
+    if !t.insns_admitted || !model.live.positive(t.median_insn_ratio) {
+        return "insns_not_admitted"
+    }
+    if t.cycles_qualification != Qualified
+        || t.others_milli > MAX_OTHERS_MILLI
+        || !model.live.positive(t.median_cycle_ratio) {
+        return "missing_clean_window_provenance"
+    }
+    if p.peer_name == model.mine.BASE_KIT || model.live.unavailable(p.peer_name, "") {
+        return "missing_peer"
+    }
+    let ranked = strict_rank_rows([clone(row)])
+    if !ranked[0].ranked {
+        return join_mine(ranked[0].reasons, ",")
+    }
+    ""
+}
+
+fn product_improved(d: Dir, row: MineReceipt) -> Result[bool, String] waits {
+    let raw = read_optional_file(d, "\(row.id).result.json", PORTABLE_OUTPUT_MAX)
+    if !mine.closure.valid_evidence_document(raw) {
+        return Error("missing_or_invalid_product_result")
+    }
+    let Ok(a) = model.places.current(raw, row.id, "hirsel") else {
+        return Error("missing_or_invalid_product_result")
+    }
+    let gap = receipt_gap(row)
+    if gap != "" {
+        return Error(gap)
+    }
+    let Some(inputs) = row.inputs else {
+        return Error("missing_product_provenance")
+    }
+    if a.commit != inputs.kit_sha || a.at != row.recorded || string.trim(a.host) == "" {
+        return Error("mismatched_product_provenance")
+    }
+    let peer = if row.id == "actor-churn" {
+        model.places.current(raw, row.id, "workerd")
+    } else {
+        let previous = read_optional_file(
+            d, "\(product_prefix(row.id, a)).previous.json",
+            PORTABLE_OUTPUT_MAX,
+        )
+        if !mine.closure.valid_evidence_document(previous) {
+            return Error("missing_or_invalid_product_peer")
+        }
+        model.places.current(previous, row.id, "hirsel")
+    }
+    let board = model.places.board(row.id, a, peer)
+    if board.status != "paired" {
+        return Error("missing_or_unmatched_product_peer")
+    }
+    let live = read_optional_file(d, "live/\(row.id).json", PORTABLE_OUTPUT_MAX)
+    if live != board.live_json {
+        return Error("missing_or_mismatched_live_pair")
+    }
+    let Ok(receipt) = model.live.read(live) else {
+        return Error("invalid_product_pair")
+    }
+    if !receipt.qualified || receipt.refusal != "" || list.is_empty(receipt.rows) {
+        return Error("unqualified_product_pair")
+    }
+    for sample in receipt.rows {
+        if sample.ratio < 1.0 {
+            return Ok(true)
+        }
+    }
+    Ok(false)
+}
+
+fn attempt_miss(d: Dir, row: MineReceipt) -> Option[mine.digest_guard.Miss] waits {
+    if model.places.product(model.places.suite_of(row.id)) {
+        return match product_improved(d, row) {
+            Ok(true) => None,
+            Ok(false) => Some(mine.digest_guard.miss(row.id, "no_gain", "not_faster_than_peer")),
+            Error(gap) => row_miss(row, gap),
+        }
+    }
+    row_miss(row, measurement_gap(row))
 }
 
 /// Merges prior `index.json` workload IDs with the current sweep's IDs without dropping unrun
@@ -356,6 +548,37 @@ pub fn has_healthy_receipt(d: Dir, id: String) -> bool waits {
     }
 }
 
+fn staged_misses(d: Dir) -> Result[List[mine.digest_guard.Miss], Fail] waits {
+    let Some(raw) = read_text(d, STAGED_MISSES, 1048576)? else {
+        return Ok([])
+    }
+    Ok(model.measurement.decode(raw) ?=> |_| Invalid("invalid staged sweep misses"))
+}
+
+fn row_miss(row: MineReceipt, gap: String) -> Option[mine.digest_guard.Miss] {
+    if gap != "" {
+        let kind = match row.status {
+            "unavailable" | "unmatched" | "skipped" => "skipped",
+            _ => "failed",
+        }
+        return Some(mine.digest_guard.miss(row.id, kind, gap))
+    }
+    if let Some(t) = row.timing {
+        let ratio = if string.starts_with(row.case_name, PORTABLE_CASE) {
+            let Some((_, pair)) = profile_pair(row) else {
+                return Some(mine.digest_guard.miss(row.id, "failed", "missing_profiled_case_pair"))
+            }
+            pair.cycles_ratio
+        } else {
+            t.median_cycle_ratio
+        }
+        if ratio >= 1.0 {
+            return Some(mine.digest_guard.miss(row.id, "no_gain", "not_faster_than_peer"))
+        }
+    }
+    None
+}
+
 /// Persists `row` into `d/<id>.json` via atomic replace unless `row` failed and `d/<id>.json`
 /// already holds a healthy receipt (preserving last-good per-workload evidence on disk).
 pub fn save_row_guarded(
@@ -363,7 +586,14 @@ pub fn save_row_guarded(
     mut rows: List[MineReceipt],
     take row: MineReceipt,
 ) -> Result[(), Fail] waits {
-    if row_is_healthy(row) || !has_healthy_receipt(d, row.id) {
+    let mut verified = true
+    if let Some(event) = attempt_miss(d, row) {
+        verified = event.miss_kind == "no_gain"
+        let mut pending = staged_misses(d)?
+        list.push(mut pending, clone(event))
+        put(d, STAGED_MISSES, model.measurement.json(pending))?
+    }
+    if verified || !has_healthy_receipt(d, row.id) {
         put(d, "\(row.id).json", model.measurement.json(row))?
     }
     list.push(mut rows, take row)
@@ -397,6 +627,208 @@ fn write_bundle_files(
     Ok(())
 }
 
+fn coverage_has_rows(raw: String) -> bool {
+    region g {
+        let Ok(doc) = std.json.parse(g, raw) else {
+            return true
+        }
+        let Ok(rk) = std.json.object_field(doc, "ranking") else {
+            return true
+        }
+        let Ok(rows) = std.json.array_field(rk, "rows") else {
+            return true
+        }
+        std.json.array_len(rows) != Some(0)
+    }
+}
+
+fn coverage_ids(raw: String, kit: String, total: u64) -> Result[List[String], String] {
+    region g {
+        let doc = std.json.parse(g, raw) ?=> |_| "invalid_coverage_json"
+        if !model.live.valid_object(doc)
+            || result.unwrap_or(std.json.bool_field(doc, "truncated"), false)
+            || model.live.field(doc, "schema") != "hirsel.perf.coverage/1"
+            || !revision(model.live.field(doc, "kit_sha")) {
+            return Error("missing_coverage_provenance")
+        }
+        let ranking = std.json.object_field(doc, "ranking") ?=> |_| "missing_ranking"
+        let rows = std.json.array_field(ranking, "rows") ?=> |_| "missing_ranking_rows"
+        let n = option.unwrap_or(std.json.array_len(rows), 0)
+        let mut ids: List[String] = []
+        let mut ranked = 0u64
+        for i in 0u64 .. n {
+            let Some(r) = std.json.array_get(rows, i) else {
+                return Error("missing_ranking_row")
+            }
+            let id = model.live.field(r, "id")
+            if string.trim(id) == "" || list.contains(ids, id) || !model.live.valid_object(r) {
+                return Error("invalid_or_duplicate_ranking_row")
+            }
+            let ok = std.json.bool_field(r, "ranked") ?=> |_| "missing_ranked_flag"
+            if ok {
+                ranked += 1
+            }
+            list.push(mut ids, clone(id))
+        }
+        if n > 0
+            && (
+                n != total
+                    || model.live.field(doc, "kit_sha") != kit
+                    || std.json.u64_field(ranking, "ranked_count") != Ok(ranked)
+                    || std.json.u64_field(ranking, "visible_unranked_count") != Ok(n - ranked)
+            ) {
+            return Error("inconsistent_coverage_rows_or_kit")
+        }
+        Ok(take ids)
+    }
+}
+
+fn valid_boards(bundle: SnapshotBundle, detailed: bool) -> bool {
+    region g {
+        let Ok(veins) = std.json.parse(g, bundle.veins_json) else {
+            return false
+        }
+        if !model.live.valid_object(veins)
+            || result.unwrap_or(std.json.bool_field(veins, "truncated"), false)
+            || (!detailed && result.is_err(std.json.u64_field(veins, "veins")))
+            || (detailed && result.is_err(std.json.array_field(veins, "veins"))) {
+            return false
+        }
+        let Ok(compiles) = std.json.parse(g, bundle.compile_speed_json) else {
+            return false
+        }
+        let Some(n) = std.json.array_len(compiles) else {
+            return false
+        }
+        for i in 0u64 .. n {
+            let Some(c) = std.json.array_get(compiles, i) else {
+                return false
+            }
+            if string.trim(model.live.field(c, "project")) == "" {
+                return false
+            }
+        }
+    }
+    if let Some(files) = bundle.recurring {
+        let receipt: Result[
+            mine.recurring.Receipt,
+            String,
+        ] = model.measurement.decode(files.receipt)
+        let Ok(current) = receipt else {
+            return false
+        }
+        if !files.measured
+            || !revision(current.liveness.kit)
+            || string.trim(current.liveness.host) == ""
+            || files.liveness != model.measurement.json(current.liveness)
+            || files.dispatch != model.measurement.json(current.ranking) {
+            return false
+        }
+    }
+    let Ok(board) = model.whole_stack.parse_board(bundle.whole_stack_json) else {
+        return false
+    }
+    for r in board {
+        if r.ranked && (!revision(r.kit_sha) || string.trim(r.workload) == "") {
+            return false
+        }
+    }
+    string.trim(bundle.veins_md) != ""
+        && string.trim(bundle.whole_stack_md) != ""
+        && string.trim(bundle.compile_speed_md) != ""
+}
+
+fn disk_gap(d: Dir, id: String) -> String waits {
+    let raw = read_optional_file(d, "\(id).json", 67108864)
+    if string.trim(raw) == "" {
+        return "missing_or_empty_receipt"
+    }
+    let decoded: Result[MineReceipt, String] = model.measurement.decode(raw)
+    let Ok(row) = decoded else {
+        return "invalid_receipt_json"
+    }
+    if row.id != id {
+        return "wrong_receipt_id"
+    }
+    if let Some(event) = attempt_miss(d, row) {
+        if event.miss_kind != "no_gain" {
+            return clone(event.missing_evidence_reason)
+        }
+    }
+    ""
+}
+
+fn check_disk_rows(d: Dir, ids: List[String], mut misses: List[mine.digest_guard.Miss]) waits {
+    let mut rejected: List[String] = []
+    for m in misses {
+        if m.miss_kind != "no_gain" {
+            list.push(mut rejected, clone(m.subject))
+        }
+    }
+    let mut all = clone(ids)
+    let prior: Result[List[String], String] = match read_text(d, "index.json", 1048576) {
+        Ok(None) => Ok([]),
+        Ok(Some(raw)) => model.measurement.decode(raw),
+        Error(e) => Error(fail_text(e)),
+    }
+    match prior {
+        Ok(held) => {
+            if list.len(merge_index_ids(held, [])) != list.len(held) {
+                list.push(
+                    mut misses,
+                    mine.digest_guard.miss("index.json", "failed", "invalid_index_ids"),
+                )
+            }
+            all = merge_index_ids(held, ids)
+        },
+        Error(
+            _,
+        ) => list.push(
+            mut misses,
+            mine.digest_guard.miss("index.json", "failed", "invalid_index_json"),
+        ),
+    }
+    for id in all {
+        if list.contains(rejected, id) {
+            continue
+        }
+        let gap = disk_gap(d, id)
+        if gap != "" {
+            list.push(mut misses, mine.digest_guard.miss(id, "failed", gap))
+        } else if !list.contains(ids, id) {
+            list.push(mut misses, mine.digest_guard.miss(id, "skipped", "missing_from_coverage"))
+        }
+    }
+}
+
+fn recent_rejections(previous: List[(u64, u64)], now: u64, count: u64) -> (List[(u64, u64)], u64) {
+    let mut history: List[(u64, u64)] = []
+    let mut total = count
+    for (at, n) in previous {
+        if at <= now && now - at < model.bench.DAY_S {
+            list.push(mut history, (at, n))
+            total = int.saturating_add(total, n)
+        }
+    }
+    if count > 0 {
+        list.push(mut history, (now, count))
+    }
+    (take history, total)
+}
+
+fn publish_bundle(d: Dir, bundle: SnapshotBundle, full_dir: bool) -> Result[(), Fail] waits {
+    let mut stage_name = string.with_capacity(128u64)
+    let stage = std.dir.create_temp(d, mut stage_name)
+        ?=> |e| Unavailable("create snapshot staging dir: \(host.durable.io_text(e))")
+    let staged = write_bundle_files(stage, clone(bundle), full_dir)
+    let published = match staged {
+        Ok(()) => write_bundle_files(d, bundle, full_dir),
+        Error(e) => Error(clone(e)),
+    }
+    let _ = std.dir.remove_all(d, stage_name)
+    published
+}
+
 /// Stages all bundle artifacts into a sweep-private temp directory inside `d` and atomically
 /// publishes them to `d` (via `host.durable.publish` = temp+fsync+rename) only when
 /// `evaluate_snapshot_commit(prev, next)` approves the commit.
@@ -428,54 +860,276 @@ pub fn commit_snapshot_bundle(
         && read_optional_file(d, "hirsel-perf-mine.json", PORTABLE_OUTPUT_MAX) == "" {
         comparable.board_b_ranked = 0
     }
-    let decision = evaluate_snapshot_commit(comparable, next)
-    match view decision {
-        Withhold(reasons) => {
-            if full_dir {
-                let status = SweepStatusRecord(
-                    schema: "hirsel.perf.sweep_status/1",
-                    status: "withheld",
-                    kit_sha: clone(kit_sha),
-                    recorded_at: now,
-                    rows_total: rows_total,
-                    rows_healthy: rows_healthy,
-                    previous: clone(prev),
-                    candidate: clone(next),
-                    reasons: clone(reasons),
-                )
-                put(d, SWEEP_STATUS_FILE, model.measurement.json(status))?
+    let mut reasons: List[String] = match evaluate_snapshot_commit(comparable, next) {
+        Commit => [],
+        Withhold(why) => clone(why),
+    }
+    let mut misses: List[mine.digest_guard.Miss] = []
+    let mut history: List[(u64, u64)] = []
+    if full_dir {
+        misses = staged_misses(d)?
+        if let Some(raw) = read_text(d, SWEEP_STATUS_FILE, 1048576)? {
+            let prior: Result[SweepStatusRecord, String] = model.measurement.decode(raw)
+            if let Ok(status) = prior {
+                history = clone(status.rejections_by_sweep)
+            } else {
+                region g {
+                    let valid_prior = match std.json.parse(g, raw) {
+                        Ok(doc) => model.live.field(doc, "schema") == "hirsel.perf.sweep_status/1",
+                        Error(_) => false,
+                    }
+                    if !valid_prior {
+                        list.push(
+                            mut misses,
+                            mine.digest_guard.miss(
+                                SWEEP_STATUS_FILE,
+                                "failed",
+                                "invalid_sweep_history",
+                            ),
+                        )
+                    }
+                }
             }
-            Ok(take decision)
-        },
-        Commit => {
-            // Stage every file into a sweep-private directory first so any write/space error
-            // aborts cleanly before any live published snapshot file is replaced.
-            let mut stage_name = string.with_capacity(128u64)
-            let stage = std.dir.create_temp(d, mut stage_name)
-                ?=> |e| Unavailable("create snapshot staging dir: \(host.durable.io_text(e))")
-            let staged = write_bundle_files(stage, clone(bundle), full_dir)
-            if let Error(e) = staged {
-                let _ = std.dir.remove_all(d, stage_name)
-                return Error(clone(e))
-            }
-            let published = write_bundle_files(d, bundle, full_dir)
-            let _ = std.dir.remove_all(d, stage_name)
-            published?
-            if full_dir {
-                let status = SweepStatusRecord(
-                    schema: "hirsel.perf.sweep_status/1",
-                    status: "committed",
-                    kit_sha: clone(kit_sha),
-                    recorded_at: now,
-                    rows_total: rows_total,
-                    rows_healthy: rows_healthy,
-                    previous: clone(prev),
-                    candidate: clone(next),
-                    reasons: [],
-                )
-                put(d, SWEEP_STATUS_FILE, model.measurement.json(status))?
-            }
-            Ok(Commit)
+        }
+    }
+    if !revision(kit_sha) || now == 0 {
+        list.push(mut reasons, "missing_sweep_provenance")
+    }
+    if rows_total == 0
+        || rows_healthy == 0
+        || rows_healthy > rows_total
+        || next.coverage.active_workloads == 0
+        || next.coverage.total_rows != rows_total {
+        list.push(mut reasons, "incomplete_sweep")
+    }
+    let ids = match coverage_ids(bundle.coverage_json, kit_sha, rows_total) {
+        Ok(found) => clone(found),
+        Error(why) => {
+            list.push(mut reasons, clone(why))
+            []
         },
     }
+    let detailed = !list.is_empty(ids)
+    if !valid_boards(bundle, detailed) {
+        list.push(mut reasons, "invalid_snapshot_board")
+    }
+    if detailed {
+        if rows_healthy != rows_total {
+            list.push(mut reasons, "incomplete_consumer_or_peer_evidence")
+        }
+        if full_dir {
+            check_disk_rows(d, ids, mut misses)
+        }
+    } else {
+        // A summary can update another summary, never a published row ledger.
+        let prior = read_optional_file(d, "coverage.json", 67108864)
+        if option.is_some(bundle.recurring)
+            || string.trim(prior) != "" && coverage_has_rows(prior) {
+            list.push(mut reasons, "missing_ranking_rows")
+        }
+    }
+    let mut rejected = false
+    for m in misses {
+        if m.miss_kind != "no_gain" {
+            rejected = true
+            list.push(mut reasons, "\(m.subject): \(m.missing_evidence_reason)")
+        }
+    }
+    if list.is_empty(reasons) {
+        if let Error(e) = publish_bundle(d, bundle, full_dir) {
+            list.push(mut reasons, fail_text(e))
+        }
+    }
+    let withheld = !list.is_empty(reasons)
+    if full_dir {
+        if withheld && !rejected {
+            list.push(
+                mut misses,
+                mine.digest_guard.miss("snapshot", "failed", join_mine(reasons, ", ")),
+            )
+        } else if !withheld && !detailed {
+            list.push(mut misses, mine.digest_guard.miss("snapshot", "skipped", "aggregate_only"))
+        }
+        let (buckets, count) = recent_rejections(history, now, list.len(misses))
+        let status = SweepStatusRecord(
+            schema: "hirsel.perf.sweep_status/2",
+            status: if withheld {
+                "withheld"
+            } else {
+                "committed"
+            },
+            clean: !withheld && detailed,
+            kit_sha: clone(kit_sha),
+            recorded_at: now,
+            rows_total: rows_total,
+            rows_healthy: rows_healthy,
+            previous: clone(prev),
+            candidate: clone(next),
+            reasons: clone(reasons),
+            misses: take misses,
+            rejections_by_sweep: take buckets,
+            rejections_24h: count,
+        )
+        put(d, SWEEP_STATUS_FILE, model.measurement.json(status))?
+        if let Error(e) = std.file.remove(d, STAGED_MISSES) {
+            let NotFound = e else {
+                return Error(Unavailable("cannot clear staged sweep misses"))
+            }
+        }
+    }
+    if withheld {
+        Ok(Withhold(take reasons))
+    } else {
+        Ok(Commit)
+    }
+}
+
+@test
+fn snapshot_guard_rejects_each_missing_proof_and_counts_only_recent_attempts() {
+    let kit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let source = std.sha256.hex(string.as_bytes("source"))
+    let mut row = empty_receipt("sat", "bench", 100)
+    row.case_name = "planning"
+    row.status = "measured"
+    row.profile_case = Some("planning")
+    row.peer_case = Some("planning")
+    row
+        .inputs = Some(SweepInputs(
+        kit_sha: clone(kit),
+        workload_source_sha: clone(source),
+        peer_sha: clone(kit),
+    ))
+    let arm = model.mine.WorkloadReceipt(
+        workload_id: "sat",
+        axis: model.vocab.FpSimdAvx2Fma,
+        kit_sha: kit,
+        source_sha: source,
+        cpu_model: "cpu",
+        pinned_core: 1,
+        digest_status: model.mine.DigestMatched,
+        output_digest: Some("digest"),
+        state_digest: None,
+        peer_name: "rustc",
+        peer_mode: model.vocab.Scalar,
+        instructions_median: Some(100),
+        instructions_mad: Some(0),
+        cycles_median: Some(200),
+        cycles_mad: Some(0),
+        pmu: model.mine.pmu(model.mine.no_pmu()),
+        arm64_static: None,
+        wasm32_digest: None,
+    )
+    row.candidate = Some(clone(arm))
+    row.reference = Some(clone(arm))
+    row.diagnostics = [option.unwrap(verify_negative_oracle(arm, arm))]
+    row.profile_samples = 2000
+    row.observations = [model.coverage.ExecutedSamples(axis: arm.axis, samples: 100, total: 2000)]
+    for i in 0u64 .. 10 {
+        list.push(
+            mut row.rounds,
+            PairSample(
+                round: i,
+                a_cycles: 100,
+                b_cycles: 200,
+                a_instructions: 100,
+                b_instructions: 100,
+                a_digest: "digest",
+                b_digest: "digest",
+            ),
+        )
+    }
+    row.timing = Some(evaluate_interleaved_ab("sat", 1, 0, row.rounds, DEFAULT_MAX_MAD))
+    assert(row_is_healthy(row))
+    let miss = option.unwrap(row_miss(row, measurement_gap(row)))
+    assert(miss.miss_kind == "no_gain" && miss.subject == "sat")
+    for field in [
+        "candidate",
+        "peer",
+        "mismatch",
+        "profile_peer",
+        "both_cases",
+        "kit",
+        "host",
+        "inputs",
+        "rounds",
+        "truncated",
+        "timing",
+        "profile",
+        "observations",
+        "oracle",
+    ] {
+        let mut bad = clone(row)
+        match field {
+            "candidate" => {
+                bad.candidate = None
+            },
+            "peer" => {
+                bad.reference = None
+            },
+            "both_cases" => {
+                bad.profile_case = None
+                bad.peer_case = None
+            },
+            "profile_peer" => {
+                bad.peer_case = Some("other")
+            },
+            "mismatch" => {
+                let mut other = clone(arm)
+                other.output_digest = Some("wrong")
+                bad.reference = Some(take other)
+            },
+            "kit" => {
+                let mut other = clone(arm)
+                other.kit_sha = ""
+                bad.candidate = Some(take other)
+            },
+            "host" => {
+                bad.host = " "
+            },
+            "inputs" => {
+                bad.inputs = None
+            },
+            "rounds" => {
+                bad.rounds[1].b_digest = "wrong"
+            },
+            "truncated" => {
+                let _ = list.pop(mut bad.rounds)
+            },
+            "timing" => {
+                bad.timing = None
+            },
+            "profile" => {
+                bad.profile_samples = 0
+            },
+            "observations" => {
+                bad.observations = []
+            },
+            _ => {
+                bad.diagnostics = []
+            },
+        }
+        assert(!row_is_healthy(bad))
+        let event = option.unwrap(row_miss(bad, measurement_gap(bad)))
+        assert(event.miss_kind == "failed" && event.missing_evidence_reason != "")
+    }
+    let skipped = empty_receipt("sat", "", 101)
+    assert(option.unwrap(row_miss(skipped, measurement_gap(skipped))).miss_kind == "skipped")
+    let (buckets, count) = recent_rejections([(1, 5), (2, 3)], model.bench.DAY_S + 1, 2)
+    assert(count == 5 && buckets == [(2, 3), (model.bench.DAY_S + 1, 2)])
+    let (_, after) = recent_rejections(buckets, model.bench.DAY_S + 2, 0)
+    assert(after == 2)
+}
+
+@test
+fn snapshot_guard_rejects_empty_truncated_duplicate_or_misattributed_ledgers() {
+    let kit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let prefix = "{\"schema\":\"hirsel.perf.coverage/1\",\"kit_sha\":\"\(kit)\",\"ranking\":{\"ranked_count\":1,\"visible_unranked_count\":0,\"rows\":["
+    let item = "{\"id\":\"sat\",\"ranked\":true}"
+    let good = "\(prefix)\(item)]}}"
+    assert(coverage_ids(good, kit, 1) == Ok(["sat"]))
+    for raw in ["", "{}", "[]", clone(prefix), "\(prefix)\(item)", "\(prefix)\(item),\(item)]}}"] {
+        assert(result.is_err(coverage_ids(raw, kit, 1)))
+    }
+    assert(result.is_err(coverage_ids(good, kit, 2)))
+    assert(result.is_err(coverage_ids(good, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", 1)))
 }

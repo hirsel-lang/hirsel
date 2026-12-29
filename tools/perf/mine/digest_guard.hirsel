@@ -5,15 +5,40 @@ pub type Key: codec + key {
     target: String,
 }
 
+pub type Miss: codec + key {
+    subject: String,
+    miss_kind: String,
+    missing_evidence_reason: String,
+}
+
+pub fn miss(subject: String, kind: String, reason: String) -> Miss {
+    Miss(subject: clone(subject), miss_kind: clone(kind), missing_evidence_reason: clone(reason))
+}
+
+fn subject(k: Key) -> String {
+    "\(k.workload)/\(k.subcase)/\(k.input)/\(k.target)"
+}
+
+fn invalid(reason: String) -> String {
+    model.measurement.json(miss("portfolio", "failed", reason))
+}
+
 pub type WorkloadObservation {
     key: Key,
+    host: String,
+    kit_sha: String,
     digest: String,
     peer_digest: Option[String],
     cycles: Option[runners.bracket.Reading],
     instructions: Option[runners.bracket.Reading],
 }
 
-pub type Fault: codec + key = Digest(expected: String, actual: String) | Cycles | Instructions
+pub type Fault: codec + key =
+    Digest(expected: String, actual: String)
+    | Cycles
+    | Instructions
+    | MissingEvidence
+    | NoGain
 
 pub type Action: codec + key = Alert(String) | Reverted(String) | VeinOpened(String)
 
@@ -22,6 +47,7 @@ pub type Finding: key {
     fault: Fault,
     edge: Option[runners.change.Pair],
     action: Action,
+    miss: Miss,
 }
 
 fn index(rows: List[WorkloadObservation]) -> Result[Map[Key, u64], String] {
@@ -32,13 +58,69 @@ fn index(rows: List[WorkloadObservation]) -> Result[Map[Key, u64], String] {
             || string.trim(k.subcase) == ""
             || string.trim(k.input) == ""
             || string.trim(k.target) == ""
-            || string.trim(rows[i].digest) == ""
             || map.contains(keys, k) {
-            return Error("incomplete or duplicate observation for \(k.workload)/\(k.subcase)")
+            return Error(invalid("incomplete or duplicate observation for \(subject(k))"))
         }
         map.insert(mut keys, clone(k), i)
     }
     Ok(keys)
+}
+
+fn evidence_gap(
+    b: WorkloadObservation,
+    c: WorkloadObservation,
+    parent: String,
+    change: String,
+) -> String {
+    if string.trim(b.host) == "" || c.host != b.host {
+        return "missing_or_mismatched_host"
+    }
+    if b.kit_sha != parent || c.kit_sha != change {
+        return "missing_or_mismatched_kit"
+    }
+    if string.trim(b.digest) == "" || string.trim(c.digest) == "" {
+        return "missing_consumer_digest"
+    }
+    for peer in [clone(b.peer_digest), clone(c.peer_digest)] {
+        let Some(d) = peer else {
+            return "missing_peer_digest"
+        }
+        if string.trim(d) == "" {
+            return "missing_peer_digest"
+        }
+        if d != b.digest {
+            return "peer_digest_mismatch"
+        }
+    }
+    if (option.is_none(b.cycles) && option.is_none(b.instructions))
+        || option.is_some(b.cycles) != option.is_some(c.cycles)
+        || option.is_some(b.instructions) != option.is_some(c.instructions) {
+        return "missing_consumer_reading"
+    }
+    for metric in [clone(b.cycles), clone(b.instructions), clone(c.cycles), clone(c.instructions)] {
+        if let Some(r) = metric {
+            if let Inconclusive(_) = r.verdict {
+                return "inconclusive_reading"
+            }
+            if r.rounds == 0
+                || !std.float.is_finite(r.delta)
+                || !std.float.is_finite(r.low)
+                || !std.float.is_finite(r.high)
+                || !std.float.is_finite(r.control)
+                || r.control < 0.0
+                || r.low > r.high {
+                return "invalid_reading"
+            }
+        }
+    }
+    ""
+}
+
+fn faster(r: Option[runners.bracket.Reading]) -> bool {
+    if let Some(reading) = r {
+        return reading.verdict == runners.bracket.Faster && reading.high < -reading.control
+    }
+    false
 }
 
 fn slower(r: Option[runners.bracket.Reading]) -> bool {
@@ -50,6 +132,7 @@ fn slower(r: Option[runners.bracket.Reading]) -> bool {
 
 fn reproduced(row: WorkloadObservation, fault: Fault, expected: String) -> Result[bool, String] {
     match fault {
+        MissingEvidence | NoGain => Error("no reproducible regression"),
         Digest(expected: want, actual: bad) => {
             if row.digest == want {
                 return Ok(false)
@@ -123,6 +206,10 @@ fn bisect[C](
             return Error("missing comparison")
         }
         let evidence = probe(ctx, pair, key)?
+        let gap = evidence_gap(evidence.parent, evidence.change, pair.parent, pair.change)
+        if gap != "" {
+            return Error(gap)
+        }
         if evidence.parent.key != key
             || evidence.change.key != key
             || evidence.parent.digest != expected {
@@ -140,6 +227,10 @@ fn bisect[C](
         return Error("not a first-parent edge")
     }
     let confirm = probe(ctx, edge, key)?
+    let gap = evidence_gap(confirm.parent, confirm.change, edge.parent, edge.change)
+    if gap != "" {
+        return Error(gap)
+    }
     if confirm.parent.key != key
         || confirm.change.key != key
         || confirm.parent.digest != expected
@@ -159,34 +250,51 @@ pub fn evaluate_and_guard[C](
     open_vein: fn(C, Key, Fault, Option[runners.change.Pair]) -> Result[String, String] waits,
 ) -> Result[List[Finding], String] waits {
     if list.is_empty(baseline) || list.len(candidate) != list.len(baseline) {
-        return Error("incomplete portfolio")
+        return Error(invalid("incomplete portfolio"))
     }
     let _ = index(baseline)?
     let positions = index(candidate)?
     let mut listed = string.new()
     for sha in commits_newest_first {
         if !model.wire.is_commit(sha) {
-            return Error("invalid revision")
+            return Error(invalid("invalid revision"))
         }
         string.push(mut listed, "\(sha) timed\n")
     }
-    let on = runners.change.listed_of(listed)?
+    let on = runners.change.listed_of(listed) ?=> |why| invalid(why)
     if list.len(on) < 2 {
-        return Error("need a change and its baseline")
+        return Error(invalid("need a change and its baseline"))
     }
     let mut findings: List[Finding] = []
     let mut safe = true
     for b in baseline {
         let Some(i) = map.get(positions, b.key) else {
-            return Error("missing candidate observation")
+            return Error(invalid("missing candidate observation"))
         }
         let c = view candidate[i]
+        let name = subject(b.key)
+        let gap = evidence_gap(b, c, on[list.len(on) - 1].commit, on[0].commit)
         let mut faults: List[Fault] = []
+        if gap != "" {
+            safe = false
+            list.push(
+                mut findings,
+                Finding(
+                    key: clone(b.key),
+                    fault: if b.digest != c.digest {
+                        Digest(expected: clone(b.digest), actual: clone(c.digest))
+                    } else {
+                        MissingEvidence
+                    },
+                    edge: None,
+                    action: Alert(clone(gap)),
+                    miss: miss(name, "skipped", gap),
+                ),
+            )
+            continue
+        }
         if b.digest != c.digest {
             list.push(mut faults, Digest(expected: clone(b.digest), actual: clone(c.digest)))
-            if c.peer_digest != Some(clone(b.digest)) {
-                safe = false
-            }
         } else {
             if slower(c.cycles) {
                 list.push(mut faults, Cycles)
@@ -194,43 +302,73 @@ pub fn evaluate_and_guard[C](
             if slower(c.instructions) {
                 list.push(mut faults, Instructions)
             }
+            if list.is_empty(faults) && !faster(c.cycles) && !faster(c.instructions) {
+                list.push(
+                    mut findings,
+                    Finding(
+                        key: clone(b.key),
+                        fault: NoGain,
+                        edge: None,
+                        action: Alert("no gain"),
+                        miss: miss(name, "no_gain", "no_improved_metric"),
+                    ),
+                )
+            }
         }
         for fault in faults {
-            let (edge, action) = match bisect(ctx, on, b.key, fault, b.digest, probe, git) {
-                Ok(pair) => (Some(pair), Alert("external peer did not confirm every baseline")),
+            let (
+                edge,
+                action,
+                diagnostic,
+            ) = match bisect(ctx, on, b.key, fault, b.digest, probe, git) {
+                Ok(
+                    pair,
+                ) => (
+                    Some(pair),
+                    Alert("incomplete portfolio confirmation"),
+                    miss(name, "regression", "reproduced"),
+                ),
                 Error(why) => {
                     safe = false
-                    (None, Alert(why))
+                    (None, Alert(clone(why)), miss(name, "failed", why))
                 },
             }
-            list.push(mut findings, Finding(key: clone(b.key), fault: clone(fault), edge, action))
+            list.push(
+                mut findings,
+                Finding(key: clone(b.key), fault: clone(fault), edge, action, miss: diagnostic),
+            )
         }
     }
     let mut reverted: Map[String, Action] = map.new()
     for i in 0u64 .. list.len(findings) {
         let f = clone(findings[i])
+        let Some(edge) = f.edge else {
+            continue
+        }
         if let Digest(..) = f.fault {
             if !safe {
-                continue
-            }
-            let Some(edge) = f.edge else {
+                findings[i]
+                    .miss = miss(subject(f.key), "skipped", "incomplete_portfolio_confirmation")
                 continue
             }
             if let Some(action) = map.get(reverted, edge.change) {
                 findings[i].action = clone(action)
-                continue
+            } else {
+                let action = match git(ctx, ["revert", "--no-edit", clone(edge.change)]) {
+                    Ok(receipt) => Reverted(receipt),
+                    Error(why) => Alert(why),
+                }
+                map.insert(mut reverted, clone(edge.change), clone(action))
+                findings[i].action = action
             }
-            let action = match git(ctx, ["revert", "--no-edit", clone(edge.change)]) {
-                Ok(receipt) => Reverted(receipt),
-                Error(why) => Alert(why),
-            }
-            map.insert(mut reverted, clone(edge.change), clone(action))
-            findings[i].action = action
         } else {
             findings[i].action = match open_vein(ctx, f.key, f.fault, f.edge) {
                 Ok(id) => VeinOpened(id),
                 Error(why) => Alert(why),
             }
+        }
+        if let Alert(why) = findings[i].action {
+            findings[i].miss = miss(subject(f.key), "failed", why)
         }
     }
     Ok(findings)
