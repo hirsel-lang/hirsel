@@ -1,0 +1,345 @@
+// Carries the `places` stream of one command between the command and the host that runs its App.
+// The command frames with eight length bytes and the operator connection with four. Neither side
+// waits for the other: one loop moves what is ready, and reads no more from a side whose last
+// bytes have not left.
+
+/// How long one look at a quiet side lasts, and how long once nothing moved for `QUIET_TURNS`.
+const LOOK_MS: u64 = 5
+
+const QUIET_LOOK_MS: u64 = 50
+
+const QUIET_TURNS: u64 = 200
+
+/// An empty operator frame this often keeps the connection of an idle command.
+const KEEP_NS: u64 = 10000000000
+
+const WINDOW: u64 = 65536
+
+const INVALID_ANSWER: String = "the host sent an invalid Places answer"
+
+/// How long the last frames of a command that ended may take to reach the host.
+const LAST_NS: u64 = 1000000000
+
+pub opaque type PlacesRelay {
+    link: Link,
+    clock: Clock,
+    cap: u64,
+}
+
+/// Bytes on their way to one side.
+type Leaving {
+    bytes: Bytes,
+    at: u64,
+}
+
+/// Where the command's stream is: in a header, or in a frame with `left` bytes to come.
+type Crossing {
+    header: Bytes,
+    left: u64,
+}
+
+/// Opens the Places of `member` of an installed App. The host's refusal is a `Refusal`.
+pub fn open_places(
+    client: OperatorClient,
+    tenant: String,
+    alias: String,
+    member: String,
+    slots: List[(String, u32)],
+    clock: Clock,
+    deadline: u64,
+) -> Result[PlacesRelay, ClientError] waits {
+    let until: Until = At(clock, deadline)
+    let ask: Ask = PlacesOpenAsk(clone(tenant), clone(alias), clone(member), clone(slots))
+    let body = pinned(client, take ask)?
+    let mut link = connect(client.route, until) ?=> |e| Exchange(e)
+    let reply = converse(mut link, body, client.reply_bytes, until) ?=> |e| Exchange(e)
+    if let PlacesFrameAnswer(first) = view reply && list.is_empty(first) {
+        // From here each step sets its own deadline.
+        if let WireLink(mut s) = link {
+            s.deadline = int.U64_MAX
+        }
+        return Ok(PlacesRelay(link: take link, clock, cap: client.reply_bytes))
+    }
+    hang_up(take link)
+    if let ErrorAnswer(..) = view reply {
+        let ErrorAnswer(take kind, take text) = take reply else {
+            return Error(Exchange(Malformed))
+        }
+        return Error(Refusal(take kind, take text))
+    }
+    Error(Exchange(Malformed))
+}
+
+/// Moves the frames until the command or the host ends the stream, and returns what the host said.
+pub fn relay_places(take relay: PlacesRelay, take command: Socket) -> Option[String] waits {
+    let PlacesRelay(link: take opened, clock, cap) = take relay
+    let mut link = take opened
+    let (take input, take output) = net.split(take command)
+    let mut rd = take input
+    let mut wr = take output
+    let mut up = Leaving(bytes: list.new(), at: 0)
+    let mut down = Leaving(bytes: list.new(), at: 0)
+    let mut crossing = Crossing(header: list.new(), left: 0)
+    let mut arrived: Bytes = list.new()
+    let mut parts = Parts(total: None, whole: list.new())
+    let mut quiet = 0u64
+    let mut kept = host.mono_ns(clock)
+    let said: Option[String] = loop {
+        let mut moved = false
+        if list.is_empty(up.bytes) {
+            let mut raw: Bytes = list.new()
+            match host.recv_bounded(mut rd, mut raw, WINDOW, looking(clock, quiet)) {
+                Ok(0) => {
+                    finish_link(mut link, clock)
+                    break None
+                },
+                Ok(_) => {
+                    if !cross(mut crossing, raw, mut up.bytes) {
+                        break Some("the command broke the Places protocol")
+                    }
+                    moved = true
+                },
+                Error(why) => if !waited(why) {
+                    break None
+                },
+            }
+        }
+        if !list.is_empty(up.bytes) {
+            let Some(went) = send_link(mut link, mut up, clock) else {
+                break Some("the connection to the host ended")
+            }
+            moved = moved || went
+        }
+        // A command that does not read must not stop the connection, so that turns either way.
+        let room = list.is_empty(down.bytes)
+        let Some(came) = read_link(mut link, mut arrived, room, clock) else {
+            break Some("the connection to the host ended")
+        }
+        moved = moved || came
+        if room {
+            let Ok(take came) = take_answer(mut arrived, mut parts, cap) else {
+                break Some(INVALID_ANSWER)
+            }
+            if let Some(take answer) = take came {
+                if let ErrorAnswer(_, why) = view answer {
+                    break Some(clone(why))
+                }
+                let PlacesFrameAnswer(body) = view answer else {
+                    break Some(INVALID_ANSWER)
+                }
+                if list.is_empty(body) {
+                    break Some(INVALID_ANSWER)
+                }
+                list.put_word_le(mut down.bytes, list.len(body))
+                list.append(mut down.bytes, body)
+            }
+        }
+        if !list.is_empty(down.bytes) {
+            let end = list.len(down.bytes)
+            match host.send_pair(
+                mut wr,
+                list.slice(down.bytes, down.at, end),
+                b"",
+                looking(clock, 0),
+            ) {
+                Ok(n) => {
+                    sent(mut down, n)
+                    moved = true
+                },
+                Error(why) => if !waited(why) {
+                    break None
+                },
+            }
+        }
+        quiet = if moved {
+            0
+        } else {
+            int.saturating_add(quiet, 1)
+        }
+        let now = host.mono_ns(clock)
+        if let WireLink(
+            _,
+        ) = view link && now - kept >= KEEP_NS
+            && list.is_empty(up.bytes)
+            && crossing.left == 0
+            && list.is_empty(crossing.header) {
+            std.codec.put_u32(mut up.bytes, 0)
+            kept = now
+        }
+    }
+    hang_up(take link)
+    take said
+}
+
+fn looking(clock: Clock, quiet: u64) -> Until waits {
+    let ms = if quiet < QUIET_TURNS {
+        LOOK_MS
+    } else {
+        QUIET_LOOK_MS
+    }
+    At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), ms))
+}
+
+fn sent(mut leaving: Leaving, n: u64) {
+    leaving.at += n
+    if leaving.at == list.len(leaving.bytes) {
+        leaving.bytes = list.new()
+        leaving.at = 0
+    }
+}
+
+/// Turns the command's framing into the operator's. False for a length no frame has.
+fn cross(mut c: Crossing, raw: Bytes, mut out: Bytes) -> bool {
+    let mut at = 0u64
+    while at < list.len(raw) {
+        if c.left != 0 {
+            let end = order.min(list.len(raw), int.saturating_add(at, c.left))
+            list.append(mut out, list.slice(raw, at, end))
+            c.left -= end - at
+            at = end
+            continue
+        }
+        list.push(mut c.header, raw[at])
+        at += 1
+        if list.len(c.header) == 8 {
+            let size: u64 = list.word_le(c.header, 0)
+            if size == 0 || size > MAX_FRAME {
+                return false
+            }
+            std.codec.put_u32(mut out, int.narrow(size))
+            c.left = size
+            c.header = list.new()
+        }
+    }
+    true
+}
+
+/// Takes one whole answer from the bytes that arrived.
+fn take_answer(
+    mut arrived: Bytes,
+    mut parts: Parts,
+    cap: u64,
+) -> Result[Option[Answer], ExchangeFailure] {
+    while list.len(arrived) >= FRAME_HEADER {
+        let n = {
+            let mut cursor = std.cursor.new(arrived)
+            std.cursor.take_len(mut cursor, U32Le, order.min(MAX_FRAME, cap)) ?=> |_| Malformed
+        }
+        let end = FRAME_HEADER + n
+        if list.len(arrived) < end {
+            return Ok(None)
+        }
+        let whole = accept_frame(mut parts, list.slice(arrived, FRAME_HEADER, end), cap)?
+        arrived = clone(list.slice(arrived, end, list.len(arrived)))
+        if option.is_some(whole) {
+            parts = Parts(total: None, whole: list.new())
+            return Ok(take whole)
+        }
+    }
+    Ok(None)
+}
+
+/// Whether some of `up` left, or None when the connection ended.
+fn send_link(mut link: Link, mut up: Leaving, clock: Clock) -> Option[bool] waits {
+    let end = list.len(up.bytes)
+    let n = match link {
+        UnixLink(
+            _,
+            mut wr,
+        ) => match host.send_pair(
+            mut wr,
+            list.slice(up.bytes, up.at, end),
+            b"",
+            looking(clock, 0),
+        ) {
+            Ok(n) => n,
+            Error(why) => {
+                if !waited(why) {
+                    return None
+                }
+                0
+            },
+        },
+        WireLink(
+            mut s,
+        ) => result
+            .ok(quic.write(
+            mut s.endpoint,
+            s.connection,
+            s.stream,
+            list.slice(up.bytes, up.at, end),
+            false,
+        ))?,
+    }
+    sent(mut up, n)
+    Some(n != 0)
+}
+
+/// Whether some bytes arrived, or None when the connection ended. Reads only with `room`.
+fn read_link(mut link: Link, mut arrived: Bytes, room: bool, clock: Clock) -> Option[bool] waits {
+    let before = list.len(arrived)
+    match link {
+        UnixLink(mut rd, _) => if room {
+            match host.recv_bounded(mut rd, mut arrived, WINDOW, looking(clock, 0)) {
+                Ok(0) => return None,
+                Ok(_) => (),
+                Error(why) => if !waited(why) {
+                    return None
+                },
+            }
+        },
+        WireLink(mut s) => {
+            let ended = turn(mut s, looking_ns(clock))
+            if room {
+                // What came before the end of the connection still counts.
+                let done = match quic.read(mut s.endpoint, s.connection, s.stream, mut arrived) {
+                    Ok(done) => done,
+                    Error(_) => true,
+                }
+                if list.len(arrived) == before && (ended || done) {
+                    return None
+                }
+            }
+        },
+    }
+    Some(list.len(arrived) != before)
+}
+
+/// Whether a call ended only because its short look was over.
+fn waited(why: NetError) -> bool {
+    if let TimedOut = why {
+        true
+    } else {
+        false
+    }
+}
+
+fn looking_ns(clock: Clock) -> u64 waits {
+    std.clock.deadline_after_ms(host.mono_ns(clock), LOOK_MS)
+}
+
+/// Drives the connection until `deadline`. True when it ended.
+fn turn(mut s: OperatorStream, deadline: u64) -> bool waits {
+    let mut events: List[quic.Event] = list.new()
+    if let Error(_) = quic.drive(mut s.endpoint, s.clock, mut s.socket, mut events, deadline) {
+        return true
+    }
+    for event in events {
+        if let Closed(..) | Reset(..) | Stopped(..) = event {
+            return true
+        }
+    }
+    false
+}
+
+/// Closing a wire connection discards what the host has not received, so that goes first.
+fn finish_link(mut link: Link, clock: Clock) waits {
+    if let WireLink(mut s) = link {
+        let until = int.saturating_add(host.mono_ns(clock), LAST_NS)
+        while host.mono_ns(clock) < until && quic.unacknowledged(s.endpoint, s.connection) {
+            if turn(mut s, looking_ns(clock)) {
+                break
+            }
+        }
+    }
+}
