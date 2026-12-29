@@ -1488,6 +1488,106 @@ fn arm_answer(
     Some((b, branch, Some(dest)))
 }
 
+// The same test also arrives as bits & (1 << (index & 63)) compared
+// with zero. The variable shift masks the index, and its low bit alone
+// answers the comparison. Require the entire boolean to end in a branch.
+fn arm_bitmap(
+    p: hcompiler.machine.Plan,
+    mut uses: hcompiler.x86_64.LastUses,
+    i: u64,
+    j: u64,
+    one: u8,
+) -> Option[(u64, u8, u8, bool, u64)] {
+    let ops = view p.blocks[i].ops
+    let mut at = j + 1
+    let (rcx, index) = arm_copy(ops[hcompiler.x86_64.next_op(ops, mut at)?])?
+    if rcx != hcompiler.machine.RCX || one == index || one == rcx {
+        return None
+    }
+    let hcompiler.machine.Imm(
+        dst: mask,
+        bits: 63,
+    ) = ops[hcompiler.x86_64.next_op(ops, mut at)?] else {
+        return None
+    }
+    let hcompiler.machine.Arith(
+        op: hcompiler.machine.And,
+        dst: n,
+        src: m,
+    ) = ops[hcompiler.x86_64.next_op(ops, mut at)?] else {
+        return None
+    }
+    if n != rcx || m != mask || mask == one || mask == rcx {
+        return None
+    }
+    let hcompiler.machine.Shift(
+        op: hcompiler.machine.ShiftLeft,
+        dst: d,
+    ) = ops[hcompiler.x86_64.next_op(ops, mut at)?] else {
+        return None
+    }
+    let (value, from) = arm_copy(ops[hcompiler.x86_64.next_op(ops, mut at)?])?
+    if d != one || from != one {
+        return None
+    }
+    let hcompiler.machine.Arith(
+        op: hcompiler.machine.And,
+        dst: out,
+        src: bits,
+    ) = ops[hcompiler.x86_64.next_op(ops, mut at)?] else {
+        return None
+    }
+    if out != value || bits == value || bits == rcx || bits == mask || bits == one {
+        return None
+    }
+    let hcompiler.machine.Imm(
+        dst: zero,
+        bits: 0,
+    ) = ops[hcompiler.x86_64.next_op(ops, mut at)?] else {
+        return None
+    }
+    let hcompiler.machine.Cmp(
+        left: left,
+        right: right,
+    ) = ops[hcompiler.x86_64.next_op(ops, mut at)?] else {
+        return None
+    }
+    if zero == value || left != value || right != zero {
+        return None
+    }
+    let hcompiler.machine.Imm(
+        dst: answer,
+        bits: 0,
+    ) = ops[hcompiler.x86_64.next_op(ops, mut at)?] else {
+        return None
+    }
+    let pos = hcompiler.x86_64.next_op(ops, mut at)?
+    let (end, cond, target) = arm_answer(p, mut uses, i, pos, answer, Compare)?
+    let dest = target?
+    if cond != hcompiler.aarch64.Eq && cond != hcompiler.aarch64.Ne {
+        return None
+    }
+    for reg in [one, rcx, mask, value, zero] {
+        if !hcompiler.x86_64.dead_after(p, mut uses, i, end, reg) {
+            return None
+        }
+    }
+    Some((end, bits, index, cond == hcompiler.aarch64.Ne, dest))
+}
+
+fn arm_bit(mut a: hcompiler.aarch64.Asm, bits: u8, at: u8) -> Result[(), hcompiler.aarch64.Placed] {
+    hcompiler.aarch64.emit(
+        mut a,
+        hcompiler.aarch64.ShiftReg(
+            op: hcompiler.aarch64.Lsr,
+            width: hcompiler.aarch64.X64,
+            rd: 16,
+            rn: arm_reg(bits),
+            rm: arm_reg(at),
+        ),
+    )
+}
+
 fn arm_block(
     mut a: hcompiler.aarch64.Asm,
     mut refs: List[hcompiler.member.Reference],
@@ -1557,6 +1657,18 @@ fn arm_block(
             }
         }
         if let hcompiler.machine.Imm(dst: d, bits: bits) = op {
+            if bits == 1 {
+                if let Some((end, word, index, nonzero, to)) = arm_bitmap(p, mut uses, i, j, d) {
+                    arm_bit(mut a, word, index)?
+                    hcompiler.aarch64.branch(
+                        mut a,
+                        hcompiler.aarch64.IfBit(nonzero: nonzero, rt: 16, bit: 0),
+                        to,
+                    )?
+                    pos = end + 1
+                    continue
+                }
+            }
             if bits == 31 || bits == 63 {
                 if let Some((end, dst, src, n)) = arm_rotate_reg(g, p, mut uses, i, j, d, bits) {
                     let width = if bits == 31 {
@@ -1813,16 +1925,31 @@ fn arm_block(
             },
             // Zero is below the tested bit exactly when the bit is one.
             hcompiler.machine.TestBit(bits: bits, at: at) => {
-                hcompiler.aarch64.emit(
-                    mut a,
-                    hcompiler.aarch64.ShiftReg(
-                        op: hcompiler.aarch64.Lsr,
-                        width: hcompiler.aarch64.X64,
-                        rd: 16,
-                        rn: arm_reg(bits),
-                        rm: arm_reg(at),
-                    ),
-                )?
+                arm_bit(mut a, bits, at)?
+                // Layout widens an out-of-range IfBit into the inverse
+                // skip and a full branch, relocating references with it.
+                let mut next_op = pos
+                if let Some(k) = hcompiler.x86_64.next_op(ops, mut next_op) {
+                    if let hcompiler.machine.Branch(
+                        cond: c,
+                        to: to,
+                    ) = ops[
+                        k
+                    ] && (c == hcompiler.machine.Below || c == hcompiler.machine.AboveEq)
+                        && hcompiler.x86_64.flags_dead(ops, k) {
+                        hcompiler.aarch64.branch(
+                            mut a,
+                            hcompiler.aarch64.IfBit(
+                                nonzero: c == hcompiler.machine.Below,
+                                rt: 16,
+                                bit: 0,
+                            ),
+                            to,
+                        )?
+                        pos = k + 1
+                        continue
+                    }
+                }
                 hcompiler.aarch64.emit(
                     mut a,
                     hcompiler.aarch64.Bitfield(
