@@ -55,7 +55,7 @@ length-and-last-byte fold.
 
 ## Pinned peer sources
 
-Built from exact commits by `build_aws_c_auth.sh` into
+Built from exact commits by `Makefile` into
 `$HOME/.cache/hirsel-bench-peers/aws-sigv4-sign/install`:
 
 | Repository | Commit | Version |
