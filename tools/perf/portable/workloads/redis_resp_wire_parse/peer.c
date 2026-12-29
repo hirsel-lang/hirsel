@@ -110,6 +110,8 @@ typedef struct {
     char score[32];
     char text[80];
     size_t text_len;
+    size_t batch_n;
+    char *batch;
 } CommandInput;
 typedef struct {
     int kind;
@@ -155,8 +157,23 @@ static size_t payload(char *dst, size_t cap, uint64_t i, uint64_t salt, uint64_t
 }
 static CommandInput command_input(uint64_t i) {
     CommandInput in = {0};
+    uint64_t phase = i & 4095;
     in.kind = (int)(i & 3);
     key_text(in.key, sizeof in.key, i);
+    if (phase == 4 || phase == 5) {
+        in.kind = (int)phase;
+        in.batch_n = 16 + (size_t)(splitmix(SEED ^ i ^ 0x4d474554ULL) % 241);
+        size_t width = phase == 4 ? 32 : 112;
+        in.batch = calloc(in.batch_n, width);
+        if (!in.batch) die("batch allocation");
+        for (size_t j = 0; j < in.batch_n; ++j) {
+            char *slot = in.batch + j * width;
+            key_text(slot, width, i * 257 + j);
+            if (phase == 5) payload(slot + 40, width - 40, i * 257 + j, 71, 4, 61);
+        }
+    } else if (phase == 6) {
+        in.kind = 6;
+    }
     switch (in.kind) {
     case 0:
         break;
@@ -174,14 +191,29 @@ static CommandInput command_input(uint64_t i) {
     return in;
 }
 static void encode_command(Buf *out, const CommandInput *in) {
-    const char *argv[4]; size_t lens[4]; int argc;
+    const char *argv[513]; size_t lens[513]; int argc;
     switch (in->kind) {
     case 0: argv[0] = "GET"; argv[1] = in->key; argc = 2; break;
     case 1: argv[0] = "SET"; argv[1] = in->key; argv[2] = in->text; lens[2] = in->text_len; argc = 3; break;
     case 2: argv[0] = "HGET"; argv[1] = in->key; argv[2] = in->text; lens[2] = in->text_len; argc = 3; break;
+    case 4:
+        argv[0] = "MGET"; argc = (int)in->batch_n + 1;
+        for (size_t j = 0; j < in->batch_n; ++j) { argv[j + 1] = in->batch + j * 32; lens[j + 1] = strlen(argv[j + 1]); }
+        break;
+    case 5:
+        argv[0] = "MSET"; argc = (int)(in->batch_n * 2 + 1);
+        for (size_t j = 0; j < in->batch_n; ++j) {
+            argv[j * 2 + 1] = in->batch + j * 112;
+            argv[j * 2 + 2] = in->batch + j * 112 + 40;
+            lens[j * 2 + 1] = strlen(argv[j * 2 + 1]);
+            lens[j * 2 + 2] = strlen(argv[j * 2 + 2]);
+        }
+        break;
+    case 6: argv[0] = "EXEC"; argc = 1; break;
     default: argv[0] = "ZADD"; argv[1] = in->key; argv[2] = in->score; argv[3] = in->text; lens[2] = strlen(in->score); lens[3] = in->text_len; argc = 4; break;
     }
-    lens[0] = strlen(argv[0]); lens[1] = strlen(argv[1]);
+    lens[0] = strlen(argv[0]);
+    if (argc > 1) lens[1] = strlen(argv[1]);
     char *wire = NULL;
     long long n = redisFormatCommandArgv(&wire, argc, argv, lens);
     if (n < 0 || !wire) die("redisFormatCommandArgv failed");
@@ -191,6 +223,7 @@ static void encode_command(Buf *out, const CommandInput *in) {
 static void command(Buf *out, uint64_t i) {
     CommandInput in = command_input(i);
     encode_command(out, &in);
+    free(in.batch);
 }
 static Buf corpus(void) {
     Buf out = {0}; reserve(&out, 64u * 1024u * 1024u);
@@ -355,6 +388,7 @@ static void output(const char *row, const char *perf_dir) {
     perf_ctl(perf_dir, "disable\n");
     char digest[65]; sha_hex(out.data, out.len, digest);
     printf("{\"op\":\"%s\",\"units\":%zu,\"bytes\":%zu,\"digest\":\"%s\",\"kernel_ns\":%" PRIu64 ",\"guard\":\"0\"}\n", row, units, out.len, digest, elapsed);
+    for (uint64_t i = 0; i < FRAMES; ++i) free(commands[i].batch);
     free(wire.data); free(out.data); free(commands); free(replies_in);
 }
 int main(int argc, char **argv) {

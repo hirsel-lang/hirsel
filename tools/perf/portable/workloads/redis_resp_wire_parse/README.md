@@ -4,7 +4,7 @@ Measures `hirsel-lang/redis` `resp.hirsel` at source revision `ac70d6f4706f58db8
 
 ## Corpus and oracle
 
-The SplitMix64 seed is `0x52455350`. The corpus has 1,048,576 deterministic pipelined command frames. The mix is GET, SET, HGET and ZADD with 4..64 byte bulk fields and integer scores. A second preloaded stream contains RESP2 arrays and RESP3 maps, sets, integers and doubles. Fragmented rows feed the immutable command stream in deterministic 17..1460 byte slices. The check also runs 256 malformed length, CRLF and prefix cases.
+The SplitMix64 seed is `0x52455350`. The corpus has 1,048,576 deterministic pipelined command frames, approximately 64 MiB on the wire. The common mix is GET, SET, HGET and ZADD with 4..64 byte bulk fields and integer scores. Sparse frames add MGET and MSET batches with 16..256 elements plus EXEC. A second preloaded stream contains RESP2 arrays and RESP3 maps, sets, integers and doubles. Fragmented rows feed the immutable command stream in deterministic 17..1460 byte slices. The check also runs 256 malformed length, CRLF and prefix cases.
 
 `make check` compares the generated wire stream, normalized parsed argument records, fragmented records, reply stream and negative status vector byte-for-byte. The frozen [answers.sha256](answers.sha256) records the wire stream, parsed-frame, fragmented-frame, negative-refusal and reply-stream SHA-256 digests. Socket I/O, corpus generation, hashing and process startup are outside the timed interval.
 
