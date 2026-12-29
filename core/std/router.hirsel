@@ -99,6 +99,10 @@ pub opaque type Builder[S: send]: send {
 
 type TrieNode: shareable + send {
     first: Option[(String, u64)],
+    // Keep a single literal inline. For the next sixteen, filter by tag
+    // before comparing the full names. Wider nodes use the map for overflow.
+    tags: Inline[u8, 16],
+    siblings: List[(String, u64)],
     literals: Map[String, u64],
     capture: Option[u64],
     exact: Option[u64],
@@ -522,7 +526,24 @@ fn literal_path(p: Pattern) -> Option[List[String]] {
 }
 
 fn empty_node() -> TrieNode noalloc {
-    TrieNode(first: None, literals: map.new(), capture: None, exact: None, tail: None)
+    TrieNode(
+        first: None,
+        tags: [0; 16],
+        siblings: list.new(),
+        literals: map.new(),
+        capture: None,
+        exact: None,
+        tail: None,
+    )
+}
+
+// Zero is reserved for an unused lane. A collision only costs a comparison.
+fn literal_tag(name: String) -> u8 noalloc {
+    let n = string.byte_len(name)
+    if n == 0 {
+        return 1
+    }
+    (string.as_bytes(name)[0] ^ int.narrow::[u64, u8](n & 255)) | 128
 }
 
 fn literal_child(node: TrieNode, name: String) -> Option[u64] noalloc {
@@ -531,6 +552,18 @@ fn literal_child(node: TrieNode, name: String) -> Option[u64] noalloc {
     }
     if name == first {
         return Some(key)
+    }
+    let tags: Simd[u8, 16] = inline.lanes(node.tags, 0)
+    let mut mask = simd.bitmask(simd.eq(tags, simd.splat(literal_tag(name))))
+    while mask != 0 {
+        let i: u64 = int.widen(int.trailing_zeros(mask))
+        if node.siblings[i].0 == name {
+            return Some(node.siblings[i].1)
+        }
+        mask &= mask - 1
+    }
+    if list.len(node.siblings) < 16 {
+        return None
     }
     let child = map.get(node.literals, name)?
     Some(child)
@@ -594,6 +627,11 @@ fn trie_has_conflict(
                     return true
                 }
             }
+            for (k, child) in node.siblings {
+                if k != "" && trie_has_conflict(nodes, child, p, depth + 1, left, true) {
+                    return true
+                }
+            }
             for (k, child) in node.literals {
                 if k != "" && trie_has_conflict(nodes, child, p, depth + 1, left, true) {
                     return true
@@ -630,6 +668,10 @@ fn trie_insert(mut routes: MethodRoutes, pattern: Pattern, key: u64) {
                     list.push(mut routes.nodes, empty_node())
                     if option.is_none(routes.nodes[idx].first) {
                         routes.nodes[idx].first = Some((string.from(s), next))
+                    } else if list.len(routes.nodes[idx].siblings) < 16 {
+                        let j = list.len(routes.nodes[idx].siblings)
+                        routes.nodes[idx].tags[j] = literal_tag(s)
+                        list.push(mut routes.nodes[idx].siblings, (string.from(s), next))
                     } else {
                         map.insert(mut routes.nodes[idx].literals, string.from(s), next)
                     }
@@ -667,7 +709,7 @@ fn index_prefixes(mut index: RouteIndex) {
             if option.is_some(node.exact)
                 || option.is_some(node.tail)
                 || option.is_some(node.capture)
-                || !map.is_empty(node.literals) {
+                || !list.is_empty(node.siblings) {
                 break
             }
             let Some((text, child)) = view node.first else {
@@ -1101,6 +1143,11 @@ fn path_key(index: RouteIndex, method: Bytes, path: Path) -> Option[u64] noalloc
                 return routes.nodes[child].exact
             }
             if let Some((name, child)) = view root.first {
+                if http1.equal_ascii(string.as_bytes(name), authority) {
+                    return routes.nodes[child].exact
+                }
+            }
+            for (name, child) in root.siblings {
                 if http1.equal_ascii(string.as_bytes(name), authority) {
                     return routes.nodes[child].exact
                 }
