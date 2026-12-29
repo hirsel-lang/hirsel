@@ -1170,16 +1170,46 @@ fn row_exec(code: Bytes, mut regs: List[u64], mut mem: Map[u64, u64]) -> u64 {
             regs[reg] = high
             continue
         }
+        let low = 0xFFFFFFFFu64
+        let word = if rex & 8 == 0 {
+            low
+        } else {
+            int.U64_MAX
+        }
         let mut result: Option[u64] = None
         if op == 0x89 {
             result = Some(regs[reg])
         } else if op == 0x8B {
-            regs[reg] = old
+            regs[reg] = old & word
         } else if op == 0x8D {
             regs[reg] = option.unwrap(addr)
         } else if op == 0x31 {
             result = Some(old ^ regs[reg])
             carry = false
+        } else if op == 0x21 {
+            result = Some(old & regs[reg])
+            carry = false
+        } else if op == 0x09 {
+            result = Some(old | regs[reg])
+            carry = false
+        } else if op == 0x23 || op == 0x0B || op == 0x33 {
+            regs[reg] = (
+                if op == 0x23 {
+                    regs[reg] & old
+                } else if op == 0x0B {
+                    regs[reg] | old
+                } else {
+                    regs[reg] ^ old
+                }
+            )
+                & word
+            carry = false
+        } else if op == 0x2B {
+            carry = regs[reg] & word < old & word
+            regs[reg] = int.wrapping_sub(regs[reg], old) & word
+        } else if op == 0x29 {
+            result = Some(int.wrapping_sub(old, regs[reg]))
+            carry = old & word < regs[reg] & word
         } else if op == 0x0F92 {
             result = Some(
                 old & ~255u64
@@ -1199,8 +1229,13 @@ fn row_exec(code: Bytes, mut regs: List[u64], mut mem: Map[u64, u64]) -> u64 {
             carry = high != 0
         } else if op == 0x01 || op == 0x11 {
             let (sum, out) = int.add_carry(old, regs[reg], carry && op == 0x11)
+            assert(word != low || op == 0x01)
             result = Some(sum)
-            carry = out
+            carry = if word == low {
+                (old & low) + (regs[reg] & low) > low
+            } else {
+                out
+            }
         } else if op == 0x03 || op == 0x13 {
             let (sum, out) = int.add_carry(regs[reg], old, carry && op == 0x13)
             regs[reg] = sum
@@ -1218,15 +1253,148 @@ fn row_exec(code: Bytes, mut regs: List[u64], mut mem: Map[u64, u64]) -> u64 {
         } else {
             fail("unexpected row byte \(op) at \(pc)")
         }
-        if let Some(word) = result {
+        if let Some(full) = result {
             if let Some(at) = addr {
-                map.insert(mut mem, at, word)
+                map.insert(mut mem, at, old & ~word | full & word)
+            } else if op == 0x0F92 {
+                regs[rm] = full
             } else {
-                regs[rm] = word
+                regs[rm] = full & word
             }
         }
     }
     steps
+}
+
+// A word loaded, worked on and put back where it was, by the meaning of the five operations on
+// whole words: half a word keeps the half beside it, and the flags are those of the whole words.
+@test
+fn x86_a_word_changed_in_memory_keeps_its_neighbour_its_order_and_its_flags() {
+    let b = rv_finish(load("graph v1\nvalues 1\nb0(v0):\n  return v0\n"))
+    let (_, _, take live) = result.unwrap(direct.native_selection(b))
+    let edges = [
+        0u64,
+        1u64,
+        0xFFFFFFFFu64,
+        0x8000000100000000u64,
+        0x7FFFFFFF80000000u64,
+        int.U64_MAX,
+    ]
+    let ends = ["alone", "kept", "carry before", "carry after"]
+    for o in [machine.Add, machine.Sub, machine.And, machine.Or, machine.Xor] {
+        for width in [4u8, 8u8] {
+            for turned in [false, true] {
+                for end in view ends {
+                    let at = machine.Sum(
+                        base: machine.RSI,
+                        index: machine.R9,
+                        shift: if width == 4 {
+                            2
+                        } else {
+                            3
+                        },
+                        offset: 8,
+                    )
+                    let (to, from) = if turned {
+                        (machine.RCX, machine.R8)
+                    } else {
+                        (machine.R8, machine.RCX)
+                    }
+                    let mut ops: List[
+                        machine.Op,
+                    ] = [
+                        machine.LoadAt(dst: machine.R8, at: at, width: width, signed: false),
+                        machine.Arith(op: o, dst: to, src: from),
+                    ]
+                    let store = machine.StoreAt(src: to, at: at, width: width)
+                    if end == "carry after" {
+                        list.push(mut ops, store)
+                    }
+                    if end == "carry before" || end == "carry after" {
+                        list.push(mut ops, machine.SetBit(dst: machine.RDI, cond: machine.Below))
+                        list.push(
+                            mut ops,
+                            machine.Extend(
+                                dst: machine.RDI,
+                                src: machine.RDI,
+                                width: 1,
+                                signed: false,
+                            ),
+                        )
+                    }
+                    if end != "carry after" {
+                        list.push(mut ops, store)
+                    }
+                    list.push(
+                        mut ops,
+                        br_move(
+                            machine.RAX,
+                            if end == "alone" {
+                                machine.R9
+                            } else if end == "kept" {
+                                to
+                            } else {
+                                machine.RDI
+                            },
+                        ),
+                    )
+                    let p = word_sequence(take ops)
+                    for v3 in [false, true] {
+                        let code = code_of(result
+                            .unwrap(x86_64.encode_target(b, live, clone(p), 0, v3)))
+                        assert(result.is_ok(direct_check.decode(code)))
+                        for w in edges {
+                            for q in edges {
+                                let place = 8200 + 2 * int.widen::[u8, u64](width)
+                                let mut regs = list.filled(16, 0u64)
+                                regs[int.widen(machine.RSI)] = 8192
+                                regs[int.widen(machine.R9)] = 2
+                                regs[int.widen(machine.RCX)] = q
+                                let mut mem: Map[u64, u64] = map.new()
+                                map.insert(mut mem, place, w)
+                                let ran = row_exec(code, mut regs, mut mem)
+                                let half = if width == 4 {
+                                    0xFFFFFFFFu64
+                                } else {
+                                    int.U64_MAX
+                                }
+                                let (x, y) = if turned {
+                                    (q, w & half)
+                                } else {
+                                    (w & half, q)
+                                }
+                                let (full, out) = match o {
+                                    machine.Add => int.add_carry(x, y, false),
+                                    machine.Sub => (int.wrapping_sub(x, y), x < y),
+                                    machine.And => (x & y, false),
+                                    machine.Or => (x | y, false),
+                                    machine.Xor => (x ^ y, false),
+                                    machine.Mul => fail("no product changes a word in memory"),
+                                }
+                                assert(copy_mem(mem, place) == w & ~half | full & half)
+                                assert(
+                                    regs[0]
+                                        == if end == "alone" {
+                                            2
+                                        } else if end == "kept" {
+                                            full
+                                        } else if out {
+                                            1
+                                        } else {
+                                            0
+                                        },
+                                )
+                                // The change, the answer and the zero beside it.
+                                if end == "alone" && !(turned && o == machine.Sub) {
+                                    assert(ran == 3)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 // One limb of a row: w + m * q + c, whose low word goes back to w and whose high word is the
