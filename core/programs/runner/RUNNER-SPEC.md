@@ -28,10 +28,10 @@ allowance and Describe deadline. The table gives the remaining bounds used below
 | [`place.room_ring_bytes`](../../../docs/operator-settings.md#place-room-ring-bytes), `place.room_ring_min`, `place.room_ring_max` | 65,536 B, with 65,536 B–1 MiB defaults |
 | `place.wire_wants_max`, `place.subject_max`, `place.event_limits.*` | 64 wants, 64 B subjects, 64 events / 64 KiB / 1 KiB topic by default |
 | `n_granted`, `n_relay`, `n_service` | 0, 0, caller supplies `n_service` |
-| `typ`, `leeway_s`, `max_token`, `max_life_s` | None, 60 s, 8,192 B, 3,600 s |
+| `typ`, `leeway_s`, `max_token`, `max_life_s` | None, 60 s, 8,192 B, Some(3,600 s) |
 | `every_ms`, `stale_ms`, `fetch_ms` for remote keys | 300,000 ms, 7,200,000 ms, 10,000 ms |
 | JWT `RETRY_FIRST_MS`, `MAC_KEYS_MAX`, `MAX_LEEWAY_S` | 5,000 ms, 4 keys, 300 s |
-| JWT allowed ranges for refresh, staleness, fetch, maximum lifetime | 60 s–24 h, up to 7 d, 1–30 s, 1–86,400 s |
+| JWT allowed ranges for refresh, staleness, fetch, maximum lifetime | 60 s–24 h, up to 7 d, 1–30 s, None or Some(≥1 s) |
 | JWT `BIND_BYTES`, `BIND_STEPS` | 262,144 B, 1,048,576 steps |
 | Binding unavailable `Retry-After` | 5 s |
 | Held trigger fate | Explicit Release or Cancel for each held entry (§14.6) |
@@ -2283,7 +2283,7 @@ The bind mint supplies a fresh G to the `wire` binding (§1.1). The mint shares 
 
 ### 15.2 Configuration
 
-An Issuer specifies its expected issuer and audience strings, issuer byte, allowed algorithms, optional header type, leeway, token size and maximum lifetime. Each key source has its own entry point:
+An Issuer specifies its expected issuer and audience strings, issuer byte, allowed algorithms, optional header type, leeway, token size and optional maximum remaining lifetime. Each key source has its own entry point:
 - `static_verifier(issuer, jwks, clock)` takes a public JWKS and returns a `PublicVerifier`.
 - `remote_verifier(issuer, source, clock, random, tasks)` takes a `RemoteSource`: its URL, the `Net` and TLS `Trust` it fetches with, and its refresh, staleness and fetch intervals. It also returns a `PublicVerifier`.
 - `mac_verifier(issuer, keys, clock)` takes named, sealed verify-only keys and returns a `MacVerifier`.
@@ -2291,7 +2291,7 @@ An Issuer specifies its expected issuer and audience strings, issuer byte, allow
 Each key family has its own grant and bind: `public_grant`, `share_public`, `verify_public` and `bind_public` for a `PublicVerifier`, and `mac_grant`, `share_mac`, `verify_mac` and `bind_mac` for a `MacVerifier`. No entry point matches over every source, so a place's call graph reaches only what its own source reaches. A place with a static set reaches neither `Net` nor `Secret`, and a dependency row whose authority ceiling grants neither admits it. Only `remote_verifier` takes a `Net` and a `Trust`. Only the Mac family reaches `Secret`. See [jwtbind declarations](../jwtbind/jwtbind.hirsel) and Settings. The place mints a share of the verifier grant for each bind. A claim function can use the same binding.
 
 Each verifier refuses invalid configuration before serving:
-- Empty iss or aud, issuer byte 0 or 1, leeway above MAX_LEEWAY_S, a token bound above `allow.max_token` (64 KiB by default), or a maximum lifetime outside its range in Settings.
+- Empty iss or aud, issuer byte 0, 1, or 2, leeway above MAX_LEEWAY_S, a token bound above `allow.max_token` (64 KiB by default), or `max_life_s` set to `Some(0)` (`MaxLife`). Positive durations beyond 24 h and `None` are allowed.
 - A public-key source with an HMAC algorithm (Hmac), or a Mac source with an asymmetric algorithm (Asymmetric). MacKeys covers an empty list, excess keys, empty kid or duplicate kid. KeyUse rejects keys that can sign or cannot verify. A zero tag of the algorithm’s length must pass its key-length check, or configuration gives ShortKey (RFC 7518 §3.2).
 - A static JWKS that fails parsing or has no usable key. A remote source requires HTTPS, refresh and fetch intervals in range, and a stale interval at least twice the refresh interval and no longer than the Settings maximum.
 
@@ -2327,7 +2327,7 @@ Both are u64 max for a static set. `keys: None` means no set has been verified y
    - The signature is checked first, with the header's `alg` in `allow` and in the key's family, and `crit` refused. The claims are read only after the signature verifies (`std.jwt`).
    - In `verify_public`, an unknown `kid` (`NoKey`) is `Rejected` while `mono_ns < s.confirmed_until_mono_ns`, otherwise `Unavailable`. In `verify_mac` it is always `Rejected`. `AmbiguousKey` is always `Rejected`.
    - When `issuer.typ` is `Some(t)`, the header's `typ` must equal `t`, ASCII case-insensitive, with `application/` prefixed to a value that has no `/` (RFC 7515 §4.1.9); otherwise `Rejected`.
-   - If `exp > now_secs + leeway_s + max_life_s` (saturating), answer `Rejected`.
+   - When `max_life_s` is `Some(m)`, if `exp > now_secs + leeway_s + m` (saturating), answer `Rejected`. `None` skips only this remaining-life cap; `exp`, `leeway_s`, and checked conversion to milliseconds in step 5 remain required and enforced.
 4. Map the principal (§15.4).
 5. Compute the expiry: `expires_at_ms = (exp + leeway_s) × 1000`, with checked arithmetic. An overflow answers `Rejected`.
 
@@ -2344,7 +2344,7 @@ Both are u64 max for a static set. `keys: None` means no set has been verified y
 
 ### 15.5 Refresh at expiry
 
-Use the §3 transport outcomes at expiry (L62 and L63). A removed key admits no new binding after the next published set, or after stale_ms if refresh fails. A session bound under it ends within max_life_s + 2 × leeway_s of bind. There is no earlier revocation. Renew by reconnecting. The SDK can replay pending calls only if Welcome identifies the same Caller, so a refreshed token with the same issuer and subject preserves deduplication.
+Use the §3 transport outcomes at expiry (L62 and L63). A removed key admits no new binding after the next published set, or after stale_ms if refresh fails. A session bound under it ends at its binding deadline `(exp + leeway_s) × 1000`, which is within `m + 2 × leeway_s` of bind when `max_life_s` is `Some(m)`, or at `exp + leeway_s` when `max_life_s` is `None`. Runner enforces the binding deadline with no JWT policy and no earlier revocation. Renew by reconnecting. The SDK can replay pending calls only if Welcome identifies the same Caller, so a refreshed token with the same issuer and subject preserves deduplication.
 
 ### 15.6 Client recovery
 
@@ -2366,12 +2366,12 @@ Ordinary serving keeps the Caller and its recovery state. It never stores the cr
 
 JWT laws use independently signed tokens with known claims and expected results.
 
-- L64 `jwt_expiry_instant` With `exp` = E and leeway L, a bind at `wall_ms` = (E + L) × 1000 − 1 gives Welcome with `expires_at_ms` = (E + L) × 1000, and that session closes 4401 at wall (E + L) × 1000 exactly. A bind at (E + L) × 1000 is 1008. A token whose `(exp + L) × 1000` overflows u64 is 1008. With `max_life_s` = M, a token with `exp` = `now_secs` + L + M binds, and one with `exp` one second later is 1008
+- L64 `jwt_expiry_instant` With `exp` = E and leeway L, a bind at `wall_ms` = (E + L) × 1000 − 1 gives Welcome with `expires_at_ms` = (E + L) × 1000, and that session closes 4401 at wall (E + L) × 1000 exactly (including with long-lived `Some(604800)` and opted-out `None` `max_life_s`). A bind at (E + L) × 1000 is 1008. A token with missing `exp` or whose `(exp + L) × 1000` overflows u64 is 1008 even when `max_life_s` is `None`. With `max_life_s` = `Some(M)` (default 1 h `Some(3600)` and 7 d `Some(604800)`), a token with `exp` = `now_secs` + L + M binds, and one with `exp` one second later is 1008; with `max_life_s` = `None`, long-lived tokens (>24 h / >7 d) bind while still enforcing `exp`, leeway and overflow checks
 - L65 `jwt_caller_map` An openssl-signed ES256 token with `sub` "user-42" binds `Caller(issuer: 9, subject: b"user-42")` over a WebSocket upgrade and over HTTP `Bearer` (and `bearer`). The same `sub` in a second token with a later `exp` binds the same Caller. `sub` absent, empty or 65 bytes is 1008. A token from another `iss` or `aud` is 1008. With `typ: Some("at+jwt")`, the same claims under header `typ: "JWT"` are 1008
 - L66 `jwt_rotation` Set A = {k1}. Inside the confirmed window, a k2-signed token is 1008 and starts no fetch (the fixture server's request count is unchanged). After the refresher's next fetch returns {k1, k2}, the same token binds. After a fetch returns {k2}, a k1 token is 1008
 - L67 `jwt_unavailable` With the fixture key server down from start, a Hello is Close 1013 and an HTTP call is 503, never 1008 or 401. After a good fetch and then `stale_ms` of virtual time with the server down and the refresher task parked, the same holds. After the first good fetch, the token binds. After a good fetch, advancing virtual mono by `stale_ms` while setting wall back by `stale_ms` makes the bind 1013. With set {k1} and the server down past the confirmed window, a k2 token is 1013 and a k1 token with a bad signature is 1008
 - L68 `runner_stores_no_jwt` L31's byte search, extended: after calls bound by a JWT, no file in the store directory contains the token's signature segment, its payload segment, or the base64url `n` or `x` value of any key in the fixture JWKS
-- L69 `jwt_config_refused` `static_verifier` and `remote_verifier` return `ConfigError` for `issuer` 0, 1, or 2, an HS256 entry in `allow`, `leeway_s` 301, an `http:` URL, and a static document holding only `oct` keys. A mixed document still binds using its public keys. `mac_verifier` refuses each of these: a `mac`-use key (`KeyUse`); a 31-byte `verify` key under HS256 and a 47-byte one under HS384 (`ShortKey`; RFC 7518 §3.2: a key at least the hash's size); `Es256` in `allow` (`Asymmetric`); an empty list, five keys, and a repeated `kid` (`MacKeys`). It accepts a 32-byte key under HS256
+- L69 `jwt_config_refused` `static_verifier`, `remote_verifier`, and `mac_verifier` return `ConfigError` for `issuer` 0, 1, or 2, `leeway_s` 301, and `max_life_s: Some(0)` (`MaxLife`), while accepting positive durations beyond 24 h (e.g. `Some(604800)`) and `None`. `static_verifier` and `remote_verifier` also refuse an HS256 entry in `allow`, an `http:` URL, and a static document holding only `oct` keys (a mixed document still binds using its public keys). `mac_verifier` refuses each of these: a `mac`-use key (`KeyUse`); a 31-byte `verify` key under HS256 and a 47-byte one under HS384 (`ShortKey`; RFC 7518 §3.2: a key at least the hash's size); `Es256` in `allow` (`Asymmetric`); an empty list, five keys, and a repeated `kid` (`MacKeys`). It accepts a 32-byte key under HS256
 - L71 `jwt_hmac_bind` A `Mac` issuer (number 9) with key k1 = `"hirsel-bind-check-key-32-bytes!!"` (`verify` use, `kid` "k1") and HS256. A token signed by Python's `hmac` over the hand-written claims `{"iss":"hirsel-test","aud":"place","sub":"user-42","exp":1767225660}` binds `Caller(9, b"user-42")` over a WebSocket upgrade and over HTTP `Bearer`, at virtual wall 1767225600000. The same claims tagged with another 32-byte key are 1008. The same claims under an `RS256` header are 1008. With keys {k1, k2}, a k2 token with `kid` "k2" binds, a token with no `kid` is 1008 (`AmbiguousKey`) by default and binds with `TryCandidates`, and one whose `kid` is "k3" is 1008 and never 1013.
 
 ## 16. Readers
