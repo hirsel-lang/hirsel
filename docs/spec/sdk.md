@@ -471,9 +471,13 @@ which arrives up to one interval later than the current one, so the delay is
 jitter plus interval, clamped to the application's minimum and maximum delays.
 WebRTC NetEq does the same: its buffered span adds the newest packet's duration
 to the arrival-delay quantile it targets. Each observation recomputes the delay
-after the retained states are trimmed. The Hirsel SDK client uses
-`DEFAULT_PLAYOUT_BOUNDS` for `playout`. Pass `PlayoutBounds(max_delay_us: delay, history: count)`
-to `playout_with_bounds` to change them.
+after the retained states are trimmed. In Hirsel, `std.playout` owns the shared
+algorithm (`DEFAULT_BOUNDS` is 64 samples and 250 ms) and exposes standalone
+`Track` and `Buffer` types with `sample_with` / `buffer_sample_with` so games
+can plug in their own bounds or interpolation directly. Both `runner.room_client`
+and `sdk_client` use `std.playout` with `DEFAULT_PLAYOUT_BOUNDS` for `playout`,
+and accept `std.playout.Bounds(max_delay_us: delay, history: count)` via
+`playout_with_bounds`.
 
 `room.sample(peer, nowUs)` uses the same monotonic microsecond clock as
 arrival. In the browser, pass `Math.floor(performance.now() * 1000)`, or use
@@ -514,8 +518,10 @@ The configuration survives a new membership on the same subscription.
 In Rust, `ClientState::playout` uses the defaults. Pass
 `PlayoutBounds { max_delay_us, history }` to `playout_with_bounds` to override them.
 In Hirsel use `runner.room_client.playout(mut room, rate, min_delay_us, tick)`
-and `runner.room_client.sample(mut room, peer, now_us)`, with
-`host.mono_ns(clock) / 1000`. The Hirsel `Sample` names the field `past_us`.
+(or `playout_with_bounds`) and `runner.room_client.sample(mut room, peer, now_us)`
+(or `sample_with` for custom interpolation), with
+`host.mono_ns(clock) / 1000`. The Hirsel `Sample` is `std.playout.Sample` and
+names the field `past_us`. `sdk_client` exposes the same bounds and `room_sample_with`.
 In Swift,
 `try await remote.playout(handle, binding, rate: rate, minDelayUs: delay, tick: { $0.tick })`
 attaches to the existing subscription. Optional `maxDelayUs` and `history`

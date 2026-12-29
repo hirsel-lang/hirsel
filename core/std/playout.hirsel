@@ -1,0 +1,419 @@
+// Adaptive playout delay estimator and bounded per-peer timeline sampling.
+
+pub const DEFAULT_HISTORY: u64 = 64u64
+
+pub const DEFAULT_MAX_DELAY_US: u64 = 250000u64
+
+const MAX_RATE: u64 = 1000000u64
+
+const MAX_I64_U64: u64 = 9223372036854775807u64
+
+pub type Bounds: key {
+    max_delay_us: u64,
+    history: u64,
+}
+
+pub const DEFAULT_BOUNDS: Bounds = Bounds(
+    max_delay_us: DEFAULT_MAX_DELAY_US,
+    history: DEFAULT_HISTORY,
+)
+
+pub type Sample[S] {
+    before: S,
+    after: S,
+    fraction: f64,
+    past_us: u64,
+    stale: bool,
+}
+
+pub type Playout {
+    rate: u64,
+    history: u64,
+    min_us: u64,
+    max_us: u64,
+    transits: List[i64],
+    next: u64,
+}
+
+type Timed[S] {
+    tick: u32,
+    media_us: i64,
+    state: S,
+}
+
+pub opaque type Track[S] {
+    rate: u64,
+    min_delay_us: u64,
+    bounds: Bounds,
+    states: List[Timed[S]],
+    estimator: Playout,
+    origin_us: i64,
+    cursor: Option[(u64, i64)],
+}
+
+pub opaque type Buffer[S] {
+    rate: u64,
+    min_delay_us: u64,
+    bounds: Bounds,
+    tracks: Map[u32, Track[S]],
+}
+
+pub fn valid_config(rate: u64, min_delay_us: u64, bounds: Bounds) -> bool noalloc {
+    rate != 0
+        && rate <= MAX_RATE
+        && bounds.history != 0
+        && bounds.max_delay_us <= MAX_I64_U64
+        && min_delay_us <= bounds.max_delay_us
+}
+
+pub fn new(rate: u64, history: u64, min_us: u64, max_us: u64) -> Playout {
+    assert(rate != 0)
+    assert(history != 0)
+    assert(min_us <= max_us)
+    Playout(
+        rate: rate,
+        history: history,
+        min_us: min_us,
+        max_us: max_us,
+        transits: list.new(),
+        next: 0,
+    )
+}
+
+pub fn observe(mut p: Playout, ts: i64, arrival_us: u64) {
+    let rate: i64 = int.narrow(p.rate)
+    let media_us = ts * 1000000 / rate
+    let arrival: i64 = int.narrow(arrival_us)
+    let transit = arrival - media_us
+    if list.len(p.transits) < p.history {
+        list.push(mut p.transits, transit)
+    } else {
+        let _ = list.set(mut p.transits, p.next, transit)
+    }
+    p.next = (p.next + 1) % p.history
+}
+
+pub fn offset_us(p: Playout) -> Option[i64] noalloc {
+    if list.len(p.transits) == 0 {
+        return None
+    }
+    let mut least = p.transits[0]
+    for t in p.transits {
+        if t < least {
+            least = t
+        }
+    }
+    Some(least)
+}
+
+pub fn target_us(p: Playout) -> u64 {
+    let Some(least) = offset_us(p) else {
+        return p.min_us
+    }
+    let n = list.len(p.transits)
+    let top = p.max_us / 1000
+    let bucket = if n <= 64 {
+        high_bucket(p.transits, least, top, n / 20)
+    } else {
+        let mut sorted = clone(p.transits)
+        list.sort_ordered(mut sorted)
+        let _ = sorted[n - 1] - least
+        let delay: u64 = int.narrow(sorted[n - 1 - n / 20] - least)
+        if delay / 1000 > top {
+            top
+        } else {
+            delay / 1000
+        }
+    }
+    let target = (bucket + 1) * 1000
+    if target < p.min_us {
+        p.min_us
+    } else if target > p.max_us {
+        p.max_us
+    } else {
+        target
+    }
+}
+
+fn high_bucket(transits: List[i64], least: i64, top: u64, rank: u64) -> u64 noalloc {
+    let mut b0 = 0u64
+    let mut b1 = 0u64
+    let mut b2 = 0u64
+    let mut b3 = 0u64
+    for t in transits {
+        let delay: u64 = int.narrow(t - least)
+        let bucket = if delay / 1000 > top {
+            top
+        } else {
+            delay / 1000
+        }
+        if bucket > b3 {
+            b3 = bucket
+            if b3 > b2 {
+                b3 = b2
+                b2 = bucket
+                if b2 > b1 {
+                    b2 = b1
+                    b1 = bucket
+                    if b1 > b0 {
+                        b1 = b0
+                        b0 = bucket
+                    }
+                }
+            }
+        }
+    }
+    if rank == 0 {
+        b0
+    } else if rank == 1 {
+        b1
+    } else if rank == 2 {
+        b2
+    } else {
+        b3
+    }
+}
+
+pub fn try_track_with_bounds[S](rate: u64, min_delay_us: u64, bounds: Bounds) -> Option[Track[S]] {
+    if !valid_config(rate, min_delay_us, bounds) {
+        return None
+    }
+    Some(Track(
+        rate: rate,
+        min_delay_us: min_delay_us,
+        bounds: bounds,
+        states: list.new(),
+        estimator: new(rate, bounds.history, 0, bounds.max_delay_us),
+        origin_us: 0,
+        cursor: None,
+    ))
+}
+
+pub fn track_with_bounds[S](rate: u64, min_delay_us: u64, bounds: Bounds) -> Track[S] {
+    let created: Option[Track[S]] = try_track_with_bounds(rate, min_delay_us, bounds)
+    let Some(take t) = take created else {
+        fail("playout needs 1..1000000 ticks/s, history > 0, and min_delay_us <= max_delay_us")
+    }
+    take t
+}
+
+pub fn track[S](rate: u64, min_delay_us: u64) -> Track[S] {
+    track_with_bounds(rate, min_delay_us, DEFAULT_BOUNDS)
+}
+
+pub fn reset_track[S](mut track: Track[S]) {
+    track.states = list.new()
+    track.estimator = new(track.rate, track.bounds.history, 0, track.bounds.max_delay_us)
+    track.origin_us = 0
+    track.cursor = None
+}
+
+fn delay_us[S](track: Track[S]) -> u64 {
+    let mut gaps: List[i64] = list.new()
+    for i in 1 .. list.len(track.states) {
+        list.push(mut gaps, track.states[i].media_us - track.states[i - 1].media_us)
+    }
+    list.sort_ordered(mut gaps)
+    let n = list.len(gaps)
+    let interval: u64 = if n == 0 {
+        0
+    } else {
+        int.narrow(gaps[(n + 1) / 2 - 1])
+    }
+    order.clamp(
+        int.saturating_add(target_us(track.estimator), interval),
+        track.min_delay_us,
+        track.bounds.max_delay_us,
+    )
+}
+
+pub fn record[S](mut track: Track[S], tick: u32, take state: S, arrival_us: u64) {
+    let wide: u64 = int.widen(tick)
+    let media_us: i64 = int.narrow(wide * 1000000u64 / track.rate)
+    if list.len(track.states) > 0 && tick < track.states[0].tick {
+        reset_track(mut track)
+    }
+    let point: Timed[S] = Timed(tick: tick, media_us: media_us, state: take state)
+    let mut newest = false
+    if let Some(i) = list.position(
+        track.states,
+        scoped fn(s: Timed[S]) -> bool {
+            s.tick >= tick
+        },
+    ) {
+        if track.states[i].tick == tick {
+            track.states[i] = take point
+        } else {
+            list.insert(mut track.states, i, take point)
+        }
+    } else {
+        list.push(mut track.states, take point)
+        newest = true
+    }
+    if list.len(track.states) > track.bounds.history {
+        let _ = list.remove(mut track.states, 0)
+    }
+    if newest {
+        observe(mut track.estimator, int.widen(tick), arrival_us)
+        let held: i64 = int.narrow(delay_us(track))
+        track.origin_us = option.unwrap(offset_us(track.estimator)) + held
+    }
+}
+
+pub fn sample_with[S, R](
+    mut track: Track[S],
+    now_us: u64,
+    interpolate: scoped fn(S, S, f64, u64, bool) -> R,
+) -> Option[R] {
+    if list.is_empty(track.states) {
+        return None
+    }
+    let now = match track.cursor {
+        Some((previous, _)) => order.max(previous, now_us),
+        None => now_us,
+    }
+    let local: i64 = int.narrow(now)
+    let mut at = local - track.origin_us
+    if let Some((previous, media)) = track.cursor {
+        let d: i64 = int.narrow(now - previous)
+        let q = d / 10
+        at = order.clamp(at, media + d - q, media + d + q)
+    }
+    track.cursor = Some((now, at))
+    let last = list.len(track.states) - 1
+    let latest = track.states[last].media_us
+    if at > latest {
+        let past: u64 = int.narrow(at - latest)
+        return Some(interpolate(
+            track.states[last].state,
+            track.states[last].state,
+            0.0,
+            past,
+            past > track.bounds.max_delay_us,
+        ))
+    }
+    let mut previous = 0u64
+    for i in 0 .. list.len(track.states) {
+        let lo = track.states[previous].media_us
+        if at <= lo {
+            break
+        }
+        let hi = track.states[i].media_us
+        if at < hi {
+            let elapsed: f64 = float.from_int(at - lo)
+            let span: f64 = float.from_int(hi - lo)
+            return Some(interpolate(
+                track.states[previous].state,
+                track.states[i].state,
+                elapsed / span,
+                0,
+                false,
+            ))
+        }
+        previous = i
+    }
+    Some(interpolate(track.states[previous].state, track.states[previous].state, 0.0, 0, false))
+}
+
+pub fn sample[S: codec](mut track: Track[S], now_us: u64) -> Option[Sample[S]] {
+    sample_with(
+        mut track,
+        now_us,
+        scoped fn(before: S, after: S, fraction: f64, past_us: u64, stale: bool) -> Sample[S] {
+            Sample(
+                before: clone(before),
+                after: clone(after),
+                fraction: fraction,
+                past_us: past_us,
+                stale: stale,
+            )
+        },
+    )
+}
+
+pub fn try_buffer_with_bounds[S](
+    rate: u64,
+    min_delay_us: u64,
+    bounds: Bounds,
+) -> Option[Buffer[S]] {
+    if !valid_config(rate, min_delay_us, bounds) {
+        return None
+    }
+    Some(Buffer(rate: rate, min_delay_us: min_delay_us, bounds: bounds, tracks: map.new()))
+}
+
+pub fn buffer_with_bounds[S](rate: u64, min_delay_us: u64, bounds: Bounds) -> Buffer[S] {
+    let created: Option[Buffer[S]] = try_buffer_with_bounds(rate, min_delay_us, bounds)
+    let Some(take b) = take created else {
+        fail("playout needs 1..1000000 ticks/s, history > 0, and min_delay_us <= max_delay_us")
+    }
+    take b
+}
+
+pub fn buffer[S](rate: u64, min_delay_us: u64) -> Buffer[S] {
+    buffer_with_bounds(rate, min_delay_us, DEFAULT_BOUNDS)
+}
+
+pub fn buffer_record[S](mut b: Buffer[S], peer: u32, tick: u32, take state: S, arrival_us: u64) {
+    let mut t: Track[S] = match map.remove(mut b.tracks, peer) {
+        Some(take old) => take old,
+        None => track_with_bounds(b.rate, b.min_delay_us, b.bounds),
+    }
+    record(mut t, tick, take state, arrival_us)
+    map.insert(mut b.tracks, peer, take t)
+}
+
+pub fn buffer_sample_with[S, R](
+    mut b: Buffer[S],
+    peer: u32,
+    now_us: u64,
+    interpolate: scoped fn(S, S, f64, u64, bool) -> R,
+) -> Option[R] {
+    match map.update(
+        mut b.tracks,
+        peer,
+        scoped fn(mut t: Track[S]) -> Option[R] {
+            sample_with(mut t, now_us, interpolate)
+        },
+    ) {
+        Some(Some(take value)) => Some(take value),
+        Some(None) | None => None,
+    }
+}
+
+pub fn buffer_sample[S: codec](mut b: Buffer[S], peer: u32, now_us: u64) -> Option[Sample[S]] {
+    buffer_sample_with(
+        mut b,
+        peer,
+        now_us,
+        scoped fn(before: S, after: S, fraction: f64, past_us: u64, stale: bool) -> Sample[S] {
+            Sample(
+                before: clone(before),
+                after: clone(after),
+                fraction: fraction,
+                past_us: past_us,
+                stale: stale,
+            )
+        },
+    )
+}
+
+pub fn buffer_drop[S](mut b: Buffer[S], peer: u32) {
+    let _ = map.remove(mut b.tracks, peer)
+}
+
+pub fn buffer_clear[S](mut b: Buffer[S]) {
+    b.tracks = map.new()
+}
+
+pub fn buffer_retain[S](mut b: Buffer[S], keep: scoped fn(u32) -> bool) {
+    let mut gone: List[u32] = list.new()
+    for (peer, _) in b.tracks {
+        if !keep(peer) {
+            list.push(mut gone, peer)
+        }
+    }
+    for peer in gone {
+        let _ = map.remove(mut b.tracks, peer)
+    }
+}

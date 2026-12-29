@@ -1,113 +1,51 @@
-// past_us is how far the playout clock stands past the newest state (0 inside history), so a
-// caller can extrapolate from after. Past the 250 ms horizon the sample is stale.
-pub type Sample[S] {
-    before: S,
-    after: S,
-    fraction: f64,
-    past_us: u64,
-    stale: bool,
-}
+pub type Sample[S] = std.playout.Sample[S]
 
-type Timed[S] {
-    tick: u32,
-    media_us: i64,
-    state: S,
-}
+pub type PlayoutBounds = std.playout.Bounds
 
-type Track[S] {
-    states: List[Timed[S]],
-    estimator: playout.Playout,
-    origin_us: i64,
-    cursor: Option[(u64, i64)],
-}
+pub const DEFAULT_PLAYOUT_BOUNDS: PlayoutBounds = std.playout.DEFAULT_BOUNDS
 
 type Playback[S] {
-    rate: u64,
-    min_delay_us: u64,
     tick: fn(S) -> u32,
-    tracks: Map[u32, Track[S]],
+    buffer: std.playout.Buffer[S],
 }
 
-const HISTORY: u64 = 64u64
-
-const MAX_DELAY_US: u64 = 250000u64
+fn playback_with_bounds[S](
+    rate: u64,
+    min_delay_us: u64,
+    bounds: PlayoutBounds,
+    tick: fn(S) -> u32,
+) -> Playback[S] {
+    let created: Option[
+        std.playout.Buffer[S],
+    ] = std.playout.try_buffer_with_bounds(rate, min_delay_us, bounds)
+    let Some(take buffer) = take created else {
+        fail("room playout needs 1..1000000 ticks/s, history > 0, and min_delay_us <= max_delay_us")
+    }
+    Playback(tick: tick, buffer: take buffer)
+}
 
 fn playback[S](rate: u64, min_delay_us: u64, tick: fn(S) -> u32) -> Playback[S] {
-    if rate == 0 || rate > 1000000 || min_delay_us > MAX_DELAY_US {
-        fail("room playout needs 1..1000000 ticks/s and 0..250000 us minimum delay")
-    }
-    Playback(rate: rate, min_delay_us: min_delay_us, tick: tick, tracks: map.new())
+    playback_with_bounds(rate, min_delay_us, DEFAULT_PLAYOUT_BOUNDS, tick)
+}
+
+pub fn playout_with_bounds[S, M](
+    mut room: Membership[S, M],
+    rate: u64,
+    min_delay_us: u64,
+    bounds: PlayoutBounds,
+    tick: fn(S) -> u32,
+) {
+    room.playback = Some(playback_with_bounds(rate, min_delay_us, bounds, tick))
 }
 
 pub fn playout[S, M](mut room: Membership[S, M], rate: u64, min_delay_us: u64, tick: fn(S) -> u32) {
-    room.playback = Some(playback(rate, min_delay_us, tick))
+    playout_with_bounds(mut room, rate, min_delay_us, DEFAULT_PLAYOUT_BOUNDS, tick)
 }
 
 fn clear_playback[S](mut active: Option[Playback[S]]) {
     if let Some(mut p) = active {
-        p.tracks = map.new()
+        std.playout.buffer_clear(mut p.buffer)
     }
-}
-
-// Playout delay covers one publication interval (lower median media-time gap) plus arrival jitter.
-fn delay_us[S](track: Track[S], min_delay_us: u64) -> u64 {
-    let mut gaps: List[i64] = list.new()
-    for i in 1 .. list.len(track.states) {
-        list.push(mut gaps, track.states[i].media_us - track.states[i - 1].media_us)
-    }
-    list.sort_ordered(mut gaps)
-    let n = list.len(gaps)
-    let interval: u64 = if n == 0 {
-        0
-    } else {
-        int.narrow(gaps[(n + 1) / 2 - 1])
-    }
-    std.order.clamp(playout.target_us(track.estimator) + interval, min_delay_us, MAX_DELAY_US)
-}
-
-fn record_state[S: codec](mut p: Playback[S], peer: u32, state: S, arrival_us: u64) {
-    let select = p.tick
-    let tick = select(state)
-    let wide: u64 = int.widen(tick)
-    let media_us: i64 = int.narrow(wide * 1000000u64 / p.rate)
-    let mut track = match map.remove(mut p.tracks, peer) {
-        Some(take old) if tick >= old.states[0].tick => take old,
-        None
-            | Some(
-                ..,
-            ) => Track(
-            states: list.new(),
-            estimator: playout.new(p.rate, HISTORY, 0, MAX_DELAY_US),
-            origin_us: 0,
-            cursor: None,
-        ),
-    }
-    let point: Timed[S] = Timed(tick: tick, media_us: media_us, state: clone(state))
-    let mut newest = false
-    if let Some(i) = list.position(
-        track.states,
-        scoped fn(s: Timed[S]) -> bool {
-            s.tick >= tick
-        },
-    ) {
-        if track.states[i].tick == tick {
-            track.states[i] = take point
-        } else {
-            list.insert(mut track.states, i, take point)
-        }
-    } else {
-        list.push(mut track.states, take point)
-        newest = true
-    }
-    if list.len(track.states) > HISTORY {
-        let _ = list.remove(mut track.states, 0)
-    }
-    if newest {
-        playout.observe(mut track.estimator, int.widen(tick), arrival_us)
-        let held: i64 = int.narrow(delay_us(track, p.min_delay_us))
-        track.origin_us = option.unwrap(playout.offset_us(track.estimator)) + held
-    }
-    map.insert(mut p.tracks, peer, take track)
 }
 
 fn update_playback[S: codec](
@@ -119,80 +57,39 @@ fn update_playback[S: codec](
     arrival_us: u64,
 ) {
     if change.renewed {
-        p.tracks = map.new()
+        std.playout.buffer_clear(mut p.buffer)
     }
     for (peer, _) in update.joined {
-        let _ = map.remove(mut p.tracks, peer)
+        std.playout.buffer_drop(mut p.buffer, peer)
     }
     for (peer, value) in states {
         if let Some(state) = value {
             if peer_at(r.peers, peer) != None {
-                record_state(mut p, peer, state, arrival_us)
+                let select = p.tick
+                let tick = select(state)
+                std.playout.buffer_record(mut p.buffer, peer, tick, clone(state), arrival_us)
             }
         } else {
-            let _ = map.remove(mut p.tracks, peer)
+            std.playout.buffer_drop(mut p.buffer, peer)
         }
     }
     for peer in change.left {
         if peer_at(r.peers, peer) == None {
-            let _ = map.remove(mut p.tracks, peer)
+            std.playout.buffer_drop(mut p.buffer, peer)
         }
     }
 }
 
-// The clock runs on through a dry spell, so a gap never adds its length to the delay.
-fn sample_track[S: codec](mut track: Track[S], now_us: u64) -> Sample[S] {
-    let now = match track.cursor {
-        Some((previous, _)) => std.order.max(previous, now_us),
-        None => now_us,
+fn sample_peer_with[S, R](
+    mut active: Option[Playback[S]],
+    peer: u32,
+    now_us: u64,
+    interpolate: scoped fn(S, S, f64, u64, bool) -> R,
+) -> Option[R] {
+    if let Some(mut p) = active {
+        return std.playout.buffer_sample_with(mut p.buffer, peer, now_us, interpolate)
     }
-    let local: i64 = int.narrow(now)
-    let mut at = local - track.origin_us
-    if let Some((previous, media)) = track.cursor {
-        let d: i64 = int.narrow(now - previous)
-        let q = d / 10
-        at = std.order.clamp(at, media + d - q, media + d + q)
-    }
-    track.cursor = Some((now, at))
-    let last = list.len(track.states) - 1
-    let latest = track.states[last].media_us
-    if at > latest {
-        let past: u64 = int.narrow(at - latest)
-        return Sample(
-            before: clone(track.states[last].state),
-            after: clone(track.states[last].state),
-            fraction: 0.0,
-            past_us: past,
-            stale: past > MAX_DELAY_US,
-        )
-    }
-    let mut previous = 0u64
-    for i in 0 .. list.len(track.states) {
-        let lo = track.states[previous].media_us
-        if at <= lo {
-            break
-        }
-        let hi = track.states[i].media_us
-        if at < hi {
-            let elapsed: f64 = float.from_int(at - lo)
-            let span: f64 = float.from_int(hi - lo)
-            return Sample(
-                before: clone(track.states[previous].state),
-                after: clone(track.states[i].state),
-                fraction: elapsed / span,
-                past_us: 0,
-                stale: false,
-            )
-        }
-        previous = i
-    }
-    Sample(
-        before: clone(track.states[previous].state),
-        after: clone(track.states[previous].state),
-        fraction: 0.0,
-        past_us: 0,
-        stale: false,
-    )
+    None
 }
 
 fn sample_peer[S: codec](
@@ -201,15 +98,18 @@ fn sample_peer[S: codec](
     now_us: u64,
 ) -> Option[Sample[S]] {
     if let Some(mut p) = active {
-        return map.update(
-            mut p.tracks,
-            peer,
-            scoped fn(mut track: Track[S]) -> Sample[S] {
-                sample_track(mut track, now_us)
-            },
-        )
+        return std.playout.buffer_sample(mut p.buffer, peer, now_us)
     }
     None
+}
+
+pub fn sample_with[S, M, R](
+    mut room: Membership[S, M],
+    peer: u32,
+    now_us: u64,
+    interpolate: scoped fn(S, S, f64, u64, bool) -> R,
+) -> Option[R] {
+    sample_peer_with(mut room.playback, peer, now_us, interpolate)
 }
 
 pub fn sample[S: codec, M](
