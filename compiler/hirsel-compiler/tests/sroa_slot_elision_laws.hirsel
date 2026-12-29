@@ -1,133 +1,282 @@
-// Aggregate slot scalarization keeps private fields in SSA while retaining every
-// address that may be observed by a callee, cleanup, secret scrub, or narrow alias.
-
-fn sl_bodies(text: String) -> (source.syntax.Module, check.Checked, List[ir.Body]) {
-    let Ok(take raw) = check.read(clone(string.as_bytes(text)), 1048576) else {
-        fail("sroa law source was not read")
-    }
-    let mut m = take raw
-    let Ok(take c) = check.check(mut m) else {
-        fail("sroa law source was refused")
-    }
-    let Ok(take bodies) = native.bodies(m, c, member.X86_64Linux) else {
-        fail("sroa law source was not lowered")
-    }
-    (take m, take c, take bodies)
-}
-
-fn sl_index(m: source.syntax.Module, name: String) -> u64 {
-    for i in 0u64 .. list.len(m.functions) {
-        if check.spelled(m, m.functions[i].name, name) {
-            return i
-        }
-    }
-    fail("missing law function \(name)")
-}
-
-fn sl_settle(take b: ir.Body) -> ir.Body {
-    let Ok(take out) = lower.settled(take b) else {
-        fail("settled rejected a law body")
-    }
-    take out
-}
-
-fn sl_slot_access(b: ir.Body) -> bool {
-    for inst in b.insts {
-        let a = match inst {
-            ir.Place(address: a, ..)
-                | ir.Read(address: a, ..)
-                | ir.Store(address: a, ..)
-                | ir.Locate(address: a, ..)
-                | ir.Drop(address: a, ..) => a,
-            ir.Const(..)
-                | ir.Literal(..)
-                | ir.Binary(..)
-                | ir.Compare(..)
-                | ir.Tick(..)
-                | ir.Call(..) => continue,
-        }
-        if let ir.SlotBase(_) = b.addresses[int.widen(a.id)].base {
-            return true
-        }
-    }
-    false
-}
-
-fn sl_has_trap(b: ir.Body) -> bool {
-    for blk in b.blocks {
-        if let ir.Raise(..) = blk.term {
-            return true
-        }
-    }
-    false
-}
-
-fn sl_has_drop(b: ir.Body) -> bool {
-    for inst in b.insts {
-        if let ir.Drop(..) = inst {
-            return true
-        }
-    }
-    false
-}
-
 @test
 fn private_record_fields_promote_but_escaped_and_unwind_slots_stay_live() {
-    let text =
+    let (_, _, bodies) = wf_lower(
         #|type Pair { a: u64, b: u64 }
-        #|type Tiny { a: u8, b: u8, c: u16 }
         #|fn scalar(x: u64) -> u64 {
         #|    let mut p = Pair(a: x, b: x + 1)
         #|    p.a = p.a + 1
         #|    p.b = p.b + 2
         #|    p.a + p.b
         #|}
-        #|fn sink(mut p: Pair) { p.a = p.a + 1 }
-        #|fn escaped(x: u64) -> u64 {
-        #|    let mut p = Pair(a: x, b: x + 1)
-        #|    sink(mut p)
-        #|    p.a
-        #|}
-        #|fn unwind(x: u64) -> u64 {
-        #|    let mut p = Pair(a: 0, b: x)
-        #|    p.a = 9
-        #|    let _ = 1u64 / x
-        #|    p.a
-        #|}
-        #|fn overlap(x: u64) -> u64 {
-        #|    let mut t = Tiny(a: 1, b: 2, c: 3)
-        #|    t.a = int.truncate(x)
-        #|    t.b = int.truncate(x + 1)
-        #|    int.widen(t.a) + int.widen(t.b) + int.widen(t.c)
-        #|}
-        #|fn main() -> u64 { scalar(3) + escaped(4) + unwind(2) + overlap(5) }
         #|
-    let (m, _, raw) = sl_bodies(text)
-    let scalar = sl_settle(clone(raw[sl_index(m, "scalar")]))
-    let escaped = sl_settle(clone(raw[sl_index(m, "escaped")]))
-    let unwind = sl_settle(clone(raw[sl_index(m, "unwind")]))
-    let overlap = sl_settle(clone(raw[sl_index(m, "overlap")]))
-    assert(!sl_slot_access(scalar))
-    assert(sl_slot_access(escaped))
-    assert(sl_slot_access(unwind) && sl_has_trap(unwind))
-    // Crossed byte stores are allowed to keep their word until all sub-words agree.
-    assert(!sl_slot_access(overlap) || list.len(overlap.slot_words) != 0)
+        ,
+    )
+    let scalar = result.unwrap(lower.settled(clone(bodies[0])))
+    let mut vm = rn_vm()
+    assert(wf_stats(scalar).1 == 0 && wf_stats(scalar).2 == 0)
+    assert(rn_exec(mut vm, [], scalar, [3]) == Some([10]))
+
+    let callee = rv_finish(load(
+        #|graph v1
+        #|values 2
+        #|addr a0 = v0
+        #|b0(v0):
+        #|  address a0
+        #|  v1 = read a0
+        #|  return v1
+        #|
+        ,
+    ))
+    let mut raw = load(
+        #|graph v1
+        #|values 3
+        #|addr a0 = s0
+        #|b0(v0):
+        #|  address a0
+        #|  store a0, v0
+        #|  v1 = locate a0
+        #|  v2 = call f0 (v1)
+        #|  return v2
+        #|
+        ,
+    )
+    raw.slot_words = [2]
+    let escaped = result.unwrap(lower.settled(rv_finish(take raw)))
+    assert(escaped.slot_words == [2] && wf_stats(escaped).2 == 1)
+    assert(rn_exec(mut vm, [take callee], escaped, [41]) == Some([41]))
+
+    let unwind = rv_finish(load(
+        #|graph v1
+        #|values 5
+        #|addr a0 = s0
+        #|addr a1 = s0
+        #|addr a2 = v2
+        #|b0(v0, v1, v2):
+        #|  address a0
+        #|  store a0, v0
+        #|  v3 = div u64 v0, v1 fail b1
+        #|  store a0, v1
+        #|  return v3
+        #|b1:
+        #|  address a1
+        #|  v4 = read a1
+        #|  address a2
+        #|  store a2, v4
+        #|  propagate
+        #|
+        ,
+    ))
+    let done = result.unwrap(lower.settled(take unwind))
+    let out = rn_alloc(mut vm, 8)
+    rn_store(mut vm, out, 99)
+    assert(rn_exec(mut vm, [], done, [42, 2, out]) == Some([21]))
+    assert(rn_load(vm, out) == 99)
+    assert(rn_exec(mut vm, [], done, [42, 0, out]) == None)
+    assert(vm.status == ZERO_DIV && rn_load(vm, out) == 42)
 }
 
 @test
 fn secret_zeroing_is_not_elided_with_a_private_aggregate() {
-    let text =
-        #|type Row { key: Secret[Bytes], value: u64 }
-        #|fn move_key(take key: Secret[Bytes]) -> u64 {
-        #|    let row = Row(key: take key, value: 7)
-        #|    let moved = take row
-        #|    moved.value
+    let (_, _, bodies) = wf_lower(
+        #|type Row { data: Inline[u64, 41], key: Secret[Bytes], n: u64 }
+        #|fn last(take row: Row) -> u64 { row.data[40] + row.n }
+        #|fn run(take key: Secret[Bytes], n: u64) -> u64 {
+        #|    let row = Row(data: [n; 41], key: take key, n: n)
+        #|    let t = take row
+        #|    last(take t)
         #|}
-        #|fn main() -> u64 { 1 }
         #|
-    let (m, _, raw) = sl_bodies(text)
-    let body = sl_settle(clone(raw[sl_index(m, "move_key")]))
-    assert(list.len(body.insts) > 0)
-    assert(sl_has_drop(body))
-    assert(!sl_has_trap(body))
+        ,
+    )
+    let key = 771177u64
+    let mut vm = rn_vm()
+    assert(rn_body(mut vm, bodies, 1, [key, 21]) == Some([42]))
+    assert(vm.secret_drops == [key] && map.len(vm.live) == 0)
+    let mut left = 0u64
+    for k in 0u64 .. 4096 {
+        if rn_load(vm, RN_STACK - 8 * k) == key {
+            left += 1
+        }
+    }
+    assert(left <= 1)
+}
+
+@test
+fn scalar_promotion_keeps_both_halves_of_a_vector_store() {
+    let mut raw = load(
+        #|graph v1
+        #|values 6
+        #|addr a0 = s1
+        #|addr a1 = s0
+        #|addr a2 = s2
+        #|addr a3 = v2
+        #|b0(v0, v5):
+        #|  address a0
+        #|  store a0, v5
+        #|  address a1
+        #|  v1 = read a1
+        #|  address a2
+        #|  v2 = locate a2
+        #|  address a3
+        #|  store a3, v0
+        #|  v3 = read a3
+        #|  v4 = read a0
+        #|  return v1, v3, v4
+        #|
+        ,
+    )
+    raw.packed = ir.Range(start: 5, len: 1)
+    let b = rv_finish(take raw)
+    let mut known = lower.nothing_known()
+    let Some(take done) = lower.promote(b, mut known) else {
+        fail("disjoint scalar slot was not promoted")
+    }
+    let mut vm = rn_vm()
+    assert(rn_exec(mut vm, [], b, [42, 71, 99]) == Some([99, 42, 71]))
+    assert(rn_exec(mut vm, [], done, [42, 71, 99]) == Some([99, 42, 71]))
+    assert(wf_stats(done).1 == 2 && wf_stats(done).2 == 1)
+}
+
+@test
+fn overlapping_byte_and_lane_writes_preserve_the_other_bytes() {
+    let text =
+        #|graph v1
+        #|values 7
+        #|addr a0 = s0
+        #|addr a1 = v2 lane 2 2 0
+        #|addr a2 = v2 byte v5
+        #|b0(v0, v1):
+        #|  address a0
+        #|  v2 = locate a0
+        #|  store a0, v0
+        #|  address a1
+        #|  store a1, v1
+        #|  v3 = const OFFSET
+        #|  v4 = const 1
+        #|  v5 = mul u64 v3, v4
+        #|  address a2
+        #|  store a2, v1
+        #|  v6 = read a0
+        #|  return v6
+        #|
+    let mut vm = rn_vm()
+    for i in 0u64 .. 8 {
+        let b = rv_finish(load(swap(text, "OFFSET", "\(i)")))
+        let done = result.unwrap(lower.settled(clone(b)))
+        let args: List[u64] = [0x1122334455667788, 0xffabcd]
+        let want = (0x11223344abcd7788u64 & (0xffffffffffffffffu64 ^ (255u64 << (8 * i))))
+            | (0xcdu64 << (8 * i))
+        assert(rn_exec(mut vm, [], b, args) == Some([want]))
+        assert(rn_exec(mut vm, [], done, args) == Some([want]))
+        assert(wf_stats(done).1 == 0 && wf_stats(done).2 == 0)
+    }
+}
+
+@test
+fn inline_result_demand_keeps_only_the_word_of_a_constant_index() {
+    let (_, c, bodies) = wf_lower(
+        #|fn make(x: u64) -> Inline[u64, 4] { [x, x + 1, x + 2, x + 3] }
+        #|fn pick(x: u64) -> u64 {
+        #|    let p = make(x)
+        #|    p[2]
+        #|}
+        #|fn main() -> i64 { int.narrow(pick(40)) }
+        #|
+        ,
+    )
+    assert(rn_start_in(rn_vm(), c, bodies).result == Some([42]))
+    assert(every(returns_of(bodies[0]), 1))
+}
+
+@test
+fn vector_reads_keep_the_last_scalar_store_to_each_half() {
+    let mut raw = load(
+        #|graph v1
+        #|values 4
+        #|addr a0 = s1
+        #|addr a1 = s0
+        #|b0(v0, v1, v2):
+        #|  address a0
+        #|  store a0, v0
+        #|  address a1
+        #|  store a1, v1
+        #|  v3 = read a0
+        #|  store a1, v2
+        #|  return v3
+        #|
+        ,
+    )
+    raw.packed = ir.Range(start: 3, len: 1)
+    let b = rv_finish(take raw)
+    let mut known = lower.nothing_known()
+    let done = option.unwrap_or(lower.promote(b, mut known), clone(b))
+    let mut vm = rn_vm()
+    assert(rn_exec(mut vm, [], b, [11, 22, 33]) == Some([11, 22]))
+    assert(rn_exec(mut vm, [], done, [11, 22, 33]) == Some([11, 22]))
+}
+
+@test
+fn indexing_an_inline_result_at_runtime_demands_all_words() {
+    let (_, _, bodies) = wf_lower(
+        #|fn make(x: u64) -> Inline[u64, 4] { [x, x + 1, x + 2, x + 3] }
+        #|fn pick(x: u64, i: u64) -> u64 {
+        #|    let p = make(x)
+        #|    p[i]
+        #|}
+        #|
+        ,
+    )
+    let mut vm = rn_vm()
+    for i in 0u64 .. 4 {
+        assert(rn_body(mut vm, bodies, 1, [40, i]) == Some([40 + i]))
+    }
+    assert(rn_body(mut vm, bodies, 1, [40, 4]) == None)
+    assert(every(returns_of(bodies[0]), 0))
+}
+
+@test
+fn loop_carried_byte_promotes_only_when_the_offset_is_known() {
+    let text =
+        #|graph v1
+        #|values 11
+        #|addr a0 = s0
+        #|addr a1 = v3 byte v4
+        #|addr a2 = v3 byte v4
+        #|addr a3 = v3 byte v4
+        #|b0(v0, v1, v2):
+        #|  address a0
+        #|  v3 = locate a0
+        #|  v5 = const 1
+        #|  v6 = const 0
+        #|  v4 = OFFSET
+        #|  address a1
+        #|  store a1, v0
+        #|  jump b1(v6)
+        #|b1(v7):
+        #|  v8 = lt u64 v7, v1
+        #|  branch v8, b2, b3
+        #|b2:
+        #|  address a2
+        #|  store a2, v7
+        #|  v9 = add u64 v7, v5
+        #|  jump b1(v9)
+        #|b3:
+        #|  address a3
+        #|  v10 = read a3
+        #|  return v10
+        #|
+    let mut vm = rn_vm()
+    for index in ["const 3", "add u64 v2, v6"] {
+        let b = rv_finish(load(swap(text, "OFFSET", index)))
+        let done = result.unwrap(lower.settled(clone(b)))
+        for (n, want) in [(0u64, 77u64), (1u64, 0u64), (258u64, 1u64)] {
+            assert(rn_exec(mut vm, [], b, [77, n, 3]) == Some([want]))
+            assert(rn_exec(mut vm, [], done, [77, n, 3]) == Some([want]))
+        }
+        if index == "const 3" {
+            assert(wf_stats(done).1 == 0 && wf_stats(done).2 == 0)
+        } else {
+            assert(wf_stats(done).1 > 0 && wf_stats(done).2 > 0)
+        }
+    }
 }
