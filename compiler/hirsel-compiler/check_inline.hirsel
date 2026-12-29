@@ -21,6 +21,8 @@ type InlineBudget {
     /// Whether each callee stays a call, because the bodies of all of them do not fit.
     apart: bool,
     current: u64,
+    /// Local slice headers that may only be read by a non-retaining operation.
+    slices: List[u32],
     /// Call stack of functions currently being expanded, for mutual-recursion cycle detection.
     active: List[u64],
     /// Shallowest index in `active` reached by a cycle inside the current call, or `NO_CYCLE`.
@@ -85,6 +87,7 @@ fn inline_budget(own: Option[u64], steps: bool, lent: bool) -> InlineBudget {
         own: own,
         apart: false,
         current: 0,
+        slices: ir.empty_list(),
         active: ir.empty_list(),
         cycle_depth: NO_CYCLE,
         judged: ir.empty_list(),
@@ -270,10 +273,12 @@ fn inline_function(m: source.syntax.Module, c: Checked, id: u64, mut budget: Inl
     }
     let body = inline_body_expr(m, c, id)
     let outer = budget.current
+    let slices = list.len(budget.slices)
     let fails = budget.fails
     budget.current = id
     budget.fails = false
     let ok = inline_expr(m, c, body, mut budget)
+    ir.truncate(mut budget.slices, slices)
     budget.current = outer
     // `inline_plan` holds no function that takes or gives a packet, so a failure in one would
     // have no source to name in its caller.
@@ -609,13 +614,67 @@ fn inline_ordinary(m: source.syntax.Module, c: Checked, id: u64) -> bool {
         && !f.codec_value
         && f.generics.len == 0
         && (f.visibility == source.syntax.PUBLIC || !native_unit(m, f.unit))
-        && !charged_apart(m, f.unit)
+        && (!charged_apart(m, f.unit) || verifier_word(m, c, id))
         && !free_turns(m, f)
+}
+
+pkg fn verifier_arithmetic(m: source.syntax.Module, f: source.syntax.Function) -> bool {
+    let unit = view m.units[int.widen(f.unit)]
+    f.noalloc
+        && f.visibility == source.syntax.MODULE
+        && unit.package == CORE_PACKAGE
+        && unit.name == "core.verify_ed"
+}
+
+// A destructuring let is a one-arm match. Only a word selected from a
+// two-word intrinsic, optionally masked, can move within this work row.
+fn verifier_word(m: source.syntax.Module, c: Checked, id: u64) -> bool {
+    let f = view m.functions[id]
+    if !verifier_arithmetic(m, f)
+        || inline_unread(m, c, id)
+        || !small_leaf_signature(m, c, id)
+        || !word_only_signature(c, id) {
+        return false
+    }
+    let Block(stmts: start, tail: Some(x), ..) = source.syntax.expr(m, f.body) else {
+        return false
+    }
+    let Match(subject: pair, arms: arms, ..) = source.syntax.expr(m, x) else {
+        return false
+    }
+    let kind = c.kind[int.widen(pair.index)]
+    if start.len != 0
+        || arms.len != 1
+        || (kind != SUB_BORROW && kind != ADD_CARRY && kind != MUL_WIDE) {
+        return false
+    }
+    let arm = m.arms[low(arms)]
+    let Block(stmts: rest, tail: Some(y), ..) = source.syntax.expr(m, arm.body) else {
+        return false
+    }
+    if arm.guard != None || rest.len != 0 {
+        return false
+    }
+    let Call(args: args, ..) = source.syntax.expr(m, pair) else {
+        return false
+    }
+    for i in low(args) .. high(args) {
+        let at: u64 = int.widen(m.args[i].value.index)
+        if !c.constant[at] && c.kind[at] != LOCAL {
+            return false
+        }
+    }
+    if let Binary(op: op, left: a, right: b, ..) = source.syntax.expr(m, y) {
+        return op == source.syntax.BIT_AND
+            && c.kind[int.widen(a.index)] == LOCAL
+            && c.constant[int.widen(b.index)]
+    }
+    c.kind[int.widen(y.index)] == LOCAL
 }
 
 // Whether calls in `f` can be lowered as their callees' bodies.
 pkg fn embeds_calls(m: source.syntax.Module, f: source.syntax.Function) -> bool {
-    !f.secret_fn && !f.private_kernel && !charged_apart(m, f.unit)
+    !f.secret_fn && !f.private_kernel && (!charged_apart(m, f.unit) || verifier_arithmetic(m, f))
 }
 
 // The library units whose functions the target replaces, or counts the work of, by name.
@@ -1315,10 +1374,22 @@ fn inline_value(m: source.syntax.Module, c: Checked, t: u32, mut words: u64) -> 
     true
 }
 
+type SliceUse: plain + key = OrdinaryUse | BindSlice | ReadSlice | CloneSlice
+
 fn inline_expr(
     m: source.syntax.Module,
     c: Checked,
     e: source.syntax.ExprId,
+    mut budget: InlineBudget,
+) -> bool {
+    inline_operand(m, c, e, OrdinaryUse, mut budget)
+}
+
+fn inline_operand(
+    m: source.syntax.Module,
+    c: Checked,
+    e: source.syntax.ExprId,
+    use: SliceUse,
     mut budget: InlineBudget,
 ) -> bool {
     let at: u64 = int.widen(e.index)
@@ -1349,7 +1420,12 @@ fn inline_expr(
                 false
             }
         }
-        Name(..) => c.kind[at] == LOCAL || c.kind[at] == CONSTANT,
+        Name(..) => {
+            if c.kind[at] != LOCAL {
+                return c.kind[at] == CONSTANT
+            }
+            use == ReadSlice || use == CloneSlice || !list.contains(budget.slices, c.target[at])
+        }
         Moved(mode: mode, operand: x, ..) => {
             let mut words = INLINE_WORDS
             let allowed = if mode == source.syntax.VIEW {
@@ -1502,7 +1578,7 @@ fn inline_expr(
         Return(value: None, ..) => true,
         Try(value: x, ..) => inline_expr(m, c, x, mut budget),
         Call(callee: f, args: args, ..) => {
-            ty != types.NEVER && inline_call(m, c, at, f, args, mut budget)
+            ty != types.NEVER && inline_call(m, c, at, f, args, use, mut budget)
         }
         source.syntax.Literal(..)
             | source.syntax.Name(..)
@@ -1687,6 +1763,20 @@ fn inline_stmt(m: source.syntax.Module, c: Checked, s: u64, mut budget: InlineBu
         Let(name: n, mutable: mutable, value: x, ..) => {
             budget.at = x.index
             let mut words = INLINE_WORDS
+            if c.kind[int.widen(x.index)] == LIST_SLICE
+                && !inline_gives_slice(m, c, budget.current) {
+                let local = c.binds[s]
+                if mutable
+                    || local == NONE
+                    || c.local_binding[int.widen(local)] != Immutable
+                    || c.local_ty[int.widen(local)] != c.types[int.widen(x.index)]
+                    || spelled(m, n, "_")
+                    || !inline_operand(m, c, x, BindSlice, mut budget) {
+                    return false
+                }
+                ir.push(mut budget.slices, local)
+                return true
+            }
             !spelled(m, n, "_")
                 && (
                     inline_held(m, c, c.local_ty[int.widen(c.binds[s])], budget.lent, mut words)
@@ -1745,6 +1835,7 @@ fn inline_path(
         Name(
             ..,
         ) if written => return c.kind[at] == LOCAL
+            && !list.contains(budget.slices, c.target[at])
             && (
                 inline_place(m, c, c.types[at])
                     || budget.lent && inline_owner(m, c, c.types[at])
@@ -1803,12 +1894,55 @@ fn inline_path(
     }
 }
 
+fn inline_list_input(
+    m: source.syntax.Module,
+    c: Checked,
+    id: u64,
+    x: source.syntax.ExprId,
+) -> bool {
+    if id >= list.len(m.functions) {
+        return false
+    }
+    let at: u64 = int.widen(x.index)
+    if c.kind[at] != LOCAL || !is_list(c, c.types[at]) || !inline_live_input(m, c, x, id) {
+        return false
+    }
+    let local: u64 = int.widen(c.target[at])
+    c.signatures[id].modes[local - int.widen(c.local_base[id])] == source.syntax.PLAIN
+        && c.local_binding[local] == Immutable
+}
+
+// A wide constructor can fill its local inline array from a lent list. Neither
+// the loads nor the stores may be treated as infallible.
+fn inline_lane_copy(
+    m: source.syntax.Module,
+    c: Checked,
+    id: u64,
+    args: source.syntax.Range,
+) -> bool {
+    if id >= list.len(m.functions) || !m.functions[id].noalloc || !inline_wide(m, c, id) {
+        return false
+    }
+    let x = arg(m, args, 0).value
+    if args.len == 2 {
+        return inline_list_input(m, c, id, x)
+    }
+    let at: u64 = int.widen(x.index)
+    args.len == 3
+        && arg(m, args, 0).mode == source.syntax.MUT
+        && c.kind[at] == LOCAL
+        && is_inline(c, c.types[at])
+        && int.widen(c.target[at])
+            >= int.widen(c.local_base[id]) + list.len(c.signatures[id].params)
+}
+
 fn inline_call(
     m: source.syntax.Module,
     c: Checked,
     at: u64,
     callee: source.syntax.ExprId,
     args: source.syntax.Range,
+    use: SliceUse,
     mut budget: InlineBudget,
 ) -> bool {
     let kind = c.kind[at]
@@ -1880,7 +2014,20 @@ fn inline_call(
                 || kind == SET_WORD_LE
                 || kind == LIST_POP
                 || kind == COLUMNS_GET
-                || kind == LIST_SLICE && budget.lent && inline_gives_slice(m, c, budget.current)
+                || kind == LIST_SLICE
+                    && budget.lent
+                    && (
+                        inline_gives_slice(m, c, budget.current)
+                            || (use == BindSlice || use == CloneSlice)
+                                && inline_list_input(m, c, budget.current, arg(m, args, 0).value)
+                    )
+                || kind == LANES_CALL && budget.lent && inline_lane_copy(m, c, budget.current, args)
+                || kind == CLONE
+                    && budget.lent
+                    && budget.current < list.len(m.functions)
+                    && !m.functions[budget.current].noalloc
+                    && is_list(c, c.types[at])
+                    && inline_list(m, c, c.types[at])
                 || kind == FLOAT_TO_INT
                 || kind == ILOG2
                 || kind == DIV_WIDE
@@ -1903,7 +2050,7 @@ fn inline_call(
     }
     budget.fails = budget.fails || checked || indirect_call
     let mut words = INLINE_WORDS
-    let result_ok = if c.types[at] == types.UNIT {
+    let result_ok = if c.types[at] == types.UNIT || kind == LANES_CALL {
         true
     } else if kind == LIST_SLICE {
         inline_lent(m, c, c.types[at])
@@ -1952,7 +2099,21 @@ fn inline_call(
                     && a.mode == source.syntax.TAKE
                     && types.plain(m, c.tys, c.field_ty, c.types[int.widen(a.value.index)])
                 || a.mode == source.syntax.TAKE && inline_whole(m, c, a.value, budget)
-            whole && inline_expr(m, c, a.value, mut budget)
+            let operand = if i == 0 && a.mode == source.syntax.PLAIN {
+                if kind == CLONE {
+                    CloneSlice
+                } else if kind == WORD_LE
+                    || kind == WORD_BE
+                    || kind == LIST_LEN
+                    || kind == LIST_IS_EMPTY {
+                    ReadSlice
+                } else {
+                    OrdinaryUse
+                }
+            } else {
+                OrdinaryUse
+            }
+            whole && inline_operand(m, c, a.value, operand, mut budget)
         }
         if !ok {
             return false

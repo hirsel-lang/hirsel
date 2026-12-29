@@ -1,0 +1,310 @@
+fn slice_hash_program() -> String {
+    #|fn hash32(rows: Bytes, row: u64) -> u64 noalloc {
+    #|    BACK {
+    #|    let part = list.slice(rows, row, row + 32)
+    #|    let a: u64 = list.word_le(part, 0)
+    #|    let b: u64 = list.word_le(part, 8)
+    #|    let c: u64 = list.word_le(part, 16)
+    #|    let d: u64 = list.word_le(part, 24)
+    #|    let (ah, al) = int.mul_wide(a ^ 17, b ^ 23)
+    #|    let (ch, cl) = int.mul_wide(c ^ 31, d ^ 47)
+    #|    ah ^ al ^ ch ^ cl
+    #|    }
+    #|}
+    #|fn probe(row: u64) -> u64 {
+    #|    let mut xs: Bytes = []
+    #|    for _ in 0u64 .. 33 { list.push(mut xs, 0) }
+    #|    hash32(xs, row)
+    #|}
+    #|
+}
+
+@test
+fn inline_slice_reads_keep_the_calls_steps_and_checked_sites() {
+    let source = slice_hash_program()
+    stands_as_its_call_would(source, "hash32", (17u64 * 23) ^ (31u64 * 47))
+    for back in ["", "return "] {
+        let (m, c, bodies) = wf_lower(swap(source, "BACK ", back))
+        let helper = wf_fn_index(m, "hash32")
+        assert(check.inline_shape(m, c, helper, true) == None)
+        assert((check.inlined(m, c, helper) == Some(true)) == (back == ""))
+        let probe = wf_fn_index(m, "probe")
+        assert(list.is_empty(calls_of(bodies[probe], helper)) == (back == ""))
+        for (
+            row,
+            want,
+        ) in [(2u64, int.widen::[u32, u64](direct.cause_code(ir.Bounds))), (RN_NONE, OVER)] {
+            let (value, status, _, live, _) = left_behind(bodies, probe, [row], RN_NONE)
+            assert(
+                value == None
+                    && status == want
+                    && live == 0, "\(back) row \(row): \(status), \(live)",
+            )
+        }
+    }
+}
+
+@test
+fn inline_slices_cannot_escape_or_outlive_their_backing_list() {
+    let src =
+        #|scoped type Held { bytes: View[Bytes] }
+        #|fn inside(xs: Bytes) -> u64 {
+        #|    let part = list.slice(xs, 0, 1)
+        #|    let held = Held(bytes: view part)
+        #|    list.len(held.bytes)
+        #|}
+        #|fn escaped(xs: Bytes) -> View[Bytes] in xs {
+        #|    let part = list.slice(xs, 0, 1)
+        #|    part
+        #|}
+        #|fn caller(mut xs: Bytes) -> u64 {
+        #|    let part = list.slice(xs, 0, 1)
+        #|    list.len(part)
+        #|}
+        #|fn deep(xs: List[String]) -> List[String] { clone(list.slice(xs, 0, 1)) }
+        #|fn copied(xs: Bytes) -> Bytes {
+        #|    let part = list.slice(xs, 0, 1)
+        #|    clone(part)
+        #|}
+        #|
+    let (m, c, _) = wf_lower(src)
+    for name in ["inside", "escaped", "caller", "deep"] {
+        assert(check.inlined(m, c, wf_fn_index(m, name)) == None, name)
+    }
+    assert(check.inlined(m, c, wf_fn_index(m, "copied")) == Some(true))
+    assert(twins(
+        swap(src, "    list.len(part)", "    list.clear(mut xs)\n    list.len(part)"),
+        src,
+        "`xs` is viewed",
+    ))
+    let store =
+        "fn save(xs: Bytes, mut dst: Bytes) -> u64 {\n    let part = list.slice(xs, 0, 1)\n    dst = part\n    list.len(dst)\n}\n"
+    assert(twins(
+        store,
+        swap(store, "dst = part", "dst = clone(part)"),
+        "cannot move out of a view",
+    ))
+}
+
+fn copy_array_program() -> String {
+    #|type Container = Array(List[u16]) | Small(Inline[u16, 16]) | Bitmap(List[u64]) | Run(List[u16])
+    #|fn small_array(xs: List[u16]) -> Container noalloc {
+    #|    let mut values: Inline[u16, 16] = [0; 16]
+    #|    inline.set_lanes(mut values, 0, (list.lanes(xs, 0) : Simd[u16, 8]))
+    #|    inline.set_lanes(mut values, 8, (list.lanes(xs, 8) : Simd[u16, 8]))
+    #|    Small(values)
+    #|}
+    #|fn copy_array(xs: List[u16], used: u64) -> Container {
+    #|    BACK if used <= 16 { small_array(xs) } else { Array(clone(list.slice(xs, 0, used))) }
+    #|}
+    #|fn probe(used: u64) -> u64 {
+    #|    let mut xs: List[u16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+    #|    let v = copy_array(xs, used)
+    #|    xs[0] = 100
+    #|    match v {
+    #|        Small(a) => int.widen(a[0]) + int.widen(a[15]),
+    #|        Array(a) => int.widen(a[0]) + int.widen(a[16]),
+    #|        Bitmap(..) | Run(..) => 0u64,
+    #|    }
+    #|}
+    #|
+}
+
+@test
+fn inline_owned_choice_preserves_bounds_charge_and_each_drop() {
+    let src = copy_array_program()
+    let plain = swap(src, "BACK ", "")
+    assert(twins(
+        swap(plain, "used: u64) -> Container {", "used: u64) -> Container noalloc {"),
+        plain,
+        "a `noalloc` function allocates here",
+    ))
+    for back in ["", "return "] {
+        let (m, c, bodies) = wf_lower(swap(src, "BACK ", back))
+        let helper = wf_fn_index(m, "copy_array")
+        let probe = wf_fn_index(m, "probe")
+        assert(check.inline_wide(m, c, helper) && check.inline_shape(m, c, helper, true) == None)
+        assert(list.is_empty(calls_of(bodies[probe], helper)) == (back == ""))
+        assert(choice_calls(m, bodies, "probe", "small_array") == 0)
+        let mut failed_clone = false
+        for room in [40u64, 48u64, 64u64, 80u64, 128u64, RN_NONE] {
+            let (small, _, _, live, _) = left_behind(bodies, probe, [16], room)
+            assert(live == 0)
+            let (large, status, _, held, _) = left_behind(bodies, probe, [17], room)
+            assert(held == 0)
+            if small == Some([17u64]) && large == None {
+                assert(status == 7)
+                failed_clone = true
+            }
+            if room == RN_NONE {
+                assert(small == Some([17u64]) && large == Some([18u64]))
+            }
+        }
+        assert(failed_clone)
+        let (value, status, _, live, _) = left_behind(bodies, probe, [18], RN_NONE)
+        assert(value == None && status == int.widen(direct.cause_code(ir.Bounds)) && live == 0)
+    }
+}
+
+@test
+fn inline_wide_overwrite_keeps_a_private_result_when_the_input_aliases() {
+    let src =
+        #|type Choice = Words(Inline[u64, 4]) | Data(Bytes)
+        #|fn turn(old: Choice) -> Choice {
+        #|    return match old {
+        #|        Words(a) => Words([a[3], a[2], a[1], a[0]]),
+        #|        Data(b) => Data(clone(b)),
+        #|    }
+        #|}
+        #|fn update(mut x: Choice) { x = turn(x) }
+        #|fn main() -> u64 {
+        #|    let mut x = Words([1, 2, 3, 4])
+        #|    update(mut x)
+        #|    match x { Words(a) => a[0] * 1000 + a[1] * 100 + a[2] * 10 + a[3], Data(..) => 0 }
+        #|}
+        #|
+    let (m, c, bodies) = wf_lower(src)
+    let b = view bodies[wf_fn_index(m, "update")]
+    assert(choice_calls(m, bodies, "update", "turn") == 1 && rn_slots(b) >= 5)
+    let ran = rn_start(c, bodies)
+    assert(ran.result == Some([4321u64]) && ran.leaked == 0)
+}
+
+fn prefix_program() -> String {
+    #|type Row = Simd[u8, 32]
+    #|type Table = Simd[u8, 16]
+    #|fn escape_mask(row: Row, table: Table) -> u64 noalloc {
+    #|    simd.bitmask(simd.eq(simd.swizzle(table, row & simd.splat(15)), row))
+    #|}
+    #|pub fn plain_prefix(row: Row, length: u64, table: Table) -> bool noalloc {
+    #|    escape_mask(row, table) & ((1u64 << length) - 1) == 0
+    #|}
+    #|fn via(f: fn(Row, u64, Table) -> bool noalloc, row: Row, length: u64, table: Table) -> bool {
+    #|    return f(row, length, table)
+    #|}
+    #|fn scan(xs: Bytes, at: u64, length: u64) -> bool {
+    #|    let row: Row = list.lanes(xs, at)
+    #|    let table: Table = simd.from([1, 0, 34, 0, 0, 0, 38, 0, 0, 9, 10, 0, 60, 13, 62, 0])
+    #|    plain_prefix(row, length, table)
+    #|}
+    #|fn opposite(row: Row, length: u64, table: Table) -> bool noalloc {
+    #|    !plain_prefix(row, length, table)
+    #|}
+    #|fn indirect(xs: Bytes, at: u64, length: u64) -> bool {
+    #|    let row: Row = list.lanes(xs, at)
+    #|    let f: fn(Row, u64, Table) -> bool noalloc = if length <= 32 { plain_prefix } else { opposite }
+    #|    via(f, row, length, simd.from([1, 0, 34, 0, 0, 0, 38, 0, 0, 9, 10, 0, 60, 13, 62, 0]))
+    #|}
+    #|fn snapshot(mut xs: Bytes) -> bool {
+    #|    let row: Row = list.lanes(xs, 0)
+    #|    let table: Table = simd.splat(38)
+    #|    let plain = plain_prefix(row, 32, table)
+    #|    xs[0] = 38
+    #|    plain && plain_prefix(row, 32, table) && !plain_prefix(list.lanes(xs, 0), 32, table)
+    #|}
+    #|fn write(mut xs: Bytes, row: Row, table: Table) -> bool noalloc {
+    #|    xs[0] = 38
+    #|    escape_mask(row, table) & 255 == 0
+    #|}
+    #|fn changing(mut xs: Bytes) -> bool {
+    #|    let row: Row = list.lanes(xs, 0)
+    #|    write(mut xs, row, simd.splat(38))
+    #|}
+    #|
+}
+
+@test
+fn inline_prefix_keeps_the_indirect_entry_and_the_checked_last_window() {
+    let (mut m, mut c, bodies) = wf_lower(prefix_program())
+    assert(lower.unlisted_reads(mut m, mut c) == "")
+    let scan = wf_fn_index(m, "scan")
+    let indirect = wf_fn_index(m, "indirect")
+    assert(choice_calls(m, bodies, "scan", "plain_prefix") == 0)
+    assert(choice_calls(m, bodies, "scan", "escape_mask") == 0)
+    assert(choice_calls(m, bodies, "indirect", "via") == 1)
+    assert(choice_calls(m, bodies, "changing", "write") == 1)
+    let via = view bodies[wf_fn_index(m, "via")]
+    let prefix = wf_fn_index(m, "plain_prefix")
+    assert(
+        bodies[prefix].blocks[0].params.len == 3 && every(returns_of(bodies[prefix]), 1),
+        graph.print(bodies[prefix]),
+    )
+    assert(branch_count(via) >= 1 && choice_calls(m, bodies, "via", "opposite") == 1)
+    let lowered = batch_compiled(bodies[scan])
+    let (portable, _) = encoded_body(lowered)
+    let v3 = encoded_v3(lowered)
+    assert(!list.is_empty(code_of(portable)))
+    // vpshufb, vpcmpeqb, vpmovmskb on the entire checked window.
+    let ops = ymm_opcodes(v3)
+    for op in [0x200u64, 0x174u64, 0x1D7u64] {
+        assert(list.contains(ops, op), listed(ops))
+    }
+    let mut data: Bytes = []
+    list.fill(mut data, 32, 65)
+    let mut vm = rn_vm()
+    vm.next = RN_HEAP + 4096 - 32
+    let h = rn_make_bytes(mut vm, data)
+    let start = rn_load(vm, h)
+    let lut = rn_make_bytes(mut vm, [1, 0, 34, 0, 0, 0, 38, 0, 0, 9, 10, 0, 60, 13, 62, 0])
+    let table = rn_load(vm, lut)
+    assert(start + 32 == RN_HEAP + 4096)
+    for pos in [0u64, 15u64, 16u64, 31u64, 32u64] {
+        if pos < 32 {
+            rn_put_byte(mut vm, start + pos, 38)
+        }
+        for length in 0u64 .. 33 {
+            let want: u64 = if pos < length {
+                0
+            } else {
+                1
+            }
+            assert(rn_body(mut vm, bodies, prefix, [start, table, length]) == Some([want]), "entry")
+            for f in [scan, indirect] {
+                assert(
+                    rn_body(mut vm, bodies, f, [h, 0, length])
+                        == Some([want]), "\(f) at \(pos), length \(length)",
+                )
+            }
+        }
+        if pos < 32 {
+            rn_put_byte(mut vm, start + pos, 65)
+        }
+    }
+    assert(rn_body(mut vm, bodies, indirect, [h, 0, 33]) == Some([0u64]))
+    assert(rn_body(mut vm, bodies, scan, [h, 1, 31]) == None)
+    assert(vm.status == int.widen(direct.cause_code(ir.Bounds)))
+    assert(rn_body(mut vm, bodies, scan, [h, 0, 64]) == None && vm.status == OVER)
+    let slot = rn_alloc_words(mut vm, [h])
+    assert(rn_body(mut vm, bodies, wf_fn_index(m, "snapshot"), [slot]) == Some([1u64]))
+    assert(rn_byte(vm, start) == 38)
+    rn_free(mut vm, slot)
+    rn_free(mut vm, table)
+    rn_free(mut vm, lut)
+    rn_free(mut vm, start)
+    rn_free(mut vm, h)
+    assert(map.is_empty(vm.live))
+}
+
+@test
+fn inline_verifier_carry_stays_in_the_original_work_row() {
+    for entry in ["fn main() -> u64 { 1 }\n", "fn main(_: Tasks) -> u64 waits { 1 }\n"] {
+        let mut m = inc_read_units([
+            ("core.verify_hash", ED25519_TEST_VERIFY_HASH),
+            ("core.verify_field", ED25519_TEST_VERIFY_FIELD),
+            ("core.verify_ed", ED25519_TEST_VERIFY_ED),
+            ("core.ed25519", ED25519_TEST_MODULE),
+            ("main", clone(entry)),
+        ])
+        let c = result.unwrap(check.check(mut m))
+        let bodies = result.unwrap(native.bodies(m, c, member.X86_64Linux))
+        let word = wf_fn_index(m, "thirty_eight")
+        let (why, _) = check.inline_refusal(m, c, word)
+        assert(check.inlined(m, c, word) != None, why)
+        for name in ["fe_add", "fe_sub", "fe_mul_into", "fe_sqr_into"] {
+            let f = wf_fn_index(m, name)
+            assert(list.is_empty(calls_of(bodies[f], word)), name)
+            assert(count_task_ticks(bodies[f]) == 0, name)
+        }
+        assert(check.inlined(m, c, wf_fn_index(m, "squares")) == None)
+    }
+}

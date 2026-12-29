@@ -1172,10 +1172,20 @@ fn gives_back(m: source.syntax.Module, e: source.syntax.ExprId, pos: u32, last: 
 // A call writes a wide owned result where it goes, so a body that only gives the result on
 // never holds it. A body standing in that call's place would hand over its words to store again.
 fn passes_result_on(m: source.syntax.Module, c: check.Checked, mut l: Lower, target: u64) -> bool {
-    let t = signature_of(c, mut l.program, target).result
+    let sig = signature_of(c, mut l.program, target)
+    let t = sig.result
     if l.at <= l.inline_row
         || !indirect_result(mut l, ir.narrow(target), words(m, c, t))
         || !needs_drop(m, c, mut l, t) {
+        return false
+    }
+    // An embedded arm joins on values. It has no caller result address to
+    // forward, and a call here would have to reload its private result.
+    if !list.is_empty(l.exits)
+        && check.inline_wide(m, c, target)
+        && list.len(sig.params) == 1
+        && sig.modes[0] == source.syntax.PLAIN
+        && vector_list(c, sig.params[0]) {
         return false
     }
     let caller = if list.is_empty(l.exits) {
@@ -1233,8 +1243,10 @@ fn profitable_inline(
                 left: VECTOR_LEAF_OPS,
                 at: body,
                 charged: l.program.tasks && facts & LEAF_FREE == 0,
+                mask: c.signatures[target].result == types.BOOL && vector_mask_inputs(m, c, target),
+                reduction: None,
             )
-            let n = match vector_leaf_cost(m, c, body, mut budget) {
+            let n = match vector_helper_cost(m, c, mut l, body, mut budget) {
                 Ok(n) => n,
                 Error(why) => {
                     if l.program.forward.trace {
@@ -1702,6 +1714,50 @@ type VectorBudget: plain {
     left: u64,
     at: source.syntax.ExprId,
     charged: bool,
+    mask: bool,
+    reduction: Option[u32],
+}
+
+fn vector_mask_inputs(m: source.syntax.Module, c: check.Checked, f: u64) -> bool {
+    let sig = view c.signatures[f]
+    if !m.functions[f].noalloc || !fits_inline_body(m, c, f, 32, 4) {
+        return false
+    }
+    let mut packet = false
+    for i in 0u64 .. list.len(sig.params) {
+        if sig.modes[i] != source.syntax.PLAIN {
+            return false
+        }
+        if types.simd_parts(c.tys, sig.params[i]) != None {
+            packet = true
+        } else if !types.is_integer(sig.params[i]) {
+            return false
+        }
+    }
+    packet
+}
+
+// Price at most one nested reduction against the same straight-line budget.
+fn vector_helper_cost(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    body: source.syntax.ExprId,
+    mut budget: VectorBudget,
+) -> Result[u64, String] {
+    let cost = vector_leaf_cost(m, c, body, mut budget)?
+    let Some(id) = budget.reduction else {
+        return Ok(cost)
+    }
+    let f: u64 = int.widen(id)
+    vector_helper(m, c, mut l, f)?
+    let inner = embedded_body(m, mut l.program, f)
+    if !vector_mask_inputs(m, c, f) {
+        return Error("vec_op_call")
+    }
+    budget.charged = l.program.tasks && !takes_no_step(m, c, mut l.program, f)
+    budget.mask = false
+    vector_leaf_cost(m, c, inner, mut budget)
 }
 
 fn vector_blocker(m: source.syntax.Module, c: check.Checked, e: source.syntax.ExprId) -> String {
@@ -1803,6 +1859,20 @@ fn vector_operand(
             vector_operand(m, c, b, mut budget)
         }
         Binary(op: op, left: a, right: b, ..) => {
+            if budget.mask
+                && types.is_integer(type_at(c, a))
+                && (
+                    op == source.syntax.EQ
+                        || op == source.syntax.NE
+                        || op == source.syntax.SHL
+                        || op == source.syntax.SHR
+                        || op == source.syntax.BIT_AND
+                        || op == source.syntax.BIT_OR
+                        || op == source.syntax.BIT_XOR
+                ) {
+                vector_operand(m, c, a, mut budget)?
+                return vector_operand(m, c, b, mut budget)
+            }
             if (types.is_integer(c.types[k]) || types.is_float(c.types[k]))
                 && (op == source.syntax.ADD || op == source.syntax.SUB || op == source.syntax.MUL) {
                 vector_operand(m, c, a, mut budget)?
@@ -1840,6 +1910,11 @@ fn vector_operand(
                     && !vector_conversion(c, t) {
                     return Error("vec_op_uncovered")
                 }
+            } else if budget.mask
+                && c.kind[k] == check.FUNCTION
+                && budget.reduction == None
+                && types.is_integer(c.types[k]) {
+                budget.reduction = Some(c.target[k])
             } else if c.kind[k] == check.RECORD {
                 check.vector_value(m, c, c.types[k], 0)?
             } else if c.kind[k] == check.LANES_CALL {
@@ -1949,9 +2024,11 @@ fn vector_leaf_cost(
         vector_operand(m, c, v, mut budget)?
     }
     if let Some(x) = tail {
-        if let Binary(..) = source.syntax.expr(m, x) && check.vector_scalar(type_at(c, x)) {
-            budget.at = x
-            return Error("vec_op_non_simd")
+        if !budget.mask && check.vector_scalar(type_at(c, x)) {
+            if let Binary(..) = source.syntax.expr(m, x) {
+                budget.at = x
+                return Error("vec_op_non_simd")
+            }
         }
         vector_operand(m, c, x, mut budget)?
     }
@@ -2842,6 +2919,15 @@ fn embeds(m: source.syntax.Module, c: check.Checked, mut l: Lower, target: u64) 
     let lifted = target >= nf && target - nf < list.len(c.lifted)
     if !lifted && target >= nf {
         return refuse_inline(mut l, "callee_not_local")
+    }
+    if l.law_caller < nf && check.verifier_arithmetic(m, m.functions[l.law_caller]) {
+        if lifted
+            || m.functions[target].unit != m.functions[l.law_caller].unit
+            || l.program.tasks && !pinned(m, l.program, target)
+            || leaf_facts(m, c, mut l.program, target) & (LEAF_EMBEDS | LEAF_FREE)
+                != (LEAF_EMBEDS | LEAF_FREE) {
+            return refuse_inline(mut l, "reserved_callee")
+        }
     }
     if is_view_ptr(mut l.program, target) {
         return refuse_inline(mut l, "callee_view_ptr_helper")
