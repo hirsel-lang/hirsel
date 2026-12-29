@@ -272,6 +272,14 @@ fn journal_slot_relay_tight_grants(
         slot_bytes,
     )
     let grant = view seat.grant
+    // Deliver a report before even requesting a binding. The lease round trip
+    // below must not lose the report pump or prevent the later park and wake.
+    result
+        .unwrap(conn.send(
+        seat.steps,
+        ReportSettled(grant.slot, store_key, 1u64, 0u64, false, 0u64, 0u64, 0u32),
+    ))
+    result.unwrap(conn.send(seat.bells, grant.slot))
     let (
         take lease_ack_tx,
         take _lease_ack_rx,
@@ -340,6 +348,18 @@ fn journal_slot_relay_tight_grants(
     result.unwrap(conn.send(seat.messages, SlotFrame(total, 1u64, take first)))
     let own = store.host_stream.SignAsk(store: store_key, generation: 7u64, epoch: 1u64, digest)
     result.unwrap(conn.send(seat.messages, SlotSign(take own, take own_answer_tx)))
+    let (
+        take overlap,
+        take refused,
+    ): (
+        core.Client[store.host_stream.SignAnswer],
+        Inbox[store.host_stream.SignAnswer],
+    ) = result.unwrap(conn.new(1u64, bytes store.host_stream.SIGN_ANSWER_BYTES))
+    let second = store.host_stream.SignAsk(store: store_key, generation: 8u64, epoch: 1u64, digest)
+    result.unwrap(conn.send(seat.messages, SlotSign(take second, take overlap)))
+    let Ok(SignRefused) = conn.receive(refused) else {
+        fail("overlapping sign displaced the held request")
+    }
     for _ in 1 .. 4u64 {
         let mut piece: Bytes = list.with_capacity(chunk)
         for _ in 0 .. chunk {
@@ -432,7 +452,7 @@ fn journal_slot_relay_tight_grants(
         Inbox[store.journal.SlotAck],
     ) = result.unwrap(conn.new(8u64, bytes 0u64))
     let mut asking = Some(take wake_ack_tx)
-    let due = std.clock.deadline_after_ms(host.mono_ns(time), 5000u64)
+    let due = std.clock.deadline_after_ms(host.mono_ns(clock), 5000u64)
     // The service reads the first seat's last reports on its own turn: until it
     // has, the answer is NoPark and hands the client back.
     while let Some(take answers) = replace(mut asking, None) {
@@ -454,7 +474,7 @@ fn journal_slot_relay_tight_grants(
         result.unwrap(conn.send(woken.messages, SlotLease(take ask, take answers, take reply_tx)))
         match conn.receive(reply_rx) {
             Ok(Leased(..)) => (),
-            Ok(NoPark(take back)) if host.mono_ns(time) < due => {
+            Ok(NoPark(take back)) if host.mono_ns(clock) < due => {
                 asking = Some(take back)
             },
             Ok(
@@ -1029,4 +1049,92 @@ fn store_control_keeps_its_journal_while_the_store_is_open(
     drop(take to)
     result.unwrap(result.unwrap(task.join(take control)))
     Ok(())
+}
+
+@test
+fn journal_slot_leased_admitted_acked(n: Net, c: Clock, tasks: Tasks) waits {
+    let (take child, take peer) = slot_law_pair(n, c)
+    let (take reader, take _unused) = net.split(take child)
+    let (take _other, take writer) = net.split(take peer)
+    let mut wire = take writer
+    let (routes, inbox): (Sender[SeatRoute], Receiver[SeatRoute]) = channel.new(2)
+    let (
+        take answers,
+        take acks,
+    ): (
+        core.Client[store.journal.SlotAck],
+        Inbox[store.journal.SlotAck],
+    ) = result.unwrap(conn.new(2, bytes 0))
+    let (
+        take lease,
+        take leased,
+    ): (
+        core.Client[store.host_stream.SlotLeaseReply],
+        Inbox[store.host_stream.SlotLeaseReply],
+    ) = result.unwrap(conn.new(1, bytes 0))
+    let (
+        take admit,
+        take admitted,
+    ): (
+        core.Client[store.host_stream.SlotLeaseReply],
+        Inbox[store.host_stream.SlotLeaseReply],
+    ) = result.unwrap(conn.new(1, bytes 0))
+    result.unwrap(channel.send(routes, RouteLease(take answers, take lease)))
+    result.unwrap(channel.send(routes, RouteAdmit(take admit)))
+    drop(take routes)
+    let pump = task.spawn(
+        tasks,
+        bytes SLOT_DECISION_PUMP_BYTES,
+        take reader,
+        take inbox,
+        receive_acks,
+    )
+    let co: std.codec.Codec[JournalDecision] = std.codec.of()
+    let tag = store.host_stream.TagBytes(octets: [0u8; 64], len: 0)
+    assert(journal_write(mut wire, co, Answered(WireLeased(3, 7, tag)), SLOT_DECISION_BYTES))
+    assert(journal_write(mut wire, co, Answered(WireAdmitted), SLOT_DECISION_BYTES))
+    for seq in 7u64 .. 9 {
+        assert(journal_write(mut wire, co, Acked(SlotAcked(seq, seq)), SLOT_DECISION_BYTES))
+    }
+    drop(take wire)
+    let Ok(Leased(3, 7, _)) = conn.receive(leased) else {
+        fail("missing lease")
+    }
+    let Ok(Admitted) = conn.receive(admitted) else {
+        fail("missing admission")
+    }
+    for seq in 7u64 .. 9 {
+        let Ok(SlotAcked(through, _)) = conn.receive(acks) else {
+            fail("lost lease answer client")
+        }
+        assert(through == seq)
+    }
+    result.unwrap(task.join(take pump))
+}
+
+@test
+fn journal_slot_rejection_is_written_before_teardown(n: Net, c: Clock, tasks: Tasks) waits {
+    let (take child, take peer) = slot_law_pair(n, c)
+    let (take reader, take _unused) = net.split(take child)
+    let (take _other, take writer) = net.split(take peer)
+    let (ready, decisions): (Sender[DecisionFeed], Receiver[DecisionFeed]) = channel.new(1)
+    let (done, ended): (Sender[()], Receiver[()]) = channel.new(1)
+    let pump = task.spawn(
+        tasks,
+        bytes SLOT_DECISION_PUMP_BYTES,
+        take writer,
+        take decisions,
+        take done,
+        send_decisions,
+    )
+    result.unwrap(channel.send(ready, FeedRejected(SlotLatched(Superseded))))
+    result.unwrap(channel.receive(ended))
+    let _ = std.task.cancel_join(take pump)
+    let mut wire = take reader
+    let co: std.codec.Codec[JournalDecision] = std.codec.of()
+    let Some(
+        Acked(SlotLatched(Superseded)),
+    ) = journal_read(mut wire, co, SLOT_DECISION_BYTES) else {
+        fail("missing final rejection")
+    }
 }

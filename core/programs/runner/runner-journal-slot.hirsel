@@ -11,6 +11,7 @@ type JournalDecision: codec + send =
 
 type DecisionFeed: send =
     FeedAnswer(store.host_stream.LeaseWire)
+    | FeedRejected(store.journal.SlotAck)
     | FeedAcks(Option[store.journal.SlotAck], Inbox[store.journal.SlotAck])
 
 const SLOT_HEADER_BYTES: u64 = 2048
@@ -139,26 +140,42 @@ fn relay_frames(
     mut answers: WriteHalf,
     co: std.codec.Codec[JournalData],
     maximum: u64,
-) waits {
+) -> bool waits {
     let answer_co: std.codec.Codec[store.host_stream.SignAnswer] = std.codec.of()
     loop forever {
-        match journal_read(mut r, co, SLOT_HEADER_BYTES) {
-            Some(Frame(width, seq)) => {
+        // The child's report stream drains independently after a clean data
+        // close. A truncated or invalid header must still abort the relay.
+        let mut header: Bytes = list.with_capacity(4)
+        match std.net.read_exact_to(mut r, mut header, 4, Never) {
+            Ok(EmptyEof) => return true,
+            Ok(Complete) => (),
+            Ok(ShortEof) | Error(_) => return false,
+        }
+        let mut cursor = std.cursor.new(header)
+        let Ok(size) = std.cursor.take_len(mut cursor, U32Le, SLOT_HEADER_BYTES) else {
+            return false
+        }
+        let mut body: Bytes = list.with_capacity(size)
+        if !read_exact(mut r, mut body, size, Never) {
+            return false
+        }
+        match std.codec.decode(co, body) {
+            Ok(Frame(width, seq)) => {
                 if width < 16 || width > maximum {
-                    break
+                    return false
                 }
                 let mut raw: Bytes = list.new()
                 if let Error(_) = list.try_reserve(mut raw, width) {
-                    break
+                    return false
                 }
                 if !read_exact(mut r, mut raw, width, Never) {
-                    break
+                    return false
                 }
                 if let Error(_) = store.host_stream.transfer_frame(local_slot, raw, seq) {
-                    break
+                    return false
                 }
             },
-            Some(Sign(place, generation, epoch, digest)) => {
+            Ok(Sign(place, generation, epoch, digest)) => {
                 let ask = store.host_stream.SignAsk(store: place, generation, epoch, digest)
                 let answer = sign_answer(id, signer, ask)
                 if !journal_write(
@@ -167,17 +184,17 @@ fn relay_frames(
                     answer,
                     store.host_stream.SIGN_ANSWER_BYTES,
                 ) {
-                    break
+                    return false
                 }
             },
-            None
-                | Some(
+            Error(_)
+                | Ok(
                     runner.Bind(..)
                         | runner.Frame(..)
                         | runner.Lease(..)
                         | Admit(..)
                         | runner.Sign(..),
-                ) => break,
+                ) => return false,
         }
     }
 }
@@ -276,7 +293,9 @@ fn receive_frames(take work: ReceiveFrames) waits {
         }
         match relay_wake(local_slot, id, claim, prefix, mut r, co, ready, binding) {
             WakeAdmitted => {
-                relay_frames(local_slot, id, signer, mut r, mut answers, co, maximum)
+                if relay_frames(local_slot, id, signer, mut r, mut answers, co, maximum) {
+                    return
+                }
                 break
             },
             WakeRefused => {
@@ -296,14 +315,16 @@ fn receive_frames(take work: ReceiveFrames) waits {
                 let started = if let SlotGranted(inc, _) = first {
                     channel.try_send(binding, SlotBinding(store: id, epoch, inc))
                 } else {
-                    let _ = channel.send(ready, FeedAcks(Some(take first), take acks))
-                    // try_send-drop-ok: requester-owned ack; failure means it gave up
-                    let _ = channel.try_send(done, ())
+                    // Only the decision pump can signal completion after this
+                    // handoff. Its write must finish before the socket closes.
+                    let _ = channel.send(ready, FeedRejected(take first))
                     return
                 }
                 if let Ok(()) = started {
                     let _ = channel.send(ready, FeedAcks(Some(take first), take acks))
-                    relay_frames(local_slot, id, signer, mut r, mut answers, co, maximum)
+                    if relay_frames(local_slot, id, signer, mut r, mut answers, co, maximum) {
+                        return
+                    }
                 }
             }
         }
@@ -321,17 +342,10 @@ fn receive_reports(
     let mut r = take input
     let co: std.codec.Codec[store.host_stream.SlotReport] = std.codec.of()
     let mut reporter = store.host_stream.slot_reporter(local_slot)
-    let mut active: Option[SlotBinding] = None
+    let Ok(take a) = channel.receive(binding) else {
+        return
+    }
     while let Some(take report) = journal_read(mut r, co, SLOT_REPORT_BYTES) {
-        if let None = active {
-            let Ok(take found) = channel.try_receive(binding) else {
-                break
-            }
-            active = Some(take found)
-        }
-        let Some(a) = active else {
-            break
-        }
         if !store.host_stream.transfer_report(
             local_slot,
             mut reporter,
@@ -361,6 +375,10 @@ fn send_decisions(
                     break
                 }
                 continue
+            },
+            FeedRejected(take ack) => {
+                let _ = journal_write(mut w, co, Acked(take ack), SLOT_DECISION_BYTES)
+                break
             },
             FeedAcks(take first, take acks) => (take first, take acks),
         }
@@ -503,6 +521,9 @@ pub fn export_journal_slot(take work: ExportSlot) waits {
     if let Ok(()) = channel.send(admission, true) {
         let _ = channel.receive(ended)
     }
+    let _ = std.task.cancel_join(take data_task)
+    let _ = std.task.cancel_join(take report_task)
+    let _ = std.task.cancel_join(take ack_task)
 }
 
 fn write_exact(mut output: WriteHalf, body: Bytes, until: Until) -> bool waits {
@@ -610,7 +631,12 @@ fn send_frames(
             SlotServe(..) => (),
             SlotSign(take ask, take reply) => {
                 if remaining > 0 {
-                    held = Some((take ask, take reply))
+                    if option.is_some(held) {
+                        // try_send-drop-ok: requester-owned reply; failure means it gave up
+                        let _ = conn.try_send(reply, SignRefused)
+                    } else {
+                        held = Some((take ask, take reply))
+                    }
                 } else if !write_sign(mut w, co, signs, take ask, take reply) {
                     return
                 }

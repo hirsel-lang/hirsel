@@ -189,18 +189,6 @@ fn cut_remove_channel(items: List[Bytes], target: Bytes) -> List[Bytes] {
     take kept
 }
 
-fn cut_append_inflight(mut channels: List[ChannelLog], from: Bytes, take body: Bytes) {
-    for i in 0u64 .. list.len(channels) {
-        if channels[i].from == from {
-            list.push(mut channels[i].messages, take body)
-            return
-        }
-    }
-    let mut messages: List[Bytes] = list.new()
-    list.push(mut messages, take body)
-    list.push(mut channels, ChannelLog(from: clone(from), messages: take messages))
-}
-
 fn cut_watermark(marks: Inline[CutEpoch, 4], owner: Inline[u8, 16]) -> Option[u64] noalloc {
     for i in 0u64 .. CUT_GROUP_MAX_WATERMARKS {
         if let Some(mark) = marks[i] {
@@ -253,6 +241,7 @@ type CutMemberEvent: send =
     EvRequest(CutRequest)
     | EvMarker(Bytes, ActiveCutEpoch, Inline[u8, 32])
     | EvMessage(Bytes, CutEpoch, Bytes)
+    | EvUndelivered(ActiveCutEpoch, u64)
     | EvAbandon(ActiveCutEpoch)
     | EvExpire
     | EvRoute(Bytes)
@@ -260,6 +249,7 @@ type CutMemberEvent: send =
 
 type CutMemberOutcome: send =
     OutNone
+    | OutRecorded(ActiveCutEpoch, u64)
     | OutBegun(ActiveCutEpoch, Inline[u8, 32], u64, Option[ShardCut], bool)
     | OutDone(ShardCut, bool)
     | OutReplay(ShardCut, bool)
@@ -440,56 +430,40 @@ fn cut_member_record(
     from: Bytes,
     body: Bytes,
 ) -> Result[CutMemberOutcome, store.Error] {
-    let CutMemberRow(
-        stamp: stamp,
-        watermarks: marks,
-        open: take maybe_open,
-        last_cut: take prev_last,
-    ) = take row
-    let Some(take st) = take maybe_open else {
-        return Ok(OutNone)
-    }
-    let CutMemberOpen(
-        epoch: ep,
-        roster_digest: digest,
-        deadline_ms: deadline,
-        at: at,
-        unmarked: take unmarked,
-        recorded: take old_recorded,
-        full: was_full,
-    ) = take st
-    let mut recorded = take old_recorded
-    let mut full = was_full
-    if !full {
-        let mut candidate = clone(recorded)
-        cut_append_inflight(mut candidate, from, clone(body))
-        let probe = SlotLeaf(ShardCut(
-            key: clone(env.key),
-            at,
-            inflight: InflightLog(channels: clone(candidate)),
-        ))
-        if cut_answer_fits(probe, cut_answer_bound()) {
-            recorded = take candidate
-        } else {
-            full = true
+    let mut current = take row
+    let mut outcome = OutNone
+    if let Some(mut st) = current.open {
+        if !st.full {
+            // Every inbound channel already has a log. The list count is fixed
+            // width, so only the new Bytes value increases the encoded size.
+            let probe = SlotLeaf(ShardCut(
+                key: clone(env.key),
+                at: st.at,
+                inflight: InflightLog(channels: replace(mut st.recorded, list.new())),
+            ))
+            let room = int.saturating_sub(cut_answer_bound(), list.len(body) + 4)
+            let fits = cut_answer_fits(probe, room)
+            let SlotLeaf(
+                ShardCut(inflight: InflightLog(channels: take channels), ..),
+            ) = take probe else {
+                fail("expected a leaf")
+            }
+            st.recorded = take channels
+            if fits {
+                for i in 0 .. list.len(st.recorded) {
+                    if st.recorded[i].from == from {
+                        list.push(mut st.recorded[i].messages, clone(body))
+                        outcome = OutRecorded(st.epoch, i)
+                        break
+                    }
+                }
+            } else {
+                st.full = true
+            }
         }
     }
-    let open = CutMemberOpen(
-        epoch: ep,
-        roster_digest: digest,
-        deadline_ms: deadline,
-        at,
-        unmarked: take unmarked,
-        recorded: take recorded,
-        full,
-    )
-    store.put(
-        mut tx,
-        env.state_table,
-        0u8,
-        CutMemberRow(stamp, watermarks: marks, open: Some(take open), last_cut: take prev_last),
-    )?
-    Ok(OutNone)
+    store.put(mut tx, env.state_table, 0u8, current)?
+    Ok(take outcome)
 }
 
 type CutOpenView: send {
@@ -710,7 +684,9 @@ fn cut_member_on_message_tx(
                 if unmarked {
                     return cut_member_record(mut tx, env, take current, from, body)
                 }
-                store.put(mut tx, env.state_table, 0u8, current)?
+                if option.is_some(stamp) {
+                    store.put(mut tx, env.state_table, 0u8, current)?
+                }
                 return Ok(OutNone)
             },
         }
@@ -724,11 +700,8 @@ fn cut_member_on_message_tx(
 fn cut_member_event_tx(
     mut tx: store.Tx,
     env: CutMemberEnv,
+    take row: CutMemberRow,
 ) -> Result[CutMemberOutcome, store.Error] {
-    let row = match store.fetch(tx, env.state_table, 0u8)? {
-        Some(take r) => take r,
-        None => cut_member_empty_row(),
-    }
     match view env.event {
         EvRequest(req) => cut_member_on_request(mut tx, env, take row, req),
         EvMarker(
@@ -741,6 +714,20 @@ fn cut_member_event_tx(
             stamp,
             body,
         ) => cut_member_on_message_tx(mut tx, env, take row, from, stamp, body),
+        EvUndelivered(epoch, i) => {
+            let mut current = take row
+            if let Some(mut st) = current.open {
+                if !cut_epoch_same(st.epoch, epoch)
+                    || i >= list.len(st.recorded)
+                    || option.is_none(list.pop(mut st.recorded[i].messages)) {
+                    return Error(Missing("cut delivery"))
+                }
+            } else {
+                return Error(Missing("cut delivery"))
+            }
+            store.put(mut tx, env.state_table, 0u8, current)?
+            Ok(OutNone)
+        },
         EvAbandon(epoch) => {
             let Some(st) = cut_open_view(row, b"") else {
                 return Ok(OutNone)
@@ -787,14 +774,18 @@ fn cut_member_tx(
     mut tx: store.Tx,
     env: CutMemberEnv,
 ) -> Result[(CutMemberOutcome, CutEpoch, CutEpoch), store.Error] {
-    let prior_open = match store.fetch(tx, env.state_table, 0u8)? {
-        Some(row) => match view row.open {
-            Some(st) => Some(st.epoch),
-            None => None,
-        },
+    let row = match store.fetch(tx, env.state_table, 0u8)? {
+        Some(take r) => take r,
+        None => cut_member_empty_row(),
+    }
+    let prior_open = match view row.open {
+        Some(st) => Some(st.epoch),
         None => None,
     }
-    let outcome = cut_member_event_tx(mut tx, env)?
+    let outcome = cut_member_event_tx(mut tx, env, take row)?
+    if let OutRecorded(..) = view outcome {
+        return Ok((take outcome, prior_open, prior_open))
+    }
     let open = match store.fetch(tx, env.state_table, 0u8)? {
         Some(row) => match view row.open {
             Some(st) => Some(st.epoch),
@@ -817,7 +808,12 @@ fn cut_member_step(
     mut member: CutMember,
     take event: CutMemberEvent,
 ) -> Result[CutMemberOutcome, store.Error] waits {
-    let env = CutMemberEnv(
+    let env = cut_member_env(member, take event)
+    cut_member_apply(mut member, env)
+}
+
+fn cut_member_env(member: CutMember, take event: CutMemberEvent) -> CutMemberEnv {
+    CutMemberEnv(
         state_table: store.copy_env(member.state_table),
         positions_table: store.copy_env(member.positions_table),
         key: clone(member.key),
@@ -826,6 +822,12 @@ fn cut_member_step(
         ordered: cut_channels_ordered(member.inbound) && cut_channels_ordered(member.outbound),
         event: take event,
     )
+}
+
+fn cut_member_apply(
+    mut member: CutMember,
+    env: CutMemberEnv,
+) -> Result[CutMemberOutcome, store.Error] waits {
     let done = store.run(
         mut member.db,
         None,
@@ -961,15 +963,14 @@ pub fn cut_member_handle_request(
             Some(take shard) => Ok(cut_member_answer(take shard, false)),
             None => Ok(CutMemberWaiting),
         },
-        OutReplay(take shard, full) => Ok(cut_member_answer(take shard, full)),
-        OutDone(take shard, full) => {
+        OutReplay(take shard, full) | OutDone(take shard, full) => {
             cut_member_checkpoint_durable(mut member)?
             Ok(cut_member_answer(take shard, full))
         },
         OutPending => Ok(CutMemberWaiting),
         OutAbandoned => Ok(CutMemberAbandoned),
         OutRefused(r) => Ok(CutMemberRefused(r)),
-        runner.OutNone | runner.OutDropped(..) => Ok(CutMemberAbandoned),
+        runner.OutNone | runner.OutRecorded(..) | runner.OutDropped(..) => Ok(CutMemberAbandoned),
     }
 }
 
@@ -998,6 +999,7 @@ fn cut_member_settle(
             Ok(Some(take shard))
         },
         runner.OutNone
+            | runner.OutRecorded(..)
             | runner.OutReplay(..)
             | runner.OutPending
             | runner.OutDropped(..)
@@ -1036,13 +1038,28 @@ pub fn cut_member_on_epoched(
     }
     let Epoched(cut_epoch: stamp, body: take body) = take msg
     cut_member_expire(mut member)?
-    let outcome = cut_member_step(mut member, EvMessage(clone(from), stamp, clone(body)))
-        ?=> |_| Unavailable
+    let env = cut_member_env(member, EvMessage(clone(from), stamp, take body))
+    let outcome = cut_member_apply(mut member, env) ?=> |_| Unavailable
+    let recorded = if let OutRecorded(epoch, i) = view outcome {
+        Some((epoch, i))
+    } else {
+        None
+    }
     let completed = cut_member_settle(mut member, take outcome, send_marker)?
-    // `cut_member_step` records only pre-cut messages on unmarked channels. The callback runs
-    // after that transaction and always updates live application state, including post-cut
-    // messages on channels whose marker has already arrived.
-    deliver(mut member.db, from, body) ?=> |_| Failed
+    let EvMessage(_, _, body) = view env.event else {
+        fail("expected a message")
+    }
+    if let Error(_) = deliver(mut member.db, from, body) {
+        // The member is exclusively held across delivery. Only the append
+        // made by this call can be undone, even for equal adjacent messages.
+        if let Some((epoch, i)) = recorded {
+            if let Error(_) = cut_member_step(mut member, EvUndelivered(epoch, i)) {
+                member.open_deadline_ns = Some(0)
+                return Error(Unavailable)
+            }
+        }
+        return Error(Failed)
+    }
     Ok(take completed)
 }
 
