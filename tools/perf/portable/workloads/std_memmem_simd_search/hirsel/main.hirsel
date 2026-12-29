@@ -1,0 +1,654 @@
+const ACC_INIT: u64 = 0xcbf29ce484222325
+
+const MIX_MUL: u64 = 0x9e3779b97f4a7c15
+
+const MISS_TAG: u64 = 0xffffffffffffffff
+
+fn perf_ctl(d: Dir, dir: Option[String], command: String) -> Result[(), String] waits {
+    let Some(at) = dir else {
+        return Ok(())
+    }
+    let mut ctl = std.file.open(d, "\(at)/perf.ctl", Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    let mut ack = std.file.open(d, "\(at)/perf.ack", Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+fn counted(d: Dir, argv: Args, at: u64) -> Option[String] waits {
+    let Some(dir) = args.get(argv, at) else {
+        return None
+    }
+    if result.is_ok(std.dir.stat(d, "\(dir)/perf.ctl")) {
+        Some(clone(dir))
+    } else {
+        None
+    }
+}
+
+type Span {
+    start: u64,
+    end: u64,
+}
+
+type Pack {
+    payload: Bytes,
+    spans: List[Span],
+}
+
+fn word32(raw: Bytes, at: u64) -> u64 noalloc {
+    int.widen(list.word_le::[u32](raw, at))
+}
+
+fn parse_pack(raw: Bytes) -> Result[Pack, String] {
+    if list.len(raw) < 4 {
+        return Error("short pack header")
+    }
+    let count = word32(raw, 0)
+    let header_end = 4 + 4 * count
+    if header_end > list.len(raw) {
+        return Error("truncated pack length table")
+    }
+    let mut spans: List[Span] = list.with_capacity(count)
+    let mut off = 0u64
+    for i in 0u64 .. count {
+        let n = word32(raw, 4 + 4 * i)
+        let next = int.wrapping_add(off, n)
+        if next < off {
+            return Error("pack length overflow")
+        }
+        list.push(mut spans, Span(start: off, end: next))
+        off = next
+    }
+    if header_end + off != list.len(raw) {
+        return Error("pack payload size mismatch")
+    }
+    let mut payload: Bytes = list.with_capacity(off)
+    list.append(mut payload, list.slice(raw, header_end, list.len(raw)))
+    Ok(Pack(payload: take payload, spans: take spans))
+}
+
+fn load_pack(d: Dir, name: String) -> Result[Pack, String] waits {
+    let mut raw: Bytes = []
+    std.file.read_bounded(d, mut raw, clone(name), 33554432) ?=> |_| "cannot load \(name)"
+    parse_pack(raw)
+}
+
+fn mix(acc: u64, val: u64) -> u64 noalloc {
+    int.wrapping_mul(acc ^ val, MIX_MUL)
+}
+
+fn push_u64_le(mut out: Bytes, v: u64) {
+    let at = list.len(out)
+    list.fill(mut out, 8, 0)
+    list.set_word_le(mut out, at, v)
+}
+
+fn push_opt_u64(mut out: Bytes, found: Option[u64]) {
+    let raw = match found {
+        Some(at) => at,
+        None => MISS_TAG,
+    }
+    push_u64_le(mut out, raw)
+}
+
+fn fold_opt(acc: u64, found: Option[u64]) -> (u64, u64) noalloc {
+    match found {
+        Some(at) => (mix(acc, int.wrapping_add(at, 1)), 1u64),
+        None => (mix(acc, MISS_TAG), 0u64),
+    }
+}
+
+fn check(d: Dir) -> Result[(), String] waits {
+    let prose = load_pack(d, "prose.bin")?
+    let prose_n = load_pack(d, "prose.needles")?
+    let path = load_pack(d, "pathological.bin")?
+    let path_n = load_pack(d, "pathological.needles")?
+    let short = load_pack(d, "short.bin")?
+    let short_n = load_pack(d, "short.needles")?
+    let edge = load_pack(d, "edge.bin")?
+    let edge_n = load_pack(d, "edge.needles")?
+
+    let prose_text = string.from_utf8(clone(prose.payload)) ?=> |_| "prose is not utf-8"
+    let prose_n_text = string.from_utf8(clone(prose_n.payload)) ?=> |_| "prose needles not utf-8"
+    let short_text = string.from_utf8(clone(short.payload)) ?=> |_| "short is not utf-8"
+    let edge_text = string.from_utf8(clone(edge.payload)) ?=> |_| "edge is not utf-8"
+    let edge_n_text = string.from_utf8(clone(edge_n.payload)) ?=> |_| "edge needles not utf-8"
+
+    // 1. Prose oracle
+    let mut out_prose: Bytes = list.with_capacity(4194304)
+    let prose_bytes: List[u8] = [b'~', b'^', b'e', b'\n', b':', b'@']
+    let prose_strs: List[String] = ["~", "^", "e", "\n", ":", "@"]
+    for bi in 0u64 .. list.len(prose_bytes) {
+        let b = prose_bytes[bi]
+        let pat = prose_strs[bi]
+        for sp in prose.spans {
+            let hay = list.slice(prose.payload, sp.start, sp.end)
+            let shay = string.slice(prose_text, sp.start, sp.end)
+            push_opt_u64(mut out_prose, list.find_byte(hay, 0, list.len(hay), b))
+            push_opt_u64(mut out_prose, string.rfind(shay, pat))
+        }
+    }
+    for nsp in prose_n.spans {
+        let needle = list.slice(prose_n.payload, nsp.start, nsp.end)
+        let sneedle = string.slice(prose_n_text, nsp.start, nsp.end)
+        let search = list.prepare_bytes(needle)
+        for sp in prose.spans {
+            let hay = list.slice(prose.payload, sp.start, sp.end)
+            let shay = string.slice(prose_text, sp.start, sp.end)
+            let got = list.find_prepared(hay, 0, search)
+            // Verify one-shot find_bytes and string.find match find_prepared exactly.
+            if list.find_bytes(hay, 0, needle) != got || string.find(shay, 0, sneedle) != got {
+                return Error("find_bytes/string.find disagreed with find_prepared on prose")
+            }
+            push_opt_u64(mut out_prose, got)
+            push_opt_u64(mut out_prose, string.rfind(shay, sneedle))
+        }
+    }
+    let prose_hit_hays: List[u64] = [0, 1, 8, 9]
+    for hi in prose_hit_hays {
+        let sp = prose.spans[hi]
+        let hay = list.slice(prose.payload, sp.start, sp.end)
+        for nsp in prose_n.spans {
+            let needle = list.slice(prose_n.payload, nsp.start, nsp.end)
+            let m = list.len(needle)
+            let mut hits = list.byte_hits(needle)
+            let mut from = 0u64
+            let mut cnt = 0u64
+            while let Some(at) = list.next_hit(hay, needle, mut hits, from) {
+                push_u64_le(mut out_prose, at)
+                cnt += 1
+                from = at + m
+            }
+            push_u64_le(mut out_prose, cnt)
+        }
+    }
+    std.file.write(d, "hirsel.prose.offsets", out_prose) ?=> |_| "cannot write prose offsets"
+
+    // 2. Pathological oracle
+    let mut out_path: Bytes = list.with_capacity(1048576)
+    let path_bytes: List[u8] = [b'b', b'W', 0xfe, b'Z', b'a', 0x7f]
+    for b in path_bytes {
+        for sp in path.spans {
+            let hay = list.slice(path.payload, sp.start, sp.end)
+            push_opt_u64(mut out_path, list.find_byte(hay, 0, list.len(hay), b))
+            push_opt_u64(mut out_path, list.rfind_byte(hay, 0, list.len(hay), b))
+        }
+    }
+    for nsp in path_n.spans {
+        let needle = list.slice(path_n.payload, nsp.start, nsp.end)
+        let search = list.prepare_bytes(needle)
+        for sp in path.spans {
+            let hay = list.slice(path.payload, sp.start, sp.end)
+            let got = list.find_prepared(hay, 0, search)
+            if list.find_bytes(hay, 0, needle) != got {
+                return Error("find_bytes disagreed with find_prepared on pathological")
+            }
+            push_opt_u64(mut out_path, got)
+        }
+    }
+    let path_hit_hays: List[u64] = [0, 4, 8]
+    let path_hit_needles: List[u64] = [0, 1, 2, 4, 5, 6, 8, 9, 10, 24, 25, 26]
+    for hi in path_hit_hays {
+        let sp = path.spans[hi]
+        let hay = list.slice(path.payload, sp.start, sp.end)
+        for ni in path_hit_needles {
+            let nsp = path_n.spans[ni]
+            let needle = list.slice(path_n.payload, nsp.start, nsp.end)
+            let m = list.len(needle)
+            let mut hits = list.byte_hits(needle)
+            let mut from = 0u64
+            let mut cnt = 0u64
+            while let Some(at) = list.next_hit(hay, needle, mut hits, from) {
+                push_u64_le(mut out_path, at)
+                cnt += 1
+                from = at + m
+            }
+            push_u64_le(mut out_path, cnt)
+        }
+    }
+    std.file.write(d, "hirsel.pathological.offsets", out_path) ?=> |_| "cannot write path offsets"
+
+    // 3. Short headers oracle (all 131,072 buffers)
+    let mut out_short: Bytes = list.with_capacity(33554432)
+    let short_bytes: List[u8] = [b':', b'\n', b';', b'z', b'~', b'@']
+    let short_strs: List[String] = [":", "\n", ";", "z", "~", "@"]
+    for bi in 0u64 .. list.len(short_bytes) {
+        let b = short_bytes[bi]
+        let pat = short_strs[bi]
+        for sp in short.spans {
+            let hay = list.slice(short.payload, sp.start, sp.end)
+            let shay = string.slice(short_text, sp.start, sp.end)
+            push_opt_u64(mut out_short, list.find_byte(hay, 0, list.len(hay), b))
+            push_opt_u64(mut out_short, string.rfind(shay, pat))
+        }
+    }
+    for nsp in short_n.spans {
+        let needle = list.slice(short_n.payload, nsp.start, nsp.end)
+        let search = list.prepare_bytes(needle)
+        for sp in short.spans {
+            let hay = list.slice(short.payload, sp.start, sp.end)
+            push_opt_u64(mut out_short, list.find_prepared(hay, 0, search))
+        }
+    }
+    let mut ni = 0u64
+    while ni < list.len(short_n.spans) {
+        let nsp = short_n.spans[ni]
+        let needle = list.slice(short_n.payload, nsp.start, nsp.end)
+        let m = list.len(needle)
+        let template = list.byte_hits(needle)
+        for hi in 0u64 .. 4096 {
+            let sp = short.spans[hi]
+            let hay = list.slice(short.payload, sp.start, sp.end)
+            let mut hits = clone(template)
+            let mut from = 0u64
+            let mut cnt = 0u64
+            while let Some(at) = list.next_hit(hay, needle, mut hits, from) {
+                push_u64_le(mut out_short, at)
+                cnt += 1
+                from = at + m
+            }
+            push_u64_le(mut out_short, cnt)
+        }
+        ni += 2
+    }
+    std.file.write(d, "hirsel.short.offsets", out_short) ?=> |_| "cannot write short offsets"
+
+    // 4. Edge-case oracle
+    let mut out_edge: Bytes = list.with_capacity(1048576)
+    let edge_bytes: List[u8] = [b'a', b'b', b'c', b'z', b' ']
+    let edge_strs: List[String] = ["a", "b", "c", "z", " "]
+    for sp in edge.spans {
+        let hay = list.slice(edge.payload, sp.start, sp.end)
+        let shay = string.slice(edge_text, sp.start, sp.end)
+        let hlen = list.len(hay)
+        for bi in 0u64 .. list.len(edge_bytes) {
+            let b = edge_bytes[bi]
+            let pat = edge_strs[bi]
+            let fwd = list.find_byte(hay, 0, hlen, b)
+            let rev = string.rfind(shay, pat)
+            if list.rfind_byte(hay, 0, hlen, b) != rev {
+                return Error("rfind_byte disagreed with string.rfind on edge")
+            }
+            push_opt_u64(mut out_edge, fwd)
+            push_opt_u64(mut out_edge, rev)
+        }
+        for nsp in edge_n.spans {
+            let needle = list.slice(edge_n.payload, nsp.start, nsp.end)
+            let sneedle = string.slice(edge_n_text, nsp.start, nsp.end)
+            let m = list.len(needle)
+            let search = list.prepare_bytes(needle)
+            let starts: List[u64] = [0, hlen / 2, hlen]
+            for st in starts {
+                let got = list.find_prepared(hay, st, search)
+                if list.find_bytes(hay, st, needle) != got
+                    || string.find(shay, st, sneedle) != got {
+                    return Error("find_bytes/string.find disagreed on edge")
+                }
+                push_opt_u64(mut out_edge, got)
+            }
+            push_opt_u64(mut out_edge, string.rfind(shay, sneedle))
+            // Non-overlapping hit iteration (including empty needle)
+            let mut hits = list.byte_hits(needle)
+            let mut from = 0u64
+            let mut cnt = 0u64
+            if m == 0 {
+                while from <= hlen {
+                    let Some(at) = list.next_hit(hay, needle, mut hits, from) else {
+                        break
+                    }
+                    push_u64_le(mut out_edge, at)
+                    cnt += 1
+                    from = at + 1
+                }
+            } else {
+                while let Some(at) = list.next_hit(hay, needle, mut hits, from) {
+                    push_u64_le(mut out_edge, at)
+                    cnt += 1
+                    from = at + m
+                }
+            }
+            push_u64_le(mut out_edge, cnt)
+            // Overlapping hit iteration for non-empty needles
+            if m != 0 {
+                let mut ohits = list.byte_hits(needle)
+                let mut ofrom = 0u64
+                let mut ocnt = 0u64
+                while ofrom <= hlen {
+                    let Some(at) = list.next_hit(hay, needle, mut ohits, ofrom) else {
+                        break
+                    }
+                    push_u64_le(mut out_edge, at)
+                    ocnt += 1
+                    ofrom = at + 1
+                }
+                push_u64_le(mut out_edge, ocnt)
+            }
+        }
+    }
+    std.file.write(d, "hirsel.edge.offsets", out_edge) ?=> |_| "cannot write edge offsets"
+    Ok(())
+}
+
+fn run_byte_fwd(prose: Pack, path: Pack, short: Pack, mut out: Bytes) -> (u64, u64) {
+    let prose_bytes: List[u8] = [b'~', b'^', b'e', b'\n', b':', b'@']
+    let path_bytes: List[u8] = [b'b', b'W', 0xfe, b'Z', b'a', 0x7f]
+    let short_bytes: List[u8] = [b':', b'\n', b';', b'z', b'~', b'@']
+    let mut total_matches = 0u64
+    let mut units = 0u64
+    for _pass in 0u64 .. 4 {
+        for b in prose_bytes {
+            let mut acc = ACC_INIT
+            let mut m = 0u64
+            for sp in prose.spans {
+                let hay = list.slice(prose.payload, sp.start, sp.end)
+                let n = list.len(hay)
+                units += n
+                let (next_acc, hit) = fold_opt(acc, list.find_byte(hay, 0, n, b))
+                acc = next_acc
+                m += hit
+            }
+            total_matches += m
+            push_u64_le(mut out, acc)
+        }
+        for b in path_bytes {
+            let mut acc = ACC_INIT
+            let mut m = 0u64
+            for sp in path.spans {
+                let hay = list.slice(path.payload, sp.start, sp.end)
+                let n = list.len(hay)
+                units += n
+                let (next_acc, hit) = fold_opt(acc, list.find_byte(hay, 0, n, b))
+                acc = next_acc
+                m += hit
+            }
+            total_matches += m
+            push_u64_le(mut out, acc)
+        }
+        for b in short_bytes {
+            let mut acc = ACC_INIT
+            let mut m = 0u64
+            for sp in short.spans {
+                let hay = list.slice(short.payload, sp.start, sp.end)
+                let n = list.len(hay)
+                units += n
+                let (next_acc, hit) = fold_opt(acc, list.find_byte(hay, 0, n, b))
+                acc = next_acc
+                m += hit
+            }
+            total_matches += m
+            push_u64_le(mut out, acc)
+        }
+    }
+    (units, total_matches)
+}
+
+fn run_byte_rev(
+    prose_text: String,
+    prose_spans: List[Span],
+    short_text: String,
+    short_spans: List[Span],
+    mut out: Bytes,
+) -> (u64, u64) {
+    let prose_pats: List[String] = ["^", "~", "e", "\n", ":", "@"]
+    let short_pats: List[String] = [":", "\n", ";", "z", "~", "@"]
+    let mut total_matches = 0u64
+    let mut units = 0u64
+    for _pass in 0u64 .. 4 {
+        for pat in prose_pats {
+            let mut acc = ACC_INIT
+            let mut m = 0u64
+            for sp in prose_spans {
+                let hay = string.slice(prose_text, sp.start, sp.end)
+                units += sp.end - sp.start
+                let (next_acc, hit) = fold_opt(acc, string.rfind(hay, pat))
+                acc = next_acc
+                m += hit
+            }
+            total_matches += m
+            push_u64_le(mut out, acc)
+        }
+        for pat in short_pats {
+            let mut acc = ACC_INIT
+            let mut m = 0u64
+            for sp in short_spans {
+                let hay = string.slice(short_text, sp.start, sp.end)
+                units += sp.end - sp.start
+                let (next_acc, hit) = fold_opt(acc, string.rfind(hay, pat))
+                acc = next_acc
+                m += hit
+            }
+            total_matches += m
+            push_u64_le(mut out, acc)
+        }
+    }
+    (units, total_matches)
+}
+
+fn run_find_prepared(
+    pack: Pack,
+    needles: Pack,
+    first_needle: u64,
+    passes: u64,
+    per_search: bool,
+    mut out: Bytes,
+) -> (u64, u64) {
+    let mut total_matches = 0u64
+    let mut units = 0u64
+    let ncount = list.len(needles.spans)
+    for _ in 0u64 .. passes {
+        for ni in first_needle .. ncount {
+            let nsp = needles.spans[ni]
+            let needle = list.slice(needles.payload, nsp.start, nsp.end)
+            let search = list.prepare_bytes(needle)
+            let mut acc = ACC_INIT
+            let mut m = 0u64
+            for sp in pack.spans {
+                let hay = list.slice(pack.payload, sp.start, sp.end)
+                units += if per_search {
+                    1u64
+                } else {
+                    list.len(hay)
+                }
+                let (next_acc, hit) = fold_opt(acc, list.find_prepared(hay, 0, search))
+                acc = next_acc
+                m += hit
+            }
+            total_matches += m
+            push_u64_le(mut out, acc)
+        }
+    }
+    (units, total_matches)
+}
+
+fn run_hits_iter(
+    prose: Pack,
+    prose_n: Pack,
+    prose_indices: List[u64],
+    prose_templates: List[list.ByteHits],
+    short: Pack,
+    short_n: Pack,
+    short_indices: List[u64],
+    short_templates: List[list.ByteHits],
+    mut out: Bytes,
+) -> (u64, u64) {
+    let mut total_matches = 0u64
+    let mut units = 0u64
+    let prose_hays: List[u64] = [0, 1, 8, 9]
+    for k in 0u64 .. list.len(prose_indices) {
+        let nsp = prose_n.spans[prose_indices[k]]
+        let needle = list.slice(prose_n.payload, nsp.start, nsp.end)
+        let nlen = list.len(needle)
+        let template = prose_templates[k]
+        let mut acc = ACC_INIT
+        let mut m = 0u64
+        for hi in prose_hays {
+            let sp = prose.spans[hi]
+            let hay = list.slice(prose.payload, sp.start, sp.end)
+            units += list.len(hay)
+            let mut hits = clone(template)
+            let mut from = 0u64
+            while let Some(at) = list.next_hit(hay, needle, mut hits, from) {
+                m += 1
+                acc = mix(acc, int.wrapping_add(at, 1))
+                from = int.wrapping_add(at, nlen)
+            }
+            acc = mix(acc, MISS_TAG)
+        }
+        total_matches += m
+        push_u64_le(mut out, acc)
+    }
+    for k in 0u64 .. list.len(short_indices) {
+        let nsp = short_n.spans[short_indices[k]]
+        let needle = list.slice(short_n.payload, nsp.start, nsp.end)
+        let nlen = list.len(needle)
+        let template = short_templates[k]
+        let mut acc = ACC_INIT
+        let mut m = 0u64
+        for sp in short.spans {
+            let hay = list.slice(short.payload, sp.start, sp.end)
+            units += list.len(hay)
+            let mut hits = clone(template)
+            let mut from = 0u64
+            while let Some(at) = list.next_hit(hay, needle, mut hits, from) {
+                m += 1
+                acc = mix(acc, int.wrapping_add(at, 1))
+                from = int.wrapping_add(at, nlen)
+            }
+            acc = mix(acc, MISS_TAG)
+        }
+        total_matches += m
+        push_u64_le(mut out, acc)
+    }
+    (units, total_matches)
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let Some(row) = args.get(argv, 0) else {
+        return Error("missing operation")
+    }
+    if row == "check" {
+        return check(d)
+    }
+    let dir = counted(d, argv, 1)
+    let mut data: Bytes = list.with_capacity(4096)
+    list.fill(mut data, 4096, 1)
+    list.clear(mut data)
+
+    let (units, matches, ns) = match row {
+        "byte_fwd" => {
+            let prose = load_pack(d, "prose.bin")?
+            let path = load_pack(d, "pathological.bin")?
+            let short = load_pack(d, "short.bin")?
+            perf_ctl(d, dir, "enable\n")?
+            let begin = host.mono_ns(clock)
+            let (u, m) = run_byte_fwd(prose, path, short, mut data)
+            let elapsed = host.mono_ns(clock) - begin
+            perf_ctl(d, dir, "disable\n")?
+            (u, m, elapsed)
+        },
+        "byte_rev" => {
+            let prose = load_pack(d, "prose.bin")?
+            let short = load_pack(d, "short.bin")?
+            let prose_text = string.from_utf8(clone(prose.payload)) ?=> |_| "prose not utf-8"
+            let short_text = string.from_utf8(clone(short.payload)) ?=> |_| "short not utf-8"
+            perf_ctl(d, dir, "enable\n")?
+            let begin = host.mono_ns(clock)
+            let (u, m) = run_byte_rev(prose_text, prose.spans, short_text, short.spans, mut data)
+            let elapsed = host.mono_ns(clock) - begin
+            perf_ctl(d, dir, "disable\n")?
+            (u, m, elapsed)
+        },
+        "find_prose" => {
+            let prose = load_pack(d, "prose.bin")?
+            let needles = load_pack(d, "prose.needles")?
+            perf_ctl(d, dir, "enable\n")?
+            let begin = host.mono_ns(clock)
+            let (u, m) = run_find_prepared(prose, needles, 0, 2, false, mut data)
+            let elapsed = host.mono_ns(clock) - begin
+            perf_ctl(d, dir, "disable\n")?
+            (u, m, elapsed)
+        },
+        "find_pathological" => {
+            let path = load_pack(d, "pathological.bin")?
+            let needles = load_pack(d, "pathological.needles")?
+            perf_ctl(d, dir, "enable\n")?
+            let begin = host.mono_ns(clock)
+            let (u, m) = run_find_prepared(path, needles, 4, 1, false, mut data)
+            let elapsed = host.mono_ns(clock) - begin
+            perf_ctl(d, dir, "disable\n")?
+            (u, m, elapsed)
+        },
+        "find_short" => {
+            let short = load_pack(d, "short.bin")?
+            let needles = load_pack(d, "short.needles")?
+            perf_ctl(d, dir, "enable\n")?
+            let begin = host.mono_ns(clock)
+            let (u, m) = run_find_prepared(short, needles, 0, 1, true, mut data)
+            let elapsed = host.mono_ns(clock) - begin
+            perf_ctl(d, dir, "disable\n")?
+            (u, m, elapsed)
+        },
+        "hits_iter" => {
+            let prose = load_pack(d, "prose.bin")?
+            let prose_n = load_pack(d, "prose.needles")?
+            let short = load_pack(d, "short.bin")?
+            let short_n = load_pack(d, "short.needles")?
+            let prose_indices: List[u64] = [0, 1, 3, 4, 6, 7, 9, 10, 12, 13, 15, 16, 18, 19]
+            let mut prose_templates: List[list.ByteHits] = list.with_capacity(14)
+            for idx in prose_indices {
+                let nsp = prose_n.spans[idx]
+                list.push(
+                    mut prose_templates,
+                    list.byte_hits(list.slice(prose_n.payload, nsp.start, nsp.end)),
+                )
+            }
+            let short_indices: List[u64] = [0, 2, 4, 6, 8, 10, 12]
+            let mut short_templates: List[list.ByteHits] = list.with_capacity(7)
+            for idx in short_indices {
+                let nsp = short_n.spans[idx]
+                list.push(
+                    mut short_templates,
+                    list.byte_hits(list.slice(short_n.payload, nsp.start, nsp.end)),
+                )
+            }
+            perf_ctl(d, dir, "enable\n")?
+            let begin = host.mono_ns(clock)
+            let (
+                u,
+                m,
+            ) = run_hits_iter(
+                prose,
+                prose_n,
+                prose_indices,
+                prose_templates,
+                short,
+                short_n,
+                short_indices,
+                short_templates,
+                mut data,
+            )
+            let elapsed = host.mono_ns(clock) - begin
+            perf_ctl(d, dir, "disable\n")?
+            (u, m, elapsed)
+        },
+        _ => return Error("unknown operation"),
+    }
+    let digest = std.sha256.hex(data)
+    stdout.write(
+        out, "{\"op\":\"\(row)\",\"units\":\(units),\"matches\":\(matches),\"digest\":\"\(digest)\",\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| "cannot write output"
+    Ok(())
+}
