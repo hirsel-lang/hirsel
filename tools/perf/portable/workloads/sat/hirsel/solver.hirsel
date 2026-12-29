@@ -52,6 +52,19 @@ const SIZE_SHIFT: u32 = 5
 
 const ARENA_WORDS: u64 = 1048576
 
+const WATCH_WORDS: u64 = 65536
+
+const WATCH_FREE_MASK: u64 = 0xfff
+
+const WATCH_LEN_SHIFT: u64 = 12
+
+const WATCH_LEN_MASK: u64 = 0x7ffff
+
+const WATCH_STALE: u64 = 0x80000000
+
+/// Adds +1 to `end` (bit 32), +1 to `len` (bit 12), and -1 to `free` (bits 0..11) when `free > 0`.
+const WATCH_PUSH_STEP: u64 = 0x0000000100000fff
+
 pub type Options {
     var_decay: f64,
     clause_decay: f64,
@@ -100,19 +113,28 @@ pub type Stats {
 
 pub type Answer: key = Satisfiable | Unsatisfiable | Unknown
 
-type Watcher {
-    clause: u32,
-    blocker: u32
+fn pack_watcher(clause: u32, blocker: u32) -> u64 noalloc {
+    (int.widen(clause) << 32) | int.widen(blocker)
 }
 
-type Assignment {
-    reason: u32,
-    level: u32
+fn watcher_clause32(w: u64) -> u32 noalloc {
+    int.truncate(w >> 32)
 }
 
-type Pending {
-    next: u64,
-    lit: u32
+fn pack_assignment(reason: u32, lvl: u32) -> u64 noalloc {
+    (int.widen(reason) << 32) | int.widen(lvl)
+}
+
+fn assign_reason(a: u64) -> u32 noalloc {
+    int.truncate(a >> 32)
+}
+
+fn assign_level(a: u64) -> u32 noalloc {
+    int.truncate(a)
+}
+
+fn pack_pending(next: u64, lit: u32) -> u64 noalloc {
+    (next << 32) | int.widen(lit)
 }
 
 pub type Solver {
@@ -125,14 +147,20 @@ pub type Solver {
     learnts: List[u32],
     clause_literals: u64,
     learnt_literals: u64,
-    /// The clauses to visit when a literal becomes true.
-    watches: List[List[Watcher]],
-    /// Literals whose watch list may name removed clauses.
-    stale: List[bool],
+    /// Flat pool of packed `(clause << 32) | blocker` watchers for all literals.
+    watch_data: List[u64],
+    /// Per-literal `(offset << 32) | stale_bit | len` into `watch_data`.
+    watch_hdr: List[u64],
+    /// Per-literal slot capacity in `watch_data`.
+    watch_cap: List[u32],
+    watch_wasted: u64,
     stale_list: List[u32],
-    values: List[u8],
-    assignments: List[Assignment],
+    /// Literal truth value indexed directly by literal `l` (`2 * var + sign`).
+    lit_val: List[u8],
+    /// Per-variable `(reason << 32) | level`.
+    assignments: List[u64],
     trail: List[u32],
+    trail_len: u64,
     levels: List[u64],
     head: u64,
     activity: List[f64],
@@ -141,7 +169,8 @@ pub type Solver {
     user_phase: List[u8],
     decision: List[bool],
     seen: List[u8],
-    pending: List[Pending],
+    /// Packed `(next << 32) | lit`.
+    pending: List[u64],
     to_clear: List[u32],
     var_inc: f64,
     clause_inc: f64,
@@ -172,12 +201,15 @@ pub fn new(options: Options) -> Solver {
         learnts: list.new(),
         clause_literals: 0,
         learnt_literals: 0,
-        watches: list.new(),
-        stale: list.new(),
+        watch_data: list.with_capacity(WATCH_WORDS),
+        watch_hdr: list.new(),
+        watch_cap: list.new(),
+        watch_wasted: 0,
         stale_list: list.new(),
-        values: list.new(),
+        lit_val: list.new(),
         assignments: list.new(),
         trail: list.new(),
+        trail_len: 0,
         levels: list.new(),
         head: 0,
         activity: list.new(),
@@ -207,8 +239,8 @@ fn var(l: u32) -> u64 noalloc {
     int.widen(l >> 1)
 }
 
-fn value(values: List[u8], l: u32) -> u8 noalloc {
-    values[var(l)] ^ int.truncate(l & 1)
+fn lit_value(lit_val: List[u8], l: u32) -> u8 noalloc {
+    lit_val[at(l)]
 }
 
 fn size(header: u32) -> u64 noalloc {
@@ -220,7 +252,7 @@ fn level(levels: List[u64]) -> u32 noalloc {
 }
 
 pub fn var_count(s: Solver) -> u64 noalloc {
-    list.len(s.values)
+    list.len(s.assignments)
 }
 
 pub fn learnt_count(s: Solver) -> u64 noalloc {
@@ -233,13 +265,14 @@ pub fn is_true(model: List[u8], v: u64) -> bool noalloc {
 }
 
 pub fn add_var(mut s: Solver) {
-    let v: u32 = int.narrow(list.len(s.values))
+    let v: u32 = int.narrow(list.len(s.assignments))
     for _ in 0u64 .. 2 {
-        list.push(mut s.watches, list.new())
-        list.push(mut s.stale, false)
+        list.push(mut s.watch_hdr, 0)
+        list.push(mut s.watch_cap, 0)
+        list.push(mut s.lit_val, UNASSIGNED)
     }
-    list.push(mut s.values, UNASSIGNED)
-    list.push(mut s.assignments, Assignment(reason: NO_CLAUSE, level: 0))
+    list.push(mut s.assignments, pack_assignment(NO_CLAUSE, 0))
+    list.push(mut s.trail, 0)
     list.push(mut s.activity, 0.0)
     list.push(mut s.seen, UNSEEN)
     list.push(mut s.phase, true)
@@ -265,7 +298,7 @@ pub fn add_clause(mut s: Solver, mut lits: List[u32]) -> bool {
     let mut kept: u64 = 0
     for i in 0 .. list.len(lits) {
         let l = lits[i]
-        let v = value(s.values, l)
+        let v = lit_value(s.lit_val, l)
         if v == TRUE || l == last ^ 1 {
             return true
         }
@@ -309,12 +342,95 @@ fn allocate(mut arena: List[u32], lits: List[u32], learnt: bool) -> u32 {
     c
 }
 
+fn pack_watch_hdr(end: u64, stale: u64, len: u64, free: u64) -> u64 noalloc {
+    let clamped = if free > WATCH_FREE_MASK {
+        WATCH_FREE_MASK
+    } else {
+        free
+    }
+    (end << 32) | stale | (len << WATCH_LEN_SHIFT) | clamped
+}
+
+fn reserve_watch(mut data: List[u64], mut hdr: List[u64], mut cap: List[u32], dst: u64) -> u64 {
+    let h = hdr[dst]
+    let end = h >> 32
+    let len = (h >> WATCH_LEN_SHIFT) & WATCH_LEN_MASK
+    let stale = h & WATCH_STALE
+    let old_cap = at(cap[dst])
+    if len < old_cap {
+        hdr[dst] = pack_watch_hdr(end, stale, len, old_cap - len)
+        return 0
+    }
+    let old_off = end - len
+    let new_cap: u64 = if old_cap == 0 {
+        4
+    } else {
+        old_cap * 2
+    }
+    let new_off = list.len(data)
+    list.reserve(mut data, new_cap)
+    for k in 0 .. len {
+        list.push(mut data, data[old_off + k])
+    }
+    for _ in len .. new_cap {
+        list.push(mut data, 0)
+    }
+    hdr[dst] = pack_watch_hdr(new_off + len, stale, len, new_cap - len)
+    cap[dst] = int.narrow(new_cap)
+    old_cap
+}
+
+fn push_watch(mut s: Solver, dst: u64, w: u64) {
+    let mut dh = s.watch_hdr[dst]
+    if dh & WATCH_FREE_MASK == 0 {
+        s.watch_wasted += reserve_watch(mut s.watch_data, mut s.watch_hdr, mut s.watch_cap, dst)
+        dh = s.watch_hdr[dst]
+    }
+    s.watch_data[dh >> 32] = w
+    s.watch_hdr[dst] = int.wrapping_add(dh, WATCH_PUSH_STEP)
+}
+
+fn compact_watches(mut s: Solver) {
+    let nlit = list.len(s.watch_hdr)
+    let mut total: u64 = 0
+    for l in 0 .. nlit {
+        let len = (s.watch_hdr[l] >> WATCH_LEN_SHIFT) & WATCH_LEN_MASK
+        if len > 0 {
+            total += len + (len >> 2) + 4
+        }
+    }
+    let mut new_data: List[u64] = list.with_capacity(total)
+    for l in 0 .. nlit {
+        let h = s.watch_hdr[l]
+        let len = (h >> WATCH_LEN_SHIFT) & WATCH_LEN_MASK
+        let stale = h & WATCH_STALE
+        if len == 0 {
+            s.watch_hdr[l] = stale
+            s.watch_cap[l] = 0
+        } else {
+            let old_off = (h >> 32) - len
+            let new_off = list.len(new_data)
+            let new_cap = len + (len >> 2) + 4
+            for k in 0 .. len {
+                list.push(mut new_data, s.watch_data[old_off + k])
+            }
+            for _ in len .. new_cap {
+                list.push(mut new_data, 0)
+            }
+            s.watch_hdr[l] = pack_watch_hdr(new_off + len, stale, len, new_cap - len)
+            s.watch_cap[l] = int.narrow(new_cap)
+        }
+    }
+    s.watch_data = take new_data
+    s.watch_wasted = 0
+}
+
 fn attach(mut s: Solver, c: u32) {
     let header = s.arena[at(c)]
     let a = s.arena[at(c) + 1]
     let b = s.arena[at(c) + 2]
-    list.push(mut s.watches[at(a ^ 1)], Watcher(clause: c, blocker: b))
-    list.push(mut s.watches[at(b ^ 1)], Watcher(clause: c, blocker: a))
+    push_watch(mut s, at(a ^ 1), pack_watcher(c, b))
+    push_watch(mut s, at(b ^ 1), pack_watcher(c, a))
     if header & LEARNT != 0 {
         s.learnt_literals += size(header)
     } else {
@@ -323,8 +439,10 @@ fn attach(mut s: Solver, c: u32) {
 }
 
 fn mark_stale(mut s: Solver, l: u32) {
-    if !s.stale[at(l)] {
-        s.stale[at(l)] = true
+    let p = at(l)
+    let h = s.watch_hdr[p]
+    if h & WATCH_STALE == 0 {
+        s.watch_hdr[p] = h | WATCH_STALE
         list.push(mut s.stale_list, l)
     }
 }
@@ -332,7 +450,7 @@ fn mark_stale(mut s: Solver, l: u32) {
 /// Whether `c` is the reason its first literal is true.
 fn locked(s: Solver, c: u32) -> bool noalloc {
     let first = s.arena[at(c) + 1]
-    value(s.values, first) == TRUE && s.assignments[var(first)].reason == c
+    s.lit_val[at(first)] == TRUE && assign_reason(s.assignments[var(first)]) == c
 }
 
 fn remove(mut s: Solver, c: u32) {
@@ -348,7 +466,8 @@ fn remove(mut s: Solver, c: u32) {
         s.clause_literals -= size(header)
     }
     if locked(s, c) {
-        s.assignments[var(a)].reason = NO_CLAUSE
+        let va = var(a)
+        s.assignments[va] = (int.widen(NO_CLAUSE) << 32) | (s.assignments[va] & 0xffffffff)
     }
     s.arena[at(c)] = header | REMOVED
     s.wasted += words(header)
@@ -365,47 +484,75 @@ fn words(header: u32) -> u64 noalloc {
         }
 }
 
-/// Drops the watches of removed clauses from `l`'s list.
-fn clean(mut s: Solver, l: u32) {
-    drop_removed(mut s.watches[at(l)], s.arena)
-    s.stale[at(l)] = false
-}
-
-fn drop_removed(mut ws: List[Watcher], arena: List[u32]) {
-    let mut kept: u64 = 0
-    for i in 0 .. list.len(ws) {
-        let w = ws[i]
-        if arena[at(w.clause)] & REMOVED == 0 {
-            ws[kept] = w
+/// Drops the watches of removed clauses from `p`'s list and clears its stale flag.
+fn clean_watch(mut data: List[u64], mut hdr: List[u64], arena: List[u32], p: u64) -> u64 noalloc {
+    let h = hdr[p]
+    let end = h >> 32
+    let len = (h >> WATCH_LEN_SHIFT) & WATCH_LEN_MASK
+    let off = end - len
+    let free = h & WATCH_FREE_MASK
+    let mut kept = off
+    for idx in off .. end {
+        let w = data[idx]
+        if arena[w >> 32] & REMOVED == 0 {
+            data[kept] = w
             kept += 1
         }
     }
-    list.truncate(mut ws, kept)
+    let new_len = kept - off
+    let nh = pack_watch_hdr(kept, 0, new_len, free + (len - new_len))
+    hdr[p] = nh
+    nh
 }
 
-fn backtrack(mut s: Solver, to: u64) {
+fn backtrack(mut s: Solver, to: u64) noalloc {
     if list.len(s.levels) <= to {
         return
     }
     let bottom = s.levels[to]
     let last = s.levels[list.len(s.levels) - 1]
-    let mut i = list.len(s.trail)
-    while i > bottom {
-        i -= 1
-        let l = s.trail[i]
-        let v = l >> 1
-        s.values[at(v)] = UNASSIGNED
-        if s.options.phase_saving > 1 || (s.options.phase_saving == 1 && i > last) {
+    let phase_saving = s.options.phase_saving
+    let mut i = s.trail_len
+    if phase_saving > 1 {
+        while i > bottom {
+            i -= 1
+            let l = s.trail[i]
+            let l64 = at(l)
+            s.lit_val[l64] = UNASSIGNED
+            s.lit_val[l64 ^ 1] = UNASSIGNED
+            let v = l >> 1
             s.phase[at(v)] = l & 1 == 1
+            offer(mut s, v)
         }
-        offer(mut s, v)
+    } else if phase_saving == 1 {
+        while i > bottom {
+            i -= 1
+            let l = s.trail[i]
+            let l64 = at(l)
+            s.lit_val[l64] = UNASSIGNED
+            s.lit_val[l64 ^ 1] = UNASSIGNED
+            let v = l >> 1
+            if i > last {
+                s.phase[at(v)] = l & 1 == 1
+            }
+            offer(mut s, v)
+        }
+    } else {
+        while i > bottom {
+            i -= 1
+            let l = s.trail[i]
+            let l64 = at(l)
+            s.lit_val[l64] = UNASSIGNED
+            s.lit_val[l64 ^ 1] = UNASSIGNED
+            offer(mut s, l >> 1)
+        }
     }
     s.head = bottom
-    list.truncate(mut s.trail, bottom)
+    s.trail_len = bottom
     list.truncate(mut s.levels, to)
 }
 
-fn offer(mut s: Solver, v: u32) {
+fn offer(mut s: Solver, v: u32) noalloc {
     if !order.contains(s.order, v) && s.decision[at(v)] {
         order.insert(mut s.order, s.activity, v)
     }
@@ -420,17 +567,16 @@ fn random(mut seed: f64) -> f64 noalloc {
 
 fn decide(mut s: Solver) -> u32 {
     let mut next = NO_CLAUSE
-    if random(mut s.options.random_seed) < s.options.random_var_freq
-        && !list.is_empty(s.order.heap) {
-        let n: f64 = float.from_int(list.len(s.order.heap))
+    if random(mut s.options.random_seed) < s.options.random_var_freq && s.order.len > 0 {
+        let n: f64 = float.from_int(s.order.len)
         let pick: Result[
             u64,
             FloatError,
         ] = float.to_int(float.trunc(random(mut s.options.random_seed) * n))
         next = s.order.heap[result.unwrap(pick)]
     }
-    while next == NO_CLAUSE || s.values[at(next)] != UNASSIGNED || !s.decision[at(next)] {
-        if list.is_empty(s.order.heap) {
+    while next == NO_CLAUSE || s.lit_val[at(next) << 1] != UNASSIGNED || !s.decision[at(next)] {
+        if s.order.len == 0 {
             return NO_LITERAL
         }
         next = order.pop(mut s.order, s.activity)
@@ -465,13 +611,13 @@ fn analyze(mut s: Solver, conflict: u32, mut learnt: List[u32]) -> u64 {
     let mut open: u64 = 0
     let mut p = NO_LITERAL
     let mut reason = conflict
-    let mut index = list.len(s.trail)
+    let mut index = s.trail_len
     list.clear(mut learnt)
     list.push(mut learnt, NO_LITERAL)
     loop {
         let header = s.arena[at(reason)]
         if header & LEARNT != 0 {
-            bump_clause(mut s, reason)
+            s.clause_inc = bump_clause_in(mut s.arena, s.learnts, s.clause_inc, reason)
         }
         let first = at(reason) + 1
         let from: u64 = if p == NO_LITERAL {
@@ -482,25 +628,38 @@ fn analyze(mut s: Solver, conflict: u32, mut learnt: List[u32]) -> u64 {
         for j in from .. size(header) {
             let q = s.arena[first + j]
             let v = var(q)
-            if s.seen[v] == UNSEEN && s.assignments[v].level > 0 {
-                bump_var(mut s, q >> 1)
-                s.seen[v] = SOURCE
-                if s.assignments[v].level >= here {
-                    open += 1
-                } else {
-                    list.push(mut learnt, q)
+            if s.seen[v] == UNSEEN {
+                let lv = assign_level(s.assignments[v])
+                if lv > 0 {
+                    let v32 = q >> 1
+                    let raised = s.activity[v] + s.var_inc
+                    s.activity[v] = raised
+                    if raised > 1e100 {
+                        s.var_inc = rescale_vars_in(mut s.activity, s.var_inc)
+                    }
+                    if order.contains(s.order, v32) {
+                        order.raise(mut s.order, s.activity, v32)
+                    }
+                    s.seen[v] = SOURCE
+                    if lv >= here {
+                        open += 1
+                    } else {
+                        list.push(mut learnt, q)
+                    }
                 }
             }
         }
+        let mut pv: u64 = 0
         loop {
             index -= 1
-            if s.seen[var(s.trail[index])] != UNSEEN {
+            p = s.trail[index]
+            pv = var(p)
+            if s.seen[pv] != UNSEEN {
                 break
             }
         }
-        p = s.trail[index]
-        reason = s.assignments[var(p)].reason
-        s.seen[var(p)] = UNSEEN
+        reason = assign_reason(s.assignments[pv])
+        s.seen[pv] = UNSEEN
         open -= 1
         if open == 0 {
             break
@@ -518,13 +677,16 @@ fn analyze(mut s: Solver, conflict: u32, mut learnt: List[u32]) -> u64 {
     let mut target: u64 = 0
     if list.len(learnt) > 1 {
         let mut highest: u64 = 1
+        let mut highest_lvl = assign_level(s.assignments[var(learnt[1])])
         for i in 2 .. list.len(learnt) {
-            if s.assignments[var(learnt[i])].level > s.assignments[var(learnt[highest])].level {
+            let lv = assign_level(s.assignments[var(learnt[i])])
+            if lv > highest_lvl {
                 highest = i
+                highest_lvl = lv
             }
         }
         list.swap(mut learnt, 1, highest)
-        target = int.widen(s.assignments[var(learnt[1])].level)
+        target = int.widen(highest_lvl)
     }
     for l in s.to_clear {
         s.seen[var(l)] = UNSEEN
@@ -539,7 +701,7 @@ fn minimize(mut s: Solver, mut learnt: List[u32]) {
     let mut j: u64 = 1
     for i in 1 .. list.len(learnt) {
         let l = learnt[i]
-        let reason = s.assignments[var(l)].reason
+        let reason = assign_reason(s.assignments[var(l)])
         let keep = reason == NO_CLAUSE
             || if s.options.minimize == 2 {
                 !redundant(mut s, l)
@@ -558,7 +720,7 @@ fn has_other_source(s: Solver, reason: u32) -> bool noalloc {
     let first = at(reason) + 1
     for k in 1 .. size(s.arena[at(reason)]) {
         let v = var(s.arena[first + k])
-        if s.seen[v] == UNSEEN && s.assignments[v].level > 0 {
+        if s.seen[v] == UNSEEN && assign_level(s.assignments[v]) > 0 {
             return true
         }
     }
@@ -568,7 +730,7 @@ fn has_other_source(s: Solver, reason: u32) -> bool noalloc {
 /// Whether the other literals of the learnt clause imply `l`, by any chain of reasons.
 fn redundant(mut s: Solver, l: u32) -> bool {
     let mut p = l
-    let mut clause = at(s.assignments[var(p)].reason)
+    let mut clause = at(assign_reason(s.assignments[var(p)]))
     let mut n = size(s.arena[clause])
     let mut i: u64 = 1
     list.clear(mut s.pending)
@@ -578,24 +740,27 @@ fn redundant(mut s: Solver, l: u32) -> bool {
             let v = var(q)
             let seen = s.seen[v]
             let from = s.assignments[v]
-            if from.level == 0 || seen == SOURCE || seen == REDUNDANT {
+            if assign_level(from) == 0 || seen == SOURCE || seen == REDUNDANT {
                 i += 1
                 continue
             }
-            if from.reason == NO_CLAUSE || seen == NEEDED {
-                list.push(mut s.pending, Pending(next: 0, lit: p))
+            let from_reason = assign_reason(from)
+            if from_reason == NO_CLAUSE || seen == NEEDED {
+                list.push(mut s.pending, pack_pending(0, p))
                 for e in s.pending {
-                    if s.seen[var(e.lit)] == UNSEEN {
-                        s.seen[var(e.lit)] = NEEDED
-                        list.push(mut s.to_clear, e.lit)
+                    let elit: u32 = int.truncate(e)
+                    let ev = var(elit)
+                    if s.seen[ev] == UNSEEN {
+                        s.seen[ev] = NEEDED
+                        list.push(mut s.to_clear, elit)
                     }
                 }
                 return false
             }
-            list.push(mut s.pending, Pending(next: i, lit: p))
+            list.push(mut s.pending, pack_pending(i, p))
             i = 1
             p = q
-            clause = at(from.reason)
+            clause = at(from_reason)
             n = size(s.arena[clause])
         } else {
             if s.seen[var(p)] == UNSEEN {
@@ -605,120 +770,234 @@ fn redundant(mut s: Solver, l: u32) -> bool {
             let Some(e) = list.pop(mut s.pending) else {
                 return true
             }
-            i = e.next + 1
-            p = e.lit
-            clause = at(s.assignments[var(p)].reason)
+            i = (e >> 32) + 1
+            p = int.truncate(e)
+            clause = at(assign_reason(s.assignments[var(p)]))
             n = size(s.arena[clause])
         }
     }
 }
 
-fn assign(mut s: Solver, l: u32, reason: u32) {
-    let v = var(l)
-    s.values[v] = int.truncate(l & 1)
-    s.assignments[v] = Assignment(reason: reason, level: level(s.levels))
-    list.push(mut s.trail, l)
+fn assign_at(mut s: Solver, l: u32, reason: u32, cur_level: u32) noalloc {
+    let l64 = at(l)
+    s.lit_val[l64] = TRUE
+    s.lit_val[l64 ^ 1] = FALSE
+    s.assignments[l64 >> 1] = pack_assignment(reason, cur_level)
+    s.trail[s.trail_len] = l
+    s.trail_len += 1
+}
+
+fn assign(mut s: Solver, l: u32, reason: u32) noalloc {
+    let cur_level = level(s.levels)
+    assign_at(mut s, l, reason, cur_level)
+}
+
+const EXIT_STALE: u64 = 0x100000000
+
+const EXIT_GROW: u64 = 0x200000000
+
+/// Zero-call propagation core. Returns a conflict clause (`< NO_CLAUSE`), `NO_CLAUSE` when the
+/// trail queue is empty, `EXIT_STALE | p` when `p` needs lazy watch cleaning, or `EXIT_GROW | dst`
+/// when `dst`'s flat watch slab needs capacity before retrying `p`.
+fn propagate_core(mut s: Solver, level64: u64) -> u64 noalloc {
+    if list.is_empty(s.arena) || list.is_empty(s.lit_val) || list.is_empty(s.watch_hdr) {
+        return int.widen(NO_CLAUSE)
+    }
+    let mut visited: u64 = 0
+    while s.head < s.trail_len {
+        let l = s.trail[s.head]
+        let p: u64 = int.widen(l)
+        let h = s.watch_hdr[p]
+        if h & WATCH_STALE != 0 {
+            s.stats.propagations += visited
+            s.simplify_after -= int.narrow(visited)
+            return EXIT_STALE | p
+        }
+        s.head += 1
+        visited += 1
+        let n = (h >> WATCH_LEN_SHIFT) & WATCH_LEN_MASK
+        if n == 0 {
+            continue
+        }
+        let end = h >> 32
+        let off = end - n
+        if end > list.len(s.watch_data) {
+            continue
+        }
+        let mut i = off
+        // Fast prefix while no watch has moved: skip blocker-true entries with zero stores.
+        while i < end {
+            let w = s.watch_data[i]
+            if s.lit_val[w & 0xffffffff] != TRUE {
+                break
+            }
+            i += 1
+        }
+        if i == end {
+            continue
+        }
+        let false_lit = l ^ 1
+        let mut j = i
+        while i < end {
+            let w = s.watch_data[i]
+            i += 1
+            let blocker = w & 0xffffffff
+            if s.lit_val[blocker] == TRUE {
+                s.watch_data[j] = w
+                j += 1
+                continue
+            }
+            let c = w >> 32
+            let mut first = s.arena[c + 1]
+            if first == false_lit {
+                first = s.arena[c + 2]
+                s.arena[c + 1] = first
+                s.arena[c + 2] = false_lit
+            }
+            let first64 = at(first)
+            let kept = (w & 0xffffffff00000000) | first64
+            if first64 != blocker && s.lit_val[first64] == TRUE {
+                s.watch_data[j] = kept
+                j += 1
+                continue
+            }
+            let header = s.arena[c]
+            if header >= (3 << SIZE_SHIFT) {
+                let cend = c + 1 + size(header)
+                let mut k = c + 3
+                let mut moved: u64 = 0
+                loop {
+                    let cand = s.arena[k]
+                    if s.lit_val[at(cand)] != FALSE {
+                        let dst = at(cand ^ 1)
+                        let dh = s.watch_hdr[dst]
+                        if dh & WATCH_FREE_MASK != 0 {
+                            s.arena[c + 2] = cand
+                            s.arena[k] = false_lit
+                            s.watch_data[dh >> 32] = kept
+                            s.watch_hdr[dst] = int.wrapping_add(dh, WATCH_PUSH_STEP)
+                            moved = 1
+                        } else {
+                            moved = EXIT_GROW | dst
+                        }
+                        break
+                    }
+                    k += 1
+                    if k >= cend {
+                        break
+                    }
+                }
+                if moved == 1 {
+                    continue
+                }
+                if moved != 0 {
+                    // Rare slab growth: preserve remaining watchers `i - 1 .. end` in order and
+                    // rewind `s.head` so the wrapper reserves `dst` and resumes cleanly.
+                    let mut ri = i - 1
+                    while ri < end {
+                        s.watch_data[j] = s.watch_data[ri]
+                        ri += 1
+                        j += 1
+                    }
+                    if j != end {
+                        let new_len = j - off
+                        let nf = (h & WATCH_FREE_MASK) + (end - j)
+                        let clamped = if nf > WATCH_FREE_MASK {
+                            WATCH_FREE_MASK
+                        } else {
+                            nf
+                        }
+                        s.watch_hdr[p] = (j << 32) | (new_len << WATCH_LEN_SHIFT) | clamped
+                    }
+                    s.head -= 1
+                    visited -= 1
+                    s.stats.propagations += visited
+                    s.simplify_after -= int.narrow(visited)
+                    return moved
+                }
+            }
+            s.watch_data[j] = kept
+            j += 1
+            if s.lit_val[first64] == FALSE {
+                while i < end {
+                    s.watch_data[j] = s.watch_data[i]
+                    i += 1
+                    j += 1
+                }
+                if j != end {
+                    let new_len = j - off
+                    let nf = (h & WATCH_FREE_MASK) + (end - j)
+                    let clamped = if nf > WATCH_FREE_MASK {
+                        WATCH_FREE_MASK
+                    } else {
+                        nf
+                    }
+                    s.watch_hdr[p] = (j << 32) | (new_len << WATCH_LEN_SHIFT) | clamped
+                }
+                s.head = s.trail_len
+                s.stats.propagations += visited
+                s.simplify_after -= int.narrow(visited)
+                return c
+            }
+            s.lit_val[first64] = TRUE
+            s.lit_val[first64 ^ 1] = FALSE
+            s.assignments[first64 >> 1] = (w & 0xffffffff00000000) | level64
+            s.trail[s.trail_len] = first
+            s.trail_len += 1
+        }
+        if j != end {
+            let new_len = j - off
+            let nf = (h & WATCH_FREE_MASK) + (end - j)
+            let clamped = if nf > WATCH_FREE_MASK {
+                WATCH_FREE_MASK
+            } else {
+                nf
+            }
+            s.watch_hdr[p] = (j << 32) | (new_len << WATCH_LEN_SHIFT) | clamped
+        }
+    }
+    s.stats.propagations += visited
+    s.simplify_after -= int.narrow(visited)
+    int.widen(NO_CLAUSE)
 }
 
 /// Visits the clauses that watch each newly true literal. Returns a clause that became false, or
 /// `NO_CLAUSE`.
 fn propagate(mut s: Solver) -> u32 {
+    let level64: u64 = int.widen(level(s.levels))
     let mut conflict = NO_CLAUSE
-    let mut visited: u64 = 0
-    let mut ws: List[Watcher] = list.new()
-    while s.head < list.len(s.trail) {
-        let l = s.trail[s.head]
-        let p: u64 = int.widen(l)
-        s.head += 1
-        visited += 1
-        if s.stale[p] {
-            clean(mut s, l)
+    loop {
+        let res = propagate_core(mut s, level64)
+        if res == int.widen(NO_CLAUSE) {
+            break
         }
-        // No clause moves to this list while it is visited, because `l` is true.
-        ws = replace(mut s.watches[p], take ws)
-        let found = visit(mut s, mut ws, l ^ 1)
-        ws = replace(mut s.watches[p], take ws)
-        if found != NO_CLAUSE {
-            conflict = found
-            s.head = list.len(s.trail)
+        if res < EXIT_STALE {
+            conflict = int.truncate(res)
+            break
+        }
+        if res >= EXIT_GROW {
+            s
+                .watch_wasted += reserve_watch(
+                mut s.watch_data,
+                mut s.watch_hdr,
+                mut s.watch_cap,
+                res & 0xffffffff,
+            )
+        } else {
+            let _ = clean_watch(mut s.watch_data, mut s.watch_hdr, s.arena, res & 0xffffffff)
         }
     }
-    s.stats.propagations += visited
-    s.simplify_after -= int.narrow(visited)
+    if s.watch_wasted > 65536 && s.watch_wasted * 2 > list.len(s.watch_data) {
+        compact_watches(mut s)
+    }
     conflict
 }
 
-/// Finds each clause in `ws` a literal to watch in place of `false_lit`, or assigns the one it has
-/// left. Returns a clause that became false, or `NO_CLAUSE`.
-fn visit(mut s: Solver, mut ws: List[Watcher], false_lit: u32) -> u32 {
-    let n = list.len(ws)
-    let mut i: u64 = 0
-    let mut j: u64 = 0
-    while i < n {
-        let w = ws[i]
-        i += 1
-        if value(s.values, w.blocker) == TRUE {
-            ws[j] = w
-            j += 1
-            continue
-        }
-        let c = at(w.clause)
-        let mut first = s.arena[c + 1]
-        if first == false_lit {
-            first = s.arena[c + 2]
-            s.arena[c + 1] = first
-            s.arena[c + 2] = false_lit
-        }
-        let kept = Watcher(clause: w.clause, blocker: first)
-        if first != w.blocker && value(s.values, first) == TRUE {
-            ws[j] = kept
-            j += 1
-            continue
-        }
-        let end = c + 1 + size(s.arena[c])
-        let mut k = c + 3
-        loop {
-            if k >= end {
-                ws[j] = kept
-                j += 1
-                if value(s.values, first) == FALSE {
-                    while i < n {
-                        ws[j] = ws[i]
-                        i += 1
-                        j += 1
-                    }
-                    list.truncate(mut ws, j)
-                    return w.clause
-                }
-                assign(mut s, first, w.clause)
-                break
-            }
-            let l = s.arena[k]
-            if value(s.values, l) != FALSE {
-                s.arena[c + 2] = l
-                s.arena[k] = false_lit
-                list.push(mut s.watches[at(l ^ 1)], kept)
-                break
-            }
-            k += 1
-        }
+fn rescale_vars_in(mut activity: List[f64], var_inc: f64) -> f64 noalloc {
+    for i in 0 .. list.len(activity) {
+        activity[i] *= 1e-100
     }
-    list.truncate(mut ws, j)
-    NO_CLAUSE
-}
-
-fn bump_var(mut s: Solver, v: u32) {
-    let raised = s.activity[at(v)] + s.var_inc
-    s.activity[at(v)] = raised
-    if raised > 1e100 {
-        for i in 0 .. list.len(s.activity) {
-            s.activity[i] *= 1e-100
-        }
-        s.var_inc *= 1e-100
-    }
-    if order.contains(s.order, v) {
-        order.raise(mut s.order, s.activity, v)
-    }
+    var_inc * 1e-100
 }
 
 fn activity_at(arena: List[u32], c: u32) -> u64 noalloc {
@@ -729,19 +1008,33 @@ fn clause_activity(arena: List[u32], c: u32) -> f64 noalloc {
     float.widen(float.from_bits32(arena[activity_at(arena, c)]))
 }
 
-fn set_clause_activity(mut arena: List[u32], c: u32, x: f64) noalloc {
-    let place = activity_at(arena, c)
-    arena[place] = float.to_bits32(float.narrow(x))
+fn rescale_clauses_in(mut arena: List[u32], learnts: List[u32], clause_inc: f64) -> f64 noalloc {
+    for l in learnts {
+        let place = activity_at(arena, l)
+        let cur = float.widen(float.from_bits32(arena[place]))
+        arena[place] = float.to_bits32(float.narrow(cur * 1e-20))
+    }
+    clause_inc * 1e-20
 }
 
-fn bump_clause(mut s: Solver, c: u32) {
-    set_clause_activity(mut s.arena, c, clause_activity(s.arena, c) + s.clause_inc)
-    if clause_activity(s.arena, c) > 1e20 {
-        for l in s.learnts {
-            set_clause_activity(mut s.arena, l, clause_activity(s.arena, l) * 1e-20)
-        }
-        s.clause_inc *= 1e-20
+fn bump_clause_in(
+    mut arena: List[u32],
+    learnts: List[u32],
+    clause_inc: f64,
+    c: u32,
+) -> f64 noalloc {
+    let place = activity_at(arena, c)
+    let raised: f32 = float.narrow(float.widen(float.from_bits32(arena[place])) + clause_inc)
+    arena[place] = float.to_bits32(raised)
+    if float.widen(raised) > 1e20 {
+        rescale_clauses_in(mut arena, learnts, clause_inc)
+    } else {
+        clause_inc
     }
+}
+
+fn bump_clause(mut s: Solver, c: u32) noalloc {
+    s.clause_inc = bump_clause_in(mut s.arena, s.learnts, s.clause_inc, c)
 }
 
 /// Whether `a` goes before `b` when the least useful learnt clauses come first.
@@ -781,7 +1074,7 @@ fn reduce(mut s: Solver) {
 fn satisfied(s: Solver, c: u32) -> bool noalloc {
     let first = at(c) + 1
     for k in 0 .. size(s.arena[at(c)]) {
-        if value(s.values, s.arena[first + k]) == TRUE {
+        if s.lit_val[at(s.arena[first + k])] == TRUE {
             return true
         }
     }
@@ -809,7 +1102,7 @@ fn trim(mut s: Solver, c: u32) {
     let mut header = s.arena[at(c)]
     let mut k: u64 = 2
     while k < size(header) {
-        if value(s.values, s.arena[first + k]) == FALSE {
+        if s.lit_val[at(s.arena[first + k])] == FALSE {
             let last = first + size(header) - 1
             s.arena[first + k] = s.arena[last]
             if header & HAS_EXTRA != 0 {
@@ -829,7 +1122,7 @@ pub fn simplify(mut s: Solver) -> bool {
         s.ok = false
         return false
     }
-    let assigned: i64 = int.narrow(list.len(s.trail))
+    let assigned: i64 = int.narrow(s.trail_len)
     if assigned == s.simplified_at || s.simplify_after > 0 {
         return true
     }
@@ -843,7 +1136,7 @@ pub fn simplify(mut s: Solver) -> bool {
 
     let mut free: List[u32] = list.new()
     for v in 0 .. var_count(s) {
-        if s.decision[v] && s.values[v] == UNASSIGNED {
+        if s.decision[v] && s.lit_val[v << 1] == UNASSIGNED {
             list.push(mut free, int.narrow(v))
         }
     }
@@ -873,27 +1166,57 @@ fn relocate(mut old: List[u32], mut new: List[u32], c: u32) -> u32 {
     to
 }
 
-/// Copies the live clauses to a new arena, in the order the watch lists name them.
+/// Copies the live clauses to a new arena, in the order the watch lists name them, and compacts
+/// the flat watch pool at the same time.
 fn collect(mut s: Solver) {
     let mut new: List[u32] = list.with_capacity(list.len(s.arena) - s.wasted)
     for i in 0 .. list.len(s.stale_list) {
-        let l = s.stale_list[i]
-        if s.stale[at(l)] {
-            clean(mut s, l)
+        let p = at(s.stale_list[i])
+        if s.watch_hdr[p] & WATCH_STALE != 0 {
+            let _ = clean_watch(mut s.watch_data, mut s.watch_hdr, s.arena, p)
         }
     }
     list.clear(mut s.stale_list)
-    for l in 0 .. list.len(s.watches) {
-        for i in 0 .. list.len(s.watches[l]) {
-            let c = s.watches[l][i].clause
-            s.watches[l][i].clause = relocate(mut s.arena, mut new, c)
+    let nlit = list.len(s.watch_hdr)
+    let mut total_watch: u64 = 0
+    for l in 0 .. nlit {
+        let len = (s.watch_hdr[l] >> WATCH_LEN_SHIFT) & WATCH_LEN_MASK
+        if len > 0 {
+            total_watch += len + (len >> 2) + 4
         }
     }
-    for i in 0 .. list.len(s.trail) {
+    let mut new_watch: List[u64] = list.with_capacity(total_watch)
+    for l in 0 .. nlit {
+        let h = s.watch_hdr[l]
+        let len = (h >> WATCH_LEN_SHIFT) & WATCH_LEN_MASK
+        if len == 0 {
+            s.watch_hdr[l] = 0
+            s.watch_cap[l] = 0
+        } else {
+            let old_off = (h >> 32) - len
+            let new_off = list.len(new_watch)
+            let new_cap = len + (len >> 2) + 4
+            for i in 0 .. len {
+                let w = s.watch_data[old_off + i]
+                let moved = relocate(mut s.arena, mut new, watcher_clause32(w))
+                list.push(mut new_watch, (int.widen(moved) << 32) | (w & 0xffffffff))
+            }
+            for _ in len .. new_cap {
+                list.push(mut new_watch, 0)
+            }
+            s.watch_hdr[l] = pack_watch_hdr(new_off + len, 0, len, new_cap - len)
+            s.watch_cap[l] = int.narrow(new_cap)
+        }
+    }
+    s.watch_data = take new_watch
+    s.watch_wasted = 0
+    for i in 0 .. s.trail_len {
         let v = var(s.trail[i])
-        let c = s.assignments[v].reason
+        let a = s.assignments[v]
+        let c = assign_reason(a)
         if c != NO_CLAUSE && (s.arena[at(c)] & MOVED != 0 || locked(s, c)) {
-            s.assignments[v].reason = relocate(mut s.arena, mut new, c)
+            let moved = relocate(mut s.arena, mut new, c)
+            s.assignments[v] = (int.widen(moved) << 32) | (a & 0xffffffff)
         }
     }
     relocate_list(mut s.arena, mut new, mut s.learnts)
@@ -964,7 +1287,7 @@ fn search(mut s: Solver, limit: u64, mut learnt: List[u32]) -> Answer {
             return Unsatisfiable
         }
         let learnts: f64 = float.from_int(list.len(s.learnts))
-        let assigned: f64 = float.from_int(list.len(s.trail))
+        let assigned: f64 = float.from_int(s.trail_len)
         if learnts - assigned >= s.max_learnts {
             reduce(mut s)
         }
@@ -973,7 +1296,7 @@ fn search(mut s: Solver, limit: u64, mut learnt: List[u32]) -> Answer {
         if next == NO_LITERAL {
             return Satisfiable
         }
-        list.push(mut s.levels, list.len(s.trail))
+        list.push(mut s.levels, s.trail_len)
         assign(mut s, next, NO_CLAUSE)
     }
 }
@@ -988,7 +1311,7 @@ fn estimate(s: Solver) -> f64 noalloc {
         let to = if i < list.len(s.levels) {
             s.levels[i]
         } else {
-            list.len(s.trail)
+            s.trail_len
         }
         sum += weight * float.from_int(to - from)
         weight /= vars
@@ -1052,7 +1375,11 @@ pub fn solve(mut s: Solver) -> (Answer, List[u8]) {
         runs += 1
     }
     if answer == Satisfiable {
-        list.append(mut model, s.values)
+        let n = var_count(s)
+        list.reserve(mut model, n)
+        for v in 0 .. n {
+            list.push(mut model, s.lit_val[v << 1])
+        }
     } else if answer == Unsatisfiable {
         s.ok = false
     }
@@ -1083,13 +1410,21 @@ pub fn state_digest(s: Solver) -> u64 {
     }
     mix_words(mut h, s.clauses)
     mix_words(mut h, s.learnts)
-    mix_words(mut h, s.trail)
+    mix(mut h, s.trail_len)
+    for i in 0 .. s.trail_len {
+        mix(mut h, int.widen(s.trail[i]))
+    }
     for v in 0 .. var_count(s) {
         for l in 2 * v .. 2 * v + 2 {
-            mix(mut h, list.len(s.watches[l]))
-            for w in s.watches[l] {
-                mix(mut h, int.widen(w.clause))
-                mix(mut h, int.widen(w.blocker))
+            let wh = s.watch_hdr[l]
+            let wend = wh >> 32
+            let wlen = (wh >> WATCH_LEN_SHIFT) & WATCH_LEN_MASK
+            let woff = wend - wlen
+            mix(mut h, wlen)
+            for i in woff .. wend {
+                let w = s.watch_data[i]
+                mix(mut h, w >> 32)
+                mix(mut h, w & 0xffffffff)
             }
         }
         mix(mut h, float.to_bits64(s.activity[v]))
@@ -1102,7 +1437,10 @@ pub fn state_digest(s: Solver) -> u64 {
             },
         )
     }
-    mix_words(mut h, s.order.heap)
+    mix(mut h, s.order.len)
+    for i in 0 .. s.order.len {
+        mix(mut h, int.widen(s.order.heap[i]))
+    }
     mix(mut h, float.to_bits64(s.var_inc))
     mix(mut h, float.to_bits64(s.clause_inc))
     mix(mut h, float.to_bits64(s.options.random_seed))

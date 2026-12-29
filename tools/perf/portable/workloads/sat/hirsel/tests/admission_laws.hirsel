@@ -1,3 +1,53 @@
+fn load_with(f: cnf.Formula, options: solver.Options) -> solver.Solver {
+    let mut s = solver.new(options)
+    for _ in 0 .. f.vars {
+        solver.add_var(mut s)
+    }
+    let mut lits: List[u32] = list.new()
+    for l in f.lits {
+        if l == 0 {
+            let _ = solver.add_clause(mut s, mut lits)
+            list.clear(mut lits)
+        } else {
+            let v = int.unsigned_abs(l) - 1
+            while v >= solver.var_count(s) {
+                solver.add_var(mut s)
+            }
+            list.push(
+                mut lits,
+                int.narrow(
+                    2 * v
+                        + if l < 0 {
+                            1
+                        } else {
+                            0
+                        },
+                ),
+            )
+        }
+    }
+    s
+}
+
+fn model_satisfies(f: cnf.Formula, model: List[u8]) -> bool {
+    let mut clause_ok = false
+    for l in f.lits {
+        if l == 0 {
+            if !clause_ok {
+                return false
+            }
+            clause_ok = false
+        } else {
+            let v = int.unsigned_abs(l) - 1
+            let val = solver.is_true(model, v)
+            if (l > 0 && val) || (l < 0 && !val) {
+                clause_ok = true
+            }
+        }
+    }
+    true
+}
+
 @test
 fn dimacs_round_trip_keeps_clause_terminators() {
     let Some(f) = cnf.parse(b"p cnf 2 1\n1 -2 0\n") else {
@@ -6,4 +56,133 @@ fn dimacs_round_trip_keeps_clause_terminators() {
     assert(f.vars == 2u64)
     assert(f.clauses == 1u64)
     assert(cnf.write(f) == "p cnf 2 1\n1 -2 0\n")
+}
+
+@test
+fn watch_slab_growth_during_propagation_preserves_model_and_digest() {
+    // 40 clauses `(x1 | ~x0 | x2 | ~x_{3+i})` all initially watch `~x1` and `x0`.
+    // Asserting `x0` forces all 40 clauses to move their watch onto `~x2`, repeatedly triggering
+    // mid-propagation slab growth (`EXIT_GROW`: cap 0 -> 4 -> 8 -> 16 -> 32 -> 64) on `~x2`.
+    let mut f = cnf.empty()
+    f.vars = 43
+    for i in 0u64 .. 40 {
+        let extra: i32 = int.narrow(4 + i)
+        cnf.clause(mut f, [2, -1, 3, -extra])
+    }
+    // Force x0 = true via unit clause, and x1 = false via unit clause so blockers fail and
+    // every clause must scan to x2 and move its watch onto ~x2 during a single propagation burst.
+    cnf.clause(mut f, [-2])
+    cnf.clause(mut f, [1])
+    // Also force x2 = false so all 40 moved watches later fire and propagate ~extra.
+    cnf.clause(mut f, [-3])
+
+    let mut s = load_with(clone(f), solver.defaults())
+    let (ans, model) = solver.solve(mut s)
+    assert(ans == solver.Satisfiable)
+    assert(model_satisfies(f, model))
+    assert(solver.is_true(model, 0))
+    assert(!solver.is_true(model, 1))
+    assert(!solver.is_true(model, 2))
+    for i in 0u64 .. 40 {
+        assert(!solver.is_true(model, 3 + i))
+    }
+}
+
+@test
+fn aggressive_gc_and_stale_watch_cleaning_match_default_search() {
+    // Aggressive `garbage_frac` forces frequent `collect()` arena + flat watch-pool compaction
+    // and lazy stale-watch cleaning (`EXIT_STALE`). The search trace must stay identical.
+    let f_unsat = instances.pigeonhole(6)
+    let mut s_def = load_with(clone(f_unsat), solver.defaults())
+    let (a_def, _) = solver.solve(mut s_def)
+    let mut opts = solver.defaults()
+    opts.garbage_frac = 0.01
+    let mut s_gc = load_with(f_unsat, opts)
+    let (a_gc, _) = solver.solve(mut s_gc)
+    assert(a_def == solver.Unsatisfiable)
+    assert(a_gc == solver.Unsatisfiable)
+    assert(s_def.stats.conflicts == s_gc.stats.conflicts)
+    assert(s_def.stats.decisions == s_gc.stats.decisions)
+    assert(s_def.stats.propagations == s_gc.stats.propagations)
+    assert(s_def.stats.removed_clauses == s_gc.stats.removed_clauses)
+
+    let f_sat = instances.random3(120, 511, 1)
+    let mut r_def = load_with(clone(f_sat), solver.defaults())
+    let (ra_def, m_def) = solver.solve(mut r_def)
+    let mut r_gc = load_with(clone(f_sat), opts)
+    let (ra_gc, m_gc) = solver.solve(mut r_gc)
+    assert(ra_def == ra_gc)
+    assert(r_def.stats.conflicts == r_gc.stats.conflicts)
+    assert(r_def.stats.propagations == r_gc.stats.propagations)
+    if ra_def == solver.Satisfiable {
+        assert(model_satisfies(clone(f_sat), m_def))
+        assert(model_satisfies(f_sat, m_gc))
+    }
+}
+
+@test
+fn backtrack_phase_saving_and_minimize_modes_are_sound() {
+    let f_sat = instances.random3(80, 320, 7)
+    let f_unsat = instances.pigeonhole(5)
+    for phase in 0u8 .. 3 {
+        for min_mode in 0u8 .. 3 {
+            let mut opts = solver.defaults()
+            opts.phase_saving = phase
+            opts.minimize = min_mode
+            let mut s1 = load_with(clone(f_sat), opts)
+            let (a1, m1) = solver.solve(mut s1)
+            assert(a1 == solver.Satisfiable)
+            assert(model_satisfies(clone(f_sat), m1))
+
+            let mut s2 = load_with(clone(f_unsat), opts)
+            let (a2, _) = solver.solve(mut s2)
+            assert(a2 == solver.Unsatisfiable)
+        }
+    }
+}
+
+@test
+fn order_heap_maintains_max_activity_and_membership_invariants() {
+    let mut o = order.empty()
+    let mut act: List[f64] = list.new()
+    for i in 0u64 .. 32 {
+        order.grow(mut o)
+        list.push(mut act, float.from_int((i * 17 + 5) % 32))
+        order.insert(mut o, act, int.narrow(i))
+    }
+    for i in 0u64 .. 32 {
+        assert(order.contains(o, int.narrow(i)))
+    }
+    // Raise several variables and verify strictly non-increasing pop order.
+    act[3] = 100.0
+    order.raise(mut o, act, 3)
+    act[19] = 50.0
+    order.raise(mut o, act, 19)
+    act[0] = 75.0
+    order.raise(mut o, act, 0)
+
+    let mut popped: List[u32] = list.new()
+    let mut prev: f64 = 1e300
+    while o.len > 0 {
+        let v = order.pop(mut o, act)
+        assert(!order.contains(o, v))
+        let a = act[int.widen(v)]
+        assert(a <= prev)
+        prev = a
+        list.push(mut popped, v)
+    }
+    assert(list.len(popped) == 32)
+    assert(popped[0] == 3)
+    assert(popped[1] == 0)
+    assert(popped[2] == 19)
+
+    // Rebuild with a subset and re-verify heap order.
+    let subset: List[u32] = [7, 19, 2, 0, 31, 3]
+    order.rebuild(mut o, act, subset)
+    assert(o.len == 6)
+    assert(order.contains(o, 3))
+    assert(!order.contains(o, 1))
+    assert(order.pop(mut o, act) == 3)
+    assert(order.pop(mut o, act) == 0)
+    assert(order.pop(mut o, act) == 19)
 }
