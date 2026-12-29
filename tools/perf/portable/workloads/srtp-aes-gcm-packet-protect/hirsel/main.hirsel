@@ -1,0 +1,339 @@
+type ProfileResult {
+    digest: String,
+    bytes: u64,
+    rejects: u64,
+    guard: u64,
+}
+
+fn word(argv: Args, at: u64) -> String {
+    match args.get(argv, at) {
+        Some(value) => clone(value),
+        None => "",
+    }
+}
+
+fn profile(name: String) -> schedule.SrtpProfile {
+    if name == "aes128-gcm" {
+        AeadAes128Gcm
+    } else if name == "aes256-gcm" {
+        AeadAes256Gcm
+    } else {
+        Aes128CmHmacSha1_80
+    }
+}
+
+fn key_bytes(p: schedule.SrtpProfile) -> Bytes {
+    let text = match p {
+        Aes128CmHmacSha1_80 => "e1f97a0d3e018be0d64fa32c06de41390ec675ad498afeebb6960b3aabe6",
+        AeadAes128Gcm => "000102030405060708090a0b0c0d0e0fa0a1a2a3a4a5a6a7a8a9aaab",
+        AeadAes256Gcm =>
+            "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b",
+    }
+    let mut out: Bytes = list.new()
+    assert(std.hex.decode(mut out, string.as_bytes(text)))
+    out
+}
+
+fn session(p: schedule.SrtpProfile) -> srtp.Session {
+    let send_raw = key_bytes(p)
+    let receive_raw = key_bytes(p)
+    let send_material = result.unwrap(secret.seal(take send_raw, "srtp_import(send)"))
+    let receive_material = result.unwrap(secret.seal(take receive_raw, "srtp_import(receive)"))
+    let send_schedule = result.unwrap(schedule.import_srtp(p, take send_material))
+    let receive_schedule = result.unwrap(schedule.import_srtp(p, take receive_material))
+    result
+        .unwrap(srtp.session_pair(
+        take send_schedule,
+        take receive_schedule,
+        p,
+        srtp.Limits(send_streams: 32, receive_streams: 32, ended_streams: 32),
+    ))
+}
+
+fn hash_wires(wires: List[Bytes], rtcp: List[Bytes]) -> String {
+    let mut h = std.sha256.start()
+    for wire in wires {
+        std.sha256.add(mut h, wire, 0, list.len(wire))
+    }
+    for wire in rtcp {
+        std.sha256.add(mut h, wire, 0, list.len(wire))
+    }
+    std.sha256.hex_of(std.sha256.finish(h))
+}
+
+fn protect_all(
+    c: Corpus,
+    p: schedule.SrtpProfile,
+) -> Result[(List[Bytes], List[Bytes]), srtp.SrtpError] {
+    let mut tx = session(p)
+    let mut wires: List[Bytes] = list.with_capacity(PACKETS)
+    for packet in c.packets {
+        let mut wire: Bytes = list.with_capacity(
+            list.len(packet.header) + list.len(packet.payload) + 16,
+        )
+        srtp.protect_rtp_into(mut tx, packet.header, packet.payload, 0, mut wire)?
+        list.push(mut wires, take wire)
+    }
+    let mut rtcp: List[Bytes] = list.with_capacity(RTCP_PACKETS)
+    for plain in c.rtcp {
+        let mut wire = clone(plain)
+        list.try_reserve(mut wire, 32) ?=> |c| srtp.Capacity(c)
+        srtp.protect_rtcp(mut tx, mut wire)?
+        list.push(mut rtcp, take wire)
+    }
+    Ok((take wires, take rtcp))
+}
+
+fn class_of(e: srtp.SrtpError) -> u8 {
+    match e {
+        srtp.Discarded(srtp.Malformed) => 1u8,
+        srtp.Discarded(srtp.Replayed) => 2u8,
+        srtp.Discarded(srtp.TooOld) => 3u8,
+        srtp.Discarded(srtp.Tampered) => 4u8,
+        srtp.Reused
+            | srtp.Exhausted
+            | srtp.Streams
+            | srtp.Retired
+            | srtp.Short
+            | srtp.Direction
+            | srtp.Schedule(..)
+            | srtp.Capacity(..) => 9u8,
+    }
+}
+
+fn functional_profile(c: Corpus, p: schedule.SrtpProfile) -> Result[ProfileResult, String] {
+    let (wires, rtcp) = protect_all(c, p) ?=> |_| "protect failed"
+    let digest = hash_wires(wires, rtcp)
+    // A jitter burst stays inside the 128-packet replay window and preserves every index.
+    let mut reordered = session(p)
+    for base in 0u64 .. PACKETS {
+        if base % 128u64 == 0 {
+            for j in 0u64 .. 120u64 {
+                let mut wire = clone(wires[base + j])
+                let _ = srtp.unprotect_rtp(mut reordered, mut wire)
+                    ?=> |_| "reordered RTP open failed"
+            }
+            for j in 0u64 .. 8u64 {
+                let mut wire = clone(wires[base + 127u64 - j])
+                let _ = srtp.unprotect_rtp(mut reordered, mut wire) ?=> |_| "jitter RTP open failed"
+            }
+        }
+    }
+    let mut rx = session(p)
+    let mut guard = 0u64
+    let mut total_bytes = 0u64
+    for i in 0u64 .. PACKETS {
+        let packet = c.packets[i]
+        let mut wire = clone(wires[i])
+        let opened = srtp.unprotect_rtp(mut rx, mut wire) ?=> |_| "RTP open failed"
+        let expected = 0xff00u64 + packet.index
+        if opened.index != expected || opened.ssrc != packet.ssrc {
+            return Error("RTP index or SSRC mismatch")
+        }
+        guard = int.wrapping_add(int.wrapping_mul(guard, 33), opened.index)
+        total_bytes += list.len(packet.payload)
+    }
+    for i in 0u64 .. RTCP_PACKETS {
+        let mut wire = clone(rtcp[i])
+        let plain = srtp.unprotect_rtcp(mut rx, mut wire) ?=> |_| "RTCP open failed"
+        if plain != list.len(c.rtcp[i]) {
+            return Error("RTCP length mismatch")
+        }
+    }
+    // Fixed controls use a fresh receiver so that each error is observed before state advances.
+    let mut rejects = 0u64
+    let mut replay = session(p)
+    let mut first = clone(wires[0])
+    let _ = srtp.unprotect_rtp(mut replay, mut first) ?=> |_| "replay setup failed"
+    let mut duplicate = clone(wires[0])
+    let replayed = match srtp.unprotect_rtp(mut replay, mut duplicate) {
+        Error(e) => class_of(e),
+        Ok(_) => 0u8,
+    }
+    if replayed != 2u8 {
+        return Error("replayed packet did not return Replayed")
+    }
+    let mut stale = session(p)
+    let mut recent = clone(wires[0])
+    let _ = srtp.unprotect_rtp(mut stale, mut recent) ?=> |_| "stale setup failed"
+    let mut far = clone(wires[3200])
+    let _ = srtp.unprotect_rtp(mut stale, mut far) ?=> |_| "stale window setup failed"
+    let mut old = clone(wires[0])
+    let too_old = match srtp.unprotect_rtp(mut stale, mut old) {
+        Error(e) => class_of(e),
+        Ok(_) => 0u8,
+    }
+    if too_old != 3u8 {
+        return Error("stale packet did not return TooOld")
+    }
+    let mut malformed = clone(wires[0])
+    list.truncate(mut malformed, 8)
+    let mut malformed_rx = session(p)
+    let malformed_code = match srtp.unprotect_rtp(mut malformed_rx, mut malformed) {
+        Error(e) => class_of(e),
+        Ok(_) => 0u8,
+    }
+    if malformed_code != 1u8 {
+        return Error("short packet did not return Malformed")
+    }
+    rejects += 3u64
+    for i in 0u64 .. 512u64 {
+        let mut bad = clone(wires[i])
+        if list.len(bad) == 0 {
+            return Error("empty protected packet")
+        }
+        bad[list.len(bad) - 1] ^= 1u8
+        let mut check = session(p)
+        let code = match srtp.unprotect_rtp(mut check, mut bad) {
+            Error(e) => class_of(e),
+            Ok(_) => 0u8,
+        }
+        if code != 4u8 {
+            return Error("tampered packet was not rejected as Tampered")
+        }
+        rejects += 1
+    }
+    Ok(ProfileResult(digest: digest, bytes: total_bytes, rejects: rejects, guard: guard))
+}
+
+fn counted(d: Dir, argv: Args, at: u64) -> Option[String] waits {
+    let Some(path) = args.get(argv, at) else {
+        return None
+    }
+    if result.is_ok(std.dir.stat(d, "(path)/perf.ctl")) {
+        Some(clone(path))
+    } else {
+        None
+    }
+}
+
+fn toggle(d: Dir, path: Option[String], message: String) -> Result[(), String] waits {
+    let Some(at) = path else {
+        return Ok(())
+    }
+    let mut ctl = std.file.open(d, "(at)/perf.ctl", Write) ?=> |_| "perf.ctl open"
+    std.file.write_all(mut ctl, string.as_bytes(message)) ?=> |_| "perf.ctl write"
+    std.file.close(take ctl) ?=> |_| "perf.ctl close"
+    let mut ack = std.file.open(d, "(at)/perf.ack", Read) ?=> |_| "perf.ack open"
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "perf.ack read"
+        if n == 0 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "perf.ack close"
+    if got != b"ack\n\x00" {
+        return Error("perf counter did not acknowledge")
+    }
+    Ok(())
+}
+
+fn run(
+    c: Corpus,
+    name: String,
+    op: String,
+    size: u64,
+    rounds: u64,
+    d: Dir,
+    argv: Args,
+    clock: Clock,
+    out: Stdout,
+) -> Result[(), String] waits {
+    let p = profile(name)
+    let (wires, rtcp) = protect_all(c, p) ?=> |_| "setup protect failed"
+    let path = counted(d, argv, 5)
+    let start = host.mono_ns(clock)
+    let mut guard = 0u64
+    for _ in 0u64 .. rounds {
+        if op == "protect-rtp" {
+            let mut tx = session(p)
+            let mut scratch: Bytes = list.with_capacity(1220 + 32)
+            for packet in c.packets {
+                list.clear(mut scratch)
+                let _ = srtp.protect_rtp_into(mut tx, packet.header, packet.payload, 0, mut scratch)
+                    ?=> |_| "RTP protect"
+            }
+        } else if op == "open-rtp" {
+            let mut rx = session(p)
+            for wire in wires {
+                let mut packet = clone(wire)
+                let opened = srtp.unprotect_rtp(mut rx, mut packet) ?=> |_| "RTP open"
+                guard = int.wrapping_add(guard, opened.index)
+            }
+        } else if op == "protect-rtcp" {
+            let mut tx = session(p)
+            for plain in c.rtcp {
+                let mut packet = clone(plain)
+                list.try_reserve(mut packet, 32) ?=> |_| "RTCP capacity"
+                let _ = srtp.protect_rtcp(mut tx, mut packet) ?=> |_| "RTCP protect"
+            }
+        } else if op == "open-rtcp" {
+            let mut rx = session(p)
+            for wire in rtcp {
+                let mut packet = clone(wire)
+                guard = int.wrapping_add(
+                    guard,
+                    srtp.unprotect_rtcp(mut rx, mut packet) ?=> |_| "RTCP open",
+                )
+            }
+        } else {
+            return Error("unknown operation")
+        }
+    }
+    let ns = host.mono_ns(clock) - start
+    toggle(d, path, "disable\n")?
+    let digest = hash_wires(wires, rtcp)
+    let packets = if op == "protect-rtcp" || op == "open-rtcp" {
+        RTCP_PACKETS
+    } else {
+        PACKETS
+    }
+    let total_bytes = if op == "protect-rtcp" || op == "open-rtcp" {
+        let mut n = 0u64
+        for packet in c.rtcp {
+            n += list.len(packet)
+        }
+        n
+    } else {
+        let mut n = 0u64
+        for packet in c.packets {
+            n += list.len(packet.payload)
+        }
+        n
+    }
+    stdout.write(
+        out, "{\"packets\":\(packets * rounds),\"bytes\":\(total_bytes * rounds),\"digest\":\"\(digest)\",\"guard\":\"\(guard)\",\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let c = make_corpus()
+    let command = word(argv, 0)
+    if command == "check" {
+        let a = functional_profile(c, AeadAes128Gcm)?
+        let b = functional_profile(c, AeadAes256Gcm)?
+        let cm = functional_profile(c, Aes128CmHmacSha1_80)?
+        stdout.write(
+            out, "{\"packets\":\(PACKETS * 3),\"bytes\":\(a.bytes + b.bytes + cm.bytes),\"digest\":\"\(a.digest):\(b.digest):\(cm.digest)\",\"guard\":\"\(int.wrapping_add(int.wrapping_add(a.guard, b.guard), cm.guard))\",\"rejects\":\(a.rejects + b.rejects + cm.rejects)}\n",
+        )
+            ?=> |_| "stdout"
+        return Ok(())
+    }
+    if command == "run" {
+        let name = word(argv, 1)
+        let op = word(argv, 2)
+        let size: u64 = match args.get(argv, 3) {
+            Some(value) => result.unwrap(int.parse(value)),
+            None => 0u64
+        }
+        let rounds: u64 = match args.get(argv, 4) {
+            Some(value) => result.unwrap(int.parse(value)),
+            None => 1u64
+        }
+        return run(c, name, op, size, rounds, d, argv, clock, out)
+    }
+    Error("expected check or run PROFILE OP SIZE ROUNDS")
+}
