@@ -9,6 +9,14 @@ writer (each a described function, `StaticFn`), a lower bound on the encoded len
 `Option[Inline[u8, 96]]`,
 which change with any default literal or `via` body decoding reads. `same_decoder(a, b)` compares
 the two decoders' static identities, allocates nothing and works with or without revisions.
+`lends_byte_slice(c)` checks whether `c` uses a built-in length-prefixed 1-byte-per-element
+decoder (`Bytes`, `List[u8]`, or `List[i8]`), and `lends_string(c)` checks whether `c` uses
+the built-in `String` decoder. `lend_byte_slice_at(b, start)` and `lend_string_at(b, start)`
+lend a whole value's payload view from `b[start..]` without allocating, returning `None` on
+truncation, trailing bytes, or invalid UTF-8 so callers can fall back to `decode_at`.
+`take_bytes_view(b, mut at)` and `take_string_view(b, mut at)` read a single length-prefixed
+field in place without allocating and return the same `DecodeError` as `take_bytes` and
+`take_string`.
 `of[T]()` is the only way a program names one. The checker resolves it per instance:
 
 | T | `of[T]()` is |

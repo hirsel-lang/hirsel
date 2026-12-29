@@ -983,6 +983,970 @@ fn i8_entry_scans(c: Clock) -> Result[(), Error] waits {
     close(take db)
 }
 
+fn cursor_same_reads(a: List[Read], b: List[Read]) -> bool {
+    if list.len(a) != list.len(b) {
+        return false
+    }
+    for i in 0u64 .. list.len(a) {
+        let same = match (a[i], b[i]) {
+            (Span(al, ah), Span(bl, bh)) => al == bl && ah == bh,
+            (Point(ak), Point(bk)) => ak == bk,
+            (Span(..), Point(..)) | (Point(..), Span(..)) => false,
+        }
+        if !same {
+            return false
+        }
+    }
+    true
+}
+
+fn bytes_entry_key(k: u64, _v: Bytes) -> Result[List[u64], Capacity] {
+    Ok([k])
+}
+
+fn bytes_entry_payload(_k: u64, v: Bytes) -> Result[Bytes, Capacity] {
+    Ok(clone(v))
+}
+
+fn bytes_law_value(k: u64) -> Bytes {
+    let mut out: Bytes = list.new()
+    for j in 0u64 .. (k % 7) {
+        list.push(mut out, int.truncate((k + j * 17) & 255))
+    }
+    take out
+}
+
+fn bytes_entry_matches(k: u64, payload: BytesEntry) -> bool {
+    let expected = bytes_law_value(k)
+    match payload {
+        LentBytes(raw) => raw == expected,
+        OwnedBytes(_) => false,
+    }
+}
+
+fn bytes_entries_body(
+    tx: Tx,
+    env: (Index[u64, u64, Bytes, Bytes], bool, Bound[u64], Bound[u64], u64),
+) -> Result[u64, Error] {
+    let (ix, visitor, lo, hi, limit) = view env
+    let mut seen = 0u64
+    let mut expected = match lo {
+        Unbounded => 0u64,
+        Included(start) => start,
+        Excluded(start) => start + 3,
+    }
+    let check = scoped fn(j: u64, k: u64, matches: bool) -> Result[Visit, Error] {
+        if j != k || k != expected || !matches {
+            fail("a bytes entry scan must lend each row in key order")
+        }
+        seen += 1
+        expected = if k == 1497 {
+            1501
+        } else if k == 1501 {
+            1503
+        } else {
+            k + 3
+        }
+        if seen == limit {
+            Ok(Stop)
+        } else {
+            Ok(Continue)
+        }
+    }
+    if visitor {
+        visit_bytes_entries(
+            tx,
+            ix,
+            lo,
+            hi,
+            scoped fn(take j: u64, take k: u64, payload: BytesEntry) -> Result[Visit, Error] {
+                check(j, k, bytes_entry_matches(k, payload))
+            },
+        )??
+    } else {
+        let mut rows = entries(tx, ix, lo, hi)?
+        while let Some(
+            (j, k, matches),
+        ) = next_bytes_entry(
+            mut rows,
+            fn(take j: u64, take k: u64, payload: BytesEntry) -> (u64, u64, bool) {
+                (j, k, bytes_entry_matches(k, payload))
+            },
+        )? forever {
+            if check(j, k, matches)? == Stop {
+                break
+            }
+        }
+    }
+    Ok(seen)
+}
+
+@test
+fn bytes_entry_scans(c: Clock) -> Result[(), Error] waits {
+    let mut db = test_db(c, 1073741824)
+    let mut schema = declare(db, Migrate)?
+    let mut decl = declare_table_with(
+        mut schema,
+        "blobs",
+        std.codec.key_u64(),
+        std.codec.of_bytes(),
+    )?
+    let ix: Index[
+        u64,
+        u64,
+        Bytes,
+        Bytes,
+    ] = covering(
+        mut schema,
+        mut decl,
+        "by_blob",
+        Many,
+        bytes_entry_key,
+        std.codec.key_u64(),
+        bytes_entry_payload,
+        std.codec.of_bytes(),
+    )?
+    let t = finish(mut schema, take decl)?
+    let _ = seal(mut db, take schema)?
+    let Committed(
+        _,
+    ) = run(
+        mut db,
+        None,
+        t,
+        fn(mut tx: Tx, rows: Table[u64, Bytes]) -> Result[(), Error] {
+            for i in 0u64 .. 1000 {
+                put(mut tx, rows, 3 * i, bytes_law_value(3 * i))?
+            }
+            Ok(())
+        },
+    )? else {
+        fail("the bytes fixture did not commit")
+    }
+    let ub: Bound[u64] = Unbounded
+    for limit in [1u64, 700u64, 5000u64] {
+        for visitor in [true, false] {
+            let Committed(
+                done,
+            ) = run(
+                mut db,
+                None,
+                (copy_env(t), (copy_env(ix), visitor, ub, ub, limit)),
+                fn(mut tx, env) -> Result[u64, Error] {
+                    let _ = delete(mut tx, env.0, 1500)?
+                    put(mut tx, env.0, 1501, bytes_law_value(1501))?
+                    bytes_entries_body(tx, env.1)
+                },
+            )? else {
+                fail("the bytes scan did not commit")
+            }
+            if done.value != order.min(limit, 1000) {
+                fail("a bytes entry scan must visit every row up to its Stop")
+            }
+        }
+    }
+    // Bounded visitor vs stepped scan must match exact count and read spans.
+    let mut spans: List[List[Read]] = list.new()
+    for visitor in [true, false] {
+        let Committed(
+            done,
+        ) = run(
+            mut db,
+            None,
+            (copy_env(t), (copy_env(ix), visitor, Included(300u64), Excluded(1800u64), 5000u64)),
+            fn(mut tx, env) -> Result[u64, Error] {
+                let _ = delete(mut tx, env.0, 1500)?
+                put(mut tx, env.0, 1501, bytes_law_value(1501))?
+                bytes_entries_body(tx, env.1)
+            },
+        )? else {
+            fail("bounded bytes scan did not commit")
+        }
+        if done.value != 500 {
+            fail("bounded bytes scan must visit exact range")
+        }
+        list.push(mut spans, clone(done.reads))
+    }
+    if !cursor_same_reads(spans[0u64], spans[1u64]) {
+        fail("visit_bytes_entries and next_bytes_entry must record identical read spans")
+    }
+    // Zero-copy allocation check on 1,000 x 1 KiB Bytes index entries.
+    let Committed(
+        _,
+    ) = run(
+        mut db,
+        None,
+        copy_env(t),
+        fn(mut tx: Tx, rows: Table[u64, Bytes]) -> Result[(), Error] {
+            let _ = delete(mut tx, rows, 1501)?
+            let mut blob: Bytes = list.with_capacity(1024)
+            list.fill(mut blob, 1024, 77u8)
+            for i in 0u64 .. 1000 {
+                put(mut tx, rows, 3 * i, clone(blob))?
+            }
+            Ok(())
+        },
+    )? else {
+        fail("zero-copy Bytes index seed did not commit")
+    }
+    let s = snapshot(db)
+    let r = law_reader(s)
+    let Seen(
+        Seen(value: Ok(bounded_seen), ..),
+    ) = look(
+        r,
+        s,
+        None,
+        copy_env(ix),
+        fn(tx: Tx, index: Index[u64, u64, Bytes, Bytes]) -> Result[u64, Error] {
+            let checked = bound bytes 8192 {
+                let mut count = 0u64
+                let visited = visit_bytes_entries(
+                    tx,
+                    index,
+                    Unbounded,
+                    Unbounded,
+                    scoped fn(
+                        take _j: u64,
+                        take _k: u64,
+                        payload: BytesEntry,
+                    ) -> Result[Visit, Error] {
+                        let LentBytes(raw) = payload else {
+                            fail("current-schema Bytes index row must be lent")
+                        }
+                        if list.len(raw) != 1024 || raw[0u64] != 77 || raw[1023u64] != 77 {
+                            fail("lent Bytes index row must expose full payload")
+                        }
+                        count += 1
+                        Ok(Continue)
+                    },
+                )
+                (take visited, count)
+            }
+            let Ok((Ok(Ok(())), count)) = checked else {
+                fail("1,000 lent 1 KiB Bytes index rows must fit inside 8 KiB allocation bound")
+            }
+            Ok(count)
+        },
+    )? else {
+        fail("zero-copy Bytes index look did not finish")
+    }
+    if bounded_seen != 1000 {
+        fail("zero-copy Bytes index scan must visit all 1,000 rows")
+    }
+    close(take db)
+}
+
+fn string_entry_key(k: u64, _v: String) -> Result[List[u64], Capacity] {
+    Ok([k])
+}
+
+fn string_entry_payload(_k: u64, v: String) -> Result[String, Capacity] {
+    Ok(string.from(v))
+}
+
+fn string_law_value(k: u64) -> String {
+    if k % 3 == 0 {
+        "row-\(k)-\u{00e9}"
+    } else if k % 3 == 1 {
+        "tag-\(k)-\u{1f30d}"
+    } else {
+        ""
+    }
+}
+
+fn string_entry_matches(k: u64, payload: StringEntry) -> bool {
+    let expected = string_law_value(k)
+    match payload {
+        LentString(text) => text == expected,
+        OwnedString(_) => false,
+    }
+}
+
+fn string_entries_body(
+    tx: Tx,
+    env: (Index[u64, u64, String, String], bool, Bound[u64], Bound[u64], u64),
+) -> Result[u64, Error] {
+    let (ix, visitor, lo, hi, limit) = view env
+    let mut seen = 0u64
+    let mut expected = match lo {
+        Unbounded => 0u64,
+        Included(start) => start,
+        Excluded(start) => start + 3,
+    }
+    let check = scoped fn(j: u64, k: u64, matches: bool) -> Result[Visit, Error] {
+        if j != k || k != expected || !matches {
+            fail("a string entry scan must lend each UTF-8 row in key order")
+        }
+        seen += 1
+        expected = if k == 1497 {
+            1501
+        } else if k == 1501 {
+            1503
+        } else {
+            k + 3
+        }
+        if seen == limit {
+            Ok(Stop)
+        } else {
+            Ok(Continue)
+        }
+    }
+    if visitor {
+        visit_string_entries(
+            tx,
+            ix,
+            lo,
+            hi,
+            scoped fn(take j: u64, take k: u64, payload: StringEntry) -> Result[Visit, Error] {
+                check(j, k, string_entry_matches(k, payload))
+            },
+        )??
+    } else {
+        let mut rows = entries(tx, ix, lo, hi)?
+        while let Some(
+            (j, k, matches),
+        ) = next_string_entry(
+            mut rows,
+            fn(take j: u64, take k: u64, payload: StringEntry) -> (u64, u64, bool) {
+                (j, k, string_entry_matches(k, payload))
+            },
+        )? forever {
+            if check(j, k, matches)? == Stop {
+                break
+            }
+        }
+    }
+    Ok(seen)
+}
+
+@test
+fn string_entry_scans(c: Clock) -> Result[(), Error] waits {
+    let mut db = test_db(c, 1073741824)
+    let mut schema = declare(db, Migrate)?
+    let mut decl = declare_table_with(
+        mut schema,
+        "labels",
+        std.codec.key_u64(),
+        std.codec.of_string(),
+    )?
+    let ix: Index[
+        u64,
+        u64,
+        String,
+        String,
+    ] = covering(
+        mut schema,
+        mut decl,
+        "by_label",
+        Many,
+        string_entry_key,
+        std.codec.key_u64(),
+        string_entry_payload,
+        std.codec.of_string(),
+    )?
+    let t = finish(mut schema, take decl)?
+    let _ = seal(mut db, take schema)?
+    let Committed(
+        _,
+    ) = run(
+        mut db,
+        None,
+        t,
+        fn(mut tx: Tx, rows: Table[u64, String]) -> Result[(), Error] {
+            for i in 0u64 .. 1000 {
+                put(mut tx, rows, 3 * i, string_law_value(3 * i))?
+            }
+            Ok(())
+        },
+    )? else {
+        fail("the string fixture did not commit")
+    }
+    let mut spans: List[List[Read]] = list.new()
+    for visitor in [true, false] {
+        let Committed(
+            done,
+        ) = run(
+            mut db,
+            None,
+            (copy_env(t), (copy_env(ix), visitor, Included(300u64), Excluded(1800u64), 5000u64)),
+            fn(mut tx, env) -> Result[u64, Error] {
+                let _ = delete(mut tx, env.0, 1500)?
+                put(mut tx, env.0, 1501, string_law_value(1501))?
+                string_entries_body(tx, env.1)
+            },
+        )? else {
+            fail("bounded string scan did not commit")
+        }
+        if done.value != 500 {
+            fail("bounded string scan must visit exact range")
+        }
+        list.push(mut spans, clone(done.reads))
+    }
+    if !cursor_same_reads(spans[0u64], spans[1u64]) {
+        fail("visit_string_entries and next_string_entry must record identical read spans")
+    }
+    // Zero-copy allocation check on 1,000 x 1 KiB String index entries.
+    let Committed(
+        _,
+    ) = run(
+        mut db,
+        None,
+        copy_env(t),
+        fn(mut tx: Tx, rows: Table[u64, String]) -> Result[(), Error] {
+            let _ = delete(mut tx, rows, 1501)?
+            let mut raw_text: Bytes = list.with_capacity(1024)
+            list.fill(mut raw_text, 1024, 97u8)
+            let text = string.from(option.unwrap(string.view_utf8(raw_text)))
+            for i in 0u64 .. 1000 {
+                put(mut tx, rows, 3 * i, string.from(text))?
+            }
+            Ok(())
+        },
+    )? else {
+        fail("zero-copy String index seed did not commit")
+    }
+    let s = snapshot(db)
+    let r = law_reader(s)
+    let Seen(
+        Seen(value: Ok(bounded_seen), ..),
+    ) = look(
+        r,
+        s,
+        None,
+        copy_env(ix),
+        fn(tx: Tx, index: Index[u64, u64, String, String]) -> Result[u64, Error] {
+            let checked = bound bytes 8192 {
+                let mut count = 0u64
+                let visited = visit_string_entries(
+                    tx,
+                    index,
+                    Unbounded,
+                    Unbounded,
+                    scoped fn(
+                        take _j: u64,
+                        take _k: u64,
+                        payload: StringEntry,
+                    ) -> Result[Visit, Error] {
+                        let LentString(text) = payload else {
+                            fail("current-schema String index row must be lent")
+                        }
+                        let raw = string.as_bytes(text)
+                        if list.len(raw) != 1024 || raw[0u64] != 97 || raw[1023u64] != 97 {
+                            fail("lent String index row must expose full UTF-8 payload")
+                        }
+                        count += 1
+                        Ok(Continue)
+                    },
+                )
+                (take visited, count)
+            }
+            let Ok((Ok(Ok(())), count)) = checked else {
+                fail("1,000 lent 1 KiB String index rows must fit inside 8 KiB allocation bound")
+            }
+            Ok(count)
+        },
+    )? else {
+        fail("zero-copy String index look did not finish")
+    }
+    if bounded_seen != 1000 {
+        fail("zero-copy String index scan must visit all 1,000 rows")
+    }
+    close(take db)
+}
+
+fn custom_law_bytes_encode(x: Bytes, out: std.codec.Sink) -> Result[(), std.codec.EncodeError] {
+    std.codec.emit_with(x, std.codec.of_bytes(), out)
+}
+
+fn custom_law_bytes_decode(b: Bytes, mut at: u64) -> Result[Bytes, std.codec.DecodeError] {
+    std.codec.take_bytes(b, mut at)
+}
+
+fn custom_law_bytes_schema(
+    mut s: std.codec.Schema,
+    _c: std.codec.Codec[Bytes],
+) -> Result[(), std.codec.EncodeError] {
+    std.codec.schema_of(mut s, std.codec.of_bytes())
+}
+
+fn custom_law_string_encode(x: String, out: std.codec.Sink) -> Result[(), std.codec.EncodeError] {
+    std.codec.emit_with(x, std.codec.of_string(), out)
+}
+
+fn custom_law_string_decode(b: Bytes, mut at: u64) -> Result[String, std.codec.DecodeError] {
+    std.codec.take_string(b, mut at)
+}
+
+fn custom_law_string_schema(
+    mut s: std.codec.Schema,
+    _c: std.codec.Codec[String],
+) -> Result[(), std.codec.EncodeError] {
+    std.codec.schema_of(mut s, std.codec.of_string())
+}
+
+fn encode_decode_error_tag(e: Error) -> (u64, u64) {
+    if let Decode(Truncated(at)) = e {
+        return (1, at)
+    }
+    if let Decode(Invalid(at)) = e {
+        return (2, at)
+    }
+    if let Decode(Utf8(at)) = e {
+        return (3, at)
+    }
+    if let Decode(Trailing(at)) = e {
+        return (4, at)
+    }
+    if let Stale(id) = e {
+        return (5, int.widen(id))
+    }
+    if let Corrupt(_) = e {
+        return (6, 0)
+    }
+    (99, 0)
+}
+
+@test
+fn entry_lending_fallback_laws(c: Clock) -> Result[(), Error] waits {
+    // 1. Custom decoders (same wire format, different PROG-9 identity) must NOT lend:
+    // they must always pass OwnedBytes / OwnedString.
+    let mut db = test_db(c, 1073741824)
+    let custom_bytes = std.codec.make(
+        custom_law_bytes_encode,
+        custom_law_bytes_decode,
+        custom_law_bytes_schema,
+        4,
+    )
+    let custom_string = std.codec.make(
+        custom_law_string_encode,
+        custom_law_string_decode,
+        custom_law_string_schema,
+        4,
+    )
+    let mut schema = declare(db, Migrate)?
+    let mut decl_b = declare_table_with(
+        mut schema,
+        "cb",
+        std.codec.key_u64(),
+        std.codec.of_bytes(),
+    )?
+    let ix_cb: Index[
+        u64,
+        u64,
+        Bytes,
+        Bytes,
+    ] = covering(
+        mut schema,
+        mut decl_b,
+        "by_cb",
+        Many,
+        bytes_entry_key,
+        std.codec.key_u64(),
+        bytes_entry_payload,
+        take custom_bytes,
+    )?
+    let tb = finish(mut schema, take decl_b)?
+    let mut decl_s = declare_table_with(
+        mut schema,
+        "cs",
+        std.codec.key_u64(),
+        std.codec.of_string(),
+    )?
+    let ix_cs: Index[
+        u64,
+        u64,
+        String,
+        String,
+    ] = covering(
+        mut schema,
+        mut decl_s,
+        "by_cs",
+        Many,
+        string_entry_key,
+        std.codec.key_u64(),
+        string_entry_payload,
+        take custom_string,
+    )?
+    let ts = finish(mut schema, take decl_s)?
+    let _ = seal(mut db, take schema)?
+    let Committed(
+        _,
+    ) = run(
+        mut db,
+        None,
+        (tb, ts),
+        fn(mut tx: Tx, env: (Table[u64, Bytes], Table[u64, String])) -> Result[(), Error] {
+            put(mut tx, env.0, 1u64, clone(b"hi"))?
+            put(mut tx, env.1, 1u64, string.from("hello"))
+        },
+    )? else {
+        fail("custom decoder fixture did not commit")
+    }
+    let s0 = snapshot(db)
+    let r0 = law_reader(s0)
+    let Seen(
+        Seen(value: Ok(()), ..),
+    ) = look(
+        r0,
+        s0,
+        None,
+        (copy_env(ix_cb), copy_env(ix_cs)),
+        fn(
+            tx: Tx,
+            env: (Index[u64, u64, Bytes, Bytes], Index[u64, u64, String, String]),
+        ) -> Result[(), Error] {
+            let mut br = entries(tx, env.0, Unbounded, Unbounded)?
+            let Some(
+                ok_b,
+            ) = next_bytes_entry(
+                mut br,
+                fn(take j: u64, take k: u64, v: BytesEntry) -> bool {
+                    match v {
+                        OwnedBytes(raw) => j == 1 && k == 1 && raw == b"hi",
+                        LentBytes(_) => false,
+                    }
+                },
+            )? else {
+                fail("custom bytes index must yield its row")
+            }
+            if !ok_b {
+                fail("custom bytes decoder must fall back to OwnedBytes")
+            }
+            let mut sr = entries(tx, env.1, Unbounded, Unbounded)?
+            let Some(
+                ok_s,
+            ) = next_string_entry(
+                mut sr,
+                fn(take j: u64, take k: u64, v: StringEntry) -> bool {
+                    match v {
+                        OwnedString(text) => j == 1 && k == 1 && text == "hello",
+                        LentString(_) => false,
+                    }
+                },
+            )? else {
+                fail("custom string index must yield its row")
+            }
+            if !ok_s {
+                fail("custom string decoder must fall back to OwnedString")
+            }
+            Ok(())
+        },
+    )? else {
+        fail("custom decoder check look did not finish")
+    }
+    close(take db)?
+
+    // 2. Malformed rows & unknown schema numbers on built-in Bytes, String, and List[i8]
+    // indexes must return the exact same Error and read spans in next_*_entry / visit_*_entries
+    // as in next_entry.
+    let mut db2 = test_db(c, 1073741824)
+    let mut sc2 = declare(db2, Migrate)?
+    let mut d_bytes = declare_table_with(mut sc2, "mb", std.codec.key_u64(), std.codec.of_bytes())?
+    let ix_mb: Index[
+        u64,
+        u64,
+        Bytes,
+        Bytes,
+    ] = covering(
+        mut sc2,
+        mut d_bytes,
+        "by_mb",
+        Many,
+        bytes_entry_key,
+        std.codec.key_u64(),
+        bytes_entry_payload,
+        std.codec.of_bytes(),
+    )?
+    let _ = finish(mut sc2, take d_bytes)?
+    let mut d_str = declare_table_with(mut sc2, "ms", std.codec.key_u64(), std.codec.of_string())?
+    let ix_ms: Index[
+        u64,
+        u64,
+        String,
+        String,
+    ] = covering(
+        mut sc2,
+        mut d_str,
+        "by_ms",
+        Many,
+        string_entry_key,
+        std.codec.key_u64(),
+        string_entry_payload,
+        std.codec.of_string(),
+    )?
+    let _ = finish(mut sc2, take d_str)?
+    let i8_val: std.codec.Codec[List[i8]] = std.codec.of_list()
+    let i8_pay: std.codec.Codec[List[i8]] = std.codec.of_list()
+    let mut d_i8 = declare_table_with(mut sc2, "mi", std.codec.key_u64(), take i8_val)?
+    let ix_mi: Index[
+        (),
+        u64,
+        List[i8],
+        List[i8],
+    ] = covering(
+        mut sc2,
+        mut d_i8,
+        "by_mi",
+        Many,
+        i8_entry_key,
+        std.codec.key_of(),
+        i8_entry_code,
+        take i8_pay,
+    )?
+    let _ = finish(mut sc2, take d_i8)?
+    let _ = seal(mut db2, take sc2)?
+
+    // Cases:
+    //  0: truncated schema header (1 byte)
+    //  1: truncated u32 count (4 bytes total)
+    //  2: truncated body (count=5, only 2 bytes)
+    //  3: trailing byte (count=2, 3 bytes)
+    //  4: wrong schema number (schema=9)
+    //  5: invalid UTF-8 (valid for Bytes/i8, Utf8 error for String)
+    let bad_payloads: List[
+        Bytes,
+    ] = [
+        clone(b"\x00"),
+        clone(b"\x00\x00\x01\x00"),
+        clone(b"\x00\x00\x05\x00\x00\x00ab"),
+        clone(b"\x00\x00\x02\x00\x00\x00abc"),
+        clone(b"\x09\x00\x02\x00\x00\x00ab"),
+        clone(b"\x00\x00\x03\x00\x00\x00a\xffb"),
+    ]
+    for case_idx in 0u64 .. list.len(bad_payloads) {
+        let payload = bad_payloads[case_idx]
+        // Install one row into each of the three indexes.
+        let mut kb: Bytes = list.new()
+        std.codec.encode_key(ix_mb.key, mut kb, 7u64)
+        std.codec.encode_key(ix_mb.primary, mut kb, 7u64)
+        let row_b = page_layout.Row(
+            key: clone(kb),
+            value: clone(payload),
+            charge: txn.entry(kb, payload),
+        )
+        install_cursor_law_rows(mut db2, ix_mb.id, [take row_b])?
+
+        let row_s = page_layout.Row(
+            key: clone(kb),
+            value: clone(payload),
+            charge: txn.entry(kb, payload),
+        )
+        install_cursor_law_rows(mut db2, ix_ms.id, [take row_s])?
+
+        let mut ki: Bytes = list.new()
+        std.codec.encode_key(ix_mi.primary, mut ki, 7u64)
+        let row_i = page_layout.Row(
+            key: clone(ki),
+            value: clone(payload),
+            charge: txn.entry(ki, payload),
+        )
+        install_cursor_law_rows(mut db2, ix_mi.id, [take row_i])?
+
+        let snap = snapshot(db2)
+        let rdr = law_reader(snap)
+
+        // Compare String index: next_entry vs next_string_entry vs visit_string_entries
+        let Seen(
+            Seen(value: ref_s, reads: ref_s_reads, ..),
+        ) = look(
+            rdr,
+            snap,
+            None,
+            copy_env(ix_ms),
+            fn(tx: Tx, index: Index[u64, u64, String, String]) -> Result[(), Error] {
+                let mut rows = entries(tx, index, Unbounded, Unbounded)?
+                let _ = next_entry(mut rows)?
+                Ok(())
+            },
+        )? else {
+            fail("ref string look did not finish")
+        }
+        let Seen(
+            Seen(value: step_s, reads: step_s_reads, ..),
+        ) = look(
+            rdr,
+            snap,
+            None,
+            copy_env(ix_ms),
+            fn(tx: Tx, index: Index[u64, u64, String, String]) -> Result[(), Error] {
+                let mut rows = entries(tx, index, Unbounded, Unbounded)?
+                let _ = next_string_entry(
+                    mut rows,
+                    fn(take _j: u64, take _k: u64, _v: StringEntry) -> () {},
+                )?
+                Ok(())
+            },
+        )? else {
+            fail("step string look did not finish")
+        }
+        let Seen(
+            Seen(value: vis_s, reads: vis_s_reads, ..),
+        ) = look(
+            rdr,
+            snap,
+            None,
+            copy_env(ix_ms),
+            fn(tx: Tx, index: Index[u64, u64, String, String]) -> Result[(), Error] {
+                visit_string_entries(
+                    tx,
+                    index,
+                    Unbounded,
+                    Unbounded,
+                    fn(take _j: u64, take _k: u64, _v: StringEntry) -> Result[Visit, Error] {
+                        Ok(Continue)
+                    },
+                )??
+                Ok(())
+            },
+        )? else {
+            fail("visit string look did not finish")
+        }
+        let (Error(es_ref), Error(es_step), Error(es_vis)) = (ref_s, step_s, vis_s) else {
+            fail("malformed string index row must fail in all three scan paths")
+        }
+        if encode_decode_error_tag(es_ref) != encode_decode_error_tag(es_step)
+            || encode_decode_error_tag(es_ref) != encode_decode_error_tag(es_vis)
+            || !cursor_same_reads(ref_s_reads, step_s_reads)
+            || !cursor_same_reads(ref_s_reads, vis_s_reads) {
+            fail("string lending scans must match next_entry error and read spans exactly")
+        }
+
+        // For cases 0..4 (malformed for Bytes and List[i8] too), verify Bytes and List[i8].
+        if case_idx < 5 {
+            let Seen(
+                Seen(value: ref_b, reads: ref_b_reads, ..),
+            ) = look(
+                rdr,
+                snap,
+                None,
+                copy_env(ix_mb),
+                fn(tx: Tx, index: Index[u64, u64, Bytes, Bytes]) -> Result[(), Error] {
+                    let mut rows = entries(tx, index, Unbounded, Unbounded)?
+                    let _ = next_entry(mut rows)?
+                    Ok(())
+                },
+            )? else {
+                fail("ref bytes look did not finish")
+            }
+            let Seen(
+                Seen(value: step_b, reads: step_b_reads, ..),
+            ) = look(
+                rdr,
+                snap,
+                None,
+                copy_env(ix_mb),
+                fn(tx: Tx, index: Index[u64, u64, Bytes, Bytes]) -> Result[(), Error] {
+                    let mut rows = entries(tx, index, Unbounded, Unbounded)?
+                    let _ = next_bytes_entry(
+                        mut rows,
+                        fn(take _j: u64, take _k: u64, _v: BytesEntry) -> () {},
+                    )?
+                    Ok(())
+                },
+            )? else {
+                fail("step bytes look did not finish")
+            }
+            let Seen(
+                Seen(value: vis_b, reads: vis_b_reads, ..),
+            ) = look(
+                rdr,
+                snap,
+                None,
+                copy_env(ix_mb),
+                fn(tx: Tx, index: Index[u64, u64, Bytes, Bytes]) -> Result[(), Error] {
+                    visit_bytes_entries(
+                        tx,
+                        index,
+                        Unbounded,
+                        Unbounded,
+                        fn(take _j: u64, take _k: u64, _v: BytesEntry) -> Result[Visit, Error] {
+                            Ok(Continue)
+                        },
+                    )??
+                    Ok(())
+                },
+            )? else {
+                fail("visit bytes look did not finish")
+            }
+            let (Error(eb_ref), Error(eb_step), Error(eb_vis)) = (ref_b, step_b, vis_b) else {
+                fail("malformed bytes index row must fail in all three scan paths")
+            }
+            if encode_decode_error_tag(eb_ref) != encode_decode_error_tag(eb_step)
+                || encode_decode_error_tag(eb_ref) != encode_decode_error_tag(eb_vis)
+                || !cursor_same_reads(ref_b_reads, step_b_reads)
+                || !cursor_same_reads(ref_b_reads, vis_b_reads) {
+                fail("bytes lending scans must match next_entry error and read spans exactly")
+            }
+
+            let Seen(
+                Seen(value: ref_i, reads: ref_i_reads, ..),
+            ) = look(
+                rdr,
+                snap,
+                None,
+                copy_env(ix_mi),
+                fn(tx: Tx, index: Index[(), u64, List[i8], List[i8]]) -> Result[(), Error] {
+                    let mut rows = entries(tx, index, Unbounded, Unbounded)?
+                    let _ = next_entry(mut rows)?
+                    Ok(())
+                },
+            )? else {
+                fail("ref i8 look did not finish")
+            }
+            let Seen(
+                Seen(value: step_i, reads: step_i_reads, ..),
+            ) = look(
+                rdr,
+                snap,
+                None,
+                copy_env(ix_mi),
+                fn(tx: Tx, index: Index[(), u64, List[i8], List[i8]]) -> Result[(), Error] {
+                    let mut rows = entries(tx, index, Unbounded, Unbounded)?
+                    let _ = next_i8_entry(mut rows, fn(take _k: u64, _v: I8Code) -> () {})?
+                    Ok(())
+                },
+            )? else {
+                fail("step i8 look did not finish")
+            }
+            let Seen(
+                Seen(value: vis_i, reads: vis_i_reads, ..),
+            ) = look(
+                rdr,
+                snap,
+                None,
+                copy_env(ix_mi),
+                fn(tx: Tx, index: Index[(), u64, List[i8], List[i8]]) -> Result[(), Error] {
+                    visit_i8_entries(
+                        tx,
+                        index,
+                        fn(take _k: u64, _v: I8Code) -> Result[Visit, Error] {
+                            Ok(Continue)
+                        },
+                    )??
+                    Ok(())
+                },
+            )? else {
+                fail("visit i8 look did not finish")
+            }
+            let (Error(ei_ref), Error(ei_step), Error(ei_vis)) = (ref_i, step_i, vis_i) else {
+                fail("malformed i8 index row must fail in all three scan paths")
+            }
+            if encode_decode_error_tag(ei_ref) != encode_decode_error_tag(ei_step)
+                || encode_decode_error_tag(ei_ref) != encode_decode_error_tag(ei_vis)
+                || !cursor_same_reads(ref_i_reads, step_i_reads)
+                || !cursor_same_reads(ref_i_reads, vis_i_reads) {
+                fail("i8 lending scans must match next_entry error and read spans exactly")
+            }
+        }
+    }
+    let empty_rows: List[page_layout.Row] = list.new()
+    install_cursor_law_rows(mut db2, ix_mb.id, clone(empty_rows))?
+    install_cursor_law_rows(mut db2, ix_ms.id, clone(empty_rows))?
+    install_cursor_law_rows(mut db2, ix_mi.id, empty_rows)?
+    close(take db2)
+}
+
 @test
 fn test_scoped_leaf_visitor_zero_copy(c: Clock) -> Result[(), Error] waits {
     let mut db = test_db(c, 1073741824)
