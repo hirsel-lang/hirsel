@@ -69,6 +69,69 @@ fn arm_vector_word(
     )
 }
 
+fn arm_frame_word(op: hcompiler.machine.Op, frame: u64) -> Option[(bool, u8, u64)] {
+    let (
+        load,
+        r,
+        s,
+    ) = if let hcompiler.machine.Move(
+        dst: hcompiler.machine.Reg(r),
+        src: hcompiler.machine.Slot(s),
+    ) = op {
+        (true, r, s)
+    } else if let hcompiler.machine.Move(
+        dst: hcompiler.machine.Slot(s),
+        src: hcompiler.machine.Reg(r),
+    ) = op {
+        (false, r, s)
+    } else {
+        return None
+    }
+    if r >= 16 || arm_reg(r) == 31 || s >= frame || s % 8 != 0 {
+        return None
+    }
+    Some((load, arm_reg(r), hcompiler.direct_aarch64.sp_offset(frame, s)))
+}
+
+// Only the frame gives us two checked, disjoint words in the current
+// allocation. Neighbouring Field offsets alone say nothing about faults
+// or host visibility. Never pass a probe, stop, access or register move.
+fn arm_frame_pair(
+    ops: List[hcompiler.machine.Op],
+    frame: u64,
+    j: u64,
+) -> Option[(u64, hcompiler.aarch64.Insn)] {
+    let (load, r, x) = arm_frame_word(ops[j], frame)?
+    let mut at = j + 1
+    let end = hcompiler.x86_64.next_op(ops, mut at)?
+    let (other, s, y) = arm_frame_word(ops[end], frame)?
+    if load != other || r == s {
+        return None
+    }
+    let (first, second, off) = if x + 8 == y {
+        (r, s, x)
+    } else if y + 8 == x {
+        (s, r, y)
+    } else {
+        return None
+    }
+    if off > 504 {
+        return None
+    }
+    Some((
+        end,
+        hcompiler.aarch64.Pair(
+            load: load,
+            width: hcompiler.aarch64.X64,
+            index: hcompiler.aarch64.Offset,
+            rt: first,
+            rt2: second,
+            rn: 31,
+            offset: int.narrow(off),
+        ),
+    ))
+}
+
 // A word move where a side may be a vector register, which holds the word in its low half.
 fn arm_word_move(
     mut a: hcompiler.aarch64.Asm,
@@ -1970,7 +2033,20 @@ fn arm_block(
                 hcompiler.direct_aarch64.prologue(mut ops, frame)
                 arm_frame(mut a, ops)?
             },
-            hcompiler.machine.Move(dst: d, src: s) => arm_word_move(mut a, d, s, p.frame)?,
+            hcompiler.machine.Move(dst: d, src: s) => {
+                if let Some((end, insn)) = arm_frame_pair(ops, p.frame, j) {
+                    // The second move can start the next call's arguments.
+                    for k in pos .. end {
+                        if let hcompiler.machine.Origin(inst: inst) = ops[k] {
+                            origin = inst
+                        }
+                    }
+                    hcompiler.aarch64.emit(mut a, insn)?
+                    pos = end + 1
+                } else {
+                    arm_word_move(mut a, d, s, p.frame)?
+                }
+            },
             hcompiler.machine.Imm(dst: d, bits: bits) => arm_const(mut a, arm_reg(d), bits)?,
             hcompiler.machine.Status(code: code) => {
                 arm_const(mut a, 16, int.widen(code))?
