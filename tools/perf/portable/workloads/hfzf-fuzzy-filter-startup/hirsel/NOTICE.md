@@ -1,6 +1,6 @@
 # Source and licensing
 
-The [htools](https://github.com/hirsel-lang/htools/tree/14064d78132d327f61bf002ec36dae50c2792147)
+The [htools](https://github.com/hirsel-lang/htools/tree/78df9dd3cb5a00d5d79f29f4d7dde977092fb2be)
 snapshot supplies `packages/fuzzy` and `tools/hfzf` under the [MIT license](LICENSE).
 The fuzzy package and the CLI program source are unchanged. The workload formats
 the CLI manifest and adds `tools/hfzf/laws.hirsel`. The workspace and `bench`

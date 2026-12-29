@@ -1,7 +1,7 @@
 # hfzf fuzzy filtering and startup
 
 This workload compares [htools](hirsel/NOTICE.md) at
-`14064d78132d327f61bf002ec36dae50c2792147` with skim 5.9.0 at
+`78df9dd3cb5a00d5d79f29f4d7dde977092fb2be` with skim 5.9.0 at
 `fe2bfbed9f85712e31d4fd5fedb6f15a81bb1a57`. Both release builds target
 x86-64-v3. Cargo uses an explicit Linux target to keep the target flags
 off host build scripts and procedural macros. The CLI and warm peer use
@@ -53,7 +53,28 @@ their own full rankings, including scores and original line bytes.
   until the driver ends the counter window. Serialization and SHA-256
   run after that window.
 
-[Raw totals](measurements.tsv) include one warm-up pair (0) and five
+### Bounded ranking
+
+For a limit of eight, hfzf retains scores and line offsets in a min-heap.
+It recovers the winning lines and their match positions after scoring.
+For case-insensitive matching on ASCII text, a scan for either case of each
+query byte rejects impossible lines. Non-ASCII queries or inputs still use
+the Unicode matcher.
+
+On Intel P-core 6, five pairs after warm-up compared this pin with
+`14064d78132d327f61bf002ec36dae50c2792147`. Both used the same compiler
+and target as the original run below. Each pair ran the old build first.
+The median ratios of new to old were as follows.
+
+| Row | Cycles | Instructions |
+|---|---:|---:|
+| Startup | 0.9547 | 0.8764 |
+| Warm, sensitive | 0.7925 | 0.9193 |
+| Warm, insensitive | 0.6875 | 0.7371 |
+
+### Original comparison with skim
+
+[Raw totals](measurements.tsv) for htools `14064d78` include one warm-up pair (0) and five
 interleaved pairs (1–5). Each cell below is the independent median of
 the five totals divided by the unit count, rounded to the nearest integer.
 The run used Linux, Intel Core i9-13900 P-core 14, `taskset`,
@@ -99,3 +120,16 @@ flat. Disabling GCC if-conversion restored the branch and cost 10.91
 cycles per iteration. This isolates a code generation opportunity in the
 range test. The complete filter also pays for Unicode traversal, scoring,
 allocation and sorting.
+
+## Sentinel stores
+
+The insensitive profile identified `hirsel.ai/strsim@1/strsim/align`.
+At line 201 of strsim's `fuzzy.hirsel`, a gap resets the run field to
+`-1`. The current release binary loads all ones with `movabs` at
+`0x204500` and stores that register at `0x20450d`.
+The [reduction](../../../mine/veins/x64-sentinel-store-register/main.hirsel)
+isolates a loaded slot and its sentinel write. GCC 15.2 writes the same
+value directly with a sign-extended immediate. Hirsel retires 11 instructions
+per iteration and GCC retires 10. Across seven pairs at three sizes,
+the cycle ratio was 0.995. The extra instruction cost no measurable cycles
+in this loop.
