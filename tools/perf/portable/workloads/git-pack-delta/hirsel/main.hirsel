@@ -1,0 +1,201 @@
+const LIMIT: u64 = 2097152
+
+type Step {
+    program: Bytes,
+    target: Bytes,
+}
+
+type Case {
+    base: Bytes,
+    steps: List[Step],
+}
+
+type Buffers {
+    current: Bytes,
+    spare: Bytes,
+}
+
+fn number(raw: Bytes, mut at: u64) -> Result[u64, String] {
+    if list.len(raw) - at < 8 {
+        return Error(string.from("missing length"))
+    }
+    let n = list.word_le::[u64](raw, at)
+    at += 8
+    Ok(n)
+}
+
+fn blob(raw: Bytes, mut at: u64) -> Result[Bytes, String] {
+    let n = number(raw, mut at)?
+    if n > list.len(raw) - at {
+        return Error(string.from("truncated blob"))
+    }
+    at += n
+    Ok(clone(list.slice(raw, at - n, at)))
+}
+
+fn cases(raw: Bytes) -> Result[List[Case], String] {
+    let mut at = 0u64
+    let count = number(raw, mut at)?
+    let mut items: List[Case] = []
+    for _ in 0u64 .. count {
+        let base = blob(raw, mut at)?
+        let hops = number(raw, mut at)?
+        if hops != 1 && hops != 16 {
+            return Error(string.from("invalid depth"))
+        }
+        let mut steps: List[Step] = []
+        for _ in 0u64 .. hops {
+            let program = blob(raw, mut at)?
+            let target = blob(raw, mut at)?
+            list.push(mut steps, Step(program: take program, target: take target))
+        }
+        list.push(mut items, Case(base: take base, steps: take steps))
+    }
+    if at != list.len(raw) {
+        return Error(string.from("trailing bytes"))
+    }
+    Ok(take items)
+}
+
+fn reject(raw: Bytes) -> Result[(), String] {
+    let mut at = 0u64
+    let count = number(raw, mut at)?
+    if count != 6 {
+        return Error(string.from("missing negatives"))
+    }
+    for i in 0u64 .. count {
+        let program = blob(raw, mut at)?
+        if result.is_ok(git.delta.apply(b"x", program, LIMIT)) {
+            return Error("accepted damaged program \(i)")
+        }
+    }
+    if at != list.len(raw) {
+        return Error(string.from("trailing negatives"))
+    }
+    Ok(())
+}
+
+fn verify(item: Case) -> Result[Buffers, String] {
+    let mut n = 0u64
+    for step in item.steps {
+        if list.len(step.target) > n {
+            n = list.len(step.target)
+        }
+    }
+    let mut current: Bytes = list.with_capacity(n)
+    let mut spare: Bytes = list.with_capacity(n)
+    for i in 0u64 .. list.len(item.steps) {
+        let step = item.steps[i]
+        let mut at = 0u64
+        let header = git.delta.sizes(step.program, mut at) ?=> |_| string.from("bad header")
+        let size = if i == 0 {
+            list.len(item.base)
+        } else {
+            list.len(current)
+        }
+        if header != (size, list.len(step.target)) {
+            return Error(string.from("header mismatch"))
+        }
+        if i == 0 {
+            git.delta.apply_into(item.base, step.program, LIMIT, mut spare)
+                ?=> |_| string.from("invalid delta")
+        } else {
+            git.delta.apply_into(current, step.program, LIMIT, mut spare)
+                ?=> |_| string.from("invalid hop")
+        }
+        if spare != step.target {
+            return Error("target mismatch at hop \(i)")
+        }
+        spare = replace(mut current, take spare)
+    }
+    Ok(Buffers(current: take current, spare: take spare))
+}
+
+fn decode(item: Case, mut buf: Buffers) -> Result[(), String] {
+    git.delta.apply_into(item.base, item.steps[0].program, LIMIT, mut buf.current)
+        ?=> |_| string.from("invalid delta")
+    for hop in 1u64 .. list.len(item.steps) {
+        if hop % 2 == 1 {
+            git.delta.apply_into(buf.current, item.steps[hop].program, LIMIT, mut buf.spare)
+                ?=> |_| string.from("invalid hop")
+        } else {
+            git.delta.apply_into(buf.spare, item.steps[hop].program, LIMIT, mut buf.current)
+                ?=> |_| string.from("invalid hop")
+        }
+    }
+    Ok(())
+}
+
+fn run(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let (Some(cmd), Some(path)) = (args.get(argv, 0), args.get(argv, 1)) else {
+        return Error(string.from("missing arguments"))
+    }
+    let mut raw: Bytes = []
+    std.file.read_bounded(d, mut raw, path, 268435456) ?=> |_| string.from("cannot read corpus")
+    if cmd == "reject" {
+        return reject(raw)
+    }
+    let Some(text) = args.get(argv, 2) else {
+        return Error(string.from("missing rounds"))
+    }
+    let rounds: u64 = int.parse(text) ?=> |_| string.from("invalid rounds")
+    if cmd != "run" || rounds == 0 {
+        return Error(string.from("usage: run INPUT ROUNDS [--perf-fifo CTL ACK]"))
+    }
+    let mut fifo: Option[(String, String)] = None
+    if let (
+        Some("--perf-fifo"),
+        Some(ctl),
+        Some(ack),
+    ) = (args.get(argv, 3), args.get(argv, 4), args.get(argv, 5)) {
+        fifo = perf_fifo_ready(d, Some((clone(ctl), clone(ack))))
+    }
+    let items = cases(raw)?
+    let mut buffers: List[Buffers] = []
+    let mut total = 0u64
+    let mut steps = 0u64
+    for item in items {
+        list.push(mut buffers, verify(item)?)
+        for step in item.steps {
+            total += list.len(step.target)
+            steps += 1
+        }
+    }
+    toggle(d, fifo, "enable\n")?
+    let begin = host.mono_ns(clock)
+    for _ in 0u64 .. rounds {
+        for i in 0u64 .. list.len(items) {
+            decode(items[i], mut buffers[i])?
+        }
+    }
+    let ns = host.mono_ns(clock) - begin
+    toggle(d, fifo, "disable\n")?
+    let mut digest = 14695981039346656037u64
+    for i in 0u64 .. list.len(items) {
+        let tail = list.len(items[i].steps) - 1
+        let body = if tail % 2 == 0 {
+            buffers[i].current
+        } else {
+            buffers[i].spare
+        }
+        if body != items[i].steps[tail].target {
+            return Error(string.from("timed target mismatch"))
+        }
+        for b in body {
+            digest = int.wrapping_mul(digest ^ int.widen(b), 1099511628211)
+        }
+    }
+    stdout.write(
+        out, "{\"rounds\":\(rounds),\"cases\":\(list.len(items)),\"steps\":\(steps * rounds),\"bytes\":\(total * rounds),\"digest\":\"\(digest:016x)\",\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| string.from("stdout")
+    Ok(())
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), Exit] waits {
+    if let Error(why) = run(argv, d, clock, out) {
+        stdout.write(out, "\(why)\n") ?=> |_| Exit(status: 1)
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}
