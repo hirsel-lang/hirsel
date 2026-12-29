@@ -308,10 +308,14 @@ hashing; they are there because RFC 9106's own test vector uses them. Lanes run 
 within one hash, which gives the same tag as parallel lanes. Only
 version `0x13` exists here: RFC 9106 specifies no other.
 
-`argon2.derive` selects an `argon2.Variant` and applies RFC 9106 §3.1. Salt and
-associated data can each be 0 through 2^32 − 1 bytes. All other parameter and output
-bounds match `id`. Use a fresh random 16-byte salt for passwords. The variant sets the
-type word in the initial hash and address blocks. Argon2d uses data-dependent addressing
+`argon2.derive` selects an RFC 9106 variant and accepts 0 through 2^32 − 1 bytes
+each for salt and associated data (§3.1). This permits salts shorter than 8 bytes,
+including an empty salt. Hirsel's `argon2.id` requires at least 8 bytes of salt and
+limits associated data to 32 bytes. All other parameter and output bounds match.
+Use a fresh random 16-byte salt for passwords.
+
+The variant sets the type word in the initial hash and address blocks.
+Argon2d uses data-dependent addressing
 throughout, Argon2i uses data-independent addressing throughout and Argon2id switches
 after the first two slices. Use Argon2id for new password hashes.
 
