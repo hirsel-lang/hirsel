@@ -16,7 +16,8 @@
 .equ ENTRY_STACK, 3088
 .equ LARGE_LIMIT, 262144
 .equ DIRECT_CLASS, 255
-.equ ALIGNED_CLASS, 254
+.equ ALIGNED_CLASS, 253
+.equ SLAB_CLASS, 254
 # Payloads through 2048 bytes have a class per 16 bytes, larger ones eight per doubling.
 .equ LAST_CLASS, 184
 # A list header takes 32 bytes, so its blocks wait on this class's list.
@@ -63,6 +64,20 @@
 # The direct mappings of a worker, newest first. The last 16 bytes of each hold the next one and
 # the one before, so the dispatch that joins the worker can unmap those it still has.
 .equ WORKER_MAPS, 2120
+.equ SLAB_ACTIVE, 2880
+.equ SLAB_LIST, 2888
+.equ SLAB_FIRST, 65536
+.equ SLAB_CHUNKS, 8
+.equ SLAB_CURSOR, 16
+.equ SLAB_END, 24
+.equ SLAB_EPOCH, 32
+.equ SLAB_CHARGED, 40
+.equ SLAB_DIRECT, 48
+.equ SLAB_GROW, 56
+.equ SLAB_CHILD, 64
+.equ SLAB_EXTERNAL, 72
+.equ SLAB_INITIAL_LIMIT, 80
+.equ SLAB_DESCRIPTOR, 96
 
 # The empty shell has no kernel imports. Enter once with the text base in
 # rdi and the decimal rate (or null) in rsi. Only a profiling launch maps a
@@ -1160,6 +1175,9 @@
     debug_live rdi
 .endif
     mov rax, [rdi]
+    movzx edx, al
+    cmp edx, SLAB_CLASS
+    je .Ldone\@
     .if !\resolved
     mov r11d, STATE
     .endif
@@ -1508,6 +1526,211 @@
     jmp \commit
 .endm
 
+.macro slab_map
+    xor edi, edi
+    mov edx, 3
+    mov r10d, 34
+    mov r8, -1
+    xor r9d, r9d
+    mov eax, 9
+    syscall
+    movabs rcx, -4096
+    cmp rax, rcx
+    ja 99f
+    add [r12 + MAPPED], rsi
+.endm
+
+.macro slab_first
+    mov esi, SLAB_FIRST
+    slab_map
+    lea rdx, [rax + SLAB_DESCRIPTOR]
+    mov [rax + SLAB_CURSOR], rdx
+    lea rdx, [rax + SLAB_FIRST]
+    mov [rax + SLAB_END], rdx
+    mov [rax + SLAB_GROW], rsi
+    mov rdx, [r12 + EPOCH - STATE]
+    mov [rax + SLAB_EPOCH], rdx
+.endm
+
+# rdi is the resolved state, r9 the region, rsi the physical bytes and rbx
+# the exact logical charge. The descriptor, not its sub-blocks, owns the debit.
+.macro slab_allocate denied
+    push r12
+    push r13
+    push r14
+    mov r12, rdi
+    mov r13, r9
+    mov r14, rbx
+    mov rbx, rsi
+    add rbx, 15
+    jc .Lslab_overflow\@
+    and rbx, -16
+    mov rax, [r12 + 24]
+    add rax, r14
+    jc .Lslab_refuse\@
+    # EPOCH never rewinds. Each new payer gets its own child and chunk chain,
+    # even when an outer Region is lent through a call inside a byte bound.
+    mov rax, [r12 + EPOCH - STATE]
+    cmp [r13 + SLAB_EPOCH], rax
+    je .Lslab_ready\@
+    mov rdx, [r13 + SLAB_CHILD]
+    test rdx, rdx
+    je .Lslab_child\@
+    cmp [rdx + SLAB_EPOCH], rax
+    jne .Lslab_child\@
+    mov r13, rdx
+    jmp .Lslab_ready\@
+.Lslab_overflow\@:
+    mov r14, -1
+.Lslab_refuse\@:
+    mov rdi, r12
+    mov rax, r14
+    pop r14
+    pop r13
+    pop r12
+    jmp \denied
+.Lslab_child\@:
+    slab_first
+    mov rdx, [r13 + SLAB_CHILD]
+    mov [rax + SLAB_CHILD], rdx
+    mov [r13 + SLAB_CHILD], rax
+    mov r13, rax
+.Lslab_ready\@:
+    cmp rbx, LARGE_LIMIT
+    ja .Lslab_direct\@
+    mov rax, [r13 + SLAB_CURSOR]
+    lea rdx, [rax + rbx + 16]
+    cmp rdx, [r13 + SLAB_END]
+    jbe .Lslab_fit\@
+    mov rsi, [r13 + SLAB_GROW]
+    add rsi, rsi
+    mov edx, 4194304
+    cmp rsi, rdx
+    cmova rsi, rdx
+    lea rdx, [rbx + 32 + 4095]
+    and rdx, -4096
+    cmp rsi, rdx
+    cmovb rsi, rdx
+    jmp .Lslab_map\@
+.Lslab_direct\@:
+    mov rsi, rbx
+    add rsi, 32 + 4095
+    jc .Lslab_overflow\@
+    and rsi, -4096
+.Lslab_map\@:
+    slab_map
+    mov [rax + 8], rsi
+    cmp rbx, LARGE_LIMIT
+    ja .Lslab_link_direct\@
+    mov rcx, [r13 + SLAB_CHUNKS]
+    mov [rax], rcx
+    mov [r13 + SLAB_CHUNKS], rax
+    mov [r13 + SLAB_GROW], rsi
+    advise_huge
+    lea rdx, [rax + rsi]
+    mov [r13 + SLAB_END], rdx
+    add rax, 16
+    lea rdx, [rax + rbx + 16]
+.Lslab_fit\@:
+    mov [r13 + SLAB_CURSOR], rdx
+    jmp .Lslab_block\@
+.Lslab_link_direct\@:
+    mov rcx, [r13 + SLAB_DIRECT]
+    mov [rax], rcx
+    mov [r13 + SLAB_DIRECT], rax
+    add rax, 16
+.Lslab_block\@:
+    # Fresh anonymous memory includes a zero charge word.
+    mov rcx, [r13 + SLAB_EPOCH]
+    or rcx, SLAB_CLASS
+    mov [rax], rcx
+    add rax, 16
+    add [r12 + 24], r14
+    add [r13 + SLAB_CHARGED], r14
+    mov rdi, r12
+    pop r14
+    pop r13
+    pop r12
+.endm
+
+.section .text.slab_open,"ax"
+    push r12
+    load_state r12, rax
+    slab_first
+    # The decode preflight must consult the worker that will make its homes.
+    mov rdx, [r12 + LIMIT - STATE]
+    mov [rax + SLAB_INITIAL_LIMIT], rdx
+    mov rdx, [r12 + SLAB_ACTIVE]
+    mov [rax], rdx
+    mov [r12 + SLAB_ACTIVE], rax
+    test rdx, rdx
+    jne .Lopened
+    mov [r12 + SLAB_LIST], rax
+.Lopened:
+    pop r12
+    xor edx, edx
+    ret
+    host_memory
+
+.section .text.slab_alloc,"ax"
+    push rbx
+    mov rbx, rdx
+    mov r9, rdi
+    load_state rdi, rax
+    slab_allocate .Lslab_denied
+    xor edx, edx
+    pop rbx
+    ret
+.Lslab_denied:
+    mov rcx, [rdi + 24]
+    not rcx
+    mov [rdi + CAUSE_REQ - STATE], rax
+    mov [rdi + CAUSE_REQ - STATE + 8], rcx
+    mov edx, 7
+    pop rbx
+    ret
+    host_memory
+
+.section .text.slab_drop,"ax"
+    mov r9, rdi
+    load_state r11, rax
+    mov rax, [r9]
+    mov [r11 + SLAB_ACTIVE], rax
+    test rax, rax
+    jne .Lslab_epoch
+    mov [r11 + SLAB_LIST], rax
+.Lslab_epoch:
+    lea rdi, [r9 + SLAB_EPOCH]
+    mov rsi, [rdi]
+    refund
+    mov r10, r11
+    .irp head, SLAB_DIRECT, SLAB_CHUNKS
+    mov rdi, [r9 + \head]
+.Lslab_walk_\head:
+    test rdi, rdi
+    je .Lslab_end_\head
+    mov rdx, [rdi]
+    mov rsi, [rdi + 8]
+    mov eax, 11
+    syscall
+    sub [r10 + MAPPED], rsi
+    mov rdi, rdx
+    jmp .Lslab_walk_\head
+.Lslab_end_\head:
+    .endr
+    mov rdi, r9
+    mov r9, [rdi + SLAB_CHILD]
+    mov esi, SLAB_FIRST
+    mov eax, 11
+    syscall
+    sub [r10 + MAPPED], rsi
+    mov r11, r10
+    test r9, r9
+    jne .Lslab_epoch
+    xor eax, eax
+    xor edx, edx
+    ret
+
 .section .text.list_reserve,"ax"
     # A null list passes a fresh header in r8, its heap in r10 and the caller PC in r11.
     test rdi, rdi
@@ -1569,7 +1792,11 @@
     push r11
     push rbx
     mov rbx, rax
+    movzx edx, byte ptr [r15 - 16]
+    cmp edx, SLAB_CLASS
+    je .Lslab_storage
     allocate rbx, .Lrestore_denied, 8, zero=0, grow=1, resolved=1
+.Lreserved:
     pop rbx
     add rsp, 8
     mov r9, rax
@@ -1604,6 +1831,10 @@
     xor eax, eax
     mov [rdi + 8], rax
     jmp .Lfirst
+.Lslab_storage:
+    mov r9, [r15 + 24]
+    slab_allocate .Lrestore_price
+    jmp .Lreserved
 .Linitial:
     push r15
     push r13
@@ -1622,6 +1853,7 @@
     # The charge fits 64 bits even where the rounded payload does not.
 .Lrestore_denied:
     mov rax, rbx
+.Lrestore_price:
     pop rbx
     add rsp, 8
 .Lrefuse:
@@ -1919,6 +2151,9 @@
 
 .section .text.free_list,"ax"
     test rdi, rdi
+    je .Lempty
+    movzx edx, byte ptr [rdi - 16]
+    cmp edx, SLAB_CLASS
     je .Lempty
     mov r9, rdi
 .ifdef HIRSEL_DEBUG_HEAP

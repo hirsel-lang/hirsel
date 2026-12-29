@@ -1,0 +1,377 @@
+// Model a slab with independent checked blocks. A lost link, early free or
+// second close remains visible to the same leak oracle as an ordinary list.
+fn rn_slab(mut vm: RnVm, b: ir.Body, r: ir.Range, args: List[u64]) -> Option[Option[List[u64]]] {
+    if ir.spelled(b, r, "slab_open") {
+        let owner = rn_alloc(mut vm, 96)
+        let limit = rn_load(vm, rn_state(vm, native.LIMIT))
+        rn_store(mut vm, owner + 80, limit)
+        return Some(Some([owner]))
+    }
+    if ir.spelled(b, r, "slab_alloc") {
+        let owner = args[0]
+        let Some(blocks) = rn_charged(mut vm, args[1] + 16, args[2]) else {
+            return Some(None)
+        }
+        let p = blocks[0]
+        let next = rn_load(vm, owner)
+        rn_store(mut vm, p, next)
+        rn_store(mut vm, p + 8, args[1])
+        rn_store(mut vm, owner, p)
+        return Some(Some([p + 16]))
+    }
+    if !ir.spelled(b, r, "slab_drop") {
+        return None
+    }
+    let owner = args[0]
+    assert(rn_load(vm, owner + 72) == 0)
+    let mut p = rn_load(vm, owner)
+    while p != 0 {
+        let next = rn_load(vm, p)
+        let h = p + 16
+        if rn_load(vm, p + 8) == native.LIST_STORAGE && rn_load(vm, h + 24) == owner {
+            let data = rn_load(vm, h)
+            rn_free(mut vm, data)
+        }
+        rn_free(mut vm, p)
+        p = next
+    }
+    rn_free(mut vm, owner)
+    Some(Some([]))
+}
+
+fn slab_ops(bodies: List[ir.Body]) -> (bool, bool, bool) {
+    let mut opens = false
+    let mut allocates = false
+    let mut closes = false
+    for b in bodies {
+        opens = opens || rn_has_runtime(b, "slab_open")
+        allocates = allocates || rn_has_runtime(b, "slab_alloc")
+        closes = closes || rn_has_runtime(b, "slab_drop")
+    }
+    (opens, allocates, closes)
+}
+
+@test
+fn slab_region_only_in_fixed_x86_heap_programs() -> Result[(), ()] {
+    let src =
+        #|fn main() -> u64 {
+        #|    region r { text.len(text.copy_in(r, "control")) }
+        #|}
+        #|
+    let (_, native_rows) = rn_lowered(src)
+    assert(slab_ops(native_rows) == (true, true, true))
+    let tasks = swap(src, "fn main() -> u64", "pub fn main(_: Tasks) -> u64 waits")
+    let (_, task_rows) = rn_lowered(tasks)
+    assert(slab_ops(task_rows) == (false, false, false))
+    assert(rn_has_runtime(task_rows[0], "task_region_slot_alloc"))
+    for target in [member.Aarch64Linux, member.Aarch64Darwin] {
+        let (_, other) = rn_lowered_for(src, target)
+        assert(slab_ops(other) == (false, false, false))
+    }
+    assert(result.is_ok(native.check_state_page_layout(native.native_state_slots())))
+    let guest = swap(src, "-> u64", "-> i64")
+    let (
+        m,
+        c,
+    ) = st_check_source(swap(
+        guest,
+        "text.len(text.copy_in(r, \"control\"))",
+        "int.narrow(text.len(text.copy_in(r, \"control\")))",
+    ))?
+    let mut sx = native.session()
+    if let Error(
+        why,
+    ) = native.standalone_target(mut sx, m, c, ir.empty_list(), member.X86_64Linux) {
+        fail(why)
+    }
+    let link = option.unwrap(native.checked_link(sx))
+    for name in ["slab_open", "slab_alloc", "slab_drop"] {
+        let symbol = member.Runtime(direct.FIRST_RUNTIME + int.narrow(runtime_index(name)))
+        let mut found = false
+        for mem in link.members {
+            if mem.header.origin == symbol {
+                assert(list.is_empty(mem.refs))
+                found = true
+            }
+        }
+        assert(found, name)
+    }
+    Ok(())
+}
+
+fn slab_schema_rejects(field: String, extra: String) {
+    let src = "type Root { inner: Inner }\ntype Inner { field: \(field) }\n\(extra)"
+    let Ok((m, c)) = st_check_source(src) else {
+        fail("invalid fixture \(field)")
+    }
+    assert(result.is_err(data_schema.lower(m, c, "slab_v1", 0)), field)
+}
+
+@test
+fn slab_region_keeps_resource_finalizers() {
+    slab_schema_rejects("Guard", "resource type Guard { n: u64 } drop(g) {}\n")
+    let main =
+        #|type Pair { a: Note, b: Note }
+        #|fn main(out: Stdout) -> u64 waits {
+        #|    let p = Pair(a: note(out, "1"), b: note(out, "2"))
+        #|    42
+        #|}
+        #|
+    assert(rn_gave("\(rn_note())\(main)", 42, "21"))
+}
+
+@test
+fn slab_region_keeps_secret_destruction_on_unwind() {
+    slab_schema_rejects("Secret[Bytes]", "")
+    let src =
+        #|type Item { key: Secret[Bytes] }
+        #|fn consume(take key: Secret[Bytes], d: u64) -> u64 {
+        #|    let item = Item(key: take key)
+        #|    42 / d
+        #|}
+        #|
+    let (_, _, bodies) = wf_lower(src)
+    assert(slab_ops(bodies) == (false, false, false))
+    for d in 0u64 .. 2 {
+        let mut vm = rn_vm()
+        let got = rn_body(mut vm, bodies, 0, [73, d])
+        assert((got == None) == (d == 0))
+        assert(vm.secret_drops == [73u64] && map.len(vm.live) == 0)
+    }
+}
+
+@test
+fn slab_region_never_takes_shared_backing() {
+    for field in ["Rc[u64]", "Arc[u64]", "Shared[u64]", "Latest[u64]", "Cell[u64]"] {
+        slab_schema_rejects(field, "")
+    }
+    let keep = rc.new(clone("still live"))
+    let other = arc.new(clone("held"))
+    region r {
+        let t = text.copy_in(r, "tmp")
+        let pair = (rc.share(keep), arc.share(other))
+        assert(text.len(t) == 3 && pair.0 == keep && pair.1 == other)
+    }
+    assert(result.unwrap(rc.try_unwrap(take keep)) == "still live")
+    assert(result.unwrap(arc.try_unwrap(take other)) == "held")
+}
+
+fn slab_propagate(s: String) -> Result[u64, u64] {
+    region r {
+        let t = text.copy_in(r, s)
+        let bad: Result[u64, u64] = Error(text.len(t))
+        let n = bad?
+        Ok(n)
+    }
+}
+
+@test
+fn slab_region_propagation_reclaims_each_failed_copy() {
+    let ok = bound bytes 16 {
+        for _ in 0u64 .. 10000 {
+            assert(slab_propagate("failure") == Error(7u64))
+        }
+        region r {
+            text.len(text.copy_in(r, "restored"))
+        }
+    }
+    assert(result.unwrap(ok) == 8)
+}
+
+@test
+fn slab_region_admits_rounded_logical_bytes_at_each_copy() {
+    let ok = bound bytes 48 {
+        region r {
+            let a = text.copy_in(r, "")
+            let b = text.copy_in(r, "abcd")
+            let c = text.copy_in(r, "123456789")
+            text.len(a) + text.len(b) + text.len(c)
+        }
+    }
+    assert(result.unwrap(ok) == 13)
+    let Ok(Error(causes)) = isolate(
+        fn() {
+            let _ = bound bytes 47 {
+                region r {
+                    let _ = text.copy_in(r, "")
+                    let _ = text.copy_in(r, "abcd")
+                    let _ = text.copy_in(r, "123456789")
+                }
+            }
+        },
+    ) else {
+        fail("missing capacity")
+    }
+    let mut refused = 0u64
+    for cause in causes {
+        if let Capacity(c) = cause.kind {
+            assert(c.requested == 24 && c.available == 23)
+            refused += 1
+        }
+    }
+    assert(refused == 1)
+}
+
+fn slab_text(n: u64) -> String {
+    let mut raw: Bytes = list.with_capacity(n)
+    list.fill(mut raw, n, 97u8)
+    result.unwrap(string.from_utf8(take raw))
+}
+
+@test
+fn slab_region_lent_under_a_child_bound_refunds_the_right_payer() {
+    let big = slab_text(79992)
+    let ok = bound bytes 1000000 {
+        for _ in 0u64 .. 14 {
+            region r {
+                let first = text.copy_in(r, "first")
+                let n = bound bytes 100000 {
+                    text.len(text.copy_in(r, big))
+                }
+                assert(result.unwrap(n) == 79992)
+                assert(text.as_string(first) == "first")
+            }
+            assert(result.is_ok(
+                bound bytes 1000000 {
+                    1u64
+                },
+            ))
+        }
+    }
+    assert(result.is_ok(ok))
+}
+
+@test
+fn slab_region_chunk_growth_preserves_old_views_and_releases_capacity() {
+    let big = slab_text(65512)
+    let ok = bound bytes 8386576 {
+        for _ in 0u64 .. 3 {
+            region r {
+                let first = text.copy_in(r, "original")
+                for _ in 0u64 .. 128 {
+                    let next = text.copy_in(r, big)
+                    assert(text.as_string(next) == big)
+                }
+                assert(text.as_string(first) == "original")
+            }
+        }
+    }
+    assert(result.is_ok(ok))
+}
+
+@test
+fn slab_region_direct_mappings_do_not_outlive_the_owner() {
+    let big = slab_text(524288)
+    let ok = bound bytes 524296 {
+        for _ in 0u64 .. 1000 {
+            region r {
+                let t = text.copy_in(r, big)
+                assert(text.as_string(t) == big)
+            }
+        }
+    }
+    assert(result.is_ok(ok))
+}
+
+// The class branch in both releases must reach the null return before a
+// store, a syscall, a freelist lookup, or a load through the list's payload.
+fn slab_release_guard(code: Bytes) {
+    let ops = result.unwrap(direct_check.decode(code))
+    let mut empty: Option[u64] = None
+    let mut class = false
+    for op in ops {
+        if op.opcode == 0x0F84 {
+            let dest = op.at + op.len + int.narrow::[i64, u64](option.unwrap(op.rel))
+            if let Some(done) = empty {
+                assert(class && dest == done)
+                return
+            }
+            empty = Some(dest)
+        } else if op.opcode == 0x81 {
+            class = list.word_le::[u32](code, op.at + op.len - 4) == 254
+        } else {
+            assert(
+                op.opcode == 0x85 || op.opcode == 0x83 || op.opcode == 0x8B || op.opcode == 0x0FB6,
+            )
+        }
+    }
+    fail("no slab release guard")
+}
+
+@test
+fn slab_region_stray_free_and_free_list_take_the_empty_path() -> Result[(), ()] {
+    let src =
+        #|fn consume(take xs: List[String], take n: Box[u64]) -> u64 { list.len(xs) + box.unbox(take n) }
+        #|fn main() -> i64 { int.narrow(consume([clone("x")], box.new(41u64))) }
+        #|
+    let (m, c) = st_check_source(src)?
+    let mut sx = native.session()
+    if let Error(
+        why,
+    ) = native.standalone_target(mut sx, m, c, ir.empty_list(), member.X86_64Linux) {
+        fail(why)
+    }
+    let link = option.unwrap(native.checked_link(sx))
+    for name in ["free", "free_list"] {
+        let symbol = member.Runtime(direct.FIRST_RUNTIME + int.narrow(runtime_index(name)))
+        let mut found = false
+        for mem in link.members {
+            if mem.header.origin == symbol {
+                slab_release_guard(mem.bytes)
+                found = true
+            }
+        }
+        assert(found, name)
+    }
+    Ok(())
+}
+
+type SlabDecoded {
+    words: List[String],
+    nested: List[List[u64]]
+}
+
+@test
+fn slab_region_decoded_children_outlive_the_scratch_table() {
+    let witness: std.data.Witness[SlabDecoded] = std.data.witness("sample")
+    let limits = std.data.Limits(
+        input_bytes: 4096,
+        depth: 16,
+        nodes: 256,
+        collection: 64,
+        decoded_bytes: 65536,
+        comparison_bytes: 65536,
+        diagnostics: 8,
+        validation_steps: 100000,
+        validation_bytes: 65536,
+    )
+    let source = b"sample.SlabDecoded(words: [\"left\", \"right\"], nested: [[], [37, 5]])"
+    let Ok(take saved) = std.data.decode(witness, source, limits) else {
+        fail("unexpected refusal")
+    }
+    for _ in 0u64 .. 8 {
+        let bad = std.data.decode(witness, b"sample.SlabDecoded(words: [1])", limits)
+        assert(result.is_err(bad))
+        region r {
+            let other = text.copy_in(r, "overwritten")
+            assert(text.as_string(other) == "overwritten")
+        }
+    }
+    assert(saved.words == ["left", "right"])
+    assert(list.is_empty(saved.nested[0]) && saved.nested[1][0] + saved.nested[1][1] == 42)
+}
+
+@test
+fn slab_region_builder_growth_preserves_prior_elements() {
+    region r {
+        let mut b: SpanBuilder[u64, in r] = span.with_capacity(r, 1)
+        for i in 0u64 .. 4096 {
+            span.push(mut b, i)
+        }
+        let held = span.finish(take b)
+        assert(span.len(held) == 4096)
+        for i in 0u64 .. 4096 {
+            assert(span.get(held, i) == Some(i))
+        }
+    }
+}

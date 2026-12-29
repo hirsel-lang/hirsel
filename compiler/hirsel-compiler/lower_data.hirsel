@@ -208,11 +208,35 @@ fn data_decode(
     let zero = constant(mut l, 0)
     let eight = constant(mut l, 8)
     let span = binary_op(mut l, ir.Mul, types.U64, count, eight)
-    let homes = one(runtime2(mut l, "map_alloc", span, zero, 1, true))
+    // Only the table and block zero are scratch. All children become ordinary
+    // owned pointers in the returned image. Check their charges before publishing
+    // any of them, so a refusal has no partial heap graph to walk.
+    let slab = if slab_region(l) {
+        let owner = slab_open(mut l)
+        ir.push(mut l.scope, Slab(owner))
+        Some(owner)
+    } else {
+        None
+    }
+    let (homes, start) = match slab {
+        Some(owner) => {
+            let table = slab_alloc(mut l, owner, span)
+            let data = read_word(mut l, rows, 0)
+            let len = read_word(mut l, data, 1)
+            let root = slab_alloc(mut l, owner, len)
+            let src = read_word(mut l, data, 0)
+            let _ = runtime3(mut l, "move_bytes", root, src, len, 0, false)
+            store_word(mut l, table, 0, root)
+            let first = constant(mut l, 1)
+            admit_image(mut l, owner, rows, first, count)
+            (table, first)
+        },
+        None => (one(runtime2(mut l, "map_alloc", span, zero, 1, true)), zero),
+    }
     let head = block(mut l, 1)
     let body = block(mut l, 0)
     let done = block(mut l, 0)
-    jump1(mut l, head, zero)
+    jump1(mut l, head, start)
     l.cur = Some(head)
     let i = params_of(l, head)[0]
     let more = compare(mut l, ir.Lt, types.U64, i, count)
@@ -236,9 +260,13 @@ fn data_decode(
     l.cur = Some(none)
     jump1(mut l, placed, zero)
     l.cur = Some(fill)
-    ir.push(mut l.scope, Blocks(ptr: homes, count: i))
+    if slab == None {
+        ir.push(mut l.scope, Blocks(ptr: homes, count: i))
+    }
     let home = one(runtime2(mut l, "map_alloc", len, charge, 1, true))
-    let _ = pop_hold(m, c, mut l)
+    if slab == None {
+        let _ = pop_hold(m, c, mut l)
+    }
     let src = read_word(mut l, data, 0)
     let _ = runtime3(mut l, "move_bytes", home, src, len, 0, false)
     let rebased = compare(mut l, ir.Ne, types.U64, interior, zero)
@@ -275,9 +303,14 @@ fn data_decode(
     let root = read_word(mut l, homes, 0)
     let image = read_words(mut l, root, 0, words(m, c, ty))
     if !l.program.tasks {
+        if slab != None {
+            let held = pop_hold(m, c, mut l)
+            release(m, c, mut l, held)
+        } else {
+            let _ = runtime1(mut l, "free", root, 0, false)
+            let _ = runtime1(mut l, "free", homes, 0, false)
+        }
         let _ = pop_hold(m, c, mut l)
-        let _ = runtime1(mut l, "free", root, 0, false)
-        let _ = runtime1(mut l, "free", homes, 0, false)
         let result = signature_of(c, mut l.program, glue).result
         drop_value(m, c, mut l, result, [pieces])
         return Ok(Some(take image))
@@ -294,6 +327,52 @@ fn data_decode(
     let result = signature_of(c, mut l.program, glue).result
     drop_value(m, c, mut l, result, [pieces])
     Ok(Some(take out))
+}
+
+// The decoder has already materialized every byte vector and gives the
+// uncharged root first. No calls that can change payer or spend credit occur
+// between this walk and the matching map_alloc debits.
+fn admit_image(
+    mut l: Lower,
+    owner: ir.ValueId,
+    rows: ir.ValueId,
+    first: ir.ValueId,
+    count: ir.ValueId,
+) {
+    let used = read_word(mut l, owner, 10)
+    let max = constant(mut l, int.U64_MAX)
+    let room = wrap(mut l, ir.BitXor, used, max)
+    let head = block(mut l, 2)
+    let body = block(mut l, 0)
+    let next = block(mut l, 0)
+    let refused = block(mut l, 2)
+    let done = block(mut l, 0)
+    jump2(mut l, head, first, room)
+    l.cur = Some(head)
+    let p = params_of(l, head)
+    let more = compare(mut l, ir.Lt, types.U64, p[0], count)
+    branch(mut l, more, body, done)
+    l.cur = Some(body)
+    let stride = constant(mut l, 40)
+    let offset = wrap(mut l, ir.Mul, p[0], stride)
+    let piece = wrap(mut l, ir.Add, rows, offset)
+    let buffer = read_word(mut l, piece, 0)
+    let len = read_word(mut l, buffer, 1)
+    let price = read_word(mut l, piece, 1)
+    let zero = constant(mut l, 0)
+    let nonempty = compare(mut l, ir.Ne, types.U64, len, zero)
+    let n = select(mut l, nonempty, price, zero)
+    let fits = compare(mut l, ir.Le, types.U64, n, p[1])
+    let yes = edge(mut l, next, [])
+    let no = edge(mut l, refused, [n, p[1]])
+    close(mut l, ir.Branch(condition: fits, yes: yes, no: no))
+    map_refusal(mut l, refused)
+    l.cur = Some(next)
+    let one_more = constant(mut l, 1)
+    let after = wrap(mut l, ir.Add, p[0], one_more)
+    let left = wrap(mut l, ir.Sub, p[1], n)
+    jump2(mut l, head, after, left)
+    l.cur = Some(done)
 }
 
 fn free_blocks(mut l: Lower, blocks: ir.ValueId, count: ir.ValueId) {
