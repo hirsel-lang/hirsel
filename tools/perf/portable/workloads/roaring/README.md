@@ -2,7 +2,7 @@
 
 Run `bash hirsel-perf/run --rows roaring` in the unpacked x86-64 Linux bundle.
 GCC, GNU Make and coreutils are required. The driver uses
-[collections](https://github.com/hirsel-lang/collections/tree/ad5303d59328e15980f552ef7f85b761f3d97926)
+[collections](https://github.com/hirsel-lang/collections/tree/6a909d03afbb1cea124dd2bbcd825c7a17d2a823)
 from the bundled `hirsel/collections.hpkg`. Setup pins the archive by root in
 the isolated driver before the frozen build. The shared performance workspace
 keeps its existing collections dependency. To refresh the archive, run
@@ -16,11 +16,11 @@ with GCC `-O3 -DNDEBUG` and upstream runtime SIMD selection. Run
 eight original files from its `benchmarks/realdata` are under the upstream
 [license](third_party/croaring/LICENSE).
 
-The sample includes one adjacent pair per dataset. Setup also checks empty,
-dense, run and sparse inputs across 65535 and 65536. The upstream samples hold
-at most 92 values per set, so the `contains` rows use generated pairs of sixteen
-chunks each: `arrays`, `bitmaps` and `spans`, named after the containers they
-build. `gaps` is `bitmaps` without five of its chunks, so a key's chunk number is
+The sample includes one adjacent pair per dataset. `shapes` pairs empty, dense,
+run and sparse inputs across 65535 and 65536. The upstream samples hold at most
+92 values per set, so the `contains` rows and `bitmaps-or` use generated pairs
+of sixteen chunks each: `arrays`, `bitmaps` and `spans`, named after the
+containers they build. `gaps` is `bitmaps` without five of its chunks, so a key's chunk number is
 not its place in the list of chunks. To use the full corpus,
 set `data` to the pinned checkout's absolute `benchmarks/realdata` directory
 and run the following in the setup directory under Bash.
