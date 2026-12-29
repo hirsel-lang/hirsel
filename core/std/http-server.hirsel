@@ -88,7 +88,21 @@ const SHORT_REST_MS: u64 = 100
 type HeadResult: key = Ready(u64) | PeerClosed | IdleExpired | Resting(u64) | Rejected(u16)
 
 pub opaque type DrainSignal: send {
-    deadline: Latest[Option[u64]]
+    deadline: Latest[Option[StopTimes]]
+}
+
+// A stopping server closes its connections at `closes`. A request it still waits for then gets
+// its answer from `answer_by` on, while the connection can carry one.
+type StopTimes: inert {
+    closes: u64,
+    answer_by: u64,
+}
+
+const STOP_ANSWER_MS: u64 = 100
+
+fn stop_times(closes: u64, now: u64) -> StopTimes noalloc {
+    let room = order.min(STOP_ANSWER_MS * 1000000, int.saturating_sub(closes, now) / 2)
+    StopTimes(closes, answer_by: closes - room)
 }
 
 fn share_signal(signal: Option[DrainSignal]) -> Option[DrainSignal] noalloc {
@@ -101,10 +115,27 @@ fn share_signal(signal: Option[DrainSignal]) -> Option[DrainSignal] noalloc {
 
 pub fn stop_deadline(signal: Option[DrainSignal]) -> Option[u64] noalloc {
     if let Some(s) = signal {
-        let marked: Option[u64] = latest.read(s.deadline)
-        return marked
+        if let Some(times) = latest.read(s.deadline) {
+            return Some(times.closes)
+        }
     }
     None
+}
+
+// The end of a wait inside a request, whether a stop sets it, and whether it is the last look.
+// No signal wakes a parked wait, so while the server can still be stopped the wait looks again.
+fn stop_wait(signal: Option[DrainSignal], deadline: u64, now: u64) -> (u64, bool, bool) noalloc {
+    let Some(s) = signal else {
+        return (deadline, false, true)
+    }
+    if let Some(times) = latest.read(s.deadline) {
+        if times.answer_by < deadline {
+            return (times.answer_by, true, true)
+        }
+        return (deadline, false, true)
+    }
+    let look = clock.deadline_after_ms(now, STOP_ANSWER_MS)
+    (order.min(look, deadline), false, deadline <= look)
 }
 
 pub fn clamp_deadline(signal: Option[DrainSignal], own: u64) -> u64 noalloc {
@@ -2778,10 +2809,18 @@ fn handle[S: send, E: send, P: shareable + send](
         return (CloseConnection(PeerLost), take b)
     }
     loop {
+        let mut stopped = false
+        let mut last = true
         let next = if option.is_some(rendered) {
             channel.receive_until(commands, Never)
         } else {
-            let end = clamp_deadline(b.stop, b.exchange.handler_deadline)
+            let (
+                end,
+                by_stop,
+                final_look,
+            ) = stop_wait(b.stop, b.exchange.handler_deadline, host.mono_ns(b.clock))
+            stopped = by_stop
+            last = final_look
             channel.receive_until(commands, At(b.clock, end))
         }
         if let Ok(HandlerDone) = next {
@@ -2802,10 +2841,12 @@ fn handle[S: send, E: send, P: shareable + send](
         let command = match take next {
             Ok(take command) => take command,
             Error(Empty) => {
-                let end = clamp_deadline(b.stop, b.exchange.handler_deadline)
+                if !last {
+                    continue
+                }
                 timed_out = true
                 timed_out_at = host.mono_ns(b.clock)
-                timed_out_by_handler = end == b.exchange.handler_deadline
+                timed_out_by_handler = !stopped
                 task.cancel(mut child)
                 break
             },
@@ -2838,13 +2879,30 @@ fn handle[S: send, E: send, P: shareable + send](
                 source.body = Some(take b)
                 // try_send-drop-ok: requester-owned reply; a bounced value runs cleanup
                 let _ = channel.try_send(to, Ok(take source))
-                let loan_end = clamp_deadline(loan_stop, loan_deadline)
-                b = match channel.receive_until(restored, At(loan_clock, loan_end)) {
+                let mut loan_stopped = false
+                let returned = loop {
+                    let (
+                        loan_end,
+                        by_stop,
+                        final_look,
+                    ) = stop_wait(loan_stop, loan_deadline, host.mono_ns(loan_clock))
+                    loan_stopped = by_stop
+                    let got = channel.receive_until(restored, At(loan_clock, loan_end))
+                    if final_look {
+                        break take got
+                    }
+                    match take got {
+                        Ok(take back) => break Ok(take back),
+                        Error(Closed) => break Error(Closed),
+                        Error(Empty) => (),
+                    }
+                }
+                b = match take returned {
                     Ok(take back) => take back,
                     Error(Empty) => {
                         timed_out = true
                         timed_out_at = host.mono_ns(loan_clock)
-                        timed_out_by_handler = loan_end == loan_deadline
+                        timed_out_by_handler = !loan_stopped
                         task.cancel(mut child)
                         result.unwrap(channel.receive(restored))
                     },
