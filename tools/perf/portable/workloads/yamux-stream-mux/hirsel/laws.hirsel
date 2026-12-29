@@ -1,21 +1,251 @@
+fn raw_header(kind: u8, flags: u16, id: u32, value: u32) -> Bytes {
+    clone(bytebuf.view_inline(p2p.yamux.encode_header(kind, flags, id, value), 0, 12))
+}
+
+fn feed_all(mut c: p2p.yamux.Connection, data: Bytes) -> Result[(), p2p.yamux.Error] {
+    p2p.yamux.feed(mut c, data)
+}
+
 @test
-fn header_codec_round_trip() {
-    for i in 0u64 .. 256 {
-        let kind: u8 = int.truncate(i % 4)
-        let flags: u16 = int.truncate((i * 3) & 15)
-        let id: u32 = int.narrow(i * 2 + 1)
-        let value: u32 = int.narrow(i * 257)
-        let encoded = p2p.yamux.encode_header(kind, flags, id, value)
-        let decoded = result.unwrap(p2p.yamux.decode_header(encoded))
-        assert(decoded == (kind, flags, id, value))
+fn header_spec_wire_layout() {
+    // Data: version=0, kind=0, flags=SYN|FIN (0x0005), id=3, len=16384 (0x00004000)
+    let data_bytes: Bytes = [
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x05u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x03u8,
+        0x00u8,
+        0x00u8,
+        0x40u8,
+        0x00u8,
+    ]
+    assert(result.unwrap(p2p.yamux.decode_header(data_bytes)) == (0u8, 5u16, 3u32, 16384u32))
+    assert(raw_header(0u8, 5u16, 3u32, 16384u32) == data_bytes)
+
+    // WindowUpdate: version=0, kind=1, flags=ACK (0x0002), id=0x01020305, delta=262144 (0x00040000)
+    let wu_bytes: Bytes = [
+        0x00u8,
+        0x01u8,
+        0x00u8,
+        0x02u8,
+        0x01u8,
+        0x02u8,
+        0x03u8,
+        0x05u8,
+        0x00u8,
+        0x04u8,
+        0x00u8,
+        0x00u8,
+    ]
+    assert(
+        result.unwrap(p2p.yamux.decode_header(wu_bytes)) == (1u8, 2u16, 0x01020305u32, 262144u32),
+    )
+    assert(raw_header(1u8, 2u16, 0x01020305u32, 262144u32) == wu_bytes)
+
+    // Ping SYN: version=0, kind=2, flags=SYN (0x0001), id=0, opaque=0xdeadbeef
+    let ping_bytes: Bytes = [
+        0x00u8,
+        0x02u8,
+        0x00u8,
+        0x01u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0xdeu8,
+        0xadu8,
+        0xbeu8,
+        0xefu8,
+    ]
+    assert(result.unwrap(p2p.yamux.decode_header(ping_bytes)) == (2u8, 1u16, 0u32, 0xdeadbeefu32))
+    assert(raw_header(2u8, 1u16, 0u32, 0xdeadbeefu32) == ping_bytes)
+
+    // GoAway InternalError: version=0, kind=3, flags=0, id=0, code=2
+    let ga_bytes: Bytes = [
+        0x00u8,
+        0x03u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x02u8,
+    ]
+    assert(result.unwrap(p2p.yamux.decode_header(ga_bytes)) == (3u8, 0u16, 0u32, 2u32))
+    assert(raw_header(3u8, 0u16, 0u32, 2u32) == ga_bytes)
+
+    // Rejections: bad version, bad kind, truncated, oversized
+    let bad_ver: Bytes = [1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8]
+    assert(p2p.yamux.decode_header(bad_ver) == Error(Protocol))
+    let bad_kind: Bytes = [0u8, 4u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8]
+    assert(p2p.yamux.decode_header(bad_kind) == Error(Protocol))
+    assert(p2p.yamux.decode_header(list.slice(data_bytes, 0, 11)) == Error(Truncated))
+    let mut over = clone(data_bytes)
+    list.push(mut over, 0u8)
+    assert(p2p.yamux.decode_header(over) == Error(Limit))
+}
+
+@test
+fn header_and_body_split_boundaries() {
+    let mut wire: Bytes = list.new()
+    list.append(mut wire, raw_header(1u8, 1u16, 1u32, 0u32))
+    list.append(mut wire, raw_header(0u8, 0u16, 1u32, 8u32))
+    list.append(mut wire, b"abcdefgh")
+    list.append(mut wire, raw_header(0u8, 4u16, 1u32, 4u32))
+    list.append(mut wire, b"IJKL")
+
+    let budget = result.unwrap(p2p.yamux.reservation(2))
+    // Split at every possible offset covering header carry (1..12) and exact body ends (20, 32, 36).
+    for split in 1u64 .. list.len(wire) {
+        let mut c = result.unwrap(p2p.yamux.new(false, budget, 2))
+        assert(result.is_ok(feed_all(mut c, list.slice(wire, 0, split))))
+        assert(result.is_ok(feed_all(mut c, list.slice(wire, split, list.len(wire)))))
+        assert(result.unwrap(p2p.yamux.accept_stream(mut c)) == 1u32)
+        let mut got: Bytes = list.new()
+        loop {
+            let chunk = result.unwrap(p2p.yamux.recv(mut c, 1u32, 16))
+            if list.is_empty(chunk) {
+                break
+            }
+            list.append(mut got, chunk)
+        }
+        assert(got == b"abcdefghIJKL")
     }
 }
 
 @test
-fn inbound_stream_can_be_accepted() {
-    let mut c = result.unwrap(p2p.yamux.new(false, result.unwrap(p2p.yamux.reservation(1)), 1))
-    let syn = p2p.yamux.encode_header(0, 1, 1, 0)
-    result.unwrap(p2p.yamux.feed(mut c, syn))
-    assert(p2p.yamux.pending(c, true) == 1)
-    assert(p2p.yamux.accept_stream(mut c) == Ok(1))
+fn irregular_trace_classes() {
+    let budget = result.unwrap(p2p.yamux.reservation(4))
+
+    // Unknown stream data is ignored cleanly without killing connection.
+    let mut c_unk = result.unwrap(p2p.yamux.new(false, budget, 4))
+    assert(result.is_ok(feed_all(mut c_unk, raw_header(0u8, 0u16, 99u32, 0u32))))
+    assert(result.is_ok(feed_all(mut c_unk, raw_header(1u8, 1u16, 1u32, 0u32))))
+    assert(result.unwrap(p2p.yamux.accept_stream(mut c_unk)) == 1u32)
+
+    // SYN|ACK is a protocol error.
+    let mut c_synack = result.unwrap(p2p.yamux.new(false, budget, 4))
+    assert(feed_all(mut c_synack, raw_header(1u8, 3u16, 1u32, 0u32)) == Error(Protocol))
+
+    // RST|FIN is a protocol error.
+    let mut c_rstfin = result.unwrap(p2p.yamux.new(false, budget, 4))
+    assert(feed_all(mut c_rstfin, raw_header(1u8, 12u16, 1u32, 0u32)) == Error(Protocol))
+
+    // Flags > 15 is a protocol error.
+    let mut c_flags = result.unwrap(p2p.yamux.new(false, budget, 4))
+    assert(feed_all(mut c_flags, raw_header(0u8, 16u16, 1u32, 0u32)) == Error(Protocol))
+
+    // Stream frame with id == 0 is a protocol error.
+    let mut c_id0 = result.unwrap(p2p.yamux.new(false, budget, 4))
+    assert(feed_all(mut c_id0, raw_header(0u8, 0u16, 0u32, 0u32)) == Error(Protocol))
+
+    // Session frame with id != 0 is a protocol error.
+    let mut c_sess = result.unwrap(p2p.yamux.new(false, budget, 4))
+    assert(feed_all(mut c_sess, raw_header(2u8, 1u16, 1u32, 7u32)) == Error(Protocol))
+
+    // Data after FIN is a protocol error.
+    let mut c_fin = result.unwrap(p2p.yamux.new(false, budget, 4))
+    assert(result.is_ok(feed_all(mut c_fin, raw_header(1u8, 1u16, 1u32, 0u32))))
+    assert(result.is_ok(feed_all(mut c_fin, raw_header(0u8, 4u16, 1u32, 0u32))))
+    assert(feed_all(mut c_fin, raw_header(0u8, 0u16, 1u32, 1u32)) == Error(Protocol))
+
+    // Window overrun (> 256 KiB) is a protocol error.
+    let mut c_win = result.unwrap(p2p.yamux.new(false, budget, 4))
+    assert(result.is_ok(feed_all(mut c_win, raw_header(1u8, 1u16, 1u32, 0u32))))
+    assert(feed_all(mut c_win, raw_header(0u8, 0u16, 1u32, 262145u32)) == Error(Protocol))
+
+    // Reused ID and wrong parity are protocol errors; skipped ID opened later succeeds.
+    let mut c_id = result.unwrap(p2p.yamux.new(false, budget, 4))
+    assert(result.is_ok(feed_all(mut c_id, raw_header(1u8, 1u16, 5u32, 0u32))))
+    assert(result.is_ok(feed_all(mut c_id, raw_header(1u8, 1u16, 3u32, 0u32))))
+    assert(feed_all(mut c_id, raw_header(1u8, 1u16, 3u32, 0u32)) == Error(Protocol))
+    let mut c_par = result.unwrap(p2p.yamux.new(false, budget, 4))
+    assert(feed_all(mut c_par, raw_header(1u8, 1u16, 2u32, 0u32)) == Error(Protocol))
+
+    // Truncated header on disconnect returns Truncated.
+    let mut c_trunc = result.unwrap(p2p.yamux.new(false, budget, 4))
+    let partial = list.slice(raw_header(1u8, 1u16, 1u32, 0u32), 0, 7)
+    assert(result.is_ok(feed_all(mut c_trunc, partial)))
+    assert(p2p.yamux.disconnect(mut c_trunc) == Error(Truncated))
+}
+
+@test
+fn driver_split_invariance_and_fault_detection() {
+    // Build a 4-stream multi-frame trace with bodies spanning > 4096 bytes.
+    let mut wire: Bytes = list.new()
+    for s in 0u32 .. 4u32 {
+        list.append(mut wire, raw_header(1u8, 1u16, s * 2 + 1, 0u32))
+    }
+    let mut body: Bytes = list.with_capacity(5000)
+    for j in 0u64 .. 5000u64 {
+        list.push(mut body, int.truncate((j * 13 + 7) & 255))
+    }
+    for s in 0u32 .. 4u32 {
+        list.append(mut wire, raw_header(0u8, 0u16, s * 2 + 1, 5000u32))
+        list.append(mut wire, body)
+    }
+    for s in 0u32 .. 4u32 {
+        list.append(mut wire, raw_header(0u8, 4u16, s * 2 + 1, 64u32))
+        list.append(mut wire, list.slice(body, 0, 64))
+    }
+
+    let parsed = result.unwrap(parse_trace(wire, 4))
+    let spec_mtu = RowSpec(
+        file: "",
+        stream_count: 4,
+        max_streams: 4,
+        chunk_size: 1460,
+        varying_chunks: false,
+        drain_bytes: 8192,
+        is_send: false,
+        is_headers: false,
+    )
+    let spec_var = RowSpec(
+        file: "",
+        stream_count: 4,
+        max_streams: 4,
+        chunk_size: 4096,
+        varying_chunks: true,
+        drain_bytes: 8192,
+        is_send: false,
+        is_headers: false,
+    )
+    let spec_send = RowSpec(
+        file: "",
+        stream_count: 4,
+        max_streams: 4,
+        chunk_size: 1460,
+        varying_chunks: false,
+        drain_bytes: 0,
+        is_send: true,
+        is_headers: false,
+    )
+    let (_, d_mtu) = result.unwrap(run_receive_pass(wire, spec_mtu, true, parsed.expected_bodies))
+    let (_, d_var) = result.unwrap(run_receive_pass(wire, spec_var, true, parsed.expected_bodies))
+    let (
+        _,
+        _,
+        d_send,
+    ) = result.unwrap(run_send_pass(wire, parsed.ops, spec_send, true, parsed.expected_bodies))
+    assert(d_mtu == d_var)
+    assert(d_mtu == d_send)
+
+    // Deliberate body fault: flipping 1 byte in expected body must fail verification.
+    let mut bad_expected = clone(parsed.expected_bodies)
+    bad_expected[2][2500] = bad_expected[2][2500] ^ 1u8
+    assert(result.is_err(run_receive_pass(wire, spec_mtu, true, bad_expected)))
+    assert(result.is_err(run_send_pass(wire, parsed.ops, spec_send, true, bad_expected)))
+
+    // Deliberate header fault: invalid version byte must fail validate_headers.
+    let mut bad_hdr = raw_header(0u8, 1u16, 1u32, 64u32)
+    bad_hdr[0] = 9u8
+    assert(result.is_err(validate_headers(bad_hdr)))
 }

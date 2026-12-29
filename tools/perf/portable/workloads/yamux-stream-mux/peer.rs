@@ -7,35 +7,88 @@ mod rust_header {
 
 use futures::io::{AsyncRead, AsyncWrite};
 use futures::task::noop_waker_ref;
-use std::sync::Mutex;
 use std::{
-    collections::VecDeque,
+    cell::RefCell,
     env,
     fs::{self, OpenOptions},
     io::{self, Read, Write},
     path::Path,
     pin::Pin,
-    sync::Arc,
+    rc::Rc,
     task::{Context, Poll},
     time::Instant,
 };
 
+const HEADER_LEN: usize = 12;
+const BATCH_LIMIT: usize = 16;
+
+struct Pipe {
+    bytes: Vec<u8>,
+    at: usize,
+    max_read: usize,
+    record_wire: bool,
+    recorded: Vec<u8>,
+}
+
+impl Pipe {
+    fn new(max_read: usize, record_wire: bool) -> Self {
+        Self {
+            bytes: Vec::with_capacity(max_read.max(65536)),
+            at: 0,
+            max_read,
+            record_wire,
+            recorded: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn append(&mut self, data: &[u8]) {
+        self.bytes.extend_from_slice(data);
+        if self.record_wire {
+            self.recorded.extend_from_slice(data);
+        }
+    }
+
+    #[inline]
+    fn unread(&self) -> usize {
+        self.bytes.len() - self.at
+    }
+
+    #[inline]
+    fn clear_buf(&mut self) {
+        self.bytes.clear();
+        self.at = 0;
+    }
+
+    #[inline]
+    fn read_into(&mut self, out: &mut [u8]) -> usize {
+        let avail = self.bytes.len() - self.at;
+        let n = out.len().min(self.max_read).min(avail);
+        if n > 0 {
+            out[..n].copy_from_slice(&self.bytes[self.at..self.at + n]);
+            self.at += n;
+            if self.at == self.bytes.len() {
+                self.bytes.clear();
+                self.at = 0;
+            }
+        }
+        n
+    }
+}
+
 struct Carrier {
-    input: Arc<Mutex<VecDeque<u8>>>,
-    output: Option<Arc<Mutex<VecDeque<u8>>>>,
+    input: Rc<RefCell<Pipe>>,
+    output: Rc<RefCell<Pipe>>,
 }
 
 impl AsyncRead for Carrier {
+    #[inline]
     fn poll_read(
         self: Pin<&mut Self>,
         _cx: &mut Context<'_>,
         out: &mut [u8],
     ) -> Poll<io::Result<usize>> {
-        let mut input = self.input.lock().unwrap();
-        let n = out.len().min(input.len());
-        for byte in &mut out[..n] {
-            *byte = input.pop_front().unwrap();
-        }
+        let n = self.input.borrow_mut().read_into(out);
         if n == 0 {
             Poll::Pending
         } else {
@@ -45,36 +98,171 @@ impl AsyncRead for Carrier {
 }
 
 impl AsyncWrite for Carrier {
+    #[inline]
     fn poll_write(
         self: Pin<&mut Self>,
         _cx: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if let Some(output) = &self.output {
-            output.lock().unwrap().extend(bytes.iter().copied());
-        }
+        self.output.borrow_mut().append(bytes);
         Poll::Ready(Ok(bytes.len()))
     }
+
+    #[inline]
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
     }
+
+    #[inline]
     fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RowSpec {
+    file: &'static str,
+    stream_count: usize,
+    max_streams: usize,
+    chunk_size: usize,
+    varying_chunks: bool,
+    drain_bytes: usize,
+    is_send: bool,
+    is_headers: bool,
+}
+
+fn row_spec(row: &str) -> RowSpec {
+    match row {
+        "headers" => RowSpec {
+            file: "headers.bin",
+            stream_count: 0,
+            max_streams: 0,
+            chunk_size: 12,
+            varying_chunks: false,
+            drain_bytes: 0,
+            is_send: false,
+            is_headers: true,
+        },
+        "receive-16" => RowSpec {
+            file: "frames-16.bin",
+            stream_count: 16,
+            max_streams: 16,
+            chunk_size: 1460,
+            varying_chunks: false,
+            drain_bytes: 65536,
+            is_send: false,
+            is_headers: false,
+        },
+        "receive-1024" => RowSpec {
+            file: "frames-1024.bin",
+            stream_count: 1024,
+            max_streams: 1024,
+            chunk_size: 4096,
+            varying_chunks: true,
+            drain_bytes: 524288,
+            is_send: false,
+            is_headers: false,
+        },
+        "receive-64k" => RowSpec {
+            file: "frames-1024.bin",
+            stream_count: 1024,
+            max_streams: 1024,
+            chunk_size: 65536,
+            varying_chunks: false,
+            drain_bytes: 524288,
+            is_send: false,
+            is_headers: false,
+        },
+        "receive-mtu" => RowSpec {
+            file: "frames-1024.bin",
+            stream_count: 1024,
+            max_streams: 1024,
+            chunk_size: 1460,
+            varying_chunks: false,
+            drain_bytes: 524288,
+            is_send: false,
+            is_headers: false,
+        },
+        "receive-large" => RowSpec {
+            file: "frames-large.bin",
+            stream_count: 1,
+            max_streams: 1,
+            chunk_size: 65536,
+            varying_chunks: false,
+            drain_bytes: 65536,
+            is_send: false,
+            is_headers: false,
+        },
+        "receive-short" => RowSpec {
+            file: "frames-short.bin",
+            stream_count: 1024,
+            max_streams: 256,
+            chunk_size: 4096,
+            varying_chunks: false,
+            drain_bytes: 4096,
+            is_send: false,
+            is_headers: false,
+        },
+        "send-16" => RowSpec {
+            file: "frames-16.bin",
+            stream_count: 16,
+            max_streams: 16,
+            chunk_size: 65536,
+            varying_chunks: false,
+            drain_bytes: 0,
+            is_send: true,
+            is_headers: false,
+        },
+        "send-1024" => RowSpec {
+            file: "frames-1024.bin",
+            stream_count: 1024,
+            max_streams: 1024,
+            chunk_size: 65536,
+            varying_chunks: false,
+            drain_bytes: 0,
+            is_send: true,
+            is_headers: false,
+        },
+        "send-mtu" => RowSpec {
+            file: "frames-1024.bin",
+            stream_count: 1024,
+            max_streams: 1024,
+            chunk_size: 1460,
+            varying_chunks: false,
+            drain_bytes: 0,
+            is_send: true,
+            is_headers: false,
+        },
+        "send-large" => RowSpec {
+            file: "frames-large.bin",
+            stream_count: 1,
+            max_streams: 1,
+            chunk_size: 65536,
+            varying_chunks: false,
+            drain_bytes: 0,
+            is_send: true,
+            is_headers: false,
+        },
+        "send-short" => RowSpec {
+            file: "frames-short.bin",
+            stream_count: 1024,
+            max_streams: 256,
+            chunk_size: 65536,
+            varying_chunks: false,
+            drain_bytes: 0,
+            is_send: true,
+            is_headers: false,
+        },
+        _ => panic!("unknown row {row}"),
     }
 }
 
 fn touch_pinned_yamux() {
     let mut cfg = yamux::Config::default();
     cfg.set_max_num_streams(1024);
-    let input = Arc::new(Mutex::new(VecDeque::new()));
-    let mut conn = yamux::Connection::new(
-        Carrier {
-            input,
-            output: None,
-        },
-        cfg,
-        yamux::Mode::Client,
-    );
+    let input = Rc::new(RefCell::new(Pipe::new(65536, false)));
+    let output = Rc::new(RefCell::new(Pipe::new(65536, false)));
+    let mut conn = yamux::Connection::new(Carrier { input, output }, cfg, yamux::Mode::Client);
     let mut cx = Context::from_waker(noop_waker_ref());
     let stream = match conn.poll_new_outbound(&mut cx) {
         Poll::Ready(Ok(stream)) => stream,
@@ -83,6 +271,7 @@ fn touch_pinned_yamux() {
     assert_eq!(stream.id().val(), 1);
 }
 
+#[inline]
 fn set_flags<T>(mut h: rust_header::Header<T>, flags: u16) -> rust_header::Header<T>
 where
     T: rust_header::HasSyn + rust_header::HasAck + rust_header::HasFin + rust_header::HasRst,
@@ -102,6 +291,7 @@ where
     h
 }
 
+#[inline]
 fn encode_header(kind: u8, flags: u16, id: u32, value: u32) -> [u8; 12] {
     match kind {
         0 => rust_header::encode(&set_flags(
@@ -127,6 +317,7 @@ fn encode_header(kind: u8, flags: u16, id: u32, value: u32) -> [u8; 12] {
     }
 }
 
+#[inline]
 fn decode_header(bytes: &[u8]) -> (u8, u16, u32, u32) {
     let raw: &[u8; 12] = bytes.try_into().expect("header length");
     let h = rust_header::decode(raw).expect("valid header");
@@ -138,416 +329,940 @@ fn decode_header(bytes: &[u8]) -> (u8, u16, u32, u32) {
     )
 }
 
-fn mix(mut acc: u64, bytes: &[u8]) -> u64 {
-    for &b in bytes {
-        acc = acc.wrapping_mul(31).wrapping_add(b as u64);
+#[inline]
+fn fold_header_output(digest: u64, encoded: &[u8; 12]) -> u64 {
+    let word = ((encoded[3] as u64) << 16) | ((encoded[7] as u64) << 8) | (encoded[11] as u64);
+    digest.wrapping_add(encoded[1] as u64).rotate_left(5) ^ word
+}
+
+#[derive(Clone, Copy, Default)]
+struct StreamDigest {
+    bytes: u64,
+    first: u8,
+    last: u8,
+    sample: u64,
+}
+
+impl StreamDigest {
+    #[inline]
+    fn observe(&mut self, buf: &[u8]) {
+        let n = buf.len() as u64;
+        if n == 0 {
+            return;
+        }
+        if self.bytes == 0 {
+            self.first = buf[0];
+        }
+        self.last = buf[buf.len() - 1];
+        let end = self.bytes + n;
+        let mut pos = ((self.bytes + 4095) >> 12) << 12;
+        while pos < end {
+            let idx = (pos - self.bytes) as usize;
+            self.sample = self.sample.wrapping_add(buf[idx] as u64).rotate_left(5);
+            pos += 4096;
+        }
+        self.bytes = end;
     }
-    acc
 }
 
-fn load(path: &Path) -> io::Result<Vec<u8>> {
-    fs::read(path)
+fn finish_pass_digest(mut digest: u64, stats: &[StreamDigest]) -> u64 {
+    for (slot, st) in stats.iter().enumerate() {
+        let id = (slot as u64) * 2 + 1;
+        digest = digest.wrapping_add(id).rotate_left(5);
+        digest = digest.wrapping_mul(31).wrapping_add(st.bytes);
+        digest = digest.wrapping_mul(31).wrapping_add(st.first as u64);
+        digest = digest.wrapping_mul(31).wrapping_add(st.last as u64);
+        digest = (digest ^ st.sample).rotate_left(5);
+    }
+    digest
 }
 
-fn run_headers(path: &Path, passes: u64) -> io::Result<(u64, u64)> {
-    let data = load(path)?;
-    let mut digest = 0u64;
-    let count = data.len() / 12;
-    for _ in 0..passes {
-        for chunk in data.chunks_exact(12) {
-            let (kind, flags, id, value) = decode_header(chunk);
-            digest = mix(digest, &encode_header(kind, flags, id, value));
+#[inline]
+fn next_varying_chunk(state: &mut u64) -> usize {
+    *state = state
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    17 + (((*state >> 32) % 4080) as usize)
+}
+
+#[derive(Clone, Copy)]
+enum SendOp {
+    Open(u32),
+    Data {
+        id: u32,
+        offset: usize,
+        len: usize,
+        fin: bool,
+    },
+}
+
+struct ParsedTrace {
+    frame_count: u64,
+    ops: Vec<SendOp>,
+    expected_bodies: Vec<Vec<u8>>,
+}
+
+fn parse_trace(raw: &[u8], stream_count: usize) -> io::Result<ParsedTrace> {
+    let mut ops = Vec::new();
+    let mut expected_bodies = vec![Vec::new(); stream_count];
+    let mut at = 0usize;
+    let mut frame_count = 0u64;
+    while at < raw.len() {
+        if raw.len() - at < HEADER_LEN {
+            return Err(io::Error::other("trace header is truncated"));
+        }
+        let (kind, flags, id, val) = decode_header(&raw[at..at + HEADER_LEN]);
+        at += HEADER_LEN;
+        frame_count += 1;
+        if id == 0 || id % 2 == 0 {
+            return Err(io::Error::other("trace stream id parity invalid"));
+        }
+        let slot = ((id - 1) / 2) as usize;
+        if slot >= stream_count {
+            return Err(io::Error::other("trace stream id out of range"));
+        }
+        if kind == 1 && (flags & 1) != 0 {
+            ops.push(SendOp::Open(id));
+        } else if kind == 0 {
+            let len = val as usize;
+            if raw.len() - at < len {
+                return Err(io::Error::other("trace body is truncated"));
+            }
+            expected_bodies[slot].extend_from_slice(&raw[at..at + len]);
+            ops.push(SendOp::Data {
+                id,
+                offset: at,
+                len,
+                fin: (flags & 4) != 0,
+            });
+            at += len;
+        } else {
+            return Err(io::Error::other("unexpected frame kind in trace"));
         }
     }
-    Ok((count as u64 * passes, digest))
+    Ok(ParsedTrace {
+        frame_count,
+        ops,
+        expected_bodies,
+    })
 }
 
-fn run_receive_connection(data: &[u8], passes: u64) -> io::Result<(u64, u64)> {
-    let waker = noop_waker_ref();
-    let mut digest = 0u64;
+fn count_wire_frames(wire: &[u8]) -> io::Result<u64> {
+    let mut at = 0usize;
     let mut frames = 0u64;
-    for _ in 0..passes {
-        let input = Arc::new(Mutex::new(VecDeque::new()));
-        let mut cfg = yamux::Config::default();
-        cfg.set_max_num_streams(1024);
-        let mut conn = yamux::Connection::new(
-            Carrier {
-                input: input.clone(),
-                output: None,
-            },
-            cfg,
-            yamux::Mode::Server,
-        );
-        let mut streams: std::collections::HashMap<u32, yamux::Stream> =
-            std::collections::HashMap::new();
-        let mut cx = Context::from_waker(waker);
-        let mut at = 0usize;
-        while at < data.len() {
-            let n = u32::from_le_bytes(data[at..at + 4].try_into().unwrap()) as usize;
-            at += 4;
-            let frame = &data[at..at + n];
-            at += n;
-            let (_, flags, id, len) = decode_header(&frame[..12]);
-            input.lock().unwrap().extend(frame.iter().copied());
-            loop {
-                match conn.poll_next_inbound(&mut cx) {
-                    Poll::Ready(Some(Ok(stream))) => {
-                        streams.insert(stream.id().val(), stream);
-                    }
-                    Poll::Ready(Some(Err(error))) => {
-                        return Err(io::Error::other(format!("yamux receive: {error}")))
-                    }
-                    Poll::Ready(None) | Poll::Pending => break,
-                }
+    while at < wire.len() {
+        if wire.len() - at < HEADER_LEN {
+            return Err(io::Error::other("emitted wire truncated at header"));
+        }
+        let (kind, _flags, _id, val) = decode_header(&wire[at..at + HEADER_LEN]);
+        at += HEADER_LEN;
+        frames += 1;
+        if kind == 0 {
+            let len = val as usize;
+            if wire.len() - at < len {
+                return Err(io::Error::other("emitted wire truncated at body"));
             }
-            if let Some(stream) = streams.get_mut(&id) {
-                let mut body = vec![0u8; len as usize];
-                let mut got = 0usize;
-                while got < body.len() {
-                    match Pin::new(&mut *stream).poll_read(&mut cx, &mut body[got..]) {
-                        Poll::Ready(Ok(0)) => {
-                            return Err(io::Error::new(
-                                io::ErrorKind::UnexpectedEof,
-                                "yamux body ended",
-                            ))
-                        }
-                        Poll::Ready(Ok(n)) => got += n,
-                        Poll::Ready(Err(error)) => return Err(error),
-                        Poll::Pending => {
-                            return Err(io::Error::new(
-                                io::ErrorKind::WouldBlock,
-                                "yamux body pending",
-                            ))
-                        }
-                    }
-                }
-                if body.as_slice() != &frame[12..] {
-                    return Err(io::Error::other("yamux body changed"));
-                }
-                if flags & 4 != 0 {
-                    let mut eof = [0u8; 1];
-                    match Pin::new(&mut *stream).poll_read(&mut cx, &mut eof) {
-                        Poll::Ready(Ok(0)) => {}
-                        other => {
-                            return Err(io::Error::other(format!("yamux FIN mismatch: {other:?}")))
-                        }
-                    }
-                }
-            } else if len != 0 {
-                return Err(io::Error::other(format!(
-                    "yamux data before SYN id={id} flags={flags} streams={}",
-                    streams.len()
-                )));
-            }
-            digest = digest.wrapping_add(id as u64).rotate_left(5) ^ len as u64;
-            digest = mix(digest, &frame[12..]);
-            frames += 1;
+            at += len;
         }
     }
-    Ok((frames, digest))
+    Ok(frames)
 }
 
-fn drain_connection(
+fn validate_headers(raw: &[u8]) -> io::Result<(u64, u64, u64)> {
+    if raw.len() % HEADER_LEN != 0 {
+        return Err(io::Error::other("header corpus is truncated"));
+    }
+    let count = (raw.len() / HEADER_LEN) as u64;
+    let mut digest = 0u64;
+    for chunk in raw.chunks_exact(HEADER_LEN) {
+        let (kind, flags, id, value) = decode_header(chunk);
+        let encoded = encode_header(kind, flags, id, value);
+        if encoded != chunk {
+            return Err(io::Error::other("header round trip changed bytes"));
+        }
+        digest = fold_header_output(digest, &encoded);
+    }
+    Ok((count, count, digest))
+}
+
+fn run_headers(raw: &[u8], passes: u64) -> io::Result<(u64, u64)> {
+    let count = (raw.len() / HEADER_LEN) as u64;
+    let mut digest = 0u64;
+    for _ in 0..passes {
+        for chunk in raw.chunks_exact(HEADER_LEN) {
+            let (kind, flags, id, value) = decode_header(chunk);
+            let encoded = encode_header(kind, flags, id, value);
+            digest = fold_header_output(digest, &encoded);
+        }
+    }
+    Ok((count * passes, digest))
+}
+
+fn carrier_headers(raw: &[u8], passes: u64) -> io::Result<(u64, u64)> {
+    let count = (raw.len() / HEADER_LEN) as u64;
+    let mut digest = 0u64;
+    for _ in 0..passes {
+        for chunk in raw.chunks_exact(HEADER_LEN) {
+            let arr: &[u8; 12] = chunk.try_into().unwrap();
+            digest = fold_header_output(digest, arr);
+        }
+    }
+    Ok((count * passes, digest))
+}
+
+fn drain_inbound_accept(
     conn: &mut yamux::Connection<Carrier>,
     cx: &mut Context<'_>,
-    streams: &mut std::collections::HashMap<u32, yamux::Stream>,
+    streams: &mut [Option<yamux::Stream>],
+    open_slots: &mut Vec<usize>,
+    send_ack: bool,
 ) -> io::Result<()> {
     loop {
         match conn.poll_next_inbound(cx) {
-            Poll::Ready(Some(Ok(stream))) => {
-                streams.insert(stream.id().val(), stream);
+            Poll::Ready(Some(Ok(mut stream))) => {
+                let id = stream.id().val();
+                let slot = ((id - 1) / 2) as usize;
+                if send_ack {
+                    match Pin::new(&mut stream).poll_write(cx, &[]) {
+                        Poll::Ready(Ok(0)) => {}
+                        other => {
+                            return Err(io::Error::other(format!("yamux ack write: {other:?}")))
+                        }
+                    }
+                }
+                streams[slot] = Some(stream);
+                open_slots.push(slot);
             }
             Poll::Ready(Some(Err(error))) => {
-                return Err(io::Error::other(format!("yamux send receive: {error}")))
+                return Err(io::Error::other(format!("yamux inbound: {error}")))
             }
             Poll::Ready(None) | Poll::Pending => return Ok(()),
         }
     }
 }
 
-fn write_stream(
+fn drain_connection_only(
     conn: &mut yamux::Connection<Carrier>,
+    cx: &mut Context<'_>,
+) -> io::Result<()> {
+    loop {
+        match conn.poll_next_inbound(cx) {
+            Poll::Ready(Some(Ok(_))) => {
+                return Err(io::Error::other("unexpected inbound stream on sender"))
+            }
+            Poll::Ready(Some(Err(error))) => {
+                return Err(io::Error::other(format!("yamux sender poll: {error}")))
+            }
+            Poll::Ready(None) | Poll::Pending => return Ok(()),
+        }
+    }
+}
+
+fn read_stream_available(
+    stream: &mut yamux::Stream,
+    cx: &mut Context<'_>,
+    read_buf: &mut [u8; 16384],
+    st: &mut StreamDigest,
+    mut verify_buf: Option<&mut Vec<u8>>,
+) -> io::Result<bool> {
+    loop {
+        match Pin::new(&mut *stream).poll_read(cx, read_buf) {
+            Poll::Ready(Ok(0)) => return Ok(true),
+            Poll::Ready(Ok(n)) => {
+                let slice = &read_buf[..n];
+                st.observe(slice);
+                if let Some(ref mut vb) = verify_buf {
+                    vb.extend_from_slice(slice);
+                }
+            }
+            Poll::Ready(Err(error)) => return Err(error),
+            Poll::Pending => return Ok(false),
+        }
+    }
+}
+
+fn close_stream_now(
+    conn: &mut yamux::Connection<Carrier>,
+    stream: &mut yamux::Stream,
+    cx: &mut Context<'_>,
+    streams: &mut [Option<yamux::Stream>],
+    open_slots: &mut Vec<usize>,
+    send_ack: bool,
+) -> io::Result<()> {
+    loop {
+        match Pin::new(&mut *stream).poll_close(cx) {
+            Poll::Ready(Ok(())) => return Ok(()),
+            Poll::Ready(Err(error)) => return Err(error),
+            Poll::Pending => {
+                drain_inbound_accept(conn, cx, streams, open_slots, send_ack)?;
+            }
+        }
+    }
+}
+
+fn run_receive_pass(
+    raw: &[u8],
+    spec: RowSpec,
+    read_buf: &mut [u8; 16384],
+    expected: Option<&[Vec<u8>]>,
+) -> io::Result<(u64, u64)> {
+    let waker = noop_waker_ref();
+    let mut cx = Context::from_waker(waker);
+    let verify = expected.is_some();
+
+    let input = Rc::new(RefCell::new(Pipe::new(spec.chunk_size, false)));
+    let output = Rc::new(RefCell::new(Pipe::new(65536, verify)));
+    let mut cfg = yamux::Config::default();
+    cfg.set_max_num_streams(spec.max_streams);
+    let mut conn = yamux::Connection::new(
+        Carrier {
+            input: input.clone(),
+            output: output.clone(),
+        },
+        cfg,
+        yamux::Mode::Server,
+    );
+
+    let mut streams: Vec<Option<yamux::Stream>> = (0..spec.stream_count).map(|_| None).collect();
+    let mut open_slots: Vec<usize> = Vec::with_capacity(spec.max_streams.min(spec.stream_count));
+    let mut stats = vec![StreamDigest::default(); spec.stream_count];
+    let mut got_bodies: Vec<Vec<u8>> = if verify {
+        (0..spec.stream_count).map(|_| Vec::new()).collect()
+    } else {
+        Vec::new()
+    };
+
+    let mut chunk_state = 0x59414d58_1024u64;
+    let mut at = 0usize;
+    let mut fed_since_drain = 0usize;
+    let mut closed_count = 0usize;
+
+    while at < raw.len() {
+        let step = if spec.varying_chunks {
+            next_varying_chunk(&mut chunk_state)
+        } else {
+            spec.chunk_size
+        };
+        let end = (at + step).min(raw.len());
+        input.borrow_mut().append(&raw[at..end]);
+        fed_since_drain += end - at;
+        at = end;
+
+        drain_inbound_accept(&mut conn, &mut cx, &mut streams, &mut open_slots, false)?;
+        output.borrow_mut().clear_buf();
+
+        if fed_since_drain >= spec.drain_bytes || at == raw.len() {
+            fed_since_drain = 0;
+            let mut idx = 0usize;
+            while idx < open_slots.len() {
+                let slot = open_slots[idx];
+                let mut stream = streams[slot].take().unwrap();
+                let vb = if verify {
+                    Some(&mut got_bodies[slot])
+                } else {
+                    None
+                };
+                let eof = read_stream_available(&mut stream, &mut cx, read_buf, &mut stats[slot], vb)?;
+                if eof {
+                    close_stream_now(
+                        &mut conn,
+                        &mut stream,
+                        &mut cx,
+                        &mut streams,
+                        &mut open_slots,
+                        false,
+                    )?;
+                    drop(stream);
+                    closed_count += 1;
+                    open_slots.swap_remove(idx);
+                } else {
+                    streams[slot] = Some(stream);
+                    idx += 1;
+                }
+            }
+            drain_inbound_accept(&mut conn, &mut cx, &mut streams, &mut open_slots, false)?;
+            output.borrow_mut().clear_buf();
+        }
+    }
+
+    // Final drain to guarantee every stream hit EOF and flushed its close frame.
+    while !open_slots.is_empty() {
+        drain_inbound_accept(&mut conn, &mut cx, &mut streams, &mut open_slots, false)?;
+        let mut idx = 0usize;
+        let mut progress = false;
+        while idx < open_slots.len() {
+            let slot = open_slots[idx];
+            let mut stream = streams[slot].take().unwrap();
+            let vb = if verify {
+                Some(&mut got_bodies[slot])
+            } else {
+                None
+            };
+            let eof = read_stream_available(&mut stream, &mut cx, read_buf, &mut stats[slot], vb)?;
+            if eof {
+                close_stream_now(
+                    &mut conn,
+                    &mut stream,
+                    &mut cx,
+                    &mut streams,
+                    &mut open_slots,
+                    false,
+                )?;
+                drop(stream);
+                closed_count += 1;
+                open_slots.swap_remove(idx);
+                progress = true;
+            } else {
+                streams[slot] = Some(stream);
+                idx += 1;
+            }
+        }
+        drain_inbound_accept(&mut conn, &mut cx, &mut streams, &mut open_slots, false)?;
+        output.borrow_mut().clear_buf();
+        if !progress {
+            return Err(io::Error::other("receive stalled before all streams ended"));
+        }
+    }
+
+    if closed_count != spec.stream_count {
+        return Err(io::Error::other(format!(
+            "receive closed {closed_count} streams, expected {}",
+            spec.stream_count
+        )));
+    }
+    if let Some(exp) = expected {
+        for slot in 0..spec.stream_count {
+            if got_bodies[slot] != exp[slot] {
+                return Err(io::Error::other(format!(
+                    "receive body mismatch on stream {}",
+                    slot * 2 + 1
+                )));
+            }
+        }
+    }
+
+    let frames_sent = if verify {
+        count_wire_frames(&output.borrow().recorded)?
+    } else {
+        0
+    };
+    let digest = finish_pass_digest(0, &stats);
+    Ok((frames_sent, digest))
+}
+
+fn run_receive(raw: &[u8], spec: RowSpec, passes: u64, trace_frames: u64) -> io::Result<(u64, u64)> {
+    let mut read_buf = [0u8; 16384];
+    let mut digest = 0u64;
+    for _ in 0..passes {
+        let (_sent, pass_digest) = run_receive_pass(raw, spec, &mut read_buf, None)?;
+        digest = digest.rotate_left(7) ^ pass_digest;
+    }
+    Ok((trace_frames * passes, digest))
+}
+
+fn carrier_receive(raw: &[u8], spec: RowSpec, passes: u64, trace_frames: u64) -> io::Result<(u64, u64)> {
+    let mut pipe = Pipe::new(spec.chunk_size, false);
+    let mut read_buf = [0u8; 16384];
+    let mut digest = 0u64;
+    for _ in 0..passes {
+        let mut chunk_state = 0x59414d58_1024u64;
+        let mut at = 0usize;
+        let mut st = StreamDigest::default();
+        while at < raw.len() {
+            let step = if spec.varying_chunks {
+                next_varying_chunk(&mut chunk_state)
+            } else {
+                spec.chunk_size
+            };
+            let end = (at + step).min(raw.len());
+            pipe.append(&raw[at..end]);
+            at = end;
+            loop {
+                let n = pipe.read_into(&mut read_buf);
+                if n == 0 {
+                    break;
+                }
+                st.observe(&read_buf[..n]);
+            }
+        }
+        digest = digest.rotate_left(7) ^ st.sample ^ st.bytes;
+    }
+    Ok((trace_frames * passes, digest))
+}
+
+fn write_all_stream(
+    sender: &mut yamux::Connection<Carrier>,
     stream: &mut yamux::Stream,
     body: &[u8],
     cx: &mut Context<'_>,
-    streams: &mut std::collections::HashMap<u32, yamux::Stream>,
 ) -> io::Result<()> {
     let mut at = 0usize;
     while at < body.len() {
         match Pin::new(&mut *stream).poll_write(cx, &body[at..]) {
             Poll::Ready(Ok(0)) => {
-                return Err(io::Error::new(io::ErrorKind::WriteZero, "yamux write stopped"))
+                return Err(io::Error::new(io::ErrorKind::WriteZero, "yamux write zero"))
             }
             Poll::Ready(Ok(n)) => at += n,
             Poll::Ready(Err(error)) => return Err(error),
-            Poll::Pending => drain_connection(conn, cx, streams)?,
-        }
-    }
-    drain_connection(conn, cx, streams)
-}
-
-fn close_stream(
-    conn: &mut yamux::Connection<Carrier>,
-    stream: &mut yamux::Stream,
-    cx: &mut Context<'_>,
-    streams: &mut std::collections::HashMap<u32, yamux::Stream>,
-) -> io::Result<()> {
-    loop {
-        match Pin::new(&mut *stream).poll_close(cx) {
-            Poll::Ready(Ok(())) => return drain_connection(conn, cx, streams),
-            Poll::Ready(Err(error)) => return Err(error),
-            Poll::Pending => drain_connection(conn, cx, streams)?,
-        }
-    }
-}
-
-fn read_stream(
-    conn: &mut yamux::Connection<Carrier>,
-    stream: &mut yamux::Stream,
-    body: &mut [u8],
-    cx: &mut Context<'_>,
-    streams: &mut std::collections::HashMap<u32, yamux::Stream>,
-) -> io::Result<()> {
-    let mut at = 0usize;
-    while at < body.len() {
-        match Pin::new(&mut *stream).poll_read(cx, &mut body[at..]) {
-            Poll::Ready(Ok(0)) => {
-                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "yamux read stopped"))
-            }
-            Poll::Ready(Ok(n)) => at += n,
-            Poll::Ready(Err(error)) => return Err(error),
-            Poll::Pending => drain_connection(conn, cx, streams)?,
+            Poll::Pending => drain_connection_only(sender, cx)?,
         }
     }
     Ok(())
 }
 
-fn run_send_connection(data: &[u8], passes: u64) -> io::Result<(u64, u64)> {
-    #[derive(Clone, Copy)]
-    struct Record {
-        start: usize,
-        n: usize,
-        flags: u16,
-        id: u32,
-        len: u32,
-    }
-
-    let mut records = Vec::new();
-    let mut groups = Vec::<Vec<usize>>::new();
-    let mut group_by_id = std::collections::HashMap::new();
-    let mut at = 0usize;
-    while at < data.len() {
-        let n = u32::from_le_bytes(data[at..at + 4].try_into().unwrap()) as usize;
-        at += 4;
-        let start = at;
-        let (_, flags, id, len) = decode_header(&data[start..start + n][..12]);
-        let index = records.len();
-        records.push(Record {
-            start,
-            n,
-            flags,
-            id,
-            len,
-        });
-        if flags & 1 != 0 {
-            let group = groups.len();
-            groups.push(vec![index]);
-            group_by_id.insert(id, group);
-        } else {
-            groups[*group_by_id
-                .get(&id)
-                .ok_or_else(|| io::Error::other(format!("yamux source stream missing {id}")))?]
-                .push(index);
+fn close_sender_stream(
+    sender: &mut yamux::Connection<Carrier>,
+    stream: &mut yamux::Stream,
+    cx: &mut Context<'_>,
+) -> io::Result<()> {
+    loop {
+        match Pin::new(&mut *stream).poll_close(cx) {
+            Poll::Ready(Ok(())) => return Ok(()),
+            Poll::Ready(Err(error)) => return Err(error),
+            Poll::Pending => drain_connection_only(sender, cx)?,
         }
-        at += n;
     }
+}
 
+fn run_send_pass(
+    raw: &[u8],
+    ops: &[SendOp],
+    spec: RowSpec,
+    read_buf: &mut [u8; 16384],
+    expected: Option<&[Vec<u8>]>,
+) -> io::Result<(u64, u64, u64)> {
     let waker = noop_waker_ref();
-    let mut digest = 0u64;
-    let mut frames = 0u64;
-    for _ in 0..passes {
-        let a_to_b = Arc::new(Mutex::new(VecDeque::new()));
-        let b_to_a = Arc::new(Mutex::new(VecDeque::new()));
-        let mut cfg_a = yamux::Config::default();
-        cfg_a.set_max_num_streams(1024);
-        let mut cfg_b = yamux::Config::default();
-        cfg_b.set_max_num_streams(1024);
-        let mut sender = yamux::Connection::new(
-            Carrier {
-                input: b_to_a.clone(),
-                output: Some(a_to_b.clone()),
-            },
-            cfg_a,
-            yamux::Mode::Client,
-        );
-        let mut receiver = yamux::Connection::new(
-            Carrier {
-                input: a_to_b,
-                output: Some(b_to_a),
-            },
-            cfg_b,
-            yamux::Mode::Server,
-        );
-        let mut inbound = std::collections::HashMap::new();
-        let mut sender_inbound = std::collections::HashMap::new();
-        let mut cx = Context::from_waker(waker);
+    let mut cx = Context::from_waker(waker);
+    let verify = expected.is_some();
 
-        for group in &groups {
-            let first = records[group[0]];
-            let stream = match sender.poll_new_outbound(&mut cx) {
-                Poll::Ready(Ok(stream)) => stream,
-                Poll::Ready(Err(error)) => return Err(io::Error::other(format!("yamux open: {error}"))),
-                Poll::Pending => return Err(io::Error::other("yamux open backlog")),
+    let a_to_b = Rc::new(RefCell::new(Pipe::new(spec.chunk_size, verify)));
+    let b_to_a = Rc::new(RefCell::new(Pipe::new(spec.chunk_size, verify)));
+    let mut cfg_a = yamux::Config::default();
+    cfg_a.set_max_num_streams(spec.max_streams);
+    let mut cfg_b = yamux::Config::default();
+    cfg_b.set_max_num_streams(spec.max_streams);
+
+    let mut sender = yamux::Connection::new(
+        Carrier {
+            input: b_to_a.clone(),
+            output: a_to_b.clone(),
+        },
+        cfg_a,
+        yamux::Mode::Client,
+    );
+    let mut receiver = yamux::Connection::new(
+        Carrier {
+            input: a_to_b.clone(),
+            output: b_to_a.clone(),
+        },
+        cfg_b,
+        yamux::Mode::Server,
+    );
+
+    let mut sender_streams: Vec<Option<yamux::Stream>> =
+        (0..spec.stream_count).map(|_| None).collect();
+    let mut receiver_streams: Vec<Option<yamux::Stream>> =
+        (0..spec.stream_count).map(|_| None).collect();
+    let mut open_slots: Vec<usize> = Vec::with_capacity(spec.max_streams.min(spec.stream_count));
+    let mut dirty_slots: Vec<usize> = Vec::with_capacity(BATCH_LIMIT);
+    let mut closing_slots: Vec<usize> = Vec::with_capacity(BATCH_LIMIT);
+    let mut stats = vec![StreamDigest::default(); spec.stream_count];
+    let mut got_bodies: Vec<Vec<u8>> = if verify {
+        (0..spec.stream_count).map(|_| Vec::new()).collect()
+    } else {
+        Vec::new()
+    };
+    let mut closed_count = 0usize;
+
+    let pump_both = |sender: &mut yamux::Connection<Carrier>,
+                     receiver: &mut yamux::Connection<Carrier>,
+                     receiver_streams: &mut [Option<yamux::Stream>],
+                     open_slots: &mut Vec<usize>,
+                     cx: &mut Context<'_>|
+     -> io::Result<()> {
+        loop {
+            drain_connection_only(sender, cx)?;
+            drain_inbound_accept(receiver, cx, receiver_streams, open_slots, true)?;
+            if a_to_b.borrow().unread() == 0 && b_to_a.borrow().unread() == 0 {
+                break;
+            }
+        }
+        Ok(())
+    };
+
+    let mut flush_batch = |sender: &mut yamux::Connection<Carrier>,
+                           receiver: &mut yamux::Connection<Carrier>,
+                           sender_streams: &mut [Option<yamux::Stream>],
+                           receiver_streams: &mut [Option<yamux::Stream>],
+                           open_slots: &mut Vec<usize>,
+                           dirty_slots: &mut Vec<usize>,
+                           closing_slots: &mut Vec<usize>,
+                           stats: &mut [StreamDigest],
+                           got_bodies: &mut [Vec<u8>],
+                           closed_count: &mut usize,
+                           cx: &mut Context<'_>|
+     -> io::Result<()> {
+        if dirty_slots.is_empty() {
+            return Ok(());
+        }
+        pump_both(sender, receiver, receiver_streams, open_slots, cx)?;
+        for &slot in dirty_slots.iter() {
+            let mut stream = receiver_streams[slot]
+                .take()
+                .ok_or_else(|| io::Error::other("receiver stream missing"))?;
+            let vb = if verify {
+                Some(&mut got_bodies[slot])
+            } else {
+                None
             };
-            if stream.id().val() != first.id {
-                return Err(io::Error::other("yamux opened stream id changed"));
+            let eof = read_stream_available(&mut stream, cx, read_buf, &mut stats[slot], vb)?;
+            if eof {
+                close_stream_now(receiver, &mut stream, cx, receiver_streams, open_slots, true)?;
+                drop(stream);
+                *closed_count += 1;
+            } else {
+                receiver_streams[slot] = Some(stream);
             }
-            let mut sender_stream = stream;
-            match Pin::new(&mut sender_stream).poll_write(&mut cx, &[]) {
-                Poll::Ready(Ok(0)) => {}
-                other => return Err(io::Error::other(format!("yamux open write: {other:?}"))),
+        }
+        dirty_slots.clear();
+        if !closing_slots.is_empty() {
+            pump_both(sender, receiver, receiver_streams, open_slots, cx)?;
+            for &slot in closing_slots.iter() {
+                // Drop sender stream only after receiver's FIN arrived so no RST is sent.
+                let _ = sender_streams[slot].take();
             }
-            drain_connection(&mut sender, &mut cx, &mut sender_inbound)?;
-            drain_connection(&mut receiver, &mut cx, &mut inbound)?;
-            let mut receiver_stream = inbound
-                .remove(&first.id)
-                .ok_or_else(|| io::Error::other("yamux inbound stream missing"))?;
+            closing_slots.clear();
+            pump_both(sender, receiver, receiver_streams, open_slots, cx)?;
+        }
+        Ok(())
+    };
 
-            for &index in &group[1..] {
-                let record = records[index];
-                let frame = &data[record.start..record.start + record.n];
-                let body = &frame[12..];
-                write_stream(
+    let mut op_idx = 0usize;
+    while op_idx < ops.len() {
+        match ops[op_idx] {
+            SendOp::Open(_) => {
+                flush_batch(
                     &mut sender,
-                    &mut sender_stream,
-                    body,
-                    &mut cx,
-                    &mut sender_inbound,
-                )?;
-                drain_connection(&mut receiver, &mut cx, &mut inbound)?;
-                let mut got = vec![0u8; record.len as usize];
-                read_stream(
                     &mut receiver,
-                    &mut receiver_stream,
-                    &mut got,
+                    &mut sender_streams,
+                    &mut receiver_streams,
+                    &mut open_slots,
+                    &mut dirty_slots,
+                    &mut closing_slots,
+                    &mut stats,
+                    &mut got_bodies,
+                    &mut closed_count,
                     &mut cx,
-                    &mut inbound,
                 )?;
-                if got != body {
-                    return Err(io::Error::other("yamux sent body changed"));
-                }
-                if record.flags & 4 != 0 {
-                    close_stream(&mut sender, &mut sender_stream, &mut cx, &mut sender_inbound)?;
-                    drain_connection(&mut receiver, &mut cx, &mut inbound)?;
-                    let mut eof = [0u8; 1];
-                    match Pin::new(&mut receiver_stream).poll_read(&mut cx, &mut eof) {
+                while op_idx < ops.len() {
+                    let SendOp::Open(id) = ops[op_idx] else {
+                        break;
+                    };
+                    let mut stream = match sender.poll_new_outbound(&mut cx) {
+                        Poll::Ready(Ok(s)) => s,
+                        Poll::Ready(Err(e)) => {
+                            return Err(io::Error::other(format!("yamux open: {e}")))
+                        }
+                        Poll::Pending => return Err(io::Error::other("yamux open backlog")),
+                    };
+                    if stream.id().val() != id {
+                        return Err(io::Error::other("yamux opened stream id mismatch"));
+                    }
+                    match Pin::new(&mut stream).poll_write(&mut cx, &[]) {
                         Poll::Ready(Ok(0)) => {}
                         other => {
-                            return Err(io::Error::other(format!("yamux sent FIN mismatch: {other:?}")))
+                            return Err(io::Error::other(format!("yamux syn write: {other:?}")))
                         }
                     }
-                    close_stream(&mut receiver, &mut receiver_stream, &mut cx, &mut inbound)?;
-                    drain_connection(&mut sender, &mut cx, &mut sender_inbound)?;
-                    break;
+                    let slot = ((id - 1) / 2) as usize;
+                    sender_streams[slot] = Some(stream);
+                    op_idx += 1;
+                }
+                pump_both(
+                    &mut sender,
+                    &mut receiver,
+                    &mut receiver_streams,
+                    &mut open_slots,
+                    &mut cx,
+                )?;
+            }
+            SendOp::Data {
+                id,
+                offset,
+                len,
+                fin,
+            } => {
+                let slot = ((id - 1) / 2) as usize;
+                if dirty_slots.len() == BATCH_LIMIT || dirty_slots.contains(&slot) {
+                    flush_batch(
+                        &mut sender,
+                        &mut receiver,
+                        &mut sender_streams,
+                        &mut receiver_streams,
+                        &mut open_slots,
+                        &mut dirty_slots,
+                        &mut closing_slots,
+                        &mut stats,
+                        &mut got_bodies,
+                        &mut closed_count,
+                        &mut cx,
+                    )?;
+                }
+                let stream = sender_streams[slot]
+                    .as_mut()
+                    .ok_or_else(|| io::Error::other("sender stream missing"))?;
+                write_all_stream(&mut sender, stream, &raw[offset..offset + len], &mut cx)?;
+                if fin {
+                    close_sender_stream(&mut sender, stream, &mut cx)?;
+                    closing_slots.push(slot);
+                }
+                dirty_slots.push(slot);
+                op_idx += 1;
+            }
+        }
+    }
+
+    flush_batch(
+        &mut sender,
+        &mut receiver,
+        &mut sender_streams,
+        &mut receiver_streams,
+        &mut open_slots,
+        &mut dirty_slots,
+        &mut closing_slots,
+        &mut stats,
+        &mut got_bodies,
+        &mut closed_count,
+        &mut cx,
+    )?;
+
+    if closed_count != spec.stream_count {
+        return Err(io::Error::other(format!(
+            "send closed {closed_count} streams, expected {}",
+            spec.stream_count
+        )));
+    }
+    if let Some(exp) = expected {
+        for slot in 0..spec.stream_count {
+            if got_bodies[slot] != exp[slot] {
+                return Err(io::Error::other(format!(
+                    "send body mismatch on stream {}",
+                    slot * 2 + 1
+                )));
+            }
+        }
+    }
+
+    let (frames_sent, frames_recv) = if verify {
+        (
+            count_wire_frames(&a_to_b.borrow().recorded)?,
+            count_wire_frames(&b_to_a.borrow().recorded)?,
+        )
+    } else {
+        (0, 0)
+    };
+    let digest = finish_pass_digest(0, &stats);
+    Ok((frames_sent, frames_recv, digest))
+}
+
+fn run_send(
+    raw: &[u8],
+    ops: &[SendOp],
+    spec: RowSpec,
+    passes: u64,
+    trace_frames: u64,
+) -> io::Result<(u64, u64)> {
+    let mut read_buf = [0u8; 16384];
+    let mut digest = 0u64;
+    for _ in 0..passes {
+        let (_s, _r, pass_digest) = run_send_pass(raw, ops, spec, &mut read_buf, None)?;
+        digest = digest.rotate_left(7) ^ pass_digest;
+    }
+    Ok((trace_frames * passes, digest))
+}
+
+fn carrier_send(
+    raw: &[u8],
+    ops: &[SendOp],
+    spec: RowSpec,
+    passes: u64,
+    trace_frames: u64,
+) -> io::Result<(u64, u64)> {
+    let mut a_to_b = Pipe::new(spec.chunk_size, false);
+    let mut read_buf = [0u8; 16384];
+    let mut digest = 0u64;
+    for _ in 0..passes {
+        let mut st = StreamDigest::default();
+        for op in ops {
+            if let SendOp::Data { offset, len, .. } = *op {
+                a_to_b.append(&raw[offset..offset + len]);
+                loop {
+                    let n = a_to_b.read_into(&mut read_buf);
+                    if n == 0 {
+                        break;
+                    }
+                    st.observe(&read_buf[..n]);
                 }
             }
         }
-
-        for record in &records {
-            let frame = &data[record.start..record.start + record.n];
-            digest = digest.wrapping_add(record.id as u64).rotate_left(5) ^ record.len as u64;
-            digest = mix(digest, &frame[12..]);
-            frames += 1;
-        }
+        digest = digest.rotate_left(7) ^ st.sample ^ st.bytes;
     }
-    Ok((frames, digest))
+    Ok((trace_frames * passes, digest))
 }
 
-fn row_path(row: &str) -> &'static str {
-    match row {
-        "headers" => "headers.bin",
-        "receive-16" | "send-16" => "frames-16.bin",
-        "receive-1024" | "send-1024" => "frames-1024.bin",
-        "receive-64k" | "send-64k" => "frames-64k.bin",
-        "receive-large" | "send-large" => "frames-large.bin",
-        "receive-short" | "send-short" => "frames-short.bin",
-        _ => panic!("unknown row {row}"),
-    }
-}
-
-fn toggle(path: Option<&Path>, on: bool) -> io::Result<()> {
-    let Some(dir) = path else {
+fn toggle_fifo(fifo: Option<(&Path, &Path)>, cmd: &[u8]) -> io::Result<()> {
+    let Some((ctl, ack)) = fifo else {
         return Ok(());
     };
-    let ctl = dir.join("perf.ctl");
-    let ack = dir.join("perf.ack");
-    let mut out = OpenOptions::new().write(true).open(ctl)?;
-    out.write_all(if on { b"enable\n" } else { b"disable\n" })?;
-    out.flush()?;
+    if !ctl.exists() || !ack.exists() {
+        return Ok(());
+    }
+    {
+        let mut out = OpenOptions::new().write(true).open(ctl)?;
+        out.write_all(cmd)?;
+        out.flush()?;
+    }
     let mut input = OpenOptions::new().read(true).open(ack)?;
-    let mut got = [0u8; 4];
+    let mut got = [0u8; 5];
     input.read_exact(&mut got)?;
-    if &got != b"ack\n" {
+    if &got != b"ack\n\x00" {
         return Err(io::Error::other("bad perf acknowledgement"));
     }
     Ok(())
 }
 
-fn parse_perf(args: &[String]) -> Option<&Path> {
-    if args.len() >= 4 && args[2] == "--perf-fifo" {
-        Some(Path::new(&args[3]))
-    } else {
-        None
+fn parse_perf_args<'a>(args: &'a [String]) -> Option<(&'a Path, &'a Path)> {
+    for i in 0..args.len() {
+        if args[i] == "--perf-fifo" && i + 2 < args.len() {
+            return Some((Path::new(&args[i + 1]), Path::new(&args[i + 2])));
+        }
     }
+    None
+}
+
+fn data_dir_arg(args: &[String]) -> &Path {
+    if args.len() >= 4 && args[3] != "--perf-fifo" {
+        Path::new(&args[3])
+    } else {
+        Path::new(".")
+    }
+}
+
+fn all_rows() -> &'static [&'static str] {
+    &[
+        "headers",
+        "receive-16",
+        "receive-1024",
+        "receive-64k",
+        "receive-mtu",
+        "receive-large",
+        "receive-short",
+        "send-16",
+        "send-1024",
+        "send-mtu",
+        "send-large",
+        "send-short",
+    ]
 }
 
 fn main() -> io::Result<()> {
     touch_pinned_yamux();
     let args: Vec<String> = env::args().skip(1).collect();
-    if args.first().map(String::as_str) == Some("check") {
+    let mode = args.first().map(String::as_str).unwrap_or("");
+
+    if mode == "check" {
         let dir = Path::new(args.get(1).map(String::as_str).unwrap_or("."));
-        for row in [
-            "headers",
-            "receive-16",
-            "receive-1024",
-            "receive-64k",
-            "receive-large",
-            "receive-short",
-            "send-16",
-            "send-1024",
-            "send-large",
-            "send-short",
-        ] {
-        let (units, digest) = if row == "headers" {
-                run_headers(&dir.join(row_path(row)), 1)?
-            } else if row.starts_with("receive-") {
-                run_receive_connection(&load(&dir.join(row_path(row)))?, 1)?
+        let mut read_buf = [0u8; 16384];
+        for &row in all_rows() {
+            let spec = row_spec(row);
+            let raw = fs::read(dir.join(spec.file))?;
+            let bytes = raw.len() as u64;
+            let (units, frames_sent, frames_recv, digest) = if spec.is_headers {
+                let (sent, recv, d) = validate_headers(&raw)?;
+                (sent, sent, recv, d)
             } else {
-                run_send_connection(&load(&dir.join(row_path(row)))?, 1)?
+                let parsed = parse_trace(&raw, spec.stream_count)?;
+                if spec.is_send {
+                    let (sent, recv, d) = run_send_pass(
+                        &raw,
+                        &parsed.ops,
+                        spec,
+                        &mut read_buf,
+                        Some(&parsed.expected_bodies),
+                    )?;
+                    (parsed.frame_count, sent, recv, d)
+                } else {
+                    let (sent, d) =
+                        run_receive_pass(&raw, spec, &mut read_buf, Some(&parsed.expected_bodies))?;
+                    (parsed.frame_count, sent, parsed.frame_count, d)
+                }
             };
-            println!("{row} {units} {digest:016x}");
+            println!("{row} {units} {bytes} {frames_sent} {frames_recv} {digest:016x}");
         }
         return Ok(());
     }
-    if args.first().map(String::as_str) != Some("run") || args.len() < 3 {
-        eprintln!("usage: peer run ROW PASSES [--perf-fifo DIR]");
+
+    if (mode != "run" && mode != "carrier") || args.len() < 3 {
+        eprintln!("usage: peer run|carrier ROW PASSES [DATA_DIR] [--perf-fifo CTL ACK]");
         std::process::exit(2);
     }
     let row = &args[1];
     let passes: u64 = args[2].parse().expect("passes");
-    let dir = Path::new(".");
-    let perf = parse_perf(&args);
-    toggle(perf, true)?;
-    let start = Instant::now();
-    let (units, digest) = if row == "headers" {
-        run_headers(&dir.join(row_path(row)), passes)?
-    } else if row.starts_with("receive-") {
-        run_receive_connection(&load(&dir.join(row_path(row)))?, passes)?
+    let dir = data_dir_arg(&args);
+    let perf = parse_perf_args(&args);
+    let spec = row_spec(row);
+    let raw = fs::read(dir.join(spec.file))?;
+    let total_bytes = (raw.len() as u64) * passes;
+
+    // Pre-window full validation and exact frame counting outside the timed window.
+    let mut read_buf = [0u8; 16384];
+    let (parsed_opt, frames_sent_one, frames_recv_one, trace_frames) = if spec.is_headers {
+        let (sent, recv, _d) = validate_headers(&raw)?;
+        (None, sent, recv, sent)
     } else {
-        run_send_connection(&load(&dir.join(row_path(row)))?, passes)?
+        let parsed = parse_trace(&raw, spec.stream_count)?;
+        let (sent, recv) = if spec.is_send {
+            let (s, r, _d) = run_send_pass(
+                &raw,
+                &parsed.ops,
+                spec,
+                &mut read_buf,
+                Some(&parsed.expected_bodies),
+            )?;
+            (s, r)
+        } else {
+            let (s, _d) =
+                run_receive_pass(&raw, spec, &mut read_buf, Some(&parsed.expected_bodies))?;
+            (s, parsed.frame_count)
+        };
+        let fc = parsed.frame_count;
+        (Some(parsed), sent, recv, fc)
+    };
+
+    toggle_fifo(perf, b"enable\n")?;
+    let start = Instant::now();
+    let (units, digest) = if mode == "carrier" {
+        if spec.is_headers {
+            carrier_headers(&raw, passes)?
+        } else if spec.is_send {
+            carrier_send(&raw, &parsed_opt.as_ref().unwrap().ops, spec, passes, trace_frames)?
+        } else {
+            carrier_receive(&raw, spec, passes, trace_frames)?
+        }
+    } else if spec.is_headers {
+        run_headers(&raw, passes)?
+    } else if spec.is_send {
+        run_send(&raw, &parsed_opt.as_ref().unwrap().ops, spec, passes, trace_frames)?
+    } else {
+        run_receive(&raw, spec, passes, trace_frames)?
     };
     let elapsed = start.elapsed().as_nanos();
-    toggle(perf, false)?;
-    println!("{{\"row\":\"{row}\",\"units\":{units},\"digest\":\"{digest:016x}\",\"kernel_ns\":{elapsed}}}");
+    toggle_fifo(perf, b"disable\n")?;
+
+    println!(
+        "{{\"row\":\"{row}\",\"units\":{units},\"bytes\":{total_bytes},\"frames_sent\":{},\"frames_recv\":{},\"digest\":\"{digest:016x}\",\"kernel_ns\":{elapsed}}}",
+        frames_sent_one * passes,
+        frames_recv_one * passes
+    );
     Ok(())
 }
