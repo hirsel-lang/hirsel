@@ -458,12 +458,11 @@ fn bits_before(data: Bytes, at: u64) -> u64 noalloc {
 }
 
 // Two interleaved FSE states over a table of at most 64. A state update that crosses
-// the start of the stream emits the other state's final symbol too. `build_huffman`
-// refuses the symbols that are no weight.
+// the start of the stream emits the other state's final symbol too.
 fn fse_weights(data: Bytes, mut weights: Weights) -> Result[(), ZstdError] noalloc {
     let mut c = Cursor(pos: 0)
     let mut counts = empty_weights()
-    let accuracy = read_counts(data, mut c, 256, 6, mut counts)?
+    let accuracy = read_counts(data, mut c, 13, 6, mut counts)?
     let mut next: Inline[u16, 256] = [0; 256]
     let mut s = Spread(laid: [0; 528], back: 1)
     spread_symbols(view counts, accuracy, mut next, 1, mut s)?
@@ -533,7 +532,7 @@ fn build_huffman(mut weights: Weights, mut tree: Huffman) -> Result[(), ZstdErro
     let mut i: u64 = 0
     while i < weights.len {
         let w: u64 = int.widen(weights.values[i & 255])
-        seen = seen | int.wrapping_add(w, 4)
+        seen = seen | int.wrapping_add(w, 3)
         count[w & 15] = int.wrapping_add(count[w & 15], 1)
         i = int.wrapping_add(i, 1)
     }
@@ -541,10 +540,10 @@ fn build_huffman(mut weights: Weights, mut tree: Huffman) -> Result[(), ZstdErro
         return Error(Corrupt())
     }
     let mut total: u64 = 0
-    for w in 1u64 .. 12 {
+    for w in 1u64 .. 13 {
         total = int.wrapping_add(total, count[w & 15] << int.wrapping_sub(w, 1))
     }
-    if total == 0 || total >= 2048 {
+    if total == 0 || total >= 4096 {
         return Error(Corrupt())
     }
     let accuracy = log2(total) + 1
@@ -561,7 +560,7 @@ fn build_huffman(mut weights: Weights, mut tree: Huffman) -> Result[(), ZstdErro
     // Symbols of one weight are contiguous in ascending order, lighter weights first.
     let mut rank: Inline[u64, 16] = [0; 16]
     let mut at: u64 = 0
-    for w in 0u64 .. 12 {
+    for w in 0u64 .. 13 {
         rank[w & 15] = at
         at = int.wrapping_add(at, count[w & 15])
     }
@@ -573,6 +572,10 @@ fn build_huffman(mut weights: Weights, mut tree: Huffman) -> Result[(), ZstdErro
         symbols[r & 255] = int.truncate(i)
         rank[w] = int.wrapping_add(r, 1)
         i = int.wrapping_add(i, 1)
+    }
+    if accuracy == 12 {
+        build_wide_huffman(view count, view symbols, mut tree)
+        return Ok(())
     }
     let mut s = count[0]
     let mut pos: u64 = 0
@@ -604,6 +607,9 @@ fn build_huffman(mut weights: Weights, mut tree: Huffman) -> Result[(), ZstdErro
 
 fn read_huffman(data: Bytes, mut c: Cursor, mut tree: Huffman) -> Result[(), ZstdError] noalloc {
     let header = word(data, mut c, 1)?
+    if header == 0 {
+        return Error(Corrupt())
+    }
     let mut weights = empty_weights()
     if header < 128 {
         let start_compressed = section(data, mut c, header)?
@@ -661,28 +667,22 @@ fn finish_codes(
     let origin = start * 8
     let mut at = s.at
     let mut i = lo
-    while i + 8 <= hi && at >= origin + 57 {
+    while tree.log <= 11 && i + 8 <= hi && at >= origin + 57 {
         let low = int.wrapping_sub(at, 57)
         at = int.wrapping_add(five_codes(data, view tree.x1, low, i, mut out), 57)
         i += 5
     }
+    let stream = list.slice(data, start, list.len(data))
+    let batch = if tree.log == 12 {
+        4u64
+    } else {
+        5u64
+    }
     while i < hi {
-        let end = (at + 7) >> 3
-        let mut c: u64 = 0
-        let mut p = if end >= start + 8 {
-            end - 8
-        } else {
-            start
-        }
-        while p < end {
-            c = (c >> 8) | (int.widen(data[p]) << 56)
-            p += 1
-        }
-        c = c << (int.wrapping_sub(0, at) & 7)
+        let mut c = bits_before(stream, at - origin)
         let mut n: u64 = 0
-        while n < 5 && i < hi {
-            let u: u16 = inline.word_le(view tree.x1, (c >> 53) << 1)
-            let entry: u64 = int.widen(u)
+        while n < batch && i < hi {
+            let entry = next_code(tree, c)
             let bits = entry & 63
             if bits > at - origin {
                 return Error(Corrupt())
@@ -840,7 +840,7 @@ fn huffman_four_x1(
     let quarter = (size + 3) / 4
     let last = base + (size - 3 * quarter)
     let mut k = base
-    while k + 8 <= last {
+    while tree.log <= 11 && k + 8 <= last {
         let mut rounds = (last - k - 3) / 5
         let mut i: u64 = 0
         while i < 4 {
@@ -1978,6 +1978,48 @@ pkg fn same_byte(data: Bytes, at: u64, n: u64) -> bool noalloc {
     true
 }
 
+// For libzstd's 12-bit trees, the longest codes come first. At most 256
+// symbols can use 11 or 12 bits, spanning at most 512 prefixes. Beyond
+// those, four consecutive prefixes always decode alike, so ten bits suffice.
+fn wide_code_offset(prefix: u64) -> u64 noalloc {
+    if prefix < 512 {
+        prefix * 2
+    } else {
+        1024 + ((prefix - 512) >> 2) * 2
+    }
+}
+
+fn build_wide_huffman(
+    count: View[Inline[u64, 16]],
+    symbols: View[Inline[u8, 256]],
+    mut tree: Huffman,
+) noalloc {
+    let mut s = count[0]
+    let mut pos = 0u64
+    let mut prefix = 0u64
+    for w in 1u64 .. 13 {
+        for _ in 0u64 .. count[w] {
+            prefix += 1u64 << (w - 1)
+            let end = wide_code_offset(prefix)
+            while pos < end {
+                tree.x1[pos] = int.narrow(13 - w)
+                tree.x1[pos + 1] = symbols[s]
+                pos += 2
+            }
+            s += 1
+        }
+    }
+    tree.log = 12
+}
+
+fn next_code(tree: View[Huffman], c: u64) -> u64 noalloc {
+    if tree.log <= 11 {
+        return next_x1(view tree.x1, c)
+    }
+    let u: u16 = inline.word_le(view tree.x1, wide_code_offset(c >> 52))
+    int.widen(u)
+}
+
 // X1 maps an 11-bit prefix to (code length, symbol). X2 uses the same prefix
 // for one or two symbols. Its low bytes count input and output bits respectively.
 type X2Table = Inline[u32, 2048]
@@ -2149,7 +2191,7 @@ fn huffman_four(
     // At most five bits per code guarantees pairs. For taller trees, avoid
     // building 2048 entries for small sections or more than six bits per literal.
     let dense = tree.log <= 5 || list.len(data) * 4 <= size * 3
-    if dense && size >= 8192 {
+    if tree.log <= 11 && dense && size >= 8192 {
         return huffman_four_x2(data, tree, mut s, size, mut out, base)
     }
     huffman_four_x1(data, tree, mut s, size, mut out, base)

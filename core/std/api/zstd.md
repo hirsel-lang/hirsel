@@ -7,7 +7,10 @@
 The decoder buffers one compressed block for the reverse bitstream. It
 retains entropy tables and match history across blocks in a frame. It checks
 each input access against its section and verifies the frame's declared
-content size and checksum.
+content size and checksum. In addition to the 11-bit Huffman codes in
+[RFC 8878 §4.2.1](https://www.rfc-editor.org/rfc/rfc8878.html#section-4.2.1),
+the decoder accepts libzstd's 12-bit trees. A zero-length FSE weight
+description, a weight above 12 or a tree deeper than 12 bits gives `Corrupt`.
 
 ```
 pub type ZstdError = Truncated | BadMagic | ReservedBit | Corrupt | BlockOversize | Checksum | ContentSize | WindowTooLarge(u64) | TooLarge | TrailingData(u64)
@@ -122,8 +125,9 @@ the window, the narrowest exact content size, and the checksum flag and trailer 
 when the profile asks. It writes into `out`'s spare capacity and at most `limit` bytes; when
 the frame would exceed either, it returns `Over` and leaves `out` at its entry length.
 `reset_encoder` starts a new frame of `input_len` bytes for the push protocol. Each frame
-from a reused encoder equals the one a fresh encoder writes, and a reset costs O(1): no table
-is cleared. An input longer than `max_input` is `Over` for `encode_bounded`, and fails
+from a reused encoder equals the one a fresh encoder writes. Reset normally costs O(1).
+It clears the position tables when the next frame would exceed their position range.
+An input longer than `max_input` is `Over` for `encode_bounded`, and fails
 `reset_encoder`.
 
 - **Authority.** None.
