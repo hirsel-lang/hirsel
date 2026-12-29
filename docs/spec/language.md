@@ -674,7 +674,11 @@ A token cannot be passed, stored, returned or captured. The checker validates
 the body with a fresh member type under the declared structural bounds, even
 when no call requests an instance. A closed instance uses direct projections,
 calls, patterns and constructors. A recursive call shares the instance already
-requested for its type arguments. As in any `for`, `continue` skips the rest
+requested for its type arguments. For a structural function of one type
+parameter, a direct self-call on a member of its record, sum, tuple or collection
+follows the existing type graph. Such steps do not consume the limit on
+recursive changes of type arguments. Constructing a new type such as `List[T]`
+still does. As in any `for`, `continue` skips the rest
 of the current iteration and `break` exits this iteration construct. Runtime
 arguments are evaluated once in written order even when the shape does not
 match. The case-change block of `pair` runs only on different tags.
@@ -701,21 +705,21 @@ fn compare[T: readable](before: T, after: T) {
   different tags. Equal tags enter the body once, with projections aligned
   on the two inspected subjects. Each subject's tag is inspected once.
   `Option` has cases `None`, `Some` and `Result` has `Ok`, `Error`, in that
-  order. A product has one unnamed case at index zero. An opaque grant exposes
+  order. A product has one unnamed case at index zero. The core record `Capacity` has the two fields `requested` and `available`. A `via` grant exposes
   one unnamed case with `v.is_opaque` true and one positional representation
-  field. All other cases have `v.is_opaque` false.
+  field, even when the owner is transparent. Construction always applies the owner conversion. All other cases have `v.is_opaque` false.
 * `structure.scalar::[T, S]()` visits exactly when `T` is the specified integer,
   float, `bool`, `char`, `String`, `()` or `Bytes` type `S`. Under `readable`,
   `s.get(x)` lends an `S`. Under `buildable`, `s.make(value)` takes an `S`
   and yields `T`. `Bytes` is `List[u8]` and also admits list operations.
-* `structure.items::[T](xs)` borrows a list or fixed array in a counted
+* `structure.items::[T](xs)` borrows a list, fixed array or SIMD vector in a counted
   loop with `item.Type` and `item.value`. `structure.entries::[T](m)` visits
   `Map[K, V]` in insertion order. Its token lends `e.key` and `e.value` of
   types `e.Key` and `e.Value`. Each member type has the `readable` bound.
 * Under `buildable`, `structure.list::[T]()` visits once for `List[E]`.
   Its token has `b.Type` equal to `E` with `buildable`, `b.reserve(n: u64)`,
   `b.push(take item: b.Type)` and `b.finish() -> T`.
-* `structure.array::[T]()` visits once for `Inline[E, N]` under `buildable`.
+* `structure.array::[T]()` visits once for `Inline[E, N]` or `Simd[E, N]` under `buildable`.
   It exposes the same `b.Type` and a `u64` length `b.len` equal to `N`.
   `b.push(take item: b.Type) -> bool` appends one element or returns `false`
   before evaluating the operand when full. `b.finish() -> Option[T]` yields

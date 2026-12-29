@@ -509,17 +509,14 @@ append use the same emitted words as the ordinary key encoding. The ordered key 
 for `Inline[u8, n]` writes its `n` bytes in index order. Its key schema is the tuple
 of `n` unsigned bytes, including the empty tuple when `n` is zero.
 
-**Typed output.** The typed JSON writers of `std.json` that take a value, and
-[`std.show`](../../core/std/api/show.md), read the value through a traversal the checker
-derives from the declaration its codec is derived from. It visits what the codec encodes, in
-the codec's order: each field and variant with its declared name and its wire name, a variant's
-own fields with their names when it names them, the tuple components, elements and map entries in order, and for a `via` type the `R` that `to`
-returns and nothing else of the value. A removed field or variant is not visited, and a
-zero-width value is. Each output has its own instance of the traversal, called directly, and
-a program that uses no such output has none. The traversal is internal to std: a program can
-neither name nor supply one. It is no part of the codec, so it enters neither the revision
-nor the fingerprint below. One traversal both measures and writes an output, so a value
-that measures is written at that length.
+**Typed output.** The typed JSON value writers and [`std.show`](../../core/std/api/show.md)
+borrow their inputs with `readable` and the [structural operations](language.md#lang-12-generics).
+They visit live members in declaration order, including zero-width values. A `via`
+type exposes only its published representation. JSON measures and writes with
+the same prepared format and traversal. Reading JSON values requires `buildable`
+and applies the owner's `from` conversion when finishing the representation.
+These library functions are independent of codec generation. Their bodies are
+excluded from both the codec revision and the storage fingerprint.
 
 **Revision.** A codec's encoder, decoder and describer are described functions
 ([PROG-9](programs.md#prog-9-code-descriptors)): a hand-made codec is

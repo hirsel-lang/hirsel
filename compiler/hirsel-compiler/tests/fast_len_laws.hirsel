@@ -28,6 +28,7 @@ fn fl_keep_std_module(module: String) -> bool {
         "presence",
         "result",
         "set",
+        "show",
         "sha256",
         "string",
         "utf8",
@@ -40,6 +41,15 @@ fn fl_keep_std_module(module: String) -> bool {
 }
 
 fn fl_run_with_std(d: Dir, probe_src: String, main_src: String) -> Result[RnRan, String] waits {
+    let (c, bodies, _) = fl_lower_with_std(d, probe_src, main_src)?
+    Ok(rn_start(c, bodies))
+}
+
+fn fl_lower_with_std(
+    d: Dir,
+    probe_src: String,
+    main_src: String,
+) -> Result[(check.Checked, List[ir.Body], (u64, u64)), String] waits {
     let mut manifest = string.new()
     std.file.read_string(d, mut manifest, "hirsel.hdata") ?=> |_| "cannot read hirsel.hdata"
 
@@ -78,19 +88,76 @@ fn fl_run_with_std(d: Dir, probe_src: String, main_src: String) -> Result[RnRan,
             return Error("read_units syntax code \(code) at \(span.start)")
         },
     }
-    let c = check.check(mut m) ?=> |r| "\(check.ruled_text(r)) at \(r.span.start)"
+    let c = check.check(mut m)
+        ?=> |r| {
+            let start = int.widen::[u32, u64](r.span.start)
+            let mut i = 0u64
+            while i < list.len(ends) && ends[i] <= start {
+                i += 1
+            }
+            if i < list.len(ends) {
+                let from = if i == 0 {
+                    0u64
+                } else {
+                    ends[i - 1]
+                }
+                "\(check.ruled_text(r)) in \(names[i]) #\(i) at \(start - from)"
+            } else {
+                "\(check.ruled_text(r)) at \(start)"
+            }
+        }
     let mut program = lower.program(m, c)
     let mut bodies: List[ir.Body] = list.new()
+    let mut blocks = 0u64
+    let mut insts = 0u64
     let mut id = 0u64
     while id < list.len(c.signatures) + list.len(program.helpers) {
         let lower.Core(
             body: take body,
             ..,
         ) = lower.core(m, c, int.narrow(id), mut program) ?=> |why| "lower: \(why)"
+        if id < list.len(m.functions) {
+            let name = check.token_text(m, m.functions[id].name)
+            if string.contains(name, "write_structural")
+                || string.contains(name, "read_structural")
+                || string.contains(name, "show_sequence")
+                || string.contains(name, "show_value") {
+                blocks += list.len(body.blocks)
+                insts += list.len(body.insts)
+            }
+        }
         list.push(mut bodies, take body)
         id += 1
     }
-    Ok(rn_start(c, bodies))
+    Ok((take c, take bodies, (blocks, insts)))
+}
+
+fn inline_walk_size(d: Dir, width: u64) -> Result[(u64, u64), String] waits {
+    let src =
+        #|const N: u64 = WIDTH
+        #|fn inspect(f: std.json.Format[Inline[u64, N]], x: Inline[u64, N]) -> String {
+        #|    let mut out = string.new()
+        #|    result.unwrap(std.json.push_typed(mut out, f, x))
+        #|    let y = result.unwrap(std.json.from_string(f, out, 1048576))
+        #|    std.show.text(y)
+        #|}
+        #|fn main() -> i64 { 1 }
+        #|
+    let (_, _, size) = fl_lower_with_std(d, "", swap(src, "WIDTH", "\(width)"))?
+    Ok(size)
+}
+
+@test
+fn structural_json_and_show_emit_counted_inline_loops(d: Dir) -> Result[(), String] waits {
+    let small = inline_walk_size(d, 16)?
+    let medium = inline_walk_size(d, 256)?
+    let large = inline_walk_size(d, 4096)?
+    if large != medium || large.1 > small.1 || large.0 == 0 {
+        return Error(
+            "Inline[u64, 16]: \(small.0) blocks, \(small.1) instructions, Inline[u64, 256]: \(medium.0) blocks, \(medium.1) instructions, Inline[u64, 4096]: \(large.0) blocks, \(large.1) instructions",
+        )
+    }
+    Ok(())
 }
 
 @test
@@ -98,22 +165,37 @@ fn fast_len_matches_fast_put_and_value_length_across_shapes_and_modes(
     d: Dir,
 ) -> Result[(), String] waits {
     let probe_src =
-        #|pub fn probe_fast_len_raw[T: codec](value: T, mode: u8, depth: u64) -> Result[u64, TypedWriteError] {
-        #|    fast_len(value, mode, depth)
+        #|pub fn probe_format[T: codec](mode: u8) -> Format[T] {
+        #|    if mode == 0 { let Ok(take f) = typed::[T]() else { fail("strict schema rejected") }; return take f }
+        #|    result.unwrap(interop_with(RejectUnknown, if mode == 1 { Declared } else { CamelCase }))
         #|}
-        #|pub fn probe_fast_put_raw[T: codec](value: T, mode: u8, depth: u64) -> Result[Bytes, TypedWriteError] {
+        #|pub fn probe_length[T: codec + readable](value: T, mode: u8, depth: u64) -> Result[u64, TypedWriteError] {
+        #|    let f: Format[T] = probe_format(mode)
+        #|    probe_measure(f, value, depth)
+        #|}
+        #|pub fn probe_measure[T: readable](f: Format[T], value: T, depth: u64) -> Result[u64, TypedWriteError] {
+        #|    let mut n = 0u64
+        #|    let w = TypedWriter(emit: scoped fn(_p: Output) {}, pass: CountOnly)
+        #|    write_structural(f.plan, f.plan.root, value, depth, w, mut n)?
+        #|    Ok(n)
+        #|}
+        #|pub fn probe_output[T: codec](f: Format[T], value: T) -> Result[Bytes, TypedWriteError] {
+        #|    let mut wire: Bytes = list.new()
+        #|    let _ = encode_wire(mut wire, f, value)?
         #|    let mut out: Bytes = list.new()
-        #|    fast_put(value, mut out, mode, depth)?
+        #|    let _ = write_typed(f, wire, scoped fn(b: u8) { list.push(mut out, b) })?
         #|    Ok(take out)
         #|}
-        #|pub fn probe_fast_len_add(a: u64, b: u64) -> Result[u64, TypedWriteError] {
-        #|    fast_len_add(a, b)
+        #|pub fn probe_add(a: u64, b: u64) -> Result[u64, TypedWriteError] {
+        #|    let mut n = a
+        #|    output_count(mut n, b)?
+        #|    Ok(n)
         #|}
         #|
     let main_src =
-        #|type EmptyRec: codec {}
+        #|type EmptyRec: codec + readable {}
         #|
-        #|type Item: codec {
+        #|type Item: codec + readable {
         #|    id: u64,
         #|    name: String,
         #|    price: i64,
@@ -122,7 +204,7 @@ fn fast_len_matches_fast_put_and_value_length_across_shapes_and_modes(
         #|    ok: bool
         #|}
         #|
-        #|type WiredRec: codec {
+        #|type WiredRec: codec + readable {
         #|    first_opt: Option[u32],
         #|    first_name: String,
         #|    @wire("k\"q\n\\") renamed_key: u32,
@@ -133,33 +215,33 @@ fn fast_len_matches_fast_put_and_value_length_across_shapes_and_modes(
         #|    a_1: u8
         #|}
         #|
-        #|type PatchRec: codec {
+        #|type PatchRec: codec + readable {
         #|    first: std.presence.Presence[u64],
         #|    second: std.presence.Presence[String],
         #|    tail: u32
         #|}
         #|
-        #|type Boxed[T: codec]: codec {
+        #|type Boxed[T: codec + readable]: codec + readable {
         #|    head: u32,
         #|    inner: T,
         #|    tail: Option[String]
         #|}
         #|
-        #|type Pos: codec via u32(to: pos_to, from: pos_from) { v: u32 }
+        #|type Pos: codec + readable via u32(to: pos_to, from: pos_from) { v: u32 }
         #|fn pos_to(x: Pos) -> View[u32] in x { view x.v }
         #|fn pos_from(take v: u32) -> Result[Pos, ()] { if v == 0 { Error(()) } else { Ok(Pos(v: v)) } }
         #|
-        #|type MaybePos: codec via Option[u32](to: mpos_to, from: mpos_from) { v: Option[u32] }
+        #|type MaybePos: codec + readable via Option[u32](to: mpos_to, from: mpos_from) { v: Option[u32] }
         #|fn mpos_to(x: MaybePos) -> View[Option[u32]] in x { view x.v }
         #|fn mpos_from(take v: Option[u32]) -> Result[MaybePos, ()] { Ok(MaybePos(v: take v)) }
         #|
-        #|type ViaRec: codec {
+        #|type ViaRec: codec + readable {
         #|    opt_first: MaybePos,
         #|    pos: Pos,
         #|    opt_second: MaybePos
         #|}
         #|
-        #|type TaggedSum: codec =
+        #|type TaggedSum: codec + readable =
         #|    Unit_Plain
         #|    | @wire("u\"w") Unit_Wired
         #|    | One_Item(u64)
@@ -169,20 +251,20 @@ fn fast_len_matches_fast_put_and_value_length_across_shapes_and_modes(
         #|    | Named_Variant(first_opt: Option[u32], snake_field: String, ren: u8)
         #|    | @wire("n\"w") Named_Wired(a: Option[u8], b: u32)
         #|
-        #|type UntaggedSum: codec = @json(untagged)
+        #|type UntaggedSum: codec + readable = @json(untagged)
         #|    Empty
         #|    | Single(u64)
         #|    | Both(u32, String)
         #|    | Detail(opt_a: Option[u32], snake_b: String, ren_c: u8)
         #|
-        #|type Nums: codec {
+        #|type Nums: codec + readable {
         #|    a: u8, b: u16, c: u32, d: u64,
         #|    e: i8, f: i16, g: i32, h: i64
         #|}
         #|
-        #|type Floats: codec { a: f32, b: f64 }
+        #|type Floats: codec + readable { a: f32, b: f64 }
         #|
-        #|type Collections: codec {
+        #|type Collections: codec + readable {
         #|    xs: List[u32],
         #|    empty_xs: List[String],
         #|    sm: Map[String, u32],
@@ -216,7 +298,7 @@ fn fast_len_matches_fast_put_and_value_length_across_shapes_and_modes(
         #|    sv: Simd[u32, 4]
         #|}
         #|
-        #|type Tree: codec = Leaf | Node(List[Tree])
+        #|type Tree: codec + readable = Leaf | Node(List[Tree])
         #|
         #|fn err_tag(e: std.json.TypedWriteError) -> u8 {
         #|    match e {
@@ -227,36 +309,43 @@ fn fast_len_matches_fast_put_and_value_length_across_shapes_and_modes(
         #|    }
         #|}
         #|
-        #|fn check_mode[T: codec](m: u8, v: T) {
-        #|    let got = std.json.probe_fast_len_raw(v, m, 0)
-        #|    let put = std.json.probe_fast_put_raw(v, m, 0)
+        #|fn check_mode[T: codec + readable](m: u8, v: T) {
+        #|    let f: std.json.Format[T] = std.json.probe_format(m)
+        #|    let got = std.json.probe_measure(f, v, 0)
+        #|    let put = std.json.probe_output(f, v)
         #|    match (got, put) {
-        #|        (Ok(n), Ok(buf)) => assert(n == list.len(buf)),
-        #|        (Error(e1), Error(e2)) => assert(err_tag(e1) == err_tag(e2)),
+        #|        (Ok(n), Ok(buf)) => {
+        #|            let mut out = string.new()
+        #|            result.unwrap(std.json.push_typed(mut out, f, v))
+        #|            if string.as_bytes(out) != buf || n != list.len(buf) {
+        #|                let mut i = 0u64
+        #|                while i < list.len(buf) && i < string.byte_len(out) && string.as_bytes(out)[i] == buf[i] { i += 1 }
+        #|                fail("length \(n) vs \(list.len(buf)) for \(description.name(description.of::[T](), 0)) at byte \(i): \(out)")
+        #|            }
+        #|        },
+        #|        (Error(e1), Error(e2)) => if err_tag(e1) != err_tag(e2) { fail("errors \(err_tag(e1)), \(err_tag(e2))") },
         #|        (Ok(_), Error(_)) | (Error(_), Ok(_)) => fail("fast_len parity mismatch"),
         #|    }
         #|}
         #|
-        #|fn check_all_modes[T: codec](v: T) {
-        #|    check_mode(0u8, v)
-        #|    check_mode(1u8, v)
-        #|    check_mode(5u8, v)
+        #|fn check_all_modes[T: codec + readable](v: T) {
+        #|    check_mode(PROFILE, v)
         #|}
         #|
-        #|fn check_pushed[T: codec](f: std.json.Format[T], mode: u8, v: T) {
-        #|    let got = std.json.probe_fast_len_raw(v, mode, 0)
+        #|fn check_pushed[T: codec + readable](f: std.json.Format[T], mode: u8, v: T) {
+        #|    let got = std.json.probe_length(v, mode, 0)
         #|    let mut text = string.new()
         #|    let pushed = std.json.push_typed(mut text, f, v)
         #|    match (got, pushed) {
-        #|        (Ok(n), Ok(())) => assert(string.byte_len(text) == n),
-        #|        (Error(e1), Error(e2)) => assert(err_tag(e1) == err_tag(e2)),
+        #|        (Ok(n), Ok(())) => if string.byte_len(text) != n { fail("push length mismatch") },
+        #|        (Error(e1), Error(e2)) => if err_tag(e1) != err_tag(e2) { fail("errors \(err_tag(e1)), \(err_tag(e2))") },
         #|        (Ok(_), Error(_)) | (Error(_), Ok(())) => fail("push_typed disagreed with fast_len"),
         #|    }
         #|}
         #|
         #|fn assert_len_ok(r: Result[u64, std.json.TypedWriteError], want: u64) {
         #|    match r {
-        #|        Ok(n) => assert(n == want),
+        #|        Ok(n) => if n != want { fail("measured \(n), wanted \(want)") },
         #|        Error(_) => fail("expected Ok"),
         #|    }
         #|}
@@ -264,7 +353,7 @@ fn fast_len_matches_fast_put_and_value_length_across_shapes_and_modes(
         #|fn assert_len_err(r: Result[u64, std.json.TypedWriteError], want: u8) {
         #|    match r {
         #|        Ok(_) => fail("expected Error"),
-        #|        Error(e) => assert(err_tag(e) == want),
+        #|        Error(e) => if err_tag(e) != want { fail("unexpected error") },
         #|    }
         #|}
         #|
@@ -424,17 +513,33 @@ fn fast_len_matches_fast_put_and_value_length_across_shapes_and_modes(
         #|    check_all_modes(deep_tree)
         #|
         #|    let empty_m: Map[u32, u32] = map.new()
-        #|    assert_len_ok(std.json.probe_fast_len_raw(empty_m, 0, 63), 2)
-        #|    assert_len_err(std.json.probe_fast_len_raw(empty_m, 0, 64), 1)
+        #|    assert_len_ok(std.json.probe_length(empty_m, 0, 63), 2)
+        #|    assert_len_err(std.json.probe_length(empty_m, 0, 64), 1)
         #|    let mut one_m: Map[u32, u32] = map.new()
         #|    map.insert(mut one_m, 1, 2)
-        #|    assert_len_ok(std.json.probe_fast_len_raw(one_m, 0, 62), 7)
-        #|    assert_len_err(std.json.probe_fast_len_raw(one_m, 0, 63), 1)
-        #|    assert_len_err(std.json.probe_fast_len_add(18446744073709551615, 1), 3)
+        #|    assert_len_ok(std.json.probe_length(one_m, 0, 62), 7)
+        #|    assert_len_err(std.json.probe_length(one_m, 0, 63), 1)
+        #|    assert_len_err(std.json.probe_add(18446744073709551615, 1), 3)
         #|    1
         #|}
         #|
-    let ran = fl_run_with_std(d, probe_src, main_src)?
-    assert(ran.result == Some([1]) && ran.leaked == 0)
+    let mut laws = string.new()
+    std.file.read_string(d, mut laws, "tests/json_show_utf8_laws.hirsel")
+        ?=> |_| "cannot read UTF-8 corpus"
+    let (a, b) = option.unwrap(string.split_once(laws, "@test"))
+    let guest = "\(a)\(b)"
+    let smoke = fl_run_with_std(
+        d,
+        probe_src, "\(guest)\nfn main() -> i64 { json_and_show_preserve_utf8_and_escaping()\n 1 }\n",
+    )?
+    if smoke.result != Some([1]) || smoke.leaked != 0 {
+        return Error("UTF-8 corpus: \(smoke.label), leaked \(smoke.leaked)")
+    }
+    for profile in ["0u8", "1u8", "5u8"] {
+        let ran = fl_run_with_std(d, probe_src, swap(main_src, "PROFILE", profile))?
+        if ran.result != Some([1]) || ran.leaked != 0 {
+            return Error("profile \(profile): \(ran.label), leaked \(ran.leaked)")
+        }
+    }
     Ok(())
 }

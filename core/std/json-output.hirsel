@@ -1,2017 +1,543 @@
-/// Why `text` returned no JSON: T has no typed JSON profile, or its value cannot be written.
+/// Why text returned no JSON.
 pub type TextError = Unprepared(TypedError) | Unwritten(TypedWriteError)
 
-/// The `typed()` JSON of one value. Prepare a Format once instead for repeated calls.
-/// Alloc: T's prepared description, then growth of the output text.
-pub fn text[T: codec](value: T) -> Result[String, TextError] {
-    let binary: codec.Codec[T] = codec.of()
-    let description = codec.describe(binary) ?=> |e| Unprepared(CodecFormat(e))
-    let _ = json_schema.prepare_with(take description, Strict, Declared) ?=> Unprepared
+/// Produces strict JSON. Prepare a Format once for repeated writes.
+pub fn text[T: codec + readable](value: T) -> Result[String, TextError] {
+    let format: Format[T] = typed() ?=> Unprepared
     let mut out = string.new()
-    push_value(mut out, binary, Strict, Declared, value) ?=> Unwritten
+    push_typed(mut out, format, value) ?=> Unwritten
     Ok(take out)
 }
 
-/// Appends one typed JSON value to out. Leaves out at its entry length on error or
-/// refused growth.
-/// Alloc: GROWTH of out.
-pub fn push_typed[T: codec](
+/// Appends a complete JSON value. Validation and any growth precede the first write.
+pub fn push_typed[T: readable](
     mut out: String,
     format: Format[T],
     value: T,
 ) -> Result[(), TypedWriteError] {
-    push_value(mut out, format.binary, format.plan.profile, format.naming, value)
+    let n = measure_value(format.plan, value)?
+    let Some(_) = int.checked_add(string.byte_len(out), n) else {
+        return Error(LengthOverflow)
+    }
+    string.reserve(mut out, n)
+    let w = TypedWriter(
+        emit: scoped fn(part: Output) {
+            match part {
+                Octet(b) => {
+                    if b > 127 {
+                        fail("non-ASCII JSON delimiter")
+                    }
+                    string.push_char(mut out, option.unwrap(char.from_u32(int.widen(b))))
+                },
+                Run(raw) => if !string.try_append_utf8(mut out, raw) {
+                    fail("JSON output split a UTF-8 scalar")
+                },
+            }
+        },
+        pass: WriteMeasured,
+    )
+    let mut total = 0u64
+    result.unwrap(write_structural(format.plan, format.plan.root, value, 0, w, mut total))
+    Ok(())
 }
 
-/// Streams one typed JSON value to send, one byte at a time, and returns its length.
-/// The length pass checks the whole value before start or send runs. No JSON buffer is allocated.
-pub fn encode_typed[T: codec](
+/// Validates the complete value before calling start and streaming UTF-8 bytes.
+pub fn encode_typed[T: readable](
     format: Format[T],
     value: T,
     start: scoped fn(u64),
     send: scoped fn(u8),
 ) -> Result[u64, TypedWriteError] {
-    let length = value_length(format.binary, format.plan.profile, format.naming, value)?
-    start(length)
-    let mut s = writing(format.plan.profile, format.naming, Streaming(0))
-    visit(
-        value,
-        mut s,
-        TypedWriter(
-            emit: scoped fn(part: Output) {
-                output_octets(part, send)
-            },
-            pass: WriteMeasured,
-        ),
-    )?
-    Ok(length)
+    let n = measure_value(format.plan, value)?
+    start(n)
+    let w = TypedWriter(
+        emit: scoped fn(part: Output) {
+            output_octets(part, send)
+        },
+        pass: WriteMeasured,
+    )
+    let mut total = 0u64
+    write_structural(format.plan, format.plan.root, value, 0, w, mut total)?
+    Ok(total)
 }
 
-/// Writes one checked JSON value directly into an exactly sized response body.
-pkg fn typed_bytes[T: codec](format: Format[T], value: T) -> Result[Bytes, TypedWriteError] {
-    let length = value_length(format.binary, format.plan.profile, format.naming, value)?
-    let mut out: Bytes = list.with_capacity(length)
-    let mode = direct_mode(format.plan.profile, format.naming)
-    result.unwrap(fast_put(value, mut out, mode, 0))
+pkg fn typed_bytes[T: readable](format: Format[T], value: T) -> Result[Bytes, TypedWriteError] {
+    let n = measure_value(format.plan, value)?
+    let mut out: Bytes = list.with_capacity(n)
+    append_measured(mut out, format.plan, value)
     Ok(take out)
 }
 
-fn push_value[T: codec](
-    mut out: String,
-    binary: codec.Codec[T],
-    profile: Profile,
-    naming: Naming,
-    value: T,
-) -> Result[(), TypedWriteError] {
-    let entry_len = string.byte_len(out)
-    let cap = list.capacity(string.as_bytes(out))
-    let m = direct_mode(profile, naming)
-    if entry_len == 0 && cap == 0 {
-        let mut buf: Bytes = list.new()
-        if let Error(e) = fast_put(value, mut buf, m, 0) {
-            codec.encoded_len(binary, value) ?=> |_| LengthOverflow
-            return Error(e)
-        }
-        out = match string.from_utf8(take buf) {
-            Ok(take raw) => take raw,
-            Error(_) => fail("fast JSON output is UTF-8"),
-        }
-        return Ok(())
-    }
-    let length = value_length(binary, profile, naming, value)?
-    let Some(_) = int.checked_add(entry_len, length) else {
-        return Error(LengthOverflow)
-    }
-    // A String over static text has capacity 0.
-    if length > int.saturating_sub(cap, entry_len) {
-        string.reserve(mut out, length)
-    }
-    append_value(mut out, m, value, length)
-    Ok(())
+fn measure_value[T: readable](plan: JsonPlan, value: T) -> Result[u64, TypedWriteError] {
+    let w = TypedWriter(emit: scoped fn(_part: Output) {}, pass: CountOnly)
+    let mut total = 0u64
+    write_structural(plan, plan.root, value, 0, w, mut total)?
+    Ok(total)
 }
 
-// Making text of a byte buffer checks all of it. A value shorter than the text before it is
-// written beside out if the limit has room, and only its own bytes are checked. Any other
-// value is written in place.
-fn append_value[T: codec](mut out: String, m: u8, value: T, length: u64) {
-    let mut part: Bytes = list.new()
-    if length < string.byte_len(out) && result.is_ok(list.try_reserve(mut part, length)) {
-        result.unwrap(fast_put(value, mut part, m, 0))
-        let Some(text) = string.view_utf8(part) else {
-            fail("fast JSON output is UTF-8")
-        }
-        string.push(mut out, text)
-        return
-    }
-    let mut buf = string.into_bytes(replace(mut out, string.new()))
-    result.unwrap(fast_put(value, mut buf, m, 0))
-    out = match string.from_utf8(take buf) {
-        Ok(take raw) => take raw,
-        Error(_) => fail("fast JSON output is UTF-8"),
-    }
-}
-
-fn value_length[T: codec](
-    binary: codec.Codec[T],
-    profile: Profile,
-    naming: Naming,
-    value: T,
-) -> Result[u64, TypedWriteError] {
-    let m = direct_mode(profile, naming)
-    match fast_len(value, m, 0) {
-        Ok(length) => Ok(length),
-        Error(e) => {
-            codec.encoded_len(binary, value) ?=> |_| LengthOverflow
-            Error(e)
+fn append_measured[T: readable](mut out: Bytes, plan: JsonPlan, value: T) {
+    let w = TypedWriter(
+        emit: scoped fn(part: Output) {
+            match part {
+                Octet(b) => list.push(mut out, b),
+                Run(raw) => list.append(mut out, raw),
+            }
         },
-    }
-}
-
-type OutputSink = Measure(u64, String) | Buffered(String, u64) | Streaming(u64)
-
-type Writing {
-    external: bool,
-    camel: bool,
-    comma: bool,
-    depth: u64,
-    sink: OutputSink,
-}
-
-fn writing(profile: Profile, naming: Naming, take sink: OutputSink) -> Writing noalloc {
-    Writing(
-        external: profile != Strict,
-        camel: naming == CamelCase,
-        comma: false,
-        depth: 0,
-        sink: take sink,
+        pass: WriteMeasured,
     )
+    let mut total = 0u64
+    result.unwrap(write_structural(plan, plan.root, value, 0, w, mut total))
 }
 
-fn prepare_part(mut sink: OutputSink, n: u64) -> Result[(), TypedWriteError] noalloc {
-    let (total, take held) = match sink {
-        Measure(mut length, _) => return output_count(mut length, n),
-        Streaming(_) => return Ok(()),
-        Buffered(mut raw, limit) => {
-            let mut size = string.byte_len(raw)
-            if n <= limit - size {
-                return Ok(())
+pkg fn prepared_label(name: String, colon: bool) -> Bytes {
+    let mut out: Bytes = list.with_capacity(string.byte_len(name) + 3)
+    let w = TypedWriter(
+        emit: scoped fn(part: Output) {
+            match part {
+                Octet(b) => list.push(mut out, b),
+                Run(raw) => list.append(mut out, raw),
             }
-            output_count(mut size, n)?
-            (size, replace(mut raw, string.new()))
         },
+        pass: CheckAndWrite,
+    )
+    let mut n = 0u64
+    result.unwrap(write_quoted(w, mut n, string.as_bytes(name)))
+    if colon {
+        list.push(mut out, b':')
     }
-    sink = Measure(total, take held)
-    Ok(())
+    take out
 }
 
-// SEM-10 resolves `visit` to the traversal of T: one of the functions below, or the one
-// derived beside T's codec. Neither recursive body is an implementation.
-fn visit[T: codec](x: T, mut s: Writing, w: TypedWriter) -> Result[(), TypedWriteError] {
-    visit(x, mut s, w)
+fn put_glyphs(w: TypedWriter, mut n: u64, g: json.glyphs.Glyphs) -> Result[(), TypedWriteError] {
+    output_run(w, mut n, bytebuf.view_inline(g.data, 0, g.len))
 }
 
-fn visit_field[T: codec](
+fn write_structural[T: readable](
+    plan: JsonPlan,
+    id: u64,
     x: T,
-    name: String,
-    wire: String,
-    renamed: bool,
-    mut s: Writing,
+    depth: u64,
     w: TypedWriter,
+    mut n: u64,
 ) -> Result[(), TypedWriteError] {
-    visit_field(x, name, wire, renamed, mut s, w)
-}
-
-fn put_parts(
-    mut s: Writing,
-    w: TypedWriter,
-    before: String,
-    name: String,
-    after: String,
-) -> Result[(), TypedWriteError] {
-    let n = string.byte_len(before) + string.byte_len(name) + string.byte_len(after)
-    prepare_part(mut s.sink, n)?
-    match s.sink {
-        Buffered(mut raw, _) => {
-            string.push(mut raw, before)
-            string.push(mut raw, name)
-            string.push(mut raw, after)
-        },
-        Streaming(mut length) => {
-            output_literal(w, mut length, before)?
-            output_literal(w, mut length, name)?
-            output_literal(w, mut length, after)?
-        },
-        Measure(_, _) => {},
+    for s in structure.scalar::[T, ()]() {
+        return output_literal(w, mut n, "null")
     }
-    Ok(())
-}
-
-fn visit_field_value[T: codec](
-    x: T,
-    name: String,
-    wire: String,
-    renamed: bool,
-    mut s: Writing,
-    w: TypedWriter,
-) -> Result[(), TypedWriteError] {
-    if s.external && (renamed || s.camel) {
-        if s.comma {
-            put_ascii(mut s, w, ',')?
+    for s in structure.scalar::[T, bool]() {
+        return output_literal(
+            w,
+            mut n,
+            if s.get(x) {
+                "true"
+            } else {
+                "false"
+            },
+        )
+    }
+    for s in structure.scalar::[T, String]() {
+        let raw = string.as_bytes(s.get(x))
+        check_count(list.len(raw))?
+        if w.pass == CountOnly {
+            return output_count(mut n, json.glyphs.quoted_size(raw, 0)?)
         }
-        put_name(mut s, w, name, wire, renamed)?
-        put_ascii(mut s, w, ':')?
+        return write_quoted(w, mut n, raw)
+    }
+    for s in structure.scalar::[T, Bytes]() {
+        let raw = s.get(x)
+        check_count(list.len(raw))?
+        if w.pass == CountOnly {
+            return output_count(mut n, 2 + 4 * ((list.len(raw) + 2) / 3))
+        }
+        return write_base64(w, mut n, raw)
+    }
+    for s in structure.scalar::[T, char]() {
+        return put_glyphs(w, mut n, json.glyphs.character(s.get(x)))
+    }
+    for s in structure.scalar::[T, u8]() {
+        return put_glyphs(w, mut n, json.glyphs.unsigned(int.widen(s.get(x)), false))
+    }
+    for s in structure.scalar::[T, u16]() {
+        return put_glyphs(w, mut n, json.glyphs.unsigned(int.widen(s.get(x)), false))
+    }
+    for s in structure.scalar::[T, u32]() {
+        return put_glyphs(w, mut n, json.glyphs.unsigned(int.widen(s.get(x)), false))
+    }
+    for s in structure.scalar::[T, u64]() {
+        return put_glyphs(w, mut n, json.glyphs.unsigned(s.get(x), plan.profile == Strict))
+    }
+    for s in structure.scalar::[T, i8]() {
+        return put_glyphs(w, mut n, json.glyphs.signed(int.widen(s.get(x)), false))
+    }
+    for s in structure.scalar::[T, i16]() {
+        return put_glyphs(w, mut n, json.glyphs.signed(int.widen(s.get(x)), false))
+    }
+    for s in structure.scalar::[T, i32]() {
+        return put_glyphs(w, mut n, json.glyphs.signed(int.widen(s.get(x)), false))
+    }
+    for s in structure.scalar::[T, i64]() {
+        return put_glyphs(w, mut n, json.glyphs.signed(s.get(x), plan.profile == Strict))
+    }
+    for s in structure.scalar::[T, f32]() {
+        return put_glyphs(w, mut n, json.glyphs.real32(s.get(x), plan.profile != Strict)?)
+    }
+    for s in structure.scalar::[T, f64]() {
+        return put_glyphs(w, mut n, json.glyphs.real64(s.get(x), plan.profile != Strict)?)
+    }
+    for c in structure.cases::[T](x) {
+        if c.is_opaque {
+            for f in c.fields() {
+                return write_structural::[f.Type](
+                    plan,
+                    representation(plan, id),
+                    f.get(x),
+                    depth,
+                    w,
+                    mut n,
+                )
+            }
+        }
+        let mut named = false
+        let mut width = 0u64
+        for f in c.fields() {
+            named = f.name != ""
+            width += 1
+        }
+        let tag = translate_tag(plan, id, int.widen(c.index), true)
+        let layout = payload(plan, id, tag, named, width)
+        let inner = open_payload(plan, id, layout, tag, depth, w, mut n)?
+        let mut first = true
+        for f in c.fields() {
+            let at: u64 = int.widen(f.index)
+            let child = member_node(plan, layout, at)
+            let value = f.get(x)
+            if let Members(_) = layout && plan.facts[child].omits && is_absent::[f.Type](value) {
+                continue
+            }
+            if !first {
+                output_byte(w, mut n, b',')?
+            }
+            first = false
+            if let Members(record) = layout {
+                output_run(w, mut n, member_fields(plan, record)[at].label)?
+            }
+            write_structural::[f.Type](plan, child, value, inner, w, mut n)?
+        }
+        return close_payload(plan, id, layout, w, mut n)
+    }
+    if let Array(child) = plan.shapes[id] && if let Atom(3) = plan.shapes[child] {
+        true
     } else {
-        let before = if s.comma {
-            ",\""
-        } else {
-            "\""
-        }
-        put_parts(mut s, w, before, name, "\":")?
-    }
-    visit(x, mut s, w)?
-    s.comma = true
-    Ok(())
-}
-
-fn visit_field_option[T: codec](
-    x: Option[T],
-    name: String,
-    wire: String,
-    renamed: bool,
-    mut s: Writing,
-    w: TypedWriter,
-) -> Result[(), TypedWriteError] {
-    match x {
-        Some(v) => visit_field_value(v, name, wire, renamed, mut s, w),
-        None => if s.external {
-            Ok(())
-        } else {
-            visit_field_value((), name, wire, renamed, mut s, w)
-        },
-    }
-}
-
-fn put_ascii(mut s: Writing, w: TypedWriter, c: char) -> Result[(), TypedWriteError] {
-    prepare_part(mut s.sink, 1)?
-    match s.sink {
-        Buffered(mut raw, _) => {
-            string.push_char(mut raw, c)
-        },
-        Streaming(mut length) => output_byte(w, mut length, int.truncate(char.to_u32(c)))?,
-        Measure(_, _) => {},
-    }
-    Ok(())
-}
-
-fn put_ascii_byte(mut s: Writing, w: TypedWriter, b: u8) -> Result[(), TypedWriteError] {
-    put_ascii(mut s, w, option.unwrap(char.from_u32(int.widen(b))))
-}
-
-fn put_literal(mut s: Writing, w: TypedWriter, text: String) -> Result[(), TypedWriteError] {
-    prepare_part(mut s.sink, string.byte_len(text))?
-    match s.sink {
-        Buffered(mut raw, _) => {
-            string.push(mut raw, text)
-        },
-        Streaming(mut length) => output_literal(w, mut length, text)?,
-        Measure(_, _) => {},
-    }
-    Ok(())
-}
-
-fn put_ascii_glyphs(
-    mut s: Writing,
-    w: TypedWriter,
-    g: json.glyphs.Glyphs,
-) -> Result[(), TypedWriteError] {
-    prepare_part(mut s.sink, g.len)?
-    match s.sink {
-        Buffered(mut raw, _) => {
-            for i in 0 .. g.len {
-                let code: u32 = int.widen(g.data[i])
-                string.push_char(mut raw, option.unwrap(char.from_u32(code)))
-            }
-        },
-        Streaming(mut length) => output_run(w, mut length, bytebuf.view_inline(g.data, 0, g.len))?,
-        Measure(_, _) => {},
-    }
-    Ok(())
-}
-
-fn put_string(mut s: Writing, w: TypedWriter, text: String) -> Result[(), TypedWriteError] {
-    let b = string.as_bytes(text)
-    let room = match s.sink {
-        Measure(mut length, _) => return output_count(mut length, json.glyphs.quoted_size(b, 0)?),
-        Streaming(mut length) => return write_quoted(w, mut length, b),
-        Buffered(raw, limit) => limit - string.byte_len(raw),
-    }
-    let n = list.len(b)
-    let first = json_scan.next_quote_escape(b, 0, n)
-    if first == n {
-        prepare_part(mut s.sink, n + 2)?
-    } else if int.saturating_add(int.saturating_mul(n, 6), 2) > room {
-        prepare_part(mut s.sink, json.glyphs.quoted_size(b, 0)?)?
-    }
-    if let Buffered(mut raw, _) = s.sink {
-        string.push_char(mut raw, '"')
-        if first != 0 {
-            string.push(mut raw, string.slice(text, 0, first))
-        }
-        let mut i = first
-        while i < n {
-            let from = i
-            let (stop, escape) = json_scan.quoted_run(json_scan.HEX_ESCAPES, b, mut i)
-            if stop > from {
-                string.push(mut raw, string.slice(text, from, stop))
-            }
-            if !string.is_empty(escape) {
-                string.push(mut raw, escape)
+        false
+    } {
+        output_byte(w, mut n, b'"')?
+        let mut group: Inline[u8, 3] = [0; 3]
+        let mut count = 0u64
+        for part in structure.items::[T](x) {
+            group[count % 3] = octet_value::[part.Type](part.value)
+            count += 1
+            if count % 3 == 0 {
+                write_octets(w, mut n, bytebuf.view_inline(group, 0, 3))?
             }
         }
-        string.push_char(mut raw, '"')
-    }
-    Ok(())
-}
-
-fn put_name(
-    mut s: Writing,
-    w: TypedWriter,
-    name: String,
-    wire: String,
-    renamed: bool,
-) -> Result[(), TypedWriteError] {
-    if s.external && renamed {
-        return put_string(mut s, w, wire)
-    }
-    if s.external && s.camel {
-        put_ascii(mut s, w, '"')?
-        let raw = string.as_bytes(name)
-        let mut i = 0u64
-        while i < list.len(raw) {
-            put_ascii_byte(mut s, w, json_schema.camel_byte(raw, mut i))?
+        check_count(count)?
+        if count % 3 != 0 {
+            write_octets(w, mut n, bytebuf.view_inline(group, 0, count % 3))?
         }
-        return put_ascii(mut s, w, '"')
+        return output_byte(w, mut n, b'"')
     }
-    put_parts(mut s, w, "\"", name, "\"")
-}
-
-fn open_value(mut s: Writing) -> Result[(), TypedWriteError] noalloc {
-    if s.depth == TYPED_DEPTH {
+    if depth >= TYPED_DEPTH {
         return Error(DepthLimit)
     }
-    s.depth += 1
-    Ok(())
+    if let Pairs(key, value) = plan.shapes[id] {
+        let object = string_map(plan, key)
+        output_byte(
+            w,
+            mut n,
+            if object {
+                b'{'
+            } else {
+                b'['
+            },
+        )?
+        let mut count = 0u64
+        for e in structure.entries::[T](x) {
+            if count != 0 {
+                output_byte(w, mut n, b',')?
+            }
+            let mut inside = depth + 1
+            if !object {
+                if inside >= TYPED_DEPTH {
+                    return Error(DepthLimit)
+                }
+                inside += 1
+                output_byte(w, mut n, b'[')?
+            }
+            write_structural::[e.Key](plan, key, e.key, inside, w, mut n)?
+            output_byte(
+                w,
+                mut n,
+                if object {
+                    b':'
+                } else {
+                    b','
+                },
+            )?
+            write_structural::[e.Value](plan, value, e.value, inside, w, mut n)?
+            if !object {
+                output_byte(w, mut n, b']')?
+            }
+            count += 1
+        }
+        check_count(count)?
+        return output_byte(
+            w,
+            mut n,
+            if object {
+                b'}'
+            } else {
+                b']'
+            },
+        )
+    }
+    output_byte(w, mut n, b'[')?
+    let mut i = 0u64
+    for part in structure.items::[T](x) {
+        if i != 0 {
+            output_byte(w, mut n, b',')?
+        }
+        let child = sequence_node(plan, id, i)
+        write_structural::[part.Type](plan, child, part.value, depth + 1, w, mut n)?
+        i += 1
+    }
+    check_count(i)?
+    output_byte(w, mut n, b']')
+}
+
+fn octet_value[T: readable](x: T) -> u8 {
+    for s in structure.scalar::[T, u8]() {
+        return s.get(x)
+    }
+    for c in structure.cases::[T](x) {
+        if c.is_opaque {
+            for f in c.fields() {
+                return octet_value::[f.Type](f.get(x))
+            }
+        }
+    }
+    fail("expected an octet")
+}
+
+fn write_octets(w: TypedWriter, mut n: u64, group: Bytes) -> Result[(), TypedWriteError] {
+    let (a, b, c, d) = base64.encode_group(group, 0)
+    let chars: Inline[u8, 4] = [a, b, c, d]
+    output_run(w, mut n, bytebuf.view_inline(chars, 0, 4))
 }
 
 fn check_count(n: u64) -> Result[(), TypedWriteError] noalloc {
-    match codec_sink.checked_count(n) {
-        Ok(_) => Ok(()),
-        Error(_) => Error(LengthOverflow),
-    }
-}
-
-fn visit_open_record(_name: String, mut s: Writing, w: TypedWriter) -> Result[(), TypedWriteError] {
-    open_value(mut s)?
-    s.comma = false
-    put_ascii(mut s, w, '{')
-}
-
-fn visit_close_record(mut s: Writing, w: TypedWriter) -> Result[(), TypedWriteError] {
-    s.depth -= 1
-    put_ascii(mut s, w, '}')
-}
-
-fn visit_open_variant(
-    name: String,
-    wire: String,
-    renamed: bool,
-    count: u64,
-    untagged: bool,
-    mut s: Writing,
-    w: TypedWriter,
-) -> Result[(), TypedWriteError] {
-    if untagged && s.external {
-        return match count {
-            0 => put_literal(mut s, w, "null"),
-            1 => Ok(()),
-            _ => visit_open_group(mut s, w),
-        }
-    }
-    if count == 0 {
-        return put_name(mut s, w, name, wire, renamed)
-    }
-    open_value(mut s)?
-    if count > 1 {
-        open_value(mut s)?
-    }
-    if !(s.external && (renamed || s.camel)) {
-        let tail = if count == 1 {
-            "\":"
-        } else {
-            "\":["
-        }
-        return put_parts(mut s, w, "{\"", name, tail)
-    }
-    put_ascii(mut s, w, '{')?
-    put_name(mut s, w, name, wire, renamed)?
-    put_literal(
-        mut s,
-        w,
-        if count == 1 {
-            ":"
-        } else {
-            ":["
-        },
-    )
-}
-
-fn visit_close_variant(
-    count: u64,
-    untagged: bool,
-    mut s: Writing,
-    w: TypedWriter,
-) -> Result[(), TypedWriteError] {
-    if untagged && s.external {
-        return if count > 1 {
-            visit_close_group(count, mut s, w)
-        } else {
-            Ok(())
-        }
-    }
-    match count {
-        0 => Ok(()),
-        1 => {
-            s.depth -= 1
-            put_ascii(mut s, w, '}')
-        },
-        _ => {
-            s.depth -= 2
-            put_literal(mut s, w, "]}")
-        },
-    }
-}
-
-fn visit_open_group(mut s: Writing, w: TypedWriter) -> Result[(), TypedWriteError] {
-    open_value(mut s)?
-    put_ascii(mut s, w, '[')
-}
-
-fn visit_next(mut s: Writing, w: TypedWriter) -> Result[(), TypedWriteError] {
-    put_ascii(mut s, w, ',')
-}
-
-fn visit_close_group(_count: u64, mut s: Writing, w: TypedWriter) -> Result[(), TypedWriteError] {
-    s.depth -= 1
-    put_ascii(mut s, w, ']')
-}
-
-fn visit_list[T: codec](x: List[T], mut s: Writing, w: TypedWriter) -> Result[(), TypedWriteError] {
-    check_count(list.len(x))?
-    visit_open_group(mut s, w)?
-    let mut later = false
-    for item in x {
-        if later {
-            visit_next(mut s, w)?
-        }
-        later = true
-        visit(item, mut s, w)?
-    }
-    visit_close_group(list.len(x), mut s, w)
-}
-
-fn visit_option[T: codec](
-    x: Option[T],
-    mut s: Writing,
-    w: TypedWriter,
-) -> Result[(), TypedWriteError] {
-    match x {
-        Some(v) => visit(v, mut s, w),
-        None => put_literal(mut s, w, "null"),
-    }
-}
-
-fn visit_result[A: codec, B: codec](
-    x: Result[A, B],
-    mut s: Writing,
-    w: TypedWriter,
-) -> Result[(), TypedWriteError] {
-    open_value(mut s)?
-    match x {
-        Ok(v) => {
-            put_literal(mut s, w, "{\"ok\":")?
-            visit(v, mut s, w)?
-        },
-        Error(e) => {
-            put_literal(mut s, w, "{\"error\":")?
-            visit(e, mut s, w)?
-        },
-    }
-    s.depth -= 1
-    put_ascii(mut s, w, '}')
-}
-
-fn visit_map[K: key + codec, V: codec](
-    x: Map[K, V],
-    mut s: Writing,
-    w: TypedWriter,
-) -> Result[(), TypedWriteError] {
-    check_count(map.len(x))?
-    visit_open_group(mut s, w)?
-    let mut later = false
-    for (k, v) in x {
-        if later {
-            visit_next(mut s, w)?
-        }
-        later = true
-        visit_open_group(mut s, w)?
-        visit(k, mut s, w)?
-        visit_next(mut s, w)?
-        visit(v, mut s, w)?
-        visit_close_group(2, mut s, w)?
-    }
-    visit_close_group(map.len(x), mut s, w)
-}
-
-fn visit_text_map[K: key + codec, V: codec](
-    x: Map[K, V],
-    mut s: Writing,
-    w: TypedWriter,
-) -> Result[(), TypedWriteError] {
-    if !s.external {
-        return visit_map(x, mut s, w)
-    }
-    check_count(map.len(x))?
-    open_value(mut s)?
-    put_ascii(mut s, w, '{')?
-    let mut later = false
-    for (k, v) in x {
-        if later {
-            visit_next(mut s, w)?
-        }
-        later = true
-        visit(k, mut s, w)?
-        put_ascii(mut s, w, ':')?
-        visit(v, mut s, w)?
-    }
-    s.depth -= 1
-    put_ascii(mut s, w, '}')
-}
-
-fn visit_capacity(x: Capacity, mut s: Writing, w: TypedWriter) -> Result[(), TypedWriteError] {
-    visit_open_record("Capacity", mut s, w)?
-    visit_field_value(x.requested, "requested", "", false, mut s, w)?
-    visit_field_value(x.available, "available", "", false, mut s, w)?
-    visit_close_record(mut s, w)
-}
-
-fn visit_never(x: Never, mut _s: Writing, _w: TypedWriter) -> Result[(), TypedWriteError] {
-    x
-}
-
-fn visit_unit(_x: (), mut s: Writing, w: TypedWriter) -> Result[(), TypedWriteError] {
-    put_literal(mut s, w, "null")
-}
-
-fn visit_String(x: String, mut s: Writing, w: TypedWriter) -> Result[(), TypedWriteError] {
-    check_count(string.byte_len(x))?
-    put_string(mut s, w, x)
-}
-
-fn visit_bytes(x: Bytes, mut s: Writing, w: TypedWriter) -> Result[(), TypedWriteError] {
-    let n = list.len(x)
-    check_count(n)?
-    let size = ((n + 2) / 3) * 4 + 2
-    prepare_part(mut s.sink, size)?
-    match s.sink {
-        Buffered(mut raw, _) => {
-            string.push_char(mut raw, '"')
-            string.push_base64(mut raw, x)
-            string.push_char(mut raw, '"')
-        },
-        Streaming(mut length) => write_base64(w, mut length, x)?,
-        Measure(_, _) => {},
-    }
+    let _ = codec_sink.checked_count(n) ?=> |_| LengthOverflow
     Ok(())
 }
 
-fn visit_bool(x: bool, mut s: Writing, w: TypedWriter) -> Result[(), TypedWriteError] {
-    put_literal(
-        mut s,
-        w,
-        if x {
-            "true"
-        } else {
-            "false"
-        },
-    )
-}
-
-fn visit_char(x: char, mut s: Writing, w: TypedWriter) -> Result[(), TypedWriteError] {
-    let cp = char.to_u32(x)
-    let width: u64 = if cp < 0x80 {
-        json.glyphs.quoted_byte_size(int.narrow(cp)) + 2
-    } else {
-        char.utf8_len(x) + 2
-    }
-    prepare_part(mut s.sink, width)?
-    match s.sink {
-        Buffered(mut raw, _) => {
-            string.push_char(mut raw, '"')
-            if cp < 0x80 {
-                let b: u8 = int.narrow(cp)
-                if b < 32 {
-                    let offset: u64 = 6 * int.widen(b)
-                    string.push(mut raw, string.slice(json_scan.HEX_ESCAPES, offset, offset + 6))
-                } else {
-                    if b == b'"' || b == b'\\' {
-                        string.push_char(mut raw, '\\')
-                    }
-                    string.push_char(mut raw, x)
-                }
-            } else {
-                string.push_char(mut raw, x)
+fn is_absent[T: readable](x: T) -> bool {
+    for c in structure.cases::[T](x) {
+        if c.is_opaque {
+            for f in c.fields() {
+                return is_absent::[f.Type](f.get(x))
             }
-            string.push_char(mut raw, '"')
-        },
-        Streaming(mut length) => {
-            let g = json.glyphs.character(x)
-            output_run(w, mut length, bytebuf.view_inline(g.data, 0, g.len))?
-        },
-        Measure(_, _) => {},
-    }
-    Ok(())
-}
-
-fn put_decimal_stream(
-    n: u64,
-    negative: bool,
-    mut length: u64,
-    w: TypedWriter,
-) -> Result[(), TypedWriteError] {
-    let mut digits: Inline[u8, 64] = [0; 64]
-    let mut start = int.radix_digits(n, 10, mut digits)
-    if negative {
-        start -= 1
-        digits[start] = b'-'
-    }
-    output_run(w, mut length, bytebuf.view_inline(digits, start, 64))
-}
-
-fn push_unsigned_digits(mut raw: String, x: u64, quoted: bool) {
-    if quoted {
-        string.push_char(mut raw, '"')
-    }
-    if x < 10 {
-        let code: u32 = 48 + int.truncate(x)
-        string.push_char(mut raw, option.unwrap(char.from_u32(code)))
-    } else {
-        string.push_radix(mut raw, x, 10, 0, '0')
-    }
-    if quoted {
-        string.push_char(mut raw, '"')
-    }
-}
-
-fn push_signed_digits(mut raw: String, x: i64, quoted: bool) {
-    if quoted {
-        string.push_char(mut raw, '"')
-    }
-    let magnitude: u64 = if x < 0 {
-        string.push_char(mut raw, '-')
-        json.glyphs.negative_magnitude(x)
-    } else {
-        int.narrow(x)
-    }
-    if magnitude < 10 {
-        let code: u32 = 48 + int.truncate(magnitude)
-        string.push_char(mut raw, option.unwrap(char.from_u32(code)))
-    } else {
-        string.push_radix(mut raw, magnitude, 10, 0, '0')
-    }
-    if quoted {
-        string.push_char(mut raw, '"')
-    }
-}
-
-fn put_unsigned(
-    x: u64,
-    quoted: bool,
-    mut s: Writing,
-    w: TypedWriter,
-) -> Result[(), TypedWriteError] {
-    if let Streaming(mut length) = s.sink {
-        if quoted {
-            let g = json.glyphs.unsigned(x, true)
-            return output_run(w, mut length, bytebuf.view_inline(g.data, 0, g.len))
         }
-        if x < 10 {
-            return output_byte(w, mut length, b'0' + int.narrow(x))
-        }
-        return put_decimal_stream(x, false, mut length, w)
+        return c.index == 0
     }
-    let extra: u64 = if quoted {
-        2
-    } else {
-        0
+    false
+}
+
+type Payload =
+    NoPayload
+    | Single(u64)
+    | Members(u64)
+    | Elements(u64)
+    | Arguments(u64, u64)
+    | AbsentValue
+
+// Binary tags include removed variants. Structural cases number only live variants.
+fn translate_tag(plan: JsonPlan, id: u64, tag: u64, to_schema: bool) -> u64 noalloc {
+    if !plan.facts[id].has_removed {
+        return tag
     }
-    prepare_part(mut s.sink, float.decimal_len(x) + extra)?
-    if let Buffered(mut raw, _) = s.sink {
-        push_unsigned_digits(mut raw, x, quoted)
-    }
-    Ok(())
-}
-
-fn put_signed(x: i64, quoted: bool, mut s: Writing, w: TypedWriter) -> Result[(), TypedWriteError] {
-    if let Streaming(mut length) = s.sink {
-        if quoted {
-            let g = json.glyphs.signed(x, true)
-            return output_run(w, mut length, bytebuf.view_inline(g.data, 0, g.len))
-        }
-        if x < 0 {
-            return put_decimal_stream(json.glyphs.negative_magnitude(x), true, mut length, w)
-        }
-        let magnitude: u64 = int.narrow(x)
-        if magnitude < 10 {
-            return output_byte(w, mut length, b'0' + int.narrow(magnitude))
-        }
-        return put_decimal_stream(magnitude, false, mut length, w)
-    }
-    let mut width: u64 = if quoted {
-        2
-    } else {
-        0
-    }
-    let magnitude: u64 = if x < 0 {
-        width += 1
-        json.glyphs.negative_magnitude(x)
-    } else {
-        int.narrow(x)
-    }
-    prepare_part(mut s.sink, float.decimal_len(magnitude) + width)?
-    if let Buffered(mut raw, _) = s.sink {
-        push_signed_digits(mut raw, x, quoted)
-    }
-    Ok(())
-}
-
-fn visit_u8(x: u8, mut s: Writing, w: TypedWriter) -> Result[(), TypedWriteError] {
-    put_unsigned(int.widen(x), false, mut s, w)
-}
-
-fn visit_u16(x: u16, mut s: Writing, w: TypedWriter) -> Result[(), TypedWriteError] {
-    put_unsigned(int.widen(x), false, mut s, w)
-}
-
-fn visit_u32(x: u32, mut s: Writing, w: TypedWriter) -> Result[(), TypedWriteError] {
-    put_unsigned(int.widen(x), false, mut s, w)
-}
-
-fn visit_u64(x: u64, mut s: Writing, w: TypedWriter) -> Result[(), TypedWriteError] {
-    let quoted = !s.external
-    put_unsigned(x, quoted, mut s, w)
-}
-
-fn visit_i8(x: i8, mut s: Writing, w: TypedWriter) -> Result[(), TypedWriteError] {
-    put_signed(int.widen(x), false, mut s, w)
-}
-
-fn visit_i16(x: i16, mut s: Writing, w: TypedWriter) -> Result[(), TypedWriteError] {
-    put_signed(int.widen(x), false, mut s, w)
-}
-
-fn visit_i32(x: i32, mut s: Writing, w: TypedWriter) -> Result[(), TypedWriteError] {
-    put_signed(int.widen(x), false, mut s, w)
-}
-
-fn visit_i64(x: i64, mut s: Writing, w: TypedWriter) -> Result[(), TypedWriteError] {
-    let quoted = !s.external
-    put_signed(x, quoted, mut s, w)
-}
-
-fn visit_f32(x: f32, mut s: Writing, w: TypedWriter) -> Result[(), TypedWriteError] {
-    let shown = json.glyphs.real32(x, s.external)?
-    put_ascii_glyphs(mut s, w, shown)
-}
-
-fn visit_f64(x: f64, mut s: Writing, w: TypedWriter) -> Result[(), TypedWriteError] {
-    let shown = json.glyphs.real64(x, s.external)?
-    put_ascii_glyphs(mut s, w, shown)
-}
-
-const FAST_DEC_PAIRS: Inline[u16, 100] = fast_dec_pairs()
-
-fn fast_dec_pairs() -> Inline[u16, 100] noalloc {
-    let mut pairs: Inline[u16, 100] = [0x3030u16; 100]
-    for i in 0u8 .. 100 {
-        let hi: u16 = int.widen(b'0' + i / 10)
-        let lo: u16 = int.widen(b'0' + i % 10)
-        pairs[i] = hi | (lo << 8)
-    }
-    pairs
-}
-
-fn fast_dec_four_word(n: u64) -> u32 noalloc {
-    let hi: u32 = int.widen(FAST_DEC_PAIRS[n / 100])
-    let lo: u32 = int.widen(FAST_DEC_PAIRS[n % 100])
-    hi | (lo << 16)
-}
-
-fn fast_dec_eight_word(chunk: u64) -> u64 noalloc {
-    let halves = chunk / 10000 | (chunk % 10000) << 32
-    let upper = (int.wrapping_mul(halves, 10486) >> 20) & 0x0000007F0000007F
-    let pairs = upper | int.wrapping_sub(halves, int.wrapping_mul(upper, 100)) << 16
-    let tens = (int.wrapping_mul(pairs, 103) >> 10) & 0x000F000F000F000F
-    (tens | int.wrapping_sub(pairs, int.wrapping_mul(tens, 10)) << 8) | 0x3030303030303030
-}
-
-fn fast_put[T: codec](x: T, mut out: Bytes, m: u8, d: u64) -> Result[(), TypedWriteError] {
-    fast_put(x, mut out, m, d)
-}
-
-fn fast_field[T: codec](
-    x: T,
-    key: String,
-    wire: String,
-    renamed: bool,
-    mut out: Bytes,
-    mut comma: bool,
-    m: u8,
-    d: u64,
-) -> Result[(), TypedWriteError] {
-    fast_field(x, key, wire, renamed, mut out, mut comma, m, d)
-}
-
-fn fast_field_value[T: codec](
-    x: T,
-    key: String,
-    wire: String,
-    renamed: bool,
-    mut out: Bytes,
-    mut comma: bool,
-    m: u8,
-    d: u64,
-) -> Result[(), TypedWriteError] {
-    if (m & MODE_EXTERNAL) == 0 || (!renamed && (m & MODE_CAMEL) == 0) {
-        let kb = string.as_bytes(key)
-        if comma && list.len(kb) == 8 {
-            list.put_word_le(mut out, list.word_le::[u64](kb, 0))
-        } else if comma {
-            list.append(mut out, kb)
+    let mut member = 0u64
+    let mut schema = 0u64
+    loop {
+        let live = if let Sum(variants) = plan.shapes[id] {
+            variants[schema].live
+        } else if let Untagged(table) = plan.shapes[id] {
+            option.is_some(untagged_children(table)[schema])
         } else {
-            list.append(mut out, list.slice(kb, 1, list.len(kb)))
+            fail("expected a sum with removed variants")
         }
-    } else {
-        fast_put_member_slow(key, wire, renamed, mut out, comma, m)
-    }
-    fast_put(x, mut out, m, d)?
-    comma = true
-    Ok(())
-}
-
-cold fn fast_put_member_slow(
-    key: String,
-    wire: String,
-    renamed: bool,
-    mut out: Bytes,
-    comma: bool,
-    m: u8,
-) {
-    if comma {
-        list.push(mut out, b',')
-    }
-    let name = string.slice(key, 2, string.byte_len(key) - 2)
-    fast_put_name(name, wire, renamed, mut out, m)
-    list.push(mut out, b':')
-}
-
-fn fast_field_option[T: codec](
-    x: Option[T],
-    key: String,
-    wire: String,
-    renamed: bool,
-    mut out: Bytes,
-    mut comma: bool,
-    m: u8,
-    d: u64,
-) -> Result[(), TypedWriteError] {
-    match x {
-        Some(v) => fast_field_value(v, key, wire, renamed, mut out, mut comma, m, d),
-        None => if (m & MODE_EXTERNAL) != 0 {
-            Ok(())
-        } else {
-            fast_field_value((), key, wire, renamed, mut out, mut comma, m, d)
-        },
-    }
-}
-
-fn fast_put_name(name: String, wire: String, renamed: bool, mut out: Bytes, m: u8) {
-    if (m & MODE_EXTERNAL) != 0 && renamed {
-        fast_put_quoted(string.as_bytes(wire), mut out)
-        return
-    }
-    if (m & MODE_EXTERNAL) != 0 && (m & MODE_CAMEL) != 0 {
-        list.push(mut out, b'"')
-        let raw = string.as_bytes(name)
-        let mut i = 0u64
-        while i < list.len(raw) {
-            list.push(mut out, json_schema.camel_byte(raw, mut i))
-        }
-        list.push(mut out, b'"')
-        return
-    }
-    list.push(mut out, b'"')
-    list.append(mut out, string.as_bytes(name))
-    list.push(mut out, b'"')
-}
-
-fn fast_open_record(mut out: Bytes, d: u64) -> Result[u64, TypedWriteError] {
-    if d == TYPED_DEPTH {
-        return Error(DepthLimit)
-    }
-    list.push(mut out, b'{')
-    Ok(d + 1)
-}
-
-fn fast_open_group(mut out: Bytes, d: u64) -> Result[u64, TypedWriteError] {
-    if d == TYPED_DEPTH {
-        return Error(DepthLimit)
-    }
-    list.push(mut out, b'[')
-    Ok(d + 1)
-}
-
-fn fast_put_unit_plain(quoted: String, mut out: Bytes, m: u8) {
-    if (m & 5u8) != 5u8 {
-        list.append(mut out, string.as_bytes(quoted))
-        return
-    }
-    fast_put_unit_slow(quoted, "", false, mut out, m)
-}
-
-fn fast_put_unit_variant(quoted: String, wire: String, renamed: bool, mut out: Bytes, m: u8) {
-    if (m & MODE_EXTERNAL) == 0 || (!renamed && (m & MODE_CAMEL) == 0) {
-        list.append(mut out, string.as_bytes(quoted))
-        return
-    }
-    fast_put_unit_slow(quoted, wire, renamed, mut out, m)
-}
-
-cold fn fast_put_unit_slow(quoted: String, wire: String, renamed: bool, mut out: Bytes, m: u8) {
-    let name = string.slice(quoted, 1, string.byte_len(quoted) - 1)
-    fast_put_name(name, wire, renamed, mut out, m)
-}
-
-fn fast_put_untagged_unit(quoted: String, wire: String, renamed: bool, mut out: Bytes, m: u8) {
-    if (m & MODE_EXTERNAL) != 0 {
-        list.put_word_le(mut out, 0x6c6c756eu32)
-        return
-    }
-    fast_put_unit_variant(quoted, wire, renamed, mut out, m)
-}
-
-fn fast_open_named_plain(
-    prefix: String,
-    mut out: Bytes,
-    m: u8,
-    d: u64,
-) -> Result[u64, TypedWriteError] {
-    if d + 1 >= TYPED_DEPTH {
-        return Error(DepthLimit)
-    }
-    if (m & 5u8) != 5u8 {
-        list.append(mut out, string.as_bytes(prefix))
-    } else {
-        fast_open_named_slow(prefix, "", false, mut out, m)
-    }
-    Ok(int.wrapping_add(d, 2))
-}
-
-fn fast_open_named_variant(
-    prefix: String,
-    wire: String,
-    renamed: bool,
-    untagged: bool,
-    mut out: Bytes,
-    m: u8,
-    d: u64,
-) -> Result[u64, TypedWriteError] {
-    let external = (m & MODE_EXTERNAL) != 0
-    if untagged && external {
-        return fast_open_record(mut out, d)
-    }
-    if d + 1 >= TYPED_DEPTH {
-        return Error(DepthLimit)
-    }
-    if !external || (!renamed && (m & MODE_CAMEL) == 0) {
-        list.append(mut out, string.as_bytes(prefix))
-    } else {
-        fast_open_named_slow(prefix, wire, renamed, mut out, m)
-    }
-    Ok(d + 2)
-}
-
-cold fn fast_open_named_slow(prefix: String, wire: String, renamed: bool, mut out: Bytes, m: u8) {
-    list.push(mut out, b'{')
-    let name = string.slice(prefix, 2, string.byte_len(prefix) - 3)
-    fast_put_name(name, wire, renamed, mut out, m)
-    list.put_word_le(mut out, 0x7b3au16)
-}
-
-fn fast_close_named_untagged(mut out: Bytes, m: u8) {
-    if (m & MODE_EXTERNAL) != 0 {
-        list.push(mut out, b'}')
-    } else {
-        list.put_word_le(mut out, 0x7d7du16)
-    }
-}
-
-fn fast_open_variant1(
-    prefix: String,
-    mut out: Bytes,
-    m: u8,
-    d: u64,
-) -> Result[u64, TypedWriteError] {
-    if d == TYPED_DEPTH {
-        return Error(DepthLimit)
-    }
-    if (m & 5u8) != 5u8 {
-        list.append(mut out, string.as_bytes(prefix))
-    } else {
-        fast_open_variant_slow(prefix, "", false, 1, mut out, m)
-    }
-    Ok(int.wrapping_add(d, 1))
-}
-
-fn fast_open_variant_tuple(
-    prefix: String,
-    mut out: Bytes,
-    m: u8,
-    d: u64,
-) -> Result[u64, TypedWriteError] {
-    if d + 1 >= TYPED_DEPTH {
-        return Error(DepthLimit)
-    }
-    if (m & 5u8) != 5u8 {
-        list.append(mut out, string.as_bytes(prefix))
-    } else {
-        fast_open_variant_slow(prefix, "", false, 2, mut out, m)
-    }
-    Ok(int.wrapping_add(d, 2))
-}
-
-fn fast_open_variant(
-    prefix: String,
-    wire: String,
-    renamed: bool,
-    count: u64,
-    untagged: bool,
-    mut out: Bytes,
-    m: u8,
-    d: u64,
-) -> Result[u64, TypedWriteError] {
-    let external = (m & MODE_EXTERNAL) != 0
-    if untagged && external {
-        if count == 1 {
-            return Ok(d)
-        }
-        return fast_open_group(mut out, d)
-    }
-    let nd = if count > 1 {
-        if d + 1 >= TYPED_DEPTH {
-            return Error(DepthLimit)
-        }
-        d + 2
-    } else {
-        if d == TYPED_DEPTH {
-            return Error(DepthLimit)
-        }
-        d + 1
-    }
-    if !external || (!renamed && (m & MODE_CAMEL) == 0) {
-        list.append(mut out, string.as_bytes(prefix))
-    } else {
-        fast_open_variant_slow(prefix, wire, renamed, count, mut out, m)
-    }
-    Ok(nd)
-}
-
-cold fn fast_open_variant_slow(
-    prefix: String,
-    wire: String,
-    renamed: bool,
-    count: u64,
-    mut out: Bytes,
-    m: u8,
-) {
-    list.push(mut out, b'{')
-    let tail: u64 = if count == 1 {
-        2
-    } else {
-        3
-    }
-    let name = string.slice(prefix, 2, string.byte_len(prefix) - tail)
-    fast_put_name(name, wire, renamed, mut out, m)
-    if count == 1 {
-        list.push(mut out, b':')
-    } else {
-        list.put_word_le(mut out, 0x5b3au16)
-    }
-}
-
-fn fast_close_tuple_untagged(mut out: Bytes, m: u8) {
-    if (m & MODE_EXTERNAL) != 0 {
-        list.push(mut out, b']')
-    } else {
-        list.put_word_le(mut out, 0x7d5du16)
-    }
-}
-
-fn fast_put_list[T: codec](
-    x: List[T],
-    mut out: Bytes,
-    m: u8,
-    d: u64,
-) -> Result[(), TypedWriteError] {
-    let n = list.len(x)
-    check_count(n)?
-    let nd = fast_open_group(mut out, d)?
-    if n != 0 {
-        fast_put(x[0], mut out, m, nd)?
-        for i in 1u64 .. n {
-            list.push(mut out, b',')
-            fast_put(x[i], mut out, m, nd)?
-        }
-    }
-    list.push(mut out, b']')
-    Ok(())
-}
-
-fn fast_put_option[T: codec](
-    x: Option[T],
-    mut out: Bytes,
-    m: u8,
-    d: u64,
-) -> Result[(), TypedWriteError] {
-    match x {
-        Some(v) => fast_put(v, mut out, m, d),
-        None => {
-            list.put_word_le(mut out, 0x6c6c756eu32)
-            Ok(())
-        },
-    }
-}
-
-fn fast_put_result[A: codec, B: codec](
-    x: Result[A, B],
-    mut out: Bytes,
-    m: u8,
-    d: u64,
-) -> Result[(), TypedWriteError] {
-    if d == TYPED_DEPTH {
-        return Error(DepthLimit)
-    }
-    match x {
-        Ok(v) => {
-            list.append(mut out, string.as_bytes("{\"ok\":"))
-            fast_put(v, mut out, m, d + 1)?
-        },
-        Error(e) => {
-            list.append(mut out, string.as_bytes("{\"error\":"))
-            fast_put(e, mut out, m, d + 1)?
-        },
-    }
-    list.push(mut out, b'}')
-    Ok(())
-}
-
-fn fast_put_map[K: key + codec, V: codec](
-    x: Map[K, V],
-    mut out: Bytes,
-    m: u8,
-    d: u64,
-) -> Result[(), TypedWriteError] {
-    check_count(map.len(x))?
-    let nd = fast_open_group(mut out, d)?
-    let mut later = false
-    for (k, v) in x {
-        if later {
-            list.push(mut out, b',')
-        }
-        later = true
-        let pd = fast_open_group(mut out, nd)?
-        fast_put(k, mut out, m, pd)?
-        list.push(mut out, b',')
-        fast_put(v, mut out, m, pd)?
-        list.push(mut out, b']')
-    }
-    list.push(mut out, b']')
-    Ok(())
-}
-
-fn fast_put_text_map[K: key + codec, V: codec](
-    x: Map[K, V],
-    mut out: Bytes,
-    m: u8,
-    d: u64,
-) -> Result[(), TypedWriteError] {
-    if (m & MODE_EXTERNAL) == 0 {
-        return fast_put_map(x, mut out, m, d)
-    }
-    check_count(map.len(x))?
-    let nd = fast_open_record(mut out, d)?
-    let mut later = false
-    for (k, v) in x {
-        if later {
-            list.push(mut out, b',')
-        }
-        later = true
-        fast_put(k, mut out, m, nd)?
-        list.push(mut out, b':')
-        fast_put(v, mut out, m, nd)?
-    }
-    list.push(mut out, b'}')
-    Ok(())
-}
-
-fn fast_put_capacity(x: Capacity, mut out: Bytes, m: u8, d: u64) -> Result[(), TypedWriteError] {
-    let nd = fast_open_record(mut out, d)?
-    let mut comma = false
-    fast_field_value(x.requested, ",\"requested\":", "", false, mut out, mut comma, m, nd)?
-    fast_field_value(x.available, ",\"available\":", "", false, mut out, mut comma, m, nd)?
-    list.push(mut out, b'}')
-    Ok(())
-}
-
-fn fast_put_never(x: Never, mut _out: Bytes, _m: u8, _d: u64) -> Result[(), TypedWriteError] {
-    x
-}
-
-fn fast_put_unit(_x: (), mut out: Bytes, _m: u8, _d: u64) -> Result[(), TypedWriteError] {
-    list.put_word_le(mut out, 0x6c6c756eu32)
-    Ok(())
-}
-
-fn fast_put_quoted(b: Bytes, mut out: Bytes) {
-    let n = list.len(b)
-    let first = json_scan.next_quote_escape(b, 0, n)
-    if first == n {
-        list.push(mut out, b'"')
-        if n != 0 {
-            list.append(mut out, b)
-        }
-        list.push(mut out, b'"')
-        return
-    }
-    fast_put_quoted_escaped(b, first, mut out)
-}
-
-fn fast_put_quoted_escaped(b: Bytes, first: u64, mut out: Bytes) {
-    let n = list.len(b)
-    list.push(mut out, b'"')
-    if first != 0 {
-        list.append(mut out, list.slice(b, 0, first))
-    }
-    let mut i = first
-    while i < n {
-        let c = b[i]
-        if c == b'"' {
-            list.put_word_le(mut out, 0x225cu16)
-            i += 1
-        } else if c == b'\\' {
-            list.put_word_le(mut out, 0x5c5cu16)
-            i += 1
-        } else if c < 32 {
-            let off: u64 = 6 * int.widen(c)
-            let eb = string.as_bytes(json_scan.HEX_ESCAPES)
-            let w: u64 = if eb[off + 1] == b'u' {
-                6
-            } else {
-                2
+        if live {
+            if to_schema && member == tag {
+                return schema
             }
-            list.append(mut out, list.slice(eb, off, off + w))
-            i += 1
-        } else {
-            let run = i
-            i = json_scan.next_quote_escape(b, run, n)
-            list.append(mut out, list.slice(b, run, i))
-        }
-    }
-    list.push(mut out, b'"')
-}
-
-fn fast_put_String(x: String, mut out: Bytes, _m: u8, _d: u64) -> Result[(), TypedWriteError] {
-    let b = string.as_bytes(x)
-    check_count(list.len(b))?
-    fast_put_quoted(b, mut out)
-    Ok(())
-}
-
-fn fast_put_bytes(x: Bytes, mut out: Bytes, _m: u8, _d: u64) -> Result[(), TypedWriteError] {
-    check_count(list.len(x))?
-    list.push(mut out, b'"')
-    base64.encode_bytes(mut out, x)
-    list.push(mut out, b'"')
-    Ok(())
-}
-
-fn fast_put_bool(x: bool, mut out: Bytes, _m: u8, _d: u64) -> Result[(), TypedWriteError] {
-    if x {
-        list.put_word_le(mut out, 0x65757274u32)
-    } else {
-        list.put_word_le(mut out, 0x736c6166u32)
-        list.push(mut out, b'e')
-    }
-    Ok(())
-}
-
-fn fast_put_glyphs(mut out: Bytes, g: json.glyphs.Glyphs) {
-    if !bytebuf.append_inline(mut out, g.data, 0, g.len) {
-        list.reserve(mut out, g.len)
-        let _ = bytebuf.append_inline(mut out, g.data, 0, g.len)
-    }
-}
-
-fn fast_put_char(x: char, mut out: Bytes, _m: u8, _d: u64) -> Result[(), TypedWriteError] {
-    fast_put_glyphs(mut out, json.glyphs.character(x))
-    Ok(())
-}
-
-fn fast_put_unsigned_digits(mut out: Bytes, x: u64) {
-    if x < 10 {
-        list.push(mut out, int.wrapping_add(b'0', int.truncate(x)))
-    } else if x < 100 {
-        list.put_word_le(mut out, FAST_DEC_PAIRS[x])
-    } else if x < 10000 {
-        let q = int.wrapping_mul(x, 10486) >> 20
-        let r = int.wrapping_sub(x, int.wrapping_mul(q, 100))
-        let lo = FAST_DEC_PAIRS[r]
-        if q >= 10 {
-            let hi: u32 = int.widen(FAST_DEC_PAIRS[q])
-            list.put_word_le(mut out, hi | (int.widen::[u16, u32](lo) << 16))
-        } else {
-            list.push(mut out, int.wrapping_add(b'0', int.truncate(q)))
-            list.put_word_le(mut out, lo)
-        }
-    } else {
-        fast_put_unsigned_large(mut out, x)
-    }
-}
-
-fn fast_put_unsigned_large(mut out: Bytes, x: u64) {
-    let mut digits: Inline[u8, 24] = [0; 24]
-    let mut start: u64 = 24
-    let mut value = x
-    if value >= 100000000 {
-        let q = value / 100000000
-        let r = value - q * 100000000
-        start -= 8
-        inline.set_word_le(mut digits, start, fast_dec_eight_word(r))
-        value = q
-        if value >= 100000000 {
-            let q2 = value / 100000000
-            let r2 = value - q2 * 100000000
-            start -= 8
-            inline.set_word_le(mut digits, start, fast_dec_eight_word(r2))
-            value = q2
-        }
-    }
-    if value >= 10000 {
-        let q = value / 10000
-        let r = value - q * 10000
-        start -= 4
-        inline.set_word_le(mut digits, start, fast_dec_four_word(r))
-        value = q
-    }
-    if value >= 1000 {
-        start -= 4
-        inline.set_word_le(mut digits, start, fast_dec_four_word(value))
-    } else if value < 10 {
-        start -= 1
-        digits[start] = b'0' + int.truncate(value)
-    } else {
-        let q = value / 100
-        let r = value - q * 100
-        start -= 2
-        inline.set_word_le(mut digits, start, FAST_DEC_PAIRS[r])
-        if q != 0 {
-            start -= 1
-            digits[start] = b'0' + int.truncate(q)
-        }
-    }
-    if !bytebuf.append_inline(mut out, digits, start, 24) {
-        list.reserve(mut out, 24 - start)
-        let _ = bytebuf.append_inline(mut out, digits, start, 24)
-    }
-}
-
-fn fast_put_signed_digits(mut out: Bytes, x: i64) {
-    let mag: u64 = if x < 0 {
-        list.push(mut out, b'-')
-        json.glyphs.negative_magnitude(x)
-    } else {
-        int.narrow(x)
-    }
-    fast_put_unsigned_digits(mut out, mag)
-}
-
-fn fast_put_u8(x: u8, mut out: Bytes, _m: u8, _d: u64) -> Result[(), TypedWriteError] {
-    fast_put_unsigned_digits(mut out, int.widen(x))
-    Ok(())
-}
-
-fn fast_put_u16(x: u16, mut out: Bytes, _m: u8, _d: u64) -> Result[(), TypedWriteError] {
-    fast_put_unsigned_digits(mut out, int.widen(x))
-    Ok(())
-}
-
-fn fast_put_u32(x: u32, mut out: Bytes, _m: u8, _d: u64) -> Result[(), TypedWriteError] {
-    fast_put_unsigned_digits(mut out, int.widen(x))
-    Ok(())
-}
-
-fn fast_put_u64(x: u64, mut out: Bytes, m: u8, _d: u64) -> Result[(), TypedWriteError] {
-    if (m & MODE_EXTERNAL) != 0 {
-        fast_put_unsigned_digits(mut out, x)
-        return Ok(())
-    }
-    fast_put_u64_strict(x, mut out)
-    Ok(())
-}
-
-cold fn fast_put_u64_strict(x: u64, mut out: Bytes) {
-    list.push(mut out, b'"')
-    fast_put_unsigned_digits(mut out, x)
-    list.push(mut out, b'"')
-}
-
-fn fast_put_i8(x: i8, mut out: Bytes, _m: u8, _d: u64) -> Result[(), TypedWriteError] {
-    fast_put_signed_digits(mut out, int.widen(x))
-    Ok(())
-}
-
-fn fast_put_i16(x: i16, mut out: Bytes, _m: u8, _d: u64) -> Result[(), TypedWriteError] {
-    fast_put_signed_digits(mut out, int.widen(x))
-    Ok(())
-}
-
-fn fast_put_i32(x: i32, mut out: Bytes, _m: u8, _d: u64) -> Result[(), TypedWriteError] {
-    fast_put_signed_digits(mut out, int.widen(x))
-    Ok(())
-}
-
-fn fast_put_i64(x: i64, mut out: Bytes, m: u8, _d: u64) -> Result[(), TypedWriteError] {
-    if (m & MODE_EXTERNAL) != 0 {
-        fast_put_signed_digits(mut out, x)
-        return Ok(())
-    }
-    fast_put_i64_strict(x, mut out)
-    Ok(())
-}
-
-cold fn fast_put_i64_strict(x: i64, mut out: Bytes) {
-    list.push(mut out, b'"')
-    fast_put_signed_digits(mut out, x)
-    list.push(mut out, b'"')
-}
-
-fn fast_put_f32(x: f32, mut out: Bytes, m: u8, _d: u64) -> Result[(), TypedWriteError] {
-    let shown = json.glyphs.real32(x, (m & MODE_EXTERNAL) != 0)?
-    fast_put_glyphs(mut out, shown)
-    Ok(())
-}
-
-fn fast_put_f64(x: f64, mut out: Bytes, m: u8, _d: u64) -> Result[(), TypedWriteError] {
-    let shown = json.glyphs.real64(x, (m & MODE_EXTERNAL) != 0)?
-    fast_put_glyphs(mut out, shown)
-    Ok(())
-}
-
-fn fast_len[T: codec](x: T, m: u8, d: u64) -> Result[u64, TypedWriteError] {
-    fast_len(x, m, d)
-}
-
-fn fast_len_field[T: codec](
-    x: T,
-    name: String,
-    wire: String,
-    renamed: bool,
-    mut total: u64,
-    mut comma: bool,
-    m: u8,
-    d: u64,
-) -> Result[(), TypedWriteError] {
-    fast_len_field(x, name, wire, renamed, mut total, mut comma, m, d)
-}
-
-fn fast_len_add(a: u64, b: u64) -> Result[u64, TypedWriteError] noalloc {
-    let Some(n) = int.checked_add(a, b) else {
-        return Error(LengthOverflow)
-    }
-    Ok(n)
-}
-
-fn fast_len_add_to(mut total: u64, add: u64) -> Result[(), TypedWriteError] noalloc {
-    output_count(mut total, add)
-}
-
-fn fast_len_open(d: u64) -> Result[u64, TypedWriteError] noalloc {
-    if d == TYPED_DEPTH {
-        return Error(DepthLimit)
-    }
-    Ok(d + 1)
-}
-
-fn fast_len_field_value[T: codec](
-    x: T,
-    name: String,
-    wire: String,
-    renamed: bool,
-    mut total: u64,
-    mut comma: bool,
-    m: u8,
-    d: u64,
-) -> Result[(), TypedWriteError] {
-    let klen = if (m & MODE_EXTERNAL) == 0 || (!renamed && (m & MODE_CAMEL) == 0) {
-        string.byte_len(name)
-            + if comma {
-                4
-            } else {
-                3
+            if !to_schema && schema == tag {
+                return member
             }
-    } else {
-        fast_len_member_slow(name, wire, renamed, comma, m)?
+            member += 1
+        }
+        schema += 1
     }
-    fast_len_add_to(mut total, klen)?
-    let vlen = fast_len(x, m, d)?
-    fast_len_add_to(mut total, vlen)?
-    comma = true
+}
+
+fn payload(plan: JsonPlan, id: u64, tag: u64, named: bool, width: u64) -> Payload noalloc {
+    match plan.shapes[id] {
+        Via(child) => Single(child),
+        Optional(child) => if tag == 0 {
+            NoPayload
+        } else {
+            Single(child)
+        },
+        Outcome(ok, err) => Single(
+            if tag == 0 {
+                ok
+            } else {
+                err
+            },
+        ),
+        Record(_) => Members(id),
+        Tuple(_) => Elements(id),
+        Sum(variants) => {
+            let fields = variants[tag].fields
+            if list.is_empty(fields) {
+                NoPayload
+            } else if named {
+                Members(fields[0])
+            } else if list.len(fields) == 1 {
+                Single(fields[0])
+            } else {
+                Arguments(id, tag)
+            }
+        },
+        Untagged(table) => {
+            let Some(child) = untagged_children(table)[tag] else {
+                return AbsentValue
+            }
+            if named {
+                Members(child)
+            } else if width == 0 {
+                NoPayload
+            } else if width == 1 {
+                Single(child)
+            } else {
+                Elements(child)
+            }
+        },
+        Array(..) | Pairs(..) | Atom(..) => fail("expected a product or sum"),
+    }
+}
+
+fn member_fields(plan: JsonPlan, id: u64) -> View[List[Field]] in plan noalloc {
+    let Record(fields) = plan.shapes[id] else {
+        fail("expected a record")
+    }
+    view fields
+}
+
+fn member_node(plan: JsonPlan, layout: Payload, i: u64) -> u64 noalloc {
+    match layout {
+        Members(id) => member_fields(plan, id)[i].shape,
+        Elements(id) => sequence_node(plan, id, i),
+        Arguments(id, tag) => {
+            let Sum(variants) = plan.shapes[id] else {
+                fail("expected a sum")
+            }
+            variants[tag].fields[i]
+        },
+        Single(child) => child,
+        NoPayload | AbsentValue => fail("expected a payload"),
+    }
+}
+
+fn sequence_node(plan: JsonPlan, id: u64, i: u64) -> u64 noalloc {
+    if let Array(child) = plan.shapes[id] {
+        return child
+    }
+    let Tuple(fields) = plan.shapes[id] else {
+        fail("expected an array or tuple")
+    }
+    fields[i]
+}
+
+fn open_payload(
+    plan: JsonPlan,
+    id: u64,
+    layout: Payload,
+    tag: u64,
+    depth: u64,
+    w: TypedWriter,
+    mut n: u64,
+) -> Result[u64, TypedWriteError] {
+    let mut inner = depth
+    if let Sum(variants) = plan.shapes[id] {
+        let v = variants[tag]
+        if let NoPayload = layout {
+            output_run(w, mut n, v.label)?
+            return Ok(depth)
+        }
+        inner += 1
+        output_byte(w, mut n, b'{')?
+        output_run(w, mut n, v.label)?
+    } else if let Outcome(..) = plan.shapes[id] {
+        inner += 1
+        output_literal(
+            w,
+            mut n,
+            if tag == 0 {
+                "{\"ok\":"
+            } else {
+                "{\"error\":"
+            },
+        )?
+    }
+    match layout {
+        NoPayload => output_literal(w, mut n, "null")?,
+        Members(_) => {
+            inner += 1
+            output_byte(w, mut n, b'{')?
+        },
+        Elements(_) | Arguments(..) => {
+            inner += 1
+            output_byte(w, mut n, b'[')?
+        },
+        Single(_) => {},
+        AbsentValue => return Error(Binary(Invalid(0))),
+    }
+    if inner > TYPED_DEPTH {
+        return Error(DepthLimit)
+    }
+    Ok(inner)
+}
+
+fn close_payload(
+    plan: JsonPlan,
+    id: u64,
+    layout: Payload,
+    w: TypedWriter,
+    mut n: u64,
+) -> Result[(), TypedWriteError] {
+    match layout {
+        NoPayload | AbsentValue => return Ok(()),
+        Members(_) => output_byte(w, mut n, b'}')?,
+        Elements(_) | Arguments(..) => output_byte(w, mut n, b']')?,
+        Single(_) => {},
+    }
+    if let Sum(..) | Outcome(..) = plan.shapes[id] {
+        output_byte(w, mut n, b'}')?
+    }
     Ok(())
 }
 
-cold fn fast_len_member_slow(
-    name: String,
-    wire: String,
-    renamed: bool,
-    comma: bool,
-    m: u8,
-) -> Result[u64, TypedWriteError] noalloc {
-    let nlen = fast_len_name(name, wire, renamed, m)?
-    fast_len_add(
-        nlen,
-        if comma {
-            2
-        } else {
-            1
-        },
-    )
-}
-
-fn fast_len_field_option[T: codec](
-    x: Option[T],
-    name: String,
-    wire: String,
-    renamed: bool,
-    mut total: u64,
-    mut comma: bool,
-    m: u8,
-    d: u64,
-) -> Result[(), TypedWriteError] {
-    match x {
-        Some(v) => fast_len_field_value(v, name, wire, renamed, mut total, mut comma, m, d),
-        None => if (m & MODE_EXTERNAL) != 0 {
-            Ok(())
-        } else {
-            fast_len_field_value((), name, wire, renamed, mut total, mut comma, m, d)
-        },
-    }
-}
-
-fn fast_len_camel(name: String) -> u64 noalloc {
-    let raw = string.as_bytes(name)
-    let mut i = 0u64
-    let mut len = 2u64
-    while i < list.len(raw) {
-        let _ = json_schema.camel_byte(raw, mut i)
-        len += 1
-    }
-    len
-}
-
-fn fast_len_name(
-    name: String,
-    wire: String,
-    renamed: bool,
-    m: u8,
-) -> Result[u64, TypedWriteError] noalloc {
-    if (m & MODE_EXTERNAL) != 0 && renamed {
-        return fast_len_quoted(string.as_bytes(wire))
-    }
-    if (m & MODE_EXTERNAL) != 0 && (m & MODE_CAMEL) != 0 {
-        return Ok(fast_len_camel(name))
-    }
-    Ok(string.byte_len(name) + 2)
-}
-
-fn fast_len_unit_plain(name: String, m: u8) -> Result[u64, TypedWriteError] noalloc {
-    if (m & 5u8) != 5u8 {
-        return Ok(string.byte_len(name) + 2)
-    }
-    Ok(fast_len_camel(name))
-}
-
-fn fast_len_unit_variant(
-    name: String,
-    wire: String,
-    renamed: bool,
-    m: u8,
-) -> Result[u64, TypedWriteError] noalloc {
-    fast_len_name(name, wire, renamed, m)
-}
-
-fn fast_len_untagged_unit(
-    name: String,
-    wire: String,
-    renamed: bool,
-    m: u8,
-) -> Result[u64, TypedWriteError] noalloc {
-    if (m & MODE_EXTERNAL) != 0 {
-        return Ok(4)
-    }
-    fast_len_name(name, wire, renamed, m)
-}
-
-fn fast_len_open_named_plain(
-    name: String,
-    mut total: u64,
-    m: u8,
-    d: u64,
-) -> Result[u64, TypedWriteError] noalloc {
-    if d + 1 >= TYPED_DEPTH {
-        return Error(DepthLimit)
-    }
-    total = if (m & 5u8) != 5u8 {
-        string.byte_len(name) + 7
+fn representation(plan: JsonPlan, id: u64) -> u64 noalloc {
+    if let Via(child) = plan.shapes[id] {
+        child
     } else {
-        fast_len_camel(name) + 5
+        id
     }
-    Ok(int.wrapping_add(d, 2))
-}
-
-fn fast_len_open_named_variant(
-    name: String,
-    wire: String,
-    renamed: bool,
-    untagged: bool,
-    mut total: u64,
-    m: u8,
-    d: u64,
-) -> Result[u64, TypedWriteError] noalloc {
-    let external = (m & MODE_EXTERNAL) != 0
-    if untagged && external {
-        let nd = fast_len_open(d)?
-        total = 2
-        return Ok(nd)
-    }
-    if d + 1 >= TYPED_DEPTH {
-        return Error(DepthLimit)
-    }
-    let nlen = fast_len_name(name, wire, renamed, m)?
-    total = fast_len_add(nlen, 5)?
-    Ok(d + 2)
-}
-
-fn fast_len_open_variant1(
-    name: String,
-    mut total: u64,
-    m: u8,
-    d: u64,
-) -> Result[u64, TypedWriteError] noalloc {
-    if d == TYPED_DEPTH {
-        return Error(DepthLimit)
-    }
-    total = if (m & 5u8) != 5u8 {
-        string.byte_len(name) + 5
-    } else {
-        fast_len_camel(name) + 3
-    }
-    Ok(int.wrapping_add(d, 1))
-}
-
-fn fast_len_open_variant_tuple(
-    name: String,
-    count: u64,
-    mut total: u64,
-    m: u8,
-    d: u64,
-) -> Result[u64, TypedWriteError] noalloc {
-    if d + 1 >= TYPED_DEPTH {
-        return Error(DepthLimit)
-    }
-    total = if (m & 5u8) != 5u8 {
-        string.byte_len(name) + count + 6
-    } else {
-        fast_len_camel(name) + count + 4
-    }
-    Ok(int.wrapping_add(d, 2))
-}
-
-fn fast_len_open_variant(
-    name: String,
-    wire: String,
-    renamed: bool,
-    count: u64,
-    untagged: bool,
-    mut total: u64,
-    m: u8,
-    d: u64,
-) -> Result[u64, TypedWriteError] noalloc {
-    let external = (m & MODE_EXTERNAL) != 0
-    if untagged && external {
-        if count == 1 {
-            total = 0
-            return Ok(d)
-        }
-        let nd = fast_len_open(d)?
-        total = count + 1
-        return Ok(nd)
-    }
-    let nd = if count > 1 {
-        if d + 1 >= TYPED_DEPTH {
-            return Error(DepthLimit)
-        }
-        d + 2
-    } else {
-        if d == TYPED_DEPTH {
-            return Error(DepthLimit)
-        }
-        d + 1
-    }
-    let nlen = fast_len_name(name, wire, renamed, m)?
-    let extra = if count == 1 {
-        3u64
-    } else {
-        count + 4
-    }
-    total = fast_len_add(nlen, extra)?
-    Ok(nd)
-}
-
-fn fast_len_list[T: codec](x: List[T], m: u8, d: u64) -> Result[u64, TypedWriteError] {
-    let n = list.len(x)
-    check_count(n)?
-    let nd = fast_len_open(d)?
-    if n == 0 {
-        return Ok(2)
-    }
-    let mut total = 1u64
-    for i in 0u64 .. n {
-        fast_len_add_to(mut total, fast_len(x[i], m, nd)?)?
-    }
-    fast_len_add_to(mut total, n)?
-    Ok(total)
-}
-
-fn fast_len_option[T: codec](x: Option[T], m: u8, d: u64) -> Result[u64, TypedWriteError] {
-    match x {
-        Some(v) => fast_len(v, m, d),
-        None => Ok(4),
-    }
-}
-
-fn fast_len_result[A: codec, B: codec](
-    x: Result[A, B],
-    m: u8,
-    d: u64,
-) -> Result[u64, TypedWriteError] {
-    let nd = fast_len_open(d)?
-    match x {
-        Ok(v) => fast_len_add(7, fast_len(v, m, nd)?),
-        Error(e) => fast_len_add(10, fast_len(e, m, nd)?),
-    }
-}
-
-fn fast_len_map[K: key + codec, V: codec](
-    x: Map[K, V],
-    m: u8,
-    d: u64,
-) -> Result[u64, TypedWriteError] {
-    let n = map.len(x)
-    check_count(n)?
-    let nd = fast_len_open(d)?
-    if n == 0 {
-        return Ok(2)
-    }
-    let pd = fast_len_open(nd)?
-    let mut total = 1u64
-    for (k, v) in x {
-        fast_len_add_to(mut total, fast_len(k, m, pd)?)?
-        fast_len_add_to(mut total, fast_len(v, m, pd)?)?
-    }
-    fast_len_add_to(mut total, 4 * n)?
-    Ok(total)
-}
-
-fn fast_len_text_map[K: key + codec, V: codec](
-    x: Map[K, V],
-    m: u8,
-    d: u64,
-) -> Result[u64, TypedWriteError] {
-    if (m & MODE_EXTERNAL) == 0 {
-        return fast_len_map(x, m, d)
-    }
-    let n = map.len(x)
-    check_count(n)?
-    let nd = fast_len_open(d)?
-    if n == 0 {
-        return Ok(2)
-    }
-    let mut total = 1u64
-    for (k, v) in x {
-        fast_len_add_to(mut total, fast_len(k, m, nd)?)?
-        fast_len_add_to(mut total, fast_len(v, m, nd)?)?
-    }
-    fast_len_add_to(mut total, 2 * n)?
-    Ok(total)
-}
-
-fn fast_len_capacity(x: Capacity, m: u8, d: u64) -> Result[u64, TypedWriteError] noalloc {
-    let nd = fast_len_open(d)?
-    let a = fast_len_u64(x.requested, m, nd)?
-    let b = fast_len_u64(x.available, m, nd)?
-    Ok(27 + a + b)
-}
-
-fn fast_len_never(x: Never, _m: u8, _d: u64) -> Result[u64, TypedWriteError] noalloc {
-    x
-}
-
-fn fast_len_unit(_x: (), _m: u8, _d: u64) -> Result[u64, TypedWriteError] noalloc {
-    Ok(4)
-}
-
-fn fast_len_quoted(b: Bytes) -> Result[u64, TypedWriteError] noalloc {
-    let n = list.len(b)
-    let first = json_scan.next_quote_escape(b, 0, n)
-    if first == n {
-        let mut length = 2u64
-        output_count(mut length, n)?
-        return Ok(length)
-    }
-    fast_len_quoted_escaped(b, first)
-}
-
-cold fn fast_len_quoted_escaped(b: Bytes, first: u64) -> Result[u64, TypedWriteError] noalloc {
-    let n = list.len(b)
-    let mut length = 2u64
-    output_count(mut length, n)?
-    let mut i = first
-    while i < n {
-        let c = b[i]
-        if c < 32 {
-            output_count(mut length, 5)?
-            i += 1
-        } else if c == b'"' || c == b'\\' {
-            output_count(mut length, 1)?
-            i += 1
-        } else {
-            i = json_scan.next_quote_escape(b, i + 1, n)
-        }
-    }
-    Ok(length)
-}
-
-fn fast_len_String(x: String, _m: u8, _d: u64) -> Result[u64, TypedWriteError] noalloc {
-    let b = string.as_bytes(x)
-    let n = list.len(b)
-    check_count(n)?
-    let first = json_scan.next_quote_escape(b, 0, n)
-    if first == n {
-        return Ok(n + 2)
-    }
-    fast_len_quoted_escaped(b, first)
-}
-
-fn fast_len_bytes_count(n: u64) -> Result[u64, TypedWriteError] noalloc {
-    check_count(n)?
-    Ok(((n + 2) / 3) * 4 + 2)
-}
-
-fn fast_len_bytes(x: Bytes, _m: u8, _d: u64) -> Result[u64, TypedWriteError] noalloc {
-    fast_len_bytes_count(list.len(x))
-}
-
-fn fast_len_bool(x: bool, _m: u8, _d: u64) -> Result[u64, TypedWriteError] noalloc {
-    Ok(
-        if x {
-            4
-        } else {
-            5
-        },
-    )
-}
-
-fn fast_len_char(x: char, _m: u8, _d: u64) -> Result[u64, TypedWriteError] noalloc {
-    let cp = char.to_u32(x)
-    if cp < 0x80 {
-        Ok(json.glyphs.quoted_byte_size(int.narrow(cp)) + 2)
-    } else {
-        Ok(char.utf8_len(x) + 2)
-    }
-}
-
-const FAST_POW10: Inline[
-    u64,
-    20,
-] = [
-    1,
-    10,
-    100,
-    1000,
-    10000,
-    100000,
-    1000000,
-    10000000,
-    100000000,
-    1000000000,
-    10000000000,
-    100000000000,
-    1000000000000,
-    10000000000000,
-    100000000000000,
-    1000000000000000,
-    10000000000000000,
-    100000000000000000,
-    1000000000000000000,
-    10000000000000000000,
-]
-
-fn fast_len_digits(v: u64) -> u64 noalloc {
-    let value = v | 1
-    let bits: u64 = 64 - int.widen::[u32, u64](int.leading_zeros(value))
-    let digits = (bits * 1233) >> 12
-    if value < FAST_POW10[digits] {
-        digits
-    } else {
-        digits + 1
-    }
-}
-
-fn fast_len_signed(x: i64, extra: u64) -> u64 noalloc {
-    if x < 0 {
-        fast_len_digits(json.glyphs.negative_magnitude(x)) + extra + 1
-    } else {
-        fast_len_digits(int.narrow(x)) + extra
-    }
-}
-
-fn fast_len_u8(x: u8, _m: u8, _d: u64) -> Result[u64, TypedWriteError] noalloc {
-    Ok(fast_len_digits(int.widen(x)))
-}
-
-fn fast_len_u16(x: u16, _m: u8, _d: u64) -> Result[u64, TypedWriteError] noalloc {
-    Ok(fast_len_digits(int.widen(x)))
-}
-
-fn fast_len_u32(x: u32, _m: u8, _d: u64) -> Result[u64, TypedWriteError] noalloc {
-    Ok(fast_len_digits(int.widen(x)))
-}
-
-fn fast_len_u64(x: u64, m: u8, _d: u64) -> Result[u64, TypedWriteError] noalloc {
-    let digits = fast_len_digits(x)
-    if (m & MODE_EXTERNAL) != 0 {
-        Ok(digits)
-    } else {
-        Ok(digits + 2)
-    }
-}
-
-fn fast_len_i8(x: i8, _m: u8, _d: u64) -> Result[u64, TypedWriteError] noalloc {
-    Ok(fast_len_signed(int.widen(x), 0))
-}
-
-fn fast_len_i16(x: i16, _m: u8, _d: u64) -> Result[u64, TypedWriteError] noalloc {
-    Ok(fast_len_signed(int.widen(x), 0))
-}
-
-fn fast_len_i32(x: i32, _m: u8, _d: u64) -> Result[u64, TypedWriteError] noalloc {
-    Ok(fast_len_signed(int.widen(x), 0))
-}
-
-fn fast_len_i64(x: i64, m: u8, _d: u64) -> Result[u64, TypedWriteError] noalloc {
-    let extra = if (m & MODE_EXTERNAL) != 0 {
-        0u64
-    } else {
-        2u64
-    }
-    Ok(fast_len_signed(x, extra))
-}
-
-fn fast_len_f32(x: f32, m: u8, _d: u64) -> Result[u64, TypedWriteError] noalloc {
-    let shown = json.glyphs.real32(x, (m & MODE_EXTERNAL) != 0)?
-    Ok(shown.len)
-}
-
-fn fast_len_f64(x: f64, m: u8, _d: u64) -> Result[u64, TypedWriteError] noalloc {
-    let shown = json.glyphs.real64(x, (m & MODE_EXTERNAL) != 0)?
-    Ok(shown.len)
 }

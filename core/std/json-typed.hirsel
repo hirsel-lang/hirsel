@@ -2,9 +2,7 @@
 // structural expressions add nodes as the reachable definitions are expanded.
 pub opaque type Format[T]: shareable + send {
     binary: codec.Codec[T],
-    naming: Naming,
-    direct: bool,
-    read_direct: StaticFn[fn(String, mut u64, u8, u64) -> Result[T, ()]],
+    validation: bool,
     plan: Arc[JsonPlan],
     slots: Arc[Result[List[u64], DecodeBudgetError]],
     dispatch: Arc[DispatchPlan]
@@ -62,12 +60,14 @@ pub type Shape: shareable + send =
 
 pub type Field: shareable + send {
     name: String,
+    label: Bytes,
     shape: u64,
     source_name: Option[String],
 }
 
 pub type Variant: shareable + send {
     name: String,
+    label: Bytes,
     fields: List[u64],
     live: bool
 }
@@ -78,6 +78,7 @@ pub type ShapeFact: shareable + send {
     empty: bool,
     // Whether a record leaves out a member of this shape whose tag is 0.
     omits: bool,
+    has_removed: bool,
     state: u8
 }
 
@@ -136,17 +137,17 @@ fn prepare[T: codec](profile: Profile, naming: Naming) -> Result[Format[T], Type
     let binary: codec.Codec[T] = codec.of()
     let description = codec.describe(binary) ?=> CodecFormat
     let plan = json_schema.prepare_with(take description, profile, naming)?
-    let direct = without_via(plan)
+    let mut validation = false
+    for shape in plan.shapes {
+        if let Via(_) = shape {
+            validation = true
+        }
+    }
     let slots = json.budget.prepare(plan)
     let dispatch = prepare_dispatch(plan)
-    let read_direct: StaticFn[
-        fn(String, mut u64, u8, u64) -> Result[T, ()],
-    ] = code.describe(read_root)
     Ok(Format(
         binary,
-        naming,
-        direct,
-        read_direct,
+        validation,
         plan: arc.new(take plan),
         slots: arc.new(take slots),
         dispatch: arc.new(take dispatch),
@@ -376,15 +377,6 @@ fn prepare_dispatch(plan: JsonPlan) -> DispatchPlan {
     DispatchPlan(shapes: take shapes, keys: take keys, buckets: take buckets)
 }
 
-fn without_via(plan: JsonPlan) -> bool noalloc {
-    for shape in plan.shapes {
-        if let Via(_) = shape {
-            return false
-        }
-    }
-    true
-}
-
 pub fn prepare_schema(
     take description: codec.Schema,
     profile: Profile,
@@ -446,7 +438,7 @@ pkg fn untagged_child(
     }
 }
 
-type ReadMode: key = DiagnoseInput | EncodeWire
+type ReadMode: key = DirectInput | DiagnoseInput | EncodeWire
 
 type ReadTyped {
     pos: u64,
@@ -474,11 +466,11 @@ pkg type SourceMark {
 }
 
 /// Decodes one UTF-8 JSON value under format. The byte bound accounts for
-/// scratch codec bytes, source locations and the actual codec decoder.
+/// the result, construction scratch and error locations.
 /// `Error(Capacity(_))` means `byte_limit` itself could not be reserved from the caller's
 /// budget. Running out of it while decoding raises the failure `Capacity`, so a caller that
 /// decodes untrusted input and carries on needs an `isolate` around the call.
-pub fn decode_typed[T](
+pub fn decode_typed[T: buildable](
     format: Format[T],
     take input: Bytes,
     byte_limit: u64,
@@ -495,15 +487,19 @@ pub fn decode_typed[T](
 
 /// Decodes one JSON value from a borrowed String under the same byte bound.
 /// Fails and returns `Error(Capacity(_))` as `decode_typed` does.
-pub fn from_string[T](format: Format[T], input: String, byte_limit: u64) -> Result[T, TypedError] {
-    if format.direct {
+pub fn from_string[T: buildable](
+    format: Format[T],
+    input: String,
+    byte_limit: u64,
+) -> Result[T, TypedError] {
+    if !format.validation {
         let fast = bound bytes byte_limit {
-            decode_direct(format, input)
+            construct_value(format, input, DirectInput)
         }
         match take fast {
-            Ok(Ok(take value)) => return Ok(take value),
+            Ok(Ok(take x)) => return Ok(take x),
             Error(c) => return Error(Capacity(c)),
-            Ok(Error(())) => {},
+            Ok(Error(_)) => {},
         }
     }
     let decoded = (
@@ -515,23 +511,12 @@ pub fn from_string[T](format: Format[T], input: String, byte_limit: u64) -> Resu
     take decoded
 }
 
-/// Decodes under the caller's current allocation budget.
-pub fn from_string_in_scope[T](format: Format[T], input: String) -> Result[T, TypedError] {
-    decode_profile(format, input, DiagnoseInput, 0)
-}
-
-fn decode_profile[T](
+/// Decodes under the caller's current allocation budget, retaining input locations.
+pub fn from_string_in_scope[T: buildable](
     format: Format[T],
-    s: String,
-    mode: ReadMode,
-    reserve: u64,
+    input: String,
 ) -> Result[T, TypedError] {
-    let mut out: Bytes = list.new()
-    if reserve != 0 {
-        let _ = list.try_reserve(mut out, reserve)
-    }
-    let (take d, start) = read_wire(mut out, format.plan, format.dispatch, s, mode)?
-    Ok(codec.decode(format.binary, out) ?=> |e| codec_input_error(s, d, start, e))
+    construct_value(format, input, DiagnoseInput)
 }
 
 /// Appends B-4 JSON's codec bytes without the entry decoder. Errors leave `out` unchanged.
@@ -585,27 +570,41 @@ fn read_wire(
     ))
 }
 
-fn codec_input_error(s: String, d: TypedLocations, start: u64, e: codec.DecodeError) -> TypedError {
-    let (pos, key) = match e {
-        Duplicate(p) => (p, true),
-        Value(p) => (p, false),
-        codec.Truncated(..)
-            | codec.Invalid(..)
-            | codec.Utf8(..)
-            | codec.Trailing(..)
-            | Schema(..) => return Input(start, string.new(), CodecValue(e)),
+// Only failures which expose a codec offset need the canonical byte positions.
+// Reordered records and implicit fields can change that offset after the source
+// position. The wire reader computes the positions without rerunning owner hooks.
+cold fn codec_location(
+    plan: JsonPlan,
+    dispatch: DispatchPlan,
+    s: String,
+    at: u64,
+    path: String,
+    why: codec.DecodeError,
+) -> TypedError {
+    let key = if let Duplicate(_) = why {
+        true
+    } else {
+        false
     }
-    for mark in d.marks {
-        if mark.pos == pos && mark.key == key {
-            let path = render_pointer(
-                s,
-                d.declarations,
-                list.slice(d.mark_tokens, mark.path_start, mark.path_end),
-            )
-            return Input(mark.source, take path, CodecValue(e))
+    let mut wire: Bytes = []
+    let locations = match read_wire(mut wire, plan, dispatch, s, DiagnoseInput) {
+        Ok((take locations, _)) => take locations,
+        Error(take e) => return take e,
+    }
+    for m in locations.marks {
+        if m.key == key && m.source == at {
+            let tokens = list.slice(locations.mark_tokens, m.path_start, m.path_end)
+            if render_pointer(s, locations.declarations, tokens) == path {
+                let reason = if key {
+                    codec.Duplicate(m.pos)
+                } else {
+                    codec.Value(m.pos)
+                }
+                return Input(at, string.from(path), CodecValue(reason))
+            }
         }
     }
-    Input(start, string.new(), CodecValue(e))
+    Input(at, string.from(path), CodecValue(clone(why)))
 }
 
 fn typed_input_issue(s: String, d: ReadTyped, pos: u64, issue: InputIssue) -> TypedError {
@@ -649,7 +648,9 @@ fn declared_path(mut d: ReadTyped, name: String) {
 }
 
 fn push_path(mut d: ReadTyped, token: PointerToken) {
-    list.push(mut d.path, token)
+    if d.mode != DirectInput {
+        list.push(mut d.path, token)
+    }
 }
 
 fn truncate_path(mut d: ReadTyped, len: u64) {
@@ -1812,29 +1813,30 @@ fn read_integer(
     mut d: ReadTyped,
     mut out: Bytes,
 ) -> Result[(), TypedError] {
+    codec.put_u64(mut out, integer_bits(profile, op, s, mut d)?)
+    Ok(())
+}
+
+fn integer_bits(profile: Profile, op: u8, s: String, mut d: ReadTyped) -> Result[u64, TypedError] {
     let start = d.pos
-    if profile == Strict && (op == 6 || op == 10) {
+    if profile == Strict {
         let mut input = text_input(s)
         let text = typed_string(mut input, false, mut d)?
-        if op == 6 {
-            let Some(n) = parse_exact_u64(text) else {
-                return Error(typed_input_issue(s, d, start, InvalidNumber))
-            }
-            codec.put_u64(mut out, n)
+        let parsed = if op == 6 {
+            parse_exact_u64(text)
         } else {
-            let Some(bits) = parse_exact_i64(text) else {
-                return Error(typed_input_issue(s, d, start, InvalidNumber))
-            }
-            codec.put_i64(mut out, int.truncate(bits))
+            parse_exact_i64(text)
         }
-        return Ok(())
+        let Some(bits) = parsed else {
+            return Error(typed_input_issue(s, d, start, InvalidNumber))
+        }
+        return Ok(bits)
     }
     if op == 6 {
-        codec.put_u64(mut out, read_bare_u64(s, mut d)?)
-        return Ok(())
+        read_bare_u64(s, mut d)
+    } else {
+        read_bare_i64(s, mut d)
     }
-    codec.put_i64(mut out, int.truncate(read_bare_i64(s, mut d)?))
-    Ok(())
 }
 
 fn read_bare_u64(s: String, mut d: ReadTyped) -> Result[u64, TypedError] {
@@ -2118,6 +2120,16 @@ fn read_float(
     mut d: ReadTyped,
     mut out: Bytes,
 ) -> Result[(), TypedError] {
+    let bits = float_bits(profile, op, s, mut d)?
+    if op == 11 {
+        codec.put_u32(mut out, int.truncate(bits))
+    } else {
+        codec.put_u64(mut out, bits)
+    }
+    Ok(())
+}
+
+fn float_bits(profile: Profile, op: u8, s: String, mut d: ReadTyped) -> Result[u64, TypedError] {
     let start = d.pos
     if profile == Strict && at(s, start) == b'"' {
         let mut input = text_input(s)
@@ -2138,11 +2150,9 @@ fn read_float(
             } else {
                 0
             }
-            codec.put_f32(mut out, float.from_bits32(negative | 0x7f800000 | nan))
-            return Ok(())
+            return Ok(int.widen(negative | 0x7f800000 | nan))
         }
-        codec.put_f64(mut out, float.from_bits64(bits))
-        return Ok(())
+        return Ok(bits)
     }
     if op == 12 {
         let first = at(s, start)
@@ -2151,14 +2161,12 @@ fn read_float(
         }
         let parsed = read_number(s, mut d.pos)
         let value = read_error(s, take parsed, d)?
-        codec.put_f64(mut out, value)
-        return Ok(())
+        return Ok(float.to_bits64(value))
     }
     let end = bare_number(s, mut d)?
     match float.parse32(string.slice(s, start, end)) {
         Ok(v) => {
-            codec.put_f32(mut out, v)
-            Ok(())
+            Ok(int.widen(float.to_bits32(v)))
         },
         Error(Invalid(i)) => Error(typed_input_issue(s, d, start + i, ExpectedValue)),
         Error(Empty | OutOfRange) => Error(typed_input_issue(s, d, start, InvalidNumber)),
@@ -2167,7 +2175,7 @@ fn read_float(
 
 pub type TypedWriteError = DepthLimit | Binary(codec.DecodeError) | LengthOverflow | NonFinite
 
-type WritePass: key = CheckAndWrite | WriteMeasured
+type WritePass: key = CountOnly | CheckAndWrite | WriteMeasured
 
 scoped type Output = Octet(u8) | Run(View[Bytes])
 
@@ -2252,14 +2260,18 @@ pkg fn output_count(mut length: u64, add: u64) -> Result[(), TypedWriteError] no
 
 fn output_byte(w: TypedWriter, mut length: u64, b: u8) -> Result[(), TypedWriteError] {
     output_count(mut length, 1)?
-    (w.emit)(Octet(b))
+    if w.pass != CountOnly {
+        (w.emit)(Octet(b))
+    }
     Ok(())
 }
 
 fn output_run(w: TypedWriter, mut length: u64, b: Bytes) -> Result[(), TypedWriteError] {
     if list.len(b) != 0 {
         output_count(mut length, list.len(b))?
-        (w.emit)(Run(view b))
+        if w.pass != CountOnly {
+            (w.emit)(Run(view b))
+        }
     }
     Ok(())
 }

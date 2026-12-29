@@ -114,8 +114,8 @@ tags. Binary value bytes, schema bytes, and codec fingerprints exclude the
 JSON annotations.
 
 ```hirsel
-type RequestId: codec = @json(untagged) IntId(i64) | StrId(String)
-type Request: codec {
+type RequestId: codec + readable + buildable = @json(untagged) IntId(i64) | StrId(String)
+type Request: codec + readable + buildable {
     request_id: RequestId,
     @wire("_meta") metadata: Option[String],
 }
@@ -126,7 +126,9 @@ fn request_format() -> Result[std.json.Format[Request], std.json.TypedError] {
 
 
 Use `json.typed()` with a result type of `Result[json.Format[T], json.TypedError]`
-to prepare a format once. T must have a codec. Preparation refuses options
+to prepare a format once. T must have a codec. Reading a T requires `buildable`,
+and writing a value requires `readable`. Private declarations grant each bound
+explicitly. Preparation refuses options
 whose element already admits `null`, lists with zero-byte elements,
 maps with zero-byte entries, and schema cycles that can recur without consuming
 a codec byte. A schema refusal includes the relevant codec opcode.
@@ -138,8 +140,8 @@ The byte bound covers decoding scratch and allocations made by T's decoder.
 Record members may arrive in any order. Absent fields use their declared
 defaults, None for optional fields, or Absent for fields of type
 [`std.presence.Presence`](presence.md). The decoder refuses duplicate and
-unknown members. The codec's decoder still enforces `via` validation and
-duplicate map keys. An input refusal gives a byte offset and an RFC 6901
+unknown members. Structural builders check for duplicate map keys and apply
+each `via` conversion before returning the value. An input refusal gives a byte offset and an RFC 6901
 JSON Pointer. The empty path denotes the root. A missing member's pointer names
 the member to add, at the offset of the record's closing brace. An unknown bare
 case name is a value, so its pointer is the place that holds it. `Capacity` reports refusal to
@@ -169,9 +171,8 @@ entry length.
 to `start`, then passes the JSON to `send` one byte at a time. An error runs
 neither callback. It allocates no heap storage.
 
-These functions read the value itself through a traversal the checker derives
-beside its codec ([SEM-10](../../../docs/spec/semantics.md#sem-10-codecs)), so no codec bytes are
-written. The length pass checks the whole value: a non-finite float, a count the
+These functions borrow the value using [structural operations](../../../docs/spec/language.md#lang-12-generics)
+and use the same prepared shapes for both passes. They write no codec bytes. The length pass checks the whole value: a non-finite float, a count the
 codec cannot represent, or nesting over 64 is refused before any output.
 
 For a value already encoded by the codec, `typed_length` and `write_typed`
@@ -193,7 +194,7 @@ A field of type `std.presence.Presence[T]` tells a missing key from an explicit
 builds the record names every field, so it writes `Absent` out:
 
 ```hirsel
-type ProfilePatch: codec {
+type ProfilePatch: codec + readable + buildable {
     name: std.presence.Presence[String],
     email: std.presence.Presence[String],
 }
@@ -260,8 +261,8 @@ All three plans support structural scalars, Bytes, lists, maps, tuples, records,
 sums, options, results and Presence fields. Format preparation saves the logical size of each
 reachable shape. An active cycle, a codec `via` shape, or a layout walk that
 needs more than 128 active shapes yields `UnsupportedFormat` when quoted.
-Recursive decoders can allocate continuation lists, and a user-defined
-`from` can allocate or reject a value. Both external plans refuse to quote a
+The layout walk stops on recursion. A user-defined `from` can allocate or
+reject a value. Both external plans refuse to quote a
 record with a declared default on an optional field. The canonical writer
 can omit that field and the reader can install the default. These formats
 remain available to the bounded reader. If a layout, count or sum needed for
@@ -270,20 +271,14 @@ the grant exceeds u64, the quote returns `Overflow`.
 The quote sums the following charge-v1 bounds. Summing scratch and result
 storage allows their lifetimes to overlap.
 
-- The codec scratch buffer holds at most the length of `binary`. Canonical
-  records arrive in declaration order. If interop omits a None, reconstructing
-  its tag can also use a reorder buffer of that length.
-- Each pair-map key adds one source mark and one copy of its current pointer
-  path, including the pair and key indices. The reader also grows one path
-  stack, one record-part array and one bit per simultaneously active field.
-  An interop string map can take the diagnostic path, which keeps a seen-key
-  table and an owned copy of each key. The speculative codec-key pass fits
-  within the same quote. A retry begins after that pass releases its scratch.
-- String unescaping and base64 decoding may allocate temporary buffers.
-  The codec then copies each decoded String or Bytes into exact capacity,
-  reserves list element storage and builds the result maps. A sum occupies
+- Diagnostics keep one stack of JSON Pointer tokens. The quote uses its
+  greatest nesting depth, including the pair and key indices of a strict map.
+- The structural reader grows each list and map as values arrive. A sum occupies
   its tag plus its **largest** payload in a collection slot, even when the
   selected variant is small. Nested buffers each count separately.
+- String unescaping and base64 decoding can grow buffers. An escaped string
+  reserves up to 16 bytes beyond its initial plain run. The quote includes
+  that space and the unescaped text.
 
 For a growing buffer with maximum length n greater than zero, the replaced
 capacity is at most n − 1 and the new capacity is at most max(4, 2n).

@@ -100,7 +100,7 @@ the message reports half the difference and half the tolerance. Values print as
   per check rather than an `assert_` twin for each (NOT TAKEN).
 - **Typed checks, not `[T: key]`.** A generic `eq` could compare any `key` type but has no way
   to print it: a derived `show` bound is CUT (G-140), and [`show.text`](show.md) needs
-  `codec` and is cold and allocating. The typed checks print their values exactly, and
+  `readable` and is cold and allocating. The typed checks print their values exactly, and
   `diff_text` takes any rendered pair, such as two `show.text` outputs.
 - **First difference, not a full diff.** `pretty_assertions` prints a line diff of the whole
   value. A minimal diff is O(n·m) or needs Myers' algorithm, and its output grows with the

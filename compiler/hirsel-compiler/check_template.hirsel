@@ -1100,6 +1100,7 @@ type Walk {
     key_name: u32,
     value_name: u32,
     array_len: u64,
+    vector: bool,
     tuple: bool,
     start: u64,
     putting: bool,
@@ -1868,6 +1869,26 @@ fn walk_replacement(
                         }
                         return Ok(Some(push))
                     }
+                    if w.kind == MapBuilder && a.len == 1 && spelled(m, op, "contains") {
+                        let arg = m.args[low(a)]
+                        if arg.mode != source.syntax.PLAIN || arg.label != NONE {
+                            return Error(refuse(
+                                m,
+                                op,
+                                "LANG-12",
+                                "contains expects a borrowed key",
+                            ))
+                        }
+                        let key = walk_body(mut m, w, arg.value)?
+                        let storage = storage_arg(mut m, w.storage, source.syntax.PLAIN)
+                        return Ok(Some(walk_core_call(
+                            mut m,
+                            op,
+                            "map",
+                            "contains",
+                            [storage, walk_arg(key)],
+                        )))
+                    }
                     if w.kind == MapBuilder && a.len == 2 && spelled(m, op, "insert") {
                         let first = m.args[low(a)]
                         let second = m.args[low(a) + 1]
@@ -2280,7 +2301,7 @@ fn collection_shape(
     if let types.ListOf(..) = row {
         return Some(ListShape(SequenceItem(w.root)))
     }
-    if let types.InlineOf(count: n, ..) = row {
+    if let types.InlineOf(count: n, ..) | types.SimdOf(count: n, ..) = row {
         return Some(ArrayShape(item: SequenceItem(w.root), length: n))
     }
     if let types.MapOf(..) = row {
@@ -2305,6 +2326,7 @@ fn walk_instance(
             return walk_builder(mut m, mut w, b, item)
         }
         if let Some(ArrayShape(item: item, length: n)) = shape && w.kind == ArrayBuilder {
+            w.vector = !w.open && types.simd_parts(tys, ty) != None
             w.array_len = n
             return walk_builder(mut m, mut w, b, item)
         }
@@ -2361,15 +2383,25 @@ fn walk_instance(
         }
     } else {
         if w.kind == SequenceItems {
+            if let Some((_, n)) = types.simd_parts(tys, ty) {
+                w.array_len = n
+                w.vector = true
+                return walk_sequence(mut m, mut w, b, None)
+            }
             if let types.InlineOf(..) | types.ListOf(..) = tys[int.widen(ty)] {
                 return walk_sequence(mut m, mut w, b, None)
             }
             return Ok(walk_node(mut m, w.token, Unit(token: w.token)))
         }
         let mut via: Option[(u32, source.syntax.CodecVia)] = None
-        if let types.RecordOf(r) = tys[int.widen(ty)] {
+        if ty == types.CAPACITY {
+            for label in ["requested", "available"] {
+                let name = walk_token(mut m, source.lex.IDENT, label)
+                walk_add(mut m, mut w, ConcreteMember(types.U64), name, NONE, false, NONE)
+            }
+        } else if let types.RecordOf(r) = tys[int.widen(ty)] {
             let def = m.records[int.widen(r)]
-            if def.sealed {
+            if def.sealed || def.via != None {
                 if let Some(v) = def.via {
                     via = Some((def.unit, v))
                 } else {
@@ -2385,7 +2417,7 @@ fn walk_instance(
             }
         } else if let types.SumOf(s) = tys[int.widen(ty)] {
             let def = m.sums[int.widen(s)]
-            if def.sealed {
+            if def.sealed || def.via != None {
                 if let Some(v) = def.via {
                     via = Some((def.unit, v))
                 } else {
@@ -2430,7 +2462,8 @@ fn walk_instance(
             }
             w.to = to
             w.from = from
-            walk_add(mut m, mut w, RepresentedMember(to), NONE, NONE, false, NONE)
+            let root = w.root
+            walk_add(mut m, mut w, RepresentedMember(root), NONE, NONE, false, NONE)
         }
     }
     if w.kind == Slots || w.kind == OrderedFields {
@@ -2470,6 +2503,33 @@ fn walk_sequence(
         source.syntax.AbstractMember(i)
     } else {
         source.syntax.SequenceItem(w.root)
+    }
+    if w.vector {
+        let lanes = hidden_name(mut m)
+        let at = w.token
+        let member = walk_member_type(mut m, at, part)
+        let count = walk_token(mut m, source.lex.INTEGER, ir.int_text(w.array_len))
+        let length = walk_type(mut m, count, [])
+        let inline_name = walk_token(mut m, source.lex.IDENT, "Inline")
+        let ty = walk_type(mut m, inline_name, [member, length])
+        let zero = walk_literal(mut m, at, source.lex.INTEGER, "0")
+        let lane = walk_core_call(mut m, at, "simd", "extract", [walk_arg(x), walk_arg(zero)])
+        let init = walk_node(mut m, at, Repeat(value: lane, count: count, token: at))
+        let decl = walk_let(lanes, true, Some(ty), init)
+        let storage = storage_arg(mut m, lanes, source.syntax.MUT)
+        let first = walk_literal(mut m, at, source.lex.INTEGER, "0")
+        let subject = walk_name(mut m, w.left)
+        let store = walk_core_call(
+            mut m,
+            at,
+            "inline",
+            "set_lanes",
+            [storage, walk_arg(first), walk_arg(subject)],
+        )
+        let temp = hidden_name(mut m)
+        let done = walk_let(temp, false, None, store)
+        let result = walk_name(mut m, lanes)
+        x = walk_block(mut m, at, [decl, done], Some(result), NONE)
     }
     let scope = walk_marked(mut m, w.binder, MemberScope(name: w.binder, member: part))
     let child = walk_body(mut m, w, b)?
@@ -2558,7 +2618,12 @@ fn walk_builder_finish(mut m: source.syntax.Module, w: Walk, at: u32) -> source.
     let marker = walk_marked(mut m, at, ArrayTransfer(w.root))
     let arg = storage_arg(mut m, prefix, source.syntax.MUT)
     let transfer = walk_call(mut m, marker, [arg])
-    let yes = walk_some(mut m, transfer)
+    let array = if w.vector {
+        walk_core_call(mut m, at, "simd", "from", [walk_arg(transfer)])
+    } else {
+        transfer
+    }
+    let yes = walk_some(mut m, array)
     let no = walk_none(mut m)
     let result = walk_node(mut m, at, If(condition: full, yes: yes, no: Some(no), token: at))
     walk_block(mut m, at, [walk_let(prefix, true, None, moved)], Some(result), NONE)

@@ -25,6 +25,7 @@ pub type Instance: plain {
     index: u32,
     at: u32,
     parent: u32,
+    descends: bool,
     maker: u32
 }
 
@@ -235,6 +236,64 @@ fn read_instance(mut c: Ctx, kind: u8, row: u32) {
     ir.push(mut c.item.outside, decl_node(of, row))
 }
 
+// A recursive structural walk may follow every edge in an already admitted
+// type graph. A call that constructs a new type argument still consumes a step.
+fn structural_step(
+    m: source.syntax.Module,
+    c: Ctx,
+    kind: u8,
+    template: u32,
+    args: List[u32],
+) -> bool {
+    if kind != GENERIC_FUNCTION || c.generic.current == NONE || list.len(args) != 1 {
+        return false
+    }
+    let g = view c.generic.instances
+    let parent = g.rows[int.widen(c.generic.current)]
+    if parent.kind != kind || parent.template != template || !map.contains(m.templates, template) {
+        return false
+    }
+    let source = g.args[int.widen(parent.start)]
+    let child = args[0]
+    let row = c.tys[int.widen(source)]
+    if let types.ListOf(item)
+        | types.OptionOf(item)
+        | types.InlineOf(element: item, ..)
+        | types.SimdOf(lane: item, ..) = row {
+        return child == item
+    }
+    if let types.MapOf(k: a, v: b) | types.ResultOf(ok: a, err: b) = row {
+        return child == a || child == b
+    }
+    if let types.TupleOf(..) = row {
+        return list.contains(types.items(c.tys, source), child)
+    }
+    if let types.RecordOf(r) = row {
+        let rec = m.records[int.widen(r)]
+        if !rec.sealed && rec.via == None {
+            for j in low(rec.fields) .. high(rec.fields) {
+                if c.field_ty[j] == child {
+                    return true
+                }
+            }
+        }
+    }
+    if let types.SumOf(s) = row {
+        let sum = m.sums[int.widen(s)]
+        if !sum.sealed && sum.via == None {
+            for k in low(sum.variants) .. high(sum.variants) {
+                let fields = m.variants[k].fields
+                for j in low(fields) .. high(fields) {
+                    if c.field_ty[j] == child {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 // The instance of `template` at `args`, which is requested when there is none yet.
 fn instance_of(
     m: source.syntax.Module,
@@ -301,6 +360,7 @@ fn instance_of(
         ir.push(mut c.generic.instances.args, args[k])
     }
     let row_idx = list.len(c.generic.instances.rows)
+    let descends = structural_step(m, c, kind, template, args)
     ir.push(
         mut c.generic.instances.rows,
         Instance(
@@ -311,6 +371,7 @@ fn instance_of(
             index: NONE,
             at: at,
             parent: c.generic.current,
+            descends,
             maker: c.generic.maker,
         ),
     )
@@ -349,7 +410,7 @@ fn instantiate(
     ir.push(mut g.batches, ir.narrow(n))
     for i in g.materialized .. n {
         let x = g.rows[i]
-        if recursive(g, i) && !visits_part(m, g.rows[i]) {
+        if recursive(g, i) {
             return Error(resource_limit(
                 m,
                 x.at,
@@ -385,6 +446,7 @@ fn instantiate(
             index: k,
             at: x.at,
             parent: x.parent,
+            descends: x.descends,
             maker: x.maker,
         )
         record_instance_row(mut g, x.kind, k, ir.narrow(i))
@@ -421,7 +483,7 @@ fn recursive(g: Instances, i: u64) -> bool {
                     changed = true
                 }
             }
-            if changed {
+            if changed && !child.descends {
                 changes += 1
                 if changes > RECURSIVE_CHANGES {
                     return true
@@ -432,44 +494,6 @@ fn recursive(g: Instances, i: u64) -> bool {
         at = p.parent
     }
     false
-}
-
-// Whether `x` visits a part of a derived output's value. Its type is smaller than the type
-// of the visit before, so only the traversals of declarations change without end.
-fn visits_part(m: source.syntax.Module, x: Instance) -> bool {
-    if x.kind != GENERIC_FUNCTION {
-        return false
-    }
-    let f = m.functions[int.widen(x.template)]
-    let name = token_text(m, f.name)
-    if generated_token(m, program_units(m), f.name) {
-        return output_part(name)
-    }
-    let u = view m.units[int.widen(f.unit)]
-    u.package == STD_PACKAGE && std_visit(u.module, name)
-}
-
-/// Whether a derived function named `name` visits a part of a derived output's value.
-pub fn output_part(name: String) -> bool {
-    derived_as(name, "codec$json_part_")
-        || derived_as(name, "codec$json_fast_part_")
-        || derived_as(name, "codec$json_len_part_")
-        || derived_as(name, "codec$json_read_part_")
-        || derived_as(name, "codec$show_part_")
-}
-
-/// Whether std's `name` in `module` visits a part of a derived output's value.
-pub fn std_visit(module: List[String], name: String) -> bool {
-    if ir.module_is(module, "json") {
-        return derived_as(name, "visit")
-            || derived_as(name, "fast_put")
-            || derived_as(name, "fast_field")
-            || derived_as(name, "fast_len")
-            || derived_as(name, "direct_read_")
-            || name == "read"
-            || derived_as(name, "missing_field")
-    }
-    derived_as(name, "visit") && ir.module_is(module, "show")
 }
 
 // Bring the type parameters of item `index` of `kind` into scope, bound to its type
@@ -1149,7 +1173,7 @@ fn has_bound_rec(
         return types.comparable(m, c.tys, c.field_ty, t)
     }
     // Capacity is represented by a fixed type id but declares codec in core.
-    if t == types.CAPACITY && bit == BIT_CODEC {
+    if t == types.CAPACITY && (bit == BIT_CODEC || bit == BIT_INERT) {
         return true
     }
     if types.is_float(t) {
@@ -2815,6 +2839,36 @@ fn data_scalar(t: u32) -> bool {
         || t == types.STRING
 }
 
+fn structural_representation(m: source.syntax.Module, mut c: Ctx, ty: u32) -> Option[u32] {
+    let (kind, index) = if let types.RecordOf(r) = c.tys[int.widen(ty)] {
+        (GENERIC_RECORD, r)
+    } else if let types.SumOf(s) = c.tys[int.widen(ty)] {
+        (GENERIC_SUM, s)
+    } else {
+        return None
+    }
+    let (template, args) = if let Some(pair) = instanced(c, kind, index) {
+        (pair.0, clone(pair.1))
+    } else {
+        (index, ir.empty_list())
+    }
+    let (unit, g, via) = if kind == GENERIC_RECORD {
+        let d = m.records[int.widen(template)]
+        (d.unit, d.generics, d.via)
+    } else {
+        let d = m.sums[int.widen(template)]
+        (d.unit, d.generics, d.via)
+    }
+    let v = via?
+    if int.widen::[u32, u64](g.len) != list.len(args) {
+        return None
+    }
+    let Ok(result) = substituted(m, mut c, g, args, unit, v.wire, false) else {
+        return None
+    }
+    Some(result)
+}
+
 fn structural_access(
     m: source.syntax.Module,
     mut c: Ctx,
@@ -2848,11 +2902,11 @@ fn structural_access(
             || d.compact != NONE {
             return false
         }
-        if d.sealed {
+        if d.sealed || d.via != None {
             let Some(v) = d.via else {
                 return false
             }
-            if !declares(m, d.bounds, grant) {
+            if d.sealed && !declares(m, d.bounds, grant) {
                 return false
             }
             wire = Some((d.unit, v))
@@ -2866,11 +2920,11 @@ fn structural_access(
             || d.compact != NONE {
             return false
         }
-        if d.sealed {
+        if d.sealed || d.via != None {
             let Some(v) = d.via else {
                 return false
             }
-            if !declares(m, d.bounds, grant) {
+            if d.sealed && !declares(m, d.bounds, grant) {
                 return false
             }
             wire = Some((d.unit, v))
@@ -2885,7 +2939,8 @@ fn structural_access(
                 return false
             }
         }
-    } else if let types.InlineOf(element: item, ..)
+    } else if let types.SimdOf(lane: item, ..)
+        | types.InlineOf(element: item, ..)
         | types.BoxOf(item)
         | types.ListOf(item)
         | types.OptionOf(item) = row {
@@ -2900,7 +2955,11 @@ fn structural_access(
         return structural_access(m, mut c, k, grant, mut seen)
             && structural_access(m, mut c, v, grant, mut seen)
     } else {
-        return t == types.UNIT || data_scalar(t) || row == types.FrozenBuffer
+        return t == types.UNIT
+            || t == types.CAPACITY
+            || t == types.NEVER
+            || data_scalar(t)
+            || row == types.FrozenBuffer
     }
     if let Some((u, v)) = wire {
         let Some(f) = function_in(m, u, v.to) else {
@@ -2909,14 +2968,23 @@ fn structural_access(
         let Some(g) = function_in(m, u, v.from) else {
             return false
         }
-        if m.functions[int.widen(f)].generics.len != 0
-            || m.functions[int.widen(g)].generics.len != 0 {
+        let sealed = if let types.RecordOf(r) = row {
+            m.records[int.widen(r)].sealed
+        } else if let types.SumOf(s) = row {
+            m.sums[int.widen(s)].sealed
+        } else {
+            false
+        }
+        if sealed
+            && (
+                m.functions[int.widen(f)].generics.len != 0
+                    || m.functions[int.widen(g)].generics.len != 0
+            ) {
             return false
         }
-        if int.widen::[u32, u64](f) >= list.len(c.signatures) {
+        let Some(repr) = structural_representation(m, mut c, t) else {
             return false
         }
-        let repr = c.signatures[int.widen(f)].result
         return repr != types.NO_TYPE && structural_access(m, mut c, repr, grant, mut seen)
     }
     for fs in groups {
@@ -2940,7 +3008,9 @@ fn member_type(m: source.syntax.Module, mut c: Ctx, part: source.syntax.MemberTy
         },
         SequenceItem(root) => {
             let ty = option.unwrap(type_parameter(m, c, root))
-            let types.ListOf(item) | types.InlineOf(element: item, ..) = c.tys[int.widen(ty)] else {
+            let types.ListOf(item)
+                | types.InlineOf(element: item, ..)
+                | types.SimdOf(lane: item, ..) = c.tys[int.widen(ty)] else {
                 fail("missing sequence element")
             }
             traced_type(mut c, item)
@@ -2974,9 +3044,9 @@ fn member_type(m: source.syntax.Module, mut c: Ctx, part: source.syntax.MemberTy
             intern(mut c, types.MapOf(k: key, v: value))
         },
         MapSubject(root) => option.unwrap(type_parameter(m, c, root)),
-        RepresentedMember(i) => {
-            trace_callee(mut c, int.widen(i))
-            c.signatures[int.widen(i)].result
+        RepresentedMember(root) => {
+            let ty = option.unwrap(type_parameter(m, c, root))
+            option.unwrap(structural_representation(m, mut c, ty))
         },
     }
 }
@@ -2993,16 +3063,26 @@ fn structural_constructor(
     let Some(t) = type_parameter(m, c, root) else {
         return Error(refuse(m, root, "LANG-12", "construction needs a type parameter"))
     }
+    if t == types.CAPACITY {
+        return capacity_value(m, mut c, e, n, args)
+    }
     if let types.RecordOf(r) = c.tys[int.widen(t)] {
         return record_value(m, mut c, e, r, n, args, t)
     }
-    if let types.SumOf(..) | types.OptionOf(..) | types.ResultOf(..) = c.tys[int.widen(t)] {
-        let name = if let types.SumOf(s) = c.tys[int.widen(t)] {
-            m.variants[low(m.sums[int.widen(s)].variants) + int.widen(tag)].name
-        } else {
-            n
+    if let types.SumOf(x) = c.tys[int.widen(t)] {
+        if c.item.collecting {
+            read_sum(mut c, x)
         }
-        let Some(got) = patterns.variant(m, mut c, e, None, name, args, t)? else {
+        if opaque_from(m, c, t) {
+            return Error(refuse(m, n, "PROG-2", OPAQUE))
+        }
+        patterns.payload_args(m, mut c, n, t, tag, args)?
+        c.item.kind[int.widen(e.index)] = VARIANT
+        c.item.target[int.widen(e.index)] = tag
+        return Ok(t)
+    }
+    if let types.OptionOf(..) | types.ResultOf(..) = c.tys[int.widen(t)] {
+        let Some(got) = patterns.variant(m, mut c, e, None, n, args, t)? else {
             return Error(refuse(m, n, "LANG-12", "unknown structural variant"))
         }
         return Ok(got)
@@ -3234,6 +3314,7 @@ fn expand_structure(
             key_name: NONE,
             value_name: NONE,
             array_len: 0,
+            vector: false,
             start: m.exprs.len,
             putting: false,
             builtin: DeclaredCases,
