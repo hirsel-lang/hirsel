@@ -35,7 +35,10 @@ to parse fields and scan for each boundary. Its body slices borrow input.
 Hirsel owns the fields and copies the bodies, including at intermediate
 levels in nested_parts. The tree and whole rows compare MessageParser
 with a driver for this envelope built from mime and std. It unfolds the
-subject, decodes its words and walks children in preorder. The peer also
+subject, decodes its words and walks children in preorder. The resulting
+message owns a list of nodes and one ordered list of header pairs. Each
+node indexes its range of fields and owns its decoded leaf bytes. Moving
+the pairs into that list is part of construction. The peer also
 classifies text and HTML and interprets typed fields. Hirsel validates
 named form dispositions and enforces byte budgets. This is a comparison
 of those public operations on common inputs, with no general RFC 5322
