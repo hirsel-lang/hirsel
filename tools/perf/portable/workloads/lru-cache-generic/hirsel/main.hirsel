@@ -1,0 +1,339 @@
+fn perf_ctl(d: Dir, dir: Option[String], command: String) -> Result[(), String] waits {
+    let Some(at) = dir else {
+        return Ok(())
+    }
+    let mut ctl = std.file.open(d, "\(at)/perf.ctl", Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    let mut ack = std.file.open(d, "\(at)/perf.ack", Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+fn counted(d: Dir, argv: Args, at: u64) -> Option[String] waits {
+    let Some(dir) = args.get(argv, at) else {
+        return None
+    }
+    if result.is_ok(std.dir.stat(d, "\(dir)/perf.ctl")) {
+        Some(clone(dir))
+    } else {
+        None
+    }
+}
+
+fn word_at(argv: Args, at: u64) -> String {
+    match args.get(argv, at) {
+        Some(text) => clone(text),
+        None => "",
+    }
+}
+
+type Tally {
+    hits: u64,
+    displaced: u64,
+    removed: u64,
+    popped: u64,
+    sum: u64,
+}
+
+// Each operation is `(key << 3) | kind`: 0 get, 1 put, 2 peek, 3 remove, 4 pop_lru.
+// Applies the whole trace to a fresh cache and drops it, with everything it still holds.
+fn drive[K: key + shareable, V: shareable](
+    ops: List[u32],
+    keys: List[K],
+    values: List[V],
+    cap: u64,
+    word: fn(V) -> u64,
+) -> Tally {
+    let mut c: collections.lru.Lru[K, V] = collections.lru.with_capacity(cap)
+    let mut t = Tally(hits: 0, displaced: 0, removed: 0, popped: 0, sum: 0)
+    let mut i = 0u64
+    for op in ops {
+        let id: u64 = int.widen(op >> 3)
+        match op & 7 {
+            0 => {
+                if let Some(v) = collections.lru.get(mut c, keys[id]) {
+                    t.hits += 1
+                    t.sum = int.wrapping_add(t.sum, word(v))
+                }
+            },
+            1 => {
+                let key: K = clone(keys[id])
+                let value: V = clone(values[i % VALUES])
+                match collections.lru.put(mut c, take key, take value) {
+                    Replaced(v) | Evicted(value: v, ..) => {
+                        t.displaced += 1
+                        t.sum = int.wrapping_add(t.sum, word(v))
+                    },
+                    Inserted | Rejected(..) => (),
+                }
+            },
+            2 => {
+                if let Some(v) = collections.lru.peek(c, keys[id]) {
+                    t.hits += 1
+                    t.sum = int.wrapping_add(t.sum, word(v))
+                }
+            },
+            3 => {
+                if let Some(v) = collections.lru.remove(mut c, keys[id]) {
+                    t.removed += 1
+                    t.sum = int.wrapping_add(t.sum, word(v))
+                }
+            },
+            _ => {
+                if let Some((_, v)) = collections.lru.pop_lru(mut c) {
+                    t.popped += 1
+                    t.sum = int.wrapping_add(t.sum, word(v))
+                }
+            },
+        }
+        i += 1
+    }
+    drop(take c)
+    t
+}
+
+fn put_word(mut out: Bytes, v: u64) {
+    let mut w = v
+    for _ in 0u64 .. 8 {
+        list.push(mut out, int.truncate(w))
+        w = w >> 8
+    }
+}
+
+fn put_text(mut out: Bytes, s: String) {
+    put_bytes(mut out, string.as_bytes(s))
+}
+
+fn put_bytes(mut out: Bytes, b: Bytes) {
+    put_word(mut out, list.len(b))
+    list.append(mut out, b)
+}
+
+// Writes every outcome, the counters and the final entries from most to least recently used.
+fn record[K: key + shareable, V: shareable](
+    ops: List[u32],
+    keys: List[K],
+    values: List[V],
+    cap: u64,
+    put_key: fn(mut Bytes, K) -> (),
+    put_value: fn(mut Bytes, V) -> (),
+    out: Stdout,
+) -> Result[(), String] waits {
+    let mut c: collections.lru.Lru[K, V] = collections.lru.with_capacity(cap)
+    let mut n: Inline[u64, 10] = [0u64; 10]
+    let mut log: Bytes = list.with_capacity(1100000)
+    let mut i = 0u64
+    for op in ops {
+        let id: u64 = int.widen(op >> 3)
+        let kind = match op & 7 {
+            0 => match collections.lru.get(mut c, keys[id]) {
+                Some(v) => {
+                    list.push(mut log, 1)
+                    put_value(mut log, v)
+                    1u64
+                },
+                None => {
+                    list.push(mut log, 0)
+                    0u64
+                },
+            },
+            1 => match collections.lru.put(mut c, clone(keys[id]), clone(values[i % VALUES])) {
+                Inserted => {
+                    list.push(mut log, 2)
+                    2u64
+                },
+                Replaced(v) => {
+                    list.push(mut log, 3)
+                    put_value(mut log, v)
+                    3u64
+                },
+                Evicted(key: k, value: v) => {
+                    list.push(mut log, 4)
+                    put_key(mut log, k)
+                    put_value(mut log, v)
+                    4u64
+                },
+                Rejected(key: k, value: v) => {
+                    list.push(mut log, 5)
+                    put_key(mut log, k)
+                    put_value(mut log, v)
+                    5u64
+                },
+            },
+            2 => match collections.lru.peek(c, keys[id]) {
+                Some(v) => {
+                    list.push(mut log, 1)
+                    put_value(mut log, v)
+                    1u64
+                },
+                None => {
+                    list.push(mut log, 0)
+                    0u64
+                },
+            },
+            3 => match collections.lru.remove(mut c, keys[id]) {
+                Some(v) => {
+                    list.push(mut log, 6)
+                    put_value(mut log, v)
+                    6u64
+                },
+                None => {
+                    list.push(mut log, 7)
+                    7u64
+                },
+            },
+            _ => match collections.lru.pop_lru(mut c) {
+                Some((k, v)) => {
+                    list.push(mut log, 8)
+                    put_key(mut log, k)
+                    put_value(mut log, v)
+                    8u64
+                },
+                None => {
+                    list.push(mut log, 9)
+                    9u64
+                },
+            },
+        }
+        n[kind] += 1
+        i += 1
+        if collections.lru.len(c) > cap {
+            return Error("more entries than the capacity after operation \(i)")
+        }
+        if list.len(log) > 1000000 {
+            stdout.write_bytes(out, log) ?=> |_| "stdout"
+            list.clear(mut log)
+        }
+    }
+    for count in n {
+        put_word(mut log, count)
+    }
+    put_word(mut log, collections.lru.len(c))
+    for k in collections.lru.keys_mru(c) {
+        put_key(mut log, k)
+        put_value(mut log, option.unwrap(collections.lru.peek(c, k)))
+        if list.len(log) > 1000000 {
+            stdout.write_bytes(out, log) ?=> |_| "stdout"
+            list.clear(mut log)
+        }
+    }
+    stdout.write_bytes(out, log) ?=> |_| "stdout"
+    Ok(())
+}
+
+fn read_trace(d: Dir, name: String) -> Result[List[u32], String] waits {
+    let mut raw: Bytes = list.new()
+    std.file.read(d, mut raw, "\(name).trace") ?=> |_| "cannot read \(name).trace"
+    let n = list.len(raw) / 4
+    let mut ops: List[u32] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        let w: u32 = list.word_le(raw, i * 4)
+        list.push(mut ops, w)
+    }
+    Ok(take ops)
+}
+
+fn number(argv: Args, at: u64) -> Result[u64, String] {
+    let n = int.parse_uint(word_at(argv, at), 10) ?=> |_| "expected a number"
+    Ok(n)
+}
+
+fn word_of(v: u64) -> u64 {
+    v
+}
+
+fn head_of(v: Bytes) -> u64 {
+    let w: u64 = list.word_le(v, 0)
+    int.wrapping_add(w, list.len(v))
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let mode = word_at(argv, 0)
+    if mode == "generate" {
+        return generate_all(d)
+    }
+    // log|run u64-u64|string-u64|string-bytes TRACE SLOTS CAPACITY [PASSES COUNTERS]
+    let pair = word_at(argv, 1)
+    let ops = read_trace(d, word_at(argv, 2))?
+    let slots = number(argv, 3)?
+    let cap = number(argv, 4)?
+    if mode == "log" {
+        return match pair {
+            "u64-u64" => record(
+                ops,
+                word_keys(slots * 16),
+                word_values(),
+                cap,
+                put_word,
+                put_word,
+                out,
+            ),
+            "string-u64" => record(
+                ops,
+                text_keys(slots * 16),
+                word_values(),
+                cap,
+                put_text,
+                put_word,
+                out,
+            ),
+            "string-bytes" => record(
+                ops,
+                text_keys(slots * 16),
+                byte_values(),
+                cap,
+                put_text,
+                put_bytes,
+                out,
+            ),
+            _ => Error("unknown pair \(pair)"),
+        }
+    }
+    if mode != "run" {
+        return Error("expected generate, log or run")
+    }
+    let passes = number(argv, 5)?
+    let dir = counted(d, argv, 6)
+    let mut words: List[u64] = list.new()
+    let mut texts: List[String] = list.new()
+    let mut bodies: List[Bytes] = list.new()
+    if pair == "u64-u64" {
+        words = word_keys(slots * 16)
+    } else {
+        texts = text_keys(slots * 16)
+    }
+    let numbers = word_values()
+    if pair == "string-bytes" {
+        bodies = byte_values()
+    }
+    let mut t = Tally(hits: 0, displaced: 0, removed: 0, popped: 0, sum: 0)
+    perf_ctl(d, dir, "enable\n")?
+    let start = host.mono_ns(clock)
+    for _ in 0u64 .. passes {
+        t = match pair {
+            "u64-u64" => drive(ops, words, numbers, cap, word_of),
+            "string-u64" => drive(ops, texts, numbers, cap, word_of),
+            "string-bytes" => drive(ops, texts, bodies, cap, head_of),
+            _ => return Error("unknown pair \(pair)"),
+        }
+    }
+    let ns = host.mono_ns(clock) - start
+    perf_ctl(d, dir, "disable\n")?
+    let count = list.len(ops) * passes
+    stdout.write(
+        out, "{\"pair\":\"\(pair)\",\"ops\":\(count),\"hits\":\(t.hits),\"displaced\":\(t.displaced),\"removed\":\(t.removed),\"popped\":\(t.popped),\"sum\":\"\(t.sum:016x)\",\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
