@@ -810,23 +810,17 @@ fn ordered_wire_batch(
     if list.len(writing) == 0u64 {
         return Ok(None)
     }
-    let frame = Batch(
-        version,
-        Holder,
-        0u64,
-        list.new(),
-        list.new(),
-        list.new(),
-        take replies,
-        None,
-        None,
-    )
+    let frame = ordered_batch(version, take replies)
     if wire_output_size(frame) + splice_bytes > maximum {
         return Error(1009u16)
     }
     wire.splice_bytes = splice_bytes
     wire.writing = take writing
     Ok(Some(take frame))
+}
+
+fn ordered_batch(version: u64, take replies: List[QueueReply]) -> Frame {
+    Batch(version, Holder, 0u64, list.new(), list.new(), list.new(), take replies, None, None)
 }
 
 fn ordered_reply_position(port: QueueSendPort, row: QueueStaged) -> u64 noalloc {
@@ -837,17 +831,22 @@ fn ordered_reply_position(port: QueueSendPort, row: QueueStaged) -> u64 noalloc 
 fn order_reply_rows(port: QueueSendPort, mut rows: List[QueueStaged]) noalloc {
     let n = list.len(rows)
     let mut positions: Inline[u64, CREDIT_RETURN_BATCH] = [0u64; 64]
+    for i in 0u64 .. n {
+        positions[i] = ordered_reply_position(port, rows[i])
+    }
+    order_rows(mut rows, positions)
+}
+
+fn order_rows[T](mut rows: List[T], positions: Inline[u64, CREDIT_RETURN_BATCH]) noalloc {
+    let n = list.len(rows)
     let mut ascending = true
     let mut descending = true
-    positions[0] = ordered_reply_position(port, rows[0])
     for i in 1u64 .. n {
-        let position = ordered_reply_position(port, rows[i])
-        if position < positions[i - 1] {
+        if positions[i] < positions[i - 1] {
             ascending = false
         } else {
             descending = false
         }
-        positions[i] = position
     }
     if ascending {
         return
@@ -888,28 +887,115 @@ fn order_reply_rows(port: QueueSendPort, mut rows: List[QueueStaged]) noalloc {
 }
 
 fn take_ordered_rows(mut wire: WireOrdered, maximum: u64, one_version: bool) -> List[QueueStaged] {
-    let count = order.min(deque.len(wire.staged), CREDIT_RETURN_BATCH)
+    let count = ordered_row_count(wire.staged, maximum, one_version)
     let mut rows: List[QueueStaged] = list.with_capacity(count)
-    // Reserve CALL_CREDIT_BYTES so multi-reply Batches keep room to piggyback pending Credit.
-    let mut room = int.saturating_sub(maximum, BATCH_HEADER_BYTES + CALL_CREDIT_BYTES)
     for _ in 0u64 .. count {
-        let size = {
-            let row = option.unwrap(deque.front(wire.staged))
-            if one_version && !list.is_empty(rows) && rows[0u64].version != row.version {
-                break
-            }
-            ordered_value_bytes(row)
-        }
-        if size > room && list.len(rows) != 0u64 {
-            break
-        }
-        room = int.saturating_sub(room, size)
         list.push(mut rows, option.unwrap(deque.pop_front(mut wire.staged)))
     }
-    if list.len(rows) > 1u64 {
+    if count > 1u64 {
         order_reply_rows(wire.port, mut rows)
     }
     take rows
+}
+
+// How many staged rows, from the front, the next Batch carries.
+fn ordered_row_count(staged: Deque[QueueStaged], maximum: u64, one_version: bool) -> u64 noalloc {
+    let limit = order.min(deque.len(staged), CREDIT_RETURN_BATCH)
+    // Reserve CALL_CREDIT_BYTES so multi-reply Batches keep room to piggyback pending Credit.
+    let mut room = int.saturating_sub(maximum, BATCH_HEADER_BYTES + CALL_CREDIT_BYTES)
+    let mut version = 0u64
+    for i in 0u64 .. limit {
+        let row = option.unwrap(deque.get(staged, i))
+        if i == 0u64 {
+            version = row.version
+        } else if one_version && version != row.version {
+            return i
+        }
+        let size = ordered_value_bytes(row)
+        if size > room && i != 0u64 {
+            return i
+        }
+        room = int.saturating_sub(room, size)
+    }
+    limit
+}
+
+// 1 writes the row now, 2 revokes it and 0 asks the Head.
+fn cross_row_gate(
+    cross: CrossOrderedState,
+    retained: WireRetainedProgress,
+    wm: ReleaseWatermark,
+    send_id: u64,
+    version: u64,
+    handle: u64,
+    mut live: Option[(u64, u64)],
+) -> u8 {
+    match map.get(cross.sends, send_id) {
+        Some(sent) if sent.status == CrossPreRevoked => 2u8,
+        Some(
+            sent,
+        ) if sent.status == CrossPreIssued
+            && sent.generation == wm.generation
+            && wm.durable_version >= version
+            && wm.owner_fence_epoch == sent.fence_epoch
+            && (
+                live == Some((handle, sent.queue))
+                    || cross_queue_handle_active(retained, handle, sent.queue)
+            ) => {
+            live = Some((handle, sent.queue))
+            1u8
+        },
+        None | Some(_) => 0u8,
+    }
+}
+
+// When every row of the next Batch may leave now, move them straight into `writing`, which
+// keeps its room between Batches. None leaves the rows staged for the full handoff.
+fn wire_ready_batch(
+    mut wire: WireOrdered,
+    retained: WireRetainedProgress,
+    wm: ReleaseWatermark,
+    last: u64,
+    maximum: u64,
+    one_version: bool,
+) -> Result[Option[Frame], u16] {
+    let count = ordered_row_count(wire.staged, maximum, one_version)
+    let mut positions: Inline[u64, CREDIT_RETURN_BATCH] = [0u64; 64]
+    let mut version = last
+    let mut size = 0u64
+    {
+        let CrossOrdered(cross) = view wire.transport else {
+            return Error(1011u16)
+        }
+        let mut live: Option[(u64, u64)] = None
+        for i in 0u64 .. count {
+            let row = option.unwrap(deque.get(wire.staged, i))
+            let send_id = row.credit.sequence
+            let Some((handle, _, position)) = queue_port_get(wire.port, send_id) else {
+                return Error(1011u16)
+            }
+            if cross_row_gate(cross, retained, wm, send_id, row.version, handle, mut live) != 1u8 {
+                return Ok(None)
+            }
+            check_ordered_value(wire.port, row)?
+            positions[i] = position
+            version = order.max(version, row.version)
+            size += ordered_value_bytes(row)
+        }
+    }
+    let frame = ordered_batch(version, list.new())
+    if wire_output_size(frame) + size > maximum {
+        return Error(1009u16)
+    }
+    list.reserve(mut wire.writing, count)
+    for _ in 0u64 .. count {
+        list.push(mut wire.writing, QueueValue(option.unwrap(deque.pop_front(mut wire.staged))))
+    }
+    if count > 1u64 {
+        order_rows(mut wire.writing, positions)
+    }
+    wire.splice_bytes = size
+    Ok(Some(take frame))
 }
 
 // Runs on every poll, ahead of the write gates, so a head part frees as soon as its answer arrives.
@@ -1423,54 +1509,52 @@ fn wire_ordered_handoff_core(
             let QueueRevoked(id, _) = view revoked else {
                 return Error(1011u16)
             }
-            wire.writing = [take revoked]
+            list.push(mut wire.writing, take revoked)
             return Ok(Some(Revoked(id)))
         }
-        let rows = take_ordered_rows(
-            mut wire,
-            maximum,
-            deque.len(work.state.writes.output.items) != 0u64,
-        )
-        if list.len(rows) == 0u64 {
+        if deque.is_empty(wire.staged) {
             return Ok(None)
-        }
-        let CrossOrdered(cross) = view wire.transport else {
-            return Error(1011u16)
         }
         let wm = wire_cross_watermark(work.state.retained.cross_watermark)
         if wm.halted {
             return Error(1013u16)
         }
+        let one_version = deque.len(work.state.writes.output.items) != 0u64
+        if work.state.retained.splice {
+            let ready = wire_ready_batch(
+                mut wire,
+                work.state.retained,
+                wm,
+                last,
+                maximum,
+                one_version,
+            )?
+            if option.is_some(ready) {
+                return Ok(take ready)
+            }
+        }
+        let rows = take_ordered_rows(mut wire, maximum, one_version)
+        let CrossOrdered(cross) = view wire.transport else {
+            return Error(1011u16)
+        }
         let mut checked: List[QueueHandoff] = list.with_capacity(list.len(rows))
         let mut fallback: List[QueueStaged] = list.new()
         let mut held: List[u64] = list.new()
-        let mut read = false
-        let mut live_handle = 0u64
-        let mut live_queue = 0u64
+        let mut live: Option[(u64, u64)] = None
         for take row in rows {
             let send_id = row.credit.sequence
             let Some((handle, _, _)) = queue_port_get(wire.port, send_id) else {
                 return Error(1011u16)
             }
-            let raw = match map.get(cross.sends, send_id) {
-                Some(sent) if sent.status == CrossPreRevoked => 2u8,
-                Some(
-                    sent,
-                ) if sent.status == CrossPreIssued
-                    && sent.generation == wm.generation
-                    && wm.durable_version >= row.version
-                    && wm.owner_fence_epoch == sent.fence_epoch
-                    && (
-                        (read && live_handle == handle && live_queue == sent.queue)
-                            || cross_queue_handle_active(work.state.retained, handle, sent.queue)
-                    ) => {
-                    read = true
-                    live_handle = handle
-                    live_queue = sent.queue
-                    1u8
-                },
-                None | Some(_) => 0u8,
-            }
+            let raw = cross_row_gate(
+                cross,
+                work.state.retained,
+                wm,
+                send_id,
+                row.version,
+                handle,
+                mut live,
+            )
             let fast = cross_fast_gate(mut held, handle, raw)
             if fast == 1u8 {
                 list.push(mut checked, WriteQueueUnit(QueueValue(take row)))
@@ -1499,7 +1583,7 @@ fn wire_ordered_handoff_core(
                 let QueueRevoked(id, _) = view revoked else {
                     return Error(1011u16)
                 }
-                wire.writing = [take revoked]
+                list.push(mut wire.writing, take revoked)
                 return Ok(Some(Revoked(id)))
             }
             return Ok(None)
@@ -1568,7 +1652,7 @@ fn wire_ordered_handoff_core(
         let QueueRevoked(id, _) = view revoked else {
             return Error(1011u16)
         }
-        wire.writing = [take revoked]
+        list.push(mut wire.writing, take revoked)
         return Ok(Some(Revoked(id)))
     }
     let rows = take_ordered_rows(
