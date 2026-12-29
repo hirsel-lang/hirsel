@@ -31,6 +31,8 @@ type FleetAsk: send {
     operation: Inline[u8, 16],
     action: operator.PlacesAction,
     work: FleetWork,
+    /// The App member that asks, when it is a command. It stays the asker after its run ended.
+    command: Option[String],
     waiter: Option[PlaceCaller],
     deadline: u64
 }
@@ -85,10 +87,12 @@ type NextAsk: send {
     asker: Asker
 }
 
-/// Whose Place a request is sent as. A retirement names the birth and its configuration.
+/// Whom a request is sent as. A command has no Place, so its member key names it. A retirement
+/// names the birth and its configuration.
 type Asker: send =
     SettlingMember(String)
     | AskingCaller(launcher.Group)
+    | AskingCommand(String)
     | AnyMember
     | EndingBirth(Inline[u8, 41], String)
 
@@ -145,6 +149,7 @@ fn queue_fleet_ask(
     operation: Inline[u8, 16],
     take action: operator.PlacesAction,
     take work: FleetWork,
+    command: Option[String],
     waiter: Option[PlaceCaller],
     deadline: u64,
 ) {
@@ -158,13 +163,15 @@ fn queue_fleet_ask(
             operation,
             action: take action,
             work: take work,
+            command: clone(command),
             waiter: clone(waiter),
             deadline,
         ),
     )
 }
 
-/// Asks the controller for a caller, which gets its answer later.
+/// Asks the controller for a caller, which gets its answer later. A request that nobody here can
+/// send is refused now.
 fn ask_fleet(
     mut h: Host,
     id: PlacesId,
@@ -177,6 +184,21 @@ fn ask_fleet(
     if map.len(h.fleet_places.asks) >= FLEET_ASKS {
         return Error(PlaceBusy)
     }
+    let command: Option[String] = match attached_to(h, c) {
+        Some(held) => Some(clone(held.member)),
+        None => None,
+    }
+    let asker: Asker = match view command {
+        Some(member) => AskingCommand(clone(member)),
+        None => AskingCaller(clone(c.group)),
+    }
+    let sender = match rst(namespace_at(h, id.generation))? {
+        Some(space) => rst(asking(h, id.generation, asker, space))?,
+        None => None,
+    }
+    if option.is_none(sender) {
+        return Error(PlaceStore(Denied("no Place of the App on this host can ask for it")))
+    }
     let deadline = std.clock.deadline_after_ms(h.observed_mono_ns, FLEET_ASK_MS)
     want_record(mut h, id.root)
     queue_fleet_ask(
@@ -185,6 +207,7 @@ fn ask_fleet(
         operation,
         take action,
         take work,
+        command,
         Some(PlaceCaller(child: clone(c), number: n)),
         deadline,
     )
@@ -256,6 +279,7 @@ fn ask_for_start(mut h: Host, at: operator.PlaceIdentity) -> Result[(), Refused]
             operation,
             AskPlaceStart(at.birth),
             TakeStart(at.birth),
+            None,
             None,
             deadline,
         )
@@ -576,9 +600,10 @@ fn following_ask(h: Host, after: Option[AskSeq]) -> Result[Option[NextAsk], Refu
         generation: held.id.generation,
         operation: held.operation,
         action: clone(held.action),
-        asker: match view held.waiter {
-            Some(waiter) => AskingCaller(clone(waiter.child.group)),
-            None => match view held.work {
+        asker: match (held.command, held.waiter) {
+            (Some(member), _) => AskingCommand(clone(member)),
+            (None, Some(waiter)) => AskingCaller(clone(waiter.child.group)),
+            (None, None) => match view held.work {
                 KeepRecord(_, Some((member, _))) => SettlingMember(clone(member)),
                 KeepRecord(_, None)
                     | TakeStart(_)
@@ -683,72 +708,117 @@ fn member_number(h: Host, root: launcher.Group) -> Result[Option[u64], Refused] 
     Ok(own)
 }
 
-/// The number of the Place that sends a request. The host that seats a birth ends it as that birth.
-fn asking_number(
+/// The command that may end a birth of `id` under the App's policy.
+fn removing_command(tx: store.Tx, t: Tables, id: PlacesId) -> Result[Option[String], PlaceStop] {
+    let Some(row) = pst(store.fetch(tx, t.place_configs, id))? else {
+        return Ok(None)
+    }
+    let Some(Delegation(holders: Some(holders), ..)) = view row.line.delegation else {
+        return Ok(None)
+    }
+    let members = places_members(tx, t, hub_of(id, row))?
+    for (holder, rights) in holders {
+        if let Some(key) = string.strip_prefix(holder, "@") {
+            if !hosts_member(members, key) && list.contains(rights, Remove) {
+                return Ok(Some(clone(key)))
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// A command by the group name that its App's approval has for it.
+fn asker_command(
     h: Host,
-    next: NextAsk,
-    space: PlaceNamespace,
-) -> Result[Option[u64], Refused] waits {
-    match view next.asker {
-        SettlingMember(name) => seated_number(h, name, None),
-        // The namespace is the App's, whichever member asks for it.
-        AskingCaller(caller) => if option.is_none(space.fleet) {
-            member_number(h, space.root)
-        } else {
-            seated_number(h, caller.name, Some(caller.incarnation))
+    root: String,
+    member: String,
+) -> Result[Option[operator.PlacesAsker], Refused] waits {
+    let reader = st(store.reader(h.db))?
+    Ok(
+        match st(store.get(reader, store.snapshot(h.db), h.t.deployment_groups, root))? {
+            Some(app) => Some(AskerCommand("\(app)-\(member)")),
+            None => None,
         },
-        AnyMember => member_number(h, space.root),
+    )
+}
+
+fn asker_place(place: Option[u64]) -> Option[operator.PlacesAsker] {
+    Some(AskerPlace(place?))
+}
+
+/// Who sends a request, `None` while nobody here can. The host that seats a birth ends it as that
+/// birth.
+fn asking(
+    h: Host,
+    generation: u64,
+    asker: Asker,
+    space: PlaceNamespace,
+) -> Result[Option[operator.PlacesAsker], Refused] waits {
+    if let SettlingMember(name) = view asker {
+        return Ok(asker_place(seated_number(h, name, None)?))
+    }
+    // The namespace is the App's, whichever member asks for it.
+    if option.is_none(space.fleet) {
+        return Ok(asker_place(member_number(h, space.root)?))
+    }
+    match view asker {
+        AskingCaller(caller) => {
+            Ok(asker_place(seated_number(h, caller.name, Some(caller.incarnation))?))
+        },
+        AskingCommand(member) => asker_command(h, space.root.name, member),
+        SettlingMember(_) | AnyMember => Ok(asker_place(member_number(h, space.root)?)),
         EndingBirth(birth, param) => {
-            if option.is_none(space.fleet) {
-                return member_number(h, space.root)
-            }
             if let Some(place) = seated_number(h, operator.birth_text(birth), None)? {
-                return Ok(Some(place))
+                return Ok(Some(AskerPlace(place)))
             }
-            let id = PlacesId(
-                root: clone(space.root.name),
-                generation: next.generation,
-                param: clone(param),
-            )
+            let id = PlacesId(root: clone(space.root.name), generation, param: clone(param))
             let named = place_look(
                 h,
-                scoped fn(tx: store.Tx, t: Tables) -> Result[List[String], PlaceStop] {
-                    removing_groups(tx, t, id)
+                scoped fn(
+                    tx: store.Tx,
+                    t: Tables,
+                ) -> Result[(List[String], Option[String]), PlaceStop] {
+                    Ok((removing_groups(tx, t, id)?, removing_command(tx, t, id)?))
                 },
             )
-            if let Ok(names) = named {
+            if let Ok((names, command)) = named {
                 for name in names {
                     if let Some(place) = seated_number(h, name, None)? {
-                        return Ok(Some(place))
+                        return Ok(Some(AskerPlace(place)))
                     }
                 }
+                if let Some(member) = command {
+                    return asker_command(h, space.root.name, member)
+                }
             }
-            member_number(h, space.root)
+            Ok(asker_place(member_number(h, space.root)?))
         },
     }
 }
 
-/// The request as the controller reads it, `None` while no seat here can send it.
+fn namespace_at(h: Host, generation: u64) -> Result[Option[PlaceNamespace], Refused] waits {
+    let reader = st(store.reader(h.db))?
+    st(store.get(reader, store.snapshot(h.db), h.t.places.namespaces, generation))
+}
+
+/// The request as the controller reads it, `None` while nobody here can send it.
 fn framed_ask(
     h: Host,
     next: NextAsk,
     node: u64,
     fleet: Bytes,
 ) -> Result[Option[operator.PlacesAsk], Refused] waits {
-    let reader = st(store.reader(h.db))?
-    let Some(
-        space,
-    ) = st(store.get(reader, store.snapshot(h.db), h.t.places.namespaces, next.generation))? else {
+    let Some(space) = namespace_at(h, next.generation)? else {
         return Ok(None)
     }
-    let Some(from) = asking_number(h, next, space)? else {
+    let Some(asker) = asking(h, next.generation, next.asker, space)? else {
         return Ok(None)
     }
     let mut ask = operator.PlacesAsk(
         fleet: clone(fleet),
         node,
         incarnation: h.node.incarnation,
-        place: from,
+        asker,
         namespace_generation: 0u64,
         grant: 0u64,
         fence: 0u64,
@@ -1080,6 +1150,7 @@ fn ask_class_ends(mut h: Host) -> Result[(), Refused] waits {
             AskPlacesLeft(take prefix),
             EndClass(revision),
             None,
+            None,
             0xffffffffffffffffu64,
         )
     }
@@ -1172,6 +1243,7 @@ fn fleet_ask_answered(
                 operation,
                 take action,
                 take work,
+                held.command,
                 held.waiter,
                 held.deadline,
             )

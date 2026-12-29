@@ -2268,11 +2268,18 @@ and nothing in either names a process, a host or an application.
   generation. A request names the fence its caller last learned. Any other value answers
   `PlacesStale(fence)` to the holder of a grant that still stands and has the right, who
   retries with that value and the same operation ID. Any other caller gets `PlacesDenied`.
-- **Requests.** A host sends `PlacesAskFrame(PlacesAsk, signature)` with the caller's
-  Place number, grant and fence. The catalog key signs
+- **Requests.** A host sends `PlacesAskFrame(PlacesAsk, signature)` with the caller's grant and
+  fence, and who asks: `AskerPlace(number)`, or `AskerCommand(group name)` for a command of an
+  installed App, which has no number. The catalog key signs
   `"hirsel fleet Places request v1\0"` and the encoded ask. The controller drops one whose
   node, incarnation, Fleet key or signature does not match the link, and denies one whose
-  caller is not seated on that host, at the incarnation that took the seat or a later one. `PlacesAnswerFrame(ask, result, signature)` is signed
+  caller is not seated on that host, at the incarnation that took the seat or a later one.
+  The controller believes a command's name only by its own records. The namespace's App has a
+  live member seated on that host, at that incarnation or an earlier one. The approval names the
+  command, and only that entry gives it rights. No Place, live or removed, was ever delivered
+  under the name. A command may ensure, retire, list and inspect with grant 1. Its name is part
+  of what an operation ID stands for, so another asker cannot repeat its request.
+  `PlacesAnswerFrame(ask, result, signature)` is signed
   with the Fleet key over `"hirsel fleet Places answer v1\0"` and the encoded pair.
 - **Whose approval it is.** An approval belongs to the App's installation. It names its
   **holders**, each with rights: members by group name, and created Places by the
@@ -2281,7 +2288,10 @@ and nothing in either names a process, a host or an application.
   gives a seated Place the rights its App's approval names for it, and nothing to any other.
   Such a Place gets `PlacesDenied` for every key, live or not.
 - **How a Catalog asks.** A host's Catalog checks what a program may do and then asks as that
-  program's own Place, with grant 1. It learns the generation, grant and fence from
+  program's own Place, with grant 1. A command it asks for by the name `APP-MEMBER`, also when
+  the run that asked has ended. It takes the name from the operator connection that carries the
+  command, so no Place can give one. A request that nobody on the host can send is refused at
+  once as unavailable. It learns the generation, grant and fence from
   `HeldPlaces`, which any seated Place may send. The answer is the namespace of the Place's App,
   and `PlacesUnknown` when none was approved. A key is
   `u8 parameter length ‖ parameter ‖ application key`, at most 1,280

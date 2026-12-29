@@ -636,13 +636,7 @@ fn standing(
     place: u64,
 ) -> Result[Standing, store.Error] {
     let t = view tables.identities
-    let mut rows = store.lookup(
-        tx,
-        t.approvals_by_namespace,
-        Included(generation),
-        Included(generation),
-    )?
-    let Some((_, (take approval, _))) = store.next_indexed(mut rows)? else {
+    let Some(approval) = approval_of(tx, t, generation)? else {
         return Ok(Stranger)
     }
     let Some(row) = store.fetch(tx, tables.places, place)? else {
@@ -689,6 +683,52 @@ fn standing(
     }
 }
 
+/// How a command stands to the App that holds the namespace. A name that ever had a Place is not a
+/// command's: a member with a Place asks by its number, and a removed one asks for nothing.
+fn command_standing(
+    tx: store.Tx,
+    tables: ControlTables,
+    orders: DeliveryTables,
+    generation: u64,
+    name: String,
+) -> Result[Standing, store.Error] {
+    let Some(approval) = approval_of(tx, tables.identities, generation)? else {
+        return Ok(Stranger)
+    }
+    let AppOwner(_) = view approval.owner else {
+        return Ok(Stranger)
+    }
+    let mut seats = store.lookup(
+        tx,
+        orders.orders_by_group,
+        Included(clone(name)),
+        Included(clone(name)),
+    )?
+    if option.is_some(store.next_indexed(mut seats)?) {
+        return Ok(Stranger)
+    }
+    Ok(MemberStands(named_rights(approval, MemberGroup(clone(name)))))
+}
+
+fn approval_of(
+    tx: store.Tx,
+    t: PlaceTables,
+    generation: u64,
+) -> Result[Option[PlacesApproval], store.Error] {
+    let mut rows = store.lookup(
+        tx,
+        t.approvals_by_namespace,
+        Included(generation),
+        Included(generation),
+    )?
+    Ok(
+        match store.next_indexed(mut rows)? {
+            Some((_, (take approval, _))) => Some(take approval),
+            None => None,
+        },
+    )
+}
+
 fn authorized(
     tx: store.Tx,
     tables: ControlTables,
@@ -707,7 +747,11 @@ fn authorized(
     }
     let mut own = take found
     let root = ask.grant == ROOT_GRANT
-    match standing(tx, tables, orders, generation, ask.place)? {
+    let stands = match view ask.asker {
+        AskerPlace(place) => standing(tx, tables, orders, generation, place)?,
+        AskerCommand(name) => command_standing(tx, tables, orders, generation, name)?,
+    }
+    match stands {
         MemberStands(rights) => {
             own.rights = own.rights & rights
         },
@@ -719,7 +763,7 @@ fn authorized(
         AwaitsRegistration => return Ok(AuthorityRefused(PlacesUnregistered)),
         Stranger => return Ok(AuthorityRefused(PlacesDenied)),
     }
-    if !root && own.holder != ask.place {
+    if !root && ask.asker != AskerPlace(own.holder) {
         return Ok(AuthorityRefused(PlacesDenied))
     }
     if (own.rights & right) != right || own.ended {
@@ -856,11 +900,16 @@ fn action_right(action: platform.operator.PlacesAction) -> u64 {
 type EnsureRequest: codec + send =
     EnsureRequested(Bytes, platform.operator.PlaceRoom, Inline[u8, 32])
 
-/// `holder` is that of the grant, so a retry by another member of the App is the same request.
+/// `holder` is that of the grant, so a retry by another Place of the App is the same request. A
+/// command's request is its own.
 fn request_digest(ask: platform.operator.PlacesAsk, holder: u64) -> Inline[u8, 32] {
     let mut raw = b"hirsel fleet Places operation v1\x00"
     let from: std.codec.Codec[(u64, u64, u64)] = std.codec.of()
     result.unwrap(std.codec.encode(from, mut raw, (ask.namespace_generation, ask.grant, holder)))
+    if let AskerCommand(name) = view ask.asker {
+        let command: std.codec.Codec[String] = std.codec.of()
+        result.unwrap(std.codec.encode(command, mut raw, name))
+    }
     if let EnsurePlace(create) = view ask.action {
         let ensure: std.codec.Codec[EnsureRequest] = std.codec.of()
         let asked: EnsureRequest = EnsureRequested(
@@ -1899,10 +1948,32 @@ pub fn limit_places(
 }
 
 fn places_ask_shaped(ask: platform.operator.PlacesAsk) -> bool {
-    if let HeldPlaces | KeepPlaces(..) = ask.action {
-        return ask.place != 0 && ask.namespace_generation == 0 && ask.grant == 0 && ask.fence == 0
+    match view ask.asker {
+        AskerPlace(place) => if place == 0 {
+            return false
+        },
+        AskerCommand(name) => {
+            if name == "" || string.byte_len(name) > GROUP_BYTES || ask.grant != ROOT_GRANT {
+                return false
+            }
+            match ask.action {
+                EnsurePlace(..)
+                    | platform.operator.RetirePlace(..)
+                    | ListPlaces(..)
+                    | platform.operator.InspectPlace(..) => (),
+                DelegatePlaces(..)
+                    | platform.operator.WithdrawPlaces(..)
+                    | platform.operator.HeldPlaces
+                    | platform.operator.AskPlaceStart(..)
+                    | platform.operator.KeepPlaces(..)
+                    | AskPlacesLeft(..) => return false,
+            }
+        },
     }
-    if ask.namespace_generation == 0 || ask.grant == 0 || ask.place == 0 {
+    if let HeldPlaces | KeepPlaces(..) = ask.action {
+        return ask.namespace_generation == 0 && ask.grant == 0 && ask.fence == 0
+    }
+    if ask.namespace_generation == 0 || ask.grant == 0 {
         return false
     }
     match view ask.action {
@@ -1932,7 +2003,26 @@ fn caller_seated(
     db: store.Db,
     ask: platform.operator.PlacesAsk,
 ) -> Result[bool, MoveError] waits {
-    Ok(!place_removed(c, db, ask.place)? && seat_matches(c, db, ask)?)
+    match view ask.asker {
+        AskerPlace(place) => Ok(!place_removed(c, db, place)? && seat_matches(c, db, ask, place)?),
+        AskerCommand(_) => app_seated(c, db, ask),
+    }
+}
+
+/// Whether a live member of the namespace's App has its seat on the asking host. A command runs
+/// under the App's installation there and has no seat of its own.
+fn app_seated(
+    c: Control,
+    db: store.Db,
+    ask: platform.operator.PlacesAsk,
+) -> Result[bool, MoveError] waits {
+    for member in namespace_members(c, db, ask.namespace_generation)? {
+        if member.kernel.incumbent_node == ask.node
+            && member.kernel.incumbent_incarnation <= ask.incarnation {
+            return Ok(true)
+        }
+    }
+    Ok(false)
 }
 
 fn place_removed(c: Control, db: store.Db, place: u64) -> Result[bool, MoveError] waits {
@@ -1947,11 +2037,12 @@ fn seat_matches(
     c: Control,
     db: store.Db,
     ask: platform.operator.PlacesAsk,
+    place: u64,
 ) -> Result[bool, MoveError] waits {
     let reader = store.reader(db) ?=> |_| Storage
     let Some(
         row,
-    ) = store.get(reader, store.snapshot(db), c.tables.places, ask.place) ?=> |_| Storage else {
+    ) = store.get(reader, store.snapshot(db), c.tables.places, place) ?=> |_| Storage else {
         return Ok(false)
     }
     Ok(row.kernel.incumbent_node == ask.node && row.kernel.incumbent_incarnation <= ask.incarnation)
@@ -1992,10 +2083,10 @@ fn keep_places(
     mut c: Control,
     mut db: store.Db,
     ask: platform.operator.PlacesAsk,
+    place: u64,
     named: platform.operator.PlacesKeep,
     settled: Option[u64],
 ) -> Result[platform.operator.PlacesResult, MoveError] waits {
-    let place = ask.place
     let Some(row) = live_place_row(c, db, place)? else {
         return Ok(PlacesRefused(PlacesDenied))
     }
@@ -2142,16 +2233,20 @@ fn retire_named(
 ) -> Result[platform.operator.PlacesResult, MoveError] waits {
     let at = PlaceIdentity(namespace_generation: ask.namespace_generation, birth)
     let mut named = false
-    let mut own = false
+    let mut own: Option[u64] = None
     if let Some(record) = place_record(db, c.tables, at)? {
         named = record.key == key
-        // The removal that retired the birth also ended its seat.
-        own = named
-            && record.place == Some(ask.place)
-            && (record.state == PlaceRetired || !place_removed(c, db, ask.place)?)
+        if let AskerPlace(place) = ask.asker {
+            // The removal that retired the birth also ended its seat.
+            if named
+                && record.place == Some(place)
+                && (record.state == PlaceRetired || !place_removed(c, db, place)?) {
+                own = Some(place)
+            }
+        }
     }
-    if own {
-        if !seat_matches(c, db, ask)? {
+    if let Some(place) = own {
+        if !seat_matches(c, db, ask, place)? {
             return Ok(PlacesRefused(PlacesDenied))
         }
     } else {
@@ -2228,8 +2323,18 @@ pkg fn decide_places(
             Ok(clone(done.value))
         },
         RetirePlace(..) => Ok(PlacesRefused(PlacesMalformed)),
-        HeldPlaces => held_places(c, mut db, ask.place, tenure),
-        KeepPlaces(named, settled) => keep_places(mut c, mut db, ask, named, settled),
+        HeldPlaces => {
+            let AskerPlace(place) = ask.asker else {
+                return Ok(PlacesRefused(PlacesMalformed))
+            }
+            held_places(c, mut db, place, tenure)
+        },
+        KeepPlaces(named, settled) => {
+            let AskerPlace(place) = ask.asker else {
+                return Ok(PlacesRefused(PlacesMalformed))
+            }
+            keep_places(mut c, mut db, ask, place, named, settled)
+        },
         AskPlaceStart(birth) => {
             if let Some(why) = decide_authority(c, d, mut db, ask, tenure)? {
                 return Ok(PlacesRefused(why))
