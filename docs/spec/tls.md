@@ -406,7 +406,10 @@ The halves from every client handshake are ordinary halves. The rules of
   `max_receive` bytes, and never more than the caller's spare capacity. If plaintext is
   already decrypted and buffered, the receive completes without socket I/O. Otherwise it
   waits until a whole record has arrived, so a readable socket can still leave it
-  pending. A delivery of 0 bytes means the peer sent `close_notify`. If the transport
+  pending. The deadline is checked again before each further record of the same receive.
+  After 32 records in a row without application data, such as empty records, tickets or
+  key updates, the next one gives `Tls(Protocol(0))`. A record with application data
+  starts the count again. A delivery of 0 bytes means the peer sent `close_notify`. If the transport
   ends without `close_notify`, the receive gives `Tls(Truncated)` (RFC 8446 §6.1). After
   a `Tls` failure, every later receive on that half gives the same failure.
 - **Send.** `host.send_pair` returns the number of plaintext bytes the TLS stream

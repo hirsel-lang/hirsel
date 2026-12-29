@@ -61,6 +61,7 @@ extern Outcome hirsel_core_host_dir_entry(Word, uint8_t, Word, Buffer *, void *,
 extern StatOutcome hirsel_core_host_stat(Word, uint8_t, Word, Buffer *, uint8_t, Word);
 extern Outcome hirsel_core_secret_hmac_sha256(Word, Word, Buffer *, unsigned char *, Word);
 extern Outcome hirsel_core_secret_derive_hkdf_sha256(Word, Word, Buffer *, Buffer *, Word, Buffer *, Word);
+extern Outcome hirsel_core_secret_aead_seal(Word, Word, Word, uint8_t, Buffer *, Word, Word, Buffer *, Buffer *, Buffer *, Word);
 extern Outcome hirsel_core_secret_sign(Word, Word, Word, Word, Buffer *, Buffer *, Word);
 extern Outcome hirsel_core_secret_sign_tls_server_verify(Word, Word, Word, Word, Buffer *, Buffer *, Word);
 
@@ -342,6 +343,81 @@ static void batch_cycles(Word ctx, Word reader, Stream *tx, Stream *rx) {
     }
 }
 
+// Seals one record the way the peer of `s` would, under the stream's current read key.
+static size_t forge(Word ctx, const Stream *s, unsigned char *out, unsigned char kind, const char *body, size_t n) {
+    static char *const uses[] = {"aead(aes128-gcm)", "aead(aes256-gcm)", "aead(chacha20-poly1305)"};
+    const unsigned char *key = (const unsigned char *)(s->keys + 6);
+    int legacy = s->protocol == 0x303, explicit = legacy && s->suite < 2 ? 8 : 0;
+    unsigned char seq[8], iv[12], aad[13], inner[16];
+    for (int i = 0; i < 8; i++) seq[i] = s->keys[12] >> (56 - 8 * i);
+    memcpy(iv, key + 32, sizeof iv);
+    if (explicit) memcpy(iv + 4, seq, 8);
+    else for (int i = 0; i < 8; i++) iv[4 + i] ^= seq[i];
+    memcpy(inner, body, n);
+    inner[n] = kind;
+    size_t size = explicit + n + !legacy + 16;
+    memcpy(out, (unsigned char[]){legacy ? kind : 23, 3, 3, 0, size}, 5);
+    memcpy(out + 5, seq, explicit);
+    memcpy(aad, seq, 8);
+    memcpy(aad + 8, (unsigned char[]){kind, 3, 3, 0, n}, 5);
+    Buffer raw = {(void *)key, s->suite ? 32 : 16, 0}, nonce = {iv, 12, 0}, text = {inner, n + !legacy, 0};
+    Buffer bound = {legacy ? aad : out, legacy ? 13 : 5, 0}, dst = {out + 5 + explicit, 0, n + 17};
+    Word id = seal(ctx, raw, uses[s->suite]);
+    assert(ok(hirsel_core_secret_aead_seal(ctx, id, (s->suite + 1) % 3, 0, &nonce, 0, 0, &bound, &text, &dst, 0)) == dst.len);
+    hirsel_core_secret_drop(ctx, id);
+    return 5 + size;
+}
+
+// A peer that sends only empty records or only key updates. 32 of them may precede data.
+static void control_records(Word ctx, Word reader, Stream *s, int updates) {
+    enum { LIMIT = 32, FIRST_DATA = LIMIT, SECOND_DATA = 2 * LIMIT + 1, RECORDS = 3 * LIMIT + 4 };
+    idle(s);
+    const Stream saved = *s;
+    int pair[2];
+    assert(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, pair));
+    s->fd = pair[0];
+    s->key = 0;
+    const Stream start = *s;
+    unsigned char wire[RECORDS * 40];
+    char data[8];
+    size_t size = 0, first = 0;
+    // Each update changes the key, so read every record once to seal the next one.
+    for (int i = 0; i < RECORDS; i++) {
+        int full = i == FIRST_DATA || i == SECOND_DATA || i == RECORDS - 1;
+        size_t n = full ? forge(ctx, s, wire + size, 23, "x", 1) :
+                   updates ? forge(ctx, s, wire + size, 22, "\x18\0\0\1\0", 5) : forge(ctx, s, wire + size, 23, "", 0);
+        assert(send(pair[1], wire + size, n, 0) == (ssize_t)n);
+        size += n;
+        if (i == FIRST_DATA) first = size;
+        Buffer dst = {data, 0, sizeof data};
+        Outcome r = hirsel_core_host_recv_bounded(ctx, reader, &dst, sizeof data, 1,3,1,0);
+        assert(!r.status && r.error == (full ? 0 : 6) && dst.len == (Word)full);
+        s->flags = start.flags;
+    }
+    idle(s);
+    *s = start;
+    assert(send(pair[1], wire, size, 0) == (ssize_t)size);
+    receive(ctx, reader, "x");
+    receive(ctx, reader, "x");
+    for (int i = 0; i < 2; i++) {
+        Buffer dst = {data, 0, sizeof data};
+        Outcome r = hirsel_core_host_recv_bounded(ctx, reader, &dst, sizeof data, 0,0,0,0);
+        assert(!r.status && r.error == TLS(4) && !dst.len);
+    }
+    idle(s);
+    // The time has passed: the receive tries one record and leaves the rest.
+    *s = start;
+    assert(send(pair[1], wire, first, 0) == (ssize_t)first);
+    Buffer dst = {data, 0, sizeof data};
+    Outcome r = hirsel_core_host_recv_bounded(ctx, reader, &dst, sizeof data, 1,3,1,0);
+    assert(!r.status && r.error == 6 && !dst.len);
+    receive(ctx, reader, "x");
+    idle(s);
+    *s = saved;
+    close(pair[0]);
+    close(pair[1]);
+}
+
 static void record_cycles(Word ctx, Word reader) {
     Stream *tx = client_stream(ctx, client_read + 1), *rx = server_stream;
     idle(tx);
@@ -419,6 +495,8 @@ static void record_cycles(Word ctx, Word reader) {
         idle(tx);
     }
     batch_cycles(ctx, reader, tx, rx);
+    control_records(ctx, reader, rx, 0);
+    control_records(ctx, reader, rx, 1);
     tx->fd = tx_fd;
     rx->fd = rx_fd;
     tx->key = tx_key;
@@ -711,6 +789,7 @@ static void handshake_peer(Word ctx, char **args, Word policy, Word error, Word 
         Word version = suite == 0x1302 ? 0x304 : 0x303;
         assert(req[9] == (version | group << 16 | suite << 32 | (Word)1 << 48 | sent << 58));
         Outcome halves = hirsel_core_net_split(ctx, r.value, 0);
+        control_records(ctx, ok(halves), client_stream(ctx, halves.written), 0);
         send_text(ctx, halves.written, "ping");
         if (limit) shared_reply(ctx, ok(halves), halves.written, limit);
         else {
