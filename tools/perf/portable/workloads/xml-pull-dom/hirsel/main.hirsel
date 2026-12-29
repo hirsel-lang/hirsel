@@ -1,0 +1,427 @@
+const USAGE: String = "usage: pull|dom|write|events|pulled|text|canonical|refuse ARCHIVE ..."
+
+fn limits(size: u64) -> xml.Limits {
+    xml.Limits(
+        max_bytes: size,
+        max_depth: 128,
+        max_attributes: 128,
+        max_name_bytes: 1024,
+        max_steps: int.saturating_mul(order.max(size, 1048576u64), 8u64),
+    )
+}
+
+fn refused(what: String, e: xml.Error) -> String {
+    let why = match e {
+        Syntax => "syntax",
+        BadEncoding => "encoding",
+        UnsupportedEncoding => "unsupported encoding",
+        BadCharacter => "character",
+        BadNamespace => "namespace",
+        UnknownEntity => "entity",
+        DtdForbidden => "document type",
+        ByteLimit => "byte limit",
+        DepthLimit => "depth limit",
+        AttributeLimit => "attribute limit",
+        NameLimit => "name limit",
+        StepLimit => "step limit",
+        Resources(_) => "memory",
+        ParserFailed => "sealed reader",
+    }
+    "\(what): \(why)"
+}
+
+fn fnv64(data: Bytes) -> u64 noalloc {
+    let mut h: u64 = 0xcbf29ce484222325
+    for byte in data {
+        h = int.wrapping_mul(h ^ int.widen(byte), 0x100000001b3)
+    }
+    h
+}
+
+fn hex16(v: u64) -> String {
+    let digits = "0123456789abcdef"
+    let mut out = string.with_capacity(16)
+    for i in 0u64 .. 16 {
+        let nib = (v >> ((15 - i) * 4)) & 15
+        string.push(mut out, string.slice(digits, nib, nib + 1))
+    }
+    out
+}
+
+/// The documents of an archive: a count, the lengths, then the bytes.
+fn documents(d: Dir, path: String) -> Result[List[Bytes], String] waits {
+    let mut raw: Bytes = list.new()
+    std.file.read_bounded(d, mut raw, path, 67108864) ?=> |_| "cannot read \(path)"
+    if list.len(raw) < 8 {
+        return Error("short archive")
+    }
+    let count: u64 = list.word_le(raw, 0)
+    let mut at = 8 + count * 8
+    let mut docs: List[Bytes] = list.with_capacity(count)
+    for i in 0u64 .. count {
+        let size: u64 = list.word_le(raw, 8 + i * 8)
+        list.push(mut docs, clone(list.slice(raw, at, at + size)))
+        at += size
+    }
+    if at != list.len(raw) {
+        return Error("archive length differs")
+    }
+    Ok(take docs)
+}
+
+fn field(mut out: Bytes, value: String) {
+    list.append(mut out, string.as_bytes(value))
+    list.push(mut out, 0)
+}
+
+/// Every node in document order, in the bytes the peer writes.
+fn tree_events(mut out: Bytes, doc: xml.Document) {
+    let mut i = 0u64
+    loop {
+        match xml.node_kind(doc, i) {
+            Tag => {
+                list.push(mut out, b'S')
+                field(mut out, xml.node_name(doc, i).qualified)
+                for a in 0u64 .. xml.node_attributes(doc, i) {
+                    field(mut out, xml.node_attribute_name(doc, i, a).qualified)
+                    field(mut out, xml.node_attribute_value(doc, i, a))
+                }
+                list.push(mut out, 1)
+            },
+            Characters => {
+                list.push(mut out, b'T')
+                field(mut out, xml.node_text(doc, i))
+            },
+            Remark => {
+                list.push(mut out, b'C')
+                field(mut out, xml.node_text(doc, i))
+            },
+            InstructionNode => {
+                list.push(mut out, b'P')
+                field(mut out, xml.node_name(doc, i).qualified)
+                field(mut out, xml.node_text(doc, i))
+            },
+        }
+        if let Some(child) = xml.node_child(doc, i) {
+            i = child
+            continue
+        }
+        loop {
+            if let Tag = xml.node_kind(doc, i) {
+                list.push(mut out, b'E')
+                field(mut out, xml.node_name(doc, i).qualified)
+            }
+            if let Some(sibling) = xml.node_next(doc, i) {
+                i = sibling
+                break
+            }
+            let Some(parent) = xml.node_parent(doc, i) else {
+                return
+            }
+            i = parent
+        }
+    }
+}
+
+type Tally {
+    tokens: u64,
+    seen: u64
+}
+
+/// Steps until more input is needed, as the S3 client reads a listing.
+fn count_tokens(mut p: xml.Stream, mut tally: Tally) -> Result[(), xml.Error] {
+    while let Some(token) = xml.step(mut p)? {
+        tally.tokens += 1
+        match token {
+            Opened => {
+                tally.seen += string.byte_len(xml.token_name(p).local)
+                for i in 0u64 .. xml.attribute_count(p) {
+                    tally
+                        .seen += string.byte_len(xml.attribute_name(p, i).local)
+                        + string.byte_len(xml.attribute_value(p, i))
+                }
+            },
+            Closed => {
+                tally.seen += string.byte_len(xml.token_name(p).local)
+            },
+            Characters | Commented | Instructed => {
+                tally.seen += string.byte_len(xml.token_text(p))
+            },
+        }
+    }
+    Ok(())
+}
+
+fn pull(doc: Bytes, chunk: u64, mut tally: Tally) -> Result[(), xml.Error] {
+    let mut p = xml.stream(limits(list.len(doc)))
+    let mut at = 0u64
+    while at < list.len(doc) {
+        let end = order.min(list.len(doc), at + chunk)
+        xml.give(mut p, list.slice(doc, at, end))?
+        count_tokens(mut p, mut tally)?
+        at = end
+    }
+    xml.last(mut p)?
+    count_tokens(mut p, mut tally)
+}
+
+/// The tokens of one document in the bytes of `tree_events`. A chunk can split text in two.
+fn pull_events(mut out: Bytes, doc: Bytes, chunk: u64) -> Result[(), xml.Error] {
+    let mut p = xml.stream(limits(list.len(doc)))
+    let mut at = 0u64
+    let mut ended = false
+    let mut in_text = false
+    loop {
+        while let Some(token) = xml.step(mut p)? {
+            if in_text {
+                if let Characters = token {
+                    let _ = list.pop(mut out)
+                    field(mut out, xml.token_text(p))
+                    continue
+                }
+            }
+            in_text = false
+            match token {
+                Opened => {
+                    list.push(mut out, b'S')
+                    field(mut out, xml.token_name(p).qualified)
+                    for i in 0u64 .. xml.attribute_count(p) {
+                        field(mut out, xml.attribute_name(p, i).qualified)
+                        field(mut out, xml.attribute_value(p, i))
+                    }
+                    list.push(mut out, 1)
+                },
+                Closed => {
+                    list.push(mut out, b'E')
+                    field(mut out, xml.token_name(p).qualified)
+                },
+                Characters => {
+                    in_text = true
+                    list.push(mut out, b'T')
+                    field(mut out, xml.token_text(p))
+                },
+                Commented => {
+                    list.push(mut out, b'C')
+                    field(mut out, xml.token_text(p))
+                },
+                Instructed => {
+                    list.push(mut out, b'P')
+                    field(mut out, xml.token_name(p).qualified)
+                    field(mut out, xml.token_text(p))
+                },
+            }
+        }
+        if ended {
+            return Ok(())
+        }
+        if at == list.len(doc) {
+            xml.last(mut p)?
+            ended = true
+            continue
+        }
+        let end = order.min(list.len(doc), at + chunk)
+        xml.give(mut p, list.slice(doc, at, end))?
+        at = end
+    }
+}
+
+fn parse(doc: Bytes) -> Result[xml.Document, String] {
+    Ok(xml.parse(clone(doc), limits(list.len(doc))) ?=> |e| refused("parse", e))
+}
+
+fn write(doc: xml.Document, size: u64) -> Result[Bytes, String] {
+    // References can make the output longer than the input.
+    Ok(xml.write(doc, limits(size * 2)) ?=> |e| refused("write", e))
+}
+
+fn report(
+    out: Stdout,
+    rounds: u64,
+    total: u64,
+    counted: String,
+    count: u64,
+    digest: u64,
+    ns: u64,
+) -> Result[(), String] waits {
+    stdout.write(
+        out, "{\"rounds\":\(rounds),\"bytes\":\(total),\"\(counted)\":\(count),\"digest\":\"\(hex16(digest))\",\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| "cannot write the report"
+    Ok(())
+}
+
+fn run_pull(
+    docs: List[Bytes],
+    rounds: u64,
+    chunk: u64,
+    d: Dir,
+    fifo: Option[(String, String)],
+    clock: Clock,
+    out: Stdout,
+) -> Result[(), String] waits {
+    let mut tally = Tally(tokens: 0, seen: 0)
+    let mut total = 0u64
+    toggle(d, clone(fifo), "enable\n")?
+    let begin = host.mono_ns(clock)
+    for _ in 0u64 .. rounds {
+        for doc in docs {
+            pull(doc, chunk, mut tally) ?=> |e| refused("pull", e)
+            total += list.len(doc)
+        }
+    }
+    let ns = host.mono_ns(clock) - begin
+    toggle(d, clone(fifo), "disable\n")?
+    let mut events: Bytes = list.new()
+    for doc in docs {
+        pull_events(mut events, doc, chunk) ?=> |e| refused("pull", e)
+    }
+    report(out, rounds, total, "tokens", tally.tokens / rounds, fnv64(events), ns)
+}
+
+fn run_dom(
+    docs: List[Bytes],
+    rounds: u64,
+    d: Dir,
+    fifo: Option[(String, String)],
+    clock: Clock,
+    out: Stdout,
+) -> Result[(), String] waits {
+    let mut total = 0u64
+    let mut roots = 0u64
+    toggle(d, clone(fifo), "enable\n")?
+    let begin = host.mono_ns(clock)
+    for _ in 0u64 .. rounds {
+        for doc in docs {
+            let tree = parse(doc)?
+            roots += xml.root(tree)
+            total += list.len(doc)
+        }
+    }
+    let ns = host.mono_ns(clock) - begin
+    toggle(d, clone(fifo), "disable\n")?
+    let mut events: Bytes = list.new()
+    let mut nodes = 0u64
+    let mut expected = 0u64
+    for doc in docs {
+        let tree = parse(doc)?
+        expected += xml.root(tree)
+        nodes += xml.node_count(tree)
+        tree_events(mut events, tree)
+    }
+    if roots != expected * rounds {
+        return Error("the roots differ between rounds")
+    }
+    report(out, rounds, total, "nodes", nodes, fnv64(events), ns)
+}
+
+fn run_write(
+    docs: List[Bytes],
+    rounds: u64,
+    d: Dir,
+    fifo: Option[(String, String)],
+    clock: Clock,
+    out: Stdout,
+) -> Result[(), String] waits {
+    let mut trees: List[xml.Document] = list.new()
+    let mut all: Bytes = list.new()
+    let mut nodes = 0u64
+    for doc in docs {
+        let tree = parse(doc)?
+        nodes += xml.node_count(tree)
+        list.append(mut all, write(tree, list.len(doc))?)
+        list.push(mut trees, take tree)
+    }
+    let mut total = 0u64
+    toggle(d, clone(fifo), "enable\n")?
+    let begin = host.mono_ns(clock)
+    for _ in 0u64 .. rounds {
+        for i in 0u64 .. list.len(trees) {
+            total += list.len(write(trees[i], list.len(docs[i]))?)
+        }
+    }
+    let ns = host.mono_ns(clock) - begin
+    toggle(d, clone(fifo), "disable\n")?
+    report(out, rounds, total, "nodes", nodes, fnv64(all), ns)
+}
+
+fn number(argv: Args, at: u64) -> Result[u64, String] {
+    let Some(value) = args.get(argv, at) else {
+        return Error(USAGE)
+    }
+    Ok(int.parse(value) ?=> |_| "invalid number")
+}
+
+fn fifo(argv: Args, at: u64, d: Dir) -> Option[(String, String)] waits {
+    let (
+        Some("--perf-fifo"),
+        Some(ctl),
+        Some(ack),
+    ) = (args.get(argv, at), args.get(argv, at + 1), args.get(argv, at + 2)) else {
+        return None
+    }
+    perf_fifo_ready(d, Some((clone(ctl), clone(ack))))
+}
+
+fn run(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let (Some(mode), Some(path)) = (args.get(argv, 0), args.get(argv, 1)) else {
+        return Error(USAGE)
+    }
+    let docs = documents(d, path)?
+    match mode {
+        "pull" => return run_pull(
+            docs,
+            number(argv, 2)?,
+            number(argv, 3)?,
+            d,
+            fifo(argv, 4, d),
+            clock,
+            out,
+        ),
+        "dom" => return run_dom(docs, number(argv, 2)?, d, fifo(argv, 3, d), clock, out),
+        "write" => return run_write(docs, number(argv, 2)?, d, fifo(argv, 3, d), clock, out),
+        "refuse" => {
+            for i in 0u64 .. list.len(docs) {
+                let doc = view docs[i]
+                if result.is_ok(xml.parse(clone(doc), limits(list.len(doc)))) {
+                    return Error("the tree accepted document \(i)")
+                }
+                let mut tally = Tally(tokens: 0, seen: 0)
+                if result.is_ok(pull(doc, 65536, mut tally)) {
+                    return Error("the stream accepted document \(i)")
+                }
+            }
+            return Ok(())
+        },
+        _ => {},
+    }
+    let Some(to) = args.get(argv, 2) else {
+        return Error(USAGE)
+    }
+    let mut all: Bytes = list.new()
+    for doc in docs {
+        if mode == "pulled" {
+            pull_events(mut all, doc, number(argv, 3)?) ?=> |e| refused("pull", e)
+            continue
+        }
+        let tree = parse(doc)?
+        match mode {
+            "events" => tree_events(mut all, tree),
+            "text" => list.append(mut all, write(tree, list.len(doc))?),
+            "canonical" => list.append(
+                mut all,
+                xml.canonical(tree, limits(list.len(doc) * 2)) ?=> |e| refused("canonical", e),
+            ),
+            _ => return Error(USAGE),
+        }
+    }
+    std.file.write(d, to, all) ?=> |_| "cannot write \(to)"
+    Ok(())
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), Exit] waits {
+    if let Error(why) = run(argv, d, clock, out) {
+        let _ = stdout.write(out, "\(why)\n")
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}
