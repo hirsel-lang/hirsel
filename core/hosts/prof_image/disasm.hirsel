@@ -1,5 +1,5 @@
 // Instruction text for captured machine code. x86-64 covers integer, SSE, AES and SHA
-// instructions and VEX packed moves in Intel syntax. Decoding stops at the first
+// instructions and common VEX forms in Intel syntax. Decoding stops at the first
 // unknown x86-64 instruction, because the length of what follows is then unknown too.
 
 pub type Insn {
@@ -8,10 +8,13 @@ pub type Insn {
     text: String,
 }
 
+pub type DecodeStatus: key = Complete | UnknownInstruction | TruncatedInstruction
+
 pub type Listing {
     insns: List[Insn],
     // Bytes the instructions cover, from the start of the code.
     decoded: u64,
+    status: DecodeStatus,
 }
 
 type Prefix: key = Plain | Data | Rep | Repne
@@ -20,6 +23,7 @@ type Operand = Register(u8) | Memory(String)
 
 type X86 {
     pos: u64,
+    missing: bool,
     rex: u8,
     prefix: Prefix,
     data16: bool,
@@ -196,6 +200,7 @@ fn signed(n: u64) -> String {
 
 fn next(code: Bytes, mut d: X86) -> Option[u8] noalloc {
     if d.pos >= list.len(code) {
+        d.missing = true
         return None
     }
     let b = code[d.pos]
@@ -917,8 +922,7 @@ fn convert(code_bytes: Bytes, mut d: X86, code: u8) -> Option[String] {
     }
 }
 
-fn vector_shift(code_bytes: Bytes, mut d: X86, code: u8) -> Option[String] {
-    let (reg, rm) = modrm(code_bytes, mut d)?
+fn shift_name(code: u8, reg: u8) -> Option[String] {
     let unit = match code {
         0x71 => "w",
         0x72 => "d",
@@ -932,8 +936,25 @@ fn vector_shift(code_bytes: Bytes, mut d: X86, code: u8) -> Option[String] {
         7 if code == 0x73 => "pslldq",
         _ => return None,
     }
+    Some(name)
+}
+
+fn vector_shift(code_bytes: Bytes, mut d: X86, code: u8) -> Option[String] {
+    let (reg, rm) = modrm(code_bytes, mut d)?
+    let name = shift_name(code, reg)?
     let to = vector_operand(d, rm, 16)
     Some("\(name) \(to), 0x\(little(code_bytes, mut d, 1)?:x)")
+}
+
+fn packed_integer(code: u8) -> String noalloc {
+    match code {
+        0x74 => "pcmpeqb",
+        0x75 => "pcmpeqw",
+        0x76 => "pcmpeqd",
+        _ if code >= 0x60 && code < 0x6e => x86_unpack(int.widen(code - 0x60)),
+        _ if code >= 0xd1 => x86_integer(int.widen(code - 0xd1)),
+        _ => "",
+    }
 }
 
 fn vector(code_bytes: Bytes, mut d: X86, code: u8) -> Option[String] {
@@ -942,9 +963,6 @@ fn vector(code_bytes: Bytes, mut d: X86, code: u8) -> Option[String] {
         8u64
     } else {
         4
-    }
-    if code >= 0x60 && code < 0x6e && data {
-        return packed(code_bytes, mut d, x86_unpack(int.widen(code - 0x60)), 16, true)
     }
     match code {
         0x10
@@ -1012,14 +1030,6 @@ fn vector(code_bytes: Bytes, mut d: X86, code: u8) -> Option[String] {
             with_byte(code_bytes, mut d, take text)
         },
         0x71 | 0x72 | 0x73 if data => vector_shift(code_bytes, mut d, code),
-        0x74 | 0x75 | 0x76 if data => {
-            let name = match code - 0x74 {
-                0 => "pcmpeqb",
-                1 => "pcmpeqw",
-                _ => "pcmpeqd",
-            }
-            packed(code_bytes, mut d, name, 16, true)
-        },
         0x7e if data => mixed(
             code_bytes,
             mut d,
@@ -1072,14 +1082,45 @@ fn vector(code_bytes: Bytes, mut d: X86, code: u8) -> Option[String] {
         0xd7 if data => mixed(code_bytes, mut d, "pmovmskb", 4, 16, true, false),
         0xe7 if data => packed(code_bytes, mut d, "movntdq", 16, false),
         0xf0 if d.prefix == Repne => packed(code_bytes, mut d, "lddqu", 16, true),
-        _ if data && code >= 0xd1 => {
-            let name = x86_integer(int.widen(code - 0xd1))
-            if string.byte_len(name) < 2 {
+        _ if data => {
+            let name = packed_integer(code)
+            if string.is_empty(name) {
                 return None
             }
             packed(code_bytes, mut d, name, 16, true)
         },
         _ => None,
+    }
+}
+
+fn packed_integer_38(code: u8) -> String noalloc {
+    match code {
+        0x00 => "pshufb",
+        0x01 => "phaddw",
+        0x02 => "phaddd",
+        0x03 => "phaddsw",
+        0x04 => "pmaddubsw",
+        0x05 => "phsubw",
+        0x06 => "phsubd",
+        0x07 => "phsubsw",
+        0x08 => "psignb",
+        0x09 => "psignw",
+        0x0a => "psignd",
+        0x0b => "pmulhrsw",
+        0x28 => "pmuldq",
+        0x29 => "pcmpeqq",
+        0x2b => "packusdw",
+        0x37 => "pcmpgtq",
+        0x38 => "pminsb",
+        0x39 => "pminsd",
+        0x3a => "pminuw",
+        0x3b => "pminud",
+        0x3c => "pmaxsb",
+        0x3d => "pmaxsd",
+        0x3e => "pmaxuw",
+        0x3f => "pmaxud",
+        0x40 => "pmulld",
+        _ => "",
     }
 }
 
@@ -1157,38 +1198,6 @@ fn three_byte(code_bytes: Bytes, mut d: X86) -> Option[String] {
         }
         return packed(code_bytes, mut d, "\(sign)\(ext)", size, true)
     }
-    if code >= 0x38 && code < 0x42 {
-        let name = match code - 0x38 {
-            0 => "pminsb",
-            1 => "pminsd",
-            2 => "pminuw",
-            3 => "pminud",
-            4 => "pmaxsb",
-            5 => "pmaxsd",
-            6 => "pmaxuw",
-            7 => "pmaxud",
-            8 => "pmulld",
-            _ => "phminposuw",
-        }
-        return packed(code_bytes, mut d, name, 16, true)
-    }
-    if code < 0x0c {
-        let name = match code {
-            0 => "pshufb",
-            1 => "phaddw",
-            2 => "phaddd",
-            3 => "phaddsw",
-            4 => "pmaddubsw",
-            5 => "phsubw",
-            6 => "phsubd",
-            7 => "phsubsw",
-            8 => "psignb",
-            9 => "psignw",
-            10 => "psignd",
-            _ => "pmulhrsw",
-        }
-        return packed(code_bytes, mut d, name, 16, true)
-    }
     if code >= 0xdb && code < 0xe0 {
         let name = match code - 0xdb {
             0 => "aesimc",
@@ -1212,12 +1221,15 @@ fn three_byte(code_bytes: Bytes, mut d: X86) -> Option[String] {
         0x1c => packed(code_bytes, mut d, "pabsb", 16, true),
         0x1d => packed(code_bytes, mut d, "pabsw", 16, true),
         0x1e => packed(code_bytes, mut d, "pabsd", 16, true),
-        0x28 => packed(code_bytes, mut d, "pmuldq", 16, true),
-        0x29 => packed(code_bytes, mut d, "pcmpeqq", 16, true),
         0x2a => packed(code_bytes, mut d, "movntdqa", 16, true),
-        0x2b => packed(code_bytes, mut d, "packusdw", 16, true),
-        0x37 => packed(code_bytes, mut d, "pcmpgtq", 16, true),
-        _ => None,
+        0x41 => packed(code_bytes, mut d, "phminposuw", 16, true),
+        _ => {
+            let name = packed_integer_38(code)
+            if string.is_empty(name) {
+                return None
+            }
+            packed(code_bytes, mut d, name, 16, true)
+        },
     }
 }
 
@@ -1295,24 +1307,83 @@ fn three_byte_immediate(code_bytes: Bytes, mut d: X86) -> Option[String] {
     with_byte(code_bytes, mut d, take text)
 }
 
-fn vex_move(code_bytes: Bytes, mut d: X86, lead: u8) -> Option[String] {
-    let first = next(code_bytes, mut d)?
-    // VEX inverts R/X/B. The short form implies the 0F map and no X/B extensions.
-    let control = if lead == 0xc4 {
-        if first & 0x1f != 1 {
-            return None
+type Vex {
+    op: u8,
+    pp: u8,
+    vvvv: u8,
+    size: u64,
+}
+
+fn vex_binary(code: Bytes, mut d: X86, v: Vex, name: String, from: u64) -> Option[String] {
+    let (reg, rm) = modrm(code, mut d)?
+    let dst = register(d, reg, v.size)
+    let lhs = register(d, v.vvvv, v.size)
+    Some("v\(name) \(dst), \(lhs), \(operand(d, rm, from))")
+}
+
+fn vex_0f(code: Bytes, mut d: X86, v: Vex) -> Option[String] {
+    let op = v.op
+    if v.pp == 1 {
+        let name = packed_integer(op)
+        if !string.is_empty(name) {
+            let from = match op {
+                0xd1 | 0xd2 | 0xd3 | 0xe1 | 0xe2 | 0xf1 | 0xf2 | 0xf3 => 16u64,
+                _ => v.size,
+            }
+            return vex_binary(code, mut d, v, name, from)
         }
-        d.rex = (first >> 5) ^ 7
-        next(code_bytes, mut d)?
-    } else {
-        d.rex = ((first ^ 0x80) >> 5) & 4
-        first
+        if op >= 0x71 && op <= 0x73 {
+            let (reg, Register(src)) = modrm(code, mut d)? else {
+                return None
+            }
+            let name = shift_name(op, reg)?
+            let dst = register(d, v.vvvv, v.size)
+            let text = "v\(name) \(dst), \(register(d, src, v.size))"
+            return with_byte(code, mut d, take text)
+        }
     }
-    if control & 0x78 != 0x78 {
+    if v.vvvv != 0 {
         return None
     }
-    let op = next(code_bytes, mut d)?
-    let name = match (op, control & 3) {
+    let name = match (op, v.pp) {
+        (0x77, 0) => return Some(
+            if v.size == 16 {
+                "vzeroupper"
+            } else {
+                "vzeroall"
+            },
+        ),
+        (0x6e, 1) | (0x7e, 1) if v.size == 16 => {
+            let (name, width) = if wide(d) {
+                ("vmovq", 8u64)
+            } else {
+                ("vmovd", 4u64)
+            }
+            return mixed(code, mut d, name, width, 16, op == 0x6e, true)
+        },
+        (0x7e, 2) | (0xd6, 1) if v.size == 16 => return packed(code, mut d, "vmovq", 8, op == 0x7e),
+        (0x70, 1) | (0x70, 2) | (0x70, 3) => {
+            let shuffle = match v.pp {
+                1 => "vpshufd",
+                2 => "vpshufhw",
+                _ => "vpshuflw",
+            }
+            let text = pair(code, mut d, shuffle, v.size, true)?
+            return with_byte(code, mut d, take text)
+        },
+        (0xd7, 1) | (0x50, 0) | (0x50, 1) => {
+            let (reg, Register(src)) = modrm(code, mut d)? else {
+                return None
+            }
+            let mask = if op == 0xd7 {
+                "vpmovmskb"
+            } else if v.pp == 0 {
+                "vmovmskps"
+            } else {
+                "vmovmskpd"
+            }
+            return Some("\(mask) \(register(d, reg, 4)), \(register(d, src, v.size))")
+        },
         (0x6f, 2) | (0x7f, 2) => "vmovdqu",
         (0x6f, 1) | (0x7f, 1) => "vmovdqa",
         (0x10, 0) | (0x11, 0) => "vmovups",
@@ -1321,12 +1392,111 @@ fn vex_move(code_bytes: Bytes, mut d: X86, lead: u8) -> Option[String] {
         (0x28, 1) | (0x29, 1) => "vmovapd",
         _ => return None,
     }
+    pair(code, mut d, name, v.size, op == 0x6f || op == 0x10 || op == 0x28)
+}
+
+fn vex_38(code: Bytes, mut d: X86, v: Vex) -> Option[String] {
+    if v.size == 16 && (v.op == 0xf5 || v.op == 0xf7) {
+        let name = match (v.op, v.pp) {
+            (0xf5, 0) => "bzhi",
+            (0xf7, 1) => "shlx",
+            (0xf7, 2) => "sarx",
+            (0xf7, 3) => "shrx",
+            _ => return None,
+        }
+        let size = operand_size(d, true)
+        let (reg, rm) = modrm(code, mut d)?
+        let count = register(d, v.vvvv, size)
+        return Some("\(name) \(register(d, reg, size)), \(operand(d, rm, size)), \(count)")
+    }
+    if v.pp != 1 {
+        return None
+    }
+    let name = packed_integer_38(v.op)
+    if !string.is_empty(name) {
+        return vex_binary(code, mut d, v, name, v.size)
+    }
+    if v.vvvv != 0 || wide(d) {
+        return None
+    }
+    let (broadcast, from) = match v.op {
+        0x78 => ("vpbroadcastb", 1u64),
+        0x79 => ("vpbroadcastw", 2),
+        0x58 => ("vpbroadcastd", 4),
+        0x59 => ("vpbroadcastq", 8),
+        _ => return None,
+    }
+    let (reg, rm) = modrm(code, mut d)?
+    Some("\(broadcast) \(register(d, reg, v.size)), \(vector_operand(d, rm, from))")
+}
+
+fn vex_3a(code: Bytes, mut d: X86, v: Vex) -> Option[String] {
+    if v.pp != 1 {
+        return None
+    }
+    let text = match v.op {
+        0x00 if wide(d) && v.size == 32 && v.vvvv == 0 => pair(code, mut d, "vpermq", 32, true)?,
+        0x02 if !wide(d) => vex_binary(code, mut d, v, "pblendd", v.size)?,
+        0x0e => vex_binary(code, mut d, v, "pblendw", v.size)?,
+        0x0f => vex_binary(code, mut d, v, "palignr", v.size)?,
+        0x06 | 0x46 if !wide(d) && v.size == 32 => {
+            let name = if v.op == 0x06 {
+                "perm2f128"
+            } else {
+                "perm2i128"
+            }
+            vex_binary(code, mut d, v, name, 32)?
+        },
+        0x18 | 0x38 if !wide(d) && v.size == 32 => {
+            let name = if v.op == 0x18 {
+                "insertf128"
+            } else {
+                "inserti128"
+            }
+            vex_binary(code, mut d, v, name, 16)?
+        },
+        0x19 | 0x39 if !wide(d) && v.size == 32 && v.vvvv == 0 => {
+            let name = if v.op == 0x19 {
+                "vextractf128"
+            } else {
+                "vextracti128"
+            }
+            let (reg, rm) = modrm(code, mut d)?
+            "\(name) \(operand(d, rm, 16)), \(register(d, reg, 32))"
+        },
+        _ => return None,
+    }
+    with_byte(code, mut d, take text)
+}
+
+fn vex(code_bytes: Bytes, mut d: X86, lead: u8) -> Option[String] {
+    let first = next(code_bytes, mut d)?
+    // VEX inverts R/X/B and vvvv. The short form implies 0F with W, X and B clear.
+    let (map_id, control) = if lead == 0xc4 {
+        let id = first & 0x1f
+        if id < 1 || id > 3 {
+            return None
+        }
+        let bits = next(code_bytes, mut d)?
+        d.rex = ((first >> 5) ^ 7) | ((bits >> 4) & 8)
+        (id, bits)
+    } else {
+        d.rex = ((first ^ 0x80) >> 5) & 4
+        (1u8, first)
+    }
+    let op = next(code_bytes, mut d)?
     let size = if control & 4 == 0 {
         16u64
     } else {
         32
     }
-    pair(code_bytes, mut d, name, size, op == 0x6f || op == 0x10 || op == 0x28)
+    let v = Vex(op: op, pp: control & 3, vvvv: (~control >> 3) & 15, size: size)
+    match map_id {
+        1 => vex_0f(code_bytes, mut d, v),
+        2 => vex_38(code_bytes, mut d, v),
+        3 => vex_3a(code_bytes, mut d, v),
+        _ => None,
+    }
 }
 
 fn x86_insn(code_bytes: Bytes, mut d: X86, at: u64) -> Option[String] {
@@ -1395,7 +1565,7 @@ fn x86_insn(code_bytes: Bytes, mut d: X86, at: u64) -> Option[String] {
         if d.rex != 0 || d.prefix != Plain || !string.is_empty(lock) {
             return None
         }
-        vex_move(code_bytes, mut d, code)?
+        vex(code_bytes, mut d, code)?
     } else {
         one_byte(code_bytes, mut d, code, at)?
     }
@@ -1415,6 +1585,7 @@ pub fn x86_64(code: Bytes, address: u64) -> Listing {
     let mut out: List[Insn] = []
     let mut d = X86(
         pos: 0,
+        missing: false,
         rex: 0,
         prefix: Plain,
         data16: false,
@@ -1425,10 +1596,15 @@ pub fn x86_64(code: Bytes, address: u64) -> Listing {
     let mut decoded = 0u64
     while decoded < list.len(code) {
         let Some(text) = x86_insn(code, mut d, address) else {
-            break
+            let status = if d.missing && d.pos - decoded < 15 {
+                TruncatedInstruction
+            } else {
+                UnknownInstruction
+            }
+            return Listing(insns: take out, decoded: decoded, status: status)
         }
         list.push(mut out, Insn(offset: decoded, length: d.pos - decoded, text: text))
         decoded = d.pos
     }
-    Listing(insns: take out, decoded: decoded)
+    Listing(insns: take out, decoded: decoded, status: Complete)
 }

@@ -1424,7 +1424,11 @@ rolling captures without the executable's bytes have none, and `unavailable`
 says so. Treat a profile as carefully as the executable it samples, since it
 holds part of that program's code. x86-64 and AArch64 are decoded. x86-64
 decoding stops at an encoding the reader does not know, so `decoded` can be less
-than `size`. AArch64 prints such a word as `.inst`.
+than `size`. AArch64 prints such a word as `.inst`. Each function's
+`decode_status` is `complete`, `unknown_instruction` or `truncated_instruction`.
+`stopped_at` is the address of the first undecoded byte, or `null` for a
+complete listing. The separate `code.truncated` flag records whether the
+function count exceeded `--limit`.
 
 `--debug PATH` reads the source positions again from detached debug data. The
 file must carry the build ID the capture recorded. Any other file is refused.
