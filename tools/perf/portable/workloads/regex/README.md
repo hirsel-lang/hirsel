@@ -41,7 +41,7 @@ matches the empty string. All alternatives have leftmost-first semantics.
 | pcre-partitions | A failing nested repetition enumerates partitions before the other branch succeeds |
 | compile-branches | Compile the twelve alternatives repeatedly and search with the final program |
 
-The portable runner uses [regex 2.8.7](https://github.com/hirsel-lang/regex/tree/d6f82640c1c65116eef070622b15ac37b711c19d).
+The portable runner uses [regex 2.8.8](https://github.com/hirsel-lang/regex/tree/bbab79d9831a8930acb9c6023ce894dcd8aecb0e).
 Its [workspace](package/workspace.hdata) pins the library and its Unicode
 dependency in `package/regex.hpkg`. The [aggregate workspace](../../../hirsel.hdata)
 keeps the regex root shared by AWK and the query evaluator.
@@ -54,8 +54,9 @@ lead literal, final literal, literal-only path or follow sieve.
 
 - DFA uses `find` with a 256 KiB budget shared by the two tables and scratch.
   The original diagnostic build used both directions on every hit. On
-  `dfa-reverse`, regex 2.8.7 finds the boundary between the two disjoint
-  ASCII classes directly. Rust's hybrid regex still uses a forward and a
+  `dfa-reverse`, regex 2.8.8 finds the boundary between the two disjoint
+  ASCII classes directly. On `dfa-branches`, it advances all twelve
+  alternatives with a Shift-And mask for each byte. Rust's hybrid regex still uses a forward and a
   reverse search with 128 KiB per direction and no prefilter. The churn
   input cleared both implementations' forward caches repeatedly.
 - Pike uses `captures` with the default cache. Hirsel locates the match and then
@@ -64,7 +65,8 @@ lead literal, final literal, literal-only path or follow sieve.
   column records the same groups with Rust's own choice of engine and
   prefilters, which is the closer comparison.
 - Public search uses `find` with the default cache and Rust's meta engine
-  with its ordinary strategy selection and prefilters enabled. The compile
+  with its ordinary strategy selection and prefilters enabled. Hirsel tests
+  `meta-boundary` at both ends of each eligible run. The compile
   row uses these same APIs. The log rows also run PCRE2, with its start
   optimization enabled, as interpreter and JIT.
 - The separate backtracking API uses PCRE syntax with the default step and
