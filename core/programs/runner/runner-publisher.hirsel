@@ -350,14 +350,32 @@ fn publisher_of[G: send, H: shareable + inert + send](
                     }
                 },
                 InspectBoard(take command) => {
-                    let DevInspection(request, answer: take answer) = box.unbox(take command)
-                    let result = dev_query_inspect(mut capture, mut b, request)
+                    if let DevInspectRequest(
+                        request: take request,
+                        answer: take answer,
+                    ) = box.unbox(take command) {
+                        let result = dev_query_inspect(mut capture, mut b, request)
+                        // try_send-drop-ok: the requesting operator may have left
+                        let _ = channel.try_send(answer, take result)
+                    }
+                },
+                PrepareReplay(take work) => {
+                    let DevReplayPrepareWork(
+                        request: take request,
+                        answer: take answer,
+                    ) = box.unbox(take work)
+                    let step = dev_query_inspect_step(mut capture, mut b, request)
                     // try_send-drop-ok: the requesting operator may have left
-                    let _ = channel.try_send(answer, take result)
+                    let _ = channel.try_send(answer, take step)
                 },
                 RecordCall(take record) => {
                     if let Some(mut history) = capture {
                         dev_call_record(mut history, record)
+                    }
+                },
+                RecordWrite(take record) => {
+                    if let Some(mut history) = capture {
+                        dev_recorded_call(mut history, box.unbox(take record))
                     }
                 },
                 WatchHistory(take observer, take answer) => {
@@ -497,7 +515,9 @@ type PublicationWork =
     | RebindPublication(Box[store.Reader])
     | MeasureBoard(Sender[(u64, u64, u64)])
     | InspectBoard(Box[DevInspection])
+    | PrepareReplay(Box[DevReplayPrepareWork])
     | RecordCall(Box[DevCallRecord])
+    | RecordWrite(Box[DevRecordedCall])
     | WatchHistory(Option[Box[HistoryObserver]], Sender[bool])
     | RefreshBoard
     | SweepBoard
@@ -722,6 +742,7 @@ fn run_publisher(
 ) waits {
     let mut cross_serve: Option[core.Client[HeadToServe]] = None
     let mut routes = ReplyRoutes(workers: list.new())
+    let mut dev_recording = false
     let mut state = PublicationState(
         at,
         joined: list.new(),
@@ -793,14 +814,41 @@ fn run_publisher(
         let mut settle = true
         match take event {
             DevInspect(take command) => {
+                let notify_recording = if let DevInspectRequest(
+                    request,
+                    ..,
+                ) = view command && request.command == "dev trace" {
+                    Some(request.selector != "off")
+                } else {
+                    None
+                }
                 state.staged = take previous
                 update_board(InspectBoard(take command), mut state, mut rounds)
+                if let Some(enabled) = notify_recording {
+                    dev_recording = enabled
+                    for worker in routes.workers {
+                        // try_send-drop-ok: best-effort dev trace toggle to serve workers
+                        let _ = conn.try_send(worker, CrossDevRecording(enabled))
+                    }
+                }
+                rearm_cross_pub_batch(mut state.cross, None)
+                continue
+            },
+            DevReplayPrepare(take work) => {
+                state.staged = take previous
+                update_board(PrepareReplay(take work), mut state, mut rounds)
                 rearm_cross_pub_batch(mut state.cross, None)
                 continue
             },
             DevCall(take record) => {
                 state.staged = take previous
                 update_board(RecordCall(take record), mut state, mut rounds)
+                rearm_cross_pub_batch(mut state.cross, None)
+                continue
+            },
+            DevRecorded(take record) => {
+                state.staged = take previous
+                update_board(RecordWrite(take record), mut state, mut rounds)
                 rearm_cross_pub_batch(mut state.cross, None)
                 continue
             },
@@ -928,6 +976,12 @@ fn run_publisher(
             SetCrossServe(take to_serve) => {
                 cross_serve = Some(conn.client(reply_route(to_serve, 0u64)))
                 routes = take to_serve
+                if dev_recording {
+                    for worker in routes.workers {
+                        // try_send-drop-ok: best-effort dev trace sync to late-joining worker
+                        let _ = conn.try_send(worker, CrossDevRecording(true))
+                    }
+                }
                 state.staged = take previous
                 rearm_cross_pub_batch(mut state.cross, None)
                 continue

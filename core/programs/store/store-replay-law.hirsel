@@ -1,0 +1,205 @@
+fn replay_law_unique_key(_key: u64, value: u64) -> Result[List[u64], Capacity] {
+    Ok([value])
+}
+
+fn replay_law_open(c: Clock) -> Result[(Db, Table[u64, u64]), Error] waits {
+    let mut db = test_db(c, 1073741824)
+    let mut schema = declare(db, Migrate)?
+    let mut item_decl = declare_table_with(
+        mut schema,
+        "replay_items",
+        std.codec.key_u64(),
+        std.codec.of_u64(),
+    )?
+    let _ = covering_row(
+        mut schema,
+        mut item_decl,
+        "by_value",
+        Unique,
+        replay_law_unique_key,
+        std.codec.key_u64(),
+    )?
+    let items = finish(mut schema, take item_decl)?
+    let _ = seal(mut db, take schema)?
+    Ok((take db, items))
+}
+
+@test
+fn replay_draft_at_reads_historical_snapshot_without_mutating_live_store(
+    c: Clock,
+) -> Result[(), Error] waits {
+    let (mut db, items) = replay_law_open(c)?
+    let first = run(
+        mut db,
+        None,
+        items,
+        fn(mut tx, target) -> Result[(), Error] {
+            put(mut tx, target, 1u64, 10u64)
+        },
+    )?
+    assert(result.is_ok(
+        if let Committed(_) = first {
+            Ok(())
+        } else {
+            Error(())
+        },
+    ))
+    let snap1 = snapshot(db)
+    let v1 = version(snap1)
+
+    let second = run(
+        mut db,
+        None,
+        items,
+        fn(mut tx, target) -> Result[(), Error] {
+            put(mut tx, target, 1u64, 20u64)?;
+            put(mut tx, target, 2u64, 30u64)
+        },
+    )?
+    assert(result.is_ok(
+        if let Committed(_) = second {
+            Ok(())
+        } else {
+            Error(())
+        },
+    ))
+    let v2 = main_commit_version(db)
+    assert(v2 > v1)
+
+    let replayed = replay_draft_at(
+        db,
+        clone(snap1),
+        Some(1000000u64),
+        12345u64,
+        scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[u64, u64] {
+            apply_body(
+                mut draft,
+                writes,
+                scoped fn(mut tx: Tx) -> Result[u64, u64] {
+                    let prev = result.unwrap(fetch(tx, items, 1u64))
+                    let absent = result.unwrap(fetch(tx, items, 2u64))
+                    assert(prev == Some(10u64))
+                    assert(option.is_none(absent))
+                    result.unwrap(put(mut tx, items, 1u64, 99u64))
+                    result.unwrap(put(mut tx, items, 3u64, 77u64))
+                    assert(result.unwrap(fetch(tx, items, 1u64)) == Some(99u64))
+                    assert(result.unwrap(fetch(tx, items, 3u64)) == Some(77u64))
+                    Ok(109u64)
+                },
+            )
+        },
+    )?
+    if let Committed(Done(value: value, ..)) = replayed {
+        assert(value == 109u64)
+    } else {
+        fail("expected historical replay_draft_at commit")
+    }
+
+    let aborted = replay_draft_at(
+        db,
+        clone(snap1),
+        Some(1000000u64),
+        12346u64,
+        scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[u64, u64] {
+            apply_body(
+                mut draft,
+                writes,
+                scoped fn(mut tx: Tx) -> Result[u64, u64] {
+                    result.unwrap(put(mut tx, items, 1u64, 555u64))
+                    Error(42u64)
+                },
+            )
+        },
+    )?
+    if let Aborted(Undone(value: code, ..)) = aborted {
+        assert(code == 42u64)
+    } else {
+        fail("expected historical replay_draft_at domain abort")
+    }
+
+    // Live Store version and rows must be completely untouched.
+    assert(main_commit_version(db) == v2)
+    let rd = reader(db)?
+    let live = snapshot(db)
+    assert(get(rd, clone(live), items, 1u64)? == Some(20u64))
+    assert(get(rd, clone(live), items, 2u64)? == Some(30u64))
+    assert(option.is_none(get(rd, live, items, 3u64)?))
+    close(take db)
+}
+
+@test
+fn replay_draft_at_enforces_unique_conflict_and_rejects_foreign_snapshot(
+    c: Clock,
+) -> Result[(), Error] waits {
+    let (mut db, items) = replay_law_open(c)?
+    let seed = run(
+        mut db,
+        None,
+        items,
+        fn(mut tx, target) -> Result[(), Error] {
+            put(mut tx, target, 1u64, 20u64)?;
+            put(mut tx, target, 2u64, 30u64)
+        },
+    )?
+    assert(result.is_ok(
+        if let Committed(_) = seed {
+            Ok(())
+        } else {
+            Error(())
+        },
+    ))
+    let live_before = main_commit_version(db)
+    let snap = snapshot(db)
+
+    let conflict = replay_draft_at(
+        db,
+        snap,
+        Some(1000000u64),
+        99u64,
+        scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[(), ()] {
+            apply_body(
+                mut draft,
+                writes,
+                scoped fn(mut tx: Tx) -> Result[(), ()] {
+                    if let Error(Conflict(name)) = put(mut tx, items, 4u64, 20u64) {
+                        assert(name == "by_value")
+                    } else {
+                        fail("expected Conflict from duplicate unique index put")
+                    }
+                    Ok(())
+                },
+            )
+        },
+    )?
+    if let Failed(Conflict(name)) = conflict {
+        assert(name == "by_value")
+    } else {
+        fail("expected unique index conflict during replay_draft_at")
+    }
+    assert(main_commit_version(db) == live_before)
+
+    let mut other_opts = result.unwrap(bind_settings(Memory, 1074790400u64, default_settings()))
+    other_opts.resident_limit = 1073741824
+    let mut other = memory_at(c, StoreId(hi: 9, lo: 10), other_opts)
+    let foreign_snap = snapshot(other)
+    let foreign = replay_draft_at(
+        db,
+        foreign_snap,
+        Some(1000000u64),
+        100u64,
+        scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[(), ()] {
+            apply_body(
+                mut draft,
+                writes,
+                scoped fn(mut _tx: Tx) -> Result[(), ()] {
+                    Ok(())
+                },
+            )
+        },
+    )
+    if let Error(Foreign) = foreign {} else {
+        fail("expected Foreign error when replaying a snapshot from another Db")
+    }
+    close(take other)?;
+    close(take db)
+}

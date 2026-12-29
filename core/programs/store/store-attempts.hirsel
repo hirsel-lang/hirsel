@@ -312,7 +312,7 @@ fn stage_resident[R, A](
                     db.accounting.tiered,
                     indexes.index_registry(db.indexes),
                     head.roots,
-                    head.bank,
+                    None,
                     ci,
                     keep_reply,
                     Some(view reads),
@@ -1140,7 +1140,7 @@ fn run_ordered_in_turn_once(
                         db.accounting.tiered,
                         indexes.index_registry(db.indexes),
                         pages.holder_heads(db.holders)[0].roots,
-                        pages.holder_heads(db.holders)[0].bank,
+                        Some(view pages.holder_heads(db.holders)[0].bank),
                         ci,
                         keep,
                         None,
@@ -1375,6 +1375,89 @@ pub fn run_scoped[R, A](
 ) -> Result[Outcome[R, A], Error] waits {
     let branch = main_branch(db)
     run_on_with_reply(mut db, branch, steps, None, body)
+}
+
+/// Runs `body` speculatively against `snap` using `db`'s declared index bindings without
+/// mutating `db` or advancing any branch head. Every write stays inside the temporary
+/// draft and is discarded when this call returns. Refuses a snapshot from another open or
+/// Store with `Foreign`.
+pub fn replay_draft_at[R, A](
+    db: Db,
+    snap: Snapshot,
+    steps: Option[u64],
+    at: u64,
+    body: scoped[view] fn(mut BodyDraft, WriteIndexes) -> Result[R, A],
+) -> Result[Outcome[R, A], Error] waits {
+    this_open(db, snap)?
+    let mut roots = pages.share_roots(snap.roots)
+    if captured_real_tiered(roots.collections, snap.bases, snap.branch) {
+        return Error(Unsupported(0))
+    }
+    if option.is_some(roots.collections.checkpoint) {
+        let d = snapshot_checkpoint_dir(snap)?
+        roots.collections = manifest.hydrate_page_tree(d, roots.collections)?
+    }
+    let start = txn.TxStart(
+        store: StoreId(hi: snap.store.hi, lo: snap.store.lo),
+        ids: snap.watermark,
+        resident: 0,
+        retain_old: false,
+        journaled: false,
+        limits: StoreLimits(frame: db.limits.frame, value: db.limits.value, meta: db.limits.meta),
+        overlay: false,
+    )
+    let previous = match snap.clock {
+        Some(t) => t,
+        None => 0u64,
+    }
+    let ci = call_info(snap.store, snap.branch, snap.head + 1, at, previous)
+    let track = txn.new_tx_track()
+    let pins: Map[pager.TieredCacheKey, Arc[format.TieredFrame]] = map.new()
+    let perform: scoped[view] fn() -> Finished[R, A] = scoped fn() -> Finished[R, A] {
+        checked_draft(execute_draft(
+            start,
+            snap.bases,
+            db.accounting.tiered,
+            indexes.index_registry(db.indexes),
+            roots,
+            None,
+            ci,
+            None,
+            None,
+            track,
+            None,
+            None,
+            pins,
+            false,
+            false,
+            None,
+            body,
+        ))
+    }
+    let (take caught, _) = run_attempt_steps(steps, perform)
+    let _ = cell.into_inner(take track)
+    let ticket = Ticket(
+        store: snap.store,
+        open: snap.open,
+        mark: Journal(0, snap.branch, snap.head),
+    )
+    match take caught {
+        Error(c) => Ok(Refused(Allocation(c))),
+        Ok(Error(take cs)) => match manifest.raised_capacity(cs) {
+            Some(c) => Ok(Refused(Allocation(c))),
+            None => Ok(Failed(Raised(take cs))),
+        },
+        Ok(Ok(Error(e))) => Ok(Stopped(e)),
+        Ok(
+            Ok(Ok(Prepared(Ok(take value), _))),
+        ) => Ok(Committed(Done(value: take value, ticket, info: Some(ci), reads: list.new()))),
+        Ok(
+            Ok(Ok(Prepared(Error(take value), _))),
+        ) => Ok(Aborted(Undone(value: take value, ticket: None))),
+        Ok(Ok(Ok(RolledBack(take outcome)))) => Ok(take outcome),
+        Ok(Ok(Ok(DraftFault(take problem)))) => Error(take problem),
+        Ok(Ok(Ok(Drifted(take name, _)))) => Ok(Failed(Drift(take name))),
+    }
 }
 
 pub fn look[E: inert, R](
@@ -2003,7 +2086,7 @@ fn draft_with[R, A](
         tiered_bytes,
         registry,
         base,
-        bank,
+        Some(view bank),
         ci,
         keep_reply,
         reads,
@@ -2033,7 +2116,7 @@ fn execute_draft[R, A](
     tiered_bytes: u64,
     registry: indexes.IndexRegistry,
     base: pages.Roots,
-    bank: head_directory.Bank,
+    bank: Option[View[head_directory.Bank]],
     ci: CallInfo,
     keep_reply: Option[fn(A) -> bool],
     reads: Option[View[read.ReadLog[Read]]],
@@ -2057,7 +2140,7 @@ fn execute_draft[R, A](
             bank: if skip_untouched {
                 None
             } else {
-                Some(view bank)
+                bank
             },
             base: view base,
             bases: view bases,
@@ -2081,7 +2164,7 @@ fn execute_draft[R, A](
             store_id: start.store,
             info: ci,
             sink: None,
-            has_bank: !skip_untouched,
+            has_bank: !skip_untouched && option.is_some(bank),
             overlay: start.overlay,
         )
         draft.owned = Some(

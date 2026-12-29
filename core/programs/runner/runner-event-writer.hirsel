@@ -2,6 +2,10 @@ type EventServe = Result[store.OutputServed[EventTail], store.ServeError]
 
 type EventLocal = Result[store.Outcome[(Outcome, EventTail), Outcome], store.Error]
 
+type EventReplayAbort = ReplayOutcome(Outcome) | ReplayEncoding | ReplayUndeclared
+
+type EventReplay = Result[store.Outcome[(Outcome, EventTail), EventReplayAbort], store.Error]
+
 type EmittingWriter[H: shareable + inert + send]: send {
     recovery: Recovery,
     limits: EventLimits,
@@ -56,6 +60,19 @@ type EmittingWriter[H: shareable + inert + send]: send {
         Bytes,
         take Bytes,
     ) -> EventLocal waits,
+    replay: own[send] fn(
+        store.Db,
+        store.Snapshot,
+        EventDirectory,
+        H,
+        Caller,
+        Option[SessionId],
+        Option[store.GrantOrigin],
+        u64,
+        Bytes,
+        u64,
+        take Bytes,
+    ) -> EventReplay waits,
 }
 
 type EventEntry[H, F, A, R, E]: send {
@@ -80,10 +97,10 @@ type EventInvocation[H, F, A, R, E] {
     argument: Bytes,
 }
 
-fn invoke_events[H: shareable + inert + send, F, A, R, E](
+fn invoke_events_checked[H: shareable + inert + send, F, A, R, E](
     mut raw: store.Tx,
     input: EventInvocation[H, F, A, R, E],
-) -> (Ran, EventTail) {
+) -> Result[(Ran, EventTail), EmitError] {
     store.bind_reply_room(mut raw, input.entry.room)
     bind_session(mut raw, input.sent_by)
     if let Some(origin) = view input.grant {
@@ -129,16 +146,49 @@ fn invoke_events[H: shareable + inert + send, F, A, R, E](
     match take result {
         Ok((take value, take tail)) => {
             let reply: Result[R, E] = Ok(take value)
-            (
+            Ok((
                 ran_result(reply, input.entry.reply, input.entry.error, input.entry.room, false),
                 take tail,
-            )
+            ))
         },
-        Error(Domain(take ran)) => (take ran, None),
-        Error(EmissionFault(Budget(problem))) => (Exhausted(problem), None),
-        Error(EmissionFault(Encoding)) => fail("runner: event encoding"),
-        Error(EmissionFault(Undeclared)) => fail("runner: undeclared event"),
+        Error(Domain(take ran)) => Ok((take ran, None)),
+        Error(EmissionFault(Budget(problem))) => Ok((Exhausted(problem), None)),
+        Error(EmissionFault(Encoding)) => Error(Encoding),
+        Error(EmissionFault(Undeclared)) => Error(Undeclared),
     }
+}
+
+fn invoke_events[H: shareable + inert + send, F, A, R, E](
+    mut raw: store.Tx,
+    input: EventInvocation[H, F, A, R, E],
+) -> (Ran, EventTail) {
+    match invoke_events_checked(mut raw, input) {
+        Ok(take ran) => take ran,
+        Error(Budget(problem)) => (Exhausted(problem), None),
+        Error(Encoding) => fail("runner: event encoding"),
+        Error(Undeclared) => fail("runner: undeclared event"),
+    }
+}
+
+fn event_replay_body[H: shareable + inert + send, F, A, R, E](
+    mut tx: store.Tx,
+    input: EventInvocation[H, F, A, R, E],
+    n: u64,
+) -> Result[(Outcome, EventTail), EventReplayAbort] {
+    let checked = bound bytes n {
+        invoke_events_checked(mut tx, input)
+    }
+        ?=> |problem| ReplayOutcome(Failed(OutOfBytes(capacity_room(problem))))
+    let (take ran, take tail) = match take checked {
+        Ok(take pair) => take pair,
+        Error(Budget(problem)) => {
+            return Error(ReplayOutcome(Failed(OutOfBytes(capacity_room(problem)))))
+        },
+        Error(Encoding) => return Error(ReplayEncoding),
+        Error(Undeclared) => return Error(ReplayUndeclared),
+    }
+    let value = local_outcome(Ok(take ran)) ?=> ReplayOutcome
+    Ok((take value, take tail))
 }
 
 fn event_reply[H: shareable + inert + send, F, A, R, E](
@@ -275,6 +325,7 @@ fn register_event_writer[G: send, H: shareable + inert + send, F, A: codec, R: c
     let local_entry = store.copy_env(entry)
     let scheduled_entry = store.copy_env(entry)
     let attempt_entry = store.copy_env(entry)
+    let replay_entry = store.copy_env(entry)
     let fresh = fn(
         mut db: store.Db,
         take token: store.Completion,
@@ -407,6 +458,49 @@ fn register_event_writer[G: send, H: shareable + inert + send, F, A: codec, R: c
             event_attempt_body,
         )
     }
+    let replay = fn(
+        db: store.Db,
+        snap: store.Snapshot,
+        declared: EventDirectory,
+        h: H,
+        caller: Caller,
+        sent_by: Option[SessionId],
+        grant: Option[store.GrantOrigin],
+        boot: u64,
+        session: Bytes,
+        at: u64,
+        take arg: Bytes,
+    ) -> EventReplay waits {
+        let input = make_event_input(
+            replay_entry,
+            declared,
+            h,
+            caller,
+            sent_by,
+            grant,
+            boot,
+            session,
+            take arg,
+        )
+        store.replay_draft_at(
+            db,
+            snap,
+            Some(s),
+            at,
+            scoped fn(
+                mut draft: store.BodyDraft,
+                writes: store.WriteIndexes,
+            ) -> Result[(Outcome, EventTail), EventReplayAbort] {
+                store.apply_body(
+                    mut draft,
+                    writes,
+                    scoped fn(mut tx: store.Tx) -> Result[(Outcome, EventTail), EventReplayAbort] {
+                        event_replay_body(mut tx, input, n)
+                    },
+                )
+            },
+        )
+    }
     let writer = EmittingWriter(
         recovery: recovery,
         limits: limits,
@@ -416,6 +510,7 @@ fn register_event_writer[G: send, H: shareable + inert + send, F, A: codec, R: c
         trigger: take scheduled,
         attempt: take attempt,
         local: take local,
+        replay: take replay,
     )
     insert_writer(
         mut r,

@@ -3677,9 +3677,9 @@ unless `--json` is given.
 | `hirsel dev link cut [DIR] [--json]` | Closes every relayed connection and clears both holds. |
 | `hirsel dev checkpoint NAME [DIR] [--json]` | Pauses the App at a clean cut, copies all its Stores, then reopens it. A completed copy replaces any earlier checkpoint with that name. |
 | `hirsel dev restore NAME [DIR] [--json]` | Reopens the App with the rows saved in checkpoint `NAME`. An unknown name returns `unknown_checkpoint` without pausing the host. |
-| `hirsel dev trace [DIR] [--state DIR] [--member KEY] [--json]` | Starts capture on the selected Place and prints its recent wire queries and `places.call` operations. |
-| `hirsel dev calls [DIR] [--state DIR] [--member KEY] [--json]` | Lists the wire queries and `places.call` operations captured by that Place since tracing began, up to its ring capacity. Each row includes the operation, arguments, caller, outcome, duration and Store head when those values were retained. |
-| `hirsel dev replay <SEQ\|last> [DIR] [--state DIR] [--member KEY] [--latest] [--json]` | Runs a captured wire query again at its recorded Store head and compares the result with the original. `--latest` uses the latest head instead. The reply names the mode, requested head and effective head. A captured `places.call` acts through the Place's live grants, so replay does not run it: it refuses with `granted_entry` and exits 1. |
+| `hirsel dev trace [DIR] [--state DIR] [--member KEY] [--json]` | Starts capture on the selected Place and prints its recent wire queries, transactions (`Transact` / `EventTx`), compute calls, and `places.call` operations. |
+| `hirsel dev calls [DIR] [--state DIR] [--member KEY] [--json]` | Lists the wire queries, transactions (`Transact` / `EventTx`), compute calls, and `places.call` operations captured by that Place since tracing began, up to its ring capacity. Each row includes the operation, arguments, caller, outcome, duration and Store head when those values were retained. |
+| `hirsel dev replay <SEQ\|last> [DIR] [--state DIR] [--member KEY] [--latest] [--json]` | Runs a captured wire query, transaction (`Transact` / `EventTx`), or compute call again at its recorded Store head without mutating the live Store or emitting live events, and compares the result with the original. `--latest` uses the latest head instead. The reply names the mode, requested head, effective head, and—for emitting `EventTx` writers—any would-be event emissions while enforcing registered event limits and feed declarations. A captured `places.call` acts through the Place's live grants, so replay does not run it: it refuses with `granted_entry` and exits 1. |
 | `hirsel dev wait [DIR] [--json]` | Waits for the edit selected at invocation. Exits 0 when it activates, 1 on a failed edit and 75 if the outcome cannot be observed. |
 | `hirsel status [DIR] --context dev [--ready] [--json]` | Reads the live session's current serving state. |
 | `hirsel dev stop [DIR] [--json]` | Stops the session for the selected package. |
@@ -3718,9 +3718,10 @@ With several, pass `--member KEY`. An omitted or unknown key in a multi-Place
 session lists all available keys. An unknown key also fails in a single-Place session.
 Use the App member key printed by dev or the [key of a Place started at run time](launch.md#the-dev-loop).
 
-Start tracing each Place before making calls. Wire queries and `places.call`
-operations share the selected Place's capture. Sequence numbers and `last` belong
-to that Place's capture. For example, run the first command, make a query on
+Start tracing each Place before making calls. Wire queries, transactions
+(`Transact` / `EventTx`), compute calls, and `places.call` operations share the
+selected Place's capture. Sequence numbers and `last` belong to that Place's
+capture. For example, run the first command, make a query or transaction on
 `hub`, then run the other two commands.
 
 ```sh
@@ -3729,8 +3730,8 @@ hirsel dev calls --state run-a --member hub
 hirsel dev replay last --state run-a --member hub
 ```
 
-With `--json`, trace emits one event per recorded query. Calls and replay return
-one result envelope each. The live Runner keeps its ring and query snapshots
+With `--json`, trace emits one event per recorded call. Calls and replay return
+one result envelope each. The live Runner keeps its ring and replay snapshots
 in memory. After it stops, `dev calls` without a member can still read an existing
 `.hirsel-dev/calls.ring` in the given directory. That file does not identify a
 member or contain the running Place's replay snapshots.

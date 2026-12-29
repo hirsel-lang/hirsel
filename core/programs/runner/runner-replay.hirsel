@@ -169,3 +169,345 @@ fn dev_query_replay[G: send, H: shareable + inert + send](
         "#\(plan.seq) \(plan.entry) \(dev_calls.mode_name(plan.mode)) requested_head=\(plan.requested_head) effective_head=\(plan.effective_head)\nrecorded \(before)\nreplayed \(after) (\(verdict))\n",
     )
 }
+
+fn dev_replay_store_error(take why: store.Error) -> String {
+    if let store.Foreign = why {
+        "the Store changed since capture"
+    } else if let store.Full(_) = why {
+        "replay exceeded store budget"
+    } else if let store.Limit(_) = why {
+        "replay exceeded store budget"
+    } else if let store.Conflict(msg) = why {
+        "replay conflict: \(msg)"
+    } else if let store.Unsupported(_) = why {
+        "replay snapshot is not supported"
+    } else {
+        "store replay failed"
+    }
+}
+
+fn dev_replay_outcome_error(outcome: Outcome) -> String {
+    let (_, take label, _) = dev_outcome_parts(outcome)
+    "replay did not return a result: \(label)"
+}
+
+fn dev_format_replay(
+    plan: dev_calls.Plan,
+    output: std.json.JsonPlan,
+    recorded: Bytes,
+    replayed_bytes: Bytes,
+    events: List[EmittedEvent],
+    json: bool,
+) -> Result[String, String] waits {
+    let same = replayed_bytes == recorded
+    let original = replay_value(output, recorded) ?=> |_| "cannot render recorded result"
+    let replayed = replay_value(output, replayed_bytes) ?=> |_| "cannot render replay result"
+    let before = string.from_utf8(take original) ?=> |_| "invalid recorded result"
+    let after = string.from_utf8(take replayed) ?=> |_| "invalid replay result"
+    if json {
+        let info = dev_calls.plan_json(plan)
+        let prefix = string.slice(info, 0, string.byte_len(info) - 1)
+        let mut out = "\(prefix),\"recorded\":\(before),\"replayed\":\(after),\"matches\":\(same)"
+        if !list.is_empty(events) {
+            string.push(mut out, ",\"events\":[")
+            for i in 0u64 .. list.len(events) {
+                if i > 0u64 {
+                    string.push(mut out, ",")
+                }
+                let ev = view events[i]
+                let topic_hex = std.hex.encode(ev.topic)
+                let payload_hex = std.hex.encode(ev.payload)
+                string.push(
+                    mut out, "{\"feed_id\":\(ev.feed_id),\"topic\":\(std.json.quote(topic_hex)),\"payload\":\(std.json.quote(payload_hex))}",
+                )
+            }
+            string.push(mut out, "]")
+        }
+        string.push(mut out, "}")
+        return Ok(take out)
+    }
+    let verdict = if same {
+        "matched"
+    } else {
+        "changed"
+    }
+    let mut out = "#\(plan.seq) \(plan.entry) \(dev_calls.mode_name(plan.mode)) requested_head=\(plan.requested_head) effective_head=\(plan.effective_head)\nrecorded \(before)\nreplayed \(after) (\(verdict))\n"
+    for ev in events {
+        let topic_hex = std.hex.encode(ev.topic)
+        let payload_hex = std.hex.encode(ev.payload)
+        string.push(mut out, "event feed=\(ev.feed_id) topic=\(topic_hex) payload=\(payload_hex)\n")
+    }
+    Ok(take out)
+}
+
+fn dev_head_replay[G: send, H: shareable + inert + send](
+    hd: Head[G, H],
+    take replay: DevHeadReplay,
+) -> Result[String, String] waits {
+    let call_kind: dev_calls.CallKind = match replay.kind {
+        DevRecordCompute => Compute,
+        DevRecordTransact => Transact,
+    }
+    let mode: dev_calls.Mode = if replay.latest {
+        Latest
+    } else {
+        Exact
+    }
+    let mut plan = dev_calls.Plan(
+        seq: replay.seq,
+        kind: call_kind,
+        entry: clone(replay.entry),
+        caller: clone(replay.caller_name),
+        args: clone(replay.args),
+        mode,
+        requested_head: replay.requested_head,
+        effective_head: replay.effective_head,
+    )
+    let current = store.snapshot(hd.db)
+    let Some(index) = registered_ordinal(hd.r, replay.state.key) else {
+        return Error("recorded call is no longer registered")
+    }
+    let Some(exported) = slot_exported_index(hd.r.t.rows[index]) else {
+        return Error("recorded call is no longer exported")
+    }
+    let description = view hd.r.t.exported[exported].described
+    let output = bind_shape(description.result) ?=> |_| "invalid call result schema"
+    match replay.kind {
+        DevRecordCompute => {
+            if let Some(orig) = view replay.state.at {
+                if store.snapshot_identity(orig) != store.snapshot_identity(current) {
+                    return Error("the Store changed since capture")
+                }
+            }
+            if replay.latest {
+                plan.effective_head = store.version(current)
+            }
+            let outcome = if let Some(make) = map.get(hd.r.compute_runs, replay.state.key) {
+                let run = (make)()
+                run(clone(plan.args))
+            } else if let Some(Compute(run)) = registered_adapter(hd.r, replay.state.key) {
+                run(clone(plan.args))
+            } else {
+                return Error("recorded compute entry is no longer registered")
+            }
+            let replayed_bytes = match take outcome {
+                Returned(take payload) => take payload,
+                Refused(why) => return Error(dev_replay_outcome_error(Refused(why))),
+                Failed(why) => return Error(dev_replay_outcome_error(Failed(why))),
+                Abandoned => return Error(dev_replay_outcome_error(Abandoned)),
+                InDoubt => return Error(dev_replay_outcome_error(InDoubt)),
+            }
+            dev_format_replay(
+                plan,
+                output,
+                replay.recorded,
+                replayed_bytes,
+                list.new(),
+                replay.json,
+            )
+        },
+        DevRecordTransact => {
+            let Some(orig) = view replay.state.at else {
+                return Error("call snapshot is no longer available")
+            }
+            if store.snapshot_identity(orig) != store.snapshot_identity(current) {
+                return Error("the Store changed since capture")
+            }
+            let snapshot = if replay.latest {
+                plan.effective_head = store.version(current)
+                clone(current)
+            } else {
+                if store.version(orig) != plan.effective_head {
+                    return Error("the Store changed since capture")
+                }
+                clone(orig)
+            }
+            let (
+                take outcome,
+                take events,
+            ): (Outcome, List[EmittedEvent]) = match registered_entry(hd.r, replay.state.key) {
+                Some(Checked(Transact(n, s, _, adapters))) => {
+                    let handles = arc.share(hd.h)
+                    let grant = clone(replay.state.grant)
+                    let caller = arc.share(replay.state.caller)
+                    let sent_by = replay.state.sent_by
+                    let arg = clone(plan.args)
+                    let out = if let Some(run) = adapters.local {
+                        let ran = store.replay_draft_at(
+                            hd.db,
+                            snapshot,
+                            Some(s),
+                            replay.state.at_ms,
+                            scoped fn(
+                                mut draft: store.BodyDraft,
+                                writes: store.WriteIndexes,
+                            ) -> Result[Outcome, Outcome] {
+                                if let Some(origin) = view grant {
+                                    store.bind_grant(mut draft, clone(origin))
+                                }
+                                run(mut draft, writes, handles, caller, sent_by, arg)
+                            },
+                        )
+                            ?=> dev_replay_store_error
+                        match take ran {
+                            Committed(store.Done(value: take v, ..)) => take v,
+                            Aborted(store.Undone(value: take v, ..)) => take v,
+                            Failed(Raised(causes)) => Failed(Raised(raised(causes))),
+                            Failed(Conflict(take name)) => Failed(Conflict(take name)),
+                            Failed(Drift(take reason)) => return Error("replay failed: \(reason)"),
+                            Refused(_) => Refused(Overloaded),
+                            Stopped(limit) => Failed(OutOfTime(limit.steps)),
+                        }
+                    } else {
+                        let serve = adapters.serve
+                        let ran = store.replay_draft_at(
+                            hd.db,
+                            snapshot,
+                            Some(s),
+                            replay.state.at_ms,
+                            scoped fn(
+                                mut draft: store.BodyDraft,
+                                writes: store.WriteIndexes,
+                            ) -> Result[Bytes, Bytes] {
+                                if let Some(origin) = view grant {
+                                    store.bind_grant(mut draft, clone(origin))
+                                }
+                                let bounded = bound bytes n {
+                                    serve(mut draft, writes, handles, caller, sent_by, arg)
+                                }
+                                match take bounded {
+                                    Ok(take res) => take res,
+                                    Error(cap) => {
+                                        let mut raw: Bytes = list.new()
+                                        let exhausted: Outcome = Failed(OutOfBytes(capacity_room(
+                                            cap,
+                                        )))
+                                        let _ = std.codec.encode(std.codec.of(), mut raw, exhausted)
+                                        Error(take raw)
+                                    },
+                                }
+                            },
+                        )
+                            ?=> dev_replay_store_error
+                        let out = match take ran {
+                            Committed(store.Done(value: take raw, ..)) => {
+                                let co: std.codec.Codec[Outcome] = std.codec.of()
+                                std.codec.decode(co, raw) ?=> |_| "cannot decode replay outcome"
+                            },
+                            Aborted(store.Undone(value: take raw, ..)) => {
+                                let co: std.codec.Codec[Outcome] = std.codec.of()
+                                std.codec.decode(co, raw) ?=> |_| "cannot decode replay outcome"
+                            },
+                            Failed(Raised(causes)) => Failed(Raised(raised(causes))),
+                            Failed(Conflict(take name)) => Failed(Conflict(take name)),
+                            Failed(Drift(take reason)) => return Error("replay failed: \(reason)"),
+                            Refused(_) => Refused(Overloaded),
+                            Stopped(limit) => Failed(OutOfTime(limit.steps)),
+                        }
+                        take out
+                    }
+                    (take out, list.new())
+                },
+                Some(WriterOwned(Participating(_, s, run))) => {
+                    let handles = arc.share(hd.h)
+                    let caller = arc.share(replay.state.caller)
+                    let sent_by = replay.state.sent_by
+                    let boot = replay.state.boot
+                    let session = clone(replay.state.session)
+                    let arg = clone(plan.args)
+                    let ran = store.replay_draft_at(
+                        hd.db,
+                        snapshot,
+                        Some(s),
+                        replay.state.at_ms,
+                        scoped fn(
+                            mut draft: store.BodyDraft,
+                            writes: store.WriteIndexes,
+                        ) -> Result[Outcome, Outcome] {
+                            (run.go)(
+                                mut draft,
+                                writes,
+                                handles,
+                                caller,
+                                sent_by,
+                                boot,
+                                session,
+                                arg,
+                            )
+                        },
+                    )
+                        ?=> dev_replay_store_error
+                    let out = match take ran {
+                        Committed(store.Done(value: take v, ..)) => take v,
+                        Aborted(store.Undone(value: take v, ..)) => take v,
+                        Failed(Raised(causes)) => Failed(Raised(raised(causes))),
+                        Failed(Conflict(take name)) => Failed(Conflict(take name)),
+                        Failed(Drift(take reason)) => return Error("replay failed: \(reason)"),
+                        Refused(_) => Refused(Overloaded),
+                        Stopped(limit) => Failed(OutOfTime(limit.steps)),
+                    }
+                    (take out, list.new())
+                },
+                Some(WriterOwned(Emitting(_, _, go))) => {
+                    let ran = (go.replay)(
+                        hd.db,
+                        snapshot,
+                        writer_directory(go),
+                        hd.h,
+                        clone(replay.state.caller),
+                        replay.state.sent_by,
+                        clone(replay.state.grant),
+                        replay.state.boot,
+                        clone(replay.state.session),
+                        replay.state.at_ms,
+                        clone(plan.args),
+                    )
+                        ?=> dev_replay_store_error
+                    match take ran {
+                        Committed(store.Done(value: (take out, take tail), ..)) => {
+                            let events = match take tail {
+                                Some(take head_emission) => event_sequence(take head_emission),
+                                None => list.new(),
+                            }
+                            (take out, take events)
+                        },
+                        Aborted(store.Undone(value: ReplayOutcome(take out), ..)) => {
+                            (take out, list.new())
+                        },
+                        Aborted(store.Undone(value: ReplayEncoding, ..)) => {
+                            return Error("replay failed: event encoding")
+                        },
+                        Aborted(store.Undone(value: ReplayUndeclared, ..)) => {
+                            return Error("replay failed: undeclared event")
+                        },
+                        Failed(Raised(causes)) => (Failed(Raised(raised(causes))), list.new()),
+                        Failed(Conflict(take name)) => (Failed(Conflict(take name)), list.new()),
+                        Failed(Drift(take reason)) => return Error("replay failed: \(reason)"),
+                        Refused(_) => (Refused(Overloaded), list.new()),
+                        Stopped(limit) => (Failed(OutOfTime(limit.steps)), list.new()),
+                    }
+                },
+                None
+                    | Some(
+                        runner.Checked(
+                            runner.Compute(..)
+                                | runner.Granted(..)
+                                | runner.Transact(..)
+                                | runner.Query(..)
+                                | Fenced(..)
+                                | runner.SessionQuery(..),
+                        )
+                            | runner.WriterOwned(runner.Participating(..) | runner.Emitting(..)),
+                    ) => return Error("recorded transaction is no longer registered"),
+            }
+            let replayed_bytes = match take outcome {
+                Returned(take payload) => take payload,
+                Refused(why) => return Error(dev_replay_outcome_error(Refused(why))),
+                Failed(why) => return Error(dev_replay_outcome_error(Failed(why))),
+                Abandoned => return Error(dev_replay_outcome_error(Abandoned)),
+                InDoubt => return Error(dev_replay_outcome_error(InDoubt)),
+            }
+            dev_format_replay(plan, output, replay.recorded, replayed_bytes, events, replay.json)
+        },
+    }
+}

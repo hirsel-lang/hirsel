@@ -790,10 +790,17 @@ pub type DevQueryRequest: codec + send {
     json: bool,
 }
 
-type DevInspection: send {
-    request: DevQueryRequest,
-    answer: Sender[Result[String, String]],
-}
+type DevInspection: send =
+    DevInspectRequest(request: DevQueryRequest, answer: Sender[Result[String, String]])
+    | DevReplayPrepareOp(request: DevQueryRequest, answer: Sender[DevReplayStep])
+    | DevReplayRunOp(replay: Box[DevHeadReplay], answer: Sender[Result[String, String]])
+    | DevRecordComputeOp(
+        caller: Caller,
+        key: Bytes,
+        arg: Bytes,
+        head_version: u64,
+        outcome: Outcome,
+    )
 
 /// A completed places.call on its way to the publisher's call ring. `head` is the Store
 /// version the Head prepared it at.
@@ -837,27 +844,160 @@ pub fn dev_query_answer(raw: Bytes) -> Result[String, String] {
     take decoded
 }
 
+type DevCallReplayState: send {
+    at: Option[store.Snapshot],
+    key: Arc[Bytes],
+    caller: Arc[Caller],
+    sent_by: Option[SessionId],
+    grant: Option[store.GrantOrigin],
+    boot: u64,
+    session: Bytes,
+    at_ms: u64,
+}
+
+fn clone_dev_replay_state(state: DevCallReplayState) -> DevCallReplayState {
+    DevCallReplayState(
+        at: clone(state.at),
+        key: arc.share(state.key),
+        caller: arc.share(state.caller),
+        sent_by: state.sent_by,
+        grant: clone(state.grant),
+        boot: state.boot,
+        session: clone(state.session),
+        at_ms: state.at_ms,
+    )
+}
+
+type DevRecordedKind: key + send = DevRecordTransact | DevRecordCompute
+
+type DevRecordedCall: send {
+    kind: DevRecordedKind,
+    entry: String,
+    caller: String,
+    head: u64,
+    returned: bool,
+    outcome: String,
+    duration_ms: u64,
+    args: Bytes,
+    result: Bytes,
+    replay: Option[DevCallReplayState],
+}
+
+type DevHeadReplay: send {
+    seq: u64,
+    kind: DevRecordedKind,
+    entry: String,
+    caller_name: String,
+    args: Bytes,
+    latest: bool,
+    requested_head: u64,
+    effective_head: u64,
+    state: DevCallReplayState,
+    recorded: Bytes,
+    json: bool,
+}
+
+fn clone_dev_head_replay(work: DevHeadReplay) -> DevHeadReplay {
+    DevHeadReplay(
+        seq: work.seq,
+        kind: work.kind,
+        entry: clone(work.entry),
+        caller_name: clone(work.caller_name),
+        args: clone(work.args),
+        latest: work.latest,
+        requested_head: work.requested_head,
+        effective_head: work.effective_head,
+        state: clone_dev_replay_state(work.state),
+        recorded: clone(work.recorded),
+        json: work.json,
+    )
+}
+
+type DevReplayStep: send = ReplayAnswer(Result[String, String]) | ReplayOnHead(Box[DevHeadReplay])
+
+type DevReplayPrepareWork: send {
+    request: DevQueryRequest,
+    answer: Sender[DevReplayStep],
+}
+
+fn dev_recording_active(flag: Option[Latest[bool]]) -> bool {
+    match flag {
+        Some(live) => latest.read(live),
+        None => false,
+    }
+}
+
+type DevPreCall {
+    before: store.Snapshot,
+    at_ms: u64,
+    start_ns: u64,
+}
+
+fn dev_capture_before[G: send, H: shareable + inert + send](hd: Head[G, H]) -> Option[DevPreCall] {
+    if !dev_recording_active(hd.ports.recording) {
+        return None
+    }
+    let clock = store.claim_clock(hd.db)
+    Some(DevPreCall(
+        before: store.snapshot(hd.db),
+        at_ms: host.wall_ms(clock),
+        start_ns: host.mono_ns(clock),
+    ))
+}
+
+fn dev_elapsed_ms(clock: Clock, start_ns: u64) -> u64 {
+    int.saturating_sub(host.mono_ns(clock), start_ns) / 1000000u64
+}
+
 fn dev_query_host(head: Sender[HeadInput], ask: u64, frame: Bytes) -> HostReply waits {
     let codec: std.codec.Codec[DevQueryRequest] = std.codec.of()
     let reply: Result[
         String,
         String,
     ] = match std.codec.decode(codec, list.slice(frame, 8, list.len(frame))) {
-        Ok(
-            request,
-        ) if request.session
-            != 0 => option.unwrap_or(
-            host_head(
+        Ok(request) if request.session != 0 => if request.command == "dev replay" {
+            let prepared = host_head(
                 head,
-                scoped fn(
-                    take answer: Sender[Result[String, String]],
-                ) -> Result[HeadInput, Capacity] {
+                scoped fn(take answer: Sender[DevReplayStep]) -> Result[HeadInput, Capacity] {
                     Ok(DevInspectCommand(box
-                        .new(DevInspection(request: clone(request), answer: take answer))))
+                        .new(DevReplayPrepareOp(request: clone(request), answer: take answer))))
                 },
-            ),
-            Error("dev publisher unavailable"),
-        ),
+            )
+            match take prepared {
+                Some(ReplayAnswer(take answer)) => take answer,
+                Some(
+                    ReplayOnHead(take work),
+                ) => option.unwrap_or(
+                    host_head(
+                        head,
+                        scoped fn(
+                            take answer: Sender[Result[String, String]],
+                        ) -> Result[HeadInput, Capacity] {
+                            Ok(DevInspectCommand(box
+                                .new(DevReplayRunOp(
+                                replay: box.new(clone_dev_head_replay(work)),
+                                answer: take answer,
+                            ))))
+                        },
+                    ),
+                    Error("dev head unavailable"),
+                ),
+                None => Error("dev publisher unavailable"),
+            }
+        } else {
+            option.unwrap_or(
+                host_head(
+                    head,
+                    scoped fn(
+                        take answer: Sender[Result[String, String]],
+                    ) -> Result[HeadInput, Capacity] {
+                        Ok(DevInspectCommand(box
+                            .new(DevInspectRequest(request: clone(request), answer: take answer))))
+                    },
+                ),
+                Error("dev publisher unavailable"),
+            )
+        },
         Ok(..) | Error(..) => Error("invalid dev query request"),
     }
     let note = DeskNote(
@@ -879,9 +1019,35 @@ type DevSnapshot {
     caller: Arc[Caller],
 }
 
+type DevCallSnapshot {
+    seq: u64,
+    state: DevCallReplayState,
+}
+
 type DevQueries {
     ring: dev_calls.Ring,
     snapshots: Deque[DevSnapshot],
+    call_snapshots: Deque[DevCallSnapshot],
+}
+
+fn dev_prune_snapshots(mut history: DevQueries) {
+    let first = if list.is_empty(history.ring.calls) {
+        history.ring.next_seq
+    } else {
+        history.ring.calls[0].seq
+    }
+    while let Some(front) = deque.front(history.snapshots) {
+        if front.seq >= first {
+            break
+        }
+        let _ = deque.pop_front(mut history.snapshots)
+    }
+    while let Some(front) = deque.front(history.call_snapshots) {
+        if front.seq >= first {
+            break
+        }
+        let _ = deque.pop_front(mut history.call_snapshots)
+    }
 }
 
 fn dev_query_record[G: send, H: shareable + inert + send](
@@ -954,17 +1120,7 @@ fn dev_query_record[G: send, H: shareable + inert + send](
             ),
         )
     }
-    let first = if list.is_empty(history.ring.calls) {
-        history.ring.next_seq
-    } else {
-        history.ring.calls[0].seq
-    }
-    while let Some(front) = deque.front(history.snapshots) {
-        if front.seq >= first {
-            break
-        }
-        let _ = deque.pop_front(mut history.snapshots)
-    }
+    dev_prune_snapshots(mut history)
 }
 
 fn dev_call_record(mut history: DevQueries, record: DevCallRecord) {
@@ -980,6 +1136,216 @@ fn dev_call_record(mut history: DevQueries, record: DevCallRecord) {
         record.args,
         record.result,
     )
+    dev_prune_snapshots(mut history)
+}
+
+fn dev_recorded_call(mut history: DevQueries, take record: DevRecordedCall) {
+    let DevRecordedCall(
+        kind: recorded_kind,
+        entry: take entry,
+        caller: take caller,
+        head,
+        returned,
+        outcome: take outcome,
+        duration_ms,
+        args: take args,
+        result: take result_bytes,
+        replay: take replay,
+    ) = take record
+    let kind: dev_calls.CallKind = match recorded_kind {
+        DevRecordTransact => Transact,
+        DevRecordCompute => Compute,
+    }
+    let seq = dev_calls.record_detail(
+        mut history.ring,
+        kind,
+        clone(entry),
+        clone(caller),
+        head,
+        returned,
+        outcome,
+        duration_ms,
+        clone(args),
+        clone(result_bytes),
+    )
+    if returned
+        && list.len(args) <= dev_calls.VALUE_LIMIT
+        && list.len(result_bytes) <= dev_calls.VALUE_LIMIT {
+        if let Some(take state) = take replay {
+            let receipt = dev_calls.Receipt(
+                call: seq,
+                session: history.ring.session,
+                lineage: history.ring.lineage,
+                entry: take entry,
+                caller: take caller,
+                args: take args,
+                result: take result_bytes,
+            )
+            dev_calls.record_receipt(mut history.ring, receipt)
+            deque.push_back(mut history.call_snapshots, DevCallSnapshot(seq, state: take state))
+        }
+    }
+    dev_prune_snapshots(mut history)
+}
+
+fn dev_outcome_parts(outcome: Outcome) -> (bool, String, Bytes) {
+    match outcome {
+        Returned(payload) => (true, "returned", clone(payload)),
+        Refused(NoEntry) => (false, "no_entry", list.new()),
+        Refused(NotAllowed) => (false, "not_allowed", list.new()),
+        Refused(Malformed(_)) => (false, "malformed", list.new()),
+        Refused(Deadline) => (false, "deadline", list.new()),
+        Refused(Overloaded) => (false, "overloaded", list.new()),
+        Refused(Budget(_)) => (false, "budget", list.new()),
+        Refused(RequestMismatch) => (false, "request_mismatch", list.new()),
+        Refused(HistoryUnavailable) => (false, "history_unavailable", list.new()),
+        Refused(StreamFuture(_)) => (false, "stream_future", list.new()),
+        Refused(Behind(_)) => (false, "behind", list.new()),
+        Refused(RoomMembershipQuota(..)) => (false, "room_membership_quota", list.new()),
+        Failed(OutOfTime(_)) => (false, "out_of_time", list.new()),
+        Failed(OutOfBytes(_)) => (false, "out_of_bytes", list.new()),
+        Failed(ReplyMax(_)) => (false, "reply_max", list.new()),
+        Failed(Raised(_)) => (false, "raised", list.new()),
+        Failed(Conflict(_)) => (false, "conflict", list.new()),
+        Failed(Gone) => (false, "gone", list.new()),
+        Abandoned => (false, "abandoned", list.new()),
+        InDoubt => (false, "in_doubt", list.new()),
+    }
+}
+
+fn dev_entry_path[G: send, H: shareable + inert + send](
+    r: Registry[G, H],
+    key: Bytes,
+) -> Option[String] {
+    let index = registered_ordinal(r, key)?
+    let exported = slot_exported_index(r.t.rows[index])?
+    let identity = view r.t.exported[exported].described.identity
+    result.ok(string.from_utf8(triggers.identity_path(identity)))
+}
+
+fn dev_caller_name(caller: Caller) -> String {
+    "\(caller.issuer):\(std.hex.encode(caller.subject))"
+}
+
+fn dev_record_transact[G: send, H: shareable + inert + send](
+    hd: Head[G, H],
+    key: Bytes,
+    caller: Caller,
+    arg: Bytes,
+    take before: store.Snapshot,
+    sent_by: Option[SessionId],
+    grant: Option[store.GrantOrigin],
+    boot: u64,
+    session: Bytes,
+    at_ms: u64,
+    duration_ms: u64,
+    outcome: Outcome,
+) {
+    let Some(take entry) = dev_entry_path(hd.r, key) else {
+        return
+    }
+    let (returned, take label, take result_bytes) = dev_outcome_parts(outcome)
+    let head_version = store.version(before)
+    let replay = if returned {
+        Some(DevCallReplayState(
+            at: Some(take before),
+            key: arc.new(clone(key)),
+            caller: arc.new(clone(caller)),
+            sent_by,
+            grant: clone(grant),
+            boot,
+            session: clone(session),
+            at_ms,
+        ))
+    } else {
+        None
+    }
+    let record = DevRecordedCall(
+        kind: DevRecordTransact,
+        entry: take entry,
+        caller: dev_caller_name(caller),
+        head: head_version,
+        returned,
+        outcome: take label,
+        duration_ms,
+        args: clone(arg),
+        result: take result_bytes,
+        replay: take replay,
+    )
+    let _ = try_input(hd.out, DevRecorded(box.new(take record)))
+}
+
+fn dev_record_encoded_transact[G: send, H: shareable + inert + send](
+    hd: Head[G, H],
+    key: Bytes,
+    caller: Caller,
+    arg: Bytes,
+    take before: store.Snapshot,
+    sent_by: Option[SessionId],
+    grant: Option[store.GrantOrigin],
+    at_ms: u64,
+    duration_ms: u64,
+    raw_outcome: Bytes,
+) {
+    let co: std.codec.Codec[Outcome] = std.codec.of()
+    let Ok(take outcome) = std.codec.decode(co, raw_outcome) else {
+        return
+    }
+    dev_record_transact(
+        hd,
+        key,
+        caller,
+        arg,
+        take before,
+        sent_by,
+        grant,
+        0u64,
+        list.new(),
+        at_ms,
+        duration_ms,
+        outcome,
+    )
+}
+
+fn dev_record_compute_head[G: send, H: shareable + inert + send](
+    hd: Head[G, H],
+    caller: Caller,
+    key: Bytes,
+    arg: Bytes,
+    head_version: u64,
+    outcome: Outcome,
+) {
+    let Some(take entry) = dev_entry_path(hd.r, key) else {
+        return
+    }
+    let (returned, take label, take result_bytes) = dev_outcome_parts(outcome)
+    let replay = if returned {
+        Some(DevCallReplayState(
+            at: Some(store.snapshot(hd.db)),
+            key: arc.new(clone(key)),
+            caller: arc.new(clone(caller)),
+            sent_by: None,
+            grant: None,
+            boot: 0u64,
+            session: list.new(),
+            at_ms: 0u64,
+        ))
+    } else {
+        None
+    }
+    let record = DevRecordedCall(
+        kind: DevRecordCompute,
+        entry: take entry,
+        caller: dev_caller_name(caller),
+        head: head_version,
+        returned,
+        outcome: take label,
+        duration_ms: 0u64,
+        args: clone(arg),
+        result: take result_bytes,
+        replay: take replay,
+    )
+    let _ = try_input(hd.out, DevRecorded(box.new(take record)))
 }
 
 const DEV_VIEW_WORK_DEFAULT_CAPACITY: u64 = 64u64
@@ -1372,21 +1738,32 @@ fn dev_query_inspect[G: send, H: shareable + inert + send](
     mut b: Board[G, H],
     request: DevQueryRequest,
 ) -> Result[String, String] waits {
+    match dev_query_inspect_step(mut capture, mut b, request) {
+        ReplayAnswer(take answer) => take answer,
+        ReplayOnHead(_) => Error("write replay requires the serving Head"),
+    }
+}
+
+fn dev_query_inspect_step[G: send, H: shareable + inert + send](
+    mut capture: Option[Box[DevQueries]],
+    mut b: Board[G, H],
+    request: DevQueryRequest,
+) -> DevReplayStep waits {
     if request.command == "dev trace" && request.selector == "off" {
         if let Some(history) = view capture {
             if history.ring.session != request.session {
-                return Error("dev session changed")
+                return ReplayAnswer(Error("dev session changed"))
             }
         }
         capture = None
         b.subs.view_work = None
-        return Ok(
+        return ReplayAnswer(Ok(
             if request.json {
                 "{\"recording\":false}\n"
             } else {
                 "Query capture stopped.\n"
             },
-        )
+        ))
     }
     if request.command == "dev trace" {
         if let Some(history) = view capture {
@@ -1397,63 +1774,121 @@ fn dev_query_inspect[G: send, H: shareable + inert + send](
         }
     }
     if request.command == "dev trace" && option.is_none(capture) {
-        let view_cap = parse_dev_view_capacity(request.selector)?
-        let ring = dev_calls.open(request.session, 524288, 16, 524288) ?=> |why| clone(why.message)
-        capture = Some(box.new(DevQueries(ring: take ring, snapshots: deque.new())))
+        let view_cap = match parse_dev_view_capacity(request.selector) {
+            Ok(cap) => cap,
+            Error(take why) => return ReplayAnswer(Error(take why)),
+        }
+        let ring = match dev_calls.open(request.session, 524288, 16, 524288) {
+            Ok(take r) => take r,
+            Error(why) => return ReplayAnswer(Error(clone(why.message))),
+        }
+        capture = Some(box
+            .new(DevQueries(ring: take ring, snapshots: deque.new(), call_snapshots: deque.new())))
         b.subs.view_work = Some(box.new(dev_view_work_open(view_cap)))
     }
     if let Some(mut active) = capture {
         active.ring.head = published_version(b.base)
     }
     let Some(history) = view capture else {
-        return Error("run hirsel dev trace before making a query to start capture")
+        return ReplayAnswer(Error("run hirsel dev trace before making a query to start capture"))
     }
     if history.ring.session != request.session {
-        return Error("dev session changed")
+        return ReplayAnswer(Error("dev session changed"))
     }
     if request.command == "dev trace" {
-        return Ok(dev_query_trace(history.ring, b.subs.view_work, request.json))
+        return ReplayAnswer(Ok(dev_query_trace(history.ring, b.subs.view_work, request.json)))
     }
     if request.command == "dev calls" {
-        return Ok(
+        return ReplayAnswer(Ok(
             if request.json {
                 dev_calls.calls_json(history.ring)
             } else {
                 dev_calls.calls_text(history.ring)
             },
-        )
+        ))
     }
     if request.command == "dev views" {
         let Some(work) = view b.subs.view_work else {
-            return Error("run hirsel dev trace before making a query to start capture")
+            return ReplayAnswer(Error(
+                "run hirsel dev trace before making a query to start capture",
+            ))
         }
-        return Ok(
+        return ReplayAnswer(Ok(
             if request.json {
                 dev_views_json(history.ring.session, history.ring.head, work)
             } else {
                 dev_views_text(history.ring.session, history.ring.head, work)
             },
-        )
+        ))
     }
     if request.command != "dev replay" {
-        return Error("expected dev trace, calls, views or replay")
+        return ReplayAnswer(Error("expected dev trace, calls, views or replay"))
     }
     let Some(selector) = dev_calls.parse_selector(request.selector) else {
-        return Error("expected a positive call sequence number or last")
+        return ReplayAnswer(Error("expected a positive call sequence number or last"))
     }
-    let plan = dev_calls.resolve(history.ring, selector, request.latest)
-        ?=> |why| "\(why.code): \(why.message)"
-    for i in 0u64 .. deque.len(history.snapshots) {
-        let held = option.unwrap(deque.get(history.snapshots, i))
-        if held.seq == plan.seq {
-            for c in history.ring.calls {
-                if c.seq == plan.seq {
-                    return dev_query_replay(b, held, plan, c.result, request.json)
+    let plan = match dev_calls.resolve(history.ring, selector, request.latest) {
+        Ok(take p) => take p,
+        Error(why) => return ReplayAnswer(Error("\(why.code): \(why.message)")),
+    }
+    match plan.kind {
+        Query => {
+            for i in 0u64 .. deque.len(history.snapshots) {
+                let held = option.unwrap(deque.get(history.snapshots, i))
+                if held.seq == plan.seq {
+                    for c in history.ring.calls {
+                        if c.seq == plan.seq {
+                            return ReplayAnswer(dev_query_replay(
+                                b,
+                                held,
+                                plan,
+                                c.result,
+                                request.json,
+                            ))
+                        }
+                    }
                 }
             }
-        }
+            ReplayAnswer(Error("query snapshot is no longer available"))
+        },
+        Transact | Compute => {
+            let kind = match plan.kind {
+                Compute => DevRecordCompute,
+                Transact | Query | Granted => DevRecordTransact,
+            }
+            let latest = match plan.mode {
+                Latest => true,
+                Exact => false,
+            }
+            for i in 0u64 .. deque.len(history.call_snapshots) {
+                let held = option.unwrap(deque.get(history.call_snapshots, i))
+                if held.seq == plan.seq {
+                    for c in history.ring.calls {
+                        if c.seq == plan.seq {
+                            return ReplayOnHead(box
+                                .new(DevHeadReplay(
+                                seq: plan.seq,
+                                kind,
+                                entry: clone(plan.entry),
+                                caller_name: clone(plan.caller),
+                                args: clone(plan.args),
+                                latest,
+                                requested_head: plan.requested_head,
+                                effective_head: plan.effective_head,
+                                state: clone_dev_replay_state(held.state),
+                                recorded: clone(c.result),
+                                json: request.json,
+                            )))
+                        }
+                    }
+                }
+            }
+            ReplayAnswer(Error("call snapshot is no longer available"))
+        },
+        Granted => ReplayAnswer(Error(
+            "granted_entry: replay did not run call \(plan.seq): \(plan.entry) holds this Place's live grants",
+        )),
     }
-    Error("query snapshot is no longer available")
 }
 
 fn dev_query_trace(ring: dev_calls.Ring, views: Option[Box[DevViewWork]], json: bool) -> String {

@@ -94,6 +94,7 @@ fn rerun_parked[G: send, H: shareable + inert + send](
             continue
         }
         note_held_park(span, CALL_UNPARK, facts)
+        let dev_before = dev_capture_before(hd)
         let run: HeadRun[store.Parked] = match registered_entry(hd.r, q.key) {
             Some(Checked(Transact(_, _, _, go))) => {
                 let handles = arc.share(hd.h)
@@ -127,7 +128,14 @@ fn rerun_parked[G: send, H: shareable + inert + send](
         match take run {
             Ran(
                 take ran,
-            ) => settle_served(mut hd, take q, take ran, restore_option_span(take span), facts)?,
+            ) => settle_served(
+                mut hd,
+                take q,
+                take ran,
+                restore_option_span(take span),
+                facts,
+                take dev_before,
+            )?,
             Emits(take parked) => resume_event(mut hd, take q, take parked)?,
             Unlisted(_) => fail("runner: a parked call's entry is registered"),
         }
@@ -180,6 +188,7 @@ fn execute_with_ordinal[G: send, H: shareable + inert + send](
     } else {
         CallFacts(entry: 0xFFFFFFFFu32, arg_bytes: 0u64, deadline: 0u64)
     }
+    let dev_before = dev_capture_before(hd)
     let run: HeadRun[store.Completion] = match ordinal_entry(hd.r, ordinal) {
         Some(Checked(Transact(n, s, _, go))) => {
             let trace = match hd.tel.t {
@@ -222,7 +231,7 @@ fn execute_with_ordinal[G: send, H: shareable + inert + send](
             ) => Unlisted(store.untried(take complete)),
     }
     match take run {
-        Ran(take ran) => settle_served(mut hd, take q, take ran, take span, facts),
+        Ran(take ran) => settle_served(mut hd, take q, take ran, take span, facts, take dev_before),
         Emits(take pending) => execute_event(mut hd, take q, take pending),
         Unlisted(take pending_run) => reply_only(mut hd, take q, take pending_run, Failed(Gone)),
     }
@@ -236,15 +245,44 @@ fn settle_served[G: send, H: shareable + inert + send](
     take ran: Result[store.Served, store.ServeError],
     take span: Option[CallSpan],
     facts: CallFacts,
+    take dev_before: Option[DevPreCall],
 ) -> Result[(), store.Error] waits {
     match take ran {
         Ok(Committed(take receipt)) => {
+            if let Some(DevPreCall(before: take before, at_ms, start_ns)) = take dev_before {
+                dev_record_encoded_transact(
+                    hd,
+                    q.key,
+                    q.caller,
+                    q.arg,
+                    take before,
+                    reply_session(hd.r, q.origin),
+                    delivery_grant(q.origin),
+                    at_ms,
+                    dev_elapsed_ms(store.claim_clock(hd.db), start_ns),
+                    receipt.reply,
+                )
+            }
             let version = answered_version(mut hd, take q, take receipt)?
             if option.is_some(hd.tel.t) {
                 end_call(hd.tel.t, take span, facts, Returned, 0, version)
             }
         },
         Ok(Kept(take receipt)) => {
+            if let Some(DevPreCall(before: take before, at_ms, start_ns)) = take dev_before {
+                dev_record_encoded_transact(
+                    hd,
+                    q.key,
+                    q.caller,
+                    q.arg,
+                    take before,
+                    reply_session(hd.r, q.origin),
+                    delivery_grant(q.origin),
+                    at_ms,
+                    dev_elapsed_ms(store.claim_clock(hd.db), start_ns),
+                    receipt.reply,
+                )
+            }
             let _ = answered_version(mut hd, take q, take receipt)?
             if option.is_some(hd.tel.t) {
                 end_call(hd.tel.t, take span, facts, Returned, 0, 0)
@@ -252,7 +290,24 @@ fn settle_served[G: send, H: shareable + inert + send](
         },
         Ok(Failed(take pending_run, stop)) => {
             let (tag, number) = stop_tag(stop)
-            reply_only(mut hd, take q, take pending_run, failed_stop(stop)?)?
+            let outcome = failed_stop(stop)?
+            if let Some(DevPreCall(before: take before, at_ms, start_ns)) = take dev_before {
+                dev_record_transact(
+                    hd,
+                    q.key,
+                    q.caller,
+                    q.arg,
+                    take before,
+                    reply_session(hd.r, q.origin),
+                    delivery_grant(q.origin),
+                    0u64,
+                    list.new(),
+                    at_ms,
+                    dev_elapsed_ms(store.claim_clock(hd.db), start_ns),
+                    outcome,
+                )
+            }
+            reply_only(mut hd, take q, take pending_run, take outcome)?
             if option.is_some(hd.tel.t) {
                 end_call(hd.tel.t, take span, facts, tag, number, 0)
             }
@@ -619,6 +674,19 @@ fn execute_local[G: send, H: shareable + inert + send](
         reserve_event_turn(mut hd, key)?
     }
     let mut emitted: Option[(store.Snapshot, Arc[Emission])] = None
+    let dev_before = dev_capture_before(hd)
+    let recorded_arg = if option.is_some(dev_before) {
+        clone(arg)
+    } else {
+        list.new()
+    }
+    let recorded_grant = if option.is_some(dev_before) {
+        delivery_grant(origin)
+    } else {
+        None
+    }
+    let mut recorded_boot = 0u64
+    let mut recorded_session: Bytes = list.new()
     let (take outcome, ticket): (Outcome, Option[store.Ticket]) = if closed {
         (Refused(Overloaded), None)
     } else if fenced || front_withdrawn(origin) {
@@ -653,6 +721,10 @@ fn execute_local[G: send, H: shareable + inert + send](
                 }
                 // H6: one read per logical call. Store retries inside `run` reuse it.
                 let stamp = std.clock.boot_ns(store.claim_clock(hd.db))
+                if option.is_some(dev_before) {
+                    recorded_boot = stamp
+                    recorded_session = clone(session)
+                }
                 let handles = arc.share(hd.h)
                 store.run_draft_scoped(
                     mut hd.db,
@@ -672,6 +744,10 @@ fn execute_local[G: send, H: shareable + inert + send](
                         return Error(Missing("takeover session"))
                     }
                     let stamp = std.clock.boot_ns(store.claim_clock(hd.db))
+                    if option.is_some(dev_before) {
+                        recorded_boot = stamp
+                        recorded_session = clone(session)
+                    }
                     (go.local)(
                         mut hd.db,
                         writer_directory(go),
@@ -745,6 +821,22 @@ fn execute_local[G: send, H: shareable + inert + send](
         option.is_some(stage.worker),
         flight_deadline(outcome),
     )
+    if let Some(DevPreCall(before: take before, at_ms, start_ns)) = take dev_before {
+        dev_record_transact(
+            hd,
+            key,
+            caller,
+            recorded_arg,
+            take before,
+            sent_by,
+            recorded_grant,
+            recorded_boot,
+            recorded_session,
+            at_ms,
+            dev_elapsed_ms(store.claim_clock(hd.db), start_ns),
+            outcome,
+        )
+    }
     let tail = match take emitted {
         Some((take before, take surviving)) => {
             seal_before_events(mut hd, take before)
@@ -1824,6 +1916,16 @@ fn run_local_in_turn[G: send, H: shareable + inert + send](
             t
         },
     }
+    let dev_before = if dev_recording_active(hd.ports.recording) {
+        if store.turn_batch_active(hd.db) {
+            flush_queued_batch(mut hd, mut queued_batch)
+            store.flush_turn_batch(mut hd.db)?
+            turn_now = None
+        }
+        dev_capture_before(hd)
+    } else {
+        None
+    }
     let (
         take outcome,
         ticket,
@@ -1900,6 +2002,29 @@ fn run_local_in_turn[G: send, H: shareable + inert + send](
         option.is_some(stage.worker),
         flight_deadline(outcome),
     )
+    if let Some(DevPreCall(before: take before, at_ms, start_ns)) = take dev_before {
+        if let Some(ordinal) = entry.ordinal {
+            let key = view hd.r.t.rows[ordinal].key
+            let grant = match front {
+                Some(origin) => delivery_grant(origin),
+                None => None,
+            }
+            dev_record_transact(
+                hd,
+                key,
+                q.caller,
+                q.arg,
+                take before,
+                sent_by,
+                grant,
+                0u64,
+                list.new(),
+                at_ms,
+                dev_elapsed_ms(store.claim_clock(hd.db), start_ns),
+                outcome,
+            )
+        }
+    }
     if let Some(written) = ticket {
         hd.last = Some(written)
     }
@@ -2215,6 +2340,16 @@ fn begin_ordered_in_turn[G: send, H: shareable + inert + send](
     }
     let mut span: Option[CallSpan] = None
     let mut facts = CallFacts(entry: 0xFFFFFFFFu32, arg_bytes: 0u64, deadline: 0u64)
+    let dev_before = if dev_recording_active(hd.ports.recording) {
+        if store.turn_batch_active(hd.db) {
+            flush_queued_batch(mut hd, mut queued_batch)
+            store.flush_turn_batch(mut hd.db)?
+            turn_now = None
+        }
+        dev_capture_before(hd)
+    } else {
+        None
+    }
     let served = {
         let Some(Checked(Transact(n, s, _, go))) = ordinal_entry(hd.r, ordinal) else {
             flush_queued_batch(mut hd, mut queued_batch)
@@ -2268,6 +2403,24 @@ fn begin_ordered_in_turn[G: send, H: shareable + inert + send](
     }
     match take served {
         Ok(TurnCommitted(store.Receipt(ticket, reply: take raw), version)) => {
+            if let Some(DevPreCall(before: take before, at_ms, start_ns)) = take dev_before {
+                let sent_by = match view queue.session {
+                    Some(work) => hooked_session(hd.r, Some(work.id)),
+                    None => None,
+                }
+                dev_record_encoded_transact(
+                    hd,
+                    q.key,
+                    q.caller,
+                    q.arg,
+                    take before,
+                    sent_by,
+                    None,
+                    at_ms,
+                    dev_elapsed_ms(store.claim_clock(hd.db), start_ns),
+                    raw,
+                )
+            }
             stage_turn_queue_reply(
                 mut hd,
                 mut queued_batch,
@@ -2282,6 +2435,24 @@ fn begin_ordered_in_turn[G: send, H: shareable + inert + send](
             }
         },
         Ok(TurnKept(store.Receipt(ticket, reply: take raw), version)) => {
+            if let Some(DevPreCall(before: take before, at_ms, start_ns)) = take dev_before {
+                let sent_by = match view queue.session {
+                    Some(work) => hooked_session(hd.r, Some(work.id)),
+                    None => None,
+                }
+                dev_record_encoded_transact(
+                    hd,
+                    q.key,
+                    q.caller,
+                    q.arg,
+                    take before,
+                    sent_by,
+                    None,
+                    at_ms,
+                    dev_elapsed_ms(store.claim_clock(hd.db), start_ns),
+                    raw,
+                )
+            }
             stage_turn_queue_reply(
                 mut hd,
                 mut queued_batch,
@@ -2299,12 +2470,28 @@ fn begin_ordered_in_turn[G: send, H: shareable + inert + send](
             flush_queued_batch(mut hd, mut queued_batch)
             store.flush_turn_batch(mut hd.db)?
             let (tag, number) = stop_tag(stop)
-            reply_only(
-                mut hd,
-                retain_turn_request(q, mut kept),
-                take pending_run,
-                failed_stop(stop)?,
-            )?
+            let outcome = failed_stop(stop)?
+            if let Some(DevPreCall(before: take before, at_ms, start_ns)) = take dev_before {
+                let sent_by = match view queue.session {
+                    Some(work) => hooked_session(hd.r, Some(work.id)),
+                    None => None,
+                }
+                dev_record_transact(
+                    hd,
+                    q.key,
+                    q.caller,
+                    q.arg,
+                    take before,
+                    sent_by,
+                    None,
+                    0u64,
+                    list.new(),
+                    at_ms,
+                    dev_elapsed_ms(store.claim_clock(hd.db), start_ns),
+                    outcome,
+                )
+            }
+            reply_only(mut hd, retain_turn_request(q, mut kept), take pending_run, take outcome)?
             if has_sink {
                 end_call(hd.tel.t, take span, facts, tag, number, 0)
             }
