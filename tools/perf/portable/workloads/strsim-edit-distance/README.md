@@ -8,7 +8,7 @@ similarity functions. Suggestions exercise the same data in the untimed oracle.
 
 The [Hirsel driver](hirsel/main.hirsel) builds the unmodified `strsim.hirsel`,
 `suggest.hirsel` and `fuzzy.hirsel` from
-[hirsel-lang/strsim at e3e90ab4](https://github.com/hirsel-lang/strsim/tree/e3e90ab4f292bf0493adbf4a487fc8d4d1c644b3)
+[hirsel-lang/strsim at 9d41a595](https://github.com/hirsel-lang/strsim/tree/9d41a5954814636d88be194a55e838627a475041)
 as one module. The fuzzy matcher file supplies the shared ASCII check.
 See [LICENSE](LICENSE) and [NOTICES.md](NOTICES.md).
 
@@ -55,6 +55,40 @@ keeps distances at most three and orders distinct results by distance then
 Unicode scalar order. Ties cross the eighth place. All 64 ranked results
 matched byte for byte and `best_match` agreed with the first result for all
 eight queries.
+
+## Jaro–Winkler and Levenshtein at `9d41a595`
+
+Jaro skips the common prefix while preserving the original match window.
+It reuses the edit-distance masks for short Unicode strings and indexes
+longer ones by compact scalar IDs. Myers Levenshtein sums the signed
+differences in the last column with population counts once per word.
+
+On a quiet Core i9-13900 P-core (`taskset -c 0`), five interleaved
+pairs followed one warmup pair. Times are medians for the listed passes
+over all 16,384 pairs. Ratios are median within-pair changes from
+`e3e90ab4` to `9d41a595`. RapidFuzz ran separately on the same core,
+also with one warmup and five samples.
+
+| Kernel | Passes | Before ms | After ms | RapidFuzz ms | Time | Instructions | Cycles |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Jaro–Winkler | 4 | 78.723 | 57.431 | 46.861 | 0.7285× | 0.7487× | 0.7283× |
+| Levenshtein | 8 | 156.517 | 140.363 | 107.598 | 0.8963× | 0.9300× | 0.8965× |
+
+Both Hirsel builds used release mode, x86-64-v3 and shared self-host kit
+`6ceb70bdeb91ae8cd796d9d9a77a6328f0fe34a1`. ASLR was disabled.
+All 36 processes reported 100% P-core coverage and `cpu_atom` as
+`<not counted>`. Both engines repeated their frozen timed digests. The
+single-pass oracle matched all three integer distances and 64 ranked
+results exactly.
+Jaro–Winkler's largest absolute difference was `1.1102230246251565e-16`.
+
+The multiword ASCII loop accounted for 33.5% of Levenshtein's sampled cycles
+in a separate profile. It [reads two rows](https://github.com/hirsel-lang/strsim/blob/9d41a5954814636d88be194a55e838627a475041/strsim.hirsel#L254-L255)
+whose lengths equal the loop bound. [filled-row-loop-bounds](../../../mine/veins/filled-row-loop-bounds/)
+isolates the extra bounds branch before each word. GCC 15.2 walks the
+filled row directly. Seven pairs per size gave Hirsel/GCC counter slopes
+of **1.119× instructions** and **1.509× cycles**. All three outputs
+matched and each changed when the input carry bit was flipped.
 
 ## Bit-parallel unrestricted Damerau at `e3e90ab4`
 
