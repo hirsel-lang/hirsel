@@ -1352,7 +1352,14 @@ type ByteCpu {
     sf: bool,
     of: bool,
     jumps: u64,
+    pc: u64,
+    // An address other threads use, how often this one reached it, and whether it holds the lock.
+    shared: u64,
+    touched: u64,
+    locked: bool,
 }
+
+const BYTE_TOP: u64 = (1u64 << 40) - 8
 
 const BYTE_END: u64 = 0x5E17
 
@@ -1420,7 +1427,7 @@ fn byte_field(c: ByteCpu, m: member.Member, base: u64, rex: u64, mut pc: u64) ->
     (reg, AtAddress(at))
 }
 
-fn byte_get(c: ByteCpu, m: member.Member, base: u64, f: ByteField, size: u64) -> u64 {
+fn byte_get(mut c: ByteCpu, m: member.Member, base: u64, f: ByteField, size: u64) -> u64 {
     match f {
         AtReg(r) => byte_low(c.r[r], size),
         AtAddress(at) => {
@@ -1428,6 +1435,9 @@ fn byte_get(c: ByteCpu, m: member.Member, base: u64, f: ByteField, size: u64) ->
                 return byte_number(m, at - base, size)
             }
             assert(at % 8 == 0)
+            if at == c.shared {
+                c.touched += 1
+            }
             let Some(x) = ir.map_get(c.stack, at) else {
                 fail("x86-64 read \(at), which nothing wrote")
             }
@@ -1443,7 +1453,10 @@ fn byte_put(mut c: ByteCpu, f: ByteField, size: u64, x: u64) {
             c.r[r] = byte_low(x, size)
         }
         AtAddress(at) => {
-            assert(size == 8 && at % 8 == 0 && at >= c.r[4])
+            assert(size == 8 && at % 8 == 0 && (at >= c.r[4] || at == c.shared))
+            if at == c.shared {
+                c.touched += 1
+            }
             ir.map_insert(mut c.stack, at, x)
         }
     }
@@ -1500,6 +1513,17 @@ fn byte_run_call(
     args: List[u64],
     by_address: bool,
 ) -> (u64, u64, u64) {
+    let mut c = byte_start(args)
+    c.pc = m.sections[0].start
+    for _ in 0u64 .. 20000 {
+        if byte_step(mut c, m, base, by_address) {
+            return (c.r[0], c.r[2], c.jumps)
+        }
+    }
+    fail("x86-64 ran on")
+}
+
+fn byte_start(args: List[u64]) -> ByteCpu {
     let mut regs: List[u64] = []
     for r in 0u64 .. 16 {
         ir.push(mut regs, 0xDEAD_0000_0000_0000 + r)
@@ -1507,8 +1531,7 @@ fn byte_run_call(
     for i in 0u64 .. list.len(args) {
         regs[int.widen(machine.arg_reg(i))] = args[i]
     }
-    let top = (1u64 << 40) - 8
-    regs[4] = top
+    regs[4] = BYTE_TOP
     let mut c = ByteCpu(
         r: take regs,
         stack: map.new(),
@@ -1517,218 +1540,266 @@ fn byte_run_call(
         sf: false,
         of: false,
         jumps: 0,
+        pc: 0,
+        shared: BYTE_END,
+        touched: 0,
+        locked: false,
     )
-    ir.map_insert(mut c.stack, top, BYTE_END)
-    let kept: List[u64] = [3, 5, 12, 13, 14, 15]
-    let lost: List[u64] = [1, 6, 7, 8, 9, 10, 11]
-    let end = m.sections[0].start + m.sections[0].len
-    let mut pc = m.sections[0].start
-    for _ in 0u64 .. 20000 {
-        if pc >= end {
-            fail("x86-64 left its code at \(pc)")
-        }
-        let mut rex = 0u64
-        let mut b = byte_number(m, pc, 1)
+    ir.map_insert(mut c.stack, BYTE_TOP, BYTE_END)
+    c
+}
+
+// Run one instruction. True once the member has returned.
+fn byte_step(mut c: ByteCpu, m: member.Member, base: u64, by_address: bool) -> bool {
+    let mut pc = c.pc
+    let touched = c.touched
+    if pc < m.sections[0].start || pc >= m.sections[0].start + m.sections[0].len {
+        fail("x86-64 left its code at \(pc)")
+    }
+    let mut rex = 0u64
+    let mut b = byte_number(m, pc, 1)
+    pc += 1
+    if b == 0xF0 {
+        c.locked = true
+        b = byte_number(m, pc, 1)
         pc += 1
-        if b == 0x66 {
-            b = byte_number(m, pc, 1)
-            pc += 1
-            assert(b == 0x90 || b == 0x0F && byte_number(m, pc, 1) == 0x1F)
-        }
-        if b & 0xF0 == 0x40 {
-            rex = b
-            b = byte_number(m, pc, 1)
-            pc += 1
-        }
-        let size: u64 = if rex & 8 != 0 {
-            8
+        assert(b == 0x49 && (byte_number(m, pc, 1) == 0x83 || byte_number(m, pc, 2) == 0xB10F))
+    }
+    if b == 0x66 {
+        b = byte_number(m, pc, 1)
+        pc += 1
+        assert(b == 0x90 || b == 0x0F && byte_number(m, pc, 1) == 0x1F)
+    }
+    if b & 0xF0 == 0x40 {
+        rex = b
+        b = byte_number(m, pc, 1)
+        pc += 1
+    }
+    let size: u64 = if rex & 8 != 0 {
+        8
+    } else {
+        4
+    }
+    if b < 0x3C && (b & 7 == 1 || b & 7 == 3) {
+        let (reg, f) = byte_field(c, m, base, rex, mut pc)
+        let x = byte_get(mut c, m, base, f, size)
+        let into = b & 7 == 3
+        let r = if into {
+            byte_arith(mut c, b >> 3, c.r[reg], x, size)
         } else {
-            4
+            byte_arith(mut c, b >> 3, x, c.r[reg], size)
         }
-        if b < 0x3C && (b & 7 == 1 || b & 7 == 3) {
-            let (reg, f) = byte_field(c, m, base, rex, mut pc)
-            let x = byte_get(c, m, base, f, size)
-            let into = b & 7 == 3
-            let r = if into {
-                byte_arith(mut c, b >> 3, c.r[reg], x, size)
-            } else {
-                byte_arith(mut c, b >> 3, x, c.r[reg], size)
-            }
-            if b >> 3 != 7 {
-                byte_put(
-                    mut c,
-                    if into {
-                        AtReg(reg)
-                    } else {
-                        f
-                    },
-                    size,
-                    r,
-                )
-            }
-        } else if b >= 0x50 && b < 0x58 {
-            let x = c.r[(b & 7) | ((rex & 1) << 3)]
-            c.r[4] -= 8
-            ir.map_insert(mut c.stack, c.r[4], x)
-        } else if b >= 0x58 && b < 0x60 {
-            c.r[(b & 7) | ((rex & 1) << 3)] = byte_get(c, m, base, AtAddress(c.r[4]), 8)
-            c.r[4] += 8
-        } else if b == 0x63 {
-            let (reg, f) = byte_field(c, m, base, rex, mut pc)
-            if let AtAddress(at) = f && (size != 8 || at % 4 != 0) {
-                fail("x86-64 table entry at \(at)")
-            }
-            c.r[reg] = byte_signed(byte_get(c, m, base, f, 4), 4)
-        } else if b == 0x81 || b == 0x83 {
-            let (op, f) = byte_field(c, m, base, rex & ~4u64, mut pc)
-            let wide: u64 = if b == 0x81 {
-                4
-            } else {
-                1
-            }
-            let y = byte_signed(byte_number(m, pc, wide), wide)
-            pc += wide
-            let r = byte_arith(mut c, op, byte_get(c, m, base, f, size), y, size)
-            if op != 7 {
-                byte_put(mut c, f, size, r)
-            }
-        } else if b == 0x85 {
-            let (reg, f) = byte_field(c, m, base, rex, mut pc)
-            let _ = byte_arith(mut c, 4, byte_get(c, m, base, f, size), c.r[reg], size)
-        } else if b == 0x89 {
-            let (reg, f) = byte_field(c, m, base, rex, mut pc)
-            byte_put(mut c, f, size, c.r[reg])
-        } else if b == 0x8B {
-            let (reg, f) = byte_field(c, m, base, rex, mut pc)
-            c.r[reg] = byte_get(c, m, base, f, size)
-        } else if b == 0x8D {
-            let (reg, f) = byte_field(c, m, base, rex, mut pc)
-            let AtAddress(at) = f else {
-                fail("x86-64 lea of a register")
-            }
-            c.r[reg] = byte_low(at, size)
-        } else if b == 0x90 {
-            continue
-        } else if b >= 0xB8 && b < 0xC0 {
-            c.r[(b & 7) | ((rex & 1) << 3)] = byte_number(m, pc, size)
-            pc += size
-        } else if b == 0xC7 {
-            let (_, f) = byte_field(c, m, base, rex, mut pc)
-            byte_put(mut c, f, size, byte_signed(byte_number(m, pc, 4), 4))
-            pc += 4
-        } else if b == 0xC1 || b == 0xD1 || b == 0xD3 {
-            let (op, f) = byte_field(c, m, base, rex & ~4u64, mut pc)
-            let mut n = 1u64
-            if b == 0xC1 {
-                n = byte_number(m, pc, 1)
-                pc += 1
-            } else if b == 0xD3 {
-                n = c.r[1] & (size * 8 - 1)
-            }
-            let x = byte_get(c, m, base, f, size)
+        if b >> 3 != 7 {
             byte_put(
                 mut c,
-                f,
-                size,
-                match op {
-                    0 | 1 => {
-                        let bits = size * 8
-                        let left = if op == 0 {
-                            n
-                        } else {
-                            (bits - n) & (bits - 1)
-                        }
-                        (x << left) | (x >> ((bits - left) & (bits - 1)))
-                    }
-                    4 => x << n,
-                    5 => x >> n,
-                    _ => fail("x86-64 shift \(op)"),
+                if into {
+                    AtReg(reg)
+                } else {
+                    f
                 },
+                size,
+                r,
             )
-        } else if b == 0xC3 {
-            pc = byte_get(c, m, base, AtAddress(c.r[4]), 8)
-            c.r[4] += 8
-            if pc != BYTE_END || c.r[4] != top + 8 {
-                fail("x86-64 returned to \(pc)")
-            }
-            for r in kept {
-                assert(c.r[r] == 0xDEAD_0000_0000_0000 + r)
-            }
-            return (c.r[0], c.r[2], c.jumps)
-        } else if b == 0xC9 {
-            c.r[4] = c.r[5]
-            c.r[5] = byte_get(c, m, base, AtAddress(c.r[4]), 8)
-            c.r[4] += 8
-        } else if b == 0xE8 {
+        }
+    } else if b >= 0x50 && b < 0x58 {
+        let x = c.r[(b & 7) | ((rex & 1) << 3)]
+        c.r[4] -= 8
+        ir.map_insert(mut c.stack, c.r[4], x)
+    } else if b >= 0x58 && b < 0x60 {
+        let top = AtAddress(c.r[4])
+        let got = byte_get(mut c, m, base, top, 8)
+        c.r[(b & 7) | ((rex & 1) << 3)] = got
+        c.r[4] += 8
+    } else if b == 0x63 {
+        let (reg, f) = byte_field(c, m, base, rex, mut pc)
+        if let AtAddress(at) = f && (size != 8 || at % 4 != 0) {
+            fail("x86-64 table entry at \(at)")
+        }
+        let got = byte_signed(byte_get(mut c, m, base, f, 4), 4)
+        c.r[reg] = got
+    } else if b == 0x81 || b == 0x83 {
+        let (op, f) = byte_field(c, m, base, rex & ~4u64, mut pc)
+        let wide: u64 = if b == 0x81 {
+            4
+        } else {
+            1
+        }
+        let y = byte_signed(byte_number(m, pc, wide), wide)
+        pc += wide
+        let x = byte_get(mut c, m, base, f, size)
+        let r = byte_arith(mut c, op, x, y, size)
+        if op != 7 {
+            byte_put(mut c, f, size, r)
+        }
+    } else if b == 0x85 {
+        let (reg, f) = byte_field(c, m, base, rex, mut pc)
+        let x = byte_get(mut c, m, base, f, size)
+        let _ = byte_arith(mut c, 4, x, c.r[reg], size)
+    } else if b == 0x89 {
+        let (reg, f) = byte_field(c, m, base, rex, mut pc)
+        byte_put(mut c, f, size, c.r[reg])
+    } else if b == 0x8B {
+        let (reg, f) = byte_field(c, m, base, rex, mut pc)
+        let got = byte_get(mut c, m, base, f, size)
+        c.r[reg] = got
+    } else if b == 0x8D {
+        let (reg, f) = byte_field(c, m, base, rex, mut pc)
+        let AtAddress(at) = f else {
+            fail("x86-64 lea of a register")
+        }
+        c.r[reg] = byte_low(at, size)
+    } else if b == 0x90 {
+        {}
+    } else if b >= 0xB8 && b < 0xC0 {
+        c.r[(b & 7) | ((rex & 1) << 3)] = byte_number(m, pc, size)
+        pc += size
+    } else if b == 0xC7 {
+        let (_, f) = byte_field(c, m, base, rex, mut pc)
+        byte_put(mut c, f, size, byte_signed(byte_number(m, pc, 4), 4))
+        pc += 4
+    } else if b == 0xC1 || b == 0xD1 || b == 0xD3 {
+        let (op, f) = byte_field(c, m, base, rex & ~4u64, mut pc)
+        let mut n = 1u64
+        if b == 0xC1 {
+            n = byte_number(m, pc, 1)
+            pc += 1
+        } else if b == 0xD3 {
+            n = c.r[1] & (size * 8 - 1)
+        }
+        let x = byte_get(mut c, m, base, f, size)
+        byte_put(
+            mut c,
+            f,
+            size,
+            match op {
+                0 | 1 => {
+                    let bits = size * 8
+                    let left = if op == 0 {
+                        n
+                    } else {
+                        (bits - n) & (bits - 1)
+                    }
+                    (x << left) | (x >> ((bits - left) & (bits - 1)))
+                }
+                4 => x << n,
+                5 => x >> n,
+                _ => fail("x86-64 shift \(op)"),
+            },
+        )
+    } else if b == 0xC3 {
+        let top = AtAddress(c.r[4])
+        pc = byte_get(mut c, m, base, top, 8)
+        c.r[4] += 8
+        if pc != BYTE_END || c.r[4] != BYTE_TOP + 8 {
+            fail("x86-64 returned to \(pc)")
+        }
+        for r in [3u64, 5u64, 12u64, 13u64, 14u64, 15u64] {
+            assert(c.r[r] == 0xDEAD_0000_0000_0000 + r)
+        }
+        return true
+    } else if b == 0xC9 {
+        c.r[4] = c.r[5]
+        let top = AtAddress(c.r[4])
+        let got = byte_get(mut c, m, base, top, 8)
+        c.r[5] = got
+        c.r[4] += 8
+    } else if b == 0xE8 {
+        pc += 4
+        assert(c.r[4] % 16 == 0)
+        let x = if by_address {
+            let at = AtAddress(c.r[7])
+            let word = byte_get(mut c, m, base, at, 8)
+            byte_put(mut c, at, 8, int.wrapping_add(word, 1))
+            word
+        } else {
+            c.r[7]
+        }
+        for r in [1u64, 6u64, 7u64, 8u64, 9u64, 10u64, 11u64] {
+            c.r[r] = 0xBAD0_0000_0000_0000 + r
+        }
+        c.r[0] = int.wrapping_add(x, x)
+        c.r[2] = 0
+    } else if b == 0xEB || b == 0xE9 || b >= 0x70 && b < 0x80 {
+        let wide: u64 = if b == 0xE9 {
+            4
+        } else {
+            1
+        }
+        let by = byte_signed(byte_number(m, pc, wide), wide)
+        pc += wide
+        if b >= 0x80 || byte_holds(c, b & 15) {
+            pc = int.wrapping_add(pc, by)
+        }
+    } else if b == 0xFF {
+        let (op, f) = byte_field(c, m, base, rex & ~4u64, mut pc)
+        let AtReg(r) = f else {
+            fail("x86-64 reaches through memory")
+        }
+        assert(op == 4)
+        pc = int.wrapping_sub(c.r[r], base)
+        c.jumps += 1
+        if !list.contains(m.exec.insns, pc - m.sections[0].start) {
+            fail("x86-64 jumped into an instruction at \(pc)")
+        }
+    } else if b == 0x0F {
+        let s = byte_number(m, pc, 1)
+        pc += 1
+        if s >= 0x80 && s < 0x90 {
+            let by = byte_signed(byte_number(m, pc, 4), 4)
             pc += 4
-            assert(c.r[4] % 16 == 0)
-            let x = if by_address {
-                let at = AtAddress(c.r[7])
-                let word = byte_get(c, m, base, at, 8)
-                byte_put(mut c, at, 8, int.wrapping_add(word, 1))
-                word
-            } else {
-                c.r[7]
-            }
-            for r in lost {
-                c.r[r] = 0xBAD0_0000_0000_0000 + r
-            }
-            c.r[0] = int.wrapping_add(x, x)
-            c.r[2] = 0
-        } else if b == 0xEB || b == 0xE9 || b >= 0x70 && b < 0x80 {
-            let wide: u64 = if b == 0xE9 {
-                4
-            } else {
-                1
-            }
-            let by = byte_signed(byte_number(m, pc, wide), wide)
-            pc += wide
-            if b >= 0x80 || byte_holds(c, b & 15) {
+            if byte_holds(c, s & 15) {
                 pc = int.wrapping_add(pc, by)
             }
-        } else if b == 0xFF {
-            let (op, f) = byte_field(c, m, base, rex & ~4u64, mut pc)
+        } else if s == 0x1F {
+            let _ = byte_field(c, m, base, rex, mut pc)
+        } else if s >= 0x40 && s < 0x50 {
+            let (reg, f) = byte_field(c, m, base, rex, mut pc)
+            let x = byte_get(mut c, m, base, f, size)
+            if byte_holds(c, s & 15) {
+                c.r[reg] = x
+            }
+        } else if s == 0xA3 {
+            let (reg, f) = byte_field(c, m, base, rex, mut pc)
+            let x = byte_get(mut c, m, base, f, size)
+            c.cf = (x >> (c.r[reg] & (8 * size - 1))) & 1 == 1
+        } else if s >= 0x90 && s < 0xA0 {
+            let (_, f) = byte_field(c, m, base, rex, mut pc)
             let AtReg(r) = f else {
-                fail("x86-64 reaches through memory")
+                fail("x86-64 sets a byte in memory")
             }
-            assert(op == 4)
-            pc = int.wrapping_sub(c.r[r], base)
-            c.jumps += 1
-            if !list.contains(m.exec.insns, pc - m.sections[0].start) {
-                fail("x86-64 jumped into an instruction at \(pc)")
-            }
-        } else if b == 0x0F {
-            let s = byte_number(m, pc, 1)
-            pc += 1
-            if s >= 0x80 && s < 0x90 {
-                let by = byte_signed(byte_number(m, pc, 4), 4)
-                pc += 4
-                if byte_holds(c, s & 15) {
-                    pc = int.wrapping_add(pc, by)
+            assert(r < 4 || rex != 0)
+            c.r[r] = c.r[r] & ~0xFFu64
+                | if byte_holds(c, s & 15) {
+                    1
+                } else {
+                    0
                 }
-            } else if s == 0x1F {
-                let _ = byte_field(c, m, base, rex, mut pc)
-            } else if s >= 0x40 && s < 0x50 {
-                let (reg, f) = byte_field(c, m, base, rex, mut pc)
-                let x = byte_get(c, m, base, f, size)
-                if byte_holds(c, s & 15) {
-                    c.r[reg] = x
-                }
-            } else if s == 0xA3 {
-                let (reg, f) = byte_field(c, m, base, rex, mut pc)
-                let x = byte_get(c, m, base, f, size)
-                c.cf = (x >> (c.r[reg] & (8 * size - 1))) & 1 == 1
-            } else if s == 0xB6 || s == 0xB7 {
-                let (reg, f) = byte_field(c, m, base, rex, mut pc)
-                c.r[reg] = byte_get(c, m, base, f, s - 0xB5)
+        } else if s == 0xB1 {
+            let (reg, f) = byte_field(c, m, base, rex, mut pc)
+            let x = byte_get(mut c, m, base, f, size)
+            let _ = byte_arith(mut c, 7, c.r[0], x, size)
+            if c.zf {
+                byte_put(mut c, f, size, c.r[reg])
             } else {
-                fail("x86-64 opcode 0F \(s)")
+                c.r[0] = x
             }
+        } else if s == 0xB6 || s == 0xB7 {
+            let (reg, f) = byte_field(c, m, base, rex, mut pc)
+            let got = byte_get(mut c, m, base, f, s - 0xB5)
+            c.r[reg] = got
         } else {
-            fail("x86-64 opcode \(b)")
+            fail("x86-64 opcode 0F \(s)")
         }
+    } else {
+        fail("x86-64 opcode \(b)")
     }
-    fail("x86-64 ran on")
+    assert(c.locked || c.touched < touched + 2, "x86-64 changes a shared word without a lock")
+    if c.locked && c.touched > touched {
+        c.touched = touched + 1
+    }
+    c.locked = false
+    c.pc = pc
+    false
 }
 
 // The switch over `keys` whose arm `i` goes on in the way `i % 6` names, where some ways are

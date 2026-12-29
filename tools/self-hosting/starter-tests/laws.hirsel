@@ -5,9 +5,10 @@
 //   echo "exec_v1.Policy(profiles: [
 //     (\"hirsel\", Profile(image: \"$kit/hirsel\", argv0: \"hirsel\", args: [[Rest]], env: [], dirs: [(\"work\", \"$dir\")])),
 //     (\"helper\", Profile(image: \"$kit/toolchain/libexec/hirsel/place-starter\", argv0: \"place-starter\", args: [[Rest]], env: [], dirs: [(\"work\", \"$dir\")])),
-//     (\"bare\", Profile(image: \"$dir/bare\", argv0: \"hirsel\", args: [[Rest]], env: [], dirs: [(\"work\", \"$dir\")]))])" > "$dir/exec.hdata"
+//     (\"bare\", Profile(image: \"$dir/bare\", argv0: \"hirsel\", args: [[Rest]], env: [], dirs: [(\"work\", \"$dir\")])),
+//     (\"worker\", Profile(image: \"/usr/bin/env\", argv0: \"env\", args: [[Lit(\"./worker\"), Rest]], env: [], dirs: [(\"work\", \"$dir\")]))])" > "$dir/exec.hdata"
 //   hirsel test tools/self-hosting/starter-tests --grant Tasks --grant Fs \
-//     --grant 'Exec=target/starter-tests/exec.hdata hirsel,helper,bare'
+//     --grant 'Exec=target/starter-tests/exec.hdata hirsel,helper,bare,worker'
 
 fn run(
     tasks: Tasks,
@@ -109,4 +110,114 @@ fn embedded_rules_are_searchable_by_section(tasks: Tasks, x: Exec) waits {
     )
     assert(string.contains(text, "\"trust\":\"embedded\""), text)
     assert(string.contains(text, "\"section\":\"rules\",\"kind\":\"rule\""), text)
+}
+
+fn count_files() -> List[(String, String)] {
+    [
+        (
+            "hirsel.hdata",
+            "pkg_v1.Workspace(members: [\"compiler/hirsel-build-worker\", \"compiler/hirsel-compiler\"])\n",
+        ),
+        (
+            "compiler/hirsel-compiler/hirsel.hdata",
+            #|pkg_v1.Package(
+            #|    name: "local/hirsel_compiler",
+            #|    version: "0.1.0",
+            #|    min_hirsel: "0.6.0",
+            #|    charge: ChargeV1,
+            #|    sources: [("native.hirsel", "native")],
+            #|    dependencies: [],
+            #|)
+            #|
+            ,
+        ),
+        (
+            "compiler/hirsel-compiler/native.hirsel",
+            #|fn parallel_init(workers: u64, run_addr: u64) -> u64 { workers & run_addr & 0 }
+            #|fn par_worker_invoke(w: u64, work: scoped fn(u64) -> Bytes) -> Bytes { work(w) }
+            #|fn parallel_dispatch(mut out: List[Bytes], workers: u64, work: scoped fn(u64) -> Bytes) -> u64 {
+            #|    list.push(mut out, par_worker_invoke(workers, work))
+            #|    1
+            #|}
+            #|pub fn both(run_addr: u64, work: scoped fn(u64) -> Bytes) -> bool {
+            #|    let mut out: List[Bytes] = [list.with_capacity(1), list.with_capacity(1)]
+            #|    parallel_init(2, run_addr) == 2 && parallel_dispatch(mut out, 2, work) == 0
+            #|}
+            #|
+            ,
+        ),
+        (
+            "compiler/hirsel-build-worker/hirsel.hdata",
+            #|pkg_v1.Package(
+            #|    name: "local/hirsel_build_worker",
+            #|    version: "0.1.0",
+            #|    min_hirsel: "0.6.0",
+            #|    charge: ChargeV1,
+            #|    sources: [("main.hirsel", "main")],
+            #|    dependencies: [
+            #|        ("hcompiler", Path(package: "local/hirsel_compiler", major: 0, path: "../hirsel-compiler", authority: [])),
+            #|    ],
+            #|    program: Some(Program(module: Some("main"))),
+            #|)
+            #|
+            ,
+        ),
+        (
+            "compiler/hirsel-build-worker/main.hirsel",
+            #|fn worker_startup_image(mut buf: Bytes) -> Result[u64, IoError] waits {
+            #|    let _ = list.len(buf)
+            #|    Error(Denied)
+            #|}
+            #|fn hold(whole: Arc[String]) -> Bytes {
+            #|    let mut held: List[Arc[String]] = list.with_capacity(8)
+            #|    for _ in 0u64 .. 1000000 {
+            #|        for _ in 0u64 .. 8 { list.push(mut held, arc.share(whole)) }
+            #|        while let Some(take one) = list.pop(mut held) { drop(take one) }
+            #|    }
+            #|    b"."
+            #|}
+            #|pub fn main(input: Stdin, out: Stdout, err: Stderr, toolchain: Dir) -> Result[(), Exit] waits {
+            #|    let _ = input
+            #|    let _ = err
+            #|    let _ = toolchain
+            #|    let mut buf = b"HIRSEL_UNITS_V01"
+            #|    list.fill(mut buf, 16, 0u8)
+            #|    let Ok(32) = worker_startup_image(mut buf) else { return Error(Exit(status: 45)) }
+            #|    let mut whole = arc.new(clone("held"))
+            #|    if !hcompiler.native.both(list.word_le(buf, 24), scoped fn(_: u64) -> Bytes { hold(whole) }) {
+            #|        return Error(Exit(status: 46))
+            #|    }
+            #|    let left = arc.with_unique(mut whole, scoped fn(mut s: String) -> u64 { string.byte_len(s) })
+            #|    stdout.write(out, if left == Some(4) { "whole" } else { "torn" }) ?=> |_| Exit(status: 74)
+            #|    Ok(())
+            #|}
+            #|
+            ,
+        ),
+    ]
+}
+
+// The compiler has no `Tasks` and shares Arcs across its worker threads. Two of them share and
+// drop one Arc here, through the same launcher threads.
+@test
+fn worker_threads_lose_no_holder_of_a_shared_arc(tasks: Tasks, root: Dir, x: Exec) waits {
+    let here = result.unwrap(std.dir.create_dir_all(root, "counts"))
+    for (name, text) in count_files() {
+        if let Some((parent, _)) = string.rsplit_once(name, "/") {
+            let _ = result.unwrap(std.dir.create_dir_all(here, parent))
+        }
+        result.unwrap(std.file.write(here, name, string.as_bytes(text)))
+    }
+    let package = "compiler/hirsel-build-worker"
+    let _ = run(tasks, x, "hirsel", "counts", ["lock", clone(package), "--offline"], 0)
+    let _ = run(
+        tasks,
+        x,
+        "hirsel",
+        "counts",
+        ["self-host", "build-worker", package, "-o", "worker"],
+        0,
+    )
+    let argv: List[String] = ["./worker", "--hirsel-dir=toolchain", "/proc/self/cwd/compiler", "--"]
+    assert(run(tasks, x, "worker", "counts", argv, 0) == "whole")
 }
