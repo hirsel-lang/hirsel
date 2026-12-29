@@ -1,3 +1,5 @@
+type Binding = LocalPath(String, String) | ToolPackage(String) | PublishedPin(String)
+
 type Package {
     dir: String,
     name: String,
@@ -6,6 +8,8 @@ type Package {
     deps: List[String],
     tools: List[String],
     pins: List[String],
+    declared: List[(String, Binding)],
+    inherited: List[String],
     staged: List[String],
     tests: bool,
     test_grants: List[String]
@@ -20,6 +24,8 @@ fn blank(dir: String) -> Package {
         deps: [],
         tools: [],
         pins: [],
+        declared: [],
+        inherited: [],
         staged: [],
         tests: false,
         test_grants: [],
@@ -278,6 +284,88 @@ fn workspace_manifest(doc: Doc) -> Result[bool, String] {
     Ok(group)
 }
 
+// A workspace path is relative to the manifest declaring it, even when a nested
+// package inherits the alias. Resolve it once, before attaching it to a consumer.
+fn binding(dir: String, doc: Doc, id: Id) -> Result[Binding, String] {
+    let n = source.hdata.node(doc, id)
+    if n.kind == source.hdata.CALL {
+        if named(doc, n, "Path") {
+            let dep = relative(dir, field_text(doc, id, "path")?)?
+            let name = match source.hdata.field(doc, id, "package") {
+                Ok(Some(key)) => text_value(doc, key)?,
+                Ok(None) => "",
+                Error(_) => return Error("duplicate package field"),
+            }
+            return Ok(LocalPath(take dep, take name))
+        }
+        if named(doc, n, "Toolchain") {
+            return Ok(ToolPackage(field_text(doc, id, "package")?))
+        }
+        if named(doc, n, "Published") {
+            let name = field_text(doc, id, "package")?
+            let pin = field_text(doc, id, "root")?
+            return Ok(PublishedPin("\(name)@\(pin)"))
+        }
+    }
+    Error("expected a concrete workspace dependency")
+}
+
+fn attach(mut p: Package, value: Binding) {
+    match value {
+        LocalPath(dep, name) => path_edge(mut p, dep, name),
+        ToolPackage(name) => add(mut p.tools, name),
+        PublishedPin(pin) => add(mut p.pins, pin),
+    }
+}
+
+// Keep declarations separate from uses. In particular a workspace root package
+// must not get an edge to every dependency offered to its members.
+fn dependency_rows(
+    mut p: Package,
+    doc: Doc,
+    label: Id,
+    workspace: bool,
+    mut deferred: List[Id],
+) -> Result[(), String] {
+    let mut rows = source.hdata.child(doc, label, 0)
+    let value = source.hdata.node(doc, rows)
+    if value.kind == source.hdata.NAME && named(doc, value, "None") {
+        return Ok(())
+    }
+    if value.kind == source.hdata.CALL && named(doc, value, "Some") && value.count == 1 {
+        rows = source.hdata.child(doc, rows, 0)
+    }
+    let entries = source.hdata.node(doc, rows)
+    if entries.kind != source.hdata.LIST {
+        return Error("invalid dependencies")
+    }
+    for i in 0u32 .. entries.count {
+        let pair = source.hdata.child(doc, rows, i)
+        let shape = source.hdata.node(doc, pair)
+        if shape.kind != source.hdata.TUPLE || shape.count != 2 {
+            return Error("invalid dependency entry")
+        }
+        let spec = source.hdata.child(doc, pair, 1)
+        let n = source.hdata.node(doc, spec)
+        if workspace {
+            let alias = text_value(doc, source.hdata.child(doc, pair, 0))?
+            for (key, _) in p.declared {
+                if key == alias {
+                    return Error("duplicate workspace dependency \(alias)")
+                }
+            }
+            let dep = binding(p.dir, doc, spec)?
+            list.push(mut p.declared, (take alias, take dep))
+        } else if n.kind == source.hdata.NAME && named(doc, n, "Inherit") {
+            add(mut p.inherited, text_value(doc, source.hdata.child(doc, pair, 0))?)
+        } else {
+            continue
+        }
+        list.push(mut deferred, spec)
+    }
+    Ok(())
+}
+
 fn read_hdata(mut p: Package, doc: Doc) -> Result[(), String] {
     let root = source.hdata.root()
     let group = workspace_manifest(doc)?
@@ -309,10 +397,15 @@ fn read_hdata(mut p: Package, doc: Doc) -> Result[(), String] {
     } else {
         p.name = field_text(doc, root, "name")?
     }
+    let mut deferred: List[Id] = []
     for i in 0u64 .. list.len(doc.nodes) {
         let n = doc.nodes[i]
         let id = source.hdata.NodeId(index: int.narrow(i))
-        if n.kind == source.hdata.LABELLED && named(doc, n, "tests") {
+        if n.kind == source.hdata.LABELLED && named(doc, n, "dependencies") {
+            dependency_rows(mut p, doc, id, group && n.parent == root, mut deferred)?
+        } else if list.contains(deferred, id) {
+            continue
+        } else if n.kind == source.hdata.LABELLED && named(doc, n, "tests") {
             p.tests = named(doc, source.hdata.node(doc, source.hdata.child(doc, id, 0)), "Some")
             if p.tests {
                 collect_test_grants(mut p.test_grants, doc, id)
@@ -320,20 +413,11 @@ fn read_hdata(mut p: Package, doc: Doc) -> Result[(), String] {
         } else if n.kind == source.hdata.CALL {
             if group && named(doc, n, "Package") {
                 p.name = field_text(doc, id, "name")?
-            } else if named(doc, n, "Path") {
-                let dep = relative(p.dir, field_text(doc, id, "path")?)?
-                let name = match source.hdata.field(doc, id, "package") {
-                    Ok(Some(key)) => text_value(doc, key)?,
-                    Ok(None) => "",
-                    Error(_) => return Error("duplicate package field"),
-                }
-                path_edge(mut p, dep, name)
-            } else if named(doc, n, "Toolchain") {
-                add(mut p.tools, field_text(doc, id, "package")?)
-            } else if named(doc, n, "Published") {
-                let name = field_text(doc, id, "package")?
-                let pin = field_text(doc, id, "root")?
-                add(mut p.pins, "\(name)@\(pin)")
+            } else if named(doc, n, "Path")
+                || named(doc, n, "Toolchain")
+                || named(doc, n, "Published") {
+                let dep = binding(p.dir, doc, id)?
+                attach(mut p, dep)
             }
         } else if n.kind == source.hdata.NAME && named(doc, n, "Inherit") {
             return Error("unresolved inherited dependency")
