@@ -507,3 +507,230 @@ fn an_arm_that_may_change_its_subject_keeps_the_payload_it_matched() {
         fail("an arm read its subject after changing it: \(ran.label) \(ran.out)")
     }
 }
+
+// A `Row` is packed in a list: narrow fields, a signed one, an enum, and an array whose last
+// element has a word of its own. No function of these is inlined, as each calls itself.
+const PACKED_ROWS: String =
+    #|type Kind: plain = Low | Mid | High
+    #|type Row {
+    #|    cells: Inline[u32, 33],
+    #|    wide: u64,
+    #|    delta: i32,
+    #|    small: u16,
+    #|    tag: u8,
+    #|    on: bool,
+    #|    kind: Kind,
+    #|}
+    #|fn row(n: u32) -> Row {
+    #|    Row(cells: [n; 33], wide: 1000, delta: 1, small: 65534, tag: 250, on: false, kind: Low)
+    #|}
+    #|fn rank(k: Kind) -> u64 { match k { Low => 1, Mid => 2, High => 3 } }
+    #|fn digest(r: Row) -> u64 {
+    #|    let mut n = r.wide + int.widen(r.small) + int.widen(r.tag) + rank(r.kind)
+    #|    if r.on { n += 100000 }
+    #|    if r.delta < 0 { n += 200000 }
+    #|    for k in 0u64 .. 33 { n = n * 3 % 1000003 + int.widen(r.cells[k]) }
+    #|    n
+    #|}
+    #|fn climb(mut r: Row, depth: u64) -> u32 {
+    #|    r.tag = int.wrapping_add(r.tag, 3)
+    #|    r.small = int.wrapping_add(r.small, 1)
+    #|    r.delta -= 1
+    #|    r.on = !r.on
+    #|    r.wide += 1
+    #|    r.kind = if r.on { High } else { Mid }
+    #|    r.cells[32 - depth] += 10
+    #|    if r.tag == 3 { return r.cells[32] }
+    #|    if depth == 0 { return 90 }
+    #|    climb(mut r, depth - 1) + r.cells[32 - depth]
+    #|}
+    #|
+
+@test
+fn a_packed_row_lent_to_a_call_stays_in_its_list() {
+    let calls =
+        #|fn at_index(mut rows: List[Row], k: u64) -> u32 { climb(mut rows[k], 1) }
+        #|fn at_index_twice(mut rows: List[Row], k: u64) -> u32 {
+        #|    let n = climb(mut rows[k], 1)
+        #|    n + climb(mut rows[k - 1], 0)
+        #|}
+        #|fn main() -> i64 { 42 }
+        #|
+
+    let (m, _, bodies) = wf_lower("\(PACKED_ROWS)\(calls)")
+    for name in ["at_index", "at_index_twice"] {
+        let b = view bodies[wf_fn_index(m, name)]
+        wf_verify_direct(b)
+        let (slots, _, _) = wf_stats(b)
+        // A `Row` is 23 words in a frame.
+        if slots >= 17 {
+            fail("\(name) copied the row it lends: slots=\(slots)")
+        }
+    }
+}
+
+@test
+fn a_packed_row_lent_to_a_call_changes_as_a_local_row_does() {
+    // Each call changes `rows[1]` and the equal row `own`, which lies in the frame unpacked. The
+    // rows beside it keep every word.
+    let calls =
+        #|type Held { name: String, tag: u8, cells: Inline[u32, 33] }
+        #|fn both(mut a: Row, mut b: Row, depth: u64) -> u32 {
+        #|    a.cells[depth] = b.cells[depth] + 1
+        #|    b.tag = a.tag - 1
+        #|    b.on = !a.on
+        #|    if depth == 0 { return a.cells[1] + b.cells[1] }
+        #|    both(mut a, mut b, depth - 1)
+        #|}
+        #|fn renew(mut r: Row, depth: u64) -> u32 {
+        #|    if depth == 0 { r = row(8); r.tag = 9; return r.cells[32] }
+        #|    renew(mut r, depth - 1) + r.cells[0]
+        #|}
+        #|fn fill(mut cells: Inline[u32, 33], depth: u64) -> u32 {
+        #|    cells[depth] = 70
+        #|    if depth == 0 { return cells[32] }
+        #|    fill(mut cells, depth - 1)
+        #|}
+        #|fn part(mut r: Row, depth: u64) -> u32 {
+        #|    r.on = true
+        #|    let n = fill(mut r.cells, depth)
+        #|    if depth == 0 { return n }
+        #|    part(mut r, depth - 1) + r.cells[1]
+        #|}
+        #|fn taken(mut r: Row, depth: u64) -> Row {
+        #|    r.wide += 5
+        #|    let old = r
+        #|    r.tag = 77
+        #|    if depth == 0 { return old }
+        #|    taken(mut r, depth - 1)
+        #|}
+        #|fn refused(mut r: Row, depth: u64) -> Result[u32, u8] {
+        #|    r.small = 4
+        #|    if depth == 0 { return Error(r.tag) }
+        #|    let n = refused(mut r, depth - 1)?
+        #|    r.small = 5
+        #|    Ok(n)
+        #|}
+        #|fn total(r: Row, depth: u64) -> u32 {
+        #|    if depth == 0 { return r.cells[0] + int.widen(r.tag) }
+        #|    total(r, depth - 1) + r.cells[depth]
+        #|}
+        #|fn rename(mut h: Held, depth: u64) -> u64 {
+        #|    h.name = "\(h.name)-\(depth)"
+        #|    h.tag += 1
+        #|    h.cells[depth] = 6
+        #|    if depth == 0 { return string.byte_len(h.name) }
+        #|    rename(mut h, depth - 1)
+        #|}
+        #|fn main() -> i64 {
+        #|    let mut rows: List[Row] = [row(3), row(5), row(7)]
+        #|    let mut own = row(5)
+        #|    let low = digest(row(3))
+        #|    let high = digest(row(7))
+        #|    // 250 + 3 + 3 wraps to 0, 65534 + 2 to 0, and 1 - 2 is below 0.
+        #|    assert(climb(mut rows[1], 1) == 105)
+        #|    assert(rows[1].tag == 0 && rows[1].small == 0 && rows[1].delta == -1 && !rows[1].on)
+        #|    assert(rows[1].cells[31] == 15 && rows[1].cells[32] == 15 && rows[1].cells[30] == 5)
+        #|    assert(rows[1].wide == 1002 && rank(rows[1].kind) == 2)
+        #|    assert(climb(mut own, 1) == 105 && digest(own) == digest(rows[1]))
+        #|    // The second call returns before its own call.
+        #|    assert(climb(mut rows[1], 3) == 15 && climb(mut own, 3) == 15)
+        #|    assert(rows[1].cells[29] == 15 && rows[1].cells[30] == 5 && digest(own) == digest(rows[1]))
+        #|    let f: fn(mut Row, u64) -> u32 = climb
+        #|    assert(f(mut rows[1], 1) == f(mut own, 1) && digest(own) == digest(rows[1]))
+        #|    let mut c = row(20)
+        #|    let mut d = row(20)
+        #|    assert(both(mut rows[1], mut c, 2) == both(mut own, mut d, 2))
+        #|    assert(rows[1].cells[2] == 21 && !c.on == rows[1].on)
+        #|    assert(digest(own) == digest(rows[1]) && digest(c) == digest(d))
+        #|    assert(both(mut c, mut rows[1], 2) == both(mut d, mut own, 2))
+        #|    assert(digest(own) == digest(rows[1]) && digest(c) == digest(d))
+        #|    let mut more: List[Row] = [row(1), row(20)]
+        #|    let mut e = row(20)
+        #|    assert(both(mut more[1], mut rows[1], 1) == both(mut e, mut own, 1))
+        #|    assert(digest(own) == digest(rows[1]) && digest(e) == digest(more[1]))
+        #|    assert(digest(more[0]) == digest(row(1)))
+        #|    assert(renew(mut rows[1], 2) == 24 && renew(mut own, 2) == 24)
+        #|    assert(rows[1].tag == 9 && digest(own) == digest(rows[1]))
+        #|    assert(part(mut rows[1], 2) == part(mut own, 2))
+        #|    assert(rows[1].cells[0] == 70 && rows[1].cells[3] == 8 && digest(own) == digest(rows[1]))
+        #|    let old = taken(mut rows[1], 1)
+        #|    assert(old.wide == 1010 && old.tag == 77 && rows[1].wide == 1010)
+        #|    assert(digest(taken(mut own, 1)) == digest(old) && digest(own) == digest(rows[1]))
+        #|    let made = taken(mut rows[1], 0)
+        #|    rows[2] = made
+        #|    assert(rows[2].wide == 1015 && rows[1].wide == 1015)
+        #|    rows[2] = row(7)
+        #|    let _ = taken(mut own, 0)
+        #|    assert(refused(mut rows[1], 2) == Error(77) && refused(mut own, 2) == Error(77))
+        #|    assert(rows[1].small == 4 && digest(own) == digest(rows[1]))
+        #|    assert(total(rows[1], 2) == 287 && total(own, 2) == 287)
+        #|    assert(digest(rows[0]) == low && digest(rows[2]) == high)
+        #|    let mut held: List[Held] = [Held(name: "a", tag: 1, cells: [1; 33]), Held(name: "b", tag: 1, cells: [1; 33])]
+        #|    assert(rename(mut held[1], 2) == 7 && held[1].name == "b-2-1-0" && held[1].tag == 4)
+        #|    assert(held[1].cells[2] == 6 && held[1].cells[3] == 1 && held[0].name == "a")
+        #|    42
+        #|}
+        #|
+
+    let ran = rn_run_object("\(PACKED_ROWS)\(calls)")
+    if ran.result != Some([42]) || ran.leaked != 0 {
+        fail("a row lent in its list changed as no local row does: \(ran.label) \(ran.out)")
+    }
+}
+
+@test
+fn a_packed_row_a_call_reads_keeps_its_value_while_the_list_changes() {
+    // Every element of a row is 5 when the call starts.
+    let calls =
+        #|fn over(r: Row, mut rows: List[Row], depth: u64) -> u32 {
+        #|    rows[1].cells[0] = 50
+        #|    for _ in 0u64 .. 40 { list.push(mut rows, row(1)) }
+        #|    if depth == 0 { return r.cells[0] }
+        #|    over(r, mut rows, depth - 1)
+        #|}
+        #|fn given(r: Row, take rows: List[Row], depth: u64) -> u32 {
+        #|    if depth == 0 { drop(take rows); return r.cells[0] }
+        #|    given(r, take rows, depth - 1)
+        #|}
+        #|fn after(r: Row, n: u32, depth: u64) -> u32 {
+        #|    if depth == 0 { return r.cells[31] * 100 + n }
+        #|    after(r, n, depth - 1)
+        #|}
+        #|fn turned(r: Row, depth: u64) -> Row {
+        #|    if depth > 0 { return turned(r, depth - 1) }
+        #|    let mut out = row(0)
+        #|    for k in 0u64 .. 33 { out.cells[k] = r.cells[32 - k] }
+        #|    out
+        #|}
+        #|fn turned_cells(r: Row, depth: u64) -> Inline[u32, 33] {
+        #|    if depth > 0 { return turned_cells(r, depth - 1) }
+        #|    let mut out: Inline[u32, 33] = [0; 33]
+        #|    for k in 0u64 .. 33 { out[k] = r.cells[32 - k] }
+        #|    out
+        #|}
+        #|fn main() -> i64 {
+        #|    let mut a: List[Row] = [row(3), row(5)]
+        #|    assert(over(a[1], mut a, 1) == 5 && a[1].cells[0] == 50 && list.len(a) == 82)
+        #|    let b: List[Row] = [row(3), row(5)]
+        #|    assert(given(b[1], take b, 1) == 5)
+        #|    let mut c: List[Row] = [row(3), row(5)]
+        #|    let old = clone(c)
+        #|    assert(after(c[1], climb(mut c[1], 1), 1) == 605)
+        #|    assert(c[1].cells[31] == 15 && old[1].cells[31] == 5 && old[1].tag == 250)
+        #|    let mut d: List[Row] = [row(3), row(5)]
+        #|    for k in 0u64 .. 33 { d[1].cells[k] = int.narrow(k) }
+        #|    d[1] = turned(d[1], 1)
+        #|    for k in 0u64 .. 33 { assert(d[1].cells[k] == 32 - int.narrow(k)) }
+        #|    d[1].cells = turned_cells(d[1], 1)
+        #|    for k in 0u64 .. 33 { assert(d[1].cells[k] == int.narrow(k)) }
+        #|    assert(digest(d[0]) == digest(row(3)))
+        #|    42
+        #|}
+        #|
+
+    let ran = rn_run_object("\(PACKED_ROWS)\(calls)")
+    if ran.result != Some([42]) || ran.leaked != 0 {
+        fail("a call read a row that had changed: \(ran.label) \(ran.out)")
+    }
+}

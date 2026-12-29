@@ -1,0 +1,564 @@
+// A packed row lent to a function lies in its list, narrower than the words the function was
+// checked with. A function that reaches the row only through places that lie apart in it can be
+// lowered again to use the row where it is, and its caller passes the address of the row. Any
+// other function gets a copy, which the caller packs again after the call.
+const ROW_ENTRY_FIRST: u8 = 90
+
+const ROW_ENTRY_LIMIT: u64 = 8
+
+// Names a lent row among the bindings of a body. It lies above every function number.
+const ROW_MARK: u32 = 0xffff_ff00
+
+// How many functions one row may pass through and still stay in its list.
+const ROW_REACH: u64 = 8
+
+pub fn is_row_entry(action: u8) -> bool {
+    action >= ROW_ENTRY_FIRST && int.widen::[u8, u64](action - ROW_ENTRY_FIRST) < ROW_ENTRY_LIMIT
+}
+
+fn row_entry_body(
+    m: source.syntax.Module,
+    c: check.Checked,
+    action: u8,
+    f: u32,
+    mut p: Program,
+) -> Result[ir.Body, String] {
+    let mark = ROW_MARK + int.widen(action - ROW_ENTRY_FIRST)
+    lower_instance(m, c, int.widen(f), false, [(check.NONE, mark)], mut p)
+}
+
+// Whether parameter `k` of the function being lowered, held in local `id`, is a row in its list.
+fn takes_row(l: Lower, k: u64, id: u64) -> bool {
+    if !list.is_empty(l.exits) {
+        return list.contains(l.lent_rows, id)
+    }
+    if list.len(l.callback_args) != 1 {
+        return false
+    }
+    let (slot, target) = l.callback_args[0]
+    slot == check.NONE && target >= ROW_MARK && int.widen::[u32, u64](target - ROW_MARK) == k
+}
+
+// What an address of a function names in the row lent to it.
+type RowPart: plain + key =
+// Nothing of the row.
+    OutsideRow
+    // Lanes from `first` on for a value of type `ty`, which must be copied to be used as words.
+    | RowLanes(first: u64, ty: u32)
+    // Words that lie as they do outside a list, or one packed scalar.
+    | RowWords
+    // One packed word whose type has no packed form of its own.
+    | RowLane
+
+// The row lent to the body being lowered: its parameter, its type and each address's part.
+type LentRow {
+    param: u32,
+    ty: u32,
+    parts: List[RowPart]
+}
+
+// The packed scalar that fills `lane`, which can be wider than its own type to cover padding.
+fn lane_scalar(lane: data_schema.ListLane) -> u32 {
+    if data_schema.scalar_width(lane.ty) == lane.width {
+        lane.ty
+    } else if types.is_signed(lane.ty) {
+        if lane.width == 2 {
+            types.I16
+        } else if lane.width == 4 {
+            types.I32
+        } else {
+            types.I64
+        }
+    } else if lane.width == 2 {
+        types.U16
+    } else if lane.width == 4 {
+        types.U32
+    } else {
+        types.U64
+    }
+}
+
+// Where the packed elements of the inline array of type `t` at lane `first` of a row start, if
+// they lie next to each other there.
+fn row_elements(
+    m: source.syntax.Module,
+    c: check.Checked,
+    row: u32,
+    first: u64,
+    t: u32,
+) -> Option[u64] {
+    let layout = data_schema.list_packing(m, c, row)?
+    let n = typed_width(m, c, t)
+    if n == 0 || first + n > list.len(layout.lanes) {
+        return None
+    }
+    let base = layout.lanes[first].offset
+    for k in 0u64 .. n {
+        let lane = layout.lanes[first + k]
+        if lane.offset != base + 8 * k || k + 1 != n && lane.width != 8 {
+            return None
+        }
+    }
+    Some(base)
+}
+
+// The part of the row that steps from `part`, a value of type `from`, lead to.
+fn row_step(
+    m: source.syntax.Module,
+    c: check.Checked,
+    row: u32,
+    part: RowPart,
+    mut t: u32,
+    step: source.closed_ops.AddrStep,
+) -> Option[RowPart] {
+    match step {
+        FieldStep(index) | VariantFieldStep(0, index) => {
+            if part == RowWords {
+                return Some(part)
+            }
+            if !types.is_product(c.tys, t) {
+                return None
+            }
+            let fields = types.payload(m, c.tys, c.field_ty, t, 0)
+            if int.widen(index) >= list.len(fields) {
+                return None
+            }
+            let skipped: u64 = int.widen(typed_field(m, c, t, 0, index))
+            t = fields[int.widen(index)]
+            if let RowLanes(first: first, ..) = part {
+                return Some(RowLanes(first: first + skipped, ty: t))
+            }
+            Some(part)
+        },
+        IndexStep(_) | ElemStep(_) => {
+            if part == RowWords {
+                return Some(part)
+            }
+            let (el, _) = types.inline_parts(c.tys, t)?
+            let packed = types.inline_packed_width(el) != 0
+            if let RowLanes(first: first, ..) = part {
+                let apart = if packed {
+                    row_elements(m, c, row, first, t) != None
+                } else {
+                    packed_lanes_in_place(m, c, row, first, t)
+                }
+                if !apart {
+                    return None
+                }
+            } else if !packed {
+                return None
+            }
+            t = el
+            Some(RowWords)
+        },
+        VariantFieldStep(..) | DerefStep | OffsetStep(_) | HeaderStep(_) => None,
+    }
+}
+
+// What each address of `native` names in the row of type `row` lent as value `param`, or nothing
+// when the body needs the row as words. `onward` gets the calls that lend the whole row on.
+fn row_parts_of(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    native: closed.NativeBody,
+    param: u32,
+    row: u32,
+    mut onward: List[(u64, u64)],
+) -> Option[List[RowPart]] {
+    let f = view native.body
+    let read = typed_values_read(f)?
+    if read[int.widen(param)] {
+        return None
+    }
+    let mut named: List[u32] = ir.empty_list()
+    ir.fill(mut named, list.len(f.values), check.NONE)
+    for b in f.blocks {
+        for inst in b.insts {
+            if let Address(v, id) = inst {
+                named[int.widen(v)] = id
+            }
+        }
+    }
+    let mut parts: List[RowPart] = ir.empty_list()
+    for k in 0u64 .. list.len(f.addresses) {
+        let addr = view f.addresses[k]
+        let from = if addr.base_kind == 2 {
+            addr.base_id
+        } else if addr.base_kind == 1 && addr.base_id != param {
+            named[int.widen(addr.base_id)]
+        } else {
+            check.NONE
+        }
+        let mut t = row
+        let mut part: RowPart = OutsideRow
+        if addr.base_kind == 1 && addr.base_id == param {
+            part = RowLanes(first: 0, ty: row)
+        } else if from != check.NONE {
+            if int.widen(from) >= k {
+                return None
+            }
+            part = parts[int.widen(from)]
+            t = typed_type(native.rows, f.addresses[int.widen(from)].ty)
+            if let RowLanes(ty: ty, ..) = part {
+                t = ty
+            }
+        }
+        if part == OutsideRow {
+            ir.push(mut parts, part)
+            continue
+        }
+        for step in addr.steps {
+            part = row_step(m, c, row, part, mut t, step)?
+        }
+        let shown = typed_type(native.rows, addr.ty)
+        if part != RowWords {
+            let n = typed_width(m, c, t)
+            if n == 0 || shown != t && (shown != types.NO_TYPE || n != 1) {
+                return None
+            }
+            if let RowLanes(first: first, ..) = part {
+                if packed_lanes_in_place(m, c, row, first, t) {
+                    part = RowWords
+                } else if n == 1 {
+                    part = RowLane
+                }
+            }
+            if part == RowLane && types.inline_packed_width(t) != 0 {
+                part = RowWords
+            }
+        }
+        ir.push(mut parts, part)
+    }
+    for b in f.blocks {
+        for inst in b.insts {
+            if !row_use(m, c, mut l, native, read, parts, row, inst, mut onward) {
+                return None
+            }
+        }
+        if let Raise(cause, _) = b.term {
+            let apart = match cause {
+                RaiseUnwrap(Some(at)) | RaiseAssert(at) => row_word(parts, at),
+                RaiseCompare(x, y, _) => row_word(parts, x) && row_word(parts, y),
+                RaiseUnwrap(None) | RaiseBounds | RaiseCapacity(..) => true,
+            }
+            if !apart {
+                return None
+            }
+        }
+    }
+    Some(take parts)
+}
+
+fn row_word(parts: List[RowPart], at: u32) -> bool {
+    let part = parts[int.widen(at)]
+    part == OutsideRow || part == RowWords
+}
+
+fn row_lanes(part: RowPart) -> bool {
+    if let RowLanes(..) = part {
+        true
+    } else {
+        false
+    }
+}
+
+// Whether `inst` can use the parts of the row that it names where they lie.
+fn row_use(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    native: closed.NativeBody,
+    read: List[bool],
+    parts: List[RowPart],
+    row: u32,
+    inst: source.closed_ops.Inst,
+    mut onward: List[(u64, u64)],
+) -> bool {
+    match inst {
+        Load(_, at, _) | Store(at, _) | TagRead(_, at) | TagWrite(at, _) => {
+            !row_lanes(parts[int.widen(at)])
+        },
+        Copy(to, from, CopyWhole, _, _) | Exchange(to, from) => {
+            !row_lanes(parts[int.widen(to)]) && !row_lanes(parts[int.widen(from)])
+        },
+        Drop(at, _, _) => parts[int.widen(at)] == OutsideRow,
+        Address(v, at) => parts[int.widen(at)] == OutsideRow || !read[int.widen(v)],
+        Call(PrimitiveCall(code, _), _, args, _, _) => {
+            if code == closed.NATIVE_REPACK {
+                return true
+            }
+            for a in args {
+                if !a.is_place {
+                    continue
+                }
+                let part = parts[int.widen(a.id)]
+                if row_lanes(part) || part == RowLane && code != closed.NATIVE_COMPARE {
+                    return false
+                }
+            }
+            true
+        },
+        Call(DirectCall(at), site, args, results, _) => {
+            let target = native.functions[int.widen(at)]
+            let variant = ir.map_contains(native.callbacks, site)
+            row_lent_on(m, c, mut l, target, variant, args, results, parts, row, mut onward)
+        },
+        Const(..)
+            | Static(..)
+            | Function(..)
+            | Descriptor(..)
+            | Locate(..)
+            | SlotLive(_)
+            | SlotDead(_)
+            | Step(_)
+            | Unary(..)
+            | Convert(..)
+            | ScalarUnary(..)
+            | MaskBit(..)
+            | Binary(..)
+            | Compare(..)
+            | IntOp(..) => true,
+        source.closed_ops.Call(
+            source.closed_ops.IndirectCall(..) | source.closed_ops.ClosureCall(..),
+            _,
+            _,
+            _,
+            _,
+        )
+            | source.closed_ops.Copy(
+                _,
+                _,
+                source.closed_ops.CopyCount(..) | source.closed_ops.CopyBytes(..),
+                _,
+                _,
+            )
+            | source.closed_ops.FloatFma(..)
+            | source.closed_ops.Create(..)
+            | source.closed_ops.Discard(..)
+            | source.closed_ops.ChargeEnter(..)
+            | source.closed_ops.ChargeLive(..)
+            | source.closed_ops.ChargeRefund(..)
+            | source.closed_ops.Grow(..)
+            | source.closed_ops.RegionOpen(..)
+            | source.closed_ops.RegionClose(..)
+            | source.closed_ops.RegionTrim(..)
+            | source.closed_ops.Share(..)
+            | source.closed_ops.Release(..)
+            | source.closed_ops.Unique(..)
+            | source.closed_ops.Promote(..)
+            | source.closed_ops.VecWidth(..)
+            | source.closed_ops.VecOp(..)
+            | source.closed_ops.VecTernary(..)
+            | source.closed_ops.VecShuffle(..)
+            | source.closed_ops.VecGetLane(..)
+            | source.closed_ops.VecPutLane(..)
+            | source.closed_ops.Invariant(..)
+            | source.closed_ops.Point(..)
+            | source.closed_ops.ClosureInit(..)
+            | source.closed_ops.CarrierInit(..)
+            | source.closed_ops.SeqItem(..)
+            | source.closed_ops.SeqTruncate(..)
+            | source.closed_ops.BoundBytesEnter(..)
+            | source.closed_ops.BoundBytesLeave
+            | source.closed_ops.BoundStepsEnter(..)
+            | source.closed_ops.BoundStepsLeave(..)
+            | source.closed_ops.IsolateEnter(..)
+            | source.closed_ops.IsolateLeave
+            | source.closed_ops.IsolateCatchCauses(..)
+            | source.closed_ops.IsolateFailCauses(..)
+            | source.closed_ops.IsolateCauseItem(..)
+            | source.closed_ops.IsolateCauseNext(..)
+            | source.closed_ops.Refuse(..)
+            | source.closed_ops.Count(..)
+            | source.closed_ops.Ended(..)
+            | source.closed_ops.Moved(..) => false,
+    }
+}
+
+// Whether a call can take each part of the row that it is given. A few lanes are copied for it.
+// The whole row must stay in its list there too, or a loop of calls would copy it each time.
+fn row_lent_on(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    target: u32,
+    variant: bool,
+    args: List[source.closed_ops.CallArg],
+    results: List[u32],
+    parts: List[RowPart],
+    row: u32,
+    mut onward: List[(u64, u64)],
+) -> bool {
+    let f: u64 = int.widen(target)
+    let sig = signature_of(c, mut l.program, f)
+    let returned = sig.result != types.UNIT && sig.result != types.NEVER
+    let split = !list.is_empty(results) && returned && words(m, c, sig.result) == 2
+    let mut j = 0u64
+    if split || list.is_empty(results) && returned {
+        if list.is_empty(args) || row_lanes(parts[int.widen(args[0].id)]) {
+            return false
+        }
+        j = 1
+    }
+    for k in 0u64 .. list.len(sig.params) {
+        let t = sig.params[k]
+        if t == types.UNIT || t == types.NEVER {
+            continue
+        }
+        if j >= list.len(args) {
+            return false
+        }
+        let arg = args[j]
+        j += 1
+        if !arg.is_place {
+            continue
+        }
+        let RowLanes(first: first, ty: ty) = parts[int.widen(arg.id)] else {
+            continue
+        }
+        if ty != t || lends_words_back(m, c, mut l, f) {
+            return false
+        }
+        if first == 0 && ty == row {
+            if variant {
+                return false
+            }
+            ir.push(mut onward, (f, k))
+        } else if words(m, c, ty) >= SHARED_ARGUMENT {
+            return false
+        }
+    }
+    true
+}
+
+// Whether what `f` returns may point into an argument.
+fn lends_words_back(m: source.syntax.Module, c: check.Checked, mut l: Lower, f: u64) -> bool {
+    is_view_ptr(mut l.program, f)
+        || header_count(mut l.program, f) != 0
+        || view_result(m, c, f, mut l.program)
+        || !list.is_empty(lent_arrays(mut l.program, f))
+}
+
+// Whether `f`, and each function it lends the row on to, can use a row of type `row` lent as
+// parameter `k` in its list. A pair in `seen` was asked already, and any refusal ends the walk.
+fn keeps_row(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    f: u64,
+    k: u64,
+    row: u32,
+    mut seen: List[(u64, u64)],
+) -> bool {
+    if list.contains(seen, (f, k)) {
+        return true
+    }
+    let nf = list.len(m.functions)
+    if list.len(seen) >= ROW_REACH
+        || k >= ROW_ENTRY_LIMIT
+        || f >= nf
+        || c.observe_laws
+        || l.program.bodies == Planned
+        || l.program.component_headers != None {
+        return false
+    }
+    ir.push(mut seen, (f, k))
+    let sig = signature_of(c, mut l.program, f)
+    let mode = sig.modes[k]
+    if sig.params[k] != row
+        || mode != source.syntax.MUT
+            && (mode != source.syntax.PLAIN || !shared_width(l, words(m, c, row)))
+        || check.signature_only(m.functions[f])
+        || m.functions[f].secret_fn
+        || cell_work(m, mut l.program, f) != None
+        || lends_words_back(m, c, mut l, f) {
+        return false
+    }
+    note(mut l.program, EMBEDDED, f)
+    if check.left_unread(m, c, f) {
+        need_body(mut l.program.needed_bodies, nf, f)
+        return false
+    }
+    ensure_body_locals(m, c, mut l.program, f)
+    let mut trace: Option[closed.NativeTrace] = None
+    let Ok((take native, take from)) = typed_input(m, c, mut l.program, f, false, mut trace) else {
+        return false
+    }
+    for target in native.functions {
+        note(mut l.program, SIGNATURE, int.widen(target))
+    }
+    let Some(param) = typed_parameter(native, from.sig, k) else {
+        return false
+    }
+    let mut onward: List[(u64, u64)] = ir.empty_list()
+    let Some(_) = row_parts_of(m, c, mut l, native, param, row, mut onward) else {
+        return false
+    }
+    for (g, j) in onward {
+        if !keeps_row(m, c, mut l, g, j, row, mut seen) {
+            return false
+        }
+    }
+    true
+}
+
+// The value that holds parameter `k` when the body starts.
+fn typed_parameter(native: closed.NativeBody, sig: check.Signature, k: u64) -> Option[u32] {
+    let params = view native.body.blocks[0].params
+    let mut before = 0u64
+    let mut arity = 0u64
+    for j in 0u64 .. list.len(sig.params) {
+        if sig.params[j] != types.UNIT && sig.params[j] != types.NEVER {
+            arity += 1
+            if j < k {
+                before += 1
+            }
+        }
+    }
+    let at = list.len(params) - arity + before
+    if at < list.len(params) {
+        Some(params[at])
+    } else {
+        None
+    }
+}
+
+// Which of the `waiting` rows a call of `f` gets in its list: each is a parameter and the
+// address lent for it. A row this body was itself lent comes first. An inlined callee takes only
+// such a row, as its own copy of any other stays in registers.
+fn row_kept(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    f: u64,
+    inlined: bool,
+    waiting: List[(u64, u32)],
+    places: List[TypedPlace],
+) -> Option[u64] {
+    if list.is_empty(waiting) || inlined && vector_helper(m, c, mut l, f) == Ok(()) {
+        return None
+    }
+    for lent in [true, false] {
+        if inlined && !lent {
+            break
+        }
+        for (k, id) in waiting {
+            let Some(row) = places[int.widen(id)].row else {
+                continue
+            }
+            let mut seen: List[(u64, u64)] = ir.empty_list()
+            if row.lent == lent && keeps_row(m, c, mut l, f, k, row.ty, mut seen) {
+                return Some(k)
+            }
+        }
+    }
+    None
+}
+
+fn row_unloaded(p: TypedPlace) -> bool {
+    match p.row {
+        Some(row) => row.home == None,
+        None => false,
+    }
+}

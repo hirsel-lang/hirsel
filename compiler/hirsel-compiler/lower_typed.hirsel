@@ -390,6 +390,8 @@ type TypedRow {
     first: u32,
     span: Option[(u32, u32)],
     home: Option[ir.AddressBase],
+    // Whether the body was lent the row where it lies, so that no two copies of a part differ.
+    lent: bool,
 }
 
 type TypedPlace {
@@ -442,6 +444,10 @@ fn typed_words(mut l: Lower, p: TypedPlace, n: u64) -> List[ir.ValueId] {
     if n == 1 {
         if let Some(v) = p.handle {
             return [v]
+        }
+        if p.packed != types.NO_TYPE {
+            let a = typed_address(mut l, p)
+            return [load(mut l, a)]
         }
     }
     if n >= WIDE {
@@ -519,6 +525,15 @@ fn typed_words(mut l: Lower, p: TypedPlace, n: u64) -> List[ir.ValueId] {
         }
     }
     out
+}
+
+fn typed_store(mut l: Lower, p: TypedPlace, xs: List[ir.ValueId]) {
+    if p.packed != types.NO_TYPE {
+        let a = typed_address(mut l, p)
+        emit(mut l, ir.Store(address: a, value: one(xs)))
+    } else {
+        store_aggregate(mut l, p.base, int.widen(p.at), xs)
+    }
 }
 
 fn typed_type(rows: List[u32], slot: source.closed_ops.SlotType) -> u32 {
@@ -743,7 +758,14 @@ fn typed_locate(
                         && types.is_product(c.tys, el) {
                         p = TypedPlace(
                             loan: None,
-                            row: Some(TypedRow(ptr: at, ty: el, first: 0, span: None, home: None)),
+                            row: Some(TypedRow(
+                                ptr: at,
+                                ty: el,
+                                first: 0,
+                                span: None,
+                                home: None,
+                                lent: false,
+                            )),
                             length: None,
                             handle: None,
                             base: ir.ValueBase(at),
@@ -783,7 +805,9 @@ fn typed_locate(
                         continue
                     }
                 }
-                typed_load_row(m, c, mut l, mut p)?
+                if packed == 0 || !typed_row_elements(m, c, mut l, mut p) {
+                    typed_load_row(m, c, mut l, mut p)?
+                }
                 let kept = match p.row {
                     Some(held) => {
                         let span = match held.span {
@@ -796,6 +820,7 @@ fn typed_locate(
                             first: held.first,
                             span,
                             home: held.home,
+                            lent: held.lent,
                         ))
                     },
                     None => None,
@@ -908,6 +933,37 @@ fn packed_lanes_in_place(
     true
 }
 
+// The address `offset` bytes into the packed row at `ptr`.
+fn typed_row_at(mut l: Lower, ptr: ir.ValueId, offset: u64) -> ir.ValueId {
+    if offset == 0 {
+        return ptr
+    }
+    let step = constant(mut l, offset)
+    wrap(mut l, ir.Add, ptr, step)
+}
+
+// Names the packed elements of an inline array in a lent row where they lie.
+fn typed_row_elements(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    mut p: TypedPlace,
+) -> bool {
+    let Some(row) = p.row else {
+        return false
+    }
+    if !row.lent || row.home != None {
+        return false
+    }
+    let Some(offset) = row_elements(m, c, row.ty, int.widen(p.at), p.ty) else {
+        return false
+    }
+    p.row = None
+    p.base = ir.ValueBase(typed_row_at(mut l, row.ptr, offset))
+    p.at = 0
+    true
+}
+
 // Loads the lanes of a packed row that the place names, and no others.
 fn typed_load_row(
     m: source.syntax.Module,
@@ -926,16 +982,17 @@ fn typed_load_row(
     }
     let first: u64 = int.widen(p.at)
     if packed_lanes_in_place(m, c, row.ty, first, p.ty) {
-        let offset = layout.lanes[first].offset
-        let ptr = if offset == 0 {
-            row.ptr
-        } else {
-            let step = constant(mut l, offset)
-            wrap(mut l, ir.Add, row.ptr, step)
-        }
         p.row = None
-        p.base = ir.ValueBase(ptr)
+        p.base = ir.ValueBase(typed_row_at(mut l, row.ptr, layout.lanes[first].offset))
         p.at = 0
+        return Ok(())
+    }
+    if row.lent && typed_width(m, c, p.ty) == 1 {
+        let lane = layout.lanes[first]
+        p.row = None
+        p.base = ir.ValueBase(typed_row_at(mut l, row.ptr, lane.offset))
+        p.at = 0
+        p.packed = lane_scalar(lane)
         return Ok(())
     }
     let mut words: List[ir.ValueId] = ir.empty_list()
@@ -945,7 +1002,15 @@ fn typed_load_row(
     }
     let home = ir.SlotBase(ir.SlotId(id: slots_for(mut l, list.len(words))))
     store_aggregate(mut l, home, 0, words)
-    p.row = Some(TypedRow(ptr: row.ptr, ty: row.ty, first: p.at, span: None, home: Some(home)))
+    p
+        .row = Some(TypedRow(
+        ptr: row.ptr,
+        ty: row.ty,
+        first: p.at,
+        span: None,
+        home: Some(home),
+        lent: row.lent,
+    ))
     p.base = home
     p.at = 0
     Ok(())
@@ -959,6 +1024,10 @@ fn typed_repack(
 ) -> Result[(), String] {
     let mut part = place
     let Some(held) = part.row else {
+        return Ok(())
+    }
+    // Only a call names a row it does not load, and it writes back what the callee was given.
+    if held.home == None {
         return Ok(())
     }
     let (Some(home), Some(row)) = (held.home, data_schema.list_packing(m, c, held.ty)) else {
@@ -1083,6 +1152,8 @@ fn typed_call(
     let mut indirect: List[bool] = ir.empty_list()
     let mut copies: List[(ir.AddressId, ir.AddressId)] = ir.empty_list()
     let mut repacks: List[u32] = ir.empty_list()
+    let mut waiting: List[(u64, u32)] = ir.empty_list()
+    let mut written: List[TypedPlace] = ir.empty_list()
     let split = !list.is_empty(results) && n == 2
     let mut j = if split
         || list.is_empty(results) && sig.result != types.UNIT && sig.result != types.NEVER {
@@ -1091,6 +1162,9 @@ fn typed_call(
         0u64
     }
     let destination = j == 1
+    if destination {
+        typed_load_row(m, c, mut l, mut places[int.widen(args[0].id)])?
+    }
     for i in 0u64 .. list.len(sig.params) {
         let t = sig.params[i]
         let none = Place(local: 0, at: None, offset: 0, packed: types.NO_TYPE)
@@ -1110,8 +1184,22 @@ fn typed_call(
             if !arg.is_place {
                 return Error("missing typed argument place")
             }
-            let p = places[k]
-            if sig.modes[i] == source.syntax.MUT
+            let mut p = places[k]
+            if row_unloaded(p) {
+                if let Some(
+                    row,
+                ) = p.row && variant == None && p.at == 0 && p.ty == row.ty && t == row.ty {
+                    ir.push(mut waiting, (i, arg.id))
+                    ir.push(mut homes, none)
+                    ir.push(mut values, ir.empty_list())
+                    ir.push(mut indirect, address)
+                    continue
+                }
+                typed_load_row(m, c, mut l, mut p)?
+                if sig.modes[i] == source.syntax.MUT && option.is_some(p.row) {
+                    ir.push(mut written, p)
+                }
+            } else if sig.modes[i] == source.syntax.MUT
                 && option.is_some(p.row)
                 && !typed_repack_follows(cur, at_inst, arg.id) {
                 ir.push(mut repacks, arg.id)
@@ -1131,7 +1219,9 @@ fn typed_call(
             ir.push(mut values, ir.empty_list())
         } else {
             let xs = if arg.is_place {
-                typed_words(mut l, places[k], words(m, c, t))
+                let mut p = places[k]
+                typed_load_row(m, c, mut l, mut p)?
+                typed_words(mut l, p, words(m, c, t))
             } else {
                 [vs[k]]
             }
@@ -1185,12 +1275,37 @@ fn typed_call(
         l.propagate = handler
         l.fail = None
     }
-    let out = if variant == None
+    let inlined = variant == None
         && embeds(m, c, mut l, f)
-        && profitable_inline(m, c, mut l, f, values, indirect) {
-        embedded(m, c, mut l, f, values, homes, indirect)?
+        && profitable_inline(m, c, mut l, f, values, indirect)
+    let kept = row_kept(m, c, mut l, f, inlined, waiting, places)
+    for (i, id) in waiting {
+        let mut p = places[int.widen(id)]
+        if let Some(row) = p.row && kept == Some(i) {
+            homes[i] = Place(local: 0, at: Some(row.ptr), offset: 0, packed: types.NO_TYPE)
+            continue
+        }
+        typed_load_row(m, c, mut l, mut p)?
+        if sig.modes[i] == source.syntax.MUT {
+            ir.push(mut written, p)
+        }
+        homes[i] = typed_home(mut l, p)
+    }
+    let out = if inlined {
+        if let Some(k) = kept {
+            ir.push(mut l.lent_rows, embedded_base(m, c, mut l.program, f) + k)
+        }
+        let given = embedded(m, c, mut l, f, values, homes, indirect)
+        if kept != None {
+            let _ = ir.pop(mut l.lent_rows)
+        }
+        given?
     } else {
-        let callee = callback_target(mut l, target, variant)
+        let entry = match kept {
+            Some(k) => Some(ROW_ENTRY_FIRST + int.narrow::[u64, u8](k)),
+            None => variant,
+        }
+        let callee = callback_target(mut l, target, entry)
         header_argument(mut l, f, mut values, mut indirect)
         let mut passed: List[ir.Arg] = ir.empty_list()
         if destination && indirect_result(mut l, target, n) {
@@ -1301,13 +1416,15 @@ fn typed_call(
     for id in repacks {
         typed_repack(m, c, mut l, places[int.widen(id)])?
     }
+    for p in written {
+        typed_repack(m, c, mut l, p)?
+    }
     if split {
         let p = places[int.widen(args[0].id)]
         vs[int.widen(results[0])] = out[0]
         store_aggregate(mut l, p.base, int.widen(p.at), [out[1]])
     } else if destination && !placed {
-        let p = places[int.widen(args[0].id)]
-        store_aggregate(mut l, p.base, int.widen(p.at), out)
+        typed_store(mut l, places[int.widen(args[0].id)], out)
     } else if !list.is_empty(results) {
         vs[int.widen(results[0])] = one(out)
     }
@@ -3131,7 +3248,8 @@ fn typed_narrow_edge(
 
 // Whether each address is used once, to name a field within it. The use may pass through a value
 // that holds the address and nothing reads. Such a place needs no copy of its own: a packed
-// row loads the field alone. Any other row has one copy all its parts share.
+// row loads the field alone. Any other row has one copy all its parts share. A place used by one
+// call alone needs none either: the call copies the row if its callee cannot use it packed.
 fn typed_projected(f: source.closed_ops.TypedBody) -> List[bool] {
     let mut projected: List[bool] = ir.empty_list()
     let mut indexed = false
@@ -3151,6 +3269,10 @@ fn typed_projected(f: source.closed_ops.TypedBody) -> List[bool] {
     let mut held: List[u32] = ir.empty_list()
     let mut held_uses: List[u32] = ir.empty_list()
     let mut held_next: List[u32] = ir.empty_list()
+    let mut calls: List[u32] = ir.empty_list()
+    let mut repacks: List[u32] = ir.empty_list()
+    ir.fill(mut calls, list.len(f.addresses), 0)
+    ir.fill(mut repacks, list.len(f.addresses), 0)
     ir.fill(mut projected, list.len(f.addresses), false)
     ir.fill(mut uses, list.len(f.addresses), 0)
     ir.fill(mut next, list.len(f.addresses), check.NONE)
@@ -3225,6 +3347,14 @@ fn typed_projected(f: source.closed_ops.TypedBody) -> List[bool] {
                     for a in args {
                         if a.is_place {
                             uses[int.widen(a.id)] += 1
+                            if let DirectCall(_) = callee {
+                                calls[int.widen(a.id)] += 1
+                            } else if let PrimitiveCall(
+                                code,
+                                _,
+                            ) = callee && code == closed.NATIVE_REPACK {
+                                repacks[int.widen(a.id)] += 1
+                            }
                         }
                     }
                 },
@@ -3296,6 +3426,10 @@ fn typed_projected(f: source.closed_ops.TypedBody) -> List[bool] {
     let mut k = list.len(uses)
     while k > 0 {
         k -= 1
+        if calls[k] == 1 && uses[k] == 1 + repacks[k] {
+            projected[k] = true
+            continue
+        }
         if uses[k] != 1 {
             continue
         }
@@ -3552,6 +3686,7 @@ fn project_typed(
     inputs: List[ir.ValueId],
     take headers: Map[u32, ir.ValueId],
     output: Option[ir.ValueId],
+    lent: Option[LentRow],
 ) -> Result[List[ir.ValueId], String] {
     let mut headers = take headers
     let f = view native.body
@@ -3646,7 +3781,7 @@ fn project_typed(
     }
     let mut places: List[TypedPlace] = ir.empty_list()
     let mut origins: Map[u32, u32] = map.new()
-    let projected = typed_projected(f)
+    let mut projected = typed_projected(f)
     let mut refund_frames: Map[u32, (bool, Option[ir.ValueId])] = map.new()
     let mut unwraps: Map[u32, u32] = map.new()
     let mut read: Option[List[bool]] = None
@@ -3668,6 +3803,38 @@ fn project_typed(
                 at: 0,
                 packed: types.NO_TYPE,
                 ty: typed_type(native.rows, addr.ty),
+            ),
+        )
+    }
+    if let Some(held) = view lent {
+        if list.is_empty(projected) {
+            ir.fill(mut projected, list.len(f.addresses), false)
+        }
+        for k in 0u64 .. list.len(held.parts) {
+            if held.parts[k] != OutsideRow {
+                projected[k] = row_lanes(held.parts[k])
+            }
+        }
+        let ptr = vs[int.widen(held.param)]
+        ir.map_insert(mut origins, held.param, ir.narrow(list.len(places)))
+        ir.push(
+            mut places,
+            TypedPlace(
+                loan: None,
+                row: Some(TypedRow(
+                    ptr: ptr,
+                    ty: held.ty,
+                    first: 0,
+                    span: None,
+                    home: None,
+                    lent: true,
+                )),
+                length: None,
+                handle: None,
+                base: ir.ValueBase(ptr),
+                at: 0,
+                packed: types.NO_TYPE,
+                ty: held.ty,
             ),
         )
     }
@@ -4703,6 +4870,21 @@ fn typed_function(
         }
         ir.push(mut inputs, word)
     }
+    let mut lent: Option[LentRow] = None
+    for k in 0u64 .. own {
+        if !takes_row(l, k, int.widen(closed.native_parameter(from, k))) {
+            continue
+        }
+        let ty = sig.params[k]
+        let mut onward: List[(u64, u64)] = ir.empty_list()
+        let Some(param) = typed_parameter(native, sig, k) else {
+            return Error("missing lent row parameter")
+        }
+        let Some(take parts) = row_parts_of(m, c, mut l, native, param, ty, mut onward) else {
+            return Error("a function needs the words of a row lent where it lies")
+        }
+        lent = Some(LentRow(param: param, ty: ty, parts: take parts))
+    }
     if list.is_empty(l.exits)
         && !list.is_empty(l.inline_loans)
         && !typed_lends_frame(m, c, mut l.program, native, index, kept) {
@@ -4749,6 +4931,7 @@ fn typed_function(
         inputs,
         take headers,
         output,
+        lent,
     )
     l.fail = outer
     for (mark, id) in transferred {
@@ -4794,7 +4977,7 @@ fn typed_intrinsic(
         assertions: map.new(),
         callbacks: map.new(),
     )
-    Ok(one(project_typed(None, None, mut l, native, inputs, map.new(), None)?))
+    Ok(one(project_typed(None, None, mut l, native, inputs, map.new(), None, None)?))
 }
 
 fn typed_member(
@@ -4806,7 +4989,16 @@ fn typed_member(
     values: List[ir.ValueId],
 ) -> Result[List[ir.ValueId], String] {
     let native = closed.typed_member(m, c, i, args)?
-    let result = project_typed(Some(view m), Some(view c), mut l, native, values, map.new(), None)?
+    let result = project_typed(
+        Some(view m),
+        Some(view c),
+        mut l,
+        native,
+        values,
+        map.new(),
+        None,
+        None,
+    )?
     if words(m, c, c.types[i]) == 1 {
         return Ok(take result)
     }
