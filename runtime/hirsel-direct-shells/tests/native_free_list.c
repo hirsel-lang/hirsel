@@ -333,12 +333,13 @@ static int starts_inside(Word stride, Word count, Word width) {
 }
 
 /* A full list of `items` made in one call. */
-static struct Object take_full(Word stride, Word width, Word items, Word first) {
-    struct Out got = list_one_block(stride, items, width, 8);
+static struct Object take_full(Word stride, Word width, Word items, Word alignment, Word first) {
+    struct Out got = list_one_block(stride, items, width, alignment);
     assert(got.status == 0);
     struct Object o = {(Word *)got.value, 0, rounded(items * width, 8), first, stride, width, items};
     assert(o.at[1] == items && o.at[2] == items);
-    assert(inside(&o) == starts_inside(stride, items, width));
+    assert(o.at[0] % alignment == 0);
+    assert(inside(&o) == (alignment <= 16 && starts_inside(stride, items, width)));
     stamp((Word *)o.at[0], items * (stride / 8), first);
     return o;
 }
@@ -448,6 +449,10 @@ static void audit(Word id, const struct Object *held, Word count) {
             assert(o->at[-1] == o->charge);
             continue;
         }
+        if ((items[-2] & 255) == 253) {
+            assert(!items[-1] && items[-2] >> 56 == (id ? 192 | id : 0));
+            items = (Word *)items[-3] + 2;
+        }
         assert(items[-1] == o->charge);
         if ((items[-2] & 255) == 255) {
             assert(items[-2] >> 56 == (id ? 192 | id : 0));
@@ -545,7 +550,8 @@ static void *contending(void *raw) {
         } else if (r % 3 == 0) {
             const Word stride = 8 * (1 + r / 8 % 4);
             const Word width = stride - r / 64 % 8;
-            *o = r / 512 % 2 ? take_full(stride, width, r / 1024 % 90, first)
+            const Word alignment = 8ULL << r / 92160 % 8;
+            *o = r / 512 % 2 ? take_full(stride, width, r / 1024 % 90, alignment, first)
                              : take_list(stride, width, first);
         } else {
             *o = take(some_size(&seed), r / 8 % 5000, first);
@@ -908,7 +914,8 @@ static void one_block_lists(void) {
         Word stride, count, alignment, inside;
     } edges[] = {{1, 1, 1, 1},      {1, 480, 1, 1},   {1, 481, 1, 0},  {8, 60, 8, 1},
                  {8, 61, 8, 0},    {16, 30, 16, 1},  {32, 15, 32, 0},  {8, 0, 8, 0},
-                 {480, 1, 16, 1},  {488, 1, 8, 0}};
+                 {480, 1, 16, 1},  {488, 1, 8, 0},
+                 {8, 512, 64, 0},  {1, 9, 4096, 0},  {8, 40000, 64, 0}, {1, 300000, 1 << 20, 0}};
     for (size_t i = 0; i < sizeof edges / sizeof *edges; i++) {
         const Word size = edges[i].stride * edges[i].count;
         for (int full = 0; full < 2; full++) {
@@ -919,6 +926,9 @@ static void one_block_lists(void) {
             assert(!got.status && at[1] == edges[i].count && at[2] == edges[i].count);
             assert((at[0] == (Word)(at + 4)) == edges[i].inside && !at[0] == !size);
             assert(state[LIMIT_W] == (full ? UINT64_MAX : rounded(size, 8)));
+            assert(at[0] % edges[i].alignment == 0);
+            /* The next list to ask for an aligned buffer gets this one, as it was left. */
+            if (full && edges[i].alignment > 16) assert(((uint8_t *)at[0])[size - 1]);
             if (size) memset((void *)at[0], 0xa5, size);
             free_list(at);
             assert(state[LIMIT_W] == (full ? ~rounded(size, 8) : 0));
@@ -940,8 +950,8 @@ static void one_block_lists(void) {
 
     /* An inner limit admits what the lists grow to, and an outer one has the rest. */
     state[EPOCH_W] = 0x100;
-    struct Object held[] = {take(100, 1000, 1), take_full(8, 5, 4, 100), take_full(8, 8, 60, 200),
-                            take_full(24, 13, 9, 900), take_full(8, 8, 8, 1200)};
+    struct Object held[] = {take(100, 1000, 1), take_full(8, 5, 4, 8, 100), take_full(8, 8, 60, 8, 200),
+                            take_full(24, 13, 9, 8, 900), take_full(8, 8, 8, 8, 1200)};
     enum { LISTS = sizeof held / sizeof *held };
     const Word first = 1000 + 24 + 480 + 120 + 64;
     assert(state[LIMIT_W] == first);

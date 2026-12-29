@@ -16,6 +16,8 @@
 .equ ENTRY_STACK, 3088
 .equ LARGE_LIMIT, 262144
 .equ DIRECT_CLASS, 255
+# The items of an aligned list lie inside a block of another class. The word before this
+# header is the address of that block's header, which holds the charge.
 .equ ALIGNED_CLASS, 253
 .equ SLAB_CLASS, 254
 # Payloads through 2048 bytes have a class per 16 bytes, larger ones eight per doubling.
@@ -1220,6 +1222,7 @@
     jmp .Ldone\@
 .Lgeneric\@:
     .endif
+.Lblock\@:
     mov rsi, rax
     movzx eax, al
     mov edx, DIRECT_CLASS
@@ -1254,7 +1257,7 @@
     je .Lunmap\@
     mov r10d, ALIGNED_CLASS
     cmp rax, r10
-    je .Lunmap_aligned\@
+    je .Laligned\@
     mov [rdi], rax
     lea r10, [r11 + 8*rax + 64]
     mov rcx, [r10]
@@ -1332,17 +1335,13 @@
     mov rdi, r10
     mov rsi, rdx
     jmp .Lkeep\@
-.Lunmap_aligned\@:
+.Laligned\@:
 .ifdef HIRSEL_DEBUG_HEAP
     bts qword ptr [rdi], DEAD_BIT
 .endif
-    mov rsi, [rdi - 8]
-    mov rdi, [rdi - 16]
-    mov eax, STATE
-    cmp r11, rax
-    je .Lreturn\@
-    leave_map rdi, rsi, r11, rax, rcx
-    jmp .Lreturn\@
+    mov rdi, [rdi - 8]
+    mov rax, [rdi]
+    jmp .Lblock\@
 .Lrel_trap\@:
     ud2
 .Lreturn\@:
@@ -2002,101 +2001,41 @@
     jc .Laligned_ovf
     and rax, -8
     mov r15, rax
-    mov r10, r9
-    add r10, rcx
+    mov [rsp + 8], rsi
+    mov [rsp + 16], rcx
+    mov rsi, r9
+    add rsi, rcx
     jc .Laligned_ovf
-    add r10, 4158
+    add rsi, 16
     jc .Laligned_ovf
-    and r10, -4096
+    storage_site r10, 40
+    mov [rsp], r10
     load_state rdi, rax
-    mov r11, [rdi + 24]
-    add r11, r15
-    jc .Laligned_refuse
-    push r12
-    push rbx
-    mov r12, r10
-    mov rbx, rcx
-    mov [rsp + 16], rsi
-    mov [rsp + 24], r9
-    mov [rsp + 32], r15
-    xor r15d, r15d
-    mov esi, LIST_STORAGE
-    allocate r15, .Laligned_pop_denied, 56, zero=0, resolved=1
-    mov r13, rax
-.Laligned_map:
-    push rdi
-    xor edi, edi
-    mov rsi, r12
-    mov edx, 3
-    mov r10d, 0x4022
-    movabs r8, -1
-    xor r9d, r9d
-    mov eax, 9
-    syscall
-    pop rdi
-    movabs rcx, -4096
-    cmp rax, rcx
-    ja .Laligned_mmap_fail
-    mov [rax], r12
-    mov ecx, STATE
-    cmp rdi, rcx
-    je .Laligned_mapped
-    hold_map rax, r12, rdi, rcx
-.Laligned_mapped:
-    lea rcx, [rax + 47]
-    add rcx, rbx
-    mov rdx, rbx
-    neg rdx
-    and rcx, rdx
-    mov rbx, rcx
-    mov [rbx - 32], rax
-    mov [rbx - 24], r12
+    allocate r15, .Lone_denied, 0, zero=0, resolved=1
+    # The items follow a header of their own, which leads a release to the block.
+    mov rcx, [rsp + 16]
+    lea r13, [rax + rcx + 31]
+    neg rcx
+    and r13, rcx
+    sub rax, 16
+    mov [r13 - 24], rax
     mov r9d, ALIGNED_CLASS
     or r9, [rdi + EPOCH - STATE]
-    mov [rbx - 16], r9
-    mov r15, [rsp + 32]
-    mov [rbx - 8], r15
-    add [rdi + 24], r15
-    mov rsi, [rsp + 24]
-    storage_site r10, 56
-    mov [rsp + 32], r10
-    observe rbx, rsi, r9, 32
-    mov rdx, [rdi + CACHE]
-    test rdx, rdx
-    je .Laligned_cache_ok
-    cache_room rdi, r10, r8
-    cmp [rdi + CACHE + 8], r10
-    jbe .Laligned_cache_ok
-    mov r8, rdi
-    flush_cache
-    mov rdi, r8
-.Laligned_cache_ok:
-    mov rsi, [rsp + 16]
+    mov [r13 - 16], r9
+    xor r15d, r15d
+    mov [r13 - 8], r15
+    mov esi, LIST_STORAGE
+    allocate r15, .Lone_denied, 40, zero=0, resolved=1
+    mov rsi, [rsp + 8]
     xor edx, edx
-    mov [r13], rbx
-    mov [r13 + 8], rsi
-    mov [r13 + 16], rsi
-    mov [r13 + 24], rdx
-    mov rax, r13
-    pop rbx
-    pop r12
+    mov [rax], r13
+    mov [rax + 8], rsi
+    mov [rax + 16], rsi
+    mov [rax + 24], rdx
     jmp .Lone_made
-.Laligned_mmap_fail:
-    mov r8, rdi
-    mov rdx, [r8 + CACHE]
-    test rdx, rdx
-    je 99f
-    flush_cache
-    mov rdi, r8
-    jmp .Laligned_map
-.Laligned_pop_denied:
-    pop rbx
-    pop r12
-    jmp .Lone_denied
 .Laligned_ovf:
     load_state rdi, rax
     mov r15, -1
-.Laligned_refuse:
     mov r11, [rdi + 24]
     not r11
     mov [rdi + CAUSE_REQ - STATE], r15
