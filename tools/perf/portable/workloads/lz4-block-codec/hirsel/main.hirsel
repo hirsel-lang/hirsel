@@ -1,0 +1,257 @@
+const BLOCK: u64 = 65536
+
+type Job: key = Fast | Hc | Stream | Decode | Continue
+
+fn word(raw: Bytes, mut at: u64) -> Result[u64, String] {
+    if at + 4 > list.len(raw) {
+        return Error("missing length")
+    }
+    let n: u32 = list.word_le(raw, at)
+    at += 4
+    Ok(int.widen(n))
+}
+
+fn damage(raw: Bytes, out: Stdout) -> Result[(), String] waits {
+    let mut at = 0u64
+    let mut cases = 0u64
+    let mut refused = 0u64
+    let mut zero = 0u64
+    while at < list.len(raw) {
+        let n = word(raw, mut at)?
+        let cap = word(raw, mut at)?
+        let want = word(raw, mut at)?
+        if at + n > list.len(raw) || cap > 4096 {
+            return Error("invalid damage record")
+        }
+        let mut dst: Bytes = list.new()
+        list.fill(mut dst, cap, 0)
+        let got = lz4.decompress_safe_to(list.slice(raw, at, at + n), mut dst)
+        at += n
+        cases += 1
+        match got {
+            Error(e) => {
+                if want == 0xfffffffe && e == lz4.InvalidOffset {
+                    zero += 1
+                } else if want == 0xffffffff {
+                    refused += 1
+                } else {
+                    return Error(
+                        "damage case \(cases): unexpected refusal, wanted \(want), cap \(cap)",
+                    )
+                }
+            },
+            Ok(size) => {
+                if size != want || at + size > list.len(raw) {
+                    return Error("damage case \(cases): got \(size), wanted \(want), cap \(cap)")
+                }
+                if list.slice(dst, 0, size) != list.slice(raw, at, at + size) {
+                    return Error("damage case \(cases): recovered bytes differ")
+                }
+                at += size
+            },
+        }
+    }
+    if zero == 0 || refused == 0 {
+        return Error("missing negative classes")
+    }
+    stdout.write(out, "cases=\(cases) refused=\(refused) accepted-zero=\(zero)\n")
+        ?=> |_| string.from("stdout")
+    Ok(())
+}
+
+type Span {
+    start: u64,
+    end: u64,
+}
+
+// The input, the places of its blocks, and everything the window writes to.
+type Work {
+    job: Job,
+    block: u64,
+    raw: Bytes,
+    spans: List[Span],
+    buffers: List[Bytes],
+    whole: Bytes,
+    sizes: List[u64],
+}
+
+fn decodes(job: Job) -> bool noalloc {
+    job == Decode || job == Continue
+}
+
+fn prepare(job: Job, take raw: Bytes, block: u64, count: u64) -> Result[Work, String] {
+    let bound = lz4.compress_bound(block)
+    let mut w = Work(
+        job: job,
+        block: block,
+        raw: take raw,
+        spans: list.with_capacity(count),
+        buffers: list.with_capacity(count),
+        whole: list.new(),
+        sizes: list.new(),
+    )
+    list.fill(mut w.sizes, count, 0)
+    let mut at = 0u64
+    for _ in 0 .. count {
+        let n = if decodes(job) {
+            word(w.raw, mut at)?
+        } else {
+            block
+        }
+        if n > bound || at + n > list.len(w.raw) {
+            return Error("invalid block")
+        }
+        list.push(mut w.spans, Span(start: at, end: at + n))
+        at += n
+        if job != Continue {
+            let mut dst: Bytes = list.new()
+            let room = if job == Decode {
+                block
+            } else {
+                bound
+            }
+            list.fill(mut dst, room, 0)
+            list.push(mut w.buffers, take dst)
+        }
+    }
+    if job == Continue {
+        list.fill(mut w.whole, count * block, 0)
+    }
+    Ok(take w)
+}
+
+// One pass over all blocks: the timed work.
+fn pass(mut w: Work, mut hc: lz4.HcState, mut enc: lz4.StreamEncode) -> bool noalloc {
+    let block = w.block
+    for i in 0 .. list.len(w.spans) {
+        let b = w.spans[i]
+        let input = list.slice(w.raw, b.start, b.end)
+        let got = match w.job {
+            Fast => lz4.compress_default_to(input, mut w.buffers[i]),
+            Hc => lz4.compress_hc_to(mut hc, input, mut w.buffers[i]),
+            Stream => lz4.stream_encode(
+                mut enc,
+                list.slice(w.raw, 0, b.end),
+                b.start,
+                mut w.buffers[i],
+            ),
+            Decode => lz4.decompress_safe_to(input, mut w.buffers[i]),
+            Continue => lz4.decompress_next_to(input, mut w.whole, i * block, block),
+        }
+        let Ok(n) = got else {
+            return false
+        }
+        if n == 0 || (decodes(w.job) && n != block) {
+            return false
+        }
+        w.sizes[i] = n
+    }
+    true
+}
+
+fn result_of(w: Work, i: u64) -> View[Bytes] in w {
+    if w.job == Continue {
+        list.slice(w.whole, i * w.block, i * w.block + w.sizes[i])
+    } else {
+        list.slice(w.buffers[i], 0, w.sizes[i])
+    }
+}
+
+// Every result in order. Encoded blocks carry their length, as decoding reads it.
+fn dump_of(w: Work) -> Bytes {
+    let mut answer: Bytes = list.new()
+    for i in 0 .. list.len(w.sizes) {
+        if !decodes(w.job) {
+            let pos = list.len(answer)
+            list.fill(mut answer, 4, 0)
+            let len: u32 = int.narrow(w.sizes[i])
+            list.set_word_le(mut answer, pos, len)
+        }
+        list.append(mut answer, result_of(w, i))
+    }
+    answer
+}
+
+fn count_of(argv: Args, i: u64, most: u64) -> Result[u64, String] {
+    let Some(text) = args.get(argv, i) else {
+        return Error("blocks and rounds required")
+    }
+    let n: u64 = int.parse(text) ?=> |_| string.from("invalid count")
+    if n == 0 || n > most {
+        return Error("invalid count")
+    }
+    Ok(n)
+}
+
+fn benchmark(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let (Some(op), Some(path)) = (args.get(argv, 0), args.get(argv, 1)) else {
+        return Error("operation and file required")
+    }
+    let mut raw: Bytes = list.new()
+    std.file.read_bounded(d, mut raw, path, 67108864) ?=> |_| string.from("cannot read input")
+    if op == "damage" {
+        return damage(raw, out)
+    }
+    let job = match op {
+        "fast" => Fast,
+        "hc" => Hc,
+        "stream" => Stream,
+        "decode" => Decode,
+        "continue" => Continue,
+        _ => return Error("invalid operation"),
+    }
+    let count = count_of(argv, 2, 128)?
+    let rounds = count_of(argv, 3, 16)?
+    let mut fifo: Option[(String, String)] = None
+    if let (
+        Some("--perf-fifo"),
+        Some(ctl),
+        Some(ack),
+    ) = (args.get(argv, 4), args.get(argv, 5), args.get(argv, 6)) {
+        fifo = perf_fifo_ready(d, Some((clone(ctl), clone(ack))))
+    }
+    let mut w = prepare(job, take raw, BLOCK, count)?
+    let mut hc = lz4.hc_state()
+    let mut encoders: List[lz4.StreamEncode] = list.with_capacity(rounds)
+    for _ in 0 .. rounds {
+        list.push(mut encoders, lz4.stream_encoder())
+    }
+    toggle(d, fifo, "enable\n")?
+    let start = host.mono_ns(clock)
+    for k in 0 .. rounds {
+        if !pass(mut w, mut hc, mut encoders[k]) {
+            return Error("codec failure")
+        }
+    }
+    let elapsed = host.mono_ns(clock) - start
+    toggle(d, fifo, "disable\n")?
+    let mut digest = 1u64
+    let mut total = 0u64
+    for i in 0 .. count {
+        let n = w.sizes[i]
+        total += n
+        digest = int.wrapping_add(int.wrapping_mul(digest, 31), n)
+        for byte in result_of(w, i) {
+            digest = int.wrapping_add(int.wrapping_mul(digest, 31), int.widen(byte))
+        }
+    }
+    if args.get(argv, 4) == Some("--dump") {
+        let Some(file) = args.get(argv, 5) else {
+            return Error("dump path missing")
+        }
+        std.file.write(d, file, dump_of(w)) ?=> |_| string.from("cannot write dump")
+    }
+    stdout.write(
+        out, "{\"rounds\":\(rounds),\"bytes\":\(rounds*count*BLOCK),\"written\":\(total),\"digest\":\"\(digest)\",\"kernel_ns\":\(elapsed)}\n",
+    )
+        ?=> |_| string.from("stdout")
+    Ok(())
+}
+
+pub fn main(argv: Args, d: Dir, c: Clock, out: Stdout) -> Result[(), Exit] waits {
+    if let Error(why) = benchmark(argv, d, c, out) {
+        stdout.write(out, "\(why)\n") ?=> |_| Exit(status: 1)
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}
