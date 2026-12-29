@@ -4,6 +4,7 @@ SHELL := /bin/bash
 root := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
 export PATH := $(HOME)/.cargo/bin:$(PATH)
 export LC_ALL := C.UTF-8
+export HIRSEL_NO_RESIDENT := 1
 export RUSTFLAGS := -C target-cpu=x86-64-v3 -C codegen-units=1
 export CARGO_PROFILE_RELEASE_LTO := fat
 rev := 3b464d115afddedf2271ff7b3d9564aa2103d752
@@ -11,9 +12,13 @@ uutils_url := https://codeload.github.com/uutils/sed/tar.gz/$(rev)
 cache := $(HOME)/.cache/hirsel-bench-peers/hsed-stream-script-startup
 flags := -std=c++17 -O3 -march=x86-64-v3 -Wall -Wextra -Werror -pthread
 HIRSEL ?= $(HOME)/.cache/hirsel/compiler-kit/hirsel
+build_flags := --release --frozen --package-store vendor --target-cpu x86-64-v3
 
-.PHONY: all peer driver check
-all: peer check
+.PHONY: all subject peer driver check
+all: subject peer check
+
+subject: $(root)hirsel/tools/hsed/main.hirsel
+	cd "$(root)" && "$(HIRSEL)" build hirsel/tools/hsed $(build_flags) -o "$(CURDIR)/hsed"
 
 peer: driver sed
 	cp sed peer
@@ -33,7 +38,7 @@ sed: sed.tar.gz
 driver: $(root)driver.cpp
 	$(CXX) $(flags) $< -o $@ -lcrypto
 
-check: driver peer
+check: driver peer subject
 	./driver generate inputs
 	sha256sum --quiet -c "$(root)corpus.sha256"
 	./driver oracle | cmp - "$(root)answers.txt"
