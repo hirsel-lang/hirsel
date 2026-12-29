@@ -99,6 +99,7 @@ fn routes<P: Prefix + Copy>(
 ) -> (usize, u128) {
     let order = match action {
         "sorted" | "small" => action,
+        "private-build" | "private-lookup" => "private-build",
         _ => "shuffled",
     };
     let data = read(format!("{family}-{order}.bin")).unwrap();
@@ -118,7 +119,7 @@ fn routes<P: Prefix + Copy>(
         }
         t
     };
-    if matches!(action, "sorted" | "shuffled" | "small") {
+    if matches!(action, "sorted" | "shuffled" | "small" | "private-build") {
         let mut maps = Vec::with_capacity(count);
         let ns = timed(dir, || {
             for _ in 0..count {

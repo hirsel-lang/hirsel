@@ -29,6 +29,11 @@ use this repository's license. No external routing dump is needed.
   Zipf lookup table has an extra /0, with ID 4294967295. Zero means no
   match. The independent stream visits the file in order. The chain
   visits index `(i ^ previous_answer) & 65535`, starting with zero.
+* The private IPv4 rows use a separate table of 1,000 distinct /24s
+  inside 10.0.0.0/8. The generator draws the networks in random order
+  and chooses 65,536 independent queries by drawing a stored route
+  uniformly and filling its host byte. The build starts from empty on
+  each pass. The lookup stream uses that same table with no default.
 * Each family has 4,096 valid and 4,096 malformed literals. The common
   grammar rejects zones, leading decimal zeros and extra separators.
   RFC 4291 section 2.2 mixed tails preserve all 128 bits. The mapped

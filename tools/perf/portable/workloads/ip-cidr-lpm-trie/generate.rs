@@ -85,6 +85,29 @@ fn table(r: &mut SplitMix64, family: u8, width: u8, count: usize, lengths: &[u8]
     }
 }
 
+// Keep the first octet fixed. All queries land inside a stored /24.
+fn private_table(r: &mut SplitMix64) {
+    let mut keys = BTreeSet::new();
+    let mut routes = vec![];
+    let mut rows = vec![];
+    while routes.len() < 1000 {
+        let a = 0x0a000000 | (r.bits(32) & 0x00ffff00);
+        if keys.insert(a) {
+            routes.push(a);
+            rows.extend(a.to_le_bytes());
+            rows.push(24);
+            rows.extend((routes.len() as u32).to_le_bytes());
+        }
+    }
+    write("v4-private-build.bin", rows).unwrap();
+    let mut queries = vec![];
+    for _ in 0..65536 {
+        let a = routes[r.index(routes.len())] | r.bits(8);
+        queries.extend(a.to_le_bytes());
+    }
+    write("v4-private-lookup.bin", queries).unwrap();
+}
+
 fn main() {
     let mut r = SplitMix64(0x49504c50);
     table(
@@ -136,4 +159,5 @@ fn main() {
         write(format!("v{family}-valid.txt"), good).unwrap();
         write(format!("v{family}-invalid.txt"), bad).unwrap();
     }
+    private_table(&mut r);
 }
