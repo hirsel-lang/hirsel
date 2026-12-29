@@ -163,11 +163,569 @@ fn bank_copies(b: ir.Body, reverse: bool) -> BankCopies {
     BankCopies(heads: take heads, links: take links)
 }
 
+const SLOT_NONE: u64 = 0
+
+const SLOT_MIXED: u64 = 1
+
+const SLOT_KIND_NONE: u8 = 0
+
+const SLOT_KIND_F32: u8 = 1
+
+const SLOT_KIND_F64: u8 = 2
+
+const SLOT_KIND_BAD: u8 = 3
+
+const OBS_F32: u8 = 1
+
+const OBS_F64: u8 = 2
+
+const OBS_RAW: u8 = 4
+
+type DeferredFloatInfo {
+    store_kind: List[u8],
+    val_obs: List[u8],
+    val_deferred_f32: List[bool],
+    val_deferred_f64: List[bool],
+    has_any: bool
+}
+
+fn mark_slot_escaped(tag: u64, mut escaped: List[bool]) {
+    if tag >= 2 {
+        escaped[tag - 2] = true
+    }
+}
+
+fn merge_slot_tag(cur: u64, src: u64, mut escaped: List[bool]) -> u64 {
+    if src == SLOT_NONE || cur == src {
+        return cur
+    }
+    if cur == SLOT_NONE {
+        return src
+    }
+    mark_slot_escaped(cur, mut escaped)
+    mark_slot_escaped(src, mut escaped)
+    SLOT_MIXED
+}
+
+fn merge_slot_kind(cur: u8, want: u8, s: u64, mut escaped: List[bool]) -> u8 {
+    if cur == SLOT_KIND_NONE || cur == want {
+        return want
+    }
+    escaped[s] = true
+    SLOT_KIND_BAD
+}
+
+// Identifies local, non-escaping float-only stack slots whose scalar loads only ever feed
+// matching-precision inline float operations (or copies to other such slots). Stores of
+// float-math results into these slots need not canonicalize NaN payloads on every store,
+// because no bit-observing operation can ever see those bits until a subsequent float
+// operation produces a value that actually exits to a non-float consumer.
+fn deferred_float_stores(b: ir.Body) -> DeferredFloatInfo {
+    let n_addrs = list.len(b.addresses)
+    let mut n_slots = list.len(b.slot_words)
+    for ai in 0u64 .. n_addrs {
+        if let ir.SlotBase(s) = b.addresses[ai].base {
+            let need: u64 = int.widen(s.id) + 1
+            if need > n_slots {
+                n_slots = need
+            }
+        }
+    }
+    if n_slots == 0 {
+        return DeferredFloatInfo(
+            store_kind: ir.empty_list(),
+            val_obs: ir.empty_list(),
+            val_deferred_f32: ir.empty_list(),
+            val_deferred_f64: ir.empty_list(),
+            has_any: false,
+        )
+    }
+    let n_vals = ir.names(b)
+    let n_insts = list.len(b.insts)
+    let mut val_slot: List[u64] = ir.empty_list()
+    let mut addr_slot: List[u64] = ir.empty_list()
+    let mut escaped: List[bool] = ir.empty_list()
+    let mut ptr_arith: List[bool] = ir.empty_list()
+    let mut neg_const: List[bool] = ir.empty_list()
+    ir.fill(mut val_slot, n_vals, SLOT_NONE)
+    ir.fill(mut addr_slot, n_addrs, SLOT_NONE)
+    ir.fill(mut escaped, n_slots, false)
+    ir.fill(mut ptr_arith, n_slots, false)
+    ir.fill(mut neg_const, n_vals, false)
+
+    for k in 0u64 .. n_insts {
+        if let ir.Const(result: r, bits: bits) = b.insts[k] && (bits >> 63) != 0 {
+            neg_const[ir.value_name(r)] = true
+        }
+    }
+    for ai in 0u64 .. n_addrs {
+        let row = view b.addresses[ai]
+        if let ir.SlotBase(s) = row.base {
+            let sid: u64 = int.widen(s.id)
+            addr_slot[ai] = sid + 2
+        }
+    }
+
+    // Phase 1: Propagate local-slot provenance across addresses, Locate, non-negative pointer
+    // Add, and SSA block-parameter edges. Any address offset past word 0 of a slot can reach
+    // lower-numbered sibling slots (`other < s`) because frame addresses rise as slot IDs fall.
+    let mut changed = true
+    while changed {
+        changed = false
+        for ai in 0u64 .. n_addrs {
+            let row = view b.addresses[ai]
+            let src = match row.base {
+                ir.BaseAddress(parent) => addr_slot[int.widen(parent.id)],
+                ir.ValueBase(v) => val_slot[ir.value_name(v)],
+                ir.SlotBase(..)
+                    | ir.FunctionBase(..)
+                    | ir.DataBase(..)
+                    | ir.StackBase
+                    | ir.ContextBase => SLOT_NONE,
+            }
+            if src != SLOT_NONE {
+                let next = merge_slot_tag(addr_slot[ai], src, mut escaped)
+                if next != addr_slot[ai] {
+                    addr_slot[ai] = next
+                    changed = true
+                }
+            }
+            let cur_tag = addr_slot[ai]
+            for si in int.widen(row.steps.start) .. ir.end(row.steps) {
+                match b.steps[si] {
+                    ir.Deref => mark_slot_escaped(cur_tag, mut escaped),
+                    ir.Index(v) | ir.Element(v) | ir.Byte(v) => {
+                        mark_slot_escaped(val_slot[ir.value_name(v)], mut escaped)
+                        if cur_tag >= 2 {
+                            ptr_arith[cur_tag - 2] = true
+                        }
+                    }
+                    ir.Field(f) => {
+                        if cur_tag >= 2 && f > 0 {
+                            ptr_arith[cur_tag - 2] = true
+                        }
+                    }
+                    ir.Lane(offset: off, ..) => {
+                        if cur_tag >= 2 && off > 0 {
+                            ptr_arith[cur_tag - 2] = true
+                        }
+                    }
+                }
+            }
+        }
+        for k in 0u64 .. n_insts {
+            match view b.insts[k] {
+                ir.Locate(result: r, address: a) => {
+                    let rx = ir.value_name(r)
+                    let src = addr_slot[int.widen(a.id)]
+                    if src != SLOT_NONE {
+                        let next = merge_slot_tag(val_slot[rx], src, mut escaped)
+                        if next != val_slot[rx] {
+                            val_slot[rx] = next
+                            changed = true
+                        }
+                    }
+                }
+                ir.Binary(op: op, result: r, left: l, right: x, ..) => {
+                    let lx = ir.value_name(l)
+                    let xx = ir.value_name(x)
+                    let ls = val_slot[lx]
+                    let xs = val_slot[xx]
+                    if ls != SLOT_NONE || xs != SLOT_NONE {
+                        let rx = ir.value_name(r)
+                        if op == ir.Add && ls >= 2 && xs == SLOT_NONE && !neg_const[xx] {
+                            ptr_arith[ls - 2] = true
+                            let next = merge_slot_tag(val_slot[rx], ls, mut escaped)
+                            if next != val_slot[rx] {
+                                val_slot[rx] = next
+                                changed = true
+                            }
+                        } else if op == ir.Add && xs >= 2 && ls == SLOT_NONE && !neg_const[lx] {
+                            ptr_arith[xs - 2] = true
+                            let next = merge_slot_tag(val_slot[rx], xs, mut escaped)
+                            if next != val_slot[rx] {
+                                val_slot[rx] = next
+                                changed = true
+                            }
+                        } else {
+                            mark_slot_escaped(ls, mut escaped)
+                            mark_slot_escaped(xs, mut escaped)
+                            if val_slot[rx] != SLOT_MIXED {
+                                mark_slot_escaped(val_slot[rx], mut escaped)
+                                val_slot[rx] = SLOT_MIXED
+                                changed = true
+                            }
+                        }
+                    }
+                }
+                ir.Const(..)
+                    | ir.Literal(..)
+                    | ir.Compare(..)
+                    | ir.Place(..)
+                    | ir.Read(..)
+                    | ir.Store(..)
+                    | ir.Drop(..)
+                    | ir.Tick(..)
+                    | ir.Call(..) => {}
+            }
+        }
+        for ei in 0u64 .. list.len(b.edges) {
+            let e = view b.edges[ei]
+            let t: u64 = int.widen(e.target.id)
+            if t == 0 {
+                continue
+            }
+            for j in 0u64 .. int.widen(e.args.len) {
+                let from = ir.value_name(b.pool[int.widen(e.args.start) + j])
+                let to = ir.value_name(ir.param(b, t, j))
+                let fs = val_slot[from]
+                if fs != SLOT_NONE {
+                    let next = merge_slot_tag(val_slot[to], fs, mut escaped)
+                    if next != val_slot[to] {
+                        val_slot[to] = next
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+    // Any block parameter merging a slot pointer with a non-slot value (or a different slot)
+    // disqualifies that slot.
+    for ei in 0u64 .. list.len(b.edges) {
+        let e = view b.edges[ei]
+        let t: u64 = int.widen(e.target.id)
+        if t == 0 {
+            continue
+        }
+        for j in 0u64 .. int.widen(e.args.len) {
+            let from = ir.value_name(b.pool[int.widen(e.args.start) + j])
+            let to = ir.value_name(ir.param(b, t, j))
+            if val_slot[from] != val_slot[to] {
+                mark_slot_escaped(val_slot[from], mut escaped)
+                mark_slot_escaped(val_slot[to], mut escaped)
+            }
+        }
+    }
+
+    // Phase 2: Detect all escapes, verify uniform scalar 4-byte or 8-byte accesses,
+    // and collect slot reads/stores plus initial per-value observation masks.
+    let mut slot_kind: List[u8] = ir.empty_list()
+    ir.fill(mut slot_kind, n_slots, SLOT_KIND_NONE)
+    let mut val_obs: List[u8] = ir.empty_list()
+    ir.fill(mut val_obs, n_vals, 0)
+    let mut slot_reads: List[(u64, u64)] = ir.empty_list()
+    let mut store_links: List[(u64, u64, u64)] = ir.empty_list()
+    let mut uses: List[u64] = ir.empty_list()
+    let mut defs: List[u64] = ir.empty_list()
+
+    for k in 0u64 .. n_insts {
+        match view b.insts[k] {
+            ir.Place(..) | ir.Const(..) | ir.Literal(..) | ir.Tick(..) => {}
+            ir.Locate(..) => {}
+            ir.Binary(left: l, right: x, ..) => {
+                val_obs[ir.value_name(l)] = val_obs[ir.value_name(l)] | OBS_RAW
+                val_obs[ir.value_name(x)] = val_obs[ir.value_name(x)] | OBS_RAW
+            }
+            ir.Compare(left: l, right: x, ..) => {
+                // Comparing pointers (e.g. base-folded pointer IV `p < end_ptr`) yields
+                // only a boolean and never leaks the address or reads memory. Still mark
+                // both operands raw-observed so raw bit comparisons of loaded floats
+                // disqualify deferred canonicalization.
+                let lx = ir.value_name(l)
+                let rx = ir.value_name(x)
+                val_obs[lx] = val_obs[lx] | OBS_RAW
+                val_obs[rx] = val_obs[rx] | OBS_RAW
+            }
+            ir.Drop(address: a, ..) => {
+                mark_slot_escaped(addr_slot[int.widen(a.id)], mut escaped)
+            }
+            ir.Read(result: r, address: a) => {
+                let tag = addr_slot[int.widen(a.id)]
+                if tag >= 2 {
+                    let s = tag - 2
+                    let (width, signed) = access(b, a)
+                    if machine.is_wide(b, r) {
+                        escaped[s] = true
+                    } else if width == 8 {
+                        slot_kind[s] = merge_slot_kind(slot_kind[s], SLOT_KIND_F64, s, mut escaped)
+                    } else if width == 4 && !signed {
+                        slot_kind[s] = merge_slot_kind(slot_kind[s], SLOT_KIND_F32, s, mut escaped)
+                    } else {
+                        escaped[s] = true
+                    }
+                    ir.push(mut slot_reads, (ir.value_name(r), s))
+                }
+            }
+            ir.Store(address: a, value: v) => {
+                let vx = ir.value_name(v)
+                mark_slot_escaped(val_slot[vx], mut escaped)
+                let tag = addr_slot[int.widen(a.id)]
+                if tag >= 2 {
+                    let s = tag - 2
+                    let (width, _) = access(b, a)
+                    if machine.is_wide(b, v) {
+                        // A wide store (e.g. `v128_join` initialization of adjacent float
+                        // words) overwrites memory without observing stored NaN payloads.
+                        // Its own operands already received `OBS_RAW` at their producer call.
+                        val_obs[vx] = val_obs[vx] | OBS_RAW
+                    } else if width == 8 {
+                        slot_kind[s] = merge_slot_kind(slot_kind[s], SLOT_KIND_F64, s, mut escaped)
+                        val_obs[vx] = val_obs[vx] | OBS_F64
+                        ir.push(mut store_links, (k, vx, s))
+                    } else if width == 4 {
+                        slot_kind[s] = merge_slot_kind(slot_kind[s], SLOT_KIND_F32, s, mut escaped)
+                        val_obs[vx] = val_obs[vx] | OBS_F32
+                        ir.push(mut store_links, (k, vx, s))
+                    } else {
+                        escaped[s] = true
+                        val_obs[vx] = val_obs[vx] | OBS_RAW
+                    }
+                } else {
+                    val_obs[vx] = val_obs[vx] | OBS_RAW
+                }
+            }
+            ir.Call(call: c) => {
+                let row = view b.calls[int.widen(c.id)]
+                for i in int.widen(row.args.start) .. ir.end(row.args) {
+                    match b.args[i] {
+                        ir.ByAddress(a) => {
+                            mark_slot_escaped(addr_slot[int.widen(a.id)], mut escaped)
+                        }
+                        ir.ByValue(v) => {
+                            mark_slot_escaped(val_slot[ir.value_name(v)], mut escaped)
+                        }
+                    }
+                }
+                ir.clear(mut uses)
+                ir.clear(mut defs)
+                ir.operands(b, b.insts[k], mut uses, mut defs)
+                if let Some((op, wide)) = machine.inline_float(b, k) && !from_integer(op) {
+                    let bit = if float_input_wide(op, wide) {
+                        OBS_F64
+                    } else {
+                        OBS_F32
+                    }
+                    for x in uses {
+                        val_obs[x] = val_obs[x] | bit
+                    }
+                } else {
+                    for x in uses {
+                        val_obs[x] = val_obs[x] | OBS_RAW
+                    }
+                }
+            }
+        }
+    }
+    // Any value used inside an address row (`ValueBase`, `Index`, `Element`, `Byte`) is raw.
+    for ai in 0u64 .. n_addrs {
+        let row = view b.addresses[ai]
+        if let ir.ValueBase(v) = row.base {
+            val_obs[ir.value_name(v)] = val_obs[ir.value_name(v)] | OBS_RAW
+        }
+        for si in int.widen(row.steps.start) .. ir.end(row.steps) {
+            if let ir.Index(v) | ir.Element(v) | ir.Byte(v) = b.steps[si] {
+                val_obs[ir.value_name(v)] = val_obs[ir.value_name(v)] | OBS_RAW
+            }
+        }
+    }
+    for t in 0u64 .. list.len(b.blocks) {
+        match view b.blocks[t].term {
+            ir.Jump(..) | ir.Propagate | ir.Unreachable => {}
+            ir.Branch(condition: v, ..) | ir.Switch(value: v, ..) => {
+                let x = ir.value_name(v)
+                val_obs[x] = val_obs[x] | OBS_RAW
+            }
+            ir.Return(vals) => {
+                for i in int.widen(vals.start) .. ir.end(vals) {
+                    let x = ir.value_name(b.pool[i])
+                    mark_slot_escaped(val_slot[x], mut escaped)
+                    val_obs[x] = val_obs[x] | OBS_RAW
+                }
+            }
+            ir.Raise(cause: cause, ..) => {
+                match cause {
+                    ir.Unwrap(Some(a)) | ir.Fail(a) => {
+                        mark_slot_escaped(addr_slot[int.widen(a.id)], mut escaped)
+                    }
+                    ir.Assert(text: ta, left: la, right: ra, ..) => {
+                        mark_slot_escaped(addr_slot[int.widen(ta.id)], mut escaped)
+                        mark_slot_escaped(addr_slot[int.widen(la.id)], mut escaped)
+                        mark_slot_escaped(addr_slot[int.widen(ra.id)], mut escaped)
+                    }
+                    ir.Capacity(requested: r, available: av) => {
+                        let rx = ir.value_name(r)
+                        let ax = ir.value_name(av)
+                        mark_slot_escaped(val_slot[rx], mut escaped)
+                        mark_slot_escaped(val_slot[ax], mut escaped)
+                        val_obs[rx] = val_obs[rx] | OBS_RAW
+                        val_obs[ax] = val_obs[ax] | OBS_RAW
+                    }
+                    ir.Bounds | ir.Recorded | ir.Stack | ir.Unwrap(None) => {}
+                }
+            }
+        }
+    }
+
+    // Any store to an already-escaped or non-float slot makes its stored value raw-observed.
+    for (_, vx, s) in store_links {
+        if escaped[s] || slot_kind[s] != SLOT_KIND_F32 && slot_kind[s] != SLOT_KIND_F64 {
+            val_obs[vx] = val_obs[vx] | OBS_RAW
+        }
+    }
+
+    // Phase 3: Propagate consumer observation masks backward across SSA copies, disqualify
+    // any slot whose read reaches a raw or wrong-precision consumer, and propagate escapes
+    // symmetrically across sibling slots reachable by pointer arithmetic (`other < s`).
+    let rev_copies = bank_copies(b, true)
+    let mut work: List[u64] = ir.empty_list()
+    let mut round = true
+    while round {
+        round = false
+        for x in 0u64 .. n_vals {
+            if val_obs[x] != 0 && rev_copies.heads[x] != 0 {
+                ir.push(mut work, x)
+            }
+        }
+        while let Some(to) = ir.pop(mut work) {
+            let bits = val_obs[to]
+            let mut link = rev_copies.heads[to]
+            while link != 0 {
+                let (from, _, next) = rev_copies.links[link - 1]
+                link = next
+                let merged = val_obs[from] | bits
+                if merged != val_obs[from] {
+                    val_obs[from] = merged
+                    if rev_copies.heads[from] != 0 {
+                        ir.push(mut work, from)
+                    }
+                }
+            }
+        }
+        for (r, s) in slot_reads {
+            if escaped[s] {
+                continue
+            }
+            let bad = if slot_kind[s] == SLOT_KIND_F64 {
+                (val_obs[r] & (OBS_RAW | OBS_F32)) != 0
+            } else if slot_kind[s] == SLOT_KIND_F32 {
+                (val_obs[r] & (OBS_RAW | OBS_F64)) != 0
+            } else {
+                true
+            }
+            if bad {
+                escaped[s] = true
+                round = true
+                for (_, vx, ts) in store_links {
+                    if ts == s {
+                        val_obs[vx] = val_obs[vx] | OBS_RAW
+                    }
+                }
+            }
+        }
+        for s in 0u64 .. n_slots {
+            if !ptr_arith[s] {
+                continue
+            }
+            if escaped[s] {
+                for other in 0u64 .. s {
+                    if !escaped[other] {
+                        escaped[other] = true
+                        round = true
+                        for (_, vx, ts) in store_links {
+                            if ts == other {
+                                val_obs[vx] = val_obs[vx] | OBS_RAW
+                            }
+                        }
+                    }
+                }
+            } else {
+                for other in 0u64 .. s {
+                    if escaped[other]
+                        || (
+                            slot_kind[other] != SLOT_KIND_NONE && slot_kind[other] != slot_kind[s]
+                        ) {
+                        escaped[s] = true
+                        round = true
+                        for (_, vx, ts) in store_links {
+                            if ts == s {
+                                val_obs[vx] = val_obs[vx] | OBS_RAW
+                            }
+                        }
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    let mut store_kind: List[u8] = ir.empty_list()
+    let mut val_deferred_f32: List[bool] = ir.empty_list()
+    let mut val_deferred_f64: List[bool] = ir.empty_list()
+    let mut has_any = false
+    for (k, vx, s) in store_links {
+        if !escaped[s] && (slot_kind[s] == SLOT_KIND_F32 || slot_kind[s] == SLOT_KIND_F64) {
+            if !has_any {
+                ir.fill(mut store_kind, n_insts, 0)
+                ir.fill(mut val_deferred_f32, n_vals, false)
+                ir.fill(mut val_deferred_f64, n_vals, false)
+                has_any = true
+            }
+            store_kind[k] = slot_kind[s]
+            if slot_kind[s] == SLOT_KIND_F64 {
+                val_deferred_f64[vx] = true
+            } else {
+                val_deferred_f32[vx] = true
+            }
+        }
+    }
+    if has_any {
+        // Propagate deferred-store reachability backward along SSA edges so values flowing
+        // into a deferred store through block params also clear their canon obligation.
+        for x in 0u64 .. n_vals {
+            if (val_deferred_f32[x] || val_deferred_f64[x]) && rev_copies.heads[x] != 0 {
+                ir.push(mut work, x)
+            }
+        }
+        while let Some(to) = ir.pop(mut work) {
+            let mut link = rev_copies.heads[to]
+            while link != 0 {
+                let (from, _, next) = rev_copies.links[link - 1]
+                link = next
+                let mut moved = false
+                if val_deferred_f64[to] && !val_deferred_f64[from] {
+                    val_deferred_f64[from] = true
+                    moved = true
+                }
+                if val_deferred_f32[to] && !val_deferred_f32[from] {
+                    val_deferred_f32[from] = true
+                    moved = true
+                }
+                if moved && rev_copies.heads[from] != 0 {
+                    ir.push(mut work, from)
+                }
+            }
+        }
+    }
+    DeferredFloatInfo(
+        store_kind: take store_kind,
+        val_obs: take val_obs,
+        val_deferred_f32: take val_deferred_f32,
+        val_deferred_f64: take val_deferred_f64,
+        has_any: has_any,
+    )
+}
+
 // Per-value NaN canonicalization obligation when a float-bank value crosses to a
-// non-float consumer: CANON_NONE if untouched by float math, CANON_F32/CANON_F64
-// if every reaching definition is either a single-precision-safe constant/from-int
-// or float math of that exact precision, else CANON_UNSAFE (must stay in GPR).
+// non-float consumer: CANON_NONE if untouched by float math (or if every consumer is
+// matching-precision float math or a store to a local non-escaping float-only slot),
+// CANON_F32/CANON_F64 if every reaching definition is either a single-precision-safe
+// constant/from-int or float math of that exact precision, else CANON_UNSAFE (must stay in GPR).
 pkg fn bank_canon(b: ir.Body) -> List[u8] {
+    let (canon, _, _) = bank_canon_with_deferred(b)
+    canon
+}
+
+fn bank_canon_with_deferred(b: ir.Body) -> (List[u8], List[u8], List[bool]) {
     let n = ir.names(b)
     let mut dirty64: List[bool] = ir.empty_list()
     let mut dirty32: List[bool] = ir.empty_list()
@@ -250,9 +808,14 @@ pkg fn bank_canon(b: ir.Body) -> List[u8] {
             }
         }
     }
+    let deferred = deferred_float_stores(b)
+    let mut deferred_float: List[bool] = ir.empty_list()
+    if deferred.has_any {
+        ir.fill(mut deferred_float, n, false)
+    }
     let mut out: List[u8] = list.with_capacity(n)
     for x in 0u64 .. n {
-        let tag = if !dirty64[x] && !dirty32[x] {
+        let mut tag = if !dirty64[x] && !dirty32[x] {
             CANON_NONE
         } else if dirty64[x] && !dirty32[x] {
             if safe64[x] {
@@ -269,9 +832,27 @@ pkg fn bank_canon(b: ir.Body) -> List[u8] {
         } else {
             CANON_UNSAFE
         }
+        if deferred.has_any {
+            if dirty64[x]
+                && !dirty32[x]
+                && deferred.val_deferred_f64[x]
+                && !deferred.val_deferred_f32[x]
+                && (deferred.val_obs[x] & (OBS_RAW | OBS_F32)) == 0 {
+                tag = CANON_NONE
+                deferred_float[x] = true
+            } else if dirty32[x]
+                && !dirty64[x]
+                && deferred.val_deferred_f32[x]
+                && !deferred.val_deferred_f64[x]
+                && (deferred.val_obs[x] & (OBS_RAW | OBS_F64)) == 0 {
+                tag = CANON_NONE
+                deferred_float[x] = true
+            }
+        }
         ir.push(mut out, tag)
     }
-    take out
+    let DeferredFloatInfo(store_kind: take store_kind, ..) = take deferred
+    (take out, take store_kind, take deferred_float)
 }
 
 fn depth_weight(d: u64) -> u64 {
@@ -428,7 +1009,7 @@ fn float_bank(
         return no_bank()
     }
     let n = live.names
-    let canon = bank_canon(b)
+    let (canon, deferred_stores, deferred_float) = bank_canon_with_deferred(b)
     let depths = loop_depths(b)
     let mut must_word: List[bool] = ir.empty_list()
     let mut direct_read: List[bool] = ir.empty_list()
@@ -516,6 +1097,25 @@ fn float_bank(
                     must_word[defs[0]] = true
                 }
                 continue
+            }
+            if !list.is_empty(deferred_stores) && deferred_stores[k] != 0 {
+                if let ir.Store(value: v, ..) = b.insts[k] {
+                    let val_x = ir.value_name(v)
+                    let mut val_as_float = !wide_name(b, val_x) && deferred_float[val_x]
+                    for x in uses {
+                        if x == val_x && val_as_float {
+                            val_as_float = false
+                            direct_read[val_x] = true
+                            direct_float_w[val_x] += w
+                            if reload && depths[t] > levels[val_x].read {
+                                levels[val_x].read = depths[t]
+                            }
+                        } else if !wide_name(b, x) {
+                            direct_word_w[x] += w
+                        }
+                    }
+                    continue
+                }
             }
             for x in uses {
                 if !wide_name(b, x) {

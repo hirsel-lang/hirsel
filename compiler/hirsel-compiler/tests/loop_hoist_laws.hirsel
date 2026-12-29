@@ -829,3 +829,233 @@ fn loop_hoist_reverse_strided_mul_strength_reduces_decrementing_step() {
     let got = rn_start(c, compiled)
     assert(want.leaked == 0 && got.leaked == 0 && got.result == want.result)
 }
+
+fn innermost_loop_mem_ops(b: ir.Body) -> (u64, u64) {
+    let n = list.len(b.blocks)
+    let succs = cfg_succs(b)
+    let mut headers: List[bool] = list.new()
+    list.fill(mut headers, n, false)
+    for t in 0u64 .. n {
+        for dst in succs[t] {
+            if dominates_block(succs, dst, t) {
+                headers[dst] = true
+            }
+        }
+    }
+    let mut best_reads = 0u64
+    let mut best_stores = 0u64
+    let mut found = false
+    for head in 0u64 .. n {
+        if !headers[head] {
+            continue
+        }
+        let mut inside: List[bool] = list.new()
+        list.fill(mut inside, n, false)
+        for t in 0u64 .. n {
+            for dst in succs[t] {
+                if dst == head && dominates_block(succs, head, t) {
+                    let sub = natural_loop_blocks_for(succs, head, t)
+                    for k in 0u64 .. n {
+                        if sub[k] {
+                            inside[k] = true
+                        }
+                    }
+                }
+            }
+        }
+        let mut has_inner = false
+        for t in 0u64 .. n {
+            if t != head && inside[t] && headers[t] {
+                has_inner = true
+            }
+        }
+        if has_inner {
+            continue
+        }
+        let mut reads = 0u64
+        let mut stores = 0u64
+        for t in 0u64 .. n {
+            if !inside[t] {
+                continue
+            }
+            let span = b.blocks[t].insts
+            for i in int.widen(span.start) .. ir.end(span) {
+                match b.insts[i] {
+                    ir.Read(..) => {
+                        reads += 1
+                    }
+                    ir.Store(..) => {
+                        stores += 1
+                    }
+                    ir.Const(..)
+                        | ir.Literal(..)
+                        | ir.Binary(..)
+                        | ir.Compare(..)
+                        | ir.Place(..)
+                        | ir.Locate(..)
+                        | ir.Drop(..)
+                        | ir.Tick(..)
+                        | ir.Call(..) => {}
+                }
+            }
+        }
+        if !found || stores > best_stores {
+            found = true
+            best_reads = reads
+            best_stores = stores
+        }
+    }
+    (best_reads, best_stores)
+}
+
+@test
+fn loop_hoist_disjoint_element_promotion_and_strided_iv_nbody_shape() {
+    let src =
+        #|type Planet {
+        #|    x: f64,
+        #|    y: f64,
+        #|    z: f64,
+        #|    vx: f64,
+        #|    vy: f64,
+        #|    vz: f64,
+        #|    mass: f64
+        #|}
+        #|fn advance(steps: u64) -> u64 {
+        #|    let mut b: Inline[Planet, 5] = [
+        #|        Planet(x: 0.0, y: 0.0, z: 0.0, vx: 0.0, vy: 0.0, vz: 0.0, mass: 39.47841760435743),
+        #|        Planet(x: 4.84, y: -1.16, z: -0.10, vx: 0.60, vy: 2.81, vz: -0.025, mass: 0.03769),
+        #|        Planet(x: 8.34, y: 4.12, z: -0.40, vx: -1.01, vy: 1.82, vz: 0.008, mass: 0.01128),
+        #|        Planet(x: 12.89, y: -15.11, z: -0.22, vx: 1.08, vy: 0.86, vz: -0.010, mass: 0.00172),
+        #|        Planet(x: 15.37, y: -25.91, z: 0.17, vx: 0.97, vy: 0.59, vz: -0.034, mass: 0.00203),
+        #|    ]
+        #|    for _ in 0u64 .. steps {
+        #|        for i in 0u64 .. 5 {
+        #|            for j in i + 1 .. 5 {
+        #|                let dx = b[i].x - b[j].x
+        #|                let dy = b[i].y - b[j].y
+        #|                let dz = b[i].z - b[j].z
+        #|                let distance = float.sqrt(dx * dx + dy * dy + dz * dz)
+        #|                let mag = 0.01 / (distance * distance * distance)
+        #|                let m1 = b[i].mass * mag
+        #|                let m2 = b[j].mass * mag
+        #|                b[i].vx -= dx * m2
+        #|                b[i].vy -= dy * m2
+        #|                b[i].vz -= dz * m2
+        #|                b[j].vx += dx * m1
+        #|                b[j].vy += dy * m1
+        #|                b[j].vz += dz * m1
+        #|            }
+        #|            b[i].x += 0.01 * b[i].vx
+        #|            b[i].y += 0.01 * b[i].vy
+        #|            b[i].z += 0.01 * b[i].vz
+        #|        }
+        #|    }
+        #|    let mut sum: f64 = 0.0
+        #|    for i in 0u64 .. 5 {
+        #|        sum += b[i].x + b[i].y + b[i].z + b[i].vx + b[i].vy + b[i].vz
+        #|    }
+        #|    float.to_bits64(sum)
+        #|}
+        #|fn main() -> u64 {
+        #|    advance(0) ^ advance(1) ^ advance(2)
+        #|}
+        #|
+    let (m, _, raw, compiled) = verify_full_native_selection(src)
+    let idx = wf_fn_index(m, "advance")
+    // Struct-stride `imul $0x38` must be eliminated from every loop.
+    assert(inner_loop_all_muls(compiled[idx]) == 0, graph.print(compiled[idx]))
+    // Inner `j` loop must promote all 7 `b[i]` fields (only `b[j]`'s 7 reads + 3 stores remain).
+    let (reads, stores) = innermost_loop_mem_ops(compiled[idx])
+    assert(
+        reads == 7 && stores == 3, "reads=\(reads) stores=\(stores)\n\(graph.print(compiled[idx]))",
+    )
+    let (raw_plan, _) = native_test_plan(raw[idx])
+    let (opt_plan, _) = native_test_plan(compiled[idx])
+    let raw_link = checked_arm_loop(raw[idx])
+    let link = checked_arm_loop(compiled[idx])
+    for steps in [0u64, 1u64, 2u64] {
+        let (ov, os) = x86_run(opt_plan, [steps])
+        assert(os == 0, "x86 opt steps=\(steps): status=\(os)")
+        if steps == 0 {
+            let (rv, rs) = x86_run(raw_plan, [steps])
+            assert(rs == 0 && rv == ov, "x86 steps=\(steps): raw=\(rv) opt=\(ov)")
+        }
+        let mut raw_cpu = cpu(raw_link.image, [], [], raw_link.starts[0], [steps], 32000, 1024)
+        let rav = returned(execute_cpu(mut raw_cpu))[0]
+        assert(rav == ov, "arm raw steps=\(steps): raw=\(rav) opt=\(ov)")
+        let mut cpu_st = cpu(link.image, [], [], link.starts[0], [steps], 32000, 1024)
+        let av = returned(execute_cpu(mut cpu_st))[0]
+        assert(av == ov, "arm steps=\(steps): arm=\(av) x86=\(ov)")
+    }
+}
+
+@test
+fn loop_hoist_disjoint_promotion_rejects_overlapping_indices() {
+    let src =
+        #|type Pair {
+        #|    a: f64,
+        #|    b: f64,
+        #|    c: f64
+        #|}
+        #|fn overlap_from_i(steps: u64) -> u64 {
+        #|    let mut p: Inline[Pair, 4] = [
+        #|        Pair(a: 1.0, b: 2.0, c: 3.0),
+        #|        Pair(a: 4.0, b: 5.0, c: 6.0),
+        #|        Pair(a: 7.0, b: 8.0, c: 9.0),
+        #|        Pair(a: 10.0, b: 11.0, c: 12.0),
+        #|    ]
+        #|    for _ in 0u64 .. steps {
+        #|        for i in 0u64 .. 4 {
+        #|            for j in i .. 4 {
+        #|                p[i].a += p[j].b * 0.5
+        #|                p[j].b += p[i].c * 0.25
+        #|                p[j].a += 1.0
+        #|            }
+        #|        }
+        #|    }
+        #|    let mut s: f64 = 0.0
+        #|    for i in 0u64 .. 4 {
+        #|        s += p[i].a + p[i].b + p[i].c
+        #|    }
+        #|    float.to_bits64(s)
+        #|}
+        #|fn overlap_all_j(steps: u64) -> u64 {
+        #|    let mut p: Inline[Pair, 4] = [
+        #|        Pair(a: 1.0, b: 2.0, c: 3.0),
+        #|        Pair(a: 4.0, b: 5.0, c: 6.0),
+        #|        Pair(a: 7.0, b: 8.0, c: 9.0),
+        #|        Pair(a: 10.0, b: 11.0, c: 12.0),
+        #|    ]
+        #|    for _ in 0u64 .. steps {
+        #|        for i in 0u64 .. 4 {
+        #|            for j in 0u64 .. 4 {
+        #|                p[i].a += p[j].b * 0.5
+        #|                p[j].b += p[i].c * 0.25
+        #|                p[j].a += 1.0
+        #|            }
+        #|        }
+        #|    }
+        #|    let mut s: f64 = 0.0
+        #|    for i in 0u64 .. 4 {
+        #|        s += p[i].a + p[i].b + p[i].c
+        #|    }
+        #|    float.to_bits64(s)
+        #|}
+        #|fn main() -> u64 {
+        #|    overlap_from_i(1) ^ overlap_all_j(1)
+        #|}
+        #|
+    let (m, _, raw, compiled) = verify_full_native_selection(src)
+    for name in ["overlap_from_i", "overlap_all_j"] {
+        let idx = wf_fn_index(m, name)
+        // Because `j == i` occurs, `p[i].a` must NOT be promoted out of the inner loop:
+        // all 3 stores (`p[i].a`, `p[j].b`, `p[j].a`) must remain inside the inner loop.
+        let (_, stores) = innermost_loop_mem_ops(compiled[idx])
+        assert(stores >= 3, "\(name) stores=\(stores)\n\(graph.print(compiled[idx]))")
+        let (raw_plan, _) = native_test_plan(raw[idx])
+        let (opt_plan, _) = native_test_plan(compiled[idx])
+        let (rv, rs) = x86_run(raw_plan, [1])
+        let (ov, os) = x86_run(opt_plan, [1])
+        assert(rs == 0 && os == 0 && rv == ov, "\(name) x86 mismatch: raw=\(rv) opt=\(ov)")
+    }
+}

@@ -1182,10 +1182,28 @@ fn finish_reuse_led(b: ir.Body, take cur: Option[ir.Body], mut known: Known) -> 
         Some(w) => hoist_mul_bound_loops(w, mut known),
         None => hoist_mul_bound_loops(b, mut known),
     }
-    if mul_bound != None {
-        return mul_bound
+    let after_mul = if option.is_some(view mul_bound) {
+        take mul_bound
+    } else {
+        take base
     }
-    take base
+    let promoted = match view after_mul {
+        Some(w) => promote_disjoint_loop_fields(w, mut known),
+        None => promote_disjoint_loop_fields(b, mut known),
+    }
+    let after_prom = if option.is_some(view promoted) {
+        take promoted
+    } else {
+        take after_mul
+    }
+    let strided = match view after_prom {
+        Some(w) => strength_reduce_strided_iv(w, mut known),
+        None => strength_reduce_strided_iv(b, mut known),
+    }
+    if option.is_some(view strided) {
+        return take strided
+    }
+    take after_prom
 }
 
 const MUL_BOUND_ROUNDS: u64 = 4
@@ -1685,6 +1703,2290 @@ fn apply_mul_bound_loop(b: ir.Body, plan: MulBoundPlan) -> ir.Body {
     keep_reached(w, reached_blocks(w))
 }
 
+const DISJOINT_PROMOTE_ROUNDS: u64 = 4
+
+const DISJOINT_MAX_FIELDS: u64 = 8
+
+type ElemAddr: plain {
+    base_val: u64,
+    base_slot: Option[ir.SlotId],
+    idx: u64,
+    off_val: u64,
+    stride: u64,
+    elem_ptr: u64,
+    field_off: u64,
+    width: u8,
+    signed: bool
+}
+
+type PromotedField: plain {
+    field_off: u64,
+    width: u8,
+    signed: bool,
+    is_rmw: bool
+}
+
+type DisjointPromotePlan {
+    head: u64,
+    chain: List[u64],
+    entry_e: u64,
+    back_e: u64,
+    leave_e: u64,
+    leave_t: u64,
+    stay_yes: bool,
+    cond: ir.ValueId,
+    bi_ptr: Option[ir.ValueId],
+    base_val: ir.ValueId,
+    base_slot: Option[ir.SlotId],
+    i_val: ir.ValueId,
+    i_off: Option[ir.ValueId],
+    stride: u64,
+    fields: List[PromotedField],
+    inst_field: List[u64],
+    origin: ir.Origin
+}
+
+fn init_matches_scaled(
+    b: ir.Body,
+    defs: List[u64],
+    iv_map: List[(u64, u64)],
+    sv_init: ir.ValueId,
+    iv_init: ir.ValueId,
+    stride: u64,
+) -> bool {
+    if let (Some(sc), Some(ic)) = (word_const(b, defs, sv_init), word_const(b, defs, iv_init)) {
+        return sc == int.wrapping_mul(ic, stride)
+    }
+    let sv_n = ir.value_name(sv_init)
+    let iv_n = ir.value_name(iv_init)
+    if let Some((scaled_i, s)) = peel_scaled_idx_raw(b, defs, sv_n) {
+        if scaled_i == iv_n && s == stride {
+            return true
+        }
+    }
+    // Match `iv_init = outer_i + c` and `sv_init = outer_sv + c * stride` where
+    // `outer_sv == outer_i * stride`.
+    if let Some((outer_i, c)) = peel_add_const(b, defs, iv_init) {
+        if sv_n < list.len(defs) && defs[sv_n] != PR_NONE {
+            if let ir.Binary(
+                op: ir.Add,
+                ty: ir.I64 | ir.U64,
+                left: sl,
+                right: sr,
+                ..,
+            ) = b.insts[defs[sv_n]] {
+                let want = int.wrapping_mul(c, stride)
+                let oi = ir.value_name(outer_i)
+                if word_const(b, defs, sr) == Some(want) {
+                    let lv = ir.value_name(sl)
+                    if lv < list.len(iv_map) && iv_map[lv].0 == oi && iv_map[lv].1 == stride {
+                        return true
+                    }
+                }
+                if word_const(b, defs, sl) == Some(want) {
+                    let rv = ir.value_name(sr)
+                    if rv < list.len(iv_map) && iv_map[rv].0 == oi && iv_map[rv].1 == stride {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+// Maps each already-strength-reduced strided loop induction parameter `sv` (`sv == idx * stride`)
+// to `(idx, stride)`.
+fn build_strided_iv_map(b: ir.Body, f: PrFlow, defs: List[u64]) -> (List[(u64, u64)], List[u64]) {
+    let n: u64 = int.widen(b.values)
+    let mut iv_map: List[(u64, u64)] = ir.empty_list()
+    let mut iv_head: List[u64] = ir.empty_list()
+    ir.fill(mut iv_map, n, (PR_NONE, 0u64))
+    ir.fill(mut iv_head, n, PR_NONE)
+    let loops = loop_groups(b, f, false, None)
+    for _ in 0u64 .. 2u64 {
+        for q in loops {
+            if !natural_loop(f, q)
+                || q.head == 0
+                || list.is_empty(q.into)
+                || list.len(q.back) != 1 {
+                continue
+            }
+            let back_e = q.back[0]
+            let hp = b.blocks[q.head].params
+            let back_args = b.edges[back_e].args
+            if hp.len < 2 || back_args.len != hp.len {
+                continue
+            }
+            let u = turn_defs(b, q, None)
+            let mut unit_ivs: List[(u64, u64)] = ir.empty_list()
+            let mut strided_ivs: List[(u64, u64, u64)] = ir.empty_list()
+            for slot in 0u64 .. int.widen(hp.len) {
+                let pv = ir.value_name(b.pool[int.widen(hp.start) + slot])
+                let nv = ir.value_name(b.pool[int.widen(back_args.start) + slot])
+                let si = u.def[nv]
+                if si == PR_NONE {
+                    continue
+                }
+                if let ir.Binary(
+                    op: ir.Add,
+                    ty: ir.I64 | ir.U64,
+                    left: al,
+                    right: ar,
+                    ..,
+                ) = b.insts[si] {
+                    let step = if ir.value_name(al) == pv {
+                        match word_const(b, defs, ar) {
+                            Some(c) => c,
+                            None => 0,
+                        }
+                    } else if ir.value_name(ar) == pv {
+                        match word_const(b, defs, al) {
+                            Some(c) => c,
+                            None => 0,
+                        }
+                    } else {
+                        0
+                    }
+                    if step == 1 {
+                        ir.push(mut unit_ivs, (slot, pv))
+                    } else if step >= 8 && step <= 4096 {
+                        ir.push(mut strided_ivs, (slot, pv, step))
+                    }
+                }
+            }
+            for (s_slot, sv, stride) in strided_ivs {
+                if sv < n && iv_map[sv].1 != 0 {
+                    continue
+                }
+                for (i_slot, iv) in unit_ivs {
+                    let mut all_ok = true
+                    for e in q.into {
+                        let ea = b.edges[e].args
+                        if ea.len != hp.len {
+                            all_ok = false
+                            break
+                        }
+                        let sv_init = b.pool[int.widen(ea.start) + s_slot]
+                        let iv_init = b.pool[int.widen(ea.start) + i_slot]
+                        if !init_matches_scaled(b, defs, iv_map, sv_init, iv_init, stride) {
+                            all_ok = false
+                            break
+                        }
+                    }
+                    if all_ok && sv < n {
+                        iv_map[sv] = (iv, stride)
+                        iv_head[sv] = q.head
+                        break
+                    }
+                }
+            }
+        }
+    }
+    (take iv_map, take iv_head)
+}
+
+fn slot_base_of(b: ir.Body, defs: List[u64], v: u64) -> Option[ir.SlotId] {
+    if v >= list.len(defs) || defs[v] == PR_NONE {
+        return None
+    }
+    if let ir.Locate(address: a, ..) = b.insts[defs[v]] {
+        let row = view b.addresses[int.widen(a.id)]
+        if row.steps.len == 0 {
+            if let ir.SlotBase(s) = row.base {
+                return Some(s)
+            }
+        }
+    }
+    None
+}
+
+fn same_elem_base(
+    a_val: u64,
+    a_slot: Option[ir.SlotId],
+    b_val: u64,
+    b_slot: Option[ir.SlotId],
+) -> bool {
+    match (a_slot, b_slot) {
+        (Some(sa), Some(sb)) => sa.id == sb.id,
+        (None, None) => a_val == b_val,
+        (Some(..), None) | (None, Some(..)) => false,
+    }
+}
+
+fn addr_access_step(b: ir.Body, a: ir.AddressId) -> Option[(u64, u64, u8, bool)] {
+    let row = view b.addresses[int.widen(a.id)]
+    let ir.ValueBase(ptr) = row.base else {
+        return None
+    }
+    if row.steps.len != 1 {
+        return None
+    }
+    match b.steps[int.widen(row.steps.start)] {
+        ir.Field(f) => Some((ir.value_name(ptr), int.widen(f) * 8, 8, false)),
+        ir.Lane(offset: o, width: w, signed: s) => Some((ir.value_name(ptr), int.widen(o), w, s)),
+        ir.Index(..) | ir.Element(..) | ir.Byte(..) | ir.Deref => None,
+    }
+}
+
+fn peel_scaled_idx_raw(b: ir.Body, defs: List[u64], v: u64) -> Option[(u64, u64)] {
+    if v >= list.len(defs) || defs[v] == PR_NONE {
+        return None
+    }
+    match b.insts[defs[v]] {
+        ir.Binary(op: ir.Mul, left: l, right: r, ..) => {
+            if let Some(c) = word_const(b, defs, r) && c >= 8 && c <= 4096 {
+                return Some((ir.value_name(l), c))
+            }
+            if let Some(c) = word_const(b, defs, l) && c >= 8 && c <= 4096 {
+                return Some((ir.value_name(r), c))
+            }
+            None
+        }
+        ir.Binary(op: ir.Shl, left: l, right: r, ..) => {
+            if let Some(sh) = word_const(b, defs, r) && sh >= 3 && sh <= 12 {
+                return Some((ir.value_name(l), 1u64 << ir.narrow(sh)))
+            }
+            None
+        }
+        ir.Const(..)
+            | ir.Literal(..)
+            | ir.Binary(..)
+            | ir.Compare(..)
+            | ir.Place(..)
+            | ir.Read(..)
+            | ir.Locate(..)
+            | ir.Store(..)
+            | ir.Drop(..)
+            | ir.Tick(..)
+            | ir.Call(..) => None,
+    }
+}
+
+fn peel_scaled_idx(
+    b: ir.Body,
+    defs: List[u64],
+    iv_map: List[(u64, u64)],
+    v: u64,
+) -> Option[(u64, u64)] {
+    if v < list.len(iv_map) && iv_map[v].1 != 0 {
+        return Some(iv_map[v])
+    }
+    peel_scaled_idx_raw(b, defs, v)
+}
+
+fn parse_elem_addr(
+    b: ir.Body,
+    defs: List[u64],
+    iv_map: List[(u64, u64)],
+    u: Turned,
+    a: ir.AddressId,
+) -> Option[ElemAddr] {
+    let (mut ptr, mut off, width, signed) = addr_access_step(b, a)?
+    if width == 0 {
+        return None
+    }
+    // Peel at most one constant byte offset added onto the element pointer.
+    let mut elem_ptr = ptr
+    if ptr < list.len(defs) && defs[ptr] != PR_NONE {
+        if let ir.Binary(op: ir.Add, left: l, right: r, ..) = b.insts[defs[ptr]] {
+            if let Some(k) = word_const(b, defs, r) && k <= 4096 {
+                off += k
+                ptr = ir.value_name(l)
+                elem_ptr = ptr
+            } else if let Some(k) = word_const(b, defs, l) && k <= 4096 {
+                off += k
+                ptr = ir.value_name(r)
+                elem_ptr = ptr
+            }
+        }
+    }
+    if ptr >= list.len(defs) || defs[ptr] == PR_NONE {
+        return None
+    }
+    let ir.Binary(op: ir.Add, left: al, right: ar, ..) = b.insts[defs[ptr]] else {
+        return None
+    }
+    let lv = ir.value_name(al)
+    let rv = ir.value_name(ar)
+    let l_slot = slot_base_of(b, defs, lv)
+    if !u.within[lv] || option.is_some(l_slot) {
+        if let Some((idx, stride)) = peel_scaled_idx(b, defs, iv_map, rv) {
+            if off + int.widen(width) <= stride {
+                return Some(ElemAddr(
+                    base_val: lv,
+                    base_slot: l_slot,
+                    idx: idx,
+                    off_val: rv,
+                    stride: stride,
+                    elem_ptr: elem_ptr,
+                    field_off: off,
+                    width: width,
+                    signed: signed,
+                ))
+            }
+        }
+    }
+    let r_slot = slot_base_of(b, defs, rv)
+    if !u.within[rv] || option.is_some(r_slot) {
+        if let Some((idx, stride)) = peel_scaled_idx(b, defs, iv_map, lv) {
+            if off + int.widen(width) <= stride {
+                return Some(ElemAddr(
+                    base_val: rv,
+                    base_slot: r_slot,
+                    idx: idx,
+                    off_val: lv,
+                    stride: stride,
+                    elem_ptr: elem_ptr,
+                    field_off: off,
+                    width: width,
+                    signed: signed,
+                ))
+            }
+        }
+    }
+    None
+}
+
+fn base_is_local_slot(b: ir.Body, defs: List[u64], v: u64) -> bool {
+    let mut cur = v
+    for _ in 0u64 .. 4 {
+        if cur >= list.len(defs) || defs[cur] == PR_NONE {
+            return false
+        }
+        match b.insts[defs[cur]] {
+            ir.Locate(address: a, ..) => {
+                if let ir.SlotBase(_) = b.addresses[int.widen(a.id)].base {
+                    return true
+                }
+                return false
+            }
+            ir.Binary(op: ir.Add, left: l, right: r, ..) => {
+                if option.is_some(word_const(b, defs, r)) {
+                    cur = ir.value_name(l)
+                } else if option.is_some(word_const(b, defs, l)) {
+                    cur = ir.value_name(r)
+                } else {
+                    return false
+                }
+            }
+            ir.Const(..)
+                | ir.Literal(..)
+                | ir.Binary(..)
+                | ir.Compare(..)
+                | ir.Place(..)
+                | ir.Read(..)
+                | ir.Store(..)
+                | ir.Drop(..)
+                | ir.Tick(..)
+                | ir.Call(..) => return false,
+        }
+    }
+    false
+}
+
+// Proves that unsigned `i_val + c` does not wrap around `u64::MAX` at block `at` by checking
+// dominating U64 `<` or `<=` branch guards on `i_val`.
+fn proves_add_no_wrap_u64(
+    b: ir.Body,
+    f: PrFlow,
+    defs: List[u64],
+    at: u64,
+    i_val: u64,
+    c: u64,
+) -> bool {
+    let mut cur = at
+    for _ in 0u64 .. 24 {
+        if cur == 0 || cur >= list.len(f.idom) {
+            return false
+        }
+        let dom = f.idom[cur]
+        if dom == PR_NONE || dom == cur {
+            return false
+        }
+        if list.len(f.preds[cur]) == 1 && f.preds[cur][0] == dom {
+            if let ir.Branch(condition: cond, yes: y, no: n) = b.blocks[dom].term {
+                let yt: u64 = int.widen(b.edges[int.widen(y.id)].target.id)
+                let nt: u64 = int.widen(b.edges[int.widen(n.id)].target.id)
+                if yt != nt && (yt == cur || nt == cur) {
+                    let taken_yes = yt == cur
+                    let ci = defs[ir.value_name(cond)]
+                    if ci != PR_NONE {
+                        if let ir.Compare(
+                            op: op,
+                            ty: ir.U64,
+                            left: cl,
+                            right: cr,
+                            ..,
+                        ) = b.insts[ci] {
+                            if let Some(
+                                (small, large, strict),
+                            ) = ordered(op, ir.value_name(cl), ir.value_name(cr), !taken_yes) {
+                                if small == i_val {
+                                    if strict && c == 1 {
+                                        return true
+                                    }
+                                    if let Some(bound) = word_const(b, defs, value_of(large)) {
+                                        if strict && bound <= int.wrapping_sub(0, c) {
+                                            return true
+                                        }
+                                        if !strict && bound <= int.wrapping_sub(0, 1 + c) {
+                                            return true
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cur = dom
+    }
+    false
+}
+
+// Proves that for every iteration `j` in `[j_start, limit)` (strictly unsigned increasing by +1),
+// `j != i_val`.
+fn proves_index_disjoint(
+    b: ir.Body,
+    f: PrFlow,
+    defs: List[u64],
+    entry_src: u64,
+    j_start: u64,
+    limit: u64,
+    i_val: u64,
+) -> bool {
+    // Case 1: `for j in start .. i_val` -> `j < i_val` on every iteration.
+    if limit == i_val {
+        return true
+    }
+    // Case 2: `for j in i_val + c .. limit` (`1 <= c <= 1024`) with no wrap on `i_val + c`.
+    if j_start >= list.len(defs) || defs[j_start] == PR_NONE {
+        return false
+    }
+    let ir.Binary(
+        op: ir.Add,
+        ty: ty,
+        left: al,
+        right: ar,
+        fail: add_fail,
+        ..,
+    ) = b.insts[defs[j_start]] else {
+        return false
+    }
+    if ty != ir.I64 && ty != ir.U64 {
+        return false
+    }
+    let c = if ir.value_name(al) == i_val {
+        match word_const(b, defs, ar) {
+            Some(k) => k,
+            None => 0,
+        }
+    } else if ir.value_name(ar) == i_val {
+        match word_const(b, defs, al) {
+            Some(k) => k,
+            None => 0,
+        }
+    } else {
+        0
+    }
+    if c == 0 || c > 1024 {
+        return false
+    }
+    if add_fail != None && ty == ir.U64 {
+        return true
+    }
+    proves_add_no_wrap_u64(b, f, defs, entry_src, i_val, c)
+}
+
+fn disjoint_body_inst_safe(b: ir.Body, k: u64) -> bool {
+    let inst = b.insts[k]
+    if ir.fail_of(b, inst) != None {
+        return false
+    }
+    match view inst {
+        ir.Drop(..) | ir.Tick(..) => false,
+        ir.Read(result: r, ..) => !machine.is_wide(b, r),
+        ir.Store(value: v, ..) => !machine.is_wide(b, v),
+        ir.Call(
+            ..,
+        ) => machine.inline_float(b, k) != None
+            || machine.inline_select(b, k)
+            || machine.inline_narrow(b, k)
+            || machine.inline_count(b, k) != None
+            || machine.inline_bit_count(b, k) != None
+            || machine.inline_mul_wide(b, k),
+        ir.Const(..)
+            | ir.Literal(..)
+            | ir.Binary(..)
+            | ir.Compare(..)
+            | ir.Place(..)
+            | ir.Locate(..) => true,
+    }
+}
+
+fn disjoint_loop_escapes_ssa(b: ir.Body, q: Turning, u: Turned, leave_e: u64) -> bool {
+    let mut uses: List[u64] = ir.empty_list()
+    let mut defs: List[u64] = ir.empty_list()
+    for t in 0u64 .. list.len(b.blocks) {
+        if q.inside[t] {
+            continue
+        }
+        let span = b.blocks[t].insts
+        for k in int.widen(span.start) .. ir.end(span) {
+            ir.clear(mut uses)
+            ir.clear(mut defs)
+            ir.operands(b, b.insts[k], mut uses, mut defs)
+            for x in uses {
+                if x < list.len(u.within) && u.within[x] {
+                    return true
+                }
+            }
+        }
+        ir.clear(mut uses)
+        ir.terminator_uses(b, t, mut uses)
+        for x in uses {
+            if x < list.len(u.within) && u.within[x] {
+                return true
+            }
+        }
+    }
+    for ei in 0u64 .. list.len(b.edges) {
+        if ei == leave_e {
+            continue
+        }
+        let e = view b.edges[ei]
+        let dst: u64 = int.widen(e.target.id)
+        if q.inside[dst] {
+            continue
+        }
+        for i in int.widen(e.args.start) .. ir.end(e.args) {
+            let x = ir.value_name(b.pool[i])
+            if x < list.len(u.within) && u.within[x] {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn promote_disjoint_loop_fields(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    if b.task_base != 0 || !know_flow(b, mut known) || !looping(known) || !single_words(b) {
+        return None
+    }
+    let mut cur: Option[ir.Body] = None
+    for _ in 0u64 .. DISJOINT_PROMOTE_ROUNDS {
+        let plan = match view cur {
+            Some(w) => find_disjoint_promote_plan(w, mut known),
+            None => find_disjoint_promote_plan(b, mut known),
+        }
+        let Some(take p) = take plan else {
+            break
+        }
+        let next = match view cur {
+            Some(w) => apply_disjoint_promote(w, p),
+            None => apply_disjoint_promote(b, p),
+        }
+        cur = Some(option.unwrap_or(reuse_words(next, mut known), next))
+    }
+    cur
+}
+
+fn all_value_defs(b: ir.Body) -> List[u64] {
+    let mut defs: List[u64] = ir.empty_list()
+    ir.fill(mut defs, ir.names(b), PR_NONE)
+    for i in 0u64 .. list.len(b.insts) {
+        match view b.insts[i] {
+            ir.Const(result: r, ..)
+                | ir.Literal(result: r, ..)
+                | ir.Binary(result: r, ..)
+                | ir.Compare(result: r, ..)
+                | ir.Read(result: r, ..)
+                | ir.Locate(result: r, ..) => {
+                defs[ir.value_name(r)] = i
+            }
+            ir.Place(..) | ir.Store(..) | ir.Drop(..) | ir.Tick(..) | ir.Call(..) => {}
+        }
+    }
+    take defs
+}
+
+fn find_disjoint_promote_plan(b: ir.Body, mut known: Known) -> Option[DisjointPromotePlan] {
+    if !know_flow(b, mut known) || !looping(known) || !single_words(b) {
+        return None
+    }
+    let Some(f) = view known.flow else {
+        return None
+    }
+    let defs = all_value_defs(b)
+    let (iv_map, _) = build_strided_iv_map(b, f, defs)
+    for q in loop_groups(b, f, true, None) {
+        if let Some(take plan) = disjoint_promote_plan(b, f, defs, iv_map, q) {
+            return Some(take plan)
+        }
+    }
+    None
+}
+
+fn disjoint_promote_plan(
+    b: ir.Body,
+    f: PrFlow,
+    defs: List[u64],
+    iv_map: List[(u64, u64)],
+    q: Turning,
+) -> Option[DisjointPromotePlan] {
+    if !natural_loop(f, q)
+        || q.head == 0
+        || list.len(q.into) != 1
+        || list.len(q.back) != 1
+        || list.len(q.blocks) < 2 {
+        return None
+    }
+    let entry_e = q.into[0]
+    let back_e = q.back[0]
+    let entry_src = f.src[entry_e]
+    let back_src = f.src[back_e]
+    if entry_src == PR_NONE || back_src == PR_NONE || f.exc[entry_src] || f.exc[back_src] {
+        return None
+    }
+    let head = b.blocks[q.head]
+    if head.insts.len > 8 || b.edges[entry_e].args.len != head.params.len {
+        return None
+    }
+    for p in 0u64 .. int.widen(head.params.len) {
+        if machine.is_wide(b, b.pool[int.widen(head.params.start) + p]) {
+            return None
+        }
+    }
+    let ir.Branch(condition: cond, yes: y, no: n) = head.term else {
+        return None
+    }
+    let y_e: u64 = int.widen(y.id)
+    let n_e: u64 = int.widen(n.id)
+    let y_t: u64 = int.widen(b.edges[y_e].target.id)
+    let n_t: u64 = int.widen(b.edges[n_e].target.id)
+    if q.inside[y_t] == q.inside[n_t] {
+        return None
+    }
+    let stay_yes = q.inside[y_t]
+    let stay_t = if stay_yes {
+        y_t
+    } else {
+        n_t
+    }
+    let leave_e = if stay_yes {
+        n_e
+    } else {
+        y_e
+    }
+    let leave_t = if stay_yes {
+        n_t
+    } else {
+        y_t
+    }
+    // Walk the straight-line unconditional-jump chain from `stay_t` to `back_src`.
+    let mut chain: List[u64] = ir.empty_list()
+    let mut cur_b = stay_t
+    let mut chain_ok = true
+    while true {
+        if cur_b == q.head || !q.inside[cur_b] || b.blocks[cur_b].params.len != 0 || f.exc[cur_b] {
+            chain_ok = false
+            break
+        }
+        ir.push(mut chain, cur_b)
+        if list.len(chain) >= list.len(q.blocks) {
+            chain_ok = false
+            break
+        }
+        let ir.Jump(je) = b.blocks[cur_b].term else {
+            chain_ok = false
+            break
+        }
+        let je_id: u64 = int.widen(je.id)
+        if cur_b == back_src {
+            if je_id != back_e {
+                chain_ok = false
+            }
+            break
+        }
+        let next_b: u64 = int.widen(b.edges[je_id].target.id)
+        if b.edges[je_id].args.len != 0 || list.len(f.preds[next_b]) != 1 {
+            chain_ok = false
+            break
+        }
+        cur_b = next_b
+    }
+    if !chain_ok || list.len(chain) + 1 != list.len(q.blocks) {
+        return None
+    }
+    for i in int.widen(head.insts.start) .. ir.end(head.insts) {
+        if !guard_pure_head_inst(b.insts[i]) {
+            return None
+        }
+    }
+    let u = turn_defs(b, q, None)
+    if disjoint_loop_escapes_ssa(b, q, u, leave_e) {
+        return None
+    }
+    // Match `j < limit` (unsigned U64, strict) in header.
+    let cmp_i = u.def[ir.value_name(cond)]
+    if cmp_i == PR_NONE || cmp_i < int.widen(head.insts.start) || cmp_i >= ir.end(head.insts) {
+        return None
+    }
+    let ir.Compare(op: cmp_op, ty: ir.U64, left: cmp_l, right: cmp_r, ..) = b.insts[cmp_i] else {
+        return None
+    }
+    let (
+        j_val,
+        limit,
+        strict,
+    ) = ordered(cmp_op, ir.value_name(cmp_l), ir.value_name(cmp_r), !stay_yes)?
+    if !strict || u.within[limit] {
+        return None
+    }
+    let j_slot = pr_param_index(b, q.head, value_of(j_val))
+    if j_slot == PR_NONE {
+        return None
+    }
+    // Check `j_next = j + 1` on the back-edge.
+    let j_next = b.pool[int.widen(b.edges[back_e].args.start) + j_slot]
+    let step_i = u.def[ir.value_name(j_next)]
+    if step_i == PR_NONE {
+        return None
+    }
+    let ir.Binary(op: ir.Add, ty: ir.I64 | ir.U64, left: sl, right: sr, ..) = b.insts[step_i] else {
+        return None
+    }
+    let unit_step = (ir.value_name(sl) == j_val && word_const(b, defs, sr) == Some(1))
+        || (ir.value_name(sr) == j_val && word_const(b, defs, sl) == Some(1))
+    if !unit_step {
+        return None
+    }
+    let j_start = ir.value_name(b.pool[int.widen(b.edges[entry_e].args.start) + j_slot])
+
+    // Verify body chain has no traps or unsafe calls, and classify every Read/Store in order.
+    for tb in chain {
+        let body_span = b.blocks[tb].insts
+        for k in int.widen(body_span.start) .. ir.end(body_span) {
+            if !disjoint_body_inst_safe(b, k) {
+                return None
+            }
+        }
+    }
+
+    // Identify the invariant element `(common_base, i_val, common_stride)` from reads/stores
+    // in `chain`, and verify EVERY store in `chain` targets either `elem[i]` or `elem[j]` on
+    // that exact same `(common_base, common_stride)`.
+    let mut common_base_val = PR_NONE
+    let mut common_base_slot: Option[ir.SlotId] = None
+    let mut common_stride = 0u64
+    let mut i_val = PR_NONE
+    let mut i_off: Option[ir.ValueId] = None
+    let mut bi_ptr: Option[ir.ValueId] = None
+    let mut fields: List[PromotedField] = ir.empty_list()
+    let mut inst_field: List[u64] = ir.empty_list()
+    ir.fill(mut inst_field, list.len(b.insts), PR_NONE)
+
+    for tb in chain {
+        let body_span = b.blocks[tb].insts
+        for k in int.widen(body_span.start) .. ir.end(body_span) {
+            let (is_store, a) = match b.insts[k] {
+                ir.Store(address: a, ..) => (true, a),
+                ir.Read(address: a, ..) => (false, a),
+                ir.Const(..)
+                    | ir.Literal(..)
+                    | ir.Binary(..)
+                    | ir.Compare(..)
+                    | ir.Place(..)
+                    | ir.Locate(..)
+                    | ir.Drop(..)
+                    | ir.Tick(..)
+                    | ir.Call(..) => continue,
+            }
+            let Some(ea) = parse_elem_addr(b, defs, iv_map, u, a) else {
+                if is_store {
+                    return None
+                }
+                continue
+            }
+            if common_base_val == PR_NONE {
+                common_base_val = ea.base_val
+                common_base_slot = ea.base_slot
+                common_stride = ea.stride
+            } else if !same_elem_base(ea.base_val, ea.base_slot, common_base_val, common_base_slot)
+                || ea.stride != common_stride {
+                if is_store {
+                    return None
+                }
+                continue
+            }
+            if ea.idx == j_val {
+                continue
+            }
+            if u.within[ea.idx] {
+                if is_store {
+                    return None
+                }
+                continue
+            }
+            if i_val == PR_NONE {
+                i_val = ea.idx
+                if !u.within[ea.elem_ptr] {
+                    bi_ptr = Some(value_of(ea.elem_ptr))
+                }
+                if !u.within[ea.off_val] {
+                    i_off = Some(value_of(ea.off_val))
+                }
+            } else if ea.idx != i_val {
+                if is_store {
+                    return None
+                }
+                continue
+            } else {
+                if option.is_none(bi_ptr) && !u.within[ea.elem_ptr] {
+                    bi_ptr = Some(value_of(ea.elem_ptr))
+                }
+                if option.is_none(i_off) && !u.within[ea.off_val] {
+                    i_off = Some(value_of(ea.off_val))
+                }
+            }
+            // Record/match this field on `elem[i]`.
+            let mut fi = PR_NONE
+            for idx in 0u64 .. list.len(fields) {
+                let f0 = fields[idx]
+                if f0.field_off == ea.field_off && f0.width == ea.width && f0.signed == ea.signed {
+                    fi = idx
+                    break
+                }
+                // Reject partially overlapping accesses to `elem[i]`.
+                let end0 = f0.field_off + int.widen(f0.width)
+                let end1 = ea.field_off + int.widen(ea.width)
+                if ea.field_off < end0 && f0.field_off < end1 {
+                    return None
+                }
+            }
+            if fi == PR_NONE {
+                if list.len(fields) >= DISJOINT_MAX_FIELDS || ea.field_off > 2147483647 {
+                    return None
+                }
+                fi = list.len(fields)
+                ir.push(
+                    mut fields,
+                    PromotedField(
+                        field_off: ea.field_off,
+                        width: ea.width,
+                        signed: ea.signed,
+                        is_rmw: is_store,
+                    ),
+                )
+            } else if is_store {
+                fields[fi].is_rmw = true
+            }
+            inst_field[k] = fi
+        }
+    }
+    if common_base_val == PR_NONE || i_val == PR_NONE || list.is_empty(fields) {
+        return None
+    }
+    // Prove `j != i_val` on every iteration AND that `idx * stride` cannot wrap modulo 2^64.
+    if !proves_index_disjoint(b, f, defs, entry_src, j_start, limit, i_val) {
+        return None
+    }
+    let no_addr_wrap = option.is_some(common_base_slot)
+        || base_is_local_slot(b, defs, common_base_val)
+        || match word_const(b, defs, value_of(limit)) {
+            Some(lim_c) => lim_c <= 4294967296u64 / common_stride,
+            None => false,
+        }
+    if !no_addr_wrap {
+        return None
+    }
+    let keep_origins = list.len(b.origins) == list.len(b.insts)
+    let origin = if keep_origins && head.insts.len > 0 {
+        b.origins[int.widen(head.insts.start)]
+    } else {
+        ir.origin(0, false, 0)
+    }
+    Some(DisjointPromotePlan(
+        head: q.head,
+        chain: take chain,
+        entry_e: entry_e,
+        back_e: back_e,
+        leave_e: leave_e,
+        leave_t: leave_t,
+        stay_yes: stay_yes,
+        cond: cond,
+        bi_ptr: bi_ptr,
+        base_val: value_of(common_base_val),
+        base_slot: common_base_slot,
+        i_val: value_of(i_val),
+        i_off: i_off,
+        stride: common_stride,
+        fields: take fields,
+        inst_field: take inst_field,
+        origin: origin,
+    ))
+}
+
+fn fresh_slot_base_address(mut w: ir.Body, s: ir.SlotId) -> ir.AddressId {
+    let at = ir.AddressId(id: ir.narrow(list.len(w.addresses)))
+    ir.push(mut w.addresses, ir.AddressRow(base: ir.SlotBase(s), steps: ir.Range(start: 0, len: 0)))
+    at
+}
+
+fn fresh_field_address(mut w: ir.Body, base: ir.ValueId, f: PromotedField) -> ir.AddressId {
+    let step = if f.width == 8 && !f.signed && f.field_off % 8 == 0 {
+        ir.Field(ir.narrow(f.field_off / 8))
+    } else {
+        ir.Lane(offset: ir.narrow(f.field_off), width: f.width, signed: f.signed)
+    }
+    let start = list.len(w.steps)
+    ir.push(mut w.steps, step)
+    let at = ir.AddressId(id: ir.narrow(list.len(w.addresses)))
+    ir.push(
+        mut w.addresses,
+        ir.AddressRow(base: ir.ValueBase(base), steps: pk_range(start, list.len(w.steps))),
+    )
+    at
+}
+
+fn mark_live_addr_uses(b: ir.Body, gone: List[bool], mut addr_uses: List[u64]) {
+    for k in 0u64 .. list.len(b.insts) {
+        if gone[k] {
+            continue
+        }
+        match view b.insts[k] {
+            ir.Read(address: a, ..)
+                | ir.Store(address: a, ..)
+                | ir.Locate(address: a, ..)
+                | ir.Drop(address: a, ..) => {
+                addr_uses[int.widen(a.id)] += 1
+            }
+            ir.Call(call: c) => {
+                let row = view b.calls[int.widen(c.id)]
+                for i in int.widen(row.args.start) .. ir.end(row.args) {
+                    if let ir.ByAddress(a) = b.args[i] {
+                        addr_uses[int.widen(a.id)] += 1
+                    }
+                }
+            }
+            ir.Const(..)
+                | ir.Literal(..)
+                | ir.Binary(..)
+                | ir.Compare(..)
+                | ir.Place(..)
+                | ir.Tick(..) => {}
+        }
+    }
+    for t in 0u64 .. list.len(b.blocks) {
+        if let ir.Raise(cause: cause, ..) = b.blocks[t].term {
+            match cause {
+                ir.Unwrap(Some(a)) | ir.Fail(a) => {
+                    addr_uses[int.widen(a.id)] += 1
+                }
+                ir.Assert(text: ta, left: la, right: ra, ..) => {
+                    addr_uses[int.widen(ta.id)] += 1
+                    addr_uses[int.widen(la.id)] += 1
+                    addr_uses[int.widen(ra.id)] += 1
+                }
+                ir.Bounds | ir.Recorded | ir.Stack | ir.Unwrap(None) | ir.Capacity(..) => {}
+            }
+        }
+    }
+}
+
+fn apply_disjoint_promote(b: ir.Body, plan: DisjointPromotePlan) -> ir.Body {
+    let keep_origins = list.len(b.origins) == list.len(b.insts)
+    let mut w = ir.dup(b)
+    let head = b.blocks[plan.head]
+    let entry_args = b.edges[plan.entry_e].args
+    let leave_args = b.edges[plan.leave_e].args
+    let none = ir.Range(start: 0, len: 0)
+
+    // 1. Allocate preheader load values for every promoted field, and header params for RMW fields.
+    let mut load_vals: List[ir.ValueId] = ir.empty_list()
+    let mut rmw_params: List[ir.ValueId] = ir.empty_list()
+    let mut rmw_inits: List[ir.ValueId] = ir.empty_list()
+    let mut field_param: List[ir.ValueId] = ir.empty_list()
+    for f in plan.fields {
+        let lv = fresh_value(mut w)
+        ir.push(mut load_vals, lv)
+        if f.is_rmw {
+            let pv = fresh_value(mut w)
+            ir.push(mut rmw_params, pv)
+            ir.push(mut rmw_inits, lv)
+            ir.push(mut field_param, pv)
+        } else {
+            ir.push(mut field_param, lv)
+        }
+    }
+
+    // 2. Build `pre_test` block that checks the initial loop guard and skips straight to
+    //    `leave_t` on 0 iterations (zero speculative loads or stores).
+    let mut k_map = Copied(
+        value: ir.empty_list(),
+        address: ir.empty_list(),
+        block: ir.empty_list(),
+        out: ir.empty_list(),
+        flushes: PR_NONE,
+    )
+    pr_grow(mut k_map.value, int.widen(b.values))
+    pr_grow(mut k_map.address, list.len(b.addresses))
+    for j in 0u64 .. int.widen(entry_args.len) {
+        k_map.value[
+            ir.value_name(ir.param(b, plan.head, j))
+        ] = ir.value_name(b.pool[int.widen(entry_args.start) + j])
+    }
+    let mut h_uses: List[u64] = ir.empty_list()
+    let mut h_defs: List[u64] = ir.empty_list()
+    for i in int.widen(head.insts.start) .. ir.end(head.insts) {
+        ir.operands(b, b.insts[i], mut h_uses, mut h_defs)
+    }
+    for v in h_defs {
+        if v < int.widen(b.values) {
+            k_map.value[v] = ir.value_name(fresh_value(mut w))
+        }
+    }
+    let pre_test_id = list.len(w.blocks)
+    let pre_load_id = pre_test_id + 1
+    let pt_start = list.len(w.insts)
+    for i in int.widen(head.insts.start) .. ir.end(head.insts) {
+        let inst = copied_inst(b, mut k_map, b.insts[i], None, mut w)
+        ir.push(mut w.insts, inst)
+        if keep_origins {
+            ir.push(mut w.origins, b.origins[i])
+        }
+    }
+    let pt_insts = pk_range(pt_start, list.len(w.insts))
+    let mut skip_args: List[ir.ValueId] = ir.empty_list()
+    for j in int.widen(leave_args.start) .. ir.end(leave_args) {
+        ir.push(mut skip_args, copied(k_map, b.pool[j]))
+    }
+    let to_load = step_edge(mut w, ir.BlockId(id: ir.narrow(pre_load_id)), none)
+    let to_skip = fresh_edge(mut w, plan.leave_t, skip_args)
+    let pt_term = if plan.stay_yes {
+        ir.Branch(condition: copied(k_map, plan.cond), yes: to_load, no: to_skip)
+    } else {
+        ir.Branch(condition: copied(k_map, plan.cond), yes: to_skip, no: to_load)
+    }
+    ir.push(mut w.blocks, ir.Block(params: none, insts: pt_insts, term: pt_term))
+    if !list.is_empty(w.raises) {
+        ir.push(mut w.raises, 0)
+    }
+
+    // 3. Build `pre_load` block: materialize `&elem[i]` once if needed, then load every
+    //    promoted field once before entering `plan.head`.
+    let pl_start = list.len(w.insts)
+    let bi_ptr_val = match plan.bi_ptr {
+        Some(v) => v,
+        None => {
+            let base_v = match plan.base_slot {
+                Some(sid) => {
+                    let a_slot = fresh_slot_base_address(mut w, sid)
+                    let bv = fresh_value(mut w)
+                    ir.push(mut w.insts, ir.Place(address: a_slot, fail: None))
+                    ir.push(mut w.insts, ir.Locate(result: bv, address: a_slot))
+                    if keep_origins {
+                        ir.push(mut w.origins, plan.origin)
+                        ir.push(mut w.origins, plan.origin)
+                    }
+                    bv
+                }
+                None => plan.base_val,
+            }
+            let off_v = match plan.i_off {
+                Some(ov) => ov,
+                None => {
+                    let stride_c = fresh_value(mut w)
+                    let ov = fresh_value(mut w)
+                    ir.push(mut w.insts, ir.Const(result: stride_c, bits: plan.stride))
+                    ir.push(
+                        mut w.insts,
+                        ir.Binary(
+                            op: ir.Mul,
+                            ty: ir.I64,
+                            result: ov,
+                            left: plan.i_val,
+                            right: stride_c,
+                            fail: None,
+                        ),
+                    )
+                    if keep_origins {
+                        ir.push(mut w.origins, plan.origin)
+                        ir.push(mut w.origins, plan.origin)
+                    }
+                    ov
+                }
+            }
+            let ptr_v = fresh_value(mut w)
+            ir.push(
+                mut w.insts,
+                ir.Binary(
+                    op: ir.Add,
+                    ty: ir.I64,
+                    result: ptr_v,
+                    left: base_v,
+                    right: off_v,
+                    fail: None,
+                ),
+            )
+            if keep_origins {
+                ir.push(mut w.origins, plan.origin)
+            }
+            ptr_v
+        }
+    }
+    for fi in 0u64 .. list.len(plan.fields) {
+        let a_load = fresh_field_address(mut w, bi_ptr_val, plan.fields[fi])
+        ir.push(mut w.insts, ir.Place(address: a_load, fail: None))
+        ir.push(mut w.insts, ir.Read(result: load_vals[fi], address: a_load))
+        if keep_origins {
+            ir.push(mut w.origins, plan.origin)
+            ir.push(mut w.origins, plan.origin)
+        }
+    }
+    let pl_insts = pk_range(pl_start, list.len(w.insts))
+    let mut enter_args: List[ir.ValueId] = ir.empty_list()
+    for j in int.widen(entry_args.start) .. ir.end(entry_args) {
+        ir.push(mut enter_args, b.pool[j])
+    }
+    for v in rmw_inits {
+        ir.push(mut enter_args, v)
+    }
+    let to_head = fresh_edge(mut w, plan.head, enter_args)
+    ir.push(mut w.blocks, ir.Block(params: none, insts: pl_insts, term: ir.Jump(to_head)))
+    if !list.is_empty(w.raises) {
+        ir.push(mut w.raises, 0)
+    }
+    w.edges[plan.entry_e] = ir.Edge(target: ir.BlockId(id: ir.narrow(pre_test_id)), args: none)
+
+    // 4. Append RMW params to `plan.head` and insert `exit_b` on `plan.leave_e` to write them back.
+    if !list.is_empty(rmw_params) {
+        let new_hp = retain_append_pool(mut w, w.blocks[plan.head].params, names_of(rmw_params))
+        w.blocks[plan.head].params = new_hp
+        let exit_id = list.len(w.blocks)
+        let ex_start = list.len(w.insts)
+        for fi in 0u64 .. list.len(plan.fields) {
+            if !plan.fields[fi].is_rmw {
+                continue
+            }
+            let a_store = fresh_field_address(mut w, bi_ptr_val, plan.fields[fi])
+            ir.push(mut w.insts, ir.Place(address: a_store, fail: None))
+            ir.push(mut w.insts, ir.Store(address: a_store, value: field_param[fi]))
+            if keep_origins {
+                ir.push(mut w.origins, plan.origin)
+                ir.push(mut w.origins, plan.origin)
+            }
+        }
+        let ex_insts = pk_range(ex_start, list.len(w.insts))
+        let mut ex_args: List[ir.ValueId] = ir.empty_list()
+        for j in int.widen(leave_args.start) .. ir.end(leave_args) {
+            ir.push(mut ex_args, b.pool[j])
+        }
+        let to_leave = fresh_edge(mut w, plan.leave_t, ex_args)
+        ir.push(mut w.blocks, ir.Block(params: none, insts: ex_insts, term: ir.Jump(to_leave)))
+        if !list.is_empty(w.raises) {
+            ir.push(mut w.raises, 0)
+        }
+        w.edges[plan.leave_e] = ir.Edge(target: ir.BlockId(id: ir.narrow(exit_id)), args: none)
+    }
+
+    // 5. Rewrite chain reads & stores of promoted fields into SSA values and pass final RMW
+    //    values on `plan.back_e`.
+    let mut to: List[u64] = ir.empty_list()
+    pr_grow(mut to, int.widen(w.values))
+    let mut gone: List[bool] = ir.empty_list()
+    ir.fill(mut gone, list.len(w.insts), false)
+    let mut cur_val = clone(field_param)
+    for tb in plan.chain {
+        let body_span = b.blocks[tb].insts
+        for k in int.widen(body_span.start) .. ir.end(body_span) {
+            let fi = plan.inst_field[k]
+            if fi == PR_NONE {
+                continue
+            }
+            match b.insts[k] {
+                ir.Read(result: r, ..) => {
+                    to[ir.value_name(r)] = ir.value_name(cur_val[fi])
+                    gone[k] = true
+                }
+                ir.Store(value: v, ..) => {
+                    cur_val[fi] = value_of(pr_resolve(to, ir.value_name(v)))
+                    gone[k] = true
+                }
+                ir.Const(..)
+                    | ir.Literal(..)
+                    | ir.Binary(..)
+                    | ir.Compare(..)
+                    | ir.Place(..)
+                    | ir.Locate(..)
+                    | ir.Drop(..)
+                    | ir.Tick(..)
+                    | ir.Call(..) => {}
+            }
+        }
+    }
+    if !list.is_empty(rmw_params) {
+        let mut back_rmw: List[u64] = ir.empty_list()
+        for fi in 0u64 .. list.len(plan.fields) {
+            if plan.fields[fi].is_rmw {
+                ir.push(mut back_rmw, ir.value_name(cur_val[fi]))
+            }
+        }
+        let next_back = retain_append_pool(mut w, w.edges[plan.back_e].args, back_rmw)
+        w.edges[plan.back_e].args = next_back
+    }
+
+    // 6. Drop any `ir.Place` inside `plan.chain` whose address now has zero live uses.
+    let mut addr_uses: List[u64] = ir.empty_list()
+    ir.fill(mut addr_uses, list.len(w.addresses), 0)
+    mark_live_addr_uses(w, gone, mut addr_uses)
+    for tb in plan.chain {
+        let body_span = b.blocks[tb].insts
+        for k in int.widen(body_span.start) .. ir.end(body_span) {
+            if !gone[k] {
+                if let ir.Place(
+                    address: a,
+                    fail: None,
+                ) = w.insts[k] && addr_uses[int.widen(a.id)] == 0 {
+                    gone[k] = true
+                }
+            }
+        }
+    }
+    pr_apply(mut w, to, gone)
+    keep_reached(w, reached_blocks(w))
+}
+
+const STRIDE_IV_ROUNDS: u64 = 12
+
+type StrideIvPlan {
+    head: u64,
+    blocks: List[u64],
+    into: List[u64],
+    back: u64,
+    back_src: u64,
+    idx_slot: u64,
+    stride: u64,
+    step_bytes: u64,
+    add_base: Option[ir.ValueId],
+    add_slot: Option[ir.SlotId],
+    dead_insts: List[u64],
+    replace_vals: List[ir.ValueId],
+    origin: ir.Origin
+}
+
+// Rewrites unchecked `ir.I64` multiplies `pv * stride` and `(pv + c) * stride` using an
+// already-strength-reduced dominating strided induction parameter `sv == pv * stride`.
+fn rewrite_biased_strided_muls(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    if b.task_base != 0 || !know_flow(b, mut known) || !looping(known) || !single_words(b) {
+        return None
+    }
+    let Some(f) = view known.flow else {
+        return None
+    }
+    let defs = all_value_defs(b)
+    let (iv_map, iv_head) = build_strided_iv_map(b, f, defs)
+    let n_vals = list.len(iv_map)
+    let mut hits: List[(u64, u64, u64, u64, u64)] = ir.empty_list()
+    for t in 0u64 .. list.len(b.blocks) {
+        let span = b.blocks[t].insts
+        for k in int.widen(span.start) .. ir.end(span) {
+            let ir.Binary(
+                op: ir.Mul,
+                ty: ir.I64,
+                result: mres,
+                left: ml,
+                right: mr,
+                fail: None,
+            ) = b.insts[k] else {
+                continue
+            }
+            let (other, stride) = if let Some(c) = word_const(b, defs, mr) && c >= 8 && c <= 65536 {
+                (ml, c)
+            } else if let Some(c) = word_const(b, defs, ml) && c >= 8 && c <= 65536 {
+                (mr, c)
+            } else {
+                continue
+            }
+            let other_n = ir.value_name(other)
+            let mut match_sv = PR_NONE
+            let mut bias = 0u64
+            for sv in 0u64 .. n_vals {
+                if iv_map[sv].0 == other_n
+                    && iv_map[sv].1 == stride
+                    && iv_head[sv] != PR_NONE
+                    && pr_dominates(f.idom, iv_head[sv], t) {
+                    match_sv = sv
+                    break
+                }
+            }
+            if match_sv == PR_NONE {
+                if let Some((base_v, c)) = peel_add_const(b, defs, other) {
+                    let bv = ir.value_name(base_v)
+                    for sv in 0u64 .. n_vals {
+                        if iv_map[sv].0 == bv
+                            && iv_map[sv].1 == stride
+                            && iv_head[sv] != PR_NONE
+                            && pr_dominates(f.idom, iv_head[sv], t) {
+                            match_sv = sv
+                            bias = int.wrapping_mul(c, stride)
+                            break
+                        }
+                    }
+                }
+            }
+            if match_sv != PR_NONE {
+                ir.push(mut hits, (t, k, ir.value_name(mres), match_sv, bias))
+            }
+        }
+    }
+    if list.is_empty(hits) {
+        return None
+    }
+    let keep_origins = list.len(b.origins) == list.len(b.insts)
+    let mut w = ir.dup(b)
+    let mut to: List[u64] = ir.empty_list()
+    pr_grow(mut to, int.widen(w.values))
+    let mut gone: List[bool] = ir.empty_list()
+    ir.fill(mut gone, list.len(w.insts), false)
+    let mut hit_by_inst: List[u64] = ir.empty_list()
+    ir.fill(mut hit_by_inst, list.len(b.insts), PR_NONE)
+    let mut block_has_bias: List[bool] = ir.empty_list()
+    ir.fill(mut block_has_bias, list.len(b.blocks), false)
+    for hi in 0u64 .. list.len(hits) {
+        let (t, k, mres_n, sv, bias) = hits[hi]
+        if bias == 0 {
+            to[mres_n] = sv
+            gone[k] = true
+        } else {
+            hit_by_inst[k] = hi
+            block_has_bias[t] = true
+        }
+    }
+    for t in 0u64 .. list.len(b.blocks) {
+        if !block_has_bias[t] {
+            continue
+        }
+        let span = b.blocks[t].insts
+        let start = list.len(w.insts)
+        for k in int.widen(span.start) .. ir.end(span) {
+            let hi = hit_by_inst[k]
+            if hi != PR_NONE {
+                let (_, _, mres_n, sv, bias) = hits[hi]
+                let bias_c = fresh_value(mut w)
+                ir.push(mut w.insts, ir.Const(result: bias_c, bits: bias))
+                ir.push(
+                    mut w.insts,
+                    ir.Binary(
+                        op: ir.Add,
+                        ty: ir.I64,
+                        result: value_of(mres_n),
+                        left: value_of(sv),
+                        right: bias_c,
+                        fail: None,
+                    ),
+                )
+                if keep_origins {
+                    let orig = b.origins[k]
+                    ir.push(mut w.origins, orig)
+                    ir.push(mut w.origins, orig)
+                }
+                ir.push(mut gone, false)
+                ir.push(mut gone, false)
+                gone[k] = true
+            } else {
+                let inst = w.insts[k]
+                ir.push(mut w.insts, inst)
+                if keep_origins {
+                    let orig = w.origins[k]
+                    ir.push(mut w.origins, orig)
+                }
+                ir.push(mut gone, gone[k])
+                gone[k] = true
+            }
+        }
+        w.blocks[t].insts = pk_range(start, list.len(w.insts))
+    }
+    pr_grow(mut to, int.widen(w.values))
+    pr_apply(mut w, to, gone)
+    let kept = keep_reached(w, reached_blocks(w))
+    Some(option.unwrap_or(reuse_words(kept, mut known), kept))
+}
+
+type FoldIvBasePlan {
+    head: u64,
+    into: List[u64],
+    sv_slot: u64,
+    sv: ir.ValueId,
+    add_base: Option[ir.ValueId],
+    add_slot: Option[ir.SlotId],
+    dead_insts: List[u64],
+    replace_vals: List[ir.ValueId],
+    origin: ir.Origin
+}
+
+fn find_fold_iv_base_plan(b: ir.Body, mut known: Known) -> Option[FoldIvBasePlan] {
+    if !know_flow(b, mut known) || !looping(known) || !single_words(b) {
+        return None
+    }
+    let Some(f) = view known.flow else {
+        return None
+    }
+    let defs = all_value_defs(b)
+    let mut names: List[u64] = ir.empty_list()
+    let uses = word_uses(b, mut names)
+    let keep_origins = list.len(b.origins) == list.len(b.insts)
+    for q in loop_groups(b, f, false, None) {
+        if !natural_loop(f, q) || q.head == 0 || list.is_empty(q.into) || list.len(q.back) != 1 {
+            continue
+        }
+        let back_e = q.back[0]
+        let back_src = f.src[back_e]
+        if back_src == PR_NONE || f.exc[back_src] {
+            continue
+        }
+        let hp = b.blocks[q.head].params
+        let back_args = b.edges[back_e].args
+        if hp.len == 0 || back_args.len != hp.len {
+            continue
+        }
+        let mut into_ok = true
+        for e in q.into {
+            if f.exc[f.src[e]] || b.edges[e].args.len != hp.len {
+                into_ok = false
+                break
+            }
+        }
+        if list.len(q.into) > 1 {
+            for p in 0u64 .. int.widen(hp.len) {
+                if machine.is_wide(b, b.pool[int.widen(hp.start) + p]) {
+                    into_ok = false
+                    break
+                }
+            }
+        }
+        if !into_ok {
+            continue
+        }
+        let u = turn_defs(b, q, None)
+        for slot in 0u64 .. int.widen(hp.len) {
+            let sv_id = b.pool[int.widen(hp.start) + slot]
+            let sv = ir.value_name(sv_id)
+            let sv_next_id = b.pool[int.widen(back_args.start) + slot]
+            let sv_next = ir.value_name(sv_next_id)
+            if sv_next >= list.len(uses) || uses[sv_next] != 1 {
+                continue
+            }
+            let si = u.def[sv_next]
+            if si == PR_NONE {
+                continue
+            }
+            let ir.Binary(
+                op: ir.Add,
+                ty: ir.I64,
+                left: sl,
+                right: sr,
+                fail: None,
+                ..,
+            ) = b.insts[si] else {
+                continue
+            }
+            let step = if ir.value_name(sl) == sv && ir.value_name(sr) != sv {
+                match word_const(b, defs, sr) {
+                    Some(c) => c,
+                    None => 0,
+                }
+            } else if ir.value_name(sr) == sv && ir.value_name(sl) != sv {
+                match word_const(b, defs, sl) {
+                    Some(c) => c,
+                    None => 0,
+                }
+            } else {
+                0
+            }
+            if step < 8 || step > 65536 {
+                continue
+            }
+            // Collect all `Add(base, sv)` inside `q` sharing a single invariant base/slot.
+            let mut fold_base_val = PR_NONE
+            let mut fold_base_slot: Option[ir.SlotId] = None
+            let mut dead_insts: List[u64] = ir.empty_list()
+            let mut replace_vals: List[ir.ValueId] = ir.empty_list()
+            let mut ok = true
+            let mut orig = ir.origin(0, false, 0)
+            for tb in q.blocks {
+                let span = b.blocks[tb].insts
+                for ak in int.widen(span.start) .. ir.end(span) {
+                    if ak == si {
+                        continue
+                    }
+                    if let ir.Binary(
+                        op: ir.Add,
+                        ty: ir.I64,
+                        result: ares,
+                        left: al,
+                        right: ar,
+                        fail: None,
+                    ) = b.insts[ak] {
+                        let lv = ir.value_name(al)
+                        let rv = ir.value_name(ar)
+                        let (bv, bslot) = if lv == sv && rv != sv {
+                            (rv, slot_base_of(b, defs, rv))
+                        } else if rv == sv && lv != sv {
+                            (lv, slot_base_of(b, defs, lv))
+                        } else {
+                            continue
+                        }
+                        if u.within[bv] && option.is_none(bslot) {
+                            ok = false
+                            break
+                        }
+                        if fold_base_val == PR_NONE {
+                            fold_base_val = bv
+                            fold_base_slot = bslot
+                            if keep_origins {
+                                orig = b.origins[ak]
+                            }
+                        } else if !same_elem_base(bv, bslot, fold_base_val, fold_base_slot) {
+                            ok = false
+                            break
+                        }
+                        ir.push(mut dead_insts, ak)
+                        ir.push(mut replace_vals, ares)
+                    }
+                }
+                if !ok {
+                    break
+                }
+            }
+            if !ok || list.is_empty(dead_insts) || 1 + list.len(dead_insts) != uses[sv] {
+                continue
+            }
+            let add_base = if option.is_some(fold_base_slot) {
+                None
+            } else {
+                Some(value_of(fold_base_val))
+            }
+            return Some(FoldIvBasePlan(
+                head: q.head,
+                into: clone(q.into),
+                sv_slot: slot,
+                sv: sv_id,
+                add_base: add_base,
+                add_slot: fold_base_slot,
+                dead_insts: take dead_insts,
+                replace_vals: take replace_vals,
+                origin: orig,
+            ))
+        }
+    }
+    None
+}
+
+fn apply_fold_iv_base(b: ir.Body, plan: FoldIvBasePlan) -> ir.Body {
+    let keep_origins = list.len(b.origins) == list.len(b.insts)
+    let mut w = ir.dup(b)
+    let old_hp = w.blocks[plan.head].params
+    let ph_id = list.len(w.blocks)
+    let none = ir.Range(start: 0, len: 0)
+    let mut ph_params: List[ir.ValueId] = ir.empty_list()
+    let mut jump_args: List[ir.ValueId] = ir.empty_list()
+    if list.len(plan.into) == 1 {
+        let e = plan.into[0]
+        let old_args = w.edges[e].args
+        for j in int.widen(old_args.start) .. ir.end(old_args) {
+            ir.push(mut jump_args, w.pool[j])
+        }
+    } else {
+        for _ in 0u64 .. int.widen(old_hp.len) {
+            let p = fresh_value(mut w)
+            ir.push(mut ph_params, p)
+            ir.push(mut jump_args, p)
+        }
+    }
+    let old_sv_init = jump_args[plan.sv_slot]
+    let ph_start = list.len(w.insts)
+    let base_v = match plan.add_slot {
+        Some(sid) => {
+            let a_slot = fresh_slot_base_address(mut w, sid)
+            let bv = fresh_value(mut w)
+            ir.push(mut w.insts, ir.Place(address: a_slot, fail: None))
+            ir.push(mut w.insts, ir.Locate(result: bv, address: a_slot))
+            if keep_origins {
+                ir.push(mut w.origins, plan.origin)
+                ir.push(mut w.origins, plan.origin)
+            }
+            bv
+        }
+        None => match plan.add_base {
+            Some(bv) => bv,
+            None => old_sv_init,
+        },
+    }
+    let init_ptr = fresh_value(mut w)
+    ir.push(
+        mut w.insts,
+        ir.Binary(
+            op: ir.Add,
+            ty: ir.I64,
+            result: init_ptr,
+            left: base_v,
+            right: old_sv_init,
+            fail: None,
+        ),
+    )
+    if keep_origins {
+        ir.push(mut w.origins, plan.origin)
+    }
+    jump_args[plan.sv_slot] = init_ptr
+    let ph_insts = pk_range(ph_start, list.len(w.insts))
+    let to_head = fresh_edge(mut w, plan.head, jump_args)
+    if list.len(plan.into) == 1 {
+        w.edges[plan.into[0]] = ir.Edge(target: ir.BlockId(id: ir.narrow(ph_id)), args: none)
+        ir.push(mut w.blocks, ir.Block(params: none, insts: ph_insts, term: ir.Jump(to_head)))
+    } else {
+        let opening = pk_pool(mut w, ph_params)
+        for e in plan.into {
+            w.edges[e].target = ir.BlockId(id: ir.narrow(ph_id))
+        }
+        ir.push(mut w.blocks, ir.Block(params: opening, insts: ph_insts, term: ir.Jump(to_head)))
+    }
+    if !list.is_empty(w.raises) {
+        ir.push(mut w.raises, 0)
+    }
+    let mut to: List[u64] = ir.empty_list()
+    pr_grow(mut to, int.widen(w.values))
+    for rv in plan.replace_vals {
+        to[ir.value_name(rv)] = ir.value_name(plan.sv)
+    }
+    let mut gone: List[bool] = ir.empty_list()
+    ir.fill(mut gone, list.len(w.insts), false)
+    for dk in plan.dead_insts {
+        gone[dk] = true
+    }
+    pr_apply(mut w, to, gone)
+    let mut cleaned = keep_reached(w, reached_blocks(w))
+    if option.is_some(plan.add_slot) {
+        let mut names: List[u64] = ir.empty_list()
+        let v_uses = word_uses(cleaned, mut names)
+        let mut dead2: List[bool] = ir.empty_list()
+        ir.fill(mut dead2, list.len(cleaned.insts), false)
+        let mut dropped_any = false
+        for k in 0u64 .. list.len(cleaned.insts) {
+            if let ir.Locate(result: r, ..) = cleaned.insts[k] && v_uses[ir.value_name(r)] == 0 {
+                dead2[k] = true
+                dropped_any = true
+            }
+        }
+        if dropped_any {
+            let mut a_uses: List[u64] = ir.empty_list()
+            ir.fill(mut a_uses, list.len(cleaned.addresses), 0)
+            mark_live_addr_uses(cleaned, dead2, mut a_uses)
+            for k in 0u64 .. list.len(cleaned.insts) {
+                if !dead2[k] {
+                    if let ir.Place(
+                        address: a,
+                        fail: None,
+                    ) = cleaned.insts[k] && a_uses[int.widen(a.id)] == 0 {
+                        dead2[k] = true
+                    }
+                }
+            }
+            let mut id_map: List[u64] = ir.empty_list()
+            pr_grow(mut id_map, int.widen(cleaned.values))
+            pr_apply(mut cleaned, id_map, dead2)
+        }
+    }
+    cleaned
+}
+
+// Strength-reduces unchecked non-power-of-two struct-stride multiplies `idx * stride`
+// (and single-use `base + idx * stride` element pointers, including local-slot bases)
+// inside counted loops into a single additive induction variable stepping by `step * stride`
+// with unchecked `ir.I64` `ir.Add`.
+fn strength_reduce_strided_iv(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    if b.task_base != 0 || !know_flow(b, mut known) || !looping(known) || !single_words(b) {
+        return None
+    }
+    let mut cur = rewrite_biased_strided_muls(b, mut known)
+    for _ in 0u64 .. STRIDE_IV_ROUNDS {
+        let plan = match view cur {
+            Some(w) => find_strided_iv_plan(w, mut known),
+            None => find_strided_iv_plan(b, mut known),
+        }
+        let Some(take p) = take plan else {
+            break
+        }
+        let next = match view cur {
+            Some(w) => apply_strided_iv(w, p),
+            None => apply_strided_iv(b, p),
+        }
+        cur = Some(option.unwrap_or(reuse_words(next, mut known), next))
+    }
+    for _ in 0u64 .. STRIDE_IV_ROUNDS {
+        let plan = match view cur {
+            Some(w) => find_fold_iv_base_plan(w, mut known),
+            None => find_fold_iv_base_plan(b, mut known),
+        }
+        let Some(take p) = take plan else {
+            break
+        }
+        let next = match view cur {
+            Some(w) => apply_fold_iv_base(w, p),
+            None => apply_fold_iv_base(b, p),
+        }
+        cur = Some(option.unwrap_or(reuse_words(next, mut known), next))
+    }
+    cur
+}
+
+fn find_strided_iv_plan(b: ir.Body, mut known: Known) -> Option[StrideIvPlan] {
+    if !know_flow(b, mut known) || !looping(known) || !single_words(b) {
+        return None
+    }
+    let Some(f) = view known.flow else {
+        return None
+    }
+    let defs = all_value_defs(b)
+    let mut names: List[u64] = ir.empty_list()
+    let uses = word_uses(b, mut names)
+    for q in loop_groups(b, f, false, None) {
+        if let Some(take plan) = strided_iv_plan(b, f, defs, uses, q) {
+            return Some(take plan)
+        }
+    }
+    None
+}
+
+fn single_use_base_add(
+    b: ir.Body,
+    defs: List[u64],
+    uses: List[u64],
+    u: Turned,
+    q: Turning,
+    mres: ir.ValueId,
+) -> Option[(u64, ir.ValueId, u64, Option[ir.SlotId])] {
+    let mv = ir.value_name(mres)
+    if uses[mv] != 1 {
+        return None
+    }
+    for tb in q.blocks {
+        let bspan = b.blocks[tb].insts
+        for ak in int.widen(bspan.start) .. ir.end(bspan) {
+            if let ir.Binary(
+                op: ir.Add,
+                ty: ir.I64,
+                result: ares,
+                left: al,
+                right: ar,
+                fail: None,
+            ) = b.insts[ak] {
+                let lv = ir.value_name(al)
+                let rv = ir.value_name(ar)
+                if lv == mv {
+                    let r_slot = slot_base_of(b, defs, rv)
+                    if !u.within[rv] || option.is_some(r_slot) {
+                        return Some((ak, ares, rv, r_slot))
+                    }
+                } else if rv == mv {
+                    let l_slot = slot_base_of(b, defs, lv)
+                    if !u.within[lv] || option.is_some(l_slot) {
+                        return Some((ak, ares, lv, l_slot))
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn strided_iv_plan(
+    b: ir.Body,
+    f: PrFlow,
+    defs: List[u64],
+    uses: List[u64],
+    q: Turning,
+) -> Option[StrideIvPlan] {
+    if !natural_loop(f, q) || q.head == 0 || list.is_empty(q.into) || list.len(q.back) != 1 {
+        return None
+    }
+    let back_e = q.back[0]
+    let back_src = f.src[back_e]
+    if back_src == PR_NONE || f.exc[back_src] {
+        return None
+    }
+    let ir.Jump(je) = b.blocks[back_src].term else {
+        return None
+    }
+    if int.widen(je.id) != back_e {
+        return None
+    }
+    let head_params = b.blocks[q.head].params
+    for e in q.into {
+        if f.exc[f.src[e]] || b.edges[e].args.len != head_params.len {
+            return None
+        }
+    }
+    if list.len(q.into) > 1 {
+        for p in 0u64 .. int.widen(head_params.len) {
+            if machine.is_wide(b, b.pool[int.widen(head_params.start) + p]) {
+                return None
+            }
+        }
+    }
+    let u = turn_defs(b, q, None)
+    let keep_origins = list.len(b.origins) == list.len(b.insts)
+    // Collect induction params of `q.head` stepping by a small positive constant.
+    let mut iv_slots: List[(u64, u64, u64)] = ir.empty_list()
+    for slot in 0u64 .. int.widen(head_params.len) {
+        let p = b.pool[int.widen(head_params.start) + slot]
+        let pv = ir.value_name(p)
+        let next_v = b.pool[int.widen(b.edges[back_e].args.start) + slot]
+        let si = u.def[ir.value_name(next_v)]
+        if si == PR_NONE {
+            continue
+        }
+        if let ir.Binary(op: ir.Add, ty: ir.I64 | ir.U64, left: al, right: ar, ..) = b.insts[si] {
+            let step = if ir.value_name(al) == pv {
+                match word_const(b, defs, ar) {
+                    Some(c) => c,
+                    None => 0,
+                }
+            } else if ir.value_name(ar) == pv {
+                match word_const(b, defs, al) {
+                    Some(c) => c,
+                    None => 0,
+                }
+            } else {
+                0
+            }
+            if step >= 1 && step <= 16 {
+                ir.push(mut iv_slots, (slot, pv, step))
+            }
+        }
+    }
+    if list.is_empty(iv_slots) {
+        return None
+    }
+    // Look for an unchecked `ir.I64` `Mul(idx, C)` inside `q` with non-power-of-two `C`.
+    for t in q.blocks {
+        let span = b.blocks[t].insts
+        for k in int.widen(span.start) .. ir.end(span) {
+            let ir.Binary(
+                op: ir.Mul,
+                ty: ir.I64,
+                result: mres,
+                left: ml,
+                right: mr,
+                fail: None,
+            ) = b.insts[k] else {
+                continue
+            }
+            for (slot, pv, step) in iv_slots {
+                let stride = if ir.value_name(ml) == pv {
+                    match word_const(b, defs, mr) {
+                        Some(c) => c,
+                        None => 0,
+                    }
+                } else if ir.value_name(mr) == pv {
+                    match word_const(b, defs, ml) {
+                        Some(c) => c,
+                        None => 0,
+                    }
+                } else {
+                    0
+                }
+                if stride <= 1 || (stride & (stride - 1)) == 0 || stride > 65536 {
+                    continue
+                }
+                let origin = if keep_origins {
+                    b.origins[k]
+                } else {
+                    ir.origin(0, false, 0)
+                }
+                // Gather EVERY unchecked `Mul(pv, stride)` inside `q` so one IV replaces all.
+                let mut muls: List[(u64, ir.ValueId)] = ir.empty_list()
+                for tb in q.blocks {
+                    let bspan = b.blocks[tb].insts
+                    for mk in int.widen(bspan.start) .. ir.end(bspan) {
+                        if let ir.Binary(
+                            op: ir.Mul,
+                            ty: ir.I64,
+                            result: mr_v,
+                            left: l2,
+                            right: r2,
+                            fail: None,
+                        ) = b.insts[mk] {
+                            let hit = (
+                                ir.value_name(l2) == pv && word_const(b, defs, r2) == Some(stride)
+                            )
+                                || (
+                                    ir.value_name(r2) == pv
+                                        && word_const(b, defs, l2) == Some(stride)
+                                )
+                            if hit {
+                                ir.push(mut muls, (mk, mr_v))
+                            }
+                        }
+                    }
+                }
+                // If EVERY matching `Mul(pv, stride)` has a single-use `Add(base, mul)` sharing
+                // the same invariant base (value or local stack slot), fold the base into the IV.
+                let mut all_folded = true
+                let mut fold_base_val = PR_NONE
+                let mut fold_base_slot: Option[ir.SlotId] = None
+                let mut fold_dead: List[u64] = ir.empty_list()
+                let mut fold_rep: List[ir.ValueId] = ir.empty_list()
+                for (mk, mv_id) in muls {
+                    if let Some(
+                        (ak, ares, bv, bslot),
+                    ) = single_use_base_add(b, defs, uses, u, q, mv_id) {
+                        if fold_base_val == PR_NONE {
+                            fold_base_val = bv
+                            fold_base_slot = bslot
+                        } else if !same_elem_base(bv, bslot, fold_base_val, fold_base_slot) {
+                            all_folded = false
+                            break
+                        }
+                        ir.push(mut fold_dead, mk)
+                        ir.push(mut fold_dead, ak)
+                        ir.push(mut fold_rep, ares)
+                    } else {
+                        all_folded = false
+                        break
+                    }
+                }
+                if all_folded && fold_base_val != PR_NONE {
+                    let add_base = if option.is_some(fold_base_slot) {
+                        None
+                    } else {
+                        Some(value_of(fold_base_val))
+                    }
+                    return Some(StrideIvPlan(
+                        head: q.head,
+                        blocks: clone(q.blocks),
+                        into: clone(q.into),
+                        back: back_e,
+                        back_src: back_src,
+                        idx_slot: slot,
+                        stride: stride,
+                        step_bytes: step * stride,
+                        add_base: add_base,
+                        add_slot: fold_base_slot,
+                        dead_insts: take fold_dead,
+                        replace_vals: take fold_rep,
+                        origin: origin,
+                    ))
+                }
+                let mut dead_muls: List[u64] = ir.empty_list()
+                let mut rep_muls: List[ir.ValueId] = ir.empty_list()
+                for (mk, mv_id) in muls {
+                    ir.push(mut dead_muls, mk)
+                    ir.push(mut rep_muls, mv_id)
+                }
+                return Some(StrideIvPlan(
+                    head: q.head,
+                    blocks: clone(q.blocks),
+                    into: clone(q.into),
+                    back: back_e,
+                    back_src: back_src,
+                    idx_slot: slot,
+                    stride: stride,
+                    step_bytes: step * stride,
+                    add_base: None,
+                    add_slot: None,
+                    dead_insts: take dead_muls,
+                    replace_vals: take rep_muls,
+                    origin: origin,
+                ))
+            }
+        }
+    }
+    None
+}
+
+fn peel_add_const(b: ir.Body, defs: List[u64], v: ir.ValueId) -> Option[(ir.ValueId, u64)] {
+    let vn = ir.value_name(v)
+    if vn >= list.len(defs) || defs[vn] == PR_NONE {
+        return None
+    }
+    if let ir.Binary(op: ir.Add, ty: ir.I64 | ir.U64, left: al, right: ar, ..) = b.insts[defs[vn]] {
+        if let Some(c) = word_const(b, defs, ar) && c >= 1 && c <= 16 {
+            return Some((al, c))
+        }
+        if let Some(c) = word_const(b, defs, al) && c >= 1 && c <= 16 {
+            return Some((ar, c))
+        }
+    }
+    None
+}
+
+fn apply_strided_iv(b: ir.Body, plan: StrideIvPlan) -> ir.Body {
+    let keep_origins = list.len(b.origins) == list.len(b.insts)
+    let defs = all_value_defs(b)
+    let mut w = ir.dup(b)
+    let old_hp = w.blocks[plan.head].params
+    let ph_id = list.len(w.blocks)
+    let none = ir.Range(start: 0, len: 0)
+
+    // 1. Append the additive IV parameter to `plan.head`.
+    let iv_param = fresh_value(mut w)
+    let new_hp = retain_append_pool(mut w, old_hp, [ir.value_name(iv_param)])
+    w.blocks[plan.head].params = new_hp
+
+    // 2. Build preheader computing `init_iv` (`idx_0 * stride`, plus `base` when folded).
+    let mut ph_params: List[ir.ValueId] = ir.empty_list()
+    let mut jump_args: List[ir.ValueId] = ir.empty_list()
+    let mut idx_0 = iv_param
+    if list.len(plan.into) == 1 {
+        let e = plan.into[0]
+        let old_args = w.edges[e].args
+        for j in int.widen(old_args.start) .. ir.end(old_args) {
+            ir.push(mut jump_args, w.pool[j])
+        }
+        idx_0 = w.pool[int.widen(old_args.start) + plan.idx_slot]
+    } else {
+        for _ in 0u64 .. int.widen(old_hp.len) {
+            let p = fresh_value(mut w)
+            ir.push(mut ph_params, p)
+            ir.push(mut jump_args, p)
+        }
+        idx_0 = ph_params[plan.idx_slot]
+    }
+
+    let ph_start = list.len(w.insts)
+    let base_opt: Option[ir.ValueId] = match plan.add_slot {
+        Some(sid) => {
+            let a_slot = fresh_slot_base_address(mut w, sid)
+            let bv = fresh_value(mut w)
+            ir.push(mut w.insts, ir.Place(address: a_slot, fail: None))
+            ir.push(mut w.insts, ir.Locate(result: bv, address: a_slot))
+            if keep_origins {
+                ir.push(mut w.origins, plan.origin)
+                ir.push(mut w.origins, plan.origin)
+            }
+            Some(bv)
+        }
+        None => plan.add_base,
+    }
+    let init_const = if list.len(plan.into) == 1 {
+        word_const(b, defs, idx_0)
+    } else {
+        None
+    }
+    let init_iv = match (init_const, base_opt) {
+        (Some(0), Some(base_v)) => base_v,
+        (Some(k), None) => {
+            let v = fresh_value(mut w)
+            ir.push(mut w.insts, ir.Const(result: v, bits: int.wrapping_mul(k, plan.stride)))
+            if keep_origins {
+                ir.push(mut w.origins, plan.origin)
+            }
+            v
+        }
+        (Some(k), Some(base_v)) => {
+            let off_v = fresh_value(mut w)
+            ir.push(mut w.insts, ir.Const(result: off_v, bits: int.wrapping_mul(k, plan.stride)))
+            let ptr_v = fresh_value(mut w)
+            ir.push(
+                mut w.insts,
+                ir.Binary(
+                    op: ir.Add,
+                    ty: ir.I64,
+                    result: ptr_v,
+                    left: base_v,
+                    right: off_v,
+                    fail: None,
+                ),
+            )
+            if keep_origins {
+                ir.push(mut w.origins, plan.origin)
+                ir.push(mut w.origins, plan.origin)
+            }
+            ptr_v
+        }
+        (None, b_opt) => {
+            // When `idx_0 == outer_i + c`, distribute `(outer_i + c) * stride` into
+            // `(base + outer_i * stride) + c * stride` so an enclosing loop's IV pass
+            // eliminates the outer multiply too.
+            let (mul_idx, bias_bytes) = if list.len(plan.into) == 1 {
+                match peel_add_const(b, defs, idx_0) {
+                    Some((base_i, c)) => (base_i, int.wrapping_mul(c, plan.stride)),
+                    None => (idx_0, 0u64),
+                }
+            } else {
+                (idx_0, 0u64)
+            }
+            let stride_v = fresh_value(mut w)
+            ir.push(mut w.insts, ir.Const(result: stride_v, bits: plan.stride))
+            let off_v = fresh_value(mut w)
+            ir.push(
+                mut w.insts,
+                ir.Binary(
+                    op: ir.Mul,
+                    ty: ir.I64,
+                    result: off_v,
+                    left: mul_idx,
+                    right: stride_v,
+                    fail: None,
+                ),
+            )
+            if keep_origins {
+                ir.push(mut w.origins, plan.origin)
+                ir.push(mut w.origins, plan.origin)
+            }
+            let base_added = match b_opt {
+                Some(base_v) => {
+                    let ptr_v = fresh_value(mut w)
+                    ir.push(
+                        mut w.insts,
+                        ir.Binary(
+                            op: ir.Add,
+                            ty: ir.I64,
+                            result: ptr_v,
+                            left: base_v,
+                            right: off_v,
+                            fail: None,
+                        ),
+                    )
+                    if keep_origins {
+                        ir.push(mut w.origins, plan.origin)
+                    }
+                    ptr_v
+                }
+                None => off_v,
+            }
+            if bias_bytes != 0 {
+                let bias_c = fresh_value(mut w)
+                let out_v = fresh_value(mut w)
+                ir.push(mut w.insts, ir.Const(result: bias_c, bits: bias_bytes))
+                ir.push(
+                    mut w.insts,
+                    ir.Binary(
+                        op: ir.Add,
+                        ty: ir.I64,
+                        result: out_v,
+                        left: base_added,
+                        right: bias_c,
+                        fail: None,
+                    ),
+                )
+                if keep_origins {
+                    ir.push(mut w.origins, plan.origin)
+                    ir.push(mut w.origins, plan.origin)
+                }
+                out_v
+            } else {
+                base_added
+            }
+        }
+    }
+    let ph_insts = pk_range(ph_start, list.len(w.insts))
+    ir.push(mut jump_args, init_iv)
+    let to_head = fresh_edge(mut w, plan.head, jump_args)
+    if list.len(plan.into) == 1 {
+        w.edges[plan.into[0]] = ir.Edge(target: ir.BlockId(id: ir.narrow(ph_id)), args: none)
+        ir.push(mut w.blocks, ir.Block(params: none, insts: ph_insts, term: ir.Jump(to_head)))
+    } else {
+        let opening = pk_pool(mut w, ph_params)
+        for e in plan.into {
+            w.edges[e].target = ir.BlockId(id: ir.narrow(ph_id))
+        }
+        ir.push(mut w.blocks, ir.Block(params: opening, insts: ph_insts, term: ir.Jump(to_head)))
+    }
+    if !list.is_empty(w.raises) {
+        ir.push(mut w.raises, 0)
+    }
+
+    // 3. Emit unchecked `iv_next = add i64 iv_param, step_bytes` at the end of `plan.back_src`.
+    let step_c = fresh_value(mut w)
+    let iv_next = fresh_value(mut w)
+    let bs_start = list.len(w.insts)
+    let old_bs = w.blocks[plan.back_src].insts
+    for k in int.widen(old_bs.start) .. ir.end(old_bs) {
+        let inst = w.insts[k]
+        ir.push(mut w.insts, inst)
+        if keep_origins {
+            let orig = w.origins[k]
+            ir.push(mut w.origins, orig)
+        }
+    }
+    ir.push(mut w.insts, ir.Const(result: step_c, bits: plan.step_bytes))
+    ir.push(
+        mut w.insts,
+        ir.Binary(
+            op: ir.Add,
+            ty: ir.I64,
+            result: iv_next,
+            left: iv_param,
+            right: step_c,
+            fail: None,
+        ),
+    )
+    if keep_origins {
+        ir.push(mut w.origins, plan.origin)
+        ir.push(mut w.origins, plan.origin)
+    }
+    w.blocks[plan.back_src].insts = pk_range(bs_start, list.len(w.insts))
+
+    let next_back = retain_append_pool(mut w, w.edges[plan.back].args, [ir.value_name(iv_next)])
+    w.edges[plan.back].args = next_back
+
+    // 4. Replace every matched `Mul` (and folded `Add`) with `iv_param`.
+    let mut to: List[u64] = ir.empty_list()
+    pr_grow(mut to, int.widen(w.values))
+    for rv in plan.replace_vals {
+        to[ir.value_name(rv)] = ir.value_name(iv_param)
+    }
+    let mut gone: List[bool] = ir.empty_list()
+    ir.fill(mut gone, list.len(w.insts), false)
+    let old_bs_start: u64 = int.widen(old_bs.start)
+    let old_bs_end: u64 = ir.end(old_bs)
+    for dk in plan.dead_insts {
+        gone[dk] = true
+        if dk >= old_bs_start && dk < old_bs_end {
+            gone[bs_start + (dk - old_bs_start)] = true
+        }
+    }
+    pr_apply(mut w, to, gone)
+    let mut cleaned = keep_reached(w, reached_blocks(w))
+    // Drop any dead `Locate` and `Place(fail: None)` left unused after folding `SlotBase`.
+    if option.is_some(plan.add_slot) {
+        let mut names: List[u64] = ir.empty_list()
+        let v_uses = word_uses(cleaned, mut names)
+        let mut dead2: List[bool] = ir.empty_list()
+        ir.fill(mut dead2, list.len(cleaned.insts), false)
+        let mut dropped_any = false
+        for k in 0u64 .. list.len(cleaned.insts) {
+            if let ir.Locate(result: r, ..) = cleaned.insts[k] && v_uses[ir.value_name(r)] == 0 {
+                dead2[k] = true
+                dropped_any = true
+            }
+        }
+        if dropped_any {
+            let mut a_uses: List[u64] = ir.empty_list()
+            ir.fill(mut a_uses, list.len(cleaned.addresses), 0)
+            mark_live_addr_uses(cleaned, dead2, mut a_uses)
+            for k in 0u64 .. list.len(cleaned.insts) {
+                if !dead2[k] {
+                    if let ir.Place(
+                        address: a,
+                        fail: None,
+                    ) = cleaned.insts[k] && a_uses[int.widen(a.id)] == 0 {
+                        dead2[k] = true
+                    }
+                }
+            }
+            let mut id_map: List[u64] = ir.empty_list()
+            pr_grow(mut id_map, int.widen(cleaned.values))
+            pr_apply(mut cleaned, id_map, dead2)
+        }
+    }
+    cleaned
+}
+
 fn looping(known: Known) -> bool {
     let Some(f) = view known.flow else {
         return false
@@ -1720,10 +4022,28 @@ pkg fn tested_loops(b: ir.Body, mut known: Known) -> Option[ir.Body] {
         Some(w) => joined_counts(w, mut known),
         None => joined_counts(b, mut known),
     }
-    if option.is_some(view counted) {
-        return take counted
+    let after_count = if option.is_some(view counted) {
+        take counted
+    } else {
+        take out
     }
-    out
+    let promoted = match view after_count {
+        Some(w) => promote_disjoint_loop_fields(w, mut known),
+        None => promote_disjoint_loop_fields(b, mut known),
+    }
+    let after_prom = if option.is_some(view promoted) {
+        take promoted
+    } else {
+        take after_count
+    }
+    let strided = match view after_prom {
+        Some(w) => strength_reduce_strided_iv(w, mut known),
+        None => strength_reduce_strided_iv(b, mut known),
+    }
+    if option.is_some(view strided) {
+        return take strided
+    }
+    take after_prom
 }
 
 // A block that several ways out of loops over vectors reach takes the count of each beside its
