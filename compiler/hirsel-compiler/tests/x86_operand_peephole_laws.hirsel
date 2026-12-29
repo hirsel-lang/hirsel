@@ -451,3 +451,249 @@ fn x86_word_displacements_keep_stored_or_live_indices_and_live_carry() {
         }
     }
 }
+
+fn slot_branch_plan(take body: List[machine.Op]) -> machine.Plan {
+    let mut p = frame_plan(16, 0)
+    p.blocks[0].ops = [machine.Enter(bytes: 16), machine.Status(code: 0), machine.Jump(to: 1)]
+    p.blocks[1].ops = take body
+    ir.extend(
+        mut p.blocks[1].ops,
+        [
+            machine.Imm(dst: machine.RAX, bits: 11),
+            machine.Imm(dst: machine.RDX, bits: 0),
+            machine.Ret,
+        ],
+    )
+    list.push(
+        mut p.blocks,
+        machine.MBlock(
+            kind: machine.Exit,
+            ops: [
+                machine.Imm(dst: machine.RAX, bits: 22),
+                machine.Imm(dst: machine.RDX, bits: 0),
+                machine.Ret,
+            ],
+        ),
+    )
+    take p
+}
+
+fn plan_has_cmp(p: machine.Plan) -> bool {
+    for blk in view p.blocks {
+        for op in view blk.ops {
+            if let machine.Cmp(..) = op {
+                return true
+            }
+            if let machine.CmpSlot(..) = op {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn code_has_cmp_opcode(code: Bytes) -> bool {
+    for insn in decoded(code) {
+        if insn.opcode == 0x39 || insn.opcode == 0x3b {
+            return true
+        }
+    }
+    false
+}
+
+@test
+fn x86_elides_register_and_slot_self_compares() {
+    let s8 = machine.Slot(8)
+    let r9 = machine.Reg(machine.R9)
+    let r10 = machine.Reg(machine.R10)
+    let rdi = machine.Reg(machine.RDI)
+    let rsi = machine.Reg(machine.RSI)
+    // Same-block store + two reloads forwarded to Cmp(RDI, RDI) and elided.
+    let same_slot = slot_branch_plan([
+        machine.Move(dst: s8, src: rdi),
+        machine.Move(dst: r9, src: s8),
+        machine.Move(dst: r10, src: s8),
+        machine.Cmp(left: machine.R9, right: machine.R10),
+        machine.Branch(cond: machine.NonZero, to: 2),
+    ])
+    let mut q_slot = clone(same_slot)
+    x86_64.tighten(mut q_slot)
+    let slot_code = code_of(encoded(q_slot, 0, 0))
+    assert(!plan_has_cmp(q_slot) && !code_has_cmp_opcode(slot_code))
+    for x in [0u64, 7u64, int.U64_MAX] {
+        assert(x86_run(q_slot, [x]) == (11, 0))
+        assert(x86_run(q_slot, [x]) == x86_run(same_slot, [x]))
+    }
+    // Exact writer_row pattern: slot spilled before join (two predecessors), then reloaded twice
+    // and folded by read_slots into CmpSlot(r9, s8) + elided by elide_self_compare.
+    let mut join_slot = frame_plan(16, 0)
+    join_slot
+        .blocks = [
+        machine.MBlock(
+            kind: machine.Entry,
+            ops: [
+                machine.Enter(bytes: 16),
+                machine.Status(code: 0),
+                machine.Move(dst: s8, src: rdi),
+                machine.Test(machine.RSI),
+                machine.Branch(cond: machine.NonZero, to: 1),
+                machine.Jump(to: 2),
+            ],
+        ),
+        machine.MBlock(kind: machine.Body(block: 0), ops: [machine.Jump(to: 2)]),
+        machine.MBlock(
+            kind: machine.Body(block: 0),
+            ops: [
+                machine.Move(dst: r9, src: s8),
+                machine.Move(dst: r10, src: s8),
+                machine.Cmp(left: machine.R9, right: machine.R10),
+                machine.Branch(cond: machine.NonZero, to: 3),
+                machine.Imm(dst: machine.RAX, bits: 11),
+                machine.Imm(dst: machine.RDX, bits: 0),
+                machine.Ret,
+            ],
+        ),
+        machine.MBlock(
+            kind: machine.Exit,
+            ops: [
+                machine.Imm(dst: machine.RAX, bits: 22),
+                machine.Imm(dst: machine.RDX, bits: 0),
+                machine.Ret,
+            ],
+        ),
+    ]
+    let mut q_join = clone(join_slot)
+    x86_64.tighten(mut q_join)
+    let join_code = code_of(encoded(q_join, 0, 0))
+    assert(!plan_has_cmp(q_join) && !code_has_cmp_opcode(join_code))
+    for x in [0u64, 7u64, int.U64_MAX] {
+        for flag in [0u64, 1u64] {
+            assert(x86_run(q_join, [x, flag]) == (11, 0))
+            assert(x86_run(q_join, [x, flag]) == x86_run(join_slot, [x, flag]))
+        }
+    }
+    // Taken branch on CmpSlot(reg, slot) after loading reg from slot.
+    let taken_slot = slot_branch_plan([
+        machine.Move(dst: s8, src: rdi),
+        machine.Move(dst: r9, src: s8),
+        machine.CmpSlot(reg: machine.R9, slot: 8, first: false),
+        machine.Branch(cond: machine.Equal, to: 2),
+    ])
+    let mut q_taken = clone(taken_slot)
+    x86_64.tighten(mut q_taken)
+    let taken_code = code_of(encoded(q_taken, 0, 0))
+    assert(!plan_has_cmp(q_taken) && !code_has_cmp_opcode(taken_code))
+    for x in [0u64, 7u64, int.U64_MAX] {
+        assert(x86_run(q_taken, [x]) == (22, 0))
+        assert(x86_run(q_taken, [x]) == x86_run(taken_slot, [x]))
+    }
+    // Direct register self-compare across all integer conditions for Branch, SetBit, and Select.
+    for cond in [
+        machine.Equal,
+        machine.NonZero,
+        machine.Less,
+        machine.LessEq,
+        machine.Greater,
+        machine.GreaterEq,
+        machine.Below,
+        machine.BelowEq,
+        machine.Above,
+        machine.AboveEq,
+    ] {
+        let mut br = word_sequence([
+            machine.Cmp(left: machine.RDI, right: machine.RDI),
+            machine.Branch(cond: cond, to: 2),
+            machine.Imm(dst: machine.RAX, bits: 11),
+        ])
+        list.push(
+            mut br.blocks,
+            machine.MBlock(
+                kind: machine.Exit,
+                ops: [
+                    machine.Imm(dst: machine.RAX, bits: 22),
+                    machine.Imm(dst: machine.RDX, bits: 0),
+                    machine.Ret,
+                ],
+            ),
+        )
+        let br_code = operand_bytes_of(br)
+        assert(!string.contains(as_steps(br_code), "cmp "), as_steps(br_code))
+        let sb = word_sequence([
+            machine.Imm(dst: machine.RAX, bits: 0),
+            machine.Cmp(left: machine.RDI, right: machine.RDI),
+            machine.SetBit(cond: cond, dst: machine.RAX),
+        ])
+        let sb_code = operand_bytes_of(sb)
+        assert(!string.contains(as_steps(sb_code), "cmp "), as_steps(sb_code))
+        let sel = word_sequence([
+            br_move(machine.RAX, machine.RDI),
+            machine.Cmp(left: machine.RDI, right: machine.RDI),
+            machine.Select(cond: cond, dst: machine.RAX, src: machine.RSI),
+        ])
+        let sel_code = operand_bytes_of(sel)
+        assert(!string.contains(as_steps(sel_code), "cmp "), as_steps(sel_code))
+        for x in [0u64, 7u64, int.U64_MAX] {
+            assert(bytes_leave(br_code, [x, 99]) == x86_run(br, [x, 99]))
+            assert(bytes_leave(sb_code, [x, 99]) == x86_run(sb, [x, 99]))
+            assert(bytes_leave(sel_code, [x, 99]) == x86_run(sel, [x, 99]))
+        }
+    }
+    // Negative safety checks: slot or register modified between load and compare must keep cmp.
+    let clobber_slot = slot_branch_plan([
+        machine.Move(dst: s8, src: rdi),
+        machine.Move(dst: r9, src: s8),
+        machine.Move(dst: s8, src: rsi),
+        machine.CmpSlot(reg: machine.R9, slot: 8, first: false),
+        machine.Branch(cond: machine.NonZero, to: 2),
+    ])
+    let mut q_cslot = clone(clobber_slot)
+    x86_64.tighten(mut q_cslot)
+    let cslot_code = code_of(encoded(q_cslot, 0, 0))
+    assert(plan_has_cmp(q_cslot) && code_has_cmp_opcode(cslot_code))
+    assert(x86_run(q_cslot, [5, 5]) == (11, 0))
+    assert(x86_run(q_cslot, [5, 6]) == (22, 0))
+    let clobber_reg = slot_branch_plan([
+        machine.Move(dst: s8, src: rdi),
+        machine.Move(dst: r9, src: s8),
+        machine.ArithImm(op: machine.Add, dst: machine.R9, imm: 1),
+        machine.CmpSlot(reg: machine.R9, slot: 8, first: false),
+        machine.Branch(cond: machine.NonZero, to: 2),
+    ])
+    let mut q_creg = clone(clobber_reg)
+    x86_64.tighten(mut q_creg)
+    let creg_code = code_of(encoded(q_creg, 0, 0))
+    assert(plan_has_cmp(q_creg) && code_has_cmp_opcode(creg_code))
+    assert(x86_run(q_creg, [5]) == (22, 0))
+
+    // SetBit writes only the low 8 bits of `dst`: when upper bits may be nonzero and no
+    // zero-extending `Extend(d, d, 1, false)` follows, self-compare + SetBit must NOT be
+    // replaced by `Imm(d, 0/1)`. When `Extend(d, d, 1, false)` does follow, elision is sound.
+    for cond in [machine.Equal, machine.NonZero] {
+        let keep_high = word_sequence([
+            br_move(machine.RAX, machine.RSI),
+            machine.Cmp(left: machine.RDI, right: machine.RDI),
+            machine.SetBit(cond: cond, dst: machine.RAX),
+        ])
+        let keep_code = operand_bytes_of(keep_high)
+        assert(string.contains(as_steps(keep_code), "cmp "), as_steps(keep_code))
+        let zext_high = word_sequence([
+            br_move(machine.RAX, machine.RSI),
+            machine.Cmp(left: machine.RDI, right: machine.RDI),
+            machine.SetBit(cond: cond, dst: machine.RAX),
+            machine.Extend(dst: machine.RAX, src: machine.RAX, width: 1, signed: false),
+        ])
+        let zext_code = operand_bytes_of(zext_high)
+        assert(!string.contains(as_steps(zext_code), "cmp "), as_steps(zext_code))
+        for hi in [0x123400u64, 0xabcdef00000000ffu64] {
+            let want_low = if cond == machine.Equal {
+                1u64
+            } else {
+                0u64
+            }
+            assert(bytes_leave(keep_code, [7, hi]) == ((hi & ~255u64) | want_low, 0))
+            assert(bytes_leave(keep_code, [7, hi]) == x86_run(keep_high, [7, hi]))
+            assert(bytes_leave(zext_code, [7, hi]) == (want_low, 0))
+            assert(bytes_leave(zext_code, [7, hi]) == x86_run(zext_high, [7, hi]))
+        }
+    }
+}

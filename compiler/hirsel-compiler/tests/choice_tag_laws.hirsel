@@ -236,3 +236,201 @@ fn choice_tag_rewraps_owned_results_and_observes_escaped_state() {
     assert(before.result == Some([42]) && before.out == "abex", before.out)
     assert(after.result == before.result && after.out == before.out && after.leaked == 0, after.out)
 }
+
+@test
+fn self_compare_folds_for_all_integer_relations() {
+    let cases: List[
+        (ir.CompareOp, u64),
+    ] = [(ir.Eq, 1), (ir.Ne, 0), (ir.Lt, 0), (ir.Le, 1), (ir.Gt, 0), (ir.Ge, 1)]
+    let types: List[ir.Int] = [ir.I64, ir.U64, ir.I32, ir.U32, ir.I16, ir.U16, ir.I8, ir.U8]
+    for (op, want) in cases {
+        for ty in types {
+            let mut b = ir.empty()
+            b.values = 2
+            b.pool = [rv_v(0), rv_v(1)]
+            b.insts = [ir.Compare(op: op, ty: ty, result: rv_v(1), left: rv_v(0), right: rv_v(0))]
+            b
+                .blocks = [
+                rv_block(ir.Range(start: 0, len: 1), 0, 1, ir.Return(ir.Range(start: 1, len: 1))),
+            ]
+            let raw = rv_finish(take b)
+            let Ok(done) = lower.simplify(raw) else {
+                fail("simplify refused self-compare")
+            }
+            assert(rv_verdicts(done.report) == [rv_fold()])
+            assert(done.report.judged[0].rewrite == lower.Fold(inst: 0, bits: want))
+            let Some(w) = clone(done.body) else {
+                fail("self-compare was not folded")
+            }
+            assert(count_compares(w) == 0, graph.print(w))
+            assert(list.contains(w.insts, ir.Const(result: rv_v(1), bits: want)), graph.print(w))
+            assert(ir.validate(w, ir.After) == Ok(()), graph.print(w))
+            wf_verify_direct(w)
+            let Ok(wrong) = lower.rewrite_with(raw, [lower.Fold(inst: 0, bits: 1 - want)]) else {
+                fail("rewrite_with refused self-compare")
+            }
+            assert(wrong.body == None && list.len(wrong.report.judged) == 1)
+            let lower.Refuted(div) = wrong.report.judged[0].verdict else {
+                fail("wrong fold was not refuted")
+            }
+            assert(div.dimension == lower.ValueDiverges)
+            for x in [0u64, 1u64, 127u64, 128u64, 255u64, int.U64_MAX] {
+                let mut a = rn_vm()
+                let mut c = rn_vm()
+                assert(rn_exec(mut a, [], raw, [x]) == rn_exec(mut c, [], w, [x]))
+            }
+        }
+    }
+}
+
+@test
+fn choice_tag_threads_writer_row_hint_hit_self_compare() {
+    let text =
+        #|graph v1
+        #|values 11
+        #|b0(v0, v1):
+        #|  branch v0, b1, b2
+        #|b1:
+        #|  v2 = const 100
+        #|  v3 = add v1, v2
+        #|  jump b3(v3, v1)
+        #|b2:
+        #|  v4 = const 1
+        #|  v5 = add v1, v4
+        #|  jump b3(v1, v5)
+        #|b3(v6, v7):
+        #|  v8 = ne u64 v7, v1
+        #|  branch v8, b4, b5
+        #|b4:
+        #|  v9 = add v6, v7
+        #|  return v9
+        #|b5:
+        #|  v10 = sub v6, v7
+        #|  return v10
+        #|
+    let done = tag_choices(text)
+    let ir.Jump(fast_edge) = done.blocks[1].term else {
+        fail("expected jump from b1")
+    }
+    let ir.Jump(slow_edge) = done.blocks[2].term else {
+        fail("expected jump from b2")
+    }
+    assert(done.edges[int.widen(fast_edge.id)].target.id == 5, graph.print(done))
+    assert(done.edges[int.widen(slow_edge.id)].target.id == 3, graph.print(done))
+    tag_equivalent(text, done, [0, 1, 2])
+    let source =
+        #|fn f(hit: bool, hint: u64, other: u64) -> u64 {
+        #|    let (v, path) = if hit { (hint + 100, hint) } else { (other, other + 1) }
+        #|    if path != hint { v + path } else { v ^ path }
+        #|}
+        #|
+    let (m, c, raw) = wf_lower(source)
+    let body = led_loops(raw)[0]
+    for hit in [0u64, 1u64] {
+        for hint in [0u64, 7u64, 42u64] {
+            for other in [0u64, 7u64, 99u64] {
+                let mut a = rn_vm()
+                let mut b = rn_vm()
+                assert(
+                    rn_exec(mut a, [], raw[0], [hit, hint, other])
+                        == rn_exec(mut b, [], body, [hit, hint, other]),
+                )
+            }
+        }
+    }
+    let _ = (m, c)
+    let extra_pred =
+        #|graph v1
+        #|values 11
+        #|b0(v0, v1):
+        #|  switch v0 [0 -> b1, 1 -> b2] else b5
+        #|b1:
+        #|  v2 = const 100
+        #|  v3 = add v1, v2
+        #|  jump b3(v3, v1)
+        #|b2:
+        #|  v4 = const 1
+        #|  v5 = add v1, v4
+        #|  jump b3(v1, v5)
+        #|b3(v6, v7):
+        #|  v8 = ne u64 v7, v1
+        #|  branch v8, b4, b5
+        #|b4:
+        #|  v9 = add v6, v7
+        #|  return v9
+        #|b5:
+        #|  return v1
+        #|
+    let safe = tag_choices(extra_pred)
+    tag_equivalent(extra_pred, safe, [0, 1, 2])
+}
+
+@test
+fn choice_tag_threads_multi_param_const_compare_join() {
+    let text =
+        #|graph v1
+        #|values 10
+        #|b0(v0, v1):
+        #|  branch v0, b1, b2
+        #|b1:
+        #|  v2 = const 7
+        #|  jump b3(v2, v1)
+        #|b2:
+        #|  v3 = const 9
+        #|  jump b3(v3, v1)
+        #|b3(v4, v5):
+        #|  v6 = const 7
+        #|  v7 = eq u64 v4, v6
+        #|  branch v7, b4(v5), b5(v5)
+        #|b4(v8):
+        #|  return v8
+        #|b5(v9):
+        #|  return v0
+        #|
+    let done = tag_choices(text)
+    let ir.Jump(e1) = done.blocks[1].term else {
+        fail("expected jump from b1")
+    }
+    let ir.Jump(e2) = done.blocks[2].term else {
+        fail("expected jump from b2")
+    }
+    assert(count_compares(done) == 0, graph.print(done))
+    assert(done.edges[int.widen(e1.id)].target.id == 3, graph.print(done))
+    assert(done.edges[int.widen(e2.id)].target.id == 4, graph.print(done))
+    tag_equivalent(text, done, [0, 1, 2])
+}
+
+@test
+fn choice_tag_threads_diamond_compare_promotes_without_ssa_corruption() {
+    // `b1 -> b3(10, 1)` threads to `b4` (`d1`) and `b2 -> b3(20, 0)` threads to `b5` (`d2`),
+    // where `b4` uses `p0` (`v6`) and jumps into `b5` while `b5` does not use `p0`.
+    // Applying at most one `ComparePromote` per snapshot keeps SSA dominance sound.
+    let text =
+        #|graph v1
+        #|values 11
+        #|b0(v0, v1):
+        #|  branch v0, b1, b2
+        #|b1:
+        #|  v2 = const 10
+        #|  v3 = const 1
+        #|  jump b3(v2, v3)
+        #|b2:
+        #|  v4 = const 20
+        #|  v5 = const 0
+        #|  jump b3(v4, v5)
+        #|b3(v6, v7):
+        #|  v8 = const 1
+        #|  v9 = eq u64 v7, v8
+        #|  branch v9, b4, b5
+        #|b4:
+        #|  v10 = add u64 v6, v1 fail b6
+        #|  jump b5
+        #|b5:
+        #|  return v0
+        #|b6:
+        #|  propagate
+        #|
+    let done = tag_choices(text)
+    assert(count_compares(done) == 0, graph.print(done))
+    tag_equivalent(text, done, [0, 1, 2])
+}

@@ -48,6 +48,8 @@ const WIDE_PRODUCT: u64 = 16384
 
 const REPEATED_COMPARE: u64 = 32768
 
+const COMPARE_OP: u64 = 65536
+
 // After immediate folding, later passes can rename or remove these operands.
 // Include the operations float lowering and address fusion can introduce.
 fn patterns(ops: List[machine.Op]) -> u64 {
@@ -83,6 +85,8 @@ fn patterns(ops: List[machine.Op]) -> u64 {
                     | machine.ShiftImm(op: machine.ShiftLeft, ..)
                     | machine.Address(..) => ADDRESS_FORM,
                 machine.Move(src: machine.Slot(_), ..) | machine.MovePack(..) => SLOT_READ,
+                machine.CmpSlot(..) => SLOT_READ | COMPARE_OP,
+                machine.Cmp(..) => COMPARE_OP,
                 machine.Pack(..) => PACK_OP,
                 machine.Extend(width: 4, ..) => LOW_EXTEND,
                 machine.SetBit(..) => BIT_RESULT,
@@ -157,7 +161,6 @@ fn patterns(ops: List[machine.Op]) -> u64 {
                     | machine.FloatFlags(..)
                     | machine.Pack(..)
                     | machine.MovePack(..)
-                    | machine.Cmp(..)
                     | machine.CmpImm(..)
                     | machine.CmpLiteral(..)
                     | machine.TestBit(..)
@@ -272,7 +275,7 @@ fn tighten_with(
     if any & BIT_RESULT != 0 {
         carry_compares(mut p, kinds)
     }
-    if any & SLOT_READ != 0 {
+    if any & (SLOT_READ | COMPARE_OP) != 0 {
         read_slots(mut p, mut ins, mut scratch, kinds)
     }
     if any & PACK_OP != 0 {
@@ -2838,7 +2841,8 @@ fn meets(c: machine.Cond, a: u64, b: u64) -> Option[bool] {
     }
 }
 
-// The branch after op `j` when both compare constants, and whether it is taken.
+// The branch after op `j` when comparing identical registers or known constants, and whether
+// it is taken. `machine.Cmp` is integer-only (floats use `FloatFlags`).
 fn settled_branch(w: Words, ops: List[machine.Op], j: u64) -> Option[(u64, bool)] {
     let machine.Cmp(left: l, right: r) = ops[j] else {
         return None
@@ -2849,6 +2853,9 @@ fn settled_branch(w: Words, ops: List[machine.Op], j: u64) -> Option[(u64, bool)
     }
     let machine.Branch(cond: c, ..) = ops[k] else {
         return None
+    }
+    if l == r {
+        return Some((k, meets(c, 0, 0)?))
     }
     Some((k, meets(c, word_in(w, l)?, word_in(w, r)?)?))
 }
@@ -3283,7 +3290,11 @@ fn fold_block(
         if w.known == 0 && w.functions == 0 && !turned {
             if let machine.Imm(..)
                 | machine.Literal(..)
-                | machine.ShiftImm(..) = view ops[j] {} else {
+                | machine.ShiftImm(
+                    ..,
+                ) = view ops[
+                j
+            ] {} else if let machine.Cmp(left: l, right: r) = ops[j] && l == r {} else {
                 list.push(mut out, ops[j])
                 continue
             }
@@ -3340,6 +3351,14 @@ fn fold_block(
             machine.Cmp(left: l, right: r) => {
                 if let Some((k, taken)) = settled_branch(w, ops, j) {
                     if taken {
+                        if let machine.Branch(to: target, ..) = ops[k] {
+                            for m in j + 1 .. k {
+                                list.push(mut out, ops[m])
+                            }
+                            list.push(mut out, machine.Jump(to: target))
+                            w.known = 0
+                            return
+                        }
                         // What follows never runs, so its constants mean nothing.
                         list.append(mut out, list.slice(ops, j, list.len(ops)))
                         w.known = 0
@@ -4167,31 +4186,226 @@ fn slot_read(ops: List[machine.Op], j: u64) -> Option[(u64, u8, machine.Op)] {
     Some((from, r, reading_slot(ops[j], r, slot)?))
 }
 
-// Fold a single-use word load or forward a packed spill to its next reload.
+// Whether `ops[m]` may modify frame slot `slot` or disrupt a prior `Reg(r) <-> Slot(slot)` copy.
+fn slot_or_control_barrier(o: machine.Op, slot: u64) -> bool {
+    match o {
+        machine.Move(dst: machine.Slot(s), ..) => s == slot,
+        machine.MovePack(dst: machine.Slot(_), ..)
+            | machine.FrameAddress(..)
+            | machine.Store(..)
+            | machine.StoreAt(..)
+            | machine.StoreNarrow(..)
+            | machine.StorePack(..)
+            | machine.Call(..)
+            | machine.Invoke
+            | machine.TaskGuard(..)
+            | machine.TaskEntry(..)
+            | machine.StepOut(..)
+            | machine.Branch(..)
+            | machine.Jump(..)
+            | machine.Ret
+            | machine.Trap => true,
+        machine.Enter(..)
+            | machine.Move(..)
+            | machine.Imm(..)
+            | machine.Literal(..)
+            | machine.Status(..)
+            | machine.KeepStatus
+            | machine.Site(..)
+            | machine.TaskSite(..)
+            | machine.Lea(..)
+            | machine.Field(..)
+            | machine.Arith(..)
+            | machine.ArithImm(..)
+            | machine.BitCount(..)
+            | machine.Prefetch(..)
+            | machine.Wide(..)
+            | machine.Shift(..)
+            | machine.ShiftImm(..)
+            | machine.Float(..)
+            | machine.CanonFloat(..)
+            | machine.FloatAt(..)
+            | machine.FloatFlags(..)
+            | machine.Pack(..)
+            | machine.MovePack(..)
+            | machine.LoadPack(..)
+            | machine.Cmp(..)
+            | machine.CmpImm(..)
+            | machine.CmpLiteral(..)
+            | machine.TestBit(..)
+            | machine.Select(..)
+            | machine.SetBit(..)
+            | machine.Address(..)
+            | machine.LoadAt(..)
+            | machine.Extend(..)
+            | machine.ArithSlot(..)
+            | machine.CmpSlot(..)
+            | machine.CmpSlotImm(..)
+            | machine.Load(..)
+            | machine.LoadNarrow(..)
+            | machine.Charge
+            | machine.Count(..)
+            | machine.SymbolAddress(..)
+            | machine.Test(..)
+            | machine.Origin(..)
+            | machine.Term
+            | machine.Expect(..)
+            | machine.Define(..) => false,
+    }
+}
+
+// Whether `Reg(r)` is known to equal `Slot(slot)` immediately before op `j`.
+fn reg_equals_slot(p: machine.Plan, ops: List[machine.Op], j: u64, r: u8, slot: u64) -> bool {
+    let mut cur = r
+    if cur >= 16 {
+        return false
+    }
+    let mut m = j
+    while m > 0 {
+        m -= 1
+        let o = ops[m]
+        if silent(o) {
+            continue
+        }
+        if let machine.Move(
+            dst: machine.Reg(d),
+            src: machine.Slot(s),
+        ) = o && d == cur && s == slot {
+            return true
+        }
+        if let machine.Move(
+            dst: machine.Slot(s),
+            src: machine.Reg(d),
+        ) = o && d == cur && s == slot {
+            return true
+        }
+        if let machine.Move(dst: machine.Reg(d), src: machine.Reg(s)) = o && d == cur {
+            if s >= 16 {
+                return false
+            }
+            cur = s
+            continue
+        }
+        if writes_of(p, ops, m) & reg_bit(cur) != 0 || slot_or_control_barrier(o, slot) {
+            return false
+        }
+    }
+    false
+}
+
+// Fold an integer self-compare (`Cmp(r, r)` or `CmpSlot(r, slot)` after `Move(r, slot)`)
+// together with its sole flag reader (`Branch`, `SetBit`, or `Select`).
+fn elide_self_compare(p: machine.Plan, mut ops: List[machine.Op], j: u64) -> bool {
+    let is_self = if let machine.Cmp(left: l, right: r) = ops[j] {
+        l == r && l < 16
+    } else if let machine.CmpSlot(reg: r, slot: slot, ..) = ops[j] {
+        reg_equals_slot(p, ops, j, r, slot)
+    } else {
+        false
+    }
+    if !is_self {
+        return false
+    }
+    let k = past(ops, j + 1)
+    if k >= list.len(ops) || !flags_dead(ops, k) {
+        return false
+    }
+    if let machine.Branch(cond: c, to: target) = ops[k] {
+        let Some(taken) = meets(c, 0, 0) else {
+            return false
+        }
+        ops[j] = machine.Term
+        if taken {
+            ops[k] = machine.Jump(to: target)
+            for m in k + 1 .. list.len(ops) {
+                ops[m] = machine.Term
+            }
+        } else {
+            ops[k] = machine.Term
+        }
+        return true
+    }
+    if let machine.SetBit(cond: c, dst: d) = ops[k] && d < 16 {
+        let Some(holds) = meets(c, 0, 0) else {
+            return false
+        }
+        let next = past(ops, k + 1)
+        let ext_next = if next < list.len(ops) {
+            if let machine.Extend(dst: ed, src: es, width: 1, signed: false) = ops[next] {
+                ed == d && es == d
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+        if !ext_next && !bits_clear(p, ops, k, d, ~255u64) {
+            return false
+        }
+        ops[j] = machine.Term
+        ops[k] = machine.Imm(
+            dst: d,
+            bits: if holds {
+                1
+            } else {
+                0
+            },
+        )
+        if ext_next {
+            ops[next] = machine.Term
+        }
+        return true
+    }
+    if let machine.Select(cond: c, dst: d, src: s) = ops[k] && d < 16 && s < 16 {
+        let Some(holds) = meets(c, 0, 0) else {
+            return false
+        }
+        ops[j] = machine.Term
+        ops[k] = if holds {
+            machine.Move(dst: machine.Reg(d), src: machine.Reg(s))
+        } else {
+            machine.Term
+        }
+        return true
+    }
+    false
+}
+
+// Fold a single-use word load, forward a packed spill, or elide a self-compare.
 fn read_slots(
     mut p: machine.Plan,
     mut ins: List[u64],
     mut scratch: BackendScratch,
     kinds: List[u64],
 ) {
-    if list.is_empty(ins) {
-        find_live_ins(p, mut ins, mut scratch)
-    }
     scratch.tail.block = int.U64_MAX
+    let mut cfg_changed = false
     for i in 0u64 .. list.len(p.blocks) {
-        if kinds[i] & SLOT_READ == 0 {
+        let mask = kinds[i]
+        if mask & (SLOT_READ | COMPARE_OP) == 0 {
             continue
         }
+        let has_slot = mask & SLOT_READ != 0
         let mut j = list.len(p.blocks[i].ops)
         let mut changed = false
         while j > 0 {
             j -= 1
-            if let machine.MovePack(
-                dst: machine.Slot(s),
-                src: machine.Reg(r),
-            ) = p.blocks[i].ops[j] && r == machine.XMM0 {
-                if forward_pack_spill(mut p.blocks[i].ops, j, s) {
+            if has_slot {
+                if let machine.MovePack(
+                    dst: machine.Slot(s),
+                    src: machine.Reg(r),
+                ) = p.blocks[i].ops[j] && r == machine.XMM0 {
+                    if forward_pack_spill(mut p.blocks[i].ops, j, s) {
+                        changed = true
+                    }
+                    continue
+                }
+            }
+            if let machine.CmpSlot(..) = p.blocks[i].ops[j] {
+                if elide_self_compare(p, mut p.blocks[i].ops, j) {
                     changed = true
+                    cfg_changed = true
+                    scratch.tail.block = int.U64_MAX
                 }
                 continue
             }
@@ -4201,17 +4415,29 @@ fn read_slots(
                 | machine.Test(..) = view p.blocks[i].ops[j] {} else {
                 continue
             }
-            let Some((from, r, o)) = slot_read(p.blocks[i].ops, j) else {
-                continue
+            if has_slot {
+                if let Some((from, r, o)) = slot_read(p.blocks[i].ops, j) {
+                    if list.is_empty(ins) {
+                        find_live_ins(p, mut ins, mut scratch)
+                    }
+                    if live_at(p, ins, mut scratch.tail, i, j + 1) & reg_bit(r) == 0 {
+                        p.blocks[i].ops[j] = o
+                        p.blocks[i].ops[from] = machine.Term
+                        changed = true
+                    }
+                }
             }
-            if live_at(p, ins, mut scratch.tail, i, j + 1) & reg_bit(r) == 0 {
-                p.blocks[i].ops[j] = o
-                p.blocks[i].ops[from] = machine.Term
+            if elide_self_compare(p, mut p.blocks[i].ops, j) {
                 changed = true
+                cfg_changed = true
+                scratch.tail.block = int.U64_MAX
             }
         }
         if changed {
             remove_terms(mut p.blocks[i].ops)
         }
+    }
+    if cfg_changed {
+        ir.clear(mut ins)
     }
 }

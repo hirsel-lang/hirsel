@@ -676,20 +676,298 @@ fn bool_value_joins(b: ir.Body, f: PrFlow) -> Option[ir.Body] {
     Some(keep_reached(w, reached_blocks(w)))
 }
 
+type CompareBranch {
+    op: ir.CompareOp,
+    ty: ir.Int,
+    left: ir.ValueId,
+    right: ir.ValueId,
+    inline_const: Option[(ir.ValueId, u64)],
+    yes: ir.EdgeId,
+    no: ir.EdgeId,
+}
+
+type CompareRedirect {
+    edge: u64,
+    from_block: u64,
+    out: ir.EdgeId,
+}
+
+type ComparePromote {
+    from_block: u64,
+    dst: u64,
+    live_params: List[u64],
+    edges: List[(u64, ir.EdgeId)],
+}
+
+fn compare_branch_block(b: ir.Body, t: u64, uses: List[u64]) -> Option[CompareBranch] {
+    let blk = b.blocks[t]
+    if blk.params.len == 0 || blk.insts.len == 0 || blk.insts.len > 2 {
+        return None
+    }
+    let ir.Branch(condition: cond, yes: y, no: n) = blk.term else {
+        return None
+    }
+    let start: u64 = int.widen(blk.insts.start)
+    let (inline_const, cmp_inst): (Option[(ir.ValueId, u64)], ir.Inst) = if blk.insts.len == 1 {
+        (None, b.insts[start])
+    } else {
+        let ir.Const(result: c, bits: cbits) = b.insts[start] else {
+            return None
+        }
+        if uses[ir.value_name(c)] != 1 {
+            return None
+        }
+        (Some((c, cbits)), b.insts[start + 1])
+    }
+    let ir.Compare(op: op, ty: ty, result: v, left: l, right: x) = cmp_inst else {
+        return None
+    }
+    if v != cond || uses[ir.value_name(v)] != 1 {
+        return None
+    }
+    if let Some((c, _)) = inline_const && l != c && x != c {
+        return None
+    }
+    Some(CompareBranch(
+        op: op,
+        ty: ty,
+        left: l,
+        right: x,
+        inline_const: inline_const,
+        yes: y,
+        no: n,
+    ))
+}
+
+fn sub_block_param(b: ir.Body, t: u64, edge: ir.Edge, v: ir.ValueId) -> ir.ValueId {
+    let n: u64 = int.widen(b.blocks[t].params.len)
+    for i in 0u64 .. n {
+        if ir.param(b, t, i) == v {
+            return b.pool[int.widen(edge.args.start) + i]
+        }
+    }
+    v
+}
+
+fn resolve_const_word(
+    v: ir.ValueId,
+    inline_const: Option[(ir.ValueId, u64)],
+    constants: Map[u32, u64],
+) -> Option[u64] {
+    if let Some((c, bits)) = inline_const && c == v {
+        return Some(bits)
+    }
+    ir.map_get(constants, v.id)
+}
+
+fn compare_edge_answer(
+    b: ir.Body,
+    t: u64,
+    edge: ir.Edge,
+    cb: CompareBranch,
+    constants: Map[u32, u64],
+) -> Option[bool] {
+    let l = sub_block_param(b, t, edge, cb.left)
+    let x = sub_block_param(b, t, edge, cb.right)
+    if l == x {
+        return Some(rw_order(cb.op, false, true))
+    }
+    let cl = resolve_const_word(l, cb.inline_const, constants)?
+    let cx = resolve_const_word(x, cb.inline_const, constants)?
+    match rw_compare(cb.op, cb.ty, cl, cx) {
+        Ok(holds) => Some(holds),
+        Error(_) => None,
+    }
+}
+
+fn compare_live_params(b: ir.Body, t: u64, cb: CompareBranch, uses: List[u64]) -> List[u64] {
+    let mut live: List[u64] = ir.empty_list()
+    let n: u64 = int.widen(b.blocks[t].params.len)
+    let ye = b.edges[int.widen(cb.yes.id)].args
+    let ne = b.edges[int.widen(cb.no.id)].args
+    for i in 0u64 .. n {
+        let p = ir.param(b, t, i)
+        let mut local = 0u64
+        if cb.left == p {
+            local += 1
+        }
+        if cb.right == p {
+            local += 1
+        }
+        for j in int.widen(ye.start) .. ir.end(ye) {
+            if b.pool[j] == p {
+                local += 1
+            }
+        }
+        for j in int.widen(ne.start) .. ir.end(ne) {
+            if b.pool[j] == p {
+                local += 1
+            }
+        }
+        if uses[ir.value_name(p)] > local {
+            ir.push(mut live, i)
+        }
+    }
+    live
+}
+
+fn reachable_from(b: ir.Body, start: u64) -> List[bool] {
+    let mut reach: List[bool] = ir.empty_list()
+    ir.fill(mut reach, list.len(b.blocks), false)
+    reach[start] = true
+    let mut pending: List[u64] = [start]
+    let mut edges: List[u64] = ir.empty_list()
+    while let Some(u) = ir.pop(mut pending) {
+        for i in int.widen(b.blocks[u].insts.start) .. ir.end(b.blocks[u].insts) {
+            if let Some(to) = ir.fail_of(b, b.insts[i]) {
+                let d: u64 = int.widen(to.id)
+                if !reach[d] {
+                    reach[d] = true
+                    ir.push(mut pending, d)
+                }
+            }
+        }
+        if let ir.Raise(cleanup: Some(to), ..) = b.blocks[u].term {
+            let d: u64 = int.widen(to.id)
+            if !reach[d] {
+                reach[d] = true
+                ir.push(mut pending, d)
+            }
+        }
+        ir.clear(mut edges)
+        rw_term_edges(b, u, mut edges)
+        for e in edges {
+            let d: u64 = int.widen(b.edges[e].target.id)
+            if !reach[d] {
+                reach[d] = true
+                ir.push(mut pending, d)
+            }
+        }
+    }
+    reach
+}
+
+fn can_promote_compare_params(
+    b: ir.Body,
+    f: PrFlow,
+    t: u64,
+    dst: u64,
+    live_params: List[u64],
+) -> bool {
+    if dst == 0 || dst == t || f.exc[dst] || !list.is_empty(f.headers) && f.headers[dst] {
+        return false
+    }
+    let reach = reachable_from(b, dst)
+    if reach[t] {
+        return false
+    }
+    for p in view f.preds[dst] {
+        if !pr_dominates(f.idom, t, p) || reach[p] {
+            return false
+        }
+    }
+    let mut names: List[u64] = ir.empty_list()
+    for idx in view live_params {
+        ir.push(mut names, ir.value_name(ir.param(b, t, idx)))
+    }
+    let mut used: List[u64] = ir.empty_list()
+    for blk in view f.order {
+        if blk == t || !reach[blk] || pr_dominates(f.idom, dst, blk) {
+            continue
+        }
+        ir.clear(mut used)
+        block_uses(b, blk, mut used)
+        for v in view used {
+            if list.contains(names, v) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn mapped_compare_edge(
+    mut w: ir.Body,
+    b: ir.Body,
+    t: u64,
+    in_edge: ir.Edge,
+    out_edge: ir.Edge,
+    extra: List[ir.ValueId],
+) -> ir.Edge {
+    let start = list.len(w.pool)
+    for i in int.widen(out_edge.args.start) .. ir.end(out_edge.args) {
+        ir.push(mut w.pool, sub_block_param(b, t, in_edge, b.pool[i]))
+    }
+    for v in extra {
+        ir.push(mut w.pool, v)
+    }
+    ir.Edge(
+        target: out_edge.target,
+        args: ir.Range(start: ir.narrow(start), len: ir.narrow(list.len(w.pool) - start)),
+    )
+}
+
 fn thread_choices(b: ir.Body, f: PrFlow) -> Option[ir.Body] {
     let mut uses: List[u64] = ir.empty_list()
     let mut constants: Map[u32, u64] = map.new()
     let mut redirects: List[(u64, ir.EdgeId)] = ir.empty_list()
     let mut splits: List[(u64, ir.ValueId, ir.EdgeId, ir.EdgeId)] = ir.empty_list()
+    let mut cmp_redirects: List[CompareRedirect] = ir.empty_list()
+    let mut cmp_promotes: List[ComparePromote] = ir.empty_list()
     for e in 0u64 .. list.len(f.src) {
         let p = f.src[e]
         let edge = b.edges[e]
         let t: u64 = int.widen(edge.target.id)
-        if p == PR_NONE
-            || t == 0
-            || f.exc[t]
-            || b.blocks[t].insts.len != 0
-            || !list.is_empty(f.headers) && f.headers[t] {
+        if p == PR_NONE || t == 0 || f.exc[t] || !list.is_empty(f.headers) && f.headers[t] {
+            continue
+        }
+        if b.blocks[t].insts.len != 0 {
+            if p == t || edge.args.len != b.blocks[t].params.len || b.blocks[t].insts.len > 2 {
+                continue
+            }
+            if list.is_empty(uses) {
+                uses = pr_uses(b)
+                for inst in view b.insts {
+                    if let ir.Const(result: r, bits: bits) = inst {
+                        ir.map_insert(mut constants, r.id, bits)
+                    }
+                }
+            }
+            let Some(cb) = compare_branch_block(b, t, uses) else {
+                continue
+            }
+            let Some(holds) = compare_edge_answer(b, t, edge, cb, constants) else {
+                continue
+            }
+            let out = if holds {
+                cb.yes
+            } else {
+                cb.no
+            }
+            let dst: u64 = int.widen(b.edges[int.widen(out.id)].target.id)
+            if dst == t {
+                continue
+            }
+            let live = compare_live_params(b, t, cb, uses)
+            if list.is_empty(live) {
+                ir.push(mut cmp_redirects, CompareRedirect(edge: e, from_block: t, out: out))
+                continue
+            }
+            if list.is_empty(cmp_promotes) {
+                if can_promote_compare_params(b, f, t, dst, live) {
+                    ir.push(
+                        mut cmp_promotes,
+                        ComparePromote(
+                            from_block: t,
+                            dst: dst,
+                            live_params: take live,
+                            edges: [(e, out)],
+                        ),
+                    )
+                }
+            } else if cmp_promotes[0].from_block == t && cmp_promotes[0].dst == dst {
+                ir.push(mut cmp_promotes[0].edges, (e, out))
+            }
             continue
         }
         if let ir.Switch(
@@ -753,10 +1031,85 @@ fn thread_choices(b: ir.Body, f: PrFlow) -> Option[ir.Body] {
             )
         }
     }
-    if list.is_empty(redirects) && list.is_empty(splits) || !single_words(b) {
+    if list.is_empty(redirects)
+        && list.is_empty(splits)
+        && list.is_empty(cmp_redirects)
+        && list.is_empty(cmp_promotes)
+        || !single_words(b) {
         return None
     }
     let mut w = ir.dup(b)
+    // Apply at most one `ComparePromote` per snapshot (without mixing other rewrites) so
+    // `f.idom`, `w.edges`, and `w.pool` stay consistent; `choices_after_pair` iterates.
+    if !list.is_empty(cmp_promotes) {
+        let pr = view cmp_promotes[0]
+        let mut names: List[u64] = ir.empty_list()
+        let mut old_params: List[ir.ValueId] = ir.empty_list()
+        let mut new_params: List[ir.ValueId] = ir.empty_list()
+        for idx in view pr.live_params {
+            let old_p = ir.param(b, pr.from_block, idx)
+            ir.push(mut old_params, old_p)
+            ir.push(mut new_params, fresh_value(mut w))
+        }
+        let start = list.len(w.pool)
+        let cur_params = w.blocks[pr.dst].params
+        for i in int.widen(cur_params.start) .. ir.end(cur_params) {
+            let v = w.pool[i]
+            ir.push(mut w.pool, v)
+        }
+        for q in view new_params {
+            ir.push(mut w.pool, q)
+        }
+        w.blocks[pr.dst]
+            .params = ir.Range(start: ir.narrow(start), len: ir.narrow(list.len(w.pool) - start))
+        // Append the original params to every existing edge entering `pr.dst`.
+        for e in 0u64 .. list.len(w.edges) {
+            if int.widen::[u32, u64](w.edges[e].target.id) != pr.dst {
+                continue
+            }
+            let estart = list.len(w.pool)
+            let cur = w.edges[e].args
+            for i in int.widen(cur.start) .. ir.end(cur) {
+                let v = w.pool[i]
+                ir.push(mut w.pool, v)
+            }
+            for old_p in view old_params {
+                ir.push(mut w.pool, old_p)
+            }
+            w.edges[e]
+                .args = ir.Range(
+                start: ir.narrow(estart),
+                len: ir.narrow(list.len(w.pool) - estart),
+            )
+        }
+        // Redirect each threaded incoming edge to `pr.dst`, passing its own arg values.
+        for (e, out) in view pr.edges {
+            let in_edge = b.edges[e]
+            let mut extra: List[ir.ValueId] = ir.empty_list()
+            for idx in view pr.live_params {
+                ir.push(mut extra, b.pool[int.widen(in_edge.args.start) + idx])
+            }
+            let to = mapped_compare_edge(
+                mut w,
+                b,
+                pr.from_block,
+                in_edge,
+                b.edges[int.widen(out.id)],
+                extra,
+            )
+            w.edges[e] = to
+        }
+        // Rename promoted params to `pr.dst`'s new params across `dom(pr.dst)`.
+        for blk in view f.order {
+            if !pr_dominates(f.idom, pr.dst, blk) {
+                continue
+            }
+            for j in 0u64 .. list.len(old_params) {
+                pr_rename_in(mut w, mut names, blk, old_params[j], new_params[j])
+            }
+        }
+        return Some(keep_reached(w, reached_blocks(w)))
+    }
     for (e, out) in redirects {
         let to = choice_exit(mut w, b.edges[int.widen(out.id)])
         w.edges[e] = to
@@ -769,6 +1122,11 @@ fn thread_choices(b: ir.Body, f: PrFlow) -> Option[ir.Body] {
         ir.push(mut w.edges, no)
         w.blocks[f.src[e]]
             .term = ir.Branch(condition: arg, yes: ir.EdgeId(id: ir.narrow(e)), no: other)
+    }
+    for r in cmp_redirects {
+        let out_edge = b.edges[int.widen(r.out.id)]
+        let to = mapped_compare_edge(mut w, b, r.from_block, b.edges[r.edge], out_edge, [])
+        w.edges[r.edge] = to
     }
     Some(keep_reached(w, reached_blocks(w)))
 }
@@ -1104,12 +1462,26 @@ fn choices_after_pair(b: ir.Body, mut known: Known) -> Option[ir.Body] {
         None => None,
     }
     if let Some(take joined) = take threaded {
+        let mut cur = take joined
+        for _ in 0u64 .. 7 {
+            if !know_flow(cur, mut known) {
+                break
+            }
+            let next = match view known.flow {
+                Some(f) => thread_choices(cur, f),
+                None => None,
+            }
+            let Some(take stepped) = take next else {
+                break
+            }
+            cur = take stepped
+        }
         // Once the fallback bypasses a comparison, the first guarded load
         // can dominate a later one. Recheck intervening writes on that path.
-        let w = if list.is_empty(joined.addresses) {
-            take joined
+        let w = if list.is_empty(cur.addresses) {
+            take cur
         } else {
-            option.unwrap_or(reuse_words(joined, mut known), joined)
+            option.unwrap_or(reuse_words(cur, mut known), cur)
         }
         if know_flow(w, mut known) {
             if let Some(take picked) = value_choices(w, mut known) {
