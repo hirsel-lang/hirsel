@@ -1,0 +1,194 @@
+fn key_bytes(p: schedule.SrtpProfile) -> Bytes {
+    let text = match p {
+        Aes128CmHmacSha1_80 => "e1f97a0d3e018be0d64fa32c06de41390ec675ad498afeebb6960b3aabe6",
+        AeadAes128Gcm => "000102030405060708090a0b0c0d0e0fa0a1a2a3a4a5a6a7a8a9aaab",
+        AeadAes256Gcm =>
+            "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1fa0a1a2a3a4a5a6a7a8a9aaab",
+    }
+    let mut out: Bytes = list.new()
+    assert(std.hex.decode(mut out, string.as_bytes(text)))
+    out
+}
+
+fn session(p: schedule.SrtpProfile) -> srtp.Session {
+    let send_raw = key_bytes(p)
+    let receive_raw = key_bytes(p)
+    let send_material = result.unwrap(secret.seal(take send_raw, "srtp_import(send)"))
+    let receive_material = result.unwrap(secret.seal(take receive_raw, "srtp_import(receive)"))
+    let send_schedule = result.unwrap(schedule.import_srtp(p, take send_material))
+    let receive_schedule = result.unwrap(schedule.import_srtp(p, take receive_material))
+    result
+        .unwrap(srtp.session_pair(
+        take send_schedule,
+        take receive_schedule,
+        p,
+        srtp.Limits(send_streams: 32, receive_streams: 32, ended_streams: 32),
+    ))
+}
+
+fn keyed(p: schedule.SrtpProfile) -> srtp.Session {
+    let mut s = session(p)
+    for i in 0u64 .. STREAMS {
+        result.unwrap(srtp.send_from(mut s, source_id(i), 0, int.narrow(FIRST), 1))
+        result.unwrap(srtp.receive_from(mut s, source_id(i), 0, int.narrow(FIRST), 1))
+    }
+    take s
+}
+
+fn protect(mut tx: srtp.Session, plain: Bytes, mut dst: Bytes) -> u64 {
+    let header = if plain[0] == 0x80 {
+        12u64
+    } else {
+        28u64
+    }
+    result
+        .unwrap(srtp.protect_rtp_into(mut tx, list.slice(plain, 0, header), plain, header, mut dst))
+}
+
+fn seal(plain: List[Bytes], p: schedule.SrtpProfile) -> List[Bytes] {
+    let mut tx = keyed(p)
+    let mut wires: List[Bytes] = list.with_capacity(COUNT)
+    for i in 0u64 .. COUNT {
+        let mut buf: Bytes = list.with_capacity(list.len(plain[i]) + 20)
+        if i < RTP_COUNT {
+            let n = protect(mut tx, plain[i], mut buf)
+            assert(n == list.len(plain[i]) + srtp.tag_room(p))
+            assert(srtp.sealed_index(tx, source_id(i)) == Some(packet_index(i)))
+        } else {
+            list.append(mut buf, plain[i])
+            let n = result.unwrap(srtp.protect_rtcp(mut tx, mut buf))
+            assert(n == list.len(plain[i]) + 4 + srtp.tag_room(p))
+            let at = if srtp.tag_room(p) == 10 {
+                list.len(plain[i])
+            } else {
+                n - 4
+            }
+            let trailer: u32 = list.word_be(buf, at)
+            assert(int.widen(trailer) == (0x80000000u64 | packet_index(i)))
+        }
+        list.push(mut wires, take buf)
+    }
+    take wires
+}
+
+fn exchange(d: Dir, mut wires: List[Bytes]) -> Result[(), String] waits {
+    let mut flat: Bytes = list.with_capacity(72 * 1048576)
+    for buf in wires {
+        list.append(mut flat, buf)
+    }
+    let size = list.len(flat)
+    std.file.write(d, "hirsel.wire", flat) ?=> |_| "cannot send Hirsel packets"
+    list.clear(mut flat)
+    std.file.read_bounded(d, mut flat, "peer.wire", size) ?=> |_| "cannot read libsrtp packets"
+    if list.len(flat) != size {
+        return Error("received \(list.len(flat)) of \(size) protected bytes")
+    }
+    let mut at = 0u64
+    for i in 0u64 .. COUNT {
+        let end = at + list.len(wires[i])
+        let other = list.slice(flat, at, end)
+        if other != wires[i] {
+            return Error("different protected packet \(i)")
+        }
+        wires[i] = clone(other)
+        at = end
+    }
+    Ok(())
+}
+
+fn reject(mut rx: srtp.Session, take wire: Bytes, want: srtp.Discard) -> u8 {
+    let mut buf = take wire
+    if let Error(srtp.Discarded(actual)) = srtp.unprotect_rtp(mut rx, mut buf) {
+        assert(actual == want, "unexpected SRTP discard class")
+        return match actual {
+            Replayed => 1,
+            TooOld => 2,
+            Tampered => 3,
+            Malformed => 4,
+        }
+    }
+    fail("expected a classified SRTP rejection")
+}
+
+fn verify(
+    plain: List[Bytes],
+    wires: List[Bytes],
+    p: schedule.SrtpProfile,
+) -> Result[String, String] {
+    let mut rx = keyed(p)
+    let mut events: Bytes = list.with_capacity(COUNT * 8 + 512)
+    for i in 0u64 .. WINDOW {
+        let mut bad = clone(wires[i])
+        let at = if i < 64 {
+            list.len(plain[i]) - 1
+        } else {
+            list.len(bad) - 1
+        }
+        bad[at] ^= 1
+        list.push(mut events, reject(mut rx, take bad, Tampered))
+        list.push(mut events, reject(mut rx, clone(list.slice(wires[i], 0, 8)), Malformed))
+    }
+    for j in 0u64 .. COUNT {
+        let i = arrival(j)
+        let mut buf = clone(wires[i])
+        if i < RTP_COUNT {
+            let got = srtp.unprotect_rtp(mut rx, mut buf) ?=> |_| "RTP open \(i)"
+            if got.index != packet_index(i)
+                || got.ssrc != source_id(i)
+                || got.length != list.len(plain[i]) {
+                return Error("RTP state \(i)")
+            }
+            list.put_word_be(mut events, got.index)
+        } else {
+            let at = if srtp.tag_room(p) == 10 {
+                list.len(plain[i])
+            } else {
+                list.len(buf) - 4
+            }
+            let index: u32 = list.word_be(buf, at)
+            let n = srtp.unprotect_rtcp(mut rx, mut buf) ?=> |_| "RTCP open \(i)"
+            assert(n == list.len(plain[i]))
+            let value: u64 = int.widen(index & 0x7fffffff)
+            assert(value == packet_index(i))
+            list.put_word_be(mut events, value)
+        }
+        if buf != plain[i] {
+            return Error("recovered bytes \(i)")
+        }
+    }
+    for i in 0u64 .. WINDOW {
+        list.push(mut events, reject(mut rx, clone(wires[RTP_COUNT - WINDOW + i]), Replayed))
+        list.push(mut events, reject(mut rx, clone(wires[i]), TooOld))
+    }
+    assert(list.len(events) == COUNT * 8 + 512)
+    Ok(std.sha256.hex(events))
+}
+
+fn check(
+    d: Dir,
+    out: Stdout,
+    name: String,
+    p: schedule.SrtpProfile,
+    plain: List[Bytes],
+) -> Result[(), String] waits {
+    let mut wires = seal(plain, p)
+    // The setup exchange uses the in-place API. Check the separately timed
+    // immutable-source API against it on the entire stream first.
+    let mut inplace = keyed(p)
+    for i in 0u64 .. RTP_COUNT {
+        let mut buf: Bytes = list.with_capacity(list.len(plain[i]) + 20)
+        list.append(mut buf, plain[i])
+        let n = result.unwrap(srtp.protect_rtp(mut inplace, mut buf))
+        if n != list.len(wires[i]) || buf != wires[i] {
+            return Error("in-place RTP mismatch at \(i)")
+        }
+        wires[i] = take buf
+    }
+    exchange(d, mut wires)?
+    let trace = verify(plain, wires, p)?
+    stdout.write(
+        out, "\(name) packets=\(COUNT) rtp=\(RTP_COUNT) rtcp=\(COUNT - RTP_COUNT) controls=512 plain=\(digest(plain)) wire=\(digest(wires)) state=\(trace)\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}

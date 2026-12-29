@@ -1,41 +1,31 @@
 #include <inttypes.h>
-#include <openssl/sha.h>
-#include <srtp2/srtp.h>
-#include <stdint.h>
+#include <openssl/evp.h>
+#include <srtp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
-#define PACKETS 65536u
-#define STREAMS 16u
-#define RTCP_PACKETS 512u
-#define VOICE 160u
-#define VIDEO 1200u
-#define MAX_PACKET 1300u
-#define SEED UINT64_C(0x53525450)
+enum { STREAMS = 16, RTP = 3968 * STREAMS, COUNT = 4096 * STREAMS, WINDOW = 128,
+       FIRST = 0xff10, SOURCE = 0x53520000 };
+typedef struct { uint8_t *data; int len; } Packet;
+typedef enum { GCM128, GCM256, CM80 } Profile;
+typedef enum { VOICE_PROTECT, VIDEO_PROTECT, VOICE_OPEN, VIDEO_OPEN, JITTER_OPEN,
+               RTCP_PROTECT, RTCP_OPEN } Row;
 
-typedef struct {
-    uint8_t *header;
-    size_t header_len;
-    uint8_t *payload;
-    size_t payload_len;
-    uint32_t ssrc;
-    uint16_t seq;
-    uint64_t ordinal;
-} Packet;
+static void require(int ok, const char *why)
+{
+    if (!ok) {
+        fprintf(stderr, "%s\n", why);
+        exit(1);
+    }
+}
 
-typedef struct {
-    uint8_t *data;
-    size_t len;
-} Wire;
-
-typedef enum { CM, GCM128, GCM256 } Profile;
-
-static void require_status(srtp_err_status_t status, const char *what)
+static void success(srtp_err_status_t status, unsigned i)
 {
     if (status != srtp_err_status_ok) {
-        fprintf(stderr, "%s: %s (%d)\n", what, srtp_get_version_string(), status);
+        fprintf(stderr, "libsrtp status %d at packet %u\n", status, i);
         exit(1);
     }
 }
@@ -48,380 +38,362 @@ static uint64_t draw(uint64_t *state)
     return z ^ (z >> 31);
 }
 
-static void put16(uint8_t *p, uint16_t v)
+static void be(uint8_t *buf, uint64_t x, unsigned width)
 {
-    p[0] = (uint8_t)(v >> 8);
-    p[1] = (uint8_t)v;
-}
-
-static void put32(uint8_t *p, uint32_t v)
-{
-    p[0] = (uint8_t)(v >> 24);
-    p[1] = (uint8_t)(v >> 16);
-    p[2] = (uint8_t)(v >> 8);
-    p[3] = (uint8_t)v;
-}
-
-static void payload(uint8_t *out, size_t n, uint64_t seed)
-{
-    uint64_t state = seed;
-    for (size_t i = 0; i < n; i++) {
-        if ((i & 7u) == 0)
-            state = draw(&state);
-        out[i] = (uint8_t)(state >> ((i & 7u) * 8u));
+    while (width) {
+        buf[--width] = x;
+        x >>= 8;
     }
 }
 
-static Packet make_packet(uint64_t i, uint64_t *state)
+static uint32_t read32(const uint8_t *p)
 {
-    Packet p = {0};
-    uint64_t stream = i % STREAMS;
-    uint64_t ordinal = i / STREAMS;
-    uint32_t ssrc = UINT32_C(0x53520000) + (uint32_t)stream;
-    uint16_t seq = (uint16_t)((UINT64_C(0xff00) + ordinal) % UINT64_C(65536));
-    size_t csrcs = i % 2u ? 2u : 0u;
-    int extension = i % 3u != 0u;
-    p.header_len = 12u + csrcs * 4u + (extension ? 8u : 0u);
-    p.payload_len = i % 2u ? VIDEO : VOICE;
-    p.header = calloc(p.header_len, 1);
-    p.payload = malloc(p.payload_len);
-    if (!p.header || !p.payload) {
-        perror("alloc packet");
-        exit(1);
-    }
-    p.header[0] = (uint8_t)((extension ? 0x90u : 0x80u) | csrcs);
-    p.header[1] = (uint8_t)(i % 2u ? 96u : 111u);
-    put16(p.header + 2, seq);
-    put32(p.header + 4, (uint32_t)(i * 960u));
-    put32(p.header + 8, ssrc);
-    if (csrcs) {
-        put32(p.header + 12, ssrc ^ UINT32_C(0x01010101));
-        put32(p.header + 16, ssrc ^ UINT32_C(0x02020202));
-    }
-    if (extension) {
-        size_t at = 12u + csrcs * 4u;
-        put16(p.header + at, i % 4u == 1u ? UINT16_C(0x1000) : UINT16_C(0xbede));
-        put16(p.header + at + 2, 1u);
-        if (i % 4u == 1u) {
-            p.header[at + 4] = 1u;
-            p.header[at + 5] = 2u;
-            p.header[at + 6] = (uint8_t)i;
+    return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+
+static int voice(unsigned i)
+{
+    return i / STREAMS < 1088 && (i / STREAMS) % 2 == 0;
+}
+
+static unsigned arrival(unsigned i)
+{
+    return i < WINDOW * STREAMS || i >= RTP ? i : i ^ ((WINDOW - 1) * STREAMS);
+}
+
+static Packet blank(int n)
+{
+    Packet buf = { malloc(n + SRTP_MAX_TRAILER_LEN + 4), 0 };
+    require(buf.data != NULL, "packet allocation");
+    memset(buf.data, 0, n + 20);
+    return buf;
+}
+
+static Packet copy(Packet src)
+{
+    Packet dst = blank(src.len);
+    memcpy(dst.data, src.data, src.len);
+    dst.len = src.len;
+    return dst;
+}
+
+static Packet *generate(void)
+{
+    uint64_t state = 0x53525450;
+    Packet *plain = calloc(COUNT, sizeof *plain);
+    require(plain != NULL, "corpus allocation");
+    for (unsigned i = 0; i < COUNT; i++) {
+        unsigned n = i / STREAMS, ssrc = SOURCE + i % STREAMS;
+        int header = i >= RTP ? 8 : voice(i) ? 12 : 28;
+        int len = header + (i >= RTP ? 20 : voice(i) ? 160 : 1200);
+        plain[i] = blank(len);
+        plain[i].len = len;
+        uint8_t *p = plain[i].data;
+        if (i >= RTP) {
+            be(p, 0x80c80006, 4);
+            be(p + 4, ssrc, 4);
         } else {
-            p.header[at + 4] = 0x10u;
-            p.header[at + 5] = (uint8_t)i;
+            be(p, voice(i) ? 0x806f : 0x9260, 2);
+            be(p + 2, FIRST + n, 2);
+            be(p + 4, n * 960, 4);
+            be(p + 8, ssrc, 4);
+            if (!voice(i)) {
+                be(p + 12, ssrc ^ 0x01010101, 4);
+                be(p + 16, ssrc ^ 0x02020202, 4);
+                be(p + 20, n % 4 < 2 ? UINT64_C(0xbede000111203000)
+                                     : UINT64_C(0x1000000101022030), 8);
+            }
+        }
+        for (int j = header; j < len; j += 8) {
+            uint64_t x = draw(&state);
+            for (int k = 0; k < 8 && j + k < len; k++)
+                p[j + k] = x >> (8 * k);
         }
     }
-    payload(p.payload, p.payload_len, draw(state));
-    p.ssrc = ssrc;
-    p.seq = seq;
-    p.ordinal = ordinal;
-    return p;
+    return plain;
 }
 
-static void free_packet(Packet *p)
+static srtp_t keyed(Profile profile)
 {
-    free(p->header);
-    free(p->payload);
-    p->header = NULL;
-    p->payload = NULL;
-}
-
-static Packet *make_packets(uint64_t *final_state)
-{
-    Packet *packets = calloc(PACKETS, sizeof(*packets));
-    if (!packets) {
-        perror("alloc corpus");
-        exit(1);
-    }
-    uint64_t state = SEED;
-    for (uint64_t i = 0; i < PACKETS; i++)
-        packets[i] = make_packet(i, &state);
-    *final_state = state;
-    return packets;
-}
-
-static void make_rtcp_plain(uint8_t **out, size_t *len, uint64_t i, uint64_t *state)
-{
-    size_t body = 28u + (size_t)(i % 5u) * 4u;
-    *len = 8u + body;
-    *out = calloc(*len, 1);
-    if (!*out) {
-        perror("alloc rtcp");
-        exit(1);
-    }
-    (*out)[0] = 0x80u;
-    (*out)[1] = 200u;
-    put16(*out + 2, (uint16_t)((body + 4u) / 4u));
-    put32(*out + 4, UINT32_C(0x53520000) + (uint32_t)(i % STREAMS));
-    payload(*out + 8, body, draw(state));
-}
-
-static void key_for(Profile p, uint8_t key[44], size_t *len)
-{
-    static const uint8_t cm[30] = {
-        0xe1,0xf9,0x7a,0x0d,0x3e,0x01,0x8b,0xe0,0xd6,0x4f,0xa3,0x2c,0x06,0xde,0x41,0x39,
-        0x0e,0xc6,0x75,0xad,0x49,0x8a,0xfe,0xeb,0xb6,0x96,0x0b,0x3a,0xab,0xe6,
-    };
-    static const uint8_t g128[28] = {
-        0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,
-        0xa0,0xa1,0xa2,0xa3,0xa4,0xa5,0xa6,0xa7,0xa8,0xa9,0xaa,0xab,
-    };
-    static const uint8_t g256[44] = {
-        0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,
-        0x10,0x11,0x12,0x13,0x14,0x15,0x16,0x17,0x18,0x19,0x1a,0x1b,0x1c,0x1d,0x1e,0x1f,
-        0x20,0x21,0x22,0x23,0x24,0x25,0x26,0x27,0x28,0x29,0x2a,0x2b,
-    };
-    const uint8_t *src = p == CM ? cm : (p == GCM128 ? g128 : g256);
-    *len = p == CM ? sizeof(cm) : (p == GCM128 ? sizeof(g128) : sizeof(g256));
-    memcpy(key, src, *len);
-}
-
-static srtp_t make_session(Profile p, int inbound, uint8_t key[44])
-{
-    srtp_policy_t policy;
-    memset(&policy, 0, sizeof(policy));
-    policy.ssrc.type = inbound ? ssrc_any_inbound : ssrc_any_outbound;
-    policy.key = key;
-    policy.window_size = 128;
-    policy.allow_repeat_tx = 0;
-    if (p == CM) {
-        srtp_crypto_policy_set_aes_cm_128_hmac_sha1_80(&policy.rtp);
-        srtp_crypto_policy_set_aes_cm_128_hmac_sha1_80(&policy.rtcp);
-    } else if (p == GCM128) {
-        srtp_crypto_policy_set_aes_gcm_128_16_auth(&policy.rtp);
-        srtp_crypto_policy_set_aes_gcm_128_16_auth(&policy.rtcp);
+    uint8_t key[44] = {0xe1,0xf9,0x7a,0x0d,0x3e,0x01,0x8b,0xe0,0xd6,0x4f,
+                       0xa3,0x2c,0x06,0xde,0x41,0x39,0x0e,0xc6,0x75,0xad,
+                       0x49,0x8a,0xfe,0xeb,0xb6,0x96,0x0b,0x3a,0xab,0xe6};
+    srtp_crypto_policy_t suite = {0};
+    if (profile == CM80) {
+        srtp_crypto_policy_set_aes_cm_128_hmac_sha1_80(&suite);
     } else {
-        srtp_crypto_policy_set_aes_gcm_256_16_auth(&policy.rtp);
-        srtp_crypto_policy_set_aes_gcm_256_16_auth(&policy.rtcp);
+        unsigned width = profile == GCM128 ? 16 : 32;
+        for (unsigned i = 0; i < width; i++) key[i] = i;
+        for (unsigned i = 0; i < 12; i++) key[width + i] = 0xa0 + i;
+        if (profile == GCM128) srtp_crypto_policy_set_aes_gcm_128_16_auth(&suite);
+        else srtp_crypto_policy_set_aes_gcm_256_16_auth(&suite);
     }
-    policy.next = NULL;
-    srtp_t session = NULL;
-    require_status(srtp_create(&session, &policy), "srtp_create");
-    return session;
+    srtp_policy_t policy[STREAMS] = {0};
+    for (unsigned i = 0; i < STREAMS; i++) {
+        policy[i].ssrc.type = ssrc_specific;
+        policy[i].ssrc.value = SOURCE + i;
+        policy[i].rtp = policy[i].rtcp = suite;
+        policy[i].window_size = WINDOW;
+        policy[i].key = key;
+        if (i + 1 < STREAMS) policy[i].next = &policy[i + 1];
+    }
+    srtp_t s = NULL;
+    success(srtp_create(&s, policy), 0);
+    return s;
 }
 
-static uint64_t mono_ns(void)
+static void digest(const Packet *packets, unsigned count, char hex[65])
 {
-    struct timespec t;
-    if (clock_gettime(CLOCK_MONOTONIC, &t) != 0) {
-        perror("clock_gettime");
-        exit(1);
-    }
-    return (uint64_t)t.tv_sec * UINT64_C(1000000000) + (uint64_t)t.tv_nsec;
+    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    require(ctx && EVP_DigestInit_ex(ctx, EVP_sha256(), NULL), "SHA-256 init");
+    for (unsigned i = 0; i < count; i++)
+        require(EVP_DigestUpdate(ctx, packets[i].data, packets[i].len), "SHA-256 add");
+    uint8_t buf[32];
+    require(EVP_DigestFinal_ex(ctx, buf, NULL), "SHA-256 finish");
+    EVP_MD_CTX_free(ctx);
+    for (unsigned i = 0; i < sizeof buf; i++) sprintf(hex + i * 2, "%02x", buf[i]);
 }
 
-static void toggle(const char *ctl, const char *ack, const char *message)
+static void check_roc(srtp_t s, unsigned i, unsigned high)
 {
-    if (!ctl)
-        return;
-    FILE *f = fopen(ctl, "w");
-    if (!f || fputs(message, f) < 0 || fclose(f) != 0) {
-        perror(ctl);
-        exit(1);
-    }
-    char response[5];
-    f = fopen(ack, "r");
-    if (!f || fread(response, 1, sizeof(response), f) != sizeof(response) ||
-        memcmp(response, "ack\n\0", sizeof(response)) != 0 || fclose(f) != 0) {
-        perror(ack);
-        exit(1);
-    }
+    uint32_t roc;
+    success(srtp_get_stream_roc(s, SOURCE + i % STREAMS, &roc), i);
+    require(roc == high >> 16, "stream ROC mismatch");
 }
 
-static void digest_hex(SHA256_CTX *ctx, char hex[65])
+static Packet *seal(Profile p, const Packet *plain)
 {
-    uint8_t digest[SHA256_DIGEST_LENGTH];
-    SHA256_Final(digest, ctx);
-    for (size_t i = 0; i < sizeof(digest); i++)
-        sprintf(hex + i * 2, "%02x", digest[i]);
-    hex[64] = '\0';
-}
-
-static int rejected(srtp_t rx, uint8_t *buf, int len, srtp_err_status_t want)
-{
-    int n = len;
-    srtp_err_status_t status = srtp_unprotect(rx, buf, &n);
-    return status == want;
-}
-
-static void profile_check(Profile p, char digest[65], uint64_t *bytes, uint64_t *guard)
-{
-    uint8_t key[44];
-    size_t key_len;
-    key_for(p, key, &key_len);
-    (void)key_len;
-    srtp_t tx = make_session(p, 0, key);
-    srtp_t rx = make_session(p, 1, key);
-    uint64_t state;
-    Packet *packets = make_packets(&state);
-    SHA256_CTX hash;
-    SHA256_Init(&hash);
-    uint8_t first[MAX_PACKET], far[MAX_PACKET];
-    int first_len = 0, far_len = 0;
-    uint64_t total = 0, rolling = 0;
-    for (uint64_t i = 0; i < PACKETS; i++) {
-        uint8_t wire[MAX_PACKET];
-        int len = (int)(packets[i].header_len + packets[i].payload_len);
-        memcpy(wire, packets[i].header, packets[i].header_len);
-        memcpy(wire + packets[i].header_len, packets[i].payload, packets[i].payload_len);
-        require_status(srtp_protect(tx, wire, &len), "srtp_protect");
-        if (i == 0) { first_len = len; memcpy(first, wire, (size_t)len); }
-        if (i == 3200) { far_len = len; memcpy(far, wire, (size_t)len); }
-        SHA256_Update(&hash, wire, (size_t)len);
-        int opened_len = len;
-        require_status(srtp_unprotect(rx, wire, &opened_len), "srtp_unprotect");
-        uint64_t index = UINT64_C(0xff00) + packets[i].ordinal;
-        rolling = rolling * 33u + index;
-        total += packets[i].payload_len;
-    }
-    // RTCP follows the RTP corpus and is included in the protected-byte digest.
-    for (uint64_t i = 0; i < RTCP_PACKETS; i++) {
-        uint8_t *plain;
-        size_t plain_len;
-        make_rtcp_plain(&plain, &plain_len, i, &state);
-        uint8_t wire[MAX_PACKET];
-        memcpy(wire, plain, plain_len);
-        int len = (int)plain_len;
-        require_status(srtp_protect_rtcp(tx, wire, &len), "srtp_protect_rtcp");
-        SHA256_Update(&hash, wire, (size_t)len);
-        require_status(srtp_unprotect_rtcp(rx, wire, &len), "srtp_unprotect_rtcp");
-        free(plain);
-    }
-    if (first_len <= 0 || far_len <= 0)
-        exit(1);
-    uint8_t bad[MAX_PACKET];
-    memcpy(bad, first, (size_t)first_len);
-    bad[first_len - 1] ^= 1u;
-    if (!rejected(make_session(p, 1, key), bad, first_len, srtp_err_status_auth_fail))
-        exit(1);
-    srtp_t replay_rx = make_session(p, 1, key);
-    uint8_t first_plain[MAX_PACKET], duplicate[MAX_PACKET];
-    memcpy(first_plain, first, (size_t)first_len);
-    int n = first_len;
-    require_status(srtp_unprotect(replay_rx, first_plain, &n), "replay first");
-    memcpy(duplicate, first, (size_t)first_len);
-    if (!rejected(replay_rx, duplicate, first_len, srtp_err_status_replay_fail))
-        exit(1);
-    srtp_t old_rx = make_session(p, 1, key);
-    uint8_t old_first[MAX_PACKET], old_far[MAX_PACKET], old_again[MAX_PACKET];
-    memcpy(old_first, first, (size_t)first_len);
-    n = first_len;
-    require_status(srtp_unprotect(old_rx, old_first, &n), "old first");
-    memcpy(old_far, far, (size_t)far_len);
-    n = far_len;
-    require_status(srtp_unprotect(old_rx, old_far, &n), "old far");
-    memcpy(old_again, first, (size_t)first_len);
-    if (!rejected(old_rx, old_again, first_len, srtp_err_status_replay_old))
-        exit(1);
-    uint8_t malformed[MAX_PACKET];
-    memcpy(malformed, first, (size_t)first_len);
-    if (!rejected(make_session(p, 1, key), malformed, 8, srtp_err_status_bad_param))
-        exit(1);
-    srtp_dealloc(replay_rx);
-    srtp_dealloc(old_rx);
-    digest_hex(&hash, digest);
-    *bytes = total;
-    *guard = rolling;
-    srtp_dealloc(tx);
-    srtp_dealloc(rx);
-    for (size_t i = 0; i < PACKETS; i++) free_packet(&packets[i]);
-    free(packets);
-}
-
-static void run(Profile p, const char *op, uint64_t rounds, const char *ctl, const char *ack)
-{
-    uint8_t key[44];
-    size_t key_len;
-    key_for(p, key, &key_len);
-    (void)key_len;
-    uint64_t state;
-    Packet *packets = make_packets(&state);
-    Wire *wires = calloc(PACKETS, sizeof(*wires));
-    srtp_t setup = make_session(p, 0, key);
-    for (size_t i = 0; i < PACKETS; i++) {
-        size_t n = packets[i].header_len + packets[i].payload_len + 32u;
-        wires[i].data = malloc(n);
-        wires[i].len = packets[i].header_len + packets[i].payload_len;
-        memcpy(wires[i].data, packets[i].header, packets[i].header_len);
-        memcpy(wires[i].data + packets[i].header_len, packets[i].payload, packets[i].payload_len);
-        int len = (int)wires[i].len;
-        require_status(srtp_protect(setup, wires[i].data, &len), "setup protect");
-        wires[i].len = (size_t)len;
-    }
-    Wire *rtcp_wires = calloc(RTCP_PACKETS, sizeof(*rtcp_wires));
-    if (!rtcp_wires) { perror("alloc rtcp wires"); exit(1); }
-    for (size_t i = 0; i < RTCP_PACKETS; i++) {
-        uint8_t *plain;
-        size_t plain_len;
-        make_rtcp_plain(&plain, &plain_len, i, &state);
-        rtcp_wires[i].data = malloc(plain_len + 32u);
-        memcpy(rtcp_wires[i].data, plain, plain_len);
-        int len = (int)plain_len;
-        require_status(srtp_protect_rtcp(setup, rtcp_wires[i].data, &len), "setup RTCP protect");
-        rtcp_wires[i].len = (size_t)len;
-        free(plain);
-    }
-    srtp_dealloc(setup);
-    toggle(ctl, ack, "enable\n");
-    uint64_t start = mono_ns();
-    uint64_t guard = 0;
-    for (uint64_t round = 0; round < rounds; round++) {
-        srtp_t session = make_session(p, strstr(op, "open") != NULL, key);
-        if (strcmp(op, "protect-rtp") == 0) {
-            for (size_t i = 0; i < PACKETS; i++) {
-                uint8_t buf[MAX_PACKET];
-                int len = (int)(packets[i].header_len + packets[i].payload_len);
-                memcpy(buf, packets[i].header, packets[i].header_len);
-                memcpy(buf + packets[i].header_len, packets[i].payload, packets[i].payload_len);
-                require_status(srtp_protect(session, buf, &len), "timed protect");
-            }
-        } else if (strcmp(op, "open-rtp") == 0) {
-            for (size_t i = 0; i < PACKETS; i++) {
-                uint8_t buf[MAX_PACKET];
-                int len = (int)wires[i].len;
-                memcpy(buf, wires[i].data, wires[i].len);
-                require_status(srtp_unprotect(session, buf, &len), "timed open");
-                guard = guard * 33u + UINT64_C(0xff00) + packets[i].ordinal;
-            }
+    Packet *wires = calloc(COUNT, sizeof *wires);
+    require(wires != NULL, "wire allocation");
+    srtp_t tx = keyed(p);
+    for (unsigned i = 0; i < COUNT; i++) {
+        Packet b = copy(plain[i]);
+        if (i < RTP) {
+            success(srtp_protect(tx, b.data, &b.len), i);
+            check_roc(tx, i, FIRST + i / STREAMS);
         } else {
-            fprintf(stderr, "unknown operation %s\n", op);
+            success(srtp_protect_rtcp(tx, b.data, &b.len), i);
+        }
+        require(b.len == plain[i].len + (i >= RTP ? 4 : 0) + (p == CM80 ? 10 : 16),
+                "protected length mismatch");
+        wires[i] = b;
+    }
+    success(srtp_dealloc(tx), 0);
+    return wires;
+}
+
+static Packet *exchange(const Packet *wires, FILE *f, FILE *reply)
+{
+    Packet *received = calloc(COUNT, sizeof *received);
+    require(received && f, "open Hirsel stream");
+    for (unsigned i = 0; i < COUNT; i++) {
+        received[i] = blank(wires[i].len);
+        received[i].len = wires[i].len;
+        require(fread(received[i].data, received[i].len, 1, f) == 1, "short Hirsel stream");
+    }
+    require(fgetc(f) == EOF && !ferror(f) && fclose(f) == 0, "trailing Hirsel bytes");
+    f = reply;
+    require(f != NULL, "open peer stream");
+    for (unsigned i = 0; i < COUNT; i++)
+        require(fwrite(wires[i].data, wires[i].len, 1, f) == 1, "write peer packet");
+    require(fclose(f) == 0, "close peer stream");
+    for (unsigned i = 0; i < COUNT; i++) {
+        if (memcmp(received[i].data, wires[i].data, wires[i].len)) {
+            fprintf(stderr, "different protected packet %u\n", i);
             exit(1);
         }
-        srtp_dealloc(session);
     }
-    uint64_t elapsed = mono_ns() - start;
-    toggle(ctl, ack, "disable\n");
-    SHA256_CTX h;
-    SHA256_Init(&h);
-    for (size_t i = 0; i < PACKETS; i++) SHA256_Update(&h, wires[i].data, wires[i].len);
-    for (size_t i = 0; i < RTCP_PACKETS; i++) SHA256_Update(&h, rtcp_wires[i].data, rtcp_wires[i].len);
-    char digest[65]; digest_hex(&h, digest);
-    printf("{\"packets\":%" PRIu64 ",\"bytes\":%" PRIu64 ",\"digest\":\"%s\",\"guard\":\"%" PRIu64 "\",\"kernel_ns\":%" PRIu64 "}\n",
-           (uint64_t)PACKETS * rounds, (uint64_t)44564480 * rounds, digest, guard, elapsed);
-    for (size_t i = 0; i < PACKETS; i++) { free(wires[i].data); free_packet(&packets[i]); }
-    for (size_t i = 0; i < RTCP_PACKETS; i++) free(rtcp_wires[i].data);
-    free(rtcp_wires); free(wires); free(packets);
+    return received;
+}
+
+static int rejection(srtp_t rx, Packet buf, srtp_err_status_t want)
+{
+    srtp_err_status_t got = srtp_unprotect(rx, buf.data, &buf.len);
+    free(buf.data);
+    if (got != want) {
+        fprintf(stderr, "rejection status %d, expected %d\n", got, want);
+        exit(1);
+    }
+    switch (got) {
+    case srtp_err_status_replay_fail: return 1;
+    case srtp_err_status_replay_old: return 2;
+    case srtp_err_status_auth_fail: return 3;
+    case srtp_err_status_bad_param: return 4;
+    default: exit(1);
+    }
+}
+
+static void verify(const char *name, Profile p, const Packet *plain, const Packet *wires, FILE *input_wire, FILE *reply)
+{
+    Packet *received = exchange(wires, input_wire, reply);
+    srtp_t rx = keyed(p);
+    uint8_t events[COUNT * 8 + 512];
+    int at = 0;
+    for (unsigned i = 0; i < WINDOW; i++) {
+        Packet bad = copy(received[i]);
+        bad.data[(i < 64 ? plain[i].len : bad.len) - 1] ^= 1;
+        events[at++] = rejection(rx, bad, srtp_err_status_auth_fail);
+        Packet short_header = copy(received[i]);
+        short_header.len = 8;
+        events[at++] = rejection(rx, short_header, srtp_err_status_bad_param);
+    }
+    unsigned high[STREAMS] = {0};
+    for (unsigned j = 0; j < COUNT; j++) {
+        unsigned i = arrival(j), index;
+        Packet b = copy(received[i]);
+        if (i < RTP) {
+            success(srtp_unprotect(rx, b.data, &b.len), i);
+            unsigned *top = &high[i % STREAMS];
+            if (FIRST + i / STREAMS > *top) *top = FIRST + i / STREAMS;
+            check_roc(rx, i, *top);
+            unsigned seq = b.data[2] * 256u + b.data[3];
+            index = (*top & ~65535u) | seq;
+            if (index > *top) index -= 65536;
+            require(index == FIRST + i / STREAMS, "received RTP index");
+        } else {
+            index = read32(b.data + (p == CM80 ? plain[i].len : b.len - 4));
+            require(index == (0x80000000u | (1 + (i - RTP) / STREAMS)), "SRTCP trailer");
+            index &= 0x7fffffffu;
+            success(srtp_unprotect_rtcp(rx, b.data, &b.len), i);
+        }
+        require(b.len == plain[i].len && !memcmp(b.data, plain[i].data, b.len), "plaintext");
+        be(events + at, index, 8);
+        at += 8;
+        free(b.data);
+    }
+    for (unsigned i = 0; i < WINDOW; i++) {
+        events[at++] = rejection(rx, copy(received[RTP - WINDOW + i]), srtp_err_status_replay_fail);
+        events[at++] = rejection(rx, copy(received[i]), srtp_err_status_replay_old);
+    }
+    require(at == sizeof events, "state trace length");
+    char input[65], output[65], trace[65];
+    digest(plain, COUNT, input);
+    digest(received, COUNT, output);
+    digest(&(Packet){events, at}, 1, trace);
+    printf("%s packets=%d rtp=%d rtcp=%d controls=%d plain=%s wire=%s state=%s\n",
+           name, COUNT, RTP, COUNT - RTP, at - COUNT * 8, input, output, trace);
+    success(srtp_dealloc(rx), 0);
+    for (unsigned i = 0; i < COUNT; i++) free(received[i].data);
+    free(received);
+}
+
+static uint64_t now(void)
+{
+    struct timespec t;
+    require(!clock_gettime(CLOCK_MONOTONIC, &t), "clock");
+    return (uint64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+
+static void toggle(int enabled, const char *ctl, const char *ack, const char *message)
+{
+    if (!enabled) return;
+    FILE *f = fopen(ctl, "w");
+    require(f && fputs(message, f) >= 0 && !fclose(f), "perf control");
+    char response[5];
+    f = fopen(ack, "r");
+    require(f && fread(response, 1, 5, f) == 5 && !memcmp(response, "ack\n", 5)
+            && !fclose(f), "perf acknowledgement");
+}
+
+static int selected(Row row, unsigned i)
+{
+    switch (row) {
+    case VOICE_PROTECT: case VOICE_OPEN: return i < RTP && voice(i);
+    case VIDEO_PROTECT: case VIDEO_OPEN: return i < RTP && !voice(i);
+    case JITTER_OPEN: return i < RTP;
+    case RTCP_PROTECT: case RTCP_OPEN: return i >= RTP;
+    }
+    exit(1);
+}
+
+static void run(const char *op, Profile p, const Packet *plain, const char *ctl, const char *ack)
+{
+    static const char *names[] = {"voice-protect", "video-protect", "voice-open", "video-open",
+                                  "jitter-open", "rtcp-protect", "rtcp-open"};
+    Row row = VOICE_PROTECT;
+    while (row <= RTCP_OPEN && strcmp(op, names[row])) row++;
+    require(row <= RTCP_OPEN, "unknown operation");
+    int opening = strstr(op, "-open") != NULL;
+    Packet *wires = opening ? seal(p, plain) : NULL;
+    Packet *buffers = calloc(COUNT, sizeof *buffers);
+    unsigned *order = calloc(COUNT, sizeof *order);
+    require(buffers && order, "allocate row");
+    unsigned count = 0, total = 0;
+    for (unsigned j = 0; j < COUNT; j++) {
+        unsigned i = row == JITTER_OPEN ? arrival(j) : j;
+        if (!selected(row, i)) continue;
+        order[count] = i;
+        total += plain[i].len;
+        buffers[count++] = opening ? copy(wires[i]) : i >= RTP ? copy(plain[i]) : blank(plain[i].len);
+    }
+    srtp_t s = keyed(p);
+    int counted = ctl && !access(ctl, F_OK);
+    toggle(counted, ctl, ack, "enable\n");
+    uint64_t start = now();
+    switch (row) {
+    case VOICE_PROTECT: case VIDEO_PROTECT:
+        for (unsigned j = 0; j < count; j++) {
+            Packet src = plain[order[j]];
+            buffers[j].len = src.len;
+            memcpy(buffers[j].data, src.data, src.len);
+            success(srtp_protect(s, buffers[j].data, &buffers[j].len), j);
+        }
+        break;
+    case VOICE_OPEN: case VIDEO_OPEN: case JITTER_OPEN:
+        for (unsigned j = 0; j < count; j++)
+            success(srtp_unprotect(s, buffers[j].data, &buffers[j].len), j);
+        break;
+    case RTCP_PROTECT:
+        for (unsigned j = 0; j < count; j++)
+            success(srtp_protect_rtcp(s, buffers[j].data, &buffers[j].len), j);
+        break;
+    case RTCP_OPEN:
+        for (unsigned j = 0; j < count; j++)
+            success(srtp_unprotect_rtcp(s, buffers[j].data, &buffers[j].len), j);
+        break;
+    }
+    uint64_t ns = now() - start;
+    toggle(counted, ctl, ack, "disable\n");
+    if (opening) {
+        for (unsigned j = 0; j < count; j++) {
+            Packet want = plain[order[j]];
+            require(want.len == buffers[j].len && !memcmp(want.data, buffers[j].data, want.len),
+                    "row plaintext");
+        }
+    }
+    char hash[65];
+    digest(buffers, count, hash);
+    printf("{\"packets\":%u,\"bytes\":%u,\"digest\":\"%s\",\"kernel_ns\":%" PRIu64 "}\n",
+           count, total, hash, ns);
+    success(srtp_dealloc(s), 0);
+    for (unsigned j = 0; j < count; j++) free(buffers[j].data);
+    if (wires) for (unsigned i = 0; i < COUNT; i++) free(wires[i].data);
+    free(wires);
+    free(buffers);
+    free(order);
 }
 
 int main(int argc, char **argv)
 {
-    require_status(srtp_init(), "srtp_init");
-    if (argc > 1 && strcmp(argv[1], "check") == 0) {
-        char digest[3][65]; uint64_t bytes[3], guards[3];
-        profile_check(GCM128, digest[0], &bytes[0], &guards[0]);
-        profile_check(GCM256, digest[1], &bytes[1], &guards[1]);
-        profile_check(CM, digest[2], &bytes[2], &guards[2]);
-        printf("{\"packets\":196608,\"bytes\":%" PRIu64 ",\"digest\":\"%s:%s:%s\",\"guard\":\"%" PRIu64 "\",\"rejects\":1545}\n",
-               bytes[0] + bytes[1] + bytes[2], digest[0], digest[1], digest[2], guards[0] + guards[1] + guards[2]);
-        return 0;
+    require(argc == 3 || argc == 5, "peer OP PROFILE [CTL ACK]");
+    success(srtp_init(), 0);
+    require(srtp_get_version() == 0x02080003, "expected libsrtp 2.8.3");
+    Profile p = !strcmp(argv[2], "gcm128") ? GCM128 : !strcmp(argv[2], "gcm256") ? GCM256 : CM80;
+    require(p != CM80 || !strcmp(argv[2], "cm80"), "unknown profile");
+    int checking = !strcmp(argv[1], "check");
+    FILE *reply = checking ? fopen("peer.wire", "r+b") : NULL;
+    FILE *input = checking ? fopen("hirsel.wire", "rb") : NULL;
+    Packet *plain = generate();
+    if (checking) {
+        Packet *wires = seal(p, plain);
+        verify(argv[2], p, plain, wires, input, reply);
+        for (unsigned i = 0; i < COUNT; i++) free(wires[i].data);
+        free(wires);
+    } else {
+        run(argv[1], p, plain, argc == 5 ? argv[3] : NULL, argc == 5 ? argv[4] : NULL);
     }
-    if (argc >= 5 && strcmp(argv[1], "run") == 0) {
-        Profile p = strcmp(argv[2], "aes128-gcm") == 0 ? GCM128 :
-                    (strcmp(argv[2], "aes256-gcm") == 0 ? GCM256 : CM);
-        run(p, argv[3], strtoull(argv[4], NULL, 10), argc > 5 ? argv[5] : NULL,
-            argc > 6 ? argv[6] : NULL);
-        return 0;
-    }
-    fprintf(stderr, "usage: peer check | peer run PROFILE OP ROUNDS [perf.ctl perf.ack]\n");
-    return 2;
+    for (unsigned i = 0; i < COUNT; i++) free(plain[i].data);
+    free(plain);
+    success(srtp_shutdown(), 0);
+    return 0;
 }
