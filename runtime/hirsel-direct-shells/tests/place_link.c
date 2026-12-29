@@ -488,10 +488,12 @@ static void confirmed(Word id, Word slot, const void *claim, Word n) {
     assert(word(data + 21) == n && (!n || !memcmp(data + 29, claim, n)));
 }
 
+static Word target_generation = GENERATION;
+
 static void bound_frame(const unsigned char *data, int op, Word id, Word slot, Word fence, uint32_t max) {
     assert(data[0] == op && word(data + 1) == id && word(data + 9) == slot);
     assert(word32(data + 17) && word32(data + 17) <= max);
-    assert(word(data + 21) == GENERATION && !memcmp(data + 29, birth, 41));
+    assert(word(data + 21) == target_generation && !memcmp(data + 29, birth, 41));
     assert(word(data + 70) == GRANT && word(data + 78) == fence);
 }
 
@@ -783,17 +785,19 @@ static uint8_t calls(Word ctx, Word cfg, Word ignored) {
     put(claim + 69, 1);
     put(claim + 77, 4);
     memcpy(claim + 85, "docs", 4);
-    for (int i = 0; i < 2; ++i) {
-        authority(++id, GENERATION + !i, i ? other : birth, 1, 1, 60000, 1);
-        assert(tag(call(ctx, opened, 0, 1000, &out)) == 5);
-        confirmed(id, 3, claim, sizeof claim);
-        silent();
-    }
-    authority(++id, GENERATION, birth, 1, 1, 60000, 1);
+    authority(++id, GENERATION, other, 1, 1, 60000, 1);
+    assert(tag(call(ctx, opened, 0, 1000, &out)) == 5);
+    confirmed(id, 3, claim, sizeof claim);
+    silent();
+    // An App keeps its Places in one member's namespace, so the answer may name another
+    // generation than this stream's. Calls carry the one it names.
+    target_generation = GENERATION + 1;
+    authority(++id, target_generation, birth, 1, 1, 60000, 1);
     call_reply(++id, 0, NULL, 0);
     assert(!tag(call(ctx, opened, 0, 1000, &out)));
     confirmed(id - 1, 3, claim, sizeof claim);
     called(id, 3, 1, 1000, 0);
+    target_generation = GENERATION;
 
     task = begin(ctx, &a);
     called(++id, 1, 5, 10000, 0);

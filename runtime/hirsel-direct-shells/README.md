@@ -1100,7 +1100,9 @@ the parent's binding, u32 rights, u32 credits and the absolute u64 deadline
 in Unix milliseconds (zero adds no deadline). Renewal repeats the scope's
 own binding with all three limits zero. Answers use opcode 128 with the
 id, a u8 status and a payload. A confirmation's payload is the binding, u32
-rights, u32 validity_ms and u32 credits. No frame names the caller. The
+rights, u32 validity_ms and u32 credits. An entry claim carries the generation bound to
+the handle. The binding that answers it has the same birth, in the generation that holds
+the target, and every later frame repeats that binding. No frame names the caller. The
 launcher stamps it from the attachment and must check the grant and fence on
 every frame.
 

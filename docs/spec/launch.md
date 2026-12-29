@@ -4079,8 +4079,10 @@ serves every direction of a call. The operator grants one with
 `Ref(parameter: "vendor", entry: "complete")`, and a program with a `Places` grant that
 allows `Refer` makes one with `places.ref(p, generation, birth, entry)`. Making a `Ref`
 sends nothing. Its first use confirms the claim, so a wrong entry, codec or birth answers
-there. A `Ref` never moves to the newer birth of a key that was removed and created again:
-it answers `Gone`.
+there. `generation` is always the one bound to `p`. An App keeps its Places in one member's
+namespace, and the host finds that namespace from the configuration `p` names, so every
+member and installed command calls the App's Places the same way. A `Ref` never moves to the
+newer birth of a key that was removed and created again: it answers `Gone`.
 
 After an upgrade the superseded release still answers the requests it accepted. Until it
 ends it confirms references through its own release's `Places` parameters, under the class's
