@@ -771,7 +771,7 @@
 
 .section .text.task_list_new
     # Allocates 32-byte list header [data=0, len=0, cap=0, charge=0] with 0 logical charge.
-    # The runtime clears every block it hands out, here and in the functions below.
+    # Both imports clear the block, so its four words are already zero.
     sub rsp, 56
     mov rdi, r14
     mov esi, 32
