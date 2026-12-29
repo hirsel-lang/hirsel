@@ -74,11 +74,11 @@ The [raw readings](measurements.tsv) were collected on 2026-12-29 on
 bazelbox-05, an Intel Core i9-13900 with Linux 7.0.0-22 and perf 7.0.14,
 using the shared kit `243a7f4e4a1d` and rustc 1.99.0. The binary SHA-256
 values were
-`ec31c3d75032687e8da6908f97a86b0a37b0c68dd9b8ce6e39a77c5beee46f3d` (Hirsel)
+`654d9b635635838dcbf6da66a76fedb1bc19c8abc98ddf1a08f282159bf38bac` (Hirsel)
 and `cae619ea428ab29695fad2fdb5492721706fbc1f83e7b87690c2ec4edf355f35` (peer).
 
-Both engines ran on CPU 8, a performance core. The box was shared: load1
-was 40 at the start and 38 at the end, the sibling was not reserved and the
+Both engines ran on CPU 10, a performance core. The box was shared: load1
+was 3.5 at the start and 3.4 at the end, the sibling was not reserved and the
 governor was `powersave`. Read the cycle ratios as paired comparisons and
 the instruction counts as the stable figure. Both hardware events ran at
 100% on cpu_core. Instructions and cycles are user-mode counts. Branch and
@@ -89,10 +89,10 @@ Each engine's median is the total per row. Ratios divide Hirsel by Rust.
 
 | Row | Hirsel cycles | Rust cycles | Ratio | Hirsel instructions | Rust instructions | Ratio |
 |---|---:|---:|---:|---:|---:|---:|
-| compile | 181,108,690 | 302,388,507 | 0.599 | 348,176,930 | 359,821,697 | 0.968 |
-| check | 353,501,077 | 138,066,461 | 2.560 | 917,454,336 | 290,938,850 | 3.153 |
-| deep-ref | 171,827,202 | 73,412,584 | 2.341 | 484,345,536 | 168,709,353 | 2.871 |
-| drop | 28,515,464 | 33,422,104 | 0.853 | 22,399,553 | 55,183,898 | 0.406 |
+| compile | 124,403,211 | 179,010,845 | 0.695 | 355,734,370 | 359,828,157 | 0.989 |
+| check | 103,012,551 | 89,875,285 | 1.146 | 498,907,482 | 291,004,858 | 1.714 |
+| deep-ref | 49,585,551 | 43,794,168 | 1.132 | 260,339,613 | 169,360,955 | 1.537 |
+| drop | 27,592,643 | 25,965,482 | 1.063 | 24,054,983 | 55,183,883 | 0.436 |
 
 ## Where the time goes
 
@@ -102,10 +102,19 @@ whether a whole branch accepts any value of one type. Small name sets
 compare bytes in place of hashing, and patterns of the form `^literal`
 compare a prefix.
 
-Samples taken only between enable and disable put 23% of `check` in the
-object member pass and 13% in the pass over the instance before validation.
-That pass refuses duplicate names and oversized decimal exponents and charges
-the work budget. The peer has no counterpart to it.
+The peer times `is_valid`, which gives a verdict and no reason. The Hirsel
+rows time its counterpart `conforms`, in [judge.hirsel](hirsel/judge.hirsel).
+It visits each value once with its subschema, and on the way refuses
+duplicate names and oversized decimal exponents and charges the work budget.
+A value it cannot settle goes to `check`, which reads the instance first,
+then evaluates it and gives the path and reason of the first violation.
+Setup and the package tests require both to agree on every case that does not
+assert a format, and on every bound.
+
+Timing `check` in these rows cost 1.84 times the instructions in `check` and
+1.86 times in `deep-ref`. Samples taken only between enable and disable now
+put 36% of the `check` row in the object member pass and 8% in the pattern
+automaton.
 
 ### Isolated compiler issue
 

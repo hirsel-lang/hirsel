@@ -102,6 +102,7 @@ type Value: shareable + send =
 // `quick` is the subschema that `passes` may judge a member with, after `hop` references.
 type Name: shareable + send {
     text: String,
+    key: Key,
     child: Option[u64],
     quick: u64,
     hop: u64,
@@ -130,6 +131,9 @@ type Split: shareable + send {
     names: List[String],
     marks: u64,
     guards: List[Option[Guard]],
+    // The place of each name in `Node.names` of the subschema that holds the split, or none when
+    // one is missing there.
+    homes: List[u64],
 }
 
 // What one object shows every guard of a split: the names it has and the ordinal of the member
@@ -154,6 +158,10 @@ type Node: shareable + send {
     tag: bool,
     // The strings that a lone `const` or `enum` accepts.
     texts: List[String],
+    // The same strings when none is longer than 16 bytes.
+    words: List[Key],
+    // Whether it would be a leaf without its `format`.
+    easy: bool,
     // Whether a `pattern` with a table is all that keeps it from being a leaf, and the units that
     // a search of a short string costs.
     worded: bool,
@@ -244,6 +252,8 @@ pub opaque type Schema: shareable + send {
     patterns: List[Pattern],
     depth: u64,
     work: u64,
+    // Whether every subschema names at most 64 members, so that their places are bits of a word.
+    placed: bool,
 }
 
 type Pending {
@@ -852,6 +862,8 @@ fn blank() -> Node {
         leaf: false,
         tag: false,
         texts: list.new(),
+        words: list.new(),
+        easy: false,
         worded: false,
         fee: 0,
         quick: U64_MAX,
@@ -1335,7 +1347,13 @@ fn keyword(
                     let name = text.as_string(m.key)
                     list.push(
                         mut node.names,
-                        Name(text: string.from(name), child: Some(child), quick: U64_MAX, hop: 0),
+                        Name(
+                            text: string.from(name),
+                            key: key_of(name),
+                            child: Some(child),
+                            quick: U64_MAX,
+                            hop: 0,
+                        ),
                     )
                 }
             }
@@ -1436,6 +1454,13 @@ fn alone(mut node: Node) {
             node.ranges = ranges(limits)
         }
     }
+    for word in texts {
+        if string.byte_len(word) > 16 {
+            list.clear(mut node.words)
+            break
+        }
+        list.push(mut node.words, key_of(word))
+    }
     node.texts = take texts
 }
 
@@ -1464,7 +1489,10 @@ fn name_place(mut node: Node, name: String) -> u64 {
     if place != U64_MAX {
         return place
     }
-    list.push(mut node.names, Name(text: string.from(name), child: None, quick: U64_MAX, hop: 0))
+    list.push(
+        mut node.names,
+        Name(text: string.from(name), key: key_of(name), child: None, quick: U64_MAX, hop: 0),
+    )
     if !map.is_empty(node.places) {
         map.insert(mut node.places, string.from(name), next)
     } else if next == FEW_NAMES {
@@ -1558,6 +1586,7 @@ fn build(x: std.json.Json, mut c: Compiler, level: u64) -> Result[u64, Invalid] 
         && node.pattern == None
         && option.is_none(node.format)
         && option.is_none(node.multiple)
+    node.easy = node.bare && node.pattern == None && option.is_none(node.multiple)
     if node.leaf {
         node.ranges = ranges(node)
     }
@@ -1670,21 +1699,29 @@ fn guard(nodes: List[Node], at: u64, mut split: Split) -> Option[Guard] {
     Some(take out)
 }
 
-fn split(nodes: List[Node], branches: List[u64]) -> Option[Split] {
+fn split(nodes: List[Node], holder: u64, branches: List[u64]) -> Option[Split] {
     if list.len(branches) < 2 {
         return None
     }
-    let mut out = Split(names: list.new(), marks: 0, guards: list.new())
+    let mut out = Split(names: list.new(), marks: 0, guards: list.new(), homes: list.new())
     for at in branches {
         let found = guard(nodes, at, mut out)
         list.push(mut out.guards, take found)
+    }
+    for name in out.names {
+        let place = among(nodes[holder].names, name)
+        if place == U64_MAX {
+            list.clear(mut out.homes)
+            break
+        }
+        list.push(mut out.homes, place)
     }
     Some(take out)
 }
 
 // The subschema that `passes` may judge a value with in place of `child`, and the applications
 // that lead to it.
-fn judge(nodes: List[Node], child: u64) -> (u64, u64) {
+fn shortcut(nodes: List[Node], child: u64) -> (u64, u64) {
     let mut at = child
     let mut hop = 0u64
     if nodes[child].alias {
@@ -1692,7 +1729,7 @@ fn judge(nodes: List[Node], child: u64) -> (u64, u64) {
         hop = 1
     }
     let node = view nodes[at]
-    if node.leaf || node.worded || !list.is_empty(node.texts) || !list.is_empty(node.ranges) {
+    if node.easy || node.worded || !list.is_empty(node.texts) || !list.is_empty(node.ranges) {
         (at, hop)
     } else {
         (U64_MAX, 0)
@@ -1734,9 +1771,11 @@ pub fn compile(schema: std.json.Json, bounds: Bounds) -> Result[Schema, Invalid]
         c.nodes[at].target = Some(target)
         c.nodes[at].bare = false
         c.nodes[at].leaf = false
+        c.nodes[at].easy = false
         c.nodes[at].tag = false
         c.nodes[at].worded = false
         c.nodes[at].texts = list.new()
+        c.nodes[at].words = list.new()
         c.nodes[at].ranges = list.new()
         i += 1
     }
@@ -1744,27 +1783,32 @@ pub fn compile(schema: std.json.Json, bounds: Bounds) -> Result[Schema, Invalid]
     while i < list.len(c.nodes) {
         for j in 0 .. list.len(c.nodes[i].names) {
             if let Some(child) = c.nodes[i].names[j].child {
-                let (quick, hop) = judge(c.nodes, child)
+                let (quick, hop) = shortcut(c.nodes, child)
                 c.nodes[i].names[j].quick = quick
                 c.nodes[i].names[j].hop = hop
             }
         }
         if let Some(child) = c.nodes[i].items {
-            let (quick, hop) = judge(c.nodes, child)
+            let (quick, hop) = shortcut(c.nodes, child)
             c.nodes[i].quick = quick
             c.nodes[i].hop = hop
         }
-        let any = split(c.nodes, c.nodes[i].any_of)
-        let one = split(c.nodes, c.nodes[i].one_of)
+        let any = split(c.nodes, i, c.nodes[i].any_of)
+        let one = split(c.nodes, i, c.nodes[i].one_of)
         c.nodes[i].any_split = take any
         c.nodes[i].one_split = take one
         i += 1
+    }
+    let mut placed = true
+    for node in c.nodes {
+        placed = placed && list.len(node.names) <= 64
     }
     Ok(Schema(
         nodes: replace(mut c.nodes, list.new()),
         patterns: replace(mut c.patterns, list.new()),
         depth,
         work: bounds.work,
+        placed,
     ))
 }
 
@@ -2825,6 +2869,10 @@ fn apply(
     evaluate(s, at, x, mut marks, format, mut run, level)
 }
 
+fn running(work: u64) -> Run {
+    Run(path: string.new(), left: work, quiet: 0, reason: string.new(), met: 0, scratch: list.new())
+}
+
 /// JS-1. Applies a compiled schema to one value and reports the first error (JS-8).
 /// `format` decides every `format` keyword; with `None` they accept every string (JS-6).
 pub fn check(
@@ -2832,14 +2880,7 @@ pub fn check(
     value: std.json.Json,
     format: Option[scoped fn(String, String) -> bool],
 ) -> Result[(), Failure] {
-    let mut run = Run(
-        path: string.new(),
-        left: schema.work,
-        quiet: 0,
-        reason: string.new(),
-        met: 0,
-        scratch: list.new(),
-    )
+    let mut run = running(schema.work)
     let found = scan(value, mut run.path, mut run.left)
     match take found {
         Clean => {},
