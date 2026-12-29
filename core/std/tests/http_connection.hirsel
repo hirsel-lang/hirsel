@@ -1666,6 +1666,521 @@ fn http_stream_lease(tasks: Tasks) waits {
     network.simulated(tasks, stream_lease)
 }
 
+fn stream_notice(take message: std.stream.Delivery) -> std.stream.Delivery noalloc {
+    take message
+}
+
+@test
+fn stream_watch_zero_period_advances_and_preserves_pre_head(tasks: Tasks) waits {
+    let (c, take h) = provide.clock(0, 0)
+    let mut hand = take h
+    let (to, ticks): (Sender[std.stream.Delivery], Receiver[std.stream.Delivery]) = channel.new(2)
+    let alarm = std.stream_watch.spawn_alarm(tasks, c, 0, 0, 1500000, take to, stream_notice)
+    for at in [1000000u64, 1500000u64, 2000000u64] {
+        assert(clock.idle(mut hand) == Some(at))
+        clock.advance_to(mut hand, at)
+        let Ok(Tick) = channel.receive(ticks) else {
+            fail("missing alarm tick")
+        }
+    }
+    let _ = std.task.cancel_join(take alarm)
+}
+
+fn approve_stream_until(take asks: Receiver[std.stream_watch.Probe], c: Clock, end: u64) waits {
+    while let Ok(Probe(key: _, reply)) = channel.receive(asks) {
+        let _ = channel.try_send(reply, host.mono_ns(c) < end)
+    }
+}
+
+type StreamDesks: key = LeftDesk | RightDesk | SameDesk | SeparateDesks
+
+fn answer_stream_probe(
+    requests: Receiver[std.stream_watch.Probe],
+    until: Until,
+    allowed: bool,
+) waits {
+    let Ok(Probe(key: _, reply)) = channel.receive_until(requests, until) else {
+        fail("missing authority probe")
+    }
+    result.unwrap(channel.send(reply, allowed))
+}
+
+@test
+fn stream_watch_both_keeps_a_desk_and_rechecks_independent_authorities(
+    tasks: Tasks,
+    c: Clock,
+) waits {
+    for arrangement in [LeftDesk, RightDesk, SameDesk, SeparateDesks] {
+        let (watch_clock, take h) = provide.clock(0, 0)
+        let mut hand = take h
+        let (
+            a,
+            first,
+        ): (Sender[std.stream_watch.DeskNote], Receiver[std.stream_watch.DeskNote]) = channel.new(2)
+        let (
+            b,
+            second,
+        ): (Sender[std.stream_watch.DeskNote], Receiver[std.stream_watch.DeskNote]) = channel.new(2)
+        let (
+            ask,
+            requests,
+        ): (Sender[std.stream_watch.Probe], Receiver[std.stream_watch.Probe]) = channel.new(4)
+        let (
+            ask_other,
+            others,
+        ): (Sender[std.stream_watch.Probe], Receiver[std.stream_watch.Probe]) = channel.new(1)
+        let left = if arrangement == RightDesk {
+            None
+        } else {
+            Some(channel.sender(a))
+        }
+        let right = if arrangement == LeftDesk {
+            None
+        } else if arrangement == SameDesk {
+            Some(channel.sender(a))
+        } else {
+            Some(channel.sender(b))
+        }
+        let check = std.stream_watch.both(
+            Some(std.stream_watch.release_guard(ask, b"a", left)),
+            Some(std.stream_watch.release_guard(ask_other, b"b", right)),
+        )
+        let (to, ended): (Sender[()], Receiver[()]) = channel.new(1)
+        let alarm = option
+            .unwrap(std.stream_watch.guard_alarm(tasks, watch_clock, None, check, to, ()))
+        let until = At(c, after_ms(host.mono_ns(c), 1000))
+        let one = if arrangement == RightDesk {
+            channel.receive_until(second, until)
+        } else {
+            channel.receive_until(first, until)
+        }
+        let Ok(Rest(take held)) = take one else {
+            fail("missing first desk entry")
+        }
+        let two = if arrangement == RightDesk {
+            channel.receive_until(second, until)
+        } else {
+            channel.receive_until(first, until)
+        }
+        let Ok(Rest(take other)) = take two else {
+            fail("missing second desk entry")
+        }
+        answer_stream_probe(requests, until, true)
+        answer_stream_probe(others, until, true)
+        assert(result.is_err(channel.try_receive(ended)))
+        if arrangement == SeparateDesks {
+            assert(clock.idle(mut hand) == Some(100000000u64))
+            clock.advance_to(mut hand, 100000000)
+            answer_stream_probe(requests, until, true)
+            answer_stream_probe(others, until, false)
+            assert(result.is_ok(channel.receive_until(ended, until)))
+            let _ = take other
+        } else {
+            let _ = take other
+            assert(result.is_ok(channel.receive_until(ended, until)))
+        }
+        result.unwrap(task.join(take alarm))
+        let _ = take held
+    }
+}
+
+fn stream_test_owner() {}
+
+fn stage_stream(
+    req: std.http.Request,
+    _scratch: Region,
+    mut _out: std.http.Responder,
+    staged: Sender[std.stream.Spec],
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let room = std.stream.Bounds(event_max: 128, producer_bytes: 4096, producer_steps: 256)
+    let spec = if std.http.query(req) == b"managed" {
+        std.stream.spec_managed(req, 0u64, stream_test_owner, 65536, None, None)?
+    } else if std.http.query(req) == b"bounds" {
+        let top = 18446744073709551615u64
+        for (
+            size,
+            budget,
+        ) in [(1u64, top - 287), (1u64, top), (top / 3 + 1, top - 288), (top / 3, top - 288)] {
+            let limits = std.stream.Bounds(
+                event_max: size,
+                producer_bytes: budget,
+                producer_steps: 256,
+            )
+            let Error(InvalidStream) = std.stream.spec(req, 200, limits, 0u64, stream_items) else {
+                return Error(InvalidStream)
+            }
+        }
+        let fits = std.stream.Bounds(event_max: 1, producer_bytes: top - 288, producer_steps: 256)
+        let _ = std.stream.spec_contextual(req, 200, fits)?
+        std.stream.spec(req, 200, room, 0u64, stream_items)?
+    } else {
+        std.stream.spec_contextual(req, 200, room)?
+    }
+    result.unwrap(channel.send(staged, take spec))
+    Ok(Reply(std.http.response(200, b"", true)?))
+}
+
+fn stream_fixture_server(
+    take listener: Listener,
+    c: Clock,
+    tasks: Tasks,
+    take staged: Sender[std.stream.Spec],
+) waits {
+    let mut cfg = stop_config()
+    cfg.handler_bytes = 32768
+    let mut routes: std.router.Builder[Sender[std.stream.Spec]] = std.router.builder()
+    result.unwrap(std.router.add_tagged(mut routes, "GET", "/", 1, std.router.raw(stage_stream)))
+    let mut listeners: List[Listener] = list.new()
+    list.push(mut listeners, take listener)
+    result
+        .unwrap(std.http.serve_with_factory(
+        take listeners,
+        c,
+        tasks,
+        discard_diagnostics(),
+        take cfg,
+        result.unwrap(std.router.build(take routes)),
+        1024,
+        fn() -> Sender[std.stream.Spec] {
+            channel.sender(staged)
+        },
+        None,
+    ))
+}
+
+fn stream_fixture(n: Net, c: Clock, tasks: Tasks, kind: String) -> std.stream.Spec waits {
+    let (listener, addr) = result.unwrap(host.listen(n, net.localhost(0), 2))
+    let (staged, specs): (Sender[std.stream.Spec], Receiver[std.stream.Spec]) = channel.new(1)
+    let server = task.spawn(
+        tasks,
+        bytes 1048576,
+        take listener,
+        c,
+        tasks,
+        take staged,
+        stream_fixture_server,
+    )
+    let raw = "GET /?\(kind) HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"
+    assert(route_wire(n, c, addr, string.as_bytes(raw), 200, "0", "", b""))
+    let _ = std.task.cancel_join(take server)
+    result.unwrap(channel.receive(specs))
+}
+
+fn stream_bounds(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+    let mut spec = stream_fixture(n, c, tasks, "bounds")
+    let mut value: Bytes = list.with_capacity(224)
+    list.fill(mut value, 224, b'x')
+    result.unwrap(std.stream.header(mut spec, b"X-Long", take value))
+    let mut out: Bytes = list.with_capacity(512)
+    let mut cache = std.http_writer.date_cache()
+    if let Error(
+        HeadTooLarge(n_bytes),
+    ) = std.stream.prepare(mut out, take spec, c, 1, false, 0, after_ms(0, 500), true, mut cache) {
+        return n_bytes == list.len(out) && n_bytes > 256
+    }
+    false
+}
+
+@test
+fn stream_admission_checks_arithmetic_and_head_space(tasks: Tasks) waits {
+    network.simulated_uncut(tasks, stream_bounds)
+}
+
+type StreamTrial: key + send =
+    LeaseLoss
+    | InFlightLoss
+    | ReadLoss
+    | ExpiryLoss
+    | LateCommit
+    | HeadRevoked
+    | HeadFirst
+    | AuthFirst
+    | AuthTie
+    | PrefixBlocked
+    | SuffixBlocked
+    | TerminalRevoked
+    | FirstFailure
+
+type StreamDriver: send {
+    trial: StreamTrial,
+    started: Sender[()]
+}
+
+fn one_then_stall(mut index: u64) -> Result[Option[Bytes], Capacity] waits {
+    if index == 0 {
+        return next_stream_item(mut index)
+    }
+    stalled_item(mut index)
+}
+
+fn begin_stream(take seed: std.stream.Seed, _c: Clock, take driver: StreamDriver) waits {
+    result.unwrap(channel.send(driver.started, ()))
+    if driver.trial == InFlightLoss {
+        std.stream.produce_owned(take seed, 0u64, one_then_stall)
+    } else {
+        std.stream.produce_owned(take seed, 0u64, next_stream_item)
+    }
+}
+
+fn managed_trial(trial: StreamTrial) -> bool noalloc {
+    trial == PrefixBlocked
+        || trial == SuffixBlocked
+        || trial == TerminalRevoked
+        || trial == FirstFailure
+}
+
+fn run_stream_trial(take work: std.stream.Work, take driver: StreamDriver) waits {
+    let trial = driver.trial
+    if !managed_trial(trial) {
+        std.stream.drive_contextual(take work, take driver, begin_stream)
+        return
+    }
+    let (c, _, _, _, _, _) = std.stream.managed_timing(work)
+    let (to, events): (Sender[std.stream.Delivery], Receiver[std.stream.Delivery]) = channel.new(8)
+    let active = option
+        .unwrap(std.stream.start_managed(take work, stream_test_owner, to, stream_notice))
+    let Ok(Staged(..)) = channel.receive(events) else {
+        fail("writer did not stage")
+    }
+    if trial == FirstFailure {
+        std.stream.managed_failure(active, result.unwrap(std.http.response(403, b"", true)), None)
+    } else {
+        let write: std.http.BodyWriter = fn(
+            mut _scratch: Bytes,
+            flush: scoped fn(Bytes) -> bool waits,
+        ) -> bool waits {
+            flush(b"x")
+        }
+        let event = std.stream.MeasuredEvent(length: 1, body: take write, gate: None)
+        assert(std.stream.managed_offer(active, take event, after_ms(host.mono_ns(c), 500), true))
+    }
+    while let Ok(take message) = channel.receive(events) {
+        if let Sent(EndSent) | WriteFailed = message {
+            break
+        }
+        if let Sent(ItemSent) = message {
+            host.sleep_until(c, after_ms(host.mono_ns(c), 40))
+            std.stream.managed_terminal(active, after_ms(host.mono_ns(c), 500))
+        }
+    }
+    std.stream.finish_managed(take active)
+}
+
+fn serve_stream_trial(take transport: std.stream.Transport, take driver: StreamDriver) waits {
+    let causes = std.stream.serve(take transport, Some(take driver), run_stream_trial)
+    assert(option.is_none(causes))
+}
+
+fn exercise_stream(n: Net, c: Clock, tasks: Tasks, trial: StreamTrial) waits {
+    let managed = managed_trial(trial)
+    let lease_cut = trial == LeaseLoss || trial == InFlightLoss
+    let spec = stream_fixture(
+        n,
+        c,
+        tasks,
+        if managed {
+            "managed"
+        } else {
+            "raw"
+        },
+    )
+    let start = host.mono_ns(c)
+    let until = At(c, after_ms(start, 900))
+    let version = if trial == AuthFirst || trial == AuthTie {
+        0u8
+    } else {
+        1u8
+    }
+    let mut out: Bytes = list.with_capacity(256)
+    let mut cache = std.http_writer.date_cache()
+    let pre_head = after_ms(
+        start,
+        if trial == HeadFirst {
+            20u64
+        } else if trial == AuthTie {
+            50u64
+        } else {
+            400u64
+        },
+    )
+    let mut offer = result
+        .unwrap(std.stream.prepare(
+        mut out,
+        take spec,
+        c,
+        version,
+        false,
+        start,
+        pre_head,
+        true,
+        mut cache,
+    ))
+    let (
+        desk,
+        notes,
+    ): (Sender[std.stream_watch.DeskNote], Receiver[std.stream_watch.DeskNote]) = channel.new(1)
+    let (
+        ask,
+        requests,
+    ): (Sender[std.stream_watch.Probe], Receiver[std.stream_watch.Probe]) = channel.new(4)
+    let deny = if trial == ExpiryLoss || trial == LateCommit {
+        1000u64
+    } else {
+        20u64
+    }
+    let reader = task.spawn(
+        tasks,
+        bytes 4096,
+        take requests,
+        c,
+        after_ms(start, deny),
+        approve_stream_until,
+    )
+    if trial == AuthFirst || trial == AuthTie || trial == HeadFirst {
+        offer.expires_at_ms = Some(host.wall_ms(c) + 50)
+    } else if trial == FirstFailure {
+        offer.chunked = false
+    } else if !lease_cut && trial != ReadLoss {
+        offer.guard = Some(std.stream_watch.release_guard(ask, b"key", Some(channel.sender(desk))))
+    }
+    let (take listening, addr) = result.unwrap(host.listen(n, net.localhost(0), 2))
+    let mut listener = take listening
+    let (input, output) = net.split(result.unwrap(host.connect(n, addr, until)))
+    let mut rx = take input
+    let mut tx = take output
+    let (socket, _) = result.unwrap(host.accept(mut listener, until))
+    let (half, take peer) = net.split(take socket)
+    let mut writer = take peer
+    let free = match trial {
+        HeadRevoked | HeadFirst | AuthFirst | AuthTie | LateCommit => 0u64,
+        LeaseLoss | InFlightLoss | ReadLoss | ExpiryLoss | PrefixBlocked => offer.head_len,
+        SuffixBlocked => offer.head_len + 4,
+        TerminalRevoked | FirstFailure => 4096u64,
+    }
+    let mut pad: Bytes = list.with_capacity(4096)
+    list.fill(mut pad, 4096 - free, b'-')
+    assert(client_send(mut writer, pad, until))
+    let job = std.stream.Transport(
+        transport: std.stream.Transfer(
+            reader: take half,
+            writer: take writer,
+            offer: take offer,
+            buffered: 0,
+            clock: c,
+            out_cap: 256,
+            pipeline_max: 0,
+            write_ms: 500,
+            retry_after_s: None,
+            linger_ms: 5,
+            heartbeat_ms: 10,
+            lease: result.unwrap(std.stream.lease(
+                if lease_cut {
+                    20u64
+                } else {
+                    500u64
+                },
+            )),
+        ),
+        tasks,
+        control: None,
+    )
+    let (started, calls): (Sender[()], Receiver[()]) = channel.new(1)
+    let server = task.spawn(
+        tasks,
+        bytes 1048576,
+        take job,
+        StreamDriver(trial, started: take started),
+        serve_stream_trial,
+    )
+    host.sleep_until(c, after_ms(start, 5))
+    if trial == ReadLoss {
+        assert(client_send(mut tx, b"!", until))
+    }
+    if trial == LateCommit || trial == ExpiryLoss {
+        let Ok(Rest(take entry)) = channel.receive_until(notes, until) else {
+            fail("guard did not rest")
+        }
+        let _ = take entry
+    }
+    let mut raw: Bytes = list.with_capacity(8192)
+    if trial == LateCommit {
+        host.sleep_until(c, after_ms(start, 10))
+        assert(result.unwrap(host.recv_bounded(mut rx, mut raw, 1, until)) == 1)
+    }
+    host.sleep_until(
+        c,
+        after_ms(
+            start,
+            if trial == LateCommit {
+                15u64
+            } else {
+                125u64
+            },
+        ),
+    )
+    assert(client_end(mut rx, mut raw, until))
+    result.unwrap(task.join(take server))
+    let _ = std.task.cancel_join(take reader)
+    assert(list.slice(raw, 0, list.len(pad)) == pad)
+    let wire = list.slice(raw, list.len(pad), list.len(raw))
+    let mut h = std.http1.head()
+    assert(std.http1.response(wire, mut h) == Complete)
+    assert(
+        result.is_ok(channel.try_receive(calls))
+            == (lease_cut || trial == ReadLoss || trial == ExpiryLoss),
+    )
+    let body = list.slice(wire, h.end, list.len(wire))
+    match trial {
+        AuthFirst
+            | AuthTie => assert(
+            wire == b"HTTP/1.0 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+        ),
+        HeadFirst => assert(h.status == 503),
+        HeadRevoked => assert(h.status == 401 && h.version == 1),
+        FirstFailure => assert(h.status == 403 && h.version == 1),
+        LeaseLoss
+            | InFlightLoss
+            | ReadLoss
+            | ExpiryLoss => assert(h.status == 200 && body == b"3\r\none\r\n"),
+        LateCommit | PrefixBlocked => assert(h.status == 200 && list.len(body) == 0),
+        SuffixBlocked => assert(h.status == 200 && body == b"1\r\nx"),
+        TerminalRevoked => assert(h.status == 200 && body == b"1\r\nx\r\n"),
+    }
+}
+
+fn stream_abort_matrix(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+    for trial in [LeaseLoss, InFlightLoss, ReadLoss, ExpiryLoss, LateCommit] {
+        exercise_stream(n, c, tasks, trial)
+    }
+    true
+}
+
+@test
+fn stream_aborts_preserve_truncation_and_cancel_pending_start(tasks: Tasks) waits {
+    network.simulated_uncut(tasks, stream_abort_matrix)
+}
+
+fn stream_guard_matrix(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+    for trial in [
+        HeadRevoked,
+        HeadFirst,
+        AuthFirst,
+        AuthTie,
+        PrefixBlocked,
+        SuffixBlocked,
+        TerminalRevoked,
+        FirstFailure,
+    ] {
+        exercise_stream(n, c, tasks, trial)
+    }
+    true
+}
+
+@test
+fn stream_guarded_head_framing_and_refusal_version(tasks: Tasks) waits {
+    network.simulated_uncut(tasks, stream_guard_matrix)
+}
+
 fn asset_field(raw: Bytes, h: std.http1.Head, name: String, expected: String) -> bool {
     for i in 0 .. h.count {
         let f = h.fields[i]

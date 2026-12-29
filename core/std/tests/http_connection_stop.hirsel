@@ -195,8 +195,105 @@ fn http_stop_deadline_law(tasks: Tasks) waits {
     network.simulated(tasks, http_stop_deadline)
 }
 
+fn stop_before_commit_route(
+    req: std.http.Request,
+    _scratch: Region,
+    mut _out: std.http.Responder,
+    started: Sender[()],
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    if std.http.query(req) == b"fill" {
+        // The 78-byte head and body fill the simulated socket exactly.
+        let mut pad: Bytes = list.with_capacity(4018)
+        list.fill(mut pad, 4018, b'-')
+        return Ok(Reply(std.http.response(200, take pad, false)?))
+    }
+    let seen = channel.sender(started)
+    let driver = fn(take seed: std.stream.Seed, _c: Clock, _dir: Option[Dir]) waits {
+        result.unwrap(channel.send(seen, ()))
+        std.stream.produce_owned(take seed, 0u64, next_stream_item)
+    }
+    let room = std.stream.Bounds(event_max: 128, producer_bytes: 4096, producer_steps: 256)
+    Ok(Stream(std.stream.spec_owned(req, 200, room, None, take driver)?))
+}
+
+fn stop_before_commit_server(
+    take listener: Listener,
+    c: Clock,
+    tasks: Tasks,
+    take stop: Receiver[u64],
+    take started: Sender[()],
+) waits {
+    let mut cfg = stop_config()
+    cfg.handler_bytes = 32768
+    let mut routes: std.router.Builder[Sender[()]] = std.router.builder()
+    let mut route = std.router.raw(stop_before_commit_route)
+    route.stream_bytes = Some(32768)
+    result.unwrap(std.router.add(mut routes, "GET", "/", take route))
+    result
+        .unwrap(std.http.serve_with_factory(
+        [take listener],
+        c,
+        tasks,
+        discard_diagnostics(),
+        take cfg,
+        result.unwrap(std.router.build(take routes)),
+        1024,
+        fn() -> Sender[()] {
+            channel.sender(started)
+        },
+        Some(take stop),
+    ))
+}
+
+fn stop_before_commit(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+    let (listener, addr) = result.unwrap(host.listen(n, net.localhost(0), 2))
+    let (stop, stops): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let (started, calls): (Sender[()], Receiver[()]) = channel.new(1)
+    let server = task.spawn(
+        tasks,
+        bytes 1048576,
+        take listener,
+        c,
+        tasks,
+        take stops,
+        take started,
+        stop_before_commit_server,
+    )
+    let start = host.mono_ns(c)
+    let until = At(c, after_ms(start, 90))
+    let (input, output) = net.split(result.unwrap(host.connect(n, addr, until)))
+    let mut rx = take input
+    let mut tx = take output
+    assert(client_send(
+        mut tx,
+        b"GET /?fill HTTP/1.1\r\nHost: a\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n",
+        until,
+    ))
+    host.sleep_until(c, after_ms(start, 5))
+    result.unwrap(channel.send(stop, after_ms(start, 40)))
+    // Let Stop reach the owner, then release one byte so Committed precedes HeadSent.
+    host.sleep_until(c, after_ms(start, 10))
+    let mut raw: Bytes = list.with_capacity(8192)
+    assert(result.unwrap(host.recv_bounded(mut rx, mut raw, 1, until)) == 1)
+    host.sleep_until(c, after_ms(start, 15))
+    assert(client_end(mut rx, mut raw, until))
+    result.unwrap(task.join(take server))
+    let mut h = std.http1.head()
+    assert(std.http1.response(raw, mut h) == Complete && h.end + 4018 == 4096)
+    let wire = list.slice(raw, 4096, list.len(raw))
+    assert(
+        std.http1.response(wire, mut h) == Complete && h.status == 200 && list.len(wire) == h.end,
+    )
+    result.is_err(channel.try_receive(calls))
+}
+
+@test
+fn http_stop_before_commit_discards_pending_producer(tasks: Tasks) waits {
+    network.simulated_uncut(tasks, stop_before_commit)
+}
+
 // HTTP-1 and §2. A committed stream whose producer and timer are both
-// parked receives Stop immediately and sends its terminal unit before D.
+// parked receives Stop immediately and closes the incomplete body before D.
 fn stop_stream(
     n: Net,
     c: Clock,
@@ -224,8 +321,7 @@ fn stop_stream(
         return false
     }
     let mut h = std.http1.head()
-    if std.http1.response(reply, mut h) != Complete
-        || list.slice(reply, h.end, list.len(reply)) != string.as_bytes("0\r\n\r\n") {
+    if std.http1.response(reply, mut h) != Complete || list.len(reply) != h.end {
         return false
     }
     assert(

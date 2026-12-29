@@ -46,7 +46,7 @@ type Source: send =
     | Contextual
 
 fn producer_fits(room: Bounds, state_max: u64) -> Result[(), http.HandlerError] noalloc {
-    let need = int.saturating_add(int.saturating_mul(3u64, room.event_max), state_max)
+    let need = producer_minimum(room, state_max)?
     if room.producer_bytes < need {
         return Error(ProducerLimit(room.producer_bytes, need))
     }
@@ -352,6 +352,7 @@ pub type Offer: send {
     room: Bounds,
     source: Source,
     chunked: bool,
+    version: u8,
     length: Option[u64],
     heartbeat: bool,
     suppress: bool,
@@ -419,9 +420,7 @@ pub fn prepare(
         send_credit: take send_credit,
     ) = take s
     let mut block = take owned
-    for i in 0 .. list.len(out) {
-        block[i] = out[i]
-    }
+    stage_head(mut block, out, state_at)?
     let beat = event_head.event_stream && length == None
     Ok(Offer(
         block: take block,
@@ -430,6 +429,7 @@ pub fn prepare(
         room,
         source: take source,
         chunked,
+        version,
         length,
         heartbeat: beat,
         suppress,
@@ -785,6 +785,16 @@ pub fn serve[Q: send](
     }
 }
 
+fn stage_head(mut block: Bytes, head: Bytes, state_at: u64) -> Result[(), http.HandlerError] {
+    if list.len(head) > state_at {
+        return Error(HeadTooLarge(list.len(head)))
+    }
+    for i in 0 .. list.len(head) {
+        block[i] = head[i]
+    }
+    Ok(())
+}
+
 type Writer[E: send]: send {
     half: WriteHalf,
     block: Bytes,
@@ -792,6 +802,7 @@ type Writer[E: send]: send {
     state_at: u64,
     out_cap: u64,
     chunked: bool,
+    version: u8,
     length: Option[u64],
     suppressed: bool,
     clock: Clock,
@@ -809,6 +820,7 @@ type Writer[E: send]: send {
 fn write_head[E: send](
     mut socket: WriteHalf,
     head: Bytes,
+    version: u8,
     c: Clock,
     deadline: u64,
     ms: u64,
@@ -819,54 +831,56 @@ fn write_head[E: send](
     check: Option[stream_watch.Guard],
     expires: Option[u64],
 ) -> Result[SentUnit, NetError] waits {
-    if http.stop_deadline(signal) != None {
-        return Ok(EndSent)
-    }
     let at = host.mono_ns(c)
-    if at >= deadline {
-        http.write_promotion_refusal(mut socket, c, at, ms, retry_after_s, signal)?
-        return Ok(EndSent)
-    }
-    let stop = release_deadline(c, expires, clock.deadline_after_ms(at, ms))
-    let sent = match host.send_pair(
-        mut socket,
-        head,
-        string.as_bytes(""),
-        At(c, http.clamp_deadline(signal, order.min(stop, deadline))),
-    ) {
-        Ok(0) => return Error(Reset),
-        Ok(n) => n,
-        Error(e) => match e {
-            TimedOut => {
-                if deadline <= stop && http.stop_deadline(signal) == None {
-                    http.write_promotion_refusal(
-                        mut socket,
-                        c,
-                        host.mono_ns(c),
-                        ms,
-                        retry_after_s,
-                        signal,
-                    )?
-                    return Ok(EndSent)
+    let auth_end = release_deadline(c, expires, 18446744073709551615u64)
+    let stop = order.min(auth_end, clock.deadline_after_ms(at, ms))
+    let limit = order.min(stop, deadline)
+    let (sent, first_until) = loop {
+        if http.stop_deadline(signal) != None {
+            return Ok(EndSent)
+        }
+        let now = host.mono_ns(c)
+        if auth_lapsed(c, expires) || (expires != None && limit == auth_end && now >= limit) {
+            return write_auth_refusal(mut socket, version, c, ms, signal)
+        }
+        if now >= deadline && deadline <= stop {
+            http.write_promotion_refusal(mut socket, c, now, ms, retry_after_s, signal)?
+            return Ok(EndSent)
+        }
+        if now >= stop {
+            return Error(TimedOut)
+        }
+        let end = http.clamp_deadline(signal, limit)
+        let until = stream_watch.probe_deadline(check, c, end)
+        match host.send_pair(mut socket, head, string.as_bytes(""), At(c, until)) {
+            Ok(0) => return Error(Reset),
+            Ok(n) => break (n, until),
+            Error(e) => if let TimedOut = e {
+                if until < end && stream_watch.revoked(check, c) {
+                    return write_auth_refusal(mut socket, version, c, ms, signal)
                 }
-                return Error(TimedOut)
+            } else {
+                return Error(e)
             },
-            Denied
-                | Refused
-                | Unreachable
-                | InUse
-                | Reset
-                | Aborted
-                | Other(..)
-                | Tls(..)
-                | BoundNotListening(..)
-                | Oversize(..)
-                | Exhausted
-                | NoSpace => return Error(e),
-        },
+        }
     }
     if sent == list.len(head) {
-        net.confirm_sent(mut socket, At(c, http.clamp_deadline(signal, order.min(stop, deadline))))?
+        // TLS may retain ciphertext after accepting the head. Finish the same
+        // probe interval without submitting a second response.
+        let mut until = first_until
+        loop {
+            let end = http.clamp_deadline(signal, limit)
+            let confirmed = net.confirm_sent(mut socket, At(c, order.min(until, end)))
+            if let Error(TimedOut) = confirmed && until < end {
+                if stream_watch.revoked(check, c) || auth_lapsed(c, expires) {
+                    return Error(Aborted)
+                }
+                until = stream_watch.probe_deadline(check, c, end)
+                continue
+            }
+            confirmed?
+            break
+        }
     }
     if let Error(_) = channel.send(inbox, notify(Committed(host.mono_ns(c)))) {
         return Error(Aborted)
@@ -891,6 +905,7 @@ fn writer[E: send](take job: Writer[E]) -> (WriteHalf, bool) waits {
         state_at,
         out_cap: capacity,
         chunked,
+        version,
         length,
         suppressed,
         clock: c,
@@ -918,21 +933,19 @@ fn writer[E: send](take job: Writer[E]) -> (WriteHalf, bool) waits {
         expired = expired || stream_watch.revoked(guard, c) || auth_lapsed(c, expires_at_ms)
         if expired && !after_expiry(unit) {
             if committed {
+                if let Terminal(_) = unit {
+                    let _ = channel.send(inbox, notify(Sent(EndSent)))
+                    break
+                }
                 let _ = channel.send(inbox, notify(UnitExpired))
                 continue
             }
             attempted = true
-            let sent = write_auth_refusal(mut socket, c, ms, signal)
-            let _ = channel.send(
-                inbox,
-                notify(
-                    if sent {
-                        Sent(EndSent)
-                    } else {
-                        WriteFailed
-                    },
-                ),
-            )
+            let outcome = match write_auth_refusal(mut socket, version, c, ms, signal) {
+                Ok(_) => Sent(EndSent),
+                Error(_) => WriteFailed,
+            }
+            let _ = channel.send(inbox, notify(take outcome))
             break
         }
         if let Some(retry_s) = unit_refusal(unit) {
@@ -979,6 +992,7 @@ fn writer[E: send](take job: Writer[E]) -> (WriteHalf, bool) waits {
             Head => write_head(
                 mut socket,
                 scratch,
+                version,
                 c,
                 pre_head,
                 ms,
@@ -1064,13 +1078,14 @@ fn writer[E: send](take job: Writer[E]) -> (WriteHalf, bool) waits {
                     ) {
                     Error(Reset)
                 } else if chunked && !suppressed {
-                    match http.write_wire_until(
+                    match http_writer.write_guarded(
                         mut socket,
                         string.as_bytes("0\r\n\r\n"),
                         string.as_bytes(""),
                         c,
-                        deadline,
+                        release_deadline(c, expires_at_ms, deadline),
                         signal,
+                        guard,
                     ) {
                         Ok(()) => Ok(EndSent),
                         Error(e) => Error(e),
@@ -1084,6 +1099,7 @@ fn writer[E: send](take job: Writer[E]) -> (WriteHalf, bool) waits {
                     write_head(
                         mut socket,
                         scratch,
+                        version,
                         c,
                         pre_head,
                         ms,
@@ -1143,11 +1159,7 @@ fn writer[E: send](take job: Writer[E]) -> (WriteHalf, bool) waits {
                 None,
                 None,
             ),
-            AuthRefusal => if write_auth_refusal(mut socket, c, ms, signal) {
-                Ok(EndSent)
-            } else {
-                Error(Reset)
-            },
+            AuthRefusal => write_auth_refusal(mut socket, version, c, ms, signal),
             FirstFailure(take response, _) => {
                 let now = host.mono_ns(c)
                 let deadline = clock.deadline_after_ms(now, ms)
@@ -1158,11 +1170,7 @@ fn writer[E: send](take job: Writer[E]) -> (WriteHalf, bool) waits {
                         mut socket,
                         mut scratch,
                         response,
-                        if chunked {
-                            1u8
-                        } else {
-                            0u8
-                        },
+                        version,
                         suppressed,
                         c,
                         deadline,
@@ -1213,28 +1221,38 @@ fn after_expiry(unit: Unit) -> bool noalloc {
     match unit {
         AuthTerminal(..) => true,
         AuthRefusal => true,
-        Terminal(_) => true,
-        Head | Data(..) | Heartbeat | Refusal | Measured(..) | FirstFailure(..) => false,
+        Terminal(_)
+            | Head
+            | Data(..)
+            | Heartbeat
+            | Refusal
+            | Measured(..)
+            | FirstFailure(..) => false,
     }
 }
 
 fn write_auth_refusal(
     mut socket: WriteHalf,
+    version: u8,
     c: Clock,
     ms: u64,
     signal: Option[http.DrainSignal],
-) -> bool waits {
-    let head = string.as_bytes(
-        "HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
-    )
-    let deadline = clock.deadline_after_ms(host.mono_ns(c), ms)
-    if let Ok(
-        (),
-    ) = http.write_wire_until(mut socket, head, string.as_bytes(""), c, deadline, signal) {
-        true
+) -> Result[SentUnit, NetError] waits {
+    let head = if version == 0 {
+        "HTTP/1.0 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
     } else {
-        false
+        "HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
     }
+    let deadline = clock.deadline_after_ms(host.mono_ns(c), ms)
+    http.write_wire_until(
+        mut socket,
+        string.as_bytes(head),
+        string.as_bytes(""),
+        c,
+        deadline,
+        signal,
+    )?
+    Ok(EndSent)
 }
 
 fn unit_refusal(unit: Unit) -> Option[u64] noalloc {
@@ -1284,7 +1302,15 @@ fn send_measured(
 ) -> Result[SentUnit, NetError] waits {
     if chunked {
         http_writer.chunk_prefix(mut scratch, event.length)
-        http.write_wire_until(mut socket, scratch, string.as_bytes(""), c, deadline, signal)?
+        http_writer.write_guarded(
+            mut socket,
+            scratch,
+            string.as_bytes(""),
+            c,
+            deadline,
+            signal,
+            check,
+        )?
     }
     let capacity = list.capacity(scratch)
     let flush = scoped fn(block: Bytes) -> bool waits {
@@ -1316,13 +1342,14 @@ fn send_measured(
         return Error(Reset)
     }
     if chunked {
-        http.write_wire_until(
+        http_writer.write_guarded(
             mut socket,
             string.as_bytes("\r\n"),
             string.as_bytes(""),
             c,
             deadline,
             signal,
+            check,
         )?
     }
     Ok(ItemSent)
@@ -1444,6 +1471,7 @@ fn managed_connection[E: send](
         room: _,
         source: _,
         chunked,
+        version,
         length,
         heartbeat: _,
         suppress,
@@ -1463,6 +1491,7 @@ fn managed_connection[E: send](
         state_at,
         out_cap: capacity,
         chunked,
+        version,
         length,
         suppressed: suppress,
         clock: c,
@@ -1644,8 +1673,11 @@ pub fn managed_ceiling(out_cap: u64, state_max: u64) -> Option[u64] noalloc {
 pub fn reservation(offer: Offer, out_cap: u64) -> u64 noalloc {
     // HTTP-15 rows 10–13b. The spawner pays the group's own task record.
     let owner: u64 = 256 + 104 + 64 + 96 + 8192
-    let children: u64 = 296 + (296 + 64) + (288 + 4096) + 288
-    let output = (int.saturating_add(out_cap, 7) / 8) * 8 + stream_watch.probe_bytes(offer.guard)
+    let children: u64 = 296 + (296 + 64) + (288 + 4096) + PRODUCER_TASK_BYTES
+    let output = int.saturating_add(
+        (int.saturating_add(out_cap, 7) / 8) * 8,
+        stream_watch.probe_bytes(offer.guard),
+    )
     let expiry = if stream_watch.guarded(offer.guard) || offer.expires_at_ms != None {
         EXPIRY_BYTES
     } else {
@@ -1730,6 +1762,21 @@ fn cancel_observer(mut watcher: Option[Task[Option[Causes]]]) noalloc {
     if let Some(mut child) = watcher {
         task.cancel(mut child)
     }
+}
+
+const PRODUCER_TASK_BYTES: u64 = 288
+
+fn producer_minimum(room: Bounds, state_max: u64) -> Result[u64, http.HandlerError] noalloc {
+    let Some(events) = int.checked_mul(3u64, room.event_max) else {
+        return Error(InvalidStream)
+    }
+    let Some(need) = int.checked_add(events, state_max) else {
+        return Error(InvalidStream)
+    }
+    if int.checked_add(room.producer_bytes, PRODUCER_TASK_BYTES) == None {
+        return Error(InvalidStream)
+    }
+    Ok(need)
 }
 
 type Producer[P: send]: send {
@@ -1827,6 +1874,7 @@ fn drive_stream[P: send](
         room,
         source: take offered_source,
         chunked,
+        version,
         length,
         heartbeat,
         suppress,
@@ -1860,6 +1908,7 @@ fn drive_stream[P: send](
         state_at,
         out_cap: capacity,
         chunked,
+        version,
         length,
         suppressed: suppress,
         clock: c,
@@ -1908,6 +1957,7 @@ fn drive_stream[P: send](
     let mut end: Option[u64] = None
     let mut draining = false
     let mut expired = false
+    let mut item_in_flight = false
     let mut whole = true
     let mut exhausted = false
     let mut source_error: Option[Causes] = None
@@ -1928,6 +1978,7 @@ fn drive_stream[P: send](
                     break
                 }
                 draining = true
+                whole = false
                 let stop = match end {
                     Some(until) => until,
                     None => clock.deadline_after_ms(now, ms),
@@ -1939,6 +1990,7 @@ fn drive_stream[P: send](
         }
         if !expired && (expiry_wake(message) || auth_lapsed(c, expires_at_ms)) {
             expired = true
+            whole = false
             if end == None {
                 end = Some(clock.deadline_after_ms(now, ms))
             }
@@ -1952,9 +2004,15 @@ fn drive_stream[P: send](
         }
         if let Some(expires) = lease_end {
             if now >= expires && end == None {
+                whole = whole && !item_in_flight && list.len(queue) == 0
                 end = Some(clock.deadline_after_ms(now, ms))
                 list.clear(mut queue)
-                cancel_observer(mut watcher)
+                if let Some(take observing) = replace(mut watcher, None) {
+                    if let Ok(Some(take cause)) = task.cancel_join(take observing) {
+                        source_error = Some(take cause)
+                        whole = false
+                    }
+                }
             }
         }
         match take message {
@@ -1979,7 +2037,7 @@ fn drive_stream[P: send](
             },
             Committed(committed_at) => {
                 committed = true
-                if !suppress {
+                if !suppress && !expired && !draining {
                     let receiver = option.unwrap(replace(mut credit, None))
                     let seed = Seed(
                         block: option.unwrap(replace(mut pending, None)),
@@ -2001,10 +2059,12 @@ fn drive_stream[P: send](
                     let observe: fn(take Producer[P]) -> Option[Causes] waits = observe_producer
                     watcher = Some(task.spawn(
                         tasks,
-                        bytes (room.producer_bytes + 288u64),
+                        bytes (room.producer_bytes + PRODUCER_TASK_BYTES),
                         take observed,
                         observe,
                     ))
+                } else {
+                    pending = None
                 }
                 if !fixed {
                     lease_end = Some(clock.deadline_after_ms(committed_at, lifetime.milliseconds))
@@ -2013,6 +2073,8 @@ fn drive_stream[P: send](
             Item(take item) => {
                 if end == None {
                     let _ = list.push(mut queue, take item)
+                } else {
+                    whole = false
                 }
             },
             Sent(HeadSent) => {
@@ -2024,6 +2086,7 @@ fn drive_stream[P: send](
                 }
             },
             Sent(ItemSent) => {
+                item_in_flight = false
                 busy = false
                 if fixed {
                     idle_until = At(c, clock.deadline_after_ms(now, ms))
@@ -2041,6 +2104,7 @@ fn drive_stream[P: send](
             },
             Expiry => (),
             ReadEnd => {
+                whole = false
                 cancel_observer(mut watcher)
                 if !committed {
                     break
@@ -2062,14 +2126,7 @@ fn drive_stream[P: send](
                         source_error = take cause
                     }
                 }
-                whole = exhausted
-                    && (
-                        if let None = source_error {
-                            true
-                        } else {
-                            false
-                        }
-                    )
+                whole = whole && exhausted && option.is_none(source_error)
                 if end == None {
                     end = Some(clock.deadline_after_ms(now, ms))
                 }
@@ -2100,11 +2157,16 @@ fn drive_stream[P: send](
                 None => 18446744073709551615,
             }
             put(units, Data(take item, cap))
+            item_in_flight = true
             busy = true
         } else if let Some(deadline) = end {
             idle_until = Never
             if !whole {
                 break
+            }
+            // A lease tick can precede an Item already in the inbox.
+            if channel.depth(rx) != 0 {
+                continue
             }
             put(units, Terminal(deadline))
             busy = true
