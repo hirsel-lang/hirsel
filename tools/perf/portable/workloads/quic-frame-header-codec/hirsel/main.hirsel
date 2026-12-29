@@ -1,0 +1,316 @@
+fn word(argv: Args, at: u64) -> String {
+    match args.get(argv, at) {
+        Some(value) => clone(value),
+        None => "",
+    }
+}
+
+fn toggle(d: Dir, fifo: Option[(String, String)], command: String) -> Result[(), String] waits {
+    let Some((ctl_path, ack_path)) = fifo else {
+        return Ok(())
+    }
+    let mut ctl = std.file.open(d, ctl_path, Write) ?=> |_| "cannot open perf control"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf control"
+    std.file.close(take ctl) ?=> |_| "cannot close perf control"
+    let mut ack = std.file.open(d, ack_path, Read) ?=> |_| "cannot open perf ack"
+    let mut got: Bytes = list.new()
+    while list.len(got) < 5u64 {
+        let mut buf: Bytes = list.with_capacity(5u64 - list.len(got))
+        match std.file.read_into(mut ack, mut buf) {
+            Ok(0) => return Error("perf ack closed"),
+            Ok(_) => list.extend(mut got, buf),
+            Error(_) => return Error("cannot read perf ack"),
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf ack"
+    if got != b"ack\n\x00" {
+        return Error("bad perf ack")
+    }
+    Ok(())
+}
+
+const PACKETS: u64 = 32768
+
+const GROUPS: u64 = 8192
+
+const CONTROLS: u64 = 512
+
+const CID: u8 = 8
+
+const MAX_BODY: u64 = 1200
+
+type Prepared {
+    frames: List[quic.codec.Frame],
+    ranges: List[quic.codec.AckRange],
+}
+
+fn load(d: Dir, file: String, count: u64) -> Result[List[Bytes], String] waits {
+    let mut raw: Bytes = list.new()
+    std.file.read_bounded(d, mut raw, file, 33554432) ?=> |_| "cannot read \(file)"
+    if list.len(raw) < 4 || (int.widen(list.word_le::[u32](raw, 0)) : u64) != count {
+        return Error("wrong count in \(file)")
+    }
+    let mut inputs: List[Bytes] = list.with_capacity(count)
+    let mut at = 4u64
+    for _ in 0u64 .. count {
+        if at + 4 > list.len(raw) {
+            return Error("missing length in \(file)")
+        }
+        let n: u64 = int.widen(list.word_le::[u32](raw, at))
+        at += 4
+        if n == 0 || n > 8192 || at + n > list.len(raw) {
+            return Error("bad length in \(file)")
+        }
+        list.push(mut inputs, clone(list.slice(raw, at, at + n)))
+        at += n
+    }
+    if at != list.len(raw) {
+        return Error("trailing bytes in \(file)")
+    }
+    Ok(take inputs)
+}
+
+fn kind(i: u64) -> quic.codec.PacketKind {
+    match i % 4 {
+        0 => Initial,
+        1 => ZeroRtt,
+        2 => Handshake,
+        _ => OneRtt,
+    }
+}
+
+fn next_header(
+    input: Bytes,
+    mut at: u64,
+    first: quic.codec.Span,
+) -> Result[quic.codec.Header, String] {
+    if at == 0 {
+        Ok(quic.codec.read_header(input, mut at, list.len(input), CID) ?=> |_| "first header")
+    } else {
+        Ok(
+            quic.codec.read_coalesced_header(input, mut at, list.len(input), CID, first)
+                ?=> |_| "coalesced header",
+        )
+    }
+}
+
+fn headers(groups: List[Bytes]) -> Result[(u64, u64), String] {
+    let mut count = 0u64
+    let mut sum = 0u64
+    for input in groups {
+        let mut at = 0u64
+        let mut first = quic.codec.Span(at: 0, len: 0)
+        while at < list.len(input) {
+            let h = next_header(input, mut at, first)?
+            if h.packet.at == 0 {
+                first = h.destination
+            }
+            let o = quic.codec.read_open_header(input, h) ?=> |_| "open header"
+            count += 1
+            sum += o.number.truncated + int.widen(h.first) + o.payload.len
+        }
+    }
+    Ok((count, sum))
+}
+
+fn reader(input: Bytes, i: u64) -> Result[quic.codec.FrameReader, String] {
+    let body = quic.codec.Span(at: 0, len: list.len(input))
+    Ok(quic.codec.frames(input, body, kind(i), MAX_BODY) ?=> |_| "payload")
+}
+
+fn consume(f: quic.codec.Frame, ranges: List[quic.codec.AckRange]) -> u64 {
+    match f {
+        Padding(n) => n,
+        Ping => 1,
+        Ack(a) => {
+            let mut sum = a.delay
+            for r in ranges {
+                sum += r.smallest + r.largest
+            }
+            sum
+        },
+        Crypto(offset: offset, data: data) => offset + data.len,
+        Stream(stream: _, offset: offset, fin: _, explicit_len: _, data: data) => offset + data.len,
+        MaxData(n) => n,
+        MaxStreamData(stream: _, limit: n) => n,
+        NewConnectionId(sequence: seq, retire_prior_to: _, id: _, reset_token: _) => seq,
+        PathChallenge(d) | PathResponse(d) => d.len,
+        Datagram(explicit_len: _, data: data) => data.len,
+        quic.codec.ResetStream(..)
+            | quic.codec.StopSending(..)
+            | quic.codec.NewToken(..)
+            | quic.codec.MaxStreams(..)
+            | quic.codec.DataBlocked(..)
+            | quic.codec.StreamDataBlocked(..)
+            | quic.codec.StreamsBlocked(..)
+            | quic.codec.RetireConnectionId(..)
+            | quic.codec.TransportClose(..)
+            | quic.codec.ApplicationClose(..)
+            | quic.codec.HandshakeDone
+            | quic.codec.ResetStreamAt(..) => 0,
+    }
+}
+
+fn decode(
+    inputs: List[Bytes],
+    mut ranges: List[quic.codec.AckRange],
+) -> Result[(u64, u64), String] {
+    let mut count = 0u64
+    let mut sum = 0u64
+    for i in 0u64 .. list.len(inputs) {
+        let input = view inputs[i]
+        let mut r = reader(input, i)?
+        loop {
+            list.clear(mut ranges)
+            let next = quic.codec.next_frame(mut r, mut ranges, input) ?=> |_| "decode"
+            let Some(frame) = next else {
+                break
+            }
+            count += 1
+            sum += consume(frame, ranges)
+        }
+    }
+    Ok((count, sum))
+}
+
+fn prepare(inputs: List[Bytes]) -> Result[List[Prepared], String] {
+    let mut prepared: List[Prepared] = list.with_capacity(list.len(inputs))
+    for i in 0u64 .. list.len(inputs) {
+        let input = view inputs[i]
+        let mut r = reader(input, i)?
+        let mut ranges: List[quic.codec.AckRange] = list.with_capacity(4)
+        let mut frames: List[quic.codec.Frame] = list.with_capacity(8)
+        loop {
+            let next = quic.codec.next_frame(mut r, mut ranges, input) ?=> |_| "prepare frame"
+            let Some(frame) = next else {
+                break
+            }
+            list.push(mut frames, take frame)
+        }
+        list.push(mut prepared, Prepared(frames: take frames, ranges: take ranges))
+    }
+    Ok(take prepared)
+}
+
+fn write_body(mut wire: Bytes, packet: Prepared, input: Bytes) -> Result[(), String] {
+    for frame in packet.frames {
+        if let Ack(a) = frame {
+            quic.codec.write_ack_ranges(mut wire, a.delay, packet.ranges, a.ecn, MAX_BODY)
+                ?=> |_| "encode ACK"
+        } else {
+            quic.codec.write_frame(mut wire, frame, input) ?=> |_| "encode frame"
+        }
+    }
+    Ok(())
+}
+
+fn encode(
+    inputs: List[Bytes],
+    prepared: List[Prepared],
+    mut wire: Bytes,
+) -> Result[(u64, u64), String] {
+    list.clear(mut wire)
+    let mut count = 0u64
+    for i in 0u64 .. list.len(inputs) {
+        write_body(mut wire, prepared[i], inputs[i])?
+        count += list.len(prepared[i].frames)
+    }
+    Ok((count, list.len(wire)))
+}
+
+fn refusal(input: Bytes, mut ranges: List[quic.codec.AckRange]) -> u8 {
+    let mut at = 0u64
+    let header = quic.codec.read_header(input, mut at, list.len(input), CID)
+    if let Error(FixedBit) = header {
+        return 1
+    }
+    let Ok(h) = header else {
+        return 0
+    }
+    let Ok(o) = quic.codec.read_open_header(input, h) else {
+        return 0
+    }
+    let Ok(mut r) = quic.codec.frames(input, o.payload, h.kind, MAX_BODY) else {
+        return 0
+    }
+    list.clear(mut ranges)
+    if let Error(FrameEncodingError(_)) = quic.codec.next_frame(mut r, mut ranges, input) {
+        2
+    } else {
+        0
+    }
+}
+
+fn reject(inputs: List[Bytes], mut ranges: List[quic.codec.AckRange]) -> (u64, u64) {
+    let mut sum = 0u64
+    for input in inputs {
+        sum += int.widen(refusal(input, mut ranges))
+    }
+    (list.len(inputs), sum)
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let op = word(argv, 0)
+    if op == "verify" {
+        return verify(d, out)
+    }
+    let passes: u64 = int.parse(word(argv, 1)) ?=> |_| "missing pass count"
+    let fifo = if word(argv, 2) == "--perf-fifo" {
+        Some((word(argv, 3), word(argv, 4)))
+    } else {
+        None
+    }
+    let inputs = match op {
+        "header_decode" => load(d, "corpus.bin", GROUPS)?,
+        "malformed_reject" => load(d, "negative.bin", CONTROLS)?,
+        "frame_decode" | "frame_encode" => load(d, "frame-batch.bin", PACKETS)?,
+        _ => return Error("unknown operation"),
+    }
+    let mut ranges: List[quic.codec.AckRange] = list.with_capacity(4)
+    let mut wire: Bytes = list.new()
+    let mut prepared: List[Prepared] = list.new()
+    if op == "frame_encode" {
+        prepared = prepare(inputs)?
+        let mut size = 0u64
+        for input in inputs {
+            size += list.len(input)
+        }
+        wire = list.with_capacity(size)
+        for input in inputs {
+            list.extend(mut wire, input)
+        }
+    }
+    let mut operations = 0u64
+    let mut checksum = 0u64
+    toggle(d, fifo, "enable\n")?
+    let start = host.mono_ns(clock)
+    for _ in 0u64 .. passes {
+        let (count, sum) = match op {
+            "header_decode" => headers(inputs)?,
+            "frame_decode" => decode(inputs, mut ranges)?,
+            "frame_encode" => encode(inputs, prepared, mut wire)?,
+            _ => reject(inputs, mut ranges),
+        }
+        operations += count
+        checksum += sum
+    }
+    let elapsed = host.mono_ns(clock) - start
+    toggle(d, fifo, "disable\n")?
+    if op == "frame_encode" {
+        let mut at = 0u64
+        for input in inputs {
+            if list.slice(wire, at, at + list.len(input)) != input {
+                return Error("encoded payload mismatch")
+            }
+            at += list.len(input)
+        }
+        if at != list.len(wire) {
+            return Error("trailing frames")
+        }
+    }
+    stdout.write(
+        out, "{\"operations\":\(operations),\"checksum\":\(checksum),\"kernel_ns\":\(elapsed)}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}

@@ -1,0 +1,219 @@
+fn field(mut fields: Bytes, value: u64) {
+    list.put_word_le(mut fields, value)
+}
+
+fn flag(mut fields: Bytes, value: bool) {
+    field(
+        mut fields,
+        if value {
+            1
+        } else {
+            0
+        },
+    )
+}
+
+fn span(mut fields: Bytes, s: quic.codec.Span) {
+    field(mut fields, s.at)
+    field(mut fields, s.len)
+}
+
+fn data(mut fields: Bytes, s: quic.codec.Span, input: Bytes) {
+    span(mut fields, s)
+    list.extend(mut fields, list.slice(input, s.at, s.at + s.len))
+}
+
+fn header_fields(
+    mut fields: Bytes,
+    groups: List[Bytes],
+    inputs: List[Bytes],
+) -> Result[(), String] {
+    let mut i = 0u64
+    for input in groups {
+        let mut at = 0u64
+        let mut first = quic.codec.Span(at: 0, len: 0)
+        for _ in 0u64 .. 4 {
+            let h = next_header(input, mut at, first)?
+            if h.packet.at == 0 {
+                first = h.destination
+            }
+            if h.kind != kind(i) {
+                return Error("unexpected packet \(i)")
+            }
+            let o = quic.codec.read_open_header(input, h) ?=> |_| "packet number"
+            if list.slice(input, o.payload.at, o.payload.at + o.payload.len) != inputs[i] {
+                return Error("payload \(i) differs")
+            }
+            field(
+                mut fields,
+                match h.kind {
+                    Initial => 0x10,
+                    ZeroRtt => 0x11,
+                    Handshake => 0x12,
+                    OneRtt => 0x40,
+                    quic.codec.Retry
+                        | quic.codec.Negotiation
+                        | quic.codec.OtherVersion => return Error("unexpected header"),
+                },
+            )
+            field(mut fields, int.widen(h.version))
+            field(mut fields, int.widen(h.first))
+            span(mut fields, h.packet)
+            data(mut fields, h.destination, input)
+            data(mut fields, h.source, input)
+            data(mut fields, h.token, input)
+            span(mut fields, h.body)
+            field(mut fields, o.number.truncated)
+            field(mut fields, int.widen(o.number.size))
+            span(mut fields, o.aad)
+            span(mut fields, o.payload)
+            flag(mut fields, o.spin)
+            flag(mut fields, o.key_phase)
+            i += 1
+        }
+        if at != list.len(input) {
+            return Error("trailing packet")
+        }
+    }
+    Ok(())
+}
+
+fn frame_fields(mut fields: Bytes, packet: Prepared, input: Bytes) -> Result[(), String] {
+    for frame in packet.frames {
+        match frame {
+            Padding(n) => {
+                field(mut fields, 0)
+                field(mut fields, n)
+            }
+            Ping => field(mut fields, 1),
+            Ack(a) => {
+                field(
+                    mut fields,
+                    if option.is_some(a.ecn) {
+                        3
+                    } else {
+                        2
+                    },
+                )
+                field(mut fields, a.delay)
+                field(mut fields, list.len(packet.ranges))
+                for r in packet.ranges {
+                    field(mut fields, r.smallest)
+                    field(mut fields, r.largest)
+                }
+                if let Some(e) = a.ecn {
+                    field(mut fields, e.ect0)
+                    field(mut fields, e.ect1)
+                    field(mut fields, e.ce)
+                }
+            }
+            Crypto(offset: offset, data: s) => {
+                field(mut fields, 6)
+                field(mut fields, offset)
+                data(mut fields, s, input)
+            }
+            Stream(stream: id, offset: offset, fin: fin, explicit_len: explicit, data: s) => {
+                field(mut fields, 8)
+                field(mut fields, id)
+                flag(mut fields, fin)
+                flag(mut fields, explicit)
+                field(mut fields, offset)
+                data(mut fields, s, input)
+            }
+            MaxData(n) => {
+                field(mut fields, 16)
+                field(mut fields, n)
+            }
+            MaxStreamData(stream: id, limit: limit) => {
+                field(mut fields, 17)
+                field(mut fields, id)
+                field(mut fields, limit)
+            }
+            NewConnectionId(sequence: seq, retire_prior_to: old, id: id, reset_token: token) => {
+                field(mut fields, 24)
+                field(mut fields, seq)
+                field(mut fields, old)
+                data(mut fields, id, input)
+                data(mut fields, token, input)
+            }
+            PathChallenge(s) => {
+                field(mut fields, 26)
+                data(mut fields, s, input)
+            }
+            PathResponse(s) => {
+                field(mut fields, 27)
+                data(mut fields, s, input)
+            }
+            Datagram(explicit_len: explicit, data: s) => {
+                field(
+                    mut fields,
+                    if explicit {
+                        49
+                    } else {
+                        48
+                    },
+                )
+                data(mut fields, s, input)
+            }
+            quic.codec.ResetStream(..)
+                | quic.codec.StopSending(..)
+                | quic.codec.NewToken(..)
+                | quic.codec.MaxStreams(..)
+                | quic.codec.DataBlocked(..)
+                | quic.codec.StreamDataBlocked(..)
+                | quic.codec.StreamsBlocked(..)
+                | quic.codec.RetireConnectionId(..)
+                | quic.codec.TransportClose(..)
+                | quic.codec.ApplicationClose(..)
+                | quic.codec.HandshakeDone
+                | quic.codec.ResetStreamAt(..) => return Error("unsupported frame in fixture"),
+        }
+    }
+    field(mut fields, 0xffffffffffffffff)
+    Ok(())
+}
+
+fn verify(d: Dir, out: Stdout) -> Result[(), String] waits {
+    let inputs = load(d, "frame-batch.bin", PACKETS)?
+    let mut fields: Bytes = list.with_capacity(33554432)
+    header_fields(mut fields, load(d, "corpus.bin", GROUPS)?, inputs)?
+    let packets = prepare(inputs)?
+    let mut encoded: Bytes = list.with_capacity(33554432)
+    list.put_word_le(mut encoded, (int.truncate(PACKETS) : u32))
+    let mut frames = 0u64
+    let mut ranges = 0u64
+    for i in 0u64 .. PACKETS {
+        frame_fields(mut fields, packets[i], inputs[i])?
+        list.put_word_le(mut encoded, (int.truncate(list.len(inputs[i])) : u32))
+        let before = list.len(encoded)
+        write_body(mut encoded, packets[i], inputs[i])?
+        if list.len(encoded) - before != list.len(inputs[i]) {
+            return Error("frame length \(i)")
+        }
+        frames += list.len(packets[i].frames)
+        ranges += list.len(packets[i].ranges)
+    }
+    std.file.write(d, "hirsel-frames.bin", encoded) ?=> |_| "write frames"
+    std.file.write(d, "hirsel-fields.bin", fields) ?=> |_| "write fields"
+    let bad = load(d, "negative.bin", CONTROLS)?
+    let mut scratch: List[quic.codec.AckRange] = list.with_capacity(4)
+    let mut errors: Bytes = list.with_capacity(CONTROLS)
+    for i in 0u64 .. CONTROLS {
+        let code = refusal(bad[i], mut scratch)
+        let expected: u8 = if i % 8 == 0 {
+            1
+        } else {
+            2
+        }
+        if code != expected {
+            return Error("unexpected outcome at control \(i)")
+        }
+        list.push(mut errors, code)
+    }
+    std.file.write(d, "hirsel-errors.bin", errors) ?=> |_| "write errors"
+    stdout.write(
+        out, "headers=\(PACKETS) frames=\(frames) ranges=\(ranges) refusals=\(list.len(errors))\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
