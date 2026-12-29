@@ -12,6 +12,14 @@ Nightly (`nightly.yml`) runs at 01:40Z and on manual dispatch, on `main` only. I
 
 `tools/ci/check -- reach` lists each package with tests that no workflow runs, and each known-reds entry or owner area that no workflow can report. Linux CI runs the same census with the `tools/ci/check` laws. `tools/ci/check/reach/exceptions.hirsel` holds the packages that are staged before testing and the gaps, with a reason each. Linux full also names rotten known reds in its job summary: a label that passed in this nightly and the one before, and was listed before both. A rotten entry does not turn the status red.
 
+Linux CI discovers packages with tests anywhere under `tools/perf/portable/workloads/` when the
+`PackageLaws` step runs. `hirsel run tools/ci/check -- portable-laws` prints the rows it adds to the
+sharded table. Each uses `--frozen --package-store core/vendor`. For a different store or extra
+grants, add an explicit row to `PackageLaws` in `tools/ci/check/workflows/linux-ci.hdata`. If a
+package needs a helper built first, run its whole suite in the staged job. Discovery and `reach`
+use the same manifest census and leave packages with explicit whole-suite commands out of the
+default rows.
+
 The loopback TLS and signing fixtures in the Python test harnesses need
 Go 1.18 or newer on the test host. The QNS endpoint image uses GnuTLS certtool to convert the
 runner's certificate chain and key to DER.
