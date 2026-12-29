@@ -1660,3 +1660,152 @@ fn restored_witness_faults(
             ) => fail("missed MARK did not retry the retained checkpoint"),
     }
 }
+
+fn bucket_rebase_marker(mut client: s3.Client, key: String) waits {
+    let due = s3.deadline_after_ms(client, BUCKET_LAW_OP_MS)
+    let scratch: Bytes = list.new()
+    let _ = s3.fetch(mut client, key, take scratch, due)
+}
+
+fn bucket_rebase_prefetch_body(
+    r: Random,
+    tasks: Tasks,
+    sim: s3.bucket.Bucket,
+    levels: u64,
+) -> Result[u64, Error] waits {
+    let mut settings = default_settings()
+    settings.resident_limit = Some(200135528u64)
+    settings.pack_bytes = Some(65536u64)
+    settings.group_bytes = Some(65536u64)
+    settings.checkpoint_bytes = Some(65536u64)
+    settings.journal_limit = Some(FRAME_LIMIT + 65536u64)
+    settings.rebase_levels = Some(levels)
+    let kind: Kind = Bucket(Lanes(bucket_law_lanes(1)))
+    let options = result.unwrap(bind_settings(kind, 2147483648u64, clone(settings)))
+    let writer_client = bucket_law_client_lanes(sim, tasks, "s3.test", 4042, true, 1)?
+    let mut db = match open_authority(
+        tasks,
+        object_authority(take writer_client, "bucket", BUCKET_LAW_OP_MS),
+        sim.time,
+        r,
+        writer_opening(kind, 2147483648u64, settings),
+    ) {
+        Ok(take opened) => take opened,
+        Error(Refusal(error: take e, ..)) => return Error(take e),
+    }
+    let _ = law_table(mut db, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+    let rows = table(mut db, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+    set_residency(mut db, rows.id, Tiered(compress: false))?
+    let Committed(
+        _,
+    ) = run(
+        mut db,
+        Some(1000000),
+        copy_env(clone(rows)),
+        fn(mut tx: Tx, t: Table[u64, Bytes]) -> Result[(), Error] {
+            for k in 0u64 .. 64 {
+                put(mut tx, t, k, rebase_inline_value(k, 1u8))?
+            }
+            Ok(())
+        },
+    )? else {
+        fail("bucket rebase seed did not commit")
+    }
+    let cut1 = checkpoint(mut db)?
+    durable(mut db, cut1)?
+    let plan = result
+        .unwrap(follower_plan_funded(Bucket(Lanes(bucket_law_lanes(1))), clone(options)))
+    let service = follower_law_service(tasks, plan, 1)?
+    let mut ids = followers()
+    let follow_client = bucket_law_client_lanes(sim, tasks, "s3.test", 4043, true, 1)?
+    let mut marker_client = bucket_law_client_lanes(sim, tasks, "s3.test", 4044, true, 1)?
+    let observed_height: u64 = {
+        let mut mirror = follower(
+            mut ids,
+            follower_slot(follower_owner(service)?, plan)?,
+            object_authority(take follow_client, "bucket", BUCKET_LAW_OP_MS),
+            sim.time,
+            None,
+        )?
+        l96_put_bytes(mut db, rows, 0, rebase_inline_value(0, 2u8))?
+        let cut2 = checkpoint(mut db)?
+        durable(mut db, cut2)?
+        bucket_rebase_marker(mut marker_client, string.from("rebase-start"))
+        let due = clock.deadline_after_ms(host.mono_ns(sim.time), BUCKET_LAW_OP_MS)
+        let current = fresh(mut mirror, due)?
+        let root_ptr = captured_cold_root(current, rows.id)?
+        bucket_rebase_marker(mut marker_client, string.from("rebase-done"))
+        let reading = follower_reader(mirror, VALUE_LIMIT + 1048576)?
+        if get(reading, current, rows, 0)? != Some(rebase_inline_value(0, 2u8))
+            || get(reading, current, rows, 32)? != Some(rebase_inline_value(32, 1u8))
+            || get(reading, current, rows, 63)? != Some(rebase_inline_value(63, 1u8)) {
+            fail("re-based bucket follower lost committed rows")
+        }
+        bucket_rebase_marker(mut marker_client, string.from("reads-done"))
+        let Some(inv) = view current.roots.collections.paging else {
+            fail("missing paging inventory after bucket rebase")
+        }
+        let Some(listed) = std.omap.get(inv.packs, root_ptr.pack) else {
+            fail("missing root pack in bucket inventory")
+        }
+        int.widen(listed.inventory.frames)
+    }
+    close_follower_service(take service)?
+    close(take db)?
+    Ok(observed_height)
+}
+
+fn bucket_rebase_prefetch_trial(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    levels: u64,
+) -> Result[(u64, u64, u64), Error] waits {
+    let sim = s3.bucket.start(tasks, c, s3.bucket.spec(4041))
+    let height = trust_bucket_then(
+        tasks,
+        sim,
+        "s3.test",
+        bucket_rebase_prefetch_body(r, tasks, sim, levels),
+    )?
+    let report = bucket_law_finish(take sim)
+    let mut phase = 0u64
+    let mut rebase_pack_gets = 0u64
+    let mut after_pack_gets = 0u64
+    for item in report.requests {
+        if item.method == "GET" && item.key == "rebase-start" {
+            phase = 1
+        } else if item.method == "GET" && item.key == "rebase-done" {
+            phase = 2
+        } else if item.method == "GET" && item.key == "reads-done" {
+            phase = 3
+        } else if item.method == "GET" && string.starts_with(item.key, "p-") {
+            if phase == 1 {
+                rebase_pack_gets += 1
+            } else if phase == 2 {
+                after_pack_gets += 1
+            }
+        }
+    }
+    assert(phase == 3)
+    Ok((height, rebase_pack_gets, after_pack_gets))
+}
+
+@test
+fn test_bucket_follower_rebase_levels_prefetch(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let (f2, rebase_2, after_2) = bucket_rebase_prefetch_trial(c, r, tasks, 2)?
+    let (f0, rebase_0, after_0) = bucket_rebase_prefetch_trial(c, r, tasks, 0)?
+    if f2 < 2 || f0 != f2 {
+        fail("bucket rebase: expected multi-level tree, got f2=\(f2) f0=\(f0)")
+    }
+    if rebase_2 <= rebase_0 || after_2 != 0 || after_0 < 2 {
+        fail(
+            "bucket rebase mismatch: rebase2=\(rebase_2) after2=\(after_2) rebase0=\(rebase_0) after0=\(after_0)",
+        )
+    }
+    Ok(())
+}

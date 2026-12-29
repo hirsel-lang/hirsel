@@ -26,7 +26,8 @@ type FollowerApplyStart: send {
     service: Sender[FollowerServiceMessage],
     ceiling: u64,
     tasks: Tasks,
-    funding: pager.TieredPagerFunding
+    funding: pager.TieredPagerFunding,
+    rebase_levels: u64
 }
 
 fn follower_startup_reply_bytes() -> u64 {
@@ -196,6 +197,7 @@ fn provision_follower(
         ceiling: plan.options.resident_limit,
         tasks,
         funding,
+        rebase_levels: plan.options.rebase_levels,
     )
     match task.try_spawn(tasks, bytes plan.root, take job, follower_apply_task) {
         Ok(take running) => {
@@ -215,9 +217,455 @@ fn follower_apply_task(take initial: FollowerApplyStart) waits {
         initial.poll_ns,
         initial.tasks,
         initial.funding,
+        initial.rebase_levels,
     )
     // wake-only: a pending wake already wakes the receiver
     let _ = channel.try_send(initial.service, Sweep)
+}
+
+type FollowerPrefetchState {
+    domain: Option[u64],
+    manifest: Option[(u64, Inline[u8, 32])]
+}
+
+const REBASE_PREFETCH_BATCH: u64 = 64
+
+fn follower_reply_capture(
+    response: FollowerResponse,
+) -> Option[View[Arc[object_writer.FollowCapture]] in response] {
+    match view response {
+        Captured(Some(held)) => Some(held),
+        Observed(FollowerReached(Some(held), _, _)) => Some(held),
+        store.Captured(None | Some(..))
+            | store.Historical(..)
+            | store.Observed(
+                store.FollowerReached(None | Some(..), _, _) | store.FollowerWaiting(..),
+            )
+            | store.PagerReady(..)
+            | store.Witnessed(..) => None,
+    }
+}
+
+fn follower_prefetch_witness(
+    source: object_writer.FollowerSource,
+    pager_port: pager.PagerPort,
+    inventory: pages.TieredReadInventory,
+) -> Option[read.ColdWitness] {
+    match view source {
+        DirectorySource(d, _, _) => read.tiered_witness(inventory, Some(view d)),
+        ObjectSource(remote) => match (view inventory.checkpoint, view remote.observed) {
+            (
+                Some(reference),
+                Some(shared),
+            ) => Some(BucketCapture(
+                pages.share_observations(shared),
+                reference,
+                pager.share_port(pager_port),
+            )),
+            (None | Some(..), None | Some(..)) => None,
+        },
+    }
+}
+
+fn witness_prefetch_error(
+    source: object_writer.FollowerSource,
+    pager_port: pager.PagerPort,
+    inventory: pages.TieredReadInventory,
+    frame: Option[format.TieredFrameId],
+    take problem: Error,
+) -> Error waits {
+    let Some(take evidence) = follower_prefetch_witness(source, pager_port, inventory) else {
+        return take problem
+    }
+    let staged: Result[(), Error] = Error(take problem)
+    match read.decide_cold(evidence, std.omap.snapshot(inventory.packs), frame, take staged) {
+        Ok(()) => fail("unreachable: staged error cannot succeed"),
+        Error(take witnessed) => take witnessed,
+    }
+}
+
+fn record_prefetch_edge(
+    ptr: page_layout.PagePtr,
+    expected: Option[u8],
+    mut seen: Map[(u64, u64), ()],
+    mut bytes_left: u64,
+    mut frames_left: u64,
+    mut out: List[(format.TieredTarget, Option[u8])],
+) -> Result[(), Error] {
+    let key = (ptr.pack, ptr.offset)
+    if map.contains(seen, key) {
+        return Ok(())
+    }
+    let charge = 16u64 + int.widen(ptr.len)
+    if frames_left == 0 || charge > bytes_left {
+        return Ok(())
+    }
+    types.capacity(map.try_reserve(mut seen, 1))?
+    types.capacity(list.try_reserve(mut out, 1))?
+    map.insert(mut seen, key, ())
+    bytes_left -= charge
+    frames_left -= 1
+    list.push(mut out, (TieredPage(ptr), expected))
+    Ok(())
+}
+
+fn collect_hot_overlay_cold_edges(
+    page: Arc[page_layout.Page],
+    remaining_levels: u64,
+    mut seen: Map[(u64, u64), ()],
+    mut bytes_left: u64,
+    mut frames_left: u64,
+    mut out: List[(format.TieredTarget, Option[u8])],
+) -> Result[(), Error] {
+    if remaining_levels == 0 {
+        return Ok(())
+    }
+    let image = page_layout.image_of(page)
+    let level = page_layout.level(image)
+    if level == 0 {
+        return Ok(())
+    }
+    for slot in 0u64 .. page_layout.count(image) {
+        match page_layout.child_slot(page, slot) {
+            Some(ColdPage(ptr)) => {
+                record_prefetch_edge(
+                    ptr,
+                    Some(level - 1),
+                    mut seen,
+                    mut bytes_left,
+                    mut frames_left,
+                    mut out,
+                )?
+            },
+            Some(HotPage(child)) => {
+                collect_hot_overlay_cold_edges(
+                    child,
+                    remaining_levels - 1,
+                    mut seen,
+                    mut bytes_left,
+                    mut frames_left,
+                    mut out,
+                )?
+            },
+            None => (),
+        }
+    }
+    Ok(())
+}
+
+fn collect_collection_rebase_roots(
+    root: Arc[page_layout.Page],
+    rebase_levels: u64,
+    mut seen: Map[(u64, u64), ()],
+    mut bytes_left: u64,
+    mut frames_left: u64,
+    mut out: List[(format.TieredTarget, Option[u8])],
+) -> Result[(), Error] {
+    let image = page_layout.image_of(root)
+    if page_layout.level(image) != 0 {
+        for slot in 0u64 .. page_layout.count(image) {
+            collect_collection_rebase_roots(
+                option.unwrap(page_layout.child(root, slot)),
+                rebase_levels,
+                mut seen,
+                mut bytes_left,
+                mut frames_left,
+                mut out,
+            )?
+        }
+        return Ok(())
+    }
+    for slot in 0u64 .. page_layout.count(image) {
+        let desc = pages.unwrap_collection_descriptor(page_layout.value_at(root, slot))
+        if desc.residency != ResidentTiered {
+            continue
+        }
+        match page_layout.child_slot(root, slot) {
+            Some(ColdPage(ptr)) => {
+                record_prefetch_edge(ptr, None, mut seen, mut bytes_left, mut frames_left, mut out)?
+            },
+            Some(HotPage(page)) => {
+                collect_hot_overlay_cold_edges(
+                    page,
+                    rebase_levels - 1,
+                    mut seen,
+                    mut bytes_left,
+                    mut frames_left,
+                    mut out,
+                )?
+            },
+            None => (),
+        }
+    }
+    Ok(())
+}
+
+// §13.2 "Prefetch, then swap": before publishing a re-based capture, warm the
+// top `rebase_levels` levels of each Tiered collection in one batch per level
+// through the follower's pager, verifying pack identity and staying within its
+// RAM cache bounds.
+fn prefetch_inventory_levels(
+    source: object_writer.FollowerSource,
+    pager_port: pager.PagerPort,
+    inventory: pages.TieredReadInventory,
+    take roots: List[(format.TieredTarget, Option[u8])],
+    rebase_levels: u64,
+    deadline: u64,
+    mut seen: Map[(u64, u64), ()],
+    mut bytes_left: u64,
+    mut frames_left: u64,
+) -> Result[(), Error] waits {
+    let mut current = take roots
+    for depth in 0u64 .. rebase_levels {
+        if list.len(current) == 0 {
+            break
+        }
+        let mut next_level: List[(format.TieredTarget, Option[u8])] = list.new()
+        let mut start = 0u64
+        while start < list.len(current) limit list.len(current) {
+            let end = order.min(start + REBASE_PREFETCH_BATCH, list.len(current))
+            let mut siblings: List[format.TieredTarget] = list.new()
+            let sibling_count = end - start - 1
+            if sibling_count != 0 {
+                types.capacity(list.try_reserve(mut siblings, sibling_count))?
+                for i in start + 1 .. end {
+                    list.push(mut siblings, clone(current[i].0))
+                }
+            }
+            let demand = pager.TieredPointDemand(
+                target: clone(current[start].0),
+                key: list.new(),
+                values: ValuesNone,
+                room: 0,
+                descent: PrefetchBatch,
+                paths: list.new(),
+                siblings: take siblings,
+                packs: std.omap.snapshot(inventory.packs),
+                next_stamp: inventory.next_stamp,
+                deadline: deadline,
+                grant: None,
+            )
+            let delivery = match pager.tiered_point_delivery(pager_port, take demand) {
+                Ok(take ready) => take ready,
+                Error(take problem) => {
+                    return Error(witness_prefetch_error(
+                        source,
+                        pager_port,
+                        inventory,
+                        None,
+                        take problem,
+                    ))
+                },
+            }
+            let pager.TieredPointDelivery(
+                frames: take frames,
+                failure: take failure,
+                ..,
+            ) = take delivery
+            if let Some((take failed, take problem)) = take failure {
+                return Error(witness_prefetch_error(
+                    source,
+                    pager_port,
+                    inventory,
+                    Some(format.tiered_frame_id(failed)),
+                    take problem,
+                ))
+            }
+            if list.len(frames) != end - start {
+                let first = format.tiered_frame_id(current[start].0)
+                return Error(format.disk_fault(
+                    manifest.paged_pack_path(first.pack)?,
+                    first.offset,
+                    Malformed,
+                ))
+            }
+            for offset in 0u64 .. list.len(frames) {
+                let frame = view frames[offset]
+                let expected = current[start + offset].1
+                let TieredImage(page) = view frame.payload else {
+                    return Error(format.disk_fault(
+                        manifest.paged_pack_path(frame.identity.pack)?,
+                        frame.identity.offset,
+                        Malformed,
+                    ))
+                }
+                let image = page_layout.image_of(page)
+                let height = page_layout.level(image)
+                if let Some(wanted) = expected {
+                    if height != wanted {
+                        return Error(format.disk_fault(
+                            manifest.paged_pack_path(frame.identity.pack)?,
+                            frame.identity.offset,
+                            Malformed,
+                        ))
+                    }
+                }
+                if depth + 1 < rebase_levels && height > 0 {
+                    for slot in 0u64 .. page_layout.count(image) {
+                        if let Some(ColdPage(child)) = page_layout.child_slot(page, slot) {
+                            record_prefetch_edge(
+                                child,
+                                Some(height - 1),
+                                mut seen,
+                                mut bytes_left,
+                                mut frames_left,
+                                mut next_level,
+                            )?
+                        }
+                    }
+                }
+            }
+            start = end
+        }
+        current = take next_level
+    }
+    Ok(())
+}
+
+fn record_prefetch_state(
+    source: object_writer.FollowerSource,
+    capture: object_writer.FollowCapture,
+    mut prefetched: FollowerPrefetchState,
+) {
+    match view source {
+        ObjectSource(_) => {
+            prefetched.domain = Some(capture.log_id)
+        },
+        DirectorySource(..) => match follower_pager_capture(capture) {
+            Some((_, Some(first_inv))) => match first_inv.directory {
+                Some((_, digest)) => {
+                    prefetched.manifest = Some((first_inv.generation, digest))
+                },
+                None => {
+                    prefetched.domain = Some(capture.log_id)
+                },
+            },
+            Some((_, None)) | None => {
+                prefetched.domain = Some(capture.log_id)
+            },
+        },
+    }
+}
+
+fn prefetch_rebase_levels(
+    source: object_writer.FollowerSource,
+    pager_port: pager.PagerPort,
+    capture: object_writer.FollowCapture,
+    cache_bytes: u64,
+    rebase_levels: u64,
+    deadline: u64,
+    mut prefetched: FollowerPrefetchState,
+) -> Result[(), Error] waits {
+    if rebase_levels == 0 {
+        return Ok(())
+    }
+    let Some((_, Some(first_inv))) = follower_pager_capture(capture) else {
+        return Ok(())
+    }
+    let is_rebase = match view source {
+        ObjectSource(_) => prefetched.domain != Some(capture.log_id),
+        DirectorySource(..) => match first_inv.directory {
+            Some((_, digest)) => prefetched.manifest != Some((first_inv.generation, digest)),
+            None => prefetched.domain != Some(capture.log_id),
+        },
+    }
+    if !is_rebase {
+        return Ok(())
+    }
+    let mut seen: Map[(u64, u64), ()] = map.new()
+    let mut bytes_left = cache_bytes
+    let mut frames_left = pager.TIERED_CACHE_FRAMES_MAX
+    let mut shared_roots: List[(format.TieredTarget, Option[u8])] = list.new()
+    let mut extra: List[
+        (Arc[pages.TieredReadInventory], List[(format.TieredTarget, Option[u8])]),
+    ] = list.new()
+    for tip in capture.state.tips {
+        let Some(inv) = view tip.roots.collections.paging else {
+            continue
+        }
+        if inv.generation == first_inv.generation && inv.next_stamp == first_inv.next_stamp {
+            collect_collection_rebase_roots(
+                tip.roots.collections.root,
+                rebase_levels,
+                mut seen,
+                mut bytes_left,
+                mut frames_left,
+                mut shared_roots,
+            )?
+        } else {
+            let mut roots: List[(format.TieredTarget, Option[u8])] = list.new()
+            collect_collection_rebase_roots(
+                tip.roots.collections.root,
+                rebase_levels,
+                mut seen,
+                mut bytes_left,
+                mut frames_left,
+                mut roots,
+            )?
+            if list.len(roots) != 0 {
+                types.capacity(list.try_reserve(mut extra, 1))?
+                list.push(mut extra, (arc.share(inv), take roots))
+            }
+        }
+    }
+    for kept in capture.state.pins {
+        let Some(inv) = view kept.roots.collections.paging else {
+            continue
+        }
+        if inv.generation == first_inv.generation && inv.next_stamp == first_inv.next_stamp {
+            collect_collection_rebase_roots(
+                kept.roots.collections.root,
+                rebase_levels,
+                mut seen,
+                mut bytes_left,
+                mut frames_left,
+                mut shared_roots,
+            )?
+        } else {
+            let mut roots: List[(format.TieredTarget, Option[u8])] = list.new()
+            collect_collection_rebase_roots(
+                kept.roots.collections.root,
+                rebase_levels,
+                mut seen,
+                mut bytes_left,
+                mut frames_left,
+                mut roots,
+            )?
+            if list.len(roots) != 0 {
+                types.capacity(list.try_reserve(mut extra, 1))?
+                list.push(mut extra, (arc.share(inv), take roots))
+            }
+        }
+    }
+    if list.len(shared_roots) != 0 {
+        prefetch_inventory_levels(
+            source,
+            pager_port,
+            first_inv,
+            take shared_roots,
+            rebase_levels,
+            deadline,
+            mut seen,
+            mut bytes_left,
+            mut frames_left,
+        )?
+    }
+    for take item in take extra {
+        let (take inv, take roots) = take item
+        prefetch_inventory_levels(
+            source,
+            pager_port,
+            inv,
+            take roots,
+            rebase_levels,
+            deadline,
+            mut seen,
+            mut bytes_left,
+            mut frames_left,
+        )?
+    }
+    record_prefetch_state(source, capture, mut prefetched)
+    Ok(())
 }
 
 // The Store whose pager a reply needs, and the LOCATE inventory of the tree
@@ -259,12 +707,16 @@ fn follower_needs_pager(tree: pages.PageTree) -> bool {
 }
 
 fn follower_reply(
-    clock: Clock,
+    c: Clock,
     mut source: object_writer.FollowerSource,
     tasks: Tasks,
     funding: pager.TieredPagerFunding,
+    rebase_levels: u64,
+    allow_prefetch: bool,
+    mut prefetched: FollowerPrefetchState,
     opened: OpenToken,
     op_ms: u64,
+    deadline: u64,
     mut local: Option[(pager.PagerPort, Task[()])],
     outlet: Sender[Result[FollowerResponse, Error]],
     take candidate: Result[FollowerResponse, Error],
@@ -308,7 +760,7 @@ fn follower_reply(
                             PagerBucket(
                                 take minted_place,
                                 take minted_packs,
-                                clock,
+                                c,
                                 op_ms,
                                 remote.cache,
                                 take minted_monitor,
@@ -339,7 +791,37 @@ fn follower_reply(
     }
     // Both messages use the caller's single reply slot. The sender does not
     // enlarge the §12.5 request charge, including for a resident follower.
+    if !allow_prefetch {
+        if let Some(held) = follower_reply_capture(response) {
+            record_prefetch_state(source, held, mut prefetched)
+        }
+    }
     if let Some(pair) = local {
+        if allow_prefetch {
+            if let Some(held) = follower_reply_capture(response) {
+                let effective_deadline = if deadline != 0 {
+                    deadline
+                } else if op_ms != 0 {
+                    clock.deadline_after_ms(host.mono_ns(c), op_ms)
+                } else {
+                    0u64
+                }
+                if let Error(
+                    take problem,
+                ) = prefetch_rebase_levels(
+                    source,
+                    pair.0,
+                    held,
+                    funding.cache_bytes,
+                    rebase_levels,
+                    effective_deadline,
+                    mut prefetched,
+                ) {
+                    let _ = channel.send(outlet, Error(take problem))
+                    return false
+                }
+            }
+        }
         let observed = match source {
             ObjectSource(remote) => match remote.observed {
                 Some(shared) => Some(pages.share_observations(shared)),

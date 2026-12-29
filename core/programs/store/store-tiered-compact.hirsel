@@ -14,16 +14,18 @@
 //
 // Deadlist cells do not move with their frames. The cut that retires a pack
 // deletes the cells that name it, so when their holder goes, those frames stay
-// counted in the `live` of the pack they moved to. That over-count can put off
-// the pack's next probe. It cannot free a frame a holder reaches, because `live`
-// only picks which packs to probe: a Tiered pack retires when a probe has moved
-// every frame still reached, or on the Tiered-idle rule.
-// Not built yet: recount probes (`repair_cuts`), which would correct it.
+// counted in the `live` of the pack they moved to. Recount probes
+// (`repair_cuts`) walk unprobed packs without copying, replacing `live` with
+// the exact matched sum, clearing every lineage cell naming the pack, and
+// retiring the pack when the sum is zero.
 // AP16's redo keeps this cut's staged moves, queue rewrites included
 // (§13.6a T8); only a refused compaction step drops them.
 pkg type TieredCompaction: send {
     // Unfinished members of the admitted cohort, including those at row zero.
     probes: Map[u64, TieredProbeCursor],
+    // Qualifying reading cuts since each listed class-3/4 pack was emitted or
+    // last finished a probe (§13.6 `repair_cuts`). Memory only: resets on open.
+    cuts_since_probe: Map[u64, u64],
     // One share of each generation's read inventory. A Snapshot reads its
     // Cold slots through the inventory of the generation it was taken at, so
     // Remove defers a retired Tiered pack while a share other than this one
@@ -49,6 +51,7 @@ pkg type TieredCompaction: send {
 pkg fn no_tiered_compaction() -> TieredCompaction {
     TieredCompaction(
         probes: map.new(),
+        cuts_since_probe: map.new(),
         held: list.new(),
         unrepaired: map.new(),
         spent_bytes: 0,
@@ -102,7 +105,10 @@ pkg type TieredRepairReads {
     spent_ms: u64,
     // The repair reads' one Zstd1 decode slot.
     zstd: manifest.ZstdSlot,
-    undo: Option[CompactUndo]
+    undo: Option[CompactUndo],
+    // Running sum of matched frame payload lengths (`live` unit) while
+    // walking the active recount probe in this cut.
+    recount_sum: u64
 }
 
 type CompactUndo {
@@ -128,6 +134,7 @@ pkg fn no_repair_reads() -> TieredRepairReads {
         spent_ms: 0,
         zstd: manifest.zstd_slot(),
         undo: None,
+        recount_sum: 0,
     )
 }
 
@@ -153,6 +160,7 @@ pkg fn repair_reads(
         spent_ms: 0,
         zstd: manifest.zstd_slot(),
         undo: None,
+        recount_sum: 0,
     )
 }
 
@@ -338,7 +346,9 @@ pkg type TieredCompactWork {
 
 pkg type TieredCompactStep {
     probes: Map[u64, TieredProbeCursor],
+    cuts_since_probe: Map[u64, u64],
     retiring: List[u64],
+    recounted: List[(u64, u64)],
     moved: List[(u64, u64)],
     queue: Map[u64, TieredQueueMove],
     // The per-pack unrepaired counts the cut installs, and what its
@@ -963,6 +973,142 @@ fn compact_damaged_row(
     Ok(true)
 }
 
+fn recount_queue_matches(
+    work: TieredCompactWork,
+    mut reads: TieredRepairReads,
+    source: TieredPageSource,
+    at: u64,
+    queued: manifest.DeferredFree,
+    pack: u64,
+    row: manifest.PackIndexRow,
+) -> Result[bool, store.Error] waits {
+    match map.get(work.queue, at) {
+        Some(moved) => match view moved.value {
+            MovedQueuePage(
+                slot,
+            ) => Ok(option.is_some(probe_tiered_path(source, mut reads, slot, pack, row)?)),
+            MovedQueueBlob(_, _) => Ok(false),
+        },
+        None => match queued.target {
+            TieredPage(
+                ptr,
+            ) => Ok(option.is_some(
+                probe_tiered_path(source, mut reads, ColdPage(ptr), pack, row)?,
+            )),
+            TieredBlob(reference) => probe_frame_matches(pack, row, TieredBlob(reference)),
+        },
+    }
+}
+
+fn recount_row_reads(
+    work: TieredCompactWork,
+    mut reads: TieredRepairReads,
+    source: TieredPageSource,
+    index: CompactQueueIndex,
+    seq: u64,
+    row: manifest.PackIndexRow,
+) -> Result[bool, store.Error] waits {
+    let matching = map.get(index.locations, (seq, row.offset))
+    let mut hit = 0u64
+    let mut pending = 0u64
+    loop forever {
+        let candidate = match matching {
+            Some(ids) if hit < list.len(ids) => ids[hit],
+            None | Some(..) => list.len(index.roots),
+        }
+        let uncertain = if pending < list.len(index.unresolved) {
+            index.unresolved[pending]
+        } else {
+            list.len(index.roots)
+        }
+        let id = order.min(candidate, uncertain)
+        if id == list.len(index.roots) {
+            break
+        }
+        if candidate == id {
+            hit += 1
+        }
+        if uncertain == id {
+            pending += 1
+        }
+        let (at, queued) = index.roots[id]
+        if recount_queue_matches(work, mut reads, source, at, queued, seq, row)? {
+            return Ok(true)
+        }
+    }
+    for slot in 0 .. list.len(work.roots) {
+        let Some(
+            edge,
+        ) = promotion_collection_root(work.roots[slot].collections, row.collection)? else {
+            continue
+        }
+        if option.is_some(probe_tiered_path(source, mut reads, edge, seq, row)?) {
+            return Ok(true)
+        }
+    }
+    Ok(false)
+}
+
+// §13.6 "A probe across cuts": a recount probe copies nothing and adds each
+// positively matched frame's payload length (`live` unit) once to its sum.
+fn recount_row(
+    mut work: TieredCompactWork,
+    source: TieredPageSource,
+    index: CompactQueueIndex,
+    seq: u64,
+    row: manifest.PackIndexRow,
+) -> Result[bool, store.Error] waits {
+    let mut reads = replace(mut work.reads, no_repair_reads())
+    let matched = recount_row_reads(work, mut reads, source, index, seq, row)
+    work.reads = take reads
+    if matched? {
+        work.reads.recount_sum = int.saturating_add(work.reads.recount_sum, int.widen(row.len))
+    }
+    Ok(true)
+}
+
+fn recount_damaged_row(
+    mut work: TieredCompactWork,
+    source: TieredPageSource,
+    index: CompactQueueIndex,
+    seq: u64,
+    row: manifest.PackIndexRow,
+) -> Result[bool, store.Error] waits {
+    let saved_sum = work.reads.recount_sum
+    let tried = recount_row(mut work, source, index, seq, row)
+    let fault = match take tried {
+        Ok(done) => return Ok(done),
+        Error(take problem) => {
+            if let Corrupt(_) = view problem {
+                let Corrupt(take fault) = take problem else {
+                    fail("unreachable")
+                }
+                take fault
+            } else {
+                return Error(take problem)
+            }
+        },
+    }
+    let Some(_) = work.reads.failed else {
+        return Error(Corrupt(take fault))
+    }
+    work.reads.failed = None
+    work.reads.recount_sum = saved_sum
+    if work.reads.stalled {
+        work.reads.stalled = false
+        return Ok(false)
+    }
+    let width: u64 = int.widen(row.len)
+    work.reads.spent_bytes = int.saturating_add(work.reads.spent_bytes, 16 + width)
+    let before = match map.remove(mut work.reads.passed, seq) {
+        Some(passes) => passes,
+        None => 0u64,
+    }
+    types.capacity(map.try_reserve(mut work.reads.passed, 1))?
+    let _ = map.insert(mut work.reads.passed, seq, before + 1)
+    Ok(true)
+}
+
 pkg fn compact_probes(
     source: TieredPageSource,
     queued: List[manifest.DeferredFree],
@@ -971,6 +1117,33 @@ pkg fn compact_probes(
     mut work: TieredCompactWork,
     mut probes: Map[u64, TieredProbeCursor],
     mut retiring: List[u64],
+    mut unrepaired: Map[u64, u64],
+    budget: u64,
+) -> Result[(), store.Error] waits {
+    let mut recounted: List[(u64, u64)] = list.new()
+    compact_probes_with_recount(
+        source,
+        queued,
+        installed_queue,
+        first_added,
+        mut work,
+        mut probes,
+        mut retiring,
+        mut recounted,
+        mut unrepaired,
+        budget,
+    )
+}
+
+pkg fn compact_probes_with_recount(
+    source: TieredPageSource,
+    queued: List[manifest.DeferredFree],
+    installed_queue: Arc[page_layout.Page],
+    first_added: u64,
+    mut work: TieredCompactWork,
+    mut probes: Map[u64, TieredProbeCursor],
+    mut retiring: List[u64],
+    mut recounted: List[(u64, u64)],
     mut unrepaired: Map[u64, u64],
     budget: u64,
 ) -> Result[(), store.Error] waits {
@@ -1012,6 +1185,7 @@ pkg fn compact_probes(
         mut work,
         mut probes,
         mut retiring,
+        mut recounted,
         mut unrepaired,
         budget,
     )
@@ -1026,6 +1200,7 @@ fn compact_packs(
     mut work: TieredCompactWork,
     mut probes: Map[u64, TieredProbeCursor],
     mut retiring: List[u64],
+    mut recounted: List[(u64, u64)],
     mut unrepaired: Map[u64, u64],
     budget: u64,
 ) -> Result[(), store.Error] waits {
@@ -1038,6 +1213,7 @@ fn compact_packs(
             continue
         }
         let mut walk = take cursor
+        let is_recount = walk.recount
         let rows_before = walk.rows
         // A path to this pack's frames can cross a damaged frame of another
         // pack, so any damage makes every probe of the cut a repairing one.
@@ -1047,6 +1223,7 @@ fn compact_packs(
         if listed_damaged {
             before = Some((clone(walk), compact_saved(work)?))
         }
+        work.reads.recount_sum = walk.sum
         let walked = probe_tiered_index(
             source,
             seq,
@@ -1057,6 +1234,12 @@ fn compact_packs(
                 mut state: TieredCompactWork,
                 row: manifest.PackIndexRow,
             ) -> Result[bool, store.Error] waits {
+                if is_recount {
+                    if repairing {
+                        return recount_damaged_row(mut state, source, index, seq, row)
+                    }
+                    return recount_row(mut state, source, index, seq, row)
+                }
                 if repairing {
                     return compact_damaged_row(mut state, source, index, seq, row)
                 }
@@ -1108,6 +1291,9 @@ fn compact_packs(
                 }
             },
         }
+        if is_recount {
+            walk.sum = work.reads.recount_sum
+        }
         left = int.saturating_sub(left, walk.rows - rows_before)
         if let Some(passes) = map.remove(mut work.reads.passed, seq) {
             walk.passed += passes
@@ -1123,8 +1309,17 @@ fn compact_packs(
             continue
         }
         if finished {
-            types.capacity(list.try_reserve(mut retiring, 1))?
-            list.push(mut retiring, seq)
+            if is_recount {
+                types.capacity(list.try_reserve(mut recounted, 1))?
+                list.push(mut recounted, (seq, walk.sum))
+                if walk.sum == 0 {
+                    types.capacity(list.try_reserve(mut retiring, 1))?
+                    list.push(mut retiring, seq)
+                }
+            } else {
+                types.capacity(list.try_reserve(mut retiring, 1))?
+                list.push(mut retiring, seq)
+            }
         } else {
             types.capacity(map.try_reserve(mut probes, 1))?
             map.insert(mut probes, seq, take walk)
@@ -1154,10 +1349,42 @@ pkg fn select_compaction(
     damaged: Map[u64, ()],
     bytes_left: u64,
 ) -> Result[Map[u64, TieredProbeCursor], store.Error] {
+    select_compaction_with_recount(installed, running, permille, 0, map.new(), damaged, bytes_left)
+}
+
+pkg fn select_compaction_with_recount(
+    installed: manifest.PageLocations,
+    running: Map[u64, TieredProbeCursor],
+    permille: u64,
+    repair_cuts: u64,
+    cuts_since_probe: Map[u64, u64],
+    damaged: Map[u64, ()],
+    bytes_left: u64,
+) -> Result[Map[u64, TieredProbeCursor], store.Error] {
     // Reading cuts admit once, at the start of a cut with no cohort.
     // compact_probes serves these cursors in pack sequence order.
+    // §13.6 "Progress": a ratio (or damage) selection that converts a running
+    // recount into compaction resets that member's cursor and sum once, in its
+    // existing place.
     if map.len(running) != 0 {
-        return Ok(clone(running))
+        let mut kept: Map[u64, TieredProbeCursor] = map.new()
+        types.capacity(map.try_reserve(mut kept, map.len(running)))?
+        for (seq, cursor) in running {
+            let mut next = clone(cursor)
+            if cursor.recount {
+                if let Some(pack) = manifest.disk_index_get(installed.packs, seq) {
+                    let convert_damaged = bytes_left != 0
+                        && map.contains(damaged, seq)
+                        && (pack.class == 3 || pack.class == 4)
+                        && pack.live != 0
+                    if pack_selected_for_compaction(pack, permille) || convert_damaged {
+                        next = start_tiered_probe(pack)
+                    }
+                }
+            }
+            map.insert(mut kept, seq, take next)
+        }
+        return Ok(take kept)
     }
     // §13.6 "Damaged packs": a damaged pack with a live frame is admitted
     // whatever its ratio, in ascending sequence within the round's account.
@@ -1187,11 +1414,16 @@ pkg fn select_compaction(
     let mut probes: Map[u64, TieredProbeCursor] = map.new()
     let mut inventory = std.omap.range(installed.packs.values, Unbounded, Unbounded)
     while let Some((seq, pack)) = std.omap.next(mut inventory) forever {
-        if !map.contains(admitted, seq) && !pack_selected_for_compaction(pack, permille) {
+        if pack.class != 3 && pack.class != 4 {
             continue
         }
-        types.capacity(map.try_reserve(mut probes, 1))?
-        map.insert(mut probes, seq, start_tiered_probe(pack))
+        if map.contains(admitted, seq) || pack_selected_for_compaction(pack, permille) {
+            types.capacity(map.try_reserve(mut probes, 1))?
+            map.insert(mut probes, seq, start_tiered_probe(pack))
+        } else if repair_cuts != 0 && map.get_or(cuts_since_probe, seq, 0u64) >= repair_cuts {
+            types.capacity(map.try_reserve(mut probes, 1))?
+            map.insert(mut probes, seq, start_tiered_recount_probe(pack))
+        }
     }
     Ok(take probes)
 }

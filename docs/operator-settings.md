@@ -496,6 +496,18 @@ Store binds this `u64` at open. Disk writers. Defaults to 500 per thousand. Acce
 
 This setting trades ordinary checkpoint work against space. Each checkpoint drains the emptiest qualifying Memory packs first. It moves up to twice the bytes it changed, or 1 MiB if that is more (`store.pack_bytes` if that is less than 1 MiB), and the next checkpoint continues. So after a large delete the disk space returns over several checkpoints, and an idle Store returns none. Even 1000 gives no deadline for reclaiming a deleted value. To reclaim obsolete frames and retired journals in a stopped Directory Store, run `hirsel store purge DIR --dry-run` and review the reported holds, then run `hirsel store purge DIR`. Explicit purge ignores the ratio. Use `hirsel store backup DIR TARGET --custody C --clean` for a restore copy without obsolete frames. Keep the default exact copy for offset-based repair. Neither operation cleans earlier copies or the device.
 
+<a id="store-repair-cuts"></a>
+
+## `store.repair_cuts`
+
+Store binds this `u64` at open. Disk writers. Defaults to 64 qualifying reading cuts. A Tiered pack not probed in this many cuts qualifies for a recount probe to repair live-byte drift. Zero disables recount admission.
+
+<a id="store-rebase-levels"></a>
+
+## `store.rebase_levels`
+
+Store binds this `u64` at open. Disk followers. Defaults to 2 top B-tree levels of each Tiered collection prefetched into the follower cache before publishing a re-based root. Zero skips prefetching.
+
 <a id="store-claim-ms"></a>
 
 ## `store.claim_ms`

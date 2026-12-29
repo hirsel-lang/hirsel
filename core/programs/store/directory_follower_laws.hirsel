@@ -559,3 +559,181 @@ fn follower_wait_reuses_only_an_unchanged_short_capture(
     }
     Ok(())
 }
+
+fn rebase_inline_value(seed: u64, tag: u8) -> Bytes {
+    let mut out: Bytes = list.with_capacity(512)
+    list.fill(mut out, 512, int.truncate(seed ^ int.widen(tag)))
+    out[0u64] = tag
+    take out
+}
+
+fn directory_rebase_prefetch_trial(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+    levels: u64,
+    row_count: u64,
+) -> Result[(u64, u64, u64, u64), Error] waits {
+    let (
+        send,
+        trace,
+    ): (Sender[List[std.sim.fs.IoEvent]], Receiver[List[std.sim.fs.IoEvent]]) = channel.new(1)
+    let (
+        root,
+        server,
+    ) = sim_disk_mount_with(
+        tasks,
+        c,
+        std.sim.fs.new(),
+        std.sim.world.plan(4040),
+        16777216,
+        Some(IoOrder(take send)),
+    )
+    let dir = csim_publication_set_up(root, "store")?
+    let mut options = directory_cold_follower_options()?
+    options.rebase_levels = levels
+    let mut db = open_funded(tasks, dir, c, r, clone(options))?
+    let _ = law_table(mut db, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+    let rows = table(mut db, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+    set_residency(mut db, rows.id, Tiered(compress: false))?
+    let Committed(
+        _,
+    ) = run(
+        mut db,
+        Some(1000000),
+        copy_env((clone(rows), row_count)),
+        fn(mut tx: Tx, env: (Table[u64, Bytes], u64)) -> Result[(), Error] {
+            for k in 0u64 .. env.1 {
+                put(mut tx, env.0, k, rebase_inline_value(k, 1u8))?
+            }
+            Ok(())
+        },
+    )? else {
+        fail("rebase prefetch seed did not commit")
+    }
+    let _ = checkpoint(mut db)?
+    close(take db)?
+    let plan = result.unwrap(follower_plan_funded(Directory, clone(options)))
+    let service = follower_law_service(tasks, plan, 1)?
+    let mut ids = followers()
+    let root_frames: u64 = {
+        let mut mirror = follower(
+            mut ids,
+            follower_slot(follower_owner(service)?, plan)?,
+            log_authority(dir),
+            c,
+            None,
+        )?
+        let mut writer = open_funded(tasks, dir, c, r, clone(options))?
+        l96_put_bytes(mut writer, rows, 0, rebase_inline_value(0, 2u8))?
+        let _ = checkpoint(mut writer)?
+        close(take writer)?
+        // Phase 1: record the MANIFEST file node before re-base.
+        host.sync_dir(root) ?=> Io
+        let _ = manifest.read_page_manifest_bytes(dir)?
+        // Phase 2: follower re-base (must prefetch top `levels` before swap).
+        host.sync_dir(root) ?=> Io
+        let due = clock.deadline_after_ms(host.mono_ns(c), BUCKET_LAW_OP_MS)
+        let current = fresh(mut mirror, due)?
+        let root_ptr = captured_cold_root(current, rows.id)?
+        // Phase 3: reads across leaves after re-base.
+        host.sync_dir(root) ?=> Io
+        let reading = follower_reader(mirror, VALUE_LIMIT + 1048576)?
+        if get(reading, current, rows, 0)? != Some(rebase_inline_value(0, 2u8)) {
+            fail("re-based follower lost updated key 0")
+        }
+        if row_count > 1 {
+            let mid = row_count / 2
+            let last = row_count - 1
+            if get(reading, current, rows, mid)? != Some(rebase_inline_value(mid, 1u8))
+                || get(reading, current, rows, last)? != Some(rebase_inline_value(last, 1u8)) {
+                fail("re-based follower lost sibling leaf rows")
+            }
+        }
+        host.sync_dir(root) ?=> Io
+        let Some(inv) = view current.roots.collections.paging else {
+            fail("missing paging inventory after rebase")
+        }
+        let Some(listed) = std.omap.get(inv.packs, root_ptr.pack) else {
+            fail("missing root pack in inventory")
+        }
+        int.widen(listed.inventory.frames)
+    }
+    close_follower_service(take service)?
+    drop(take dir)
+    let _ = sim_disk_unmount(take root, take server)
+    let events = result.unwrap(channel.receive(trace))
+    let mut total_syncs = 0u64
+    for event in events {
+        if let DirectorySynced(0, _) = event {
+            total_syncs += 1
+        }
+    }
+    assert(total_syncs >= 4)
+    let base_sync = total_syncs - 4
+    let mut sync_seen = 0u64
+    let mut manifest_nodes: Map[u64, ()] = map.new()
+    let mut rebase_pack_bytes = 0u64
+    let mut after_pack_reads = 0u64
+    let mut after_pack_bytes = 0u64
+    for event in events {
+        match event {
+            DirectorySynced(0, _) => {
+                sync_seen += 1
+            },
+            FileRead(node, _, bytes_read) => {
+                if sync_seen == base_sync + 1 {
+                    map.insert(mut manifest_nodes, node, ())
+                } else if sync_seen == base_sync + 2 {
+                    if !map.contains(manifest_nodes, node) {
+                        rebase_pack_bytes += bytes_read
+                    }
+                } else if sync_seen == base_sync + 3 {
+                    if !map.contains(manifest_nodes, node) {
+                        after_pack_reads += 1
+                        after_pack_bytes += bytes_read
+                    }
+                }
+            },
+            std.sim.fs.FileChanged(..)
+                | std.sim.fs.FileSynced(..)
+                | std.sim.fs.DirectorySynced(..)
+                | std.sim.fs.Renamed(..) => (),
+        }
+    }
+    assert(map.len(manifest_nodes) >= 1)
+    Ok((root_frames, rebase_pack_bytes, after_pack_reads, after_pack_bytes))
+}
+
+@test
+fn test_directory_follower_rebase_levels_prefetch(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    let (
+        f2,
+        rebase_bytes_2,
+        after_2,
+        after_b2,
+    ) = directory_rebase_prefetch_trial(tasks, c, r, 2, 64)?
+    let (
+        f0,
+        rebase_bytes_0,
+        after_0,
+        after_b0,
+    ) = directory_rebase_prefetch_trial(tasks, c, r, 0, 64)?
+    let (f_shallow, _, after_shallow, _) = directory_rebase_prefetch_trial(tasks, c, r, 4, 1)?
+    if f2 < 2 || f0 != f2 {
+        fail("directory rebase: expected multi-level tree, got f2=\(f2) f0=\(f0)")
+    }
+    if rebase_bytes_2 <= rebase_bytes_0 || after_2 != 0 || after_0 < 2 {
+        fail(
+            "directory rebase mismatch: rb2=\(rebase_bytes_2) rb0=\(rebase_bytes_0) after2=\(after_2) (bytes=\(after_b2)) after0=\(after_0) (bytes=\(after_b0))",
+        )
+    }
+    if f_shallow != 1 || after_shallow != 0 {
+        fail("directory shallow rebase mismatch: f_shallow=\(f_shallow) after=\(after_shallow)")
+    }
+    Ok(())
+}

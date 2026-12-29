@@ -31,6 +31,14 @@ fn compact_cut(
             Ok(clone(running))
         },
     )?
+    let kept_cuts_since_probe: Map[
+        u64,
+        u64,
+    ] = manifest.disk_allocation(
+        scoped fn() -> Result[Map[u64, u64], Error] {
+            Ok(clone(pager.disk_compaction(disk_state(db).tiered).cuts_since_probe))
+        },
+    )?
     // A count outlives its pack's damage only until the next cut.
     let kept_unrepaired = manifest.disk_allocation(
         scoped fn() -> Result[Map[u64, u64], Error] {
@@ -47,7 +55,9 @@ fn compact_cut(
     )?
     let unchanged = pager.TieredCompactStep(
         probes: take kept_probes,
+        cuts_since_probe: take kept_cuts_since_probe,
         retiring: list.new(),
+        recounted: list.new(),
         moved: list.new(),
         queue: map.new(),
         unrepaired: take kept_unrepaired,
@@ -76,10 +86,19 @@ fn compact_cut(
         )
         return match take idle_held {
             Ok((take probes, take retiring, resume)) => {
-                let pager.TieredCompactStep(unrepaired: take kept, ..) = take unchanged
+                let pager.TieredCompactStep(
+                    cuts_since_probe: mut idle_cuts,
+                    unrepaired: take kept,
+                    ..,
+                ) = take unchanged
+                for seq in retiring {
+                    let _ = map.remove(mut idle_cuts, seq)
+                }
                 Ok(pager.TieredCompactStep(
                     probes: take probes,
+                    cuts_since_probe: take idle_cuts,
                     retiring: take retiring,
+                    recounted: list.new(),
                     moved: list.new(),
                     queue: map.new(),
                     unrepaired: take kept,
@@ -100,15 +119,33 @@ fn compact_cut(
         }
     }
     let permille = disk_state(db).options.compact_permille
+    let repair_cuts = disk_state(db).options.repair_cuts
     // Selection, the probe inventory and the saved roots change nothing, so
     // a refusal among them skips the step like a refusal in the probes.
     let selecting = manifest.disk_allocation(
-        scoped fn() -> Result[Map[u64, pager.TieredProbeCursor], Error] {
+        scoped fn() -> Result[(Map[u64, pager.TieredProbeCursor], Map[u64, u64]), Error] {
             let known = manifest.pack_locations(installed)
-            let mut cohort = pager.select_compaction(
+            let mut aged: Map[u64, u64] = map.new()
+            let mut inventory = std.omap.range(known.packs.values, Unbounded, Unbounded)
+            while let Some((seq, pack)) = std.omap.next(mut inventory) forever {
+                if pack.class != 3 && pack.class != 4 {
+                    continue
+                }
+                let prev = map.get_or(unchanged.cuts_since_probe, seq, 0u64)
+                let next = if map.contains(running, seq) {
+                    prev
+                } else {
+                    int.saturating_add(prev, 1)
+                }
+                types.capacity(map.try_reserve(mut aged, 1))?
+                map.insert(mut aged, seq, next)
+            }
+            let mut cohort = pager.select_compaction_with_recount(
                 known,
                 running,
                 permille,
+                repair_cuts,
+                aged,
                 manifest.pack_damaged(installed),
                 manifest.pack_repair_account(installed).bytes_left,
             )?
@@ -123,10 +160,10 @@ fn compact_cut(
                     }
                 }
             }
-            Ok(take cohort)
+            Ok((take cohort, take aged))
         },
     )
-    let selected = match take selecting {
+    let (take selected, mut aged_cuts) = match take selecting {
         Ok(take chosen) => take chosen,
         Error(take problem) => {
             if let Full(Allocation(_)) = view problem {
@@ -137,7 +174,9 @@ fn compact_cut(
         },
     }
     if map.len(selected) == 0 {
-        return Ok(take unchanged)
+        let mut stepped = take unchanged
+        stepped.cuts_since_probe = take aged_cuts
+        return Ok(take stepped)
     }
     let Some(requests) = pager_link else {
         return Error(Io(Closed))
@@ -235,8 +274,9 @@ fn compact_cut(
         )
         let mut probes = take cohort
         let mut retiring: List[u64] = list.new()
+        let mut recounted: List[(u64, u64)] = list.new()
         let mut unrepaired = take counts
-        let ran = pager.compact_probes(
+        let ran = pager.compact_probes_with_recount(
             source,
             queued,
             manifest.pack_lists(installed).deferred,
@@ -244,6 +284,7 @@ fn compact_cut(
             mut work,
             mut probes,
             mut retiring,
+            mut recounted,
             mut unrepaired,
             budget,
         )
@@ -256,9 +297,20 @@ fn compact_cut(
                 for (seq, _) in found {
                     list.push(mut named, seq)
                 }
+                let mut next_cuts = replace(mut aged_cuts, map.new())
+                for (seq, _) in selected {
+                    if !map.contains(probes, seq) {
+                        let _ = map.insert(mut next_cuts, seq, 0u64)
+                    }
+                }
+                for seq in retiring {
+                    let _ = map.remove(mut next_cuts, seq)
+                }
                 return Ok(pager.TieredCompactStep(
                     probes: take probes,
+                    cuts_since_probe: take next_cuts,
                     retiring: take retiring,
+                    recounted: take recounted,
                     moved: replace(mut work.moved, list.new()),
                     queue: replace(mut work.queue, map.new()),
                     unrepaired: take unrepaired,

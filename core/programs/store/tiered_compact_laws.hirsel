@@ -2122,3 +2122,459 @@ fn a_queued_subtree_is_not_reread_for_each_unrelated_blob(
     assert(one > 0 && full == one)
     Ok(())
 }
+
+fn recount_lineage_cells_for_pack(db: Db, pack: u64) -> u64 {
+    let mut count = 0u64
+    for (cell, _) in manifest.pack_lists(disk_state(db).packs).rows.cells {
+        if cell.pack == pack {
+            count += 1
+        }
+    }
+    count
+}
+
+fn recount_walk_all_heads(d: Dir, db: Db, collection: u32) -> Result[CompactWalk, Error] waits {
+    let id = catalog.prefix(collection)?
+    let mut walk = CompactWalk(live: map.new(), places: map.new())
+    let heads = pages.holder_heads(db.holders)
+    for slot in 0u64 .. list.len(heads) {
+        if let Some(
+            (ColdPage(root), _),
+        ) = page_layout.collection_slot(heads[slot].roots.collections.root, id) {
+            compact_walk_frame(d, db, root, mut walk)?
+        }
+    }
+    Ok(take walk)
+}
+
+fn recount_inline_value(seed: u64, tag: u8) -> Bytes {
+    let mut body: Bytes = list.with_capacity(512)
+    list.fill(mut body, 512, int.truncate(seed ^ int.widen(tag)))
+    body[0u64] = tag
+    take body
+}
+
+fn recount_open_settings(
+    floor: u64,
+    permille: u64,
+    repair_cuts: u64,
+    probe_budget: u64,
+) -> Settings {
+    let mut settings = default_settings()
+    settings.resident_limit = Some(floor)
+    settings.compact_permille = Some(permille)
+    settings.repair_cuts = Some(repair_cuts)
+    settings.probe_budget = Some(probe_budget)
+    take settings
+}
+
+fn recount_seed_table(
+    mut db: Db,
+    name: String,
+    row_count: u64,
+    tag: u8,
+) -> Result[Table[u64, Bytes], Error] waits {
+    let _ = law_table(mut db, name, std.codec.key_u64(), std.codec.of_bytes())?
+    let rows = table(mut db, name, std.codec.key_u64(), std.codec.of_bytes())?
+    set_residency(mut db, rows.id, Tiered(compress: false))?
+    let Committed(
+        _,
+    ) = run(
+        mut db,
+        Some(1000000),
+        copy_env((clone(rows), row_count, tag)),
+        fn(mut tx: Tx, env: (Table[u64, Bytes], u64, u8)) -> Result[(), Error] {
+            for k in 0u64 .. env.1 {
+                put(mut tx, env.0, k, recount_inline_value(k, env.2))?
+            }
+            Ok(())
+        },
+    )? else {
+        fail("recount seed table did not commit")
+    }
+    let _ = checkpoint(mut db)?
+    Ok(rows)
+}
+
+@test
+fn test_recount_probe_repairs_drifted_live_and_clears_lineage_without_copying(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let floor = 200135528u64
+    let mut db = open(
+        tasks,
+        d,
+        c,
+        r,
+        writer_opening(Directory, 2147483648, recount_open_settings(floor, 0, 2, 65536)),
+    )?
+    let rows = recount_seed_table(mut db, string.from("rows"), 64, 1u8)?
+    let base_root = l69_cold_root(db, rows.id)?
+    let pack = base_root.pack
+    let seed_walk = recount_walk_all_heads(d, db, rows.id)?
+    assert(map.len(seed_walk.places) >= 3)
+    let held = snapshot(db)
+    let (child, _) = fork(mut db, "child", held)?
+    drop(take held)
+    // Both main and child overwrite key 0 so the old root and leaf in `pack`
+    // become unreachable from every branch while cross-boundary lineage cells
+    // keep `pack.live` organically over-counted.
+    let Committed(
+        _,
+    ) = run(
+        mut db,
+        Some(100000),
+        copy_env(clone(rows)),
+        fn(mut tx: Tx, handle: Table[u64, Bytes]) -> Result[(), Error] {
+            put(mut tx, handle, 0u64, recount_inline_value(0, 2u8))
+        },
+    )? else {
+        fail("main overwrite did not commit")
+    }
+    let Committed(
+        _,
+    ) = run_on(
+        mut db,
+        child,
+        Some(100000),
+        copy_env(clone(rows)),
+        fn(mut tx: Tx, handle: Table[u64, Bytes]) -> Result[(), Error] {
+            put(mut tx, handle, 0u64, recount_inline_value(0, 3u8))
+        },
+    )? else {
+        fail("child overwrite did not commit")
+    }
+    // Cut 1: publishes the overwrites and ages `pack` to 1 < repair_cuts (2).
+    let _ = checkpoint(mut db)?
+    let drifted_live = l69_pack_live(db, pack)
+    let walk_before = recount_walk_all_heads(d, db, rows.id)?
+    let actual_before = map.get_or(walk_before.live, pack, 0u64)
+    assert(actual_before > 0 && drifted_live > actual_before)
+    assert(recount_lineage_cells_for_pack(db, pack) > 0)
+    assert(
+        map.get_or(pager.disk_compaction(disk_state(db).tiered).cuts_since_probe, pack, 0u64) == 1,
+    )
+    // Cut 2: ages `pack` to 2 >= repair_cuts, runs recount probe to completion.
+    let _ = checkpoint(mut db)?
+    assert(compact_listed(db, pack))
+    assert(l69_pack_live(db, pack) == actual_before)
+    assert(recount_lineage_cells_for_pack(db, pack) == 0)
+    assert(
+        map.get_or(pager.disk_compaction(disk_state(db).tiered).cuts_since_probe, pack, 99u64) == 0,
+    )
+    // Zero frames copied: every reachable stamp in `pack` stayed at its exact (pack, offset).
+    let walk_after = recount_walk_all_heads(d, db, rows.id)?
+    assert(map.get_or(walk_after.live, pack, 0u64) == actual_before)
+    for (stamp, place) in walk_before.places {
+        if place.0 == pack {
+            assert(map.get(walk_after.places, stamp) == Some(place))
+        }
+    }
+    let rd = reader(db)?
+    let main_snap = snapshot(db)
+    let child_snap = snapshot_of(db, child)?
+    assert(get(rd, main_snap, rows, 0u64)? == Some(recount_inline_value(0, 2u8)))
+    assert(get(rd, child_snap, rows, 0u64)? == Some(recount_inline_value(0, 3u8)))
+    assert(get(rd, main_snap, rows, 63u64)? == Some(recount_inline_value(63, 1u8)))
+    assert(get(rd, child_snap, rows, 63u64)? == Some(recount_inline_value(63, 1u8)))
+    close(take db)
+}
+
+@test
+fn test_recount_probe_zero_sum_retires_pack(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let floor = 200135528u64
+    let mut db = open(
+        tasks,
+        d,
+        c,
+        r,
+        writer_opening(Directory, 2147483648, recount_open_settings(floor, 0, 2, 65536)),
+    )?
+    // Declare both `anchor` and `rows` in one schema so `anchor` keeps
+    // subsequent cuts non-idle in its own earlier pack.
+    let mut decl = declare(db, Migrate)?
+    let d_anchor = declare_table_with(
+        mut decl,
+        "anchor",
+        std.codec.key_u64(),
+        std.codec.of_bytes(),
+    )?
+    let _ = finish(mut decl, take d_anchor)?
+    let d_rows = declare_table_with(mut decl, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+    let _ = finish(mut decl, take d_rows)?
+    let _ = seal(mut db, take decl)?
+    let anchor = table(mut db, "anchor", std.codec.key_u64(), std.codec.of_bytes())?
+    let rows = table(mut db, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+    set_residency(mut db, anchor.id, Tiered(compress: false))?
+    set_residency(mut db, rows.id, Tiered(compress: false))?
+    l96_put_bytes(mut db, anchor, 0u64, recount_inline_value(0, 9u8))?
+    let _ = checkpoint(mut db)?
+    let Committed(
+        _,
+    ) = run(
+        mut db,
+        Some(100000),
+        copy_env(clone(rows)),
+        fn(mut tx: Tx, handle: Table[u64, Bytes]) -> Result[(), Error] {
+            put(mut tx, handle, 0u64, recount_inline_value(0, 1u8))?;
+            put(mut tx, handle, 1u64, recount_inline_value(1, 1u8))
+        },
+    )? else {
+        fail("rows seed did not commit")
+    }
+    let _ = checkpoint(mut db)?
+    let target_pack = l69_cold_root(db, rows.id)?.pack
+    assert(target_pack != l69_cold_root(db, anchor.id)?.pack)
+    let held = snapshot(db)
+    let (child, _) = fork(mut db, "child", held)?
+    drop(take held)
+    // Both branches replace all rows in `rows`, making `target_pack` completely
+    // unreachable while lineage cells keep its `live` positive.
+    let Committed(
+        _,
+    ) = run(
+        mut db,
+        Some(100000),
+        copy_env(clone(rows)),
+        fn(mut tx: Tx, handle: Table[u64, Bytes]) -> Result[(), Error] {
+            let _ = delete(mut tx, handle, 0u64)?
+            let _ = delete(mut tx, handle, 1u64)?
+            Ok(())
+        },
+    )? else {
+        fail("main delete did not commit")
+    }
+    let Committed(
+        _,
+    ) = run_on(
+        mut db,
+        child,
+        Some(100000),
+        copy_env(clone(rows)),
+        fn(mut tx: Tx, handle: Table[u64, Bytes]) -> Result[(), Error] {
+            let _ = delete(mut tx, handle, 0u64)?
+            let _ = delete(mut tx, handle, 1u64)?
+            Ok(())
+        },
+    )? else {
+        fail("child delete did not commit")
+    }
+    // Cut 1: ages `target_pack` to 1; pack is still listed with positive over-counted `live`.
+    let _ = checkpoint(mut db)?
+    assert(compact_listed(db, target_pack))
+    assert(l69_pack_live(db, target_pack) > 0)
+    assert(recount_lineage_cells_for_pack(db, target_pack) > 0)
+    // Cut 2: ages `target_pack` to 2 >= repair_cuts; recount finishes with sum == 0 and retires it.
+    let _ = checkpoint(mut db)?
+    assert(!compact_listed(db, target_pack))
+    assert(recount_lineage_cells_for_pack(db, target_pack) == 0)
+    assert(get(reader(db)?, snapshot(db), anchor, 0u64)? == Some(recount_inline_value(0, 9u8)))
+    close(take db)
+}
+
+@test
+fn test_recount_probe_ratio_conversion_resets_once_in_place(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let floor = 200135528u64
+    let mut seed_db = open(
+        tasks,
+        d,
+        c,
+        r,
+        writer_opening(Directory, 2147483648, recount_open_settings(floor, 0, 0, 65536)),
+    )?
+    let rows = recount_seed_table(mut seed_db, string.from("rows"), 128, 1u8)?
+    let probed = l69_cold_root(seed_db, rows.id)?.pack
+    let frames: u64 = match manifest.disk_index_get(
+        manifest.pack_locations(disk_state(seed_db).packs).packs,
+        probed,
+    ) {
+        Some(pack) => int.widen(pack.frames),
+        None => fail("seeded pack missing"),
+    }
+    assert(frames >= 6)
+    close(take seed_db)?
+    // Reopen with compact_permille = 500, repair_cuts = 1, probe_budget = 2.
+    let mut db = open(
+        tasks,
+        d,
+        c,
+        r,
+        writer_opening(Directory, 2147483648, recount_open_settings(floor, 500, 1, 2)),
+    )?
+    // Cut 1: pack has high live ratio (> 500 permille), so repair_cuts = 1 admits RecountProbe.
+    let _ = checkpoint(mut db)?
+    let Some(c1) = map.get(pager.disk_compaction(disk_state(db).tiered).probes, probed) else {
+        fail("expected recount probe admitted on cut 1")
+    }
+    assert(c1.recount && c1.rows == 2 && c1.sum > 0)
+    // Delete 100 of 128 keys so Cut 2 settles `probed.live` below 500 permille
+    // while the running recount advances to row 4.
+    let Committed(
+        _,
+    ) = run(
+        mut db,
+        Some(1000000),
+        copy_env(clone(rows)),
+        fn(mut tx: Tx, handle: Table[u64, Bytes]) -> Result[(), Error] {
+            for k in 0u64 .. 100 {
+                let _ = delete(mut tx, handle, k)?
+            }
+            Ok(())
+        },
+    )? else {
+        fail("bulk delete did not commit")
+    }
+    let _ = checkpoint(mut db)?
+    let Some(c2) = map.get(pager.disk_compaction(disk_state(db).tiered).probes, probed) else {
+        fail("expected running recount probe on cut 2")
+    }
+    assert(c2.recount && c2.rows == 4)
+    let Some(
+        pack_after_c2,
+    ) = manifest.disk_index_get(manifest.pack_locations(disk_state(db).packs).packs, probed) else {
+        fail("probed pack disappeared early")
+    }
+    assert(pages.below_live_fraction(pack_after_c2, 500))
+    // Cut 3: ratio selection converts the running recount into a compaction
+    // probe once in place (resetting cursor & sum, then walking 2 rows).
+    let _ = checkpoint(mut db)?
+    let Some(c3) = map.get(pager.disk_compaction(disk_state(db).tiered).probes, probed) else {
+        fail("expected converted compaction probe on cut 3")
+    }
+    assert(!c3.recount && c3.rows == 2 && c3.sum == 0)
+    // Cut 4: compaction probe continues from row 2 without resetting again.
+    let _ = checkpoint(mut db)?
+    let Some(c4) = map.get(pager.disk_compaction(disk_state(db).tiered).probes, probed) else {
+        fail("expected compaction probe to continue on cut 4")
+    }
+    assert(!c4.recount && c4.rows == 4 && c4.sum == 0)
+    // Finish compaction until `probed` retires.
+    let mut extra = 0u64
+    while compact_listed(db, probed) forever {
+        if extra == 64 {
+            fail("converted compaction probe did not retire its pack")
+        }
+        let _ = checkpoint(mut db)?
+        extra += 1
+    }
+    let rd = reader(db)?
+    let snap = snapshot(db)
+    for k in 0u64 .. 128 {
+        let expected = if k < 100 {
+            None
+        } else {
+            Some(recount_inline_value(k, 1u8))
+        }
+        assert(get(rd, snap, rows, k)? == expected)
+    }
+    close(take db)
+}
+
+@test
+fn test_recount_probe_idle_cut_retires_and_drops_cursor(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let floor = 200135528u64
+    let mut db = open(
+        tasks,
+        d,
+        c,
+        r,
+        writer_opening(Directory, 2147483648, recount_open_settings(floor, 0, 1, 1)),
+    )?
+    let rows = recount_seed_table(mut db, string.from("rows"), 64, 1u8)?
+    let probed = l69_cold_root(db, rows.id)?.pack
+    // Cut 1: admits RecountProbe with budget 1.
+    let _ = checkpoint(mut db)?
+    let Some(active) = map.get(pager.disk_compaction(disk_state(db).tiered).probes, probed) else {
+        fail("expected active recount probe before demotion")
+    }
+    assert(active.recount && active.rows == 1)
+    // Demote to Memory and drain deferred frees until the Tiered-idle cut retires `probed`.
+    set_residency(mut db, rows.id, Memory)?
+    let mut cuts = 0u64
+    while compact_listed(db, probed) forever {
+        if cuts == 16 {
+            fail("Tiered-idle cut did not retire pack under active recount probe")
+        }
+        let _ = checkpoint(mut db)?
+        cuts += 1
+    }
+    assert(!map.contains(pager.disk_compaction(disk_state(db).tiered).probes, probed))
+    assert(!map.contains(pager.disk_compaction(disk_state(db).tiered).cuts_since_probe, probed))
+    assert(get(reader(db)?, snapshot(db), rows, 0u64)? == Some(recount_inline_value(0, 1u8)))
+    assert(get(reader(db)?, snapshot(db), rows, 63u64)? == Some(recount_inline_value(63, 1u8)))
+    close(take db)
+}
+
+@test
+fn test_recount_probe_crash_reopen_drops_cursor_without_format_change(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let floor = 200135528u64
+    let settings = recount_open_settings(floor, 0, 1, 1)
+    let mut db = open(tasks, d, c, r, writer_opening(Directory, 2147483648, clone(settings)))?
+    let rows = recount_seed_table(mut db, string.from("rows"), 64, 1u8)?
+    let probed = l69_cold_root(db, rows.id)?.pack
+    let _ = checkpoint(mut db)?
+    let Some(active) = map.get(pager.disk_compaction(disk_state(db).tiered).probes, probed) else {
+        fail("expected active recount probe before crash")
+    }
+    assert(active.recount && active.rows == 1 && active.sum > 0)
+    close_without_cut(take db)?
+    let reopened = open(tasks, d, c, r, writer_opening(Directory, 2147483648, settings))?
+    assert(map.len(pager.disk_compaction(disk_state(reopened).tiered).probes) == 0)
+    assert(map.len(pager.disk_compaction(disk_state(reopened).tiered).cuts_since_probe) == 0)
+    assert(compact_listed(reopened, probed))
+    assert(
+        get(reader(reopened)?, snapshot(reopened), rows, 0u64)?
+            == Some(recount_inline_value(0, 1u8)),
+    )
+    assert(
+        get(reader(reopened)?, snapshot(reopened), rows, 63u64)?
+            == Some(recount_inline_value(63, 1u8)),
+    )
+    close(take reopened)
+}
+
+@test
+fn test_recount_disabled_when_repair_cuts_zero(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let floor = 200135528u64
+    let mut db = open(
+        tasks,
+        d,
+        c,
+        r,
+        writer_opening(Directory, 2147483648, recount_open_settings(floor, 0, 0, 1)),
+    )?
+    let _ = recount_seed_table(mut db, string.from("rows"), 64, 1u8)?
+    for _ in 0u64 .. 4 {
+        let _ = checkpoint(mut db)?
+        assert(map.len(pager.disk_compaction(disk_state(db).tiered).probes) == 0)
+    }
+    close(take db)
+}
