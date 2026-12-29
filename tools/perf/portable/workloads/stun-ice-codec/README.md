@@ -27,3 +27,4 @@ Generated deterministically by `corpus.rs` from SplitMix64 seed `0x5354554e` and
 - `str0m`: unmodified `is 0.10.0` `StunMessage::to_bytes`, reported alongside `str0m-crc-const`.
 - `binding_success` wire output is byte-for-byte identical across all engines (`write-success` checks `/digest` equality). `binding_request` writes `PRIORITY` before `ICE-CONTROLLING`/`ICE-CONTROLLED` in `stun_ice` while `str0m` writes role before `PRIORITY`; `check` proves byte-for-byte identity in peer attribute order and cross-verifies all 32,768 native Hirsel requests with `str0m`.
 - Both sides build with `x86-64-v3` and dispatch SHA-NI at runtime when supported.
+- Compiler vein extracted from this workload: `x64-sha1-block-state-pack` (stack-packing `Inline[u32, 5]` and shuffle constants into `movdqu` reloads per `sha1.block` call).
