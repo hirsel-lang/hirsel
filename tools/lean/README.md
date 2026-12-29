@@ -2,7 +2,9 @@
 
 `hirsel lean extract MODULE --inputs MANIFEST -o FILE -- FUNCTION...`
 checks a CorpusManifest and emits Lean for the listed functions and their explicitly
-listed, same-file dependencies, with the types they name from any file of the module.
+listed, same-file dependencies, with the types they name from any file of the module. A type of
+another module of the package is written with its qualified name when its fields are all
+fixed-width integers and bools; others are refused.
 Constructors resolve only to the extracted file's types. `noalloc` is accepted and
 ignored: it is an allocation property, and the model does not track allocation.
 The extractor reads the bodies and types the checker produced for that module.
@@ -30,8 +32,8 @@ weakened or removed theorem fails the build.
 
 The `lean-Evolution` cell of `formal-proofs.yml` builds the modules that need no extraction,
 `Hirsel.lean`, `Store.lean`, `EvolutionProofs.lean` and `EvolutionStatements.lean`. A bare
-`lake build` here builds the same four. The Fleet register is the only proof over extracted
-definitions.
+`lake build` here builds the same four. The Fleet register and the Store live head are the proofs
+over extracted definitions.
 
 ## Fleet register
 
@@ -67,6 +69,22 @@ definition together. Review this correspondence before updating the digest.
 - `Init` is never emitted. `Reach` starts at `initial_state` and closes only
   over enabled steps returning `.ok`. The [production graph checks](../../proofs/fleet/README.md#artifacts)
   still have their stated bounds.
+
+## Store live head
+
+`LiveHeadProofs.live_head_selected_iff` proves that `live_head_selected`, the test in
+[maintenance-live-head.hirsel](../../core/programs/store/maintenance-live-head.hirsel) that lets a
+capture use the live head, accepts exactly when the two scopes are equal, the two sets of root
+stamps are equal and the head has at most 7 keyed slots. Record equality covers each field, so a
+field added to either record and not compared fails the proof.
+
+```sh
+proofs_check lean --module LiveHead
+```
+
+The cell extracts the function from the production source, builds the proof over it, and checks
+that the proof fails without one keyed slot comparison and without the `open` comparison. The
+theorem says nothing about how `store-projector.hirsel` and `root_stamps` fill the records.
 
 ## Same-key evolution
 
