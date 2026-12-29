@@ -19,8 +19,6 @@ type ResultHome: plain {
     word: u64
 }
 
-const RETURN_HOME_WORDS: u64 = 4
-
 // The first slot and the words of the result that instruction `k` leaves in slots, if it calls a
 // function with a result forwarding may move.
 fn slot_result(b: ir.Body, widths: List[u64], k: u64) -> Option[(u32, u64)] {
@@ -921,259 +919,43 @@ fn forward_field_moves(
 // store them in order. Recognize them before share_exit joins the returns.
 fn scalar_return_home(b: ir.Body, info: BodyInfo, out: u32, r: ir.Range) -> Option[ResultHome] {
     let end = ir.end(r)
-    if int.widen(r.len) < 4 * RETURN_HOME_WORDS {
+    if int.widen(r.len) < 4 * LARGE_ARGUMENT {
         return None
     }
     let ir.Store(address: last, ..) = b.insts[end - 1] else {
         return None
     }
-    let last_field: u64 = int.widen(addr_out_field(b, last, out)?)
-    // A plain aggregate starts at result word zero. A payload of an Option or
-    // Result starts after its tag, so try every contiguous payload beginning at
-    // or before the last store. This keeps the tag store out of the copy shape.
-    for first_field in 0u64 .. last_field + 1 {
-        let n = last_field + 1 - first_field
-        if n < RETURN_HOME_WORDS || 4 * n > int.widen(r.len) {
-            continue
+    let n: u64 = int.widen(addr_out_field(b, last, out)?) + 1
+    if n < LARGE_ARGUMENT || 4 * n > int.widen(r.len) {
+        return None
+    }
+    let first = end - 4 * n
+    let mut high = 0u64
+    for j in 0u64 .. n {
+        let k = first + 2 * j
+        let m = k + 2 * n
+        let ir.Read(result: v, address: a) = b.insts[k + 1] else {
+            return None
         }
-        let first = end - 4 * n
-        let mut high = 0u64
-        let mut good = true
-        for j in 0u64 .. n {
-            let k = first + 2 * j
-            let m = k + 2 * n
-            let ir.Read(result: v, address: a) = b.insts[k + 1] else {
-                good = false
-                break
-            }
-            let ir.Store(address: z, value: x) = b.insts[m + 1] else {
-                good = false
-                break
-            }
-            let Some(slot) = addr_slot(b, a) else {
-                good = false
-                break
-            }
-            let s: u64 = int.widen(slot)
-            if j == 0 {
-                high = s
-            }
-            if s + j != high
-                || x != v
-                || info.val_uses[ir.value_name(v)] != 1
-                || b.insts[k] != ir.Place(address: a, fail: None)
-                || b.insts[m] != ir.Place(address: z, fail: None)
-                || info.addr_uses[int.widen(a.id)] != 1
-                || info.addr_uses[int.widen(z.id)] != 1
-                || addr_out_field(b, z, out) != Some(ir.narrow(first_field + j)) {
-                good = false
-                break
-            }
+        let ir.Store(address: z, value: x) = b.insts[m + 1] else {
+            return None
         }
-        if good {
-            return Some(ResultHome(low: high + 1 - n, high: high, word: first_field))
+        let s: u64 = int.widen(addr_slot(b, a)?)
+        if j == 0 {
+            high = s
+        }
+        if s + j != high
+            || x != v
+            || info.val_uses[ir.value_name(v)] != 1
+            || b.insts[k] != ir.Place(address: a, fail: None)
+            || b.insts[m] != ir.Place(address: z, fail: None)
+            || info.addr_uses[int.widen(a.id)] != 1
+            || info.addr_uses[int.widen(z.id)] != 1
+            || addr_out_field(b, z, out) != Some(ir.narrow(j)) {
+            return None
         }
     }
-    None
-}
-
-// Calls are safe around a direct result home only when they cannot name the
-// caller's output. A self-call before the home is formed is the one exception.
-// It is the early recursive return used by Result/Option constructors.
-fn scalar_call_safe(
-    b: ir.Body,
-    out: u32,
-    h: ResultHome,
-    self: Option[u32],
-    k: u64,
-    home_live: bool,
-) -> bool {
-    let ir.Call(call: c) = b.insts[k] else {
-        return false
-    }
-    let row = b.calls[int.widen(c.id)]
-    if let ir.Indirect(v) = row.callee && v.id == out {
-        return false
-    }
-    if let ir.Closure(a) = row.callee && addr_uses_out(b, a, out) {
-        return false
-    }
-    let early_self = !home_live
-        && if let (Some(fid), ir.Direct(callee)) = (self, row.callee) {
-            fid == callee
-        } else {
-            false
-        }
-    let mut output = false
-    for i in int.widen(row.args.start) .. ir.end(row.args) {
-        match b.args[i] {
-            ir.ByValue(v) => {
-                if v.id == out {
-                    return false
-                }
-            }
-            ir.ByAddress(a) => {
-                if addr_uses_out(b, a, out) {
-                    if !early_self || output {
-                        return false
-                    }
-                    output = true
-                } else if slot_in(b, a, h) {
-                    if !home_live {
-                        return false
-                    }
-                }
-            }
-        }
-    }
-    if early_self {
-        output
-    } else {
-        !output
-    }
-}
-
-// Check every output access, including calls that the forwarding analysis does
-// not otherwise distinguish from an escape. The early self-call is allowed only
-// before any word of the candidate home is formed.
-fn scalar_output_safe(b: ir.Body, out: u32, h: ResultHome, self: Option[u32]) -> bool {
-    for blk in b.blocks {
-        let mut home_live = false
-        for k in int.widen(blk.insts.start) .. ir.end(blk.insts) {
-            match b.insts[k] {
-                ir.Place(address: a, ..) => {
-                    home_live = home_live || slot_in(b, a, h)
-                    if addr_uses_out(b, a, out) && addr_out_field(b, a, out) == None {
-                        return false
-                    }
-                }
-                ir.Store(address: a, ..) => {
-                    if addr_uses_out(b, a, out) && addr_out_field(b, a, out) == None {
-                        return false
-                    }
-                }
-                ir.Read(address: a, ..) | ir.Locate(address: a, ..) | ir.Drop(address: a, ..) => {
-                    if addr_uses_out(b, a, out) {
-                        return false
-                    }
-                }
-                ir.Call(..) => {
-                    if !scalar_call_safe(b, out, h, self, k, home_live) {
-                        return false
-                    }
-                }
-                ir.Const(..) | ir.Literal(..) | ir.Binary(..) | ir.Compare(..) | ir.Tick(..) => {}
-            }
-        }
-    }
-    true
-}
-
-fn scalar_early_return(
-    b: ir.Body,
-    out: u32,
-    h: ResultHome,
-    self: Option[u32],
-    r: ir.Range,
-) -> bool {
-    let mut home_live = false
-    let mut recursive = false
-    for k in int.widen(r.start) .. ir.end(r) {
-        match b.insts[k] {
-            ir.Place(address: a, ..) => {
-                home_live = home_live || slot_in(b, a, h)
-                if addr_uses_out(b, a, out) && addr_out_field(b, a, out) == None {
-                    return false
-                }
-            }
-            ir.Store(address: a, ..) => {
-                if addr_uses_out(b, a, out) {
-                    return false
-                }
-            }
-            ir.Read(address: a, ..) | ir.Locate(address: a, ..) | ir.Drop(address: a, ..) => {
-                if addr_uses_out(b, a, out) {
-                    return false
-                }
-            }
-            ir.Call(..) => {
-                if !scalar_call_safe(b, out, h, self, k, home_live) {
-                    return false
-                }
-                let ir.Call(call: c) = b.insts[k] else {
-                    return false
-                }
-                let row = b.calls[int.widen(c.id)]
-                if let (Some(fid), ir.Direct(callee)) = (self, row.callee) {
-                    recursive = recursive || fid == callee && !home_live
-                }
-            }
-            ir.Const(..) | ir.Literal(..) | ir.Binary(..) | ir.Compare(..) | ir.Tick(..) => {}
-        }
-    }
-    recursive && !home_live
-}
-
-fn scalar_tail_reaches_return(b: ir.Body, mut t: u64) -> bool {
-    for _ in 0u64 .. FORWARD_CHAIN_LIMIT {
-        match b.blocks[t].term {
-            ir.Return(r) => return r.len == 0,
-            ir.Jump(e) if b.edges[int.widen(e.id)].args.len == 0 => {
-                t = int.widen(b.edges[int.widen(e.id)].target.id)
-            }
-            ir.Jump(..)
-                | ir.Branch(..)
-                | ir.Switch(..)
-                | ir.Raise(..)
-                | ir.Propagate
-                | ir.Unreachable => return false,
-        }
-    }
-    false
-}
-
-fn scalar_block_covered(
-    b: ir.Body,
-    t: u64,
-    candidate: List[bool],
-    early: List[bool],
-    out: u32,
-) -> bool {
-    let mut had = false
-    for p in 0u64 .. list.len(b.blocks) {
-        let mut hits = false
-        match b.blocks[p].term {
-            ir.Jump(e) => {
-                hits = int.widen(b.edges[int.widen(e.id)].target.id) == t
-            }
-            ir.Branch(yes: y, no: n, ..) => {
-                hits = int.widen(b.edges[int.widen(y.id)].target.id) == t
-                    || int.widen(b.edges[int.widen(n.id)].target.id) == t
-            }
-            ir.Switch(arms: arms, otherwise: o, ..) => {
-                hits = int.widen(b.edges[int.widen(o.id)].target.id) == t
-                for i in int.widen(arms.start) .. ir.end(arms) {
-                    hits = hits || int.widen(b.edges[int.widen(b.arms[i].edge.id)].target.id) == t
-                }
-            }
-            ir.Return(..) | ir.Raise(..) | ir.Propagate | ir.Unreachable => {}
-        }
-        if hits {
-            had = true
-            if !candidate[p] && !early[p] {
-                let mut writes = false
-                for k in int.widen(b.blocks[p].insts.start) .. ir.end(b.blocks[p].insts) {
-                    if let ir.Store(address: a, ..) = b.insts[k] {
-                        writes = writes || addr_out_field(b, a, out) != None
-                    }
-                }
-                if writes {
-                    return false
-                }
-            }
-        }
-    }
-    had
+    Some(ResultHome(low: high + 1 - n, high: high, word: 0))
 }
 
 // Account for every use of a local pointer, including indexed accesses.
@@ -1215,23 +997,7 @@ fn local_result_addresses(b: ir.Body, info: BodyInfo, h: ResultHome) -> bool {
                     left -= 1
                 }
             }
-            ir.Drop(..) | ir.Tick(..) => return false,
-            ir.Call(call: c) => {
-                let row = b.calls[int.widen(c.id)]
-                for i in int.widen(row.args.start) .. ir.end(row.args) {
-                    if let ir.ByAddress(a) = b.args[i] {
-                        let id: u64 = int.widen(a.id)
-                        if let ir.ValueBase(
-                            v,
-                        ) = b.addresses[id].base && pointers[ir.value_name(v)] {
-                            if info.addr_defs[id] != 1 || info.addr_uses[id] != 1 {
-                                return false
-                            }
-                            left -= 1
-                        }
-                    }
-                }
-            }
+            ir.Drop(..) | ir.Tick(..) | ir.Call(..) => return false,
             ir.Const(..)
                 | ir.Literal(..)
                 | ir.Binary(..)
@@ -1241,223 +1007,6 @@ fn local_result_addresses(b: ir.Body, info: BodyInfo, h: ResultHome) -> bool {
         }
     }
     left == 0
-}
-
-fn scalar_returns(mut b: ir.Body, out: u32, groups: List[(u32, u32)], self: Option[u32]) -> bool {
-    let info = analyze(b, out, groups)
-    if !info.out_ok {
-        return false
-    }
-    let mut home: Option[ResultHome] = None
-    let mut candidate: List[bool] = []
-    let mut early: List[bool] = []
-    ir.fill(mut candidate, list.len(b.blocks), false)
-    ir.fill(mut early, list.len(b.blocks), false)
-    for t in 0u64 .. list.len(b.blocks) {
-        let blk = b.blocks[t]
-        let mut at = t
-        let reaches = scalar_tail_reaches_return(b, mut at)
-        if let Some(h) = scalar_return_home(b, info, out, blk.insts) && reaches {
-            candidate[t] = true
-            if let Some(old) = home {
-                if old.low != h.low || old.high != h.high || old.word != h.word {
-                    return false
-                }
-            } else {
-                home = Some(h)
-            }
-        }
-    }
-    let Some(h) = home else {
-        return false
-    }
-    let n = h.high + 1 - h.low
-    for t in 0u64 .. list.len(b.blocks) {
-        if !candidate[t] {
-            let blk = b.blocks[t]
-            let mut at = t
-            if blk.insts.len != 0 && scalar_tail_reaches_return(b, mut at) {
-                early[t] = scalar_early_return(b, out, h, self, blk.insts)
-            }
-        }
-    }
-    if !scalar_output_safe(b, out, h, self) {
-        return false
-    }
-    if !local_result_addresses(b, info, h) {
-        return false
-    }
-    let mut gone: List[bool] = []
-    ir.fill(mut gone, list.len(b.insts), false)
-    let mut writes = 0u64
-    for t in 0u64 .. list.len(b.blocks) {
-        let blk = b.blocks[t]
-        if candidate[t] {
-            let Some(found) = scalar_return_home(b, info, out, blk.insts) else {
-                return false
-            }
-            if found.low != h.low || found.high != h.high || found.word != h.word {
-                fail("scalar home mismatch")
-                return false
-            }
-            let end = ir.end(blk.insts)
-            for i in end - 4 * n .. end {
-                gone[i] = true
-            }
-            writes += n
-        } else if !early[t] {
-            match blk.term {
-                ir.Return(r) if r.len == 0 && blk.insts.len == 0 => {
-                    if !scalar_block_covered(b, t, candidate, early, out) {
-                        return false
-                    }
-                }
-                ir.Return(..) => {
-                    return false
-                }
-                ir.Jump(..) if blk.insts.len == 0 => {}
-                ir.Jump(..)
-                    | ir.Branch(..)
-                    | ir.Switch(..)
-                    | ir.Raise(..)
-                    | ir.Propagate
-                    | ir.Unreachable => {}
-            }
-        }
-    }
-    let mut payload_stores = 0u64
-    for inst in b.insts {
-        if let ir.Store(address: a, ..) = inst {
-            if let Some(field) = addr_out_field(b, a, out) {
-                if int.widen(field) >= h.word && int.widen(field) < h.word + n {
-                    payload_stores += 1
-                }
-            }
-        }
-    }
-    if payload_stores != writes {
-        return false
-    }
-    move_homes(mut b, out, [h])
-    pr_remove(mut b, [], gone)
-    true
-}
-
-fn drop_dead_slot_stores(mut b: ir.Body, out: u32, groups: List[(u32, u32)], word: u64) -> bool {
-    let info = analyze(b, out, groups)
-    let mut gone: List[bool] = []
-    ir.fill(mut gone, list.len(b.insts), false)
-    let mut changed = false
-    for (first, count) in groups {
-        let low: u64 = int.widen(first)
-        let n: u64 = int.widen(count)
-        if n < RETURN_HOME_WORDS {
-            continue
-        }
-        let mut output: List[bool] = []
-        ir.fill(mut output, n, false)
-        for inst in b.insts {
-            if let ir.Store(address: a, ..) = inst {
-                if let Some(field) = addr_out_field(b, a, out) {
-                    let f: u64 = int.widen(field)
-                    if f >= word && f < word + n {
-                        output[f - word] = true
-                    }
-                }
-            }
-        }
-        let mut complete = true
-        for bit in output {
-            complete = complete && bit
-        }
-        if !complete {
-            continue
-        }
-        let mut safe = true
-        let mut found = false
-        for k in 0u64 .. list.len(b.insts) - 1 {
-            let ir.Place(address: a, fail: None) = b.insts[k] else {
-                continue
-            }
-            let ir.Store(address: z, ..) = b.insts[k + 1] else {
-                continue
-            }
-            if a != z {
-                continue
-            }
-            let Some(slot) = addr_slot(b, a) else {
-                continue
-            }
-            let s: u64 = int.widen(slot)
-            if s < low || s >= low + n {
-                continue
-            }
-            found = true
-            // The address is only the Place/Store pair. Any extra use could
-            // observe the old local after its words have moved to `out`.
-            if info.addr_defs[int.widen(a.id)] != 1 || info.addr_uses[int.widen(a.id)] != 1 {
-                safe = false
-            }
-        }
-        if safe && found {
-            move_homes(mut b, out, [ResultHome(low: low, high: low + n - 1, word: word)])
-            for k in 0u64 .. list.len(b.insts) - 1 {
-                let ir.Place(address: a, fail: None) = b.insts[k] else {
-                    continue
-                }
-                let ir.Store(address: z, ..) = b.insts[k + 1] else {
-                    continue
-                }
-                if a != z {
-                    continue
-                }
-                let Some(slot) = addr_slot(b, a) else {
-                    continue
-                }
-                let s: u64 = int.widen(slot)
-                if s >= low && s < low + n {
-                    gone[k] = true
-                    gone[k + 1] = true
-                }
-            }
-            changed = true
-        }
-    }
-    if changed {
-        pr_remove(mut b, [], gone)
-    }
-    changed
-}
-
-// Run result-home forwarding before share_exit. This entry point also admits a
-// direct recursive return that occurs before the local payload is initialized.
-pkg fn forward_direct_result(
-    mut b: ir.Body,
-    out: u32,
-    groups: List[(u32, u32)],
-    self: Option[u32],
-) -> bool {
-    if out != check.NONE && list.len(groups) == 1 && groups[0].1 == 4 {
-        let changed = scalar_returns(mut b, out, groups, self)
-        let mut tagged = false
-        for inst in b.insts {
-            if let ir.Store(address: a, ..) = inst && addr_out_field(b, a, out) == Some(0) {
-                tagged = true
-            }
-        }
-        let _ = drop_dead_slot_stores(
-            mut b,
-            out,
-            groups,
-            if tagged {
-                1
-            } else {
-                0
-            },
-        )
-        return changed
-    }
-    false
 }
 
 fn forward_scalar_returns(mut b: ir.Body, out: u32, groups: List[(u32, u32)], mut log: ForwardLog) {
