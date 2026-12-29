@@ -2,6 +2,8 @@ pub const CLIENT_HELLO: u8 = 1
 
 pub const SERVER_HELLO: u8 = 2
 
+pub const NEW_SESSION_TICKET: u8 = 4
+
 pub const ENCRYPTED_EXTENSIONS: u8 = 8
 
 pub const CERTIFICATE: u8 = 11
@@ -38,6 +40,10 @@ pub const SIG_RSA_PSS_RSAE_SHA512: u16 = 0x0806
 
 pub const SIG_ED25519: u16 = 0x0807
 
+pub const PSK_KE: u8 = 0
+
+pub const PSK_DHE_KE: u8 = 1
+
 const EXT_SERVER_NAME: u16 = 0
 
 const EXT_SUPPORTED_GROUPS: u16 = 10
@@ -50,15 +56,21 @@ const EXT_ALPN: u16 = 16
 
 const EXT_EXTENDED_MASTER_SECRET: u16 = 23
 
+const EXT_PRE_SHARED_KEY: u16 = 41
+
 const EXT_EARLY_DATA: u16 = 42
 
 const EXT_SUPPORTED_VERSIONS: u16 = 43
 
 const EXT_COOKIE: u16 = 44
 
+const EXT_PSK_KEY_EXCHANGE_MODES: u16 = 45
+
 const EXT_KEY_SHARE: u16 = 51
 
 const EXT_RENEGOTIATION_INFO: u16 = 0xff01
+
+const MAX_TICKET_LIFETIME: u32 = 604800
 
 pkg const MAX_CHAIN_LEN: u64 = 8
 
@@ -140,6 +152,72 @@ pub type CertificateVerify {
     signature: Bytes
 }
 
+/// A parsed RFC 8446 §4.6.1 NewSessionTicket handshake message.
+pub type NewSessionTicket {
+    lifetime: u32,
+    age_add: u32,
+    nonce: Bytes,
+    ticket: Bytes
+}
+
+/// A captured TLS 1.3 resumption ticket and its derived PSK (RFC 8446 §4.6.1).
+pub opaque type ResumptionTicket {
+    identity: Bytes,
+    nonce: Bytes,
+    age_add: u32,
+    lifetime: u32,
+    received_ms: u64,
+    suite: u16,
+    alpn: Option[Bytes],
+    psk: Secret[Bytes]
+}
+
+/// One offered PSK identity in a ClientHello `pre_shared_key` extension (RFC 8446 §4.2.11).
+pub type PskIdentity {
+    identity: Bytes,
+    obfuscated_ticket_age: u32
+}
+
+/// Parsed ClientHello `pre_shared_key` extension together with the byte length of the
+/// truncated ClientHello handshake message (including the 4-byte header) before the binders vector.
+pub type OfferedPsks {
+    identities: List[PskIdentity],
+    binders: List[Bytes],
+    truncated_len: u64
+}
+
+/// A ClientHello decoded with its PSK key-exchange modes and optional `pre_shared_key` offer.
+pub type ClientHelloPsk {
+    hello: ClientHello,
+    psk_modes: List[u8],
+    offered_psks: Option[OfferedPsks]
+}
+
+/// A TLS 1.3 ServerHello decoded with an optional `pre_shared_key` `selected_identity`.
+pub type ServerHelloPsk {
+    hello: ServerHello,
+    selected_identity: Option[u16]
+}
+
+/// Negotiated TLS handshake parameters, mirroring `core.tls.PeerEvidence` conventions.
+pub type NegotiatedEvidence: key + send {
+    version: u16,
+    suite: u16,
+    group: Option[u16],
+    alpn: Option[Bytes],
+    resumed: bool,
+    early_data: bool,
+    client_certificate: bool
+}
+
+/// Derived client TLS 1.3 handshake key schedule and resumption outcome.
+pub type ClientHandshakeKeys {
+    schedule: schedule.Schedule,
+    resumed: bool,
+    suite: u16,
+    group: u16
+}
+
 pub type ClientStage: key + send =
     AwaitServerHello
     | AwaitEncryptedExtensions
@@ -215,6 +293,15 @@ pub opaque type Transcript {
 
 fn is_sha384_suite(suite: u16) -> bool noalloc {
     suite == 0x1302 || suite == 0xc02c || suite == 0xc030
+}
+
+fn suite13(suite: u16) -> Option[schedule.Suite13] noalloc {
+    match suite {
+        0x1301 => Some(Aes128GcmSha256),
+        0x1302 => Some(Aes256GcmSha384),
+        0x1303 => Some(ChaCha20Poly1305Sha256),
+        _ => None,
+    }
 }
 
 fn suite_transcript_mode(suite: u16) -> u8 noalloc {
@@ -472,6 +559,13 @@ fn push_u16(mut out: Bytes, v: u16) {
     list.push(mut out, int.truncate(v))
 }
 
+fn push_u32(mut out: Bytes, v: u32) {
+    list.push(mut out, int.truncate(v >> 24))
+    list.push(mut out, int.truncate(v >> 16))
+    list.push(mut out, int.truncate(v >> 8))
+    list.push(mut out, int.truncate(v))
+}
+
 fn push_vec16(mut out: Bytes, data: Bytes) {
     push_u16(mut out, int.truncate(list.len(data)))
     list.append(mut out, data)
@@ -494,6 +588,18 @@ fn read_u16(b: Bytes, mut at: u64, end: u64) -> Result[u16, HandshakeError] noal
     let lo: u16 = int.widen(b[at + 1])
     at += 2
     Ok((hi << 8) | lo)
+}
+
+fn read_u32(b: Bytes, mut at: u64, end: u64) -> Result[u32, HandshakeError] noalloc {
+    if end - at < 4 {
+        return Error(DecodeError)
+    }
+    let b0: u32 = int.widen(b[at])
+    let b1: u32 = int.widen(b[at + 1])
+    let b2: u32 = int.widen(b[at + 2])
+    let b3: u32 = int.widen(b[at + 3])
+    at += 4
+    Ok((b0 << 24) | (b1 << 16) | (b2 << 8) | b3)
 }
 
 fn read_slice(
@@ -563,9 +669,11 @@ fn is_hrr_random(random: Bytes) -> bool noalloc {
     random == bytebuf.view_inline(HRR_RANDOM, 0, 32)
 }
 
-/// Encode a ClientHello handshake message (without QUIC transport parameters) that offers
-/// TLS 1.3 and, with `supports_tls12`, TLS 1.2. Never encodes early_data.
-pub fn encode_client_hello(hello: ClientHello, mut out: Bytes) -> Result[(), HandshakeError] {
+fn encode_client_hello_base(
+    hello: ClientHello,
+    extra_exts_len: u64,
+    mut out: Bytes,
+) -> Result[(), HandshakeError] {
     let sid_len = list.len(hello.legacy_session_id)
     let suites_len = list.len(hello.suites)
     if list.len(hello.random) != 32 || sid_len > 32 || suites_len == 0 {
@@ -583,7 +691,7 @@ pub fn encode_client_hello(hello: ClientHello, mut out: Bytes) -> Result[(), Han
     for ks in hello.key_shares {
         ks_inner_len += 4 + list.len(ks.exchange)
     }
-    let mut exts_len = 0u64
+    let mut exts_len = extra_exts_len
     if let Some(name) = hello.server_name {
         exts_len += 9 + list.len(name)
     }
@@ -607,6 +715,9 @@ pub fn encode_client_hello(hello: ClientHello, mut out: Bytes) -> Result[(), Han
         exts_len += 6 + list.len(cookie)
     }
     exts_len += 6 + ks_inner_len
+    if exts_len > 0xffff {
+        return Error(DecodeError)
+    }
     let body_len = 41 + sid_len + 2 * suites_len + exts_len
     begin_handshake(CLIENT_HELLO, body_len, mut out)?
     push_u16(mut out, tls_record.TLS12_VERSION)
@@ -677,8 +788,92 @@ pub fn encode_client_hello(hello: ClientHello, mut out: Bytes) -> Result[(), Han
     Ok(())
 }
 
-/// Parse a ClientHello handshake body (after the 4-byte handshake header).
-pub fn decode_client_hello(body: Bytes) -> Result[ClientHello, HandshakeError] {
+/// Encode a ClientHello handshake message (without QUIC transport parameters) that offers
+/// TLS 1.3 and, with `supports_tls12`, TLS 1.2. Never encodes early_data.
+pub fn encode_client_hello(hello: ClientHello, mut out: Bytes) -> Result[(), HandshakeError] {
+    encode_client_hello_base(hello, 0, mut out)
+}
+
+/// Encode a ClientHello handshake message, optionally offering a TLS 1.3 resumption ticket via
+/// `psk_key_exchange_modes` (`psk_dhe_ke = 1`) and a trailing `pre_shared_key` extension with
+/// its RFC 8446 §4.2.11.2 binder computed over `prior_transcript || Truncate(ClientHello)`.
+/// Pass a fresh `transcript()` for ClientHello1 or the post-`transcript_retry` transcript for
+/// ClientHello2. Never encodes `early_data`.
+pub fn encode_client_hello_psk(
+    hello: ClientHello,
+    ticket: Option[View[ResumptionTicket]],
+    now_ms: u64,
+    prior_transcript: Transcript,
+    mut out: Bytes,
+) -> Result[(), HandshakeError] {
+    let Some(t) = ticket else {
+        return encode_client_hello(hello, mut out)
+    }
+    if !hello.supports_tls13 {
+        return Error(ProtocolVersion)
+    }
+    if !ticket_valid_at(t, now_ms) {
+        return Error(IllegalParameter)
+    }
+    let Some(s13) = suite13(t.suite) else {
+        return Error(IllegalParameter)
+    }
+    let want_384 = is_sha384_suite(t.suite)
+    if (prior_transcript.mode == TRANSCRIPT_SHA256 && want_384)
+        || (prior_transcript.mode == TRANSCRIPT_SHA384 && !want_384) {
+        return Error(IllegalParameter)
+    }
+    let mut has_matching_suite = false
+    for s in hello.suites {
+        if option.is_some(suite13(s)) && is_sha384_suite(s) == want_384 {
+            has_matching_suite = true
+        }
+    }
+    if !has_matching_suite {
+        return Error(IllegalParameter)
+    }
+    let early = tls.early_secret(s13, t.psk) ?=> |_| IllegalParameter
+    let bk = tls.binder_key(early, Resumption) ?=> |_| IllegalParameter
+    let fk = tls.binder_finished_key(bk) ?=> |_| IllegalParameter
+    let binder_len: u64 = if want_384 {
+        48
+    } else {
+        32
+    }
+    let id_len = list.len(t.identity)
+    // 6 bytes for psk_key_exchange_modes + (15 + id_len + binder_len) for pre_shared_key.
+    let extra_exts_len = 21 + id_len + binder_len
+    let msg_start = list.len(out)
+    encode_client_hello_base(hello, extra_exts_len, mut out)?
+    // psk_key_exchange_modes(45): length 2, modes length 1, psk_dhe_ke(1).
+    list.append(mut out, b"\x00\x2d\x00\x02\x01\x01")
+    // pre_shared_key(41): identities list followed by binders list (must be last extension).
+    push_u16(mut out, EXT_PRE_SHARED_KEY)
+    push_u16(mut out, int.truncate(11 + id_len + binder_len))
+    push_u16(mut out, int.truncate(6 + id_len))
+    push_u16(mut out, int.truncate(id_len))
+    list.append(mut out, t.identity)
+    push_u32(mut out, ticket_obfuscated_age(t, now_ms))
+    let truncated_end = list.len(out)
+    let mut tr = prior_transcript
+    transcript_record(mut tr, list.slice(out, msg_start, truncated_end))
+    let binder_hash = transcript_hash(tr, t.suite)
+    let mut binder_mac: Bytes = list.with_capacity(binder_len)
+    let Ok(n) = tls.binder(fk, binder_hash, mut binder_mac) else {
+        list.truncate(mut out, msg_start)
+        return Error(IllegalParameter)
+    }
+    if n != binder_len {
+        list.truncate(mut out, msg_start)
+        return Error(IllegalParameter)
+    }
+    push_u16(mut out, int.truncate(1 + binder_len))
+    list.push(mut out, int.truncate(binder_len))
+    list.append(mut out, binder_mac)
+    Ok(())
+}
+
+fn decode_client_hello_inner(body: Bytes) -> Result[ClientHelloPsk, HandshakeError] {
     let end = list.len(body)
     let mut at = 0u64
     let legacy = read_u16(body, mut at, end)?
@@ -709,6 +904,8 @@ pub fn decode_client_hello(body: Bytes) -> Result[ClientHello, HandshakeError] {
     let mut alpn: List[Bytes] = list.new()
     let mut key_shares: List[KeyShareEntry] = list.new()
     let mut cookie: Option[Bytes] = None
+    let mut psk_modes: List[u8] = list.new()
+    let mut offered_psks: Option[OfferedPsks] = None
     let mut supports_tls13 = false
     let mut supports_tls12 = false
     if at < end {
@@ -816,26 +1013,141 @@ pub fn decode_client_hello(body: Bytes) -> Result[ClientHello, HandshakeError] {
                     return Error(DecodeError)
                 }
                 cookie = Some(clone(list.slice(body, cks, cke)))
+            } else if kind == EXT_PSK_KEY_EXCHANGE_MODES {
+                let (pms, pme) = read_vec1(body, mut va, ve)?
+                if va != ve || pms == pme {
+                    return Error(DecodeError)
+                }
+                list.reserve(mut psk_modes, pme - pms)
+                for i in pms .. pme {
+                    list.push(mut psk_modes, body[i])
+                }
+            } else if kind == EXT_PRE_SHARED_KEY {
+                // RFC 8446 §4.2.11: pre_shared_key MUST be the last extension in ClientHello.
+                if ea != ee {
+                    return Error(IllegalParameter)
+                }
+                let (ids_s, ids_e) = read_vec2(body, mut va, ve)?
+                if ids_s == ids_e {
+                    return Error(DecodeError)
+                }
+                let mut identities: List[PskIdentity] = list.new()
+                let mut ia = ids_s
+                while ia < ids_e {
+                    let (is_, ie) = read_vec2(body, mut ia, ids_e)?
+                    if is_ == ie {
+                        return Error(DecodeError)
+                    }
+                    let age = read_u32(body, mut ia, ids_e)?
+                    list.push(
+                        mut identities,
+                        PskIdentity(
+                            identity: clone(list.slice(body, is_, ie)),
+                            obfuscated_ticket_age: age,
+                        ),
+                    )
+                }
+                let binders_offset = va
+                let (bs, be) = read_vec2(body, mut va, ve)?
+                if va != ve || bs == be {
+                    return Error(DecodeError)
+                }
+                let mut binders: List[Bytes] = list.new()
+                let mut ba = bs
+                while ba < be {
+                    let (b_s, b_e) = read_vec1(body, mut ba, be)?
+                    if b_e - b_s < 32 {
+                        return Error(DecodeError)
+                    }
+                    list.push(mut binders, clone(list.slice(body, b_s, b_e)))
+                }
+                if list.len(identities) != list.len(binders) {
+                    return Error(IllegalParameter)
+                }
+                offered_psks = Some(OfferedPsks(
+                    identities: take identities,
+                    binders: take binders,
+                    truncated_len: 4 + binders_offset,
+                ))
             }
         }
     }
-    Ok(ClientHello(
-        random: clone(list.slice(body, rs, re)),
-        legacy_session_id: clone(list.slice(body, ss, se)),
-        suites: take suites,
-        server_name: take server_name,
-        groups: take groups,
-        signature_algorithms: take sig_algs,
-        alpn: take alpn,
-        key_shares: take key_shares,
-        cookie: take cookie,
-        supports_tls13,
-        supports_tls12,
+    if option.is_some(offered_psks) && list.is_empty(psk_modes) {
+        return Error(MissingExtension)
+    }
+    Ok(ClientHelloPsk(
+        hello: ClientHello(
+            random: clone(list.slice(body, rs, re)),
+            legacy_session_id: clone(list.slice(body, ss, se)),
+            suites: take suites,
+            server_name: take server_name,
+            groups: take groups,
+            signature_algorithms: take sig_algs,
+            alpn: take alpn,
+            key_shares: take key_shares,
+            cookie: take cookie,
+            supports_tls13,
+            supports_tls12,
+        ),
+        psk_modes: take psk_modes,
+        offered_psks: take offered_psks,
     ))
 }
 
-/// Parse a TLS 1.3 ServerHello or HelloRetryRequest body.
-pub fn decode_server_hello(body: Bytes) -> Result[ServerHello, HandshakeError] {
+/// Parse a ClientHello handshake body (after the 4-byte handshake header).
+pub fn decode_client_hello(body: Bytes) -> Result[ClientHello, HandshakeError] {
+    let parsed = decode_client_hello_inner(body)?
+    let ClientHelloPsk(hello: take hello, ..) = take parsed
+    Ok(take hello)
+}
+
+/// Parse a ClientHello handshake body (after the 4-byte handshake header), preserving
+/// `psk_key_exchange_modes` and any trailing `pre_shared_key` offer.
+pub fn decode_client_hello_psk(body: Bytes) -> Result[ClientHelloPsk, HandshakeError] {
+    decode_client_hello_inner(body)
+}
+
+/// Verify the RFC 8446 §4.2.11.2 binder at `identity_index` in `ch_wire` (the full ClientHello
+/// handshake message including its 4-byte header) against `psk` and `prior_transcript`.
+pub fn verify_client_hello_binder(
+    prior_transcript: Transcript,
+    ch_wire: Bytes,
+    offered: OfferedPsks,
+    identity_index: u64,
+    suite: u16,
+    psk: Secret[Bytes],
+    kind: tls.PskKind,
+) -> Result[bool, HandshakeError] {
+    if identity_index >= list.len(offered.binders) {
+        return Error(IllegalParameter)
+    }
+    if offered.truncated_len < 4 || offered.truncated_len > list.len(ch_wire) {
+        return Error(DecodeError)
+    }
+    let Some(s13) = suite13(suite) else {
+        return Error(IllegalParameter)
+    }
+    let want_384 = is_sha384_suite(suite)
+    if (prior_transcript.mode == TRANSCRIPT_SHA256 && want_384)
+        || (prior_transcript.mode == TRANSCRIPT_SHA384 && !want_384) {
+        return Error(IllegalParameter)
+    }
+    let mut tr = prior_transcript
+    transcript_record(mut tr, list.slice(ch_wire, 0, offered.truncated_len))
+    let hash = transcript_hash(tr, suite)
+    let early = tls.early_secret(s13, psk) ?=> |_| IllegalParameter
+    let bk = tls.binder_key(early, kind) ?=> |_| IllegalParameter
+    let fk = tls.binder_finished_key(bk) ?=> |_| IllegalParameter
+    match tls.verify_binder(fk, hash, offered.binders[identity_index]) {
+        Ok(valid) => Ok(valid),
+        Error(_) => Error(DecryptError),
+    }
+}
+
+fn decode_server_hello_inner(
+    body: Bytes,
+    allow_psk: bool,
+) -> Result[ServerHelloPsk, HandshakeError] {
     let end = list.len(body)
     let mut at = 0u64
     let legacy = read_u16(body, mut at, end)?
@@ -863,6 +1175,7 @@ pub fn decode_server_hello(body: Bytes) -> Result[ServerHello, HandshakeError] {
     let mut key_share: Option[KeyShareEntry] = None
     let mut retry_group: Option[u16] = None
     let mut cookie: Option[Bytes] = None
+    let mut selected_identity: Option[u16] = None
     while ea < ee {
         let kind = read_u16(body, mut ea, ee)?
         if !add_ext(mut seen, kind) {
@@ -901,6 +1214,14 @@ pub fn decode_server_hello(body: Bytes) -> Result[ServerHello, HandshakeError] {
                 return Error(DecodeError)
             }
             cookie = Some(clone(list.slice(body, cks, cke)))
+        } else if kind == EXT_PRE_SHARED_KEY {
+            if !allow_psk || is_retry {
+                return Error(UnsupportedExtension)
+            }
+            if ve - vs != 2 {
+                return Error(DecodeError)
+            }
+            selected_identity = Some(read_u16(body, mut va, ve)?)
         } else {
             return Error(UnsupportedExtension)
         }
@@ -908,18 +1229,37 @@ pub fn decode_server_hello(body: Bytes) -> Result[ServerHello, HandshakeError] {
     if !has_v13 {
         return Error(ProtocolVersion)
     }
-    if option.is_none(key_share) && option.is_none(retry_group) && option.is_none(cookie) {
+    if option.is_none(key_share)
+        && option.is_none(selected_identity)
+        && option.is_none(retry_group)
+        && option.is_none(cookie) {
         return Error(MissingExtension)
     }
-    Ok(ServerHello(
-        random: clone(list.slice(body, rs, re)),
-        legacy_session_id_echo: clone(list.slice(body, ss, se)),
-        suite,
-        is_retry,
-        key_share: take key_share,
-        retry_group,
-        cookie: take cookie,
+    Ok(ServerHelloPsk(
+        hello: ServerHello(
+            random: clone(list.slice(body, rs, re)),
+            legacy_session_id_echo: clone(list.slice(body, ss, se)),
+            suite,
+            is_retry,
+            key_share: take key_share,
+            retry_group,
+            cookie: take cookie,
+        ),
+        selected_identity,
     ))
+}
+
+/// Parse a TLS 1.3 ServerHello or HelloRetryRequest body (refuses `pre_shared_key`).
+pub fn decode_server_hello(body: Bytes) -> Result[ServerHello, HandshakeError] {
+    let parsed = decode_server_hello_inner(body, false)?
+    let ServerHelloPsk(hello: take hello, ..) = take parsed
+    Ok(take hello)
+}
+
+/// Parse a TLS 1.3 ServerHello or HelloRetryRequest body, accepting `pre_shared_key`
+/// (`selected_identity`) on a non-retry ServerHello.
+pub fn decode_server_hello_psk(body: Bytes) -> Result[ServerHelloPsk, HandshakeError] {
+    decode_server_hello_inner(body, true)
 }
 
 /// Parse a ServerHello body that selects TLS 1.2. `None` means that supported_versions
@@ -1009,7 +1349,11 @@ fn read_alpn(b: Bytes, start: u64, end: u64) -> Result[Bytes, HandshakeError] {
     Ok(clone(list.slice(b, ns, ne)))
 }
 
-pub fn encode_server_hello(hello: ServerHello, mut out: Bytes) -> Result[(), HandshakeError] {
+fn encode_server_hello_inner(
+    hello: ServerHello,
+    selected_identity: Option[u16],
+    mut out: Bytes,
+) -> Result[(), HandshakeError] {
     let sid_len = list.len(hello.legacy_session_id_echo)
     if list.len(hello.random) != 32
         || sid_len > 32
@@ -1017,13 +1361,22 @@ pub fn encode_server_hello(hello: ServerHello, mut out: Bytes) -> Result[(), Han
         return Error(IllegalParameter)
     }
     let mut exts_len = 6u64
+    if option.is_some(selected_identity) {
+        if hello.is_retry {
+            return Error(IllegalParameter)
+        }
+        exts_len += 6
+    }
     if let Some(ks) = hello.key_share {
         if hello.is_retry || list.len(ks.exchange) == 0 {
             return Error(IllegalParameter)
         }
         exts_len += 8 + list.len(ks.exchange)
-    } else if !hello.is_retry
-        || (option.is_none(hello.retry_group) && option.is_none(hello.cookie)) {
+    } else if hello.is_retry {
+        if option.is_none(hello.retry_group) && option.is_none(hello.cookie) {
+            return Error(MissingExtension)
+        }
+    } else if option.is_none(selected_identity) {
         return Error(MissingExtension)
     }
     if option.is_some(hello.retry_group) {
@@ -1066,7 +1419,21 @@ pub fn encode_server_hello(hello: ServerHello, mut out: Bytes) -> Result[(), Han
         push_u16(mut out, int.truncate(2 + list.len(ck)))
         push_vec16(mut out, ck)
     }
+    if let Some(id) = selected_identity {
+        push_u16(mut out, EXT_PRE_SHARED_KEY)
+        push_u16(mut out, 2)
+        push_u16(mut out, id)
+    }
     Ok(())
+}
+
+pub fn encode_server_hello(hello: ServerHello, mut out: Bytes) -> Result[(), HandshakeError] {
+    encode_server_hello_inner(hello, None, mut out)
+}
+
+/// Encode a TLS 1.3 ServerHello, optionally including `pre_shared_key` (`selected_identity`).
+pub fn encode_server_hello_psk(sh: ServerHelloPsk, mut out: Bytes) -> Result[(), HandshakeError] {
+    encode_server_hello_inner(sh.hello, sh.selected_identity, mut out)
 }
 
 pub fn decode_encrypted_extensions(body: Bytes) -> Result[EncryptedExtensions, HandshakeError] {
@@ -1422,6 +1789,17 @@ pub fn client_step(
     msg_type: u8,
     is_retry: bool,
 ) -> Result[ClientStage, HandshakeError] noalloc {
+    client_step_resumed(stage, msg_type, is_retry, false)
+}
+
+/// Advance the TLS 1.3 client handshake message-order FSM (RFC 8446 §2), skipping
+/// CertificateRequest, Certificate, and CertificateVerify when `resumed` is true.
+pub fn client_step_resumed(
+    stage: ClientStage,
+    msg_type: u8,
+    is_retry: bool,
+    resumed: bool,
+) -> Result[ClientStage, HandshakeError] noalloc {
     match stage {
         AwaitServerHello => if msg_type == SERVER_HELLO {
             if is_retry {
@@ -1433,23 +1811,29 @@ pub fn client_step(
             Error(UnexpectedMessage)
         },
         AwaitEncryptedExtensions => if msg_type == ENCRYPTED_EXTENSIONS {
-            Ok(AwaitCertOrRequest)
+            if resumed {
+                Ok(AwaitServerFinished)
+            } else {
+                Ok(AwaitCertOrRequest)
+            }
         } else {
             Error(UnexpectedMessage)
         },
-        AwaitCertOrRequest => if msg_type == CERTIFICATE_REQUEST {
+        AwaitCertOrRequest => if resumed {
+            Error(UnexpectedMessage)
+        } else if msg_type == CERTIFICATE_REQUEST {
             Ok(AwaitCertificate)
         } else if msg_type == CERTIFICATE {
             Ok(AwaitCertVerify)
         } else {
             Error(UnexpectedMessage)
         },
-        AwaitCertificate => if msg_type == CERTIFICATE {
+        AwaitCertificate => if !resumed && msg_type == CERTIFICATE {
             Ok(AwaitCertVerify)
         } else {
             Error(UnexpectedMessage)
         },
-        AwaitCertVerify => if msg_type == CERTIFICATE_VERIFY {
+        AwaitCertVerify => if !resumed && msg_type == CERTIFICATE_VERIFY {
             Ok(AwaitServerFinished)
         } else {
             Error(UnexpectedMessage)
@@ -1660,4 +2044,296 @@ pub fn server_step(
         },
         ServerComplete => Error(UnexpectedMessage),
     }
+}
+
+/// Parse an RFC 8446 §4.6.1 NewSessionTicket handshake body (after the 4-byte handshake header).
+pub fn decode_new_session_ticket(body: Bytes) -> Result[NewSessionTicket, HandshakeError] {
+    let end = list.len(body)
+    let mut at = 0u64
+    let lifetime = read_u32(body, mut at, end)?
+    let age_add = read_u32(body, mut at, end)?
+    let (ns, ne) = read_vec1(body, mut at, end)?
+    let (ts, te) = read_vec2(body, mut at, end)?
+    if ts == te {
+        return Error(DecodeError)
+    }
+    let (es, ee) = read_vec2(body, mut at, end)?
+    if at != end {
+        return Error(DecodeError)
+    }
+    let mut ea = es
+    let mut seen = ext_seen()
+    while ea < ee {
+        let kind = read_u16(body, mut ea, ee)?
+        if !add_ext(mut seen, kind) {
+            return Error(IllegalParameter)
+        }
+        let _ = read_vec2(body, mut ea, ee)?
+    }
+    Ok(NewSessionTicket(
+        lifetime,
+        age_add,
+        nonce: clone(list.slice(body, ns, ne)),
+        ticket: clone(list.slice(body, ts, te)),
+    ))
+}
+
+/// Encode an RFC 8446 §4.6.1 NewSessionTicket handshake message.
+pub fn encode_new_session_ticket(
+    nst: NewSessionTicket,
+    mut out: Bytes,
+) -> Result[(), HandshakeError] {
+    let nonce_len = list.len(nst.nonce)
+    let ticket_len = list.len(nst.ticket)
+    if nonce_len > 255 || ticket_len == 0 || ticket_len > 0xffff {
+        return Error(IllegalParameter)
+    }
+    let body_len = 13 + nonce_len + ticket_len
+    begin_handshake(NEW_SESSION_TICKET, body_len, mut out)?
+    push_u32(mut out, nst.lifetime)
+    push_u32(mut out, nst.age_add)
+    list.push(mut out, int.truncate(nonce_len))
+    list.append(mut out, nst.nonce)
+    push_vec16(mut out, nst.ticket)
+    push_u16(mut out, 0)
+    Ok(())
+}
+
+/// Construct a `ResumptionTicket` from validated metadata and an already-derived PSK secret.
+/// Caps `lifetime` at 604,800 seconds (7 days, RFC 8446 §4.6.1).
+pub fn resumption_ticket(
+    identity: Bytes,
+    nonce: Bytes,
+    age_add: u32,
+    lifetime: u32,
+    received_ms: u64,
+    suite: u16,
+    alpn: Option[Bytes],
+    take psk: Secret[Bytes],
+) -> Result[ResumptionTicket, HandshakeError] {
+    let id_len = list.len(identity)
+    let nonce_len = list.len(nonce)
+    if lifetime == 0 || id_len == 0 || id_len > 0xffff || nonce_len > 255 {
+        return Error(IllegalParameter)
+    }
+    let Some(s13) = suite13(suite) else {
+        return Error(IllegalParameter)
+    }
+    // Validate that the PSK policy hash matches `suite`.
+    let _ = tls.early_secret(s13, psk) ?=> |_| IllegalParameter
+    let capped = if lifetime > MAX_TICKET_LIFETIME {
+        MAX_TICKET_LIFETIME
+    } else {
+        lifetime
+    }
+    Ok(ResumptionTicket(
+        identity: clone(identity),
+        nonce: clone(nonce),
+        age_add,
+        lifetime: capped,
+        received_ms,
+        suite,
+        alpn: clone(alpn),
+        psk: take psk,
+    ))
+}
+
+/// Derive and capture a `ResumptionTicket` from a completed connection's `ResumptionMaster`
+/// and a parsed `NewSessionTicket` (RFC 8446 §4.6.1).
+pub fn capture_session_ticket(
+    master: tls.ResumptionMaster,
+    nst: NewSessionTicket,
+    suite: u16,
+    alpn: Option[Bytes],
+    received_ms: u64,
+) -> Result[ResumptionTicket, HandshakeError] {
+    if nst.lifetime == 0 || list.is_empty(nst.ticket) || list.len(nst.ticket) > 0xffff {
+        return Error(IllegalParameter)
+    }
+    if option.is_none(suite13(suite)) {
+        return Error(IllegalParameter)
+    }
+    let psk = tls.ticket_psk(master, nst.nonce) ?=> |_| IllegalParameter
+    resumption_ticket(
+        nst.ticket,
+        nst.nonce,
+        nst.age_add,
+        nst.lifetime,
+        received_ms,
+        suite,
+        alpn,
+        take psk,
+    )
+}
+
+pub fn ticket_identity(t: ResumptionTicket) -> View[Bytes] in t noalloc {
+    view t.identity
+}
+
+pub fn ticket_nonce(t: ResumptionTicket) -> View[Bytes] in t noalloc {
+    view t.nonce
+}
+
+pub fn ticket_suite(t: ResumptionTicket) -> u16 noalloc {
+    t.suite
+}
+
+pub fn ticket_lifetime(t: ResumptionTicket) -> u32 noalloc {
+    t.lifetime
+}
+
+pub fn ticket_age_add(t: ResumptionTicket) -> u32 noalloc {
+    t.age_add
+}
+
+pub fn ticket_alpn(t: ResumptionTicket) -> Option[Bytes] {
+    clone(t.alpn)
+}
+
+/// Whether `t` is still within its RFC 8446 §4.6.1 lifetime at `now_ms`.
+pub fn ticket_valid_at(t: ResumptionTicket, now_ms: u64) -> bool noalloc {
+    if t.lifetime == 0 || now_ms < t.received_ms {
+        return false
+    }
+    let max_age_ms: u64 = int.widen(t.lifetime) * 1000u64
+    now_ms - t.received_ms < max_age_ms
+}
+
+/// RFC 8446 §4.2.11.1 `obfuscated_ticket_age` at `now_ms`: `(age_ms + age_add) mod 2^32`.
+pub fn ticket_obfuscated_age(t: ResumptionTicket, now_ms: u64) -> u32 noalloc {
+    let elapsed = if now_ms >= t.received_ms {
+        now_ms - t.received_ms
+    } else {
+        0u64
+    }
+    int.truncate(((elapsed & 0xffffffffu64) + int.widen(t.age_add)) & 0xffffffffu64)
+}
+
+/// Validate a decoded `ServerHelloPsk` against an optional offered `ResumptionTicket` and derive
+/// the client TLS 1.3 handshake `Schedule`. Falls back cleanly to a full ECDHE handshake when
+/// `sh.selected_identity` is `None`.
+pub fn client_handshake_keys(
+    sh: ServerHelloPsk,
+    offered: Option[View[ResumptionTicket]],
+    take share: secret.KeyShare,
+    hello_hash: Bytes,
+) -> Result[ClientHandshakeKeys, HandshakeError] {
+    if sh.hello.is_retry {
+        drop(take share)
+        return Error(IllegalParameter)
+    }
+    let Some(s13) = suite13(sh.hello.suite) else {
+        drop(take share)
+        return Error(IllegalParameter)
+    }
+    let Some(peer_ks) = view sh.hello.key_share else {
+        drop(take share)
+        if option.is_some(sh.selected_identity) {
+            return Error(IllegalParameter)
+        }
+        return Error(MissingExtension)
+    }
+    let peer_group = peer_ks.group
+    match sh.selected_identity {
+        None => {
+            let sched = match schedule.tls13(
+                Tls13(s13),
+                Client,
+                take share,
+                peer_ks.exchange,
+                hello_hash,
+            ) {
+                Ok(take s) => take s,
+                Error((_, take returned)) => {
+                    drop(take returned)
+                    return Error(IllegalParameter)
+                },
+            }
+            Ok(ClientHandshakeKeys(
+                schedule: take sched,
+                resumed: false,
+                suite: sh.hello.suite,
+                group: peer_group,
+            ))
+        },
+        Some(selected) => {
+            let Some(ticket) = offered else {
+                drop(take share)
+                return Error(UnsupportedExtension)
+            }
+            if selected != 0 || is_sha384_suite(sh.hello.suite) != is_sha384_suite(ticket.suite) {
+                drop(take share)
+                return Error(IllegalParameter)
+            }
+            let Ok(early) = tls.early_secret(s13, ticket.psk) else {
+                drop(take share)
+                return Error(IllegalParameter)
+            }
+            let sched = match tls.handshake_psk(
+                Tls13(s13),
+                early,
+                Client,
+                take share,
+                peer_ks.exchange,
+                hello_hash,
+            ) {
+                Ok(take s) => take s,
+                Error((_, take returned)) => {
+                    drop(take returned)
+                    return Error(IllegalParameter)
+                },
+            }
+            Ok(ClientHandshakeKeys(
+                schedule: take sched,
+                resumed: true,
+                suite: sh.hello.suite,
+                group: peer_group,
+            ))
+        },
+    }
+}
+
+/// Build negotiated-parameter evidence for a completed TLS 1.3 handshake.
+pub fn negotiated_tls13(
+    sh: ServerHelloPsk,
+    ee: EncryptedExtensions,
+    client_certificate: bool,
+) -> Result[NegotiatedEvidence, HandshakeError] {
+    if sh.hello.is_retry || option.is_none(suite13(sh.hello.suite)) {
+        return Error(IllegalParameter)
+    }
+    let resumed = option.is_some(sh.selected_identity)
+    if resumed && client_certificate {
+        return Error(IllegalParameter)
+    }
+    let group: Option[u16] = match view sh.hello.key_share {
+        Some(ks) => Some(ks.group),
+        None => None,
+    }
+    Ok(NegotiatedEvidence(
+        version: tls_record.TLS13_VERSION,
+        suite: sh.hello.suite,
+        group,
+        alpn: clone(ee.alpn),
+        resumed,
+        early_data: false,
+        client_certificate,
+    ))
+}
+
+/// Build negotiated-parameter evidence for a completed TLS 1.2 handshake.
+pub fn negotiated_tls12(
+    sh: ServerHello12,
+    group: Option[u16],
+    client_certificate: bool,
+) -> NegotiatedEvidence {
+    NegotiatedEvidence(
+        version: tls_record.TLS12_VERSION,
+        suite: sh.suite,
+        group,
+        alpn: clone(sh.alpn),
+        resumed: false,
+        early_data: false,
+        client_certificate,
+    )
 }
