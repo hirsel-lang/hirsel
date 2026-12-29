@@ -1,0 +1,437 @@
+const METADATA_ROUNDS: u64 = 32
+
+const SMALL_ROUNDS: u64 = 16
+
+const REJECT_ROUNDS: u64 = 64
+
+type Unpacked {
+    name: Bytes,
+    method: archive.zip.Method,
+    size: u64,
+    body: Bytes,
+}
+
+type Sample {
+    archives: u64,
+    members: u64,
+    bytes: u64,
+    ns: u64,
+}
+
+fn refused() -> List[String] {
+    [
+        "bad-end-signature.zip",
+        "bad-half-archive.zip",
+        "bad-central-size.zip",
+        "bad-local-name.zip",
+        "bad-unlisted-record.zip",
+        "bad-stored-crc.zip",
+        "bad-deflate-cut.zip",
+        "bad-zstd-cut.zip",
+        "bad-overlap.zip",
+        "bad-parent-path.zip",
+    ]
+}
+
+fn read_file(d: Dir, path: String) -> Result[Bytes, String] waits {
+    let mut raw: Bytes = list.new()
+    std.file.read_bounded(d, mut raw, path, 67108864) ?=> |_| "cannot read \(path)"
+    Ok(take raw)
+}
+
+fn load(raw: Bytes) -> Result[List[archive.zip.Input], String] {
+    let count: u64 = int.widen(list.word_le::[u32](raw, 0))
+    let mut out: List[archive.zip.Input] = list.with_capacity(count)
+    let mut at = 4u64
+    for _ in 0u64 .. count {
+        let name: u64 = int.widen(list.word_le::[u32](raw, at))
+        let body: u64 = int.widen(list.word_le::[u32](raw, at + 4))
+        let method: archive.zip.Method = match raw[at + 8] {
+            0 => Store,
+            8 => Deflate,
+            93 => Zstd,
+            _ => return Error("unknown method in the member file"),
+        }
+        at += 9
+        list.push(
+            mut out,
+            archive.zip.Input(
+                name: clone(list.slice(raw, at, at + name)),
+                method: method,
+                body: clone(list.slice(raw, at + name, at + name + body)),
+            ),
+        )
+        at += name + body
+    }
+    Ok(take out)
+}
+
+fn method_code(method: archive.zip.Method) -> u64 {
+    match method {
+        Store => 0,
+        Deflate => 8,
+        Zstd => 93,
+    }
+}
+
+fn unpack(
+    raw: Bytes,
+    size: u64,
+    forward: bool,
+    mut out: List[Unpacked],
+) -> Result[(), archive.limits.Error] waits {
+    let source = scoped fn(at: u64, n: u64) -> Result[Bytes, archive.limits.Error] {
+        Ok(clone(list.slice(raw, at, at + n)))
+    }
+    let receive = scoped fn(event: archive.zip.Event) -> Result[(), archive.limits.Error] {
+        match event {
+            ZipEntry(
+                member,
+            ) => list.push(
+                mut out,
+                Unpacked(
+                    name: clone(member.name),
+                    method: member.method,
+                    size: member.size,
+                    body: list.with_capacity(member.size),
+                ),
+            ),
+            ZipData(chunk) => {
+                let last = list.len(out) - 1
+                list.append(mut out[last].body, chunk)
+            },
+        }
+        Ok(())
+    }
+    let caps = archive.limits.defaults()
+    if forward {
+        archive.zip.read_local(size, caps, 0, source, receive)
+    } else {
+        archive.zip.read(size, caps, 0, source, receive)
+    }
+}
+
+fn pack(inputs: List[archive.zip.Input], wide: bool) -> Result[Bytes, archive.limits.Error] waits {
+    let mut wire: Bytes = list.new()
+    archive.zip.write(
+        inputs,
+        archive.limits.defaults(),
+        wide,
+        scoped fn(chunk: Bytes) -> Result[(), archive.limits.Error] {
+            list.append(mut wire, chunk)
+            Ok(())
+        },
+    )?
+    Ok(take wire)
+}
+
+// The local records of a well-formed archive without a comment.
+fn records_end(raw: Bytes) -> u64 {
+    let end = list.len(raw) - 22
+    if end >= 76 && list.word_le::[u32](raw, end - 20) == 0x07064b50 {
+        let record: u64 = list.word_le(raw, end - 12)
+        return list.word_le(raw, record + 48)
+    }
+    int.widen(list.word_le::[u32](raw, end + 16))
+}
+
+fn same(got: List[Unpacked], want: List[archive.zip.Input]) -> bool {
+    if list.len(got) != list.len(want) {
+        return false
+    }
+    for i in 0u64 .. list.len(want) {
+        if got[i].name != want[i].name
+            || got[i].method != want[i].method
+            || got[i].size != list.len(want[i].body)
+            || got[i].body != want[i].body {
+            return false
+        }
+    }
+    true
+}
+
+fn kind(why: archive.limits.Error) -> String {
+    match why {
+        Truncated | Invalid => "invalid",
+        UnsafePath => "path",
+        Checksum => "checksum",
+        Overlap => "overlap",
+        Missing => "missing",
+        NameConflict(_) => "name-conflict",
+        Unsupported => "unsupported",
+        UnsafeLink => "link",
+        InputLimit => "input-limit",
+        EntryLimit => "entry-limit",
+        TotalLimit => "total-limit",
+        CountLimit => "count-limit",
+        RatioLimit => "ratio-limit",
+        DepthLimit => "depth-limit",
+        StepLimit => "step-limit",
+        WindowLimit => "window-limit",
+    }
+}
+
+fn text(name: Bytes) -> String {
+    result.unwrap_or(string.from_utf8(clone(name)), "a name that is not UTF-8")
+}
+
+fn verdict(raw: Bytes) -> String waits {
+    let mut out: List[Unpacked] = list.new()
+    match unpack(raw, list.len(raw), false, mut out) {
+        Ok(_) => "accepted",
+        Error(why) => {
+            let mut place = "archive"
+            if !list.is_empty(out) {
+                place = text(out[list.len(out) - 1].name)
+            }
+            "\(place) \(kind(why))"
+        },
+    }
+}
+
+fn say(out: Stdout, line: String) -> Result[(), String] waits {
+    stdout.write(out, "\(line)\n") ?=> |_| "cannot write output"
+    Ok(())
+}
+
+fn check(d: Dir, out: Stdout) -> Result[(), String] waits {
+    let small = load(read_file(d, "small.members")?)?
+    let mixed = load(read_file(d, "mixed.members")?)?
+    for name in ["small.zip", "mixed.zip", "sized.zip"] {
+        let raw = read_file(d, name)?
+        let want = if name == "small.zip" {
+            view small
+        } else {
+            view mixed
+        }
+        let mut got: List[Unpacked] = list.new()
+        unpack(raw, list.len(raw), false, mut got) ?=> |why| "\(name) refused: \(kind(why))"
+        if !same(got, want) {
+            return Error("wrong members in \(name)")
+        }
+        let end = records_end(raw)
+        let mut streamed: List[Unpacked] = list.new()
+        // mixed.zip has stored members whose size follows them.
+        match unpack(raw, end, true, mut streamed) {
+            Ok(_) => if name == "mixed.zip" || !same(streamed, want) {
+                return Error("wrong stream of \(name)")
+            },
+            Error(why) => if name != "mixed.zip" || why != archive.limits.Unsupported {
+                return Error("stream of \(name) refused: \(kind(why))")
+            },
+        }
+        let dir = archive.zip.directory(take raw, archive.limits.defaults(), 0)
+            ?=> |why| "\(name) directory refused: \(kind(why))"
+        let members = archive.zip.members(dir)
+        say(out, "\(name) \(list.len(members))")?
+        for member in members {
+            say(out, "\(text(member.name)) \(method_code(member.method)) \(member.size)")?
+        }
+    }
+    for name in refused() {
+        say(out, "\(name) \(verdict(read_file(d, name)?))")?
+    }
+    for name in ["strict-descriptor-crc.zip", "strict-backslash-path.zip"] {
+        say(out, "\(name) \(verdict(read_file(d, name)?))")?
+    }
+    for (name, wide) in [("small", false), ("mixed", false), ("wide", true)] {
+        let inputs = if name == "small" {
+            view small
+        } else {
+            view mixed
+        }
+        let wire = pack(inputs, wide) ?=> |why| "\(name) not written: \(kind(why))"
+        std.file.write(d, "hirsel-\(name).zip", wire) ?=> |_| "cannot save \(name)"
+    }
+    Ok(())
+}
+
+fn run_metadata(
+    d: Dir,
+    clock: Clock,
+    fifo: Option[(String, String)],
+) -> Result[Sample, String] waits {
+    let want = load(read_file(d, "small.members")?)?
+    let raw = read_file(d, "small.zip")?
+    let mut inputs: List[Bytes] = list.new()
+    for _ in 0u64 .. METADATA_ROUNDS {
+        list.push(mut inputs, clone(raw))
+    }
+    let mut got: List[List[archive.zip.Member]] = list.with_capacity(METADATA_ROUNDS)
+    toggle(d, fifo, "enable\n")?
+    let start = host.mono_ns(clock)
+    for take input in inputs {
+        let dir = archive.zip.directory(take input, archive.limits.defaults(), 0)
+            ?=> |why| "directory refused: \(kind(why))"
+        list.push(mut got, archive.zip.members(dir))
+    }
+    let ns = host.mono_ns(clock) - start
+    toggle(d, fifo, "disable\n")?
+    for members in got {
+        if list.len(members) != list.len(want) {
+            return Error("wrong member count")
+        }
+        for i in 0u64 .. list.len(want) {
+            if members[i].name != want[i].name
+                || members[i].method != want[i].method
+                || members[i].size != list.len(want[i].body) {
+                return Error("wrong member \(i)")
+            }
+        }
+    }
+    Ok(Sample(
+        archives: METADATA_ROUNDS,
+        members: METADATA_ROUNDS * list.len(want),
+        bytes: 0,
+        ns: ns,
+    ))
+}
+
+fn plain_bytes(inputs: List[archive.zip.Input]) -> u64 {
+    let mut n = 0u64
+    for input in inputs {
+        n += list.len(input.body)
+    }
+    n
+}
+
+fn run_extract(
+    d: Dir,
+    clock: Clock,
+    fifo: Option[(String, String)],
+    members: String,
+    path: String,
+    forward: bool,
+    rounds: u64,
+) -> Result[Sample, String] waits {
+    let want = load(read_file(d, members)?)?
+    let raw = read_file(d, path)?
+    let size = if forward {
+        records_end(raw)
+    } else {
+        list.len(raw)
+    }
+    let mut got: List[List[Unpacked]] = list.with_capacity(rounds)
+    toggle(d, fifo, "enable\n")?
+    let start = host.mono_ns(clock)
+    for _ in 0u64 .. rounds {
+        let mut out: List[Unpacked] = list.new()
+        unpack(raw, size, forward, mut out) ?=> |why| "\(path) refused: \(kind(why))"
+        list.push(mut got, take out)
+    }
+    let ns = host.mono_ns(clock) - start
+    toggle(d, fifo, "disable\n")?
+    for out in got {
+        if !same(out, want) {
+            return Error("wrong members in \(path)")
+        }
+    }
+    Ok(Sample(
+        archives: rounds,
+        members: rounds * list.len(want),
+        bytes: rounds * plain_bytes(want),
+        ns: ns,
+    ))
+}
+
+fn run_write(
+    d: Dir,
+    clock: Clock,
+    fifo: Option[(String, String)],
+    members: String,
+    rounds: u64,
+) -> Result[Sample, String] waits {
+    let inputs = load(read_file(d, members)?)?
+    let mut got: List[Bytes] = list.with_capacity(rounds)
+    toggle(d, fifo, "enable\n")?
+    let start = host.mono_ns(clock)
+    for _ in 0u64 .. rounds {
+        list.push(mut got, pack(inputs, false) ?=> |why| "not written: \(kind(why))")
+    }
+    let ns = host.mono_ns(clock) - start
+    toggle(d, fifo, "disable\n")?
+    for wire in got {
+        let mut back: List[Unpacked] = list.new()
+        unpack(wire, list.len(wire), false, mut back) ?=> |why| "read back: \(kind(why))"
+        if !same(back, inputs) {
+            return Error("wrong members read back")
+        }
+    }
+    Ok(Sample(
+        archives: rounds,
+        members: rounds * list.len(inputs),
+        bytes: rounds * plain_bytes(inputs),
+        ns: ns,
+    ))
+}
+
+fn run_reject(
+    d: Dir,
+    clock: Clock,
+    fifo: Option[(String, String)],
+) -> Result[Sample, String] waits {
+    let mut cases: List[Bytes] = list.new()
+    for name in refused() {
+        list.push(mut cases, read_file(d, name)?)
+    }
+    let mut count = 0u64
+    toggle(d, fifo, "enable\n")?
+    let start = host.mono_ns(clock)
+    for _ in 0u64 .. REJECT_ROUNDS {
+        for raw in cases {
+            let mut out: List[Unpacked] = list.new()
+            if result.is_err(unpack(raw, list.len(raw), false, mut out)) {
+                count += 1
+            }
+        }
+    }
+    let ns = host.mono_ns(clock) - start
+    toggle(d, fifo, "disable\n")?
+    if count != REJECT_ROUNDS * list.len(cases) {
+        return Error("accepted a damaged archive")
+    }
+    Ok(Sample(archives: count, members: 0, bytes: 0, ns: ns))
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let Some(row) = args.get(argv, 0) else {
+        return Error("missing row")
+    }
+    if row == "check" {
+        return check(d, out)
+    }
+    let mut fifo: Option[(String, String)] = None
+    if let Some(flag) = args.get(argv, 1) {
+        let Some(ctl) = args.get(argv, 2) else {
+            return Error("missing perf control")
+        }
+        let Some(ack) = args.get(argv, 3) else {
+            return Error("missing perf acknowledgement")
+        }
+        if flag != "--perf-fifo" {
+            return Error("expected --perf-fifo")
+        }
+        fifo = perf_fifo_ready(d, Some((clone(ctl), clone(ack))))
+    }
+    let sample = match row {
+        "metadata" => run_metadata(d, clock, fifo)?,
+        "extract-small" => run_extract(
+            d,
+            clock,
+            fifo,
+            "small.members",
+            "small.zip",
+            false,
+            SMALL_ROUNDS,
+        )?,
+        "extract-mixed" => run_extract(d, clock, fifo, "mixed.members", "mixed.zip", false, 1)?,
+        "stream-mixed" => run_extract(d, clock, fifo, "mixed.members", "sized.zip", true, 1)?,
+        "write-small" => run_write(d, clock, fifo, "small.members", SMALL_ROUNDS)?,
+        "write-mixed" => run_write(d, clock, fifo, "mixed.members", 1)?,
+        "reject" => run_reject(d, clock, fifo)?,
+        _ => return Error("unknown row"),
+    }
+    say(
+        out, "{\"kernel_ns\":\(sample.ns),\"archives\":\(sample.archives),\"members\":\(sample.members),\"bytes\":\(sample.bytes),\"verified\":true}",
+    )
+}

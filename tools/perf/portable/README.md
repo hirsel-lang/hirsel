@@ -157,6 +157,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | [`openmetrics_registry_scrape`](workloads/openmetrics_registry_scrape/README.md) | Two million observations on 1, 4 and 8 workers plus OpenMetrics and Prometheus encoding against client_rust and parsing against client_python |
 | [`trace_span_queue_ingest`](workloads/trace_span_queue_ingest/README.md) | W3C context parsing and formatting, span and log JSONL, and bounded export with 1, 4 and 8 producers against OpenTelemetry Rust SDK 0.33.1 |
 | [`xz_lzma2_decode`](workloads/xz_lzma2_decode/README.md) | XZ decoding with LZMA2 and CRC64 on 32 MiB of generated source, metadata, binary and mixed data against liblzma 5.8.5 |
+| [`zip_archive_codec`](workloads/zip_archive_codec/README.md) | ZIP listing, extraction, streaming, writing and refusals over 2,048 small members and 16 MiB of Store, Deflate and Zstd data against zip2 9.10.1 |
 | [`archive-compress`](workloads/archive-compress/README.md) | Writing and reading a ustar archive of 10,000 files, and zstd and gzip both ways, against C, libzstd and zlib |
 | [`llama2`](workloads/llama2/README.md) | Text generation with a small Llama 2 decoder in FP32 and Q8, with the same logits as llama2.c |
 | [`resp-kv`](workloads/resp-kv/README.md) | A key-value server for a subset of RESP with one and with 16 commands to a batch, against C |
