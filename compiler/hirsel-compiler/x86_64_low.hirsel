@@ -1125,7 +1125,7 @@ fn low_bits(p: machine.Plan, ops: List[machine.Op], j: u64) -> Option[LowBits] {
         } else if let Some((d, s)) = word_move(ops, at) {
             if s == mask {
                 mask = d
-            } else if copied == None && temps & reg_bit(s) == 0 && d < 16 {
+            } else if copied == None && d != mask && temps & reg_bit(s) == 0 && d < 16 {
                 copied = Some((d, s))
                 continue
             } else {
@@ -1190,6 +1190,153 @@ fn emit_low_bits(mut a: Asm, t: LowBits) -> Result[(), EncodeFault] {
     vex_rr(mut a, 0, 2, true, 0xF5, t.dst, count, t.src, None)
 }
 
+// One bit of a word set, cleared or flipped by a mask made as one shifted left by a count: `dst` is
+// `src` with bit `count` changed. It stands for the ops before `end`, and leaves other words in the
+// registers `dead`.
+type PutBit {
+    end: u64,
+    opcode: u8,
+    dst: u8,
+    src: u8,
+    count: u8,
+    dead: u64,
+}
+
+// The register whose low bits op `j` puts in rcx.
+fn count_copy(ops: List[machine.Op], j: u64) -> Option[u8] {
+    if j >= list.len(ops) {
+        return None
+    }
+    if let machine.Extend(dst: d, src: s, width: 4, signed: false) = ops[j] {
+        return if d == machine.RCX && s < 16 {
+            Some(s)
+        } else {
+            None
+        }
+    }
+    let (d, s) = word_move(ops, j)?
+    if d == machine.RCX {
+        Some(s)
+    } else {
+        None
+    }
+}
+
+// Op `j` makes a one right before the shift, or before the copy of the count that feeds it.
+fn put_bit(p: machine.Plan, ops: List[machine.Op], j: u64) -> Option[PutBit] {
+    let machine.Imm(dst: first, bits: 1) = ops[j] else {
+        return None
+    }
+    if first >= 16 || first == machine.RCX {
+        return None
+    }
+    let mut temps = reg_bit(first)
+    let mut count = machine.RCX
+    let mut at = past(ops, j + 1)
+    if let Some(s) = count_copy(ops, at) {
+        if s == first {
+            return None
+        }
+        count = s
+        temps = temps | reg_bit(machine.RCX)
+        at = past(ops, at + 1)
+    }
+    if at >= list.len(ops) {
+        return None
+    }
+    let machine.Shift(op: machine.ShiftLeft, dst: d) = ops[at] else {
+        return None
+    }
+    if d != first {
+        return None
+    }
+    let shift = at
+    let mut mask = first
+    let mut others = false
+    let mut copied: Option[(u8, u8)] = None
+    for _ in 0u64 .. 5 {
+        at = past(ops, at + 1)
+        if at >= list.len(ops) {
+            return None
+        }
+        if let machine.Extend(dst: d, src: s, width: 4, signed: false) = ops[at] {
+            if others || s != mask || d >= 16 || !word_below(p, ops, shift, machine.RCX, 32) {
+                return None
+            }
+            mask = d
+        } else if let machine.ArithImm(op: machine.Xor, dst: d, imm: -1) = ops[at] {
+            if others || d != mask {
+                return None
+            }
+            others = true
+        } else if let Some((d, s)) = word_move(ops, at) {
+            if s == mask {
+                mask = d
+            } else if copied == None && d != mask && temps & reg_bit(s) == 0 {
+                copied = Some((d, s))
+                continue
+            } else {
+                return None
+            }
+        } else if let machine.Arith(op: op, dst: d, src: s) = ops[at] {
+            let opcode: u8 = if op == machine.Or && !others {
+                0xAB
+            } else if op == machine.Xor && !others {
+                0xBB
+            } else if op == machine.And && others {
+                0xB3
+            } else {
+                return None
+            }
+            let other = if d == mask {
+                s
+            } else if s == mask {
+                d
+            } else {
+                return None
+            }
+            let mut src = other
+            if let Some((to, from)) = copied {
+                if other != to {
+                    return None
+                }
+                src = from
+                temps = temps | reg_bit(to)
+            }
+            if src >= 16
+                || d >= 16
+                || temps & reg_bit(src) != 0
+                || d != src && d == count
+                || !flags_dead(ops, at) {
+                return None
+            }
+            return Some(PutBit(
+                end: at + 1,
+                opcode: opcode,
+                dst: d,
+                src: src,
+                count: count,
+                dead: temps & ~reg_bit(d),
+            ))
+        } else {
+            return None
+        }
+        // The mask and the copied word are apart.
+        if let Some((to, from)) = copied && (mask == to || mask == from) {
+            return None
+        }
+        temps = temps | reg_bit(mask)
+    }
+    None
+}
+
+fn emit_put_bit(mut a: Asm, t: PutBit) -> Result[(), EncodeFault] {
+    if t.src != t.dst {
+        low_op(mut a, [0x89], t.src, t.dst, true, false)?
+    }
+    low_op(mut a, [0x0F, t.opcode], t.count, t.dst, true, false)
+}
+
 fn makes_one(ops: List[machine.Op]) -> bool {
     let mut one = false
     for o in view ops {
@@ -1203,8 +1350,9 @@ fn makes_one(ops: List[machine.Op]) -> bool {
     false
 }
 
-// Bring a one that makes a mask of low bits down to its shift, where the encoder finds both.
-fn sink_ones(p: machine.Plan, mut ops: List[machine.Op], ins: List[u64]) {
+// Bring a one that makes a mask of low bits, or of the bit to change, down to its shift, where the
+// encoder finds both.
+fn sink_ones(p: machine.Plan, mut ops: List[machine.Op], ins: List[u64], v3: bool) {
     let mut j = list.len(ops)
     while j > 0 {
         j -= 1
@@ -1236,25 +1384,33 @@ fn sink_ones(p: machine.Plan, mut ops: List[machine.Op], ins: List[u64]) {
         if to >= list.len(ops) {
             continue
         }
-        if let Some(k) = preceding_op(ops, to) && k > j {
-            if let Some((d, _)) = word_move(ops, k) && d == machine.RCX {
-                to = k
+        // The one goes right before the shift, or before the copy of the count that comes first.
+        let at = to - 1
+        drop_op(mut ops, j, at)
+        if let Some(k) = preceding_op(ops, at) && k >= j && option.is_some(count_copy(ops, k)) {
+            raise_op(mut ops, at, k)
+            if finds_one(p, ops, k, v3) {
+                continue
             }
+            drop_op(mut ops, k, at)
         }
-        let one = ops[j]
-        for k in j + 1 .. to {
-            ops[k - 1] = ops[k]
-        }
-        ops[to - 1] = one
-        if option.is_none(low_bits(p, ops, to - 1)) {
-            let mut k = to - 1
-            while k > j {
-                ops[k] = ops[k - 1]
-                k -= 1
-            }
-            ops[j] = one
+        if !finds_one(p, ops, at, v3) {
+            raise_op(mut ops, at, j)
         }
     }
+}
+
+fn drop_op(mut ops: List[machine.Op], from: u64, to: u64) {
+    let moved = ops[from]
+    for k in from .. to {
+        ops[k] = ops[k + 1]
+    }
+    ops[to] = moved
+}
+
+// Whether the encoder makes one instruction of the mask that starts with the one at op `j`.
+fn finds_one(p: machine.Plan, ops: List[machine.Op], j: u64, v3: bool) -> bool {
+    option.is_some(put_bit(p, ops, j)) || v3 && option.is_some(low_bits(p, ops, j))
 }
 
 // An answer that is the carry, added to or taken from a word: `dst` = `src` plus or minus the

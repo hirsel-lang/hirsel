@@ -2690,15 +2690,23 @@ fn forked_plan(seed: u64) -> machine.Plan {
         } else if i < 7 && (x >> 16) % 4 != 0 {
             let to = i + 1 + (x >> 20) % (7 - i)
             let l = moves_reg(x >> 24)
-            if (x >> 32) % 3 == 0 {
-                list.push(mut ops, machine.Cmp(left: l, right: moves_reg(x >> 36)))
+            let compare = if (x >> 32) % 3 == 0 {
+                machine.Cmp(left: l, right: moves_reg(x >> 36))
             } else {
                 let word: i32 = int.truncate((x >> 36) % 5 * 2)
-                list.push(mut ops, machine.CmpImm(left: l, imm: word))
+                machine.CmpImm(left: l, imm: word)
             }
+            list.push(mut ops, compare)
             list.push(mut ops, machine.Branch(cond: ways[(x >> 44) % 6], to: to))
             if (x >> 50) % 3 == 0 {
                 list.push(mut ops, machine.Jump(to: i + 1 + (x >> 54) % (7 - i)))
+            } else if (x >> 50) % 3 == 1 {
+                // A second way out on the same comparison, which may be made again.
+                if (x >> 60) % 2 == 0 {
+                    list.push(mut ops, compare)
+                }
+                let other = i + 1 + (x >> 54) % (7 - i)
+                list.push(mut ops, machine.Branch(cond: ways[(x >> 57) % 6], to: other))
             }
         }
         if i == 7 {
@@ -8267,6 +8275,19 @@ fn divider_leaves(d: Divider, args: List[u64]) -> (u64, u64) {
                 }
                 flags = None
             }
+            x86_model.Bit(op: op, width: width, dst: dst, index: index) => {
+                let one = 1u64 << (divider_operand(regs, index) & (width - 1))
+                let old = regs[int.widen(dst)]
+                if op != 0 {
+                    let new = match op {
+                        1 => old | one,
+                        2 => old & ~one,
+                        _ => old ^ one,
+                    }
+                    divider_write(mut regs, dst, width, new)
+                }
+                flags = None
+            }
             x86_model.SpreadSign(width: width) => {
                 regs[2] = if (regs[0] >> (width - 1)) & 1 == 1 {
                     low_ones(width)
@@ -8277,7 +8298,6 @@ fn divider_leaves(d: Divider, args: List[u64]) -> (u64, u64) {
             x86_model.Locate(..)
                 | x86_model.SwapBytes(..)
                 | x86_model.Exchange(..)
-                | x86_model.Bit(..)
                 | x86_model.Scan(..)
                 | x86_model.SetCarry(..) => fail("unmodelled instruction at \(insn.at)"),
         }
@@ -8312,6 +8332,181 @@ fn signed_product(a: u64, b: u64) -> (u64, u64) {
         high = int.wrapping_sub(high, a)
     }
     (high, low)
+}
+
+// A bit set, flipped or cleared by a mask is changed in the word itself, whether the word, the count
+// or the mask is read again, at every count and on both processors.
+@test
+fn x86_changed_bits_agree_at_every_count() {
+    // The expression, its width, the count bits the shift reads, the change (set, flip or clear) and
+    // what else is added to the word: nothing, the word, the count or the mask.
+    let rows: List[
+        (String, u64, u64, u64, u64),
+    ] = [
+        ("w | (1u64 << (n & 63))", 64, 63, 0, 0),
+        ("(1u64 << (n & 63)) ^ w", 64, 63, 1, 0),
+        ("w & ~(1u64 << (n & 63))", 64, 63, 2, 0),
+        ("w | (1u64 << (n & 31))", 64, 31, 0, 0),
+        ("w | int.wrapping_shl(1u64, int.truncate(n))", 64, 63, 0, 0),
+        ("w ^ (1u32 << (n & 31))", 32, 31, 1, 0),
+        ("w & ~(1u32 << (n & 31))", 32, 31, 2, 0),
+        ("int.wrapping_add(w | (1u64 << (n & 63)), w)", 64, 63, 0, 1),
+        ("int.wrapping_add(w ^ (1u64 << (n & 63)), n)", 64, 63, 1, 2),
+        ("{ let m = 1u64 << (n & 63)\n int.wrapping_add(w | m, m) }", 64, 63, 0, 3),
+    ]
+    let words = [0u64, ALL, 0x9e3779b97f4a7c15u64, 0x8000_0000_8000_0001u64]
+    for (expr, width, reads, change, extra) in rows {
+        let b = compiled_packed_body("fn f(w: u\(width), n: u\(width)) -> u\(width) { \(expr) }\n")
+        for v3 in [false, true] {
+            let (take p, _, take live) = result.unwrap(direct.native_selection(b))
+            let d = divider(code_of(result.unwrap(x86_64.encode_target(b, live, take p, 0, v3))))
+            for n in 0u64 ..= 130 {
+                for word in words {
+                    let w = word & low_ones(width)
+                    let mut want = 0u64
+                    let mut mask = 0u64
+                    for bit in 0u64 .. width {
+                        let old = (w >> bit) & 1 == 1
+                        let here = bit == n % (reads + 1)
+                        let on = if !here {
+                            old
+                        } else if change == 0 {
+                            true
+                        } else {
+                            change == 1 && !old
+                        }
+                        if on {
+                            want += 1u64 << bit
+                        }
+                        if here {
+                            mask = 1u64 << bit
+                        }
+                    }
+                    want = int.wrapping_add(want, [0u64, w, n, mask][extra])
+                    let (got, status) = divider_leaves(d, [w, n])
+                    assert(
+                        status == 0
+                            && got
+                                == want, "\(expr) of \(w) at \(n), v3 \(v3): \(got), not \(want)",
+                    )
+                }
+            }
+        }
+    }
+}
+
+// What operations on words in registers leave there.
+fn mask_meaning(ops: List[machine.Op], mut regs: List[u64]) {
+    for o in ops {
+        if let machine.Imm(dst: d, bits: b) = o {
+            regs[int.widen(d)] = b
+        } else if let machine.Move(dst: machine.Reg(d), src: machine.Reg(r)) = o {
+            regs[int.widen(d)] = regs[int.widen(r)]
+        } else if let machine.Extend(dst: d, src: r, width: 4, signed: false) = o {
+            regs[int.widen(d)] = regs[int.widen(r)] & 0xFFFF_FFFF
+        } else if let machine.Shift(op: machine.ShiftLeft, dst: d) = o {
+            regs[int.widen(d)] = regs[int.widen(d)] << (regs[int.widen(machine.RCX)] & 63)
+        } else if let machine.ArithImm(op: machine.Xor, dst: d, imm: -1) = o {
+            regs[int.widen(d)] = ~regs[int.widen(d)]
+        } else if let machine.Arith(op: op, dst: d, src: r) = o {
+            let (l, r) = (regs[int.widen(d)], regs[int.widen(r)])
+            regs[int.widen(d)] = if op == machine.Or {
+                l | r
+            } else if op == machine.And {
+                l & r
+            } else if op == machine.Xor {
+                l ^ r
+            } else {
+                int.wrapping_add(l, r)
+            }
+        } else {
+            fail("no meaning")
+        }
+    }
+}
+
+// A one shifted by a count and joined to a word is the encoder's to make one instruction of,
+// whichever registers they and their copies are in, only where no other word is lost.
+@test
+fn x86_bit_masks_in_any_registers_leave_the_words_they_mean() {
+    let joins = [machine.Or, machine.Xor, machine.And]
+    for seed in 1u64 .. 20000 {
+        let mut x = int.wrapping_mul(seed, 0x9E3779B97F4A7C15)
+        x = x ^ (x >> 29)
+        let d = moves_reg(x >> 3)
+        let e = moves_reg(x >> 7)
+        let w = moves_reg(x >> 11)
+        let y = moves_reg(x >> 15)
+        let c = moves_reg(x >> 19)
+        let mut mask = d
+        let mut word = w
+        let mut ops: List[machine.Op] = [machine.Imm(dst: d, bits: 1)]
+        let count = machine.Move(dst: machine.Reg(machine.RCX), src: machine.Reg(c))
+        match (x >> 23) % 4 {
+            0 => {}
+            1 => {
+                list.push(
+                    mut ops,
+                    machine.Extend(dst: machine.RCX, src: c, width: 4, signed: false),
+                )
+            }
+            2 => list.insert(mut ops, 0, count),
+            _ => list.push(mut ops, count),
+        }
+        list.push(mut ops, machine.Shift(op: machine.ShiftLeft, dst: d))
+        if (x >> 25) % 4 == 0 {
+            list.push(mut ops, machine.Extend(dst: e, src: d, width: 4, signed: false))
+            mask = e
+        } else if (x >> 25) % 4 == 1 {
+            list.push(mut ops, machine.Move(dst: machine.Reg(e), src: machine.Reg(d)))
+            mask = e
+        }
+        let join = joins[(x >> 27) % 3]
+        if (join == machine.And) == ((x >> 29) % 8 != 0) {
+            list.push(mut ops, machine.ArithImm(op: machine.Xor, dst: mask, imm: -1))
+        }
+        if (x >> 32) % 2 == 0 {
+            list.push(mut ops, machine.Move(dst: machine.Reg(y), src: machine.Reg(w)))
+            word = y
+        }
+        let out = if (x >> 33) % 2 == 0 {
+            list.push(mut ops, machine.Arith(op: join, dst: word, src: mask))
+            word
+        } else {
+            list.push(mut ops, machine.Arith(op: join, dst: mask, src: word))
+            mask
+        }
+        // A register that is not read here holds any word by now.
+        list.push(mut ops, machine.Move(dst: machine.Reg(machine.RAX), src: machine.Reg(out)))
+        if (x >> 34) % 2 == 0 {
+            let more = moves_reg(x >> 35)
+            list.push(mut ops, machine.Arith(op: machine.Add, dst: machine.RAX, src: more))
+        }
+        list.push(mut ops, machine.Imm(dst: machine.RDX, bits: 0))
+        let mut want: List[u64] = []
+        for r in 0u64 .. 16 {
+            list.push(mut want, 0xdead_beef_f0f0_f0f0 | r)
+        }
+        let args: List[u64] = [x, x >> 40, int.wrapping_mul(x, 7), x >> 51, x >> 58, ~x]
+        for i in 0u64 .. list.len(args) {
+            want[int.widen(machine.arg_reg(i))] = args[i]
+        }
+        mask_meaning(ops, mut want)
+        list.insert(mut ops, 0, machine.Enter(bytes: 64))
+        list.push(mut ops, machine.Ret)
+        let p = machine.Plan(
+            sites: [],
+            blocks: [machine.MBlock(kind: machine.Entry, ops: take ops)],
+            body: [],
+            params: [],
+            homes: [],
+            frame: 64,
+            locals: [],
+            status: 56,
+        )
+        let (got, status) = divider_leaves(divider(code_of(encoded(p, 0, 0))), args)
+        assert(status == 0 && got == want[0], "seed \(seed): \(got), not \(want[0])")
+    }
 }
 
 // A mask of low bits is one instruction where the processor has BMI2, and the word it leaves is the

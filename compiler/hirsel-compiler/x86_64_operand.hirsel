@@ -293,6 +293,7 @@ fn tighten_with(
     if any & ZERO_WORD != 0 {
         choose_clamped(mut p, mut ins, mut scratch)
     }
+    sink_past_branches(mut p, mut ins, mut scratch)
     scratch.kinds = take kinds
     scratch.ins = take ins
 }
@@ -3952,23 +3953,8 @@ fn sink_words(mut p: machine.Plan, mut ins: List[u64], mut scratch: BackendScrat
             if list.is_empty(count) {
                 count = arrivals(p)
             }
-            if t == 0 || t >= list.len(p.blocks) {
-                continue
-            }
-            let mut before = t - 1
-            while before > i + 1
-                && count[before] == 0
-                && past_silent(p.blocks[before].ops, 0) >= list.len(p.blocks[before].ops) {
-                before -= 1
-            }
-            let falls = !departs(p.blocks[before].ops)
-            let alone = if falls {
-                t == i + 1 && count[t] == 0
-            } else {
-                count[t] == 1
-            }
             // Clearing a register sets the flags.
-            if !alone || bits == 0 && !wide_flags(p.blocks[t].ops) {
+            if !alone_from(p, count, i, t) || bits == 0 && !wide_flags(p.blocks[t].ops) {
                 continue
             }
             p.blocks[i].ops[j] = machine.Term
@@ -3976,6 +3962,172 @@ fn sink_words(mut p: machine.Plan, mut ins: List[u64], mut scratch: BackendScrat
             ins[t] = ins[t] & ~reg_bit(d)
             scratch.links[i].dirty = true
             scratch.links[t].dirty = true
+            scratch.tail.block = int.U64_MAX
+        }
+    }
+}
+
+// Whether block `t` is entered from block `i` alone, by one transfer. `count` holds the arrivals.
+fn alone_from(p: machine.Plan, count: List[u64], i: u64, t: u64) -> bool {
+    if t == 0 || t == i || t >= list.len(p.blocks) {
+        return false
+    }
+    let mut before = t - 1
+    while before > i + 1
+        && count[before] == 0
+        && past_silent(p.blocks[before].ops, 0) >= list.len(p.blocks[before].ops) {
+        before -= 1
+    }
+    if departs(p.blocks[before].ops) {
+        count[t] == 1
+    } else {
+        t == i + 1 && count[t] == 0
+    }
+}
+
+// Whether flags written right after op `k` of block `i` are overwritten before they are read.
+fn flags_free(p: machine.Plan, i: u64, k: u64) -> bool {
+    let ops = view p.blocks[i].ops
+    if !flags_dead(ops, k) {
+        return false
+    }
+    for m in k + 1 .. list.len(ops) {
+        if sets_flags(ops[m]) {
+            return true
+        }
+    }
+    i + 1 >= list.len(p.blocks) || wide_flags(p.blocks[i + 1].ops)
+}
+
+// The register a step on words in registers alone puts its result in.
+fn word_result(ops: List[machine.Op], j: u64) -> Option[u8] {
+    let d = if let machine.Imm(dst: d, ..)
+        | machine.Address(dst: d, ..)
+        | machine.Extend(dst: d, ..)
+        | machine.ShiftImm(dst: d, ..)
+        | machine.Arith(dst: d, ..)
+        | machine.ArithImm(dst: d, ..) = ops[j] {
+        d
+    } else {
+        let (d, _) = word_move(ops, j)?
+        d
+    }
+    if d >= 16 || d == machine.R10 || d == machine.RSP || d == machine.RBP {
+        None
+    } else {
+        Some(d)
+    }
+}
+
+// How far below a step the branch that leaves without its word is looked for.
+const SINK_REACH: u64 = 24
+
+// Where the step at op `j` of block `i` can go to run on fewer ways: below the last branch that
+// leaves without its word `d`, or to the start of the one block that reads it. A branch to a failure
+// is not worth passing.
+fn colder_place(
+    p: machine.Plan,
+    mut ins: List[u64],
+    mut scratch: BackendScratch,
+    mut count: List[u64],
+    i: u64,
+    j: u64,
+    d: u8,
+) -> Option[(u64, u64)] {
+    let ops = view p.blocks[i].ops
+    let bit = reg_bit(d)
+    let (used, _) = reg_effect(p, ops, j)
+    // Clearing a register sets the flags.
+    let flags = if let machine.Imm(bits: 0, ..) = ops[j] {
+        true
+    } else {
+        sets_flags(ops[j])
+    }
+    if flags && !flags_dead(ops, j) {
+        return None
+    }
+    let mut place: Option[(u64, u64)] = None
+    for k in j + 1 .. order.min(list.len(ops), j + 1 + SINK_REACH) {
+        if silent(ops[k]) {
+            continue
+        }
+        if let machine.Branch(to: t, ..) = ops[k] {
+            if list.is_empty(ins) {
+                find_live_ins(p, mut ins, mut scratch)
+            }
+            if entry_live(ins, t) & bit != 0 {
+                if live_at(p, ins, mut scratch.tail, i, k + 1) & bit != 0 {
+                    return place
+                }
+                if list.is_empty(count) {
+                    count = arrivals(p)
+                }
+                return if alone_from(p, count, i, t) && (!flags || wide_flags(p.blocks[t].ops)) {
+                    Some((t, 0))
+                } else {
+                    place
+                }
+            }
+            let fails = t < list.len(p.blocks)
+                && if let machine.Fail(..) = p.blocks[t].kind {
+                    true
+                } else {
+                    false
+                }
+            if !fails && (!flags || flags_free(p, i, k)) {
+                place = Some((i, k + 1))
+            }
+            continue
+        }
+        if let machine.TaskGuard(..) = ops[k] {
+            return place
+        }
+        if ends_path(ops[k]) {
+            return place
+        }
+        let (reads, _) = reg_effect(p, ops, k)
+        let writes = writes_of(p, ops, k)
+        if (reads | writes) & bit != 0 || writes & used != 0 {
+            return place
+        }
+    }
+    place
+}
+
+// Move each step on words in registers below the branches that leave without its word, so that it
+// runs only on the ways that read it.
+fn sink_past_branches(mut p: machine.Plan, mut ins: List[u64], mut scratch: BackendScratch) {
+    let mut count: List[u64] = []
+    // Passes that keep each block's live-ins may still have moved its operations.
+    scratch.tail.block = int.U64_MAX
+    for i in 0u64 .. list.len(p.blocks) {
+        let mut j = list.len(p.blocks[i].ops)
+        let mut branched = false
+        while j > 0 {
+            j -= 1
+            if let machine.Branch(..) = p.blocks[i].ops[j] {
+                branched = true
+                continue
+            }
+            if !branched {
+                continue
+            }
+            let Some(d) = word_result(p.blocks[i].ops, j) else {
+                continue
+            }
+            let Some((t, to)) = colder_place(p, mut ins, mut scratch, mut count, i, j, d) else {
+                continue
+            }
+            if t == i {
+                drop_op(mut p.blocks[i].ops, j, to - 1)
+            } else {
+                let (used, _) = reg_effect(p, p.blocks[i].ops, j)
+                let step = replace(mut p.blocks[i].ops[j], machine.Term)
+                list.insert(mut p.blocks[t].ops, 0, step)
+                ins[t] = (ins[t] & ~reg_bit(d)) | used
+                scratch.links[t].dirty = true
+            }
+            scratch.links[i].dirty = true
             scratch.tail.block = int.U64_MAX
         }
     }
