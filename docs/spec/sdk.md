@@ -908,9 +908,10 @@ Each entry has `module` (an array of decoded module path components) and
 including the instance and signature. `kind` is `compute`, `transact`,
 `query`, `granted`, `room`, or `event`. Every entry has `recovery`. For a transaction it is
 `recovered`, `unrecovered`, or `participating`. Other entries carry JSON null.
-Every entry carries its reply limit in bytes as `reply_max`. Like `args_fp`,
-`result_fp`, and `revision`, it comes from Describe. The launch's `n_place`,
-both fingerprints, and `reply_max` are decimal strings to preserve all 64 bits.
+Every entry gives the argument and reply limits in bytes as `args_max` and
+`reply_max`. The SDK reads `args_max` from the live registry and `reply_max`,
+`args_fp`, `result_fp`, and `revision` from Describe. The launch's `n_place`,
+both fingerprints, and both limits are decimal strings to preserve all 64 bits.
 `digest`, `identity`, and `revision` are arrays of byte integers.
 
 An entry's `args` and `result` are codec ASTs. For a query, `result` is the
@@ -921,7 +922,7 @@ value codec for an HTTP JSON projection), and `value` (the row codec). A
 cell has the ordered unit codec for `key`. Calls have an empty `slots` array.
 A room's `result` is its admission view's Grant codec and `slots` its declared
 slots, as for a query. Only a room has `room`: its `state` and `message` value
-codecs and the `peers`, `state_max`, and `message_max` bounds from
+codecs and the `peers`, `spokes`, `state_max`, and `message_max` bounds from
 `runner.room`. An event entry's `args` encodes its topic, `result` its projected
 value, and `slots` its declared rows. Its `event` object has one field,
 `payload`, the codec for an exact occurrence. Hook metadata is separate from callable entries.
