@@ -1234,3 +1234,353 @@ fn catalog_reuse_requires_verified_bytes_and_matching_conditions(root: Dir) wait
     }
     result.unwrap(std.dir.remove_all(root, name))
 }
+
+@test
+fn cross_namespace_catalog_retention_and_proof_isolation(
+    root: Dir,
+    r: Random,
+) -> Result[(), String] waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let d = result.unwrap(std.dir.create_temp(root, mut name))
+    let outcome = check_namespace_isolation(d, r)
+    result.unwrap(std.dir.remove_all(root, name))
+    take outcome
+}
+
+fn check_namespace_isolation(d: Dir, r: Random) -> Result[(), String] waits {
+    let mut public: Bytes = list.with_capacity(32)
+    let key = result.unwrap(secret.sign_key(Ed25519, r, "sign(ed25519)", mut public))
+    let aud_a = std.sha256.hex(b"audience-a")
+    let aud_b = std.sha256.hex(b"audience-b")
+    let scope = std.sha256.hex(b"scope")
+    let cat_path = client.catalog_path(public, scope)?
+    let create: List[(String, String)] = [("if-none-match", "*")]
+    let create_a: List[
+        (String, String),
+    ] = [("if-none-match", "*"), ("hirsel-source-audience", clone(aud_a))]
+    let create_b: List[
+        (String, String),
+    ] = [("if-none-match", "*"), ("hirsel-source-audience", clone(aud_b))]
+
+    let unit_pub = std.sha256.hash(b"pub-unit")
+    let pack_pub = packs.sign(
+        packs.Row(
+            kind: packs.RECORD,
+            name: clone(bytebuf.view_inline(unit_pub, 0, 32)),
+            payload: b"public-data",
+        ),
+        key,
+        r,
+    )?
+    let digest_pub = std.sha256.hex(pack_pub)
+    let cat_pub = catalog_of(key, r, digest_pub, list.len(pack_pub), 40)?
+
+    let unit_priv = std.sha256.hash(b"priv-unit")
+    let pack_priv = packs.sign(
+        packs.Row(
+            kind: packs.RECORD,
+            name: clone(bytebuf.view_inline(unit_priv, 0, 32)),
+            payload: b"private-data",
+        ),
+        key,
+        r,
+    )?
+    let digest_priv = std.sha256.hex(pack_priv)
+    let cat_priv = catalog_of(key, r, digest_priv, list.len(pack_priv), 40)?
+
+    // Store pack_pub only in public namespace and pack_priv only in private-A namespace.
+    let put_pub = store.handle(
+        d,
+        public,
+        4096,
+        request("PUT", "/m/p/\(digest_pub)", clone(pack_pub), create),
+    )
+        ?=> |_| "public pack put failed"
+    assert(put_pub.status == 201)
+    let put_priv = store.handle(
+        d,
+        public,
+        4096,
+        request("PUT", "/m/p/\(digest_priv)", clone(pack_priv), create_a),
+    )
+        ?=> |_| "private pack put failed"
+    assert(put_priv.status == 201)
+
+    // Cross-namespace catalog proof attempts must all fail with 409.
+    let Error(
+        409,
+    ) = store.handle(d, public, 4096, request("PUT", cat_path, clone(cat_pub), create_a)) else {
+        fail("private-A catalog proved a public pack")
+    }
+    let Error(
+        409,
+    ) = store.handle(d, public, 4096, request("PUT", cat_path, clone(cat_priv), create_b)) else {
+        fail("private-B catalog proved a private-A pack")
+    }
+    let Error(
+        409,
+    ) = store.handle(d, public, 4096, request("PUT", cat_path, clone(cat_priv), create)) else {
+        fail("public catalog proved a private-A pack")
+    }
+
+    // Same-namespace catalog proof succeeds, and other namespaces cannot see it.
+    let saved = store.handle(d, public, 4096, request("PUT", cat_path, clone(cat_priv), create_a))
+        ?=> |_| "private-A catalog put failed"
+    assert(saved.status == 201)
+    let Error(404) = store.handle(d, public, 4096, request("GET", cat_path, [], [])) else {
+        fail("public namespace read private-A catalog")
+    }
+    let Error(
+        404,
+    ) = store.handle(
+        d,
+        public,
+        4096,
+        request("GET", cat_path, [], [("hirsel-source-audience", clone(aud_b))]),
+    ) else {
+        fail("private-B namespace read private-A catalog")
+    }
+    let hit = store.handle(
+        d,
+        public,
+        4096,
+        request("GET", cat_path, [], [("hirsel-source-audience", clone(aud_a))]),
+    )
+        ?=> |_| "private-A catalog get failed"
+    assert(hit.status == 200 && hit.body == cat_priv)
+
+    // Invalid audience header fails with 403.
+    let upper = "0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef"
+    for bad_aud in ["short", upper] {
+        let Error(
+            403,
+        ) = store.handle(
+            d,
+            public,
+            4096,
+            request("GET", cat_path, [], [("hirsel-source-audience", clone(bad_aud))]),
+        ) else {
+            fail("accepted invalid audience header")
+        }
+    }
+    Ok(())
+}
+
+type AuthProbe: send {
+    n: Net,
+    clock: Clock,
+    address: Addr,
+    authority: String,
+    roots: Bytes,
+    deadline: u64,
+    path: String,
+    auth_header: String,
+    audience: Option[String],
+}
+
+fn send_auth_probe(take p: AuthProbe) -> Result[u16, String] waits {
+    let mut headers: List[
+        std.http_client.Header,
+    ] = [
+        std.http_client.Header(
+            name: "authorization",
+            value: Public(clone(string.as_bytes(p.auth_header))),
+        ),
+    ]
+    if let Some(scope) = p.audience {
+        list.push(
+            mut headers,
+            std.http_client.Header(
+                name: "hirsel-source-audience",
+                value: Public(clone(string.as_bytes(scope))),
+            ),
+        )
+    }
+    let req = std.http_client.Request(
+        method: "GET",
+        target: clone(p.path),
+        headers: take headers,
+        body: Fixed(0),
+    )
+    let mut conn = std.http_client.https(
+        p.n,
+        p.address,
+        p.authority,
+        "edge.test",
+        Roots(clone(p.roots)),
+        PublicWeb1,
+        p.clock,
+        req,
+        p.deadline,
+    )
+        ?=> |_| "probe handshake failed"
+    std.http_client.finish_request(mut conn, 4096) ?=> |_| "probe response failed"
+    let status = std.http_client.status(std.http_client.head(conn))
+    let mut body: Bytes = list.with_capacity(64)
+    loop {
+        list.clear(mut body)
+        let got = std.http_client.read(mut conn, mut body) ?=> |_| "probe read failed"
+        if got == 0 {
+            break
+        }
+    }
+    Ok(status)
+}
+
+fn burst_depot_limit(take call: Call) -> Result[u64, String] waits {
+    let mut conn = std.http_client.https(
+        call.n,
+        call.peer.address,
+        call.peer.authority,
+        call.peer.name,
+        call.peer.trust,
+        PublicWeb1,
+        call.clock,
+        reuse_get(call.path, call.peer.token),
+        call.deadline,
+    )
+        ?=> |_| "cannot open burst connection"
+    let mut data: Bytes = list.with_capacity(64)
+    let mut completed = 0u64
+    for i in 0u64 .. 64 {
+        if i > 0 {
+            std.http_client.start(mut conn, reuse_get(call.path, call.peer.token), call.deadline)
+                ?=> |_| "closed early at request \(i)"
+        }
+        std.http_client.finish_request(mut conn, 4096) ?=> |_| "no response at request \(i)"
+        assert(std.http_client.status(std.http_client.head(conn)) == 404)
+        list.clear(mut data)
+        while (std.http_client.read(mut conn, mut data) ?=> |_| "body at \(i)") != 0 {}
+        let keep = std.http_client.keeps_alive(conn)
+        if i < 63 {
+            assert(keep && std.http_client.reusable(conn))
+        } else {
+            assert(!keep)
+        }
+        completed += 1
+    }
+    Ok(completed)
+}
+
+@test
+fn wire_auth_boundaries_and_depot_connection_limit(
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+    parent: Dir,
+    r: Random,
+) -> Result[(), String] waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let d = result.unwrap(std.dir.create_temp(parent, mut name))
+    let outcome = check_wire_boundaries(n, clock, tasks, d, r)
+    result.unwrap(std.dir.remove_all(parent, name))
+    take outcome
+}
+
+fn check_wire_boundaries(
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+    d: Dir,
+    r: Random,
+) -> Result[(), String] waits {
+    let (site, _) = open_site(n, clock, tasks, d, r)?
+    let aud_raw = std.sha256.hash(b"source-aud")
+    let aud_bytes = clone(bytebuf.view_inline(aud_raw, 0, 32))
+    let aud_hex = std.hex.encode(aud_bytes)
+    let wrong_aud_hex = std.sha256.hex(b"other-aud")
+    let with_role = wire.with_role(site.access, result.unwrap(secret.seal(b"role-bearer", "mac")))?
+    let access = wire.with_source(
+        with_role,
+        result.unwrap(secret.seal(b"source-bearer", "mac")),
+        aud_bytes,
+    )?
+    let pack_path = "/m/p/\(std.sha256.hex(b"missing"))"
+    let (take owned, address) = host.listen(site.n, std.net.localhost(0), 8) ?=> |_| "cannot listen"
+    let mut listener = take owned
+    let authority = "edge.test:\(address.port)"
+    let deadline = std.clock.deadline_after_ms(host.mono_ns(site.clock), 15000)
+    let until = At(site.clock, deadline)
+
+    let cases: List[(String, String, Option[String], u16)] = [
+        // Empty Bearer token must return 401.
+        (clone(pack_path), "Bearer ", None, 401),
+        (clone(pack_path), "Bearer ", Some(clone(aud_hex)), 401),
+        // hirsel-source-audience with non-source tokens (primary and secondary role) must return 401.
+        (clone(pack_path), "Bearer test-bearer", Some(clone(aud_hex)), 401),
+        (clone(pack_path), "Bearer role-bearer", Some(clone(aud_hex)), 401),
+        // Source token without audience or with wrong audience must return 401.
+        (clone(pack_path), "Bearer source-bearer", None, 401),
+        (clone(pack_path), "Bearer source-bearer", Some(clone(wrong_aud_hex)), 401),
+        // Source token with matching audience on /v1/ route must return 401.
+        ("/v1/issue", "Bearer source-bearer", Some(clone(aud_hex)), 401),
+        // Source token with matching audience on /m/p/ authenticates and reaches store (404).
+        (clone(pack_path), "Bearer source-bearer", Some(clone(aud_hex)), 404),
+    ]
+    for (path, auth_header, audience, want) in cases {
+        let probe = AuthProbe(
+            n: site.n,
+            clock: site.clock,
+            address,
+            authority: clone(authority),
+            roots: clone(site.roots),
+            deadline,
+            path: clone(path),
+            auth_header: clone(auth_header),
+            audience: clone(audience),
+        )
+        let job = task.spawn(site.tasks, bytes 16777216, take probe, send_auth_probe)
+        let (take sock, _) = host.accept(mut listener, until) ?=> |_| "probe accept failed"
+        wire.serve_one(
+            take sock,
+            site.tls,
+            access,
+            4096,
+            site.clock,
+            store.admit,
+            scoped fn(req: wire.Request) -> Result[wire.Reply, u16] waits {
+                store.handle(site.d, site.public, 4096, req)
+            },
+        )?
+        let got = (task.join(take job) ?=> |_| "probe stopped")?
+        assert(got == want)
+    }
+
+    // DEPOT_REQUESTS (64) closes the persistent depot connection on the 64th request.
+    let token = result.unwrap(secret.seal(b"test-bearer", "tls_send(edge.test)"))
+    let peer = client.Endpoint(
+        source_audience: None,
+        address,
+        authority: clone(authority),
+        name: "edge.test",
+        trust: Roots(clone(site.roots)),
+        token: take token,
+    )
+    let burst = Call(
+        n: site.n,
+        clock: site.clock,
+        peer: take peer,
+        deadline,
+        method: "GET",
+        path: clone(pack_path),
+        fields: [],
+        body: [],
+    )
+    let job = task.spawn(site.tasks, bytes 33554432, take burst, burst_depot_limit)
+    let (take sock, _) = host.accept(mut listener, until) ?=> |_| "burst accept failed"
+    let served = wire.serve_connection(
+        take sock,
+        site.tls,
+        access,
+        4096,
+        site.clock,
+        true,
+        store.admit,
+        scoped fn(take req: wire.Request) -> Result[wire.Reply, u16] waits {
+            store.handle(site.d, site.public, 4096, req)
+        },
+    )?
+    let done = (task.join(take job) ?=> |_| "burst client failed")?
+    assert(served == 64 && done == 64)
+    Ok(())
+}

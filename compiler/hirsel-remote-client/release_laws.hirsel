@@ -149,3 +149,292 @@ fn lookup_accepts_only_the_depot_query_and_never_selects_a_builder() {
     invalid[7] = 2
     assert(result.is_err(main.release_route("lookup", "", invalid)))
 }
+
+fn fixture_elf() -> Bytes {
+    let mut data = b"\x7fELF\x02\x01\x01"
+    list.fill(mut data, 114, 0u8)
+    list.set_word_le(mut data, 16, 3u16)
+    list.set_word_le(mut data, 18, 62u16)
+    list.set_word_le(mut data, 20, 1u32)
+    list.set_word_le(mut data, 24, 120u64)
+    list.set_word_le(mut data, 32, 64u64)
+    list.set_word_le(mut data, 52, 64u16)
+    list.set_word_le(mut data, 54, 56u16)
+    list.set_word_le(mut data, 56, 1u16)
+    list.set_word_le(mut data, 64, 1u32)
+    list.set_word_le(mut data, 68, 5u32)
+    list.set_word_le(mut data, 96, 121u64)
+    list.set_word_le(mut data, 104, 121u64)
+    take data
+}
+
+fn assert_decode_err(raw: Bytes, expected: String) {
+    let Error(why) = remote.fleet.decode_options(raw) else {
+        fail("expected decode_options error: \(expected)")
+    }
+    assert(why == expected)
+}
+
+@test
+fn decode_options_rejects_invalid_members_missing_release_and_conflicting_flags() -> Result[
+    (),
+    String,
+] {
+    let valid_dot = remote.fleet.ReleaseOptions(
+        entry: None,
+        grants: ["Stdout"],
+        root_limit: None,
+        member: ".",
+        page: 4096,
+        flags: [("--release", None), ("--locked", None)],
+    )
+    let encoded_dot = remote.fleet.release_options(valid_dot)?
+    assert(remote.fleet.decode_options(encoded_dot)?.member == ".")
+
+    let valid_sub = remote.fleet.ReleaseOptions(
+        entry: None,
+        grants: ["Stdout"],
+        root_limit: None,
+        member: "crates/demo",
+        page: 4096,
+        flags: [("--release", None), ("--target", Some("x86_64-unknown-linux-gnu"))],
+    )
+    assert(
+        remote.fleet.decode_options(remote.fleet.release_options(valid_sub)?)?.member
+            == "crates/demo",
+    )
+
+    // Invalid member paths (empty, "..", ".", NUL, trailing/leading/empty slash segments).
+    for bad_member in ["", "..", "./a", "a/.", "a/..", "a\0b", "a/", "/a", "a//b"] {
+        let opt = remote.fleet.ReleaseOptions(
+            entry: None,
+            grants: [],
+            root_limit: None,
+            member: clone(bad_member),
+            page: 4096,
+            flags: [("--release", None)],
+        )
+        let raw = remote.fleet.release_options(opt)?
+        assert_decode_err(raw, "invalid release member")
+    }
+
+    // Missing --release flag.
+    let no_release_cases: List[List[(String, Option[String])]] = [[], [("--locked", None)]]
+    for no_release in no_release_cases {
+        let opt = remote.fleet.ReleaseOptions(
+            entry: None,
+            grants: [],
+            root_limit: None,
+            member: ".",
+            page: 4096,
+            flags: clone(no_release),
+        )
+        let raw = remote.fleet.release_options(opt)?
+        assert_decode_err(raw, "noncanonical release request")
+    }
+
+    // Conflicting flag arities: boolean flags with values, value flags without values.
+    let bad_flag_cases: List[
+        List[(String, Option[String])],
+    ] = [
+        [("--release", Some("true"))],
+        [("--release", None), ("--locked", Some("1"))],
+        [("--release", None), ("--target", None)],
+        [("--release", None), ("--entry", None)],
+        [("--release", None), ("--grant", None)],
+        [("--release", None), ("--set", None)],
+    ]
+    for bad_flags in bad_flag_cases {
+        let opt = remote.fleet.ReleaseOptions(
+            entry: None,
+            grants: [],
+            root_limit: None,
+            member: ".",
+            page: 4096,
+            flags: clone(bad_flags),
+        )
+        let raw = remote.fleet.release_options(opt)?
+        assert_decode_err(raw, "invalid option argument")
+    }
+
+    // Raw has-byte > 1 on a flag.
+    let base_opt = remote.fleet.ReleaseOptions(
+        entry: None,
+        grants: [],
+        root_limit: None,
+        member: ".",
+        page: 4096,
+        flags: [("--release", None)],
+    )
+    let mut bad_has = remote.fleet.release_options(base_opt)?
+    bad_has[list.len(bad_has) - 1] = 2u8
+    assert_decode_err(bad_has, "invalid option argument")
+
+    // Unsupported flags and invalid domain/truncated encodings.
+    for bad_flag in ["--offline", "--emit-evidence", "--frozen"] {
+        let opt = remote.fleet.ReleaseOptions(
+            entry: None,
+            grants: [],
+            root_limit: None,
+            member: ".",
+            page: 4096,
+            flags: [("--release", None), (clone(bad_flag), None)],
+        )
+        let raw = remote.fleet.release_options(opt)?
+        assert_decode_err(raw, "unsupported release option")
+    }
+    assert_decode_err(b"wrong.domain", "invalid release options")
+    let trunc = clone(list.slice(encoded_dot, 0, list.len(encoded_dot) - 2))
+    assert_decode_err(trunc, "truncated release option")
+    Ok(())
+}
+
+@test
+fn release_operations_reject_origin_mismatch_and_wrong_source_audience(
+    n: Net,
+    c: Clock,
+    r: Random,
+) -> Result[(), String] waits {
+    let mut public: Bytes = list.with_capacity(32)
+    let key = secret.sign_key(Ed25519, r, "sign(ed25519)", mut public) ?=> |_| "no key"
+    let compiler = digest(b"compiler")
+    let plan = digest(b"plan")
+    let aud_a = digest(b"audience-a")
+    let aud_b = digest(b"audience-b")
+    let trust = remote.fleet.ReleaseTrust(
+        origin: "https://edge.test:8443",
+        builder: remote.attempts.Worker(
+            role: remote.attempts.Build,
+            compiler: std.hex.encode(compiler),
+            target: "x86_64-unknown-linux-gnu",
+            identity: std.hex.encode(public),
+        ),
+        policy: digest(b"policy"),
+        audience: clone(aud_a),
+    )
+    let mut wrong_origin_trust = clone(trust)
+    wrong_origin_trust.origin = "https://other.test:8443"
+
+    let options = remote
+        .fleet
+        .release_options(remote.fleet.ReleaseOptions(
+        entry: None,
+        grants: [],
+        root_limit: None,
+        member: ".",
+        page: 4096,
+        flags: [("--release", None), ("--locked", None)],
+    ))?
+    let capture = b"captured-tree"
+    let mut snap = remote.fleet.snapshot_manifest(trust, 4096, options, capture)?
+    list.append(mut snap, options)
+    list.append(mut snap, capture)
+    let mut input_pre = clone(options)
+    list.append(mut input_pre, digest(capture))
+    list.append(mut input_pre, digest(b""))
+    let query = (clone(compiler), clone(plan), digest(input_pre), 4096u64)
+    let action = remote.fleet.release_action(trust, query)?
+    let wrong_origin_action = remote.fleet.release_action(wrong_origin_trust, query)?
+    let done = remote.fleet.release_result(
+        snap,
+        trust,
+        query,
+        b"",
+        fixture_elf(),
+        b"dependencies",
+        b"layout",
+    )?
+    let mut frame = b"HIRPUB\x01\x01"
+    list.put_word_le(mut frame, list.len(snap))
+    list.put_word_le(mut frame, list.len(done))
+    list.append(mut frame, snap)
+    list.append(mut frame, done)
+
+    let token = result.unwrap(secret.seal(b"bearer", "tls_send(edge.test)"))
+    let source = result.unwrap(secret.seal(b"source-bearer", "tls_send(edge.test)"))
+    let addr = result.unwrap(std.net.parse_addr("127.0.0.1:8443"))
+    let make_session = scoped fn(authority: String, aud: Option[String]) -> remote.client.Session {
+        remote.client.Session(
+            peer: remote.client.Endpoint(
+                address: addr,
+                authority: clone(authority),
+                name: "edge.test",
+                trust: Roots(b"roots"),
+                token: secret.share(token),
+                source_audience: clone(aud),
+            ),
+            net: n,
+            clock: c,
+            limit: 4096,
+            deadline: 1000000,
+        )
+    }
+    let pub_session = make_session("edge.test:8443", None)
+    let priv_right = remote.fleet.private_session(pub_session, source, aud_a)?
+    let priv_wrong_aud = remote.fleet.private_session(pub_session, source, aud_b)?
+    let priv_wrong_origin = make_session("other.test:8443", Some(std.hex.encode(aud_a)))
+
+    // lookup_release: origin mismatch must fail before any network I/O.
+    let Error(lookup_err) = remote.fleet.lookup_release(pub_session, wrong_origin_action) else {
+        fail("lookup_release accepted wrong origin")
+    }
+    assert(lookup_err == "unexpected release origin")
+
+    // private_record: missing audience, wrong audience, and origin mismatch must all fail.
+    let rec_name = digest(b"record")
+    let Error(rec_err1) = remote.fleet.private_record(pub_session, action, rec_name, 16) else {
+        fail("private_record accepted missing audience")
+    }
+    assert(rec_err1 == "source access required")
+    let Error(rec_err2) = remote.fleet.private_record(priv_wrong_aud, action, rec_name, 16) else {
+        fail("private_record accepted wrong audience")
+    }
+    assert(rec_err2 == "source access required")
+    let Error(
+        rec_err3,
+    ) = remote.fleet.private_record(priv_right, wrong_origin_action, rec_name, 16) else {
+        fail("private_record accepted wrong origin")
+    }
+    assert(rec_err3 == "source access required")
+
+    // publish_release: origin mismatch, source_audience on primary session, missing private session,
+    // wrong checkpoint audience, and mismatched private authority must all fail before upload.
+    let Error(
+        pub_err1,
+    ) = remote.fleet.publish_release(pub_session, None, r, key, wrong_origin_trust, frame) else {
+        fail("publish_release accepted wrong origin")
+    }
+    assert(pub_err1 == "invalid release publication")
+    let Error(
+        pub_err2,
+    ) = remote.fleet.publish_release(priv_right, None, r, key, trust, frame) else {
+        fail("publish_release accepted source_audience on primary session")
+    }
+    assert(pub_err2 == "invalid release publication")
+    let Error(
+        pub_err3,
+    ) = remote.fleet.publish_release(pub_session, None, r, key, trust, frame) else {
+        fail("publish_release succeeded without private session")
+    }
+    assert(pub_err3 == "source access required")
+    let Error(
+        pub_err4,
+    ) = remote.fleet.publish_release(pub_session, Some(priv_wrong_aud), r, key, trust, frame) else {
+        fail("publish_release accepted wrong checkpoint audience")
+    }
+    assert(pub_err4 == "wrong checkpoint audience")
+    let Error(
+        pub_err5,
+    ) = remote.fleet.publish_release(
+        pub_session,
+        Some(priv_wrong_origin),
+        r,
+        key,
+        trust,
+        frame,
+    ) else {
+        fail("publish_release accepted wrong private authority")
+    }
+    assert(pub_err5 == "wrong checkpoint audience")
+    Ok(())
+}

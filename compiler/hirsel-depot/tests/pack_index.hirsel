@@ -219,3 +219,131 @@ fn detached_index_refuses_truncations_and_impossible_extents() {
         }
     }
 }
+
+fn build_signed_index_rows(
+    base: u64,
+    rows_spec: List[(u8, u64, Bytes)],
+    auth_len: u64,
+) -> (Bytes, u64) {
+    let count = list.len(rows_spec)
+    // Fanout has 1 bucket for <= 7 rows (bits = 0, 4 bytes).
+    let fano_at = count * ROW
+    let orig_at = fano_at + 4
+    let hashes_at = orig_at + 32
+    let auth_at = hashes_at + count * 32
+    let tail_at = auth_at + auth_len
+    let idx_len = tail_at + TAIL
+    let mut idx: Bytes = list.new()
+    list.fill(mut idx, idx_len, 0)
+    for i in 0u64 .. count {
+        let (fill, offset, payload) = view rows_spec[i]
+        let row = i * ROW
+        idx[row] = 5
+        list.copy_from_slice(mut idx, row + 8, id32(fill))
+        list.set_word_le(mut idx, row + 40, offset)
+        let n = list.len(payload)
+        let n32: u32 = int.narrow(n)
+        list.set_word_le(mut idx, row + 48, n32)
+        list.set_word_le(mut idx, row + 52, n32)
+        list.set_word_le(mut idx, row + 56, std.check.xxh3(payload, 0, n))
+        let mut psha = std.sha256.start()
+        std.sha256.add(mut psha, payload, 0, n)
+        let phash = std.sha256.finish(psha)
+        for j in 0u64 .. 32 {
+            idx[hashes_at + i * 32 + j] = phash[j]
+        }
+    }
+    let count32: u32 = int.narrow(count)
+    list.set_word_le(mut idx, fano_at, count32)
+    if auth_len > 0 {
+        idx[auth_at] = 1
+    }
+    list.set_word_le(mut idx, tail_at, base)
+    list.set_word_le(mut idx, tail_at + 8, count32)
+    list.set_word_le(mut idx, tail_at + 12, 1u32)
+    list.copy_from_slice(mut idx, tail_at + 64, b"HPACKEND")
+    let head = make_head(2, 0, 5)
+    let mut rsha = std.sha256.start()
+    std.sha256.add(mut rsha, head, 0, HEAD)
+    std.sha256.add(mut rsha, idx, 0, auth_at)
+    std.sha256.add(mut rsha, idx, tail_at, tail_at + 24)
+    let root = std.sha256.finish(rsha)
+    for j in 0u64 .. 32 {
+        idx[tail_at + 24 + j] = root[j]
+    }
+    let mut chk = std.check.start()
+    std.check.add(mut chk, head, 0, HEAD)
+    std.check.add(mut chk, idx, 0, tail_at + 56)
+    list.set_word_le(mut idx, tail_at + 56, std.check.finish(chk))
+    (take idx, base + idx_len)
+}
+
+@test
+fn detached_signed_index_rejects_empty_auth_and_overlapping_row_payloads() -> Result[(), ()] {
+    // 0-byte authenticator span must be rejected at the pack_index boundary.
+    let (empty_auth, empty_total) = build_signed_index_rows(HEAD + 8, [(0x11, HEAD, b"blob!")], 0)
+    let Error(
+        UnrecognizedSignedIndex,
+    ) = inspect_signed_index(empty_auth, empty_total, 16, 16) else {
+        fail("accepted 0-byte authenticator span")
+    }
+
+    // Identical payload offsets/extents across two rows must be rejected.
+    let (
+        same_span,
+        same_total,
+    ) = build_signed_index_rows(HEAD + 16, [(0x11, HEAD, b"alpha"), (0x22, HEAD, b"alpha")], 8)
+    let Error(UnrecognizedSignedIndex) = inspect_signed_index(same_span, same_total, 16, 16) else {
+        fail("accepted identical overlapping row payload spans")
+    }
+
+    // Partial overlap ([24, 36) vs [32, 37)) must be rejected.
+    let (
+        partial_overlap,
+        partial_total,
+    ) = build_signed_index_rows(
+        HEAD + 16,
+        [(0x11, HEAD, b"0123456789ab"), (0x22, HEAD + 8, b"hello")],
+        8,
+    )
+    let Error(
+        UnrecognizedSignedIndex,
+    ) = inspect_signed_index(partial_overlap, partial_total, 16, 16) else {
+        fail("accepted partially overlapping row payload spans")
+    }
+
+    // Out-of-order overlap (row 0 at [32, 44), row 1 at [24, 36)) must be rejected.
+    let (
+        reversed_overlap,
+        reversed_total,
+    ) = build_signed_index_rows(
+        HEAD + 24,
+        [(0x11, HEAD + 8, b"0123456789ab"), (0x22, HEAD, b"0123456789ab")],
+        8,
+    )
+    let Error(
+        UnrecognizedSignedIndex,
+    ) = inspect_signed_index(reversed_overlap, reversed_total, 16, 16) else {
+        fail("accepted out-of-order overlapping row payload spans")
+    }
+
+    // Out-of-order non-overlapping rows ([32, 37) and [24, 29)) and adjacent 0-byte row stay valid.
+    let (
+        disjoint,
+        disjoint_total,
+    ) = build_signed_index_rows(HEAD + 16, [(0x11, HEAD + 8, b"second"), (0x22, HEAD, b"first")], 8)
+    let Ok(meta) = inspect_signed_index(disjoint, disjoint_total, 16, 16) else {
+        fail("refused disjoint out-of-order row payload spans")
+    }
+    assert(signed_rows(meta) == 2)
+
+    let (
+        zero_adj,
+        zero_total,
+    ) = build_signed_index_rows(HEAD + 8, [(0x11, HEAD, b""), (0x22, HEAD, b"first")], 8)
+    let Ok(zmeta) = inspect_signed_index(zero_adj, zero_total, 16, 16) else {
+        fail("refused 0-byte payload adjacent to non-empty payload")
+    }
+    assert(signed_rows(zmeta) == 2)
+    Ok(())
+}

@@ -855,3 +855,229 @@ fn a_late_read_cannot_make_a_deleted_pack_publishable(root: Dir, r: Random) wait
     let _ = take lock
     result.unwrap(std.dir.remove_all(root, name))
 }
+
+@test
+fn partial_reply_rejects_malformed_etag_and_content_range() -> Result[(), String] {
+    let digest = std.sha256.hex(b"pack")
+    let reply_with = scoped fn(etag: Option[String], range: Option[String]) -> client.Response {
+        let mut fields: Map[String, String] = map.new()
+        if let Some(v) = etag {
+            map.insert(mut fields, "etag", clone(v))
+        }
+        if let Some(v) = range {
+            map.insert(mut fields, "content-range", clone(v))
+        }
+        client.Response(status: 206, fields: take fields, body: b"artifact")
+    }
+    let ok = partial_reply(digest, 24, 32, 4096, reply_with(Some("\"v\""), Some("bytes 24-31/512")))
+        ?=> |_| "valid minimal quoted ETag refused"
+    assert(ok.status == 206 && ok.body == b"artifact")
+    let bad_etags: List[
+        Option[String],
+    ] = [None, Some(""), Some("opaque"), Some("\""), Some("\"\""), Some("\"a"), Some("a\"")]
+    for bad_etag in bad_etags {
+        let Error(
+            502,
+        ) = partial_reply(
+            digest,
+            24,
+            32,
+            4096,
+            reply_with(bad_etag, Some("bytes 24-31/512")),
+        ) else {
+            fail("accepted malformed ETag in partial_reply")
+        }
+    }
+    let bad_ranges: List[
+        Option[String],
+    ] = [
+        None,
+        Some(""),
+        Some("items 24-31/512"),
+        Some("bytes */512"),
+        Some("bytes 24-31/*"),
+        Some("bytes 25-32/512"),
+        Some("bytes 24-30/512"),
+        Some("bytes 24-31/4097"),
+        Some("bytes 24-31/31"),
+    ]
+    for bad_range in bad_ranges {
+        let Error(
+            502,
+        ) = partial_reply(digest, 24, 32, 4096, reply_with(Some("\"opaque\""), bad_range)) else {
+            fail("accepted malformed Content-Range in partial_reply")
+        }
+    }
+    for pass_status in [404u16, 416u16] {
+        let resp = client.Response(status: pass_status, fields: map.new(), body: [])
+        let Error(got) = partial_reply(digest, 24, 32, 4096, take resp) else {
+            fail("did not propagate status")
+        }
+        assert(got == pass_status)
+    }
+    let Error(
+        502,
+    ) = partial_reply(
+        digest,
+        24,
+        32,
+        4096,
+        client.Response(status: 500, fields: map.new(), body: []),
+    ) else {
+        fail("did not map 500 to 502")
+    }
+    Ok(())
+}
+
+@test
+fn list_bucket_xml_and_inventory_reject_adversarial_pages() -> Result[(), String] waits {
+    let h1 = std.sha256.hex(b"one")
+    let h2 = std.sha256.hex(b"two")
+    let (a, b) = if h1 < h2 {
+        (clone(h1), clone(h2))
+    } else {
+        (clone(h2), clone(h1))
+    }
+    let ts = "1970-01-01T00:00:00Z"
+    let good = "<ListBucketResult><Prefix>p-</Prefix><Contents><Key>p-\(a)</Key><LastModified>\(ts)</LastModified></Contents><KeyCount>1</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>"
+    assert(option.is_some(page(string.as_bytes(good), "p-", "", 1000)))
+
+    // Prefix mismatch, non-monotonic pagination, IsTruncated=true with KeyCount=0, unclosed Contents, and count mismatches.
+    for bad in [
+        "<ListBucketResult><Prefix>c-</Prefix><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>",
+        "<ListBucketResult><Prefix>p-</Prefix><KeyCount>0</KeyCount><IsTruncated>true</IsTruncated></ListBucketResult>", "<ListBucketResult><Prefix>p-</Prefix><Contents><Key>p-\(a)</Key><LastModified>\(ts)</LastModified><KeyCount>1</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>", "<ListBucketResult><Prefix>p-</Prefix><Contents><Key>p-\(b)</Key><LastModified>\(ts)</LastModified></Contents><Contents><Key>p-\(a)</Key><LastModified>\(ts)</LastModified></Contents><KeyCount>2</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>", "<ListBucketResult><Prefix>p-</Prefix><Contents><Key>p-\(a)</Key><LastModified>\(ts)</LastModified></Contents><Contents><Key>p-\(a)</Key><LastModified>\(ts)</LastModified></Contents><KeyCount>2</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>", "<ListBucketResult><Prefix>p-</Prefix><Contents><Key>p-\(a)</Key><LastModified>\(ts)</LastModified></Contents><KeyCount>2</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>", "<ListBucketResult><Prefix>p-</Prefix><Contents><Key>p-\(a)</Key><LastModified>\(ts)</LastModified></Contents><KeyCount>1</KeyCount><IsTruncated>maybe</IsTruncated></ListBucketResult>", "<ListBucketResult><Prefix>p-</Prefix><Contents><Key>p-\(a)</Key><LastModified>\(ts)</LastModified></Contents><KeyCount>1</KeyCount><IsTruncated>false</IsTruncated>",
+    ] {
+        assert(option.is_none(page(string.as_bytes(bad), "p-", "", 1000)))
+    }
+    // Non-monotonic relative to `after` cursor.
+    assert(option.is_none(page(string.as_bytes(good), "p-", "p-\(a)", 1000)))
+    assert(option.is_none(page(string.as_bytes(good), "p-", "p-\(b)", 1000)))
+    // KeyCount exceeding requested max keys.
+    assert(option.is_none(page(string.as_bytes(good), "p-", "", 0)))
+
+    // Uppercase and non-hex suffixes in pack and catalog inventories.
+    let upper = "0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef"
+    let nonhex = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+    for bad_pack in [clone(upper), clone(nonhex), "short"] {
+        let xml = "<ListBucketResult><Prefix>p-</Prefix><Contents><Key>p-\(bad_pack)</Key><LastModified>\(ts)</LastModified></Contents><KeyCount>1</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>"
+        let res = inventory(
+            "p-",
+            false,
+            scoped fn(
+                _name: String,
+                _data: Bytes,
+                _op: Operation,
+                _limit: u64,
+            ) -> Result[client.Response, u16] waits {
+                Ok(client.Response(
+                    status: 200,
+                    fields: map.new(),
+                    body: clone(string.as_bytes(xml)),
+                ))
+            },
+        )
+        let Error(why) = res else {
+            fail("accepted bad pack name: \(bad_pack)")
+        }
+        assert(why == "invalid pack name")
+    }
+    for (
+        bad_cat,
+        expected_err,
+    ) in [
+        ("nodash", "invalid catalog name"),
+        ("\(upper)-\(a)", "invalid catalog identity"),
+        ("\(a)-\(upper)", "invalid catalog identity"),
+        ("\(a)-\(nonhex)", "invalid catalog identity"),
+    ] {
+        let xml = "<ListBucketResult><Prefix>c-</Prefix><Contents><Key>c-\(bad_cat)</Key><LastModified>\(ts)</LastModified></Contents><KeyCount>1</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>"
+        let res = inventory(
+            "c-",
+            true,
+            scoped fn(
+                _name: String,
+                _data: Bytes,
+                _op: Operation,
+                _limit: u64,
+            ) -> Result[client.Response, u16] waits {
+                Ok(client.Response(
+                    status: 200,
+                    fields: map.new(),
+                    body: clone(string.as_bytes(xml)),
+                ))
+            },
+        )
+        let Error(why) = res else {
+            fail("accepted bad catalog name: \(bad_cat)")
+        }
+        assert(why == expected_err)
+    }
+    Ok(())
+}
+
+@test
+fn sweep_space_enforces_exact_age_and_early_wall_clock_boundaries(
+    root: Dir,
+) -> Result[(), String] waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let d = result.unwrap(std.dir.create_temp(root, mut name))
+    let (
+        take owned,
+        take lock,
+    ) = result.unwrap(cache.open(d, "depot-cache-clock", "test", 4096, 4096))
+    let mut local = take owned
+    let mut b = bucket(d)
+    let hash = std.sha256.hex(b"clock-pack")
+    let obj = "p-\(hash)"
+    result.unwrap(std.file.write(d, obj, b"payload"))
+
+    let run_sweep = scoped fn(wall: i64, mono: u64) -> Result[String, String] waits {
+        sweep_space(
+            cache.view_of(local),
+            "",
+            wall,
+            scoped fn() -> u64 {
+                mono
+            },
+            scoped fn(
+                n: String,
+                data: Bytes,
+                op: Operation,
+                limit: u64,
+            ) -> Result[client.Response, u16] waits {
+                origin(mut b, n, data, op, limit)
+            },
+            scoped fn(take op: cache.Op) -> Result[cache.Found, u16] waits {
+                Ok(cache.apply(mut local, take op))
+            },
+            scoped fn(take body: Shared[Bytes]) -> Result[packs.Listed, u16] waits {
+                Ok(packs.listed(take body))
+            },
+        )
+    }
+
+    // wall_ms < OLD_MS: modified=0 must not underflow or delete.
+    map.insert(mut b.modified, clone(obj), 0u64)
+    let early = run_sweep(1000, 1000)?
+    assert(early == "unlisted=1 deleted=0 failed=0" && b.deletes == 0)
+    let early_later = run_sweep(1000, 2 * HOUR)?
+    assert(early_later == "unlisted=1 deleted=0 failed=0" && b.deletes == 0)
+
+    // Exact boundary: modified == wall_ms - OLD_MS must NOT be eligible or deleted.
+    map.insert(mut b.modified, clone(obj), 5000u64)
+    let at_boundary = 5000i64 + OLD_MS
+    assert(run_sweep(at_boundary, 3 * HOUR)? == "unlisted=1 deleted=0 failed=0")
+    assert(run_sweep(at_boundary, 5 * HOUR)? == "unlisted=1 deleted=0 failed=0")
+    assert(b.deletes == 0 && read_object(d, obj) == Some(b"payload"))
+
+    // One millisecond past boundary: first seen starts grace window, then deletes after 1 hour.
+    let past_boundary = at_boundary + 1
+    assert(run_sweep(past_boundary, 6 * HOUR)? == "unlisted=1 deleted=0 failed=0")
+    assert(b.deletes == 0)
+    assert(run_sweep(past_boundary, 7 * HOUR)? == "unlisted=1 deleted=1 failed=0")
+    assert(b.deletes == 1 && read_object(d, obj) == None)
+
+    let _ = take lock
+    result.unwrap(std.dir.remove_all(root, name))
+    Ok(())
+}
