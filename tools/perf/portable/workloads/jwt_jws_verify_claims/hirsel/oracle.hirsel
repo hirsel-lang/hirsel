@@ -1,0 +1,141 @@
+fn class(e: jose.jwk.Error) -> String {
+    match e {
+        Malformed(Segments) => "segments",
+        Malformed(Encoding) => "encoding",
+        UnsupportedAlg => "algorithm",
+        BadSignature => "signature",
+        Expired => "expired",
+        NotYetValid => "future",
+        MissingClaim(Exp) => "missing-exp",
+        NoKey => "kid",
+        Malformed(..)
+            | UnsupportedCrit
+            | WrongKey
+            | Mismatch(..)
+            | MissingClaim(..)
+            | AmbiguousKey
+            | BadKey
+            | UnsupportedKey
+            | PrivateKey
+            | KeyTooShort => fail("unexpected JWT error"),
+    }
+}
+
+fn projection(c: jose.claims.Claims) -> Result[(), String] {
+    region r {
+        let doc = std.json.parse(r, c.json) ?=> |_| "invalid claim JSON"
+        if c.iss != result.ok(std.json.text_field(doc, "iss"))
+            || c.sub != result.ok(std.json.text_field(doc, "sub"))
+            || c.jti != result.ok(std.json.text_field(doc, "jti"))
+            || c.iat != result.ok(std.json.u64_field(doc, "iat"))
+            || c.nbf != result.ok(std.json.u64_field(doc, "nbf"))
+            || c.exp != result.ok(std.json.u64_field(doc, "exp"))
+            || !c.has_aud {
+            return Error("registered claims differ")
+        }
+        let aud = std.json.array_field(doc, "aud") ?=> |_| "aud"
+        if std.json.array_len(aud) != Some(list.len(c.aud)) {
+            return Error("aud length")
+        }
+        for i in 0u64 .. list.len(c.aud) {
+            let item = option.unwrap(std.json.array_get(aud, i))
+            if option.unwrap(std.json.as_text(item)) != c.aud[i] {
+                return Error("aud item")
+            }
+        }
+        let scopes = std.json.array_field(doc, "scopes") ?=> |_| "scopes"
+        if option.unwrap(std.json.array_len(scopes)) == 0 {
+            return Error("empty scopes")
+        }
+    }
+    Ok(())
+}
+
+fn jws(row: Input, keys: Keys, id: String) -> Result[jose.jws.Jws, jose.jwk.Error] {
+    let allow = view keys.policies[family(row.id)].allowed_algs
+    if row.id < 12 {
+        jose.jws.verify_hmac(row.token, allow, jose.jwk.find_hmac_by_kid(keys.mac, id)?)
+    } else {
+        jose.jws.verify_public(row.token, allow, jose.jwk.find_public_by_kid(keys.public, id)?)
+    }
+}
+
+fn answer(row: Input, keys: Keys) -> Result[String, String] {
+    let verdict = verify(row, keys)
+    let status = match verdict {
+        Ok(_) => "ok",
+        Error(e) => class(e),
+    }
+    if status != row.expected {
+        return Error("expected \(row.expected), got \(status)")
+    }
+    let h = match jose.jws.peek_header(row.token) {
+        Ok(take header) => take header,
+        Error(e) => {
+            if class(e) != status {
+                return Error("header fault differs")
+            }
+            return Ok("-\t\(status)\tskip\t-\n")
+        },
+    }
+    if h.typ != Some("JWT") || h.cty != None {
+        return Error("unexpected protected header")
+    }
+    let Some(id) = view h.kid else {
+        return Error("missing kid")
+    }
+    let prefix = "\(jose.jwk.alg_name(h.alg))/\(id)/JWT/-\t\(status)"
+    match jws(row, keys, id) {
+        Error(e) => {
+            if class(e) != status {
+                return Error("signature verdict differs")
+            }
+            let stage = if status == "signature" {
+                "bad"
+            } else {
+                "skip"
+            }
+            Ok("\(prefix)\t\(stage)\t-\n")
+        },
+        Ok(v) => {
+            if v.header != h {
+                return Error("header differs")
+            }
+            let jose.jws.Jws(header: _, payload: body) = take v
+            let text = result.unwrap(string.from_utf8(take body))
+            let c = jose.claims.parse(text) ?=> |_| "claim parse"
+            projection(c)?
+            if let Ok(jwt) = verdict {
+                if jwt.claims != c || jwt.header != h {
+                    return Error("JWT fields differ")
+                }
+            }
+            Ok("\(prefix)\tgood\t\(c.json)\n")
+        },
+    }
+}
+
+fn oracle(
+    d: Dir,
+    out: Stdout,
+    rows: List[Input],
+    keys: Keys,
+    signers: List[Signing],
+    r: Random,
+) -> Result[(), String] waits {
+    let mut signed = string.new()
+    let mut answers = string.new()
+    for i in 0u64 .. list.len(rows) {
+        let row = view rows[i]
+        let line = answer(row, keys) ?=> |why| "row \(i): \(why)"
+        string.push(mut answers, line)
+        if i < 4096 {
+            let token = sign(row, signers[row.id], r) ?=> |_| "signing row \(i)"
+            string.push(mut signed, token)
+            string.push(mut signed, "\n")
+        }
+    }
+    std.file.write(d, "signed.txt", string.as_bytes(signed)) ?=> |_| "write signed"
+    stdout.write(out, answers) ?=> |_| "write answers"
+    Ok(())
+}

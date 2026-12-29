@@ -1,0 +1,154 @@
+type Keys {
+    mac: jose.jwk.HmacKeys,
+    public: jose.jwk.PublicKeys,
+    policies: List[jose.claims.ValidationOptions],
+}
+
+type Signing = Hmac(jose.jwk.HmacKey) | Asymmetric(SignAlg, Secret[Bytes])
+
+type Input {
+    id: u64,
+    expected: String,
+    token: String,
+    payload: String,
+}
+
+fn family(id: u64) -> u64 noalloc {
+    if id < 12 {
+        0
+    } else if id < 22 {
+        1
+    } else {
+        2
+    }
+}
+
+fn algorithm(id: u64) -> jose.jwk.Alg noalloc {
+    if id < 12 {
+        Hs256
+    } else if id < 22 {
+        EdDsa
+    } else {
+        Es256
+    }
+}
+
+fn policy(alg: jose.jwk.Alg) -> jose.claims.ValidationOptions {
+    let opts = jose.claims.with_leeway(jose.claims.options(alg, 1800000000), 30)
+    let named = jose.claims.with_iss_any(take opts, ["issuer-0", "issuer-1", "issuer-2"])
+    jose.claims.with_required(jose.claims.with_aud(take named, "bench"), [Exp, Iss, Aud])
+}
+
+fn read(d: Dir, path: String) -> Result[String, String] waits {
+    let mut raw = string.new()
+    std.file.read_string_bounded(d, mut raw, path, 4194304) ?=> |_| "cannot read \(path)"
+    Ok(take raw)
+}
+
+fn keys(d: Dir) -> Result[Keys, String] waits {
+    let mac = jose.jwk.parse_hmac_jwks(read(d, "keys.json")?) ?=> |_| "HMAC key set"
+    let public = jose.jwk.parse_public_jwks(read(d, "public.json")?) ?=> |_| "public key set"
+    if jose.jwk.hmac_len(mac) != 12 || jose.jwk.public_len(public) != 20 {
+        return Error("wrong JWK set size")
+    }
+    Ok(Keys(
+        mac: take mac,
+        public: take public,
+        policies: [policy(Hs256), policy(EdDsa), policy(Es256)],
+    ))
+}
+
+fn decode(text: String) -> Bytes {
+    let mut data: Bytes = list.new()
+    if !std.base64.decode_url(mut data, string.as_bytes(text), false) {
+        fail("bad base64url fixture")
+    }
+    take data
+}
+
+fn signing(d: Dir, keys: Keys) -> Result[List[Signing], String] waits {
+    let raw = read(d, "signing.txt")?
+    let lines = string.split_lines(raw)
+    if string.piece_count(lines) != 32 {
+        return Error("wrong signing key count")
+    }
+    let mut out: List[Signing] = list.with_capacity(32)
+    for i in 0u64 .. 32 {
+        if i < 12 {
+            let k = jose.jwk.find_hmac_by_kid(keys.mac, "fixture-\(i)") ?=> |_| "missing key"
+            list.push(mut out, Hmac(take k))
+        } else {
+            let data = decode(option.unwrap(string.piece(lines, i)))
+            let alg: SignAlg = if i < 22 {
+                Ed25519
+            } else {
+                P256
+            }
+            let uses = if i < 22 {
+                "sign(ed25519)"
+            } else {
+                "sign(p256)"
+            }
+            let k = secret.seal(take data, uses) ?=> |_| "cannot import signing fixture"
+            list.push(mut out, Asymmetric(alg, take k))
+        }
+    }
+    Ok(take out)
+}
+
+fn payload(token: String) -> String {
+    let (_, rest) = option.unwrap(string.split_once(token, "."))
+    let (body, _) = option.unwrap(string.split_once(rest, "."))
+    result.unwrap(string.from_utf8(decode(body)))
+}
+
+fn batch(d: Dir, mode: String) -> Result[List[Input], String] waits {
+    let mut entries: List[Input] = list.with_capacity(5120)
+    for name in ["valid", "negative"] {
+        let raw = read(d, "\(name).tsv")?
+        let lines = string.split_lines(raw)
+        let valid = name == "valid"
+        let count = if valid {
+            4096u64
+        } else {
+            1024u64
+        }
+        if string.piece_count(lines) != count {
+            return Error("wrong \(name) count")
+        }
+        for i in 0u64 .. count {
+            let line = option.unwrap(string.piece(lines, i))
+            let (index, rest) = option.unwrap(string.split_once(line, "\t"))
+            let id: u64 = int.parse(index) ?=> |_| "invalid key index"
+            let (expected, token) = option.unwrap(string.split_once(rest, "\t"))
+            if id >= 32 || (expected == "ok") != valid {
+                return Error("invalid \(name) index \(i)")
+            }
+            let use = match mode {
+                "oracle" => true,
+                "reject" => !valid,
+                "hs256" | "sign-hs256" => valid && id < 12,
+                "eddsa" | "sign-eddsa" => valid && id >= 12 && id < 22,
+                "es256" | "sign-es256" => valid && id >= 22,
+                _ => return Error("unknown mode"),
+            }
+            if use {
+                let body = if valid && (mode == "oracle" || string.starts_with(mode, "sign-")) {
+                    payload(token)
+                } else {
+                    ""
+                }
+                list.push(
+                    mut entries,
+                    Input(
+                        id: id,
+                        expected: string.from(expected),
+                        token: string.from(token),
+                        payload: take body,
+                    ),
+                )
+            }
+        }
+    }
+    Ok(take entries)
+}
